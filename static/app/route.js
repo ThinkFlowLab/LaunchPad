@@ -65,6 +65,7 @@ let paintedAddress = '', routeGeneration = 0;
 async function route() {
   const generation = ++routeGeneration;
   renderVersion++;
+  if (tab === 'costs' && typeof cancelCostRead === 'function') cancelCostRead();
   // #737: the focus the redraw may take away, so a change the reader asked for can hand it to the page it opens.
   const focusBefore = document.activeElement;
   if (/^#\/channels(?:\/|$)/.test(location.hash)) history.replaceState(null, '', '#/identity/feishu');

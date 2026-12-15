@@ -1,4 +1,5 @@
-let costState=null,costRequest=0;
+const COST_TIMEOUT_MS = 30_000;
+let costState=null,costRequest=0,costController=null;
 function costProjectName(project) {
   if (projectRoute() || !project.repository_id) return document.createTextNode(project.full_name);
   const name = element('a', project.full_name, 'cost-project-link');
@@ -50,10 +51,17 @@ function costChartValue(row,tokens) {
 function costRangeValid() {
   return /^\d{4}-\d{2}-\d{2}$/.test(costState.from) && /^\d{4}-\d{2}-\d{2}$/.test(costState.to) && costState.from <= costState.to;
 }
-function incompleteCostRange() {
-  costRequest++; // An older response must not replace the explanation for the edited range.
+function cancelCostRead() {
+  costRequest++;
+  costController?.abort();
+  costController = null;
+}
+function costFiltersChanged() {
+  cancelCostRead();
   $('count').textContent='未查询';
-  $('cost-body').replaceChildren(consoleState('请填写有效日期范围','开始日期与结束日期都必填，且开始日期不能晚于结束日期。填写后点击「查看统计」。'));
+  $('cost-body').replaceChildren(costRangeValid()
+    ? consoleState('筛选条件已更改','点击「查看统计」查询当前范围的用量。')
+    : consoleState('请填写有效日期范围','开始日期与结束日期都必填，且开始日期不能晚于结束日期。填写后点击「查看统计」。'));
 }
 async function renderCosts(request) {
   const owner=me.id,panel=$('costs-panel');panel.replaceChildren();
@@ -61,31 +69,55 @@ async function renderCosts(request) {
   const form=element('form','','cost-filters');
   for(const [name,caption]of [['from','开始日期（本地）'],['to','结束日期（本地）']]){
     const input=document.createElement('input');Object.assign(input,{name,type:'date',required:true,value:costState[name]});
-    const edit=()=>{costState[name]=input.value;if(!costRangeValid())incompleteCostRange();};
+    const edit = () => {
+      if (costState[name] === input.value) return;
+      costState[name] = input.value;
+      costFiltersChanged();
+    };
     input.addEventListener('input',edit); input.addEventListener('change',edit);
     form.append(costControl(caption,input));
   }
   const currency=document.createElement('select');currency.name='currency';currency.setAttribute('aria-label','费用币种');
   [['USD','美元 USD'],['CNY','人民币 CNY']].forEach(([value,name])=>currency.add(new Option(name,value)));currency.value=costState.currency;form.append(costControl('费用币种',currency));
-  currency.addEventListener('change',()=>{costState.currency=currency.value;});
+  currency.addEventListener('change',()=>{costState.currency=currency.value;costFiltersChanged();});
   const submit=element('button','查看统计','quiet');submit.type='submit';form.append(submit);
   const body=element('div','','cost-body');body.id='cost-body';panel.append(form,body);
   form.addEventListener('submit',async event=>{event.preventDefault();Object.assign(costState,Object.fromEntries(new FormData(form)));submit.disabled=true;try{await loadCosts(request);}catch(err){error(err);}finally{submit.disabled=false;}});
   await loadCosts(request);
 }
 async function loadCosts(version) {
-  if(!costRangeValid()){incompleteCostRange();return;}
-  const request=++costRequest,owner=me.id,params=new URLSearchParams({from:costState.from,to:costState.to,currency:costState.currency,timezone:Intl.DateTimeFormat().resolvedOptions().timeZone});if(projectRoute()?.id)params.set('repository_id',projectRoute().id);
+  if (!costRangeValid()) { costFiltersChanged(); return; }
+  cancelCostRead();
+  const request = costRequest, owner = me.id, repo = projectRoute()?.id;
+  const current = () => request === costRequest && version === renderVersion && me?.id === owner
+    && tab === 'costs' && projectRoute()?.id === repo;
+  const { from, to, currency } = costState;
+  const params = new URLSearchParams({ from, to, currency, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone });
+  if (repo) params.set('repository_id', repo);
+  $('count').textContent='正在加载统计';
   $('cost-body').replaceChildren(consoleState('正在加载统计','正在按当前筛选读取用量。',{tone:'loading'}));
+  const controller = new AbortController();
+  costController = controller;
+  const { signal } = controller;
+  // Bound the entire read, even if a pending response body doesn't settle on abort.
+  const cancelled = new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+  const timer = setTimeout(() => controller.abort(), COST_TIMEOUT_MS);
   let data;
-  try { data=await api('/api/costs?'+params); }
-  catch (err) {
-    if(request!==costRequest||version!==renderVersion||me?.id!==owner||tab!=='costs')return;
-    $('count').textContent='读取失败';
-    $('cost-body').replaceChildren(consoleState('统计未能读取',readErrorText(err)+'。这不是空结果，当前无法判断这个范围内是否有记录。',{tone:'error',retry:()=>loadCosts(version)}));
+  try {
+    data = await Promise.race([api('/api/costs?'+params, 'GET', undefined, { signal }), cancelled]);
+  } catch (err) {
+    if (!current()) return;
+    // A superseded read is no longer current. Only the deadline aborts a current read.
+    const message = signal.aborted ? '统计请求超时，请重新加载或缩小日期范围' : readErrorText(err);
+    $('count').textContent = signal.aborted ? '读取超时' : '读取失败';
+    $('cost-body').replaceChildren(consoleState('统计未能读取', message + '。这不是空结果，当前无法判断这个范围内是否有记录。',
+      { tone: 'error', retry: () => loadCosts(version) }));
     return;
+  } finally {
+    clearTimeout(timer);
+    if (costController === controller) costController = null;
   }
-  if(request!==costRequest||version!==renderVersion||me?.id!==owner||tab!=='costs')return;
+  if (!current()) return;
   const body=$('cost-body');body.replaceChildren();$('count').textContent=`${data.from} 至 ${data.to}`;
   const summary=element('div','','cost-summary');
   // A recorded zero cost is priced; only the absence of priced requests switches the chart.

@@ -35,6 +35,83 @@ test('a costs read that fails on the network says so in Chinese, keeps the warni
   assert.ok(!text(page.$('cost-body')).includes('统计未能读取'), 'a successful retry clears the card');
 });
 
+// Hold the response body even if the browser asks to abort. Each read can still finish out of order.
+function holdCostReads(page) {
+  return page.run(`(() => {
+    const normalFetch = fetch, reads = [];
+    fetch = async (path, { signal }) => {
+      const { promise, resolve } = Promise.withResolvers();
+      reads.push({ path, signal, resolve });
+      return { ok: true, json: () => promise };
+    };
+    return { reads, restore() { fetch = normalFetch; } };
+  })()`);
+}
+
+test('a stalled costs read times out, preserves scope on retry and ignores a late response', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const hash of ['#/costs', '#/projects/101/costs']) {
+    const page = costsPage(() => [200, { ...costData, currency: 'CNY' }]);
+    page.run(`location.hash = '${hash}'; costState.currency = 'CNY';`);
+    const { reads, restore } = holdCostReads(page);
+    const pending = page.run('loadCosts(0)');
+    const body = page.$('cost-body');
+    await new Promise(resolve => setImmediate(resolve));
+    t.mock.timers.tick(29999);
+    assert.ok(text(body).includes('正在加载统计'));
+    t.mock.timers.tick(1);
+    assert.ok(reads[0].signal.aborted);
+    await pending;
+    assert.match(text(body), /超时/);
+    assert.equal(body.querySelector('.cost-summary'), null);
+    restore();
+    await click(body.querySelector('[data-testid=console-state-retry]'));
+    assert.equal(page.requests[0], 'GET ' + reads[0].path);
+    const params = new URL(reads[0].path, 'http://local').searchParams;
+    assert.equal(params.get('repository_id'), hash === '#/costs' ? null : '101');
+    assert.equal(params.get('currency'), 'CNY');
+    assert.equal(params.get('from'), costData.from);
+    assert.equal(params.get('to'), costData.to);
+    assert.match(text(body), /CNY 0.00/);
+    reads[0].resolve(costData);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(text(body), /CNY 0.00/);
+  }
+});
+
+test('editing valid filters or changing projects retires the old costs read without an error', async () => {
+  const page = costsPage(() => [200, { ...costData, currency: 'CNY' }]);
+  page.run('costState.owner = me.id');
+  const { reads, restore } = holdCostReads(page);
+  const body = page.$('cost-body'), panel = page.$('costs-panel');
+  const initial = page.run('renderCosts(0)');
+  const from = panel.querySelector('input');
+  from.value = '2026-10-21';
+  from.listeners.input[0]();
+  assert.ok(reads[0].signal.aborted);
+  await initial;
+  assert.equal(page.$('count').textContent, '未查询');
+  assert.equal(body.querySelector('[role=alert]'), null);
+
+  const byDate = page.run('loadCosts(0)');
+  const currency = panel.querySelector('select');
+  currency.value = 'CNY';
+  currency.listeners.change[0]();
+  assert.ok(reads[1].signal.aborted);
+  await byDate;
+  assert.equal(page.$('count').textContent, '未查询');
+
+  const globalRead = page.run('loadCosts(0)');
+  restore();
+  await page.run("location.hash = '#/projects/101/costs'; loadCosts(++renderVersion)");
+  assert.ok(reads[2].signal.aborted);
+  await globalRead;
+  for (const read of reads) read.resolve(costData);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(text(body), /CNY 0.00/);
+  assert.match(page.requests.at(-1), /repository_id=101/);
+});
+
 test('a cancelled read is not reported as a network failure', async () => {
   const page = costsPage(() => { throw Object.assign(new Error('The user aborted a request.'), { name: 'AbortError' }); });
   await page.run('loadCosts(0)');

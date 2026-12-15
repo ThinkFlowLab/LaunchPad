@@ -254,11 +254,11 @@ test('the chart is a group of labelled bars and a date × project table carries 
     await expect(panel.locator('details.cost-breakdown').filter({ hasText: '每日费用与用量明细' })).toHaveCount(1);
   } finally { await f.close(); }
 });
-test('all-project cost rows link to the project address and keep its query scope', async ({ page }) => {
+test('all-project cost rows link to the project address and keep its query scope through a timeout and retry', async ({ page }) => {
   const f = await managementFixture(), { h } = f;
   try {
     await seedUsage(h);
-    await page.clock.setFixedTime(new Date('2026-11-11T02:00:00Z'));
+    await page.clock.install({ time: new Date('2026-11-11T02:00:00Z') });
     await page.goto(h.admin + '/#/costs');
     await page.getByLabel('用户名', { exact: true }).fill('administrator');
     await page.getByLabel('密码', { exact: true }).fill(f.password);
@@ -274,12 +274,22 @@ test('all-project cost rows link to the project address and keep its query scope
         return { oneLine: box.height <= line + 1 && cell.offsetHeight <= line + padding + 2, hit: node.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)) };
       })).toMatchObject({ oneLine: true, hit: true });
     }
-    const scoped = page.waitForRequest(request => {
-      const url = new URL(request.url());
-      return url.pathname === '/api/costs' && url.searchParams.get('repository_id') === '101';
-    });
-    await project.click(); await scoped;
+    // Hold just the first project read. Retry must reach the real endpoint with the same filters.
+    const held = Promise.withResolvers();
+    await page.route('**/api/costs?*', route => held.resolve(route), { times: 1 });
+    await project.click();
+    const route = await held.promise;
+    const url = route.request().url();
+    expect(new URL(url).searchParams.get('repository_id')).toBe('101');
     await expect(page).toHaveURL(/#\/projects\/101\/costs$/);
+    await page.clock.fastForward(30_000);
+    const body = page.locator('#cost-body');
+    await expect(body.getByRole('alert')).toContainText('超时');
+    await expect(body.locator('.cost-summary')).toHaveCount(0);
+    await route.abort();
+    const retried = page.waitForResponse(url);
+    await body.getByRole('button', { name: '重新加载' }).click();
+    expect((await retried).status()).toBe(200);
     await expect(page.locator('.cost-token-summary [data-metric="input_tokens"] strong')).toHaveText('1,800');
   } finally { await f.close(); }
 });
