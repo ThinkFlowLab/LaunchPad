@@ -172,7 +172,12 @@ test.describe('models-by-provider', () => {
     await dialog.getByRole('button',{name:'gamma',exact:true}).click();await dialog.getByLabel('手动模型名',{exact:true}).fill('custom-x');
     // Enter in the manual name box adds the name; it does not save the provider.
     await dialog.getByLabel('手动模型名',{exact:true}).press('Enter');await expect(dialog.getByRole('button',{name:'custom-x ×',exact:true})).toBeVisible();await expect(dialog.getByLabel('手动模型名',{exact:true})).toHaveValue('');
-    await dialog.getByRole('button',{name:'保存',exact:true}).click();await expect(dialog).toHaveCount(0);await expect(ownCard.locator('.provider-group').filter({hasText:origin+'/v1'}).locator('.model-address')).toHaveText(['beta','gamma','custom-x']);
+    await dialog.getByRole('button',{name:'保存',exact:true}).click();await expect(dialog).toHaveCount(0);
+    // The list API breaks equal update times by name. Check the saved members and the order the page received.
+    const savedNames = (await admin('/api/models')).value.models
+      .filter(model => model.repository_id === '101' && model.provider_name === 'own').map(model => model.model_name);
+    expect([...savedNames].sort()).toEqual(['beta', 'custom-x', 'gamma']);
+    await expect(ownCard.locator('.provider-group').filter({hasText:origin+'/v1'}).locator('.model-address')).toHaveText(savedNames);
     expect(requests.at(-1).key).toBe('Bearer '+ownKey);expect((await admin('/api/repositories/101')).value.policy.model_id).toBe(own[0].id);
     // The same editor is used in global settings, with no per-model connection/list actions.
     await page.goto(h.admin+'/#/settings/models');const shared=page.locator('.side-card').filter({has:page.getByRole('heading',{name:'平台共享模型',exact:true})});await expect(shared.locator('.provider-group')).toHaveCount(1);
