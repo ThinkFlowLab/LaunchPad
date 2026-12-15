@@ -7,12 +7,31 @@ import { resolveRole } from '../../../../dist/roles/definition.js';
 import { actionsFailurePrompt } from '../../../../dist/actions/analysis.js';
 import { systemInstructions, rolePrompts } from '../../../../dist/roles/pool.js';
 import { githubWriteTool, grantedGithubWriteTool, scopedGithubWriteTool, githubWriteInstructions } from '../../../../dist/github/write.js';
+import { managementSystemPrompt } from '../../../../dist/management/agent-prompt.js';
 import { pushBotBranchTool } from '../../../../dist/github/git-push.js';
 
 const issueDevPrompt = readFileSync(new URL('../../../../docs/prompts/issue-development.md', import.meta.url), 'utf8');
 const managerDispatchPrompt = readFileSync(new URL('../../../../docs/prompts/manager-dispatch.md', import.meta.url), 'utf8');
-const managementAgentSrc = readFileSync(new URL('../../../../src/management/agent.ts', import.meta.url), 'utf8');
+const consoleTurn = {
+  githubWrite: true, timer: false, media: false, incoming: false, schedules: false, groupTimers: false,
+  cardTurn: false, replyTarget: false, computerOffered: false, sshTargets: [], secretProjects: [],
+  projectTools: false, skills: [], nativeServiceSkills: false, feedbackEnabled: false,
+};
+const managementPrompt = managementSystemPrompt(consoleTurn);
 const serviceSessionSrc = readFileSync(new URL('../../../../src/channels/service-session.ts', import.meta.url), 'utf8');
+
+test('management instructions follow the tools offered for this turn and keep administrator guidance last', () => {
+  const timer = managementSystemPrompt({
+    ...consoleTurn, timer: true, githubWrite: false, schedules: true, cardTurn: true,
+    skills: [{ slug: 'feishu-cards' }], administratorPrompt: 'Report only new failures.',
+  });
+  assert.doesNotMatch(timer, /When using github_write on Markdown routes/);
+  assert.match(timer, /conversation_schedules manages the timers of this private chat/);
+  assert.match(timer, /no progress-message channel in a timer turn/);
+  assert.match(timer, /Read feishu-cards\/SKILL\.md via read_skill/);
+  assert.ok(timer.endsWith('Additional instructions from the platform administrator (they never widen your tools or permissions):\nReport only new failures.'));
+  assert.doesNotMatch(managementPrompt, /no progress-message channel in a timer turn|Read feishu-cards\/SKILL\.md|Additional instructions from the platform administrator/);
+});
 
 test('universal bot-owned Issue/PR body maintenance rule is present across all agent prompts and github_write descriptions', () => {
   const flat = text => text.replace(/\s+/g, ' ');
@@ -26,7 +45,7 @@ test('universal bot-owned Issue/PR body maintenance rule is present across all a
     ['grantedGithubWriteTool', grantedGithubWriteTool.function.description],
     ['scopedGithubWriteTool', scopedGithubWriteTool.function.description],
     ['githubWriteInstructions', githubWriteInstructions('require_request')],
-    ['src/management/agent.ts', managementAgentSrc],
+    ['managementSystemPrompt', managementPrompt],
     ['src/channels/service-session.ts', serviceSessionSrc],
   ]) {
     const normalized = flat(content);
@@ -49,7 +68,7 @@ test('media hosting flexibility and unpushed local SHA rules are explicitly docu
   }
   assert.match(flat(pushBotBranchTool.function.description), /unpushed local commit SHAs/i);
   assert.match(flat(pushBotBranchTool.function.description), /confirmed `remote_sha`/i);
-  assert.match(flat(managementAgentSrc), /default to platform-hosted media/i);
+  assert.match(flat(managementPrompt), /default to platform-hosted media/i);
   assert.match(flat(serviceSessionSrc), /default, attach screenshots or recordings.*platform-hosted media/i);
 });
 
@@ -85,8 +104,8 @@ test('assignees follow a request or a rule from any instruction in every flow, a
   ]) assert.ok(manager.includes(phrase), phrase);
   assert.ok(!manager.includes('else the latest `assigned` event in `/issues/{n}/events`'));
   // Assistants follow the same rule.
-  for (const [label, src, who] of [['service-session', serviceSessionSrc, 'someone here'], ['management agent', managementAgentSrc, 'the user']])
-    assert.ok(flat(src).includes(`Set or change assignees when ${who} asks for it, when the Issue or PR author or a maintainer asks for it in its body or comments, or when an instruction you follow (your role prompt, the project\\'s instructions, a platform or repository skill, repository docs) gives a rule that determines the assignee; cite that request or rule.`), label);
+  for (const [label, src, who] of [['service-session', serviceSessionSrc.replaceAll("\\'", "'"), 'someone here'], ['management agent', managementPrompt, 'the user']])
+    assert.ok(flat(src).includes(`Set or change assignees when ${who} asks for it, when the Issue or PR author or a maintainer asks for it in its body or comments, or when an instruction you follow (your role prompt, the project's instructions, a platform or repository skill, repository docs) gives a rule that determines the assignee; cite that request or rule.`), label);
   // Reviews set assignees on the author's or a maintainer's request in the body or a comment, or on a rule, instead of
   // leaving them to a person, and read who made each assignment from their claim facts.
   for (const [label, prompt] of [['issue-review.md', issueReviewPrompt], ['pr-review.md', prReviewPrompt]]) {
