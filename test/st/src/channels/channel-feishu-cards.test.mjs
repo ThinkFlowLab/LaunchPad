@@ -6,7 +6,7 @@ import { dirname } from 'node:path';
 import {
   channelFixture, envelope, post, until, finished, inGroup, boundGroup, privateChat, scriptedModel, cardEvent, repositoryAssistant,
 } from '../../../fixtures/channel-fixture.mjs';
-import { channelCardPath, sweepOrphanChannelCards } from '../../../../dist/channels/cards.js';
+import { channelCardPath, feishuCardTtlMs, sweepOrphanChannelCards } from '../../../../dist/channels/cards.js';
 import { RetentionCleanup } from '../../../../dist/storage/retention.js';
 import { channelGet } from '../../../../dist/channels/repo.js';
 
@@ -319,14 +319,18 @@ test('interactive card hybrid file storage supports legacy SQLite fallback, miss
   assert.equal(brokenClick.value.card, undefined);
 
   // 4) Prune deletes expired rows AND their .enc files while keeping live cards intact
+  // A card that expired one day ago is still inside the background pruner's seven-day grace period.
+  // Only the explicit prune below sees a clock far enough ahead to delete it.
+  const dayMs = 86_400_000;
   const expired = await f.service.cards.create({
     connector_id: f.id, chat_id: chat.id, chat_type: 'p2p',
     owner_kind: 'personal', owner_id: f.principal, fence,
-    spec: baseSpec, state: { view: 'v1', lists: {} }, now: now - 30 * 86_400_000,
+    spec: baseSpec, state: { view: 'v1', lists: {} }, now: now - feishuCardTtlMs - dayMs,
   });
   const expiredPath = channelCardPath(f.h.store, expired.id);
+  assert.equal((await f.service.cards.prune(now)).count, 0);
   assert.ok(existsSync(expiredPath));
-  const pruned = await f.service.cards.prune(now);
+  const pruned = await f.service.cards.prune(now + 7 * dayMs);
   assert.equal(pruned.count, 1);
   assert.equal(pruned.files, 1);
   assert.ok(pruned.bytes > 0);
