@@ -104,7 +104,7 @@ test('Task Manager completes simple Q&A directly via submit_report without force
   assert.equal(JSON.parse(direct.data).tool, 'submit_report');
 });
 
-test('Task Manager completes a routine review directly via post_review and small code edits directly via write_file + open_pull_request', async t => {
+test('Task Manager completes a routine review directly via post_review and small edits directly via write_file + submit_report', async t => {
   // 1. Direct post_review
   const f1 = await teamFixture(t, () => call('post_review', {
     summary: 'Looks clean; no issues found.',
@@ -127,13 +127,13 @@ test('Task Manager completes a routine review directly via post_review and small
   assert.equal(copyGet(f1.s, "SELECT count(*) n FROM task_history WHERE task_id='t' AND type='role_handoff'").n, 0);
   assert.equal(JSON.parse(copyGet(f1.s, "SELECT data FROM task_history WHERE task_id='t' AND type='manager_direct_delivery'").data).tool, 'post_review');
 
-  // 2. Direct write_file + open_pull_request with validateOwnNomination invoked
+  // 2. Direct write_file + submit_report with validateOwnNomination invoked
   let step = 0;
   let written = null;
   let ownValidated = false;
   const f2 = await teamFixture(t, () => {
     if (step++ === 0) return call('write_file', { path: 'README.md', content: '# Fixed typo\n' });
-    return call('open_pull_request', { summary: 'Fix typo in README.', change_title: 'Fix README typo', artifacts: [] });
+    return call('submit_report', { summary: 'Fix typo in README.', artifacts: [] });
   }, { writes: ['pull_request'], ceiling: 'develop' });
   const prRes = await runTeam({
     store: f2.s,
@@ -142,8 +142,8 @@ test('Task Manager completes a routine review directly via post_review and small
     guard: async () => {},
     system: 'Development execution',
     prompt: JSON.stringify({ request: 'Fix typo in README.md' }),
-    tools: [tool('read_file'), tool('write_file'), tool('open_pull_request'), tool('submit_report')],
-    finish: { name: 'submit_report', names: ['submit_report', 'open_pull_request'], validate: (v, name) => ({ ...v, delivery: name === 'open_pull_request' ? 'pull_request' : 'report' }) },
+    tools: [tool('read_file'), tool('write_file'), tool('submit_report')],
+    finish: { name: 'submit_report', names: ['submit_report'], validate: v => ({ ...v, delivery: 'report' }) },
     execute: async (name, args) => {
       if (name === 'write_file') { written = args; return { ok: true }; }
       return { ok: true };
@@ -151,23 +151,23 @@ test('Task Manager completes a routine review directly via post_review and small
   }, {
     entry: 'request',
     prepare: async () => {},
-    validateOwnNomination: async val => { ownValidated = val.delivery === 'pull_request'; },
+    validateOwnNomination: async (_val, ctx) => { ownValidated = ctx?.direct === true; },
   });
 
   assert.deepEqual(written, { path: 'README.md', content: '# Fixed typo\n' });
-  assert.equal(prRes.delivery, 'pull_request');
-  assert.equal(ownValidated, true, 'direct Manager open_pull_request must still run validateOwnNomination');
+  assert.equal(prRes.delivery, 'report');
+  assert.equal(ownValidated, true, 'direct Manager finish must still run validateOwnNomination');
   assert.equal(copyGet(f2.s, "SELECT count(*) n FROM task_history WHERE task_id='t' AND type='role_handoff'").n, 0);
-  assert.equal(JSON.parse(copyGet(f2.s, "SELECT data FROM task_history WHERE task_id='t' AND type='manager_direct_delivery'").data).tool, 'open_pull_request');
+  assert.equal(JSON.parse(copyGet(f2.s, "SELECT data FROM task_history WHERE task_id='t' AND type='manager_direct_delivery'").data).tool, 'submit_report');
 });
 
-test('Task Manager cannot bypass write grants via direct open_pull_request; refused calls fall back cleanly to submit_report', async t => {
+test('Task Manager cannot bypass write grants via direct post_review; refused calls fall back cleanly to submit_report', async t => {
   let step = 0;
   const f = await teamFixture(t, body => {
-    if (step++ === 0) return call('open_pull_request', { summary: 'Try PR without grant', change_title: 'Blocked PR', artifacts: [] });
+    if (step++ === 0) return call('post_review', { summary: 'Try review without grant', findings: [] });
     const refusal = body.messages.filter(m => m.role === 'tool').at(-1)?.content ?? '';
-    assert.match(refusal, /delivery_not_granted|grant:pull_request/);
-    return call('submit_report', { summary: 'Reported change because pull_request grant is absent.', artifacts: [] });
+    assert.match(refusal, /delivery_not_granted|grant:review/);
+    return call('submit_report', { summary: 'Reported review because review grant is absent.', artifacts: [] });
   }, { writes: [], ceiling: 'read' });
 
   const result = await runTeam({
@@ -177,14 +177,14 @@ test('Task Manager cannot bypass write grants via direct open_pull_request; refu
     guard: async () => {},
     system: 'Read-only task',
     prompt: JSON.stringify({ request: 'Check file' }),
-    tools: [tool('read_file'), tool('open_pull_request'), tool('submit_report')],
+    tools: [tool('read_file'), tool('post_review'), tool('submit_report')],
     repairInvalid: err => (err?.code === 'delivery_refused' ? err.detail : undefined),
     finish: {
       name: 'submit_report',
-      names: ['submit_report', 'open_pull_request'],
+      names: ['submit_report', 'post_review'],
       validate: (v, name) => {
-        if (name === 'open_pull_request') {
-          stop('delivery_refused', 'retry_wait', JSON.stringify({ error: 'delivery_not_granted', missing: 'grant:pull_request' }));
+        if (name === 'post_review') {
+          stop('delivery_refused', 'retry_wait', JSON.stringify({ error: 'delivery_not_granted', missing: 'grant:review' }));
         }
         return { ...v, delivery: 'report' };
       },
@@ -193,7 +193,7 @@ test('Task Manager cannot bypass write grants via direct open_pull_request; refu
   }, { entry: 'request', prepare: async () => {} });
 
   assert.equal(result.delivery, 'report');
-  assert.match(result.summary, /pull_request grant is absent/);
+  assert.match(result.summary, /review grant is absent/);
 });
 
 test('nominationSource allows latest role_result per delegated worker role (dev, reviewer, test) while rejecting qa, manager, and stale results', async t => {

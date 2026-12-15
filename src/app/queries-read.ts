@@ -53,7 +53,10 @@ export const publicTask = (row: Record<string, any>) => ({
 export const publicTaskSelect = (sql: Queryable, all = false) => sql`${all ? sql`t.*` : sql`t.id,t.repository_id,t.kind,t.status,t.summary,t.priority,
   t.queue_seq,t.object_number,t.head_sha,t.source_task_id,t.generation,t.phase,t.error_code,t.retry_count,t.retry_cycle_started_at,t.next_run_at,
   t.attempt,t.result,t.created_at,t.updated_at`},r.full_name,
-  (SELECT CASE WHEN c.data IS JSON OBJECT THEN c.data::json->>'remote_sha' END FROM development_candidates c WHERE c.task_id=t.id) AS pushed_sha,
+  COALESCE(
+    CASE WHEN jsonb_typeof(t.result) = 'object' THEN NULLIF(t.result->>'sha', '') END,
+    (SELECT CASE WHEN c.data IS JSON OBJECT THEN NULLIF(c.data::json->>'remote_sha', '') END FROM development_candidates c WHERE c.task_id=t.id)
+  ) AS pushed_sha,
   jsonb_build_array(t.input#>'{target,type}',t.input#>'{target,number}',t.input#>'{target,ref}')::text AS target_meta`;
 
 /**

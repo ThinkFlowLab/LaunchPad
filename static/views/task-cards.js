@@ -95,7 +95,7 @@ function taskDispatchCard(entries) {
 }
 // Granted writes of a generic task (#814): what it may deliver now, how the grant changed, and each run's delivery tools.
 const writeTitles = { pull_request: '开或更新 bot PR', review: '发布 PR 检视', github: '评论、标签和 Issue' };
-const deliveryToolTitles = { submit_report: '交报告', open_pull_request: '开 PR', post_review: '发检视', github_write: '直接写 GitHub' };
+const deliveryToolTitles = { submit_report: '交报告', push_bot_branch: '推分支开 PR', open_pull_request: '开 PR', post_review: '发检视', github_write: '直接写 GitHub' };
 const writeList = writes => writes?.length ? writes.map(write => writeTitles[write] || write).join('、') : '无（只能交报告）';
 // Who changed the grant: a role by name, a person by account id (the list wraps long ids, see .history.wrap).
 const grantActor = actor => /^role:/.test(actor || '') ? '角色 ' + actor.slice(5) : /^user:/.test(actor || '') ? '人工 ' + actor.slice(5) : actor || '—';

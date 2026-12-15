@@ -7,8 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { blobSha, Redactor, sha } from '../../../../dist/agent/common.js';
-import { assertMediaOutsideCode, bytesMatch, collectPullRequestMedia, detectHostedMediaFormat, normalizeAssistantMediaPath, planMarkdownMedia, planPullRequestMedia, publishHostedMedia, preparePullRequestMedia, pullRequestSummaryForProgress } from '../../../../dist/github/pull-request-media.js';
-import { Publisher } from '../../../../dist/github/publisher.js';
+import { bytesMatch, collectPullRequestMedia, detectHostedMediaFormat, normalizeAssistantMediaPath, planMarkdownMedia, prepareHostedMedia, publishHostedMedia } from '../../../../dist/github/pull-request-media.js';
 import { hostedMediaUrl } from '../../../../dist/github/hosted-pr-media.js';
 import { githubWrite, githubWriteTool, grantedGithubWriteTool, scopedGithubWriteTool } from '../../../../dist/github/write.js';
 import { publishReviewDelivery, validateReviewDelivery } from '../../../../dist/tasks/github-write.js';
@@ -21,14 +20,14 @@ const id = 'a'.repeat(48);
 
 test('rewrites selected Markdown destinations and preserves other content', () => {
   const summary = '## Results\n\n> ![Screen](workspace:.tmp/step%201.png "Title")\n\n- [Replay](<workspace:.tmp/demo.mp4>)\n- [Docs](./docs/a.md)\n\n`![Unrelated](workspace:x.png)`\n\n![Remote](https://example.test/old.png)';
-  const plan = planPullRequestMedia(summary, ['.tmp/step 1.png', '.tmp/demo.mp4']);
-  assert.equal(plan.render(path => `https://example.test/${path.endsWith('.png') ? 'image' : 'video'}`),
+  const plan = planMarkdownMedia([summary], ['.tmp/step 1.png', '.tmp/demo.mp4']);
+  assert.equal(plan.renderAll(path => `https://example.test/${path.endsWith('.png') ? 'image' : 'video'}`)[0],
     summary.replace('workspace:.tmp/step%201.png', 'https://example.test/image').replace('workspace:.tmp/demo.mp4', 'https://example.test/video'));
-  assert.equal(plan.render(), summary.replace('![Screen](workspace:.tmp/step%201.png "Title")', 'Screen').replace('[Replay](<workspace:.tmp/demo.mp4>)', 'Replay'));
-  assert.equal(planPullRequestMedia('See ![repo image](assets/diagram.png).', undefined).render(), 'See ![repo image](assets/diagram.png).');
-  assert.equal(planPullRequestMedia('![A](workspace:x.png)\n\n![A](workspace:x.png)', ['x.png']).render(() => 'url'), '![A](url)\n\n![A](url)');
-  assert.equal(planPullRequestMedia('![A](./x.png)', ['x.png']).render(() => 'url'), '![A](url)');
-  assert.throws(() => planPullRequestMedia(undefined, []), { code: 'pull_request_media_invalid' });
+  assert.equal(plan.renderAll()[0], summary.replace('![Screen](workspace:.tmp/step%201.png "Title")', 'Screen').replace('[Replay](<workspace:.tmp/demo.mp4>)', 'Replay'));
+  assert.equal(planMarkdownMedia(['See ![repo image](assets/diagram.png).'], undefined).renderAll()[0], 'See ![repo image](assets/diagram.png).');
+  assert.equal(planMarkdownMedia(['![A](workspace:x.png)\n\n![A](workspace:x.png)'], ['x.png']).renderAll(() => 'url')[0], '![A](url)\n\n![A](url)');
+  assert.equal(planMarkdownMedia(['![A](./x.png)'], ['x.png']).renderAll(() => 'url')[0], '![A](url)');
+  assert.throws(() => planMarkdownMedia([undefined], []), { code: 'pull_request_media_invalid' });
 });
 
 test('rejects unselected, wrong Markdown type, unsupported and out-of-scope media', () => {
@@ -39,10 +38,7 @@ test('rejects unselected, wrong Markdown type, unsupported and out-of-scope medi
     ['![A](workspace:../browser/evidence/step-1.png)', ['../browser/evidence/step-1.png']],
     ['![A](workspace:../browser/evidence/nested/x.png)', ['../browser/evidence/nested/x.png']],
     ['![A][x]\n\n[x]: workspace:x.png', ['x.png']], ['`![A](workspace:x.png)`\n\n![A](workspace:x.png)', ['x.png']],
-  ]) assert.throws(() => planPullRequestMedia(summary, paths), { code: 'pull_request_media_invalid' });
-  const diff = [{ path: 'x.png', mode: '100644', sha: 'new' }];
-  assert.throws(() => assertMediaOutsideCode(['x.png'], diff, []), { code: 'pull_request_media_invalid' });
-  assert.doesNotThrow(() => assertMediaOutsideCode(['x.png'], diff, diff));
+  ]) assert.throws(() => planMarkdownMedia([summary], paths), { code: 'pull_request_media_invalid' });
 });
 
 async function database(t) {
@@ -52,53 +48,6 @@ async function database(t) {
   await seed(store, "INSERT INTO repositories VALUES('r','fixture/r','1','a')");
   return store;
 }
-
-test('the publisher uses hosted media URLs, requires confirmed media and keeps existing lines on revision', async t => {
-  const store = await database(t);
-  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number) VALUES ('create','r','development.issue','publishing','Add screenshots',4),('revise','r','development.pr','publishing','Revise PR',7)");
-  const task = id => copyGet(store, 'SELECT * FROM tasks WHERE id=?', id);
-  const firstHead = 'a'.repeat(40), secondHead = 'b'.repeat(40), origin = 'https://files.example.test';
-  const branch = 'bot/issue-4-create', fullName = 'fixture/r';
-  const media = [{ source: '.tmp/shot.png', path: `${'e'.repeat(64)}.png` }, { source: '.tmp/demo.mp4', path: `${'f'.repeat(64)}.mp4` }];
-  const summary = '![Screenshot](workspace:.tmp/shot.png)\n\n[Recording](workspace:.tmp/demo.mp4)';
-  const hosted = { origin, tokens: { [media[0].path]: 'a'.repeat(64), [media[1].path]: 'b'.repeat(64) } };
-  const pinned = `![Screenshot](${origin}/pr-media/${'a'.repeat(64)})\n\n[Recording](${origin}/pr-media/${'b'.repeat(64)})`;
-  const writes = [];
-  let head = firstHead;
-  const pr = () => ({ id: 55, number: 7, user: { id: 42 }, head: { sha: head, ref: branch, repo: { id: 'r' } } });
-  const github = {
-    fullName, actorId: '42', path: suffix => suffix, object: async () => pr(),
-    async request(method, path, body) {
-      this.beforeWrite?.();
-      writes.push({ method, path, body });
-      return { ...pr(), title: body.title, body: body.body };
-    },
-  };
-  const create = new Publisher(store, github, task('create'), async () => {}, [0]);
-  const candidate = { branch, base_branch: 'main', summary, change_title: 'Add screenshots', media, remote_sha: firstHead };
-  await assert.rejects(create.pullRequest(candidate, firstHead), { code: 'pull_request_media_unconfirmed' });
-  assert.deepEqual(writes, []);
-  assert.equal(pullRequestSummaryForProgress(candidate), 'Screenshot\n\nRecording');
-
-  await create.pullRequest({ ...candidate, hosted_media: hosted }, firstHead);
-  assert.deepEqual([writes[0].method, writes[0].path], ['POST', '/pulls']);
-  assert.ok(writes[0].body.body.startsWith(pinned + '\n\n'));
-  assert.doesNotMatch(writes[0].body.body, /workspace:/);
-
-  head = secondHead;
-  const revise = new Publisher(store, github, task('revise'), async () => {}, [0]);
-  const added = { source: '.tmp/revision.png', path: `${'1'.repeat(64)}.png` };
-  const newToken = 'c'.repeat(64);
-  const revision = {
-    pr_number: 7, summary: 'Revision notes\n\n' + pinned + `\n\n![New screenshot](workspace:${added.source})`,
-    change_title: 'Revise screenshots', remote_sha: secondHead, media: [added], hosted_media: { origin, tokens: { [added.path]: newToken } },
-  };
-  await revise.pullRequest(revision, secondHead);
-  assert.deepEqual([writes[1].method, writes[1].path], ['PATCH', '/pulls/7']);
-  const nextPinned = `![New screenshot](${origin}/pr-media/${newToken})`;
-  assert.ok(writes[1].body.body.startsWith('Revision notes\n\n' + pinned + '\n\n' + nextPinned + '\n\n'));
-  assert.doesNotMatch(writes[1].body.body, /workspace:/);
-});
 
 test('runner reads only selected regular files in the task checkout', async t => {
   const root = await mkdtemp(join(tmpdir(), 'pull-request-media-'));
@@ -156,8 +105,8 @@ test('hosting issues independent random links with private bytes and exposes onl
   const asset = async (bytes, format) => ({ source: `asset.${format}`, path: `${sha(bytes)}.${format}`, blob: blobSha(bytes),
     content: await store.trajectories.putBlob(bytes.toString('base64'), 'r') });
   const imageAsset = await asset(png, 'png'), videoAsset = await asset(video, 'mp4');
-  const hosted = await (await preparePullRequestMedia(github, [imageAsset, imageAsset, videoAsset]))();
-  const another = await (await preparePullRequestMedia(github, [imageAsset]))();
+  const hosted = await (await prepareHostedMedia(github, [imageAsset, imageAsset, videoAsset], ['contents', 'pull_requests']))();
+  const another = await (await prepareHostedMedia(github, [imageAsset], ['contents', 'pull_requests']))();
   assert.equal(Object.keys(hosted.tokens).length, 2);
   const token = hosted.tokens[imageAsset.path], videoToken = hosted.tokens[videoAsset.path];
   assert.match(token, /^[a-f0-9]{64}$/);
@@ -194,12 +143,12 @@ test('hosting issues independent random links with private bytes and exposes onl
   assert.equal((await rawRequest(h.admin, path, 'POST')).status, 404);
   assert.deepEqual([...new Set(monitoredPaths)], ['/pr-media']);
   await seed(store, "INSERT INTO repositories VALUES('other','fixture/other','1','a')");
-  await assert.rejects(preparePullRequestMedia({ ...github, repository: { id: 'other' } }, [imageAsset]), { code: 'pull_request_media_corrupt' });
+  await assert.rejects(prepareHostedMedia({ ...github, repository: { id: 'other' } }, [imageAsset], ['contents', 'pull_requests']), { code: 'pull_request_media_corrupt' });
   github.permissions.contents = 'read';
-  await assert.rejects(preparePullRequestMedia(github, [imageAsset]), { code: 'pull_request_media_permission' });
+  await assert.rejects(prepareHostedMedia(github, [imageAsset], ['contents', 'pull_requests']), { code: 'pull_request_media_permission' });
   github.permissions.contents = 'write';
   await store.settings.set('onboarding.public', { origin: 'http://127.0.0.1' });
-  await assert.rejects(preparePullRequestMedia(github, [imageAsset]), { code: 'pull_request_media_origin_missing' });
+  await assert.rejects(prepareHostedMedia(github, [imageAsset], ['contents', 'pull_requests']), { code: 'pull_request_media_origin_missing' });
   await seed(store, "DELETE FROM repositories WHERE id='r'");
   assert.equal((await rawRequest(h.admin, path)).status, 404);
 });

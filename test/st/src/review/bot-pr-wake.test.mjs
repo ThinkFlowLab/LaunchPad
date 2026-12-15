@@ -7,18 +7,21 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
+import { execFileSync } from 'node:child_process';
 import { createHash, generateKeyPairSync } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { harness, setup, account, repository, testPassword } from '../../../fixtures/helpers.mjs';
 import { LocalManager } from '../../../../dist/projects/local-manager.js';
+import { GitCache } from '../../../../dist/agent/git-cache.js';
 import { TaskEngine } from '../../../../dist/agent/engine.js';
 import { configureDispatch } from '../../../../dist/dispatch/worker.js';
 import { setBotWakeRecheckDelaysForTest, carryUnconsumedTaskUpdates } from '../../../../dist/review/bot-pr-wake.js';
 import { appEvents, appPermissions } from '../../../../dist/github/client.js';
 import { accessGaps } from '../../../../dist/app/access.js';
 import { setGrant } from '../../../../dist/tasks/grants.js';
+import { git, gitServer } from '../../../fixtures/git-server.mjs';
 import { scriptedRoles } from '../../../fixtures/scripted-roles.mjs';
 import { botPrGraphql } from '../../../fixtures/bot-pr-graphql.mjs';
 import { seed } from '../../../fixtures/store.mjs';
@@ -27,9 +30,30 @@ import { copyGet, copyAll } from '../../../fixtures/identity-copies.mjs';
 const gitObjHash = (type, data) => createHash('sha1').update(`${type} ${data.length}\0`).update(data).digest('hex');
 
 async function createBotPrWakeFixture(t, { accountType = 'github_app', installationEvents } = {}) {
+  const workDir = mkdtempSync(join(tmpdir(), 'bot-pr-wake-'));
+  const gitRoot = join(workDir, 'git-root');
+  const bareDir = join(gitRoot, 'fixture', 'project-101.git');
+  mkdirSync(bareDir, { recursive: true });
+  git(bareDir, 'init', '--bare', '--initial-branch=main');
+  git(bareDir, 'config', 'http.receivepack', 'true');
+  git(bareDir, 'config', 'uploadpack.allowAnySHA1InWant', 'true');
+  const bareGit = (args, input) => execFileSync('git', ['--git-dir=' + bareDir, ...args], {
+    input,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Fixture',
+      GIT_AUTHOR_EMAIL: 'fixture@example.invalid',
+      GIT_COMMITTER_NAME: 'Fixture',
+      GIT_COMMITTER_EMAIL: 'fixture@example.invalid',
+    },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  }).trim();
+
   const blobs = new Map(), trees = new Map(), commits = new Map();
   const putBlob = content => {
-    const bytes = Buffer.from(content), sha = gitObjHash('blob', bytes);
+    const bytes = Buffer.from(content);
+    const sha = bareGit(['hash-object', '-w', '--stdin'], bytes);
     blobs.set(sha, bytes);
     return sha;
   };
@@ -55,11 +79,10 @@ async function createBotPrWakeFixture(t, { accountType = 'github_app', installat
               size: Buffer.byteLength(content),
             },
     );
-    entries.sort((a, b) => Buffer.compare(Buffer.from(a.name), Buffer.from(b.name)));
-    const treeBuf = Buffer.concat(entries.map(e => Buffer.concat([Buffer.from(`${e.mode} ${e.name}\0`), Buffer.from(e.sha, 'hex')])));
-    const treeSha = gitObjHash('tree', treeBuf);
+    const mktreeInput = entries.map(e => `${e.mode} ${e.type} ${e.sha}\t${e.path}\n`).join('');
+    const treeSha = bareGit(['mktree'], mktreeInput);
     trees.set(treeSha, entries);
-    const sha = gitObjHash('commit', Buffer.from(JSON.stringify({ treeSha, parents, message })));
+    const sha = bareGit(['commit-tree', treeSha, ...parents.flatMap(p => ['-p', p])], message + '\n');
     commits.set(sha, { sha, tree: { sha: treeSha }, parents: parents.map(p => ({ sha: p })), message });
     return sha;
   };
@@ -93,15 +116,42 @@ async function createBotPrWakeFixture(t, { accountType = 'github_app', installat
 
   const subscribedEvents = installationEvents ?? [...appEvents, 'check_run', 'status'];
 
+  const bareRefs = { main: baseSha1, 'bot/issue-42': prHead1, 'bot/task-standalone': pr89Head1 };
+  const lastKnownBareSha = { ...bareRefs };
+  for (const [br, sha] of Object.entries(bareRefs)) bareGit(['update-ref', `refs/heads/${br}`, sha]);
+  const readBareRef = branch => {
+    try { return bareGit(['rev-parse', '--verify', `refs/heads/${branch}`]) || null; } catch { return null; }
+  };
+  const refsProxy = new Proxy(bareRefs, {
+    get(target, prop) {
+      if (typeof prop === 'string') return readBareRef(prop) ?? target[prop];
+      return Reflect.get(target, prop);
+    },
+    set(target, prop, value) {
+      if (typeof prop === 'string' && typeof value === 'string') {
+        target[prop] = value;
+        lastKnownBareSha[prop] = value;
+        bareGit(['update-ref', `refs/heads/${prop}`, value]);
+        return true;
+      }
+      return Reflect.set(target, prop, value);
+    },
+  });
+  const gitHttp = await gitServer(t, gitRoot, () => true);
+  const cloneUrl = `${gitHttp.url}/fixture/project-101.git`;
+
   const state = {
     baseSha1,
     prHead1,
     pr89Head1,
     pr90Head1,
     baseSha2,
+    bareDir,
+    bareGit,
+    readBareRef,
     putCommit,
     commits,
-    refs: { main: baseSha1, 'bot/issue-42': prHead1, 'bot/task-standalone': pr89Head1 },
+    refs: refsProxy,
     pulls: new Map([
       [88, {
         id: 5088,
@@ -215,7 +265,13 @@ async function createBotPrWakeFixture(t, { accountType = 'github_app', installat
       return res.end();
     }
     if (path === '/repositories/101' || path === '/repos/fixture/project-101') {
-      return send({ id: 101, full_name: 'fixture/project-101', owner: { id: 10, login: 'fixture' }, default_branch: 'main' });
+      return send({
+        id: 101,
+        full_name: 'fixture/project-101',
+        owner: { id: 10, login: 'fixture' },
+        default_branch: 'main',
+        ...(state.skippedBlobs.size ? {} : { clone_url: cloneUrl }),
+      });
     }
 
     const prefix = '/repos/fixture/project-101';
@@ -230,11 +286,25 @@ async function createBotPrWakeFixture(t, { accountType = 'github_app', installat
       if (method === 'GET') {
         state.onPullGet?.(num);
         const pr = state.pulls.get(num);
+        if (pr) {
+          const liveHead = readBareRef(pr.head.ref);
+          if (liveHead && liveHead !== lastKnownBareSha[pr.head.ref]) {
+            lastKnownBareSha[pr.head.ref] = liveHead;
+            pr.head.sha = liveHead;
+            pr.mergeable = true;
+            pr.mergeable_state = 'clean';
+          }
+        }
         return send(pr || { message: 'Not Found' }, pr ? 200 : 404);
       }
       if (method === 'PATCH') {
         const pr = state.pulls.get(num);
         if (!pr) return send({ message: 'Not Found' }, 404);
+        const liveHead = readBareRef(pr.head.ref);
+        if (liveHead && liveHead !== lastKnownBareSha[pr.head.ref]) {
+          lastKnownBareSha[pr.head.ref] = liveHead;
+          pr.head.sha = liveHead;
+        }
         Object.assign(pr, { title: body.title ?? pr.title, body: body.body ?? pr.body });
         return send(pr, 200);
       }
@@ -346,31 +416,39 @@ async function createBotPrWakeFixture(t, { accountType = 'github_app', installat
   const modelCalls = [];
   let modelHandler = null;
   const modelServer = createServer(async (req, res) => {
-    let raw = '';
-    for await (const chunk of req) raw += chunk;
-    const body = JSON.parse(raw);
-    modelCalls.push(body);
-    let reply = modelHandler ? await modelHandler(body, modelCalls.length - 1) : null;
-    if (!reply) reply = modelQueue.shift();
-    if (!reply) throw new Error(`Unexpected model request #${modelCalls.length}: ${JSON.stringify(body.messages?.at(-1)).slice(0, 300)}`);
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({
-      id: 'chatcmpl-' + modelCalls.length,
-      choices: [{ index: 0, message: reply, finish_reason: reply.tool_calls ? 'tool_calls' : 'stop' }],
-      usage: { prompt_tokens: 50, completion_tokens: 20, total_tokens: 70 },
-    }));
+    try {
+      let raw = '';
+      for await (const chunk of req) raw += chunk;
+      const body = JSON.parse(raw);
+      modelCalls.push(body);
+      let reply = modelHandler ? await modelHandler(body, modelCalls.length - 1) : null;
+      if (!reply) reply = modelQueue.shift();
+      if (!reply) throw new Error(`Unexpected model request #${modelCalls.length}: ${JSON.stringify(body.messages?.at(-1)).slice(0, 300)}`);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        id: 'chatcmpl-' + modelCalls.length,
+        choices: [{ index: 0, message: reply, finish_reason: reply.tool_calls ? 'tool_calls' : 'stop' }],
+        usage: { prompt_tokens: 50, completion_tokens: 20, total_tokens: 70 },
+      }));
+    } catch (err) {
+      console.error('[bot-pr-wake modelServer]', err?.message || err);
+      if (!res.writableEnded) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: String(err?.message || err) } }));
+      }
+    }
   });
   modelServer.listen(0, '127.0.0.1');
   await once(modelServer, 'listening');
   const modelUrl = `http://127.0.0.1:${modelServer.address().port}/v1`;
 
-  const workDir = mkdtempSync(join(tmpdir(), 'bot-pr-wake-'));
-  const localManager = new LocalManager('101', workDir);
+  const localManager = new LocalManager('101', join(workDir, 'computer'));
+  const gitCache = new GitCache(join(workDir, 'git-cache'));
 
   let engine;
   configureDispatch(null);
   const h = await harness(undefined, localManager, store => {
-    engine = new TaskEngine(store, localManager, githubUrl);
+    engine = new TaskEngine(store, localManager, githubUrl, gitCache);
     return { engine, githubUrl };
   });
   t.after(async () => {
@@ -982,13 +1060,10 @@ test('continue_task merges mid-run conflict & check failure into running task, r
     }
     if (workerTurn === 2) {
       secondTurnMessages = body.messages;
-      // Attempt 1: try calling `open_pull_request` with ZERO edits while PR conflicts with `baseSha2` -> MUST be refused!
-      return toolCall('dev_premature_no_edit', 'open_pull_request', {
-        change_title: 'premature no-edit attempt',
-        summary: 'Did not edit anything yet.',
+      // Attempt 1: try calling `push_bot_branch` with ZERO commits while PR conflicts with `baseSha2` -> MUST be refused (`conflict_not_integrated`)!
+      return toolCall('dev_premature_no_edit', 'push_bot_branch', {
+        summary: 'Did not merge conflict base yet.',
         test_command: 'node --test calc.test.mjs',
-        artifacts: [{ path: 'calc.mjs', description: 'Unchanged' }],
-        evidence: [],
       });
     }
     if (workerTurn === 3) {
@@ -1000,48 +1075,56 @@ test('continue_task merges mid-run conflict & check failure into running task, r
     if (workerTurn === 4) {
       const baseOnlyOut = String(body.messages.at(-1)?.content || '');
       assert.match(baseOnlyOut, /version = 2/, 'late conflict base commit was transferred into the running workspace');
-      // Write a file with unresolved conflict markers -> `open_pull_request` MUST refuse (`conflict_markers_present`)!
-      return toolCall('dev_write_calc_markers', 'write_file', {
-        path: 'calc.mjs',
-        content: '<<<<<<< HEAD\nexport const mul = (a, b) => a * b;\n=======\nexport const sub = (a, b) => a - b;\n>>>>>>> bot-conflict-base\n',
+      // Commit a merge with unresolved conflict markers -> `push_bot_branch` MUST refuse (`conflict_markers_present`)!
+      return toolCall('dev_commit_markers', 'run_command', {
+        command: [
+          '{ git merge --no-commit bot-conflict-base; rc=$?; [ "$rc" -le 1 ]; }',
+          `printf '<<<<<<< HEAD\\nexport const mul = (a, b) => a * b;\\n=======\\nexport const sub = (a, b) => a - b;\\n>>>>>>> bot-conflict-base\\n' > calc.mjs`,
+          'git add -A',
+          'git -c user.name=Fixture -c user.email=fixture@example.invalid commit -m "bad merge with conflict markers"',
+        ].join(' && '),
       });
     }
     if (workerTurn === 5) {
-      return toolCall('dev_try_markers', 'open_pull_request', {
-        change_title: 'unresolved markers',
+      return toolCall('dev_try_markers', 'push_bot_branch', {
         summary: 'Left conflict markers in calc.mjs.',
         test_command: 'node --test calc.test.mjs',
-        artifacts: [{ path: 'calc.mjs', description: 'Calc' }],
-        evidence: [],
       });
     }
     if (workerTurn === 6) {
       const markersMsg = String(body.messages.at(-1)?.content || '');
       repairReasons.push(markersMsg);
-      return toolCall('dev_write_calc', 'write_file', {
-        path: 'calc.mjs',
-        content: 'export const add = (a, b) => Number(a) + Number(b);\nexport const sub = (a, b) => a - b;\nexport const mul = (a, b) => a * b;\n',
+      return toolCall('dev_resolve_merge', 'run_command', {
+        command: [
+          'git reset --hard HEAD~1',
+          '{ git merge --no-commit bot-conflict-base; rc=$?; [ "$rc" -le 1 ]; }',
+          `printf 'export const add = (a, b) => Number(a) + Number(b);\\nexport const sub = (a, b) => a - b;\\nexport const mul = (a, b) => a * b;\\n' > calc.mjs`,
+          `printf "import test from 'node:test';\\nimport assert from 'node:assert/strict';\\nimport { add, sub, mul } from './calc.mjs';\\ntest('all', () => { assert.equal(add(2, 3), 5); assert.equal(sub(5, 3), 2); assert.equal(mul(2, 3), 6); });\\n" > calc.test.mjs`,
+          'node --test calc.test.mjs',
+          'git add -A',
+          'git -c user.name=Fixture -c user.email=fixture@example.invalid commit -m "fix: resolve main conflict and unit test failure"',
+        ].join(' && '),
       });
     }
     if (workerTurn === 7) {
-      return toolCall('dev_write_test', 'write_file', {
-        path: 'calc.test.mjs',
-        content: "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add, sub, mul } from './calc.mjs';\ntest('all', () => { assert.equal(add(2, 3), 5); assert.equal(sub(5, 3), 2); assert.equal(mul(2, 3), 6); });\n",
+      return toolCall('dev_push_merge', 'push_bot_branch', {
+        summary: 'Integrated main (`sub` and `main-only.mjs`) with `mul` and verified all unit tests pass.',
+        test_command: 'node --test calc.test.mjs',
       });
     }
     if (workerTurn === 8) {
-      return toolCall('dev_write_main_only', 'write_file', {
-        path: 'main-only.mjs',
-        content: 'export const version = 2;\n',
+      const pushed = JSON.parse(String(body.messages.at(-1)?.content || '{}'));
+      assert.equal(pushed.ok, true, JSON.stringify(pushed));
+      assert.equal(pushed.forced, false);
+      return toolCall('dev_patch_pr', 'github_write', {
+        method: 'PATCH',
+        path: '/pulls/88',
+        body: { title: 'fix: resolve main conflict and unit test failure', body: `Fixes #42\n\nMerged main at \`${pushed.remote_sha}\`.` },
+        key: 'update-pr-88-merge',
       });
     }
-    if (workerTurn === 9) {
-      return toolCall('dev_cmd', 'run_command', { command: 'node --test calc.test.mjs' });
-    }
-    return toolCall('dev_open_pr', 'open_pull_request', {
-      change_title: 'fix: resolve main conflict and unit test failure',
+    return toolCall('dev_finish', 'submit_report', {
       summary: 'Integrated main (`sub` and `main-only.mjs`) with `mul` and verified all unit tests pass.',
-      test_command: 'node --test calc.test.mjs',
       artifacts: [{ path: 'calc.mjs', description: 'Merged calc helpers' }, { path: 'main-only.mjs', description: 'Preserved main addition' }],
       evidence: [{ source: 'node --test calc.test.mjs', result: 'pass' }],
     });
@@ -1107,18 +1190,18 @@ test('continue_task merges mid-run conflict & check failure into running task, r
   assert.match(injectedMsg.content, /typecheck/);
 
   assert.equal(repairReasons.length, 2, 'both no-edit conflict publish and conflict-marker publish were refused');
-  assert.match(repairReasons[0], /tree_unchanged_from_pr_head/);
-  assert.match(repairReasons[1], /conflict_markers_present.*calc\.mjs/);
+  assert.match(repairReasons[0], /conflict_not_integrated/);
+  assert.match(repairReasons[1], /Unresolved Git merge conflict markers.*calc\.mjs/i);
 
   const devTask = copyGet(h.store, "SELECT * FROM tasks WHERE repository_id='101' AND kind='task.request' AND id NOT IN ('src-issue-42','bot-task-standalone')");
   assert.equal(devTask.status, 'pr_opened', JSON.stringify([devTask.status, devTask.error_code]));
-  assert.equal(state.createdCommits.length, 1, 'only the verified merge commit was created');
-  assert.deepEqual(state.createdCommits[0].parents, [state.baseSha2, state.prHead1]);
-  assert.equal(state.refUpdates[0].force, false);
-  assert.equal(copyGet(h.store, "SELECT sha FROM bot_pull_requests WHERE repository_id='101' AND number=88").sha, state.createdCommits[0].sha);
+  const newHead = state.readBareRef('bot/issue-42');
+  assert.notEqual(newHead, state.prHead1, 'bot/issue-42 advanced with verified merge commit');
+  const mergeParents = state.bareGit(['show', '-s', '--format=%P', newHead]).split(/\s+/).filter(Boolean);
+  assert.deepEqual([...mergeParents].sort(), [state.baseSha2, state.prHead1].sort(), '2-parent merge commit integrates both PR head and baseSha2');
+  assert.equal(copyGet(h.store, "SELECT sha FROM bot_pull_requests WHERE repository_id='101' AND number=88").sha, newHead);
 
   // 3. Verify late/unconsumed carry-over carries BOTH unconsumed conflict/check updates AND late comment updates!
-  const newHead = state.createdCommits[0].sha;
   const baseSha3 = state.putCommit({ 'extra.txt': 'v3\n' }, [state.baseSha2], 'main v3');
   await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,head_sha,review_update_cursor,claim_token,created_at,updated_at) VALUES('late-task','101','task.request','running','Late test',?,88,?,0,'tok',?,?)",
     JSON.stringify({ generic: true, target: { type: 'pr', number: 88 }, executor_role: 'dev' }),
@@ -1257,27 +1340,35 @@ test('conflict-base import fails closed on skipped base blobs, resolves >4-hop b
     }
     if (devTurn === 2) {
       sixHopRefusals.push(String(body.messages.at(-1)?.content || ''));
-      return toolCall('w1', 'write_file', { path: 'calc.mjs', content: 'export const add = (a, b) => Number(a) + Number(b);\nexport const sub = (a, b) => a - b;\nexport const mul = (a, b) => a * b;\n' });
+      return toolCall('merge_6hop', 'run_command', {
+        command: [
+          '{ git merge --no-commit bot-conflict-base; rc=$?; [ "$rc" -le 1 ]; }',
+          `printf 'export const add = (a, b) => Number(a) + Number(b);\\nexport const sub = (a, b) => a - b;\\nexport const mul = (a, b) => a * b;\\n' > calc.mjs`,
+          `printf "import test from 'node:test';\\nimport assert from 'node:assert/strict';\\nimport { add, sub, mul } from './calc.mjs';\\ntest('all', () => { assert.equal(add(2, 3), 5); assert.equal(sub(5, 3), 2); assert.equal(mul(2, 3), 6); });\\n" > calc.test.mjs`,
+          'node --test calc.test.mjs',
+          'git add -A',
+          'git -c user.name=Fixture -c user.email=fixture@example.invalid commit -m "fix: integrate full 6-hop main history"',
+        ].join(' && '),
+      });
     }
     if (devTurn === 3) {
-      return toolCall('w2', 'write_file', { path: 'calc.test.mjs', content: "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add, sub, mul } from './calc.mjs';\ntest('all', () => { assert.equal(add(2, 3), 5); assert.equal(sub(5, 3), 2); assert.equal(mul(2, 3), 6); });\n" });
+      return toolCall('push_6hop', 'push_bot_branch', {
+        summary: 'Integrated all 6 hops of main including hop1-only.mjs and hop6-asset.bin.',
+        test_command: 'node --test calc.test.mjs',
+      });
     }
     if (devTurn === 4) {
-      return toolCall('w3', 'write_file', { path: 'hop5.txt', content: 'commit 5\n' });
+      const pushed = JSON.parse(String(body.messages.at(-1)?.content || '{}'));
+      assert.equal(pushed.ok, true, JSON.stringify(pushed));
+      return toolCall('patch_6hop', 'github_write', {
+        method: 'PATCH',
+        path: '/pulls/88',
+        body: { title: 'fix: integrate full 6-hop main history', body: `Integrated 6 hops at \`${pushed.remote_sha}\`.` },
+        key: 'update-pr-88-6hop',
+      });
     }
-    if (devTurn === 5) {
-      return toolCall('w4', 'write_file', { path: 'hop6-asset.bin', content: 'important-base-asset-v6\n' });
-    }
-    if (devTurn === 6) {
-      return toolCall('w5', 'write_file', { path: 'hop1-only.mjs', content: 'export const hop = 1;\n' });
-    }
-    if (devTurn === 7) {
-      return toolCall('t1', 'run_command', { command: 'node --test calc.test.mjs' });
-    }
-    return toolCall('pub_ok', 'open_pull_request', {
-      change_title: 'fix: integrate full 6-hop main history',
+    return toolCall('pub_ok', 'submit_report', {
       summary: 'Integrated all 6 hops of main including hop1-only.mjs and hop6-asset.bin.',
-      test_command: 'node --test calc.test.mjs',
       artifacts: [{ path: 'calc.mjs', description: 'calc' }, { path: 'hop1-only.mjs', description: 'hop1' }],
       evidence: [{ source: 'node --test calc.test.mjs', result: 'pass' }],
     });
@@ -1309,7 +1400,7 @@ test('conflict-base import fails closed on skipped base blobs, resolves >4-hop b
 
   // Unblock the blob and let the retry run: now the >4-hop LCA (`baseSha1`) is found, `hop1-only.mjs` is enforced, and merge succeeds!
   state.skippedBlobs.clear();
-  await seed(h.store, "UPDATE tasks SET next_run_at=0 WHERE id=?", pausedTask.id);
+  await seed(h.store, "UPDATE tasks SET workspace_id=NULL, phase='prepare', next_run_at=0 WHERE id=?", pausedTask.id);
   const finishDeadline = Date.now() + 10000;
   while (Date.now() < finishDeadline) {
     await engine.tick();
@@ -1324,8 +1415,10 @@ test('conflict-base import fails closed on skipped base blobs, resolves >4-hop b
   assert.equal(finalTask.status, 'pr_opened', JSON.stringify(finalTask));
   assert.equal(sixHopRefusals.length, 1, '6-hop conflict base was imported into workspace');
   assert.match(sixHopRefusals[0], /hop = 1/);
-  assert.equal(state.createdCommits.length, 1);
-  assert.deepEqual(state.createdCommits[0].parents, [base6Sha, state.prHead1]);
+  const head6Hop = state.readBareRef('bot/issue-42');
+  assert.notEqual(head6Hop, state.prHead1);
+  const parents6Hop = state.bareGit(['show', '-s', '--format=%P', head6Hop]).split(/\s+/).filter(Boolean);
+  assert.deepEqual([...parents6Hop].sort(), [base6Sha, state.prHead1].sort());
 
   // 3. Verify `carryUnconsumedTaskUpdates` skips comments already carried by `carryRevisionRequests` (`revision.carried:<taskId>`).
   await seed(h.store, `INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,state,created_at)
@@ -1335,7 +1428,7 @@ test('conflict-base import fails closed on skipped base blobs, resolves >4-hop b
   );
   await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,head_sha,review_update_cursor,claim_token,created_at,updated_at) VALUES('dedup-task','101','task.request','pr_opened','Dedup test',?,88,?,0,'tok',?,?)",
     JSON.stringify({ generic: true, target: { type: 'pr', number: 88 }, executor_role: 'dev' }),
-    state.createdCommits[0].sha,
+    head6Hop,
     new Date().toISOString(),
     new Date().toISOString(),
   );
@@ -1349,7 +1442,7 @@ test('conflict-base import fails closed on skipped base blobs, resolves >4-hop b
       comment: { id: 9988, body: 'Already carried by carryRevisionRequests', user: { login: 'alice' } },
     }),
   );
-  await carryUnconsumedTaskUpdates(h.store, 'dedup-task', state.createdCommits[0].sha);
+  await carryUnconsumedTaskUpdates(h.store, 'dedup-task', head6Hop);
   assert.equal(
     copyGet(h.store, "SELECT count(*) n FROM dispatch_events WHERE event_key LIKE '101:carried:dedup-task:%'").n,
     0,
@@ -1443,57 +1536,67 @@ test('workspace_verify_merge rejects unmerged index & conflict markers while all
       });
     }
     if (turn === 2) {
-      return toolCall('t2_try_unmerged', 'open_pull_request', {
-        change_title: 'unmerged index attempt',
-        summary: 'Tried publishing with unresolved merge index.',
+      return toolCall('t2_try_unmerged', 'push_bot_branch', {
+        summary: 'Tried pushing with unresolved merge index.',
         test_command: 'node --test calc.test.mjs',
-        artifacts: [{ path: 'calc.mjs', description: 'calc' }],
-        evidence: [],
       });
     }
     // 2. Abort merge, checkout `bot-conflict-base` (single linear rebase dropping stray `pr-extra-stale.mjs`!),
-    //    leave conflict markers in `calc.mjs` -> MUST be refused (`conflict_markers_present`).
+    //    commit conflict markers in `calc.mjs` -> MUST be refused (`push_preflight_failed` / `conflict_markers_present`).
     if (turn === 3) {
       refusals.push(JSON.parse(String(body.messages.at(-1)?.content || '{}')));
-      return toolCall('t3_checkout_base', 'run_command', { command: 'git merge --abort && git checkout -f bot-conflict-base' });
-    }
-    if (turn === 4) {
-      return toolCall('t4_write_markers', 'write_file', {
-        path: 'calc.mjs',
-        content: '<<<<<<< HEAD\nexport const sub = (a, b) => a - b;\n=======\nexport const mul = (a, b) => a * b;\n>>>>>>> pr\n',
+      return toolCall('t3_checkout_base_markers', 'run_command', {
+        command: [
+          'git merge --abort',
+          'git checkout -f bot-conflict-base',
+          `printf '<<<<<<< HEAD\\nexport const sub = (a, b) => a - b;\\n=======\\nexport const mul = (a, b) => a * b;\\n>>>>>>> pr\\n' > calc.mjs`,
+          'git add calc.mjs',
+          'git -c user.name=Fixture -c user.email=fixture@example.invalid commit -m "rebase with conflict markers"',
+        ].join(' && '),
       });
     }
-    if (turn === 5) {
-      return toolCall('t5_try_markers', 'open_pull_request', {
-        change_title: 'rebase with conflict markers',
+    if (turn === 4) {
+      return toolCall('t4_try_markers', 'push_bot_branch', {
+        force_with_lease: true,
         summary: 'Left markers in calc.mjs.',
         test_command: 'node --test calc.test.mjs',
-        artifacts: [{ path: 'calc.mjs', description: 'calc' }],
-        evidence: [],
       });
     }
     // 3. Cleanly rebuild only the intended PR changes on top of `bot-conflict-base` (dropping `pr-extra-stale.mjs`!),
-    //    run tests, and deliver as a single linear commit (`parents: [conflictBase]`, `force: true` on bot branch).
-    if (turn === 6) {
+    //    run tests, and push as a single linear commit (`parents: [conflictBase]`, `force_with_lease: true` on bot branch).
+    if (turn === 5) {
       refusals.push(JSON.parse(String(body.messages.at(-1)?.content || '{}')));
-      return toolCall('t6_clean_calc', 'write_file', {
-        path: 'calc.mjs',
-        content: 'export const add = (a, b) => Number(a) + Number(b);\nexport const sub = (a, b) => a - b;\nexport const mul = (a, b) => a * b;\n',
+      return toolCall('t5_clean_rebase', 'run_command', {
+        command: [
+          'git reset --hard HEAD~1',
+          `printf 'export const add = (a, b) => Number(a) + Number(b);\\nexport const sub = (a, b) => a - b;\\nexport const mul = (a, b) => a * b;\\n' > calc.mjs`,
+          `printf "import test from 'node:test';\\nimport assert from 'node:assert/strict';\\nimport { add, sub, mul } from './calc.mjs';\\ntest('all', () => { assert.equal(add(2, 3), 5); assert.equal(sub(5, 3), 2); assert.equal(mul(2, 3), 6); });\\n" > calc.test.mjs`,
+          'node --test calc.test.mjs',
+          'git add calc.mjs calc.test.mjs',
+          'git -c user.name=Fixture -c user.email=fixture@example.invalid commit -m "fix: rebase PR #88 cleanly onto main"',
+        ].join(' && '),
+      });
+    }
+    if (turn === 6) {
+      return toolCall('t6_push_rebased', 'push_bot_branch', {
+        force_with_lease: true,
+        summary: 'Rebased onto latest main as a single linear commit without stray files.',
+        test_command: 'node --test calc.test.mjs',
       });
     }
     if (turn === 7) {
-      return toolCall('t7_clean_test', 'write_file', {
-        path: 'calc.test.mjs',
-        content: "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add, sub, mul } from './calc.mjs';\ntest('all', () => { assert.equal(add(2, 3), 5); assert.equal(sub(5, 3), 2); assert.equal(mul(2, 3), 6); });\n",
+      const pushed = JSON.parse(String(body.messages.at(-1)?.content || '{}'));
+      assert.equal(pushed.ok, true, JSON.stringify(pushed));
+      assert.equal(pushed.forced, true, 'rebased bot branch must report forced: true');
+      return toolCall('t7_patch_pr', 'github_write', {
+        method: 'PATCH',
+        path: '/pulls/88',
+        body: { title: 'fix: rebase PR #88 cleanly onto main', body: `Rebased cleanly at \`${pushed.remote_sha}\`.` },
+        key: 'update-pr-88-rebased',
       });
     }
-    if (turn === 8) {
-      return toolCall('t8_run_tests', 'run_command', { command: 'node --test calc.test.mjs' });
-    }
-    return toolCall('t9_publish_rebased', 'open_pull_request', {
-      change_title: 'fix: rebase PR #88 cleanly onto main',
+    return toolCall('t8_finish_rebased', 'submit_report', {
       summary: 'Rebased onto latest main as a single linear commit without stray files.',
-      test_command: 'node --test calc.test.mjs',
       artifacts: [{ path: 'calc.mjs', description: 'Clean rebased calc' }],
       evidence: [{ source: 'node --test calc.test.mjs', result: 'pass' }],
     });
@@ -1519,13 +1622,16 @@ test('workspace_verify_merge rejects unmerged index & conflict markers while all
   }
 
   assert.equal(refusals.length, 2, 'unmerged index and conflict markers were refused before any write');
-  for (const r of refusals) assert.equal(r.code, 'conflict_not_integrated');
-  assert.equal(JSON.parse(refusals[0].detail).reason, 'unmerged_index');
-  assert.equal(JSON.parse(refusals[1].detail).reason, 'conflict_markers_present');
+  assert.equal(refusals[0].error, 'unmerged_index');
+  assert.equal(refusals[1].error, 'push_preflight_failed');
+  assert.match(JSON.stringify(refusals[1]), /Unresolved Git merge conflict markers/i);
 
   const devTask = copyGet(h.store, "SELECT status,error_code FROM tasks WHERE repository_id='101' AND kind='task.request' AND id NOT IN ('src-issue-42','bot-task-standalone')");
   assert.equal(devTask.status, 'pr_opened', JSON.stringify(devTask));
-  assert.equal(state.createdCommits.length, 1);
-  assert.deepEqual(state.createdCommits[0].parents, [conflictBase], 'rebased PR published a single linear commit on conflictBase');
-  assert.equal(state.refUpdates[0].force, true, 'bot-owned branch updated with force-with-lease after expected_sha CAS check');
+  const rebasedHead = state.readBareRef('bot/issue-42');
+  assert.notEqual(rebasedHead, prSubHead);
+  const rebasedParents = state.bareGit(['show', '-s', '--format=%P', rebasedHead]).split(/\s+/).filter(Boolean);
+  assert.deepEqual(rebasedParents, [conflictBase], 'rebased PR published a single linear commit on conflictBase');
+  const rebasedTreeFiles = state.bareGit(['ls-tree', '-r', '--name-only', rebasedHead]).split('\n').filter(Boolean);
+  assert.ok(!rebasedTreeFiles.includes('pr-extra-stale.mjs'), 'rebase dropped stray stale file');
 });

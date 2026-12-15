@@ -23,12 +23,9 @@ test('a revision people asked for runs without review findings, sees their comme
       if (req.type === 'workspace_agent_start') return { ok: true, result: { started: true } };
       if (req.type === 'workspace_agent_poll') {
         // The revision decides the comment is a question: it answers in its summary and leaves the tree unchanged.
-        return { ok: true, result: { state: 'completed', result: { submitted: true, submission_name: 'open_pull_request', submission: {
-          summary: 'An empty line ends the record by design (README, "Records"); no change.\n\n![Example](workspace:.tmp/example.png)',
-          change_title: 'Answer empty line question',
+        return { ok: true, result: { state: 'completed', result: { submitted: true, submission_name: 'submit_report', submission: {
+          summary: 'An empty line ends the record by design (README, "Records"); no change.',
           artifacts: [],
-          media: ['.tmp/example.png'],
-          test_command: 'node --test',
         } } } };
       }
       if (req.type === 'workspace_finalize') return { ok: true, result: { tree_sha: 'b'.repeat(40), files: [] } };
@@ -53,9 +50,7 @@ test('a revision people asked for runs without review findings, sees their comme
   // The answer reaches the person on the pull request (the fixture serves the conversation of #1).
   assert.equal(h.comments.length, 1);
   assert.match(h.comments[0].body, /^Answering @alice \(https:\/\/github\.invalid\/pull\/1#issuecomment-301\): no code change\.\n\nAn empty line ends the record by design/);
-  assert.match(h.comments[0].body, /\n\nExample(?:\n|$)/);
-  assert.doesNotMatch(h.comments[0].body, /workspace:/);
-  assert.match(JSON.parse(task.result).summary, /\n\nExample$/);
+  assert.match(JSON.parse(task.result).summary, /An empty line ends the record by design/);
 });
 
 test('a comment continued into a revision after it prepared goes back to the Manager when the revision ends (#1104 review)', async t => {
@@ -71,11 +66,9 @@ test('a comment continued into a revision after it prepared goes back to the Man
           const input = JSON.parse(copyGet(h.store, 'SELECT input FROM tasks WHERE id=?', h.taskId).input);
           await seed(h.store, 'UPDATE tasks SET input=? WHERE id=?', JSON.stringify({ ...input, revision: { ...input.revision, requests: [...input.revision.requests, later] } }), h.taskId);
         }
-        return { ok: true, result: { state: 'completed', result: { submitted: true, submission_name: 'open_pull_request', submission: {
+        return { ok: true, result: { state: 'completed', result: { submitted: true, submission_name: 'submit_report', submission: {
           summary: 'An empty line ends the record by design; no change.',
-          change_title: 'Answer empty line question',
           artifacts: [],
-          test_command: 'node --test',
         } } } };
       }
       if (call.type === 'workspace_finalize') return { ok: true, result: { tree_sha: 'b'.repeat(40), files: [] } };

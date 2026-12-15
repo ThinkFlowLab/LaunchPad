@@ -1,4 +1,4 @@
-import { readDevelopmentCandidate } from '../storage/task-payload-blobs.js';
+import { savedDevelopmentCandidate } from './repo/reads.js';
 import type {Workspace} from '../agent/workspace.js';
 import { storedInput, taskInput } from '../storage/payloads.js';
 import {stop,sha} from '../agent/common.js';
@@ -29,7 +29,7 @@ export async function requestIntegration(s:Store,task:Row,base:string,reason:str
   await s.pg.sql`SELECT pg_advisory_xact_lock(hashtextextended(${'task:'+task.id},0))`;
   const latest=await readTask(s,task.id,true);
   if(!latest)return fail(404,'task_not_found');
-  const candidate=await readDevelopmentCandidate(s,String(task.id));
+  const candidate=await savedDevelopmentCandidate(s,String(task.id));
   const source=candidate?.source_workspace_id??latest.workspace_id;
   if(!candidate?.local_sha||!candidate.tree_sha||!candidate.source_tree||!source)fail(409,'integration_snapshot_unavailable');
   const input=taskInput(s, latest.input);

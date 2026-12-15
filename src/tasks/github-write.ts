@@ -10,7 +10,7 @@ import { collectPullRequestMedia, commentMediaSchema, planMarkdownMedia, publish
 import { githubWrite, type WriteCheck } from '../github/write.js';
 import { taskActingRole, taskWriteTier } from './management.js';
 import { effectiveWrites, grantedWrites, heldWriteRefusal, waitForPermission, waitsForPermission } from './grants.js';
-import { pullRequestRefusal } from './pull-request.js';
+import { assertRequestPullRequest, pullRequestRefusal, softwareRequest } from './pull-request.js';
 import { scheduledIssueOperationAllowed } from './schedule-write.js';
 import { Publisher, publicationScope } from '../github/publisher.js';
 import { inlineLocation, reviewConclusions } from '../review/findings.js';
@@ -41,6 +41,9 @@ export function taskGithubWrite(store: Store, task: Row, redactor: Redactor, gua
     const repository = (await readRepository(store, String(task.repository_id)))!;
     const workspace = getWorkspace?.();
     const role = await taskActingRole(store, task);
+    const scopedCheck = softwareRequest(task)
+      ? await checkScopedPullRequestWrite(store, task, repository, args)
+      : ({ allowed: false, detail: '' } as const);
     return githubWrite(
       {
         store,
@@ -51,7 +54,13 @@ export function taskGithubWrite(store: Store, task: Row, redactor: Redactor, gua
         scope,
         actor: { kind: 'task', role, task_id: String(task.id) },
         tier: () => taskWriteTier(store, task),
-        allowed: check => taskWriteAllowed(store, task, check),
+        allowed: async check => {
+          if (await taskWriteAllowed(store, task, check)) return true;
+          if (check.resource === 'pull_requests' && scopedCheck.allowed) {
+            return assertRequestPullRequest(store, task).then(() => true, () => false);
+          }
+          return false;
+        },
         ...(workspace ? { collectMedia: (paths: string[]) => collectPullRequestMedia(workspace, paths) } : {}),
       },
       args,

@@ -10,7 +10,6 @@ import {execFileSync} from 'node:child_process';
 import {Workspace} from '../../../../dist/agent/workspace.js';
 import {blobSha,Redactor,TaskError,treeSha,describeEntries} from '../../../../dist/agent/common.js';
 import {GitHub} from '../../../../dist/github/client.js';
-import {Publisher} from '../../../../dist/github/publisher.js';
 import {treeHash} from '../../../fixtures/agent-server.mjs';
 import {emptyRepositoryFixture} from '../../../fixtures/empty-repository-helpers.mjs';
 import {randomWorkspaceId} from '../../../fixtures/helpers.mjs';
@@ -129,16 +128,6 @@ test('preparing 250 files records starts, progress and skipped paths before fina
     assert.ok(!JSON.stringify(f.logs).includes(data.toString()));
   }finally{release.resolve();await preparing;}
   assert.equal(f.logs.at(-1).type,'snapshot');assert.equal(f.logs.at(-1).files,250);
-});
-
-test('candidate transfer reuses unchanged upstream blobs and has no 32 MiB total cap',async()=>{
-  const data=Buffer.alloc(17*1024*1024,120),file=entry('large.bin',data),unchanged=entry('original.bin',Buffer.from('unchanged-upstream')),renamed={...unchanged,path:'moved.bin'};
-  const workspace=new Workspace(null,null,{},new Redactor(),async()=>{},()=>{}),calls=[];
-  workspace.call=async(_key,request)=>{calls.push(request);return {base64:data.subarray(request.offset,request.offset+30000).toString('base64')};};
-  const files=await workspace.contents([unchanged,renamed,file,{...file,path:'second.bin'}],[unchanged]);
-  assert.equal(files[0].base64,undefined);assert.equal(files[1].base64,undefined,'renamed upstream blob reuses existing sha without transfer');assert.equal(files.length,4);
-  assert.equal(Buffer.from(files[2].base64,'base64').length+Buffer.from(files[3].base64,'base64').length,34*1024*1024);
-  assert.equal(calls.filter(request=>request.offset===0).length,2);
 });
 
 test('snapshot blob downloads bypass the 48 MiB JSON cap while ordinary responses and permission errors remain bounded',async t=>{
@@ -265,53 +254,4 @@ test('failed, waiting and retry-wait details show reasons in the timeline and si
     assert.ok(text(progress).includes('Skipped vendor/module: mode 160000'));assert.equal(page.$('timeline').children.length,2);
     page.run('taskView.close(); clearTimeout(taskTimer);');
   }
-});
-
-test('publishing a partial snapshot preserves excluded upstream paths and verifies the complete remote tree',async t=>{
-  const h=await emptyRepositoryFixture(t),data=Buffer.from('changed'),file=entry('src/changed.txt',data),deleted=entry('delete.txt',Buffer.from('old'));
-  const skipped=[{path:'vendor/module',mode:'160000',sha:'b'.repeat(40)},{path:'weights/huge.bin',mode:'100644',sha:'c'.repeat(40)}],expected=treeHash([file,...skipped]);
-  const branch='bot/issue-1-snapshot',source='d'.repeat(40),writes=[];
-  await seed(h.store, 'INSERT INTO bot_branches VALUES(?,?,?)', '101', branch, h.taskId);
-  const github={defaultBranch:'main',path:path=>path,authorEmail:()=> '999+fixture-bot@users.noreply.github.com',ref:async()=>writes.some(w=>w.path==='/git/refs')?{object:{sha:'e'.repeat(40)}}:null,
-    async request(_method,path,body){writes.push({path,body});if(path==='/git/blobs')return {sha:file.sha};if(path==='/git/trees')return {sha:expected};if(path==='/git/commits')return {sha:'e'.repeat(40),tree:{sha:expected}};if(path==='/git/refs')return {object:{sha:'e'.repeat(40)}};assert.fail(path);}};
-  const candidate={branch,owner_task_id:h.taskId,files:[{...file,base64:data.toString('base64')}],skipped_files:skipped,snapshot_files:[deleted],source_tree:source,tree_sha:treeHash([file]),base_sha:commit,date:new Date().toISOString(),summary:'Update source',test_command:'true',validation:{source:'agent',skipped:true,command:'true'}};
-  const publisher=new Publisher(h.store,github,copyGet(h.store, 'SELECT * FROM tasks WHERE id=?',h.taskId),async()=>{});
-  assert.equal(await publisher.branch(candidate),'e'.repeat(40));
-  const request=writes.find(write=>write.path==='/git/trees').body;assert.equal(request.base_tree,source);
-  assert.ok(request.tree.some(item=>item.path===deleted.path&&item.sha===null));assert.ok(!request.tree.some(item=>item.path.startsWith('vendor/')||item.path.startsWith('weights/')));
-  assert.equal(writes.find(write=>write.path==='/git/commits').body.tree,expected);
-  assert.equal(treeSha([file,...skipped]),expected);
-});
-
-// Publish a candidate through a GitHub double whose tree answers come from `trees` in order.
-async function publishTree(t,{files,snapshot,trees}){
-  const h=await emptyRepositoryFixture(t),branch='bot/issue-1-tree',source='d'.repeat(40),writes=[];
-  await seed(h.store, 'INSERT INTO bot_branches VALUES(?,?,?)', '101', branch, h.taskId);
-  const expected=treeHash(files),answers=[...trees(expected)];
-  const github={defaultBranch:'main',path:path=>path,authorEmail:()=> '999+fixture-bot@users.noreply.github.com',ref:async()=>writes.some(w=>w.path==='/git/refs')?{object:{sha:'e'.repeat(40)}}:null,
-    async request(_method,path,body){writes.push({path,body});if(path==='/git/blobs')return {sha:body.sha||files.find(f=>f.base64===body.content).sha};
-      if(path==='/git/trees')return {sha:answers.shift()};if(path==='/git/commits')return {sha:'e'.repeat(40),tree:{sha:expected}};if(path==='/git/refs')return {object:{sha:'e'.repeat(40)}};assert.fail(path);}};
-  const candidate={branch,owner_task_id:h.taskId,files,skipped_files:[],snapshot_files:snapshot,source_tree:source,tree_sha:expected,base_sha:commit,date:new Date().toISOString(),
-    summary:'Update source',test_command:'true',validation:{source:'agent',skipped:true,command:'true'}};
-  await new Publisher(h.store,github,copyGet(h.store, 'SELECT * FROM tasks WHERE id=?',h.taskId),async()=>{}).branch(candidate);
-  return {source,trees:writes.filter(write=>write.path==='/git/trees').map(write=>write.body)};
-}
-
-test('a change in a large repository sends GitHub only the changed paths on top of the source tree',async t=>{
-  const unchanged=Array.from({length:5000},(_,i)=>entry(`src/${i%50}/file-${i}.txt`,Buffer.from('same '+i)));
-  const old=entry('src/changed.txt',Buffer.from('old')),data=Buffer.from('new'),changed={...entry('src/changed.txt',data),base64:data.toString('base64')};
-  const removed=entry('docs/obsolete.md',Buffer.from('gone')),added={...entry('docs/new.md',data),base64:data.toString('base64')},executable={...unchanged[0],mode:'100755'};
-  const {source,trees}=await publishTree(t,{files:[executable,...unchanged.slice(1),changed,added],snapshot:[...unchanged,old,removed],trees:expected=>[expected]});
-  assert.equal(trees.length,1);assert.equal(trees[0].base_tree,source);
-  assert.deepEqual(trees[0].tree.map(e=>[e.path,e.mode,e.sha]).sort(),[[added.path,'100644',added.sha],[removed.path,'100644',null],[changed.path,'100644',changed.sha],[executable.path,'100755',executable.sha]].sort());
-});
-
-test('a path that turns from a file into a directory, or a tree GitHub builds differently, uses the complete listing',async t=>{
-  const data=Buffer.from('x'),readme={...entry('docs/readme.md',data),base64:data.toString('base64')},kept=entry('keep.txt',Buffer.from('k'));
-  let result=await publishTree(t,{files:[kept,readme],snapshot:[kept,entry('docs',Buffer.from('was a file'))],trees:expected=>[expected]});
-  assert.equal(result.trees.length,1);assert.equal(result.trees[0].base_tree,undefined);assert.deepEqual(result.trees[0].tree.map(e=>e.path).sort(),['docs/readme.md','keep.txt']);
-  const changed={...entry('keep.txt',data),base64:data.toString('base64')};
-  result=await publishTree(t,{files:[changed],snapshot:[kept],trees:expected=>['f'.repeat(40),expected]});
-  assert.equal(result.trees.length,2);assert.equal(result.trees[0].base_tree,result.source);assert.equal(result.trees[1].base_tree,undefined);
-  await assert.rejects(publishTree(t,{files:[changed],snapshot:[kept],trees:()=>['f'.repeat(40),'f'.repeat(40)]}),/github_tree_mismatch/);
 });

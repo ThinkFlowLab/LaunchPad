@@ -55,8 +55,9 @@ test('QA sees what the Manager nominated with and its note, until a newer worker
 
 test('built-in guidance sends code changes through the team with an independent review and says why', () => {
   const manager = rolePrompts.manager.replace(/\s+/g, ' ');
-  assert.ok(manager.includes("For a code change, delegate an independent `reviewer` on the dev candidate before `nominate_delivery`, and add `test` when behaviour changes and the developer's tests do not independently cover it; skip them only for a trivial change such as wording, comments or docs, and say why in `checks_note`."));
-  assert.ok(manager.includes("After `open_pull_request` the platform does not review the bot's pull request again, so this review and QA are the only independent checks before a person looks."));
+  assert.ok(manager.includes("For a code change, delegate an independent `reviewer` on the dev candidate before pushing/nominating, and add `test` when behaviour changes and the developer's tests do not independently cover it; skip them only for a trivial change such as wording, comments or docs, and say why in `checks_note`."));
+  assert.ok(manager.includes("After pushing and opening the bot's pull request the platform does not review it again, so this review and QA are the only independent checks before a person looks."));
+  assert.ok(manager.includes('All PR code delivery uses `push_bot_branch` + `github_write`'));
   assert.ok(manager.includes('`candidate_participation` lists which roles produced results for the current candidate.'));
   // Dynamic coordination stays: no fixed stage list is introduced.
   assert.ok(manager.includes('Dynamically coordinate without rigid stage gates.'));

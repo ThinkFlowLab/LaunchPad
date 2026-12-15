@@ -289,34 +289,7 @@ export function planMarkdownMedia(
   };
 }
 
-/** Keep the source Markdown, including code and ordinary destinations. Ambiguous repeated source spans are refused. */
-export function planPullRequestMedia(summary: string, value: unknown) {
-  if (typeof summary !== 'string') throw new MediaInputError('Use a Markdown string for the pull request summary.');
-  const plan = planMarkdownMedia([summary], value);
-  return {
-    paths: plan.paths,
-    render(url?: (path: string) => string) {
-      return plan.renderAll(url)[0]!;
-    },
-  };
-}
-
 export type StoredMedia = { source: string; path: string; blob: string; content: { $blob: string } };
-export type CandidateMedia = { media?: StoredMedia[]; hosted_media?: HostedPullRequestMedia; summary: string };
-
-export function pullRequestSummaryForProgress(candidate: CandidateMedia): string {
-  return candidate.media?.length
-    ? planPullRequestMedia(candidate.summary, candidate.media.map(file => file.source)).render()
-    : candidate.summary;
-}
-
-export function assertMediaOutsideCode(paths: string[], files: { path: string; sha: string; mode: string }[], upstream: typeof files) {
-  for (const path of paths) {
-    const file = files.find(entry => entry.path === path), original = upstream.find(entry => entry.path === path);
-    if (file?.sha !== original?.sha || file?.mode !== original?.mode)
-      throw new MediaInputError(`Selected media ${JSON.stringify(path)} is in the code diff. Move it to a gitignored output path before submitting.`);
-  }
-}
 
 async function readWorkspaceMedia(workspace: Workspace, source: string, maxBytes: number, redactor: ReturnType<typeof registeredRedactor>) {
   const file = await workspace.deliver({ type: 'workspace_export', path: source, mode: 'pull_request_media' });
@@ -529,8 +502,4 @@ export async function prepareHostedMedia(
       tokens[item.path] = await registerHostedMedia(github.store, repositoryId, item.content.$blob, type, bytes);
     return { origin, tokens };
   });
-}
-
-export async function preparePullRequestMedia(github: GitHub, media: StoredMedia[]): Promise<() => Promise<HostedPullRequestMedia>> {
-  return await prepareHostedMedia(github, media, ['contents', 'pull_requests']);
 }

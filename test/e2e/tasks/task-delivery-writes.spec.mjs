@@ -29,7 +29,7 @@ test('task details show the granted writes, their changes and each run\'s delive
     await seed(h.store, "UPDATE tasks SET status='paused' WHERE id=?", id);
     await traceEvent(h.store, id, 'delivery_tools', { role: 'dev', run_id: 'run-1', attempt: 1, tools: ['submit_report'] }, null, 'framework');
     await grantTaskWrites(h.store, copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', id), { writes: ['pull_request'], reason: '报告发现 calc.mjs 需要改，在同一个任务里开 PR' }, 'role:manager', []);
-    await traceEvent(h.store, id, 'delivery_tools', { role: 'dev', run_id: 'run-2', attempt: 1, tools: ['submit_report', 'open_pull_request'] }, null, 'framework');
+    await traceEvent(h.store, id, 'delivery_tools', { role: 'dev', run_id: 'run-2', attempt: 1, tools: ['submit_report', 'push_bot_branch'] }, null, 'framework');
     await page.setViewportSize({ width: 1440, height: 900 });
     await login(page, h.admin + '/#/projects/101/inbox', password);
     await page.locator(`[data-task-id="${id}"]`).getByRole('button', { name: '查看任务', exact: true }).click();
@@ -38,11 +38,11 @@ test('task details show the granted writes, their changes and each run\'s delive
     const card = page.locator('#task-side section').filter({ hasText: '授权写入与交付工具' });
     await expect(card).toBeVisible();
     await expect(card).toContainText('已授予开或更新 bot PR');
-    await expect(card).toContainText('交付工具交报告、开 PR');
+    await expect(card).toContainText('交付工具交报告、推分支开 PR');
     await expect(card).toContainText('开 PR 前需要独立 QA 通过');
     await expect(card).toContainText('授予 开或更新 bot PR · 角色 manager：报告发现 calc.mjs 需要改');
     await expect(card).toContainText('创建时授予 无（只能交报告） · 人工 administrator');
-    await expect(card).toContainText('第 1 次尝试 · dev · 交报告、开 PR');
+    await expect(card).toContainText('第 1 次尝试 · dev · 交报告、推分支开 PR');
     for (const width of [1440, 390]) {
       await page.setViewportSize({ width, height: width === 390 ? 844 : 900 }); await card.scrollIntoViewIfNeeded();
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);

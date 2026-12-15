@@ -67,7 +67,7 @@ for(const mode of ['review','development'])for(const fault of ['transport','inte
             const res=await fetch(`${gw.model_gateway_url}/v1/chat/completions`,{method:'POST',headers:{'content-type':'application/json',authorization:'Bearer '+gw.run_token},body:JSON.stringify({model:'fixture-model',messages:[{role:'user',content:'Review.'}]})});
             return {ok:true,result:{state:'failed',error:'model_request_failed',detail:`HTTP ${res.status}`}};
           }
-          if(mode==='development')return {ok:true,result:{state:'completed',result:{submitted:true,submission_name:'open_pull_request',submission:{summary:'No changes needed.',change_title:'No changes needed',artifacts:[],test_command:'node --test'}}}};
+          if(mode==='development')return {ok:true,result:{state:'completed',result:{submitted:true,submission_name:'submit_report',submission:{summary:'No changes needed.',artifacts:[]}}}};
           return {ok:true,result:{state:'completed',result:review}};
         }
         if(request.type==='workspace_finalize')return {ok:true,result:{tree_sha:'b'.repeat(40),files:[]}};

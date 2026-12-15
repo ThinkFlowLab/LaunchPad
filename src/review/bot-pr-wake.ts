@@ -17,6 +17,7 @@ import { expr, readTask, updateTask } from '../tasks/repo/tasks.js';
 import { oldRow, oldRows } from '../tasks/repo/shape.js';
 import { readAccount, repositoryActor } from '../tasks/repo/reads.js';
 import { readPolicy } from '../projects/repo/configuration.js';
+import { savedDevelopmentCandidate } from '../tasks/repo/reads.js';
 import { isDequeuedCheckFailureReason, isMergeGroupRunFresh, parseMergeQueueBranch } from './merge-queue.js';
 import { syncOpenPrMergeableState } from '../pr-metrics/collector.js';
 import {
@@ -4137,9 +4138,7 @@ export async function deliverCarriedTaskUpdates(store: Store, action: Extract<Di
       const effectiveHead = normSha(currentHeadSha) ?? verified.headSha;
       const baseSha = normSha(data.base_sha) ?? normSha(data.conflict?.base_sha);
       if (!baseSha) continue;
-      let candidateData: any = null;
-      const [candidate] = await store.pg.sql`SELECT data FROM development_candidates WHERE task_id=${taskId}`;
-      try { candidateData = JSON.parse(String(candidate?.data || 'null')); } catch { candidateData = null; }
+      const candidateData = await savedDevelopmentCandidate(store, taskId);
       if (task.status === 'pr_opened' && candidateData?.base_sha === baseSha) continue;
       const ev = await buildConflictEventInput(
         store,

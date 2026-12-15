@@ -210,6 +210,7 @@ test('#1331 end-to-end 3-round continuous bot PR task: in-place worktree reuse (
   git(work, 'commit', '-qm', 'initial main');
   const mainSha = git(work, 'rev-parse', 'HEAD');
   git(bare, 'init', '-q', '--bare');
+  git(bare, 'config', 'http.receivepack', 'true');
   git(work, 'push', '-q', bare, `${mainSha}:refs/heads/main`);
   const gitSrv = await gitServer(t, join(root, 'git-srv'), ghToken);
   const cloneUrl = `${gitSrv.url}/fixture/repo.git`;
@@ -371,6 +372,10 @@ test('#1331 end-to-end 3-round continuous bot PR task: in-place worktree reuse (
       const num = Number(/^\/pulls\/(\d+)$/.exec(sub)[1]);
       const pr = ghState.prs.get(num);
       if (!pr) return send({ message: 'Not Found' }, 404);
+      try {
+        const liveSha = execFileSync('git', ['rev-parse', '--verify', '-q', `refs/heads/${pr.head.ref}`], { cwd: bare, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+        if (liveSha) pr.head.sha = liveSha;
+      } catch { /* ignore */ }
       Object.assign(pr, { title: body.title ?? pr.title, body: body.body ?? pr.body });
       ghState.prPatches.push({ number: num, head_sha: pr.head.sha, title: pr.title, body: pr.body });
       return send(pr);
@@ -487,12 +492,29 @@ test('#1331 end-to-end 3-round continuous bot PR task: in-place worktree reuse (
       const srcCtx = (() => { try { return JSON.parse(devInput.source_context || '{}'); } catch { return {}; } })();
       if (currentRoundPhase === 1) {
         if (!roundCalls.includes('run_command')) {
-          // Create a gitignored build cache inside the worktree + edit app.mjs!
-          reply = toolCall('d1_cmd', 'run_command', { command: 'mkdir -p node_modules && printf "warm-cache-round-1" > node_modules/cached.txt && printf "export const greet = () => \\"v1\\";\\n" > app.mjs' });
-        } else {
-          reply = toolCall('d1_pr', 'open_pull_request', {
-            change_title: 'feat: update greet to v1',
+          // Create a gitignored build cache inside the worktree + edit & commit app.mjs!
+          reply = toolCall('d1_cmd', 'run_command', { command: 'mkdir -p node_modules && printf "warm-cache-round-1" > node_modules/cached.txt && printf "export const greet = () => \\"v1\\";\\n" > app.mjs && git add app.mjs && git commit -m "feat: update greet to v1"' });
+        } else if (!roundCalls.includes('push_bot_branch')) {
+          reply = toolCall('d1_push', 'push_bot_branch', {
             summary: 'Updated greet() to v1 (round 1).',
+            test_command: 'true',
+          });
+        } else if (!roundCalls.includes('github_write')) {
+          const pushed = roundTools.find(r => r?.branch && r?.remote_sha);
+          reply = toolCall('d1_pr', 'github_write', {
+            method: 'POST',
+            path: '/pulls',
+            body: {
+              title: 'feat: update greet to v1',
+              head: pushed.branch,
+              base: pushed.base_branch,
+              body: `Closes #42\n\nUpdated greet() to v1 (round 1). Commit: \`${pushed.remote_sha}\``,
+            },
+            key: 'open-pr-42-r1',
+          });
+        } else {
+          reply = toolCall('d1_rep', 'submit_report', {
+            summary: 'Opened PR #88 updating greet() to v1 (round 1).',
             artifacts: [{ path: 'app.mjs', description: 'Updated greet to v1' }],
             evidence: [{ source: 'app.mjs', result: 'v1' }],
           });
@@ -502,13 +524,28 @@ test('#1331 end-to-end 3-round continuous bot PR task: in-place worktree reuse (
         observed.round2DevSawRound1Transcript = msgs.slice(0, lastUserIdx).some(m => String(m.content || '').includes('warm-cache-round-1') || JSON.stringify(m.tool_calls || []).includes('warm-cache-round-1'));
         observed.round2DevSawContinuation = srcCtx.continuation;
         if (!roundCalls.includes('run_command')) {
-          reply = toolCall('d2_check', 'run_command', { command: 'cat node_modules/cached.txt && echo "---" && cat human.txt && printf "export const greet = () => \\"v2\\";\\n" > app.mjs' });
-        } else {
+          reply = toolCall('d2_check', 'run_command', { command: 'cat node_modules/cached.txt && echo "---" && cat human.txt && printf "export const greet = () => \\"v2\\";\\n" > app.mjs && git add app.mjs && git commit -m "feat: update greet to v2"' });
+        } else if (!roundCalls.includes('push_bot_branch')) {
           const cmdOut = String(roundTools.at(-1)?.output || roundTools.at(-1)?.stdout || '');
           if (cmdOut.includes('warm-cache-round-1')) observed.round2CachePreserved = true;
           if (cmdOut.includes('from-human-push')) observed.round2HumanFilePreserved = true;
-          reply = toolCall('d2_pr', 'open_pull_request', {
-            change_title: 'feat: update greet to v2',
+          reply = toolCall('d2_push', 'push_bot_branch', {
+            summary: 'Updated greet() to v2 in round 2 while preserving human commit.',
+            test_command: 'true',
+          });
+        } else if (!roundCalls.includes('github_write')) {
+          const pushed = roundTools.find(r => r?.branch && r?.remote_sha);
+          reply = toolCall('d2_pr', 'github_write', {
+            method: 'PATCH',
+            path: '/pulls/88',
+            body: {
+              title: 'feat: update greet to v2',
+              body: `Closes #42\n\nUpdated greet() to v2 in round 2 while preserving human commit. Commit: \`${pushed.remote_sha}\``,
+            },
+            key: 'update-pr-88-r2',
+          });
+        } else {
+          reply = toolCall('d2_rep', 'submit_report', {
             summary: 'Updated greet() to v2 in round 2 while preserving human commit.',
             artifacts: [{ path: 'app.mjs', description: 'Updated greet to v2' }],
             evidence: [{ source: 'app.mjs', result: 'v2 + human.txt preserved' }],
@@ -656,8 +693,11 @@ test('#1331 end-to-end 3-round continuous bot PR task: in-place worktree reuse (
   assert.match(git(bare, 'cat-file', 'blob', r2Tree.find(e => e.path === 'app.mjs').sha), /"v2"/);
   assert.equal(ghState.prPatches.length, 1, 'round 2 updated PR #88 in place via PATCH');
   assert.equal(ghState.prPatches[0].number, 88);
-  const r2Effects = copyAll(store, "SELECT id,kind FROM github_effects WHERE task_id=?", taskId);
-  assert.ok(r2Effects.length >= 4, 'round 1 and round 2 effects coexist without colliding');
+  const pushedEvents = copyAll(store, "SELECT id FROM task_history WHERE task_id=? AND type='branch_pushed'", taskId);
+  const writtenEvents = copyAll(store, "SELECT id FROM task_history WHERE task_id=? AND type='pr_written'", taskId);
+  assert.equal(pushedEvents.length, 2, 'round 1 and round 2 branch_pushed events coexist');
+  assert.equal(writtenEvents.length, 2, 'round 1 and round 2 pr_written events coexist');
+  assert.equal(copyGet(store, 'SELECT count(*) n FROM development_candidates WHERE task_id=?', taskId).n, 0, 'no legacy development_candidates written');
   // Verify Issue #42 progress comment stayed on PR #88 without regressing to "In development"
   assert.equal((ghState.comments.get(42) || [])[0]?.body, issueCommentAfterR1, 'Issue #42 progress comment was not regressed in round 2');
   const r2ModelReqs = copyGet(store, 'SELECT count(*) n FROM model_requests WHERE task_id=?', taskId).n;

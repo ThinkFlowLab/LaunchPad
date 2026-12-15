@@ -1,14 +1,12 @@
-import type { Row, Store } from './database.js';
+import type { Store } from './database.js';
 import { storedDispatchUpdate } from './dispatch-payloads.js';
 
 /** Task input keys whose large values (a pull request's changed files, the repository's file list) are stored as blobs. */
 export const inputBlobKeys = ['files', 'snapshot_files', 'skipped_files'] as const;
-/** Development candidate keys whose large file arrays are stored as content-addressed blobs outside SQLite (#1304). */
+/** Historical development_candidates keys whose large file arrays may be stored as content-addressed blobs. */
 export const candidateBlobKeys = ['files', 'snapshot_files', 'skipped_files'] as const;
 /** Values whose JSON is larger than this become blobs. */
 export const inputBlobBytes = 2048;
-
-const candidateBlobRefs = new WeakMap<object, Map<string, { value: unknown; ref: { $blob: string; bytes: number } }>>();
 
 /** Task input keys whose large object values (the context files a task is given, by name) are stored as blobs (#1403). */
 export const inputBlobObjectKeys = ['context_files'] as const;
@@ -197,57 +195,14 @@ export function blobValue<T = any>(store: Store, value: T | { $blob: string }): 
   return value && typeof value === 'object' && typeof (value as { $blob?: unknown }).$blob === 'string' ? store.trajectories.getBlob((value as { $blob: string }).$blob) as T : value as T;
 }
 
-/**
- * The JSON text a development_candidates row is stored as: large file/snapshot lists become content-addressed blobs so
- * hot metadata reads (`base_sha`, `tree_sha`, `branch`, `published`, `remote_sha`) never parse multi-megabyte SQLite rows.
- */
-export async function storedCandidate(store: Store, candidate: Record<string, any>, repositoryId: string): Promise<string> {
-  const stored = { ...candidate };
-  const cached = candidateBlobRefs.get(candidate);
-  for (const key of candidateBlobKeys) {
-    const value = stored[key];
-    if (!Array.isArray(value)) continue;
-    const hit = cached?.get(key);
-    if (hit && hit.value === value && await store.trajectories.blobIndexed(repositoryId, hit.ref.$blob)) { stored[key] = hit.ref; continue; }
-    if (JSON.stringify(value).length > inputBlobBytes) {
-      const ref = await store.trajectories.putBlob(value, repositoryId);
-      stored[key] = ref;
-      let map = candidateBlobRefs.get(candidate);
-      if (!map) { map = new Map(); candidateBlobRefs.set(candidate, map); }
-      map.set(key, { value, ref });
-    }
-  }
-  return JSON.stringify(stored);
-}
-
-/** Persists a development candidate with its large file arrays externalized to the blob store. */
-export async function saveDevelopmentCandidate(
-  store: Store, taskId: string, candidate: Record<string, any>, repositoryId?: string, expected?: Row,
-): Promise<void> {
-  await store.pg.transaction(async sql => {
-    const [task] = await sql`SELECT repository_id,attempt,claim_token FROM tasks WHERE id=${taskId} FOR UPDATE`;
-    if (!task || (repositoryId && task.repository_id !== repositoryId)) throw new Error('development_candidate_task_missing');
-    if (expected && (task.attempt !== expected.attempt || task.claim_token !== (expected.claim_token ?? null))) {
-      throw new Error('development_candidate_claim_changed');
-    }
-    const [record] = await sql`SELECT revision FROM task_records WHERE task_id=${taskId}`;
-    const text = await storedCandidate(store, candidate, task.repository_id);
-    await sql`INSERT INTO development_candidates (task_id,data,branch,remote_sha,source_workspace_id,task_revision,task_attempt)
-      VALUES (${taskId},${text},${candidate.branch ?? null},${candidate.branch_confirmed?.sha ?? null},
-        ${candidate.source_workspace_id ?? null},${record?.revision ?? null},${task.attempt})
-      ON CONFLICT (task_id) DO UPDATE SET data=excluded.data,branch=excluded.branch,remote_sha=excluded.remote_sha,
-        source_workspace_id=excluded.source_workspace_id,task_revision=excluded.task_revision,task_attempt=excluded.task_attempt`;
-  });
-}
-
-/** Deletes a publication candidate within the task's state transition. */
+/** Deletes a historical development_candidates row within the task's state transition. */
 export async function deleteDevelopmentCandidate(store: Store, taskId: string): Promise<void> {
   await store.pg.sql`DELETE FROM development_candidates WHERE task_id=${taskId}`;
 }
 
 /**
- * Reads a development candidate: its lightweight metadata, or with `expand` its externalized blob arrays too (their refs
- * cached for fast metadata saves).
+ * Read-only compatibility helper for historical pre-upgrade `development_candidates` rows: returns lightweight
+ * metadata, or with `expand` expands any externalized blob arrays. New PR deliveries never write to this table.
  */
 export async function readDevelopmentCandidate(store: Store, taskId: string, expand = false): Promise<any> {
   const [row] = await store.pg.sql`SELECT data FROM development_candidates WHERE task_id=${taskId}`;
@@ -258,21 +213,17 @@ function expandDevelopmentCandidate(store: Store, data?: string): any {
   if (!data) return null;
   const candidate = JSON.parse(data);
   if (!candidate || typeof candidate !== 'object') return candidate;
-  const refs = new Map<string, { value: unknown; ref: { $blob: string; bytes: number } }>();
   for (const key of candidateBlobKeys) {
     const raw = candidate[key];
     if (raw && typeof raw === 'object' && typeof raw.$blob === 'string') {
-      const resolved = blobValue(store, raw);
-      candidate[key] = resolved;
-      refs.set(key, { value: resolved, ref: raw });
+      candidate[key] = blobValue(store, raw);
     }
   }
-  if (refs.size) candidateBlobRefs.set(candidate, refs);
   return candidate;
 }
 
 /**
- * The lightweight metadata of a development candidate without loading externalized blobs. Strips raw `{ $blob }`
+ * The lightweight metadata of a historical development candidate without loading externalized blobs. Strips raw `{ $blob }`
  * placeholders from file-array keys so metadata-only callers can never treat a blob ref as an array.
  */
 function candidateMetadata(data?: string): any {
@@ -284,11 +235,4 @@ function candidateMetadata(data?: string): any {
     if (raw && typeof raw === 'object' && typeof raw.$blob === 'string') delete candidate[key];
   }
   return candidate;
-}
-
-/** Drops inline base64 file bodies from a confirmed-published candidate while keeping its path/sha/mode manifest. */
-export async function stripPublishedCandidateBodies(store: Store, taskId: string, candidate: Record<string, any>, repositoryId?: string, expected?: Row): Promise<void> {
-  if (!Array.isArray(candidate?.files) || !candidate.files.some((f: any) => typeof f?.base64 === 'string')) return;
-  const slim = { ...candidate, files: candidate.files.map(({ base64: _b, ...rest }: any) => rest) };
-  await saveDevelopmentCandidate(store, taskId, slim, repositoryId, expected);
 }

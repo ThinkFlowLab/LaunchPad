@@ -9,7 +9,6 @@ import { TaskCommands } from '../../../../dist/tasks/commands.js';
 import { TaskEngine } from '../../../../dist/agent/engine.js';
 import { Workspace } from '../../../../dist/agent/workspace.js';
 import { GitHub } from '../../../../dist/github/client.js';
-import { Publisher } from '../../../../dist/github/publisher.js';
 import { pushBranchFromWorkspace } from '../../../../dist/tasks/git-push.js';
 import { scanBlobStreaming } from '../../../../dist/github/git-push.js';
 import { grantedTaskWrite } from '../../../../dist/tasks/github-write.js';
@@ -346,7 +345,7 @@ test('push_bot_branch enforces force_with_lease, stale lease, dirty tree, branch
   assert.ok(fx.state.revokedTokens.includes(wfMint.token), 'short-lived push token must be revoked in finally');
 });
 
-test('push_bot_branch ignores legacy policies.test_command and blocks push on QA rejection; legacy Publisher.branch uses real git push; workspace_verify_merge rejects unmerged edits with base_not_integrated', { timeout: 240000 }, async t => {
+test('push_bot_branch ignores legacy policies.test_command and blocks push on QA rejection; workspace_verify_merge rejects unmerged edits with base_not_integrated', { timeout: 240000 }, async t => {
   const fx = await createRealGitHubFixture(t);
   let qaOutcome = 'return';
 
@@ -417,38 +416,7 @@ test('push_bot_branch ignores legacy policies.test_command and blocks push on QA
   assert.equal(qaOk.ok, true, JSON.stringify(qaOk));
   assert.equal(fx.readRef('bot/issue-30'), qaOk.remote_sha);
 
-  // 4. Legacy Publisher.branch with gitCache pushes via real git push with ZERO POST /git/trees calls!
-  const legacyBranch = 'bot/issue-31';
-  await seed(fx.store, 'INSERT INTO bot_branches VALUES(?,?,?)', '101', legacyBranch, taskId);
-  const fixedBytes = Buffer.from('export const add = (a, b) => a + b; // legacy-git-push\n');
-  const fixedSha = createHash('sha1').update(`blob ${fixedBytes.length}\0`).update(fixedBytes).digest('hex');
-  const updatedFiles = snap.files.map(f => f.path === 'calc.mjs' ? { path: 'calc.mjs', mode: '100644', sha: fixedSha, base64: fixedBytes.toString('base64') } : { ...f });
-  // Compute exact tree sha via temporary index update in seedDir
-  writeFileSync(join(fx.seedDir, 'calc.mjs'), fixedBytes);
-  git(fx.seedDir, 'add', 'calc.mjs');
-  const legacyTreeSha = git(fx.seedDir, 'write-tree');
-  git(fx.seedDir, 'checkout', '--', 'calc.mjs');
-
-  const publisher = new Publisher(fx.store, github, task, async () => {}, undefined, () => {}, undefined, 'legacy-git-push', fx.gitCache);
-  const legacyCommit = await publisher.branch({
-    branch: legacyBranch,
-    owner_task_id: taskId,
-    files: updatedFiles,
-    snapshot_files: snap.files,
-    skipped_files: [],
-    source_tree: snap.source_tree_sha,
-    tree_sha: legacyTreeSha,
-    base_sha: fx.mainSha,
-    expected_sha: null,
-    summary: 'Legacy candidate pushed via real git push',
-    change_title: 'fix: legacy git push path',
-    date: '2026-11-28T00:00:00.000Z',
-  });
-  assert.match(legacyCommit, /^[a-f0-9]{40}$/);
-  assert.equal(fx.readRef(legacyBranch), legacyCommit);
-  assert.equal(fx.state.treeCreates, 0, 'Publisher.branch with gitCache must bypass POST /git/trees via real git push');
-
-  // 5. Direct workspace_verify_merge regression check: editing a file WITHOUT merging/rebasing base MUST return base_not_integrated
+  // 3. Direct workspace_verify_merge regression check: editing a file WITHOUT merging/rebasing base MUST return base_not_integrated
   const wsRoot = join(fx.root, 'verify-merge-ws');
   const gitStore = join(wsRoot, 'git');
   const tasksDir = join(wsRoot, 'tasks');
@@ -489,5 +457,294 @@ test('push_bot_branch ignores legacy policies.test_command and blocks push on QA
   assert.equal(verifyRes.git_merged, false);
   assert.equal(verifyRes.rebased, false);
   void rootCommit;
+});
+
+test('multi-role team PR delivery unifies onto push_bot_branch + github_write with deleted files, multi-commit history, workflows:write on-demand, premature nomination guards, and zero development_candidates', { timeout: 240000 }, async t => {
+  const fx = await createRealGitHubFixture(t, {
+    app: true,
+    installationPermissions: { contents: 'write', issues: 'write', pull_requests: 'write', workflows: 'write', metadata: 'read' },
+  });
+  // Seed an extra tracked file so the multi-commit change genuinely deletes a file (the exact pattern that broke bare-repo legacy snapshot publishing).
+  writeFileSync(join(fx.seedDir, 'obsolete.txt'), 'remove me\n');
+  git(fx.seedDir, 'add', 'obsolete.txt');
+  git(fx.seedDir, 'commit', '-m', 'add obsolete file');
+  git(fx.seedDir, 'push', 'origin', 'main');
+  const baseSha = fx.readRef('main');
+
+  let qaCalls = 0;
+  let qaParticipationSummary = null;
+  let devDelegations = 0;
+  let devHeadSha = null;
+  let pushResult = null;
+  let rejectedImplicitUnpushed = false;
+  let rejectedExplicitUnpushed = false;
+  let rejectedNotOpened = false;
+
+  const model = createServer(async (req, res) => {
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    const body = JSON.parse(raw);
+    const tools = (body.tools ?? []).map(x => x.function.name);
+    const msgs = body.messages;
+    const toolMsgs = msgs.filter(m => m.role === 'tool').map(m => { try { return JSON.parse(m.content); } catch { return { raw: m.content }; } });
+    const names = msgs.filter(m => m.role === 'assistant').flatMap(m => m.tool_calls ?? []).map(c => c.function.name);
+    let message;
+
+    if (tools.includes('submit_acceptance')) {
+      qaCalls++;
+      const qaPrompt = JSON.parse(msgs[1].content);
+      qaParticipationSummary = qaPrompt.candidate_participation?.summary ?? null;
+      message = call('submit_acceptance', { pass: true, issues: [] });
+    } else if (tools.includes('delegate_role')) {
+      assert.ok(!tools.includes('open_pull_request'), 'legacy open_pull_request must never be offered to Manager');
+      const allText = toolMsgs.map(m => JSON.stringify(m)).join('\n');
+      if (allText.includes('pull_request_not_pushed') && !rejectedImplicitUnpushed) rejectedImplicitUnpushed = true;
+      const devRefs = toolMsgs.filter(r => typeof r.result_ref === 'string' && !r.reused && r.role !== 'reviewer' && r.role !== 'test');
+      const delegatedCount = names.filter(n => n === 'delegate_role').length;
+      const nomCount = names.filter(n => n === 'nominate_delivery').length;
+
+      if (delegatedCount === 0) {
+        message = call('delegate_role', { role: 'dev', purpose: 'Implement multi-commit change (delete obsolete.txt, fix calc.mjs, add workflow) locally without pushing yet.', refs: [] });
+      } else if (nomCount === 0) {
+        // 1) Try nominating dev's unpushed commits WITHOUT explicit delivery -> must reject with pull_request_not_pushed!
+        message = call('nominate_delivery', { result_ref: devRefs[0].result_ref });
+      } else if (delegatedCount === 1) {
+        message = call('delegate_role', { role: 'reviewer', purpose: 'Independently review dev commits in shared workspace.', refs: [devRefs[0].result_ref] });
+      } else if (delegatedCount === 2) {
+        message = call('delegate_role', { role: 'test', purpose: 'Independently test dev commits in shared workspace.', refs: [devRefs[0].result_ref] });
+      } else if (nomCount === 1) {
+        // 2) Try nominating with delivery:"pull_request" BEFORE push_bot_branch -> must reject with pull_request_not_pushed!
+        message = call('nominate_delivery', { result_ref: devRefs[0].result_ref, delivery: 'pull_request' });
+      } else if (delegatedCount === 3) {
+        rejectedExplicitUnpushed = allText.includes('pull_request_not_pushed');
+        // 3) Re-delegate same dev instance to push_bot_branch (without opening PR yet)
+        message = call('delegate_role', { role: 'dev', purpose: 'Push verified commits via push_bot_branch and return pushed branch details.', refs: [devRefs[0].result_ref] });
+      } else if (nomCount === 2) {
+        // 4) Try nominating with delivery:"pull_request" AFTER push but BEFORE POST /pulls -> must reject with pull_request_not_opened!
+        const latestDev = toolMsgs.filter(r => typeof r.result_ref === 'string').at(-1);
+        assert.equal(latestDev.pushed_branch, 'bot/issue-41', 'delegate_role response must surface pushed_branch');
+        assert.equal(latestDev.pushed_sha, devHeadSha, 'delegate_role response must surface pushed_sha');
+        message = call('nominate_delivery', { result_ref: latestDev.result_ref, delivery: 'pull_request' });
+      } else if (!names.includes('github_write')) {
+        rejectedNotOpened = allText.includes('pull_request_not_opened');
+        // 5) Manager opens PR via github_write POST /pulls
+        message = call('github_write', {
+          method: 'POST',
+          path: '/pulls',
+          body: {
+            title: 'fix: multi-role PR with deleted file and workflow',
+            head: pushResult.branch,
+            base: pushResult.base_branch,
+            body: `Closes #41\n\nVerified at \`${pushResult.remote_sha}\`.`,
+          },
+          key: 'open-pr-41',
+        });
+      } else {
+        // 6) Final nomination with delivery:"pull_request" succeeds and settles as pr_opened!
+        const latestDev = toolMsgs.filter(r => typeof r.result_ref === 'string').at(-1);
+        message = call('nominate_delivery', { result_ref: latestDev.result_ref, delivery: 'pull_request' });
+      }
+    } else if (tools.includes('submit_role_result')) {
+      const isReviewer = String(msgs[0].content || '').includes('PR Review Rules');
+      message = call('submit_role_result', {
+        summary: isReviewer ? 'Reviewer verified multi-commit diff and file deletion.' : 'Test verified calc.mjs passes.',
+        findings: [],
+        inspected_scope: ['calc.mjs', 'obsolete.txt', '.github/workflows/extra.yml'],
+        unknowns: [],
+      });
+    } else {
+      assert.ok(!tools.includes('open_pull_request'), 'legacy open_pull_request must never be offered to dev');
+      assert.ok(tools.includes('push_bot_branch') && tools.includes('github_write'), 'dev receives push_bot_branch + scoped github_write');
+      const lastUserIdx = msgs.map(m => m.role).lastIndexOf('user');
+      const turnCalls = msgs.slice(lastUserIdx + 1).filter(m => m.role === 'assistant').flatMap(m => m.tool_calls ?? []).map(c => c.function.name);
+      const turnTools = msgs.slice(lastUserIdx + 1).filter(m => m.role === 'tool').map(m => { try { return JSON.parse(m.content); } catch { return { raw: m.content }; } });
+      if (devDelegations === 0 && !turnCalls.length) devDelegations = 1;
+      else if (devDelegations === 1 && !turnCalls.length) devDelegations = 2;
+
+      if (devDelegations === 1) {
+        if (!turnCalls.includes('run_command')) {
+          message = call('run_command', {
+            command: [
+              'printf "export const add = (a, b) => a + b;\\n" > calc.mjs',
+              'git rm obsolete.txt',
+              'git add calc.mjs',
+              'git commit -m "fix: sum operands and remove obsolete file"',
+              'mkdir -p .github/workflows',
+              'printf "name: Extra\\non: [push]\\n" > .github/workflows/extra.yml',
+              'git add .github/workflows/extra.yml',
+              'git commit -m "ci: add extra workflow"',
+              'git rev-parse HEAD',
+            ].join(' && '),
+          });
+        } else {
+          devHeadSha = String(turnTools.at(-1)?.output || '').trim().split('\n').at(-1).trim();
+          assert.match(devHeadSha, /^[a-f0-9]{40}$/);
+          message = call('submit_report', {
+            summary: 'Prepared two local commits ready for independent review.',
+            artifacts: [{ path: 'calc.mjs', description: 'Fixed add()' }],
+          });
+        }
+      } else {
+        if (!turnCalls.includes('push_bot_branch')) {
+          message = call('push_bot_branch', { test_command: 'node --test', summary: 'Pushed reviewed commits including deletion and workflow.' });
+        } else {
+          pushResult = turnTools.at(-1);
+          assert.equal(pushResult.ok, true, JSON.stringify(pushResult));
+          assert.equal(pushResult.remote_sha, devHeadSha);
+          assert.deepEqual(pushResult.workflow_files, ['.github/workflows/extra.yml']);
+          message = call('submit_report', {
+            summary: `Pushed ${pushResult.branch} at ${pushResult.remote_sha}.`,
+            artifacts: [{ path: 'calc.mjs', description: 'Pushed commits' }],
+          });
+        }
+      }
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ choices: [{ message }], usage: { prompt_tokens: 10, completion_tokens: 5 } }));
+  });
+  model.listen(0, '127.0.0.1');
+  await once(model, 'listening');
+  t.after(() => new Promise(r => { model.close(r); model.closeAllConnections(); }));
+
+  await seed(fx.store,
+    'INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)',
+    'm', '101', `http://127.0.0.1:${model.address().port}/v1`, 'fixture',
+    fx.store.secrets.seal({ value: 'model-key' }, 'model:m'), 'now',
+  );
+  await seed(fx.store, "UPDATE policies SET model_id='m' WHERE repository_id='101'");
+
+  const engine = new TaskEngine(fx.store, fx.computer, fx.apiUrl, fx.gitCache);
+  t.after(() => engine.close());
+
+  const commands = new TaskCommands(fx.store);
+  const operator = { id: 'op', role: 'project_admin', repositories: ['101'] };
+  const id = (await commands.api(operator, 'POST', new URL('http://local/api/tasks'), {
+    repository_id: '101',
+    request: 'Fix Issue #41 with team review, file deletion and workflow addition',
+    target: { type: 'issue', number: 41 },
+    writes: ['pull_request'],
+    contract: { goal: 'Fix add, remove obsolete.txt, add extra workflow', scope: ['calc.mjs', 'obsolete.txt', '.github/workflows/extra.yml'], criteria: ['node --test passes'], endpoint: 'reviewable_pull_request' },
+  })).id;
+  await seed(fx.store, "UPDATE tasks SET status='running',claim_token='claim' WHERE id=?", id);
+  await seed(fx.store, "INSERT OR REPLACE INTO task_claims VALUES(?,'101','claim','now')", id);
+  await authorizeKnowledgeTask(fx.store, id);
+
+  await engine.run(id, 'claim');
+
+  const task = copyGet(fx.store, 'SELECT * FROM tasks WHERE id=?', id);
+  assert.equal(task.status, 'pr_opened', JSON.stringify({ status: task.status, error: task.error_code, detail: task.error_detail }));
+  assert.equal(rejectedImplicitUnpushed, true, 'must reject nominating unpushed dev commits when delivery is omitted');
+  assert.equal(rejectedExplicitUnpushed, true, 'must reject nominating delivery:"pull_request" before push_bot_branch');
+  assert.equal(rejectedNotOpened, true, 'must reject nominating delivery:"pull_request" before PR is opened via github_write');
+  assert.equal(qaCalls, 1, 'independent QA must run once inside push_bot_branch and be reused on nomination');
+  assert.equal(qaParticipationSummary, 'dev, then reviewer and test on this candidate', 'QA must see independent reviewer + test participation');
+  assert.equal(fx.state.treeCreates, 0, 'zero REST POST /git/trees calls');
+  assert.equal(copyGet(fx.store, 'SELECT count(*) n FROM development_candidates WHERE task_id=?', id).n, 0, 'zero legacy development_candidates rows written');
+  assert.ok(fx.state.mintedTokens.some(tok => tok.requested?.workflows === 'write'), 'must mint on-demand workflows: write token');
+  assert.ok(fx.state.revokedTokens.length >= 1, 'on-demand workflow token must be revoked after push');
+
+  // Verify pushed remote branch really has 2 commits ahead of baseSha, deleted obsolete.txt, and added .github/workflows/extra.yml!
+  assert.equal(fx.readRef('bot/issue-41'), devHeadSha);
+  assert.equal(Number(git(fx.bareDir, 'rev-list', '--count', `${baseSha}..${devHeadSha}`)), 2, 'both local commits preserved on remote');
+  const remoteFiles = git(fx.bareDir, 'ls-tree', '-r', '--name-only', devHeadSha).split('\n').filter(Boolean);
+  assert.ok(!remoteFiles.includes('obsolete.txt'), 'deleted file must be absent from pushed remote tree');
+  assert.ok(remoteFiles.includes('.github/workflows/extra.yml'), 'added workflow file must be present in pushed remote tree');
+  assert.equal(fx.state.prs.length, 1);
+  assert.equal(fx.state.prs[0].head.sha, devHeadSha);
+});
+
+test('multi-role team allows Manager to push dev commits directly via push_bot_branch + github_write and nominate dev result as pull_request', { timeout: 240000 }, async t => {
+  const fx = await createRealGitHubFixture(t);
+  let qaCalls = 0;
+  let qaParticipationSummary = null;
+  let localSha = null;
+  let pushRes = null;
+
+  const model = createServer(async (req, res) => {
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    const body = JSON.parse(raw);
+    const tools = (body.tools ?? []).map(x => x.function.name);
+    const msgs = body.messages;
+    const toolMsgs = msgs.filter(m => m.role === 'tool').map(m => { try { return JSON.parse(m.content); } catch { return { raw: m.content }; } });
+    const names = msgs.filter(m => m.role === 'assistant').flatMap(m => m.tool_calls ?? []).map(c => c.function.name);
+    let message;
+
+    if (tools.includes('submit_acceptance')) {
+      qaCalls++;
+      qaParticipationSummary = JSON.parse(msgs[1].content).candidate_participation?.summary ?? null;
+      message = call('submit_acceptance', { pass: true, issues: [] });
+    } else if (tools.includes('delegate_role')) {
+      const delegatedCount = names.filter(n => n === 'delegate_role').length;
+      const devRef = toolMsgs.find(r => typeof r.result_ref === 'string')?.result_ref;
+      if (delegatedCount === 0) {
+        message = call('delegate_role', { role: 'dev', purpose: 'Commit fix locally in shared workspace.', refs: [] });
+      } else if (delegatedCount === 1) {
+        message = call('delegate_role', { role: 'reviewer', purpose: 'Review dev commit.', refs: [devRef] });
+      } else if (!names.includes('push_bot_branch')) {
+        message = call('push_bot_branch', { test_command: 'node --test', summary: 'Push reviewed dev commit directly from Manager.' });
+      } else if (!names.includes('github_write')) {
+        pushRes = toolMsgs.at(-1);
+        assert.equal(pushRes.ok, true, JSON.stringify(pushRes));
+        message = call('github_write', {
+          method: 'POST',
+          path: '/pulls',
+          body: { title: 'fix: manager-pushed PR', head: pushRes.branch, base: pushRes.base_branch, body: `Closes #42\n\nCommit: \`${pushRes.remote_sha}\`` },
+          key: 'open-pr-42',
+        });
+      } else {
+        message = call('nominate_delivery', { result_ref: devRef, delivery: 'pull_request' });
+      }
+    } else if (tools.includes('submit_role_result')) {
+      message = call('submit_role_result', { summary: 'Reviewed fix.', findings: [], inspected_scope: ['calc.mjs'], unknowns: [] });
+    } else {
+      if (!names.includes('run_command')) {
+        message = call('run_command', { command: 'printf "export const add = (a, b) => a + b;\\n" > calc.mjs && git add calc.mjs && git commit -m "fix: add" && git rev-parse HEAD' });
+      } else {
+        localSha = String(toolMsgs.at(-1)?.output || '').trim().split('\n').at(-1).trim();
+        message = call('submit_report', { summary: 'Committed fix locally.', artifacts: [{ path: 'calc.mjs', description: 'Fixed add()' }] });
+      }
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ choices: [{ message }], usage: { prompt_tokens: 10, completion_tokens: 5 } }));
+  });
+  model.listen(0, '127.0.0.1');
+  await once(model, 'listening');
+  t.after(() => new Promise(r => { model.close(r); model.closeAllConnections(); }));
+
+  await seed(fx.store,
+    'INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)',
+    'm', '101', `http://127.0.0.1:${model.address().port}/v1`, 'fixture',
+    fx.store.secrets.seal({ value: 'model-key' }, 'model:m'), 'now',
+  );
+  await seed(fx.store, "UPDATE policies SET model_id='m' WHERE repository_id='101'");
+
+  const engine = new TaskEngine(fx.store, fx.computer, fx.apiUrl, fx.gitCache);
+  t.after(() => engine.close());
+
+  const commands = new TaskCommands(fx.store);
+  const operator = { id: 'op', role: 'project_admin', repositories: ['101'] };
+  const id = (await commands.api(operator, 'POST', new URL('http://local/api/tasks'), {
+    repository_id: '101',
+    request: 'Fix Issue #42',
+    target: { type: 'issue', number: 42 },
+    writes: ['pull_request'],
+    contract: { goal: 'Fix add', scope: ['calc.mjs'], criteria: ['node --test passes'], endpoint: 'reviewable_pull_request' },
+  })).id;
+  await seed(fx.store, "UPDATE tasks SET status='running',claim_token='claim' WHERE id=?", id);
+  await seed(fx.store, "INSERT OR REPLACE INTO task_claims VALUES(?,'101','claim','now')", id);
+  await authorizeKnowledgeTask(fx.store, id);
+
+  await engine.run(id, 'claim');
+
+  const task = copyGet(fx.store, 'SELECT * FROM tasks WHERE id=?', id);
+  assert.equal(task.status, 'pr_opened', JSON.stringify({ status: task.status, error: task.error_code, detail: task.error_detail }));
+  assert.equal(qaCalls, 1);
+  assert.equal(qaParticipationSummary, 'dev, then reviewer on this candidate');
+  assert.equal(fx.readRef('bot/issue-42'), localSha);
+  assert.equal(fx.state.treeCreates, 0);
+  assert.equal(copyGet(fx.store, 'SELECT count(*) n FROM development_candidates WHERE task_id=?', id).n, 0);
+  assert.equal(fx.state.prs.length, 1);
+  assert.equal(fx.state.prs[0].head.sha, localSha);
 });
 

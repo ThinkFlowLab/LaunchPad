@@ -293,7 +293,7 @@ test('github_write from a task files an Issue once per key, sends mentions and c
 });
 
 test('software request endpoint is explicit, bounded by project capability ceiling and executor availability',async t=>{
-  const {s,save,commands,caller,create}=await fixture(t),{assertRequestPullRequest,publishRequestPullRequest}=await import('../../../../dist/tasks/pull-request.js');
+  const {s,save,commands,caller,create}=await fixture(t),{assertRequestPullRequest}=await import('../../../../dist/tasks/pull-request.js');
   const before=copyGet(s, 'SELECT count(*) n FROM tasks').n;
   await seed(s, "UPDATE policies SET capability_ceiling='comment' WHERE repository_id='r'");
   await assert.rejects(()=>create(caller(),'Deliver a PR',{endpoint:'reviewable_pull_request'}),{code:'capability_ceiling'});
@@ -304,7 +304,6 @@ test('software request endpoint is explicit, bounded by project capability ceili
   await save('reviewer',{github_pull_requests:'write'});
   const id=(await create(caller(),'Deliver an explicitly authorized PR',{endpoint:'reviewable_pull_request',execute:false})).id;
   const task=copyGet(s, 'SELECT * FROM tasks WHERE id=?',id);assert.equal(JSON.parse(task.input).contract.endpoint,'reviewable_pull_request');await assertRequestPullRequest(s,task);
-  await assert.rejects(publishRequestPullRequest(s,task,new Redactor(),async()=>{},()=>{},'http://127.0.0.1:1'),{code:'acceptance_required'});
   assert.equal(copyGet(s, 'SELECT executor_role FROM task_origins WHERE task_id=?',id).executor_role,'reviewer');
   // The PR is a framework delivery: the executing role needs no PR write of its own, but its source's tier is read live
   // (#1540): the reviewer created it, so dropping the reviewer to issue makes it wait, and restoring develop lets it go on.

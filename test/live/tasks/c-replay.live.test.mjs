@@ -18,7 +18,8 @@ test('live C replay: published PR QA return resumes real Manager/Dev and passes 
  const source=await openStore(process.env.BOT_C_REPLAY_MODEL_DB,key),model=copyGet(source, "SELECT * FROM models WHERE id='manager-model'");
  const credential=source.secrets.open(model.api_key,'model:'+model.id).value;source.close();
  const h=await fixture(t,'clean',{
-  respond:async body=>{
+  respond:async(body,ctx)=>{
+   if(!ctx?.pr)return undefined;
    const response=await fetch(model.api_url+'/chat/completions',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+credential},body:JSON.stringify({...body,model:model.model_name,stream:false}),signal:AbortSignal.timeout(120000)});
    if(!response.ok)throw Error('live_model_http_'+response.status);return (await response.json()).choices[0].message;
   },

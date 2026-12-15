@@ -130,7 +130,7 @@ test('buildDeliveryContext and buildDeliveryHandoff stay intact even when bounde
   assert.equal(ctx.intended_delivery, 'pull_request');
   assert.deepEqual(ctx.writes, ['pull_request']);
   assert.match(ctx.pr_base_semantics, /release\/v2/);
-  assert.match(ctx.pr_base_semantics, /Do NOT run git checkout/);
+  assert.match(ctx.pr_base_semantics, /do NOT switch to another base branch/);
 
   const candidate = {
     id: 'cand-1',
@@ -266,18 +266,18 @@ test('nominationSchema exposes delivery and validateNominationResult validates a
       name: 'submit_report',
       validate: (value, toolName) => {
         seen.push(toolName);
-        if (toolName === 'open_pull_request' && !value.change_title) throw new Error('missing_change_title');
-        return { ...value, delivery: toolName === 'open_pull_request' ? 'pull_request' : 'report' };
+        if (toolName === 'post_review' && !value.conclusion) throw new Error('missing_conclusion');
+        return { ...value, delivery: toolName === 'post_review' ? 'review' : 'report' };
       },
     },
   };
-  const prOut = await validateNominationResult(spec, { summary: 'ok', change_title: 'fix: x', artifacts: [] }, 'open_pull_request');
-  assert.equal(prOut.delivery, 'pull_request');
-  assert.deepEqual(seen, ['open_pull_request']);
+  const reviewOut = await validateNominationResult(spec, { summary: 'ok', conclusion: 'no_code_change', findings: [] }, 'post_review');
+  assert.equal(reviewOut.delivery, 'review');
+  assert.deepEqual(seen, ['post_review']);
 
   await assert.rejects(
-    validateNominationResult(spec, { summary: 'ok', artifacts: [] }, 'open_pull_request'),
-    e => e instanceof SubmissionError && e.clues.target_tool === 'open_pull_request',
+    validateNominationResult(spec, { summary: 'ok', findings: [] }, 'post_review'),
+    e => e instanceof SubmissionError && e.clues.target_tool === 'post_review',
   );
 });
 
@@ -354,25 +354,23 @@ test('runTeam enforces nomination delivery semantics, child PR aggregation, and 
     system: 'Execute',
     prompt: JSON.stringify({ delivery_context: await buildDeliveryContext(store, task) }),
     tools: [
-      { type: 'function', function: { name: 'open_pull_request', description: 'open pr', parameters: { type: 'object', properties: { summary: { type: 'string' }, change_title: { type: 'string' }, artifacts: { type: 'array' } }, required: ['summary', 'change_title', 'artifacts'] } } },
       { type: 'function', function: { name: 'submit_report', description: 'report', parameters: { type: 'object', properties: { summary: { type: 'string' }, artifacts: { type: 'array' } }, required: ['summary', 'artifacts'] } } },
     ],
     finish: {
       name: 'submit_report',
-      names: ['submit_report', 'open_pull_request', 'post_review'],
+      names: ['submit_report', 'post_review'],
       validate: (value, toolName) => {
         finishedTools.push(toolName);
-        if (toolName === 'open_pull_request' && !value.change_title) throw new Error('change_title_required');
-        return { ...value, delivery: toolName === 'open_pull_request' ? 'pull_request' : toolName === 'post_review' ? 'review' : 'report' };
+        return { ...value, delivery: toolName === 'post_review' ? 'review' : 'report' };
       },
     },
-    finalizationTools: ['submit_report', 'open_pull_request'],
+    finalizationTools: ['submit_report'],
     validate: v => JSON.parse(v),
     execute: async () => ({ ok: true }),
   });
 
   // Scenario 1: Parent requires reviewable_pull_request; nominating a child WITHOUT pr_url and WITHOUT delivery is rejected,
-  // then explicit delivery:'pull_request' validates through open_pull_request (not hardcoded submit_report!).
+  // then explicit delivery:'pull_request' validates through submit_report and tags delivery:'pull_request'.
   const p1 = await setupParent('p1', 'reviewable_pull_request', ['pull_request']);
   await addAcceptedChild('p1', 'c1-nopr', { summary: 'Child analysis', change_title: 'fix: child change', artifacts: [], delivery: 'report' });
   const tools1 = [];
@@ -388,7 +386,7 @@ test('runTeam enforces nomination delivery semantics, child PR aggregation, and 
   };
   const out1 = await runTeam(await makeSpec(p1, tools1), { prepare: async () => undefined });
   assert.equal(sawRejection1, true, 'must reject silent downgrade of reviewable_pull_request parent when child has no pr_url');
-  assert.deepEqual(tools1, ['open_pull_request']);
+  assert.deepEqual(tools1, ['submit_report']);
   assert.equal(out1.delivery, 'pull_request');
 
   // Scenario 2: Child ALREADY opened a PR (pr_url present); parent defaults to 'report' with child PR linkage, no duplicate PR!
@@ -431,10 +429,10 @@ test('runTeam enforces nomination delivery semantics, child PR aggregation, and 
       reviewerPrompt = JSON.parse(body.messages[1].content);
       return call('submit_role_result', { summary: 'Looks good', findings: [], inspected_scope: ['src/a.ts', 'src/b.ts'], unknowns: [] });
     }
-    return call('open_pull_request', { summary: 'Implemented change', change_title: 'feat: change', artifacts: [] });
+    return call('submit_report', { summary: 'Implemented change', artifacts: [] });
   };
   await runTeam(await makeSpec(p3, tools3), { workspace: fakeWorkspace, prepare: async () => undefined });
-  assert.equal(delegateReturn.delivery, 'pull_request');
+  assert.equal(delegateReturn.delivery, 'report');
   assert.equal(delegateReturn.changed_files_count, 2);
   assert.equal(reviewerPrompt.delivery_context.base_branch, 'release/v2');
   assert.equal(reviewerPrompt.candidate_changes.total, 2);

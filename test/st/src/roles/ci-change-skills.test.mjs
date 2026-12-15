@@ -7,14 +7,14 @@ import { openStore, seed } from '../../../fixtures/store.mjs';
 import { TaskRecords } from '../../../../dist/tasks/service.js';
 import { runRole } from '../../../../dist/roles/run.js';
 import { roleConfiguration, saveConfiguration, liveRoleConfiguration } from '../../../../dist/roles/definition.js';
-import { pullRequestPermissions, workflowChanges } from '../../../../dist/tasks/pull-request.js';
+import { workflowChanges } from '../../../../dist/tasks/pull-request.js';
 import { Redactor } from '../../../../dist/agent/common.js';
 import { scriptedHarness } from '../../../fixtures/scripted-driver.mjs';
 import { rolePool } from '../../../../dist/roles/pool.js';
 import { copyGet } from '../../../fixtures/identity-copies.mjs';
 
 // #1359: layered-ci-gates is now explicitly bound via the built-in `ci-gates` bundle (Manager, Dev, Reviewer) instead of
-// hidden dynamic injection, while `workflowChanges()` / `pullRequestPermissions()` continue to guard `workflows: write`
+// hidden dynamic injection, while `workflowChanges()` / `push_bot_branch` continue to guard `workflows: write`
 // token issuance deterministically from task contract, PR diff files, or parent development candidates (#1269).
 const tool = name => ({ type: 'function', function: { name, description: name, parameters: { type: 'object', properties: {}, additionalProperties: true } } });
 const call = (name, args, id) => ({ role: 'assistant', content: null, tool_calls: [{ id, type: 'function', function: { name, arguments: JSON.stringify(args) } }] });
@@ -74,7 +74,7 @@ test('Dev and Reviewer read layered-ci-gates from explicit ci-gates bundle; unbi
   assert.equal(JSON.parse(unbound.requests[0].messages.at(-1).content).role_context.skills, undefined);
 });
 
-test('workflowChanges and pullRequestPermissions still detect .github/workflows/ deterministically from contract, PR diff, or parent candidate (#1269)', async t => {
+test('workflowChanges detects .github/workflows/ deterministically from PR diff, branch_pushed history, or historical parent candidate (#1269)', async t => {
   const s = await openStore(':memory:', randomBytes(32));
   t.after(() => s.close());
   await seed(s, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
@@ -87,7 +87,7 @@ test('workflowChanges and pullRequestPermissions still detect .github/workflows/
   }));
   assert.equal(await workflowChanges(copyGet(s, "SELECT * FROM tasks WHERE id='t1'"), s), true);
 
-  // 2. Linked parent development_candidates touching workflow
+  // 2. Linked parent historical development_candidates touching workflow (read-only compatibility)
   await seed(s, "INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('parent-ci','r','task.request','pr_opened','Add checks','{}')");
   await seed(s, "INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id) VALUES('r',202,'PR_202','901','r','bot/task-parent-ci','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','parent-ci')");
   await seed(s, "INSERT INTO development_candidates(task_id,data) VALUES('parent-ci',?)", JSON.stringify({
@@ -99,13 +99,20 @@ test('workflowChanges and pullRequestPermissions still detect .github/workflows/
     target: { type: 'pr', number: 202 },
   }));
   assert.equal(await workflowChanges(copyGet(s, "SELECT * FROM tasks WHERE id='t2'"), s), true);
-  assert.deepEqual(
-    pullRequestPermissions({
-      files: [{ path: '.github/workflows/ci.yml', mode: '100644', sha: '2'.repeat(40) }],
-      snapshot_files: [{ path: '.github/workflows/ci.yml', mode: '100644', sha: '1'.repeat(40) }],
-    }),
-    { contents: 'write', issues: 'write', pull_requests: 'write', workflows: 'write' },
-  );
+
+  // 2b. Linked parent using push_bot_branch (`branch_pushed` workflow_files, without development_candidates)
+  await seed(s, "INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('parent-push','r','task.request','pr_opened','Push checks','{}')");
+  await seed(s, "INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id) VALUES('r',204,'PR_204','901','r','bot/task-parent-push','bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb','parent-push')");
+  await seed(s, "INSERT INTO task_history(task_id,type,data,created_at) VALUES('parent-push','branch_pushed',?,'now')", JSON.stringify({
+    branch: 'bot/task-parent-push',
+    remote_sha: 'b'.repeat(40),
+    workflow_files: ['.github/workflows/ci.yml'],
+  }));
+  await seed(s, "INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('t4','r','task.request','running','修订 PR #204',?)", JSON.stringify({
+    request: 'Revise bot PR #204: address review comment',
+    target: { type: 'pr', number: 204 },
+  }));
+  assert.equal(await workflowChanges(copyGet(s, "SELECT * FROM tasks WHERE id='t4'"), s), true);
 
   // 3. Ordinary non-workflow PR revision
   await seed(s, "INSERT INTO tasks(id,repository_id,kind,object_number,status,summary,input) VALUES('t3','r','development.pr',203,'running','修订 PR #203',?)", JSON.stringify({
@@ -113,11 +120,4 @@ test('workflowChanges and pullRequestPermissions still detect .github/workflows/
     files: [{ filename: 'README.md', status: 'modified' }],
   }));
   assert.equal(await workflowChanges(copyGet(s, "SELECT * FROM tasks WHERE id='t3'"), s), false);
-  assert.equal(
-    pullRequestPermissions({
-      files: [{ path: 'README.md', mode: '100644', sha: '2'.repeat(40) }],
-      snapshot_files: [{ path: 'README.md', mode: '100644', sha: '1'.repeat(40) }],
-    }),
-    undefined,
-  );
 });

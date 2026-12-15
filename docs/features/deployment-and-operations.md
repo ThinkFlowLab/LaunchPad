@@ -352,7 +352,7 @@ node scripts/install-acp-product.mjs select --product workswarm --version 0.2.9
 - **GitHub 限流与平台排队状态**：在「系统设置 → GitHub 接入」可同时查看「平台排队限流状态」（实时读写队列深度、近 1 分钟/1 小时请求与积分数值、近 60 分钟请求节奏与退让/截停趋势图、各凭据桶软上限水位进度图，点「刷新状态」纯读控制面不耗 GitHub 额度）与「GitHub 请求额度」（每个安装与 Token 账号的官方每小时剩余配额与重置时间，限流等待不消耗重试次数）。剩余配额不是每个响应都落库：额度用完、窗口重置或配额变化时立即记录，其余时候最多滞后 30 秒或配额的 1%。REST 请求记在 `core` 窗口，GraphQL 查询记在独立的 `graphql` 窗口，各自用完只挡住各自的请求；bot PR 兜底对账的定期读取主要消耗 `graphql` 窗口。
 - **数据库索引、候选大载荷外置与通道保护**：
   - 升级启动后控制面自动补齐 `task_runs` 的 `operation_id`、`(lease_scope, status)` 与 `role_instance_id` 索引，避免任务量增长后出现高频 `[slow-sql]` 全表扫描；
-  - `development_candidates` 中超过 2 KiB 的文件列表（`files`、`snapshot_files`、`skipped_files`）自动去重外置到 `bot-data` 的共享 `blobs/` 目录，且 PR 发布确认后自动剥离内联 base64 正文（不影响其他任务共享的内容寻址 blob）；
+  - 历史 `development_candidates` 表仅保留只读向后兼容（旧版本写入的超过 2 KiB 的 `files`、`snapshot_files`、`skipped_files` 已外置到 `bot-data` 共享 `blobs/` 目录，新版本 PR 交付统一走受控 `push_bot_branch` 不再写入全量文件快照）；
   - 每次运行的上下文与配置快照超过 2 KiB 时写入运行轨迹文件，数据库只留表头和定位串；
   - 任务候选里超过 2 KiB 的值（代码/文件产物的文件清单、报告文本、证据结果、`claims`）和任务输入里超过 2 KiB 的值（`context_files`、需求原文、Webhook 正文里的 Issue/PR/评论副本、上一轮结果等）存为共享 `blobs/` 下的内容寻址文件，数据库只留引用和查询要读的小字段；存量由最后一个 SQLite 版本的后台迁移（`task_records_files`、`tasks_context_files`、`task_history_candidates`、`task_records_bodies`、`task_history_candidate_bodies`、`tasks_input_values` 等阶段）分批搬出，切换到 PostgreSQL 前须等这些阶段走完，否则导入会拒绝并列出未完成的阶段；
   - 任务时间线里每次工具调用状态变化的 `operation` 记录只保存调用 id、当时的状态和是否已有结果，请求与结果从 `task_tools` 读取，不再在 `task_history` 里再存一份；

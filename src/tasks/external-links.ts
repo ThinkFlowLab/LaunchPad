@@ -550,7 +550,10 @@ export async function taskChecksApi(store: Store, user: Actor, method: string, u
   const sql = store.pg.sql;
   const [row] = oldRows(await sql`SELECT t.*,
       (SELECT full_name FROM repositories WHERE id=t.repository_id) AS full_name,
-      (SELECT d.data::jsonb->>'remote_sha' FROM development_candidates d WHERE d.task_id=t.id) AS pushed_sha
+      COALESCE(
+        CASE WHEN jsonb_typeof(t.result) = 'object' THEN NULLIF(t.result->>'sha', '') END,
+        (SELECT NULLIF(d.data::jsonb->>'remote_sha', '') FROM development_candidates d WHERE d.task_id=t.id)
+      ) AS pushed_sha
      FROM tasks t WHERE t.id=${match[1]!} AND ${pgScope(sql, user, 't.repository_id')}`) as Row[];
   if (!row) return fail(404, 'task_not_found');
 

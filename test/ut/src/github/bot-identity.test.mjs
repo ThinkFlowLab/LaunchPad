@@ -165,7 +165,7 @@ test('built-in prompts document bot self-identity and Manager direct completion 
   assert.equal(/[\u4e00-\u9fff]/.test(systemInstructions), false, 'systemInstructions must stay consistent English');
 
   const managerTemplate = roleTemplate('manager');
-  assert.match(managerTemplate, /submit_report|post_review|open_pull_request/);
+  assert.match(managerTemplate, /submit_report|post_review|push_bot_branch/);
   for (const role of rolePool) {
     const prompt = roleTemplate(role.id);
     assert.ok(prompt.length > 0, `role ${role.id} must have a built-in prompt`);

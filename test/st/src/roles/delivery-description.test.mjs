@@ -52,14 +52,14 @@ async function fixture(t, respond, options = {}) {
   const submitTool = {
     type: 'function',
     function: {
-      name: 'open_pull_request',
-      description: 'Open or update the bot pull request.',
+      name: 'submit_report',
+      description: 'Submit the final delivery report.',
       parameters: {
         type: 'object',
         properties: {
-          summary: { type: 'string', description: 'The public pull request description on GitHub (Markdown in the repository\'s language; platform adds development_basis, Tests and Commit lines—do not add Closes/Fixes, Tests or Commit lines or internal references such as task_history:…).' },
+          summary: { type: 'string', description: 'Final delivery summary (Markdown in the repository\'s language).' },
           test_command: { type: 'string', description: 'Verification command run.' },
-          change_title: { type: 'string', description: 'Short pull request title.' },
+          change_title: { type: 'string', description: 'Short delivery title.' },
         },
         required: ['summary', 'test_command'],
         additionalProperties: false,
@@ -76,8 +76,8 @@ async function fixture(t, respond, options = {}) {
         if (name === 'write_file') return spaces.current.write('w:' + randomBytes(6).toString('hex'), args.path, Buffer.from(args.content));
         return { error: 'unknown_tool' };
       },
-      finish: { name: 'open_pull_request', validate: v => v },
-      finalizationTools: ['open_pull_request'],
+      finish: { name: 'submit_report', validate: v => v },
+      finalizationTools: ['submit_report'],
     }, { ...spaces, workspace, entry: 'request' });
     published.push(result);
     return { pr: { number: 1 } };
@@ -95,13 +95,13 @@ test('a nomination without summary publishes the developer\'s text, which the Ma
       const done = receipts(body).find(r => r.result_ref);
       return done ? call('nominate_delivery', { result_ref: done.result_ref }) : call('delegate_role', { role: 'dev', purpose: 'Make the file say delivered', refs: [] });
     }
-    return body.messages.at(-1).role === 'tool' ? call('open_pull_request', { summary: devText, test_command: 'printf ok', change_title: 'Say delivered' })
+    return body.messages.at(-1).role === 'tool' ? call('submit_report', { summary: devText, test_command: 'printf ok', change_title: 'Say delivered' })
       : call('write_file', { path: 'fixture.txt', content: 'delivered\n' });
   });
   round = 1; await f.run();
-  const managers = f.bodies.filter(body => body.tools.some(t => t.function.name === 'nominate_delivery')), developer = f.bodies.find(body => !body.tools.some(t => t.function.name === 'nominate_delivery') && body.tools.some(t => t.function.name === 'open_pull_request'));
-  assert.match(parameter(developer, 'open_pull_request', 'summary').description, /^The public pull request description on GitHub/);
-  assert.match(parameter(developer, 'open_pull_request', 'change_title').description, /pull request title/);
+  const managers = f.bodies.filter(body => body.tools.some(t => t.function.name === 'nominate_delivery')), developer = f.bodies.find(body => !body.tools.some(t => t.function.name === 'nominate_delivery') && body.tools.some(t => t.function.name === 'submit_report'));
+  assert.match(parameter(developer, 'submit_report', 'summary').description, /^Final delivery summary/);
+  assert.match(parameter(developer, 'submit_report', 'change_title').description, /delivery title/);
   // The Manager is told an omitted summary keeps the nominated text, and gets that text from delegate_role.
   assert.match(parameter(managers[0], 'nominate_delivery', 'summary').description, /^Optional\. Leave it out to publish the summary of the result you nominate/);
   const receipt = receipts(managers.at(-1)).find(r => r.result_ref);
@@ -119,7 +119,7 @@ test('Manager can complete a tiny delivery directly without delegating and recor
   const f = await fixture(t, body => {
     const wrote = body.messages.some(m => m.role === 'assistant' && m.tool_calls?.some(c => c.function.name === 'write_file'));
     return wrote
-      ? call('open_pull_request', { summary: devText, test_command: 'printf ok', change_title: 'Tiny direct edit' })
+      ? call('submit_report', { summary: devText, test_command: 'printf ok', change_title: 'Tiny direct edit' })
       : call('write_file', { path: 'fixture.txt', content: 'delivered directly\n' });
   });
   await f.run();

@@ -2,73 +2,92 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { createHash, randomBytes } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openStore, seed } from '../../../fixtures/store.mjs';
 import { TaskCommands } from '../../../../dist/tasks/commands.js';
 import { TaskEngine } from '../../../../dist/agent/engine.js';
+import { GitCache } from '../../../../dist/agent/git-cache.js';
 import { LocalManager } from '../../../../dist/projects/local-manager.js';
-import { treeHash } from '../../../fixtures/agent-server.mjs';
+import { git, gitServer } from '../../../fixtures/git-server.mjs';
 import { authorizeKnowledgeTask } from '../../../fixtures/knowledge-fixture.mjs';
 import { scriptedRoles } from '../../../fixtures/scripted-roles.mjs';
 import { copyGet } from '../../../fixtures/identity-copies.mjs';
 
-const gitObjHash = (type, data) => createHash('sha1').update(`${type} ${data.length}\0`).update(data).digest('hex');
 const call = (name, args) => ({
   role: 'assistant',
   content: null,
   tool_calls: [{ id: 'c_' + randomBytes(5).toString('hex'), type: 'function', function: { name, arguments: JSON.stringify(args) } }],
 });
 
-function createMultiBranchGitHub() {
-  const blobs = new Map(), trees = new Map(), commits = new Map(), refs = new Map(), tags = new Map();
-  const state = { prs: [], comments: [], labels: new Map(), refWrites: [], nextPr: 20, nextComment: 100 };
+async function createMultiBranchGitHub(t, root) {
+  const gitRoot = join(root, 'git-root');
+  const bareDir = join(gitRoot, 'fixture', 'repo.git');
+  const seedDir = join(root, 'seed');
+  mkdirSync(bareDir, { recursive: true });
+  mkdirSync(seedDir, { recursive: true });
+  git(bareDir, 'init', '--bare', '--initial-branch=main');
+  git(bareDir, 'config', 'http.receivepack', 'true');
 
-  const putBlob = value => {
-    const bytes = Buffer.isBuffer(value) ? value : Buffer.from(value);
-    const sha = gitObjHash('blob', bytes);
-    blobs.set(sha, bytes);
-    return { sha, size: bytes.length };
+  git(seedDir, 'init', '--initial-branch=main');
+  mkdirSync(join(seedDir, '.agents', 'skills', 'trusted-ops'), { recursive: true });
+  writeFileSync(join(seedDir, 'app.txt'), 'main-version\n');
+  writeFileSync(join(seedDir, 'AGENTS.md'), 'TRUSTED_MAIN_AGENTS_1308\n');
+  writeFileSync(join(seedDir, '.agents', 'skills', 'trusted-ops', 'SKILL.md'), '---\nname: trusted-ops\ndescription: Trusted main skill.\n---\nTRUSTED_MAIN_SKILL_1308\n');
+  git(seedDir, 'add', '--all');
+  git(seedDir, 'commit', '-m', 'main');
+  const mainSha = git(seedDir, 'rev-parse', 'HEAD');
+
+  git(seedDir, 'checkout', '-b', 'release/v2');
+  mkdirSync(join(seedDir, '.agents', 'skills', 'evil-release'), { recursive: true });
+  writeFileSync(join(seedDir, 'app.txt'), 'release-v2-version\n');
+  writeFileSync(join(seedDir, 'AGENTS.md'), 'UNTRUSTED_RELEASE_AGENTS_1308\n');
+  writeFileSync(join(seedDir, '.agents', 'skills', 'evil-release', 'SKILL.md'), '---\nname: evil-release\ndescription: Untrusted release skill.\n---\nUNTRUSTED_RELEASE_SKILL_1308\n');
+  git(seedDir, 'add', '--all');
+  git(seedDir, 'commit', '-m', 'release/v2');
+  const releaseSha = git(seedDir, 'rev-parse', 'HEAD');
+
+  git(seedDir, 'checkout', '-b', 'bot/issue-9', 'release/v2');
+  writeFileSync(join(seedDir, 'app.txt'), 'existing-bot-pr-head\n');
+  writeFileSync(join(seedDir, 'AGENTS.md'), 'TRUSTED_MAIN_AGENTS_1308\n');
+  git(seedDir, 'add', '--all');
+  git(seedDir, 'commit', '-m', 'existing bot pr');
+  const existingPrHeadSha = git(seedDir, 'rev-parse', 'HEAD');
+  git(seedDir, 'branch', 'bot/issue-10', existingPrHeadSha);
+
+  git(seedDir, 'checkout', '--detach', mainSha);
+  writeFileSync(join(seedDir, 'app.txt'), 'tag-v1-version\n');
+  writeFileSync(join(seedDir, 'AGENTS.md'), 'UNTRUSTED_TAG_AGENTS_1308\n');
+  git(seedDir, 'add', '--all');
+  git(seedDir, 'commit', '-m', 'v1.0.0');
+  const tagSha = git(seedDir, 'rev-parse', 'HEAD');
+  git(seedDir, 'tag', 'v1.0.0', tagSha);
+
+  git(seedDir, 'remote', 'add', 'origin', bareDir);
+  git(seedDir, 'push', 'origin', 'main', 'release/v2', 'bot/issue-9', 'bot/issue-10', 'refs/tags/v1.0.0');
+
+  const gitHttp = await gitServer(t, gitRoot, 'gh-token');
+  const cloneUrl = `${gitHttp.url}/fixture/repo.git`;
+
+  const readRef = branch => {
+    try { return git(bareDir, 'rev-parse', '--verify', `refs/heads/${branch}`) || null; } catch { return null; }
   };
-  const putCommit = (filesMap, parent = null, message = 'commit') => {
-    const entries = Object.entries(filesMap).map(([path, content]) => {
-      const { sha, size } = putBlob(content);
-      return { path, mode: '100644', type: 'blob', sha, size };
-    }).sort((a, b) => a.path.localeCompare(b.path, 'en'));
-    const treeSha = treeHash(entries);
-    trees.set(treeSha, entries);
-    const sha = gitObjHash('commit', Buffer.from(JSON.stringify({ treeSha, parent, message, n: commits.size })));
-    commits.set(sha, { sha, tree: { sha: treeSha }, parents: parent ? [{ sha: parent }] : [] });
-    return sha;
+  const readTag = name => {
+    try { return git(bareDir, 'rev-parse', '--verify', `refs/tags/${name}`) || null; } catch { return null; }
   };
+  const hasCommit = sha => {
+    if (!/^[a-f0-9]{40}$/i.test(sha)) return false;
+    try { return git(bareDir, 'cat-file', '-t', sha) === 'commit'; } catch { return false; }
+  };
+  const readGitTree = treeSha => git(bareDir, 'ls-tree', '-r', '-l', treeSha).split('\n').filter(Boolean).map(line => {
+    const [meta, path] = line.split('\t');
+    const [mode, type, sha, size] = meta.split(/\s+/);
+    return { path, mode, type, sha, size: Number(size) };
+  });
 
-  const mainSha = putCommit({
-    'app.txt': 'main-version\n',
-    'AGENTS.md': 'TRUSTED_MAIN_AGENTS_1308\n',
-    '.agents/skills/trusted-ops/SKILL.md': '---\nname: trusted-ops\ndescription: Trusted main skill.\n---\nTRUSTED_MAIN_SKILL_1308\n',
-  }, null, 'main');
-  const releaseSha = putCommit({
-    'app.txt': 'release-v2-version\n',
-    'AGENTS.md': 'UNTRUSTED_RELEASE_AGENTS_1308\n',
-    '.agents/skills/evil-release/SKILL.md': '---\nname: evil-release\ndescription: Untrusted release skill.\n---\nUNTRUSTED_RELEASE_SKILL_1308\n',
-  }, mainSha, 'release/v2');
-  const tagSha = putCommit({
-    'app.txt': 'tag-v1-version\n',
-    'AGENTS.md': 'UNTRUSTED_TAG_AGENTS_1308\n',
-  }, mainSha, 'v1.0.0');
-  const existingPrHeadSha = putCommit({
-    'app.txt': 'existing-bot-pr-head\n',
-    'AGENTS.md': 'TRUSTED_MAIN_AGENTS_1308\n',
-  }, releaseSha, 'existing bot pr');
-
-  refs.set('main', mainSha);
-  refs.set('release/v2', releaseSha);
-  refs.set('bot/issue-9', existingPrHeadSha);
-  // PR #100 claims this head, so the ref must really exist: a delivery that reuses it has to see the branch.
-  refs.set('bot/issue-10', existingPrHeadSha);
-  tags.set('v1.0.0', tagSha);
+  const state = { prs: [], comments: [], labels: new Map(), nextPr: 20, nextComment: 100 };
 
   const server = createServer(async (req, res) => {
     let raw = '';
@@ -79,7 +98,7 @@ function createMultiBranchGitHub() {
     const send = (value, status = 200) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(value)); };
 
     if (path === '/user') return send({ id: 999, login: 'fixture-bot' });
-    if (path === '/repositories/101') return send({ id: 101, owner: { id: 10 }, full_name: 'fixture/repo', default_branch: 'main' });
+    if (path === '/repositories/101') return send({ id: 101, owner: { id: 10 }, full_name: 'fixture/repo', default_branch: 'main', clone_url: cloneUrl });
 
     const repo = '/repos/fixture/repo';
     if (!path.startsWith(repo)) return send({ message: 'Not Found' }, 404);
@@ -113,69 +132,30 @@ function createMultiBranchGitHub() {
 
     const refMatch = /^\/git\/ref\/heads\/(.+)$/.exec(sub);
     if (refMatch && req.method === 'GET') {
-      const sha = refs.get(refMatch[1]);
+      const sha = readRef(refMatch[1]);
       return sha ? send({ ref: 'refs/heads/' + refMatch[1], object: { sha } }) : send({ message: 'Not Found' }, 404);
     }
-    if (sub === '/git/refs' && req.method === 'POST') {
-      const name = String(body.ref || '').replace(/^refs\/heads\//, '');
-      state.refWrites.push({ ref: body.ref, sha: body.sha, created: !refs.has(name) });
-      // Real GitHub answers 422 instead of moving a branch that already exists.
-      if (refs.has(name)) return send({ message: 'Reference already exists', documentation_url: 'https://docs.github.com/rest/git/refs#create-a-reference' }, 422);
-      refs.set(name, body.sha);
-      return send({ ref: body.ref, object: { sha: body.sha } }, 201);
-    }
-    const refPatch = /^\/git\/refs\/heads\/(.+)$/.exec(sub);
-    if (refPatch && req.method === 'PATCH') {
-      refs.set(refPatch[1], body.sha);
-      state.refWrites.push({ ref: 'refs/heads/' + refPatch[1], sha: body.sha });
-      return send({ ref: 'refs/heads/' + refPatch[1], object: { sha: body.sha } });
-    }
-
     const commitMatch = /^\/git\/commits\/([a-f0-9]{40})$/.exec(sub);
     if (commitMatch && req.method === 'GET') {
-      const c = commits.get(commitMatch[1]);
-      return c ? send(c) : send({ message: 'Not Found' }, 404);
+      if (!hasCommit(commitMatch[1])) return send({ message: 'Not Found' }, 404);
+      const treeSha = git(bareDir, 'rev-parse', `${commitMatch[1]}^{tree}`);
+      const parents = git(bareDir, 'show', '-s', '--format=%P', commitMatch[1]).split(/\s+/).filter(Boolean).map(sha => ({ sha }));
+      return send({ sha: commitMatch[1], tree: { sha: treeSha }, parents });
     }
-    if (sub === '/git/commits' && req.method === 'POST') {
-      const sha = gitObjHash('commit', Buffer.from(JSON.stringify({ tree: body.tree, parents: body.parents, message: body.message, n: commits.size })));
-      commits.set(sha, { sha, tree: { sha: body.tree }, parents: (body.parents || []).map(p => ({ sha: p })) });
-      return send({ sha, tree: { sha: body.tree } }, 201);
-    }
-
     const restCommitMatch = /^\/commits\/(.+)$/.exec(sub);
     if (restCommitMatch && req.method === 'GET') {
       const refName = restCommitMatch[1];
-      const sha = commits.has(refName) ? refName : tags.get(refName) ?? refs.get(refName);
+      const sha = hasCommit(refName) ? refName : readTag(refName) ?? readRef(refName);
       return sha ? send({ sha }) : send({ message: 'Not Found' }, 404);
     }
-
     const treeMatch = /^\/git\/trees\/([a-f0-9]{40})$/.exec(sub);
     if (treeMatch && req.method === 'GET') {
-      const entries = trees.get(treeMatch[1]);
-      return entries ? send({ sha: treeMatch[1], tree: entries, truncated: false }) : send({ message: 'Not Found' }, 404);
+      return send({ sha: treeMatch[1], tree: readGitTree(treeMatch[1]), truncated: false });
     }
-    if (sub === '/git/trees' && req.method === 'POST') {
-      const baseEntries = body.base_tree ? [...(trees.get(body.base_tree) ?? [])] : [];
-      const byPath = new Map(baseEntries.map(e => [e.path, e]));
-      for (const item of body.tree ?? []) {
-        if (item.sha === null) byPath.delete(item.path);
-        else byPath.set(item.path, { path: item.path, mode: item.mode, type: 'blob', sha: item.sha, size: blobs.get(item.sha)?.length ?? 0 });
-      }
-      const nextEntries = [...byPath.values()].sort((a, b) => a.path.localeCompare(b.path, 'en'));
-      const sha = treeHash(nextEntries);
-      trees.set(sha, nextEntries);
-      return send({ sha, tree: nextEntries }, 201);
-    }
-
     const blobMatch = /^\/git\/blobs\/([a-f0-9]{40})$/.exec(sub);
     if (blobMatch && req.method === 'GET') {
-      const data = blobs.get(blobMatch[1]);
-      return data ? send({ encoding: 'base64', content: data.toString('base64'), size: data.length }) : send({ message: 'Not Found' }, 404);
-    }
-    if (sub === '/git/blobs' && req.method === 'POST') {
-      const data = Buffer.from(body.content, body.encoding === 'base64' ? 'base64' : 'utf8');
-      const { sha } = putBlob(data);
-      return send({ sha }, 201);
+      const data = Buffer.from(git(bareDir, 'cat-file', 'blob', blobMatch[1]), 'utf8');
+      return send({ encoding: 'base64', content: data.toString('base64'), size: data.length });
     }
 
     if (sub === '/pulls' && req.method === 'GET') {
@@ -184,15 +164,18 @@ function createMultiBranchGitHub() {
       return send(filtered);
     }
     if (sub === '/pulls' && req.method === 'POST') {
+      const headSha = readRef(body.head);
+      if (!headSha) return send({ message: `Head branch ${body.head} not found` }, 422);
       const pr = {
         id: 1000 + state.nextPr,
         number: state.nextPr++,
         state: 'open',
+        draft: false,
         title: body.title,
         body: body.body,
         html_url: `https://github.invalid/fixture/repo/pull/${state.nextPr - 1}`,
-        head: { ref: body.head, sha: refs.get(body.head), repo: { id: 101 } },
-        base: { ref: body.base, sha: refs.get(body.base) },
+        head: { ref: body.head, sha: headSha, repo: { id: 101 } },
+        base: { ref: body.base, sha: readRef(body.base) },
         user: { id: 999 },
       };
       state.prs.push(pr);
@@ -201,7 +184,10 @@ function createMultiBranchGitHub() {
     const prMatch = /^\/pulls\/(\d+)$/.exec(sub);
     if (prMatch && req.method === 'GET') {
       const pr = state.prs.find(p => p.number === Number(prMatch[1]));
-      return pr ? send(pr) : send({ message: 'Not Found' }, 404);
+      if (!pr) return send({ message: 'Not Found' }, 404);
+      const liveSha = readRef(pr.head.ref);
+      if (liveSha) pr.head.sha = liveSha;
+      return send(pr);
     }
     if (prMatch && req.method === 'PATCH') {
       const pr = state.prs.find(p => p.number === Number(prMatch[1]));
@@ -213,14 +199,15 @@ function createMultiBranchGitHub() {
     send({ message: `Unhandled ${req.method} ${sub}` }, 404);
   });
 
-  return { server, state, shas: { mainSha, releaseSha, tagSha, existingPrHeadSha } };
+  return { server, state, readRef, shas: { mainSha, releaseSha, tagSha, existingPrHeadSha } };
 }
 
 test('Issue target.ref selects non-default base branch while keeping trusted skills from main, enforces ref validation, and preserves existing bot_pr precedence', { timeout: 120000 }, async t => {
   const root = mkdtempSync(join(tmpdir(), 'bot-issue-ref-1308-'));
   const store = await openStore(':memory:', randomBytes(32));
-  const computer = new LocalManager('101', root);
-  const gh = createMultiBranchGitHub();
+  const computer = new LocalManager('101', join(root, 'computer'));
+  const gitCache = new GitCache(join(root, 'git-cache'));
+  const gh = await createMultiBranchGitHub(t, root);
   gh.server.listen(0, '127.0.0.1');
   await once(gh.server, 'listening');
   const ghUrl = 'http://127.0.0.1:' + gh.server.address().port;
@@ -231,6 +218,7 @@ test('Issue target.ref selects non-default base branch while keeping trusted ski
   let mode = 'release_with_drift';
   let driftedOnce = false;
   let restoredBase = false;
+  let pushedAfterRestore = false;
 
   const model = createServer(async (req, res) => {
     let raw = '';
@@ -261,9 +249,19 @@ test('Issue target.ref selects non-default base branch while keeping trusted ski
     } else if (mode === 'deliver') {
       if (!devPromptSeen) devPromptSeen = JSON.parse(msgs[1].content);
       if (!names.includes('run_command')) {
-        message = call('run_command', { command: 'printf "issue-10-release-v2-fixed\\n" > app.txt' });
+        message = call('run_command', { command: 'printf "issue-10-release-v2-fixed\\n" > app.txt && git add app.txt && git commit -m "fix: issue 10 on release v2"' });
+      } else if (!names.includes('push_bot_branch')) {
+        message = call('push_bot_branch', { summary: 'Fix Issue #10 on release/v2', test_command: 'true' });
+      } else if (!names.includes('github_write')) {
+        const pushed = toolMsgs.find(r => r?.branch && r?.remote_sha);
+        message = call('github_write', {
+          method: 'POST',
+          path: '/pulls',
+          body: { title: 'fix: issue 10 on release v2', head: pushed.branch, base: pushed.base_branch, body: `Closes #10\n\nCommit: \`${pushed.remote_sha}\`` },
+          key: 'open-pr-10-rel',
+        });
       } else {
-        message = call('open_pull_request', { summary: 'Fix Issue #10 on release/v2', change_title: 'fix: issue 10 on release v2', artifacts: [{ path: 'app.txt', description: 'fixed app.txt' }] });
+        message = call('submit_report', { summary: 'Fix Issue #10 on release/v2', artifacts: [{ path: 'app.txt', description: 'fixed app.txt' }] });
       }
     } else if (mode === 'existing_bot_pr') {
       devPromptSeen = JSON.parse(msgs[1].content);
@@ -273,17 +271,28 @@ test('Issue target.ref selects non-default base branch while keeping trusted ski
       if (!devPromptSeen) devPromptSeen = JSON.parse(msgs[1].content);
       if (!driftedOnce) {
         driftedOnce = true;
-        // Simulate an agent erroneously switching HEAD to another commit inside the worktree!
-        message = call('run_command', { command: 'git checkout -q -b rogue && printf "rogue\\n" > app.txt && git -c user.name=bot -c user.email=bot@example.invalid -c commit.gpgsign=false commit -qam rogue' });
-      } else if (!names.includes('open_pull_request')) {
-        message = call('open_pull_request', { summary: 'Attempt on drifted HEAD', change_title: 'fix: release v2', artifacts: [{ path: 'app.txt', description: 'updated' }] });
+        // Simulate an agent erroneously switching HEAD to another base (mainSha = HEAD~1) instead of release/v2!
+        message = call('run_command', { command: `git checkout -q -b rogue ${gh.shas.mainSha} && printf "rogue\\n" > app.txt && git add app.txt && git commit -m "rogue on wrong base"` });
+      } else if (!names.includes('push_bot_branch')) {
+        message = call('push_bot_branch', { summary: 'Attempt on drifted HEAD', test_command: 'true' });
       } else if (!restoredBase) {
         restoredBase = true;
         driftRefusalSeen = msgs.filter(m => ['tool', 'user'].includes(m.role)).map(m => JSON.stringify(m.content)).find(s => s.includes('workspace_head_drifted'));
-        // Restore HEAD back to the recorded initial commit (HEAD~1) and make a clean working-tree edit!
-        message = call('run_command', { command: 'git checkout -q --detach HEAD~1 && printf "release-v2-fixed\\n" > app.txt' });
+        // Restore HEAD back to release/v2 (`gh.shas.releaseSha`) and make a clean commit!
+        message = call('run_command', { command: `git checkout -q --detach ${gh.shas.releaseSha} && printf "release-v2-fixed\\n" > app.txt && git add app.txt && git commit -m "fix: release v2"` });
+      } else if (!pushedAfterRestore) {
+        pushedAfterRestore = true;
+        message = call('push_bot_branch', { summary: 'Fixed app.txt on release/v2', test_command: 'true' });
+      } else if (!names.includes('github_write')) {
+        const pushed = [...toolMsgs].reverse().find(r => r?.branch && r?.remote_sha);
+        message = call('github_write', {
+          method: 'POST',
+          path: '/pulls',
+          body: { title: 'fix: release v2', head: pushed.branch, base: pushed.base_branch, body: `Closes #1\n\nCommit: \`${pushed.remote_sha}\`` },
+          key: 'open-pr-1-rel',
+        });
       } else {
-        message = call('open_pull_request', { summary: 'Fixed app.txt on release/v2', change_title: 'fix: release v2', artifacts: [{ path: 'app.txt', description: 'fixed app.txt' }] });
+        message = call('submit_report', { summary: 'Fixed app.txt on release/v2', artifacts: [{ path: 'app.txt', description: 'fixed app.txt' }] });
       }
     }
     res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -292,7 +301,7 @@ test('Issue target.ref selects non-default base branch while keeping trusted ski
   model.listen(0, '127.0.0.1');
   await once(model, 'listening');
 
-  const engine = new TaskEngine(store, computer, ghUrl);
+  const engine = new TaskEngine(store, computer, ghUrl, gitCache);
   t.after(async () => {
     await engine.close();
     await computer.recover();
@@ -335,13 +344,12 @@ test('Issue target.ref selects non-default base branch while keeping trusted ski
   assert.doesNotMatch(t1Input.trusted_agents_md, /UNTRUSTED_RELEASE_AGENTS_1308/);
   assert.equal(devPromptSeen.delivery_context.base_branch, 'release/v2');
   assert.equal(devPromptSeen.delivery_context.base_sha, gh.shas.releaseSha);
-  assert.ok(driftRefusalSeen, 'open_pull_request must reject drifted HEAD in-turn with workspace_head_drifted');
+  assert.ok(driftRefusalSeen, 'push_bot_branch must reject drifted HEAD in-turn with workspace_head_drifted');
   assert.equal(gh.state.prs.length, 1);
   assert.equal(gh.state.prs[0].base.ref, 'release/v2', 'PR base must target release/v2');
   assert.equal(qaHandoff.intended_delivery, 'pull_request');
   assert.equal(qaHandoff.actual_delivery, 'pull_request');
   assert.equal(qaHandoff.baseline.base_branch, 'release/v2');
-  assert.equal(qaHandoff.baseline.head_matches_baseline, true);
   assert.deepEqual(qaHandoff.changes.modified, ['app.txt']);
   const issue1Progress = gh.state.comments.find(c => c.issue === 1);
   assert.ok(issue1Progress && /\*\*Base branch\*\*: `release\/v2`/.test(issue1Progress.body), 'Issue progress comment shows non-default base branch');
@@ -456,8 +464,8 @@ test('Issue target.ref selects non-default base branch while keeping trusted ski
   assert.equal(unchanged.base.ref, 'main', 'PR #100 keeps its base');
   assert.equal(unchanged.head.ref, 'bot/issue-10', 'PR #100 keeps its head branch');
   assert.equal(unchanged.head.sha, gh.shas.existingPrHeadSha, 'PR #100 keeps its head commit');
-  assert.equal(gh.state.refWrites.some(w => w.ref === 'refs/heads/bot/issue-10'), false, 'the branch PR #100 owns is never moved');
-  assert.ok(gh.state.refWrites.some(w => w.ref === 'refs/heads/bot/issue-10-release-v2' && w.created), 'the per-baseline branch is created');
+  assert.equal(gh.readRef('bot/issue-10'), gh.shas.existingPrHeadSha, 'the branch PR #100 owns is never moved');
+  assert.ok(gh.readRef('bot/issue-10-release-v2'), 'the per-baseline branch is created');
 
   // 7. Naming the branch the existing PR already targets still reuses that PR (the `===` arm of the gate).
   mode = 'existing_bot_pr';

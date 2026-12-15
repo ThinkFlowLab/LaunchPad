@@ -37,6 +37,11 @@ import { publicationFact } from './publication.js';
 import { TaskRecords, type Verdict } from './service.js';
 import { syncBotPullRequestState } from '../review/bot-pr-wake.js';
 import { readRepository } from './repo/reads.js';
+import { taskBasis } from '../dispatch/basis.js';
+import { developmentReady } from '../review/queue.js';
+import { developmentLabel } from '../rules/service.js';
+import { actionsConfigurationError, actionsSourceIssue } from '../actions/safety.js';
+import { recordActionsConfigurationError } from '../actions/storage.js';
 
 const MAX_COMMITS_PER_PUSH = 500;
 const MAX_TEXT_SCAN_BYTES = 2 * 1024 * 1024;
@@ -60,6 +65,7 @@ export interface PushBranchParams {
   log: (value: any) => void;
   apiUrl?: string;
   gitCache?: GitCache;
+  evaluate?: typeof evaluateDelivery;
   budgetRole: string;
   args: any;
   execution: string;
@@ -68,7 +74,7 @@ export interface PushBranchParams {
 }
 
 export async function pushBranchFromWorkspace(params: PushBranchParams): Promise<Record<string, any>> {
-  const { store, task, input, workspace, redactor, guard, log, apiUrl, gitCache, args, previousQaPass, skipGates } = params;
+  const { store, task, input, workspace, redactor, guard, log, apiUrl, gitCache, evaluate, args, previousQaPass, skipGates } = params;
   await guard();
 
   // 1. Validate arguments
@@ -122,7 +128,7 @@ export async function pushBranchFromWorkspace(params: PushBranchParams): Promise
   if (inspect.is_worktree === false) {
     return {
       error: 'git_history_unavailable',
-      detail: 'This task checkout is a file-copy snapshot without upstream Git history, so real git push cannot run. Use open_pull_request to deliver from this checkout.',
+      detail: 'This task checkout is a file-copy snapshot without upstream Git history, so real git push cannot run. Ensure the project computer checks out a Git worktree (GitCache mirror enabled) before retrying.',
     };
   }
   if (Array.isArray(inspect.unmerged_files) && inspect.unmerged_files.length) {
@@ -162,9 +168,30 @@ export async function pushBranchFromWorkspace(params: PushBranchParams): Promise
     if (!cloneUrl) {
       return {
         error: 'git_push_unavailable',
-        detail: 'Repository clone_url is unavailable for direct git push; use open_pull_request instead.',
+        detail: 'Repository clone_url is unavailable for direct git push.',
       };
     }
+
+    // Verify live development basis / Actions configuration before running expensive scans or pushing.
+    const checkLiveDevelopmentBasis = async () => {
+      const basis = await taskBasis(store, String(task.id));
+      if (basis?.kind === 'label' && input?.target?.type === 'issue' && Number.isSafeInteger(Number(input.target.number))) {
+        const issueNumber = Number(input.target.number);
+        const currentIssue = await github.object('review.issue', issueNumber);
+        if (!developmentReady(currentIssue, await developmentLabel(store, repoId))) {
+          stop('development_not_approved', 'waiting_permission', `Issue #${issueNumber} 不再满足开发条件：开发标签已被移除。`);
+        }
+      }
+      const actionsIssue = await actionsSourceIssue(store, task as { repository_id: string; kind: string; object_number: number; input?: string });
+      if (actionsIssue !== null) {
+        const configuration = actionsConfigurationError(github);
+        if (configuration) {
+          await recordActionsConfigurationError(store, repoId, configuration);
+          stop(configuration, 'waiting_configuration');
+        }
+      }
+    };
+    await checkLiveDevelopmentBasis();
 
     const baseBranch = String(input?.base_branch || github.defaultBranch).trim() || github.defaultBranch;
     const resolvedBranch = await resolveTaskBotBranch(store, task, input, requestedBranch, github.defaultBranch, baseBranch);
@@ -663,6 +690,7 @@ export async function pushBranchFromWorkspace(params: PushBranchParams): Promise
         const codeArtifactContent = {
           files: headFiles,
           snapshot_files: snapshotFiles,
+          source_tree: input?.source_tree ?? input?.snapshot_tree ?? null,
           local_sha: headSha,
           head_sha: headSha,
           tree_sha: treeSha,
@@ -695,13 +723,15 @@ export async function pushBranchFromWorkspace(params: PushBranchParams): Promise
         qaCandidateId = submitted.id;
 
         if (qaRequired) {
-          const verdict = await evaluateDelivery(store, task, workspace, redactor, guard);
+          const verdict = await (evaluate ?? evaluateDelivery)(store, task, workspace, redactor, guard);
           if (!['pass', 'pass_with_issues'].includes(verdict.outcome)) {
             return {
               error: 'qa_rejected',
               outcome: verdict.outcome,
               issues: verdict.gaps,
               reason: verdict.reason,
+              qa_verdict: verdict,
+              qa_candidate_id: qaCandidateId,
               detail: `Independent QA did not pass commit ${headSha.slice(0, 12)} (${verdict.outcome}): ${verdict.gaps.join('; ') || verdict.reason}. Fix the issues, commit your changes, and call push_bot_branch again.`,
             };
           }
@@ -742,6 +772,7 @@ export async function pushBranchFromWorkspace(params: PushBranchParams): Promise
     } else {
       await assertRequestPullRequest(store, task);
     }
+    await checkLiveDevelopmentBasis();
 
     // Register bot branch ownership before pushing so concurrent checks & github_write recognize it.
     await saveBotBranch(store, repoId, branch, ownerTaskId, !existingPr);

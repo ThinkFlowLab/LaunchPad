@@ -480,11 +480,22 @@ export async function workspace(input,workspaceRoot=tasksDirectory,gitRoot=store
     await git(['fetch','--no-tags','--',source,input.sha]);
     if((await git(['rev-parse',input.sha+'^{tree}'])).toString().trim()!==input.tree_sha)throw new Error('integration_snapshot_mismatch');
     const current=(await git(['rev-parse','HEAD'])).toString().trim(),tree=(await git(['rev-parse','HEAD^{tree}'])).toString().trim();
-    const base=(await git(['commit-tree',input.base_tree],Buffer.from('Integration common base\n'))).toString().trim();
-    const ours=(await git(['commit-tree',tree,'-p',base,'-p',current],Buffer.from('Integration target\n'))).toString().trim();
-    const theirs=(await git(['commit-tree',input.tree_sha,'-p',base,'-p',input.sha],Buffer.from('Integration candidate\n'))).toString().trim();
-    await git(['reset','--hard',ours]);
-    let merged=true;try{await git(['merge','--no-commit','--no-ff',theirs]);}catch{merged=false;}
+    const hasCommonBase=await git(['merge-base',current,input.sha]).then(()=>true,()=>false);
+    let merged=true;
+    if(hasCommonBase){
+      try{await git(['merge','--no-commit','--no-ff',input.sha]);}catch{merged=false;}
+    }else{
+      const base=(await git(['commit-tree',input.base_tree],Buffer.from('Integration common base\n'))).toString().trim();
+      const ours=(await git(['commit-tree',tree,'-p',base,'-p',current],Buffer.from('Integration target\n'))).toString().trim();
+      const theirs=(await git(['commit-tree',input.tree_sha,'-p',base,'-p',input.sha],Buffer.from('Integration candidate\n'))).toString().trim();
+      await git(['reset','--hard',ours]);
+      try{await git(['merge','--no-commit','--no-ff',theirs]);}catch{merged=false;}
+      if(merged){
+        const mergedTree=(await git(['write-tree'])).toString().trim();
+        await git(['reset','--hard',current]);
+        await git(['read-tree','--reset','-u',mergedTree]);
+      }
+    }
     const conflicts=(await git(['diff','--name-only','--diff-filter=U','-z'])).toString().split('\0').filter(Boolean);
     if(!merged&&!conflicts.length)throw new Error('integration_merge_failed');
     await writeFile(root+'/integration.json',JSON.stringify({conflicts,source_sha:input.sha,target_sha:current}),{mode:0o600});
@@ -580,6 +591,7 @@ export async function workspace(input,workspaceRoot=tasksDirectory,gitRoot=store
     if(input.conflict_base_sha){
       const baseRefTarget=refMap[input.conflict_base_sha]||(await hasCommit(input.conflict_base_sha)?input.conflict_base_sha:null);
       if(!baseRefTarget)throw new Error('conflict_base_missing');
+      await git(['update-ref','refs/bot/base/'+input.conflict_base_sha,baseRefTarget]);
       await git(['update-ref','refs/heads/bot-conflict-base',baseRefTarget]);
     }
     if(input.pr_head_sha){

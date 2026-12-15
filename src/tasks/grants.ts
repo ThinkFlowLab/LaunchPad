@@ -19,8 +19,8 @@ import { oldRows } from './repo/shape.js';
  */
 export interface GrantDefinition { id: string; title: string; tool: string; level: Ceiling; detail: string; roleGrantable?: boolean }
 export const grantCatalog: GrantDefinition[] = [
-  { id: 'pull_request', title: '开或更新 bot PR', tool: 'open_pull_request', level: 'develop',
-    detail: '把当前候选交给控制面安全预检和 PR 门槛（默认要求独立 QA 通过），通过后由控制面推 bot 分支、开或更新 bot PR。也可以按请求或规则改本任务 Issue/PR 及其 bot PR 的负责人。' },
+  { id: 'pull_request', title: '开或更新 bot PR', tool: 'push_bot_branch', level: 'develop',
+    detail: '通过控制面安全扫描与独立 QA 门禁（开启时）后执行真实 git push 推送 bot 分支，并通过受窄 github_write 开或更新 bot PR；也可按请求或规则改本任务 Issue/PR 及其 bot PR 的负责人。' },
   { id: 'review', title: '发布正式检视', tool: 'post_review', level: 'comment',
     detail: '在本项目的 PR 或 Issue 上发布正式检视（支持 diff 锚点校验、汇总评论原地更新与已修复线程自动 resolve）；从不批准或要求修改。也可以按请求或规则改这个 Issue/PR 的负责人。' },
   { id: 'github', title: '评论、标签和 Issue', tool: 'github_write', level: 'comment',
@@ -35,8 +35,7 @@ export const grantCatalog: GrantDefinition[] = [
 export const grantIds = grantCatalog.map(grant => grant.id);
 const isRoleGrantable = (write: string) => grantCatalog.find(grant => grant.id === write)?.roleGrantable !== false;
 /** The write a delivery tool needs, or undefined for tools that grants do not govern. */
-export const toolGrant = (tool: string) =>
-  tool === 'push_bot_branch' ? 'pull_request' : grantCatalog.find(grant => grant.tool === tool)?.id;
+export const toolGrant = (tool: string) => grantCatalog.find(grant => grant.tool === tool)?.id;
 
 
 /** The writes granted to a task, or null for a task created before grants (it keeps its old path). */

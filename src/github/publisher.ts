@@ -1,20 +1,12 @@
 import { publicContent, registeredRedactor } from '../core/redaction.js';
-import { publicationFact } from '../tasks/publication.js';
 import { type Store, type Row } from '../storage/database.js';
-import { saveDevelopmentCandidate, taskInput } from '../storage/payloads.js';
+import { taskInput } from '../storage/payloads.js';
 import { GitHub } from './client.js';
-import { blobSha, operationId, sha, stop, TaskError, treeSha } from '../agent/common.js';
-import { implementationText, reviewLanguage, reviewText, summaryComment, humanItems, markHuman, type HumanItem, type Place, type Prompted } from './text.js';
+import { operationId, sha, stop, TaskError } from '../agent/common.js';
+import { reviewText, summaryComment, humanItems, markHuman, type HumanItem, type Place, type Prompted } from './text.js';
 import { inlineLocation } from '../review/findings.js';
-import { botBranchOwner, indexedReviewSummary, ownedBotPr, recordBotPrHead, registerBotPr, saveReviewSummary } from '../review/repo.js';
-import { applyPullRequestLabels } from './pull-request-labels.js';
+import { indexedReviewSummary, recordBotPrHead, saveReviewSummary } from '../review/repo.js';
 import { assertTaskExternalEffect } from '../tasks/management.js';
-import { planPullRequestMedia, preparePullRequestMedia, type CandidateMedia } from './pull-request-media.js';
-import { hostedMediaUrl } from './hosted-pr-media.js';
-import { assertWorkflowChangesAuthorized, workflowsPermissionMissingDetail } from './workflow-changes.js';
-import { syncBotPullRequestState } from '../review/bot-pr-wake.js';
-import type { GitCache } from '../agent/git-cache.js';
-import { pushCandidateCommitViaGit } from './git-push.js';
 import { objectReviewPublishHistory, recordReviewPublishState, reviewPacingConfig } from '../review/pacing.js';
 import { tracePublication } from '../tasks/trace.js';
 
@@ -41,7 +33,7 @@ const changeEffect=(store:Store,id:string,state:string|null,response?:string,fro
 });
 export class Publisher {
   private readonly scope:string;
-  constructor(readonly store:Store,readonly github:GitHub,readonly task:Row,readonly validate:()=>Promise<void>, readonly headDelays = [0, 250, 750, 1500, 2500],readonly log:(value:any)=>void=()=>{},readonly beforeWrite?:()=>void|Promise<void>,scopeOverride?:string,readonly gitCache?:GitCache){this.scope=scopeOverride??publicationScope(task);}
+  constructor(readonly store:Store,readonly github:GitHub,readonly task:Row,readonly validate:()=>Promise<void>, readonly headDelays = [0, 250, 750, 1500, 2500],readonly log:(value:any)=>void=()=>{},readonly beforeWrite?:()=>void|Promise<void>,scopeOverride?:string){this.scope=scopeOverride??publicationScope(task);}
   private resolveTarget(override?: { type: 'issue' | 'pr'; number: number }): { type: 'issue' | 'pr'; number: number } {
     if (override && Number.isSafeInteger(override.number) && override.number > 0) return override;
     try {
@@ -99,28 +91,10 @@ export class Publisher {
     finally{this.github.beforeWrite=previous;}
   }
   marker(key:string){return `<!-- dept-bot:${operationId(this.scope+':'+key)} -->`;}
-  // The marker of the first pull request write of a task (the one that opened its PR). The receipts have no insertion
-  // order of their own: their first rows on the task's timeline give it.
-  private async originMarker(taskId:string):Promise<string|null>{
-    const [row]=await this.store.pg.sql`SELECT e.marker FROM github_effects e WHERE e.task_id=${taskId} AND e.kind='pull_request'
-      ORDER BY (SELECT min(h.id) FROM task_history h WHERE h.task_id=e.task_id AND h.type='publication' AND h.source_ref='github_effects:'||e.id) NULLS LAST,e.id LIMIT 1`;
-    return row?String(row.marker):null;
-  }
-  // The platform's words in a development PR follow the repository's review language, else the summary's (#1106).
   private published<T>(value:T):T {
     const redactor = registeredRedactor(this.store);
     for (const secret of this.github.redactor?.values ?? []) redactor.add(secret);
     return publicContent(value, redactor);
-  }
-  private async pullRequestText(candidate:any,issue:number|null){
-    const setting=(await this.store.pg.sql`SELECT review_language FROM policies WHERE repository_id=${String(this.task.repository_id)}`)[0]?.review_language;
-    const prepared: CandidateMedia = candidate;
-    const media = prepared.media;
-    const summary = media?.length ? planPullRequestMedia(prepared.summary, media.map(file => file.source)).render(source => {
-      const file = media.find(file => file.source === source)!;
-      return hostedMediaUrl(prepared.hosted_media, file.path)!;
-    }) : candidate.summary;
-    return this.published(implementationText({ ...candidate, summary },issue,reviewLanguage(setting,String(candidate.summary??''))));
   }
   async discussion(key:string,body:string,targetOverride?:{type:'issue'|'pr';number:number}){
     const target=this.resolveTarget(targetOverride);
@@ -325,201 +299,7 @@ export class Publisher {
       return labels.some(l=>String(l.name).toLowerCase()===name.toLowerCase())?null:{removed:name};
     },true);
   }
-  async branch(candidate:any){
-    const branchOwner=await botBranchOwner(this.store,String(this.task.repository_id),String(candidate.branch));
-    const direct=candidate.branch==='bot/task-'+candidate.owner_task_id&&(await this.store.pg.sql`SELECT 1 FROM tasks WHERE id=${String(candidate.owner_task_id)} AND repository_id=${String(this.task.repository_id)} AND kind IN ('task.request','task.development')`).length>0;
-    if(!branchOwner||branchOwner!==candidate.owner_task_id||candidate.branch===this.github.defaultBranch||!candidate.branch.startsWith('bot/issue-')&&!direct)stop('branch_not_owned','waiting_permission',`分支 ${candidate.branch} 不属于已登记的任务分支，禁止发布。`);
-    await this.validate();
-    const workflowFiles=assertWorkflowChangesAuthorized(this.github,candidate);
-    const save=()=>saveDevelopmentCandidate(this.store,this.task.id,candidate,String(this.task.repository_id),this.task);
-    if(candidate.media?.length&&!candidate.hosted_media){
-      // Check the external grant before saving the media tokens and the candidate together.
-      await assertTaskExternalEffect(this.store,this.task,'pull_request');
-      await this.github.beforeWrite?.(); await this.beforeWrite?.();
-      const publish=await preparePullRequestMedia(this.github,candidate.media!);
-      await this.store.pg.transaction(async()=>{
-        candidate.hosted_media=await publish();
-        await save();
-      });
-    }
-    // Operation identity belongs to this exact candidate, not a task attempt or a previous QA revision.
-    const expected=(candidate.skipped_files||[]).length?treeSha([...candidate.files,...candidate.skipped_files]):candidate.tree_sha;
-    const rebase=Boolean(candidate.rebase&&candidate.expected_sha&&candidate.base_sha&&candidate.base_sha!==candidate.expected_sha);
-    const identity=sha(JSON.stringify({branch:candidate.branch,tree:expected,base:candidate.base_sha,previous:candidate.expected_sha??null,...(rebase?{rebase:true}:{}),title:implementationText(candidate,this.task.object_number).title,date:candidate.date}));
-    const key='branch:v2:'+identity;
-    const observe=async()=>{const ref=await this.github.ref(candidate.branch);await publicationFact(this.store,this.task,'branch_observed',{operation_key:key,branch:candidate.branch,expected_sha:candidate.expected_sha??null,target_sha:candidate.created_commit_sha??null,observed_sha:ref?.object?.sha??null});return ref;};
-    // Legacy remote_sha can mean only "commit created". It is not evidence of a confirmed branch update.
-    if(candidate.publication_identity!==identity){candidate.publication_identity=identity;delete candidate.created_commit_sha;delete candidate.remote_sha;delete candidate.branch_confirmed;delete candidate.published_tree_sha;await save();}
-    if(candidate.created_commit_sha){
-      const current=await observe(),actual=current?.object?.sha;
-      if(actual===candidate.created_commit_sha){candidate.remote_sha=actual;candidate.published_tree_sha=expected;candidate.branch_confirmed={sha:actual,observed_at:new Date().toISOString()};await save();await changeEffect(this.store,operationId(this.scope+':'+key),'sent',JSON.stringify(current));await publicationFact(this.store,this.task,'branch_confirmed',{operation_key:key,branch:candidate.branch,commit_sha:actual,tree_sha:expected});return actual;}
-      if(candidate.branch_confirmed || actual && actual!==candidate.expected_sha || !actual && candidate.expected_sha)stop('branch_head_changed','needs_replan','Publication branch differs from the expected head. Query read_publication_context; choose investigation, coordination, integration or help.');
-    }
-    const pushBranch=async(writeToken?:string)=>{
-      const writeRequest=(method:string,reqPath:string,body?:unknown)=>writeToken
-        ? this.github.request(method,reqPath,body,false,writeToken)
-        : this.github.request(method,reqPath,body);
-      const translateWorkflow403=<T>(work:()=>Promise<T>):Promise<T>=>work().catch(error=>{
-        if(workflowFiles.length&&error instanceof TaskError&&error.code==='github_permission_403')
-          stop('github_workflows_permission_missing','waiting_permission',workflowsPermissionMissingDetail(workflowFiles,this.github.installationPermissions!=null));
-        throw error;
-      });
-      if(this.gitCache&&this.github.cloneUrl&&!candidate.created_commit_sha){
-        await this.validate();
-        const current=await observe();
-        const parents=rebase?[candidate.base_sha]:[candidate.base_sha,...(candidate.expected_sha&&candidate.expected_sha!==candidate.base_sha?[candidate.expected_sha]:[])];
-        const pushedCommit=await pushCandidateCommitViaGit({
-          gitCache:this.gitCache,
-          github:this.github,
-          repositoryId:String(this.task.repository_id),
-          branch:candidate.branch,
-          expectedTreeSha:expected,
-          sourceTreeSha:candidate.source_tree,
-          files:candidate.files,
-          snapshotFiles:candidate.snapshot_files||[],
-          parents,
-          expectedRemoteSha:candidate.expected_sha??null,
-          currentRemoteSha:current?.object?.sha??null,
-          message:this.published(implementationText(candidate,this.task.object_number).title),
-          authorName:'Department Bot',
-          authorEmail:this.github.authorEmail(),
-          authorDate:candidate.date,
-          writeToken,
-          workflowFiles,
-          redactor:this.github.redactor,
-          beforePush:async()=>{await assertTaskExternalEffect(this.store,this.task,'branch');await this.github.beforeWrite?.();await this.beforeWrite?.();},
-        });
-        if(pushedCommit){
-          candidate.created_tree_sha=expected;candidate.created_commit_sha=pushedCommit;await save();
-          await publicationFact(this.store,this.task,'commit_created',{operation_key:key,branch:candidate.branch,commit_sha:pushedCommit,tree_sha:expected,expected_sha:candidate.expected_sha??null});
-          const request=candidate.expected_sha?{sha:pushedCommit,force:rebase}:{ref:'refs/heads/'+candidate.branch,sha:pushedCommit};
-          const find=async()=>{const state=await this.github.ref(candidate.branch);return state?.object?.sha===pushedCommit?state:null;};
-          await publicationFact(this.store,this.task,'branch_update_requested',{operation_key:key,branch:candidate.branch,target_sha:pushedCommit,expected_sha:candidate.expected_sha??null});
-          await this.effect(key,'branch',request,async()=>({ref:'refs/heads/'+candidate.branch,object:{sha:pushedCommit}}),find,true);
-          const confirmed=await observe();
-          if(confirmed?.object?.sha!==pushedCommit)stop('branch_not_confirmed',undefined,'Branch update receipt exists, but the current remote head is not confirmed. Query read_publication_context.');
-          candidate.remote_sha=pushedCommit;candidate.published_tree_sha=expected;candidate.branch_confirmed={sha:pushedCommit,observed_at:new Date().toISOString()};await save();
-          await publicationFact(this.store,this.task,'branch_confirmed',{operation_key:key,branch:candidate.branch,commit_sha:pushedCommit,tree_sha:expected});
-          return pushedCommit;
-        }
-      }
-      for(const file of candidate.files){
-        if(file.base64===undefined)continue; // Verified object already belongs to the source snapshot.
-        const data=Buffer.from(file.base64,'base64');if(blobSha(data)!==file.sha)stop('candidate_blob_mismatch',undefined,`发布前校验候选文件 ${file.path} 失败，内容与预期 SHA ${file.sha} 不一致。`);
-        const blob=await translateWorkflow403(()=>writeRequest('POST',this.github.path('/git/blobs'),{content:file.base64,encoding:'base64'}));
-        if(blob.sha!==file.sha)stop('github_blob_mismatch',undefined,`GitHub 写入文件 ${file.path} 后返回的 SHA 不一致：预期 ${file.sha}，实际 ${blob.sha}。`);
-      }
-      // Skipped upstream entries (submodules, blobs GitHub will not let us download) stay as they are in the source tree.
-      // Hashing the merged manifest also rejects a candidate that overwrites an excluded path.
-      const skipped=candidate.skipped_files||[];
-      const entry=(f:any,sha=f.sha)=>({path:f.path,mode:f.mode,type:'blob',sha});
-      const snapshot=candidate.snapshot_files||[],upstream=new Map<string,any>(snapshot.map((f:any)=>[f.path,f])),paths=new Set(candidate.files.map((f:any)=>f.path));
-      const deletions=snapshot.filter((f:any)=>!paths.has(f.path)).map((f:any)=>entry(f,null));
-      const changes=candidate.files.filter((f:any)=>upstream.get(f.path)?.sha!==f.sha||upstream.get(f.path)?.mode!==f.mode).map((f:any)=>entry(f));
-      // Rebuilding a large repository's tree from every path can take GitHub longer than its 10-second request limit,
-      // which answers 502/504 on every retry, so only the changes go on top of the source tree. A path that turns from a
-      // file into a directory or back is not an update GitHub applies the same way; it, and any tree GitHub builds
-      // differently, falls back to the complete listing.
-      const before=[...upstream.keys(),...skipped.map((f:any)=>f.path)],files=new Set(before),directories=new Set(before.flatMap(parents));
-      const reshaped=changes.some((f:any)=>directories.has(f.path)||parents(f.path).some(path=>files.has(path)));
-      const create=(body:any)=>translateWorkflow403(()=>writeRequest('POST',this.github.path('/git/trees'),body));
-      let tree=candidate.source_tree&&changes.length+deletions.length&&!reshaped?await create({base_tree:candidate.source_tree,tree:[...changes,...deletions]}):null;
-      if(tree?.sha!==expected)tree=await create(skipped.length?{base_tree:candidate.source_tree,tree:[...candidate.files.map((f:any)=>entry(f)),...deletions]}:{tree:candidate.files.map((f:any)=>entry(f))});
-      if(tree.sha!==expected)stop('github_tree_mismatch',undefined,`GitHub 创建的文件树不一致：预期 ${expected}，实际 ${tree.sha}。`);
-      candidate.created_tree_sha=expected;
-      const author={name:'Department Bot',email:this.github.authorEmail(),date:candidate.date};
-      const commit=candidate.created_commit_sha?{sha:candidate.created_commit_sha,tree:{sha:expected}}:await translateWorkflow403(()=>writeRequest('POST',this.github.path('/git/commits'),{message:this.published(implementationText(candidate,this.task.object_number).title),
-        tree:expected,parents:rebase?[candidate.base_sha]:[candidate.base_sha,...(candidate.expected_sha&&candidate.expected_sha!==candidate.base_sha?[candidate.expected_sha]:[])],author,committer:author}));
-      if(commit.tree?.sha!==expected)stop('github_commit_tree_mismatch',undefined,`GitHub 提交 ${commit.sha} 的文件树不一致：预期 ${expected}，实际 ${commit.tree?.sha}。`);
-      candidate.created_commit_sha=commit.sha;await save();
-      await publicationFact(this.store,this.task,'commit_created',{operation_key:key,branch:candidate.branch,commit_sha:commit.sha,tree_sha:expected,expected_sha:candidate.expected_sha??null});
-      await this.validate();
-      const current=await observe();
-      if(current&&current.object.sha!==commit.sha&&current.object.sha!==candidate.expected_sha)stop('branch_head_changed','needs_replan',`发布分支 ${candidate.branch} 前发现 head 已变化，当前提交=${current.object.sha}。`);
-      if(!current&&candidate.expected_sha)stop('branch_disappeared','needs_replan',`待更新的分支 ${candidate.branch} 已不存在。`);
-      const path=this.github.path('/git/refs'+(candidate.expected_sha?'/heads/'+encodeURIComponent(candidate.branch):''));
-      const request=candidate.expected_sha?{sha:commit.sha,force:rebase}:{ref:'refs/heads/'+candidate.branch,sha:commit.sha};
-      const find=async()=>{const state=await this.github.ref(candidate.branch);return state?.object?.sha===commit.sha?state:null;};
-      // Pointing the bot's own branch at one commit is idempotent and GitHub reports the result exactly: a create that
-      // already landed answers 422 with the ref in place, a fast-forward to the same commit is a no-op. So an unknown answer
-      // (a 5xx or a dropped connection) is checked and sent again, instead of waiting for a person to release it.
-      const send=async()=>{
-        try{return await writeRequest(candidate.expected_sha?'PATCH':'POST',path,request);}
-        catch(error){
-          if(error instanceof TaskError&&error.code==='github_http_422'){const state=await find();if(state)return state;}
-          if(workflowFiles.length&&error instanceof TaskError&&error.code==='github_permission_403')
-            stop('github_workflows_permission_missing','waiting_permission',workflowsPermissionMissingDetail(workflowFiles,this.github.installationPermissions!=null));
-          throw error;
-        }
-      };
-      await publicationFact(this.store,this.task,'branch_update_requested',{operation_key:key,branch:candidate.branch,target_sha:commit.sha,expected_sha:candidate.expected_sha??null});
-      const ref=await this.effect(key,'branch',request,send,find,true);
-      if(ref.object?.sha!==commit.sha)stop('branch_not_confirmed',undefined,`分支 ${candidate.branch} 发布未确认：预期提交 ${commit.sha}，返回 ${ref.object?.sha||'无提交'}。`);
-      const confirmed=await observe();
-      if(confirmed?.object?.sha!==commit.sha)stop('branch_not_confirmed',undefined,'Branch update receipt exists, but the current remote head is not confirmed. Query read_publication_context.');
-      candidate.remote_sha=commit.sha;candidate.published_tree_sha=expected;candidate.branch_confirmed={sha:commit.sha,observed_at:new Date().toISOString()};await save();
-      await publicationFact(this.store,this.task,'branch_confirmed',{operation_key:key,branch:candidate.branch,commit_sha:commit.sha,tree_sha:expected});
-      return commit.sha;
-    };
-    const needWorkflowToken=workflowFiles.length>0&&this.github.permissions?.workflows!=='write'&&this.github.isAppInstallation&&typeof this.github.withPermissions==='function';
-    if(!needWorkflowToken)return pushBranch();
-    let mintedOk=false;
-    try{
-      return await this.github.withPermissions({contents:'write',workflows:'write'},async(token,granted)=>{
-        if(granted&&Object.keys(granted).length>0&&granted.workflows!=='write')
-          stop('github_workflows_permission_missing','waiting_permission',workflowsPermissionMissingDetail(workflowFiles,true));
-        mintedOk=true;
-        return pushBranch(token);
-      });
-    }catch(error){
-      if(!mintedOk&&error instanceof TaskError&&['github_permission_403','github_http_422'].includes(error.code))
-        stop('github_workflows_permission_missing','waiting_permission',workflowsPermissionMissingDetail(workflowFiles,true));
-      throw error;
-    }
-  }
-  async pullRequest(candidate:any,sha:string){
-    if(candidate.media?.some((file: { path: string })=>!hostedMediaUrl(candidate.hosted_media,file.path)))
-      stop('pull_request_media_unconfirmed','retry_wait','The pull request media has no confirmed hosted URL.');
-    if(candidate.pr_number){
-      const owned=await ownedBotPr(this.store,String(this.task.repository_id),Number(candidate.pr_number));
-      let pr:any;
-      for(const delay of this.headDelays){
-        if(delay)await new Promise(resolve=>setTimeout(resolve,delay));
-        await this.validate(); pr=await this.github.object('review.pr',candidate.pr_number);
-        assertOwnedPR(owned,pr,this.github.actorId,this.task.repository_id);
-        if(pr.head.sha===sha)break;
-        this.log({type:'pr_head_wait',expected_sha:sha,observed_sha:pr.head.sha,pr_number:candidate.pr_number});
-      }
-      if(pr?.head.sha!==sha)stop('pr_head_pending','waiting_pr_head',`PR #${candidate.pr_number} 尚未更新到提交 ${sha}，当前 head=${pr?.head.sha||'未知'}。`);
-      const [source]=await this.store.pg.sql`SELECT object_number FROM tasks WHERE id=${String(owned!.source_task_id)}`;
-      const content=await this.pullRequestText(candidate,Number(source?.object_number||this.task.object_number));
-      const updateKey='pr-update:'+sha+':'+operationId(JSON.stringify(content)) ,marker=this.marker(updateKey),originMarker=(await this.originMarker(String(owned!.source_task_id)))||'',payload={...content,body:content.body+'\n\n'+originMarker+'\n\n'+marker};
-      await this.effect(updateKey,'pull_request',payload,()=>this.github.request('PATCH',this.github.path('/pulls/'+pr.number),payload),async()=>{
-        const current=await this.github.object('review.pr',pr.number);assertOwnedPR(owned,current,this.github.actorId,this.task.repository_id);
-        return current.head.sha===sha&&current.title===payload.title&&current.body===payload.body?current:null;
-      },true);
-      await recordRevision(this.store,this.task,candidate.pr_number,sha);
-      await syncBotPullRequestState(this.store,this.task.repository_id,{...pr,...payload,head:{...pr.head,sha}});
-      await applyPullRequestLabels(this.github, pr.number, candidate.labels, value => this.log(value));
-      await publicationFact(this.store,this.task,'pr_confirmed',{pr_number:pr.number,commit_sha:sha});
-      return {...pr,...payload};
-    }
-    const marker=this.marker('pr'),path=this.github.path('/pulls'),content=await this.pullRequestText(candidate,this.task.object_number);
-    const request={head:candidate.branch,base:candidate.base_branch,...content,body:content.body+'\n\n'+marker};
-    const pr=await this.effect('pr','pull_request',request,()=>this.github.request('POST',path,request),async()=>
-      (await this.github.pages(path+'?state=all&head='+encodeURIComponent(this.github.fullName.split('/')[0]+':'+candidate.branch))).find(p=>p.head?.ref===candidate.branch&&String(p.head?.repo?.id)===this.task.repository_id&&String(p.body).includes(marker)));
-    if(String(pr.user?.id)!==this.github.actorId||String(pr.head?.repo?.id)!==this.task.repository_id||pr.head?.ref!==candidate.branch||pr.head.sha!==sha)stop('bot_pr_ownership_unconfirmed','waiting_permission',`新建 PR #${pr.number} 的作者、来源仓库、分支或提交与候选分支 ${candidate.branch} 不一致。`);
-    await registerBotPr(this.store,{repository_id:String(this.task.repository_id),number:Number(pr.number),pr_id:String(pr.id),
-      author_id:String(pr.user.id),head_repository_id:String(pr.head.repo.id),branch:candidate.branch,sha,source_task_id:String(this.task.id)});
-    await syncBotPullRequestState(this.store,this.task.repository_id,pr);
-    await applyPullRequestLabels(this.github, pr.number, candidate.labels, value => this.log(value));
-    await publicationFact(this.store,this.task,'pr_confirmed',{pr_number:pr.number,commit_sha:sha});
-    return pr;
-  }
 }
-
-// a/b/c.txt -> ['a','a/b']
-function parents(path:string):string[]{const parts=path.split('/');return parts.slice(1).map((_,index)=>parts.slice(0,index+1).join('/'));}
 
 export function assertOwnedPR(owned:Row|undefined,pr:any,actorId:string,repositoryId:string): asserts owned is Row {
   if(!owned)throw new TaskError('bot_pr_identity_changed','waiting_permission',`PR #${pr.number} 没有对应的机器人归属记录。`);

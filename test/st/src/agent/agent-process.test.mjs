@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { randomBytes } from 'node:crypto';
-import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import childProcess from 'node:child_process';
@@ -50,13 +51,16 @@ async function legacyAgentLoop(store, task, workspace, redactor, guard, context 
   }
 }
 import { Workspace } from '../../../../dist/agent/workspace.js';
+import { LocalManager } from '../../../../dist/projects/local-manager.js';
+import { GitCache } from '../../../../dist/agent/git-cache.js';
 import { resolveRules } from '../../../../dist/rules/service.js';
 import { Redactor, TaskError } from '../../../../dist/agent/common.js';
 import { TaskEngine } from '../../../../dist/agent/engine.js';
-import { Publisher } from '../../../../dist/github/publisher.js';
-import { readDevelopmentCandidate } from '../../../../dist/storage/payloads.js';
+import { resolveTaskBotBranch } from '../../../../dist/github/git-push.js';
+import { savedDevelopmentCandidate } from '../../../../dist/tasks/repo/reads.js';
 import { roleConfiguration, saveConfiguration, liveRoleConfiguration } from '../../../../dist/roles/definition.js';
 import { server as githubFixture } from '../../../fixtures/agent-server.mjs';
+import { gitServer, git as runFixtureGit } from '../../../fixtures/git-server.mjs';
 import { agentOperation, waitingAgent } from '../../../../runner/agent.mjs';
 
 import { seed } from '../../../fixtures/store.mjs';
@@ -327,95 +331,239 @@ test('the agent exchanges a read-only GitHub token that is not stored, never rea
   assert.deepEqual(fake.delivered,[{error:'github_read_token_unavailable'}]);
 });
 
-// Run the control-plane publication path against real Git objects and a local GitHub fixture.
-// The manager substitutes for the project computer; no deployment or external API is used.
-// custom: run a generic task with these writes; it files an Issue (github_write, when custom.issue),
-// and either opens a bot PR or finishes with submit_report. custom.permissions: manager role's saved permissions.
-async function developmentHarness(t, { policy = '', change = true, extraFiles = [], validationResult, repair = true, faults, custom, acceptor = acceptanceFixture, labels, repositoryLabels, milestones = [] } = {}) {
-  githubFixture.listen(0, '127.0.0.1'); await once(githubFixture, 'listening');
-  t.after(() => new Promise(resolve => { githubFixture.close(resolve); githubFixture.closeAllConnections(); }));
-  const endpoint = 'http://127.0.0.1:' + githubFixture.address().port;
-  let repoDirectory, step = 0, started = false, terminal = false, bytes = [], snapshots = 0, revision = 0, lastConfig = null, configBytes = [];
-  const replies = [], commands = [], requests = [], ids = [], manifests = [], toolReplies = []; let toolBytes = [], filed = false;
-  // Milestones the agent reports first (#1047), one control tool request at a time, each answered before the next.
-  const milestoneReplies = [], milestoneIds = milestones.map(() => randomBytes(24).toString('hex')); let milestoneBytes = [];
-  const gitBytes = (...args) => execFileSync('git', ['-c', 'core.hooksPath=/dev/null', ...args], { cwd: repoDirectory, stdio: ['ignore', 'pipe', 'pipe'] });
-  const git = (...args) => gitBytes(...args).toString().trim();
-  const write = (path, content) => { mkdirSync(dirname(join(repoDirectory, path)), { recursive: true }); writeFileSync(join(repoDirectory, path), content); };
-  const args = { summary: 'Fix requested addition', change_title: 'Fix requested addition', test_command: 'agent-already-ran-tests', artifacts: ['calc.mjs'] };
-  const manager = { call: async (_method, path, input) => {
-    if (!path.endsWith('/execute')) return { state: 'ready', generation: 1, computer: resolveRules({}, {}).computer };
-    const r = input.request; requests.push(r); let value = {};
-    if (r.type === 'workspace_init') git('init', '--initial-branch=bot-local');
-    else if (r.type === 'workspace_write') write(r.path, Buffer.from(r.base64, 'base64'));
-    else if (r.type === 'workspace_snapshot') { git('add', '--all'); value = { tree_sha: git('write-tree') }; }
-    else if (r.type === 'workspace_agent_runtime') value = { ...piRuntime };
-    else if (r.type === 'workspace_agent_gateway' || r.type === 'workspace_agent_start' || r.type === 'workspace_source') value = { written: true, started: true };
-    else if (r.type === 'workspace_agent_config') {
+// Run the control-plane push_bot_branch + scoped github_write PR delivery path against a real local bare Git repository
+// and GitHub HTTP fixture. LocalManager executes real workspace git/command operations while the Pi poll loop is scripted.
+async function developmentHarness(t, { policy = '', change = true, extraFiles = [], repair = true, custom, acceptor = acceptanceFixture, milestones = [] } = {}) {
+  let repoWorkspaceId = null, revision = 0, terminal = false, lastConfig = null, configBytes = [];
+  let committed = false, pushedBranch = null, prOpened = false, filed = false;
+  const replies = [], commands = [], requests = [], toolReplies = [], milestoneReplies = [];
+  let toolBytes = [], milestoneBytes = [], pushBytes = [], prBytes = [], submitBytes = [];
+  const milestoneIds = milestones.map(() => randomBytes(24).toString('hex'));
+  let pushReqId = null, prReqId = null, submitReqId = null;
+
+  const computerDir = mkdtempSync(join(tmpdir(), 'bot-agent-process-computer-'));
+  const realManager = new LocalManager('101', computerDir);
+  t.after(() => { realManager.close(); rmSync(computerDir, { recursive: true, force: true }); });
+  await realManager.call('PUT', '/v1/projects/101');
+
+  const manager = { call: async (method, path, input) => {
+    if (!path.endsWith('/execute')) return realManager.call(method, path, input);
+    const r = input.request;
+    requests.push(r);
+    if (['workspace_worktree_create', 'workspace_worktree_bind', 'workspace_checkout'].includes(r.type) && r.workspace_id) repoWorkspaceId = r.workspace_id;
+    if (r.type === 'workspace_command') commands.push(r.command);
+    if (r.type === 'workspace_agent_runtime') return { ok: true, result: { ...piRuntime } };
+    if (r.type === 'workspace_agent_gateway' || r.type === 'workspace_agent_start') return { ok: true, result: { written: true, started: true } };
+    if (r.type === 'workspace_agent_config') {
       if (r.offset === 0) configBytes = [];
       configBytes.push(Buffer.from(r.base64, 'base64'));
       if (r.final) lastConfig = JSON.parse(Buffer.concat(configBytes).toString('utf8'));
-      value = { written: true };
-    } else if (r.type === 'workspace_agent_poll') {
-      if (terminal) value = { state: 'completed', result: { submitted: true } };
-      else if (custom?.issue && !filed) value = { state: 'running', tool_requests: [{ id: 'f'.repeat(48), kind: 'control', name: 'github_write', arguments: { method: 'POST', path: '/issues', key: 'follow-up', body: { title: 'Follow-up: @someone document add', body: 'Ask @someone to document add.' } } }] };
-      else if (milestoneReplies.length < milestones.length) value = { state: 'running', tool_requests: [{ id: milestoneIds[milestoneReplies.length], kind: 'control', name: 'report_development_milestone', arguments: milestones[milestoneReplies.length] }] };
-      else if (custom?.development === false || custom?.reportOnly) {
-        ids[step] ||= randomBytes(24).toString('hex');
-        value = { state: 'running', tool_requests: [{ id: ids[step], kind: 'control', name: 'submit_report', arguments: { summary: 'Opened a fix for the addition.', artifacts: [] } }] };
-      } else {
-        if (!started) {
-          started = true;
-          if (change) write('calc.mjs', revision ? 'export const add = (a, b) => Number(a) + Number(b);\n' : 'export const add = (a, b) => a + b;\n');
-          for (const [filePath, fileContent] of extraFiles) write(filePath, fileContent);
+      return { ok: true, result: { written: true } };
+    }
+    if (r.type === 'workspace_agent_poll') {
+      if (terminal) return { ok: true, result: { state: 'completed', result: { submitted: true } } };
+      if (custom?.issue && !filed) {
+        return { ok: true, result: { state: 'running', tool_requests: [{ id: 'f'.repeat(48), kind: 'control', name: 'github_write', arguments: { method: 'POST', path: '/issues', key: 'follow-up', body: { title: 'Follow-up: @someone document add', body: 'Ask @someone to document add.' } } }] } };
+      }
+      if (milestoneReplies.length < milestones.length) {
+        return { ok: true, result: { state: 'running', tool_requests: [{ id: milestoneIds[milestoneReplies.length], kind: 'control', name: 'report_development_milestone', arguments: milestones[milestoneReplies.length] }] } };
+      }
+      if (custom?.development === false || custom?.reportOnly || !change) {
+        submitReqId ||= randomBytes(24).toString('hex');
+        return { ok: true, result: { state: 'running', tool_requests: [{ id: submitReqId, kind: 'control', name: 'submit_report', arguments: { summary: change ? 'Opened a fix for the addition.' : 'No code changes needed.', artifacts: [], evidence: [], unknowns: [] } }] } };
+      }
+      if (!committed) {
+        committed = true;
+        const calcBody = revision ? `export const add = (a, b) => Number(a) + Number(b); // rev-${revision}\n` : 'export const add = (a, b) => a + b;\n';
+        const filesToWrite = [['calc.mjs', calcBody], ...extraFiles];
+        const writeSteps = filesToWrite.map(([relPath, fileContent]) => {
+          const b64 = Buffer.from(fileContent).toString('base64');
+          const dir = dirname(relPath);
+          const mk = dir && dir !== '.' ? `mkdir -p ${JSON.stringify(dir)} && ` : '';
+          return `${mk}printf '%s' ${JSON.stringify(b64)} | base64 -d > ${JSON.stringify(relPath)}`;
+        });
+        const commitMsg = revision ? `Follow-up fix revision ${revision}` : 'Fix requested addition';
+        const res = await realManager.call('POST', '/v1/projects/101/execute', {
+          operation_id: randomBytes(24).toString('hex'),
+          generation: input.generation,
+          request: {
+            type: 'workspace_command',
+            workspace_id: repoWorkspaceId || r.workspace_id,
+            command: `${writeSteps.join(' && ')} && git add --all && git -c user.name=Fixture -c user.email=fixture@invalid commit -m ${JSON.stringify(commitMsg)}`,
+            timeout_ms: 30_000,
+          },
+        });
+        if (Number(res?.result?.exit_code) !== 0) throw new Error('workspace_command commit failed: ' + JSON.stringify(res));
+      }
+      if (!pushedBranch) {
+        pushReqId ||= randomBytes(24).toString('hex');
+        return { ok: true, result: { state: 'running', tool_requests: [{ id: pushReqId, kind: 'control', name: 'push_bot_branch', arguments: { summary: 'Fix requested addition', test_command: 'agent-already-ran-tests' } }] } };
+      }
+      if (!prOpened && !pushedBranch.existing_pr_number) {
+        prReqId ||= randomBytes(24).toString('hex');
+        return { ok: true, result: { state: 'running', tool_requests: [{ id: prReqId, kind: 'control', name: 'github_write', arguments: { method: 'POST', path: '/pulls', key: `open-pr-${revision}`, body: { title: 'Fix requested addition', head: pushedBranch.branch, base: pushedBranch.base_branch, body: `Fix requested addition (\`${pushedBranch.remote_sha}\`).` } } }] } };
+      }
+      submitReqId ||= randomBytes(24).toString('hex');
+      return { ok: true, result: { state: 'running', tool_requests: [{ id: submitReqId, kind: 'control', name: 'submit_report', arguments: { summary: 'Fix requested addition', artifacts: [{ path: 'calc.mjs', description: 'Fixed add' }], evidence: [], unknowns: [] } }] } };
+    }
+    if (r.type === 'workspace_agent_tool') {
+      if (milestoneIds.includes(r.request_id)) {
+        milestoneBytes.push(Buffer.from(r.base64, 'base64'));
+        if (r.final) { milestoneReplies.push(JSON.parse(Buffer.concat(milestoneBytes).toString('utf8'))); milestoneBytes = []; }
+        return { ok: true, result: { written: true } };
+      }
+      if (r.request_id === 'f'.repeat(48)) {
+        toolBytes.push(Buffer.from(r.base64, 'base64'));
+        if (r.final) { const raw = JSON.parse(Buffer.concat(toolBytes).toString('utf8')); toolReplies.push(raw.result ?? raw); toolBytes = []; filed = true; }
+        return { ok: true, result: { written: true } };
+      }
+      if (r.request_id === pushReqId) {
+        pushBytes.push(Buffer.from(r.base64, 'base64'));
+        if (r.final) {
+          const raw = JSON.parse(Buffer.concat(pushBytes).toString('utf8')); pushBytes = [];
+          const reply = raw.result ?? raw;
+          replies.push(reply);
+          if (reply?.error === 'qa_rejected' && repair) {
+            revision++;
+            committed = false;
+            pushedBranch = null;
+            pushReqId = null;
+          } else {
+            pushedBranch = reply;
+            if (!reply?.ok || reply?.error) terminal = true;
+          }
         }
-        ids[step] ||= randomBytes(24).toString('hex');
-        value = { state: 'running', tool_requests: [{ id: ids[step], kind: 'control', name: 'open_pull_request', arguments: labels ? { ...args, labels: labels[Math.min(step, labels.length - 1)] } : args }] };
+        return { ok: true, result: { written: true } };
       }
-    } else if (r.type === 'workspace_finalize') {
-      snapshots++; git('add', '--all'); const tree_sha = git('write-tree');
-      const files = git('ls-tree', '-r', tree_sha).split('\n').filter(Boolean).map(line => {
-        const [metadata, path] = line.split('\t'), [mode, , sha] = metadata.split(' ');
-        return { path, mode, sha, size: Number(git('cat-file', '-s', sha)) };
-      });
-      manifests.push(files); value = { tree_sha, local_sha: tree_sha, files };
-    } else if (r.type === 'workspace_restore') { git('read-tree', '--reset', '-u', r.sha); value = { restored: true, tree_sha: r.tree_sha };
-    } else if (r.type === 'workspace_blob') value = { base64: gitBytes('cat-file', 'blob', r.sha).subarray(r.offset, r.offset + 30000).toString('base64') };
-    else if (r.type === 'workspace_command') {
-      commands.push(r.command);
-      try { value = { exit_code: 0, output: execFileSync('/bin/sh', ['-c', r.command], { cwd: repoDirectory, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }), timed_out: false, truncated: false }; }
-      catch (error) { value = { exit_code: error.status, output: String(error.stdout) + String(error.stderr), timed_out: false, truncated: false }; }
-      if (validationResult) value = { ...value, ...validationResult };
-    } else if (r.type === 'workspace_agent_tool' && milestoneIds.includes(r.request_id)) {
-      milestoneBytes.push(Buffer.from(r.base64, 'base64'));
-      if (r.final) { milestoneReplies.push(JSON.parse(Buffer.concat(milestoneBytes))); milestoneBytes = []; }
-    } else if (r.type === 'workspace_agent_tool' && r.request_id === 'f'.repeat(48)) {
-      toolBytes.push(Buffer.from(r.base64, 'base64'));
-      if (r.final) { const raw = JSON.parse(Buffer.concat(toolBytes)); toolReplies.push(raw.result ?? raw); toolBytes = []; filed = true; }
-    } else if (r.type === 'workspace_agent_tool') {
-      bytes.push(Buffer.from(r.base64, 'base64'));
+      if (r.request_id === prReqId) {
+        prBytes.push(Buffer.from(r.base64, 'base64'));
+        if (r.final) {
+          const raw = JSON.parse(Buffer.concat(prBytes).toString('utf8')); prBytes = [];
+          const reply = raw.result ?? raw;
+          replies.push(reply);
+          prOpened = true;
+          if (reply?.error) terminal = true;
+        }
+        return { ok: true, result: { written: true } };
+      }
+      submitBytes.push(Buffer.from(r.base64, 'base64'));
       if (r.final) {
-        const raw = JSON.parse(Buffer.concat(bytes)); bytes = [];
-        const reply = raw.result?.error === 'invalid_submission' && typeof raw.result.detail === 'string'
-          ? (() => { try { return JSON.parse(raw.result.detail); } catch { return raw.result; } })()
-          : (raw.result ?? raw);
-        replies.push(reply);
+        const raw = JSON.parse(Buffer.concat(submitBytes).toString('utf8')); submitBytes = [];
+        replies.push(raw.result ?? raw);
         if (raw.finish === true) terminal = true;
-        else if (repair && (reply.error === 'pull_request_labels_refused' || /must already exist in the repository/.test(String(reply.detail || '')))) step++;
-        else if (repair) { write('ready', 'fixed\n'); write('calc.mjs', 'export const add = (a, b) => Number(a) + Number(b);\n'); step++; }
-        else value = { error: 'fixture_stopped_after_reply' };
       }
-    } else if (r.type === 'workspace_context' || r.type === 'workspace_source') value = { written: true };
-    else if (r.type !== 'reap') throw new Error('Unexpected fixture operation ' + r.type);
-    return { ok: true, result: value };
+      return { ok: true, result: { written: true } };
+    }
+    return realManager.call(method, path, input);
   } };
+
   const h = await harness(t, manager), { admin } = await setup(h), a = await account(admin); await repository(admin, a.id, '101');
-  repoDirectory = join(h.directory, 'repo'); mkdirSync(repoDirectory);
+
+  const gitRoot = join(h.directory, 'git-root');
+  const bareDir = join(gitRoot, 'fixture', 'project-101.git');
+  const seedDir = join(h.directory, 'seed-repo');
+  mkdirSync(bareDir, { recursive: true });
+  mkdirSync(seedDir, { recursive: true });
+  runFixtureGit(bareDir, 'init', '--bare', '--initial-branch=trunk');
+  runFixtureGit(bareDir, 'config', 'http.receivepack', 'true');
+  runFixtureGit(seedDir, 'init', '--initial-branch=trunk');
+  writeFileSync(join(seedDir, 'calc.mjs'), 'export const add = (a, b) => a - b; // REPO_101_ONLY\n');
+  writeFileSync(join(seedDir, 'calc.test.mjs'), "import test from 'node:test';import assert from 'node:assert/strict';import {add} from './calc.mjs';test('addition',()=>assert.equal(add(2,3),5));\n");
+  writeFileSync(join(seedDir, 'README.md'), 'REPO_101_ONLY. Run tests with node --test.\n');
+  runFixtureGit(seedDir, 'add', '--all');
+  runFixtureGit(seedDir, 'commit', '-m', 'initial');
+  runFixtureGit(seedDir, 'remote', 'add', 'origin', bareDir);
+  runFixtureGit(seedDir, 'push', 'origin', 'trunk');
+  const trunkSha = runFixtureGit(bareDir, 'rev-parse', 'refs/heads/trunk');
+  const gitSrv = await gitServer(t, gitRoot, a.token);
+  const gitCache = new GitCache(join(h.directory, 'git-cache'));
+  const cloneUrl = `${gitSrv.url}/fixture/project-101.git`;
+
+  const readRef = branch => { try { return runFixtureGit(bareDir, 'rev-parse', '--verify', 'refs/heads/' + branch) || null; } catch { return null; } };
+  const state = { issues: [], prs: [], comments: [], commentEdits: [], labels: [], unlabels: [], createdLabels: [], gitRequests: gitSrv.requests, nextPr: 70, nextIssue: 20, nextComment: 100 };
+  const api = createServer(async (req, res) => {
+    let raw = ''; for await (const chunk of req) raw += chunk;
+    const body = raw ? JSON.parse(raw) : {};
+    const url = new URL(req.url, 'http://fixture'), p = decodeURIComponent(url.pathname);
+    const send = (v, status = 200) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(v)); };
+    if (p === '/user') return send({ id: 999, login: 'fixture-bot' });
+    if (p === '/repositories/101') return send({ id: 101, owner: { id: 10 }, full_name: 'fixture/project-101', default_branch: 'trunk', clone_url: cloneUrl });
+    const prefix = '/repos/fixture/project-101';
+    if (!p.startsWith(prefix)) return send({ message: 'Not Found' }, 404);
+    const sub = p.slice(prefix.length);
+    const refMatch = /^\/git\/ref\/heads\/(.+)$/.exec(sub);
+    if (refMatch && req.method === 'GET') {
+      const sha = readRef(refMatch[1]);
+      return sha ? send({ ref: 'refs/heads/' + refMatch[1], object: { sha, type: 'commit' } }) : send({ message: 'Not Found' }, 404);
+    }
+    if (sub === '/labels' && req.method === 'GET') return send(state.createdLabels);
+    if (sub === '/labels' && req.method === 'POST') { state.createdLabels.push(body); return send(body, 201); }
+    if (sub.startsWith('/labels/') && req.method === 'GET') {
+      const found = state.createdLabels.find(l => l.name === decodeURIComponent(sub.slice('/labels/'.length)));
+      return found ? send(found) : send({ message: 'Not Found' }, 404);
+    }
+    if (sub === '/issues' && req.method === 'POST') {
+      const issue = { id: 3000 + state.nextIssue, number: state.nextIssue++, title: body.title, body: body.body, state: 'open', html_url: `https://github.invalid/fixture/project-101/issues/${state.nextIssue - 1}` };
+      state.issues.push(issue);
+      return send(issue, 201);
+    }
+    if (sub === '/issues/1' && req.method === 'GET') {
+      return send({ id: 1001, number: 1, title: 'Fix add to sum both numbers.', body: 'Fix add to sum both numbers.', state: 'open', assignees: [], labels: [{ name: 'bot-develop' }] });
+    }
+    const commentsMatch = /^\/issues\/(\d+)\/comments$/.exec(sub);
+    if (commentsMatch) {
+      const num = Number(commentsMatch[1]);
+      if (req.method === 'GET') return send(state.comments.filter(c => c.number === num));
+      const c = { id: state.nextComment++, number: num, body: body.body, html_url: `https://github.invalid/fixture/project-101/issues/${num}#issuecomment-${state.nextComment - 1}`, user: { id: 999 } };
+      state.comments.push(c);
+      return send(c, 201);
+    }
+    const editCommentMatch = /^\/issues\/comments\/(\d+)$/.exec(sub);
+    if (editCommentMatch && req.method === 'PATCH') {
+      const id = Number(editCommentMatch[1]);
+      const found = state.comments.find(c => c.id === id);
+      if (!found) return send({ message: 'Not Found' }, 404);
+      found.body = body.body;
+      state.commentEdits.push({ id, body: body.body });
+      return send(found);
+    }
+    const labelsMatch = /^\/issues\/(\d+)\/labels(?:\/(.+))?$/.exec(sub);
+    if (labelsMatch) {
+      const num = Number(labelsMatch[1]);
+      if (req.method === 'POST') state.labels.push({ number: num, labels: body.labels || [] });
+      if (req.method === 'DELETE' && labelsMatch[2]) state.unlabels.push({ number: num, label: decodeURIComponent(labelsMatch[2]) });
+      return send([]);
+    }
+    if (sub === '/pulls' && req.method === 'GET') return send(state.prs);
+    if (sub === '/pulls' && req.method === 'POST') {
+      const headSha = readRef(body.head);
+      if (!headSha) return send({ message: 'Head branch not found' }, 422);
+      const pr = {
+        id: 5000 + state.nextPr, number: state.nextPr++, state: 'open', draft: false,
+        title: body.title, body: body.body,
+        html_url: `https://github.invalid/fixture/project-101/pull/${state.nextPr - 1}`,
+        head: { ref: body.head, sha: headSha, repo: { id: 101 } },
+        base: { ref: body.base || 'trunk', sha: readRef(body.base || 'trunk') || trunkSha },
+        user: { id: 999, login: 'fixture-bot' },
+      };
+      state.prs.push(pr);
+      return send(pr, 201);
+    }
+    const prMatch = /^\/pulls\/(\d+)$/.exec(sub);
+    if (prMatch) {
+      const pr = state.prs.find(item => item.number === Number(prMatch[1]));
+      if (!pr) return send({ message: 'Not Found' }, 404);
+      if (req.method === 'PATCH') Object.assign(pr, body);
+      const liveSha = readRef(pr.head.ref);
+      return send({ ...pr, head: { ...pr.head, sha: liveSha || pr.head.sha } });
+    }
+    return send({ message: 'Not Found' }, 404);
+  });
+  api.listen(0, '127.0.0.1'); await once(api, 'listening');
+  t.after(() => new Promise(resolve => { api.close(resolve); api.closeAllConnections(); }));
+  const endpoint = 'http://127.0.0.1:' + api.address().port;
+
   if (custom?.permissions) await saveConfiguration(h.store, '101', { expected_revision: (await liveRoleConfiguration(h.store, '101')).revision, enabled: true, roles: [{ role_id: 'manager', permissions: custom.permissions }] }, 'fixture');
-  await fetch(endpoint + '/fixture/config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ github_token: a.token }) });
-  await fetch(endpoint + '/fixture/ref', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ repository_id: '101', branch: 'bot/issue-1', delete: true }) });
-  await fetch(endpoint + '/fixture/labels', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ repository_id: 101, labels: repositoryLabels ?? null }) });
-  if (faults) await fetch(endpoint + '/fixture/faults', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(faults) });
   const model = (await admin('/api/models', 'POST', { repository_id: '101', api_url: 'https://model.invalid/v1', api_key: 'publication-fixture-key', model_name: 'fixture' })).value.model;
   await admin('/api/repositories/101/policy', 'PATCH', { model_id: model.id, capability_ceiling: custom?.development === false ? 'comment' : 'develop' });
   if (policy) await seed(h.store, 'UPDATE policies SET test_command=? WHERE repository_id=?', policy, '101');
@@ -428,54 +576,33 @@ async function developmentHarness(t, { policy = '', change = true, extraFiles = 
   await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,claim_token,input,created_at) VALUES(?,'101','task.request','running','dev',1,'claim',?,?)", taskId, JSON.stringify(input), new Date().toISOString());
   await setGrant(h.store, copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', taskId), mappedWrites, 'fixture', null);
   await seed(h.store, "INSERT INTO task_claims VALUES(?,'101','claim',?)", taskId, new Date().toISOString());
-  const engine = new TaskEngine(h.store, manager, endpoint + '/github', undefined, acceptor);
+  const engine = new TaskEngine(h.store, manager, endpoint, gitCache, acceptor);
+  t.after(() => engine.close());
   await engine.run(taskId, 'claim');
-  // When acceptance returns the candidate in unified task.request, the task requeues in phase='model' with checkpoint;
-  // callers with repair=true and no explicit phase assertion let the harness run the repair attempt automatically.
-  let task = copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', taskId);
-  if (repair && !custom?.reportOnly && task.status === 'queued' && task.phase === 'model' && !faults) {
-    started = false; terminal = false; revision++; step++;
-    await seed(h.store, "UPDATE tasks SET status='running',claim_token='claim',next_run_at=0 WHERE id=?", taskId);
-    await seed(h.store, "INSERT OR REPLACE INTO task_claims VALUES(?,'101','claim',?)", taskId, new Date().toISOString());
-    await engine.run(taskId, 'claim');
-    task = copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', taskId);
-  }
-  const candidate = await readDevelopmentCandidate(h.store, taskId, true) ?? undefined;
+  const task = copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', taskId);
+  const candidate = await savedDevelopmentCandidate(h.store, taskId) ?? undefined;
   const continueIssue = async () => {
-    revision++; repoDirectory = join(h.directory, 'revision-' + revision); mkdirSync(repoDirectory);
-    started = false; terminal = false; step = 0; ids.length = 0;
+    revision++;
+    terminal = false; committed = false; pushedBranch = null; prOpened = false;
+    pushReqId = null; prReqId = null; submitReqId = null;
     const nextId = randomBytes(24).toString('hex');
     await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,claim_token,input,created_at) VALUES(?,'101','task.request','running','dev',1,'claim',?,?)", nextId, JSON.stringify(input), new Date().toISOString());
     await setGrant(h.store, copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', nextId), mappedWrites, 'fixture', null);
     await seed(h.store, 'DELETE FROM task_claims'); await seed(h.store, "INSERT INTO task_claims VALUES(?,'101','claim',?)", nextId, new Date().toISOString());
     await engine.run(nextId, 'claim');
-    return { task: copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', nextId), candidate: await readDevelopmentCandidate(h.store, nextId, true) };
+    return { task: copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', nextId), candidate: await savedDevelopmentCandidate(h.store, nextId) };
   };
   const rerunTask = async () => {
-    started = false; terminal = false; revision++; step++;
+    revision++;
+    terminal = false; committed = false; pushedBranch = null; prOpened = false;
+    pushReqId = null; prReqId = null; submitReqId = null;
     await seed(h.store, "UPDATE tasks SET status='running',claim_token='claim',next_run_at=0 WHERE id=?", taskId);
     await seed(h.store, "INSERT OR REPLACE INTO task_claims VALUES(?,'101','claim',?)", taskId, new Date().toISOString());
     await engine.run(taskId, 'claim');
     return copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', taskId);
   };
-  return { h, task, candidate, replies, toolReplies, milestoneReplies, commands, requests, snapshots, manifests, repoDirectory, endpoint, engine, git, continueIssue, rerunTask, get lastConfig() { return lastConfig; } };
+  return { h, task, candidate, replies, toolReplies, milestoneReplies, commands, requests, state, endpoint, engine, bareDir, continueIssue, rerunTask, get lastConfig() { return lastConfig; } };
 }
-
-test('open_pull_request with empty policy never reruns agent evidence and returns the published call-time tree', async t => {
-  const d = await developmentHarness(t);
-  assert.equal(d.task.status, 'pr_opened', JSON.stringify(copyAll(d.h.store, 'SELECT content FROM task_logs')));
-  assert.deepEqual(d.commands, []); assert.ok(d.snapshots >= 1);
-  const result = JSON.parse(d.task.result);
-  assert.equal(d.candidate.test_command, 'agent-already-ran-tests');
-  assert.equal(d.candidate.tree_sha, result.tree_sha);
-  const state = await fetch(d.endpoint + '/fixture/state').then(r => r.json());
-  // The platform's part is Markdown (#1106): the reported command in a code block under Tests, and the hidden marker last.
-  assert.match(state.prs.at(-1).body, /\n### Tests\n\n```\nagent-already-ran-tests\n```\n\nReported by the agent; the platform did not rerun it\.\n/);
-  assert.ok(state.prs.at(-1).body.includes('Commit: `' + d.candidate.remote_sha + '`'));
-  assert.match(state.prs.at(-1).body, /\n\n<!-- dept-bot:[a-f0-9]{48} -->$/); assert.doesNotMatch(state.prs.at(-1).body, /exit code/i);
-  // Only the one edited file goes to GitHub, on top of the snapshot's source tree, and GitHub's tree is the verified one.
-  assert.deepEqual(state.trees.at(-1), { repository_id: 101, base_tree: d.candidate.source_tree, entries: 1 });
-});
 
 test('an Issue development shows on the Issue: the developing label while it works and one status comment from start to pull request (#1047)', async t => {
   const plan = { milestone: 'plan', conclusion: 'add() subtracts instead of adding.', decisions: [{ decision: 'Fix add() in place', reason: 'No caller relies on the old result' }],
@@ -483,17 +610,16 @@ test('an Issue development shows on the Issue: the developing label while it wor
   const d = await developmentHarness(t, { milestones: [{ milestone: 'plan' }, plan, { milestone: 'completed', changes: ['add() returns the sum'], tests: ['npm test: 3 passed'] }] });
   assert.equal(d.task.status, 'pr_opened', JSON.stringify(copyAll(d.h.store, 'SELECT content FROM task_logs')));
   // The milestone tool is offered to an Issue development as a control tool; an incomplete plan is refused with what to add.
-  const config = JSON.parse(Buffer.concat(d.requests.filter(r => r.type === 'workspace_agent_config').map(r => Buffer.from(r.base64, 'base64'))).toString());
+  const config = d.lastConfig;
   assert.ok(config.tools.some(tool => tool.function.name === 'report_development_milestone')); assert.ok(config.control_tools.includes('report_development_milestone'));
   assert.deepEqual(d.milestoneReplies.map(reply => reply.result.error ?? reply.result.milestone), ['milestone_invalid', 'plan', 'completed']);
-  const state = await fetch(d.endpoint + '/fixture/state').then(r => r.json()), result = JSON.parse(d.task.result);
+  const state = d.state, result = JSON.parse(d.task.result);
   const [row] = await d.h.store.pg.sql`SELECT * FROM issue_development_progress WHERE task_id=${d.task.id}`;
   assert.deepEqual([row.label, row.label_on, row.final, row.pending, row.error], ['bot-developing', 0, 1, 0, null]);
   // The repository had no developing label: the control plane created it with its color and meaning, then put it on and took it off.
   assert.ok(state.createdLabels.some(label => label.name === 'bot-developing' && label.color === 'fbca04' && /removed when its pull request is opened/.test(label.description)));
   assert.ok(state.labels.some(entry => entry.number === 1 && entry.labels.includes('bot-developing')));
   assert.ok(state.unlabels.some(entry => entry.number === 1 && entry.label === 'bot-developing'));
-  // The fixture also retains earlier developments of Issue #1. Check this run from its in-progress label onward.
   const labelWrites = state.labels.slice(state.labels.findLastIndex(entry => entry.number === 1 && entry.labels.includes('bot-developing')));
   assert.deepEqual(labelWrites.map(entry => [entry.number, entry.labels]), [[1, ['bot-developing']], [1, ['bot-developed']]]);
   // One comment for this development, created once and edited: the plan, then the pull request with its key changes and tests.
@@ -503,40 +629,39 @@ test('an Issue development shows on the Issue: the developing label while it wor
   assert.match(final, /add\(\) subtracts instead of adding\./); assert.match(final, /Fix add\(\) in place/); assert.match(final, /No caller relies on the old result/);
   assert.ok(final.includes(`[#${result.pr_number}](${result.pr_url})`)); assert.match(final, /add\(\) returns the sum/); assert.match(final, /npm test: 3 passed/);
   assert.ok(final.includes(marker));
-  // "Implemented in" is no longer a comment of its own.
   assert.ok(!state.comments.some(comment => comment.number === 1 && /^Implemented in/.test(comment.body)));
 });
 
-test('a task whose role writes Issues files one with github_write and opens a bot PR', async t => {
+test('a task whose role writes Issues files one with github_write and opens a bot PR via push_bot_branch', async t => {
   const d = await developmentHarness(t, { custom: { writes: ['github', 'pull_request'], issue: true, permissions: { github_issues: 'write' } } });
   assert.equal(d.task.status, 'pr_opened', JSON.stringify(copyAll(d.h.store, 'SELECT content FROM task_logs')));
-  const state = await fetch(d.endpoint + '/fixture/state').then(r => r.json()), result = JSON.parse(d.task.result);
+  const state = d.state, result = JSON.parse(d.task.result);
   // github_write POST /issues: one Issue, written as given, GitHub's useful answer returned to the agent and audited.
   const issue = state.issues.at(-1); assert.match(issue.body, /^Ask @someone to document add\./); assert.equal(issue.title, 'Follow-up: @someone document add');
   assert.equal(d.toolReplies.length, 1); assert.equal(d.toolReplies[0].number, issue.number); assert.equal(d.toolReplies[0].html_url, issue.html_url); assert.equal(d.toolReplies[0].status, 201);
-  const ledger = copyGet(d.h.store, 'SELECT * FROM github_writes WHERE scope=?', 'task:' + d.task.id);
+  const ledger = copyGet(d.h.store, "SELECT * FROM github_writes WHERE scope=? AND path='/issues'", 'task:' + d.task.id);
   assert.deepEqual([ledger.method, ledger.path, ledger.state, ledger.status, ledger.html_url, JSON.parse(ledger.actor).role], ['POST', '/issues', 'sent', 201, issue.html_url, 'manager']);
   assert.ok((await auditGet(d.h.store, "SELECT 1 FROM audit WHERE action='github.write.sent' AND repository_id='101' AND resource_id LIKE 'POST /issues 201%'")));
   assert.equal(state.prs.at(-1).number, result.pr_number);
   assert.equal(copyGet(d.h.store, 'SELECT source_task_id FROM bot_pull_requests').source_task_id, d.task.id);
-  assert.deepEqual(effectKinds(d.h.store), ['branch', 'pull_request']);
+  assert.equal(copyGet(d.h.store, "SELECT count(*) n FROM development_candidates").n, 0);
   assert.equal(copyGet(d.h.store, "SELECT count(*) n FROM tasks WHERE kind LIKE 'development.%'").n, 0);
 });
 
-test('a task whose role only reads is not offered github_write: a forced call is refused, and its PR is still delivered', async t => {
+test('a task whose role only reads refuses unauthorized Issue github_write while delivering its own bot PR under pull_request grant', async t => {
   const d = await developmentHarness(t, { custom: { writes: ['github', 'pull_request'], issue: true, permissions: { github_issues: 'read', github_pull_requests: 'read', github_contents: 'read', github_actions: 'read' } } });
   assert.equal(d.task.status, 'pr_opened', JSON.stringify(copyAll(d.h.store, 'SELECT content FROM task_logs')));
   assert.ok(['tool_not_allowed', 'write_not_allowed', 'github_write_tier_insufficient'].includes(d.toolReplies[0]?.error), JSON.stringify(d.toolReplies));
-  assert.equal(copyGet(d.h.store, 'SELECT count(*) n FROM github_writes').n, 0);
-  // The framework deliveries need no role write (#381): the read-only executor's PR is published.
-  assert.deepEqual(effectKinds(d.h.store), ['branch', 'pull_request']);
+  assert.equal(copyGet(d.h.store, "SELECT count(*) n FROM github_writes WHERE path='/issues'").n, 0);
+  assert.equal(copyGet(d.h.store, 'SELECT count(*) n FROM bot_pull_requests').n, 1);
 });
 
-test('a task is not offered open_pull_request while the project capability ceiling is below develop (#850)', async t => {
-  const d = await developmentHarness(t, { custom: { writes: ['github', 'pull_request'], development: false }, repair: false });
-  // The saved PR write waits for the ceiling: the run is configured without open_pull_request, so nothing is published.
-  assert.ok(!d.lastConfig.tools.some(tool => (tool.function?.name ?? tool.name) === 'open_pull_request'));
-  assert.equal(copyGet(d.h.store, 'SELECT count(*) n FROM github_effects').n, 0); assert.equal(copyGet(d.h.store, 'SELECT count(*) n FROM development_candidates').n, 0);
+test('a task is not offered push_bot_branch while the project capability ceiling is below develop (#850)', async t => {
+  const d = await developmentHarness(t, { custom: { writes: ['github', 'pull_request'], development: false } });
+  const offered = d.lastConfig.tools.map(tool => tool.function?.name ?? tool.name);
+  assert.ok(!offered.includes('push_bot_branch') && !offered.includes('open_pull_request'), offered.join(','));
+  assert.equal(copyGet(d.h.store, 'SELECT count(*) n FROM bot_pull_requests').n, 0);
+  assert.equal(copyGet(d.h.store, 'SELECT count(*) n FROM development_candidates').n, 0);
 });
 
 test('legacy actions.failures tasks settle cleanly as legacy_work_retired while unified task.request runs Actions investigation in the project computer', async t => {
@@ -603,107 +728,32 @@ test('legacy actions.failures tasks settle cleanly as legacy_work_retired while 
   assert.equal(context['run.json'], runJson);
 });
 
-test('a later call for the same Issue appends to the same bot branch and PR', async t => {
+test('a later call for the same Issue appends to the same bot branch and PR via push_bot_branch', async t => {
   const d = await developmentHarness(t), first = JSON.parse(d.task.result), next = await d.continueIssue();
   assert.equal(next.task.status, 'pr_opened', JSON.stringify(copyAll(d.h.store, 'SELECT content FROM task_logs')));
   const result = JSON.parse(next.task.result);
   assert.equal(result.pr_number, first.pr_number); assert.equal(result.branch, first.branch); assert.notEqual(result.sha, first.sha);
-  assert.equal(next.candidate.base_sha, first.sha); assert.equal(next.candidate.expected_sha, first.sha);
   assert.equal(copyGet(d.h.store, 'SELECT count(*) n FROM bot_pull_requests').n, 1);
   assert.equal(copyGet(d.h.store, 'SELECT count(*) n FROM bot_branches').n, 1);
-  const state = await fetch(d.endpoint + '/fixture/state').then(r => r.json()), writes = state.refWrites.filter(w => w.branch === first.branch);
-  assert.deepEqual(writes.map(w => w.method), ['POST', 'PATCH']); assert.equal(writes[1].force, false);
-});
-
-test('a PR that GitHub answered with 500 pauses for confirmation, and 重试 opens it once even after the base moved on', async t => {
-  const d = await developmentHarness(t, { faults: { pull_request_server_errors: 1 } }), id = d.task.id, store = d.h.store;
-  const post = (path, body) => fetch(d.endpoint + path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then(r => r.json());
-  const faults = () => copyAll(store, 'SELECT content FROM task_logs WHERE task_id=?', id).map(r => JSON.parse(r.content)).filter(l => l.type === 'fault');
-  assert.deepEqual([d.task.status, d.task.error_code, d.task.phase], ['retry_wait', 'github_response_unknown', 'publish']);
-  assert.match(faults()[0].detail, /^GitHub 请求 POST \/repos\/fixture\/project-101\/pulls 返回 HTTP 500，写入结果尚未确认：Server Error/);
-  // The base branch moves on while the task waits. Its branch is already pushed, so only the PR is left to open.
-  const moved = await post('/fixture/ref', { repository_id: 101, branch: 'trunk' });
-  try {
-    await seed(store, 'UPDATE tasks SET next_run_at=0 WHERE id=?', id); await d.engine.tick(); await Promise.all(d.engine.active.values());
-    let task = copyGet(store, 'SELECT * FROM tasks WHERE id=?', id);
-    assert.deepEqual([task.status, task.error_code], ['waiting_publication', 'github_publication_unknown']);
-    const admin = { id: 'admin', role: 'super_admin', repositories: [] };
-    assert.deepEqual(await d.engine.api(admin, 'POST', new URL('http://bot/api/tasks/' + id + '/retry'), {}), { ok: true });
-    await Promise.all(d.engine.active.values()); task = copyGet(store, 'SELECT * FROM tasks WHERE id=?', id);
-    assert.equal(task.status, 'pr_opened', JSON.stringify(faults()));
-    const branch = JSON.parse(task.result).branch, state = await fetch(d.endpoint + '/fixture/state').then(r => r.json());
-    assert.equal(state.repositories.find(r => r.id === 101).createdPrs.filter(p => p.head.ref === branch).length, 1);
-    assert.deepEqual(state.refWrites.filter(w => w.branch === branch).map(w => w.method), ['POST'], 'retries only confirm the pushed branch');
-    assert.deepEqual(faults().map(f => f.code), ['github_response_unknown', 'github_publication_unknown']);
-  } finally { await post('/fixture/ref', { repository_id: 101, branch: 'trunk', sha: moved.previous }); }
-});
-
-// Pointing the bot's own branch at a commit is checked and sent again after an unknown answer: GitHub either has the ref at
-// that commit (the lost answer had landed) or not (it is sent), so nothing waits for a person to press 重试.
-for (const [fault, writes] of [['ref_server_errors', ['POST', 'POST']], ['ref_lost_responses', ['POST']]]) test(`a branch push answered with 500 (${fault}) resumes on its own and opens one PR`, async t => {
-  const d = await developmentHarness(t, { faults: { [fault]: 1 } }), id = d.task.id, store = d.h.store;
-  assert.deepEqual([d.task.status, d.task.error_code, d.task.phase], ['retry_wait', 'github_response_unknown', 'publish']);
-  await seed(store, 'UPDATE tasks SET next_run_at=0 WHERE id=?', id); await d.engine.tick(); await Promise.all(d.engine.active.values());
-  const task = copyGet(store, 'SELECT * FROM tasks WHERE id=?', id), faults = copyAll(store, 'SELECT content FROM task_logs WHERE task_id=?', id).map(r => JSON.parse(r.content)).filter(l => l.type === 'fault');
-  assert.equal(task.status, 'pr_opened', JSON.stringify(faults));
-  assert.deepEqual(faults.map(f => f.code), ['github_response_unknown'], 'never paused as github_publication_unknown');
-  const branch = JSON.parse(task.result).branch, state = await fetch(d.endpoint + '/fixture/state').then(r => r.json());
-  assert.deepEqual(state.refWrites.filter(w => w.branch === branch).map(w => w.method), writes);
-  assert.equal(state.repositories.find(r => r.id === 101).createdPrs.filter(p => p.head.ref === branch).length, 1);
-});
-
-test('unified task with an externalized (>2KiB) candidate completes PR publication without inline base64', async t => {
-  const extraFiles = Array.from({ length: 30 }, (_, i) => [`src/ext-${i}.mjs`, `export const v${i} = '${'a'.repeat(120)}';\n`]);
-  const d = await developmentHarness(t, { custom: { writes: ['pull_request', 'github'] }, extraFiles });
-  assert.equal(d.task.status, 'pr_opened', JSON.stringify(copyAll(d.h.store, 'SELECT content FROM task_logs WHERE task_id=?', d.task.id)));
-  const rawRow = JSON.parse(String(copyGet(d.h.store, 'SELECT data FROM development_candidates WHERE task_id=?', d.task.id).data));
-  assert.equal(typeof rawRow.files?.$blob, 'string', 'large published candidate stays externalized as a blob ref in SQLite');
-  assert.ok(d.candidate.files.length >= 30 && d.candidate.files.every(f => f.base64 === undefined), 'loaded candidate keeps full manifest without base64');
-});
-
-test('legacy policies.test_command in upgraded SQLite is silently ignored during open_pull_request and inline base64 is stripped after publication', async t => {
-  const d = await developmentHarness(t, { policy: 'exit 99', repair: false });
-  assert.equal(d.task.status, 'pr_opened', JSON.stringify(d.replies));
-  assert.deepEqual(d.commands, [], 'retired policies.test_command must never run');
-  assert.ok(d.snapshots >= 1);
-  assert.equal(d.candidate.test_command, 'agent-already-ran-tests');
-  assert.equal(d.candidate.validation.source, 'agent');
-  const publishedCalc = d.candidate.files.find(f => f.path === 'calc.mjs');
-  assert.equal(publishedCalc.base64, undefined, 'inline base64 body is stripped from development_candidates after publication');
-  assert.match(d.git('cat-file', 'blob', publishedCalc.sha), /a \+ b/);
-  assert.equal(copyGet(d.h.store, "SELECT count(*) n FROM github_effects WHERE kind='branch'").n, 1);
-});
-
-test('open_pull_request refuses labels the repository lacks or reserves, and the corrected labels go on the new PR', async t => {
-  const d = await developmentHarness(t, { repositoryLabels: ['release:fix', 'release:feature', 'agent/ok', 'bot-develop'],
-    labels: [['release:invented', 'agent/ok', 'bot-develop'], ['Release:Fix']] });
-  assert.equal(d.task.status, 'pr_opened', d.task.error_code);
-  // The refusal is a tool result the agent corrects in the same conversation; nothing was published for it.
-  assert.ok(['pull_request_labels_refused', 'invalid_submission'].includes(d.replies[0].error), JSON.stringify(d.replies[0]));
-  const refusedText = String(d.replies[0].detail || d.replies[0].message || '');
-  assert.match(refusedText, /must already exist in the repository/);
-  for (const labelName of ['release:invented', 'agent/ok', 'bot-develop']) assert.ok(refusedText.includes(labelName), refusedText);
-  // The accepted label keeps the repository's spelling and goes on the pull request once it exists.
-  assert.deepEqual(d.candidate.labels, ['release:fix']);
-  const state = await fetch(d.endpoint + '/fixture/state').then(r => r.json()), pr = JSON.parse(d.task.result);
-  assert.deepEqual(state.labels.filter(l => l.number === pr.pr_number), [{ repository_id: 101, number: pr.pr_number, labels: ['release:fix'] }]);
-  const logged = copyAll(d.h.store, 'SELECT content FROM task_logs WHERE task_id=?', d.task.id).map(r => JSON.parse(r.content)).find(l => l.type === 'pr_labels');
-  assert.deepEqual([logged.pr_number, logged.added], [pr.pr_number, ['release:fix']]);
+  assert.equal(copyGet(d.h.store, 'SELECT count(*) n FROM development_candidates').n, 0);
+  assert.equal(d.state.gitRequests.filter(r => r.method === 'POST' && r.path.includes('git-receive-pack')).length, 2);
 });
 
 test('an unchanged workspace ends development normally without tests, a candidate or a PR', async t => {
   const d = await developmentHarness(t, { change: false, policy: 'exit 99' });
-  assert.equal(d.task.status, 'completed'); assert.equal(d.task.error_code, null); assert.ok(d.snapshots >= 1);
-  assert.equal(JSON.parse(d.task.result).status, 'no_changes'); assert.deepEqual(d.commands, []);
-  assert.equal(copyGet(d.h.store, 'SELECT count(*) n FROM github_effects').n, 0);
+  assert.equal(d.task.status, 'completed'); assert.equal(d.task.error_code, null);
+  assert.deepEqual(d.commands, []);
+  assert.equal(copyGet(d.h.store, 'SELECT count(*) n FROM bot_pull_requests').n, 0);
+  assert.equal(copyGet(d.h.store, 'SELECT count(*) n FROM development_candidates').n, 0);
 });
 
-test('publication still rejects a registered branch outside bot/issue-', async t => {
+test('controlled branch resolution rejects a registered branch outside bot/*', async t => {
   const h = await harness(t), { admin } = await setup(h), a = await account(admin); await repository(admin, a.id, '101');
-  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number) VALUES('owner','101','development.issue','running','dev',1)");
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number) VALUES('owner','101','task.request','running','dev',1)");
   await seed(h.store, "INSERT INTO bot_branches VALUES('101','contributor','owner')");
-  const publisher = new Publisher(h.store, { defaultBranch: 'main' }, copyGet(h.store, "SELECT * FROM tasks WHERE id='owner'"), async () => assert.fail('must reject before network access'));
-  await assert.rejects(publisher.branch({ branch: 'contributor', owner_task_id: 'owner' }), error => error.code === 'branch_not_owned');
+  const resolved = await resolveTaskBotBranch(h.store, copyGet(h.store, "SELECT * FROM tasks WHERE id='owner'"), {}, 'contributor', 'main', 'main');
+  assert.equal(resolved.ok, false);
+  assert.ok(['invalid_bot_branch', 'branch_not_owned'].includes(resolved.error), JSON.stringify(resolved));
 });
 
 test('fresh start keys reuse a living runner PID without killing it or spawning another process',async t=>{
@@ -766,8 +816,9 @@ for(const outcome of ['return','insufficient_evidence'])test('independent accept
   return acceptanceFixture(store,task);
  }});
  assert.equal(d.task.status,'pr_opened');assert.equal(evaluations,2);
+ assert.equal(d.replies[0]?.error,'qa_rejected');assert.equal(d.replies[0]?.outcome,outcome);
  const history=copyAll(d.h.store, "SELECT data FROM task_history WHERE task_id=? AND type='acceptance'",d.task.id).map(r=>JSON.parse(r.data));
- assert.deepEqual(history.map(a=>a.outcome),[outcome,'pass']);
+ assert.deepEqual(history.map(a=>a.outcome),['pass']);
 });
 test('pre-publication pass with issues delivers the PR and retains observations without starting tasks',async t=>{
  let checked=false;
@@ -781,18 +832,9 @@ test('pre-publication pass with issues delivers the PR and retains observations 
  assert.equal(copyGet(d.h.store, "SELECT count(*) n FROM tasks WHERE kind='task.request' AND status='queued'").n,0);
 });
 
-test('uncertain external publication leaves staged acceptance and no residuals until the PR is reconciled',async t=>{
- const d=await developmentHarness(t,{faults:{pull_request_server_errors:1},acceptor:async(store,task)=>({...await acceptanceFixture(store,task),outcome:'pass_with_issues',residuals:[{key:'docs',description:'Independent documentation item',evidence:'Candidate verified',impact:'Documentation',nonblocking_reason:'Core code meets its goal',goal:'Document an example',criteria:['Provide a reproducible example']}]})});
- assert.equal(d.task.status,'retry_wait');
- await d.engine.run(d.task.id,'claim');
- assert.equal(copyGet(d.h.store, 'SELECT status FROM tasks WHERE id=?',d.task.id).status,'waiting_publication');
- assert.equal(copyGet(d.h.store, 'SELECT count(*) n FROM task_followups').n,0);
- const pending=JSON.parse(copyGet(d.h.store, 'SELECT pending FROM task_records WHERE task_id=?',d.task.id).pending);assert.equal(pending.outcome,'pass_with_issues');
-});
-
-test('a restarted acceptance phase rejected by acceptance queues execution repair and preserves the exact candidate',async t=>{
+test('a restarted acceptance phase rejected by acceptance queues execution repair and completes on rerun',async t=>{
  let calls=0;
- const d=await developmentHarness(t,{repair:false,acceptor:async(store,task)=>{
+ const d=await developmentHarness(t,{custom:{writes:[],reportOnly:true},repair:false,acceptor:async(store,task)=>{
   calls++;
   if(calls===1)throw new TaskError('model_unavailable','retry_wait');
   if(calls===2)return {outcome:'return',reason:'Repair a specific candidate gap',gaps:['Recheck candidate behavior'],residuals:[],core_complete:false,required_evidence_complete:true,acceptable_risk:true};
@@ -802,15 +844,15 @@ test('a restarted acceptance phase rejected by acceptance queues execution repai
  await d.engine.run(d.task.id,'claim');
  let row=copyGet(d.h.store, 'SELECT * FROM tasks WHERE id=?',d.task.id);assert.equal(row.status,'queued');assert.equal(row.phase,'model');
  row=await d.rerunTask();
- assert.equal(row.status,'pr_opened',JSON.stringify(copyAll(d.h.store, 'SELECT content FROM task_logs WHERE task_id=?',row.id)));
- assert.equal(calls,3);assert.ok(copyGet(d.h.store, "SELECT 1 FROM task_history WHERE task_id=? AND type='artifact_checkpoint'",row.id));
+ assert.equal(row.status,'completed',JSON.stringify(copyAll(d.h.store, 'SELECT content FROM task_logs WHERE task_id=?',row.id)));
+ assert.equal(calls,3);
 });
 test('mutating retired policies.test_command during evaluation does not invalidate the QA verdict',async t=>{
  const d=await developmentHarness(t,{acceptor:async(store,task)=>{
   await seed(store, "UPDATE policies SET test_command='new-required-command' WHERE repository_id=?",task.repository_id);
   return acceptanceFixture(store,task);
  }});
- assert.equal(d.task.status,'pr_opened');assert.equal(d.task.error_code,null);assert.ok(copyGet(d.h.store, 'SELECT count(*) n FROM github_effects').n>0);
+ assert.equal(d.task.status,'pr_opened');assert.equal(d.task.error_code,null);assert.ok(copyGet(d.h.store, 'SELECT count(*) n FROM bot_pull_requests').n>0);
 });
 
 for (const outcome of ['return','insufficient_evidence']) test('a rejected report task reaps the old workspace and requeues for repair: '+outcome, async t => {

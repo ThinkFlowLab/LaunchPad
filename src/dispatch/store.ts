@@ -1012,7 +1012,7 @@ async function createGenericDispatchedTask(store: Store, event: Row, checked: De
     : isReview
       ? ['Inspect the actual repository diff and discussion context, then publish a grounded review via post_review.']
       : isPrDev
-        ? ['Implement the requested change, pass project verification, and deliver via open_pull_request.']
+        ? ['Implement the requested change, pass project verification, and deliver via push_bot_branch + github_write.']
         : ['Complete the requested analysis with verifiable repository evidence and deliver via submit_report.'];
   const endpoint = isPrDev ? 'reviewable_pull_request' : isReview ? 'review' : 'report';
   const contract = {

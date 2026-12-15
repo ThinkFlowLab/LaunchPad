@@ -621,29 +621,5 @@ export class Workspace {
       if(candidate?.commit_sha&&candidate.tree_hash===enriched.tree_sha&&ctx.source_ref===source)return {...enriched,local_sha:candidate.commit_sha};}
     return enriched;
   }
-  async contents(manifest:any[],upstream:any[]=[]){
-    const files:any[]=[],original=new Map(upstream.map(file=>[file.path,file])),originalShas=new Set(upstream.map(file=>file.sha).filter(Boolean));
-    for(const file of manifest){
-      safePath(file.path);
-      // Existing upstream objects (including renames/moves whose git blob sha already lives on GitHub) need no base64 copy.
-      if(original.get(file.path)?.sha===file.sha||originalShas.has(file.sha)){
-        files.push({path:file.path,mode:file.mode,sha:file.sha,...(typeof file.size==='number'?{size:file.size}:{})});
-        continue;
-      }
-      const chunks:Buffer[]=[];
-      for(let offset=0;offset<file.size||offset===0;){
-        const part=await this.call(`candidate:blob:${file.sha}:${offset}`,{type:'workspace_blob',sha:file.sha,offset,limit:RUNNER_TRANSFER_CHUNK_BYTES});
-        if(part.error)stop('candidate_blob_unavailable','waiting_environment',`Could not read candidate ${file.path} at offset ${offset}: ${part.detail||part.error}`);
-        const chunk=Buffer.from(part.base64,'base64');
-        chunks.push(chunk);
-        if(file.size===0||chunk.length===0)break;
-        offset+=chunk.length;
-      }
-      const bytes=Buffer.concat(chunks);
-      if(blobSha(bytes)!==file.sha||this.redactor.contains(bytes))stop('candidate_blob_invalid',undefined,`Candidate blob hash or credential check failed: ${file.path}`);
-      files.push({path:file.path,mode:file.mode,sha:file.sha,size:bytes.length,base64:bytes.toString('base64')});
-    }
-    return files;
-  }
 }
 import { withConversationTurn } from '../roles/repo/conversations.js';

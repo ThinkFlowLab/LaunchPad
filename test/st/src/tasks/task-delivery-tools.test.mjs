@@ -6,17 +6,13 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { openStore, seed, seedRoleHead } from '../../../fixtures/store.mjs';
 import { TaskRecords } from '../../../../dist/tasks/service.js';
 import { TaskCommands } from '../../../../dist/tasks/commands.js';
 import { TaskEngine } from '../../../../dist/agent/engine.js';
-import { LocalManager } from '../../../../dist/projects/local-manager.js';
 import { Redactor } from '../../../../dist/agent/common.js';
 import { roleTaskCaller } from '../../../../dist/tasks/management.js';
-import { roleConfiguration, liveRoleConfiguration } from '../../../../dist/roles/definition.js';
+import { liveRoleConfiguration } from '../../../../dist/roles/definition.js';
 import { policyView } from '../../../../dist/roles/board.js';
 import { grantTaskWrites, grantView, grantedWrites, pullRequestQaRequired, resumePermissionWaits, setDeliveryGates, taskWritesDetail } from '../../../../dist/tasks/grants.js';
 import { grantedTaskWrite } from '../../../../dist/tasks/github-write.js';
@@ -26,9 +22,8 @@ import { emptyRepositoryFixture } from '../../../fixtures/empty-repository-helpe
 import { acceptanceFixture } from '../../../fixtures/acceptance-fixture.mjs';
 import { assertRequestPullRequest, policyHashSatisfies, requestPolicyHash } from '../../../../dist/tasks/pull-request.js';
 import { taskPermissions } from '../../../../dist/tasks/configuration.js';
-import { server as github } from '../../../fixtures/agent-server.mjs';
 import { authorizeKnowledgeTask } from '../../../fixtures/knowledge-fixture.mjs';
-import { scriptedRoles } from '../../../fixtures/scripted-roles.mjs';
+import { createRealGitHubFixture } from '../../../fixtures/controlled-git-push-pr-fixture.mjs';
 import { copyGet, copyAll, auditGet } from '../../../fixtures/identity-copies.mjs';
 
 const pass = { outcome: 'pass', reason: 'Read the fixed candidate: add now sums both numbers and the project test passes', gaps: [], residuals: [], core_complete: true, required_evidence_complete: true, acceptable_risk: true };
@@ -37,14 +32,12 @@ const operator = { id: 'operator', role: 'project_admin', repositories: ['101'] 
 const fixed = 'export const add = (a, b) => a + b; // REPO_101_ONLY\n';
 
 /**
- * A project at develop with the project test `node --test`, the default role team, and a model that answers by role:
+ * A project at develop with real local bare Git + GitCache, the default role team, and a model that answers by role:
  * `manager(context)` and `dev(context)` return the next message; QA reads the candidate and passes.
  */
 async function engineFixture(t, { manager, dev, qa }) {
-  const root = mkdtempSync(join(tmpdir(), 'bot-delivery-tools-')), store = await openStore(':memory:', randomBytes(32)), computer = new LocalManager('101', root);
-  github.listen(0, '127.0.0.1'); await once(github, 'listening');
-  const gh = 'http://127.0.0.1:' + github.address().port;
-  await fetch(gh + '/fixture/config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ github_token: 'delivery-fixture-token' }) });
+  const fx = await createRealGitHubFixture(t);
+  const { store, computer, gitCache, apiUrl } = fx;
   const seen = { manager: [], dev: [], qa: 0 };
   const model = createServer(async (req, res) => {
     let raw = ''; for await (const chunk of req) raw += chunk; const body = JSON.parse(raw), messages = body.messages;
@@ -61,17 +54,12 @@ async function engineFixture(t, { manager, dev, qa }) {
     res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ choices: [{ message }], usage: { prompt_tokens: 8, completion_tokens: 4 } }));
   });
   model.listen(0, '127.0.0.1'); await once(model, 'listening');
-  const engine = new TaskEngine(store, computer, gh + '/github');
-  t.after(async () => { await engine.close(); await computer.recover(); await new Promise(r => { model.close(r); model.closeAllConnections(); });
-    await new Promise(r => { github.close(r); github.closeAllConnections(); }); store.close(); rmSync(root, { recursive: true, force: true }); });
-  await seed(store, 'INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES(?,?,?,?,?,?)', 'a', 'fixture', 'bot_account', null, store.secrets.seal({ token: 'delivery-fixture-token' }, 'account:a'), 'now');
-  await seed(store, "INSERT INTO repositories VALUES('101','fixture/project-101','10','a')");
+  const engine = new TaskEngine(store, computer, apiUrl, gitCache);
+  t.after(async () => { await engine.close(); await new Promise(r => { model.close(r); model.closeAllConnections(); }); });
   await seed(store, 'INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', 'http://127.0.0.1:' + model.address().port + '/v1', 'fixture', store.secrets.seal({ value: 'delivery-model-token' }, 'model:m'), 'now');
-  await seed(store, "INSERT INTO policies(repository_id,model_id,enabled,development_enabled,capability_ceiling,test_command) VALUES('101','m',1,1,'develop','exit 1')");
-  // The scripted Manager reads the in-process message format; the default Pi backend has its own coverage.
-  await scriptedRoles(store, '101');
+  await seed(store, "UPDATE policies SET model_id='m' WHERE repository_id='101'");
   const commands = new TaskCommands(store);
-  const state = async () => (await fetch(gh + '/fixture/state')).json();
+  const state = async () => fx.state;
   const create = async body => (await commands.api(operator, 'POST', new URL('http://local/api/tasks'), { repository_id: '101', ...body })).id;
   const run = async id => {
     await seed(store, "UPDATE tasks SET status='running',claim_token='claim' WHERE id=?", id);
@@ -83,14 +71,14 @@ async function engineFixture(t, { manager, dev, qa }) {
   };
   const logs = id => { const row = copyGet(store, 'SELECT status,phase,attempt,error_code FROM tasks WHERE id=?', id);
     return JSON.stringify({ ...row, history: copyAll(store, 'SELECT type FROM task_history WHERE task_id=? ORDER BY id DESC LIMIT 12', id).map(r => r.type) }); };
-  return { store, commands, create, run, state, seen, logs };
+  return { store, commands, create, run, state, seen, logs, readRef: fx.readRef };
 }
 // The Manager's latest delegated result in this conversation.
 const latestResult = results => results.filter(r => r.result_ref).at(-1)?.result_ref;
 const contract = goal => ({ goal, scope: ['calc.mjs'], criteria: ['add(2, 3) returns 5 and the project test passes'], endpoint: 'report' });
 
 test('a report task that finds a needed change continues after grant_writes and opens the PR behind independent QA', { timeout: 240000 }, async t => {
-  let granted = false, prsBefore, mediaSelectionAttempted = false, mediaRefusal, nominationRefusal;
+  let granted = false, prsBefore, mediaSelectionAttempted = false, mediaRefusal;
   const h = await engineFixture(t, {
     manager: ({ tools, names, results, messages }) => {
       assert.ok(tools.includes('grant_writes'), 'the Task Manager of a generic task can change its writes');
@@ -99,33 +87,41 @@ test('a report task that finds a needed change continues after grant_writes and 
       if (!delegated) { assert.deepEqual(prompt.writes.granted, []); assert.ok(prompt.writes.grantable.includes('pull_request')); return call('delegate_role', { role: 'dev', purpose: 'Find why add(2, 3) is wrong and report it', refs: [prompt.task_ref] }); }
       if (!names.includes('grant_writes')) return call('grant_writes', { task_id: prompt.task_id, writes: ['pull_request'], reason: 'The report found that calc.mjs must change; deliver the fix as a PR in the same task' });
       if (delegated === 1) { const grant = results.at(-1); assert.deepEqual(grant.writes, ['pull_request'], JSON.stringify(grant)); granted = true;
-        return call('delegate_role', { role: 'dev', purpose: 'Fix add in calc.mjs and open the pull request', refs: [prompt.task_ref, latestResult(results)] }); }
+        return call('delegate_role', { role: 'dev', purpose: 'Fix add in calc.mjs, push with push_bot_branch, and open the pull request via github_write', refs: [prompt.task_ref, latestResult(results)] }); }
       const result_ref = latestResult(results);
-      if (!names.includes('nominate_delivery'))
-        return call('nominate_delivery', { result_ref, summary: '![Screenshot](workspace:.tmp/unselected.png)' });
-      nominationRefusal = messages.filter(message => ['tool', 'user'].includes(message.role)).map(message => JSON.stringify(message.content))
-        .find(text => text.includes('must name a selected media file') && text.includes('.tmp/unselected.png'));
-      return call('nominate_delivery', { result_ref });
+      return call('nominate_delivery', { result_ref, delivery: 'pull_request' });
     },
-    dev: ({ tools, names, messages }) => {
+    dev: ({ tools, names, results, messages }) => {
       if (!granted) {
         // Before the grant the executor has no PR tool: it reports the needed change instead.
         assert.ok(!tools.includes('push_bot_branch') && !tools.includes('open_pull_request') && !tools.includes('post_review') && !tools.includes('github_write'), tools.join(','));
         if (!names.includes('read_file')) return call('read_file', { path: 'calc.mjs' });
         return call('submit_report', { summary: 'add subtracts its second argument; calc.mjs needs a one-line code change', artifacts: [], evidence: [{ source: 'calc.mjs', result: 'add = (a, b) => a - b' }], unknowns: [] });
       }
-      assert.ok(tools.includes('push_bot_branch') && tools.includes('open_pull_request') && tools.includes('github_write'), 'after the grant the executor gets push_bot_branch, open_pull_request, and scoped github_write');
-      if (!names.includes('write_file')) return call('write_file', { path: 'calc.mjs', content: fixed });
+      assert.ok(tools.includes('push_bot_branch') && tools.includes('github_write') && !tools.includes('open_pull_request'), 'after the grant the executor gets push_bot_branch and scoped github_write without legacy open_pull_request');
+      if (!names.includes('run_command')) return call('run_command', { command: `printf ${JSON.stringify(fixed)} > calc.mjs && git add calc.mjs && git commit -m "fix: add sums both numbers"` });
+      if (!names.includes('push_bot_branch')) return call('push_bot_branch', { summary: 'add now sums both numbers', test_command: 'node --test' });
+      const pushed = results.find(r => r?.branch && r?.remote_sha);
       if (!mediaSelectionAttempted) {
         mediaSelectionAttempted = true;
-        return call('open_pull_request', { summary: '![Screenshot](workspace:.tmp/missing.png)', media: ['.tmp/missing.png'], artifacts: [], change_title: 'fix: add sums both numbers' });
+        return call('github_write', {
+          method: 'POST', path: '/pulls', key: 'open-pr-bad-media',
+          body: { title: 'fix: add sums both numbers', head: pushed.branch, base: pushed.base_branch, body: '![Screenshot](workspace:.tmp/missing.png)' },
+          media: ['.tmp/missing.png'],
+        });
       }
-      mediaRefusal = messages.filter(message => ['tool', 'user'].includes(message.role)).map(message => JSON.stringify(message.content))
-        .find(text => text.includes('Cannot read') && text.includes('.tmp/missing.png'));
-      return call('open_pull_request', { summary: 'add now sums both numbers', artifacts: [{ path: 'calc.mjs', description: 'Fixed add' }], evidence: [], unknowns: [], change_title: 'fix: add sums both numbers' });
+      if (!names.includes('github_write') || names.filter(n => n === 'github_write').length < 2) {
+        mediaRefusal = messages.filter(message => ['tool', 'user'].includes(message.role)).map(message => JSON.stringify(message.content))
+          .find(text => text.includes('Cannot read') && text.includes('.tmp/missing.png'));
+        return call('github_write', {
+          method: 'POST', path: '/pulls', key: 'open-pr-ok',
+          body: { title: 'fix: add sums both numbers', head: pushed.branch, base: pushed.base_branch, body: `add now sums both numbers (\`${pushed.remote_sha}\`).` },
+        });
+      }
+      return call('submit_report', { summary: 'add now sums both numbers', artifacts: [{ path: 'calc.mjs', description: 'Fixed add' }], evidence: [], unknowns: [] });
     },
-    qa: ({ names }) => {
-      assert.equal(copyGet(h.store, "SELECT count(*) n FROM github_effects WHERE kind LIKE '%pull%'").n, 0, 'nothing is published before independent QA');
+    qa: async ({ names }) => {
+      assert.equal((await h.state()).prs.length, prsBefore, 'nothing is published before independent QA');
       return !names.includes('read_file') ? call('read_file', { path: 'calc.mjs' }) : { role: 'assistant', content: JSON.stringify(pass) };
     }
   });
@@ -135,12 +131,13 @@ test('a report task that finds a needed change continues after grant_writes and 
   const task = await h.run(id);
   assert.equal(task.status, 'pr_opened', h.logs(id));
   assert.equal(task.kind, 'task.request');
-  assert.ok(mediaRefusal, 'an invalid media file can be corrected in the active delivery turn');
-  assert.ok(nominationRefusal, 'the Manager can repair a media reference before ending the nomination turn');
+  assert.ok(mediaRefusal, 'an invalid media file can be corrected in the active github_write turn');
   const prs = (await h.state()).prs;
   assert.equal(prs.length, prsBefore + 1);
   assert.equal(prs.at(-1).head.ref, 'bot/task-' + id, 'the same task opened the PR');
-  assert.ok(h.seen.qa >= 1, 'independent QA ran on the candidate');
+  assert.equal(h.seen.qa, 2, 'independent QA ran once inside push_bot_branch (read_file + verdict) and was reused at settlement');
+  const evals = copyAll(h.store, "SELECT data FROM task_history WHERE task_id=? AND type='acceptance_evaluated' ORDER BY id", id).map(r => JSON.parse(r.data));
+  assert.equal(evals.at(-1)?.method, 'push_gate_qa_reused');
   assert.equal((await new TaskRecords(h.store).get(id)).acceptance.outcome, 'pass');
   // The grant is recorded with its reason and audited; the details show which delivery tools each run had.
   const detail = await taskWritesDetail(h.store, task, []);
@@ -148,7 +145,7 @@ test('a report task that finds a needed change continues after grant_writes and 
   assert.match(detail.changes.find(change => change.added?.includes('pull_request')).reason, /same task/);
   assert.ok((await auditGet(h.store, "SELECT 1 FROM audit WHERE action='task.grant_writes' AND repository_id='101'")));
   const devRuns = detail.runs.filter(run => run.role === 'dev').reverse();
-  assert.deepEqual(devRuns.map(run => run.tools), [['submit_report'], ['submit_report', 'push_bot_branch', 'open_pull_request', 'github_write']]);
+  assert.deepEqual(devRuns.map(run => run.tools), [['submit_report'], ['submit_report', 'push_bot_branch', 'github_write']]);
 });
 
 test('a delivery call the task no longer holds is refused with its reason, nothing is written, and a report still ends it', { timeout: 240000 }, async t => {
@@ -158,19 +155,16 @@ test('a delivery call the task no longer holds is refused with its reason, nothi
       const prompt = JSON.parse(messages[1].content);
       return !names.includes('delegate_role') ? call('delegate_role', { role: 'dev', purpose: 'Fix add and deliver it', refs: [prompt.task_ref] }) : call('nominate_delivery', { result_ref: latestResult(results) });
     },
-    dev: async ({ body, tools, names, messages, store }) => {
-      if (!names.includes('write_file')) {
-        assert.ok(tools.includes('open_pull_request'));
-        // #1106: a pull request delivery says its summary is the public PR description; a report's summary is not one.
-        const summary = name => body.tools.find(t => t.function.name === name).function.parameters.properties.summary.description;
-        assert.match(summary('open_pull_request'), /^The public pull request description on GitHub[\s\S]*No internal references/); assert.equal(summary('submit_report'), undefined);
-        return call('write_file', { path: 'calc.mjs', content: fixed });
+    dev: async ({ tools, names, messages, store }) => {
+      if (!names.includes('run_command')) {
+        assert.ok(tools.includes('push_bot_branch') && !tools.includes('open_pull_request'));
+        return call('run_command', { command: `printf ${JSON.stringify(fixed)} > calc.mjs && git add calc.mjs && git commit -m "fix: add"` });
       }
-      if (!names.includes('open_pull_request')) {
+      if (!names.includes('push_bot_branch')) {
         // The Manager narrows the grant while the executor works: the next call is checked against the grant as it is now.
         const id = copyGet(store, "SELECT id FROM tasks WHERE kind='task.request'").id;
         await grantTaskWrites(store, copyGet(store, 'SELECT * FROM tasks WHERE id=?', id), { writes: [], reason: 'Deliver a report only' }, 'user:operator', []);
-        return call('open_pull_request', { summary: 'add now sums both numbers', artifacts: [{ path: 'calc.mjs', description: 'Fixed add' }], evidence: [], unknowns: [], change_title: 'fix: add sums both numbers' });
+        return call('push_bot_branch', { summary: 'add now sums both numbers', test_command: 'node --test' });
       }
       refusal = messages.filter(m => m.role === 'tool' || m.role === 'user').map(m => typeof m.content === 'string' ? m.content : JSON.stringify(m.content)).find(text => text.includes('delivery_not_granted'));
       return call('submit_report', { summary: 'The fix is in calc.mjs; this task may not open the PR, so it is reported instead', artifacts: [{ path: 'calc.mjs', description: 'Fixed add, not published' }], evidence: [], unknowns: [] });
@@ -186,7 +180,7 @@ test('a delivery call the task no longer holds is refused with its reason, nothi
   assert.equal(task.status, 'completed', h.logs(id));
   const after = await h.state();
   assert.equal(after.prs.length, before.prs.length);
-  assert.equal(after.refWrites.length, before.refWrites.length, 'nothing was pushed');
+  assert.equal(h.readRef('bot/task-' + id), null, 'nothing was pushed');
   assert.equal(copyGet(h.store, 'SELECT count(*) n FROM github_effects WHERE task_id=?', id).n, 0);
 });
 
@@ -219,21 +213,40 @@ test('tasks created by Manager unify onto the Manager team; only non-delegating 
 });
 
 test('a project that turns off the QA gate skips independent QA regardless of legacy test_command, while deterministic safety preflight still blocks unsafe candidates', { timeout: 240000 }, async t => {
-  // Role sessions continue across attempts, so the script follows the task's attempt rather than the conversation.
-  const attempt = store => copyGet(store, "SELECT attempt FROM tasks WHERE kind='task.request'").attempt;
+  let preflightRefusal = null;
   const h = await engineFixture(t, {
-    manager: ({ names, results, messages, store }) => {
+    manager: ({ names, results, messages }) => {
       const prompt = JSON.parse(messages[1].content);
       assert.equal(prompt.writes.pull_request_qa, false);
-      const delegated = names.filter(name => name === 'delegate_role').length;
-      return delegated < attempt(store) ? call('delegate_role', { role: 'dev', purpose: 'Fix add and open the PR (attempt ' + attempt(store) + ')', refs: [prompt.task_ref] }) : call('nominate_delivery', { result_ref: latestResult(results) });
+      return !names.includes('delegate_role')
+        ? call('delegate_role', { role: 'dev', purpose: 'Fix add and open the PR', refs: [prompt.task_ref] })
+        : call('nominate_delivery', { result_ref: latestResult(results), delivery: 'pull_request' });
     },
-    dev: ({ names, store }) => {
-      // Attempt 1 leaves unresolved conflict markers (blocked by deterministic safety preflight); attempt 2 delivers clean fixed code.
-      const writes = names.filter(name => name === 'write_file').length;
-      if (attempt(store) === 1 && writes < 1) return call('write_file', { path: 'calc.mjs', content: '<<<<<<< HEAD\nexport const add = (a, b) => a - b;\n=======\nexport const add = (a, b) => a + b;\n>>>>>>> branch\n' });
-      if (attempt(store) > 1 && writes < attempt(store)) return call('write_file', { path: 'calc.mjs', content: fixed });
-      return call('open_pull_request', { summary: 'Deliver add', artifacts: [{ path: 'calc.mjs', description: 'add' }], evidence: [], unknowns: [], change_title: 'fix: add sums both numbers', test_command: 'node --test' });
+    dev: ({ names, results, messages }) => {
+      const pushCount = names.filter(n => n === 'push_bot_branch').length;
+      if (names.length === 0) {
+        // First commit leaves unresolved conflict markers -> blocked by deterministic safety scan inside push_bot_branch!
+        return call('run_command', { command: `printf '<<<<<<< HEAD\\nexport const add = (a, b) => a - b;\\n=======\\nexport const add = (a, b) => a + b;\\n>>>>>>> branch\\n' > calc.mjs && git add calc.mjs && git commit -m "bad markers"` });
+      }
+      if (pushCount === 0) {
+        return call('push_bot_branch', { summary: 'Attempt with conflict markers', test_command: 'node --test' });
+      }
+      if (names.filter(n => n === 'run_command').length === 1) {
+        preflightRefusal = messages.filter(m => m.role === 'tool').map(m => String(m.content)).find(s => s.includes('push_preflight_failed'));
+        // Reset the bad commit cleanly and commit fixed code.
+        return call('run_command', { command: `git reset --hard HEAD~1 && printf ${JSON.stringify(fixed)} > calc.mjs && git add calc.mjs && git commit -m "fix: add sums both numbers"` });
+      }
+      if (pushCount === 1) {
+        return call('push_bot_branch', { summary: 'Deliver add', test_command: 'node --test' });
+      }
+      if (!names.includes('github_write')) {
+        const pushed = [...results].reverse().find(r => r?.branch && r?.remote_sha);
+        return call('github_write', {
+          method: 'POST', path: '/pulls', key: 'open-pr-qa-off',
+          body: { title: 'fix: add sums both numbers', head: pushed.branch, base: pushed.base_branch, body: `Fixed add at \`${pushed.remote_sha}\`.` },
+        });
+      }
+      return call('submit_report', { summary: 'Deliver add', artifacts: [{ path: 'calc.mjs', description: 'add' }], evidence: [], unknowns: [] });
     }
   });
   await setDeliveryGates(h.store, '101', { pull_request_qa: false }, 'operator');
@@ -241,17 +254,13 @@ test('a project that turns off the QA gate skips independent QA regardless of le
   assert.ok((await auditGet(h.store, "SELECT 1 FROM audit WHERE action='policy.delivery_gates'")));
   const before = (await h.state()).prs.length;
   const id = await h.create({ request: 'Fix add', contract: { ...contract('Fix add'), endpoint: 'reviewable_pull_request' } });
-  let task = await h.run(id);
-  assert.equal(task.status, 'queued', h.logs(id));
-  const first = JSON.parse(copyGet(h.store, "SELECT data FROM task_history WHERE task_id=? AND type='acceptance_evaluated' ORDER BY id DESC LIMIT 1", id).data);
-  assert.equal(first.method, 'deterministic_preflight'); assert.equal(first.verdict.outcome, 'return');
-  assert.equal((await h.state()).prs.length, before, 'deterministic safety preflight still blocks unsafe candidates even with QA gate off');
-  task = await h.run(id);
+  const task = await h.run(id);
+  assert.ok(preflightRefusal, 'deterministic safety preflight still blocks unsafe candidates even with QA gate off');
   assert.equal(task.status, 'pr_opened', h.logs(id));
   assert.equal((await h.state()).prs.length, before + 1);
   assert.equal(h.seen.qa, 0, 'no independent QA ran');
-  const second = JSON.parse(copyGet(h.store, "SELECT data FROM task_history WHERE task_id=? AND type='acceptance_evaluated' ORDER BY id DESC LIMIT 1", id).data);
-  assert.equal(second.method, 'pull_request_qa_gate_off');
+  const evalRow = JSON.parse(copyGet(h.store, "SELECT data FROM task_history WHERE task_id=? AND type='acceptance_evaluated' ORDER BY id DESC LIMIT 1", id).data);
+  assert.equal(evalRow.method, 'pull_request_qa_gate_off');
 });
 
 // The Manager's GitHub resources set to read: it then holds no GitHub write to lend.

@@ -17,11 +17,8 @@ export {
   isBlobRef,
   readDevelopmentCandidate,
   resolvedTaskCandidate,
-  saveDevelopmentCandidate,
-  storedCandidate,
   storedInput,
   storedTaskCandidate,
-  stripPublishedCandidateBodies,
   taskCandidateBlobs,
   taskInput,
 } from './task-payload-blobs.js';
