@@ -1,7 +1,7 @@
 // The public board's tables, which lost their SQLite copies (design/postgresql W11f), as those copies had them, for tests
 // written against them: copyGet/copyAll read them and `seed` writes them through TEMP tables (identity-copies.mjs). Times
 // come back as the copies held them (ISO text, milliseconds), flags as 0/1.
-import { oldShape as mirrorRows } from '../../dist/db/old-sql.js';
+import { oldShape as mirrorRows } from '../../../dist/db/old-sql.js';
 
 const copy = (table, columns, order) => ({
   columns,

@@ -6,8 +6,8 @@
 // order `seed` writes them in; the columns keep their old defaults, which a seeded row without them takes. Rows come in
 // their insertion order where PostgreSQL keeps one (`seq`), else by time, so a test's `ORDER BY rowid` reads them as the
 // copy had them.
-import { oldShape as mirrorRows } from '../../dist/db/old-sql.js';
-import { oldRows } from '../../dist/tasks/repo/shape.js';
+import { oldShape as mirrorRows } from '../../../dist/db/old-sql.js';
+import { oldRows } from '../../../dist/tasks/repo/shape.js';
 
 const names = columns => columns.split(/,(?![^()]*\))/).map(column => column.trim())
   .filter(column => !/^(PRIMARY|UNIQUE)\b/.test(column)).map(column => column.split(/\s+/)[0]);

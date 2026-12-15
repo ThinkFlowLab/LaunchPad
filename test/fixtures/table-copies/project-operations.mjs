@@ -2,7 +2,7 @@
 // a SQLite copy (design/postgresql W9b), as their SQLite tables had them, for tests written against those tables:
 // copyGet/copyAll read them and `seed` writes them through TEMP tables (identity-copies.mjs). Times come back as ISO text,
 // JSON as text. `seq` (SQLite's rowid) is left out: a seeded row takes the next one.
-import { oldShape as mirrorRows } from '../../dist/db/old-sql.js';
+import { oldShape as mirrorRows } from '../../../dist/db/old-sql.js';
 
 const copy = (table, columns, order) => ({
   columns,

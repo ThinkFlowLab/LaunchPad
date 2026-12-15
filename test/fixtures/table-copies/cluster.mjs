@@ -2,7 +2,7 @@
 // copies had them, for tests written against them: copyGet/copyAll read them and `seed` writes them through TEMP tables
 // (identity-copies.mjs). Their PostgreSQL columns keep the SQLite shapes (W9c); times come back as the copies held them
 // (ISO text, milliseconds), flags as 0/1. A seed refreshes the in-memory views that follow them (store.mjs).
-import { oldShape as mirrorRows } from '../../dist/db/old-sql.js';
+import { oldShape as mirrorRows } from '../../../dist/db/old-sql.js';
 
 const copy = (table, columns, order) => ({
   columns,

@@ -2,7 +2,7 @@
 // tables had them, for tests written against those tables: copyGet/copyAll read them and `seed` writes them through TEMP
 // tables (identity-copies.mjs). Times come back as ISO text. The labels, console specs, secrets and rule sources keep real
 // copies (src/storage/repo/project-configuration-sqlite.ts), which `seed` writes as any mirrored table.
-import { oldShape as mirrorRows } from '../../dist/db/old-sql.js';
+import { oldShape as mirrorRows } from '../../../dist/db/old-sql.js';
 
 const copy = (table, columns, order) => ({
   columns,

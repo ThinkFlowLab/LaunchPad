@@ -2,8 +2,8 @@
 // tables had them, for tests written against those tables: copyGet/copyAll read them and `seed` writes them through
 // TEMP tables, as the identity tables (identity-copies.mjs). Times in milliseconds, 0/1 and JSON text come back as
 // the repository's own old-shape reads return them (src/tasks/repo/shape.ts).
-import { oldRows } from '../../dist/tasks/repo/shape.js';
-import { oldShape as mirrorRows } from '../../dist/db/old-sql.js';
+import { oldRows } from '../../../dist/tasks/repo/shape.js';
+import { oldShape as mirrorRows } from '../../../dist/db/old-sql.js';
 
 /** Each copy: its old SQLite columns (without foreign keys) and the PostgreSQL query that fills it in the old shape. */
 export const taskCopies = {

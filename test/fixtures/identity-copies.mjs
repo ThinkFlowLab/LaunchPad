@@ -9,26 +9,26 @@
 // see what committed, never an open transaction's writes.
 // `seed` (store.mjs) writes through the same copies, reading them in the caller's transaction.
 //
-// The task tables without an SQLite copy (task-copies.mjs), and the last copies the store dropped (unread-copies.mjs),
-// are copies of the same kind.
+// The other domains' table definitions and PostgreSQL reads live in table-copies/. Their order here matters
+// when store.mjs seeds rows that reference one another.
 import { DatabaseSync } from 'node:sqlite';
 import { MessageChannel, receiveMessageOnPort, Worker } from 'node:worker_threads';
-import { taskCopies } from './task-copies.mjs';
-import { deliveryCopies } from './delivery-copies.mjs';
-import { roleRuntimeCopies } from './role-runtime-copies.mjs';
-import { managementCopies } from './management-copies.mjs';
-import { eventIntakeCopies } from './event-intake-copies.mjs';
-import { projectConfigurationCopies } from './project-configuration-copies.mjs';
-import { projectOperationsCopies } from './project-operations-copies.mjs';
-import { scheduleCopies } from './schedule-copies.mjs';
-import { auditCopies } from './audit-copies.mjs';
-import { boardCopies } from './board-copies.mjs';
-import { roleConfigurationCopies } from './role-configuration-copies.mjs';
+import { taskCopies } from './table-copies/task.mjs';
+import { deliveryCopies } from './table-copies/delivery.mjs';
+import { roleRuntimeCopies } from './table-copies/role-runtime.mjs';
+import { managementCopies } from './table-copies/management.mjs';
+import { eventIntakeCopies } from './table-copies/event-intake.mjs';
+import { projectConfigurationCopies } from './table-copies/project-configuration.mjs';
+import { projectOperationsCopies } from './table-copies/project-operations.mjs';
+import { scheduleCopies } from './table-copies/schedule.mjs';
+import { auditCopies } from './table-copies/audit.mjs';
+import { boardCopies } from './table-copies/board.mjs';
+import { roleConfigurationCopies } from './table-copies/role-configuration.mjs';
 import { oldShape as mirrorRows } from '../../dist/db/old-sql.js';
-import { clusterCopies } from './cluster-copies.mjs';
-import { automationCopies } from './automation-copies.mjs';
-import { projectReadCopies } from './project-read-copies.mjs';
-import { unreadCopies } from './unread-copies.mjs';
+import { clusterCopies } from './table-copies/cluster.mjs';
+import { automationCopies } from './table-copies/automation.mjs';
+import { projectReadCopies } from './table-copies/project-read.mjs';
+import { unreadCopies } from './table-copies/unread.mjs';
 
 const ms = column => `floor(extract(epoch FROM ${column}) * 1000)::bigint`;
 

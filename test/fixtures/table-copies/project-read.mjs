@@ -2,7 +2,7 @@
 // (design/postgresql W12d), as those copies had them, for tests written against them: copyGet/copyAll read them and
 // `seed` writes them through TEMP tables (identity-copies.mjs). Times come back as ISO text, flags as 0/1, JSON as text.
 // Parents come before their children, the order `seed` writes them in.
-import { oldShape as mirrorRows } from '../../dist/db/old-sql.js';
+import { oldShape as mirrorRows } from '../../../dist/db/old-sql.js';
 
 const names = columns => columns.split(/,(?![^()]*\))/).map(column => column.trim())
   .filter(column => !/^(PRIMARY|UNIQUE)\b/.test(column)).map(column => column.split(/\s+/)[0]);

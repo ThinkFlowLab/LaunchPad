@@ -1,7 +1,7 @@
 // The event intake tables (design/postgresql W5) as their SQLite tables had them, for tests written against those
 // tables: copyGet/copyAll read them and `seed` writes them through TEMP tables (identity-copies.mjs). Times come back as
 // ISO text, flags as 0/1; the inbox's lease and a delivery's arrival order are PostgreSQL's own columns.
-import { oldShape as mirrorRows } from '../../dist/db/old-sql.js';
+import { oldShape as mirrorRows } from '../../../dist/db/old-sql.js';
 
 const copy = (table, columns, order) => ({
   columns,

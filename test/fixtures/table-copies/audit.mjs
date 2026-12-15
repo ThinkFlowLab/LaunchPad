@@ -3,7 +3,7 @@
 // read them and `seed` writes them through TEMP tables (identity-copies.mjs). Times come back as ISO text, rows in the
 // order they were written (the audit's `seq`, SQLite's rowid before). An audit row written outside a transaction is
 // written in the background: read it with auditAll/auditGet, which wait for those writes first.
-import { oldShape as mirrorRows } from '../../dist/db/old-sql.js';
+import { oldShape as mirrorRows } from '../../../dist/db/old-sql.js';
 
 export const auditCopies = {
   audit: {
