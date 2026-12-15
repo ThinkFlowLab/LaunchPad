@@ -20,6 +20,17 @@ const consoleTurn = {
 const managementPrompt = managementSystemPrompt(consoleTurn);
 const serviceSessionSrc = readFileSync(new URL('../../../../src/channels/service-session.ts', import.meta.url), 'utf8');
 
+test('Feishu attachment access and GitHub media posting are independent in a private chat', () => {
+  const privateChat = { ...consoleTurn, media: true, incoming: true, cardTurn: true, replyTarget: true };
+  const withoutWrite = managementSystemPrompt({ ...privateChat, githubWrite: false });
+  const withWrite = managementSystemPrompt({ ...privateChat, githubWrite: true });
+  for (const prompt of [withoutWrite, withWrite]) {
+    assert.match(prompt, /This Feishu message may contain real attachments: call list_message_resources/);
+  }
+  assert.doesNotMatch(withoutWrite, /When using github_write on Markdown routes/);
+  assert.match(withWrite, /When using github_write on Markdown routes.*top-level media array.*never body\.media/);
+});
+
 test('management instructions follow the tools offered for this turn and keep administrator guidance last', () => {
   const timer = managementSystemPrompt({
     ...consoleTurn, timer: true, githubWrite: false, schedules: true, cardTurn: true,
