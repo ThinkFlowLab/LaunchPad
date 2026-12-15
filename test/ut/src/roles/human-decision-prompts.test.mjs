@@ -102,7 +102,7 @@ test('compiled runtime modules for dispatch, team coordination, recovery, reques
     'roles/team.js',
     'roles/manager-recovery.js',
     'tasks/request.js',
-    'management/agent.js',
+    'management/agent-prompt.js',
     'channels/service-session.js',
   ]) {
     const content = readDist(rel);
