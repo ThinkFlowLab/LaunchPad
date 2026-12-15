@@ -98,15 +98,19 @@ const patrolIntervalMs = (() => {
   return value;
 })();
 const patrolCooldownMs = count('BOT_PR_PATROL_COOLDOWN_MS', 24 * 60 * 60 * 1000, 60_000);
-// Platform-level GitHub API queueing & secondary rate-limit pacing (GitHub REST/GraphQL best practices).
-configureGithubPacing({
-  minWriteIntervalMs: count('BOT_GITHUB_WRITE_INTERVAL_MS', DEFAULT_GITHUB_PACING.minWriteIntervalMs, 0),
-  maxWritesPerMinute: count('BOT_GITHUB_WRITES_PER_MINUTE', DEFAULT_GITHUB_PACING.maxWritesPerMinute, 0),
-  maxWritesPerHour: count('BOT_GITHUB_WRITES_PER_HOUR', DEFAULT_GITHUB_PACING.maxWritesPerHour, 0),
-  maxPointsPerMinute: count('BOT_GITHUB_POINTS_PER_MINUTE', DEFAULT_GITHUB_PACING.maxPointsPerMinute, 0),
-  maxReadConcurrency: count('BOT_GITHUB_READ_CONCURRENCY', DEFAULT_GITHUB_PACING.maxReadConcurrency, 0),
-  maxInlineWaitMs: count('BOT_GITHUB_PACER_MAX_WAIT_MS', DEFAULT_GITHUB_PACING.maxInlineWaitMs, 0),
-});
+// Platform-level GitHub API queueing & secondary rate-limit pacing (GitHub REST/GraphQL official secondary rate limits).
+if (process.env.BOT_GITHUB_PACING_DISABLED !== '1' && process.env.BOT_GITHUB_PACING_DISABLED !== 'true') {
+  configureGithubPacing({
+    minWriteIntervalMs: count('BOT_GITHUB_WRITE_INTERVAL_MS', DEFAULT_GITHUB_PACING.minWriteIntervalMs, 0),
+    maxWritesPerMinute: count('BOT_GITHUB_WRITES_PER_MINUTE', DEFAULT_GITHUB_PACING.maxWritesPerMinute, 0),
+    maxWritesPerHour: count('BOT_GITHUB_WRITES_PER_HOUR', DEFAULT_GITHUB_PACING.maxWritesPerHour, 0),
+    maxPointsPerMinute: count('BOT_GITHUB_POINTS_PER_MINUTE', DEFAULT_GITHUB_PACING.maxPointsPerMinute, 0),
+    maxReadConcurrency: count('BOT_GITHUB_READ_CONCURRENCY', DEFAULT_GITHUB_PACING.maxReadConcurrency, 0),
+    maxInlineWaitMs: count('BOT_GITHUB_PACER_MAX_WAIT_MS', DEFAULT_GITHUB_PACING.maxInlineWaitMs, 0),
+    maxGlobalReadConcurrency: count('BOT_GITHUB_GLOBAL_READ_CONCURRENCY', DEFAULT_GITHUB_PACING.maxGlobalReadConcurrency ?? 0, 0),
+    maxGlobalPointsPerMinute: count('BOT_GITHUB_GLOBAL_POINTS_PER_MINUTE', DEFAULT_GITHUB_PACING.maxGlobalPointsPerMinute ?? 0, 0),
+  });
+}
 // Per-object review cadence & anti-loop guardrails (push debounce, post-review cooldown, hourly burst protection).
 const reviewPushDebounceMs = count('BOT_REVIEW_PUSH_DEBOUNCE_MS', DEFAULT_REVIEW_PACING.pushDebounceMs, 0);
 configureReviewPacing({

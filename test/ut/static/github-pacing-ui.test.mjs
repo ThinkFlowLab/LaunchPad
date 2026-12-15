@@ -62,10 +62,10 @@ test('pacingStatusBody renders KPIs, 60-minute SVG chart, per-bucket water-level
       accounts: [],
       pacing: {
         limits: {
-          min_write_interval_ms: 1500,
-          max_writes_per_minute: 30,
-          max_writes_per_hour: 250,
-          max_points_per_minute: 450,
+          min_write_interval_ms: 1200,
+          max_writes_per_minute: 64,
+          max_writes_per_hour: 400,
+          max_points_per_minute: 720,
           max_read_concurrency: 4,
           max_inline_wait_ms: 20000,
         },
@@ -74,11 +74,11 @@ test('pacingStatusBody renders KPIs, 60-minute SVG chart, per-bucket water-level
           queued_writes: 2,
           active_reads: 3,
           queued_reads: 1,
-          writes_last_minute: 22,
-          writes_last_hour: 190,
+          writes_last_minute: 48,
+          writes_last_hour: 368,
           reads_last_minute: 20,
           reads_last_hour: 410,
-          points_last_minute: 130,
+          points_last_minute: 260,
           deferred_last_hour: 1,
           blocked_last_hour: 2,
           blocked_buckets: 1,
@@ -100,20 +100,20 @@ test('pacingStatusBody renders KPIs, 60-minute SVG chart, per-bucket water-level
               active_write: true,
               queued_reads: 1,
               active_reads: 3,
-              writes_last_minute: 22,
-              writes_last_hour: 230,
+              writes_last_minute: 48,
+              writes_last_hour: 368,
               reads_last_minute: 20,
               reads_last_hour: 410,
-              points_last_minute: 130,
+              points_last_minute: 260,
               deferred_last_hour: 1,
               blocked_last_hour: 2,
               next_write_at: null,
               next_write_reason: null,
               limits: {
-                min_write_interval_ms: 1500,
-                max_writes_per_minute: 30,
-                max_writes_per_hour: 250,
-                max_points_per_minute: 450,
+                min_write_interval_ms: 1200,
+                max_writes_per_minute: 64,
+                max_writes_per_hour: 400,
+                max_points_per_minute: 720,
                 max_read_concurrency: 4,
                 max_inline_wait_ms: 20000,
               },
@@ -131,19 +131,19 @@ test('pacingStatusBody renders KPIs, 60-minute SVG chart, per-bucket water-level
   })()`);
   const allText = node => [node.textContent || '', ...(node.children || []).map(allText)].join(' ');
   const txt = allText(host);
-  assert.match(txt, /写间隔 ≥ 1\.5s/);
-  assert.match(txt, /写入 ≤ 30\/分/);
-  assert.match(txt, /写入 ≤ 250\/时/);
-  assert.match(txt, /积分 ≤ 450\/分/);
+  assert.match(txt, /写间隔 ≥ 1\.2s/);
+  assert.match(txt, /写入 ≤ 64\/分/);
+  assert.match(txt, /写入 ≤ 400\/时/);
+  assert.match(txt, /积分 ≤ 720\/分/);
   assert.match(txt, /2 排队/);
   assert.match(txt, /执行中 1 · 按桶串行/);
   assert.match(txt, /3 \/ 4/);
   assert.match(txt, /排队 1 · 每桶有界/);
-  assert.match(txt, /130 积分/);
+  assert.match(txt, /260 积分/);
   assert.match(txt, /受限桶 1 · 等待任务 3/);
   assert.match(txt, /openJiuwen-ai 上的 App 安装（55）/);
-  assert.match(txt, /22 \/ 30 \(73%\)/);
-  assert.match(txt, /230 \/ 250 \(92%\)/);
+  assert.match(txt, /48 \/ 64 \(75%\)/);
+  assert.match(txt, /368 \/ 400 \(92%\)/);
 
   const svgs = host.querySelectorAll('svg');
   // 1 timeline chart SVG + 4 water-level meter SVGs for the single bucket.

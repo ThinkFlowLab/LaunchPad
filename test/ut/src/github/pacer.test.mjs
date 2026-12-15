@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { parse as parseYaml } from 'yaml';
 import { openStore, seed } from '../../../fixtures/store.mjs';
 import {
   classifyGithubRequest,
@@ -62,10 +64,10 @@ test('GithubPacer serializes concurrent writes per bucket with minWriteIntervalM
   const clock = fakeClock();
   const bucket = installationBucket('acc-1', '55', 'org-a');
   const config = {
-    minWriteIntervalMs: 1500,
-    maxWritesPerMinute: 30,
-    maxWritesPerHour: 250,
-    maxPointsPerMinute: 450,
+    minWriteIntervalMs: 1200,
+    maxWritesPerMinute: 64,
+    maxWritesPerHour: 400,
+    maxPointsPerMinute: 720,
     maxReadConcurrency: 4,
     maxInlineWaitMs: 20_000,
     now: clock.now,
@@ -87,9 +89,9 @@ test('GithubPacer serializes concurrent writes per bucket with minWriteIntervalM
 
   assert.equal(maxActive, 1, 'writes must run strictly serially');
   assert.deepEqual(starts.map(s => s.idx), [1, 2, 3], 'writes must preserve FIFO order');
-  assert.equal(starts[1].at - (starts[0].at + 100), 1500);
-  assert.equal(starts[2].at - (starts[1].at + 100), 1500);
-  assert.deepEqual(clock.sleeps, [1500, 1500]);
+  assert.equal(starts[1].at - (starts[0].at + 100), 1200);
+  assert.equal(starts[2].at - (starts[1].at + 100), 1200);
+  assert.deepEqual(clock.sleeps, [1200, 1200]);
 
   const snap = pacer.snapshot(bucket.key, clock.now(), config);
   assert.equal(snap.writes_last_minute, 3);
@@ -151,7 +153,7 @@ test('GithubPacer enforces per-minute/per-hour write caps and defers long waits 
     minWriteIntervalMs: 0,
     maxWritesPerMinute: 2,
     maxWritesPerHour: 3,
-    maxPointsPerMinute: 450,
+    maxPointsPerMinute: 720,
     maxReadConcurrency: 4,
     maxInlineWaitMs: 10_000,
     now: clock.now,
@@ -187,10 +189,10 @@ test('GithubPacer aborts queued followers without invoking fn when an active blo
   const bucket = installationBucket('acc-1', '88', 'org-c');
   const spec = classifyGithubRequest('POST', '/repos/org-c/repo/issues/1/comments');
   const config = {
-    minWriteIntervalMs: 1000,
-    maxWritesPerMinute: 30,
-    maxWritesPerHour: 250,
-    maxPointsPerMinute: 450,
+    minWriteIntervalMs: 1200,
+    maxWritesPerMinute: 64,
+    maxWritesPerHour: 400,
+    maxPointsPerMinute: 720,
     maxReadConcurrency: 4,
     maxInlineWaitMs: 20_000,
     now: clock.now,
@@ -374,23 +376,87 @@ test('GithubPacer enforces platform-wide global read concurrency and global poin
   );
 });
 
-test('initialGithubPacingConfig respects BOT_GITHUB_PACING_DISABLED and BOT_GITHUB_WRITE_INTERVAL_MS while keeping production defaults intact', t => {
+test('initialGithubPacingConfig sizes defaults to 80% of GitHub official secondary limits, parses all pacing env vars, and matches compose.yaml', t => {
   t.after(() => resetGithubPacingConfig());
-  // Production default keeps 1.5s write spacing and full caps when test disable flag is absent.
+  // Production defaults sit at 80% of GitHub official REST/GraphQL secondary rate limits (20% safety headroom).
   assert.deepEqual(initialGithubPacingConfig({}), DEFAULT_GITHUB_PACING);
-  assert.equal(DEFAULT_GITHUB_PACING.minWriteIntervalMs, 1500);
-  // Explicit BOT_GITHUB_WRITE_INTERVAL_MS=0 overrides write interval without clearing other caps.
-  assert.equal(initialGithubPacingConfig({ BOT_GITHUB_WRITE_INTERVAL_MS: '0' }).minWriteIntervalMs, 0);
-  assert.equal(initialGithubPacingConfig({ BOT_GITHUB_WRITE_INTERVAL_MS: '0' }).maxWritesPerMinute, DEFAULT_GITHUB_PACING.maxWritesPerMinute);
-  // Invalid values fall back safely so src/main.ts performs strict startup validation.
-  assert.equal(initialGithubPacingConfig({ BOT_GITHUB_WRITE_INTERVAL_MS: '-5' }).minWriteIntervalMs, DEFAULT_GITHUB_PACING.minWriteIntervalMs);
-  // BOT_GITHUB_PACING_DISABLED=1 / true zeroes all pacing caps and delays for loopback tests.
-  assert.deepEqual(initialGithubPacingConfig({ BOT_GITHUB_PACING_DISABLED: '1' }), DISABLED_GITHUB_PACING);
+  assert.deepEqual(DEFAULT_GITHUB_PACING, {
+    minWriteIntervalMs: 1200,
+    maxWritesPerMinute: 64,
+    maxWritesPerHour: 400,
+    maxPointsPerMinute: 720,
+    maxReadConcurrency: 4,
+    maxInlineWaitMs: 20_000,
+    maxGlobalReadConcurrency: 12,
+    maxGlobalPointsPerMinute: 2160,
+  });
+
+  // Explicit per-cap overrides (including 0 to disable) only override the targeted field.
+  assert.deepEqual(
+    initialGithubPacingConfig({
+      BOT_GITHUB_WRITE_INTERVAL_MS: '0',
+      BOT_GITHUB_WRITES_PER_MINUTE: '120',
+      BOT_GITHUB_WRITES_PER_HOUR: '0',
+      BOT_GITHUB_POINTS_PER_MINUTE: '1500',
+      BOT_GITHUB_READ_CONCURRENCY: '8',
+      BOT_GITHUB_PACER_MAX_WAIT_MS: '5000',
+      BOT_GITHUB_GLOBAL_READ_CONCURRENCY: '24',
+      BOT_GITHUB_GLOBAL_POINTS_PER_MINUTE: '3600',
+    }),
+    {
+      minWriteIntervalMs: 0,
+      maxWritesPerMinute: 120,
+      maxWritesPerHour: 0,
+      maxPointsPerMinute: 1500,
+      maxReadConcurrency: 8,
+      maxInlineWaitMs: 5000,
+      maxGlobalReadConcurrency: 24,
+      maxGlobalPointsPerMinute: 3600,
+    },
+  );
+  assert.equal(initialGithubPacingConfig({ BOT_GITHUB_WRITES_PER_HOUR: '0' }).maxWritesPerHour, 0);
+  assert.equal(initialGithubPacingConfig({ BOT_GITHUB_WRITES_PER_HOUR: '0' }).maxWritesPerMinute, DEFAULT_GITHUB_PACING.maxWritesPerMinute);
+  assert.equal(initialGithubPacingConfig({ BOT_GITHUB_WRITES_PER_MINUTE: '0' }).maxWritesPerMinute, 0);
+  assert.equal(initialGithubPacingConfig({ BOT_GITHUB_WRITES_PER_MINUTE: '0' }).maxWritesPerHour, DEFAULT_GITHUB_PACING.maxWritesPerHour);
+
+  // Invalid, negative, fractional, whitespace-only, or non-numeric values fall back safely so src/main.ts validates strictly at startup.
+  for (const bad of ['-5', '3.5', 'abc', '   ', '', '1e3', '99999999999999999999']) {
+    const cfg = initialGithubPacingConfig({
+      BOT_GITHUB_WRITE_INTERVAL_MS: bad,
+      BOT_GITHUB_WRITES_PER_MINUTE: bad,
+      BOT_GITHUB_WRITES_PER_HOUR: bad,
+      BOT_GITHUB_POINTS_PER_MINUTE: bad,
+      BOT_GITHUB_READ_CONCURRENCY: bad,
+      BOT_GITHUB_PACER_MAX_WAIT_MS: bad,
+      BOT_GITHUB_GLOBAL_READ_CONCURRENCY: bad,
+      BOT_GITHUB_GLOBAL_POINTS_PER_MINUTE: bad,
+    });
+    assert.deepEqual(cfg, DEFAULT_GITHUB_PACING, `invalid value ${JSON.stringify(bad)} must fall back to defaults`);
+  }
+
+  // BOT_GITHUB_PACING_DISABLED=1 / true zeroes all pacing caps and delays for loopback tests even when other vars are set.
+  assert.deepEqual(
+    initialGithubPacingConfig({ BOT_GITHUB_PACING_DISABLED: '1', BOT_GITHUB_WRITES_PER_HOUR: '500' }),
+    DISABLED_GITHUB_PACING,
+  );
   assert.deepEqual(initialGithubPacingConfig({ BOT_GITHUB_PACING_DISABLED: 'true' }), DISABLED_GITHUB_PACING);
+
   // Explicit configureGithubPacing still overrides even when BOT_GITHUB_PACING_DISABLED=1 is set in the environment.
   configureGithubPacing({ minWriteIntervalMs: 40, maxWritesPerMinute: 2 });
   assert.equal(githubPacingConfig().minWriteIntervalMs, 40);
   assert.equal(githubPacingConfig().maxWritesPerMinute, 2);
   resetGithubPacingConfig();
   assert.deepEqual(githubPacingConfig(), initialGithubPacingConfig(process.env));
+
+  // docker/compose.yaml fallback defaults must stay synchronized with DEFAULT_GITHUB_PACING.
+  const compose = parseYaml(readFileSync('docker/compose.yaml', 'utf8'));
+  const botEnv = compose?.services?.bot?.environment ?? {};
+  assert.equal(botEnv.BOT_GITHUB_WRITE_INTERVAL_MS, `\${BOT_GITHUB_WRITE_INTERVAL_MS:-${DEFAULT_GITHUB_PACING.minWriteIntervalMs}}`);
+  assert.equal(botEnv.BOT_GITHUB_WRITES_PER_MINUTE, `\${BOT_GITHUB_WRITES_PER_MINUTE:-${DEFAULT_GITHUB_PACING.maxWritesPerMinute}}`);
+  assert.equal(botEnv.BOT_GITHUB_WRITES_PER_HOUR, `\${BOT_GITHUB_WRITES_PER_HOUR:-${DEFAULT_GITHUB_PACING.maxWritesPerHour}}`);
+  assert.equal(botEnv.BOT_GITHUB_POINTS_PER_MINUTE, `\${BOT_GITHUB_POINTS_PER_MINUTE:-${DEFAULT_GITHUB_PACING.maxPointsPerMinute}}`);
+  assert.equal(botEnv.BOT_GITHUB_READ_CONCURRENCY, `\${BOT_GITHUB_READ_CONCURRENCY:-${DEFAULT_GITHUB_PACING.maxReadConcurrency}}`);
+  assert.equal(botEnv.BOT_GITHUB_PACER_MAX_WAIT_MS, `\${BOT_GITHUB_PACER_MAX_WAIT_MS:-${DEFAULT_GITHUB_PACING.maxInlineWaitMs}}`);
+  assert.equal(botEnv.BOT_GITHUB_GLOBAL_READ_CONCURRENCY, `\${BOT_GITHUB_GLOBAL_READ_CONCURRENCY:-${DEFAULT_GITHUB_PACING.maxGlobalReadConcurrency}}`);
+  assert.equal(botEnv.BOT_GITHUB_GLOBAL_POINTS_PER_MINUTE, `\${BOT_GITHUB_GLOBAL_POINTS_PER_MINUTE:-${DEFAULT_GITHUB_PACING.maxGlobalPointsPerMinute}}`);
 });

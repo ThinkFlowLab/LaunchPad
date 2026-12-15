@@ -190,8 +190,8 @@ test('GitHub client paces writes, exposes pacing telemetry in rateLimitView, def
   configureGithubPacing({
     minWriteIntervalMs: 40,
     maxWritesPerMinute: 2,
-    maxWritesPerHour: 250,
-    maxPointsPerMinute: 450,
+    maxWritesPerHour: 400,
+    maxPointsPerMinute: 720,
     maxReadConcurrency: 2,
     maxInlineWaitMs: 500,
   });

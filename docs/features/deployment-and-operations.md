@@ -82,8 +82,9 @@ BOT_BUILD_CONTEXT=. docker compose --project-directory . -f docker/compose.yaml 
 | `BOT_HOST_STORAGE_DIR` | 空 | 可选宿主机整机磁盘采样目录（配合 `scripts/host-storage.py` 定时写入） |
 | `BOT_STORAGE_SCAN_TIME` / `BOT_STORAGE_SCAN_TIMEZONE` | `04:00` / `Asia/Shanghai` | 后台磁盘扫描（控制面与 manager 目录 `du`、项目工作卷 `du`、Docker `/system/df`）每日一次的默认触发时间（24 小时制 `HH:MM`）与 IANA 时区；亦可在控制台「系统设置 → 存储与清理」动态修改并持久化（控制台配置优先于环境变量） |
 | `BOT_GITHUB_API_URL` | `https://api.github.com` | GitHub API 地址 |
-| `BOT_GITHUB_WRITE_INTERVAL_MS` / `BOT_GITHUB_WRITES_PER_MINUTE` / `BOT_GITHUB_WRITES_PER_HOUR` | `1500` / `30` / `250` | 平台级 GitHub 写请求串行最小间隔（毫秒）及每分钟/每小时写入软上限（遵循 GitHub Secondary Rate Limit 建议；设为 `0` 关闭对应限制） |
-| `BOT_GITHUB_POINTS_PER_MINUTE` / `BOT_GITHUB_READ_CONCURRENCY` / `BOT_GITHUB_PACER_MAX_WAIT_MS` | `450` / `4` / `20000` | 平台级 GitHub 每分钟积分软上限（写 5 分 / 读 1 分）、单桶读请求最大并发与排队内等待上限（超时转任务 `retry_wait` 释放槽位） |
+| `BOT_GITHUB_WRITE_INTERVAL_MS` / `BOT_GITHUB_WRITES_PER_MINUTE` / `BOT_GITHUB_WRITES_PER_HOUR` | `1200` / `64` / `400` | 平台级 GitHub 写请求串行最小间隔（毫秒）及每分钟/每小时写入上限（按 GitHub 官方 Secondary Rate Limit 的 80% 设限并保留 20% 余量：写间隔 ≥ 1.2 秒、64 次/分、400 次/时；所有非 `GET/HEAD` REST 写请求与 GraphQL `mutation` 均保守计入；设为 `0` 关闭对应限制） |
+| `BOT_GITHUB_POINTS_PER_MINUTE` / `BOT_GITHUB_READ_CONCURRENCY` / `BOT_GITHUB_PACER_MAX_WAIT_MS` | `720` / `4` / `20000` | 平台级 GitHub 单桶每分钟积分上限（按 GitHub 官方 REST 900 分/分的 80% 设限并保守覆盖 GraphQL 2000×80%=1600 分/分；写 5 分 / 读 1 分）、单桶读请求最大并发与排队内等待上限（超时转任务 `retry_wait` 释放槽位；设为 `0` 关闭对应限制） |
+| `BOT_GITHUB_GLOBAL_READ_CONCURRENCY` / `BOT_GITHUB_GLOBAL_POINTS_PER_MINUTE` | `12` / `2160` | 平台跨凭据桶全局读请求最大并发与全局每分钟积分上限（单桶上限的 3 倍，避免多安装并发被过早截断；设为 `0` 关闭对应限制） |
 | `BOT_REVIEW_PUSH_DEBOUNCE_MS` / `BOT_REVIEW_PUSH_DEBOUNCE_MAX_MS` | `60000` / `180000` | PR 新提交（`synchronize`）检视防抖延迟与连续推送滑动封顶（毫秒，`0` 关闭；显式 `@bot` 立即触发） |
 | `BOT_REVIEW_COOLDOWN_MS` / `BOT_REVIEW_MAX_ROUNDS_PER_HOUR` / `BOT_REVIEW_BURST_COOLDOWN_MS` | `300000` / `4` / `900000` | 单 Issue/PR 检视轮次最小冷却（5 分钟）与单小时满额（4 轮）后高频保护冷却（15 分钟；显式 `@bot` 绕过） |
 | `BOT_GITHUB_OAUTH_CLIENT_ID` / `_SECRET_FILE` | 空 | 未在向导保存 GitHub 登录配置时的部署级 OAuth 默认值 |

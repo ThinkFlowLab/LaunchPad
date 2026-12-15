@@ -2,15 +2,20 @@ import type { Store } from '../storage/database.js';
 import type { Bucket } from './rate-limits.js';
 
 /**
- * Platform-level GitHub API request queue and proactive rate limiter, aligned with GitHub's official REST & GraphQL
- * secondary rate-limit guidance:
+ * Platform-level GitHub API request queue and proactive rate limiter, sized to 80% of GitHub's official REST & GraphQL
+ * secondary rate-limit guidance (leaving a 20% safety margin):
  * - Mutating requests (REST POST/PATCH/PUT/DELETE content writes and GraphQL mutations) are strictly serialized per
- *   credential bucket (installation / user / app) with at least `minWriteIntervalMs` spacing (>= 1s recommended).
- * - Content-creating writes obey proactive sliding-window budgets (`maxWritesPerMinute` vs GitHub's 80/min,
- *   `maxWritesPerHour` vs GitHub's 500/hr) and REST/GraphQL points budget (`maxPointsPerMinute` vs GitHub's 900 pts/min;
- *   5 pts per mutating call, 1 pt per read).
+ *   credential bucket (installation / user / app) with at least `minWriteIntervalMs` spacing (default 1200ms, adding
+ *   a 20% buffer on top of GitHub's >= 1s recommendation).
+ * - Content-creating writes obey proactive sliding-window budgets set to 80% of GitHub's official caps
+ *   (`maxWritesPerMinute` = 64/min vs 80/min, `maxWritesPerHour` = 400/hr vs 500/hr) and per-bucket points budget
+ *   (`maxPointsPerMinute` = 720 pts/min vs GitHub's 900 pts/min REST secondary limit, conservatively covering GraphQL's
+ *   2,000 pts/min × 80% = 1,600 pts/min; 5 pts per mutating call, 1 pt per read). All non-GET/HEAD REST writes and
+ *   GraphQL mutations (except token minting/revocation) are conservatively counted toward write caps because GitHub
+ *   does not publish an official exemption list.
  * - Non-mutating reads (REST GET/HEAD, GraphQL queries, token minting) run through a bounded per-bucket FIFO queue
- *   (`maxReadConcurrency`, well below GitHub's 100 concurrent request cap).
+ *   (`maxReadConcurrency` = 4, well below GitHub's 100 concurrent request cap) plus a platform-wide pool
+ *   (`maxGlobalReadConcurrency` = 12, `maxGlobalPointsPerMinute` = 2160, 3x the per-bucket limits).
  * - Active rate-limit windows (`blockedUntil`) are checked both before queueing and immediately before dispatch so queued
  *   callers never leak requests into an active 403/429 secondary limit.
  * - Waits within `maxInlineWaitMs` are paced transparently in the queue; longer waits throw `GithubPacerDeferredError`
@@ -33,14 +38,20 @@ export interface GithubPacingConfig {
 }
 
 export const DEFAULT_GITHUB_PACING: Readonly<Omit<GithubPacingConfig, 'now' | 'sleep'>> = Object.freeze({
-  minWriteIntervalMs: 1500,
-  maxWritesPerMinute: 30,
-  maxWritesPerHour: 250,
-  maxPointsPerMinute: 450,
+  // 20% safety buffer above GitHub's >= 1000ms recommendation between mutative requests.
+  minWriteIntervalMs: 1200,
+  // 80% of GitHub's official 80/min and 500/hr content-generating secondary rate limits.
+  maxWritesPerMinute: 64,
+  maxWritesPerHour: 400,
+  // 80% of GitHub's official REST secondary limit (900 pts/min -> 720) and conservatively bounds GraphQL
+  // (2,000 pts/min * 80% = 1,600) under a single per-bucket points window.
+  maxPointsPerMinute: 720,
   maxReadConcurrency: 4,
   maxInlineWaitMs: 20_000,
   maxGlobalReadConcurrency: 12,
-  maxGlobalPointsPerMinute: 1200,
+  // 3x the per-bucket points cap (matching the 12:4 global-to-bucket read concurrency ratio) so multi-installation
+  // deployments are not prematurely throttled when 2-3 buckets burst concurrently.
+  maxGlobalPointsPerMinute: 2160,
 });
 
 export const DISABLED_GITHUB_PACING: Readonly<Omit<GithubPacingConfig, 'now' | 'sleep'>> = Object.freeze({
@@ -160,17 +171,37 @@ const defaultSleep = (ms: number) => new Promise<void>(resolve => {
   timer.unref?.();
 });
 
+type NumericPacingField = keyof Omit<GithubPacingConfig, 'now' | 'sleep'>;
+
+const PACING_ENV_OVERRIDES: ReadonlyArray<readonly [NumericPacingField, string]> = [
+  ['minWriteIntervalMs', 'BOT_GITHUB_WRITE_INTERVAL_MS'],
+  ['maxWritesPerMinute', 'BOT_GITHUB_WRITES_PER_MINUTE'],
+  ['maxWritesPerHour', 'BOT_GITHUB_WRITES_PER_HOUR'],
+  ['maxPointsPerMinute', 'BOT_GITHUB_POINTS_PER_MINUTE'],
+  ['maxReadConcurrency', 'BOT_GITHUB_READ_CONCURRENCY'],
+  ['maxInlineWaitMs', 'BOT_GITHUB_PACER_MAX_WAIT_MS'],
+  ['maxGlobalReadConcurrency', 'BOT_GITHUB_GLOBAL_READ_CONCURRENCY'],
+  ['maxGlobalPointsPerMinute', 'BOT_GITHUB_GLOBAL_POINTS_PER_MINUTE'],
+];
+
+function parseNonNegativeInt(raw: string | undefined): number | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return undefined;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : undefined;
+}
+
 export function initialGithubPacingConfig(env: NodeJS.ProcessEnv = process.env): GithubPacingConfig {
   const disabled = env.BOT_GITHUB_PACING_DISABLED;
   if (disabled === '1' || disabled === 'true') {
     return { ...DISABLED_GITHUB_PACING };
   }
   const cfg: GithubPacingConfig = { ...DEFAULT_GITHUB_PACING };
-  const rawInterval = env.BOT_GITHUB_WRITE_INTERVAL_MS;
-  if (rawInterval !== undefined && rawInterval !== '') {
-    const parsed = Number(rawInterval);
-    if (Number.isSafeInteger(parsed) && parsed >= 0) {
-      cfg.minWriteIntervalMs = parsed;
+  for (const [field, envKey] of PACING_ENV_OVERRIDES) {
+    const parsed = parseNonNegativeInt(env[envKey]);
+    if (parsed !== undefined) {
+      cfg[field] = parsed;
     }
   }
   return cfg;
