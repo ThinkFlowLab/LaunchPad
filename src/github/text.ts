@@ -280,7 +280,8 @@ export function summaryComment(o: {
     }
     if (decision?.context) pushConfirmed({ title: w.background, body: decision.context });
     for (const option of decision?.options || []) {
-      const label = `${option.id ? option.id + '. ' : ''}${option.title || ''}${option.recommended ? ` (${w.recommended})` : ''}`.trim();
+      const recommended = option.recommended ? (o.language === 'zh' ? `（${w.recommended}）` : ` (${w.recommended})`) : '';
+      const label = `${option.id ? option.id + '. ' : ''}${option.title || ''}${recommended}`.trim();
       const body = [
         option.summary || '',
         option.pros ? `${w.pros}${w.colon}${option.pros}` : '',

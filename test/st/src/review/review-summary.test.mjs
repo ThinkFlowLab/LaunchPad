@@ -459,6 +459,12 @@ test('Issue summary replies show conclusion, brief, auto-development and human g
   assert.ok(decision.includes('Pick option A or B.'));
   assert.match(decision, /Confirmed basis \(3\)/);
   assert.match(decision, /A\. Keep fallback \(Recommended\)/);
+  const zhDecision = summaryComment({ ...base, conclusion: 'human_decision_required', overview: '旧解析器是否保留需要决定。', recommendation: '建议保留回退路径。',
+    human: [{ text: '决定是否保留旧解析器' }], humanDecision: { kind: 'decision', question: '旧解析器是否保留为回退路径？',
+      options: [{ id: 'A', title: '保留回退路径', pros: '兼容现有调用方', cons: '测试矩阵翻倍', recommended: true }, { id: 'B', title: '移除回退路径' }] } });
+  assert.ok(zhDecision.includes('A. 保留回退路径（推荐）'), zhDecision);
+  assert.ok(zhDecision.includes('B. 移除回退路径') && !zhDecision.includes('B. 移除回退路径（推荐）'), zhDecision);
+  assert.ok(!zhDecision.includes('A. 保留回退路径 (推荐)'), 'Chinese recommended badge has no ASCII space or parentheses');
 });
 
 test('review delivery schema and validation preserve titles, severities and skipped files without changing development decisions (#81)', () => {
