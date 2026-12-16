@@ -64,7 +64,8 @@ npm run test:e2e
 - 回环测试默认注入 `BOT_GITHUB_PACING_DISABLED=1` 关闭 GitHub 写限速的 1.2s 真实睡眠；需要验证真实 `runner.mjs --stdin` 单次子进程冷启动路径时可传 `BOT_LOCAL_RUNNER_ONESHOT=1`。
 - 单个测试集默认最多运行 1800 秒，到点先 `SIGTERM`、10 秒后 `SIGKILL`（连同它拉起及逃逸的进程；Windows 上无进程组，用 `taskkill /T /F` 结束整棵进程树），该集记为失败，其余集照常运行；机器很忙或调试挂住的集时用 `BOT_TEST_SET_TIMEOUT=<秒>` 调整。本机默认仍是 1800 秒；CI 的 `npm test` 把它设为 900 秒，让开跑后 590 秒内启动的集挂住时，能在外层 1500 秒的 `timeout --signal=KILL` 之前被点名。
 - 仅运行单个 E2E spec：`npm run test:e2e -- test/e2e/console/console-shell.spec.mjs`（E2E 临时文件自动隔离在 `.tmp/e2e-tmp/` 并在结束后清理）
-- 复现 PR 或合并队列的一片可用 `BOT_E2E_SHARD=1/2 npm run test:e2e` 或 `BOT_E2E_SHARD=2/2 npm run test:e2e`。不同片在独立工作树运行，避免覆盖构建和浏览器产物。不设置该变量时仍跑全量。
+- 复现 PR 或合并队列的一片单测可用 `BOT_TEST_SHARD=1/4 BOT_TEST_JOBS=4 npm test`，分子可取 1 至 4。Nightly 使用 `1/2` 和 `2/2`。省略 `BOT_TEST_SHARD` 时跑全量。
+- 复现 PR 或合并队列的一片 E2E 可用 `BOT_E2E_SHARD=1/2 npm run test:e2e` 或 `BOT_E2E_SHARD=2/2 npm run test:e2e`。不同片在独立工作树运行，避免覆盖构建和浏览器产物。不设置该变量时仍跑全量。
 - PostgreSQL：`npm test` 和浏览器 E2E（`test/e2e/global-setup.mjs`）开跑前都用 Docker 起一个临时 PostgreSQL 容器（`launchpad-test-pg-*`，数据放 tmpfs，结束即删），按 `db/migrations/` 为控制面和 manager 各建一个模板库，整轮共用；需要数据库的测试用 `test/fixtures/postgres.mjs` 的 `testDatabase(t)` 从模板克隆一个独立库。已有 PostgreSQL 服务（如 CI 的服务容器）时设置 `BOT_TEST_DATABASE_URL` 指向它（超级用户连接 `postgres` 库），测试只在上面建删自己的模板库；既没有 Docker 也没有这个变量时，只有需要数据库的测试失败并说明原因。构造 `Store` 的测试一律用 `test/fixtures/store.mjs` 的 `await openStore(path, key)`，不直接 `new Store(...)`：每个 `Store` 克隆一个独立库，同一文件路径再次打开回到同一个库（模拟重启），子进程要打开同一个 `Store` 时用 `storeDatabaseUrl(path)` 取库地址。运行时没有 SQLite 副本。旧测试造数可用 `await seed(store, sql, ...参数)`，由测试适配层转换后写入 PostgreSQL。新测试优先直接使用 `store.pg.sql` 的异步查询，尤其是与 HTTP 服务共用主线程的浏览器轮询。需要原子性的多条写入使用异步事务，等待事务完成后再断言。清理夹具先 `await store.closeAsync()`，再移除目录。E2E 用例不传 `t`，库在同一 worker 的下一个用例要库时删除（Playwright 的一个 worker 同时只跑一个用例）。单独运行某个测试文件（`node --test <文件>`）时，第一个需要数据库的测试会为本进程起一个 PostgreSQL 容器，进程退出时删除。测试用 `t.mock.timers` 模拟 `setInterval` 时，要在 `Store` 关闭前 `t.mock.timers.reset()`：PostgreSQL 的 LISTEN 连接用真实的 `setInterval` 保活，被模拟的 `clearInterval` 清不掉它，测试进程会一直不退出。
 - `npm run check` 包含 `scripts/check-floating-promises.mjs`：`src/` 和 `manager/*.mjs` 里丢弃 Promise 的语句（没有 `await`、`return`，也不是 `void … .catch(…)`）直接报错。postgres.js 的查询在被 `await` 之前根本不会发出，这类遗漏不能留给检视。
 
@@ -88,7 +89,7 @@ npm run test:e2e
    - 优先按业务主题归并回归用例并复用夹具，避免“一 Issue 一文件”式的单用例微 E2E 碎片化；与 `test/ut/static/` 重复的纯文案/错误码矩阵留在 UT。
    - 不在长期提交的 E2E 用例中保留无断言的 `page.screenshot(...)` 验收截图或 `evidence.json` 写盘（PR 贴图应在独立验证时采集并按规范附在 PR 描述或评论中）。
    - 轮询与定时等待优先使用 Playwright `page.clock` 推进虚拟时钟、接口响应等待（`waitForResponse`）、`expect.poll` 或 `test/e2e/helpers/settle.mjs` 的 `nextFrames(page)`，禁止在 `test/e2e/` 新增 `page.waitForTimeout(...)`；批量造数优先使用 PostgreSQL 多行写入或异步事务而非大循环串行 HTTP 请求；多后端组合测试使用覆盖矩阵而非无收益的完整笛卡尔积。
-   - 新增或大幅改动重型 UT/ST 测试集导致 CI 双分片失衡时，用 `node test/framework/unit-shards.mjs weights` 从近期完整 CI `unit-balance.json` 刷新 `test/framework/test-set-weights.json`。
+   - 新增或大幅改动重型 UT/ST 测试集导致 CI 分片失衡时，用 `node test/framework/unit-shards.mjs weights` 从近期完整 CI `unit-balance.json` 刷新 `test/framework/test-set-weights.json`。
    - 临时日志、失败 trace 等产物一律写入被 git 忽略的 `.tmp/`，禁止提交进仓库。
 
 ### 其他常用开发约束
@@ -116,7 +117,7 @@ npm run test:e2e
 ## CI 与合入流程
 
 - `main` 分支仅允许经 Pull Request 通过 **rebase + Merge Queue** 合入，禁止强推。
-- PR 与合并队列必须通过 [`.github/workflows/checks.yml`](.github/workflows/checks.yml) 的全部必需检查：`unit`（`npm run check`、两片并行 `npm test`、Compose 配置校验）与 `e2e`（`npm run test:e2e`）。PR、合并队列和合入 `main` 都不构建 Docker 镜像。
+- PR 与合并队列必须通过 [`.github/workflows/checks.yml`](.github/workflows/checks.yml) 的全部必需检查：`unit`（`npm run check`、四片并行 `npm test`、Compose 配置校验）与 `e2e`（`npm run test:e2e`）。PR、合并队列和合入 `main` 都不构建 Docker 镜像。
 - [`.github/workflows/nightly.yml`](.github/workflows/nightly.yml) 每天北京时间 0 点运行（也可在 Actions 页手动运行），复用 `checks.yml`，执行 [`.github/workflows/codeql.yml`](.github/workflows/codeql.yml) 代码扫描，并由 [`.github/workflows/images.yml`](.github/workflows/images.yml) 构建四个 Docker 镜像、对项目电脑基础镜像做 Chromium/虚拟桌面冒烟测试：
   - 在 `main` 上运行（定时或手动）时发布该提交的 `sha-<12 位提交>` 镜像，四个镜像都发布成功后把 `latest` 移到该提交；冒烟不通过的项目电脑镜像不发布，`latest` 也不移动。
   - 在其他分支手动运行只构建、不发布。镜像问题要到合入后的 Nightly 才会在 CI 暴露，因此改动 `docker/` 或镜像内容时，合入前请在本地叠加 `docker/compose.build.yaml` 构建验证，或在该分支手动运行 Nightly。

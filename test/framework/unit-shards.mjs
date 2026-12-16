@@ -146,8 +146,11 @@ export function readReports(directory) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  const [command, ...paths] = process.argv.slice(2), plan = planShards(discoverSets());
+  const [command, ...paths] = process.argv.slice(2);
   if (command === 'merge' && paths.length === 1) {
+    // Never infer the required coverage from the artifacts that happened to arrive.
+    const interactive = ['pull_request', 'merge_group'].includes(process.env.GITHUB_EVENT_NAME);
+    const plan = planShards(discoverSets(), interactive ? 4 : 2);
     const result = writeResults(plan, readReports(paths[0]), { revision: process.env.GITHUB_SHA, runId: process.env.GITHUB_RUN_ID,
       attempt: process.env.GITHUB_RUN_ATTEMPT ? Number(process.env.GITHUB_RUN_ATTEMPT) : Infinity });
     const text = ['| Shard | Sets | Tests | Pool seconds | Estimated work | CPU |', '|---|---:|---:|---:|---:|---|',
@@ -155,6 +158,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       `\nPool max/min: ${result.balance.ratio?.toFixed(3)}; idle tail: ${(result.balance.idleFraction * 100).toFixed(1)}%\n`].join('\n');
     console.log(text); if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, text + '\n');
   } else if (command === 'weights' && paths.length >= 3) {
-    console.log(JSON.stringify(candidateWeights(plan, paths.map(path => JSON.parse(readFileSync(path, 'utf8')))), null, 2));
+    // Offline calibration accepts either topology, but every sample must match the same plan.
+    const balances = paths.map(path => JSON.parse(readFileSync(path, 'utf8')));
+    const plan = planShards(discoverSets(), balances[0].reports.length);
+    console.log(JSON.stringify(candidateWeights(plan, balances), null, 2));
   } else throw new Error('usage: node test/framework/unit-shards.mjs merge <artifact-directory> | weights <balance.json> <balance.json> <balance.json> [...]');
 }

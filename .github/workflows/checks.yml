@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   unit-shards:
-    name: unit shard ${{ matrix.shard }} / 2
+    name: unit shard ${{ matrix.shard }} / ${{ strategy.job-total }}
     runs-on: ubuntu-latest
     # #734: the slowest recent push run spent 762 s in this job (run 43790528730, npm test alone 727 s), so 30 minutes
     # leaves room for a cold cache and still ends a wedged required check in half an hour instead of the platform default.
@@ -25,7 +25,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        # Keep Nightly at two shards. The unit gate independently checks the expected count.
+        shard: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'merge_group') && '[1,2,3,4]' || '[1,2]') }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -50,7 +51,7 @@ jobs:
         run: |
           node --input-type=module >> "$GITHUB_OUTPUT" <<'NODE'
           import { discoverSets, planShards } from './test/framework/test-plan.mjs';
-          const { shards } = planShards(discoverSets());
+          const { shards } = planShards(discoverSets(), ${{ strategy.job-total }});
           console.log('owner=' + shards.find(s => s.sets.some(t => t.name === 'ssh-relay-binary')).index);
           NODE
       - uses: actions/cache/restore@v6
@@ -63,7 +64,9 @@ jobs:
       - run: npm ci
       # The Pi SDK of the project computer image, for the real Pi controller test; BOT_REQUIRE_PI turns a skip into a failure.
       - run: npm ci --prefix runner --omit=dev --ignore-scripts
-      - run: npm run check
+      # Same source and toolchain on every shard. The gate requires shard 1 to succeed.
+      - if: matrix.shard == 1
+        run: npm run check
       # #734: the bound on the command, not only on the job: a wedged test run fails this step in 25 minutes, while the
       # job's remaining minutes still run Compose files, and a killed command exits non-zero so the check is a failure.
       # #1371: the runner stops a test set after BOT_TEST_SET_TIMEOUT seconds (SIGKILL 10 s later), reports it as timed
@@ -76,7 +79,7 @@ jobs:
           BOT_REQUIRE_PI: '1'
           BOT_REQUIRE_RELAY_BINARY: '1'
           BOT_TEST_JOBS: '4'
-          BOT_TEST_SHARD: ${{ matrix.shard }}/2
+          BOT_TEST_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
           BOT_TEST_REPORT: .tmp/unit-shard-${{ matrix.shard }}.json
 
       # Keep every attempt. Diagnostic artifact names sort after unit-summary so the
@@ -103,7 +106,7 @@ jobs:
           path: .tmp/go-relay-build
           key: ${{ steps.relay-cache.outputs.cache-primary-key }}
 
-  # Keep the required check named unit. Success requires both jobs and a disjoint,
+  # Keep the required check named unit. Success requires all shards and a disjoint,
   # complete report for the current source/weight plan, including on merge_group.
   unit:
     name: unit
