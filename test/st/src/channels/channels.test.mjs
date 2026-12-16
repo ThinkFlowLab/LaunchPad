@@ -142,15 +142,17 @@ test('dual-end binding supports optional browser-bound GitHub login; forwarding,
   const racingEvent = { ...event, actor_id: 'ou_removed_during_proof' }, racing = await service.bindings.begin(racingEvent);
   await service.bindings.associateOAuth(racing.challenge, 'racing-state'); await service.bindings.githubAuthenticated('racing-state', unprivilegedSession.token);
   const racingCode = (await service.bindings.pending(unprivileged.result.principal_id)).find(p => p.open_id === racingEvent.actor_id).confirmation;
-  // The connector is disabled while the confirmation waits for its proof: the proof's own source check refuses it.
-  let disabled; const gate = new Promise(resolve => { disabled = resolve; }), complete = service.bindings.identities.completeExternalBinding;
-  service.bindings.identities.completeExternalBinding = async (...args) => { await gate; return complete.apply(service.bindings.identities, args); };
-  // The refusal is observed from the start: the confirmation may reach a source check while the connector is being disabled.
-  const confirming = assert.rejects(service.bindings.confirm({ ...racingEvent, event_id: 'racing-confirm' }, racingCode), /channel_connector_inactive/);
-  await seed(h.store, 'UPDATE channel_connectors SET enabled=0 WHERE id=?', id); disabled();
-  await confirming;
-  service.bindings.identities.completeExternalBinding = complete;
+  // Disable after confirm's first source check so only the proof recheck can refuse the binding.
+  const { identities } = service.bindings, complete = identities.completeExternalBinding;
+  const credential = service.bindings.credential(event);
+  t.mock.method(identities, 'completeExternalBinding', async function (...args) {
+    await seed(h.store, 'UPDATE channel_connectors SET enabled=0 WHERE id=?', id);
+    return complete.apply(this, args);
+  });
+  await assert.rejects(service.bindings.confirm({ ...racingEvent, event_id: 'racing-confirm' }, racingCode), /channel_connector_inactive/);
   assert.equal(copyGet(h.store, 'SELECT count(*) n FROM external_identities WHERE external_actor=?', racingEvent.actor_id).n, 0);
+  await assert.rejects(identities.beginVerifiedExternalBinding(unprivilegedSession.token, credential), /channel_connector_inactive/);
+  await assert.rejects(identities.resolveExternalPrincipal(credential), /channel_connector_inactive/);
 });
 
 test('local accounts bind without GitHub configuration and Feishu access follows only their effective project grants', async t => {

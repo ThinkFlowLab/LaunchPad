@@ -21,12 +21,9 @@ export class ChannelBindings {
   /** `source` checks that an event's connection and chat are still current; it reads PostgreSQL. */
   constructor(readonly store: Store, private readonly source: (e: ChannelEvent) => unknown) {
     this.identities = new ExternalBindings(store, async credential => credential && typeof credential === 'object' ? this.proofs.get(credential) ?? null : null,
-      proof => {
+      async proof => {
         const event = this.sources.get(proof); if (!event) return fail(403, 'binding_proof_mismatch');
-        // The recheck counts where the identity module awaits it; the paths below check the source themselves before minting.
-        const check = Promise.resolve(this.source(event));
-        check.catch(() => {});
-        return check;
+        await this.source(event);
       });
   }
   /** A proof of the event's sender. The caller has checked the event's source (`await this.source(e)`). */

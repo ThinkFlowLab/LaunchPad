@@ -20,12 +20,12 @@ async function lockSession(sql: Queryable, sessionRef: string): Promise<void> {
 
 // A connector supplies its verifier in trusted server code. No HTTP endpoint accepts a self-asserted proof.
 export class ExternalBindings {
-  constructor(readonly store: Store, private readonly verify: ProofVerifier, private readonly assertProof: (proof: VerifiedExternalProof) => void = () => {}) {}
+  constructor(readonly store: Store, private readonly verify: ProofVerifier, private readonly assertProof: (proof: VerifiedExternalProof) => void | Promise<void> = () => {}) {}
   // Association can precede project authorization. This never creates a scoped_grant.
   async beginVerifiedExternalBinding(sessionRef: string, credential: unknown): Promise<{ challenge: string; expires_at: number }> {
     const actor = resolveActor(this.store, sessionRef, { channel: 'api' }), proof = await this.verify(credential);
     if (!proof || !valid(proof) || !proof.proof_id || proof.expires_at <= Date.now()) return fail(403, 'binding_proof_mismatch');
-    this.assertProof(proof);
+    await this.assertProof(proof);
     const challenge = randomId(), expires = Math.min(proof.expires_at, Date.now() + 5 * 60_000);
     await this.store.pg.transaction(async sql => {
       await lockSession(sql, sessionRef);
@@ -61,7 +61,7 @@ export class ExternalBindings {
       if (!row.verified_origin && outsideTenant) return fail(403, 'tenant_forbidden');
       if (!proof || !valid(proof) || !proof.proof_id || proof.challenge !== challenge || proof.expires_at <= Date.now() ||
         subjectKeys.some(k => row[k] !== proof[k])) return fail(403, 'binding_proof_mismatch');
-      this.assertProof(proof);
+      await this.assertProof(proof);
       if (row.identity_id) {
         const [identity] = await sql`SELECT * FROM external_identities WHERE id = ${row.identity_id} AND status = 'active'`;
         if (!identity || row.proof_id !== proof.proof_id) return fail(409, 'binding_replayed');
@@ -99,7 +99,7 @@ export class ExternalBindings {
   async resolveExternalPrincipal(credential: unknown): Promise<string | null> {
     const proof = await this.verify(credential);
     if (!proof || !valid(proof) || !proof.proof_id || proof.expires_at <= Date.now()) return null;
-    this.assertProof(proof);
+    await this.assertProof(proof);
     const identity = this.store.directory.identityOf(proof);
     return identity?.status === 'active' && this.store.directory.principal(identity.principal_id)?.active ? identity.principal_id : null;
   }
