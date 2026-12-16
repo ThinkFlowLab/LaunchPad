@@ -144,7 +144,7 @@ body:has(#console-scope-picker:modal) { overflow: hidden; }
 .console-primary-nav { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
 .console-settings-nav { flex-shrink: 0; display: flex; flex-direction: column; gap: 1px; padding-top: 6px; border-top: 1px solid var(--color-border); }
 .console-sidebar-meta { flex-shrink: 0; display: flex; flex-direction: column; gap: 7px; margin-top: 4px; padding-top: 8px; border-top: 1px solid var(--color-border); }
-#console-sidebar #tabs button, #console-sidebar .console-link { display: flex; align-items: center; width: 100%; min-height: 36px; height: auto; padding: 6px 10px; border: 0; border-radius: var(--radius-control); color: var(--color-nav); background: transparent; text-align: left; text-decoration: none; font-size: var(--font-size-2); font-weight: 550; }
+#console-sidebar #tabs button, #console-sidebar .console-link { display: flex; align-items: center; width: 100%; min-height: var(--control-min); height: auto; padding: 8px 10px; border: 0; border-radius: var(--radius-control); color: var(--color-nav); background: transparent; text-align: left; text-decoration: none; font-size: var(--font-size-2); font-weight: 550; }
 #console-sidebar #tabs button:hover, #console-sidebar .console-link:hover { background: var(--color-hover); filter: none; }
 #console-sidebar #tabs :is(button,a)[aria-current=page], #console-secondary-nav .project-nav a[aria-current=page] { background: var(--color-brand-weak); color: var(--color-brand); border: 0; font-weight: 600; }
 .console-identity-actions { display: contents; }
@@ -235,7 +235,7 @@ html[lang="en"] #console-sidebar .console-identity-actions { grid-template-colum
 .console-state-details summary { cursor: pointer; }
 .console-state-details code { display: block; margin-top: var(--space-2); overflow-wrap: anywhere; }
 @media (max-width: 480px) { .console-state-actions { align-self: stretch; } .console-state-actions > * { flex: 1 1 100%; justify-content: center; } }
-.members-layout { display: grid; gap: var(--space-5); align-items: start; }
+.members-layout { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-5); align-items: start; }
 @media (min-width: 1024px) { .members-layout { grid-template-columns: minmax(0,1fr) minmax(0,1fr); } }
 /* Only super admins see the legacy assignment card; without it the grants card takes the whole row. */
 @media (min-width: 1024px) { .members-layout:has(> [hidden]) > :not([hidden]) { grid-column: 1 / -1; } }
@@ -495,7 +495,15 @@ body > header { position: sticky; top: 0; z-index: 40; }
   body.console-ready > header { display: none; }
   body.console-ready main { grid-column: 2; width: auto; margin: 0; }
   #console-sidebar { top: 0; bottom: 0; overflow-y: auto; overscroll-behavior: contain; }
-  /* System settings (#/settings/*): sticky left grouped vertical directory beside main content. */
+}
+@media (min-width: 768px) and (max-width: 1023px) {
+  body.console-ready.console-platform-mode #console-secondary-nav .project-nav {
+    flex-wrap: wrap;
+    overflow: visible;
+  }
+}
+@media (min-width: 1024px) {
+  /* System settings (#/settings/*): sticky left grouped vertical directory beside main content on full desktop. */
   body.console-ready.console-platform-mode main {
     display: grid;
     grid-template-columns: 204px minmax(0, 1fr);
@@ -550,11 +558,9 @@ body > header { position: sticky; top: 0; z-index: 40; }
   body.console-ready.console-platform-mode main:has(> #console-secondary-nav[hidden]) > #workspace { grid-column: 1 / -1; }
   body.console-ready.console-platform-mode #message { grid-column: 2; grid-row: 5; }
 }
-@media (min-width: 768px) and (max-width: 1023px) {
-  body.console-ready.console-platform-mode main {
-    grid-template-columns: 180px minmax(0, 1fr);
-    column-gap: var(--space-5);
-  }
+@media (min-width: 1024px) and (max-width: 1180px) {
+  body.console-ready.console-platform-mode .facts { grid-template-columns: minmax(0, max-content) minmax(140px, 1fr); }
+  body.console-ready.console-platform-mode .facts dt { white-space: normal; overflow-wrap: anywhere; }
 }
 @media (max-width: 767px) {
   .console-section-region { display: block; margin-bottom: var(--space-4); }

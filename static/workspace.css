@@ -511,8 +511,8 @@ button.role-task-chip:hover {
 
 @media (max-width: 767px) {
   .project-settings-layout, .project-member-list { grid-template-columns: minmax(0,1fr); }
-  .project-settings-layout .member-add { flex-wrap: wrap; }
-  .member-add select { min-width: 0; max-width: 100%; }
+  .project-settings-layout .member-add, .members-layout .member-add { flex-wrap: wrap; }
+  .member-add select, .member-add input { flex: 1 1 100%; width: 100%; min-width: 0; max-width: 100%; }
   .workbench-top { gap: 10px; }
   .workbench-tabs { flex-wrap: wrap; max-width: 100%; }
   .workbench-right-bar { width: 100%; justify-content: space-between; }
