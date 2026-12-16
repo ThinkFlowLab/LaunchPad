@@ -189,7 +189,10 @@ test('human-AI collaboration workbench renders 4 sections + collapsed blockers, 
 
     // ④ Recent Activity supports category filtering including skipped dispatch events
     const actSec = wb.getByTestId('workbench-section-activity');
-    await actSec.locator('[data-activity-filter="skipped"]').click();
+    const skippedFilter = actSec.locator('[data-activity-filter="skipped"]');
+    await skippedFilter.click();
+    // The unfiltered list already contains this event. Wait for the new view before clicking the fold.
+    await expect(skippedFilter).toHaveAttribute('aria-pressed', 'true');
     await expect(actSec.locator('[data-activity-item="dispatch:ev-wb-skip"]')).toContainText('已被维护者手动认领');
 
     // ⑤ System Blockers fold is collapsed by default when business decisions exist, and expands on click
