@@ -138,5 +138,8 @@ function roleOverviewCards(state, redraw) {
     draft.roles.push({ role_id: name.value, enabled: true, name: name.value, responsibility: '', persona_prompt: Object.hasOwn(data.role_templates || {}, name.value) ? data.role_templates[name.value] : data.role_templates.observer, model_profile_ref: null, skill_refs: defaultSkillRefs, harness_ref: { id: data.recommended_backend || 'pi' }, budget_policy_ref: { id: 'entry-default' }, kind: defaults.kind, permissions: defaults.permissions }); draft.deleted_roles = (draft.deleted_roles || []).filter(id => id !== name.value); markRoleDirty(state); redraw();
   }), note(rolePageText('requiredNote')(requiredNames)), error);
   const availability = roleBackendAvailabilityCard(state);
-  return [overview, ...(availability ? [availability] : []), custom];
+  const cards = [overview, ...(availability ? [availability] : [])];
+  if (data.can_edit === false) return cards;
+  if (projectQueryParams().get('new') === '1') return [custom, ...cards];
+  return [...cards, custom];
 }

@@ -344,7 +344,7 @@ test.describe('nav-shell', () => {
     try {
       const {admin,password}=await setup(h),a=await account(admin);await repository(admin,a.id,'101');
       await page.goto(h.admin+'/#/projects/101/overview');await page.getByLabel('用户名',{exact:true}).fill('administrator');await page.getByLabel('密码',{exact:true}).fill(password);await page.getByRole('button',{name:'登录',exact:true}).click();await expect(page.locator('.workspace-overview')).toBeVisible();
-      for(const [key,caption] of [['release','发版本'],['knowledge','项目知识'],['activity','运行状态'],['overview','项目总览']]) {
+      for(const [key,caption] of [['release','发版本'],['knowledge','项目知识'],['ai/history','历史记录'],['overview','项目总览']]) {
         await page.locator('#tabs').getByRole('link',{name:caption,exact:true}).click();await expect(page).toHaveURL(new RegExp('#/projects/101/'+key+'$'));
         await expect(page.locator('#project-page .project-content > .console-state-loading')).toHaveCount(0);
         await expect(page.locator('#tabs [aria-current=page]')).toHaveText(caption);await expect(page.locator('#console-secondary-nav')).toBeHidden();

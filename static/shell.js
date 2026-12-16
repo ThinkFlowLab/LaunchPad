@@ -128,18 +128,23 @@ function taskOriginCaption(origin) {
 const personalTabs = ['identity', 'preferences'];
 const personalPage = () => personalTabs.includes(tab);
 // Real links expose their scope before activation. Reconcile in place so async page reads do not discard keyboard focus.
-// Every role sees the same left-rail architecture: Agent API shortcut + System Settings (filtered inside by capability).
+// The desktop project rail keeps personal credentials in personal settings.
 function syncConsoleNavigation(repo) {
   const project = projectRoute(), id = repo ? String(repo.id) : null;
   const entries = id ? projectWorkSections() : [['projects', t('nav.projects')], ['inbox', t('nav.inbox')], ['management', t('nav.management')], ['costs', t('nav.costs')]];
   const isAgentTokensPage = !project && tab === 'identity' && /^#\/identity\/agent-tokens(?:$|\?|\/)/.test(location.hash);
-  const active = tab === 'task' ? null : project ? (isProjectSettingsSection(project.section) ? 'basic' : project.section) : isAgentTokensPage ? 'agent-tokens' : personalPage() ? 'preferences' : tab;
+  const desktopProject = id && !consoleMedia.matches;
+  const aiView = desktopProject && (project?.section === 'inbox' ? 'decisions' : project?.section === 'ai' ? project.item : null);
+  const active = tab === 'task' ? null : aiView ? 'ai-' + aiView : project ? (isProjectSettingsSection(project.section) ? 'basic' : project.section) : isAgentTokensPage && !desktopProject ? 'agent-tokens' : personalPage() ? 'preferences' : tab;
   const primary = document.querySelector('.console-primary-nav'), settings = document.querySelector('.console-settings-nav');
-  const rows = [...entries.map(([key, caption]) => ({ key, caption, href: consolePageAddress(key, id) })),
-    ...(id ? [{ key: 'basic', caption: t('nav.project_settings'), href: `#/projects/${id}/basic`, group: t('nav.project_settings_group') }] : [])];
+  const work = desktopProject ? entries
+    .filter(([key]) => key !== 'activity' && (key !== 'release' || (current?.id === id && current.canRelease)))
+    .map(entry => entry[0] === 'inbox' ? ['ai', t('nav.ai')] : entry) : entries;
+  const rows = [...work.map(([key, caption]) => ({ key, caption, href: consolePageAddress(key, id) })),
+    ...(id ? [{ key: 'basic', caption: t('nav.project_settings'), href: `#/projects/${id}/basic`, group: desktopProject ? null : t('nav.project_settings_group') }] : [])];
   const showSystemSettings = typeof hasAccessibleSystemSettings === 'function' ? hasAccessibleSystemSettings() : !!me;
   const pinned = [
-    { key: 'agent-tokens', caption: t('nav.agent_tokens'), href: '#/identity/agent-tokens' },
+    ...(!desktopProject ? [{ key: 'agent-tokens', caption: t('nav.agent_tokens'), href: '#/identity/agent-tokens' }] : []),
     ...(showSystemSettings ? [{ key: 'settings', caption: t('nav.settings'), href: '#/settings/access' }] : []),
   ];
   const reconcile = (container, items) => {
@@ -147,6 +152,26 @@ function syncConsoleNavigation(repo) {
     if (container.dataset.entries !== signature) {
       const nodes = [];
       for (const item of items) {
+        if (item.key === 'ai') {
+          const sub = element('div', '', 'ai-sub');
+          sub.id = 'project-ai-nav';
+          const toggle = button(item.caption, () => {
+            sub.hidden = !sub.hidden;
+            toggle.setAttribute('aria-expanded', String(!sub.hidden));
+          }, 'ai-toggle');
+          const icon = consoleIcon('bot');
+          icon.classList.add('console-nav-icon');
+          toggle.prepend(icon);
+          toggle.setAttribute('aria-expanded', 'true');
+          toggle.setAttribute('aria-controls', sub.id);
+          for (const view of projectAiViews) {
+            const link = consoleLink('#/projects/' + id + '/ai/' + view, projectAiCaption(view));
+            link.dataset.consoleNav = 'ai-' + view;
+            sub.append(link);
+          }
+          nodes.push(toggle, sub);
+          continue;
+        }
         if (item.group) nodes.push(element('p', item.group, 'console-nav-label'));
         const a = consoleLink(item.href, item.caption); a.dataset.consoleNav = item.key;
         if (item.key === 'inbox') a.id = 'console-inbox-link';
@@ -159,6 +184,7 @@ function syncConsoleNavigation(repo) {
     }
   };
   reconcile(primary, rows); reconcile(settings, pinned); settings.hidden = !pinned.length;
+  if (desktopProject && current?.id === id && current.repository && !current.unavailable) syncProjectAiCounts(id);
   syncConsoleInboxBadge(consoleInboxCount);
   const identityPrefs = $('console-identity-prefs');
   if (identityPrefs) {

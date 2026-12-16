@@ -54,7 +54,7 @@ async function renderProject(route) {
     if (token === renderToken && typeof syncConsoleShell === 'function') syncConsoleShell();
     return;
   }
-  const known = projectSections.some(([key, , superOnly]) => key === route.section && (!superOnly || isSuperAdminUser()) && (!projectConsolePages.includes(key) || projectConsoleRoute(route)));
+  const known = (route.section !== 'ai' || projectAiCaption(route.item)) && projectSections.some(([key, , superOnly]) => key === route.section && (!superOnly || isSuperAdminUser()) && (!projectConsolePages.includes(key) || projectConsoleRoute(route)));
   const section = known ? route.section : 'basic';
   // A newly granted or externally created project may not be in the list loaded at login.
   if (!repositories.some(repo => String(repo.id) === String(current.id))) repositories.push(current.repository);
@@ -130,7 +130,7 @@ async function loadProject(id,section=current.section) {
   const superUser = me.role === 'super_admin';
   // Capture the visited object before awaiting: a different project replaces current while this request is in flight.
   const knownSection = projectSections.some(([key, , superOnly]) => key === section && (!superOnly || superUser));
-  const overview = section === 'overview' || projectConsolePages.includes(section) || !knownSection, target = current;
+  const overview = section === 'overview' || section === 'ai' || projectConsolePages.includes(section) || !knownSection, target = current;
   const [repo, environment, installed, rules, models] = await Promise.all([api('/api/repositories/' + id), overview ? null : api('/api/environments/' + id).catch(() => null), superUser ? api('/api/installations').catch(() => null) : null, overview ? null : api('/api/repositories/'+id+'/rules').catch(()=>null), overview ? null : api(superUser ? '/api/models' : '/api/models?repository_id='+id).catch(()=>null)]);
   const activeTab = projectQueryParams().get('tab') || '';
   const external = section === 'integrations' && activeTab === 'external' ? await loadExternalProject(id) : null;
@@ -138,7 +138,7 @@ async function loadProject(id,section=current.section) {
   const availableAccounts = Array.isArray(repo.available_accounts)
     ? repo.available_accounts
     : (Array.isArray(installedRow?.available_accounts) ? installedRow.available_accounts : []);
-  Object.assign(target, { external, repository: repo.repository, account: repo.account || null, availableAccounts, canConfigure: repo.can_configure, policy: repo.policy, actionsFailures: repo.actions_failures, actionsFailuresSeenAt: new Date().toISOString(), actionsFailuresRead: null, actionsFailuresDelay: 0, concurrencyDefault: repo.task_concurrency_default, environment, environmentReadError:'', installed: installedRow, rules:rules?.rules,
+  Object.assign(target, { external, repository: repo.repository, account: repo.account || null, availableAccounts, canConfigure: repo.can_configure, canRelease: repo.can_release, policy: repo.policy, actionsFailures: repo.actions_failures, actionsFailuresSeenAt: new Date().toISOString(), actionsFailuresRead: null, actionsFailuresDelay: 0, concurrencyDefault: repo.task_concurrency_default, environment, environmentReadError:'', installed: installedRow, rules:rules?.rules,
     models:(models?.models||[]).filter(model=>model.repository_id===null||model.repository_id===id) });
 }
 async function reloadProject() {
@@ -181,10 +181,10 @@ function projectHeader(section = current.section) {
   const head = element('div', '', 'project-head' + (overview ? ' project-head-overview' : '')), title = element('div', '', 'title-group');
   head.dataset.projectId = current.id;
   const fullName = current.repository?.full_name || '';
-  const caption = overview ? fullName : projectSectionCaption(section) || '找不到页面';
+  const caption = overview ? fullName : section === 'ai' ? projectAiCaption(projectRoute()?.item) : projectSectionCaption(section) || '找不到页面';
   if (!overview && fullName) {
     const scopeText = fullName.includes('/') ? fullName.split('/').join(' / ') : fullName;
-    const scope = element('span', scopeText, 'eyebrow project-head-scope');
+    const scope = element('span', section === 'ai' ? scopeText + ' · ' + t('nav.ai') : scopeText, 'eyebrow project-head-scope');
     scope.title = fullName;
     title.append(scope);
   }
@@ -234,6 +234,7 @@ function projectBody(section) {
   const nav = projectNav(section); if (nav) body.append(nav);
   if (current.flash) { const flash = element('p', current.flash, 'view-success flash'); flash.setAttribute('role', 'status'); content.append(flash); current.flash = null; }
   if (!section) content.append(pageNotFoundState(current.id));
+  else if (section === 'ai') content.append(projectAiPage());
   else content.append(...({ overview: workspaceOverview, basic: basicSection, machine: machineSection, model: modelsSection, release: releaseSection, schedules: schedulesSection, knowledge: knowledgeSection, roles: rolesSection, members: membersSection, integrations: integrationsSection, activity: activitySection }[section])());
   body.append(content); return body;
 }

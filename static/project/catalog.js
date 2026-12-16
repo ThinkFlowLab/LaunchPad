@@ -4,6 +4,7 @@ const projectSections = [
   ['overview', '项目总览'],
   ['management', '管理助手'],
   ['inbox', '待处理'],
+  ['ai', 'AI助手'],
   ['costs', '用量与成本'],
   ['new-task', '新建任务'],
   ['release', '发版本'],
@@ -34,7 +35,11 @@ function visibleProjectSettingsSections() {
 function isProjectSettingsSection(section) {
   return projectSettingsSections.some(([key]) => key === section);
 }
-// One source for the scope sidebar and the phone page picker; every role sees the same project architecture.
+const projectAiViews = ['decisions', 'running', 'history', 'roles'];
+function projectAiCaption(item) {
+  return projectAiViews.includes(item) ? t('nav.ai_' + item) : null;
+}
+// The phone picker retains the existing work destinations. Desktop groups AI views in the sidebar.
 function projectWorkSections() {
   return [['overview', t('nav.project_overview')], ['inbox', t('nav.inbox')], ['management', t('nav.management')],
     ['release', t('nav.project_release')], ['knowledge', t('nav.project_knowledge')], ['activity', t('nav.project_activity')],

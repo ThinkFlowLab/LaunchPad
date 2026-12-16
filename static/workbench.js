@@ -84,7 +84,7 @@ function renderWorkbenchStepBar(steps) {
   return list;
 }
 
-function renderWorkbenchDecisionCard(item, { showProject = false, canWriteTasks = true, onResponded = null, headingTag = 'h3' } = {}) {
+function renderWorkbenchDecisionCard(item, { showProject = false, canWriteTasks = true, onResponded = null, headingTag = 'h3', inlineReply = false } = {}) {
   const card = element('article', '', 'wb-item-card wb-decision-card');
   card.dataset.decisionId = item.id;
   if (item.task_id) card.dataset.taskId = item.task_id;
@@ -162,7 +162,7 @@ function renderWorkbenchDecisionCard(item, { showProject = false, canWriteTasks 
 
   if (canRespond) {
     replyForm = element('form', '', 'wb-reply-form');
-    replyForm.hidden = true;
+    replyForm.hidden = !inlineReply;
     replyForm.dataset.decisionReplyForm = item.task_id;
     let selectedOptId = (options.find(o => o.recommended) || options[0])?.id || '';
     const optionMap = new Map(options.map(o => [o.id, o.title]));
@@ -199,7 +199,8 @@ function renderWorkbenchDecisionCard(item, { showProject = false, canWriteTasks 
     submitBtn.className = 'btn-primary';
     submitBtn.textContent = '回复并继续执行';
     const cancelBtn = button('收起', () => { replyForm.hidden = true; }, 'quiet');
-    formActions.append(submitBtn, cancelBtn);
+    formActions.append(submitBtn);
+    if (!inlineReply) formActions.append(cancelBtn);
     replyForm.append(inputEl, fb, formActions);
 
     replyForm.addEventListener('submit', async ev => {
@@ -238,7 +239,7 @@ function renderWorkbenchDecisionCard(item, { showProject = false, canWriteTasks 
       if (!replyForm.hidden) inputEl.focus();
     }, 'btn-primary');
     toggleReply.dataset.decisionRespondTrigger = item.task_id;
-    actions.append(toggleReply);
+    if (!inlineReply) actions.append(toggleReply);
   }
 
   const ghUrl = decision.source_url || item.url;
@@ -265,8 +266,13 @@ function renderWorkbenchDecisionCard(item, { showProject = false, canWriteTasks 
     actions.append(taskBtn);
   }
 
-  card.append(actions);
-  if (replyForm) card.append(replyForm);
+  if (inlineReply && replyForm) {
+    replyForm.querySelector('.wb-card-actions').append(...actions.children);
+    card.append(replyForm);
+  } else {
+    card.append(actions);
+    if (replyForm) card.append(replyForm);
+  }
   return card;
 }
 

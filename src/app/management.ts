@@ -396,7 +396,8 @@ export async function management(store: Store, user: Actor, method: string, url:
     repository(store, user, repoId);
     if (method !== 'GET') return fail(405, 'method_not_allowed');
     const canWriteTasks = (() => { try { if (user.context) authorize(user.context, 'tasks.write', { project_id: repoId }); return true; } catch { return false; } })();
-    return { ...((await roleBoard(store, repoId, url)) as Record<string, Json>), can_write_tasks: canWriteTasks };
+    const canEdit = (() => { try { if (user.context) authorize(user.context, 'roles.edit', { project_id: repoId }); return true; } catch { return false; } })();
+    return { ...((await roleBoard(store, repoId, url)) as Record<string, Json>), can_write_tasks: canWriteTasks, can_edit: canEdit };
   }
   const repoMatch = /^\/api\/repositories\/([^/]+)(\/policy)?$/.exec(path);
   if (repoMatch) {
@@ -408,7 +409,8 @@ export async function management(store: Store, user: Actor, method: string, url:
     if (method === 'GET') {
       const { tenant_id: _, ...repoRow } = store.directory.project(id)!;
       const configurable = canConfigure();
-      return { repository: repoRow, can_configure: configurable, policy: (await policyView(store, await readPolicy(store, id), id))!,
+      const canRelease = (() => { try { if (user.context) authorize(user.context, 'release.manage', { project_id: id }); return true; } catch { return false; } })();
+      return { repository: repoRow, can_release: canRelease, can_configure: configurable, policy: (await policyView(store, await readPolicy(store, id), id))!,
         actions_failures: await actionsScanView(store, id),
         ...(user.role === 'super_admin' || configurable ? {
           account: await projectAccountSummary(store, String(repoRow.account_id)),

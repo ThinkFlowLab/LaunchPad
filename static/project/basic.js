@@ -48,6 +48,9 @@ function basicSection() {
     ['可见性', installed ? installed.private ? '私有' : '公开' : null],
     ['项目状态', statusBadge],
   ]));
+  if (typeof consoleMedia !== 'undefined' && consoleMedia?.matches === false) {
+    info.append(consoleLink(`#/projects/${id}/activity`, '运行诊断', '查看项目环境、任务队列、分派和审计记录'));
+  }
   if (target.rules?.retired_files?.length) info.append(retiredRulesNotice(target.rules));
 
   const permissionsForm = projectPermissionsPolicyForm(save, editable);

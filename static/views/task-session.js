@@ -68,6 +68,7 @@ function computeTaskReturnLabel() {
     const repo = (typeof repositories !== 'undefined' ? repositories : []).find(r => String(r.id) === String(proj.id));
     const name = repo?.full_name ? repo.full_name.split('/').pop() : `项目 ${proj.id}`;
     const item = proj.item || '';
+    if (proj.section === 'ai') return `返回 ${name} ${projectAiCaption(item)}`;
     const isTaskList = proj.section === 'overview' && /^(tasks|active|queued|attention|all|completed)(?:[./]|$)/.test(item);
     const isIssues = proj.section === 'overview' && /^issues(?:[./]|$)/.test(item);
     const isPrs = proj.section === 'overview' && /^prs(?:[./]|$)/.test(item);

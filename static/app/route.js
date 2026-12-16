@@ -200,7 +200,7 @@ async function route() {
   paintedAddress = location.hash;
   if (typeof tryRestoreTaskReturn === 'function') {
     const proj = projectRoute();
-    tryRestoreTaskReturn({ settle: !(proj && proj.section === 'overview') });
+    tryRestoreTaskReturn({ settle: !(proj && ['overview', 'ai'].includes(proj.section)) });
   }
 }
 window.addEventListener('hashchange', () => { if (me) route().catch(error); });

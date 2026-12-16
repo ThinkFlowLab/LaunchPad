@@ -17,7 +17,7 @@ for(const role of ['super','member']) test(`${role}: sidebar, phone destinations
     await login(page,h,role==='super'?'administrator':'navigation-member',role==='super'?password:memberPassword);
     // #1369: both roles see the same entries; the pinned 全局设置 below is the only difference.
     const all=[['projects','项目'],['inbox','待处理'],['management','管理助手'],['costs','用量与成本']];
-    const project=[...work,['costs','用量与成本'],['basic','项目设置']];
+    const project=[work[0],['ai/decisions','待我决定'],['ai/running','正在处理'],['ai/history','历史记录'],['ai/roles','角色池'],work[2],work[3],work[4],['costs','用量与成本'],['basic','项目设置']];
     for(const scope of ['all','101']) {
       if(scope==='101'){await switchConsoleProject(page,'101');await expect(page.locator('.workspace-overview')).toBeVisible();}
       const entries=scope==='all'?all:project;
@@ -25,7 +25,7 @@ for(const role of ['super','member']) test(`${role}: sidebar, phone destinations
         await page.setViewportSize({width,height:1000});
         await expect(page.locator('.console-primary-nav a')).toHaveText(entries.map(([,name])=>name));
         expect(await page.locator('.console-primary-nav a').evaluateAll(nodes=>nodes.map(n=>n.getAttribute('href')))).toEqual(entries.map(([key])=>scope==='all'?'#/'+key:'#/projects/101/'+key));
-        await expect(page.locator('.console-settings-nav a')).toHaveText(['Agent API 与 Skill','系统设置']);
+        await expect(page.locator('.console-settings-nav a')).toHaveText(scope==='all'?['Agent API 与 Skill','系统设置']:['系统设置']);
         await expect(page.locator('#console-sidebar #identity [data-console-nav=preferences]')).toHaveText('个人设置');
         await expect(page.locator('#tabs [aria-current=page]')).toHaveText(scope==='all'?'项目':'项目总览');
         expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1)).toBe(true);
@@ -51,7 +51,8 @@ for(const role of ['super','member']) test(`${role}: sidebar, phone destinations
         expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1)).toBe(true);
       }
     }
-    await page.setViewportSize({width:1440,height:1000});await page.locator('#tabs').getByRole('link',{name:'待处理',exact:true}).click();await expect(page).toHaveURL(/#\/projects\/101\/inbox$/);await expect(page.locator('.console-inbox')).toBeVisible();
+    await page.setViewportSize({width:1440,height:1000});await page.locator('#tabs').getByRole('link',{name:'待我决定',exact:true}).click();
+    await page.getByRole('link',{name:'项目全部待办',exact:true}).click();await expect(page).toHaveURL(/#\/projects\/101\/inbox$/);await expect(page.locator('.console-inbox')).toBeVisible();
     await page.locator('#tabs').getByRole('link',{name:'项目设置',exact:true}).click();await expect(page.getByRole('button',{name:'刷新项目设置',exact:true})).toBeVisible();
     await page.locator('#console-secondary-nav').getByRole('link',{name:'模型',exact:true}).click();await expect(page.locator('#tabs [aria-current=page]')).toHaveText('项目设置');
     await page.setViewportSize({width:1440,height:600});const primary=page.locator('.console-primary-nav'),pinned=page.locator('.console-settings-nav'),accountPrefs=page.locator('#console-sidebar #identity').getByRole('link',{name:'个人设置',exact:true});
@@ -59,7 +60,10 @@ for(const role of ['super','member']) test(`${role}: sidebar, phone destinations
     for(const width of [1440,390]) {
       await page.setViewportSize({width,height:width===1440?1000:844});
       for(const [key,caption] of [['release','发版本'],['knowledge','项目知识'],['activity','运行状态']]) {
-        if(width>=768)await page.locator('#tabs').getByRole('link',{name:caption,exact:true}).click();
+        if(width>=768 && key==='activity') {
+          await page.locator('#tabs').getByRole('link',{name:'项目设置',exact:true}).click();
+          await page.locator('#project-page a[href="#/projects/101/activity"]').first().click();
+        } else if(width>=768)await page.locator('#tabs').getByRole('link',{name:caption,exact:true}).click();
         else await page.getByLabel('当前页面',{exact:true}).selectOption('#/projects/101/'+key);
         await expect(page.locator('#project-page .project-head h1')).toHaveText(caption);
         await expect(page.locator('#project-page .project-content > .console-state-loading')).toHaveCount(0);
@@ -67,12 +71,12 @@ for(const role of ['super','member']) test(`${role}: sidebar, phone destinations
     }
     await page.setViewportSize({width:1440,height:1000});
     await selectLocale(page, 'English');
-    await expect(page.locator('.console-primary-nav a')).toHaveText(['Project overview','Needs attention','Management assistant','Releases','Project knowledge','Activity','Usage & costs','Project settings']);
-    await expect(page.locator('.console-settings-nav')).toHaveAccessibleName('Settings and administration');await expect(page.locator('.console-settings-nav a')).toHaveText(['Agent API & Skill','System settings']);
+    await expect(page.locator('.console-primary-nav a')).toHaveText(['Project overview','My decisions','In progress','History','Bot roles','Management assistant','Releases','Project knowledge','Usage & costs','Project settings']);
+    await expect(page.locator('.console-settings-nav')).toHaveAccessibleName('Settings and administration');await expect(page.locator('.console-settings-nav a')).toHaveText(['System settings']);
     await expect(page.locator('#console-sidebar #identity [data-console-nav=preferences]')).toHaveText('Personal settings');
     await selectLocale(page, '中文');
     await expect(page.locator('.console-primary-nav a').first()).toHaveText('项目总览');
-    await expect(page.locator('.console-settings-nav')).toHaveAccessibleName('设置与管理');await expect(page.locator('.console-settings-nav a')).toHaveText(['Agent API 与 Skill','系统设置']);
+    await expect(page.locator('.console-settings-nav')).toHaveAccessibleName('设置与管理');await expect(page.locator('.console-settings-nav a')).toHaveText(['系统设置']);
     await expect(page.locator('#console-sidebar #identity [data-console-nav=preferences]')).toHaveText('个人设置');
     expect(errors).toEqual([]);
   }finally{await h.stop();}

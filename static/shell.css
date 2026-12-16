@@ -514,3 +514,10 @@ html { scroll-padding-top: calc(var(--console-header) + 12px); }
 @media (max-width: 767px) and (max-height: 600px) {
   body.management-page-mode .console-mobile-scope { display: none; }
 }
+
+#console-sidebar .ai-toggle::after { content: ''; margin-left: auto; width: 7px; height: 7px; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(-45deg); }
+#console-sidebar .ai-toggle[aria-expanded=true]::after { transform: rotate(45deg); }
+#console-sidebar .ai-sub { margin-left: var(--space-6); padding-left: var(--space-3); border-left: 1px solid var(--color-border); }
+#console-sidebar .ai-sub .console-link { min-height: 34px; padding-block: var(--space-2); }
+#console-sidebar .ai-sub a[data-count]::after { content: attr(data-count); margin-left: auto; font-size: var(--font-size-1); padding: 1px 7px; border-radius: var(--radius-card); color: var(--color-brand); background: var(--color-brand-weak); }
+#console-sidebar .ai-sub a[aria-current][data-count]::after { background: var(--color-brand); color: var(--color-text-inverse); }

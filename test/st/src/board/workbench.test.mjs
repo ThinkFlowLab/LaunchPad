@@ -416,3 +416,69 @@ test('reprojecting a delivered task keeps its delivery time and stores a parseab
   assert.ok(row.human_decision_json.length <= 8000);
   assert.equal(JSON.parse(row.human_decision_json).question, 'Proceed?');
 });
+
+test('project AI views scope decisions, page work across groups and filter history without duplicating retries', async t => {
+  const { h, admin } = await fixture(t);
+  const password = testPassword();
+  const user = (await admin('/api/users', 'POST', { username: 'ai-member', password, repository_ids: ['101'] })).value.user;
+  const member = h.client();
+  await member('/api/auth/login', 'POST', { username: 'ai-member', password });
+  const stamp = '2026-12-01T00:00:00.000Z';
+  for (const [id, status, repo = '101'] of [
+    ['mine', 'needs_help'], ['other', 'needs_replan'], ['active', 'running'], ['queue', 'queued'], ['blocked', 'waiting_permission'],
+    ['ok', 'completed'], ['bad', 'failed'], ['outside', 'completed', '202'],
+  ]) {
+    await seed(h.store, 'INSERT INTO tasks(id,repository_id,kind,status,summary,created_at) VALUES(?,?,?,?,?,?)',
+      id, repo, 'development.issue', status, id, stamp);
+  }
+  await seed(h.store, `INSERT INTO task_origins(task_id,source_kind,project_id,principal_id,owner_key,config_revision,created_at)
+    VALUES('mine','operator','101',?,'user',0,?)`, user.id, stamp);
+  for (const [id, attempt] of [['ok', 1], ['ok', 2], ['outside', 1]]) {
+    await seed(h.store, `INSERT INTO task_runs(id,task_id,kind,role,harness,attempt,revision,started_at,status,context_snapshot,config_snapshot)
+      VALUES(?,?,'role','dev','pi',?,1,?,'succeeded','{}','{}')`, id + attempt, id, attempt, stamp);
+  }
+  const path = '/api/repositories/101/workbench?work=';
+  assert.equal((await admin(path + 'counts')).value.personal, 0);
+  assert.deepEqual((await member(path + 'counts')).value, { personal: 1, total: 3, decisions: [] });
+  assert.deepEqual((await member(path + 'decisions')).value.decisions.map(d => d.task_id), ['mine']);
+  const page = (await member(path + 'all&offset=1')).value;
+  assert.deepEqual(page.counts, { running: 1, queued: 1, blocked: 1 });
+  assert.equal(page.running.length, 0);
+  assert.equal(page.queued[0].task_id, 'queue');
+  assert.equal(page.queued[0].queued_role, 'manager');
+  const searched = (await member(path + 'all&q=QUE')).value;
+  assert.deepEqual(searched.counts, { running: 0, queued: 1, blocked: 0 });
+  assert.equal(searched.queued[0].wait_reason_code, page.queued[0].wait_reason_code);
+  assert.equal((await member(path + 'blocked&q=lock')).value.blockers[0].task_id, 'blocked');
+  assert.equal((await member(path + 'all&q=%25')).value.running.length, 0);
+  assert.equal(page.blockers[0].task_id, 'blocked');
+  assert.equal((await member(path + 'blocked')).value.queued.length, 0);
+  assert.equal((await member(path + 'all&offset=-1')).status, 400);
+  const history = '/api/tasks?group=history&summary=1&repository_id=101';
+  assert.equal((await member(history)).value.summary.all, 2);
+  const filtered = (await member(history + '&role=dev&status=completed&from=' + stamp)).value;
+  assert.equal(filtered.summary.all, 1);
+  assert.deepEqual(filtered.tasks.map(t => [t.id, t.last_role]), [['ok', 'dev']]);
+  assert.equal((await member(history + '&until=' + stamp)).value.summary.all, 0);
+  assert.equal((await member(history + '&status=running')).status, 400);
+  assert.equal((await member(history + '&from=invalid')).status, 400);
+  assert.equal((await member('/api/tasks?group=history')).status, 400);
+  assert.equal((await member(history.replace('101', '202'))).status, 403);
+  const pool = (await admin('/api/repositories/101/role-board?recent=1')).value;
+  assert.equal(pool.can_edit, true);
+  assert.deepEqual(pool.roles.find(r => r.role === 'dev').recent.map(t => t.id), ['ok']);
+  await admin('/api/project-admin-assignments', 'PUT', { user_id: user.id, repository_ids: [] });
+  for (const view of ['counts', 'decisions']) assert.equal((await member(path + view)).status, 403);
+  assert.equal((await member('/api/repositories/101/role-board?recent=1')).status, 403);
+
+  // The same initiator can read the project again but cannot act on their original task.
+  const grant = await admin('/api/identity/grants', 'POST', {
+    principal_id: user.id, tenant_id: 'github.com:10', project_id: '101', capabilities: ['tasks.read'],
+  });
+  assert.equal(grant.status, 201);
+  for (const view of ['counts', 'decisions']) {
+    const response = await member(path + view);
+    assert.equal(response.status, 200);
+    assert.deepEqual(response.value, { personal: 0, total: 3, decisions: [] });
+  }
+});

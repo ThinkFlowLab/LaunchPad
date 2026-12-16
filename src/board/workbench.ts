@@ -8,7 +8,7 @@ import { explainFailure, failureCause } from '../agent/failures.js';
 import { currentOperation } from '../agent/workspace.js';
 import { repositoryConcurrency } from '../app/settings.js';
 import { liveRoleConfiguration, type RoleConfiguration } from '../roles/definition.js';
-import { attributeCapacityWaitingRole } from '../roles/flow.js';
+import { attributeCapacityWaitingRole, attributeControllerQueuedRole } from '../roles/flow.js';
 import { taskOriginsForDisplay } from '../tasks/origin-display.js';
 import { deriveIssueRow, loadContextMaps } from './issues.js';
 import { derivePrRow, loadPrContextMaps } from './prs.js';
@@ -322,6 +322,36 @@ async function loadDecisionTaskEnrichment(store: Store, taskIds: string[]) {
   return { dispositionByTask, acceptanceByTask, boardRefByTask };
 }
 
+function standaloneDecision(t: Row, disp: any, acc: any) {
+  const taskId = String(t.id);
+  const card = synthesizeHumanDecision({
+    disposition: disp,
+    taskStatus: t.status,
+    taskSummary: t.summary,
+    acceptanceReason: acc?.reason,
+    sourceUrl: null,
+  });
+  if (!card) return null;
+  const waitingSince = String(t.updated_at || t.created_at);
+  return {
+    id: `task:${taskId}`,
+    repository_id: String(t.repository_id),
+    full_name: String(t.full_name || ''),
+    source_type: 'task',
+    object_number: t.object_number ? Number(t.object_number) : null,
+    title: String(t.summary || `任务 ${taskId.slice(0, 8)}`),
+    url: null,
+    task_id: taskId,
+    task_status: String(t.status),
+    can_respond_directly: true,
+    badge_label: decisionBadgeLabel(card),
+    priority: t.priority ? String(t.priority) : 'P2',
+    waiting_since: waitingSince,
+    updated_at: waitingSince,
+    decision: card,
+  };
+}
+
 async function collectDecisionsAndReviews(
   store: Store,
   accessSql: string,
@@ -597,34 +627,8 @@ async function collectDecisionsAndReviews(
   for (const t of decisionTaskRows) {
     const taskId = String(t.id);
     if (consumedTaskIds.has(taskId)) continue;
-    const disp = dispositionByTask.get(taskId) ?? null;
-    const acc = acceptanceByTask.get(taskId) ?? null;
-    const card = synthesizeHumanDecision({
-      disposition: disp,
-      taskStatus: t.status,
-      taskSummary: t.summary,
-      acceptanceReason: acc?.reason,
-      sourceUrl: null,
-    });
-    if (!card) continue;
-    const waitingSince = String(t.updated_at || t.created_at);
-    decisions.push({
-      id: `task:${taskId}`,
-      repository_id: String(t.repository_id),
-      full_name: String(t.full_name || ''),
-      source_type: 'task',
-      object_number: t.object_number ? Number(t.object_number) : null,
-      title: String(t.summary || `任务 ${taskId.slice(0, 8)}`),
-      url: null,
-      task_id: taskId,
-      task_status: String(t.status),
-      can_respond_directly: true,
-      badge_label: decisionBadgeLabel(card),
-      priority: t.priority ? String(t.priority) : 'P2',
-      waiting_since: waitingSince,
-      updated_at: waitingSince,
-      decision: card,
-    });
+    const entry = standaloneDecision(t, dispositionByTask.get(taskId), acceptanceByTask.get(taskId));
+    if (entry) decisions.push(entry);
   }
 
   // Attach plain-language task origin metadata (#699) to task-backed decisions.
@@ -1015,7 +1019,59 @@ async function computeRepoStatusData(store: Store, repoId: string) {
   };
 }
 
+const workGroups = ['all', 'running', 'queued', 'blocked'] as const;
+type WorkGroup = typeof workGroups[number];
+type WorkPage = { group: WorkGroup; limit: number; offset: number; query: string };
+
+// Use the same literal search for counts and all three slices, before pagination.
+function workSearch(query = '') {
+  if (!query) return { clause: '', args: [] };
+  return {
+    clause: ' AND (strpos(lower(t.summary), lower(?)) > 0 OR strpos(lower(t.id), lower(?)) > 0 OR t.object_number::text = ?)',
+    args: [query, query, query.replace(/^#/, '')],
+  };
+}
+
+// Personal decisions currently cover tasks initiated by this principal. Visibility alone
+// does not assign a decision, and an origin never grants permission to respond.
+async function projectAiSummary(store: Store, user: Actor, repoId: string, includeCards: boolean): Promise<Json> {
+  return store.pg.transaction(async () => {
+    const canWrite = canWriteTasksFor(user, repoId);
+    const counts = await workCounts(store, repoId);
+    const total = counts.running + counts.queued + counts.blocked;
+    if (!canWrite) return { personal: 0, total, decisions: [] };
+    const sql = store.pg.sql;
+    const mineFilter = sql`FROM tasks t
+      LEFT JOIN task_origins o ON o.task_id=t.id AND o.project_id=t.repository_id
+      LEFT JOIN task_authorizations a ON a.task_id=t.id AND a.project_id=t.repository_id
+      WHERE t.repository_id=${repoId} AND t.status IN ('needs_help','needs_replan')
+        AND coalesce(o.principal_id, a.principal_id)=${user.id}`;
+    if (!includeCards) {
+      const [row] = await sql`SELECT count(*)::int AS personal ${mineFilter}`;
+      return { personal: Number(row?.personal), total, decisions: [] };
+    }
+    const mine = oldRows(await sql`
+      SELECT t.id, t.repository_id, t.status, t.summary, t.priority, t.object_number, t.created_at, t.updated_at,
+        (SELECT full_name FROM repositories WHERE id=t.repository_id) AS full_name
+      ${mineFilter} ORDER BY t.updated_at, t.id`);
+    if (!mine.length) return { personal: 0, total, decisions: [] };
+    const { dispositionByTask, acceptanceByTask } = await loadDecisionTaskEnrichment(store, mine.map(t => String(t.id)));
+    const decisions = mine.map(t => standaloneDecision(t, dispositionByTask.get(String(t.id)), acceptanceByTask.get(String(t.id)))).filter(Boolean);
+    return { personal: decisions.length, total, decisions };
+  }, { isolation: 'repeatable read', readOnly: true });
+}
+
+async function workCounts(store: Store, id: string, filter = workSearch()) {
+  const row = await oldSql(store.pg).get(`SELECT
+    count(*) FILTER (WHERE status IN ${ACTIVE_SQL}) AS running,
+    count(*) FILTER (WHERE status IN ${QUEUED_WAITING_SQL}) AS queued,
+    count(*) FILTER (WHERE status IN ${BLOCKER_TASK_SQL} AND status <> 'failed') AS blocked
+    FROM tasks t WHERE repository_id=? AND ${NON_TERMINAL_PREDICATE}${filter.clause}`, id, ...filter.args);
+  return { running: Number(row?.running), queued: Number(row?.queued), blocked: Number(row?.blocked) };
+}
+
 export interface RepoWorkbenchQuery {
+  work?: WorkPage;
   repoId: string;
   canWriteTasks: boolean;
   activityFilter: string;
@@ -1050,21 +1106,30 @@ export async function queryRepoWorkbench(store: Store, input: RepoWorkbenchQuery
     const roleDefs = new Map(roleConfig.roles.map(r => [r.role_id, r]));
     const slots = await repositoryConcurrency(store, input.repoId);
 
-    const { decisions, botPrReviews, humanPrReviews } = await collectDecisionsAndReviews(
-      store,
-      'o.repository_id=?',
-      [input.repoId],
-      input.repoId,
-    );
+    const work = input.work;
+    const filter = workSearch(work?.query);
+    const counts = work ? await workCounts(store, input.repoId, filter) : null;
+    // Concatenate the three ordered queues, reading only the slice intersecting this page.
+    let skip = work?.offset ?? 0, remaining = work?.limit ?? 0;
+    function slice(group: Exclude<WorkGroup, 'all'>, defaultSize: number) {
+      if (!work || !counts) return { offset: 0, limit: defaultSize };
+      if (work.group !== 'all' && work.group !== group) return { offset: 0, limit: 0 };
+      const offset = Math.min(counts[group], skip);
+      const limit = Math.min(counts[group] - offset, remaining);
+      skip -= offset;
+      remaining -= limit;
+      return { offset, limit };
+    }
+    const activePage = slice('running', 50), queuePage = slice('queued', 30), blockedPage = slice('blocked', 50);
 
     // Running tasks (index-backed via partial board_tasks_open_repo_status)
     const runningRows = await oldSql(store.pg).all(
       `SELECT id, repository_id, kind, status, phase, summary, priority, object_number, error_code, created_at, updated_at
-       FROM tasks
-       WHERE repository_id=? AND ${NON_TERMINAL_PREDICATE} AND status IN ${ACTIVE_SQL}
+       FROM tasks t
+       WHERE repository_id=? AND ${NON_TERMINAL_PREDICATE} AND status IN ${ACTIVE_SQL}${filter.clause}
        ORDER BY created_at ASC, id ASC
-       LIMIT 50`,
-      input.repoId,
+       LIMIT ? OFFSET ?`,
+      input.repoId, ...filter.args, activePage.limit, activePage.offset,
     );
     const runningIds = runningRows.map(r => String(r.id));
     const runsByTask = new Map<string, Row[]>();
@@ -1128,23 +1193,25 @@ export async function queryRepoWorkbench(store: Store, input: RepoWorkbenchQuery
     });
 
     // Queued & waiting tasks
-    const queuedTotal = Number(
+    const queuedTotal = counts?.queued ?? Number(
       (await oldSql(store.pg).get(`SELECT count(*) AS n FROM tasks WHERE repository_id=? AND ${NON_TERMINAL_PREDICATE} AND status IN ${QUEUED_WAITING_SQL}`, input.repoId))?.n ?? 0,
     );
     const queuedRows = await oldSql(store.pg).all(
       `SELECT id, kind, status, phase, summary, priority, queue_seq, object_number, error_code, rate_limit_bucket, next_run_at, created_at, updated_at
-       FROM tasks
-       WHERE repository_id=? AND ${NON_TERMINAL_PREDICATE} AND status IN ${QUEUED_WAITING_SQL}
+       FROM tasks t
+       WHERE repository_id=? AND ${NON_TERMINAL_PREDICATE} AND status IN ${QUEUED_WAITING_SQL}${filter.clause}
        ORDER BY CASE priority WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 WHEN 'P2' THEN 2 ELSE 3 END ASC, queue_seq ASC, created_at ASC, id ASC
-       LIMIT 30`,
-      input.repoId,
+       LIMIT ? OFFSET ?`,
+      input.repoId, ...filter.args, queuePage.limit, queuePage.offset,
     );
+    // Queue capacity is project-wide even when a search omits an active task.
+    const occupied = work?.query && queuedRows.length ? (await workCounts(store, input.repoId)).running : counts?.running ?? running.length;
     const queued = await Promise.all(queuedRows.map(async (t, index) => {
-      const wait = await classifyWaitReason(store, t, running.length, slots, input.nowMs, roleConfig);
+      const wait = await classifyWaitReason(store, t, occupied, slots, input.nowMs, roleConfig);
       const objNum = t.object_number ? Number(t.object_number) : null;
       const isPr = String(t.kind).endsWith('.pr');
       return {
-        position: index + 1,
+        position: queuePage.offset + index + 1,
         task_id: String(t.id),
         kind: String(t.kind),
         status: String(t.status),
@@ -1158,6 +1225,34 @@ export async function queryRepoWorkbench(store: Store, input: RepoWorkbenchQuery
       };
     }));
 
+    if (work && counts) {
+      const blockers = blockedPage.limit
+        ? (await queryBlockers(store, "t.repository_id=? AND t.status <> 'failed'" + filter.clause, [input.repoId, ...filter.args], blockedPage.limit, blockedPage.offset)).items
+        : [];
+      const waiting = [...queued, ...blockers];
+      if (waiting.length) {
+        const rows = await store.pg.sql`SELECT t.id, t.kind, t.status, t.phase, t.input, o.executor_role, coalesce(
+          (SELECT role FROM task_runs WHERE task_id=t.id AND role IS NOT NULL ORDER BY seq DESC LIMIT 1),
+          o.executor_role) AS role FROM tasks t LEFT JOIN task_origins o ON o.task_id=t.id
+          WHERE t.repository_id=${input.repoId} AND t.id=ANY(${waiting.map(t => t.task_id)}::text[])`;
+        const byId = new Map(oldRows(rows).map(row => [row.id, row]));
+        for (const item of waiting) {
+          const row = byId.get(item.task_id);
+          if (!row) continue;
+          const next = row.status === 'queued' && roleConfig.enabled ? attributeControllerQueuedRole(row, roleConfig, row) : null;
+          const last = row.role ? String(row.role) : null;
+          Object.assign(item, {
+            queued_role: next, queued_role_name: next ? roleDefs.get(next)?.name || next : null,
+            last_role: last, last_role_name: last ? roleDefs.get(last)?.name || last : null,
+          });
+        }
+      }
+      return { running, queued, blockers, counts };
+    }
+
+    const { decisions, botPrReviews, humanPrReviews } = await collectDecisionsAndReviews(
+      store, 'o.repository_id=?', [input.repoId], input.repoId,
+    );
     const recentActivity = await buildRecentActivity(
       store,
       input.repoId,
@@ -1378,6 +1473,12 @@ export async function workbenchApi(store: Store, user: Actor, method: string, ur
   if (repoMatch) {
     const repoId = repoMatch[1]!;
     repository(store, user, repoId);
+    const view = url.searchParams.get('work');
+    if (view === 'counts' || view === 'decisions') return projectAiSummary(store, user, repoId, view === 'decisions');
+    const group = workGroups.find(g => g === view);
+    if (view !== null && !group) return fail(400, 'invalid_work_group');
+    const offset = Number(url.searchParams.get('offset') || 0);
+    if (group && (!Number.isSafeInteger(offset) || offset < 0)) return fail(400, 'invalid_pagination');
     const activityFilter = url.searchParams.get('activity_filter')?.trim() || 'all';
     if (!ACTIVITY_FILTERS.has(activityFilter)) fail(400, 'invalid_activity_filter');
     const activityLimit = Number(url.searchParams.get('activity_limit') || 20);
@@ -1387,6 +1488,7 @@ export async function workbenchApi(store: Store, user: Actor, method: string, ur
     }
     const input: RepoWorkbenchQuery = {
       repoId,
+      ...(group ? { work: { group, limit: 20, offset, query: url.searchParams.get('q')?.trim().slice(0, 200) ?? '' } } : {}),
       canWriteTasks: canWriteTasksFor(user, repoId),
       activityFilter,
       activityLimit,

@@ -7,12 +7,13 @@ import type { Json } from '../core/security.js';
 import { taskOriginsForDisplay } from '../tasks/origin-display.js';
 import { withTaskMetrics } from '../metrics/accounting.js';
 import { explainFailure } from '../agent/failures.js';
+import { historyStatuses } from './task-states.js';
 import { statusIn, taskGroups } from './project-activity.js';
 import { attachExternalLinks, externalLinkFacts, parseTaskTargetMeta } from '../tasks/external-links.js';
 import { attachTaskRoleFlows } from '../roles/flow.js';
 
 export const completedStatuses = ['succeeded', 'pr_opened', 'completed'] as const;
-export const taskListGroups: Record<string, readonly string[]> = { ...taskGroups, completed: completedStatuses };
+export const taskListGroups: Record<string, readonly string[]> = { ...taskGroups, completed: completedStatuses, history: historyStatuses };
 
 const safeResult = (raw: unknown) => {
   if (!raw || typeof raw !== 'string') return null;
@@ -102,6 +103,7 @@ export interface TasksListQueryInput {
   /** The search as an Issue or PR number (`12` or `#12`), when it is one. */
   searchNumber: number | null;
   selected: string | null;
+  history?: { role: string; status: string; from: string; until: string };
   summaryRequested: boolean;
   scheduledCountRequested: boolean;
   flowRequested: boolean;
@@ -123,7 +125,14 @@ export async function readTasksList(store: Store, input: TasksListQueryInput): P
     const scope = (column: string) => !input.repositories ? null : input.repositories.length === 1
       ? sql`${sql(column)} = ${input.repositories[0]!}` : sql`${sql(column)} = ANY(${input.repositories}::text[])`;
     const escaped = input.rawSearch.replace(/[\\%_]/g, ch => '\\' + ch), pattern = `%${escaped}%`, number = input.searchNumber;
+    const history = input.history;
     const filters = and(sql, [
+      history ? sql`${statusIn(sql, 't.status', historyStatuses)}` : null,
+      history?.status ? sql`t.status = ${history.status}` : null,
+      history?.from ? sql`t.created_at >= ${history.from}::timestamptz` : null,
+      history?.until ? sql`t.created_at < ${history.until}::timestamptz` : null,
+      // A role may run several times on a single task. Keep one task per page entry and count.
+      history?.role ? sql`EXISTS (SELECT 1 FROM task_runs run WHERE run.task_id=t.id AND run.role=${history.role})` : null,
       scope('t.repository_id'),
       input.priority ? sql`t.priority = ${input.priority}` : null,
       input.kindPrefix ? sql`t.kind LIKE ${input.kindPrefix + '%'}` : null,
@@ -132,7 +141,7 @@ export async function readTasksList(store: Store, input: TasksListQueryInput): P
       input.rawSearch ? sql`(t.summary ILIKE ${pattern} OR t.id ILIKE ${pattern}${number === null ? sql``
         : sql` OR t.object_number = ${number} OR t.result->'pr_number' = to_jsonb(${number}::numeric)`})` : null,
     ]);
-    const group = input.selected && input.selected !== 'all' ? taskListGroups[input.selected] : undefined;
+    const group = !history && input.selected && input.selected !== 'all' ? taskListGroups[input.selected] : undefined;
     const selected = group ? sql`${filters} AND ${statusIn(sql, 't.status', group)}` : filters;
     // Both timers and run-now emit schedule.due; the tasks a timer's occurrence created, by the events in scope.
     const scheduled = sql`(SELECT DISTINCT link.task_id, event.repository_id AS trigger_repository_id FROM dispatch_events event
@@ -157,7 +166,9 @@ export async function readTasksList(store: Store, input: TasksListQueryInput): P
       // The page's ids first, then the shown columns of those rows only: the pushed commit and the target are computed
       // for the page, never for every task the filter matches (200k rows: 0.5 s instead of 1 ms).
       // The outer order is the page's own, so the join keeps it without sorting again.
-      sql`SELECT ${publicTaskSelect(sql)} FROM (SELECT t.id, ${sql('t.' + key)} AS sort_key FROM ${rows} WHERE ${selected}
+      sql`SELECT ${publicTaskSelect(sql)} ${history ? sql`, (SELECT run.role FROM task_runs run
+          WHERE run.task_id=t.id AND run.role IS NOT NULL ORDER BY run.seq DESC LIMIT 1) AS last_role` : sql``}
+        FROM (SELECT t.id, ${sql('t.' + key)} AS sort_key FROM ${rows} WHERE ${selected}
           ORDER BY ${sql('t.' + key)} ${direction}, t.id ${direction} LIMIT ${input.limit} OFFSET ${input.offset}) page
         JOIN tasks t ON t.id = page.id LEFT JOIN repositories r ON r.id = t.repository_id ORDER BY page.sort_key ${direction}, page.id ${direction}`.then(oldRows),
     ]);
@@ -169,7 +180,7 @@ export async function readTasksList(store: Store, input: TasksListQueryInput): P
     : await execute(store.pg.sql);
   const ids = read.page.map(row => String(row.id));
   const origins = await taskOriginsForDisplay(store, ids, true);
-  const tasks = await withTaskMetrics(store, read.page.map(row => ({ ...publicTask(row), origin: origins.get(String(row.id)) ?? null })), input.nowMs);
+  const tasks = await withTaskMetrics(store, read.page.map(row => ({ ...publicTask(row), ...(input.history ? { last_role: row.last_role } : {}), origin: origins.get(String(row.id)) ?? null })), input.nowMs);
   return {
     tasks,
     execution_available: true,

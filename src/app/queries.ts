@@ -1,3 +1,4 @@
+import { historyStatuses } from './task-states.js';
 import { taskOriginsForDisplay } from '../tasks/origin-display.js';
 import {taskRelations} from '../tasks/priority.js';
 import { logContent, unreadable } from '../storage/payloads.js';
@@ -95,6 +96,19 @@ function parseTasksListQuery(store: Store, user: Actor, url: URL): TasksListQuer
   const group=url.searchParams.get('group');
   if(group && group!=='all' && !Object.hasOwn(taskListGroups,group)) fail(400,'invalid_task_group');
   if(attention && group && group!=='attention') fail(400,'conflicting_task_filters');
+  let history: TasksListQueryInput['history'];
+  if (group === 'history') {
+    if (!repo) fail(400, 'history_requires_repository');
+    const get = (key: string) => url.searchParams.get(key)?.trim() ?? '';
+    const role = get('role'), status = get('status'), from = get('from'), until = get('until');
+    if (role && !/^[a-z][a-z0-9_-]{0,31}$/.test(role)) fail(400, 'invalid_task_role');
+    if (status && !historyStatuses.some(s => s === status)) fail(400, 'invalid_task_status');
+    for (const stamp of [from, until]) {
+      if (stamp && (!Number.isFinite(Date.parse(stamp)) || new Date(stamp).toISOString() !== stamp)) fail(400, 'invalid_history_range');
+    }
+    if (from && until && Date.parse(from) >= Date.parse(until)) fail(400, 'invalid_history_range');
+    history = { role, status, from, until };
+  }
   const summaryRequested=url.searchParams.get('summary');
   if(summaryRequested && summaryRequested!=='1') fail(400,'invalid_task_summary');
   const scheduledCountRequested = url.searchParams.get('scheduled_count');
@@ -116,7 +130,7 @@ function parseTasksListQuery(store: Store, user: Actor, url: URL): TasksListQuer
     trigger,
     rawSearch,
     searchNumber,
-    selected,
+    selected, history,
     summaryRequested: Boolean(summaryRequested),
     scheduledCountRequested: summaryRequested === '1' && scheduledCountRequested === '1',
     flowRequested: Boolean(flowRequested),

@@ -11,7 +11,7 @@ const pageTitleKeys = {
 function pageTitleFor(missing, target) {
   if (missing) return t('page.not_found');
   if (target) {
-    const caption = projectSectionCaption(target.section);
+    const caption = target.section === 'ai' ? projectAiCaption(target.item) : projectSectionCaption(target.section);
     if (!caption) return t('page.not_found');
     // The heading is only the name of the project the address asks for when that project is the one drawn: a project
     // the reader cannot start or reach leaves the previous page's header in place, and its name is not this page's.

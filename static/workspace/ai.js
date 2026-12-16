@@ -1,0 +1,419 @@
+// Scope badges to the mounted navigation and the account that requested them.
+let aiBadgeRead = null;
+function syncProjectAiCounts(id, summary) {
+  const nav = $('project-ai-nav');
+  if (!nav || !me || consoleScope() !== id) return;
+  const owner = me;
+  if (!summary && aiBadgeRead?.nav === nav && aiBadgeRead.owner === owner &&
+      aiBadgeRead.id === id && Date.now() - aiBadgeRead.time < 15000) return;
+  const read = aiBadgeRead = { nav, owner, id, time: Date.now() };
+  const paint = data => {
+    if (aiBadgeRead !== read || !nav.isConnected || owner !== me || consoleScope() !== id) return;
+    for (const [view, count] of [['decisions', data.personal], ['running', data.total]]) {
+      const a = nav.querySelector('[data-console-nav="ai-' + view + '"]');
+      if (count) a.dataset.count = String(count);
+      else delete a.dataset.count;
+    }
+  };
+  if (summary) paint(summary);
+  else api('/api/repositories/' + id + '/workbench?work=counts').then(paint).catch(() => paint({}));
+}
+
+function aiTaskButton(id, label = '查看详情') {
+  const open = button(label, () => openTask(id).catch(error));
+  open.dataset.attentionTask = id;
+  return open;
+}
+
+function aiPager(params, start, total) {
+  const bar = element('div', '', 'ai-bar');
+  bar.append(element('span', '共 ' + total + ' 条', 'muted'));
+  const actions = element('div', '', 'actions');
+  for (const [value, label] of [[start - 20, '上一页'], [start + 20, '下一页']]) {
+    if (value < 0 || (value > start && value >= total)) continue;
+    const query = new URLSearchParams(params);
+    query.set('offset', String(value));
+    actions.append(consoleLink(location.hash.split('?')[0] + '?' + query, label));
+  }
+  bar.append(actions);
+  return bar;
+}
+
+function aiStatus(label, tone = '') {
+  return element('span', label, 'ai-status' + (tone ? ' is-' + tone : ''));
+}
+
+function aiResult(status) {
+  const [label, tone] = states[status] || [status, ''];
+  const tag = aiStatus(label, tone);
+  tag.title = status;
+  return tag;
+}
+
+function aiAvatar(key, name) {
+  const icon = element('span', Array.from(name || key)[0]?.toUpperCase() || '', 'ai-avatar');
+  icon.dataset.bot = key || '';
+  icon.setAttribute('aria-hidden', 'true');
+  return icon;
+}
+
+function aiCaption(main, sub) {
+  const box = element('span', '', 'ai-caption');
+  box.append(element('strong', main));
+  if (sub) box.append(element('small', sub));
+  return box;
+}
+
+function aiFilters(label, options, current, params) {
+  const nav = element('nav', '', 'ai-tabs');
+  nav.setAttribute('aria-label', label);
+  const base = new URLSearchParams(params);
+  base.delete('offset');
+  for (const [key, name, count] of options) {
+    const query = new URLSearchParams(base);
+    if (key === 'all') query.delete('group'); else query.set('group', key);
+    const link = element('a', name + ' ');
+    link.href = location.hash.split('?')[0] + (query.size ? '?' + query : '');
+    link.append(element('span', String(count)));
+    if (key === current) link.setAttribute('aria-current', 'page');
+    nav.append(link);
+  }
+  return nav;
+}
+
+// The selection belongs to the current view. Mount only one detail pane at a time.
+function aiSplit(label, items, selected, renderRow, renderDetail, onSelect) {
+  const split = element('div', '', 'ai-split');
+  const list = element('div', '', 'ai-choices');
+  list.setAttribute('role', 'group');
+  list.setAttribute('aria-label', label);
+  const pane = element('div', '', 'ai-pane');
+  const select = (index, clicked) => {
+    const item = items[index];
+    for (const row of list.children) row.setAttribute('aria-pressed', String(row === list.children[index]));
+    pane.replaceChildren(renderDetail(item));
+    if (clicked) onSelect(item);
+  };
+  items.forEach((item, index) => {
+    const row = button('', () => select(index, true), 'quiet ai-choice');
+    renderRow(row, item);
+    list.append(row);
+  });
+  split.append(list, pane);
+  select(Math.max(0, items.indexOf(selected)), false);
+  return split;
+}
+
+function aiDecisions(id, data, params, remember, reload, cards) {
+  const bar = element('div', '', 'ai-bar');
+  bar.append(element('strong', '待回复 ' + data.personal), consoleLink('#/projects/' + id + '/inbox', '项目全部待办'));
+  if (!data.decisions.length) return [bar, consoleState('暂无待回复事项', '这里显示你发起且可以回复的任务。其他事项可在项目全部待办中查看。')];
+  // Keep each unsent reply intact while switching between decisions, including after another reply succeeds.
+  const entries = data.decisions;
+  for (const key of cards.keys()) {
+    if (!entries.some(item => item.task_id === key)) cards.delete(key);
+  }
+  const selected = entries.find(d => d.task_id === params.get('task')) || entries[0];
+  const split = aiSplit('待回复的任务', entries, selected, (row, item) => {
+    row.append(aiCaption(item.title, '#' + shortId(item.task_id) + ' · ' + formatWorkbenchWaited(item.waiting_since)),
+      aiStatus(item.badge_label || '待决定', 'warning'));
+  }, item => {
+    if (!cards.has(item.task_id)) {
+      const card = renderWorkbenchDecisionCard(item, { headingTag: 'h2', inlineReply: true, onResponded: async () => {
+        cards.delete(item.task_id);
+        remember('task', null);
+        await reload();
+      } });
+      cards.set(item.task_id, card);
+    }
+    return cards.get(item.task_id);
+  }, item => remember('task', item.task_id));
+  return [bar, split];
+}
+
+function aiRunningPage(data, params, start, reload, expanded) {
+  const { running, queued, blocked } = data.counts;
+  const all = running + queued + blocked;
+  const group = params.get('group') || 'all';
+  const bar = element('div', '', 'ai-bar');
+  const filters = aiFilters('处理状态', [['all', '全部', all], ['running', '执行中', running],
+    ['queued', '排队中', queued], ['blocked', '已阻塞', blocked]], group, params);
+  const form = element('form', '', 'ai-search');
+  const search = element('input');
+  search.type = 'search'; search.maxLength = 200; search.name = 'q';
+  search.value = params.get('q') || '';
+  search.placeholder = '任务名称或编号';
+  search.setAttribute('aria-label', '搜索处理中的任务');
+  const submit = element('button', '搜索', 'quiet');
+  submit.type = 'submit';
+  const apply = () => {
+    const query = new URLSearchParams(params);
+    if (query.get('group') === 'all') query.delete('group');
+    const term = search.value.trim();
+    if (term !== (params.get('q') || '')) query.delete('offset');
+    if (term) query.set('q', term); else query.delete('q');
+    const hash = location.hash.split('?')[0] + (query.size ? '?' + query : '');
+    if (hash === location.hash) void reload(); else location.hash = hash;
+  };
+  form.addEventListener('submit', event => { event.preventDefault(); apply(); });
+  search.addEventListener('search', () => { if (!search.value && params.has('q')) apply(); });
+  const refresh = button('刷新', apply);
+  form.append(search, submit, refresh);
+  bar.append(filters, form);
+  const list = element('div', '', 'ai-list');
+  const rows = [...data.running, ...data.queued, ...data.blockers];
+  if (!rows.length) {
+    const empty = consoleState(params.get('q') ? '没有匹配的任务' : '当前没有进行中的任务', '可以切换状态或清除筛选条件。');
+    empty.append(consoleLink(location.hash.split('?')[0], '查看全部'));
+    list.append(empty);
+  } else {
+    const head = element('div', '', 'ai-task-grid ai-table-head');
+    for (const name of ['任务', '负责 Bot', '状态', '当前步骤或原因', '已用时间']) head.append(element('span', name));
+    list.append(head);
+  }
+  if (!expanded.initialized && rows.length) {
+    expanded.id = rows[0].task_id;
+    expanded.initialized = true;
+  }
+  for (const row of rows) {
+    const article = element('article');
+    article.dataset.taskId = row.task_id;
+    const toggle = button('', () => {
+      expanded.id = expanded.id === row.task_id ? null : row.task_id;
+      for (const entry of list.querySelectorAll('article')) {
+        const active = entry.dataset.taskId === expanded.id;
+        entry.firstElementChild.setAttribute('aria-expanded', String(active));
+        entry.lastElementChild.hidden = !active;
+      }
+    }, 'quiet ai-task-grid ai-task-toggle');
+    toggle.dataset.aiToggle = row.task_id;
+    toggle.setAttribute('aria-expanded', String(expanded.id === row.task_id));
+    const bot = element('span', '', 'ai-bot');
+    const role = row.active_role_name || row.queued_role_name || row.last_role_name;
+    if (role) {
+      bot.append(aiAvatar(row.active_role || row.queued_role || row.last_role, role),
+        aiCaption(role, !row.active_role_name && !row.queued_role_name ? '上次执行' : ''));
+    } else bot.append(element('span', '未记录', 'muted'));
+    const status = row.started_at ? aiStatus('执行中', 'info') : row.queued_at ? aiStatus('排队中', 'warning') : aiStatus('已阻塞', 'danger');
+    const since = row.started_at || row.queued_at || row.waiting_since;
+    const elapsed = element('time', formatElapsedText(since) || '刚刚', 'muted');
+    elapsed.title = timestamp(since);
+    const detail = row.live_operation || row.wait_reason || row.error_cause?.label ||
+      (row.status === 'waiting_permission' ? '等待项目访问授权' : states[row.status]?.[0] || row.status);
+    toggle.append(aiCaption(row.summary, '#' + shortId(row.task_id)), bot, status, element('span', detail, 'ai-operation'), elapsed);
+    const extra = element('div', '', 'ai-task-extra');
+    extra.hidden = expanded.id !== row.task_id;
+    const steps = row.steps || [];
+    const index = steps.findIndex(step => step.state === 'active');
+    const next = index >= 0 ? steps.slice(index + 1).find(step => step.state === 'pending') : null;
+    const hint = row.error_cause?.action || consoleAttention[row.status]?.[1] || states[row.status]?.[0];
+    const summary = index >= 0 ? aiCaption('第 ' + (index + 1) + ' 步，共 ' + steps.length + ' 步 · ' + steps[index].label,
+      next ? '下一步 · ' + next.label : '') : aiCaption(hint || detail, '');
+    extra.append(element('span', row.started_at ? '执行进度' : row.queued_at ? '队列位置' : '处理建议', 'muted'),
+      row.queued_at ? aiCaption('第 ' + row.position + (params.has('q') ? ' 项（匹配结果）' : ' 项'), hint) : summary, aiTaskButton(row.task_id, '查看任务详情'));
+    article.append(toggle, extra);
+    list.append(article);
+  }
+  const pager = aiPager(params, start, group === 'all' ? all : data.counts[group]);
+  pager.lastElementChild.append(element('span', '每 10 秒自动刷新', 'muted'));
+  return [bar, list, pager];
+}
+
+async function aiHistoryPage(id, params, start) {
+  const days = ['7', 'all'].includes(params.get('days')) ? params.get('days') : '30';
+  const query = new URLSearchParams({ group: 'history', repository_id: id, summary: '1', limit: '20', offset: String(start) });
+  if (days !== 'all') query.set('from', new Date(Date.now() - (days === '7' ? 7 : 30) * 86400000).toISOString());
+  for (const key of ['role', 'status', 'q']) if (params.get(key)) query.set(key, params.get(key));
+  const [data, board] = await Promise.all([api('/api/tasks?' + query), api('/api/repositories/' + id + '/role-board')]);
+  const names = new Map(board.roles.map(role => [role.role, role.name || role.role]));
+  if (query.has('role') && !names.has(query.get('role'))) names.set(query.get('role'), query.get('role'));
+  const form = element('form', '', 'ai-filters');
+  const addSelect = (key, caption, options, value = params.get(key) || '') => {
+    const select = element('select');
+    select.name = key;
+    for (const [value, label] of options) select.add(new Option(label, value));
+    select.value = value;
+    const label = element('label', caption);
+    label.append(select);
+    form.append(label);
+  };
+  addSelect('days', '创建时间', [['30', '近 30 天'], ['7', '近 7 天'], ['all', '全部时间']], days);
+  addSelect('role', '参与执行的 Bot', [['', '全部 Bot'], ...names]);
+  addSelect('status', '任务状态', [['', '全部状态'], ['succeeded', '执行成功'], ['completed', '已完成'],
+    ['pr_opened', '已创建 PR'], ['failed', '失败'], ['cancelled', '已取消']]);
+  const search = element('input');
+  search.name = 'q'; search.type = 'search'; search.maxLength = 200; search.placeholder = '任务名称或编号';
+  search.value = query.get('q') || ''; search.setAttribute('aria-label', '搜索任务');
+  const submit = element('button', '筛选', 'btn-primary');
+  submit.type = 'submit';
+  form.append(search, submit, consoleLink('#/projects/' + id + '/ai/history', '重置'));
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    const values = new URLSearchParams(new FormData(form));
+    for (const key of ['role', 'status', 'q']) if (!values.get(key)) values.delete(key);
+    location.hash = '#/projects/' + id + '/ai/history?' + values;
+  });
+  const list = element('div', '', 'ai-history');
+  if (!data.tasks.length) list.append(consoleState('没有匹配的历史记录', '试试扩大时间范围或重置筛选。'));
+  else {
+    const head = element('div', '', 'ai-history-row muted');
+    for (const caption of ['任务与结果', '最近执行 Bot', '状态', '创建时间', '操作']) head.append(element('span', caption));
+    list.append(head);
+  }
+  for (const task of data.tasks) {
+    const row = element('article', '', 'ai-history-row');
+    const title = element('div');
+    title.append(element('strong', task.summary || task.id));
+    const result = task.result?.summary || task.error_cause?.label || task.error_cause?.action;
+    if (typeof result === 'string') title.append(element('p', result.slice(0, 160), 'muted'));
+    row.dataset.taskId = task.id;
+    const bot = element('span', '', 'ai-bot');
+    if (task.last_role) {
+      const name = names.get(task.last_role) || task.last_role;
+      bot.append(aiAvatar(task.last_role, name), element('span', name));
+    } else bot.append(element('span', '未记录', 'muted'));
+    row.append(title, bot, aiResult(task.status), element('time', timestamp(task.created_at), 'muted'), aiTaskButton(task.id));
+    list.append(row);
+  }
+  return [form, list, aiPager(params, start, data.summary.all)];
+}
+
+function aiRoleDetail(id, role, board) {
+  const base = '#/projects/' + id;
+  const box = element('div', '', 'ai-profile');
+  const head = element('div', '', 'ai-profile-head');
+  head.append(aiAvatar(role.role, role.name), aiCaption(role.name || role.role,
+    (roleDutyLabels[role.kind] || role.role) + ' · ' + (role.enabled ? '已启用' : '已停用')));
+  if (board.can_edit) {
+    const edit = element('a', '配置 Bot', 'button-link btn-secondary');
+    edit.href = base + '/roles/' + encodeURIComponent(role.role);
+    head.append(edit);
+  }
+  const config = element('dl', '', 'ai-properties');
+  for (const [key, value] of [['执行后端', harnessName(role.harness)], ['模型', role.model || (['codex', 'claude_code'].includes(role.harness) ? '由后端管理' : '未配置')],
+    ['绑定技能', role.skill_count + ' 项']]) {
+    const pair = element('div');
+    pair.append(element('dt', key), element('dd', value));
+    config.append(pair);
+  }
+  box.append(head, element('p', roleConfigDuty(role.role, role.responsibility) || '尚未填写职责'), config);
+  const heading = (caption, link, label) => {
+    const line = element('div', '', 'ai-bar ai-section-title');
+    line.append(element('h3', caption), consoleLink(link, label));
+    box.append(line);
+  };
+  const task = (entry, status) => {
+    const line = element('div', '', 'ai-profile-task');
+    const taskId = entry.task_id || entry.id;
+    line.append(aiTaskButton(taskId, entry.summary || taskId), status);
+    box.append(line);
+  };
+  heading('当前任务', base + '/ai/running', '查看正在处理');
+  for (const row of role.running) task(row, aiStatus(row.delegated_active ? '已转交' : '执行中', 'info'));
+  for (const row of role.ready) task(row, aiStatus('排队中', 'warning'));
+  if (!role.running.length && !role.ready.length) box.append(element('p', '暂无当前任务', 'muted'));
+  if (board.ready_more) box.append(element('p', '队列较长，仅展示部分排队任务。', 'muted'));
+  heading('最近执行', base + '/ai/history?days=all&role=' + encodeURIComponent(role.role), '全部记录');
+  for (const row of role.recent) task(row, aiResult(row.status));
+  if (!role.recent.length) box.append(element('p', '暂无历史任务', 'muted'));
+  return box;
+}
+
+function aiRolePool(id, data, params, remember) {
+  const active = role => role.running.some(run => !run.delegated_active);
+  const queued = role => role.ready.length > 0;
+  const groups = [
+    ['all', '全部', data.roles],
+    ['running', '执行中', data.roles.filter(active)],
+    ['queued', '有排队', data.roles.filter(queued)],
+    ['idle', '空闲', data.roles.filter(role => role.enabled && !active(role) && !queued(role))],
+  ];
+  const [group, , roles] = groups.find(([key]) => key === params.get('group')) || groups[0];
+  const bar = element('div', '', 'ai-bar');
+  // A new load group starts with its own default Bot. Keep the selection on the current deep link.
+  const groupParams = new URLSearchParams(params);
+  groupParams.delete('role');
+  bar.append(aiFilters('角色负载', groups.map(([key, name, rows]) => [key, name, rows.length]), group, groupParams));
+  if (data.can_edit) {
+    const add = element('a', '新增 Bot', 'button-link btn-primary');
+    add.href = '#/projects/' + id + '/roles?new=1';
+    bar.append(add);
+  }
+  if (!roles.length) return [bar, consoleState('暂无符合条件的 Bot', '可以切换其他负载状态查看。')];
+  const selected = roles.find(r => r.role === params.get('role')) || roles.find(active) || roles[0];
+  const split = aiSplit('项目 Bot', roles, selected, (row, role) => {
+    const count = role.running.filter(run => !run.delegated_active).length;
+    const status = element('span', '', 'ai-load');
+    if (count) status.append(aiStatus('执行中 ' + count, 'info'));
+    if (queued(role)) status.append(aiStatus('排队 ' + role.ready.length, 'warning'));
+    if (!status.childElementCount) status.append(aiStatus(role.enabled ? '空闲' : '已停用'));
+    row.dataset.role = role.role;
+    row.append(aiAvatar(role.role, role.name), aiCaption(role.name || role.role,
+      (roleDutyLabels[role.kind] || role.role) + ' · ' + harnessName(role.harness)), status);
+  }, role => aiRoleDetail(id, role, data), role => remember('role', role.role));
+  split.classList.add('ai-pool');
+  return [bar, split, element('p', '角色配置与技能绑定仅对本项目生效。', 'muted')];
+}
+
+function projectAiPage() {
+  const { id, item } = current, owner = me, token = renderToken;
+  let hash = location.hash, pending = false;
+  const params = projectQueryParams(), start = Number(params.get('offset') || 0);
+  const base = '/api/repositories/' + id;
+  const section = element('section', '', 'ai-page');
+  const live = () => token === renderToken && owner === me && hash === location.hash && section.isConnected;
+  const expanded = { initialized: false, id: null };
+  const cards = new Map();
+  const remember = (key, value) => {
+    if (!live()) return;
+    if (value) params.set(key, value); else params.delete(key);
+    hash = hash.split('?')[0] + (params.size ? '?' + params : '');
+    history.replaceState(history.state, '', hash);
+    hash = location.hash;
+  };
+  section.dataset.aiView = item;
+  section.append(consoleState('正在加载', projectAiCaption(item), { tone: 'loading' }));
+  const load = async () => {
+    if (pending || token !== renderToken || owner !== me || hash !== location.hash) return;
+    pending = true;
+    clearTimeout(projectTimer);
+    try {
+      let nodes;
+      if (item === 'decisions') {
+        const data = await api(base + '/workbench?work=decisions');
+        if (!live()) return;
+        syncProjectAiCounts(id, data);
+        nodes = aiDecisions(id, data, params, remember, load, cards);
+      } else if (item === 'running') {
+        const query = new URLSearchParams({ work: params.get('group') || 'all', offset: String(start) });
+        if (params.has('q')) query.set('q', params.get('q'));
+        const data = await api(base + '/workbench?' + query);
+        if (!live()) return;
+        nodes = aiRunningPage(data, params, start, load, expanded);
+        syncProjectAiCounts(id);
+      } else if (item === 'history') nodes = await aiHistoryPage(id, params, start);
+      else nodes = aiRolePool(id, await api(base + '/role-board?recent=1'), params, remember);
+      if (!live()) return;
+      // Poll only the task rows and footer. Leave the user's search text and keyboard selection alone.
+      const focus = section.contains(document.activeElement) ? document.activeElement : null;
+      if (item === 'running' && section.querySelector('.ai-search')) {
+        section.querySelector('.ai-tabs').replaceWith(nodes[0].firstElementChild);
+        section.querySelector('.ai-list').replaceWith(nodes[1]);
+        section.lastElementChild.replaceWith(nodes[2]);
+      } else section.replaceChildren(...nodes);
+      if (focus && !focus.isConnected) {
+        const task = focus.dataset.attentionTask, toggle = focus.dataset.aiToggle;
+        const target = task ? section.querySelector('[data-attention-task="' + CSS.escape(task) + '"]')
+          : toggle ? section.querySelector('[data-ai-toggle="' + CSS.escape(toggle) + '"]')
+          : Array.from(section.querySelectorAll('a')).find(a => a.href === focus.href);
+        target?.focus({ preventScroll: true });
+      }
+      tryRestoreTaskReturn({ settle: true });
+      if (item === 'running') projectTimer = setTimeout(() => { if (live()) void load(); }, 10000);
+    } catch (err) {
+      if (live()) section.replaceChildren(consoleState('读取失败', readErrorText(err), { tone: 'error', retry: load }));
+    } finally { pending = false; }
+  };
+  void load();
+  return section;
+}

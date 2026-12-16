@@ -158,7 +158,9 @@ function rolesConsole() {
     });
     actions.classList.add('role-save');
     state.saveBar = actions;
-    if ((activeTab === 'team' && !state.rolesError) || state.dirty || state.conflict) holder.append(actions);
+    if (activeTab === 'team' && state.data.can_edit === false && !state.rolesError) {
+      for (const control of fields.querySelectorAll('button, input, select, textarea')) control.disabled = true;
+    } else if ((activeTab === 'team' && !state.rolesError) || state.dirty || state.conflict) holder.append(actions);
 
     if (activeTab === 'team' && comparison) holder.append(comparison);
     holder.append(fields);
@@ -191,7 +193,7 @@ function rolesConsole() {
     if (rolesResult.ok) {
       const { data } = rolesResult;
       state = target.rolesDraft;
-      if (!state || !state.dirty || state.rolesError) {
+      if (!state || !state.dirty || state.rolesError || !data.can_edit) {
         const base = editableRoleDraft(data);
         state = { data, base, dirty: false, draft: { ...editableRoleDraft(data), deleted_roles: [] }, skillLibrary };
         target.rolesDraft = state;

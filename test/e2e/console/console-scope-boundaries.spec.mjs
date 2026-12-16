@@ -19,7 +19,7 @@ test('a project receipt retains the navigation scope and both back links reopen 
   const before=copyGet(f.h.store, 'SELECT count(*) n FROM management_commands').n;
   await login(page,f.h,f.password,'#/projects/101/management');await expect(page.locator('.management-scope-name')).toHaveAttribute('data-scope','project:101');
   await page.goto(f.h.admin+'/#/management/commands/'+receipt.id);await expect(page.locator('[data-receipt-state]')).toHaveText('已执行');
-  await expect(page.locator('#console-project')).toHaveAttribute('data-project-id','101');await expect(page.locator('#console-inbox-link')).toHaveAttribute('href','#/projects/101/inbox');
+  await expect(page.locator('#console-project')).toHaveAttribute('data-project-id','101');await expect(page.locator('[data-console-nav=ai-decisions]')).toHaveAttribute('href','#/projects/101/ai/decisions');
   expect(await page.evaluate(()=>localStorage.getItem('console-last-scope:'+me.id))).toBe('101');
   await page.setViewportSize({width:1440,height:1000});
   for(const caption of ['返回管理助手','回到管理会话']) {

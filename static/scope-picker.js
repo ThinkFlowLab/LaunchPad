@@ -137,6 +137,10 @@ async function chooseConsoleScope(id) {
   if (typeof confirmKnowledgeLeave === 'function' && !await confirmKnowledgeLeave()) return;
   const project = projectRoute();
   const page = projectConsolePages.includes(tab) ? tab : project?.section || 'projects';
+  if (id && page === 'ai') {
+    location.hash = '#/projects/' + id + '/ai/' + (projectAiCaption(project.item) ? project.item : 'decisions');
+    return;
+  }
   location.hash = id ? consolePageAddress(page, id) : consolePageAddress(projectConsolePages.includes(page) ? page : 'projects', null);
 }
 function initScopePicker() {

@@ -10,6 +10,7 @@ import { liveRoleConfiguration, type RoleConfiguration } from './definition.js';
 import { harnesses } from './harness.js';
 import { concurrencyBounds, defaultConcurrency } from '../app/settings.js';
 import { reviewWaitSatisfied } from '../tasks/priority.js';
+import { historyStatuses } from '../app/task-states.js';
 import { statusIn, taskGroups } from '../app/project-activity.js';
 import { attributeCapacityWaitingRole, attributeControllerQueuedRole } from './flow.js';
 import { parseTaskTargetMeta, taskTargetSelectPg } from '../tasks/external-links.js';
@@ -98,6 +99,25 @@ export async function roleBoard(store: Store, repositoryId: string, url?: URL): 
   })();
 
   const [config, policy] = await Promise.all([liveRoleConfiguration(store, repositoryId), readPolicy(store, repositoryId)]);
+  const pool = url?.searchParams.get('recent') === '1';
+  const recent = new Map<string, { id: string; summary: string; status: string }[]>();
+  if (pool) {
+    const sql = store.pg.sql;
+    // Restrict the result per role in PostgreSQL. Repeated runs cannot duplicate a task.
+    const rows = await sql`SELECT r.role, h.id, h.summary, h.status
+      FROM unnest(${config.roles.map(r => r.role_id)}::text[]) AS r(role)
+      CROSS JOIN LATERAL (
+        SELECT t.id, t.summary, t.status, t.created_at FROM tasks t
+        WHERE t.repository_id=${repositoryId} AND ${statusIn(sql, 't.status', historyStatuses)}
+          AND EXISTS (SELECT 1 FROM task_runs run WHERE run.task_id=t.id AND run.role=r.role)
+        ORDER BY t.created_at DESC, t.id DESC LIMIT 2
+      ) h ORDER BY r.role, h.created_at DESC, h.id DESC`;
+    for (const row of rows) {
+      const items = recent.get(row.role) ?? [];
+      items.push({ id: row.id, summary: row.summary, status: row.status });
+      recent.set(row.role, items);
+    }
+  }
   const limits = roleConcurrency(store, repositoryId, policy, config);
   const now = Date.now();
 
@@ -234,6 +254,7 @@ export async function roleBoard(store: Store, repositoryId: string, url?: URL): 
 
     return {
       role: role.role_id,
+      ...(pool ? { recent: recent.get(role.role_id) ?? [], skill_count: role.skill_refs?.length ?? 0 } : {}),
       name: role.name,
       responsibility: role.responsibility,
       kind: role.kind,

@@ -40,7 +40,7 @@ test('shared desktop rail and mobile navigation expose real destinations across 
       }
     }
     await page.setViewportSize({width:1440,height:1000});await page.goto(h.admin+'/#/projects/101/roles');
-    for(const name of ['项目总览','管理助手','待处理','用量与成本','Agent API 与 Skill','个人设置','系统设置']) await expect(page.locator('#console-sidebar').getByRole('link',{name,exact:true})).toBeVisible();
+    for(const name of ['项目总览','管理助手','待我决定','用量与成本','个人设置','系统设置']) await expect(page.locator('#console-sidebar').getByRole('link',{name,exact:true})).toBeVisible();
     await expect(page.locator('#tabs').getByRole('button',{name:'仓库事件',exact:true})).toHaveCount(0);
     // Settings categories stay separate from the scope work navigation.
     const projectNav = page.getByRole('navigation', { name: '项目设置类别' });
@@ -93,11 +93,11 @@ test('shared desktop rail and mobile navigation expose real destinations across 
     await expect(redundantBar.locator('#refresh')).toBeVisible();
     await expect(page.locator('#console-platform-header')).toBeHidden();
     await expect(accountPrefs).toHaveAttribute('aria-current','page');
-    await settings.getByRole('link',{name:'Agent API 与 Skill',exact:true}).click();
+    await page.locator('#console-secondary-nav').getByRole('link',{name:'Agent API 与令牌',exact:true}).click();
     await expect(page).toHaveURL(/#\/identity\/agent-tokens$/);
     await expect(page.locator('h1:visible')).toHaveCount(1);
     await expect(page.getByRole('heading',{name:'Agent API 与 Skill',exact:true})).toBeVisible();
-    await expect(settings.getByRole('link',{name:'Agent API 与 Skill',exact:true})).toHaveAttribute('aria-current','page');
+    await expect(page.locator('#console-secondary-nav').getByRole('link',{name:'Agent API 与令牌',exact:true})).toHaveAttribute('aria-current','page');
     await expect(primary.locator('[aria-current=page]')).toHaveCount(0);
     await expect(page.getByTestId('agent-paste-prompt-card')).toBeVisible();
     await expect(page.getByTestId('agent-paste-prompt-text')).toContainText('/docs/agent-bootstrap.md');
