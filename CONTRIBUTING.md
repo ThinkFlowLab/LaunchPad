@@ -121,6 +121,7 @@ npm run test:e2e
   - 在 `main` 上运行（定时或手动）时发布该提交的 `sha-<12 位提交>` 镜像，四个镜像都发布成功后把 `latest` 移到该提交；冒烟不通过的项目电脑镜像不发布，`latest` 也不移动。
   - 在其他分支手动运行只构建、不发布。镜像问题要到合入后的 Nightly 才会在 CI 暴露，因此改动 `docker/` 或镜像内容时，合入前请在本地叠加 `docker/compose.build.yaml` 构建验证，或在该分支手动运行 Nightly。
 - 请保持分支提交历史线性整洁，避免混入 merge commit 或与当前 PR 无关的改动。
+- 入队前检查、保持提交历史 rebase 安全以及 `invalid_merge_commit` 出队排查，见 [`.agents/skills/merge-queue/SKILL.md`](.agents/skills/merge-queue/SKILL.md)。
 
 ## 参考文档
 

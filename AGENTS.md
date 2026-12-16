@@ -79,6 +79,7 @@ npm run test:e2e
 
 - 总索引：[`docs/README.md`](docs/README.md)
 - 贡献与测试指南：[`CONTRIBUTING.md`](CONTRIBUTING.md)
+- 合并队列入队前检查与 rebase 安全：[`.agents/skills/merge-queue/SKILL.md`](.agents/skills/merge-queue/SKILL.md)
 - 功能地图入口：[`docs/features/README.md`](docs/features/README.md)
   - 接入与权限：[`docs/features/onboarding-and-access.md`](docs/features/onboarding-and-access.md)
   - GitHub 自动化：[`docs/features/github-automation.md`](docs/features/github-automation.md)
