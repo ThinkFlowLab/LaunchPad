@@ -188,6 +188,8 @@ test('旧权限明确显示原动作，保存其他字段保留授权，选择�
     await expect.poll(async()=>(await admin('/api/repositories/101/roles')).value.configuration.revision).toBe(2);
     let saved=(await admin('/api/repositories/101/roles')).value.configuration.roles.find(r=>r.role_id==='dev').permissions;
     expect(saved.computer).toBeUndefined();expect(saved.legacy_issues_create).toBe('allow');expect(saved.legacy_issues_read).toBe('deny');expect(saved.legacy_issues_reply).toBe('deny');
+    // Revision 2 can be readable while the save response is still replacing the form.
+    await expect(consoleSaveStatus(page)).toHaveText('已保存');
     await openRoleFormAdvanced(page);
     await issues.selectOption('read');
     await consoleSave(page).click();
