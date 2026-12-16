@@ -23,12 +23,16 @@ import {
   ACTIONS_SCHEDULE_GUARD_REQUIRED_CEILING,
   ensureScheduleGuardState,
   getActionsScheduleGuardSettings,
+  githubWorkflowState,
   pruneScheduleGuardHistory,
   requestScheduleGuardScan,
   saveScannedScheduledWorkflows,
+  saveWorkflowGitHubStates,
+  workflowInactiveOnGitHub,
   type ActionsScheduleGuardSettings,
   type ActionsScheduleGuardStateRow,
   type GuardCancelDecision,
+  type WorkflowGitHubState,
 } from './schedule-guard-storage.js';
 import { oldRows } from '../tasks/repo/shape.js';
 
@@ -38,7 +42,19 @@ export const DEFAULT_SCHEDULE_GUARD_LATE_CHECK_INTERVAL_MS = 5 * 60_000;
 const MAX_WORKFLOW_FILES = 200;
 const MAX_WORKFLOW_FILE_BYTES = 512 * 1024;
 const LEASE_TTL_MS = 120_000;
+const MAX_WORKFLOW_STATE_PAGES = 3;
+// A run GitHub still holds or runs: it will run unless it is cancelled. `pending` waits for its concurrency group (with
+// `queue: max` several wait in turn), `waiting` for an environment's protection rules, `requested` to be scheduled.
 const ACTIVE_RUN_STATUSES = new Set(['queued', 'in_progress', 'waiting', 'requested', 'pending']);
+const ACTIVE_RUN_STATUS_TEXT: Record<string, string> = {
+  queued: '排队中',
+  in_progress: '运行中',
+  waiting: '等待环境保护规则放行',
+  requested: '已创建、等待调度',
+  pending: '在并发组中排队等待',
+};
+// A read of workflow states that GitHub answers with an error leaves the stored states as they were.
+const WORKFLOW_STATE_READ_FAILURE = /^github_(?:http_\d+|permission_\d+|unavailable|invalid_response)$/;
 
 type Connected = {
   github: GitHub;
@@ -86,10 +102,11 @@ function parseJsonStringArray(raw: unknown): string[] {
  * - Enabled by default for enabled projects when the project ceiling reaches `issue` and credentials grant
  *   `actions: write`, degrading quietly with structured preflight diagnostics when prerequisites are absent.
  * - Deterministically dispatches `workflow_dispatch` with zero LLM/task overhead after the configured grace period,
- *   confirming live on GitHub that the logical cycle has neither a `schedule` run nor an active/succeeded run.
+ *   confirming live on GitHub that the logical cycle has neither a `schedule` run nor an active/succeeded run, and that
+ *   the workflow is still active on GitHub (a disabled workflow is never dispatched; see `readWorkflowStates`).
  * - Safely cancels late duplicate `schedule` runs (`runB`) only after live-checking the fallback run (`runA`) on GitHub
- *   and confirming `runA` is still `queued`/`in_progress` or `completed` with `success` (preserving `runB` if `runA`
- *   was cancelled, failed, timed out, or unconfirmed to prevent double-kill).
+ *   and confirming `runA` is still held or running (`ACTIVE_RUN_STATUSES`) or `completed` with `success` (preserving
+ *   `runB` if `runA` was cancelled, failed, timed out, or unconfirmed to prevent double-kill).
  */
 export class ActionsScheduleGuard {
   private timer?: ReturnType<typeof setInterval>;
@@ -236,7 +253,7 @@ export class ActionsScheduleGuard {
         WHERE repository_id = ANY(${activeIds}::text[]) AND decision='pending'`,
       this.store.pg.sql`SELECT * FROM policies WHERE repository_id = ANY(${activeIds}::text[])`,
       this.store.pg.sql`SELECT repository_id, workflow_path, crons_json, has_workflow_dispatch, required_inputs_missing_default_json,
-        event_branch_mismatch_jobs_json, parse_error, first_seen_at_ms
+        event_branch_mismatch_jobs_json, parse_error, first_seen_at_ms, github_state, github_enabled_at_ms
         FROM actions_schedule_guard_workflows WHERE repository_id = ANY(${activeIds}::text[])`,
       this.store.pg.sql<{ repository_id: string }[]>`SELECT DISTINCT repository_id FROM actions_schedule_guard_dispatches
         WHERE repository_id = ANY(${activeIds}::text[])
@@ -334,7 +351,8 @@ export class ActionsScheduleGuard {
     if (state.actions_permission && !['write', 'admin'].includes(state.actions_permission)) return false;
 
     const rows = prefetchedWorkflows ?? await this.db.all(
-      'SELECT workflow_path, crons_json, has_workflow_dispatch, required_inputs_missing_default_json, event_branch_mismatch_jobs_json, parse_error, first_seen_at_ms FROM actions_schedule_guard_workflows WHERE repository_id=?',
+      `SELECT workflow_path, crons_json, has_workflow_dispatch, required_inputs_missing_default_json, event_branch_mismatch_jobs_json, parse_error,
+         first_seen_at_ms, github_state, github_enabled_at_ms FROM actions_schedule_guard_workflows WHERE repository_id=?`,
       repoId,
     );
     if (!rows.length) return false;
@@ -345,18 +363,27 @@ export class ActionsScheduleGuard {
     for (const row of rows) {
       const wfPath = String(row.workflow_path);
       if (excluded.has(wfPath.toLowerCase())) continue;
+      if (workflowInactiveOnGitHub(row.github_state)) continue;
       if (row.parse_error || !row.has_workflow_dispatch) continue;
       if (parseJsonStringArray(row.required_inputs_missing_default_json).length > 0) continue;
       if (parseEventBranchMismatchJobsJson(row.event_branch_mismatch_jobs_json).length > 0) continue;
       const crons = parseJsonStringArray(row.crons_json);
       if (!crons.length) continue;
-      const baselineMs = Math.max(Number(state.activated_at_ms), Number(row.first_seen_at_ms));
+      const baselineMs = this.cycleBaseline(state, row);
       const due = resolveDueWorkflowCycle(crons, nowMs, graceMs, baselineMs, maxStaleLagMs);
       if (!due) continue;
       if (await this.cycleHandled(repoId, wfPath, due, nowMs - graceMs)) continue;
       return true;
     }
     return false;
+  }
+
+  /**
+   * The time before which a workflow's cycles are never dispatched: when the guard was (re-)enabled, when the workflow
+   * was first seen, and when GitHub reported it active again after it was disabled there.
+   */
+  private cycleBaseline(state: ActionsScheduleGuardStateRow, row: Row): number {
+    return Math.max(Number(state.activated_at_ms), Number(row.first_seen_at_ms), Number(row.github_enabled_at_ms || 0));
   }
 
   /**
@@ -537,9 +564,13 @@ export class ActionsScheduleGuard {
     const repoId = String(repo.id);
     const nowMs = this.now();
     const state = await this.state(repoId);
-    // Records the scan only while it still holds the lease; the workflows it found replace the stored ones in the same
-    // transaction, so a scan that lost its lease writes nothing.
-    const finish = (sha: string | null | undefined, workflows?: readonly ParsedScheduledWorkflow[]) => this.store.pg.transaction(async () => {
+    // Records the scan only while it still holds the lease; the workflows it found and their states on GitHub replace the
+    // stored ones in the same transaction, so a scan that lost its lease writes nothing.
+    const finish = (
+      sha: string | null | undefined,
+      workflows?: readonly ParsedScheduledWorkflow[],
+      states?: ReadonlyMap<string, WorkflowGitHubState> | null,
+    ) => this.store.pg.transaction(async () => {
       const held = await this.db.run(
         `UPDATE actions_schedule_guard_state
          SET ${sha === undefined ? '' : 'last_scanned_sha=?, '}last_scanned_at_ms=?, next_scan_at_ms=?, scan_needed=0, last_error=NULL, updated_at=?
@@ -552,6 +583,7 @@ export class ActionsScheduleGuard {
         lease,
       );
       if (held.changes && workflows) await saveScannedScheduledWorkflows(this.store, repoId, sha ?? null, workflows, nowMs);
+      if (held.changes && states) await saveWorkflowGitHubStates(this.store, repoId, states, nowMs, true);
     });
     if (!this.canReadContents(state)) {
       await finish(undefined);
@@ -568,8 +600,11 @@ export class ActionsScheduleGuard {
       return;
     }
 
+    // Disabling or enabling a workflow on GitHub makes no commit, so its state is read on every scan, also when the
+    // default branch has not moved; a repository without scheduled workflows needs no read.
     if (!force && state.last_scanned_sha === headSha && Number(state.last_scanned_at_ms) > 0) {
-      await finish(undefined);
+      const managed = await this.db.get('SELECT 1 FROM actions_schedule_guard_workflows WHERE repository_id=? LIMIT 1', repoId);
+      await finish(undefined, undefined, managed ? await this.readWorkflowStates(github) : null);
       return;
     }
 
@@ -580,7 +615,69 @@ export class ActionsScheduleGuard {
       if (wf) parsed.push(wf);
     }
     parsed.sort((a, b) => a.workflow_path.localeCompare(b.workflow_path, 'en'));
-    await finish(headSha, parsed);
+    await finish(headSha, parsed, parsed.length ? await this.readWorkflowStates(github) : null);
+  }
+
+  /**
+   * Every workflow's state on GitHub (`GET /actions/workflows`, one page of 100 for most repositories), keyed by
+   * lower-cased path. Null when GitHub answers with an error: the stored states then stay as they were.
+   */
+  private async readWorkflowStates(github: GitHub): Promise<Map<string, WorkflowGitHubState> | null> {
+    const states = new Map<string, WorkflowGitHubState>();
+    try {
+      for (let page = 1; page <= MAX_WORKFLOW_STATE_PAGES; page++) {
+        const listing = await github.request('GET', github.path(`/actions/workflows?per_page=100&page=${page}`), undefined, true);
+        if (!listing) return null;
+        const items: unknown[] = Array.isArray(listing.workflows) ? listing.workflows : [];
+        for (const item of items) {
+          const path = (item as { path?: unknown } | null)?.path;
+          const state = githubWorkflowState(item);
+          if (typeof path === 'string' && path && state) states.set(path.toLowerCase(), state);
+        }
+        const total = Number(listing.total_count);
+        if (items.length < 100 || !Number.isFinite(total) || page * 100 >= total) break;
+      }
+    } catch (error) {
+      if (error instanceof TaskError && WORKFLOW_STATE_READ_FAILURE.test(error.code)) return null;
+      throw error;
+    }
+    return states;
+  }
+
+  /** One workflow's state on GitHub right now; undefined when GitHub does not know the workflow file. */
+  private async liveWorkflowState(github: GitHub, wfBasename: string): Promise<WorkflowGitHubState | null | undefined> {
+    const workflow = await github.request('GET', github.path(`/actions/workflows/${encodeURIComponent(wfBasename)}`), undefined, true);
+    return workflow ? githubWorkflowState(workflow) : undefined;
+  }
+
+  /** Records the due cycle of a workflow GitHub reports as not active as skipped: GitHub would refuse its dispatch. */
+  private async skipDisabledCycle(
+    repoId: string,
+    wfPath: string,
+    wfBasename: string,
+    defaultBranch: string,
+    due: { cycleAtMs: number; nextCycleAtMs: number; cycleKey: string },
+    graceMinutes: number,
+  ): Promise<void> {
+    const nowIso = new Date(this.now()).toISOString();
+    await this.db.run(
+      `INSERT INTO actions_schedule_guard_dispatches
+        (id, repository_id, workflow_path, workflow_basename, default_branch, cycle_key,
+         cycle_at_ms, next_cycle_at_ms, grace_minutes, state, reason, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'skipped', 'workflow_disabled', ?, ?) ON CONFLICT DO NOTHING`,
+      `asgd_${randomId().slice(0, 16)}`,
+      repoId,
+      wfPath,
+      wfBasename,
+      defaultBranch,
+      due.cycleKey,
+      due.cycleAtMs,
+      due.nextCycleAtMs,
+      graceMinutes,
+      nowIso,
+      nowIso,
+    );
+    await pruneScheduleGuardHistory(this.store, repoId, this.now());
   }
 
   private async readWorkflowFilesFromTrustedCommit(
@@ -674,6 +771,7 @@ export class ActionsScheduleGuard {
       const wfPath = String(row.workflow_path);
       const wfBasename = String(row.workflow_basename);
       if (excluded.has(wfPath.toLowerCase())) continue;
+      if (workflowInactiveOnGitHub(row.github_state)) continue;
       if (row.parse_error || !row.has_workflow_dispatch) continue;
       if (parseJsonStringArray(row.required_inputs_missing_default_json).length > 0) continue;
       if (parseEventBranchMismatchJobsJson(row.event_branch_mismatch_jobs_json).length > 0) continue;
@@ -681,7 +779,7 @@ export class ActionsScheduleGuard {
       if (!crons.length) continue;
 
       const nowMs = this.now();
-      const baselineMs = Math.max(Number(state.activated_at_ms), Number(row.first_seen_at_ms));
+      const baselineMs = this.cycleBaseline(state, row);
       const due = resolveDueWorkflowCycle(crons, nowMs, graceMs, baselineMs, maxStaleLagMs);
       if (!due) continue;
       if (await this.cycleHandled(repoId, wfPath, due, nowMs - graceMs)) continue;
@@ -772,6 +870,18 @@ export class ActionsScheduleGuard {
         || !covers(projectCeiling(this.store, repoId, recheckPolicy), ACTIONS_SCHEDULE_GUARD_REQUIRED_CEILING)
         || recheckSettings.excluded_workflows.some(w => w.toLowerCase() === wfPath.toLowerCase())
       ) {
+        continue;
+      }
+
+      // The workflow may have been disabled on GitHub since the last scan: GitHub would answer the dispatch with 422.
+      const live = await this.liveWorkflowState(github, wfBasename);
+      if (live === undefined) {
+        await requestScheduleGuardScan(this.store, repoId, nowMs, false);
+        continue;
+      }
+      if (live) await saveWorkflowGitHubStates(this.store, repoId, new Map([[wfPath.toLowerCase(), live]]), this.now(), false);
+      if (live && workflowInactiveOnGitHub(live.state)) {
+        await this.skipDisabledCycle(repoId, wfPath, wfBasename, defaultBranch, due, recheckSettings.grace_minutes);
         continue;
       }
 
@@ -900,8 +1010,27 @@ export class ActionsScheduleGuard {
         });
         throw error;
       }
-      const isUnknown = error instanceof TaskError && error.code === 'github_response_unknown';
       const code = error instanceof TaskError ? error.code : 'dispatch_failed';
+      // A 422 also answers a dispatch of a workflow disabled since the check above. Once GitHub confirms the workflow is
+      // not active, the cycle is skipped, not failed: GitHub refused the dispatch, so no run exists and the bot
+      // dispatch record goes.
+      if (code === 'github_http_422') {
+        const live = await this.liveWorkflowState(github, wfBasename).catch(() => null);
+        if (live && workflowInactiveOnGitHub(live.state)) {
+          await this.store.pg.transaction(async () => {
+            await this.db.run(
+              "UPDATE actions_schedule_guard_dispatches SET state='skipped', reason='workflow_disabled', bot_dispatch_id=NULL, updated_at=? WHERE id=?",
+              errIso,
+              dispatchId,
+            );
+            await this.db.run('DELETE FROM bot_workflow_dispatches WHERE id=?', botDispatchId);
+            await saveWorkflowGitHubStates(this.store, repoId, new Map([[wfPath.toLowerCase(), live]]), this.now(), false);
+          });
+          await pruneScheduleGuardHistory(this.store, repoId, this.now());
+          return;
+        }
+      }
+      const isUnknown = error instanceof TaskError && error.code === 'github_response_unknown';
       await this.store.pg.transaction(async () => {
         await this.db.run(
           'UPDATE actions_schedule_guard_dispatches SET state=?, reason=?, updated_at=? WHERE id=?',
@@ -1086,8 +1215,9 @@ export class ActionsScheduleGuard {
    * 1. Confirms same repo, workflow, default branch, `event === 'schedule'`, `runB.id !== runA.id`, and
    *    `runB.created_at` strictly inside LaunchPad's dispatched logical cycle `[cycleAt, nextCycleAt)`.
    * 2. Re-fetches `runA`'s live GitHub status immediately before cancelling `runB`.
-   * 3. Cancels `runB` ONLY when `runA` is confirmed `queued`/`in_progress` or `completed` with `conclusion === 'success'`;
-   *    preserves `runB` whenever `runA` is `cancelled`, `failure`, `timed_out`, another non-success conclusion, or unconfirmed.
+   * 3. Cancels `runB` ONLY when `runA` is confirmed held or running (`queued`, `pending`, `waiting`, `requested`,
+   *    `in_progress`) or `completed` with `conclusion === 'success'`; preserves `runB` whenever `runA` is `cancelled`,
+   *    `failure`, `timed_out`, another non-success conclusion, or unconfirmed.
    */
   private async processPendingCancels(
     github: GitHub,
@@ -1249,17 +1379,18 @@ export class ActionsScheduleGuard {
         continue;
       }
 
-      // If the workflow has cancel-in-progress: true/expression and runB just appeared, wait briefly before
-      // reading runA so GitHub's concurrency engine finishes preempting runA if it was going to cancel it.
+      // If the workflow has a concurrency group and runB just appeared, wait briefly before reading runA so GitHub's
+      // concurrency engine finishes preempting runA if it was going to: cancel-in-progress cancels a running runA, and
+      // without `queue: max` the new run replaces a runA still pending in the group, whatever cancel-in-progress says.
       const wfRow = await this.db.get(
-        'SELECT cancel_in_progress FROM actions_schedule_guard_workflows WHERE repository_id=? AND lower(workflow_path)=lower(?)',
+        'SELECT has_concurrency, cancel_in_progress FROM actions_schedule_guard_workflows WHERE repository_id=? AND lower(workflow_path)=lower(?)',
         repoId,
         String(dispatch.workflow_path),
       );
       if (
         this.cancelSettleMs > 0
         && wfRow
-        && (wfRow.cancel_in_progress === 'true' || wfRow.cancel_in_progress === 'expression')
+        && (Boolean(wfRow.has_concurrency) || wfRow.cancel_in_progress === 'true' || wfRow.cancel_in_progress === 'expression')
       ) {
         const ageMs = this.now() - liveBCreatedMs;
         if (ageMs >= 0 && ageMs < this.cancelSettleMs) {
@@ -1297,8 +1428,9 @@ export class ActionsScheduleGuard {
 
       const statusA = String(liveRunA.status || '').toLowerCase();
       const conclusionA = liveRunA.conclusion ? String(liveRunA.conclusion).toLowerCase() : null;
-      const runASafeToReplaceLate = statusA === 'queued'
-        || statusA === 'in_progress'
+      // runA replaces runB when it will still run (a fallback held in its concurrency queue is `pending`) or already
+      // succeeded.
+      const runASafeToReplaceLate = ACTIVE_RUN_STATUSES.has(statusA)
         || (statusA === 'completed' && conclusionA === 'success');
 
       if (!runASafeToReplaceLate) {
@@ -1326,10 +1458,11 @@ export class ActionsScheduleGuard {
         await github.withPermissions({ actions: 'write' }, writeToken =>
           github.request('POST', github.path(`/actions/runs/${lateRunId}/cancel`), undefined, false, writeToken),
         );
+        const statusText = statusA === 'completed' ? '已成功' : ACTIVE_RUN_STATUS_TEXT[statusA];
         await recordDecision(
           cancelId,
           'cancelled',
-          `已实时确认补触发运行 #${runAId} 为 ${statusA}${conclusionA ? `/${conclusionA}` : ''}，安全取消同周期迟到 schedule 运行 #${lateRunId}。`,
+          `已实时确认补触发运行 #${runAId} 为 ${statusA}${conclusionA ? `/${conclusionA}` : ''}（${statusText}），安全取消同周期迟到 schedule 运行 #${lateRunId}。`,
           { id: runAId, status: statusA, conclusion: conclusionA },
           {
             action: 'actions_schedule_guard.late_cancelled',

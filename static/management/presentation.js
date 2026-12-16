@@ -40,6 +40,7 @@ const managementOperationLabels = {
 const managementScheduleGuardReadinessLabels = {
   ready: '托管中',
   excluded: '已排除',
+  github_disabled: 'GitHub 上已停用',
   missing_workflow_dispatch: '缺少 workflow_dispatch',
   required_inputs_missing_default: '必填 inputs 缺默认值',
   event_branch_mismatch: '事件分支不一致（已跳过）',

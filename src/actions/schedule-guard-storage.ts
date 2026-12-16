@@ -78,6 +78,7 @@ export interface ActionsScheduleGuardStateRow {
 export type GuardWorkflowReadiness =
   | 'ready'
   | 'excluded'
+  | 'github_disabled'
   | 'missing_workflow_dispatch'
   | 'required_inputs_missing_default'
   | 'event_branch_mismatch'
@@ -172,6 +173,10 @@ export interface GuardWorkflowView {
   has_schedule_guard: boolean;
   parse_error: string | null;
   excluded: boolean;
+  /** The workflow's state on GitHub (`active`, `disabled_manually`, ...); null until a scan finds it there. */
+  github_state: string | null;
+  /** The workflow's `updated_at` on GitHub when its state was read: since when it has had that state. */
+  github_state_at: string | null;
   readiness: GuardWorkflowReadiness;
   readiness_reason: string;
   recommendations: WorkflowRecommendation[];
@@ -453,6 +458,54 @@ export async function saveScannedScheduledWorkflows(
   });
 }
 
+/** A workflow's state as GitHub's Actions API reports it, with the workflow's `updated_at` there. */
+export interface WorkflowGitHubState {
+  state: string;
+  updated_at: string | null;
+}
+
+/**
+ * Whether GitHub reports the workflow as not active (`disabled_manually`, `disabled_inactivity`, `disabled_fork`, ...):
+ * GitHub then runs neither its schedule nor a workflow_dispatch of it. An unknown state (null) is not inactive.
+ */
+export const workflowInactiveOnGitHub = (state: unknown): boolean => typeof state === 'string' && state !== '' && state !== 'active';
+
+/** The state in a workflow object of GitHub's Actions API, or null when it has none. */
+export function githubWorkflowState(workflow: unknown): WorkflowGitHubState | null {
+  const wf = workflow as { state?: unknown; updated_at?: unknown } | null;
+  if (!wf || typeof wf.state !== 'string' || !wf.state) return null;
+  const at = typeof wf.updated_at === 'string' ? Date.parse(wf.updated_at) : NaN;
+  return { state: wf.state, updated_at: Number.isFinite(at) ? new Date(at).toISOString() : null };
+}
+
+/**
+ * Records the states GitHub reports for a repository's scheduled workflows, keyed by lower-cased workflow path. With
+ * `complete` (GitHub's whole list) a stored workflow missing from it goes back to unknown. A workflow that turns active
+ * after GitHub reported another state is re-armed from `nowMs`: the cycles it missed meanwhile are never dispatched.
+ */
+export async function saveWorkflowGitHubStates(
+  store: Store,
+  repositoryId: string,
+  states: ReadonlyMap<string, WorkflowGitHubState>,
+  nowMs: number,
+  complete: boolean,
+): Promise<void> {
+  const paths = [...states.keys()];
+  const values = [...states.values()];
+  await store.pg.sql`UPDATE actions_schedule_guard_workflows w SET
+      github_enabled_at_ms = CASE WHEN s.state = 'active' AND w.github_state <> 'active' THEN ${nowMs}::bigint ELSE w.github_enabled_at_ms END,
+      github_state = s.state,
+      github_state_at = s.at
+    FROM (SELECT o.workflow_path, t.state, t.at FROM actions_schedule_guard_workflows o
+      LEFT JOIN unnest(${paths}::text[], ${values.map(v => v.state)}::text[], ${values.map(v => v.updated_at)}::timestamptz[]) AS t(path, state, at)
+        ON t.path = lower(o.workflow_path)
+      WHERE o.repository_id = ${repositoryId} AND (${complete}::boolean OR t.path IS NOT NULL)) s
+    WHERE w.repository_id = ${repositoryId} AND w.workflow_path = s.workflow_path`;
+}
+
+/** `2026-12-15 03:10 UTC`: a time in a readiness reason, which the console shows as plain text. */
+const utcMinute = (iso: string) => `${iso.slice(0, 10)} ${iso.slice(11, 16)} UTC`;
+
 const jsonObject = (raw: unknown): Record<string, unknown> | null =>
   raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : null;
 const stringList = (raw: unknown): string[] => Array.isArray(raw) ? raw.filter((v): v is string => typeof v === 'string') : [];
@@ -712,12 +765,18 @@ export async function buildActionsScheduleGuardView(
     const hasScheduleGuard = Boolean(row.has_schedule_guard);
     const parseError = row.parse_error ? String(row.parse_error) : null;
     const excluded = excludedSet.has(wfPath.toLowerCase());
+    const githubState = row.github_state ? String(row.github_state) : null;
+    const githubStateAt = row.github_state_at ? new Date(String(row.github_state_at)).toISOString() : null;
 
     let readiness: GuardWorkflowReadiness;
     let readinessReason: string;
     if (excluded) {
       readiness = 'excluded';
       readinessReason = '已在项目黑名单中排除，不执行自动补触发与迟到取消。';
+    } else if (workflowInactiveOnGitHub(githubState)) {
+      readiness = 'github_disabled';
+      readinessReason = `GitHub 上已停用（${githubState}${githubStateAt ? `，${utcMinute(githubStateAt)} 起` : ''}）：`
+        + 'GitHub 不运行已停用 workflow 的 schedule，也不接受它的 workflow_dispatch，因此不补触发；在 GitHub 上重新启用后，下次扫描自动恢复托管。';
     } else if (parseError) {
       readiness = 'invalid_yaml';
       readinessReason = `YAML 解析失败：${parseError}`;
@@ -769,6 +828,8 @@ export async function buildActionsScheduleGuardView(
       has_schedule_guard: hasScheduleGuard,
       parse_error: parseError,
       excluded,
+      github_state: githubState,
+      github_state_at: githubStateAt,
       readiness,
       readiness_reason: readinessReason,
       recommendations,
@@ -806,7 +867,8 @@ export async function buildActionsScheduleGuardView(
       total_workflows: workflows.length,
       ready_workflows: workflows.filter(w => w.readiness === 'ready').length,
       excluded_workflows: workflows.filter(w => w.readiness === 'excluded').length,
-      ineligible_workflows: workflows.filter(w => !['ready', 'excluded'].includes(w.readiness)).length,
+      github_disabled_workflows: workflows.filter(w => w.readiness === 'github_disabled').length,
+      ineligible_workflows: workflows.filter(w => !['ready', 'excluded', 'github_disabled'].includes(w.readiness)).length,
       warnings_count: workflows.reduce((sum, w) => sum + w.recommendations.filter(r => r.severity === 'warn').length, 0),
     },
     workflows,

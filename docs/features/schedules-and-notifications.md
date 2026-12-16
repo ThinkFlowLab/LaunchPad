@@ -70,7 +70,8 @@ launchpad 区分 **项目定时任务**、**飞书会话定时任务** 与 **事
   - 是否声明 `on.workflow_dispatch`；
   - `workflow_dispatch.inputs` 是否存在无默认值的必填项（存在时自动跳过并在清单写明缺失默认值的字段名，避免 HTTP 422）；
   - **事件分支一致性（`event_branch_mismatch` 自动安全跳过）**：控制面补触发发送的是**无参 `workflow_dispatch`**（GitHub 自动套用各 `inputs` 声明的默认值）。扫描阶段会对各 job 级 `if:` 表达式分别在 `schedule` 与无参 `workflow_dispatch` 语境下做静态求值对比，一旦检测到二者会执行不同的 job（例如某 job 仅在 `github.event_name == 'schedule'` 或 `github.event.schedule` 时运行、或 `github.event_name != 'schedule'` / 默认 `inputs` 在无参 `workflow_dispatch` 下会误触另一条手动 job；标准去重 `guard` job 除外），即自动标为「事件分支不一致（已跳过）」，既不补触发也不取消原生 `schedule` 运行，并在控制台与管理接口列明冲突 job 名与改造建议（对齐无参 `workflow_dispatch` 与 `schedule` 条件，或拆分无参定时专用工作流）。若分歧仅存在于 step 内部脚本，仍可通过黑名单显式排除；
-  - 顶层 `concurrency` 与 `cancel-in-progress` 配置及可选的仓库侧 `guard` 守卫。
+  - 顶层 `concurrency` 与 `cancel-in-progress` 配置及可选的仓库侧 `guard` 守卫；
+  - **GitHub 上的启用状态**：每次扫描读取一次各 workflow 在 GitHub 上的状态。GitHub 不运行已停用 workflow 的 `schedule`，也拒绝它的 `workflow_dispatch`（HTTP 422），因此状态为 `disabled_manually`、`disabled_inactivity`、`disabled_fork` 等非 `active` 的 workflow 标为「GitHub 上已停用」，清单、控制台页面与管理查询列出状态和停用时间，不补触发、不记失败。在 GitHub 上重新启用后，下次扫描（默认 30 分钟内）自动恢复托管，停用期间错过的周期不补发。
 - **默认开启与细粒度控制**：对已有及新启用项目均默认开启，支持在控制台页面或经管理助手/飞书对话调整：
   - 项目级总开关（默认开启）；
   - 延迟宽限分钟数（默认 **15 分钟**，可调范围 1–720 分钟）；
@@ -78,6 +79,6 @@ launchpad 区分 **项目定时任务**、**飞书会话定时任务** 与 **事
   - 单条 workflow 的黑名单排除/恢复（默认全部就绪 workflow 纳入托管）。
 - **权限解耦与前置体检**：纯控制面确定性执行，**不创建 LLM 或 `manager.check` 任务（0 AI 成本）**。仅需项目处于启用态、项目能力上限达到「可提 Issue」（`issue`，**无需拉高到「可开 PR」`develop`**）、且 GitHub App 安装具备 `actions: write`（扫描另需 `contents: read`；实时取消/刷新推荐订阅 `workflow_run` 与 `push`）。不满足前置条件时页面与查询接口清晰展示阻塞项与提示，静默降级不刷屏。
 - **确定性补触发与双层防重复（绝不双杀/误杀）**：
-  - 每个托管 workflow 的 UTC Cron 逻辑周期超过宽限期仍未见 `schedule` 运行时，控制面实时查询 GitHub 确认该周期内既无 `schedule` 运行也无 `queued`/`in_progress` 或已 `success` 的运行后，才确定性调用 `workflow_dispatch` 补触发，并写入 `actions_schedule_guard_dispatches` 与标记为 `source='schedule_guard'` 的 `bot_workflow_dispatches` 记录（仅用于 `run_id` 占坑隔离，不会被事件触发器的 `exclude_bot_dispatched` 误拦，确保下游 `workflow_run` / `workflow_job` AI 分析与看板更新正常执行）。
+  - 每个托管 workflow 的 UTC Cron 逻辑周期超过宽限期仍未见 `schedule` 运行时，控制面实时查询 GitHub 确认该周期内既无 `schedule` 运行也无 `queued`/`in_progress` 或已 `success` 的运行、并在发送前再核对该 workflow 在 GitHub 上仍为启用状态后，才确定性调用 `workflow_dispatch` 补触发，并写入 `actions_schedule_guard_dispatches` 与标记为 `source='schedule_guard'` 的 `bot_workflow_dispatches` 记录（仅用于 `run_id` 占坑隔离，不会被事件触发器的 `exclude_bot_dispatched` 误拦，确保下游 `workflow_run` / `workflow_job` AI 分析与看板更新正常执行）。核对时或发送瞬间刚被停用（GitHub 返回 422）的，确认状态后该周期记为「已跳过」（原因 `workflow_disabled`），不记补触发失败。
   - **仓库侧推荐**：对缺少 `concurrency: { cancel-in-progress: false }`、显式写了 `cancel-in-progress: true` 或缺少 `guard` 的 workflow，控制台清单与延迟提示均给出推荐配置片段。
-  - **控制面安全取消**：收到同周期迟到的 `event === 'schedule'` 运行（`runB`）时，仅在同时确认同仓、同 workflow、同默认分支、`runB.id !== runA.id`、`runB.created_at` 归属已补触发周期 `[cycleAt, nextCycleAt)`，且**取消前实时回查补触发 `runA` 的 GitHub 最新状态确认为 `queued`/`in_progress` 或 `completed` + `success`** 时才取消 `runB`；若 `runA` 已被 `cancelled`（例如仓库误配 `cancel-in-progress: true` 导致 `runB` 抢占杀掉 `runA`）、`failure`、`timed_out` 或状态不可确认，绝不取消 `runB`，放行其跑完以杜绝双杀导致零执行。
+  - **控制面安全取消**：收到同周期迟到的 `event === 'schedule'` 运行（`runB`）时，仅在同时确认同仓、同 workflow、同默认分支、`runB.id !== runA.id`、`runB.created_at` 归属已补触发周期 `[cycleAt, nextCycleAt)`，且**取消前实时回查补触发 `runA` 的 GitHub 最新状态确认仍在排队或运行（`queued`、`pending`、`waiting`、`requested`、`in_progress`）或已 `completed` + `success`** 时才取消 `runB`，处置记录写明所依据的 `runA` 状态（例如使用 `concurrency.queue: max` 的工作流，补触发运行在并发组中排队时为 `pending`）；声明了并发组的工作流在 `runB` 刚创建时先短暂等待 GitHub 完成并发处理再回查 `runA`（未使用 `queue: max` 时，新运行会顶掉组内仍在 `pending` 的 `runA`）；若 `runA` 已被 `cancelled`（例如仓库误配 `cancel-in-progress: true` 导致 `runB` 抢占杀掉 `runA`）、`failure`、`timed_out` 或状态不可确认，绝不取消 `runB`，放行其跑完以杜绝双杀导致零执行。

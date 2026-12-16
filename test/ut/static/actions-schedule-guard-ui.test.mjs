@@ -324,3 +324,86 @@ test('actions schedule guard UI renders preflight, workflows, recommendations, a
     { op: 'actions_schedule_guard.update', args: { enabled: true, grace_minutes: 25, cancel_late_duplicate: false }, rev: 'rev-asg-1' },
   ]);
 });
+
+test('actions schedule guard UI shows a workflow disabled on GitHub with its state and since when, and its skipped cycle', async () => {
+  const ctx = loadGuardModule();
+  const panel = makeElement('div');
+  const workflow = (path, name, extra) => ({
+    workflow_path: path,
+    workflow_basename: path.split('/').pop(),
+    workflow_name: name,
+    crons: ['0 2 * * *'],
+    invalid_crons: [],
+    has_workflow_dispatch: true,
+    required_inputs_missing_default: [],
+    event_branch_mismatch_jobs: [],
+    has_concurrency: true,
+    concurrency_group: 'nightly',
+    cancel_in_progress: 'false',
+    has_schedule_guard: false,
+    parse_error: null,
+    excluded: false,
+    recommendations: [],
+    next_cycle_at: '2026-12-16T02:00:00.000Z',
+    latest_dispatch: null,
+    ...extra,
+  });
+  const payload = {
+    project_id: '101',
+    revision: 'rev-asg-2',
+    settings: { enabled: true, grace_minutes: 15, cancel_late_duplicate: true, excluded_workflows: [], revision: 1 },
+    preflight: { project_enabled: true, guard_enabled: true, capability_ceiling: 'issue', ready_for_dispatch: true, blockers: [], warnings: [] },
+    scan: { default_branch: 'main', last_scanned_sha: null, last_scanned_at: '2026-12-15T20:00:00.000Z', scan_needed: false, last_error: null },
+    summary: { total_workflows: 3, ready_workflows: 1, excluded_workflows: 0, github_disabled_workflows: 1, ineligible_workflows: 0, warnings_count: 0 },
+    workflows: [
+      workflow('.github/workflows/gaia-nightly-schedule.yml', 'GAIA Nightly', {
+        github_state: 'disabled_manually',
+        github_state_at: '2026-12-15T03:10:27.000Z',
+        readiness: 'github_disabled',
+        readiness_reason: 'GitHub 上已停用（disabled_manually，2026-12-15 03:10 UTC 起）：在 GitHub 上重新启用后，下次扫描自动恢复托管。',
+      }),
+      workflow('.github/workflows/nightly.yml', 'Nightly', {
+        github_state: 'active', github_state_at: '2026-12-01T00:00:00.000Z', readiness: 'ready', readiness_reason: '已纳管',
+      }),
+      workflow('.github/workflows/new.yml', 'New', { github_state: null, github_state_at: null, readiness: 'ready', readiness_reason: '已纳管' }),
+    ],
+    dispatches: [{
+      id: 'asgd_2',
+      workflow_basename: 'gaia-nightly-schedule.yml',
+      cycle_key: '2026-12-15T20:00:00.000Z',
+      state: 'skipped',
+      reason: 'workflow_disabled',
+      dispatch_run_id: null,
+      dispatched_at: null,
+      created_at: '2026-12-15T20:15:00.000Z',
+    }],
+    cancels: [],
+  };
+  ctx.renderActionsScheduleGuard(panel, {
+    project: '101',
+    read: async () => payload,
+    command: async () => {},
+    busy: () => false,
+    invalidate: () => false,
+    active: () => true,
+  });
+  await new Promise(resolve => setImmediate(resolve));
+
+  // The GitHub state row of each card: disabled with its state and since when, active, or not yet read.
+  const githubStateOf = path => {
+    const card = findAll(panel, n => n.dataset?.workflowPath === path)[0];
+    const terms = findAll(card, n => n.tagName === 'DT');
+    const index = terms.findIndex(dt => dt.textContent === 'GitHub 状态');
+    return findAll(card, n => n.tagName === 'DD')[index]?.textContent;
+  };
+  const disabledCard = findAll(panel, n => n.dataset?.workflowPath === '.github/workflows/gaia-nightly-schedule.yml')[0];
+  assert.ok(findAll(disabledCard, n => n.tagName === 'SPAN' && n.textContent === 'GitHub 上已停用' && /status-warning/.test(n.className)).length);
+  assert.match(textOf(disabledCard), /disabled_manually，2026-12-15 03:10 UTC 起/);
+  assert.equal(githubStateOf('.github/workflows/gaia-nightly-schedule.yml'), '已停用（disabled_manually · 2026-12-15T03:10:27.000Z 起）');
+  assert.equal(githubStateOf('.github/workflows/nightly.yml'), '已启用（active）');
+  assert.equal(githubStateOf('.github/workflows/new.yml'), '待扫描同步');
+
+  const txt = textOf(panel);
+  assert.match(txt, /托管就绪 1 条 · 黑名单已排除 0 条 · GitHub 上已停用 1 条 · 暂不可托管 0 条/);
+  assert.match(txt, /gaia-nightly-schedule\.yml · 周期 2026-12-15T20:00:00\.000Z · 已跳过\s*（该 workflow 在 GitHub 上已停用，未补触发）/);
+});

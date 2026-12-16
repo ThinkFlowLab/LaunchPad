@@ -13,6 +13,7 @@ const asgCeilingLabels = {
 const asgReadinessLabels = {
   ready: { text: '托管中', cls: 'status status-success' },
   excluded: { text: '已排除', cls: 'status' },
+  github_disabled: { text: 'GitHub 上已停用', cls: 'status status-warning' },
   missing_workflow_dispatch: { text: '缺少 workflow_dispatch', cls: 'status status-warning' },
   required_inputs_missing_default: { text: '必填 inputs 缺默认值', cls: 'status status-warning' },
   event_branch_mismatch: { text: '事件分支不一致（已跳过）', cls: 'status status-warning' },
@@ -51,7 +52,15 @@ const asgDispatchReasonLabels = {
   schedule_already_ran: '实时核验周期内已有 schedule 运行',
   cycle_run_active: '实时核验周期内已有排队/运行中的运行',
   cycle_already_succeeded: '实时核验周期内已有成功运行',
+  workflow_disabled: '该 workflow 在 GitHub 上已停用，未补触发',
 };
+
+// A workflow's state on GitHub, read on every scan: GitHub runs neither the schedule nor a dispatch of a disabled one.
+function asgFormatGithubState(wf) {
+  if (!wf.github_state) return '待扫描同步';
+  if (wf.github_state === 'active') return '已启用（active）';
+  return `已停用（${wf.github_state}${wf.github_state_at ? ` · ${timestamp(wf.github_state_at)} 起` : ''}）`;
+}
 
 const asgCancelDecisionLabels = {
   pending: '等待实时核验',
@@ -167,7 +176,7 @@ function renderActionsScheduleGuard(panel, ctx) {
     host.replaceChildren();
     host.append(
       element('h3', '定时 Actions 延迟兜底触发'),
-      note('自动从可信默认分支扫描 .github/workflows/*.yml 中声明了 on.schedule（UTC Cron）的工作流。超过宽限期未见该周期 schedule 运行且实时确认无进行中或已成功运行时，由控制面确定性调用无参 workflow_dispatch 补触发（零 AI 成本，仅需项目能力上限至少「可提 Issue」及 App 具备 actions: write）；对必填 inputs 缺默认值或 schedule 与无参 workflow_dispatch 触发的 job 条件不一致的工作流会自动跳过防误触发；补触发运行可正常衔接下游事件触发 AI 分析与看板更新，迟到的重复 schedule 运行会先实时核验补触发 run 状态再安全取消，绝不双杀或误杀。'),
+      note('自动从可信默认分支扫描 .github/workflows/*.yml 中声明了 on.schedule（UTC Cron）的工作流。超过宽限期未见该周期 schedule 运行且实时确认无进行中或已成功运行时，由控制面确定性调用无参 workflow_dispatch 补触发（零 AI 成本，仅需项目能力上限至少「可提 Issue」及 App 具备 actions: write）；对必填 inputs 缺默认值或 schedule 与无参 workflow_dispatch 触发的 job 条件不一致的工作流会自动跳过防误触发，在 GitHub 上已停用的工作流不补触发、重新启用后下次扫描自动恢复；补触发运行可正常衔接下游事件触发 AI 分析与看板更新，迟到的重复 schedule 运行会先实时核验补触发 run 状态再安全取消，绝不双杀或误杀。'),
     );
 
     if (loadErr) {
@@ -297,7 +306,7 @@ function renderActionsScheduleGuard(panel, ctx) {
       checkRow(
         '迟到重复 schedule 自动取消（防双杀安全模式）',
         cancelLateCb,
-        '仅当实时回查确认补触发运行 runA 仍为 queued/in_progress 或已 completed/success 时才取消迟到 runB；若 runA 已被 cancelled/failure/timed_out 或不可确认，绝不取消 runB。',
+        '仅当实时回查确认补触发运行 runA 仍在排队或运行（queued/pending/waiting/requested/in_progress，含在并发组中排队等待）或已 completed/success 时才取消迟到 runB；若 runA 已被 cancelled/failure/timed_out 或不可确认，绝不取消 runB。',
       ),
       formErr,
       formActions,
@@ -310,7 +319,9 @@ function renderActionsScheduleGuard(panel, ctx) {
     wfBox.setAttribute('data-testid', 'asg-workflows');
     wfBox.append(
       element('h4', `默认分支定时工作流清单（共 ${summary.total_workflows ?? workflows.length} 条）`),
-      note(`托管就绪 ${summary.ready_workflows ?? 0} 条 · 黑名单已排除 ${summary.excluded_workflows ?? 0} 条 · 暂不可托管 ${summary.ineligible_workflows ?? 0} 条`),
+      note(`托管就绪 ${summary.ready_workflows ?? 0} 条 · 黑名单已排除 ${summary.excluded_workflows ?? 0} 条`
+        + (summary.github_disabled_workflows ? ` · GitHub 上已停用 ${summary.github_disabled_workflows} 条` : '')
+        + ` · 暂不可托管 ${summary.ineligible_workflows ?? 0} 条`),
     );
 
     if (!workflows.length) {
@@ -350,6 +361,7 @@ function renderActionsScheduleGuard(panel, ctx) {
           note(wf.readiness_reason || ''),
           facts([
             ['UTC Cron', wf.crons?.length ? wf.crons.join('；') : (wf.invalid_crons?.length ? `无效：${wf.invalid_crons.join('；')}` : '无')],
+            ['GitHub 状态', asgFormatGithubState(wf)],
             ['下次逻辑周期', wf.next_cycle_at ? timestamp(wf.next_cycle_at) : '无'],
             ['workflow_dispatch', wdSummary],
             ['并发策略', asgFormatConcurrency(wf)],

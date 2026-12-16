@@ -106,9 +106,19 @@ async function createGuardFixture(t, options = {}) {
     nextRunId: 5000,
     dispatchMode: options.dispatchMode ?? 'return_details', // 'return_details' | '204_with_run' | '204_no_run'
     runAOverrides: new Map(), // runId -> object | { statusCode }
+    workflowStates: new Map(), // workflow basename -> { state, updated_at } on GitHub; unlisted workflows are active
+    disableOnDispatch: new Set(), // basenames disabled on GitHub just as their dispatch arrives (answered with 422)
     requests: [],
     dispatches: [],
+    refusedDispatches: [],
     cancels: [],
+  };
+  // GitHub knows the workflow files of the default branch's head and reports each one's state.
+  const workflowFiles = () => Object.keys(state.filesBySha[state.headSha] || {});
+  const workflowObject = (filePath, index) => {
+    const base = filePath.split('/').pop();
+    const github = state.workflowStates.get(base) ?? { state: 'active', updated_at: '2026-12-01T00:00:00.000Z' };
+    return { id: 700 + index, name: base, path: filePath, state: github.state, created_at: '2026-11-01T00:00:00.000Z', updated_at: github.updated_at };
   };
 
   const blobMap = new Map();
@@ -194,6 +204,17 @@ async function createGuardFixture(t, options = {}) {
       return send({ message: 'Not Found' }, 404);
     }
 
+    if (path === '/repos/fixture/project-101/actions/workflows' && req.method === 'GET') {
+      const workflows = workflowFiles().map(workflowObject);
+      return send({ total_count: workflows.length, workflows });
+    }
+    const wfMatch = /^\/repos\/fixture\/project-101\/actions\/workflows\/([^/]+)$/.exec(path);
+    if (wfMatch && req.method === 'GET') {
+      const files = workflowFiles();
+      const index = files.findIndex(p => p.split('/').pop() === decodeURIComponent(wfMatch[1]));
+      return index >= 0 ? send(workflowObject(files[index], index)) : send({ message: 'Not Found' }, 404);
+    }
+
     const wfRunsMatch = /^\/repos\/fixture\/project-101\/actions\/workflows\/([^/]+)\/runs$/.exec(path);
     if (wfRunsMatch && req.method === 'GET') {
       const wfBase = decodeURIComponent(wfRunsMatch[1]);
@@ -211,6 +232,13 @@ async function createGuardFixture(t, options = {}) {
     const dispatchMatch = /^\/repos\/fixture\/project-101\/actions\/workflows\/([^/]+)\/dispatches$/.exec(path);
     if (dispatchMatch && req.method === 'POST') {
       const wfBase = decodeURIComponent(dispatchMatch[1]);
+      if (state.disableOnDispatch.has(wfBase)) {
+        state.workflowStates.set(wfBase, { state: 'disabled_manually', updated_at: new Date(clockMs).toISOString() });
+      }
+      if ((state.workflowStates.get(wfBase)?.state ?? 'active') !== 'active') {
+        state.refusedDispatches.push({ workflow: wfBase, atMs: clockMs });
+        return send({ message: "Cannot trigger a 'workflow_dispatch' on a disabled workflow" }, 422);
+      }
       state.dispatches.push({ workflow: wfBase, body, atMs: clockMs });
       const runId = ++state.nextRunId;
       const htmlUrl = `https://github.com/fixture/project-101/actions/runs/${runId}`;
@@ -541,7 +569,7 @@ test('skips fallback dispatch when schedule webhook was already observed or live
   );
 });
 
-test('late duplicate schedule safe-cancel: cancels ONLY when runA is live-confirmed queued/in_progress/success and STRICTLY preserves runB when runA is cancelled/failed/timed_out/unconfirmed/out-of-cycle', async t => {
+test('late duplicate schedule safe-cancel: cancels ONLY when runA is live-confirmed held or running (queued/pending/waiting/requested/in_progress) or succeeded, and STRICTLY preserves runB when runA is cancelled/failed/timed_out/unconfirmed/out-of-cycle', async t => {
   const f = await createGuardFixture(t, {
     startMs: Date.parse('2026-12-08T01:50:00.000Z'),
     filesBySha: {
@@ -636,7 +664,31 @@ test('late duplicate schedule safe-cancel: cancels ONLY when runA is live-confir
   assert.equal(f.state.cancels.some(c => c.runId === 8008), true);
   assert.equal(copyGet(f.h.store, 'SELECT decision FROM actions_schedule_guard_cancels WHERE late_run_id=8008').decision, 'cancelled');
 
-  // Case 9: cancel_late_duplicate switched OFF -> preserves runB without calling cancel!
+  // Cases 9-11 (#87): runA still held by GitHub -> SAFE TO CANCEL runB, and the decision names runA's status. A fallback
+  // waiting in a `queue: max` concurrency group is `pending`; `waiting` awaits an environment, `requested` scheduling.
+  for (const [lateId, status, text, createdAt] of [
+    [8010, 'pending', '在并发组中排队等待', '2026-12-08T02:28:00.000Z'],
+    [8011, 'waiting', '等待环境保护规则放行', '2026-12-08T02:29:00.000Z'],
+    [8012, 'requested', '已创建、等待调度', '2026-12-08T02:30:00.000Z'],
+  ]) {
+    runA.status = status;
+    runA.conclusion = null;
+    await sendLateSchedule(lateId, createdAt);
+    assert.equal(f.state.cancels.some(c => c.runId === lateId), true, `runA ${status} must replace late runB`);
+    const decided = copyGet(f.h.store, 'SELECT decision, detail, dispatch_run_status FROM actions_schedule_guard_cancels WHERE late_run_id=?', lateId);
+    assert.equal(decided.decision, 'cancelled');
+    assert.equal(decided.dispatch_run_status, status);
+    assert.match(decided.detail, new RegExp(`补触发运行 #5001 为 ${status}（${text}）`));
+  }
+
+  // Case 12: runA in a status GitHub does not document -> unconfirmed, runB preserved.
+  runA.status = 'paused_for_reasons';
+  runA.conclusion = null;
+  await sendLateSchedule(8013, '2026-12-08T02:31:00.000Z');
+  assert.equal(f.state.cancels.some(c => c.runId === 8013), false);
+  assert.equal(copyGet(f.h.store, 'SELECT decision FROM actions_schedule_guard_cancels WHERE late_run_id=8013').decision, 'preserved_run_a_unconfirmed');
+
+  // Case 13: cancel_late_duplicate switched OFF -> preserves runB without calling cancel!
   const offRes = await f.command('actions_schedule_guard.update', { cancel_late_duplicate: false });
   assert.ok([200, 201].includes(offRes.status), `unexpected status ${offRes.status}`);
   assert.equal(offRes.value.state, 'succeeded');
@@ -1101,4 +1153,93 @@ jobs:
   });
   await f.guard.tick();
   assert.deepEqual(f.state.cancels, [], 'event_branch_mismatch workflow must never cancel native schedule runs');
+});
+
+test('never dispatches a workflow disabled on GitHub: lists it as disabled with its state, resumes after re-enabling without catching up missed cycles, and records a disable between check and dispatch as skipped / workflow_disabled', async t => {
+  const GAIA = '.github/workflows/gaia-nightly.yml';
+  const f = await createGuardFixture(t, {
+    startMs: Date.parse('2026-12-08T01:50:00.000Z'),
+    filesBySha: { [SHA_A]: { [GAIA]: NIGHTLY_YAML, '.github/workflows/nightly.yml': NIGHTLY_YAML } },
+  });
+  const disabledAt = '2026-12-07T03:10:27Z';
+  f.state.workflowStates.set('gaia-nightly.yml', { state: 'disabled_manually', updated_at: disabledAt });
+  const gaiaRows = () => copyAll(f.h.store, 'SELECT cycle_key, state, reason, bot_dispatch_id FROM actions_schedule_guard_dispatches WHERE workflow_path=? ORDER BY cycle_key', GAIA)
+    .map(row => ({ ...row }));
+  const gaiaOf = async () => (await f.query('get_actions_schedule_guard')).workflows.find(w => w.workflow_path === GAIA);
+  const sent = workflow => f.state.dispatches.filter(d => d.workflow === workflow).length;
+
+  // 1. The scan reads every workflow's state with one list call: the disabled one is listed as such, state and since when.
+  await f.guard.tick();
+  assert.equal(f.state.requests.filter(r => r.path === '/repos/fixture/project-101/actions/workflows').length, 1);
+  const view = await f.query('get_actions_schedule_guard');
+  const byPath = Object.fromEntries(view.workflows.map(w => [w.workflow_path, w]));
+  assert.equal(byPath[GAIA].readiness, 'github_disabled');
+  assert.equal(byPath[GAIA].github_state, 'disabled_manually');
+  assert.equal(byPath[GAIA].github_state_at, '2026-12-07T03:10:27.000Z');
+  assert.match(byPath[GAIA].readiness_reason, /^GitHub 上已停用（disabled_manually，2026-12-07 03:10 UTC 起）/);
+  assert.equal(byPath['.github/workflows/nightly.yml'].readiness, 'ready');
+  assert.equal(byPath['.github/workflows/nightly.yml'].github_state, 'active');
+  assert.deepEqual(
+    [view.summary.ready_workflows, view.summary.github_disabled_workflows, view.summary.ineligible_workflows],
+    [1, 1, 0],
+  );
+
+  // 2. Past the grace period only nightly.yml is dispatched: no request, no dispatch row and no 422 for the disabled one.
+  f.setNow(Date.parse('2026-12-08T02:16:00.000Z'));
+  await f.guard.tick();
+  assert.equal(sent('nightly.yml'), 1);
+  assert.equal(sent('gaia-nightly.yml'), 0);
+  assert.equal(f.state.refusedDispatches.length, 0);
+  assert.equal(f.state.requests.filter(r => r.path.includes('/actions/workflows/gaia-nightly.yml')).length, 0);
+  assert.deepEqual(gaiaRows(), []);
+
+  // 3. Re-enabled on GitHub at 02:25: the next scan finds it active and manages it again, but the 02:00 cycle it missed
+  //    while disabled is not caught up.
+  f.state.workflowStates.set('gaia-nightly.yml', { state: 'active', updated_at: '2026-12-08T02:25:00Z' });
+  f.setNow(Date.parse('2026-12-08T02:31:00.000Z'));
+  await f.guard.tick();
+  assert.equal((await gaiaOf()).readiness, 'ready');
+  assert.equal((await gaiaOf()).github_state, 'active');
+  assert.equal(sent('gaia-nightly.yml'), 0);
+  assert.deepEqual(gaiaRows(), []);
+
+  // 4. Its next late cycle is dispatched again.
+  f.setNow(Date.parse('2026-12-09T02:16:00.000Z'));
+  await f.guard.tick();
+  assert.equal(sent('gaia-nightly.yml'), 1);
+  assert.deepEqual(gaiaRows().map(r => [r.cycle_key, r.state]), [['2026-12-09T02:00:00.000Z', 'dispatched']]);
+
+  // 5. Disabled on GitHub between the check and the dispatch: GitHub answers 422, the guard confirms the state and
+  //    records the cycle as skipped / workflow_disabled, not failed, and drops the bot dispatch record of the refused call.
+  f.state.disableOnDispatch.add('gaia-nightly.yml');
+  f.setNow(Date.parse('2026-12-10T02:16:00.000Z'));
+  await f.guard.tick();
+  f.state.disableOnDispatch.clear();
+  assert.equal(f.state.refusedDispatches.length, 1);
+  assert.equal(sent('gaia-nightly.yml'), 1);
+  assert.equal(sent('nightly.yml'), 3);
+  assert.deepEqual(gaiaRows().at(-1), { cycle_key: '2026-12-10T02:00:00.000Z', state: 'skipped', reason: 'workflow_disabled', bot_dispatch_id: null });
+  assert.equal(copyGet(f.h.store, "SELECT count(*) n FROM actions_schedule_guard_dispatches WHERE state='failed'").n, 0);
+  assert.equal(copyGet(f.h.store, 'SELECT count(*) n FROM bot_workflow_dispatches WHERE workflow=?', GAIA).n, 1);
+  assert.equal((await gaiaOf()).readiness, 'github_disabled');
+  const listed = await f.query('list_actions_schedule_guard_dispatches', { limit: 20 });
+  assert.equal(listed.dispatches.find(d => d.workflow_path === GAIA && d.cycle_key === '2026-12-10T02:00:00.000Z').reason, 'workflow_disabled');
+
+  // 6. Re-enabled before the next day's scan, then disabled again after it: the check right before the dispatch finds it
+  //    disabled, so nothing is sent and the cycle is skipped.
+  f.state.workflowStates.set('gaia-nightly.yml', { state: 'active', updated_at: '2026-12-10T08:00:00Z' });
+  f.setNow(Date.parse('2026-12-11T01:50:00.000Z'));
+  await f.guard.tick();
+  assert.equal((await gaiaOf()).readiness, 'ready');
+  f.state.workflowStates.set('gaia-nightly.yml', { state: 'disabled_manually', updated_at: '2026-12-11T02:10:00Z' });
+  const scansBefore = f.state.requests.filter(r => r.path === '/repos/fixture/project-101/actions/workflows').length;
+  f.setNow(Date.parse('2026-12-11T02:16:00.000Z'));
+  await f.guard.tick();
+  assert.equal(f.state.requests.filter(r => r.path === '/repos/fixture/project-101/actions/workflows').length, scansBefore, 'no scan in this tick');
+  assert.equal(f.state.refusedDispatches.length, 1);
+  assert.equal(sent('gaia-nightly.yml'), 1);
+  assert.deepEqual(gaiaRows().at(-1), { cycle_key: '2026-12-11T02:00:00.000Z', state: 'skipped', reason: 'workflow_disabled', bot_dispatch_id: null });
+  const gaia = await gaiaOf();
+  assert.equal(gaia.readiness, 'github_disabled');
+  assert.equal(gaia.github_state_at, '2026-12-11T02:10:00.000Z');
 });
