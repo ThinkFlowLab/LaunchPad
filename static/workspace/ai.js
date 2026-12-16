@@ -334,27 +334,26 @@ function aiRolePool(id, data, params, remember) {
   const groupParams = new URLSearchParams(params);
   groupParams.delete('role');
   bar.append(aiFilters('角色负载', groups.map(([key, name, rows]) => [key, name, rows.length]), group, groupParams));
+  const actions = element('div', '', 'ai-pool-actions');
+  const manager = element('a', 'Manager 提示词与规则', 'button-link btn-secondary');
+  manager.href = '#/projects/' + id + '/roles?tab=manager';
+  manager.dataset.testid = 'ai-pool-manager-link';
+  const library = element('a', '技能库', 'button-link btn-secondary');
+  library.href = '#/projects/' + id + '/roles?tab=library';
+  library.dataset.testid = 'ai-pool-library-link';
+  actions.append(manager, library);
   if (data.can_edit) {
-    const actions = element('div', '', 'ai-pool-actions');
-    const manager = element('a', 'Manager 提示词与规则', 'button-link btn-secondary');
-    manager.href = '#/projects/' + id + '/roles?tab=manager';
-    manager.dataset.testid = 'ai-pool-manager-link';
-    const library = element('a', '技能库', 'button-link btn-secondary');
-    library.href = '#/projects/' + id + '/roles?tab=library';
-    library.dataset.testid = 'ai-pool-library-link';
     const add = element('a', '新增 Bot', 'button-link btn-primary');
     add.href = '#/projects/' + id + '/roles?new=1';
     add.dataset.testid = 'ai-pool-add-bot';
-    actions.append(manager, library, add);
-    bar.append(actions);
+    actions.append(add);
   }
+  bar.append(actions);
   const footer = element('div', '', 'ai-bar ai-pool-footer');
   footer.append(element('p', '角色配置与技能绑定仅对本项目生效。', 'muted'));
-  if (data.can_edit) {
-    const overview = consoleLink('#/projects/' + id + '/roles', '全部角色与后端状态');
-    overview.dataset.testid = 'ai-pool-all-roles';
-    footer.append(overview);
-  }
+  const overview = consoleLink('#/projects/' + id + '/roles', '全部角色与后端状态');
+  overview.dataset.testid = 'ai-pool-all-roles';
+  footer.append(overview);
   if (!roles.length) return [bar, consoleState('暂无符合条件的 Bot', '可以切换其他负载状态查看。'), footer];
   const selected = roles.find(r => r.role === params.get('role')) || roles.find(active) || roles[0];
   const split = aiSplit('项目 Bot', roles, selected, (row, role) => {

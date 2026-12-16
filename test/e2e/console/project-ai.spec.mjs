@@ -130,6 +130,7 @@ test('desktop project AI views link scoped decisions, live tasks, filtered histo
     await page.reload();
     await expect(body.locator('[data-role=dev]')).toHaveAttribute('aria-pressed', 'true');
     await body.getByText('有排队 1').click();
+    await expect(body.locator('[data-role=manager]')).toHaveAttribute('aria-pressed', 'true');
     await expect(body.locator('.ai-choice')).toHaveCount(1);
     await body.getByText('全部记录').click();
     await expect(body.getByLabel('参与执行的 Bot')).toHaveValue('manager');
@@ -181,13 +182,26 @@ test('a read-only project grant exposes the pool without Bot or release controls
     await page.getByLabel('密码', { exact: true }).fill(password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
     await expect(page.locator('.ai-pool')).toContainText('Manager');
-    await expect(page.locator('.ai-page a[href^="#/projects/101/roles"]')).toHaveCount(0);
+    // Mutating Bot controls stay hidden without roles.edit, while read-only browsing links remain reachable.
+    await expect(page.getByRole('link', { name: '新增 Bot', exact: true })).toHaveCount(0);
+    await expect(page.getByRole('link', { name: '配置 Bot', exact: true })).toHaveCount(0);
+    await expect(page.locator('.ai-page a[href="#/projects/101/roles?new=1"]')).toHaveCount(0);
     await expect(page.locator('#tabs [data-console-nav=release]')).toHaveCount(0);
+    await page.getByTestId('ai-pool-all-roles').click();
+    await expect(page).toHaveURL(/#\/projects\/101\/roles$/);
+    await expect(page.locator('[data-role-version]').first()).toBeVisible();
+    await expect(page.locator('input[name=new_role], .role-save')).toHaveCount(0);
+    await page.getByTestId('roles-back-to-pool').click();
+    await expect(page).toHaveURL(/#\/projects\/101\/ai\/roles$/);
+    await page.getByTestId('ai-pool-manager-link').click();
+    await expect(page).toHaveURL(/#\/projects\/101\/roles\?tab=manager$/);
+    await page.getByTestId('roles-back-to-pool').click();
+    await page.getByTestId('ai-pool-library-link').click();
+    await expect(page).toHaveURL(/#\/projects\/101\/roles\?tab=library$/);
+    await expect(page.getByLabel('搜索技能库')).toBeEditable();
     await page.goto(h.admin + '/#/projects/101/roles?new=1');
     await expect(page.locator('[data-role-version]').first()).toBeVisible();
     await expect(page.locator('input[name=new_role], .role-save')).toHaveCount(0);
-    await page.getByTestId('roles-tab-library').click();
-    await expect(page.getByLabel('搜索技能库')).toBeEditable();
     await page.getByTestId('roles-tab-team').click();
     for (const role of ['manager', 'dev']) {
       await page.getByTestId('role-list-' + role).click();
