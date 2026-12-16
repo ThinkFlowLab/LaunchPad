@@ -108,6 +108,12 @@ async function createGuardFixture(t, options = {}) {
     runAOverrides: new Map(), // runId -> object | { statusCode }
     workflowStates: new Map(), // workflow basename -> { state, updated_at } on GitHub; unlisted workflows are active
     disableOnDispatch: new Set(), // basenames disabled on GitHub just as their dispatch arrives (answered with 422)
+    extraListedWorkflows: 0, // workflows GitHub lists ahead of the default branch's files (other branches, removed files)
+    omitWorkflowTotal: false, // list workflows without total_count
+    rateLimitAfterRefusal: false, // the next refused dispatch sets rateLimitedWorkflow to its workflow
+    // Reads of this workflow answer 429. Retry-After: 0 keeps the refusal from blocking the bucket's other requests, so a
+    // back-off can only come from the guard handling this refusal.
+    rateLimitedWorkflow: null,
     requests: [],
     dispatches: [],
     refusedDispatches: [],
@@ -205,11 +211,22 @@ async function createGuardFixture(t, options = {}) {
     }
 
     if (path === '/repos/fixture/project-101/actions/workflows' && req.method === 'GET') {
-      const workflows = workflowFiles().map(workflowObject);
-      return send({ total_count: workflows.length, workflows });
+      const extra = Array.from({ length: state.extraListedWorkflows }, (_, i) => ({
+        id: 9000 + i, name: `old-${i}.yml`, path: `.github/workflows/old-${i}.yml`, state: 'active',
+        created_at: '2026-01-01T00:00:00.000Z', updated_at: '2026-01-01T00:00:00.000Z',
+      }));
+      const all = [...extra, ...workflowFiles().map(workflowObject)];
+      const perPage = Number(url.searchParams.get('per_page') || 30);
+      const page = Number(url.searchParams.get('page') || 1);
+      const workflows = all.slice((page - 1) * perPage, page * perPage);
+      return send(state.omitWorkflowTotal ? { workflows } : { total_count: all.length, workflows });
     }
     const wfMatch = /^\/repos\/fixture\/project-101\/actions\/workflows\/([^/]+)$/.exec(path);
     if (wfMatch && req.method === 'GET') {
+      if (state.rateLimitedWorkflow === decodeURIComponent(wfMatch[1])) {
+        res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': '0' });
+        return res.end(JSON.stringify({ message: 'API rate limit exceeded' }));
+      }
       const files = workflowFiles();
       const index = files.findIndex(p => p.split('/').pop() === decodeURIComponent(wfMatch[1]));
       return index >= 0 ? send(workflowObject(files[index], index)) : send({ message: 'Not Found' }, 404);
@@ -237,6 +254,7 @@ async function createGuardFixture(t, options = {}) {
       }
       if ((state.workflowStates.get(wfBase)?.state ?? 'active') !== 'active') {
         state.refusedDispatches.push({ workflow: wfBase, atMs: clockMs });
+        if (state.rateLimitAfterRefusal) state.rateLimitedWorkflow = wfBase;
         return send({ message: "Cannot trigger a 'workflow_dispatch' on a disabled workflow" }, 422);
       }
       state.dispatches.push({ workflow: wfBase, body, atMs: clockMs });
@@ -1155,7 +1173,7 @@ jobs:
   assert.deepEqual(f.state.cancels, [], 'event_branch_mismatch workflow must never cancel native schedule runs');
 });
 
-test('never dispatches a workflow disabled on GitHub: lists it as disabled with its state, resumes after re-enabling without catching up missed cycles, and records a disable between check and dispatch as skipped / workflow_disabled', async t => {
+test('never dispatches a workflow disabled on GitHub: lists it as disabled with its state, resumes after re-enabling without catching up missed cycles, and records a disable between check and dispatch as skipped / workflow_disabled; a cut-off state listing keeps the states it did not reach and a rate-limited 422 confirmation backs off', async t => {
   const GAIA = '.github/workflows/gaia-nightly.yml';
   const f = await createGuardFixture(t, {
     startMs: Date.parse('2026-12-08T01:50:00.000Z'),
@@ -1242,4 +1260,41 @@ test('never dispatches a workflow disabled on GitHub: lists it as disabled with 
   const gaia = await gaiaOf();
   assert.equal(gaia.readiness, 'github_disabled');
   assert.equal(gaia.github_state_at, '2026-12-11T02:10:00.000Z');
+
+  // 7. GitHub lists more workflows than the scan reads (three pages of 100), the managed ones on the fourth page. With or
+  //    without total_count the cut-off listing is not taken as complete: the stored states it did not reach stay.
+  f.state.extraListedWorkflows = 300;
+  const listCalls = () => f.state.requests.filter(r => r.path === '/repos/fixture/project-101/actions/workflows');
+  for (const [omitTotal, at] of [[false, '2026-12-11T06:00:00.000Z'], [true, '2026-12-11T07:00:00.000Z']]) {
+    f.state.omitWorkflowTotal = omitTotal;
+    const before = listCalls().length;
+    f.setNow(Date.parse(at));
+    await f.guard.tick();
+    assert.deepEqual(listCalls().slice(before).map(r => new URLSearchParams(r.query).get('page')), ['1', '2', '3'], `total_count omitted: ${omitTotal}`);
+    const cut = await gaiaOf();
+    assert.deepEqual([cut.readiness, cut.github_state, cut.github_state_at], ['github_disabled', 'disabled_manually', '2026-12-11T02:10:00.000Z']);
+  }
+  f.state.extraListedWorkflows = 0;
+  f.state.omitWorkflowTotal = false;
+
+  // 8. Re-enabled, then disabled again as the next dispatch arrives, and GitHub rate-limits the read that would confirm
+  //    it. The cycle is closed as failed (no inflight row left) and the rate limit backs the tick off rather than asking
+  //    for a rescan at once.
+  f.state.workflowStates.set('gaia-nightly.yml', { state: 'active', updated_at: '2026-12-11T09:00:00Z' });
+  f.setNow(Date.parse('2026-12-12T01:50:00.000Z'));
+  await f.guard.tick();
+  assert.equal((await gaiaOf()).readiness, 'ready');
+  f.state.disableOnDispatch.add('gaia-nightly.yml');
+  f.state.rateLimitAfterRefusal = true;
+  const refusedAtMs = Date.parse('2026-12-12T02:16:00.000Z');
+  f.setNow(refusedAtMs);
+  await f.guard.tick();
+  assert.equal(f.state.refusedDispatches.length, 2);
+  const refused = gaiaRows().at(-1);
+  assert.deepEqual([refused.cycle_key, refused.state, refused.reason], ['2026-12-12T02:00:00.000Z', 'failed', 'github_http_422']);
+  assert.equal(copyGet(f.h.store, "SELECT count(*) n FROM actions_schedule_guard_dispatches WHERE state='inflight'").n, 0);
+  const scan = copyGet(f.h.store, 'SELECT last_error, scan_needed, next_scan_at_ms FROM actions_schedule_guard_state');
+  assert.equal(scan.last_error, 'github_rate_limited');
+  assert.equal(Number(scan.scan_needed), 0);
+  assert.ok(Number(scan.next_scan_at_ms) >= refusedAtMs + 60_000, `backs off at least a minute: ${scan.next_scan_at_ms}`);
 });

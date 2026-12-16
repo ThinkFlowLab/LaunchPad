@@ -56,6 +56,10 @@ const ACTIVE_RUN_STATUS_TEXT: Record<string, string> = {
 // A read of workflow states that GitHub answers with an error leaves the stored states as they were.
 const WORKFLOW_STATE_READ_FAILURE = /^github_(?:http_\d+|permission_\d+|unavailable|invalid_response)$/;
 
+// Workflow states read from GitHub, keyed by lower-cased path. Only a complete listing shows that a stored workflow
+// missing from it is gone from GitHub.
+type WorkflowStateListing = { states: Map<string, WorkflowGitHubState>; complete: boolean };
+
 type Connected = {
   github: GitHub;
   scan: { lease: string };
@@ -569,7 +573,7 @@ export class ActionsScheduleGuard {
     const finish = (
       sha: string | null | undefined,
       workflows?: readonly ParsedScheduledWorkflow[],
-      states?: ReadonlyMap<string, WorkflowGitHubState> | null,
+      listing?: WorkflowStateListing | null,
     ) => this.store.pg.transaction(async () => {
       const held = await this.db.run(
         `UPDATE actions_schedule_guard_state
@@ -583,7 +587,7 @@ export class ActionsScheduleGuard {
         lease,
       );
       if (held.changes && workflows) await saveScannedScheduledWorkflows(this.store, repoId, sha ?? null, workflows, nowMs);
-      if (held.changes && states) await saveWorkflowGitHubStates(this.store, repoId, states, nowMs, true);
+      if (held.changes && listing) await saveWorkflowGitHubStates(this.store, repoId, listing.states, nowMs, listing.complete);
     });
     if (!this.canReadContents(state)) {
       await finish(undefined);
@@ -620,9 +624,12 @@ export class ActionsScheduleGuard {
 
   /**
    * Every workflow's state on GitHub (`GET /actions/workflows`, one page of 100 for most repositories), keyed by
-   * lower-cased path. Null when GitHub answers with an error: the stored states then stay as they were.
+   * lower-cased path. Null when GitHub answers with an error: the stored states then stay as they were. The listing is
+   * complete only when it reached its end (a short page, or a numeric `total_count` it covers). One cut off after
+   * MAX_WORKFLOW_STATE_PAGES updates the workflows it lists and leaves the stored states of the others alone; their
+   * dispatches still get the live check.
    */
-  private async readWorkflowStates(github: GitHub): Promise<Map<string, WorkflowGitHubState> | null> {
+  private async readWorkflowStates(github: GitHub): Promise<WorkflowStateListing | null> {
     const states = new Map<string, WorkflowGitHubState>();
     try {
       for (let page = 1; page <= MAX_WORKFLOW_STATE_PAGES; page++) {
@@ -634,14 +641,14 @@ export class ActionsScheduleGuard {
           const state = githubWorkflowState(item);
           if (typeof path === 'string' && path && state) states.set(path.toLowerCase(), state);
         }
-        const total = Number(listing.total_count);
-        if (items.length < 100 || !Number.isFinite(total) || page * 100 >= total) break;
+        const total = listing.total_count;
+        if (items.length < 100 || (typeof total === 'number' && page * 100 >= total)) return { states, complete: true };
       }
     } catch (error) {
       if (error instanceof TaskError && WORKFLOW_STATE_READ_FAILURE.test(error.code)) return null;
       throw error;
     }
-    return states;
+    return { states, complete: false };
   }
 
   /** One workflow's state on GitHub right now; undefined when GitHub does not know the workflow file. */
@@ -1013,9 +1020,16 @@ export class ActionsScheduleGuard {
       const code = error instanceof TaskError ? error.code : 'dispatch_failed';
       // A 422 also answers a dispatch of a workflow disabled since the check above. Once GitHub confirms the workflow is
       // not active, the cycle is skipped, not failed: GitHub refused the dispatch, so no run exists and the bot
-      // dispatch record goes.
+      // dispatch record goes. When the confirmation cannot be read the 422 stays failed; a rate limit on it is rethrown
+      // once the cycle is recorded, so the tick backs off instead of asking for a rescan at once.
+      let confirmLimited: unknown;
       if (code === 'github_http_422') {
-        const live = await this.liveWorkflowState(github, wfBasename).catch(() => null);
+        let live: WorkflowGitHubState | null | undefined = null;
+        try {
+          live = await this.liveWorkflowState(github, wfBasename);
+        } catch (confirmError) {
+          if (confirmError instanceof TaskError && confirmError.code === 'github_rate_limited') confirmLimited = confirmError;
+        }
         if (live && workflowInactiveOnGitHub(live.state)) {
           await this.store.pg.transaction(async () => {
             await this.db.run(
@@ -1046,6 +1060,7 @@ export class ActionsScheduleGuard {
           botDispatchId,
         );
       });
+      if (confirmLimited) throw confirmLimited;
       if (code === 'github_http_422' || code === 'github_permission_404') {
         await requestScheduleGuardScan(this.store, repoId, this.now(), false);
       }
