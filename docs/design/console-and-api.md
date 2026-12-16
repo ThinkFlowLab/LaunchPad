@@ -7,7 +7,7 @@
 控制台采用 **无打包框架的原生 ESM + CSS** 架构，由 `src/server.ts` 根据 `src/console/assets.ts` 的显式白名单提供静态资源。新增前端资源时，同步更新 `static/index.html` 和白名单。
 
 - **壳层与响应式路由（`shell.js`、`shell.css`、`project/catalog.js`）**：
-  - 基于 Hash 路由，状态可刷新、可分享；采用三断点自适应（`≤767px` 精简单行顶栏 + 底部四入口 + 单列、`768–1023px` 192px 全高窄侧栏、`≥1024px` 224px 全高侧栏；桌面登录后取消冗余顶栏，品牌标识与界面语言图标弹窗入口并列置于侧栏顶部，项目范围切换器、超管权限缺口徽标、页面导航与底部登录账号区（含等宽「个人设置」与「退出登录」）均收口至左侧栏，未登录与手机端保留精简顶栏与同款语言图标弹窗）。各页面顶部统一在主内容区直接呈现清晰标题与操作（项目页保留页内 `.project-head`，系统设置采用页顶标题行 + 分组类别导航条 + 无重复嵌套外框的卡片流，待处理/新建任务/飞书会话/设计样例统一紧凑页头）。
+  - 基于 Hash 路由，状态可刷新、可分享；采用三断点自适应（`≤767px` 精简单行顶栏 + 底部四入口 + 单列、`768–1023px` 192px 全高窄侧栏、`≥1024px` 224px 全高侧栏；桌面登录后取消冗余顶栏，品牌标识与界面语言图标弹窗入口并列置于侧栏顶部，带 `⌘K`/`Ctrl K` 提示的项目范围切换器、超管权限缺口徽标、页面导航与底部登录账号区（含等宽「个人设置」与「退出登录」）均收口至左侧栏，未登录与手机端保留精简顶栏与同款语言图标弹窗）。各页面采用无多余外框的扁平卡片层级：项目页与个人设置页直接以无外框页头承载平铺卡片，系统设置（`body.console-platform-mode`）在 `≥1024px` 将 `#console-secondary-nav` 排布为主内容区左侧粘性分组目录（`204px`）并与右侧 `#workspace` 双栏并排（`768–1023px` 保持顶部自动换行的分组导航条以留出充裕内容宽度），页内子页签（`.project-subtabs`）统一为简洁底线标签栏。
   - 桌面单项目侧栏的 AI助手子页使用 `#/projects/:id/ai/decisions`、`running`、`history` 和 `roles`。切换项目保留子页，筛选与翻页写入地址。角色池及个人决策页在当前页内切换选中项，分别使用 `role` 与 `task` 参数记录，个人决策的回复文字仅保留在当前视图内。旧项目待处理和运行诊断继续由原路由承接，手机端继续使用原页面选择器。
   - `GET /api/repositories/:id/workbench` 可选 `work=counts|decisions|all|running|queued|blocked`。`work=counts` 和 `work=decisions` 先校验项目访问权限。无项目访问权限返回 HTTP 403。只读成员（有 `tasks.read`、无 `tasks.write`）收到 HTTP 200，`personal` 为 0，`decisions` 为空数组，`total` 仍为项目进行中任务总数。有任务写权限时，`counts` 仅返回计数，`decisions` 另附个人决策卡片。个人决策按任务来源或授权记录中的发起人匹配，仅含 `needs_help` 与 `needs_replan`，不推断 #55 的推荐人。进行中队列按执行、等待、阻塞顺序每页 20 条。可选参数 `q` 对摘要、任务 ID 或关联对象编号做分页前筛选，列表与分组计数采用同一条件，判断等待原因时使用项目整体占用。排队任务与角色看板共用控制器入口归属规则，最近执行角色单独返回。失败任务归历史。省略 work 保留原工作台。
   - `GET /api/tasks?repository_id=:id&group=history` 支持 `from`（含）、`until`（不含）的 ISO UTC 创建时间、`role`、`status` 及原搜索与分页参数。按执行记录匹配角色并按任务去重。`GET /api/repositories/:id/role-board?recent=1` 返回每个角色最多两条近期历史任务与技能数。角色池读取 `can_edit`，编辑复用项目角色配置接口，由服务端复核 `roles.edit`。
@@ -18,7 +18,7 @@
   - 范围切换器是唯一项目切换入口。桌面与手机的切换按钮直接接收指针事件，登录后刷新按钮内的项目名称和数量时仍可完成正在进行的点击。切项目、失权或退出登录时同步清除旧项目头部、选中态与内存草稿，并丢弃迟到的异步响应。
 - **用量与成本（`static/costs.js`）**：全局和项目视图共用 `loadCosts`。30 秒超时覆盖请求和响应体读取，仅限制前端等待时间。切换路由、修改筛选或重新查询会取消旧请求。成功和失败结果都要校验请求序号、页面版本、用户及项目范围，避免旧响应覆盖当前页面。
 - **单源设计令牌与公共组件**：
-  - 全部 `--color-*`、`--space-*`、`--radius-*`、`--font-size-*`、`--line-height-*`、`--control-min`、`--shadow-*` 变量**唯一声明在 `static/shell.css` 的 `:root`**（`test/ut/static/console-tokens.test.mjs` 强校验唯一性与 ≥ 4.5:1 对比度）。
+  - 全部 `--color-*`（含三阶表面 `--color-bg` / `--color-rail` / `--color-surface` 与 `--color-border-subtle`）、`--space-*`、`--radius-*`、`--font-size-*`、`--line-height-*`、双密度控件高度（桌面 `--control-desktop: 34px`、手机与粗指针 `--control-min: 44px`）、`--shadow-*` 变量**唯一声明在 `static/shell.css` 的 `:root`**（`test/ut/static/console-tokens.test.mjs` 强校验唯一性与 ≥ 4.5:1 对比度）；管理助手与各子模块统一使用同一套钴蓝/冷灰令牌与线性 SVG 图标集（`consoleIcon`）。
   - 公共原语：`consoleState`（统一空/加载/失败态）、`askConfirm`（危险操作二次确认）、统一顶部保存栏（角色/基本设置/模型/机器配置共用）以及统一错误文案出口 `readErrorText(err)` / `globalErrorText(err)`（前者用于纯读取接口屏蔽浏览器原生网络报错差异，后者用于包含渲染期的页面与会话回放路径，避免将前端渲染 `TypeError` 误报为网络连接失败）；管理助手会话历史对单条 `tool_result` 的结构化预览做隔离容错，未知或畸形字段形状自动降级展示「原始事实与回执」JSON 而不阻断整段会话渲染。
   - 内置超级管理员专属设计样例页 `#/design` 用于令牌与组件视觉回归验证。
 - **人机协作看板与全局待我处理中心（`static/workbench.js`、`static/workbench.css`、`static/workspace.js`、`static/shell.js`、`static/views/delivery-snapshot.js`）**：

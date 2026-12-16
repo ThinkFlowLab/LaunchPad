@@ -55,11 +55,11 @@ body:not(.console-ready) main { flex: 1; display: flex; flex-direction: column; 
 .onboarding-content :is(.side-card, form, .row, .facts, code) { min-width: 0; overflow-wrap: anywhere; }
 .onboarding-content > :is(button, .actions) { justify-self: start; }
 .onboarding-content .side-card > button { margin: 4px 8px 4px 0; }
-.identity-layout { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: var(--space-6); padding: var(--space-6); align-items: stretch; }
+.identity-layout { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: var(--space-5); padding: 0; align-items: stretch; }
 .identity-layout > .side-card { min-width: 0; margin: 0; display: flex; flex-direction: column; height: 100%; }
 .identity-layout > .side-card > :is(button, .actions) { align-self: flex-start; width: auto; max-width: 100%; }
 .identity-layout > .side-card > .actions:last-child { margin-top: auto; }
-.identity-layout .identity-overview { grid-column: 1/-1; background: var(--color-brand-weak); }
+.identity-layout .identity-overview { grid-column: 1/-1; background: var(--color-brand-weak); border-color: var(--color-info-border); }
 /* Diagnostics / org scope / permission cards live inside 高级／诊断; the GitHub and Feishu binding cards stay outside.
    Chromium wraps <details> children (except summary) in ::details-content,
    so the 2-col layout has to target that box, not the details element itself. */
@@ -105,7 +105,7 @@ body:not(.console-ready) main { flex: 1; display: flex; flex-direction: column; 
 @media(max-width:1279px) {
   .onboarding-layout { grid-template-columns: minmax(0,1fr); gap: 16px; }
   #onboarding-panel .onboarding-progress { grid-template-columns: repeat(3,minmax(0,1fr)); }
-  .identity-layout { grid-template-columns: minmax(0,1fr); padding: var(--space-5); gap: var(--space-6); }
+  .identity-layout { grid-template-columns: minmax(0,1fr); padding: 0; gap: var(--space-5); }
   .identity-layout > .identity-advanced[open]::details-content { grid-template-columns: minmax(0, 1fr); }
 }
 @media(max-width:767px) {
@@ -113,7 +113,7 @@ body:not(.console-ready) main { flex: 1; display: flex; flex-direction: column; 
   #onboarding-panel .onboarding-progress { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 6px; }
   .onboarding-step { padding: 4px; }
   .onboarding-step small { font-size: var(--font-size-1); }
-  .identity-layout { padding: var(--space-4); gap: var(--space-5); }
+  .identity-layout { padding: 0; gap: var(--space-4); }
   .identity-feishu-page { padding: 8px; gap: 14px; }
   .feishu-binding-layout { grid-template-columns: minmax(0,1fr); gap: 12px; }
   .identity-feishu-page :is(button,select,summary) { min-height: var(--control-min); }

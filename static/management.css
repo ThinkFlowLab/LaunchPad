@@ -154,7 +154,7 @@ body.management-page-mode { overflow: hidden; }
 .management-window button.management-recommendation-chip { min-height: 32px; padding: var(--space-1) var(--space-4); border: 1px solid var(--color-border); border-radius: var(--radius-control); background: var(--color-surface); color: var(--color-text); font-size: var(--font-size-1); font-weight: 550; white-space: nowrap; }
 .management-window button.management-recommendation-chip:hover:not(:disabled) { border-color: var(--color-brand); background: var(--color-brand-weak); color: var(--color-brand); }
 .management-input textarea { min-height: 80px; max-height: 160px; padding: 14px 16px; border: 1px solid var(--color-border); border-radius: var(--radius-card); background: var(--color-surface); box-shadow: var(--shadow-card); resize: vertical; font-size: var(--font-size-2); line-height: 1.65; transition: border-color var(--motion-fast), box-shadow var(--motion-fast); }
-.management-input textarea:focus-visible { border-color: var(--color-brand); box-shadow: 0 0 0 3px var(--color-brand-weak); outline: 1px solid var(--color-brand); outline-offset: 0; }
+.management-input textarea:focus-visible, .console-ready .management-input textarea:focus-visible { border-color: var(--color-brand); box-shadow: 0 0 0 3px var(--color-brand-weak); outline: 0; outline-offset: 0; }
 .management-input textarea::placeholder { color: var(--color-text-muted); }
 .management-input.is-running textarea { border-color: var(--color-info-border); }
 .management-input-footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px; }

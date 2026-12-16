@@ -156,7 +156,6 @@ function renderDesignPage() {
 
   const pageHead = element('div', '', 'console-page-head');
   pageHead.append(
-    element('p', '设计系统', 'eyebrow'),
     element('h1', '设计样例'),
     element('p', '共享设计令牌、按钮、表单、列表卡片与标准反馈状态的视觉基线。', 'muted'),
   );

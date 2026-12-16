@@ -220,6 +220,7 @@ function syncGlobalSettingsToolbar(platform) {
   platformHeader.hidden = !platform;
   toolbar.hidden = platform;
   listPanel?.classList.toggle('list-panel-frameless', platform);
+  document.body.classList.toggle('console-platform-mode', platform);
 }
 function syncConsoleShell() {
   const signedIn = !!me && !$('workspace').hidden;
@@ -394,6 +395,7 @@ async function renderConsoleInbox(request) {
   const head = element('div', '', 'console-page-head console-page-head-split'), title = element('div', '', 'console-page-head-copy');
   const eyebrow = element('p', '需要关注', 'eyebrow');
   if (scopedRepo) eyebrow.prepend(`${scopeOrganization(scopedRepo)} / ${scopeRepository(scopedRepo)} · `);
+  else eyebrow.hidden = true;
   title.append(
     eyebrow,
     element('h1', '待处理'),
@@ -659,9 +661,11 @@ function initConsoleShell() {
   sidebarBrandCopy.classList.add('console-sidebar-brand-copy');
   sidebarBrand.append(sidebarBrandCopy);
   const scopeCaption = element('span', t('nav.switch_project')); scopeCaption.setAttribute('data-i18n', 'nav.switch_project');
+  const scopeKbd = element('kbd', /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent) ? '⌘K' : 'Ctrl K', 'console-scope-kbd');
+  scopeKbd.setAttribute('aria-hidden', 'true');
   const scope = element('div', '', 'console-project-picker');
   const permission = element('div', '', 'console-permission'); permission.id = 'console-permission';
-  scope.append(scopeCaption, scopePickerButton('console-project'), permission);
+  scope.append(scopeCaption, scopeKbd, scopePickerButton('console-project'), permission);
   const tabs = $('tabs'), primary = element('div', '', 'console-primary-nav'), settings = element('div', '', 'console-settings-nav');
   settings.setAttribute('role', 'group'); settings.setAttribute('aria-label', t('nav.settings_group'));
   settings.setAttribute('data-i18n', 'nav.settings_group'); settings.setAttribute('data-i18n-attr', 'aria-label');

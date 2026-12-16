@@ -22,14 +22,14 @@
   gap: var(--space-3);
   width: 100%;
   min-width: 0;
-  min-height: var(--control-min);
-  padding: var(--space-3) var(--space-4);
+  min-height: 44px;
+  padding: 10px var(--space-4);
   border: 1px solid var(--color-border);
-  border-radius: var(--radius-card);
+  border-radius: var(--radius-control);
   background: var(--color-surface);
   background-color: var(--color-surface);
   color: var(--color-text);
-  box-shadow: var(--shadow-card);
+  box-shadow: none;
   text-align: left;
   font-weight: 600;
   font-size: var(--font-size-2);
@@ -201,18 +201,18 @@
   background: var(--color-surface-alt);
 }
 .wb-decision-card {
-  border-left: 3px solid var(--color-warning);
+  border-color: var(--color-warning-border);
   background: var(--color-surface);
 }
 .wb-review-card {
-  border-left: 3px solid var(--color-brand);
+  border-color: var(--color-border);
   background: var(--color-surface);
 }
 .wb-review-card.is-ci-failed {
-  border-left-color: var(--color-danger);
+  border-color: var(--color-danger-weak);
 }
 .wb-review-card.is-human-pr {
-  border-left-color: var(--color-success);
+  border-color: var(--color-info-border);
 }
 .wb-card-meta {
   display: flex;
@@ -822,7 +822,11 @@
 .wb-guardrail-strip {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: var(--space-3);
+  gap: var(--space-2);
+  padding: var(--space-2);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  background: var(--color-surface);
   min-width: 0;
 }
 
@@ -831,10 +835,10 @@
   align-items: center;
   justify-content: space-between;
   gap: var(--space-2);
-  padding: var(--space-3) var(--space-4);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-control);
-  background: var(--color-surface);
+  padding: 6px var(--space-3);
+  border: 0;
+  border-radius: var(--radius-2);
+  background: var(--color-surface-alt);
   color: var(--color-text);
   text-decoration: none;
   min-width: 0;
@@ -845,19 +849,16 @@
 }
 
 .wb-guard-pill.is-danger {
-  border-color: var(--color-danger-weak);
   background: var(--color-danger-bg);
   color: var(--color-danger);
 }
 
 .wb-guard-pill.is-warning {
-  border-color: var(--color-warning-border);
   background: var(--color-warning-bg);
   color: var(--color-warning);
 }
 
 .wb-guard-pill.is-success {
-  border-color: var(--color-border);
   background: var(--color-success-bg);
   color: var(--color-success);
 }

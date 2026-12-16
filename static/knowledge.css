@@ -31,7 +31,7 @@
 .knowledge-content{padding:20px 0;line-height:1.7;min-width:0;overflow:auto;max-height:70vh}.knowledge-content pre,.knowledge-conflict pre{max-width:100%;overflow:auto;font-size:13px;white-space:pre;tab-size:2}.knowledge-content table{border-collapse:collapse}.knowledge-content th,.knowledge-content td{border:1px solid var(--color-border);padding:7px 12px}.knowledge-content a{overflow-wrap:anywhere}
 .knowledge-history{border-top:1px solid var(--color-border);padding:20px 16px;max-height:60vh;overflow:auto;min-width:0}
 .knowledge-history h2{font-size:16px;margin:0 0 12px}
-.knowledge-history-row{padding:12px 0;border-bottom:1px solid var(--color-border)}.knowledge-history-row p{font-size:12px;overflow-wrap:anywhere}.knowledge-version-notice{padding:12px;background:var(--color-brand-weak);border-left:3px solid var(--color-brand)}
+.knowledge-history-row{padding:12px 0;border-bottom:1px solid var(--color-border)}.knowledge-history-row p{font-size:12px;overflow-wrap:anywhere}.knowledge-version-notice{padding:12px;background:var(--color-brand-weak);border:1px solid var(--color-info-border);border-radius:var(--radius-control)}
 .knowledge-more summary{cursor:pointer;padding:8px}
 .knowledge-more[open]{flex-basis:100%}
 .knowledge-more>div{margin:4px 0 0;padding:8px;border:1px solid var(--color-border);border-radius:var(--radius-card)}
