@@ -9,7 +9,7 @@ import { storeDatabaseUrl, seed } from '../../../fixtures/store.mjs';
 import { InstallationSync } from '../../../../dist/app/installations.js';
 import { InstallationArchive, archiveInstallationEvent, installationSnapshot, installationExecutionDenied } from '../../../../dist/installations/archive.js';
 import { claimInstallationSync, finishInstallationSync } from '../../../../dist/installations/projection.js';
-import { InstallationSetup, githubSetupReturnPath } from '../../../../dist/installations/setup.js';
+import { InstallationSetup, githubSetupErrorReturnPath, githubSetupReturnPath, untrackedGithubSetupStatus } from '../../../../dist/installations/setup.js';
 import { GitHub, appPermissions, appEvents } from '../../../../dist/github/client.js';
 import { Redactor } from '../../../../dist/agent/common.js';
 import { loadConsole } from '../../../fixtures/console-page.mjs';
@@ -426,19 +426,59 @@ test('unverified setup, forged installation IDs, requests awaiting approval and 
   await f.admin('/api/users', 'POST', { username: 'tenant-admin', password: pass, repository_ids: ['101'] });
   await member('/api/auth/login', 'POST', { username: 'tenant-admin', password: pass });
   for (const path of ['/api/installations/archive', f.archiveUrl, f.archiveUrl + '/events', f.archiveUrl + '/repositories']) assert.equal((await member(path)).status, 403);
-  const callback = await fetch(f.h.admin + '/onboarding/github/setup?installation_id=77'); assert.equal(callback.status, 400);
+  // InstallationSetup.callback() keeps strict 400 validation for missing/invalid state.
+  await assert.rejects(setup.callback('', '77', 'install'), error => error.status === 400 && error.code === 'invalid_installation_state');
+  await assert.rejects(setup.callback('forged-state', '77', 'install'), error => error.status === 400 && error.code === 'invalid_installation_state');
+  const syncBefore = await f.job();
+  // HTTP browser callback without state 303-redirects to a friendly console notice without triggering sync or disclosing scope.
+  const untracked = await fetch(f.h.admin + '/onboarding/github/setup?installation_id=77', { redirect: 'manual' });
+  assert.equal(untracked.status, 303);
+  assert.equal(untracked.headers.get('location'), githubSetupReturnPath('untracked'));
+  assert.equal(untracked.headers.get('cache-control'), 'no-store');
+  assert.equal(untracked.headers.get('referrer-policy'), 'no-referrer');
+  assert.equal(await untracked.text(), '');
+  const untrackedRequest = await fetch(f.h.admin + '/onboarding/github/setup?setup_action=request', { redirect: 'manual' });
+  assert.equal(untrackedRequest.status, 303);
+  assert.equal(untrackedRequest.headers.get('location'), githubSetupReturnPath('untracked_request'));
+  assert.equal(await untrackedRequest.text(), '');
+  // Malformed/expired state, missing parameters, or forbidden verification 303-redirect with stable setup_error codes instead of raw JSON.
+  for (const query of ['?state=forged&installation_id=77', '', '?installation_id=77&setup_action=bogus', '?installation_id=not-numeric&setup_action=install']) {
+    const failed = await fetch(f.h.admin + '/onboarding/github/setup' + query, { redirect: 'manual' });
+    assert.equal(failed.status, 303, query);
+    assert.equal(failed.headers.get('location'), githubSetupErrorReturnPath('invalid_installation_state'), query);
+    assert.equal(failed.headers.get('cache-control'), 'no-store', query);
+    assert.equal(failed.headers.get('referrer-policy'), 'no-referrer', query);
+    assert.equal(await failed.text(), '', query);
+  }
+  const forbiddenCallback = await fetch(f.h.admin + '/onboarding/github/setup?state=' + intent.state + '&installation_id=999&setup_action=install', { redirect: 'manual' });
+  assert.equal(forbiddenCallback.status, 303);
+  assert.equal(forbiddenCallback.headers.get('location'), githubSetupErrorReturnPath('installation_forbidden'));
+  assert.equal(await forbiddenCallback.text(), '');
+  assert.deepEqual(await f.job(), syncBefore);
 });
 
 test('the setup URL sends the browser back to the console instead of leaving it on a JSON page', async t => {
   const f = await fixture(t);
   assert.equal(githubSetupReturnPath('waiting_sync'), '/?github_setup=waiting_sync#/identity');
   assert.equal(githubSetupReturnPath('ready'), '/?github_setup=ready#/identity');
+  assert.equal(githubSetupReturnPath('untracked'), '/?github_setup=untracked#/identity');
+  assert.equal(githubSetupErrorReturnPath('invalid_installation_state'), '/?setup_error=invalid_installation_state#/identity');
+  assert.equal(untrackedGithubSetupStatus('77', 'install'), 'untracked');
+  assert.equal(untrackedGithubSetupStatus('77', 'update'), 'untracked');
+  assert.equal(untrackedGithubSetupStatus('', 'request'), 'untracked_request');
+  assert.equal(untrackedGithubSetupStatus('', 'install'), null);
+  assert.equal(untrackedGithubSetupStatus('77', 'bogus'), null);
   const setup = new InstallationSetup(f.h.store), intent = await setup.begin(f.a.id);
   const response = await fetch(f.h.admin + '/onboarding/github/setup?state=' + intent.state + '&installation_id=77&setup_action=install', { redirect: 'manual' });
   assert.equal(response.status, 303);
   assert.equal(response.headers.get('location'), githubSetupReturnPath('waiting_identity'));
   const body = await response.text();
   assert.equal(body, '');
+  const reqIntent = await setup.begin(f.a.id);
+  const reqResponse = await fetch(f.h.admin + '/onboarding/github/setup?state=' + reqIntent.state + '&setup_action=request', { redirect: 'manual' });
+  assert.equal(reqResponse.status, 303);
+  assert.equal(reqResponse.headers.get('location'), githubSetupReturnPath('waiting_approval_identity'));
+  assert.equal(await reqResponse.text(), '');
 });
 
 test('verified consumers can request durable synchronization before the first webhook, while invalid signatures leave no installation facts', async t => {

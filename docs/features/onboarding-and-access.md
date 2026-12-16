@@ -29,7 +29,7 @@
    - **使用现有工作 GitHub App**：从已登记的**平台共享**工作 GitHub App 中选择（组织专属 GitHub App 不可用于全平台登录）。通过 Manifest 创建的 App 已自动保存 OAuth Client ID 与 Client Secret 可直接复用，手工登记的 App 可在本步补充或更新；需在所选 GitHub App 设置页的 `Callback URL` 中添加 `<统一入口>/auth/github/callback`（不覆盖原有 Setup URL 或 Webhook URL）。正在用于登录的工作 GitHub App 删除前需先切换或停用登录；若撤销其账号凭据，控制面会同步停用登录并清理 GitHub 会话。
    - **自定义独立 OAuth App**：单独创建仅用于登录的 OAuth App，填写 Homepage URL 与 `<统一入口>/auth/github/callback`，填入 Client ID 与 Client Secret 后启用（空 `scope`，与仓库连接完全解耦）。
    - 切换认证方式、更换 GitHub App 或更换 Client ID 后，现有 GitHub 登录会话将失效，重新登录后按不可变 GitHub 数字 ID 保留原有账号绑定，本地管理员会话与仓库 App 连接均不受影响。
-4. **安装到 GitHub 账号**：输入组织名、个人账号名或仓库链接解析目标账号，跳转到 GitHub 定向安装页选择仓库范围，返回后点击「重新检查安装」。
+4. **安装到 GitHub 账号**：可点击「在 GitHub 选择账号」（点击时自动签发 `state`）或输入组织名、个人账号名、仓库链接解析目标账号并跳转定向安装页选择仓库范围，返回后点击「重新检查安装」。若直接在 GitHub 页面完成安装并跳回 Setup URL，控制台会友好跳转并提示由 Webhook 自动同步，不会展示裸 JSON 错误。
 5. **配置模型**：添加部署共享模型（可设置供应商名称和接口协议，名称留空时取地址主机名、重名自动加序号；支持「获取模型列表」与「测试模型」），保存为一个独立的供应商。
 6. **查看内置规则**：了解内置默认规则和角色配置入口。
 7. **同步并启用首批仓库**：同步安装列表，为需要的仓库启动检视（自动开发默认关闭）。
@@ -46,7 +46,7 @@
 
 ### 第一步：安装 GitHub App 并同步
 
-1. 打开 App 安装页（如 `https://github.com/apps/agent-ci-infra-bot/installations/select_target`），勾选目标仓库（支持公开或私有仓库，要求至少有一个提交，不限开发语言）。
+1. 打开 App 安装页（如 `https://github.com/apps/agent-ci-infra-bot/installations/select_target`），勾选目标仓库（支持公开或私有仓库，要求至少有一个提交，不限开发语言）。安装完成后若浏览器经 Setup URL 返回控制台，即使本次安装未从控制台发起，页面也会友好提示等待 Webhook 自动同步而非报错。
 2. 在控制台项目列表点击「同步安装列表」，仓库将出现在「待接入的仓库」中。
 
 ### 第二步：在管理助手中完成分析与启动

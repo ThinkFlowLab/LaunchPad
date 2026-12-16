@@ -8,6 +8,22 @@ export function githubSetupReturnPath(status: string): string {
   return `/?github_setup=${encodeURIComponent(status)}#/identity`;
 }
 
+/** Browser return path when GitHub App setup callback fails validation or authorization. */
+export function githubSetupErrorReturnPath(code: string): string {
+  return `/?setup_error=${encodeURIComponent(code)}#/identity`;
+}
+
+/**
+ * Classifies a browser return to `/onboarding/github/setup` that carries no `state` parameter
+ * (for example when installed directly from GitHub's App page or organization settings).
+ * Never binds identity, mutates setup state, queues synchronization, or discloses installation details.
+ */
+export function untrackedGithubSetupStatus(installationId: string, action: string): string | null {
+  if (!['install', 'update', 'request'].includes(action)) return null;
+  if (action === 'request') return 'untracked_request';
+  return numericId(installationId) ? 'untracked' : null;
+}
+
 // The identity module seals the session reference with a random IV, so the same session bound twice compares by the
 // digest of the session itself. A plain reference (a test's) is its own session.
 function sessionDigest(store: Store, reference: string): string {

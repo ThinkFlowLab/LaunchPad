@@ -88,8 +88,13 @@ async function start() {
 
   const channelChallenge = /^#\/identity\/feishu\?challenge=([a-f0-9]{48})$/.exec(location.hash)?.[1];
   $('github-login').href = '/auth/github/start' + (channelChallenge ? '?channel_challenge=' + channelChallenge : '');
-  const authError = new URLSearchParams(location.search).get('auth_error');
+  const query = new URLSearchParams(location.search);
+  const authError = query.get('auth_error');
+  const setupError = query.get('setup_error');
+  const githubSetup = query.get('github_setup');
   if (authError) notice('message', identityError(authError), '', 'alert');
+  else if (!me && setupError && typeof setupReturnError === 'function') notice('message', setupReturnError(setupError), '', 'alert');
+  else if (!me && githubSetup && typeof githubReturnMessage === 'function') notice('message', githubReturnMessage(githubSetup, null), 'view-success', 'status');
   if (typeof syncConsoleShell === 'function') syncConsoleShell();
   if (!me) return;
   renderCurrentUser();
@@ -116,5 +121,9 @@ async function start() {
   // counts it as the recovery — clearing the notice and drawing the project picker and the pages from the new list.
   if (!(await applyGithubRepositories(me, listed))) await route();
   if (authError) notice('message', identityError(authError), '', 'alert');
+  else {
+    const remainingSetupError = new URLSearchParams(location.search).get('setup_error');
+    if (remainingSetupError && typeof setupReturnError === 'function') notice('message', setupReturnError(remainingSetupError), '', 'alert');
+  }
 }
 if (typeof onLocaleChange === 'function') onLocaleChange(() => start().catch(error));

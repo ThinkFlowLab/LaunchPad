@@ -136,3 +136,102 @@ test('a short pending list on the identity page stays open', async () => {
   assert.equal(panel.querySelector('[data-testid=pending-repo-fold]'), null);
   assert.equal(panel.querySelector('.identity-pending-repos strong').textContent, 'ThinkFlowLab/FlyBot');
 });
+
+test('untracked setup returns and setup_error callbacks show clear localized notices without firing /api/identity/refresh', async () => {
+  for (const [search, expectedClass, expectedRole, expectedPattern] of [
+    ['?github_setup=untracked', 'view-success', 'status', /Webhook 自动同步/],
+    ['?github_setup=untracked_request', 'view-success', 'status', /安装申请已提交/],
+    ['?github_setup=waiting_approval_identity', 'view-success', 'status', /等待管理员批准/],
+    ['?setup_error=invalid_installation_state', 'view-error', 'alert', /安装回调状态无效或已过期/],
+    ['?setup_error=installation_forbidden', 'view-error', 'alert', /未能验证该安装的访问权限/],
+    ['?setup_error=installation_callback_conflict', 'view-error', 'alert', /已关联其他 GitHub 安装记录/],
+    ['?setup_error=invalid_setup_action', 'view-error', 'alert', /未能识别本次操作类型/],
+    ['?setup_error=invalid_installation_id', 'view-error', 'alert', /缺少有效的安装编号/],
+    ['?setup_error=totally_unknown_raw_code', 'view-error', 'alert', /安装回调未能完成校验/],
+  ]) {
+    const page = load({ state: 'connected', repository_count: 0, repositories: [], pending_repositories: [] });
+    page.run(`
+      location.search = ${JSON.stringify(search)};
+      location.hash = '#/identity';
+      location.href = 'https://console.invalid/' + location.search + location.hash;
+      history.replaceState = (_state, _title, next) => {
+        const parsed = new URL(next, 'https://console.invalid');
+        location.pathname = parsed.pathname;
+        location.search = parsed.search;
+        location.hash = parsed.hash;
+        location.href = parsed.href;
+      };
+    `);
+    const panel = await draw(page);
+    const feedback = panel.querySelector('.identity-overview .' + expectedClass);
+    assert.ok(feedback, search);
+    assert.equal(feedback.getAttribute('role'), expectedRole, search);
+    assert.match(feedback.textContent, expectedPattern, search);
+    assert.equal(feedback.textContent.includes('totally_unknown_raw_code'), false, search);
+    assert.equal(page.run('location.search'), '', search);
+    assert.equal(page.requests.some(req => req.startsWith('POST /api/identity/refresh')), false, search);
+  }
+  const enPage = load({ state: 'connected', repository_count: 0, repositories: [], pending_repositories: [] });
+  enPage.run("applyLocale('en', { persist: false, notify: false });");
+  assert.match(enPage.run("githubReturnMessage('untracked', null)"), /sync it automatically via webhook/);
+  assert.match(enPage.run("setupReturnError('invalid_installation_state')"), /setup state is invalid or has expired/);
+  assert.equal(enPage.run("setupReturnError('raw_secret_code')").includes('raw_secret_code'), false);
+});
+
+test('onboarding step 4 choose-account link mints a setup state with sync popup, same-tab fallback, and error cleanup', async () => {
+  let failMint = false;
+  const mintedUrl = 'https://github.com/apps/fixture-app/installations/select_target?state=' + 'a'.repeat(48);
+  const page = loadConsole(['static/app.js', 'static/views.js', 'static/project.js', 'static/onboarding.js'], (method, path) => {
+    if (method === 'GET' && path === '/api/onboarding') {
+      return [200, {
+        public_address: { origin: 'https://hooks.invalid', checked_at: '2026-01-01T00:00:00Z' },
+        tunnel: { token_configured: false, state: 'waiting_token', origin: 'http://webhook:8791', routes: [] },
+        app: { account_id: 'acc-1', app_id: '123', slug: 'fixture-app', install_url: 'https://github.com/apps/fixture-app/installations/select_target' },
+        readiness: { public_address: true, app: true, installation: false, installation_count: 0, model: false, can_complete: false },
+        defaults: {},
+      }];
+    }
+    if (method === 'GET' && path === '/api/models') return [200, { models: [] }];
+    if (method === 'POST' && path === '/api/identity/github/install') {
+      return failMint ? [500, { error: 'setup_unavailable' }] : [201, { url: mintedUrl }];
+    }
+    return [200, {}];
+  });
+  page.run(`
+    me = { role: 'super_admin' };
+    accounts = [];
+    location.hash = '#/settings/onboarding/3';
+    accountInstallationForm = () => element('div', '');
+    window.__assigned = [];
+    location.assign = url => window.__assigned.push(url);
+    window.__popups = [];
+    window.__allowPopup = true;
+    window.open = (url, target) => {
+      if (!window.__allowPopup) return null;
+      const p = { openedWith: [url, target], opener: window, closed: false, replaced: null, location: { replace(next) { p.replaced = next; } }, close() { p.closed = true; } };
+      window.__popups.push(p);
+      return p;
+    };
+  `);
+  await page.run("renderOnboarding(renderVersion, $('onboarding-panel'))");
+  const choose = page.$('onboarding-panel').querySelectorAll('a').find(a => a.textContent === '在 GitHub 选择账号');
+  assert.ok(choose);
+  assert.equal(choose.href, 'https://github.com/apps/fixture-app/installations/select_target');
+  let prevented = false;
+  await choose.listeners.click[0]({ button: 0, preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.ok(page.requests.includes('POST /api/identity/github/install'));
+  assert.deepEqual([...page.run('window.__popups[0].openedWith')], ['about:blank', '_blank']);
+  assert.equal(page.run('window.__popups[0].opener'), null);
+  assert.equal(page.run('window.__popups[0].replaced'), mintedUrl);
+  assert.equal(page.run('window.__popups[0].closed'), false);
+  // Popup blocked -> falls back to navigating current tab instead of silently doing nothing.
+  page.run('window.__allowPopup = false;');
+  await choose.listeners.click[0]({ button: 0, preventDefault() {} });
+  assert.deepEqual([...page.run('window.__assigned')], [mintedUrl]);
+  // Mint failure -> closes placeholder popup so no blank tab lingers.
+  page.run('window.__allowPopup = true;');
+  failMint = true;
+  await choose.listeners.click[0]({ button: 0, preventDefault() {} });
+  assert.equal(page.run('window.__popups[1].closed'), true);
+});

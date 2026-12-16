@@ -128,7 +128,7 @@ export class Onboarding {
     await writeFile(tmp, value, { mode: 0o600 }); await rename(tmp, file);
     await this.save('tunnel', this.store.secrets.seal({ value }, 'onboarding:tunnel'));
   }
-  async installationTarget(target:unknown):Promise<Json>{
+  async installationTarget(target:unknown, identitySessionRef?: string | null):Promise<Json>{
     const name=installationAccount(target),app=this.saved('app');
     const account=app&&await githubApp(this.store,String(app.account_id));
     if(!account||!app.slug)return fail(409,'github_app_not_selected');
@@ -152,7 +152,9 @@ export class Onboarding {
     const organization=targetAccount.type==='Organization';
     const installed=await get((organization?'/orgs/':'/users/')+encodeURIComponent(targetAccount.login)+'/installation',jwt,appBucket(account.id));
     if(installed&&(!Number.isSafeInteger(installed.id)||installed.id<=0||String(installed.account?.id)!==String(targetAccount.id)||String(installed.app_id)!==String(account.app_id)))return fail(502,'installation_target_lookup_failed');
-    const intent = !installed ? await new InstallationSetup(this.store).begin(account.id, String(targetAccount.id)) : null;
+    const setup = !installed ? new InstallationSetup(this.store) : null;
+    const intent = setup ? await setup.begin(account.id, String(targetAccount.id)) : null;
+    if (setup && intent && identitySessionRef) await setup.bindIdentity(intent.state, identitySessionRef);
     const installUrl = new URL(installed ? installationSettingsUrl({ html_url: app.settings_url }, targetAccount, installed.id) : accountInstallUrl(app.slug, targetAccount.id));
     if (intent) installUrl.searchParams.set('state', intent.state);
     const origin = githubOrigin(app.settings_url);
@@ -196,7 +198,7 @@ export class Onboarding {
     return value;
   }
   /** consoleOrigin is where the administrator uses the console; it only receives the one-time manifest return. */
-  async api(user: Actor, method: string, url: URL, input: Json, consoleOrigin: string, extraConsoleOrigins: readonly (string | undefined)[] = []): Promise<Json | undefined> {
+  async api(user: Actor, method: string, url: URL, input: Json, consoleOrigin: string, extraConsoleOrigins: readonly (string | undefined)[] = [], identitySessionRef?: () => string | null): Promise<Json | undefined> {
     if (!url.pathname.startsWith('/api/onboarding')) return undefined; superAdmin(user);
     if (method === 'GET' && url.pathname === '/api/onboarding') {
       const tunnel = await this.tunnelStatus(), readiness = await this.readiness();
@@ -210,7 +212,7 @@ export class Onboarding {
       if (!this.options.githubLogin) return fail(503, 'github_login_configuration_unavailable');
       return { github_login: await this.options.githubLogin.update(user, input, consoleOrigin) };
     }
-    if(method==='POST'&&url.pathname==='/api/onboarding/installation-target'){fields(input,['target']);return this.installationTarget(input.target);}
+    if(method==='POST'&&url.pathname==='/api/onboarding/installation-target'){fields(input,['target']);return this.installationTarget(input.target, identitySessionRef?.());}
     if (method === 'POST' && url.pathname === '/api/onboarding/model') {
       fields(input, ['model_id']); const model = (await this.store.pg.sql`SELECT id FROM models WHERE id=${text(input.model_id)} AND repository_id IS NULL AND api_key IS NOT NULL`)[0];
       if (!model) fail(400, 'shared_model_required');

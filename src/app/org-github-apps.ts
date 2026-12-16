@@ -331,10 +331,10 @@ export async function orgGithubAppsApi(
       view = await orgAccountViewOf(store, row, publicOrigin);
     }
     const targetUrl = new URL(accountInstallUrl(slug, Number(ownerId)));
-    const sessionRef = options.identitySessionRef?.();
-    if (options.installationSetup && sessionRef) {
+    if (options.installationSetup) {
       const intent = await options.installationSetup.begin(id, ownerId);
-      await options.installationSetup.bindIdentity(intent.state, sessionRef);
+      const sessionRef = options.identitySessionRef?.();
+      if (sessionRef) await options.installationSetup.bindIdentity(intent.state, sessionRef);
       targetUrl.searchParams.set('state', intent.state);
     }
     return { url: targetUrl.href, account: view };

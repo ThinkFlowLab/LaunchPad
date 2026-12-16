@@ -257,3 +257,35 @@ test('从飞书绑定流程回到控制台时不阻塞在身份刷新上', async
     expect(page.url()).toContain('#/identity/feishu');
   } finally { await f.close(); }
 });
+
+test('缺少或无效 state 访问 /onboarding/github/setup 时友好跳回控制台并展示明确提示', async ({ page }) => {
+  const f = await identityFixture();
+  let refreshed = 0;
+  try {
+    await page.route('**/api/identity/refresh', async route => {
+      if (route.request().method() === 'POST') refreshed++;
+      await route.continue();
+    });
+    // Signed-out browser returning directly from GitHub without state sees a clear notice on the login screen instead of raw JSON.
+    await page.goto(f.h.admin + '/onboarding/github/setup?installation_id=77&setup_action=install');
+    await expect(page).toHaveURL(/\/\?github_setup=untracked#\/identity$/);
+    await expect(page.locator('#access-feedback #message')).toContainText('Webhook 自动同步');
+    await expect(page.locator('body')).not.toContainText('invalid_installation_state');
+
+    // Signed-in browser returning without state lands on #/identity with a friendly notice and cleaned query string.
+    await page.getByRole('link', { name: '使用 GitHub 登录' }).click();
+    await expect(page.getByRole('heading', { name: '我的 GitHub 连接' })).toBeVisible();
+    const beforeReturn = refreshed;
+    await page.goto(f.h.admin + '/onboarding/github/setup?installation_id=77&setup_action=install');
+    await expect(page.locator('#identity-panel').getByRole('status')).toContainText('Webhook 自动同步');
+    expect(new URL(page.url()).searchParams.has('github_setup')).toBe(false);
+    expect(refreshed).toBe(beforeReturn);
+
+    // Invalid or expired state redirects cleanly to #/identity with an actionable alert (no raw JSON).
+    await page.goto(f.h.admin + '/onboarding/github/setup?state=expired-state&installation_id=77&setup_action=install');
+    await expect(page.locator('#identity-panel').getByRole('alert')).toContainText('安装回调状态无效或已过期');
+    await expect(page.locator('body')).not.toContainText('invalid_installation_state');
+    expect(new URL(page.url()).searchParams.has('setup_error')).toBe(false);
+    expect(refreshed).toBe(beforeReturn);
+  } finally { await f.close(); }
+});

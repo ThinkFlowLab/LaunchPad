@@ -34,7 +34,7 @@ $('access-form').addEventListener('submit', async event => {
   submit.textContent = initializing ? t('setup.submitting') : t('login.submitting'); $('github-login').setAttribute('aria-disabled', 'true'); notice('message');
   try {
     await api(initializing ? '/api/setup' : '/api/auth/login', 'POST', data);
-    form.reset(); const url = new URL(location.href); url.searchParams.delete('auth_error'); history.replaceState(null, '', url);
+    form.reset(); const url = new URL(location.href); url.searchParams.delete('auth_error'); if (!/^#\/identity(?:[?/]|$)/.test(url.hash)) { url.searchParams.delete('github_setup'); url.searchParams.delete('setup_error'); } history.replaceState(null, '', url);
     try { await start(); } catch (err) { showBootFailure(err); }
   } catch (err) {
     const text = /invalid_login/.test(err.message) ? t('login.invalid') : /login_rate_limited/.test(err.message) ? t('login.rate_limited') : /already_initialized/.test(err.message) ? t('login.already_initialized') : err instanceof TypeError ? t('login.network') : readErrorText(err);

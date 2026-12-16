@@ -579,6 +579,16 @@ test('trusted-org self-service lifecycle: install-link, sync, self-start account
   const link = await orgAdmin(`/api/org-github-apps/${orgAppId}/install-link`, 'POST', {});
   assert.equal(link.status, 201);
   assert.match(link.value.url, /^https:\/\/github\.com\/apps\/fixture-org-bot\/installations\/new\/permissions\?suggested_target_id=10/);
+  assert.match(new URL(link.value.url).searchParams.get('state'), /^[a-f0-9]{48}$/);
+  // Local super_admin without a GitHub binding also receives a setup state, and returning does not trigger installation_forbidden.
+  const adminLink = await admin2(`/api/org-github-apps/${orgAppId}/install-link`, 'POST', {});
+  assert.equal(adminLink.status, 201);
+  const adminLinkUrl = new URL(adminLink.value.url);
+  assert.equal(adminLinkUrl.searchParams.get('suggested_target_id'), '10');
+  assert.match(adminLinkUrl.searchParams.get('state'), /^[a-f0-9]{48}$/);
+  const adminSetup = await fetch(h2.admin + '/onboarding/github/setup?state=' + adminLinkUrl.searchParams.get('state') + '&installation_id=910&setup_action=install', { redirect: 'manual' });
+  assert.equal(adminSetup.status, 303);
+  assert.equal(adminSetup.headers.get('location'), '/?github_setup=waiting_identity#/identity');
 
   const synced = await orgAdmin(`/api/org-github-apps/${orgAppId}/sync`, 'POST', {});
   assert.equal(synced.status, 201);

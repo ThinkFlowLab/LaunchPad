@@ -12,6 +12,11 @@ function identityError(code) {
   const text = t(key);
   return text === key ? t('identity.error.fallback') : text;
 }
+function setupReturnError(code) {
+  const key = 'identity.setup_error.' + code;
+  const text = t(key);
+  return text === key ? t('identity.setup_error.fallback') : text;
+}
 // A stalled reverify must not leave the button on "正在验证…" with no explanation.
 const IDENTITY_REFRESH_TIMEOUT_MS = 20_000;
 let identityRefreshNotice = '';
@@ -98,6 +103,9 @@ function githubReturnMessage(setup, auth) {
   if (setup === 'waiting_approval') return t('identity.return.waiting_approval');
   if (setup === 'access_revoked') return t('identity.return.access_revoked');
   if (setup === 'waiting_identity') return t('identity.return.waiting_identity');
+  if (setup === 'waiting_approval_identity') return t('identity.return.waiting_approval_identity');
+  if (setup === 'untracked') return t('identity.return.untracked');
+  if (setup === 'untracked_request') return t('identity.return.untracked_request');
   if (setup) return t('identity.return.setup');
   if (auth) return t('identity.return.auth');
   return t('identity.return.refreshed');
@@ -107,17 +115,24 @@ function githubReturnMessage(setup, auth) {
 async function applyGithubReturn(current) {
   const params = new URLSearchParams(location.search);
   const setup = params.get('github_setup');
+  const setupError = params.get('setup_error');
   const auth = params.get('github_auth');
-  if (setup === null && auth === null) return false;
+  if (setup === null && setupError === null && auth === null) return false;
   const url = new URL(location.href);
   url.searchParams.delete('github_setup');
+  url.searchParams.delete('setup_error');
   url.searchParams.delete('github_auth');
   history.replaceState(null, '', url.pathname + url.search + url.hash);
   // A Feishu channel-binding return must not wait on an identity refresh or redirect back to GitHub.
   if (/^#\/identity\/feishu/.test(url.hash || location.hash)) return false;
+  if (setupError !== null) {
+    identityRefreshNotice = setupReturnError(setupError);
+    identityRefreshNoticeIsError = true;
+    return false;
+  }
   // #708: returning from GitHub sign-in, the check that sign-in started is already running on the server; the page waits for
-  // it below instead of starting a second one. An App installation still asks for a check of its own.
-  if (!me || setup === 'waiting_identity' || setup === null) {
+  // it below instead of starting a second one. Untracked/unverified setup returns also skip auto-refresh and rely on webhook sync.
+  if (!me || setup === 'waiting_identity' || setup === 'waiting_approval_identity' || setup === 'untracked' || setup === 'untracked_request' || setup === null) {
     identityRefreshNotice = githubReturnMessage(setup, auth);
     identityRefreshNoticeIsError = false;
     return false;
@@ -310,6 +325,7 @@ async function renderIdentity() {
     const go = element('a', t('identity.choose_repos'), 'button-link identity-primary btn-primary');
     go.href = rewriteGithubAppInstallUrl(connection.install_url); go.rel = 'noopener noreferrer';
     go.addEventListener('click', async (event) => {
+      if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
       event.preventDefault();
       if (go.getAttribute('aria-busy') === 'true') return;
       go.setAttribute('aria-busy', 'true'); feedback.textContent = '';
@@ -317,7 +333,10 @@ async function renderIdentity() {
         const result = await api('/api/identity/github/install', 'POST', {});
         if (current() && result.url) location.assign(result.url);
       } catch (err) {
-        if (current()) feedback.textContent = identityRefreshError(err);
+        if (current()) {
+          feedback.className = 'view-error'; feedback.setAttribute('role', 'alert');
+          feedback.textContent = identityRefreshError(err);
+        }
         go.removeAttribute('aria-busy');
       }
     });

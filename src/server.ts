@@ -59,7 +59,7 @@ import { publicBoardApi } from './public-board/api.js';
 import { createBoardOidcHttpHandler } from './public-board/oidc-http.js';
 import { configurePublicBoard, independentBoardOrigin } from './public-board/state.js';
 import { hostMatchesOrigin, sameOriginHostname } from './onboarding/public-url.js';
-import { InstallationSetup, githubSetupReturnPath } from './installations/setup.js';
+import { InstallationSetup, githubSetupErrorReturnPath, githubSetupReturnPath, untrackedGithubSetupStatus } from './installations/setup.js';
 import { type GitHubIdentity, type GitHubOAuthConfig } from './identity/github.js';
 import { GitHubLogin } from './identity/github-login.js';
 import { identityApi } from './identity/api.js';
@@ -460,9 +460,24 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     }
     if (method === 'GET' && path === '/onboarding/github/setup') {
       res.setHeader('Cache-Control', 'no-store'); res.setHeader('Referrer-Policy', 'no-referrer');
-      const result = await installationSetup.callback(url.searchParams.get('state') || '', url.searchParams.get('installation_id') || '', url.searchParams.get('setup_action') || 'install');
-      const status = result && typeof result === 'object' && !Array.isArray(result) && typeof (result as { status?: unknown }).status === 'string' ? (result as { status: string }).status : 'ready';
-      res.writeHead(303, { Location: githubSetupReturnPath(status) }); res.end(); return;
+      const state = url.searchParams.get('state') || '';
+      const installationId = url.searchParams.get('installation_id') || '';
+      const action = url.searchParams.get('setup_action') || 'install';
+      if (!state) {
+        const untracked = untrackedGithubSetupStatus(installationId, action);
+        if (untracked) {
+          res.writeHead(303, { Location: githubSetupReturnPath(untracked) }); res.end(); return;
+        }
+      }
+      try {
+        const result = await installationSetup.callback(state, installationId, action);
+        const rawStatus = result && typeof result === 'object' && !Array.isArray(result) && typeof (result as { status?: unknown }).status === 'string' ? (result as { status: string }).status : 'ready';
+        const status = rawStatus === 'waiting_identity' && action === 'request' ? 'waiting_approval_identity' : rawStatus;
+        res.writeHead(303, { Location: githubSetupReturnPath(status) }); res.end();
+      } catch (error) {
+        const code = error instanceof HttpError ? error.code : 'github_setup_failed';
+        res.writeHead(303, { Location: githubSetupErrorReturnPath(code) }); res.end();
+      } return;
     }
     if (await handleAgentSkillDocs(req, res, url, options.staticDirectory, agentApiOrigin)) return;
     const asset = consoleAssets[path];
@@ -594,9 +609,14 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       const browser = randomId(), result = await githubIdentity.begin(browser, 'bind', sessionToken(req), input.setup_state === undefined ? null : text(input.setup_state));
       res.setHeader('Set-Cookie', [cookie(req, sessionToken(req)), browserCookie(req, browser)]); respond(res, 201, result); return;
     }
+    const verifiedGithubSessionRef = (principalId: string, token: string): string | null => {
+      if (!githubIdentity) return null;
+      const hasActiveGithub = store.directory.identities(principalId)
+        .some(identity => identity.provider === 'github' && identity.status === 'active' && identity.has_credentials);
+      return hasActiveGithub ? githubIdentity.sessionReference(token) : null;
+    };
     if (path === '/api/identity/github/install' && method === 'POST') {
       fields(input, []);
-      if (!githubIdentity) return fail(503, 'github_login_not_configured');
       const installUrl = githubAppInstallUrl(store);
       const saved = onboardingObject(store, 'app');
       let accountId: string | undefined;
@@ -605,7 +625,8 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       }
       if (!installUrl || !accountId) return fail(409, 'github_app_not_configured');
       const intent = await installationSetup.begin(accountId);
-      await installationSetup.bindIdentity(intent.state, githubIdentity.sessionReference(sessionToken(req)));
+      const sessionRef = verifiedGithubSessionRef(user.id, sessionToken(req));
+      if (sessionRef) await installationSetup.bindIdentity(intent.state, sessionRef);
       const url = new URL(installUrl);
       url.searchParams.set('state', intent.state);
       respond(res, 201, { url: url.href }); return;
@@ -767,14 +788,14 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       ?? await overviewApi(store, user, method, url, input)
       ?? await prMetricsApi(store, user, method, url, input, options.prMetricsBackfill)
       ?? await publicBoardApi(store, user, method, url, input, options.boards, options.publicOrigin)
-      ?? await onboarding.api(user, method, url, input, mutation && req.headers.origin || deploymentOrigin(req), writableOrigins(req))
+      ?? await onboarding.api(user, method, url, input, mutation && req.headers.origin || deploymentOrigin(req), writableOrigins(req), () => verifiedGithubSessionRef(user.id, sessionToken(req)))
       ?? await orgGithubAppsApi(store, user, method, url, input, mutation && req.headers.origin || deploymentOrigin(req), {
         onboarding,
         sync: options.installations,
         installationSetup,
         githubUrl: options.githubUrl,
         runtime: switchRuntime,
-        identitySessionRef: () => githubIdentity ? githubIdentity.sessionReference(sessionToken(req)) : null,
+        identitySessionRef: () => verifiedGithubSessionRef(user.id, sessionToken(req)),
         onSynced: () => githubLogin.identity?.scheduleMemberSync()
       })
       ?? await managementApi.manager(context, method, url, input)

@@ -492,6 +492,24 @@ test('the identity-page install link mints a setup state that returns to the con
   const setup = await fetch(h.admin + '/onboarding/github/setup?state=' + install.searchParams.get('state') + '&installation_id=77&setup_action=install', { redirect: 'manual', headers: { Cookie: 'bot_session=' + credential.token } });
   assert.equal(setup.status, 303);
   assert.match(setup.headers.get('location'), /[?&]github_setup=/);
-  const missing = await fetch(h.admin + '/onboarding/github/setup?installation_id=77', { redirect: 'manual' });
-  assert.equal(missing.status, 400);
+  // Direct GitHub installation return without state redirects cleanly with untracked notice (no raw JSON 400).
+  const missing = await fetch(h.admin + '/onboarding/github/setup?installation_id=77&setup_action=install', { redirect: 'manual' });
+  assert.equal(missing.status, 303);
+  assert.equal(missing.headers.get('location'), '/?github_setup=untracked#/identity');
+  assert.equal(missing.headers.get('cache-control'), 'no-store');
+  assert.equal(missing.headers.get('referrer-policy'), 'no-referrer');
+  assert.equal(await missing.text(), '');
+  // Invalid/expired state redirects cleanly with setup_error instead of raw JSON 400.
+  const invalid = await fetch(h.admin + '/onboarding/github/setup?state=expired-state&installation_id=77&setup_action=install', { redirect: 'manual' });
+  assert.equal(invalid.status, 303);
+  assert.equal(invalid.headers.get('location'), '/?setup_error=invalid_installation_state#/identity');
+  assert.equal(await invalid.text(), '');
+  // Local super_admin without a bound GitHub identity also gets a valid state without binding an unverifiable session.
+  const localMinted = await f.admin('/api/identity/github/install', 'POST', {});
+  assert.equal(localMinted.status, 201);
+  const localInstall = new URL(localMinted.value.url);
+  assert.match(localInstall.searchParams.get('state'), /^[a-f0-9]{48}$/);
+  const localSetup = await fetch(h.admin + '/onboarding/github/setup?state=' + localInstall.searchParams.get('state') + '&installation_id=77&setup_action=install', { redirect: 'manual' });
+  assert.equal(localSetup.status, 303);
+  assert.equal(localSetup.headers.get('location'), '/?github_setup=waiting_identity#/identity');
 });

@@ -36,7 +36,7 @@ test('接入向导验证地址、准备 manifest、跳过安装、保存模型�
   await page.setViewportSize({width:1365,height:900});await page.setViewportSize({width:390,height:844});expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);expect(errors).toEqual([]);expect(copyGet(h.store, 'SELECT count(*) n FROM tasks').n).toBe(0);
  }finally{await h.stop();rmSync(h.directory,{recursive:true,force:true});}
 });
-test('GitHub 创建 App 后回到全局设置第 3 步配置 GitHub 登录，地址保留步骤，已保存 tunnel 时第 1 步选中 Cloudflare Tunnel',async({page})=>{
+test('GitHub 创建 App 后回到全局设置第 3 步配置 GitHub 登录，地址保留步骤，已保存 tunnel 时第 1 步选中 Cloudflare Tunnel',async({page,context})=>{
  const pem=generateKeyPairSync('rsa',{modulusLength:2048}).privateKey.export({type:'pkcs8',format:'pem'});let onboarding;
  const h=await harness(undefined,undefined,store=>({onboarding:onboarding=new Onboarding(store,{fetcher:async()=>new Response(JSON.stringify({id:123,slug:'fixture-app',name:'Fixture',pem,webhook_secret:randomBytes(32).toString('hex')}))})}));
  onboarding.options.tunnelFile=h.directory+'/tunnel/token';
@@ -51,7 +51,14 @@ test('GitHub 创建 App 后回到全局设置第 3 步配置 GitHub 登录，地
   await page.goto(`${h.admin}/onboarding/github/callback?code=fixture-code&state=${state}`);await expect(page).toHaveURL(/\/#\/settings\/onboarding\/2$/);
   await expect(count).toHaveText('第 3 / 7 步');await expect(page.getByRole('button',{name:'3. GitHub 登录',exact:true})).toHaveAttribute('aria-current','step');
   await expect(page.getByRole('heading',{name:'GitHub 登录配置',exact:true})).toBeVisible();await page.getByRole('button',{name:'下一步',exact:true}).click();await expect(count).toHaveText('第 4 / 7 步');
-  await expect(page.locator('#onboarding-panel')).toContainText('fixture-app');await expect(page.getByRole('link',{name:'在 GitHub 选择账号',exact:true})).toHaveAttribute('href','https://github.com/apps/fixture-app/installations/select_target');
+  await expect(page.locator('#onboarding-panel')).toContainText('fixture-app');
+  const chooseAccount=page.getByRole('link',{name:'在 GitHub 选择账号',exact:true});
+  await expect(chooseAccount).toHaveAttribute('href','https://github.com/apps/fixture-app/installations/select_target');
+  await context.route('https://github.com/**',route=>route.fulfill({contentType:'text/html',body:'<h1>GitHub choose account</h1>'}));
+  const chooseOpened=context.waitForEvent('page');await chooseAccount.click();const choosePopup=await chooseOpened;await choosePopup.waitForURL(/^https:\/\/github\.com\/apps\/fixture-app\/installations\/select_target\?state=[a-f0-9]{48}$/);
+  expect(new URL(choosePopup.url()).origin+new URL(choosePopup.url()).pathname).toBe('https://github.com/apps/fixture-app/installations/select_target');
+  expect(new URL(choosePopup.url()).searchParams.get('state')).toMatch(/^[a-f0-9]{48}$/);
+  await choosePopup.close();
   // Moving between steps rewrites the address in place: same document, no history entry, and a reload stays on the step.
   const entries=await page.evaluate(()=>{window.sameDocument=true;return history.length;});
   await page.getByRole('button',{name:'5. 模型',exact:true}).click();await expect(count).toHaveText('第 5 / 7 步');await expect(page).toHaveURL(/#\/settings\/onboarding\/4$/);
