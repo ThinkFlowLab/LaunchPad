@@ -1,7 +1,7 @@
 /* Model pages share the console tokens and the existing provider editor and transaction. */
 .provider-list { gap: var(--space-5,16px); }
 .provider-list-tools { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }
-.provider-list-tools input { flex:1; min-width:160px; max-width:460px; min-height:44px; border-color:var(--color-border,#dce3ed); }
+.provider-list-tools input { flex:1; min-width:160px; max-width:460px; min-height:var(--control-desktop); border-color:var(--color-border); }
 .provider-group { padding:0; border-color:var(--color-border,#dce3ed); border-radius:var(--radius-card,12px); overflow:hidden; background:var(--color-surface,#fff); }
 .provider-head { padding:16px 20px; gap:10px; background:var(--color-surface-alt,#f8fafc); border-color:var(--color-border,#dce3ed); }
 .provider-title { display:flex; flex-direction:column; gap:5px; }
@@ -34,11 +34,11 @@
 .provider-selection-summary { font-weight:600; font-size:13px; color:var(--color-text,#17243b); }
 .provider-impact { padding:16px; border:1px solid var(--color-border,#dce3ed); border-radius:8px; background:var(--color-surface-alt,#f8fafc); font-size:13px; line-height:1.7; }
 #provider-edit .provider-impact h3 { margin:0 0 8px; }
-.provider-comparison { color:#875a0a; padding:12px; border:1px solid #e9c27a; background:#fff9eb; border-radius:6px; }
+.provider-comparison { color:var(--color-warning); padding:12px; border:1px solid var(--color-warning-border); background:var(--color-warning-bg); border-radius:var(--radius-3); }
 #provider-edit form>.view-error { flex:none; margin:0; padding:0 24px; }
 #provider-edit form>.view-error:empty { display:none; }
-#provider-edit .provider-editor-actions { padding:16px 24px; margin:0; border-top:1px solid var(--color-border,#dce3ed); background:#fff; flex:none; }
-#provider-edit .provider-editor-actions button[type=submit] { background:var(--color-brand,#245de0); border-color:var(--color-brand,#245de0); color:#fff; }
+#provider-edit .provider-editor-actions { padding:16px 24px; margin:0; border-top:1px solid var(--color-border); background:var(--color-surface); flex:none; }
+#provider-edit .provider-editor-actions button[type=submit] { background:var(--color-brand); border-color:var(--color-brand); color:var(--color-text-inverse); }
 @media(max-width:767px) {
   .provider-head,.provider-group .history .model-entry { padding:16px; }
   .provider-title { flex-basis:100%; }
@@ -66,7 +66,7 @@
 #provider-edit .provider-editor-scroll { flex:1; min-height:0; overflow:auto; scroll-padding-block:16px; }
 #provider-edit .provider-fields { overflow:visible; flex:none; }
 @media(max-width:767px) { #provider-edit form { height:100%; } }
-#provider-edit::backdrop { background:#13233a75; }
+#provider-edit::backdrop { background:var(--color-overlay); }
 @media(max-width:767px) { #provider-edit { position:fixed; inset:0; } }
 
 /* #571: work-type overrides and the model catalog stay folded so the first screen is the default model. */
@@ -78,7 +78,7 @@
 .model-overrides > summary::-webkit-details-marker,
 .model-catalog > summary::-webkit-details-marker { display: none; }
 .model-overrides > summary::before,
-.model-catalog > summary::before { content: '▸'; margin-right: 8px; color: var(--color-text-muted, #536c78); }
+.model-catalog > summary::before { content: '▸'; margin-right: 8px; color: var(--color-text-muted); }
 .model-overrides[open] > summary::before,
 .model-catalog[open] > summary::before { content: '▾'; }
 .model-overrides .project-table { margin-top: 12px; }

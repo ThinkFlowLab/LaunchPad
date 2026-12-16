@@ -39,17 +39,20 @@ function syncScopePicker() {
   for (const trigger of [$('console-project'), $('console-mobile-project')]) {
     const name = repo ? scopeRepository(repo) : t('nav.all_projects');
     const detail = repo ? scopeOrganization(repo) : t('scope.count', { count: repositories.length });
-    const markText = repo ? name[0].toUpperCase() : '⊞';
+    const markText = repo ? name[0].toUpperCase() : '';
     trigger.title = repo?.full_name || name; trigger.dataset.projectId = repo ? String(repo.id) : '';
-    const renderSignature = JSON.stringify([prefixText, markText, name, detail]);
+    const renderSignature = JSON.stringify([prefixText, repo ? markText : 'grid', name, detail]);
     if (trigger.dataset.renderSignature === renderSignature) continue;
     trigger.dataset.renderSignature = renderSignature;
-    // #1060: name the trigger from its content, not from aria-label. The visible glyphs (mark, count/project and arrow)
-    // have to appear in the accessible name (WCAG 2.5.3), so the only extra word is a hidden "切换项目：" prefix.
+    // #1060: name the trigger from its content, not from aria-label. Decorative icon spans stay aria-hidden, so the
+    // only extra text is the hidden "切换项目：" prefix.
     const prefix = element('span', prefixText, 'sr-only');
     const mark = element('span', markText, 'console-scope-mark'); mark.setAttribute('aria-hidden', 'true');
+    if (!repo && typeof consoleIcon === 'function') mark.append(consoleIcon('grid'));
     const text = element('span', '', 'console-scope-copy'); text.append(element('strong', name), element('small', detail));
-    const arrow = element('span', '⌄', 'console-scope-arrow'); arrow.setAttribute('aria-hidden', 'true');
+    const arrow = element('span', '', 'console-scope-arrow'); arrow.setAttribute('aria-hidden', 'true');
+    if (typeof consoleIcon === 'function') arrow.append(consoleIcon('chevronDown'));
+    else arrow.textContent = '⌄';
     trigger.replaceChildren(prefix, mark, text, arrow);
   }
   const signature = JSON.stringify([me.id, me.role, id, currentLocale(), recent, repositories.map(row => [row.id, row.full_name, row.account_name, row.enabled])]);

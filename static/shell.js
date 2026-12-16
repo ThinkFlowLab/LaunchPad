@@ -607,7 +607,10 @@ consoleIcon.shapes = {
   tray: [['path', { d: 'M4 13h4l1.2 2.4a1 1 0 0 0 .9.6h3.8a1 1 0 0 0 .9-.6L16 13h4' }], ['path', { d: 'M5.5 13 7 20h10l1.5-7' }], ['path', { d: 'M12 4v8' }], ['path', { d: 'M8.5 8.5 12 12l3.5-3.5' }]],
   alert: [['circle', { cx: '12', cy: '12', r: '9' }], ['path', { d: 'M12 8v5M12 16.5h.01' }]],
   logout: [['path', { d: 'M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4' }], ['path', { d: 'M16 17l5-5-5-5' }], ['path', { d: 'M21 12H9' }]],
-  globe: [['circle', { cx: '12', cy: '12', r: '9' }], ['path', { d: 'M3.6 9h16.8M3.6 15h16.8' }], ['path', { d: 'M12 3a13.5 13.5 0 0 0 0 18' }], ['path', { d: 'M12 3a13.5 13.5 0 0 1 0 18' }]]
+  globe: [['circle', { cx: '12', cy: '12', r: '9' }], ['path', { d: 'M3.6 9h16.8M3.6 15h16.8' }], ['path', { d: 'M12 3a13.5 13.5 0 0 0 0 18' }], ['path', { d: 'M12 3a13.5 13.5 0 0 1 0 18' }]],
+  grid: [['rect', { x: '4', y: '4', width: '6.5', height: '6.5', rx: '1.2' }], ['rect', { x: '13.5', y: '4', width: '6.5', height: '6.5', rx: '1.2' }], ['rect', { x: '4', y: '13.5', width: '6.5', height: '6.5', rx: '1.2' }], ['rect', { x: '13.5', y: '13.5', width: '6.5', height: '6.5', rx: '1.2' }]],
+  chevronDown: [['path', { d: 'M6 9l6 6 6-6' }]],
+  moreHorizontal: [['circle', { cx: '6', cy: '12', r: '1.3' }], ['circle', { cx: '12', cy: '12', r: '1.3' }], ['circle', { cx: '18', cy: '12', r: '1.3' }]]
 };
 function consoleIconName(href) {
   const path = String(href || '').replace(/^#/, '');
@@ -728,7 +731,7 @@ function initConsoleShell() {
   const account = button('', () => setAccountMenu($('console-account-menu').hidden), 'quiet console-account');
   account.id = 'console-account'; account.setAttribute('aria-expanded', 'false');
   account.setAttribute('aria-controls', 'console-account-menu'); account.setAttribute('aria-label', t('chrome.account_menu')); account.setAttribute('data-i18n', 'chrome.account_menu'); account.setAttribute('data-i18n-attr', 'aria-label');
-  const mark = element('span', '⋯', 'console-account-mark'); mark.setAttribute('aria-hidden', 'true'); account.append(mark);
+  const mark = element('span', '', 'console-account-mark'); mark.setAttribute('aria-hidden', 'true'); mark.append(consoleIcon('moreHorizontal')); account.append(mark);
   const accountMenu = element('div', '', 'console-account-menu'); accountMenu.id = 'console-account-menu'; accountMenu.hidden = true;
   const accountLogin = element('p', '', 'console-account-login'), accountRole = element('p', '', 'console-account-role');
   accountLogin.id = 'console-account-login'; accountRole.id = 'console-account-role';

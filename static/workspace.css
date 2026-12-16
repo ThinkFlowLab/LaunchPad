@@ -33,7 +33,7 @@
   padding: 3px;
   border: 1px solid var(--color-border);
   border-radius: 8px;
-  background: var(--color-surface-alt, #f1f5f9);
+  background: var(--color-surface-alt);
   max-width: 100%;
 }
 .workbench-tab {
@@ -45,14 +45,14 @@
   text-decoration: none;
   font-weight: 600;
   font-size: var(--font-size-2);
-  color: #334155;
+  color: var(--color-nav);
   white-space: nowrap;
 }
 .workbench-tab:hover { background: rgba(255, 255, 255, 0.7); color: var(--color-text); }
 .workbench-tab[aria-current=page] {
-  background: var(--color-surface, #fff);
+  background: var(--color-surface);
   color: var(--color-brand);
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+  box-shadow: var(--shadow-card);
 }
 .workbench-tab-count {
   display: inline-flex;
@@ -62,11 +62,11 @@
   padding: 1px 6px;
   border-radius: 999px;
   font-size: var(--font-size-1);
-  background: #e2e8f0;
-  color: #1e293b;
+  background: var(--color-bg);
+  color: var(--color-text);
 }
 .workbench-tab[aria-current=page] .workbench-tab-count {
-  background: var(--color-brand-weak, #e0f2fe);
+  background: var(--color-brand-weak);
   color: var(--color-brand);
 }
 .workbench-tab-status {
@@ -100,7 +100,7 @@
   flex-wrap: wrap;
   gap: 6px 10px;
   font-size: var(--font-size-1);
-  color: #475569;
+  color: var(--color-text-muted);
 }
 .workbench-stat { white-space: nowrap; font-weight: 500; }
 .workbench-new-task.btn-primary {
@@ -130,11 +130,11 @@
   grid-template-columns: minmax(190px, 1.15fr) minmax(130px, 0.75fr) minmax(220px, 1.55fr) minmax(220px, 1.55fr);
   gap: 16px;
   padding: 10px 16px;
-  background: #f8fafc;
+  background: var(--color-surface-alt);
   border-bottom: 1px solid var(--color-border);
   font-size: var(--font-size-1);
   font-weight: 600;
-  color: #475569;
+  color: var(--color-text-muted);
 }
 .role-board-rows { display: flex; flex-direction: column; }
 .role-board-row {
@@ -142,29 +142,29 @@
   grid-template-columns: minmax(190px, 1.15fr) minmax(130px, 0.75fr) minmax(220px, 1.55fr) minmax(220px, 1.55fr);
   gap: 16px;
   padding: 14px 16px;
-  border-bottom: 1px solid #edf2f7;
+  border-bottom: 1px solid var(--color-border-subtle);
   align-items: start;
   min-width: 0;
 }
 .role-board-row:last-child { border-bottom: 0; }
-.role-board-row:hover { background: #fafcfe; }
+.role-board-row:hover { background: var(--color-hover); }
 .role-cell { min-width: 0; }
 .role-title-line { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
-.role-dot { width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; background: #64748b; }
-.role-dot-controller { background: #2563eb; }
+.role-dot { width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; background: var(--color-text-muted); }
+.role-dot-controller { background: var(--color-brand); }
 .role-dot-writer { background: #0d9488; }
 .role-dot-observer { background: #7c3aed; }
-.role-dot-evaluator { background: #16a34a; }
+.role-dot-evaluator { background: var(--color-success); }
 .role-name-text { font-size: var(--font-size-2); color: var(--color-text); }
 .role-duty-tag {
-  font-size: 12px;
+  font-size: var(--font-size-1);
   padding: 1px 6px;
-  border-radius: 4px;
-  background: #f1f5f9;
-  color: #475569;
+  border-radius: var(--radius-1);
+  background: var(--color-bg);
+  color: var(--color-text-muted);
 }
-.role-backend-line { margin: 4px 0 0 17px; font-size: var(--font-size-1); color: #475569; overflow-wrap: anywhere; }
-.role-mobile-label { display: none; font-size: 12px; font-weight: 600; color: #475569; margin-bottom: 6px; }
+.role-backend-line { margin: 4px 0 0 17px; font-size: var(--font-size-1); color: var(--color-text-muted); overflow-wrap: anywhere; }
+.role-mobile-label { display: none; font-size: var(--font-size-1); font-weight: 600; color: var(--color-text-muted); margin-bottom: 6px; }
 .role-chip-list { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 button.role-task-chip {
   display: flex;
@@ -174,33 +174,33 @@ button.role-task-chip {
   width: 100%;
   min-width: 0;
   padding: 7px 10px;
-  border-radius: 6px;
-  border: 1px solid #dbe4ee;
-  background: #f8fafc;
+  border-radius: var(--radius-3);
+  border: 1px solid var(--color-border);
+  background: var(--color-surface-alt);
   color: var(--color-text);
   font-weight: 500;
   font-size: var(--font-size-1);
   text-align: left;
 }
 button.role-task-chip.role-task-running {
-  background: #eff6ff;
-  border-color: #bfdbfe;
+  background: var(--color-brand-weak);
+  border-color: var(--color-info-border);
 }
 button.role-task-chip:hover {
   border-color: var(--color-brand);
   filter: none;
-  background: #f0f9ff;
+  background: var(--color-hover);
 }
-.role-chip-ref { color: #1e3a8a; font-weight: 600; white-space: nowrap; }
+.role-chip-ref { color: var(--color-info); font-weight: 600; white-space: nowrap; }
 .role-chip-summary { flex: 1 1 120px; min-width: 0; overflow-wrap: anywhere; color: var(--color-text); }
-.role-chip-time { margin-left: auto; color: #475569; white-space: nowrap; font-size: 12px; }
+.role-chip-time { margin-left: auto; color: var(--color-text-muted); white-space: nowrap; font-size: var(--font-size-1); }
 .role-queue-pos {
   padding: 1px 5px;
-  border-radius: 4px;
-  background: #e2e8f0;
-  color: #334155;
+  border-radius: var(--radius-1);
+  background: var(--color-bg);
+  color: var(--color-text);
   font-weight: 600;
-  font-size: 12px;
+  font-size: var(--font-size-1);
 }
 .role-idle-note { display: inline-block; padding-top: 2px; font-size: var(--font-size-1); }
 
@@ -228,8 +228,8 @@ button.role-task-chip:hover {
   padding: 6px 12px;
   border: 1px solid var(--color-border);
   border-radius: 999px;
-  background: var(--color-surface, #fff);
-  color: #334155;
+  background: var(--color-surface);
+  color: var(--color-nav);
   text-decoration: none;
   font-size: var(--font-size-1);
   font-weight: 600;
@@ -239,14 +239,14 @@ button.role-task-chip:hover {
 .workbench-filter-pill[aria-current=page],
 .workbench-filter-pill[aria-pressed=true] {
   border-color: var(--color-brand);
-  background: var(--color-brand-weak, #e0f2fe);
+  background: var(--color-brand-weak);
   color: var(--color-brand);
 }
 .workbench-task-search {
   flex: 1 1 240px;
   max-width: 340px;
   min-width: 0;
-  height: 36px;
+  height: var(--control-desktop);
   font-size: var(--font-size-label);
 }
 .workbench-task-head {
@@ -254,18 +254,18 @@ button.role-task-chip:hover {
   grid-template-columns: minmax(220px, 1.45fr) 108px minmax(260px, 1.9fr) 110px;
   gap: 14px;
   padding: 10px 16px;
-  background: #f8fafc;
+  background: var(--color-surface-alt);
   border: 1px solid var(--color-border);
   border-bottom: 0;
   border-radius: var(--radius-card) var(--radius-card) 0 0;
   font-size: var(--font-size-1);
   font-weight: 600;
-  color: #475569;
+  color: var(--color-text-muted);
 }
 .workspace-task-rows {
   border: 1px solid var(--color-border);
   border-radius: 0 0 var(--radius-card) var(--radius-card);
-  background: var(--color-surface, #fff);
+  background: var(--color-surface);
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -275,12 +275,12 @@ button.role-task-chip:hover {
   grid-template-columns: minmax(220px, 1.45fr) 108px minmax(260px, 1.9fr) 110px;
   gap: 14px;
   padding: 13px 16px;
-  border-bottom: 1px solid #edf2f7;
+  border-bottom: 1px solid var(--color-border-subtle);
   align-items: center;
   min-width: 0;
 }
 .workbench-task-row:last-child { border-bottom: 0; }
-.workbench-task-row:hover { background: #fafcfe; }
+.workbench-task-row:hover { background: var(--color-hover); }
 .task-col { min-width: 0; }
 .console-ready button.task-row-open, button.task-row-open {
   background: transparent;
@@ -312,13 +312,13 @@ button.role-task-chip:hover {
   display: inline-flex;
   align-items: center;
   padding: 1px 7px;
-  border-radius: 4px;
-  background: #f1f5f9;
-  color: #334155;
-  font-size: 12px;
+  border-radius: var(--radius-1);
+  background: var(--color-bg);
+  color: var(--color-text);
+  font-size: var(--font-size-1);
   font-weight: 600;
 }
-.task-assoc-pr { background: #eef2ff; color: #3730a3; }
+.task-assoc-pr { background: var(--color-brand-weak); color: var(--color-brand); }
 .task-row-guidance { margin: 5px 0 0; font-size: var(--font-size-1); overflow-wrap: anywhere; }
 .task-col-updated { text-align: right; }
 .task-updated-text { font-size: var(--font-size-1); white-space: nowrap; }
