@@ -17,7 +17,7 @@ export const pushBotBranchTool = {
       + 'The control plane scans every commit in the push range for credentials, private keys, dirty files, conflict markers, and `.github/workflows/` permissions, runs the independent QA gate (when enabled), and then executes an atomic real `git push` (with `--force-with-lease` when rebasing a bot branch). '
       + 'Returns the confirmed `branch` and `remote_sha` (identical to your local commit SHA). '
       + 'Never cite unpushed local commit SHAs in PR descriptions, comments, image captions, or file links: always call `push_bot_branch` first and cite only the confirmed `remote_sha`. '
-      + 'After `push_bot_branch` succeeds, call `github_write` (`POST /pulls` to open a new PR, or `PATCH /pulls/{n}` to keep the bot-owned PR body updated to the latest complete state, plus comments/labels as needed), then finish with `submit_report`.',
+      + 'After `push_bot_branch` succeeds, call `github_write` (`POST /pulls` to open a new PR—explicitly including `Closes #<N>` / `Fixes #<N>` in the body when resolving target Issue `#N`, or `Refs #<N>` for partial work that should not auto-close it, since the control plane does not auto-append closing keywords—or `PATCH /pulls/{n}` to keep the bot-owned PR body updated to the latest complete state while preserving any existing Issue-linking line, plus comments/labels as needed), then finish with `submit_report`.',
     parameters: {
       type: 'object',
       additionalProperties: false,

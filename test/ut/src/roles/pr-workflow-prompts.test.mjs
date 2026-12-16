@@ -5,10 +5,13 @@ import { randomBytes } from 'node:crypto';
 import { openStore, seed } from '../../../fixtures/store.mjs';
 import { resolveRole } from '../../../../dist/roles/definition.js';
 import { actionsFailurePrompt } from '../../../../dist/actions/analysis.js';
-import { systemInstructions, rolePrompts } from '../../../../dist/roles/pool.js';
+import { systemInstructions, rolePrompts, dispatchInstructions } from '../../../../dist/roles/pool.js';
 import { githubWriteTool, grantedGithubWriteTool, scopedGithubWriteTool, githubWriteInstructions } from '../../../../dist/github/write.js';
 import { managementSystemPrompt } from '../../../../dist/management/agent-prompt.js';
 import { pushBotBranchTool } from '../../../../dist/github/git-push.js';
+import { nominationSchema } from '../../../../dist/roles/catalog.js';
+import { developmentContinuationContext } from '../../../../dist/review/continuation.js';
+import { milestoneTool } from '../../../../dist/review/progress.js';
 
 const issueDevPrompt = readFileSync(new URL('../../../../docs/prompts/issue-development.md', import.meta.url), 'utf8');
 const managerDispatchPrompt = readFileSync(new URL('../../../../docs/prompts/manager-dispatch.md', import.meta.url), 'utf8');
@@ -173,4 +176,63 @@ test('resolved team role system prompts scope repo doc reading to trusted base c
   const resolvedDev = flat((await resolveRole(store, 'r', 'dev', 'task.request', { persist: false })).system);
   assert.match(resolvedDev, /never fold unassigned sibling Issues or unrelated fixes into the same PR/i);
   assert.match(flat(actionsFailurePrompt), /check recent commits and newer runs on the target branch to verify whether a subsequent commit has already fixed the failure/i);
+});
+
+test('Manager, Dev, delivery tools, and continuation prompts consistently enforce PR-Issue linkage without legacy auto-append myths', () => {
+  const flat = text => text.replace(/\s+/g, ' ');
+  const teamSrc = readFileSync(new URL('../../../../src/roles/team.ts', import.meta.url), 'utf8');
+  const requestSrc = readFileSync(new URL('../../../../src/tasks/request.ts', import.meta.url), 'utf8');
+  const gitPushSrc = readFileSync(new URL('../../../../src/tasks/git-push.ts', import.meta.url), 'utf8');
+  const dispatchManagerSrc = readFileSync(new URL('../../../../src/dispatch/manager.ts', import.meta.url), 'utf8');
+  const continuation = developmentContinuationContext({ round: 2, pr_number: 42 }, 'a'.repeat(40), false);
+
+  // Task Manager owns PR-Issue linkage: explicit Closes/Fixes vs partial Refs, no omitting, verify before nominate_delivery, preserve on PATCH.
+  const manager = flat(rolePrompts.manager);
+  assert.match(manager, /PR-Issue linkage \(Manager responsibility\)/);
+  assert.match(manager, /control plane does NOT auto-append `Closes #<N>`/i);
+  assert.match(manager, /do NOT omit it or instruct `dev` to omit `Closes`\/`Fixes`/i);
+  assert.match(manager, /Refs #<N>/);
+  assert.match(manager, /verify before `nominate_delivery`.*live PR body contains it/i);
+  assert.match(manager, /PATCH \/pulls\/\{n\}.*preserve the existing `Closes #<N>`/i);
+
+  // Every runtime surface across dispatch, dev, tools, and prompts must require Closes/Fixes (or Refs) and PATCH preservation.
+  for (const [label, content] of [
+    ['pool.dispatchInstructions', dispatchInstructions],
+    ['pool.dev', rolePrompts.dev],
+    ['docs/prompts/issue-development.md', issueDevPrompt],
+    ['docs/prompts/manager-dispatch.md', managerDispatchPrompt],
+    ['pushBotBranchTool', pushBotBranchTool.function.description],
+    ['githubWriteTool', githubWriteTool.function.description],
+    ['grantedGithubWriteTool', grantedGithubWriteTool.function.description],
+    ['githubWriteInstructions', githubWriteInstructions('require_request')],
+    ['nominationSchema.delivery', nominationSchema.properties.delivery.description],
+    ['src/roles/team.ts nominate_delivery', teamSrc],
+    ['src/tasks/request.ts', requestSrc],
+    ['src/tasks/git-push.ts', gitPushSrc],
+    ['src/dispatch/manager.ts', dispatchManagerSrc],
+  ]) {
+    const normalized = flat(content);
+    assert.match(normalized, /Closes #<N>|Closes #\$\{targetIssueNum\}/, `${label}: must mention Closes #<N>`);
+    assert.match(normalized, /Refs #<N>|Refs #\$\{targetIssueNum\}/, `${label}: must distinguish partial work with Refs #<N>`);
+    assert.match(normalized, /PATCH \/pulls\/\{n\}|PATCH \/pulls\/\$\{/, `${label}: must mention preserving Issue link on PATCH /pulls/{n}`);
+  }
+
+  // System instructions, assistant scoped github_write, and continuation guidance must preserve existing Issue links on PATCH.
+  for (const [label, content] of [
+    ['pool.systemInstructions', systemInstructions],
+    ['scopedGithubWriteTool', scopedGithubWriteTool.function.description],
+    ['developmentContinuationContext', continuation.instruction],
+  ]) {
+    const normalized = flat(content);
+    assert.match(normalized, /preserving any(?: existing)? .*Closes #<N>.*Fixes #<N>.*Refs #<N>/i, `${label}: must preserve existing Issue links on PATCH`);
+  }
+
+  // Assistants still never open pull requests, so scopedGithubWriteTool must not tell them to call POST /pulls.
+  assert.doesNotMatch(flat(scopedGithubWriteTool.function.description), /When opening a bot PR via POST \/pulls/);
+
+  // Legacy misleading wording claiming the control plane auto-appends Closes/Fixes or creates PRs via create_pull_request is gone from issue-development.md & milestoneTool.
+  assert.doesNotMatch(issueDevPrompt, /\bcreate_pull_request\b/);
+  assert.doesNotMatch(issueDevPrompt, /the platform appends the Issue link|no Closes\/Fixes/i);
+  assert.doesNotMatch(milestoneTool.function.description, /\bcreate_pull_request\b/);
+  assert.match(milestoneTool.function.description, /adds the pull request link to this Issue status comment/);
 });

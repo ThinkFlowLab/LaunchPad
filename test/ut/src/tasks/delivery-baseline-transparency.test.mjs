@@ -131,6 +131,18 @@ test('buildDeliveryContext and buildDeliveryHandoff stay intact even when bounde
   assert.deepEqual(ctx.writes, ['pull_request']);
   assert.match(ctx.pr_base_semantics, /release\/v2/);
   assert.match(ctx.pr_base_semantics, /do NOT switch to another base branch/);
+  assert.match(ctx.pr_base_semantics, /Closes #42/);
+  assert.match(ctx.pr_base_semantics, /Refs #42/);
+  assert.match(ctx.pr_base_semantics, /control plane does not auto-append closing keywords/);
+
+  // Existing bot PR target must instruct preserving existing Issue-linking lines on PATCH /pulls/{n}.
+  const existingPrTask = {
+    ...task,
+    input: JSON.stringify({ ...input, bot_pr: { number: 99, base: { ref: 'release/v2' }, head: { ref: 'bot/issue-42-release-v2' } } }),
+  };
+  const existingPrCtx = await buildDeliveryContext(store, existingPrTask);
+  assert.match(existingPrCtx.pr_base_semantics, /PATCH \/pulls\/99/);
+  assert.match(existingPrCtx.pr_base_semantics, /preserving any existing `Closes #<N>` \/ `Fixes #<N>` \/ `Refs #<N>` Issue-linking line/);
 
   const candidate = {
     id: 'cand-1',

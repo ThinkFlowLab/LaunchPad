@@ -100,3 +100,15 @@ test('built-in Manager prompt clarifies non-bot PR identity, github.bot_login cl
     assert.ok(flat.includes(phrase), `missing Manager prompt tuning phrase: ${phrase}`);
   }
 });
+
+test('built-in Manager prompt assigns PR-Issue linkage responsibility without violating non-bot Issue close boundaries', () => {
+  const flat = text.replace(/\s+/g, ' ');
+  for (const phrase of [
+    'preserving any `Closes #<N>` / `Fixes #<N>` / `Refs #<N>` link on bot PRs',
+    'Ensure every Issue development PR explicitly links its target Issue (`Closes #<N>` / `Fixes #<N>` when fully resolving Issue `#N`, or `Refs #<N>` for partial work; the control plane does not auto-append closing keywords)',
+    'preserves that link on every `PATCH /pulls/{n}`',
+    'close a bot-created Issue directly; for another author\'s Issue, never close it unilaterally—comment with the merged PR link and close only on a verified request',
+  ]) {
+    assert.ok(flat.includes(phrase), `missing Manager PR-Issue linkage phrase: ${phrase}`);
+  }
+});

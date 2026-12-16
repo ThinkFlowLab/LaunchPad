@@ -194,6 +194,12 @@ export async function pushBranchFromWorkspace(params: PushBranchParams): Promise
     await checkLiveDevelopmentBasis();
 
     const baseBranch = String(input?.base_branch || github.defaultBranch).trim() || github.defaultBranch;
+    const targetIssueNum = input?.target?.type === 'issue' && Number.isSafeInteger(Number(input.target.number)) && Number(input.target.number) > 0
+      ? Number(input.target.number)
+      : null;
+    const issueLinkHint = targetIssueNum
+      ? `include "Closes #${targetIssueNum}" (or "Fixes #${targetIssueNum}") in body when resolving Issue #${targetIssueNum}, or "Refs #${targetIssueNum}" for partial work; the control plane does not auto-append it; `
+      : 'include "Closes #<N>" (or "Refs #<N>" for partial work) in body when tied to an Issue; ';
     const resolvedBranch = await resolveTaskBotBranch(store, task, input, requestedBranch, github.defaultBranch, baseBranch);
     if (!resolvedBranch.ok) {
       return { error: resolvedBranch.error, detail: resolvedBranch.detail };
@@ -369,8 +375,8 @@ export async function pushBranchFromWorkspace(params: PushBranchParams): Promise
         ...(closedPrNumber ? { closed_pr_number: closedPrNumber } : {}),
         ...(upToDateFiles ? { _pushed_files: upToDateFiles } : {}),
         next_step: existingPrNumber
-          ? `Remote branch "${branch}" is already at ${headSha}. If PR #${existingPrNumber} needs updated title/body or a reply, use github_write, then call submit_report.`
-          : `Remote branch "${branch}" is already at ${headSha}${closedPrNumber ? ` (previous PR #${closedPrNumber} is closed)` : ''}. Open a PR with github_write POST /pulls { head: "${branch}", base: "${baseBranch}", title, body }, then call submit_report.`,
+          ? `Remote branch "${branch}" is already at ${headSha}. If PR #${existingPrNumber} needs updated title/body or a reply, use github_write (preserving any existing Closes/Fixes/Refs Issue-linking line on PATCH /pulls/${existingPrNumber}), then call submit_report.`
+          : `Remote branch "${branch}" is already at ${headSha}${closedPrNumber ? ` (previous PR #${closedPrNumber} is closed)` : ''}. Open a PR with github_write POST /pulls { head: "${branch}", base: "${baseBranch}", title, body } (${issueLinkHint}cite only confirmed remote SHA ${headSha}), then call submit_report.`,
       };
     }
 
@@ -935,8 +941,8 @@ export async function pushBranchFromWorkspace(params: PushBranchParams): Promise
       test_command: agentTestCommand,
       validation,
       next_step: activePrNumber
-        ? `Branch "${branch}" is confirmed on remote at ${headSha}. Update bot PR #${activePrNumber} body/title via github_write PATCH /pulls/${activePrNumber} if progress changed the summary/verification/media, post any stage/reply comments, then finish with submit_report.`
-        : `Branch "${branch}" is confirmed on remote at ${headSha}${closedPrNumber ? ` (previous PR #${closedPrNumber} is closed)` : ''}. Open the PR via github_write POST /pulls { head: "${branch}", base: "${baseBranch}", title, body } (citing only confirmed remote SHA ${headSha}), then finish with submit_report.`,
+        ? `Branch "${branch}" is confirmed on remote at ${headSha}. Update bot PR #${activePrNumber} body/title via github_write PATCH /pulls/${activePrNumber} if progress changed the summary/verification/media (preserving any existing Closes/Fixes/Refs Issue-linking line), post any stage/reply comments, then finish with submit_report.`
+        : `Branch "${branch}" is confirmed on remote at ${headSha}${closedPrNumber ? ` (previous PR #${closedPrNumber} is closed)` : ''}. Open the PR via github_write POST /pulls { head: "${branch}", base: "${baseBranch}", title, body } (${issueLinkHint}citing only confirmed remote SHA ${headSha}), then finish with submit_report.`,
       _qa_verdict: qaVerdict,
       _qa_candidate_id: qaCandidateId,
       _qa_policy_hash: effectiveQaPolicyHash,

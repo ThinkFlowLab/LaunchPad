@@ -30,7 +30,7 @@ const text = { type: 'string' }, list = (description: string) => ({ type: 'array
 export const milestoneTool = { type: 'function', function: { name: milestoneToolName,
   description: 'Update the one status comment the control plane keeps on this Issue for your development; the people on the Issue read it to follow '
     + 'your work and correct it early. Report only these milestones, each when it happens: plan, once your analysis is done and before you change '
-    + 'code; completed, right before create_pull_request (the control plane adds the pull request link once it exists); stopped, when you stop '
+    + 'code; completed, right before pushing the branch and opening the pull request (the control plane adds the pull request link to this Issue status comment once the PR exists); stopped, when you stop '
     + 'without a pull request. Reporting a milestone again replaces it. Never report routine status such as "developing" or "running tests". '
     + 'The comment is public: write for the people on the Issue, in the language its title and body are written in, whatever language your brief uses.',
   parameters: { type: 'object', additionalProperties: false, required: ['milestone'], properties: {

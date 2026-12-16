@@ -218,10 +218,16 @@ export async function buildDeliveryContext(store: Store, task: Row): Promise<Del
 
   let prBaseSemantics: string;
   if (intended === 'pull_request' || writes.includes('pull_request')) {
+    const targetIssueNumber = target?.type === 'issue' && Number.isSafeInteger(Number((target as any).number)) && Number((target as any).number) > 0
+      ? Number((target as any).number)
+      : null;
     if (botPr?.number) {
-      prBaseSemantics = `The workspace is checked out at existing bot PR #${botPr.number} head (${shaLabel}) targeting base branch ${branchLabel}. Workflow: prepare clean Git commits (or merge/rebase onto ${branchLabel} when resolving conflicts), verify \`git diff ${branchLabel}...HEAD\`, call \`push_bot_branch\` to push through the control plane, then update PR #${botPr.number} body/title with \`github_write\` (\`PATCH /pulls/${botPr.number}\`) as needed and finish with \`submit_report\`. Never cite unpushed local commit SHAs.`;
+      prBaseSemantics = `The workspace is checked out at existing bot PR #${botPr.number} head (${shaLabel}) targeting base branch ${branchLabel}. Workflow: prepare clean Git commits (or merge/rebase onto ${branchLabel} when resolving conflicts), verify \`git diff ${branchLabel}...HEAD\`, call \`push_bot_branch\` to push through the control plane, then update PR #${botPr.number} body/title with \`github_write\` (\`PATCH /pulls/${botPr.number}\`, preserving any existing \`Closes #<N>\` / \`Fixes #<N>\` / \`Refs #<N>\` Issue-linking line) as needed and finish with \`submit_report\`. Never cite unpushed local commit SHAs.`;
     } else {
-      prBaseSemantics = `The workspace is checked out at baseline commit ${shaLabel} on branch ${branchLabel}. Workflow: create clean Git commits on top of ${shaLabel} (do NOT switch to another base branch), verify \`git diff ${shaLabel}...HEAD\`, call \`push_bot_branch\` to push your bot branch through the control plane, then open the PR against ${branchLabel} via \`github_write\` (\`POST /pulls\`) citing only the confirmed remote SHA, and finish with \`submit_report\`. Never cite unpushed local commit SHAs.`;
+      const issueLinkNote = targetIssueNumber
+        ? ` including \`Closes #${targetIssueNumber}\` (or \`Fixes #${targetIssueNumber}\`) in the PR body when resolving Issue #${targetIssueNumber}—or \`Refs #${targetIssueNumber}\` for partial work that should not auto-close it—since the control plane does not auto-append closing keywords,`
+        : ' including `Closes #<N>` (or `Refs #<N>` for partial work) in the PR body when tied to an Issue, since the control plane does not auto-append closing keywords,';
+      prBaseSemantics = `The workspace is checked out at baseline commit ${shaLabel} on branch ${branchLabel}. Workflow: create clean Git commits on top of ${shaLabel} (do NOT switch to another base branch), verify \`git diff ${shaLabel}...HEAD\`, call \`push_bot_branch\` to push your bot branch through the control plane, then open the PR against ${branchLabel} via \`github_write\` (\`POST /pulls\`),${issueLinkNote} citing only the confirmed remote SHA, and finish with \`submit_report\`. Never cite unpushed local commit SHAs.`;
     }
   } else {
     prBaseSemantics = baseBranch

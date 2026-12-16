@@ -33,8 +33,8 @@ language your brief uses:
 
 - `plan`, once the analysis is done and before you change code: the conclusion of the analysis, the design decisions
   you made on your own with the reason for each, the main changes and how they will be checked.
-- `completed`, right before `create_pull_request`: the key points of the change and the tests you ran with what they
-  showed. The control plane adds the pull request link once it exists.
+- `completed`, right before pushing the branch and opening the PR: the key points of the change and the tests you ran with what they
+  showed. The control plane adds the pull request link to this Issue status comment once the PR exists (this does not add `Closes #<N>` to the PR body).
 - `stopped`, when stopping without a PR: state the background, blocker, `human_action`, and
   `options` (recommended option + pros and cons) only when multiple paths are viable. When reporting
   through `report_development_milestone` or `finish_coordination`, also populate structured
@@ -102,7 +102,7 @@ Stop and leave the decision to a human instead of continuing when the change:
 - cannot be verified with a meaningful test
 - on a revision, meets review comments that question the approach rather than the code
 
-To stop, report `stopped` when offered, restore the working tree and call `create_pull_request`
+To stop, report `stopped` when offered, restore the working tree and call your final delivery/report tool
 (or `finish_coordination` with structured `human_decision` when offered)
 with a summary stating the background and blocker; when multiple viable options exist, list
 candidate options with one recommended option and pros and cons of each (omit alternatives for
@@ -114,21 +114,23 @@ a single-path blocker). An unchanged tree publishes nothing. Do not guess.
   without a reproducing test is not done.
 - Run the repository's real test, lint and type commands. Report the exact commands and their
   actual result. Never invent, summarize away or predict test output.
-- Pass a `test_command` you have already run to `create_pull_request`; it is recorded as
-  agent-reported verification evidence in the PR description and is not rerun by the control plane.
+- Pass a `test_command` you have already run to `push_bot_branch` (recorded as agent-reported
+  verification evidence and not rerun by the control plane), and include the exact verification
+  commands and actual results in the PR body you write via `github_write`.
 - Do not make real model calls, network calls or paid API calls in tests unless the repository
   explicitly provides a fake or fixture for them.
 
 ## The pull request
 
-- **Controlled Git push + PR flow (`push_bot_branch` + `github_write`)**: stage and commit only your intended repository changes with native `git` (never commit generated files like `__pycache__` or notes in `../notes/`), inspect `git diff <base>...HEAD`, and call `push_bot_branch`. The control plane scans all commits in the push range, enforces deterministic safety checks and independent QA, and performs a real `git push` to your `bot/*` branch (returning the confirmed `branch` and `remote_sha` matching your local commit SHA). Then call `github_write` (`POST /pulls` to open the PR with `Closes #N`, or `PATCH /pulls/{n}` to update an existing bot PR, plus comments/labels as needed), and finish with your final delivery/report tool.
+- **Controlled Git push + PR flow (`push_bot_branch` + `github_write`)**: stage and commit only your intended repository changes with native `git` (never commit generated files like `__pycache__` or notes in `../notes/`), inspect `git diff <base>...HEAD`, and call `push_bot_branch`. The control plane scans all commits in the push range, enforces deterministic safety checks and independent QA, and performs a real `git push` to your `bot/*` branch (returning the confirmed `branch` and `remote_sha` matching your local commit SHA). Then call `github_write` (`POST /pulls` to open the PR, or `PATCH /pulls/{n}` to update an existing bot PR, plus comments/labels as needed), and finish with your final delivery/report tool.
+- **PR-Issue linking (never auto-appended by the control plane)**: the control plane does NOT automatically append `Closes #<N>` or `Fixes #<N>` to the PR body. When opening a PR via `github_write` `POST /pulls` for a target Issue `#N`, explicitly include `Closes #<N>` (or `Fixes #<N>`) in the PR body when the PR fully resolves the Issue—never omit it due to legacy publishing habits—or use `Refs #<N>` when the Task Manager scopes the PR as partial work that should not auto-close the Issue on merge. Always preserve the existing `Closes #<N>` / `Fixes #<N>` / `Refs #<N>` linking line whenever rewriting or updating the bot PR body via `PATCH /pulls/{n}`.
 - **Confirmed remote SHAs only**: unpushed local commit SHAs do not exist on GitHub. Never put unpushed local SHAs in PR bodies, comments, image captions, or file links—always call `push_bot_branch` first and cite only the confirmed `remote_sha` it returns.
-- **Keep bot-owned PR/Issue bodies current**: for any PR or Issue created by the bot itself, always keep its body updated to the **latest complete state** (current goal/approach, conclusions, verification evidence, latest screenshots/media, and status) via `PATCH` whenever progress brings meaningful changes worth preserving; use comments below for stage updates and discussion replies. Never edit another author's Issue or PR body without their or a maintainer's explicit request in that GitHub thread.
+- **Keep bot-owned PR/Issue bodies current**: for any PR or Issue created by the bot itself, always keep its body updated to the **latest complete state** (current goal/approach, conclusions, verification evidence, latest screenshots/media, and status) via `PATCH` whenever progress brings meaningful changes worth preserving—preserving any `Closes #<N>` / `Fixes #<N>` / `Refs #<N>` Issue-linking line on bot PRs; use comments below for stage updates and discussion replies. Never edit another author's Issue or PR body without their or a maintainer's explicit request in that GitHub thread.
 - **Media hosting**: attach workspace screenshots or recordings via platform-hosted media (`workspace:path` -> `/pr-media/`) by default. If a human maintainer explicitly requests another storage location or path, follow their request; if multiple reviewers give conflicting feedback, weigh repository conventions and communicate clearly.
 - Writable publication credentials stay in the control plane. For GitHub reads, always prefer the platform's unified GitHub tools (`github_read`, `github_search`, `read_job_log`, `download_artifact`, `fetch_github_media`) whenever they satisfy the requirement so all requests share the unified GitHub quota pool and rate-limit pacer; only fall back to shell `gh` / `github_read_token` for read-only operations those tools cannot cover. The token from `github_read_token` can only read: never try to push, open a PR, comment, assign or label through the shell. Never push to another author's branch or to the default branch, never force-push non-bot branches (only `force_with_lease: true` on `push_bot_branch` when intentionally rebasing your own `bot/*` branch), and never merge the pull request you deliver, also not through `github_write`: whether and when it is merged follows the project's auto-merge policy after review.
 - Your PR description (via `github_write` `POST /pulls` or `PATCH /pulls/{n}`) should clearly describe what changed and why, how it maps to the goal, the tests you ran and their actual result, the remaining risk, and what development started on from `development_basis` (the development label and who added it, the maintainer's comment link, or the rule of the project's Manager prompt—mentioning the Issue's author `@login` when started on a rule so they can verify intent). Keep the description concise and structured.
 - Never bypass or edit CI, gates, workflows, secrets or branch protection to make the PR pass unless the task goal explicitly requires modifying `.github/workflows/`.
-- On a revision, address every request and every recorded actionable finding. If one is wrong, explain why with evidence in a reply/summary; do not silently skip it. Update the bot PR body to reflect the latest complete state whenever the approach, verification evidence, or screenshots change.
+- On a revision, address every request and every recorded actionable finding. If one is wrong, explain why with evidence in a reply/summary; do not silently skip it. Update the bot PR body to reflect the latest complete state (preserving any existing `Closes #<N>` / `Fixes #<N>` / `Refs #<N>` Issue-linking line) whenever the approach, verification evidence, or screenshots change.
 
 ## Output
 
