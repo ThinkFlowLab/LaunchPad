@@ -317,6 +317,16 @@ test('assistant computers seal /run/bot-runner, forward validated SSH grants, cl
   const runnerDir = join(sockets, createHash('sha256').update(containerName).digest('hex').slice(0, 24));
   assert.equal(statSync(runnerDir).mode & 0o777, 0o750);
 
+  // A live background command returns a startup snapshot. Its success line can arrive later in the same log.
+  async function assertBackgroundCheck(result, marker) {
+    let output = result.output;
+    for (let i = 0; result.running && !marker.test(output) && i < 200; i++) {
+      await new Promise(resolve => setTimeout(resolve, 25));
+      output = readFileSync(result.log_path, 'utf8');
+    }
+    assert.match(output, marker);
+  }
+
   // Execute forwards validated SSH grant with normalized project prefix and writes ssh_config + ssh-keys/.
   const prefixedTarget = { ...target, alias: 'acme__web--build-box' };
   const grant = 'rsg_' + randomBytes(32).toString('base64url');
@@ -326,7 +336,7 @@ test('assistant computers seal /run/bot-runner, forward validated SSH grants, cl
     turn: 'turn-1', operation_id: opId(), request: { type: 'command', command: cmd, timeout_ms: 20_000, keep_background: true }, ssh,
   });
   assert.equal(ran.ok, true, JSON.stringify(ran));
-  assert.match(ran.result.output, /^allowed$/m);
+  await assertBackgroundCheck(ran.result, /^allowed$/m);
   assert.deepEqual(checks.map(row => [row.path, row.authorization, row.body.target]), [['/v1/ssh/check', 'Bearer ' + grant, prefixedTarget.id]]);
   const config = readFileSync(join(runnerDir, 'ssh_config'), 'utf8');
   assert.match(config, /^Match originalhost acme__web--build-box exec /m);
@@ -368,6 +378,7 @@ test('assistant computers seal /run/bot-runner, forward validated SSH grants, cl
     turn: 'turn-1b', operation_id: opId(), request: { type: 'command', command: cmd, timeout_ms: 20_000, keep_background: true }, ssh,
   });
   assert.equal(ran2.ok, true, JSON.stringify(ran2));
+  await assertBackgroundCheck(ran2.result, /^allowed$/m);
   assert.ok(daemon.ssh.groups.size >= 1);
   const released = await acCall('POST', `/v1/assistant-computers/${owner}/release`, { turn: 'turn-1b', remove: false });
   assert.equal(released.state, 'idle');
@@ -407,7 +418,7 @@ test('assistant computers seal /run/bot-runner, forward validated SSH grants, cl
   const runA = await acCall('POST', `/v1/assistant-computers/${owner}/execute`, {
     turn: 'turn-a', operation_id: opId(), request: { type: 'command', command: `${process.execPath} ${gate} check ${daemon.ssh.socketPath} ${prefixedTarget.id} && echo ok-a`, timeout_ms: 20_000, keep_background: true }, ssh: sshA,
   });
-  assert.match(runA.result.output, /^ok-a$/m);
+  await assertBackgroundCheck(runA.result, /^ok-a$/m);
   // Keep turn-b's command leader process actively running while turn-a releases so broker sweep sees a live sibling group.
   const bReadyFile = join(dir, 'turn-b-ready');
   const bStopFile = join(dir, 'turn-b-stop');
