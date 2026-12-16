@@ -376,6 +376,8 @@ test('graceful drain blocks new claims & failed auto-restarts, safe rebind flush
   assert.equal(rebindRes.status, 200);
   assert.equal(rebindRes.value.binding.node_id, 'node-b');
   assert.ok(rebindRes.value.binding.binding_epoch > epochBefore);
+  // Join the background reconcile started by the rebind before testing volume reclamation and deletion.
+  await h.projects.reconcile();
 
   // Verify SyncClient flushed & merged node-a's notes into authoritative center before stopping node-a!
   const merged = await h.local.client.call('GET', '/v1/projects/101/notes/runbook.md');
@@ -403,7 +405,9 @@ test('graceful drain blocks new claims & failed auto-restarts, safe rebind flush
   const nodeBDeleteCalls = nodeB.docker.calls.slice(nodeBCallsBefore).filter(c => c.startsWith('DELETE /volumes/'));
   assert.equal(nodeBDeleteCalls.length, 0, 'reclaimNotes must NEVER blindly hit node-b for a volume residing on node-a');
 
-  // Verify deleteProjectRecords removes cluster bindings & volume rows cleanly
+  // Confirm there is a workspace record on the new node for removal to clear.
+  const volumes = await h.cluster.clusterStore.listNodeVolumes({ repositoryId: '101', nodeId: 'node-b', volumeKind: 'workspace' });
+  assert.equal(volumes.length, 1);
   await removeProjectRecords(h.store, '101');
   assert.equal(copyGet(h.store, 'SELECT 1 FROM repository_node_bindings WHERE repository_id=?', '101'), undefined);
   assert.equal((await h.store.pg.sql`SELECT 1 FROM repository_node_volumes WHERE repository_id='101'`).length, 0);
