@@ -16,13 +16,26 @@ export function testEvidence(candidate: any) {
 }
 // Presentation-only routing reasons are retained in task results, never published as findings.
 const normalize = (text: string) => text.replace(/[`*_#]/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
+const humanMarkPrefix = /^\*\*\[[^\]\n]+\]\*\*\s*/;
+const findingText = (body: unknown) => String(body ?? '').replace(humanMarkPrefix, '');
 export function reviewText(summary: string, findings: any[], inline: Set<string>) {
-  const unique = findings.filter((finding, index) => findings.findIndex(f => (finding.id !== undefined && f.id === finding.id) || normalize(f.body) === normalize(finding.body)) === index);
+  const unique = findings.filter((finding, index) => findings.findIndex(f => (finding.id !== undefined && f.id === finding.id) || normalize(findingText(f.body)) === normalize(findingText(finding.body))) === index);
   // A verbatim finding embedded in a summary belongs at its selected location, once.
   let overview = summary;
-  for (const finding of unique) if (inline.has(finding.id)) overview = overview.replaceAll(finding.body, '').trim();
-  const discussion = unique.filter(f => !inline.has(f.id) && !normalize(overview).includes(normalize(f.body))).map(f => f.body);
-  return { overview, findings: unique, discussion };
+  for (const finding of unique) if (inline.has(finding.id)) {
+    overview = overview.replaceAll(finding.body, '');
+    const plain = findingText(finding.body);
+    if (plain !== finding.body) overview = overview.replaceAll(plain, '');
+    overview = overview.trim();
+  }
+  const overviewKey = normalize(overview);
+  const embedded = new Set<string>(), discussion: string[] = [];
+  for (const finding of unique) {
+    if (inline.has(finding.id)) continue;
+    if (overviewKey.includes(normalize(findingText(finding.body)))) { if (finding.id !== undefined) embedded.add(String(finding.id)); }
+    else discussion.push(finding.body);
+  }
+  return { overview, findings: unique, discussion, embedded };
 }
 
 // The summary comment's own words follow the repository's review language; for auto, the language the summary is in.
@@ -149,6 +162,9 @@ const sortPending = (items: PendingItem[]) => {
 const groupDetails = (label: string, body: string, open = false) =>
   `<details${open ? ' open' : ''}>\n<summary><strong>${label}</strong></summary>\n\n${body}\n\n</details>`;
 const dedupeKey = (value: string) => value.replace(/[`*_#]/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
+const compactKey = (value: unknown) => String(value ?? '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+const contentKeys = (...values: unknown[]) => [...new Set(values.flatMap(value => [dedupeKey(String(value ?? '')), compactKey(value)]).filter(key => key.length >= 2))];
+const contentMatches = (left: string, right: string) => left === right || (left.length >= 2 && right.length >= 2 && (left.includes(right) || right.includes(left)));
 
 // The summary comment (#7, #81): a readable conclusion first, then findings grouped by state in native GitHub <details>
 // sections whose summaries keep their counts. The old single-argument fields still render readably when structured data is
@@ -227,22 +243,27 @@ export function summaryComment(o: {
       parts.push(groupDetails(w.skipped(skipped.length), skipped.map(item => `- \`${item.path}\`${w.sep}${item.reason}`).join('\n')));
     }
   } else {
-    const missingItems: Array<{ text?: string; item?: PendingItem }> = [];
-    const missingKeys = new Set<string>();
-    const pushMissingText = (text: string) => { const key = dedupeKey(text); if (!key || missingKeys.has(key)) return; missingKeys.add(key); missingItems.push({ text }); };
+    const missingItems: Array<{ text?: string; item?: PendingItem; keys: string[] }> = [];
+    const missingFindingRefs = new Set<PendingItem>();
+    const matchingMissing = (keys: string[]) => missingItems.find(entry => entry.keys.some(existing => keys.some(key => contentMatches(existing, key))));
+    const pushMissingText = (text: string) => {
+      const keys = contentKeys(text); if (!keys.length) return;
+      const match = matchingMissing(keys);
+      if (match) { if (!match.text) match.text = text; match.keys.push(...keys); return; }
+      missingItems.push({ text, keys });
+    };
     const pushMissingItem = (item: PendingItem) => {
-      const key = dedupeKey(String(item.human_action || item.title || item.body || ''));
-      if (key && missingKeys.has(key)) return;
-      if (key) missingKeys.add(key);
-      missingItems.push({ item });
+      const keys = contentKeys(item.human_action, item.title, item.body);
+      const match = keys.length ? matchingMissing(keys) : undefined;
+      if (match) {
+        if (!match.item) match.item = item;
+        match.keys.push(...keys);
+      } else missingItems.push({ item, keys });
+      missingFindingRefs.add(item);
     };
     for (const text of decision?.missing_items || []) if (String(text).trim()) pushMissingText(String(text).trim());
-    const missingFindingRefs = new Set<PendingItem>();
     for (const item of uniquePending) {
-      if (item.requires_human_decision === true && (needsInfo || (decision?.missing_items?.length ?? 0) > 0)) {
-        pushMissingItem(item);
-        missingFindingRefs.add(item);
-      }
+      if (item.requires_human_decision === true && (needsInfo || (decision?.missing_items?.length ?? 0) > 0)) pushMissingItem(item);
     }
     const confirmed: Array<{ title?: string; body?: string; url?: string; severity?: string }> = [];
     const confirmedKeys = new Set<string>();
@@ -254,8 +275,6 @@ export function summaryComment(o: {
     };
     for (const item of uniquePending) {
       if (missingFindingRefs.has(item)) continue;
-      const key = dedupeKey(String(item.body || item.title || item.human_action || ''));
-      if (missingKeys.has(key) && item.requires_human_decision === true && needsInfo) continue;
       pushConfirmed({ title: issueTitle(item, w), body: String(item.body || '').trim() === issueTitle(item, w) ? '' : String(item.body || '').trim(), url: item.url || undefined, severity: item.severity || undefined });
     }
     if (decision?.context) pushConfirmed({ title: w.background, body: decision.context });
@@ -269,9 +288,17 @@ export function summaryComment(o: {
       if (label) pushConfirmed({ title: label, body });
     }
     if (missingItems.length) {
-      const rows = missingItems.flatMap(entry => entry.text
-        ? [`- ${entry.text}`]
-        : bullet(w, { ...entry.item!, title: entry.item!.human_action || entry.item!.title }, { forceDetail: true }));
+      const rows = missingItems.flatMap(entry => {
+        if (!entry.item) return entry.text ? [`- ${entry.text}`] : [];
+        const title = plainTitle(entry.item.title) || plainTitle(entry.item.human_action) || entry.text || issueTitle(entry.item, w);
+        const seen = new Set([dedupeKey(String(title))]);
+        const extra = [entry.text, entry.item.human_action, entry.item.body].filter(value => {
+          const text = String(value ?? '').trim(), key = dedupeKey(text);
+          if (!text || !key || seen.has(key)) return false;
+          seen.add(key); return true;
+        });
+        return bullet(w, { ...entry.item, title, body: extra.join('\n\n') || entry.item.body }, { forceDetail: true });
+      });
       parts.push(groupDetails(w.missing(missingItems.length), rows.join('\n'), true));
     }
     if (confirmed.length) {

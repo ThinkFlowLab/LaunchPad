@@ -165,4 +165,4 @@ populate `human_decision` (`kind: "missing_info"`, concise `question`, `missing_
 and a `requires_human_decision` finding with `human_action`. Keep `recommendation` actionable and
 visible as the next step. A direct answer needs no missing-information group and no invented
 severity; empty categories are omitted. Keep it short enough to read: evidence and the next action,
-not a rewrite of the Issue. The `Labels:` line is returned in `labels`, not in `summary`.
+not a rewrite of the Issue. Return the chosen classification labels in `labels`; the summary's `Labels:` line follows the labeling rules.

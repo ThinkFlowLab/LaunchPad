@@ -9,7 +9,7 @@ test('titles truncate at word boundaries; findings are routed once without selec
  assert.equal(shortTitle('Short title'),'Short title');assert.ok(shortTitle('x'.repeat(300)).length<=160);
  const findings=[{id:'a',body:'An exact inline finding.'},{id:'b',body:'A discussion finding.'},{id:'c',body:'A discussion finding.'}];
  const text=reviewText('Scope.\n\nAn exact inline finding.\n\nA discussion finding.',findings,new Set(['a']));
- assert.doesNotMatch(text.overview,/exact inline/);assert.deepEqual(text.discussion,[]);assert.equal(text.findings.length,2);
+ assert.doesNotMatch(text.overview,/exact inline/);assert.deepEqual(text.discussion,[]);assert.equal(text.findings.length,2);assert.ok(text.embedded.has('b'));
 });
 
 test('ownership changes explain the field',async t=>{

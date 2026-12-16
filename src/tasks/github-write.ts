@@ -340,8 +340,6 @@ export function validateReviewDelivery(
       format: f.format,
       ...(typeof f.title === 'string' && f.title.trim() ? { title: f.title.trim() } : {}),
       ...(typeof f.severity === 'string' ? { severity: f.severity } : {}),
-      ...(typeof f.selection_reason === 'string' ? { selection_reason: f.selection_reason } : {}),
-      ...(f.within_goal !== undefined ? { within_goal: Boolean(f.within_goal) } : {}),
       ...(f.path !== undefined ? { path: String(f.path) } : {}),
       ...(f.line !== undefined ? { line: Number(f.line) } : {}),
       ...(f.side !== undefined ? { side: f.side } : f.format === 'inline' ? { side: 'RIGHT' } : {}),

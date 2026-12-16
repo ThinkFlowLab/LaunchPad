@@ -374,7 +374,7 @@ test('Issue review replies lead with conclusion, brief and human guidance, with 
   assert.ok(body.includes('出现遮挡时窗口宽度是多少像素？'));
   assert.ok(body.indexOf('出现遮挡时窗口宽度是多少像素？') < body.indexOf('<details open>'), 'key question is visible without expanding');
   assert.ok(body.indexOf('请补充窗口宽度后重新检视。') < body.indexOf('<details open>'), 'next step is visible without expanding');
-  assert.match(body, /<details open>\n<summary><strong>待补充（2）<\/strong><\/summary>[\s\S]*窗口宽度[\s\S]*补充复现输入/);
+  assert.match(body, /<details open>\n<summary><strong>待补充（1）<\/strong><\/summary>[\s\S]*窗口宽度[\s\S]*补充复现输入[\s\S]*请补充出现遮挡时的窗口宽度/);
   assert.match(body, /<details>\n<summary><strong>已确认依据（2）<\/strong><\/summary>[\s\S]*两列内容相互挤压[\s\S]*已确认窄屏下两列内容会相互挤压/);
   assert.equal(f.state.comments.length, 1, 'still edits the same summary comment');
   const patchesBefore = patches(f.state);

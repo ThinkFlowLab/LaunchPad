@@ -40,6 +40,11 @@ const readCommentMeta = (body:unknown):any => {
 };
 const cleanCommentBody = (body:unknown) => String(body||'')
   .replace(/\n*<!--\s*dept-bot-finding:[^>]*-->/g,'').replace(/\n*<!--\s*dept-bot-meta:[^>]*-->/g,'').trim();
+const findingMarkerId = (body:unknown) => {
+  let id:string|null=null;
+  for(const match of String(body||'').matchAll(/<!--\s*dept-bot-finding:(.*?)\s*-->/g)) id=match[1]?.trim()||id;
+  return id;
+};
 const firstLineTitle = (body:unknown) => {
   const first=String(body||'').split('\n').map(row=>row.replace(/^\s*(?:#{1,6}\s+|>\s?)+/,'').replace(/\*+/g,'').trim()).find(Boolean)||'';
   return first.length>160?first.slice(0,159)+'…':first;
@@ -173,8 +178,11 @@ export class Publisher {
       const review=await this.effect('inline','review',payload,()=>this.github.request('POST',path,payload),async()=>
         (await this.github.pages(path)).find(r=>String(r.user?.id)===this.github.actorId&&r.commit_id===result.reviewed_sha&&String(r.body).includes(marker)));
       const comments=await this.github.pages(path+'/'+review.id+'/comments');
-      const output={...review,inline_comments:comments.map(c=>({id:c.id,html_url:c.html_url,path:c.path,line:c.line,commit_id:c.commit_id,
-        finding_id:result.findings.find((f:any)=>String(c.body).includes('dept-bot-finding:'+f.id))?.id||null}))};
+      const output={...review,inline_comments:comments.map(c=>{
+        const markerId=findingMarkerId(c.body);
+        return {id:c.id,html_url:c.html_url,path:c.path,line:c.line,commit_id:c.commit_id,
+          finding_id:markerId&&result.findings.some((f:any)=>String(f.id)===markerId)?markerId:null};
+      })};
       await changeEffect(this.store,operationId(this.scope+':inline'),null,JSON.stringify(output));outputs.push(output);
     }
     const inlineOutput:any=inline.length?outputs[0]:undefined;
@@ -194,18 +202,22 @@ export class Publisher {
     });
     // Pending issues are assembled only from reliable sources (#81): carried inline comments named by comment_id, inline
     // comments created in this round, and non-inline findings. Missing comparison evidence never guesses new or resolved.
-    const pending:any[]=[],seenPendingIds=new Set<string>(),seenPendingBodies=new Set<string>();
+    const pending:any[]=[],seenPendingIds=new Set<string>(),seenPendingBodies=new Set<string>(),seenPendingComments=new Set<string>();
     for(const finding of text.findings){
       const keptComment=kept.get(finding.id),newComment=newInline.get(finding.id);
+      if(finding.format!=='inline'&&!keptComment&&!newComment&&text.embedded?.has(String(finding.id??'')))continue;
       let status:string|undefined,url:string|null=null,path:string|null=finding.path??null,line:number|null=finding.line??null;
       if(keptComment){status='carried';url=keptComment.html_url||null;path=keptComment.path||path;line=keptComment.line??keptComment.original_line??line;}
       else if(newComment){status='new';url=newComment.html_url||null;path=newComment.path||path;line=newComment.line??newComment.original_line??line;}
+      const commentId=keptComment?String(keptComment.id??''):newComment?String(newComment.id??''):'';
       const priorMeta=keptComment?readCommentMeta(keptComment.body):{};
       const title=typeof finding.title==='string'&&finding.title.trim()?finding.title.trim():typeof priorMeta.title==='string'&&priorMeta.title.trim()?priorMeta.title.trim():undefined;
       const severity=reliableSeverity(finding.severity)||reliableSeverity(priorMeta.severity);
       const id=String(finding.id??''),bodyKey=normalizeIssueText(finding.body||title||'');
+      if(commentId&&seenPendingComments.has(commentId))continue;
       if(id&&seenPendingIds.has(id))continue;
       if(bodyKey&&seenPendingBodies.has(bodyKey))continue;
+      if(commentId)seenPendingComments.add(commentId);
       if(id)seenPendingIds.add(id);
       if(bodyKey)seenPendingBodies.add(bodyKey);
       pending.push({id:finding.id,title,severity:severity||undefined,body:finding.body,actionable:finding.actionable===true,
