@@ -113,6 +113,16 @@ test('角色按能力选择 Agent 后端，展示外部后端的就绪状态与�
       await swarmStatus.scrollIntoViewIfNeeded();
     }
     await page.setViewportSize({ width: 1440, height: 900 });
+    // Save both edits from the reviewer page so each reload goes straight to the model source.
+    await page.getByRole('combobox', { name: 'dev Agent 后端', exact: true }).selectOption('claude_code');
+    await page.getByRole('combobox', { name: 'dev 模型', exact: true }).selectOption(anthropicModel.value.model.id);
+    await expect(page.getByTestId('backend-runtime-status')).toBeVisible();
+    // #740 / #1260: a role page whose tool is unavailable is where a super administrator gets the way into the tool volume.
+    await expect(page.getByTestId('backend-runtime-status')).toContainText('未就绪');
+    const roleToolsLink = page.getByTestId('backend-runtime-status').getByRole('link', { name: '打开工具卷设置' });
+    await expect(roleToolsLink).toBeVisible();
+    await expect(roleToolsLink).toHaveAttribute('href', '#/settings/computers?tab=tools');
+    await expect(page.getByTestId('backend-runtime-status')).toContainText('安装、升级或删除第三方 Agent 工具');
     await goRolePage(page, { role: 'reviewer' });
     await page.getByRole('combobox', { name: 'reviewer Agent 后端', exact: true }).selectOption('codex');
     await expect(page.getByTestId('backend-runtime-status')).toBeVisible();
@@ -128,22 +138,11 @@ test('角色按能力选择 Agent 后端，展示外部后端的就绪状态与�
       await expect(page.getByTestId('local-config-notice')).toBeVisible();
     }
     await page.setViewportSize({ width: 1440, height: 900 });
-    await goRolePage(page, { role: 'dev' });
-    await page.getByRole('combobox', { name: 'dev Agent 后端', exact: true }).selectOption('claude_code');
-    await page.getByRole('combobox', { name: 'dev 模型', exact: true }).selectOption(anthropicModel.value.model.id);
-    await expect(page.getByTestId('backend-runtime-status')).toBeVisible();
-    // #740 / #1260: a role page whose tool is unavailable is where a super administrator gets the way into the tool volume.
-    await expect(page.getByTestId('backend-runtime-status')).toContainText('未就绪');
-    const roleToolsLink = page.getByTestId('backend-runtime-status').getByRole('link', { name: '打开工具卷设置' });
-    await expect(roleToolsLink).toBeVisible();
-    await expect(roleToolsLink).toHaveAttribute('href', '#/settings/computers?tab=tools');
-    await expect(page.getByTestId('backend-runtime-status')).toContainText('安装、升级或删除第三方 Agent 工具');
     await consoleSave(page).click();
     await expect(page.locator('#project-page .flash')).toContainText('角色配置已保存');
     const savedSub = (await admin('/api/repositories/101/roles')).value;
     expect(savedSub.configuration.roles.find(r => r.role_id === 'reviewer').harness_ref).toMatchObject({ id: 'codex', model_source: 'local_config' });
     await page.reload();
-    await goRolePage(page, { role: 'reviewer' });
     await expect(page.getByRole('combobox', { name: 'reviewer 模型来源', exact: true })).toHaveValue('local_config');
     await expect(page.getByTestId('local-config-notice')).toBeVisible();
     // Switch model_source from local_config back to gateway and verify explicit persistence (#705 M6 / #1260).
@@ -159,9 +158,6 @@ test('角色按能力选择 Agent 后端，展示外部后端的就绪状态与�
     expect(saved.configuration.roles.find(r => r.role_id === 'dev').harness_ref.id).toBe('claude_code');
     expect(saved.configuration.roles.find(r => r.role_id === 'qa').harness_ref.id).toBe('pi');
     await page.reload();
-    await goRolePage(page, { role: 'manager' });
-    await expect(fixedPi()).toBeVisible();
-    await goRolePage(page, { role: 'reviewer' });
     await expect(page.getByRole('combobox', { name: 'reviewer Agent 后端', exact: true })).toHaveValue('codex');
     await expect(page.getByRole('combobox', { name: 'reviewer 模型来源', exact: true })).toHaveValue('gateway');
     await expect(page.getByTestId('local-config-notice')).toHaveCount(0);
@@ -179,60 +175,72 @@ test('角色按能力选择 Agent 后端，展示外部后端的就绪状态与�
     expect((await probeResp).status()).toBe(201);
     await expect(page.getByTestId('backend-runtime-status')).toContainText('连通正常（HTTP 200）');
 
-    await page.setViewportSize({ width: 1440, height: 1000 });
-    await scrollUnderSticky(page, page.getByTestId('backend-runtime-status'));
-    await page.setViewportSize({ width: 390, height: 844 });
-    await scrollUnderSticky(page, page.getByTestId('backend-runtime-status'));
-    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    // Both sessions can read the same completed probe. Finish both before replacing the role head.
+    const checkAdmin = async () => {
+      await scrollUnderSticky(page, page.getByTestId('backend-runtime-status'));
+      await page.setViewportSize({ width: 390, height: 844 });
+      await scrollUnderSticky(page, page.getByTestId('backend-runtime-status'));
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 
-    await goRolePage(page, { role: 'dev' });
-    await expect(page.getByRole('combobox', { name: 'dev Agent 后端', exact: true })).toHaveValue('claude_code');
-    await page.setViewportSize({ width: 1440, height: 1000 });
-    await page.setViewportSize({ width: 390, height: 844 });
-    await expect(page.getByTestId('backend-runtime-status')).toBeVisible();
-    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-    // #740 review: that entry actually opens the tool volume category, and coming back lands on the same role page.
-    await page.getByTestId('backend-runtime-status').getByRole('link', { name: '打开工具卷设置' }).click();
-    await expect(page).toHaveURL(/#\/settings\/computers\?tab=tools$/);
-    await expect(page.getByRole('heading', { name: '工具卷', exact: true })).toBeVisible();
-    await page.goBack();
-    await expect(page.getByTestId('backend-runtime-status')).toBeVisible();
-    await goRolePage(page, { role: 'qa' });
-    await expect(fixedPi()).toBeVisible();
-    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-    await goRolePage(page);
-    await expect(page.getByTestId('backend-availability-card')).toBeVisible();
-    await expect(page.getByTestId('backend-availability-card')).toContainText('连通正常（HTTP 200）');
-    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-    await scrollUnderSticky(page, page.getByTestId('backend-availability-card'));
-    await page.setViewportSize({ width: 1440, height: 1000 });
-    await scrollUnderSticky(page, page.getByTestId('backend-availability-card'));
-
-    // Read-only viewer (tasks.read without roles.edit) sees connectivity status without the probe mutation button.
-    const readerPassword = testPassword();
-    const createdReader = await admin('/api/users', 'POST', { username: 'role-reader', password: readerPassword, role: 'project_admin', repository_ids: ['101'] });
-    expect(createdReader.status).toBe(201);
-    await seed(h.store, "UPDATE scoped_grants SET capabilities='[\"tasks.read\"]' WHERE principal_id=(SELECT id FROM principals WHERE user_id=?)", createdReader.value.user.id);
-    const readerContext = await page.context().browser().newContext({ viewport: { width: 1440, height: 1000 } });
-    const readerPage = await readerContext.newPage();
-    try {
-      await readerPage.goto(h.admin + '/#/projects/101/roles/reviewer');
-      await readerPage.getByLabel('用户名', { exact: true }).fill('role-reader');
-      await readerPage.getByLabel('密码', { exact: true }).fill(readerPassword);
-      await readerPage.getByRole('button', { name: '登录', exact: true }).click();
-      await expect(readerPage.getByTestId('backend-runtime-status')).toContainText('连通正常（HTTP 200）');
-      await expect(readerPage.getByTestId('probe-role-model')).toHaveCount(0);
-      await scrollUnderSticky(readerPage, readerPage.getByTestId('backend-runtime-status'));
-      await readerPage.setViewportSize({ width: 390, height: 844 });
-      await scrollUnderSticky(readerPage, readerPage.getByTestId('backend-runtime-status'));
-      expect(await readerPage.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-      // #740: a project administrator cannot open the tool volume category, so the same role page names who can install.
-      await readerPage.goto(h.admin + '/#/projects/101/roles/dev');
-      await expect(readerPage.getByTestId('backend-runtime-status')).toContainText('请平台管理员在「系统设置 → 工作电脑与工具」中安装兼容版本。');
-      await expect(readerPage.getByTestId('backend-runtime-status').getByRole('link', { name: '打开工具卷设置' })).toHaveCount(0);
-    } finally {
-      await readerContext.close();
+      await page.setViewportSize({ width: 1440, height: 1000 });
+      await goRolePage(page, { role: 'manager' });
+      await expect(fixedPi()).toBeVisible();
+      await goRolePage(page, { role: 'dev' });
+      await expect(page.getByRole('combobox', { name: 'dev Agent 后端', exact: true })).toHaveValue('claude_code');
+      await expect(page.getByTestId('backend-runtime-status')).toBeVisible();
+      await page.setViewportSize({ width: 390, height: 844 });
+      await expect(page.getByTestId('backend-runtime-status')).toBeVisible();
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+      // #740 review: that entry actually opens the tool volume category, and coming back lands on the same role page.
+      await page.getByTestId('backend-runtime-status').getByRole('link', { name: '打开工具卷设置' }).click();
+      await expect(page).toHaveURL(/#\/settings\/computers\?tab=tools$/);
+      await expect(page.getByRole('heading', { name: '工具卷', exact: true })).toBeVisible();
+      await page.goBack();
+      await expect(page.getByTestId('backend-runtime-status')).toBeVisible();
+      await goRolePage(page, { role: 'qa' });
+      await expect(fixedPi()).toBeVisible();
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+      await goRolePage(page);
+      await expect(page.getByTestId('backend-availability-card')).toBeVisible();
+      await expect(page.getByTestId('backend-availability-card')).toContainText('连通正常（HTTP 200）');
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+      await scrollUnderSticky(page, page.getByTestId('backend-availability-card'));
+      await page.setViewportSize({ width: 1440, height: 1000 });
+      await scrollUnderSticky(page, page.getByTestId('backend-availability-card'));
+    };
+    const checkReader = async () => {
+      // Read-only viewer (tasks.read without roles.edit) sees connectivity status without the probe mutation button.
+      const readerPassword = testPassword();
+      const createdReader = await admin('/api/users', 'POST', { username: 'role-reader', password: readerPassword, role: 'project_admin', repository_ids: ['101'] });
+      expect(createdReader.status).toBe(201);
+      await seed(h.store, "UPDATE scoped_grants SET capabilities='[\"tasks.read\"]' WHERE principal_id=(SELECT id FROM principals WHERE user_id=?)", createdReader.value.user.id);
+      const readerContext = await page.context().browser().newContext({ viewport: { width: 1440, height: 1000 } });
+      try {
+        const readerPage = await readerContext.newPage();
+        readerPage.on('pageerror', error => errors.push(error.message));
+        await readerPage.goto(h.admin + '/#/projects/101/roles/reviewer');
+        await readerPage.getByLabel('用户名', { exact: true }).fill('role-reader');
+        await readerPage.getByLabel('密码', { exact: true }).fill(readerPassword);
+        await readerPage.getByRole('button', { name: '登录', exact: true }).click();
+        await expect(readerPage.getByTestId('backend-runtime-status')).toContainText('连通正常（HTTP 200）');
+        await expect(readerPage.getByTestId('probe-role-model')).toHaveCount(0);
+        await scrollUnderSticky(readerPage, readerPage.getByTestId('backend-runtime-status'));
+        await readerPage.setViewportSize({ width: 390, height: 844 });
+        await scrollUnderSticky(readerPage, readerPage.getByTestId('backend-runtime-status'));
+        expect(await readerPage.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+        // #740: a project administrator cannot open the tool volume category, so the same role page names who can install.
+        await readerPage.goto(h.admin + '/#/projects/101/roles/dev');
+        await expect(readerPage.getByTestId('backend-runtime-status')).toContainText('请平台管理员在「系统设置 → 工作电脑与工具」中安装兼容版本。');
+        await expect(readerPage.getByTestId('backend-runtime-status').getByRole('link', { name: '打开工具卷设置' })).toHaveCount(0);
+      } finally {
+        await readerContext.close();
+      }
+    };
+    const checks = await Promise.allSettled([checkAdmin(), checkReader()]);
+    for (const result of checks) {
+      if (result.status === 'rejected') throw result.reason;
     }
+
     // Load an unmarked old V2 definition: the UI always resubmits its saved harness id.
     const [head] = await h.store.pg.sql`SELECT config FROM role_config_heads WHERE repository_id='101'`;
     const old = JSON.parse(head.config);
