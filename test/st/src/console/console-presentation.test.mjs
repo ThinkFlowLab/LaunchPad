@@ -227,7 +227,7 @@ test('a role\'s permissions show what differs from its defaults and fold the res
   data.permission_defaults={dev:{computer:'allow',delegation:'deny',github_issues:'read'}};
   data.configuration.roles.find(r=>r.role_id==='dev').permissions={computer:'deny',delegation:'deny',github_issues:'read'};
   const {form}=await roleForm(data,'dev'),box=form.querySelector('.role-permissions'),fold=box.querySelector('[data-testid=role-permission-defaults]');
-  const labels=root=>root.querySelectorAll('select').map(select=>select.getAttribute('aria-label'));
+  const labels=root=>root.querySelectorAll('select, .automation-ladder').map(node=>node.getAttribute('aria-label'));
   // The GitHub write tier (#1540) is one more item: equal to the default tier (read here), it is folded with the rest.
   assert.ok(fold);assert.equal(fold.querySelector('summary').textContent,'与默认相同的 3 项');
   assert.deepEqual(labels(fold),['dev 指派其他角色权限','dev GitHub 写入','dev Issue权限']);
