@@ -2,7 +2,7 @@ name: Images
 
 # Builds the deployment images that docker/compose.yaml runs. Only nightly.yml calls this workflow: pull requests, the
 # merge queue and pushes to main build no images. A call with publish on a run of main pushes each image to
-# ghcr.io/digmate-org/<name> as sha-<12-character commit>; once all four are there, the latest job moves latest to
+# ghcr.io/thinkflowlab/<name> as sha-<12-character commit>; once all four are there, the latest job moves latest to
 # them, so latest is the main commit of the most recent Nightly that published. release.yml later adds a version tag to
 # the sha- images of the tagged commit.
 on:
@@ -46,12 +46,12 @@ jobs:
             dockerfile: docker/tunnel.Dockerfile
             description: Optional Cloudflare Tunnel connector for the webhook listener.
     env:
-      IMAGE: ghcr.io/digmate-org/${{ matrix.name }}
+      IMAGE: ghcr.io/thinkflowlab/${{ matrix.name }}
       # latest names a commit of main, so a call from any other ref only builds, even when asked to publish.
       PUBLISH: ${{ inputs.publish && github.ref == 'refs/heads/main' }}
       # The source label links the package to this repository. Both builds of an image use the same labels.
       LABELS: |
-        org.opencontainers.image.source=https://github.com/DigMate-org/LaunchPad
+        org.opencontainers.image.source=https://github.com/ThinkFlowLab/LaunchPad
         org.opencontainers.image.revision=${{ github.sha }}
         org.opencontainers.image.licenses=Apache-2.0
         org.opencontainers.image.description=${{ matrix.description }}
@@ -171,5 +171,5 @@ jobs:
       - name: Move latest to this commit
         run: |
           for name in $IMAGES; do
-            docker buildx imagetools create --tag "ghcr.io/digmate-org/$name:latest" "ghcr.io/digmate-org/$name:sha-${GITHUB_SHA::12}"
+            docker buildx imagetools create --tag "ghcr.io/thinkflowlab/$name:latest" "ghcr.io/thinkflowlab/$name:sha-${GITHUB_SHA::12}"
           done

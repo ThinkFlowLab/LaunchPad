@@ -69,7 +69,7 @@ jobs:
           for attempt in $(seq 1 60); do
             missing=
             for name in $IMAGES; do
-              docker buildx imagetools inspect "ghcr.io/digmate-org/$name:sha-$short" > /dev/null 2>&1 || missing+=" $name"
+              docker buildx imagetools inspect "ghcr.io/thinkflowlab/$name:sha-$short" > /dev/null 2>&1 || missing+=" $name"
             done
             if [ -z "$missing" ]; then echo "short=$short" >> "$GITHUB_OUTPUT"; exit 0; fi
             running=$(gh run list --workflow nightly.yml --branch main --commit "$sha" --json status --jq 'map(select(.status != "completed")) | length')
@@ -88,7 +88,7 @@ jobs:
           SHORT: ${{ steps.commit.outputs.short }}
         run: |
           for name in $IMAGES; do
-            docker buildx imagetools create --tag "ghcr.io/digmate-org/$name:$TAG" "ghcr.io/digmate-org/$name:sha-$SHORT"
+            docker buildx imagetools create --tag "ghcr.io/thinkflowlab/$name:$TAG" "ghcr.io/thinkflowlab/$name:sha-$SHORT"
           done
 
       - name: Create the GitHub release
@@ -100,7 +100,7 @@ jobs:
             exit 0
           fi
           notes="Images (\`linux/amd64\`, the same as \`sha-$SHORT\`). Deploy with \`BOT_IMAGE_TAG=$TAG\` in the \`.env\` next to \`compose.yaml\`."
-          for name in $IMAGES; do notes+=$'\n'"- \`ghcr.io/digmate-org/$name:$TAG\`"; done
+          for name in $IMAGES; do notes+=$'\n'"- \`ghcr.io/thinkflowlab/$name:$TAG\`"; done
           # A tag with a suffix such as v1.2.0-rc.1 is a prerelease.
           prerelease=; case "$TAG" in *-*) prerelease=--prerelease ;; esac
           gh release create "$TAG" --verify-tag --title "$TAG" --notes "$notes" --generate-notes $prerelease
