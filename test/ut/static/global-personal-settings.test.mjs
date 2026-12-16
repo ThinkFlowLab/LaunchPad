@@ -55,6 +55,34 @@ test('System Settings exposes 10 pages across 3 groups for super_admin and filte
   );
 });
 
+test('a pending GitHub check adds the active settings category only after the current organization read grants access', async () => {
+  for (const outcome of ['granted', 'denied', 'stale']) {
+    const reply = Promise.withResolvers();
+    const page = loadConsole(scripts, () => reply.promise);
+    page.run(`me = { id: 'u2', role: 'project_admin', github_verification: { checked: 0, total: 1 },
+      can_manage_org_github_apps: false, can_manage_feishu_apps: false };
+      location.hash = '#/settings/github';`);
+    const rendering = page.run('renderSettings(renderVersion)');
+    const panel = page.$('settings-panel');
+    const category = () => panel.querySelector('[data-testid=settings-nav-github]');
+    assert.equal(category(), null);
+    if (outcome === 'stale') page.run('renderVersion++');
+    const allowed = outcome !== 'denied';
+    reply.resolve([200, { can_manage: allowed, organizations: allowed
+      ? [{ owner_id: '10', owner_login: 'fixture', app_count: 0, app_limit: 2 }] : [] }]);
+    await rendering;
+    assert.deepEqual(page.requests, ['GET /api/org-github-apps']);
+    if (outcome === 'granted') {
+      assert.ok(panel.querySelector('[data-testid=org-github-apps-console]'));
+      assert.equal(category()?.getAttribute('aria-current'), 'page');
+      assert.equal(category().href, '#/settings/github');
+    } else {
+      assert.equal(category(), null, outcome);
+      assert.equal(page.run('canManageOrgGithubApps()'), false, outcome);
+    }
+  }
+});
+
 test('renderSettings renders forbidden state with zero restricted API reads when project_admin opens super-admin section', async () => {
   const page = loadConsole(scripts, (method, path) => {
     throw new Error(`Unexpected restricted read: ${method} ${path}`);
