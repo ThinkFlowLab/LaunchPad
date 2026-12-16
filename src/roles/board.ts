@@ -103,15 +103,23 @@ export async function roleBoard(store: Store, repositoryId: string, url?: URL): 
   const recent = new Map<string, { id: string; summary: string; status: string }[]>();
   if (pool) {
     const sql = store.pg.sql;
-    // Restrict the result per role in PostgreSQL. Repeated runs cannot duplicate a task.
-    const rows = await sql`SELECT r.role, h.id, h.summary, h.status
-      FROM unnest(${config.roles.map(r => r.role_id)}::text[]) AS r(role)
-      CROSS JOIN LATERAL (
-        SELECT t.id, t.summary, t.status, t.created_at FROM tasks t
-        WHERE t.repository_id=${repositoryId} AND ${statusIn(sql, 't.status', historyStatuses)}
-          AND EXISTS (SELECT 1 FROM task_runs run WHERE run.task_id=t.id AND run.role=r.role)
-        ORDER BY t.created_at DESC, t.id DESC LIMIT 2
-      ) h ORDER BY r.role, h.created_at DESC, h.id DESC`;
+    // Rank distinct tasks across the project once, even for roles with no runs. Fetch summaries only for the winners.
+    const rows = await sql`WITH ranked AS (
+      SELECT r.role, t.id, t.created_at,
+        row_number() OVER (PARTITION BY r.role ORDER BY t.created_at DESC, t.id DESC) AS position
+      FROM tasks t JOIN task_runs r ON r.task_id=t.id
+      WHERE t.repository_id=${repositoryId} AND ${statusIn(sql, 't.status', historyStatuses)}
+        AND r.role=ANY(${config.roles.map(r => r.role_id)}::text[])
+      GROUP BY r.role, t.created_at, t.id
+    )
+    SELECT ranked.role, ranked.id, detail.summary, detail.status
+    FROM ranked
+    -- Keep the final lookup bounded to one primary key per selected task, even with skewed role counts.
+    CROSS JOIN LATERAL (
+      SELECT summary, status FROM tasks WHERE id=ranked.id LIMIT 1
+    ) detail
+    WHERE ranked.position <= 2
+    ORDER BY ranked.role, ranked.created_at DESC, ranked.id DESC`;
     for (const row of rows) {
       const items = recent.get(row.role) ?? [];
       items.push({ id: row.id, summary: row.summary, status: row.status });

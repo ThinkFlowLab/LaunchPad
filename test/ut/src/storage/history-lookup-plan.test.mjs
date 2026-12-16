@@ -362,6 +362,24 @@ test('roleBoard and roleCapacity drive live task_runs joins from the task_runs_r
   const listPlan = await pgPlan(store, list, { bitmap: false });
   assert.match(listPlan, /Index Scan using task_runs_running on task_runs r/, listPlan);
   assert.doesNotMatch(listPlan, /Sort Key/, listPlan);
+
+  // A role with no history must not restart the project history scan. Exercise the actual
+  // recent=1 query against the same 600 runs, with all but one role unused.
+  const pool = await pgStatements(store, () => roleBoard(store, 'r1', new URL('http://local/role-board?recent=1')));
+  assert.deepEqual(pool.result.roles.find(r => r.role === 'dev').recent.map(t => t.id), ['hist-599', 'hist-598']);
+  const recent = pool.calls.filter(c => /FROM tasks t JOIN task_runs r/.test(c.statement));
+  assert.equal(recent.length, 1, pool.seen.join('\n'));
+  const [{ 'QUERY PLAN': [profile] }] = await sql.unsafe(
+    'EXPLAIN (ANALYZE, FORMAT JSON, TIMING OFF) ' + recent[0].statement, recent[0].parameters);
+  const nodes = node => [node, ...(node.Plans ?? []).flatMap(nodes)];
+  const plan = nodes(profile.Plan);
+  assert.ok(plan.some(node => node['Node Type'] === 'WindowAgg'));
+  // Per-key index lookups are fine. Large scans of either input must run only once.
+  for (const relation of ['tasks', 'task_runs']) {
+    const scans = plan.filter(node => node['Relation Name'] === relation &&
+      node['Actual Rows'] + (node['Rows Removed by Filter'] ?? 0) >= 600);
+    assert.ok(scans.reduce((total, scan) => total + scan['Actual Loops'], 0) <= 1, JSON.stringify(scans));
+  }
 });
 
 // Production: hourly pruneFiltered scanned dispatch_events (~3.7 s), and GET /api/board/prs & /api/board/issues loaded
@@ -601,6 +619,17 @@ test('collaboration workbench queries read tasks, commit_checks, and ignored dis
     await queryRepoWorkbenchStatus(store, { repoId: '101' });
     await queryGlobalWorkbench(store, { accessSql: '1=1', accessArgs: [], repoId: null, section: 'all', limit: 50, offset: 0, includeStartRequests: false, writableRepoIds: null });
   });
+  // The AI navigation total and the running-page search both need the small open-task index.
+  for (const query of ['', 'Running']) {
+    const page = await pgStatements(store, () => queryRepoWorkbench(store, {
+      repoId: '101', canWriteTasks: true, work: { group: 'all', limit: 20, offset: 0, query },
+    }));
+    assert.deepEqual(page.result.counts, { running: 1, queued: 0, blocked: 0 });
+    const counts = page.seen.filter(statement => /AS running,/.test(statement) && /AS blocked/.test(statement));
+    assert.equal(counts.length, 1, page.seen.join('\n'));
+    const plan = await pgPlan(store, counts[0]);
+    assert.match(plan, /board_tasks_open_(?:repo_status|status_updated)\b/, plan);
+  }
   const tasks = seen.filter(sql => /FROM tasks\b/.test(sql));
   const ignored = seen.filter(sql => /FROM dispatch_events\b/.test(sql) && /decision='ignore'/.test(sql));
   const checks = seen.filter(sql => /FROM commit_checks\b/.test(sql));

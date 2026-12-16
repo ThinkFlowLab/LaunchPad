@@ -1,4 +1,4 @@
-export const historyStatuses = ['succeeded', 'pr_opened', 'completed', 'failed', 'cancelled'] as const;
+export const historyStatuses = ['succeeded', 'pr_opened', 'completed', 'failed', 'cancelled', 'superseded'] as const;
 // A task state that asks a person for something: the work goes on only after someone fixes a configuration, an
 // environment or a permission, decides how to continue, or a failed run is taken care of. `cancelled` is not one of
 // them — the bot writes it when it stops because the Issue or PR it works on was closed or turned into a draft (#655),

@@ -426,14 +426,14 @@ test('project AI views scope decisions, page work across groups and filter histo
   const stamp = '2026-12-01T00:00:00.000Z';
   for (const [id, status, repo = '101'] of [
     ['mine', 'needs_help'], ['other', 'needs_replan'], ['active', 'running'], ['queue', 'queued'], ['blocked', 'waiting_permission'],
-    ['ok', 'completed'], ['bad', 'failed'], ['outside', 'completed', '202'],
+    ['ok', 'completed'], ['gone', 'superseded'], ['bad', 'failed'], ['outside', 'completed', '202'],
   ]) {
     await seed(h.store, 'INSERT INTO tasks(id,repository_id,kind,status,summary,created_at) VALUES(?,?,?,?,?,?)',
       id, repo, 'development.issue', status, id, stamp);
   }
   await seed(h.store, `INSERT INTO task_origins(task_id,source_kind,project_id,principal_id,owner_key,config_revision,created_at)
     VALUES('mine','operator','101',?,'user',0,?)`, user.id, stamp);
-  for (const [id, attempt] of [['ok', 1], ['ok', 2], ['outside', 1]]) {
+  for (const [id, attempt] of [['ok', 1], ['ok', 2], ['gone', 1], ['bad', 1], ['outside', 1]]) {
     await seed(h.store, `INSERT INTO task_runs(id,task_id,kind,role,harness,attempt,revision,started_at,status,context_snapshot,config_snapshot)
       VALUES(?,?,'role','dev','pi',?,1,?,'succeeded','{}','{}')`, id + attempt, id, attempt, stamp);
   }
@@ -455,7 +455,13 @@ test('project AI views scope decisions, page work across groups and filter histo
   assert.equal((await member(path + 'blocked')).value.queued.length, 0);
   assert.equal((await member(path + 'all&offset=-1')).status, 400);
   const history = '/api/tasks?group=history&summary=1&repository_id=101';
-  assert.equal((await member(history)).value.summary.all, 2);
+  const historyPage = (await member(history)).value;
+  assert.equal(historyPage.summary.all, 3);
+  assert.ok(historyPage.tasks.some(task => task.id === 'gone' && task.status === 'superseded'));
+  const superseded = await member(history + '&status=superseded&role=dev');
+  assert.equal(superseded.status, 200);
+  assert.equal(superseded.value.summary.all, 1);
+  assert.deepEqual(superseded.value.tasks.map(task => task.id), ['gone']);
   const filtered = (await member(history + '&role=dev&status=completed&from=' + stamp)).value;
   assert.equal(filtered.summary.all, 1);
   assert.deepEqual(filtered.tasks.map(t => [t.id, t.last_role]), [['ok', 'dev']]);
@@ -466,7 +472,10 @@ test('project AI views scope decisions, page work across groups and filter histo
   assert.equal((await member(history.replace('101', '202'))).status, 403);
   const pool = (await admin('/api/repositories/101/role-board?recent=1')).value;
   assert.equal(pool.can_edit, true);
-  assert.deepEqual(pool.roles.find(r => r.role === 'dev').recent.map(t => t.id), ['ok']);
+  // Equal creation times use descending task id. Two runs of 'ok' must not take both slots.
+  assert.deepEqual(pool.roles.find(r => r.role === 'dev').recent.map(t => [t.id, t.status]),
+    [['ok', 'completed'], ['gone', 'superseded']]);
+  assert.deepEqual(pool.roles.find(r => r.role === 'manager').recent, []);
   await admin('/api/project-admin-assignments', 'PUT', { user_id: user.id, repository_ids: [] });
   for (const view of ['counts', 'decisions']) assert.equal((await member(path + view)).status, 403);
   assert.equal((await member('/api/repositories/101/role-board?recent=1')).status, 403);

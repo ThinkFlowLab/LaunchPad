@@ -29,6 +29,7 @@ test('desktop project AI views link scoped decisions, live tasks, filtered histo
       ['done', 'completed', '修复项目切换后筛选条件丢失的问题', '已保留筛选条件，回归测试通过。'],
       ['issue', 'failed', '更新项目依赖并执行集成测试', '集成测试未通过，已保留失败日志。'],
       ['report', 'succeeded', '汇总本周合并记录', '已生成项目周报。'],
+      ['replaced', 'superseded', '检查已被新版本接替的导入任务'],
     ]) {
       await seed(h.store, 'INSERT INTO tasks(id,repository_id,kind,status,summary,created_at,updated_at,result) VALUES(?,?,?,?,?,?,?,?)',
         id, '101', 'development.issue', status, summary, stamp, stamp, result ? JSON.stringify({ summary: result }) : null);
@@ -93,15 +94,21 @@ test('desktop project AI views link scoped decisions, live tasks, filtered histo
     await expect(body.locator('article')).toHaveCount(1);
     await expect(body.locator('article')).toContainText('只读访问权限');
     await nav.getByText('历史记录').click();
-    await expect(body.locator('article')).toHaveCount(3);
+    await expect(body.locator('article')).toHaveCount(4);
     await expect(body).toContainText('回归测试通过');
     await checkDesktopWidths(page, 'history');
     const days = body.getByLabel('创建时间');
     await expect(days).toHaveValue('30');
+    await body.getByLabel('任务状态').selectOption({ label: '已过时' });
+    await body.getByRole('button', { name: '筛选' }).click();
+    await expect(body.locator('article')).toHaveCount(1);
+    await expect(body.locator('article')).toContainText('已被新版本接替');
+    await expect(body.locator('article')).toContainText('已过时');
     await body.getByLabel('参与执行的 Bot').selectOption('dev');
     await body.getByLabel('任务状态').selectOption('completed');
     await body.getByRole('button', { name: '筛选' }).click();
     await expect(body.locator('article')).toHaveCount(1);
+    await expect(body.locator('article')).toContainText('修复项目切换后');
     await expect(days).toHaveValue('30');
     await body.getByRole('button', { name: '查看详情' }).click();
     await expect(page.locator('#task-title')).toContainText('切换后');

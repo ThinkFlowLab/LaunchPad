@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { Store, Row } from '../storage/database.js';
 import { oldSql } from '../db/old-sql.js';
+import { activeStatusList as ACTIVE_STATUSES } from '../app/project-activity.js';
 import { type Actor, repository, scope } from '../app/auth.js';
 import { authorize } from '../identity/authorization.js';
 import { fail, type Json } from '../core/security.js';
@@ -18,11 +19,17 @@ import { DEFAULT_HIGH_RISK_SLA_HOURS } from '../pr-metrics/types.js';
 import { oldRows } from '../tasks/repo/shape.js';
 import { safeJsonArray } from '../pr-metrics/storage.js';
 
-const ACTIVE_STATUSES = ['running', 'preparing', 'implementing', 'validating', 'publishing', 'result_ready'] as const;
-const ACTIVE_SQL = "('running','preparing','implementing','validating','publishing','result_ready')";
-const QUEUED_WAITING_SQL = "('queued','retry_wait','waiting_coordination','waiting_event','waiting_pr_head')";
+const QUEUED_WAITING = ['queued', 'retry_wait', 'waiting_coordination', 'waiting_event', 'waiting_pr_head'] as const;
+const WORK_BLOCKED = ['paused', 'waiting_configuration', 'waiting_environment', 'waiting_permission', 'waiting_publication'] as const;
+// The partial open-task indexes require literal states, including for generic plans.
+const statusList = (states: readonly string[]) => "('" + states.join("','") + "')";
+const ACTIVE_SQL = statusList(ACTIVE_STATUSES);
+const QUEUED_WAITING_SQL = statusList(QUEUED_WAITING);
 const DECISION_TASK_SQL = "('needs_help','needs_replan')";
-const BLOCKER_TASK_SQL = "('failed','paused','waiting_configuration','waiting_environment','waiting_permission','waiting_publication')";
+const BLOCKER_TASK_SQL = statusList(['failed', ...WORK_BLOCKED]);
+const WORK_STATUSES = [...ACTIVE_STATUSES, ...QUEUED_WAITING, ...WORK_BLOCKED];
+const WORK_SQL = statusList(WORK_STATUSES);
+const OPEN_SQL = statusList([...WORK_STATUSES, 'failed', 'needs_help', 'needs_replan']);
 const DONE_TASK_SQL = "('succeeded','completed','pr_opened')";
 const NON_TERMINAL_PREDICATE = "status NOT IN ('succeeded','completed','pr_opened','cancelled')";
 
@@ -961,7 +968,7 @@ async function computeRepoStatusData(store: Store, repoId: string) {
   const statusRows = await oldSql(store.pg).all(
     `SELECT status, count(*) AS n, max(updated_at) AS latest
      FROM tasks
-     WHERE repository_id=? AND ${NON_TERMINAL_PREDICATE} AND status IN ('running','preparing','implementing','validating','publishing','result_ready','queued','retry_wait','waiting_coordination','waiting_event','waiting_pr_head','failed','paused','waiting_configuration','waiting_environment','waiting_permission','waiting_publication','needs_help','needs_replan')
+     WHERE repository_id=? AND status IN ${OPEN_SQL}
      GROUP BY status`,
     repoId,
   );
@@ -970,8 +977,8 @@ async function computeRepoStatusData(store: Store, repoId: string) {
   let blockers = 0;
   let decisionTasks = 0;
   const activeStatusesSet = new Set<string>(ACTIVE_STATUSES);
-  const queuedSet = new Set(['queued', 'retry_wait', 'waiting_coordination', 'waiting_event', 'waiting_pr_head']);
-  const blockerSet = new Set(['failed', 'paused', 'waiting_configuration', 'waiting_environment', 'waiting_permission', 'waiting_publication']);
+  const queuedSet = new Set<string>(QUEUED_WAITING);
+  const blockerSet = new Set(['failed', ...WORK_BLOCKED]);
   const sigParts: string[] = [];
 
   for (const row of statusRows) {
@@ -1065,8 +1072,8 @@ async function workCounts(store: Store, id: string, filter = workSearch()) {
   const row = await oldSql(store.pg).get(`SELECT
     count(*) FILTER (WHERE status IN ${ACTIVE_SQL}) AS running,
     count(*) FILTER (WHERE status IN ${QUEUED_WAITING_SQL}) AS queued,
-    count(*) FILTER (WHERE status IN ${BLOCKER_TASK_SQL} AND status <> 'failed') AS blocked
-    FROM tasks t WHERE repository_id=? AND ${NON_TERMINAL_PREDICATE}${filter.clause}`, id, ...filter.args);
+    count(*) FILTER (WHERE status IN ${statusList(WORK_BLOCKED)}) AS blocked
+    FROM tasks t WHERE repository_id=? AND status IN ${WORK_SQL}${filter.clause}`, id, ...filter.args);
   return { running: Number(row?.running), queued: Number(row?.queued), blocked: Number(row?.blocked) };
 }
 

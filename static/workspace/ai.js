@@ -240,7 +240,7 @@ async function aiHistoryPage(id, params, start) {
   addSelect('days', '创建时间', [['30', '近 30 天'], ['7', '近 7 天'], ['all', '全部时间']], days);
   addSelect('role', '参与执行的 Bot', [['', '全部 Bot'], ...names]);
   addSelect('status', '任务状态', [['', '全部状态'], ['succeeded', '执行成功'], ['completed', '已完成'],
-    ['pr_opened', '已创建 PR'], ['failed', '失败'], ['cancelled', '已取消']]);
+    ['pr_opened', '已创建 PR'], ['failed', '失败'], ['cancelled', '已取消'], ['superseded', '已过时']]);
   const search = element('input');
   search.name = 'q'; search.type = 'search'; search.maxLength = 200; search.placeholder = '任务名称或编号';
   search.value = query.get('q') || ''; search.setAttribute('aria-label', '搜索任务');
