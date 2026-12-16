@@ -54,17 +54,23 @@ test('a slow reaction does not block the model or delivery and a late add is rem
 });
 
 test('one slow reaction does not delay another messages indicator or cleanup', async t => {
-  // Release mocked I/O before the fixture drains workers, including when an assertion fails.
-  let release = () => {}; t.after(() => release());
+  // A fast /identity reply can legitimately finish before the reaction worker starts.
+  // Hold each delivery until its own indicator is in flight, independently of the slow POST.
+  const slowAdd = Promise.withResolvers();
+  let reply = Promise.withResolvers();
+  t.after(() => { reply.resolve(); slowAdd.resolve(); });
   const f = await channelFixture(t), slow = envelope('/identity', { message: { chat_id: 'oc_slow_reaction' } });
-  const gate = new Promise(r => { release = r; });
-  f.wire.state.reactionHandler = async request => { if (request.method === 'POST' && request.message === slow.event.message.message_id) await gate; };
+  f.wire.state.sendHandler = () => reply.promise;
+  f.wire.state.reactionHandler = async request => { if (request.method === 'POST' && request.message === slow.event.message.message_id) await slowAdd.promise; };
   const first = await post(f.h, f.id, slow), firstId = first.value.operation_id;
-  await until(() => f.wire.state.reactionRequests.some(r => r.message === slow.event.message.message_id));
+  await until(() => f.wire.state.reactionRequests.some(r => r.method === 'POST' && r.message === slow.event.message.message_id));
+  reply.resolve(); await delivered(f, firstId);
+  reply = Promise.withResolvers();
   const second = await post(f.h, f.id, envelope('/identity', { message: { chat_id: 'oc_fast_reaction' } })), secondId = second.value.operation_id;
-  await delivered(f, secondId); await cleared(f, secondId);
+  await active(f, secondId);
+  reply.resolve(); await delivered(f, secondId); await cleared(f, secondId);
   assert.equal((await reaction(f, firstId)).state, 'adding');
-  release(); await cleared(f, firstId); assert.equal(f.wire.state.reactions.length, 0);
+  slowAdd.resolve(); await cleared(f, firstId); assert.equal(f.wire.state.reactions.length, 0);
 });
 
 test('delivery retries keep the indicator until the same reply is actually sent', async t => {

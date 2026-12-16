@@ -207,3 +207,22 @@ test('machineSection renders 4 cohesive subtabs with in-place read-only resource
   assert.match(rendered, /容器资源与外网访问/);
   assert.match(rendered, /由超级管理员统一维护/);
 });
+
+test('a late project refresh cannot reopen Manager after switching to Dev', async () => {
+  const page = loadConsole(scripts, () => [200, {}]);
+  page.run(`
+    current = { id: '101', section: 'roles', item: 'manager' };
+    location.hash = '#/projects/101/roles/manager';
+    const reads = Promise.withResolvers(), renderedItems = [];
+    loadProject = () => reads.promise;
+    renderProject = address => renderedItems.push(address.item);
+  `);
+  const saving = page.run("reloadWith('saved')");
+  // The new route has started loading, but current.item still names the previous form.
+  page.run("location.hash = '#/projects/101/roles/dev'; renderToken++; reads.resolve()");
+  await saving;
+  assert.equal(page.run('renderedItems.length'), 0);
+  // A save finishing after navigation started must also use the URL, not the old form.
+  await page.run('reloadProject()');
+  assert.deepEqual(Array.from(page.run('renderedItems')), ['dev']);
+});

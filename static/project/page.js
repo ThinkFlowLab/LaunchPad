@@ -142,10 +142,12 @@ async function loadProject(id,section=current.section) {
     models:(models?.models||[]).filter(model=>model.repository_id===null||model.repository_id===id) });
 }
 async function reloadProject() {
-  const target = current, address = { id: target.id, section: target.section, item: target.item };
+  const target = current, token = renderToken;
   if (target.globalSettings) return route();
   await loadProject(target.id, target.section);
-  if (current === target && projectRoute()?.id === address.id && projectRoute()?.section === address.section) return renderProject(address);
+  // A save may finish while another item in the same section is opening. Never replay the old form.
+  const address = projectRoute();
+  if (current === target && token === renderToken && address?.id === target.id && address.section === target.section) return renderProject(address);
 }
 // Reloads the project with the outcome of an action shown at the top of the section.
 async function reloadWith(notice) { if (notice) current.flash = notice; await reloadProject(); }
