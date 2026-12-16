@@ -211,7 +211,7 @@ function renderTaskStatistics(body,data) {
   section.append(element('h2','任务统计'),element('p','按任务创建时所在时区的日期归日，整段累计执行耗时都计入创建日，不跨日拆分。耗时不含排队和等待，执行中任务含已观测到的当前时长；历史缺失或中断的耗时保留不完整提示。','cost-note'));
   const workflows=statisticsWorkflows(data);
   for(const workflow of workflows){const item=data.tasks.summary.find(r=>statisticsKey(r)===workflow.key),row=document.createElement('tr'),count=element('td',''),
-    entry=button(metricNumber(item?.count??0),()=>statisticsTaskDrill(workflow,row,entry),'quiet linkish statistics-task-count');
+    entry=button(metricNumber(item?.count??0),()=>statisticsTaskDrill(workflow,row,entry),'btn-text statistics-task-count');
     row.dataset.kind=workflow.key;entry.dataset.workflow=workflow.key;entry.setAttribute('aria-expanded','false');
     entry.setAttribute('aria-label',`查看「${workflow.name}」的任务（${item?.count??0} 项）`);entry.title=`查看「${workflow.name}」的任务`;
     count.append(entry);row.append(element('td',workflow.name),count,element('td',taskStatisticsDuration(item)));summary.body.append(row);}

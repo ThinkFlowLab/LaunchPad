@@ -20,16 +20,17 @@ body.management-page-mode { overflow: hidden; }
 .management-conversation time { color: var(--color-text-muted); font-size: var(--font-size-1); font-variant-numeric: tabular-nums; }
 .management-conversation[aria-current=true] { border-color: var(--color-border); background: var(--color-brand-weak); color: var(--color-brand); }
 .management-main { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; height: 100%; }
-.management-conversation-toolbar { display: none; flex: none; padding: var(--space-2) var(--space-4) 0; }
+.management-conversation-toolbar { display: none; flex: none; align-items: center; justify-content: space-between; gap: var(--space-2); padding: var(--space-2) var(--space-4) 0; }
 .management-feed-wrap { position: relative; display: flex; flex: 1; min-height: 0; min-width: 0; }
 .management-feed { flex: 1; min-height: 0; min-width: 0; overflow: auto; overscroll-behavior: contain; overflow-anchor: none; padding: 28px 20px 32px; background: #fcfdfd; scroll-padding-top: 24px; }
 .management-access-state { display: flex; flex: 1; min-height: 0; min-width: 0; justify-content: center; align-items: flex-start; overflow: auto; padding: 28px 20px 32px; background: #fcfdfd; }
 .management-access-state .console-state { width: min(100%, 560px); margin: 0; padding: var(--space-6) var(--space-5); gap: var(--space-3); }
 .management-latest { position: absolute; bottom: 12px; left: 50%; transform: translateX(-50%); padding: 7px 14px; border-radius: 20px; box-shadow: 0 3px 15px #123d4e18; white-space: nowrap; font-size: var(--font-size-1); }
 .management-welcome { display: flex; flex-direction: column; align-items: center; padding: 26px 0; text-align: center; color: var(--color-text); }
-.management-welcome-icon { display: grid; place-items: center; width: 54px; height: 54px; margin-bottom: 18px; border: 1px solid #d4e5e5; border-radius: 18px; background: #eef6f4; color: #2b7671; font-size: 32px; }
+.management-welcome-icon { display: grid; place-items: center; width: 48px; height: 48px; margin-bottom: 16px; border: 1px solid var(--color-info-border); border-radius: 14px; background: var(--color-brand-weak); color: var(--color-brand); }
+.management-welcome-icon .console-icon { width: 24px; height: 24px; }
 .management-eyebrow { margin: 0 0 8px; color: var(--color-text-muted); font-size: var(--font-size-1); letter-spacing: .12em; }
-.management-welcome h3 { margin: 0 0 12px; color: var(--color-text); font-size: var(--font-size-hero); font-weight: 650; letter-spacing: -.03em; }
+.management-welcome :is(h2, h3) { margin: 0 0 10px; color: var(--color-text); font-size: var(--font-size-display); font-weight: 650; letter-spacing: -.02em; }
 .management-welcome > .muted { max-width: 400px; margin: 0; line-height: 1.8; font-size: var(--font-size-label); }
 .management-history-bar { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: var(--space-3); min-height: 36px; margin: 0 auto var(--space-5); padding: var(--space-1) var(--space-3); color: var(--color-text-muted); font-size: var(--font-size-1); line-height: var(--line-height-body); text-align: center; }
 .management-history-bar[data-state=error] { padding: var(--space-2) var(--space-4); border: 1px solid var(--color-danger-weak); border-radius: var(--radius-control); background: var(--color-danger-bg); }
@@ -45,7 +46,8 @@ body.management-page-mode { overflow: hidden; }
 .management-user strong { color: var(--color-text-muted); font-size: var(--font-size-1); }
 .management-user p { margin: 4px 0 0; white-space: pre-wrap; line-height: 1.75; }
 .management-assistant { display: flex; align-items: start; gap: 12px; min-width: 0; }
-.management-avatar { display: grid; place-items: center; flex-shrink: 0; width: 28px; height: 28px; border: 1px solid #dae9e5; border-radius: 9px; background: #eef6f3; color: #34776a; font-size: 19px; }
+.management-avatar { display: grid; place-items: center; flex-shrink: 0; width: 28px; height: 28px; border: 1px solid var(--color-info-border); border-radius: 9px; background: var(--color-brand-weak); color: var(--color-brand); }
+.management-avatar .console-icon { width: 16px; height: 16px; }
 .management-assistant-content { flex: 1; min-width: 0; }
 .management-assistant-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-height: 28px; margin-bottom: 10px; font-size: var(--font-size-1); }
 .management-assistant-meta > strong { color: #244a56; font-weight: 600; }
@@ -151,7 +153,8 @@ body.management-page-mode { overflow: hidden; }
 .management-recommendation-bar li { min-width: 0; }
 .management-window button.management-recommendation-chip { min-height: 32px; padding: var(--space-1) var(--space-4); border: 1px solid var(--color-border); border-radius: var(--radius-control); background: var(--color-surface); color: var(--color-text); font-size: var(--font-size-1); font-weight: 550; white-space: nowrap; }
 .management-window button.management-recommendation-chip:hover:not(:disabled) { border-color: var(--color-brand); background: var(--color-brand-weak); color: var(--color-brand); }
-.management-input textarea { min-height: 80px; max-height: 160px; padding: 14px 16px; border: 1px solid #d3e0e1; border-radius: 14px; background: #fff; box-shadow: 0 2px 8px #123d4e06; resize: vertical; font-size: var(--font-size-2); line-height: 1.65; }
+.management-input textarea { min-height: 80px; max-height: 160px; padding: 14px 16px; border: 1px solid var(--color-border); border-radius: var(--radius-card); background: var(--color-surface); box-shadow: var(--shadow-card); resize: vertical; font-size: var(--font-size-2); line-height: 1.65; transition: border-color var(--motion-fast), box-shadow var(--motion-fast); }
+.management-input textarea:focus-visible { border-color: var(--color-brand); box-shadow: 0 0 0 3px var(--color-brand-weak); outline: 1px solid var(--color-brand); outline-offset: 0; }
 .management-input textarea::placeholder { color: var(--color-text-muted); }
 .management-input.is-running textarea { border-color: #b8d4ca; }
 .management-input-footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px; }
@@ -181,8 +184,9 @@ body.management-page-mode { overflow: hidden; }
   .management-access-state { padding: 4px 12px; }
   .management-access-state .console-state { padding: 14px 12px; gap: 6px; }
   .management-welcome, .management-page .management-welcome { padding: 4px 0 12px; }
-  .management-welcome h3 { margin-bottom: 6px; font-size: var(--font-size-display); }
-  .management-welcome-icon { width: 36px; height: 36px; margin-bottom: 8px; }
+  .management-welcome :is(h2, h3) { margin-bottom: 6px; font-size: var(--font-size-title); }
+  .management-welcome-icon { width: 38px; height: 38px; margin-bottom: 8px; }
+  .management-welcome-icon .console-icon { width: 20px; height: 20px; }
   .management-recommendations { margin-top: var(--space-4); }
   .management-recommendation-list { grid-template-columns: minmax(0, 1fr); gap: var(--space-2); }
   .management-window button.management-recommendation { padding: var(--space-3) var(--space-4); }
@@ -250,5 +254,4 @@ body.management-page-mode { overflow: hidden; }
   .start-request-facts dd { margin-bottom: var(--space-2); }
 }
 .management-feishu-link { margin-top: auto; width: 100%; justify-content: flex-start; border-top: 1px solid var(--color-border); border-radius: 0; padding-top: var(--space-3); }
-.management-conversation-toolbar { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }
 .management-toolbar-feishu { white-space: nowrap; }

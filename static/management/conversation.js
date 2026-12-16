@@ -46,7 +46,9 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
   layout.addEventListener('keydown', event => {
     if (event.key === 'Escape' && layout.classList.contains('sessions-open')) { event.preventDefault(); setSessionsOpen(false); }
   });
-  layout.append(sidebar, main); panel.append(layout);
+  layout.append(sidebar, main);
+  const pageTitle = element('h1', '管理助手', 'sr-only');
+  panel.append(pageTitle, layout);
   const feed = element('div', '', 'management-feed'); feed.setAttribute('aria-label', '管理会话记录'); feed.setAttribute('role', 'log'); feed.setAttribute('aria-live', 'polite');
   const historyBar = element('div', '', 'management-history-bar'); historyBar.hidden = true;
   const turnsList = element('div', '', 'management-turns');
@@ -57,7 +59,10 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
   welcomeRecommendationList.className = 'management-recommendation-list';
   welcomeRecommendationList.setAttribute('aria-label', '推荐列表');
   welcomeRecommendations.append(element('p', '推荐列表', 'management-recommendations-label'), welcomeRecommendationList);
-  welcome.append(element('span', '✦', 'management-welcome-icon'), element('p', '你的项目工作台', 'management-eyebrow'), element('h3', '一起推进下一步'), element('p', '查进展、找原因、调整配置。执行过程和结果都会在这里实时呈现。', 'muted'), welcomeRecommendations);
+  const welcomeIcon = element('span', '', 'management-welcome-icon');
+  welcomeIcon.setAttribute('aria-hidden', 'true');
+  if (typeof consoleIcon === 'function') welcomeIcon.append(consoleIcon('bot')); else welcomeIcon.textContent = '✦';
+  welcome.append(welcomeIcon, element('h2', '一起推进下一步'), element('p', '查进展、找原因、调整配置。执行过程和结果都会在这里实时呈现。', 'muted'), welcomeRecommendations);
   feed.append(historyBar, turnsList, welcome);
   const feedWrap = element('div', '', 'management-feed-wrap'), latest = button('↓ 回到最新消息', () => { flushMarkdown(true); scrollOutput(true); }, 'quiet management-latest');
   latest.addEventListener('pointerdown', event => event.preventDefault());
@@ -282,7 +287,8 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
       const userMessage = element('div', '', 'management-user');
       userMessage.append(element('strong', '你'), element('p', request.content ?? managementOperationLabels[request.query?.operation ?? request.command?.operation] ?? request.query?.operation ?? request.command?.operation ?? '管理请求')); item.append(userMessage);
     }
-    const assistant = element('div', '', 'management-assistant'), avatar = element('span', '✦', 'management-avatar'); avatar.setAttribute('aria-hidden', 'true');
+    const assistant = element('div', '', 'management-assistant'), avatar = element('span', '', 'management-avatar'); avatar.setAttribute('aria-hidden', 'true');
+    if (typeof consoleIcon === 'function') avatar.append(consoleIcon('bot')); else avatar.textContent = '✦';
     const content = element('div', '', 'management-assistant-content'), meta = element('div', '', 'management-assistant-meta');
     const badge = element('span', '', 'management-turn-state'), elapsed = element('span', '', 'management-elapsed'), activity = element('span', '', 'management-activity');
     const copyLabel = '复制本回合回答', copyStatus = element('span', '', 'sr-only');

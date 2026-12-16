@@ -11,8 +11,11 @@
 .cost-table-scroll th:not(:first-child),.cost-table-scroll td:not(:first-child){text-align:right;font-variant-numeric:tabular-nums}
 .cost-price-table th:nth-child(2),.cost-price-table td:nth-child(2){text-align:left;font-variant-numeric:normal}
 .statistics-undated th:nth-child(2),.statistics-undated td:nth-child(2){text-align:left;font-variant-numeric:normal}
-.statistics-task-summary th,.statistics-task-summary td{height:48px}
-.statistics-task-summary .statistics-task-count{display:inline-block;min-width:3ch;text-align:right}
+.statistics-task-summary th,.statistics-task-summary td{height:44px}
+.statistics-task-summary .statistics-task-count,.console-ready .statistics-task-summary button.statistics-task-count{display:inline-flex;align-items:center;justify-content:flex-end;min-width:34px;min-height:28px;height:28px;padding:2px 9px;border:1px solid transparent;border-radius:var(--radius-2);background:transparent;color:var(--color-brand);font-size:var(--font-size-2);font-weight:600;font-variant-numeric:tabular-nums;line-height:1.2}
+.statistics-task-summary .statistics-task-count:hover,.console-ready .statistics-task-summary button.statistics-task-count:hover{background:var(--color-brand-weak);border-color:var(--color-info-border);filter:none}
+.statistics-task-summary .statistics-task-count[aria-expanded="true"],.console-ready .statistics-task-summary button.statistics-task-count[aria-expanded="true"]{background:var(--color-brand-weak);border-color:var(--color-brand);color:var(--color-brand)}
+@media(max-width:767px){.console-ready .statistics-task-summary button.statistics-task-count{min-height:var(--control-min);height:auto}}
 /* The task drill-down nested in the summary lists text (任务 / 项目 / 状态 / 创建时间): left aligned, natural row height. */
 .statistics-drill-body .cost-table-scroll :is(th,td){text-align:left;font-variant-numeric:normal;height:auto}
 

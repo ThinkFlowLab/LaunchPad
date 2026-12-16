@@ -102,13 +102,15 @@ function attachUnifiedSettingsBar(host, sections, { dirty: dirtyFn = null, advan
         if (!await askConfirm({ title: `放弃「${title}」的更改？`, body: ['仅清除这一组的草稿，并重新读取已保存的设置；其他组的未保存更改保留。'], action: '放弃本组更改' })) return;
         await section.settingDiscard();
       }, 'quiet');
+      const groupDirty = !!section.settingDirty?.();
       control.dataset.testid = 'console-save-group-discard';
-      control.disabled = !section.settingDirty?.();
+      control.disabled = !groupDirty;
+      control.hidden = !groupDirty;
       return { section, control };
     }) : [];
     groupHost.replaceChildren(...groupDiscards.map(group => group.control));
-    groupHost.hidden = !groupDiscards.length;
-    bar.classList.toggle('console-save-bar-inline-status', groupDiscards.length + extra.length > 1);
+    groupHost.hidden = !groupDiscards.some(group => !group.control.hidden);
+    bar.classList.toggle('console-save-bar-inline-status', groupDiscards.some(group => !group.control.hidden) || extra.length > 0);
   };
 
   const bar = consoleSaveBar({
@@ -142,8 +144,17 @@ function attachUnifiedSettingsBar(host, sections, { dirty: dirtyFn = null, advan
     advanced: [groupHost, ...extra],
   });
   const sync = () => {
-    bar.refresh({ dirty: isDirty(), status: isDirty() ? '有未保存的更改' : '已保存' });
-    for (const group of groupDiscards) group.control.disabled = !group.section.settingDirty?.();
+    const dirty = isDirty();
+    bar.refresh({ dirty, status: dirty ? '有未保存的更改' : '已保存' });
+    let visibleGroups = 0;
+    for (const group of groupDiscards) {
+      const groupDirty = !!group.section.settingDirty?.();
+      group.control.disabled = !groupDirty;
+      group.control.hidden = !groupDirty;
+      if (groupDirty) visibleGroups++;
+    }
+    groupHost.hidden = !visibleGroups;
+    bar.classList.toggle('console-save-bar-inline-status', visibleGroups + extra.length > 0);
   };
   const bind = section => {
     section.settingForm?.addEventListener('input', sync);

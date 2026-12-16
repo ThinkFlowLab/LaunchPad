@@ -322,14 +322,14 @@ label.check{flex-direction:row;align-items:flex-start;gap:8px;font-size:var(--fo
    every organization. The header owns the labels; the rows only carry the values. */
 :is(#rows[data-view=projects], .global-project-table){--project-columns:minmax(120px,1.6fr) 58px 50px 50px 78px 66px 62px 92px 68px}
 /* Wide desktop only: the same columns with more room, still one shared definition for the whole list. */
-@media(min-width:1280px){:is(#rows[data-view=projects], .global-project-table){--project-columns:minmax(180px,1.7fr) 76px 64px 64px 104px 96px 92px 120px 112px}}
+@media(min-width:1280px){:is(#rows[data-view=projects], .global-project-table){--project-columns:minmax(200px,1.8fr) 68px 54px 54px 96px 118px 110px 88px 116px}}
 .global-project-table{min-width:0;border:1px solid var(--color-border);border-radius:var(--radius-2);overflow:visible}
 .global-project-search{display:grid;gap:var(--space-2);margin-block:var(--space-3);max-width:24rem}
 .global-project-search input{width:100%;min-width:0}
 .global-project-table .project-owner-bar .project-owner-title{margin:0}
 #settings-panel .global-project-table:not(.is-hidden){--project-columns:minmax(144px,2fr) 58px 50px 50px 78px 66px 76px 100px minmax(120px,.7fr)}
 #settings-panel .global-project-table.is-hidden{--project-columns:minmax(240px,1fr) minmax(100px,auto)}
-@media(min-width:1440px){#settings-panel .global-project-table:not(.is-hidden){--project-columns:minmax(204px,2.2fr) 76px 64px 64px 104px 96px 92px 120px minmax(120px,.6fr)}}
+@media(min-width:1440px){#settings-panel .global-project-table:not(.is-hidden){--project-columns:minmax(204px,2.2fr) 68px 54px 54px 96px 118px 110px 88px minmax(120px,.6fr)}}
 .global-project-table .project-list-row{position:relative;padding:8px 14px;min-height:48px}
 .global-project-table .project-list-row:nth-child(even){background:var(--color-surface-alt)}
 .global-project-table .project-list-row:last-child{border-bottom:0}
@@ -368,10 +368,11 @@ label.check{flex-direction:row;align-items:flex-start;gap:8px;font-size:var(--fo
    under the name; the note may ellipsis, with the full text in title. The detail line stays last. */
 :is(#rows[data-view=projects], .global-project-table) .project-list-row>.project-cell[data-label="project"]{display:grid;grid-template-columns:minmax(0,1fr);align-items:baseline}
 :is(#rows[data-view=projects], .global-project-table) .project-list-row>.project-cell[data-label="project"]>strong{grid-column:1;grid-row:1;min-width:0}
-:is(#rows[data-view=projects], .global-project-table) .project-list-row>.project-cell[data-label="project"]>a{grid-column:1;grid-row:2;display:flex;flex-direction:row;flex-wrap:nowrap;align-items:baseline;gap:6px;min-height:0;padding:0;min-width:0;max-width:100%;overflow:hidden}
+:is(#rows[data-view=projects], .global-project-table) .project-list-row>.project-cell[data-label="project"]>a{grid-column:1;grid-row:2;display:flex;flex-direction:row;flex-wrap:nowrap;align-items:baseline;justify-content:flex-start;gap:6px;min-height:0;padding:0;min-width:0;max-width:100%;overflow:hidden}
 :is(#rows[data-view=projects], .global-project-table) .project-list-row>.project-cell[data-label="project"]>a>small{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-:is(#rows[data-view=projects], .global-project-table) .project-list-row>.project-cell[data-label="project"]>p{grid-column:1;grid-row:3;margin:1px 0 0}
+:is(#rows[data-view=projects], .global-project-table) .project-list-row>.project-cell[data-label="project"]>p{grid-column:1;grid-row:3;margin:1px 0 0;text-wrap:pretty}
 .project-list-row .project-cell .status{max-width:100%;overflow:hidden;text-overflow:ellipsis}
+@media(min-width:1280px){#rows[data-view=projects] .project-list-row .project-cell .status{white-space:nowrap}}
 .project-list-row .project-cell>.actions{gap:4px}
 /* #1: 设置 and 停用 sit beside each other; nowrap keeps the two-character action from breaking mid-character. */
 .project-list-row .project-cell[data-label="actions"] button{white-space:nowrap}
@@ -677,7 +678,9 @@ button.danger{background:#a02b31;border-color:#a02b31;color:#fff}
 .basic-advanced > .side-card, .project-danger-fold > .side-card { margin-top: 12px; }
 
 /* #567: one sticky save bar, one primary「保存」, plain status. */
-.console-save-bar { position: sticky; top: 0; z-index: 4; grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 16px; padding: 12px; border: 1px solid var(--border, #d8dee9); background: var(--surface, #fff); }
+.console-save-bar { position: sticky; top: 0; z-index: 4; grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin: 0 0 var(--space-4); padding: var(--space-2) var(--space-4); border: 1px solid var(--color-border); border-radius: var(--radius-control); background: var(--color-surface-alt); transition: background-color var(--motion-fast), border-color var(--motion-fast), box-shadow var(--motion-fast); }
+.console-save-bar.console-save-bar-dirty { padding: var(--space-3) var(--space-4); border-color: var(--color-info-border); background: var(--color-surface); box-shadow: var(--shadow-card); }
+.console-save-bar:not(.console-save-bar-dirty) > [role=status] { font-size: var(--font-size-1); }
 .console-save-bar > [role=status], .console-save-bar > [role=alert] { flex-basis: 100%; margin: 0; overflow-wrap: anywhere; }
 .console-save-bar > [role=alert]:empty { display: none; }
 .console-save-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
@@ -1599,9 +1602,12 @@ button.danger{background:#a02b31;border-color:#a02b31;color:#fff}
 .machine-build-status{display:grid;gap:var(--space-4);margin-bottom:var(--space-4);min-width:0}
 .machine-build-status:empty{display:none}
 /* Cross-repo Delivery Health Snapshot inside #/projects */
-.projects-view-switch{display:inline-flex;align-items:center;flex-wrap:wrap;gap:var(--space-1);margin-right:var(--space-2);max-width:100%}
+.projects-view-switch{display:inline-flex;align-items:center;gap:2px;margin-right:var(--space-2);padding:2px;border:1px solid var(--color-border);border-radius:var(--radius-control);background:var(--color-surface-alt);max-width:100%}
 .projects-view-switch[hidden]{display:none}
-@media(max-width:760px){.projects-view-switch{margin-right:0}}
+.console-ready .projects-view-switch > button{min-height:28px;height:28px;padding:0 11px;border:0;border-radius:var(--radius-2);background:transparent;background-color:transparent;color:var(--color-text-muted);font-size:var(--font-size-1);font-weight:550;box-shadow:none}
+.console-ready .projects-view-switch > button:hover{color:var(--color-text);background:transparent;background-color:transparent;filter:none}
+.console-ready .projects-view-switch > button:is([aria-pressed="true"],.is-active){background:var(--color-surface);background-color:var(--color-surface);color:var(--color-brand);font-weight:650;box-shadow:var(--shadow-card)}
+@media(max-width:767px){.projects-view-switch{margin-right:0}.console-ready .projects-view-switch > button{min-height:36px;height:36px}}
 .cross-delivery-wrap{display:flex;flex-direction:column;gap:var(--space-4);min-width:0}
 .cross-delivery-topbar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:var(--space-3)}
 .cross-delivery-summary{display:flex;align-items:stretch;flex-wrap:wrap;gap:var(--space-2)}

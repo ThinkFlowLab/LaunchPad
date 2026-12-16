@@ -123,12 +123,12 @@ function projectDangerCard() {
   const actions = element('div', '', 'actions');
   const change = typeof projectLifecycleControl === 'function'
     ? projectLifecycleControl({ id, full_name: repository.full_name, registered: true, enabled: !!policy.enabled }, () => reloadProject(),
-      { caption: policy.enabled ? '停用项目' : '启用项目', className: policy.enabled ? 'destructive' : '', feedback })
+      { caption: policy.enabled ? '停用项目' : '启用项目', className: policy.enabled ? 'btn-danger' : 'btn-primary', feedback })
     : null;
   if (change) actions.append(change);
   const remove = button('删除项目', () => deleteProject({ id, full_name: repository.full_name, registered: true }, async () => {
     if (current === target) { current = null; location.hash = '#/projects'; }
-  }), 'quiet destructive');
+  }), 'btn-danger');
   actions.append(remove);
   danger.append(actions, feedback);
   return danger;

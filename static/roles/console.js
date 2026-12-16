@@ -68,7 +68,11 @@ function rolesConsole() {
     } else if (activeTab === 'eval') {
       fields.append(...adminEvalBankTab(id));
     } else if (state.rolesError) {
-      fields.append(note('角色配置读取失败，当前状态未知。保留的草稿尚未提交。'), message, button('重试读取角色配置', read));
+      const detail = message.textContent || '请稍后重试读取角色配置。';
+      fields.append(typeof consoleState === 'function'
+        ? consoleState('角色配置读取失败，当前状态未知。保留的草稿尚未提交。', detail, { tone: 'error', retry: read, retryLabel: '重试读取角色配置' })
+        : element('div', '', 'console-state console-state-error'));
+      if (typeof consoleState !== 'function') fields.append(note('角色配置读取失败，当前状态未知。保留的草稿尚未提交。'), message, button('重试读取角色配置', read, 'btn-secondary'));
     } else {
       if (current.item) {
         const nav = element('nav', '', 'role-nav'); nav.setAttribute('aria-label', '角色列表');
@@ -215,7 +219,12 @@ function rolesConsole() {
       draw();
       return;
     }
-    holder.replaceChildren(note('角色配置读取失败，当前状态未知。保留的草稿尚未提交。'), message, button('重试读取角色配置', read));
+    const detail = message.textContent || '请稍后重试读取角色配置。';
+    if (typeof consoleState === 'function') {
+      holder.replaceChildren(consoleState('角色配置读取失败，当前状态未知。保留的草稿尚未提交。', detail, { tone: 'error', retry: read, retryLabel: '重试读取角色配置' }));
+    } else {
+      holder.replaceChildren(note('角色配置读取失败，当前状态未知。保留的草稿尚未提交。'), message, button('重试读取角色配置', read, 'btn-secondary'));
+    }
   };
   holder.append(note('正在读取角色配置…')); void read();
   return [holder];
