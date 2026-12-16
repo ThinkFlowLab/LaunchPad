@@ -1,14 +1,18 @@
 import { createHash } from 'node:crypto';
+import { createReadStream } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { readFile, stat } from 'node:fs/promises';
 import { extname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
+import { gzip } from 'node:zlib';
 import type { Redactor } from '../agent/common.js';
 import { configuredRedactor, configuredRedactorFingerprint, publicContent, publicText } from '../core/redaction.js';
 import { fail } from '../core/security.js';
 import type { Store, Row } from '../storage/database.js';
 import { normalizeStoredBoardConfig } from './config.js';
 import { getBoardExtensionRow } from './extensions.js';
+import { PRECOMPRESS_MIN_BYTES } from './redaction-worker.js';
 import {
   ACTIVE_WEB_CONTENT_EXTENSIONS,
   ALLOWED_APP_OUTPUT_EXTENSIONS,
@@ -21,12 +25,102 @@ import {
   sanitizeDeliverySnapshotForPublicBoard,
 } from '../pr-metrics/snapshot.js';
 
+const gzipAsync = promisify(gzip);
+
 export interface ServeBoardOptions {
   independentHost?: boolean;
 }
 
+const MAX_ASSET_META_CACHE = 1024;
+const DELIVERY_HEALTH_CACHE_TTL_MS = 30_000;
+const MAX_DELIVERY_HEALTH_CACHE = 512;
+
+interface ExportedAssetMeta {
+  ino: number;
+  size: number;
+  mtimeMs: number;
+  digest: string;
+  rawEtag: string;
+  gzipPath: string | null;
+  gzipIno: number | null;
+  gzipSize: number | null;
+  gzipMtimeMs: number | null;
+  gzipEtag: string | null;
+  manifestBytes?: Buffer;
+}
+
+interface DeliveryHealthCacheEntry {
+  body: Buffer;
+  gzipBody: Buffer | null;
+  rawEtag: string;
+  gzipEtag: string | null;
+  expiresAt: number;
+}
+
+const assetMetaCache = new Map<string, ExportedAssetMeta>();
+const deliveryHealthCache = new WeakMap<Store, Map<string, DeliveryHealthCacheEntry>>();
+const deliveryHealthInFlight = new WeakMap<Store, Map<string, Promise<DeliveryHealthCacheEntry>>>();
+
+const cacheStats = {
+  metaHits: 0,
+  metaMisses: 0,
+  deliveryHits: 0,
+  deliveryMisses: 0,
+};
+
+/** Diagnostic counters for verifying zero-read 304 and delivery-health cache hits in tests. */
+export function getPublicBoardServeCacheStats() {
+  return { ...cacheStats };
+}
+
+/** Resets process-local public-board asset metadata cache (primarily for tests). */
+export function clearPublicBoardServeCaches(store?: Store): void {
+  assetMetaCache.clear();
+  if (store) {
+    deliveryHealthCache.delete(store);
+    deliveryHealthInFlight.delete(store);
+  }
+  cacheStats.metaHits = 0;
+  cacheStats.metaMisses = 0;
+  cacheStats.deliveryHits = 0;
+  cacheStats.deliveryMisses = 0;
+}
+
+function computeContentDigest(body: Buffer): string {
+  return createHash('sha256').update(body).digest('base64url').slice(0, 27);
+}
+
 function computeEtag(body: Buffer): string {
-  return `"${createHash('sha256').update(body).digest('base64url').slice(0, 27)}"`;
+  return `"${computeContentDigest(body)}"`;
+}
+
+function hashFileDigest(filePath: string): Promise<string> {
+  return new Promise((resolveHash, rejectHash) => {
+    const hash = createHash('sha256');
+    const stream = createReadStream(filePath);
+    stream.on('data', chunk => hash.update(chunk));
+    stream.on('error', rejectHash);
+    stream.on('end', () => resolveHash(hash.digest('base64url').slice(0, 27)));
+  });
+}
+
+function acceptsGzip(header: string | string[] | undefined): boolean {
+  if (!header) return false;
+  const raw = Array.isArray(header) ? header.join(',') : header;
+  for (const part of raw.split(',')) {
+    const segments = part.split(';').map(s => s.trim().toLowerCase());
+    const coding = segments[0];
+    if (coding !== 'gzip' && coding !== 'x-gzip') continue;
+    let q = 1;
+    for (const param of segments.slice(1)) {
+      if (param.startsWith('q=')) {
+        const parsed = Number(param.slice(2));
+        if (Number.isFinite(parsed)) q = parsed;
+      }
+    }
+    if (q > 0) return true;
+  }
+  return false;
 }
 
 function etagMatches(ifNoneMatch: string | string[] | undefined, etag: string): boolean {
@@ -42,10 +136,231 @@ function etagMatches(ifNoneMatch: string | string[] | undefined, etag: string): 
   return false;
 }
 
-function cacheControlForAsset(ext: string, status: number): string {
+function cacheControlForAsset(
+  ext: string,
+  status: number,
+  options: { isManifest?: boolean; isVersionedImmutableJson?: boolean } = {},
+): string {
   if (status !== 200) return 'no-store';
+  if (options.isManifest) return 'no-cache';
+  if (options.isVersionedImmutableJson) return 'public, max-age=300, s-maxage=300';
   if (ext === '.html' || ext === '.htm' || ext === '.json') return 'no-cache';
   return 'public, max-age=300';
+}
+
+function setMetaCacheEntry(key: string, entry: ExportedAssetMeta): void {
+  assetMetaCache.delete(key);
+  assetMetaCache.set(key, entry);
+  if (assetMetaCache.size > MAX_ASSET_META_CACHE) {
+    const oldest = assetMetaCache.keys().next().value;
+    if (oldest !== undefined) assetMetaCache.delete(oldest);
+  }
+}
+
+async function resolveExportedAssetMeta(
+  file: string,
+  fileExt: string,
+  fingerprint: string,
+  options: { isManifestAsset: boolean; isAppAsset: boolean; liveIndependentOrigin: boolean },
+): Promise<ExportedAssetMeta | null> {
+  const fileStat = await stat(file);
+  if (!fileStat.isFile()) return null;
+
+  const cacheKey = options.isManifestAsset
+    ? `${file}\0${fingerprint}\0manifest:${options.liveIndependentOrigin ? '1' : '0'}`
+    : `${file}\0${fingerprint}`;
+
+  const cached = assetMetaCache.get(cacheKey);
+  if (
+    cached
+    && cached.ino === fileStat.ino
+    && cached.size === fileStat.size
+    && cached.mtimeMs === fileStat.mtimeMs
+  ) {
+    let gzStillValid = true;
+    if (cached.gzipPath) {
+      const gzStat = await stat(cached.gzipPath).catch(() => null);
+      gzStillValid = Boolean(
+        gzStat?.isFile()
+        && gzStat.ino === cached.gzipIno
+        && gzStat.size === cached.gzipSize
+        && gzStat.mtimeMs === cached.gzipMtimeMs,
+      );
+    }
+    if (gzStillValid) {
+      setMetaCacheEntry(cacheKey, cached);
+      cacheStats.metaHits++;
+      return cached;
+    }
+  }
+
+  cacheStats.metaMisses++;
+  if (options.isManifestAsset) {
+    const bytes = await readFile(file);
+    const parsed = JSON.parse(bytes.toString('utf8'));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      (parsed as Record<string, unknown>).independent_origin = options.liveIndependentOrigin;
+    }
+    const manifestBytes = Buffer.from(JSON.stringify(parsed), 'utf8');
+    const digest = computeContentDigest(manifestBytes);
+    const entry: ExportedAssetMeta = {
+      ino: fileStat.ino,
+      size: fileStat.size,
+      mtimeMs: fileStat.mtimeMs,
+      digest,
+      rawEtag: `"${digest}"`,
+      gzipPath: null,
+      gzipIno: null,
+      gzipSize: null,
+      gzipMtimeMs: null,
+      gzipEtag: null,
+      manifestBytes,
+    };
+    setMetaCacheEntry(cacheKey, entry);
+    return entry;
+  }
+
+  const digest = await hashFileDigest(file);
+  let gzipPath: string | null = null;
+  let gzipIno: number | null = null;
+  let gzipSize: number | null = null;
+  let gzipMtimeMs: number | null = null;
+  let gzipEtag: string | null = null;
+
+  if (!options.isAppAsset && fileExt === '.json') {
+    const candidate = `${file}.gz`;
+    const gzStat = await stat(candidate).catch(() => null);
+    if (gzStat?.isFile()) {
+      gzipPath = candidate;
+      gzipIno = gzStat.ino;
+      gzipSize = gzStat.size;
+      gzipMtimeMs = gzStat.mtimeMs;
+      gzipEtag = `"${digest}-gz"`;
+    }
+  }
+
+  const entry: ExportedAssetMeta = {
+    ino: fileStat.ino,
+    size: fileStat.size,
+    mtimeMs: fileStat.mtimeMs,
+    digest,
+    rawEtag: `"${digest}"`,
+    gzipPath,
+    gzipIno,
+    gzipSize,
+    gzipMtimeMs,
+    gzipEtag,
+  };
+  setMetaCacheEntry(cacheKey, entry);
+  return entry;
+}
+
+function streamFileToResponse(
+  filePath: string,
+  res: ServerResponse,
+  status: number,
+  headers: Record<string, string>,
+): Promise<void> {
+  return new Promise((resolveStream, rejectStream) => {
+    const stream = createReadStream(filePath);
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      res.off('close', onClose);
+      res.off('finish', finish);
+      resolveStream();
+    };
+    const onClose = () => {
+      if (!res.writableFinished && !stream.destroyed) stream.destroy();
+      finish();
+    };
+    res.once('finish', finish);
+    res.once('close', onClose);
+    stream.once('open', () => {
+      if (res.destroyed) {
+        stream.destroy();
+        finish();
+        return;
+      }
+      res.writeHead(status, headers);
+      stream.pipe(res);
+    });
+    stream.once('error', err => {
+      res.off('close', onClose);
+      res.off('finish', finish);
+      if (settled) return;
+      settled = true;
+      if (!res.headersSent) {
+        rejectStream(err);
+      } else {
+        if (!res.destroyed) res.destroy();
+        resolveStream();
+      }
+    });
+  });
+}
+
+async function loadCachedDeliveryHealth(
+  store: Store,
+  repositoryId: string,
+  boardRedactorForRepo: (store: Store, repositoryId: string) => Redactor,
+): Promise<DeliveryHealthCacheEntry> {
+  const key = `${repositoryId}\0${configuredRedactorFingerprint(store)}\0${configuredRedactorFingerprint(store, repositoryId)}`;
+  let storeCache = deliveryHealthCache.get(store);
+  if (!storeCache) {
+    storeCache = new Map();
+    deliveryHealthCache.set(store, storeCache);
+  }
+  const nowMs = Date.now();
+  const cached = storeCache.get(key);
+  if (cached && nowMs < cached.expiresAt) {
+    storeCache.delete(key);
+    storeCache.set(key, cached);
+    cacheStats.deliveryHits++;
+    return cached;
+  }
+
+  let storeInFlight = deliveryHealthInFlight.get(store);
+  if (!storeInFlight) {
+    storeInFlight = new Map();
+    deliveryHealthInFlight.set(store, storeInFlight);
+  }
+  const existing = storeInFlight.get(key);
+  if (existing) {
+    cacheStats.deliveryHits++;
+    return existing;
+  }
+
+  cacheStats.deliveryMisses++;
+  const work = (async (): Promise<DeliveryHealthCacheEntry> => {
+    const snap = await getRepositoryDeliverySnapshot(store, repositoryId, { window: '7d' });
+    const trend = await getRepositoryDeliveryTimeseries(store, repositoryId, { window: '180d' });
+    const sanitized = sanitizeDeliverySnapshotForPublicBoard(snap, trend);
+    const redactor = boardRedactorForRepo(store, repositoryId);
+    const body = Buffer.from(JSON.stringify(publicContent(sanitized, redactor)), 'utf8');
+    const digest = computeContentDigest(body);
+    const gzipBody = body.length >= PRECOMPRESS_MIN_BYTES ? await gzipAsync(body) : null;
+    const entry: DeliveryHealthCacheEntry = {
+      body,
+      gzipBody,
+      rawEtag: `"${digest}"`,
+      gzipEtag: gzipBody ? `"${digest}-gz"` : null,
+      expiresAt: Date.now() + DELIVERY_HEALTH_CACHE_TTL_MS,
+    };
+    storeCache!.delete(key);
+    storeCache!.set(key, entry);
+    if (storeCache!.size > MAX_DELIVERY_HEALTH_CACHE) {
+      const oldest = storeCache!.keys().next().value;
+      if (oldest !== undefined) storeCache!.delete(oldest);
+    }
+    return entry;
+  })().finally(() => {
+    if (storeInFlight!.get(key) === work) storeInFlight!.delete(key);
+  });
+
+  storeInFlight.set(key, work);
+  return work;
 }
 
 const MIME_TYPES: Record<string, string> = {
@@ -139,9 +454,15 @@ export async function servePublishedBoard(
     const { renderIndex } = await import(moduleUrl);
     const rows = await Promise.all(repos.map(async row => {
       let generatedAt: string | null = null;
-      if (row.active_path) {
-        const snapshot = await loadOptional<{ generated_at?: string }>(row, 'board/data/snapshot.json');
-        if (snapshot.ok) generatedAt = snapshot.data.generated_at ?? null;
+      if (row.active_path && await regularFileExists(join(row.active_path, 'board/data/snapshot.json'))) {
+        // Prefer the ~2 KB manifest.json instead of reading/parsing a multi-megabyte snapshot.json.
+        const manifest = await loadOptional<{ generated_at?: string | null }>(row, 'board/data/manifest.json');
+        if (manifest.ok && typeof manifest.data?.generated_at === 'string' && manifest.data.generated_at) {
+          generatedAt = manifest.data.generated_at;
+        } else {
+          const snapshot = await loadOptional<{ generated_at?: string }>(row, 'board/data/snapshot.json');
+          if (snapshot.ok) generatedAt = snapshot.data.generated_at ?? null;
+        }
       }
       const { config } = normalizeStoredBoardConfig(row.board_config_json, String(row.full_name));
       return { repository: { name: row.full_name }, label: config.title_label || row.full_name, boardUrl: `/boards/${String(row.full_name).toLowerCase()}/`, generatedAt };
@@ -248,7 +569,7 @@ export async function servePublishedBoard(
       } else if (/^[a-z0-9-]+\.(html|css|js)$/.test(asset)) {
         file = resolve('public-board/single-repo/static', asset);
       } else {
-        // Only non-executable built-in exported data is reachable under data/*.
+        // Only non-executable built-in exported data is reachable under data/*; precompressed .gz sidecars are internal only.
         if (
           !/^data\//.test(asset)
           || asset.startsWith('data/ext/')
@@ -256,23 +577,30 @@ export async function servePublishedBoard(
           || asset.split('/').some(p => !p || p === '.' || p === '..' || p.startsWith('.'))
         ) return fail(404, 'not_found');
         const extLower = extname(asset).toLowerCase();
-        if (ACTIVE_WEB_CONTENT_EXTENSIONS.has(extLower)) return fail(404, 'not_found');
+        if (extLower === '.gz' || ACTIVE_WEB_CONTENT_EXTENSIONS.has(extLower)) return fail(404, 'not_found');
         if (asset === 'data/manifest.json') isManifestAsset = true;
         if (!repo.active_path) return fail(503, 'board_collecting');
         if (asset === 'data/delivery-health.json') {
-          const snap = await getRepositoryDeliverySnapshot(store, String(repo.repository_id), { window: '7d' });
-          const trend = await getRepositoryDeliveryTimeseries(store, String(repo.repository_id), { window: '180d' });
-          const sanitized = sanitizeDeliverySnapshotForPublicBoard(snap, trend);
-          const redactor = boardRedactorForRepo(store, String(repo.repository_id));
-          const body = Buffer.from(JSON.stringify(publicContent(sanitized, redactor)), 'utf8');
-          const etag = computeEtag(body);
+          const entry = await loadCachedDeliveryHealth(store, String(repo.repository_id), boardRedactorForRepo);
+          const wantGzip = Boolean(entry.gzipBody && entry.gzipEtag && acceptsGzip(req.headers['accept-encoding']));
+          const etag = wantGzip ? entry.gzipEtag! : entry.rawEtag;
+          const varyHeaders: Record<string, string> = entry.gzipBody ? { Vary: 'Accept-Encoding' } : {};
           if (etagMatches(req.headers['if-none-match'], etag)) {
-            res.writeHead(304, { ETag: etag, 'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff' });
+            res.writeHead(304, { ETag: etag, 'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff', ...varyHeaders });
             res.end();
             return true;
           }
-          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff', ETag: etag });
-          res.end(req.method === 'HEAD' ? undefined : body);
+          const payload = wantGzip ? entry.gzipBody! : entry.body;
+          res.writeHead(200, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-cache',
+            'X-Content-Type-Options': 'nosniff',
+            ETag: etag,
+            'Content-Length': String(payload.length),
+            ...(wantGzip ? { 'Content-Encoding': 'gzip' } : {}),
+            ...varyHeaders,
+          });
+          res.end(req.method === 'HEAD' ? undefined : payload);
           return true;
         }
         file = join(repo.active_path, 'board', asset);
@@ -282,16 +610,94 @@ export async function servePublishedBoard(
   } else if (path.startsWith('/dashboard/') && !path.startsWith('/dashboard/data/')) {
     const asset = path.slice('/dashboard/'.length) || 'index.html';
     if (!/^[a-zA-Z0-9_./-]+$/.test(asset) || asset.split('/').some(p => p === '.' || p === '..' || p.startsWith('.'))) return fail(404, 'not_found');
+    if (extname(asset).toLowerCase() === '.gz') return fail(404, 'not_found');
     file = resolve('public-board/dashboard/dist', asset);
   } else return fail(404, 'not_found');
 
   try {
-    const bytes = await readFile(file);
     const fileExt = extname(file).toLowerCase();
+    const currentFingerprint = configuredRedactorFingerprint(store);
     const fingerprintMatches = Boolean(
       matchedRepo?.redaction_fingerprint
-      && matchedRepo.redaction_fingerprint === configuredRedactorFingerprint(store),
+      && matchedRepo.redaction_fingerprint === currentFingerprint,
     );
+    const contentType = MIME_TYPES[fileExt] || 'application/octet-stream';
+
+    // Fast path for immutable pre-redacted snapshot files when deployment credentials have not changed:
+    // zero readFile and zero SHA-256 on 304, plus streamed precompressed `.gz` negotiation and versioned edge caching.
+    // Non-JSON text files under board/data/ (e.g. .txt/.md/.csv) are not pre-redacted by redaction-worker, so keep them on the live-redaction path.
+    const preRedactedOnDisk = fingerprintMatches && (isAppAsset || fileExt === '.json' || !DATA_REDACT_TEXT_EXTS.has(fileExt));
+    if (isExportedAsset && preRedactedOnDisk && responseStatus === 200) {
+      const liveIndependentOrigin = Boolean(serveOptions.independentHost && independentBoardOrigin(store));
+      const meta = await resolveExportedAssetMeta(file, fileExt, currentFingerprint, {
+        isManifestAsset,
+        isAppAsset,
+        liveIndependentOrigin,
+      });
+      if (!meta) return fail(404, 'not_found');
+
+      const requestedVersion = url.searchParams.get('v')?.trim() || '';
+      const isVersionedImmutableJson = Boolean(
+        !isManifestAsset
+        && !isAppAsset
+        && fileExt === '.json'
+        && requestedVersion
+        && requestedVersion === meta.digest,
+      );
+      const cacheControl = cacheControlForAsset(fileExt, responseStatus, {
+        isManifest: isManifestAsset,
+        isVersionedImmutableJson,
+      });
+
+      const useGzip = Boolean(meta.gzipPath && meta.gzipEtag && acceptsGzip(req.headers['accept-encoding']));
+      const etag = useGzip ? meta.gzipEtag! : meta.rawEtag;
+      const varyHeaders: Record<string, string> = meta.gzipPath ? { Vary: 'Accept-Encoding' } : {};
+
+      if (etagMatches(req.headers['if-none-match'], etag)) {
+        res.writeHead(304, {
+          ETag: etag,
+          'Cache-Control': cacheControl,
+          'X-Content-Type-Options': 'nosniff',
+          ...varyHeaders,
+        });
+        res.end();
+        return true;
+      }
+
+      if (meta.manifestBytes) {
+        res.writeHead(200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          ETag: etag,
+          'Cache-Control': cacheControl,
+          'X-Content-Type-Options': 'nosniff',
+          'Content-Length': String(meta.manifestBytes.length),
+        });
+        res.end(req.method === 'HEAD' ? undefined : meta.manifestBytes);
+        return true;
+      }
+
+      const sendPath = useGzip ? meta.gzipPath! : file;
+      const sendSize = useGzip ? meta.gzipSize! : meta.size;
+      const headers: Record<string, string> = {
+        'Content-Type': contentType,
+        ETag: etag,
+        'Cache-Control': cacheControl,
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Length': String(sendSize),
+        ...(useGzip ? { 'Content-Encoding': 'gzip' } : {}),
+        ...varyHeaders,
+      };
+      if (req.method === 'HEAD') {
+        res.writeHead(200, headers);
+        res.end();
+        return true;
+      }
+      await streamFileToResponse(sendPath, res, 200, headers);
+      return true;
+    }
+
+    // Fallback / non-exported / live-redaction path (strict fail-closed whenever fingerprint does not match).
+    const bytes = await readFile(file);
     const serveRedactor = () => (
       matchedRepo
         ? boardRedactorForRepo(store, String(matchedRepo.repository_id))
@@ -299,10 +705,10 @@ export async function servePublishedBoard(
     );
 
     let outBuf: Buffer;
-    let contentType = MIME_TYPES[fileExt] || 'application/octet-stream';
+    let resolvedContentType = contentType;
 
     if (isExportedAsset && fileExt === '.json') {
-      contentType = 'application/json; charset=utf-8';
+      resolvedContentType = 'application/json; charset=utf-8';
       if (isManifestAsset) {
         const liveIndependentOrigin = Boolean(serveOptions.independentHost && independentBoardOrigin(store));
         const parsed = JSON.parse(bytes.toString('utf8'));
@@ -330,7 +736,7 @@ export async function servePublishedBoard(
       }
     }
 
-    const cacheControl = cacheControlForAsset(fileExt, responseStatus);
+    const cacheControl = cacheControlForAsset(fileExt, responseStatus, { isManifest: isManifestAsset });
     const etag = responseStatus === 200 ? computeEtag(outBuf) : null;
     if (etag && etagMatches(req.headers['if-none-match'], etag)) {
       res.writeHead(304, {
@@ -343,7 +749,7 @@ export async function servePublishedBoard(
     }
 
     res.writeHead(responseStatus, {
-      'Content-Type': contentType,
+      'Content-Type': resolvedContentType,
       ...(etag ? { ETag: etag } : {}),
       'Cache-Control': cacheControl,
       'X-Content-Type-Options': 'nosniff',

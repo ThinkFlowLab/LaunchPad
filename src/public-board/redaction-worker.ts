@@ -1,6 +1,9 @@
+import { createHash } from 'node:crypto';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
-import { copyFile, link, mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { copyFile, link, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, extname, join, posix } from 'node:path';
+import { promisify } from 'node:util';
+import { gzip } from 'node:zlib';
 import { Redactor, publicContent, publicText } from '../../runner/credential-redaction.mjs';
 import {
   ALLOWED_APP_OUTPUT_EXTENSIONS,
@@ -9,6 +12,33 @@ import {
   scanPublicBoardText,
   type SecurityViolationCode,
 } from './security-scan.js';
+
+const gzipAsync = promisify(gzip);
+
+/** Minimum raw byte size to pre-generate a `.gz` sidecar for exported public-board JSON data. */
+export const PRECOMPRESS_MIN_BYTES = 4096;
+
+function computeContentDigest(buf: Buffer): string {
+  return createHash('sha256').update(buf).digest('base64url').slice(0, 27);
+}
+
+function isPrecompressTarget(rel: string): boolean {
+  if (!rel.endsWith('.json') || rel === 'board/data/manifest.json') return false;
+  return rel.startsWith('board/data/') || rel.startsWith('public/data/');
+}
+
+function isManifestDigestTarget(rel: string): boolean {
+  return (
+    rel === 'board/data/snapshot.json'
+    || rel === 'board/data/board.json'
+    || rel === 'board/data/details.json'
+    || (rel.startsWith('board/data/ci/') && rel.endsWith('.json'))
+  );
+}
+
+function isValidDigestToken(value: unknown): value is string {
+  return typeof value === 'string' && /^[A-Za-z0-9_-]{27}$/.test(value);
+}
 
 // Retired outputs from removed gate/E2E views (#938) and retired declarative data/ext outputs are dropped when inheriting an older snapshot.
 export const RETIRED_PREV_PATHS = ['gate.json', 'board/e2e', 'board/data/e2e', 'board/data/ext'] as const;
@@ -93,6 +123,26 @@ async function writeAtomic(target: string, content: string): Promise<void> {
   } catch (error) {
     await rm(temp, { force: true }).catch(() => {});
     throw error;
+  }
+}
+
+async function writeAtomicBuffer(target: string, content: Buffer): Promise<void> {
+  await mkdir(dirname(target), { recursive: true });
+  const temp = `${target}.${process.pid}.${Math.random().toString(16).slice(2, 10)}.tmp`;
+  try {
+    await writeFile(temp, content);
+    await rename(temp, target);
+  } catch (error) {
+    await rm(temp, { force: true }).catch(() => {});
+    throw error;
+  }
+}
+
+async function isRegularFile(target: string): Promise<boolean> {
+  try {
+    return (await stat(target)).isFile();
+  } catch {
+    return false;
   }
 }
 
@@ -241,8 +291,42 @@ export async function finalizeBoardStaging(input: FinalizeBoardStagingInput): Pr
   const written = new Set<string>();
   const alreadyValidated = new Set<string>();
   const droppedExtensionSlugs = new Set<string>();
+  const assetDigests = new Map<string, string>();
+  const prevManifestAssets = new Map<string, string>();
   let snapshotRepoName: string | null | undefined;
   let redactedFiles = 0, reusedFiles = 0, rewrittenFiles = 0;
+
+  if (input.prevDir && !input.fullRedaction) {
+    try {
+      const prevManifest = JSON.parse(await readFile(join(input.prevDir, 'board/data/manifest.json'), 'utf8'));
+      const rawAssets = prevManifest?.assets;
+      if (rawAssets && typeof rawAssets === 'object' && !Array.isArray(rawAssets)) {
+        for (const [k, v] of Object.entries(rawAssets)) {
+          if (typeof k === 'string' && isValidDigestToken(v)) {
+            prevManifestAssets.set(`board/data/${k}`, v);
+          }
+        }
+      }
+      if (isValidDigestToken(prevManifest?.snapshot_etag)) prevManifestAssets.set('board/data/snapshot.json', prevManifest.snapshot_etag);
+      if (isValidDigestToken(prevManifest?.board_etag)) prevManifestAssets.set('board/data/board.json', prevManifest.board_etag);
+      if (isValidDigestToken(prevManifest?.details_etag)) prevManifestAssets.set('board/data/details.json', prevManifest.details_etag);
+    } catch { /* previous snapshot may predate manifest.json or asset digests */ }
+  }
+
+  async function finalizeJsonSidecar(targetPath: string, rel: string, finalBuf: Buffer): Promise<void> {
+    if (isManifestDigestTarget(rel)) {
+      assetDigests.set(rel, computeContentDigest(finalBuf));
+    }
+    if (isPrecompressTarget(rel)) {
+      const gzPath = `${targetPath}.gz`;
+      if (finalBuf.length >= PRECOMPRESS_MIN_BYTES) {
+        const compressed = await gzipAsync(finalBuf);
+        await writeAtomicBuffer(gzPath, compressed);
+      } else {
+        await rm(gzPath, { force: true }).catch(() => {});
+      }
+    }
+  }
 
   // Off-main-thread fail-closed scan and seeding of cached published-apps trees.
   if (input.seedCaches?.length) {
@@ -301,6 +385,10 @@ export async function finalizeBoardStaging(input: FinalizeBoardStagingInput): Pr
       await linkOrCopy(sourcePath, targetPath);
       reusedFiles++;
     }
+    if (isManifestDigestTarget(rel) || isPrecompressTarget(rel)) {
+      const finalBuf = Buffer.from(changed ? safe : raw, 'utf8');
+      await finalizeJsonSidecar(targetPath, rel, finalBuf);
+    }
   }
 
   async function walkStaging(dir: string, prefix: string): Promise<void> {
@@ -340,6 +428,8 @@ export async function finalizeBoardStaging(input: FinalizeBoardStagingInput): Pr
         if (entry.isDirectory()) {
           await walkPrev(prevPath, rel);
         } else if (entry.isFile()) {
+          // Precompressed `.gz` sidecars are managed alongside their parent asset, never inherited blindly.
+          if (entry.name.endsWith('.gz')) continue;
           if (written.has(rel)) continue;
           const targetPath = join(input.stagingDir, ...rel.split('/'));
           const failClosed = matchesPrefix(rel, failClosedPrefixes);
@@ -372,6 +462,26 @@ export async function finalizeBoardStaging(input: FinalizeBoardStagingInput): Pr
           } else {
             await linkOrCopy(prevPath, targetPath);
             reusedFiles++;
+            if (isPrecompressTarget(rel) || isManifestDigestTarget(rel)) {
+              const prevGzPath = `${prevPath}.gz`;
+              const gzSkipped = isSkipped(`${rel}.gz`, skipSet);
+              let reusedGz = false;
+              if (isPrecompressTarget(rel) && !gzSkipped && await isRegularFile(prevGzPath)) {
+                await linkOrCopy(prevGzPath, `${targetPath}.gz`);
+                reusedGz = true;
+              }
+              const cachedDigest = isManifestDigestTarget(rel) ? prevManifestAssets.get(rel) : undefined;
+              if (cachedDigest) assetDigests.set(rel, cachedDigest);
+              const needsDigest = isManifestDigestTarget(rel) && !assetDigests.has(rel);
+              const needsGzCheck = isPrecompressTarget(rel) && !reusedGz;
+              if (needsDigest || needsGzCheck) {
+                const buf = await readFile(targetPath);
+                if (needsDigest) assetDigests.set(rel, computeContentDigest(buf));
+                if (needsGzCheck && buf.length >= PRECOMPRESS_MIN_BYTES) {
+                  await writeAtomicBuffer(`${targetPath}.gz`, await gzipAsync(buf));
+                }
+              }
+            }
           }
         }
       }
@@ -387,24 +497,70 @@ export async function finalizeBoardStaging(input: FinalizeBoardStagingInput): Pr
         await rm(join(input.stateRoot, 'published-apps', slug), { recursive: true, force: true }).catch(() => {});
       }
     }
-    const manifestPath = join(input.stagingDir, 'board/data/manifest.json');
-    try {
-      const manifestRaw = await readFile(manifestPath, 'utf8');
-      const manifest = JSON.parse(manifestRaw);
-      if (manifest && typeof manifest === 'object' && Array.isArray(manifest.extensions)) {
-        let changed = false;
+  }
+
+  // Finalize manifest.json with dropped-slug status and finalized post-redaction asset digests.
+  const manifestPath = join(input.stagingDir, 'board/data/manifest.json');
+  try {
+    const manifestRaw = await readFile(manifestPath, 'utf8');
+    const manifest = JSON.parse(manifestRaw);
+    if (manifest && typeof manifest === 'object' && !Array.isArray(manifest)) {
+      let changed = false;
+      if (droppedExtensionSlugs.size > 0 && Array.isArray(manifest.extensions)) {
         for (const entry of manifest.extensions) {
           if (entry && typeof entry === 'object' && typeof entry.slug === 'string' && droppedExtensionSlugs.has(entry.slug) && entry.published !== false) {
             entry.published = false;
             changed = true;
           }
         }
-        if (changed) {
-          await writeAtomic(manifestPath, JSON.stringify(manifest));
+      }
+      // Ensure core data digests are populated if present in staging.
+      for (const rel of ['board/data/snapshot.json', 'board/data/board.json', 'board/data/details.json'] as const) {
+        if (!assetDigests.has(rel)) {
+          const candidate = join(input.stagingDir, ...rel.split('/'));
+          if (await isRegularFile(candidate)) {
+            assetDigests.set(rel, computeContentDigest(await readFile(candidate)));
+          }
         }
       }
-    } catch { /* manifest may not exist in minimal unit test fixtures */ }
-  }
+      if (assetDigests.size > 0) {
+        const sortedAssets: Record<string, string> = {};
+        for (const rel of [...assetDigests.keys()].sort()) {
+          if (rel.startsWith('board/data/')) {
+            sortedAssets[rel.slice('board/data/'.length)] = assetDigests.get(rel)!;
+          }
+        }
+        const nextSnapshotEtag = sortedAssets['snapshot.json'] ?? null;
+        const nextBoardEtag = sortedAssets['board.json'] ?? null;
+        const nextDetailsEtag = sortedAssets['details.json'] ?? null;
+        if (nextSnapshotEtag && manifest.snapshot_etag !== nextSnapshotEtag) {
+          manifest.snapshot_etag = nextSnapshotEtag;
+          changed = true;
+        }
+        if (nextBoardEtag && manifest.board_etag !== nextBoardEtag) {
+          manifest.board_etag = nextBoardEtag;
+          changed = true;
+        } else if (!nextBoardEtag && 'board_etag' in manifest) {
+          delete manifest.board_etag;
+          changed = true;
+        }
+        if (nextDetailsEtag && manifest.details_etag !== nextDetailsEtag) {
+          manifest.details_etag = nextDetailsEtag;
+          changed = true;
+        } else if (!nextDetailsEtag && 'details_etag' in manifest) {
+          delete manifest.details_etag;
+          changed = true;
+        }
+        if (JSON.stringify(manifest.assets ?? null) !== JSON.stringify(sortedAssets)) {
+          manifest.assets = sortedAssets;
+          changed = true;
+        }
+      }
+      if (changed) {
+        await writeAtomic(manifestPath, JSON.stringify(manifest));
+      }
+    }
+  } catch { /* manifest may not exist in minimal unit test fixtures */ }
 
   if (snapshotRepoName === undefined) {
     const snapshot = JSON.parse(await readFile(join(input.stagingDir, 'board/data/snapshot.json'), 'utf8'));

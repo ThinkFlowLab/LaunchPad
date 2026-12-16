@@ -154,3 +154,83 @@ test('webhook proxy forwards allowlisted /cluster/nodes/ws and /cluster/nodes/ss
   assert.equal(rawEcho, 'raw:ssh-bytes');
   sshTunnel.socket.destroy();
 });
+
+test('webhook proxy immediately aborts upstream GET when client disconnects before headers or mid-stream', async t => {
+  let streamAborted = Promise.withResolvers();
+  let pendingAborted = Promise.withResolvers();
+  let pendingStarted = Promise.withResolvers();
+  const timers = new Set();
+
+  const upstream = http.createServer((req, res) => {
+    if (req.url === '/stream') {
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+      res.write('chunk-0\n');
+      const timer = setInterval(() => {
+        if (!res.destroyed && !res.writableEnded) res.write('chunk-n\n');
+      }, 20);
+      timers.add(timer);
+      res.on('close', () => {
+        clearInterval(timer);
+        timers.delete(timer);
+        if (!res.writableEnded) streamAborted.resolve(true);
+      });
+      return;
+    }
+    if (req.url === '/slow-headers') {
+      pendingStarted.resolve(true);
+      res.on('close', () => {
+        if (!res.writableEnded) pendingAborted.resolve(true);
+      });
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  const upstreamPort = await listenServer(upstream);
+  t.after(() => {
+    for (const timer of timers) clearInterval(timer);
+    return new Promise(resolve => { upstream.close(resolve); upstream.closeAllConnections?.(); });
+  });
+
+  const { proxy, closeUpgrades } = createWebhookProxy({ upstreamHost: '127.0.0.1', upstreamPort });
+  const proxyPort = await listenServer(proxy);
+  t.after(() => new Promise(resolve => { closeUpgrades(); proxy.close(resolve); proxy.closeAllConnections?.(); }));
+
+  // 1. Mid-stream GET disconnect must destroy upstream response/request immediately (not hang for 120s).
+  await new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port: proxyPort, method: 'GET', path: '/stream' }, res => {
+      res.once('data', chunk => {
+        assert.equal(chunk.toString('utf8'), 'chunk-0\n');
+        req.destroy();
+        resolve();
+      });
+      res.on('error', () => {});
+    });
+    req.on('error', err => {
+      if (err.code !== 'ECONNRESET') reject(err);
+    });
+    req.end();
+  });
+  const midStreamDone = await Promise.race([
+    streamAborted.promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('upstream stream was not aborted promptly')), 2000)),
+  ]);
+  assert.equal(midStreamDone, true);
+
+  // 2. Client disconnect while upstream has not yet sent response headers must also abort upstream immediately.
+  const slowReq = http.request({ host: '127.0.0.1', port: proxyPort, method: 'GET', path: '/slow-headers' });
+  slowReq.on('error', () => {});
+  slowReq.end();
+  await pendingStarted.promise;
+  slowReq.destroy();
+  const pendingDone = await Promise.race([
+    pendingAborted.promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('upstream pending GET was not aborted promptly')), 2000)),
+  ]);
+  assert.equal(pendingDone, true);
+
+  // 3. Subsequent normal GET requests still succeed cleanly after aborted streams.
+  const okRes = await rawHttpRequest(proxyPort, 'GET', '/ok');
+  assert.equal(okRes.status, 200);
+  assert.deepEqual(JSON.parse(okRes.body), { ok: true });
+});

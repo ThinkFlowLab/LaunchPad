@@ -1518,15 +1518,24 @@
   }
 
   // ------------------------------------------------------------- shard loader
+  function shardVersionFor(url, snap) {
+    const rel = url.startsWith('./data/') ? url.slice('./data/'.length) : '';
+    const manifest = typeof window !== 'undefined' ? window.GSB?.manifest?.() : null;
+    const digest = rel && manifest?.assets && typeof manifest.assets[rel] === 'string'
+      ? manifest.assets[rel].trim()
+      : '';
+    return { digest, version: digest || snap?.generated_at || '' };
+  }
+
   async function ensureShardLoaded(key, ciData, line, snap, rerender) {
     const rawPath = ciData?.workflow_shards?.[key];
     const url = safeShardUrl(rawPath);
     if (!url) return;
     const lineKey = line?.key || 'default';
     const cacheKey = `${lineKey}:${key}`;
-    const gen = snap?.generated_at || '';
+    const { digest, version } = shardVersionFor(url, snap);
     const existing = CI_STATE.shards.get(cacheKey);
-    if (existing && existing.generatedAt === gen && (existing.status === 'ok' || existing.status === 'loading')) {
+    if (existing && existing.generatedAt === version && (existing.status === 'ok' || existing.status === 'loading')) {
       return;
     }
 
@@ -1534,7 +1543,7 @@
     CI_STATE.shards.set(cacheKey, {
       status: existing?.data ? 'ok' : 'loading',
       key,
-      generatedAt: gen,
+      generatedAt: version,
       data: existing?.data,
     });
 
@@ -1543,15 +1552,21 @@
       const timer = setTimeout(() => ctrl.abort(), 15000);
       let data;
       try {
-        const res = await fetch(`${url}?ts=${encodeURIComponent(gen || String(Date.now()))}`, { cache: 'no-store', signal: ctrl.signal });
+        const fetchUrl = digest ? `${url}?v=${encodeURIComponent(digest)}` : url;
+        const fetchCache = digest ? 'default' : 'no-cache';
+        const res = await fetch(fetchUrl, { cache: fetchCache, signal: ctrl.signal });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         data = await res.json();
       } finally {
         clearTimeout(timer);
       }
-      CI_STATE.shards.set(cacheKey, { status: 'ok', key, generatedAt: gen, data });
+      CI_STATE.shards.set(cacheKey, { status: 'ok', key, generatedAt: version, data });
       // Guard against stale async completion after switching tabs, lines, or workflows.
-      if (CI_STATE.selected === key && CI_STATE.lineKey === lineKey && CI_STATE.context?.snap?.generated_at === gen) {
+      if (
+        CI_STATE.selected === key
+        && CI_STATE.lineKey === lineKey
+        && shardVersionFor(url, CI_STATE.context?.snap).version === version
+      ) {
         rerender();
       }
     } catch (err) {
@@ -1562,7 +1577,7 @@
       CI_STATE.shards.set(cacheKey, {
         status: 'error',
         key,
-        generatedAt: gen,
+        generatedAt: version,
         error: err?.name === 'AbortError' ? '读取分片超时，请重试。' : `读取分片失败：${err?.message || err}`,
       });
       if (token === CI_STATE.fetchToken && CI_STATE.selected === key && CI_STATE.lineKey === lineKey) {

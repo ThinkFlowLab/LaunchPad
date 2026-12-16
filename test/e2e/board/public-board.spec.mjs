@@ -23,6 +23,22 @@ test('public dashboard and repository board show generic data without console lo
   };
   try {
     scheduledNightly(f.state);
+    f.state.extraIssues.push({
+      number: 7,
+      title: 'On-demand Kanban Card',
+      html_url: 'https://github.com/octo/hello/issues/7',
+      state: 'open',
+      user: { login: 'alice', type: 'User' },
+      labels: [{ name: 'perf', color: '0e8a16' }],
+      assignees: [],
+      milestone: null,
+      comments: 1,
+      created_at: new Date(Date.now() - 86400_000).toISOString(),
+      updated_at: new Date().toISOString(),
+      closed_at: null,
+      body: 'Lazy detail drawer markdown body',
+      reactions: { total_count: 0 },
+    });
     await f.hook('browser-first'); await f.boards.drain();
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(f.boardOrigin + '/dashboard/');
@@ -44,6 +60,11 @@ test('public dashboard and repository board show generic data without console lo
       await expect(page.getByRole('heading', { level: 1 }).first()).not.toHaveText(/门禁|Sign in|Tasks|Users|Chats|Apps|Settings/);
     }
     await page.goto(f.boardOrigin + '/dashboard/');
+    const boardDataRequests = [];
+    page.on('request', req => {
+      const u = req.url();
+      if (u.includes('/boards/octo/hello/data/')) boardDataRequests.push(u);
+    });
     await page.getByRole('link', { name: '单仓看板', exact: true }).click();
     await expect(page).toHaveURL(f.boardOrigin + '/boards/');
     await page.locator('a.card').click();
@@ -52,7 +73,23 @@ test('public dashboard and repository board show generic data without console lo
     await expect(page.locator('#meta')).not.toContainText('载入中');
     await expect(page.locator('#tab-overview')).toContainText('流水线');
     await expect(page.locator('#tab-overview')).toContainText('CI');
+    // Overview & table views must not eagerly fetch split board.json or details.json.
+    expect(boardDataRequests.some(u => u.includes('/data/board.json'))).toBe(false);
+    expect(boardDataRequests.some(u => u.includes('/data/details.json'))).toBe(false);
     await capture('board-overview');
+    // Switching Issues list to Kanban view lazily fetches versioned board.json, and opening a card drawer lazily fetches details.json.
+    await page.locator('[data-tab="issues"]').click();
+    await expect(page.locator('#tab-issues')).toContainText('On-demand Kanban Card');
+    expect(boardDataRequests.some(u => u.includes('/data/board.json'))).toBe(false);
+    await page.locator('#tab-issues [data-work-view="issues"] button[data-val="board"]').click();
+    await expect(page.locator('#tab-issues .bcard[data-id="issue:7"]')).toBeVisible();
+    expect(boardDataRequests.some(u => /\/data\/board\.json\?v=/.test(u))).toBe(true);
+    expect(boardDataRequests.some(u => u.includes('/data/details.json'))).toBe(false);
+    await page.locator('#tab-issues .bcard[data-id="issue:7"] [data-open="issue:7"]').click();
+    await expect(page.locator('#drawer')).toContainText('Lazy detail drawer markdown body');
+    expect(boardDataRequests.some(u => /\/data\/details\.json\?v=/.test(u))).toBe(true);
+    await page.locator('#drawer [data-baction="close-drawer"]').click();
+    await page.locator('#tab-issues [data-work-view="issues"] button[data-val="table"]').click();
     await page.locator('[data-tab="ci"]').click();
     await expect(page.locator('#tab-ci')).toBeVisible();
     await expect(page.locator('#tab-ci')).toContainText('触发与依赖全景图');
@@ -392,13 +429,24 @@ test('custom static-site tabs support zero-intrusive ResizeObserver auto-height,
     await expect(page.getByTestId('board-extensions-card')).toBeVisible();
     expect((await page.context().cookies(f.h.admin)).length).toBeGreaterThan(0);
 
-    // 4. Open the plain static tab: verify zero-intrusive ResizeObserver grows AND shrinks iframe height without postMessage!
+    // 4. Open the plain static tab: verify zero-intrusive ResizeObserver grows AND shrinks iframe height without postMessage,
+    //    AND verify staying on a custom extension tab only fetches manifest.json (skips snapshot.json & delivery-health.json)!
+    const extDataRequests = [];
+    page.on('request', req => {
+      const u = req.url();
+      if (u.includes('/boards/octo/hello/data/')) extDataRequests.push(u);
+    });
     await page.goto(`${boardOrigin}/boards/octo/hello/#plain-docs`);
     await expect(page.locator('#tabs a[data-tab="plain-docs"]')).toHaveText('纯静态文档');
+    await expect(page.locator('#repo-link')).toHaveText('octo/hello');
+    await expect(page.locator('#meta')).not.toContainText('载入中');
     const plainFrameEl = page.locator('iframe[data-ext-app-frame="plain-docs"]');
     const plainFrame = page.frameLocator('iframe[data-ext-app-frame="plain-docs"]');
     await expect(plainFrame.locator('#tall-box')).toHaveText('compact');
     await expect(page.locator('[data-ext-app-loading="plain-docs"]')).toBeHidden();
+    expect(extDataRequests.some(u => u.includes('/data/manifest.json'))).toBe(true);
+    expect(extDataRequests.some(u => u.includes('/data/snapshot.json'))).toBe(false);
+    expect(extDataRequests.some(u => u.includes('/data/delivery-health.json'))).toBe(false);
 
     const compactHeight = await plainFrameEl.evaluate(el => parseInt(getComputedStyle(el).height, 10));
     expect(compactHeight).toBeGreaterThanOrEqual(280);
@@ -453,6 +501,11 @@ test('custom static-site tabs support zero-intrusive ResizeObserver auto-height,
     await page.locator('[data-ext-app-reload="prod-metrics"]').click();
     await expect(spaFrame.locator('#metrics')).toHaveText('gateway p99=42ms');
     expect(await spaFrameEl.getAttribute('data-live-stamp')).toBeNull();
+
+    // Switching back from a custom extension tab to a built-in tab lazily loads snapshot.json?v=...
+    await page.locator('#tabs a[data-tab="overview"]').click();
+    await expect(page.locator('#tab-overview')).toContainText('流水线');
+    expect(extDataRequests.some(u => /\/data\/snapshot\.json\?v=/.test(u))).toBe(true);
 
     // 6. Direct static hosting checks: subdir default index.html, static 404.html, and SPA fallback route.
     await page.goto(`${boardOrigin}/boards/octo/hello/apps/plain-docs/guide`);

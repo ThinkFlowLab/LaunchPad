@@ -17,7 +17,7 @@
   const REVIEW = { APPROVED: ['已批准', 'good'], CHANGES_REQUESTED: ['需修改', 'bad'], REVIEW_REQUIRED: ['待评审', 'warn'], NONE: ['无评审', ''] };
   const COLOR_VAR = (c) => (c && /^s[1-8]$/.test(c) ? `var(--${c})` : c === 'critical' ? 'var(--critical)' : c === 'serious' ? 'var(--serious)' : c === 'warning' ? 'var(--warning)' : 'var(--muted)');
 
-  const B = { data: null, error: null, loading: false, snapshotAt: null, scope: 'issue', prefsBy: { issue: loadPrefs('issue'), pr: loadPrefs('pr') }, drag: null, drawer: null, details: {}, historyOpen: false, scroll: new Map() };
+  const B = { data: null, error: null, loading: false, stale: false, snapshotAt: null, scope: 'issue', prefsBy: { issue: loadPrefs('issue'), pr: loadPrefs('pr') }, drag: null, drawer: null, details: {}, historyOpen: false, scroll: new Map() };
   // The page that mounted the board owns the filters and grouping in use.
   Object.defineProperty(B, 'prefs', { get: () => B.prefsBy[B.scope] });
 
@@ -37,14 +37,30 @@
     if (doc.board) { B.data = doc.board; B.error = null; render(); if (B.drawer) renderDrawer(); }
     return doc;
   }
+  const isBoardActive = () => {
+    const scopeMeta = SCOPES[B.scope];
+    if (!scopeMeta) return false;
+    const panel = $(`#tab-${scopeMeta.tab}`);
+    return Boolean(panel && panel.classList.contains('active') && panel.querySelector('.work-board'));
+  };
   async function load() {
     B.loading = true; render();
-    try { B.data = await fetchJson('/api/board'); B.error = null; } catch (err) { B.error = err.name === 'AbortError' ? '读取 /api/board 超时' : err.message; }
+    try { B.data = await fetchJson('/api/board'); B.error = null; B.stale = false; } catch (err) { B.error = err.name === 'AbortError' ? '读取 /api/board 超时' : err.message; B.stale = true; }
     B.loading = false; render(); if (B.drawer) renderDrawer();
   }
   function onSnapshot(snap) {
     if (!snap) return;
-    if (snap.generated_at !== B.snapshotAt) { B.snapshotAt = snap.generated_at; B.details = {}; load(); } else render();
+    if (snap.generated_at !== B.snapshotAt) {
+      B.snapshotAt = snap.generated_at;
+      B.details = {};
+      B.stale = true;
+      // Defer fetching ./data/board.json until a user actually opens the Kanban board view.
+      if (isBoardActive()) {
+        load();
+      }
+    } else if (isBoardActive()) {
+      render();
+    }
   }
   async function mutate(fn) {
     try { await fn(); flash(''); } catch (err) { flash(`操作失败：${err.message}`); }
@@ -447,7 +463,21 @@
     catch(err){flash('导入失败：'+err.message);}
   });
   // Issue and PR pages call this when their list switches to the board.
-  function mount(scope) { if (!SCOPES[scope]) return; B.scope = scope; if (B.data) render(); else if (H.snapshot()) onSnapshot(H.snapshot()); }
+  function mount(scope) {
+    if (!SCOPES[scope]) return;
+    B.scope = scope;
+    if (!B.data || B.stale) {
+      const snap = H.snapshot();
+      if (snap) {
+        B.snapshotAt = snap.generated_at;
+        load();
+      } else {
+        render();
+      }
+    } else {
+      render();
+    }
+  }
   window.GSBBoard = { onSnapshot, load, render, mount };
   if(H.snapshot())onSnapshot(H.snapshot());
 })();

@@ -81,25 +81,37 @@ if prev_snapshot and isinstance(prev_snapshot, dict):
     prev_shards = ((prev_snapshot.get("sections") or {}).get("ci") or {}).get("data", {}).get("workflow_shards")
     if isinstance(prev_shards, dict) and prev_shards and prev_dir:
         prev_has_shards = all((prev_dir / "board" / rel.removeprefix("./")).is_file() for rel in prev_shards.values())
-snapshot, ci_shards = build_snapshot_bundle(sync, old_snapshot=prev_snapshot, require_shards=not prev_has_shards)
+prev_has_split_files = bool(
+    prev_dir
+    and (prev_dir / "board/data/board.json").is_file()
+    and (prev_dir / "board/data/details.json").is_file()
+)
+require_rebuild = (not prev_has_shards) or (prev_snapshot is not None and not prev_has_split_files)
+snapshot, sidecar_files = build_snapshot_bundle(sync, old_snapshot=prev_snapshot, require_shards=require_rebuild)
 # When the snapshot is unchanged and already present in the previous published generation, let the staging
 # finalizer hard-link it directly instead of rewriting and re-redacting several megabytes of JSON.
 if not (prev_snapshot is not None and snapshot is prev_snapshot):
     write_atomic(output / "board/data/snapshot.json", encode(snapshot))
-if isinstance(ci_shards, dict):
-    for rel_path, shard_doc in ci_shards.items():
-        prev_shard_path = (prev_dir / "board" / rel_path) if prev_dir else None
-        if prev_shard_path and prev_shard_path.is_file():
+if isinstance(sidecar_files, dict):
+    for rel_path, sidecar_doc in sidecar_files.items():
+        if rel_path == "data/board.json":
+            ignore_keys = ("snapshot_generated_at", "updated_at", "history")
+        elif rel_path == "data/details.json":
+            ignore_keys = ()
+        else:
+            ignore_keys = ("generated_at",)
+        prev_sidecar_path = (prev_dir / "board" / rel_path) if prev_dir else None
+        if prev_sidecar_path and prev_sidecar_path.is_file():
             try:
-                prev_shard = json.loads(prev_shard_path.read_text(encoding="utf-8"))
-                if (isinstance(prev_shard, dict)
-                        and {k: v for k, v in prev_shard.items() if k != "generated_at"}
-                        == {k: v for k, v in shard_doc.items() if k != "generated_at"}):
-                    # Unchanged per-workflow shard: let the staging finalizer hard-link it untouched.
+                prev_sidecar = json.loads(prev_sidecar_path.read_text(encoding="utf-8"))
+                if (isinstance(prev_sidecar, dict)
+                        and {k: v for k, v in prev_sidecar.items() if k not in ignore_keys}
+                        == {k: v for k, v in sidecar_doc.items() if k not in ignore_keys}):
+                    # Unchanged sidecar/shard: let the staging finalizer hard-link it untouched.
                     continue
             except (OSError, ValueError):
                 pass
-        write_atomic(output / "board" / rel_path, encode(shard_doc))
+        write_atomic(output / "board" / rel_path, encode(sidecar_doc))
 raw_title = board_config.get("title_label")
 title_label = raw_title.strip() if isinstance(raw_title, str) and raw_title.strip() else None
 raw_rev = board_config.get("revision")

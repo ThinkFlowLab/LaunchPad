@@ -9,7 +9,7 @@ import hashlib
 
 from .board import BoardStore
 from .ci_catalog import build_ci_panorama_and_shards
-from .ci_lanes import ZONE, build_lanes, is_scheduled
+from .ci_lanes import ZONE
 from .collectors import parse_ts, Context, collect_ci, summarize_issues, summarize_prs, days_between
 from .history import read_json, encode
 from .lines import PR_EVENTS, canonical_branch, configured_lines, line_of, target_of
@@ -22,6 +22,8 @@ from .sync import stamp
 # 5: calendar of Actions runs, grouped by trigger.
 # 6: dual-source workflow catalog + trigger/dependency topology + per-workflow shards.
 SCHEMA_VERSION = 6
+# Layout 2 splits board/details into standalone sidecar files and drops redundant v6 dead fields.
+SNAPSHOT_LAYOUT_VERSION = 2
 
 
 def _stored_ci(history, index, workflow_catalog=None):
@@ -84,33 +86,8 @@ def _failing_jobs(history, rows, limit=100):
     return {"top_failed_jobs": [{"name": name, "count": count} for name, count in failed.most_common(3)], "jobs_inspected": inspected}
 
 
-def _scheduled(history, rows, scheduled_workflows, limit=60):
-    """Each scheduled workflow with the latest runs it made on schedule or by hand, oldest first, and what each
-    run reported (results.py): the metrics the board charts. Metric names are listed newest run first."""
-    by_workflow = {}
-    for row in rows:
-        if is_scheduled(row, scheduled_workflows) and row.get("status") == "completed":
-            by_workflow.setdefault(row["workflow_id"], []).append(row)
-    out = []
-    for workflow, chosen in by_workflow.items():
-        chosen = sorted(chosen, key=lambda r: (r.get("created_at") or "", r["id"]))[-limit:]
-        runs = []
-        for row in chosen:
-            record = history.get("runs", history_key(row)) or row
-            results = record.get("results") or {}
-            runs.append({"id": row["id"], "attempt": row["attempt"], "created_at": row.get("created_at"), "event": row.get("event"),
-                         "conclusion": row.get("conclusion"), "duration_s": record.get("duration_s"), "url": row.get("url"),
-                         "sha": (row.get("sha") or "")[:7], "source": results.get("source"),
-                         "metrics": {m["name"]: m["value"] for m in results.get("metrics", [])},
-                         "jobs": [{"name": j.get("name"), "conclusion": j.get("conclusion"), "duration_s": j.get("duration_s")} for j in record.get("jobs", [])]})
-        units = {}
-        for run in reversed(runs):
-            record = history.get("runs", f"{run['id']}-{run['attempt']}") or {}
-            for metric in (record.get("results") or {}).get("metrics", []):
-                units.setdefault(metric["name"], metric.get("unit", ""))
-        out.append({"workflow_id": workflow, "name": chosen[-1].get("name"), "runs": runs,
-                    "metrics": [{"name": name, "unit": unit} for name, unit in units.items()]})
-    return sorted(out, key=lambda w: (w["name"] or "", w["workflow_id"] or 0))
+def _strip_body(rows):
+    return [{k: v for k, v in row.items() if k != "body"} for row in rows]
 
 
 def build_snapshot_bundle(sync, old_snapshot=None, *, require_shards=False):
@@ -146,7 +123,9 @@ def build_snapshot_bundle(sync, old_snapshot=None, *, require_shards=False):
     # Daily aging, board configuration and health metadata still trigger a rebuild, and an older layout is rebuilt once.
     generated = parse_ts(old.get("generated_at"))
     if (not require_shards and not history.changed and not getattr(sync, "workflows_changed", False)
-            and old.get("schema_version") == SCHEMA_VERSION and old.get("ci_catalog_hash") == catalog_hash
+            and old.get("schema_version") == SCHEMA_VERSION
+            and old.get("layout_version") == SNAPSHOT_LAYOUT_VERSION
+            and old.get("ci_catalog_hash") == catalog_hash
             and old.get("lines") == lines and old.get("config") == desired_config
             and old.get("deployment") == desired_deployment and old.get("sync") == progress and old_repo == repo
             and generated and generated.date() == midnight.date()
@@ -232,9 +211,6 @@ def build_snapshot_bundle(sync, old_snapshot=None, *, require_shards=False):
         line_meta = {**meta, "default_branch": line["ref"]}
         line_index = {ident: project_run(row) for ident, row in index.items() if run_line[ident] == key}
         ci = collect_ci(Context(_stored_ci(history, line_index, workflow_catalog), cfg, midnight, line_meta))
-        rows = line_index.values()
-        scheduled_workflows = {r["workflow_id"] for r in rows if r.get("event") == "schedule" and r.get("workflow_id") is not None}
-        ci["lanes"] = build_lanes(rows, meta["default_branch"], scheduled_workflows, sync.now, collected_since)
         for workflow in ci["workflows"]:
             workflow.update(_failing_jobs(history, [row for row in line_index.values() if row.get("workflow_id") == workflow["id"]]))
         panorama, line_shards = build_ci_panorama_and_shards(
@@ -257,29 +233,63 @@ def build_snapshot_bundle(sync, old_snapshot=None, *, require_shards=False):
         ci.update(panorama)
         all_ci_shards.update(line_shards)
         runs = [project_run(row) for row in history.select("runs", lambda r, key=key: run_line.get(r["id"]) == key and r["attempt"] == index[r["id"]]["attempt"], limit=100)]
-        views[key] = {"ci": wrap(ci), "runs": runs, "scheduled": wrap({"workflows": _scheduled(history, rows, scheduled_workflows)})}
+        views[key] = {"ci": wrap(ci), "runs": runs}
     main = views[lines[0]["key"]]
     runs = main["runs"]
     releases = history.select("releases", limit=30)
     for release in releases:
         release["validation_run_ids"] = [r["id"] for r in runs if r["sha"] == release["sha"] and r["channel"] == "release"]
-    doc = {"schema_version": SCHEMA_VERSION, "ci_catalog_hash": catalog_hash, "generated_at": generated_at, "repo": sync.repo, "repo_url": meta["html_url"],
-           "repository": {"name": sync.repo, "url": meta["html_url"], **repo}, "sync": progress,
-           "history": {"manifest": "./data/history/manifest.json", "totals": history.manifest["totals"]},
-           "issues": issues, "prs": prs, "quality": {"runs": runs, "required_checks": required_checks or old.get("quality", {}).get("required_checks"),
-               "workflows": main["ci"]["data"]["workflows"], "status": "available"}, "releases": releases, "notices": [],
-           "sections": {"repo": wrap(repo), "issues": wrap(issues), "prs": wrap(prs), "ci": main["ci"], "scheduled": main["scheduled"],
-                        "ops": supplements.get("ops", wrap({}))},
-           # The CI page switches lines; sections hold the default one.
-           "lines": lines,
-           "line_sections": {line["key"]: {name: views[line["key"]][name] for name in ("ci", "scheduled")} for line in lines[1:]},
-           "config": desired_config}
+    # Extract heavy issue/PR markdown bodies into standalone details.json before stripping bodies from snapshot.json.
+    details_doc = {
+        f"{kind}:{r['number']}": {"body": r.get("body", ""), "cross_references": []}
+        for kind, rows in (
+            ("issue", issues["items"] + issues["closed_recent"]),
+            ("pr", prs["items"] + prs["recent_merged"] + prs["recent_closed_unmerged"]),
+        )
+        for r in rows
+    }
+    for field in ("items", "closed_recent", "stale", "recent", "oldest"):
+        if isinstance(issues.get(field), list):
+            issues[field] = _strip_body(issues[field])
+    for field in ("items", "recent_merged", "recent_closed_unmerged"):
+        if isinstance(prs.get(field), list):
+            prs[field] = _strip_body(prs[field])
+    doc = {
+        "schema_version": SCHEMA_VERSION,
+        "layout_version": SNAPSHOT_LAYOUT_VERSION,
+        "ci_catalog_hash": catalog_hash,
+        "generated_at": generated_at,
+        "repo": sync.repo,
+        "repo_url": meta["html_url"],
+        "repository": {"name": sync.repo, "url": meta["html_url"], **repo},
+        "sync": progress,
+        "history": {"manifest": "./data/history/manifest.json", "totals": history.manifest["totals"]},
+        "quality": {
+            "runs": runs,
+            "required_checks": required_checks or old.get("quality", {}).get("required_checks"),
+            "status": "available",
+        },
+        "releases": releases,
+        "notices": [],
+        "sections": {
+            "repo": wrap(repo),
+            "issues": wrap(issues),
+            "prs": wrap(prs),
+            "ci": main["ci"],
+            "ops": supplements.get("ops", wrap({})),
+        },
+        # The CI page switches lines; sections hold the default one.
+        "lines": lines,
+        "line_sections": {line["key"]: {"ci": views[line["key"]]["ci"]} for line in lines[1:]},
+        "config": desired_config,
+    }
     if desired_deployment is not None:
         doc["deployment"] = desired_deployment
-    doc["board"] = BoardStore(cfg, persist=False).payload(doc)
-    doc["details"] = {f"{kind}:{r['number']}": {"body": r.get("body", ""), "cross_references": []}
-                      for kind, rows in (("issue", issues["items"] + issues["closed_recent"]), ("pr", prs["items"] + prs["recent_merged"] + prs["recent_closed_unmerged"])) for r in rows}
-    return doc, all_ci_shards
+    board_doc = BoardStore(cfg, persist=False).payload(doc)
+    sidecar_files = dict(all_ci_shards)
+    sidecar_files["data/board.json"] = board_doc
+    sidecar_files["data/details.json"] = details_doc
+    return doc, sidecar_files
 
 
 def build_snapshot(sync, old_snapshot=None):

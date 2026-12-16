@@ -261,6 +261,393 @@ test('GSBCiView single-workflow view recomputes KPIs, dynamic calendar, exclusiv
 
 test('app.js preserves Schema <= 5 fallback when ci.catalog is absent', () => {
   const appSrc = readFileSync(resolve('public-board/single-repo/static/app.js'), 'utf8');
+  const ciSrc = readFileSync(resolve('public-board/single-repo/static/ci-view.js'), 'utf8');
   assert.match(appSrc, /if \(Array\.isArray\(ciSec\?\.data\?\.catalog\) && window\.GSBCiView\)/);
   assert.match(appSrc, /renderCI\(ciSec, line\) \+ renderScheduled\(lineSection\(snap, 'scheduled'\)\)/);
+  assert.doesNotMatch(appSrc, /cache:\s*['"]no-store['"]/);
+  assert.doesNotMatch(appSrc, /\?ts=/);
+  assert.doesNotMatch(ciSrc, /cache:\s*['"]no-store['"]/);
+  assert.doesNotMatch(ciSrc, /\?ts=/);
+});
+
+test('GSBLocalBoard supports both legacy inline board/details and on-demand versioned sidecar loading', async () => {
+  const code = readFileSync(resolve('public-board/single-repo/static/board-local.js'), 'utf8');
+  const fetchCalls = [];
+  const storage = new Map();
+  const windowObj = {};
+  const sandbox = {
+    window: windowObj,
+    localStorage: {
+      getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+      setItem: (k, v) => { storage.set(k, String(v)); },
+    },
+    AbortController,
+    setTimeout,
+    clearTimeout,
+    encodeURIComponent,
+    Date,
+    Math,
+    Number,
+    Set,
+    Map,
+    Array,
+    Object,
+    JSON,
+    fetch: async (url, opts) => {
+      fetchCalls.push({ url, cache: opts?.cache });
+      if (url.startsWith('./data/board.json')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            repo: 'octo/hello',
+            snapshot_generated_at: '2026-12-16T00:00:00Z',
+            fields: {
+              status: { options: [{ name: '待处理', color: 's1', limit: null, description: '' }] },
+              priority: { options: [{ name: 'P0', label: 'P0', color: 'critical' }] },
+              iterations: [],
+            },
+            rules: { default_status: '待处理', doing_status: '待处理', review_status: '待处理', done_status: '待处理', include_prs: true, closed_window_days: 30 },
+            items: [
+              { id: 'issue:1', kind: 'issue', number: 1, title: 'Demo', url: 'https://github.com/octo/hello/issues/1', state: 'open', author: 'alice', labels: [], assignees: [], milestone: null, comments: 0, created_at: '2026-12-15T00:00:00Z', updated_at: '2026-12-15T00:00:00Z', closed_at: null, linked: [] },
+            ],
+          }),
+        };
+      }
+      if (url.startsWith('./data/details.json')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            'issue:1': { body: 'On-demand markdown body', cross_references: [] },
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+  };
+  vm.runInNewContext(code, sandbox, { filename: 'board-local.js' });
+  const localBoard = windowObj.GSBLocalBoard;
+
+  // 1. Split v2 snapshot: setSnapshot makes ZERO fetches; board.json & details.json load lazily on demand with ?v=.
+  localBoard.setSnapshot(
+    { repo: 'octo/hello', generated_at: '2026-12-16T00:00:00Z', sections: {} },
+    { board_etag: 'BOARD_DIGEST_12345678901234', details_etag: 'DETAIL_DIGEST_1234567890123' },
+  );
+  assert.equal(fetchCalls.length, 0, 'setSnapshot must not eagerly fetch board.json or details.json');
+
+  const boardPayload = await localBoard.request('/api/board');
+  assert.equal(boardPayload.items.length, 1);
+  assert.deepEqual(fetchCalls, [{ url: './data/board.json?v=BOARD_DIGEST_12345678901234', cache: 'default' }]);
+
+  // Subsequent board read reuses in-memory cache without re-fetching.
+  await localBoard.request('/api/board');
+  assert.equal(fetchCalls.length, 1);
+
+  const detail = await localBoard.request('/api/board/item/issue/1');
+  assert.equal(detail.body, 'On-demand markdown body');
+  assert.equal(fetchCalls.length, 2);
+  assert.deepEqual(fetchCalls[1], { url: './data/details.json?v=DETAIL_DIGEST_1234567890123', cache: 'default' });
+
+  // 2. Legacy inline snapshot: uses inline board & details with zero extra fetches.
+  const callsBeforeLegacy = fetchCalls.length;
+  localBoard.setSnapshot({
+    repo: 'octo/legacy',
+    generated_at: '2026-12-01T00:00:00Z',
+    board: {
+      repo: 'octo/legacy',
+      fields: { status: { options: [{ name: '待处理', color: 's1', limit: null, description: '' }] }, priority: { options: [] }, iterations: [] },
+      rules: { default_status: '待处理', include_prs: true, closed_window_days: 30 },
+      items: [],
+    },
+    details: { 'issue:9': { body: 'Inline legacy body', cross_references: [] } },
+  });
+  await localBoard.request('/api/board');
+  const legacyDetail = await localBoard.request('/api/board/item/issue/9');
+  assert.equal(legacyDetail.body, 'Inline legacy body');
+  assert.equal(fetchCalls.length, callsBeforeLegacy, 'legacy inline snapshots must never fetch split sidecars');
+});
+
+test('GSBCiView shard loader uses versioned ?v=<digest> with default cache and falls back to no-cache without ?ts=', async () => {
+  const code = readFileSync(resolve('public-board/single-repo/static/ci-view.js'), 'utf8');
+  const fetchCalls = [];
+  const windowObj = {
+    GSB: {
+      manifest: () => ({
+        assets: { 'ci/wf-40.json': 'SHARD_DIGEST_12345678901234' },
+      }),
+    },
+  };
+  const sandbox = {
+    window: windowObj,
+    CSS: { escape: (s) => s },
+    console,
+    AbortController,
+    setTimeout,
+    clearTimeout,
+    Date,
+    Math,
+    Number,
+    Set,
+    Map,
+    Array,
+    Object,
+    encodeURIComponent,
+    decodeURIComponent,
+    fetch: async (url, opts) => {
+      fetchCalls.push({ url, cache: opts?.cache });
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ schema_version: 6, workflow: { key: '40', name: 'Nightly E2E' }, runs: [], branches: [], events: [], metrics: [] }),
+      };
+    },
+  };
+  vm.runInNewContext(code, sandbox, { filename: 'ci-view.js' });
+  const V = windowObj.GSBCiView;
+  const ciData = makeSampleCiData();
+
+  V.render({ status: 'ok', data: ciData }, { key: 'main', ref: 'main', default: true }, { generated_at: '2026-12-16T00:00:00Z' }, { hashSection: '40' });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(fetchCalls, [{ url: './data/ci/wf-40.json?v=SHARD_DIGEST_12345678901234', cache: 'default' }]);
+
+  // Without manifest digest (legacy manifest): falls back cleanly to unversioned URL with cache: 'no-cache'.
+  windowObj.GSB.manifest = () => null;
+  V.state.shards.clear();
+  V.render({ status: 'ok', data: ciData }, { key: 'main', ref: 'main', default: true }, { generated_at: '2026-12-16T00:00:00Z' }, { hashSection: '40' });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(fetchCalls[1], { url: './data/ci/wf-40.json', cache: 'no-cache' });
+});
+
+test('app.js probes manifest.json, skips snapshot on extension tabs, pauses polling when hidden, debounces visibility return, and backs off on errors', async () => {
+  const code = readFileSync(resolve('public-board/single-repo/static/app.js'), 'utf8');
+  let nowMs = 1_700_000_000_000;
+  let nextTimerId = 1;
+  const scheduledTimers = new Map();
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const fetchCalls = [];
+  let fetchMode = 'ok-ext';
+
+  const makeEl = (id = '') => {
+    const classes = new Set();
+    const attrs = {};
+    return {
+      id,
+      dataset: {},
+      textContent: '',
+      innerHTML: '',
+      title: '',
+      href: '',
+      dateTime: '',
+      disabled: false,
+      hidden: false,
+      className: '',
+      style: {},
+      classList: {
+        add: (c) => classes.add(c),
+        remove: (c) => classes.delete(c),
+        toggle: (c, force) => { if (force === undefined) { if (classes.has(c)) classes.delete(c); else classes.add(c); } else if (force) classes.add(c); else classes.delete(c); },
+        contains: (c) => classes.has(c),
+      },
+      setAttribute: (k, v) => { attrs[k] = String(v); },
+      removeAttribute: (k) => { delete attrs[k]; },
+      getAttribute: (k) => attrs[k] ?? null,
+      addEventListener: () => {},
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      appendChild: () => {},
+      remove: () => {},
+    };
+  };
+
+  const els = {
+    '#refresh-btn': makeEl('refresh-btn'),
+    '#global-banner': makeEl('global-banner'),
+    '#repo-link': makeEl('repo-link'),
+    '.brand-title': makeEl('brand-title'),
+    '#meta': makeEl('meta'),
+    '#tabs': makeEl('tabs'),
+    '#main': makeEl('main'),
+    '#tooltip': makeEl('tooltip'),
+    '#tab-overview': makeEl('tab-overview'),
+    '#tab-issues': makeEl('tab-issues'),
+    '#tab-prs': makeEl('tab-prs'),
+    '#tab-ci': makeEl('tab-ci'),
+    '#tab-e2e': makeEl('tab-e2e'),
+  };
+
+  const doc = {
+    title: '',
+    hidden: false,
+    visibilityState: 'visible',
+    querySelector: (sel) => els[sel] || null,
+    querySelectorAll: () => [],
+    createElement: () => makeEl(),
+    addEventListener: (ev, fn) => {
+      if (!docListeners.has(ev)) docListeners.set(ev, []);
+      docListeners.get(ev).push(fn);
+    },
+  };
+  const loc = { hash: '#e2e', pathname: '/boards/octo/hello/', search: '', origin: 'https://boards.example.com' };
+  const windowObj = {
+    location: loc,
+    innerWidth: 1440,
+    innerHeight: 900,
+    addEventListener: (ev, fn) => {
+      if (!winListeners.has(ev)) winListeners.set(ev, []);
+      winListeners.get(ev).push(fn);
+    },
+    GSBStaticTab: {
+      renderStaticTab: () => '<div>ext-tab</div>',
+      sanitizeSubHash: () => '',
+      clampFrameHeight: (h) => h,
+    },
+  };
+  const RealDate = Date;
+  class FakeDate extends RealDate {
+    constructor(...args) {
+      if (args.length === 0) super(nowMs);
+      else super(...args);
+    }
+    static now() { return nowMs; }
+  }
+  const sandbox = {
+    window: windowObj,
+    document: doc,
+    location: loc,
+    history: { state: null, replaceState: () => {}, pushState: () => {} },
+    localStorage: { getItem: () => null, setItem: () => {} },
+    CSS: { escape: (s) => s },
+    AbortController,
+    Date: FakeDate,
+    Math,
+    Number,
+    Set,
+    Map,
+    Array,
+    Object,
+    JSON,
+    console,
+    encodeURIComponent,
+    decodeURIComponent,
+    setTimeout: (fn, delay) => {
+      const id = nextTimerId++;
+      scheduledTimers.set(id, { fn, delay });
+      return id;
+    },
+    clearTimeout: (id) => { scheduledTimers.delete(id); },
+    fetch: async (url, opts) => {
+      fetchCalls.push({ url, cache: opts?.cache });
+      if (fetchMode === 'fail') {
+        return { ok: false, status: 503, json: async () => ({}) };
+      }
+      if (url === './data/manifest.json') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            schema: 'launchpad.board-manifest/v1',
+            repository: 'octo/hello',
+            title_label: '测试看板',
+            generated_at: '2026-12-16T00:00:00Z',
+            snapshot_etag: 'SNAP_ETAG_12345678901234567',
+            independent_origin: true,
+            builtin_tabs: [
+              { id: 'overview', enabled: true },
+              { id: 'issues', enabled: true },
+              { id: 'prs', enabled: true },
+              { id: 'ci', enabled: true },
+            ],
+            extensions: [
+              { slug: 'e2e', title: 'E2E', sort_order: 10, published: true, app_path: './apps/e2e/', revision: 1 },
+            ],
+          }),
+        };
+      }
+      if (url.startsWith('./data/snapshot.json')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            schema_version: 6,
+            generated_at: '2026-12-16T00:00:00Z',
+            repo: 'octo/hello',
+            repo_url: 'https://github.com/octo/hello',
+            sections: {
+              issues: { status: 'ok', data: { items: [], counts: {}, labels: [], unused_labels: [], assignee_load: [], milestones: [] } },
+              prs: { status: 'ok', data: { items: [], ci_states: {}, review_decisions: {}, reviewer_load: [], authors: [], recent_merged: [] } },
+              ci: { status: 'ok', data: { workflows: [], runs_sampled: 0 } },
+              ops: { status: 'ok', data: {} },
+            },
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+  };
+
+  vm.runInNewContext(code, sandbox, { filename: 'app.js' });
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  await flush();
+  await flush();
+
+  // 1. Landing on extension tab #e2e fetches ONLY manifest.json (no snapshot.json or delivery-health.json) and populates topbar from manifest.
+  assert.deepEqual(fetchCalls, [{ url: './data/manifest.json', cache: 'no-cache' }]);
+  assert.equal(els['#repo-link'].textContent, 'octo/hello');
+  assert.equal(els['.brand-title'].textContent, '测试看板 · GitHub 状态看板');
+  assert.equal([...scheduledTimers.values()].at(-1)?.delay, 60000);
+
+  // 2. Hiding the page clears the 60s poll timer; returning within 15s debounce does not re-fetch immediately.
+  doc.hidden = true;
+  doc.visibilityState = 'hidden';
+  for (const fn of docListeners.get('visibilitychange') || []) fn();
+  assert.equal(scheduledTimers.size, 0, 'background tab must clear active poll timer');
+
+  nowMs += 5000;
+  doc.hidden = false;
+  doc.visibilityState = 'visible';
+  for (const fn of docListeners.get('visibilitychange') || []) fn();
+  await flush();
+  assert.equal(fetchCalls.length, 1, 'visibility return within 15s debounce must not trigger duplicate fetch');
+  assert.equal(scheduledTimers.size, 1, 'normal 60s poll timer is re-armed on visibility return');
+
+  // 3. Returning after >= 15s triggers manifest probe; switching to overview lazily fetches versioned snapshot.json?v=.
+  nowMs += 20000;
+  for (const fn of docListeners.get('visibilitychange') || []) fn();
+  await flush();
+  await flush();
+  assert.equal(fetchCalls.length, 2);
+  assert.equal(fetchCalls[1].url, './data/manifest.json');
+
+  loc.hash = '#overview';
+  for (const fn of winListeners.get('hashchange') || []) fn();
+  await flush();
+  await flush();
+  assert.ok(fetchCalls.some(c => c.url === './data/snapshot.json?v=SNAP_ETAG_12345678901234567' && c.cache === 'default'));
+
+  // 4. Subsequent 60s poll sees unchanged snapshot_etag -> skips snapshot.json!
+  const snapCountBeforePoll = fetchCalls.filter(c => c.url.startsWith('./data/snapshot.json')).length;
+  const pollTimer = [...scheduledTimers.values()].at(-1);
+  scheduledTimers.clear();
+  nowMs += 60000;
+  pollTimer.fn();
+  await flush();
+  await flush();
+  const snapCountAfterPoll = fetchCalls.filter(c => c.url.startsWith('./data/snapshot.json')).length;
+  assert.equal(snapCountAfterPoll, snapCountBeforePoll, 'unchanged manifest snapshot_etag must skip snapshot.json fetch');
+
+  // 5. Repeated failures back off exponentially: 5s -> 15s -> 30s -> 60s -> 60s.
+  fetchMode = 'fail';
+  const observedBackoffs = [];
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const nextTimer = [...scheduledTimers.values()].at(-1);
+    scheduledTimers.clear();
+    nowMs += nextTimer.delay;
+    nextTimer.fn();
+    await flush();
+    await flush();
+    observedBackoffs.push([...scheduledTimers.values()].at(-1)?.delay);
+  }
+  assert.deepEqual(observedBackoffs, [5000, 15000, 30000, 60000, 60000]);
 });

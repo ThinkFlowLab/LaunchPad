@@ -1,9 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
+import { gunzipSync } from 'node:zlib';
 import { credentialExamples, maskedExamples } from '../../fixtures/public-credentials.mjs';
 import { readFile, readdir, mkdir, stat, writeFile } from 'node:fs/promises';
 import { calendarRuns, panoramaWorkflows, publicBoardFixture } from '../../fixtures/public-board-fixtures.mjs';
 import { PublicBoards } from '../../../dist/public-board/service.js';
+import { getPublicBoardServeCacheStats } from '../../../dist/public-board/serve.js';
 import { storeGithubPacer } from '../../../dist/github/pacer.js';
 import { installationBucket, record as recordRateLimit } from '../../../dist/github/rate-limits.js';
 import { testPassword } from '../../fixtures/helpers.mjs';
@@ -47,10 +50,22 @@ test('verified deliveries update both public contracts through the real local co
   assert.equal(snapshot.repository.name, 'octo/hello');
   assert.equal(snapshot.repository.stars, 1);
   assert.ok(snapshot.sections.ci);
-  // Generic data only (#938): no gate verdicts, test reports or coverage, whatever the repository's CI looks like.
+  // Generic data only (#938) + Schema v6 layout v2: no gate verdicts, dead lanes/scheduled, duplicate top-level trees or inline board/details.
   assert.equal(snapshot.schema_version, 6);
-  assert.deepEqual(Object.keys(snapshot.sections).sort(), ['ci', 'issues', 'ops', 'prs', 'repo', 'scheduled']);
+  assert.equal(snapshot.layout_version, 2);
+  assert.deepEqual(Object.keys(snapshot.sections).sort(), ['ci', 'issues', 'ops', 'prs', 'repo']);
   assert.equal(snapshot.sections.ci.data.gates, undefined);
+  assert.equal(snapshot.sections.ci.data.lanes, undefined);
+  assert.equal(snapshot.issues, undefined);
+  assert.equal(snapshot.prs, undefined);
+  assert.equal(snapshot.quality.workflows, undefined);
+  assert.equal(snapshot.board, undefined);
+  assert.equal(snapshot.details, undefined);
+  const manifest = (await get('/boards/octo/hello/data/manifest.json')).data;
+  assert.ok(manifest.snapshot_etag && manifest.board_etag && manifest.details_etag);
+  assert.equal(manifest.assets['snapshot.json'], manifest.snapshot_etag);
+  assert.equal((await get('/boards/octo/hello/data/board.json')).status, 200);
+  assert.equal((await get('/boards/octo/hello/data/details.json')).status, 200);
   assert.equal((await get('/boards/octo/hello/data/history/manifest.json')).status, 200);
   assert.deepEqual((await get('/dashboard/data/index.json')).data.repos.map(r => r.fullName), ['octo/hello']);
   // The gate page's data and the E2E records are gone with them.
@@ -90,28 +105,34 @@ test('the Actions calendar groups every trigger, keeps reruns on their creation 
   state.failRunBackfill = true;
   const date = calendarRuns(state);
   await hook('calendar'); await boards.drain();
-  const read = async () => (await get('/boards/octo/hello/data/snapshot.json')).data.sections.ci.data.lanes;
-  const { zone, days, rows } = await read();
-  assert.equal(zone, 'Asia/Shanghai');
+  const readCi = async () => (await get('/boards/octo/hello/data/snapshot.json')).data.sections.ci.data;
+  const ci = await readCi();
+  assert.equal(ci.lanes, undefined, 'Schema v6 no longer duplicates legacy lanes');
+  assert.equal(ci.calendar_zone, 'Asia/Shanghai');
+  const days = ci.calendar_days;
   assert.equal(days.length, 30);
   const i = days.findIndex(day => day.date === date);
   assert.equal(i, 27);
   assert.ok(days.slice(0, i - 1).every(day => !day.collected));
   assert.ok(days.slice(i - 1).every(day => day.collected));
-  const byLane = Object.fromEntries(rows.map(row => [row.key, row.days]));
-  const ids = Object.fromEntries(rows.map(row => [row.key, row.days.flat().map(run => run.id)]));
-  assert.deepEqual(ids, { pr: [8100, 8101, 8102], merge_queue: [8103], daily: [8104, 8105],
-    release: [8106, 8107], main: [8108, 8109], other: [8110, 8111] });
-  assert.deepEqual(byLane.pr[i].map(run => run.time), ['00:00:05', '00:00:30']);
-  const [retry] = byLane.pr[i - 1];
-  assert.deepEqual([retry.name, retry.attempt, retry.conclusion, retry.duration_s, retry.time, retry.sha],
-    ['Build packages', 2, 'success', 45, '23:59:00', 'bcdef01']);
-  assert.equal(byLane.other[i][1].duration_s, null);
+  const allRunsByDay = Array.from({ length: 30 }, (_, col) => ci.catalog.flatMap(wf => wf.calendar_30d[col] || []));
+  const allIds = new Set(allRunsByDay.flat().map(r => r.id));
+  for (const id of [8100, 8101, 8102, 8103, 8104, 8105, 8106, 8107, 8108, 8109, 8110, 8111]) {
+    assert.ok(allIds.has(id), `expected run ${id} in Schema v6 panorama calendar`);
+  }
+  const retry = allRunsByDay[i - 1].find(run => run.id === 8100);
+  assert.ok(retry, 'rerun attempt 2 must stay anchored on its original creation day');
+  assert.deepEqual([retry.attempt, retry.conclusion, retry.duration_s, retry.time, retry.sha],
+    [2, 'success', 45, '23:59:00', 'bcdef01']);
+  const prRunsOnDate = allRunsByDay[i].filter(run => run.id === 8101 || run.id === 8102).sort((a, b) => a.time.localeCompare(b.time));
+  assert.deepEqual(prRunsOnDate.map(run => run.time), ['00:00:05', '00:00:30']);
+  const running = allRunsByDay[i].find(run => run.id === 8111);
+  assert.equal(running.duration_s, null);
   assert.ok(!state.requests.some(r => /actions\/runs\/(8100|8103|8111)\/artifacts/.test(r.path)));
   // Once the scan reaches repository creation, the earlier empty days are known.
   state.failRunBackfill = false;
   await hook('completed-backfill'); await boards.drain();
-  assert.ok((await read()).days.every(day => day.collected));
+  assert.ok((await readCi()).calendar_days.every(day => day.collected));
 });
 
 test('installation seeds initial collection and repositories without CI still get their community data and board', async t => {
@@ -469,4 +490,123 @@ test('dual-source workflow catalog produces Schema v6 panorama, serves redacted 
   await hook('panorama-prune');
   await boards.drain();
   assert.equal((await get(`/boards/octo/hello/data/ci/wf-${reusableItem.key}.json`)).status, 404);
+});
+
+test('public board serve negotiates precompressed .gz with zero-read 304, versioned edge caching, delivery-health cache, and fail-closed redaction fallback', async t => {
+  const rotatedSecret = 'serve_cache_rotated_secret_778899';
+  const { h, boards, hook, boardOrigin } = await publicBoardFixture(t, async input => {
+    await mkdir(input.directory + '/board/data/ci', { recursive: true });
+    await writeFile(input.directory + '/board/data/snapshot.json', JSON.stringify({
+      schema_version: 6,
+      layout_version: 2,
+      generated_at: '2026-12-16T00:00:00Z',
+      repo: input.repository.full_name,
+      repository: { name: input.repository.full_name },
+      sections: { ci: { status: 'ok', data: { workflows: [], catalog: [], padding: `${rotatedSecret} ${'P'.repeat(6000)}` } } },
+    }));
+    await writeFile(input.directory + '/board/data/board.json', JSON.stringify({
+      repo: input.repository.full_name,
+      fields: { status: { options: [] } },
+      rules: {},
+      items: Array.from({ length: 120 }, (_, idx) => ({ id: `issue:${idx}`, title: `Card ${idx} ${'Z'.repeat(40)}` })),
+    }));
+    await writeFile(input.directory + '/board/data/details.json', JSON.stringify({ 'issue:1': { body: 'short' } }));
+    await writeFile(input.directory + '/board/data/manifest.json', JSON.stringify({
+      schema: 'launchpad.board-manifest/v1',
+      repository: input.repository.full_name,
+      generated_at: '2026-12-16T00:00:00Z',
+      extensions: [],
+    }));
+    await writeFile(input.directory + '/summary.json', JSON.stringify({ fullName: input.repository.full_name }));
+  });
+
+  await hook('serve-perf-init');
+  await boards.drain();
+
+  const rawGet = (path, headers = {}) => new Promise((resolveReq, rejectReq) => {
+    const target = new URL(path, boardOrigin);
+    const req = http.request({
+      hostname: target.hostname,
+      port: target.port,
+      path: target.pathname + target.search,
+      method: 'GET',
+      headers: { Connection: 'close', ...headers },
+    }, res => {
+      const chunks = [];
+      res.on('data', c => chunks.push(c));
+      res.on('end', () => resolveReq({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
+    });
+    req.on('error', rejectReq);
+    req.end();
+  });
+
+  // 1. Direct download of precompressed .gz sidecar is strictly rejected with 404.
+  assert.equal((await rawGet('/boards/octo/hello/data/snapshot.json.gz')).status, 404);
+  assert.equal((await rawGet('/boards/octo/hello/data/board.json.gz')).status, 404);
+
+  // 2. manifest.json stays Cache-Control: no-cache and exposes asset digests.
+  const manifestRes = await rawGet('/boards/octo/hello/data/manifest.json');
+  assert.equal(manifestRes.status, 200);
+  assert.equal(manifestRes.headers['cache-control'], 'no-cache');
+  const manifest = JSON.parse(manifestRes.body.toString('utf8'));
+  assert.ok(manifest.snapshot_etag && manifest.board_etag && manifest.details_etag);
+
+  // 3. Negotiated gzip vs identity representations carry distinct RFC 9110 ETags and Vary: Accept-Encoding.
+  const versionedPath = `/boards/octo/hello/data/snapshot.json?v=${encodeURIComponent(manifest.snapshot_etag)}`;
+  const gzRes = await rawGet(versionedPath, { 'Accept-Encoding': 'gzip, deflate' });
+  assert.equal(gzRes.status, 200);
+  assert.equal(gzRes.headers['content-encoding'], 'gzip');
+  assert.equal(gzRes.headers.vary, 'Accept-Encoding');
+  assert.equal(gzRes.headers['cache-control'], 'public, max-age=300, s-maxage=300');
+  assert.equal(gzRes.headers.etag, `"${manifest.snapshot_etag}-gz"`);
+
+  const plainRes = await rawGet(versionedPath);
+  assert.equal(plainRes.status, 200);
+  assert.equal(plainRes.headers['content-encoding'], undefined);
+  assert.equal(plainRes.headers.vary, 'Accept-Encoding');
+  assert.equal(plainRes.headers['cache-control'], 'public, max-age=300, s-maxage=300');
+  assert.equal(plainRes.headers.etag, `"${manifest.snapshot_etag}"`);
+  assert.deepEqual(gunzipSync(gzRes.body), plainRes.body);
+
+  // 4. Stale or missing ?v= falls back to Cache-Control: no-cache so stale content is never edge-cached.
+  assert.equal((await rawGet('/boards/octo/hello/data/snapshot.json')).headers['cache-control'], 'no-cache');
+  assert.equal((await rawGet('/boards/octo/hello/data/snapshot.json?v=outdated-digest')).headers['cache-control'], 'no-cache');
+
+  // 5. Conditional 304 served purely from metadata cache (zero readFile / zero SHA-256 misses).
+  const before304 = getPublicBoardServeCacheStats();
+  const gz304 = await rawGet(versionedPath, { 'Accept-Encoding': 'gzip', 'If-None-Match': gzRes.headers.etag });
+  assert.equal(gz304.status, 304);
+  assert.equal(gz304.headers.etag, gzRes.headers.etag);
+  assert.equal(gz304.headers.vary, 'Accept-Encoding');
+  const plain304 = await rawGet(versionedPath, { 'If-None-Match': plainRes.headers.etag });
+  assert.equal(plain304.status, 304);
+  const after304 = getPublicBoardServeCacheStats();
+  assert.equal(after304.metaMisses, before304.metaMisses, '304 must not trigger a cache miss or re-hash');
+  assert.equal(after304.metaHits, before304.metaHits + 2, 'both gzip and plain 304 must hit metadata cache');
+
+  // 6. delivery-health.json caches in memory per store/repo/fingerprint and serves 304.
+  const dhBefore = getPublicBoardServeCacheStats();
+  const dh1 = await rawGet('/boards/octo/hello/data/delivery-health.json');
+  assert.equal(dh1.status, 200);
+  assert.equal(dh1.headers['cache-control'], 'no-cache');
+  assert.ok(dh1.headers.etag);
+  const dh2 = await rawGet('/boards/octo/hello/data/delivery-health.json', { 'If-None-Match': dh1.headers.etag });
+  assert.equal(dh2.status, 304);
+  const dhAfter = getPublicBoardServeCacheStats();
+  assert.equal(dhAfter.deliveryMisses, dhBefore.deliveryMisses + 1);
+  assert.equal(dhAfter.deliveryHits, dhBefore.deliveryHits + 1);
+
+  // 7. Adding a new credential immediately breaks fingerprint match -> bypasses .gz sidecar & edge cache and redacts live!
+  const modelId = 'z'.repeat(48);
+  await seed(h.store,
+    `INSERT INTO models(id,repository_id,api_url,model_name,api_key,version,updated_at) VALUES(?,NULL,'https://api.example','gpt',?,1,?)`,
+    modelId, h.store.secrets.seal({ value: rotatedSecret }, `model:${modelId}`), new Date().toISOString(),
+  );
+  const fallbackRes = await rawGet(versionedPath, { 'Accept-Encoding': 'gzip' });
+  assert.equal(fallbackRes.status, 200);
+  assert.equal(fallbackRes.headers['content-encoding'], undefined, 'fingerprint mismatch must not send precompressed .gz');
+  assert.equal(fallbackRes.headers['cache-control'], 'no-cache', 'fingerprint mismatch must not emit public edge max-age');
+  const fallbackText = fallbackRes.body.toString('utf8');
+  assert.ok(!fallbackText.includes(rotatedSecret), 'live redaction fallback must scrub newly registered credential');
+  assert.ok(fallbackText.includes('[REDACTED]'));
 });

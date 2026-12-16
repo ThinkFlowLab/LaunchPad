@@ -16,7 +16,7 @@ async function fixture(t) {
 test('CI reuse keeps shards referenced by any line and excludes removed workflows and lines', async t => {
   const { prev, stage, snapshot, ci } = await fixture(t);
   for (const line of ['release', 'retired']) await mkdir(join(ci, line), { recursive: true });
-  for (const path of ['wf-1.json', 'wf-2.json', 'release/wf-1.json', 'retired/wf-1.json']) {
+  for (const path of ['wf-1.json', 'wf-1.json.gz', 'wf-2.json', 'wf-2.json.gz', 'release/wf-1.json', 'release/wf-1.json.gz', 'retired/wf-1.json', 'retired/wf-1.json.gz']) {
     await writeFile(join(ci, path), '{}');
   }
   await writeFile(join(prev, 'board/data/other.json'), '{}');
@@ -28,7 +28,13 @@ test('CI reuse keeps shards referenced by any line and excludes removed workflow
   }));
   const skip = new Set(['board/apps/disabled']);
   await addObsoleteCiShards(skip, prev, stage);
-  assert.deepEqual(skip, new Set(['board/apps/disabled', 'board/data/ci/wf-2.json', 'board/data/ci/retired/wf-1.json']));
+  assert.deepEqual(skip, new Set([
+    'board/apps/disabled',
+    'board/data/ci/wf-2.json',
+    'board/data/ci/wf-2.json.gz',
+    'board/data/ci/retired/wf-1.json',
+    'board/data/ci/retired/wf-1.json.gz',
+  ]));
 });
 
 test('missing, malformed and pre-v6 snapshots preserve shards while an empty v6+ catalog retires them', async t => {

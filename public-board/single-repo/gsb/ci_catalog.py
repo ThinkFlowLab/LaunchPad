@@ -24,6 +24,9 @@ DISABLED_STATES = ("disabled_inactivity", "disabled_manually", "disabled_fork", 
 MAX_CALENDAR_CELL_RUNS = 24
 MAX_SHARD_RUNS = 100
 MAX_JOB_HEALTH_RUNS = 60
+MAX_ACTIVE_BRANCHES = 15
+MAX_EVENT_BRANCH_SUMMARY = 15
+MAX_SHARD_BRANCHES = 30
 
 
 def _norm_path(value: str | None) -> str:
@@ -755,16 +758,18 @@ def build_ci_panorama_and_shards(
             "failing_jobs": failing_jobs,
         }
 
-        # Active branches summary (30d runs).
+        # Active branches summary (30d runs), prioritized and bounded to prevent ephemeral PR branches
+        # from bloating snapshot.json or stalling panorama DOM rendering.
         by_branch: dict[str, list[dict]] = {}
         for r in runs_30d:
             br = r.get("branch") or "(未知分支)"
             by_branch.setdefault(br, []).append(r)
-        active_branches = []
+        active_branches_ranked = []
         for br, br_runs in by_branch.items():
             b_stats = _rate_stats(br_runs, now)
             b_streak, b_latest, _, _, _ = _failure_streak(br_runs, history)
-            active_branches.append({
+            has_non_pr = any(r.get("event") not in PR_EVENTS for r in br_runs)
+            active_branches_ranked.append(({
                 "branch": br,
                 "total": b_stats["total"],
                 "success": b_stats["success"],
@@ -773,10 +778,20 @@ def build_ci_panorama_and_shards(
                 "success_rate": b_stats["success_rate"],
                 "failure_streak": b_streak,
                 "latest_conclusion": b_latest,
-            })
-        active_branches.sort(key=lambda b: (b["branch"] != line_ref, -b["total"], b["branch"]))
+            }, has_non_pr))
+        active_branches_ranked.sort(key=lambda item: (
+            item[0]["branch"] != line_ref,
+            not (item[1] and item[0]["failure_streak"] > 0),
+            not item[1],
+            not (item[0]["failure_streak"] > 0),
+            -item[0]["total"],
+            item[0]["branch"],
+        ))
+        active_branches = [item[0] for item in active_branches_ranked[:MAX_ACTIVE_BRANCHES]]
+        shard_branches = [item[0] for item in active_branches_ranked[:MAX_SHARD_BRANCHES]]
 
-        # Event x Branch summary (for inline Tree-Grid expansion in panorama calendar).
+        # Event x Branch summary (for inline Tree-Grid expansion in panorama calendar),
+        # keeping default/long-lived/alerting branches first and capping total rows.
         by_ev_br: dict[tuple[str, str], list[dict]] = {}
         for r in runs_30d:
             pair = (r.get("event") or "unknown", r.get("branch") or "(未知分支)")
@@ -808,7 +823,17 @@ def build_ci_panorama_and_shards(
                 "failing_jobs": eb_failing_jobs[:3],
                 "recent_fail_dates": list(reversed(fail_dates)),
             })
-        event_branch_summary.sort(key=lambda x: (-x["failure_streak"], event_priority.get(x["event"], 9), x["branch"] != line_ref, -x["total"], x["branch"]))
+        event_branch_summary.sort(key=lambda x: (
+            not (x["branch"] == line_ref and x["failure_streak"] > 0),
+            not (x["event"] not in PR_EVENTS and x["failure_streak"] > 0),
+            x["branch"] != line_ref,
+            x["event"] in PR_EVENTS,
+            -x["failure_streak"],
+            event_priority.get(x["event"], 9),
+            -x["total"],
+            x["branch"],
+        ))
+        event_branch_summary = event_branch_summary[:MAX_EVENT_BRANCH_SUMMARY]
 
         # Schedule & overdue detection grounded in real YAML cron expressions.
         yaml_schedules = []
@@ -965,7 +990,7 @@ def build_ci_panorama_and_shards(
                 "schedule_status": shard_schedule_status,
                 "health": health,
             },
-            "branches": active_branches,
+            "branches": shard_branches,
             "events": all_events,
             "stats_30d": stats_30d,
             "default_branch_streak": default_branch_streak,

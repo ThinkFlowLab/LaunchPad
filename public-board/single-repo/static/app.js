@@ -56,7 +56,30 @@
   const VIEW_KEY = 'gsb.list.view', LINE_KEY = 'gsb.line';
   const loadViews = () => { try { return { issues: 'table', prs: 'table', ...JSON.parse(localStorage.getItem(VIEW_KEY) || '{}') }; } catch (e) { return { issues: 'table', prs: 'table' }; } };
   const loadLine = () => { try { return localStorage.getItem(LINE_KEY); } catch (e) { return null; } };
-  const STATE = { snap: null, manifest: null, delivery: null, manifestLoaded: false, status: null, tab: 'overview', hashSection: null, ext: {}, views: loadViews(), line: loadLine(), sort: {}, filters: { issueQ: '', issueLabel: '', issueAssignee: '', runBranch: '' }, ageFilter: { issues: null, prs: null }, pollTimer: null };
+  const STATE = {
+    snap: null,
+    snapVersion: null,
+    manifest: null,
+    delivery: null,
+    deliveryLoadedAt: 0,
+    manifestLoaded: false,
+    status: null,
+    tab: 'overview',
+    hashSection: null,
+    ext: {},
+    views: loadViews(),
+    line: loadLine(),
+    sort: {},
+    filters: { issueQ: '', issueLabel: '', issueAssignee: '', runBranch: '' },
+    ageFilter: { issues: null, prs: null },
+    pollTimer: null,
+    inFlight: null,
+    pendingForce: false,
+    pendingReload: false,
+    lastLoadStartedAt: 0,
+    errorStreak: 0,
+    clientError: null,
+  };
 
   // ------------------------------------------------------------ components
   const badge = (text, tone = '', extra = '') => `<span class="badge ${tone}"${extra}>${esc(text)}</span>`;
@@ -1013,35 +1036,55 @@
     }
   }
 
+  const isExtensionTab = (tabId = STATE.tab) => manifestExtensions().some((e) => e.slug === tabId);
+  const desiredSnapshotVersion = (manifest = STATE.manifest) => {
+    const etag = typeof manifest?.snapshot_etag === 'string' ? manifest.snapshot_etag.trim() : '';
+    if (etag) return etag;
+    return typeof manifest?.generated_at === 'string' && manifest.generated_at ? manifest.generated_at : null;
+  };
+  const snapshotUrlFor = (manifest = STATE.manifest) => {
+    const etag = typeof manifest?.snapshot_etag === 'string' ? manifest.snapshot_etag.trim() : '';
+    return etag ? `./data/snapshot.json?v=${encodeURIComponent(etag)}` : './data/snapshot.json';
+  };
+
   function renderShell() {
-    const snap=STATE.snap, btn=$('#refresh-btn'), banner=$('#global-banner');
+    const snap = STATE.snap, manifest = STATE.manifest, btn = $('#refresh-btn'), banner = $('#global-banner');
     const tabs = syncTabNav();
     if (!tabs.some((t) => t.id === STATE.tab)) {
       STATE.tab = tabs[0]?.id || 'overview';
       if (STATE.manifestLoaded && location.hash) history.replaceState(history.state, '', location.pathname + location.search + '#' + STATE.tab);
     }
-    btn.disabled=!!STATE.status?.refreshing;
-    btn.textContent=btn.disabled?'读取中…':'刷新视图';
-    if(snap){
-      $('#repo-link').textContent=snap.repo;$('#repo-link').href=snap.repo_url;
-      const label=STATE.manifest?.title_label || snap.deployment?.label;
+    btn.disabled = !!STATE.status?.refreshing;
+    btn.textContent = btn.disabled ? '读取中…' : '刷新视图';
+    const repoName = snap?.repo || manifest?.repository || null;
+    const repoUrl = snap?.repo_url || (repoName ? `https://github.com/${repoName}` : null);
+    const generatedAt = snap?.generated_at || manifest?.generated_at || null;
+    if (repoName) {
+      $('#repo-link').textContent = repoName;
+      if (repoUrl) $('#repo-link').href = repoUrl;
+      $('#repo-link').title = repoName;
+      const label = manifest?.title_label || snap?.deployment?.label;
       const brandTitle = $('.brand-title');
-      brandTitle.textContent=label ? label+' · GitHub 状态看板' : 'GitHub 状态看板';
-      brandTitle.title=brandTitle.textContent;
-      document.title=snap.repo+' · '+brandTitle.textContent;
-      $('#meta').textContent=date(snap.generated_at);
-      $('#meta').dateTime=snap.generated_at;
-      $('#meta').title='按浏览器时区显示';
-      $('#repo-link').title=snap.repo;
+      brandTitle.textContent = label ? label + ' · GitHub 状态看板' : 'GitHub 状态看板';
+      brandTitle.title = brandTitle.textContent;
+      document.title = repoName + ' · ' + brandTitle.textContent;
+    }
+    if (generatedAt) {
+      $('#meta').textContent = date(generatedAt);
+      $('#meta').dateTime = generatedAt;
+      $('#meta').title = '按浏览器时区显示';
+    } else if (STATE.manifestLoaded) {
+      $('#meta').textContent = '等待采集';
+      $('#meta').removeAttribute('datetime');
     }
     // A quiet collection keeps the snapshot's time, a new UTC day rebuilds it, and the bot collects at
     // least every eight hours: an older snapshot means collection has stopped.
-    const stale=snap && Date.now()-new Date(snap.generated_at)>36*3600000;
-    const message=STATE.clientError || [...(snap?.notices||[]).map(n=>n.message).filter(message=>message !== '部分补充信息不可读取，请以 GitHub 原页面为准。'), ...(stale?['快照超过 36 小时未更新，采集可能已停止；当前显示最后一次发布的数据。']:[])].join(' ');
-    banner.className='banner '+(message?'warn':'hidden');banner.textContent=message;
-    document.querySelectorAll('#tabs a').forEach(a=>{
-      const active=a.dataset.tab===STATE.tab;a.classList.toggle('active',active);
-      if(active)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current');
+    const stale = Boolean(generatedAt && Date.now() - new Date(generatedAt).getTime() > 36 * 3600000);
+    const message = STATE.clientError || [...(snap?.notices || []).map((notice) => notice.message).filter((msg) => msg !== '部分补充信息不可读取，请以 GitHub 原页面为准。'), ...(stale ? ['快照超过 36 小时未更新，采集可能已停止；当前显示最后一次发布的数据。'] : [])].join(' ');
+    banner.className = 'banner ' + (message ? 'warn' : 'hidden'); banner.textContent = message;
+    document.querySelectorAll('#tabs a').forEach((a) => {
+      const active = a.dataset.tab === STATE.tab; a.classList.toggle('active', active);
+      if (active) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
     });
   }
 
@@ -1124,25 +1167,29 @@
     const snap = STATE.snap;
     const enabledSet = new Set(visibleTabs().map((t) => t.id));
     const render = (id, fn) => { const el = $(`#tab-${id}`); if (el) el.innerHTML = fn(); };
-    if (!snap) {
-      ['overview', 'issues', 'prs', 'ci'].forEach((id) => render(id, () => `<div class="skeleton">${STATE.status?.refreshing ? '<span class="spinner"></span>采集中…' : '暂无数据'}</div>`));
-      return;
-    }
     document.querySelectorAll('.tab').forEach((t) => {
       const id = t.id.replace(/^tab-/, '');
       t.hidden = !enabledSet.has(id);
       t.classList.toggle('active', enabledSet.has(id) && t.id === `tab-${STATE.tab}`);
     });
+    for (const extMeta of manifestExtensions()) {
+      if (!enabledSet.has(extMeta.slug)) continue;
+      renderSingleExtension(extMeta);
+    }
+    if (!snap) {
+      const loadingBuiltin = Boolean(STATE.inFlight && !isExtensionTab(STATE.tab));
+      ['overview', 'issues', 'prs', 'ci'].forEach((id) => {
+        if (!enabledSet.has(id)) return;
+        render(id, () => `<div class="skeleton">${STATE.status?.refreshing || loadingBuiltin ? '<span class="spinner"></span>载入快照中…' : '暂无数据'}</div>`);
+      });
+      return;
+    }
     // One tab's render bug must not blank the others: each tab is isolated and shows its own error.
     const safe = (id, fn) => { if (!enabledSet.has(id)) return; try { render(id, fn); } catch (err) { console.error(err); render(id, () => `<div class="banner error"><span class="icon">⛔</span><div><div class="title">该标签页渲染出错</div><div class="mono">${esc(err && err.stack ? err.stack.split('\n').slice(0, 2).join(' | ') : String(err))}</div><div class="hint">其他标签页不受影响；请把这行反馈给维护者。</div></div></div>`); } };
     safe('overview', () => renderOverview(snap));
     safe('issues', () => renderIssues(snap.sections.issues));
     safe('prs', () => renderPRs(snap.sections.prs));
     renderCiTab();
-    for (const extMeta of manifestExtensions()) {
-      if (!enabledSet.has(extMeta.slug)) continue;
-      renderSingleExtension(extMeta);
-    }
     restoreCalendarOffset();
     try { if (window.GSBBoard) window.GSBBoard.onSnapshot(snap); } catch (err) { console.error(err); }
     mountBoard();
@@ -1156,62 +1203,150 @@
   // ------------------------------------------------------------ data flow
   // Every request has a hard timeout and every code path ends in schedulePoll(), so a hung
   // request, a proxy that drops a response, or a render exception can never freeze the page
-  // in the "采集中" state: the worst case is a visible error banner plus a retry a few seconds later.
+  // in the "采集中" state: the worst case is a visible error banner plus an exponential-backoff retry.
   const FETCH_TIMEOUT_MS = 20000;
+  const POLL_INTERVAL_MS = 60000;
+  const VISIBILITY_DEBOUNCE_MS = 15000;
+  const RETRY_BACKOFF_MS = [5000, 15000, 30000, 60000];
+
   async function fetchJson(url, opts = {}) {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
     try {
-      const res = await fetch(url, { cache: 'no-store', ...opts, signal: ctrl.signal });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const res = await fetch(url, { cache: 'no-cache', ...opts, signal: ctrl.signal });
+      if (!res.ok) {
+        const err = new Error(`HTTP ${res.status}`);
+        err.status = res.status;
+        throw err;
+      }
       return await res.json();
     } finally {
       clearTimeout(timer);
     }
   }
-  async function load() {
+
+  async function runLoad(force) {
+    STATE.lastLoadStartedAt = Date.now();
+    const hadError = Boolean(STATE.clientError);
+    const prevManifestSig = STATE.manifest ? JSON.stringify(STATE.manifest) : '';
+    const prevDeliverySig = STATE.delivery ? JSON.stringify(STATE.delivery) : '';
+    let shouldRenderTabs = Boolean(force || hadError || !STATE.manifestLoaded);
+
     try {
-      const ts = Date.now();
-      const [doc, manifest, delivery] = await Promise.all([
-        fetchJson('./data/snapshot.json?ts=' + ts),
+      // 1. Lightweight manifest probe (~2 KB, ETag / 304 via cache: 'no-cache').
+      let manifest = null;
+      try {
+        const doc = await fetchJson('./data/manifest.json', { cache: 'no-cache' });
+        manifest = doc && typeof doc === 'object' && !Array.isArray(doc) ? doc : null;
+      } catch (err) {
         // Older snapshots predating manifest.json return 404; fall back cleanly to the default 4 built-in tabs.
-        fetchJson('./data/manifest.json?ts=' + ts).catch(() => null),
-        // Optional sanitized delivery health companion file from control plane.
-        fetchJson('./data/delivery-health.json?ts=' + ts).catch(() => null),
-      ]);
-      if(!doc.sections || !doc.board)throw new Error('快照格式尚未更新，请稍后刷新');
-      STATE.snap=doc;
-      STATE.manifest=manifest && typeof manifest === 'object' ? manifest : null;
-      STATE.delivery=delivery && typeof delivery === 'object' ? delivery : (doc.delivery_health || null);
-      STATE.manifestLoaded=true;
-      STATE.tab=activeTab();
-      STATE.status={refreshing:false};
-      window.GSBLocalBoard?.setSnapshot(doc);
+        if (err && err.status === 404) {
+          manifest = null;
+        } else {
+          throw err;
+        }
+      }
+
+      STATE.manifest = manifest;
+      STATE.manifestLoaded = true;
+      const nextManifestSig = manifest ? JSON.stringify(manifest) : '';
+      if (nextManifestSig !== prevManifestSig) shouldRenderTabs = true;
+      STATE.tab = activeTab();
+
+      // 2. Custom static-site extension tabs render directly from manifest.json without fetching snapshot.json or delivery-health.json.
+      if (!isExtensionTab(STATE.tab)) {
+        const desired = desiredSnapshotVersion(manifest);
+        const needSnapshot = force || !STATE.snap || !desired || STATE.snapVersion !== desired;
+        const needDelivery = force || !STATE.delivery || needSnapshot || (Date.now() - STATE.deliveryLoadedAt >= POLL_INTERVAL_MS);
+
+        if (needSnapshot) {
+          const snapUrl = snapshotUrlFor(manifest);
+          const snapCache = !force && snapUrl.includes('?v=') ? 'default' : 'no-cache';
+          const [doc, delivery] = await Promise.all([
+            fetchJson(snapUrl, { cache: snapCache }),
+            needDelivery ? fetchJson('./data/delivery-health.json', { cache: 'no-cache' }).catch(() => null) : Promise.resolve(undefined),
+          ]);
+          if (!doc || typeof doc !== 'object' || !doc.sections) throw new Error('快照格式尚未更新，请稍后刷新');
+          STATE.snap = doc;
+          STATE.snapVersion = (typeof manifest?.snapshot_etag === 'string' && manifest.snapshot_etag.trim())
+            ? manifest.snapshot_etag.trim()
+            : (doc.generated_at || null);
+          if (delivery !== undefined) {
+            STATE.delivery = delivery && typeof delivery === 'object' ? delivery : (doc.delivery_health || null);
+            STATE.deliveryLoadedAt = Date.now();
+          }
+          window.GSBLocalBoard?.setSnapshot(doc, manifest);
+          shouldRenderTabs = true;
+        } else if (needDelivery) {
+          const delivery = await fetchJson('./data/delivery-health.json', { cache: 'no-cache' }).catch(() => null);
+          if (delivery && typeof delivery === 'object') {
+            STATE.delivery = delivery;
+            STATE.deliveryLoadedAt = Date.now();
+            if (JSON.stringify(delivery) !== prevDeliverySig) shouldRenderTabs = true;
+          }
+        }
+      } else if (STATE.snap) {
+        window.GSBLocalBoard?.setSnapshot(STATE.snap, manifest);
+      }
+
+      STATE.status = { refreshing: false };
       STATE.clientError = null;
+      STATE.errorStreak = 0;
     } catch (err) {
-      STATE.clientError = err.name === 'AbortError'
+      STATE.errorStreak = Math.min((STATE.errorStreak || 0) + 1, RETRY_BACKOFF_MS.length);
+      STATE.clientError = err?.name === 'AbortError'
         ? `读取静态快照超时（${FETCH_TIMEOUT_MS / 1000} 秒），已保留当前数据`
-        : `无法读取快照：${err.message}，已保留当前数据`;
+        : `无法读取快照：${err?.message || err}，已保留当前数据`;
       STATE.status = { ...(STATE.status || {}), refreshing: false };
     }
     try {
-      renderAll();
+      if (shouldRenderTabs) renderAll();
+      else renderShell();
     } catch (err) {
       showRenderError(err);
     }
     schedulePoll();
   }
+
+  function load(opts = {}) {
+    const force = Boolean(opts && opts.force);
+    const ensureBuiltin = Boolean(opts && opts.ensureBuiltin);
+    if (STATE.inFlight) {
+      if (force) STATE.pendingForce = true;
+      else if (ensureBuiltin) STATE.pendingReload = true;
+      return STATE.inFlight;
+    }
+    const p = runLoad(force).finally(() => {
+      STATE.inFlight = null;
+      if (STATE.pendingForce || STATE.pendingReload) {
+        const nextForce = STATE.pendingForce;
+        STATE.pendingForce = false;
+        STATE.pendingReload = false;
+        void load({ force: nextForce });
+      }
+    });
+    STATE.inFlight = p;
+    return p;
+  }
+
   function schedulePoll() {
     clearTimeout(STATE.pollTimer);
+    STATE.pollTimer = null;
+    if (typeof document !== 'undefined' && document.hidden) return;
     const st = STATE.status || {};
-    // Quick retry after a client-side failure; 3s while a refresh runs; otherwise 60s to pick up auto refreshes.
-    const delay = STATE.clientError ? 5000 : st.refreshing ? 3000 : 60000;
-    STATE.pollTimer = setTimeout(load, delay);
+    let delay = POLL_INTERVAL_MS;
+    if (STATE.clientError) {
+      const idx = Math.min(Math.max((STATE.errorStreak || 1) - 1, 0), RETRY_BACKOFF_MS.length - 1);
+      delay = RETRY_BACKOFF_MS[idx];
+    } else if (st.refreshing) {
+      delay = 3000;
+    }
+    STATE.pollTimer = setTimeout(() => { void load({ force: false }); }, delay);
   }
   async function refresh() {
-    if(STATE.status?.refreshing)return;
-    STATE.status={refreshing:true};renderShell();
-    await load();
+    if (STATE.status?.refreshing) return;
+    STATE.status = { refreshing: true }; renderShell();
+    await load({ force: true });
   }
   function showRenderError(err) {
     const banner = $('#global-banner');
@@ -1280,8 +1415,22 @@
     if (again && again.tagName === 'INPUT') { again.focus(); try { again.setSelectionRange(pos, pos); } catch (e) { /* select elements */ } }
   });
   $('#refresh-btn').addEventListener('click', refresh);
-  // Browsers throttle timers in background tabs; re-sync as soon as the tab is visible again.
-  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { clearTimeout(STATE.pollTimer); load(); } });
+  // Pause polling while hidden; re-sync on visibility return with in-flight deduplication and minimum interval debounce.
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden || document.visibilityState !== 'visible') {
+      clearTimeout(STATE.pollTimer);
+      STATE.pollTimer = null;
+      return;
+    }
+    clearTimeout(STATE.pollTimer);
+    STATE.pollTimer = null;
+    if (STATE.inFlight) return;
+    if (Date.now() - STATE.lastLoadStartedAt >= VISIBILITY_DEBOUNCE_MS) {
+      void load({ force: false });
+    } else {
+      schedulePoll();
+    }
+  });
 
   window.addEventListener('message', (ev) => {
     if (ev.origin !== location.origin || !window.GSBStaticTab?.parseStaticTabMessage) return;
@@ -1327,13 +1476,20 @@
   function onLocationRouteChange() {
     STATE.tab = activeTab();
     renderShell();
-    mountBoard();
+    const activeExt = manifestExtensions().find((e) => e.slug === STATE.tab);
+    const desired = desiredSnapshotVersion(STATE.manifest);
+    const needsBuiltinSnapshot = !activeExt && (!STATE.snap || (desired && STATE.snapVersion !== desired));
+    if (needsBuiltinSnapshot) {
+      void load({ force: false, ensureBuiltin: true });
+      renderTabs();
+      return;
+    }
     document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', !t.hidden && t.id === `tab-${STATE.tab}`));
+    mountBoard();
     if (STATE.tab === 'ci' && STATE.snap) {
       panoramaScrollOffset = null;
       renderCiTab();
     }
-    const activeExt = manifestExtensions().find((e) => e.slug === STATE.tab);
     if (activeExt) {
       renderSingleExtension(activeExt);
     }
@@ -1405,9 +1561,9 @@
     ev.preventDefault();
     sector.dispatchEvent(new MouseEvent('click', { bubbles: true }));
   });
-  // Shared helpers for the board module (static/board.js).
-  window.GSB = { esc, ago, days, date, n, badge, labelChips, link, codeify, conclusionBadge, tip, empty, kv, CONCLUSION_NAME, refresh, snapshot:()=>STATE.snap, ageBucketOf, AGE_BUCKETS, ageFilter:()=>STATE.ageFilter, setAgeFilter };
+  // Shared helpers for the board and CI modules (static/board.js, static/board-local.js, static/ci-view.js).
+  window.GSB = { esc, ago, days, date, n, badge, labelChips, link, codeify, conclusionBadge, tip, empty, kv, CONCLUSION_NAME, refresh, snapshot: () => STATE.snap, manifest: () => STATE.manifest, ageBucketOf, AGE_BUCKETS, ageFilter: () => STATE.ageFilter, setAgeFilter };
   window.GSBCiView?.bindEvents?.(() => renderCiTab);
   STATE.tab = activeTab();
-  load();
+  load({ force: false });
 })();

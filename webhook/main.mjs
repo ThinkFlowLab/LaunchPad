@@ -63,19 +63,50 @@ export function createWebhookProxy({ upstreamHost = 'bot', upstreamPort = 8791, 
   const activeUpgrades = new Set();
 
   const proxy = httpImpl.createServer((req, res) => {
+    let upstreamRes = null;
+    let clientAborted = false;
     const upstream = httpImpl.request(
       { host: upstreamHost, port: upstreamPort, method: req.method, path: req.url, headers: req.headers, timeout: 120000 },
       response => {
+        upstreamRes = response;
+        if (clientAborted || res.destroyed) {
+          response.destroy();
+          return;
+        }
+        response.on('error', () => {
+          if (clientAborted || res.destroyed) return;
+          if (!res.headersSent) {
+            res.writeHead(502);
+            res.end();
+          } else {
+            res.destroy();
+          }
+        });
         res.writeHead(response.statusCode, response.headers);
         response.pipe(res);
       },
     );
+    const abortUpstream = () => {
+      if (clientAborted) return;
+      clientAborted = true;
+      if (upstreamRes && !upstreamRes.destroyed) upstreamRes.destroy();
+      if (!upstream.destroyed) upstream.destroy();
+    };
     upstream.on('timeout', () => upstream.destroy());
     upstream.on('error', () => {
-      if (!res.headersSent) res.writeHead(502);
-      res.end();
+      if (clientAborted || res.destroyed) return;
+      if (!res.headersSent) {
+        res.writeHead(502);
+        res.end();
+      } else if (!res.writableEnded) {
+        res.destroy();
+      }
     });
-    req.on('aborted', () => upstream.destroy());
+    req.on('aborted', abortUpstream);
+    res.on('error', abortUpstream);
+    res.on('close', () => {
+      if (!res.writableEnded || !res.writableFinished) abortUpstream();
+    });
     req.pipe(upstream);
   });
 

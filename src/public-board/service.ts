@@ -483,12 +483,20 @@ export class PublicBoards {
     overrideExt?: { slug: string; lastCollectedAt: number; lastStatus: string; lastError: string | null },
   ): Promise<void> {
     let generatedAt: string | null = null;
-    for (const dir of [stagingDir, snapshotSourceDir]) {
-      if (!dir) continue;
+    const candidates: Array<{ dir: string; file: string }> = [
+      { dir: stagingDir, file: 'board/data/snapshot.json' },
+      ...(snapshotSourceDir
+        ? [
+            { dir: snapshotSourceDir, file: 'board/data/manifest.json' },
+            { dir: snapshotSourceDir, file: 'board/data/snapshot.json' },
+          ]
+        : []),
+    ];
+    for (const { dir, file } of candidates) {
       try {
-        const snap = JSON.parse(await readFile(join(dir, 'board/data/snapshot.json'), 'utf8'));
-        if (typeof snap?.generated_at === 'string') {
-          generatedAt = snap.generated_at;
+        const doc = JSON.parse(await readFile(join(dir, file), 'utf8'));
+        if (typeof doc?.generated_at === 'string' && doc.generated_at) {
+          generatedAt = doc.generated_at;
           break;
         }
       } catch { /* try next candidate */ }

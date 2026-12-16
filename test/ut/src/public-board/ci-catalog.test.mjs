@@ -237,3 +237,226 @@ with tempfile.TemporaryDirectory() as tmp:
   assert.ok(panorama.topology.disabled_summary.some((d) => d.key === '50'));
   assert.equal(panorama.workflow_shards['20'], './data/ci/wf-20.json');
 });
+
+test('ci_catalog caps active_branches, event_branch_summary and shard branches while prioritizing default, long-lived and alerting branches', () => {
+  const script = `
+from datetime import datetime, timezone
+from pathlib import Path
+import tempfile
+from gsb.history import History
+from gsb.ci_catalog import (
+    MAX_ACTIVE_BRANCHES,
+    MAX_EVENT_BRANCH_SUMMARY,
+    MAX_SHARD_BRANCHES,
+    build_ci_panorama_and_shards,
+)
+
+payload = json.load(sys.stdin)
+now = datetime(2026, 12, 11, 12, 0, 0, tzinfo=timezone.utc)
+
+with tempfile.TemporaryDirectory() as tmp:
+    history = History(Path(tmp))
+    for run in payload["runs"]:
+        history.put("runs", run)
+    index = {row["id"]: row for _, row in history.rows("runs")}
+    panorama, shards = build_ci_panorama_and_shards(
+        repo="octo/hello",
+        repo_url="https://github.com/octo/hello",
+        line_key="main",
+        line_ref="main",
+        is_default_line=True,
+        default_branch="main",
+        history=history,
+        line_index=index,
+        workflow_catalog_doc=payload["workflow_catalog"],
+        workflow_defs_doc={},
+        required_checks=[],
+        now=now,
+        collected_since="2026-11-01T00:00:00Z",
+        backfill_runs_complete=True,
+        generated_at="2026-12-11T12:00:00Z",
+    )
+    print(json.dumps({
+        "limits": {
+            "active": MAX_ACTIVE_BRANCHES,
+            "event_branch": MAX_EVENT_BRANCH_SUMMARY,
+            "shard": MAX_SHARD_BRANCHES,
+        },
+        "item": panorama["catalog"][0],
+        "shard_branches": shards["data/ci/wf-10.json"]["branches"],
+    }))
+`;
+
+  const runs = [];
+  let nextId = 1;
+  const addRun = (event, branch, conclusion, hour = 10) => {
+    const id = nextId++;
+    const ts = `2026-12-10T${String(hour % 24).padStart(2, '0')}:00:00Z`;
+    runs.push({
+      id,
+      attempt: 1,
+      workflow_id: 10,
+      name: 'CI',
+      title: `CI #${id}`,
+      channel: 'ci',
+      event,
+      branch,
+      sha: `${id}${'a'.repeat(40)}`.slice(0, 40),
+      status: 'completed',
+      conclusion,
+      created_at: ts,
+      started_at: ts,
+      updated_at: ts,
+      duration_s: 60,
+      url: `https://github.com/octo/hello/actions/runs/${id}`,
+      pull_requests: [],
+      jobs: [],
+      jobs_status: 'available',
+    });
+  };
+
+  // Default branch + long-lived release branch + alerting PR branch + 50 ephemeral PR branches.
+  addRun('push', 'main', 'success', 12);
+  addRun('push', 'release/2.0', 'failure', 11);
+  addRun('workflow_dispatch', 'develop', 'success', 9);
+  addRun('pull_request', 'pr/failing-hotfix', 'failure', 8);
+  for (let i = 0; i < 50; i++) {
+    const count = i === 0 ? 5 : 1;
+    for (let c = 0; c < count; c++) {
+      addRun('pull_request', `pr/temp-${String(i).padStart(2, '0')}`, 'success', (i + c) % 24);
+    }
+  }
+
+  const out = runPython(script, {
+    workflow_catalog: {
+      schema: 1,
+      fetched: true,
+      workflows: [{ id: 10, name: 'CI', path: '.github/workflows/ci.yml', state: 'active', html_url: 'https://github.com/octo/hello/actions/workflows/ci.yml' }],
+    },
+    runs,
+  });
+
+  assert.equal(out.item.active_branches.length, out.limits.active);
+  assert.equal(out.item.event_branch_summary.length, out.limits.event_branch);
+  assert.equal(out.shard_branches.length, out.limits.shard);
+
+  const activeNames = out.item.active_branches.map(b => b.branch);
+  assert.equal(activeNames[0], 'main', 'default branch must stay first');
+  assert.ok(activeNames.includes('release/2.0'), 'long-lived failing non-PR branch must be preserved');
+  assert.ok(activeNames.includes('develop'), 'long-lived non-PR branch must be preserved');
+  assert.ok(activeNames.includes('pr/failing-hotfix'), 'alerting branch must be preserved');
+  assert.ok(activeNames.includes('pr/temp-00'), 'most active PR branch must be preserved');
+
+  const evBrKeys = out.item.event_branch_summary.map(x => `${x.event}:${x.branch}`);
+  assert.ok(evBrKeys.includes('push:main'));
+  assert.ok(evBrKeys.includes('push:release/2.0'));
+  assert.ok(evBrKeys.includes('workflow_dispatch:develop'));
+  assert.ok(evBrKeys.includes('pull_request:pr/failing-hotfix'));
+});
+
+test('incremental_project layout v2 strips dead/duplicate fields and bodies from snapshot.json and splits board.json and details.json', () => {
+  const script = `
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+import tempfile
+from gsb.config import Config
+from gsb.history import History
+from gsb.incremental_project import SCHEMA_VERSION, SNAPSHOT_LAYOUT_VERSION, build_snapshot_bundle
+
+now = datetime(2026, 12, 11, 12, 0, 0, tzinfo=timezone.utc)
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    history = History(root)
+    history.put("issues", {
+        "number": 7, "title": "Huge issue", "url": "https://github.com/octo/hello/issues/7",
+        "state": "open", "author": "alice", "labels": [{"name": "bug", "color": "d73a4a"}],
+        "assignees": ["bob"], "milestone": None, "comments": 1,
+        "created_at": "2026-10-01T00:00:00Z", "updated_at": "2026-10-02T00:00:00Z",
+        "closed_at": None, "body": "LONG_ISSUE_MARKDOWN_BODY_" + ("x" * 2000), "reactions": 0,
+    })
+    history.put("prs", {
+        "number": 12, "title": "Fix #7", "url": "https://github.com/octo/hello/pull/12",
+        "state": "open", "draft": False, "author": "carol", "labels": [], "assignees": [],
+        "requested_reviewers": [], "base": "main", "head": "fix-7", "head_repo": "octo/hello",
+        "head_sha": "a" * 40, "created_at": "2026-12-10T00:00:00Z", "updated_at": "2026-12-10T01:00:00Z",
+        "merged_at": None, "closed_at": None, "comments": 0, "review_decision": "NONE",
+        "mergeable": "MERGEABLE", "reviews": [], "ci": {"state": "success", "checks": []},
+        "linked_issues": [7], "body": "LONG_PR_MARKDOWN_BODY_" + ("y" * 2000),
+    })
+    history.put("runs", {
+        "id": 500, "attempt": 1, "workflow_id": 10, "name": "Nightly", "title": "Nightly #500",
+        "channel": "daily", "event": "schedule", "branch": "main", "sha": "a" * 40,
+        "status": "completed", "conclusion": "success",
+        "created_at": "2026-12-11T02:00:00Z", "started_at": "2026-12-11T02:00:00Z",
+        "updated_at": "2026-12-11T02:05:00Z", "duration_s": 300,
+        "url": "https://github.com/octo/hello/actions/runs/500",
+        "pull_requests": [], "jobs": [], "jobs_status": "available",
+    })
+    (root / ".sync").mkdir(parents=True, exist_ok=True)
+    (root / ".sync/supplements.json").write_text(json.dumps({
+        "day": "2026-12-11",
+        "ops": {"status": "ok", "data": {}, "notes": [], "error": None},
+    }), encoding="utf-8")
+    cfg = Config(repo="octo/hello", data_dir=root / ".data", cache_dir=root / ".cache")
+    sync = SimpleNamespace(
+        repo="octo/hello",
+        history=history,
+        state={},
+        settings={},
+        cfg=cfg,
+        now=now,
+        meta={
+            "description": "demo", "default_branch": "main", "language": "Python",
+            "pushed_at": "2026-12-11T00:00:00Z", "stargazers_count": 1, "forks_count": 0,
+            "license": {"spdx_id": "MIT"}, "html_url": "https://github.com/octo/hello",
+            "created_at": "2026-01-01T00:00:00Z",
+        },
+        workflow_catalog={"fetched": True, "workflows": []},
+        workflow_defs={},
+        workflows_changed=False,
+        progress=lambda: {"backfill": {"issues": {"complete": True}, "prs": {"complete": True}, "runs": {"complete": True}}},
+        gh=SimpleNamespace(gh=None),
+    )
+    snap, sidecars = build_snapshot_bundle(sync)
+    print(json.dumps({
+        "schema_version": SCHEMA_VERSION,
+        "layout_version": SNAPSHOT_LAYOUT_VERSION,
+        "snapshot": snap,
+        "sidecar_keys": sorted(sidecars.keys()),
+        "board": sidecars["data/board.json"],
+        "details": sidecars["data/details.json"],
+    }))
+`;
+
+  const out = runPython(script, {});
+  const snap = out.snapshot;
+  assert.equal(snap.schema_version, 6);
+  assert.equal(snap.layout_version, 2);
+  // Dead & duplicate top-level / section fields removed.
+  assert.equal('issues' in snap, false);
+  assert.equal('prs' in snap, false);
+  assert.equal('board' in snap, false);
+  assert.equal('details' in snap, false);
+  assert.equal('workflows' in snap.quality, false);
+  assert.equal('scheduled' in snap.sections, false);
+  assert.equal('lanes' in snap.sections.ci.data, false);
+  // Bodies stripped from every issue/PR list in snapshot.json.
+  for (const field of ['items', 'closed_recent', 'stale', 'recent', 'oldest']) {
+    for (const item of snap.sections.issues.data[field]) {
+      assert.equal('body' in item, false, `issues.${field} must not retain body`);
+    }
+  }
+  for (const field of ['items', 'recent_merged', 'recent_closed_unmerged']) {
+    for (const item of snap.sections.prs.data[field]) {
+      assert.equal('body' in item, false, `prs.${field} must not retain body`);
+    }
+  }
+  // Split sidecar files carry full board items and markdown bodies.
+  assert.ok(out.sidecar_keys.includes('data/board.json'));
+  assert.ok(out.sidecar_keys.includes('data/details.json'));
+  assert.equal(out.board.counts.issues, 1);
+  assert.equal(out.board.counts.prs, 1);
+  assert.match(out.details['issue:7'].body, /^LONG_ISSUE_MARKDOWN_BODY_/);
+  assert.match(out.details['pr:12'].body, /^LONG_PR_MARKDOWN_BODY_/);
+});

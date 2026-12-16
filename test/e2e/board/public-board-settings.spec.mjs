@@ -241,7 +241,7 @@ test('project board settings customize title, branch lines, thresholds and tab v
     await expect(page).toHaveURL(/#ci$/);
 
     // Legacy snapshot fallback: when manifest.json returns 404, all 4 built-in tabs still render cleanly.
-    await page.route('**/data/manifest.json?*', route => route.fulfill({ status: 404, body: 'not found' }), { times: 1 });
+    await page.route('**/data/manifest.json*', route => route.fulfill({ status: 404, body: 'not found' }), { times: 1 });
     await page.goto(localBoardOrigin + '/boards/octo/hello/');
     await expect(page.locator('#tabs a')).toHaveText(['总览', 'Issue', 'PR', 'CI']);
 

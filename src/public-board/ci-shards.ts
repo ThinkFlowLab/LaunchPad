@@ -33,7 +33,10 @@ export async function addObsoleteCiShards(skip: Set<string>, prevDir: string, st
       for (const entry of entries) {
         const relative = `${prefix}/${entry.name}`;
         if (entry.isDirectory()) await walk(relative);
-        else if (entry.isFile() && !active.has(relative)) skip.add(relative);
+        else if (entry.isFile()) {
+          const logical = relative.endsWith('.gz') ? relative.slice(0, -3) : relative;
+          if (!active.has(logical)) skip.add(relative);
+        }
       }
     }
     await walk('board/data/ci');

@@ -86,19 +86,24 @@ test('the board charts what scheduled runs reported, read once with the read-onl
 
   await hook('scheduled'); await boards.drain();
   const snapshot = (await get('/boards/octo/hello/data/snapshot.json')).data;
-  const [nightly, ...others] = snapshot.sections.scheduled.data.workflows;
-  assert.deepEqual(others, [], 'only the workflow that runs on a schedule is a scheduled workflow');
-  assert.equal(nightly.name, 'Nightly');
-  assert.deepEqual(nightly.runs.map(r => [r.id, r.event, r.conclusion, r.source]),
+  assert.equal(snapshot.sections.scheduled, undefined, 'Schema v6 moves scheduled run metrics to per-workflow shards');
+  const nightlyCatalog = snapshot.sections.ci.data.catalog.find(w => w.id === 30);
+  assert.ok(nightlyCatalog, 'Nightly workflow exists in Schema v6 catalog');
+  assert.equal(nightlyCatalog.name, 'Nightly');
+  assert.equal(nightlyCatalog.has_metrics, true);
+  assert.equal(snapshot.sections.ci.data.catalog.find(w => w.id === 31)?.has_metrics, false, 'only the workflow that runs on a schedule extracts result metrics');
+  const nightlyShard = (await get('/boards/octo/hello/data/ci/wf-30.json')).data;
+  const runsAsc = nightlyShard.runs.slice().reverse();
+  assert.deepEqual(runsAsc.map(r => [r.id, r.event, r.conclusion, r.results?.source]),
     [[950, 'schedule', 'success', 'check_run'], [951, 'workflow_dispatch', 'success', 'artifact'], [952, 'schedule', 'failure', 'jobs']]);
-  assert.deepEqual(nightly.runs[0].metrics, { tests: 120, pass: 118, fail: 2, duration: 95.5 });
-  assert.deepEqual(nightly.runs[1].metrics, { 'e2e-junit · tests': 40, 'e2e-junit · failures': 1, 'e2e-junit · errors': 0, 'e2e-junit · skipped': 2, 'e2e-junit · time': 300,
+  assert.deepEqual(runsAsc[0].results.metrics, { tests: 120, pass: 118, fail: 2, duration: 95.5 });
+  assert.deepEqual(runsAsc[1].results.metrics, { 'e2e-junit · tests': 40, 'e2e-junit · failures': 1, 'e2e-junit · errors': 0, 'e2e-junit · skipped': 2, 'e2e-junit · time': 300,
     'unit-summary · tests': 130, 'unit-summary · duration': 100 });
-  assert.deepEqual(nightly.runs[2].metrics, {});
-  assert.deepEqual(nightly.runs[2].jobs, [{ name: 'unit', conclusion: 'failure', duration_s: 120 }]);
+  assert.deepEqual(runsAsc[2].results.metrics, {});
+  assert.deepEqual(runsAsc[2].jobs.map(j => ({ name: j.name, conclusion: j.conclusion, duration_s: j.duration_s })), [{ name: 'unit', conclusion: 'failure', duration_s: 120 }]);
   // The metric names a person picks from, newest run first, with their units.
-  assert.deepEqual(nightly.metrics.slice(0, 2), [{ name: 'e2e-junit · tests', unit: 'count' }, { name: 'e2e-junit · failures', unit: 'count' }]);
-  assert.ok(nightly.metrics.some(m => m.name === 'duration' && m.unit === 's'));
+  assert.deepEqual(nightlyShard.metrics.slice(0, 2), [{ name: 'e2e-junit · tests', unit: 'count' }, { name: 'e2e-junit · failures', unit: 'count' }]);
+  assert.ok(nightlyShard.metrics.some(m => m.name === 'duration' && m.unit === 's'));
   // The workflow table names the job that failed and the duration spread.
   const workflow = snapshot.sections.ci.data.workflows.find(w => w.name === 'Nightly');
   assert.deepEqual(workflow.top_failed_jobs, [{ name: 'unit', count: 1 }]);

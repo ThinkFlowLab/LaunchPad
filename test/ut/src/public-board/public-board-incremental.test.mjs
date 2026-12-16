@@ -7,6 +7,8 @@ import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { createHash } from 'node:crypto';
+import { gunzipSync } from 'node:zlib';
 import { parse as parseYaml } from 'yaml';
 import { openStore, seed } from '../../../fixtures/store.mjs';
 import { configuredRedactorFingerprint } from '../../../../dist/core/redaction.js';
@@ -389,6 +391,120 @@ test('worker-thread staging finalizer redacts secrets off-thread, hard-links unc
   // Direct in-process helper matches Worker behavior too.
   const direct = await finalizeBoardStaging({ stagingDir: stage3, redactorValues: [secretA, secretB], fullRedaction: false });
   assert.equal(direct.snapshotRepoName, 'octo/hello');
+});
+
+test('worker-thread staging finalizer precompresses post-redaction JSON sidecars, populates manifest digests, and hard-links or regenerates .gz cleanly', async t => {
+  const work = await mkdtemp(join(tmpdir(), 'board-worker-gz-'));
+  t.after(() => rm(work, { recursive: true, force: true }));
+
+  const secretA = 'precompress_secret_alpha_112233';
+  const secretB = 'precompress_secret_beta_445566';
+  const digestOf = buf => createHash('sha256').update(buf).digest('base64url').slice(0, 27);
+
+  const stage1 = join(work, 'stage-1');
+  await mkdir(join(stage1, 'board/data/ci'), { recursive: true });
+  await writeFile(join(stage1, 'board/data/snapshot.json'), JSON.stringify({
+    repository: { name: 'octo/hello' },
+    generated_at: '2026-12-16T00:00:00Z',
+    padding: `${secretA} ${'A'.repeat(6000)}`,
+  }));
+  await writeFile(join(stage1, 'board/data/board.json'), JSON.stringify({
+    repo: 'octo/hello',
+    items: Array.from({ length: 120 }, (_, i) => ({ id: `issue:${i}`, title: `Item ${i} ${secretB}` })),
+  }));
+  await writeFile(join(stage1, 'board/data/details.json'), JSON.stringify({
+    'issue:1': { body: 'short body' },
+  }));
+  await writeFile(join(stage1, 'board/data/ci/wf-10.json'), JSON.stringify({
+    workflow: { key: '10', name: 'CI' },
+    runs: Array.from({ length: 80 }, (_, i) => ({ id: i, title: `Run #${i} padding ${'x'.repeat(60)}` })),
+  }));
+  await writeFile(join(stage1, 'board/data/manifest.json'), JSON.stringify({
+    schema: 'launchpad.board-manifest/v1',
+    repository: 'octo/hello',
+    generated_at: '2026-12-16T00:00:00Z',
+    extensions: [],
+  }));
+
+  await runFinalizeBoardStagingWorker({
+    stagingDir: stage1,
+    redactorValues: [secretA],
+    fullRedaction: true,
+  });
+
+  // Large JSON files (>= 4 KiB) get .gz sidecars strictly from post-redaction bytes; small details.json does not.
+  assert.equal(existsSync(join(stage1, 'board/data/snapshot.json.gz')), true);
+  assert.equal(existsSync(join(stage1, 'board/data/board.json.gz')), true);
+  assert.equal(existsSync(join(stage1, 'board/data/ci/wf-10.json.gz')), true);
+  assert.equal(existsSync(join(stage1, 'board/data/details.json.gz')), false);
+  assert.equal(existsSync(join(stage1, 'board/data/manifest.json.gz')), false);
+
+  const snap1Bytes = await readFile(join(stage1, 'board/data/snapshot.json'));
+  const snap1GzDecompressed = gunzipSync(await readFile(join(stage1, 'board/data/snapshot.json.gz')));
+  assert.deepEqual(snap1GzDecompressed, snap1Bytes, '.gz sidecar must decompress to exact post-redaction bytes');
+  assert.ok(!snap1GzDecompressed.toString('utf8').includes(secretA), '.gz sidecar must never contain redacted secret');
+
+  const manifest1 = JSON.parse(await readFile(join(stage1, 'board/data/manifest.json'), 'utf8'));
+  assert.equal(manifest1.snapshot_etag, digestOf(snap1Bytes));
+  assert.equal(manifest1.board_etag, digestOf(await readFile(join(stage1, 'board/data/board.json'))));
+  assert.equal(manifest1.details_etag, digestOf(await readFile(join(stage1, 'board/data/details.json'))));
+  assert.equal(manifest1.assets['ci/wf-10.json'], digestOf(await readFile(join(stage1, 'board/data/ci/wf-10.json'))));
+
+  // Incremental run (fullRedaction: false): snapshot rewritten -> new .gz; unchanged board & wf-10 hard-link both .json and .json.gz.
+  const stage2 = join(work, 'stage-2');
+  await mkdir(join(stage2, 'board/data'), { recursive: true });
+  await writeFile(join(stage2, 'board/data/snapshot.json'), JSON.stringify({
+    repository: { name: 'octo/hello' },
+    generated_at: '2026-12-16T01:00:00Z',
+    padding: 'B'.repeat(6000),
+  }));
+  await writeFile(join(stage2, 'board/data/manifest.json'), JSON.stringify({
+    schema: 'launchpad.board-manifest/v1',
+    repository: 'octo/hello',
+    generated_at: '2026-12-16T01:00:00Z',
+    extensions: [],
+  }));
+  await runFinalizeBoardStagingWorker({
+    stagingDir: stage2,
+    prevDir: stage1,
+    redactorValues: [secretA],
+    fullRedaction: false,
+  });
+
+  const board1GzStat = await stat(join(stage1, 'board/data/board.json.gz'));
+  const board2GzStat = await stat(join(stage2, 'board/data/board.json.gz'));
+  assert.equal(board2GzStat.ino, board1GzStat.ino, 'unchanged board.json.gz must hard-link reuse');
+  const snap1GzStat = await stat(join(stage1, 'board/data/snapshot.json.gz'));
+  const snap2GzStat = await stat(join(stage2, 'board/data/snapshot.json.gz'));
+  assert.notEqual(snap2GzStat.ino, snap1GzStat.ino, 'rewritten snapshot.json must regenerate .gz');
+  assert.deepEqual(gunzipSync(await readFile(join(stage2, 'board/data/snapshot.json.gz'))), await readFile(join(stage2, 'board/data/snapshot.json')));
+  const manifest2 = JSON.parse(await readFile(join(stage2, 'board/data/manifest.json'), 'utf8'));
+  assert.notEqual(manifest2.snapshot_etag, manifest1.snapshot_etag);
+  assert.equal(manifest2.board_etag, manifest1.board_etag);
+  assert.equal(manifest2.assets['ci/wf-10.json'], manifest1.assets['ci/wf-10.json']);
+
+  // Credential rotation (fullRedaction: true with secretB added): board.json AND board.json.gz are both re-redacted!
+  const stage3 = join(work, 'stage-3');
+  await mkdir(join(stage3, 'board/data'), { recursive: true });
+  await writeFile(join(stage3, 'board/data/manifest.json'), JSON.stringify({
+    schema: 'launchpad.board-manifest/v1',
+    repository: 'octo/hello',
+    generated_at: '2026-12-16T01:00:00Z',
+    extensions: [],
+  }));
+  await runFinalizeBoardStagingWorker({
+    stagingDir: stage3,
+    prevDir: stage2,
+    redactorValues: [secretA, secretB],
+    fullRedaction: true,
+  });
+  const board3Raw = await readFile(join(stage3, 'board/data/board.json'), 'utf8');
+  const board3GzText = gunzipSync(await readFile(join(stage3, 'board/data/board.json.gz'))).toString('utf8');
+  assert.ok(!board3Raw.includes(secretB));
+  assert.ok(!board3GzText.includes(secretB), 'rotated secret must be purged from regenerated .gz sidecar');
+  assert.equal(board3GzText, board3Raw);
+  const manifest3 = JSON.parse(await readFile(join(stage3, 'board/data/manifest.json'), 'utf8'));
+  assert.notEqual(manifest3.board_etag, manifest2.board_etag);
 });
 
 test('multi-repo incremental collectRepo matches full collection contract while skipping untouched domains and old pages', async t => {
