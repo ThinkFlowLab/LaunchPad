@@ -6,9 +6,9 @@ dialog.wide[open]{display:flex;flex-direction:column}
 .view-error{margin:0;padding:8px 16px;color:var(--color-danger);background:var(--color-danger-bg)}.view-error:empty{display:none}
 .view-warning{margin:0;padding:8px 16px;color:var(--color-warning);background:var(--color-warning-bg)}.view-warning:empty{display:none}
 .project-check-status,.project-activity-status{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2) var(--space-4);padding:10px 20px;font-size:var(--font-size-label);line-height:var(--line-height-body);border-bottom:1px solid var(--color-warning-border)}
-.project-check-status>button,.project-activity-status>button{margin-left:auto;flex:none;min-height:30px;padding:4px 10px;font-size:var(--font-size-1);background:var(--color-surface);border-color:var(--color-warning-border);color:var(--color-warning)}
+.project-check-status>button,.project-activity-status>button{margin-left:auto;flex:none;padding:4px 10px;font-size:var(--font-size-1);background:var(--color-surface);border-color:var(--color-warning-border);color:var(--color-warning)}
 .project-check-status>button:hover,.project-activity-status>button:hover{background:var(--color-warning-bg);border-color:var(--color-warning)}
-.button-link{display:inline-flex;align-items:center;max-width:100%;min-height:var(--control-desktop);padding:6px 12px;border:1px solid var(--color-border);border-radius:var(--radius-2);color:var(--color-text);background:var(--color-surface);font-weight:600;text-decoration:none;white-space:nowrap}
+.button-link{display:inline-flex;align-items:center;max-width:100%;min-height:var(--control-min);padding:6px 12px;border:1px solid var(--color-border);border-radius:var(--radius-2);color:var(--color-text);background:var(--color-surface);font-weight:600;text-decoration:none;white-space:nowrap}
 @media(max-width:767px){.button-link{white-space:normal}}
 .task-layout{flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,1fr) minmax(300px,380px)}
 .task-picker{flex:1;min-height:0;overflow:auto;padding:16px}.task-picker>.muted{margin:0 0 12px}.task-choice-list{display:grid;gap:8px;max-width:900px;margin-bottom:12px}
@@ -326,14 +326,14 @@ label.check{flex-direction:row;align-items:flex-start;gap:8px;font-size:var(--fo
    every organization. The header owns the labels; the rows only carry the values. */
 :is(#rows[data-view=projects], .global-project-table){--project-columns:minmax(120px,1.6fr) 58px 50px 50px 78px 66px 62px 92px 68px}
 /* Wide desktop only: the same columns with more room, still one shared definition for the whole list. */
-@media(min-width:1280px){:is(#rows[data-view=projects], .global-project-table){--project-columns:minmax(200px,1.8fr) 68px 54px 54px 96px 118px 110px 88px 116px}}
+@media(min-width:1280px){:is(#rows[data-view=projects], .global-project-table){--project-columns:minmax(180px,1.7fr) 68px 54px 54px 92px 116px 108px 112px 114px}}
 .global-project-table{min-width:0;border:1px solid var(--color-border);border-radius:var(--radius-2);overflow:visible}
 .global-project-search{display:grid;gap:var(--space-2);margin-block:var(--space-3);max-width:24rem}
 .global-project-search input{width:100%;min-width:0}
 .global-project-table .project-owner-bar .project-owner-title{margin:0}
 #settings-panel .global-project-table:not(.is-hidden){--project-columns:minmax(144px,2fr) 58px 50px 50px 78px 66px 76px 100px minmax(120px,.7fr)}
 #settings-panel .global-project-table.is-hidden{--project-columns:minmax(240px,1fr) minmax(100px,auto)}
-@media(min-width:1440px){#settings-panel .global-project-table:not(.is-hidden){--project-columns:minmax(204px,2.2fr) 68px 54px 54px 96px 118px 110px 88px minmax(120px,.6fr)}}
+@media(min-width:1440px){#settings-panel .global-project-table:not(.is-hidden){--project-columns:minmax(196px,2.2fr) 68px 54px 54px 92px 116px 108px 112px minmax(120px,.6fr)}}
 .global-project-table .project-list-row{position:relative;padding:8px 14px;min-height:48px}
 .global-project-table .project-list-row:nth-child(even){background:var(--color-surface-alt)}
 .global-project-table .project-list-row:last-child{border-bottom:0}
@@ -426,7 +426,7 @@ label.check{flex-direction:row;align-items:flex-start;gap:8px;font-size:var(--fo
   #settings-panel .global-project-table .project-list-row>.project-cell[data-label="tasks"],#settings-panel .global-project-table .project-list-row>.project-cell[data-label="actions"]{grid-column:1;justify-content:flex-start}
 }
 
-@media(min-width:1001px){.project-task-preview{min-width:112px;justify-content:flex-end}}
+@media(min-width:1001px){.project-task-preview{min-width:112px;max-width:100%;box-sizing:border-box;justify-content:flex-end}}
 .permission-check{display:grid;gap:6px;justify-items:start;margin-top:6px;min-width:0}.permission-result{display:grid;gap:6px;min-width:0}.permission-result p,.permission-result ul{margin:0}.permission-result ul{padding-left:20px}.permission-result li,.permission-result a{overflow-wrap:anywhere}.permission-result p:not([class]){color:#22313a}.permission-result a{color:var(--color-brand);text-underline-offset:3px}
 .github-gap-guidance{display:grid;gap:var(--space-4);min-width:0;max-width:100%;padding:var(--space-4);border:1px solid var(--color-warning-border);border-radius:var(--radius-2);background:var(--color-surface-alt)}
 .github-gap-guidance p{margin:0;line-height:var(--line-height-body);overflow-wrap:anywhere}.github-gap-impact{display:grid;gap:var(--space-1)}.github-gap-impact strong,.github-gap-links strong{color:var(--color-text)}
@@ -689,11 +689,13 @@ button.danger{background:#a02b31;border-color:#a02b31;color:#fff}
 .console-save-bar > [role=status], .console-save-bar > [role=alert] { flex-basis: 100%; margin: 0; overflow-wrap: anywhere; }
 .console-save-bar > [role=alert]:empty { display: none; }
 .console-save-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-.console-save-actions button { min-height: var(--control-desktop, 34px); }
+.console-save-actions button { min-height: var(--control-min, 44px); }
+@media (min-width: 768px) and (pointer: fine) {
+  .console-save-actions button { min-height: var(--control-desktop, 34px); }
+}
 .console-save-bar-inline-status > [role=status] { flex-basis: auto; }
 @media (max-width: 767px) {
   .console-save-bar { padding: 10px; }
-  .console-save-actions button { min-height: var(--control-min, 44px); }
 }
 
 /* #705: container CLI availability card and per-role runtime status panel. */

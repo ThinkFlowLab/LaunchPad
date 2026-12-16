@@ -246,8 +246,13 @@ button.role-task-chip:hover {
   flex: 1 1 240px;
   max-width: 340px;
   min-width: 0;
-  height: var(--control-desktop);
+  min-height: var(--control-min);
   font-size: var(--font-size-label);
+}
+@media (min-width: 768px) and (pointer: fine) {
+  .workbench-task-search {
+    min-height: var(--control-desktop);
+  }
 }
 .workbench-task-head {
   display: grid;

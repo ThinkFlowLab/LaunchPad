@@ -1,7 +1,10 @@
 /* Model pages share the console tokens and the existing provider editor and transaction. */
 .provider-list { gap: var(--space-5,16px); }
 .provider-list-tools { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }
-.provider-list-tools input { flex:1; min-width:160px; max-width:460px; min-height:var(--control-desktop); border-color:var(--color-border); }
+.provider-list-tools input { flex:1; min-width:160px; max-width:460px; min-height:var(--control-min); border-color:var(--color-border); }
+@media (min-width: 768px) and (pointer: fine) {
+  .provider-list-tools input { min-height:var(--control-desktop); }
+}
 .provider-group { padding:0; border-color:var(--color-border,#dce3ed); border-radius:var(--radius-card,12px); overflow:hidden; background:var(--color-surface,#fff); }
 .provider-head { padding:16px 20px; gap:10px; background:var(--color-surface-alt,#f8fafc); border-color:var(--color-border,#dce3ed); }
 .provider-title { display:flex; flex-direction:column; gap:5px; }

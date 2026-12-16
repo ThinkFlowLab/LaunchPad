@@ -551,7 +551,7 @@ body > header { position: sticky; top: 0; z-index: 40; }
   body.console-ready.console-platform-mode #console-secondary-nav .project-nav a {
     display: flex;
     width: 100%;
-    min-height: 34px;
+    min-height: var(--control-min);
     padding: 6px 10px;
     white-space: normal;
     overflow-wrap: anywhere;
@@ -559,6 +559,9 @@ body > header { position: sticky; top: 0; z-index: 40; }
   body.console-ready.console-platform-mode #workspace { grid-column: 2; grid-row: 4; min-width: 0; }
   body.console-ready.console-platform-mode main:has(> #console-secondary-nav[hidden]) > #workspace { grid-column: 1 / -1; }
   body.console-ready.console-platform-mode #message { grid-column: 2; grid-row: 5; }
+}
+@media (min-width: 1024px) and (pointer: fine) {
+  body.console-ready.console-platform-mode #console-secondary-nav .project-nav a { min-height: var(--control-desktop); }
 }
 @media (min-width: 1024px) and (max-width: 1180px) {
   body.console-ready.console-platform-mode .facts { grid-template-columns: minmax(0, max-content) minmax(140px, 1fr); }

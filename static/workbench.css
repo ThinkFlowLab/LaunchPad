@@ -726,13 +726,18 @@
   width: auto;
   min-width: 180px;
   max-width: 240px;
-  min-height: var(--control-desktop, 34px);
+  min-height: var(--control-min, 44px);
   padding: var(--space-1) var(--space-3);
   border: 1px solid var(--color-border);
   border-radius: var(--radius-control);
   background: var(--color-surface);
   color: var(--color-text);
   font-size: var(--font-size-label);
+}
+@media (min-width: 768px) and (pointer: fine) {
+  .wb-inbox-project-select {
+    min-height: var(--control-desktop, 34px);
+  }
 }
 .wb-inbox-group {
   display: flex;
