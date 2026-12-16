@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { channelFixture, inGroup, post, bindFixture, envelope } from '../../../fixtures/channel-fixture.mjs';
+import { channelFixture, inGroup, post, bindFixture, envelope, until } from '../../../fixtures/channel-fixture.mjs';
 import { knowledgeActor } from '../../../fixtures/knowledge-fixture.mjs';
 import { resolvePrincipalActor, authorize, invalidate } from '../../../../dist/identity/authorization.js';
 import { TaskCommands } from '../../../../dist/tasks/commands.js';
@@ -133,6 +133,10 @@ test('local history for a maintained group makes no provider requests and reject
   const actor = await knowledgeActor(h.store, 'history-maintainer', '101', ['config.write', 'tasks.read', 'tasks.manage_own', 'knowledge.read']);
   await bindFixture(h, f.id, 'history-maintainer', 'ou_history'); f.wire.state.members.push({ member_id_type: 'open_id', member_id: 'ou_history', tenant_key: 'actor-tenant' });
   await service.employees.configure(actor, chat.id, config);
+  // The first group message schedules a background history fetch on the same transport.
+  // Stop it and drain any active tick before counting requests made by the local read.
+  service.historySync.close();
+  await until(() => !service.historySync.busy);
   const before = f.wire.state.audienceRequests.length + f.wire.state.historyRequests.length;
   (await service.employees.authorizeHistory(actor, chat.id)); assert.ok((await service.ledger.query(chat.id)).messages.length);
   assert.equal(f.wire.state.audienceRequests.length + f.wire.state.historyRequests.length, before);
