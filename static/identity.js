@@ -372,22 +372,27 @@ async function renderIdentity() {
   });
   form.className = 'identity-scope-form';
   selection.append(form, switchMessage, note(t('identity.scope_note')), advancedHelp(t('identity.advanced_help'), t('identity.auth_revision', { revision: String(data.actor.authorization_revision) })));
-  const identities = card(t('identity.bindings'));
+  // GitHub bindings sit on the page itself, beside the Feishu card, not inside 高级／诊断.
+  const identities = card(t('identity.bindings')); identities.classList.add('identity-github-bindings');
   identities.append(note(t('identity.bindings_note')));
   const provider = element('div', '', 'identity-provider'), actions = element('div', '', 'actions');
-  const advancedFeedback = element('p', '', 'view-error'); advancedFeedback.setAttribute('role', 'alert');
-  const bind = element('button', t('identity.bind_github'), 'btn-secondary'); bind.disabled = true;
-  bind.addEventListener('click', async () => { bind.disabled = true; try { await startGithubAuthorize(advancedFeedback, current); } catch (err) { if (current()) advancedFeedback.textContent = identityRefreshError(err); bind.disabled = false; } });
-  githubEnabledButtons.push(bind);
-  // When reverify is already the front-page action, do not put a second identical button here.
-  let refresh = null;
-  if (action !== 'reverify') {
-    refresh = element('button', t('identity.reverify'), 'btn-secondary'); refresh.disabled = true;
-    attachGithubReverify(refresh, { current, feedback: advancedFeedback });
-    githubEnabledButtons.push(refresh);
-    actions.append(bind, refresh);
-  } else actions.append(bind);
-  identities.append(actions, advancedFeedback, provider);
+  const bindingFeedback = element('p', '', 'view-error'); bindingFeedback.setAttribute('role', 'alert');
+  // This card sits right under the overview, so it never repeats the overview's primary button: connect / reconnect
+  // run the same /api/identity/github/bind as 绑定 GitHub 账号, and reverify is the same check. With no GitHub
+  // identity yet (connect) there is nothing to re-verify either.
+  if (action !== 'connect' && action !== 'reconnect') {
+    const bind = element('button', t('identity.bind_github'), 'btn-secondary'); bind.disabled = true;
+    bind.addEventListener('click', async () => { bind.disabled = true; try { await startGithubAuthorize(bindingFeedback, current); } catch (err) { if (current()) bindingFeedback.textContent = identityRefreshError(err); bind.disabled = false; } });
+    githubEnabledButtons.push(bind); actions.append(bind);
+  }
+  if (action !== 'reverify' && action !== 'connect') {
+    const refresh = element('button', t('identity.reverify'), 'btn-secondary'); refresh.disabled = true;
+    attachGithubReverify(refresh, { current, feedback: bindingFeedback });
+    githubEnabledButtons.push(refresh); actions.append(refresh);
+  }
+  if (action === 'connect') identities.append(note(t('identity.bindings_empty')));
+  if (actions.children.length) identities.append(actions);
+  identities.append(bindingFeedback, provider);
   for (const identity of data.identities.filter(i => i.provider !== 'feishu')) {
     const row = element('div', '', 'row'), stateLabel = ({ active: t('identity.binding_active'), pending_verification: t('identity.binding_pending'), revoked: t('identity.binding_revoked') })[identity.status] || identity.status;
     row.classList.add('identity-binding');
@@ -397,8 +402,8 @@ async function renderIdentity() {
       const revoke = element('button', t('identity.unbind'), 'btn-danger');
       revoke.addEventListener('click', async () => {
         if (!confirm(t('identity.unbind_confirm'))) return;
-        revoke.disabled = true; advancedFeedback.textContent = '';
-        try { await api('/api/identity/bindings/' + encodeURIComponent(identity.id), 'DELETE', {}); if (current()) await start(); } catch (err) { if (current()) advancedFeedback.textContent = readErrorText(err); revoke.disabled = false; }
+        revoke.disabled = true; bindingFeedback.textContent = '';
+        try { await api('/api/identity/bindings/' + encodeURIComponent(identity.id), 'DELETE', {}); if (current()) await start(); } catch (err) { if (current()) bindingFeedback.textContent = readErrorText(err); revoke.disabled = false; }
       }); row.append(revoke);
     }
     identities.append(row);
@@ -434,15 +439,16 @@ async function renderIdentity() {
   ]), note(active.length ? t('identity.diagnostic_note_active') : t('identity.overview_note_empty')));
   const advanced = element('details', '', 'fold identity-advanced');
   advanced.open = keepAdvancedOpen;
-  advanced.append(element('summary', t('identity.advanced')), diagnostic, selection, identities, permissions);
-  const layout = element('div', '', 'identity-layout'); layout.append(overview, feishuSlot, advanced); panel.replaceChildren(layout);
+  advanced.append(element('summary', t('identity.advanced')), diagnostic, selection, permissions);
+  const layout = element('div', '', 'identity-layout'); layout.append(overview, identities, feishuSlot, advanced); panel.replaceChildren(layout);
   const loadProvider = async () => {
     try {
       const { enabled } = await api('/api/auth/github/status'); if (!current()) return;
       for (const b of githubEnabledButtons) b.disabled = !enabled;
       const disabledText = t('identity.github_disabled');
-      provider.replaceChildren(...(enabled ? [] : [note(disabledText)]));
       const primaryDisabled = !enabled && githubEnabledButtons.some(b => overview.contains(b));
+      // Both cards are on screen: say "GitHub sign-in is off" once, under the overview's button when it has one.
+      provider.replaceChildren(...(enabled || primaryDisabled ? [] : [note(disabledText)]));
       disabledHint.textContent = disabledText;
       disabledHint.hidden = !primaryDisabled;
     } catch (err) { if (current()) provider.replaceChildren(consoleState(t('identity.github_status_failed'), readErrorText(err), { tone: 'error', retry: () => loadProvider() })); }

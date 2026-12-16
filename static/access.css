@@ -60,7 +60,7 @@ body:not(.console-ready) main { flex: 1; display: flex; flex-direction: column; 
 .identity-layout > .side-card > :is(button, .actions) { align-self: flex-start; width: auto; max-width: 100%; }
 .identity-layout > .side-card > .actions:last-child { margin-top: auto; }
 .identity-layout .identity-overview { grid-column: 1/-1; background: var(--color-brand-weak); }
-/* After #514, org / binding / permission cards live inside 高级／诊断.
+/* Diagnostics / org scope / permission cards live inside 高级／诊断; the GitHub and Feishu binding cards stay outside.
    Chromium wraps <details> children (except summary) in ::details-content,
    so the 2-col layout has to target that box, not the details element itself. */
 .identity-layout > .identity-advanced[open] { grid-column: 1 / -1; }
@@ -88,8 +88,11 @@ body:not(.console-ready) main { flex: 1; display: flex; flex-direction: column; 
 .identity-scope-form { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
 .identity-scope-form select { flex: 1; max-width: 100%; }
 .identity-grants { display: grid; gap: 12px; }
-.identity-layout .perm-row { border: 1px solid var(--color-border); border-radius: var(--radius-3); margin: var(--space-4) 0; }
-.identity-feishu > .side-card { margin: 0; }
+.identity-layout :is(.perm-row, .identity-binding) { border: 1px solid var(--color-border); border-radius: var(--radius-3); margin: var(--space-4) 0; }
+.identity-layout .identity-binding > button { justify-self: start; }
+/* The Feishu card sits in a grid slot beside the GitHub bindings card; stretch it so the pair shares one height. */
+.identity-feishu { min-width: 0; display: flex; flex-direction: column; }
+.identity-feishu > .side-card { margin: 0; flex: 1 1 auto; }
 .identity-feishu-page { display: grid; gap: 20px; padding: 20px; max-width: 1200px; margin: auto; }
 .identity-feishu-page > .side-card { margin: 0; min-width: 0; }
 .identity-feishu-page > nav { display: flex; flex-wrap: wrap; gap: 10px; }

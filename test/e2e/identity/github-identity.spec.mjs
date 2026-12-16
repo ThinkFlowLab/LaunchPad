@@ -2,7 +2,7 @@ import { consoleNavigate, selectLocale } from '../helpers/console-navigation.mjs
 import { test, expect } from '@playwright/test';
 import { mkdirSync, rmSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { identityFixture, openIdentityAdvanced } from '../../fixtures/identity-fixture.mjs';
+import { identityFixture, openIdentityAdvanced, waitForIdentityPage } from '../../fixtures/identity-fixture.mjs';
 import { seed } from '../../fixtures/store.mjs';
 import { copyAll, copyGet } from '../../fixtures/identity-copies.mjs';
 
@@ -99,12 +99,17 @@ test('绑定同一 GitHub 身份会显示冲突；本地会话可以完成新身
     await f.login(); await page.goto(f.h.admin);
     await page.getByLabel('用户名', { exact: true }).fill('administrator'); await page.getByLabel('密码', { exact: true }).fill(f.password);
     await page.getByRole('button', { name: '登录', exact: true }).click(); await consoleNavigate(page, '身份与权限');
-    await openIdentityAdvanced(page);
-    await page.getByRole('button', { name: '绑定 GitHub 账号', exact: true }).click();
+    // Binding works from the page itself while 高级／诊断 stays closed. With no GitHub identity yet the bindings card
+    // points to the overview's 连接 GitHub instead of showing a second button that does the same.
+    await waitForIdentityPage(page);
+    await expect(page.locator('details.identity-advanced')).toHaveJSProperty('open', false);
+    await expect(page.locator('.identity-github-bindings')).toContainText('还没有绑定 GitHub 账号');
+    await expect(page.getByRole('button', { name: '绑定 GitHub 账号', exact: true })).toHaveCount(0);
+    await page.getByRole('button', { name: '连接 GitHub', exact: true }).click();
     await expect(page.locator('#message')).toContainText('已绑定其他账号');
     f.state.id = 43;
-    await openIdentityAdvanced(page);
-    await page.getByRole('button', { name: '绑定 GitHub 账号', exact: true }).click();
+    await waitForIdentityPage(page);
+    await page.getByRole('button', { name: '连接 GitHub', exact: true }).click();
     await expect(page.locator('#identity-panel')).toContainText('已验证');
     await expect(page.locator('#identity-panel')).toContainText('平台管理员');
   } finally { await f.close(); rmSync(f.h.directory, { recursive: true, force: true }); }

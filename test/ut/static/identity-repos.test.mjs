@@ -12,10 +12,11 @@ const identityPayload = (connection) => ({
   github_connection: connection,
 });
 
-function load(connection) {
+function load(connection, { githubEnabled } = {}) {
   const data = identityPayload(connection);
   return loadConsole(['static/app.js', 'static/views.js', 'static/project.js', 'static/identity.js'], (method, path) => {
     if (path === '/api/identity') return [200, data];
+    if (path === '/api/auth/github/status' && githubEnabled !== undefined) return [200, { enabled: githubEnabled }];
     return [200, {}];
   });
 }
@@ -97,6 +98,36 @@ test('a long pending list on the identity page folds behind a count with a name 
   const input = fold.querySelector('[data-testid=pending-repo-search]');
   input.value = 'pending-10'; input.listeners.input[0]();
   assert.deepEqual(fold.querySelectorAll('.identity-pending-repos li').filter(item => !item.hidden).map(item => item.dataset.name), ['fixture/pending-10']);
+});
+
+// The GitHub bindings card is a top-level card beside the Feishu one, so binding needs no trip into 高级／诊断.
+// Sitting right under the overview, it never repeats the overview's button, and "GitHub sign-in is off" is said once.
+test('GitHub bindings sit beside the Feishu card outside 高级／诊断 without repeating the overview action', async () => {
+  const visible = node => !node || (!node.hidden && visible(node.parentElement));
+  const shownNotes = panel => panel.querySelectorAll('p').filter(node => node.textContent.includes('GitHub 登录尚未启用') && visible(node));
+  const labels = node => node.querySelectorAll('button').map(button => button.textContent);
+  for (const [connection, overviewButtons, cardButtons] of [
+    [{ state: 'disconnected', action: 'connect' }, ['连接 GitHub'], []],
+    [{ state: 'reauthorization_required', action: 'reconnect' }, ['重新连接'], ['重新验证 GitHub 权限']],
+    [{ state: 'pending_verification', action: 'reverify' }, ['重新验证 GitHub 权限'], ['绑定 GitHub 账号']],
+    [{ state: 'connected', action: null }, [], ['绑定 GitHub 账号', '重新验证 GitHub 权限']],
+  ]) {
+    const panel = await draw(load({ repository_count: 0, repositories: [], pending_repositories: [], ...connection }, { githubEnabled: false }));
+    const layout = panel.querySelector('.identity-layout');
+    assert.deepEqual(layout.children.map(child => child.className.split(' ').find(name => name.startsWith('identity-'))),
+      ['identity-overview', 'identity-github-bindings', 'identity-feishu', 'identity-advanced']);
+    const bindings = layout.querySelector('.identity-github-bindings');
+    assert.equal(bindings.closest('details'), null);
+    assert.equal(bindings.querySelector('h3').textContent, 'GitHub 身份与绑定');
+    assert.deepEqual(labels(panel.querySelector('.identity-overview')), overviewButtons, connection.state);
+    assert.deepEqual(labels(bindings), cardButtons, connection.state);
+    assert.ok(bindings.querySelectorAll('button').every(button => button.disabled));
+    assert.equal(bindings.querySelectorAll('p').some(node => node.textContent.includes('还没有绑定 GitHub 账号')), connection.action === 'connect');
+    // The note shows once: under the overview button when there is one, otherwise inside the bindings card.
+    const notes = shownNotes(panel);
+    assert.equal(notes.length, 1, connection.state);
+    assert.equal(bindings.contains(notes[0]), overviewButtons.length === 0, connection.state);
+  }
 });
 
 test('a short pending list on the identity page stays open', async () => {
