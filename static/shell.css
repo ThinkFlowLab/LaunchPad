@@ -85,7 +85,9 @@ body.console-ready main { margin: 0 0 0 var(--console-rail); padding: var(--spac
 .console-ready .row { padding: var(--space-4) var(--space-6); min-height: 60px; }
 .console-ready .row strong { font-size: var(--font-size-row); }
 .console-ready .row p { font-size: var(--font-size-label); line-height: 1.65; }
-.console-ready .row .actions button { min-height: 30px; padding: 4px 10px; font-size: var(--font-size-label); }
+@media (min-width: 768px) and (pointer: fine) {
+  .console-ready .row .actions button { min-height: 30px; padding: 4px 10px; font-size: var(--font-size-label); }
+}
 .console-ready .status { gap: 5px; white-space: normal; }
 .console-ready .status-warning::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex-shrink: 0; }
 .console-ready .status-danger::before { content: '!'; font-weight: 700; }
