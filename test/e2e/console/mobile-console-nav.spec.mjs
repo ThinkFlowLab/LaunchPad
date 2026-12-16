@@ -197,7 +197,7 @@ test('移动「当前页面」选择器保留分组，深链仍然打开对应�
     // Project work and settings come from the same scope navigation source.
     expect(options[0]).toEqual(['项目总览', '#/projects/101/overview']);
     await expect(page.locator('#console-section')).toHaveValue('#/projects/101/overview');
-    expect(options.map(([, href]) => href)).toEqual(expect.arrayContaining(['#/projects/101/machine', '#/projects/101/roles', '#/projects/101/model', '#/projects/101/members']));
+    expect(options.map(([, href]) => href)).toEqual(expect.arrayContaining(['#/projects/101/ai/roles', '#/projects/101/machine', '#/projects/101/model', '#/projects/101/members']));
     await page.locator('#console-section').selectOption('#/projects/101/basic');
     await expect(page).toHaveURL(/#\/projects\/101\/basic$/);
     await expect(page.getByLabel('基准分支', { exact: true })).toBeEnabled();

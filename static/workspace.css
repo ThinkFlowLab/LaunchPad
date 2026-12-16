@@ -548,7 +548,12 @@ button.role-task-chip:hover {
 .ai-tabs a[aria-current] { font-weight: 600; }
 .ai-tabs a span { background: var(--color-status-neutral-bg); padding: 1px 6px; border-radius: var(--radius-1); font: 400 var(--font-size-1)/1.45 system-ui; }
 .ai-tabs a[aria-current] span { background: var(--color-brand-weak); }
-#project-page .ai-page .button-link, #project-page .ai-page :is(.ai-search,.ai-filters) :is(button,select,input) { min-height: 36px; width: auto; padding: 7px 12px; }
+#project-page .ai-page .button-link, #project-page .ai-page :is(.ai-search,.ai-filters) :is(button,select,input) { min-height: var(--control-min); width: auto; padding: 7px 12px; }
+@media (min-width: 768px) and (pointer: fine) {
+  #project-page .ai-page .button-link, #project-page .ai-page :is(.ai-search,.ai-filters) :is(button,select,input) { min-height: 36px; }
+}
+.ai-pool-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); min-width: 0; }
+.ai-pool-footer { gap: var(--space-3); }
 .ai-page .ai-search { gap: 8px; }
 .ai-page .ai-search input { width: 220px; max-width: 100%; }
 .ai-caption { min-width: 0; display: grid; gap: 3px; line-height: 1.5; overflow-wrap: anywhere; flex: 1; }

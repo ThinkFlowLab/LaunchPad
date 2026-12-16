@@ -4,19 +4,23 @@ import { loadConsole } from '../../fixtures/console-page.mjs';
 
 const scripts = ['static/i18n.js', 'static/app.js', 'static/views.js', 'static/project.js', 'static/manager.js'];
 
-test('project settings catalog exposes 7 role-uniform business sections with no separate super-admin page', () => {
+test('project settings catalog exposes 6 role-uniform business sections and moves roles entry under AI team role pool', () => {
   const page = loadConsole(scripts, () => [200, {}]);
-  const expectedKeys = ['basic', 'roles', 'model', 'machine', 'schedules', 'members', 'integrations'];
+  const expectedKeys = ['basic', 'model', 'machine', 'schedules', 'members', 'integrations'];
 
   for (const role of ['project_admin', 'super_admin']) {
     page.run(`me = { id: 'u-${role}', role: '${role}' }`);
     assert.deepEqual(Array.from(page.run('visibleProjectSettingsSections().map(([k]) => k)')), expectedKeys, role);
     assert.equal(page.run("isProjectSettingsSection('admin')"), false, role);
+    assert.equal(page.run("isProjectSettingsSection('roles')"), false, role);
     assert.equal(page.run("projectSectionCaption('admin')"), null, role);
+    assert.equal(page.run("projectSectionCaption('ai')"), 'AI 团队', role);
+    assert.equal(page.run("projectSectionCaption('roles')"), '角色与工作流', role);
     assert.equal(page.run("projectSectionCaption('basic')"), '基本与自动化', role);
     assert.equal(page.run("projectSectionCaption('members')"), '成员与权限', role);
     assert.equal(page.run("projectSectionCaption('integrations')"), '接入与对外', role);
     assert.deepEqual(Array.from(page.run('projectNavigationGroups().map(([title]) => title)')), ['项目工作', '设置'], role);
+    assert.ok(Array.from(page.run('projectNavigationGroups()[0][1].map(([k]) => k)')).includes('ai/roles'), role);
   }
 });
 

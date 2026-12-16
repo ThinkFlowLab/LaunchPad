@@ -186,7 +186,7 @@ function projectHeader(section = current.section) {
   const caption = overview ? fullName : section === 'ai' ? projectAiCaption(projectRoute()?.item) : projectSectionCaption(section) || '找不到页面';
   if (!overview && fullName) {
     const scopeText = fullName.includes('/') ? fullName.split('/').join(' / ') : fullName;
-    const scope = element('span', section === 'ai' ? scopeText + ' · ' + t('nav.ai') : scopeText, 'eyebrow project-head-scope');
+    const scope = element('span', section === 'ai' || section === 'roles' ? scopeText + ' · ' + t('nav.ai') : scopeText, 'eyebrow project-head-scope');
     scope.title = fullName;
     title.append(scope);
   }
@@ -196,6 +196,13 @@ function projectHeader(section = current.section) {
   if (overview) {
     const actions = element('div', '', 'actions'), github = link(`https://github.com/${fullName}`, 'GitHub', 'button-link btn-secondary');
     github.setAttribute('aria-label', '在 GitHub 打开'); actions.append(github);
+    head.append(actions);
+  } else if (section === 'roles') {
+    const actions = element('div', '', 'actions');
+    const backToPool = element('a', '返回角色池', 'button-link btn-secondary');
+    backToPool.href = `#/projects/${current.id}/ai/roles`;
+    backToPool.dataset.testid = 'roles-back-to-pool';
+    actions.append(backToPool);
     head.append(actions);
   } else if (isProjectSettingsSection(section)) {
     const actions = element('div', '', 'actions');

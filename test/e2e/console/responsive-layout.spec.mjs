@@ -158,35 +158,45 @@ test('#562 390 / 768 / 1440 核心页不横向溢出，主操作不被浮钮或�
     await page.setViewportSize({ width: 768, height: 1024 });
     await page.goto(h.admin + '/#/projects/101/roles/dev');
     await expect(page.getByTestId('role-list-link')).toBeVisible();
-    const tablet = await page.evaluate(() => {
-      const nav = document.querySelector('#console-secondary-nav .project-nav');
+    const tabletRole = await page.evaluate(() => {
       const sidebar = document.getElementById('console-sidebar');
-      const ns = getComputedStyle(nav);
-      const links = [...nav.querySelectorAll('a')];
-      const area = nav.getBoundingClientRect();
       const roleNav = document.querySelector('.role-nav');
       const roleTops = new Set([...roleNav.querySelectorAll('a')].map(a => Math.round(a.getBoundingClientRect().top)));
       return {
         overflow: document.documentElement.scrollWidth,
-        wrap: ns.flexWrap,
-        settingsCategories: links.length,
-        allOnScreen: links.every(a => { const r = a.getBoundingClientRect(); return r.left >= area.left && r.right <= area.right && r.right <= innerWidth; }),
+        hasSettingsNav: !!document.querySelector('#console-secondary-nav .project-nav'),
         roleNavOneRow: roleTops.size === 1,
         sidebarWidth: sidebar.getBoundingClientRect().width,
         sidebarVisible: getComputedStyle(sidebar).display !== 'none',
         mobileNav: getComputedStyle(document.querySelector('.console-mobile-nav')).display,
       };
     });
+    expect(tabletRole.overflow).toBe(768);
+    expect(tabletRole.hasSettingsNav).toBe(false);
+    expect(tabletRole.roleNavOneRow).toBe(true);
+    expect(tabletRole.sidebarVisible).toBe(true);
+    expect(tabletRole.sidebarWidth).toBeGreaterThan(150);
+    expect(tabletRole.sidebarWidth).toBeLessThanOrEqual(200);
+    expect(tabletRole.mobileNav).toBe('none');
+    await page.goto(h.admin + '/#/projects/101/basic');
+    await expect(page.locator('#console-secondary-nav .project-nav')).toBeVisible();
+    const tablet = await page.evaluate(() => {
+      const nav = document.querySelector('#console-secondary-nav .project-nav');
+      const ns = getComputedStyle(nav);
+      const links = [...nav.querySelectorAll('a')];
+      const area = nav.getBoundingClientRect();
+      return {
+        overflow: document.documentElement.scrollWidth,
+        wrap: ns.flexWrap,
+        settingsCategories: links.length,
+        allOnScreen: links.every(a => { const r = a.getBoundingClientRect(); return r.left >= area.left && r.right <= area.right && r.right <= innerWidth; }),
+      };
+    });
     expect(tablet.overflow).toBe(768);
-    // #707, #1555: the project settings categories wrap instead of scrolling sideways (6 ordinary + 1 super-admin).
+    // #707, #1555: the 6 project settings categories wrap instead of scrolling sideways (roles moved to AI 团队 → 角色池).
     expect(tablet.wrap).toBe('wrap');
-    expect(tablet.settingsCategories).toBe(7);
+    expect(tablet.settingsCategories).toBe(6);
     expect(tablet.allOnScreen).toBe(true);
-    expect(tablet.roleNavOneRow).toBe(true);
-    expect(tablet.sidebarVisible).toBe(true);
-    expect(tablet.sidebarWidth).toBeGreaterThan(150);
-    expect(tablet.sidebarWidth).toBeLessThanOrEqual(200);
-    expect(tablet.mobileNav).toBe('none');
     await page.goto(h.admin + '/#/costs');
     await expect(page.getByRole('heading', { name: '用量与成本', exact: true })).toBeVisible();
 

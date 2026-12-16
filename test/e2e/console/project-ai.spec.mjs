@@ -13,6 +13,7 @@ async function checkDesktopWidths(page, view) {
 }
 
 test('desktop project AI views link scoped decisions, live tasks, filtered history and the existing role editor', async ({ page }) => {
+  test.setTimeout(60000);
   const h = await harness(undefined, undefined, store => ({ engine: new TaskEngine(store, { call: async () => null }) })), errors = [];
   page.on('pageerror', e => errors.push(e.message));
   try {
@@ -48,6 +49,7 @@ test('desktop project AI views link scoped decisions, live tasks, filtered histo
     await page.getByLabel('密码', { exact: true }).fill(password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
     const nav = page.locator('#project-ai-nav'), body = page.locator('.ai-page');
+    await expect(page.locator('#console-sidebar .ai-toggle')).toHaveText('AI 团队');
     await expect(body.locator('[data-task-id=choice]')).toBeVisible();
     await expect(nav.locator('[data-console-nav=ai-decisions]')).toHaveAttribute('data-count', '2');
     await checkDesktopWidths(page, 'decisions');
@@ -139,8 +141,26 @@ test('desktop project AI views link scoped decisions, live tasks, filtered histo
     await expect(days).toHaveValue('all');
     await expect(page).toHaveURL(/history\?days=all&role=dev$/);
     await nav.getByText('角色池').click();
+    await body.getByTestId('ai-pool-manager-link').click();
+    await expect(page).toHaveURL(/#\/projects\/101\/roles\?tab=manager$/);
+    await expect(page.locator('#console-sidebar [aria-current=page]')).toHaveText('角色池');
+    await expect(page.getByRole('navigation', { name: '项目设置类别' })).toHaveCount(0);
+    await page.getByTestId('roles-back-to-pool').click();
+    await expect(page).toHaveURL(/#\/projects\/101\/ai\/roles$/);
+    await body.getByTestId('ai-pool-library-link').click();
+    await expect(page).toHaveURL(/#\/projects\/101\/roles\?tab=library$/);
+    await page.getByTestId('roles-back-to-pool').click();
+    await body.getByTestId('ai-pool-all-roles').click();
+    await expect(page).toHaveURL(/#\/projects\/101\/roles$/);
+    await page.getByTestId('roles-back-to-pool').click();
     await body.getByText('新增 Bot').click();
     await expect(page.locator('input[name=new_role]')).toBeVisible();
+    await expect(page.locator('#console-sidebar [aria-current=page]')).toHaveText('角色池');
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.getByLabel('当前页面', { exact: true }).selectOption('#/projects/101/ai/roles');
+    await expect(page).toHaveURL(/#\/projects\/101\/ai\/roles$/);
+    await expect(page.getByLabel('当前页面', { exact: true })).toHaveValue('#/projects/101/ai/roles');
+    await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(0);
     expect(errors).toEqual([]);
   } finally { await h.stop(); }
 });

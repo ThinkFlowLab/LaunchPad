@@ -16,7 +16,7 @@ function projectDefaultModelCard(policy, models, draft, sync, editable = true) {
   select.disabled = !editable;
   select.addEventListener('change', () => { if (draft) { draft.defaultId = select.value; sync?.(); } });
   section.append(note('未在角色设置中单独指定模型的角色（含 Manager）默认使用此项；各角色也可以单独覆写模型与 Agent 后端。'),
-    note(policy.model_id && !selected ? `当前默认模型不可用（${policy.model_id}），不会自动换成其他模型。` : selected?.key_configured === false ? `当前默认模型 ${selected.model_name} 的 Key 已撤销，任务会等待配置。` : '需要为个别角色单独指定模型时，可在「角色与工作流」页配置。'),
+    note(policy.model_id && !selected ? `当前默认模型不可用（${policy.model_id}），不会自动换成其他模型。` : selected?.key_configured === false ? `当前默认模型 ${selected.model_name} 的 Key 已撤销，任务会等待配置。` : '需要为个别角色单独指定模型时，可在「AI 团队 → 角色池」配置。'),
     field('默认模型', select),
     consoleLink(`#/projects/${current.id}/roles`, '按角色配置模型', '为 Manager、Reviewer、Dev、Test、QA 等角色单独选择模型与 Agent 后端'),
     message);

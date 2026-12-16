@@ -69,9 +69,9 @@ for (const role of ['super_admin', 'project_admin']) test(`${role} configures pr
     await page.reload(); await expect(actions).toBeChecked();
     await expect(page.getByLabel('PR 推送新提交', { exact: true })).not.toBeChecked();
 
-    // Manager role settings and Manager prompt/standing rules are separated into sibling tabs inside 角色与工作流.
-    await page.getByRole('navigation', { name: '项目设置类别' }).getByRole('link', { name: '角色与工作流', exact: true }).click();
-    await page.getByTestId('roles-tab-manager').click();
+    // Manager role settings and Manager prompt/standing rules are entered from AI 团队 → 角色池.
+    await page.locator('#tabs').getByRole('link', { name: '角色池', exact: true }).click();
+    await page.getByTestId('ai-pool-manager-link').click();
     await expect(promptReading(page, 'Manager 提示词')).toBeVisible();
     await expect(actions).toHaveCount(0); await expect(readOnly).toHaveCount(0); await expect(development).toHaveCount(0);
     await (await promptEditor(page, 'Manager 提示词')).fill('Choose useful work within the project authority.');
@@ -93,7 +93,8 @@ for (const role of ['super_admin', 'project_admin']) test(`${role} configures pr
     expect((await admin('/api/repositories/101/policy')).value.policy.capability_ceiling).toBe('read');
     expect((await admin('/api/repositories/101/manager')).value.manager.events['pull_request.synchronize']).toBe(false);
     await screenshots(page, role, 'events', page.getByRole('heading', { name: '监听的事件来源', exact: true }));
-    await page.getByRole('navigation', { name: '项目设置类别' }).getByRole('link', { name: '角色与工作流', exact: true }).click();
+    await page.locator('#tabs').getByRole('link', { name: '角色池', exact: true }).click();
+    await page.getByTestId('ai-pool-all-roles').click();
     await expect(page.getByLabel('开启角色协调', { exact: true })).toHaveCount(0);
     await expect(page.getByText(/交给主控（/)).toHaveCount(0);
     await screenshots(page, role, 'roles', page.getByRole('link', { name: /基本与自动化设置/ }));

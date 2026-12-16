@@ -60,7 +60,7 @@ launchpad 把单个仓库的行为集中收敛在控制台的项目配置里（�
 
 ## 3. Manager 流程、提示词与常设规则
 
-在「项目设置 → 角色与工作流 → Manager 提示词与规则」（`#/projects/<id>/roles?tab=manager`）管理项目级分派提示词与常设规则（与「团队角色」保存栏隔离；最近分派记录位于项目「运行状态」`#/projects/<id>/activity`）：
+在「AI 团队 → 角色池 → Manager 提示词与规则」（`#/projects/<id>/roles?tab=manager`）管理项目级分派提示词与常设规则（与「团队角色」保存栏隔离；最近分派记录位于项目「运行状态」`#/projects/<id>/activity`）：
 
 - **内置六大场景提示词**：未自定义的仓库默认使用 [`docs/prompts/manager-dispatch.md`](../prompts/manager-dispatch.md)，覆盖六大场景：① 代码仓问答与调研、② Issue/PR 日常管理、③ Issue/PR 检视、④ 特性开发与缺陷修复、⑤ 分支/PR 自主测试、⑥ CI 失败与定时主动发现。每章配有可视化 Mermaid 流程图与边界准则。
 - **可视化阅读与对话改流程**：提示词卡片默认展示排版与流程图阅读视图，可切换「编辑源码」直接编辑，也可点击「在管理助手中用对话改流程」——助手会先讲清变更背景，存在多种可行方案时给出推荐方案、备选与各自优缺点并展示修改前后两张流程图，经你确认后再写回。
@@ -69,7 +69,7 @@ launchpad 把单个仓库的行为集中收敛在控制台的项目配置里（�
 
 ## 4. 项目角色池与默认配置
 
-在「项目设置 → 角色与工作流 → 团队角色」（`#/projects/<id>/roles`）配置项目协作角色（默认角色池为 `Manager`、`Developer`、`Tester`、`Reviewer`、`UX reviewer` 与 `Independent QA`；原独立 `Task Coordinator` 已退役，项目事件分派、任务内多角色编排与跨任务排期/依赖等待统一由 `Manager` 承担）：
+在「AI 团队 → 角色池」（点击「配置 Bot」「新增 Bot」或「全部角色与后端状态」，对应 `#/projects/<id>/roles`）配置项目协作角色（默认角色池为 `Manager`、`Developer`、`Tester`、`Reviewer`、`UX reviewer` 与 `Independent QA`；原独立 `Task Coordinator` 已退役，项目事件分派、任务内多角色编排与跨任务排期/依赖等待统一由 `Manager` 承担）：
 
 - **跟随默认与自定义**：未修改过的项目自动跟随当前版本的推荐配置（默认推荐 `Pi` 后端）；`native` 后端已删除：升级时，自定义配置和任务里冻结的配置快照中选了 `native` 的角色一次性改为 `pi`（角色覆写的模型要求 `text_json` 输出时改为工具调用输出，模型不变），迁移数量写进控制面启动日志；一旦保存自定义修改即转为项目独立版本，随时可点击「恢复默认」回到跟随内置默认（历史版本保留可查）。升级前保存过 `coordinator` 的旧项目配置读取与重存时会自动平滑过滤，历史修订与任务详情快照保持只读可读。
 - **单页表单编辑**：支持按角色配置名称、启停状态、职责说明、完整可编辑提示词、Agent 后端（`pi`、`claude_code`、`codex`、`icode`、`workswarm`；Manager 与 QA 固定使用 `pi`，表单只显示不提供选择）、角色覆写模型（所有平台模型统一经控制面透传网关调用，不做跨协议格式转换；各后端支持的模型协议为：`pi`、`icode` 支持 Chat Completions / Responses / Anthropic Messages，`codex` 仅支持 Responses，`claude_code` 仅支持 Anthropic Messages，`workswarm` 支持 Chat Completions / Anthropic Messages；所选模型协议与后端不匹配时在保存和启动阶段直接拒绝并返回 `harness_model_api_unsupported`；Claude Code 与 Codex 还支持切换模型来源为「项目电脑内自行配置（不注入模型配置）」，在「项目设置 → 模型」（`#/projects/<id>/model`）只写维护 `/workspace/home` 下的配置文件）、直接勾选 Skill（附一键勾选推荐组合与内置版本升级提示）、预算（沿用默认限制 / 自定义轮次、输出 token 与累计用量上限）与逐项权限。Manager 与 QA 为必需角色，不可停用或删除。
@@ -100,7 +100,7 @@ launchpad 把单个仓库的行为集中收敛在控制台的项目配置里（�
 - **角色直接勾选、推荐预设与生效预览**：
   - 单个角色在「高级设置 → 技能」中直接勾选技能库内的 Skill 并选择锁定版本（单角色上限 64 项 / 512 文件 / 16 MiB），同时提供「一键勾选推荐技能」与「恢复本角色默认」快捷按钮，实时展示**当前草稿生效技能**（含可信 `.agents/skills/` 自动叠加说明）与同名冲突提示；同一角色引用同名 slug 的不同版本或来源时，保存返回 `400 skill_version_conflict`。历史旧地址 `#/projects/<id>/roles?view=skills` 与 `?view=library` 自动平滑跳转至技能页签（`?tab=library`）。
 - **限制与边界**：独立技能库支持普通 UTF-8 文本与白名单受控静态资源（拒绝符号链接、子模块、路径逃逸、文件/目录前缀冲突及未知二进制），单文件上限 512 KiB、单 Skill 上限 8 MiB 且最多 256 个文件；仓库自动挂载规则缓存（`.agents/skills/`）维持最多 256 个文本文件、单文件 512 KiB、总计 1 MiB 边界，仓库其他业务目录里的 `SKILL.md` 不当作协作 Skill 加载。Skill 只指导工作方法，不能扩大权限或绕过控制面规则。
-- **技能候选（实验版，默认关闭）**：超级管理员可为既有技能库条目提交「叠加一个新版本」的候选提案（`src/roles/skill-candidates.ts`）：一个候选只针对一个技能，提案文件必须全部落在该技能自己的 `.agents/skills/<slug>/` 目录内（平台源码、其他技能目录、评测资产与 `.github/` 等一律按三级 Scope 拒绝并写入审计），文件本身沿用技能库的 frontmatter、类型与大小上限，候选内容不能扩大工具或权限。功能由平台开关 `eval.skill_candidates_ui` 控制（默认关闭，键缺失即关闭）：关闭时不渲染任何候选视图，全部候选接口按 `409 skill_candidates_disabled` 关闭；开启路径在「项目设置 → 角色与工作流 → 技能」底部仅超管可见的折叠区「高级 · 实验性功能」开关卡片（带「实验版 · 研发中」标识与风险提示），开启后同页出现「技能候选」页签（创建草稿、按状态筛选、查看详情与审计事件、填写原因撤回）。
+- **技能候选（实验版，默认关闭）**：超级管理员可为既有技能库条目提交「叠加一个新版本」的候选提案（`src/roles/skill-candidates.ts`）：一个候选只针对一个技能，提案文件必须全部落在该技能自己的 `.agents/skills/<slug>/` 目录内（平台源码、其他技能目录、评测资产与 `.github/` 等一律按三级 Scope 拒绝并写入审计），文件本身沿用技能库的 frontmatter、类型与大小上限，候选内容不能扩大工具或权限。功能由平台开关 `eval.skill_candidates_ui` 控制（默认关闭，键缺失即关闭）：关闭时不渲染任何候选视图，全部候选接口按 `409 skill_candidates_disabled` 关闭；开启路径在「AI 团队 → 角色池 → 技能库」底部仅超管可见的折叠区「高级 · 实验性功能」开关卡片（带「实验版 · 研发中」标识与风险提示），开启后同页出现「技能候选」页签（创建草稿、按状态筛选、查看详情与审计事件、填写原因撤回）。
 - **技能候选配对评测（实验版，默认关闭）**：独立开关 `eval.skill_variants_pairing`（默认关闭，开启同样只走超管设置 PATCH 并写入审计，且要求候选开关已开启）。开启后超管可对 `draft` 候选发起「配对评测」（`POST /api/repositories/:id/skills/:skillId/candidates/:candidateId/evaluate`，同步执行并直接返回终态）：题库每道题分别用基线版本与候选提案的技能内容注入提示各跑一次模型调用，结果按臂（baseline / candidate）分开记录与聚合，报告按题配对对照、永不合并成单一分数；全部产物落在候选私有的评测表中，既有评测运行历史与生产用量账本零写入。评测启动时会用与创建时完全相同的 Scope 校验和文件契约重新校验存储的提案并核对内容哈希，任何漂移按 `skill_candidate_content_drift` / Scope 拒绝 fail-closed；候选进入评测中（`evaluating`）后其基线技能被冻结（版本更新与删除返回 `409 skill_baseline_frozen`），评测结果经「评测报告」接口按题查看，无合法契约的题跳过不计量。
 - **技能晋升门禁与回滚（实验版，默认关闭）**：独立开关 `eval.skill_promotion`（默认关闭，键缺失即关闭，开启只走超管设置 PATCH 并写入审计，且要求候选开关已开启；配对开关不是晋升的前置条件）。开启后超管可对停在 `evaluating` 的候选做出裁决（`POST /api/repositories/:id/skills/:skillId/candidates/:candidateId/promote | reject | rollback`，全部仅超管）：
   - **晋升（promote，需指明消耗哪次配对 `eval_id`）**由硬编码门禁裁决，规则不可配置也不可放宽：配对必须已完成、两臂在评测集的 validation 切分上全部得分且无失败题，候选臂加权均分（`valid`）必须**严格高于**基线臂（平局即驳回），候选臂证据成本不得超过基线臂的 2 倍且不得存在无法计费的调用；裁决依据每题结果行与用量行重新计算，不读任何汇总列，任何请求字段都无法放宽规则。门禁通过后，提案在同一事务内重新过一遍创建时的全部校验（Scope、文件契约、内容哈希）并物化为技能的下一个不可变版本，版本号与完整裁决写入候选轨迹与审计。

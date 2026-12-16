@@ -42,9 +42,15 @@ test('shared desktop rail and mobile navigation expose real destinations across 
     await page.setViewportSize({width:1440,height:1000});await page.goto(h.admin+'/#/projects/101/roles');
     for(const name of ['项目总览','管理助手','待我决定','用量与成本','个人设置','系统设置']) await expect(page.locator('#console-sidebar').getByRole('link',{name,exact:true})).toBeVisible();
     await expect(page.locator('#tabs').getByRole('button',{name:'仓库事件',exact:true})).toHaveCount(0);
+    // Role configuration belongs to AI 团队 → 角色池 rather than 项目设置类别.
+    await expect(page.locator('#console-sidebar [aria-current=page]')).toHaveText('角色池');
+    await expect(page.getByRole('navigation', { name: '项目设置类别' })).toHaveCount(0);
+    await expect(page.getByTestId('roles-back-to-pool')).toHaveAttribute('href', '#/projects/101/ai/roles');
+    await page.locator('#console-sidebar').getByRole('link', { name: '项目设置', exact: true }).click();
     // Settings categories stay separate from the scope work navigation.
     const projectNav = page.getByRole('navigation', { name: '项目设置类别' });
-    await expect(projectNav.locator('[aria-current=page]')).toHaveText('角色与工作流');
+    await expect(projectNav.locator('[aria-current=page]')).toHaveText('基本与自动化');
+    await expect(projectNav.getByRole('link',{name:'角色与工作流',exact:true})).toHaveCount(0);
     await expect(projectNav.getByRole('link',{name:'项目知识',exact:true})).toHaveCount(0);
     await projectNav.getByRole('link',{name:'模型',exact:true}).click();
     await expect(page).toHaveURL(/#\/projects\/101\/model$/);await page.reload();

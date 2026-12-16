@@ -31,10 +31,11 @@ test('the Manager edits its prompt and decisions, while project listeners own ev
     await page.getByLabel('用户名', { exact: true }).fill('administrator');
     await page.getByLabel('密码', { exact: true }).fill(password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
-    // An old workflows address opens Manager 提示词与规则; the navigation has no workflows page any more (#1555).
+    // An old workflows address opens Manager 提示词与规则 under AI 团队 → 角色池; there is no workflows or settings-bar entry (#1555).
     await expect(page).toHaveURL(/#\/projects\/101\/roles\?tab=manager$/);
-    await expect(page.locator('.project-nav').getByRole('link', { name: '角色与工作流', exact: true })).toHaveAttribute('aria-current', 'page');
-    await expect(page.locator('.project-nav').getByRole('link', { name: '工作流', exact: true })).toHaveCount(0);
+    await expect(page.locator('#console-sidebar [aria-current=page]')).toHaveText('角色池');
+    await expect(page.getByRole('navigation', { name: '项目设置类别' })).toHaveCount(0);
+    await expect(page.getByTestId('roles-back-to-pool')).toHaveAttribute('href', '#/projects/101/ai/roles');
     const prompt=page.getByLabel('Manager 提示词',{exact:true});
     await expect(prompt).toHaveValue(/Every event/);
     await expect(page.getByText(/^章节与内置文本/)).toHaveCount(0);

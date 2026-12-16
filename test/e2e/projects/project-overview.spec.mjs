@@ -232,12 +232,12 @@ test.describe('project-subpage-loading', () => {
 
       // Going back to the page already rendered while another page's read is out names that page again at once.
       gate.held = true;
-      await picker.selectOption('#/projects/101/roles');
-      await expect(loading.getByRole('heading', { name: '正在打开「角色与工作流」', exact: true })).toBeVisible();
+      await picker.selectOption('#/projects/101/model');
+      await expect(loading.getByRole('heading', { name: '正在打开「模型」', exact: true })).toBeVisible();
       await page.goBack();
       await expect(page).toHaveURL(/#\/projects\/101\/release$/);
       await expect(loading.getByRole('heading', { name: '正在打开「发版本」', exact: true })).toBeVisible();
-      await expect(body.getByText('正在打开「角色与工作流」', { exact: true })).toHaveCount(0);
+      await expect(body.getByText('正在打开「模型」', { exact: true })).toHaveCount(0);
       await expect(picker).toHaveValue('#/projects/101/release');
       gate.held = false; gate.release();
       await expect(body.getByRole('heading', { name: '准备新版本', exact: true })).toBeVisible();
@@ -247,13 +247,13 @@ test.describe('project-subpage-loading', () => {
       // 1440: the same through the address (sidebar breadcrumb instead of the picker).
       await page.setViewportSize({ width: 1440, height: 900 });
       gate.held = true;
-      await page.evaluate(() => { location.hash = '#/projects/101/roles'; });
-      await expect(loading.getByRole('heading', { name: '正在打开「角色与工作流」', exact: true })).toBeVisible();
+      await page.evaluate(() => { location.hash = '#/projects/101/model'; });
+      await expect(loading.getByRole('heading', { name: '正在打开「模型」', exact: true })).toBeVisible();
       await expect(body.getByRole('heading', { name: '准备新版本', exact: true })).toHaveCount(0);
-      await expect(page.getByRole('navigation', { name: '项目设置类别' }).locator('[aria-current=page]')).toHaveText('角色与工作流');
+      await expect(page.getByRole('navigation', { name: '项目设置类别' }).locator('[aria-current=page]')).toHaveText('模型');
       gate.held = false; gate.release();
       await expect(loading).toHaveCount(0);
-      await expect(body.getByText('正在打开「角色与工作流」', { exact: true })).toHaveCount(0);
+      await expect(body.getByText('正在打开「模型」', { exact: true })).toHaveCount(0);
 
       // A re-render of the page already on screen keeps it while the read is out (no flash to a loading state).
       await page.evaluate(() => { location.hash = '#/projects/101/release'; });

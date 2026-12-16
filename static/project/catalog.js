@@ -4,7 +4,7 @@ const projectSections = [
   ['overview', '项目总览'],
   ['management', '管理助手'],
   ['inbox', '待处理'],
-  ['ai', 'AI助手'],
+  ['ai', 'AI 团队'],
   ['costs', '用量与成本'],
   ['new-task', '新建任务'],
   ['release', '发版本'],
@@ -18,10 +18,9 @@ const projectSections = [
   ['members', '成员与权限'],
   ['integrations', '接入与对外'],
 ];
-// Seven role-uniform project settings categories organized purely by business domain (no separate super-admin page).
+// Six role-uniform project settings categories organized purely by business domain (role configuration is entered from AI 团队 → 角色池).
 const projectSettingsSections = [
   ['basic', '基本与自动化', '项目概况、能力上限、自动合并、分支标签、事件来源与危险操作'],
-  ['roles', '角色与工作流', '团队角色、Manager 提示词与常设规则、技能库'],
   ['model', '模型', '项目默认模型、项目专属模型、共享模型与 CLI 本地配置'],
   ['machine', '运行环境', '虚拟电脑、资源与节点、预编译构建、工具卷、环境密钥与 SSH 主机'],
   ['schedules', '定时与通知', '项目定时任务与事件通知'],
@@ -46,8 +45,13 @@ function projectWorkSections() {
     ['costs', t('nav.costs')]];
 }
 function projectNavigationGroups() {
+  const work = projectWorkSections();
+  const inboxIndex = work.findIndex(([key]) => key === 'inbox');
+  const mobileWork = inboxIndex >= 0
+    ? [...work.slice(0, inboxIndex + 1), ['ai/roles', t('nav.ai_roles')], ...work.slice(inboxIndex + 1)]
+    : [...work, ['ai/roles', t('nav.ai_roles')]];
   return [
-    [t('nav.project_work'), projectWorkSections()],
+    [t('nav.project_work'), mobileWork],
     [t('nav.project_settings_group'), projectSettingsSections],
   ];
 }

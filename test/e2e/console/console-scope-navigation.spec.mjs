@@ -24,6 +24,7 @@ for(const role of ['super','member']) test(`${role}: sidebar, phone destinations
       for(const width of [1440,1024,768]) {
         await page.setViewportSize({width,height:1000});
         await expect(page.locator('.console-primary-nav a')).toHaveText(entries.map(([,name])=>name));
+        if(scope==='101') await expect(page.locator('#console-sidebar .ai-toggle')).toHaveText('AI 团队');
         expect(await page.locator('.console-primary-nav a').evaluateAll(nodes=>nodes.map(n=>n.getAttribute('href')))).toEqual(entries.map(([key])=>scope==='all'?'#/'+key:'#/projects/101/'+key));
         await expect(page.locator('.console-settings-nav a')).toHaveText(scope==='all'?['Agent API 与 Skill','系统设置']:['系统设置']);
         await expect(page.locator('#console-sidebar #identity [data-console-nav=preferences]')).toHaveText('个人设置');
@@ -40,8 +41,8 @@ for(const role of ['super','member']) test(`${role}: sidebar, phone destinations
         const picker=page.getByLabel('当前页面',{exact:true});
         if(scope==='101') {
           await hit(picker);await expect(picker).toHaveValue('#/projects/101/costs');
-          await expect(picker.locator('optgroup[label="项目工作"] option')).toHaveText([...work.map(([,name])=>name),'用量与成本']);
-          await expect(picker.locator('optgroup[label="设置"] option')).toHaveText(['基本与自动化','角色与工作流','模型','运行环境','定时与通知','成员与权限','接入与对外']);
+          await expect(picker.locator('optgroup[label="项目工作"] option')).toHaveText([work[0][1], work[1][1], '角色池', ...work.slice(2).map(([,name])=>name), '用量与成本']);
+          await expect(picker.locator('optgroup[label="设置"] option')).toHaveText(['基本与自动化','模型','运行环境','定时与通知','成员与权限','接入与对外']);
           await expect(picker.locator('optgroup[label="超管管控"]')).toHaveCount(0);
           await picker.selectOption('#/projects/101/basic');await expect(page.getByRole('button',{name:'刷新项目设置',exact:true})).toBeVisible();
           await hit(picker);await picker.selectOption('#/projects/101/inbox');await expect(page.locator('.console-inbox')).toBeVisible();
@@ -71,6 +72,7 @@ for(const role of ['super','member']) test(`${role}: sidebar, phone destinations
     }
     await page.setViewportSize({width:1440,height:1000});
     await selectLocale(page, 'English');
+    await expect(page.locator('#console-sidebar .ai-toggle')).toHaveText('AI team');
     await expect(page.locator('.console-primary-nav a')).toHaveText(['Project overview','My decisions','In progress','History','Bot roles','Management assistant','Releases','Project knowledge','Usage & costs','Project settings']);
     await expect(page.locator('.console-settings-nav')).toHaveAccessibleName('Settings and administration');await expect(page.locator('.console-settings-nav a')).toHaveText(['System settings']);
     await expect(page.locator('#console-sidebar #identity [data-console-nav=preferences]')).toHaveText('Personal settings');

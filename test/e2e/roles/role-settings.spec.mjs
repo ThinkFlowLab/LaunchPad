@@ -18,10 +18,11 @@ test('角色概览和详情通过表单保存模型、提示词、预算、技�
     await page.goto(h.admin + '/#/projects/101/roles');
     await page.getByLabel('用户名', { exact: true }).fill('administrator'); await page.getByLabel('密码', { exact: true }).fill(password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
-    // #707: the project row is the settings categories; the role list keeps its own crumb below it.
-    const categories = page.getByRole('navigation', { name: '项目设置类别' });
-    await expect(categories.locator('[aria-current=page]')).toHaveText('角色与工作流');
-    await expect(categories.getByRole('link', { name: '项目知识', exact: true })).toHaveCount(0);
+    // Role configuration belongs under AI 团队 → 角色池, with a direct back link and no 项目设置类别 bar.
+    await expect(page.locator('#console-sidebar .ai-toggle')).toHaveText('AI 团队');
+    await expect(page.locator('#console-sidebar [aria-current=page]')).toHaveText('角色池');
+    await expect(page.getByRole('navigation', { name: '项目设置类别' })).toHaveCount(0);
+    await expect(page.getByTestId('roles-back-to-pool')).toHaveAttribute('href', '#/projects/101/ai/roles');
     await expect(page.locator('[data-role-version]').first()).toHaveText('正在使用默认配置，内置默认更新时自动跟随。');
     await openRoleAdvanced(page);
     await expect(page.getByRole('heading', { name: '角色概览', exact: true })).toBeVisible();

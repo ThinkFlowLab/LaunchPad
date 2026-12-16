@@ -134,7 +134,12 @@ function syncConsoleNavigation(repo) {
   const entries = id ? projectWorkSections() : [['projects', t('nav.projects')], ['inbox', t('nav.inbox')], ['management', t('nav.management')], ['costs', t('nav.costs')]];
   const isAgentTokensPage = !project && tab === 'identity' && /^#\/identity\/agent-tokens(?:$|\?|\/)/.test(location.hash);
   const desktopProject = id && !consoleMedia.matches;
-  const aiView = desktopProject && (project?.section === 'inbox' ? 'decisions' : project?.section === 'ai' ? project.item : null);
+  const aiView = desktopProject && (
+    project?.section === 'inbox' ? 'decisions'
+      : project?.section === 'roles' ? 'roles'
+      : project?.section === 'ai' ? project.item
+      : null
+  );
   const active = tab === 'task' ? null : aiView ? 'ai-' + aiView : project ? (isProjectSettingsSection(project.section) ? 'basic' : project.section) : isAgentTokensPage && !desktopProject ? 'agent-tokens' : personalPage() ? 'preferences' : tab;
   const primary = document.querySelector('.console-primary-nav'), settings = document.querySelector('.console-settings-nav');
   const work = desktopProject ? entries
@@ -331,7 +336,12 @@ function syncConsoleShell() {
   // Work navigation and settings categories share the sidebar's role-aware source.
   if (project && repo) {
     $('console-section-label').hidden = false;
-    const here = `#/projects/${project.id}/${project.section}`, caption = projectSectionCaption(project.section);
+    const here = project.section === 'ai' && project.item
+      ? `#/projects/${project.id}/ai/${project.item}`
+      : `#/projects/${project.id}/${project.section}`;
+    const caption = project.section === 'ai'
+      ? projectAiCaption(project.item)
+      : projectSectionCaption(project.section);
     for (const [title, items] of projectNavigationGroups()) {
       const group = document.createElement('optgroup'); group.label = title;
       for (const [key, name] of items) {
