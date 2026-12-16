@@ -55,6 +55,7 @@ function basicSection() {
 
   const permissionsForm = projectPermissionsPolicyForm(save, editable);
   const branchLabelsForm = projectBranchLabelsForm(save, editable);
+  branchLabelsForm.classList.add('project-branch-labels-card');
   const techInfoFold = projectTechInfoFold();
   const dangerCard = projectDangerCard();
 

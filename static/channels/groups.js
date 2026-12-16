@@ -216,16 +216,19 @@ function buildGroupBindingEditor(data, { targetChatId = null, onClose = () => { 
   }) });
 
   // GitHub (#1540): one write tier, and what the group reads per resource (all of them unless narrowed below).
-  const githubFieldset = element('fieldset', '', 'feishu-level-choices'); githubFieldset.append(element('legend', 'GitHub 权限'));
-  const githubControls = new Map(), githubReadsFold = element('details', '', 'fold feishu-level-items'), githubEffective = note('');
+  const githubFieldset = automationLadder({
+    name: 'binding_github_write',
+    legend: 'GitHub 权限',
+    options: githubWriteLadderItems(githubWriteOptions),
+    value: 'comment',
+    scale: ['只读观察', '最高写入'],
+    className: 'feishu-level-choices',
+    disabledTipText: '当前档位超出所选仓库能力上限，或「可开 PR」需要先开启「只读 + 可新增」以上项目任务权限。',
+  });
+  const githubControls = githubFieldset.controls, githubReadsFold = element('details', '', 'fold feishu-level-items'), githubEffective = note('');
   const githubReadsSummary = element('summary', '逐项设置 GitHub 读取'); githubReadsFold.append(githubReadsSummary);
   let githubReads = {}, platformEdited = {};
-  for (const [id, title, detail] of githubWriteOptions) {
-    const control = document.createElement('input'); control.type = 'radio'; control.name = 'binding_github_write'; control.value = id;
-    const label = element('label', '', 'check'); label.append(control, ' ' + title);
-    githubFieldset.append(label, note(detail)); githubControls.set(id, control);
-  }
-  const chosenGithubWrite = () => [...githubControls].find(([, control]) => control.checked)?.[0] || 'comment';
+  const chosenGithubWrite = () => githubFieldset.value || 'comment';
   const renderGithubReads = source => {
     // A write saved before the ladder reads too; the editor shows and saves it as a read.
     githubReads = Object.fromEntries(githubItems.map(item => [item.id, ['none', 'deny'].includes(source?.[item.id]) ? 'none' : 'read']));
@@ -233,18 +236,19 @@ function buildGroupBindingEditor(data, { targetChatId = null, onClose = () => { 
   };
   githubFieldset.append(githubEffective, githubReadsFold);
 
-  const taskModes = element('fieldset', '', 'feishu-level-choices');
-  const selectedTaskMode = () => [...taskModes.querySelectorAll('input')].find(input => input.checked)?.value || 'none';
+  const taskModes = automationLadder({
+    name: 'binding_task_mode',
+    legend: '项目任务权限',
+    options: groupTaskLadderItems(groupTaskOptions),
+    value: 'none',
+    scale: ['隔离不可见', '完全可读写'],
+    className: 'feishu-level-choices',
+  });
+  const selectedTaskMode = () => taskModes.value || 'none';
   const fillTaskMode = mode => {
-    taskModes.replaceChildren(element('legend', '项目任务权限'));
     const options = [...groupTaskOptions];
     if (mode === 'custom') options.push(['custom', '保留旧权限', groupTaskScope(data.bindings.find(b => b.chat_id === chat.value))]);
-    for (const [id, title, detail] of options) {
-      const control = document.createElement('input');
-      control.type = 'radio'; control.name = 'binding_task_mode'; control.value = id; control.checked = id === mode;
-      const label = element('label', '', 'check'); label.append(control, ' ' + title);
-      taskModes.append(label, note(detail));
-    }
+    taskModes.setOptions(groupTaskLadderItems(options), mode);
   };
   // What the chosen tier means in the chosen repositories (#1540): each takes it only up to its own capability ceiling, so a
   // tier above every chosen ceiling cannot be chosen; develop means tasks that open PRs, so it needs a task mode that creates
@@ -258,6 +262,7 @@ function buildGroupBindingEditor(data, { targetChatId = null, onClose = () => { 
     const creates = ['create', 'write'].includes(selectedTaskMode());
     const unavailable = id => tierRank(id) > tierRank(highest) || id === 'develop' && !creates;
     for (const [id, control] of githubControls) control.disabled = unavailable(id);
+    githubFieldset.sync();
     for (const [preset, control] of presetButtons) control.disabled = tierRank(preset.github) > tierRank(highest);
     const capped = chosen.filter(p => p.capability_ceiling && tierRank(p.capability_ceiling) < tierRank(tier))
       .map(p => `${p.full_name} 按「${githubLevelName(p.capability_ceiling)}」`);
@@ -289,7 +294,7 @@ function buildGroupBindingEditor(data, { targetChatId = null, onClose = () => { 
   presetBar.append(element('span', '快捷填充：'));
   for (const preset of groupQuickPresets) {
     const presetButton = button(preset.name, () => {
-      for (const [id, control] of githubControls) control.checked = id === preset.github;
+      githubFieldset.value = preset.github;
       renderGithubReads(null);
       fillTaskMode(preset.task); showGithubEffective();
       renderPlatformItems(preset.platform);
@@ -591,7 +596,15 @@ function buildGroupBindingEditor(data, { targetChatId = null, onClose = () => { 
     computerWarning);
   form.append(assistantFieldset);
 
-  const participation = channelSelect(form, '助手发言范围', 'binding_participation', participationOptions);
+  const participation = automationLadder({
+    name: 'binding_participation',
+    legend: '助手发言范围',
+    options: participationLadderItems(),
+    value: 'mentions',
+    scale: ['被动点名 · 低消耗', '主动旁听 · 高响应'],
+    className: 'feishu-level-choices',
+  });
+  form.append(participation);
   form.append(note('注意：群内所有成员都能看到助手读取的所选仓库内容（包括私有仓库），由配置人负责控制范围。所有获准消息都会存入本地；扩大发言范围会增加模型用量（单仓库群同时计入该项目成本）。'));
   const status = element('p', '', 'view-error'); status.setAttribute('role', 'alert');
   const ownership = note(''); ownership.setAttribute('role', 'status');
@@ -650,7 +663,7 @@ function buildGroupBindingEditor(data, { targetChatId = null, onClose = () => { 
     save.disabled = unavailable || locked;
     const initial = current?.permissions ? { ...current.permissions } : defaultPermissions();
     const ghWrite = current?.github_write || initial.github_write || 'comment';
-    for (const [id, control] of githubControls) control.checked = id === ghWrite;
+    githubFieldset.value = ghWrite;
     renderGithubReads(initial);
     fillTaskMode(current?.task_mode || 'none'); showGithubEffective();
     renderPlatformItems(initial);

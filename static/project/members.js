@@ -58,12 +58,19 @@ function membersSection() {
   const delegateMessage = element('p', '', 'view-error'); delegateMessage.setAttribute('role', 'alert');
   const presets = [['只读：提问和查看任务', ['tasks.read']], ['成员：提问、创建任务、管理自己发起的任务', ['tasks.read', 'tasks.write', 'tasks.manage_own']]];
   const delegateForm = data => {
-    const form = element('div', '', 'actions member-add'), login = document.createElement('input'), level = document.createElement('select');
+    const form = element('div', '', 'member-delegate-form'), row = element('div', '', 'member-delegate-row'), login = document.createElement('input');
     login.type = 'text'; login.placeholder = 'GitHub 用户名'; login.setAttribute('aria-label', '被授权人的 GitHub 用户名');
-    level.setAttribute('aria-label', '授权级别');
     const levels = [...presets, ['项目管理员：本项目的全部能力，也能再授权', data.delegable_capabilities]]
       .filter(([, capabilities]) => capabilities.length && capabilities.every(capability => data.delegable_capabilities.includes(capability)));
-    levels.forEach(([label], index) => level.add(new Option(label, String(index))));
+    const level = automationLadder({
+      name: `member_grant_level_${String(id).replace(/[^a-zA-Z0-9_-]/g, '_')}`,
+      legend: '授权级别',
+      ariaLabel: '授权级别',
+      options: memberGrantLadderItems(levels),
+      value: '0',
+      scale: ['最小权限', '全面管理'],
+      compact: true,
+    });
     const submit = button('授权', async () => {
       const name = login.value.trim(); if (!name || !live()) return;
       submit.disabled = true; delegateMessage.textContent = '';
@@ -71,7 +78,8 @@ function membersSection() {
       catch (err) { if (live()) delegateMessage.textContent = (err.status === 404 ? '没有找到用这个 GitHub 用户名登录过本平台的账号。' : '授权失败：') + (err.status === 404 ? '' : readErrorText(err)); }
       finally { submit.disabled = false; }
     });
-    form.append(login, level, submit);
+    row.append(login, submit);
+    form.append(level, row);
     const wrap = element('div', '', 'member-delegate');
     wrap.append(element('h4', '授权成员'), note('按 GitHub 用户名给本项目的成员授权（对方须先用 GitHub 登录过本平台）；仅可授出你在本项目拥有的权限。'), form, delegateMessage);
     return wrap;

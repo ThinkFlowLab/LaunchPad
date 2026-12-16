@@ -84,9 +84,16 @@ async function trustedOrganizations(request) {
   const defaults = (owner, value) => {
     const model = document.createElement('select'); model.setAttribute('aria-label', `${owner} 的默认模型`);
     model.add(new Option('不设默认模型（项目会等待模型配置）', '')); shared.forEach(m => model.add(new Option(modelChoiceName(m), m.id))); model.value = value?.model?.id || '';
-    const ceiling = document.createElement('select'); ceiling.setAttribute('aria-label', `${owner} 的默认能力上限`);
-    projectCeilingOptions.forEach(([level, title]) => ceiling.add(new Option(title, level))); ceiling.value = value?.capability_ceiling || 'issue';
-    return { model, ceiling, controls: [field('默认模型', model), field('默认能力上限', ceiling)] };
+    const ceiling = automationLadder({
+      name: `trusted_ceiling_${String(value?.owner_id || owner).replace(/[^a-zA-Z0-9_-]/g, '_')}`,
+      legend: '默认能力上限',
+      ariaLabel: `${owner} 的默认能力上限`,
+      options: githubWriteLadderItems(projectCeilingOptions),
+      value: value?.capability_ceiling || 'issue',
+      scale: ['保守只读', '高度自动'],
+      compact: true,
+    });
+    return { model, ceiling, controls: [field('默认模型', model), ceiling] };
   };
   const save = async (owner, form) => {
     message.textContent = '';

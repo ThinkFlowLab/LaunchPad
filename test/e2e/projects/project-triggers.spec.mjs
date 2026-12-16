@@ -34,18 +34,41 @@ for (const role of ['super_admin', 'project_admin']) test(`${role} configures pr
     await expect(page.getByRole('heading', { name: '监听的事件来源', exact: true })).toBeVisible();
     expect(roleReads).toEqual([]); // Project listeners do not need to load any role definition.
     await expect(page.getByLabel('Manager 提示词', { exact: true })).toHaveCount(0);
-    // Capability ceiling, auto-merge policy, and direct branch writes share one unified PATCH /policy form (#1555).
+    // Capability ceiling, auto-merge policy, and direct branch writes share one unified PATCH /policy form (#1555),
+    // rendered as left-to-right progressive automation ladders with escalating icons and hover work-mode tooltips.
+    const ceilingLadder = page.locator('.project-ceiling-choices');
+    const autoMergeLadder = page.locator('.project-auto-merge-choices');
+    await expect(ceilingLadder.locator('.automation-ladder-icon')).toHaveCount(5);
+    await expect(autoMergeLadder.locator('.automation-ladder-icon')).toHaveCount(3);
+    const ceilingXs = await ceilingLadder.locator('.automation-ladder-step').evaluateAll(nodes => nodes.map(n => n.getBoundingClientRect().x));
+    expect(ceilingXs.every((x, i) => i === 0 || x > ceilingXs[i - 1])).toBe(true);
+    const mergeXs = await autoMergeLadder.locator('.automation-ladder-step').evaluateAll(nodes => nodes.map(n => n.getBoundingClientRect().x));
+    expect(mergeXs.every((x, i) => i === 0 || x > mergeXs[i - 1])).toBe(true);
+    // Hovering a step reveals its work-mode tooltip without causing horizontal overflow.
+    const mergeStep = ceilingLadder.locator('.automation-ladder-step[data-value="merge"]');
+    await mergeStep.hover();
+    await expect(mergeStep.locator('.automation-ladder-tip')).toBeVisible();
+    await expect(mergeStep.locator('.automation-ladder-tip')).toContainText('按下方的自动合并策略合并 PR');
     const readOnly = page.getByLabel('只读', { exact: true }), development = page.getByLabel('可开 PR', { exact: true });
     await expect(readOnly).toBeChecked();
     for (const tier of ['可评论', '可提 Issue', '可合并']) await expect(page.getByLabel(tier, { exact: true })).not.toBeChecked();
     await development.check();
+    await expect(ceilingLadder.locator('.automation-ladder-step.is-passed')).toHaveCount(3);
+    await expect(ceilingLadder.locator('.automation-ladder-step.is-current')).toHaveAttribute('data-value', 'develop');
+    await expect(ceilingLadder.locator('[data-ladder-summary]')).toContainText('交付 bot PR');
     await consoleSave(page).click();
     await expect(page.locator('#project-page .flash')).toHaveText('已保存');
     expect((await admin('/api/repositories/101/policy')).value.policy.capability_ceiling).toBe('develop');
     // Auto-merge policy and direct branch writes live in the same card and save cleanly via the unified save bar.
     const disallow = page.getByLabel('不允许自动合并', { exact: true }), nonBot = page.getByLabel('不自动合并 bot 开发的 PR', { exact: true });
     await expect(disallow).toBeChecked(); await expect(nonBot).not.toBeChecked(); await expect(page.getByLabel('允许所有自动合并', { exact: true })).not.toBeChecked();
+    const allowAllStep = autoMergeLadder.locator('.automation-ladder-step[data-value="allow_all"]');
+    await allowAllStep.hover();
+    await expect(allowAllStep.locator('.automation-ladder-tip')).toBeVisible();
+    await expect(allowAllStep.locator('.automation-ladder-tip')).toContainText('包括 bot 自己的 PR');
     await nonBot.check();
+    await expect(autoMergeLadder.locator('.automation-ladder-step.is-passed')).toHaveCount(1);
+    await expect(autoMergeLadder.locator('[data-ladder-summary]')).toContainText('其他 PR 满足仓库规则时');
     const directWrites = page.getByLabel('允许直接写分支', { exact: true });
     await expect(directWrites).not.toBeChecked();
     await expect(page.getByTestId('policy-merge-cap-hint')).toContainText('当前能力上限是「可开 PR」，低于「可合并」');

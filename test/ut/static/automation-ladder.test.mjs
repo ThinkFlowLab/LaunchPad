@@ -1,0 +1,147 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { loadConsole } from '../../fixtures/console-page.mjs';
+
+const SCRIPTS = ['static/i18n.js', 'static/app.js', 'static/views.js', 'static/project.js'];
+
+test('automationLadder builds native progressive radio steps with SVG icons, hover tooltips, and cumulative state syncing', () => {
+  const page = loadConsole(SCRIPTS, () => [200, {}]);
+  const res = JSON.parse(JSON.stringify(page.run(`(() => {
+    const changes = [];
+    const ladder = automationLadder({
+      name: 'capability_ceiling',
+      legend: '能力上限',
+      options: githubWriteLadderItems(projectCeilingOptions),
+      value: 'issue',
+      scale: ['保守只读', '高度自动'],
+      onChange: value => changes.push(value),
+    });
+    const steps = ladder.querySelectorAll('.automation-ladder-step');
+    const radios = ladder.querySelectorAll('input.automation-ladder-input');
+    const icons = ladder.querySelectorAll('svg.automation-ladder-icon');
+    const tips = ladder.querySelectorAll('[role=tooltip]');
+    const initialStates = steps.map(s => ({
+      value: s.dataset.value,
+      tone: s.dataset.tone,
+      passed: s.classList.contains('is-passed'),
+      current: s.classList.contains('is-current'),
+      future: s.classList.contains('is-future'),
+      title: s.querySelector('.automation-ladder-title span').textContent,
+      tipBody: s.querySelector('.automation-ladder-tip-body').textContent,
+      hasAriaDescribedBy: !!s.querySelector('input').getAttribute('aria-describedby'),
+    }));
+    const initialSummary = ladder.querySelector('[data-ladder-summary-text], .automation-ladder-summary-text').textContent;
+    const initialPill = ladder.querySelector('.automation-ladder-summary-pill').textContent;
+
+    // Switch via setter and verify progressive fill & active summary update.
+    ladder.value = 'develop';
+    const afterSet = steps.map(s => [s.dataset.value, s.classList.contains('is-passed'), s.classList.contains('is-current')]);
+    const developPill = ladder.querySelector('.automation-ladder-summary-pill').textContent;
+
+    // Disable highest step and sync: disabled notice in tooltip becomes visible.
+    ladder.controls.get('merge').disabled = true;
+    ladder.sync();
+    const mergeStep = steps[4];
+    const mergeDisabledState = {
+      stepDisabled: mergeStep.classList.contains('is-disabled'),
+      tipHidden: mergeStep.querySelector('.automation-ladder-tip-disabled').hidden,
+    };
+
+    // Trigger native change listener on comment radio.
+    const commentRadio = ladder.controls.get('comment');
+    for (const r of radios) r.checked = r === commentRadio;
+    for (const fn of commentRadio.listeners.change || []) fn({ target: commentRadio });
+
+    return {
+      legend: ladder.querySelector('legend').textContent,
+      stepCount: steps.length,
+      radioCount: radios.length,
+      iconCount: icons.length,
+      tipCount: tips.length,
+      initialStates,
+      initialSummary,
+      initialPill,
+      afterSet,
+      developPill,
+      mergeDisabledState,
+      finalValue: ladder.value,
+      changes,
+    };
+  })()`)));
+
+  assert.equal(res.legend, '能力上限');
+  assert.equal(res.stepCount, 5);
+  assert.equal(res.radioCount, 5);
+  assert.equal(res.iconCount, 5);
+  assert.equal(res.tipCount, 5);
+  assert.deepEqual(res.initialStates.map(s => s.title), ['只读', '可评论', '可提 Issue', '可开 PR', '可合并']);
+  assert.deepEqual(res.initialStates.map(s => [s.passed, s.current, s.future]), [
+    [true, false, false],
+    [true, false, false],
+    [false, true, false],
+    [false, false, true],
+    [false, false, true],
+  ]);
+  assert.ok(res.initialStates.every(s => s.hasAriaDescribedBy && s.tipBody.length > 10));
+  assert.equal(res.initialPill, '当前模式 · 第 3/5 档 · 可提 Issue');
+  assert.match(res.initialSummary, /新建 Issue/);
+  assert.deepEqual(res.afterSet, [
+    ['read', true, false],
+    ['comment', true, false],
+    ['issue', true, false],
+    ['develop', false, true],
+    ['merge', false, false],
+  ]);
+  assert.equal(res.developPill, '当前模式 · 第 4/5 档 · 可开 PR');
+  assert.deepEqual(res.mergeDisabledState, { stepDisabled: true, tipHidden: false });
+  assert.equal(res.finalValue, 'comment');
+  assert.deepEqual(res.changes, ['comment']);
+});
+
+test('automationLadder standalone legacy option does not falsely mark progressive steps as passed, and preset item builders cover all ladders', () => {
+  const page = loadConsole([...SCRIPTS, 'static/channels.js'], () => [200, {}]);
+  const res = JSON.parse(JSON.stringify(page.run(`(() => {
+    const taskOpts = groupTaskLadderItems([...groupTaskOptions, ['custom', '保留旧权限', '旧版自定义权限说明']]);
+    const taskLadder = automationLadder({ name: 'binding_task_mode', legend: '项目任务权限', options: taskOpts, value: 'custom' });
+    const customStates = taskLadder.querySelectorAll('.automation-ladder-step').map(s => ({
+      value: s.dataset.value,
+      standalone: s.classList.contains('is-standalone'),
+      passed: s.classList.contains('is-passed'),
+      current: s.classList.contains('is-current'),
+    }));
+    const customPill = taskLadder.querySelector('.automation-ladder-summary-pill').textContent;
+
+    const autoMerge = autoMergeLadderItems(projectAutoMergeOptions);
+    const participation = participationLadderItems();
+    const grants = memberGrantLadderItems([
+      ['只读：提问和查看任务', ['tasks.read']],
+      ['成员：提问、创建任务、管理自己发起的任务', ['tasks.read', 'tasks.write']],
+      ['项目管理员：本项目的全部能力，也能再授权', ['all']],
+    ]);
+    return { customStates, customPill, autoMerge, participation, grants };
+  })()`)));
+
+  assert.deepEqual(res.customStates, [
+    { value: 'none', standalone: false, passed: false, current: false },
+    { value: 'read', standalone: false, passed: false, current: false },
+    { value: 'create', standalone: false, passed: false, current: false },
+    { value: 'write', standalone: false, passed: false, current: false },
+    { value: 'custom', standalone: true, passed: false, current: true },
+  ]);
+  assert.equal(res.customPill, '当前模式 · 保留旧权限');
+  assert.deepEqual(res.autoMerge.map(x => [x.value, x.icon, x.tone]), [
+    ['disallow', 'shieldLock', 0],
+    ['non_bot_only', 'splitGuard', 2],
+    ['allow_all', 'rocket', 4],
+  ]);
+  assert.deepEqual(res.participation.map(x => [x.value, x.icon, x.tone]), [
+    ['mentions', 'atMention', 0],
+    ['questions', 'questionChat', 2],
+    ['all', 'radarWaves', 4],
+  ]);
+  assert.deepEqual(res.grants.map(x => [x.title, x.icon, x.tone]), [
+    ['只读', 'eye', 0],
+    ['成员', 'memberUser', 2],
+    ['项目管理员', 'adminShield', 4],
+  ]);
+});

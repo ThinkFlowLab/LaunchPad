@@ -150,7 +150,7 @@ test('member read failures replace previous grants, and a project administrator 
       await githubLogin.fill('nobody-here'); await member.getByRole('button', { name: '授权', exact: true }).click();
       await expect(member.getByText('没有找到用这个 GitHub 用户名登录过本平台的账号。')).toBeVisible();
       await githubLogin.fill('helper');
-      await member.getByLabel('授权级别', { exact: true }).selectOption({ label: '成员：提问、创建任务、管理自己发起的任务' });
+      await member.getByRole('group', { name: '授权级别', exact: true }).getByLabel('成员', { exact: true }).check();
       await member.getByRole('button', { name: '授权', exact: true }).click();
       const delegated = member.locator('.project-member', { hasText: 'helper' });
       await expect(delegated).toContainText('项目管理员 project-member 授予');

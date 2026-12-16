@@ -205,10 +205,10 @@ test('GitHub 写入是一个档位：Manager 默认可合并，其他内置角�
     await page.getByLabel('用户名', { exact: true }).fill('administrator'); await page.getByLabel('密码', { exact: true }).fill(password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
     await openRoleFormAdvanced(page);
-    const box = page.locator('.role-permissions'), tier = page.getByLabel('manager GitHub 写入', { exact: true });
+    const box = page.locator('.role-permissions'), tier = page.getByRole('group', { name: 'manager GitHub 写入', exact: true });
     // The built-in Manager wrote every resource: it reads as merge, and its saved writes are shown as counting through the tier.
-    await expect(tier).toHaveValue('merge');
-    await expect(tier.locator('option')).toHaveText(['只读', '可评论', '可提 Issue', '可开 PR', '可合并']);
+    await expect(tier.getByLabel('可合并', { exact: true })).toBeChecked();
+    await expect(tier.locator('.automation-ladder-title')).toHaveText(['只读', '可评论', '可提 Issue', '可开 PR', '可合并']);
     for (const label of ['Issue', 'Pull Request', 'Contents', 'Actions'])
       await expect(page.getByLabel('manager ' + label + '权限', { exact: true })).toHaveValue('write');
     await expect(box).toContainText('这个角色的档位是按旧的逐项读写推算的');
@@ -221,17 +221,18 @@ test('GitHub 写入是一个档位：Manager 默认可合并，其他内置角�
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
     }
     await page.setViewportSize({ width: 1280, height: 720 });
-    // Choosing a tier describes it right away, and saving keeps only each resource's read.
-    await expect(box).toContainText('另外可以按项目的自动合并策略合并 PR');
-    await tier.selectOption('develop');
-    await expect(box).toContainText('另外可以改代码（经控制面推 bot 分支）、开 PR'); await expect(box).not.toContainText('另外可以按项目的自动合并策略合并 PR');
+    // Choosing a tier describes it right away in the active summary, and saving keeps only each resource's read.
+    const summary = tier.locator('[data-ladder-summary]');
+    await expect(summary).toContainText('另外可以按项目的自动合并策略合并 PR');
+    await tier.getByLabel('可开 PR', { exact: true }).check();
+    await expect(summary).toContainText('另外可以改代码（经控制面推 bot 分支）、开 PR'); await expect(summary).not.toContainText('另外可以按项目的自动合并策略合并 PR');
     await consoleSave(page).click();
     await expect.poll(async () => (await admin('/api/repositories/101/roles')).value.configuration.roles.find(r => r.role_id === 'manager').permissions.github_write).toBe('develop');
     const saved = (await admin('/api/repositories/101/roles')).value.configuration.roles.find(r => r.role_id === 'manager').permissions;
     expect([saved.github_issues, saved.github_pull_requests, saved.github_contents, saved.github_actions]).toEqual(['read', 'read', 'read', 'read']);
     await goRolePage(page, { role: 'Dev' });
     await openRoleFormAdvanced(page);
-    await expect(page.getByLabel('dev GitHub 写入', { exact: true })).toHaveValue('read');
+    await expect(page.getByRole('group', { name: 'dev GitHub 写入', exact: true }).getByLabel('只读', { exact: true })).toBeChecked();
     for (const label of ['Issue', 'Pull Request', 'Contents', 'Actions', 'Checks', 'Commit Status'])
       await expect(page.getByLabel('dev ' + label + '权限', { exact: true })).toHaveValue('read');
   } finally { await h.stop(); }

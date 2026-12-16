@@ -298,17 +298,26 @@ function permissionEditor(permissions, items, change, prefix = '', fixed = false
 }
 // One GitHub write tier for the holder (#1540). Choosing one saves it and turns the per-resource items into reads only.
 function githubWriteRow(permissions, change, prefix, fixed, tier, options) {
-  const choices = (options?.length ? options.map(option => [option.id, option.title]) : githubWriteTierOptions);
-  // The note follows the select, so it describes the tier chosen even before the editor is saved or drawn again.
-  const scopeNote = note(''), describe = value => {
-    const scope = options?.find(option => option.id === value)?.scope;
-    scopeNote.textContent = (scope ? scope + '。' : '') + '每条写入还要项目能力上限够到这一档；直接写分支另需项目打开「允许直接写分支」，合并按自动合并策略。';
-  };
-  const control = roleSelect(prefix + 'GitHub 写入', permissions.github_write ?? tier ?? 'read', choices, value => { permissions.github_write = value; describe(value); change(); });
-  control.disabled = fixed;
-  describe(permissions.github_write ?? tier);
-  const row = element('div', '', 'role-permission-row');
-  row.append(field('GitHub 写入', control), scopeNote);
+  const fallbackDetail = id => (typeof projectCeilingOptions !== 'undefined' ? projectCeilingOptions.find(([level]) => level === id)?.[2] : '') || '';
+  const entries = (options?.length
+    ? options.map(option => [option.id, option.title, option.scope || fallbackDetail(option.id)])
+    : githubWriteTierOptions.map(([id, title]) => [id, title, fallbackDetail(id)]));
+  const currentTier = permissions.github_write ?? tier ?? (fixed ? 'merge' : 'read');
+  const suffix = '每条写入还要项目能力上限够到这一档；直接写分支另需项目打开「允许直接写分支」，合并按自动合并策略。';
+  const ladder = automationLadder({
+    name: `${(prefix || 'role').trim().replace(/[^a-zA-Z0-9_-]/g, '_')}_github_write`,
+    legend: 'GitHub 写入',
+    ariaLabel: prefix + 'GitHub 写入',
+    options: githubWriteLadderItems(entries),
+    value: currentTier,
+    scale: ['只读观察', '可合并 PR'],
+    compact: true,
+    disabled: fixed,
+    summaryFormatter: active => (active.detail ? active.detail + '。' : '') + suffix,
+    onChange: value => { permissions.github_write = value; change(); },
+  });
+  const row = element('div', '', 'role-permission-row role-permission-ladder-row');
+  row.append(ladder);
   if (!permissions.github_write && tier) row.append(note('这个角色的档位是按旧的逐项读写推算的；选择一档后按该档保存，各资源只保留读取。'));
   return row;
 }
