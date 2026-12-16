@@ -611,7 +611,9 @@ test('actions schedule guard panel renders preflight, workflows, recommendations
     await section.locator('[data-workflow-path=".github/workflows/nightly.yml"]').getByRole('button', { name: '恢复托管', exact: true }).click();
     await expect.poll(async () => JSON.parse((await store.pg.sql`SELECT excluded_workflows FROM actions_schedule_guard_settings WHERE repository_id='101'`)[0]?.excluded_workflows || '[]')).toEqual([]);
 
-    // Update grace_minutes and cancel_late_duplicate via settings form.
+    // The database changes before the command receipt replaces the panel. Work with the restored form.
+    await expect(nightlyCard.getByRole('button', { name: '排除托管', exact: true })).toBeVisible();
+    const submittedForm = await section.getByTestId('asg-settings-form').elementHandle();
     await section.getByTestId('asg-grace-minutes').fill('25');
     await section.getByTestId('asg-cancel-late').uncheck();
     await section.getByRole('button', { name: '保存兜底配置', exact: true }).click();
@@ -619,6 +621,9 @@ test('actions schedule guard panel renders preflight, workflows, recommendations
       const row = copyGet(store, "SELECT grace_minutes, cancel_late_duplicate FROM actions_schedule_guard_settings WHERE repository_id='101'");
       return row ? { grace_minutes: row.grace_minutes, cancel_late_duplicate: row.cancel_late_duplicate } : null;
     }).toEqual({ grace_minutes: 25, cancel_late_duplicate: 0 });
+    await expect.poll(() => submittedForm.evaluate(form => form.isConnected)).toBe(false);
+    await expect(section.getByTestId('asg-grace-minutes')).toHaveValue('25');
+    await expect(section.getByTestId('asg-cancel-late')).not.toBeChecked();
 
     // Responsive layout & zero horizontal overflow at both 1440px and 390px.
     for (const width of [1440, 390]) {
