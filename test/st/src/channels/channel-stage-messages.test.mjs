@@ -4,7 +4,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { channelFixture, boundGroup, privateChat, repositoryAssistant, scriptedModel, envelope, inGroup, post, until, finished } from '../../../fixtures/channel-fixture.mjs';
 import { assistantManager } from '../../../fixtures/assistant-computer-fixture.mjs';
-import { settled } from '../../../fixtures/management-fixture.mjs';
 import { knowledgeActor } from '../../../fixtures/knowledge-fixture.mjs';
 import { resolvePrincipalActor } from '../../../../dist/identity/authorization.js';
 import { bindingScope } from '../../../../dist/channels/service-bindings.js';
@@ -25,10 +24,18 @@ async function group(t) {
   const f = await channelFixture(t); await repositoryAssistant(f);
   return { ...f, chat: await boundGroup(f) };
 }
+async function completedHistory(f, conversation, message) {
+  // A long scripted turn can outlast the fixture's poll count. Read its public history once the work finishes.
+  await f.service.management.active.get(message.id)?.work;
+  const result = await f.admin('/api/management/conversations/' + conversation + '/events');
+  assert.equal(result.status, 200);
+  assert.equal(result.value.messages.find(row => row.id === message.id)?.state, 'completed');
+  return result.value;
+}
 async function web(f, content) {
   const conversation = (await f.admin('/api/management/conversations', 'POST', { scope: 'platform' })).value.conversation.id;
   const message = (await f.admin('/api/management/conversations/' + conversation + '/messages', 'POST', { source_message: 'web-' + Math.random(), content })).value;
-  return { conversation, message, history: await settled(f.admin, conversation, message.id) };
+  return { conversation, message, history: await completedHistory(f, conversation, message) };
 }
 
 test('a group assistant sends progress messages while it works, before its final answer; the console and local history keep them in order (#435)', async t => {
@@ -314,7 +321,7 @@ test('assistant turns and own tasks have no step limit: a long group answer, a l
   await seed(h.store, 'UPDATE service_role_own_tasks SET rounds=20 WHERE id=?', own.id);
   main = (_, res, seen) => !seen.length ? call(res, 'continue_own_task', { task_id: own.id, instruction: '再查一轮' }) : say(res, '第 21 轮：' + (seen[0].conclusion ?? seen[0].error));
   const conversation = first.conversation, message = (await f.admin('/api/management/conversations/' + conversation + '/messages', 'POST', { source_message: 'web-continue', content: '继续' })).value;
-  const continued = await settled(f.admin, conversation, message.id);
+  const continued = await completedHistory(f, conversation, message);
   assert.match(continued.events.filter(e => e.type === 'reply').at(-1).data.text, /第 21 轮：独立任务查了 12 次/);
   assert.equal(copyGet(h.store, 'SELECT rounds FROM service_role_own_tasks WHERE id=?', own.id).rounds, 21);
 });
