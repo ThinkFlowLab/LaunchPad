@@ -7,7 +7,7 @@ description: Use before enqueueing a pull request into the rebase merge queue of
 
 `main` accepts changes only through a merge queue that rebases the commits of each pull request one by one onto `main`. Before any check runs, GitHub compares that rebase with a three-way merge of the pull request head. If the two differ, the queue removes the pull request with "invalid changes in the merge commit" (`RemovedFromMergeQueueEvent.reason` is `invalid_merge_commit`). `mergeable` describes only the merge, so the pull request page can still say clean while the REST field `rebaseable` is `false`.
 
-Who may enqueue is set by the project's rules; this skill covers doing it safely.
+Who may enqueue is set by the project's rules; this skill covers doing it safely. The `gh` commands below assume a maintainer whose `gh` can write. Inside launchpad the shell `gh` token is read-only: read the pull request with `github_read` (`/pulls/<n>`), and only when your role and the project's merge policy allow merging, enqueue with `github_write` `PUT /pulls/<n>/merge` with `sha` set to the checked head. The control plane turns that into `enqueuePullRequest` pinned to that head.
 
 ## Before enqueueing
 
@@ -37,15 +37,22 @@ The queue replays every commit, not only the final diff. A commit that adds a ch
 
 ## Diagnosing
 
-This replays the pull request onto `main` the way the queue does and compares the result with the merge, without touching the work tree (git 2.40 or newer). Any output is exactly what the rebase would add or drop compared with the merge.
+This replays the pull request onto `main` the way the queue does and compares the result with the merge, without touching the work tree (git 2.38 or newer). Any diff it prints is exactly what the rebase would add or drop compared with the merge. If it stops at a commit instead, that commit conflicts (exit 1) or git failed (any other exit); there is no comparison to read.
 
 ```sh
-head=<pull request head>; onto=$(git rev-parse origin/main)
-for c in $(git rev-list --reverse "$(git merge-base origin/main "$head")..$head"); do
-  tree=$(git merge-tree --write-tree --merge-base="$c^" "$onto" "$c") || { echo "conflict at $c"; break; }
-  onto=$(git commit-tree "$tree" -p "$onto" -m replay)
-done
-git diff "$(git merge-tree --write-tree origin/main "$head" | head -1)" "$onto^{tree}"
+head=<pull request head>
+(
+  set -e; onto=$(git rev-parse origin/main)
+  for c in $(git rev-list --reverse "$(git merge-base origin/main "$head")..$head"); do
+    # Cherry-pick c onto $onto: a three-way merge whose base is c's parent. Parentless stand-in
+    # commits pin that base without merge-tree --merge-base, which needs git 2.40.
+    base=$(git commit-tree "$c^^{tree}" -m base)
+    tree=$(git merge-tree --write-tree "$(git commit-tree "$onto^{tree}" -p "$base" -m ours)" "$(git commit-tree "$c^{tree}" -p "$base" -m theirs)") \
+      || { echo "stopped at $c (exit $?)"; exit 1; }
+    onto=$(git commit-tree "$tree" -p "$onto" -m replay)
+  done
+  git diff "$(git merge-tree --write-tree origin/main "$head" | head -1)" "$onto^{tree}"
+)
 ```
 
 To read why the queue removed a pull request:
@@ -57,7 +64,7 @@ gh api graphql -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$
 ## After fixing
 
 1. The diagnosis on the new head prints nothing.
-2. The new head matches what merging the old head would have produced:
+2. The new head matches what merging the old head into the same `main` commit would have produced. `git merge-base origin/main HEAD` is the `main` commit the new head is based on; comparing with a newer `origin/main` would list the commits that landed since as differences.
    ```sh
    git diff "$(git merge-tree --write-tree "$(git merge-base origin/main HEAD)" <old head> | head -1)" HEAD
    ```
