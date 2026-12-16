@@ -43,7 +43,7 @@ import { feishuCardToolName, feishuCardToolWithReplyTarget, FeishuCardTurn, type
 import { messageRelationFields, replyTargetToolName, ReplyTargetTurn, type ResolvedReplyTarget } from './reply-target.js';
 import { configuredRedactor, publicContent, publicText } from '../core/redaction.js';
 import { activeProjectToolsForProjects } from '../projects/tools.js';
-import { executeSubmitFeedback, isFeedbackEnabled, SUBMIT_FEEDBACK_TOOL_NAME } from '../feedback/tool.js';
+import { executeSubmitFeedback, feedbackGuidance, isFeedbackEnabled, SUBMIT_FEEDBACK_TOOL_NAME } from '../feedback/tool.js';
 import { RecentToolTracker } from '../feedback/snapshot.js';
 import { sshAccess, toAssistantSshTarget, type AssistantSshProvider, type SshGrantPayload } from '../projects/ssh-access.js';
 import { groupSystemPrompt } from './service-prompt.js';
@@ -632,7 +632,8 @@ export class ChannelServiceSessions {
         granted, mergeProjects, participation: binding.participation, maintainerPrompt: binding.prompt,
         scheduled, taskResult: !!turn.taskResult, allowSilence: turn.allowSilence, replyTarget: !!replyTargetTurn,
         media: !!media, nativeServiceSkills: nativeServiceSkills(), skills: resolvedSkills.skills,
-        computerOffered, projectTools: mountedProjectTools.length > 0, sshTargets: availableSshTargets, feedbackEnabled,
+        computerOffered, projectTools: mountedProjectTools.length > 0, sshTargets: availableSshTargets,
+        feedbackGuidance: feedbackEnabled ? feedbackGuidance : undefined,
       });
       effectiveSystem = system;
       // A turn that may stay silent ends silently only through stay_silent (#489); own tasks never get the tool.

@@ -2,12 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
+// Load the group prompt first so store and role fixtures cannot mask circular initialization.
+import { groupSystemPrompt } from '../../../../dist/channels/service-prompt.js';
 import { openStore, seed } from '../../../fixtures/store.mjs';
 import { resolveRole } from '../../../../dist/roles/definition.js';
 import { actionsFailurePrompt } from '../../../../dist/actions/analysis.js';
 import { systemInstructions, rolePrompts, dispatchInstructions } from '../../../../dist/roles/pool.js';
 import { githubWriteTool, grantedGithubWriteTool, scopedGithubWriteTool, githubWriteInstructions } from '../../../../dist/github/write.js';
-import { groupSystemPrompt } from '../../../../dist/channels/service-prompt.js';
 import { callbackReplyTargetInstructions, replyTargetInstructions } from '../../../../dist/channels/reply-target.js';
 import { credentialSafetyInstructions, stageMessageInstructions } from '../../../../dist/service-roles/stage-messages.js';
 import { managementSystemPrompt } from '../../../../dist/management/agent-prompt.js';
@@ -27,9 +28,17 @@ const managementPrompt = managementSystemPrompt(consoleTurn);
 const groupTurn = {
   granted: { github_write: 'merge' }, mergeProjects: [], participation: 'mentions',
   scheduled: false, taskResult: false, allowSilence: false, replyTarget: true, media: false,
-  nativeServiceSkills: false, skills: [], computerOffered: false, projectTools: false, sshTargets: [], feedbackEnabled: false,
+  nativeServiceSkills: false, skills: [], computerOffered: false, projectTools: false, sshTargets: [],
 };
 const groupPrompt = groupSystemPrompt(groupTurn);
+
+test('group feedback guidance is optional and precedes the maintainer instructions', () => {
+  const turn = { ...groupTurn, maintainerPrompt: 'Group rules' };
+  const without = groupSystemPrompt(turn);
+  const withFeedback = groupSystemPrompt({ ...turn, feedbackGuidance: 'Feedback rules' });
+  assert.ok(without.endsWith('Group rules'));
+  assert.equal(withFeedback, groupPrompt + '\n\nFeedback rules' + without.slice(groupPrompt.length));
+});
 
 test('group GitHub write instructions follow the grant even when the repository list is empty', () => {
   const mergeProjects = [{ full_name: 'team/example', policy: 'disallow' }];
