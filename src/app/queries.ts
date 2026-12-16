@@ -6,6 +6,7 @@ import { taskDispatch } from '../dispatch/store.js';
 import { taskWritesDetail } from '../tasks/grants.js';
 import { taskBasis } from '../dispatch/basis.js';
 import { taskTrace, traceClean } from '../tasks/trace.js';
+import { runsApi } from './runs.js';
 import { oldRow, oldRows } from '../tasks/repo/shape.js';
 import { readDelivery } from '../storage/repo/event-intake.js';
 import { TaskRecords } from '../tasks/service.js';
@@ -189,6 +190,9 @@ export async function queries(store: Store, user: Actor, url: URL): Promise<Json
     const input = parseTasksListQuery(store, user, url);
     return completeTasksList(store, await readTasksList(store, input), input.flowRequested);
   }
+  // The project-level run read model (#75): `/api/runs`, `/api/runs/:id` and `/api/runs/:id/events`.
+  const runs = await runsApi(store, user, url);
+  if (runs !== undefined) return runs;
   const visibleTask = async (id: string) => (await sql`SELECT t.id FROM tasks t WHERE t.id = ${id} AND ${visible('t.repository_id')}`)[0];
   const relations=/^\/api\/tasks\/([^/]+)\/relations$/.exec(path);
   if(relations){const task=await visibleTask(relations[1]!);if(!task)fail(404,'task_not_found');const offset=Number(url.searchParams.get('offset')??0);if(!Number.isSafeInteger(offset)||offset<0)fail(400,'invalid_pagination');return await taskRelations(store,task!.id,offset);}

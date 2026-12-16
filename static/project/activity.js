@@ -2,7 +2,7 @@ function activitySection() {
   const box = element('div', '', 'status-grid');
   box.id = 'activity-status';
   box.append(...activityCards());
-  return [box, ...(typeof dispatchCard === 'function' ? [dispatchCard()] : []), auditSection()];
+  return [box, ...(typeof dispatchCard === 'function' ? [dispatchCard()] : []), runsCard(), auditSection()];
 }
 // #357: the audit table is the platform's own record of who did what, when, to which object. It has no outcome column, so
 // the card states that boundary once instead of implying a result, and a row links out only where the row itself proves the
@@ -150,6 +150,87 @@ function activityCards() {
   }
   recent.append(tasks.length ? taskList : note('还没有任务。'));
   return [work, queue, recent];
+}
+
+// #75: the run records card. A run is one execution — one role on one harness for one attempt — and it ending says
+// nothing about the task being done, so every row links to the task it belongs to and says what the run itself was.
+// The card reads its own page (the status grid above refreshes on a timer; this card loads once per visit, like the
+// audit table) and pages with the read model's `before` cursor, appending pages instead of re-reading the top.
+const RUNS_PAGE = 20;
+const runStateCaptions = { running: ['执行中', 'info'], succeeded: ['已结束', 'success'], stopped: ['已停止', ''], fault: ['中止', 'danger'], interrupted: ['中断', 'warning'] };
+const runState = status => { const [caption, tone] = Object.hasOwn(runStateCaptions, status) ? runStateCaptions[status] : [status, '']; const badge = element('span', caption, 'status' + (tone ? ' status-' + tone : '')); badge.title = status; return badge; };
+// 异常 groups the ways a run did not finish on its own; it is a reading aid, not a new status.
+const RUN_FILTERS = [['all', '全部', ''], ['running', '运行中', 'running'], ['abnormal', '异常', 'fault,interrupted,stopped']];
+function runsCard() {
+  const section = card('执行记录'); section.id = 'project-runs';
+  const id = current.id, body = element('div', '');
+  section.append(note('每次执行一条：哪个角色在哪类后端上跑了多久、花了多少 token 和费用、为什么停。一条执行结束不代表任务完成，点任务可回看事件与结果。'), body);
+  let filter = 'all', rows = [], nextBefore = null, request = 0;
+  const read = async before => {
+    const params = new URLSearchParams({ repository_id: id, limit: String(RUNS_PAGE) });
+    const status = (RUN_FILTERS.find(([key]) => key === filter) || RUN_FILTERS[0])[2];
+    if (status) params.set('status', status);
+    if (before != null) params.set('before', String(before));
+    return await api('/api/runs?' + params.toString());
+  };
+  const more = button('', async () => {
+    more.disabled = true;
+    try {
+      const token = ++request, page = await read(nextBefore);
+      // A late page must not add rows to a card that changed its filter or lost its project in the meantime.
+      if (token !== request || !current || current.id !== id || !section.isConnected) return;
+      rows = rows.concat(page.runs || []); nextBefore = page.next_before ?? null; paint();
+    } catch (err) { body.append(element('p', readErrorText(err), 'view-error')); }
+    finally { more.disabled = false; }
+  });
+  const load = async () => {
+    const token = ++request;
+    // The chips stay on screen while a read is in flight: switching again is safe (each read carries its own token, so
+    // a late answer from the filter the reader already left is dropped in paint), and losing the controls on every
+    // read would make the card flicker.
+    body.replaceChildren(filters, note('正在读取执行记录'));
+    try {
+      const page = await read(null);
+      if (token !== request || !current || current.id !== id || !section.isConnected) return;
+      rows = page.runs || []; nextBefore = page.next_before ?? null; paint();
+    } catch (err) {
+      if (token === request) body.replaceChildren(filters, consoleState('执行记录读取失败', readErrorText(err), { tone: 'error', retry: load }));
+    }
+  };
+  const chips = RUN_FILTERS.map(([key, caption, status]) => {
+    const chip = button(caption, () => { if (filter === key) return; filter = key; void load(); });
+    chip.dataset.runsFilter = key; return chip;
+  });
+  const filters = element('div', '', 'audit-filters');
+  filters.setAttribute('role', 'group'); filters.setAttribute('aria-label', '按状态筛选执行记录');
+  filters.append(...chips);
+  const runRow = run => {
+    const row = element('li', ''); row.dataset.runStatus = run.status;
+    const task = run.task || {};
+    row.append(button(task.kind ? projectTaskLabel(task) : (run.task_id || '任务'), () => openTask(task.id || run.task_id), 'quiet linkish'), runState(run.status));
+    const who = `${run.role_name || run.role || '未指派角色'} · ${harnessName(run.harness)}`;
+    const when = `${run.started_at ? timestamp(run.started_at) : '时间未知'}${run.duration_ms != null ? ` · 耗时 ${metricDuration(run.duration_ms)}` : ''}`;
+    row.append(element('span', `${who} · ${when}`, 'muted wide-cell'));
+    const usage = run.usage;
+    const tokens = usage ? `输入 ${metricNumber(usage.input_tokens)} · 输出 ${metricNumber(usage.output_tokens)}` : '无用量记录';
+    const costs = usage?.costs?.length ? usage.costs.map(cost => `${cost.currency} ${Number(cost.cost).toFixed(6)}`).join(' · ') : '';
+    const unpriced = usage?.unpriced_requests ? ` · ${usage.unpriced_requests} 次未计价` : '';
+    const stop = run.stop_reason ? ` · ${run.stop_reason}` : '';
+    row.append(element('span', `${tokens}${costs ? ` · ${costs}` : ''}${unpriced}${stop}`, 'muted wide-cell'));
+    if (task.summary) row.append(element('span', task.summary, 'muted wide-cell run-summary'));
+    return row;
+  };
+  const list = element('ul', '', 'history');
+  const count = element('p', '', 'muted'); count.setAttribute('aria-live', 'polite'); count.dataset.runsCount = '';
+  const paint = () => {
+    for (const chip of chips) chip.setAttribute('aria-pressed', chip.dataset.runsFilter === filter ? 'true' : 'false');
+    list.replaceChildren(...rows.map(runRow));
+    count.textContent = rows.length ? `已显示 ${rows.length} 条${nextBefore != null ? '，可能还有更多' : ''}` : (filter === 'all' ? '这个项目还没有执行记录。' : '这个筛选下没有执行记录。');
+    body.replaceChildren(filters, count, list);
+    if (nextBefore != null) { more.textContent = '加载更多'; body.append(more); }
+  };
+  void load();
+  return section;
 }
 
 // One repository skill, read-only: the bot reads it from the default branch; it is changed in the repository.
