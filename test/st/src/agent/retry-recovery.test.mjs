@@ -8,6 +8,7 @@ import {TaskEngine} from '../../../../dist/agent/engine.js';
 import {sha,operationId,TaskError} from '../../../../dist/agent/common.js';
 import {setGrant} from '../../../../dist/tasks/grants.js';
 import {TaskRecords} from '../../../../dist/tasks/service.js';
+import {saveConsolidationSettings} from '../../../../dist/memory/consolidation-storage.js';
 import {emptyRepositoryFixture} from '../../../fixtures/empty-repository-helpers.mjs';
 import {loadConsole} from '../../../fixtures/console-page.mjs';
 
@@ -73,6 +74,8 @@ for(const mode of ['review','development'])for(const fault of ['transport','inte
         if(request.type==='workspace_finalize')return {ok:true,result:{tree_sha:'b'.repeat(40),files:[]}};
       },
     });
+    // The eight-hour clock jumps can put nightly consolidation on the same runner whose starts we count.
+    await saveConsolidationSettings(h.store, 'fixture', {enabled:false});
     h.setBranch('ready');
     await seed(h.store, "UPDATE policies SET capability_ceiling='develop',development_enabled=1 WHERE repository_id='101'");
     if(mode==='development')await setGrant(h.store,copyGet(h.store, 'SELECT * FROM tasks WHERE id=?',h.taskId),['pull_request'],'role:manager','Allow PR');
