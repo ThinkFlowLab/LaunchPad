@@ -13,7 +13,7 @@ import { effectiveWrites, grantedWrites, heldWriteRefusal, waitForPermission, wa
 import { assertRequestPullRequest, pullRequestRefusal, softwareRequest } from './pull-request.js';
 import { scheduledIssueOperationAllowed } from './schedule-write.js';
 import { Publisher, publicationScope } from '../github/publisher.js';
-import { inlineLocation, reviewConclusions } from '../review/findings.js';
+import { inlineLocation, reviewConclusions, findingTitleProblem, findingSeverityProblem, skippedFilesProblem, type SkippedFile } from '../review/findings.js';
 import { recordAiReviewMetric } from '../pr-metrics/collector.js';
 import { classificationLabels, hasLabelName, needsHumanIssueLabel, repositoryLabels, reviewNeedsHuman } from '../review/labels.js';
 import { behaviorPath, projectLabels } from '../rules/service.js';
@@ -120,6 +120,8 @@ export const postReviewTool = fn(
         required: ['body', 'format'],
         properties: {
           id: { type: 'string' },
+          title: { type: 'string', maxLength: 160, description: 'Optional short one-line plain-text title of the issue, used in the grouped summary. Never put a long description or multiple lines here.' },
+          severity: { type: 'string', enum: ['low', 'medium', 'high'], description: 'Optional severity badge for the grouped summary, only when reliably known; never invent a severity.' },
           body: { type: 'string' },
           format: { type: 'string', enum: ['inline', 'discussion'] },
           path: { type: 'string' },
@@ -143,6 +145,11 @@ export const postReviewTool = fn(
       },
     },
     resolved_comments: { type: 'array', items: { type: 'integer', minimum: 1 } },
+    skipped_files: {
+      type: 'array', maxItems: 100,
+      description: 'Optional explicit list of pull request files this review did not inspect, each with the reason. Only list files the review actually skipped; never infer skipped files from the absence of inline comments.',
+      items: { type: 'object', additionalProperties: false, required: ['path', 'reason'], properties: { path: { type: 'string' }, reason: { type: 'string' } } },
+    },
     labels: { type: 'array', items: { type: 'string' } },
     media: commentMediaSchema,
     recommendation: { type: 'string' },
@@ -219,6 +226,7 @@ export interface NormalizedReviewDelivery {
   conclusion?: string;
   human_decision?: HumanDecisionCard;
   overlapping_work?: ReviewOverlapReport[];
+  skipped_files?: SkippedFile[];
 }
 
 const allowedReviewKeys = new Set([
@@ -236,6 +244,7 @@ const allowedReviewKeys = new Set([
   'conclusion',
   'human_decision',
   'overlapping_work',
+  'skipped_files',
   'key',
 ]);
 
@@ -321,10 +330,18 @@ export function validateReviewDelivery(
     });
   }
   for (const f of args.findings ?? []) {
+    const titleProblem = findingTitleProblem(f.title);
+    if (titleProblem) return { ok: false, error: { error: 'invalid_arguments', detail: `${titleProblem}. Nothing was sent.` } };
+    const severityProblem = findingSeverityProblem(f.severity);
+    if (severityProblem) return { ok: false, error: { error: 'invalid_arguments', detail: `${severityProblem}. Nothing was sent.` } };
     rawFindings.push({
       id: typeof f.id === 'string' && f.id.trim() ? f.id.trim() : `F${seq++}`,
       body: String(f.body).trim(),
       format: f.format,
+      ...(typeof f.title === 'string' && f.title.trim() ? { title: f.title.trim() } : {}),
+      ...(typeof f.severity === 'string' ? { severity: f.severity } : {}),
+      ...(typeof f.selection_reason === 'string' ? { selection_reason: f.selection_reason } : {}),
+      ...(f.within_goal !== undefined ? { within_goal: Boolean(f.within_goal) } : {}),
       ...(f.path !== undefined ? { path: String(f.path) } : {}),
       ...(f.line !== undefined ? { line: Number(f.line) } : {}),
       ...(f.side !== undefined ? { side: f.side } : f.format === 'inline' ? { side: 'RIGHT' } : {}),
@@ -336,7 +353,19 @@ export function validateReviewDelivery(
     });
   }
 
+  let skippedFiles: SkippedFile[] = [];
+  if (args.skipped_files !== undefined) {
+    const skippedProblem = skippedFilesProblem(args.skipped_files);
+    if (skippedProblem) return { ok: false, error: { error: 'invalid_arguments', detail: `${skippedProblem}. Nothing was sent.` } };
+    skippedFiles = args.skipped_files.map((item: any) => ({ path: item.path.trim(), reason: item.reason.trim() }));
+  }
   if (target.type === 'pr' && Array.isArray(files)) {
+    const changedPaths = new Set(files.flatMap((file: any) => [file?.filename, file?.previous_filename].filter(Boolean).map(String)));
+    for (const skipped of skippedFiles) {
+      if (!changedPaths.has(skipped.path)) {
+        return { ok: false, error: { error: 'invalid_arguments', path: skipped.path, detail: `skipped_files path ${skipped.path} is not a changed file of pull request #${target.number}. Nothing was sent.` } };
+      }
+    }
     for (const f of rawFindings) {
       if (f.format === 'inline' && f.comment_id === undefined) {
         const loc = inlineLocation(f, files);
@@ -431,6 +460,7 @@ export function validateReviewDelivery(
       ...(typeof args.conclusion === 'string' && args.conclusion.trim() ? { conclusion: args.conclusion.trim() } : {}),
       ...(humanDecision ? { human_decision: humanDecision } : {}),
       ...(overlappingWork.length ? { overlapping_work: overlappingWork } : {}),
+      ...(skippedFiles.length ? { skipped_files: skippedFiles } : {}),
     },
   };
 }
@@ -462,8 +492,20 @@ export async function publishReviewDelivery(
           : await github.pages(github.path(`/pulls/${normalized.target.number}/files`)))
       : [];
 
-    // Verify inline diff positions against live PR files before sending ANY GitHub write.
+    // Verify inline diff positions and explicit skipped paths against live PR files before sending ANY GitHub write.
     if (normalized.target.type === 'pr') {
+      if (normalized.skipped_files?.length) {
+        const changedPaths = new Set(files.flatMap((file: any) => [file?.filename, file?.previous_filename].filter(Boolean).map(String)));
+        for (const skipped of normalized.skipped_files) {
+          if (!changedPaths.has(skipped.path)) {
+            return {
+              error: 'invalid_arguments',
+              path: skipped.path,
+              message: `skipped_files path ${skipped.path} is not a changed file of pull request #${normalized.target.number}. Nothing was written to GitHub.`,
+            };
+          }
+        }
+      }
       for (const f of normalized.findings) {
         if (f.format === 'inline' && f.comment_id === undefined && !inlineLocation(f, files)) {
           return {
@@ -539,6 +581,7 @@ export async function publishReviewDelivery(
       ...(normalized.recommendation ? { recommendation: normalized.recommendation } : {}),
       ...(normalized.conclusion ? { conclusion: normalized.conclusion } : {}),
       ...(normalized.human_decision ? { human_decision: normalized.human_decision } : {}),
+      ...(normalized.skipped_files?.length ? { skipped_files: normalized.skipped_files } : {}),
     };
 
     const outputs = await publisher.review(reviewPayload, files, { language, target: normalized.target });

@@ -11,6 +11,8 @@ import { Redactor } from '../../../../dist/agent/common.js';
 import { validateReview } from '../../../../dist/review/findings.js';
 import { reviewLanguage, summaryComment, promptedBy, humanItems } from '../../../../dist/github/text.js';
 import { appGaps } from '../../../../dist/app/access.js';
+import { tools } from '../../../../dist/agent/model.js';
+import { postReviewTool, validateReviewDelivery } from '../../../../dist/tasks/github-write.js';
 
 import { seed } from '../../../fixtures/store.mjs';
 import { copyGet } from '../../../fixtures/identity-copies.mjs';
@@ -77,7 +79,7 @@ async function fixture(t) {
     // An App account keeps its JWT and installation from connect, which the fixture skips.
     Object.assign(github, { token: 'ghs_fixture', fullName: 'fixture/project-101', actorId: '999' }, app ? { jwt: 'eyJfixture', jwtAt: Date.now(), installationId: '55' } : {});
     const outputs = await new Publisher(h.store, github, task, async () => {}, undefined, entry => logs.push(entry)).review(
-      { findings: [], coverage: ['all files'], ...result, reviewed_sha: head.repeat(40) }, files, options);
+      { findings: [], coverage: ['all files'], ...result, reviewed_sha: head.repeat(40) }, options.files ?? files, options);
     await seed(h.store, "UPDATE tasks SET status='succeeded' WHERE id=?", id);
     return { id, outputs };
   };
@@ -122,7 +124,8 @@ test('needs a person are named first and listed last; later reviews edit the fir
   assert.ok(f.state.requests.includes(`PATCH /repos/fixture/project-101/issues/comments/${f.state.comments[0].id}`));
   const edited = f.state.comments[0].body;
   assert.match(edited, /^\*第 2 次检视，更新于 \d{4}-\d\d-\d\d \d\d:\d\d UTC，检视提交 bbbbbbb；回应 @alice 的\[评论\]\(https:\/\/github\.invalid\/c\/1\)\*\n\n> \[!IMPORTANT\]/);
-  assert.match(edited, new RegExp(`已关闭 1 条后续提交已修复的行内意见：\\[src/parse\\.js:2\\]\\(${inline.html_url.replace(/[.?]/g, '\\$&')}\\)。`));
+  assert.ok(edited.includes('<summary><strong>自上次检视后已解决（1）</strong></summary>'));
+  assert.ok(edited.includes(`[Off by one: \`b\` should be \`a\`.](${inline.html_url})`), edited);
   assert.equal(f.state.threads[0].isResolved, true);
   // Resolving takes contents: write, which the review token lacks: a token for this repository is made for it and revoked.
   assert.deepEqual(f.state.tokens, [{ repository_ids: [101], permissions: { contents: 'write', pull_requests: 'write' } }]);
@@ -163,7 +166,9 @@ test('a finding that is an earlier inline comment still applying is not posted a
   await f.review('b', { summary: '仍有一个问题。', findings: [{ ...inlineFinding, id: 'f-again', body: earlier.body.split('\n\n<!--')[0], requires_human_decision: true, human_action: '决定边界是否包含 10', comment_id: earlier.id }] });
   assert.equal(f.state.reviewComments.length, 1, 'no second inline comment'); assert.equal(f.state.reviews.length, 1);
   const body = f.state.comments[0].body;
-  assert.ok(body.includes(`之前的行内意见仍未解决 1 条：[src/parse.js:2](${earlier.html_url})。`), body);
+  assert.ok(body.includes('待处理问题（1）'), body);
+  assert.ok(body.includes('上轮遗留'), body);
+  assert.ok(body.includes(`[决定边界是否包含 10](${earlier.html_url})`), body);
   assert.ok(body.includes(`1. 决定边界是否包含 10（[行内意见](${earlier.html_url})）`), body);
   assert.ok(!body.includes('Off by one'), 'the finding stays in its inline comment');
   // A comment that is not the bot's is posted as a new inline comment instead.
@@ -267,6 +272,146 @@ test('what a person must do keeps identifiers as written: underscores and code s
   const alert = body.split('\n')[1];
   assert.equal((alert.match(/`/g) || []).length % 2, 0);
   assert.match(alert, /`…/);
+});
+
+test('PR summary groups pending, resolved and explicitly skipped items with counts and reliable severity badges (#81)', async t => {
+  const f = await fixture(t);
+  const carriedFinding = { id: 'f-carried', title: '触屏按钮的点击区域过小', severity: 'medium', body: '触屏按钮命中区域过小，容易点不中。', format: 'inline', selection_reason: 'line', path: 'src/parse.js', line: 2, side: 'RIGHT', actionable: false, requires_human_decision: false };
+  const resolvedFinding = { id: 'f-resolved', title: '状态标签在窄屏下被截断', severity: 'low', body: '状态标签文字被截断。', format: 'inline', selection_reason: 'line', path: 'src/parse.js', line: 3, side: 'RIGHT', actionable: false, requires_human_decision: false };
+  await f.review('a', { summary: '初次检视，发现两个问题。', findings: [carriedFinding, resolvedFinding] });
+  const [carriedComment, resolvedComment] = f.state.reviewComments;
+  const newFinding = { id: 'f-new', title: '任务预览遮挡操作按钮', severity: 'high', body: '窄屏下任务预览会遮住操作按钮。', format: 'inline', selection_reason: 'line', path: 'src/parse.js', line: 2, side: 'RIGHT', actionable: true, requires_human_decision: false };
+  const filesWithSkipped = [...files, { filename: 'assets/generated.css', patch: '@@ -1 +1 @@\n-old\n+new' }];
+  await f.review('b', {
+    summary: '仍有一个旧问题、一个新增必须修复问题，一个已解决。',
+    findings: [
+      { ...carriedFinding, id: 'f-carried-again', comment_id: carriedComment.id },
+      newFinding,
+      // The same issue repeated as a discussion finding is counted only once and not posted twice.
+      { ...newFinding, id: 'f-new-dup', format: 'discussion', path: undefined, line: undefined, side: undefined },
+    ],
+    resolved_comments: [resolvedComment.id],
+    skipped_files: [{ path: 'assets/generated.css', reason: '自动生成，本轮已跳过' }],
+  }, { language: 'zh', files: filesWithSkipped });
+  const body = f.state.comments[0].body;
+  assert.ok(body.indexOf('仍有一个旧问题') < body.indexOf('<details open>'), 'text conclusion comes before the pending group');
+  assert.match(body, /<details open>\n<summary><strong>待处理问题（2）<\/strong><\/summary>/);
+  assert.match(body, /<summary><strong>自上次检视后已解决（1）<\/strong><\/summary>/);
+  assert.match(body, /<summary><strong>未检视文件（1）<\/strong><\/summary>/);
+  // Must-fix (actionable) is shown before the carried issue, with reliable severity badges and links to both discussions.
+  const newLine = body.indexOf('任务预览遮挡操作按钮'), carriedLine = body.indexOf('触屏按钮的点击区域过小');
+  assert.ok(newLine > 0 && carriedLine > 0 && newLine < carriedLine, body);
+  assert.match(body, /`高` \*\*\[任务预览遮挡操作按钮\]\(https:\/\/github\.invalid\/pull\/7#discussion_r\d+\)\*\* · 本轮新增/);
+  assert.ok(body.includes(`\`中\` **[触屏按钮的点击区域过小](${carriedComment.html_url})** · 上轮遗留`), body);
+  assert.ok(body.includes(`\`低\` **[状态标签在窄屏下被截断](${resolvedComment.html_url})**`), body);
+  assert.match(body, /- `assets\/generated\.css` · 自动生成，本轮已跳过/);
+  assert.equal(f.state.comments.length, 1, 'the same summary comment is edited in place');
+  assert.equal(f.state.reviewComments.filter(c => c.user.id === 999).length, 3, 'carried and resolved comments are not posted again');
+});
+
+test('without comparison evidence the summary does not guess new/carried/resolved and never infers skipped files (#81)', async t => {
+  const f = await fixture(t);
+  await f.review('a', { summary: 'first', findings: [inlineFinding] }, { language: 'en' });
+  const firstComment = f.state.reviewComments[0];
+  // The thread is already resolved, so a repeated resolved_comments reference is not confirmed closed this round.
+  f.state.threads[0].isResolved = true;
+  const twoFiles = [...files, { filename: 'unrelated.js', patch: '@@ -1 +1 @@\n-old\n+new' }];
+  await f.review('b', {
+    summary: 'Still reviewing.',
+    findings: [{ id: 'f-discussion', title: 'A discussion issue', body: 'Details that expand here.', format: 'discussion', selection_reason: 'note' }],
+    resolved_comments: [firstComment.id],
+  }, { language: 'en', files: twoFiles });
+  const body = f.state.comments[0].body;
+  assert.match(body, /<summary><strong>Pending issues \(1\)<\/strong><\/summary>/);
+  assert.match(body, /\*\*A discussion issue\*\*/);
+  assert.ok(body.includes('Details that expand here.'), 'non-inline finding details are expandable in this comment');
+  assert.ok(!body.includes('new this round') && !body.includes('still open from earlier review'), 'no guessed status');
+  assert.ok(!body.includes('Resolved since last review'), 'unconfirmed closure is not reported resolved');
+  assert.ok(!body.includes('Unreviewed files'), 'skipped files are never inferred from missing inline comments');
+});
+
+test('zero findings and old incomplete summary inputs stay readable in both languages (#81)', () => {
+  const zeroZh = summaryComment({ language: 'zh', kind: 'pr', overview: '没有发现问题。', discussion: [], coverage: 'Coverage: all files', resolved: [], human: [] });
+  assert.equal(zeroZh, '没有发现问题。\n\nCoverage: all files');
+  assert.ok(!zeroZh.includes('<details'));
+  const old = summaryComment({ language: 'en', overview: 'Old summary.', discussion: ['Legacy discussion body.'], coverage: 'c', resolved: [{ path: 'src/a.js', line: 4, html_url: 'https://github.invalid/r/4' }], human: [] });
+  assert.match(old, /Legacy discussion body\./);
+  assert.match(old, /src\/a\.js:4/);
+  assert.ok(!old.includes('undefined'));
+  const en = summaryComment({ language: 'en', kind: 'pr', overview: 'One issue.', discussion: [], coverage: 'c', human: [],
+    pending: [{ id: 'f1', title: 'A problem', body: 'Body', actionable: true, status: 'new', url: 'https://github.invalid/r/1' }],
+    resolved: [{ path: 'src/a.js', line: 1, html_url: 'https://github.invalid/r/2', title: 'Fixed', severity: 'medium' }],
+    skipped: [{ path: 'dist/a.js', reason: 'generated' }] });
+  assert.match(en, /<summary><strong>Pending issues \(1\)<\/strong><\/summary>/);
+  assert.match(en, /- \*\*\[A problem\]\(https:\/\/github\.invalid\/r\/1\)\*\* · new this round/); // no invented severity badge
+  assert.match(en, /- `medium` \*\*\[Fixed\]\(https:\/\/github\.invalid\/r\/2\)\*\*/);
+  assert.match(en, /Resolved since last review \(1\)/);
+  assert.match(en, /Unreviewed files \(1\)/);
+  assert.match(en, /· new this round/);
+});
+
+test('Issue summary replies show conclusion, brief, auto-development and human guidance for direct, missing-info and decision cases (#81)', () => {
+  const base = { language: 'zh', kind: 'issue', discussion: [], coverage: 'Coverage: Issue #5', resolved: [] };
+  const direct = summaryComment({ ...base, conclusion: 'no_code_change', overview: '可以按当前行为使用。', recommendation: '无需改代码。', human: [],
+    pending: [{ id: 'f1', title: '已确认行为', body: '当前实现按第一个等号切分。' }] });
+  assert.match(direct, /^\*\*自动开发状态\*\*：无需改代码/);
+  assert.match(direct, /\*\*建议下一步\*\*：无需改代码。/);
+  assert.match(direct, /<details>\n<summary><strong>已确认依据（1）<\/strong><\/summary>/);
+  assert.ok(!direct.includes('待补充') && !direct.includes('<details open>'));
+  const missing = summaryComment({ ...base, conclusion: 'needs_information', overview: '目前只能确认窄屏下可能遮挡按钮。', recommendation: '请补充窗口宽度后重新检视。',
+    human: [{ text: '补充复现输入' }], humanDecision: { kind: 'missing_info', question: '出现遮挡时窗口宽度是多少像素？', missing_items: ['窗口宽度'] },
+    pending: [{ id: 'f1', body: '请补充复现输入', requires_human_decision: true, human_action: '补充复现输入' }, { id: 'f2', title: '两列内容相互挤压', body: '已确认。' }] });
+  assert.match(missing, /^\*\*自动开发状态\*\*：暂不可开发（需补充信息）/);
+  assert.match(missing, /> \[!IMPORTANT\]\n> 需要人工处理 1 项：补充复现输入/);
+  assert.ok(missing.includes('出现遮挡时窗口宽度是多少像素？'));
+  assert.ok(missing.indexOf('出现遮挡时窗口宽度是多少像素？') < missing.indexOf('<details open>'), 'key question is visible without expanding');
+  assert.ok(missing.indexOf('请补充窗口宽度后重新检视。') < missing.indexOf('<details open>'), 'next step is visible without expanding');
+  assert.match(missing, /<details open>\n<summary><strong>待补充（2）<\/strong><\/summary>[\s\S]*窗口宽度[\s\S]*补充复现输入/);
+  assert.match(missing, /<details>\n<summary><strong>已确认依据（1）<\/strong><\/summary>[\s\S]*两列内容相互挤压/);
+  const decision = summaryComment({ ...base, language: 'en', conclusion: 'human_decision_required', overview: 'Two options affect existing callers.', recommendation: 'Pick option A or B.',
+    human: [{ text: 'Decide whether to keep the old parser' }], humanDecision: { kind: 'decision', question: 'Should the old parser stay as a fallback?', context: 'Callers depend on it.',
+      options: [{ id: 'A', title: 'Keep fallback', pros: 'Compatible', cons: 'Larger test matrix', recommended: true }] },
+    pending: [{ id: 'f1', title: 'Decision background', body: 'Keeping it doubles the test matrix.', requires_human_decision: true, human_action: 'Decide whether to keep the old parser' }] });
+  assert.match(decision, /^\*\*Auto-development status\*\*: Not ready — human decision required/);
+  assert.match(decision, /> \[!IMPORTANT\]\n> Needs a person \(1\)/);
+  assert.ok(decision.includes('Should the old parser stay as a fallback?'));
+  assert.ok(decision.includes('Pick option A or B.'));
+  assert.match(decision, /Confirmed basis \(3\)/);
+  assert.match(decision, /A\. Keep fallback \(Recommended\)/);
+});
+
+test('review delivery schema and validation preserve titles, severities, within_goal/selection_reason and skipped files (#81)', () => {
+  const task = { id: 't', kind: 'task.request', object_number: 7, input: JSON.stringify({ target: { type: 'pr', number: 7 } }) };
+  const prFiles = [{ filename: 'src/parse.js', patch: '@@ -1,2 +1,3 @@\n const a = 1;\n+const b = a + 1;\n const c = 3;' }, { filename: 'assets/generated.css' }];
+  const checked = validateReviewDelivery(task, {
+    summary: 'Review.',
+    findings: [{ id: 'F1', format: 'inline', path: 'src/parse.js', line: 2, body: 'Issue body', title: 'Short title', severity: 'high', actionable: true, within_goal: true, selection_reason: 'changed line' }, { id: 'F2', format: 'discussion', body: 'Other', severity: 'low' }],
+    skipped_files: [{ path: 'assets/generated.css', reason: 'generated' }],
+  }, prFiles);
+  assert.equal(checked.ok, true);
+  assert.deepEqual(checked.value.findings[0], { id: 'F1', format: 'inline', path: 'src/parse.js', line: 2, side: 'RIGHT', body: 'Issue body', title: 'Short title', severity: 'high', actionable: true, within_goal: true, selection_reason: 'changed line', requires_human_decision: false });
+  assert.deepEqual(checked.value.skipped_files, [{ path: 'assets/generated.css', reason: 'generated' }]);
+  for (const [bad, pattern] of [
+    [{ findings: [{ body: 'b', format: 'discussion', title: 'two\nlines' }] }, /title/],
+    [{ findings: [{ body: 'b', format: 'discussion', title: 'x'.repeat(161) }] }, /title/],
+    [{ findings: [{ body: 'b', format: 'discussion', severity: 'critical' }] }, /severity/],
+    [{ skipped_files: [{ path: 'assets/generated.css' }] }, /reason/],
+    [{ skipped_files: [{ path: 'not-in-diff.css', reason: 'generated' }] }, /not a changed file/],
+  ]) assert.equal(validateReviewDelivery(task, { summary: 's', ...bad }, prFiles).ok, false, JSON.stringify(bad));
+  const valid = { summary: 's', findings: [], requires_code_change: false, issue_requests_code: false, clarification_required: false, implementation_goal: '', request_quote: '' };
+  const review = validateReview({ ...valid, skipped_files: [{ path: 'a.css', reason: 'generated' }], findings: [{ body: 'b', format: 'discussion', selection_reason: 'x', title: 'Short', severity: 'medium' }] });
+  assert.equal(review.findings[0].title, 'Short');
+  assert.equal(review.findings[0].severity, 'medium');
+  assert.deepEqual(review.skipped_files, [{ path: 'a.css', reason: 'generated' }]);
+  assert.throws(() => validateReview({ ...valid, findings: [{ body: 'b', format: 'discussion', selection_reason: 'x', title: 'a\nb' }] }), /model_finding_invalid/);
+  assert.throws(() => validateReview({ ...valid, skipped_files: [{ path: 'a.css', reason: '' }] }), /model_review_invalid/);
+  const reviewTool = tools({ workspaceWrite: false, completion: 'review' }).find(tool => tool.function.name === 'finish_review');
+  const finishProps = reviewTool.function.parameters.properties;
+  assert.ok(finishProps.skipped_files);
+  assert.ok(finishProps.findings.items.properties.title);
+  assert.deepEqual(finishProps.findings.items.properties.severity.enum, ['low', 'medium', 'high']);
+  const postProps = postReviewTool.function.parameters.properties;
+  assert.ok(postProps.skipped_files && postProps.findings.items.properties.title && postProps.findings.items.properties.severity);
 });
 
 test('Issue review summaryComment renders localized auto-development status header when conclusion is provided (#1215)', () => {

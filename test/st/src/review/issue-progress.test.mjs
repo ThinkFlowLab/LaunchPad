@@ -326,6 +326,80 @@ test('Issue post_review adds needs_human_label on needs_information/human_decisi
   assert.match(f.state.comments[0].body, /\*\*自动开发状态\*\*：可开发/);
 });
 
+test('Issue review replies lead with conclusion, brief and human guidance, with expandable missing info and confirmed basis for all three cases (#81)', async t => {
+  const f = await fixture(t);
+  const reviewTask = async (id) => {
+    const now = new Date().toISOString();
+    await seed(f.h.store, `INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,head_sha,created_at,updated_at) VALUES(?,'101','task.request','running','review',?,5,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',?,?)`,
+      id, JSON.stringify({ target: { type: 'issue', number: 5 } }), now, now);
+    await seed(f.h.store, 'INSERT INTO task_write_grants VALUES(?,?,1,?)', id, JSON.stringify(['review']), now);
+    return copyGet(f.h.store, 'SELECT * FROM tasks WHERE id=?', id);
+  };
+  const publish = async (id, payload) => {
+    const task = await reviewTask(id);
+    return publishReviewDelivery(f.h.store, task, { target: { type: 'issue', number: 5 }, key: null, resolved_comments: [], labels: [], ...payload }, new Redactor(), async () => {}, () => {}, f.url);
+  };
+
+  // 1. A directly answerable question: conclusion, brief and next step, with the basis collapsed.
+  const answer = await publish('rev-answer', {
+    summary: '可以，parsePairs 按第一个等号切分，当前行为符合预期。',
+    findings: [{ id: 'F1', format: 'discussion', title: '已确认行为', body: '当前实现按第一个等号切分，并保留后面的等号。' }],
+    conclusion: 'no_code_change',
+    recommendation: '按当前行为使用即可，无需改代码。',
+  });
+  assert.equal(answer.ok, true);
+  let body = f.state.comments[0].body;
+  assert.match(body, /^\*\*自动开发状态\*\*：无需改代码/);
+  assert.ok(body.indexOf('当前行为符合预期') < body.indexOf('<details>'), 'conclusion/brief precedes expandable details');
+  assert.match(body, /\*\*建议下一步\*\*：按当前行为使用即可，无需改代码。/);
+  assert.match(body, /<details>\n<summary><strong>已确认依据（1）<\/strong><\/summary>[\s\S]*当前实现按第一个等号切分/);
+  assert.ok(!body.includes('待补充'), 'a direct answer has no missing-info group');
+  assert.equal(f.state.comments.length, 1);
+
+  // 2. Missing information: the question and next step stay visible; missing items and confirmed findings are expandable.
+  const needs = await publish('rev-needs', {
+    summary: '目前只能确认预览在窄屏下可能遮挡按钮，需要补充窗口宽度。',
+    findings: [
+      { id: 'F1', format: 'discussion', body: '请补充出现遮挡时的窗口宽度。', title: '窗口宽度', requires_human_decision: true, human_action: '补充复现输入' },
+      { id: 'F2', format: 'discussion', body: '两列内容在窄屏下会相互挤压。', title: '两列内容相互挤压' },
+    ],
+    conclusion: 'needs_information',
+    recommendation: '请补充窗口宽度后重新检视。',
+    human_decision: { kind: 'missing_info', question: '出现遮挡时窗口宽度是多少像素？', context: '已确认窄屏下两列内容会相互挤压。', missing_items: ['窗口宽度'] },
+  });
+  assert.equal(needs.ok, true);
+  body = f.state.comments[0].body;
+  assert.match(body, /\*\*自动开发状态\*\*：暂不可开发（需补充信息）/);
+  assert.match(body, /> \[!IMPORTANT\]\n> 需要人工处理 1 项：补充复现输入/);
+  assert.ok(body.includes('出现遮挡时窗口宽度是多少像素？'));
+  assert.ok(body.indexOf('出现遮挡时窗口宽度是多少像素？') < body.indexOf('<details open>'), 'key question is visible without expanding');
+  assert.ok(body.indexOf('请补充窗口宽度后重新检视。') < body.indexOf('<details open>'), 'next step is visible without expanding');
+  assert.match(body, /<details open>\n<summary><strong>待补充（2）<\/strong><\/summary>[\s\S]*窗口宽度[\s\S]*补充复现输入/);
+  assert.match(body, /<details>\n<summary><strong>已确认依据（2）<\/strong><\/summary>[\s\S]*两列内容相互挤压[\s\S]*已确认窄屏下两列内容会相互挤压/);
+  assert.equal(f.state.comments.length, 1, 'still edits the same summary comment');
+  const patchesBefore = patches(f.state);
+
+  // 3. Human decision required: prominent notice/question/next step plus expandable background and options.
+  const decision = await publish('rev-decision', {
+    summary: '旧解析器是否保留为回退路径会影响现有调用方，需要维护者决定。',
+    findings: [{ id: 'F1', format: 'discussion', body: '保留旧解析器会让测试矩阵翻倍，但移除会破坏现有调用方。', title: '旧解析器去留', requires_human_decision: true, human_action: '决定旧解析器是否保留为回退路径' }],
+    conclusion: 'human_decision_required',
+    recommendation: '建议保留回退路径并补充兼容性测试。',
+    human_decision: { kind: 'decision', question: '旧解析器是否保留为回退路径？', context: '现有调用方仍依赖旧路径。',
+      options: [{ id: 'A', title: '保留回退路径', summary: '继续导出旧解析器', pros: '兼容现有调用方', cons: '测试矩阵翻倍', recommended: true }] },
+  });
+  assert.equal(decision.ok, true);
+  body = f.state.comments[0].body;
+  assert.match(body, /\*\*自动开发状态\*\*：暂不可开发（需人工决定）/);
+  assert.match(body, /> \[!IMPORTANT\]\n> 需要人工处理 1 项：决定旧解析器是否保留为回退路径/);
+  assert.ok(body.includes('旧解析器是否保留为回退路径？'));
+  assert.ok(body.indexOf('旧解析器是否保留为回退路径？') < body.indexOf('<details>'), 'key decision is visible without expanding');
+  assert.ok(body.indexOf('建议保留回退路径并补充兼容性测试。') < body.indexOf('<details>'), 'recommended next step is visible without expanding');
+  assert.match(body, /<details>\n<summary><strong>已确认依据（3）<\/strong><\/summary>[\s\S]*旧解析器去留[\s\S]*A\. 保留回退路径（推荐）/);
+  assert.equal(f.state.comments.length, 1, 'all Issue rounds keep one summary comment');
+  assert.ok(patches(f.state) > patchesBefore, 'the latest round PATCHed the same summary comment');
+});
+
 test('#1122 generic Issue task.request reconciles needs_human_label and newer development prevents stale older task from re-adding it (#1215)', async t => {
   const f = await fixture(t);
   const genericDev = async (id, createdAt) => {

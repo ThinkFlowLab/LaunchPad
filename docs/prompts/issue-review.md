@@ -152,8 +152,17 @@ assignment as a human action.
 
 ## Output
 
-Return the review through `finish_review`. The `summary` is short: the intent, the conclusion as
-a one-line verdict, and the `Labels:` line when you return labels. Put the completed description,
-the confirmation, the root cause, the proposed change, and each concrete point under scope and risk
-and related work in `findings` as `discussion` findings, most important first. Keep it short enough
-to read: evidence and the next action, not a rewrite of the Issue.
+Return the review through `finish_review`. The `summary` is short: start with the text conclusion
+and brief answer or impact, then the next step. The control plane renders the auto-development status,
+a prominent human notice, and collapsible missing-information / confirmed-basis groups with counts;
+key questions and next steps must stay visible in the summary or alert before expanding. Put the
+completed description, the confirmation, the root cause, the proposed change, and each concrete point
+under scope and risk and related work in `findings` as `discussion` findings, most important first,
+each with an optional short single-line `title` (at most 160 characters) and optional `severity`
+(`low`, `medium`, or `high`) only when reliably supported (never invent one). For `needs_information`,
+populate `human_decision` (`kind: "missing_info"`, concise `question`, `missing_items`); for
+`human_decision_required`, populate `human_decision` with background and options (one recommended)
+and a `requires_human_decision` finding with `human_action`. Keep `recommendation` actionable and
+visible as the next step. A direct answer needs no missing-information group and no invented
+severity; empty categories are omitted. Keep it short enough to read: evidence and the next action,
+not a rewrite of the Issue. The `Labels:` line is returned in `labels`, not in `summary`.

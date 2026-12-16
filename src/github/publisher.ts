@@ -20,6 +20,33 @@ export async function recordRevision(store:Store,task:Row,number:number,sha:stri
 }
 /** The key space of a task's GitHub writes: each later round of a review (#770) publishes anew, round 1 keeps the task's own. */
 export const publicationScope=(task:Row)=>{let round=1;try{round=Number(JSON.parse(task.input||'{}').round)||1;}catch{round=1;}return round>1?`${task.id}:round:${round}`:String(task.id);};
+
+// Inline comments carry hidden metadata for later rounds (#81), so a resolved or carried finding keeps its short title and
+// reliable severity even when the model does not repeat them.
+const findingMeta = (finding:any) => {
+  const meta:any={};
+  if(typeof finding?.title==='string'&&finding.title.trim())meta.title=finding.title.trim();
+  if(['low','medium','high'].includes(finding?.severity))meta.severity=finding.severity;
+  return Object.keys(meta).length?meta:null;
+};
+const findingMetaMarker = (finding:any) => {
+  const meta=findingMeta(finding);return meta?`\n<!-- dept-bot-meta:${encodeURIComponent(JSON.stringify(meta))} -->`:'';
+};
+const readCommentMeta = (body:unknown):any => {
+  const match=/<!--\s*dept-bot-meta:([^\s>]+)\s*-->/.exec(String(body||''));
+  if(!match)return {};
+  const token=match[1]; if(!token)return {};
+  try { const value=JSON.parse(decodeURIComponent(token)); return value&&typeof value==='object'?value:{}; } catch { return {}; }
+};
+const cleanCommentBody = (body:unknown) => String(body||'')
+  .replace(/\n*<!--\s*dept-bot-finding:[^>]*-->/g,'').replace(/\n*<!--\s*dept-bot-meta:[^>]*-->/g,'').trim();
+const firstLineTitle = (body:unknown) => {
+  const first=String(body||'').split('\n').map(row=>row.replace(/^\s*(?:#{1,6}\s+|>\s?)+/,'').replace(/\*+/g,'').trim()).find(Boolean)||'';
+  return first.length>160?first.slice(0,159)+'…':first;
+};
+const normalizeIssueText = (text:unknown) => String(text||'').replace(/[`*_#]/g,'').replace(/\s+/g,' ').trim().toLowerCase();
+const reliableSeverity = (value:unknown) => value==='low'||value==='medium'||value==='high'?value:null;
+
 type Effect={id:string;task_id:string;kind:string;request:string;state:string;response:string|null;marker:string};
 /**
  * Changes a GitHub write's receipt (its state, its response or both) together with its row on the task's timeline. With
@@ -134,7 +161,7 @@ export class Publisher {
     const text = reviewText(result.summary, result.findings.map((finding:any)=>({...finding,body:markHuman(language,finding)})), new Set([...locations.keys(),...kept.keys()]));
     for(const finding of text.findings){
       const location=locations.get(finding.id);
-      if(location)inline.push({body:finding.body+`\n\n<!-- dept-bot-finding:${finding.id} -->`,...location});
+      if(location)inline.push({body:finding.body+`\n\n<!-- dept-bot-finding:${finding.id} -->`+findingMetaMarker(finding),...location});
     }
     // A review that moved to new commits while it ran (#770) also names the heads it read before.
     const earlierHeads=(result.reviewed_heads||[]).filter((head:string)=>head!==result.reviewed_sha);
@@ -150,20 +177,61 @@ export class Publisher {
         finding_id:result.findings.find((f:any)=>String(c.body).includes('dept-bot-finding:'+f.id))?.id||null}))};
       await changeEffect(this.store,operationId(this.scope+':inline'),null,JSON.stringify(output));outputs.push(output);
     }
-    const urls=new Map<string,string>([...(outputs[0]?.inline_comments||[]).filter((c:any)=>c.finding_id).map((c:any)=>[c.finding_id,c.html_url]),
+    const inlineOutput:any=inline.length?outputs[0]:undefined;
+    const newInline=new Map<string,any>((inlineOutput?.inline_comments||[]).filter((c:any)=>c.finding_id).map((c:any)=>[String(c.finding_id),c]));
+    const urls=new Map<string,string>([...(inlineOutput?.inline_comments||[]).filter((c:any)=>c.finding_id).map((c:any)=>[c.finding_id,c.html_url]),
       ...[...kept].map(([id,c]):[string,string]=>[id,String(c.html_url||'')])]);
     const shown=new Set(text.findings.map((f:any)=>f.id)),human:HumanItem[]=humanItems(language,{...result,findings:result.findings.filter((f:any)=>shown.has(f.id))},urls);
-    const still=new Set([...kept.values()].map(c=>Number(c.id))),place=(c:any):Place=>({path:String(c.path||''),line:c.line??c.original_line??null,html_url:String(c.html_url||'')});
-    const resolved=await this.resolveFixed((result.resolved_comments||[]).map(Number).filter((id:number)=>!still.has(id)).map((id:number)=>earlier.get(id)).filter(Boolean),result.reviewed_sha,objectNumber);
+    const still=new Set([...kept.values()].map(c=>Number(c.id)));
+    const resolvedRaw=await this.resolveFixed((result.resolved_comments||[]).map(Number).filter((id:number)=>!still.has(id)).map((id:number)=>earlier.get(id)).filter(Boolean),result.reviewed_sha,objectNumber);
+    const resolved=resolvedRaw.map(r=>{
+      const comment=earlier.get(Number(r.id));
+      const meta=readCommentMeta(comment?.body);
+      const clean=cleanCommentBody(comment?.body);
+      const title=typeof meta.title==='string'&&meta.title.trim()?meta.title.trim():firstLineTitle(clean);
+      const severity=reliableSeverity(meta.severity);
+      return {...r,...(title?{title}:{}),...(severity?{severity}:{}),...(clean?{body:clean}:{})};
+    });
+    // Pending issues are assembled only from reliable sources (#81): carried inline comments named by comment_id, inline
+    // comments created in this round, and non-inline findings. Missing comparison evidence never guesses new or resolved.
+    const pending:any[]=[],seenPendingIds=new Set<string>(),seenPendingBodies=new Set<string>();
+    for(const finding of text.findings){
+      const keptComment=kept.get(finding.id),newComment=newInline.get(finding.id);
+      let status:string|undefined,url:string|null=null,path:string|null=finding.path??null,line:number|null=finding.line??null;
+      if(keptComment){status='carried';url=keptComment.html_url||null;path=keptComment.path||path;line=keptComment.line??keptComment.original_line??line;}
+      else if(newComment){status='new';url=newComment.html_url||null;path=newComment.path||path;line=newComment.line??newComment.original_line??line;}
+      const priorMeta=keptComment?readCommentMeta(keptComment.body):{};
+      const title=typeof finding.title==='string'&&finding.title.trim()?finding.title.trim():typeof priorMeta.title==='string'&&priorMeta.title.trim()?priorMeta.title.trim():undefined;
+      const severity=reliableSeverity(finding.severity)||reliableSeverity(priorMeta.severity);
+      const id=String(finding.id??''),bodyKey=normalizeIssueText(finding.body||title||'');
+      if(id&&seenPendingIds.has(id))continue;
+      if(bodyKey&&seenPendingBodies.has(bodyKey))continue;
+      if(id)seenPendingIds.add(id);
+      if(bodyKey)seenPendingBodies.add(bodyKey);
+      pending.push({id:finding.id,title,severity:severity||undefined,body:finding.body,actionable:finding.actionable===true,
+        requires_human_decision:finding.requires_human_decision===true,human_action:typeof finding.human_action==='string'?finding.human_action:undefined,
+        status,url,path,line});
+    }
+    const changedPaths=pr?new Set((files||[]).flatMap((file:any)=>[file?.filename,file?.previous_filename].filter(Boolean).map(String))):new Set<string>();
+    const skipped:any[]=pr&&Array.isArray(result.skipped_files)?(()=>{
+      const list:any[]=[],seen=new Set<string>();
+      for(const item of result.skipped_files){
+        const path=typeof item?.path==='string'?item.path.trim():'',reason=typeof item?.reason==='string'?item.reason.trim():'';
+        if(!path||!reason||seen.has(path)||!changedPaths.has(path))continue;
+        seen.add(path);list.push({path,reason});
+      }
+      return list;
+    })():[];
+    const humanDecision=result.human_decision&&typeof result.human_decision==='object'?result.human_decision:null;
+    const recommendation=!pr&&typeof result.recommendation==='string'&&result.recommendation.trim()?result.recommendation.trim():null;
     // Every review publishes one summary discussion comment, even when all findings are inline; later reviews of the same
     // Issue or PR edit it. Skip a no-op PATCH when nothing semantically changed (same commit, same summary/findings, no
     // new inline comments, no newly resolved threads, and no explicit person trigger to acknowledge).
     const count=await this.earlierReviews(objectNumber),conclusion=!pr&&typeof result.conclusion==='string'?result.conclusion:null;
-    const openPlaces=[...kept.values()].map(place);
-    const semanticSha=sha(JSON.stringify({language,conclusion,overview:text.overview,discussion:text.discussion,coverage,human,resolved,open:openPlaces,sha:result.reviewed_sha}));
+    const semanticSha=sha(JSON.stringify({language,kind:pr?'pr':'issue',conclusion,recommendation,humanDecision,overview:text.overview,discussion:text.discussion,coverage,human,resolved,pending,skipped,sha:result.reviewed_sha}));
     const skipUnchanged=!inline.length&&!resolved.length&&!options.trigger?.actor;
-    const body=summaryComment({language,conclusion,
-      overview:text.overview,discussion:text.discussion,coverage,human,resolved,open:openPlaces,
+    const body=summaryComment({language,kind:pr?'pr':'issue',conclusion,
+      overview:text.overview,discussion:text.discussion,coverage,human,resolved,pending,skipped,humanDecision,recommendation,
       review:{count:count+1,at:new Date().toISOString().replace('T',' ').slice(0,16)+' UTC',sha:result.reviewed_sha,actor:options.trigger?.actor,url:options.trigger?.url,what:options.trigger?.what}});
     outputs.push({...await this.summary(body,objectNumber,{semanticSha,skipUnchanged}),...(resolved.length?{resolved_threads:resolved.map(r=>r.id)}:{})});
     await this.validate();return outputs;

@@ -164,6 +164,24 @@ the decision cleanly. Explain the background in the body; for multiple
 viable options, list candidate options with one recommended option and pros and cons of each
 (state single-path actions directly without inventing alternatives).
 
+## Summary comment presentation
+
+- Write `summary` as the text conclusion and brief impact first: 1-3 sentences on what the PR does and the overall
+  assessment, then the status of earlier findings (`F3: fixed — the lock now covers the read.`) and the relevance
+  verdict when they apply. Do not repeat individual findings in `summary`.
+- The control plane renders findings in native collapsible groups with counts: pending (new this round / still open
+  from an earlier review), resolved since last review, and unreviewed files. Do not write `<details>` markup yourself,
+  and do not add empty categories; a clean PR still reads as a short summary.
+- Each finding may include optional `title` (a short single-line plain-text title, at most 160 characters) and
+  optional `severity` (`low`, `medium`, or `high`) only when it is reliably supported by the code and impact; never
+  invent a severity. Set `actionable` to true for `must-fix` findings. Inline findings link their title to the inline
+  discussion; discussion findings expand their details inside the summary comment.
+- On follow-up reviews, refer to an earlier bot inline comment that still applies with `comment_id` (shown as still
+  open from an earlier review) and pass only comments whose threads this round actually confirms closed in
+  `resolved_comments`; never guess that something is new or resolved without comparison evidence. Use optional
+  `skipped_files: [{ path, reason }]` only for changed files this review explicitly skipped and why; never infer
+  skipped files from the absence of inline comments.
+
 ## Output
 
 Review event is COMMENT only. The control plane publishes inline findings in one COMMENT review and

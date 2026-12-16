@@ -34,7 +34,7 @@ import { controllerWorkspaceInstructions,workspaceContext,workspaceTool,workspac
 import { humanDecisionSchema, validateHumanDecision } from '../board/decision.js';
 const tool=(name:string,description:string,properties:any,required:string[]=[])=>({type:'function',function:{name,description,parameters:{type:'object',properties,required,additionalProperties:false}}});
 const readRecord=tool('read_task_record','Read a durable record from THIS task by offered reference; use offset to page its JSON.',{ref:{type:'string'},offset:{type:'integer'}},['ref']);
-const reviewPayloadKeys=new Set(['target','pull_number','issue_number','body','summary','comments','findings','resolved_comments','labels','media','recommendation','conclusion','human_decision','overlapping_work','key']);
+const reviewPayloadKeys=new Set(['target','pull_number','issue_number','body','summary','comments','findings','resolved_comments','labels','media','recommendation','conclusion','human_decision','overlapping_work','skipped_files','key']);
 function toReviewDeliveryPayload(nominated:any):Record<string,any>{
  const out:Record<string,any>={};
  for(const key of reviewPayloadKeys)if(nominated&&nominated[key]!==undefined)out[key]=nominated[key];
