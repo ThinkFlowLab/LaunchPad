@@ -6,7 +6,7 @@ import{SignJWT,generateKeyPair,exportJWK,createLocalJWKSet}from'jose';
 import{externalFixture,random}from'../../../fixtures/external-helpers.mjs';import{testPassword}from'../../../fixtures/helpers.mjs';
 import{actionsIssuer}from'../../../../dist/external/identity.js';import{publicAddress,sendWebhook}from'../../../../dist/external/target.js';
 import{createAssertion,exchangeToken}from'../../../../scripts/external-token.mjs';
-import{generateKeyPairSync}from'node:crypto';import{writeFileSync}from'node:fs';import{spawnSync}from'node:child_process';import{join}from'node:path';
+import{generateKeyPairSync}from'node:crypto';import{chmodSync,writeFileSync}from'node:fs';import{spawnSync}from'node:child_process';import{join}from'node:path';
 
 const filters={events:['pull_request'],actions:['opened','ready_for_review','synchronize'],exclude_drafts:true};
 async function subscription(h,client,url='https://receiver.invalid/hook',filter=filters){const r=await h.admin('/api/external/subscriptions','POST',{client_id:client.id,name:'PR review',url,filters:filter});assert.equal(r.status,201);return r.value;}
@@ -228,7 +228,12 @@ test('the laptop helper signs without uploading its private key and requires pri
  const grant=await exchangeToken(h.audience,c.client.id,pem,async(url,options)=>{assert.equal(url,h.audience);sent=options;assert.ok(!JSON.stringify(options).includes(pem));return fetch(h.webhook+'/external/token',options);});
  assert.ok(grant.token);assert.equal(grant.repository_id,'101');const payload=JSON.parse(Buffer.from(sent.headers.Authorization.split('.')[1],'base64url'));assert.equal(payload.jti,JSON.parse(sent.body).request_id);assert.equal(payload.exp-payload.iat,120);
  const proof=createAssertion(c.client.id,h.audience,c.privateKey);assert.ok(!proof.assertion.includes('PRIVATE KEY'));
- const filename=join(h.directory,'unsafe-client.pem');writeFileSync(filename,pem,{mode:0o644});const r=spawnSync(process.execPath,['scripts/external-token.mjs','--url',h.audience,'--client-id',c.client.id,'--key',filename],{encoding:'utf8'});assert.equal(r.status,1);assert.match(r.stderr,/0600/);assert.ok(!r.stderr.includes(pem));
+ const filename=join(h.directory,'unsafe-client.pem');
+ writeFileSync(filename,pem,{mode:0o600});
+ // Set the deliberately unsafe mode after creation so a restrictive umask cannot turn it into 0600.
+ chmodSync(filename,0o644);
+ const r=spawnSync(process.execPath,['scripts/external-token.mjs','--url',h.audience,'--client-id',c.client.id,'--key',filename],{encoding:'utf8'});
+ assert.equal(r.status,1);assert.match(r.stderr,/0600/);assert.ok(!r.stderr.includes(pem));
 });
 
 test('key or audience changes during upstream issuance prevent returning the token and revoke it',async t=>{
