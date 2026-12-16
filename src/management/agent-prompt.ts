@@ -3,7 +3,7 @@ import { feishuCardPrompt } from '../channels/cards.js';
 import { replyTargetInstructions } from '../channels/reply-target.js';
 import { privateTurnMessageInstructions } from '../channels/turn-messages.js';
 import { managerFlowInstructions } from '../dispatch/settings.js';
-import { feedbackGuidance } from '../feedback/tool.js';
+import { feedbackGuidance } from '../feedback/guidance.js';
 import { projectMergeBoundary } from '../github/merge-policy.js';
 import { assistantSecretsInstructions, type AssistantSecretProject } from '../projects/secret-access.js';
 import { assistantSshInstructions, type AssistantSshTarget } from '../projects/ssh-access.js';

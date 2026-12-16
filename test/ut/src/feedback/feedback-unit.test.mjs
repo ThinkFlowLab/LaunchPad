@@ -4,6 +4,20 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, sym
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
+// Load the tool before store fixtures so a prompt initialization cycle fails here.
+import {
+  executeSubmitFeedback,
+  feedbackGuidance,
+  isFeedbackEnabled,
+  MAX_FEEDBACK_EVIDENCE_ITEMS,
+  MAX_FEEDBACK_FIELD_BYTES,
+  MAX_FEEDBACK_TITLE_CHARS,
+  MAX_FEEDBACK_TOTAL_BYTES,
+  SUBMIT_FEEDBACK_TOOL_NAME,
+  submitFeedbackTool,
+} from '../../../../dist/feedback/tool.js';
+import { feedbackGuidance as publicGuidance } from '../../../../dist/feedback/index.js';
+import { systemInstructions } from '../../../../dist/roles/pool.js';
 import { openStore, seed } from '../../../fixtures/store.mjs';
 import {
   deleteFeedbackEntry,
@@ -14,16 +28,6 @@ import {
   sweepOrphanFeedbackFiles,
   writeFeedbackPayload,
 } from '../../../../dist/feedback/storage.js';
-import {
-  executeSubmitFeedback,
-  isFeedbackEnabled,
-  MAX_FEEDBACK_EVIDENCE_ITEMS,
-  MAX_FEEDBACK_FIELD_BYTES,
-  MAX_FEEDBACK_TITLE_CHARS,
-  MAX_FEEDBACK_TOTAL_BYTES,
-  SUBMIT_FEEDBACK_TOOL_NAME,
-  submitFeedbackTool,
-} from '../../../../dist/feedback/tool.js';
 import { sanitizeApiUrl } from '../../../../dist/feedback/snapshot.js';
 import { basicTools, defaultPermissions, fullPermissions, permissionTools, updatePermissions } from '../../../../dist/roles/permissions.js';
 import { filterPlatformTools, NATIVE_CLI_REPLACED_TOOLS } from '../../../../dist/harness/container-session.js';
@@ -338,6 +342,12 @@ test('orphan sweep cleans >1h unreferenced .json.gz and .tmp while preserving in
   assert.equal(existsSync(oldTmp), false);
   assert.equal(existsSync(freshOrphan), true);
   assert.equal(existsSync(activePath), true);
+});
+
+test('the feedback tool and public entry share the guidance appended to the role prompt', () => {
+  assert.equal(publicGuidance, feedbackGuidance);
+  assert.ok(feedbackGuidance.includes(SUBMIT_FEEDBACK_TOOL_NAME));
+  assert.ok(systemInstructions.endsWith('\n\n' + feedbackGuidance));
 });
 
 test('write-only boundary and 5-backend tool exposure: submit_feedback offered everywhere with zero read/list/delete feedback tools', () => {

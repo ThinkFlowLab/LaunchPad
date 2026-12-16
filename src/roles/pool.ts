@@ -1,7 +1,7 @@
 import { priorityInstructions } from '../tasks/priority.js';
 import { scopeInstructions } from '../tasks/scope.js';
 import { projectToolsPriorityGuidance } from '../projects/tools-assistant.js';
-import { feedbackGuidance } from '../feedback/tool.js';
+import { feedbackGuidance } from '../feedback/guidance.js';
 import { createHash } from 'node:crypto';
 const projectSecretsGuidance =
   'Project environments and secrets are managed on the control plane (`#/projects/<repository_id>/secrets`) and are never stored on container disk. Use `list_project_secrets` to inspect authorized environments and variable metadata (plain values included; secret values are never returned) and, when offered on trusted checkouts, `add_project_secrets` to create environments or register variables (omit `value` to leave a pending placeholder for a human to fill in; already-filled variables are never overwritten). Inside the project computer, use `bot-secret` to access authorized variables in memory: `bot-secret list [--json]`, `bot-secret run <env> [--only VAR1,VAR2] -- <command...>` (preferred: injects variables directly into the child process environment), `bot-secret get <env> <var>`, and (on trusted checkouts) `bot-secret add <env> [VAR ...] --secret|--plain [--value <val>|--value-stdin]`. Untrusted PR checkouts only see environments explicitly marked `allow_untrusted_pr` and cannot add environments or variables. Security rules: NEVER print, echo, log, write to files, commit, or quote any secret value in stdout/stderr, comments, issues, PRs, or reports; if a required secret is missing or pending, register its name without a value (when allowed) and ask a project administrator to fill it in via the console instead of pasting secrets in GitHub issues or comments.';
