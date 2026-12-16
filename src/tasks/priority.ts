@@ -10,6 +10,8 @@ import {guardChanged} from './guard-state.js';
 import {dispatchHandoffMaxAttempts} from '../dispatch/handoffs.js';
 import {removalMark} from '../projects/registry.js';
 
+export { priorityInstructions } from './guidance.js';
+
 export const priorities=['P0','P1','P2','P3'] as const;
 export const preemptedCode='preempted_by_priority';
 // A run is protected from preemption for its first minutes: preparing the workspace, the contract and the first model
@@ -22,7 +24,7 @@ export const preemptionMinRuntimeMs=3*60*1000;
 // `codex`, `acp`) and any unknown backend are owned by another executor the runner cannot interrupt losslessly, so they
 // are never preempted; they finish, and the waiting task takes the slot afterwards (#476).
 export const preemptableHarnesses:string[]=['pi','native','process'];
-export const priorityInstructions=`Task priority is decided by Task Manager, not QA. P0: observed or credibly imminent major damage requiring immediate containment (ongoing data loss, credential exposure/unauthorized access, widespread core-service outage without an alternative). P1: a core goal or critical delivery is blocked with no acceptable workaround. P2: ordinary planned work, final integration/acceptance, or bounded defects with an acceptable workaround. P3: non-core polish, wording, or verification beyond required acceptance. Cite occurrence conditions, affected scope, evidence, workaround and delivery impact; adjectives or your own task's importance are not evidence. Missing facts default to P2 with an explicit uncertainty; credible major risk may justify containment. Higher priority takes the next free slot, and a strictly higher priority task may take the slot of a running lower priority task: that task goes back to the queue at the position it already held, without spending an attempt or a retry, and continues when a slot frees. Same-priority tasks are FIFO and never preempt each other. Changed priority joins the new priority's tail; setting the same value does not move it. Retries receive a new queue ticket when scheduled, unless the user continues a task they paused: that one resumes at the queue position it already held. A retry is eligible only after its retry time/dependencies are ready.`;
+
 // A queue ticket is a place in line, and protected state keeps it: a task the user paused (`user_pause`) resumes where
 // it stood, and a task a higher priority task preempted (#476) or a safe shutdown paused (#1463) does too, while a task
 // that fails and retries takes a new ticket like new work. A draft created paused never held a place, so starting it

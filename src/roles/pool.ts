@@ -1,6 +1,5 @@
-import { priorityInstructions } from '../tasks/priority.js';
-import { scopeInstructions } from '../tasks/scope.js';
-import { projectToolsPriorityGuidance } from '../projects/tools-assistant.js';
+import { priorityInstructions, scopeInstructions } from '../tasks/guidance.js';
+import { projectToolsPriorityGuidance } from '../projects/tools-guidance.js';
 import { feedbackGuidance } from '../feedback/guidance.js';
 import { createHash } from 'node:crypto';
 const projectSecretsGuidance =

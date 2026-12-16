@@ -7,7 +7,7 @@ import { githubWriteInstructions, withMergePolicy } from '../github/write.js';
 import type { AutoMergePolicy } from '../github/merge-policy.js';
 import { startAgentTool, subagentSystem } from './runtime.js';
 import type { TaskPermissions } from '../tasks/configuration.js';
-import { projectToolsPriorityGuidance } from '../projects/tools-assistant.js';
+import { projectToolsPriorityGuidance } from '../projects/tools-guidance.js';
 
 export type WorkPermissions = TaskPermissions;
 

@@ -7,7 +7,7 @@ import { feedbackGuidance } from '../feedback/guidance.js';
 import { projectMergeBoundary } from '../github/merge-policy.js';
 import { assistantSecretsInstructions, type AssistantSecretProject } from '../projects/secret-access.js';
 import { assistantSshInstructions, type AssistantSshTarget } from '../projects/ssh-access.js';
-import { projectToolsPriorityGuidance } from '../projects/tools-assistant.js';
+import { projectToolsPriorityGuidance } from '../projects/tools-guidance.js';
 import { computerInstructions } from '../service-roles/assistant-computers.js';
 import { credentialSafetyInstructions, stageMessageInstructions } from '../service-roles/stage-messages.js';
 import { staySilentInstructions } from '../service-roles/stay-silent.js';

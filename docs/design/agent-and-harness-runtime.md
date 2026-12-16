@@ -23,6 +23,8 @@
 
 ## 2. `bot.role-run/1` 协议与 `TaskToolGateway`（`src/roles/`）
 
+内置角色池（`src/roles/pool.ts`）在模块加载时拼接提示词并计算角色版本。任务优先级和范围说明来自 `src/tasks/guidance.ts`，项目工具配置顺序来自 `src/projects/tools-guidance.ts`，反馈说明来自 `src/feedback/guidance.ts`。这些模块只提供静态文本，角色池可在任务调度、跟进规划和项目工具服务初始化之前独立加载。
+
 每次角色执行都是 `task_runs` 中的一次版本化 RoleRun，统一经历 `prepare → start → events / checkpoint / cancel → collect / recover`：
 
 - **不可变运行快照（`RunContext`）**：启动时按内容哈希固化角色定义、模型版本、Skill 文件与哈希、有效权限、环境、预算及不可变 `source_ref`/`candidate_ref`；写入前强制经 `assertSecretFree` 校验无密钥泄漏。

@@ -9,7 +9,7 @@ import { eventTools } from '../agent/model.js';
 import { roleAssignmentContext, skillBoundary } from '../agent/profiles.js';
 import { ReadTokens } from '../agent/read-token.js';
 import { RepositoryExplorer, explorationInstructions, workspaceRepositoryTools } from '../agent/exploration.js';
-import { projectToolsPriorityGuidance } from '../projects/tools-assistant.js';
+import { projectToolsPriorityGuidance } from '../projects/tools-guidance.js';
 import { resolveBotIdentity } from '../github/identity.js';
 import { buildDeliveryContext } from './delivery-context.js';
 import { taskPermissions } from './configuration.js';

@@ -5,10 +5,11 @@ import { chmod, lstat, mkdir, mkdtemp, readFile, rm, symlink, utimes, writeFile 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gzipSync, deflateRawSync } from 'node:zlib';
+// Import first: store fixtures can mask cycles through the role pool.
+import { projectToolsPriorityGuidance } from '../../../../dist/projects/tools-assistant.js';
 import { openStore, seed } from '../../../fixtures/store.mjs';
 import { ProjectToolsService, PROJECT_TOOLS_QUOTA_KEY, activeProjectToolsForProjects } from '../../../../dist/projects/tools.js';
 import { isSensitiveToolPath, normalizeToolRelativePath } from '../../../../dist/projects/tools-archive.js';
-import { projectToolsPriorityGuidance } from '../../../../dist/projects/tools-assistant.js';
 import { systemInstructions } from '../../../../dist/roles/pool.js';
 import { workspaceProfile } from '../../../../dist/agent/profiles.js';
 import { environment as runnerEnv } from '../../../../runner/command.mjs';

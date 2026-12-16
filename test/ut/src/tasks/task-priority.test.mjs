@@ -3,9 +3,10 @@ import assert from 'node:assert/strict';
 import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+// Import first: store fixtures can mask cycles through the role pool.
+import {claimQueuedTask,setTaskPriority} from '../../../../dist/tasks/priority.js';
 import { openStore, storeDatabaseUrl, seed } from '../../../fixtures/store.mjs';
 import {TaskRecords} from '../../../../dist/tasks/service.js';
-import {claimQueuedTask,setTaskPriority} from '../../../../dist/tasks/priority.js';
 import { deliverDispatchHandoffs, dispatchHandoffMaxAttempts, enqueueDispatchHandoff } from '../../../../dist/dispatch/handoffs.js';
 import {validateFollowupPlan,relateTasks} from '../../../../dist/tasks/followups.js';
 import {TaskCommands} from '../../../../dist/tasks/commands.js';
