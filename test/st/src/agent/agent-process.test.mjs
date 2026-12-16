@@ -457,7 +457,9 @@ async function developmentHarness(t, { policy = '', change = true, extraFiles = 
     return realManager.call(method, path, input);
   } };
 
-  const h = await harness(t, manager), { admin } = await setup(h), a = await account(admin); await repository(admin, a.id, '101');
+  // Nightly consolidation shares this scripted manager and can replace the development run's lastConfig.
+  const h = await harness(t, manager, { consolidation: { automatic: false } });
+  const { admin } = await setup(h), a = await account(admin); await repository(admin, a.id, '101');
 
   const gitRoot = join(h.directory, 'git-root');
   const bareDir = join(gitRoot, 'fixture', 'project-101.git');
