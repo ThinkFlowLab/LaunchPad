@@ -376,7 +376,6 @@ label.check{flex-direction:row;align-items:flex-start;gap:8px;font-size:var(--fo
 :is(#rows[data-view=projects], .global-project-table) .project-list-row>.project-cell[data-label="project"]>a>small{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 :is(#rows[data-view=projects], .global-project-table) .project-list-row>.project-cell[data-label="project"]>p{grid-column:1;grid-row:3;margin:1px 0 0;text-wrap:pretty}
 .project-list-row .project-cell .status{max-width:100%;overflow:hidden;text-overflow:ellipsis}
-@media(min-width:1280px){html:not([lang="en"]) #rows[data-view=projects] .project-list-row .project-cell .status{white-space:nowrap}}
 .project-list-row .project-cell>.actions{gap:4px}
 /* #1: 设置 and 停用 sit beside each other; nowrap keeps the two-character action from breaking mid-character. */
 .project-list-row .project-cell[data-label="actions"] button{white-space:nowrap}
@@ -387,7 +386,8 @@ label.check{flex-direction:row;align-items:flex-start;gap:8px;font-size:var(--fo
 .project-feature-switch:hover{background:#edf4f6;filter:none}.switch-track{width:28px;height:16px;position:relative;flex-shrink:0;background:#879da7;border-radius:10px}
 .switch-track::after{content:'';position:absolute;left:2px;top:2px;width:12px;height:12px;border-radius:50%;background:#fff}
 .project-feature-switch[aria-checked=true] .switch-track{background:var(--color-brand)}.project-feature-switch[aria-checked=true] .switch-track::after{left:14px}.switch-value{min-width:1em}
-.project-task-preview{display:inline-flex;align-items:center;gap:8px;white-space:nowrap;font-size:var(--font-size-1);padding:6px;border-radius:4px;text-decoration:none}
+.project-task-preview{display:inline-flex;flex-wrap:wrap;align-items:center;gap:2px 6px;font-size:var(--font-size-1);padding:4px 6px;border-radius:4px;text-decoration:none;max-width:100%;box-sizing:border-box}
+.project-task-preview>span{white-space:nowrap}
 .project-task-preview:hover{background:#edf4f6;text-decoration:underline}.task-count-active{color:var(--color-brand);font-weight:700}.project-control-feedback{max-width:460px;text-align:right;overflow-wrap:anywhere}.project-control-feedback:empty{display:none}.project-control-feedback.control-error{color:#a2292b}
 /* Below the table breakpoint the same cells become labelled pairs, so the category is still named and the page never
    scrolls sideways; the list container itself is the only thing that may scroll. */
@@ -426,7 +426,7 @@ label.check{flex-direction:row;align-items:flex-start;gap:8px;font-size:var(--fo
   #settings-panel .global-project-table .project-list-row>.project-cell[data-label="tasks"],#settings-panel .global-project-table .project-list-row>.project-cell[data-label="actions"]{grid-column:1;justify-content:flex-start}
 }
 
-@media(min-width:1001px){.project-task-preview{min-width:112px;max-width:100%;box-sizing:border-box;justify-content:flex-end}}
+@media(min-width:1280px){.project-task-preview{justify-content:flex-end}}
 .permission-check{display:grid;gap:6px;justify-items:start;margin-top:6px;min-width:0}.permission-result{display:grid;gap:6px;min-width:0}.permission-result p,.permission-result ul{margin:0}.permission-result ul{padding-left:20px}.permission-result li,.permission-result a{overflow-wrap:anywhere}.permission-result p:not([class]){color:#22313a}.permission-result a{color:var(--color-brand);text-underline-offset:3px}
 .github-gap-guidance{display:grid;gap:var(--space-4);min-width:0;max-width:100%;padding:var(--space-4);border:1px solid var(--color-warning-border);border-radius:var(--radius-2);background:var(--color-surface-alt)}
 .github-gap-guidance p{margin:0;line-height:var(--line-height-body);overflow-wrap:anywhere}.github-gap-impact{display:grid;gap:var(--space-1)}.github-gap-impact strong,.github-gap-links strong{color:var(--color-text)}
@@ -1616,10 +1616,11 @@ button.danger{background:#a02b31;border-color:#a02b31;color:#fff}
 /* Cross-repo Delivery Health Snapshot inside #/projects */
 .projects-view-switch{display:inline-flex;align-items:center;gap:2px;margin-right:var(--space-2);padding:2px;border:1px solid var(--color-border);border-radius:var(--radius-control);background:var(--color-surface-alt);max-width:100%}
 .projects-view-switch[hidden]{display:none}
-.console-ready .projects-view-switch > button{min-height:28px;height:28px;padding:0 11px;border:0;border-radius:var(--radius-2);background:transparent;background-color:transparent;color:var(--color-text-muted);font-size:var(--font-size-1);font-weight:550;box-shadow:none}
+.console-ready .projects-view-switch > button{min-height:var(--control-min);height:auto;padding:0 11px;border:0;border-radius:var(--radius-2);background:transparent;background-color:transparent;color:var(--color-text-muted);font-size:var(--font-size-1);font-weight:550;box-shadow:none}
 .console-ready .projects-view-switch > button:hover{color:var(--color-text);background:transparent;background-color:transparent;filter:none}
 .console-ready .projects-view-switch > button:is([aria-pressed="true"],.is-active){background:var(--color-surface);background-color:var(--color-surface);color:var(--color-brand);font-weight:650;box-shadow:var(--shadow-card)}
-@media(max-width:767px){.projects-view-switch{margin-right:0}.console-ready .projects-view-switch > button{min-height:36px;height:36px}}
+@media(min-width:768px) and (pointer:fine){.console-ready .projects-view-switch > button{min-height:28px;height:28px}}
+@media(max-width:767px){.projects-view-switch{margin-right:0}}
 .cross-delivery-wrap{display:flex;flex-direction:column;gap:var(--space-4);min-width:0}
 .cross-delivery-topbar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:var(--space-3)}
 .cross-delivery-summary{display:flex;align-items:stretch;flex-wrap:wrap;gap:var(--space-2)}

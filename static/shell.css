@@ -44,7 +44,7 @@ header .quiet { color: var(--color-text); border-color: var(--color-border); bac
 #identity { margin-left: 0; }
 body.console-ready main { margin: 0 0 0 var(--console-rail); padding: var(--space-6) var(--space-8) var(--space-10); min-width: 0; }
 #main-content:focus, .console-ready h1[tabindex="-1"]:focus { outline: none; }
-.console-ready :is(button, .button-link, input:not([type=checkbox]):not([type=radio]), select) { min-height: var(--control-desktop); }
+.console-ready :where(button, .button-link, input:not([type=checkbox]):not([type=radio]), select) { min-height: var(--control-desktop); }
 @media (pointer: coarse) {
   .console-ready :is(button, .button-link, input:not([type=checkbox]):not([type=radio]), select, summary) { min-height: var(--control-min); }
 }
