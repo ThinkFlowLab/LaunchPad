@@ -431,11 +431,24 @@ test('Issue summary replies show conclusion, brief, auto-development and human g
     human: [{ text: '补充配置' }], humanDecision: { kind: 'missing_info', question: '配置在哪里？', missing_items: ['配置'] },
     pending: [
       { id: 'f1', title: '配置', body: '需要提供配置文件路径。', requires_human_decision: true, human_action: '补充配置' },
-      { id: 'f2', title: '配置路径', body: '同时请说明配置文件示例。', requires_human_decision: true, human_action: '补充配置' },
+      { id: 'f2', title: '配置', body: '同时请说明配置文件示例。', requires_human_decision: true, human_action: '补充配置' },
     ] });
   assert.match(mergedInfo, /<details open>\n<summary><strong>待补充（1）<\/strong><\/summary>/);
   assert.ok(mergedInfo.includes('需要提供配置文件路径。') && mergedInfo.includes('同时请说明配置文件示例。'), 'merged finding details stay visible');
   assert.ok(!mergedInfo.includes('待补充（2）'), 'equivalent missing entries count once');
+  const sharedAction = summaryComment({ ...base, conclusion: 'needs_information', overview: '需要补充两项信息。', recommendation: '请分别补充。',
+    human: [{ text: '补充信息' }], humanDecision: { kind: 'missing_info', question: '请补充下列信息。', missing_items: ['窗口宽度', '浏览器版本'] },
+    pending: [
+      { id: 'f1', title: '窗口宽度', body: '请提供出现遮挡时的窗口宽度。', requires_human_decision: true, human_action: '补充信息' },
+      { id: 'f2', title: '浏览器版本', body: '请提供浏览器的完整版本号。', requires_human_decision: true, human_action: '补充信息' },
+    ] });
+  assert.match(sharedAction, /<details open>\n<summary><strong>待补充（2）<\/strong><\/summary>/);
+  assert.ok(sharedAction.includes('窗口宽度') && sharedAction.includes('浏览器版本'), 'distinct titles stay distinct despite shared human_action');
+  assert.ok(sharedAction.includes('请提供出现遮挡时的窗口宽度。') && sharedAction.includes('请提供浏览器的完整版本号。'), 'both finding bodies stay visible');
+  const actionFallback = summaryComment({ ...base, conclusion: 'needs_information', overview: '需要补充信息。', recommendation: '请补充。', human: [{ text: '补充信息' }],
+    humanDecision: { kind: 'missing_info', question: '请补充。' },
+    pending: [{ id: 'f1', body: '', requires_human_decision: true, human_action: '补充信息' }] });
+  assert.match(actionFallback, /<details open>\n<summary><strong>待补充（1）<\/strong><\/summary>[\s\S]*补充信息/);
   const decision = summaryComment({ ...base, language: 'en', conclusion: 'human_decision_required', overview: 'Two options affect existing callers.', recommendation: 'Pick option A or B.',
     human: [{ text: 'Decide whether to keep the old parser' }], humanDecision: { kind: 'decision', question: 'Should the old parser stay as a fallback?', context: 'Callers depend on it.',
       options: [{ id: 'A', title: 'Keep fallback', pros: 'Compatible', cons: 'Larger test matrix', recommended: true }] },

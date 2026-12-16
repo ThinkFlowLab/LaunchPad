@@ -255,7 +255,8 @@ export function summaryComment(o: {
       missingItems.push({ texts: [text], items: [], keys: new Set(keys) });
     };
     const pushMissingItem = (item: PendingItem) => {
-      const keys = contentKeys(item.human_action, item.title, item.body);
+      const ownKeys = contentKeys(item.title, item.body);
+      const keys = ownKeys.length ? ownKeys : contentKeys(item.human_action);
       const match = keys.length ? matchingMissing(keys) : undefined;
       if (match) { if (!match.items.includes(item)) match.items.push(item); addMissingKeys(match, keys); }
       else missingItems.push({ texts: [], items: [item], keys: new Set(keys) });
