@@ -103,7 +103,7 @@ test('compiled runtime modules for dispatch, team coordination, recovery, reques
     'roles/manager-recovery.js',
     'tasks/request.js',
     'management/agent-prompt.js',
-    'channels/service-session.js',
+    'channels/service-prompt.js',
   ]) {
     const content = readDist(rel);
     assertDecisionClause(content, `dist/${rel}`);

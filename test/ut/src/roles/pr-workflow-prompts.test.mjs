@@ -7,6 +7,9 @@ import { resolveRole } from '../../../../dist/roles/definition.js';
 import { actionsFailurePrompt } from '../../../../dist/actions/analysis.js';
 import { systemInstructions, rolePrompts, dispatchInstructions } from '../../../../dist/roles/pool.js';
 import { githubWriteTool, grantedGithubWriteTool, scopedGithubWriteTool, githubWriteInstructions } from '../../../../dist/github/write.js';
+import { groupSystemPrompt } from '../../../../dist/channels/service-prompt.js';
+import { callbackReplyTargetInstructions, replyTargetInstructions } from '../../../../dist/channels/reply-target.js';
+import { credentialSafetyInstructions, stageMessageInstructions } from '../../../../dist/service-roles/stage-messages.js';
 import { managementSystemPrompt } from '../../../../dist/management/agent-prompt.js';
 import { pushBotBranchTool } from '../../../../dist/github/git-push.js';
 import { nominationSchema } from '../../../../dist/roles/catalog.js';
@@ -21,7 +24,35 @@ const consoleTurn = {
   projectTools: false, skills: [], nativeServiceSkills: false, feedbackEnabled: false,
 };
 const managementPrompt = managementSystemPrompt(consoleTurn);
-const serviceSessionSrc = readFileSync(new URL('../../../../src/channels/service-session.ts', import.meta.url), 'utf8');
+const groupTurn = {
+  granted: { github_write: 'merge' }, mergeProjects: [], participation: 'mentions',
+  scheduled: false, taskResult: false, allowSilence: false, replyTarget: true, media: false,
+  nativeServiceSkills: false, skills: [], computerOffered: false, projectTools: false, sshTargets: [], feedbackEnabled: false,
+};
+const groupPrompt = groupSystemPrompt(groupTurn);
+
+test('group GitHub write instructions follow the grant even when the repository list is empty', () => {
+  const mergeProjects = [{ full_name: 'team/example', policy: 'disallow' }];
+  const scoped = groupSystemPrompt({ ...groupTurn, mergeProjects });
+  const readOnly = groupSystemPrompt({ ...groupTurn, mergeProjects, granted: { github_write: 'read' } });
+  assert.match(groupPrompt, /github_write writes directly/);
+  assert.match(scoped, /team\/example: disallow/);
+  assert.doesNotMatch(readOnly, /github_write writes directly|team\/example/);
+});
+
+test('group task callbacks and timers omit progress messages and differ on reply targeting', () => {
+  const callback = groupSystemPrompt({ ...groupTurn, taskResult: true });
+  const timer = groupSystemPrompt({ ...groupTurn, scheduled: true, replyTarget: false });
+  assert.ok(groupPrompt.includes(stageMessageInstructions));
+  assert.ok(groupPrompt.includes(replyTargetInstructions));
+  for (const prompt of [callback, timer]) {
+    assert.ok(prompt.includes(credentialSafetyInstructions));
+    assert.ok(!prompt.includes(stageMessageInstructions));
+    assert.ok(!prompt.includes(replyTargetInstructions));
+  }
+  assert.ok(callback.includes(callbackReplyTargetInstructions));
+  assert.ok(!timer.includes(callbackReplyTargetInstructions));
+});
 
 test('Feishu attachment access and GitHub media posting are independent in a private chat', () => {
   const privateChat = { ...consoleTurn, media: true, incoming: true, cardTurn: true, replyTarget: true };
@@ -60,7 +91,7 @@ test('universal bot-owned Issue/PR body maintenance rule is present across all a
     ['scopedGithubWriteTool', scopedGithubWriteTool.function.description],
     ['githubWriteInstructions', githubWriteInstructions('require_request')],
     ['managementSystemPrompt', managementPrompt],
-    ['src/channels/service-session.ts', serviceSessionSrc],
+    ['groupSystemPrompt', groupPrompt],
   ]) {
     const normalized = flat(content);
     assert.match(normalized, /latest complete state/i, `${label}: must require keeping bot-owned PR/Issue body updated to latest complete state`);
@@ -83,7 +114,7 @@ test('media hosting flexibility and unpushed local SHA rules are explicitly docu
   assert.match(flat(pushBotBranchTool.function.description), /unpushed local commit SHAs/i);
   assert.match(flat(pushBotBranchTool.function.description), /confirmed `remote_sha`/i);
   assert.match(flat(managementPrompt), /default to platform-hosted media/i);
-  assert.match(flat(serviceSessionSrc), /default, attach screenshots or recordings.*platform-hosted media/i);
+  assert.match(flat(groupPrompt), /default, attach screenshots or recordings.*platform-hosted media/i);
 });
 
 test('issue-development prompt respects onboarding size and content invariants', () => {
@@ -118,7 +149,7 @@ test('assignees follow a request or a rule from any instruction in every flow, a
   ]) assert.ok(manager.includes(phrase), phrase);
   assert.ok(!manager.includes('else the latest `assigned` event in `/issues/{n}/events`'));
   // Assistants follow the same rule.
-  for (const [label, src, who] of [['service-session', serviceSessionSrc.replaceAll("\\'", "'"), 'someone here'], ['management agent', managementPrompt, 'the user']])
+  for (const [label, src, who] of [['groupSystemPrompt', groupPrompt, 'someone here'], ['management agent', managementPrompt, 'the user']])
     assert.ok(flat(src).includes(`Set or change assignees when ${who} asks for it, when the Issue or PR author or a maintainer asks for it in its body or comments, or when an instruction you follow (your role prompt, the project's instructions, a platform or repository skill, repository docs) gives a rule that determines the assignee; cite that request or rule.`), label);
   // Reviews set assignees on the author's or a maintainer's request in the body or a comment, or on a rule, instead of
   // leaving them to a person, and read who made each assignment from their claim facts.
