@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { useSetupSession } from '../helpers/setup-session.mjs';
 import { nextFrames } from '../helpers/settle.mjs';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
@@ -49,18 +50,17 @@ test('角色按能力选择 Agent 后端，展示外部后端的就绪状态与�
   const h = await harness(undefined, undefined, store => ({ engine: new TaskEngine(store, { call: async () => null }), maxBodyBytes: 1024 * 1024 })), errors = [];
   page.on('pageerror', error => errors.push(error.message));
   try {
-    const { admin, password } = await setup(h), a = await account(admin);
+    const { admin } = await setup(h), a = await account(admin);
     await repository(admin, a.id, '101');
     const port = upstream.address().port;
     const model = await admin('/api/models', 'POST', { repository_id: '101', model_name: 'Fixture', api_url: `http://127.0.0.1:${port}/v1`, api_key: testPassword() });
     const responsesModel = await admin('/api/models', 'POST', { repository_id: '101', provider_name: 'Responses', model_name: 'Fixture-Responses', api_url: `http://127.0.0.1:${port}/v1/responses`, api_key: testPassword() });
     const anthropicModel = await admin('/api/models', 'POST', { repository_id: '101', provider_name: 'Anthropic', model_name: 'Fixture-Claude', api_url: `http://127.0.0.1:${port}/v1/messages`, api_key: testPassword() });
     await admin('/api/repositories/101/policy', 'PATCH', { model_id: model.value.model.id });
+    await useSetupSession(page, admin);
     await page.goto(h.admin + '/#/projects/101/roles');
-    await page.getByLabel('用户名', { exact: true }).fill('administrator');
-    await page.getByLabel('密码', { exact: true }).fill(password);
-    await page.getByRole('button', { name: '登录', exact: true }).click();
-    const roles = ['manager', 'dev', 'test', 'reviewer', 'ux', 'qa'];
+    // Leave the developer form open for the WorkSwarm checks below.
+    const roles = ['manager', 'test', 'reviewer', 'ux', 'qa', 'dev'];
     await openRoleAdvanced(page);
     await expect(page.getByTestId('backend-availability-card')).toBeVisible();
     await expect(page.getByTestId('backend-availability-card')).toContainText('Claude Code');
@@ -76,12 +76,10 @@ test('角色按能力选择 Agent 后端，展示外部后端的就绪状态与�
       }
       await expect(fixedPi()).toHaveCount(0);
       await expect(picker).toHaveValue('pi');
-      const optionValues = await picker.locator('option').evaluateAll(els => els.map(el => el.value));
-      expect(optionValues).toEqual(['pi', 'claude_code', 'codex', 'icode', 'workswarm']);
-      const optionDisabled = (value) => picker.locator(`option[value="${value}"]`).evaluate(el => el.disabled);
-      for (const backend of ['pi', 'claude_code', 'codex']) expect(await optionDisabled(backend)).toBe(false);
+      const options = await picker.locator('option').evaluateAll(items => items.map(o => ({ value: o.value, disabled: o.disabled })));
+      expect(options.map(o => o.value)).toEqual(['pi', 'claude_code', 'codex', 'icode', 'workswarm']);
+      for (const backend of ['pi', 'claude_code', 'codex']) expect(options.find(o => o.value === backend).disabled).toBe(false);
     }
-    await goRolePage(page, { role: 'dev' });
     const acpPicker = page.getByLabel('dev Agent 后端', { exact: true });
     await acpPicker.selectOption('workswarm');
     const swarmStatus = page.getByTestId('backend-runtime-status');
@@ -241,7 +239,7 @@ test('角色按能力选择 Agent 后端，展示外部后端的就绪状态与�
     const dev = old.roles.find(r => r.role_id === 'dev');
     delete dev.entry_harness_source; dev.harness_ref = { id: 'codex', version: '1' };
     await seedRoleHead(h.store, '101', old);
-    await page.reload();
+    // Opening the developer form from the clean overview fetches the new role head directly.
     await goRolePage(page, { role: 'dev' });
     const warning = page.getByText('检视与 Actions 的开发执行器仍为 Pi，直到该角色的后端选择发生变更', { exact: true });
     await expect(warning).toBeVisible();
