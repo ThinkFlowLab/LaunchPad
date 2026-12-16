@@ -100,7 +100,11 @@ async function loadCosts(version) {
   costController = controller;
   const { signal } = controller;
   // Bound the entire read, even if a pending response body doesn't settle on abort.
-  const cancelled = new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+  const cancelled = new Promise((_, reject) => {
+    signal.addEventListener('abort', () => {
+      reject(signal.reason ?? Object.assign(new Error('Request aborted'), { name: 'AbortError' }));
+    }, { once: true });
+  });
   const timer = setTimeout(() => controller.abort(), COST_TIMEOUT_MS);
   let data;
   try {

@@ -258,6 +258,7 @@ test('all-project cost rows link to the project address and keep its query scope
   const f = await managementFixture(), { h } = f;
   try {
     await seedUsage(h);
+    // Unlike setFixedTime, install lets fastForward trigger the 30-second request timeout.
     await page.clock.install({ time: new Date('2026-11-11T02:00:00Z') });
     await page.goto(h.admin + '/#/costs');
     await page.getByLabel('用户名', { exact: true }).fill('administrator');
