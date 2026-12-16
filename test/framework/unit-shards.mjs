@@ -145,12 +145,15 @@ export function readReports(directory) {
   });
 }
 
+// The gate gets its expected coverage from the trigger, never from the reports that arrived.
+export function unitGatePlan(sets, event) {
+  return planShards(sets, event === 'pull_request' || event === 'merge_group' ? 4 : 2);
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const [command, ...paths] = process.argv.slice(2);
   if (command === 'merge' && paths.length === 1) {
-    // Never infer the required coverage from the artifacts that happened to arrive.
-    const interactive = ['pull_request', 'merge_group'].includes(process.env.GITHUB_EVENT_NAME);
-    const plan = planShards(discoverSets(), interactive ? 4 : 2);
+    const plan = unitGatePlan(discoverSets(), process.env.GITHUB_EVENT_NAME);
     const result = writeResults(plan, readReports(paths[0]), { revision: process.env.GITHUB_SHA, runId: process.env.GITHUB_RUN_ID,
       attempt: process.env.GITHUB_RUN_ATTEMPT ? Number(process.env.GITHUB_RUN_ATTEMPT) : Infinity });
     const text = ['| Shard | Sets | Tests | Pool seconds | Estimated work | CPU |', '|---|---:|---:|---:|---:|---|',

@@ -106,8 +106,8 @@ jobs:
           path: .tmp/go-relay-build
           key: ${{ steps.relay-cache.outputs.cache-primary-key }}
 
-  # Keep the required check named unit. Success requires all shards and a disjoint,
-  # complete report for the current source/weight plan, including on merge_group.
+  # Keep the required check named unit. Success requires both jobs and a disjoint,
+  # complete report for the current source/weight plan. Every matrix entry must succeed.
   unit:
     name: unit
     needs: unit-shards

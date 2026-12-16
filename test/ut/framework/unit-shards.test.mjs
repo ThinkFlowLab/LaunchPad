@@ -1,12 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
-import { basename, resolve, join } from 'node:path';
+import { resolve, join } from 'node:path';
 import { parse } from 'yaml';
 import { defaultTestFiles, discoverSets, planShards, loadWeights } from '../../framework/test-plan.mjs';
-import { mergeReports, candidateWeights, summarizeReports, writeResults, readReports } from '../../framework/unit-shards.mjs';
+import { unitGatePlan, mergeReports, candidateWeights, summarizeReports, writeResults, readReports } from '../../framework/unit-shards.mjs';
 
 function fixture(t) {
   mkdirSync('.tmp', { recursive: true });
@@ -198,45 +198,25 @@ test('the real runner executes both shards, reports exact coverage and rejects m
   assert.equal(summary.metrics.find(metric => metric.name === 'pass').value, 4);
 });
 
-test('PR and queue require four shards even when only two reports arrive, while Nightly requires two', t => {
-  const { dir, files } = fixture(t);
-  mkdirSync(join(dir, 'test/ut'), { recursive: true });
-  for (const file of files) copyFileSync(file, join(dir, 'test/ut', basename(file)));
-  const env = { ...process.env, BOT_TEST_JOBS: '4', GITHUB_SHA: 'source', GITHUB_RUN_ID: 'run', GITHUB_RUN_ATTEMPT: '1' };
-  for (const key of ['NODE_TEST_CONTEXT', 'GITHUB_STEP_SUMMARY', 'BOT_TEST_SHARD', 'BOT_TEST_REPORT', 'BOT_TEST_SUMMARY']) delete env[key];
-  const script = resolve('test/framework/unit-shards.mjs');
-  const merge = (event, directory) => execFileSync(process.execPath, [script, 'merge', directory],
-    { cwd: dir, env: { ...env, GITHUB_EVENT_NAME: event }, stdio: 'pipe' });
-
-  for (const total of [2, 4]) {
-    const directory = join(dir, 'artifacts-' + total);
-    mkdirSync(directory);
-    for (let index = 1; index <= total; index++) {
-      execFileSync(process.execPath, [resolve('test/framework/test-sets.mjs')], {
-        cwd: dir, env: { ...env, BOT_TEST_SHARD: `${index}/${total}`, BOT_TEST_REPORT: join(directory, `unit-shard-${index}.json`) },
-      });
-      if (total === 4 && index === 2) assert.throws(() => merge('pull_request', directory), /missing shard reports/);
-    }
-    if (total === 2) {
-      assert.throws(() => merge('merge_group', directory), /different corpus or weights/);
-      merge('schedule', directory);
-    } else {
-      assert.throws(() => merge('workflow_dispatch', directory), /different corpus or weights/);
-      merge('pull_request', directory);
-      merge('merge_group', directory);
-    }
-    const balance = JSON.parse(readFileSync(join(dir, '.tmp/unit-balance.json'), 'utf8'));
-    assert.equal(balance.shards.length, total);
-    assert.equal(balance.counts.pass, files.length);
-    const samples = [1, 2, 3].map(id => {
-      const path = join(dir, `balance-${id}.json`);
-      for (const report of balance.reports) report.runId = String(id);
-      writeFileSync(path, JSON.stringify({ ...balance, runId: String(id) }));
-      return path;
-    });
-    const weights = execFileSync(process.execPath, [script, 'weights', ...samples], { cwd: dir, env });
-    assert.deepEqual(Object.keys(JSON.parse(weights)), ['c', 'd', 'e', 'shared']);
+test('PR and queue require four complete reports even if the two Nightly reports cover all files', t => {
+  const { sets, files } = fixture(t);
+  const nightly = unitGatePlan(sets, 'schedule'), pr = unitGatePlan(sets, 'pull_request');
+  assert.equal(nightly.shards.length, 2);
+  assert.equal(pr.shards.length, 4);
+  assert.deepEqual(unitGatePlan(sets, 'workflow_dispatch'), nightly);
+  assert.deepEqual(unitGatePlan(sets, 'merge_group'), pr);
+  const full = reports(pr);
+  assert.equal(mergeReports(pr, full).counts.pass, files.length);
+  assert.equal(mergeReports(nightly, reports(nightly)).counts.pass, files.length);
+  assert.throws(() => mergeReports(pr, reports(nightly)), /different corpus or weights/);
+  assert.throws(() => mergeReports(nightly, full), /different corpus or weights/);
+  for (const missing of full) {
+    const partial = full.filter(row => row !== missing);
+    assert.throws(() => mergeReports(pr, partial), /missing shard reports/);
+    assert.equal(summarizeReports(pr, partial).complete, false);
   }
+  const replacement = reports(pr, 2)[3];
+  assert.deepEqual(mergeReports(pr, [...full, replacement]).shards.map(shard => shard.attempt), [1, 1, 1, 2]);
 });
 
 test('the workflow keeps the unit gate dependent on all four-worker shards and preserves failure evidence', () => {
