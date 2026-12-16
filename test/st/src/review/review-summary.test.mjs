@@ -419,10 +419,23 @@ test('Issue summary replies show conclusion, brief, auto-development and human g
   assert.match(missing, /<details open>\n<summary><strong>待补充（2）<\/strong><\/summary>[\s\S]*窗口宽度[\s\S]*补充复现输入/);
   assert.match(missing, /<details>\n<summary><strong>已确认依据（1）<\/strong><\/summary>[\s\S]*两列内容相互挤压/);
   const deduped = summaryComment({ ...base, conclusion: 'needs_information', overview: '需要补充窗口宽度。', recommendation: '请补充窗口宽度。',
-    human: [{ text: '补充窗口宽度' }], humanDecision: { kind: 'missing_info', question: '窗口宽度是多少？', missing_items: ['浏览器窗口宽度'] },
+    human: [{ text: '补充窗口宽度' }], humanDecision: { kind: 'missing_info', question: '窗口宽度是多少？', missing_items: ['窗口宽度？'] },
     pending: [{ id: 'f1', title: '窗口宽度', body: '请补充出现遮挡时的窗口宽度。', requires_human_decision: true, human_action: '补充窗口宽度' }] });
   assert.match(deduped, /<details open>\n<summary><strong>待补充（1）<\/strong><\/summary>[\s\S]*窗口宽度[\s\S]*请补充出现遮挡时的窗口宽度/);
   assert.ok(!deduped.includes('待补充（2）'), 'missing_items and a finding describing the same item count once');
+  const shortWords = summaryComment({ ...base, conclusion: 'needs_information', overview: '需要补充多项信息。', recommendation: '请逐项补充。', human: [],
+    humanDecision: { kind: 'missing_info', question: '请补充下列信息。', missing_items: ['配置', '配置文件示例', '截图', 'URL', 'URL 有效期', 'id', 'width', 'X'] } });
+  assert.match(shortWords, /<details open>\n<summary><strong>待补充（8）<\/strong><\/summary>/);
+  for (const item of ['配置', '配置文件示例', '截图', 'URL', 'URL 有效期', 'id', 'width', 'X']) assert.ok(shortWords.includes(`- ${item}`), item);
+  const mergedInfo = summaryComment({ ...base, conclusion: 'needs_information', overview: '需要补充配置信息。', recommendation: '请补充配置。',
+    human: [{ text: '补充配置' }], humanDecision: { kind: 'missing_info', question: '配置在哪里？', missing_items: ['配置'] },
+    pending: [
+      { id: 'f1', title: '配置', body: '需要提供配置文件路径。', requires_human_decision: true, human_action: '补充配置' },
+      { id: 'f2', title: '配置路径', body: '同时请说明配置文件示例。', requires_human_decision: true, human_action: '补充配置' },
+    ] });
+  assert.match(mergedInfo, /<details open>\n<summary><strong>待补充（1）<\/strong><\/summary>/);
+  assert.ok(mergedInfo.includes('需要提供配置文件路径。') && mergedInfo.includes('同时请说明配置文件示例。'), 'merged finding details stay visible');
+  assert.ok(!mergedInfo.includes('待补充（2）'), 'equivalent missing entries count once');
   const decision = summaryComment({ ...base, language: 'en', conclusion: 'human_decision_required', overview: 'Two options affect existing callers.', recommendation: 'Pick option A or B.',
     human: [{ text: 'Decide whether to keep the old parser' }], humanDecision: { kind: 'decision', question: 'Should the old parser stay as a fallback?', context: 'Callers depend on it.',
       options: [{ id: 'A', title: 'Keep fallback', pros: 'Compatible', cons: 'Larger test matrix', recommended: true }] },
