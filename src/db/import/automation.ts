@@ -42,10 +42,10 @@ export const automationImport: ImportStep = {
       return undefined;
     };
     const inRepository = repository('repository_id'), inProject = repository('project_id');
-    // A file from before event-branch detection lacks the column: its projects scan again at once, as the SQLite upgrade
-    // forced, so the next scan fills it in before a workflow on a mismatching branch is dispatched.
-    const rescan = hasSourceTable(source, 'actions_schedule_guard_workflows')
-      && !source.prepare("SELECT 1 FROM pragma_table_info('actions_schedule_guard_workflows') WHERE name='event_branch_mismatch_jobs_json'").get();
+    // A file lacks what scans learned on PostgreSQL since (concurrency_queue), and one from before event-branch detection
+    // also lacks event_branch_mismatch_jobs_json: its projects scan again at once, so the next scan fills them in before a
+    // workflow on a mismatching branch is dispatched.
+    const rescan = hasSourceTable(source, 'actions_schedule_guard_workflows');
 
     // [table, key, columns as 0033 names them, conversion, values of columns an older file lacks]; parents before children.
     const tables: [table: string, key: string[], columns: string, convert: Convert, defaults?: SourceRow][] = [

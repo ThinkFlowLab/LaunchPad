@@ -36,10 +36,10 @@ an hour late.
      not gate the scheduled job solely on `github.event_name == 'schedule'` or `github.event.schedule`, and do not let
      default `workflow_dispatch.inputs` route to a different manual job—if a multi-purpose workflow serves different
      jobs on manual dispatch vs schedule, align the empty-input defaults/conditions or split a dedicated parameterless
-     scheduled workflow), set top-level `concurrency` with `cancel-in-progress: false` so a late scheduled run
-     waits instead of preempting a running `workflow_dispatch` run, and optionally add a lightweight `guard` job that
-     skips all other jobs when the run was started by `schedule` and a `workflow_dispatch` run already succeeded in the
-     current cycle. For example, adapting the cron, the file name and the time window:
+     scheduled workflow), set the latest-only top-level `concurrency` described below, and optionally add a
+     lightweight `guard` job that skips all other jobs when the run was started by `schedule` and a
+     `workflow_dispatch` run already succeeded in the current cycle. For example, adapting the cron, the file name and
+     the time window:
 
 ```yaml
 on:
@@ -48,8 +48,9 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: nightly
-  cancel-in-progress: false
+  group: nightly-${{ github.ref_name }}  # one group per branch
+  cancel-in-progress: false              # a late schedule run waits instead of cancelling the running fallback run
+  # no queue: max, so a newer pending run replaces an older one and runs never pile up
 
 jobs:
   guard:
@@ -78,5 +79,14 @@ jobs:
       - uses: actions/checkout@v4
       # the existing steps
 ```
+
+**Concurrency for periodic workflows.** Give this advice whenever you write, review or comment on a scheduled
+workflow, late or not. A periodic workflow that only needs its latest run (nightly, daily checks, reports) uses the
+block above: a group per branch, `cancel-in-progress: false`, and no `queue`. GitHub's default then keeps at most one
+run waiting per group, and a newer one replaces it. `queue: max` keeps up to 100 waiting runs instead of replacing them, so when a
+run can take longer than the schedule period, runs pile up and the oldest tests code from days ago; it belongs only on
+workflows where every run must execute (deploy, release, jobs that change state). When a periodic test or report
+workflow has `queue: max`, recommend removing it and say why. `cancel-in-progress: true` is unsafe for it too: the late
+scheduled run would cancel the fallback run (and GitHub rejects it together with `queue: max`).
 
 The workflow change is the repository's own decision: recommend it, never push it.

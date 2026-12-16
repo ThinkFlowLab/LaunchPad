@@ -87,14 +87,23 @@ function asgFormatWebhook(ok) {
 }
 
 function asgFormatConcurrency(wf) {
+  const group = wf.concurrency_group ? `（group: ${wf.concurrency_group}）` : '';
+  const queue = { max: 'queue: max', expression: 'queue 使用表达式' }[wf.concurrency_queue] || '';
   if (wf.cancel_in_progress === 'true') {
-    return `风险：已设为 cancel-in-progress: true${wf.concurrency_group ? `（group: ${wf.concurrency_group}）` : ''}`;
+    return `风险：已设为 cancel-in-progress: true${queue ? ` 和 ${queue}` : ''}${group}`;
   }
   if (wf.cancel_in_progress === 'expression') {
-    return `注意：cancel-in-progress 使用表达式${wf.concurrency_group ? `（group: ${wf.concurrency_group}）` : ''}`;
+    return `注意：cancel-in-progress 使用表达式${queue ? `，${queue}` : ''}${group}`;
+  }
+  // queue: max keeps every pending run instead of letting the newest replace the one waiting, so runs pile up.
+  if (wf.concurrency_queue === 'max') {
+    return `风险：queue: max，等待中的运行不会被新的顶掉，可能堆积${group}`;
+  }
+  if (wf.concurrency_queue === 'expression') {
+    return `注意：queue 使用表达式，可能为 max${group}`;
   }
   if (wf.has_concurrency) {
-    return `安全：cancel-in-progress: false${wf.concurrency_group ? `（group: ${wf.concurrency_group}）` : ''}`;
+    return `安全：cancel-in-progress: false${group}`;
   }
   return '未配置（建议补充 cancel-in-progress: false）';
 }
@@ -110,8 +119,9 @@ function asgRecommendedSnippet(wf) {
     '  workflow_dispatch:',
     '',
     'concurrency:',
-    `  group: ${slug}-\${{ github.ref }}`,
-    '  cancel-in-progress: false',
+    `  group: ${slug}-\${{ github.ref_name }}  # 按分支分组`,
+    '  cancel-in-progress: false  # 迟到的 schedule 运行排队等待，不取消正在跑的补触发运行',
+    '  # 不加 queue: max：默认每组最多一个在等，新的顶掉旧的，定时运行不会堆积',
     '',
     '# 可选：仓库侧 guard job（与控制面安全取消形成双层防重）',
     'jobs:',
@@ -379,6 +389,7 @@ function renderActionsScheduleGuard(panel, ctx) {
           const needsYamlHint = !mismatchJobs.length && recs.some(r => [
             'missing_workflow_dispatch',
             'concurrency_cancel_in_progress_true',
+            'concurrency_queue_max',
             'concurrency_missing',
             'schedule_guard_recommended',
           ].includes(r.code));

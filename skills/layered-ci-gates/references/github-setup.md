@@ -18,7 +18,16 @@ The workflow has three parts:
 2. **layer jobs**, each with `needs: policy` and an `if:` on the profile outputs, a `timeout-minutes`, and the per-layer command from the catalog (no inline case lists).
 3. **gate** job: `needs:` every layer job, `if: always()`, and a short script that reads `toJSON(needs)` and fails unless every job the profile requires succeeded and every job it does not require was skipped. A cancelled, failed or unexpectedly skipped job fails the gate; so does a job that ran outside its profile.
 
-Daily and release workflows call the same workflow with `workflow_call` and a fixed profile, so there is one definition of what each layer runs. A called workflow sees the caller's `github.event_name`; pass the profile explicitly. Use `concurrency` keyed on workflow and ref with `cancel-in-progress: true` for PRs, never for release.
+Daily and release workflows call the same workflow with `workflow_call` and a fixed profile, so there is one definition of what each layer runs. A called workflow sees the caller's `github.event_name`; pass the profile explicitly. Use `concurrency` keyed on workflow and ref with `cancel-in-progress: true` for PRs, never for release. A scheduled workflow that only needs its latest run (daily) keys it on workflow and branch with `cancel-in-progress: false` and no `queue: max`, so a late or extra run waits and a newer waiting run replaces an older one:
+
+```yaml
+concurrency:
+  group: daily-${{ github.ref_name }}
+  cancel-in-progress: false   # a late schedule run waits instead of cancelling the running one
+  # no queue: max: one run waits per branch and the newest replaces it, so runs never pile up
+```
+
+`queue: max` keeps up to 100 waiting runs and is only for runs that must all execute (deploy, release, state changes); GitHub rejects it together with `cancel-in-progress: true`.
 
 When several workflows already exist (for example images, CodeQL), either fold their jobs under the gate or keep them as separate required checks; both work, but each required check must run on `pull_request` and `merge_group` alike.
 
