@@ -10,7 +10,7 @@ import { harness, setup, account, repository, testPassword } from '../../fixture
 import { openRoleAdvanced, goRolePage, openRoleFormAdvanced } from '../helpers/open-role-advanced.mjs';
 import { TaskEngine } from '../../../dist/agent/engine.js';
 import { workswarmLaunch, workswarmRelease } from '../../../runner/acp-products.mjs';
-import { consoleSave, compareWithServer, confirmDiscard } from '../helpers/console-save.mjs';
+import { consoleSave, confirmDiscard } from '../helpers/console-save.mjs';
 import { registerRoleHarness, harnesses } from '../../../dist/roles/harness.js';
 
 import { seed, seedRoleHead } from '../../fixtures/store.mjs';
@@ -102,9 +102,10 @@ test('角色按能力选择 Agent 后端，展示外部后端的就绪状态与�
       lockSha256: workswarmRelease.lockSha256, launch: workswarmLaunch,
     }));
     writeFileSync(join(swarmRoot, 'selected'), workswarmRelease.version + '\n');
-    await page.reload();
-    await goRolePage(page, { role: 'dev' });
-    await page.getByLabel('dev Agent 后端', { exact: true }).selectOption('workswarm');
+    // Discarding the unsaved choice fetches the current tool status and resets the developer form.
+    await confirmDiscard(page);
+    await expect(acpPicker).toHaveValue('pi');
+    await acpPicker.selectOption('workswarm');
     await expect(swarmStatus).toContainText('WorkSwarm 容器运行配置已就绪');
     await expect(swarmStatus).toContainText('0.2.9');
     for (const width of [1440, 390]) {
@@ -113,7 +114,7 @@ test('角色按能力选择 Agent 后端，展示外部后端的就绪状态与�
       await swarmStatus.scrollIntoViewIfNeeded();
     }
     await page.setViewportSize({ width: 1440, height: 900 });
-    // Save both edits from the reviewer page so each reload goes straight to the model source.
+    // Save both edits from the reviewer page so the refreshed form shows the model source.
     await page.getByRole('combobox', { name: 'dev Agent 后端', exact: true }).selectOption('claude_code');
     await page.getByRole('combobox', { name: 'dev 模型', exact: true }).selectOption(anthropicModel.value.model.id);
     await expect(page.getByTestId('backend-runtime-status')).toBeVisible();
@@ -138,28 +139,38 @@ test('角色按能力选择 Agent 后端，展示外部后端的就绪状态与�
       await expect(page.getByTestId('local-config-notice')).toBeVisible();
     }
     await page.setViewportSize({ width: 1440, height: 900 });
-    await consoleSave(page).click();
-    await expect(page.locator('#project-page .flash')).toContainText('角色配置已保存');
-    const savedSub = (await admin('/api/repositories/101/roles')).value;
+    // Saving already reloads the project. Verify the fresh roles response against a separate
+    // server read and wait for a clean form, so the unsaved selection cannot satisfy the checks.
+    const saveReviewer = async () => {
+      const path = '/api/repositories/101/roles';
+      const [refresh] = await Promise.all([
+        page.waitForResponse(r => r.url() === h.admin + path && r.request().method() === 'GET'),
+        consoleSave(page).click(),
+      ]);
+      expect(refresh.status()).toBe(200);
+      await expect(page.locator('#project-page .flash')).toContainText('角色配置已保存');
+      const saved = (await admin(path)).value;
+      expect((await refresh.json()).configuration).toEqual(saved.configuration);
+      await expect(reviewerModelSource).toBeVisible();
+      await expect(consoleSave(page)).toBeHidden();
+      return saved;
+    };
+    const savedSub = await saveReviewer();
     expect(savedSub.configuration.roles.find(r => r.role_id === 'reviewer').harness_ref).toMatchObject({ id: 'codex', model_source: 'local_config' });
-    await page.reload();
-    await expect(page.getByRole('combobox', { name: 'reviewer 模型来源', exact: true })).toHaveValue('local_config');
+    await expect(reviewerModelSource).toHaveValue('local_config');
     await expect(page.getByTestId('local-config-notice')).toBeVisible();
     // Switch model_source from local_config back to gateway and verify explicit persistence (#705 M6 / #1260).
     await page.getByRole('combobox', { name: 'reviewer 模型来源', exact: true }).selectOption('gateway');
     await expect(page.getByTestId('local-config-notice')).toHaveCount(0);
     await page.getByRole('combobox', { name: 'reviewer 模型', exact: true }).selectOption(responsesModel.value.model.id);
-    await consoleSave(page).click();
-    await expect(page.locator('#project-page .flash')).toContainText('角色配置已保存');
-    const saved = (await admin('/api/repositories/101/roles')).value;
+    const saved = await saveReviewer();
     expect(saved.configuration.roles.find(r => r.role_id === 'manager').harness_ref.id).toBe('pi');
     expect(saved.configuration.roles.find(r => r.role_id === 'reviewer').harness_ref.id).toBe('codex');
     expect(saved.configuration.roles.find(r => r.role_id === 'reviewer').harness_ref.model_source).toBeUndefined();
     expect(saved.configuration.roles.find(r => r.role_id === 'dev').harness_ref.id).toBe('claude_code');
     expect(saved.configuration.roles.find(r => r.role_id === 'qa').harness_ref.id).toBe('pi');
-    await page.reload();
     await expect(page.getByRole('combobox', { name: 'reviewer Agent 后端', exact: true })).toHaveValue('codex');
-    await expect(page.getByRole('combobox', { name: 'reviewer 模型来源', exact: true })).toHaveValue('gateway');
+    await expect(reviewerModelSource).toHaveValue('gateway');
     await expect(page.getByTestId('local-config-notice')).toHaveCount(0);
     await expect(page.getByTestId('backend-runtime-status')).toContainText('连通性未探测');
     await expect(page.getByTestId('probe-role-model')).toBeVisible();
