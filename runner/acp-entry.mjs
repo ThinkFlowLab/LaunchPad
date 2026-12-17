@@ -1,7 +1,5 @@
 import { spawn } from 'node:child_process';
-import { once } from 'node:events';
 import { readFile, mkdir } from 'node:fs/promises';
-import { createServer } from 'node:net';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -9,7 +7,7 @@ import { startMcpHttp } from './mcp-bridge.mjs';
 import { icodeProductId, validateAcpLaunch, workswarmProductId } from './acp-products.mjs';
 
 import { configureICode, icodeAnswer } from './icode.mjs';
-import { configureWorkSwarm, releaseWorkSwarmPorts, reserveWorkSwarmPorts } from './workswarm.mjs';
+import { configureWorkSwarm, releaseAcpPorts, reserveAcpPorts, reserveWorkSwarmPorts } from './workswarm.mjs';
 
 const MAX_FRAME_BYTES = 4 * 1024 * 1024;
 const STARTUP_MS = 15_000;
@@ -20,7 +18,7 @@ const abort = new AbortController();
 const children = [];
 let agent, sessionId, mcp, prompting = false, closing = false, cancelled = false;
 let sequence = 0;
-let icode = false, supportsClose = false, retiring, workSwarmInstance;
+let icode = false, supportsClose = false, retiring, acpInstance;
 const pending = new Map();
 const write = frame => process.stdout.write(JSON.stringify(frame) + '\n');
 const event = body => write({ type: 'event', event: body });
@@ -172,15 +170,6 @@ function consumeProtocol(stream, onFrame) {
   });
 }
 
-async function loopbackPort() {
-  const server = createServer();
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  const port = server.address().port;
-  await new Promise(resolve => server.close(resolve));
-  return port;
-}
-
 function websocketReady(url, signal) {
   return new Promise(resolve => {
     const socket = new WebSocket(url);
@@ -225,6 +214,7 @@ process.on('SIGTERM', cancel);
 
 try {
   const config = JSON.parse(await readFile(join(agentDir, 'harness.json'), 'utf8'));
+  acpInstance = config.instance_id;
   const launch = validateAcpLaunch(config.acp_product.launch);
   icode = config.acp_product.id === icodeProductId;
   const workswarm = config.acp_product.id === workswarmProductId;
@@ -237,17 +227,10 @@ try {
     model: config.model, relay: process.env.BOT_ACP_RELAY_URL + '/v1', token,
     workspace: root, access: JSON.stringify(config.execution_access ?? {}),
   };
-  // Close provisional listeners before starting the sidecars; each process binds its own per-run loopback port.
-  const allocated = new Set();
-  const allocate = async () => {
-    let port;
-    do { port = await loopbackPort(); } while (allocated.has(port));
-    allocated.add(port);
-    return port;
-  };
-  workSwarmInstance = workswarm ? config.instance_id : undefined;
-  const ports = workswarm ? await reserveWorkSwarmPorts(workSwarmInstance) : null;
-  for (const sidecar of launch.sidecars) variables[`port:${sidecar.name}`] = String(ports?.[sidecar.name] ?? await allocate());
+  // Reserve each sidecar's per-run loopback port until it is bound and healthy.
+  const ports = workswarm ? await reserveWorkSwarmPorts(acpInstance)
+    : await reserveAcpPorts(acpInstance, launch.sidecars.map(sidecar => sidecar.name));
+  for (const sidecar of launch.sidecars) variables[`port:${sidecar.name}`] = String(ports[sidecar.name]);
   const expand = (template, values = variables) => template.replace(/\{(product|state|run|model|relay|token|workspace|access|port:[\w-]+)\}/g, (_, key) => {
     if (!Object.hasOwn(values, key)) throw new AcpError('acp_invalid_launch_variable', key);
     return values[key];
@@ -281,7 +264,7 @@ try {
     const scheme = sidecar.healthTransport === 'websocket' ? 'ws' : 'http';
     return waitHealthy(`${scheme}://127.0.0.1:${variables[`port:${sidecar.name}`]}${sidecar.healthPath}`, sidecar.healthTransport);
   }));
-  if (workswarm) await releaseWorkSwarmPorts(workSwarmInstance);
+  await releaseAcpPorts(acpInstance);
   if (closing) throw new AcpError('acp_connection_closed');
   const env = { ...environment(), ...swarm?.env };
   const icodeConfigured = icode ? await configureICode(config, env) : null;
@@ -346,6 +329,6 @@ try {
     }
   });
 } catch (error) {
-  await releaseWorkSwarmPorts(workSwarmInstance);
+  await releaseAcpPorts(acpInstance);
   close(error);
 }
