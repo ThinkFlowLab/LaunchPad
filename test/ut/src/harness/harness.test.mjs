@@ -26,7 +26,22 @@ test('Codex contract uses real protocol and stdio MCP, persists role binding acr
 test('Codex role contexts stay separate; QA cannot run on Codex',async t=>{const f=await fixture(t);await runRole(f.spec,'dev',undefined,'codex');await runRole(f.spec,'reviewer',undefined,'codex');await assert.rejects(runRole(f.spec,'qa',undefined,'codex'),{code:'harness_role_unsupported'});const sessions=copyAll(f.s, 'SELECT role,harness_state FROM role_instances ORDER BY role');assert.deepEqual(sessions.map(r=>r.role),['dev','reviewer']);assert.equal(new Set(sessions.map(r=>JSON.parse(r.harness_state).sessionId)).size,2);});
 test('Codex missing thread rebuilds explicitly rather than claiming original session',async t=>{const f=await fixture(t);await runRole(f.spec,'dev',undefined,'codex');rmSync(join(f.codexHome,'threads'),{recursive:true,force:true});await runRole(f.spec,'dev');const state=JSON.parse(copyGet(f.s, 'SELECT harness_state FROM role_instances').harness_state);assert.equal(state.recoveryMode,'rebuilt_from_task_records');assert.notEqual(state.sessionId,state.previousSessionId);});
 test('Codex process exit and missing role submission cannot complete the task',async t=>{for(const env of [{FIXTURE_EXIT:'true'},{FIXTURE_NO_SUBMIT:'true'}])await t.test(JSON.stringify(env),async t=>{const f=await fixture(t,env);await assert.rejects(runRole(f.spec,'dev',undefined,'codex'));assert.equal(copyGet(f.s, "SELECT status FROM task_runs ORDER BY rowid DESC LIMIT 1").status,'fault');assert.equal(copyGet(f.s, "SELECT status FROM tasks WHERE id='t'").status,'running');assert.equal(copyGet(f.s, "SELECT count(*) n FROM task_history WHERE type='role_result'").n,0);});});
-test('Codex cancellation observes task guard while waiting for an agent turn',async t=>{const f=await fixture(t,{FIXTURE_WAIT:'true'});let cancel=false;const execution=runRole({...f.spec,guard:async()=>{if(cancel)throw new TaskError('task_cancelled','cancelled');}},'dev',undefined,'codex');setTimeout(()=>{cancel=true;},400);await assert.rejects(execution,{code:'task_cancelled'});assert.equal(copyGet(f.s, "SELECT status FROM task_runs ORDER BY rowid DESC LIMIT 1").status,'fault');});
+test('Codex cancellation observes task guard while waiting for an agent turn', async t => {
+  const f = await fixture(t, { FIXTURE_WAIT: 'true' });
+  let cancelledRun;
+  // The guard also runs before a run exists. Cancel only once the waiting turn has actually started.
+  const guard = async () => {
+    const [started] = await f.s.pg.sql`SELECT run_id FROM task_history WHERE task_id=${f.spec.task.id}
+      AND type='harness_event' AND task_history_field(data,'type')='turn' AND task_history_field(data,'phase')='started' LIMIT 1`;
+    if (started) {
+      cancelledRun = started.run_id;
+      throw new TaskError('task_cancelled', 'cancelled');
+    }
+  };
+  await assert.rejects(runRole({ ...f.spec, guard }, 'dev', undefined, 'codex'), { code: 'task_cancelled' });
+  assert.ok(cancelledRun);
+  assert.equal(copyGet(f.s, 'SELECT status FROM task_runs WHERE id=?', cancelledRun).status, 'fault');
+});
 test('public session lifecycle cancels without reporting successful completion and closes resources once',async()=>{const events=[];let disposed=0;const session=managedSession(signal=>new Promise((resolve,reject)=>signal.addEventListener('abort',()=>reject(signal.reason),{once:true})),e=>events.push(e),async()=>{disposed++;});const pending=session.run();await session.cancel();await assert.rejects(pending,{code:'harness_cancelled'});await session.close();await session.close();assert.equal(disposed,1);assert.equal(events.at(-1).status,'cancelled');await assert.rejects(session.run(),/unavailable/);});
 test('MCP exposes only offered tools, serializes submission and rejects post-submission work',async t=>{const f=await fixture(t),bridge=await taskToolServer(f.spec);t.after(()=>bridge.close());const call=async(name,args={})=>(await (await fetch(bridge.url,{method:'POST',body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}})})).json()).result;assert.equal((await call('unknown')).isError,true);await call('finish',{summary:'result'});assert.equal(bridge.submitted,true);assert.equal((await call('read_task_record')).isError,true);assert.equal(f.reads,0);});
 

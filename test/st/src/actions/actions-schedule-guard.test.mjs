@@ -413,6 +413,8 @@ test('auto-discovers trusted default-branch scheduled workflows, skips non-dispa
   assert.equal(byPath['.github/workflows/needs-input.yml'].readiness, 'required_inputs_missing_default');
   assert.deepEqual(byPath['.github/workflows/needs-input.yml'].required_inputs_missing_default, ['target_env']);
   assert.equal(byPath['.github/workflows/no-dispatch.yml'].readiness, 'missing_workflow_dispatch');
+  assert.equal(byPath['.github/workflows/nightly.yml'].concurrency_queue, 'unset');
+  assert.deepEqual(byPath['.github/workflows/nightly.yml'].recommendations.map(r => r.code), ['schedule_guard_recommended']);
 
   // 02:14:00 UTC (only 14m past 02:00) -> still within 15m grace, 0 dispatches.
   f.setNow(Date.parse('2026-12-08T02:14:00.000Z'));
@@ -457,9 +459,10 @@ test('auto-discovers trusted default-branch scheduled workflows, skips non-dispa
   await f.guard.tick();
   assert.equal(f.state.requests.filter(r => r.path.includes('/contents/.github/workflows')).length, contentsBefore);
 
-  // Default branch push modifying .github/workflows/ triggers immediate rescan.
+  // Default branch push modifying .github/workflows/ triggers immediate rescan. The new nightly.yml adds queue: max: the
+  // inventory and the management query carry it with the recommendation to drop it, and the workflow stays guarded.
   f.state.headSha = SHA_B;
-  f.state.filesBySha[SHA_B] = { '.github/workflows/nightly.yml': NIGHTLY_YAML };
+  f.state.filesBySha[SHA_B] = { '.github/workflows/nightly.yml': NIGHTLY_YAML.replace('  cancel-in-progress: false\n', '$&  queue: max\n') };
   await f.deliverHook('push', {
     ref: 'refs/heads/main',
     repository: { id: 101, default_branch: 'main' },
@@ -469,6 +472,11 @@ test('auto-discovers trusted default-branch scheduled workflows, skips non-dispa
   const afterPush = await f.query('get_actions_schedule_guard');
   assert.equal(afterPush.scan.last_scanned_sha, SHA_B);
   assert.equal(afterPush.summary.total_workflows, 1);
+  const [queued] = afterPush.workflows;
+  assert.deepEqual([queued.readiness, queued.cancel_in_progress, queued.concurrency_queue], ['ready', 'false', 'max']);
+  assert.deepEqual(queued.recommendations.map(r => [r.code, r.severity]), [['concurrency_queue_max', 'warn'], ['schedule_guard_recommended', 'info']]);
+  assert.match(queued.recommendations[0].message, /去掉 queue: max/);
+  assert.equal(afterPush.summary.warnings_count, 1);
 });
 
 test('prefers local GitCache commit when present (zero GitHub contents/blob API calls)', async t => {

@@ -14,6 +14,7 @@ import {
   resolveWorkflowCycle,
   workflowBasename,
   type CancelInProgressMode,
+  type ConcurrencyQueueMode,
   type EventBranchMismatchJob,
   type ParsedScheduledWorkflow,
   type WorkflowRecommendation,
@@ -170,6 +171,8 @@ export interface GuardWorkflowView {
   has_concurrency: boolean;
   concurrency_group: string | null;
   cancel_in_progress: CancelInProgressMode;
+  /** Top-level `concurrency.queue`: `max` (or an expression) gets the `concurrency_queue_max` recommendation. */
+  concurrency_queue: ConcurrencyQueueMode;
   has_schedule_guard: boolean;
   parse_error: string | null;
   excluded: boolean;
@@ -418,9 +421,9 @@ export async function saveScannedScheduledWorkflows(
         `INSERT INTO actions_schedule_guard_workflows
           (repository_id, workflow_path, workflow_basename, workflow_name, crons_json, invalid_crons_json,
            has_workflow_dispatch, required_inputs_missing_default_json, event_branch_mismatch_jobs_json,
-           has_concurrency, concurrency_group, cancel_in_progress, has_schedule_guard, parse_error,
+           has_concurrency, concurrency_group, cancel_in_progress, concurrency_queue, has_schedule_guard, parse_error,
            first_seen_at_ms, last_seen_sha, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(repository_id, workflow_path) DO UPDATE SET
            workflow_basename=excluded.workflow_basename,
            workflow_name=excluded.workflow_name,
@@ -432,6 +435,7 @@ export async function saveScannedScheduledWorkflows(
            has_concurrency=excluded.has_concurrency,
            concurrency_group=excluded.concurrency_group,
            cancel_in_progress=excluded.cancel_in_progress,
+           concurrency_queue=excluded.concurrency_queue,
            has_schedule_guard=excluded.has_schedule_guard,
            parse_error=excluded.parse_error,
            last_seen_sha=excluded.last_seen_sha,
@@ -448,6 +452,7 @@ export async function saveScannedScheduledWorkflows(
         Number(wf.has_concurrency),
         wf.concurrency_group,
         wf.cancel_in_progress,
+        wf.concurrency_queue,
         Number(wf.has_schedule_guard),
         wf.parse_error,
         nowMs,
@@ -762,6 +767,7 @@ export async function buildActionsScheduleGuardView(
     const eventBranchMismatchJobs = parseEventBranchMismatchJobsJson(row.event_branch_mismatch_jobs_json);
     const hasConcurrency = Boolean(row.has_concurrency);
     const cancelInProgress = (String(row.cancel_in_progress || 'unset') as CancelInProgressMode);
+    const concurrencyQueue = (String(row.concurrency_queue || 'unset') as ConcurrencyQueueMode);
     const hasScheduleGuard = Boolean(row.has_schedule_guard);
     const parseError = row.parse_error ? String(row.parse_error) : null;
     const excluded = excludedSet.has(wfPath.toLowerCase());
@@ -809,6 +815,7 @@ export async function buildActionsScheduleGuardView(
       event_branch_mismatch_jobs: eventBranchMismatchJobs,
       has_concurrency: hasConcurrency,
       cancel_in_progress: cancelInProgress,
+      concurrency_queue: concurrencyQueue,
       has_schedule_guard: hasScheduleGuard,
     });
     const nextAt = crons.length ? nextWorkflowCycleAt(crons, nowMs) : null;
@@ -825,6 +832,7 @@ export async function buildActionsScheduleGuardView(
       has_concurrency: hasConcurrency,
       concurrency_group: row.concurrency_group ? String(row.concurrency_group) : null,
       cancel_in_progress: cancelInProgress,
+      concurrency_queue: concurrencyQueue,
       has_schedule_guard: hasScheduleGuard,
       parse_error: parseError,
       excluded,

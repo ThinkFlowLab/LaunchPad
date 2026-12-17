@@ -209,11 +209,11 @@ test.describe('trusted-organizations', () => {
       await expect(card).toContainText('还没有受信任的组织');
       await card.getByLabel('要信任的组织', { exact: true }).selectOption('10');
       await card.getByLabel('新组织 的默认模型', { exact: true }).selectOption({ label: '共享模型 A · 127.0.0.1:9' });
-      await card.getByLabel('新组织 的默认能力上限', { exact: true }).selectOption('develop');
+      await card.getByRole('group', { name: '新组织 的默认能力上限', exact: true }).getByLabel('可开 PR', { exact: true }).check();
       await card.getByRole('button', { name: '信任', exact: true }).click();
       await expect(card.locator('.trusted-organization')).toContainText('由 administrator 于');
       await expect(card.getByLabel('fixture 的默认模型', { exact: true })).toHaveValue(model.id);
-      await expect(card.getByLabel('fixture 的默认能力上限', { exact: true })).toHaveValue('develop');
+      await expect(card.getByRole('group', { name: 'fixture 的默认能力上限', exact: true }).getByLabel('可开 PR', { exact: true })).toBeChecked();
 
       // The repository administrator now starts 103 themselves, with the organization's defaults.
       await member.reload();
@@ -236,10 +236,10 @@ test.describe('trusted-organizations', () => {
       await page.locator('[data-key="105"]').first().getByRole('button', { name: '启动', exact: true }).click();
       await expect(page.locator('#activation-trust')).toContainText('信任 other-org');
       // The start chooses the project's capability ceiling; it reviews and writes Issues by default (#1540).
-      const ceiling = page.locator('#activation-form').getByLabel(/^能力上限：/);
-      await expect(ceiling).toHaveValue('issue');
-      await expect(ceiling.locator('option')).toHaveText(['只读', '可评论', '可提 Issue', '可开 PR', '可合并']);
-      await ceiling.selectOption('read');
+      const ceiling = page.locator('#activation-form').getByRole('group', { name: /^能力上限：/ });
+      await expect(ceiling.getByLabel('可提 Issue', { exact: true })).toBeChecked();
+      await expect(ceiling.locator('.automation-ladder-title')).toHaveText(['只读', '可评论', '可提 Issue', '可开 PR', '可合并']);
+      await ceiling.getByLabel('只读', { exact: true }).check();
       await expect(page.locator('#activation-ceiling-detail')).toContainText('不在 GitHub 上写任何内容');
       await page.locator('#activation-trust').getByRole('checkbox').check();
       await page.locator('#activation-form').getByRole('button', { name: '启动', exact: true }).click();

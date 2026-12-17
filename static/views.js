@@ -1,6 +1,7 @@
 /** @console-modules
  * views/status-text.js
  * views/widgets.js
+ * views/automation-ladder.js
  * views/role-flow.js
  * views/save-bar.js
  * views/prompt-reader.js

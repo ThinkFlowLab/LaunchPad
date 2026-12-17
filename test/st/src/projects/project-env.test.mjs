@@ -288,11 +288,12 @@ function gatedRunner({ docker, projects }) {
     // Calls (and lifecycle actions) waiting for the project's lock.
     waiting: () => projects.gates.get('101')?.waiting.length ?? 0 };
 }
+const waitDeadline = () => Date.now() + 20_000;
 // Waits until check() holds while the manager has nothing of its own in flight: no admission being decided and every
 // queued state write landed. Database round trips take as long as they take under load, so the tests wait for the state
 // they expect rather than a fixed time; a call seen waiting for the lock then stays there until a slot frees.
-async function until(f, check) {
-  for (const end = Date.now() + 20_000; ;) {
+async function until(f, check, end = waitDeadline()) {
+  for (;;) {
     if (!f.projects.admitting && !f.projects.chains.size && check()) return;
     if (Date.now() > end) throw new Error('the manager did not reach the expected state');
     await new Promise(resolve => setTimeout(resolve, 5));
@@ -331,7 +332,11 @@ test('a stop interrupts every running command and runs alone; a configure waits 
   assert.deepEqual(g.started, ['first']); assert.deepEqual(configured, []);
   g.finish('first'); await first; await configure; await until(f, () => g.started.length === 2); assert.deepEqual(configured, ['configure']);
   assert.deepEqual(g.started, ['first', 'later']); g.finish('later'); await later;
-  const one = run('one'), two = run('two'); await until(f, () => g.started.length === 4); assert.deepEqual(g.started.slice(-2), ['one', 'two']);
+  // Shared calls can finish their database work out of order. Start the second once the first is held in the runner.
+  const end = waitDeadline();
+  const one = run('one'); await until(f, () => g.started.length === 3, end);
+  const two = run('two'); await until(f, () => g.started.length === 4, end);
+  assert.deepEqual(g.started.slice(-2), ['one', 'two']);
   // The stop fails both running calls; it returns once its own result is on disk, which may be after they fail.
   const failed = Promise.all([assert.rejects(one, /runner_failed/), assert.rejects(two, /runner_failed/)]);
   const stopped = await f.projects.operate('101', 'stop', { operation_id: id(), generation: 1 });

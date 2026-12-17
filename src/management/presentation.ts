@@ -33,7 +33,17 @@ export function serviceFailureCategory(code:string):ServiceFailureCategory|null 
 
 /** Public explanations contain no request data; detailed codes remain in the authenticated trace. */
 export function managementFailure(code:string):string {
-  if(code==='binding_superseded')return '这条绑定串已被控制台新生成的一条取代，请使用最新一条；旧串不能再完成绑定。';  if(code==='channel_image_model_unsupported')return '当前模型拒绝了本次图片输入，未能查看图片。请选择支持图片输入的模型，或使用已授权项目的电脑工具处理。';
+  if(code==='binding_code_invalid')return '绑定码无效，请核对控制台生成的 8 位短码（不含 0/O/1/I）后重试，或在控制台重新生成。';
+  if(code==='binding_wrong_connector')return '这条绑定码不是为当前机器人生成的，请切换回对应机器人的私聊发送，或在控制台为当前机器人重新生成 8 位绑定码。';
+  if(code==='binding_expired')return '这条绑定码已过期（超过 5 分钟有效期），请在控制台重新生成 8 位绑定码后发送。';
+  if(code==='binding_replayed')return '这条绑定码已经使用过，不能重复绑定；如需重新绑定，请在控制台重新生成 8 位绑定码。';
+  if(code==='binding_superseded')return '这条绑定码已被控制台新生成的一条取代，请使用最新生成的 8 位绑定码；旧码不能再完成绑定。';
+  if(code==='binding_rate_limited')return '短时间内绑定码验证失败次数过多，请 5 分钟后再试。';
+  if(code==='binding_session_changed')return '生成绑定码时的控制台登录会话已失效或已切换，请重新登录控制台并重新生成绑定码。';
+  if(code==='binding_private_chat_required')return '个人身份绑定与解绑仅支持在与机器人的私聊中完成，请打开机器人私聊操作。';
+  if(code==='external_identity_conflict')return '这个飞书账号已绑定到其他平台账户，不能重复绑定；请登录原平台账户解除绑定后再试。';
+  if(code==='channel_application_forbidden')return '当前平台账户没有权限使用这个组织专属飞书应用，请改用其他机器人或联系组织管理员授权。';
+  if(code==='channel_image_model_unsupported')return '当前模型拒绝了本次图片输入，未能查看图片。请选择支持图片输入的模型，或使用已授权项目的电脑工具处理。';
   if(code==='channel_resource_permission_required')return '飞书应用缺少图片与文件权限，请管理员在控制台飞书连接设置中导入完整权限，并在飞书发布生效后重试。';
   if(code==='channel_resource_too_large')return '附件超过本次处理的大小限制，请缩小文件后重试；较大的图片可通过项目电脑处理。';
   if(code==='channel_image_model_limit'||code==='channel_image_format_unsupported'||code==='channel_binary_requires_computer')return '此附件需要通过已授权项目的电脑工具处理，当前模型不能直接查看。';
@@ -48,7 +58,8 @@ export function managementFailure(code:string):string {
   if(code==='onboarding_request_closed')return '这份启动申请已经有人处理过，或者已经失效（仓库移出了安装、项目已经启动或组织已受信任），请在控制台「待处理」查看。';
   if(code==='onboarding_apply_running')return '这个仓库正在应用另一份接入方案，请等它结束后再同意。';
   if(code==='channel_application_tenant_forbidden')return'这个飞书机器人属于一个 GitHub 组织，经它只能使用你在该组织内的权限，而你在该组织还没有可访问的项目。请改用其他机器人，或请组织管理员为你授权。';
-  if(/binding|principal_inactive/.test(code))return '当前飞书身份尚未有效绑定，请在私聊发送“绑定”或“重新认证”。';
+  if(code==='principal_inactive')return '当前关联的平台账户已停用，请联系管理员处理。';
+  if(code==='external_binding_required')return '当前飞书身份尚未有效绑定，请在私聊发送任意消息或「绑定」获取绑定入口。';
   if(/forbidden|scope|required.*permission/.test(code))return '当前账户或会话没有访问此对象或执行此操作的权限，请检查身份与权限。';
   if(/revision_conflict/.test(code))return '对象已被其他操作更新，请重新查询并确认后再修改。';
   if(/out_of_order/.test(code))return '消息到达顺序已变化，请重新发送本次请求。';

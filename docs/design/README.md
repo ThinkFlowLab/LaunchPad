@@ -23,7 +23,7 @@
 | 外部与看板 | [外部执行端凭据代理与公开看板托管](external-and-public-board.md) | 非对称 JWT / OIDC 凭据 Broker、受控内网转发与事件轮询、公开看板增量采集与静态托管。 |
 | 外部 Agent API | [外部 Agent API、个人令牌与可分发 Skill 设计](agent-api-and-tokens.md) | 个人 Agent 令牌（`bpat_...`）实时权限收敛、精选工具注册表、Web API + MCP Streamable HTTP 双协议与可安装 Skill 托管。 |
 | 评测与 RSI | [评测任务银行与 RSI](evaluation-and-rsi.md) | `eval_sets` / `eval_tasks` / `eval_runs` 数据模型、三切分与私有期望结果、评测 API 边界、期望检查契约与确定性评分器、默认休眠的评测运行引擎与独立用量账本，以及后续 Scope 与晋升门禁的落点。 |
-| 测试架构 | [测试分层、并行分片与防腐化设计](testing-architecture.md) | UT/ST/E2E/Docker/Live 分层职责、`test-sets.mjs` 并行隔离与回环网络守卫、CI 双分片权重均衡与防测试架构腐化红线。 |
+| 测试架构 | [测试分层、并行分片与防腐化设计](testing-architecture.md) | UT/ST/E2E/Docker/Live 分层职责、`test-sets.mjs` 并行隔离与回环网络守卫、CI 分片权重均衡与防测试架构腐化红线。 |
 
 ## 延伸入口
 

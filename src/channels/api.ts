@@ -1,6 +1,7 @@
 import type { ActorContext } from '../identity/authorization.js';
 import type { Row } from '../storage/database.js';
-import { assertCurrent, authorize } from '../identity/authorization.js';
+import { assertCurrent, authorize, confineActor, effectiveRepositories, resolvePrincipalActor } from '../identity/authorization.js';
+import { githubProof } from '../identity/github.js';
 import { raiseRevisions } from '../identity/records.js';
 import { fail, fields, HttpError, randomId, text, type Json } from '../core/security.js';
 import { ChannelService } from './service.js';
@@ -230,6 +231,14 @@ export class ChannelApi {
       // The connections are few: one query, matched to each identity by its `<connector>:<app_id>` key.
       const connections = new Map((await channelAll(store, 'SELECT id,app_id,app_name,tenant_name,owner_tenant,enabled,installation_tenant FROM channel_connectors'))
         .map(({ id, app_id, ...c }) => [id + ':' + app_id, c]));
+      const proof = await githubProof(store, actor.principal_id);
+      const hasOrgProjects = (tenant: string): boolean => {
+        if (!tenant) return true;
+        try {
+          const confined = confineActor(resolvePrincipalActor(store, actor.principal_id, null, undefined, 'web'), tenant);
+          return effectiveRepositories(store, confined).length > 0;
+        } catch { return false; }
+      };
       return {
       bindings: store.directory.identities(actor.principal_id).filter(e => e.provider === 'feishu').sort((a, b) => a.id < b.id ? -1 : 1).map(e => {
         const c = connections.get(e.connector);
@@ -238,11 +247,13 @@ export class ChannelApi {
           status: e.status, verified_at: e.verified_at, expires_at: e.expires_at, app_name: c?.app_name ?? null, tenant_name: c?.tenant_name ?? null,
           connection_enabled: c?.enabled ?? null, can_read_name: canRead ? 1 : 0, organization_name: c?.owner_tenant ? tenantName(store, c.owner_tenant) : '' };
       }),
-      pending: await this.service.bindings.pending(actor.principal_id),
       // Public identifiers let users bind before receiving any project grants; an organization's app only to its members (#424).
       applications: (await channelAll(store, 'SELECT id,app_id,app_name,tenant_name,owner_tenant FROM channel_connectors WHERE enabled=1'))
         .filter(c => applicationVisible(store, actor.principal_id, c)).map(({ owner_tenant, ...c }) => ({ ...c,
-          organization: owner_tenant ? tenantName(store, owner_tenant) : null, chat_url: 'https://applink.feishu.cn/client/bot/open?appId=' + encodeURIComponent(c.app_id) })),
+          organization: owner_tenant ? tenantName(store, owner_tenant) : null,
+          has_org_projects: owner_tenant ? hasOrgProjects(String(owner_tenant)) : true,
+          chat_url: 'https://applink.feishu.cn/client/bot/open?appId=' + encodeURIComponent(c.app_id) })),
+      github_proof_state: proof?.state ?? null,
       can_manage_applications: await applicationConsole(store, actor),
     };
     }

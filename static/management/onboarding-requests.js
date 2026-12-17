@@ -56,14 +56,21 @@ function startRequestCard(request, models, reload) {
     const model = document.createElement('select'); model.name = 'model';
     model.append(new Option('部署默认的接入模型', ''));
     for (const m of models) model.append(new Option(modelChoiceName(m) + (m.onboarding_default ? '（接入默认）' : ''), m.id));
-    const level = document.createElement('select'); level.name = 'level';
-    for (const [value, caption] of projectCeilingOptions) level.append(new Option(caption, value, false, value === (summary.capability_ceiling || 'issue')));
+    const level = automationLadder({
+      name: `approve_ceiling_${String(request.id).replace(/[^a-zA-Z0-9_-]/g, '_')}`,
+      legend: '能力上限',
+      ariaLabel: '能力上限',
+      options: githubWriteLadderItems(projectCeilingOptions),
+      value: summary.capability_ceiling || 'issue',
+      scale: ['保守只读', '高度自动'],
+      compact: true,
+    });
     const trust = document.createElement('input'); trust.type = 'checkbox'; trust.name = 'trust';
     const trustLabel = element('label', '', 'start-request-trust'); trustLabel.append(trust, element('span', '同时信任这个组织：之后它的仓库由管理员自己启动，默认用这次选的模型和能力上限'));
     const submit = element('button', '确认同意并启动', 'btn-primary'); submit.type = 'submit';
     const cancel = button('取消', () => slot.replaceChildren(), 'quiet');
     const actions = element('div', '', 'actions'); actions.append(submit, cancel);
-    form.append(field('模型', model), field('能力上限', level), trustLabel, actions);
+    form.append(field('模型', model), level, trustLabel, actions);
     form.addEventListener('submit', event => {
       event.preventDefault();
       void decide('approve', { ...(model.value ? { model_id: model.value } : {}), capability_ceiling: level.value, ...(trust.checked ? { trust_organization: true } : {}) }, submit, request.plan_version != null ? `已同意 ${name} 启动，方案其余各项正在应用。` : `已同意 ${name} 启动。`);

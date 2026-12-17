@@ -2,11 +2,110 @@
 // plus a dedicated group binding configuration route (#/identity/feishu/groups/new and #/identity/feishu/groups/<chat-id>).
 // Chat schedules live inside Feishu Conversations (#/conversations/<chat-id>?section=schedules). Each group binding
 // configures its own repository scope, permissions, model, prompt and harness directly (#1249).
+function buildOrgBindingNotices(app, githubProofState) {
+  if (!app?.organization) return [];
+  const items = [
+    note(`仅限 ${app.organization} 组织内权限（超级管理员经此机器人也会剥离平台权限，仅使用你在该组织内的有效授权）。`),
+  ];
+  if (githubProofState === 'reauthorize') {
+    const warn = element('p', '你的 GitHub 授权已失效或需重新登录：请先在「身份与权限」使用 GitHub 重新登录，否则通过此组织机器人发消息时无法核验仓库权限。', 'feishu-binding-warning');
+    warn.setAttribute('role', 'status');
+    items.push(warn);
+  } else if (app.has_org_projects === false) {
+    const warn = element('p', `当前登录账户在组织 ${app.organization} 尚无可访问的项目：完成绑定后暂无法通过此机器人管理项目，需先获得该组织的项目授权或改用其他机器人。`, 'feishu-binding-warning');
+    warn.setAttribute('role', 'status');
+    items.push(warn);
+  }
+  return items;
+}
+
+function startConsoleBindingFlow(app, slot, { isRebind = false, onCompleted = () => start() } = {}) {
+  const connectorId = app.id || app.connector_id;
+  const box = element('div', '', 'channel-binding-console');
+  box.setAttribute('aria-label', '控制台发起的绑定');
+  box.dataset.bindingWaiting = 'true';
+  slot.replaceChildren(box);
+  const alive = () => (typeof box.isConnected === 'boolean' ? box.isConnected : Boolean(box.parentElement));
+  const status = element('p', '', 'muted');
+  status.setAttribute('role', 'status');
+  box.append(status);
+  status.textContent = '正在向服务端申请一次性 8 位绑定码…';
+  return (async () => {
+    try {
+      const issued = await api('/api/channels/bindings/issue', 'POST', { connector_id: connectorId });
+      if (!alive()) return;
+      const sendText = isRebind ? '重新绑定 ' + issued.code : issued.code;
+      const heading = isRebind ? '当前已绑定，请在机器人私聊发送以下重新绑定指令' : '在机器人私聊直接发送以下 8 位绑定码';
+      const waitingHint = isRebind
+        ? '等待飞书中发送重新绑定指令…（已绑定账号需带「重新绑定」或「绑定」前缀，5 分钟内有效，仅可使用一次，请勿转发）'
+        : '等待飞书中直接发送这 8 位绑定码…（无需前缀，不区分大小写，忽略空格与横杠；5 分钟内有效，仅可使用一次，请勿转发）';
+      const codeEl = element('code', sendText, 'feishu-binding-code');
+      const copy = button('复制绑定码', async () => {
+        try {
+          await navigator.clipboard.writeText(sendText);
+          status.textContent = '已复制。复制只影响剪贴板，绑定仍以服务端确认为准。';
+        } catch {
+          status.textContent = '复制失败，请选中上面的文字手动复制。';
+        }
+      }, 'quiet');
+      const codeRow = element('div', '', 'feishu-code-row');
+      codeRow.append(codeEl, copy);
+      const expiryLine = issued.expires_at ? element('p', `有效期至 ${timeText(issued.expires_at)}`, 'muted') : null;
+      box.replaceChildren(element('strong', heading), codeRow, ...(expiryLine ? [expiryLine] : []), status);
+      status.textContent = waitingHint;
+      const deadline = issued.expires_at;
+      const poll = async () => {
+        if (!alive()) return;
+        const stop = message => {
+          delete box.dataset.bindingWaiting;
+          box.replaceChildren(status);
+          status.textContent = message;
+        };
+        try {
+          const result = await api('/api/channels/bindings/requests/' + issued.request_id);
+          if (!alive()) return;
+          if (result.state === 'completed') {
+            stop('服务端已确认绑定，正在读取身份。');
+            await onCompleted(result);
+            return;
+          }
+          const terminal = {
+            expired: '绑定码已过期，请重新生成。',
+            superseded: '这条绑定码已失效，请使用最新生成的绑定码。',
+            invalidated: '登录会话或机器人配置已变化，请重新生成绑定码。',
+            revoked: '这次绑定已经解除，请重新生成绑定码。',
+          };
+          if (terminal[result.state]) { stop(terminal[result.state]); return; }
+          status.textContent = result.state === 'processing'
+            ? '服务端正在核验这次绑定，尚未确认完成。'
+            : waitingHint;
+        } catch (err) {
+          if (!alive()) return;
+          if ([401, 403, 404].includes(err.status)) {
+            stop('无法继续读取这次绑定，请刷新登录与机器人状态后重新生成。');
+            return;
+          }
+          if (Date.now() > deadline) {
+            stop('绑定码已过期，暂时无法确认结果，请刷新飞书绑定状态。');
+            return;
+          }
+          status.textContent = '暂时无法读取服务端绑定状态，仍在等待确认。';
+        }
+        setTimeout(poll, 2000);
+      };
+      void poll();
+    } catch (err) {
+      delete box.dataset.bindingWaiting;
+      status.textContent = readErrorText(err);
+    }
+  })();
+}
+
 async function renderFeishuBindingsPage(panel, current) {
   const request = renderVersion;
   const [hashPath, hashQuery = ''] = location.hash.split('?');
   const params = new URLSearchParams(hashQuery);
-  const challenge = /^[a-f0-9]{48}$/.test(params.get('challenge') || '') ? params.get('challenge') : null;
+  const bindConnector = /^[a-f0-9]{48}$/.test(params.get('bind') || '') ? params.get('bind') : null;
   const queryCreate = params.get('create'), querySection = params.get('section');
   const queryGroup = /^[a-f0-9]{48}$/.test(params.get('group') || '') ? params.get('group') : null;
   const routeGroupNew = /^#\/identity\/feishu\/groups\/new$/.test(hashPath);
@@ -53,152 +152,108 @@ async function renderFeishuBindingsPage(panel, current) {
   personalSection.append(personalHead,
     note('将本人的飞书账号关联到当前平台账户（本地账户和 GitHub 登录均可使用）。私聊使用管理助手并按当前账户实际获准的项目权限执行，绑定本身不会增加仓库权限。'));
 
-  if (challenge) {
-    const challengeBox = element('div', '', 'feishu-creator-panel'), status = element('p', '', 'view-error'); status.setAttribute('role', 'alert');
-    const claim = button('绑定到当前平台账户', async () => {
-      claim.disabled = true; status.textContent = '';
-      try {
-        await api('/api/channels/bindings/claim', 'POST', { challenge });
-        history.replaceState(null, '', '#/identity/feishu'); await start();
-      } catch (err) {
-        const reason = { binding_expired: '绑定链接已过期，请在原飞书私聊重新发送 /bind。',
-          binding_replayed: '此绑定请求已处理，请刷新状态或在原私聊重新发送 /bind。',
-          binding_login_already_started: '此请求已关联平台账户，请完成原私聊确认；需要更换账户时重新发送 /bind。',
-          channel_application_forbidden: '你在这个机器人所属的组织没有授权，不能通过它绑定。' };
-        status.textContent = Object.entries(reason).find(([code]) => err.message.includes(code))?.[1] || readErrorText(err);
-        claim.disabled = false;
-      }
-    }, '');
-    challengeBox.append(element('strong', '确认飞书私聊发起的绑定请求'),
-      note(t('feishu.bind_account_link', { name: userDisplayName(me) })), claim, status);
-    personalSection.append(challengeBox);
-  }
-
-  // Personal binding creator panel: auto-open when user has no active personal binding yet or requested ?create=personal;
-  // otherwise collapsed so existing bindings stay front-and-center in a clean list.
+  // Personal binding creator panel: auto-open when user has no active personal binding yet, requested ?create=personal,
+  // or arrived via a robot card deep link (?bind=<connector_id>); otherwise collapsed so existing bindings lead.
   const personalCreator = element('div', '', 'feishu-creator-panel');
   personalCreator.id = 'feishu-personal-creator';
-  personalCreator.hidden = activePersonal.length > 0 && !challenge && queryCreate !== 'personal';
+  personalCreator.hidden = activePersonal.length > 0 && !bindConnector && queryCreate !== 'personal';
   const creatorHead = element('div', '', 'feishu-creator-head');
   const closePersonalCreator = button('收起', () => { personalCreator.hidden = true; }, 'quiet');
   creatorHead.append(element('strong', '创建个人绑定'), closePersonalCreator);
   personalCreator.append(creatorHead);
 
-  let selectConnectorControl = null, firstIssueButton = null;
+  const activeForApp = a => data.bindings.some(b => b.status === 'active' && (!b.expires_at || b.expires_at > Date.now()) && b.connector === a.id + ':' + a.app_id);
+  const lockedApp = bindConnector ? data.applications.find(a => a.id === bindConnector) : null;
+  if (bindConnector && !lockedApp) {
+    const missingBind = element('p', '无法自动锁定链接指定的飞书机器人：该应用可能已停用、不存在，或当前平台账户没有权限使用这个组织专属应用。', 'view-error');
+    missingBind.setAttribute('role', 'alert');
+    personalCreator.append(missingBind);
+  }
+
+  let firstIssueButton = null;
+  const rows = new Map(), issueButtons = new Map();
+  let autoBindAction = null;
   const steps = element('ol', '', 'feishu-binding-steps');
-  for (const caption of ['打开所选机器人的私聊，添加机器人联系人。',
-    '生成并复制完整绑定消息，在这个私聊中发送一次。本页会自动读取服务端确认结果。']) steps.append(element('li', caption));
+  for (const caption of [
+    '选择下方机器人卡片并点击「生成绑定码」，获取一次性 8 位短码（例如 K7M9-P2XR）。',
+    '打开对应机器人的飞书私聊，直接发送该 8 位绑定码即可完成绑定，本页会自动读取服务端确认结果。',
+  ]) steps.append(element('li', caption));
+
   if (data.applications.length) {
     const flow = element('div', '', 'feishu-binding-layout'), main = element('div'), help = element('aside', '', 'feishu-binding-help');
-    help.append(element('h3', '找不到机器人？'), note('请先登录飞书，再打开机器人名片。也可在飞书中搜索机器人的名称；仍不可见时，请联系管理员检查应用发布和可用范围。'),
-      note('绑定串五分钟内有效，只能使用一次。仅发送到本人与所选机器人的私聊，请勿转发。复制或打开私聊不代表绑定成功。'));
-    main.append(steps); flow.append(main, help); personalCreator.append(flow);
-    const apps = element('div'); apps.setAttribute('aria-label', '可绑定的飞书应用');
-    const label = a => `${a.tenant_name || '企业名称暂未获取'} · ${a.app_name || '机器人名称暂未获取'}${a.organization ? ' · 组织 ' + a.organization + ' 的应用' : ''}`;
-    const active = a => data.bindings.some(b => b.status === 'active' && b.connector === a.id + ':' + a.app_id);
-    const consoleBind = async (a, slot) => {
-      steps.hidden = false;
-      const box = element('div', '', 'channel-binding-console'); box.setAttribute('aria-label', '控制台发起的绑定');
-      slot.replaceChildren(box);
-      const status = element('p', '', 'muted'); status.setAttribute('role', 'status');
-      box.append(status); status.textContent = '正在向服务端申请一次性绑定串…';
-      try {
-        const issued = await api('/api/channels/bindings/issue', 'POST', { connector_id: a.id }), command = '绑定 ' + issued.code;
-        if (!box.isConnected) return;
-        const copy = button('复制绑定串', async () => {
-          try { await navigator.clipboard.writeText(command); status.textContent = '已复制。复制只影响剪贴板，绑定仍以服务端确认为准。'; }
-          catch { status.textContent = '复制失败，请选中上面的文字手动复制。'; }
-        }, 'quiet');
-        box.replaceChildren(element('strong', '在飞书中发送这一条'), element('code', command), copy, status);
-        status.textContent = '等待飞书中发送这条消息…（五分钟内有效，仅可使用一次，请勿转发）';
-        const deadline = issued.expires_at;
-        const poll = async () => {
-          if (!box.isConnected) return;
-          const stop = message => { box.replaceChildren(status); status.textContent = message; };
-          try {
-            const result = await api('/api/channels/bindings/requests/' + issued.request_id);
-            if (!box.isConnected) return;
-            if (result.state === 'completed') { stop('服务端已确认绑定，正在读取身份。'); await start(); return; }
-            const terminal = { expired: '绑定串已过期，请重新生成。', superseded: '这条绑定串已失效，请使用最新生成的消息。',
-              invalidated: '登录会话或机器人配置已变化，请重新生成绑定串。', revoked: '这次绑定已经解除，请重新生成绑定串。' };
-            if (terminal[result.state]) { stop(terminal[result.state]); return; }
-            status.textContent = result.state === 'processing' ? '服务端正在核验这次绑定，尚未确认完成。' : '等待飞书中发送这条消息…（五分钟内有效，仅可使用一次，请勿转发）';
-          } catch (error) {
-            if (!box.isConnected) return;
-            if ([401, 403, 404].includes(error.status)) { stop('无法继续读取这次绑定，请刷新登录与机器人状态后重新生成。'); return; }
-            if (Date.now() > deadline) { stop('绑定串已过期，暂时无法确认结果，请刷新飞书绑定状态。'); return; }
-            status.textContent = '暂时无法读取服务端绑定状态，仍在等待确认。';
-          }
-          setTimeout(poll, 2000);
-        };
-        void poll();
-      } catch (err) { status.textContent = readErrorText(err); }
-    };
-    const rows = new Map();
-    for (const a of data.applications) {
-      const row = element('div', '', 'channel-binding'), link = channelLink(a.chat_url, '打开机器人私聊', 'button-link');
+    help.append(
+      element('h3', '找不到机器人？'),
+      note('请先登录飞书，再点击卡片中的「打开机器人私聊」。也可在飞书中搜索机器人名称；仍不可见时，请联系管理员检查应用发布和可用范围。'),
+      note('8 位绑定码五分钟内有效，只能使用一次（重新生成会立即作废旧码）。仅发送到本人与所选机器人的私聊，请勿转发。复制或打开私聊不代表绑定成功。'),
+    );
+    main.append(note(t('feishu.bind_account_current', { name: userDisplayName(me) })), steps);
+    flow.append(main, help);
+    personalCreator.append(flow);
+
+    const apps = element('div', '', 'feishu-app-cards');
+    apps.setAttribute('aria-label', '可绑定的飞书应用');
+    const orderedApps = lockedApp
+      ? [lockedApp, ...data.applications.filter(a => a.id !== lockedApp.id)]
+      : data.applications;
+    const allBound = orderedApps.every(a => activeForApp(a));
+    steps.hidden = allBound && !bindConnector;
+
+    for (const a of orderedApps) {
+      const bound = activeForApp(a);
+      const isLocked = Boolean(lockedApp && lockedApp.id === a.id);
+      const row = element('article', '', 'channel-binding feishu-app-card' + (isLocked ? ' feishu-app-card-locked' : ''));
       row.dataset.bindingConnector = a.id;
-      const slot = element('div', '', 'channel-binding-slot'); slot.setAttribute('aria-live', 'polite');
+
+      const titleWrap = element('div', '', 'feishu-row-title');
+      titleWrap.append(
+        element('strong', a.app_name || '机器人名称暂未获取'),
+        element('span', a.organization ? `仅限组织 ${a.organization}` : '全平台',
+          'feishu-binding-badge' + (a.organization ? ' feishu-binding-badge-info' : '')),
+        element('span', bound ? '已绑定' : '未绑定',
+          'feishu-binding-badge ' + (bound ? 'feishu-binding-badge-success' : 'feishu-binding-badge-muted')),
+      );
+      if (isLocked) titleWrap.append(element('span', '当前锁定', 'feishu-binding-badge feishu-binding-badge-info'));
+
+      const meta = note(`${a.tenant_name || '企业名称暂未获取'} · ${a.organization ? '组织 ' + a.organization + ' 的应用' : '全平台应用'}`);
+      const slot = element('div', '', 'channel-binding-slot');
+      slot.setAttribute('aria-live', 'polite');
+
+      const triggerBind = () => {
+        steps.hidden = false;
+        void startConsoleBindingFlow(a, slot, {
+          isRebind: bound,
+          onCompleted: async () => {
+            if (bindConnector) history.replaceState(null, '', '#/identity/feishu');
+            await start();
+          },
+        });
+      };
+      const issueBtn = button(bound ? '重新绑定' : '生成绑定码', triggerBind, bound && !isLocked ? 'quiet' : '');
+      const link = channelLink(a.chat_url, '打开机器人私聊', 'button-link quiet');
       link.target = '_blank'; link.rel = 'noopener noreferrer';
-      const issueBtn = button(active(a) ? '重新绑定' : '生成绑定串', () => consoleBind(a, slot), 'quiet');
+      const cardActions = element('div', '', 'actions feishu-app-card-actions');
+      cardActions.append(issueBtn, link);
+
       if (!firstIssueButton) firstIssueButton = issueBtn;
-      row.append(element('strong', label(a)), link, issueBtn, slot);
+      issueButtons.set(a.id, issueBtn);
       rows.set(a.id, row);
-      if (a.organization) row.append(note(`这是组织 ${a.organization} 的应用：经它绑定的飞书身份只能使用你在该组织内的权限。`));
+      if (isLocked) autoBindAction = triggerBind;
+
+      row.append(titleWrap, meta, ...buildOrgBindingNotices(a, data.github_proof_state), cardActions, slot);
       apps.append(row);
     }
-    if (data.applications.length > 1) {
-      const selected = channelSelect(main, '选择飞书机器人', 'personal_binding_connector', data.applications.map(a => [a.id, label(a)]));
-      const choose = () => { for (const [id, row] of rows) row.hidden = id !== selected.value; steps.hidden = active(data.applications.find(a => a.id === selected.value)); };
-      selected.addEventListener('change', choose); choose();
-      selectConnectorControl = selected;
-    } else steps.hidden = active(data.applications[0]);
     main.append(apps);
-    const form = element('form', '', 'project-form'), app = channelSelect(form, '要绑定的飞书机器人', 'binding_connector', data.applications.map(a => [a.id, label(a)]));
-    const code = channelField(form, '飞书认证字符串', 'binding_code'); code.required = true; code.autocomplete = 'off'; code.spellcheck = false;
-    code.placeholder = '粘贴机器人私聊返回的 FSB- 开头字符串'; code.maxLength = 100;
-    const status = element('p', '', 'view-error'); status.setAttribute('role', 'alert');
-    const submit = element('button', '确认绑定到当前账户'); submit.type = 'submit';
-    form.append(note(t('feishu.bind_account_code', { name: userDisplayName(me) })), status, submit);
-    form.addEventListener('submit', async event => {
-      event.preventDefault(); if (submit.disabled) return;
-      submit.disabled = true; status.textContent = '';
-      try {
-        await api('/api/channels/bindings/confirm', 'POST', { code: code.value.trim(), connector_id: app.value });
-        history.replaceState(null, '', '#/identity/feishu'); await start();
-      } catch (err) {
-        const reasons = { binding_code_invalid: '认证字符串无效，或不属于所选机器人。请核对后重试。', binding_expired: '认证字符串已过期，请在机器人私聊重新发送 /bind。',
-          binding_replayed: '认证字符串已使用，请刷新状态；需要重新认证时发送 /reauth。', binding_login_already_started: '此请求已进入链接绑定流程，请回原私聊确认，或重新发送 /bind 获取认证字符串。',
-          external_identity_conflict: '这个飞书身份已属于其他平台账户，请登录原账户处理。',
-          channel_application_forbidden: '你在这个机器人所属的组织没有授权，不能通过它绑定。' };
-        status.textContent = Object.entries(reasons).find(([key]) => err.message.includes(key))?.[1] || readErrorText(err);
-        submit.disabled = false;
-      }
-    });
-    const legacy = element('details', '', 'fold feishu-legacy-binding');
-    legacy.append(element('summary', '使用旧私聊认证字符串（兼容入口）'), note('仅用于继续处理之前从机器人私聊发起的认证。首次绑定请使用上方两步流程。'), form);
-    personalCreator.append(legacy);
-  } else personalCreator.append(note('暂无你可以使用的飞书应用。请联系管理员配置。'));
+  } else {
+    personalCreator.append(note('暂无你可以使用的飞书应用。请联系管理员配置。'));
+  }
 
   openPersonalCreator = (connectorId = null) => {
     personalCreator.hidden = false;
-    if (connectorId && selectConnectorControl && [...selectConnectorControl.options].some(o => o.value === connectorId)) {
-      selectConnectorControl.value = connectorId;
-      selectConnectorControl.dispatchEvent(new Event('change'));
-    }
-    personalCreator.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-    (selectConnectorControl || firstIssueButton)?.focus({ preventScroll: true });
+    const targetRow = connectorId ? rows.get(connectorId) : null;
+    (targetRow || personalCreator).scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    ((connectorId && issueButtons.get(connectorId)) || firstIssueButton)?.focus({ preventScroll: true });
   };
   personalSection.append(personalCreator);
-
-  for (const p of data.pending) {
-    const pending = element('div', '', 'feishu-binding-row channel-binding'); pending.setAttribute('aria-label', '待确认的飞书身份');
-    pending.append(element('strong', '等待原飞书操作者确认'), facts([[t('feishu.platform_account'), userDisplayName(me)],
-      ['飞书账号', '发起本次绑定的飞书账号'], ['机器人', p.app_name || '机器人名称暂未获取'],
-      ['机器人所属企业', p.tenant_name || '企业名称暂未获取'], ['有效期', timeText(p.expires_at)]]),
-      channelCopy('在原私聊发送的确认指令', '确认绑定 ' + p.confirmation));
-    personalSection.append(pending);
-  }
 
   const personalRowEntries = [];
   const buildPersonalRow = b => {
@@ -216,7 +271,7 @@ async function renderFeishuBindingsPage(panel, current) {
 
     row.setAttribute('aria-label', '我的飞书账号');
     info.append(titleWrap, note(`${channelChatContext(b)} · ${t('feishu.linked_account', { name: userDisplayName(me) })}`));
-    const chatHint = note(active ? '正在核对私聊会话记录…' : '需要恢复时，可在原飞书私聊发送 /reauth，或点击「重新绑定」生成新绑定串。');
+    const chatHint = note(active ? '正在核对私聊会话记录…' : '需要恢复时，可在原飞书私聊发送「绑定」获取入口，或点击「重新绑定」生成 8 位绑定码。');
     info.append(chatHint);
     const nameStatus = note(name() ? '' : '飞书姓名暂不可读取，当前显示关联的平台账户。'); nameStatus.setAttribute('role', 'status');
     info.append(nameStatus);
@@ -275,7 +330,7 @@ async function renderFeishuBindingsPage(panel, current) {
 
   const personalList = element('div', '', 'feishu-binding-list');
   personalList.setAttribute('aria-label', '个人飞书绑定列表');
-  if (!activePersonal.length && !data.pending.length) {
+  if (!activePersonal.length) {
     personalList.append(element('p', inactivePersonal.length ? '当前没有生效中的个人飞书绑定，可在上方重新绑定。' : '尚未绑定飞书身份。可通过上方向导或点击「创建个人绑定」关联本人飞书账号。', 'muted'));
   }
   for (const b of activePersonal) personalList.append(buildPersonalRow(b));
@@ -304,6 +359,9 @@ async function renderFeishuBindingsPage(panel, current) {
   groupSection.append(groupBody);
 
   panel.replaceChildren(topBar, personalSection, groupSection);
+
+  // Deep link (?bind=<connector_id>): auto-issue an 8-char code for the locked robot right after mounting.
+  if (autoBindAction) autoBindAction();
 
   // Names are presentation metadata: fill missing names asynchronously without blocking rendering.
   void (async () => { for (const lookup of nameLookups) { if (request !== renderVersion) break; await lookup(); } })();
@@ -355,6 +413,46 @@ async function renderFeishuBindingsPage(panel, current) {
 async function renderFeishuGroupEditorView(panel, current, targetChatId, preloaded = null) {
   const back = channelLink('#/identity/feishu', '← 返回飞书绑定', 'button-link quiet');
   const retry = () => renderFeishuGroupEditorView(panel, current, targetChatId);
+  const renderInlineGroupBinding = bindingApp => {
+    const box = element('section', '', 'side-card feishu-inline-group-bind');
+    box.id = 'feishu-group-inline-bind';
+    const appLabel = bindingApp.app_name || '当前飞书机器人';
+    const enterprise = bindingApp.tenant_name || '企业名称暂未获取';
+    const titleWrap = element('div', '', 'feishu-row-title');
+    titleWrap.append(
+      element('h2', '先完成个人飞书绑定，再继续配置此群'),
+      element('span', bindingApp.organization ? `仅限组织 ${bindingApp.organization}` : '全平台',
+        'feishu-binding-badge' + (bindingApp.organization ? ' feishu-binding-badge-info' : '')),
+    );
+    const actions = element('div', '', 'actions');
+    const chatLink = channelLink(bindingApp.chat_url, '打开机器人私聊', 'button-link');
+    chatLink.target = '_blank'; chatLink.rel = 'noopener noreferrer';
+    const slot = element('div', '', 'channel-binding-slot');
+    slot.setAttribute('aria-live', 'polite');
+    const issueFlow = () => startConsoleBindingFlow(
+      { ...bindingApp, id: bindingApp.connector_id },
+      slot,
+      {
+        isRebind: false,
+        onCompleted: async () => {
+          if (!current()) return;
+          await renderFeishuGroupEditorView(panel, current, targetChatId);
+        },
+      },
+    );
+    const regenBtn = button('重新生成绑定码', () => { void issueFlow(); }, 'quiet');
+    const recheckBtn = button('重新核验群成员', () => { void retry(); }, 'quiet');
+    actions.append(chatLink, regenBtn, recheckBtn);
+    box.append(
+      titleWrap,
+      note(`检测到你尚未完成该群对应机器人（${appLabel} · ${enterprise}）的个人飞书绑定。发送下方 8 位绑定码完成绑定后，本页会自动重新核验群成员并继续配置。`),
+      ...buildOrgBindingNotices(bindingApp, bindingApp.github_proof_state),
+      actions,
+      slot,
+    );
+    panel.replaceChildren(back, box);
+    void issueFlow();
+  };
   panel.replaceChildren(back, consoleState('正在读取群绑定配置', '正在读取仓库范围与可用模型。', { tone: 'loading' }));
   let groupData, chats = [], warnings = [];
   try {
@@ -370,6 +468,10 @@ async function renderFeishuGroupEditorView(panel, current, targetChatId, preload
           if (!current()) return;
           chats = single.chats;
           if (!chats.length) {
+            if (single.status === 'binding_required' && single.binding_application) {
+              renderInlineGroupBinding(single.binding_application);
+              return;
+            }
             // A concurrent membership change can still leave an error here; name it instead of the generic fallback.
             const code = single.errors?.[0];
             const hint = code ? groupLinkErrorText({ code })
@@ -382,6 +484,10 @@ async function renderFeishuGroupEditorView(panel, current, targetChatId, preload
           }
         } catch (err) {
           if (!current()) return;
+          if (err.code === 'external_binding_required' && err.detail?.binding_application) {
+            renderInlineGroupBinding(err.detail.binding_application);
+            return;
+          }
           if (err.code === 'channel_service_binding_exists') {
             // Someone saved the binding between the list read and this link: open the saved configuration instead.
             const fresh = await api('/api/channels/service-bindings').catch(() => null);

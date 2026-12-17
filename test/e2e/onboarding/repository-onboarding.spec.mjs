@@ -141,7 +141,7 @@ for (const width of [1440, 390]) test(`在 ${width} 宽度下通过管理助手�
     await requestCard.locator('.start-request-profile summary').click();
     await expect(requestCard.locator('.start-request-profile')).toContainText('Node.js 命令行工具');
     await requestCard.getByRole('button', { name: '同意…' }).click();
-    await expect(requestCard.locator('select[name=level]')).toHaveValue('develop');
+    await expect(requestCard.getByRole('group', { name: '能力上限', exact: true }).getByLabel('可开 PR', { exact: true })).toBeChecked();
     await shot(adminPage, '05-inbox-request');
     await requestCard.getByRole('button', { name: '确认同意并启动' }).click();
     await expect(adminPage.getByTestId('start-requests')).toHaveCount(0);

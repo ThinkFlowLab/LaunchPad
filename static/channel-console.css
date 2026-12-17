@@ -45,6 +45,18 @@
 .feishu-inline-actions:empty { display: none; }
 .feishu-creator-panel:not([hidden]) { display: grid; gap: var(--space-4); margin: var(--space-4) 0; padding: var(--space-5); background: var(--color-surface-alt); border: 1px solid var(--color-border); border-radius: var(--radius-card); min-width: 0; }
 .feishu-creator-head:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-3); }
+.feishu-app-cards:not([hidden]) { display: grid; gap: var(--space-3); min-width: 0; }
+.feishu-app-card:not([hidden]) { display: grid; gap: var(--space-3); padding: var(--space-4); background: var(--color-surface); border: 1px solid var(--color-border); border-radius: var(--radius-card); min-width: 0; overflow-wrap: anywhere; }
+.feishu-app-card.feishu-app-card-locked { border-color: var(--color-brand); box-shadow: 0 0 0 2px var(--color-brand-weak); }
+.feishu-app-card > p { margin: 0; }
+.feishu-app-card-actions:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.channel-binding-console:not([hidden]) { display: grid; gap: var(--space-2); padding: var(--space-4); background: var(--color-brand-weak); border: 1px solid var(--color-info-border); border-radius: var(--radius-3); width: 100%; min-width: 0; }
+.channel-binding-console > p { margin: 0; }
+.feishu-code-row:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }
+.feishu-binding-code { font: 700 20px/1.25 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .1em; padding: var(--space-2) var(--space-4); background: var(--color-surface); border: 1px solid var(--color-border); border-radius: var(--radius-3); color: var(--color-text); user-select: all; max-width: 100%; overflow-wrap: anywhere; }
+.feishu-binding-warning:not([hidden]) { margin: 0; padding: var(--space-3) var(--space-4); background: var(--color-warning-bg); color: var(--color-warning); border: 1px solid var(--color-warning-border); border-radius: var(--radius-3); font-size: var(--font-size-2); }
+.feishu-inline-group-bind:not([hidden]) { display: grid; gap: var(--space-4); margin-top: var(--space-4); min-width: 0; }
+.feishu-inline-group-bind > p { margin: 0; }
 .feishu-binding-list:not([hidden]) { display: grid; gap: var(--space-4); margin-top: var(--space-4); min-width: 0; }
 .feishu-binding-list > .feishu-binding-row:not([hidden]) { display: grid; gap: var(--space-3); padding: var(--space-5); background: var(--color-surface); border: 1px solid var(--color-border); border-radius: var(--radius-card); min-width: 0; overflow-wrap: anywhere; }
 .feishu-binding-list > .feishu-binding-row.feishu-binding-clickable { cursor: pointer; }

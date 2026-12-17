@@ -141,7 +141,11 @@ export interface MessageQuery {
 }
 const sensitive = (message: StoredMessage): boolean =>
   // Self mentions may touch a binding command; inspect the same text that command parsing receives.
-  [message.content, message.command_text ?? ''].some(value => /(?:^|\s)(?:\/(?:bind|confirm|reauth)(?:\s|$)|(?:确认绑定|绑定|重新认证)\s+(?:FSB-[A-Z0-9]+|[A-Za-z0-9._~+/-]{16,}))/i.test(value));
+  // Only explicit binding-command prefixes are marked sensitive statically here so ordinary messages from bound users
+  // or group chats containing hyphenated 8-char codes (e.g. ticket/error codes) are never censored or rejected by
+  // currentMessage(); unbound DM bare 8-char binding attempts are marked sensitive explicitly by ChannelService.
+  [message.content, message.command_text ?? ''].some(value =>
+    /(?:^|\s)(?:\/(?:bind|confirm|reauth)(?:\s|$)|(?:确认绑定|绑定|重新绑定|重新认证)\s+(?:FSB-[A-Z0-9]+|[A-Za-z0-9._~+/-]{16,}|[A-Za-z0-9]{4}[\s\-－—]?[A-Za-z0-9]{4}(?=\s|$)))/i.test(value));
 
 /** Shared local visibility filter for `channel_messages` (scope and authorization fence). */
 export function ledgerVisibility(projects?: string[], fence?: string): { sql: string; args: string[] } {
@@ -231,7 +235,7 @@ export class ChannelLedger {
     if (message.created_at < chat.retained_after && !message.deleted) return false;
     if (old && !message.deleted && (message.updated_at < old.updated_at || message.updated_at === old.updated_at && (source === 'history' || old.source === 'live'))) return false;
     const data = message.deleted ? { ...message, content: '', command_text: '', raw_content: '', mentions: [] } : { ...message, ...configuredRedactor(this.store).clean({ content:message.content, command_text:message.command_text, raw_content:message.raw_content }) };
-    const isSensitive = sensitive(data);
+    const isSensitive = Boolean(old?.sensitive) || sensitive(data);
     // Feishu history APIs return update_time slightly after create_time (130-200ms text, 2-3s images) for untouched
     // messages (#1508). Compare real visible content before recording a source update or marking summaries dirty.
     if (old && !data.deleted) {

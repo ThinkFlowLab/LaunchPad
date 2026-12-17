@@ -4,7 +4,7 @@ import { readTask } from '../tasks/repo/tasks.js';
 import { oldRow } from '../tasks/repo/shape.js';
 import type { IncomingHttpHeaders } from 'node:http';
 import type { Store, Row } from '../storage/database.js';
-import { assertCurrent, authorize, confineActor, confinedTenant, resolvePrincipalActor, restrictActor, revision, type ActorContext } from '../identity/authorization.js';
+import { assertCurrent, authorize, confineActor, confinedTenant, effectiveRepositories, resolvePrincipalActor, restrictActor, revision, type ActorContext } from '../identity/authorization.js';
 import { digest, fail, fields, HttpError, object, randomId, text, type Json } from '../core/security.js';
 import { ManagementAgent } from '../management/agent.js';
 import type { RequestNotice } from '../management/onboarding-requests.js';
@@ -13,7 +13,8 @@ import { githubProof } from '../identity/github.js';
 import { commands } from '../management/catalog.js';
 import { lastEvent, messageCommands, readMessage } from '../management/repo.js';
 import { managementAssistant } from '../service-roles/roles.js';
-import { ChannelBindings, externalSubject } from './binding.js';
+import { ChannelBindings, externalSubject, normalizeBindingCode } from './binding.js';
+import { tenantName } from './applications.js';
 import { FeishuAdapter, type ChannelFetch } from './feishu.js';
 import type { ChannelDelivery, ChannelEvent, StoredMessage } from './types.js';
 import { ChannelLedger, clearConnectorTopicSummaries } from './ledger.js';
@@ -164,7 +165,7 @@ export class ChannelService {
       this.historySync.resetRetentionCheck();
       this.nextHistorySyncTick = 0;
     });
-    this.bindings = new ChannelBindings(store, e => this.sourceNow(e));
+    this.bindings = new ChannelBindings(store, e => this.sourceNow(e), () => this.clock());
     this.ledger = new ChannelLedger(store);
     this.media = new ChannelMedia(store,this.ledger,(chat,guard)=>this.adapter(this.connector(chat.connector_id),guard));
     this.reactions = new ChannelReactions(store, (c, guard) => this.adapter(c, guard), e => this.source(e));
@@ -852,6 +853,9 @@ export class ChannelService {
   private async handleCardAction(c: Row, event: ChannelEvent): Promise<Json> {
     if (!c.enabled) fail(403, 'channel_connector_inactive');
     const action = event.card_action!;
+    if (action.card_id?.startsWith('binding:') && action.act === 'unlink') {
+      return await this.handleBindingUnlinkCardAction(c, event, action.card_id.slice('binding:'.length));
+    }
     const cardRow = await this.cards.get(action.card_id!, c.id);
     const toast = (type: 'info' | 'success' | 'warning' | 'error', content: string) => ({ toast: { type, content } });
     const previous = await this.findInboxDuplicate(String(c.id), event.event_id, 'card:' + event.event_id);
@@ -960,6 +964,260 @@ export class ChannelService {
     if (!accepted) return toast('info', '操作已处理');
     void this.tick();
     return toast('success', `已发起：${outcome.label}`);
+  }
+  private buildUnlinkedReceiptCard(c: Row): Json {
+    const appName = String(c.app_name || '').trim() || '当前飞书机器人';
+    const enterprise = String(c.tenant_name || '').trim();
+    const bindUrl = this.bindConsoleUrl(String(c.id));
+    const elements: Json[] = [
+      { tag: 'markdown', content: '当前飞书账号已解除与平台账户的绑定；后续消息和旧卡片将重新检查当前身份。' },
+      ...(bindUrl ? [{
+        tag: 'column_set', flex_mode: 'flow', horizontal_spacing: 'small',
+        columns: [{ tag: 'column', width: 'auto', elements: [{ tag: 'button', type: 'default', size: 'small', text: { tag: 'plain_text', content: '重新绑定' }, behaviors: [{ type: 'open_url', default_url: bindUrl }] }] }],
+      }] : []),
+    ];
+    return {
+      schema: '2.0',
+      config: { width_mode: 'default', update_multi: true, enable_forward: false },
+      header: { title: { tag: 'plain_text', content: '已解除飞书绑定' }, ...(enterprise ? { subtitle: { tag: 'plain_text', content: `${appName} · ${enterprise}` } } : {}), template: 'grey' },
+      body: { elements },
+    };
+  }
+  private async handleBindingUnlinkCardAction(c: Row, event: ChannelEvent, identityId: string): Promise<Json> {
+    const toast = (type: 'info' | 'success' | 'warning' | 'error', content: string) => ({ toast: { type, content } });
+    const unlinkedCard = this.buildUnlinkedReceiptCard(c);
+    const p2pEvent: ChannelEvent = {
+      ...event,
+      connector_id: String(c.id),
+      connector_revision: Number(c.revision),
+      app_id: String(c.app_id),
+      installation_tenant: String(c.installation_tenant),
+      chat_type: 'p2p',
+      kind: 'message',
+    };
+    const previous = await this.findInboxDuplicate(String(c.id), event.event_id, 'card:' + event.event_id);
+    if (previous) {
+      const existing = this.store.directory.identityOf(externalSubject(p2pEvent));
+      if (existing && existing.id === identityId && existing.status !== 'active') {
+        return { ...toast('info', '操作已处理'), card: { type: 'raw', data: unlinkedCard } };
+      }
+      return toast('info', '操作已处理');
+    }
+    const record = async (chatRef: string | null = null) => {
+      const id = randomId();
+      await channelRun(this.store, "INSERT OR IGNORE INTO channel_inbox(id,connector_id,event_id,dedup_key,payload,state,chat_ref,created_at) VALUES(?,?,?,?,?,'completed',?,?)",
+        id, c.id, event.event_id, 'card:' + event.event_id, this.store.secrets.seal(event, 'channel-event:' + id), chatRef, Date.now());
+      await channelRun(this.store, 'UPDATE channel_connectors SET last_received_at=?,last_error=NULL WHERE id=?', Date.now(), c.id);
+    };
+    const chat = await channelGet(this.store, 'SELECT * FROM channel_chats WHERE provider=? AND app_id=? AND installation_tenant=? AND chat_id=?',
+      'feishu', c.app_id, c.installation_tenant, event.chat_id);
+    if (!chat || chat.chat_type !== 'p2p' || chat.state !== 'active') {
+      await record(chat?.id ?? null);
+      return toast('error', '仅支持在原私聊中解除绑定');
+    }
+    const subject = externalSubject(p2pEvent);
+    const identity = this.store.directory.identityOf(subject);
+    if (!identity || identity.id !== identityId) {
+      await record(String(chat.id));
+      return toast('error', '无权操作他人的绑定卡片');
+    }
+    if (identity.status !== 'active' || (identity.expires_at !== null && identity.expires_at <= this.clock())) {
+      await record(String(chat.id));
+      return { ...toast('info', '当前飞书账号已解除绑定'), card: { type: 'raw', data: unlinkedCard } };
+    }
+    try {
+      await this.bindings.unlink(p2pEvent);
+    } catch (error) {
+      await record(String(chat.id));
+      const code = errorCode(error);
+      if (code === 'external_binding_required') return { ...toast('info', '当前飞书账号已解除绑定'), card: { type: 'raw', data: unlinkedCard } };
+      return toast('error', managementFailure(code));
+    }
+    await record(String(chat.id));
+    return { ...toast('success', '已解除飞书绑定'), card: { type: 'raw', data: unlinkedCard } };
+  }
+  private bindConsoleUrl(connectorId: string): string {
+    if (!this.options.origin) return '';
+    return `${this.options.origin.replace(/\/+$/, '')}/#/identity/feishu?bind=${encodeURIComponent(connectorId)}`;
+  }
+  private cardSafeText(value: string): string {
+    return value.replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+  private async accountDisplayName(principalId: string): Promise<string> {
+    const proof = await githubProof(this.store, principalId);
+    if (proof?.login) return '@' + proof.login;
+    const user = this.store.directory.user(principalId);
+    if (user?.username && !user.username.startsWith('github:')) return user.username;
+    return '当前平台账户';
+  }
+  private async queueBindingPrompt(e: ChannelEvent, key: string, source: string, options?: { intro?: string }): Promise<string> {
+    const c = this.connectors.get(e.connector_id) ?? await this.connectorNow(e.connector_id);
+    const appName = String(c.app_name || '').trim() || '当前飞书机器人';
+    const enterprise = String(c.tenant_name || '').trim();
+    const orgName = c.owner_tenant ? tenantName(this.store, String(c.owner_tenant)) : null;
+    const scopeLine = orgName
+      ? `仅限组织 ${orgName} 内权限（超级管理员经此机器人也会剥离平台权限，仅使用你在该组织内的有效授权）`
+      : '全平台（按你在控制台实际获准的项目权限生效，绑定本身不会增加项目权限）';
+    const bindUrl = this.bindConsoleUrl(String(c.id));
+    const intro = options?.intro ? `${options.intro}\n\n` : '';
+    const plainLines = [
+      `${intro}请先绑定飞书个人身份：`,
+      `机器人：${appName}${enterprise ? `（${enterprise}）` : ''}`,
+      `权限范围：${scopeLine}`,
+      bindUrl
+        ? `1. 打开控制台绑定页（已自动锁定当前机器人），获取一次性 8 位绑定码（5 分钟有效）：\n${bindUrl}\n2. 回到本私聊直接发送该 8 位绑定码（例如 K7M9-P2XR）即可完成绑定。`
+        : '1. 登录控制台，进入「个人设置 → 我的飞书 → 创建个人绑定」，选择当前机器人生成一次性 8 位绑定码（5 分钟有效）。\n2. 回到本私聊直接发送该 8 位绑定码（例如 K7M9-P2XR）即可完成绑定。',
+      '支持本地账户与 GitHub 登录；绑定仅证明身份归属，不会增加项目权限。',
+    ];
+    const fallbackText = plainLines.join('\n\n');
+    if (!bindUrl) return this.queue(e, card(fallbackText), key, source);
+    const cardPayload: Json = {
+      schema: '2.0',
+      config: { width_mode: 'default', update_multi: true, enable_forward: false },
+      header: {
+        title: { tag: 'plain_text', content: '绑定飞书个人身份' },
+        subtitle: { tag: 'plain_text', content: enterprise ? `${appName} · ${enterprise}` : appName },
+        template: 'blue',
+        text_tag_list: [{ tag: 'text_tag', text: { tag: 'plain_text', content: orgName ? `仅限组织 ${orgName}` : '全平台' }, color: orgName ? 'orange' : 'blue' }],
+      },
+      body: {
+        elements: [
+          {
+            tag: 'markdown',
+            content: [
+              ...(options?.intro ? [this.cardSafeText(options.intro)] : []),
+              `**机器人**：${this.cardSafeText(appName)}${enterprise ? `（${this.cardSafeText(enterprise)}）` : ''}`,
+              `**权限范围**：${orgName ? `仅限 **${this.cardSafeText(orgName)}** 组织内权限（超级管理员经此机器人也会剥离平台权限）` : '全平台（按控制台实际获准的项目权限生效）'}`,
+              '1. 点击下方按钮前往控制台（已自动锁定当前机器人），获取一次性 **8 位绑定码**（5 分钟有效）。\n2. 回到本私聊直接发送该 8 位绑定码（例如 `K7M9-P2XR`）即可完成绑定。',
+            ].join('\n\n'),
+          },
+          {
+            tag: 'column_set', flex_mode: 'flow', horizontal_spacing: 'small',
+            columns: [{
+              tag: 'column', width: 'auto',
+              elements: [{
+                tag: 'button', type: 'primary', size: 'medium',
+                text: { tag: 'plain_text', content: '前往控制台获取绑定码' },
+                behaviors: [{ type: 'open_url', default_url: bindUrl }],
+              }],
+            }],
+          },
+          { tag: 'markdown', content: '支持本地账户与 GitHub 登录；绑定仅证明身份归属，不增加项目权限。', text_size: 'notation' },
+        ],
+      },
+    };
+    return this.queue(e, cardPayload, key, source, undefined, false, false, undefined, [], undefined, { rich_card: true, card_fallback: fallbackText });
+  }
+  private async queueBindingSuccessCard(e: ChannelEvent, result: { identity_id: string; principal_id: string }, key: string, source: string): Promise<string> {
+    const c = this.connectors.get(e.connector_id) ?? await this.connectorNow(e.connector_id);
+    const appName = String(c.app_name || '').trim() || '当前飞书机器人';
+    const enterprise = String(c.tenant_name || '').trim();
+    const orgName = c.owner_tenant ? tenantName(this.store, String(c.owner_tenant)) : null;
+    const accountName = await this.accountDisplayName(result.principal_id);
+    const scopeLine = orgName
+      ? `仅限 **${this.cardSafeText(orgName)}** 组织内权限（超级管理员经此机器人也会剥离平台权限）`
+      : '全平台（按你在控制台实际获准的项目权限生效，绑定本身不增加项目权限）';
+    let orgWarning = '';
+    if (c.owner_tenant) {
+      const proof = await githubProof(this.store, result.principal_id);
+      if (proof?.state === 'reauthorize') {
+        orgWarning = '\n\n⚠️ 你的 GitHub 授权已失效或需重新登录，请先在控制台用 GitHub 重新登录，否则无法核验该组织的仓库权限。';
+      } else {
+        let count = 0;
+        try { count = effectiveRepositories(this.store, confineActor(resolvePrincipalActor(this.store, result.principal_id, null, undefined, 'im'), String(c.owner_tenant))).length; }
+        catch { count = 0; }
+        if (!count) orgWarning = `\n\n⚠️ 当前账户在组织 **${this.cardSafeText(orgName!)}** 尚无可访问的项目；如需通过此机器人管理项目，请联系组织管理员授权或改用其他机器人。`;
+      }
+    }
+    const manageUrl = this.options.origin ? `${this.options.origin.replace(/\/+$/, '')}/#/identity/feishu` : '';
+    const bodyMd = [
+      `已将当前飞书账号绑定到平台账户 **${this.cardSafeText(accountName)}**。`,
+      `**机器人**：${this.cardSafeText(appName)}${enterprise ? `（${this.cardSafeText(enterprise)}）` : ''}\n**权限范围**：${scopeLine}${orgWarning}`,
+      '现在可以直接发送消息使用管理助手。如非本人操作，请立即点击下方「解除绑定」按钮或直接发送「解绑」。',
+    ].join('\n\n');
+    const fallbackText = `双端身份绑定成功。\n平台账户：${accountName}\n机器人：${appName}${enterprise ? `（${enterprise}）` : ''}\n权限范围：${orgName ? `仅限组织 ${orgName} 内权限（超管也会剥离平台权限）` : '全平台（按控制台实际获准的项目权限生效，绑定本身不增加项目权限）'}${orgWarning.replace(/\*\*/g, '')}\n如非本人操作，请立即发送「解绑」。`;
+    const actionColumns: Json[] = [{
+      tag: 'column', width: 'auto',
+      elements: [{
+        tag: 'button', type: 'danger', size: 'small',
+        text: { tag: 'plain_text', content: '如非本人，立即解绑' },
+        confirm: {
+          title: { tag: 'plain_text', content: '确认解除飞书绑定' },
+          text: { tag: 'plain_text', content: `解除后，当前飞书账号将不再关联到平台账户 ${accountName}，私聊管理助手与本私聊定时任务将立即停止。` },
+        },
+        behaviors: [{ type: 'callback', value: { card: 'binding:' + result.identity_id, act: 'unlink' } }],
+      }],
+    }];
+    if (manageUrl) {
+      actionColumns.push({
+        tag: 'column', width: 'auto',
+        elements: [{
+          tag: 'button', type: 'default', size: 'small',
+          text: { tag: 'plain_text', content: '查看绑定状态' },
+          behaviors: [{ type: 'open_url', default_url: manageUrl }],
+        }],
+      });
+    }
+    const cardPayload: Json = {
+      schema: '2.0',
+      config: { width_mode: 'default', update_multi: true, enable_forward: false },
+      header: {
+        title: { tag: 'plain_text', content: '双端身份绑定成功' },
+        subtitle: { tag: 'plain_text', content: enterprise ? `${appName} · ${enterprise}` : appName },
+        template: 'green',
+        text_tag_list: [{ tag: 'text_tag', text: { tag: 'plain_text', content: orgName ? `仅限组织 ${orgName}` : '全平台' }, color: orgName ? 'orange' : 'green' }],
+      },
+      body: {
+        elements: [
+          { tag: 'markdown', content: bodyMd },
+          { tag: 'column_set', flex_mode: 'flow', horizontal_spacing: 'small', columns: actionColumns },
+        ],
+      },
+    };
+    return this.queue(e, cardPayload, key, source, undefined, false, false, undefined, [], undefined, { rich_card: true, card_fallback: fallbackText });
+  }
+  private async queueWrongConnectorCard(e: ChannelEvent, detail: Json | undefined, key: string, source: string): Promise<string> {
+    const c = this.connectors.get(e.connector_id) ?? await this.connectorNow(e.connector_id);
+    const currentAppName = String(c.app_name || '').trim() || '当前机器人';
+    const targetAppName = typeof detail?.target_app_name === 'string' && detail.target_app_name.trim() ? detail.target_app_name.trim() : '';
+    const bindUrl = this.bindConsoleUrl(String(c.id));
+    const lead = targetAppName
+      ? `这条绑定码不是为当前机器人生成的（它属于全平台机器人「${targetAppName}」）。`
+      : '这条绑定码不是为当前机器人生成的。';
+    const plainText = `${lead}\n\n原绑定码未被消费：请切换回目标机器人的私聊发送，或为当前机器人（${currentAppName}）重新生成 8 位绑定码。${bindUrl ? `\n${bindUrl}` : '\n请前往控制台「个人设置 → 我的飞书 → 创建个人绑定」选择当前机器人重新生成。'}`;
+    if (!bindUrl) return this.queue(e, card(plainText), key, source);
+    const cardPayload: Json = {
+      schema: '2.0',
+      config: { width_mode: 'default', update_multi: true, enable_forward: false },
+      header: {
+        title: { tag: 'plain_text', content: '绑定码与当前机器人不匹配' },
+        subtitle: { tag: 'plain_text', content: currentAppName },
+        template: 'orange',
+      },
+      body: {
+        elements: [
+          { tag: 'markdown', content: `${this.cardSafeText(lead)}\n\n原绑定码未被消费：请切换回目标机器人的私聊发送，或点击下方按钮直接为当前机器人（**${this.cardSafeText(currentAppName)}**）生成新的 8 位绑定码。` },
+          {
+            tag: 'column_set', flex_mode: 'flow', horizontal_spacing: 'small',
+            columns: [{
+              tag: 'column', width: 'auto',
+              elements: [{
+                tag: 'button', type: 'primary', size: 'medium',
+                text: { tag: 'plain_text', content: '为当前机器人生成绑定码' },
+                behaviors: [{ type: 'open_url', default_url: bindUrl }],
+              }],
+            }],
+          },
+        ],
+      },
+    };
+    return this.queue(e, cardPayload, key, source, undefined, false, false, undefined, [], undefined, { rich_card: true, card_fallback: plainText });
+  }
+  private async markMessageSensitive(e: ChannelEvent): Promise<void> {
+    if (!e.message_id || !e.chat_id) return;
+    const chat = await channelGet(this.store, 'SELECT id FROM channel_chats WHERE provider=? AND app_id=? AND installation_tenant=? AND chat_id=?',
+      e.provider, e.app_id, e.installation_tenant, e.chat_id);
+    if (chat) await channelRun(this.store, 'UPDATE channel_messages SET sensitive=1 WHERE chat_id=? AND message_id=?', chat.id, e.message_id);
   }
   /**
    * A start request notice (#933) to each person's own private chats with the bot, through an application of the repository's
@@ -1078,30 +1336,45 @@ export class ChannelService {
     if (e.kind === 'card') return fail(409, 'channel_card_stale');
     // No /chat or /project syntax (#312): anything else is natural language for the assistant.
     const content = (e.command_text ?? e.content).trim();
-    const reply = (message: string, link?: string) => this.queue(e, card(message, link), row.id + ':reply', row.id);
-    const consoleCode = /^(?:绑定|\/bind)\s+(FSB-[A-Za-z0-9]{8,})$/.exec(content);
-    if (consoleCode) {
-      // The console issued this code for the chosen bot; this private-chat message is the proof, so one message binds.
-      await this.bindings.redeem(consoleCode[1]!, e);
-      await reply('双端身份绑定成功。这个飞书账号已绑定到你在控制台登录的平台账户；绑定本身不会增加项目权限。');
-    } else if (['绑定', '/bind', '重新认证', '/reauth'].includes(content)) {
-      const binding = await this.bindings.begin(e);
-      await reply('飞书身份认证字符串（五分钟内有效，仅可使用一次）：\n' + binding.code + '\n请在控制台「个人设置 → 我的飞书」选择本机器人，粘贴认证字符串，核对当前平台账户后确认绑定。请勿转发认证字符串。可使用本地账户或 GitHub 登录，绑定不会授予项目权限。' + (this.options.origin ? '\n也可打开下方链接，登录后回到原私聊确认。' : ''),
-        this.options.origin ? this.options.origin + '/auth/channels/start?challenge=' + binding.challenge : undefined);
-    } else if (/^(确认绑定|\/confirm) /.test(content)) {
-      await this.bindings.confirm(e, content.slice(content.indexOf(' ') + 1).trim()); await reply('双端身份绑定成功。项目权限仍由统一授权服务决定。');
-    } else if (['解绑', '/unbind'].includes(content)) {
+    const lower = content.toLowerCase();
+    const reply = (message: string, link?: string, label?: string) => this.queue(e, card(message, link, undefined, label), row.id + ':reply', row.id);
+    const explicitCode = /^(?:\/bind|\/reauth)\s+(\S.*)$/i.exec(content) ?? /^(?:绑定|重新绑定|重新认证)\s+([A-Za-z0-9\-－—_\s]+)$/i.exec(content);
+    if (explicitCode) {
+      // Explicit prefixed short code works for both first-time binding and rebinding an already-bound account.
+      await this.markMessageSensitive(e);
+      const bound = await this.bindings.redeem(explicitCode[1]!.trim(), e);
+      await this.queueBindingSuccessCard(e, bound, row.id + ':reply', row.id);
+    } else if (['绑定', '/bind', '重新绑定', '重新认证', '/reauth'].includes(lower)) {
+      if (e.chat_type !== 'p2p') fail(403, 'binding_private_chat_required');
+      await this.queueBindingPrompt(e, row.id + ':reply', row.id);
+    } else if (['解绑', '/unbind'].includes(lower)) {
       await this.bindings.unlink(e); await reply('已解绑。后续消息和旧卡片将重新检查当前身份。');
-    } else if (['身份', '/identity'].includes(content)) {
+    } else if (['身份', '/identity'].includes(lower)) {
       if (e.chat_type !== 'p2p') fail(403, 'binding_private_chat_required');
       const principal = await this.bindings.identities.resolveExternalPrincipal(this.bindings.credential(e));
-      await reply(principal ? '此飞书身份已绑定。授权与绑定列表请登录后台身份页查看；发送“重新认证”可重新证明双端。' : '尚未绑定。请发送“绑定”。');
+      if (principal) {
+        const accountName = await this.accountDisplayName(principal);
+        const c = this.connectors.get(e.connector_id) ?? await this.connectorNow(e.connector_id);
+        const orgName = c.owner_tenant ? tenantName(this.store, String(c.owner_tenant)) : null;
+        await reply(`此飞书身份已绑定到平台账户 ${accountName}（${orgName ? `仅限组织 ${orgName} 内权限` : '全平台权限范围'}）。发送「绑定」或「重新绑定 <8位码>」可重新绑定，发送「解绑」可解除关联。`, this.options.origin ? `${this.options.origin.replace(/\/+$/, '')}/#/identity/feishu` : undefined, '查看绑定状态');
+      } else {
+        await this.queueBindingPrompt(e, row.id + ':reply', row.id, { intro: '当前飞书账号尚未绑定平台账户。' });
+      }
     } else {
       const chat = (await channelGet(this.store, 'SELECT * FROM channel_chats WHERE provider=? AND app_id=? AND installation_tenant=? AND chat_id=?', e.provider,e.app_id,e.installation_tenant,e.chat_id));
       // A bound group is served by its service role; legacy employees no longer receive messages.
       const binding = chat && e.chat_type==='group' ? await this.serviceBindings.active(chat.id) : undefined;
       if(e.chat_type==='p2p'){
         if(!chat)return fail(403,'channel_chat_not_found');
+        const principal = await this.bindings.identities.resolveExternalPrincipal(this.bindings.credential(e));
+        // Unbound private chat accepts bare 8-char binding codes directly without requiring a prefix;
+        // bound users keep ordinary messages free of accidental short-code matches.
+        if (!principal && (normalizeBindingCode(content) !== null || /^[A-Za-z0-9]{4}[\s\-－—]+[A-Za-z0-9]{4}$/.test(content))) {
+          await this.markMessageSensitive(e);
+          const bound = await this.bindings.redeem(content, e);
+          await this.queueBindingSuccessCard(e, bound, row.id + ':reply', row.id);
+          await channelRun(this.store, "UPDATE channel_inbox SET state='completed' WHERE id=?", row.id); return;
+        }
         // While a GitHub check for the chat's owner runs (#846), its later messages wait behind the first, in order.
         if(this.business.has(chat.id)){await channelRun(this.store, "UPDATE channel_inbox SET state='queued' WHERE id=?",row.id);return;}
         await this.personalMessage(row,e,chat,content);return;
@@ -1125,7 +1398,7 @@ export class ChannelService {
         }).catch(error=>console.error('[channels] group message failure not recorded:',errorCode(error))).finally(()=>this.business.delete(chat.id));
         this.business.set(chat.id,work);return;
       }
-      await reply('本群尚未绑定群聊助手。已绑定飞书的维护人可以在控制台「个人设置 → 我的飞书」点击「创建群绑定」为本群配置项目范围、权限、模型与提示词；个人绑定请在私聊发送“绑定”。');
+      await reply('本群尚未绑定群聊助手。已绑定飞书的维护人可以在控制台「个人设置 → 我的飞书」点击「创建群绑定」为本群配置项目范围、权限、模型与提示词；个人绑定请在机器人私聊发送任意消息或「绑定」。');
     }
     await channelRun(this.store, "UPDATE channel_inbox SET state='completed' WHERE id=?", row.id);
   }
@@ -1816,7 +2089,24 @@ export class ChannelService {
           const e = this.store.secrets.open(row.payload, 'channel-event:' + row.id) as unknown as ChannelEvent;
           // A group message nobody addressed to the bot fails silently: only the inbox record keeps the fault.
           if (e.chat_type === 'group' && !e.addressed && !directMention(e)) continue;
-          try { this.source(e); await this.queue(e, card(e.chat_type==='p2p'?managementFailure(errorCode(error)):'未执行或无法展示：' + errorCode(error) + '。请登录后台检查；绑定需在私聊发起。', this.url()), row.id + ':error', row.id); } catch { /* An uninstalled connector cannot send. */ }
+          try {
+            this.source(e);
+            const code = errorCode(error);
+            if (e.chat_type === 'p2p') {
+              if (code === 'external_binding_required') {
+                await this.queueBindingPrompt(e, row.id + ':error', row.id);
+              } else if (code === 'binding_wrong_connector') {
+                await this.queueWrongConnectorCard(e, error instanceof HttpError ? error.detail : undefined, row.id + ':error', row.id);
+              } else if (['binding_code_invalid', 'binding_expired', 'binding_replayed', 'binding_superseded', 'binding_session_changed'].includes(code)) {
+                const bindUrl = this.bindConsoleUrl(e.connector_id);
+                await this.queue(e, card(managementFailure(code), bindUrl || undefined, undefined, '前往控制台获取绑定码'), row.id + ':error', row.id);
+              } else {
+                await this.queue(e, card(managementFailure(code), this.url()), row.id + ':error', row.id);
+              }
+            } else {
+              await this.queue(e, card('未执行或无法展示：' + code + '。请登录后台检查；绑定需在私聊发起。', this.url()), row.id + ':error', row.id);
+            }
+          } catch { /* An uninstalled connector cannot send. */ }
         }
       }
       if (this.stopped) return;

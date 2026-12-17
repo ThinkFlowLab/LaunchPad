@@ -24,10 +24,12 @@ function currentRoleText() {
 }
 // Sign in again and come back to this address: GitHub sign-in returns to #/identity, so the hash is kept for one boot.
 function rememberSessionReturn() { try { sessionStorage.setItem(sessionReturnKey, location.hash); } catch {} }
-// The sign-in screen's GitHub link only keeps a group's binding address (#21). Any other address there belongs to a page
-// the account that signs in next may not be allowed to open, so it is not restored after the callback.
+// The sign-in screen's GitHub link only keeps Feishu group binding (#21) or personal binding (?bind=<connector_id>, #112)
+// deep links. Any other address belongs to a page the next signed-in account may not be allowed to open, so it is not restored.
 function rememberGroupDeepLink() {
-  if (/^#\/identity\/feishu\/groups(?:\/|$)/.test(location.hash)) rememberSessionReturn();
+  if (/^#\/identity\/feishu\/groups(?:\/|$)/.test(location.hash) || /^#\/identity\/feishu\?bind=[a-f0-9]{48}$/.test(location.hash)) {
+    rememberSessionReturn();
+  }
 }
 async function signInAgain() {
   rememberSessionReturn();

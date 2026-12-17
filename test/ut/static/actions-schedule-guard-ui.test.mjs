@@ -407,3 +407,92 @@ test('actions schedule guard UI shows a workflow disabled on GitHub with its sta
   assert.match(txt, /托管就绪 1 条 · 黑名单已排除 0 条 · GitHub 上已停用 1 条 · 暂不可托管 0 条/);
   assert.match(txt, /gaia-nightly-schedule\.yml · 周期 2026-12-15T20:00:00\.000Z · 已跳过\s*（该 workflow 在 GitHub 上已停用，未补触发）/);
 });
+
+test('actions schedule guard UI flags concurrency.queue: max next to cancel-in-progress and offers the latest-only snippet', async () => {
+  const ctx = loadGuardModule();
+  const panel = makeElement('div');
+  const queueMaxMessage = '检测到 concurrency.queue 为 max 或表达式：等待中的运行全部保留（最多 100 个），不会被更新的运行顶掉。';
+  const workflow = (path, extra) => ({
+    workflow_path: path,
+    workflow_basename: path.split('/').pop(),
+    workflow_name: path.split('/').pop(),
+    crons: ['0 16 * * *'],
+    invalid_crons: [],
+    has_workflow_dispatch: true,
+    required_inputs_missing_default: [],
+    event_branch_mismatch_jobs: [],
+    has_concurrency: true,
+    concurrency_group: 'nightly-${{ github.ref_name }}',
+    cancel_in_progress: 'false',
+    concurrency_queue: 'unset',
+    has_schedule_guard: true,
+    parse_error: null,
+    excluded: false,
+    github_state: 'active',
+    github_state_at: null,
+    readiness: 'ready',
+    readiness_reason: '已纳管',
+    recommendations: [],
+    next_cycle_at: '2026-12-17T16:00:00.000Z',
+    latest_dispatch: null,
+    ...extra,
+  });
+  const payload = {
+    project_id: '101',
+    revision: 'rev-asg-3',
+    settings: { enabled: true, grace_minutes: 15, cancel_late_duplicate: true, excluded_workflows: [], revision: 1 },
+    preflight: { project_enabled: true, guard_enabled: true, capability_ceiling: 'issue', ready_for_dispatch: true, blockers: [], warnings: [] },
+    scan: { default_branch: 'main', last_scanned_sha: null, last_scanned_at: '2026-12-16T20:00:00.000Z', scan_needed: false, last_error: null },
+    summary: { total_workflows: 4, ready_workflows: 4, excluded_workflows: 0, github_disabled_workflows: 0, ineligible_workflows: 0, warnings_count: 3 },
+    workflows: [
+      workflow('.github/workflows/nightly.yml', {
+        concurrency_queue: 'max',
+        recommendations: [{ code: 'concurrency_queue_max', severity: 'warn', message: queueMaxMessage }],
+      }),
+      workflow('.github/workflows/both.yml', {
+        cancel_in_progress: 'true',
+        concurrency_queue: 'max',
+        recommendations: [
+          { code: 'concurrency_cancel_in_progress_true', severity: 'warn', message: '检测到 concurrency.cancel-in-progress 为 true' },
+          { code: 'concurrency_queue_max', severity: 'warn', message: queueMaxMessage },
+        ],
+      }),
+      workflow('.github/workflows/dynamic.yml', {
+        concurrency_queue: 'expression',
+        recommendations: [{ code: 'concurrency_queue_max', severity: 'warn', message: queueMaxMessage }],
+      }),
+      workflow('.github/workflows/single.yml', { concurrency_queue: 'single' }),
+    ],
+    dispatches: [],
+    cancels: [],
+  };
+  ctx.renderActionsScheduleGuard(panel, {
+    project: '101',
+    read: async () => payload,
+    command: async () => {},
+    busy: () => false,
+    invalidate: () => false,
+    active: () => true,
+  });
+  await new Promise(resolve => setImmediate(resolve));
+
+  const cardOf = path => findAll(panel, n => n.dataset?.workflowPath === path)[0];
+  const concurrencyOf = path => {
+    const card = cardOf(path);
+    const index = findAll(card, n => n.tagName === 'DT').findIndex(dt => dt.textContent === '并发策略');
+    return findAll(card, n => n.tagName === 'DD')[index]?.textContent;
+  };
+  assert.equal(concurrencyOf('.github/workflows/nightly.yml'), '风险：queue: max，等待中的运行不会被新的顶掉，可能堆积（group: nightly-${{ github.ref_name }}）');
+  assert.equal(concurrencyOf('.github/workflows/both.yml'), '风险：已设为 cancel-in-progress: true 和 queue: max（group: nightly-${{ github.ref_name }}）');
+  assert.equal(concurrencyOf('.github/workflows/dynamic.yml'), '注意：queue 使用表达式，可能为 max（group: nightly-${{ github.ref_name }}）');
+  assert.equal(concurrencyOf('.github/workflows/single.yml'), '安全：cancel-in-progress: false（group: nightly-${{ github.ref_name }}）');
+
+  // The queue warning sits with the recommendations and opens the snippet fold, whose concurrency block is the latest-only one.
+  const nightly = cardOf('.github/workflows/nightly.yml');
+  assert.ok(findAll(nightly, n => n.tagName === 'P' && n.textContent === queueMaxMessage && /asg-alert-warn/.test(n.className)).length);
+  const snippet = findAll(nightly, n => n.tagName === 'PRE')[0]?.textContent || '';
+  assert.match(snippet, /concurrency:\n {2}group: nightly-\$\{\{ github\.ref_name \}\}.*\n {2}cancel-in-progress: false.*\n {2}# 不加 queue: max/);
+  assert.doesNotMatch(snippet, /^\s*queue:/m);
+  assert.equal(findAll(cardOf('.github/workflows/both.yml'), n => n.tagName === 'P' && n.textContent === queueMaxMessage).length, 1);
+  assert.equal(findAll(cardOf('.github/workflows/single.yml'), n => n.tagName === 'DETAILS').length, 0);
+});

@@ -21,7 +21,7 @@
 | [`manager-dispatch.md`](manager-dispatch.md) | 默认 Manager 分派提示词（按六大场景分章，每章含 Mermaid 流程图与边界准则，见[角色配置与规则](../features/roles-and-rules.md#3-manager-流程提示词与常设规则)） |
 | [`manager-flows.md`](manager-flows.md) | 管理助手讲解与修改协作流程指引（先展示修改前后对比流程图，确认后再通过 `manager.update` 写回） |
 | [`actions-failures.md`](actions-failures.md) | Actions 失败运行排查、查重与提报指引 |
-| [`late-schedules.md`](late-schedules.md) | 定时 workflow 长期延迟时的优化推荐及 `workflow_dispatch` 改造示例（见[定时任务](../features/schedules-and-notifications.md#2-项目定时任务)） |
+| [`late-schedules.md`](late-schedules.md) | 定时 workflow 长期延迟时的优化推荐及 `workflow_dispatch` 改造示例，以及周期性 workflow 的并发建议（按分支分组、`cancel-in-progress: false`、不加 `queue: max`；见[定时任务](../features/schedules-and-notifications.md#2-项目定时任务)） |
 | [`onboarding.md`](onboarding.md) | 管理助手仓库接入指引（只读分析 → 仓库画像与提问 → 启动/申请启动 → 应用配置） |
 | [`memory-consolidation.md`](memory-consolidation.md) | 全平台夜间自动记忆整理提示词（自由深读全量历史、多分支并存不误删、去重纠偏与允许删除、维护 `INDEX.md`、零外部副作用） |
 | [`caretaking-evaluate.md`](caretaking-evaluate.md) | 仓库概览与日常看护只读评估提示词（6 维 L1–L5 健康评分、强证据不足项与稳定指纹、活跃目标进度与关联 Issue/PR 归集、严格只读可信基准分支） |

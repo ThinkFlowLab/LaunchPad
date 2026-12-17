@@ -1,6 +1,7 @@
 import type { Store, Row } from '../storage/database.js';
 import type { Queryable } from '../db/database.js';
-import { assertCurrent, authorize, changeAuthority, holdsInTenant, listEffectiveProjectAccess, narrowActor, resolvePrincipalActor, restrictActor, revision, type ActorContext } from '../identity/authorization.js';
+import { assertCurrent, authorize, changeAuthority, confineActor, effectiveRepositories, holdsInTenant, listEffectiveProjectAccess, narrowActor, resolvePrincipalActor, restrictActor, revision, type ActorContext } from '../identity/authorization.js';
+import { githubProof } from '../identity/github.js';
 import type { DirectoryGrant } from '../identity/directory.js';
 import { digest, fail, fields, HttpError, object, randomId, text, type Json } from '../core/security.js';
 import { defaultGroupAssistantPrompt, defaultSharedModel, groupAssistant, managementAssistant, modelGaps, modelServes, readServiceRole, repositoryAssistant, serviceHarnesses, serviceRole } from '../service-roles/roles.js';
@@ -13,7 +14,7 @@ import { commands } from '../management/catalog.js';
 import { BOARD_MANAGEMENT_COMMAND_SET, BOARD_MANAGEMENT_QUERY_SET } from '../public-board/management.js';
 import type { ChannelEmployees } from './employees.js';
 import type { ChannelEvent } from './types.js';
-import { tenantName } from './applications.js';
+import { applicationVisible, tenantName } from './applications.js';
 import { chatProfile } from './profiles.js';
 import { clearChatTopicSummaries } from './ledger.js';
 import { deleteConsolidationScope } from '../memory/consolidation-storage.js';
@@ -943,20 +944,24 @@ export class ChannelServiceBindings {
     // The enabled Feishu apps the actor has an active binding through.
     const bound = new Set(this.store.directory.identities(actor.principal_id).filter(i => i.provider === 'feishu' && i.host === 'open.feishu.cn' &&
       i.status === 'active' && (i.expires_at === null || i.expires_at > Date.now())).map(i => i.connector));
-    const connectors = (await channelAll(this.store, "SELECT id,owner_tenant,app_id FROM channel_connectors WHERE provider='feishu' AND enabled=1"))
-      .filter(c => bound.has(c.id + ':' + c.app_id)).map(c => ({ id: c.id, owner_tenant: c.owner_tenant }));
-    if (!connectors.length) return { chats: [], errors: [], status: 'binding_required', next_after: null };
     const tenants = this.store.directory.tenants().filter(t => holdsInTenant(actor, 'config.write', t.id)).map(t => t.id);
-    const eligible = connectors.filter(c => c.owner_tenant ? tenants.includes(c.owner_tenant) : tenants.length > 0);
-    if (!eligible.length) return { chats: [], errors: [], status: 'scope_required', next_after: null };
-    if (only !== undefined) await this.assertCandidate(actor, only, eligible.map(c => String(c.id)));
-    const rows = only === undefined
-      ? await channelAll(this.store, `SELECT h.id FROM channel_chats h JOIN channel_connectors c ON c.id=h.connector_id
+    let rows: Row[];
+    if (only !== undefined) {
+      const single = await this.checkSingleCandidate(actor, only, bound, tenants);
+      if (single) return single;
+      rows = await channelAll(this.store, 'SELECT id FROM channel_chats WHERE id=?', only);
+    } else {
+      const connectors = (await channelAll(this.store, "SELECT id,owner_tenant,app_id FROM channel_connectors WHERE provider='feishu' AND enabled=1"))
+        .filter(c => bound.has(c.id + ':' + c.app_id)).map(c => ({ id: c.id, owner_tenant: c.owner_tenant }));
+      if (!connectors.length) return { chats: [], errors: [], status: 'binding_required', next_after: null };
+      const eligible = connectors.filter(c => c.owner_tenant ? tenants.includes(c.owner_tenant) : tenants.length > 0);
+      if (!eligible.length) return { chats: [], errors: [], status: 'scope_required', next_after: null };
+      rows = await channelAll(this.store, `SELECT h.id FROM channel_chats h JOIN channel_connectors c ON c.id=h.connector_id
       WHERE h.id>? AND h.connector_id =ANY(?::text[]) AND h.chat_type='group' AND h.state='active'
       AND h.provider=c.provider AND h.app_id=c.app_id AND h.installation_tenant=c.installation_tenant
       AND NOT EXISTS (SELECT 1 FROM channel_service_bindings b WHERE b.chat_id=h.id)
-      ORDER BY h.id LIMIT ?`, after, eligible.map(c => c.id), candidateBatchSize + 1)
-      : await channelAll(this.store, 'SELECT id FROM channel_chats WHERE id=?', only);
+      ORDER BY h.id LIMIT ?`, after, eligible.map(c => c.id), candidateBatchSize + 1);
+    }
     if (this.checkingCandidates) fail(429, 'channel_candidate_check_busy');
     this.checkingCandidates = true;
     try {
@@ -1009,23 +1014,45 @@ export class ChannelServiceBindings {
     } finally { this.checkingCandidates = false; }
   }
   /**
-   * Why one linked group cannot be configured from its join card (#21). Every answer is final for that chat: the page
-   * never falls back to listing other groups, so a forwarded link cannot be used to browse someone else's groups.
+   * Resolves one linked group from its join card (#21, #112). Every answer is final for that chat: the page never falls
+   * back to listing other groups. When the actor has not yet completed personal Feishu binding for this single group's
+   * visible app, returns `status: 'binding_required'` with that app's metadata so the page can complete binding in place;
+   * for an organization app invisible to this actor, returns bare `403 external_binding_required` without disclosing app info.
    */
-  private async assertCandidate(actor: ActorContext, id: string, eligible: string[]): Promise<void> {
+  private async checkSingleCandidate(actor: ActorContext, id: string, bound: Set<string>, tenants: string[]): Promise<Json | null> {
     const chat = await channelGet(this.store, 'SELECT * FROM channel_chats WHERE id=?', id) ?? fail(404, 'channel_chat_not_found');
     if (chat.chat_type !== 'group') fail(400, 'channel_service_binding_group_required');
     if (chat.state !== 'active') fail(409, 'channel_employee_source_inactive');
     if (await this.get(id)) fail(409, 'channel_service_binding_exists');
-    if (!await channelGet(this.store, 'SELECT 1 FROM channel_connectors WHERE id=? AND enabled=1', chat.connector_id))
-      fail(409, 'channel_employee_source_inactive');
-    if (eligible.includes(String(chat.connector_id))) return;
-    // The connector is enabled but the actor holds no config.write in its organization: distinguish a missing personal
-    // Feishu identity from a missing project authority, so the page can point at the step that is actually missing.
-    const linked = await channelGet(this.store, `SELECT 1 FROM external_identities WHERE connector=? AND principal_id=? AND provider='feishu'
-      AND host='open.feishu.cn' AND status='active' AND (expires_at IS NULL OR expires_at>?)`,
-      `${chat.connector_id}:${chat.app_id}`, actor.principal_id, new Date().toISOString());
-    fail(403, linked ? 'capability_forbidden' : 'external_binding_required');
+    const connector = await channelGet(this.store, 'SELECT id,app_id,app_name,tenant_name,owner_tenant,enabled FROM channel_connectors WHERE id=? AND enabled=1', chat.connector_id) ?? fail(409, 'channel_employee_source_inactive');
+    const isBound = bound.has(`${connector.id}:${connector.app_id}`);
+    if (!isBound) {
+      if (!applicationVisible(this.store, actor.principal_id, connector)) fail(403, 'external_binding_required');
+      const proof = await githubProof(this.store, actor.principal_id);
+      let hasOrgProjects = true;
+      if (connector.owner_tenant) {
+        try {
+          const confined = confineActor(resolvePrincipalActor(this.store, actor.principal_id, null, undefined, 'web'), String(connector.owner_tenant));
+          hasOrgProjects = effectiveRepositories(this.store, confined).length > 0;
+        } catch { hasOrgProjects = false; }
+      }
+      return {
+        chats: [], errors: [], status: 'binding_required', next_after: null,
+        binding_application: {
+          connector_id: String(connector.id),
+          app_id: String(connector.app_id),
+          app_name: String(connector.app_name || ''),
+          tenant_name: String(connector.tenant_name || ''),
+          organization: connector.owner_tenant ? tenantName(this.store, String(connector.owner_tenant)) : null,
+          has_org_projects: hasOrgProjects,
+          github_proof_state: proof?.state ?? null,
+          chat_url: 'https://applink.feishu.cn/client/bot/open?appId=' + encodeURIComponent(String(connector.app_id)),
+        },
+      };
+    }
+    const hasScope = connector.owner_tenant ? tenants.includes(String(connector.owner_tenant)) : tenants.length > 0;
+    if (!hasScope) fail(403, 'capability_forbidden');
+    return null;
   }
 }
 /** Only an authorization refusal means "no"; a changed authorization or a server fault still propagates. */

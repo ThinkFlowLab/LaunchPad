@@ -1,3 +1,5 @@
+import { groupIssueFindings, missingDetails } from './issue-missing.js';
+
 // Titles and commit messages have their own contract, separate from review/comment templates.
 export function shortTitle(value: string, limit = 160): string {
   const text = value.replace(/\s+/g, ' ').trim();
@@ -162,10 +164,6 @@ const sortPending = (items: PendingItem[]) => {
 const groupDetails = (label: string, body: string, open = false) =>
   `<details${open ? ' open' : ''}>\n<summary><strong>${label}</strong></summary>\n\n${body}\n\n</details>`;
 const dedupeKey = (value: string) => value.replace(/[`*_#]/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
-// Missing-item dedupe compares whole normalized phrases (case/full-width/punctuation/whitespace ignored), never substrings:
-// "id"/"width", "URL"/"URL 有效期" or "配置"/"配置文件示例" are distinct items, while a single character stays valid.
-const missingTokenKey = (value: unknown) => String(value ?? '').normalize('NFKC').toLowerCase().replace(/[`*_#]/g, '').replace(/[^\p{L}\p{N}]+/gu, '');
-const contentKeys = (...values: unknown[]) => [...new Set(values.map(missingTokenKey).filter(Boolean))];
 
 // The summary comment (#7, #81): a readable conclusion first, then findings grouped by state in native GitHub <details>
 // sections whose summaries keep their counts. The old single-argument fields still render readably when structured data is
@@ -244,28 +242,7 @@ export function summaryComment(o: {
       parts.push(groupDetails(w.skipped(skipped.length), skipped.map(item => `- \`${item.path}\`${w.sep}${item.reason}`).join('\n')));
     }
   } else {
-    const missingItems: Array<{ texts: string[]; items: PendingItem[]; keys: Set<string> }> = [];
-    const missingFindingRefs = new Set<PendingItem>();
-    const matchingMissing = (keys: string[]) => missingItems.find(entry => keys.some(key => entry.keys.has(key)));
-    const addMissingKeys = (entry: { keys: Set<string> }, keys: string[]) => keys.forEach(key => entry.keys.add(key));
-    const pushMissingText = (text: string) => {
-      const keys = contentKeys(text); if (!keys.length) return;
-      const match = matchingMissing(keys);
-      if (match) { if (!match.texts.some(existing => missingTokenKey(existing) === missingTokenKey(text))) match.texts.push(text); addMissingKeys(match, keys); return; }
-      missingItems.push({ texts: [text], items: [], keys: new Set(keys) });
-    };
-    const pushMissingItem = (item: PendingItem) => {
-      const ownKeys = contentKeys(item.title, item.body);
-      const keys = ownKeys.length ? ownKeys : contentKeys(item.human_action);
-      const match = keys.length ? matchingMissing(keys) : undefined;
-      if (match) { if (!match.items.includes(item)) match.items.push(item); addMissingKeys(match, keys); }
-      else missingItems.push({ texts: [], items: [item], keys: new Set(keys) });
-      missingFindingRefs.add(item);
-    };
-    for (const text of decision?.missing_items || []) if (String(text).trim()) pushMissingText(String(text).trim());
-    for (const item of uniquePending) {
-      if (item.requires_human_decision === true && (needsInfo || (decision?.missing_items?.length ?? 0) > 0)) pushMissingItem(item);
-    }
+    const { missingItems, confirmedFindings } = groupIssueFindings(uniquePending, decision?.missing_items || [], needsInfo);
     const confirmed: Array<{ title?: string; body?: string; url?: string; severity?: string }> = [];
     const confirmedKeys = new Set<string>();
     const pushConfirmed = (item: { title?: string; body?: string; url?: string; severity?: string }) => {
@@ -274,8 +251,7 @@ export function summaryComment(o: {
       confirmedKeys.add(key);
       confirmed.push(item);
     };
-    for (const item of uniquePending) {
-      if (missingFindingRefs.has(item)) continue;
+    for (const item of confirmedFindings) {
       pushConfirmed({ title: issueTitle(item, w), body: String(item.body || '').trim() === issueTitle(item, w) ? '' : String(item.body || '').trim(), url: item.url || undefined, severity: item.severity || undefined });
     }
     if (decision?.context) pushConfirmed({ title: w.background, body: decision.context });
@@ -292,21 +268,9 @@ export function summaryComment(o: {
     if (missingItems.length) {
       const rows = missingItems.flatMap(entry => {
         const firstItem = entry.items[0];
-        if (!firstItem) return entry.texts[0] ? [`- ${entry.texts[0]}`] : [];
-        const title = entry.items.map(item => plainTitle(item.title) || plainTitle(item.human_action)).find(Boolean) || entry.texts[0] || issueTitle(firstItem, w);
-        const seen = new Set<string>(), seenRaw = new Set([String(title).trim()]);
-        const titleKey = missingTokenKey(title); if (titleKey) seen.add(titleKey);
-        const extra = [
-          ...entry.texts,
-          ...entry.items.flatMap(item => [item.title, item.human_action, item.body]),
-        ].filter(value => {
-          const text = String(value ?? '').trim(); if (!text) return false;
-          const key = missingTokenKey(text);
-          if (key ? seen.has(key) : seenRaw.has(text)) return false;
-          if (key) seen.add(key); else seenRaw.add(text);
-          return true;
-        });
-        return bullet(w, { ...firstItem, title, body: extra.join('\n\n') || firstItem.body }, { forceDetail: true });
+        if (!firstItem) return entry.text ? [`- ${entry.text}`] : [];
+        const title = entry.items.map(item => plainTitle(item.title) || plainTitle(item.human_action)).find(Boolean) || entry.text || issueTitle(firstItem, w);
+        return bullet(w, { ...firstItem, title, body: missingDetails(entry, title) || firstItem.body }, { forceDetail: true });
       });
       parts.push(groupDetails(w.missing(missingItems.length), rows.join('\n'), true));
     }

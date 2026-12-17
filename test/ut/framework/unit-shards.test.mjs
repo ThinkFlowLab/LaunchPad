@@ -6,7 +6,7 @@ import { availableParallelism } from 'node:os';
 import { resolve, join } from 'node:path';
 import { parse } from 'yaml';
 import { defaultTestFiles, discoverSets, planShards, loadWeights } from '../../framework/test-plan.mjs';
-import { mergeReports, candidateWeights, summarizeReports, writeResults, readReports } from '../../framework/unit-shards.mjs';
+import { unitGatePlan, mergeReports, candidateWeights, summarizeReports, writeResults, readReports } from '../../framework/unit-shards.mjs';
 
 function fixture(t) {
   mkdirSync('.tmp', { recursive: true });
@@ -198,11 +198,36 @@ test('the real runner executes both shards, reports exact coverage and rejects m
   assert.equal(summary.metrics.find(metric => metric.name === 'pass').value, 4);
 });
 
-test('the workflow keeps the unit gate dependent on two four-worker shards and preserves failure evidence', () => {
+test('PR and queue require four complete reports even if the two Nightly reports cover all files', t => {
+  const { sets, files } = fixture(t);
+  const nightly = unitGatePlan(sets, 'schedule'), pr = unitGatePlan(sets, 'pull_request');
+  assert.equal(nightly.shards.length, 2);
+  assert.equal(pr.shards.length, 4);
+  assert.deepEqual(unitGatePlan(sets, 'workflow_dispatch'), nightly);
+  assert.deepEqual(unitGatePlan(sets, 'merge_group'), pr);
+  const full = reports(pr);
+  assert.equal(mergeReports(pr, full).counts.pass, files.length);
+  assert.equal(mergeReports(nightly, reports(nightly)).counts.pass, files.length);
+  assert.throws(() => mergeReports(pr, reports(nightly)), /different corpus or weights/);
+  assert.throws(() => mergeReports(nightly, full), /different corpus or weights/);
+  for (const missing of full) {
+    const partial = full.filter(row => row !== missing);
+    assert.throws(() => mergeReports(pr, partial), /missing shard reports/);
+    assert.equal(summarizeReports(pr, partial).complete, false);
+  }
+  const replacement = reports(pr, 2)[3];
+  assert.deepEqual(mergeReports(pr, [...full, replacement]).shards.map(shard => shard.attempt), [1, 1, 1, 2]);
+});
+
+test('the workflow keeps the unit gate dependent on all four-worker shards and preserves failure evidence', () => {
   const workflow = parse(readFileSync(new URL('../../../.github/workflows/checks.yml', import.meta.url), 'utf8'));
   for (const event of ['pull_request', 'merge_group', 'workflow_call']) assert.ok(Object.hasOwn(workflow.on, event));
   const shard = workflow.jobs['unit-shards'], gate = workflow.jobs.unit;
-  assert.deepEqual(shard.strategy.matrix.shard, [1, 2]); assert.equal(shard.strategy['fail-fast'], false);
+  assert.equal(shard.strategy.matrix.shard, "${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'merge_group') && '[1,2,3,4]' || '[1,2]') }}");
+  assert.equal(shard.strategy['fail-fast'], false);
+  assert.equal(shard.name, 'unit shard ${{ matrix.shard }} / ${{ strategy.job-total }}');
+  assert.ok(shard.steps.find(step => step.id === 'relay').run.includes('planShards(discoverSets(), ${{ strategy.job-total }})'));
+  assert.deepEqual(shard.steps.filter(step => step.run === 'npm run check').map(step => step.if), ['matrix.shard == 1']);
   const cache = shard.steps.find(step => step.id === 'relay-cache');
   assert.equal(cache.if, 'steps.relay.outputs.owner == matrix.shard');
   assert.equal(cache.with.path, '.tmp/go-relay-build');
@@ -212,7 +237,7 @@ test('the workflow keeps the unit gate dependent on two four-worker shards and p
   assert.equal(save.with.key, '${{ steps.relay-cache.outputs.cache-primary-key }}');
   const step = shard.steps.find(step => step.run?.includes('npm test'));
   assert.equal(step.env.BOT_TEST_JOBS, '4'); assert.equal(step.env.BOT_REQUIRE_PI, '1');
-  assert.equal(step.env.BOT_TEST_SHARD, '${{ matrix.shard }}/2');
+  assert.equal(step.env.BOT_TEST_SHARD, '${{ matrix.shard }}/${{ strategy.job-total }}');
   assert.equal(gate.name, 'unit'); assert.equal(gate.needs, 'unit-shards'); assert.match(gate.if, /always\(\)/);
   assert.ok(gate.steps.some(step => step.run === 'node test/framework/unit-shards.mjs merge .tmp/unit-shards'));
   assert.equal(gate.steps.find(step => step.run === 'node test/framework/unit-shards.mjs merge .tmp/unit-shards').if, 'always()');
@@ -220,7 +245,7 @@ test('the workflow keeps the unit gate dependent on two four-worker shards and p
   assert.ok(shard.steps.some(step => step.if === 'always()' && step.with?.name?.includes('github.run_attempt')));
   assert.ok(gate.steps.some(step => step.with?.name === 'unit-summary'));
   const uploads = [...shard.steps, ...gate.steps].filter(step => step.uses?.startsWith('actions/upload-artifact@') && step.with?.path?.startsWith('.tmp/unit-'));
-  assert.equal(uploads.length, 3, 'both shard reports, the balance report and the Nightly summary must be configured');
+  assert.equal(uploads.length, 3, 'individual shard reports, the balance report and the Nightly summary must be configured');
   for (const step of uploads) assert.equal(step.with['include-hidden-files'], true, 'the explicit JSON reports under .tmp must upload');
 });
 

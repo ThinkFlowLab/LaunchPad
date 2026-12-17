@@ -112,17 +112,77 @@ test('a binding saved between the list read and the link is reported, never sile
   assert.equal(lists, 2);
 });
 
-// #21 review: the sign-in screen's GitHub link must not carry an arbitrary address into the next session. A reader who
-// signs out of a settings page and signs in as someone without that permission must land on the identity page, not on
-// the settings page they cannot open. Only a group's binding address is kept.
-test('the sign-in link keeps a group link, never the settings page it was opened over', () => {
+// #21 review & #112: the sign-in screen's GitHub link only preserves Feishu group binding links and personal ?bind=<id>
+// links; arbitrary addresses (like settings pages) are never restored into the next session.
+test('the sign-in link keeps group and ?bind= deep links, never settings pages or malformed bind queries', () => {
   const page = load(() => [200, {}]);
   page.run(`globalThis.__store = new Map();
     globalThis.sessionStorage = { getItem: k => __store.get(k) ?? null, setItem: (k, v) => __store.set(k, v), removeItem: k => __store.delete(k) };`);
   page.run("location.hash = '#/settings/onboarding/2'");
   page.run("$('github-login').click()");
   assert.equal(page.run("__store.get('launchpad.session_return_hash') ?? null"), null, 'a settings page is not restored after sign-in');
+  page.run("location.hash = '#/identity/feishu?bind=not-a-hex-id'");
+  page.run("$('github-login').click()");
+  assert.equal(page.run("__store.get('launchpad.session_return_hash') ?? null"), null, 'malformed ?bind= is not restored');
+  const bindHash = '#/identity/feishu?bind=' + 'b'.repeat(48);
+  page.run('location.hash = ' + JSON.stringify(bindHash));
+  page.run("$('github-login').click()");
+  assert.equal(page.run("__store.get('launchpad.session_return_hash')"), bindHash);
   page.run('location.hash = ' + JSON.stringify('#/identity/feishu/groups/' + chatId));
   page.run("$('github-login').click()");
   assert.equal(page.run("__store.get('launchpad.session_return_hash')"), '#/identity/feishu/groups/' + chatId);
+});
+
+test('a linked group missing personal binding shows an inline 8-char code and re-verifies automatically once bound', async () => {
+  const connectorId = 'c'.repeat(48), requestId = 'd'.repeat(64);
+  let candidateCalls = 0, statusCalls = 0;
+  const page = load((method, path) => {
+    if (path === '/api/channels/service-bindings') return [200, { ...base }];
+    if (path.startsWith('/api/channels/service-bindings/candidates?')) {
+      candidateCalls++;
+      if (candidateCalls === 1) {
+        return [200, {
+          chats: [], errors: [], status: 'binding_required', next_after: null,
+          binding_application: {
+            connector_id: connectorId, app_id: 'cli_inline', app_name: '项目协作机器人', tenant_name: '示例企业',
+            organization: 'acme-org', has_org_projects: false, github_proof_state: null,
+            chat_url: 'https://applink.feishu.cn/client/bot/open?appId=cli_inline',
+          },
+        }];
+      }
+      return [200, { chats: [candidate], errors: [], status: 'checked', next_after: null }];
+    }
+    if (method === 'POST' && path === '/api/channels/bindings/issue') {
+      return [201, { request_id: requestId, code: 'K7M9-P2XR', expires_at: Date.now() + 300_000 }];
+    }
+    if (path === '/api/channels/bindings/requests/' + requestId) {
+      statusCalls++;
+      return [200, statusCalls === 1 ? { request_id: requestId, state: 'pending', expires_at: Date.now() + 300_000 }
+        : { request_id: requestId, state: 'completed', identity_id: 'id-1', expires_at: Date.now() + 300_000 }];
+    }
+    return [200, {}];
+  });
+  let scheduledPoll = null;
+  page.run('setTimeout = fn => { globalThis.__poll = fn; return 1; };');
+  const panel = await open(page);
+  // Flush the microtasks from POST /issue and the first poll read.
+  await new Promise(resolve => setTimeout(resolve, 10));
+  const beforeBind = text(panel);
+  assert.ok(beforeBind.includes('先完成个人飞书绑定，再继续配置此群'), beforeBind);
+  assert.ok(beforeBind.includes('K7M9-P2XR'), beforeBind);
+  assert.ok(beforeBind.includes('打开机器人私聊'), beforeBind);
+  assert.ok(beforeBind.includes('仅限 acme-org 组织内权限'), beforeBind);
+  assert.ok(beforeBind.includes('尚无可访问的项目'), beforeBind);
+  assert.equal(page.requests.includes('POST /api/channels/bindings/issue'), true);
+  // Active binding code pauses background GitHub verification redraws.
+  page.run("$('identity-panel').replaceChildren(panel); location.hash = " + JSON.stringify('#/identity/feishu/groups/' + chatId));
+  assert.equal(page.run('identityFormBeingEdited()'), true);
+  // Second poll returns completed -> automatically re-checks candidates?chat= and opens the group editor.
+  scheduledPoll = page.run('globalThis.__poll');
+  assert.equal(typeof scheduledPoll, 'function');
+  await scheduledPoll();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  const afterBind = text(panel);
+  assert.equal(candidateCalls, 2);
+  assert.ok(afterBind.includes('创建群绑定 · 新项目群'), afterBind);
 });

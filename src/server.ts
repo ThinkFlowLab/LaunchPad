@@ -424,19 +424,10 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     }
     const githubIdentity = githubLogin.identity;
     if (method === 'GET' && path === '/api/auth/github/status') { respond(res, 200, { enabled: !!githubIdentity }); return; }
-    if (method === 'GET' && path === '/auth/channels/start') {
-      const challenge = text(url.searchParams.get('challenge'));
-      await channels.bindings.request(challenge);
-      res.setHeader('Referrer-Policy', 'no-referrer'); res.setHeader('Cache-Control', 'no-store');
-      res.writeHead(303, { Location: '/#/identity/feishu?challenge=' + encodeURIComponent(challenge) }); res.end(); return;
-    }
     if (method === 'GET' && path === '/auth/github/start') {
       if (!initialized()) return fail(409, 'local_recovery_setup_required');
       if (!githubIdentity) return fail(503, 'github_login_not_configured');
-      const channelChallenge = url.searchParams.get('channel_challenge');
-      if (channelChallenge !== null) await channels.bindings.request(text(channelChallenge));
       const browser = randomId(), result = await githubIdentity.begin(browser, 'login');
-      if (channelChallenge !== null) await channels.bindings.associateOAuth(channelChallenge, new URL(result.url).searchParams.get('state')!);
       res.setHeader('Set-Cookie', browserCookie(req, browser)); res.writeHead(303, { Location: result.url }); res.end(); return;
     }
     if (method === 'GET' && path === '/auth/github/callback') {
@@ -446,9 +437,8 @@ export function createControlPlane(options: Options, security: { trustedProxies?
         const result = await githubIdentity.callback(browserToken(req), url.searchParams.get('state') || '', url.searchParams.get('code') || '', sessionToken(req));
         if (githubLogin.identity !== githubIdentity) return fail(409, 'github_login_configuration_changed');
         const credentials = await githubIdentity.issueSession(result.principal_id, result.identity_id);
-        const channelBinding = await channels.bindings.githubAuthenticated(url.searchParams.get('state') || '', credentials.token);
         if (result.setup_state) await installationSetup.bindIdentity(result.setup_state, githubIdentity.sessionReference(credentials.token));
-        res.setHeader('Set-Cookie', [cookie(req, credentials.token), browserCookie(req, '')]); res.writeHead(303, { Location: channelBinding ? '/?github_auth=1#/identity/feishu' : '/?github_auth=1#/identity' }); res.end();
+        res.setHeader('Set-Cookie', [cookie(req, credentials.token), browserCookie(req, '')]); res.writeHead(303, { Location: '/?github_auth=1#/identity' }); res.end();
       } catch (error) {
         const code = error instanceof HttpError ? error.code : 'github_oauth_unavailable';
         res.writeHead(303, { Location: '/?auth_error=' + encodeURIComponent(code) + '#/identity' }); res.end();
@@ -654,25 +644,14 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       await endSessions(store, { token_hash: digest(token) });
       res.setHeader('Set-Cookie', cookie(req, '', 0)); respond(res, 200, { ok: true }); return;
     }
-    if (path === '/api/channels/bindings/confirm' && method === 'POST') {
-      fields(input, ['code', 'connector_id']);
-      const result = await channels.bindings.confirmCode(text(input.code, 100), text(input.connector_id), sessionToken(req));
-      respond(res, 201, { state: 'bound', ...result }); return;
-    }
     if (path === '/api/channels/bindings/issue' && method === 'POST') {
       fields(input, ['connector_id']);
-      // The console writes a one-time code for the chosen bot; the private-chat message carrying it completes the binding.
+      // The console issues a one-time 8-char short code for the chosen bot; sending it in private chat completes binding.
       respond(res, 201, await channels.bindings.issue(text(input.connector_id, 48), sessionToken(req))); return;
     }
     const bindingRequest = /^\/api\/channels\/bindings\/requests\/([a-f0-9]{64})$/.exec(path);
     if (bindingRequest && method === 'GET') {
       respond(res, 200, await channels.bindings.requestStatus(bindingRequest[1]!, sessionToken(req))); return;
-    }
-    if (path === '/api/channels/bindings/claim' && method === 'POST') {
-      fields(input, ['challenge']);
-      // Binding proves the platform session; repository grants and GitHub availability are unrelated to association.
-      await channels.bindings.authenticate(text(input.challenge), sessionToken(req));
-      respond(res, 201, { state: 'pending_confirmation' }); return;
     }
     // Safe shutdown before a version update (#1463): the same pause the deploy's CLI requests (src/safe-shutdown.ts).
     if (path === '/api/maintenance/safe-shutdown' && ['GET', 'POST', 'DELETE'].includes(method)) {

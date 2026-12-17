@@ -26,6 +26,7 @@ Budgets, trust rules and placement rules are in [references/layers.md](reference
 5. When a layer has no script, propose creating one: its name, its local command, and the tags or markers that select its cases. Workflows call these scripts and never keep their own lists of cases.
 6. Credentials never reach `pull_request` jobs, and `pull_request_target` never checks out PR code.
 7. Every workflow change goes through a bot pull request from a development task and is reviewed and merged by a person. Repository settings (rulesets, required checks, merge queue, Environments, secrets) are changed by a person: list them and never report them as done.
+8. A scheduled workflow that only needs its latest run (L4 daily, periodic reports) sets top-level `concurrency` with a group per workflow and branch, `cancel-in-progress: false`, and no `queue: max`; GitHub then keeps one run waiting and a newer one replaces it. `queue: max` keeps up to 100 waiting runs, so a run that can outlast its period builds a backlog testing old commits: keep it for workflows where every run must execute (deploy, release, state changes), and recommend removing it from periodic test or report workflows, saying why. See [references/github-setup.md](references/github-setup.md#one-stable-aggregate-check).
 
 ## Method
 

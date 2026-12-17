@@ -205,6 +205,64 @@ jobs:
   assert.ok(broken);
   assert.ok(broken.parse_error);
   assert.equal(buildWorkflowRecommendations(broken)[0]?.code, 'invalid_yaml');
+  assert.equal(broken.concurrency_queue, 'unset');
+});
+
+test('detects top-level concurrency.queue and recommends dropping queue: max next to the cancel-in-progress advice', () => {
+  const withConcurrency = (name, concurrency) => parseScheduledWorkflowYaml(`.github/workflows/${name}.yml`, `on:
+  schedule:
+    - cron: '0 16 * * *'
+  workflow_dispatch:
+${concurrency}
+jobs:
+  guard:
+    steps:
+      - run: 'if [ "\${{ github.event_name }}" = "schedule" ]; then echo skip; fi'
+`);
+  const codes = wf => buildWorkflowRecommendations(wf).map(r => r.code);
+
+  // The DigitalMate nightly shape: a per-branch group with queue: max and no cancel-in-progress.
+  const queueMax = withConcurrency('nightly', 'concurrency:\n  group: nightly-${{ github.ref_name }}\n  queue: max');
+  assert.deepEqual(
+    [queueMax.has_concurrency, queueMax.concurrency_group, queueMax.cancel_in_progress, queueMax.concurrency_queue],
+    [true, 'nightly-${{ github.ref_name }}', 'false', 'max'],
+  );
+  assert.deepEqual(codes(queueMax), ['concurrency_queue_max']);
+  const [advice] = buildWorkflowRecommendations(queueMax);
+  assert.equal(advice.severity, 'warn');
+  // The message says what to do, why, and where queue: max does belong.
+  assert.match(advice.message, /去掉 queue: max/);
+  assert.match(advice.message, /耗时超过定时周期时会越积越多/);
+  assert.match(advice.message, /cancel-in-progress: false/);
+  assert.match(advice.message, /部署、发布、改状态/);
+
+  const explicitFalse = withConcurrency('nightly-false', 'concurrency:\n  group: nightly\n  cancel-in-progress: false\n  queue: MAX');
+  assert.deepEqual([explicitFalse.cancel_in_progress, explicitFalse.concurrency_queue], ['false', 'max']);
+  assert.deepEqual(codes(explicitFalse), ['concurrency_queue_max']);
+
+  // GitHub rejects queue: max with cancel-in-progress: true; both problems are reported.
+  const both = withConcurrency('both', 'concurrency:\n  group: nightly\n  cancel-in-progress: true\n  queue: max');
+  assert.deepEqual([both.cancel_in_progress, both.concurrency_queue], ['true', 'max']);
+  assert.deepEqual(codes(both), ['concurrency_cancel_in_progress_true', 'concurrency_queue_max']);
+
+  // An expression may evaluate to max, like a cancel-in-progress expression.
+  const expression = withConcurrency('dynamic', "concurrency:\n  group: nightly\n  queue: ${{ github.event_name == 'push' && 'max' || 'single' }}");
+  assert.equal(expression.concurrency_queue, 'expression');
+  assert.deepEqual(codes(expression), ['concurrency_queue_max']);
+
+  // The default and the string form keep one pending run per group: nothing to recommend.
+  const single = withConcurrency('single', 'concurrency:\n  group: nightly\n  cancel-in-progress: false\n  queue: single');
+  assert.equal(single.concurrency_queue, 'single');
+  assert.deepEqual(codes(single), []);
+  const unset = withConcurrency('unset', 'concurrency:\n  group: nightly\n  cancel-in-progress: false');
+  assert.equal(unset.concurrency_queue, 'unset');
+  assert.deepEqual(codes(unset), []);
+  const stringForm = withConcurrency('string-form', 'concurrency: nightly');
+  assert.deepEqual([stringForm.has_concurrency, stringForm.concurrency_queue], [true, 'unset']);
+  assert.deepEqual(codes(stringForm), []);
+  const none = withConcurrency('none', '');
+  assert.equal(none.concurrency_queue, 'unset');
+  assert.deepEqual(codes(none), ['concurrency_missing']);
 });
 
 test('detects schedule vs empty-input workflow_dispatch job-level event branch divergence without false positives', () => {

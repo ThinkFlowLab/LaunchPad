@@ -922,7 +922,8 @@ test('the schedule guard, triggers, evaluation runs, board ingest, agent tokens 
   assert.deepEqual([...await db.sql`SELECT state, dispatched_at, dispatched_at_ms, created_at FROM actions_schedule_guard_dispatches`],
     [{ state: 'dispatched', dispatched_at: new Date('2026-12-01T03:20:00.000Z'), dispatched_at_ms: 1764559200000, created_at: new Date('2026-12-01T03:20:00.000Z') }]);
   // Columns an older file lacked take their defaults; its projects scan again at once, and a dispatch's source follows from its key.
-  assert.deepEqual([...await db.sql`SELECT event_branch_mismatch_jobs_json FROM actions_schedule_guard_workflows`], [{ event_branch_mismatch_jobs_json: '[]' }]);
+  assert.deepEqual([...await db.sql`SELECT event_branch_mismatch_jobs_json, concurrency_queue FROM actions_schedule_guard_workflows`],
+    [{ event_branch_mismatch_jobs_json: '[]', concurrency_queue: 'unset' }]);
   assert.deepEqual([...await db.sql`SELECT scan_needed, last_scanned_sha, next_scan_at_ms, activated_at_ms FROM actions_schedule_guard_state`],
     [{ scan_needed: 1, last_scanned_sha: null, next_scan_at_ms: 0, activated_at_ms: 1764576000000 }]);
   assert.deepEqual([...await db.sql`SELECT source FROM bot_workflow_dispatches`], [{ source: 'schedule_guard' }]);

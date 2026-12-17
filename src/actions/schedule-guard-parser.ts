@@ -2,6 +2,13 @@ import { parse } from 'yaml';
 
 export type CancelInProgressMode = 'false' | 'true' | 'expression' | 'unset';
 
+/**
+ * Top-level `concurrency.queue`. GitHub's default (`single`, also when unset) keeps at most one pending run per group and a
+ * newer pending run replaces it; `max` keeps up to 100 pending runs and drops none, so a periodic workflow whose run can
+ * take longer than its period builds a backlog of runs testing ever older commits.
+ */
+export type ConcurrencyQueueMode = 'single' | 'max' | 'expression' | 'unset';
+
 export type EventBranchMismatchKind = 'schedule_only' | 'dispatch_only' | 'event_divergent';
 
 export interface EventBranchMismatchJob {
@@ -35,6 +42,7 @@ export interface ParsedScheduledWorkflow {
   has_concurrency: boolean;
   concurrency_group: string | null;
   cancel_in_progress: CancelInProgressMode;
+  concurrency_queue: ConcurrencyQueueMode;
   has_schedule_guard: boolean;
   parse_error: string | null;
 }
@@ -47,6 +55,7 @@ export interface WorkflowRecommendation {
     | 'invalid_cron'
     | 'invalid_yaml'
     | 'concurrency_cancel_in_progress_true'
+    | 'concurrency_queue_max'
     | 'concurrency_missing'
     | 'schedule_guard_recommended';
   severity: 'warn' | 'info';
@@ -328,16 +337,17 @@ function parseConcurrency(doc: Record<string, unknown>): {
   has_concurrency: boolean;
   concurrency_group: string | null;
   cancel_in_progress: CancelInProgressMode;
+  concurrency_queue: ConcurrencyQueueMode;
 } {
-  if (!Object.prototype.hasOwnProperty.call(doc, 'concurrency') || doc.concurrency == null) {
-    return { has_concurrency: false, concurrency_group: null, cancel_in_progress: 'unset' };
-  }
+  const none = { has_concurrency: false, concurrency_group: null, cancel_in_progress: 'unset', concurrency_queue: 'unset' } as const;
+  if (!Object.prototype.hasOwnProperty.call(doc, 'concurrency') || doc.concurrency == null) return none;
   if (typeof doc.concurrency === 'string') {
     const group = doc.concurrency.trim();
     return {
       has_concurrency: group.length > 0,
       concurrency_group: group || null,
       cancel_in_progress: group.length > 0 ? 'false' : 'unset',
+      concurrency_queue: 'unset',
     };
   }
   if (typeof doc.concurrency === 'object' && !Array.isArray(doc.concurrency)) {
@@ -360,13 +370,21 @@ function parseConcurrency(doc: Record<string, unknown>): {
       // GitHub Actions defaults cancel-in-progress to false when concurrency.group is configured without it.
       mode = 'false';
     }
+    // Like cancel-in-progress, a value that is not a plain `single` or `max` (an expression) is kept as `expression`:
+    // it may evaluate to `max`.
+    const rawQueue = obj.queue;
+    const queueText = typeof rawQueue === 'string' ? rawQueue.trim().toLowerCase() : '';
+    const queue: ConcurrencyQueueMode = rawQueue === undefined || rawQueue === null
+      ? 'unset'
+      : queueText === 'max' ? 'max' : queueText === 'single' ? 'single' : 'expression';
     return {
       has_concurrency: group.length > 0,
       concurrency_group: group || null,
       cancel_in_progress: mode,
+      concurrency_queue: queue,
     };
   }
-  return { has_concurrency: false, concurrency_group: null, cancel_in_progress: 'unset' };
+  return none;
 }
 
 function detectScheduleGuard(root: Record<string, unknown>): boolean {
@@ -1144,6 +1162,7 @@ export function parseScheduledWorkflowYaml(workflowPath: string, rawYaml: string
         has_concurrency: false,
         concurrency_group: null,
         cancel_in_progress: 'unset',
+        concurrency_queue: 'unset',
         has_schedule_guard: false,
         parse_error: String((error as Error)?.message || 'YAML parse failed').slice(0, 240),
       };
@@ -1229,6 +1248,7 @@ export function parseScheduledWorkflowYaml(workflowPath: string, rawYaml: string
     has_concurrency: concurrency.has_concurrency,
     concurrency_group: concurrency.concurrency_group,
     cancel_in_progress: concurrency.cancel_in_progress,
+    concurrency_queue: concurrency.concurrency_queue,
     has_schedule_guard: detectScheduleGuard(root),
     parse_error: null,
   };
@@ -1237,7 +1257,7 @@ export function parseScheduledWorkflowYaml(workflowPath: string, rawYaml: string
 /** Builds repository-side configuration recommendations for a discovered scheduled workflow. */
 export function buildWorkflowRecommendations(wf: Pick<
   ParsedScheduledWorkflow,
-  'parse_error' | 'crons' | 'invalid_crons' | 'has_workflow_dispatch' | 'required_inputs_missing_default' | 'event_branch_mismatch_jobs' | 'has_concurrency' | 'cancel_in_progress' | 'has_schedule_guard'
+  'parse_error' | 'crons' | 'invalid_crons' | 'has_workflow_dispatch' | 'required_inputs_missing_default' | 'event_branch_mismatch_jobs' | 'has_concurrency' | 'cancel_in_progress' | 'concurrency_queue' | 'has_schedule_guard'
 >): WorkflowRecommendation[] {
   const out: WorkflowRecommendation[] = [];
   if (wf.parse_error) {
@@ -1285,6 +1305,17 @@ export function buildWorkflowRecommendations(wf: Pick<
       code: 'concurrency_missing',
       severity: 'info',
       message: '建议补充顶层 concurrency（并设 cancel-in-progress: false），避免迟到 schedule 与补触发运行并发冲突或抢占。',
+    });
+  }
+  // Checked on its own, not in the chain above: GitHub rejects `queue: max` together with `cancel-in-progress: true`, and
+  // both problems are reported.
+  if (wf.concurrency_queue === 'max' || wf.concurrency_queue === 'expression') {
+    out.push({
+      code: 'concurrency_queue_max',
+      severity: 'warn',
+      message: '检测到 concurrency.queue 为 max 或表达式：等待中的运行全部保留（最多 100 个），不会被更新的运行顶掉；单次运行耗时超过定时周期时会越积越多，排在前面的运行测的是几天前的代码。'
+        + '周期性、只需测最新一次的 workflow（nightly、每日检查、报告）建议去掉 queue: max，保留默认的「最多一个在等，新的顶掉旧的」，并按分支分组、设 cancel-in-progress: false。'
+        + 'queue: max 只适合每次都必须执行的流程，例如部署、发布、改状态的任务。',
     });
   }
   if (

@@ -620,8 +620,7 @@ activationView.innerHTML = `<form id="activation-form" method="dialog"><h2 id="a
 <label id="activation-account-field" hidden>处理账号（GitHub App / 机器人账号）<select name="account_id"></select></label>
 <p class="muted" id="activation-account-detail" hidden></p>
 <label>检视和开发使用的模型<select name="model_id"></select></label>
-<label>能力上限：bot 在这个项目里最多能写到哪一步<select name="capability_ceiling"></select></label>
-<p class="muted" id="activation-ceiling-detail"></p>
+<div id="activation-ceiling-slot"></div>
 <label class="check" id="activation-trust"><input type="checkbox" name="trust_organization"> </label>
 <p id="activation-error" class="view-error" role="alert"></p>
 <div class="actions"><button type="button" class="quiet" id="activation-cancel">取消</button><button type="submit">启动</button></div></form>`;
@@ -654,12 +653,19 @@ async function openActivation(row, after) {
   const models = (await api('/api/models')).models.filter(m => m.repository_id === null || m.repository_id === row.id);
   for (const m of models) select.add(new Option(`${modelChoiceName(m)} · ${m.repository_id ? '本仓库专属' : '部署共享'}${m.key_configured ? '' : '（Key 已撤销）'}`, m.id));
   select.add(new Option('暂不选择（任务会等待模型配置）', ''));
-  // #850: the project's capability ceiling is chosen here and changed later in 「监听与触发」; starting reviews by default.
-  const ceiling = form.elements.capability_ceiling, detail = $('activation-ceiling-detail');
-  ceiling.replaceChildren(...projectCeilingOptions.map(([level, title]) => new Option(title, level)));
-  ceiling.value = 'issue';
-  const describe = () => { detail.textContent = projectCeilingOptions.find(([level]) => level === ceiling.value)?.[2] || ''; };
-  ceiling.onchange = describe; describe();
+  // #850: the project's capability ceiling is chosen here and changed later in「基本与自动化」; starting reviews by default.
+  const ceilingSlot = $('activation-ceiling-slot');
+  const ceilingLadder = automationLadder({
+    name: 'capability_ceiling',
+    legend: '能力上限：bot 在这个项目里最多能写到哪一步',
+    options: githubWriteLadderItems(projectCeilingOptions),
+    value: 'issue',
+    scale: ['保守只读', '高度自动'],
+    compact: true,
+  });
+  const detailNode = ceilingLadder.querySelector('.automation-ladder-summary-text');
+  if (detailNode) detailNode.id = 'activation-ceiling-detail';
+  ceilingSlot.replaceChildren(ceilingLadder);
   // #848: the organization's first start can also trust it; this start's shared model and capability ceiling become its defaults.
   const owner = row.owner_login || String(row.full_name || '').split('/')[0], trust = $('activation-trust');
   trust.hidden = !!row.organization_trusted;

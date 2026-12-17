@@ -49,7 +49,8 @@ test('the CI gate skill states the rules its users rely on', () => {
   const skill = builtinSkillFiles('layered-ci-gates').find(f => f.path === 'SKILL.md').content;
   for (const rule of [/Start with L1 \+ L2/, /Never weaken an existing gate without a person's explicit decision/, /An empty layer is "not set up", not "passing"/,
     /Without a merge queue, L3 cases move to post-merge \(push to the default branch\) or to daily\. Say what that delays/, /When a layer has no script, propose creating one/,
-    /Every workflow change goes through a bot pull request/]) assert.match(skill, rule);
+    /Every workflow change goes through a bot pull request/,
+    /only needs its latest run .*group per workflow and branch, `cancel-in-progress: false`, and no `queue: max`.*recommend removing it from periodic test or report workflows/]) assert.match(skill, rule);
   assert.deepEqual(builtinSkillFiles('layered-ci-gates').map(f => f.path).filter(p => p.startsWith('references/')),
     ['references/catalog.md', 'references/example-sciencediscovery.md', 'references/github-setup.md', 'references/layers.md', 'references/report.md', 'references/stacks.md']);
 });

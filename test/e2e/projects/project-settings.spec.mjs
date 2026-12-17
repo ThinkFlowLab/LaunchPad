@@ -21,11 +21,11 @@ test('settings preserve a draft across refresh and save errors, with separate co
     const branch = page.getByLabel('基准分支', { exact: true });
     await branch.fill('release/next');
     await expect(page.locator('.project-settings-layout')).toContainText('有未保存的更改');
-    // The refresh redraws the forms once its reads are back, and a save clicked before that shows its error in the form
-    // the redraw replaces. The redrawn page's event intake card reads /manager, so its response marks the redraw.
-    const redrawn = page.waitForResponse(response => new URL(response.url()).pathname === '/api/repositories/101/manager');
+    // The initial event card's /manager response can arrive during refresh. Wait for the actual form replacement
+    // so a failed save cannot put its alert on the form about to be removed.
+    const previousBranch = await branch.elementHandle();
     await page.getByRole('button', { name: '刷新项目设置', exact: true }).click();
-    await redrawn;
+    await expect.poll(() => previousBranch.evaluate(input => input.isConnected)).toBe(false);
     await expect(branch).toHaveValue('release/next');
     const group = branch.locator('xpath=ancestor::form');
     await page.route('**/api/repositories/101/policy', route => route.fulfill({ status: 503, json: { error: 'save_unavailable' } }));
@@ -150,7 +150,7 @@ test('member read failures replace previous grants, and a project administrator 
       await githubLogin.fill('nobody-here'); await member.getByRole('button', { name: '授权', exact: true }).click();
       await expect(member.getByText('没有找到用这个 GitHub 用户名登录过本平台的账号。')).toBeVisible();
       await githubLogin.fill('helper');
-      await member.getByLabel('授权级别', { exact: true }).selectOption({ label: '成员：提问、创建任务、管理自己发起的任务' });
+      await member.getByRole('group', { name: '授权级别', exact: true }).getByLabel('成员', { exact: true }).check();
       await member.getByRole('button', { name: '授权', exact: true }).click();
       const delegated = member.locator('.project-member', { hasText: 'helper' });
       await expect(delegated).toContainText('项目管理员 project-member 授予');

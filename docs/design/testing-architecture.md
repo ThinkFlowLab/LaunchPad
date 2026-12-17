@@ -13,7 +13,7 @@
 | **E2E (`test/e2e/`)** | Playwright Chromium | **用户视角的完整端到端主流程**（真实导航、登录/登出/会话切换、跨页流转、表单提交与持久化回显）以及**依赖真实浏览器渲染引擎的布局与可访问性验证**（多视口溢出、表格折叠、`elementFromPoint` 遮挡、焦点迁移、实时区语义）。 | 已在 `test/ut/static/` 覆盖的纯文案/错误码/时间格式矩阵；为单个微回归新开独立文件重复走一遍后端与登录冷启动。 |
 | **Docker (`test/docker/`)** | 独立脚本（`npm run test:*:docker`） | 真实容器隔离、只读根文件系统、降权用户、预装软件、部署与恢复验收。 | 不并入日常 `npm test` 单元测试池。 |
 | **Live (`test/live/`)** | 独立 `node --test` | 真实外部服务（GitHub、飞书、外部模型）或本机 CLI 实况探针（`*.live.test.mjs`）。 | 禁止进入默认并行池。 |
-| **Framework (`test/framework/`)** | 基础设施 | 测试集发现（`test-plan.mjs`）、并发调度（`test-sets.mjs`）、回环网络守卫（`test-network-guard.mjs`）、双分片汇总与权重计算（`unit-shards.mjs`）。 | 业务断言。 |
+| **Framework (`test/framework/`)** | 基础设施 | 测试集发现（`test-plan.mjs`）、并发调度（`test-sets.mjs`）、回环网络守卫（`test-network-guard.mjs`）、分片汇总与权重计算（`unit-shards.mjs`）。 | 业务断言。 |
 
 进程内用假模型驱动角色与任务机制的 ST 用例，把项目角色配置为只在测试进程注册的脚本化驱动 `scripted`（`test/fixtures/scripted-driver.mjs`，由 `scripted-roles.mjs` 写入角色配置）。它自带模型与工具往返，不经过控制面的 Native 工具循环：角色运行在进程内保存带检查点的对话（已删除的 `process` 驱动的循环，#1338）；服务助手的一轮与 Pi 相同。管理助手和群聊助手的夹具（`management-fixture`、`channel-fixture`、`onboarding-fixture`）也让服务助手使用它。它和 Pi 一样声明 `steered_turns`，在进程内按 Pi 的服务回合协议运行：工具经 harness 工具分发器执行，回合中的新消息在工具批次之间并入，回答流式输出，来源被编辑后重启，`stay_silent` 结束安静的轮次。会话工作区由夹具借给它一个空工作区。真实 Pi 会话由 `service-turn-pi`、`pi-service-assistants` 覆盖。生产进程不注册它；它以不列出（`listed: false`）的方式注册，所以即使在长期存活的测试进程（如 Playwright worker）里，角色编辑器和 Agent 后端列表也不会出现它。
 
@@ -29,11 +29,11 @@
 - **回环外网络硬拦截**：`test-network-guard.mjs` 通过 `NODE_OPTIONS=--import=...` 注入每个测试集子进程，拦截任何回环外 TCP 连接并记入集日志，即便被测代码吞掉错误也会判该集失败。
 - **真实 Pi SDK 一致性**：CI 预先安装 `runner/` 依赖并传 `BOT_REQUIRE_PI=1` 强制零 `skip`；本地全量复现 CI 用例集合时须先执行 `npm ci --prefix runner --omit=dev --ignore-scripts` 并携带 `BOT_REQUIRE_PI=1`。
 
-### 2. CI 双分片与权重确定性
+### 2. CI 分片与权重确定性
 
-- `.github/workflows/checks.yml` 将 UT/ST 拆为 2 个独立 runner（`BOT_TEST_SHARD=1/2`、`2/2`，每台固定 `BOT_TEST_JOBS=4`），基于仓内签入的 `test/framework/test-set-weights.json` 做确定性贪心负载均衡（本地 `.tmp/test-set-durations.json` 只影响启动顺序，绝不改变分片成员）。
+- `.github/workflows/checks.yml` 为 PR 和合并队列各用 4 个独立 runner 执行 UT/ST，Nightly 用 2 个。每台固定 `BOT_TEST_JOBS=4`，`BOT_TEST_SHARD` 与 Go 缓存归属都按矩阵总片数计算。第一片执行一次 `npm run check`，任一片失败都会阻止合入。分片基于仓内签入的 `test/framework/test-set-weights.json` 做确定性贪心负载均衡（本地 `.tmp/test-set-durations.json` 只影响启动顺序，绝不改变分片成员）。
 - 仅分到 `ssh-relay-binary` 的 runner 恢复 Go 编译缓存 `.tmp/go-relay-build`。缓存按系统、架构、Go 版本与 relay 源码区分，仅由 main 的 Nightly 写入。测试仍用 `go test -count=1`，每次重新构建、启动真实二进制，状态目录和端口独立。
-- 汇总作业 `unit` 运行 `node test/framework/unit-shards.mjs merge .tmp/unit-shards`，强校验两片在同一 `planHash`/`corpusHash`/`revision` 下互斥、全覆盖、零失败、零取消。
+- 汇总作业 `unit` 运行 `node test/framework/unit-shards.mjs merge .tmp/unit-shards`，按触发事件独立确定应有片数，强校验所有片在同一 `planHash`/`corpusHash`/`revision` 下互斥、全覆盖、零失败、零取消。
 - E2E 由 `test/e2e/playwright.config.mjs` 按 spec 文件级并行（文件内串行、文件间共享本机 worker 池，默认并行度封顶 `Math.min(availableParallelism(), 4)`，支持 `--workers` / `BOT_E2E_WORKERS` 覆盖），并将单次运行的 `TMPDIR`/`TMP`/`TEMP` 隔离在 `.tmp/e2e-tmp/` 下，由 `test/e2e/global-teardown.mjs` 结束时回收，避免向宿主机 `/tmp` 泄漏临时目录。
 - PR 和合并队列在两台 runner 上按 Playwright 原生 `shard` 分摊 spec，文件内顺序保持不变。第一片还用不分片的 `--list` 收集全量用例 ID。必需检查 `e2e` 同时要求矩阵作业成功、两片 ID 互斥、并集等于清单、每个用例实际通过一次。重跑只接受同一次运行且提交相同的各片最新报告，沿用的片保留原始 attempt。Nightly 仍在单机执行全量，保留 `e2e-junit` 指标。
 
@@ -61,4 +61,4 @@
 
 ### 5. 定期保鲜 CI 分片权重
 - `test/framework/test-set-weights.json` 只对已登记集生效；未登记的新增测试集会按文件字节数线性估算权重，若新增多个重型 ST 集（尤其是真实 Pi / 多模态 / 大型集成测试），极易被集中分到同一分片造成同机型持续失衡。
-- 当新增或大幅调整重型测试集，或巡检发现大量未计权集引发同机型双片持续失衡时，使用至少 3 次完整可比 CI 运行的 `unit-balance.json` 执行 `node test/framework/unit-shards.mjs weights <b1> <b2> <b3> [...]` 刷新 `test-set-weights.json` 并随 PR 合入。
+- 当新增或大幅调整重型测试集，或巡检发现大量未计权集引发同机型分片持续失衡时，使用至少 3 次不同运行、相同分片计划的完整 `unit-balance.json` 执行 `node test/framework/unit-shards.mjs weights <b1> <b2> <b3> [...]` 生成候选权重。两片和四片报告分开采样。核对机器差异、慢集与源码变化后，更新 `test/framework/test-set-weights.json`，并对比两轮门禁耗时和 runner 总用时。

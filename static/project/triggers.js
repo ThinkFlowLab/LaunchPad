@@ -35,22 +35,24 @@ function projectPermissionsPolicyForm(save, editable) {
   const savedAutoMerge = policy.auto_merge_policy || 'disallow';
   const savedDirectWrites = Number(policy.direct_branch_writes ?? 0) === 1;
 
-  const ceilingGroup = element('fieldset', '', 'project-ceiling-choices');
-  ceilingGroup.append(element('legend', '能力上限（bot 在本项目最高写入档位）'));
-  for (const [level, title, detail] of projectCeilingOptions) {
-    const label = element('label', '', 'check');
-    label.append(input('capability_ceiling', level, { type: 'radio', checked: level === savedCeiling }), ' ' + title);
-    ceilingGroup.append(label, note(detail));
-  }
+  const ceilingGroup = automationLadder({
+    name: 'capability_ceiling',
+    legend: '能力上限（bot 在本项目最高写入档位）',
+    options: githubWriteLadderItems(projectCeilingOptions),
+    value: savedCeiling,
+    scale: ['保守只读 · 人工把关', '高度自动 · 开发合入'],
+    className: 'project-ceiling-choices',
+  });
   const qaGate = checkbox('pull_request_qa', savedQa, '普通任务开 PR 前需要独立 QA 通过');
 
-  const autoMergeGroup = element('fieldset', '', 'project-auto-merge-choices');
-  autoMergeGroup.append(element('legend', '自动合并策略'));
-  for (const [level, title, detail] of projectAutoMergeOptions) {
-    const label = element('label', '', 'check');
-    label.append(input('auto_merge_policy', level, { type: 'radio', checked: level === savedAutoMerge }), ' ' + title);
-    autoMergeGroup.append(label, note(detail));
-  }
+  const autoMergeGroup = automationLadder({
+    name: 'auto_merge_policy',
+    legend: '自动合并策略',
+    options: autoMergeLadderItems(projectAutoMergeOptions),
+    value: savedAutoMerge,
+    scale: ['纯人工把关', '全自动合并'],
+    className: 'project-auto-merge-choices',
+  });
 
   const directWrites = checkbox('direct_branch_writes', savedDirectWrites, '允许直接写分支');
   const mergeCapHint = note('');
@@ -84,10 +86,13 @@ function projectPermissionsPolicyForm(save, editable) {
     if (nextDirect !== savedDirectWrites) patch.direct_branch_writes = nextDirect;
     if (Object.keys(patch).length) await save(patch);
   }, { editable, draftKey: 'policy-permissions', hideActions: true });
+  formCard.classList.add('project-permissions-card');
 
   formCard.settingForm.addEventListener('change', event => {
     if (event.target?.name === 'capability_ceiling') syncMergeHint(event.target.value);
   });
+  ceilingGroup.sync();
+  autoMergeGroup.sync();
   syncMergeHint(formCard.settingForm.elements.capability_ceiling.value || savedCeiling);
   return formCard;
 }

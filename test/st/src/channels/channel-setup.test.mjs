@@ -102,7 +102,7 @@ test('platform-wide apps are managed only by platform administrators; their publ
   assert.equal((await org.client('/api/channels/feishu/probe', 'POST', { app_id: 'cli_fixture', app_secret: credentials.app_secret })).status, 201);
   const personal = (await org.client('/api/channels/bindings')).value;
   assert.deepEqual(personal.applications, [{ id, app_id: 'cli_fixture' }, { id: other, app_id: 'cli_other' }].map(a => ({ ...a, app_name: '', tenant_name: '', organization: null,
-    chat_url: 'https://applink.feishu.cn/client/bot/open?appId=' + a.app_id })));
+    has_org_projects: true, chat_url: 'https://applink.feishu.cn/client/bot/open?appId=' + a.app_id })));
   assert.equal(personal.can_manage_applications, true);
   assert.doesNotMatch(JSON.stringify(personal), /credential_ref|actor_tenants|installation_tenant|fixture-feishu|tenant_id|owner_tenant/);
   // Someone who can add no app anywhere has no app console at all, yet still discovers platform-wide apps.
@@ -148,15 +148,15 @@ test('organization apps: organization and repository admins add them on a long c
   const apps = async client => (await client('/api/channels/bindings')).value.applications.map(a => a.app_id + (a.organization ? '@' + a.organization : ''));
   for (const client of [repoAdmin.client, orgAdmin.client, reader.client, admin]) assert.deepEqual(await apps(client), ['cli_fixture', 'cli_org@agent-test-zone', 'cli_org_http@agent-test-zone']);
   for (const client of [foreign.client, plain.client]) assert.deepEqual(await apps(client), ['cli_fixture']);
-  // Binding follows visibility.
-  const begin = async actor => (await service.bindings.begin(service.adapter(service.connector(id)).normalize(envelope('/bind', { header: { app_id: 'cli_org' }, sender: { sender_id: { open_id: actor } } })))).code;
-  assert.equal((await plain.client('/api/channels/bindings/confirm', 'POST', { code: await begin('ou_plain'), connector_id: id })).value.error, 'channel_application_forbidden');
-  assert.equal((await reader.client('/api/channels/bindings/confirm', 'POST', { code: await begin('ou_reader'), connector_id: id })).status, 201);
-  assert.equal(copyGet(h.store, "SELECT principal_id FROM external_identities WHERE external_actor='ou_reader'").principal_id, reader.id);
-  // A console-issued string (#236) is checked when issued and again when the private chat redeems it.
+  // Binding follows visibility: 8-char code is checked when issued and again when the private chat redeems it.
   assert.equal((await plain.client('/api/channels/bindings/issue', 'POST', { connector_id: id })).value.error, 'channel_application_forbidden');
+  const readerIssued = (await reader.client('/api/channels/bindings/issue', 'POST', { connector_id: id })).value;
+  assert.match(readerIssued.code, /^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}$/);
+  const readerBound = await service.receiveLongConnection(id, envelope(readerIssued.code, { header: { app_id: 'cli_org' }, sender: { sender_id: { open_id: 'ou_reader' } }, message: { chat_id: 'oc_reader' } }));
+  assert.equal((await finished(h, readerBound.operation_id)).state, 'completed');
+  assert.equal(copyGet(h.store, "SELECT principal_id FROM external_identities WHERE external_actor='ou_reader'").principal_id, reader.id);
   const leaver = await member('leaver-424', { repository_ids: ['102'] }), issued = (await leaver.client('/api/channels/bindings/issue', 'POST', { connector_id: id })).value;
-  assert.match(issued.code, /^FSB-/);
+  assert.match(issued.code, /^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}$/);
   assert.equal((await admin('/api/project-admin-assignments', 'PUT', { user_id: leaver.id, repository_ids: [], organization_ids: [] })).status, 200);
   const redeem = await service.receiveLongConnection(id, envelope('绑定 ' + issued.code, { header: { app_id: 'cli_org' }, sender: { sender_id: { open_id: 'ou_leaver' } }, message: { chat_id: 'oc_leaver' } }));
   assert.equal((await finished(h, redeem.operation_id)).error, 'channel_application_forbidden');
@@ -200,8 +200,7 @@ test('a restart keeps credentials, bindings, group grants, destinations and rece
   const f = await channelFixture(t), { h, id, service, admin } = f;
   const destination = await registerDestination(admin, await privateChat(f));
   service.close();
-  const event = service.adapter(service.connector(id)).normalize(envelope());
-  await service.bindings.begin(event);
+  assert.equal((await admin('/api/channels/bindings/issue', 'POST', { connector_id: id })).status, 201);
   const tables = ['channel_connectors', 'channel_control_operations', 'channel_credentials', 'external_identities', 'channel_bind_requests', 'channel_outbox', 'scoped_grants'];
   const snapshot = async () => Object.fromEntries(await Promise.all(tables.map(async table => [table, await channelAll(h.store, `SELECT * FROM ${table} ORDER BY 1`)])));
   const before = await snapshot();
@@ -217,20 +216,20 @@ test('a restart keeps credentials, bindings, group grants, destinations and rece
   assert.equal((await admin('/api/channels/setup')).value.connectors[0].id, id);
 });
 
-test('upgrading legacy binding requests adds code discovery without invalidating existing links', async t => {
+test('legacy channel_bind_requests rows remain schema-compatible across restarts while legacy endpoints stay retired', async t => {
   const { admin, h, id, service } = await channelFixture(t);
   service.close();
-  const e = service.adapter(service.connector(id)).normalize(envelope('/bind', { sender: { sender_id: { open_id: 'ou_legacy_migration' } } }));
-  const binding = await service.bindings.begin(e);
-  const before = (await channelGet(h.store, 'SELECT subject,expires_at FROM channel_bind_requests'));
-  // A request from before code discovery has no code.
-  await seed(h.store, 'UPDATE channel_bind_requests SET code_hash=NULL');
+  const issued = (await admin('/api/channels/bindings/issue', 'POST', { connector_id: id })).value;
+  // Simulate a historical pre-8-char row without code_hash.
+  await seed(h.store, 'UPDATE channel_bind_requests SET code_hash=NULL WHERE challenge_hash=?', issued.request_id);
+  const before = (await channelGet(h.store, 'SELECT subject,expires_at FROM channel_bind_requests WHERE challenge_hash=?', issued.request_id));
   await h.stop(); await h.start();
-  const after = (await channelGet(h.store, 'SELECT subject,expires_at,code_hash FROM channel_bind_requests'));
+  const after = (await channelGet(h.store, 'SELECT subject,expires_at,code_hash FROM channel_bind_requests WHERE challenge_hash=?', issued.request_id));
   assert.equal(after.subject, before.subject); assert.equal(after.expires_at, before.expires_at); assert.equal(after.code_hash, null);
-  assert.equal((await admin('/api/channels/bindings/claim', 'POST', { challenge: binding.challenge })).status, 201);
-  const pending = (await admin('/api/channels/bindings')).value.pending.find(p => p.open_id === 'ou_legacy_migration');
-  const confirmed = await post(h, id, envelope('确认绑定 ' + pending.confirmation, { sender: { sender_id: { open_id: 'ou_legacy_migration' } } }));
+  assert.equal((await admin('/api/channels/bindings/claim', 'POST', { challenge: 'a'.repeat(48) })).status, 404);
+  assert.equal((await admin('/api/channels/bindings/confirm', 'POST', { code: issued.code, connector_id: id })).status, 404);
+  const fresh = (await admin('/api/channels/bindings/issue', 'POST', { connector_id: id })).value;
+  const confirmed = await post(h, id, envelope(fresh.code, { sender: { sender_id: { open_id: 'ou_legacy_migration' } } }));
   assert.equal((await finished(h, confirmed.value.operation_id)).state, 'completed');
 });
 

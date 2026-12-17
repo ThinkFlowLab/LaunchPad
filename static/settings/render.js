@@ -1,9 +1,6 @@
-async function renderSettings(request) {
-  const address = settingsRoute(), section = address.section, activeNav = section === 'onboarding' ? 'access' : section;
-  const nav = element('nav', '', 'project-nav'), content = element('div', '', 'project-content'), body = element('div', '', 'project-body settings-body');
-  nav.setAttribute('aria-label', t('nav.settings_categories'));
-  nav.dataset.testid = 'settings-nav';
+function renderSettingsCategories(nav, activeNav) {
   const groups = visibleSettingsGroups();
+  nav.replaceChildren();
   for (const [groupTitle, items] of groups) {
     if (groups.length > 1) nav.append(element('p', groupTitle, 'console-nav-label'));
     for (const [key, caption] of items) {
@@ -13,6 +10,14 @@ async function renderSettings(request) {
       nav.append(item);
     }
   }
+}
+
+async function renderSettings(request) {
+  const address = settingsRoute(), section = address.section, activeNav = section === 'onboarding' ? 'access' : section;
+  const nav = element('nav', '', 'project-nav'), content = element('div', '', 'project-content'), body = element('div', '', 'project-body settings-body');
+  nav.setAttribute('aria-label', t('nav.settings_categories'));
+  nav.dataset.testid = 'settings-nav';
+  renderSettingsCategories(nav, activeNav);
 
   const forbiddenDetail = !isSuperAdminUser() && (
     (section === 'github' && ['accounts', 'installations'].includes(address.subtab))
@@ -20,7 +25,8 @@ async function renderSettings(request) {
   );
   // While background GitHub permission verification is in progress, allow org/repo app pages to ask their own server endpoints.
   const verifyingOrgApps = Boolean(me?.github_verification) && (section === 'feishu' || (section === 'github' && address.subtab === 'org-apps'));
-  if ((!canAccessSettingsSection(section) && !verifyingOrgApps) || forbiddenDetail) {
+  const hadAccess = canAccessSettingsSection(section);
+  if ((!hadAccess && !verifyingOrgApps) || forbiddenDetail) {
     $('count').textContent = '';
     const box = consoleState('无权访问此系统设置', '当前账号没有管理该系统设置项的权限。你可以切换到左侧可用的系统设置分类，或返回项目列表。', { tone: 'error' });
     box.dataset.testid = 'settings-forbidden';
@@ -68,6 +74,12 @@ async function renderSettings(request) {
   }
   if (request !== renderVersion) return;
   content.replaceChildren(...(subtabs ? [subtabs] : []), ...cards);
+  // The organization Apps read can confirm access before session verification finishes. The shell has
+  // already moved this nav into the sidebar and derives the mobile picker from its links.
+  if (!hadAccess && canAccessSettingsSection(section)) {
+    renderSettingsCategories(nav, activeNav);
+    if (typeof syncConsoleShell === 'function') syncConsoleShell();
+  }
 }
 
 // Compatibility fallback when invoked directly (normal navigation redirects #/storage -> #/settings/storage).
