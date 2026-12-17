@@ -5,6 +5,7 @@ import { GitHub } from './client.js';
 import { operationId, sha, stop, TaskError } from '../agent/common.js';
 import { reviewText, summaryComment, humanItems, markHuman, type HumanItem, type Place, type Prompted } from './text.js';
 import { inlineLocation } from '../review/findings.js';
+import { findingMarkerId, inlineCommentBody, pendingCommentMeta, resolvedCommentDetails } from './inline-comment.js';
 import { indexedReviewSummary, recordBotPrHead, saveReviewSummary } from '../review/repo.js';
 import { assertTaskExternalEffect } from '../tasks/management.js';
 import { objectReviewPublishHistory, recordReviewPublishState, reviewPacingConfig } from '../review/pacing.js';
@@ -21,36 +22,7 @@ export async function recordRevision(store:Store,task:Row,number:number,sha:stri
 /** The key space of a task's GitHub writes: each later round of a review (#770) publishes anew, round 1 keeps the task's own. */
 export const publicationScope=(task:Row)=>{let round=1;try{round=Number(JSON.parse(task.input||'{}').round)||1;}catch{round=1;}return round>1?`${task.id}:round:${round}`:String(task.id);};
 
-// Inline comments carry hidden metadata for later rounds (#81), so a resolved or carried finding keeps its short title and
-// reliable severity even when the model does not repeat them.
-const findingMeta = (finding:any) => {
-  const meta:any={};
-  if(typeof finding?.title==='string'&&finding.title.trim())meta.title=finding.title.trim();
-  if(['low','medium','high'].includes(finding?.severity))meta.severity=finding.severity;
-  return Object.keys(meta).length?meta:null;
-};
-const findingMetaMarker = (finding:any) => {
-  const meta=findingMeta(finding);return meta?`\n<!-- dept-bot-meta:${encodeURIComponent(JSON.stringify(meta))} -->`:'';
-};
-const readCommentMeta = (body:unknown):any => {
-  const match=/<!--\s*dept-bot-meta:([^\s>]+)\s*-->/.exec(String(body||''));
-  if(!match)return {};
-  const token=match[1]; if(!token)return {};
-  try { const value=JSON.parse(decodeURIComponent(token)); return value&&typeof value==='object'?value:{}; } catch { return {}; }
-};
-const cleanCommentBody = (body:unknown) => String(body||'')
-  .replace(/\n*<!--\s*dept-bot-finding:[^>]*-->/g,'').replace(/\n*<!--\s*dept-bot-meta:[^>]*-->/g,'').trim();
-const findingMarkerId = (body:unknown) => {
-  let id:string|null=null;
-  for(const match of String(body||'').matchAll(/<!--\s*dept-bot-finding:(.*?)\s*-->/g)) id=match[1]?.trim()||id;
-  return id;
-};
-const firstLineTitle = (body:unknown) => {
-  const first=String(body||'').split('\n').map(row=>row.replace(/^\s*(?:#{1,6}\s+|>\s?)+/,'').replace(/\*+/g,'').trim()).find(Boolean)||'';
-  return first.length>160?first.slice(0,159)+'…':first;
-};
 const normalizeIssueText = (text:unknown) => String(text||'').replace(/[`*_#]/g,'').replace(/\s+/g,' ').trim().toLowerCase();
-const reliableSeverity = (value:unknown) => value==='low'||value==='medium'||value==='high'?value:null;
 
 type Effect={id:string;task_id:string;kind:string;request:string;state:string;response:string|null;marker:string};
 /**
@@ -141,7 +113,7 @@ export class Publisher {
     const inline:any[]=[],locations=new Map<string,any>(),pr=target.type==='pr';
     for(const finding of result.findings){const location=pr&&finding.format==='inline'?inlineLocation(finding,files):null;if(location)locations.set(finding.id,location);}
     const text=reviewText(result.summary,result.findings,new Set(locations.keys()));
-    for(const finding of text.findings){const location=locations.get(finding.id);if(location)inline.push({body:finding.body+`\n\n<!-- dept-bot-finding:${finding.id} -->`,...location});}
+    for(const finding of text.findings){const location=locations.get(finding.id);if(location)inline.push({body:inlineCommentBody(finding,'reply'),...location});}
     const coverage=`Reviewed commit: ${result.reviewed_sha}\nCoverage: ${result.coverage.join('; ')}`,outputs:any[]=[];
     if(inline.length){
       const path=this.github.path(`/pulls/${target.number}/reviews`),marker=this.marker('inline');
@@ -166,7 +138,7 @@ export class Publisher {
     const text = reviewText(result.summary, result.findings.map((finding:any)=>({...finding,body:markHuman(language,finding)})), new Set([...locations.keys(),...kept.keys()]));
     for(const finding of text.findings){
       const location=locations.get(finding.id);
-      if(location)inline.push({body:finding.body+`\n\n<!-- dept-bot-finding:${finding.id} -->`+findingMetaMarker(finding),...location});
+      if(location)inline.push({body:inlineCommentBody(finding,'review'),...location});
     }
     // A review that moved to new commits while it ran (#770) also names the heads it read before.
     const earlierHeads=(result.reviewed_heads||[]).filter((head:string)=>head!==result.reviewed_sha);
@@ -192,14 +164,7 @@ export class Publisher {
     const shown=new Set(text.findings.map((f:any)=>f.id)),human:HumanItem[]=humanItems(language,{...result,findings:result.findings.filter((f:any)=>shown.has(f.id))},urls);
     const still=new Set([...kept.values()].map(c=>Number(c.id)));
     const resolvedRaw=await this.resolveFixed((result.resolved_comments||[]).map(Number).filter((id:number)=>!still.has(id)).map((id:number)=>earlier.get(id)).filter(Boolean),result.reviewed_sha,objectNumber);
-    const resolved=resolvedRaw.map(r=>{
-      const comment=earlier.get(Number(r.id));
-      const meta=readCommentMeta(comment?.body);
-      const clean=cleanCommentBody(comment?.body);
-      const title=typeof meta.title==='string'&&meta.title.trim()?meta.title.trim():firstLineTitle(clean);
-      const severity=reliableSeverity(meta.severity);
-      return {...r,...(title?{title}:{}),...(severity?{severity}:{}),...(clean?{body:clean}:{})};
-    });
+    const resolved=resolvedRaw.map(r=>({...r,...resolvedCommentDetails(earlier.get(Number(r.id))?.body)}));
     // Pending issues are assembled only from reliable sources (#81): carried inline comments named by comment_id, inline
     // comments created in this round, and non-inline findings. Missing comparison evidence never guesses new or resolved.
     const pending:any[]=[],seenPendingIds=new Set<string>(),seenPendingBodies=new Set<string>(),seenPendingComments=new Set<string>();
@@ -210,9 +175,7 @@ export class Publisher {
       if(keptComment){status='carried';url=keptComment.html_url||null;path=keptComment.path||path;line=keptComment.line??keptComment.original_line??line;}
       else if(newComment){status='new';url=newComment.html_url||null;path=newComment.path||path;line=newComment.line??newComment.original_line??line;}
       const commentId=keptComment?String(keptComment.id??''):newComment?String(newComment.id??''):'';
-      const priorMeta=keptComment?readCommentMeta(keptComment.body):{};
-      const title=typeof finding.title==='string'&&finding.title.trim()?finding.title.trim():typeof priorMeta.title==='string'&&priorMeta.title.trim()?priorMeta.title.trim():undefined;
-      const severity=reliableSeverity(finding.severity)||reliableSeverity(priorMeta.severity);
+      const {title,severity}=pendingCommentMeta(finding,keptComment?.body);
       const id=String(finding.id??''),bodyKey=normalizeIssueText(finding.body||title||'');
       if(commentId&&seenPendingComments.has(commentId))continue;
       if(id&&seenPendingIds.has(id))continue;
@@ -220,7 +183,7 @@ export class Publisher {
       if(commentId)seenPendingComments.add(commentId);
       if(id)seenPendingIds.add(id);
       if(bodyKey)seenPendingBodies.add(bodyKey);
-      pending.push({id:finding.id,title,severity:severity||undefined,body:finding.body,actionable:finding.actionable===true,
+      pending.push({id:finding.id,title,severity,body:finding.body,actionable:finding.actionable===true,
         requires_human_decision:finding.requires_human_decision===true,human_action:typeof finding.human_action==='string'?finding.human_action:undefined,
         status,url,path,line});
     }
