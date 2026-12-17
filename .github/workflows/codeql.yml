@@ -27,8 +27,7 @@ jobs:
     #   - https://gh.io/using-larger-runners (GitHub.com only)
     # Consider using larger runners or machines with greater resources for possible analysis time improvements.
     runs-on: ${{ (matrix.language == 'swift' && 'macos-latest') || 'ubuntu-latest' }}
-    # #734: the slowest recent leg was javascript-typescript at 356 s (run 43825073068); 15 minutes covers a cold CodeQL
-    # pack download and a slow runner while ending a wedged analysis long before the platform's 360-minute default.
+    # Leave room for cold pack downloads while bounding a stalled analysis.
     timeout-minutes: 15
     permissions:
       # required for all workflows
@@ -49,6 +48,9 @@ jobs:
           build-mode: none
         - language: javascript-typescript
           build-mode: none
+          # Preparing the JS overlay base repeatedly exceeds the job budget on main.
+          # Use full scans on both main and PRs so PRs never depend on a stale base.
+          overlay-mode: none
         - language: python
           build-mode: none
         # CodeQL supports the following values keywords for 'language': 'actions', 'c-cpp', 'csharp', 'go', 'java-kotlin', 'javascript-typescript', 'python', 'ruby', 'rust', 'swift'
@@ -72,6 +74,8 @@ jobs:
     # Initializes the CodeQL tools for scanning.
     - name: Initialize CodeQL
       uses: github/codeql-action/init@v4
+      env:
+        CODEQL_OVERLAY_DATABASE_MODE: ${{ matrix.overlay-mode }}
       with:
         languages: ${{ matrix.language }}
         build-mode: ${{ matrix.build-mode }}

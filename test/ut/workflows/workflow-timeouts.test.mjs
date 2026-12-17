@@ -13,7 +13,7 @@ const steps = job => job.steps ?? [];
 
 // Sizes decided on #734: unit and e2e shards keep 30 minutes (slowest recent 762 s and 400 s);
 // the fan-in jobs only validate/upload reports and are bounded at 5 minutes.
-// analyze 15 (slowest leg 356 s), image 10 (slowest leg 85 s).
+// analyze 15, image 10 (slowest leg 85 s).
 const jobBounds = new Map([
   ['checks', new Map([['unit-shards', 30], ['unit', 5], ['e2e-shards', 30], ['e2e', 5]])],
   ['codeql', new Map([['analyze', 15]])],
@@ -39,6 +39,15 @@ for (const [name, bounds] of jobBounds) {
     }
   });
 }
+
+test('codeql.yml selects full scans for JavaScript on every trigger and preserves the job limit', () => {
+  const job = read('codeql').jobs.analyze;
+  const init = steps(job).find(step => step.uses?.startsWith('github/codeql-action/init@'));
+  assert.equal(job['timeout-minutes'], 15);
+  assert.equal(init.env.CODEQL_OVERLAY_DATABASE_MODE, '${{ matrix.overlay-mode }}');
+  const overrides = job.strategy.matrix.include.filter(row => row['overlay-mode'] != null);
+  assert.deepEqual(overrides.map(row => [row.language, row['overlay-mode']]), [['javascript-typescript', 'none']]);
+});
 
 for (const [name, bounds] of commandBounds) {
   const jobs = read(name).jobs ?? {};
