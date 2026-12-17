@@ -50,27 +50,28 @@ export async function reserveAcpPorts(instanceId, names, nextPort = () => random
   await mkdir(reservations, { recursive: true, mode: 0o700 });
   const pending = [...names];
   const ports = {};
-  // Preserve ownership until bind. Stay below the usual Linux ephemeral range so
-  // simultaneous listen(0) sockets and model connections do not take the advertised ports.
-  for (let attempt = 0; pending.length && attempt < 128; attempt++) {
-    const port = nextPort();
-    if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error('acp_port_candidate_invalid');
-    const path = join(reservations, String(port));
-    try { await symlink(instanceId, path); }
-    catch (error) { if (error.code === 'EEXIST') continue; throw error; }
-    try {
+  const created = [];
+  try {
+    // Preserve ownership until bind. Stay below the usual Linux ephemeral range so
+    // simultaneous listen(0) sockets and model connections do not take the advertised ports.
+    for (let attempt = 0; pending.length && attempt < 128; attempt++) {
+      const port = nextPort();
+      if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error('acp_port_candidate_invalid');
+      const path = join(reservations, String(port));
+      try { await symlink(instanceId, path); }
+      catch (error) { if (error.code === 'EEXIST') continue; throw error; }
+      created.push(path);
       if (await canBind(port)) ports[pending.shift()] = port;
       else await unlink(path);
-    } catch (error) {
-      await unlink(path).catch(() => {});
-      throw error;
     }
+    if (pending.length) throw new Error('acp_ports_unavailable');
+    return ports;
+  } catch (error) {
+    await Promise.all(created.map(async path => {
+      if (await readlink(path).catch(() => '') === instanceId) await unlink(path).catch(() => {});
+    }));
+    throw error;
   }
-  if (pending.length) {
-    await releaseAcpPorts(instanceId);
-    throw new Error('acp_ports_unavailable');
-  }
-  return ports;
 }
 
 export async function reserveWorkSwarmPorts(instanceId) {

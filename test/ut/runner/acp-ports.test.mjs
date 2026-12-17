@@ -182,3 +182,72 @@ test('ACP entry reserves a non-ephemeral sidecar port and releases the reservati
   child.stdin.end();
   await within(closedPromise, 3000, 'acp-entry did not exit after stdin close').catch(() => {});
 });
+
+test('generic ACP port reservations roll back links created before a failure', t => {
+  runChild(t, `
+    import assert from 'node:assert/strict';
+    import { readdir } from 'node:fs/promises';
+    import { createServer } from 'node:net';
+    import { join } from 'node:path';
+    import { reserveAcpPorts } from ${JSON.stringify(moduleUrl)};
+    const listen = port => new Promise((resolve, reject) => {
+      const server = createServer();
+      server.once('error', reject);
+      server.listen(port, '127.0.0.1', () => resolve(server));
+    });
+    const close = server => new Promise(resolve => server.close(resolve));
+    let free;
+    for (let port = 18_000; port < 28_000; port++) {
+      try { const server = await listen(port); free = port; await close(server); break; } catch (error) { if (error.code !== 'EADDRINUSE') throw error; }
+    }
+    assert.ok(free, 'expected a free port below the ephemeral range');
+    const dev = 'a'.repeat(48);
+    let calls = 0;
+    await assert.rejects(reserveAcpPorts(dev, ['first', 'second'], () => {
+      if (calls++ === 0) return free;
+      throw new Error('candidate_failed');
+    }), /candidate_failed/);
+    const directory = join(process.env.BOT_LOCAL_WORKSPACE, '.workswarm-ports');
+    assert.deepEqual(await readdir(directory), []);
+    calls = 0;
+    await assert.rejects(reserveAcpPorts(dev, ['first', 'second'], () => calls++ === 0 ? free : 0), /acp_port_candidate_invalid/);
+    assert.deepEqual(await readdir(directory), []);
+  `);
+});
+
+test('harness-entry ACP startup failure releases reservations and records failed state', t => {
+  const workspaceRoot = mkdtempSync(join(tmpdir(), 'harness-entry-cleanup-'));
+  t.after(() => rmSync(workspaceRoot, { recursive: true, force: true }));
+  const workspaceId = randomBytes(24).toString('hex');
+  const root = join(workspaceRoot, 'tasks', workspaceId);
+  const agentDir = join(root, 'agent');
+  mkdirSync(join(root, 'repo'), { recursive: true });
+  mkdirSync(agentDir, { recursive: true });
+  const instanceId = randomBytes(24).toString('hex');
+  const otherInstance = 'b'.repeat(48);
+  const reservations = join(workspaceRoot, '.workswarm-ports');
+  mkdirSync(reservations, { recursive: true });
+  symlinkSync(instanceId, join(reservations, '19001'));
+  symlinkSync(otherInstance, join(reservations, '19002'));
+  writeFileSync(join(agentDir, 'harness.json'), JSON.stringify({
+    harness: 'acp',
+    acp_product: {
+      id: 'fixture',
+      launch: { args: [], mcp: 'http', access: 'native', untrustedCheckout: false, env: {}, answers: {}, sidecars: [] },
+    },
+    instance_id: instanceId,
+    run_token: 'fixture-run-token',
+    executable: 'relative/path',
+    state_workspace_id: workspaceId,
+  }));
+  const result = spawnSync(process.execPath, [resolve('runner/harness-entry.mjs'), root], {
+    env: { ...process.env, BOT_LOCAL_EXECUTION: 'true', BOT_LOCAL_WORKSPACE: workspaceRoot },
+    encoding: 'utf8', timeout: 15_000,
+  });
+  assert.equal(result.status, 1, result.stderr);
+  assert.equal(result.signal, null);
+  const state = JSON.parse(readFileSync(join(agentDir, 'harness-state.json'), 'utf8'));
+  assert.equal(state.state, 'failed');
+  assert.equal(state.error, 'harness_executable_invalid');
+  assert.deepEqual(readdirSync(reservations), ['19002']);
+});
