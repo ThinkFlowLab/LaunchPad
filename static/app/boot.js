@@ -86,8 +86,7 @@ async function start() {
     }
   }
 
-  const channelChallenge = /^#\/identity\/feishu\?challenge=([a-f0-9]{48})$/.exec(location.hash)?.[1];
-  $('github-login').href = '/auth/github/start' + (channelChallenge ? '?channel_challenge=' + channelChallenge : '');
+  $('github-login').href = '/auth/github/start';
   const query = new URLSearchParams(location.search);
   const authError = query.get('auth_error');
   const setupError = query.get('setup_error');

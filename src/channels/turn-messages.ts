@@ -83,8 +83,14 @@ export interface TurnMessageSource {
 }
 
 // Identity commands keep their transport semantics even while an assistant is working.
+const isIdentityCommandText = (raw: string): boolean => {
+  const content = raw.trim();
+  if (/^(?:绑定|重新绑定|重新认证|解绑|身份|\/bind|\/reauth|\/unbind|\/identity)$/i.test(content)) return true;
+  if (/^(?:\/bind|\/reauth)\s+\S/i.test(content)) return true;
+  return /^(?:绑定|重新绑定|重新认证)\s+[A-Za-z0-9\-－—_\s]+$/i.test(content);
+};
 export const assistantMessage = (event: ChannelEvent, received = Date.now()): boolean => event.kind === 'message' && event.sender_type === 'user' &&
-  Math.abs(received - event.created_at) <= 300_000 && !/^(?:绑定|\/bind|重新认证|\/reauth|确认绑定|\/confirm|解绑|\/unbind|身份|\/identity)(?:\s|$)/.test((event.command_text ?? event.content).trim());
+  Math.abs(received - event.created_at) <= 300_000 && !isIdentityCommandText(event.command_text ?? event.content);
 
 export class ChannelTurnMessages {
   private readonly active = new Map<string, { turn: string; merge: (source: Row, reply: boolean) => boolean; settle: () => Promise<void> }>();

@@ -211,10 +211,10 @@ test('binding generation remains available while optional group metadata is slow
     const gate = new Promise(resolve => { release = resolve; });
     await page.route('**/api/channels/service-bindings', async route => { await gate; await route.continue().catch(() => {}); });
     await login(page, f, '#/identity/feishu');
-    await expect(page.getByRole('button', { name: '生成绑定串', exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: '生成绑定码', exact: true })).toBeVisible();
     await page.goto(f.h.admin + '/#/preferences'); release();
     await expect(page.getByRole('heading', { name: '身份与权限', exact: true })).toBeVisible();
-    await expect(page.getByRole('button', { name: '生成绑定串', exact: true })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: '生成绑定码', exact: true })).toHaveCount(0);
   } finally { release?.(); await f.close(); }
 });
 
@@ -384,9 +384,9 @@ test('个人设置仅列出纯个人项，系统设置按能力过滤可见分�
 });
 
 test.describe('channels-console-binding', () => {
-  // #236: the console issues one binding string for the chosen bot, and the page shows 已绑定 only after the private-chat
-  // message carrying it has been accepted and read back from the server. Copying or waiting alone is never a success.
-  test('the console issues a binding string and only the server-confirmed binding is shown', async ({ page }) => {
+  // #236 & #112: the console issues an 8-char short code for the chosen bot, and the page shows 已绑定 only after the
+  // private-chat message carrying it has been accepted and read back from the server. Copying alone is never a success.
+  test('the console issues an 8-char short code and only the server-confirmed binding is shown', async ({ page }) => {
     test.setTimeout(90000);
     const f = await channelFixture(), { h, admin, password, id } = f, errors = [];
     page.on('pageerror', e => errors.push(e.message));
@@ -398,34 +398,34 @@ test.describe('channels-console-binding', () => {
       await page.getByRole('button', { name: '登录', exact: true }).click();
       await expect(page.getByRole('heading', { name: '飞书身份绑定' })).toBeVisible();
       await page.getByRole('button', { name: '创建个人绑定', exact: true }).click();
-      await page.getByRole('button', { name: /^(生成绑定串|重新绑定)$/ }).first().click();
+      await page.getByRole('button', { name: /^(生成绑定码|重新绑定)$/ }).first().click();
       const issued = page.locator('.channel-binding-console code').first();
-      await expect(issued).toContainText('绑定 FSB-');
+      await expect(issued).toHaveText(/^(?:重新绑定 )?[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}$/);
       const previous = (await issued.textContent()).trim();
-      await expect(page.getByText('等待飞书中发送这条消息…', { exact: false })).toBeVisible();
+      await expect(page.getByText(/等待飞书中.*发送/, { exact: false })).toBeVisible();
       // The code is issued, not bound: copying it changes only the clipboard.
       expect(identities()).toBe(0);
-      await page.getByRole('button', { name: '复制绑定串', exact: true }).first().click();
+      await page.getByRole('button', { name: '复制绑定码', exact: true }).first().click();
       // Copying only touches the clipboard; a blocked clipboard is reported as a failed copy, never as a binding.
       await expect(page.getByText(/已复制。复制只影响剪贴板|复制失败，请选中上面的文字手动复制。/)).toBeVisible();
       expect(identities()).toBe(0);
-      // Asking for another string replaces the one on screen instead of stacking a second box, and the newer string wins.
-      await page.getByRole('button', { name: /^(生成绑定串|重新绑定)$/ }).first().click();
+      // Asking for another code replaces the one on screen instead of stacking a second box, and the newer code wins.
+      await page.getByRole('button', { name: /^(生成绑定码|重新绑定)$/ }).first().click();
       await expect(page.locator('.channel-binding-console')).toHaveCount(1);
       await expect(page.locator('.channel-binding-console code')).toHaveCount(1);
       await expect(page.locator('.channel-binding-console code')).not.toHaveText(previous, { timeout: 15000 });
       const command = (await page.locator('.channel-binding-console code').textContent()).trim();
       expect(command).not.toBe(previous);
-      // The private-chat message carrying the console's own string is the proof; one message binds.
+      // The private-chat message carrying the console's 8-char code is the proof; one message binds.
       const sent = await post(h, id, envelope(command, { sender: { sender_id: { open_id: 'ou_console' } }, message: { chat_id: 'oc_console' } }));
       expect((await finished(h, sent.value.operation_id)).state).toBe('completed');
       expect(identities()).toBe(1);
       // Only after the server confirms does the page show the new binding, and it names the bound account.
-      await expect(page.locator('.channel-binding').filter({ hasText: '已绑定' })).toHaveCount(2, { timeout: 15000 });
+      await expect(page.getByLabel('我的飞书账号', { exact: true }).filter({ hasText: '已绑定' })).toHaveCount(2, { timeout: 15000 });
       await page.setViewportSize({ width: 390, height: 844 });
-      await expect(page.locator('.channel-binding').filter({ hasText: '已绑定' })).toHaveCount(2);
+      await expect(page.getByLabel('我的飞书账号', { exact: true }).filter({ hasText: '已绑定' })).toHaveCount(2);
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-      const first = page.locator('.channel-binding').filter({ hasText: '已绑定' }).first();
+      const first = page.getByLabel('我的飞书账号', { exact: true }).filter({ hasText: '已绑定' }).first();
       await first.scrollIntoViewIfNeeded();
       const bound = await first.evaluate(el => {
         const b = el.getBoundingClientRect(), hit = document.elementFromPoint(b.left + 8, b.top + b.height / 2);
@@ -462,9 +462,9 @@ test.describe('channels', () => {
       const configured = (await admin('/api/management/query', 'POST', { operation: 'get_effective_config', target: { project_id: '101' }, arguments: {} })).value;
       expect(configured.manager.prompt.effective).toBe('Inspect evidence and cite the original logs.');
       const grantsBefore = copyGet(h.store, 'SELECT count(*) n FROM scoped_grants').n;
-      const unproved = await post(h, id, envelope('确认绑定 forwarded-or-unverified-token'));
+      const unproved = await post(h, id, envelope('绑定 2345-6789'));
       const unprovedResult = await finished(h, unproved.value.operation_id);
-      expect(unprovedResult.error).toBe('binding_confirmation_invalid'); expect(copyGet(h.store, 'SELECT count(*) n FROM scoped_grants').n).toBe(grantsBefore);
+      expect(unprovedResult.error).toBe('binding_code_invalid'); expect(copyGet(h.store, 'SELECT count(*) n FROM scoped_grants').n).toBe(grantsBefore);
       await seed(h.store, "UPDATE installed_repositories SET private=1 WHERE repository_id='101'");
       // A group without a service role binding only learns how to bind one; it runs no management request.
       const group = await post(h, id, inGroup('/project 101 看看 blocked 任务')); const refused = await finished(h, group.value.operation_id);

@@ -94,6 +94,7 @@ function identityFormBeingEdited() {
   const panel = location.hash.startsWith('#/settings/') ? $('settings-panel') : $('identity-panel');
   if (!panel) return false;
   if ([...panel.querySelectorAll('dialog')].some(dialog => dialog.open)) return true;
+  if (panel.querySelector('.channel-binding-console[data-binding-waiting=true]')) return true;
   const active = document.activeElement;
   if (active && typeof panel.contains === 'function' && panel.contains(active)) return true;
   return [...panel.querySelectorAll('input, textarea')].some(field => typedEntry(field) && String(field.value ?? '') !== '');

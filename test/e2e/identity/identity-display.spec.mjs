@@ -86,24 +86,14 @@ for (const kind of ['github', 'local']) for (const locale of ['zh-CN', 'en']) {
         await expect(binding).toContainText(locale === 'en' ? `${name}’s Feishu account` : `${name} 的飞书账号`);
         await expect(binding).toContainText((locale === 'en' ? 'Linked platform account: ' : '关联平台账户：') + name);
         await page.getByRole('button', { name: '创建个人绑定', exact: true }).click();
-        await page.getByText('使用旧私聊认证字符串（兼容入口）', { exact: true }).click();
-        await expect(page.locator('.feishu-legacy-binding form')).toContainText((locale === 'en' ? 'This will link to your current platform account: ' : '将绑定到当前平台账户：') + name);
+        await expect(page.locator('#feishu-personal-creator')).toContainText((locale === 'en' ? 'This will link to your current platform account: ' : '当前将绑定到平台账户：') + name);
         await expect(page.locator('#identity-panel')).not.toContainText(/github:\d+:/);
         await noOverflow(page);
 
-        // Open the actual link issued by the local Feishu transport, then claim it as the signed-in person.
-        const started = await post(f.h, id, envelope('/bind', { sender: { sender_id: { open_id: 'ou_pending_' + width } } }));
-        expect((await finished(f.h, started.value.operation_id)).state).toBe('completed');
-        const outbox = (await channelGet(f.h.store, 'SELECT * FROM channel_outbox WHERE source_event=?', started.value.operation_id));
-        const reply = f.h.store.secrets.open(outbox.payload, 'channel-outbox:' + outbox.id);
-        const challenge = /challenge=([a-f0-9]+)/.exec(JSON.stringify(reply))[1];
-        await page.goto(f.h.admin + '/auth/channels/start?challenge=' + challenge);
-        await expect(page.locator('#feishu-identity')).toContainText((locale === 'en' ? 'This will link to your current platform account: ' : '将绑定到当前平台账户：') + name);
-        await expect(page.locator('#identity-panel')).not.toContainText(/github:\d+:/);
-        await noOverflow(page);
-        await page.getByRole('button', { name: '绑定到当前平台账户', exact: true }).click();
-        const pending = page.getByLabel('待确认的飞书身份').last();
-        await expect(pending).toContainText(name);
+        // Open the ?bind=<connector_id> deep link issued by the Feishu binding card: locks the bot and shows the readable account name.
+        await page.goto(f.h.admin + '/#/identity/feishu?bind=' + id);
+        await expect(page.locator('#feishu-identity')).toContainText((locale === 'en' ? 'This will link to your current platform account: ' : '当前将绑定到平台账户：') + name);
+        await expect(page.locator(`[data-binding-connector="${id}"] .channel-binding-console code`)).toBeVisible();
         await expect(page.locator('#identity-panel')).not.toContainText(/github:\d+:/);
         await noOverflow(page);
       }

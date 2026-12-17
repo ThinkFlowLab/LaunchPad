@@ -73,83 +73,77 @@ test('HTTP acknowledges a slow model promptly, duplicate events/messages execute
   assert.equal(copyGet(h.store, "SELECT count(*) n FROM management_commands WHERE channel='im'").n, 1);
 });
 
-test('dual-end binding supports optional browser-bound GitHub login; forwarding, wrong operator, expiry, replay and conflict do not grant access', async t => {
+test('dual-end 8-char binding supports GitHub login; expiry, replay, conflict and connector disable do not grant access', async t => {
   const wire = transport(); let service;
   const f = await identityFixture(t, { channels: { origin: 'https://console.example.test', fetch: wire.fetch }, onChannels: s => { service = s; } });
   const { h, admin } = f, id = await connector(admin);
+  // Sending 绑定 in Feishu returns a binding card linking directly to #/identity/feishu?bind=<id>.
   const initial = await post(h, id, envelope('绑定')); await finished(h, initial.value.operation_id);
-  const binding = (await channelGet(h.store, 'SELECT * FROM channel_bind_requests'));
-  const data = h.store.secrets.open((await channelGet(h.store, 'SELECT * FROM channel_outbox WHERE source_event=?', initial.value.operation_id)).payload,
-    'channel-outbox:' + (await channelGet(h.store, 'SELECT * FROM channel_outbox WHERE source_event=?', initial.value.operation_id)).id);
-  const challenge = /challenge=([a-f0-9]+)/.exec(JSON.stringify(data))[1];
+  await until(() => wire.sent.length > 0);
+  const cardPayload = JSON.stringify(wire.sent.at(-1).content);
+  assert.ok(cardPayload.includes(`#/identity/feishu?bind=${id}`), cardPayload);
   assert.equal(copyGet(h.store, "SELECT count(*) n FROM external_identities WHERE provider='feishu'").n, 0);
-  const started = await fetch(h.admin + '/auth/channels/start?challenge=' + challenge, { redirect: 'manual' });
-  assert.equal(started.status, 303); assert.equal(started.headers.get('location'), '/#/identity/feishu?challenge=' + challenge);
-  assert.equal(started.headers.getSetCookie().length, 0);
-  const github = await fetch(h.admin + '/auth/github/start?channel_challenge=' + challenge, { redirect: 'manual' });
+  // Browser-bound GitHub login still refuses forwarded callbacks without the browser cookie.
+  const github = await fetch(h.admin + '/auth/github/start', { redirect: 'manual' });
   const browserCookie = github.headers.getSetCookie()[0].split(';')[0];
   const auth = await fetch(github.headers.get('location'), { redirect: 'manual' }), callback = auth.headers.get('location');
   const forwarded = await fetch(callback, { redirect: 'manual' }); assert.match(forwarded.headers.get('location'), /invalid_oauth_state/);
-  const verified = await fetch(callback, { redirect: 'manual', headers: { Cookie: browserCookie } }); assert.equal(verified.headers.get('location'), '/?github_auth=1#/identity/feishu');
+  const verified = await fetch(callback, { redirect: 'manual', headers: { Cookie: browserCookie } }); assert.equal(verified.headers.get('location'), '/?github_auth=1#/identity');
   const cookie = verified.headers.getSetCookie().find(s => s.startsWith('bot_session=')).split(';')[0];
-  // Signing in does not wait for the GitHub permission check (#708); count grants once it has ended, as the console waits.
-  while ((await (await fetch(h.admin + '/api/auth/me', { headers: { Cookie: cookie } })).json()).github_verification) await new Promise(resolve => setTimeout(resolve, 25));
-  const pending = await (await fetch(h.admin + '/api/channels/bindings', { headers: { Cookie: cookie } })).json();
-  assert.equal(pending.pending[0].open_id, 'ou_alice');
-  assert.equal(pending.pending[0].account.id, (await channelGet(h.store, 'SELECT principal_id FROM channel_bind_requests')).principal_id);
-  const confirmation = pending.pending[0].confirmation, principal = (await channelGet(h.store, 'SELECT principal_id FROM channel_bind_requests')).principal_id;
+  let me;
+  while ((me = await (await fetch(h.admin + '/api/auth/me', { headers: { Cookie: cookie } })).json()).github_verification) await new Promise(resolve => setTimeout(resolve, 25));
+  const principal = me.id;
+  // Issue an 8-char short code from the authenticated GitHub session; requires CSRF.
+  assert.equal((await fetch(h.admin + '/api/channels/bindings/issue', { method: 'POST', headers: { Cookie: cookie, 'Content-Type': 'application/json' }, body: JSON.stringify({ connector_id: id }) })).status, 403);
+  const issuedRes = await fetch(h.admin + '/api/channels/bindings/issue', {
+    method: 'POST', headers: { Cookie: cookie, 'Content-Type': 'application/json', 'X-CSRF-Token': me.csrf_token },
+    body: JSON.stringify({ connector_id: id }),
+  });
+  assert.equal(issuedRes.status, 201);
+  const issued = await issuedRes.json();
+  assert.match(issued.code, /^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}$/);
+  assert.ok(issued.expires_at - Date.now() <= 300000);
   const grantCount = copyGet(h.store, 'SELECT count(*) n FROM scoped_grants').n;
   assert.equal(copyGet(h.store, "SELECT count(*) n FROM external_identities WHERE provider='feishu'").n, 0);
-  const wrong = await post(h, id, envelope('确认绑定 ' + confirmation, { sender: { sender_id: { open_id: 'ou_bob' } } }));
-  assert.equal((await finished(h, wrong.value.operation_id)).error, 'binding_operator_mismatch');
-  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM scoped_grants').n, grantCount);
-  const good = await post(h, id, envelope('确认绑定 ' + confirmation)); assert.equal((await finished(h, good.value.operation_id)).state, 'completed');
+  const good = await post(h, id, envelope(issued.code)); assert.equal((await finished(h, good.value.operation_id)).state, 'completed');
   const identity = copyGet(h.store, "SELECT * FROM external_identities WHERE provider='feishu'"); assert.equal(identity.principal_id, principal);
   assert.equal(identity.connector, id + ':cli_fixture'); assert.equal(identity.external_tenant, 'actor-tenant');
-  const replay = await post(h, id, envelope('确认绑定 ' + confirmation)); assert.equal((await finished(h, replay.value.operation_id)).error, 'binding_replayed');
+  const replay = await post(h, id, envelope('绑定 ' + issued.code)); assert.equal((await finished(h, replay.value.operation_id)).error, 'binding_replayed');
   assert.equal(copyGet(h.store, 'SELECT count(*) n FROM scoped_grants').n, grantCount);
   const event = service.adapter(service.connector(id)).normalize(envelope('绑定'));
-  const expired = await service.bindings.begin(event); await seed(h.store, 'UPDATE channel_bind_requests SET expires_at=0 WHERE challenge_hash=?', digest(expired.challenge));
-  await assert.rejects(async () => service.bindings.request(expired.challenge), /binding_expired/);
-  // A second GitHub identity can prove itself but cannot take over Alice's existing mapping.
+  // A second GitHub identity can issue a code but cannot take over Alice's existing mapping.
   f.state.id = 43; const other = await f.login(); const otherSession = await createSession(h.store, other.result.principal_id, other.result.identity_id);
   const conflictGrants = copyGet(h.store, 'SELECT count(*) n FROM scoped_grants').n;
-  const conflict = await service.bindings.begin(event); await service.bindings.associateOAuth(conflict.challenge, 'other-state');
-  await service.bindings.githubAuthenticated('other-state', otherSession.token);
-  const confirm = (await service.bindings.pending(other.result.principal_id))[0].confirmation;
-  await assert.rejects(service.bindings.confirm({ ...event, event_id: 'confirm-conflict' }, confirm), /external_identity_conflict/);
+  const conflictCode = await service.bindings.issue(id, otherSession.token);
+  await assert.rejects(service.bindings.redeem(conflictCode.code, { ...event, event_id: 'redeem-conflict' }), /external_identity_conflict/);
   assert.equal(copyGet(h.store, 'SELECT count(*) n FROM scoped_grants').n, conflictGrants);
   assert.equal(copyGet(h.store, 'SELECT principal_id FROM external_identities WHERE id=?', identity.id).principal_id, principal);
-  assert.ok(binding.expires_at - Date.now() <= 300000);
   // A principal with no project grants can bind an identity; association still cannot authorize a query.
   f.state.id = 44; f.state.owner = false; f.state.admin = false;
   const unprivileged = await f.login(), unprivilegedSession = await createSession(h.store, unprivileged.result.principal_id, unprivileged.result.identity_id);
-  const unprivilegedEvent = { ...event, actor_tenant: 'external-tenant', actor_id: 'ou_unprivileged', event_id: 'unprivileged-start' };
-  const noGrant = await service.bindings.begin(unprivilegedEvent); await service.bindings.associateOAuth(noGrant.challenge, 'no-grant-state');
-  await service.bindings.githubAuthenticated('no-grant-state', unprivilegedSession.token);
-  const noGrantCode = (await service.bindings.pending(unprivileged.result.principal_id))[0].confirmation, before = copyGet(h.store, 'SELECT count(*) n FROM scoped_grants').n;
-  await service.bindings.confirm({ ...unprivilegedEvent, event_id: 'unprivileged-confirm' }, noGrantCode);
+  const unprivilegedEvent = { ...event, actor_tenant: 'external-tenant', actor_id: 'ou_unprivileged', event_id: 'unprivileged-redeem' };
+  const noGrant = await service.bindings.issue(id, unprivilegedSession.token);
+  const before = copyGet(h.store, 'SELECT count(*) n FROM scoped_grants').n;
+  await service.bindings.redeem(noGrant.code, unprivilegedEvent);
   assert.equal(copyGet(h.store, 'SELECT count(*) n FROM scoped_grants').n, before);
   const noPermission = await post(h, id, envelope(ask(), { sender: { tenant_key: 'external-tenant', sender_id: { open_id: 'ou_unprivileged' } } }));
   assert.equal((await finished(h, noPermission.value.operation_id)).state, 'completed');
   await until(() => wire.sent.some(s => JSON.stringify(s.content).includes(noGitHubPermission)));
   assert.equal(copyGet(h.store, "SELECT count(*) n FROM management_commands WHERE channel='im'").n, 0);
-  const late = await service.bindings.begin({ ...event, actor_id: 'ou_expired' }); await service.bindings.associateOAuth(late.challenge, 'late-state');
-  await service.bindings.githubAuthenticated('late-state', unprivilegedSession.token);
-  const lateCode = (await service.bindings.pending(unprivileged.result.principal_id)).find(p => p.open_id === 'ou_expired').confirmation;
-  await seed(h.store, 'UPDATE channel_bind_requests SET expires_at=0 WHERE challenge_hash=?', digest(late.challenge));
-  await assert.rejects(service.bindings.confirm({ ...event, actor_id: 'ou_expired', event_id: 'expired-confirm' }, lateCode), /binding_expired/);
-  const racingEvent = { ...event, actor_id: 'ou_removed_during_proof' }, racing = await service.bindings.begin(racingEvent);
-  await service.bindings.associateOAuth(racing.challenge, 'racing-state'); await service.bindings.githubAuthenticated('racing-state', unprivilegedSession.token);
-  const racingCode = (await service.bindings.pending(unprivileged.result.principal_id)).find(p => p.open_id === racingEvent.actor_id).confirmation;
-  // Disable after confirm's first source check so only the proof recheck can refuse the binding.
+  // Expired code is refused before any identity is minted.
+  const late = await service.bindings.issue(id, unprivilegedSession.token);
+  await seed(h.store, 'UPDATE channel_bind_requests SET expires_at=0 WHERE challenge_hash=?', late.request_id);
+  await assert.rejects(service.bindings.redeem(late.code, { ...event, actor_id: 'ou_expired', event_id: 'expired-redeem' }), /binding_expired/);
+  // Disabling the connector while proof completion runs refuses the binding.
+  const racingEvent = { ...event, actor_id: 'ou_removed_during_proof', event_id: 'racing-redeem' };
+  const racing = await service.bindings.issue(id, unprivilegedSession.token);
   const { identities } = service.bindings, complete = identities.completeExternalBinding;
   const credential = service.bindings.credential(event);
   t.mock.method(identities, 'completeExternalBinding', async function (...args) {
     await seed(h.store, 'UPDATE channel_connectors SET enabled=0 WHERE id=?', id);
     return complete.apply(this, args);
   });
-  await assert.rejects(service.bindings.confirm({ ...racingEvent, event_id: 'racing-confirm' }, racingCode), /channel_connector_inactive/);
+  await assert.rejects(service.bindings.redeem(racing.code, racingEvent), /channel_connector_inactive/);
   assert.equal(copyGet(h.store, 'SELECT count(*) n FROM external_identities WHERE external_actor=?', racingEvent.actor_id).n, 0);
   await assert.rejects(identities.beginVerifiedExternalBinding(unprivilegedSession.token, credential), /channel_connector_inactive/);
   await assert.rejects(identities.resolveExternalPrincipal(credential), /channel_connector_inactive/);
@@ -160,21 +154,15 @@ test('local accounts bind without GitHub configuration and Feishu access follows
   const local = await member('local-feishu', { repository_ids: ['101'] });
   assert.equal((await h.client()('/api/auth/github/status')).value.enabled, false);
   assert.equal(copyGet(h.store, "SELECT count(*) n FROM external_identities WHERE principal_id=? AND provider='github'", local.id).n, 0);
-  const event = service.adapter(service.connector(id)).normalize(envelope('/bind', { sender: { sender_id: { open_id: 'ou_local' } } }));
-  const begun = await service.bindings.begin(event), claim = { challenge: begun.challenge };
-  const link = await fetch(h.admin + '/auth/channels/start?challenge=' + begun.challenge, { redirect: 'manual' });
-  assert.equal(link.status, 303); assert.equal(link.headers.get('cache-control'), 'no-store');
-  assert.equal((await channelGet(h.store, 'SELECT principal_id FROM channel_bind_requests WHERE challenge_hash=?', digest(begun.challenge))).principal_id, null);
-  assert.equal((await h.client()('/api/channels/bindings/claim', 'POST', claim)).status, 401);
-  assert.equal((await local.client('/api/channels/bindings/claim', 'POST', claim, { 'X-CSRF-Token': '' })).value.error, 'csrf_required');
-  assert.equal((await local.client('/api/channels/bindings/claim', 'POST', { ...claim, principal_id: 'self-asserted-owner' })).value.error, 'unknown_field');
+  assert.equal((await h.client()('/api/channels/bindings/issue', 'POST', { connector_id: id })).status, 401);
+  assert.equal((await local.client('/api/channels/bindings/issue', 'POST', { connector_id: id }, { 'X-CSRF-Token': '' })).value.error, 'csrf_required');
+  assert.equal((await local.client('/api/channels/bindings/issue', 'POST', { connector_id: id, principal_id: 'self-asserted-owner' })).value.error, 'unknown_field');
   const grants = copyGet(h.store, 'SELECT count(*) n FROM scoped_grants').n;
-  assert.deepEqual((await local.client('/api/channels/bindings/claim', 'POST', claim)).value, { state: 'pending_confirmation' });
-  const pending = (await local.client('/api/channels/bindings')).value.pending[0];
-  assert.equal(pending.account.id, local.id); assert.equal(pending.account.username, 'local-feishu');
-  assert.equal((await local.client('/api/channels/bindings/claim', 'POST', claim)).value.error, 'binding_login_already_started');
+  const issued = await local.client('/api/channels/bindings/issue', 'POST', { connector_id: id });
+  assert.equal(issued.status, 201);
   assert.equal((await h.client()('/api/channels/bindings')).status, 401);
-  await service.bindings.confirm({ ...event, event_id: 'local-confirm' }, pending.confirmation);
+  const event = service.adapter(service.connector(id)).normalize(envelope(issued.value.code, { sender: { sender_id: { open_id: 'ou_local' } } }));
+  await service.bindings.redeem(issued.value.code, event);
   assert.equal(copyGet(h.store, "SELECT principal_id FROM external_identities WHERE provider='feishu' AND external_actor='ou_local'").principal_id, local.id);
   assert.equal(copyGet(h.store, 'SELECT count(*) n FROM scoped_grants').n, grants);
   scriptedModel(f, [readNamed, '已读取任务事实。']);
@@ -189,48 +177,11 @@ test('local accounts bind without GitHub configuration and Feishu access follows
   await until(() => f.wire.sent.some(s => JSON.stringify(s.content).includes(noProjects)));
   assert.equal(copyGet(h.store, "SELECT status FROM external_identities WHERE provider='feishu' AND external_actor='ou_local'").status, 'active');
   const unprivileged = await member('local-no-grants', { repository_ids: [] });
-  const noGrantsEvent = { ...event, actor_id: 'ou_local_no_grants', event_id: 'no-grants-start' }, noGrants = await service.bindings.begin(noGrantsEvent);
-  await service.bindings.authenticate(noGrants.challenge, (await createSession(h.store, unprivileged.id)).token);
-  const code = (await service.bindings.pending(unprivileged.id))[0].confirmation;
-  await service.bindings.confirm({ ...noGrantsEvent, event_id: 'no-grants-confirm' }, String(code));
+  const noGrantIssued = await service.bindings.issue(id, (await createSession(h.store, unprivileged.id)).token);
+  await service.bindings.redeem(noGrantIssued.code, { ...event, actor_id: 'ou_local_no_grants', event_id: 'no-grants-redeem' });
   const blocked = await post(h, id, envelope(ask(), { sender: { sender_id: { open_id: 'ou_local_no_grants' } }, message: { chat_id: 'oc_no_grants' } }));
   assert.equal((await finished(h, blocked.value.operation_id)).state, 'completed'); assert.equal(copyGet(h.store, "SELECT count(*) n FROM management_commands WHERE channel='im'").n, 0);
   assert.equal(copyGet(h.store, "SELECT count(*) n FROM external_identities WHERE provider='github'").n, 0);
-});
-
-test('a private-chat authentication code binds in the console once, requires a session and CSRF, and never adds grants', async t => {
-  const { h, id, admin, member, service } = await channelFixture(t);
-  const local = await member('code-local', {}), other = await connector(admin, { app_id: 'cli_other' });
-  const started = await post(h, id, envelope('/bind', { sender: { sender_id: { open_id: 'ou_code' } } }));
-  assert.equal((await finished(h, started.value.operation_id)).state, 'completed');
-  const outbox = (await channelGet(h.store, 'SELECT * FROM channel_outbox WHERE source_event=?', started.value.operation_id));
-  const reply = JSON.stringify(h.store.secrets.open(outbox.payload, 'channel-outbox:' + outbox.id));
-  const code = /FSB-[a-f0-9]{48}/.exec(reply)[0], challenge = /challenge=([a-f0-9]{48})/.exec(reply)[1];
-  const route = '/api/channels/bindings/confirm', input = { code, connector_id: id };
-  assert.doesNotMatch(JSON.stringify((await local.client('/api/channels/bindings')).value), new RegExp(code));
-  assert.equal((await h.client()(route, 'POST', input)).status, 401);
-  assert.equal((await local.client(route, 'POST', input, { 'X-CSRF-Token': '' })).value.error, 'csrf_required');
-  assert.equal((await local.client(route, 'POST', { ...input, principal_id: 'self-asserted' })).value.error, 'unknown_field');
-  assert.equal((await local.client(route, 'POST', { ...input, code: challenge })).value.error, 'binding_code_invalid');
-  assert.equal((await local.client(route, 'POST', { ...input, connector_id: other })).value.error, 'binding_code_invalid');
-  const grants = copyGet(h.store, 'SELECT count(*) n FROM scoped_grants').n;
-  const result = await local.client(route, 'POST', input);
-  assert.equal(result.status, 201); assert.equal(result.value.state, 'bound'); assert.equal(result.value.principal_id, local.id);
-  await local.client('/api/auth/me');
-  assert.equal((await local.client(route, 'POST', input)).value.error, 'binding_replayed');
-  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM scoped_grants').n, grants);
-  assert.equal(copyGet(h.store, "SELECT count(*) n FROM external_identities WHERE provider='github'").n, 0);
-  const denied = await post(h, id, envelope(ask(), { sender: { sender_id: { open_id: 'ou_code' } } }));
-  assert.equal((await finished(h, denied.value.operation_id)).state, 'completed'); assert.equal((await managementOutcome(h, denied.value.operation_id)).message, 'completed');
-  const e = service.adapter(service.connector(id)).normalize(envelope('/bind', { sender: { sender_id: { open_id: 'ou_code' } } }));
-  const conflict = await service.bindings.begin(e);
-  assert.equal((await admin(route, 'POST', { code: conflict.code, connector_id: id })).value.error, 'external_identity_conflict');
-  const expired = await service.bindings.begin({ ...e, actor_id: 'ou_expired_code' });
-  await seed(h.store, 'UPDATE channel_bind_requests SET expires_at=0 WHERE code_hash=?', digest(expired.code));
-  assert.equal((await local.client(route, 'POST', { code: expired.code, connector_id: id })).value.error, 'binding_expired');
-  const legacy = await service.bindings.begin({ ...e, actor_id: 'ou_legacy_code' });
-  await service.bindings.authenticate(legacy.challenge, (await createSession(h.store, local.id)).token);
-  assert.equal((await local.client(route, 'POST', { code: legacy.code, connector_id: id })).value.error, 'binding_login_already_started');
 });
 
 // The session ends while `during` runs: its row is deleted, uncommitted, before `during` starts, and committed right after.
@@ -249,49 +200,33 @@ async function endSessionDuring(h, token, during) {
   await outcome;
 }
 
-test('console authentication codes fence concurrent accounts, revoked sessions, connector changes and group sources', async t => {
+test('short-code redemption fences concurrent accounts, revoked sessions, disabled connectors and group sources', async t => {
   const { h, id, service, member } = await channelFixture(t);
   const a = await member('code-race-a', {}), b = await member('code-race-b', {});
   const aSession = await createSession(h.store, a.id), bSession = await createSession(h.store, b.id);
-  const e = service.adapter(service.connector(id)).normalize(envelope('/bind', { sender: { sender_id: { open_id: 'ou_code_race' } } }));
-  await assert.rejects(async () => await service.bindings.begin({ ...e, chat_type: 'group' }), /binding_private_chat_required/);
-  const racing = await service.bindings.begin(e);
-  const results = await Promise.allSettled([service.bindings.confirmCode(racing.code, id, aSession.token), service.bindings.confirmCode(racing.code, id, bSession.token)]);
+  const e = service.adapter(service.connector(id)).normalize(envelope('binding', { sender: { sender_id: { open_id: 'ou_code_race' } } }));
+  const groupCode = await service.bindings.issue(id, aSession.token);
+  await assert.rejects(async () => await service.bindings.redeem(groupCode.code, { ...e, chat_type: 'group' }), /binding_private_chat_required/);
+  // Two accounts racing to bind the same Feishu open_id via their own codes: only one succeeds, the other sees conflict.
+  const codeA = await service.bindings.issue(id, aSession.token), codeB = await service.bindings.issue(id, bSession.token);
+  const results = await Promise.allSettled([
+    service.bindings.redeem(codeA.code, { ...e, event_id: 'race-a' }),
+    service.bindings.redeem(codeB.code, { ...e, event_id: 'race-b' }),
+  ]);
   assert.equal(results.filter(r => r.status === 'fulfilled').length, 1);
   assert.equal(copyGet(h.store, "SELECT count(*) n FROM external_identities WHERE external_actor='ou_code_race'").n, 1);
-  const revoked = await service.bindings.begin({ ...e, actor_id: 'ou_revoked_code' });
-  await endSessionDuring(h, bSession.token, () => assert.rejects(service.bindings.confirmCode(revoked.code, id, bSession.token), /login_required/));
-  const disabled = await service.bindings.begin({ ...e, actor_id: 'ou_disabled_code' });
-  const confirming = assert.rejects(service.bindings.confirmCode(disabled.code, id, aSession.token), /channel_connector_inactive|channel_revision_conflict/);
-  await seed(h.store, 'UPDATE channel_connectors SET enabled=0,revision=revision+1 WHERE id=?', id);
-  await confirming;
-  assert.equal(copyGet(h.store, "SELECT count(*) n FROM external_identities WHERE external_actor IN ('ou_revoked_code','ou_disabled_code')").n, 0);
-});
-
-test('platform binding claims fence concurrent accounts, revoked sessions and disabled connectors', async t => {
-  const { h, id, service, member } = await channelFixture(t);
-  const a = await member('claim-a', {}), b = await member('claim-b', {});
-  const aSession = await createSession(h.store, a.id), bSession = await createSession(h.store, b.id);
-  const event = service.adapter(service.connector(id)).normalize(envelope('/bind', { sender: { sender_id: { open_id: 'ou_claim' } } }));
-  const begun = await service.bindings.begin(event);
-  const results = await Promise.allSettled([service.bindings.authenticate(begun.challenge, aSession.token), service.bindings.authenticate(begun.challenge, bSession.token)]);
-  assert.equal(results.filter(r => r.status === 'fulfilled').length, 1);
-  assert.equal((await channelGet(h.store, 'SELECT count(*) n FROM channel_bind_requests WHERE principal_id IS NOT NULL')).n, 1);
-  const expired = await service.bindings.begin({ ...event, actor_id: 'ou_expired_claim' });
-  await seed(h.store, 'UPDATE channel_bind_requests SET expires_at=0 WHERE challenge_hash=?', digest(expired.challenge));
-  await assert.rejects(service.bindings.authenticate(expired.challenge, aSession.token), /binding_expired/);
-  const revoked = await service.bindings.begin({ ...event, actor_id: 'ou_revoked_claim' });
-  await endSessionDuring(h, bSession.token, () => assert.rejects(service.bindings.authenticate(revoked.challenge, bSession.token), /login_required/));
-  assert.equal((await channelGet(h.store, 'SELECT principal_id FROM channel_bind_requests WHERE challenge_hash=?', digest(revoked.challenge))).principal_id, null);
-  const disabled = await service.bindings.begin({ ...event, actor_id: 'ou_disabled_claim' });
-  // The connector is disabled while the claim waits for its proof: the claim's transaction refuses it.
+  // Session revoked concurrently during redemption fails closed with binding_session_changed.
+  const revoked = await service.bindings.issue(id, bSession.token);
+  await endSessionDuring(h, bSession.token, () => assert.rejects(service.bindings.redeem(revoked.code, { ...e, actor_id: 'ou_revoked_code', event_id: 'revoked-redeem' }), /binding_session_changed|login_required/));
+  // Connector disabled while proof verification waits refuses the binding.
+  const disabled = await service.bindings.issue(id, aSession.token);
   let opened; const gate = new Promise(resolve => { opened = resolve; }), begin = service.bindings.identities.beginVerifiedExternalBinding;
   service.bindings.identities.beginVerifiedExternalBinding = async (...args) => { await gate; return begin.apply(service.bindings.identities, args); };
-  const pending = assert.rejects(service.bindings.authenticate(disabled.challenge, aSession.token), /channel_connector_inactive/);
-  await seed(h.store, 'UPDATE channel_connectors SET enabled=0 WHERE id=?', id); opened();
+  const pending = assert.rejects(service.bindings.redeem(disabled.code, { ...e, actor_id: 'ou_disabled_code', event_id: 'disabled-redeem' }), /channel_connector_inactive|channel_revision_conflict/);
+  await seed(h.store, 'UPDATE channel_connectors SET enabled=0,revision=revision+1 WHERE id=?', id); opened();
   await pending;
   service.bindings.identities.beginVerifiedExternalBinding = begin;
-  assert.equal((await channelGet(h.store, 'SELECT principal_id FROM channel_bind_requests WHERE challenge_hash=?', digest(disabled.challenge))).principal_id, null);
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM external_identities WHERE external_actor IN ('ou_revoked_code','ou_disabled_code')").n, 0);
 });
 
 test('the same open_id never crosses app or actor tenant, and adding a bot or self-asserting admin cannot authorize writes', async t => {

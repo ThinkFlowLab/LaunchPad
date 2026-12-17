@@ -413,10 +413,20 @@ test('a join-card link resolves only its own pending group and names why it cann
     : Response.json({ code: 0, data: { items: [], has_more: false } });
   assert.deepEqual((await member.client(candidates + '?chat=' + linked)).value, { error: 'channel_employee_member_required' });
   wire.state.audience = null;
-  // No personal Feishu identity on this connector: the page must send the reader to bind first, not to an empty list.
+  // No personal Feishu identity on an invisible organization connector: refuse with bare external_binding_required (no leakage).
   const foreign = await connector(f.admin, { app_id: 'cli_other', installation_tenant: 'other-tenant', owner_tenant: 'github.com:20' });
   const stranger = await join('oc_stranger', 'cli_other', 'other-tenant', foreign);
   assert.deepEqual((await member.client(candidates + '?chat=' + stranger)).value, { error: 'external_binding_required' });
+  // No personal Feishu identity on a visible connector: returns binding_required with that single bot's metadata for inline binding.
+  const unboundUser = await f.member('unbound-single-candidate', { repository_ids: ['101'] });
+  const inlineRes = await unboundUser.client(candidates + '?chat=' + linked);
+  assert.equal(inlineRes.status, 200);
+  assert.equal(inlineRes.value.status, 'binding_required');
+  assert.equal(inlineRes.value.binding_application.connector_id, f.id);
+  assert.equal(inlineRes.value.binding_application.app_id, 'cli_fixture');
+  assert.equal(inlineRes.value.binding_application.chat_url, 'https://applink.feishu.cn/client/bot/open?appId=cli_fixture');
+  // Unbound user still gets bare external_binding_required (never foreign metadata) for an org app they cannot see.
+  assert.deepEqual((await unboundUser.client(candidates + '?chat=' + stranger)).value, { error: 'external_binding_required' });
   // Bound identity but no config.write in that connector's organization: name the missing authority instead.
   await bindFixture(h, foreign, member.id, 'ou_linked', 'actor-tenant', 'cli_other');
   assert.deepEqual((await member.client(candidates + '?chat=' + stranger)).value, { error: 'capability_forbidden' });

@@ -385,8 +385,10 @@ test('self mentions retain visible names and verified targets in text and rich p
 
 test('binding commands adjacent to self mentions stay sensitive in live and historical text and rich posts', async t => {
   const f = await channelFixture(t), adapter = f.service.adapter(f.service.connector(f.id));
-  for (const type of ['text', 'post']) for (const command of ['/bind', '/confirm', '/reauth', '绑定', '确认绑定', '重新认证']) {
-    const text = command + ' FSB-ABCDEFGH12';
+  for (const type of ['text', 'post']) for (const text of [
+    '/bind K7M9-P2XR', '/reauth K7M9P2XR', '绑定 K7M9-P2XR', '重新绑定 K7M9-P2XR',
+    '/confirm FSB-ABCDEFGH12', '确认绑定 FSB-ABCDEFGH12', '重新认证 FSB-ABCDEFGH12',
+  ]) {
     const raw = JSON.stringify(type === 'text' ? { text: '@_user_1' + text }
       : { zh_cn: { content: [[{ tag: 'at', user_id: '@_user_1' }, { tag: 'text', text }]] } });
     const mentions = [{ key: '@_user_1', id: { open_id: 'ou_bot' }, name: 'LaunchPad-Test' }];
@@ -401,7 +403,7 @@ test('binding commands adjacent to self mentions stay sensitive in live and hist
     await f.service.ledger.merge(chat, history.items[0], 'history');
     for (const id of [live.message_id, history.items[0].message_id]) {
       const stored = (await channelGet(f.h.store, 'SELECT sensitive FROM channel_messages WHERE chat_id=? AND message_id=?', chat.id, id));
-      assert.equal(stored.sensitive, 1, type + ' ' + command + ' ' + id);
+      assert.equal(stored.sensitive, 1, type + ' ' + text + ' ' + id);
       const view = (await f.service.ledger.query(chat.id, { message_id: id })).messages[0];
       assert.equal(view.content, '[敏感消息已隐藏]');
       assert.equal(view.mentions, undefined); assert.equal(view.command_text, undefined);

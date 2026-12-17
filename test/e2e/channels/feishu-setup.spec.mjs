@@ -377,7 +377,7 @@ test('the detail and completion step send group scope to the group assistant bin
   } finally { await f.close(); rmSync(f.h.directory, { recursive: true, force: true }); }
 });
 
-test('ordinary users see connected bot names and private-chat links, confirm a private code and get an administrator contact empty state', async ({ page }) => {
+test('ordinary users see connected bot cards and private-chat links, bind with an 8-char code and get an administrator contact empty state', async ({ page }) => {
   test.setTimeout(90000);
   const wire = transport(), f = await managementFixture(null, { channels: { fetch: wire.fetch, longConnections: false } });
   const errors = []; page.on('pageerror', e => errors.push(e.message));
@@ -388,31 +388,29 @@ test('ordinary users see connected bot names and private-chat links, confirm a p
     await expect(identity.getByText('暂无你可以使用的飞书应用。请联系管理员配置。', { exact: true })).toBeVisible();
     await expect(identity.getByRole('link', { name: '连接或管理本组织的飞书应用' })).toHaveCount(0);
     await expect(identity.getByRole('link', { name: '管理员：连接或管理飞书应用' })).toHaveCount(0);
-    await expect(identity.getByLabel('飞书认证字符串', { exact: true })).toHaveCount(0);
+    await expect(identity.locator('.feishu-legacy-binding')).toHaveCount(0);
     const id = await connector(f.admin, { installation_tenant: undefined, bot_open_id: undefined });
     await page.getByRole('button', { name: '刷新飞书绑定状态' }).click();
-    await expect(identity.getByLabel('可绑定的飞书应用')).toContainText('Fixture enterprise · Fixture bot');
+    await expect(identity.getByLabel('可绑定的飞书应用')).toContainText('Fixture bot');
+    await expect(identity.getByLabel('可绑定的飞书应用')).toContainText('Fixture enterprise');
     await expect(identity.getByRole('link', { name: '打开机器人私聊' })).toHaveAttribute('href', 'https://applink.feishu.cn/client/bot/open?appId=cli_fixture');
     await expect(identity.getByLabel('可绑定的飞书应用')).not.toContainText('cli_fixture');
     await expect(identity.getByRole('link', { name: '管理员：连接或管理飞书应用' })).toHaveCount(0);
-    const started = await post(f.h, id, envelope('/bind', { sender: { sender_id: { open_id: 'ou_code_browser' } } }));
-    expect((await finished(f.h, started.value.operation_id)).state).toBe('completed');
-    const outbox = (await channelGet(f.h.store, 'SELECT * FROM channel_outbox WHERE source_event=?', started.value.operation_id));
-    const reply = JSON.stringify(f.h.store.secrets.open(outbox.payload, 'channel-outbox:' + outbox.id)), code = /FSB-[a-f0-9]{48}/.exec(reply)[0];
-    await identity.getByText('使用旧私聊认证字符串（兼容入口）', { exact: true }).click();
-    await identity.getByLabel('飞书认证字符串', { exact: true }).fill('FSB-invalid');
-    await identity.getByRole('button', { name: '确认绑定到当前账户' }).click();
-    await expect(identity.getByRole('alert')).toContainText('认证字符串无效');
-    await identity.getByLabel('飞书认证字符串', { exact: true }).fill(code);
+    // Generate an 8-char code in the console and send it bare in Feishu DM.
+    const issueReply = page.waitForResponse(r => new URL(r.url()).pathname === '/api/channels/bindings/issue' && r.request().method() === 'POST');
+    await identity.getByRole('button', { name: '生成绑定码', exact: true }).click();
+    const issued = await (await issueReply).json();
+    await expect(identity.locator('.channel-binding-console code')).toHaveText(issued.code);
     await page.setViewportSize({ width: 1440, height: 1100 });
     const grants = copyGet(f.h.store, 'SELECT count(*) n FROM scoped_grants').n;
-    await identity.getByRole('button', { name: '确认绑定到当前账户' }).click();
-    await expect(identity).toContainText('code-browser-user 的飞书账号');
-    await expect(identity).toContainText('已绑定');
+    const sent = await post(f.h, id, envelope(issued.code, { sender: { sender_id: { open_id: 'ou_code_browser' } } }));
+    expect((await finished(f.h, sent.value.operation_id)).state).toBe('completed');
+    await expect(identity).toContainText('code-browser-user 的飞书账号', { timeout: 15000 });
+    await expect(identity.getByLabel('我的飞书账号', { exact: true })).toContainText('已绑定');
     expect(copyGet(f.h.store, "SELECT principal_id FROM external_identities WHERE provider='feishu'").principal_id).toBe(local.id);
     expect(copyGet(f.h.store, 'SELECT count(*) n FROM scoped_grants').n).toBe(grants);
-    const replay = await page.evaluate(input => api('/api/channels/bindings/confirm', 'POST', input).catch(e => e.message), { code, connector_id: id });
-    expect(replay).toContain('binding_replayed');
+    // Legacy confirm endpoint is retired.
+    expect(await page.evaluate(input => fetch('/api/channels/bindings/confirm', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': me.csrf_token }, body: JSON.stringify(input) }).then(r => r.status), { code: issued.code, connector_id: id })).toBe(404);
     expect(await page.evaluate(async () => (await fetch('/api/channels/setup')).status)).toBe(403);
     await page.setViewportSize({ width: 390, height: 844 });
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
@@ -471,9 +469,8 @@ test('a repository admin connects an app for their organization from the identit
     await expect(page.getByLabel('App ID', { exact: true })).toHaveAttribute('readonly', '');
     await expect(page.getByLabel('应用所属', { exact: true })).toHaveCount(0);
     await page.goto(f.h.admin + '/#/identity/feishu');
-    await expect(identity.getByLabel('可绑定的飞书应用')).toContainText('组织 agent-test-zone 的应用');
-    await identity.getByLabel('选择飞书机器人', { exact: true }).selectOption(c.id);
-    await expect(identity.getByText('经它绑定的飞书身份只能使用你在该组织内的权限', { exact: false })).toBeVisible();
+    await expect(identity.getByLabel('可绑定的飞书应用')).toContainText('仅限组织 agent-test-zone');
+    await expect(identity.locator(`[data-binding-connector="${c.id}"]`)).toContainText('仅限 agent-test-zone 组织内权限（超级管理员经此机器人也会剥离平台权限');
     await page.setViewportSize({ width: 390, height: 844 });
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     // Another organization's admin neither sees nor manages it.
@@ -534,34 +531,34 @@ test('a linked account shows readable names without blocking on directory lookup
   } finally { release(); await f.close(); rmSync(f.h.directory, { recursive: true, force: true }); }
 });
 
-test('personal Feishu guide completes both ends, shows the current identity and unlinks without exposing app configuration', async ({ page }) => {
+test('personal Feishu ?bind= deep link survives GitHub OAuth sign-in, auto-issues 8-char code and unlinks cleanly', async ({ page }) => {
   test.setTimeout(90000);
   const wire = transport(), f = await identityFixture(null, { channels: { origin: 'https://console.example.test', fetch: wire.fetch, longConnections: false } });
   const errors = []; page.on('pageerror', e => errors.push(e.message));
   try {
     const id = await connector(f.admin, { installation_tenant: undefined, bot_open_id: undefined }), started = await post(f.h, id, envelope('/bind')); await finished(f.h, started.value.operation_id);
     const outbox = (await channelGet(f.h.store, 'SELECT * FROM channel_outbox WHERE source_event=?', started.value.operation_id));
-    const body = f.h.store.secrets.open(outbox.payload, 'channel-outbox:' + outbox.id), challenge = /challenge=([a-f0-9]+)/.exec(JSON.stringify(body))[1];
-    await page.goto(f.h.admin + '/auth/channels/start?challenge=' + challenge);
+    const body = f.h.store.secrets.open(outbox.payload, 'channel-outbox:' + outbox.id);
+    expect(JSON.stringify(body.delivery)).toContain(`#/identity/feishu?bind=${id}`);
+    expect(JSON.stringify(body.delivery)).not.toContain('ou_alice');
+    await page.goto(f.h.admin + '/#/identity/feishu?bind=' + id);
     await expect(page.getByRole('button', { name: '登录', exact: true })).toBeVisible();
+    const issueReply = page.waitForResponse(r => new URL(r.url()).pathname === '/api/channels/bindings/issue' && r.request().method() === 'POST');
     await page.getByRole('link', { name: '使用 GitHub 登录', exact: true }).click();
-    await expect(page).toHaveURL(/#\/identity\/feishu$/);
+    await expect(page).toHaveURL(new RegExp(`#/identity/feishu\\?bind=${id}$`));
     await expect(page.getByRole('heading', { name: '飞书身份绑定' })).toBeVisible();
-    await expect(page.getByLabel('待确认的飞书身份')).toContainText('等待原飞书操作者确认');
-    await expect(page.getByLabel('待确认的飞书身份')).toContainText('Fixture bot');
-    await expect(page.getByLabel('待确认的飞书身份')).toContainText('Fixture enterprise');
-    await expect(page.getByLabel('待确认的飞书身份')).not.toContainText('ou_alice');
-    await expect(page.getByLabel('待确认的飞书身份')).not.toContainText('cli_fixture');
-    const confirmation = await page.getByLabel('在原私聊发送的确认指令', { exact: true }).inputValue();
+    const issued = await (await issueReply).json();
+    const card = page.locator(`[data-binding-connector="${id}"]`);
+    await expect(card).toContainText('当前锁定');
+    await expect(card.locator('.channel-binding-console code')).toHaveText(issued.code);
     expect(copyGet(f.h.store, "SELECT count(*) n FROM external_identities WHERE provider='feishu'").n).toBe(0);
     const grants = copyGet(f.h.store, 'SELECT count(*) n FROM scoped_grants').n;
-    await expect(page.getByRole('link', { name: '系统设置', exact: true })).toBeVisible();
     await expect(page.getByRole('link', { name: '管理员：连接或管理飞书应用' })).toHaveCount(0);
     await expect(page.locator('input[name="app_secret"]')).toHaveCount(0);
     await page.setViewportSize({ width: 1440, height: 1100 });
-    const confirming = await post(f.h, id, envelope(confirmation)); expect((await finished(f.h, confirming.value.operation_id)).state).toBe('completed');
-    await page.getByRole('button', { name: '刷新飞书绑定状态' }).click();
-    await expect(page.getByLabel('我的飞书账号', { exact: true })).toContainText('已绑定');
+    const confirming = await post(f.h, id, envelope(issued.code)); expect((await finished(f.h, confirming.value.operation_id)).state).toBe('completed');
+    await expect(page.getByLabel('我的飞书账号', { exact: true })).toContainText('已绑定', { timeout: 15000 });
+    await expect(page).toHaveURL(/#\/identity\/feishu$/);
     await expect(page.getByLabel('我的飞书账号', { exact: true })).not.toContainText('ou_alice');
     expect(copyGet(f.h.store, 'SELECT count(*) n FROM scoped_grants').n).toBe(grants);
     // A repository admin may add apps for their own organization (#424) under System Settings -> 飞书接入, never seeing platform-wide connectors.
@@ -578,39 +575,37 @@ test('personal Feishu guide completes both ends, shows the current identity and 
     const unlinkResult = await (await unlinkResponse).json();
     expect(unlinkResult).toEqual({ ok: true });
     await expect(page.getByLabel('我的飞书账号', { exact: true })).toContainText('已解绑');
-    await expect(page.locator('#feishu-identity')).toContainText('/reauth'); expect(errors).toEqual([]);
+    await expect(page.locator('#feishu-identity')).toContainText('重新绑定'); expect(errors).toEqual([]);
   } finally { await f.close(); rmSync(f.h.directory, { recursive: true, force: true }); }
 });
 
-test('a local account completes Feishu binding without GitHub login and keeps its existing repository scope', async ({ page }) => {
+test('a local account completes Feishu ?bind= deep-link binding without GitHub login and keeps its existing repository scope', async ({ page }) => {
   test.setTimeout(90000);
   const wire = transport(), f = await managementFixture(null, { channels: { origin: 'https://console.example.test', fetch: wire.fetch, longConnections: false } });
   const errors = []; page.on('pageerror', e => errors.push(e.message));
   try {
     const id = await connector(f.admin), local = await f.member('local-feishu-user', { repository_ids: ['101'] });
     const actor = { sender: { sender_id: { open_id: 'ou_local_browser' } } };
-    const started = await post(f.h, id, envelope('/bind', actor)); await finished(f.h, started.value.operation_id);
+    const started = await post(f.h, id, envelope('你好', actor)); expect((await finished(f.h, started.value.operation_id)).error).toBe('external_binding_required');
     const outbox = (await channelGet(f.h.store, 'SELECT * FROM channel_outbox WHERE source_event=?', started.value.operation_id));
-    const body = f.h.store.secrets.open(outbox.payload, 'channel-outbox:' + outbox.id), challenge = /challenge=([a-f0-9]+)/.exec(JSON.stringify(body))[1];
-    await page.goto(f.h.admin + '/auth/channels/start?challenge=' + challenge);
+    const body = f.h.store.secrets.open(outbox.payload, 'channel-outbox:' + outbox.id);
+    expect(JSON.stringify(body)).toContain(`#/identity/feishu?bind=${id}`);
+    await page.goto(f.h.admin + '/#/identity/feishu?bind=' + id);
     await expect(page.getByRole('link', { name: '使用 GitHub 登录', exact: true })).toBeHidden();
+    const issueReply = page.waitForResponse(r => new URL(r.url()).pathname === '/api/channels/bindings/issue' && r.request().method() === 'POST');
     await login(page, f.h, local.password, 'local-feishu-user');
     await expect(page.getByRole('heading', { name: '飞书身份绑定' })).toBeVisible();
-    await expect(page.locator('#feishu-identity')).toContainText('将绑定到当前平台账户：local-feishu-user');
+    await expect(page.locator('#feishu-identity')).toContainText('当前将绑定到平台账户：local-feishu-user');
     await expect(page.getByText('先在上方关联 GitHub 账号', { exact: false })).toHaveCount(0);
-    expect((await channelGet(f.h.store, 'SELECT principal_id FROM channel_bind_requests')).principal_id).toBe(null);
-    await page.getByRole('button', { name: '绑定到当前平台账户' }).click();
-    await expect(page).toHaveURL(/#\/identity\/feishu$/);
-    await expect(page.getByLabel('待确认的飞书身份')).toContainText('local-feishu-user');
-    const confirmation = await page.getByLabel('在原私聊发送的确认指令').inputValue();
+    const issued = await (await issueReply).json();
+    await expect(page.locator(`[data-binding-connector="${id}"] .channel-binding-console code`)).toHaveText(issued.code);
     expect(copyGet(f.h.store, "SELECT count(*) n FROM external_identities WHERE provider='feishu'").n).toBe(0);
     const grants = copyGet(f.h.store, 'SELECT count(*) n FROM scoped_grants').n;
     await page.setViewportSize({ width: 1440, height: 1100 });
-    const confirmed = await post(f.h, id, envelope(confirmation, actor));
+    const confirmed = await post(f.h, id, envelope(issued.code, actor));
     expect((await finished(f.h, confirmed.value.operation_id)).state).toBe('completed');
-    await page.getByRole('button', { name: '刷新飞书绑定状态' }).click();
-    await expect(page.locator('#feishu-identity')).toContainText('local-feishu-user 的飞书账号');
-    await expect(page.locator('#feishu-identity')).toContainText('已绑定');
+    await expect(page.locator('#feishu-identity')).toContainText('local-feishu-user 的飞书账号', { timeout: 15000 });
+    await expect(page.getByLabel('我的飞书账号', { exact: true })).toContainText('已绑定');
     expect(copyGet(f.h.store, "SELECT principal_id FROM external_identities WHERE provider='feishu'").principal_id).toBe(local.id);
     expect(copyGet(f.h.store, 'SELECT count(*) n FROM scoped_grants').n).toBe(grants);
     expect(copyGet(f.h.store, "SELECT count(*) n FROM external_identities WHERE provider='github'").n).toBe(0);
