@@ -175,13 +175,16 @@ function runsCard() {
   };
   const more = button('', async () => {
     more.disabled = true;
+    const token = ++request;
     try {
-      const token = ++request, page = await read(nextBefore);
+      const page = await read(nextBefore);
       // A late page must not add rows to a card that changed its filter or lost its project in the meantime.
       if (token !== request || !current || current.id !== id || !section.isConnected) return;
       rows = rows.concat(page.runs || []); nextBefore = page.next_before ?? null; paint();
-    } catch (err) { body.append(element('p', readErrorText(err), 'view-error')); }
-    finally { more.disabled = false; }
+    } catch (err) {
+      // A late failure belongs to the filter that started it; never paint it over the one now on screen.
+      if (token === request && current && current.id === id && section.isConnected) body.append(element('p', readErrorText(err), 'view-error'));
+    } finally { more.disabled = false; }
   });
   const load = async () => {
     const token = ++request;

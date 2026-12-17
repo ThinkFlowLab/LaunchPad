@@ -162,6 +162,37 @@ test('a late answer from a filter the reader already left never paints', async (
   assert.doesNotMatch(text, /迟到响应不该上屏/);
 });
 
+test('a late failure from 加载更多 never paints on the filter the reader already switched to', async () => {
+  let rejectMore;
+  const morePending = new Promise((_, reject) => { rejectMore = reject; });
+  let startedMore;
+  const moreStarted = new Promise(resolve => { startedMore = resolve; });
+  let reads = 0;
+  const { parts } = mount(async (method, path) => {
+    if (path.startsWith('/api/audit')) return [200, { audit: [] }];
+    if (path.startsWith('/api/runs?')) {
+      reads += 1;
+      if (reads === 1) return [200, { runs: [runRow({ id: 'r1', seq: 30 })], next_before: 30 }];
+      if (path.includes('before=30')) { startedMore(); await morePending; return [200, { runs: [], next_before: null }]; }
+      return [200, { runs: [], next_before: null }];
+    }
+    return [200, {}];
+  });
+  await settle();
+  const card = runsCardOf(parts);
+  const more = [...card.querySelectorAll('button')].find(btn => btn.textContent === '加载更多');
+  assert.ok(more);
+  more.click();
+  await moreStarted;
+  chipsOf(card).find(chip => chip.textContent === '运行中').click();
+  await settle();
+  rejectMore(new Error('network down'));
+  await settle();
+  const text = collectText(card);
+  assert.match(text, /这个筛选下没有执行记录/);
+  assert.doesNotMatch(text, /network down|加载失败|读取失败/);
+});
+
 test('a project with no runs says so in the default view', async () => {
   const { parts } = mount(async (method, path) => {
     if (path.startsWith('/api/runs?')) return [200, { runs: [], next_before: null }];

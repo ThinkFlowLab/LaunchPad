@@ -52,10 +52,13 @@ test('the run list is newest-first, carries each task summary, and stays inside 
     // A run with no model requests reports no usage, and its role name comes from the snapshot it pinned.
     assert.equal(all.runs.find(r => r.id === first.id).usage, null);
     await seed(s, "INSERT INTO role_snapshots(id,repository_id,role,config_revision,role_revision,snapshot,created_at) VALUES('s1','r','dev',1,1,?,'now')",
-      JSON.stringify({ name: '开发工程师' }));
+      JSON.stringify({ name: '开发工程师', responsibility: '负责实现、自测并回复评审意见' }));
     await seed(s, "UPDATE task_runs SET role_snapshot='s1' WHERE id=?", second.id);
     const named = (await list(s, superAdmin, 'role=dev')).runs.find(r => r.id === second.id);
     assert.equal(named.role_name, '开发工程师');
+    assert.equal(named.role_responsibility, '负责实现、自测并回复评审意见');
+    // The responsibility comes from the snapshot pinned by this run, never from the current role configuration.
+    assert.equal(all.runs.find(r => r.id === first.id).role_responsibility, null);
   } finally { s.close(); }
 });
 
@@ -100,14 +103,16 @@ test('each run aggregates its model requests: tokens, per-currency cost and unpr
     await seed(s, "INSERT INTO model_requests(id,task_id,repository_id,request_id,model_id,model_name,requested_at,state,input_tokens,output_tokens,cached_input_tokens,currency,cost,run_id) VALUES('m1','t','r','q1','m','model-x','now','succeeded',100,40,10,'USD',0.5,?)", run.id);
     await seed(s, "INSERT INTO model_requests(id,task_id,repository_id,request_id,model_id,model_name,requested_at,state,input_tokens,output_tokens,currency,cost,run_id) VALUES('m2','t','r','q2','m','model-x','now','succeeded',7,3,'CNY',1.5,?)", run.id);
     await seed(s, "INSERT INTO model_requests(id,task_id,repository_id,request_id,model_id,model_name,requested_at,state,input_tokens,output_tokens,run_id) VALUES('m3','t','r','q3','m','model-x','now','succeeded',5,5,?)", run.id);
+    // A currency whose requests are all unpriced has no known cost: it must not appear as a zero-cost currency.
+    await seed(s, "INSERT INTO model_requests(id,task_id,repository_id,request_id,model_id,model_name,requested_at,state,input_tokens,output_tokens,currency,cost,run_id) VALUES('m5','t','r','q5','m','model-x','now','succeeded',10,10,'EUR',NULL,?)", run.id);
     const foreign = await beginRun(s, { id: 't' }, 'verification', {});
     await seed(s, "INSERT INTO model_requests(id,task_id,repository_id,request_id,model_id,model_name,requested_at,state,input_tokens,output_tokens,currency,cost,run_id) VALUES('m4','t','r','q4','m','model-x','now','succeeded',999,999,'USD',9,?)", foreign.id);
 
     const all = await list(s, superAdmin, 'task_id=t');
     const withUsage = all.runs.find(r => r.id === run.id);
     assert.deepEqual(withUsage.usage, {
-      requests: 3, input_tokens: 112, output_tokens: 48, cached_input_tokens: 10,
-      unpriced_requests: 1, costs: [{ currency: 'CNY', cost: 1.5 }, { currency: 'USD', cost: 0.5 }],
+      requests: 4, input_tokens: 122, output_tokens: 58, cached_input_tokens: 10,
+      unpriced_requests: 2, costs: [{ currency: 'CNY', cost: 1.5 }, { currency: 'USD', cost: 0.5 }],
     });
     // The aggregation is per run: the other run's request is its own, never folded into this one's.
     const other = all.runs.find(r => r.id === foreign.id);
@@ -138,6 +143,9 @@ test('the run detail answers one run with its snapshot sources, and 404s what th
     await assert.rejects(() => read(scoped, other.id), /run_not_found/);
     await assert.rejects(() => read(scoped, 'missing'), /run_not_found/);
     await assert.rejects(() => read(outsider, run.id), /run_not_found/);
+    // Malformed percent-encoding is "not found", never a service-unavailable error.
+    await assert.rejects(() => read(scoped, '%E0%A4%A'), /run_not_found/);
+    await assert.rejects(() => queries(s, scoped, new URL('http://local/api/runs/%E0%A4%A/events')), /run_not_found/);
   } finally { s.close(); }
 });
 

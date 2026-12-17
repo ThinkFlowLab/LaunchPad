@@ -28,24 +28,37 @@ const iso = (value: Date | string | null) => value === null ? null : typeof valu
 /** The run's shape the list and the detail share: the run's own fields, its task summary, its role name and usage. */
 async function runViews(store: Store, rows: readonly RunRow[]): Promise<Json[]> {
   const sql = store.pg.sql;
-  // The role's name as the run's snapshot pinned it; a run without a snapshot keeps its bare role id.
+  // The role's name and responsibility as the run's snapshot pinned them, from the same repository only. A run
+  // without a snapshot (or with one from another project) keeps its bare role id and no responsibility.
   const snapshotIds = [...new Set(rows.map(row => row.role_snapshot).filter((id): id is string => !!id))];
-  const names = new Map<string, string>();
+  const names = new Map<string, string>(), responsibilities = new Map<string, string>();
+  const truncated = (value: unknown, max: number): string | null => {
+    if (typeof value !== 'string') return null;
+    const text = value.trim();
+    if (!text) return null;
+    const points = Array.from(text);
+    return points.length > max ? points.slice(0, max).join('') : text;
+  };
   if (snapshotIds.length) {
-    for (const row of await sql`SELECT id, snapshot FROM role_snapshots WHERE id = ANY(${snapshotIds}::text[])`) {
+    for (const row of await sql`SELECT id, repository_id, snapshot FROM role_snapshots WHERE id = ANY(${snapshotIds}::text[])`) {
       try {
         const snapshot = JSON.parse(String(row.snapshot));
-        if (snapshot && typeof snapshot.name === 'string' && snapshot.name) names.set(String(row.id), snapshot.name);
+        if (!snapshot || typeof snapshot !== 'object') continue;
+        const key = String(row.repository_id) + '\0' + String(row.id);
+        const name = truncated(snapshot.name, 80), responsibility = truncated(snapshot.responsibility, 200);
+        if (name) names.set(key, name);
+        if (responsibility) responsibilities.set(key, responsibility);
       } catch { /* an unreadable snapshot leaves the run its role id */ }
     }
   }
-  // One line per run and currency: a run billed in two currencies answers two costs, never a sum across currencies, and
-  // a request without a price is counted rather than read as a zero cost.
+  // One line per run and currency: a run billed in two currencies answers two costs, never a sum across currencies. A
+  // currency group whose requests are all unpriced has a NULL sum and is omitted, never reported as a zero cost; those
+  // requests are counted in unpriced_requests instead.
   const ids = rows.map(row => row.id);
   const usage = new Map<string, { requests: number; input_tokens: number | null; output_tokens: number | null; cached_input_tokens: number | null; unpriced_requests: number; costs: { currency: string; cost: number }[] }>();
   if (ids.length) {
     for (const row of await sql`SELECT run_id, count(*) AS requests, sum(input_tokens) AS input_tokens, sum(output_tokens) AS output_tokens,
-        sum(cached_input_tokens) AS cached_input_tokens, count(*) FILTER (WHERE cost IS NULL) AS unpriced_requests, currency, sum(cost) AS cost
+        sum(cached_input_tokens) AS cached_input_tokens, count(*) FILTER (WHERE cost IS NULL OR currency IS NULL OR currency = '') AS unpriced_requests, currency, sum(cost) AS cost
       FROM model_requests WHERE run_id = ANY(${ids}::text[]) GROUP BY run_id, currency ORDER BY currency`) {
       const view = usage.get(String(row.run_id)) ?? { requests: 0, input_tokens: null, output_tokens: null, cached_input_tokens: null, unpriced_requests: 0, costs: [] };
       view.requests += Number(row.requests);
@@ -54,23 +67,27 @@ async function runViews(store: Store, rows: readonly RunRow[]): Promise<Json[]> 
         const value = row[key] === null ? null : Number(row[key]);
         view[key] = view[key] === null ? value : value === null ? view[key] : view[key]! + value;
       }
-      if (row.currency !== null) view.costs.push({ currency: String(row.currency), cost: Number(row.cost) });
+      if (row.currency !== null && row.cost !== null) view.costs.push({ currency: String(row.currency), cost: Number(row.cost) });
       usage.set(String(row.run_id), view);
     }
   }
-  return rows.map(row => ({
-    id: row.id, seq: row.seq, task_id: row.task_id, kind: row.kind, attempt: row.attempt, revision: row.revision,
-    candidate_id: row.candidate_id, parent_run_id: row.parent_run_id, previous_run_id: row.previous_run_id,
-    started_at: iso(row.started_at), ended_at: iso(row.ended_at), status: row.status, stop_reason: row.stop_reason,
-    role: row.role, role_name: names.get(String(row.role_snapshot)) ?? null, role_version: row.role_version,
-    harness: row.harness, harness_version: row.harness_version, cli_version: row.cli_version, role_instance_id: row.role_instance_id,
-    duration_ms: row.ended_at && row.started_at ? Math.max(0, row.ended_at.getTime() - row.started_at.getTime()) : null,
-    task: {
-      id: row.t_id, repository_id: row.t_repository_id, full_name: row.full_name, kind: row.t_kind, status: row.t_status,
-      phase: row.t_phase, summary: row.t_summary, object_number: row.t_object_number, error_code: row.t_error_code,
-    },
-    usage: usage.get(row.id) ?? null,
-  }));
+  return rows.map(row => {
+    const snapshotKey = row.role_snapshot ? String(row.t_repository_id) + '\0' + String(row.role_snapshot) : null;
+    return {
+      id: row.id, seq: row.seq, task_id: row.task_id, kind: row.kind, attempt: row.attempt, revision: row.revision,
+      candidate_id: row.candidate_id, parent_run_id: row.parent_run_id, previous_run_id: row.previous_run_id,
+      started_at: iso(row.started_at), ended_at: iso(row.ended_at), status: row.status, stop_reason: row.stop_reason,
+      role: row.role, role_name: snapshotKey ? names.get(snapshotKey) ?? null : null,
+      role_responsibility: snapshotKey ? responsibilities.get(snapshotKey) ?? null : null, role_version: row.role_version,
+      harness: row.harness, harness_version: row.harness_version, cli_version: row.cli_version, role_instance_id: row.role_instance_id,
+      duration_ms: row.ended_at && row.started_at ? Math.max(0, row.ended_at.getTime() - row.started_at.getTime()) : null,
+      task: {
+        id: row.t_id, repository_id: row.t_repository_id, full_name: row.full_name, kind: row.t_kind, status: row.t_status,
+        phase: row.t_phase, summary: row.t_summary, object_number: row.t_object_number, error_code: row.t_error_code,
+      },
+      usage: usage.get(row.id) ?? null,
+    };
+  });
 }
 
 const runSelect = (sql: Queryable) => sql`SELECT r.id, r.seq, r.task_id, r.kind, r.attempt, r.revision, r.candidate_id,
@@ -137,9 +154,12 @@ export async function runEvents(store: Store, user: Actor, id: string, url: URL)
 /** The `/api/runs` family inside the console's GET query dispatch: undefined when the path is another route's. */
 export async function runsApi(store: Store, user: Actor, url: URL): Promise<Json | undefined> {
   if (url.pathname === '/api/runs') return runsList(store, user, url);
+  const decode = (raw: string): string => {
+    try { return decodeURIComponent(raw); } catch { return fail(404, 'run_not_found'); }
+  };
   const events = /^\/api\/runs\/([^/]+)\/events$/.exec(url.pathname);
-  if (events) return runEvents(store, user, decodeURIComponent(events[1]!), url);
+  if (events) return runEvents(store, user, decode(events[1]!), url);
   const detail = /^\/api\/runs\/([^/]+)$/.exec(url.pathname);
-  if (detail) return runDetail(store, user, decodeURIComponent(detail[1]!));
+  if (detail) return runDetail(store, user, decode(detail[1]!));
   return undefined;
 }
