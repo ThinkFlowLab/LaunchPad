@@ -1,8 +1,26 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { groupIssueFindings, missingDetails } from '../../../../dist/github/issue-missing.js';
+import { summaryComment } from '../../../../dist/github/text.js';
 
 const request = { requires_human_decision: true, human_action: 'Please clarify' };
+
+test('summaryComment infers an Issue from a decision unless the caller specifies a PR', () => {
+  const input = {
+    language: 'en', overview: 'Need context.', discussion: [], coverage: '', resolved: [], human: [],
+    pending: [
+      { id: 'f1', title: 'URL', body: 'Which link?', requires_human_decision: true },
+      { id: 'f1', title: 'Stale', body: 'Older copy', requires_human_decision: true },
+    ],
+  };
+  const humanDecision = { kind: 'missing_info', missing_items: ['URL', 'Browser'] };
+  const issue = summaryComment({ ...input, humanDecision });
+  assert.match(issue, /Needed information \(2\)[\s\S]*Which link\?[\s\S]*- Browser/);
+  assert.doesNotMatch(issue, /Older copy/);
+  const pr = summaryComment({ ...input, kind: 'pr', humanDecision });
+  assert.match(pr, /Pending issues \(1\)[\s\S]*Which link\?/);
+  assert.equal(pr, summaryComment({ ...input, kind: 'pr' }));
+});
 
 test('issue requests keep the first spelling and match whole normalized phrases in request order', () => {
   const validity = { ...request, title: 'URL expiry', body: 'How long?' };
