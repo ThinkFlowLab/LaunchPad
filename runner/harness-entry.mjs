@@ -124,6 +124,7 @@ const boot = bootLine ? bootLine.slice(bootLine.lastIndexOf(')') + 2).split(' ')
 
 let instanceId = null;
 let isolatedAcpHome = false;
+let acp = false;
 let hasWrittenRunning = false;
 
 let currentState = {
@@ -247,7 +248,7 @@ try {
   await rename(agentDir + '/harness.json.tmp', agentDir + '/harness.json');
 
   const harness = rawConfig.harness;
-  const acp = harness === 'acp';
+  acp = harness === 'acp';
   const productId = rawConfig.acp_product?.id;
   const icode = acp && productId === icodeProductId;
   isolatedAcpHome = acp && requiresAcpRunHome(productId);
