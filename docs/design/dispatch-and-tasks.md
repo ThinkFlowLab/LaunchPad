@@ -115,7 +115,7 @@ flowchart LR
   - Agent 经 `github_write PUT /pulls/{n}/merge` 或直接写默认分支时，统一经过 `auto_merge_policy` 策略校验与真实 `merge_request` 来源核实（协作者缓存或当前合法对话消息），并自动适配目标分支 Merge Queue。
 - **动作失败扫描与发版本**：
   - PostgreSQL 按项目领取 Actions 扫描。启用与项目策略在同一 PostgreSQL 事务里推进扫描代次，不再经 SQLite 交接。每页、游标和 attempt 修改校验当前租约，结束 attempt 与新失败事件同事务提交。
-  - `src/actions/` 结合 Webhook 与持久化固定时间窗分页扫描发现默认分支/版本标签失败运行，限制单 run 最多一次 `rerun_failed_run`。同一任务并发重跑时，`Publisher.effect` 可能直接返回已发送的回执。只有执行了发送回调且成功保存回执的调用才写入 `actions.rerun` 审计并返回 `rerun_requested`。Webhook 记下的待处理 attempt 在下一次 5 秒 tick 处理，时间窗扫描只作兜底，每 10 分钟一次；一轮失败后该仓库暂停 10 分钟，期间送达的 `workflow_run` 会把重试提前到下一次 tick。每个仓库的已连接客户端跨 tick 复用，令牌剩余不足 15 分钟、仓库行（账号、所有者、全名）、账号凭据或所在安装的本地 revision（安装的权限、事件订阅、范围变化时递增）变化时吊销并重新 `connect`，出错、关闭功能或服务关闭时吊销；默认分支在本地没有来源，改名要到下一次 `connect`（令牌寿命内，最长约 1 小时）才被读到。
+  - `src/actions/` 结合 Webhook 与持久化固定时间窗分页扫描发现默认分支/版本标签失败运行。`src/tasks/github-write.ts` 检查任务授权和项目能力上限后，将 `rerun_failed_run` 交给 `src/tasks/actions-rerun.ts`。该模块定义工具参数，核对运行编号、失败轮次和提交，限制每个运行最多重跑一次，并在发送前复查授权。同一任务并发重跑时，`Publisher.effect` 可能直接返回已发送的回执。只有执行了发送回调且成功保存回执的调用才写入 `actions.rerun` 审计并返回 `rerun_requested`。Webhook 记下的待处理 attempt 在下一次 5 秒 tick 处理，时间窗扫描只作兜底，每 10 分钟一次；一轮失败后该仓库暂停 10 分钟，期间送达的 `workflow_run` 会把重试提前到下一次 tick。每个仓库的已连接客户端跨 tick 复用，令牌剩余不足 15 分钟、仓库行（账号、所有者、全名）、账号凭据或所在安装的本地 revision（安装的权限、事件订阅、范围变化时递增）变化时吊销并重新 `connect`，出错、关闭功能或服务关闭时吊销；默认分支在本地没有来源，改名要到下一次 `connect`（令牌寿命内，最长约 1 小时）才被读到。
   - `src/releases/` 强校验 SemVer 递增与新增提交，创建注释标签跟踪 Release 工作流，基于提交区间事实生成草稿，最终发布权始终留给人。
   - PostgreSQL 的部分唯一索引限制每项目一个活跃发版记录。阶段、轮询及发布回执的写入核对修订和租约。远端操作在事务外执行，超时后从远端标签、工作流 attempt 或发布记录恢复回执。说明与 CI 观察继续由任务交付，观察结果按请求及运行 attempt 核对。
 - **通用 GitHub 写入回执**：媒体准备与授权复核后，以 PostgreSQL 短事务占用 `(scope, key)`。已确认的回执可原样重放，疑似已发的操作用远端证据查证。完成回执和对应的 PR 投影同事务落库。历史回执可能有多条已发记录时保留每一条并冻结该键。

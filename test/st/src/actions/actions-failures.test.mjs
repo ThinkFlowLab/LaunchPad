@@ -194,7 +194,12 @@ test('the generic rerun uses the failed attempt and honors its one-run budget, i
   const task = f.tasks()[0];
   const args = { job_ids: [91], reason: 'The package index rate limited the run.', evidence: ['HTTPError: HTTP 429 Too Many Requests'] };
   const write = f.write(task);
+  const before = f.state.requests.length;
+  for (const invalid of [{ job_ids: [0] }, { reason: ' ' }, { evidence: [''] }, { run_id: -1 }]) {
+    assert.equal((await write('rerun_failed_run', { ...args, ...invalid })).error, 'invalid_arguments');
+  }
   assert.equal((await write('rerun_failed_run', { ...args, run_id: 999 })).error, 'actions_run_identity_changed');
+  assert.equal(f.state.requests.length, before, 'invalid requests must not open a GitHub connection');
   f.state.runs[0].run_attempt = 2;
   assert.equal((await write('rerun_failed_run', args)).error, 'actions_attempt_identity_changed');
   f.state.runs[0].run_attempt = 1;
