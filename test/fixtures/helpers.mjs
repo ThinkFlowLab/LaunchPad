@@ -36,8 +36,8 @@ export function fixtureClient(h) {
     // Synchronous fixture writes can outlive the server's idle timeout before either side processes the socket close.
     const r = await fetch(h.admin + path, { method, headers: { 'Content-Type': 'application/json', Connection: 'close', Cookie: cookie, 'X-CSRF-Token': csrf, ...headers },
       ...(data === undefined ? {} : { body: JSON.stringify(data) }) });
-    const value = await r.json(); if (r.headers.get('set-cookie')) cookie = r.headers.get('set-cookie').split(';')[0];
-    if (value.csrf_token) csrf = value.csrf_token;
+    const value = r.status === 204 ? null : await r.json(); if (r.headers.get('set-cookie')) cookie = r.headers.get('set-cookie').split(';')[0];
+    if (value?.csrf_token) csrf = value.csrf_token;
     return { status: r.status, value, headers: r.headers };
   };
   // The session of this client, for requests that read a response other than JSON (such as a stream).

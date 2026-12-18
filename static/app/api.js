@@ -57,6 +57,8 @@ function sessionExpiredState(title, text) {
 async function api(path, method = 'GET', body, { signal } = {}) {
   const response = await fetch(path, { method, signal, headers: { 'Content-Type': 'application/json', ...(me ? { 'X-CSRF-Token': me.csrf_token } : {}) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
   let value;
+  // A deletion answers with no content (#56): there is no body to parse and no error to translate.
+  if (response.status === 204) return null;
   // A proxy in front of the console can answer with its own page instead of the service's JSON (Cloudflare replaces 502
   // and 504 bodies); say so instead of surfacing a JSON parse error. Aborts and network errors pass through unchanged.
   try { value = await response.json(); }

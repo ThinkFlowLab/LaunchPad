@@ -51,8 +51,8 @@ test('deleting a conversation removes everything derived from it and keeps only 
   assert.equal(existsSync(trajectory), true);
 
   const deleted = await admin('/api/management/conversations/' + conversation, 'DELETE');
-  assert.equal(deleted.status, 200, JSON.stringify(deleted.value));
-  assert.deepEqual(deleted.value, { conversation_id: conversation, deleted: true });
+  assert.equal(deleted.status, 204);
+  assert.equal(deleted.value, null);
 
   // Nothing reads it any more, and nothing writes to it.
   assert.equal((await admin('/api/management/conversations/' + conversation)).status, 404);
@@ -100,8 +100,8 @@ test('deleting a conversation removes everything derived from it and keeps only 
 
   // Deleting it again answers the same way and changes nothing.
   const again = await admin('/api/management/conversations/' + conversation, 'DELETE');
-  assert.equal(again.status, 200);
-  assert.deepEqual(again.value, { conversation_id: conversation, deleted: true, already_deleted: true });
+  assert.equal(again.status, 204);
+  assert.equal((await admin('/api/management/conversations/' + conversation)).status, 404);
 });
 
 test('only the owner may delete a conversation, and a deleted topic opens a new conversation', async t => {
@@ -112,7 +112,7 @@ test('only the owner may delete a conversation, and a deleted topic opens a new 
   // Somebody else's conversation is not found, for the other member and for an administrator alike.
   assert.equal((await other.client('/api/management/conversations/' + first, 'DELETE')).status, 404);
   assert.equal((await admin('/api/management/conversations/' + first, 'DELETE')).status, 404);
-  assert.equal((await owner.client('/api/management/conversations/' + first, 'DELETE')).status, 200);
+  assert.equal((await owner.client('/api/management/conversations/' + first, 'DELETE')).status, 204);
   // The topic no longer resolves to the tombstone: the next open creates a new conversation.
   const second = (await owner.client('/api/management/conversations', 'POST', { scope: 'project:101', topic_key: 'overview:1' })).value.conversation.id;
   assert.notEqual(second, first);
@@ -128,7 +128,7 @@ test('a turn that is running is fenced by the deletion of its conversation', asy
   const message = (await admin('/api/management/conversations/' + conversation + '/messages', 'POST', { source_message: 'fixture-fenced', content: '任务为什么没继续' })).value.id;
   // The model has the turn; the conversation goes away underneath it.
   while (!(await sql`SELECT 1 FROM management_messages WHERE id=${message} AND state='running'`).length) await new Promise(resolve => setTimeout(resolve, 10));
-  assert.equal((await admin('/api/management/conversations/' + conversation, 'DELETE')).status, 200);
+  assert.equal((await admin('/api/management/conversations/' + conversation, 'DELETE')).status, 204);
   release();
   for (let i = 0; i < 200 && (await sql`SELECT 1 FROM management_messages WHERE id=${message}`).length; i++) await new Promise(resolve => setTimeout(resolve, 10));
   // What the turn wrote later found no message and no conversation: nothing came back.

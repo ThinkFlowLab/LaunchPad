@@ -507,7 +507,10 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       if (githubIdentity && await githubIdentity.renewIfLapsed(user.id)) user = actor(store, req);
       const managementActor = resolveActor(store, sessionToken(req), { channel: 'web' });
       await store.withAuthorizationGuard(() => assertCurrent(managementActor), async () => {
-        respond(res, 200, (await managementApi.api(managementActor, method, url, {}))!);
+        // The deletion answers with no content, and so does a repeated one: what it removed is not something the answer
+        // has to repeat. An unhandled route is not a deletion.
+        if (!(await managementApi.api(managementActor, method, url, {}))) fail(404, 'conversation_not_found');
+        res.writeHead(204); res.end();
       }, managementActor.principal_id, digest(sessionToken(req)));
       return;
     }
