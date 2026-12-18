@@ -234,9 +234,11 @@ export async function syncProjectDecisions(store: Store, repositoryId: string): 
       const sourceByTask = new Map<string, DecisionSource>();
       for (const source of sources) if (source.task_id && !sourceByTask.has(source.task_id)) sourceByTask.set(source.task_id, source);
 
+      // Locked in id order: an answer (`resolveDecisionItemsForTask`) locks the items it resolves the same way, so two
+      // transactions that want the same two items can never take them in opposite order.
       const live = (await sql`SELECT id, source_key, generation, source_fingerprint, source_type, object_number, task_id, priority,
           first_seen_at, due_at, revision::text AS revision, route_epoch::text AS route_epoch
-        FROM decision_items WHERE repository_id = ${repositoryId} AND status IN ('active', 'overdue') FOR UPDATE`)
+        FROM decision_items WHERE repository_id = ${repositoryId} AND status IN ('active', 'overdue') ORDER BY id FOR UPDATE`)
         .map(row => liveItem(row as Record<string, unknown>));
       const byItemKey = new Map(live.map(item => [item.source_key, item]));
       // One clock for the whole snapshot, and it is the database's: the reads derive `overdue` from `due_at <= now()`
@@ -333,10 +335,14 @@ export async function markDecisionDirty(sql: Queryable, repositoryId: string): P
     ON CONFLICT (repository_id) DO UPDATE SET dirty_revision = decision_sync_jobs.dirty_revision + 1, next_attempt = now()`;
 }
 
-/** Asks for a snapshot of every project: the compensating sweep, and the first pass after a deployment. */
+/**
+ * Asks for a snapshot of every project: the compensating sweep, and the first pass after a deployment. The rows are
+ * written in id order, as the deferred marks write them, so two of these (two control planes starting, a sweep while a
+ * grant is being committed) never take the `decision_sync_jobs` rows in opposite order.
+ */
 export async function enqueueAllDecisionProjects(sql: Queryable): Promise<number> {
   const rows = await sql`INSERT INTO decision_sync_jobs (repository_id, dirty_revision, next_attempt)
-    SELECT id, 1, now() FROM repositories
+    SELECT id, 1, now() FROM repositories ORDER BY id
     ON CONFLICT (repository_id) DO UPDATE SET dirty_revision = decision_sync_jobs.dirty_revision + 1, next_attempt = now()
     RETURNING repository_id`;
   return rows.length;
@@ -372,11 +378,14 @@ export async function resolveDecisionItemsForTask(
   const objectItem = objectType === null
     ? sql`FALSE`
     : sql`(task_id IS NULL AND source_type = ${objectType} AND object_number = ${objectNumber})`;
+  // Locked in id order, as the projection locks the items of a project: the same two items are never taken in opposite
+  // order by a snapshot and by the answer that resolves them.
   const rows = await sql`SELECT id, source_key, generation, source_fingerprint, source_type, object_number, task_id, priority,
       first_seen_at, due_at, revision::text AS revision, route_epoch::text AS route_epoch
     FROM decision_items
     WHERE repository_id = ${input.repositoryId} AND status IN ('active', 'overdue')
       AND (task_id = ${input.taskId} OR ${objectItem})
+    ORDER BY id
     FOR UPDATE`;
   for (const row of rows) {
     const item = liveItem(row as Record<string, unknown>);
