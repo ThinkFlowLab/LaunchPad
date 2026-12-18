@@ -71,6 +71,8 @@ export interface FinalizeBoardStagingInput {
   failClosedPrefixes?: readonly string[];
   /** Optional published-apps caches to scan fail-closed off the main thread before seeding into staging. */
   seedCaches?: readonly SeedExtensionCacheEntry[];
+  /** Optional published managed structured board cache directory (`state/published-managed`) to scan & seed into `board/managed/`. */
+  seedManagedCacheDir?: string;
   /**
    * When true during fullRedaction, a reused historical extension file under board/apps/<slug>/
    * that fails fail-closed scanning drops only that extension slug (and updates manifest.json)
@@ -291,6 +293,7 @@ export async function finalizeBoardStaging(input: FinalizeBoardStagingInput): Pr
   const written = new Set<string>();
   const alreadyValidated = new Set<string>();
   const droppedExtensionSlugs = new Set<string>();
+  let droppedManagedBoard = false;
   const assetDigests = new Map<string, string>();
   const prevManifestAssets = new Map<string, string>();
   let snapshotRepoName: string | null | undefined;
@@ -342,6 +345,18 @@ export async function finalizeBoardStaging(input: FinalizeBoardStagingInput): Pr
         for (const f of cachedApp) {
           alreadyValidated.add(posix.join('board/apps', seed.slug, f.rel));
         }
+      }
+    }
+  }
+  if (input.seedManagedCacheDir) {
+    const cachedManaged = await readTreeFilesForScan(input.seedManagedCacheDir);
+    if (cachedManaged && !isCachedTreeSafe(cachedManaged, ALLOWED_APP_OUTPUT_EXTENSIONS, redactor, scanRedactor, input.redactorValues)) {
+      await rm(input.seedManagedCacheDir, { recursive: true, force: true }).catch(() => {});
+      droppedManagedBoard = true;
+    } else if (cachedManaged && cachedManaged.length > 0) {
+      await writeTreeFiles(join(input.stagingDir, 'board/managed'), cachedManaged);
+      for (const f of cachedManaged) {
+        alreadyValidated.add(posix.join('board/managed', f.rel));
       }
     }
   }
@@ -434,25 +449,29 @@ export async function finalizeBoardStaging(input: FinalizeBoardStagingInput): Pr
           const targetPath = join(input.stagingDir, ...rel.split('/'));
           const failClosed = matchesPrefix(rel, failClosedPrefixes);
           const extSlug = failClosed ? extractExtensionSlug(rel) : null;
+          const isManagedFile = failClosed && rel.startsWith('board/managed/');
           if (extSlug && droppedExtensionSlugs.has(extSlug)) continue;
+          if (isManagedFile && droppedManagedBoard) continue;
           if (input.fullRedaction && entry.name.endsWith('.json')) {
-            if (failClosed && input.isolateFailClosedSlugs && extSlug) {
+            if (failClosed && input.isolateFailClosedSlugs && (extSlug || isManagedFile)) {
               try {
                 await redactJson(prevPath, targetPath, rel, false, true);
               } catch {
-                droppedExtensionSlugs.add(extSlug);
+                if (extSlug) droppedExtensionSlugs.add(extSlug);
+                else droppedManagedBoard = true;
               }
             } else {
               await redactJson(prevPath, targetPath, rel, false, failClosed);
             }
           } else if (input.fullRedaction && failClosed) {
-            if (input.isolateFailClosedSlugs && extSlug) {
+            if (input.isolateFailClosedSlugs && (extSlug || isManagedFile)) {
               try {
                 await scanFailClosed(prevPath, rel);
                 await linkOrCopy(prevPath, targetPath);
                 reusedFiles++;
               } catch {
-                droppedExtensionSlugs.add(extSlug);
+                if (extSlug) droppedExtensionSlugs.add(extSlug);
+                else droppedManagedBoard = true;
               }
             } else {
               await scanFailClosed(prevPath, rel);
@@ -499,6 +518,13 @@ export async function finalizeBoardStaging(input: FinalizeBoardStagingInput): Pr
     }
   }
 
+  if (droppedManagedBoard) {
+    await rm(join(input.stagingDir, 'board/managed'), { recursive: true, force: true }).catch(() => {});
+    if (input.stateRoot) {
+      await rm(join(input.stateRoot, 'published-managed'), { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
   // Finalize manifest.json with dropped-slug status and finalized post-redaction asset digests.
   const manifestPath = join(input.stagingDir, 'board/data/manifest.json');
   try {
@@ -506,6 +532,10 @@ export async function finalizeBoardStaging(input: FinalizeBoardStagingInput): Pr
     const manifest = JSON.parse(manifestRaw);
     if (manifest && typeof manifest === 'object' && !Array.isArray(manifest)) {
       let changed = false;
+      if (droppedManagedBoard && manifest.managed_board && typeof manifest.managed_board === 'object') {
+        manifest.managed_board.published = false;
+        changed = true;
+      }
       if (droppedExtensionSlugs.size > 0 && Array.isArray(manifest.extensions)) {
         for (const entry of manifest.extensions) {
           if (entry && typeof entry === 'object' && typeof entry.slug === 'string' && droppedExtensionSlugs.has(entry.slug) && entry.published !== false) {

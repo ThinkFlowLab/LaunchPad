@@ -481,6 +481,12 @@ export function grantedTaskWrite(
         args,
         pokeExtensions: () => options?.boards?.pokeExtensions(),
         onUploaded: async notice => {
+          // Update managed board AI step status and refresh published managed board if configured.
+          await options?.boards?.onBoardDataUpdated(notice.repository_id, notice.paths, {
+            source: 'task',
+            taskId: notice.task_id,
+            nowMs: notice.created_at_ms,
+          }).catch(error => console.error('[board] managed board refresh after task write failed:', error));
           // Runs after the write is stored and before the tool answers, as before the triggers' reads moved to
           // PostgreSQL; a failed trigger evaluation is logged and never fails the write.
           await evaluateBoardDataUploadedTriggers(store, {

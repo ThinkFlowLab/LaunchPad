@@ -61,7 +61,18 @@ import {
 } from './task-data.js';
 import { assertHumanBoardAdminActor } from './management.js';
 import type { PublicBoards } from './service.js';
+import type { ManagementService } from '../management/service.js';
 import { oldRows } from '../tasks/repo/shape.js';
+import {
+  applyManagedBoardPatchConfirmed,
+  getManagedBoardView,
+  listManagedBoardRevisions,
+  previewManagedBoardPatch,
+  restoreManagedBoardRevision,
+  runManagedBoardAiStepManual,
+  saveManagedBoardDraft,
+} from './managed.js';
+import { MANAGED_BOARD_LIMITS } from './managed-schema.js';
 
 function canConfigureRepository(user: Actor, repositoryId: string): boolean {
   try {
@@ -179,7 +190,133 @@ export async function publicBoardApi(
   input: Json,
   boards?: PublicBoards,
   fallbackPublicOrigin?: string,
+  runtime: { management?: ManagementService; wakeEngine?: () => void } = {},
 ): Promise<Json | undefined> {
+  // 0. Managed structured public board editor endpoints: /api/repositories/:id/board/managed[/...]
+  const managedMatch = /^\/api\/repositories\/([^/]+)\/board\/managed(?:\/(preview-patch|apply-patch|publish|revisions|ai-steps)(?:\/([^/]+)(?:\/(restore|run))?)?)?$/.exec(url.pathname);
+  if (managedMatch) {
+    const repoId = managedMatch[1]!;
+    const sub = managedMatch[2];
+    const subId = managedMatch[3] ? decodeURIComponent(managedMatch[3]!).trim() : undefined;
+    const action = managedMatch[4];
+    repository(store, user, repoId);
+    if (user.context) await assertHumanBoardAdminActor(store, user.context);
+
+    const buildEnvelope = async (boardView: Awaited<ReturnType<typeof getManagedBoardView>>) => {
+      const live = await boardStatus(store, repoId);
+      return {
+        managed_board: boardView as unknown as Json,
+        board: {
+          enabled: live.enabled,
+          state: live.state,
+          url: live.url,
+        },
+        board_origin: boardOriginView(store) as unknown as Json,
+        can_configure: await canToggleRepositoryVisibility(store, user, repoId),
+        can_toggle_visibility: await canToggleRepositoryVisibility(store, user, repoId),
+        limits: MANAGED_BOARD_LIMITS as unknown as Json,
+      };
+    };
+
+    if (!sub) {
+      if (method === 'GET') {
+        const view = await getManagedBoardView(store, repoId, boards?.directory);
+        return await buildEnvelope(view);
+      }
+      if (method === 'PUT') {
+        await assertBoardScriptsAccess(store, user, repoId);
+        const saved = await saveManagedBoardDraft(store, repoId, input, user.id, {
+          boardDirectory: boards?.directory,
+          actorContext: user.context,
+          management: runtime.management,
+        });
+        if (boards) await boards.syncManifestAndPruneExtension(repoId).catch(() => {});
+        return await buildEnvelope(saved);
+      }
+      return fail(405, 'method_not_allowed');
+    }
+
+    if (sub === 'preview-patch' && !subId && method === 'POST') {
+      // Read-only preview: allowed for project members with tasks.read; writes nothing to DB.
+      const preview = await previewManagedBoardPatch(store, repoId, input);
+      return { preview: preview as unknown as Json };
+    }
+
+    if (sub === 'apply-patch' && !subId && method === 'POST') {
+      await assertBoardScriptsAccess(store, user, repoId);
+      const applied = await applyManagedBoardPatchConfirmed(store, repoId, input, user.id, {
+        boardDirectory: boards?.directory,
+        actorContext: user.context,
+        management: runtime.management,
+      });
+      if (boards) await boards.syncManifestAndPruneExtension(repoId).catch(() => {});
+      return {
+        ...(await buildEnvelope(applied.board)),
+        diff: applied.diff as unknown as Json,
+        summary: applied.summary,
+      };
+    }
+
+    if (sub === 'publish' && !subId && method === 'POST') {
+      await assertBoardScriptsAccess(store, user, repoId);
+      fields(input, ['expected_revision', 'summary']);
+      if (!boards) return fail(503, 'board_service_unavailable');
+      const expectedRevision = input.expected_revision === undefined
+        ? undefined
+        : (typeof input.expected_revision === 'number' && Number.isSafeInteger(input.expected_revision) && input.expected_revision >= 1
+          ? input.expected_revision
+          : fail(400, 'expected_revision_required', 'expected_revision'));
+      const summary = typeof input.summary === 'string' && input.summary.trim() ? input.summary.trim().slice(0, 200) : undefined;
+      const published = await boards.publishManagedBoard(repoId, user.id, { expectedRevision, summary });
+      return await buildEnvelope(published);
+    }
+
+    if (sub === 'revisions') {
+      if (!subId && method === 'GET') {
+        const rawLimit = url.searchParams.get('limit');
+        const limit = rawLimit && /^\d+$/.test(rawLimit) ? Number(rawLimit) : 25;
+        return {
+          revisions: await listManagedBoardRevisions(store, repoId, limit) as unknown as Json,
+        };
+      }
+      if (subId && action === 'restore' && method === 'POST') {
+        await assertBoardScriptsAccess(store, user, repoId);
+        fields(input, ['expected_revision']);
+        const expectedRevision = input.expected_revision;
+        if (typeof expectedRevision !== 'number' || !Number.isSafeInteger(expectedRevision) || expectedRevision < 1) {
+          return fail(400, 'expected_revision_required', 'expected_revision');
+        }
+        const restored = await restoreManagedBoardRevision(store, repoId, subId, expectedRevision, user.id, {
+          boardDirectory: boards?.directory,
+          actorContext: user.context,
+          management: runtime.management,
+        });
+        if (boards) await boards.syncManifestAndPruneExtension(repoId).catch(() => {});
+        return await buildEnvelope(restored);
+      }
+      return fail(405, 'method_not_allowed');
+    }
+
+    if (sub === 'ai-steps' && subId && action === 'run' && method === 'POST') {
+      await assertBoardScriptsAccess(store, user, repoId);
+      fields(input, []);
+      const projectMeta = store.directory.project(repoId);
+      const runResult = await runManagedBoardAiStepManual(store, repoId, subId, {
+        actorId: user.id,
+        principalId: user.context?.principal_id ?? user.id,
+        tenantId: user.context?.tenant_id ?? projectMeta?.tenant_id ?? '',
+        wakeEngine: runtime.wakeEngine,
+      });
+      const fresh = await getManagedBoardView(store, repoId, boards?.directory);
+      return {
+        run: runResult as unknown as Json,
+        ...(await buildEnvelope(fresh)),
+      };
+    }
+
+    return fail(404, 'not_found');
+  }
+
   // 1. Project board settings & built-in collect trigger.
   const baseMatch = /^\/api\/repositories\/([^/]+)\/board(?:\/(collect))?$/.exec(url.pathname);
   if (baseMatch) {

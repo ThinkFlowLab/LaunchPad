@@ -7,6 +7,13 @@ import { fail, fields, type Json } from '../core/security.js';
 export const BUILTIN_BOARD_TABS = ['overview', 'issues', 'prs', 'ci'] as const;
 export type BuiltinBoardTabId = (typeof BUILTIN_BOARD_TABS)[number];
 
+export const BOARD_MANAGEMENT_READ_QUERIES = [
+  'get_managed_board',
+  'preview_managed_board_patch',
+] as const;
+
+export const BOARD_MANAGEMENT_READ_QUERY_SET = new Set<string>(BOARD_MANAGEMENT_READ_QUERIES);
+
 export const BOARD_MANAGEMENT_QUERIES = [
   'get_board_config',
   'list_board_scripts',
@@ -20,6 +27,7 @@ export const BOARD_MANAGEMENT_QUERIES = [
   'list_board_extensions',
   'get_board_extension',
   'list_board_extension_runs',
+  ...BOARD_MANAGEMENT_READ_QUERIES,
 ] as const;
 
 export const BOARD_MANAGEMENT_COMMANDS = [

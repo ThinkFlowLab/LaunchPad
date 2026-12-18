@@ -824,12 +824,35 @@
 
   // ------------------------------------------------------------ shell
   const manifestExtensions = () => {
-    const list = STATE.manifest?.extensions;
-    if (!Array.isArray(list)) return [];
-    return list
+    const list = Array.isArray(STATE.manifest?.extensions) ? STATE.manifest.extensions : [];
+    const items = list
       .filter((ext) => ext && typeof ext === 'object' && typeof ext.slug === 'string' && /^[a-z0-9][a-z0-9-]{0,31}$/.test(ext.slug) && !BUILTIN_TAB_MAP[ext.slug])
-      .slice()
-      .sort((a, b) => (Number(a.sort_order ?? 100) - Number(b.sort_order ?? 100)) || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
+      .slice();
+    const managed = STATE.manifest?.managed_board;
+    if (
+      managed
+      && typeof managed === 'object'
+      && managed.enabled !== false
+      && typeof managed.slug === 'string'
+      && /^[a-z0-9][a-z0-9-]{0,31}$/.test(managed.slug)
+      && !BUILTIN_TAB_MAP[managed.slug]
+      && !items.some((e) => e.slug === managed.slug)
+    ) {
+      items.push({
+        slug: managed.slug,
+        title: managed.title || '项目公开看板',
+        sort_order: Number(managed.sort_order ?? 0),
+        routing_mode: 'static',
+        revision: Number(managed.published_revision ?? managed.revision ?? 1),
+        published: managed.published === true,
+        last_collected_at: managed.published_at ?? null,
+        last_status: managed.last_publish_status ?? null,
+        last_error: managed.last_publish_error ?? null,
+        app_path: managed.app_path || './managed/',
+        is_managed: true,
+      });
+    }
+    return items.sort((a, b) => (Number(a.sort_order ?? 100) - Number(b.sort_order ?? 100)) || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
   };
   const visibleTabs = () => {
     const configured = STATE.manifest?.builtin_tabs;

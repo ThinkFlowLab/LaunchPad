@@ -62,9 +62,10 @@
     {
       "id": "public-board",
       "name": "公开看板定制",
-      "description": "面向管理助手的项目公开看板配置、确定性采集脚本编写、试跑校验与扩展发布规范。",
+      "description": "面向管理助手的项目公开看板配置、好看板内容与多端响应式布局设计、确定性采集脚本编写、试跑校验与扩展发布规范。",
       "skills": [
-        "public-board-customization"
+        "public-board-customization",
+        "public-board-design"
       ],
       "default_roles": [],
       "service_roles": [

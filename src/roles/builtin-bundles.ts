@@ -101,6 +101,10 @@ const BUILTIN_SKILL_LABELS: Record<string, { name: string; description: string }
     name: '公开看板定制',
     description: '配置项目公开看板基础参数、维护项目级独立看板脚本与自定义静态站标签、占位登记密钥并经试跑验证后发布。',
   },
+  'public-board-design': {
+    name: '好看板设计与响应式布局',
+    description: '好看板 5 条内容信息设计原则、AI 刷新步骤轻约束编排、内置排版/业务组件复用及 390/768/1024/1440px 多端响应式 HTML 布局规范。',
+  },
 };
 
 export interface ResolvedBuiltinBundle {

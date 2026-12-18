@@ -208,6 +208,7 @@ export function createBoardOidcHttpHandler(options: BoardOidcHttpOptions) {
           oidcKeys,
           now,
         });
+        await boards.onBoardDataUpdated(result.repository_id, result.files.map(f => f.path), { source: 'oidc' }).catch(() => {});
         sendJson(res, 200, { ok: true, ...result });
         return true;
       }
@@ -234,6 +235,7 @@ export function createBoardOidcHttpHandler(options: BoardOidcHttpOptions) {
           oidcKeys,
           now,
         });
+        await boards.onBoardDataUpdated(result.repository_id, result.files.map(f => f.path), { source: 'oidc' }).catch(() => {});
         sendJson(res, 200, { ok: true, ...result });
         return true;
       }

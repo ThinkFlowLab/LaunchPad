@@ -482,13 +482,15 @@ test('ManagementService supports board config, independent scripts, static-site 
   assert.deepEqual((await service.query(adminActor, { operation: 'list_board_scripts', target: { project_id: '101' }, arguments: {} })).files, []);
 });
 
-test('built-in public-board-customization skill is bound to management-assistant (not group-assistant) and documents static tabs & board scripts', async t => {
+test('built-in public-board-customization and public-board-design skills are bound to management-assistant (not group-assistant)', async t => {
   const store = await openStore(':memory:', randomBytes(32));
   t.after(() => store.close());
 
   const mgmtWeb = resolveServiceRoleSkills(store, null, managementAssistant, 'web');
   assert.ok(mgmtWeb.skillIds.includes('public-board-customization'));
+  assert.ok(mgmtWeb.skillIds.includes('public-board-design'));
   assert.ok(mgmtWeb.skills.some(s => s.slug === 'public-board-customization'));
+  assert.ok(mgmtWeb.skills.some(s => s.slug === 'public-board-design'));
   const mainDoc = readSkill({ path: 'public-board-customization/SKILL.md' }, mgmtWeb);
   assert.match(mainDoc.content, /board\.script\.save/);
   assert.match(mainDoc.content, /board\.extension\.save/);
@@ -496,6 +498,13 @@ test('built-in public-board-customization skill is bound to management-assistant
   assert.match(mainDoc.content, /BOARD_BASE_PATH/);
   assert.match(mainDoc.content, /dry_run/);
 
+  const designDoc = readSkill({ path: 'public-board-design/SKILL.md' }, mgmtWeb);
+  assert.match(designDoc.content, /preview_managed_board_patch/);
+  assert.match(designDoc.content, /390px/);
+  assert.match(designDoc.content, /1440px/);
+  assert.match(designDoc.content, /BOARD_DATA_DIR/);
+
   const groupFeishu = resolveServiceRoleSkills(store, null, groupAssistant, 'feishu');
   assert.ok(!groupFeishu.skillIds.includes('public-board-customization'), 'group-assistant must not receive public-board customization skill');
+  assert.ok(!groupFeishu.skillIds.includes('public-board-design'), 'group-assistant must not receive public-board design skill');
 });

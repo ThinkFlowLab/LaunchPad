@@ -1,0 +1,12 @@
+{
+  "repository": "https://github.com/ThinkFlowLab/LaunchPad",
+  "revision": "08070ebc0578d2ce69c2b106c4b7a6059c0485d3",
+  "license": "Apache-2.0",
+  "references": [
+    "src/public-board/managed-schema.ts",
+    "src/public-board/managed-renderer.ts",
+    "src/public-board/managed-patch.ts",
+    "src/public-board/managed-ai-steps.ts"
+  ],
+  "adaptation": "Original built-in skill authored for LaunchPad's managed structured public board visual editor (content hierarchy principles, responsive multi-viewport HTML layout standards across 390/768/1024/1440px, built-in component composition, AI refresh steps, and side-assistant block-targeted patch preview workflow)."
+}

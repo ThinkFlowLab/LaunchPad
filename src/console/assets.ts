@@ -40,6 +40,7 @@ export const consoleAssets: Record<string, [string, string]> = {
   '/memory-consolidation.css': ['memory-consolidation.css', 'text/css'],
   '/feedback.css': ['feedback.css', 'text/css'],
   '/board-settings.css': ['board-settings.css', 'text/css'],
+  '/board-editor.css': ['board-editor.css', 'text/css'],
   '/channel-console.js': ['channel-console.js', 'text/javascript'],
   '/channel-console.css': ['channel-console.css', 'text/css'],
   '/schedules.css': ['schedules.css', 'text/css'],

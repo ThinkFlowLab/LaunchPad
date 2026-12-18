@@ -10,6 +10,7 @@ import {
   BOARD_MANAGEMENT_COMMAND_SET,
   BOARD_MANAGEMENT_QUERIES,
   BOARD_MANAGEMENT_QUERY_SET,
+  BOARD_MANAGEMENT_READ_QUERY_SET,
   readProjectBoardRows,
 } from './config.js';
 export {
@@ -17,7 +18,9 @@ export {
   BOARD_MANAGEMENT_COMMAND_SET,
   BOARD_MANAGEMENT_QUERIES,
   BOARD_MANAGEMENT_QUERY_SET,
+  BOARD_MANAGEMENT_READ_QUERY_SET,
 };
+import { getManagedBoardView, previewManagedBoardPatch } from './managed.js';
 import {
   boardOriginView,
   boardStatus,
@@ -134,12 +137,60 @@ export async function runBoardManagementQuery(
   boards?: PublicBoards,
 ): Promise<Json> {
   await assertHumanBoardAdminActor(store, actor);
-  authorize(actor, 'config.write', { project_id: projectId });
+  if (BOARD_MANAGEMENT_READ_QUERY_SET.has(operation)) {
+    authorize(actor, 'tasks.read', { project_id: projectId });
+  } else {
+    authorize(actor, 'config.write', { project_id: projectId });
+  }
   const [repo] = await store.pg.sql`SELECT full_name FROM repositories WHERE id=${projectId}`;
   if (!repo) return fail(404, 'repository_not_found');
   const fullName = String(repo.full_name);
   const origin = boardOriginView(store);
   const consolePath = boardConsolePath(projectId);
+
+  if (operation === 'get_managed_board') {
+    const view = await getManagedBoardView(store, projectId, boards?.directory);
+    return {
+      project_id: projectId,
+      project_name: fullName,
+      revision: projectRevision,
+      managed_board: {
+        exists: view.exists,
+        slug: view.slug,
+        title: view.title,
+        enabled: view.enabled,
+        draft_revision: view.draft_revision,
+        published_revision: view.published_revision,
+        published_at: view.published_at,
+        has_unpublished_changes: view.has_unpublished_changes,
+        public_url: view.public_url,
+        draft: view.draft,
+        block_index: view.block_index,
+        ai_step_statuses: view.ai_step_statuses,
+        available_data_files: view.available_data_files,
+      },
+      board_origin: origin,
+      can_configure: canConfigureBoard(actor, projectId),
+      console_path: `#/projects/${projectId}/board-editor`,
+    } as unknown as Json;
+  }
+
+  if (operation === 'preview_managed_board_patch') {
+    const preview = await previewManagedBoardPatch(store, projectId, {
+      base_revision: args.base_revision,
+      ...(args.target_block_id !== undefined ? { target_block_id: args.target_block_id } : {}),
+      operations: args.operations,
+      ...(args.summary !== undefined ? { summary: args.summary } : {}),
+    });
+    return {
+      project_id: projectId,
+      project_name: fullName,
+      revision: projectRevision,
+      can_configure: canConfigureBoard(actor, projectId),
+      preview,
+      console_path: `#/projects/${projectId}/board-editor`,
+    } as unknown as Json;
+  }
 
   if (operation === 'get_board_config') {
     const [rows, live] = await Promise.all([readProjectBoardRows(store, projectId), boardStatus(store, projectId)]);

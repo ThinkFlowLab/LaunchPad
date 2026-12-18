@@ -444,9 +444,25 @@ export class ManagementAgent {
   }
   /** `timer` marks a message sent by one of the user's chat timers (#330): only such a turn may end silently (#489). */
   async send(base:ActorContext,conversationId:string,input:Json,options:{timer?:boolean}={}):Promise<Json>{
-    validate(obj({source_message:{...str,maxLength:240},content:{...str,maxLength:16000},query:managementTools[0]!.function.parameters,command:managementTools[1]!.function.parameters},['source_message']),input);
+    const boardContextSchema=obj({
+      project_id:{...str,maxLength:64},
+      board_revision:{type:'integer',minimum:1},
+      selected_block:{anyOf:[{type:'null'},obj({
+        id:{...str,maxLength:64},
+        type:{...str,maxLength:48},
+        title:{...str,maxLength:120},
+        breadcrumb:{...str,maxLength:320},
+        summary:{type:'object'},
+      },['id','type','title','breadcrumb'])]},
+    },['project_id','board_revision']);
+    validate(obj({source_message:{...str,maxLength:240},content:{...str,maxLength:16000},board_context:boardContextSchema,query:managementTools[0]!.function.parameters,command:managementTools[1]!.function.parameters},['source_message']),input);
     if([input.content,input.query,input.command].filter(v=>v!==undefined).length!==1)fail(400,'one_management_input_required');
-    const {actor}=await this.conversation(base,conversationId);
+    const {actor,row}=await this.conversation(base,conversationId);
+    if(input.board_context!==undefined){
+      const bc=input.board_context as Record<string,unknown>;
+      if(row.scope!==`project:${String(bc.project_id)}`)fail(400,'board_context_scope_mismatch','board_context');
+      if(Buffer.byteLength(JSON.stringify(bc),'utf8')>8192)fail(400,'board_context_too_large','board_context');
+    }
     const inputHash=parameterHash(input),sql=this.store.pg.sql;
     // A source message is answered once: the same input replays its message, a different one is refused. The unique
     // (conversation_id, source_message) decides between two sends of it at once.
@@ -459,7 +475,7 @@ export class ManagementAgent {
     const earlier=await replay();if(earlier)return earlier;
     const redactor = configuredRedactor(this.store);
     input = { ...input };
-    for (const name of ['content','query','command']) if (input[name] !== undefined) input[name] = redactor.clean(input[name]);
+    for (const name of ['content','query','command','board_context']) if (input[name] !== undefined) input[name] = redactor.clean(input[name]);
     const id=randomId(),time=now();
     // While the control plane pauses for an update (#1463) the message is kept and answered once the new version runs. A
     // timer's message is not: its turn cannot pause and nothing would resume it, so it runs to its end like any timer turn.
@@ -922,7 +938,7 @@ export class ManagementAgent {
         // The source version this context reflects; an edit after it starts a Pi turn again.
         const contextVersion=await this.sourceVersion?.(conversation);sourceVersion=contextVersion;
         const secretProjectsContext=(list:readonly AssistantSecretProject[])=>list.map(p=>({id:p.id,full_name:p.full_name,console_path:projectSecretsConsolePath(p.id)}));
-        const context={...await this.context(base,conversation,id,input.content),...await pendingRequests(),...(sshTargets.length?{ssh_targets:sshTargets}:{}),...(secretProjects.length?{secret_projects:secretProjectsContext(secretProjects)}:{}),recent_tool_results:await resultFiles.recent()};
+        const context={...await this.context(base,conversation,id,input.content),...(input.board_context?{board_context:input.board_context}:{}),...await pendingRequests(),...(sshTargets.length?{ssh_targets:sshTargets}:{}),...(secretProjects.length?{secret_projects:secretProjectsContext(secretProjects)}:{}),recent_tool_results:await resultFiles.recent()};
         const turnSpec:import('../agent/runtime.js').AgentSpec<unknown>={resultSession:resultFiles,store:this.store,task:{id,repository_id:null,service_role_id:managementAssistant,kind:'management.agent',conversation_id:conversation,source_message:input.source_message},redactor,guard,
           model,executionSignal:signal,
           ...(computerOffered?{assistantSsh:managementSshProvider,assistantSecrets:managementSecretsProvider}:{}),
@@ -948,7 +964,7 @@ export class ManagementAgent {
                 }:{}),
                 execute:async(name,args)=>execute(name,args,'harness:'+randomId(),input.scope)} as import('../agent/runtime.js').AgentSpec<string>,services,role!,computer,conversation+':'+fence+':'+input.scope,media)};
             // The request context, rebuilt after its source changed (an edited message).
-            const currentContext=async()=>{replyTarget?.reset();cardTurn?.reset();const liveSsh=computerOffered?managementSshTargets().map(toAssistantSshTarget):[];const liveSecrets=managementSecretsProjects();return JSON.stringify({...await this.context(base,conversation,id,input.content),...await pendingRequests(),...(liveSsh.length?{ssh_targets:liveSsh}:{}),...(liveSecrets.length?{secret_projects:secretProjectsContext(liveSecrets)}:{}),recent_tool_results:await resultFiles.recent()});};
+            const currentContext=async()=>{replyTarget?.reset();cardTurn?.reset();const liveSsh=computerOffered?managementSshTargets().map(toAssistantSshTarget):[];const liveSecrets=managementSecretsProjects();return JSON.stringify({...await this.context(base,conversation,id,input.content),...(input.board_context?{board_context:input.board_context}:{}),...await pendingRequests(),...(liveSsh.length?{ssh_targets:liveSsh}:{}),...(liveSecrets.length?{secret_projects:secretProjectsContext(liveSecrets)}:{}),recent_tool_results:await resultFiles.recent()});};
             // On a steering driver (Pi) the turn streams its text, merges messages that arrive meanwhile, starts again after an
             // edit and may end through stay_silent for a timer (#1253); the other harnesses ignore this.
             // Not the progress messages above (#435): what the Pi session itself does, as steps of this turn (#1296).

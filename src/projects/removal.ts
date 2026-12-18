@@ -105,7 +105,7 @@ async function releaseRepository(store: Store, id: string, audit?: () => void): 
     await deleteProjectSyncData(store, id, { files: false });
     // The retired Kanban's values and the public board's settings, extensions (their runs cascade), consents and jobs.
     await sql`DELETE FROM board_values WHERE repository_id=${id}`;
-    for (const table of ['public_board_extensions', 'public_board_settings', 'public_board_consents', 'public_board_jobs'] as const) {
+    for (const table of ['public_board_managed_step_bindings', 'public_board_managed_revisions', 'public_board_managed', 'public_board_extensions', 'public_board_settings', 'public_board_consents', 'public_board_jobs'] as const) {
       await sql`DELETE FROM ${sql(table)} WHERE repository_id=${id}`;
     }
     // Schedules and notifications (W7), children and scoped accounting before the plans and subscriptions they name.

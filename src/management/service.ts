@@ -90,6 +90,7 @@ import {
   assertHumanBoardAdminActor,
   BOARD_MANAGEMENT_COMMAND_SET,
   BOARD_MANAGEMENT_QUERY_SET,
+  BOARD_MANAGEMENT_READ_QUERY_SET,
   executeBoardManagementCommand,
   runBoardManagementQuery,
   sanitizeBoardExtensionCommandArgs,
@@ -498,7 +499,7 @@ export class ManagementService {
     if(BOARD_MANAGEMENT_QUERY_SET.has(operation)){
       if(!target.project_id||target.project_id==='platform')fail(400,'project_target_required');
       await assertHumanBoardAdminActor(this.store,actor);
-      await this.scope(actor,target.project_id,'config.write');
+      await this.scope(actor,target.project_id,BOARD_MANAGEMENT_READ_QUERY_SET.has(operation)?'tasks.read':'config.write');
       return traceClean(await runBoardManagementQuery(this.store,actor,this.user(actor),operation,target.project_id,args,await this.revision({project_id:target.project_id}),this.boards));
     }
     if(CARETAKING_MANAGEMENT_QUERY_SET.has(operation)){

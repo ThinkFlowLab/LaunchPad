@@ -169,7 +169,8 @@ test('project board settings customize title, branch lines, thresholds and tab v
     await page.goto(overviewUrl);
     await expect(overviewBoard).toContainText('已启用 · 暂不可用');
     await expect(overviewBoard).toContainText('待配置独立看板域名');
-    await expect(overviewBoard.getByRole('link')).toHaveCount(1);
+    await expect(overviewBoard.locator('.overview-public-board-address a')).toHaveCount(0);
+    await expect(overviewBoard.getByRole('link')).toHaveCount(2);
 
     // Point independent board origin at local http://localhost:<port> so the browser can exercise the live public board.
     const localBoardOrigin = f.h.webhook.replace('://127.0.0.1:', '://localhost:');
@@ -303,7 +304,8 @@ test('project board settings customize title, branch lines, thresholds and tab v
 
     await page.goto(overviewUrl);
     await expect(overviewBoard).toContainText('已关闭');
-    await expect(overviewBoard.getByRole('link')).toHaveCount(1);
+    await expect(overviewBoard.locator('.overview-public-board-address a')).toHaveCount(0);
+    await expect(overviewBoard.getByRole('link')).toHaveCount(2);
     await overviewBoard.getByRole('link', { name: '看板设置', exact: true }).click();
 
     // Re-enable public board with confirmation dialog -> restores direct link, collect button, and live snapshot.

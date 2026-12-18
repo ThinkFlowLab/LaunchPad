@@ -73,8 +73,13 @@ function createOverviewPublicBoard({ repositoryId, alive, onRevoke }) {
   const address = element('div', '', 'overview-public-board-address');
   const content = element('div', '', 'overview-public-board-content');
   content.append(header, address);
+  const actionWrap = element('div', '', 'actions');
+  const editorLink = element('a', '', 'button-link btn-secondary');
+  editorLink.href = `#/projects/${encodeURIComponent(repositoryId)}/board-editor`;
+  editorLink.dataset.testid = 'overview-board-open-editor';
   const settings = element('a', '', 'button-link btn-secondary');
   settings.href = `#/projects/${encodeURIComponent(repositoryId)}/members?tab=board`;
+  actionWrap.append(editorLink, settings);
   section.append(content);
 
   async function load() {
@@ -82,8 +87,9 @@ function createOverviewPublicBoard({ repositoryId, alive, onRevoke }) {
       const { board, can_configure } = await api(`/api/repositories/${encodeURIComponent(repositoryId)}/board`);
       if (!alive()) return;
 
+      editorLink.textContent = can_configure ? '编辑公开看板' : '预览公开看板';
       settings.textContent = can_configure ? '看板设置' : '查看看板设置';
-      if (!settings.isConnected) section.append(settings);
+      if (!actionWrap.isConnected) section.append(actionWrap);
       address.replaceChildren();
       if (!board.enabled) {
         status.replaceChildren(badge('已关闭', 'info'));

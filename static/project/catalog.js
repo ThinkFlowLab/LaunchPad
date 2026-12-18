@@ -18,6 +18,7 @@ const projectSections = [
   ['members', '成员与权限'],
   ['responsibilities', '职责与路由'],
   ['integrations', '接入与对外'],
+  ['board-editor', '公开看板编辑器'],
 ];
 // Six role-uniform project settings categories organized purely by business domain (role configuration is entered from AI 团队 → 角色池).
 const projectSettingsSections = [
