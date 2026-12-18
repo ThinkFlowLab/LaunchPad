@@ -232,6 +232,7 @@
     scope: 'issue',
     prefsBy: { issue: loadPrefs('issue'), pr: loadPrefs('pr') },
     drag: null,
+    lastDragEndAt: 0,
     drawer: null,
     details: {},
     repoLabels: null,
@@ -657,9 +658,10 @@
       : i.linked.map((l) => `<span class="lnk issue"${tip('该 PR 引用的 Issue')}>#${l.number}</span>`).join('');
     const prBits = i.kind === 'pr' ? [i.draft ? badge('草稿', 'none') : '', i.merged ? badge('已合并', 'info') : '', i.review_decision ? badge(...(REVIEW[i.review_decision] || [i.review_decision, ''])) : '', i.ci_state ? conclusionBadge(i.ci_state) : ''].filter(Boolean).join(' ') : '';
     const people = i.assignee_names.length ? i.assignee_names.map((nm, k) => `<span class="person"${tip(`负责人 ${i.assignees[k]}`)}>${esc(nm)}</span>`).join('') : '<span class="person none">未指派</span>';
+    const kindLabel = i.kind === 'pr' ? 'PR' : 'Issue';
     return `<div class="bcard ${i.state} ${i.kind}" data-id="${esc(i.id)}" draggable="${draggable ? 'true' : 'false'}">
-      <div class="bcard-head">${kindTag(i)}${i.state === 'closed' ? '<span class="closed-mark"' + tip(i.merged ? '已合并' : '已关闭') + '>✓</span>' : ''}<span class="grow"></span>${priorityBadge(i.priority)}${i.iteration ? `<span class="iter"${tip('迭代')}>${esc(i.iteration)}</span>` : ''}<button class="icon-btn" data-open="${esc(i.id)}"${tip('查看详情 / 编辑字段')}>⤢</button></div>
-      <div class="bcard-title"><a href="${esc(i.url)}" target="_blank" rel="noopener">${esc(i.title)}</a></div>
+      <div class="bcard-head">${kindTag(i)}${i.state === 'closed' ? '<span class="closed-mark"' + tip(i.merged ? '已合并' : '已关闭') + '>✓</span>' : ''}<span class="grow"></span>${priorityBadge(i.priority)}${i.iteration ? `<span class="iter"${tip('迭代')}>${esc(i.iteration)}</span>` : ''}${link(i.url, '↗', ` class="icon-btn ext-link-btn" aria-label="在 GitHub 打开 ${kindLabel} #${i.number}"${tip('在 GitHub 打开')}`)}</div>
+      <div class="bcard-title"><button type="button" class="bcard-title-btn" data-open="${esc(i.id)}" aria-label="打开 ${kindLabel} #${i.number} 详情侧栏">${esc(i.title)}</button></div>
       ${i.labels.length ? `<div class="bcard-labels">${labelChips(i.labels)}</div>` : ''}
       <div class="bcard-foot"><span class="people">${people}</span>${dueChip(i)}<span class="grow"></span>${prBits}${i.comments ? `<span class="muted"${tip('评论数')}>💬 ${i.comments}</span>` : ''}<span class="muted"${tip(`更新 ${date(i.updated_at)}`)}>${ago(i.updated_at)}</span></div>
       ${linked ? `<div class="bcard-links">${linked}</div>` : ''}
@@ -715,7 +717,7 @@
     if (!B.data) { root.innerHTML = `<div class="skeleton"><span class="spinner"></span>装配看板…</div>`; return; }
     if (B.data.storage_warning) B.error = B.data.storage_warning;
     const items = filtered();
-    let html = '<div class="board-controls"><p class="board-local-note">GitHub 工作项由快照更新；看板列、备注与列设置仅保存在本浏览器。点开 Issue 详情 ⤢ 并配置本地 PAT 后，可由浏览器直连 GitHub 回写字段。</p>' + toolbarHtml(items);
+    let html = '<div class="board-controls"><p class="board-local-note">GitHub 工作项由快照更新；看板列、备注与列设置仅保存在本浏览器。点击 Issue 打开右侧详情侧栏并配置本地 PAT 后，可由浏览器直连 GitHub 回写字段；点击 ↗ 跳转到 GitHub。</p>' + toolbarHtml(items);
     if (B.error) html += `<div class="banner warn"><span class="icon">▲</span><div>${esc(B.error)}</div></div>`;
     if (B.historyOpen) html += historyHtml();
     html += '</div>';
@@ -982,7 +984,7 @@
     try { ev.dataTransfer.setData('text/plain', card.dataset.id); } catch (e) { /* older engines */ }
     card.classList.add('dragging');
   });
-  document.addEventListener('dragend', (ev) => { ev.target.closest?.('.bcard')?.classList.remove('dragging'); clearDropMarks(); B.drag = null; });
+  document.addEventListener('dragend', (ev) => { ev.target.closest?.('.bcard')?.classList.remove('dragging'); clearDropMarks(); B.drag = null; B.lastDragEndAt = Date.now(); });
   document.addEventListener('dragover', (ev) => {
     if (!B.drag) return;
     const col = ev.target.closest?.('.bcol');
@@ -1013,6 +1015,7 @@
     const { id, before, after } = B.drag, key = col.dataset.key, group = col.dataset.group;
     clearDropMarks();
     B.drag = null;
+    B.lastDragEndAt = Date.now();
     const value = key === NONE ? null : key;
     if (group === 'status') {
       const item = byId()[id];
@@ -1036,19 +1039,21 @@
 
   // ------------------------------------------------------------ events
   document.addEventListener('click', (ev) => {
-    const t = ev.target;
-    const open = t.closest?.('[data-open]');
+    const t = ev.target && ev.target.nodeType === 3 ? ev.target.parentElement : ev.target;
+    if (!t || typeof t.closest !== 'function') return;
+    const open = t.closest('[data-open]');
     if (open) { ev.preventDefault(); void openDrawer(open.dataset.open); return; }
-    const seg = t.closest?.('[data-bpref] button');
+    const seg = t.closest('[data-bpref] button');
     if (seg) { const pref = seg.closest('[data-bpref]').dataset.bpref; B.prefs[pref] = seg.dataset.val; savePrefs(); render(); return; }
-    const clear = t.closest?.('[data-bclear]');
+    const clear = t.closest('[data-bclear]');
     if (clear) { B.prefs.filters[clear.dataset.bclear] = ''; savePrefs(); render(); return; }
-    const rowBtn = t.closest?.('[data-srow]');
+    const rowBtn = t.closest('[data-srow]');
     if (rowBtn) {
       const tr = rowBtn.closest('tr'), op = rowBtn.dataset.srow;
       if (op === 'del') tr.remove(); else if (op === 'up' && tr.previousElementSibling) tr.previousElementSibling.before(tr); else if (op === 'down' && tr.nextElementSibling) tr.nextElementSibling.after(tr);
+      return;
     }
-    const rmLabel = t.closest?.('[data-gh-rm-label]');
+    const rmLabel = t.closest('[data-gh-rm-label]');
     if (rmLabel) {
       rmLabel.closest('[data-gh-label-val]')?.remove();
       const listEl = $('#gh-labels-list');
@@ -1058,8 +1063,20 @@
       syncLabelPickerOptions();
       return;
     }
-    const act = t.closest?.('[data-baction]');
-    if (!act) return;
+    const act = t.closest('[data-baction]');
+    if (!act) {
+      if (ev.defaultPrevented || (typeof ev.button === 'number' && ev.button !== 0) || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+      if (t.closest('a, button, input, select, textarea, label, summary')) return;
+      const selText = typeof window !== 'undefined' ? String(window.getSelection?.() || '').trim() : '';
+      if (selText) return;
+      const rowOpen = t.closest('[data-row-open]');
+      if (rowOpen) { void openDrawer(rowOpen.dataset.rowOpen); return; }
+      if (!B.drag && Date.now() - (B.lastDragEndAt || 0) > 250) {
+        const cardOpen = t.closest('.bcard[data-id]');
+        if (cardOpen) { void openDrawer(cardOpen.dataset.id); return; }
+      }
+      return;
+    }
     const a = act.dataset.baction;
     if (a === 'reload') load();
     else if (a === 'history') { B.historyOpen = !B.historyOpen; render(); }

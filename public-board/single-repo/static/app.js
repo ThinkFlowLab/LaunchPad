@@ -162,7 +162,7 @@
     if (opts.limit) data = data.slice(0, opts.limit);
     if (!data.length) return empty(opts.emptyText || '暂无数据');
     const head = cols.map((c) => `<th class="${c.num ? 'num' : ''} ${c.sortable === false ? '' : 'sortable'}" data-table="${id}" data-key="${c.key}">${esc(c.label)}${sort && sort.key === c.key ? (sort.dir === 'desc' ? ' ▼' : ' ▲') : ''}</th>`).join('');
-    const body = data.map((r) => `<tr>${cols.map((c) => `<td class="${c.num ? 'num' : ''}">${c.render ? c.render(r) : esc(r[c.key])}</td>`).join('')}</tr>`).join('');
+    const body = data.map((r) => `<tr${opts.rowAttrs ? ` ${opts.rowAttrs(r)}` : ''}>${cols.map((c) => `<td class="${c.num ? 'num' : ''}">${c.render ? c.render(r) : esc(r[c.key])}</td>`).join('')}</tr>`).join('');
     return `<div class="table-wrap"><table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>${opts.limit && rows.length > opts.limit ? `<div class="muted" style="margin-top:6px">仅显示前 ${opts.limit} / ${rows.length} 条</div>` : ''}`;
   };
 
@@ -540,17 +540,30 @@
     html += openListHeader('issues', d.items, 'Issue', STATE.views.issues === 'board' ? `看板含最近关闭的 Issue${preview}` : `${rows.length} / ${d.items.length}${preview}`, filters);
     if (STATE.views.issues === 'board') return html + boardMount('issue');
     html += `<div class="card work-table">${table('iss-all', [
-      { key: 'number', label: '#', num: true, render: (i) => `<span class="issue-num-cell"><button type="button" class="icon-btn" data-open="issue:${i.number}" aria-label="查看详情 / 编辑字段 #${i.number}"${tip('查看详情 / 编辑字段')}>⤢</button>${link(i.url, `#${i.number}`)}</span>` },
-      { key: 'title', label: '标题', render: (i) => {
-        const meta = [labelChips(i.labels), i.milestone ? esc(i.milestone) : '', i.target_completion_date ? `📅 ${esc(i.target_completion_date)}` : ''].filter(Boolean).join(' · ');
-        return `${link(i.url, esc(i.title))}${meta ? `<div class="sub">${meta}</div>` : ''}`;
-      } },
+      {
+        key: 'number',
+        label: '#',
+        num: true,
+        render: (i) => `<span class="issue-num-cell"><button type="button" class="issue-open-btn" data-open="issue:${i.number}" aria-label="打开 Issue #${i.number} 详情与编辑侧栏"${tip('查看详情 / 编辑字段')}>#${i.number}</button>${link(i.url, '↗', ` class="icon-btn ext-link-btn" aria-label="在 GitHub 打开 Issue #${i.number}"${tip('在 GitHub 打开')}`)}</span>`,
+      },
+      {
+        key: 'title',
+        label: '标题',
+        render: (i) => {
+          const meta = [labelChips(i.labels), i.milestone ? esc(i.milestone) : '', i.target_completion_date ? `📅 ${esc(i.target_completion_date)}` : ''].filter(Boolean).join(' · ');
+          return `<button type="button" class="issue-open-btn issue-title-btn" data-open="issue:${i.number}" aria-label="打开 Issue #${i.number} 详情与编辑侧栏">${esc(i.title)}</button>${meta ? `<div class="sub">${meta}</div>` : ''}`;
+        },
+      },
       { key: 'author', label: '作者' },
       { key: 'assignees', label: '认领', render: (i) => (i.assignees.length ? esc(i.assignees.join(', ')) : '<span class="muted">—</span>'), sort: (i) => i.assignees.join(',') },
       { key: 'comments', label: '评论', num: true },
       { key: 'created_at', label: '创建', render: (i) => ago(i.created_at) },
       { key: 'updated_at', label: '更新', render: (i) => ago(i.updated_at) },
-    ], rows, { defaultSort: { key: 'updated_at', dir: 'desc' }, emptyText: '没有符合筛选条件的开放 Issue' })}</div>`;
+    ], rows, {
+      defaultSort: { key: 'updated_at', dir: 'desc' },
+      emptyText: '没有符合筛选条件的开放 Issue',
+      rowAttrs: (i) => `class="issue-row" data-row-open="issue:${i.number}"`,
+    })}</div>`;
     return html;
   }
 

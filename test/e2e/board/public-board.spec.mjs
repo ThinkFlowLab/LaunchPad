@@ -853,14 +853,30 @@ test('single-repo board supports browser-direct Issue field editing from list an
     expect(boardDataRequests.some(u => u.includes('/data/board.json'))).toBe(false);
     expect(boardDataRequests.some(u => u.includes('/data/details.json'))).toBe(false);
 
-    // 2. Click compact ⤢ button in table view: lazily loads board.json & details.json and opens drawer with GitHub sync panel.
-    await page.locator('#tab-issues .work-table [data-open="issue:7"]').click();
+    // 2. Verify external ↗ link points to GitHub (and does not open drawer), while clicking Issue title/row opens drawer lazily.
+    const row7 = page.locator('#tab-issues .work-table tr[data-row-open="issue:7"]');
+    const row7GhLink = row7.locator('a.ext-link-btn');
+    await expect(row7GhLink).toHaveText('↗');
+    await expect(row7GhLink).toHaveAttribute('href', 'https://github.com/octo/hello/issues/7');
+    await expect(row7GhLink).toHaveAttribute('target', '_blank');
+    await row7GhLink.evaluate((el) => { el.addEventListener('click', (e) => e.preventDefault(), { once: true }); });
+    await row7GhLink.click();
     const drawer = page.locator('#drawer');
+    await expect(drawer).toBeHidden();
+    expect(boardDataRequests.some(u => u.includes('/data/board.json'))).toBe(false);
+
+    // Click Issue #7 title in table view: lazily loads board.json & details.json and opens drawer with GitHub sync panel.
+    await row7.locator('.issue-title-btn[data-open="issue:7"]').click();
     await expect(drawer).toBeVisible();
     await expect(drawer).toContainText('Keep original summary intact.');
     await expect(drawer).toContainText('同步到 GitHub Issue');
     expect(boardDataRequests.some(u => /\/data\/board\.json\?v=/.test(u))).toBe(true);
     expect(boardDataRequests.some(u => /\/data\/details\.json\?v=/.test(u))).toBe(true);
+    // Closing and clicking another non-link cell on the row also opens the drawer directly.
+    await drawer.locator('[data-baction="close-drawer"]').click();
+    await expect(drawer).toBeHidden();
+    await row7.locator('td').nth(2).click();
+    await expect(drawer).toBeVisible();
     // Multi-assignee input preserves both existing assignees, closed milestone stays protected as __current__,
     // and browser-local iteration / priority fields remain available alongside GitHub sync.
     await expect(drawer.locator('[data-dfield="priority"]')).toBeVisible();
@@ -945,13 +961,22 @@ test('single-repo board supports browser-direct Issue field editing from list an
     await expect(card7).toContainText('📅 2026-12-28');
     await expect(card7).toContainText('live-from-github');
     await expect(card7).toContainText('2026-W51');
+    const card7GhLink = card7.locator('a.ext-link-btn');
+    await expect(card7GhLink).toHaveText('↗');
+    await expect(card7GhLink).toHaveAttribute('href', 'https://github.com/octo/hello/issues/7');
+    await expect(card7GhLink).toHaveAttribute('target', '_blank');
+    await card7GhLink.evaluate((el) => { el.addEventListener('click', (e) => e.preventDefault(), { once: true }); });
+    await card7GhLink.click();
+    await expect(drawer).toBeHidden();
+
     await card7.locator('[data-open="issue:7"]').click();
     await expect(drawer.locator('#drawer-body-slot')).toContainText('2026-12-28');
     await expect(drawer.locator('#drawer-body-slot')).not.toContainText('2026-12-20');
     await expect(drawer.locator('[data-dfield="iteration"]')).toHaveValue('2026-W51');
     await drawer.locator('[data-baction="close-drawer"]').click();
 
-    await page.locator('#tab-issues .bcard[data-id="issue:8"] [data-open="issue:8"]').click();
+    // Clicking Kanban card #8 body directly opens the drawer.
+    await page.locator('#tab-issues .bcard[data-id="issue:8"] .bcard-foot').click();
     await expect(drawer).toContainText('Beta issue description without due date.');
     await expect(drawer.locator('[data-ghfield="priority"]')).toHaveValue('priority:P1');
     await expect(drawer.locator('[data-ghfield="milestone"] option[value="11"]')).toHaveCount(1);

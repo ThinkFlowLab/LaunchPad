@@ -80,12 +80,13 @@ function createLocalBoardHarness({ boardItems, repoLabels = ['bug', 'docs', 'pri
   return { localBoard: windowObj.GSBLocalBoard, fetchCalls, storage };
 }
 
-function loadBoardHelpers({ fetchImpl } = {}) {
+function loadBoardHelpers({ fetchImpl, requestImpl } = {}) {
   const code = readFileSync(resolve('public-board/single-repo/static/board.js'), 'utf8');
   const storage = new Map();
   const listeners = new Map();
+  const drawerEl = { classList: { add() {}, remove() {}, toggle() {} }, innerHTML: '' };
   const documentStub = {
-    querySelector: () => null,
+    querySelector: (sel) => (sel === '#drawer' ? drawerEl : null),
     querySelectorAll: () => [],
     addEventListener: (type, fn) => {
       if (!listeners.has(type)) listeners.set(type, []);
@@ -111,8 +112,9 @@ function loadBoardHelpers({ fetchImpl } = {}) {
       ageBucketOf: () => 0,
       ageFilter: () => ({ issues: null, prs: null }),
     },
-    GSBLocalBoard: { request: async () => ({}) },
+    GSBLocalBoard: { request: requestImpl || (async () => ({})) },
     confirm: () => false,
+    getSelection: () => '',
   };
   const sandbox = {
     window: windowObj,
@@ -138,7 +140,7 @@ function loadBoardHelpers({ fetchImpl } = {}) {
     console,
   };
   vm.runInNewContext(code, sandbox, { filename: 'board.js' });
-  return { board: windowObj.GSBBoard, storage };
+  return { board: windowObj.GSBBoard, storage, listeners };
 }
 
 test('GSBLocalBoard preserves lazy loading, derives priority from labels, persists synced overlay until newer snapshot, and never exports PAT', async () => {
@@ -436,7 +438,7 @@ test('GSBBoard direct-edit helpers safely update body dates, multi-assignees, mi
   assert.equal(fetchCalls[0].opts.headers.Authorization, 'Bearer github_pat_secret');
 });
 
-test('single-repo static index.html keeps cache query versions aligned and app.js exposes list-view drawer trigger', () => {
+test('single-repo static index.html keeps cache query versions aligned and clicking Issue opens drawer while ↗ jumps to GitHub', async () => {
   const html = readFileSync(resolve('public-board/single-repo/static/index.html'), 'utf8');
   const versions = [...html.matchAll(/\?v=([0-9.]+)/g)].map((m) => m[1]);
   assert.equal(versions.length, 6);
@@ -444,13 +446,76 @@ test('single-repo static index.html keeps cache query versions aligned and app.j
 
   const appSrc = readFileSync(resolve('public-board/single-repo/static/app.js'), 'utf8');
   assert.match(appSrc, /data-open="issue:\$\{i\.number\}"/);
+  assert.match(appSrc, /data-row-open="issue:\$\{i\.number\}"/);
+  assert.match(appSrc, /link\(i\.url, '↗', ` class="icon-btn ext-link-btn"/);
+  assert.doesNotMatch(appSrc, /⤢/);
   assert.match(appSrc, /applySyncedToSnapshot/);
 
   const boardSrc = readFileSync(resolve('public-board/single-repo/static/board.js'), 'utf8');
+  assert.match(boardSrc, /class="bcard-title-btn" data-open="\$\{esc\(i\.id\)\}"/);
+  assert.match(boardSrc, /link\(i\.url, '↗', ` class="icon-btn ext-link-btn"/);
+  assert.doesNotMatch(boardSrc, /⤢/);
   assert.match(boardSrc, /data-dfield="priority"/);
   assert.match(boardSrc, /data-dfield="iteration"/);
   assert.match(boardSrc, /closed:unknown/);
   assert.match(boardSrc, /data-baction="gh-session-token"/);
   assert.match(boardSrc, /clearLocalPriority:\s*priorityChanged,/);
   assert.match(boardSrc, /<div class="gh-token-warn">/);
+
+  // Event delegation: clicking an Issue row or Kanban card opens the drawer, while clicking an external <a> arrow does not.
+  const requested = [];
+  const { listeners } = loadBoardHelpers({
+    requestImpl: async (url) => {
+      requested.push(url);
+      if (url === '/api/board') {
+        return {
+          repo: 'octo/hello',
+          fields: { status: { options: [] }, priority: { options: [] }, iterations: [] },
+          rules: {},
+          facets: { labels: [], repo_labels: [], assignees: [], authors: [], iterations: [] },
+          items: [
+            { id: 'issue:7', kind: 'issue', number: 7, title: 'Seven', url: 'https://github.com/octo/hello/issues/7', state: 'open', labels: [], assignees: [], assignee_names: [], linked: [] },
+            { id: 'issue:8', kind: 'issue', number: 8, title: 'Eight', url: 'https://github.com/octo/hello/issues/8', state: 'open', labels: [], assignees: [], assignee_names: [], linked: [] },
+          ],
+          history: [],
+        };
+      }
+      return { body: '', cross_references: [] };
+    },
+  });
+  const clickHandlers = listeners.get('click') || [];
+  const dispatchClick = (target, extra = {}) => {
+    const ev = { target, button: 0, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, ...extra };
+    for (const fn of clickHandlers) fn(ev);
+  };
+
+  // External ↗ anchor inside an issue row must NOT trigger drawer open.
+  const flush = () => new Promise((r) => setTimeout(r, 0));
+  const extLinkTarget = {
+    nodeType: 1,
+    closest: (sel) => (sel.split(',').some((part) => part.trim() === 'a') ? { tagName: 'A' } : sel === '[data-row-open]' ? { dataset: { rowOpen: 'issue:7' } } : null),
+  };
+  dispatchClick(extLinkTarget);
+  await flush();
+  assert.equal(requested.length, 0, 'clicking external ↗ link must not open drawer');
+
+  // Plain cell inside an issue row opens the drawer.
+  const rowCellTarget = {
+    nodeType: 1,
+    closest: (sel) => (sel === '[data-row-open]' ? { dataset: { rowOpen: 'issue:7' } } : null),
+  };
+  dispatchClick(rowCellTarget);
+  await flush();
+  assert.ok(requested.includes('/api/board'), 'clicking issue row must open drawer and lazily load /api/board');
+  assert.ok(requested.includes('/api/board/item/issue/7'), 'clicking issue row must lazily load item details');
+
+  // Kanban card body click opens the drawer.
+  requested.length = 0;
+  const cardBodyTarget = {
+    nodeType: 1,
+    closest: (sel) => (sel === '.bcard[data-id]' ? { dataset: { id: 'issue:8' } } : null),
+  };
+  dispatchClick(cardBodyTarget);
+  await flush();
+  assert.ok(requested.includes('/api/board/item/issue/8'), 'clicking Kanban card body must open drawer for that item');
 });

@@ -333,15 +333,18 @@ details { margin-top: 4px; }
 .bcol-count.over { color: var(--critical); border-color: var(--critical); }
 .bcol-body { flex: 1 1 auto; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 8px; min-height: 0; overscroll-behavior: contain; }
 .bcol-empty { color: var(--muted); font-size: 12px; text-align: center; padding: 18px 0; border: 1px dashed var(--border); border-radius: 8px; }
-.bcard { flex: none; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 13px; cursor: grab; }
-.bcard[draggable="false"] { cursor: default; }
+.bcard { flex: none; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 13px; cursor: grab; transition: border-color 0.12s ease; }
+.bcard:hover { border-color: var(--axis); }
+.bcard[draggable="false"] { cursor: pointer; }
 .bcard.dragging { opacity: 0.45; }
 .bcard.closed { opacity: 0.75; }
-.bcard.closed .bcard-title a { text-decoration: line-through; color: var(--ink-2); }
+.bcard.closed .bcard-title a, .bcard.closed .bcard-title-btn { text-decoration: line-through; color: var(--ink-2); }
 .bcard-head, .bcard-foot { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .bcard-head { font-size: 12px; margin-bottom: 3px; }
 .bcard-title { font-weight: 500; line-height: 1.35; margin: 2px 0 4px; }
 .bcard-title a { color: var(--ink); }
+.bcard-title-btn { border: 0; background: transparent; padding: 0; margin: 0; font: inherit; font-weight: inherit; line-height: inherit; color: var(--ink); cursor: pointer; text-align: left; max-width: 100%; overflow-wrap: anywhere; }
+.bcard-title-btn:hover { color: var(--link); text-decoration: underline; }
 .bcard-labels { margin-bottom: 4px; }
 .bcard-foot { font-size: 12px; color: var(--ink-2); }
 .bcard-links { margin-top: 5px; display: flex; gap: 4px; flex-wrap: wrap; }
@@ -352,7 +355,12 @@ details { margin-top: 4px; }
 .iter { font-size: 11px; padding: 0 6px; border-radius: 999px; background: var(--seq-1); color: var(--ink); }
 .person { display: inline-block; padding: 0 6px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--border); font-size: 11.5px; margin-right: 3px; }
 .person.none { color: var(--muted); border-style: dashed; }
-.issue-num-cell { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+.issue-row { cursor: pointer; }
+.issue-num-cell { display: inline-flex; align-items: center; justify-content: flex-end; gap: 3px; white-space: nowrap; }
+.issue-open-btn { border: 0; background: transparent; padding: 0; margin: 0; font: inherit; line-height: inherit; color: var(--link); cursor: pointer; text-align: left; }
+.issue-open-btn:hover { text-decoration: underline; }
+.issue-title-btn { max-width: 100%; overflow-wrap: anywhere; }
+.issue-open-btn:focus-visible, .bcard-title-btn:focus-visible, .ext-link-btn:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; border-radius: 4px; }
 .due { display: inline-block; padding: 0 6px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--border); color: var(--ink-2); font-size: 11.5px; font-variant-numeric: tabular-nums; }
 .due.today { border-color: var(--warning); color: var(--s4); }
 .due.overdue { border-color: var(--critical); color: var(--critical); }
@@ -381,6 +389,8 @@ details { margin-top: 4px; }
 .lnk.closed { border-color: var(--critical); color: var(--critical); }
 .icon-btn { border: 0; background: transparent; cursor: pointer; color: var(--muted); font-size: 13px; padding: 0 3px; border-radius: 4px; }
 .icon-btn:hover { background: var(--surface-2); color: var(--ink); }
+.ext-link-btn { display: inline-flex; align-items: center; justify-content: center; min-width: 24px; min-height: 24px; padding: 0 4px; font-size: 13.5px; line-height: 1; color: var(--muted); text-decoration: none; border-radius: 4px; }
+.ext-link-btn:hover { background: var(--grid); color: var(--link); text-decoration: none; }
 .drop-line { height: 3px; border-radius: 2px; background: var(--s1); margin: -4px 0; }
 .board-foot { margin-top: 8px; }
 .board-table select, .board-table input { font: inherit; font-size: 12.5px; padding: 2px 5px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--ink); }
