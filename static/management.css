@@ -14,11 +14,12 @@ body.management-page-mode { overflow: hidden; }
 .management-scope { display: grid; gap: var(--space-1); padding: 0 var(--space-2); font-size: var(--font-size-1); }
 .management-scope-name { min-width: 0; overflow-wrap: anywhere; color: var(--color-text); font-size: var(--font-size-2); }
 .management-conversation-list { display: flex; flex: 1; flex-direction: column; gap: var(--space-1); min-height: 0; margin: 0; padding: 0; overflow-y: auto; overscroll-behavior: contain; list-style: none; }
-.management-conversation-list li { min-width: 0; }
+.management-conversation-list li { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--space-1); min-width: 0; }
 .management-conversation { display: grid; gap: var(--space-1); width: 100%; min-height: 58px; padding: 10px 12px; border-color: transparent; text-align: left; }
 .management-conversation strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--font-size-2); font-weight: 550; }
 .management-conversation time { color: var(--color-text-muted); font-size: var(--font-size-1); font-variant-numeric: tabular-nums; }
 .management-conversation[aria-current=true] { border-color: var(--color-border); background: var(--color-brand-weak); color: var(--color-brand); }
+.management-conversation-delete { min-height: 32px; padding: 4px 10px; font-size: var(--font-size-1); }
 .management-main { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; height: 100%; }
 .management-conversation-toolbar { display: none; flex: none; align-items: center; justify-content: space-between; gap: var(--space-2); padding: var(--space-2) var(--space-4) 0; }
 .management-feed-wrap { position: relative; display: flex; flex: 1; min-height: 0; min-width: 0; }
@@ -258,5 +259,3 @@ body.management-page-mode { overflow: hidden; }
   .start-request-facts { grid-template-columns: minmax(0, 1fr); gap: 2px; }
   .start-request-facts dd { margin-bottom: var(--space-2); }
 }
-.management-feishu-link { margin-top: auto; width: 100%; justify-content: flex-start; border-top: 1px solid var(--color-border); border-radius: 0; padding-top: var(--space-3); }
-.management-toolbar-feishu { white-space: nowrap; }

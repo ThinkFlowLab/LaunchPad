@@ -28,17 +28,14 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
   const scopeLabel = element('strong', scopeName(scope), 'management-scope-name'); scopeLabel.dataset.scope = scope;
   const scopeBox = element('div', '', 'management-scope'); scopeBox.append(element('span', '当前范围', 'muted'), scopeLabel);
   const conversations = document.createElement('ul'); conversations.className = 'management-conversation-list'; conversations.setAttribute('aria-label', '持久会话');
-  const feishuConversationsLink = element('a', '查看飞书会话 →', 'button-link quiet management-feishu-link');
-  feishuConversationsLink.href = '#/conversations';
-  feishuConversationsLink.dataset.testid = 'management-feishu-conversations-link';
-  sidebar.append(sidebarHead, fresh, scopeBox, conversations, feishuConversationsLink);
+  // #56: Feishu conversations are an entry of their own in the console sidebar and the phone account menu, so this panel
+  // no longer carries a second way to them.
+  sidebar.append(sidebarHead, fresh, scopeBox, conversations);
   const main = element('div', '', 'management-main');
   const sessionToolbar = element('div', '', 'management-conversation-toolbar');
   const sessionToggle = button('会话记录', () => setSessionsOpen(!layout.classList.contains('sessions-open')), 'quiet management-session-toggle');
   sessionToggle.setAttribute('aria-expanded', 'false'); sessionToggle.setAttribute('aria-controls', sidebar.id);
-  const toolbarFeishuLink = element('a', '飞书会话', 'button-link quiet management-toolbar-feishu');
-  toolbarFeishuLink.href = '#/conversations';
-  sessionToolbar.append(sessionToggle, toolbarFeishuLink);
+  sessionToolbar.append(sessionToggle);
   function setSessionsOpen(open) {
     layout.classList.toggle('sessions-open', open); sessionToggle.setAttribute('aria-expanded', String(open));
     if (!open && consoleMedia.matches && sidebar.contains(document.activeElement)) sessionToggle.focus();
@@ -86,6 +83,8 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
   const HISTORY_PAGE_SIZE = 15, TOP_LOAD_THRESHOLD = 120;
   let conversation = null, cursor = 0, active = null, reading = null, scopeGeneration = 0, streamController = null, olderController = null;
   let disposed = false, opening = false, submitting = false, historyReady = false, followOutput = true, unseenOutput = false, renderFrame = 0;
+  // emptyScope: the last conversation of this scope was deleted, so nothing is open and the reader starts the next one.
+  let emptyScope = false, removing = false;
   let loadedInitial = false, hasOlder = false, oldestCursor = null, loadingOlder = false, olderError = null, loadedOlderOnce = false, initialTurnCount = 0;
   let lastScrollTop = 0, expectedScrollTop = null, historyBarKey = '';
   let dynamicRecommendations = null, sessionItems = [];
@@ -145,7 +144,7 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
   };
   const showAccessError = err => {
     if (disposed) return;
-    conversation = null; historyReady = false; active = null; setSessionsOpen(false); updateBusy();
+    conversation = null; historyReady = false; active = null; emptyScope = false; setSessionsOpen(false); updateBusy();
     welcome.hidden = true;
     const empty = consoleState('无法打开管理会话', managementAccessMessage(err), { tone: 'error', retry: () => openConversation().catch(showAccessError) });
     const reload = empty.querySelector('button'); if (reload) reload.textContent = '重试';
@@ -257,11 +256,12 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
   document.addEventListener('selectionchange', selectionChanged);
   const queueMarkdown = answer => { pendingMarkdown.add(answer); scheduleMarkdown(); };
   const updateBusy = () => {
+    // An empty scope is the state a deletion leaves behind: nothing is read, but a new conversation can still be started.
     const composerDisabled = opening || !conversation;
     message.disabled = composerDisabled;
     for (const choose of recommendationButtons) choose.disabled = composerDisabled;
     send.disabled = !conversationIdle(); stopButton.hidden = !active;
-    fresh.disabled = opening || submitting || !conversation; sessionToggle.disabled = opening || !conversation;
+    fresh.disabled = opening || submitting || (!conversation && !emptyScope); sessionToggle.disabled = opening || (!conversation && !emptyScope);
     syncRecommendationVisibility();
     input.classList.toggle('is-running', !!active); onActivity(!!active);
   };
@@ -853,7 +853,8 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
   }
   function renderConversations(all) {
     sessionItems = all;
-    const focused = conversations.contains(document.activeElement) ? document.activeElement.dataset.conversationId : null;
+    const held = conversations.contains(document.activeElement) ? document.activeElement : null;
+    const focused = held?.dataset.conversationId || null, focusedDelete = held?.dataset.deleteConversationId || null;
     let restoreFocus;
     conversations.replaceChildren(...all.map(item => {
       const entry = document.createElement('li');
@@ -866,9 +867,63 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
       time.dateTime = item.last_activity_at;
       choose.append(title, time);
       if (focused === item.id) restoreFocus = choose;
-      entry.append(choose); return entry;
+      // #56: a deletion is per conversation and cannot be undone, so its own control asks again and says what it removes.
+      const remove = button('删除', () => { removeConversation(item).catch(showError); }, 'quiet destructive management-conversation-delete');
+      remove.dataset.deleteConversationId = item.id;
+      remove.setAttribute('aria-label', '删除会话「' + (item.title || '新会话') + '」');
+      if (focusedDelete === item.id) restoreFocus = remove;
+      entry.append(choose, remove); return entry;
     }));
     restoreFocus?.focus({ preventScroll: true });
+  }
+  // The server removes everything derived from the conversation and keeps a tombstone, so the list is read again
+  // afterwards and what stays on screen is what the server kept. A conversation that is not open only leaves the list.
+  async function removeConversation(item) {
+    const id = item.id;
+    if (removing) return;
+    removing = true;
+    try {
+      const confirmed = await askConfirm({
+        title: '删除这个会话？',
+        body: [
+          '删除后无法恢复。这个会话的消息与执行过程、模型请求与回复内容、工具结果文件，以及由它发起的独立任务都会被清除。',
+          ['保留：用量与成本统计、操作回执（不含请求内容）', '不受影响：飞书聊天记录、个人记忆、项目任务与 PR'],
+          '正在执行的回合会立即中止。'
+        ],
+        action: '删除会话',
+        danger: true,
+        run: () => api(endpoint + '/conversations/' + encodeURIComponent(id), 'DELETE')
+      });
+      if (!confirmed || disposed) return;
+      drafts.delete(id); prefilledDrafts.delete(id);
+      if (stored(conversationKey()) === id) { try { localStorage.removeItem(conversationKey()); } catch { /* Session still works when storage is disabled. */ } }
+      const generation = scopeGeneration;
+      const all = (await api(endpoint + '/conversations')).conversations.filter(entry => entry.scope === scope);
+      if (!alive(generation)) return;
+      if (conversation === id) {
+        // The open conversation is gone: its draft goes with it, and opening the next one must not save that draft back.
+        conversation = null; message.value = '';
+        if (all.length) await openConversation(false, all[0].id);
+        else showEmptyConversations(all);
+      } else renderConversations(all);
+      // The deleted row took the focus with it; the control that replaces a conversation is the one to continue from.
+      fresh.focus({ preventScroll: true });
+    } finally { removing = false; }
+  }
+  // Deleting the last conversation of a scope leaves nothing to open: no conversation is created on the reader's behalf,
+  // so a deleted conversation never comes back as an empty one, and the next one starts from an explicit action.
+  function showEmptyConversations(all) {
+    ++scopeGeneration; streamController?.abort(); olderController?.abort(); olderController = null;
+    conversation = null; active = null; submitting = false; historyReady = false; opening = false; emptyScope = true; dynamicRecommendations = null;
+    loadedInitial = false; hasOlder = false; oldestCursor = null; loadingOlder = false; olderError = null; loadedOlderOnce = false; initialTurnCount = 0;
+    cursor = 0; lastScrollTop = 0; expectedScrollTop = null; historyBarKey = '';
+    turns.clear(); messages.clear(); pendingMarkdown.clear(); followOutput = true; unseenOutput = false; latest.hidden = true; reconnect.hidden = true;
+    historyBar.hidden = true; delete historyBar.dataset.state; historyBar.replaceChildren();
+    turnsList.replaceChildren(); welcome.hidden = false; message.value = '';
+    renderConversations(all);
+    showConversation();
+    showStatus('这个范围已没有会话。点击「新建会话」开始新的对话。');
+    syncRecommendations(); updateBusy();
   }
   function inspectQueuedOnboarding() {
     const queued = typeof peekRepositoryOnboarding === 'function' ? peekRepositoryOnboarding() : null;
@@ -936,7 +991,7 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
   async function openConversation(create = false, selected = null) {
     if (conversation) drafts.set(conversation, message.value);
     const generation = ++scopeGeneration; streamController?.abort(); olderController?.abort(); olderController = null;
-    conversation = null; active = null; submitting = false; historyReady = false; opening = true; dynamicRecommendations = null;
+    conversation = null; active = null; submitting = false; historyReady = false; opening = true; emptyScope = false; dynamicRecommendations = null;
     loadedInitial = false; hasOlder = false; oldestCursor = null; loadingOlder = false; olderError = null; loadedOlderOnce = false; initialTurnCount = 0;
     cursor = 0; lastScrollTop = 0; expectedScrollTop = null; historyBarKey = '';
     turns.clear(); messages.clear(); pendingMarkdown.clear(); followOutput = true; unseenOutput = false; latest.hidden = true; reconnect.hidden = true;

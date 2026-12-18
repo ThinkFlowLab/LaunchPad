@@ -146,7 +146,10 @@ function syncConsoleNavigation(repo) {
     .filter(([key]) => key !== 'activity' && (key !== 'release' || (current?.id === id && current.canRelease)))
     .map(entry => entry[0] === 'inbox' ? ['ai', t('nav.ai')] : entry) : entries;
   const rows = [...work.map(([key, caption]) => ({ key, caption, href: consolePageAddress(key, id) })),
-    ...(id ? [{ key: 'basic', caption: t('nav.project_settings'), href: `#/projects/${id}/basic`, group: desktopProject ? null : t('nav.project_settings_group') }] : [])];
+    ...(id ? [{ key: 'basic', caption: t('nav.project_settings'), href: `#/projects/${id}/basic`, group: desktopProject ? null : t('nav.project_settings_group') }] : []),
+    // #56: Feishu conversations are a page of their own for every signed-in user. The page has no project dimension, so
+    // its address stays the platform one even while the rail shows a project's work sections.
+    { key: 'conversations', caption: t('nav.conversations'), href: '#/conversations' }];
   const showSystemSettings = typeof hasAccessibleSystemSettings === 'function' ? hasAccessibleSystemSettings() : !!me;
   const pinned = [
     ...(!desktopProject ? [{ key: 'agent-tokens', caption: t('nav.agent_tokens'), href: '#/identity/agent-tokens' }] : []),
@@ -749,15 +752,17 @@ function initConsoleShell() {
   const accountMenu = element('div', '', 'console-account-menu'); accountMenu.id = 'console-account-menu'; accountMenu.hidden = true;
   const accountLogin = element('p', '', 'console-account-login'), accountRole = element('p', '', 'console-account-role');
   accountLogin.id = 'console-account-login'; accountRole.id = 'console-account-role';
-  // Mobile account menu carries Agent API, Personal Settings, and System Settings (shown whenever accessible).
+  // Mobile account menu carries Agent API, Personal Settings, System Settings (shown whenever accessible) and the Feishu
+  // conversations page, which the phone bar does not carry.
   const accountLink = (href, key) => {
     const link = consoleLink(href, t(key)), label = link.querySelector('span'); if (label) label.setAttribute('data-i18n', key);
     return link;
   };
   const accountAgent = accountLink('#/identity/agent-tokens', 'nav.agent_tokens');
   const accountPrefs = accountLink('#/identity', 'nav.preferences'), accountSettings = accountLink('#/settings/access', 'nav.settings');
+  const accountConversations = accountLink('#/conversations', 'nav.conversations');
   accountSettings.id = 'console-account-settings'; accountSettings.hidden = true;
-  accountMenu.append(accountLogin, accountRole, accountAgent, accountPrefs, accountSettings, button(t('chrome.logout'), () => $('logout').click(), 'quiet console-account-signout'));
+  accountMenu.append(accountLogin, accountRole, accountAgent, accountPrefs, accountSettings, accountConversations, button(t('chrome.logout'), () => $('logout').click(), 'quiet console-account-signout'));
   identity.append(account, accountMenu);
   document.addEventListener('keydown', event => {
     if (event.key !== 'Escape' || $('console-account-menu').hidden) return;
