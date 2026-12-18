@@ -1,0 +1,51 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { validateReviewDelivery } from '../../../../dist/review/post-review-input.js';
+
+const pr = { kind: 'review.pr', object_number: 7 };
+const files = [{
+  filename: 'src/new.ts',
+  previous_filename: 'src/old.ts',
+  patch: '@@ -1,2 +1,2 @@\n context\n-old\n+new',
+}];
+const comment = { path: 'src/new.ts', line: 2, body: ' check this ' };
+
+test('explicit review targets override the stored target, which takes precedence over the task object', () => {
+  const task = { ...pr, input: JSON.stringify({ target: { type: 'issue', number: 8 } }) };
+  const args = { summary: 'Review' };
+  assert.deepEqual(validateReviewDelivery(task, args).value.target, { type: 'issue', number: 8 });
+  assert.deepEqual(validateReviewDelivery(task, { ...args, pull_number: 9 }).value.target, { type: 'pr', number: 9 });
+  assert.deepEqual(validateReviewDelivery({ ...pr, input: '{' }, args).value.target, { type: 'pr', number: 7 });
+});
+
+test('inline ranges default to the right side or inherit the specified side', () => {
+  for (const side of [undefined, 'LEFT']) {
+    const args = { summary: 'Review', comments: [{ ...comment, start_line: 1, side }] };
+    const result = validateReviewDelivery(pr, args, files);
+    assert.equal(result.ok, true);
+    const [finding] = result.value.findings;
+    assert.equal(finding.body, 'check this');
+    assert.equal(finding.side, side ?? 'RIGHT');
+    assert.equal(finding.start_side, finding.side);
+    assert.equal(finding.start_line, 1);
+  }
+});
+
+test('a PR can defer anchor checks until a diff is available, but an Issue cannot accept inline comments', () => {
+  const args = { summary: 'Review', comments: [{ ...comment, line: 3 }] };
+  assert.equal(validateReviewDelivery(pr, args).ok, true);
+  const outside = validateReviewDelivery(pr, args, files);
+  assert.equal(outside.error.error, 'inline_line_not_in_diff');
+  assert.equal(outside.error.line, 3);
+  const issue = validateReviewDelivery(pr, { summary: 'Review', issue_number: 8, comments: [comment] });
+  assert.equal(issue.error.error, 'inline_line_not_in_diff');
+});
+
+test('a renamed file can be skipped by its previous name but inline comments need the current path', () => {
+  const path = files[0].previous_filename;
+  const args = { summary: 'Review', skipped_files: [{ path, reason: 'Generated' }] };
+  assert.deepEqual(validateReviewDelivery(pr, args, files).value.skipped_files, args.skipped_files);
+  const inline = validateReviewDelivery(pr, { summary: 'Review', comments: [{ ...comment, path }] }, files);
+  assert.equal(inline.error.error, 'inline_line_not_in_diff');
+  assert.equal(inline.error.path, path);
+});
