@@ -497,7 +497,7 @@
         assignees: actualAssignees,
         labels: actualLabels,
         priority: syncedPriority,
-        clearLocalPriority: priorityChanged || labelMerge.changed,
+        clearLocalPriority: priorityChanged,
         state: actualState,
         state_reason: updated.state_reason || null,
         closed_at: actualClosedAt,
@@ -806,13 +806,12 @@
       <summary>GitHub Token 设置 <span class="muted small">${statusLabel}</span></summary>
       <div class="gh-token-row">
         <input type="password" id="gh-token-input" placeholder="${hasToken ? '已配置 Token，输入新值可替换' : '粘贴 Fine-grained PAT（需 Issues: Read and write）'}" autocomplete="off">
-        <button type="button" class="btn small" data-baction="gh-save-token">保存</button>
         <button type="button" class="btn small" data-baction="gh-session-token"${tip('仅保存在当前页面内存中，不写入 localStorage，刷新或关闭标签页后自动清除')}>仅当前页使用</button>
+        <button type="button" class="btn small" data-baction="gh-save-token"${tip('持久化保存在当前浏览器 localStorage，刷新后免重填；与同看板域名下其他页面共享 localStorage')}>保存</button>
         <button type="button" class="btn small" data-baction="gh-test-token">验证</button>
         ${hasToken ? '<button type="button" class="btn small danger" data-baction="gh-clear-token">清除</button>' : ''}
       </div>
-      ${hasCustomTabs ? '<div class="gh-token-warn">安全提示：当前看板已启用同源自定义静态站标签，保存至 localStorage 的 Token 可被同源扩展页脚本读取；建议使用单仓最小权限（仅 Issues: Read and write）的短期 PAT，或点「仅当前页使用」。</div>' : ''}
-      <div class="muted small gh-token-hint">Token 仅留在当前浏览器，不上传、不经过服务端，所有验证与回写均由浏览器直连 GitHub API。请使用仅限目标单仓 <code>Issues: Read and write</code> 的最小权限 Fine-grained PAT；若同看板域名下托管有其他仓库的自定义静态站标签（同源共享 localStorage），建议使用「仅当前页使用」。</div>
+      <div class="gh-token-warn">${hasCustomTabs ? '安全提示：当前看板已启用同源自定义静态站标签，且同看板域名下各仓库页面与扩展静态站共享浏览器 localStorage；推荐点「仅当前页使用」（仅存当前页内存），或使用仅限目标单仓 <code>Issues: Read and write</code> 最小权限的短期 Fine-grained PAT。' : '安全提示：Token 仅留在当前浏览器、绝不上传服务端；若选「保存」写入 localStorage，将与同一公开看板域名下其他仓库页及自定义静态站标签共享同源存储。建议优先点「仅当前页使用」，或仅授予目标单仓 <code>Issues: Read and write</code> 最小权限的短期 Fine-grained PAT。'}</div>
     </details>`;
   }
   function renderDrawer() {

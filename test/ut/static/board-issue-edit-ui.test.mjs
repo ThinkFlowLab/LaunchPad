@@ -209,10 +209,20 @@ test('GSBLocalBoard preserves lazy loading, derives priority from labels, persis
   assert.equal(b1.items[0].priority, 'P2');
   assert.deepEqual(b1.facets.repo_labels, ['bug', 'docs', 'perf', 'priority:P0', 'priority:P1', 'priority:P2']);
 
-  // Set local manual priority first, then verify GitHub sync with clearLocalPriority overrides and clears it.
+  // Set local manual priority first: non-priority label sync (clearLocalPriority: false) must preserve it,
+  // while explicit GitHub priority change (clearLocalPriority: true) overrides and clears it.
   await localBoard.request('/api/board/items/issue:7', { method: 'POST', body: JSON.stringify({ priority: 'P3' }) });
   const manualBoard = await localBoard.request('/api/board');
   assert.equal(manualBoard.items[0].priority, 'P3');
+
+  localBoard.patchSnapshotItem('issue:7', {
+    labels: [{ name: 'perf', color: '0e8a16' }, { name: 'docs', color: '0075ca' }, { name: 'priority:P2', color: 'fbca04' }],
+    priority: 'P2',
+    clearLocalPriority: false,
+    updated_at: t2,
+  });
+  const afterNonPrioritySync = await localBoard.request('/api/board');
+  assert.equal(afterNonPrioritySync.items[0].priority, 'P3', 'non-priority label sync must preserve manual local priority');
 
   // Patch from direct GitHub sync: removes priority label, adds bug, updates due date, assignees, milestone, body.
   localBoard.patchSnapshotItem('issue:7', {
@@ -441,4 +451,6 @@ test('single-repo static index.html keeps cache query versions aligned and app.j
   assert.match(boardSrc, /data-dfield="iteration"/);
   assert.match(boardSrc, /closed:unknown/);
   assert.match(boardSrc, /data-baction="gh-session-token"/);
+  assert.match(boardSrc, /clearLocalPriority:\s*priorityChanged,/);
+  assert.match(boardSrc, /<div class="gh-token-warn">/);
 });

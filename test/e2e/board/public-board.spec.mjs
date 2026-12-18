@@ -947,6 +947,11 @@ test('single-repo board supports browser-direct Issue field editing from list an
     await expect(drawer).toContainText('Beta issue description without due date.');
     await expect(drawer.locator('[data-ghfield="priority"]')).toHaveValue('priority:P1');
     await expect(drawer.locator('[data-ghfield="milestone"] option[value="11"]')).toHaveCount(1);
+    // Set local manual priority P3, then sync non-priority label + state + milestone without touching GitHub priority:
+    // legacy bug/p1 must remain untouched and manual local priority P3 must be preserved.
+    await drawer.locator('[data-dfield="priority"]').selectOption('P3');
+    await expect(drawer.locator('[data-dfield="priority"]')).toHaveValue('P3');
+    await drawer.locator('[data-ghfield="label-pick"]').selectOption('docs');
     await drawer.locator('[data-ghfield="state"]').selectOption('closed:not_planned');
     await drawer.locator('[data-ghfield="milestone"]').selectOption('11');
     await drawer.locator('[data-ghfield="assignees"]').fill('alice, ghost-nope');
@@ -958,11 +963,12 @@ test('single-repo board supports browser-direct Issue field editing from list an
     expect(patch8.body.state).toBe('closed');
     expect(patch8.body.state_reason).toBe('not_planned');
     expect(patch8.body.milestone).toBe(11);
-    expect('labels' in patch8.body).toBe(false);
+    expect(patch8.body.labels).toEqual(['bug', 'bug/p1', 'docs']);
     expect('body' in patch8.body).toBe(false);
     await expect(drawer).toContainText('里程碑 v1.0');
     await expect(drawer.locator('[data-ghfield="state"]')).toHaveValue('closed:not_planned');
     await expect(drawer).toContainText('bug/p1');
+    await expect(drawer.locator('[data-dfield="priority"]')).toHaveValue('P3');
 
     // Hard security invariant: the user PAT must NEVER appear in any control-plane HTTP request.
     for (const req of controlPlaneRequests) {
