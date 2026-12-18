@@ -17,7 +17,7 @@ import { parseComponentsInput, parseOwnerInput, parseRolesInput } from './respon
 export type Eligibility = { eligible: boolean; reason: string | null };
 
 /** Why a holder is (not) routable now: an active person with `tasks.read` here, plus `release.manage` for the Owner. */
-function eligibility(view: IdentityView, principal: string, tenant: string | null, project: string, role: string): Eligibility {
+export function eligibility(view: IdentityView, principal: string, tenant: string | null, project: string, role: string): Eligibility {
   const row = view.principal(principal);
   if (!row) return { eligible: false, reason: 'principal_not_found' };
   if (row.kind !== 'human') return { eligible: false, reason: 'not_a_person' };
@@ -40,7 +40,7 @@ function platformAdministrator(user: Actor): boolean {
   return permitted(() => authorize(context, 'platform.manage'));
 }
 /** A display identifier only: never a contact, never an external credential. */
-function displayName(store: Store, principal: string): string {
+export function displayName(store: Store, principal: string): string {
   const directory = store.directory;
   const github = directory.identities(principal).filter(identity => identity.provider === 'github')
     .sort((left, right) => right.verified_at - left.verified_at)[0]?.display_name;

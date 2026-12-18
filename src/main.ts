@@ -20,6 +20,7 @@ import { ReleaseService } from './releases/service.js';
 import { ActionsFailures } from './actions/service.js';
 import { ActionsScheduleGuard } from './actions/schedule-guard.js';
 import { PrMetricsBackfillWorker } from './pr-metrics/backfill.js';
+import { DecisionSync } from './decisions/projection.js';
 import { GitHubLogin } from './identity/github-login.js';
 import { GitHubRefresh } from './identity/github-refresh.js';
 import { deploymentBoardOrigin, deploymentOrigin, loginCallbackPath } from './onboarding/public-url.js';
@@ -131,6 +132,9 @@ const publicBoardReconcileMs = (() => {
 })();
 // Tasks in 待处理 that nobody needs to act on any more leave it in small batches (#713).
 engine.obsolete.start();
+// The durable decision projection (#55): every project's first snapshot now (a deployment enqueues all of them), the
+// projects a change marked dirty every few seconds, and a compensating sweep of all of them every five minutes.
+const decisionSync = new DecisionSync(store); decisionSync.start();
 engine.botPrWake.start(60_000, { intervalMs: patrolIntervalMs, cooldownMs: patrolCooldownMs });
 const external=new ExternalService(store,{githubUrl:process.env.BOT_GITHUB_API_URL,privateHosts:(process.env.BOT_FORWARD_PRIVATE_HOSTS||'').split(',').map(v=>v.trim().toLowerCase()).filter(Boolean)});external.forwarder.start();
 // Fail closed on saved project_environments before starting TaskEngine immediately, then reconcile in the background
@@ -286,7 +290,7 @@ for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => {
 function shutdown(forceExit: ReturnType<typeof setTimeout>) {
   // The last pause status still being written finishes before the database closes.
   const pauseSaved = safeShutdown.close();
-  clearInterval(timer); clearInterval(syncTimer); clearInterval(trajectorySweep); void store.trajectories.stopSweep(); clearInterval(reclaimTimer); stalls.stop(); workspaces.close(); engine.obsolete.close();
+  clearInterval(timer); clearInterval(syncTimer); clearInterval(trajectorySweep); void store.trajectories.stopSweep(); clearInterval(reclaimTimer); stalls.stop(); workspaces.close(); engine.obsolete.close(); decisionSync.close();
   const forceConnections = setTimeout(() => server.closeAllConnections?.(), shutdownDrainMs);
   forceConnections.unref?.();
   server.close(async () => {

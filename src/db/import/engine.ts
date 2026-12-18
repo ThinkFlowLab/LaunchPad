@@ -77,6 +77,20 @@ function checkSourceText(source: DatabaseSync): void {
   }
 }
 
+/**
+ * Fires the transaction's pending deferred trigger events and leaves every deferrable constraint deferred again.
+ *
+ * A deferred constraint trigger (the decision projection's dirty marks, for one) queues an event per changed row and
+ * runs it at commit. `ALTER TABLE` refuses to run while such events are pending for the table, so a transaction that
+ * writes rows and then alters their table — the import cutover, which disables and re-enables triggers around its rows —
+ * has to settle them first. Settling changes nothing but when those triggers run: they run in the transaction that
+ * changed the row, as they would have at commit.
+ */
+export async function settleDeferred(sql: TransactionSql): Promise<void> {
+  await sql`SET CONSTRAINTS ALL IMMEDIATE`;
+  await sql`SET CONSTRAINTS ALL DEFERRED`;
+}
+
 /** Imports `sourcePath` with `steps` into the empty database `db`, which must be at the last of `migrations`. */
 export async function importDatabase(sourcePath: string, db: Database, options: {
   steps: ImportStep[]; migrations: Migration[]; sample?: number;
@@ -110,6 +124,11 @@ export async function importDatabase(sourcePath: string, db: Database, options: 
         .map(row => row.relation + '.' + row.attname));
       const tables: TableReport[] = [];
       for (const { step, tables: converted } of read) {
+        // A step's own statements may alter a table this transaction has already written rows to (the cutover turns
+        // projection triggers off before its rows and on again after them), and PostgreSQL refuses to alter a table
+        // that still has pending deferred trigger events (55006). Everything the transaction deferred is therefore
+        // settled before a step's own statements run, and deferred again for the rows that follow.
+        await settleDeferred(sql);
         await step.start?.(sql, source);
         for (const table of converted) {
           // Every stride-th written row is read back; a streamed table strides by the rows it read.
@@ -148,6 +167,7 @@ export async function importDatabase(sourcePath: string, db: Database, options: 
           }
           tables.push({ step: step.name, table: table.table, source_rows: table.sourceRows, written, skipped: table.skipped, sampled });
         }
+        await settleDeferred(sql);
         await step.finish?.(sql, source);
       }
       const report = { source: sourcePath, tables };
