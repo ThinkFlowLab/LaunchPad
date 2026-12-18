@@ -70,3 +70,13 @@ flowchart LR
   - 控制台 Web 写请求在落库与调 GitHub 前按实时授权重验，不因版本数字变化误拒正常写操作。守卫下开启的 PostgreSQL 写事务先对请求主体的 `principals` 行加 `FOR SHARE` 锁并比较版本，快照落后（别的进程刚撤权、通知未到）时先刷新快照再执行检查；撤权的更新要等这个事务结束；
   - 后台长链路（管理助手对话历史分段、待发渠道消息、定时投递、个人助手电脑围栏）绑定授权版本，一旦降权立即隔离旧上下文并阻断后续敏感投递。
 - **外部身份绑定（`ExternalBindings` / `ChannelBindings`）**：控制台侧为已认证会话按指定连接器签发 5 分钟一次性 8 位去混淆 Base32 短码（同主体同连接器重签自动作废旧码），在渠道私聊收到该短码后按发送者限频保护并经事务原子消费，校验连接器归属、连接启停与原登录会话活性后将 `(provider, connector, external_tenant, external_actor)` 绑定到平台 `principal_id`；无自填外部 ID 接口，解绑后原归属不可被他人接管。签发、消费、解绑或解析主体时均须核验渠道来源有效，连接器已停用时拒绝操作。
+
+## 5. 项目职责与路由模型（`src/projects/responsibilities.ts`、`db/migrations/control/0052_project_responsibilities.sql`）
+
+职责只决定「一条待办归谁处理、为什么」，**永远不授予任何能力**：权限仍然只来自 `scoped_grants` 与 `ActorContext`，GitHub 的 assignee 也不会被导入。
+
+- **三张表**：`project_responsibility_sets`（每项目一行，`revision bigint`，写入时锁这一行以串行化）；`project_components`（名称、说明、`github_labels`、`path_prefixes`，归档只写 `archived_at`）；`project_responsibilities`（`role ∈ {project_owner, architect, component_se}`，结束只写 `revoked_at`，`assigned_by` 记录是谁指定的）。有效行由部分唯一索引保证：每项目一个 Owner、每人一个架构师行、每人每组件一个 SE 行；`project_components` 的 `UNIQUE (id, repository_id)` 与 `project_responsibilities` 的复合外键使一条职责不可能指向别的项目的组件。
+- **规则是纯函数**（`src/projects/responsibility-rules.ts`）：名称做 NFC 与首尾空白后折叠大小写作为唯一键（1–60 字），说明 ≤300 字；标签与路径前缀各 ≤30 条、每条 ≤200 字并去重；路径前缀必须是仓库内相对 POSIX 路径，按路径段边界匹配，拒绝绝对路径、`..`、空段与通配符/正则字符。路由顺序固定为：显式负责人 → 唯一所属组件的 SE（架构类决策不走这一层）→ 架构师 → Owner 兜底 → 无人可处理；第一层出现可路由的人就由该层所有人共同处理，解释只给原因码、组件显示名、指定人与时间。
+- **可路由性**：持有人现在必须是活跃的自然人、在本项目持有 `tasks.read`（Owner 另需 `release.manage`）。判定复用 `src/identity/authorization.ts` 的 `principalHolds(view, …)`：读取用目录快照，写事务内用 `loadIdentityView(sql, …)` 读本事务看到的身份。失去条件的人保留记录、只是不再被路由，接口返回 `eligible: false` 与原因；新指定一个不可路由的人会被拒绝。
+- **授权**：读取 `tasks.read`；组件与角色配置 `config.write`；Owner 首次指定仅限不受限的平台管理员（`platform.manage`），之后仅限平台管理员或仍在任的 Owner，项目管理员不能把自己指定为 Owner。全部在服务端、事务内复核。
+- **并发**：每个写接口先 `INSERT … ON CONFLICT DO NOTHING` 再 `SELECT … FOR UPDATE` 锁住项目的版本行，版本不匹配即 `409`；一次写入只产生一个新版本，审计记录操作者、项目与版本号。
