@@ -125,6 +125,18 @@ export async function conversationsWithFiles(db: Database, conversations: readon
   if (!conversations.length) return new Set();
   return new Set((await db.sql`SELECT DISTINCT conversation_id FROM trajectory_files WHERE conversation_id = ANY(${conversations})`).map(row => String(row.conversation_id)));
 }
+/**
+ * Removes the entries of a conversation's turns `turns` (the messages a history clean erased) that no ledger row of the
+ * conversation names any more. A file a request still points at stays with its bytes: a writer that committed its
+ * reference after the rows were erased must not lose the file under it.
+ */
+export async function deleteTurnFilesOf(db: Database, conversation: string, turns: readonly string[]): Promise<(FileTotals & { conversation_id: string | null; path: string })[]> {
+  return (await db.sql`DELETE FROM trajectory_files f WHERE f.conversation_id = ${conversation} AND f.turn_id = ANY(${turns}::text[])
+      AND NOT EXISTS (SELECT 1 FROM model_requests r WHERE r.conversation_id = ${conversation}
+        AND (split_part(r.request_ref, ':', 1) = f.id OR split_part(r.response_ref, ':', 1) = f.id))
+    RETURNING id, repository_id, conversation_id, path, bytes, counts, expired_at`)
+    .map(row => ({ ...totals(row), conversation_id: (row.conversation_id as string | null) ?? null, path: String(row.path) }));
+}
 
 // ---- trajectory_blobs ----
 
@@ -233,4 +245,9 @@ export async function deleteResultsOf(db: Database, column: 'repository_id' | 'c
 }
 export async function deleteOwnerResults(db: Database, owner: string): Promise<void> {
   await db.sql`DELETE FROM tool_result_files WHERE owner = ${owner}`;
+}
+/** Deletes the results a conversation registered before a cutoff, returning their files. */
+export async function deleteResultsBefore(db: Database, conversation: string, before: Date): Promise<{ file: string; owner: string }[]> {
+  return (await db.sql`DELETE FROM tool_result_files WHERE conversation_id = ${conversation} AND created_at < ${before} RETURNING file, owner`)
+    .map(row => ({ file: String(row.file), owner: String(row.owner) }));
 }

@@ -1,4 +1,4 @@
-import {purgeConversationRows, settleConversationPurge, stripConversationBefore, tombstoneConversation} from '../management/purge.js';
+import {purgeConversationRows, settleConversationPurge, stripConversationBefore, stripConversationFiles, tombstoneConversation} from '../management/purge.js';
 import {cleanRoleConversation} from '../roles/repo/conversations.js';
 import { channelAll, channelGet, channelRun, channelSourcesChanged, channelTransaction, lockChannelKey } from './repo.js';
 import { configuredRedactor } from '../core/redaction.js';
@@ -360,6 +360,7 @@ export class ChannelLedger {
     // back, and files of kept messages/conversations must not disappear with it.
     const removedConversations = new Set<string>();
     const purgedConversations = new Set<string>();
+    const strippedConversations = new Map<string, string[]>();
     let removedResources: string[] = [];
     await channelTransaction(this.store, async () => {
       const chat = await channelGet(this.store, 'SELECT * FROM channel_chats WHERE id=? AND revision=? FOR UPDATE', id, revision);
@@ -389,10 +390,10 @@ export class ChannelLedger {
         if (!(await channelGet(this.store, 'SELECT 1 FROM management_conversations WHERE id=? AND deleted_at IS NULL', conversation))) continue;
         // A conversation that is still in use after the cutoff is kept, not deleted: a message of it created at or after
         // `before`, or a receipt of this chat that names it and is not older than `before`. Only what it holds from before
-        // the cutoff is erased. Its bindings and its files stay: removing those is conversation-wide, so it is a
-        // deletion's work (a kept conversation's trajectory and tool result files are still on disk).
+        // the cutoff is erased. Its bindings stay, and so do the files of its newer turns; the files of the older ones go
+        // after this transaction, the way a deletion removes a conversation's files.
         const used=recent.has(conversation)||(await this.store.pg.sql`SELECT 1 FROM management_messages WHERE conversation_id=${conversation} AND created_at>=${new Date(before)} LIMIT 1`).length>0;
-        if(used){await stripConversationBefore(this.store,conversation,before);continue;}
+        if(used){strippedConversations.set(conversation,await stripConversationBefore(this.store,conversation,before));continue;}
         if (!(await tombstoneConversation(this.store, conversation))) continue;
         await purgeConversationRows(this.store, conversation);
         purgedConversations.add(conversation);
@@ -419,6 +420,9 @@ export class ChannelLedger {
     }
     // What the management conversations left on disk goes with their rows, and is retried until it does.
     await Promise.all([...purgedConversations].map(conversation => settleConversationPurge(this.store, conversation)));
+    // What the kept conversations held from before the cutoff goes from disk too; a file that cannot be removed is
+    // audited through the store's cleanup hook.
+    await Promise.all([...strippedConversations].map(([conversation, turns]) => stripConversationFiles(this.store, conversation, turns, before)));
     // A failure here is audited after the rows committed, the same way a project deletion records files it could not remove (#771).
     await Promise.all([...removedConversations].map(async conversation => {
       try { await this.store.trajectories.remove({ conversation_id: conversation }); }

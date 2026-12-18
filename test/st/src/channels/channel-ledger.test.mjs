@@ -587,13 +587,25 @@ test('a history clean keeps a management conversation that is still in use and s
     VALUES('session-used','connector','tenant','tenant','alice','dm','','','p1','conversation-used')`;
   await sql`INSERT INTO channel_schedules(id,chat_id,kind,owner_id,created_by,name,prompt,timezone,start_at,state,revision,conversation_id,created_at,updated_at)
     VALUES('schedule-used',${chat.id},'personal','p1','p1','日报','汇总进展','Asia/Shanghai',1,'active',1,'conversation-used',1,1)`;
-  const reference = store.trajectories.append(store.trajectories.scopeOf({ id: 'turn', conversation_id: 'conversation-used' }), 'log', 'record', {});
-  await store.trajectories.indexed(reference);
-  const trajectory = join(store.trajectories.root, String((await sql`SELECT path FROM trajectory_files WHERE conversation_id='conversation-used'`)[0].path));
+  // What the conversation keeps on disk: the trajectory files of both turns and a tool result on either side of the cutoff.
+  const turnFile = async (id, owner) => {
+    const scope = store.trajectories.scopeOf({ id, conversation_id: owner }), ref = store.trajectories.append(scope, 'log', 'record', { text: 'secret ' + id });
+    store.trajectories.close(scope.key); await store.trajectories.settle();
+    return { ref, path: join(store.trajectories.root, String((await sql`SELECT path FROM trajectory_files WHERE id=${ref.split(':')[0]}`)[0].path)) };
+  };
+  const results = store.trajectories.results;
+  const oldFile = await turnFile('used-old', 'conversation-used'), newFile = await turnFile('used-new', 'conversation-used');
+  const oldResult = await results.saveText('role-a', store.trajectories.scopeOf({ id: 'used-old', conversation_id: 'conversation-used' }), 'old', 'secret result');
+  const newResult = await results.saveText('role-a', store.trajectories.scopeOf({ id: 'used-new', conversation_id: 'conversation-used' }), 'new', 'kept result');
+  await sql`UPDATE tool_result_files SET created_at=${old} WHERE file=${oldResult.file.slice(7)}`;
+  // A title request of the older turn, made after the cutoff: its body is derived from the older message.
+  await sql`INSERT INTO model_requests(id,request_id,model_id,model_name,requested_at,state,conversation_id,request_ref)
+    VALUES('request-used-title','title','model-1','fixture',now(),'succeeded','conversation-used',${oldFile.ref})`;
   // Only a receipt of this chat that is not older than the cutoff keeps a conversation whose messages are all older.
   await conversation('conversation-receipt', '有新回执的会话');
   await turn('receipt-old', 'conversation-receipt', 'feishu:receipt-old', old); await event('receipt-old', 'reply');
   await request('request-receipt-old', 'conversation-receipt', 'feishu:receipt-old');
+  const receiptFile = await turnFile('receipt-old', 'conversation-receipt');
   await receipt('inbox-receipt', 'conversation-receipt', Date.now());
   // Nothing of this one is newer than the cutoff: it is deleted as a deletion deletes it.
   await conversation('conversation-old', '旧会话');
@@ -609,8 +621,13 @@ test('a history clean keeps a management conversation that is still in use and s
   assert.equal((await channelGet(store, 'SELECT conversation_id FROM channel_sessions WHERE id=?', 'session-used')).conversation_id, 'conversation-used');
   assert.equal((await channelGet(store, 'SELECT conversation_id FROM channel_schedules WHERE id=?', 'schedule-used')).conversation_id, 'conversation-used');
   assert.equal((await sql`SELECT count(*)::int AS n FROM management_conversation_purges WHERE conversation_id='conversation-used'`)[0].n, 0);
-  assert.equal(existsSync(trajectory), true, 'a kept conversation keeps its trajectory file');
+  // What the older turn left on disk goes, the newer turn's files stay.
+  assert.equal(existsSync(oldFile.path), false, 'the older turn\'s trajectory file is gone');
+  assert.equal(existsSync(newFile.path), true, 'the newer turn\'s trajectory file stays');
   assert.equal((await sql`SELECT count(*)::int AS n FROM trajectory_files WHERE conversation_id='conversation-used'`)[0].n, 1);
+  assert.equal(existsSync(results.path(oldResult.file.slice(7), 'role-a')), false);
+  assert.equal((await results.read('role-a', oldResult.file)).error, 'tool_result_not_found');
+  assert.equal((await results.read('role-a', newResult.file)).content, 'kept result');
   // Its older message keeps only its source, and the turn that was running is interrupted; the newer one is untouched.
   const [older] = await sql`SELECT input,state FROM management_messages WHERE id='used-old'`;
   assert.deepEqual(JSON.parse(older.input), { source_message: 'feishu:used-old', content: '本地保留范围已清理。' });
@@ -623,13 +640,15 @@ test('a history clean keeps a management conversation that is still in use and s
   // The bodies of the requests the older message made go; the newer message's stay.
   const bodies = await sql`SELECT id,request_snapshot,response_snapshot,request_ref,response_ref FROM model_requests WHERE conversation_id='conversation-used' ORDER BY id`;
   assert.deepEqual(bodies.map(row => [row.id, row.request_snapshot, row.response_snapshot, row.request_ref, row.response_ref]),
-    [['request-used-new', '{"prompt":"secret"}', '{"answer":"secret"}', 'ref://request', 'ref://response'], ['request-used-old', null, null, null, null]]);
+    [['request-used-new', '{"prompt":"secret"}', '{"answer":"secret"}', 'ref://request', 'ref://response'], ['request-used-old', null, null, null, null],
+      ['request-used-title', null, null, null, null]]);
   // The conversation a receipt of this chat still names is kept the same way.
   const [kept] = await sql`SELECT deleted_at FROM management_conversations WHERE id='conversation-receipt'`;
   assert.equal(kept.deleted_at, null);
   assert.equal((await sql`SELECT input FROM management_messages WHERE id='receipt-old'`)[0].input, '{"source_message":"feishu:receipt-old","content":"本地保留范围已清理。"}');
   assert.equal((await sql`SELECT count(*)::int AS n FROM management_events WHERE message_id='receipt-old'`)[0].n, 0);
   assert.equal((await sql`SELECT count(*)::int AS n FROM model_requests WHERE conversation_id='conversation-receipt' AND num_nonnulls(request_snapshot,response_snapshot,request_ref,response_ref)>0`)[0].n, 0);
+  assert.equal(existsSync(receiptFile.path), false, 'nothing of its only turn is left on disk');
   // The one that holds nothing newer is a tombstone without messages.
   const [gone] = await sql`SELECT deleted_at FROM management_conversations WHERE id='conversation-old'`;
   assert.ok(gone.deleted_at);

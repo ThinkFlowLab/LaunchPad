@@ -349,6 +349,32 @@ test('removing a project deletes its trajectory files, entries and totals', asyn
   assert.equal(await fileCount(store, 'repository_id', '102'), 1);
 });
 
+test('a history clean removes the files of a conversation\'s older turns, the tool results from before the cutoff, and keeps what a ledger row still names', async t => {
+  const { directory, path } = database(t), store = await openStore(path, key); t.after(() => store.close());
+  const turn = id => store.trajectories.scopeOf({ id, repository_id: '101', conversation_id: 'chat' });
+  const write = async id => {
+    const scope = turn(id), ref = store.trajectories.append(scope, 'log', 'l', { text: id });
+    store.trajectories.close(scope.key); await store.trajectories.settle();
+    return { ref, file: join(directory, 'trajectories', (await fileOf(store, ref)).path) };
+  };
+  const erased = await write('old-1'), named = await write('old-2'), kept = await write('new-1');
+  const results = store.trajectories.results, cutoff = new Date('2026-06-01T00:00:00Z');
+  const oldResult = await results.saveText('role-a', turn('old-1'), 'old', 'old output'), newResult = await results.saveText('role-a', turn('new-1'), 'new', 'new output');
+  await store.pg.sql`UPDATE tool_result_files SET created_at = '2026-01-01T00:00:00Z' WHERE file = ${oldResult.file.slice(7)}`;
+  // A request that committed its reference after the rows were erased still names its file: that file stays.
+  await store.pg.sql`INSERT INTO model_requests(id,request_id,model_id,model_name,requested_at,state,conversation_id,request_ref)
+    VALUES('r','r','m','fixture',now(),'succeeded','chat',${named.ref})`;
+  const before = await total(store, '101', 'files');
+  assert.deepEqual(await store.trajectories.removeBefore({ conversation_id: 'chat', before: cutoff, turns: ['old-1', 'old-2'] }), []);
+  assert.equal(existsSync(erased.file), false); assert.equal(await fileCount(store, 'id', erased.ref.split(':')[0]), 0);
+  assert.equal(existsSync(named.file), true); assert.equal(await fileCount(store, 'id', named.ref.split(':')[0]), 1);
+  assert.equal(existsSync(kept.file), true); assert.equal(await fileCount(store, 'id', kept.ref.split(':')[0]), 1);
+  assert.equal((await total(store, '101', 'files')).count, before.count - 1, 'the erased turn left the totals');
+  assert.equal(existsSync(results.path(oldResult.file.slice(7), 'role-a')), false);
+  assert.equal((await results.read('role-a', oldResult.file)).error, 'tool_result_not_found');
+  assert.equal((await results.read('role-a', newResult.file)).content, 'new output');
+});
+
 test('a cleanup whose file cannot be removed still deletes the entry, and an entry whose file is gone is swept', async t => {
   const { directory, path } = database(t), store = await openStore(path, key); t.after(() => store.close());
   // Rows are committed before the files go, so a file this process cannot remove cannot keep its entry alive.

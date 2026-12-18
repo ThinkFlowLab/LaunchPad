@@ -148,13 +148,12 @@ export async function purgeConversationRows(store: Store, conversation: string, 
  * Erases what a channel history clean removes from a management conversation it keeps (#56): the events and the inputs
  * of the messages created before `before`, as the retired clearManagementConversations did, and the bodies of the model
  * requests those messages made. The conversation, its bindings (`channel_sessions`, `channel_schedules`) and its newer
- * messages stay, and so do its trajectory and tool result files: removing those is conversation-wide and belongs to its
- * deletion.
+ * messages stay. Returns the ids of the messages it erased, for stripConversationFiles.
  */
-export async function stripConversationBefore(store: Store, conversation: string, before: number): Promise<void> {
+export async function stripConversationBefore(store: Store, conversation: string, before: number): Promise<string[]> {
   const sql = store.pg.sql, cutoff = new Date(before);
   const messages = await sql`SELECT id,source_message FROM management_messages WHERE conversation_id=${conversation} AND created_at<${cutoff} ORDER BY seq FOR UPDATE`;
-  if (!messages.length) return;
+  if (!messages.length) return [];
   const ids = messages.map(row => String(row.id)), sources = messages.map(row => String(row.source_message));
   await sql`DELETE FROM management_events WHERE message_id=ANY(${ids}::text[])`;
   for (const message of messages) await sql`UPDATE management_messages SET input=${JSON.stringify({ source_message: message.source_message, content: '本地保留范围已清理。' })},
@@ -162,11 +161,25 @@ export async function stripConversationBefore(store: Store, conversation: string
   await messagesChanged(store, ids);
   // The request bodies the model ledger kept for those messages go with them. A management turn's ledger row carries
   // its message's source_message rather than its id, and (conversation_id, source_message) is unique, so that names its
-  // requests exactly. A title request carries none: one made before the cutoff goes by its time.
+  // requests exactly. A row without one is a title request or another writer of the turn: it goes by its time, or by the
+  // turn of the file it points at when it was made after the cutoff for a message from before it.
   const requests = await sql`UPDATE model_requests SET request_snapshot=NULL,response_snapshot=NULL,request_ref=NULL,response_ref=NULL
     WHERE conversation_id=${conversation} AND num_nonnulls(request_snapshot,response_snapshot,request_ref,response_ref)>0
-      AND (source_message=ANY(${sources}::text[]) OR (source_message IS NULL AND requested_at<${cutoff})) RETURNING id`;
+      AND (source_message=ANY(${sources}::text[]) OR (source_message IS NULL AND (requested_at<${cutoff} OR EXISTS (
+        SELECT 1 FROM trajectory_files f WHERE f.conversation_id=${conversation} AND f.turn_id=ANY(${ids}::text[])
+          AND (split_part(model_requests.request_ref,':',1)=f.id OR split_part(model_requests.response_ref,':',1)=f.id)))))
+    RETURNING id`;
   await changedModelRequests(store, requests.map(row => row.id));
+  return ids;
+}
+
+/**
+ * Removes from disk what stripConversationBefore erased: the trajectory files of the turns it named and the tool results
+ * registered before the cutoff. What the conversation holds from at or after the cutoff stays. Never rejects; a file it
+ * could not remove is audited through the store's cleanup hook and named in the result.
+ */
+export async function stripConversationFiles(store: Store, conversation: string, turns: readonly string[], before: number): Promise<string[]> {
+  return store.trajectories.removeBefore({ conversation_id: conversation, before: new Date(before), turns });
 }
 
 /** Removes what a purged conversation left outside its rows. Throws when something of it is still there. */

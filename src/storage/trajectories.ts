@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import type { Database } from '../db/database.js';
 import { ToolResultFiles } from './tool-results.js';
-import { addUsage, blobHeld, closeFile, conversationsWithFiles, deleteFilesOf, deleteMissingFiles, deleteProjectBlobs, deleteUsage, expireFiles, fileEntry, fileLive,
+import { addUsage, blobHeld, closeFile, conversationsWithFiles, deleteFilesOf, deleteMissingFiles, deleteProjectBlobs, deleteTurnFilesOf, deleteUsage, expireFiles, fileEntry, fileLive,
   fileLocation, insertBlob, insertFile, liveFilesAfter, lockBlob, markFileDeleted, openFiles, removeUnheldBlob, sealFile, type Closing, type FileCounts, type FileTotals, type NewFile,
   type UsageRow } from './repo/trajectories.js';
 
@@ -490,6 +490,39 @@ export class Trajectories {
         catch (error) { failed.push(this.cleanupFailed(where, error)); }
       }
     } catch (error) { failed.push(this.cleanupFailed(where, error)); }
+    return failed;
+  }
+
+  /**
+   * Removes what a conversation holds from before a cutoff while the conversation itself stays (a channel history clean,
+   * #56): the entries and files of the turns `turns`, and the tool results it registered before `before`. A file a
+   * ledger row still points at stays. Like remove(), this runs after the caller's rows committed and never rejects: a
+   * file that cannot be removed is recorded through onCleanupFailure and named in the result.
+   */
+  async removeBefore(where: { conversation_id: string; before: Date; turns: readonly string[] }): Promise<string[]> {
+    const failed: string[] = [], target = { conversation_id: where.conversation_id };
+    try { await this.results.removeBefore(where.conversation_id, where.before); } catch (error) { failed.push(this.cleanupFailed(target, error)); }
+    if (!where.turns.length) return failed;
+    const turns = new Set(where.turns);
+    for (const handle of [...this.open.values()]) {
+      if (handle.scope.conversation_id === where.conversation_id && handle.scope.turn_id !== null && turns.has(handle.scope.turn_id)) this.finish(handle);
+    }
+    try {
+      // The closes just started land before the entries go, so none of them writes an entry back.
+      await this.written();
+      // Rows first, as in remove(); the conversation's directory stays: the conversation does, and a turn of it that is
+      // still running opens its next file there.
+      const rows = await deleteTurnFilesOf(this.pg, where.conversation_id, [...turns]);
+      for (const row of rows) {
+        if (row.expired_at) this.usage.add(String(row.repository_id ?? ''), 'expired', -1, -Number(row.bytes ?? 0));
+        else if (row.bytes !== null) this.usageOf(String(row.repository_id ?? ''), -1, -Number(row.bytes), row.counts, -1);
+        this.handles.delete(row.id);
+      }
+      for (const row of rows) {
+        try { rmSync(join(this.root, row.path), { force: true }); }
+        catch (error) { failed.push(this.cleanupFailed(target, error)); }
+      }
+    } catch (error) { failed.push(this.cleanupFailed(target, error)); }
     return failed;
   }
 

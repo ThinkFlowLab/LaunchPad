@@ -1,8 +1,8 @@
-import { closeSync, constants, fdatasyncSync, fstatSync, mkdirSync, chmodSync, existsSync, lstatSync, readdirSync, openSync, readSync, renameSync, rmSync, writeSync } from 'node:fs';
+import { closeSync, constants, fdatasyncSync, fstatSync, mkdirSync, chmodSync, existsSync, lstatSync, readdirSync, openSync, readSync, renameSync, rmdirSync, rmSync, writeSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import type { Database } from '../db/database.js';
-import { currentResult, deleteOwnerResults, deleteResultsOf, expiredResults, recentResults, registerResult, resultOf } from './repo/trajectories.js';
+import { currentResult, deleteOwnerResults, deleteResultsBefore, deleteResultsOf, expiredResults, recentResults, registerResult, resultOf } from './repo/trajectories.js';
 import { computerResultOwner } from '../../runner/result-owner.mjs';
 import type { TrajectoryScope } from './trajectories.js';
 
@@ -116,5 +116,17 @@ export class ToolResultFiles {
     for (const row of removed) rmSync(this.path(row.file, row.owner), { force: true });
     if (column==='repository_id') await this.removeOwner(computerResultOwner('project',value));
     for (const owner of new Set(removed.map(row=>row.owner))) if (!held.has(owner)) rmSync(join(this.root,owner),{recursive:true,force:true});
+  }
+  /**
+   * Removes the results a conversation registered before a cutoff, while the conversation itself stays. Rows first, as
+   * in remove(). An owner's directory goes only when it is empty: a result being saved, or another conversation's, keeps
+   * it, and an empty directory holds nothing.
+   */
+  async removeBefore(conversation: string, before: Date) {
+    const removed = await deleteResultsBefore(this.pg, conversation, before);
+    for (const row of removed) rmSync(this.path(row.file, row.owner), { force: true });
+    for (const owner of new Set(removed.map(row => row.owner))) {
+      try { rmdirSync(join(this.root, owner)); } catch { /* Not empty, or already gone: nothing to remove. */ }
+    }
   }
 }
