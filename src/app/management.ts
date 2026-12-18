@@ -34,6 +34,7 @@ import { accountMigrationTargets, accountRegisteredProjects, projectAccountSumma
 import { accountScopeSummary, deleteAccountRecord, ownerNames } from './account-scope.js';
 import { accountAppPermissionsUrl } from './github-links.js';
 import { isAccountUsedForGithubLogin, revokeGithubLoginForAccount } from '../identity/github-login.js';
+import { clearProfileOnDisable, profileMetaBatch } from '../identity/profile/service.js';
 
 export const publicUser = (row: Row) => ({ id: row.id, username: row.username, role: row.role, active: !!row.active });
 // A user created by signing in with GitHub has no local password: the column is NOT NULL, so it carries this sentinel
@@ -219,7 +220,11 @@ export async function management(store: Store, user: Actor, method: string, url:
     if (method === 'GET') {
       // Ordered by what the table shows (#547): the placeholder username of a GitHub-only account sorts under "g" and
       // would put @zoe before every local name starting later in the alphabet.
-      const users = (await store.pg.sql`SELECT id, username, role, active, password_hash FROM users`).map(row => userAccessView(store, row));
+      const rows = await store.pg.sql`SELECT id, username, role, active, password_hash FROM users`;
+      const meta = await profileMetaBatch(store, rows.map(row => String(row.id)));
+      const users: Array<Record<string, Json>> = rows.map(row =>
+        Object.assign({}, userAccessView(store, row) as Record<string, Json>,
+          { profile_meta: meta.get(String(row.id)) ?? { has_profile: false, updated_at: null } }));
       users.sort((left, right) => String(left.display_name).localeCompare(String(right.display_name), 'zh-CN')
         || String(left.username).localeCompare(String(right.username)));
       return { users };
@@ -245,6 +250,15 @@ export async function management(store: Store, user: Actor, method: string, url:
   if (path.startsWith('/api/users/')) {
     superAdmin(user);
     const id = path.split('/')[3]!;
+    if (method === 'GET' && /^\/api\/users\/[^/]+\/profile-meta$/.test(path)) {
+      let target = id;
+      try { target = decodeURIComponent(id); } catch { fail(404, 'user_not_found'); }
+      const [row] = await store.pg.sql`SELECT u.id, up.profile_sealed, up.updated_at FROM users u
+        LEFT JOIN user_profiles up ON up.user_id = u.id WHERE u.id = ${target}`;
+      if (!row) return fail(404, 'user_not_found');
+      return { has_profile: row.profile_sealed !== null && row.profile_sealed !== undefined,
+        updated_at: row.updated_at ? new Date(row.updated_at as string | Date).toISOString() : null };
+    }
     if (method === 'PATCH' && path === `/api/users/${id}`) {
       fields(body, ['active']);
       if (typeof body.active !== 'boolean') fail(400, 'invalid_active');
@@ -252,6 +266,7 @@ export async function management(store: Store, user: Actor, method: string, url:
       await store.pg.transaction(async sql => {
         if (!body.active) await assertNotLastSuperAdmin(sql, id);
         await setUserActive(sql, id, body.active as boolean);
+        if (!body.active) await clearProfileOnDisable(store, sql, id, user.id);
         await usersChanged(store);
       });
       store.auditCommitted(user.id, 'user.updated', id);

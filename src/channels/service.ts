@@ -13,6 +13,8 @@ import { githubProof } from '../identity/github.js';
 import { commands } from '../management/catalog.js';
 import { lastEvent, messageCommands, readMessage } from '../management/repo.js';
 import { managementAssistant } from '../service-roles/roles.js';
+import { classifyChannelDelivery } from './delivery-class.js';
+import { decideDeferredDelivery, profileUnavailableBackoff } from '../identity/profile/delivery.js';
 import { ChannelBindings, externalSubject, normalizeBindingCode } from './binding.js';
 import { tenantName } from './applications.js';
 import { FeishuAdapter, type ChannelFetch } from './feishu.js';
@@ -225,6 +227,28 @@ export class ChannelService {
       const chat=(await channelGet(store, 'SELECT * FROM channel_chats WHERE connector_id=? AND chat_id=?',e.connector_id,e.chat_id));
       if(!chat||chat.context_revision!==source.context_revision)fail(409,'conversation_source_changed');
       await this.employees.guardPersonal(chat!.id,actor.principal_id,source.id,!!input?.source_message?.toString().startsWith('feishu:'));
+    };
+    // Profile eligibility for a Feishu private turn: the server-recorded inbox row must still exist for this
+    // conversation, belong to the same p2p chat/owner and match the actor's active Feishu binding for that app.
+    management.profileEligible=async(actor,conversation,input,originKind)=>{
+      if(originKind!=='feishu_private')return false;
+      const source=String(input?.source_message??'');
+      if(!source.startsWith('feishu:'))return false;
+      const row=await channelGet(store,'SELECT * FROM channel_inbox WHERE conversation_id=? AND id=?',conversation,source.slice(7));
+      if(!row)return false;
+      const session=await channelGet(store,'SELECT * FROM channel_sessions WHERE conversation_id=? AND principal_id=?',conversation,actor.principal_id);
+      if(!session)return false;
+      const chat=await channelGet(store,'SELECT * FROM channel_chats WHERE connector_id=? AND chat_id=?',session.connector_id,session.chat_id);
+      if(!chat||chat.chat_type!=='p2p'||chat.state!=='active')return false;
+      const owner=await channelGet(store,'SELECT * FROM channel_personal_owners WHERE chat_id=? AND principal_id=?',chat.id,actor.principal_id);
+      if(!owner)return false;
+      let event:ChannelEvent;
+      try{event=store.secrets.open(row.payload,'channel-event:'+row.id) as unknown as ChannelEvent;}catch{return false;}
+      if(event.chat_type!=='p2p'||event.kind!=='message'||String(event.chat_id)!==String(chat.chat_id))return false;
+      if(String(event.app_id)!==String(chat.app_id)||String(event.installation_tenant)!==String(chat.installation_tenant))return false;
+      if(String(event.actor_id)!==String(owner.actor_id)||String(event.actor_tenant??'')!==String(owner.actor_tenant??''))return false;
+      try{this.employees.feishuIdentity(chat,actor.principal_id,{actor:event.actor_id,tenant:event.actor_tenant});}catch{return false;}
+      return true;
     };
     const personalChat=async(conversation:string)=>(await channelGet(store, 'SELECT h.* FROM channel_sessions s JOIN channel_chats h ON h.connector_id=s.connector_id AND h.chat_id=s.chat_id WHERE s.conversation_id=?',conversation));
     management.sourceVersion=async conversation=>{const chat=await personalChat(conversation);return chat?await this.ledger.sourceVersion(chat.id):0;};
@@ -1302,6 +1326,39 @@ export class ChannelService {
     await this.serviceBindings.assertUsable(binding);
     if (!this.serviceBindings.reachable(binding, project, ['tasks.read'])) fail(403, 'channel_service_scope_paused');
   }
+  /** A verified private-chat owner (active binding, active human account) for profile quiet hours, or null when the
+   * recipient cannot be proven from server state (group chats and unprovable private chats stay null). */
+  private async verifiedPersonalRecipient(protection: Json | undefined): Promise<string | null> {
+    if (!protection || typeof protection !== 'object' || Array.isArray(protection)) return null;
+    const p = protection as Record<string, unknown>;
+    const chatId = typeof p.chat_id === 'string' ? p.chat_id : typeof p.personal_chat === 'string' ? p.personal_chat : '';
+    const principalId = typeof p.principal_id === 'string' ? p.principal_id : '';
+    if (!chatId || !principalId) return null;
+    // feishuIdentity matches the connector suffix against chat.app_id, so load the full chat row (app_id,
+    // installation_tenant, connector_id, chat_type) just like profileEligible/guardPersonal.
+    const chat = await channelGet(this.store, 'SELECT * FROM channel_chats WHERE id=?', chatId);
+    if (!chat || chat.chat_type !== 'p2p') return null;
+    const owner = await channelGet(this.store, 'SELECT * FROM channel_personal_owners WHERE chat_id=? AND principal_id=?', chat.id, principalId);
+    if (!owner) return null;
+    try {
+      const identity = this.employees.feishuIdentity(chat, principalId, { actor: owner.actor_id, tenant: owner.actor_tenant });
+      if (identity.external_actor !== owner.actor_id || identity.external_tenant !== owner.actor_tenant) return null;
+    } catch { return null; }
+    const user = this.store.directory.userOfPrincipal(principalId);
+    return user && user.active ? String(user.id) : null;
+  }
+  /** Classifies one outgoing row from trusted producer metadata; an async personal row without a proven recipient is
+   * kept interactive (never deferred on an unverifiable chat). */
+  private async classifyOutbox(protection: unknown, event: { chat_type?: string } | undefined): Promise<{ deliveryClass: string; recipientId: string | null }> {
+    const record = protection && typeof protection === 'object' && !Array.isArray(protection) ? protection as Record<string, unknown> : undefined;
+    let deliveryClass: string = classifyChannelDelivery(record, event);
+    let recipientId: string | null = null;
+    if (deliveryClass === 'async_personal') {
+      recipientId = await this.verifiedPersonalRecipient(record as Json | undefined);
+      if (!recipientId) deliveryClass = 'interactive';
+    }
+    return { deliveryClass, recipientId };
+  }
   /** Queues one outgoing message per idempotency key; a key already queued, now or by a racing writer, keeps its row. */
   private async queue(e: ChannelEvent, content: Json, key: string, source?: string, protection?: Json, registered = false, direct = false, update?: string, resources: string[] = [], replyTarget?: ResolvedReplyTarget, extra?: { rich_card?: boolean; card_id?: string; card_fallback?: string }): Promise<string> {
     const previous = await channelGet(this.store, 'SELECT id FROM channel_outbox WHERE idempotency_key=?', key); if (previous) return previous.id;
@@ -1310,8 +1367,9 @@ export class ChannelService {
       : {};
     const id = randomId(), delivery: ChannelDelivery = { receive_id: direct ? e.actor_id : e.chat_id, receive_id_type: direct ? 'open_id' : 'chat_id', content, resources, format_version: 2,
       ...explicitReply, ...(update ? { message_id: update } : {}), ...(extra ?? {}) };
-    if (!(await channelRun(this.store, 'INSERT OR IGNORE INTO channel_outbox(id,connector_id,idempotency_key,source_event,payload,state,next_attempt,created_at) VALUES(?,?,?,?,?,?,?,?)', id, e.connector_id, key, source ?? null,
-      this.store.secrets.seal({ event: {...e,content:'',raw_content:''}, delivery, protection }, 'channel-outbox:' + id), registered ? 'registered' : 'queued', Date.now(), Date.now())).changes)
+    const classified = await this.classifyOutbox(protection, e);
+    if (!(await channelRun(this.store, 'INSERT OR IGNORE INTO channel_outbox(id,connector_id,idempotency_key,source_event,payload,state,next_attempt,created_at,delivery_class,profile_recipient_id) VALUES(?,?,?,?,?,?,?,?,?,?)', id, e.connector_id, key, source ?? null,
+      this.store.secrets.seal({ event: {...e,content:'',raw_content:''}, delivery, protection }, 'channel-outbox:' + id), registered ? 'registered' : 'queued', Date.now(), Date.now(), classified.deliveryClass, classified.recipientId)).changes)
       return (await channelGet(this.store, 'SELECT id FROM channel_outbox WHERE idempotency_key=?', key))!.id;
     return id;
   }
@@ -1449,7 +1507,7 @@ export class ChannelService {
     // The turn starts inside send and finds its source by conversation (media, incoming messages, progress): link it first.
     await channelRun(this.store, 'UPDATE channel_inbox SET conversation_id=?,context_revision=? WHERE id=?',session.conversation_id,revision,row.id);
     let message:Json;
-    try{message=await this.management.send(actor,session.conversation_id,{content:request,source_message:'feishu:'+row.id});}
+    try{message=await this.management.send(actor,session.conversation_id,{content:request,source_message:'feishu:'+row.id},{origin:'feishu'});}
     catch(error){
       await channelRun(this.store, 'UPDATE channel_inbox SET conversation_id=?,context_revision=? WHERE id=?',row.conversation_id??null,row.context_revision??null,row.id);
       throw error;
@@ -1718,6 +1776,32 @@ export class ChannelService {
   }
   private async deliver(row: Row): Promise<void> {
     const { event, delivery, protection } = this.store.secrets.open(row.payload, 'channel-outbox:' + row.id) as any;
+    // Classify pre-upgrade rows once from trusted producer metadata, then defer async personal rows inside quiet hours
+    // (or when the profile cannot be read) before any remote request, restoring the pre-claim state without a failure.
+    let deliveryClass = String(row.delivery_class ?? 'legacy_unknown');
+    let recipientId = row.profile_recipient_id ? String(row.profile_recipient_id) : null;
+    if (deliveryClass === 'legacy_unknown') {
+      const classified = await this.classifyOutbox(protection, event);
+      deliveryClass = classified.deliveryClass; recipientId = classified.recipientId;
+      row.delivery_class = deliveryClass; row.profile_recipient_id = recipientId;
+      await channelRun(this.store, 'UPDATE channel_outbox SET delivery_class=?, profile_recipient_id=? WHERE id=?', deliveryClass, recipientId, row.id);
+    }
+    if (deliveryClass === 'async_personal' && recipientId) {
+      const at = Date.now();
+      const decision = await decideDeferredDelivery(this.store, recipientId, at, null, this.store.pg.sql, 'channel');
+      if (decision.kind !== 'allowed') {
+        // claimOutbox returns the attempt count from before this claim; restoring it leaves the retry budget and the
+        // pre-claim state ('queued'/'retry') unchanged, and next_attempt returns to now (the pre-claim backoff was due).
+        const original = Math.max(0, Number(row.attempts ?? 0));
+        let lastError: string | null = typeof row.last_error === 'string' ? row.last_error : null;
+        let profileClock = 0;
+        if (decision.kind === 'unavailable') { const backoff = profileUnavailableBackoff(lastError, at); profileClock = backoff.until; lastError = backoff.lastError; }
+        else { profileClock = decision.combinedUntil; if (lastError?.startsWith('profile_unavailable:')) lastError = null; }
+        await channelRun(this.store, "UPDATE channel_outbox SET state=?,attempts=?,next_attempt=?,profile_deferred_until=?,last_error=? WHERE id=? AND state='sending' AND next_attempt=?",
+          original > 0 ? 'retry' : 'queued', original, at, profileClock, lastError, row.id, row.next_attempt);
+        return;
+      }
+    }
     const c = await this.sourceNow(event);
     // Each kind below has two checks: `verify` reads what decides whether the message may still go, and the adapter runs it
     // before each Feishu send, after the token exchange; `guard` is the part that needs no query (the guard view and a stop).
@@ -2050,7 +2134,7 @@ export class ChannelService {
       const [probe] = await this.store.pg.sql.unsafe(`SELECT
         (SELECT coalesce(json_agg(i ORDER BY i.created_at, i.seq), '[]') FROM (SELECT * FROM channel_inbox
           WHERE state IN ('queued','submitted') ORDER BY created_at, seq LIMIT 50) i) AS inbox,
-        EXISTS(SELECT 1 FROM channel_outbox WHERE state IN ('queued','retry','sending') AND next_attempt<=$1) AS outbox,
+        EXISTS(SELECT 1 FROM channel_outbox WHERE state IN ('queued','retry','sending') AND GREATEST(next_attempt, profile_deferred_until)<=$1) AS outbox,
         EXISTS(SELECT 1 FROM channel_reactions WHERE state IN ('pending','adding','active','removing') AND next_attempt<=$1) AS reactions,
         coalesce((SELECT max(id) FROM channel_task_results)>(SELECT sequence FROM channel_result_cursor WHERE id=1), false) AS results,
         ${checkSources ? sourcesFingerprint : 'NULL::text'} AS sources`, [now] as never) as unknown as { inbox: Row[] | string; outbox: boolean; reactions: boolean; results: boolean; sources: string | null }[];
@@ -2111,7 +2195,7 @@ export class ChannelService {
       }
       if (this.stopped) return;
       // What the events above queued goes out in this tick too.
-      if (probe!.outbox || handled) for (const due of (await channelAll(this.store, "SELECT id FROM channel_outbox WHERE state IN ('queued','retry','sending') AND next_attempt<=? ORDER BY created_at LIMIT 20", Date.now()))) {
+      if (probe!.outbox || handled) for (const due of (await channelAll(this.store, "SELECT id FROM channel_outbox WHERE state IN ('queued','retry','sending') AND GREATEST(next_attempt, profile_deferred_until)<=? ORDER BY GREATEST(next_attempt, profile_deferred_until),created_at LIMIT 20", Date.now()))) {
         if (this.stopped) return;
         const row = await this.claimOutbox(String(due.id));
         if (!row) continue;
@@ -2176,7 +2260,7 @@ export class ChannelService {
   private async claimOutbox(id: string, now = Date.now()): Promise<Row | undefined> {
     // One statement: a second sender waits on the row lock and then finds the lease in the future.
     const [claimed] = (await channelRun(this.store, `UPDATE channel_outbox SET state='sending',attempts=attempts+1,next_attempt=? WHERE id=?
-      AND state IN ('queued','retry','sending') AND next_attempt<=? RETURNING *`, now + outboxLease, id, now)).rows;
+      AND state IN ('queued','retry','sending') AND GREATEST(next_attempt, profile_deferred_until)<=? RETURNING *`, now + outboxLease, id, now)).rows;
     return claimed && { ...claimed, attempts: Number(claimed.attempts) - 1 };
   }
   /** Pending results have independent retry clocks; a failing old result never blocks later cards or other groups. */

@@ -71,7 +71,11 @@ flowchart LR
   - 后台长链路（管理助手对话历史分段、待发渠道消息、定时投递、个人助手电脑围栏）绑定授权版本，一旦降权立即隔离旧上下文并阻断后续敏感投递。
 - **外部身份绑定（`ExternalBindings` / `ChannelBindings`）**：控制台侧为已认证会话按指定连接器签发 5 分钟一次性 8 位去混淆 Base32 短码（同主体同连接器重签自动作废旧码），在渠道私聊收到该短码后按发送者限频保护并经事务原子消费，校验连接器归属、连接启停与原登录会话活性后将 `(provider, connector, external_tenant, external_actor)` 绑定到平台 `principal_id`；无自填外部 ID 接口，解绑后原归属不可被他人接管。签发、消费、解绑或解析主体时均须核验渠道来源有效，连接器已停用时拒绝操作。
 
-## 5. 项目职责与路由模型（`src/projects/responsibilities.ts`、`db/migrations/control/0052_project_responsibilities.sql`）
+## 5. 用户画像存储与边界
+
+新增 `user_profiles`（`user_id` 为主键，AAD 为 `user-profile:<user_id>` 的 AES-256-GCM 密封 JSON、`schema_version=1`、单调 `revision`、tombstone 保留、`privacy_epoch`）与独立的无内容 `profile_audit`（仅动作、操作者、revision 与变更字段名，不写值）。停用用户在同一事务清空密封值、递增 revision 与 privacy_epoch 并写 `profile.disabled` 审计；删除用户级联删除画像。超级管理员通过 `GET /api/users/:id/profile-meta` 与 `GET /api/users` 的批量 `profile_meta` 仅见 `has_profile/updated_at`，从不读取或返回画像正文。
+
+## 6. 项目职责与路由模型（`src/projects/responsibilities.ts`、`db/migrations/control/0052_project_responsibilities.sql`）
 
 职责只决定「一条待办归谁处理、为什么」，**永远不授予任何能力**：权限仍然只来自 `scoped_grants` 与 `ActorContext`，GitHub 的 assignee 也不会被导入。
 

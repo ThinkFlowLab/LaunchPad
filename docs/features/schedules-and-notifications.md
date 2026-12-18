@@ -91,3 +91,7 @@ launchpad 区分 **项目定时任务**、**飞书会话定时任务** 与 **事
 
     GitHub 默认每个并发组最多保留一个等待中的运行，新的顶掉旧的，因此不会堆积；`queue: max` 会保留最多 100 个等待中的运行，单次耗时超过定时周期时越积越多，只适合部署、发布、改状态这类每次都必须执行的流程。对缺少顶层 `concurrency`、写了 `cancel-in-progress: true`（或表达式）、写了 `queue: max`（或表达式），以及缺少 `guard` 的 workflow，清单、控制台页面与管理查询都给出建议，控制台页面另附推荐配置片段；`queue: max` 与 `cancel-in-progress: true` 同时出现时两条建议都给出（GitHub 本身也拒绝这一组合）。内置提示词（定时 workflow 延迟推荐）和内置技能 `layered-ci-gates` 给 AI 角色的建议与此一致。
   - **控制面安全取消**：收到同周期迟到的 `event === 'schedule'` 运行（`runB`）时，仅在同时确认同仓、同 workflow、同默认分支、`runB.id !== runA.id`、`runB.created_at` 归属已补触发周期 `[cycleAt, nextCycleAt)`，且**取消前实时回查补触发 `runA` 的 GitHub 最新状态确认仍在排队或运行（`queued`、`pending`、`waiting`、`requested`、`in_progress`）或已 `completed` + `success`** 时才取消 `runB`，处置记录写明所依据的 `runA` 状态（例如使用 `concurrency.queue: max` 的工作流，补触发运行在并发组中排队时为 `pending`）；声明了并发组的工作流在 `runB` 刚创建时先短暂等待 GitHub 完成并发处理再回查 `runA`（未使用 `queue: max` 时，新运行会顶掉组内仍在 `pending` 的 `runA`）；若 `runA` 已被 `cancelled`（例如仓库误配 `cancel-in-progress: true` 导致 `runB` 抢占杀掉 `runA`）、`failure`、`timed_out` 或状态不可确认，绝不取消 `runB`，放行其跑完以杜绝双杀导致零执行。
+
+## 个人免打扰时段与通知延迟
+
+个人通知只对已验证接收者（服务端确认的 p2p 私聊所有者、活跃用户与绑定身份一致）应用其个人画像的时区与免打扰时段；个人画像时钟与订阅自身的 `quiet_start/quiet_end` 策略时钟分别记录在 `notification_outbox.profile_deferred_until` 与 `policy_deferred_until`，共同窗口取两者并集后的首个可用时刻，无共同窗口时最多 24 小时后重评估而绝不强制发送。延迟不消耗发送尝试、重试预算或通知配额；读取画像失败按 60 秒起的指数退避（最多 6 档）记 `profile_unavailable:*`。画像更新、清空或停用时在事务内只重置 `profile_deferred_until`、清理失败标记并唤醒 worker，保留网络 backoff、租约和订阅策略时钟。定时任务、群通知与安全告警不受个人画像免打扰影响。

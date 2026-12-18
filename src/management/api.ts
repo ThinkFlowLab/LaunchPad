@@ -53,7 +53,7 @@ export class ManagementApi {
       }
       if(method==='POST'&&conversation[2]==='messages'){
         if(conversation[4]==='stop'){fields(input,[]);return await this.agent.stop(actor,id,conversation[3]!);}
-        return await this.agent.send(actor,id,input);
+        return await this.agent.send(actor,id,input,{origin:'web'});
       }
     }
     // Start requests (#933, #1133), for super administrators to decide.

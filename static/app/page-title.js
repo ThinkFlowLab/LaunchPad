@@ -22,6 +22,7 @@ function pageTitleFor(missing, target) {
   }
   if (tab === 'identity' || tab === 'preferences') {
     if (/^#\/identity\/agent-tokens(?:$|\?|\/)/.test(location.hash)) return t('nav.agent_tokens');
+    if (/^#\/identity\/profile(?:$|\?|\/)/.test(location.hash)) return t('profile.title');
     if (/^#\/identity\/memory(?:$|\?|\/)/.test(location.hash)) return t('nav.personal_memory');
     if (/^#\/identity\/feishu(?:$|\?|\/)/.test(location.hash)) return t('nav.feishu');
     return t('identity.title');

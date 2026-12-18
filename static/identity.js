@@ -216,6 +216,12 @@ async function renderIdentity() {
   const current = () => request === renderVersion;
   if (await applyGithubReturn(current)) return;
   panel.classList.remove('identity-feishu-page');
+  if (/^#\/identity\/profile(?:$|\?|\/)/.test(location.hash)) {
+    $('count').textContent = '';
+    if (typeof renderProfilePage === 'function') await renderProfilePage(panel, current);
+    else panel.replaceChildren(consoleState('个人画像暂不可用', '当前环境未加载个人画像组件。'));
+    return;
+  }
   const feishuBindings = /^#\/identity\/feishu(?:$|\?|\/)/.test(location.hash);
   panel.classList.toggle('identity-feishu-page', feishuBindings);
   if (feishuBindings) {

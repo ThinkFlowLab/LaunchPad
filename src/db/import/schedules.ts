@@ -24,7 +24,7 @@ const tables: [table: string, key: string[], columns: string, parent?: [table: s
   ['schedule_business_runs', ['id'], 'id occurrence_id workflow category state result created_at', ['schedule_occurrences', 'occurrence_id']],
   ['notification_subscriptions', ['id'], 'id tenant_id project_id principal_id spec revision state reason event_cursor created_at updated_at'],
   ['schedule_events', ['sequence'], 'sequence event_key project_id type incident payload created_at'],
-  ['notification_outbox', ['id'], 'id tenant_id project_id destination_id schedule_id occurrence_id subscription_id subscription_revision actor_id authorization logical_key incident parent_id payload state attempts manual_retries next_attempt lease lease_until last_error remote_message_id created_at sent_at'],
+  ['notification_outbox', ['id'], 'id tenant_id project_id destination_id schedule_id occurrence_id subscription_id subscription_revision actor_id authorization logical_key incident parent_id payload state attempts manual_retries next_attempt lease lease_until last_error remote_message_id created_at sent_at profile_recipient_id profile_deferred_until policy_deferred_until delivery_class'],
   ['notification_attempts', ['id'], 'id outbox_id attempt worker state error started_at finished_at authorization', ['notification_outbox', 'outbox_id']],
   ['schedule_operations', ['effect_key'], 'effect_key project_id result'],
   ['schedule_audit', ['id'], 'id project_id resource_id initiator actor_id authorization_revision revision source action detail created_at'],
@@ -51,8 +51,9 @@ export const schedulesImport: ImportStep = {
             : parent && !written[parent[0]]?.has(String(row[parent[1]])) ? `${parent[1]} ${String(row[parent[1]])} was not imported` : undefined;
         if (reason) { skipped.push({ row: id, reason }); continue; }
         keys.add(id);
-        // An attempt from before its authorization was kept has the column's default.
-        rows.push(Object.fromEntries(columns.map(column => [column, row[column] ?? (column === 'authorization' && table === 'notification_attempts' ? '{}' : null)])));
+        const defaults: Record<string, unknown> = table === 'notification_attempts' ? { authorization: '{}' }
+          : table === 'notification_outbox' ? { profile_recipient_id: null, profile_deferred_until: 0, policy_deferred_until: 0, delivery_class: 'legacy_unknown' } : {};
+        rows.push(Object.fromEntries(columns.map(column => [column, row[column] ?? (column in defaults ? defaults[column] : null)])));
       }
       return [{ table, key, sourceRows: read.length, rows, skipped }];
     });

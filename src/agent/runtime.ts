@@ -11,6 +11,7 @@ import type { ModelDelta } from './model-stream.js';
 import type { PiRoleEnvironment } from './pi.js';
 import { DEFAULT_MAX_OUTPUT_TOKENS } from '../models/catalog.js';
 import { isPaused, maintenancePaused } from '../maintenance/safe-shutdown.js';
+import { scrubProfileData } from '../identity/profile/isolation.js';
 
 export interface AgentServices {
   model: AgentModel;
@@ -209,7 +210,7 @@ export async function runAgent<T>(spec: AgentSpec<T>): Promise<T> {
   spec = { ...spec, maxOutputTokens: modelOutputTokens(model,spec.maxOutputTokens) };
   spec.redactor.add(model.key);
   const previousRun=spec.task.trace_run_id;
-  const run=await beginRun(spec.store,spec.task,spec.roleRun?.role==='qa'||spec.requestPrefix?.startsWith('acceptance:')?'acceptance':'execution',{requestPrefix:spec.requestPrefix??null,system:spec.redactor.text(spec.system),prompt:spec.redactor.text(spec.prompt),model:spec.modelTrace??{id:model.id,name:model.model,version:model.version,url:model.url},tools,maxTurns:spec.maxTurns??16,maxOutputTokens:spec.maxOutputTokens??DEFAULT_MAX_OUTPUT_TOKENS,modelAttempts:attempts,bot_version:process.env.BOT_VERSION||'unknown',policy:(await taskConfiguration(spec.store,spec.task))?.policy??await readPolicy(spec.store,String(spec.task.repository_id))});
+  const run=await beginRun(spec.store,spec.task,spec.roleRun?.role==='qa'||spec.requestPrefix?.startsWith('acceptance:')?'acceptance':'execution',{requestPrefix:spec.requestPrefix??null,system:scrubProfileData(spec.redactor.text(spec.system)),prompt:scrubProfileData(spec.redactor.text(spec.prompt)),model:spec.modelTrace??{id:model.id,name:model.model,version:model.version,url:model.url},tools,maxTurns:spec.maxTurns??16,maxOutputTokens:spec.maxOutputTokens??DEFAULT_MAX_OUTPUT_TOKENS,modelAttempts:attempts,bot_version:process.env.BOT_VERSION||'unknown',policy:(await taskConfiguration(spec.store,spec.task))?.policy??await readPolicy(spec.store,String(spec.task.repository_id))});
   spec.task.trace_run_id=run?.id;
   const services: AgentServices = {
     model, outputTokens:spec.maxOutputTokens, guard: spec.guard,
