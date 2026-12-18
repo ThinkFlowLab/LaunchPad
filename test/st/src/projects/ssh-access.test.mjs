@@ -15,7 +15,7 @@ import { DEFAULT_SSH_TUNNEL_LIMITS, SshAccess, resolveSshTunnelLimits, sshAccess
 import { configuredRedactor } from '../../../../dist/core/redaction.js';
 import { traceEvent } from '../../../../dist/tasks/trace.js';
 import { SshAgentBroker } from '../../../../runner/ssh-agent.mjs';
-import { publicKeyLine, renderSshConfig } from '../../../../runner/ssh-config.mjs';
+import { publicKeyLine, renderSshConfig, validSshGrant } from '../../../../runner/ssh-config.mjs';
 
 import { seed } from '../../../fixtures/store.mjs';
 import { copyAll, auditAll } from '../../../fixtures/identity-copies.mjs';
@@ -255,7 +255,8 @@ test('verified key-only targets hide real addresses, work for all roles, support
 
   // Register an offline relay node and insert a verified target bound to it: must refuse with ssh_relay_offline, never fall back to direct.
   await admin('/api/nodes', 'POST', { id: 'lab-node-1', name: 'Offline Relay Node', driver: 'relay' });
-  ids.relayed = 'c'.repeat(48);
+  // Force a collision: the digits of both ports are legal inside an opaque target ID.
+  ids.relayed = `c${targetPort}c${jumpPort}`.padEnd(48, 'c');
   await seed(h.store, `INSERT INTO ssh_targets(id,owner_project,alias,host,port,username,host_key_sha256,auth,sealed,route,jump_id,relay_node,allowed_roles,allow_untrusted_pr,public_key,verified,verified_at)
     VALUES(?,'101','relay-box','127.0.0.1',?,'relay',?,'key',?,'tunnel',NULL,'lab-node-1','[]',0,?,1,'2026-11-30T00:00:00Z')`,
     ids.relayed, targetPort, targetSrv.fingerprint, h.store.secrets.seal({ private_key: keys.relayed }, 'ssh-target:' + ids.relayed), sshPublicKey(keys.relayed));
@@ -284,16 +285,26 @@ test('verified key-only targets hide real addresses, work for all roles, support
   t.after(() => broker.close());
 
   // 1. All roles (dev, qa, reviewer, release) receive the exact same verified key-only targets!
+  const expectedTargets = [
+    ['direct', 'build-box', 'deploy'],
+    ['jumped', 'lab-behind', 'behind'],
+    ['untrustedAllowed', 'pr-box', 'open'],
+    ['relayed', 'relay-box', 'relay'],
+  ].map(([name, alias, username]) => ({
+    id: ids[name], alias, username, host_key_sha256: targetSrv.fingerprint, public_key: sshPublicKey(keys[name]),
+  }));
+  const { perGrant, perComputer, idleMs, lifetimeMs } = sshAccess.limits;
   for (const role of ['dev', 'qa', 'reviewer', 'release']) {
     const roleGrant = sshAccess.issue({ store: h.store, repository: '101', task: `task-${role}`, role, trusted: true, live: () => true });
     assert.ok(roleGrant, `role ${role} should receive grant`);
     assert.deepEqual(new Set(roleGrant.payload.allowed), new Set([ids.direct, ids.jumped, ids.untrustedAllowed, ids.relayed]));
     assert.equal(roleGrant.payload.targets.some(item => item.id === unverifiedId || item.id === legacyPwId), false);
-    // Grant payload NEVER exposes real IP, real ports, jump addresses, or private keys!
+    // Reject unknown fields and check every public value, without searching random tokens for decimal substrings.
+    validSshGrant(roleGrant.payload);
+    assert.deepEqual(new Set(roleGrant.payload.targets), new Set(expectedTargets));
+    assert.deepEqual(roleGrant.payload.limits, { perGrant, perComputer, idleMs, lifetimeMs });
     const serialized = JSON.stringify(roleGrant.payload);
     assert.ok(!serialized.includes('127.0.0.1'), 'grant payload leaked IP');
-    assert.ok(!serialized.includes(String(targetPort)), 'grant payload leaked target port');
-    assert.ok(!serialized.includes(String(jumpPort)), 'grant payload leaked jump port');
     assert.ok(!serialized.includes('bastion'), 'grant payload leaked jump username');
     assert.ok(!serialized.includes('PRIVATE KEY'), 'grant payload leaked private key');
     assert.equal(Object.hasOwn(roleGrant.payload, 'password'), false);
@@ -323,9 +334,14 @@ test('verified key-only targets hide real addresses, work for all roles, support
   writeFileSync(config, renderedConfig);
 
   // Verify generated ssh_config hides all real addresses/ports/jump hosts and allows port forwarding.
+  // Strip only known fixture values. Keep the rest of each command, including any endpoint arguments.
+  const fixtureValues = [...Object.values(ids), targetSrv.fingerprint, keyDir, socket, process.execPath, code];
+  const withoutFixtureValues = text => fixtureValues.reduce((value, field) => value.replaceAll(field, '<fixture>'), text);
+  const configEndpoints = withoutFixtureValues(renderedConfig);
   assert.ok(!renderedConfig.includes('127.0.0.1'), 'ssh_config leaked real IP');
-  assert.ok(!renderedConfig.includes(String(targetPort)), 'ssh_config leaked target port');
-  assert.ok(!renderedConfig.includes(String(jumpPort)), 'ssh_config leaked jump port');
+  assert.ok(!configEndpoints.includes(String(targetPort)), 'ssh_config leaked target port');
+  assert.ok(!configEndpoints.includes(String(jumpPort)), 'ssh_config leaked jump port');
+  assert.deepEqual(renderedConfig.match(/^\s*Port\s+.*$/gm)?.map(line => line.trim()), expectedTargets.map(() => 'Port 22'));
   assert.ok(!renderedConfig.includes('bastion'), 'ssh_config leaked jump user');
   assert.doesNotMatch(renderedConfig, /ClearAllForwardings/i);
   assert.match(renderedConfig, /^ {2}ServerAliveInterval 60$/m);
@@ -352,7 +368,7 @@ test('verified key-only targets hide real addresses, work for all roles, support
   const hasLeakedPort = (stderr, port) => {
     const portToken = new RegExp(`(?<!\\d)${port}(?!\\d)`);
     const explicitPort = new RegExp(`(?:\\bport\\s+|:\\s*)${port}\\b`, 'i');
-    return stderr.split(/\r?\n/).some(line => {
+    return withoutFixtureValues(stderr).split(/\r?\n/).some(line => {
       if (/SHA256:|MD5:|host key|identity file/i.test(line)) return false;
       return explicitPort.test(line)
         || (/(?:Executing proxy command|Connecting to|forward|127\.0\.0\.1|localhost)/i.test(line) && portToken.test(line));
