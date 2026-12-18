@@ -13,8 +13,9 @@ import { collectDecisionSources, type DecisionSource } from './sources.js';
 //
 // An item is shown only while what it was projected from still asks for a decision (its source is in the project's
 // current sources) and only to a caller who may read the project now: neither a closed object, nor a task that stopped
-// waiting, nor a revoked grant waits for the projection to catch up. Items that ended are history: they are listed by
-// the sequence of the event that ended them, keep no copy of the decision, and say so when the source is gone.
+// waiting, nor a revoked grant waits for the projection to catch up. Items that ended are history: they keep no copy of
+// the decision, say so when the source is gone, and are listed by when they left the reader's queue — when they ended,
+// or, for an item that is still live, when the reader's own assignment of it ended.
 
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 100;
@@ -23,30 +24,33 @@ const TERMINAL_STATUSES = ['resolved', 'superseded', 'closed', 'expired'];
 
 export type DecisionCursor =
   | { kind: 'item'; first_seen_at: Date; id: string }
+  | { kind: 'history'; at: Date; id: string }
   | { kind: 'event'; seq: string };
 
-/** The cursor a client sends back as `before`: versioned base64url of `(first_seen_at,id)`, or of `(seq)` for history. */
+/** The cursor a client sends back as `before`: versioned base64url of `(first_seen_at,id)`, of `(at,id)` for history, or of `(seq)`. */
 export function encodeDecisionCursor(cursor: DecisionCursor): string {
-  const payload = cursor.kind === 'item' ? ['i', cursor.first_seen_at.toISOString(), cursor.id] : ['e', cursor.seq];
+  const payload = cursor.kind === 'item' ? ['i', cursor.first_seen_at.toISOString(), cursor.id]
+    : cursor.kind === 'history' ? ['h', cursor.at.toISOString(), cursor.id]
+      : ['e', cursor.seq];
   return `v1.${Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url')}`;
 }
 
 /** Strictly validated: anything that is not exactly what `encodeDecisionCursor` writes is refused, never ignored. */
-export function decodeDecisionCursor(raw: unknown, kind: 'item' | 'event'): DecisionCursor {
+export function decodeDecisionCursor(raw: unknown, kind: 'item' | 'event' | 'history'): DecisionCursor {
   const invalid = (): never => fail(400, 'decision_invalid', 'before');
   if (typeof raw !== 'string' || raw.length > 512 || !/^v1\.[A-Za-z0-9_-]+$/.test(raw)) return invalid();
   let parsed: unknown;
   try { parsed = JSON.parse(Buffer.from(raw.slice(3), 'base64url').toString('utf8')); } catch { return invalid(); }
-  if (!Array.isArray(parsed) || parsed[0] !== (kind === 'item' ? 'i' : 'e')) return invalid();
-  if (kind === 'item') {
-    if (parsed.length !== 3 || typeof parsed[1] !== 'string' || typeof parsed[2] !== 'string') return invalid();
-    const at = new Date(parsed[1]);
-    if (!Number.isFinite(at.getTime()) || at.toISOString() !== parsed[1]) return invalid();
-    if (!/^[A-Za-z0-9_-]{1,64}$/.test(parsed[2])) return invalid();
-    return { kind: 'item', first_seen_at: at, id: parsed[2] };
+  if (!Array.isArray(parsed) || parsed[0] !== (kind === 'item' ? 'i' : kind === 'history' ? 'h' : 'e')) return invalid();
+  if (kind === 'event') {
+    if (parsed.length !== 2 || typeof parsed[1] !== 'string' || !/^[1-9]\d{0,18}$/.test(parsed[1])) return invalid();
+    return { kind: 'event', seq: parsed[1] };
   }
-  if (parsed.length !== 2 || typeof parsed[1] !== 'string' || !/^[1-9]\d{0,18}$/.test(parsed[1])) return invalid();
-  return { kind: 'event', seq: parsed[1] };
+  if (parsed.length !== 3 || typeof parsed[1] !== 'string' || typeof parsed[2] !== 'string') return invalid();
+  const at = new Date(parsed[1]);
+  if (!Number.isFinite(at.getTime()) || at.toISOString() !== parsed[1]) return invalid();
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(parsed[2])) return invalid();
+  return kind === 'item' ? { kind: 'item', first_seen_at: at, id: parsed[2] } : { kind: 'history', at, id: parsed[2] };
 }
 
 export type DecisionStatus = 'live' | 'active' | 'overdue' | 'history';
@@ -101,7 +105,7 @@ export function parseDecisionQuery(url: URL, input: { backlog: boolean }): Decis
   return {
     status,
     limit: parseLimit(url.searchParams.get('limit')),
-    before: before === null || before === '' ? null : decodeDecisionCursor(before, status === 'history' ? 'event' : 'item'),
+    before: before === null || before === '' ? null : decodeDecisionCursor(before, status === 'history' ? 'history' : 'item'),
     repositoryId: input.backlog ? null : parseId(url.searchParams.get('repository_id'), 'repository_id'),
     componentId: input.backlog ? parseId(url.searchParams.get('component_id'), 'component_id') : null,
     assignedTo: input.backlog ? parseId(url.searchParams.get('principal_id'), 'principal_id') : null,
@@ -113,7 +117,8 @@ interface ItemRow {
   id: string; repository_id: string; source_key: string; generation: number; source_fingerprint: string; source_type: string;
   object_number: number | null; task_id: string | null; status: string; priority: string;
   first_seen_at: Date; due_at: Date; revision: string; route_epoch: string; resolved_at: Date | null; terminal_reason: string | null;
-  terminal_seq: string | null;
+  /** When the item left the reader's history: when it ended, or when the reader's own assignment of it ended. */
+  history_at: Date | null;
 }
 
 const itemRow = (row: Record<string, unknown>): ItemRow => ({
@@ -133,7 +138,7 @@ const itemRow = (row: Record<string, unknown>): ItemRow => ({
   route_epoch: String(row.route_epoch),
   resolved_at: row.resolved_at === null || row.resolved_at === undefined ? null : new Date(row.resolved_at as string | Date),
   terminal_reason: row.terminal_reason === null || row.terminal_reason === undefined ? null : String(row.terminal_reason),
-  terminal_seq: row.terminal_seq === null || row.terminal_seq === undefined ? null : String(row.terminal_seq),
+  history_at: row.history_at === null || row.history_at === undefined ? null : new Date(row.history_at as string | Date),
 });
 
 const iso = (value: Date | null): string | null => value ? value.toISOString() : null;
@@ -154,10 +159,11 @@ interface AssignmentRow { item_id: string; principal_id: string; reason_code: st
 
 /**
  * The items a page shows, each with the card its source shows now, the routing explanation and whether the caller may
- * answer. `now` is the clock of the read's snapshot, so a page and its counts agree on what is overdue.
+ * answer. `now` is the clock of the read's snapshot, so a page and its counts agree on what is overdue. A history page
+ * also says when and why each item left the caller's queue.
  */
 async function buildItems(store: Store, user: Actor, sql: Queryable, rows: ItemRow[],
-  sources: Map<string, Map<string, DecisionSource>>, now: Date): Promise<Json[]> {
+  sources: Map<string, Map<string, DecisionSource>>, now: Date, history = false): Promise<Json[]> {
   if (!rows.length) return [];
   const ids = rows.map(row => row.id);
   const assignments = (await sql`SELECT item_id, principal_id, reason_code, assigned_by, assigned_at FROM decision_assignments
@@ -167,6 +173,21 @@ async function buildItems(store: Store, user: Actor, sql: Queryable, rows: ItemR
       assigned_by: row.assigned_by === null || row.assigned_by === undefined ? null : String(row.assigned_by),
       assigned_at: new Date(row.assigned_at as string | Date),
     } satisfies AssignmentRow));
+  // The caller's own last assignment of an item that ended: what a history row explains the item with. A reroute or a
+  // reassignment ends a row while the item itself stays live, and that item is part of the caller's history too.
+  const past = new Map<string, { reason_code: string; assigned_at: Date; ended_at: Date; ended_reason: string | null }>();
+  if (history) {
+    for (const row of await sql`SELECT DISTINCT ON (item_id) item_id, reason_code, assigned_at, ended_at, ended_reason
+      FROM decision_assignments
+      WHERE item_id = ANY(${ids}::text[]) AND principal_id = ${user.id} AND ended_at IS NOT NULL
+      ORDER BY item_id, ended_at DESC, id DESC`) {
+      past.set(String(row.item_id), {
+        reason_code: String(row.reason_code), assigned_at: new Date(row.assigned_at as string | Date),
+        ended_at: new Date(row.ended_at as string | Date),
+        ended_reason: row.ended_reason === null || row.ended_reason === undefined ? null : String(row.ended_reason),
+      });
+    }
+  }
   const components = new Map<string, { id: string; name: string }[]>();
   for (const row of await sql`SELECT c.item_id, c.component_id, p.name FROM decision_item_components c
     JOIN project_components p ON p.id = c.component_id AND p.repository_id = c.repository_id
@@ -213,6 +234,17 @@ async function buildItems(store: Store, user: Actor, sql: Queryable, rows: ItemR
       can_respond: !!source?.can_respond_directly && principalHolds(store.directory, user.id, 'tasks.write', tenant, row.repository_id),
       content_available: !!source,
     };
+    if (history) {
+      // When the item left this reader's queue and why: the item's own end, or the end of the reader's assignment of an
+      // item that is still live. Enumerated reasons only, as everywhere else.
+      const ended = past.get(row.id) ?? null;
+      durable.history = {
+        at: iso(row.history_at),
+        item_ended: terminal,
+        reason: terminal ? row.terminal_reason : ended?.ended_reason ?? null,
+        assignment: ended ? { reason_code: ended.reason_code, assigned_at: iso(ended.assigned_at), ended_at: iso(ended.ended_at), ended_reason: ended.ended_reason } : null,
+      };
+    }
     if (!source) return { ...durable, decision: null, origin: null };
     // The card as the workbench shows it; its `id` is the source id, which the item carries as `source_key`.
     const { fingerprint: _fingerprint, task_revision: _taskRevision, ...card } = source;
@@ -233,12 +265,18 @@ export async function readDecisionPage(store: Store, user: Actor, scope: Decisio
   const history = scope.status === 'history';
   return store.pg.transaction(async () => {
     const sql = store.pg.sql;
-    if (scope.before && scope.before.kind !== (history ? 'event' : 'item')) fail(400, 'decision_invalid', 'before');
+    if (scope.before && scope.before.kind !== (history ? 'history' : 'item')) fail(400, 'decision_invalid', 'before');
     const candidates = await sql`
-      SELECT DISTINCT i.id, i.repository_id, i.source_key
+      SELECT DISTINCT i.id, i.repository_id, i.source_key, i.status
       FROM decision_items i
       WHERE i.repository_id = ANY(${projects}::text[])
-        AND i.status = ANY(${(history ? TERMINAL_STATUSES : LIVE_STATUSES)}::text[])
+        ${history
+          // History is what left the reader's queue: the items that ended and, for a personal history, the live items
+          // whose assignment to that reader ended — a reroute or a reassignment ends the reader's row, not the item.
+          ? sql`AND (i.status = ANY(${TERMINAL_STATUSES}::text[])
+            ${scope.principal ? sql`OR (i.status = ANY(${LIVE_STATUSES}::text[]) AND EXISTS (SELECT 1 FROM decision_assignments a
+              WHERE a.item_id = i.id AND a.principal_id = ${scope.principal} AND a.ended_at IS NOT NULL))` : sql``})`
+          : sql`AND i.status = ANY(${LIVE_STATUSES}::text[])`}
         ${scope.repositoryId ? sql`AND i.repository_id = ${scope.repositoryId}` : sql``}
         ${scope.principal ? sql`AND EXISTS (SELECT 1 FROM decision_assignments a WHERE a.item_id = i.id AND a.principal_id = ${scope.principal}
           ${history ? sql`` : sql`AND a.ended_at IS NULL`})` : sql``}
@@ -249,8 +287,12 @@ export async function readDecisionPage(store: Store, user: Actor, scope: Decisio
           ${history ? sql`` : sql`AND a.ended_at IS NULL`})` : sql``}`;
     if (!candidates.length) return emptyPage();
 
-    const sources = history ? new Map<string, Map<string, DecisionSource>>() : await currentDecisionSources(sql, candidates.map(row => String(row.repository_id)));
-    const valid = candidates.filter(row => history || sources.get(String(row.repository_id))?.has(String(row.source_key)));
+    // An ended item stays in history whether or not its source still asks; a live one is shown only while it does, in
+    // history as everywhere else.
+    const live = (row: Record<string, unknown>) => LIVE_STATUSES.includes(String(row.status));
+    const liveProjects = [...new Set(candidates.filter(live).map(row => String(row.repository_id)))];
+    const sources = liveProjects.length ? await currentDecisionSources(sql, liveProjects) : new Map<string, Map<string, DecisionSource>>();
+    const valid = candidates.filter(row => !live(row) || sources.get(String(row.repository_id))?.has(String(row.source_key)));
     const ids = valid.map(row => String(row.id));
     if (!ids.length) return emptyPage();
 
@@ -267,19 +309,27 @@ export async function readDecisionPage(store: Store, user: Actor, scope: Decisio
 
     const page = history
       ? await sql`
-        SELECT i.id, i.repository_id, i.source_key, i.generation, i.source_fingerprint, i.source_type, i.object_number, i.task_id,
-          i.status, i.priority, i.first_seen_at, i.due_at, i.revision::text AS revision, i.route_epoch::text AS route_epoch,
-          i.resolved_at, i.terminal_reason, e.seq::text AS terminal_seq
-        FROM decision_items i
-        JOIN (SELECT item_id, max(seq) AS seq FROM decision_events WHERE item_id = ANY(${ids}::text[]) AND kind = ANY(${TERMINAL_STATUSES}::text[]) GROUP BY item_id) e ON e.item_id = i.id
-        WHERE i.id = ANY(${ids}::text[])
-          ${scope.before?.kind === 'event' ? sql`AND e.seq < ${scope.before.seq}::bigint` : sql``}
-        ORDER BY e.seq DESC
+        SELECT * FROM (
+          SELECT i.id, i.repository_id, i.source_key, i.generation, i.source_fingerprint, i.source_type, i.object_number, i.task_id,
+            i.status, i.priority, i.first_seen_at, i.due_at, i.revision::text AS revision, i.route_epoch::text AS route_epoch,
+            i.resolved_at, i.terminal_reason,
+            ${scope.principal
+              ? sql`CASE WHEN i.status = ANY(${TERMINAL_STATUSES}::text[]) THEN i.resolved_at ELSE ended.ended_at END`
+              : sql`i.resolved_at`} AS history_at
+          FROM decision_items i
+          ${scope.principal
+            ? sql`LEFT JOIN LATERAL (SELECT a.ended_at FROM decision_assignments a WHERE a.item_id = i.id AND a.principal_id = ${scope.principal}
+              AND a.ended_at IS NOT NULL ORDER BY a.ended_at DESC, a.id DESC LIMIT 1) ended ON true`
+            : sql``}
+          WHERE i.id = ANY(${ids}::text[])
+        ) page
+        ${scope.before?.kind === 'history' ? sql`WHERE (page.history_at, page.id) < (${scope.before.at}::timestamptz, ${scope.before.id})` : sql``}
+        ORDER BY page.history_at DESC NULLS LAST, page.id DESC
         LIMIT ${scope.limit + 1}`
       : await sql`
         SELECT id, repository_id, source_key, generation, source_fingerprint, source_type, object_number, task_id,
           status, priority, first_seen_at, due_at, revision::text AS revision, route_epoch::text AS route_epoch,
-          resolved_at, terminal_reason, NULL::text AS terminal_seq
+          resolved_at, terminal_reason, NULL::timestamptz AS history_at
         FROM decision_items
         WHERE id = ANY(${ids}::text[])
           ${scope.status === 'active' ? sql`AND due_at > now()` : scope.status === 'overdue' ? sql`AND due_at <= now()` : sql``}
@@ -289,10 +339,12 @@ export async function readDecisionPage(store: Store, user: Actor, scope: Decisio
     const rows = page.map(row => itemRow(row as Record<string, unknown>));
     const shown = rows.slice(0, scope.limit);
     const last = shown.at(-1);
-    const nextBefore = rows.length > scope.limit && last
-      ? encodeDecisionCursor(history ? { kind: 'event', seq: last.terminal_seq! } : { kind: 'item', first_seen_at: last.first_seen_at, id: last.id })
+    // A history row without a moment it left the queue (never written by the projection) ends the paging instead of
+    // handing back a cursor the next read would refuse.
+    const nextBefore = rows.length > scope.limit && last && (!history || last.history_at)
+      ? encodeDecisionCursor(history ? { kind: 'history', at: last.history_at!, id: last.id } : { kind: 'item', first_seen_at: last.first_seen_at, id: last.id })
       : null;
-    return { items: await buildItems(store, user, sql, shown, sources, now), total, counts, next_before: nextBefore };
+    return { items: await buildItems(store, user, sql, shown, sources, now, history), total, counts, next_before: nextBefore };
   }, { isolation: 'repeatable read', readOnly: true });
 }
 
@@ -379,16 +431,18 @@ export async function decisionEvents(store: Store, user: Actor, id: string, url:
 /**
  * The two counts a workbench shows beside its cards: every live item of the projects in scope, and the ones routed to
  * one person, per project and in all. Both are counted by item after the validity predicate, so a person who shares an
- * item with another is counted once and a badge is never the length of a page.
+ * item with another is counted once and a badge is never the length of a page. `projected` says, per project, which of
+ * the sources the workbench lists the projection has already materialized: the others are what a sync has not seen yet.
  */
 export async function decisionCounts(store: Store, input: {
   projects: readonly string[];
   principal: string;
   sources: Map<string, readonly DecisionSource[]>;
-}): Promise<{ my: number; all: number; byProject: Map<string, { my: number; all: number }> }> {
+}): Promise<{ my: number; all: number; byProject: Map<string, { my: number; all: number }>; projected: Map<string, Set<string>> }> {
   const projects = [...new Set(input.projects)];
   const byProject = new Map<string, { my: number; all: number }>();
-  const empty = { my: 0, all: 0, byProject };
+  const projected = new Map<string, Set<string>>();
+  const empty = { my: 0, all: 0, byProject, projected };
   if (!projects.length) return empty;
   const sql = store.pg.sql;
   const items = await sql`SELECT id, repository_id, source_key FROM decision_items
@@ -404,6 +458,9 @@ export async function decisionCounts(store: Store, input: {
     project.all++;
     if (mine.has(String(row.id))) { project.my++; my++; }
     byProject.set(String(row.repository_id), project);
+    const keys = projected.get(String(row.repository_id)) ?? new Set<string>();
+    keys.add(String(row.source_key));
+    projected.set(String(row.repository_id), keys);
   }
-  return { my, all: ids.length, byProject };
+  return { my, all: ids.length, byProject, projected };
 }

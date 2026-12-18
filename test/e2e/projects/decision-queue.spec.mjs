@@ -61,11 +61,19 @@ test('the personal decision queue, its badge and the project backlog (#55 slice 
     const sql = h.store.pg.sql;
     await waiting(sql, 't-dq-api', '接口退避用哪种策略？', ['api']);
     await waiting(sql, 't-dq-none', '这个项目用哪个数据库？');
+
+    // 0. Before the projection has seen them, both sources are shown as not yet routed: an inbox never hides a decision
+    // that waits for someone until the next sync, and no personal queue claims what is not routed yet.
+    await signIn(page, h.admin, 'dq-se-a', seA.password);
+    await expect(page.getByTestId('inbox-group-unrouted').locator('.wb-decision-card')).toHaveCount(2);
+    await expect(page.getByTestId('inbox-group-decisions')).toHaveCount(0);
     // The projection is asked for this project directly: the queue is what it materialized, not what a page counted.
     expect(await syncProjectDecisions(h.store, '101')).toMatchObject({ items: 2, created: 2 });
+    await page.goto(h.admin + '/#/inbox');
+    await expect(page.getByRole('heading', { name: '待处理', exact: true })).toBeVisible();
+    await expect(page.getByTestId('inbox-group-unrouted')).toHaveCount(0);
 
     // 1. The SE is shown their own item, with why it is theirs, and a badge that counts their items.
-    await signIn(page, h.admin, 'dq-se-a', seA.password);
     const group = page.getByTestId('inbox-group-decisions');
     await expect(group).toBeVisible();
     await expect(group.locator('.wb-section-count')).toHaveText('1');
