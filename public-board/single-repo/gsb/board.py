@@ -36,13 +36,14 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .collectors import parse_target_completion_date
 from .config import Config
 
 PRIORITY_OPTIONS = [
-    {"name": "P0", "label": "P0 紧急", "color": "critical"},
-    {"name": "P1", "label": "P1 高", "color": "serious"},
-    {"name": "P2", "label": "P2 中", "color": "warning"},
-    {"name": "P3", "label": "P3 低", "color": "muted"},
+    {"name": "P0", "label": "priority:P0 紧急", "color": "critical"},
+    {"name": "P1", "label": "priority:P1 高", "color": "serious"},
+    {"name": "P2", "label": "priority:P2 中", "color": "warning"},
+    {"name": "P3", "label": "priority:P3 低", "color": "muted"},
 ]
 DEFAULT_STATUS_OPTIONS = [
     {"name": "待处理", "color": "s1", "limit": None, "description": "已进入看板、还没人动手"},
@@ -77,6 +78,34 @@ def _parse_ts(value: str | None) -> float:
         return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
     except ValueError:
         return 0.0
+
+
+PRIORITY_ORDER = ("P0", "P1", "P2", "P3")
+LEGACY_PRIORITY_MAP = {
+    "bug/p0": "P0",
+    "bug/p1": "P1",
+    "priority/major": "P1",
+    "bug/p2": "P2",
+    "bug/p3": "P3",
+}
+
+
+def priority_from_labels(labels: list | None) -> str | None:
+    """Derive P0..P3 from GitHub labels (`priority:P0..P3`, with legacy fallback)."""
+    found: set[str] = set()
+    for label in labels or []:
+        name = label if isinstance(label, str) else (label.get("name") if isinstance(label, dict) else None)
+        if not name:
+            continue
+        low = name.lower()
+        if low.startswith("priority:p") and low[10:] in ("0", "1", "2", "3"):
+            found.add("P" + low[10:])
+        elif low in LEGACY_PRIORITY_MAP:
+            found.add(LEGACY_PRIORITY_MAP[low])
+    for level in PRIORITY_ORDER:
+        if level in found:
+            return level
+    return None
 
 
 class BoardError(ValueError):
@@ -169,7 +198,10 @@ class BoardStore:
                 stored = self.state["items"].get(item["id"], {})
                 item["status"] = stored.get("status")
                 item["status_by"] = stored.get("status_by")
-                item["priority"] = stored.get("priority")
+                if stored.get("priority_by") == "manual":
+                    item["priority"] = stored.get("priority")
+                else:
+                    item["priority"] = stored.get("priority") or priority_from_labels(item.get("labels"))
                 item["iteration"] = stored.get("iteration")
                 item["note"] = stored.get("note")
                 item["order"] = stored.get("order")
@@ -182,7 +214,7 @@ class BoardStore:
                 "rules": self.state["rules"],
                 "columns": self._columns(items),
                 "items": items,
-                "facets": self._facets(items),
+                "facets": self._facets(items, snapshot),
                 "aliases": self.state["aliases"],
                 "history": list(reversed(self.state["history"][-40:])),
                 "updated_at": self.state["updated_at"],
@@ -226,6 +258,7 @@ class BoardStore:
             "url": issue["url"], "state": issue["state"], "author": issue.get("author"), "labels": issue.get("labels") or [],
             "assignees": issue.get("assignees") or [], "milestone": issue.get("milestone"), "comments": issue.get("comments", 0),
             "created_at": issue.get("created_at"), "updated_at": issue.get("updated_at"), "closed_at": issue.get("closed_at"),
+            "target_completion_date": issue.get("target_completion_date") or parse_target_completion_date(issue.get("body")),
             "age_days": issue.get("age_days"), "idle_days": issue.get("idle_days"),
             "linked": linked_prs, "draft": False, "review_decision": None, "ci_state": None, "merged": False,
         }
@@ -238,7 +271,8 @@ class BoardStore:
             "state": "closed" if pr.get("state") == "closed" or merged else "open", "author": pr.get("author"),
             "labels": pr.get("labels") or [], "assignees": pr.get("assignees") or [], "milestone": None,
             "comments": pr.get("comments", 0), "created_at": pr.get("created_at"), "updated_at": pr.get("updated_at"),
-            "closed_at": pr.get("merged_at") or pr.get("closed_at"), "age_days": pr.get("age_days"), "idle_days": pr.get("idle_days"),
+            "closed_at": pr.get("merged_at") or pr.get("closed_at"), "target_completion_date": None,
+            "age_days": pr.get("age_days"), "idle_days": pr.get("idle_days"),
             "linked": [{"number": n, "kind": "issue"} for n in pr.get("linked_issues") or []],
             "draft": bool(pr.get("draft")), "review_decision": pr.get("review_decision"),
             "ci_state": (pr.get("ci") or {}).get("state"), "merged": merged, "head": pr.get("head"), "base": pr.get("base"),
@@ -300,11 +334,17 @@ class BoardStore:
             columns.insert(0, {"name": None, "label": "未分类", "count": len(orphans), "items": [c["id"] for c in orphans]})
         return columns
 
-    def _facets(self, items: list[dict]) -> dict:
+    def _facets(self, items: list[dict], snapshot: dict | None = None) -> dict:
         def uniq(values):
             return sorted({v for v in values if v}, key=str.casefold)
+        issues_data = (((snapshot or {}).get("sections") or {}).get("issues") or {}).get("data") or {}
+        catalog = issues_data.get("label_catalog") or (
+            [l.get("name") for l in (issues_data.get("labels") or []) if isinstance(l, dict)]
+            + list(issues_data.get("unused_labels") or [])
+        )
         return {
             "labels": uniq(l["name"] for i in items for l in i["labels"]),
+            "repo_labels": uniq(catalog),
             "assignees": uniq(a for i in items for a in i["assignees"]),
             "authors": uniq(i["author"] for i in items),
             "milestones": uniq(i["milestone"] for i in items),
@@ -346,6 +386,7 @@ class BoardStore:
                 if stored.get("priority") != priority:
                     self._record("priority", item_id, {"from": stored.get("priority"), "to": priority})
                 stored["priority"] = priority
+                stored["priority_by"] = "manual"
             if "iteration" in changes:
                 iteration = self._clean_text(changes["iteration"], 40)
                 if stored.get("iteration") != iteration:

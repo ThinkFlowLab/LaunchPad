@@ -1,0 +1,371 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import vm from 'node:vm';
+
+function createLocalBoardHarness({ boardItems, repoLabels = ['bug', 'docs', 'priority:P0', 'priority:P1'], details = {} } = {}) {
+  const code = readFileSync(resolve('public-board/single-repo/static/board-local.js'), 'utf8');
+  const fetchCalls = [];
+  const storage = new Map();
+  const windowObj = {};
+  const sandbox = {
+    window: windowObj,
+    localStorage: {
+      getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+      setItem: (k, v) => { storage.set(k, String(v)); },
+      removeItem: (k) => { storage.delete(k); },
+    },
+    AbortController,
+    setTimeout,
+    clearTimeout,
+    encodeURIComponent,
+    Date,
+    Math,
+    Number,
+    Set,
+    Map,
+    Array,
+    Object,
+    JSON,
+    fetch: async (url, opts) => {
+      fetchCalls.push({ url, cache: opts?.cache });
+      if (url.startsWith('./data/board.json')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            repo: 'octo/hello',
+            snapshot_generated_at: '2026-12-18T00:00:00Z',
+            fields: {
+              status: {
+                options: [
+                  { name: '待处理', color: 's1', limit: null, description: '' },
+                  { name: '进行中', color: 's4', limit: 6, description: '' },
+                  { name: '评审中', color: 's7', limit: null, description: '' },
+                  { name: '已完成', color: 's3', limit: null, description: '' },
+                ],
+              },
+              priority: { options: [{ name: 'P0', label: 'priority:P0', color: 'critical' }, { name: 'P1', label: 'priority:P1', color: 'serious' }, { name: 'P2', label: 'priority:P2', color: 'warning' }, { name: 'P3', label: 'priority:P3', color: 'muted' }] },
+              iterations: [],
+            },
+            rules: {
+              default_status: '待处理',
+              doing_status: '进行中',
+              review_status: '评审中',
+              done_status: '已完成',
+              closed_to_done: true,
+              reopened_to_default: true,
+              linked_pr_to_review: true,
+              assigned_to_doing: true,
+              include_prs: true,
+              closed_window_days: 30,
+            },
+            facets: { repo_labels: repoLabels },
+            items: structuredClone(boardItems || []),
+          }),
+        };
+      }
+      if (url.startsWith('./data/details.json')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => structuredClone(details),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+  };
+  vm.runInNewContext(code, sandbox, { filename: 'board-local.js' });
+  return { localBoard: windowObj.GSBLocalBoard, fetchCalls, storage };
+}
+
+function loadBoardHelpers({ fetchImpl } = {}) {
+  const code = readFileSync(resolve('public-board/single-repo/static/board.js'), 'utf8');
+  const storage = new Map();
+  const listeners = new Map();
+  const documentStub = {
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener: (type, fn) => {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+  };
+  const windowObj = {
+    GSB: {
+      esc: (s) => String(s ?? ''),
+      ago: () => '刚刚',
+      days: () => '1 天',
+      date: () => '2026/12/18',
+      n: (v) => String(v),
+      badge: (t) => t,
+      labelChips: () => '',
+      link: (_h, t) => t,
+      codeify: (s) => s,
+      conclusionBadge: (c) => c,
+      tip: () => '',
+      empty: (t) => t,
+      snapshot: () => null,
+      manifest: () => null,
+      ageBucketOf: () => 0,
+      ageFilter: () => ({ issues: null, prs: null }),
+    },
+    GSBLocalBoard: { request: async () => ({}) },
+    confirm: () => false,
+  };
+  const sandbox = {
+    window: windowObj,
+    document: documentStub,
+    localStorage: {
+      getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+      setItem: (k, v) => { storage.set(k, String(v)); },
+      removeItem: (k) => { storage.delete(k); },
+    },
+    fetch: fetchImpl || (async () => { throw new Error('unexpected fetch'); }),
+    Date,
+    Math,
+    Number,
+    Set,
+    Map,
+    Array,
+    Object,
+    JSON,
+    URL,
+    Blob: class {},
+    setTimeout,
+    clearTimeout,
+    console,
+  };
+  vm.runInNewContext(code, sandbox, { filename: 'board.js' });
+  return { board: windowObj.GSBBoard, storage };
+}
+
+test('GSBLocalBoard preserves lazy loading, derives priority from labels, persists synced overlay until newer snapshot, and never exports PAT', async () => {
+  const nowIso = new Date().toISOString();
+  const t1 = new Date(Date.now() - 3600_000).toISOString();
+  const t2 = new Date(Date.now() - 1800_000).toISOString();
+  const t3 = new Date(Date.now() - 60_000).toISOString();
+  const baseIssue = {
+    id: 'issue:7',
+    kind: 'issue',
+    number: 7,
+    title: 'Direct edit target',
+    url: 'https://github.com/octo/hello/issues/7',
+    state: 'open',
+    author: 'alice',
+    labels: [{ name: 'perf', color: '0e8a16' }, { name: 'priority:P2', color: 'fbca04' }],
+    assignees: ['alice'],
+    milestone: 'v0.9',
+    comments: 1,
+    created_at: t1,
+    updated_at: t1,
+    closed_at: null,
+    target_completion_date: '2026-12-20',
+    linked: [],
+  };
+  const { localBoard, fetchCalls, storage } = createLocalBoardHarness({
+    boardItems: [baseIssue],
+    repoLabels: ['bug', 'docs', 'perf', 'priority:P0', 'priority:P1', 'priority:P2'],
+    details: { 'issue:7': { body: 'Original body', cross_references: [] } },
+  });
+
+  // Store a user PAT under its isolated key; verify export() never exposes it.
+  const secretPat = 'github_pat_local_only_never_export_999';
+  storage.set('gsb.github.pat.v1', secretPat);
+
+  const makeSnap = (updatedAt, extra = {}) => ({
+    repo: 'octo/hello',
+    generated_at: updatedAt,
+    sections: {
+      issues: {
+        status: 'ok',
+        data: {
+          open_count: 1,
+          unassigned_count: 0,
+          unlabeled_count: 0,
+          label_catalog: ['bug', 'docs', 'perf', 'priority:P0', 'priority:P1', 'priority:P2'],
+          labels: [{ name: 'perf', count: 1, color: '0e8a16' }, { name: 'priority:P2', count: 1, color: 'fbca04' }],
+          unused_labels: ['bug', 'docs', 'priority:P0', 'priority:P1'],
+          assignee_load: [{ login: 'alice', count: 1 }],
+          milestones: [{ name: 'v0.9', count: 1 }],
+          items: [{ ...baseIssue, updated_at: updatedAt, ...extra }],
+          closed_recent: [],
+          recent: [{ ...baseIssue, updated_at: updatedAt, ...extra }],
+          oldest: [{ ...baseIssue, updated_at: updatedAt, ...extra }],
+          stale: [],
+        },
+      },
+    },
+  });
+
+  const snap1 = makeSnap(t1);
+  localBoard.setSnapshot(snap1, { board_etag: 'B1', details_etag: 'D1' });
+  assert.equal(fetchCalls.length, 0, 'setSnapshot must stay strictly lazy');
+
+  // Initial board load derives priority P2 from label and passes through repo_labels.
+  const b1 = await localBoard.request('/api/board');
+  assert.equal(fetchCalls.length, 1);
+  assert.equal(b1.items[0].priority, 'P2');
+  assert.deepEqual(b1.facets.repo_labels, ['bug', 'docs', 'perf', 'priority:P0', 'priority:P1', 'priority:P2']);
+
+  // Set local manual priority first, then verify GitHub sync with clearLocalPriority overrides and clears it.
+  await localBoard.request('/api/board/items/issue:7', { method: 'POST', body: JSON.stringify({ priority: 'P3' }) });
+  const manualBoard = await localBoard.request('/api/board');
+  assert.equal(manualBoard.items[0].priority, 'P3');
+
+  // Patch from direct GitHub sync: removes priority label, adds bug, updates due date, assignees, milestone, body.
+  localBoard.patchSnapshotItem('issue:7', {
+    target_completion_date: '2026-12-28',
+    assignees: ['alice', 'bob'],
+    labels: [{ name: 'bug', color: 'd73a4a' }],
+    priority: null,
+    clearLocalPriority: true,
+    state: 'open',
+    closed_at: null,
+    milestone: 'v1.0',
+    updated_at: t2,
+    body: 'Updated body\n\n### Target Completion Date (完成时间)\n\n2026-12-28',
+  });
+
+  // Synced overlay persisted in dedicated localStorage key and NEVER leaked in export().
+  const persistedOverlay = JSON.parse(storage.get('gsb.board.synced.v1:octo/hello'));
+  assert.equal(persistedOverlay['issue:7'].target_completion_date, '2026-12-28');
+  assert.deepEqual(persistedOverlay['issue:7'].assignees, ['alice', 'bob']);
+  assert.equal(persistedOverlay['issue:7'].milestone, 'v1.0');
+  const exported = localBoard.export();
+  assert.equal(exported.includes(secretPat), false, 'GSBLocalBoard.export() must never include user PAT');
+  assert.equal(exported.includes('gsb.github.pat.v1'), false);
+
+  // Applying synced overlay to snapshot updates list data and summaries without extra fetches.
+  const fetchesBeforeApply = fetchCalls.length;
+  assert.equal(localBoard.applySyncedToSnapshot(snap1), true);
+  assert.equal(fetchCalls.length, fetchesBeforeApply);
+  const patchedRow = snap1.sections.issues.data.items[0];
+  assert.equal(patchedRow.target_completion_date, '2026-12-28');
+  assert.deepEqual(patchedRow.assignees, ['alice', 'bob']);
+  assert.equal(patchedRow.milestone, 'v1.0');
+  assert.deepEqual(patchedRow.labels.map((l) => l.name), ['bug']);
+
+  // Board payload reflects synced overlay AND clears priority when priority label was removed.
+  const b2 = await localBoard.request('/api/board');
+  assert.equal(b2.items[0].priority, null);
+  assert.equal(b2.items[0].target_completion_date, '2026-12-28');
+  assert.deepEqual(b2.items[0].assignees, ['alice', 'bob']);
+  assert.equal(b2.items[0].milestone, 'v1.0');
+
+  // Simulated browser reload with same stale snapshot (t1 <= t2) retains synced fields!
+  const snapReload = makeSnap(t1);
+  localBoard.setSnapshot(snapReload, { board_etag: 'B1', details_etag: 'D1' });
+  assert.equal(localBoard.applySyncedToSnapshot(snapReload), true);
+  assert.equal(snapReload.sections.issues.data.items[0].target_completion_date, '2026-12-28');
+  assert.deepEqual(snapReload.sections.issues.data.items[0].assignees, ['alice', 'bob']);
+
+  // Closing an issue via synced overlay moves it from open items to closed_recent.
+  localBoard.patchSnapshotItem('issue:7', {
+    state: 'closed',
+    state_reason: 'not_planned',
+    closed_at: nowIso,
+    updated_at: nowIso,
+  });
+  const snapClosed = makeSnap(t1);
+  localBoard.applySyncedToSnapshot(snapClosed);
+  assert.equal(snapClosed.sections.issues.data.items.length, 0);
+  assert.equal(snapClosed.sections.issues.data.closed_recent.length, 1);
+  assert.equal(snapClosed.sections.issues.data.open_count, 0);
+  assert.equal(snapClosed.sections.issues.data.closed_recent[0].state_reason, 'not_planned');
+
+  // Once a newer server snapshot arrives (snapTs > ovTs), the synced overlay auto-expires!
+  const futureTs = new Date(Date.now() + 60_000).toISOString();
+  const snapNewer = makeSnap(futureTs, {
+    target_completion_date: '2027-02-01',
+    assignees: ['carol'],
+    milestone: 'v2.0',
+    labels: [{ name: 'priority:P0', color: 'b60205' }],
+  });
+  localBoard.setSnapshot(snapNewer, { board_etag: 'B2', details_etag: 'D2' });
+  assert.equal(localBoard.applySyncedToSnapshot(snapNewer), false);
+  assert.equal(snapNewer.sections.issues.data.items[0].target_completion_date, '2027-02-01');
+  assert.deepEqual(structuredClone(localBoard.getSyncedOverlays()), {});
+  assert.equal(t3 < futureTs, true);
+});
+
+test('GSBBoard direct-edit helpers safely update body dates, multi-assignees, milestones, and strictly enforce api.github.com origin', async () => {
+  const fetchCalls = [];
+  const { board } = loadBoardHelpers({
+    fetchImpl: async (url, opts) => {
+      fetchCalls.push({ url, opts });
+      return { ok: true, status: 200, json: async () => ({ login: 'octo' }) };
+    },
+  });
+  const gh = board._gh;
+
+  // Body completion date parsing and surgical upsert.
+  assert.equal(gh.parseCompletionDateFromBody('Hello\n\n### Target Completion Date (完成时间)\n\n2026-12-25\n'), '2026-12-25');
+  assert.equal(gh.parseCompletionDateFromBody('### 完成时间\n\n2026-02-30'), null);
+  assert.equal(
+    gh.upsertCompletionDateInBody('### Summary\n\nKeep me intact.\n\n### Target Completion Date (完成时间)\n\n2026-12-20\n\n### Notes\n\nAlso keep.', '2026-12-30'),
+    '### Summary\n\nKeep me intact.\n\n### Target Completion Date (完成时间)\n\n2026-12-30\n\n### Notes\n\nAlso keep.',
+  );
+  assert.equal(
+    gh.upsertCompletionDateInBody('### Summary\n\nBody only.', '2026-12-31'),
+    '### Summary\n\nBody only.\n\n### Target Completion Date (完成时间)\n\n2026-12-31',
+  );
+  assert.equal(
+    gh.upsertCompletionDateInBody('### Target Completion Date (完成时间)\n\n### Next Heading', '2026-12-22'),
+    '### Target Completion Date (完成时间)\n\n2026-12-22\n\n### Next Heading',
+  );
+  assert.equal(
+    gh.upsertCompletionDateInBody('### 完成时间\n\n2026-12-20', ''),
+    '### 完成时间\n\n_No response_',
+  );
+  assert.equal(gh.upsertCompletionDateInBody('Plain body without section', ''), 'Plain body without section');
+
+  // Multi-assignee parsing preserves multiple logins without silently dropping any.
+  assert.deepEqual(structuredClone(gh.parseAssigneesInput('@alice, bob，Alice  carol')), {
+    ok: true,
+    logins: ['alice', 'bob', 'carol'],
+    bad: [],
+  });
+  assert.deepEqual(structuredClone(gh.parseAssigneesInput('')), { ok: true, logins: [], bad: [] });
+  assert.equal(gh.parseAssigneesInput('alice, bad/user!').ok, false);
+
+  // Priority label helpers.
+  assert.equal(gh.isPriorityLabel('priority:P1'), true);
+  assert.equal(gh.isPriorityLabel('bug/p0'), true);
+  assert.equal(gh.isPriorityLabel('priority/major'), true);
+  assert.equal(gh.isPriorityLabel('bug'), false);
+  assert.equal(gh.ghPriorityFromLabels([{ name: 'bug/p2' }, { name: 'priority:P0' }]), 'priority:P0');
+
+  // Closed/unlisted current milestone is kept as __current__ so untouched sync never clears it.
+  const closedMs = gh.buildMilestoneSelectHtml('v0.9-closed', [{ number: 11, title: 'v1.0' }]);
+  assert.equal(closedMs.initialVal, '__current__');
+  assert.match(closedMs.options, /value="__current__"/);
+  assert.match(closedMs.options, /v0\.9-closed（当前）/);
+
+  const openMs = gh.buildMilestoneSelectHtml('v1.0', [{ number: 11, title: 'v1.0' }, { number: 12, title: 'v2.0' }]);
+  assert.equal(openMs.initialVal, '11');
+  assert.doesNotMatch(openMs.options, /__current__/);
+
+  // ghApiJson strictly refuses non-api.github.com URLs BEFORE calling fetch (defense-in-depth against PAT leakage).
+  for (const badUrl of ['/api/auth/me', 'https://boards.example.com/api/token', 'http://api.github.com/user', 'https://evil.example/https://api.github.com/user']) {
+    await assert.rejects(() => gh.ghApiJson(badUrl, 'github_pat_secret'), /api\.github\.com/);
+  }
+  assert.equal(fetchCalls.length, 0, 'rejected non-GitHub URLs must never invoke fetch');
+
+  const user = await gh.ghApiJson('https://api.github.com/user', 'github_pat_secret');
+  assert.equal(user.login, 'octo');
+  assert.equal(fetchCalls.length, 1);
+  assert.equal(fetchCalls[0].opts.headers.Authorization, 'Bearer github_pat_secret');
+});
+
+test('single-repo static index.html keeps cache query versions aligned and app.js exposes list-view drawer trigger', () => {
+  const html = readFileSync(resolve('public-board/single-repo/static/index.html'), 'utf8');
+  const versions = [...html.matchAll(/\?v=([0-9.]+)/g)].map((m) => m[1]);
+  assert.equal(versions.length, 6);
+  assert.equal(new Set(versions).size, 1, `all static assets in index.html must share one cache version: ${versions.join(', ')}`);
+
+  const appSrc = readFileSync(resolve('public-board/single-repo/static/app.js'), 'utf8');
+  assert.match(appSrc, /data-open="issue:\$\{i\.number\}"/);
+  assert.match(appSrc, /applySyncedToSnapshot/);
+});

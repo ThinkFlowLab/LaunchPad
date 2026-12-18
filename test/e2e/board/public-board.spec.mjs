@@ -683,3 +683,269 @@ test('CI panorama displays trigger topology, expandable calendar, single workflo
     expect(errors).toEqual([]);
   } finally { for (const fn of cleanup.reverse()) await fn(); }
 });
+
+test('single-repo board supports browser-direct Issue field editing from list and Kanban views without sending PAT to control plane', async ({ page }) => {
+  const cleanup = [];
+  const f = await publicBoardFixture({ after: fn => cleanup.push(fn) });
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+
+  const fakePat = 'github_pat_e2e_browser_only_secret_8842';
+  const controlPlaneRequests = [];
+  const boardDataRequests = [];
+  const ghRequests = [];
+
+  // Stateful mock GitHub Issues behind https://api.github.com/** (browser-direct only).
+  const ghIssues = {
+    7: {
+      number: 7,
+      title: 'Direct Edit Issue Alpha',
+      html_url: 'https://github.com/octo/hello/issues/7',
+      state: 'open',
+      state_reason: null,
+      user: { login: 'alice', type: 'User' },
+      labels: [
+        { name: 'perf', color: '0e8a16' },
+        { name: 'priority:P2', color: 'fbca04' },
+      ],
+      assignees: [{ login: 'alice' }, { login: 'bob' }],
+      milestone: { number: 9, title: 'v0.9-closed', state: 'closed' },
+      comments: 2,
+      created_at: new Date(Date.now() - 2 * 86400_000).toISOString(),
+      updated_at: new Date(Date.now() - 3600_000).toISOString(),
+      closed_at: null,
+      body: '### Summary\n\nKeep original summary intact.\n\n### Target Completion Date (完成时间)\n\n2026-12-20\n\n### Extra\n\nKeep trailing section.',
+      reactions: { total_count: 0 },
+    },
+    8: {
+      number: 8,
+      title: 'Direct Edit Issue Beta',
+      html_url: 'https://github.com/octo/hello/issues/8',
+      state: 'open',
+      state_reason: null,
+      user: { login: 'carol', type: 'User' },
+      labels: [{ name: 'bug', color: 'd73a4a' }, { name: 'priority:P1', color: 'e11d21' }],
+      assignees: [],
+      milestone: null,
+      comments: 0,
+      created_at: new Date(Date.now() - 86400_000).toISOString(),
+      updated_at: new Date(Date.now() - 1800_000).toISOString(),
+      closed_at: null,
+      body: 'Beta issue description without due date.',
+      reactions: { total_count: 0 },
+    },
+  };
+  const ghRepoLabels = [
+    { name: 'bug', color: 'd73a4a' },
+    { name: 'docs', color: '0075ca' },
+    { name: 'perf', color: '0e8a16' },
+    { name: 'live-from-github', color: '5319e7' },
+    { name: 'priority:P0', color: 'b60205' },
+    { name: 'priority:P1', color: 'd93f0b' },
+    { name: 'priority:P2', color: 'fbca04' },
+    { name: 'priority:P3', color: 'cfd3d7' },
+  ];
+  const ghOpenMilestones = [
+    { number: 11, title: 'v1.0', state: 'open' },
+    { number: 12, title: 'v2.0', state: 'open' },
+  ];
+
+  await page.route('**/*', async route => {
+    const req = route.request();
+    const u = new URL(req.url());
+    if (['127.0.0.1', 'localhost'].includes(u.hostname)) {
+      controlPlaneRequests.push({
+        url: req.url(),
+        method: req.method(),
+        headers: req.headers(),
+        postData: req.postData() || '',
+      });
+      if (u.pathname.includes('/boards/octo/hello/data/')) boardDataRequests.push(req.url());
+      return route.continue();
+    }
+    if (u.origin === 'https://api.github.com') {
+      const auth = req.headers().authorization || '';
+      const rawBody = req.postData();
+      const parsedBody = rawBody ? JSON.parse(rawBody) : null;
+      ghRequests.push({ method: req.method(), path: u.pathname + u.search, auth, body: parsedBody });
+      const corsHeaders = { 'content-type': 'application/json', 'access-control-allow-origin': '*' };
+      if (req.method() === 'OPTIONS') {
+        return route.fulfill({ status: 204, headers: { ...corsHeaders, 'access-control-allow-headers': '*', 'access-control-allow-methods': 'GET,PATCH,OPTIONS' } });
+      }
+      if (u.pathname === '/user') {
+        if (auth !== `Bearer ${fakePat}`) {
+          return route.fulfill({ status: 401, headers: corsHeaders, body: JSON.stringify({ message: 'Bad credentials' }) });
+        }
+        return route.fulfill({ status: 200, headers: corsHeaders, body: JSON.stringify({ login: 'octomaintainer' }) });
+      }
+      if (u.pathname === '/repos/octo/hello/labels') {
+        const pageNum = Number(u.searchParams.get('page') || 1);
+        return route.fulfill({ status: 200, headers: corsHeaders, body: JSON.stringify(pageNum === 1 ? ghRepoLabels : []) });
+      }
+      if (u.pathname === '/repos/octo/hello/milestones') {
+        return route.fulfill({ status: 200, headers: corsHeaders, body: JSON.stringify(ghOpenMilestones) });
+      }
+      const issueMatch = /^\/repos\/octo\/hello\/issues\/(\d+)$/.exec(u.pathname);
+      if (issueMatch) {
+        const num = Number(issueMatch[1]);
+        const issue = ghIssues[num];
+        if (!issue) return route.fulfill({ status: 404, headers: corsHeaders, body: JSON.stringify({ message: 'Not Found' }) });
+        if (req.method() === 'GET') {
+          return route.fulfill({ status: 200, headers: corsHeaders, body: JSON.stringify(issue) });
+        }
+        if (req.method() === 'PATCH') {
+          if (auth !== `Bearer ${fakePat}`) {
+            return route.fulfill({ status: 401, headers: corsHeaders, body: JSON.stringify({ message: 'Bad credentials' }) });
+          }
+          if (Array.isArray(parsedBody?.assignees)) {
+            const validUsers = new Set(['alice', 'bob', 'carol', 'octomaintainer']);
+            issue.assignees = parsedBody.assignees.filter(login => validUsers.has(login.toLowerCase())).map(login => ({ login }));
+          }
+          if (Array.isArray(parsedBody?.labels)) {
+            issue.labels = parsedBody.labels.map(name => ghRepoLabels.find(l => l.name.toLowerCase() === name.toLowerCase()) || { name, color: 'ededed' });
+          }
+          if (typeof parsedBody?.body === 'string') {
+            issue.body = parsedBody.body;
+          }
+          if (parsedBody && Object.hasOwn(parsedBody, 'milestone')) {
+            issue.milestone = parsedBody.milestone == null ? null : (ghOpenMilestones.find(m => m.number === parsedBody.milestone) || null);
+          }
+          if (parsedBody?.state) {
+            issue.state = parsedBody.state;
+            issue.state_reason = parsedBody.state_reason || null;
+            issue.closed_at = parsedBody.state === 'closed' ? new Date().toISOString() : null;
+          }
+          issue.updated_at = new Date(Date.now() + 5000).toISOString();
+          return route.fulfill({ status: 200, headers: corsHeaders, body: JSON.stringify(issue) });
+        }
+      }
+      return route.fulfill({ status: 404, headers: corsHeaders, body: JSON.stringify({ message: 'Not Found' }) });
+    }
+    return route.abort();
+  });
+
+  try {
+    f.state.labels = [
+      { name: 'bug', color: 'd73a4a' },
+      { name: 'docs', color: '0075ca' },
+      { name: 'perf', color: '0e8a16' },
+      { name: 'priority:P0', color: 'b60205' },
+      { name: 'priority:P1', color: 'd93f0b' },
+      { name: 'priority:P2', color: 'fbca04' },
+    ];
+    f.state.extraIssues.push(structuredClone(ghIssues[7]), structuredClone(ghIssues[8]));
+    await f.hook('issue-direct-edit-init');
+    await f.boards.drain();
+
+    // 1. Open Issue list (table view): verify zero eager fetches for board.json / details.json and presence of compact drawer trigger.
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(`${f.boardOrigin}/boards/octo/hello/#issues`);
+    await expect(page.locator('#tab-issues')).toContainText('Direct Edit Issue Alpha');
+    await expect(page.locator('#tab-issues')).toContainText('📅 2026-12-20');
+    expect(boardDataRequests.some(u => u.includes('/data/board.json'))).toBe(false);
+    expect(boardDataRequests.some(u => u.includes('/data/details.json'))).toBe(false);
+
+    // 2. Click compact ⤢ button in table view: lazily loads board.json & details.json and opens drawer with GitHub sync panel.
+    await page.locator('#tab-issues .work-table [data-open="issue:7"]').click();
+    const drawer = page.locator('#drawer');
+    await expect(drawer).toBeVisible();
+    await expect(drawer).toContainText('Keep original summary intact.');
+    await expect(drawer).toContainText('同步到 GitHub Issue');
+    expect(boardDataRequests.some(u => /\/data\/board\.json\?v=/.test(u))).toBe(true);
+    expect(boardDataRequests.some(u => /\/data\/details\.json\?v=/.test(u))).toBe(true);
+    // Multi-assignee input preserves both existing assignees, and closed milestone stays protected as __current__.
+    await expect(drawer.locator('[data-ghfield="assignees"]')).toHaveValue('alice, bob');
+    await expect(drawer.locator('[data-ghfield="due"]')).toHaveValue('2026-12-20');
+    await expect(drawer.locator('[data-ghfield="priority"]')).toHaveValue('priority:P2');
+    await expect(drawer.locator('[data-ghfield="milestone"]')).toHaveValue('__current__');
+    await expect(drawer.locator('#gh-token-details')).toHaveAttribute('open', '');
+
+    // 3. Verify and save browser-local PAT (direct GET https://api.github.com/user).
+    await drawer.locator('#gh-token-input').fill(fakePat);
+    await drawer.locator('[data-baction="gh-test-token"]').click();
+    await expect(drawer.locator('#gh-sync-status')).toContainText('验证成功：当前认证账号 @octomaintainer');
+    await drawer.locator('[data-baction="gh-save-token"]').click();
+    await expect(drawer.locator('#gh-sync-status')).toContainText('仅保存在本浏览器');
+    await expect(drawer.locator('#gh-token-details')).not.toHaveAttribute('open', '');
+    await expect(drawer.locator('[data-ghfield="label-pick"] option[value="live-from-github"]')).toHaveCount(1);
+
+    // 4. Edit due date, priority, add carol to existing assignees, swap labels, leave closed milestone untouched, and sync to GitHub.
+    await drawer.locator('[data-ghfield="due"]').fill('2026-12-28');
+    await drawer.locator('[data-ghfield="priority"]').selectOption('priority:P0');
+    await drawer.locator('[data-ghfield="assignee-pick"]').selectOption('carol');
+    await expect(drawer.locator('[data-ghfield="assignees"]')).toHaveValue('alice, bob, carol');
+    await drawer.locator('[data-gh-rm-label="perf"]').click();
+    await drawer.locator('[data-ghfield="label-pick"]').selectOption('live-from-github');
+    await drawer.locator('[data-baction="gh-sync-issue"]').click();
+    await expect(drawer.locator('#gh-sync-status')).toContainText('✓ 已同步到 GitHub Issue #7');
+
+    const patch7 = ghRequests.filter(r => r.method === 'PATCH' && r.path === '/repos/octo/hello/issues/7').at(-1);
+    expect(patch7).toBeTruthy();
+    expect(patch7.body.assignees).toEqual(['alice', 'bob', 'carol']);
+    expect(patch7.body.labels).toEqual(['live-from-github', 'priority:P0']);
+    expect(patch7.body.body).toContain('Keep original summary intact.');
+    expect(patch7.body.body).toContain('2026-12-28');
+    expect(patch7.body.body).toContain('Keep trailing section.');
+    expect('milestone' in patch7.body).toBe(false);
+    expect('state' in patch7.body).toBe(false);
+
+    // Local board export must never contain the PAT; table view updated immediately.
+    const exportedJson = await page.evaluate(() => window.GSBLocalBoard.export());
+    expect(exportedJson).not.toContain(fakePat);
+    await expect(page.locator('#tab-issues .work-table')).toContainText('live-from-github');
+    await expect(page.locator('#tab-issues .work-table')).toContainText('alice, bob, carol');
+    await expect(page.locator('#tab-issues .work-table')).toContainText('📅 2026-12-28');
+
+    // Check zero horizontal overflow with drawer open on desktop 1440x900 and mobile 390x844.
+    for (const [width, height] of [[1440, 900], [390, 844]]) {
+      await page.setViewportSize({ width, height });
+      await nextFrames(page, 2);
+      await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), { message: `drawer-edit-${width}` }).toBe(true);
+    }
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await drawer.locator('[data-baction="close-drawer"]').click();
+
+    // 5. Reload page: table view keeps synced fields from browser overlay without eagerly fetching board.json.
+    boardDataRequests.length = 0;
+    await page.reload();
+    await expect(page.locator('#tab-issues .work-table')).toContainText('live-from-github');
+    await expect(page.locator('#tab-issues .work-table')).toContainText('alice, bob, carol');
+    await expect(page.locator('#tab-issues .work-table')).toContainText('📅 2026-12-28');
+    expect(boardDataRequests.some(u => u.includes('/data/board.json'))).toBe(false);
+
+    // 6. Switch to Kanban view, verify synced card #7, then edit Issue #8 state/milestone/partial-invalid-assignee.
+    await page.locator('#tab-issues [data-work-view="issues"] button[data-val="board"]').click();
+    const card7 = page.locator('#tab-issues .bcard[data-id="issue:7"]');
+    await expect(card7).toBeVisible();
+    await expect(card7).toContainText('priority:P0');
+    await expect(card7).toContainText('📅 2026-12-28');
+    await expect(card7).toContainText('live-from-github');
+
+    await page.locator('#tab-issues .bcard[data-id="issue:8"] [data-open="issue:8"]').click();
+    await expect(drawer).toContainText('Beta issue description without due date.');
+    await expect(drawer.locator('[data-ghfield="milestone"] option[value="11"]')).toHaveCount(1);
+    await drawer.locator('[data-ghfield="state"]').selectOption('closed:not_planned');
+    await drawer.locator('[data-ghfield="milestone"]').selectOption('11');
+    await drawer.locator('[data-ghfield="assignees"]').fill('alice, ghost-nope');
+    await drawer.locator('[data-baction="gh-sync-issue"]').click();
+    await expect(drawer.locator('#gh-sync-status')).toContainText('ghost-nope');
+
+    const patch8 = ghRequests.filter(r => r.method === 'PATCH' && r.path === '/repos/octo/hello/issues/8').at(-1);
+    expect(patch8).toBeTruthy();
+    expect(patch8.body.state).toBe('closed');
+    expect(patch8.body.state_reason).toBe('not_planned');
+    expect(patch8.body.milestone).toBe(11);
+    expect('body' in patch8.body).toBe(false);
+    await expect(drawer).toContainText('里程碑 v1.0');
+    await expect(drawer.locator('[data-ghfield="state"]')).toHaveValue('closed:not_planned');
+
+    // Hard security invariant: the user PAT must NEVER appear in any control-plane HTTP request.
+    for (const req of controlPlaneRequests) {
+      const serialized = JSON.stringify({ url: req.url, headers: req.headers, postData: req.postData });
+      expect(serialized, `control plane request must never see PAT: ${req.url}`).not.toContain(fakePat);
+    }
+    expect(errors).toEqual([]);
+  } finally {
+    for (const fn of cleanup.reverse()) await fn();
+  }
+});

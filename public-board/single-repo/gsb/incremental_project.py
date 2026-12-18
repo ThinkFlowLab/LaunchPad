@@ -10,7 +10,7 @@ import hashlib
 from .board import BoardStore
 from .ci_catalog import build_ci_panorama_and_shards
 from .ci_lanes import ZONE
-from .collectors import parse_ts, Context, collect_ci, summarize_issues, summarize_prs, days_between
+from .collectors import parse_ts, parse_target_completion_date, Context, collect_ci, summarize_issues, summarize_prs, days_between
 from .history import read_json, encode
 from .lines import PR_EVENTS, canonical_branch, configured_lines, line_of, target_of
 from .work_trend import daily_trend
@@ -140,8 +140,14 @@ def build_snapshot_bundle(sync, old_snapshot=None, *, require_shards=False):
             row["age_days"] = days_between(midnight, row.get("created_at"))
             row["idle_days"] = days_between(midnight, row.get("updated_at"))
         return rows
-    open_issues = aged(history.select("issues", lambda r: r["state"] == "open"))
-    closed_issues = aged(history.select("issues", lambda r: r["state"] == "closed" and (r.get("closed_at") or "") >= cutoff))
+    def ensure_due(rows):
+        # Backfill target_completion_date before Layout 2 strips issue bodies so historical records keep completion dates.
+        for row in rows:
+            if "target_completion_date" not in row or (row.get("target_completion_date") is None and row.get("body")):
+                row["target_completion_date"] = parse_target_completion_date(row.get("body"))
+        return rows
+    open_issues = ensure_due(aged(history.select("issues", lambda r: r["state"] == "open")))
+    closed_issues = ensure_due(aged(history.select("issues", lambda r: r["state"] == "closed" and (r.get("closed_at") or "") >= cutoff)))
     open_prs = aged(history.select("prs", lambda r: r["state"] == "open"))
     closed_prs = aged(history.select("prs", lambda r: r["state"] == "closed" and (r.get("closed_at") or "") >= cutoff))
     counts = {"closed_total": history.aggregate.get("issues:state:closed", 0)}
@@ -150,8 +156,20 @@ def build_snapshot_bundle(sync, old_snapshot=None, *, require_shards=False):
         for label, field in (("opened", "created_at"), ("closed", "closed_at")):
             prefix = "issues:" + field + ":"
             counts[f"{label}_{days}d"] = sum(v for k, v in history.aggregate.items() if k.startswith(prefix) and k[len(prefix):] >= lo)
-    labels = {label["name"]: label for issue in open_issues for label in issue.get("labels", [])}
-    issues = summarize_issues(open_issues, closed_issues, list(labels.values()), counts, cfg)
+    labels = {label["name"]: label for issue in open_issues for label in issue.get("labels", []) if isinstance(label, dict) and label.get("name")}
+    catalog = None
+    if getattr(sync, "gh", None) is not None and hasattr(sync.gh, "paginate"):
+        try:
+            fetched = sync.gh.paginate(f"/repos/{cfg.repo}/labels", max_pages=2)
+            if isinstance(fetched, list) and fetched:
+                merged = dict(labels)
+                for item in fetched:
+                    if isinstance(item, dict) and item.get("name"):
+                        merged[item["name"]] = item
+                catalog = list(merged.values())
+        except Exception:
+            catalog = None
+    issues = summarize_issues(open_issues, closed_issues, catalog if catalog is not None else list(labels.values()), counts, cfg)
     prs = summarize_prs(open_prs, closed_prs, cfg, midnight)
     # The ordinary tabs/board show current work; archived objects are retrieved
     # by shard in History. Never prune canonical records when creating previews.

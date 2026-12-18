@@ -540,8 +540,11 @@
     html += openListHeader('issues', d.items, 'Issue', STATE.views.issues === 'board' ? `看板含最近关闭的 Issue${preview}` : `${rows.length} / ${d.items.length}${preview}`, filters);
     if (STATE.views.issues === 'board') return html + boardMount('issue');
     html += `<div class="card work-table">${table('iss-all', [
-      { key: 'number', label: '#', num: true, render: (i) => link(i.url, `#${i.number}`) },
-      { key: 'title', label: '标题', render: (i) => `${link(i.url, esc(i.title))}<div class="sub">${labelChips(i.labels)}${i.milestone ? ` · ${esc(i.milestone)}` : ''}</div>` },
+      { key: 'number', label: '#', num: true, render: (i) => `<span class="issue-num-cell"><button type="button" class="icon-btn" data-open="issue:${i.number}" aria-label="查看详情 / 编辑字段 #${i.number}"${tip('查看详情 / 编辑字段')}>⤢</button>${link(i.url, `#${i.number}`)}</span>` },
+      { key: 'title', label: '标题', render: (i) => {
+        const meta = [labelChips(i.labels), i.milestone ? esc(i.milestone) : '', i.target_completion_date ? `📅 ${esc(i.target_completion_date)}` : ''].filter(Boolean).join(' · ');
+        return `${link(i.url, esc(i.title))}${meta ? `<div class="sub">${meta}</div>` : ''}`;
+      } },
       { key: 'author', label: '作者' },
       { key: 'assignees', label: '认领', render: (i) => (i.assignees.length ? esc(i.assignees.join(', ')) : '<span class="muted">—</span>'), sort: (i) => i.assignees.join(',') },
       { key: 'comments', label: '评论', num: true },
@@ -1276,6 +1279,7 @@
             STATE.deliveryLoadedAt = Date.now();
           }
           window.GSBLocalBoard?.setSnapshot(doc, manifest);
+          window.GSBLocalBoard?.applySyncedToSnapshot?.(doc);
           shouldRenderTabs = true;
         } else if (needDelivery) {
           const delivery = await fetchJson('./data/delivery-health.json', { cache: 'no-cache' }).catch(() => null);
@@ -1561,8 +1565,30 @@
     ev.preventDefault();
     sector.dispatchEvent(new MouseEvent('click', { bubbles: true }));
   });
+  function refreshIssuesView() {
+    if (!STATE.snap) return;
+    window.GSBLocalBoard?.applySyncedToSnapshot?.(STATE.snap);
+    const enabledSet = new Set(visibleTabs().map((t) => t.id));
+    if (enabledSet.has('overview')) {
+      const ovEl = $('#tab-overview');
+      if (ovEl) {
+        try { ovEl.innerHTML = renderOverview(STATE.snap); } catch (err) { console.error(err); }
+      }
+    }
+    if (enabledSet.has('issues') && STATE.views.issues !== 'board') {
+      const issEl = $('#tab-issues');
+      if (issEl) {
+        try {
+          issEl.innerHTML = renderIssues(STATE.snap.sections.issues);
+          drawTrend('issues');
+        } catch (err) {
+          console.error(err);
+        }
+      }
+    }
+  }
   // Shared helpers for the board and CI modules (static/board.js, static/board-local.js, static/ci-view.js).
-  window.GSB = { esc, ago, days, date, n, badge, labelChips, link, codeify, conclusionBadge, tip, empty, kv, CONCLUSION_NAME, refresh, snapshot: () => STATE.snap, manifest: () => STATE.manifest, ageBucketOf, AGE_BUCKETS, ageFilter: () => STATE.ageFilter, setAgeFilter };
+  window.GSB = { esc, ago, days, date, n, badge, labelChips, link, codeify, conclusionBadge, tip, empty, kv, CONCLUSION_NAME, refresh, refreshIssuesView, snapshot: () => STATE.snap, manifest: () => STATE.manifest, ageBucketOf, AGE_BUCKETS, ageFilter: () => STATE.ageFilter, setAgeFilter };
   window.GSBCiView?.bindEvents?.(() => renderCiTab);
   STATE.tab = activeTab();
   load({ force: false });

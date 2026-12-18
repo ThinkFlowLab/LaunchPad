@@ -1,15 +1,30 @@
-/* Browser-local custom fields. GitHub snapshots remain shared and read-only. */
+/* Browser-local custom fields and synced GitHub Issue overlay.
+ * GitHub snapshots remain shared and read-only; user PATs are never stored here or exported. */
 (() => {
   'use strict';
-  let snapshot, manifestDoc, state, key, storageWarning = '';
+  let snapshot, manifestDoc, state, key, syncKey, synced = {}, storageWarning = '';
   let boardData = null, boardDataVersion = null, boardInFlight = null;
   let detailsData = null, detailsDataVersion = null, detailsInFlight = null;
   const FETCH_TIMEOUT_MS = 20000;
+  const SYNCED_FIELDS = ['target_completion_date', 'assignees', 'labels', 'state', 'state_reason', 'closed_at', 'milestone', 'updated_at'];
+  const LEGACY_PRIORITY = { 'bug/p0': 'P0', 'bug/p1': 'P1', 'priority/major': 'P1', 'bug/p2': 'P2', 'bug/p3': 'P3' };
   const clone = (value) => JSON.parse(JSON.stringify(value));
   const itemId = /^(issue|pr):\d+$/;
   const text = (value, max) => (value == null ? null : String(value).trim().slice(0, max) || null);
   const now = () => new Date().toISOString();
   const base = () => ({ version: 1, repo: snapshot.repo, fields: clone(boardData.fields), rules: clone(boardData.rules), items: {}, aliases: {}, history: [] });
+
+  function priorityFromLabels(labels) {
+    const found = new Set();
+    for (const l of labels || []) {
+      const name = (typeof l === 'string' ? l : l?.name) || '';
+      const low = name.toLowerCase();
+      if (/^priority:p[0-3]$/.test(low)) found.add('P' + low.slice(-1));
+      else if (LEGACY_PRIORITY[low]) found.add(LEGACY_PRIORITY[low]);
+    }
+    for (const p of ['P0', 'P1', 'P2', 'P3']) if (found.has(p)) return p;
+    return null;
+  }
 
   function manifestRef() {
     return manifestDoc || (typeof window !== 'undefined' ? window.GSB?.manifest?.() : null) || null;
@@ -36,6 +51,18 @@
     } finally {
       clearTimeout(timer);
     }
+  }
+  function saveSynced() {
+    if (!syncKey) return;
+    try { localStorage.setItem(syncKey, JSON.stringify(synced)); } catch (e) { /* storage unavailable */ }
+  }
+  function loadSynced() {
+    synced = {};
+    if (!syncKey) return;
+    try {
+      const raw = JSON.parse(localStorage.getItem(syncKey) || '{}');
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) synced = raw;
+    } catch (e) { synced = {}; }
   }
   function ensureState() {
     if (state || !snapshot || !boardData) return;
@@ -107,7 +134,7 @@
     for (const k of Object.keys(out.rules)) if (doc.rules && k in doc.rules) out.rules[k] = k.endsWith('_status') ? text(doc.rules[k], 40) : k === 'closed_window_days' ? Math.max(1, Math.min(365, Number(doc.rules[k]) || 30)) : !!doc.rules[k];
     for (const [id, item] of Object.entries(doc.items || {}).slice(0, 10000)) {
       if (!itemId.test(id) || !item || typeof item !== 'object') continue;
-      out.items[id] = { status: text(item.status, 40), status_by: text(item.status_by, 40), status_at: text(item.status_at, 40), priority: ['P0', 'P1', 'P2', 'P3'].includes(item.priority) ? item.priority : null, iteration: text(item.iteration, 40), note: text(item.note, 2000), order: Number.isFinite(item.order) ? item.order : null };
+      out.items[id] = { status: text(item.status, 40), status_by: text(item.status_by, 40), status_at: text(item.status_at, 40), priority: ['P0', 'P1', 'P2', 'P3'].includes(item.priority) ? item.priority : null, priority_by: text(item.priority_by, 20), iteration: text(item.iteration, 40), note: text(item.note, 2000), order: Number.isFinite(item.order) ? item.order : null };
     }
     for (const [login, alias] of Object.entries(doc.aliases || {})) if (/^[a-z\d-]{1,60}$/i.test(login)) out.aliases[login] = text(alias, 60);
     out.history = Array.isArray(doc.history) ? doc.history.slice(-300).map((h) => Object.fromEntries(['at', 'kind', 'item', 'actor', 'from', 'to', 'reason'].filter((k) => typeof h[k] === 'string').map((k) => [k, h[k].slice(0, 120)]))) : [];
@@ -118,11 +145,124 @@
     catch (e) { storageWarning = '浏览器存储不可用；当前字段无法持久保存。'; if (strict) throw Error(storageWarning); }
   }
   function record(kind, id, from, to, actor = 'user') { state.history.push({ at: now(), kind, item: id, from, to, actor }); state.history = state.history.slice(-300); }
+
+  function applyOverlayToRecord(item, id) {
+    const ov = synced[id];
+    if (!ov || !item || typeof item !== 'object') return false;
+    const snapTs = item.updated_at ? new Date(item.updated_at).getTime() : 0;
+    const ovTs = ov.updated_at ? new Date(ov.updated_at).getTime() : 0;
+    if (snapTs > ovTs) {
+      delete synced[id];
+      saveSynced();
+      return false;
+    }
+    if ('target_completion_date' in ov) item.target_completion_date = ov.target_completion_date;
+    if ('assignees' in ov) item.assignees = clone(ov.assignees);
+    if ('labels' in ov) item.labels = clone(ov.labels);
+    if ('state' in ov) item.state = ov.state;
+    if ('state_reason' in ov) item.state_reason = ov.state_reason;
+    if ('closed_at' in ov) item.closed_at = ov.closed_at;
+    if ('milestone' in ov) item.milestone = ov.milestone;
+    if ('updated_at' in ov && ov.updated_at) item.updated_at = ov.updated_at;
+    return true;
+  }
+
+  function applySyncedToSnapshot(doc) {
+    const d = doc?.sections?.issues?.data;
+    if (!d || typeof d !== 'object' || !Object.keys(synced).length) return false;
+    const items = Array.isArray(d.items) ? d.items : [];
+    const closedRecent = Array.isArray(d.closed_recent) ? d.closed_recent : [];
+    const origOpenLen = items.length;
+    let changed = false;
+
+    const patchList = (list) => {
+      if (!Array.isArray(list)) return;
+      for (const row of list) {
+        if (!row || row.number == null) continue;
+        if (applyOverlayToRecord(row, `issue:${row.number}`)) changed = true;
+      }
+    };
+    patchList(items);
+    patchList(closedRecent);
+    patchList(d.recent);
+    patchList(d.oldest);
+    patchList(d.stale);
+
+    if (!changed) return false;
+
+    // Move issues whose synced state crossed open <-> closed between items and closed_recent.
+    for (let idx = items.length - 1; idx >= 0; idx -= 1) {
+      const row = items[idx];
+      if (row && row.state === 'closed') {
+        items.splice(idx, 1);
+        const existingIdx = closedRecent.findIndex((c) => c && c.number === row.number);
+        if (existingIdx >= 0) closedRecent[existingIdx] = row;
+        else closedRecent.unshift(row);
+        for (const field of ['recent', 'oldest', 'stale']) {
+          if (Array.isArray(d[field])) d[field] = d[field].filter((x) => x && x.number !== row.number);
+        }
+      }
+    }
+    for (let idx = closedRecent.length - 1; idx >= 0; idx -= 1) {
+      const row = closedRecent[idx];
+      if (row && row.state === 'open') {
+        closedRecent.splice(idx, 1);
+        if (!items.some((x) => x && x.number === row.number)) {
+          items.unshift(row);
+        }
+      }
+    }
+
+    if (typeof d.open_count === 'number') {
+      d.open_count = Math.max(0, d.open_count + (items.length - origOpenLen));
+    }
+    d.unassigned_count = items.filter((i) => !Array.isArray(i.assignees) || !i.assignees.length).length;
+    d.unlabeled_count = items.filter((i) => !Array.isArray(i.labels) || !i.labels.length).length;
+
+    const colorOf = new Map();
+    for (const l of d.labels || []) if (l?.name) colorOf.set(l.name, l.color || '');
+    const labelCounts = new Map();
+    const assigneeCounts = new Map();
+    const milestoneCounts = new Map();
+    for (const row of items) {
+      for (const l of row.labels || []) {
+        const name = typeof l === 'string' ? l : l?.name;
+        if (!name) continue;
+        labelCounts.set(name, (labelCounts.get(name) || 0) + 1);
+        if (typeof l === 'object' && l?.color && !colorOf.get(name)) colorOf.set(name, l.color);
+      }
+      for (const a of row.assignees || []) {
+        if (!a) continue;
+        assigneeCounts.set(a, (assigneeCounts.get(a) || 0) + 1);
+      }
+      const ms = row.milestone || '(无里程碑)';
+      milestoneCounts.set(ms, (milestoneCounts.get(ms) || 0) + 1);
+    }
+    d.labels = [...labelCounts.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([name, count]) => ({ name, count, color: colorOf.get(name) || null }));
+    if (Array.isArray(d.label_catalog)) {
+      d.unused_labels = d.label_catalog.filter((name) => !labelCounts.has(name)).sort();
+    }
+    d.assignee_load = [...assigneeCounts.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([login, count]) => ({ login, count }));
+    d.milestones = [...milestoneCounts.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([name, count]) => ({ name, count }));
+
+    return true;
+  }
+
   function payload(persist = true) {
     const result = clone(boardData), names = state.fields.status.options.map((o) => o.name), rules = state.rules;
     const cutoff = Date.now() - rules.closed_window_days * 86400000;
-    result.items = result.items.filter((i) => (rules.include_prs || i.kind !== 'pr') && (i.state !== 'closed' || new Date(i.closed_at).getTime() >= cutoff));
     for (const i of result.items) {
+      applyOverlayToRecord(i, i.id);
+    }
+    result.items = result.items.filter((i) => (rules.include_prs || i.kind !== 'pr') && (i.state !== 'closed' || (i.closed_at && new Date(i.closed_at).getTime() >= cutoff)));
+    for (const i of result.items) {
+      const ov = synced[i.id];
       const s = state.items[i.id] ||= {};
       let target = s.status, by = s.status_by;
       const defined = (k) => (names.includes(rules[k]) ? rules[k] : null);
@@ -137,14 +277,27 @@
         }
       }
       if (target !== s.status) { record('status', i.id, s.status, target, 'rule'); Object.assign(s, { status: target, status_by: by, status_at: now() }); }
-      Object.assign(i, { status: s.status, status_by: s.status_by, priority: s.priority || null, iteration: s.iteration || null, note: s.note || null, order: s.order ?? null });
+      const derivedPriority = priorityFromLabels(i.labels);
+      const priority = s.priority_by === 'manual'
+        ? (s.priority || null)
+        : (s.priority || (ov && 'labels' in ov ? derivedPriority : (derivedPriority || i.priority || null)));
+      Object.assign(i, { status: s.status, status_by: s.status_by, priority, iteration: s.iteration || null, note: s.note || null, order: s.order ?? null });
       const alias = (login) => (Object.hasOwn(state.aliases, login) ? state.aliases[login] || login : login);
       i.author_name = alias(i.author); i.assignee_names = i.assignees.map(alias);
     }
     result.items.sort((a, b) => (a.order ?? 1e9) - (b.order ?? 1e9) || new Date(b.updated_at) - new Date(a.updated_at));
     const uniq = (values) => [...new Set(values.filter(Boolean))].sort();
     result.fields = clone(state.fields); result.rules = clone(rules); result.aliases = clone(state.aliases); result.history = clone(state.history).reverse().slice(0, 40);
-    result.facets = { labels: uniq(result.items.flatMap((i) => i.labels.map((l) => l.name))), assignees: uniq(result.items.flatMap((i) => i.assignees)), authors: uniq(result.items.map((i) => i.author)), milestones: uniq(result.items.map((i) => i.milestone)), iterations: uniq([...state.fields.iterations, ...result.items.map((i) => i.iteration)]), priorities: ['P0', 'P1', 'P2', 'P3'], statuses: names };
+    result.facets = {
+      labels: uniq(result.items.flatMap((i) => i.labels.map((l) => l.name))),
+      repo_labels: clone(boardData?.facets?.repo_labels || []),
+      assignees: uniq(result.items.flatMap((i) => i.assignees)),
+      authors: uniq(result.items.map((i) => i.author)),
+      milestones: uniq(result.items.map((i) => i.milestone)),
+      iterations: uniq([...state.fields.iterations, ...result.items.map((i) => i.iteration)]),
+      priorities: ['P0', 'P1', 'P2', 'P3'],
+      statuses: names,
+    };
     result.counts = { total: result.items.length, issues: result.items.filter((i) => i.kind === 'issue').length, prs: result.items.filter((i) => i.kind === 'pr').length, open: result.items.filter((i) => i.state === 'open').length };
     if (persist) save(); result.storage_warning = storageWarning; return result;
   }
@@ -159,6 +312,7 @@
       if (s[field] !== cleaned) record(field, id, s[field], cleaned);
       s[field] = cleaned;
       if (field === 'status') Object.assign(s, { status_by: 'manual', status_at: now() });
+      if (field === 'priority') s.priority_by = 'manual';
       if (field === 'iteration' && cleaned && !state.fields.iterations.includes(cleaned)) state.fields.iterations.push(cleaned);
     }
   }
@@ -198,11 +352,52 @@
       save(true); return { board: payload() };
     } catch (e) { state = previous; throw e; }
   }
+  function patchSnapshotItem(id, patch) {
+    if (!snapshot || !patch || typeof patch !== 'object') return;
+    const applyToBoardItems = (items) => {
+      const item = (items || []).find((x) => x.id === id);
+      if (!item) return;
+      if ('target_completion_date' in patch) item.target_completion_date = patch.target_completion_date;
+      if ('assignees' in patch) item.assignees = clone(patch.assignees);
+      if ('labels' in patch) item.labels = clone(patch.labels);
+      if ('priority' in patch) item.priority = patch.priority;
+      if ('state' in patch) item.state = patch.state;
+      if ('state_reason' in patch) item.state_reason = patch.state_reason;
+      if ('closed_at' in patch) item.closed_at = patch.closed_at;
+      if ('milestone' in patch) item.milestone = patch.milestone;
+      if ('updated_at' in patch && patch.updated_at) item.updated_at = patch.updated_at;
+    };
+    applyToBoardItems(boardData?.items);
+    if (snapshot.board && snapshot.board !== boardData) applyToBoardItems(snapshot.board.items);
+
+    const prev = synced[id] || {};
+    const next = { ...prev };
+    for (const k of SYNCED_FIELDS) {
+      if (k in patch) next[k] = clone(patch[k]);
+    }
+    if (!next.updated_at) next.updated_at = now();
+    synced[id] = next;
+    saveSynced();
+
+    if (patch.clearLocalPriority && state?.items?.[id]) {
+      delete state.items[id].priority;
+      delete state.items[id].priority_by;
+      save(false);
+    }
+    if ('body' in patch) {
+      if (detailsData) detailsData[id] = { ...(detailsData[id] || {}), body: patch.body };
+      if (snapshot.details && snapshot.details !== detailsData) {
+        snapshot.details[id] = { ...(snapshot.details[id] || {}), body: patch.body };
+      }
+    }
+  }
   window.GSBLocalBoard = {
     setSnapshot(doc, manifest = null) {
       snapshot = doc;
       if (manifest !== undefined && manifest !== null) manifestDoc = manifest;
       const next = 'gsb.board.state.v1:' + doc.repo.toLowerCase();
+      syncKey = 'gsb.board.synced.v1:' + doc.repo.toLowerCase();
+      loadSynced();
       if (key !== next) {
         key = next;
         state = null;
@@ -234,6 +429,10 @@
       }
     },
     request,
+    patchSnapshotItem,
+    applySyncedToSnapshot,
+    getSyncedOverlays() { return clone(synced); },
+    priorityFromLabels,
     export() { ensureState(); return JSON.stringify(state || {}, null, 2); },
     import(raw) {
       if (!boardData) throw Error('看板尚未加载完成');

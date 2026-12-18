@@ -78,9 +78,32 @@ def _labels(items: list | None) -> list[dict]:
 
 
 # ----------------------------------------------------------------- issues
+TARGET_COMPLETION_DATE_RE = re.compile(
+    r"(?:^|\n)#{2,4}\s*(?:Target Completion Date(?:\s*\(完成时间\))?|完成时间)\s*\r?\n+\s*(\d{4}-\d{2}-\d{2})\b",
+    re.IGNORECASE,
+)
+
+
+def parse_target_completion_date(body: str | None) -> str | None:
+    """Extract YYYY-MM-DD under the Target Completion Date heading, or None."""
+    if not body:
+        return None
+    match = TARGET_COMPLETION_DATE_RE.search(body)
+    if not match:
+        return None
+    raw = match.group(1)
+    try:
+        datetime.strptime(raw, "%Y-%m-%d")
+    except ValueError:
+        return None
+    return raw
+
+
 def _slim_issue(item: dict, now: datetime) -> dict:
+    body = (item.get("body") or "")[:50000]
     return {
-        "body": (item.get("body") or "")[:50000],
+        "body": body,
+        "target_completion_date": parse_target_completion_date(body),
         "number": item.get("number"),
         "title": item.get("title"),
         "url": item.get("html_url"),
@@ -104,7 +127,7 @@ def summarize_issues(issues, closed_recent, catalog, counts, cfg, notes=None, tr
     for issue in issues:
         for label in issue["labels"]:
             label_counts[label["name"]] += 1
-    color_of = {l.get("name"): l.get("color") for l in catalog}
+    color_of = {l.get("name"): l.get("color") for l in catalog if isinstance(l, dict) and l.get("name")}
     labels = [{"name": name, "count": count, "color": color_of.get(name)} for name, count in label_counts.most_common()]
     unused_labels = sorted(set(color_of) - set(label_counts))
 
@@ -136,6 +159,7 @@ def summarize_issues(issues, closed_recent, catalog, counts, cfg, notes=None, tr
         "no_response_count": len(no_response),
         "labels": labels,
         "unused_labels": unused_labels,
+        "label_catalog": sorted(name for name in color_of if name),
         "aging": aging,
         "assignee_load": [{"login": k, "count": v} for k, v in assignee_load.most_common()],
         "milestones": [{"name": k, "count": v} for k, v in milestone_load.most_common()],

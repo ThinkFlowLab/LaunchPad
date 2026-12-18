@@ -460,3 +460,165 @@ with tempfile.TemporaryDirectory() as tmp:
   assert.match(out.details['issue:7'].body, /^LONG_ISSUE_MARKDOWN_BODY_/);
   assert.match(out.details['pr:12'].body, /^LONG_PR_MARKDOWN_BODY_/);
 });
+
+test('gsb parses target completion date, derives priority from labels, backfills historical issues before body strip, and exports repo label catalog', () => {
+  const script = `
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+import tempfile
+from gsb.board import BoardStore, priority_from_labels
+from gsb.collectors import parse_target_completion_date, _slim_issue
+from gsb.config import Config
+from gsb.history import History
+from gsb.incremental_project import build_snapshot_bundle
+
+now = datetime(2026, 12, 18, 10, 0, 0, tzinfo=timezone.utc)
+parse_cases = {
+    "en_zh": parse_target_completion_date("Intro\\n\\n### Target Completion Date (完成时间)\\n\\n2026-12-25\\n"),
+    "zh_only": parse_target_completion_date("## 完成时间\\r\\n2027-01-05\\r\\n"),
+    "en_only": parse_target_completion_date("#### Target Completion Date\\n2026-12-31"),
+    "invalid_cal": parse_target_completion_date("### 完成时间\\n\\n2026-02-30"),
+    "no_resp": parse_target_completion_date("### Target Completion Date (完成时间)\\n\\n_No response_"),
+    "empty": parse_target_completion_date(""),
+}
+priority_cases = {
+    "direct": priority_from_labels([{"name": "priority:P2"}]),
+    "highest": priority_from_labels([{"name": "priority:P3"}, {"name": "priority:p0"}]),
+    "legacy_major": priority_from_labels([{"name": "priority/major"}]),
+    "legacy_bug": priority_from_labels(["bug/p2", "bug"]),
+    "none": priority_from_labels([{"name": "bug"}, {"name": "docs"}]),
+}
+slim = _slim_issue({
+    "number": 99,
+    "title": "Slimmed",
+    "html_url": "https://github.com/octo/hello/issues/99",
+    "state": "open",
+    "body": "Body\\n\\n### Target Completion Date (完成时间)\\n\\n2026-12-29",
+    "labels": [{"name": "priority:P1", "color": "b60205"}],
+    "assignees": [{"login": "alice"}],
+    "created_at": "2026-12-10T00:00:00Z",
+    "updated_at": "2026-12-11T00:00:00Z",
+}, now)
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    history = History(root)
+    # Historical issue record WITHOUT target_completion_date field (pre-upgrade record)
+    history.put("issues", {
+        "number": 7, "title": "Historical issue", "url": "https://github.com/octo/hello/issues/7",
+        "state": "open", "author": "alice",
+        "labels": [{"name": "bug", "color": "d73a4a"}, {"name": "priority:P1", "color": "e11d21"}],
+        "assignees": ["bob"], "milestone": "v1.0", "comments": 1,
+        "created_at": "2026-10-01T00:00:00Z", "updated_at": "2026-10-02T00:00:00Z",
+        "closed_at": None,
+        "body": "Summary\\n\\n### Target Completion Date (完成时间)\\n\\n2026-12-24\\n",
+        "reactions": 0,
+    })
+    history.put("prs", {
+        "number": 12, "title": "PR with date heading", "url": "https://github.com/octo/hello/pull/12",
+        "state": "open", "draft": False, "author": "carol", "labels": [{"name": "bug/p2", "color": "fbca04"}], "assignees": [],
+        "requested_reviewers": [], "base": "main", "head": "fix-7", "head_repo": "octo/hello",
+        "head_sha": "a" * 40, "created_at": "2026-12-10T00:00:00Z", "updated_at": "2026-12-10T01:00:00Z",
+        "merged_at": None, "closed_at": None, "comments": 0, "review_decision": "NONE",
+        "mergeable": "MERGEABLE", "reviews": [], "ci": {"state": "success", "checks": []},
+        "linked_issues": [7], "body": "### 完成时间\\n\\n2026-12-30",
+    })
+    (root / ".sync").mkdir(parents=True, exist_ok=True)
+    (root / ".sync/supplements.json").write_text(json.dumps({
+        "day": "2026-12-18",
+        "ops": {"status": "ok", "data": {}, "notes": [], "error": None},
+    }), encoding="utf-8")
+    cfg = Config(repo="octo/hello", data_dir=root / ".data", cache_dir=root / ".cache")
+
+    class FakeGh:
+        def __init__(self, fail=False):
+            self.fail = fail
+            self.gh = None
+        def paginate(self, path, max_pages=2):
+            if self.fail:
+                raise RuntimeError("boom")
+            assert path == "/repos/octo/hello/labels"
+            return [
+                {"name": "bug", "color": "d73a4a"},
+                {"name": "unused-repo-label", "color": "0e8a16"},
+                {"name": "priority:P0", "color": "b60205"},
+            ]
+
+    def make_sync(fail=False):
+        return SimpleNamespace(
+            repo="octo/hello",
+            history=history,
+            state={},
+            settings={},
+            cfg=cfg,
+            now=now,
+            meta={
+                "description": "demo", "default_branch": "main", "language": "Python",
+                "pushed_at": "2026-12-18T00:00:00Z", "stargazers_count": 1, "forks_count": 0,
+                "license": {"spdx_id": "MIT"}, "html_url": "https://github.com/octo/hello",
+                "created_at": "2026-01-01T00:00:00Z",
+            },
+            workflow_catalog={"fetched": True, "workflows": []},
+            workflow_defs={},
+            workflows_changed=False,
+            progress=lambda: {"backfill": {"issues": {"complete": True}, "prs": {"complete": True}, "runs": {"complete": True}}},
+            gh=FakeGh(fail=fail),
+        )
+
+    snap, sidecars = build_snapshot_bundle(make_sync(fail=False))
+    snap_fallback, sidecars_fallback = build_snapshot_bundle(make_sync(fail=True))
+
+    # Manual priority override takes precedence over label-derived priority.
+    store = BoardStore(cfg, persist=False)
+    store.update_item("issue:7", {"priority": "P3"})
+    manual_board = store.payload(snap)
+
+    print(json.dumps({
+        "parse_cases": parse_cases,
+        "priority_cases": priority_cases,
+        "slim_due": slim["target_completion_date"],
+        "snap_issue": snap["sections"]["issues"]["data"]["items"][0],
+        "label_catalog": snap["sections"]["issues"]["data"]["label_catalog"],
+        "board_items": sidecars["data/board.json"]["items"],
+        "board_repo_labels": sidecars["data/board.json"]["facets"]["repo_labels"],
+        "fallback_catalog": snap_fallback["sections"]["issues"]["data"]["label_catalog"],
+        "fallback_repo_labels": sidecars_fallback["data/board.json"]["facets"]["repo_labels"],
+        "manual_issue_priority": [i for i in manual_board["items"] if i["id"] == "issue:7"][0]["priority"],
+    }))
+`;
+
+  const out = runPython(script, {});
+  assert.deepEqual(out.parse_cases, {
+    en_zh: '2026-12-25',
+    zh_only: '2027-01-05',
+    en_only: '2026-12-31',
+    invalid_cal: null,
+    no_resp: null,
+    empty: null,
+  });
+  assert.deepEqual(out.priority_cases, {
+    direct: 'P2',
+    highest: 'P0',
+    legacy_major: 'P1',
+    legacy_bug: 'P2',
+    none: null,
+  });
+  assert.equal(out.slim_due, '2026-12-29');
+  // Historical issue kept target_completion_date while body was stripped from snapshot.json.
+  assert.equal('body' in out.snap_issue, false);
+  assert.equal(out.snap_issue.target_completion_date, '2026-12-24');
+  assert.deepEqual(out.label_catalog, ['bug', 'priority:P0', 'priority:P1', 'unused-repo-label']);
+  assert.deepEqual(out.board_repo_labels, ['bug', 'priority:P0', 'priority:P1', 'unused-repo-label']);
+  const issueCard = out.board_items.find(i => i.id === 'issue:7');
+  const prCard = out.board_items.find(i => i.id === 'pr:12');
+  assert.equal(issueCard.target_completion_date, '2026-12-24');
+  assert.equal(issueCard.priority, 'P1');
+  assert.equal(prCard.target_completion_date, null);
+  assert.equal(prCard.priority, 'P2');
+  // Failed /labels fetch smoothly falls back to open issue labels.
+  assert.deepEqual(out.fallback_catalog, ['bug', 'priority:P1']);
+  assert.deepEqual(out.fallback_repo_labels, ['bug', 'priority:P1']);
+  // Manual priority override wins over label-derived priority.
+  assert.equal(out.manual_issue_priority, 'P3');
+});

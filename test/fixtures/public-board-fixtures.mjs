@@ -20,7 +20,7 @@ export async function publicBoardFixture(t, collector, options = {}, extraServer
   const defaultBlobBuf = Buffer.from(defaultBlobContent, 'utf8');
   const defaultBlobSha = createHash('sha1').update(`blob ${defaultBlobBuf.length}\0`).update(defaultBlobBuf).digest('hex');
   const state = { stars: 1, private: false, requests: [], tokens: 0, revoked: 0, fail: false, runs: true,
-    extraRuns: [], extraIssues: [], jobs: {}, checkRuns: {}, artifacts: {}, blobs: {},
+    extraRuns: [], extraIssues: [], labels: [], jobs: {}, checkRuns: {}, artifacts: {}, blobs: {},
     workflows: null, workflowFiles: null, requiredChecks: null,
     git: {
       commitSha: 'a'.repeat(40),
@@ -107,6 +107,7 @@ export async function publicBoardFixture(t, collector, options = {}, extraServer
     }
     if (path.endsWith('/actions/artifacts')) return send(200, { total_count: 0, artifacts: [] });
     if (path.endsWith('/issues')) return send(200, state.extraIssues || []);
+    if (path.endsWith('/labels')) return send(200, state.labels || []);
     if (path.endsWith('/pulls') || path.endsWith('/contributors') || path.endsWith('/releases') || path.endsWith('/branches') || path.endsWith('/commits')) return send(200, []);
     if (state.git) {
       if (path.endsWith('/git/ref/heads/main')) return send(200, { object: { sha: state.git.commitSha } });
