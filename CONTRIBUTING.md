@@ -42,7 +42,7 @@ npm ci --prefix runner --omit=dev --ignore-scripts
 ### 常用检查命令
 
 ```sh
-# 1. TypeScript 类型检查 + 运行时 JS 语法与 Pi 版本一致性检查
+# 1. TypeScript 类型检查 + 运行时 JS 语法、Pi 版本一致性与迁移版本前缀唯一性检查
 npm run check
 
 # 2. 构建并运行全部单元与进程内集成测试
@@ -68,6 +68,7 @@ npm run test:e2e
 - 复现 PR 或合并队列的一片 E2E 可用 `BOT_E2E_SHARD=1/2 npm run test:e2e` 或 `BOT_E2E_SHARD=2/2 npm run test:e2e`。不同片在独立工作树运行，避免覆盖构建和浏览器产物。不设置该变量时仍跑全量。
 - PostgreSQL：`npm test` 和浏览器 E2E（`test/e2e/global-setup.mjs`）开跑前都用 Docker 起一个临时 PostgreSQL 容器（`launchpad-test-pg-*`，数据放 tmpfs，结束即删），按 `db/migrations/` 为控制面和 manager 各建一个模板库，整轮共用；需要数据库的测试用 `test/fixtures/postgres.mjs` 的 `testDatabase(t)` 从模板克隆一个独立库。已有 PostgreSQL 服务（如 CI 的服务容器）时设置 `BOT_TEST_DATABASE_URL` 指向它（超级用户连接 `postgres` 库），测试只在上面建删自己的模板库；既没有 Docker 也没有这个变量时，只有需要数据库的测试失败并说明原因。构造 `Store` 的测试一律用 `test/fixtures/store.mjs` 的 `await openStore(path, key)`，不直接 `new Store(...)`：每个 `Store` 克隆一个独立库，同一文件路径再次打开回到同一个库（模拟重启），子进程要打开同一个 `Store` 时用 `storeDatabaseUrl(path)` 取库地址。运行时没有 SQLite 副本。旧测试造数可用 `await seed(store, sql, ...参数)`，由测试适配层转换后写入 PostgreSQL。新测试优先直接使用 `store.pg.sql` 的异步查询，尤其是与 HTTP 服务共用主线程的浏览器轮询。需要原子性的多条写入使用异步事务，等待事务完成后再断言。清理夹具先 `await store.closeAsync()`，再移除目录。E2E 用例不传 `t`，库在同一 worker 的下一个用例要库时删除（Playwright 的一个 worker 同时只跑一个用例）。单独运行某个测试文件（`node --test <文件>`）时，第一个需要数据库的测试会为本进程起一个 PostgreSQL 容器，进程退出时删除。测试用 `t.mock.timers` 模拟 `setInterval` 时，要在 `Store` 关闭前 `t.mock.timers.reset()`：PostgreSQL 的 LISTEN 连接用真实的 `setInterval` 保活，被模拟的 `clearInterval` 清不掉它，测试进程会一直不退出。
 - `npm run check` 包含 `scripts/check-floating-promises.mjs`：`src/` 和 `manager/*.mjs` 里丢弃 Promise 的语句（没有 `await`、`return`，也不是 `void … .catch(…)`）直接报错。postgres.js 的查询在被 `await` 之前根本不会发出，这类遗漏不能留给检视。
+- `npm run check` 包含 `scripts/check-migrations.mjs`：只读扫描 `db/migrations/` 下各目标目录（`control`、`manager`），按与 `src/db/migrate.ts` 相同的 `NNNN_<lowercase_name>.sql` 规则校验四位版本前缀在同一目标目录内唯一。并行 PR 选中相同编号、合入后启动迁移才会报 `two migrations share version N` 时，该检查会在合入前报出重复的目录与冲突文件名并失败；它不要求版本连续，允许存在空号。
 
 ### 测试分层与编写约定
 

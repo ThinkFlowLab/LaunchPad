@@ -9,7 +9,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json && npm run build --workspace=bot-public-dashboard",
-    "check": "tsc -p tsconfig.json --noEmit && node scripts/check-runtime.mjs && node scripts/check-floating-promises.mjs",
+    "check": "tsc -p tsconfig.json --noEmit && node scripts/check-runtime.mjs && node scripts/check-floating-promises.mjs && node scripts/check-migrations.mjs",
     "start": "node dist/main.js",
     "test": "npm run build && node test/framework/test-sets.mjs",
     "test:e2e": "npm run build && playwright test -c test/e2e/playwright.config.mjs",
