@@ -16,6 +16,7 @@ async function render(quiet = false) {
   const pageTab = tab;
   const request=++renderVersion, taskTab = !!taskKinds[tab], isIdentity = tab === 'identity' || tab === 'preferences';
   const identityTitle = /^#\/identity\/agent-tokens(?:$|\?|\/)/.test(location.hash) ? t('nav.agent_tokens')
+    : /^#\/identity\/profile(?:$|\?|\/)/.test(location.hash) ? t('profile.title')
     : /^#\/identity\/memory(?:$|\?|\/)/.test(location.hash) ? t('nav.personal_memory')
     : /^#\/identity\/feishu(?:$|\?|\/)/.test(location.hash) ? t('nav.feishu') : t('identity.title');
   const settingsTitle = tab === 'settings' && typeof settingsPageTitle === 'function' ? settingsPageTitle() : null;

@@ -27,7 +27,7 @@ const columns: Record<string, string> = {
   channel_sessions: 'id connector_id installation_tenant actor_tenant actor_id chat_id thread_id project_id principal_id conversation_id last_message_at context_revision connector_revision',
   channel_bind_requests: 'challenge_hash connector_id subject expires_at oauth_state principal_id session_ref binding_ref confirmation_hash consumed_at identity_id superseded_at code_hash',
   channel_oauth_links: 'state_hash challenge_hash',
-  channel_outbox: 'id connector_id idempotency_key source_event payload state attempts next_attempt last_error remote_message_id created_at',
+  channel_outbox: 'id connector_id idempotency_key source_event payload state attempts next_attempt last_error remote_message_id created_at profile_recipient_id profile_deferred_until delivery_class',
   channel_control_operations: 'id project_id receipt',
   channel_chats: 'id provider app_id installation_tenant chat_id chat_type connector_id state revision created_at last_received_at retention_days retained_after context_revision type_verified display_name',
   channel_audiences: 'chat_id revision verified_until checked_at members last_error',
@@ -104,7 +104,8 @@ export const channelsImport: ImportStep = {
       ['channel_oauth_links', ['state_hash'], row => row],
       ['channel_outbox', ['id'], row => {
         if (row.state === 'sending') { row.state = 'retry'; row.last_error = 'delivery_interrupted'; }
-        return row;
+        // Pre-profile rows stay explicitly unclassified; classifications are derived from trusted producer metadata later.
+        return { ...row, delivery_class: row.delivery_class ?? 'legacy_unknown', profile_deferred_until: row.profile_deferred_until ?? 0, profile_recipient_id: row.profile_recipient_id ?? null };
       }],
       ['channel_control_operations', ['id'], row => row],
       ['channel_chats', ['id'], row => row],

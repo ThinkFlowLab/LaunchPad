@@ -37,10 +37,12 @@ function personalSettingsNav() {
   // Pure personal settings categories, identical across every role. Organization/platform apps, storage, and external
   // executors live in System Settings (#/settings/*); Feishu conversations live in the workspace (#/conversations).
   const activeKey = /^#\/identity\/agent-tokens(?:$|\?|\/)/.test(hash) ? 'agent-tokens'
+    : /^#\/identity\/profile(?:$|\?|\/)/.test(hash) ? 'profile'
     : /^#\/identity\/memory(?:$|\?|\/)/.test(hash) ? 'memory'
     : /^#\/identity\/feishu(?:$|\?|\/)/.test(hash) ? 'feishu' : 'identity';
   const items = [
     ['identity', '#/identity', t('nav.identity')],
+    ['profile', '#/identity/profile', t('nav.profile')],
     ['feishu', '#/identity/feishu', t('nav.feishu')],
     ['memory', '#/identity/memory', t('nav.personal_memory')],
     ['agent-tokens', '#/identity/agent-tokens', t('nav.agent_tokens_personal')],

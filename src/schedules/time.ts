@@ -1,12 +1,21 @@
 import { fail } from '../core/security.js';
+import { nextAllowedTime } from '../identity/profile/quiet-hours.js';
 import type { Plan } from './types.js';
 
+const MAX_FORMATTERS = 128;
 const formatters = new Map<string, Intl.DateTimeFormat>();
 export function localParts(at: number, timezone: string): number[] {
   let f = formatters.get(timezone);
-  if (!f) {
+  if (f) {
+    formatters.delete(timezone);
+    formatters.set(timezone, f);
+  } else {
     try { f = new Intl.DateTimeFormat('en-US', { timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }); }
     catch { return fail(400, 'invalid_schedule_timezone'); }
+    if (formatters.size >= MAX_FORMATTERS) {
+      const oldest = formatters.keys().next().value;
+      if (oldest !== undefined) formatters.delete(oldest);
+    }
     formatters.set(timezone, f);
   }
   const p = Object.fromEntries(f.formatToParts(at).map(v => [v.type, v.value]));
@@ -121,12 +130,6 @@ export function previewTimes(plan: Parameters<typeof nextTime>[0], after: number
   return result;
 }
 export function quietUntil(spec: { timezone: string; quiet_start?: string; quiet_end?: string }, now: number): number {
-  if (!spec.quiet_start || !spec.quiet_end) return now;
-  const minutes = (v: string) => Number(v.slice(0, 2)) * 60 + Number(v.slice(3));
-  const start = minutes(spec.quiet_start), end = minutes(spec.quiet_end);
-  const quiet = (at: number) => { const p = localParts(at, spec.timezone), current = p[3]! * 60 + p[4]!; return start < end ? current >= start && current < end : current >= start || current < end; };
-  if (!quiet(now)) return now;
-  // UTC minute stepping handles midnight, DST gaps and folds without an ambiguous local conversion.
-  for (let at = Math.floor(now / 60000) * 60000 + 60000; at <= now + 27 * 3600000; at += 60000) if (!quiet(at)) return at;
-  return now + 27 * 3600000;
+  // Shared bounded scan (DST gaps/folds and the 8-day horizon); with no allowed window, re-evaluate in 24 hours.
+  return nextAllowedTime(now, { timezone: spec.timezone, subscription: spec }) ?? now + 24 * 3600_000;
 }

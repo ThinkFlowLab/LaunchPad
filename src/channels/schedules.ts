@@ -78,6 +78,8 @@ const timing = (row: Row): Timing => ({
   ...(row.cron ? { cron: row.cron } : row.run_at != null ? { run_at: Number(row.run_at) } : { interval_ms: Number(row.interval_ms) }),
 });
 
+type TimerLanguage = 'zh-CN' | 'en';
+
 export class ChannelSchedules {
   private readonly running = new Map<string, Promise<void>>();
   private stopped = false;
@@ -455,8 +457,16 @@ export class ChannelSchedules {
     if (row.kind === 'personal') await this.personal(row, chat, run, prompt, guard, check);
     else await this.group(row, chat, run, prompt, check);
   }
-  private frame(row: Row, prompt: string): string {
-    return `本条由本会话的定时任务「${row.name}」在 ${new Date(this.clock()).toLocaleString('zh-CN', { timeZone: row.timezone })}（${row.timezone}）触发，不是新发来的消息。请在当前权限内先完成全部数据收集与核对，再一次性给出完整最终结果（直接回复文本或通过 set_feishu_card 暂存单张卡片），不要输出“开始整理 / 先拉取数据 / 正在执行”等过程播报，也不要分多条发送；如果任务说明允许在没有需要报告的内容时保持安静，而且确实没有，请调用 stay_silent 结束，不要回复任何文字。\n\n${prompt}`;
+  /**
+   * Fixed system framing for a timer turn. Timer/plan turns never receive profile personalization (not even language),
+   * so the default presentation dictionary is zh-CN; the en dictionary exists for explicit non-profile callers.
+   */
+  private frame(row: Row, prompt: string, language: TimerLanguage = 'zh-CN'): string {
+    const name = String(row.name);
+    if (language === 'en') {
+      return `This turn was triggered by this conversation's timer "${name}" at ${new Date(this.clock()).toLocaleString('en-US', { timeZone: row.timezone })} (${row.timezone}); it is not a new message. Within the current permissions, collect and verify all data first, then give one complete final result (direct reply text or one card staged with set_feishu_card) without progress narration such as starting/loading/running or multiple messages; if the task allows staying silent when there is nothing to report and there is truly nothing, call stay_silent and reply with no text.\n\n${prompt}`;
+    }
+    return `本条由本会话的定时任务「${name}」在 ${new Date(this.clock()).toLocaleString('zh-CN', { timeZone: row.timezone })}（${row.timezone}）触发，不是新发来的消息。请在当前权限内先完成全部数据收集与核对，再一次性给出完整最终结果（直接回复文本或通过 set_feishu_card 暂存单张卡片），不要输出“开始整理 / 先拉取数据 / 正在执行”等过程播报，也不要分多条发送；如果任务说明允许在没有需要报告的内容时保持安静，而且确实没有，请调用 stay_silent 结束，不要回复任何文字。\n\n${prompt}`;
   }
   /** The owner's management assistant in a conversation of this timer, under the owner's current authority only. */
   private async personal(row: Row, chat: Row, run: string, prompt: string, guard: () => void, check: () => Promise<void>): Promise<void> {
@@ -475,7 +485,7 @@ export class ChannelSchedules {
       conversation = String(((await management.create(actor, { scope: this.host.personalScope(actor) })).conversation as Json).id);
       await channelRun(this.store, 'UPDATE channel_schedules SET conversation_id=? WHERE id=?', conversation, row.id);
     }
-    const sent = await management.send(actor, conversation, { content: this.frame(row, prompt), source_message: 'schedule:' + run }, { timer: true });
+    const sent = await management.send(actor, conversation, { content: this.frame(row, prompt), source_message: 'schedule:' + run }, { timer: true, origin: 'timer' });
     await channelRun(this.store, 'UPDATE channel_schedule_runs SET message_id=? WHERE id=?', String(sent.id), run);
     const refresh = setInterval(() => { void check().catch(() => {}); }, 1000); refresh.unref();
     try { await management.active.get(String(sent.id))?.work; } finally { clearInterval(refresh); }

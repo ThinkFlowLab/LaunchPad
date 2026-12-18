@@ -15,6 +15,7 @@ import { actor, publicActor, sessionToken, superAdmin } from './app/auth.js';
 import { createSession, createUser, endSessions, usersChanged } from './identity/users.js';
 import { sendBrowserEvidence } from './browser/evidence.js';
 import { management } from './app/management.js';
+import { profileApi } from './identity/profile/api.js';
 import { accountSwitchApi } from './app/account-switch.js';
 import { orgGithubAppsApi } from './app/org-github-apps.js';
 import { canManageAnyOrgGithubApp } from './app/account-scope.js';
@@ -520,9 +521,11 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       respond(res, 201, uploaded);
       return;
     }
+    if (path === '/api/me/profile' || path === '/api/users' || path.startsWith('/api/users/')) res.setHeader('Cache-Control', 'private, no-store');
     let input: Json = {};
     if (mutation) {
-      if (!req.headers['content-type']?.startsWith('application/json')) fail(415, 'json_required');
+      const profileRoute = path === '/api/me/profile';
+      if (!req.headers['content-type']?.startsWith('application/json') && !(profileRoute && method === 'DELETE')) fail(415, 'json_required');
       // Notes and the Manager prompt are written as administrators write them, without a size limit of their own.
       // Skill library writes accept up to 8 MiB raw files (~12 MiB JSON with base64 asset encoding).
       const noteWrite = (['PUT','POST'].includes(method) && /^\/api\/repositories\/[^/]+\/knowledge-files(?:\/[^/]+)?$/.test(path)) || method === 'PUT' && (/^\/api\/repositories\/[^/]+\/notes\/[^/]+$/.test(path) || /^\/api\/repositories\/[^/]+\/manager$/.test(path));
@@ -535,10 +538,13 @@ export function createControlPlane(options: Options, security: { trustedProxies?
         || (method === 'POST' && /^\/api\/repositories\/[^/]+\/board\/extensions\/[^/]+\/runs$/.test(path))
         || (method === 'POST' && path === '/api/management/commands');
       const secretWrite = /^\/api\/repositories\/[^/]+\/secrets(?:\/.*)?$/.test(path);
-      const raw = await body(req, noteWrite ? Infinity : boardDataWrite ? 16 * 1024 * 1024 : (skillWrite || boardExtensionWrite) ? 12 * 1024 * 1024 : secretWrite ? 8 * 1024 * 1024 : 1024 * 1024);
-      if (!raw.complete) fail(413, 'payload_too_large');
-      try { input = object(JSON.parse(raw.bytes.toString('utf8'))); }
-      catch (error) { if (error instanceof HttpError) throw error; fail(400, 'invalid_json'); }
+      const raw = await body(req, profileRoute ? 16 * 1024 : noteWrite ? Infinity : boardDataWrite ? 16 * 1024 * 1024 : (skillWrite || boardExtensionWrite) ? 12 * 1024 * 1024 : secretWrite ? 8 * 1024 * 1024 : 1024 * 1024);
+      if (!raw.complete) fail(413, profileRoute ? 'profile_payload_too_large' : 'payload_too_large');
+      if (profileRoute && method === 'DELETE' && raw.bytes.length === 0) input = {};
+      else {
+        try { input = object(JSON.parse(raw.bytes.toString('utf8'))); }
+        catch (error) { if (error instanceof HttpError) throw error; fail(400, 'invalid_json'); }
+      }
     }
     if (path === '/api/setup' && method === 'POST') {
       fields(input, ['username', 'password']);
@@ -765,6 +771,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       ?? await evalApi(store, current, method, url, input)
       ?? await consolidationApi.api(current, method, url, input)
       ?? await identityApi(store, current, sessionToken(req), method, url, input)
+      ?? await profileApi(store, user, method, url, input, sessionToken(req))
       ?? await releases.api(user, method, url, input)
       ?? await settingsApi(store, user, method, path, input, options.imageTag, options.projects?.manager, assistants)
       ?? await agentToolsApi(store, agentTools, user, method, path, input)

@@ -754,10 +754,11 @@ function initConsoleShell() {
     const link = consoleLink(href, t(key)), label = link.querySelector('span'); if (label) label.setAttribute('data-i18n', key);
     return link;
   };
+  const accountProfile = accountLink('#/identity/profile', 'nav.profile');
   const accountAgent = accountLink('#/identity/agent-tokens', 'nav.agent_tokens');
   const accountPrefs = accountLink('#/identity', 'nav.preferences'), accountSettings = accountLink('#/settings/access', 'nav.settings');
   accountSettings.id = 'console-account-settings'; accountSettings.hidden = true;
-  accountMenu.append(accountLogin, accountRole, accountAgent, accountPrefs, accountSettings, button(t('chrome.logout'), () => $('logout').click(), 'quiet console-account-signout'));
+  accountMenu.append(accountLogin, accountRole, accountProfile, accountAgent, accountPrefs, accountSettings, button(t('chrome.logout'), () => $('logout').click(), 'quiet console-account-signout'));
   identity.append(account, accountMenu);
   document.addEventListener('keydown', event => {
     if (event.key !== 'Escape' || $('console-account-menu').hidden) return;

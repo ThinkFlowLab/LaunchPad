@@ -1,3 +1,5 @@
+import { restoreSequence } from './engine.js';
+import { hasSourceTable } from './convert.js';
 import type { DatabaseSync } from 'node:sqlite';
 import type { ImportStep, ImportedTable } from './control.js';
 import { importBool, importJson, importOptionalTime, importTime, notJson, notTime } from './convert.js';
@@ -95,6 +97,35 @@ export const identityImport: ImportStep = {
       }
       return { table, key: ['user_id', column], sourceRows: rows.length, rows: written, skipped };
     };
+    // Explicit user profiles and their content-free audit (0051). Legacy SQLite files predate them; a newer source that
+    // has the tables moves them as they are (sealed profile stays encrypted, audit has only field names).
+    const profileTables: ImportedTable[] = [];
+    if (hasSourceTable(source, 'user_profiles')) {
+      const rows = all('SELECT * FROM user_profiles ORDER BY user_id'), written: Record<string, unknown>[] = [], skipped: Skips = [];
+      for (const row of rows) {
+        const created = importTime(row.created_at), updated = importTime(row.updated_at);
+        const reason = !userIds.has(String(row.user_id)) ? noUser(row)
+          : !created ? notTime('created_at', row.created_at) : !updated ? notTime('updated_at', row.updated_at) : null;
+        if (reason) { skipped.push({ row: String(row.user_id), reason }); continue; }
+        written.push({ user_id: row.user_id, schema_version: Number(row.schema_version ?? 1), revision: Number(row.revision ?? 0),
+          profile_sealed: row.profile_sealed ?? null, privacy_epoch: Number(row.privacy_epoch ?? 0), created_at: created, updated_at: updated });
+      }
+      profileTables.push({ table: 'user_profiles', key: ['user_id'], sourceRows: rows.length, rows: written, skipped });
+    }
+    if (hasSourceTable(source, 'profile_audit')) {
+      const rows = all('SELECT * FROM profile_audit ORDER BY id'), written: Record<string, unknown>[] = [], skipped: Skips = [];
+      for (const row of rows) {
+        const matches = typeof row.changed_field_names === 'string' ? importJson(row.changed_field_names) : { value: row.changed_field_names ?? [] };
+        const changed = matches?.value;
+        const created = importTime(row.created_at);
+        const reason = !matches || !Array.isArray(changed) ? notJson('changed_field_names')
+          : !created ? notTime('created_at', row.created_at) : null;
+        if (reason) { skipped.push({ row: String(row.id), reason }); continue; }
+        written.push({ id: Number(row.id), actor_id: row.actor_id, action: row.action, resource_id: row.resource_id,
+          revision: Number(row.revision), changed_field_names: changed, created_at: created });
+      }
+      profileTables.push({ table: 'profile_audit', key: ['id'], sourceRows: rows.length, rows: written, skipped });
+    }
     return [
       { table: 'users', key: ['id'], sourceRows: users.length, rows: userRows, skipped: userSkips },
       { table: 'sessions', key: ['token_hash'], sourceRows: sessions.length, rows: sessionRows, skipped: sessionSkips },
@@ -103,6 +134,10 @@ export const identityImport: ImportStep = {
       { table: 'external_identities', key: ['id'], json: ['verification_issues'], sourceRows: identities.length, rows: identityRows, skipped: identitySkips },
       delegations('project_admin_assignments', 'repository_id'),
       delegations('project_admin_organizations', 'owner_id'),
+      ...profileTables,
     ];
+  },
+  async finish(sql, source) {
+    if (hasSourceTable(source, 'profile_audit')) await restoreSequence(sql, source, 'profile_audit', 'id');
   },
 };

@@ -1,4 +1,5 @@
 import { traceSnapshot } from '../tasks/trace.js';
+import { scrubProfileData } from '../identity/profile/isolation.js';
 import type { Store, Row } from '../storage/database.js';
 import { beginModelRequest, finishModelRequest, pricingFor } from '../metrics/accounting.js';
 import { updateModelRequest } from '../models/repo.js';
@@ -143,14 +144,16 @@ async function modelRequest(input: ModelRequest): Promise<{ value: any; status: 
   const snapshot=(value:unknown,part:string)=>task.conversation_id?store.secrets.seal({snapshot:traceSnapshot(value)},'conversation-model-'+part+':'+requestLog):traceSnapshot(value);
   // A ref is saved once its file's entry is committed.
   const recordRequest=async(value:Record<string,any>)=>{
+    value=scrubProfileData(value);
     if(scope){const ref=store.trajectories.appendModelRequest(scope,requestLog,value);await store.trajectories.indexed(ref);await updateModelRequest(store,requestLog,{run_id:task.trace_run_id??null,request_ref:ref});}
     else await updateModelRequest(store,requestLog,{run_id:task.trace_run_id??null,request_snapshot:snapshot(value,'request')});
   };
   const respond=async(value:unknown)=>{
+    value=scrubProfileData(value);
     if(scope){const ref=store.trajectories.appendModelResponse(scope,requestLog,value);await store.trajectories.indexed(ref);await updateModelRequest(store,requestLog,{response_ref:ref});}
     else await updateModelRequest(store,requestLog,{response_snapshot:snapshot(value,'response')});
   };
-  await recordRequest(redactor.clean({ ...requestBody, model: model.model, [limit]: outputTokens, stream: true, stream_options: { include_usage: true } }));
+  await recordRequest(redactor.clean(scrubProfileData({ ...requestBody, model: model.model, [limit]: outputTokens, stream: true, stream_options: { include_usage: true } })));
   const controller = new AbortController();
   const abort=()=>controller.abort();
   input.executionSignal?.addEventListener('abort',abort,{once:true});
@@ -224,7 +227,7 @@ async function modelRequest(input: ModelRequest): Promise<{ value: any; status: 
     await respond({error:'guard_failed'});
     await finishModelRequest(store,requestLog,value?.usage,response.status,'guard_failed');throw error;
   }
-  await respond(redactor.clean(value));
+  await respond(redactor.clean(scrubProfileData(value)));
   if (!response.ok) {
     await finishModelRequest(store, requestLog, null, response.status, 'http_error', false);
     const error = value?.error, found = [error?.message, error, value?.message, value?.detail, value?.msg].find(item => typeof item === 'string' && item.trim());

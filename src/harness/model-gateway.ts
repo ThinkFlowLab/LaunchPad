@@ -11,6 +11,7 @@ import { Readable } from 'node:stream';
 import { normalizeResponseFraming } from './response-framing.js';
 import type { Row, Store } from '../storage/database.js';
 import { traceSnapshot } from '../tasks/trace.js';
+import { scrubProfileData } from '../identity/profile/isolation.js';
 import { networkReason, TaskError, type Redactor } from '../agent/common.js';
 import type { AgentSpec } from '../agent/runtime.js';
 import { openModel, resolveModelWireUrl, servesProject, type RuntimeModel } from '../agent/model.js';
@@ -858,14 +859,15 @@ function createRegisteredSession(options: ModelGatewaySessionOptions): Registere
         const recordedRunId = task.trace_run_id ?? runId;
         await deleteCodexEventRequests(store, recordedRunId);
         const recordRequestTrajectory = async (capturedRequest: Record<string, any>) => {
+          const scrubbed = scrubProfileData(capturedRequest);
           if (scope) {
-            const ref = store.trajectories.appendModelRequest(scope, requestLogId!, capturedRequest);
+            const ref = store.trajectories.appendModelRequest(scope, requestLogId!, scrubbed);
             await store.trajectories.indexed(ref);
             await updateModelRequest(store, requestLogId!, { run_id: recordedRunId, request_ref: ref });
           } else {
             const snap = task.conversation_id
-              ? store.secrets.seal({ snapshot: traceSnapshot(capturedRequest) }, 'conversation-model-request:' + requestLogId)
-              : traceSnapshot(capturedRequest);
+              ? store.secrets.seal({ snapshot: traceSnapshot(scrubbed) }, 'conversation-model-request:' + requestLogId)
+              : traceSnapshot(scrubbed);
             await updateModelRequest(store, requestLogId!, { run_id: recordedRunId, request_ref: null, request_snapshot: snap });
           }
         };

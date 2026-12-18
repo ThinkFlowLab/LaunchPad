@@ -17,6 +17,7 @@ import { resolvedWakeEvents } from '../storage/dispatch-payloads.js';
 import { appendHistory } from './repo/history.js';
 import { oldRow, oldRows } from './repo/shape.js';
 import { changedModelRequests } from '../models/repo.js';
+import { scrubProfileData } from '../identity/profile/isolation.js';
 
 const botVersion=(()=>{try{return process.env.BOT_VERSION||execFileSync('git',['rev-parse','HEAD'],{cwd:fileURLToPath(new URL('../../',import.meta.url)),encoding:'utf8',stdio:['ignore','pipe','ignore']}).trim();}catch{return 'unknown';}})();
 const now=()=>new Date().toISOString();
@@ -44,7 +45,7 @@ export function retainedTextArtifact(path:string,version:string,data:Buffer,expe
   return {path,version,encoding:'utf8',content,read_complete,complete,binary,sanitized,captured_blob_sha:blob(captured),content_sha256:createHash('sha256').update(captured).digest('hex'),missing_reason:!read_complete?'blob_unavailable':binary?'binary_utf8_conversion':sanitized?'sanitized_representation':!matches?'blob_hash_mismatch':null};
 }
 export function traceSnapshot(value:any){
-  const clean=traceClean(value),text=JSON.stringify(clean??null),bytes=Buffer.byteLength(text),digest=createHash('sha256').update(text).digest('hex');
+  const clean=traceClean(scrubProfileData(value)),text=JSON.stringify(clean??null),bytes=Buffer.byteLength(text),digest=createHash('sha256').update(text).digest('hex');
   // Text limits refer to raw UTF-8 content, not its JSON escaping. Valid JSON can expand sixfold.
   const artifact=clean?.encoding==='utf8'&&typeof clean.content==='string'&&typeof clean.content_sha256==='string';
   if(artifact){const contentBytes=Buffer.byteLength(clean.content),within=contentBytes<=2*1024*1024&&bytes<=16*1024*1024;
@@ -90,6 +91,7 @@ export async function auditTask(store:Store,user:string,action:string,taskId:str
  * event happened, for a caller that records it later (a queued write); a task's timeline row is dated by it.
  */
 export async function traceEvent(store:Store,taskId:string,type:string,data:any,runId?:string|null,actor='framework',causedBy:string[]=[],at?:Date):Promise<string>{
+  data=scrubProfileData(data);
   if(typeof taskId==='string'&&taskId.startsWith('dispatch:')){
     data=configuredRedactor(store).clean(data);
     const [eventId,attempt]=taskId.slice(9).split(':');

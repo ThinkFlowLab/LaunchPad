@@ -32,7 +32,7 @@ export function serviceFailureCategory(code:string):ServiceFailureCategory|null 
 }
 
 /** Public explanations contain no request data; detailed codes remain in the authenticated trace. */
-export function managementFailure(code:string):string {
+function managementFailureZh(code:string):string {
   if(code==='binding_code_invalid')return '绑定码无效，请核对控制台生成的 8 位短码（不含 0/O/1/I）后重试，或在控制台重新生成。';
   if(code==='binding_wrong_connector')return '这条绑定码不是为当前机器人生成的，请切换回对应机器人的私聊发送，或在控制台为当前机器人重新生成 8 位绑定码。';
   if(code==='binding_expired')return '这条绑定码已过期（超过 5 分钟有效期），请在控制台重新生成 8 位绑定码后发送。';
@@ -65,6 +65,42 @@ export function managementFailure(code:string):string {
   if(/out_of_order/.test(code))return '消息到达顺序已变化，请重新发送本次请求。';
   if(/budget/.test(code))return '当前角色的资源上限已达到，请检查角色配置。';
   return '本次请求未完成，请登录控制台查看执行记录；已有操作以回执为准。';
+}
+function managementFailureEn(code:string):string {
+  if(code==='binding_code_invalid')return 'This binding code is invalid. Check the 8-character code from the console (no 0/O/1/I) and retry, or generate a new code in the console.';
+  if(code==='binding_wrong_connector')return 'This binding code was not generated for the current bot. Send it in the private chat with the matching bot, or generate a new 8-character code for this bot in the console.';
+  if(code==='binding_expired')return 'This binding code expired (valid for 5 minutes). Generate a new 8-character code in the console and send it.';
+  if(code==='binding_replayed')return 'This binding code was already used and cannot be reused. To bind again, generate a new 8-character code in the console.';
+  if(code==='binding_superseded')return 'This binding code was replaced by a newer one from the console; use the latest code — the old code can no longer complete binding.';
+  if(code==='binding_rate_limited')return 'Too many failed binding code attempts in a short time. Try again in 5 minutes.';
+  if(code==='binding_session_changed')return 'The console login session used to generate the binding code expired or changed. Sign in to the console again and generate a new code.';
+  if(code==='binding_private_chat_required')return 'Binding and unbinding a personal identity is only supported in a private chat with the bot. Open the bot private chat to continue.';
+  if(code==='external_identity_conflict')return 'This Feishu account is already bound to another platform account and cannot be bound again. Sign in to the original platform account, unbind it, then retry.';
+  if(code==='channel_application_forbidden')return 'The current platform account is not allowed to use this organization-specific Feishu app. Use another bot or ask an organization administrator for authorization.';
+  if(code==='channel_image_model_unsupported')return 'The current model rejected this image input, so the image could not be viewed. Choose a model that supports image input, or use computer tools of an authorized project.';
+  if(code==='channel_resource_permission_required')return 'The Feishu app is missing image and file permissions. Ask an administrator to import the full permissions in the console Feishu connection settings, publish them in Feishu, and retry.';
+  if(code==='channel_resource_too_large')return 'The attachment exceeds the size limit for this request. Shrink the file and retry; larger images can be processed with a project computer.';
+  if(code==='channel_image_model_limit'||code==='channel_image_format_unsupported'||code==='channel_binary_requires_computer')return 'This attachment needs computer tools of an authorized project; the current model cannot view it directly.';
+  if(code==='service_role_model_not_configured')return 'The management assistant has no model configured. Ask a super administrator to choose a shared model in Console → System settings → Platform assistant and memory.';
+  if(/^service_role_/.test(code))return 'The management assistant is currently unavailable. Ask a super administrator to check its configuration in Console → System settings → Platform assistant and memory.';
+  if(modelFault.test(code))return 'The management assistant model configuration or service is unavailable. Check the model settings in the console and retry.';
+  if(outputFault.test(code))return 'The management assistant model returned output that could not be processed; the request did not complete. Retry, and check execution records in the console if it keeps happening.';
+  if(contextFault.test(code))return 'This request needs more context than the model request limit allows. Narrow the scope (for example a specific project or time range) and retry.';
+  if(/authorization_changed|conversation_source_changed|channel_message_changed|channel_sensitive_message/.test(code))return 'Your identity, permissions or the source message changed. Check your current scope and restate the request.';
+  if(code==='github_reauthorization_required')return 'Your GitHub authorization is no longer valid (it may have been revoked on GitHub or needs renewal), so Launchpad cannot confirm your repository permissions. Sign in to the console with GitHub again and resend your message.';
+  if(code==='onboarding_request_closed')return 'This start request was already decided or expired (the repository left the installation, the project started, or the organization became trusted). Check Console → Pending.';
+  if(code==='onboarding_apply_running')return 'Another onboarding plan is being applied to this repository. Wait for it to finish before approving.';
+  if(code==='channel_application_tenant_forbidden')return 'This Feishu bot belongs to a GitHub organization, so through it you only use your permissions in that organization, and you have no accessible projects there yet. Use another bot, or ask an organization administrator to grant access.';
+  if(/binding|principal_inactive/.test(code))return 'Your current Feishu identity is not actively bound. Send "bind" or re-authenticate in the private chat.';
+  if(/forbidden|scope|required.*permission/.test(code))return 'Your current account or session does not have permission to access this object or perform this action. Check your identity and permissions.';
+  if(/revision_conflict/.test(code))return 'The object was updated by another operation. Refresh, confirm, then change it again.';
+  if(/out_of_order/.test(code))return 'Message order changed. Resend this request.';
+  if(/budget/.test(code))return 'The current role has reached its resource limit. Check the role configuration.';
+  return 'This request did not complete. Sign in to the console to view execution records; completed operations follow their receipts.';
+}
+/** Public failure text in the turn's effective presentation language (default zh-CN). */
+export function managementFailure(code:string, language:'zh-CN'|'en'='zh-CN'):string {
+  return language==='en'?managementFailureEn(code):managementFailureZh(code);
 }
 /** What a group sees when its assistant cannot answer a direct @: concise speaker guidance for input/turn-control issues,
  * and a single plain, jargon-free notice for system/model/config/output faults (technical details go to the maintainer). */
@@ -118,8 +154,16 @@ export function groupMaintainerFailureAlert(input:GroupMaintainerFailureAlertInp
   return lines.join('\n');
 }
 /** What the management assistant answers a person who can open no project (#846): why, as GitHub's latest check tells it. */
-export async function noProjectsReply(store:Store,principal:string):Promise<string> {
+export async function noProjectsReply(store:Store,principal:string,language:'zh-CN'|'en'='zh-CN'):Promise<string> {
   const proof=await githubProof(store,principal);
+  if(language==='en'){
+    if(proof?.state==='reauthorize')return 'Your GitHub authorization is no longer valid (it may have been revoked on GitHub or needs renewal), so Launchpad cannot confirm your repository permissions. Sign in to the console with GitHub again and resend your message.';
+    if(proof?.state==='pending')return 'Launchpad cannot verify your repository permissions on GitHub yet and will retry automatically. Please resend later; if it persists, click Re-verify GitHub permissions in Console → Identity and permissions.';
+    const pending=proof?(await pendingRepositories(store,principal,undefined,false)).length:0;
+    if(pending)return `${pending} repositories you manage on GitHub are installed but have not been started by a super administrator, so you have no accessible projects yet. Ask a super administrator to start them in the console. The latest GitHub verification shows no usable permissions on connected repositories.`;
+    if(proof)return 'The latest GitHub verification shows that you have no usable permissions on connected repositories, so you have no accessible projects. If you just changed your permissions on GitHub, ask a repository administrator; see Console → Identity and permissions for details.';
+    return 'This account has no accessible projects. Binding an identity does not add project permissions; check your authorization on the Identity and permissions page first, or ask a project administrator.';
+  }
   if(proof?.state==='reauthorize')return reauthorize;
   if(proof?.state==='pending')return '暂时无法在 GitHub 上核验你的仓库权限，平台会自动重试；请稍后再发消息。持续出现时，请在控制台「身份与权限」点击「重新验证 GitHub 权限」。';
   const pending=proof?(await pendingRepositories(store,principal,undefined,false)).length:0;
