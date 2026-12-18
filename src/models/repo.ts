@@ -37,10 +37,21 @@ export async function readModelRequest(sql: Queryable, id: string): Promise<Row 
 // (The public board's old tables are checked by retireBoardCopies, the model tables' copies by retireUnreadCopies.)
 const retired = ['board_values', 'board_options', 'board_fields', 'board_views'];
 
+// The bodies of a ledger row: what a conversation's deletion clears, and what a request that outlived it must not write
+// back (#56). Every other column is a fact of the request and is written whatever became of its conversation.
+const requestContentColumns = new Set(['request_snapshot', 'response_snapshot', 'request_ref', 'response_ref']);
+
 /** Sets columns of one ledger row (refs or snapshots of its bodies, its run) outside any other write. */
 export async function updateModelRequest(store: Store, id: string, values: Record<string, string | number | null>): Promise<void> {
   const sql = store.pg.sql;
-  await sql`UPDATE model_requests SET ${sql(values)} WHERE id = ${id}`;
+  const entries = Object.entries(values);
+  const content = Object.fromEntries(entries.filter(([column]) => requestContentColumns.has(column)));
+  const facts = Object.fromEntries(entries.filter(([column]) => !requestContentColumns.has(column)));
+  if (Object.keys(facts).length) await sql`UPDATE model_requests SET ${sql(facts)} WHERE id = ${id}`;
+  // A turn of another process can answer after its conversation was deleted: its bodies go only to a conversation that
+  // is still there (a request of no conversation is not held back).
+  if (Object.keys(content).length) await sql`UPDATE model_requests SET ${sql(content)} WHERE id = ${id}
+    AND (conversation_id IS NULL OR NOT EXISTS (SELECT 1 FROM management_conversations c WHERE c.id = model_requests.conversation_id AND c.deleted_at IS NOT NULL))`;
   await changedModelRequests(store, [id]);
 }
 
