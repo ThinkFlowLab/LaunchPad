@@ -126,7 +126,7 @@ async function seedCollaborationFixture(store) {
   );
 }
 
-test('human-AI collaboration workbench renders 4 sections + collapsed blockers, supports inline decision response, 3-tab/legacy routes, global 3-group inbox, viewer boundary, and 1440/390 layouts', async ({ page }) => {
+test('human-AI collaboration workbench renders 4 sections + collapsed blockers, supports inline decision response, 3-tab/legacy routes, global inbox groups, viewer boundary, and 1440/390 layouts', async ({ page }) => {
   test.setTimeout(120000);
   const manager = { call: async (_m, p) => ({ repository_id: p.split('/')[3], generation: 1, state: 'ready', desired: 'ready', revision: 1, computer: {} }) };
   const h = await harness(undefined, manager);
@@ -262,9 +262,11 @@ test('human-AI collaboration workbench renders 4 sections + collapsed blockers, 
     await expect(page.locator('[data-workbench-view="health"]')).toHaveAttribute('aria-current', 'page');
     await expect(page.getByTestId('delivery-health-dashboard')).toHaveCount(0);
 
-    // 5. Global #/inbox renders 3 clear groups + project filter + sidebar badge without changing link text
+    // 5. Global #/inbox renders the reviews and blockers groups + project filter + sidebar badge without changing link
+    // text. 「待我决定」 now reads the personal queue (/api/decisions/mine) and this fixture never runs the projection, so
+    // it holds no durable item: that queue has a spec of its own (decision-queue.spec.mjs).
     await page.goto(h.admin + '/#/inbox');
-    await expect(page.getByTestId('inbox-group-decisions')).toBeVisible();
+    await expect(page.getByTestId('inbox-group-decisions')).toHaveCount(0);
     await expect(page.getByTestId('inbox-group-reviews')).toBeVisible();
     await expect(page.getByTestId('inbox-group-blockers')).toBeVisible();
     await expect(page.locator('.console-primary-nav').getByRole('link',{name:'工作台',exact:true})).toBeVisible();
@@ -273,7 +275,7 @@ test('human-AI collaboration workbench renders 4 sections + collapsed blockers, 
     await expect(page.getByTestId('inbox-group-decisions')).toHaveCount(0);
     await expect(page.getByTestId('inbox-group-blockers')).toContainText('项目 202 执行失败');
     await page.getByTestId('inbox-project-filter').selectOption('');
-    await expect(page.getByTestId('inbox-group-decisions')).toBeVisible();
+    await expect(page.getByTestId('inbox-group-reviews')).toBeVisible();
 
     // Check 390px overflow on global #/inbox
     await page.setViewportSize({ width: 390, height: 844 });
