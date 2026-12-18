@@ -1697,28 +1697,28 @@ fieldset:disabled .automation-ladder-step:not(:first-child):not(.is-current):hov
 .automation-ladder-summary{margin:0;font-size:var(--font-size-1);line-height:1.5;color:var(--color-text-muted);overflow-wrap:anywhere;max-width:100%}
 .automation-ladder-summary[hidden]{display:none}
 /* Compact variant for modals, role permissions, trusted org cards, and approval drawers. */
-.automation-ladder-compact .automation-ladder-card{min-height:28px;padding:4px 10px;gap:5px}
-.automation-ladder-compact .automation-ladder-icon{width:15px;height:15px}
-.automation-ladder-compact .automation-ladder-title{font-size:var(--font-size-1)}
+:where(.automation-ladder-compact) .automation-ladder-card{min-height:28px;padding:4px 10px;gap:5px}
+:where(.automation-ladder-compact) .automation-ladder-icon{width:15px;height:15px}
+:where(.automation-ladder-compact) .automation-ladder-title{font-size:var(--font-size-1)}
 .project-auto-merge-choices{margin-top:var(--space-3)}
 .role-permission-row.role-permission-ladder-row{grid-template-columns:minmax(0,1fr);align-items:stretch}
 .member-delegate-form{display:flex;flex-direction:column;gap:var(--space-3);margin-top:var(--space-2);min-width:0}
 .member-delegate-row{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2);min-width:0}
 .member-delegate-row input{flex:1 1 220px;min-width:0;max-width:360px}
 @media(pointer:coarse){
-  .automation-ladder-card{min-height:calc(var(--control-min) - 6px)}
+  .automation-ladder .automation-ladder-card{min-height:var(--control-min)}
 }
 @media(max-width:900px){
-  .automation-ladder-card{padding:5px 9px;gap:5px}
-  .automation-ladder-title{font-size:var(--font-size-1)}
+  .automation-ladder .automation-ladder-card{padding:5px 9px;gap:5px}
+  .automation-ladder .automation-ladder-title{font-size:var(--font-size-1)}
 }
 @media(max-width:640px){
   fieldset.automation-ladder,.automation-ladder{align-items:stretch}
   .automation-ladder-track{display:flex;width:100%}
   .automation-ladder-step{flex:1 1 0}
-  .automation-ladder-card{flex-direction:column;gap:3px;min-height:var(--control-min);padding:6px 4px;text-align:center}
-  .automation-ladder-icon{width:15px;height:15px}
-  .automation-ladder-title{white-space:normal;font-size:var(--font-size-caption);line-height:1.2;justify-content:center}
+  .automation-ladder .automation-ladder-card{flex-direction:column;gap:3px;min-height:var(--control-min);padding:6px 4px;text-align:center}
+  .automation-ladder .automation-ladder-icon{width:15px;height:15px}
+  .automation-ladder .automation-ladder-title{white-space:normal;font-size:var(--font-size-caption);line-height:1.2;justify-content:center}
   .automation-ladder-tip{position:absolute;width:1px;height:1px;min-width:0;padding:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap;border:0;box-shadow:none}
 }
 @media(prefers-reduced-motion:reduce){

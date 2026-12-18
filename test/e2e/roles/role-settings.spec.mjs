@@ -199,7 +199,7 @@ test('旧权限明确显示原动作，保存其他字段保留授权，选择�
   }finally{await h.stop();}
 });
 
-test('GitHub 写入是一个档位：Manager 默认可合并，其他内置角色只读；选择档位后各资源只保留读取（#1540）', async ({ page }) => {
+test('GitHub 写入是一个档位：Manager 默认可合并，其他内置角色只读；选择档位后各资源只保留读取（#1540）', async ({ page, browser }) => {
   const h = await harness(undefined, undefined, store => ({ engine: new TaskEngine(store, { call: async () => null }) }));
   try {
     const { admin, password } = await setup(h), a = await account(admin); await repository(admin, a.id, '101');
@@ -221,7 +221,35 @@ test('GitHub 写入是一个档位：Manager 默认可合并，其他内置角�
       await page.setViewportSize({ width, height: width === 390 ? 844 : 1000 });
       await tier.evaluate(node => { node.scrollIntoView({ block: 'center' }); });
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
+      if (width === 390) {
+        const heights = await tier.locator('.automation-ladder-input').evaluateAll(nodes => nodes.map(n => n.getBoundingClientRect().height));
+        expect(heights.every(height => height >= 44)).toBe(true);
+      }
     }
+    // Coarse-pointer touch devices (768px tablet & 390px phone) keep >= 44px hit targets on both compact and standard segmented controls.
+    const touchCtx = await browser.newContext({ hasTouch: true, locale: 'zh-CN', viewport: { width: 768, height: 1024 } });
+    try {
+      const touchPage = await touchCtx.newPage();
+      await touchPage.goto(h.admin + '/#/projects/101/basic');
+      await touchPage.getByLabel('用户名', { exact: true }).fill('administrator');
+      await touchPage.getByLabel('密码', { exact: true }).fill(password);
+      await touchPage.getByRole('button', { name: '登录', exact: true }).click();
+      await expect(touchPage.locator('.project-ceiling-choices')).toBeVisible();
+      for (const width of [768, 390]) {
+        await touchPage.setViewportSize({ width, height: width === 390 ? 844 : 1024 });
+        const standardHeights = await touchPage.locator('.project-ceiling-choices .automation-ladder-input').evaluateAll(nodes => nodes.map(n => n.getBoundingClientRect().height));
+        expect(standardHeights.every(height => height >= 44)).toBe(true);
+      }
+      await touchPage.goto(h.admin + '/#/projects/101/roles/manager');
+      await openRoleFormAdvanced(touchPage);
+      const compactTier = touchPage.getByRole('group', { name: 'manager GitHub 写入', exact: true });
+      await expect(compactTier).toBeVisible();
+      for (const width of [768, 390]) {
+        await touchPage.setViewportSize({ width, height: width === 390 ? 844 : 1024 });
+        const compactHeights = await compactTier.locator('.automation-ladder-input').evaluateAll(nodes => nodes.map(n => n.getBoundingClientRect().height));
+        expect(compactHeights.every(height => height >= 44)).toBe(true);
+      }
+    } finally { await touchCtx.close(); }
     await page.setViewportSize({ width: 1280, height: 720 });
     // Choosing a tier describes it right away in the active summary, and saving keeps only each resource's read.
     const summary = tier.locator('[data-ladder-summary]');
