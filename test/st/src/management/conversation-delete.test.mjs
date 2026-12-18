@@ -4,8 +4,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { managementFixture, settled } from '../../../fixtures/management-fixture.mjs';
+import { managementFixture, query, settled } from '../../../fixtures/management-fixture.mjs';
 import { feedbackFilePath } from '../../../../dist/feedback/storage.js';
+import { recoverConversationPurges } from '../../../../dist/management/purge.js';
+import { updateModelRequest } from '../../../../dist/models/repo.js';
 
 const count = async (store, sql, ...args) => Number((await store.pg.sql.unsafe(sql, args))[0].n);
 
@@ -122,23 +124,110 @@ test('only the owner may delete a conversation, and a deleted topic opens a new 
 
 test('a turn that is running is fenced by the deletion of its conversation', async t => {
   const f = await managementFixture(t), { h, admin, modelState } = f, store = h.store, sql = store.pg.sql;
-  let release;
-  modelState.gate = new Promise(resolve => { release = resolve; });
+  // The turn's third model request is held: the one it sends after it submitted a command.
+  let release, seen = 0;
+  const held = new Promise(resolve => { release = resolve; });
+  modelState.gate = { then: resolve => { if (++seen >= 3) held.then(resolve); else resolve(); } };
   const conversation = (await admin('/api/management/conversations', 'POST', { scope: 'project:101' })).value.conversation.id;
-  const message = (await admin('/api/management/conversations/' + conversation + '/messages', 'POST', { source_message: 'fixture-fenced', content: '任务为什么没继续' })).value.id;
-  // The model has the turn; the conversation goes away underneath it.
-  while (!(await sql`SELECT 1 FROM management_messages WHERE id=${message} AND state='running'`).length) await new Promise(resolve => setTimeout(resolve, 10));
+  const message = (await admin('/api/management/conversations/' + conversation + '/messages', 'POST', { source_message: 'fixture-fenced', content: '提示词' })).value.id;
+  // The model has the turn's third request and its command is submitted; the conversation goes away underneath it.
+  for (let i = 0; i < 600 && seen < 3; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(seen, 3, 'the turn submitted its command and asked the model again');
+  assert.equal(await count(store, "SELECT count(*)::int AS n FROM management_commands WHERE source_conversation=$1 AND arguments<>'{}'", conversation), 1);
   assert.equal((await admin('/api/management/conversations/' + conversation, 'DELETE')).status, 204);
+  // The deletion waited for the turn: what the turn wrote when its request was stopped went with the job's second pass.
+  assert.equal(await count(store, 'SELECT count(*)::int AS n FROM model_requests WHERE conversation_id=$1 AND num_nonnulls(request_snapshot,response_snapshot,request_ref,response_ref)>0', conversation), 0);
+  assert.equal(await count(store, 'SELECT count(*)::int AS n FROM trajectory_files WHERE conversation_id=$1', conversation), 0);
+  assert.equal(await count(store, 'SELECT count(*)::int AS n FROM tool_result_files WHERE conversation_id=$1', conversation), 0);
+  assert.equal(existsSync(join(store.trajectories.root, 'conversations', conversation)), false);
+  const [command] = await sql`SELECT arguments FROM management_commands WHERE source_conversation=${conversation}`;
+  assert.equal(command.arguments, '{}');
+  const [job] = await sql`SELECT state FROM management_conversation_purges WHERE conversation_id=${conversation}`;
+  assert.equal(job.state, 'completed');
+  // A writer of another process that still holds the request cannot put its body back; the other columns still go.
+  const [request] = await sql`SELECT id FROM model_requests WHERE conversation_id=${conversation} ORDER BY requested_at DESC LIMIT 1`;
+  await updateModelRequest(store, request.id, { run_id: 'late-run', response_snapshot: '{"answer":"late"}' });
+  const [late] = await sql`SELECT run_id,request_snapshot,response_snapshot,request_ref,response_ref FROM model_requests WHERE id=${request.id}`;
+  assert.equal(late.run_id, 'late-run');
+  assert.deepEqual([late.request_snapshot, late.response_snapshot, late.request_ref, late.response_ref], [null, null, null, null]);
+  // Nor is a command of the deleted conversation inserted, under either form of its source.
+  const revision = (await query(admin, 'get_effective_config', { project_id: '101' })).value.revision;
+  for (const source of [conversation, 'console:conversation:' + conversation]) {
+    const refused = await admin('/api/management/commands', 'POST', { operation: 'manager.update', target: { project_id: '101' }, arguments: { prompt: 'late' },
+      expected_revision: revision, idempotency_key: 'late-' + source, source_conversation: source, source_message: 'late' });
+    assert.equal(refused.status, 409);
+    assert.equal(refused.value.error, 'conversation_deleted');
+  }
+  assert.equal(await count(store, 'SELECT count(*)::int AS n FROM management_commands WHERE source_conversation=$1', conversation), 1);
   release();
   for (let i = 0; i < 200 && (await sql`SELECT 1 FROM management_messages WHERE id=${message}`).length; i++) await new Promise(resolve => setTimeout(resolve, 10));
   // What the turn wrote later found no message and no conversation: nothing came back.
   assert.equal(await count(store, 'SELECT count(*)::int AS n FROM management_messages WHERE conversation_id=$1', conversation), 0);
   assert.equal(await count(store, 'SELECT count(*)::int AS n FROM management_events WHERE message_id=$1', message), 0);
+  assert.equal(await count(store, 'SELECT count(*)::int AS n FROM trajectory_files WHERE conversation_id=$1', conversation), 0);
   const [row] = await sql`SELECT deleted_at FROM management_conversations WHERE id=${conversation}`;
   assert.ok(row.deleted_at);
   assert.equal((await admin('/api/management/conversations/' + conversation + '/messages', 'POST', { source_message: 'after-fence', content: '在吗' })).status, 404);
   // The control plane still answers.
   assert.equal((await admin('/api/management/conversations')).status, 200);
+});
+
+test('a purge that finds rows a late writer put back purges them again and completes only when nothing is left', async t => {
+  const f = await managementFixture(t), { h, admin } = f, store = h.store, sql = store.pg.sql;
+  const { conversation, message } = await conversationWithDerivedContent(f);
+  assert.equal((await admin('/api/management/conversations/' + conversation, 'DELETE')).status, 204);
+  // A writer that was not fenced writes after the purge: rows keyed by a message that is gone, by one that is new, by the
+  // conversation, and files.
+  await sql`INSERT INTO service_harness_sessions(id,service_role_id,turn_id,state,updated_at) VALUES('late-session','management-assistant',${message + ':digest'},'{}',1)`;
+  await sql`INSERT INTO service_harness_events(session_id,type,payload,created_at) VALUES('late-session','tool_call','{"name":"management_query"}',1)`;
+  await sql`INSERT INTO management_messages(id,conversation_id,source_message,input,state,authorization_revision,created_at,updated_at)
+    VALUES('late-message',${conversation},'late','{"content":"late"}','completed',1,now(),now())`;
+  await sql`INSERT INTO management_events(message_id,type,data,created_at) VALUES('late-message','reply','{"text":"late"}',now())`;
+  await sql`UPDATE model_requests SET response_snapshot='{"answer":"late"}' WHERE id='request-1'`;
+  await sql`UPDATE management_commands SET arguments='{"prompt":"late"}' WHERE id='command-1'`;
+  await sql`INSERT INTO channel_sessions(id,connector_id,installation_tenant,actor_tenant,actor_id,chat_id,thread_id,project_id,principal_id,conversation_id)
+    VALUES('late-channel-session','connector-1','tenant','tenant','alice','dm','','','p1',${conversation})`;
+  await sql`INSERT INTO feedback_entries(id,category,title,source_kind,conversation_id,idempotency_scope,payload_relpath,payload_bytes,payload_sha256,created_at,updated_at)
+    VALUES('feedback-late','tool','回答不准确','management_assistant',${conversation},'scope-late','feedback-late.json.gz',2,'sha',now(),now())`;
+  await sql`INSERT INTO tool_result_files(file,owner,source,conversation_id,bytes,created_at,expires_at)
+    VALUES('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb','conversation-owner','tool:late',${conversation},2,now(),now()+interval '1 day')`;
+  const reference = store.trajectories.append(store.trajectories.scopeOf({ id: 'late-turn', conversation_id: conversation }), 'log', 'record', {});
+  await store.trajectories.indexed(reference);
+  await sql`UPDATE management_conversation_purges SET state='retry',next_attempt_at=now() WHERE conversation_id=${conversation}`;
+  assert.equal(await recoverConversationPurges(store), 1);
+  const [job] = await sql`SELECT state,last_error FROM management_conversation_purges WHERE conversation_id=${conversation}`;
+  assert.equal(job.state, 'completed');
+  assert.equal(job.last_error, null);
+  for (const [table, column, value] of [['management_messages', 'conversation_id', conversation], ['management_events', 'message_id', message], ['management_events', 'message_id', 'late-message'],
+    ['service_harness_sessions', 'turn_id', message + ':digest'], ['service_harness_events', 'session_id', 'late-session'], ['feedback_entries', 'conversation_id', conversation],
+    ['channel_sessions', 'conversation_id', conversation], ['tool_result_files', 'conversation_id', conversation], ['trajectory_files', 'conversation_id', conversation]]) {
+    assert.equal(await count(store, 'SELECT count(*)::int AS n FROM ' + table + ' WHERE ' + column + '=$1', value), 0, table + '.' + column);
+  }
+  const [request] = await sql`SELECT request_snapshot,response_snapshot,request_ref,response_ref FROM model_requests WHERE id='request-1'`;
+  assert.deepEqual([request.request_snapshot, request.response_snapshot, request.request_ref, request.response_ref], [null, null, null, null]);
+  const [command] = await sql`SELECT arguments FROM management_commands WHERE id='command-1'`;
+  assert.equal(command.arguments, '{}');
+});
+
+test('a purge whose files cannot be removed is retried, not completed', async t => {
+  const f = await managementFixture(t), { h, admin } = f, store = h.store, sql = store.pg.sql;
+  const { conversation, trajectory } = await conversationWithDerivedContent(f);
+  const remove = store.trajectories.remove;
+  store.trajectories.remove = async () => ['conversation: EACCES: permission denied'];
+  try { assert.equal((await admin('/api/management/conversations/' + conversation, 'DELETE')).status, 204); }
+  finally { store.trajectories.remove = remove; }
+  const [job] = await sql`SELECT state,attempts,last_error FROM management_conversation_purges WHERE conversation_id=${conversation}`;
+  assert.equal(job.state, 'retry');
+  assert.equal(job.attempts, 1);
+  assert.match(job.last_error, /^conversation_files_not_removed/);
+  assert.equal(existsSync(trajectory), true, 'the file the first attempt could not remove is still there');
+  // The next recovery run removes it and completes the job.
+  await sql`UPDATE management_conversation_purges SET next_attempt_at=now() WHERE conversation_id=${conversation}`;
+  assert.equal(await recoverConversationPurges(store), 1);
+  const [done] = await sql`SELECT state,last_error FROM management_conversation_purges WHERE conversation_id=${conversation}`;
+  assert.equal(done.state, 'completed');
+  assert.equal(done.last_error, null);
+  assert.equal(existsSync(trajectory), false);
 });
 
 test('an onboarding session of the retired flow does not stand in the way, and keeps its reference', async t => {
