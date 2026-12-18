@@ -5,7 +5,7 @@ import { consoleNavigate, selectLocale } from '../helpers/console-navigation.mjs
 import { rmSync } from 'node:fs';
 
 import { seed } from '../../fixtures/store.mjs';
-const out='.tmp/project-navigation', work=[['overview','项目总览'],['inbox','待处理'],['management','管理助手'],['release','发版本'],['knowledge','项目知识'],['activity','运行状态']];
+const out='.tmp/project-navigation', work=[['overview','项目总览'],['inbox','待处理'],['decisions','待决定'],['management','管理助手'],['release','发版本'],['knowledge','项目知识'],['activity','运行状态']];
 async function login(page,h,user,password,hash='#/projects') {
   await page.goto(h.admin+'/'+hash);await page.getByLabel('用户名',{exact:true}).fill(user);await page.getByLabel('密码',{exact:true}).fill(password);await page.getByRole('button',{name:'登录',exact:true}).click();await expect(page.locator('#rows .row')).toHaveCount(1);
 }
@@ -17,7 +17,7 @@ for(const role of ['super','member']) test(`${role}: sidebar, phone destinations
     await login(page,h,role==='super'?'administrator':'navigation-member',role==='super'?password:memberPassword);
     // #1369: both roles see the same entries; the pinned 全局设置 below is the only difference.
     const all=[['projects','项目'],['inbox','待处理'],['management','管理助手'],['costs','用量与成本']];
-    const project=[work[0],['ai/decisions','待我决定'],['ai/running','正在处理'],['ai/history','历史记录'],['ai/roles','角色池'],work[2],work[3],work[4],['costs','用量与成本'],['basic','项目设置']];
+    const project=[work[0],['ai/decisions','待我决定'],['ai/running','正在处理'],['ai/history','历史记录'],['ai/roles','角色池'],work[2],work[3],work[4],work[5],['costs','用量与成本'],['basic','项目设置']];
     for(const scope of ['all','101']) {
       if(scope==='101'){await switchConsoleProject(page,'101');await expect(page.locator('.workspace-overview')).toBeVisible();}
       const entries=scope==='all'?all:project;
@@ -73,7 +73,7 @@ for(const role of ['super','member']) test(`${role}: sidebar, phone destinations
     await page.setViewportSize({width:1440,height:1000});
     await selectLocale(page, 'English');
     await expect(page.locator('#console-sidebar .ai-toggle')).toHaveText('AI team');
-    await expect(page.locator('.console-primary-nav a')).toHaveText(['Project overview','My decisions','In progress','History','Bot roles','Management assistant','Releases','Project knowledge','Usage & costs','Project settings','Feishu conversations']);
+    await expect(page.locator('.console-primary-nav a')).toHaveText(['Project overview','My decisions','In progress','History','Bot roles','Decisions','Management assistant','Releases','Project knowledge','Usage & costs','Project settings','Feishu conversations']);
     await expect(page.locator('.console-settings-nav')).toHaveAccessibleName('Settings and administration');await expect(page.locator('.console-settings-nav a')).toHaveText(['System settings']);
     await expect(page.locator('#console-sidebar #identity [data-console-nav=preferences]')).toHaveText('Personal settings');
     await selectLocale(page, '中文');
