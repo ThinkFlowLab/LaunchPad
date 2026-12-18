@@ -17,6 +17,12 @@ import { loadSourceFacts } from './evidence.js';
 //
 // Closing an item because its source is gone happens after a complete snapshot only. A source that is not in the
 // snapshot any more is never revived: the next question about the same source is the next generation.
+//
+// The write transaction runs at `repeatable read`: its sources, their facts, the routing and the closing reasons all
+// come from one snapshot. A source change committed while the snapshot is being read is therefore in none of it, and
+// the transaction that then writes a row the change also wrote ends with a serialization failure, which
+// `Database.transaction` retries from the start — a card of one moment is never stored with a fingerprint, a routing or
+// a closing reason of another. The dirty mark of that change is committed with it, so the retry sees the new state.
 
 /** The hours a decision may wait, by priority; an unknown priority is treated as P2. Continuous UTC hours. */
 export const decisionSlaHours: Record<string, number> = { P0: 24, P1: 72, P2: 120, P3: 168 };
@@ -263,7 +269,11 @@ export async function syncProjectDecisions(store: Store, repositoryId: string): 
         const target = byItemKey.get(moved.id);
         if (target && target.id !== item.id) continue;
         if (item.source_fingerprint !== moved.fingerprint) {
+          // The old question is ended here and nowhere else: it leaves the live set, so the closing loop below, which
+          // ends whatever a complete snapshot no longer contains, must not end it a second time.
           await endItem(sql, item, 'superseded', 'source_migrated', null, { to: moved.id });
+          byItemKey.delete(item.source_key);
+          outcome.closed++;
           continue;
         }
         const generation = await nextGeneration(sql, repositoryId, moved.id);
@@ -317,7 +327,7 @@ export async function syncProjectDecisions(store: Store, repositoryId: string): 
           next_attempt = ${new Date(now.getTime() + SPACING_MS)}
         WHERE repository_id = ${repositoryId} AND lease = ${lease}`;
       return outcome;
-    });
+    }, { isolation: 'repeatable read' });
     return result;
   } catch (error) {
     // Nothing was written: the transaction rolled back. Record why, and let the next attempt start later — again on the

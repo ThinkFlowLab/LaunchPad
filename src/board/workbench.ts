@@ -1208,6 +1208,9 @@ export async function queryGlobalWorkbench(store: Store, input: GlobalWorkbenchQ
     const decoratedDecisions: Json[] = decisions.map((d): Json => ({
       ...d,
       can_write_tasks: writableSet === null || writableSet.has(String(d.repository_id)),
+      // Whether the projection has materialized this source yet. One that it has not is routed to nobody, so it is in no
+      // personal queue: the inbox shows it as not yet routed instead of hiding it until the next sync.
+      projected: decisionTotals.projected.get(String(d.repository_id))?.has(String(d.id)) === true,
     }));
     const humanReviews = [...botPrReviews, ...humanPrReviews];
 

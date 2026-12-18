@@ -588,4 +588,132 @@ test('the projects in scope are read in one pass, whatever their number (#55 rev
   assert.equal(inbox.result.status, 200, JSON.stringify(inbox.result.value));
   assert.deepEqual([objects(inbox.seen), tasks(inbox.seen)], [1, 1]);
   assert.deepEqual([...new Set(inbox.result.value.decisions.map(item => item.repository_id))].sort(), ['101', '201']);
+  assert.deepEqual([...new Set(inbox.result.value.decisions.map(item => item.projected))], [true]);
+
+  // A source the projection has not seen yet is told apart from the ones it has: the inbox shows it as not routed yet
+  // instead of hiding it until the next sync.
+  await waiting(sql, 't-101-late', '101', { question: 'Which cache?' });
+  const lagging = await f.admin('/api/workbench');
+  assert.equal(lagging.status, 200, JSON.stringify(lagging.value));
+  assert.deepEqual(lagging.value.decisions.filter(item => item.projected === false).map(item => item.id), ['task:t-101-late']);
+  assert.deepEqual([lagging.value.counts.decisions, lagging.value.counts.all_decisions], [5, 4]);
+});
+
+test('an item whose source moved to an open object that asks something else is ended once (review F1)', async t => {
+  const f = await identityFixture(t), p = await people(f), sql = f.h.store.pg.sql;
+  await configure(f, p, { architects: [p.A], ses: api => [{ component_id: api.id, principal_ids: [p.C] }] });
+  await waiting(sql, 't-move', '101', { question: 'Which backoff?' });
+  assert.deepEqual(await syncProjectDecisions(f.h.store, '101'), { items: 1, created: 1, closed: 0, rerouted: 1 });
+  const standalone = await itemOf(sql, 'task:t-move');
+
+  // The task now answers for an open Issue that asks something else: the standalone card is gone and the object's card
+  // is another question, so the old item ends and the new key starts an item of its own.
+  await sql`INSERT INTO board_objects (repository_id, object_type, object_number, title, github_state, last_seen)
+    VALUES ('101', 'issue', 9, 'Nine', 'open', ${stamp})`;
+  await sql`INSERT INTO board_issue_tasks (task_id, repository_id, object_number, role_kind, status, human_action, summary, workflows_touched, created_at, updated_at)
+    VALUES ('t-move', '101', 9, 'development', 'needs_help', 'Which backoff now?', 'Decide t-move', 0, ${stamp}, ${stamp})`;
+  assert.deepEqual(await syncProjectDecisions(f.h.store, '101'), { items: 1, created: 1, closed: 1, rerouted: 1 });
+
+  // The item that moved is ended here and nowhere else: one status, one reason, one event, one revision.
+  const [old] = await sql`SELECT status, terminal_reason, generation, revision::text AS revision FROM decision_items WHERE id = ${standalone.id}`;
+  assert.deepEqual([old.status, old.terminal_reason, old.generation], ['superseded', 'source_migrated', 1]);
+  assert.equal(old.revision, String(Number(standalone.revision) + 1), 'the item was ended once, not twice');
+  const ended = await events(sql, standalone.id);
+  assert.deepEqual(ended.map(row => row.kind), ['created', 'routed', 'superseded']);
+  assert.deepEqual(ended.at(-1).data, { reason: 'source_migrated', to: 'issue:101:9' });
+  assert.deepEqual(await assignments(sql, standalone.id), byKey([[p.A, 'architect', 'source_migrated']]));
+  const moved = await itemOf(sql, 'issue:101:9');
+  assert.deepEqual([moved.generation, moved.status], [1, 'active']);
+  assert.deepEqual(keys(await p.byA('/api/decisions/mine')), ['issue:101:9']);
+});
+
+test('an item that was taken away from a person is in that person\'s history although it is still live (review F2)', async t => {
+  const f = await identityFixture(t), p = await people(f), sql = f.h.store.pg.sql;
+  await configure(f, p, { architects: [p.A], ses: (api, web) => [{ component_id: api.id, principal_ids: [p.C] }, { component_id: web.id, principal_ids: [p.C] }] });
+  await waiting(sql, 't-api', '101', { labels: ['api'], question: 'Which backoff?' });
+  await waiting(sql, 't-web', '101', { labels: ['web'], question: 'Which layout?' });
+  await syncProjectDecisions(f.h.store, '101');
+  const api = await itemOf(sql, 'task:t-api');
+  assert.deepEqual(keys(await p.byC('/api/decisions/mine')), ['task:t-api', 'task:t-web']);
+
+  // One item is answered (it ends), the other is reassigned to somebody else (it stays live and leaves this person).
+  const answered = await p.byC('/api/tasks/t-web/respond-decision', 'POST', { instruction: 'use the grid' });
+  assert.deepEqual([answered.status, answered.value.decisions_resolved], [201, 1]);
+  const reassigned = await p.byA(`/api/decisions/${api.id}/assign`, 'POST', { revision: api.revision, principal_id: p.F, reason: 'F is on call' });
+  assert.equal(reassigned.status, 201, JSON.stringify(reassigned.value));
+  assert.deepEqual(keys(await p.byC('/api/decisions/mine')), []);
+
+  // History is what left this reader's queue: both, newest first by when each left it.
+  const history = await p.byC('/api/decisions/mine?status=history');
+  assert.equal(history.status, 200, JSON.stringify(history.value));
+  assert.deepEqual([history.value.total, history.value.counts, history.value.next_before], [2, { active: 0, overdue: 0 }, null]);
+  assert.deepEqual(history.value.items.map(item => [item.source_key, item.status, item.history.item_ended, item.history.reason, item.content_available]),
+    [['task:t-api', 'active', false, 'reassigned', true], ['task:t-web', 'resolved', true, 'responded', false]]);
+  const [taken, ended] = history.value.items;
+  // The live item still shows what it asks and who answers for it now; the ended one keeps no copy of its decision.
+  assert.equal(taken.decision.question, 'Which backoff?');
+  assert.equal(taken.history.at, taken.history.assignment.ended_at);
+  assert.deepEqual([taken.history.assignment.reason_code, taken.history.assignment.ended_reason, taken.routing.reason_code,
+    taken.routing.assignees.map(row => row.principal_id)], ['component_se', 'reassigned', 'explicit_assignee', [p.F]]);
+  assert.deepEqual([ended.decision, ended.history.assignment.ended_reason], [null, 'responded']);
+  // Paged by one moment and one id: no item twice, the totals of the whole scope on every page.
+  const first = await p.byC('/api/decisions/mine?status=history&limit=1');
+  const second = await p.byC('/api/decisions/mine?status=history&limit=1&before=' + first.value.next_before);
+  assert.deepEqual([first.value.items.map(item => item.source_key), second.value.items.map(item => item.source_key), second.value.next_before, first.value.total, second.value.total],
+    [['task:t-api'], ['task:t-web'], null, 2, 2]);
+  // A cursor of one kind is not a cursor of the other, and a person who was never asked has no history.
+  assert.equal((await p.byC('/api/decisions/mine?before=' + first.value.next_before)).status, 400);
+  assert.deepEqual(keys(await p.byF('/api/decisions/mine?status=history')), []);
+  // A project's backlog history stays what ended: a live item that is somebody else's is not in it.
+  assert.deepEqual(keys(await p.byA('/api/repositories/101/decisions?status=history')), ['task:t-web']);
+});
+
+test('a change committed while a snapshot is being read is in none of it (review F3)', async t => {
+  const f = await identityFixture(t), p = await people(f), sql = f.h.store.pg.sql;
+  await configure(f, p, { architects: [p.A], ses: api => [{ component_id: api.id, principal_ids: [p.C] }] });
+  await waiting(sql, 't-api', '101', { labels: ['api'], question: 'Which backoff?' });
+  await syncProjectDecisions(f.h.store, '101');
+  const first = await itemOf(sql, 'task:t-api');
+  await markDecisionDirty(sql, '101');
+
+  // A writer takes the table of the task's record before the snapshot starts, so the snapshot reads the task and then
+  // waits for its record: the commit lands between two reads of one snapshot.
+  let locked, release;
+  const lockHeld = new Promise(resolve => { locked = resolve; });
+  const commit = new Promise(resolve => { release = resolve; });
+  const writer = f.h.store.pg.transaction(async tx => {
+    await tx`LOCK TABLE task_records IN ACCESS EXCLUSIVE MODE`;
+    locked();
+    await commit;
+    await tx`UPDATE tasks SET status = 'running' WHERE id = 't-api'`;
+    await tx`UPDATE task_records SET revision = revision + 1, acceptance = ${JSON.stringify({ reason: 'Which backoff now?' })} WHERE task_id = 't-api'`;
+  }, { isolation: 'read committed' });
+  // The lock is taken before the snapshot starts; a writer that fails says so here instead of leaving the test waiting.
+  await Promise.race([lockHeld, writer.then(() => assert.fail('the writer committed before the snapshot started'), error => { throw error; })]);
+  const sync = syncProjectDecisions(f.h.store, '101');
+  sync.catch(() => {}); // awaited below; an early failure must not surface as an unhandled rejection first
+  try {
+    for (let attempt = 0; ; attempt++) {
+      const [row] = await sql`SELECT count(*)::int AS n FROM pg_stat_activity
+        WHERE datname = current_database() AND pid <> pg_backend_pid() AND state = 'active' AND wait_event_type = 'Lock'
+          AND query ILIKE '%FROM task_records%'`;
+      if (Number(row.n) > 0) break;
+      assert.ok(attempt < 500, 'the snapshot never waited for the record');
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+  } finally { release(); }
+  await writer;
+
+  // A snapshot that read the task before the commit and the record after it would supersede the item and start a second
+  // generation for a task that no longer waits. One snapshot has the change in none of it: its last write collides with
+  // the mark the change committed, the attempt is retried from the start, and the item is closed as what it now is.
+  assert.deepEqual(await sync, { items: 0, created: 0, closed: 1, rerouted: 0 });
+  const [after] = await sql`SELECT status, terminal_reason, generation FROM decision_items WHERE id = ${first.id}`;
+  assert.deepEqual([after.status, after.terminal_reason, after.generation], ['expired', 'source_no_longer_requires_decision', 1]);
+  assert.equal(Number((await sql`SELECT count(*)::int AS n FROM decision_items WHERE repository_id = '101' AND source_key = 'task:t-api'`)[0].n), 1);
+  assert.deepEqual((await events(sql, first.id)).map(row => row.kind), ['created', 'routed', 'expired']);
+  // The mark the change committed outlives the attempt that did not see it: the next pass runs and has nothing to do.
+  assert.ok(Number((await sql`SELECT (dirty_revision - processed_revision)::int AS n FROM decision_sync_jobs WHERE repository_id = '101'`)[0].n) > 0);
+  await sql`UPDATE decision_sync_jobs SET next_attempt = now() WHERE repository_id = '101'`;
+  assert.deepEqual(await syncProjectDecisions(f.h.store, '101'), { items: 0, created: 0, closed: 0, rerouted: 0 });
 });
