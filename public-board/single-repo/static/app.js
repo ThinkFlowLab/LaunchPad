@@ -1146,7 +1146,10 @@
     if (!enabledSet.has('ci')) return;
     const line = currentLine(snap);
     const ciSec = lineSection(snap, 'ci');
-    const deliveryCiHtml = renderDeliveryCiSummary(STATE.delivery || snap.delivery_health || null, line);
+    const suppressLegacyDeliveryCi = Array.isArray(ciSec?.data?.catalog) && ciSec.data.catalog.length > 0 && Boolean(window.GSBCiView);
+    const deliveryCiHtml = suppressLegacyDeliveryCi
+      ? ''
+      : renderDeliveryCiSummary(STATE.delivery || snap.delivery_health || null, line);
     try {
       if (Array.isArray(ciSec?.data?.catalog) && window.GSBCiView) {
         panel.innerHTML = lineBar(snap) + deliveryCiHtml + sectionState(ciSec, 'CI') + window.GSBCiView.render(ciSec, line, snap, {

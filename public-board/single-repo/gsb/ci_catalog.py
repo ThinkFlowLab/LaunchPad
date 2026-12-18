@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections import Counter
 from datetime import timedelta
 import hashlib
+import re
 import statistics
 
 from .ci_lanes import ZONE, WINDOW
@@ -21,6 +22,21 @@ from .project import duration_seconds
 FAILURE_CONCLUSIONS = ("failure", "timed_out", "startup_failure")
 CANCELLED_CONCLUSIONS = ("cancelled", "skipped")
 DISABLED_STATES = ("disabled_inactivity", "disabled_manually", "disabled_fork", "removed", "deleted")
+REMOVED_STATES = ("removed", "deleted")
+AGGREGATED_PR_EVENTS = (
+    "pull_request",
+    "pull_request_target",
+    "pull_request_review",
+    "pull_request_review_comment",
+    "merge_group",
+)
+PR_GROUP_EVENTS = frozenset(AGGREGATED_PR_EVENTS)
+NON_DEFAULT_BRANCH_PR_EVENTS = frozenset((*PR_EVENTS, "pull_request_review", "pull_request_review_comment"))
+MAINTENANCE_WORKFLOW_RE = re.compile(
+    r"(?:^|[\s\-_/.(])(cleanup|clean[\s\-_]?up|maintenance|housekeeping|prune|purge|stale|sweeper|janitor|清理|维护)(?:$|[\s\-_/.):])",
+    re.IGNORECASE,
+)
+ALERT_TIER_ORDER = {"gate": 0, "scheduled": 1, "other": 2}
 MAX_CALENDAR_CELL_RUNS = 24
 MAX_SHARD_RUNS = 100
 MAX_JOB_HEALTH_RUNS = 60
@@ -161,17 +177,34 @@ def _overdue_threshold_hours(max_gap_hours: float) -> float:
     return max(12.0, max_gap_hours * 2.0)
 
 
+def _is_maintenance_workflow(name: str, filename: str) -> bool:
+    hay = f"{name or ''} {filename or ''}".strip()
+    return bool(hay and MAINTENANCE_WORKFLOW_RE.search(hay))
+
+
+def _alert_tier(wf: dict) -> str:
+    if wf.get("state") == "active" and wf.get("required_gate"):
+        return "gate"
+    if (
+        wf.get("state") == "active"
+        and (wf.get("schedule_status") or {}).get("is_scheduled")
+        and not _is_maintenance_workflow(wf.get("name", ""), wf.get("filename", ""))
+    ):
+        return "scheduled"
+    return "other"
+
+
 def _primary_group(entry: dict, observed_events: set[str]) -> str:
     state = entry["state"]
     if entry["reusable_only"] or state in DISABLED_STATES:
         return "reusable_disabled"
     yaml_events = {t.get("event") for t in entry.get("triggers", []) if t.get("event")}
-    events = yaml_events | observed_events
-    if events & {"pull_request", "pull_request_target", "merge_group"}:
+    events = yaml_events if yaml_events else observed_events
+    if events & PR_GROUP_EVENTS:
         return "pr_mq"
-    if entry["schedule_status"]["is_scheduled"]:
+    if "schedule" in events or (not yaml_events and entry["schedule_status"]["is_scheduled"]):
         return "schedule_chain"
-    if events & {"push", "release", "create"} or entry.get("declared_tags"):
+    if events & {"push", "release", "create"} or (bool(yaml_events) and bool(entry.get("declared_tags"))):
         return "push_release"
     if "workflow_run" in events and (entry.get("triggered_by") or not (events - {"workflow_run", "workflow_dispatch"})):
         return "downstream"
@@ -452,6 +485,7 @@ def build_ci_panorama_and_shards(
             "html_url": wf_html,
             "yaml_url": yaml_url,
             "state": state,
+            "has_yaml": ym is not None,
             "parsed": parsed,
             "runs": runs_by_wf.get(wf_id, []),
         }
@@ -472,6 +506,7 @@ def build_ci_panorama_and_shards(
             "html_url": ym["html_url"],
             "yaml_url": ym["html_url"],
             "state": "active",
+            "has_yaml": True,
             "parsed": parsed,
             "runs": [],
         }
@@ -504,6 +539,7 @@ def build_ci_panorama_and_shards(
             "html_url": (matched_ym or {}).get("html_url") or latest.get("url") or f"{repo_url}/actions",
             "yaml_url": (matched_ym or {}).get("html_url"),
             "state": "removed" if api_fetched else "active",
+            "has_yaml": matched_ym is not None,
             "parsed": (matched_ym or {}).get("parsed") or {},
             "runs": wf_runs,
         }
@@ -747,7 +783,7 @@ def build_ci_panorama_and_shards(
         stats_30d = _rate_stats(runs_30d, now)
 
         # Default branch (or current line ref) independent consecutive failure streak (excluding PR events).
-        branch_runs = [r for r in all_runs if r.get("branch") == line_ref and r.get("event") not in PR_EVENTS]
+        branch_runs = [r for r in all_runs if r.get("branch") == line_ref and r.get("event") not in NON_DEFAULT_BRANCH_PR_EVENTS]
         streak, latest_concl, latest_at, failing_jobs, latest_url = _failure_streak(branch_runs, history)
         default_branch_streak = {
             "branch": line_ref,
@@ -790,15 +826,31 @@ def build_ci_panorama_and_shards(
         active_branches = [item[0] for item in active_branches_ranked[:MAX_ACTIVE_BRANCHES]]
         shard_branches = [item[0] for item in active_branches_ranked[:MAX_SHARD_BRANCHES]]
 
-        # Event x Branch summary (for inline Tree-Grid expansion in panorama calendar),
-        # keeping default/long-lived/alerting branches first and capping total rows.
-        by_ev_br: dict[tuple[str, str], list[dict]] = {}
+        # Event x Branch summary (for inline Tree-Grid expansion in panorama calendar).
+        # Aggregate PR / Merge Queue events by event dimension (`→ <line_ref>`) so ephemeral PR head
+        # branches never explode into dozens of sub-rows; non-PR events keep real per-branch breakdown.
+        by_ev_br: dict[tuple[str, str, bool], list[dict]] = {}
         for r in runs_30d:
-            pair = (r.get("event") or "unknown", r.get("branch") or "(未知分支)")
-            by_ev_br.setdefault(pair, []).append(r)
-        event_priority = {"schedule": 0, "merge_group": 1, "push": 2, "release": 3, "pull_request": 4, "pull_request_target": 5, "workflow_dispatch": 6, "workflow_run": 7}
+            ev = r.get("event") or "unknown"
+            if ev in PR_GROUP_EVENTS:
+                key_tuple = (ev, f"→ {line_ref}", True)
+            else:
+                key_tuple = (ev, r.get("branch") or "(未知分支)", False)
+            by_ev_br.setdefault(key_tuple, []).append(r)
+        event_priority = {
+            "schedule": 0,
+            "merge_group": 1,
+            "push": 2,
+            "release": 3,
+            "pull_request": 4,
+            "pull_request_target": 5,
+            "pull_request_review": 6,
+            "pull_request_review_comment": 7,
+            "workflow_dispatch": 8,
+            "workflow_run": 9,
+        }
         event_branch_summary = []
-        for (ev, br), pair_runs in by_ev_br.items():
+        for (ev, br, is_agg), pair_runs in by_ev_br.items():
             eb_stats = _rate_stats(pair_runs, now)
             eb_streak, eb_latest, _, eb_failing_jobs, _ = _failure_streak(pair_runs, history)
             fail_dates = []
@@ -811,9 +863,10 @@ def build_ci_panorama_and_shards(
                             fail_dates.append(lbl)
                 if len(fail_dates) >= 3:
                     break
-            event_branch_summary.append({
+            item = {
                 "event": ev,
                 "branch": br,
+                "aggregated": is_agg,
                 "total": eb_stats["total"],
                 "success": eb_stats["success"],
                 "failure": eb_stats["failure"],
@@ -822,35 +875,42 @@ def build_ci_panorama_and_shards(
                 "latest_conclusion": eb_latest,
                 "failing_jobs": eb_failing_jobs[:3],
                 "recent_fail_dates": list(reversed(fail_dates)),
-            })
+            }
+            if is_agg:
+                item["target_branch"] = line_ref
+                item["branch_count"] = len({r.get("branch") or "(未知分支)" for r in pair_runs})
+            event_branch_summary.append(item)
         event_branch_summary.sort(key=lambda x: (
-            not (x["branch"] == line_ref and x["failure_streak"] > 0),
-            not (x["event"] not in PR_EVENTS and x["failure_streak"] > 0),
-            x["branch"] != line_ref,
-            x["event"] in PR_EVENTS,
+            not (not x["aggregated"] and x["branch"] == line_ref and x["failure_streak"] > 0),
+            not (not x["aggregated"] and x["failure_streak"] > 0),
+            x["aggregated"] or x["branch"] != line_ref,
+            x["aggregated"],
             -x["failure_streak"],
-            event_priority.get(x["event"], 9),
+            event_priority.get(x["event"], 12),
             -x["total"],
             x["branch"],
         ))
         event_branch_summary = event_branch_summary[:MAX_EVENT_BRANCH_SUMMARY]
 
         # Schedule & overdue detection grounded in real YAML cron expressions.
+        # Only workflows whose current valid YAML declares `on.schedule` and `state == "active"`
+        # may trigger `schedule_overdue`, avoiding phantom overdue alerts after removing cron triggers.
         yaml_schedules = []
         for t in triggers:
             if t.get("event") == "schedule" and isinstance(t.get("schedules"), list):
                 yaml_schedules.extend(s for s in t["schedules"] if isinstance(s, dict))
-        has_yaml_schedule = any(t.get("event") == "schedule" for t in triggers)
+        has_valid_yaml = bool(entry.get("has_yaml")) and not parse_error
+        has_yaml_schedule = has_valid_yaml and any(t.get("event") == "schedule" for t in triggers)
         sched_runs = [r for r in all_runs if r.get("event") == "schedule"]
-        is_scheduled = has_yaml_schedule or bool(sched_runs)
+        is_scheduled = has_yaml_schedule if has_valid_yaml else bool(sched_runs)
         gap_candidates = [float(s["max_gap_hours"]) for s in yaml_schedules if isinstance(s.get("max_gap_hours"), (int, float)) and s["max_gap_hours"] > 0]
-        expected_max_gap = min(gap_candidates) if gap_candidates else (24.0 if is_scheduled else None)
+        expected_max_gap = min(gap_candidates) if gap_candidates else (24.0 if has_yaml_schedule else None)
         cst_labels = [s["cst_label"] for s in yaml_schedules if isinstance(s.get("cst_label"), str) and s["cst_label"]]
         cst_summary = " · ".join(dict.fromkeys(cst_labels))[:60] if cst_labels else None
         last_sched_ts = parse_ts(sched_runs[0].get("created_at")) if sched_runs else None
         hours_since_sched = round((now - last_sched_ts).total_seconds() / 3600, 1) if last_sched_ts else None
         overdue = False
-        if is_scheduled and entry["state"] == "active" and expected_max_gap is not None:
+        if has_yaml_schedule and entry["state"] == "active" and expected_max_gap is not None:
             threshold = _overdue_threshold_hours(expected_max_gap)
             if hours_since_sched is not None and hours_since_sched > threshold:
                 overdue = True
@@ -949,6 +1009,7 @@ def build_ci_panorama_and_shards(
             "shard": public_shard_href,
         }
         catalog_item["primary_group"] = _primary_group(catalog_item, observed_events)
+        catalog_item["alert_tier"] = _alert_tier(catalog_item)
         catalog_entries.append(catalog_item)
 
         # Build independent per-workflow shard payload.
@@ -1011,13 +1072,15 @@ def build_ci_panorama_and_shards(
         w["key"],
     ))
 
-    # Build independent per-workflow alerts.
+    # Build independent per-workflow alerts with consistent priority tiers (gate -> scheduled -> other).
     alerts = []
     for w in catalog_entries:
+        tier = w["alert_tier"]
         if w["state"] == "active" and w["default_branch_streak"]["failure_streak"] >= 1:
             alerts.append({
                 "type": "branch_streak",
                 "severity": "critical",
+                "tier": tier,
                 "workflow_key": w["key"],
                 "workflow_id": w["id"],
                 "workflow_name": w["name"],
@@ -1030,6 +1093,7 @@ def build_ci_panorama_and_shards(
             alerts.append({
                 "type": "disabled_inactivity",
                 "severity": "warn",
+                "tier": "other",
                 "workflow_key": w["key"],
                 "workflow_id": w["id"],
                 "workflow_name": w["name"],
@@ -1039,6 +1103,7 @@ def build_ci_panorama_and_shards(
             alerts.append({
                 "type": "schedule_overdue",
                 "severity": "warn",
+                "tier": tier,
                 "workflow_key": w["key"],
                 "workflow_id": w["id"],
                 "workflow_name": w["name"],
@@ -1046,7 +1111,12 @@ def build_ci_panorama_and_shards(
                 "expected_max_gap_hours": w["schedule_status"]["expected_max_gap_hours"],
                 "cst_summary": w["schedule_status"]["cst_summary"],
             })
-    alerts.sort(key=lambda a: (0 if a["severity"] == "critical" else 1, -(a.get("streak") or 0), a["workflow_name"].lower()))
+    alerts.sort(key=lambda a: (
+        ALERT_TIER_ORDER.get(a.get("tier", "other"), 9),
+        0 if a["severity"] == "critical" else 1,
+        -(a.get("streak") or 0),
+        a["workflow_name"].lower(),
+    ))
 
     topology = _build_topology(catalog_entries)
 
@@ -1060,13 +1130,17 @@ def build_ci_panorama_and_shards(
         "active_workflows": sum(1 for w in catalog_entries if w["state"] == "active" and not w["reusable_only"]),
         "reusable_workflows": sum(1 for w in catalog_entries if w["reusable_only"] and w["state"] == "active"),
         "disabled_workflows": sum(1 for w in catalog_entries if w["state"] in DISABLED_STATES),
+        "removed_workflows": sum(1 for w in catalog_entries if w["state"] in REMOVED_STATES),
         "yaml_count": len(yaml_by_path),
         "yaml_parse_errors": len(yaml_error_files),
         "yaml_error_files": yaml_error_files,
         "runs_30d": total_runs_30d,
         "alert_count": len(alerts),
-        "scheduled_count": sum(1 for w in catalog_entries if w["schedule_status"]["is_scheduled"]),
-        "gate_count": sum(1 for w in catalog_entries if w["required_gate"]),
+        "gate_alert_count": sum(1 for a in alerts if a.get("tier") == "gate"),
+        "scheduled_alert_count": sum(1 for a in alerts if a.get("tier") == "scheduled"),
+        "other_alert_count": sum(1 for a in alerts if a.get("tier") == "other"),
+        "scheduled_count": sum(1 for w in catalog_entries if w["state"] == "active" and w["schedule_status"]["is_scheduled"]),
+        "gate_count": sum(1 for w in catalog_entries if w["state"] == "active" and w["required_gate"]),
     }
 
     panorama = {

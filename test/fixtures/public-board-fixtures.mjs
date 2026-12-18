@@ -105,6 +105,10 @@ export async function publicBoardFixture(t, collector, options = {}, extraServer
       if (Array.isArray(state.requiredChecks)) return send(200, { contexts: state.requiredChecks });
       return send(404, { message: 'Branch not protected' });
     }
+    if (path.includes('/rules/branches/')) {
+      if (Array.isArray(state.branchRules)) return send(200, state.branchRules);
+      return send(404, { message: 'Not Found' });
+    }
     if (path.endsWith('/actions/artifacts')) return send(200, { total_count: 0, artifacts: [] });
     if (path.endsWith('/issues')) return send(200, state.extraIssues || []);
     if (path.endsWith('/labels')) return send(200, state.labels || []);

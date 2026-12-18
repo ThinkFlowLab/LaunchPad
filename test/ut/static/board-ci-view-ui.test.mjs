@@ -177,8 +177,13 @@ test('GSBCiView renders unified panorama with sidebar, alert strip, SVG topology
   assert.match(html, /可复用 \/ 已停用/);
   assert.match(html, /_reusable-unit\.yml/);
   assert.match(html, /60天自动停用/);
-  // Alert strip & XSS escaping
+  // Calendar renders BEFORE topology so first screen reaches run history immediately.
+  assert.ok(html.indexOf('ci-cal-card') > 0 && html.indexOf('ci-topo-card') > 0);
+  assert.ok(html.indexOf('ci-cal-card') < html.indexOf('ci-topo-card'), 'calendar must render above topology');
+  // Alert strip tiers & XSS escaping
   assert.match(html, /CI 异常 \(2\)/);
+  assert.match(html, /核心定时回归 \(1\)/);
+  assert.match(html, /其他任务 \(1\)/);
   assert.match(html, /Nightly E2E/);
   assert.doesNotMatch(html, /<img src=x onerror=alert\(1\)>/);
   assert.match(html, /&lt;img src=x onerror=alert\(1\)&gt;/);
@@ -259,15 +264,172 @@ test('GSBCiView single-workflow view recomputes KPIs, dynamic calendar, exclusiv
   assert.equal(filtered.jobHealth[0].success_rate, 100);
 });
 
-test('app.js preserves Schema <= 5 fallback when ci.catalog is absent', () => {
+test('app.js preserves Schema <= 5 fallback when ci.catalog is absent and suppresses duplicate delivery-ci card when catalog is populated', () => {
   const appSrc = readFileSync(resolve('public-board/single-repo/static/app.js'), 'utf8');
   const ciSrc = readFileSync(resolve('public-board/single-repo/static/ci-view.js'), 'utf8');
   assert.match(appSrc, /if \(Array\.isArray\(ciSec\?\.data\?\.catalog\) && window\.GSBCiView\)/);
+  assert.match(appSrc, /suppressLegacyDeliveryCi = Array\.isArray\(ciSec\?\.data\?\.catalog\) && ciSec\.data\.catalog\.length > 0/);
   assert.match(appSrc, /renderCI\(ciSec, line\) \+ renderScheduled\(lineSection\(snap, 'scheduled'\)\)/);
   assert.doesNotMatch(appSrc, /cache:\s*['"]no-store['"]/);
   assert.doesNotMatch(appSrc, /\?ts=/);
   assert.doesNotMatch(ciSrc, /cache:\s*['"]no-store['"]/);
   assert.doesNotMatch(ciSrc, /\?ts=/);
+});
+
+test('GSBCiView large-repo defaults collapse calendar & topology, filter empty window sub-rows, dedupe reusable calls, and fold removed workflows', () => {
+  const V = loadCiView();
+  const days = Array.from({ length: 30 }, (_, i) => {
+    const d = new Date(Date.UTC(2026, 10, 19 + i));
+    return { date: d.toISOString().slice(0, 10), collected: true };
+  });
+  const emptyCal = () => Array.from({ length: 30 }, () => []);
+
+  // Build 15 active workflows (>10 expand threshold and >12 topology threshold) + 2 removed probe workflows.
+  const catalog = [];
+  const wfNodes = [];
+  for (let i = 1; i <= 15; i += 1) {
+    const cal = emptyCal();
+    if (i === 1) {
+      // Recent PR runs in last 12 days + old workflow_dispatch run 20 days ago (outside 12d window, inside 30d window).
+      cal[29] = [
+        { id: 1001, attempt: 1, status: 'completed', conclusion: 'success', duration_s: 90, event: 'pull_request', branch: 'feat/pr-a', sha: 'aaaaaaa', time: '10:00:00', url: 'https://github.com/octo/large/actions/runs/1001' },
+        { id: 1002, attempt: 1, status: 'completed', conclusion: 'failure', duration_s: 110, event: 'pull_request', branch: 'feat/pr-b', sha: 'bbbbbbb', time: '11:00:00', url: 'https://github.com/octo/large/actions/runs/1002' },
+      ];
+      cal[5] = [
+        { id: 1003, attempt: 1, status: 'completed', conclusion: 'success', duration_s: 80, event: 'workflow_dispatch', branch: 'old-branch', sha: 'ccccccc', time: '09:00:00', url: 'https://github.com/octo/large/actions/runs/1003' },
+      ];
+    }
+    const isGate = i === 1;
+    const isSched = i === 2;
+    const isCleanup = i === 3;
+    catalog.push({
+      key: String(i),
+      id: i,
+      name: isGate ? 'Main Gate' : isSched ? 'Nightly Regression' : isCleanup ? 'Cleanup SWR images' : `Workflow ${i}`,
+      path: `.github/workflows/wf-${i}.yml`,
+      filename: `wf-${i}.yml`,
+      state: 'active',
+      reusable_only: false,
+      is_reusable: false,
+      required_gate: isGate,
+      required_checks: isGate ? ['unit'] : [],
+      primary_group: isGate ? 'pr_mq' : (isSched || isCleanup) ? 'schedule_chain' : 'manual_other',
+      triggers: isGate
+        ? [{ event: 'pull_request' }]
+        : (isSched || isCleanup)
+          ? [{ event: 'schedule', schedules: [{ cron: '0 18 * * *', cst_label: '每日 02:00', max_gap_hours: 24 }] }]
+          : [{ event: 'workflow_dispatch' }],
+      declared_branches: ['main'],
+      declared_tags: [],
+      declared_paths: [],
+      calls: i === 1 ? [
+        { job_id: 'server-ut', path: '.github/workflows/server.yml', target_key: '99', target_name: 'Isolated Server Checks' },
+        { job_id: 'linux-st', path: '.github/workflows/server.yml', target_key: '99', target_name: 'Isolated Server Checks' },
+      ] : [],
+      called_by: [],
+      triggers_downstream: [],
+      triggered_by: [],
+      jobs_defined: [],
+      stats_30d: { total: i === 1 ? 3 : 1, success: 1, failure: i <= 3 ? 1 : 0, cancelled: 0, in_progress: 0, success_rate: 50, median_duration_s: 90, by_event: {} },
+      default_branch_streak: { branch: 'main', failure_streak: i === 1 ? 1 : i === 2 ? 4 : i === 3 ? 32 : 0, latest_conclusion: i <= 3 ? 'failure' : 'success', failing_jobs: [] },
+      schedule_status: { is_scheduled: isSched || isCleanup, overdue: false, cst_summary: (isSched || isCleanup) ? '每日 02:00' : null },
+      health: i <= 3 ? 'bad' : 'good',
+      has_alert: i <= 3,
+      has_metrics: false,
+      active_branches: [],
+      calendar_30d: cal,
+      calendar_overflow: {},
+      event_branch_summary: i === 1 ? [
+        { event: 'pull_request', branch: '→ main', aggregated: true, target_branch: 'main', branch_count: 2, total: 2, failure_streak: 1, failing_jobs: [], recent_fail_dates: [] },
+        { event: 'workflow_dispatch', branch: 'old-branch', aggregated: false, total: 1, failure_streak: 0, failing_jobs: [], recent_fail_dates: [] },
+      ] : [],
+    });
+    wfNodes.push({
+      id: `wf:${i}`,
+      key: String(i),
+      name: catalog[i - 1].name,
+      health: catalog[i - 1].health,
+      required_gate: isGate,
+      failure_streak: catalog[i - 1].default_branch_streak.failure_streak,
+      success_rate: 50,
+      median_duration_s: 90,
+      runs_30d: 3,
+      subtitle: 'main',
+      primary_group: catalog[i - 1].primary_group,
+      is_scheduled: isSched || isCleanup,
+    });
+  }
+  // Add 2 removed historical probe workflows and 1 manually disabled workflow.
+  catalog.push(
+    { key: '901', id: 901, name: 'Old Probe A', path: '', filename: '', state: 'removed', reusable_only: false, required_gate: false, primary_group: 'reusable_disabled', triggers: [], calls: [], called_by: [], triggers_downstream: [], triggered_by: [], stats_30d: { total: 0, by_event: {} }, default_branch_streak: { branch: 'main', failure_streak: 0, failing_jobs: [] }, schedule_status: { is_scheduled: false, overdue: false }, health: 'disabled', has_alert: false, active_branches: [], calendar_30d: emptyCal(), calendar_overflow: {}, event_branch_summary: [] },
+    { key: '902', id: 902, name: 'Old Probe B', path: '', filename: '', state: 'removed', reusable_only: false, required_gate: false, primary_group: 'reusable_disabled', triggers: [], calls: [], called_by: [], triggers_downstream: [], triggered_by: [], stats_30d: { total: 0, by_event: {} }, default_branch_streak: { branch: 'main', failure_streak: 0, failing_jobs: [] }, schedule_status: { is_scheduled: false, overdue: false }, health: 'disabled', has_alert: false, active_branches: [], calendar_30d: emptyCal(), calendar_overflow: {}, event_branch_summary: [] },
+    { key: '903', id: 903, name: 'Manually Disabled Nightly', path: '.github/workflows/dis.yml', filename: 'dis.yml', state: 'disabled_manually', reusable_only: false, required_gate: false, primary_group: 'reusable_disabled', triggers: [{ event: 'schedule' }], calls: [], called_by: [], triggers_downstream: [], triggered_by: [], stats_30d: { total: 0, by_event: {} }, default_branch_streak: { branch: 'main', failure_streak: 10, failing_jobs: [] }, schedule_status: { is_scheduled: true, overdue: false }, health: 'disabled', has_alert: false, active_branches: [], calendar_30d: emptyCal(), calendar_overflow: {}, event_branch_summary: [] },
+  );
+
+  const ciData = {
+    default_branch: 'main',
+    calendar_zone: 'Asia/Shanghai',
+    calendar_days: days,
+    summary: { total_workflows: 18, active_workflows: 15, reusable_workflows: 0, disabled_workflows: 3, removed_workflows: 2, yaml_count: 16, yaml_parse_errors: 0, runs_30d: 20, alert_count: 3, scheduled_count: 2, gate_count: 1 },
+    alerts: [
+      { type: 'branch_streak', severity: 'critical', tier: 'other', workflow_key: '3', workflow_name: 'Cleanup SWR images', branch: 'main', streak: 32, failing_jobs: [] },
+      { type: 'branch_streak', severity: 'critical', tier: 'scheduled', workflow_key: '2', workflow_name: 'Nightly Regression', branch: 'main', streak: 4, failing_jobs: [] },
+      { type: 'branch_streak', severity: 'critical', tier: 'gate', workflow_key: '1', workflow_name: 'Main Gate', branch: 'main', streak: 1, failing_jobs: [] },
+      // Stale alert for disabled_manually workflow must be filtered out defensively!
+      { type: 'branch_streak', severity: 'critical', tier: 'scheduled', workflow_key: '903', workflow_name: 'Manually Disabled Nightly', branch: 'main', streak: 10, failing_jobs: [] },
+    ],
+    workflow_shards: {},
+    catalog,
+    topology: {
+      trigger_groups: [{ id: 'trg:pr_mq', key: 'pr_mq', label: 'PR & Merge Queue', tone: 'pr', sub: 'main', workflow_keys: ['1'] }],
+      workflow_nodes: wfNodes,
+      reusable_nodes: [],
+      downstream_nodes: [],
+      disabled_summary: [],
+      edges: [{ from: 'trg:pr_mq', to: 'wf:1', kind: 'trigger', tone: 'pr', label: 'main' }],
+    },
+  };
+
+  const html = V.render({ status: 'ok', data: ciData }, { key: 'main', ref: 'main', default: true }, { generated_at: '2026-12-18T12:00:00Z' }, { fetchShard: false });
+
+  // Large repo defaults: collapsed calendar sub-rows, collapsed topology, focus topology filter.
+  assert.equal(V.state.expandMode, 'collapsed');
+  assert.equal(V.state.topoCollapsed, true);
+  assert.equal(V.state.topoFilter, 'focus');
+  assert.doesNotMatch(html, /class="ci-sub-row"/, 'large repo starts with all calendar sub-rows collapsed');
+  assert.doesNotMatch(html, /class="ci-topo-svg"/, 'large repo starts with topology collapsed');
+  assert.match(html, /ci-topo-collapsed-bar/);
+  assert.match(html, /展开门禁与定时/);
+
+  // Tiered alerts: gate before scheduled before other; disabled_manually excluded.
+  assert.match(html, /CI 异常 \(3\)/);
+  assert.ok(html.indexOf('主干门禁 (1)') < html.indexOf('核心定时回归 (1)'));
+  assert.ok(html.indexOf('核心定时回归 (1)') < html.indexOf('其他任务 (1)'));
+  assert.doesNotMatch(html, /Manually Disabled Nightly.*连败/);
+
+  // Deduplicated reusable workflow badge with job names in tooltip.
+  assert.match(html, /↳ 复用 Isolated Server Checks ×2/);
+  assert.match(html, /server-ut、linux-st/);
+  assert.equal(V.dedupeWorkflowCalls(catalog[0].calls).length, 1);
+
+  // Sidebar folds removed workflows under 已删除历史 (2) and excludes them from active/total counts.
+  assert.match(html, /活跃 15 \/ 共 16/);
+  assert.match(html, /全部 16/);
+  assert.match(html, /已删除历史 \(2\)/);
+  assert.doesNotMatch(html, /Old Probe A/, 'removed workflows stay collapsed by default');
+
+  // Expanding workflow #1 in 12d window renders ONLY the non-empty aggregated PR sub-row (drops old-branch 0-run empty sub-row!).
+  V.state.expandedKeys.add('1');
+  V.state.expandMode = 'custom';
+  const expanded12d = V.render({ status: 'ok', data: ciData }, { key: 'main', ref: 'main', default: true }, { generated_at: '2026-12-18T12:00:00Z' }, { fetchShard: false });
+  assert.match(expanded12d, /→ main/);
+  assert.match(expanded12d, /聚合 2 个分支 · 近 12 天 2 次/);
+  assert.doesNotMatch(expanded12d, /old-branch/, '0-run sub-row in 12d window must be filtered out');
+
+  // Switching to 30d window brings old-branch sub-row back cleanly because it ran 20 days ago!
+  V.state.dayWindow = 30;
+  const expanded30d = V.render({ status: 'ok', data: ciData }, { key: 'main', ref: 'main', default: true }, { generated_at: '2026-12-18T12:00:00Z' }, { fetchShard: false });
+  assert.match(expanded30d, /old-branch/, 'sub-row with runs in 30d window appears when viewing 30d');
 });
 
 test('GSBLocalBoard supports both legacy inline board/details and on-demand versioned sidecar loading', async () => {

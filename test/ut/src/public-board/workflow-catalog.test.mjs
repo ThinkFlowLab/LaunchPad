@@ -258,3 +258,64 @@ test('collectWorkflowDefs caches parsed YAML by Git blob SHA, isolates broken fi
   assert.equal(Object.keys(r4.output.files).length, 0);
   assert.equal(Object.keys(r4.output.blobs).length, 0);
 });
+
+test('collectWorkflowDefs extracts GitHub Rulesets required_status_checks and merges with classic branch protection', async (t) => {
+  const work = await mkdtemp(join(tmpdir(), 'wf-rulesets-'));
+  t.after(() => rm(work, { recursive: true, force: true }));
+
+  let classicStatus = 404;
+  let rulesStatus = 200;
+  const server = createServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const sendJson = (code, body) => {
+      res.writeHead(code, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(body));
+    };
+    if (url.pathname === '/repos/octo/rules') {
+      return sendJson(200, { default_branch: 'main', html_url: 'https://github.com/octo/rules' });
+    }
+    if (url.pathname === '/repos/octo/rules/contents/.github/workflows') {
+      return sendJson(200, []);
+    }
+    if (url.pathname === '/repos/octo/rules/branches/main/protection/required_status_checks') {
+      if (classicStatus !== 200) return sendJson(classicStatus, { message: 'Not Found' });
+      return sendJson(200, { contexts: ['classic-lint', 'unit'] });
+    }
+    if (url.pathname === '/repos/octo/rules/rules/branches/main') {
+      if (rulesStatus !== 200) return sendJson(rulesStatus, { message: 'Forbidden' });
+      return sendJson(200, [
+        { type: 'merge_queue', parameters: {} },
+        {
+          type: 'required_status_checks',
+          parameters: {
+            required_status_checks: [
+              { context: 'unit', integration_id: 15368 },
+              { context: 'e2e', integration_id: 15368 },
+            ],
+          },
+        },
+      ]);
+    }
+    return sendJson(404, {});
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }));
+
+  const client = new GitHubClient({ token: 't', apiBase: `http://127.0.0.1:${server.address().port}`, maxWaitMs: 0 });
+
+  // 1. Rulesets only (classic protection 404) -> picks up unit + e2e.
+  const r1 = await collectWorkflowDefs({ fullName: 'octo/rules', stateDir: work, client });
+  assert.deepEqual(r1.output.required_checks, ['unit', 'e2e']);
+
+  // 2. Both classic protection and Rulesets -> merges & deduplicates.
+  classicStatus = 200;
+  const r2 = await collectWorkflowDefs({ fullName: 'octo/rules', stateDir: work, client });
+  assert.deepEqual(r2.output.required_checks, ['classic-lint', 'unit', 'e2e']);
+
+  // 3. Both 403/404 -> preserves previously cached required_checks cleanly.
+  classicStatus = 403;
+  rulesStatus = 403;
+  const r3 = await collectWorkflowDefs({ fullName: 'octo/rules', stateDir: work, client });
+  assert.deepEqual(r3.output.required_checks, ['classic-lint', 'unit', 'e2e']);
+});

@@ -238,7 +238,7 @@ with tempfile.TemporaryDirectory() as tmp:
   assert.equal(panorama.workflow_shards['20'], './data/ci/wf-20.json');
 });
 
-test('ci_catalog caps active_branches, event_branch_summary and shard branches while prioritizing default, long-lived and alerting branches', () => {
+test('ci_catalog aggregates PR/MQ event_branch_summary, caps non-PR branches, and preserves shard branches for detail filtering', () => {
   const script = `
 from datetime import datetime, timezone
 from pathlib import Path
@@ -315,7 +315,7 @@ with tempfile.TemporaryDirectory() as tmp:
     });
   };
 
-  // Default branch + long-lived release branch + alerting PR branch + 50 ephemeral PR branches.
+  // Default branch + long-lived release branch + develop + 51 ephemeral PR branches + 3 merge_group branches.
   addRun('push', 'main', 'success', 12);
   addRun('push', 'release/2.0', 'failure', 11);
   addRun('workflow_dispatch', 'develop', 'success', 9);
@@ -325,6 +325,9 @@ with tempfile.TemporaryDirectory() as tmp:
     for (let c = 0; c < count; c++) {
       addRun('pull_request', `pr/temp-${String(i).padStart(2, '0')}`, 'success', (i + c) % 24);
     }
+  }
+  for (let i = 0; i < 3; i++) {
+    addRun('merge_group', `gh-readonly-queue/main/pr-${i}`, 'success', i % 24);
   }
 
   const out = runPython(script, {
@@ -337,21 +340,313 @@ with tempfile.TemporaryDirectory() as tmp:
   });
 
   assert.equal(out.item.active_branches.length, out.limits.active);
-  assert.equal(out.item.event_branch_summary.length, out.limits.event_branch);
   assert.equal(out.shard_branches.length, out.limits.shard);
 
   const activeNames = out.item.active_branches.map(b => b.branch);
   assert.equal(activeNames[0], 'main', 'default branch must stay first');
   assert.ok(activeNames.includes('release/2.0'), 'long-lived failing non-PR branch must be preserved');
   assert.ok(activeNames.includes('develop'), 'long-lived non-PR branch must be preserved');
-  assert.ok(activeNames.includes('pr/failing-hotfix'), 'alerting branch must be preserved');
-  assert.ok(activeNames.includes('pr/temp-00'), 'most active PR branch must be preserved');
+  assert.ok(activeNames.includes('pr/failing-hotfix'), 'alerting branch must stay available in active_branches');
+  assert.ok(activeNames.includes('pr/temp-00'), 'most active PR branch must stay available for detail filtering');
 
+  // PR/MQ events are aggregated into single event_branch_summary entries instead of exploding into 50+ PR sub-rows.
+  assert.equal(out.item.event_branch_summary.length, 5);
   const evBrKeys = out.item.event_branch_summary.map(x => `${x.event}:${x.branch}`);
   assert.ok(evBrKeys.includes('push:main'));
   assert.ok(evBrKeys.includes('push:release/2.0'));
   assert.ok(evBrKeys.includes('workflow_dispatch:develop'));
-  assert.ok(evBrKeys.includes('pull_request:pr/failing-hotfix'));
+  const prSummary = out.item.event_branch_summary.find(x => x.event === 'pull_request');
+  assert.ok(prSummary);
+  assert.equal(prSummary.branch, '→ main');
+  assert.equal(prSummary.aggregated, true);
+  assert.equal(prSummary.branch_count, 51);
+  assert.equal(prSummary.total, 55);
+  const mqSummary = out.item.event_branch_summary.find(x => x.event === 'merge_group');
+  assert.ok(mqSummary);
+  assert.equal(mqSummary.branch, '→ main');
+  assert.equal(mqSummary.aggregated, true);
+  assert.equal(mqSummary.branch_count, 3);
+  assert.equal(mqSummary.total, 3);
+
+  // Non-PR branches still split per real branch and respect MAX_EVENT_BRANCH_SUMMARY cap.
+  const manyNonPrRuns = [];
+  for (let i = 0; i < 20; i++) {
+    const id = 500 + i;
+    const ts = `2026-12-10T${String(i % 24).padStart(2, '0')}:00:00Z`;
+    manyNonPrRuns.push({
+      id, attempt: 1, workflow_id: 10, name: 'CI', title: `CI #${id}`, channel: 'ci',
+      event: 'push', branch: i === 0 ? 'main' : `release/${i}`, sha: `${id}${'b'.repeat(40)}`.slice(0, 40),
+      status: 'completed', conclusion: i === 2 ? 'failure' : 'success',
+      created_at: ts, started_at: ts, updated_at: ts, duration_s: 60,
+      url: `https://github.com/octo/hello/actions/runs/${id}`, pull_requests: [], jobs: [], jobs_status: 'available',
+    });
+  }
+  const cappedOut = runPython(script, {
+    workflow_catalog: {
+      schema: 1,
+      fetched: true,
+      workflows: [{ id: 10, name: 'CI', path: '.github/workflows/ci.yml', state: 'active', html_url: 'https://github.com/octo/hello/actions/workflows/ci.yml' }],
+    },
+    runs: manyNonPrRuns,
+  });
+  assert.equal(cappedOut.item.event_branch_summary.length, cappedOut.limits.event_branch);
+  assert.ok(cappedOut.item.event_branch_summary.some(x => x.event === 'push' && x.branch === 'release/2' && x.aggregated === false));
+});
+
+test('ci_catalog fixes schedule_overdue false positives, prioritizes YAML on: for trigger grouping, and tiers alerts gate -> scheduled -> other', () => {
+  const script = `
+from datetime import datetime, timezone
+from pathlib import Path
+import tempfile
+from gsb.history import History
+from gsb.ci_catalog import build_ci_panorama_and_shards
+
+payload = json.load(sys.stdin)
+now = datetime(2026, 12, 18, 12, 0, 0, tzinfo=timezone.utc)
+
+with tempfile.TemporaryDirectory() as tmp:
+    history = History(Path(tmp))
+    for run in payload["runs"]:
+        history.put("runs", run)
+    index = {row["id"]: row for _, row in history.rows("runs")}
+    panorama, _ = build_ci_panorama_and_shards(
+        repo="octo/large",
+        repo_url="https://github.com/octo/large",
+        line_key="main",
+        line_ref="main",
+        is_default_line=True,
+        default_branch="main",
+        history=history,
+        line_index=index,
+        workflow_catalog_doc=payload["workflow_catalog"],
+        workflow_defs_doc=payload["workflow_defs"],
+        required_checks=payload["required_checks"],
+        now=now,
+        collected_since="2026-11-01T00:00:00Z",
+        backfill_runs_complete=True,
+        generated_at="2026-12-18T12:00:00Z",
+    )
+    print(json.dumps(panorama))
+`;
+
+  const mkRun = (id, wfId, name, event, branch, conclusion, createdAt) => ({
+    id, attempt: 1, workflow_id: wfId, name, title: `${name} #${id}`, channel: event === 'schedule' ? 'daily' : 'ci',
+    event, branch, sha: `${id}${'c'.repeat(40)}`.slice(0, 40),
+    status: 'completed', conclusion, created_at: createdAt, started_at: createdAt, updated_at: createdAt,
+    duration_s: 120, url: `https://github.com/octo/large/actions/runs/${id}`, pull_requests: [], jobs: [], jobs_status: 'available',
+  });
+
+  const input = {
+    required_checks: ['unit'],
+    workflow_catalog: {
+      schema: 1,
+      fetched: true,
+      workflows: [
+        { id: 1, name: 'Main Gate', path: '.github/workflows/gate.yml', state: 'active' },
+        { id: 2, name: 'Nightly Core', path: '.github/workflows/nightly.yml', state: 'active' },
+        { id: 3, name: 'Cleanup SWR images', path: '.github/workflows/cleanup-swr-images.yml', state: 'active' },
+        { id: 4, name: 'Bench', path: '.github/workflows/bench.yml', state: 'active' },
+        { id: 5, name: 'Layer 1 Review Signal', path: '.github/workflows/layer1.yml', state: 'active' },
+        { id: 6, name: 'Manual Deploy', path: '.github/workflows/deploy.yml', state: 'active' },
+        { id: 7, name: 'Disabled Nightly', path: '.github/workflows/disabled-nightly.yml', state: 'disabled_manually' },
+      ],
+    },
+    workflow_defs: {
+      schema: 1,
+      default_branch: 'main',
+      files: {
+        '.github/workflows/gate.yml': { path: '.github/workflows/gate.yml', sha: 's1' },
+        '.github/workflows/nightly.yml': { path: '.github/workflows/nightly.yml', sha: 's2' },
+        '.github/workflows/cleanup-swr-images.yml': { path: '.github/workflows/cleanup-swr-images.yml', sha: 's3' },
+        '.github/workflows/bench.yml': { path: '.github/workflows/bench.yml', sha: 's4' },
+        '.github/workflows/layer1.yml': { path: '.github/workflows/layer1.yml', sha: 's5' },
+        '.github/workflows/deploy.yml': { path: '.github/workflows/deploy.yml', sha: 's6' },
+        '.github/workflows/disabled-nightly.yml': { path: '.github/workflows/disabled-nightly.yml', sha: 's7' },
+      },
+      blobs: {
+        s1: { name: 'Main Gate', triggers: [{ event: 'pull_request' }, { event: 'push' }], jobs: [{ id: 'unit', name: 'unit' }] },
+        s2: { name: 'Nightly Core', triggers: [{ event: 'schedule', schedules: [{ cron: '0 18 * * *', cst_label: '每日 02:00', max_gap_hours: 24 }] }], jobs: [] },
+        s3: { name: 'Cleanup SWR images', triggers: [{ event: 'schedule', schedules: [{ cron: '0 3 * * *', cst_label: '每日 11:00', max_gap_hours: 24 }] }], jobs: [] },
+        // Bench removed on.schedule (now only workflow_dispatch) — historical schedule runs must NOT trigger schedule_overdue!
+        s4: { name: 'Bench', triggers: [{ event: 'workflow_dispatch' }, { event: 'workflow_call' }], jobs: [] },
+        // Layer 1 Review Signal declares only pull_request_review — historical push runs must NOT put it in push_release!
+        s5: { name: 'Layer 1 Review Signal', triggers: [{ event: 'pull_request_review' }], jobs: [] },
+        // Manual Deploy declares only workflow_dispatch — historical push runs must NOT put it in push_release!
+        s6: { name: 'Manual Deploy', triggers: [{ event: 'workflow_dispatch' }], jobs: [] },
+        // Manually disabled scheduled workflow must NOT trigger schedule_overdue or branch_streak!
+        s7: { name: 'Disabled Nightly', triggers: [{ event: 'schedule', schedules: [{ cron: '0 18 * * *', cst_label: '每日 02:00', max_gap_hours: 24 }] }], jobs: [] },
+      },
+    },
+    runs: [
+      mkRun(101, 1, 'Main Gate', 'push', 'main', 'failure', '2026-12-18T10:00:00Z'),
+      mkRun(201, 2, 'Nightly Core', 'schedule', 'main', 'failure', '2026-12-17T18:00:00Z'),
+      mkRun(202, 2, 'Nightly Core', 'schedule', 'main', 'failure', '2026-12-18T02:00:00Z'),
+      // Cleanup SWR images has huge 5-run streak, yet must rank AFTER gate and core scheduled!
+      mkRun(301, 3, 'Cleanup SWR images', 'schedule', 'main', 'failure', '2026-12-14T03:00:00Z'),
+      mkRun(302, 3, 'Cleanup SWR images', 'schedule', 'main', 'failure', '2026-12-15T03:00:00Z'),
+      mkRun(303, 3, 'Cleanup SWR images', 'schedule', 'main', 'failure', '2026-12-16T03:00:00Z'),
+      mkRun(304, 3, 'Cleanup SWR images', 'schedule', 'main', 'failure', '2026-12-17T03:00:00Z'),
+      mkRun(305, 3, 'Cleanup SWR images', 'schedule', 'main', 'failure', '2026-12-18T03:00:00Z'),
+      // Old historical schedule run for Bench (10 days ago) -> must NOT mark Bench as overdue or scheduled!
+      mkRun(401, 4, 'Bench', 'schedule', 'main', 'success', '2026-12-08T06:00:00Z'),
+      // Historical push runs for Layer 1 Review Signal and Manual Deploy -> YAML on: must win!
+      mkRun(501, 5, 'Layer 1 Review Signal', 'push', 'main', 'success', '2026-12-10T06:00:00Z'),
+      mkRun(601, 6, 'Manual Deploy', 'push', 'main', 'success', '2026-12-10T06:00:00Z'),
+      // Disabled Nightly failed 5 days ago -> must NOT alert!
+      mkRun(701, 7, 'Disabled Nightly', 'schedule', 'main', 'failure', '2026-12-13T02:00:00Z'),
+    ],
+  };
+
+  const panorama = runPython(script, input);
+  const byKey = Object.fromEntries(panorama.catalog.map(w => [w.key, w]));
+
+  // P1-1: Bench removed on.schedule -> is_scheduled false, overdue false; Disabled Nightly -> overdue false.
+  assert.equal(byKey['4'].schedule_status.is_scheduled, false);
+  assert.equal(byKey['4'].schedule_status.overdue, false);
+  assert.equal(byKey['7'].schedule_status.overdue, false);
+  assert.ok(!panorama.alerts.some(a => a.workflow_key === '4' || a.workflow_key === '7'));
+
+  // P1-2: YAML on: takes precedence over historical observed events.
+  assert.equal(byKey['4'].primary_group, 'manual_other');
+  assert.equal(byKey['5'].primary_group, 'pr_mq');
+  assert.equal(byKey['6'].primary_group, 'manual_other');
+
+  // P0-1: Alerts strictly tiered & ordered gate -> scheduled -> other (cleanup demoted to other).
+  assert.deepEqual(
+    panorama.alerts.map(a => [a.tier, a.workflow_key]),
+    [
+      ['gate', '1'],
+      ['scheduled', '2'],
+      ['other', '3'],
+    ],
+  );
+  assert.equal(panorama.summary.gate_count, 1);
+  assert.equal(panorama.summary.gate_alert_count, 1);
+  assert.equal(panorama.summary.scheduled_alert_count, 1);
+  assert.equal(panorama.summary.other_alert_count, 1);
+});
+
+test('collectors._ops_branches and incremental_project extract and merge GitHub Rulesets required_status_checks with graceful degradation', () => {
+  const script = `
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+import tempfile
+from gsb.collectors import Context, _ops_branches
+from gsb.config import Config
+from gsb.github import GitHubError
+from gsb.history import History
+from gsb.incremental_project import build_snapshot_bundle
+
+class FakeGH:
+    def __init__(self, mode):
+        self.mode = mode
+    def paginate(self, path, params=None, **kw):
+        if path.endswith("/branches"):
+            return [{"name": "main", "protected": True, "commit": {"sha": "abc1234567"}}]
+        return []
+    def get(self, path, params=None):
+        if path == "/repos/octo/rules/branches/main/protection":
+            if self.mode == "ruleset_only":
+                raise GitHubError("Branch not protected", kind="not_found", status=404)
+            return {
+                "required_status_checks": {"contexts": ["classic-check"], "checks": [{"context": "unit"}]},
+                "enforce_admins": {"enabled": False},
+            }
+        if path == "/repos/octo/rules/rules/branches/main":
+            if self.mode == "forbidden":
+                raise GitHubError("Forbidden", kind="forbidden", status=403)
+            return [
+                {"type": "merge_queue", "parameters": {}},
+                {
+                    "type": "required_status_checks",
+                    "parameters": {
+                        "required_status_checks": [
+                            {"context": "unit", "integration_id": 15368},
+                            {"context": "e2e", "integration_id": 15368},
+                        ]
+                    },
+                },
+            ]
+        if path == "/repos/octo/rules/rulesets":
+            return [{"name": "Default branch", "enforcement": "active", "target": "branch"}]
+        raise GitHubError("Not found", kind="not_found", status=404)
+
+now = datetime(2026, 12, 18, 12, 0, 0, tzinfo=timezone.utc)
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    cfg = Config(repo="octo/rules", data_dir=root / ".data", cache_dir=root / ".cache")
+    meta = {"default_branch": "main", "html_url": "https://github.com/octo/rules", "created_at": "2026-01-01T00:00:00Z"}
+
+    # 1. Rulesets only (classic protection returns 404) -> extracts unit + e2e and marks protection enabled.
+    notes1 = []
+    res_ruleset_only = _ops_branches(Context(FakeGH("ruleset_only"), cfg, now, meta), notes1)
+
+    # 2. Both classic protection and Rulesets -> merges & deduplicates classic-check + unit + e2e.
+    notes2 = []
+    res_merged = _ops_branches(Context(FakeGH("both"), cfg, now, meta), notes2)
+
+    # 3. Rulesets endpoint returns 403 -> smoothly degrades to classic checks without error.
+    notes3 = []
+    res_forbidden = _ops_branches(Context(FakeGH("forbidden"), cfg, now, meta), notes3)
+
+    # 4. incremental_project passes ops ruleset_required_checks into ci_catalog required_gate matching.
+    history = History(root)
+    (root / ".sync").mkdir(parents=True, exist_ok=True)
+    (root / ".sync/supplements.json").write_text(json.dumps({
+        "day": "2026-12-18",
+        "ops": {"status": "ok", "data": {"branches": res_ruleset_only}, "notes": [], "error": None},
+    }), encoding="utf-8")
+    sync = SimpleNamespace(
+        repo="octo/rules",
+        history=history,
+        state={},
+        settings={},
+        cfg=cfg,
+        now=now,
+        meta=meta,
+        workflow_catalog={
+            "fetched": True,
+            "workflows": [
+                {"id": 10, "name": "CI", "path": ".github/workflows/ci.yml", "state": "active"},
+            ],
+        },
+        workflow_defs={
+            "default_branch": "main",
+            "required_checks": [],
+            "files": {".github/workflows/ci.yml": {"path": ".github/workflows/ci.yml", "sha": "s1"}},
+            "blobs": {"s1": {"name": "CI", "triggers": [{"event": "pull_request"}], "jobs": [{"id": "e2e", "name": "e2e"}]}},
+        },
+        workflows_changed=True,
+        progress=lambda: {"backfill": {"issues": {"complete": True}, "prs": {"complete": True}, "runs": {"complete": True}}},
+        gh=SimpleNamespace(gh=None),
+    )
+    snap, _ = build_snapshot_bundle(sync)
+    print(json.dumps({
+        "ruleset_only": res_ruleset_only,
+        "merged": res_merged,
+        "forbidden": res_forbidden,
+        "notes_forbidden": notes3,
+        "snap_required": snap["quality"]["required_checks"],
+        "snap_ci_gate": snap["sections"]["ci"]["data"]["catalog"][0]["required_gate"],
+        "snap_ci_gate_checks": snap["sections"]["ci"]["data"]["catalog"][0]["required_checks"],
+    }))
+`;
+
+  const out = runPython(script, {});
+  assert.deepEqual(out.ruleset_only.ruleset_required_checks, ['unit', 'e2e']);
+  assert.deepEqual(out.ruleset_only.protection.required_checks, ['e2e', 'unit']);
+  assert.equal(out.ruleset_only.protection.enabled, true);
+
+  assert.deepEqual(out.merged.protection.required_checks, ['classic-check', 'e2e', 'unit']);
+
+  assert.deepEqual(out.forbidden.ruleset_required_checks, []);
+  assert.deepEqual(out.forbidden.protection.required_checks, ['classic-check', 'unit']);
+  assert.equal(out.notes_forbidden.length, 0);
+
+  assert.deepEqual(out.snap_required, ['e2e', 'unit']);
+  assert.equal(out.snap_ci_gate, true);
+  assert.deepEqual(out.snap_ci_gate_checks, ['e2e']);
 });
 
 test('incremental_project layout v2 strips dead/duplicate fields and bodies from snapshot.json and splits board.json and details.json', () => {

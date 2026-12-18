@@ -16,6 +16,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from urllib.parse import quote
 
 from .config import Config
 from .github import GitHub, GitHubError
@@ -477,6 +478,38 @@ def _ops_releases(ctx: Context, notes: list) -> dict:
             "total_downloads": sum(a["downloads"] or 0 for r in rel_list for a in r["assets"])}
 
 
+def _extract_protection_checks(rsc: dict | None) -> list[str]:
+    if not isinstance(rsc, dict):
+        return []
+    seen: list[str] = []
+    for ctx in rsc.get("contexts") or []:
+        if isinstance(ctx, str) and ctx.strip() and ctx.strip() not in seen:
+            seen.append(ctx.strip())
+    for chk in rsc.get("checks") or []:
+        if isinstance(chk, dict):
+            ctx = chk.get("context")
+            if isinstance(ctx, str) and ctx.strip() and ctx.strip() not in seen:
+                seen.append(ctx.strip())
+    return seen
+
+
+def _extract_ruleset_required_checks(rules: list | None) -> list[str]:
+    if not isinstance(rules, list):
+        return []
+    seen: list[str] = []
+    for rule in rules:
+        if not isinstance(rule, dict) or rule.get("type") != "required_status_checks":
+            continue
+        params = rule.get("parameters") or {}
+        if not isinstance(params, dict):
+            continue
+        for item in params.get("required_status_checks") or []:
+            ctx = item.get("context") if isinstance(item, dict) else (item if isinstance(item, str) else None)
+            if isinstance(ctx, str) and ctx.strip() and ctx.strip() not in seen:
+                seen.append(ctx.strip())
+    return seen
+
+
 def _ops_branches(ctx: Context, notes: list) -> dict:
     gh, repo, now, default = ctx.gh, ctx.repo, ctx.now, ctx.default_branch
     branches = gh.paginate(f"/repos/{repo}/branches", {"per_page": 100}, max_pages=2)
@@ -498,16 +531,33 @@ def _ops_branches(ctx: Context, notes: list) -> dict:
         if commits:
             row["last_commit_at"] = ((commits[-1].get("commit") or {}).get("committer") or {}).get("date")
             row["idle_days"] = days_between(now, row["last_commit_at"])
+    quoted_default = quote(default, safe="")
+    classic_checks: list[str] = []
     try:
-        prot = gh.get(f"/repos/{repo}/branches/{default}/protection")
+        prot = gh.get(f"/repos/{repo}/branches/{quoted_default}/protection")
+        classic_checks = _extract_protection_checks(prot.get("required_status_checks"))
         protection = {"enabled": True,
                       "required_reviews": ((prot.get("required_pull_request_reviews") or {}).get("required_approving_review_count")),
-                      "required_checks": ((prot.get("required_status_checks") or {}).get("contexts")),
+                      "required_checks": classic_checks or ((prot.get("required_status_checks") or {}).get("contexts")),
                       "enforce_admins": (prot.get("enforce_admins") or {}).get("enabled")}
     except GitHubError as err:
         default_row = next((r for r in rows if r["is_default"]), None)
         protection = {"enabled": bool(default_row and default_row["protected"]), "readable": False,
                       "reason": err.message, "hint": err.hint, "kind": err.kind}
+    ruleset_checks: list[str] = []
+    branch_rules = None
+    try:
+        raw_branch_rules = gh.get(f"/repos/{repo}/rules/branches/{quoted_default}")
+        if isinstance(raw_branch_rules, list):
+            branch_rules = raw_branch_rules
+            ruleset_checks = _extract_ruleset_required_checks(raw_branch_rules)
+    except GitHubError:
+        branch_rules = None
+    merged_required_checks = sorted(set(classic_checks) | set(ruleset_checks))
+    if merged_required_checks:
+        protection["required_checks"] = merged_required_checks
+    if branch_rules:
+        protection["enabled"] = True
     rulesets = None
     try:
         rulesets = [{"name": r.get("name"), "enforcement": r.get("enforcement"), "target": r.get("target")}
@@ -515,6 +565,7 @@ def _ops_branches(ctx: Context, notes: list) -> dict:
     except GitHubError as err:
         note(notes, "rulesets", err, "仓库 rulesets")
     return {"count": len(branches), "items": rows, "default": default, "protection": protection, "rulesets": rulesets,
+            "ruleset_required_checks": ruleset_checks,
             "stale": [r for r in rows if not r["is_default"] and ((r.get("idle_days") or 0) >= 90 or (r["behind"] or 0) >= 100)]}
 
 

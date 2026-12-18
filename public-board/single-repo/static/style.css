@@ -562,7 +562,7 @@ td.nowrap { white-space: nowrap; }
 /* ---------------------------------------------------------------- CI Panorama & Single Workflow */
 .ci-shell {
   display: grid;
-  grid-template-columns: 248px minmax(0, 1fr);
+  grid-template-columns: 264px minmax(0, 1fr);
   gap: 16px;
   align-items: start;
 }
@@ -619,9 +619,10 @@ td.nowrap { white-space: nowrap; }
   text-align: left; font: inherit; cursor: pointer;
   border: 1px solid transparent; border-radius: 8px;
   background: transparent; color: var(--ink);
-  padding: 8px 9px;
+  padding: 6px 8px;
 }
 .ci-side-all {
+  padding: 8px 9px;
   margin-bottom: 10px;
   border-color: var(--border);
   background: var(--surface-2);
@@ -655,6 +656,21 @@ td.nowrap { white-space: nowrap; }
   margin: 10px 4px 4px;
 }
 .ci-side-list { display: flex; flex-direction: column; gap: 2px; }
+.ci-side-removed-wrap {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--grid);
+}
+.ci-side-removed-toggle {
+  width: 100%;
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  padding: 5px 6px; border: 0; border-radius: 6px;
+  background: transparent; color: var(--muted);
+  font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; text-align: left;
+}
+.ci-side-removed-toggle:hover { background: var(--surface-2); color: var(--ink-2); }
+.ci-side-removed-toggle:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
+.ci-side-removed-list { margin-top: 4px; opacity: 0.85; }
 
 /* Status dots & tags */
 .ci-dot {
@@ -684,25 +700,65 @@ td.nowrap { white-space: nowrap; }
 .ci-mini-tag.pink { background: var(--ci-pink-bg); color: var(--ci-pink-ink); border-color: var(--ci-pink-border); }
 .ci-mini-tag.slate { background: var(--ci-cancel-bg); color: var(--ci-cancel-ink); border-color: var(--ci-cancel-border); }
 
-/* Alert strip */
+/* Alert strip (unified top health summary + tiered alerts) */
 .ci-alert-strip {
   background: var(--surface);
   border: 1px solid var(--border);
   border-left: 4px solid var(--good);
   border-radius: var(--radius);
   padding: 10px 14px;
-  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 14px;
+  display: flex; flex-direction: column; gap: 8px;
 }
 .ci-alert-strip.has-alerts { border-left-color: var(--critical); }
-.ci-alert-left { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; min-width: 0; }
-.ci-alert-title { font-weight: 650; font-size: 13px; color: var(--ci-bad-ink); white-space: nowrap; }
-.ci-alert-list { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+.ci-alert-strip.has-alerts.tone-warn-only { border-left-color: var(--warning); }
+.ci-alert-head {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px;
+}
+.ci-alert-left { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-width: 0; }
+.ci-alert-left .ci-dot { margin-top: 0; }
+.ci-alert-title { font-weight: 650; font-size: 13.5px; color: var(--ci-bad-ink); white-space: nowrap; }
+.ci-alert-strip.tone-warn-only .ci-alert-title { color: var(--ci-warn-ink); }
+.ci-health-pills { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.ci-health-pill {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
+  border: 1px solid var(--border); background: var(--surface-2); color: var(--ink-2);
+  white-space: nowrap;
+}
+.ci-health-pill.good { background: var(--ci-ok-bg); color: var(--ci-ok-ink); border-color: var(--ci-ok-border); }
+.ci-health-pill.bad { background: var(--ci-bad-bg); color: var(--ci-bad-ink); border-color: var(--ci-bad-border); }
+.ci-health-pill.warn { background: var(--ci-warn-bg); color: var(--ci-warn-ink); border-color: var(--ci-warn-border); }
+.ci-health-pill.muted { background: var(--surface-2); color: var(--muted); border-color: var(--grid); font-weight: 500; }
+.ci-alert-tiers {
+  display: flex; flex-direction: column; gap: 6px;
+  padding-top: 6px; border-top: 1px solid var(--grid);
+}
+.ci-alert-tier {
+  display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px;
+}
+.ci-alert-tier.tier-other { opacity: 0.92; }
+.ci-alert-tier-label {
+  display: inline-flex; align-items: center;
+  padding: 1px 7px; border-radius: 5px; font-size: 11px; font-weight: 650;
+  white-space: nowrap; flex: none;
+  border: 1px solid var(--border); background: var(--surface-2); color: var(--ink-2);
+}
+.ci-alert-tier-label.tone-bad { background: var(--ci-bad-bg); color: var(--ci-bad-ink); border-color: var(--ci-bad-border); }
+.ci-alert-tier-label.tone-warn { background: var(--ci-warn-bg); color: var(--ci-warn-ink); border-color: var(--ci-warn-border); }
+.ci-alert-tier-label.tone-slate { background: var(--ci-cancel-bg); color: var(--ci-cancel-ink); border-color: var(--ci-cancel-border); }
+.ci-alert-list { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-width: 0; flex: 1 1 260px; }
 .ci-alert-item {
   display: inline-flex; flex-wrap: wrap; align-items: center; gap: 5px;
-  border: 0; background: transparent; padding: 2px 4px; border-radius: 6px;
+  border: 0; background: transparent; padding: 2px 5px; border-radius: 6px;
   font: inherit; font-size: 12.5px; color: var(--ink); cursor: pointer; text-align: left;
+  max-width: 100%;
 }
 .ci-alert-item:hover { background: var(--surface-2); }
+.ci-alert-more-btn {
+  border: 1px solid var(--border); background: var(--surface-2); color: var(--ink-2);
+  border-radius: 999px; padding: 1px 8px; font: inherit; font-size: 11.5px; cursor: pointer;
+}
+.ci-alert-more-btn:hover { color: var(--ink); border-color: var(--axis); }
 .ci-alert-meta { font-size: 12px; color: var(--ink-2); white-space: nowrap; margin-left: auto; }
 
 /* Card headers & controls */
@@ -717,6 +773,13 @@ td.nowrap { white-space: nowrap; }
 .small-seg button { font-size: 12px; padding: 4px 10px; }
 
 /* Topology SVG */
+.ci-topo-card.is-collapsed .ci-card-head { margin-bottom: 6px; }
+.ci-topo-collapsed-bar {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px;
+  padding: 8px 10px; border-radius: 8px;
+  background: var(--page); border: 1px dashed var(--grid);
+}
+.ci-topo-collapsed-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .ci-topo-scroll { overflow-x: auto; scrollbar-width: thin; }
 .ci-topo-svg { display: block; width: 100%; min-width: 780px; height: auto; }
 .topo-col-title { fill: var(--ink-2); font-size: 11.5px; font-weight: 600; }

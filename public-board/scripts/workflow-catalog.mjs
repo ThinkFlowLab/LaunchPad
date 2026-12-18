@@ -512,31 +512,64 @@ async function fetchRawWorkflowText(client, fullName, filePath, ref) {
 }
 
 /**
- * Single non-retrying fetch for optional branch protection required status checks.
- * Returns string[] or null on 403/404; propagates RateLimitError on 429 / exhausted quota.
+ * Single non-retrying fetch for optional branch protection + GitHub Rulesets required status checks.
+ * Returns string[] when at least one endpoint is readable, or null when both fail (403/404/network);
+ * propagates RateLimitError on 429 / exhausted quota.
  */
-async function fetchRequiredStatusChecks(client, fullName, branch) {
-  const url = `${client.apiBase}/repos/${fullName}/branches/${encodeURIComponent(branch)}/protection/required_status_checks`
+async function fetchOptionalJson(client, fullName, url, label) {
   let res
   try {
     res = await fetch(url, { headers: client.headers('application/vnd.github+json') })
   } catch {
-    return null
+    return { ok: false, body: null }
   }
   if (res.status === 429 || (res.status === 403 && res.headers.get('x-ratelimit-remaining') === '0')) {
-    throw new RateLimitError(`Rate limit hit fetching required status checks for ${fullName}`)
+    throw new RateLimitError(`Rate limit hit fetching ${label} for ${fullName}`)
   }
-  if (!res.ok) return null
+  if (!res.ok) return { ok: false, body: null }
   try {
-    const body = await res.json()
-    const contexts = asStringArray(body?.contexts)
-    const checks = Array.isArray(body?.checks)
-      ? uniqueStrings(body.checks.map((c) => (c && typeof c === 'object' ? c.context : '')))
-      : []
-    return uniqueStrings([...contexts, ...checks])
+    return { ok: true, body: await res.json() }
   } catch {
-    return null
+    return { ok: false, body: null }
   }
+}
+
+function extractRulesetRequiredChecks(rules) {
+  if (!Array.isArray(rules)) return []
+  const found = []
+  for (const rule of rules) {
+    if (!rule || typeof rule !== 'object' || rule.type !== 'required_status_checks') continue
+    const list = rule.parameters?.required_status_checks
+    if (!Array.isArray(list)) continue
+    for (const item of list) {
+      const ctx = typeof item === 'string' ? item : (item && typeof item === 'object' ? item.context : '')
+      if (typeof ctx === 'string' && ctx.trim()) found.push(ctx.trim())
+    }
+  }
+  return uniqueStrings(found)
+}
+
+async function fetchRequiredStatusChecks(client, fullName, branch) {
+  const encodedBranch = encodeURIComponent(branch)
+  const protUrl = `${client.apiBase}/repos/${fullName}/branches/${encodedBranch}/protection/required_status_checks`
+  const rulesUrl = `${client.apiBase}/repos/${fullName}/rules/branches/${encodedBranch}`
+
+  const protRes = await fetchOptionalJson(client, fullName, protUrl, 'required status checks')
+  const rulesRes = await fetchOptionalJson(client, fullName, rulesUrl, 'branch rulesets')
+
+  if (!protRes.ok && !rulesRes.ok) return null
+
+  const collected = []
+  if (protRes.ok && protRes.body && typeof protRes.body === 'object') {
+    collected.push(...asStringArray(protRes.body.contexts))
+    if (Array.isArray(protRes.body.checks)) {
+      collected.push(...protRes.body.checks.map((c) => (c && typeof c === 'object' ? c.context : '')))
+    }
+  }
+  if (rulesRes.ok) {
+    collected.push(...extractRulesetRequiredChecks(rulesRes.body))
+  }
+  return uniqueStrings(collected)
 }
 
 /**

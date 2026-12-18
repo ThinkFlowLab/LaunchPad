@@ -582,12 +582,20 @@ test('CI panorama displays trigger topology, expandable calendar, single workflo
     await expect(sidebar).toContainText('Stale Check');
     await expect(sidebar).toContainText('Legacy Bench');
 
-    // Top CI alert strip shows independent Nightly E2E main streak + disabled_inactivity Stale Check + isolated YAML error badge.
+    // Top CI alert strip shows tiered independent alerts (no duplicate legacy delivery-ci card) + isolated YAML error badge.
+    await expect(page.locator('#tab-ci [data-testid="public-board-delivery-ci"]')).toHaveCount(0);
     const alerts = page.locator('#tab-ci .ci-alert-strip');
+    await expect(alerts).toContainText('核心定时回归');
     await expect(alerts).toContainText('Nightly E2E');
     await expect(alerts).toContainText('连败 2 次');
+    await expect(alerts).toContainText('其他任务');
     await expect(alerts).toContainText('Stale Check');
     await expect(alerts).toContainText('1 个 YAML 解析异常');
+
+    // Panorama calendar sits directly above topology card so readers reach run history on the first screen.
+    const calBox = await page.locator('#tab-ci .ci-cal-card').boundingBox();
+    const topoBox = await page.locator('#tab-ci .ci-topo-card').boundingBox();
+    expect(calBox && topoBox && calBox.y < topoBox.y).toBe(true);
 
     // Compact SVG topology renders 3 columns, supports filter + collapse/expand + hover linkage.
     const topoSvg = page.locator('#tab-ci .ci-topo-svg');

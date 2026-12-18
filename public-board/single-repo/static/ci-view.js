@@ -11,6 +11,20 @@
     const str = String(s ?? '');
     return str.length > max ? `${str.slice(0, Math.max(1, max - 1))}…` : str;
   };
+  const clipWidth = (s, maxUnits) => {
+    const str = String(s ?? '');
+    let units = 0;
+    let out = '';
+    for (const ch of str) {
+      const w = ch.charCodeAt(0) > 0xff ? 1.7 : 1;
+      if (units + w > maxUnits) {
+        return out.length ? `${out.slice(0, Math.max(1, out.length - 1))}…` : '…';
+      }
+      units += w;
+      out += ch;
+    }
+    return str;
+  };
   const dur = (s) => {
     if (s == null) return '—';
     s = Math.round(s);
@@ -55,6 +69,23 @@
   const FAILURE_SET = new Set(['failure', 'timed_out', 'startup_failure']);
   const CANCEL_SET = new Set(['cancelled', 'skipped']);
   const DISABLED_SET = new Set(['disabled_inactivity', 'disabled_manually', 'disabled_fork', 'removed', 'deleted']);
+  const REMOVED_SET = new Set(['removed', 'deleted']);
+  const AGGREGATED_PR_EVENTS = new Set([
+    'pull_request',
+    'pull_request_target',
+    'pull_request_review',
+    'pull_request_review_comment',
+    'merge_group',
+  ]);
+  const MAINTENANCE_RE = /(?:^|[\s\-_/.(])(cleanup|clean[\s\-_]?up|maintenance|housekeeping|prune|purge|stale|sweeper|janitor|清理|维护)(?:$|[\s\-_/.):])/i;
+  const LARGE_REPO_EXPAND_THRESHOLD = 10;
+  const LARGE_REPO_TOPO_THRESHOLD = 12;
+  const ALERT_TIER_ORDER = { gate: 0, scheduled: 1, other: 2 };
+  const ALERT_TIER_META = {
+    gate: { label: '主干门禁', tone: 'bad' },
+    scheduled: { label: '核心定时回归', tone: 'warn' },
+    other: { label: '其他任务', tone: 'slate' },
+  };
 
   const CONCLUSION_NAME = {
     success: '成功', failure: '失败', timed_out: '超时', cancelled: '取消',
@@ -72,6 +103,8 @@
   const EVENT_SHORT = {
     pull_request: 'PR',
     pull_request_target: 'PR Target',
+    pull_request_review: 'PR Review',
+    pull_request_review_comment: 'PR Review',
     merge_group: 'MQ',
     push: 'Push',
     schedule: 'Cron',
@@ -88,6 +121,8 @@
     workflow_dispatch: '手动触发',
     pull_request: 'PR 检查',
     pull_request_target: '外部 PR 触发',
+    pull_request_review: 'PR 评审',
+    pull_request_review_comment: 'PR 评审评论',
     merge_group: '合并队列',
     push: '推送触发',
     release: '版本发布',
@@ -138,13 +173,78 @@
     return clean;
   }
 
+  function isMaintenanceWorkflow(wf) {
+    if (!wf) return false;
+    const hay = `${wf.name || ''} ${wf.filename || ''}`.trim();
+    return Boolean(hay && MAINTENANCE_RE.test(hay));
+  }
+
+  function hasDeclaredSchedule(wf) {
+    if (!wf) return false;
+    const triggers = Array.isArray(wf.triggers) ? wf.triggers : [];
+    const hasYaml = triggers.length > 0 && !wf.parse_error;
+    if (hasYaml) return triggers.some((t) => t?.event === 'schedule');
+    return Boolean(wf.schedule_status?.is_scheduled);
+  }
+
+  function hasEffectiveAlert(wf) {
+    if (!wf) return false;
+    if (wf.state === 'disabled_manually' || REMOVED_SET.has(wf.state)) return false;
+    if (wf.state === 'disabled_inactivity') return true;
+    if (wf.state === 'active' && (wf.default_branch_streak?.failure_streak || 0) >= 1) return true;
+    if (wf.state === 'active' && wf.schedule_status?.overdue && hasDeclaredSchedule(wf)) return true;
+    return false;
+  }
+
+  function classifyAlertTier(alert, wf) {
+    if (alert?.tier && Object.prototype.hasOwnProperty.call(ALERT_TIER_ORDER, alert.tier)) {
+      // Defensive: for older snapshots before maintenance demotion, ensure cleanup workflows stay in 'other'.
+      if (alert.tier === 'scheduled' && wf && isMaintenanceWorkflow(wf)) return 'other';
+      return alert.tier;
+    }
+    if (wf?.alert_tier && Object.prototype.hasOwnProperty.call(ALERT_TIER_ORDER, wf.alert_tier)) {
+      return wf.alert_tier;
+    }
+    if (wf?.state === 'active' && wf.required_gate) return 'gate';
+    if (wf?.state === 'active' && hasDeclaredSchedule(wf) && !isMaintenanceWorkflow(wf)) return 'scheduled';
+    return 'other';
+  }
+
+  function dedupeWorkflowCalls(calls) {
+    const byTarget = new Map();
+    for (const c of calls || []) {
+      if (!c) continue;
+      const targetKey = c.target_key || null;
+      const targetName = c.target_name || c.path || '';
+      const key = targetKey ? `k:${targetKey}` : `p:${c.path || targetName}`;
+      let entry = byTarget.get(key);
+      if (!entry) {
+        entry = {
+          target_key: targetKey,
+          target_name: targetName,
+          path: c.path || '',
+          job_ids: [],
+          count: 0,
+        };
+        byTarget.set(key, entry);
+      }
+      entry.count += 1;
+      if (c.job_id && !entry.job_ids.includes(c.job_id)) {
+        entry.job_ids.push(c.job_id);
+      }
+    }
+    return [...byTarget.values()];
+  }
+
   // ------------------------------------------------------------------ state
   const CI_STATE = {
     lineKey: null,
     selected: null,
     sidebarQuery: '',
     sidebarFilter: 'all',
+    sidebarRemovedOpen: false,
     mobileDrawerOpen: false,
+    alertOtherExpanded: false,
     topoFilter: 'all',
     topoCollapsed: false,
     groupMode: 'trigger',
@@ -169,17 +269,31 @@
   }
 
   function ensureExpandedInitialized(ciData, lineKey) {
-    const sig = `${lineKey}:${(ciData.catalog || []).map((w) => w.key).join(',')}`;
+    const catalog = ciData.catalog || [];
+    const sig = `${lineKey}:${catalog.map((w) => w.key).join(',')}`;
     if (CI_STATE.expandedInitializedLine === sig) return;
     const prevLine = CI_STATE.expandedInitializedLine?.split(':')[0];
+    const activeCount = catalog.filter((w) => w.state === 'active' && !w.reusable_only).length;
     if (prevLine !== lineKey) {
       CI_STATE.expandedKeys = new Set();
-      CI_STATE.expandMode = 'alerts';
+      CI_STATE.expandMode = activeCount > LARGE_REPO_EXPAND_THRESHOLD ? 'collapsed' : 'alerts';
+      CI_STATE.topoCollapsed = activeCount > LARGE_REPO_TOPO_THRESHOLD;
+      if (activeCount > LARGE_REPO_TOPO_THRESHOLD) {
+        const wfNodes = ciData.topology?.workflow_nodes || [];
+        const hasFocus = wfNodes.some((w) => w.required_gate || w.is_scheduled || w.failure_streak > 0);
+        CI_STATE.topoFilter = hasFocus ? 'focus' : 'all';
+      } else {
+        CI_STATE.topoFilter = 'all';
+      }
+      CI_STATE.sidebarRemovedOpen = false;
+      CI_STATE.alertOtherExpanded = false;
     }
     if (CI_STATE.expandMode === 'alerts') {
-      CI_STATE.expandedKeys = new Set((ciData.catalog || []).filter((w) => w.has_alert).map((w) => w.key));
+      CI_STATE.expandedKeys = new Set(catalog.filter(hasEffectiveAlert).map((w) => w.key));
     } else if (CI_STATE.expandMode === 'all') {
-      CI_STATE.expandedKeys = new Set((ciData.catalog || []).filter((w) => w.state === 'active' && !w.reusable_only).map((w) => w.key));
+      CI_STATE.expandedKeys = new Set(catalog.filter((w) => w.state === 'active' && !w.reusable_only).map((w) => w.key));
+    } else if (CI_STATE.expandMode === 'collapsed') {
+      CI_STATE.expandedKeys = new Set();
     }
     CI_STATE.expandedInitializedLine = sig;
   }
@@ -272,15 +386,18 @@
     const q = CI_STATE.sidebarQuery.trim().toLowerCase();
     const filter = CI_STATE.sidebarFilter;
 
-    const totalCount = catalog.length;
-    const alertCount = catalog.filter((w) => w.has_alert).length;
-    const schedCount = catalog.filter((w) => w.schedule_status?.is_scheduled).length;
-    const gateCount = catalog.filter((w) => w.required_gate).length;
+    const liveCatalog = catalog.filter((w) => !REMOVED_SET.has(w.state));
+    const removedCatalog = catalog.filter((w) => REMOVED_SET.has(w.state));
+    const activeTotal = liveCatalog.filter((w) => w.state === 'active' && !w.reusable_only).length;
+    const liveCount = liveCatalog.length;
+    const alertCount = liveCatalog.filter(hasEffectiveAlert).length;
+    const schedCount = liveCatalog.filter((w) => w.state !== 'disabled_manually' && hasDeclaredSchedule(w)).length;
+    const gateCount = liveCatalog.filter((w) => w.state === 'active' && w.required_gate).length;
 
     const matches = (w) => {
-      if (filter === 'alert' && !w.has_alert) return false;
-      if (filter === 'scheduled' && !w.schedule_status?.is_scheduled) return false;
-      if (filter === 'gate' && !w.required_gate) return false;
+      if (filter === 'alert' && !hasEffectiveAlert(w)) return false;
+      if (filter === 'scheduled' && !(w.state !== 'disabled_manually' && hasDeclaredSchedule(w))) return false;
+      if (filter === 'gate' && !(w.state === 'active' && w.required_gate)) return false;
       if (q) {
         const hay = `${w.name || ''} ${w.path || ''} ${w.filename || ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
@@ -288,12 +405,14 @@
       return true;
     };
 
-    const filtered = catalog.filter(matches);
-    const activeItems = filtered.filter((w) => w.state === 'active' && !w.reusable_only);
-    const otherItems = filtered.filter((w) => w.state !== 'active' || w.reusable_only);
+    const filteredLive = liveCatalog.filter(matches);
+    const activeItems = filteredLive.filter((w) => w.state === 'active' && !w.reusable_only);
+    const otherItems = filteredLive.filter((w) => w.state !== 'active' || w.reusable_only);
+    const filteredRemoved = filter === 'all' ? removedCatalog.filter(matches) : [];
+    const removedOpen = CI_STATE.sidebarRemovedOpen || Boolean(q) || filteredRemoved.some((w) => w.key === selectedKey);
 
     const chips = [
-      ['all', `全部 ${totalCount}`],
+      ['all', `全部 ${liveCount}`],
       ['alert', `异常 ${alertCount}`, alertCount > 0 ? 'bad' : ''],
       ['scheduled', `定时 ${schedCount}`],
       ['gate', `门禁 ${gateCount}`],
@@ -307,15 +426,16 @@
       const streak = w.default_branch_streak?.failure_streak || 0;
       const badges = [];
       if (w.required_gate) badges.push('<span class="ci-mini-tag purple">门禁</span>');
-      if (streak >= 2) badges.push(`<span class="ci-mini-tag bad">连败×${streak}</span>`);
-      else if (streak === 1) badges.push('<span class="ci-mini-tag bad">失败</span>');
-      else if (w.schedule_status?.overdue) badges.push('<span class="ci-mini-tag warn">逾期</span>');
+      if (w.state === 'active' && streak >= 2) badges.push(`<span class="ci-mini-tag bad">连败×${streak}</span>`);
+      else if (w.state === 'active' && streak === 1) badges.push('<span class="ci-mini-tag bad">失败</span>');
+      else if (w.state === 'active' && w.schedule_status?.overdue && hasDeclaredSchedule(w)) badges.push('<span class="ci-mini-tag warn">逾期</span>');
       const rateHtml = w.reusable_only
         ? ''
         : DISABLED_SET.has(w.state)
           ? ''
           : `<span class="ci-side-rate num ${rateTone(w.stats_30d?.success_rate)}">${w.stats_30d?.total ? pct(w.stats_30d.success_rate) : '—'}</span>`;
 
+      const trgText = triggerSummaryText(w);
       let subline = '';
       if (w.reusable_only) {
         const callers = w.called_by?.length || 0;
@@ -326,13 +446,25 @@
       } else if (w.parse_error) {
         subline = `<span class="ci-mini-tag warn">YAML 解析异常</span>${badges.join('')}`;
       } else {
-        subline = `<span class="ci-side-meta">${esc(triggerSummaryText(w))}</span>${badges.join('')}`;
+        subline = `<span class="ci-side-meta">${esc(trgText)}</span>${badges.join('')}`;
       }
 
-      return `<button type="button" class="ci-side-item${isSelected ? ' active' : ''}" data-ci-select="${esc(w.key)}"${isSelected ? ' aria-current="page"' : ''}>
+      const tipLines = [w.name];
+      if (w.path) tipLines.push(w.path);
+      if (w.reusable_only) {
+        tipLines.push(`可复用 workflow_call${w.called_by?.length ? ` · 被 ${w.called_by.length} 处调用` : ''}`);
+      } else if (DISABLED_SET.has(w.state)) {
+        tipLines.push(`状态：${STATE_LABEL[w.state] || w.state}${w.stats_30d?.total ? ` · 近 30 天 ${n(w.stats_30d.total)} 次历史运行` : ''}`);
+      } else {
+        if (trgText && trgText !== '—') tipLines.push(`触发：${trgText}`);
+        tipLines.push(w.stats_30d?.total ? `近 30 天：${pct(w.stats_30d.success_rate)}（${n(w.stats_30d.total)} 次）` : '近 30 天未触发');
+        if (streak > 0) tipLines.push(`默认分支当前连败 ${streak} 次`);
+      }
+
+      return `<button type="button" class="ci-side-item${isSelected ? ' active' : ''}" data-ci-select="${esc(w.key)}"${isSelected ? ' aria-current="page"' : ''}${tip(tipLines.join('\n'))}>
         <span class="ci-dot ${tone}" aria-hidden="true"></span>
         <span class="ci-side-text">
-          <span class="ci-side-top"><span class="ci-side-name" title="${esc(w.name)}">${esc(w.name)}</span>${rateHtml}</span>
+          <span class="ci-side-top"><span class="ci-side-name">${esc(w.name)}</span>${rateHtml}</span>
           <span class="ci-side-sub">${subline}</span>
         </span>
       </button>`;
@@ -342,10 +474,27 @@
       ? (catalog.find((w) => w.key === selectedKey)?.name || selectedKey)
       : 'CI 全景图（All）';
 
+    const headCountLabel = removedCatalog.length
+      ? `活跃 ${n(activeTotal)} / 共 ${n(liveCount)}`
+      : `共 ${n(liveCount)} 个`;
+    const headCountTip = removedCatalog.length
+      ? `活跃 ${activeTotal} 个 · 复用/停用 ${liveCount - activeTotal} 个 · 另有 ${removedCatalog.length} 个已删除历史收纳在底部`
+      : `活跃 ${activeTotal} 个 · 共 ${liveCount} 个 Workflow`;
+
+    const removedSection = filteredRemoved.length
+      ? `<div class="ci-side-removed-wrap">
+          <button type="button" class="ci-side-removed-toggle" data-ci-removed-toggle aria-expanded="${removedOpen}">
+            <span>${removedOpen ? '▾' : '▸'} 已删除历史 (${filteredRemoved.length})</span>
+            <span class="muted small">${removedOpen ? '收起' : '展开'}</span>
+          </button>
+          ${removedOpen ? `<div class="ci-side-list ci-side-removed-list">${filteredRemoved.map(renderItem).join('')}</div>` : ''}
+        </div>`
+      : '';
+
     const inner = `
       <div class="ci-side-head">
         <span class="ci-side-title">Workflows</span>
-        <span class="muted small">共 ${n(totalCount)} 个</span>
+        <span class="muted small"${tip(headCountTip)}>${headCountLabel}</span>
       </div>
       <div class="ci-side-search">
         <input type="search" data-ci-search placeholder="搜索名称或 .yml 文件名…" value="${esc(CI_STATE.sidebarQuery)}" aria-label="搜索 Workflow">
@@ -355,19 +504,20 @@
         <span class="ci-all-icon" aria-hidden="true">✦</span>
         <span class="ci-side-text">
           <span class="ci-side-name">CI 全景图（All）</span>
-          <span class="ci-side-meta">触发拓扑 + 全景运行日历</span>
+          <span class="ci-side-meta">全景运行日历 + 触发依赖拓扑</span>
         </span>
       </button>
       ${activeItems.length ? `<div class="ci-side-group-label"><span>活跃 Workflows</span><span>${activeItems.length}</span></div><div class="ci-side-list">${activeItems.map(renderItem).join('')}</div>` : ''}
       ${otherItems.length ? `<div class="ci-side-group-label"><span>可复用 / 已停用</span><span>${otherItems.length}</span></div><div class="ci-side-list">${otherItems.map(renderItem).join('')}</div>` : ''}
-      ${!activeItems.length && !otherItems.length ? '<div class="empty small">没有匹配的 Workflow</div>' : ''}
+      ${removedSection}
+      ${!activeItems.length && !otherItems.length && !filteredRemoved.length ? '<div class="empty small">没有匹配的 Workflow</div>' : ''}
     `;
 
     return `
       <div class="ci-mobile-bar">
         <button type="button" class="ci-mobile-toggle" data-ci-mobile-drawer aria-expanded="${CI_STATE.mobileDrawerOpen}" aria-controls="ci-sidebar-panel">
           <span class="ci-mobile-current"><span class="muted small">当前视图</span><strong>${esc(currentLabel)}</strong></span>
-          <span class="ci-mobile-caret">Workflows (${totalCount}) ${CI_STATE.mobileDrawerOpen ? '▲' : '▾'}</span>
+          <span class="ci-mobile-caret">Workflows (${liveCount}) ${CI_STATE.mobileDrawerOpen ? '▲' : '▾'}</span>
         </button>
       </div>
       <aside id="ci-sidebar-panel" class="ci-sidebar${CI_STATE.mobileDrawerOpen ? ' open' : ''}" aria-label="Workflow 导航">
@@ -378,18 +528,68 @@
 
   // --------------------------------------------------------------- alert strip
   function renderAlertStrip(ciData) {
-    const alerts = ciData.alerts || [];
+    const catalog = ciData.catalog || [];
+    const byKey = new Map(catalog.map((w) => [w.key, w]));
     const sum = ciData.summary || {};
+
+    const activeWfs = catalog.filter((w) => w.state === 'active' && !w.reusable_only);
+    const gateWfs = activeWfs.filter((w) => w.required_gate);
+    const gateBad = gateWfs.filter((w) => (w.default_branch_streak?.failure_streak || 0) > 0);
+    const coreSchedWfs = activeWfs.filter((w) => !w.required_gate && hasDeclaredSchedule(w) && !isMaintenanceWorkflow(w));
+    const coreSchedBad = coreSchedWfs.filter((w) => (w.default_branch_streak?.failure_streak || 0) > 0 || (w.schedule_status?.overdue && hasDeclaredSchedule(w)));
+
+    // Keep only valid live alerts (defensively ignore disabled_manually/removed or phantom schedule_overdue on old snapshots).
+    const alerts = (ciData.alerts || [])
+      .filter((a) => {
+        const wf = byKey.get(a.workflow_key);
+        if (wf && (wf.state === 'disabled_manually' || REMOVED_SET.has(wf.state))) return false;
+        if (a.type === 'schedule_overdue' && wf && !hasDeclaredSchedule(wf)) return false;
+        return true;
+      })
+      .map((a) => ({ ...a, _tier: classifyAlertTier(a, byKey.get(a.workflow_key)) }))
+      .sort((a, b) => (
+        (ALERT_TIER_ORDER[a._tier] ?? 9) - (ALERT_TIER_ORDER[b._tier] ?? 9)
+        || (a.severity === 'critical' ? 0 : 1) - (b.severity === 'critical' ? 0 : 1)
+        || (b.streak || 0) - (a.streak || 0)
+        || String(a.workflow_name || '').localeCompare(String(b.workflow_name || ''))
+      ));
+
+    const byTier = { gate: [], scheduled: [], other: [] };
+    for (const a of alerts) {
+      (byTier[a._tier] || byTier.other).push(a);
+    }
+
+    const healthPills = [];
+    healthPills.push(`<span class="ci-health-pill neutral">活跃 ${n(activeWfs.length)}</span>`);
+    if (gateWfs.length > 0) {
+      healthPills.push(gateBad.length
+        ? `<span class="ci-health-pill bad">主干门禁 ${gateBad.length}/${gateWfs.length} 异常</span>`
+        : `<span class="ci-health-pill good">主干门禁 ${gateWfs.length}/${gateWfs.length} 正常</span>`);
+    } else {
+      healthPills.push(`<span class="ci-health-pill muted"${tip('未读取到分支保护或 GitHub Rulesets 的必过检查配置')}>门禁未识别</span>`);
+    }
+    if (coreSchedWfs.length > 0) {
+      healthPills.push(coreSchedBad.length
+        ? `<span class="ci-health-pill ${coreSchedBad.some((w) => (w.default_branch_streak?.failure_streak || 0) > 0) ? 'bad' : 'warn'}">核心定时 ${coreSchedBad.length}/${coreSchedWfs.length} 异常</span>`
+        : `<span class="ci-health-pill good">核心定时 ${coreSchedWfs.length}/${coreSchedWfs.length} 正常</span>`);
+    }
+
     const metaRight = `<span class="ci-alert-meta">${sum.yaml_count ? `${n(sum.yaml_count)} 个 YAML 定义 · ` : ''}近 30 天 ${n(sum.runs_30d || 0)} 次运行${sum.yaml_parse_errors ? ` · <span class="ci-mini-tag warn"${tip((sum.yaml_error_files || []).map((f) => `${f.path}: ${f.error}`).join('\n'))}>${sum.yaml_parse_errors} 个 YAML 解析异常</span>` : ''}</span>`;
 
     if (!alerts.length) {
       return `<div class="ci-alert-strip ok" role="region" aria-label="CI 状态摘要">
-        <div class="ci-alert-left"><span class="ci-dot good" aria-hidden="true"></span><strong>全部 ${n(sum.active_workflows ?? 0)} 个活跃 Workflow 状态正常</strong></div>
-        ${metaRight}
+        <div class="ci-alert-head">
+          <div class="ci-alert-left">
+            <span class="ci-dot good" aria-hidden="true"></span>
+            <strong>全部 ${n(activeWfs.length || sum.active_workflows || 0)} 个活跃 Workflow 状态正常</strong>
+            <div class="ci-health-pills">${healthPills.join('')}</div>
+          </div>
+          ${metaRight}
+        </div>
       </div>`;
     }
 
-    const items = alerts.slice(0, 6).map((a) => {
+    const renderAlertBtn = (a) => {
       if (a.type === 'branch_streak') {
         const jobsText = a.failing_jobs?.length ? ` · ${esc(a.failing_jobs.slice(0, 2).join('、'))}` : '';
         return `<button type="button" class="ci-alert-item" data-ci-select="${esc(a.workflow_key)}">
@@ -410,14 +610,37 @@
         <strong>${esc(a.workflow_name)}</strong>
         <span class="muted">(${a.hours_since_last_run != null ? `已 ${Math.round(a.hours_since_last_run)}h 未运行` : '尚未触发'})</span>
       </button>`;
-    }).join('');
+    };
 
-    return `<div class="ci-alert-strip has-alerts" role="region" aria-label="CI 异常聚焦">
-      <div class="ci-alert-left">
-        <span class="ci-alert-title">CI 异常 (${alerts.length})</span>
-        <div class="ci-alert-list">${items}${alerts.length > 6 ? `<span class="muted small">另有 ${alerts.length - 6} 项</span>` : ''}</div>
+    const tierRows = ['gate', 'scheduled', 'other']
+      .filter((t) => byTier[t].length > 0)
+      .map((t) => {
+        const list = byTier[t];
+        const meta = ALERT_TIER_META[t];
+        const limit = t === 'other' && !CI_STATE.alertOtherExpanded ? 4 : 12;
+        const shown = list.slice(0, limit);
+        const hiddenCount = list.length - shown.length;
+        const moreBtn = t === 'other' && list.length > 4
+          ? `<button type="button" class="ci-alert-more-btn" data-ci-alert-other-toggle aria-expanded="${CI_STATE.alertOtherExpanded}">${CI_STATE.alertOtherExpanded ? '收起' : `展开其余 ${hiddenCount} 项`}</button>`
+          : (hiddenCount > 0 ? `<span class="muted small">另有 ${hiddenCount} 项</span>` : '');
+        return `<div class="ci-alert-tier tier-${t}" data-alert-tier="${t}">
+          <span class="ci-alert-tier-label tone-${meta.tone}">${esc(meta.label)} (${list.length})</span>
+          <div class="ci-alert-list">${shown.map(renderAlertBtn).join('')}${moreBtn}</div>
+        </div>`;
+      })
+      .join('');
+
+    const hasSevereTier = byTier.gate.length > 0 || byTier.scheduled.length > 0;
+    return `<div class="ci-alert-strip has-alerts${hasSevereTier ? '' : ' tone-warn-only'}" role="region" aria-label="CI 异常聚焦">
+      <div class="ci-alert-head">
+        <div class="ci-alert-left">
+          <span class="ci-dot ${hasSevereTier ? 'bad' : 'warn'}" aria-hidden="true"></span>
+          <span class="ci-alert-title">CI 异常 (${alerts.length})</span>
+          <div class="ci-health-pills">${healthPills.join('')}</div>
+        </div>
+        ${metaRight}
       </div>
-      ${metaRight}
+      <div class="ci-alert-tiers">${tierRows}</div>
     </div>`;
   }
 
@@ -426,30 +649,61 @@
     const topo = ciData.topology || {};
     const collapsed = CI_STATE.topoCollapsed;
     const filter = CI_STATE.topoFilter;
+    const allWfNodes = topo.workflow_nodes || [];
+    const activeCount = (ciData.catalog || []).filter((w) => w.state === 'active' && !w.reusable_only).length;
+    const catalogByKey = new Map((ciData.catalog || []).map((w) => [w.key, w]));
+    const isTopoNodeScheduled = (w) => {
+      const cat = catalogByKey.get(w.key);
+      return cat ? hasDeclaredSchedule(cat) : Boolean(w.is_scheduled);
+    };
+    const gateCount = allWfNodes.filter((w) => w.required_gate).length;
+    const focusCount = allWfNodes.filter((w) => w.required_gate || isTopoNodeScheduled(w) || w.failure_streak > 0).length;
+    const triggerCount = (topo.trigger_groups || []).length;
+    const reusableCount = (topo.reusable_nodes || []).length;
+    const downstreamCount = (topo.downstream_nodes || []).length;
 
-    const filterBtns = [
+    const filterDefs = [
       ['all', '全部'],
+      ...(activeCount > LARGE_REPO_TOPO_THRESHOLD || focusCount > 0 ? [['focus', '门禁与定时']] : []),
       ['gate_main', '门禁与主干'],
       ['scheduled', '定时任务'],
-    ].map(([id, label]) =>
+    ];
+    const filterBtns = filterDefs.map(([id, label]) =>
       `<button type="button" class="${filter === id ? 'on' : ''}" data-ci-topo-filter="${id}" aria-pressed="${filter === id}">${label}</button>`
     ).join('');
 
-    const catalogByKey = new Map((ciData.catalog || []).map((w) => [w.key, w]));
     const body = collapsed ? '' : renderTopologySvg(topo, filter, catalogByKey);
 
-    return `<section class="card ci-topo-card" aria-label="触发与依赖全景图">
+    const summaryBits = [
+      `${n(activeCount)} 个活跃 Workflow`,
+      triggerCount ? `${n(triggerCount)} 类触发` : null,
+      gateCount ? `${n(gateCount)} 个门禁` : null,
+      reusableCount ? `${n(reusableCount)} 个复用子流` : null,
+      downstreamCount ? `${n(downstreamCount)} 条下游链` : null,
+    ].filter(Boolean).join(' · ');
+
+    const collapsedBar = collapsed
+      ? `<div class="ci-topo-collapsed-bar">
+          <span class="muted small">${esc(summaryBits)}（大仓默认折叠以保障首屏直达运行日历）</span>
+          <div class="ci-topo-collapsed-actions">
+            ${focusCount > 0 ? `<button type="button" class="btn small" data-ci-topo-expand-filter="focus">展开门禁与定时 (${focusCount})</button>` : ''}
+            <button type="button" class="btn small" data-ci-topo-expand-filter="all">展开全部 (${allWfNodes.length})</button>
+          </div>
+        </div>`
+      : '';
+
+    return `<section class="card ci-topo-card${collapsed ? ' is-collapsed' : ''}" aria-label="触发与依赖全景图">
       <div class="ci-card-head">
         <div class="ci-card-title-wrap">
           <h3>触发与依赖全景图</h3>
-          <span class="sub">上层看「触发方式 → CI → 复用/下游」关系，与下方运行日历双向联动高亮</span>
+          <span class="sub">展示「触发方式 → CI → 复用/下游」关系，与上方运行日历双向联动高亮</span>
         </div>
         <div class="ci-card-actions">
           <div class="seg small-seg" role="group" aria-label="拓扑筛选">${filterBtns}</div>
           <button type="button" class="btn small" data-ci-topo-toggle aria-expanded="${!collapsed}">${collapsed ? '展开拓扑 ▼' : '收起拓扑 ▲'}</button>
         </div>
       </div>
-      ${collapsed ? '' : `<div class="ci-topo-scroll">${body}</div>`}
+      ${collapsed ? collapsedBar : `<div class="ci-topo-scroll">${body}</div>`}
     </section>`;
   }
 
@@ -461,11 +715,17 @@
     const disabledSummary = topo.disabled_summary || [];
     const allEdges = topo.edges || [];
 
+    const nodeIsScheduled = (w) => {
+      const cat = catalogByKey.get(w.key);
+      return cat ? hasDeclaredSchedule(cat) : Boolean(w.is_scheduled);
+    };
     let wfNodes = allWfNodes;
-    if (filter === 'gate_main') {
+    if (filter === 'focus') {
+      wfNodes = allWfNodes.filter((w) => w.required_gate || nodeIsScheduled(w) || w.failure_streak > 0);
+    } else if (filter === 'gate_main') {
       wfNodes = allWfNodes.filter((w) => w.required_gate || w.failure_streak > 0 || w.primary_group === 'pr_mq' || w.primary_group === 'push_release');
     } else if (filter === 'scheduled') {
-      wfNodes = allWfNodes.filter((w) => w.is_scheduled);
+      wfNodes = allWfNodes.filter(nodeIsScheduled);
     }
 
     const wfIds = new Set(wfNodes.map((w) => w.id));
@@ -484,14 +744,14 @@
       return '<div class="empty">当前筛选条件下没有可展示的 Workflow 拓扑节点</div>';
     }
 
-    const W = 1060;
-    const col1X = 12, col1W = hasCol3 ? 244 : 292;
-    const col2X = hasCol3 ? 368 : 428, col2W = hasCol3 ? 344 : 616;
-    const col3X = 824, col3W = 224;
+    const W = 1120;
+    const col1X = 12, col1W = hasCol3 ? 214 : 264;
+    const col2X = hasCol3 ? 308 : 360, col2W = hasCol3 ? 484 : 748;
+    const col3X = 876, col3W = 232;
     const startY = 36;
 
-    const wfH = wfNodes.length > 10 ? 40 : 46;
-    const wfGap = wfNodes.length > 10 ? 7 : 10;
+    const wfH = wfNodes.length > 16 ? 34 : wfNodes.length > 10 ? 40 : 46;
+    const wfGap = wfNodes.length > 16 ? 5 : wfNodes.length > 10 ? 7 : 10;
     const pos = new Map();
 
     wfNodes.forEach((w, idx) => {
@@ -501,7 +761,7 @@
     const col2Bottom = wfNodes.length ? startY + wfNodes.length * (wfH + wfGap) - wfGap : startY + 56;
 
     // Position Column 1 trigger groups centered relative to their target workflows without overlapping.
-    const trgH = 56, trgGap = 12;
+    const trgH = 54, trgGap = 12;
     let cursor1 = startY;
     triggerGroups.forEach((g) => {
       const targets = g.workflow_keys.map((k) => pos.get(`wf:${k}`)).filter(Boolean);
@@ -517,23 +777,23 @@
     // Position Column 3 nodes (reusable -> downstream -> disabled summary).
     let cursor3 = startY;
     reusableNodes.forEach((r) => {
-      const h = 66;
+      const h = 64;
       pos.set(r.id, { x: col3X, y: cursor3, w: col3W, h, cy: cursor3 + h / 2, node: r });
-      cursor3 += h + 12;
+      cursor3 += h + 10;
     });
     downstreamNodes.forEach((d) => {
-      const h = 72;
+      const h = 70;
       pos.set(d.id, { x: col3X, y: cursor3, w: col3W, h, cy: cursor3 + h / 2, node: d });
-      cursor3 += h + 12;
+      cursor3 += h + 10;
     });
     let disabledBox = null;
     if (showDisabled) {
       const h = 42;
       const y = Math.max(cursor3, col2Bottom - h);
       disabledBox = { x: col3X, y, w: col3W, h };
-      cursor3 = y + h + 12;
+      cursor3 = y + h + 10;
     }
-    const col3Bottom = hasCol3 ? Math.max(startY, cursor3 - 12) : startY;
+    const col3Bottom = hasCol3 ? Math.max(startY, cursor3 - 10) : startY;
     const H = Math.max(col1Bottom, col2Bottom, col3Bottom, 130) + 16;
 
     // Build visible edges.
@@ -590,7 +850,7 @@
       if (e.kind === 'trigger' && e.label && !triggerLabelEmitted.has(e.from)) {
         triggerLabelEmitted.add(e.from);
         const ly = pickLabelY('gap1', (y1 + y2) / 2);
-        labelSpecs.push({ x: mx, y: ly, text: clip(e.label, 18), tone: isFailEdge ? 'bad' : e.tone, from: e.from, to: e.to });
+        labelSpecs.push({ x: mx, y: ly, text: clip(e.label, 16), tone: isFailEdge ? 'bad' : e.tone, from: e.from, to: e.to });
       } else if ((e.kind === 'workflow_call' || e.kind === 'workflow_run') && !callLabelEmitted.has(e.kind)) {
         callLabelEmitted.add(e.kind);
         const ly = pickLabelY('gap2', (y1 + y2) / 2);
@@ -600,7 +860,7 @@
 
     const colHeaders = `
       <text class="topo-col-title" x="${col1X}" y="20">① 触发事件与分支声明</text>
-      <text class="topo-col-title" x="${col2X}" y="20">② 仓库 Workflows（悬停或点击 → 下方日历同步定位展开）</text>
+      <text class="topo-col-title" x="${col2X}" y="20">② 仓库 Workflows（悬停或点击 → 日历同步定位展开）</text>
       ${hasCol3 ? `<text class="topo-col-title" x="${col3X}" y="20">③ 复用 / 下游联动</text>` : ''}
     `;
 
@@ -610,11 +870,13 @@
     for (const g of triggerGroups) {
       const b = pos.get(g.id);
       const accent = edgeColor(g.tone);
-      nodeEls.push(`<g class="topo-node topo-trigger" data-topo-node="${esc(g.id)}" data-trigger-keys="${esc(g.workflow_keys.join(','))}" role="button" tabindex="0" aria-label="${esc(`${g.label}：${g.sub}`)}">
+      const trgTip = `${g.label}\n${g.sub}\n点击定位关联 Workflow`;
+      nodeEls.push(`<g class="topo-node topo-trigger" data-topo-node="${esc(g.id)}" data-trigger-keys="${esc(g.workflow_keys.join(','))}" role="button" tabindex="0" aria-label="${esc(`${g.label}：${g.sub}`)}"${tip(trgTip)}>
+        <title>${esc(trgTip)}</title>
         <rect class="topo-box" x="${b.x}" y="${b.y}" width="${b.w}" height="${b.h}" rx="8"></rect>
         <rect x="${b.x}" y="${b.y}" width="4" height="${b.h}" rx="2" fill="${accent}"></rect>
-        <text class="topo-title" x="${b.x + 14}" y="${b.y + 23}">${esc(clip(g.label, 24))}</text>
-        <text class="topo-sub" x="${b.x + 14}" y="${b.y + 42}">${esc(clip(g.sub, 32))}</text>
+        <text class="topo-title" x="${b.x + 13}" y="${b.y + 22}">${esc(clipWidth(g.label, hasCol3 ? 22 : 28))}</text>
+        <text class="topo-sub" x="${b.x + 13}" y="${b.y + 40}">${esc(clipWidth(g.sub, hasCol3 ? 28 : 36))}</text>
       </g>`);
     }
 
@@ -631,16 +893,25 @@
       if (w.required_gate) metaTags.push('门禁');
       if (w.failure_streak >= 2) metaTags.push(`连败×${w.failure_streak}`);
       else if (w.failure_streak === 1) metaTags.push('失败');
-      if (catalogByKey.get(w.key)?.parse_error) metaTags.push('YAML 异常');
+      const catEntry = catalogByKey.get(w.key);
+      if (catEntry?.parse_error) metaTags.push('YAML 异常');
       if (isExpanded) metaTags.push('▼ 已展开');
       else if (w.subtitle) metaTags.push(w.subtitle);
-      const midText = clip(metaTags.join(' · '), hasCol3 ? 22 : 42);
-      const nameMax = hasCol3 ? 18 : 34;
+      const midText = clipWidth(metaTags.join(' · '), hasCol3 ? 40 : 66);
+      const nameUnits = hasCol3 ? 38 : 66;
+      const wfTip = [
+        w.name,
+        catEntry?.path || null,
+        `${rightText}${w.required_gate ? ' · 必过门禁' : ''}${w.failure_streak > 0 ? ` · 主干连败 ×${w.failure_streak}` : ''}`,
+        w.subtitle || null,
+        '点击定位上方日历并展开明细',
+      ].filter(Boolean).join('\n');
 
-      nodeEls.push(`<g class="topo-node topo-wf ${hClass}" data-topo-node="${esc(w.id)}" data-wf-key="${esc(w.key)}" role="button" tabindex="0" aria-label="${esc(`${w.name}，${rightText}，点击定位下方日历`)}"${tip(`${w.name}\n${rightText}${w.subtitle ? `\n${w.subtitle}` : ''}\n点击在下方日历展开定位`)}>
+      nodeEls.push(`<g class="topo-node topo-wf ${hClass}" data-topo-node="${esc(w.id)}" data-wf-key="${esc(w.key)}" role="button" tabindex="0" aria-label="${esc(`${w.name}，${rightText}，点击定位上方日历`)}"${tip(wfTip)}>
+        <title>${esc(wfTip)}</title>
         <rect class="topo-box" x="${b.x}" y="${b.y}" width="${b.w}" height="${b.h}" rx="8"></rect>
         <circle class="topo-dot ${healthTone(w.health)}" cx="${b.x + 15}" cy="${b.cy}" r="4.5"></circle>
-        <text class="topo-title" x="${b.x + 26}" y="${b.cy - (b.h >= 44 ? 3 : 0)}">${esc(clip(w.name, nameMax))}</text>
+        <text class="topo-title" x="${b.x + 26}" y="${b.cy + (b.h >= 44 ? -3 : 4)}">${esc(clipWidth(w.name, nameUnits))}</text>
         ${b.h >= 44 && midText ? `<text class="topo-sub" x="${b.x + 26}" y="${b.cy + 14}">${esc(midText)}</text>` : ''}
         <text class="topo-metric tone-${rightTone}" x="${b.x + b.w - 12}" y="${b.cy + 4}" text-anchor="end">${esc(rightText)}</text>
       </g>`);
@@ -649,38 +920,48 @@
     // Column 3: reusable workflows
     for (const r of reusableNodes) {
       const b = pos.get(r.id);
-      const callerText = r.callers?.length
-        ? `被 ${r.callers.slice(0, 2).map((c) => c.name).join('、')}${r.callers.length > 2 ? ' 等' : ''} 复用`
+      const callerNames = (r.callers || []).map((c) => c.name);
+      const callerText = callerNames.length
+        ? `被 ${callerNames.slice(0, 2).join('、')}${callerNames.length > 2 ? ` 等 ${callerNames.length} 处` : ''} 复用`
         : '可复用子流';
-      nodeEls.push(`<g class="topo-node topo-reusable" data-topo-node="${esc(r.id)}" data-wf-key="${esc(r.key)}" data-ci-select="${esc(r.key)}" role="button" tabindex="0" aria-label="${esc(`${r.name}，workflow_call，${callerText}`)}">
+      const rTip = `${r.name}${r.path ? `\n${r.path}` : ''}\nworkflow_call · ${callerNames.length ? `调用方：${callerNames.join('、')}` : '可复用子流'}\n点击查看详情`;
+      nodeEls.push(`<g class="topo-node topo-reusable" data-topo-node="${esc(r.id)}" data-wf-key="${esc(r.key)}" data-ci-select="${esc(r.key)}" role="button" tabindex="0" aria-label="${esc(`${r.name}，workflow_call，${callerText}`)}"${tip(rTip)}>
+        <title>${esc(rTip)}</title>
         <rect class="topo-box dashed" x="${b.x}" y="${b.y}" width="${b.w}" height="${b.h}" rx="8"></rect>
-        <text class="topo-title" x="${b.x + 12}" y="${b.y + 22}">${esc(clip(r.name, 22))}</text>
-        <text class="topo-sub" x="${b.x + 12}" y="${b.y + 40}">${esc(clip(`workflow_call · ${callerText}`, 28))}</text>
-        <text class="topo-sub muted" x="${b.x + 12}" y="${b.y + 56}">子流程变更会影响上游</text>
+        <text class="topo-title" x="${b.x + 12}" y="${b.y + 21}">${esc(clipWidth(r.name, 26))}</text>
+        <text class="topo-sub" x="${b.x + 12}" y="${b.y + 39}">${esc(clipWidth(`workflow_call · ${callerText}`, 31))}</text>
+        <text class="topo-sub muted" x="${b.x + 12}" y="${b.y + 54}">子流程变更会影响上游</text>
       </g>`);
     }
 
     // Column 3: downstream workflow_run
     for (const d of downstreamNodes) {
       const b = pos.get(d.id);
-      const upText = d.upstreams?.length ? `← ${d.upstreams.slice(0, 2).map((u) => u.name).join(' / ')}` : 'workflow_run';
+      const upNames = (d.upstreams || []).map((u) => u.name);
+      const upText = upNames.length ? `← ${upNames.slice(0, 2).join(' / ')}` : 'workflow_run';
       const rateStr = d.runs_30d ? `${pct(d.success_rate)} · 同日上下对齐` : '近 30 天未触发';
-      nodeEls.push(`<g class="topo-node topo-downstream health-${healthTone(d.health)}" data-topo-node="${esc(d.id)}" data-wf-key="${esc(d.key)}" data-ci-select="${esc(d.key)}" role="button" tabindex="0" aria-label="${esc(`${d.name}，下游 workflow_run`)}">
+      const dTip = `${d.name}${d.path ? `\n${d.path}` : ''}\n上游触发：${upNames.join('、') || 'workflow_run'}\n${rateStr}`;
+      nodeEls.push(`<g class="topo-node topo-downstream health-${healthTone(d.health)}" data-topo-node="${esc(d.id)}" data-wf-key="${esc(d.key)}" data-ci-select="${esc(d.key)}" role="button" tabindex="0" aria-label="${esc(`${d.name}，下游 workflow_run`)}"${tip(dTip)}>
+        <title>${esc(dTip)}</title>
         <rect class="topo-box" x="${b.x}" y="${b.y}" width="${b.w}" height="${b.h}" rx="8"></rect>
         <circle class="topo-dot ${healthTone(d.health)}" cx="${b.x + 14}" cy="${b.y + 20}" r="4"></circle>
-        <text class="topo-title" x="${b.x + 24}" y="${b.y + 24}">${esc(clip(d.name, 20))}</text>
-        <text class="topo-sub" x="${b.x + 12}" y="${b.y + 43}">${esc(clip(upText, 28))}</text>
-        <text class="topo-sub" x="${b.x + 12}" y="${b.y + 60}">${esc(clip(rateStr, 28))}</text>
+        <text class="topo-title" x="${b.x + 24}" y="${b.y + 24}">${esc(clipWidth(d.name, 24))}</text>
+        <text class="topo-sub" x="${b.x + 12}" y="${b.y + 42}">${esc(clipWidth(upText, 31))}</text>
+        <text class="topo-sub" x="${b.x + 12}" y="${b.y + 58}">${esc(clipWidth(rateStr, 31))}</text>
       </g>`);
     }
 
     // Column 3: disabled summary pill
     if (disabledBox) {
-      const labelText = disabledSummary.slice(0, 2).map((d) => `${d.name}(${d.state === 'disabled_inactivity' ? '自动' : d.state === 'removed' ? '移除' : '手动'})`).join(' · ')
-        + (disabledSummary.length > 2 ? ` 等 ${disabledSummary.length} 个` : '');
-      nodeEls.push(`<g class="topo-node topo-disabled" data-ci-sfilter="all" role="button" tabindex="0" aria-label="${esc(`停用 Workflow：${labelText}`)}">
+      const liveDisabled = disabledSummary.filter((d) => !REMOVED_SET.has(d.state));
+      const shownList = liveDisabled.length ? liveDisabled : disabledSummary;
+      const labelText = shownList.slice(0, 2).map((d) => `${d.name}(${d.state === 'disabled_inactivity' ? '自动' : REMOVED_SET.has(d.state) ? '移除' : '手动'})`).join(' · ')
+        + (shownList.length > 2 ? ` 等 ${shownList.length} 个` : '');
+      const disTip = `已停用 / 移除 Workflow（${disabledSummary.length} 个）：\n${disabledSummary.slice(0, 10).map((d) => `${d.name} (${STATE_LABEL[d.state] || d.state})`).join('\n')}${disabledSummary.length > 10 ? `\n… 另有 ${disabledSummary.length - 10} 个` : ''}`;
+      nodeEls.push(`<g class="topo-node topo-disabled" data-ci-sfilter="all" role="button" tabindex="0" aria-label="${esc(`停用 Workflow：${labelText}`)}"${tip(disTip)}>
+        <title>${esc(disTip)}</title>
         <rect class="topo-box warn-box" x="${disabledBox.x}" y="${disabledBox.y}" width="${disabledBox.w}" height="${disabledBox.h}" rx="8"></rect>
-        <text class="topo-sub warn-ink" x="${disabledBox.x + 10}" y="${disabledBox.y + 25}">⚠ 停用：${esc(clip(labelText, 26))}</text>
+        <text class="topo-sub warn-ink" x="${disabledBox.x + 10}" y="${disabledBox.y + 25}">⚠ 停用：${esc(clipWidth(labelText, 28))}</text>
       </g>`);
     }
 
@@ -767,14 +1048,83 @@
       [30, '近 30 天'],
     ].map(([val, label]) => `<button type="button" class="${win === val ? 'on' : ''}" data-ci-win="${val}" aria-pressed="${win === val}">${label}</button>`).join('');
 
-    const alertWorkflowCount = activeCatalog.filter((w) => w.has_alert).length;
+    const alertWorkflowCount = activeCatalog.filter(hasEffectiveAlert).length;
     const expandBtnLabel = CI_STATE.expandMode === 'alerts'
-      ? `仅展开异常 ✓`
+      ? '仅展开异常 ✓'
       : CI_STATE.expandMode === 'all'
         ? '全部已展开'
-        : '全部折叠';
+        : CI_STATE.expandMode === 'custom'
+          ? `已展开 ${CI_STATE.expandedKeys.size} 项`
+          : alertWorkflowCount > 0
+            ? `全部折叠（${alertWorkflowCount} 异常可展开）`
+            : '全部折叠';
 
     const axisHeaders = days.map((d) => `<th scope="col" class="ci-day-th"><time datetime="${esc(d.date)}">${dayLabel(d.date)}</time></th>`).join('');
+    const defRef = line?.ref || ciData.default_branch || 'main';
+
+    const buildVisibleSubRows = (wf, calSlice, filterBranch) => {
+      const rawSubs = wf.event_branch_summary || [];
+      const normalized = [];
+      if (!filterBranch) {
+        const aggByEvent = new Map();
+        for (const s of rawSubs) {
+          if (s.aggregated || AGGREGATED_PR_EVENTS.has(s.event)) {
+            let bucket = aggByEvent.get(s.event);
+            if (!bucket) {
+              bucket = {
+                event: s.event,
+                branch: s.aggregated ? s.branch : `→ ${defRef}`,
+                aggregated: true,
+                target_branch: s.target_branch || defRef,
+                branch_count: s.aggregated ? (s.branch_count || 0) : 0,
+                total: 0,
+                failure_streak: 0,
+                failing_jobs: [],
+                recent_fail_dates: [],
+              };
+              aggByEvent.set(s.event, bucket);
+              normalized.push(bucket);
+            }
+            bucket.total += s.total || 0;
+            if (!s.aggregated) bucket.branch_count += 1;
+            else if (s.branch_count) bucket.branch_count = Math.max(bucket.branch_count, s.branch_count);
+            if ((s.failure_streak || 0) > bucket.failure_streak) {
+              bucket.failure_streak = s.failure_streak;
+              bucket.failing_jobs = s.failing_jobs || [];
+              bucket.recent_fail_dates = s.recent_fail_dates || [];
+            }
+          } else {
+            normalized.push(s);
+          }
+        }
+      } else {
+        const seenEv = new Set();
+        for (const s of rawSubs) {
+          if (!s.aggregated && s.branch === filterBranch) {
+            seenEv.add(s.event);
+            normalized.push(s);
+          } else if (s.aggregated && !seenEv.has(s.event)) {
+            seenEv.add(s.event);
+            normalized.push({ ...s, branch: filterBranch, aggregated: true });
+          }
+        }
+      }
+
+      const visible = [];
+      for (const sub of normalized) {
+        const dayRunsList = days.map((_, i) => (calSlice[i] || []).filter((r) => {
+          if ((r.event || 'unknown') !== sub.event) return false;
+          if (sub.aggregated) {
+            return !filterBranch || (r.branch || '(未知分支)') === filterBranch;
+          }
+          return (r.branch || '(未知分支)') === sub.branch;
+        }));
+        const windowTotal = dayRunsList.reduce((sum, list) => sum + list.length, 0);
+        if (windowTotal === 0) continue;
+        visible.push({ sub, dayRunsList, windowTotal });
+      }
+      return visible;
+    };
 
     const renderWorkflowRows = (wf, { filterBranch = null, allowExpand = true } = {}) => {
       const isExpanded = allowExpand && CI_STATE.expandedKeys.has(wf.key);
@@ -786,11 +1136,23 @@
       if (wf.declared_paths?.length) scopeParts.push(`paths: ${wf.declared_paths[0]}`);
       if (!scopeParts.length && wf.declared_tags?.length) scopeParts.push(`仅标签 ${wf.declared_tags[0]}`);
       const relParts = [];
-      if (wf.calls?.length) {
-        relParts.push(wf.calls.slice(0, 2).map((c) => c.target_key
-          ? `<button type="button" class="ci-inline-link" data-ci-select="${esc(c.target_key)}">↳ 复用 ${esc(c.target_name)}</button>`
-          : `<span class="muted">↳ 复用 ${esc(c.target_name)}</span>`
-        ).join(' '));
+      const uniqueCalls = dedupeWorkflowCalls(wf.calls);
+      if (uniqueCalls.length) {
+        const shownCalls = uniqueCalls.slice(0, 3).map((c) => {
+          const countBadge = c.count > 1 ? ` ×${c.count}` : '';
+          const callTip = [
+            `复用 ${c.target_name}${c.path ? ` (${c.path})` : ''}`,
+            c.job_ids.length ? `调用 Job (${c.count})：${c.job_ids.join('、')}` : null,
+          ].filter(Boolean).join('\n');
+          return c.target_key
+            ? `<button type="button" class="ci-inline-link" data-ci-select="${esc(c.target_key)}"${tip(callTip)}>↳ 复用 ${esc(c.target_name)}${countBadge}</button>`
+            : `<span class="muted"${tip(callTip)}>↳ 复用 ${esc(c.target_name)}${countBadge}</span>`;
+        });
+        if (uniqueCalls.length > 3) {
+          const restTip = uniqueCalls.slice(3).map((c) => `${c.target_name}${c.count > 1 ? ` ×${c.count}` : ''}`).join('\n');
+          shownCalls.push(`<span class="muted"${tip(`另有复用：\n${restTip}`)}>+${uniqueCalls.length - 3}</span>`);
+        }
+        relParts.push(shownCalls.join(' '));
       }
       if (wf.triggers_downstream?.length) {
         relParts.push(wf.triggers_downstream.slice(0, 2).map((d) =>
@@ -811,12 +1173,15 @@
         return renderDayCell(dayRuns, d, zone, wf.name, extra, allowExpand && !isExpanded ? wf.key : null);
       }).join('');
 
-      const canExpand = allowExpand && ((wf.event_branch_summary?.length || 0) > 0 || (wf.triggers_downstream?.length || 0) > 0);
+      const visibleSubs = allowExpand ? buildVisibleSubRows(wf, calSlice, filterBranch) : [];
+      const hasDownstream = !filterBranch && (wf.triggers_downstream?.length || 0) > 0;
+      const canExpand = allowExpand && (visibleSubs.length > 0 || hasDownstream);
       const caretBtn = canExpand
         ? `<button type="button" class="ci-expand-btn" data-ci-expand="${esc(wf.key)}" aria-expanded="${isExpanded}" aria-label="${esc(`${isExpanded ? '折叠' : '展开'} ${wf.name} 事件与分支明细`)}">${isExpanded ? '▾' : '▸'}</button>`
         : '<span class="ci-expand-spacer" aria-hidden="true"></span>';
 
-      let html = `<tr class="ci-cal-row${wf.has_alert ? ' is-alert' : ''}${isExpanded ? ' is-expanded' : ''}" data-wf-key="${esc(wf.key)}">
+      const isAlertRow = hasEffectiveAlert(wf);
+      let html = `<tr class="ci-cal-row${isAlertRow ? ' is-alert' : ''}${isExpanded ? ' is-expanded' : ''}" data-wf-key="${esc(wf.key)}">
         <th scope="row" class="ci-wf-cell">
           <div class="ci-wf-line1">
             ${caretBtn}
@@ -839,27 +1204,30 @@
         ${dayCells}
       </tr>`;
 
-      if (isExpanded) {
-        const subs = filterBranch
-          ? (wf.event_branch_summary || []).filter((s) => s.branch === filterBranch)
-          : (wf.event_branch_summary || []);
-        for (const sub of subs) {
+      if (isExpanded && canExpand) {
+        for (const { sub, dayRunsList, windowTotal } of visibleSubs) {
           const evLabel = EVENT_DESC[sub.event] || sub.event;
-          const isDefBranch = sub.branch === (line?.ref || ciData.default_branch);
-          const failDesc = sub.failure_streak > 0 && sub.failing_jobs?.length
+          const isDefBranch = !sub.aggregated && sub.branch === defRef;
+          const failDesc = !sub.aggregated && sub.failure_streak > 0 && sub.failing_jobs?.length
             ? ` (${sub.recent_fail_dates?.join('、') || ''} 失败：${sub.failing_jobs.join('、')})`
             : '';
-          const subNote = `${evLabel}${isDefBranch ? ' · 默认分支' : ''}${failDesc}`;
-          const subCells = days.map((d, i) => {
-            const matched = (calSlice[i] || []).filter((r) => (r.event || 'unknown') === sub.event && (r.branch || '(未知分支)') === sub.branch);
-            return renderDayCell(matched, d, zone, `${wf.name} (${sub.event} · ${sub.branch})`);
-          }).join('');
+          const aggDesc = sub.aggregated
+            ? `${sub.branch_count > 1 ? ` · 聚合 ${n(sub.branch_count)} 个分支` : ''} · 近 ${win} 天 ${n(windowTotal)} 次`
+            : `${isDefBranch ? ' · 默认分支' : ''} · 近 ${win} 天 ${n(windowTotal)} 次`;
+          const subNote = `${evLabel}${aggDesc}${failDesc}`;
+          const subCells = days.map((d, i) =>
+            renderDayCell(dayRunsList[i], d, zone, `${wf.name} (${sub.event} · ${sub.branch})`)
+          ).join('');
+          const evTone = sub.event === 'schedule' ? 'amber'
+            : (sub.event === 'pull_request' || sub.event === 'pull_request_target' || sub.event === 'pull_request_review') ? 'blue'
+              : sub.event === 'merge_group' ? 'purple'
+                : 'slate';
           html += `<tr class="ci-sub-row" data-parent-wf="${esc(wf.key)}">
             <th scope="row" class="ci-sub-cell">
               <div class="ci-sub-line1">
-                <span class="ci-mini-tag ${sub.event === 'schedule' ? 'amber' : sub.event === 'pull_request' ? 'blue' : 'slate'}">${esc(sub.event)}</span>
+                <span class="ci-mini-tag ${evTone}">${esc(sub.event)}</span>
                 <code class="ci-sub-branch">${esc(sub.branch)}</code>
-                ${sub.failure_streak >= 2 ? `<span class="ci-mini-tag bad">连败 ×${sub.failure_streak}</span>` : sub.failure_streak === 1 ? '<span class="ci-mini-tag bad">失败</span>' : ''}
+                ${!sub.aggregated && sub.failure_streak >= 2 ? `<span class="ci-mini-tag bad">连败 ×${sub.failure_streak}</span>` : !sub.aggregated && sub.failure_streak === 1 ? '<span class="ci-mini-tag bad">失败</span>' : ''}
               </div>
               <div class="ci-sub-line2">${esc(subNote)}</div>
             </th>
@@ -903,7 +1271,7 @@
         const meta = GROUP_META[grpKey];
         const branches = [...new Set(items.flatMap((w) => w.declared_branches || []))].slice(0, 3);
         const branchHint = branches.length ? `声明分支：${branches.join(', ')} · ` : '';
-        const alertInGroup = items.find((w) => w.has_alert && CI_STATE.expandedKeys.has(w.key));
+        const alertInGroup = items.find((w) => hasEffectiveAlert(w) && CI_STATE.expandedKeys.has(w.key));
         const rightHint = alertInGroup
           ? `<span class="bad-text">异常项 ${esc(alertInGroup.name)} 已自动展开明细</span>`
           : grpKey === 'pr_mq'
@@ -1206,11 +1574,18 @@
       return `<span class="ci-def-pill ${tone}">${esc(t.event)}${extra.length ? ` · ${esc(extra.join(' · '))}` : ''}</span>`;
     }).join('') || '<span class="muted small">无 YAML 触发定义（仅历史运行记录）</span>';
 
-    const callsHtml = wf.calls?.length
-      ? `<span class="ci-def-group"><span class="muted small">调用复用：</span>${wf.calls.map((c) => c.target_key
-          ? `<button type="button" class="ci-def-pill blue clickable" data-ci-select="${esc(c.target_key)}">uses: ${esc(c.target_name)}</button>`
-          : `<span class="ci-def-pill blue">uses: ${esc(c.target_name)}</span>`
-        ).join('')}</span>`
+    const uniqueHeaderCalls = dedupeWorkflowCalls(wf.calls);
+    const callsHtml = uniqueHeaderCalls.length
+      ? `<span class="ci-def-group"><span class="muted small">调用复用：</span>${uniqueHeaderCalls.map((c) => {
+          const countBadge = c.count > 1 ? ` ×${c.count}` : '';
+          const callTip = [
+            `复用 ${c.target_name}${c.path ? ` (${c.path})` : ''}`,
+            c.job_ids.length ? `调用 Job (${c.count})：${c.job_ids.join('、')}` : null,
+          ].filter(Boolean).join('\n');
+          return c.target_key
+            ? `<button type="button" class="ci-def-pill blue clickable" data-ci-select="${esc(c.target_key)}"${tip(callTip)}>uses: ${esc(c.target_name)}${countBadge}</button>`
+            : `<span class="ci-def-pill blue"${tip(callTip)}>uses: ${esc(c.target_name)}${countBadge}</span>`;
+        }).join('')}</span>`
       : '';
     const calledByHtml = wf.called_by?.length
       ? `<span class="ci-def-group"><span class="muted small">被以下 CI 复用：</span>${wf.called_by.map((c) =>
@@ -1641,7 +2016,7 @@
     const sidebarHtml = renderSidebar(d, selectedKey);
     const mainHtml = selectedItem
       ? renderSingleWorkflow(d, line, selectedItem)
-      : `${renderAlertStrip(d)}${renderTopologyCard(d)}${renderPanoramaCalendar(d, line)}`;
+      : `${renderAlertStrip(d)}${renderPanoramaCalendar(d, line)}${renderTopologyCard(d)}`;
 
     return `<div class="ci-shell" data-ci-mode="${selectedItem ? 'single' : 'panorama'}">
       ${sidebarHtml}
@@ -1697,6 +2072,20 @@
         return;
       }
 
+      const removedToggle = ev.target.closest('[data-ci-removed-toggle]');
+      if (removedToggle) {
+        CI_STATE.sidebarRemovedOpen = !CI_STATE.sidebarRemovedOpen;
+        triggerRerender();
+        return;
+      }
+
+      const alertOtherToggle = ev.target.closest('[data-ci-alert-other-toggle]');
+      if (alertOtherToggle) {
+        CI_STATE.alertOtherExpanded = !CI_STATE.alertOtherExpanded;
+        triggerRerender();
+        return;
+      }
+
       const topoToggle = ev.target.closest('[data-ci-topo-toggle]');
       if (topoToggle) {
         CI_STATE.topoCollapsed = !CI_STATE.topoCollapsed;
@@ -1704,9 +2093,18 @@
         return;
       }
 
+      const topoExpandFilter = ev.target.closest('[data-ci-topo-expand-filter]');
+      if (topoExpandFilter) {
+        CI_STATE.topoFilter = topoExpandFilter.dataset.ciTopoExpandFilter || 'all';
+        CI_STATE.topoCollapsed = false;
+        triggerRerender();
+        return;
+      }
+
       const topoFilter = ev.target.closest('[data-ci-topo-filter]');
       if (topoFilter) {
         CI_STATE.topoFilter = topoFilter.dataset.ciTopoFilter || 'all';
+        if (CI_STATE.topoCollapsed) CI_STATE.topoCollapsed = false;
         triggerRerender();
         return;
       }
@@ -1728,15 +2126,21 @@
       const expandCycle = ev.target.closest('[data-ci-expand-cycle]');
       if (expandCycle) {
         const catalog = CI_STATE.context?.ciData?.catalog || [];
-        if (CI_STATE.expandMode === 'alerts') {
-          CI_STATE.expandMode = 'none';
-          CI_STATE.expandedKeys = new Set();
-        } else if (CI_STATE.expandMode === 'none') {
+        if (CI_STATE.expandMode === 'collapsed') {
+          CI_STATE.expandMode = 'alerts';
+          CI_STATE.expandedKeys = new Set(catalog.filter(hasEffectiveAlert).map((w) => w.key));
+        } else if (CI_STATE.expandMode === 'alerts') {
           CI_STATE.expandMode = 'all';
           CI_STATE.expandedKeys = new Set(catalog.filter((w) => w.state === 'active' && !w.reusable_only).map((w) => w.key));
+        } else if (CI_STATE.expandMode === 'all') {
+          CI_STATE.expandMode = 'collapsed';
+          CI_STATE.expandedKeys = new Set();
+        } else if (CI_STATE.expandedKeys.size > 0) {
+          CI_STATE.expandMode = 'collapsed';
+          CI_STATE.expandedKeys = new Set();
         } else {
           CI_STATE.expandMode = 'alerts';
-          CI_STATE.expandedKeys = new Set(catalog.filter((w) => w.has_alert).map((w) => w.key));
+          CI_STATE.expandedKeys = new Set(catalog.filter(hasEffectiveAlert).map((w) => w.key));
         }
         triggerRerender();
         return;
@@ -1892,5 +2296,6 @@
     renderPanoramaCalendar,
     renderSingleWorkflow,
     triggerPillsForCatalog,
+    dedupeWorkflowCalls,
   };
 })();

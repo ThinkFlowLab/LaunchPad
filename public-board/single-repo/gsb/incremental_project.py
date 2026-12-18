@@ -58,6 +58,7 @@ def _stored_ci(history, index, workflow_catalog=None):
 
 def _ci_catalog_hash(workflow_catalog, workflow_defs, required_checks):
     stable = {
+        "catalog_logic_version": 2,
         "catalog": {
             "fetched": bool((workflow_catalog or {}).get("fetched")),
             "workflows": (workflow_catalog or {}).get("workflows") or [],
@@ -90,6 +91,17 @@ def _strip_body(rows):
     return [{k: v for k, v in row.items() if k != "body"} for row in rows]
 
 
+def _ops_required_checks(supplements):
+    branches = ((supplements.get("ops") or {}).get("data") or {}).get("branches") or {}
+    prot_checks = (branches.get("protection") or {}).get("required_checks") or []
+    rule_checks = branches.get("ruleset_required_checks") or []
+    return [
+        str(c).strip()
+        for c in [*prot_checks, *rule_checks]
+        if isinstance(c, str) and c.strip()
+    ]
+
+
 def build_snapshot_bundle(sync, old_snapshot=None, *, require_shards=False):
     history, state, meta = sync.history, sync.state, sync.meta
     old = old_snapshot if old_snapshot is not None else read_json(history.root / "site/data/snapshot.json", {})
@@ -100,7 +112,7 @@ def build_snapshot_bundle(sync, old_snapshot=None, *, require_shards=False):
     workflow_defs = getattr(sync, "workflow_defs", None)
     if not isinstance(workflow_defs, dict):
         workflow_defs = read_json(history.root / ".sync/workflow-defs.json", {})
-    ops_required = ((((supplements.get("ops") or {}).get("data") or {}).get("branches") or {}).get("protection") or {}).get("required_checks") or []
+    ops_required = _ops_required_checks(supplements)
     defs_required = workflow_defs.get("required_checks") if isinstance(workflow_defs.get("required_checks"), list) else []
     required_checks = sorted({str(c).strip() for c in [*defs_required, *ops_required] if isinstance(c, str) and c.strip()})
     catalog_hash = _ci_catalog_hash(workflow_catalog, workflow_defs, required_checks)
@@ -216,7 +228,7 @@ def build_snapshot_bundle(sync, old_snapshot=None, *, require_shards=False):
         supplements = {"day": day, "ops": supplements["ops"]}
         state["supplements_changed"] = True
         history.changed[".sync/supplements.json"] = encode(supplements)
-        ops_required = ((((supplements.get("ops") or {}).get("data") or {}).get("branches") or {}).get("protection") or {}).get("required_checks") or []
+        ops_required = _ops_required_checks(supplements)
         required_checks = sorted({str(c).strip() for c in [*defs_required, *ops_required] if isinstance(c, str) and c.strip()})
         catalog_hash = _ci_catalog_hash(workflow_catalog, workflow_defs, required_checks)
     # A finished backfill covers the repository from its creation. While it is still
