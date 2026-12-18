@@ -24,6 +24,9 @@ CREATE TABLE management_conversation_purges (
   state text NOT NULL CHECK (state IN ('pending','retry','completed')),
   -- The feedback entries whose payload files this purge still has to remove; their rows are already gone.
   payload_ids text[] NOT NULL DEFAULT '{}',
+  -- The conversation's message ids, read before its messages went: a pass that runs after a late writer put rows back
+  -- still reaches the rows that are keyed by a message.
+  message_ids text[] NOT NULL DEFAULT '{}',
   attempts integer NOT NULL DEFAULT 0,
   last_error text,
   next_attempt_at timestamptz NOT NULL DEFAULT now(),

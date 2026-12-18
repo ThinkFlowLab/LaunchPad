@@ -9,7 +9,9 @@ import { managementTurnStates } from './repo.js';
 //
 // The rows go in the caller's transaction; what a row points at on disk (trajectory files, tool result files, feedback
 // payloads) goes after it commits, recorded in management_conversation_purges and retried by the recovery that runs at
-// the next start and every five minutes (src/main.ts) until it is done.
+// the next start and every five minutes (src/main.ts) until it is done. The job that removes the files runs the rows
+// once more and is done only when nothing of the conversation is left, so a writer that outlived the purge cannot keep
+// content behind.
 
 // The conversations this process deleted. A turn that is running checks synchronously whether its conversation is still
 // there; the database answer comes with its next guard, this one answers at once. It holds the most recent ids only: a
@@ -119,20 +121,26 @@ export async function tombstoneConversation(store: Store, id: string): Promise<b
 
 /**
  * Removes every row a conversation's derived content lives in, in the caller's transaction, and records what still has
- * to go from disk. Repeating it changes nothing more. The conversation's own row is the caller's to tombstone.
+ * to go from disk. Repeating it changes nothing more: `knownMessages` are the message ids an earlier pass found, so a
+ * pass that runs after the messages went still reaches the rows that are keyed by a message. The conversation's own row
+ * is the caller's to tombstone.
  */
-export async function purgeConversationRows(store: Store, conversation: string): Promise<ConversationPurgeFacts> {
-  const facts: ConversationPurgeFacts = {
-    conversation_id: conversation,
-    messages: (await store.pg.sql`SELECT id FROM management_messages WHERE conversation_id=${conversation} ORDER BY seq FOR UPDATE`).map(row => String(row.id)),
-    feedback: [],
-  };
+export async function purgeConversationRows(store: Store, conversation: string, knownMessages: readonly string[] = []): Promise<ConversationPurgeFacts> {
+  const found = (await store.pg.sql`SELECT id FROM management_messages WHERE conversation_id=${conversation} ORDER BY seq FOR UPDATE`).map(row => String(row.id));
+  const facts: ConversationPurgeFacts = { conversation_id: conversation, messages: [...new Set([...knownMessages, ...found])], feedback: [] };
   for (const step of conversationPurgeManifest) await step.run(store, facts);
   // A turn of this process follows its message's state in memory: a message that is gone is not running.
   const states = managementTurnStates(store);
   await store.pg.afterCommit(() => { for (const message of facts.messages) states.forget(message); });
-  await store.pg.sql`INSERT INTO management_conversation_purges(conversation_id,state,payload_ids) VALUES(${conversation},'pending',${facts.feedback}::text[])
-    ON CONFLICT (conversation_id) DO UPDATE SET state='pending',payload_ids=excluded.payload_ids,next_attempt_at=now(),updated_at=now()`;
+  // A pass that runs again keeps what an earlier one still had to remove and adds what this one found: the payload and
+  // message ids are needed to remove files and the rows keyed by a message, and their own rows are gone by then.
+  const [job] = await store.pg.sql`INSERT INTO management_conversation_purges(conversation_id,state,payload_ids,message_ids) VALUES(${conversation},'pending',${facts.feedback}::text[],${facts.messages}::text[])
+    ON CONFLICT (conversation_id) DO UPDATE SET state='pending',
+      payload_ids=ARRAY(SELECT DISTINCT unnest(management_conversation_purges.payload_ids || excluded.payload_ids)),
+      message_ids=ARRAY(SELECT DISTINCT unnest(management_conversation_purges.message_ids || excluded.message_ids)),
+      next_attempt_at=now(),updated_at=now()
+    RETURNING payload_ids,message_ids`;
+  facts.feedback = (job?.payload_ids ?? []).map(String); facts.messages = (job?.message_ids ?? []).map(String);
   return facts;
 }
 
@@ -148,6 +156,24 @@ export async function purgeConversationFiles(store: Store, conversation: string,
   if (failed.length || Number(left?.files ?? 0) > 0) throw new Error('conversation_files_not_removed' + (failed.length ? ': ' + failed.join('; ') : ''));
 }
 
+/** How many rows of a purged conversation's derived content are still there: every table of the manifest, by its own key. */
+async function conversationContentLeft(store: Store, conversation: string, messages: readonly string[]): Promise<number> {
+  const [left] = await store.pg.sql`SELECT
+    (SELECT count(*) FROM management_messages WHERE conversation_id=${conversation})
+    + (SELECT count(*) FROM management_events WHERE message_id=ANY(${messages}::text[]))
+    + (SELECT count(*) FROM service_harness_sessions WHERE split_part(turn_id,':',1)=ANY(${messages}::text[]))
+    + (SELECT count(*) FROM service_harness_events WHERE session_id IN (SELECT id FROM service_harness_sessions WHERE split_part(turn_id,':',1)=ANY(${messages}::text[])))
+    + (SELECT count(*) FROM channel_turn_inputs WHERE turn_id=ANY(${messages}::text[]))
+    + (SELECT count(*) FROM feedback_entries WHERE conversation_id=${conversation})
+    + (SELECT count(*) FROM service_role_own_tasks WHERE owner_kind='management' AND owner_id=${conversation})
+    + (SELECT count(*) FROM model_requests WHERE conversation_id=${conversation} AND num_nonnulls(request_snapshot,response_snapshot,request_ref,response_ref)>0)
+    + (SELECT count(*) FROM management_commands WHERE source_conversation=ANY(${[conversation, 'console:conversation:' + conversation]}::text[]) AND arguments<>'{}')
+    + (SELECT count(*) FROM channel_sessions WHERE conversation_id=${conversation})
+    + (SELECT count(*) FROM channel_inbox WHERE conversation_id=${conversation})
+    + (SELECT count(*) FROM channel_schedules WHERE conversation_id=${conversation}) AS rows`;
+  return Number(left?.rows ?? 0);
+}
+
 /**
  * Removes the files of a conversation whose rows are gone and records the outcome: completed, or a retry with a
  * backoff of one second to one hour. Never throws; a purge that keeps failing is audited, not raised to a caller.
@@ -155,10 +181,14 @@ export async function purgeConversationFiles(store: Store, conversation: string,
 export async function settleConversationPurge(store: Store, conversation: string): Promise<void> {
   if (store.isClosed) return;
   const sql = store.pg.sql;
-  const [job] = await sql`SELECT payload_ids FROM management_conversation_purges WHERE conversation_id=${conversation} AND state<>'completed'`;
+  const [job] = await sql`SELECT message_ids FROM management_conversation_purges WHERE conversation_id=${conversation} AND state<>'completed'`;
   if (!job) return;
   try {
-    await purgeConversationFiles(store, conversation, (job.payload_ids ?? []).map(String));
+    // A writer that outlived the purge (a turn of another process, or one the deletion could not wait for) puts rows
+    // back after it: they go again here, and the job is done only when nothing of the conversation is left.
+    const facts = await store.pg.transaction(() => purgeConversationRows(store, conversation, (job.message_ids ?? []).map(String)));
+    await purgeConversationFiles(store, conversation, facts.feedback);
+    if (await conversationContentLeft(store, conversation, facts.messages)) throw new Error('conversation_content_not_purged');
     await sql`UPDATE management_conversation_purges SET state='completed',last_error=NULL,updated_at=now() WHERE conversation_id=${conversation}`;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
