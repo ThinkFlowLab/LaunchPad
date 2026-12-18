@@ -8,13 +8,26 @@ import { managementTurnStates } from './repo.js';
 // derived content, so neither can leave behind what the other took away.
 //
 // The rows go in the caller's transaction; what a row points at on disk (trajectory files, tool result files, feedback
-// payloads) goes after it commits, recorded in management_conversation_purges and retried until it is done.
+// payloads) goes after it commits, recorded in management_conversation_purges and retried by the recovery that runs at
+// the next start and every five minutes (src/main.ts) until it is done.
 
 // The conversations this process deleted. A turn that is running checks synchronously whether its conversation is still
-// there; the database answer comes with its next guard, this one answers at once.
+// there; the database answer comes with its next guard, this one answers at once. It holds the most recent ids only: a
+// turn outlives its deletion by minutes, so an id older than the last few thousand is no longer being checked, and the
+// database still answers for it.
 const deletedConversations = new Set<string>();
+const DELETED_CONVERSATIONS_KEPT = 5000;
 /** Whether this process deleted the conversation; the synchronous liveness checks of a running turn read it. */
 export function conversationDeleted(id: string): boolean { return deletedConversations.has(id); }
+function rememberDeletedConversation(id: string): void {
+  // A Set keeps insertion order, so re-adding an id moves it to the end and the first key is the oldest one.
+  deletedConversations.delete(id); deletedConversations.add(id);
+  while (deletedConversations.size > DELETED_CONVERSATIONS_KEPT) {
+    const oldest = deletedConversations.values().next().value;
+    if (oldest === undefined) break;
+    deletedConversations.delete(oldest);
+  }
+}
 
 /** What a purge of one conversation found, for the caller that removes its files afterwards. */
 export interface ConversationPurgeFacts {
@@ -100,7 +113,7 @@ export async function tombstoneConversation(store: Store, id: string): Promise<b
     SET deleted_at=now(),lifecycle_revision=lifecycle_revision+1,title=NULL,title_revision=NULL,topic_key=NULL
     WHERE id=${id} AND deleted_at IS NULL RETURNING id`;
   if (!rows.length) return false;
-  await store.pg.afterCommit(() => { deletedConversations.add(id); });
+  await store.pg.afterCommit(() => { rememberDeletedConversation(id); });
   return true;
 }
 
@@ -155,7 +168,10 @@ export async function settleConversationPurge(store: Store, conversation: string
   }
 }
 
-/** Runs the purges whose files are still to be removed; the control plane calls it when it starts. */
+/**
+ * Runs the purges whose files are still to be removed; the control plane calls it when it starts and every five minutes
+ * (src/main.ts), so a purge that failed is retried without waiting for a restart.
+ */
 export async function recoverConversationPurges(store: Store): Promise<number> {
   if (store.isClosed) return 0;
   const due = await store.pg.sql`SELECT conversation_id FROM management_conversation_purges
