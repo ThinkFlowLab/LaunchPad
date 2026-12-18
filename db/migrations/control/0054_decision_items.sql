@@ -101,11 +101,14 @@ CREATE FUNCTION decision_mark_dirty(repo text) RETURNS void LANGUAGE sql AS $$
 $$;
 
 -- Marks every project a grant of this scope can reach: the project itself, else the tenant's projects, else all of them.
+-- The rows are written in id order, so two marks that overlap (a login while a sweep runs, two control planes starting)
+-- take the `decision_sync_jobs` rows in the same order and never deadlock on them.
 CREATE FUNCTION decision_mark_scope_dirty(tenant text, project text) RETURNS void LANGUAGE sql AS $$
   INSERT INTO decision_sync_jobs (repository_id, dirty_revision, next_attempt)
   SELECT r.id, 1, now() FROM repositories r
   WHERE (project IS NOT NULL AND r.id = project)
     OR (project IS NULL AND (tenant IS NULL OR r.tenant_id = tenant))
+  ORDER BY r.id
   ON CONFLICT (repository_id) DO UPDATE
     SET dirty_revision = decision_sync_jobs.dirty_revision + 1, next_attempt = now();
 $$;
