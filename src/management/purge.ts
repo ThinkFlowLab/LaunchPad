@@ -1,7 +1,7 @@
 import type { Store } from '../storage/database.js';
 import { changedModelRequests } from '../models/repo.js';
 import { removeFeedbackFile } from '../feedback/storage.js';
-import { managementTurnStates } from './repo.js';
+import { managementTurnStates, messagesChanged } from './repo.js';
 
 // What a conversation's deletion removes, in one place, used by every entry point that deletes a management
 // conversation: the console's DELETE (#56) and a channel history clean (src/channels/ledger.ts). Both remove the same
@@ -142,6 +142,31 @@ export async function purgeConversationRows(store: Store, conversation: string, 
     RETURNING payload_ids,message_ids`;
   facts.feedback = (job?.payload_ids ?? []).map(String); facts.messages = (job?.message_ids ?? []).map(String);
   return facts;
+}
+
+/**
+ * Erases what a channel history clean removes from a management conversation it keeps (#56): the events and the inputs
+ * of the messages created before `before`, as the retired clearManagementConversations did, and the bodies of the model
+ * requests those messages made. The conversation, its bindings (`channel_sessions`, `channel_schedules`) and its newer
+ * messages stay, and so do its trajectory and tool result files: removing those is conversation-wide and belongs to its
+ * deletion.
+ */
+export async function stripConversationBefore(store: Store, conversation: string, before: number): Promise<void> {
+  const sql = store.pg.sql, cutoff = new Date(before);
+  const messages = await sql`SELECT id,source_message FROM management_messages WHERE conversation_id=${conversation} AND created_at<${cutoff} ORDER BY seq FOR UPDATE`;
+  if (!messages.length) return;
+  const ids = messages.map(row => String(row.id)), sources = messages.map(row => String(row.source_message));
+  await sql`DELETE FROM management_events WHERE message_id=ANY(${ids}::text[])`;
+  for (const message of messages) await sql`UPDATE management_messages SET input=${JSON.stringify({ source_message: message.source_message, content: '本地保留范围已清理。' })},
+    state=CASE WHEN state IN ('pending','running') THEN 'interrupted' ELSE state END WHERE id=${message.id}`;
+  await messagesChanged(store, ids);
+  // The request bodies the model ledger kept for those messages go with them. A management turn's ledger row carries
+  // its message's source_message rather than its id, and (conversation_id, source_message) is unique, so that names its
+  // requests exactly. A title request carries none: one made before the cutoff goes by its time.
+  const requests = await sql`UPDATE model_requests SET request_snapshot=NULL,response_snapshot=NULL,request_ref=NULL,response_ref=NULL
+    WHERE conversation_id=${conversation} AND num_nonnulls(request_snapshot,response_snapshot,request_ref,response_ref)>0
+      AND (source_message=ANY(${sources}::text[]) OR (source_message IS NULL AND requested_at<${cutoff})) RETURNING id`;
+  await changedModelRequests(store, requests.map(row => row.id));
 }
 
 /** Removes what a purged conversation left outside its rows. Throws when something of it is still there. */

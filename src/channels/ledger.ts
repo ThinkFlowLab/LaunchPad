@@ -1,4 +1,4 @@
-import {purgeConversationRows, settleConversationPurge, tombstoneConversation} from '../management/purge.js';
+import {purgeConversationRows, settleConversationPurge, stripConversationBefore, tombstoneConversation} from '../management/purge.js';
 import {cleanRoleConversation} from '../roles/repo/conversations.js';
 import { channelAll, channelGet, channelRun, channelSourcesChanged, channelTransaction, lockChannelKey } from './repo.js';
 import { configuredRedactor } from '../core/redaction.js';
@@ -372,11 +372,11 @@ export class ChannelLedger {
       await clearChatTopicSummaries(this.store, id);
       await channelRun(this.store, 'UPDATE channel_chats SET retained_after=max(retained_after,?),revision=revision+1,context_revision=context_revision+1 WHERE id=?', before, id);
       // Inbox is an authorization receipt too. Keep trusted source IDs, erase the retained message body.
-      const management=new Set<string>();
+      const management=new Set<string>(),recent=new Set<string>();
       for (const row of await channelAll(this.store, 'SELECT * FROM channel_inbox WHERE connector_id=?', chat.connector_id)) {
         const event = this.store.secrets.open(row.payload, 'channel-event:' + row.id);
         if(event.chat_id === chat.chat_id && event.installation_tenant === chat.installation_tenant && event.app_id === chat.app_id){
-          if(row.context_revision!==null&&row.conversation_id)management.add(row.conversation_id);
+          if(row.context_revision!==null&&row.conversation_id){management.add(row.conversation_id);if(Number(event.created_at)>=before)recent.add(row.conversation_id);}
           if(Number(event.created_at)<before)await channelRun(this.store, 'UPDATE channel_inbox SET payload=? WHERE id=?', this.store.secrets.seal({ ...event, content: '', raw_content: '', command_text: '', mentions: [] }, 'channel-event:' + row.id), row.id);
         }
       }
@@ -387,6 +387,12 @@ export class ChannelLedger {
       // content goes with cleanRoleConversation below.
       for (const conversation of management) {
         if (!(await channelGet(this.store, 'SELECT 1 FROM management_conversations WHERE id=? AND deleted_at IS NULL', conversation))) continue;
+        // A conversation that is still in use after the cutoff is kept, not deleted: a message of it created at or after
+        // `before`, or a receipt of this chat that names it and is not older than `before`. Only what it holds from before
+        // the cutoff is erased. Its bindings and its files stay: removing those is conversation-wide, so it is a
+        // deletion's work (a kept conversation's trajectory and tool result files are still on disk).
+        const used=recent.has(conversation)||(await this.store.pg.sql`SELECT 1 FROM management_messages WHERE conversation_id=${conversation} AND created_at>=${new Date(before)} LIMIT 1`).length>0;
+        if(used){await stripConversationBefore(this.store,conversation,before);continue;}
         if (!(await tombstoneConversation(this.store, conversation))) continue;
         await purgeConversationRows(this.store, conversation);
         purgedConversations.add(conversation);

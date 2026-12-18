@@ -539,8 +539,9 @@ test('a history clean removes what a conversation deletion removes and leaves a 
   const { store, ledger, chat } = await fixture(t), sql = store.pg.sql;
   await ledger.merge(chat, message('old', 10), 'live');
   await sql`INSERT INTO management_conversations(id,principal_id,tenant_id,scope,created_at,title) VALUES('conversation-1','p1','','platform',now(),'旧会话')`;
+  // Every message of it is older than the cutoff, so the clean deletes the conversation as a deletion does.
   await sql`INSERT INTO management_messages(id,conversation_id,source_message,input,state,authorization_revision,created_at,updated_at)
-    VALUES('message-1','conversation-1','feishu:inbox-1','{"content":"secret"}','completed',1,now(),now())`;
+    VALUES('message-1','conversation-1','feishu:inbox-1','{"content":"secret"}','completed',1,${new Date(50)},${new Date(50)})`;
   await sql`INSERT INTO management_events(message_id,type,data,created_at) VALUES('message-1','reply','{"text":"secret"}',now())`;
   await sql`INSERT INTO service_role_own_tasks(id,service_role_id,owner_kind,owner_id,principal_id,fence,title,state,history,created_at,updated_at)
     VALUES('own-1','management-assistant','management','conversation-1','p1','fence','整理进展','running','[]',1,1)`;
@@ -563,4 +564,76 @@ test('a history clean removes what a conversation deletion removes and leaves a 
   assert.equal((await channelGet(store, 'SELECT conversation_id FROM channel_schedules WHERE id=?', 'schedule-1')).conversation_id, null);
   assert.equal((await channelGet(store, 'SELECT conversation_id FROM channel_inbox WHERE id=?', 'inbox-1')).conversation_id, null);
   assert.equal((await sql`SELECT state FROM management_conversation_purges WHERE conversation_id='conversation-1'`)[0].state, 'completed');
+});
+
+test('a history clean keeps a management conversation that is still in use and strips only what it holds from before the cutoff', async t => {
+  const { store, ledger, chat } = await fixture(t), sql = store.pg.sql, old = new Date(50), recent = new Date();
+  await ledger.merge(chat, message('old', 10), 'live');
+  const conversation = (id, title) => sql`INSERT INTO management_conversations(id,principal_id,tenant_id,scope,created_at,title) VALUES(${id},'p1','','platform',now(),${title})`;
+  const turn = (id, owner, source, at, state = 'completed') => sql`INSERT INTO management_messages(id,conversation_id,source_message,input,state,authorization_revision,created_at,updated_at)
+    VALUES(${id},${owner},${source},${JSON.stringify({ source_message: source, content: 'secret ' + id })},${state},1,${at},${at})`;
+  const event = (message, type) => sql`INSERT INTO management_events(message_id,type,data,created_at) VALUES(${message},${type},${JSON.stringify({ text: 'secret ' + message })},now())`;
+  // A management turn's ledger row carries its message's source_message, not its id.
+  const request = (id, owner, source) => sql`INSERT INTO model_requests(id,request_id,model_id,model_name,requested_at,state,conversation_id,source_message,request_snapshot,response_snapshot,request_ref,response_ref)
+    VALUES(${id},${id},'model-1','fixture',now(),'succeeded',${owner},${source},'{"prompt":"secret"}','{"answer":"secret"}','ref://request','ref://response')`;
+  const receipt = (id, owner, createdAt) => sql`INSERT INTO channel_inbox(id,connector_id,event_id,dedup_key,payload,state,conversation_id,created_at,context_revision)
+    VALUES(${id},'connector',${'event-' + id},${'dedup-' + id},${store.secrets.seal({ chat_id: 'group', installation_tenant: 'tenant', app_id: 'app', created_at: createdAt }, 'channel-event:' + id)},'completed',${owner},${createdAt},1)`;
+  await conversation('conversation-used', '仍在用的会话');
+  await turn('used-old', 'conversation-used', 'feishu:used-old', old, 'running'); await event('used-old', 'reply');
+  await turn('used-new', 'conversation-used', 'feishu:used-new', recent); await event('used-new', 'reply');
+  await request('request-used-old', 'conversation-used', 'feishu:used-old'); await request('request-used-new', 'conversation-used', 'feishu:used-new');
+  await receipt('inbox-used', 'conversation-used', 10);
+  await sql`INSERT INTO channel_sessions(id,connector_id,installation_tenant,actor_tenant,actor_id,chat_id,thread_id,project_id,principal_id,conversation_id)
+    VALUES('session-used','connector','tenant','tenant','alice','dm','','','p1','conversation-used')`;
+  await sql`INSERT INTO channel_schedules(id,chat_id,kind,owner_id,created_by,name,prompt,timezone,start_at,state,revision,conversation_id,created_at,updated_at)
+    VALUES('schedule-used',${chat.id},'personal','p1','p1','日报','汇总进展','Asia/Shanghai',1,'active',1,'conversation-used',1,1)`;
+  const reference = store.trajectories.append(store.trajectories.scopeOf({ id: 'turn', conversation_id: 'conversation-used' }), 'log', 'record', {});
+  await store.trajectories.indexed(reference);
+  const trajectory = join(store.trajectories.root, String((await sql`SELECT path FROM trajectory_files WHERE conversation_id='conversation-used'`)[0].path));
+  // Only a receipt of this chat that is not older than the cutoff keeps a conversation whose messages are all older.
+  await conversation('conversation-receipt', '有新回执的会话');
+  await turn('receipt-old', 'conversation-receipt', 'feishu:receipt-old', old); await event('receipt-old', 'reply');
+  await request('request-receipt-old', 'conversation-receipt', 'feishu:receipt-old');
+  await receipt('inbox-receipt', 'conversation-receipt', Date.now());
+  // Nothing of this one is newer than the cutoff: it is deleted as a deletion deletes it.
+  await conversation('conversation-old', '旧会话');
+  await turn('old-1', 'conversation-old', 'feishu:old-1', old); await event('old-1', 'reply');
+  await request('request-old-1', 'conversation-old', 'feishu:old-1');
+  await receipt('inbox-old', 'conversation-old', 10);
+
+  await ledger.cleanup(chat.id, 1000, (await channelGet(store, 'SELECT revision FROM channel_chats WHERE id=?', chat.id)).revision);
+
+  // The conversation that is still in use is no tombstone: it keeps its title, its bindings and its files.
+  const [used] = await sql`SELECT deleted_at,title FROM management_conversations WHERE id='conversation-used'`;
+  assert.equal(used.deleted_at, null); assert.equal(used.title, '仍在用的会话');
+  assert.equal((await channelGet(store, 'SELECT conversation_id FROM channel_sessions WHERE id=?', 'session-used')).conversation_id, 'conversation-used');
+  assert.equal((await channelGet(store, 'SELECT conversation_id FROM channel_schedules WHERE id=?', 'schedule-used')).conversation_id, 'conversation-used');
+  assert.equal((await sql`SELECT count(*)::int AS n FROM management_conversation_purges WHERE conversation_id='conversation-used'`)[0].n, 0);
+  assert.equal(existsSync(trajectory), true, 'a kept conversation keeps its trajectory file');
+  assert.equal((await sql`SELECT count(*)::int AS n FROM trajectory_files WHERE conversation_id='conversation-used'`)[0].n, 1);
+  // Its older message keeps only its source, and the turn that was running is interrupted; the newer one is untouched.
+  const [older] = await sql`SELECT input,state FROM management_messages WHERE id='used-old'`;
+  assert.deepEqual(JSON.parse(older.input), { source_message: 'feishu:used-old', content: '本地保留范围已清理。' });
+  assert.equal(older.state, 'interrupted');
+  assert.equal((await sql`SELECT count(*)::int AS n FROM management_events WHERE message_id='used-old'`)[0].n, 0);
+  const [newer] = await sql`SELECT input,state FROM management_messages WHERE id='used-new'`;
+  assert.deepEqual(JSON.parse(newer.input), { source_message: 'feishu:used-new', content: 'secret used-new' });
+  assert.equal(newer.state, 'completed');
+  assert.equal((await sql`SELECT count(*)::int AS n FROM management_events WHERE message_id='used-new'`)[0].n, 1);
+  // The bodies of the requests the older message made go; the newer message's stay.
+  const bodies = await sql`SELECT id,request_snapshot,response_snapshot,request_ref,response_ref FROM model_requests WHERE conversation_id='conversation-used' ORDER BY id`;
+  assert.deepEqual(bodies.map(row => [row.id, row.request_snapshot, row.response_snapshot, row.request_ref, row.response_ref]),
+    [['request-used-new', '{"prompt":"secret"}', '{"answer":"secret"}', 'ref://request', 'ref://response'], ['request-used-old', null, null, null, null]]);
+  // The conversation a receipt of this chat still names is kept the same way.
+  const [kept] = await sql`SELECT deleted_at FROM management_conversations WHERE id='conversation-receipt'`;
+  assert.equal(kept.deleted_at, null);
+  assert.equal((await sql`SELECT input FROM management_messages WHERE id='receipt-old'`)[0].input, '{"source_message":"feishu:receipt-old","content":"本地保留范围已清理。"}');
+  assert.equal((await sql`SELECT count(*)::int AS n FROM management_events WHERE message_id='receipt-old'`)[0].n, 0);
+  assert.equal((await sql`SELECT count(*)::int AS n FROM model_requests WHERE conversation_id='conversation-receipt' AND num_nonnulls(request_snapshot,response_snapshot,request_ref,response_ref)>0`)[0].n, 0);
+  // The one that holds nothing newer is a tombstone without messages.
+  const [gone] = await sql`SELECT deleted_at FROM management_conversations WHERE id='conversation-old'`;
+  assert.ok(gone.deleted_at);
+  assert.equal((await sql`SELECT count(*)::int AS n FROM management_messages WHERE conversation_id='conversation-old'`)[0].n, 0);
+  assert.equal((await sql`SELECT count(*)::int AS n FROM management_events WHERE message_id='old-1'`)[0].n, 0);
+  assert.equal((await sql`SELECT state FROM management_conversation_purges WHERE conversation_id='conversation-old'`)[0].state, 'completed');
 });
