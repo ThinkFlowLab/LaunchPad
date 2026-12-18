@@ -27,6 +27,7 @@ import { StallMonitor } from './core/stalls.js';
 import { WorkspaceCleanup } from './projects/workspace-cleanup.js';
 import { StorageReport } from './app/storage.js';
 import { RetentionCleanup } from './storage/retention.js';
+import { recoverConversationPurges } from './management/purge.js';
 import { commandTimeoutLimit } from './agent/command.js';
 import { AgentToolManager, AgentToolsAutoInstaller, DEFAULT_AGENT_TOOLS_ROOT } from './harness/agent-tools.js';
 import { agentToolsRetainCount } from './app/agent-tools.js';
@@ -149,6 +150,12 @@ const reclaimer = new NotesReclaimer(store, projects, {
 });
 const reclaimTimer = setInterval(() => void reclaimer.sweep().catch(error => console.error('[reclaim] sweep failed:', error)), 5 * 60_000);
 void reclaimer.sweep().catch(error => console.error('[reclaim] first sweep failed:', error));
+// A conversation purge whose files could not be removed when it ran is retried here, not only at the next start (#56).
+const conversationPurgeTimer = setInterval(() => {
+  if (store.isClosed) return;
+  void recoverConversationPurges(store).catch(error => console.error('[management] conversation purge recovery failed:', error));
+}, 5 * 60_000);
+conversationPurgeTimer.unref?.();
 // Finished tasks' workspaces leave the project computers: first five minutes after start, then every hour.
 const workspaces = new WorkspaceCleanup(store, manager, { skip: id => projects.isRemoving(id) }); workspaces.start();
 // Installed repositories are listed on start and every ten minutes; webhook events update them in between.

@@ -12,7 +12,7 @@ export async function settleManagementState(store: Store): Promise<void> {
   const sql = store.pg.sql;
   // No turn of this process runs yet: nothing follows these messages' states.
   await sql`UPDATE management_messages SET state='interrupted' WHERE state IN ('pending','running')`;
-  // A deletion whose files could not be removed when it ran is finished here.
+  // A deletion whose files could not be removed when it ran is finished here, and every five minutes by src/main.ts.
   await recoverConversationPurges(store);
   await sql`UPDATE onboarding_receipts SET state='failed',error='onboarding_item_interrupted',updated_at=now() WHERE state='running'`;
   // A command still waiting for approval from before the approval flow was retired never runs: it ends as failed.
