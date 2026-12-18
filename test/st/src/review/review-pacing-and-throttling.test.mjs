@@ -337,6 +337,8 @@ test('PR push debounce, review cooldown, @bot immediate wakeup, and edited-comme
   assert.equal(task.next_run_at, now + 290_000, 'round 2 waits out remaining 5m post-review cooldown');
 
   // 5) Explicit @bot mention while waiting in cooldown immediately wakes the queued review (next_run_at = 0).
+  // idle() leaves a follow-up poll scheduled. Drain it before handing the mention to the simulated Manager.
+  await dispatcher.close();
   await queueWebhook(h.store, '101', 'issue_comment', {
     action: 'created',
     sender: alice,
@@ -347,6 +349,7 @@ test('PR push debounce, review cooldown, @bot immediate wakeup, and edited-comme
   await seed(h.store, 'UPDATE tasks SET next_run_at=? WHERE id=?', now + 290_000, task.id);
   const mentionEv = copyGet(h.store, "SELECT * FROM dispatch_events WHERE delivery_id='mention-502'");
   assert.ok(mentionEv);
+  assert.equal(mentionEv.state, 'pending');
   // Simulate Manager deciding continue on the mention event directly via ruleDecider.
   const { applyDecision, dispatchContext } = await import('../../../../dist/dispatch/store.js');
   const ctx = await dispatchContext(h.store, mentionEv);
