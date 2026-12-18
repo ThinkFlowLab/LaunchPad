@@ -420,19 +420,25 @@ export class Trajectories {
     await markFileDeleted(this.pg, file.id, new Date().toISOString());
   }
 
-  private cleanupFailed(where: { repository_id?: string; conversation_id?: string }, error: unknown): void {
-    console.error('[trajectories] cleanup failed for ' + (where.repository_id ?? where.conversation_id) + ':', error);
+  /** Records a failure the cleanup could not act on; returns what it could not remove, for a caller that retries. */
+  private cleanupFailed(where: { repository_id?: string; conversation_id?: string }, error: unknown): string {
+    const target = where.repository_id ?? where.conversation_id;
+    console.error('[trajectories] cleanup failed for ' + target + ':', error);
     this.onCleanupFailure?.(where, error);
+    return target + ': ' + (error instanceof Error ? error.message : String(error));
   }
 
   /**
    * Removes the files of a deleted project or conversation and their entries; their totals are taken back. This runs
    * after the caller's rows committed, so it never rejects: a file that cannot be removed is recorded through
-   * onCleanupFailure (the store audits it) and the rest of the cleanup still runs (#771).
+   * onCleanupFailure (the store audits it) and the rest of the cleanup still runs (#771). It returns what it could not
+   * remove, one entry per failure and none when everything went: a caller that must not leave a file behind (a
+   * conversation's purge) reads it, the others ignore it.
    */
-  async remove(where: { repository_id?: string; conversation_id?: string }): Promise<void> {
+  async remove(where: { repository_id?: string; conversation_id?: string }): Promise<string[]> {
+    const failed: string[] = [];
     const [column, value] = where.repository_id !== undefined ? ['repository_id', where.repository_id] as const : ['conversation_id', where.conversation_id!] as const;
-    try { await this.results.remove(column, value); } catch (error) { this.cleanupFailed(where, error); }
+    try { await this.results.remove(column, value); } catch (error) { failed.push(this.cleanupFailed(where, error)); }
     for (const handle of [...this.open.values()]) if ((handle.scope as any)[column] === value) this.finish(handle);
     try {
       // The closes just started land before the entries go, so none of them writes an entry back.
@@ -454,7 +460,7 @@ export class Trajectories {
       }
       if (where.repository_id !== undefined) {
         try { rmSync(join(this.root, segment(where.repository_id)), { recursive: true, force: true }); }
-        catch (error) { this.cleanupFailed(where, error); }
+        catch (error) { failed.push(this.cleanupFailed(where, error)); }
         // A conversation turn lives under conversations/<conversation_id>/ rather than under the project's own directory,
         // and one conversation can hold the turns of several projects (one chat holds a grant per project), so this deletes
         // the project's own turn files by path and drops the conversation directory only when no entry refers to it any
@@ -462,13 +468,13 @@ export class Trajectories {
         for (const row of rows) {
           if (!row.conversation_id) continue;
           try { rmSync(join(this.root, row.path), { force: true }); }
-          catch (error) { this.cleanupFailed({ conversation_id: row.conversation_id, repository_id: where.repository_id }, error); }
+          catch (error) { failed.push(this.cleanupFailed({ conversation_id: row.conversation_id, repository_id: where.repository_id }, error)); }
         }
         const conversations = [...new Set(rows.map(row => row.conversation_id).filter((id): id is string => !!id))], held = await conversationsWithFiles(this.pg, conversations);
         for (const conversation of conversations) {
           if (held.has(conversation)) continue;
           try { rmSync(join(this.root, 'conversations', segment(conversation)), { recursive: true, force: true }); }
-          catch (error) { this.cleanupFailed({ conversation_id: conversation, repository_id: where.repository_id }, error); }
+          catch (error) { failed.push(this.cleanupFailed({ conversation_id: conversation, repository_id: where.repository_id }, error)); }
         }
         // The project's blobs; a file another project also stored stays for that project. Nothing of the project is left:
         // its totals go too (a conversation's file only adjusts its project's totals).
@@ -476,14 +482,15 @@ export class Trajectories {
         await deleteUsage(this.pg, where.repository_id);
         for (const hash of hashes) {
           try { await removeUnheldBlob(this.pg, hash, () => rmSync(this.blobPath(hash), { force: true })); }
-          catch (error) { this.cleanupFailed(where, error); }
+          catch (error) { failed.push(this.cleanupFailed(where, error)); }
         }
       }
       else {
         try { rmSync(join(this.root, 'conversations', segment(where.conversation_id)), { recursive: true, force: true }); }
-        catch (error) { this.cleanupFailed(where, error); }
+        catch (error) { failed.push(this.cleanupFailed(where, error)); }
       }
-    } catch (error) { this.cleanupFailed(where, error); }
+    } catch (error) { failed.push(this.cleanupFailed(where, error)); }
+    return failed;
   }
 
   /**
