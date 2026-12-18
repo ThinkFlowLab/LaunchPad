@@ -124,7 +124,8 @@ test.describe('management-session-titles', () => {
       await page.getByLabel('密码', { exact: true }).fill(fixture.password);
       await page.getByRole('button', { name: '登录', exact: true }).click();
       const list = page.getByRole('list', { name: '持久会话' });
-      const entries = list.getByRole('button');
+      // Every conversation carries its own delete button (#56), so the entries are the conversation buttons alone.
+      const entries = list.locator('button.management-conversation');
       const composer = page.getByLabel('管理消息', { exact: true });
       const send = page.getByRole('button', { name: '发送', exact: true });
       async function sendMessage(text) {
