@@ -632,9 +632,20 @@ export class ManagementService {
     // Authorized commands execute directly: what an actor may do is configured in the console, with no approval step.
     const id=randomId(),time=now();
     const tenantId=command.target.project_id==='platform'?'':this.store.directory.project(command.target.project_id)!.tenant_id;
-    const [inserted]=await this.store.pg.sql`INSERT INTO management_commands(id,principal_id,tenant_id,project_id,channel,operation,target,arguments,expected_revision,idempotency_key,parameter_hash,authorization_revision,execution_fence,source_conversation,source_message,state,before_revision,created_at,updated_at)
-      VALUES(${id},${actor.principal_id},${tenantId},${command.target.project_id},${actor.channel},${command.operation},${JSON.stringify(command.target)},${JSON.stringify(command.arguments)},${command.expected_revision},${command.idempotency_key},${hash},${actor.authorization_revision},${fence},${command.source_conversation},${command.source_message},'pending',${current},${time},${time})
-      ON CONFLICT (principal_id,idempotency_key) DO NOTHING RETURNING id`;
+    // A command of a management conversation that was deleted (#56) is not inserted: a tool that was already running
+    // would otherwise write its arguments after the purge emptied them. The conversation is locked for share in the
+    // transaction that inserts, so this either precedes the deletion (whose purge then empties the arguments) or waits
+    // for it and finds the tombstone. Both forms of a console conversation's source name the same conversation.
+    const source=String(command.source_conversation??''),sourceId=source.startsWith('console:conversation:')?source.slice('console:conversation:'.length):source;
+    const [inserted]=await this.store.pg.transaction(async sql=>{
+      const deleted=sourceId?(await sql`SELECT deleted_at FROM management_conversations WHERE id=${sourceId} FOR SHARE`)[0]?.deleted_at:null;
+      // A command that was inserted before the deletion still replays: the replay looked up above found none, one that
+      // raced it in may have inserted by now.
+      if(deleted&&!(await sql`SELECT 1 FROM management_commands WHERE principal_id=${actor.principal_id} AND idempotency_key=${command.idempotency_key}`).length)fail(409,'conversation_deleted');
+      return await sql`INSERT INTO management_commands(id,principal_id,tenant_id,project_id,channel,operation,target,arguments,expected_revision,idempotency_key,parameter_hash,authorization_revision,execution_fence,source_conversation,source_message,state,before_revision,created_at,updated_at)
+        VALUES(${id},${actor.principal_id},${tenantId},${command.target.project_id},${actor.channel},${command.operation},${JSON.stringify(command.target)},${JSON.stringify(command.arguments)},${command.expected_revision},${command.idempotency_key},${hash},${actor.authorization_revision},${fence},${command.source_conversation},${command.source_message},'pending',${current},${time},${time})
+        ON CONFLICT (principal_id,idempotency_key) DO NOTHING RETURNING id`;
+    });
     if(!inserted)return (await replay())!;
     const row={id};
     return this.execute(actor,row.id,command,(submitted.operation==='project_secrets.add'||usesRawBoardFiles)?submitted:undefined,taskRevision??projectRevision,consolePolicyPatch);
