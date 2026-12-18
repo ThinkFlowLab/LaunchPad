@@ -21,15 +21,26 @@
   const COLOR_VAR = (c) => (c && /^s[1-8]$/.test(c) ? `var(--${c})` : c === 'critical' ? 'var(--critical)' : c === 'serious' ? 'var(--serious)' : c === 'warning' ? 'var(--warning)' : 'var(--muted)');
 
   // ------------------------------------------------------------ direct GitHub Issue helpers
-  const getGhToken = () => {
+  let memoryGhToken = '';
+  const readStoredGhToken = () => {
     try { return (localStorage.getItem(GH_TOKEN_KEY) || '').trim(); } catch (e) { return ''; }
   };
-  const setGhToken = (v) => {
-    try {
-      const s = (v || '').trim();
-      if (s) localStorage.setItem(GH_TOKEN_KEY, s);
-      else localStorage.removeItem(GH_TOKEN_KEY);
-    } catch (e) { /* storage unavailable */ }
+  const getGhToken = () => memoryGhToken || readStoredGhToken();
+  const getGhTokenMode = () => (memoryGhToken ? 'memory' : (readStoredGhToken() ? 'local' : 'none'));
+  const setGhToken = (v, { mode = 'local' } = {}) => {
+    const s = (v || '').trim();
+    if (!s) {
+      memoryGhToken = '';
+      try { localStorage.removeItem(GH_TOKEN_KEY); } catch (e) { /* storage unavailable */ }
+      return;
+    }
+    if (mode === 'memory') {
+      memoryGhToken = s;
+      try { localStorage.removeItem(GH_TOKEN_KEY); } catch (e) { /* storage unavailable */ }
+    } else {
+      memoryGhToken = '';
+      try { localStorage.setItem(GH_TOKEN_KEY, s); } catch (e) { /* storage unavailable */ }
+    }
   };
   const isPriorityLabel = (name) => {
     const low = String(name || '').toLowerCase();
@@ -92,6 +103,89 @@
     }
     if (bad.length) return { ok: false, logins, bad };
     return { ok: true, logins, bad: [] };
+  }
+  function mergeAssigneesAgainstLatest(baseAssignees, wantedAssignees, latestAssignees) {
+    const norm = (list) => {
+      const out = [];
+      const seen = new Set();
+      for (const raw of list || []) {
+        const u = String(typeof raw === 'string' ? raw : raw?.login || '').trim();
+        if (!u) continue;
+        const low = u.toLowerCase();
+        if (!seen.has(low)) { seen.add(low); out.push(u); }
+      }
+      return out;
+    };
+    const base = norm(baseAssignees);
+    const wanted = norm(wantedAssignees);
+    const latest = norm(latestAssignees);
+    const baseSet = new Set(base.map((u) => u.toLowerCase()));
+    const wantedSet = new Set(wanted.map((u) => u.toLowerCase()));
+    const added = wanted.filter((u) => !baseSet.has(u.toLowerCase()));
+    const removed = new Set(base.filter((u) => !wantedSet.has(u.toLowerCase())).map((u) => u.toLowerCase()));
+    if (!added.length && !removed.size) return { changed: false, assignees: latest };
+    const merged = latest.filter((u) => !removed.has(u.toLowerCase()));
+    const mergedSet = new Set(merged.map((u) => u.toLowerCase()));
+    for (const u of added) {
+      if (!mergedSet.has(u.toLowerCase())) {
+        mergedSet.add(u.toLowerCase());
+        merged.push(u);
+      }
+    }
+    return { changed: true, assignees: merged };
+  }
+  function mergeLabelsAgainstLatest(baseNonPriority, wantedNonPriority, priorityChanged, pickedPriority, latestLabels) {
+    const norm = (list) => {
+      const out = [];
+      const seen = new Set();
+      for (const raw of list || []) {
+        const name = String(typeof raw === 'string' ? raw : raw?.name || '').trim();
+        if (!name) continue;
+        const low = name.toLowerCase();
+        if (!seen.has(low)) { seen.add(low); out.push(name); }
+      }
+      return out;
+    };
+    const base = norm(baseNonPriority).filter((nm) => !isPriorityLabel(nm));
+    const wanted = norm(wantedNonPriority).filter((nm) => !isPriorityLabel(nm));
+    const latest = norm(latestLabels);
+    const baseSet = new Set(base.map((nm) => nm.toLowerCase()));
+    const wantedSet = new Set(wanted.map((nm) => nm.toLowerCase()));
+    const added = wanted.filter((nm) => !baseSet.has(nm.toLowerCase()));
+    const removed = new Set(base.filter((nm) => !wantedSet.has(nm.toLowerCase())).map((nm) => nm.toLowerCase()));
+    if (!added.length && !removed.size && !priorityChanged) return { changed: false, labels: latest };
+    const merged = [];
+    const seen = new Set();
+    for (const nm of latest) {
+      const low = nm.toLowerCase();
+      if (isPriorityLabel(nm)) {
+        if (!priorityChanged && !seen.has(low)) {
+          seen.add(low);
+          merged.push(nm);
+        }
+        continue;
+      }
+      if (removed.has(low)) continue;
+      if (!seen.has(low)) {
+        seen.add(low);
+        merged.push(nm);
+      }
+    }
+    for (const nm of added) {
+      const low = nm.toLowerCase();
+      if (!seen.has(low)) {
+        seen.add(low);
+        merged.push(nm);
+      }
+    }
+    if (priorityChanged && pickedPriority) {
+      const low = pickedPriority.toLowerCase();
+      if (!seen.has(low)) {
+        seen.add(low);
+        merged.push(pickedPriority);
+      }
+    }
+    return { changed: true, labels: merged };
   }
   const ghLabelPillHtml = (name) => `<span class="gh-label-pill" data-gh-label-val="${esc(name)}">${esc(name)}<button type="button" data-gh-rm-label="${esc(name)}" aria-label="移除 ${esc(name)}">×</button></span>`;
   function ghHeaders(token) {
@@ -337,16 +431,16 @@
       return;
     }
     const wantedAssignees = parsedAssignees.logins;
+    const baseAssignees = (i.assignees || []).filter(Boolean);
+    const baseNonPriority = (i.labels || [])
+      .map((l) => (typeof l === 'string' ? l : l?.name || ''))
+      .filter((name) => name && !isPriorityLabel(name));
     const pickedPriority = (priEl?.value || '').trim();
+    const initialPriority = (priEl?.dataset.initialPriority || '').trim();
+    const priorityChanged = Boolean(priEl && priEl.dataset.touched === '1' && pickedPriority.toLowerCase() !== initialPriority.toLowerCase());
     const wantedNonPriority = [...document.querySelectorAll('#gh-labels-list [data-gh-label-val]')]
       .map((el) => el.dataset.ghLabelVal)
       .filter((name) => name && !isPriorityLabel(name));
-    const finalLabels = [];
-    const seenLabels = new Set();
-    for (const name of [...wantedNonPriority, ...(pickedPriority ? [pickedPriority] : [])]) {
-      const low = name.toLowerCase();
-      if (!seenLabels.has(low)) { seenLabels.add(low); finalLabels.push(name); }
-    }
     const btn = document.querySelector('[data-baction="gh-sync-issue"]');
     if (btn) btn.disabled = true;
     setGhStatus('正在读取 GitHub 最新 Issue 并同步…');
@@ -355,12 +449,16 @@
       if (!repo) throw new Error('无法识别当前仓库');
       const apiUrl = `${GH_API_PREFIX}repos/${repo}/issues/${i.number}`;
       const latest = await ghApiJson(apiUrl, token);
-      const payload = { assignees: wantedAssignees, labels: finalLabels };
+      const payload = {};
+      const assigneeMerge = mergeAssigneesAgainstLatest(baseAssignees, wantedAssignees, latest.assignees || []);
+      if (assigneeMerge.changed) payload.assignees = assigneeMerge.assignees;
+      const labelMerge = mergeLabelsAgainstLatest(baseNonPriority, wantedNonPriority, priorityChanged, pickedPriority, latest.labels || []);
+      if (labelMerge.changed) payload.labels = labelMerge.labels;
       const dateChanged = (dateStr || null) !== (i.target_completion_date || null);
       if (dateChanged) {
         payload.body = upsertCompletionDateInBody(latest.body || '', dateStr);
       }
-      if (stateEl && stateEl.dataset.touched === '1' && stateEl.value !== (stateEl.dataset.initialState || '')) {
+      if (stateEl && stateEl.dataset.touched === '1' && stateEl.value !== 'closed:unknown' && stateEl.value !== (stateEl.dataset.initialState || '')) {
         if (stateEl.value === 'open') {
           payload.state = 'open';
         } else if (stateEl.value === 'closed:completed') {
@@ -375,11 +473,14 @@
         if (msEl.value === '') payload.milestone = null;
         else if (/^\d+$/.test(msEl.value)) payload.milestone = Number(msEl.value);
       }
-      const updated = await ghApiJson(apiUrl, token, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
+      const hadChanges = Object.keys(payload).length > 0;
+      const updated = hadChanges
+        ? await ghApiJson(apiUrl, token, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        })
+        : latest;
       const actualAssignees = (updated.assignees || []).map((a) => a.login).filter(Boolean);
       const actualLabels = (updated.labels || [])
         .map((l) => (typeof l === 'string' ? { name: l, color: '' } : { name: l?.name || '', color: l?.color || '' }))
@@ -396,7 +497,7 @@
         assignees: actualAssignees,
         labels: actualLabels,
         priority: syncedPriority,
-        clearLocalPriority: true,
+        clearLocalPriority: priorityChanged || labelMerge.changed,
         state: actualState,
         state_reason: updated.state_reason || null,
         closed_at: actualClosedAt,
@@ -410,8 +511,11 @@
       }
       H.refreshIssuesView?.();
       await load();
-      const missing = wantedAssignees.filter((u) => !actualAssignees.some((a) => a.toLowerCase() === u.toLowerCase()));
-      if (missing.length) {
+      const checkedAssignees = assigneeMerge.changed ? assigneeMerge.assignees : [];
+      const missing = checkedAssignees.filter((u) => !actualAssignees.some((a) => a.toLowerCase() === u.toLowerCase()));
+      if (!hadChanges) {
+        setGhStatus(`✓ 当前字段无变更，已从 GitHub 刷新 Issue #${i.number} 最新状态`, 'ok');
+      } else if (missing.length) {
         setGhStatus(`已同步，但以下账号未被 GitHub 接受（非协作者或无权限）：${missing.join(', ')}`, 'err');
       } else {
         setGhStatus(`✓ 已同步到 GitHub Issue #${i.number}`, 'ok');
@@ -451,7 +555,7 @@
         assignees: actualAssignees,
         labels: actualLabels,
         priority: syncedPriority,
-        clearLocalPriority: true,
+        clearLocalPriority: false,
         milestone: actualMilestone,
         target_completion_date: typeof updated.body === 'string' ? parseCompletionDateFromBody(updated.body) : item.target_completion_date,
         ...(typeof updated.body === 'string' ? { body: updated.body } : {}),
@@ -690,16 +794,25 @@
       renderDrawer();
     }
   }
-  function renderGhTokenDetailsHtml(hasToken) {
+  function renderGhTokenDetailsHtml(tokenMode = getGhTokenMode()) {
+    const hasToken = tokenMode !== 'none';
+    const hasCustomTabs = Array.isArray(H.manifest?.()?.extensions) && H.manifest().extensions.length > 0;
+    const statusLabel = tokenMode === 'memory'
+      ? '（仅当前页内存生效，未写入 localStorage）'
+      : tokenMode === 'local'
+        ? '（已仅保存在本浏览器 localStorage，不上传服务端）'
+        : '（未配置，仅存本浏览器，不上传服务端）';
     return `<details id="gh-token-details" class="gh-token-box"${hasToken ? '' : ' open'}>
-      <summary>GitHub Token 设置 <span class="muted small">${hasToken ? '（已仅保存在本浏览器，不上传服务端）' : '（未配置，仅存本浏览器，不上传服务端）'}</span></summary>
+      <summary>GitHub Token 设置 <span class="muted small">${statusLabel}</span></summary>
       <div class="gh-token-row">
-        <input type="password" id="gh-token-input" placeholder="${hasToken ? '已保存 Token，输入新值可替换' : '粘贴 Fine-grained PAT（需 Issues: Read and write）'}" autocomplete="off">
+        <input type="password" id="gh-token-input" placeholder="${hasToken ? '已配置 Token，输入新值可替换' : '粘贴 Fine-grained PAT（需 Issues: Read and write）'}" autocomplete="off">
         <button type="button" class="btn small" data-baction="gh-save-token">保存</button>
+        <button type="button" class="btn small" data-baction="gh-session-token"${tip('仅保存在当前页面内存中，不写入 localStorage，刷新或关闭标签页后自动清除')}>仅当前页使用</button>
         <button type="button" class="btn small" data-baction="gh-test-token">验证</button>
         ${hasToken ? '<button type="button" class="btn small danger" data-baction="gh-clear-token">清除</button>' : ''}
       </div>
-      <div class="muted small gh-token-hint">Token 仅保存在当前浏览器 localStorage，不上传、不经过服务端；验证和回写均由浏览器直连 GitHub API。</div>
+      ${hasCustomTabs ? '<div class="gh-token-warn">安全提示：当前看板已启用同源自定义静态站标签，保存至 localStorage 的 Token 可被同源扩展页脚本读取；建议使用单仓最小权限（仅 Issues: Read and write）的短期 PAT，或点「仅当前页使用」。</div>' : ''}
+      <div class="muted small gh-token-hint">Token 仅留在当前浏览器，不上传、不经过服务端，所有验证与回写均由浏览器直连 GitHub API。请使用仅限目标单仓 <code>Issues: Read and write</code> 的最小权限 Fine-grained PAT；若同看板域名下托管有其他仓库的自定义静态站标签（同源共享 localStorage），建议使用「仅当前页使用」。</div>
     </details>`;
   }
   function renderDrawer() {
@@ -715,16 +828,17 @@
       <div class="drawer-meta">${esc(i.author_name || i.author || '')} 创建于 ${date(i.created_at)} · 更新 ${ago(i.updated_at)}${i.target_completion_date ? ` · 完成时间 ${esc(i.target_completion_date)}` : ''}${i.milestone ? ` · 里程碑 ${esc(i.milestone)}` : ''}${i.kind === 'pr' ? ` · <code>${esc(i.head || '')}</code> → <code>${esc(i.base || '')}</code>` : ''}</div>
       <div class="drawer-meta">${labelChips(i.labels)} ${i.assignee_names.length ? `负责人：${i.assignee_names.map(esc).join('、')}` : '<span class="muted">未指派</span>'}</div>
       <div class="field-grid">
-        <label>状态<select data-dfield="status">${opts(d.fields.status.options, i.status, '未分类')}</select></label>
-        ${i.kind === 'issue' ? '' : `<label>优先级<select data-dfield="priority">${opts((d.fields.priority.options || []).map((o) => ({ ...o, label: priorityOptLabel(o.name, o.label) })), i.priority, '无')}</select></label>`}
-        <label class="wide">备注<textarea data-dfield="note" rows="2" placeholder="只保存在本浏览器">${esc(i.note || '')}</textarea></label>
+        <label>状态（仅本地）<select data-dfield="status">${opts(d.fields.status.options, i.status, '未分类')}</select></label>
+        <label>优先级（仅本地）<select data-dfield="priority">${opts((d.fields.priority.options || []).map((o) => ({ ...o, label: priorityOptLabel(o.name, o.label) })), i.priority, '无')}</select></label>
+        <label>迭代（仅本地）<input data-dfield="iteration" list="iteration-list-d" value="${esc(i.iteration || '')}" placeholder="如 2026-W39"><datalist id="iteration-list-d">${(d.facets.iterations || []).map((x) => `<option value="${esc(x)}">`).join('')}</datalist></label>
+        <label class="wide">备注（仅本地）<textarea data-dfield="note" rows="2" placeholder="只保存在本浏览器">${esc(i.note || '')}</textarea></label>
       </div>
       ${i.kind === 'issue' ? (() => {
-        const hasToken = !!getGhToken();
+        const tokenMode = getGhTokenMode();
         const aliasMap = d.aliases || {};
         const curAssignees = Array.isArray(i.assignees) ? i.assignees.filter(Boolean) : [];
         const curAssigneesText = curAssignees.join(', ');
-        const curPriorityLabel = ghPriorityFromLabels(i.labels) || (i.priority ? `priority:${i.priority}` : '');
+        const curPriorityLabel = ghPriorityFromLabels(i.labels);
         const curNonPriorityLabels = (i.labels || []).map((l) => (typeof l === 'string' ? l : l?.name || '')).filter((nm) => nm && !isPriorityLabel(nm));
         const curLabelSet = new Set(curNonPriorityLabels.map((nm) => nm.toLowerCase()));
         const rawCatalog = currentLabelCatalog(d);
@@ -734,19 +848,22 @@
         const priorityOptions = ['priority:P0', 'priority:P1', 'priority:P2', 'priority:P3'];
         const peopleCandidates = [...new Set([...(d.facets.assignees || []), ...(d.facets.authors || []), ...Object.keys(aliasMap), ...curAssignees])].filter(Boolean).sort((a, b) => a.localeCompare(b));
         const optText = (u) => (aliasMap[u] && aliasMap[u] !== u ? `${aliasMap[u]} (${u})` : u);
-        const initialStateVal = i.state === 'open' ? 'open' : (i.state_reason === 'not_planned' ? 'closed:not_planned' : 'closed:completed');
+        const initialStateVal = i.state === 'open'
+          ? 'open'
+          : (i.state_reason === 'not_planned' ? 'closed:not_planned' : i.state_reason === 'completed' ? 'closed:completed' : 'closed:unknown');
         const openMilestones = B.repoMilestonesRepo === d.repo ? (B.repoMilestones || []) : [];
         const msSelect = buildMilestoneSelectHtml(i.milestone || '', openMilestones);
         return `<div class="gh-sync-box" data-gh-sync-panel>
           <div class="gh-sync-head"><strong>同步到 GitHub Issue</strong><span class="muted small">浏览器直连 GitHub 回写（控制面不保存 Token）</span></div>
           <div class="field-grid">
             <label>状态<select data-ghfield="state" data-initial-state="${esc(initialStateVal)}" data-touched="0">
+              ${initialStateVal === 'closed:unknown' ? '<option value="closed:unknown" selected>已关闭（原因未知）</option>' : ''}
               <option value="open"${initialStateVal === 'open' ? ' selected' : ''}>开放 (open)</option>
               <option value="closed:completed"${initialStateVal === 'closed:completed' ? ' selected' : ''}>已关闭 · 已完成 (completed)</option>
               <option value="closed:not_planned"${initialStateVal === 'closed:not_planned' ? ' selected' : ''}>已关闭 · 不计划 (not_planned)</option>
             </select></label>
             <label>完成时间<input type="date" data-ghfield="due" value="${esc(i.target_completion_date || '')}"></label>
-            <label>优先级<select data-ghfield="priority"><option value=""${curPriorityLabel ? '' : ' selected'}>（无）</option>${priorityOptions.map((p) => `<option value="${p}"${curPriorityLabel.toLowerCase() === p.toLowerCase() ? ' selected' : ''}>${p}</option>`).join('')}</select></label>
+            <label>优先级<select data-ghfield="priority" data-initial-priority="${esc(curPriorityLabel)}" data-touched="0"><option value=""${curPriorityLabel ? '' : ' selected'}>（无）</option>${priorityOptions.map((p) => `<option value="${p}"${curPriorityLabel.toLowerCase() === p.toLowerCase() ? ' selected' : ''}>${p}</option>`).join('')}</select></label>
             <label>里程碑<select data-ghfield="milestone" data-initial-milestone="${esc(msSelect.initialVal)}" data-touched="0">${msSelect.options}</select></label>
             <label>快捷添加指派人<select data-ghfield="assignee-pick"><option value="">+ 选择指派人…</option>${peopleCandidates.map((u) => `<option value="${esc(u)}">${esc(optText(u))}</option>`).join('')}</select></label>
             <label>指派人（多个用逗号分隔，留空=未指派）<input type="text" data-ghfield="assignees" value="${esc(curAssigneesText)}" placeholder="如 alice, bob"></label>
@@ -759,7 +876,7 @@
             <button type="button" class="btn small primary" data-baction="gh-sync-issue">同步到 GitHub</button>
             <span id="gh-sync-status" class="gh-sync-msg"></span>
           </div>
-          ${renderGhTokenDetailsHtml(hasToken)}
+          ${renderGhTokenDetailsHtml(tokenMode)}
         </div>`;
       })() : ''}
       ${i.status_by && i.status_by !== 'manual' ? `<div class="muted small">状态由规则设置（${esc(i.status_by)}）；手动改动后规则不再降级它。</div>` : ''}
@@ -966,17 +1083,27 @@
     else if (a === 'gh-save-token') {
       const val = ($('#gh-token-input')?.value || '').trim();
       if (!val) { setGhStatus('请输入 Token 后再保存。', 'err'); return; }
-      setGhToken(val);
+      setGhToken(val, { mode: 'local' });
       const tokenBox = $('#gh-token-details');
-      if (tokenBox) tokenBox.outerHTML = renderGhTokenDetailsHtml(true);
+      if (tokenBox) tokenBox.outerHTML = renderGhTokenDetailsHtml('local');
       else renderDrawer();
       setGhStatus('✓ Token 已仅保存在本浏览器（不会上传至服务端）。', 'ok');
+      void loadRepoLabels({ force: true, silent: true });
+      void loadRepoMilestones({ force: true });
+    } else if (a === 'gh-session-token') {
+      const val = ($('#gh-token-input')?.value || '').trim();
+      if (!val) { setGhStatus('请输入 Token 后再启用当前页使用。', 'err'); return; }
+      setGhToken(val, { mode: 'memory' });
+      const tokenBox = $('#gh-token-details');
+      if (tokenBox) tokenBox.outerHTML = renderGhTokenDetailsHtml('memory');
+      else renderDrawer();
+      setGhStatus('✓ Token 仅保存在当前页面内存（未写入 localStorage，刷新或关闭即清除）。', 'ok');
       void loadRepoLabels({ force: true, silent: true });
       void loadRepoMilestones({ force: true });
     } else if (a === 'gh-clear-token') {
       setGhToken('');
       const tokenBox = $('#gh-token-details');
-      if (tokenBox) tokenBox.outerHTML = renderGhTokenDetailsHtml(false);
+      if (tokenBox) tokenBox.outerHTML = renderGhTokenDetailsHtml('none');
       else renderDrawer();
       setGhStatus('已清除本浏览器保存的 Token。');
     } else if (a === 'gh-test-token') {
@@ -1003,6 +1130,8 @@
       const field = el.dataset.dfield, value = el.value === '' ? null : el.value;
       mutate(() => post(`/api/board/items/${B.drawer}`, { [field]: value }));
     } else if (el.matches?.('[data-ghfield="state"]')) {
+      el.dataset.touched = '1';
+    } else if (el.matches?.('[data-ghfield="priority"]')) {
       el.dataset.touched = '1';
     } else if (el.matches?.('[data-ghfield="milestone"]')) {
       el.dataset.touched = '1';
@@ -1084,6 +1213,8 @@
       parseCompletionDateFromBody,
       upsertCompletionDateInBody,
       parseAssigneesInput,
+      mergeAssigneesAgainstLatest,
+      mergeLabelsAgainstLatest,
       ghApiJson,
       buildMilestoneSelectHtml,
     },

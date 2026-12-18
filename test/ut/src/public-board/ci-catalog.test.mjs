@@ -493,7 +493,8 @@ slim = _slim_issue({
     "number": 99,
     "title": "Slimmed",
     "html_url": "https://github.com/octo/hello/issues/99",
-    "state": "open",
+    "state": "closed",
+    "state_reason": "not_planned",
     "body": "Body\\n\\n### Target Completion Date (完成时间)\\n\\n2026-12-29",
     "labels": [{"name": "priority:P1", "color": "b60205"}],
     "assignees": [{"login": "alice"}],
@@ -569,6 +570,14 @@ with tempfile.TemporaryDirectory() as tmp:
     snap, sidecars = build_snapshot_bundle(make_sync(fail=False))
     snap_fallback, sidecars_fallback = build_snapshot_bundle(make_sync(fail=True))
 
+    # Pre-upgrade Layout 2 snapshot missing label_catalog must rebuild once instead of hitting same-day cache,
+    # while an upgraded snapshot with label_catalog still hits cache when history is unchanged.
+    history.changed.clear()
+    old_pre_upgrade = json.loads(json.dumps(snap))
+    del old_pre_upgrade["sections"]["issues"]["data"]["label_catalog"]
+    rebuilt_snap, rebuilt_sidecars = build_snapshot_bundle(make_sync(fail=False), old_snapshot=old_pre_upgrade)
+    cached_snap, cached_sidecars = build_snapshot_bundle(make_sync(fail=False), old_snapshot=snap)
+
     # Manual priority override takes precedence over label-derived priority.
     store = BoardStore(cfg, persist=False)
     store.update_item("issue:7", {"priority": "P3"})
@@ -578,6 +587,7 @@ with tempfile.TemporaryDirectory() as tmp:
         "parse_cases": parse_cases,
         "priority_cases": priority_cases,
         "slim_due": slim["target_completion_date"],
+        "slim_state_reason": slim["state_reason"],
         "snap_issue": snap["sections"]["issues"]["data"]["items"][0],
         "label_catalog": snap["sections"]["issues"]["data"]["label_catalog"],
         "board_items": sidecars["data/board.json"]["items"],
@@ -585,6 +595,8 @@ with tempfile.TemporaryDirectory() as tmp:
         "fallback_catalog": snap_fallback["sections"]["issues"]["data"]["label_catalog"],
         "fallback_repo_labels": sidecars_fallback["data/board.json"]["facets"]["repo_labels"],
         "manual_issue_priority": [i for i in manual_board["items"] if i["id"] == "issue:7"][0]["priority"],
+        "rebuilt_pre_upgrade": rebuilt_sidecars is not None and isinstance(rebuilt_snap["sections"]["issues"]["data"].get("label_catalog"), list),
+        "cached_after_upgrade": cached_sidecars is None and cached_snap is snap,
     }))
 `;
 
@@ -605,6 +617,9 @@ with tempfile.TemporaryDirectory() as tmp:
     none: null,
   });
   assert.equal(out.slim_due, '2026-12-29');
+  assert.equal(out.slim_state_reason, 'not_planned');
+  assert.equal(out.rebuilt_pre_upgrade, true, 'pre-upgrade Layout 2 snapshot missing label_catalog must rebuild once');
+  assert.equal(out.cached_after_upgrade, true, 'upgraded snapshot with label_catalog hits same-day cache when unchanged');
   // Historical issue kept target_completion_date while body was stripped from snapshot.json.
   assert.equal('body' in out.snap_issue, false);
   assert.equal(out.snap_issue.target_completion_date, '2026-12-24');

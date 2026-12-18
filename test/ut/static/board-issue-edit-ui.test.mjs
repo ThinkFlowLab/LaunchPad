@@ -228,11 +228,12 @@ test('GSBLocalBoard preserves lazy loading, derives priority from labels, persis
     body: 'Updated body\n\n### Target Completion Date (完成时间)\n\n2026-12-28',
   });
 
-  // Synced overlay persisted in dedicated localStorage key and NEVER leaked in export().
+  // Synced overlay persisted in dedicated localStorage key (including body) and NEVER leaked in export().
   const persistedOverlay = JSON.parse(storage.get('gsb.board.synced.v1:octo/hello'));
   assert.equal(persistedOverlay['issue:7'].target_completion_date, '2026-12-28');
   assert.deepEqual(persistedOverlay['issue:7'].assignees, ['alice', 'bob']);
   assert.equal(persistedOverlay['issue:7'].milestone, 'v1.0');
+  assert.match(persistedOverlay['issue:7'].body, /2026-12-28/);
   const exported = localBoard.export();
   assert.equal(exported.includes(secretPat), false, 'GSBLocalBoard.export() must never include user PAT');
   assert.equal(exported.includes('gsb.github.pat.v1'), false);
@@ -254,12 +255,14 @@ test('GSBLocalBoard preserves lazy loading, derives priority from labels, persis
   assert.deepEqual(b2.items[0].assignees, ['alice', 'bob']);
   assert.equal(b2.items[0].milestone, 'v1.0');
 
-  // Simulated browser reload with same stale snapshot (t1 <= t2) retains synced fields!
+  // Simulated browser reload with same stale snapshot (t1 <= t2) retains synced fields AND synced body!
   const snapReload = makeSnap(t1);
   localBoard.setSnapshot(snapReload, { board_etag: 'B1', details_etag: 'D1' });
   assert.equal(localBoard.applySyncedToSnapshot(snapReload), true);
   assert.equal(snapReload.sections.issues.data.items[0].target_completion_date, '2026-12-28');
   assert.deepEqual(snapReload.sections.issues.data.items[0].assignees, ['alice', 'bob']);
+  const reloadedDetail = await localBoard.request('/api/board/item/issue/7');
+  assert.match(reloadedDetail.body, /Updated body[\s\S]*2026-12-28/);
 
   // Closing an issue via synced overlay moves it from open items to closed_recent.
   localBoard.patchSnapshotItem('issue:7', {
@@ -287,7 +290,45 @@ test('GSBLocalBoard preserves lazy loading, derives priority from labels, persis
   assert.equal(localBoard.applySyncedToSnapshot(snapNewer), false);
   assert.equal(snapNewer.sections.issues.data.items[0].target_completion_date, '2027-02-01');
   assert.deepEqual(structuredClone(localBoard.getSyncedOverlays()), {});
+  const freshDetail = await localBoard.request('/api/board/item/issue/7');
+  assert.equal(freshDetail.body, 'Original body');
   assert.equal(t3 < futureTs, true);
+});
+
+test('GSBLocalBoard synced overlay falls back to metadata-only persistence when localStorage quota is exceeded', () => {
+  const code = readFileSync(resolve('public-board/single-repo/static/board-local.js'), 'utf8');
+  const storage = new Map();
+  const windowObj = {};
+  const sandbox = {
+    window: windowObj,
+    localStorage: {
+      getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+      setItem: (k, v) => {
+        if (String(v).includes('TOO_LARGE_BODY_SENTINEL')) {
+          throw new Error('QuotaExceededError');
+        }
+        storage.set(k, String(v));
+      },
+      removeItem: (k) => { storage.delete(k); },
+    },
+    AbortController, setTimeout, clearTimeout, encodeURIComponent, Date, Math, Number, Set, Map, Array, Object, JSON,
+    fetch: async () => ({ ok: false, status: 404, json: async () => ({}) }),
+  };
+  vm.runInNewContext(code, sandbox, { filename: 'board-local.js' });
+  const localBoard = windowObj.GSBLocalBoard;
+  localBoard.setSnapshot({ repo: 'octo/quota', generated_at: '2026-12-18T00:00:00Z' }, {});
+  localBoard.patchSnapshotItem('issue:11', {
+    target_completion_date: '2026-12-30',
+    assignees: ['alice'],
+    milestone: 'v2.0',
+    updated_at: '2026-12-18T01:00:00Z',
+    body: 'TOO_LARGE_BODY_SENTINEL',
+  });
+  const saved = JSON.parse(storage.get('gsb.board.synced.v1:octo/quota'));
+  assert.equal(saved['issue:11'].target_completion_date, '2026-12-30');
+  assert.deepEqual(saved['issue:11'].assignees, ['alice']);
+  assert.equal(saved['issue:11'].milestone, 'v2.0');
+  assert.equal('body' in saved['issue:11'], false);
 });
 
 test('GSBBoard direct-edit helpers safely update body dates, multi-assignees, milestones, and strictly enforce api.github.com origin', async () => {
@@ -337,6 +378,32 @@ test('GSBBoard direct-edit helpers safely update body dates, multi-assignees, mi
   assert.equal(gh.isPriorityLabel('bug'), false);
   assert.equal(gh.ghPriorityFromLabels([{ name: 'bug/p2' }, { name: 'priority:P0' }]), 'priority:P0');
 
+  // Three-way merge against latest GitHub state preserves concurrent collaborator edits and untouched legacy priority labels.
+  assert.deepEqual(
+    structuredClone(gh.mergeAssigneesAgainstLatest(['alice'], ['alice'], [{ login: 'alice' }, { login: 'dave' }])),
+    { changed: false, assignees: ['alice', 'dave'] },
+  );
+  assert.deepEqual(
+    structuredClone(gh.mergeAssigneesAgainstLatest(['alice', 'bob'], ['alice', 'carol'], [{ login: 'alice' }, { login: 'bob' }, { login: 'dave' }])),
+    { changed: true, assignees: ['alice', 'dave', 'carol'] },
+  );
+  assert.deepEqual(
+    structuredClone(gh.mergeLabelsAgainstLatest(['perf'], ['perf'], false, 'priority:P1', [{ name: 'bug/p1' }, { name: 'perf' }, { name: 'triaged' }])),
+    { changed: false, labels: ['bug/p1', 'perf', 'triaged'] },
+  );
+  assert.deepEqual(
+    structuredClone(gh.mergeLabelsAgainstLatest(['perf'], ['docs'], false, 'priority:P1', [{ name: 'bug/p1' }, { name: 'perf' }, { name: 'triaged' }])),
+    { changed: true, labels: ['bug/p1', 'triaged', 'docs'] },
+  );
+  assert.deepEqual(
+    structuredClone(gh.mergeLabelsAgainstLatest(['perf'], ['perf'], true, 'priority:P0', [{ name: 'bug/p1' }, { name: 'priority/major' }, { name: 'perf' }, { name: 'triaged' }])),
+    { changed: true, labels: ['perf', 'triaged', 'priority:P0'] },
+  );
+  assert.deepEqual(
+    structuredClone(gh.mergeLabelsAgainstLatest(['perf'], ['perf'], true, '', [{ name: 'bug/p1' }, { name: 'perf' }, { name: 'triaged' }])),
+    { changed: true, labels: ['perf', 'triaged'] },
+  );
+
   // Closed/unlisted current milestone is kept as __current__ so untouched sync never clears it.
   const closedMs = gh.buildMilestoneSelectHtml('v0.9-closed', [{ number: 11, title: 'v1.0' }]);
   assert.equal(closedMs.initialVal, '__current__');
@@ -368,4 +435,10 @@ test('single-repo static index.html keeps cache query versions aligned and app.j
   const appSrc = readFileSync(resolve('public-board/single-repo/static/app.js'), 'utf8');
   assert.match(appSrc, /data-open="issue:\$\{i\.number\}"/);
   assert.match(appSrc, /applySyncedToSnapshot/);
+
+  const boardSrc = readFileSync(resolve('public-board/single-repo/static/board.js'), 'utf8');
+  assert.match(boardSrc, /data-dfield="priority"/);
+  assert.match(boardSrc, /data-dfield="iteration"/);
+  assert.match(boardSrc, /closed:unknown/);
+  assert.match(boardSrc, /data-baction="gh-session-token"/);
 });

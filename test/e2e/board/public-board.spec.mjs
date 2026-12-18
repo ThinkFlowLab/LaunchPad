@@ -724,7 +724,7 @@ test('single-repo board supports browser-direct Issue field editing from list an
       state: 'open',
       state_reason: null,
       user: { login: 'carol', type: 'User' },
-      labels: [{ name: 'bug', color: 'd73a4a' }, { name: 'priority:P1', color: 'e11d21' }],
+      labels: [{ name: 'bug', color: 'd73a4a' }, { name: 'bug/p1', color: 'e11d21' }],
       assignees: [],
       milestone: null,
       comments: 0,
@@ -798,7 +798,7 @@ test('single-repo board supports browser-direct Issue field editing from list an
             return route.fulfill({ status: 401, headers: corsHeaders, body: JSON.stringify({ message: 'Bad credentials' }) });
           }
           if (Array.isArray(parsedBody?.assignees)) {
-            const validUsers = new Set(['alice', 'bob', 'carol', 'octomaintainer']);
+            const validUsers = new Set(['alice', 'bob', 'carol', 'dave', 'octomaintainer']);
             issue.assignees = parsedBody.assignees.filter(login => validUsers.has(login.toLowerCase())).map(login => ({ login }));
           }
           if (Array.isArray(parsedBody?.labels)) {
@@ -853,23 +853,37 @@ test('single-repo board supports browser-direct Issue field editing from list an
     await expect(drawer).toContainText('同步到 GitHub Issue');
     expect(boardDataRequests.some(u => /\/data\/board\.json\?v=/.test(u))).toBe(true);
     expect(boardDataRequests.some(u => /\/data\/details\.json\?v=/.test(u))).toBe(true);
-    // Multi-assignee input preserves both existing assignees, and closed milestone stays protected as __current__.
+    // Multi-assignee input preserves both existing assignees, closed milestone stays protected as __current__,
+    // and browser-local iteration / priority fields remain available alongside GitHub sync.
+    await expect(drawer.locator('[data-dfield="priority"]')).toBeVisible();
+    await expect(drawer.locator('[data-dfield="iteration"]')).toBeVisible();
+    await drawer.locator('[data-dfield="iteration"]').fill('2026-W51');
+    await drawer.locator('[data-dfield="iteration"]').blur();
+    await expect(drawer.locator('[data-dfield="iteration"]')).toHaveValue('2026-W51');
     await expect(drawer.locator('[data-ghfield="assignees"]')).toHaveValue('alice, bob');
     await expect(drawer.locator('[data-ghfield="due"]')).toHaveValue('2026-12-20');
     await expect(drawer.locator('[data-ghfield="priority"]')).toHaveValue('priority:P2');
     await expect(drawer.locator('[data-ghfield="milestone"]')).toHaveValue('__current__');
     await expect(drawer.locator('#gh-token-details')).toHaveAttribute('open', '');
 
-    // 3. Verify and save browser-local PAT (direct GET https://api.github.com/user).
+    // 3. Verify memory-only PAT mode (never writes localStorage) and then save PAT to localStorage for reload test.
     await drawer.locator('#gh-token-input').fill(fakePat);
+    await drawer.locator('[data-baction="gh-session-token"]').click();
+    await expect(drawer.locator('#gh-sync-status')).toContainText('仅保存在当前页面内存');
+    expect(await page.evaluate(() => localStorage.getItem('gsb.github.pat.v1'))).toBeNull();
+    await drawer.locator('#gh-token-details summary').click();
     await drawer.locator('[data-baction="gh-test-token"]').click();
     await expect(drawer.locator('#gh-sync-status')).toContainText('验证成功：当前认证账号 @octomaintainer');
+    await drawer.locator('#gh-token-input').fill(fakePat);
     await drawer.locator('[data-baction="gh-save-token"]').click();
     await expect(drawer.locator('#gh-sync-status')).toContainText('仅保存在本浏览器');
     await expect(drawer.locator('#gh-token-details')).not.toHaveAttribute('open', '');
     await expect(drawer.locator('[data-ghfield="label-pick"] option[value="live-from-github"]')).toHaveCount(1);
 
-    // 4. Edit due date, priority, add carol to existing assignees, swap labels, leave closed milestone untouched, and sync to GitHub.
+    // 4. Simulate concurrent GitHub edits on Issue #7 (label + assignee added after snapshot),
+    // then edit due date, priority, add carol, swap labels, leave closed milestone untouched, and sync.
+    ghIssues[7].labels.push({ name: 'concurrent-tag', color: 'ededed' });
+    ghIssues[7].assignees.push({ login: 'dave' });
     await drawer.locator('[data-ghfield="due"]').fill('2026-12-28');
     await drawer.locator('[data-ghfield="priority"]').selectOption('priority:P0');
     await drawer.locator('[data-ghfield="assignee-pick"]').selectOption('carol');
@@ -881,8 +895,8 @@ test('single-repo board supports browser-direct Issue field editing from list an
 
     const patch7 = ghRequests.filter(r => r.method === 'PATCH' && r.path === '/repos/octo/hello/issues/7').at(-1);
     expect(patch7).toBeTruthy();
-    expect(patch7.body.assignees).toEqual(['alice', 'bob', 'carol']);
-    expect(patch7.body.labels).toEqual(['live-from-github', 'priority:P0']);
+    expect(patch7.body.assignees).toEqual(['alice', 'bob', 'dave', 'carol']);
+    expect(patch7.body.labels).toEqual(['concurrent-tag', 'live-from-github', 'priority:P0']);
     expect(patch7.body.body).toContain('Keep original summary intact.');
     expect(patch7.body.body).toContain('2026-12-28');
     expect(patch7.body.body).toContain('Keep trailing section.');
@@ -893,7 +907,8 @@ test('single-repo board supports browser-direct Issue field editing from list an
     const exportedJson = await page.evaluate(() => window.GSBLocalBoard.export());
     expect(exportedJson).not.toContain(fakePat);
     await expect(page.locator('#tab-issues .work-table')).toContainText('live-from-github');
-    await expect(page.locator('#tab-issues .work-table')).toContainText('alice, bob, carol');
+    await expect(page.locator('#tab-issues .work-table')).toContainText('concurrent-tag');
+    await expect(page.locator('#tab-issues .work-table')).toContainText('alice, bob, dave, carol');
     await expect(page.locator('#tab-issues .work-table')).toContainText('📅 2026-12-28');
 
     // Check zero horizontal overflow with drawer open on desktop 1440x900 and mobile 390x844.
@@ -909,20 +924,28 @@ test('single-repo board supports browser-direct Issue field editing from list an
     boardDataRequests.length = 0;
     await page.reload();
     await expect(page.locator('#tab-issues .work-table')).toContainText('live-from-github');
-    await expect(page.locator('#tab-issues .work-table')).toContainText('alice, bob, carol');
+    await expect(page.locator('#tab-issues .work-table')).toContainText('alice, bob, dave, carol');
     await expect(page.locator('#tab-issues .work-table')).toContainText('📅 2026-12-28');
     expect(boardDataRequests.some(u => u.includes('/data/board.json'))).toBe(false);
 
-    // 6. Switch to Kanban view, verify synced card #7, then edit Issue #8 state/milestone/partial-invalid-assignee.
+    // 6. Switch to Kanban view, verify synced card #7 + reloaded drawer body & local iteration,
+    // then edit Issue #8 state/milestone/partial-invalid-assignee while keeping legacy bug/p1 untouched.
     await page.locator('#tab-issues [data-work-view="issues"] button[data-val="board"]').click();
     const card7 = page.locator('#tab-issues .bcard[data-id="issue:7"]');
     await expect(card7).toBeVisible();
     await expect(card7).toContainText('priority:P0');
     await expect(card7).toContainText('📅 2026-12-28');
     await expect(card7).toContainText('live-from-github');
+    await expect(card7).toContainText('2026-W51');
+    await card7.locator('[data-open="issue:7"]').click();
+    await expect(drawer.locator('#drawer-body-slot')).toContainText('2026-12-28');
+    await expect(drawer.locator('#drawer-body-slot')).not.toContainText('2026-12-20');
+    await expect(drawer.locator('[data-dfield="iteration"]')).toHaveValue('2026-W51');
+    await drawer.locator('[data-baction="close-drawer"]').click();
 
     await page.locator('#tab-issues .bcard[data-id="issue:8"] [data-open="issue:8"]').click();
     await expect(drawer).toContainText('Beta issue description without due date.');
+    await expect(drawer.locator('[data-ghfield="priority"]')).toHaveValue('priority:P1');
     await expect(drawer.locator('[data-ghfield="milestone"] option[value="11"]')).toHaveCount(1);
     await drawer.locator('[data-ghfield="state"]').selectOption('closed:not_planned');
     await drawer.locator('[data-ghfield="milestone"]').selectOption('11');
@@ -935,9 +958,11 @@ test('single-repo board supports browser-direct Issue field editing from list an
     expect(patch8.body.state).toBe('closed');
     expect(patch8.body.state_reason).toBe('not_planned');
     expect(patch8.body.milestone).toBe(11);
+    expect('labels' in patch8.body).toBe(false);
     expect('body' in patch8.body).toBe(false);
     await expect(drawer).toContainText('里程碑 v1.0');
     await expect(drawer.locator('[data-ghfield="state"]')).toHaveValue('closed:not_planned');
+    await expect(drawer).toContainText('bug/p1');
 
     // Hard security invariant: the user PAT must NEVER appear in any control-plane HTTP request.
     for (const req of controlPlaneRequests) {

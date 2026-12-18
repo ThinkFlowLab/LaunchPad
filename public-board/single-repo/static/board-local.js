@@ -6,7 +6,8 @@
   let boardData = null, boardDataVersion = null, boardInFlight = null;
   let detailsData = null, detailsDataVersion = null, detailsInFlight = null;
   const FETCH_TIMEOUT_MS = 20000;
-  const SYNCED_FIELDS = ['target_completion_date', 'assignees', 'labels', 'state', 'state_reason', 'closed_at', 'milestone', 'updated_at'];
+  const MAX_SYNCED_BODY_CHARS = 50000;
+  const SYNCED_FIELDS = ['target_completion_date', 'assignees', 'labels', 'state', 'state_reason', 'closed_at', 'milestone', 'updated_at', 'body'];
   const LEGACY_PRIORITY = { 'bug/p0': 'P0', 'bug/p1': 'P1', 'priority/major': 'P1', 'bug/p2': 'P2', 'bug/p3': 'P3' };
   const clone = (value) => JSON.parse(JSON.stringify(value));
   const itemId = /^(issue|pr):\d+$/;
@@ -54,7 +55,21 @@
   }
   function saveSynced() {
     if (!syncKey) return;
-    try { localStorage.setItem(syncKey, JSON.stringify(synced)); } catch (e) { /* storage unavailable */ }
+    try {
+      localStorage.setItem(syncKey, JSON.stringify(synced));
+    } catch (e) {
+      // Quota fallback: drop cached bodies first so structured synced metadata still persists.
+      try {
+        const slim = {};
+        for (const [id, ov] of Object.entries(synced)) {
+          if (!ov || typeof ov !== 'object') continue;
+          const copy = { ...ov };
+          delete copy.body;
+          slim[id] = copy;
+        }
+        localStorage.setItem(syncKey, JSON.stringify(slim));
+      } catch (e2) { /* storage unavailable */ }
+    }
   }
   function loadSynced() {
     synced = {};
@@ -321,8 +336,25 @@
     const parts = url.split('/').filter(Boolean);
     if (opts.method !== 'POST') {
       if (parts[2] === 'item') {
+        const id = parts[3] + ':' + parts[4];
         const details = await ensureDetailsData();
-        return clone(details[parts[3] + ':' + parts[4]] || { body: '此项正文不在快照中，请在 GitHub 打开。', cross_references: [] });
+        const detail = clone(details[id] || { body: '此项正文不在快照中，请在 GitHub 打开。', cross_references: [] });
+        const ov = synced[id];
+        if (ov && typeof ov.body === 'string') {
+          const itemRef = (boardData?.items || snapshot?.board?.items || []).find((x) => x.id === id)
+            || (parts[3] === 'issue'
+              ? ((snapshot?.sections?.issues?.data?.items || []).concat(snapshot?.sections?.issues?.data?.closed_recent || []).find((x) => String(x?.number) === String(parts[4])))
+              : null);
+          const snapTs = itemRef?.updated_at ? new Date(itemRef.updated_at).getTime() : 0;
+          const ovTs = ov.updated_at ? new Date(ov.updated_at).getTime() : 0;
+          if (snapTs > ovTs) {
+            delete synced[id];
+            saveSynced();
+          } else {
+            detail.body = ov.body;
+          }
+        }
+        return detail;
       }
       await ensureBoardData();
       return payload();
@@ -373,7 +405,13 @@
     const prev = synced[id] || {};
     const next = { ...prev };
     for (const k of SYNCED_FIELDS) {
-      if (k in patch) next[k] = clone(patch[k]);
+      if (k in patch) {
+        if (k === 'body') {
+          if (typeof patch.body === 'string') next.body = patch.body.slice(0, MAX_SYNCED_BODY_CHARS);
+        } else {
+          next[k] = clone(patch[k]);
+        }
+      }
     }
     if (!next.updated_at) next.updated_at = now();
     synced[id] = next;

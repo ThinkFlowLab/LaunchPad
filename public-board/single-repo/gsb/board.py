@@ -255,7 +255,8 @@ class BoardStore:
     def _item_from_issue(issue: dict, linked_prs: list[dict]) -> dict:
         return {
             "id": f"issue:{issue['number']}", "kind": "issue", "number": issue["number"], "title": issue["title"],
-            "url": issue["url"], "state": issue["state"], "author": issue.get("author"), "labels": issue.get("labels") or [],
+            "url": issue["url"], "state": issue["state"], "state_reason": issue.get("state_reason"),
+            "author": issue.get("author"), "labels": issue.get("labels") or [],
             "assignees": issue.get("assignees") or [], "milestone": issue.get("milestone"), "comments": issue.get("comments", 0),
             "created_at": issue.get("created_at"), "updated_at": issue.get("updated_at"), "closed_at": issue.get("closed_at"),
             "target_completion_date": issue.get("target_completion_date") or parse_target_completion_date(issue.get("body")),

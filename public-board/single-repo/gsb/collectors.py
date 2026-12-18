@@ -108,6 +108,7 @@ def _slim_issue(item: dict, now: datetime) -> dict:
         "title": item.get("title"),
         "url": item.get("html_url"),
         "state": item.get("state"),
+        "state_reason": item.get("state_reason"),
         "author": _user(item.get("user")),
         "labels": _labels(item.get("labels")),
         "assignees": [_user(a) for a in item.get("assignees") or []],
