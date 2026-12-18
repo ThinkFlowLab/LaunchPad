@@ -141,14 +141,24 @@ async function modelRequest(input: ModelRequest): Promise<{ value: any; status: 
   // since the previous one. The row keeps refs. Without a file to put them in, the row keeps snapshots as before.
   const scope=store.trajectories.scopeOf(task);
   const snapshot=(value:unknown,part:string)=>task.conversation_id?store.secrets.seal({snapshot:traceSnapshot(value)},'conversation-model-'+part+':'+requestLog):traceSnapshot(value);
+  // A conversation that was deleted (#56) takes its trajectory files with it: a request that starts or answers after the
+  // deletion keeps its facts in the ledger and leaves no file behind. Both ends are checked, because the deletion can come
+  // while the request is in flight; an id that names no management conversation is not held back.
+  const conversationLive=async()=>{
+    if(!task.conversation_id)return true;
+    const [row]=await store.pg.sql`SELECT deleted_at FROM management_conversations WHERE id=${task.conversation_id}`;
+    return !row?.deleted_at;
+  };
   // A ref is saved once its file's entry is committed.
   const recordRequest=async(value:Record<string,any>)=>{
-    if(scope){const ref=store.trajectories.appendModelRequest(scope,requestLog,value);await store.trajectories.indexed(ref);await updateModelRequest(store,requestLog,{run_id:task.trace_run_id??null,request_ref:ref});}
-    else await updateModelRequest(store,requestLog,{run_id:task.trace_run_id??null,request_snapshot:snapshot(value,'request')});
+    if(!scope)return await updateModelRequest(store,requestLog,{run_id:task.trace_run_id??null,request_snapshot:snapshot(value,'request')});
+    if(!(await conversationLive()))return await updateModelRequest(store,requestLog,{run_id:task.trace_run_id??null});
+    const ref=store.trajectories.appendModelRequest(scope,requestLog,value);await store.trajectories.indexed(ref);await updateModelRequest(store,requestLog,{run_id:task.trace_run_id??null,request_ref:ref});
   };
   const respond=async(value:unknown)=>{
-    if(scope){const ref=store.trajectories.appendModelResponse(scope,requestLog,value);await store.trajectories.indexed(ref);await updateModelRequest(store,requestLog,{response_ref:ref});}
-    else await updateModelRequest(store,requestLog,{response_snapshot:snapshot(value,'response')});
+    if(!scope)return await updateModelRequest(store,requestLog,{response_snapshot:snapshot(value,'response')});
+    if(!(await conversationLive()))return;
+    const ref=store.trajectories.appendModelResponse(scope,requestLog,value);await store.trajectories.indexed(ref);await updateModelRequest(store,requestLog,{response_ref:ref});
   };
   await recordRequest(redactor.clean({ ...requestBody, model: model.model, [limit]: outputTokens, stream: true, stream_options: { include_usage: true } }));
   const controller = new AbortController();
