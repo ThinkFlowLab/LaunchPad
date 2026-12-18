@@ -140,8 +140,8 @@ export async function putComponents(store: Store, user: Actor, project: string, 
   return store.pg.transaction(async sql => {
     authorize(context, 'config.write', { project_id: project });
     const next = await lockRevision(sql, project, revision);
-    const active = new Map((await sql`SELECT id FROM project_components WHERE repository_id = ${project} AND archived_at IS NULL FOR UPDATE`)
-      .map(row => [String(row.id), true]));
+    const active = new Map((await sql`SELECT id, name_key FROM project_components WHERE repository_id = ${project} AND archived_at IS NULL FOR UPDATE`)
+      .map(row => [String(row.id), String(row.name_key)]));
     for (const [index, draft] of components.entries()) {
       if (draft.id && !active.has(draft.id)) fail(400, 'responsibility_invalid', `components[${index}].id`, { reason: 'unknown_component_id' });
     }
@@ -150,6 +150,14 @@ export async function putComponents(store: Store, user: Actor, project: string, 
       if (kept.has(id)) continue;
       await sql`UPDATE project_components SET archived_at = now(), updated_at = now() WHERE id = ${id} AND repository_id = ${project}`;
       await sql`UPDATE project_responsibilities SET revoked_at = now() WHERE repository_id = ${project} AND component_id = ${id} AND revoked_at IS NULL`;
+    }
+    // The unique index of active names is checked row by row, so a save that renames two kept components into each
+    // other's old names (a swap, or A→B with B→C) would fail on whichever row is written first, and a new component
+    // could not take a name a kept one is giving up. Every kept row whose name changes takes a key no name can have
+    // first; the final names are written below. A name never holds a control character, so that key is no name.
+    for (const draft of components) {
+      if (!draft.id || active.get(draft.id) === draft.name_key) continue;
+      await sql`UPDATE project_components SET name_key = ${'\u0001' + draft.id} WHERE id = ${draft.id} AND repository_id = ${project}`;
     }
     for (const draft of components) {
       const labels = sql.json(draft.github_labels), prefixes = sql.json(draft.path_prefixes);

@@ -161,3 +161,26 @@ test('the tables refuse two Owners, a component of another project and an SE wit
   await sql`UPDATE project_components SET archived_at = now() WHERE id = ${mine}`;
   await sql`INSERT INTO project_components (id, repository_id, name, name_key) VALUES (${id()}, '101', 'API', 'api')`;
 });
+
+test('one save may rename kept components into each other\'s old names (#55)', async t => {
+  const f = await identityFixture(t);
+  f.state.owners = [{ id: 42, login: 'owner-a' }];
+  Object.assign(f.state, { id: 42, login: 'owner-a' });
+  const a = await f.login();
+  const byA = client(f, await createSession(f.h.store, a.result.principal_id, a.result.identity_id));
+  const names = value => Object.fromEntries(value.components.map(component => [component.id, component.name]));
+  const created = await byA(base + '/components', 'PUT', { revision: '0', components: [{ name: 'API' }, { name: 'Web' }] });
+  assert.equal(created.status, 200, JSON.stringify(created.value));
+  const [api, web] = created.value.components;
+  // A swap: the final name of each row is the old name of the other one.
+  const swapped = await byA(base + '/components', 'PUT', { revision: '1', components: [{ id: api.id, name: 'Web' }, { id: web.id, name: 'API' }] });
+  assert.equal(swapped.status, 200, JSON.stringify(swapped.value));
+  assert.deepEqual(names(swapped.value), { [api.id]: 'Web', [web.id]: 'API' });
+  // A chain: a kept row takes the name another one gives up, that one takes a new name, and a new component takes the first.
+  const chained = await byA(base + '/components', 'PUT', { revision: '2', components: [{ id: api.id, name: 'API' }, { id: web.id, name: 'Core' }, { name: 'Web' }] });
+  assert.equal(chained.status, 200, JSON.stringify(chained.value));
+  assert.deepEqual(names(chained.value), { [api.id]: 'API', [web.id]: 'Core', [chained.value.components.find(component => component.id !== api.id && component.id !== web.id).id]: 'Web' });
+  // What is stored is what was asked for: no name is left on a key that was only a step of the save.
+  const stored = await rows(f, `SELECT name, name_key FROM project_components WHERE repository_id='101' AND archived_at IS NULL ORDER BY name_key`);
+  assert.deepEqual(stored.map(row => [row.name, row.name_key]), [['API', 'api'], ['Core', 'core'], ['Web', 'web']]);
+});

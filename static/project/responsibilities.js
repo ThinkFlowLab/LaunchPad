@@ -48,9 +48,12 @@ function responsibilitiesSection() {
     return [...people].map(([principal_id, display_name]) => ({ principal_id, display_name, held: held.find(row => row.principal_id === principal_id) || null }))
       .sort((left, right) => left.display_name.localeCompare(right.display_name, 'zh-CN') || left.principal_id.localeCompare(right.principal_id));
   };
-  const personBox = (person, checked, onChange) => {
+  // A reader without config.write sees the same people, the same choices and the same badges, but nothing to click:
+  // the page is a view of what the server holds, so no checkbox changes a draft.
+  const personBox = (person, checked, onChange, editable) => {
     const box = document.createElement('input'); box.type = 'checkbox'; box.checked = checked;
-    box.addEventListener('change', () => onChange(box.checked));
+    if (editable) box.addEventListener('change', () => onChange(box.checked));
+    else box.disabled = true;
     const label = element('label', '', 'check');
     label.append(box, ' ' + person.display_name);
     if (person.held && !person.held.eligible) {
@@ -130,7 +133,7 @@ function responsibilitiesSection() {
     for (const person of candidates(held.filter(row => row.role === 'architect'))) {
       architectGroup.append(personBox(person, architectsDraft.has(person.principal_id), checked => {
         if (checked) architectsDraft.add(person.principal_id); else architectsDraft.delete(person.principal_id);
-      }));
+      }, editable));
     }
     rolesCard.append(architectGroup);
     for (const component of data.components) {
@@ -143,7 +146,7 @@ function responsibilitiesSection() {
           const set = sesDraft.get(component.id) || new Set();
           if (checked) set.add(person.principal_id); else set.delete(person.principal_id);
           sesDraft.set(component.id, set);
-        }));
+        }, editable));
       }
       rolesCard.append(group);
     }
