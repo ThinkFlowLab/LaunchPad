@@ -527,7 +527,8 @@ export class ManagementAgent {
    * Deletes a conversation and everything derived from it (#56); it cannot be undone. The row stays as a tombstone that
    * holds no title and no topic, its messages, events, model request bodies, own tasks, harness sessions, feedback and
    * files go, and the billing facts of its model requests and the audit of its commands stay. Deleting a tombstone again
-   * answers the same way. A turn that is running is fenced: it stops, and what it writes later finds no message.
+   * answers the same way. A turn that is running is fenced: it is stopped, the deletion waits for it to end (ten seconds
+   * at most), and what it writes later finds no message.
    */
   async remove(actor:ActorContext,id:string):Promise<Json>{
     assertCurrent(actor);
@@ -542,8 +543,17 @@ export class ManagementAgent {
       return await purgeConversationRows(this.store,id);
     });
     if(!facts)return {conversation_id:id,deleted:true,already_deleted:true};
-    for(const message of facts.messages)this.active.get(message)?.controller.abort();
+    // A turn that was running still holds a model request and a tool: what it writes when they end lands after the purge.
+    // The deletion stops it and waits for it (ten seconds at most; the timer does not keep the process alive) before the
+    // files go; a turn that outlives the wait is left to the job, which purges the rows again and completes only when
+    // nothing is left.
+    const runs=facts.messages.map(message=>this.active.get(message)).filter(run=>run!==undefined);
+    for(const run of runs)run.controller.abort();
     this.titling.delete(id);
+    await new Promise<void>(resolve=>{
+      const timer=setTimeout(resolve,10_000);timer.unref?.();
+      void Promise.allSettled(runs.map(run=>run.work)).then(()=>{clearTimeout(timer);resolve();});
+    });
     await settleConversationPurge(this.store,id);
     this.store.audit(actor.principal_id,'management.conversation.delete',id,null);
     return {conversation_id:id,deleted:true};
