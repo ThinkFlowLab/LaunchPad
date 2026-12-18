@@ -521,16 +521,16 @@ async function fetchOptionalJson(client, fullName, url, label) {
   try {
     res = await fetch(url, { headers: client.headers('application/vnd.github+json') })
   } catch {
-    return { ok: false, body: null }
+    return { ok: false, status: 0, body: null }
   }
   if (res.status === 429 || (res.status === 403 && res.headers.get('x-ratelimit-remaining') === '0')) {
     throw new RateLimitError(`Rate limit hit fetching ${label} for ${fullName}`)
   }
-  if (!res.ok) return { ok: false, body: null }
+  if (!res.ok) return { ok: false, status: res.status, body: null }
   try {
-    return { ok: true, body: await res.json() }
+    return { ok: true, status: res.status, body: await res.json() }
   } catch {
-    return { ok: false, body: null }
+    return { ok: false, status: res.status, body: null }
   }
 }
 
@@ -549,7 +549,7 @@ function extractRulesetRequiredChecks(rules) {
   return uniqueStrings(found)
 }
 
-async function fetchRequiredStatusChecks(client, fullName, branch) {
+async function fetchRequiredStatusChecks(client, fullName, branch, prev = {}) {
   const encodedBranch = encodeURIComponent(branch)
   const protUrl = `${client.apiBase}/repos/${fullName}/branches/${encodedBranch}/protection/required_status_checks`
   const rulesUrl = `${client.apiBase}/repos/${fullName}/rules/branches/${encodedBranch}`
@@ -557,19 +557,49 @@ async function fetchRequiredStatusChecks(client, fullName, branch) {
   const protRes = await fetchOptionalJson(client, fullName, protUrl, 'required status checks')
   const rulesRes = await fetchOptionalJson(client, fullName, rulesUrl, 'branch rulesets')
 
-  if (!protRes.ok && !rulesRes.ok) return null
+  const hasPrevSources = Boolean(prev?.required_checks_sources && typeof prev.required_checks_sources === 'object')
+  const prevProtection = hasPrevSources
+    ? asStringArray(prev.required_checks_sources.protection)
+    : asStringArray(prev?.required_checks)
+  const prevRulesets = hasPrevSources
+    ? asStringArray(prev.required_checks_sources.rulesets)
+    : []
 
-  const collected = []
+  let nextProtection = prevProtection
   if (protRes.ok && protRes.body && typeof protRes.body === 'object') {
-    collected.push(...asStringArray(protRes.body.contexts))
-    if (Array.isArray(protRes.body.checks)) {
-      collected.push(...protRes.body.checks.map((c) => (c && typeof c === 'object' ? c.context : '')))
+    const contexts = asStringArray(protRes.body.contexts)
+    const checks = Array.isArray(protRes.body.checks)
+      ? protRes.body.checks.map((c) => (c && typeof c === 'object' ? c.context : ''))
+      : []
+    nextProtection = uniqueStrings([...contexts, ...checks])
+  } else if (protRes.status === 404 && hasPrevSources) {
+    nextProtection = []
+  }
+
+  let nextRulesets = prevRulesets
+  if (rulesRes.ok) {
+    nextRulesets = extractRulesetRequiredChecks(rulesRes.body)
+  } else if (rulesRes.status === 404 && hasPrevSources) {
+    nextRulesets = []
+  }
+
+  if (!protRes.ok && !rulesRes.ok) {
+    return {
+      checks: uniqueStrings([...prevProtection, ...prevRulesets]),
+      sources: hasPrevSources ? { protection: prevProtection, rulesets: prevRulesets } : null,
     }
   }
-  if (rulesRes.ok) {
-    collected.push(...extractRulesetRequiredChecks(rulesRes.body))
+
+  // If upgrading from a legacy cache (no per-source breakdown) and one source failed non-404,
+  // retain the previous combined checks so transient partial errors never drop cached gates.
+  const combined = (!hasPrevSources && (!protRes.ok && protRes.status !== 404 || !rulesRes.ok && rulesRes.status !== 404))
+    ? uniqueStrings([...prevProtection, ...nextProtection, ...nextRulesets])
+    : uniqueStrings([...nextProtection, ...nextRulesets])
+
+  return {
+    checks: combined,
+    sources: { protection: nextProtection, rulesets: nextRulesets },
   }
-  return uniqueStrings(collected)
 }
 
 /**
@@ -696,11 +726,8 @@ export async function collectWorkflowDefs({
     }
   }
 
-  let requiredChecks = Array.isArray(prev.required_checks) ? prev.required_checks : []
-  const liveRequired = await fetchRequiredStatusChecks(client, fullName, resolvedDefaultBranch)
-  if (liveRequired !== null) {
-    requiredChecks = liveRequired
-  }
+  const requiredResult = await fetchRequiredStatusChecks(client, fullName, resolvedDefaultBranch, prev)
+  const requiredChecks = requiredResult.checks
 
   const output = {
     schema: WORKFLOW_DEFS_SCHEMA,
@@ -709,6 +736,7 @@ export async function collectWorkflowDefs({
     default_branch: resolvedDefaultBranch,
     collected_at: now.toISOString(),
     required_checks: requiredChecks,
+    ...(requiredResult.sources ? { required_checks_sources: requiredResult.sources } : {}),
     files: defaultFiles,
     branch_files: branchFiles,
     blobs: nextBlobs,

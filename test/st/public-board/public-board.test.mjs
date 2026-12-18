@@ -446,7 +446,9 @@ test('dual-source workflow catalog produces Schema v6 panorama, serves redacted 
   assert.ok(Array.isArray(ci.catalog) && ci.catalog.length >= 7);
   assert.ok(ci.summary.yaml_parse_errors >= 1, 'invalid YAML file is recorded in yaml_parse_errors without aborting catalog');
   assert.ok(ci.alerts.some(a => a.type === 'branch_streak' && a.workflow_id === 102 && a.streak === 2));
-  assert.ok(ci.alerts.some(a => a.type === 'disabled_inactivity' && a.workflow_id === 105));
+  assert.ok(!ci.alerts.some(a => a.workflow_id === 105), 'non-active disabled_inactivity workflow must not enter active-only alerts');
+  assert.ok(ci.catalog.some(w => w.id === 105 && w.state === 'disabled_inactivity'));
+  assert.ok(ci.topology.disabled_summary.some(w => w.key === '105' && w.state === 'disabled_inactivity'));
   assert.ok(ci.topology.edges.some(e => e.kind === 'workflow_call'));
   assert.ok(ci.topology.edges.some(e => e.kind === 'workflow_run' && e.from === 'wf:102' && e.to === 'wf:103'));
   assert.equal(ci.workflow_shards['102'], './data/ci/wf-102.json');

@@ -180,10 +180,10 @@ test('GSBCiView renders unified panorama with sidebar, alert strip, SVG topology
   // Calendar renders BEFORE topology so first screen reaches run history immediately.
   assert.ok(html.indexOf('ci-cal-card') > 0 && html.indexOf('ci-topo-card') > 0);
   assert.ok(html.indexOf('ci-cal-card') < html.indexOf('ci-topo-card'), 'calendar must render above topology');
-  // Alert strip tiers & XSS escaping
-  assert.match(html, /CI 异常 \(2\)/);
+  // Alert strip tiers (active-only: disabled_inactivity Stale is excluded from top alerts, still escaped in sidebar/disabled summary)
+  assert.match(html, /CI 异常 \(1\)/);
   assert.match(html, /核心定时回归 \(1\)/);
-  assert.match(html, /其他任务 \(1\)/);
+  assert.doesNotMatch(html, /其他任务 \(1\)/);
   assert.match(html, /Nightly E2E/);
   assert.doesNotMatch(html, /<img src=x onerror=alert\(1\)>/);
   assert.match(html, /&lt;img src=x onerror=alert\(1\)&gt;/);
@@ -430,6 +430,59 @@ test('GSBCiView large-repo defaults collapse calendar & topology, filter empty w
   V.state.dayWindow = 30;
   const expanded30d = V.render({ status: 'ok', data: ciData }, { key: 'main', ref: 'main', default: true }, { generated_at: '2026-12-18T12:00:00Z' }, { fetchShard: false });
   assert.match(expanded30d, /old-branch/, 'sub-row with runs in 30d window appears when viewing 30d');
+
+  // F4: Switching to branch grouping mode does NOT mislabel a single-branch sub-row as "聚合 N 个分支".
+  catalog[0].active_branches = [{ branch: 'feat/pr-a', total: 1, success: 1, failure: 0, cancelled: 0, failure_streak: 0, latest_conclusion: 'success' }];
+  V.state.groupMode = 'branch';
+  V.state.dayWindow = 12;
+  const branchModeHtml = V.render({ status: 'ok', data: ciData }, { key: 'main', ref: 'main', default: true }, { generated_at: '2026-12-18T12:00:00Z' }, { fetchShard: false });
+  assert.match(branchModeHtml, /feat\/pr-a/);
+  assert.doesNotMatch(branchModeHtml, /聚合 \d+ 个分支/, 'single-branch sub-row in branch grouping mode must not display aggregated branch count');
+  V.state.groupMode = 'trigger';
+
+  // F2 + F5: Chinese cleanup workflow demotes to 其他任务 even without ASCII separators, and overdue required-gate reflects in top pill!
+  const V2 = loadCiView();
+  const edgeCiData = {
+    default_branch: 'main',
+    calendar_zone: 'Asia/Shanghai',
+    calendar_days: days.slice(-12),
+    summary: { total_workflows: 2, active_workflows: 2, reusable_workflows: 0, disabled_workflows: 0, removed_workflows: 0, yaml_count: 2, yaml_parse_errors: 0, runs_30d: 4, alert_count: 2, scheduled_count: 2, gate_count: 1 },
+    alerts: [
+      { type: 'schedule_overdue', severity: 'warn', workflow_key: '10', workflow_name: 'Scheduled Gate', hours_since_last_run: 48, expected_max_gap_hours: 24 },
+      { type: 'branch_streak', severity: 'critical', workflow_key: '11', workflow_name: '每日清理旧镜像', branch: 'main', streak: 5, failing_jobs: [] },
+    ],
+    workflow_shards: {},
+    catalog: [
+      {
+        key: '10', id: 10, name: 'Scheduled Gate', path: '.github/workflows/sg.yml', filename: 'sg.yml',
+        state: 'active', reusable_only: false, required_gate: true, required_checks: ['gate-job'],
+        primary_group: 'schedule_chain',
+        triggers: [{ event: 'schedule', schedules: [{ cron: '0 18 * * *', cst_label: '每日 02:00', max_gap_hours: 24 }] }],
+        calls: [], called_by: [], triggers_downstream: [], triggered_by: [],
+        stats_30d: { total: 2, success: 2, failure: 0, cancelled: 0, success_rate: 100, median_duration_s: 60, by_event: {} },
+        default_branch_streak: { branch: 'main', failure_streak: 0, latest_conclusion: 'success', failing_jobs: [] },
+        schedule_status: { is_scheduled: true, overdue: true, cst_summary: '每日 02:00' },
+        health: 'warn', has_alert: true, active_branches: [], calendar_30d: Array.from({ length: 12 }, () => []), calendar_overflow: {}, event_branch_summary: [],
+      },
+      {
+        key: '11', id: 11, name: '每日清理旧镜像', path: '.github/workflows/daily-housekeep.yml', filename: 'daily-housekeep.yml',
+        state: 'active', reusable_only: false, required_gate: false, required_checks: [],
+        primary_group: 'schedule_chain',
+        triggers: [{ event: 'schedule', schedules: [{ cron: '0 3 * * *', cst_label: '每日 11:00', max_gap_hours: 24 }] }],
+        calls: [], called_by: [], triggers_downstream: [], triggered_by: [],
+        stats_30d: { total: 2, success: 0, failure: 2, cancelled: 0, success_rate: 0, median_duration_s: 30, by_event: {} },
+        default_branch_streak: { branch: 'main', failure_streak: 5, latest_conclusion: 'failure', failing_jobs: [] },
+        schedule_status: { is_scheduled: true, overdue: false, cst_summary: '每日 11:00' },
+        health: 'bad', has_alert: true, active_branches: [], calendar_30d: Array.from({ length: 12 }, () => []), calendar_overflow: {}, event_branch_summary: [],
+      },
+    ],
+    topology: { trigger_groups: [], workflow_nodes: [], reusable_nodes: [], downstream_nodes: [], disabled_summary: [], edges: [] },
+  };
+  const edgeHtml = V2.render({ status: 'ok', data: edgeCiData }, { key: 'main', ref: 'main', default: true }, { generated_at: '2026-12-18T12:00:00Z' }, { fetchShard: false });
+  assert.match(edgeHtml, /主干门禁 1\/1 异常/, 'overdue required-gate must reflect in top gate health pill (F5)');
+  assert.match(edgeHtml, /主干门禁 \(1\)/);
+  assert.match(edgeHtml, /其他任务 \(1\)/, 'Chinese cleanup workflow must demote to 其他任务 (F2)');
+  assert.doesNotMatch(edgeHtml, /核心定时回归 \(1\)/);
 });
 
 test('GSBLocalBoard supports both legacy inline board/details and on-demand versioned sidecar loading', async () => {

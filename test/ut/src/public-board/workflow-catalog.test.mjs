@@ -313,9 +313,21 @@ test('collectWorkflowDefs extracts GitHub Rulesets required_status_checks and me
   const r2 = await collectWorkflowDefs({ fullName: 'octo/rules', stateDir: work, client });
   assert.deepEqual(r2.output.required_checks, ['classic-lint', 'unit', 'e2e']);
 
-  // 3. Both 403/404 -> preserves previously cached required_checks cleanly.
-  classicStatus = 403;
-  rulesStatus = 403;
+  // 3. Partial transient failure (classic 200, rulesets 500) -> retains cached rulesets checks without wiping them (F3).
+  classicStatus = 200;
+  rulesStatus = 500;
   const r3 = await collectWorkflowDefs({ fullName: 'octo/rules', stateDir: work, client });
   assert.deepEqual(r3.output.required_checks, ['classic-lint', 'unit', 'e2e']);
+
+  // 4. Reverse partial failure (classic 403, rulesets 200) -> retains cached classic checks too!
+  classicStatus = 403;
+  rulesStatus = 200;
+  const r4 = await collectWorkflowDefs({ fullName: 'octo/rules', stateDir: work, client });
+  assert.deepEqual(r4.output.required_checks, ['classic-lint', 'unit', 'e2e']);
+
+  // 5. Both 403 -> preserves previously cached required_checks cleanly.
+  classicStatus = 403;
+  rulesStatus = 403;
+  const r5 = await collectWorkflowDefs({ fullName: 'octo/rules', stateDir: work, client });
+  assert.deepEqual(r5.output.required_checks, ['classic-lint', 'unit', 'e2e']);
 });

@@ -213,9 +213,9 @@ with tempfile.TemporaryDirectory() as tmp:
   assert.equal(byKey['60'].schedule_status.overdue, false);
   assert.equal(byKey['70'].schedule_status.overdue, true);
 
-  // All 3 alert categories present and accurate.
+  // Active-only alerts: branch_streak and schedule_overdue present; inactive disabled_inactivity is excluded from top alerts.
   assert.ok(panorama.alerts.some((a) => a.type === 'branch_streak' && a.workflow_key === '20' && a.streak === 2));
-  assert.ok(panorama.alerts.some((a) => a.type === 'disabled_inactivity' && a.workflow_key === '50'));
+  assert.ok(!panorama.alerts.some((a) => a.type === 'disabled_inactivity' || a.workflow_key === '50'), 'non-active disabled_inactivity must not pollute active-only alerts');
   assert.ok(panorama.alerts.some((a) => a.type === 'schedule_overdue' && a.workflow_key === '70'));
   assert.ok(!panorama.alerts.some((a) => a.workflow_key === '60'), 'weekly cron must not false-alert overdue');
 
@@ -449,6 +449,8 @@ with tempfile.TemporaryDirectory() as tmp:
         { id: 5, name: 'Layer 1 Review Signal', path: '.github/workflows/layer1.yml', state: 'active' },
         { id: 6, name: 'Manual Deploy', path: '.github/workflows/deploy.yml', state: 'active' },
         { id: 7, name: 'Disabled Nightly', path: '.github/workflows/disabled-nightly.yml', state: 'disabled_manually' },
+        { id: 8, name: '每日清理旧镜像', path: '.github/workflows/daily-housekeep.yml', state: 'active' },
+        { id: 9, name: 'Stale Inactive', path: '.github/workflows/stale-inactive.yml', state: 'disabled_inactivity' },
       ],
     },
     workflow_defs: {
@@ -462,6 +464,8 @@ with tempfile.TemporaryDirectory() as tmp:
         '.github/workflows/layer1.yml': { path: '.github/workflows/layer1.yml', sha: 's5' },
         '.github/workflows/deploy.yml': { path: '.github/workflows/deploy.yml', sha: 's6' },
         '.github/workflows/disabled-nightly.yml': { path: '.github/workflows/disabled-nightly.yml', sha: 's7' },
+        '.github/workflows/daily-housekeep.yml': { path: '.github/workflows/daily-housekeep.yml', sha: 's8' },
+        '.github/workflows/stale-inactive.yml': { path: '.github/workflows/stale-inactive.yml', sha: 's9' },
       },
       blobs: {
         s1: { name: 'Main Gate', triggers: [{ event: 'pull_request' }, { event: 'push' }], jobs: [{ id: 'unit', name: 'unit' }] },
@@ -475,6 +479,9 @@ with tempfile.TemporaryDirectory() as tmp:
         s6: { name: 'Manual Deploy', triggers: [{ event: 'workflow_dispatch' }], jobs: [] },
         // Manually disabled scheduled workflow must NOT trigger schedule_overdue or branch_streak!
         s7: { name: 'Disabled Nightly', triggers: [{ event: 'schedule', schedules: [{ cron: '0 18 * * *', cst_label: '每日 02:00', max_gap_hours: 24 }] }], jobs: [] },
+        // Chinese maintenance workflow name without ASCII boundaries must still demote to tier 'other' (F2).
+        s8: { name: '每日清理旧镜像', triggers: [{ event: 'schedule', schedules: [{ cron: '0 3 * * *', cst_label: '每日 11:00', max_gap_hours: 24 }] }], jobs: [] },
+        s9: { name: 'Stale Inactive', triggers: [{ event: 'schedule', schedules: [{ cron: '0 3 * * *', cst_label: '每日 11:00', max_gap_hours: 24 }] }], jobs: [] },
       },
     },
     runs: [
@@ -494,36 +501,42 @@ with tempfile.TemporaryDirectory() as tmp:
       mkRun(601, 6, 'Manual Deploy', 'push', 'main', 'success', '2026-12-10T06:00:00Z'),
       // Disabled Nightly failed 5 days ago -> must NOT alert!
       mkRun(701, 7, 'Disabled Nightly', 'schedule', 'main', 'failure', '2026-12-13T02:00:00Z'),
+      // Chinese cleanup scheduled workflow failing 3 times -> must demote to 'other' (F2)!
+      mkRun(801, 8, '每日清理旧镜像', 'schedule', 'main', 'failure', '2026-12-16T03:00:00Z'),
+      mkRun(802, 8, '每日清理旧镜像', 'schedule', 'main', 'failure', '2026-12-17T03:00:00Z'),
+      mkRun(803, 8, '每日清理旧镜像', 'schedule', 'main', 'failure', '2026-12-18T03:00:00Z'),
     ],
   };
 
   const panorama = runPython(script, input);
   const byKey = Object.fromEntries(panorama.catalog.map(w => [w.key, w]));
 
-  // P1-1: Bench removed on.schedule -> is_scheduled false, overdue false; Disabled Nightly -> overdue false.
+  // P1-1 & F1: Bench removed on.schedule -> is_scheduled false, overdue false; Disabled & disabled_inactivity -> no alerts!
   assert.equal(byKey['4'].schedule_status.is_scheduled, false);
   assert.equal(byKey['4'].schedule_status.overdue, false);
   assert.equal(byKey['7'].schedule_status.overdue, false);
-  assert.ok(!panorama.alerts.some(a => a.workflow_key === '4' || a.workflow_key === '7'));
+  assert.equal(byKey['9'].has_alert, false);
+  assert.ok(!panorama.alerts.some(a => a.workflow_key === '4' || a.workflow_key === '7' || a.workflow_key === '9'));
 
   // P1-2: YAML on: takes precedence over historical observed events.
   assert.equal(byKey['4'].primary_group, 'manual_other');
   assert.equal(byKey['5'].primary_group, 'pr_mq');
   assert.equal(byKey['6'].primary_group, 'manual_other');
 
-  // P0-1: Alerts strictly tiered & ordered gate -> scheduled -> other (cleanup demoted to other).
+  // P0-1 & F2: Alerts strictly tiered & ordered gate -> scheduled -> other (English & Chinese cleanup both demoted to other).
   assert.deepEqual(
     panorama.alerts.map(a => [a.tier, a.workflow_key]),
     [
       ['gate', '1'],
       ['scheduled', '2'],
       ['other', '3'],
+      ['other', '8'],
     ],
   );
   assert.equal(panorama.summary.gate_count, 1);
   assert.equal(panorama.summary.gate_alert_count, 1);
   assert.equal(panorama.summary.scheduled_alert_count, 1);
-  assert.equal(panorama.summary.other_alert_count, 1);
+  assert.equal(panorama.summary.other_alert_count, 2);
 });
 
 test('collectors._ops_branches and incremental_project extract and merge GitHub Rulesets required_status_checks with graceful degradation', () => {

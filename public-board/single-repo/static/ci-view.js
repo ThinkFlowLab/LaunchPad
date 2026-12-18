@@ -77,7 +77,7 @@
     'pull_request_review_comment',
     'merge_group',
   ]);
-  const MAINTENANCE_RE = /(?:^|[\s\-_/.(])(cleanup|clean[\s\-_]?up|maintenance|housekeeping|prune|purge|stale|sweeper|janitor|清理|维护)(?:$|[\s\-_/.):])/i;
+  const MAINTENANCE_RE = /(?:(?:^|[\s\-_/.(])(?:cleanup|clean[\s\-_]?up|maintenance|housekeeping|prune|purge|stale|sweeper|janitor)(?:$|[\s\-_/.):]))|清理|维护/i;
   const LARGE_REPO_EXPAND_THRESHOLD = 10;
   const LARGE_REPO_TOPO_THRESHOLD = 12;
   const ALERT_TIER_ORDER = { gate: 0, scheduled: 1, other: 2 };
@@ -188,11 +188,9 @@
   }
 
   function hasEffectiveAlert(wf) {
-    if (!wf) return false;
-    if (wf.state === 'disabled_manually' || REMOVED_SET.has(wf.state)) return false;
-    if (wf.state === 'disabled_inactivity') return true;
-    if (wf.state === 'active' && (wf.default_branch_streak?.failure_streak || 0) >= 1) return true;
-    if (wf.state === 'active' && wf.schedule_status?.overdue && hasDeclaredSchedule(wf)) return true;
+    if (!wf || wf.state !== 'active') return false;
+    if ((wf.default_branch_streak?.failure_streak || 0) >= 1) return true;
+    if (wf.schedule_status?.overdue && hasDeclaredSchedule(wf)) return true;
     return false;
   }
 
@@ -391,12 +389,12 @@
     const activeTotal = liveCatalog.filter((w) => w.state === 'active' && !w.reusable_only).length;
     const liveCount = liveCatalog.length;
     const alertCount = liveCatalog.filter(hasEffectiveAlert).length;
-    const schedCount = liveCatalog.filter((w) => w.state !== 'disabled_manually' && hasDeclaredSchedule(w)).length;
+    const schedCount = liveCatalog.filter((w) => w.state === 'active' && hasDeclaredSchedule(w)).length;
     const gateCount = liveCatalog.filter((w) => w.state === 'active' && w.required_gate).length;
 
     const matches = (w) => {
       if (filter === 'alert' && !hasEffectiveAlert(w)) return false;
-      if (filter === 'scheduled' && !(w.state !== 'disabled_manually' && hasDeclaredSchedule(w))) return false;
+      if (filter === 'scheduled' && !(w.state === 'active' && hasDeclaredSchedule(w))) return false;
       if (filter === 'gate' && !(w.state === 'active' && w.required_gate)) return false;
       if (q) {
         const hay = `${w.name || ''} ${w.path || ''} ${w.filename || ''}`.toLowerCase();
@@ -534,15 +532,16 @@
 
     const activeWfs = catalog.filter((w) => w.state === 'active' && !w.reusable_only);
     const gateWfs = activeWfs.filter((w) => w.required_gate);
-    const gateBad = gateWfs.filter((w) => (w.default_branch_streak?.failure_streak || 0) > 0);
+    const gateBad = gateWfs.filter((w) => (w.default_branch_streak?.failure_streak || 0) > 0 || (w.schedule_status?.overdue && hasDeclaredSchedule(w)));
     const coreSchedWfs = activeWfs.filter((w) => !w.required_gate && hasDeclaredSchedule(w) && !isMaintenanceWorkflow(w));
     const coreSchedBad = coreSchedWfs.filter((w) => (w.default_branch_streak?.failure_streak || 0) > 0 || (w.schedule_status?.overdue && hasDeclaredSchedule(w)));
 
-    // Keep only valid live alerts (defensively ignore disabled_manually/removed or phantom schedule_overdue on old snapshots).
+    // Keep only valid active-workflow alerts (exclude all non-active states including disabled_inactivity and phantom schedule_overdue).
     const alerts = (ciData.alerts || [])
       .filter((a) => {
+        if (a.type === 'disabled_inactivity') return false;
         const wf = byKey.get(a.workflow_key);
-        if (wf && (wf.state === 'disabled_manually' || REMOVED_SET.has(wf.state))) return false;
+        if (wf && wf.state !== 'active') return false;
         if (a.type === 'schedule_overdue' && wf && !hasDeclaredSchedule(wf)) return false;
         return true;
       })
@@ -563,7 +562,7 @@
     healthPills.push(`<span class="ci-health-pill neutral">活跃 ${n(activeWfs.length)}</span>`);
     if (gateWfs.length > 0) {
       healthPills.push(gateBad.length
-        ? `<span class="ci-health-pill bad">主干门禁 ${gateBad.length}/${gateWfs.length} 异常</span>`
+        ? `<span class="ci-health-pill ${gateBad.some((w) => (w.default_branch_streak?.failure_streak || 0) > 0) ? 'bad' : 'warn'}">主干门禁 ${gateBad.length}/${gateWfs.length} 异常</span>`
         : `<span class="ci-health-pill good">主干门禁 ${gateWfs.length}/${gateWfs.length} 正常</span>`);
     } else {
       healthPills.push(`<span class="ci-health-pill muted"${tip('未读取到分支保护或 GitHub Rulesets 的必过检查配置')}>门禁未识别</span>`);
@@ -1105,7 +1104,7 @@
             normalized.push(s);
           } else if (s.aggregated && !seenEv.has(s.event)) {
             seenEv.add(s.event);
-            normalized.push({ ...s, branch: filterBranch, aggregated: true });
+            normalized.push({ ...s, branch: filterBranch, aggregated: false, branch_count: 1 });
           }
         }
       }
@@ -1211,7 +1210,7 @@
           const failDesc = !sub.aggregated && sub.failure_streak > 0 && sub.failing_jobs?.length
             ? ` (${sub.recent_fail_dates?.join('、') || ''} 失败：${sub.failing_jobs.join('、')})`
             : '';
-          const aggDesc = sub.aggregated
+          const aggDesc = sub.aggregated && !filterBranch
             ? `${sub.branch_count > 1 ? ` · 聚合 ${n(sub.branch_count)} 个分支` : ''} · 近 ${win} 天 ${n(windowTotal)} 次`
             : `${isDefBranch ? ' · 默认分支' : ''} · 近 ${win} 天 ${n(windowTotal)} 次`;
           const subNote = `${evLabel}${aggDesc}${failDesc}`;

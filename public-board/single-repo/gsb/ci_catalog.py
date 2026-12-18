@@ -33,7 +33,7 @@ AGGREGATED_PR_EVENTS = (
 PR_GROUP_EVENTS = frozenset(AGGREGATED_PR_EVENTS)
 NON_DEFAULT_BRANCH_PR_EVENTS = frozenset((*PR_EVENTS, "pull_request_review", "pull_request_review_comment"))
 MAINTENANCE_WORKFLOW_RE = re.compile(
-    r"(?:^|[\s\-_/.(])(cleanup|clean[\s\-_]?up|maintenance|housekeeping|prune|purge|stale|sweeper|janitor|清理|维护)(?:$|[\s\-_/.):])",
+    r"(?:(?:^|[\s\-_/.(])(?:cleanup|clean[\s\-_]?up|maintenance|housekeeping|prune|purge|stale|sweeper|janitor)(?:$|[\s\-_/.):]))|清理|维护",
     re.IGNORECASE,
 )
 ALERT_TIER_ORDER = {"gate": 0, "scheduled": 1, "other": 2}
@@ -947,9 +947,8 @@ def build_ci_panorama_and_shards(
             health = "good"
 
         has_alert = (
-            (entry["state"] == "active" and default_branch_streak["failure_streak"] >= 1)
-            or entry["state"] == "disabled_inactivity"
-            or overdue
+            entry["state"] == "active"
+            and (default_branch_streak["failure_streak"] >= 1 or overdue)
         )
 
         last_run = None
@@ -1072,11 +1071,13 @@ def build_ci_panorama_and_shards(
         w["key"],
     ))
 
-    # Build independent per-workflow alerts with consistent priority tiers (gate -> scheduled -> other).
+    # Build independent per-workflow alerts for ACTIVE workflows only, tiered gate -> scheduled -> other.
     alerts = []
     for w in catalog_entries:
+        if w["state"] != "active":
+            continue
         tier = w["alert_tier"]
-        if w["state"] == "active" and w["default_branch_streak"]["failure_streak"] >= 1:
+        if w["default_branch_streak"]["failure_streak"] >= 1:
             alerts.append({
                 "type": "branch_streak",
                 "severity": "critical",
@@ -1088,16 +1089,6 @@ def build_ci_panorama_and_shards(
                 "streak": w["default_branch_streak"]["failure_streak"],
                 "failing_jobs": w["default_branch_streak"]["failing_jobs"],
                 "latest_run_url": w["default_branch_streak"]["latest_run_url"],
-            })
-        elif w["state"] == "disabled_inactivity":
-            alerts.append({
-                "type": "disabled_inactivity",
-                "severity": "warn",
-                "tier": "other",
-                "workflow_key": w["key"],
-                "workflow_id": w["id"],
-                "workflow_name": w["name"],
-                "reason": "60 天无触发暂停",
             })
         if w["schedule_status"]["overdue"]:
             alerts.append({
