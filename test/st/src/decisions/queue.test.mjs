@@ -589,6 +589,7 @@ test('the projects in scope are read in one pass, whatever their number (#55 rev
   assert.deepEqual([objects(inbox.seen), tasks(inbox.seen)], [1, 1]);
   assert.deepEqual([...new Set(inbox.result.value.decisions.map(item => item.repository_id))].sort(), ['101', '201']);
   assert.deepEqual([...new Set(inbox.result.value.decisions.map(item => item.projected))], [true]);
+  assert.equal(inbox.result.value.counts.unrouted_decisions, 0);
 
   // A source the projection has not seen yet is told apart from the ones it has: the inbox shows it as not routed yet
   // instead of hiding it until the next sync.
@@ -596,7 +597,7 @@ test('the projects in scope are read in one pass, whatever their number (#55 rev
   const lagging = await f.admin('/api/workbench');
   assert.equal(lagging.status, 200, JSON.stringify(lagging.value));
   assert.deepEqual(lagging.value.decisions.filter(item => item.projected === false).map(item => item.id), ['task:t-101-late']);
-  assert.deepEqual([lagging.value.counts.decisions, lagging.value.counts.all_decisions], [5, 4]);
+  assert.deepEqual([lagging.value.counts.decisions, lagging.value.counts.all_decisions, lagging.value.counts.unrouted_decisions], [5, 4, 1]);
 });
 
 test('an item whose source moved to an open object that asks something else is ended once (review F1)', async t => {

@@ -438,17 +438,27 @@ export async function decisionCounts(store: Store, input: {
   projects: readonly string[];
   principal: string;
   sources: Map<string, readonly DecisionSource[]>;
-}): Promise<{ my: number; all: number; byProject: Map<string, { my: number; all: number }>; projected: Map<string, Set<string>> }> {
+}): Promise<{ my: number; all: number; unrouted: number; byProject: Map<string, { my: number; all: number }>; projected: Map<string, Set<string>> }> {
   const projects = [...new Set(input.projects)];
   const byProject = new Map<string, { my: number; all: number }>();
   const projected = new Map<string, Set<string>>();
-  const empty = { my: 0, all: 0, byProject, projected };
+  // A source of the snapshot that no live item answers for is routed to nobody yet: it is in no personal queue, so a
+  // page says how many there are instead of hiding them until the next sync.
+  const countUnrouted = () => {
+    let count = 0;
+    for (const [project, list] of input.sources) {
+      const keys = projected.get(String(project));
+      for (const source of list) if (!keys?.has(source.id)) count++;
+    }
+    return count;
+  };
+  const empty = { my: 0, all: 0, unrouted: countUnrouted(), byProject, projected };
   if (!projects.length) return empty;
   const sql = store.pg.sql;
   const items = await sql`SELECT id, repository_id, source_key FROM decision_items
     WHERE repository_id = ANY(${projects}::text[]) AND status = ANY(${LIVE_STATUSES}::text[])`;
   const valid = items.filter(row => input.sources.get(String(row.repository_id))?.some(source => source.id === String(row.source_key)));
-  if (!valid.length) return empty;
+  if (!valid.length) return { ...empty, unrouted: countUnrouted() };
   const ids = valid.map(row => String(row.id));
   const mine = new Set((await sql`SELECT item_id FROM decision_assignments
     WHERE item_id = ANY(${ids}::text[]) AND principal_id = ${input.principal} AND ended_at IS NULL`).map(row => String(row.item_id)));
@@ -462,5 +472,5 @@ export async function decisionCounts(store: Store, input: {
     keys.add(String(row.source_key));
     projected.set(String(row.repository_id), keys);
   }
-  return { my, all: ids.length, byProject, projected };
+  return { my, all: ids.length, unrouted: countUnrouted(), byProject, projected };
 }

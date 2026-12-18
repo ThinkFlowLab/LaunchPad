@@ -500,6 +500,9 @@ async function renderConsoleInbox(request) {
     // A source the projection has not materialized yet is routed to nobody, so it is in no personal queue. The inbox
     // shows it as not yet routed rather than hiding a decision that waits for someone until the next sync.
     const unrouted = (offset === 0 && Array.isArray(result.decisions) ? result.decisions : []).filter(item => item?.projected === false);
+    // The count is the server's total of the sources in scope that are routed to nobody, never the length of this page.
+    const unroutedServer = Number(result.counts?.unrouted_decisions);
+    const unroutedTotal = Number.isFinite(unroutedServer) ? unroutedServer : unrouted.length;
     // Nothing is routed to this reader, and nothing else waits: the backlog of the projects in scope is not this page's
     // business, so it is named in the hint instead of making the queue look empty by accident.
     const personalHint = () => {
@@ -517,7 +520,7 @@ async function renderConsoleInbox(request) {
       return hint;
     };
     body.replaceChildren();
-    if (!showPersonal && !unrouted.length && !humanReviews.length && !blockers.length) {
+    if (!showPersonal && !unroutedTotal && !humanReviews.length && !blockers.length) {
       body.append(consoleState('当前范围没有待处理任务', '这表示未发现待拍板、待检视 PR 或等待/失败事项，不代表服务、CI 或其他任务已经全部成功。'));
       const next = element('div', '', 'console-inbox-next');
       next.append(
@@ -575,22 +578,28 @@ async function renderConsoleInbox(request) {
         }
         body.append(sec);
       }
-      if (unrouted.length && typeof renderWorkbenchDecisionCard === 'function') {
+      if (unroutedTotal > 0 && typeof renderWorkbenchDecisionCard === 'function') {
         const sec = element('section', '', 'wb-inbox-group');
         sec.dataset.testid = 'inbox-group-unrouted';
         const gHead = element('div', '', 'wb-inbox-group-head');
-        gHead.append(element('h2', '尚未分发', 'wb-section-title'), element('span', String(unrouted.length), 'wb-section-count'));
-        sec.append(gHead, element('p', '这些决定还在分发，暂未指派给任何人；分发完成后会出现在相应负责人的「待我决定」里。', 'muted wb-inbox-hint'));
-        const list = element('div', '', 'wb-card-list');
-        for (const item of unrouted) {
-          list.append(renderWorkbenchDecisionCard(item, {
-            showProject: !effectiveRepoId,
-            canWriteTasks: item.can_write_tasks !== false,
-            onResponded: () => renderConsoleInbox(++renderVersion),
-            headingTag: 'h3',
-          }));
+        gHead.append(element('h2', '尚未分发', 'wb-section-title'), element('span', String(unroutedTotal), 'wb-section-count'));
+        const unroutedHint = unrouted.length
+          ? '这些决定还在分发，暂未指派给任何人；分发完成后会出现在相应负责人的「待我决定」里。'
+            + (unroutedTotal > unrouted.length ? `本页列出其中 ${unrouted.length} 项。` : '')
+          : `当前范围有 ${unroutedTotal} 项决定还在分发，本页未列出；分发完成后会出现在相应负责人的「待我决定」里。`;
+        sec.append(gHead, element('p', unroutedHint, 'muted wb-inbox-hint'));
+        if (unrouted.length) {
+          const list = element('div', '', 'wb-card-list');
+          for (const item of unrouted) {
+            list.append(renderWorkbenchDecisionCard(item, {
+              showProject: !effectiveRepoId,
+              canWriteTasks: item.can_write_tasks !== false,
+              onResponded: () => renderConsoleInbox(++renderVersion),
+              headingTag: 'h3',
+            }));
+          }
+          sec.append(list);
         }
-        sec.append(list);
         body.append(sec);
       }
       if (humanReviews.length && typeof renderWorkbenchReviewCard === 'function') {

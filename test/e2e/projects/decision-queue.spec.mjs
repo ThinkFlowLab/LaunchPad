@@ -65,11 +65,14 @@ test('the personal decision queue, its badge and the project backlog (#55 slice 
     // 0. Before the projection has seen them, both sources are shown as not yet routed: an inbox never hides a decision
     // that waits for someone until the next sync, and no personal queue claims what is not routed yet.
     await signIn(page, h.admin, 'dq-se-a', seA.password);
-    await expect(page.getByTestId('inbox-group-unrouted').locator('.wb-decision-card')).toHaveCount(2);
+    const unrouted = page.getByTestId('inbox-group-unrouted');
+    await expect(unrouted.locator('.wb-decision-card')).toHaveCount(2);
+    await expect(unrouted.locator('.wb-section-count')).toHaveText('2');
     await expect(page.getByTestId('inbox-group-decisions')).toHaveCount(0);
     // The projection is asked for this project directly: the queue is what it materialized, not what a page counted.
     expect(await syncProjectDecisions(h.store, '101')).toMatchObject({ items: 2, created: 2 });
-    await page.goto(h.admin + '/#/inbox');
+    // The same address is read again: a reload is what asks for a new read here.
+    await page.reload();
     await expect(page.getByRole('heading', { name: '待处理', exact: true })).toBeVisible();
     await expect(page.getByTestId('inbox-group-unrouted')).toHaveCount(0);
 
