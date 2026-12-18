@@ -35,6 +35,7 @@ import { validateWorkflowDispatchPolicy, type TaskWorkflowDispatchPolicy } from 
 import { getBoardTaskDataRule } from '../public-board/task-data.js';
 import { assertHumanBoardAdminActor } from '../public-board/management.js';
 import { planFirstCommand } from './plan-first.js';
+import { resolveDecisionItemsForTask } from '../decisions/projection.js';
 
 export interface NormalizedTaskTarget {
   type: 'issue' | 'pr' | 'branch' | 'commit';
@@ -69,6 +70,18 @@ const terminal=['succeeded','pr_opened','completed','cancelled','superseded'];
 const replies=(kind:string)=>kind.startsWith('review.')||kind.startsWith('workflow.');
 /** Whether a task's writes include changing code and delivering it as a pull request. */
 const holdsDevelopment=async(store:Store,task:Row)=>{const writes=(await taskPermissions(store,task)).writes;return ['code','pull_request'].every(write=>writes.includes(write));};
+
+// What an answer to a decision may name about the durable item it answers (#55, slice 2): the item, the revision the
+// reader saw and the question they saw. Each is optional — an older client answers without them — and each is refused
+// outright when it is not exactly what the server writes.
+function optionalDecisionField(value: unknown, field: string, pattern: RegExp): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value === 'string' && pattern.test(value)) return value;
+  return fail(400, 'decision_invalid', field);
+}
+const DECISION_ID = /^[A-Za-z0-9_-]{1,64}$/;
+const DECISION_REVISION = /^\d{1,19}$/;
+const DECISION_FINGERPRINT = /^[a-f0-9]{64}$/;
 /** Shared task mutation boundary for the console, management tools and future message adapters. */
 export class TaskCommands {
   // `tick` runs the engine's next tick; awaited where a command has committed, so the claim it allows starts before the
@@ -407,8 +420,11 @@ export class TaskCommands {
     }
     const respondDecision = /^\/api\/tasks\/([^/]+)\/respond-decision$/.exec(url.pathname);
     if (respondDecision && method === 'POST') {
-      fields(input, ['option_id', 'option_title', 'instruction']);
+      fields(input, ['option_id', 'option_title', 'instruction', 'decision_item_id', 'decision_revision', 'source_fingerprint']);
       if (!await this.scopedTask(user, respondDecision[1]!)) return fail(404, 'task_not_found');
+      const decisionItemId = optionalDecisionField(input.decision_item_id, 'decision_item_id', DECISION_ID);
+      const decisionRevision = optionalDecisionField(input.decision_revision, 'decision_revision', DECISION_REVISION);
+      const sourceFingerprint = optionalDecisionField(input.source_fingerprint, 'source_fingerprint', DECISION_FINGERPRINT);
       const optionId = input.option_id !== undefined && input.option_id !== null
         ? (typeof input.option_id === 'string' ? input.option_id.trim() : '')
         : '';
@@ -432,6 +448,16 @@ export class TaskCommands {
         }
         if (!['needs_help', 'needs_replan'].includes(task.status)) {
           fail(409, 'task_not_awaiting_decision');
+        }
+        // The durable item this answer is for, when the console names it (#55, slice 2): it must be an item of this
+        // task's own project that is still waiting, and the one the reader saw — same revision, same question.
+        if (decisionItemId) {
+          const [item] = await sql`SELECT id, status, revision::text AS revision, source_fingerprint FROM decision_items
+            WHERE id = ${decisionItemId} AND repository_id = ${String(task.repository_id)} FOR UPDATE`;
+          if (!item) fail(400, 'decision_invalid', 'decision_item_id');
+          if (!['active', 'overdue'].includes(String(item!.status))) fail(409, 'decision_settled');
+          if (decisionRevision !== null && String(item!.revision) !== decisionRevision) fail(409, 'decision_revision_conflict');
+          if (sourceFingerprint !== null && String(item!.source_fingerprint) !== sourceFingerprint) fail(409, 'decision_revision_conflict');
         }
         const composed = optionId && instruction
           ? `人工决策已选定方案 ${optionId}${optionTitle ? `（${optionTitle}）` : ''}：${instruction}`
@@ -466,7 +492,10 @@ export class TaskCommands {
           ...(instruction ? { instruction } : {}),
         }, null, 'user:' + user.id);
         this.store.audit(user.id, 'task.respond_decision', task.id, task.repository_id);
-        return { ok: true, task_id: task.id, status: 'queued' };
+        // The answer ends what was waiting for it, in this same transaction: the item of the task and the item of the
+        // object it answers for, with every live assignment of each.
+        const resolved = await resolveDecisionItemsForTask(sql, { repositoryId: String(task.repository_id), taskId: String(task.id), actorId: user.id });
+        return { ok: true, task_id: task.id, status: 'queued', decisions_resolved: resolved };
       });
       await this.hooks.tick?.();
       return result;

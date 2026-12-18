@@ -24,6 +24,7 @@ import { queriesAsync } from './app/queries.js';
 import { taskChecksApi } from './tasks/external-links.js';
 import { boardApi } from './board/api.js';
 import { workbenchApi } from './board/workbench.js';
+import { decisionsApi, isDecisionPath } from './decisions/api.js';
 import { overviewApi } from './caretaking/api.js';
 import { prMetricsApi } from './pr-metrics/api.js';
 import { approvalPolicyApi } from './approval/api.js';
@@ -751,6 +752,15 @@ export function createControlPlane(options: Options, security: { trustedProxies?
         () => responsibilitiesWriteApi(store, current, method, url, input), context.principal_id, sessionHash);
       if (!result) return fail(404, 'not_found');
       respond(res, 200, result); return;
+    }
+    // Decisions (#55, slice 2): the reads answer from the durable projection and the two writes check `config.write` on
+    // the item's own project inside their own transaction, because a path that names an item names no project for the
+    // generic guard below. A read never writes and never calls GitHub.
+    if (isDecisionPath(path)) {
+      const result = await store.withAuthorizationGuard(() => assertCurrent(context),
+        () => decisionsApi(store, current, method, url, input), context.principal_id, sessionHash);
+      if (!result) return fail(404, 'not_found');
+      respond(res, method === 'POST' ? 201 : 200, result); return;
     }
     let resourceProject = /^\/api\/repositories\/([^/]+)/.exec(path)?.[1];
     const taskId = /^\/api\/tasks\/([^/]+)/.exec(path)?.[1];
