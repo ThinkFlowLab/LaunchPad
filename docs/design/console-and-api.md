@@ -43,7 +43,7 @@
 - **认证与防跨站**：
   - 登录/初始化签发 `HttpOnly; SameSite=Strict` 会话 Cookie 并返回 `csrf_token`；所有写接口强制校验 `X-CSRF-Token`、`Content-Type: application/json` 与合法 `Origin`。
   - 所有接口严格拒绝未知字段，失败仅返回稳定错误码不泄漏内部异常；敏感字段在 API 输出层统一按键名闭集递归脱敏。
-  - **无请求体的写接口**：`DELETE /api/management/conversations/:id` 不带 JSON 请求体，在通用 JSON 读取分支之前单独分派，仍强制登录会话、合法 `Origin` 与 `X-CSRF-Token` 校验；仅会话所属操作者可删除，其他操作者与不存在的会话返回 `404 conversation_not_found`，重复删除返回 `already_deleted`。
+  - **无请求体的写接口**：`DELETE /api/management/conversations/:id` 不带 JSON 请求体，在通用 JSON 读取分支之前单独分派，仍强制登录会话、合法 `Origin` 与 `X-CSRF-Token` 校验；仅会话所属操作者可删除，其他操作者与不存在的会话返回 `404 conversation_not_found`，本人删除成功与重复删除均返回 `204` 无正文（控制台 `api()` 对 `204` 直接视为成功）。
 - **乐观锁与幂等**：配置与资源更新普遍要求 `expected_revision` / `version`（冲突返回 `409`）；管理命令与环境生命周期操作要求 `idempotency_key` / 48 位十六进制 `operation_id`。
 - **读取路径**：管理 API 的列表与详情读 PostgreSQL，项目登记、归属与名称读进程内 `IdentityDirectory`（鉴权和范围收窄不查库）。列表按批读取，查询次数不随行数增长：`/api/tasks` 一页一次查询，同时要分组计数、完成数或定时计数时在一个 `REPEATABLE READ READ ONLY` 快照里流水线执行；`/api/repositories` 两次（项目与策略、运行与排队计数 `projectActivity`）；账号视图三次（端点、安装列表、所有者名称）；`/api/runs` 一页两到三查（页行联查 `task_runs`/`tasks`/`repositories`、该页 run 的用量 `GROUP BY run_id, currency` 聚合，有快照时再批读角色名）。文本排序用 `COLLATE "C"`，与原 SQLite 的码位顺序一致。这些查询不再经过 SQLite 读池。
 - **职责写接口的专用路由**：项目职责的三个 `PUT`（`.../responsibilities/components|roles|owner`）在 `src/server.ts` 中先于通用守卫分派，因为通用守卫会把项目路径上的一切写操作都按 `config.write` 授权，而 Owner 的指定与移交允许给没有配置权限的现任 Owner；每个写接口在自己的事务里再次按本接口的规则授权（见 §3「项目职责与路由」）。读取仍走既有 `queries()` 分派。
