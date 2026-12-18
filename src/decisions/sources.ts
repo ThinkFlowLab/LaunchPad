@@ -6,12 +6,16 @@ import { deriveIssueRow, loadContextMaps } from '../board/issues.js';
 import { derivePrRow, loadPrContextMaps } from '../board/prs.js';
 import { synthesizeHumanDecision, type HumanDecisionCard } from '../board/decision.js';
 
-// The decision sources of one project (#55, slice 2): every Issue, pull request or standalone task that is waiting for
-// a person to decide, with the stable id the durable projection keys on and the fingerprint that tells a new question
-// from a refreshed card. The workbench and the projection read the same function, so a card a reader sees and an item
-// the projection stores can never disagree about what is being asked.
+// The decision sources of the projects in scope (#55, slice 2): every Issue, pull request or standalone task that is
+// waiting for a person to decide, with the stable id the durable projection keys on and the fingerprint that tells a new
+// question from a refreshed card. The workbench and the projection read the same function, so a card a reader sees and an
+// item the projection stores can never disagree about what is being asked.
 //
 // Nothing here calls GitHub and nothing writes: it reads the projections the platform already keeps.
+//
+// Every project asked for is read in ONE pass — one open-objects query, one context map per kind, one decision-task
+// query — so a console page that spans thirty projects pays for one read and not thirty. The result is grouped by
+// project, in the order the projects were asked for.
 
 // The states of a task that asks a person to decide, and the predicate of a task that has not ended.
 const DECISION_TASK_SQL = "('needs_help','needs_replan')";
@@ -78,33 +82,43 @@ function parseJsonSafe(raw: unknown): any {
   try { return JSON.parse(raw); } catch { return null; }
 }
 
+/** The ids of one statement: PostgreSQL takes at most 65535 parameters, and a scope of many projects has no limit. */
+const STATEMENT_IDS = 500;
+function idChunks(ids: readonly string[]): string[][] {
+  const chunks: string[][] = [];
+  for (let index = 0; index < ids.length; index += STATEMENT_IDS) chunks.push(ids.slice(index, index + STATEMENT_IDS));
+  return chunks;
+}
+
 /** The newest manager disposition, the acceptance reason and the board reference of each decision task. */
 async function loadDecisionTaskEnrichment(sql: DecisionSourceSql, taskIds: string[]) {
   const dispositionByTask = new Map<string, any>();
   const acceptanceByTask = new Map<string, any>();
   const boardRefByTask = new Map<string, { object_type: 'issue' | 'pr'; object_number: number }>();
   if (!taskIds.length) return { dispositionByTask, acceptanceByTask, boardRefByTask };
-  const marks = taskIds.map(() => '?').join(',');
-  for (const row of await oldSql(sql).all(
-    `SELECT task_id, data FROM (
-       SELECT task_id, data, row_number() OVER (PARTITION BY task_id ORDER BY id DESC) AS rn
-       FROM task_history
-       WHERE task_id IN (${marks}) AND type='manager_disposition' AND length(data)<=32768
-     ) ranked WHERE rn=1`,
-    ...taskIds,
-  )) {
-    const parsed = parseJsonSafe(row.data);
-    if (parsed && typeof parsed === 'object') dispositionByTask.set(String(row.task_id), parsed);
-  }
-  for (const row of await oldSql(sql).all(`SELECT task_id, acceptance FROM task_records WHERE task_id IN (${marks}) AND acceptance IS NOT NULL`, ...taskIds)) {
-    const parsed = parseJsonSafe(row.acceptance);
-    if (parsed && typeof parsed === 'object') acceptanceByTask.set(String(row.task_id), parsed);
-  }
-  for (const row of await oldSql(sql).all(`SELECT task_id, object_number FROM board_issue_tasks WHERE task_id IN (${marks})`, ...taskIds)) {
-    boardRefByTask.set(String(row.task_id), { object_type: 'issue', object_number: Number(row.object_number) });
-  }
-  for (const row of await oldSql(sql).all(`SELECT task_id, object_number FROM board_pr_tasks WHERE task_id IN (${marks})`, ...taskIds)) {
-    boardRefByTask.set(String(row.task_id), { object_type: 'pr', object_number: Number(row.object_number) });
+  for (const chunk of idChunks(taskIds)) {
+    const marks = chunk.map(() => '?').join(',');
+    for (const row of await oldSql(sql).all(
+      `SELECT task_id, data FROM (
+         SELECT task_id, data, row_number() OVER (PARTITION BY task_id ORDER BY id DESC) AS rn
+         FROM task_history
+         WHERE task_id IN (${marks}) AND type='manager_disposition' AND length(data)<=32768
+       ) ranked WHERE rn=1`,
+      ...chunk,
+    )) {
+      const parsed = parseJsonSafe(row.data);
+      if (parsed && typeof parsed === 'object') dispositionByTask.set(String(row.task_id), parsed);
+    }
+    for (const row of await oldSql(sql).all(`SELECT task_id, acceptance FROM task_records WHERE task_id IN (${marks}) AND acceptance IS NOT NULL`, ...chunk)) {
+      const parsed = parseJsonSafe(row.acceptance);
+      if (parsed && typeof parsed === 'object') acceptanceByTask.set(String(row.task_id), parsed);
+    }
+    for (const row of await oldSql(sql).all(`SELECT task_id, object_number FROM board_issue_tasks WHERE task_id IN (${marks})`, ...chunk)) {
+      boardRefByTask.set(String(row.task_id), { object_type: 'issue', object_number: Number(row.object_number) });
+    }
+    for (const row of await oldSql(sql).all(`SELECT task_id, object_number FROM board_pr_tasks WHERE task_id IN (${marks})`, ...chunk)) {
+      boardRefByTask.set(String(row.task_id), { object_type: 'pr', object_number: Number(row.object_number) });
+    }
   }
   return { dispositionByTask, acceptanceByTask, boardRefByTask };
 }
@@ -140,35 +154,43 @@ function standaloneDecision(t: Row, disp: any, acc: any) {
 }
 
 /**
- * Every decision source of `repositoryId`, unpaginated: the open objects that ask for a decision, and the tasks waiting
- * for one that no open object carries. An object card wins over the standalone card of the task behind it, as it always
- * did; the projection migrates the item of such a task instead of asking a second question.
+ * Every decision source of the projects in scope, unpaginated: the open objects that ask for a decision, and the tasks
+ * waiting for one that no open object carries. An object card wins over the standalone card of the task behind it, as it
+ * always did; the projection migrates the item of such a task instead of asking a second question.
+ *
+ * `repositoryIds` is read in one pass: the object and task queries take every project at once, the context maps are
+ * keyed by repository and object number already, and the ids of the enrichment and revision reads travel in statements
+ * of 500. The sync worker passes the one project it is snapshotting.
  */
-export async function collectDecisionSources(repositoryId: string, sql: DecisionSourceSql): Promise<DecisionSource[]> {
+export async function collectDecisionSources(repositoryIds: readonly string[], sql: DecisionSourceSql): Promise<DecisionSource[]> {
+  const ids = [...new Set(repositoryIds.map(id => String(id)).filter(Boolean))];
+  if (!ids.length) return [];
   const store = { pg: { sql: sql.sql } } as any;
+  const marks = ids.map(() => '?').join(',');
   const openObjects = await oldSql(sql).all(
     `SELECT o.repository_id, o.object_type, o.object_number, o.title, o.github_state, o.draft, o.last_seen, r.full_name
      FROM board_objects o
      JOIN repositories r ON r.id=o.repository_id
-     WHERE o.repository_id=? AND coalesce(o.github_state,'open')<>'closed'
-     ORDER BY o.last_seen DESC, o.object_number DESC`,
-    repositoryId,
+     WHERE o.repository_id IN (${marks}) AND coalesce(o.github_state,'open')<>'closed'
+     ORDER BY o.repository_id, o.last_seen DESC, o.object_number DESC`,
+    ...ids,
   ) as unknown as Row[];
   const issueObjects = openObjects.filter(o => o.object_type === 'issue');
   const prObjects = openObjects.filter(o => o.object_type === 'pr');
 
+  // The context of every open object of every project in scope, one statement per kind.
   const issueMaps = await loadContextMaps(store, issueObjects);
   const prMaps = await loadPrContextMaps(store, prObjects);
 
-  // Every task waiting for a decision in this project: no limit, so a project with more than a page of them still
+  // Every task waiting for a decision in these projects: no limit, so a project with more than a page of them still
   // materializes all of them and a count is never a page length.
   const decisionTaskRows = await oldSql(sql).all(
     `SELECT t.id, t.repository_id, t.kind, t.status, t.summary, t.priority, t.object_number, t.error_code, t.created_at, t.updated_at, r.full_name
      FROM tasks t
      JOIN repositories r ON r.id=t.repository_id
-     WHERE t.repository_id=? AND t.${NON_TERMINAL_PREDICATE} AND t.status IN ${DECISION_TASK_SQL}
-     ORDER BY t.updated_at ASC, t.id ASC`,
-    repositoryId,
+     WHERE t.repository_id IN (${marks}) AND t.${NON_TERMINAL_PREDICATE} AND t.status IN ${DECISION_TASK_SQL}
+     ORDER BY t.repository_id, t.updated_at ASC, t.id ASC`,
+    ...ids,
   ) as unknown as Row[];
   const decisionTaskById = new Map(decisionTaskRows.map(r => [String(r.id), r]));
   const { dispositionByTask, acceptanceByTask, boardRefByTask } = await loadDecisionTaskEnrichment(sql, decisionTaskRows.map(r => String(r.id)));
@@ -186,7 +208,16 @@ export async function collectDecisionSources(repositoryId: string, sql: Decision
     }
   }
 
-  const decisions: Omit<DecisionSource, 'task_revision' | 'fingerprint'>[] = [];
+  // What each project asked for, in the order the projects were asked for. Inside a project the cards stand as a read
+  // of that project alone has always returned them: object cards first, then the tasks no open object carries.
+  type Card = Omit<DecisionSource, 'task_revision' | 'fingerprint'>;
+  const byProject = new Map<string, Card[]>(ids.map(id => [id, [] as Card[]]));
+  const cardsOf = (row: Row) => {
+    const project = String(row.repository_id);
+    let list = byProject.get(project);
+    if (!list) byProject.set(project, list = []);
+    return list;
+  };
   const consumedTaskIds = new Set<string>();
 
   // 1. Issue-based decisions
@@ -243,7 +274,7 @@ export async function collectDecisionSources(repositoryId: string, sql: Decision
         || derived.last_activity
         || obj.last_seen,
     );
-    decisions.push({
+    cardsOf(obj).push({
       id: `issue:${obj.repository_id}:${obj.object_number}`,
       repository_id: String(obj.repository_id),
       full_name: String(obj.full_name || ''),
@@ -305,7 +336,7 @@ export async function collectDecisionSources(repositoryId: string, sql: Decision
     if (!card) continue;
 
     const waitingSince = String(linkedHelpTask?.updated_at || rev?.updated_at || dev?.updated_at || derived.last_activity || obj.last_seen);
-    decisions.push({
+    cardsOf(obj).push({
       id: `pr:${obj.repository_id}:${obj.object_number}`,
       repository_id: String(obj.repository_id),
       full_name: String(obj.full_name || ''),
@@ -329,14 +360,17 @@ export async function collectDecisionSources(repositoryId: string, sql: Decision
     const taskId = String(t.id);
     if (consumedTaskIds.has(taskId)) continue;
     const entry = standaloneDecision(t, dispositionByTask.get(taskId), acceptanceByTask.get(taskId));
-    if (entry) decisions.push(entry);
+    if (entry) cardsOf(t).push(entry);
   }
+
+  // Project after project, in the order they were asked for.
+  const decisions = [...byProject.values()].flat();
 
   // The task record revision of every linked task: part of what makes a decision a new one.
   const taskIds = [...new Set(decisions.map(d => d.task_id).filter((id): id is string => Boolean(id)))];
   const revisions = new Map<string, string>();
-  if (taskIds.length) {
-    for (const row of await oldSql(sql).all(`SELECT task_id, revision::text AS revision FROM task_records WHERE task_id IN (${taskIds.map(() => '?').join(',')})`, ...taskIds)) {
+  for (const chunk of idChunks(taskIds)) {
+    for (const row of await oldSql(sql).all(`SELECT task_id, revision::text AS revision FROM task_records WHERE task_id IN (${chunk.map(() => '?').join(',')})`, ...chunk)) {
       revisions.set(String(row.task_id), String(row.revision));
     }
   }

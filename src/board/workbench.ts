@@ -361,12 +361,13 @@ function standaloneDecision(t: Row, disp: any, acc: any) {
 
 /** Every decision source of the projects in scope, with the origin of the task behind each, in the console's order. */
 async function collectDecisions(store: Store, repositoryIds: readonly string[]) {
-  const byRepository = new Map<string, DecisionSource[]>();
-  const sources: DecisionSource[] = [];
-  for (const repositoryId of [...new Set(repositoryIds)]) {
-    const list = await collectDecisionSources(repositoryId, { sql: store.pg.sql });
-    byRepository.set(repositoryId, list);
-    sources.push(...list);
+  const ids = [...new Set(repositoryIds)];
+  // One pass over every project in scope: a page that spans thirty projects reads its decisions once, not thirty times.
+  const sources = await collectDecisionSources(ids, { sql: store.pg.sql });
+  const byRepository = new Map<string, DecisionSource[]>(ids.map(id => [id, [] as DecisionSource[]]));
+  for (const source of sources) {
+    const list = byRepository.get(source.repository_id);
+    if (list) list.push(source); else byRepository.set(source.repository_id, [source]);
   }
   const taskIds = [...new Set(sources.map(source => source.task_id).filter((id): id is string => Boolean(id)))];
   const origins = taskIds.length ? await taskOriginsForDisplay(store, taskIds, true) : new Map<string, never>();

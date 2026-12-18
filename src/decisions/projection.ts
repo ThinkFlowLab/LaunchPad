@@ -229,7 +229,7 @@ export async function syncProjectDecisions(store: Store, repositoryId: string): 
       // One project's items at a time, whatever the lease says: a lease that expired mid-run must not let two
       // snapshots of the same project write over each other.
       await sql`SELECT pg_advisory_xact_lock(hashtextextended(${`decision-sync:${repositoryId}`}, 0))`;
-      const sources = await collectDecisionSources(repositoryId, { sql });
+      const sources = await collectDecisionSources([repositoryId], { sql });
       const byKey = new Map(sources.map(source => [source.id, source]));
       const sourceByTask = new Map<string, DecisionSource>();
       for (const source of sources) if (source.task_id && !sourceByTask.has(source.task_id)) sourceByTask.set(source.task_id, source);

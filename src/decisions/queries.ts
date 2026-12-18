@@ -138,11 +138,14 @@ const itemRow = (row: Record<string, unknown>): ItemRow => ({
 
 const iso = (value: Date | null): string | null => value ? value.toISOString() : null;
 
-/** The current sources of each project, keyed by repository and then by source id. */
+/** The current sources of each project, keyed by repository and then by source id: one pass over every project asked for. */
 export async function currentDecisionSources(sql: Queryable, repositories: readonly string[]): Promise<Map<string, Map<string, DecisionSource>>> {
-  const map = new Map<string, Map<string, DecisionSource>>();
-  for (const repositoryId of [...new Set(repositories)]) {
-    map.set(repositoryId, new Map((await collectDecisionSources(repositoryId, { sql })).map(source => [source.id, source])));
+  const ids = [...new Set(repositories)];
+  const map = new Map<string, Map<string, DecisionSource>>(ids.map(id => [id, new Map<string, DecisionSource>()]));
+  for (const source of await collectDecisionSources(ids, { sql })) {
+    const byKey = map.get(source.repository_id) ?? new Map<string, DecisionSource>();
+    byKey.set(source.id, source);
+    map.set(source.repository_id, byKey);
   }
   return map;
 }
