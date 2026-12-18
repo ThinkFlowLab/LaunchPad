@@ -1,4 +1,5 @@
 import { sshTargetsApi } from './projects/ssh-targets.js';
+import { responsibilitiesWriteApi, responsibilityPaths } from './projects/responsibilities.js';
 import { onboardingObject } from './onboarding/settings.js';
 import { projectSecretsApi } from './projects/secrets.js';
 import { secretAccess } from './projects/secret-access.js';
@@ -706,6 +707,15 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       }, managementActor.principal_id, sessionHash);
       return;
     }
+    // Project responsibilities (#55): the three writes answer here, ahead of the generic guard, because that guard asks
+    // for config.write of every mutation on a project path, while appointing or transferring the Owner is allowed to a
+    // holder who has no configuration right of their own. Each write checks its own authority, inside its transaction too.
+    if (responsibilityPaths.write.test(path)) {
+      const result = await store.withAuthorizationGuard(() => assertCurrent(context),
+        () => responsibilitiesWriteApi(store, current, method, url, input), context.principal_id, sessionHash);
+      if (!result) return fail(404, 'not_found');
+      respond(res, 200, result); return;
+    }
     let resourceProject = /^\/api\/repositories\/([^/]+)/.exec(path)?.[1];
     const taskId = /^\/api\/tasks\/([^/]+)/.exec(path)?.[1];
     if (taskId) resourceProject = (await store.pg.sql`SELECT repository_id FROM tasks WHERE id=${taskId}`)[0]?.repository_id;
@@ -807,7 +817,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     context.principal_id, sessionHash);
     if (!result) return fail(404, 'not_found');
     // List visibility, board publication/configuration, account switching, skill library metadata and notes never change the desired state of a project computer.
-    const consoleOnly = /^\/api\/installations\/[1-9]\d*(?:\/(?:restore|board))?$/.test(path) || /^\/api\/repositories\/[^/]+\/(?:account|board|overview|pr-metrics|ssh-targets|secrets|notes|knowledge-files|knowledge-directories|memory-consolidation|releases|skills|node|roles\/(?:resolve|probe-model))(?:\/.*)?$/.test(path);
+    const consoleOnly = /^\/api\/installations\/[1-9]\d*(?:\/(?:restore|board))?$/.test(path) || /^\/api\/repositories\/[^/]+\/(?:account|board|overview|pr-metrics|ssh-targets|secrets|notes|knowledge-files|knowledge-directories|memory-consolidation|releases|skills|node|responsibilities|roles\/(?:resolve|probe-model))(?:\/.*)?$/.test(path);
     if (mutation && !consoleOnly && (path.startsWith('/api/repositories') || path.startsWith('/api/installations') || path === '/api/settings')) void options.projects?.reconcile().catch(() => {});
     const activatedRepo = method === 'POST' ? /^\/api\/installations\/([1-9]\d*)\/activate$/.exec(path)?.[1] : undefined;
     if (activatedRepo) githubLogin.identity?.scheduleRepositoryMemberSync(activatedRepo);

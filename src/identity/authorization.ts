@@ -144,6 +144,14 @@ export async function invalidateStaleGrants(store: Store, sql: Queryable, ref: s
 }
 /** Every grant of the principal with its state now, as the identity directory has it. */
 export function listEffectiveScopes(store: Store, principal: string): EffectiveScope[] { return scopesIn(store.directory, principal); }
+/**
+ * Whether a principal may use `capability` over `project` now, read from `view`: the directory's snapshot, or the view a
+ * write loaded inside its transaction. The grant check behind `authorize`, for someone who is not the actor: what makes a
+ * holder of a project responsibility (#55) eligible.
+ */
+export function principalHolds(view: IdentityView, principal: string, capability: string, tenant: string | null, project: string): boolean {
+  return matchingGrants(view, scopesIn(view, principal), capability, tenant, project).length > 0;
+}
 /** `chain` lists the principals whose project delegations led here (see grantorHolds). */
 function scopesIn(view: IdentityView, principal: string, chain: ReadonlySet<string> = new Set()): EffectiveScope[] {
   if (!revisionIn(view, principal)) return [];

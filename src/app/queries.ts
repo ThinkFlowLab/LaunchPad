@@ -19,6 +19,7 @@ import { fail, type Json } from '../core/security.js';
 import { redactEgress } from '../core/redaction.js';
 import { withTaskMetrics } from '../metrics/accounting.js';
 import { legacyTaskCategories } from '../projects/legacy-kinds.js';
+import { readResponsibilities } from '../projects/responsibilities.js';
 import { explainFailure } from '../agent/failures.js';
 import { rejectedArchiveState } from './delivery-audit.js';
 import { listBrowserEvidence } from '../browser/evidence.js';
@@ -252,6 +253,8 @@ export async function queries(store: Store, user: Actor, url: URL): Promise<Json
       // Why this development was allowed to start (#815); null when none was recorded.
       basis:await taskBasis(store,row.id) };
   }
+  const responsibilities = /^\/api\/repositories\/([^/]+)\/responsibilities$/.exec(path);
+  if (responsibilities) return readResponsibilities(store, user, responsibilities[1]!);
   if (path === '/api/audit') return readAuditList(store, user, repo);
   return undefined;
 }
