@@ -7,7 +7,9 @@ import { ChannelRateLimitError } from '../channels/feishu.js';
 import { parameterHash } from '../management/service.js';
 import { ScheduleService, reasonOf } from './service.js';
 import { nextTime, quietUntil } from './time.js';
-import { categoryOf, concurrencyAvailable, notificationSlot, reserve, budgetScopes, terminalRunStates, tryLockScopes } from './budget.js';
+import { categoryOf, concurrencyAvailable, notificationSlot, releaseNotificationSlot, lockScopes, reserve, budgetScopes, terminalRunStates, tryLockScopes } from './budget.js';
+import { decideDeferredDelivery, profileUnavailableBackoff, type DeliveryPolicyDecision } from '../identity/profile/delivery.js';
+import { nextAllowedTime } from '../identity/profile/quiet-hours.js';
 import type { ControlledTrigger, Plan, SubscriptionSpec } from './types.js';
 import { channelGet } from '../channels/repo.js';
 
@@ -45,7 +47,7 @@ export class Scheduler {
       EXISTS(SELECT 1 FROM schedules WHERE state='active') AS active_schedules,
       EXISTS(SELECT 1 FROM notification_subscriptions WHERE state='active') AS active_subs,
       EXISTS(SELECT 1 FROM schedule_occurrences WHERE (state IN ('pending','retry') AND next_attempt<=${now}) OR (state='running' AND lease_until<=${now})) AS due_occ,
-      EXISTS(SELECT 1 FROM notification_outbox WHERE (state IN ('pending','retry') AND next_attempt<=${now}) OR (state='sending' AND lease_until<=${now})) AS due_notif`;
+      EXISTS(SELECT 1 FROM notification_outbox WHERE (state IN ('pending','retry') AND GREATEST(next_attempt, profile_deferred_until, policy_deferred_until)<=${now}) OR (state='sending' AND lease_until<=${now})) AS due_notif`;
     const activeRuns = !!probe?.active_runs, activeSchedules = !!probe?.active_schedules, activeSubs = !!probe?.active_subs;
     if (activeRuns || activeSchedules) await this.produce(activeRuns, activeSchedules);
     if (activeSubs) await this.fanout();
@@ -205,9 +207,11 @@ export class Scheduler {
   async enqueue(sql: Queryable, input: Row): Promise<string> {
     const id = 'msg_' + parameterHash(input.logical_key);
     await sql`INSERT INTO notification_outbox(id,tenant_id,project_id,destination_id,schedule_id,occurrence_id,subscription_id,subscription_revision,
-      actor_id,"authorization",logical_key,incident,parent_id,payload,state,next_attempt,created_at) VALUES(${id},${input.tenant_id},${input.project_id},${input.destination_id},
+      actor_id,"authorization",logical_key,incident,parent_id,payload,state,next_attempt,created_at,profile_recipient_id,profile_deferred_until,policy_deferred_until,delivery_class)
+      VALUES(${id},${input.tenant_id},${input.project_id},${input.destination_id},
       ${input.schedule_id ?? null},${input.occurrence_id ?? null},${input.subscription_id ?? null},${input.subscription_revision ?? null},${input.actor_id},${input.authorization},
-      ${input.logical_key},${input.incident},${input.parent_id ?? null},${JSON.stringify(input.payload)},'pending',${input.next_attempt},${this.service.clock()}) ON CONFLICT DO NOTHING`;
+      ${input.logical_key},${input.incident},${input.parent_id ?? null},${JSON.stringify(input.payload)},'pending',${input.next_attempt},${this.service.clock()},
+      ${input.profile_recipient_id ?? null},0,${input.policy_deferred_until ?? 0},${input.delivery_class ?? 'legacy_unknown'}) ON CONFLICT DO NOTHING`;
     return id;
   }
   /** Each active subscription in its own transaction, its row locked: two control planes never fan one out together. */
@@ -224,9 +228,9 @@ export class Scheduler {
     for (const sub of await this.store.pg.sql`SELECT id FROM notification_subscriptions WHERE state='active'`) await this.store.pg.transaction(async sql => {
       const [current] = await sql`SELECT * FROM notification_subscriptions WHERE id=${sub.id} AND state='active' FOR UPDATE SKIP LOCKED`; if (!current) return;
       const spec = JSON.parse(current.spec) as SubscriptionSpec;
-      let authorization: Json;
+      let authorization: Json, destination: { event: { connector_id: string; chat_type: string }; profileRecipientId: string | null };
       try {
-        await this.service.executionScope(current.project_id, sql); await this.service.destination(spec.destination_id, current.project_id);
+        await this.service.executionScope(current.project_id, sql); destination = await this.service.destination(spec.destination_id, current.project_id);
         const actor = resolvePrincipalActor(this.store, current.principal_id, current.tenant_id, current.project_id, 'service');
         authorize(actor, 'schedules.manage', { project_id: current.project_id }); authorize(actor, 'tasks.read', { project_id: current.project_id });
         authorization = { initiator: current.principal_id, actor_id: actor.principal_id, authorization_revision: actor.authorization_revision, subscription_revision: current.revision };
@@ -234,6 +238,7 @@ export class Scheduler {
         await sql`UPDATE notification_subscriptions SET state='paused',reason=${reasonOf(error)},revision=revision+1 WHERE id=${current.id}`;
         return;
       }
+      const deliveryClass = destination.event.chat_type === 'group' ? 'group' : destination.profileRecipientId ? 'async_personal' : 'interactive';
       let cursor = current.event_cursor;
       for (const event of await sql`SELECT * FROM schedule_events WHERE project_id=${current.project_id} AND sequence>${current.event_cursor} AND sequence<=${horizon} ORDER BY sequence LIMIT 500`) {
         if (spec.events.includes(event.type)) {
@@ -247,10 +252,14 @@ export class Scheduler {
             const repo = await repositoryName(sql, current.project_id);
             const payload = { events, text: `${repo} · ${event.type}\n关联：${event.incident}\n聚合观测 ${events.length} 条；${spec.timezone}\n来源：${events.map(e => this.eventUrl(repo, current.project_id, e)).join('\n')}\n解除订阅：${(this.service.channels.options.origin ?? '') + '/#/management'}（订阅 ${current.id}）` };
             if (pending && ['pending', 'retry'].includes(pending.state)) await sql`UPDATE notification_outbox SET payload=${JSON.stringify(payload)} WHERE id=${pending.id}`;
-            else if (!pending) await this.enqueue(sql, { tenant_id: current.tenant_id, project_id: current.project_id, destination_id: spec.destination_id, subscription_id: current.id,
-              subscription_revision: current.revision, actor_id: current.principal_id, authorization: JSON.stringify(authorization),
-              logical_key: key, incident: event.incident, parent_id: original?.id, payload,
-              next_attempt: quietUntil(spec, Math.max(now, event.created_at + spec.aggregate_ms)) });
+            else if (!pending) {
+              const baseAt = Math.max(now, event.created_at + spec.aggregate_ms), policyUntil = quietUntil(spec, baseAt);
+              await this.enqueue(sql, { tenant_id: current.tenant_id, project_id: current.project_id, destination_id: spec.destination_id, subscription_id: current.id,
+                subscription_revision: current.revision, actor_id: current.principal_id, authorization: JSON.stringify(authorization),
+                logical_key: key, incident: event.incident, parent_id: original?.id, payload,
+                next_attempt: baseAt, delivery_class: deliveryClass, profile_recipient_id: deliveryClass === 'async_personal' ? destination.profileRecipientId : null,
+                policy_deferred_until: policyUntil > baseAt ? policyUntil : 0 });
+            }
           }
         }
         cursor = event.sequence;
@@ -278,20 +287,54 @@ export class Scheduler {
       for (const stale of await sql`UPDATE notification_outbox SET state='unknown',last_error='sender_lease_expired',lease=NULL
           WHERE state='sending' AND lease_until<=${now} RETURNING id, attempts`)
         await sql`UPDATE notification_attempts SET state='unknown',error='sender_lease_expired',finished_at=${now} WHERE outbox_id=${stale.id} AND attempt=${stale.attempts}`;
-      for (const row of await sql`SELECT * FROM notification_outbox WHERE state IN ('pending','retry') AND next_attempt<=${now} ORDER BY next_attempt,id LIMIT 100 FOR UPDATE SKIP LOCKED`) {
+      for (const row of await sql`SELECT * FROM notification_outbox WHERE state IN ('pending','retry')
+          AND GREATEST(next_attempt, profile_deferred_until, policy_deferred_until)<=${now}
+          ORDER BY GREATEST(next_attempt, profile_deferred_until, policy_deferred_until),id LIMIT 100 FOR UPDATE SKIP LOCKED`) {
         const [subscription] = row.subscription_id ? await sql`SELECT * FROM notification_subscriptions WHERE id=${row.subscription_id}` : [];
         let authorization: Json;
         try { const actor = await this.service.deliveryGuard(row, subscription ?? null); authorization = { actor_id: actor.principal_id, authorization_revision: actor.authorization_revision, initiator: JSON.parse(row.authorization).initiator }; }
         catch (error) { await sql`UPDATE notification_outbox SET state='blocked',last_error=${reasonOf(error)} WHERE id=${row.id}`; continue; }
-        const connector = (await this.service.destination(row.destination_id, row.project_id)).event.connector_id;
+        const destination = await this.service.destination(row.destination_id, row.project_id);
+        // Existing rows default to legacy_unknown; classify once from trusted destination metadata, never from body text.
+        if (row.delivery_class === 'legacy_unknown') {
+          const derived = destination.event.chat_type === 'group' ? 'group' : destination.profileRecipientId ? 'async_personal' : 'interactive';
+          row.delivery_class = derived;
+          row.profile_recipient_id = derived === 'async_personal' ? destination.profileRecipientId : null;
+          await sql`UPDATE notification_outbox SET delivery_class=${derived}, profile_recipient_id=${row.profile_recipient_id ?? null} WHERE id=${row.id}`;
+        }
+        const subscriptionSpec = subscription ? JSON.parse(subscription.spec) as SubscriptionSpec : null;
+        if (row.delivery_class === 'async_personal' && row.profile_recipient_id) {
+          // Personal quiet hours and subscription quiet hours keep separate clocks; both are checked before any slot is taken.
+          const decision = await decideDeferredDelivery(this.store, String(row.profile_recipient_id), now, subscriptionSpec, sql, 'notification');
+          if (decision.kind === 'unavailable') {
+            const backoff = profileUnavailableBackoff(row.last_error, now);
+            await sql`UPDATE notification_outbox SET profile_deferred_until=${backoff.until}, last_error=${backoff.lastError} WHERE id=${row.id}`;
+            continue;
+          }
+          if (decision.kind === 'quiet') {
+            // profile_deferred_until holds the combined allowed instant (profile + subscription, or the 24h
+            // re-evaluation horizon when no common window exists) so a profile change resets only this clock;
+            // policy_deferred_until keeps the subscription's own next allowed instant.
+            const profileClock = decision.combinedUntil;
+            const policyClock = subscriptionSpec ? decision.policyUntil : 0;
+            await sql`UPDATE notification_outbox SET profile_deferred_until=${profileClock}, policy_deferred_until=${policyClock} WHERE id=${row.id}`;
+            continue;
+          }
+          if (typeof row.last_error === 'string' && row.last_error.startsWith('profile_unavailable:')) {
+            row.last_error = null;
+            await sql`UPDATE notification_outbox SET last_error=NULL WHERE id=${row.id}`;
+          }
+        } else if (subscription && subscriptionSpec) {
+          const next = nextAllowedTime(now, { timezone: subscriptionSpec.timezone, subscription: subscriptionSpec });
+          if (next === null) { await sql`UPDATE notification_outbox SET policy_deferred_until=${now + 24 * 3600_000} WHERE id=${row.id}`; continue; }
+          if (next > now) { await sql`UPDATE notification_outbox SET policy_deferred_until=${next} WHERE id=${row.id}`; continue; }
+        }
+        const connector = destination.event.connector_id;
         const platformWait = (await sql`SELECT next_at FROM notification_channel_limits WHERE connector_id=${connector}`)[0]?.next_at ?? 0;
         if (platformWait > now) { await sql`UPDATE notification_outbox SET next_attempt=${platformWait},last_error='platform_rate_limited' WHERE id=${row.id}`; continue; }
         const plan = await this.service.notificationPlan(sql, row), scopes = await budgetScopes(sql, { ...row, schedule_id: row.schedule_id ?? row.subscription_id }, plan);
         const maxRetries = Math.min(...scopes.map(s => s.limits.retries));
         if (row.attempts >= maxRetries + 1 + row.manual_retries) { await sql`UPDATE notification_outbox SET state='dead',last_error='notification_retry_budget_exhausted' WHERE id=${row.id}`; continue; }
-        if (subscription) {
-          const quiet = quietUntil(JSON.parse(subscription.spec), now); if (quiet > now) { await sql`UPDATE notification_outbox SET next_attempt=${quiet} WHERE id=${row.id}`; continue; }
-        }
         // A scope another claim is counting is tried on a later tick (see claimOccurrence).
         if (!await tryLockScopes(sql, scopes)) continue;
         if (!await notificationSlot(sql, scopes, plan, now)) { await sql`UPDATE notification_outbox SET next_attempt=${(Math.floor(now / 60000) + 1) * 60000},last_error='notification_rate_limited' WHERE id=${row.id}`; continue; }
@@ -317,6 +360,13 @@ export class Scheduler {
       // A subscription change that committed after the claim stops the notification here, whichever control plane made it.
       const [subscription] = row.subscription_id ? await this.store.pg.sql`SELECT * FROM notification_subscriptions WHERE id=${row.subscription_id}` : [];
       if (!(await this.store.pg.sql`SELECT 1 FROM notification_outbox WHERE id=${row.id} AND lease=${row.lease} AND state='sending'`).length) fail(403, 'notification_lease_lost');
+      // Quiet hours may have started (or a profile read may fail) after the claim; release the lease and slot before the
+      // first remote request, without recording a fake network attempt or consuming retry budget.
+      if (row.delivery_class === 'async_personal' && row.profile_recipient_id) {
+        const spec = subscription ? JSON.parse(subscription.spec) as SubscriptionSpec : null;
+        const decision = await decideDeferredDelivery(this.store, String(row.profile_recipient_id), this.service.clock(), spec, this.store.pg.sql, 'notification');
+        if (decision.kind !== 'allowed') { await this.releaseDeferred(row, decision, subscription ?? null); return; }
+      }
       await this.service.deliveryGuard(row, subscription ?? null);
       if (this.stopped || timedOut || this.service.clock() >= row.lease_until) fail(403, 'notification_lease_lost');
       let timeout: ReturnType<typeof setTimeout> | undefined;
@@ -346,6 +396,35 @@ export class Scheduler {
       await sql`UPDATE notification_attempts SET state=${state},error=${reason},finished_at=${this.service.clock()} WHERE outbox_id=${row.id} AND attempt=${row.attempts}`;
       await this.service.audit(sql, { ...row, revision: row.subscription_revision ?? 0 }, 'notification.' + state, null, row.logical_key,
         { attempt: row.attempts, occurrence_id: row.occurrence_id, remote_message_id: remote, reason });
+    });
+  }
+  /** Releases a claimed notification that is now quiet (or whose profile cannot be read): lease, attempt row and slot
+   * are rolled back atomically, so the row stays pending/retry with its network backoff untouched. */
+  private async releaseDeferred(row: Row, decision: DeliveryPolicyDecision, subscription: Row | null): Promise<void> {
+    const now = this.service.clock();
+    await this.store.pg.transaction(async sql => {
+      const [current] = await sql`SELECT 1 FROM notification_outbox WHERE id=${row.id} AND lease=${row.lease} AND state='sending' FOR UPDATE`;
+      if (!current) return;
+      const [attempt] = await sql`SELECT started_at FROM notification_attempts WHERE outbox_id=${row.id} AND attempt=${row.attempts}`;
+      const plan = await this.service.notificationPlan(sql, row);
+      const scopes = await budgetScopes(sql, { ...row, schedule_id: row.schedule_id ?? row.subscription_id }, plan);
+      await lockScopes(sql, scopes);
+      if (attempt) await releaseNotificationSlot(sql, scopes, plan, Number(attempt.started_at));
+      await sql`DELETE FROM notification_attempts WHERE outbox_id=${row.id} AND attempt=${row.attempts}`;
+      const original = Math.max(0, Number(row.attempts) - 1);
+      const state = original > 0 ? 'retry' : 'pending';
+      let lastError: string | null = typeof row.last_error === 'string' ? row.last_error : null;
+      let profileClock = 0, policyClock = Number(row.policy_deferred_until ?? 0);
+      if (decision.kind === 'unavailable') {
+        const backoff = profileUnavailableBackoff(lastError, now);
+        profileClock = backoff.until; lastError = backoff.lastError;
+      } else if (decision.kind === 'quiet') {
+        profileClock = decision.combinedUntil;
+        policyClock = subscription ? decision.policyUntil : 0;
+        if (lastError?.startsWith('profile_unavailable:')) lastError = null;
+      }
+      await sql`UPDATE notification_outbox SET state=${state},attempts=${original},lease=NULL,lease_until=0,
+        profile_deferred_until=${profileClock},policy_deferred_until=${policyClock},last_error=${lastError} WHERE id=${row.id}`;
     });
   }
   private async sendChannel(row: Row, guard: () => Promise<void>): Promise<string> {

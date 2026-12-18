@@ -4,6 +4,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import type { Database } from '../db/database.js';
+import { scrubProfileData } from '../identity/profile/isolation.js';
 import { ToolResultFiles } from './tool-results.js';
 import { addUsage, blobHeld, closeFile, conversationsWithFiles, deleteFilesOf, deleteMissingFiles, deleteProjectBlobs, deleteTurnFilesOf, deleteUsage, expireFiles, fileEntry, fileLive,
   fileLocation, insertBlob, insertFile, liveFilesAfter, lockBlob, markFileDeleted, openFiles, removeUnheldBlob, sealFile, type Closing, type FileCounts, type FileTotals, type NewFile,
@@ -208,6 +209,7 @@ export class Trajectories {
    * A row that keeps the ref is written after `indexed(ref)`, so it never names a file without an entry.
    */
   append(scope: TrajectoryScope, type: RecordType, id: string, data: unknown): string {
+    data = scrubProfileData(data);
     let handle = this.handle(scope);
     const line = JSON.stringify({ seq: handle.seq + 1, at: new Date().toISOString(), type, id: String(id), prev: handle.last, data: data ?? null });
     const bytes = Buffer.from(line + '\n');

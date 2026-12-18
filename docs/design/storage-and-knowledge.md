@@ -158,3 +158,7 @@ flowchart LR
   - `blobs/fetch`、`GET /blobs/:sha256`、`commit`（`content_sha256` 与 `base_sha256`）全链路强制校验目标哈希归属当前授权 `(namespace, scope)`（`sync_blob_refs` 或当前作用域权威历史），`loadRevisionBytes` 绝不读取未核验的全局 CAS 哈希，彻底阻断跨作用域 CAS 探测、复制或借 `409 base_content` 越权读数据；`ro` 命名空间拒绝一切写操作（`403 sync_namespace_readonly`）。
   - 对 `redact: true` 命名空间（`project-notes`、`assistant-homes`），默认采用 **`redactionPolicy: 'reject'`**（与 `project-tools` 一致的 fail-closed 拦截策略，保持严格 CAS 哈希一致）：含已登记凭据、令牌模式或 PEM 私钥块的文本与二进制载荷在进入 `BlobStore` 前即返回 `400 sync_secret_detected`（仅附带不含密钥原文的 `reason`）且不落盘；引擎同时保留可选 `redactionPolicy: 'redact'` 模式供定制命名空间显式启用服务端原地脱敏回传。敏感路径（`.env`、`*.pem`、`*.key`、`id_rsa`、`.ssh/`、`.aws/` 等）一律 fail-closed 拒绝（`400 sync_sensitive_path`）。
   - 服务端与客户端双重校验路径规范化（拒绝 `..`、绝对路径、反斜杠、控制字符、`.git`、`.write-*`、`.expired-*`、`.sync-*`）与 `O_DIRECTORY | O_NOFOLLOW` / `lstat` 符号链接防护，禁止任何符号链接逃逸或借 `push` 外泄宿主机文件。
+
+## 画像密封存储、导入与密钥边界
+
+`user_profiles` 沿用 `SecretBox`（AES-256-GCM，AAD 绑定 `user-profile:<user_id>`），明文从不出现在数据库、审计、日志或备份导出中；`profile_audit` 只含字段名。控制库迁移 0051 同步导入层：SIGSTORE/SQLite 旧文件缺少画像表或新列时跳过或填默认值（`origin_kind=legacy_unknown`、`delivery_class=legacy_unknown`、两个 deferral 列置 0），新来源的密封画像与审计原样迁移并恢复 `profile_audit` 序列；`management_messages.origin_kind`、`notification_outbox` 与 `channel_outbox` 新列列在导入列清单中。密钥轮换仍依赖既有 `BOT_MASTER_KEY_FILE` 备份/恢复边界，本次不新增密钥轮换机制；任何 profile 读取或解密失败按 fail-closed 返回 `profile_unavailable`。

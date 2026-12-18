@@ -59,6 +59,10 @@ import {
 } from './consolidation-staging.js';
 import { executeSubmitFeedback, feedbackGuidance, isFeedbackEnabled, SUBMIT_FEEDBACK_TOOL_NAME, submitFeedbackTool } from '../feedback/tool.js';
 import { RecentToolTracker } from '../feedback/snapshot.js';
+import { withProfileIsolation, sanitizeToolArguments, scrubProfileData, type ProfileIsolationContext } from '../identity/profile/isolation.js';
+import { loadStoredProfile } from '../identity/profile/repository.js';
+import { resolvePresentation } from '../identity/profile/resolver.js';
+import { privatePresentationContext } from '../identity/profile/presentation.js';
 import { channelAll, channelGet } from '../channels/repo.js';
 
 const CONSOLIDATION_PROMPT_PATH = resolve(import.meta.dirname, '../../docs/prompts/memory-consolidation.md');
@@ -1149,59 +1153,84 @@ export class MemoryConsolidationService {
       home: homeAccessor,
       guard, mutations, staging,
     });
-    const { system, tools, execute } = this.withFeedback({
+    // A profile is private presentation, never durable memory: strip its explicit free text and projection from the
+    // consolidation run's traces, feedback and memory writes. A profile read failure is fail-closed (see design §8).
+    const profilePrincipal = store.directory.principal(principalId);
+    const profileUser = profilePrincipal?.kind === 'human' && profilePrincipal.user_id ? String(profilePrincipal.user_id) : '';
+    let profileContext: ProfileIsolationContext = { injected: false, values: [], projection: null, revision: '0', privacyEpoch: '0', language: 'zh-CN', detail: 'standard' };
+    if (profileUser) {
+      const stored = await loadStoredProfile(store, store.pg.sql, profileUser);
+      if (stored.hasProfile) {
+        const values = [...new Set([
+          ...(stored.profile.address ? [stored.profile.address] : []),
+          ...(stored.profile.background ? [stored.profile.background] : []),
+          ...(stored.profile.focus?.topics ?? []),
+          ...(stored.profile.focus?.repository_ids ?? []),
+        ].filter((value): value is string => typeof value === 'string' && value.length > 0))];
+        const presentation = resolvePresentation(store, profileUser, management.projects(actor).map(String), stored.profile);
+        profileContext = {
+          injected: true, values, projection: privatePresentationContext(presentation, redactor),
+          revision: stored.revision.toString(), privacyEpoch: stored.privacyEpoch.toString(),
+          language: presentation.language, detail: presentation.detail,
+        };
+      }
+    }
+    const { system, tools, execute: baseExecuteWithFeedback } = this.withFeedback({
       run, model, system: baseSystem, tools: personalConsolidationTools, execute: baseExecute, redactor,
       repositoryId: null,
       scopeSummary: { scope_kind: 'personal_assistant', scope_id: run.scope_id, trigger: run.trigger, logical_day: run.logical_day, accessible_projects: management.projects(actor).length },
       environmentProfile: 'assistant',
     });
+    const execute = (name: string, args: unknown) =>
+      baseExecuteWithFeedback(name, profileContext.injected ? sanitizeToolArguments(args, '', profileContext) : args);
+    return await withProfileIsolation(profileContext, async () => {
+      if (this.deps.runner) {
+        try {
+          const submission = await this.deps.runner({
+            run, scope_kind: 'personal_assistant', scope_id: run.scope_id, model, system: scrubProfileData(system, profileContext), prompt: scrubProfileData(prompt, profileContext),
+            tools, execute, guard, signal, mutations,
+          });
+          await staging.commit();
+          return submission;
+        } finally {
+          await homes.measure(ownerKey).catch(() => {});
+        }
+      }
 
-    if (this.deps.runner) {
+      const activeComputer = computer!;
+      const taskRow: Row = {
+        id: `consolidation:${run.id}`,
+        repository_id: null,
+        service_role_id: managementAssistant,
+        role_id: 'memory-consolidation',
+        kind: 'memory.consolidation',
+        consolidation_scope: 'personal_assistant',
+        consolidation_scope_id: run.scope_id,
+        conversation_id: `consolidation:person:${run.scope_id}:${run.id}`,
+      };
+      const workspaceId = randomId();
+      let workspace: Workspace | undefined;
       try {
-        const submission = await this.deps.runner({
-          run, scope_kind: 'personal_assistant', scope_id: run.scope_id, model, system, prompt,
-          tools, execute, guard, signal, mutations,
+        workspace = await activeComputer.sessionWorkspace(taskRow, workspaceId, redactor, () => {});
+        const submission = await this.runPiSession({
+          run, model, system, prompt, tools, execute, guard, signal, redactor,
+          workspace,
+          resultOwner: () => assistantResultOwner(ownerKey),
+          taskRow,
+          projectId: 'service',
+          tenantId: tenant || 'service',
+          principalRef: `service:${managementAssistant}`,
+          environmentProfile: 'assistant',
+          staging,
         });
         await staging.commit();
         return submission;
       } finally {
+        await workspace?.release(false).catch(() => {});
+        await activeComputer.close(personFence(store, principalId, tenant) !== initialFence).catch(() => {});
         await homes.measure(ownerKey).catch(() => {});
       }
-    }
-
-    const activeComputer = computer!;
-    const taskRow: Row = {
-      id: `consolidation:${run.id}`,
-      repository_id: null,
-      service_role_id: managementAssistant,
-      role_id: 'memory-consolidation',
-      kind: 'memory.consolidation',
-      consolidation_scope: 'personal_assistant',
-      consolidation_scope_id: run.scope_id,
-      conversation_id: `consolidation:person:${run.scope_id}:${run.id}`,
-    };
-    const workspaceId = randomId();
-    let workspace: Workspace | undefined;
-    try {
-      workspace = await activeComputer.sessionWorkspace(taskRow, workspaceId, redactor, () => {});
-      const submission = await this.runPiSession({
-        run, model, system, prompt, tools, execute, guard, signal, redactor,
-        workspace,
-        resultOwner: () => assistantResultOwner(ownerKey),
-        taskRow,
-        projectId: 'service',
-        tenantId: tenant || 'service',
-        principalRef: `service:${managementAssistant}`,
-        environmentProfile: 'assistant',
-        staging,
-      });
-      await staging.commit();
-      return submission;
-    } finally {
-      await workspace?.release(false).catch(() => {});
-      await activeComputer.close(personFence(store, principalId, tenant) !== initialFence).catch(() => {});
-      await homes.measure(ownerKey).catch(() => {});
-    }
+    });
   }
 
   /** Summary view of consolidation status, settings, models and recent runs for one scope. */

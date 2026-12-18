@@ -126,3 +126,6 @@ launchpad 区分 **项目定时任务**、**飞书会话定时任务** 与 **事
 - **权限边界**：读取配置、修改配置与「立即发送当前期次」均要求项目 `config.write`；仅有 `tasks.read` 等权限的成员看不到配置详情、群绑定 ID，也无法触发发送（面板对该账号不显示）。后台 worker 以控制面内部任务运行，不调用模型、不新增飞书 OAuth 权限或服务身份授权。
 - **发送前强制复核与幂等**：每个项目每期（按配置时区计算的周一日期 `period_key`）最多一条运行记录（唯一键 `(repository_id, period_key)`）和一条 outbox 消息（幂等键 `delivery-weekly:<repoId>:<period_key>`），并发 tick/重启不会重复发送。发送前再次复核配置 revision、目标群仍活跃、绑定未更换且启用、项目仍启用/安装有效、群仍可读取该项目（`tasks.read`）；任一失效则记为 `blocked` 并写明稳定原因码（`delivery_weekly_report_binding_unavailable` / `_scope_paused` / `_project_disabled` / `_config_changed`），不发送、不换群。生成快照失败最多重试 3 次（指数退避）后置 `failed`；飞书发送失败沿用既有 outbox 重试与失败状态。`send_now` 手动发送当前期次走同一 protection 与幂等检查，同一期已发送时拒绝重复；管理员修复/重选目标后可在同一期次重新触发。配置更新、手动发送与每次运行状态变更均写入审计。
 - **存储与回滚**：纯加法迁移 `db/migrations/control/0070_delivery_weekly_reports.sql` 新增 `delivery_weekly_report_settings` 与 `delivery_weekly_report_runs` 两表，不改既有表、API 语义、公开看板接口或投影结构；回滚只需删除这两张新表。
+## 个人免打扰时段与通知延迟
+
+个人通知只对已验证接收者（服务端确认的 p2p 私聊所有者、活跃用户与绑定身份一致）应用其个人画像的时区与免打扰时段；个人画像时钟与订阅自身的 `quiet_start/quiet_end` 策略时钟分别记录在 `notification_outbox.profile_deferred_until` 与 `policy_deferred_until`，共同窗口取两者并集后的首个可用时刻，无共同窗口时最多 24 小时后重评估而绝不强制发送。延迟不消耗发送尝试、重试预算或通知配额；读取画像失败按 60 秒起的指数退避（最多 6 档）记 `profile_unavailable:*`。画像更新、清空或停用时在事务内只重置 `profile_deferred_until`、清理失败标记并唤醒 worker，保留网络 backoff、租约和订阅策略时钟。定时任务、群通知与安全告警不受个人画像免打扰影响。

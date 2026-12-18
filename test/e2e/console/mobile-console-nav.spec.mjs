@@ -179,8 +179,8 @@ test('#1369 手机底栏与账号菜单两种角色结构一致（含系统设�
     expect(seen.administrator.bar).toEqual([['workbench', '工作台', '#/workbench'], ['projects', '项目', '#/projects/101/overview'],
       ['assistant', '助手', '#/management'], ['efficiency', '效率', '#/efficiency']]);
     expect(seen['mobile-member'].bar).toEqual(seen.administrator.bar);
-    expect(seen.administrator.menu).toEqual(['Agent API 与 Skill', '个人设置', '系统设置', '飞书会话']);
-    expect(seen['mobile-member'].menu).toEqual(['Agent API 与 Skill', '个人设置', '系统设置', '飞书会话']);
+    expect(seen.administrator.menu).toEqual(['个人画像', 'Agent API 与 Skill', '个人设置', '系统设置', '飞书会话']);
+    expect(seen['mobile-member'].menu).toEqual(['个人画像', 'Agent API 与 Skill', '个人设置', '系统设置', '飞书会话']);
   } finally { await h.stop(); }
 });
 

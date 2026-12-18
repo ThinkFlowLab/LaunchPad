@@ -65,6 +65,11 @@ import { resolveAssistantSshTargets, sshAccess, toAssistantSshTarget, type Assis
 import { secretAccess, type AssistantSecretProject, type AssistantSecretProvider, type SecretGrantPayload } from '../projects/secret-access.js';
 import { projectSecretsConsolePath } from '../projects/secrets.js';
 import { channelGet } from '../channels/repo.js';
+import { loadStoredProfile } from '../identity/profile/repository.js';
+import { resolvePresentation, resolvedProfileFor, type ResolvedProfile } from '../identity/profile/resolver.js';
+import { defaultPresentationInstruction, presentationInstruction, privatePresentationContext } from '../identity/profile/presentation.js';
+import { profileMetric } from '../identity/profile/metrics.js';
+import { enterProfileIsolation, sanitizeToolArguments, scrubManagementEvent, scrubProfileData } from '../identity/profile/isolation.js';
 
 const now=()=>new Date().toISOString();
 // Recent rounds continue the conversation; each earlier answer and the history as a whole stay bounded (#333).
@@ -102,6 +107,8 @@ export class ManagementAgent {
   // The names behind a Feishu private chat or timer message (#1360): who the private chat is with, which timer sent it.
   sourceNames?:(conversation:string,source:string)=>Json|Promise<Json>;
   sourceVersion?:(conversation:string)=>number|Promise<number>;
+  // Trusted check that a Feishu-origin private turn still has its inbox row, owner, active binding and recipient.
+  profileEligible?:(actor:ActorContext,conversation:string,input:Json,originKind:string)=>boolean|Promise<boolean>;
   incomingMessages?:(actor:ActorContext,conversation:string,input:Json,id:string)=>TurnMessages|undefined|Promise<TurnMessages|undefined>;
   incomingHistory?:(message:string)=>Json[]|Promise<Json[]>;
   mediaTurn?:(actor:ActorContext,conversation:string,input:Json,computers:MediaComputer|undefined,guard:()=>void,imageInput?:()=>boolean)=>MediaTurn|undefined|Promise<MediaTurn|undefined>;
@@ -385,7 +392,9 @@ export class ManagementAgent {
     return result;
   }
   event(message:string,type:string,data:unknown):void{
-    const text=JSON.stringify(traceClean(data));
+    // User-visible reply/text events stay intact for the user's own 1:1 conversation (personalization must show);
+    // every other persisted event is scrubbed while the private turn's isolation context is active.
+    const text=JSON.stringify(traceClean(scrubManagementEvent(type,data)));
     void this.queue(message,async()=>{
       await this.store.pg.sql`INSERT INTO management_events(message_id,type,data,created_at) VALUES(${message},${type},${text},now())`;
     }).catch(error=>{console.error('[management] event not recorded:',error instanceof Error?error.message:error);});
@@ -397,7 +406,7 @@ export class ManagementAgent {
    * reader that sees the turn end also sees why; only from `from` when given.
    */
   private end(message:string,state:string,event:[string,unknown]|null,from?:string[]):Promise<boolean>{
-    const recorded=event?{type:event[0],data:JSON.stringify(traceClean(event[1]))}:undefined;
+    const recorded=event?{type:event[0],data:JSON.stringify(traceClean(scrubProfileData(event[1])))}:undefined;
     return this.queue(message,()=>setMessageState(this.store,message,state,from,recorded));
   }
   /** Ends a turn. Like its events, this is bookkeeping that the authorization of whoever started the turn does not gate. */
@@ -476,8 +485,9 @@ export class ManagementAgent {
     let omitted=0;while(projectedHistory.length>1&&Buffer.byteLength(JSON.stringify(projectedHistory))>historyBytes){projectedHistory.shift();omitted++;}
     return {...projected,...(omitted?{earlier_rounds_omitted:omitted}:{})};
   }
-  /** `timer` marks a message sent by one of the user's chat timers (#330); `eventSubscription` marks a strict read-only event subscription callback (#159). */
-  async send(base:ActorContext,conversationId:string,input:Json,options:{timer?:boolean;eventSubscription?:boolean}={}):Promise<Json>{
+  /** `timer` marks a message sent by one of the user's chat timers (#330); `eventSubscription` marks a strict read-only event subscription callback (#159).
+   * `origin` is supplied by the trusted server caller, never by the client, and is persisted as origin_kind. */
+  async send(base:ActorContext,conversationId:string,input:Json,options:{timer?:boolean;eventSubscription?:boolean;origin?:'web'|'feishu'|'timer'}={}):Promise<Json>{
     const boardContextSchema=obj({
       project_id:{...str,maxLength:64},
       extension_slug:{anyOf:[{type:'null'},{...str,maxLength:32}]},
@@ -507,6 +517,11 @@ export class ManagementAgent {
       if(row.scope!==`project:${String(bc.project_id)}`)fail(400,'board_context_scope_mismatch','board_context');
       if(Buffer.byteLength(JSON.stringify(bc),'utf8')>8192)fail(400,'board_context_too_large','board_context');
     }
+    const originKind=options.origin==='feishu'?'feishu_private'
+      :options.origin==='timer'||options.timer?'timer'
+      :options.eventSubscription?'event_subscription'
+      :options.origin==='web'?(String(row.scope).startsWith('project:')?'project_private':'web_private')
+      :'legacy_unknown';
     const inputHash=parameterHash(input),sql=this.store.pg.sql;
     // A source message is answered once: the same input replays its message, a different one is refused. The unique
     // (conversation_id, source_message) decides between two sends of it at once.
@@ -529,8 +544,8 @@ export class ManagementAgent {
     // that is going away (#56): the insert waits for a deletion in progress and then finds nothing to write to.
     const inserted=await this.store.pg.transaction(async tx=>{
       if(!(await tx`SELECT 1 FROM management_conversations WHERE id=${conversationId} AND deleted_at IS NULL FOR SHARE`).length)return fail(404,'conversation_not_found');
-      const rows=await tx`INSERT INTO management_messages(id,conversation_id,source_message,input,state,authorization_revision,created_at,updated_at,input_hash)
-        VALUES(${id},${conversationId},${String(input.source_message)},${JSON.stringify(input)},${deferred?'queued':'pending'},${actor.authorization_revision},${time},${time},${inputHash})
+      const rows=await tx`INSERT INTO management_messages(id,conversation_id,source_message,input,state,authorization_revision,created_at,updated_at,input_hash,origin_kind)
+        VALUES(${id},${conversationId},${String(input.source_message)},${JSON.stringify(input)},${deferred?'queued':'pending'},${actor.authorization_revision},${time},${time},${inputHash},${originKind})
         ON CONFLICT (conversation_id,source_message) DO NOTHING RETURNING id`;
       // What the message binds is bound in the message's own transaction: a refusal takes the message with it (#56).
       if(rows.length)await bindResources(tx,actor.principal_id,conversationId,String(rows[0]!.id),Array.isArray(input.attachments)?input.attachments as string[]:[]);
@@ -580,9 +595,10 @@ export class ManagementAgent {
   /** Web console messages kept by a safe shutdown continue under their author's web actor once nothing is paused. */
   async resumeWeb():Promise<void>{
     if(safeShutdown.pausing||this.store.isClosed)return;
-    for(const row of await this.store.pg.sql`SELECT m.id,m.conversation_id,m.source_message,c.principal_id,c.tenant_id FROM management_messages m
+    for(const row of await this.store.pg.sql`SELECT m.id,m.conversation_id,m.source_message,m.origin_kind,c.principal_id,c.tenant_id FROM management_messages m
       JOIN management_conversations c ON c.id=m.conversation_id AND c.deleted_at IS NULL WHERE m.state IN ('paused','queued') ORDER BY m.created_at,m.seq`){
-      if(messageSourceKind(row.source_message)!=='web_console')continue;
+      // Only server-recorded web/project console origins resume as web; forged source prefixes or timers/chats never do.
+      if(!['web_private','project_private'].includes(String(row.origin_kind)))continue;
       try{await this.resume(resolvePrincipalActor(this.store,String(row.principal_id),String(row.tenant_id),undefined,'web'),String(row.conversation_id),String(row.id));}
       catch(error){await this.finish(String(row.id),'interrupted',['error',{error:(error as any)?.code??'management_resume_failed'}],['paused','queued']);}
     }
@@ -636,11 +652,31 @@ export class ManagementAgent {
     // The synchronous checks below read the message's state from memory, as this process writes it (start() forgets it).
     const states=managementTurnStates(this.store);await states.watch(id);
     const incoming=await this.incomingMessages?.(actor,conversation,input,id);
+    // Turn provenance is recorded by the trusted server caller when the message is inserted; clients never supply it.
+    const [originRow]=await this.store.pg.sql`SELECT origin_kind FROM management_messages WHERE id=${id}`;
+    const originKind=String(originRow?.origin_kind??'legacy_unknown');
+    const principalRow=this.store.directory.principal(actor.principal_id);
+    const profileUserId=principalRow?.kind==='human'&&principalRow.user_id?String(principalRow.user_id):'';
+    let profileSnapshot:ResolvedProfile|null=null;
+    let profileInjected=false;
+    let profileSensitiveValues:string[]=[];
+    let profileContextKeySuffix='';
+    let effectivePresentation=resolvePresentation(this.store,profileUserId,[],{});
     // The source's version as last read: the steering session compares it synchronously, and every guard reads it again.
     let sourceVersion:number|undefined;
     const guard=async()=>{
       assertCurrent(base);assertCurrent(actor);
       if(signal.aborted||(await this.store.pg.sql`SELECT state FROM management_messages WHERE id=${id}`)[0]?.state==='stopped')fail(409,'management_stopped');
+      // A profile that was cleared, disabled or had a field removed advances privacy_epoch: an in-flight turn holding the
+      // old injected context stops at its next model request, tool call, streamed token or resume guard.
+      if(profileInjected){
+        let currentEpoch=0n;
+        try{
+          const epochRows=await this.store.pg.sql`SELECT privacy_epoch FROM user_profiles WHERE user_id=${profileUserId}`;
+          currentEpoch=epochRows.length?BigInt(epochRows[0]!.privacy_epoch as number|string):0n;
+        }catch{ fail(503,'profile_unavailable'); }
+        if(!profileSnapshot||currentEpoch!==profileSnapshot.privacyEpoch)fail(409,'profile_privacy_changed');
+      }
       await this.conversation(base,conversation);
       await this.sourceGuard?.(base,conversation,input);
       incoming?.check();
@@ -652,6 +688,41 @@ export class ManagementAgent {
     const [conversationRow]=await this.store.pg.sql`SELECT * FROM management_conversations WHERE id=${conversation} AND deleted_at IS NULL`;
     if(!conversationRow)return;
     const row:Row|undefined=oldRow(conversationRow);
+    // Profile eligibility uses the server-recorded origin plus the current active human principal and conversation owner.
+    // Only a verified private interactive management turn qualifies; timers, titles, group/project roles, own tasks,
+    // diagnostics, subagents and legacy unknown rows never do.
+    const profileOriginKind=['web_private','project_private','feishu_private'].includes(originKind);
+    const activePerson=!!profileUserId&&this.store.directory.activePerson(actor.principal_id);
+    let profileEligible=profileOriginKind&&activePerson&&!!row&&String(row.principal_id)===actor.principal_id;
+    if(profileEligible&&originKind==='feishu_private'){
+      try{profileEligible=!!(this.profileEligible&&await this.profileEligible(actor,conversation,input,originKind));}
+      catch{profileEligible=false;}
+    }
+    const visibleRepositories=profileEligible?this.service.projects(actor).map(id=>String(id)):[];
+    if(profileEligible&&profileUserId){
+      try{
+        const stored=await loadStoredProfile(this.store,this.store.pg.sql,profileUserId);
+        const resolved=resolvedProfileFor(this.store,profileUserId,visibleRepositories,stored);
+        if(resolved.hasProfile){
+          profileSnapshot=resolved;profileInjected=true;effectivePresentation=resolved.presentation;
+          const explicit=stored.profile;
+          profileSensitiveValues=[...new Set([
+            ...(explicit.address?[explicit.address]:[]),
+            ...(explicit.background?[explicit.background]:[]),
+            ...(explicit.focus?.topics??[]),
+            ...(explicit.focus?.repository_ids??[]),
+          ].filter((value):value is string=>typeof value==='string'&&value.length>0))];
+          profileContextKeySuffix=':profile:'+resolved.revision.toString()+':'+resolved.privacyEpoch.toString();
+          profileMetric('profile_injection_total',{outcome:'injected',language:resolved.presentation.language,detail:resolved.presentation.detail});
+        }else profileMetric('profile_injection_total',{outcome:'none'});
+      }catch{
+        // A storage or key failure falls back to no profile for a new turn; never assume an unconfigured profile.
+        profileSnapshot=null;profileInjected=false;profileSensitiveValues=[];profileContextKeySuffix='';
+        profileMetric('profile_injection_total',{outcome:'fallback_unavailable'});
+      }
+    }
+    // Without an injected profile the private turn keeps the default presentation (zh-CN, standard detail).
+    effectivePresentation=profileSnapshot?.presentation??resolvePresentation(this.store,profileUserId,visibleRepositories,{});
     const tenant=String(row?.tenant_id??''),fence=personFence(this.store,actor.principal_id,tenant);
     const conversationNow=()=>this.conversationNow(base,row??fail(404,'conversation_not_found'));
     // A super administrator decides start requests (#933) here as on 待处理: in their private chat they answer its notice. While
@@ -830,10 +901,11 @@ export class ManagementAgent {
     const skillsRead=new Set<string>();
     const recentTools=new RecentToolTracker(20);
     let untrustedCheckout=false;
-    let effectiveSystem='';
+    let baseSystem='';
     let activeModel:AgentModel|undefined;
     let activeRoleRow:Row|undefined;
     const quiet=async(args:unknown)=>{
+      args=sanitizeToolArguments(args,String(input.content??''));
       await guard();const callId=randomId();this.event(id,'tool_call',{name:staySilentName,call_id:callId,arguments:args});
       const result=staySilent(args,mustReply);if(!result.error)silence=String(result.reason);
       this.event(id,result.error?'tool_error':'tool_result',{name:staySilentName,call_id:callId,...result.error?result:{result}});
@@ -853,6 +925,9 @@ export class ManagementAgent {
     };
     const executeRaw=async(name:string,args:any,callId:string,ownTaskId?:string):Promise<any>=>{
       if(readOnly&&!READ_ONLY_MANAGEMENT_SUBSCRIPTION_TOOLS.has(name))fail(403,'tool_not_allowed');
+      // Do not let the model copy private profile free text into shared write tools or persisted tool events unless the
+      // person's current message explicitly contains that value (intentional sharing in this turn).
+      args=sanitizeToolArguments(args,String(input.content??''));
       if(name===sendMessageName&&!backgroundTurn&&!ownTaskId)return progress(args);
       // Providers may reuse a tool id in later model turns. Progress needs an id unique to this invocation.
       const eventCallId=randomId();
@@ -866,7 +941,7 @@ export class ManagementAgent {
             store:this.store,
             idempotencyScope:'management_assistant:'+id,
             extraSecrets:redactor.values,
-            snapshot:()=>({
+            snapshot:()=>scrubProfileData({
               source_kind:'management_assistant',
               untrusted_context:untrustedCheckout,
               repository_id:scopedRepoId,
@@ -875,13 +950,19 @@ export class ManagementAgent {
                 channel:actor.channel,
                 accessible_projects:this.service.projects(actor).length,
                 timer,
+                profile_presentation:{
+                  injected:profileInjected,
+                  revision:profileSnapshot?profileSnapshot.revision.toString():'0',
+                  language:effectivePresentation.language,
+                  detail:effectivePresentation.detail,
+                },
               },
               role:{
                 role_id:managementAssistant,
                 role_name:activeRoleRow?.name?String(activeRoleRow.name):managementAssistant,
                 kind:'service',
                 role_revision:activeRoleRow?.revision==null?null:Number(activeRoleRow.revision),
-                system_prompt:effectiveSystem,
+                system_prompt:baseSystem,
                 administrator_prompt:activeRoleRow?.prompt?String(activeRoleRow.prompt):null,
                 permissions:permissions(),
                 offered_tools:turnTools.map(t=>t.function.name),
@@ -992,7 +1073,7 @@ export class ManagementAgent {
         const administratorPrompt = role?.prompt;
         // Users with started projects, unstarted installed repositories they administer, or super-admin access can talk to the assistant.
         if(!this.service.projects(actor).length&&!(await this.service.pendingRepositories(actor)).length&&!deciding&&this.service.user(actor).role!=='super_admin'){
-          this.event(id,'reply',{text:await noProjectsReply(this.store,actor.principal_id),authority:'current authorization'});
+          this.event(id,'reply',{text:await noProjectsReply(this.store,actor.principal_id,effectivePresentation.language),authority:'current authorization'});
           await guard();await this.finish(id,'completed',['done',{state:'completed'}]);return;
         }
         // The turn runs on the person's computer: start taking it now, while the request is put together (#1254).
@@ -1005,18 +1086,25 @@ export class ManagementAgent {
         modelImageInput=model.capabilities?.image_input!==false;
         const sshTargets=!readOnly&&computerOffered?managementSshTargets().map(toAssistantSshTarget):[];
         const secretProjects=readOnly?[]:managementSecretsProjects();
-        const system = managementSystemPrompt({
+        baseSystem = managementSystemPrompt({
           githubWrite: !readOnly && permitsTool(permissions(), 'github_write'),
           timer, eventSubscription, media: !!media, attachments: attachmentsOffered, incoming: !!incoming, schedules: !!schedules, groupTimers: !!groupTimers, subscriptions: !!subscriptions,
           cardTurn: !!cardTurn, replyTarget: !!replyTarget,
           computerOffered: !readOnly && computerOffered, sshTargets, secretProjects, projectTools: !readOnly && offeredProjectToolTools.length > 0,
           skills: resolvedSkills.skills, nativeServiceSkills, feedbackEnabled, administratorPrompt,
         });
-        effectiveSystem=system;
+        // Separate trusted enum instruction from untrusted free-text context. Free text is offered only on the steering
+        // (Pi) harness whose private per-revision workspace can hold it; other harnesses keep the enum policy only.
+        const privateContextText=profileInjected&&steersServiceTurns(String(role!.harness))?privatePresentationContext(effectivePresentation,redactor):null;
+        enterProfileIsolation({injected:profileInjected,values:profileSensitiveValues,projection:privateContextText,
+          revision:profileSnapshot?profileSnapshot.revision.toString():'0',privacyEpoch:profileSnapshot?profileSnapshot.privacyEpoch.toString():'0',
+          language:effectivePresentation.language,detail:effectivePresentation.detail});
+        const system = baseSystem + '\n\n' + presentationInstruction(effectivePresentation);
+        const profileContextField:Record<string,unknown>=privateContextText?{private_presentation_context:privateContextText}:{};
         // The source version this context reflects; an edit after it starts a Pi turn again.
         const contextVersion=await this.sourceVersion?.(conversation);sourceVersion=contextVersion;
         const secretProjectsContext=(list:readonly AssistantSecretProject[])=>list.map(p=>({id:p.id,full_name:p.full_name,console_path:projectSecretsConsolePath(p.id)}));
-        const context={...await this.context(base,conversation,id,input.content),...(input.board_context?{board_context:input.board_context}:{}),...(readOnly?{}:await pendingRequests()),...(sshTargets.length?{ssh_targets:sshTargets}:{}),...(secretProjects.length?{secret_projects:secretProjectsContext(secretProjects)}:{}),recent_tool_results:await resultFiles.recent()};
+        const context={...await this.context(base,conversation,id,input.content),...(input.board_context?{board_context:input.board_context}:{}),...profileContextField,...(readOnly?{}:await pendingRequests()),...(sshTargets.length?{ssh_targets:sshTargets}:{}),...(secretProjects.length?{secret_projects:secretProjectsContext(secretProjects)}:{}),recent_tool_results:await resultFiles.recent()};
         const turnSpec:import('../agent/runtime.js').AgentSpec<unknown>={resultSession:resultFiles,store:this.store,task:{id,repository_id:null,service_role_id:managementAssistant,kind:'management.agent',conversation_id:conversation,source_message:input.source_message},redactor,guard,
           model,executionSignal:signal,
           ...(!readOnly&&computerOffered?{assistantSsh:managementSshProvider,assistantSecrets:managementSecretsProvider}:{}),
@@ -1032,9 +1120,11 @@ export class ManagementAgent {
           system,
           prompt:JSON.stringify(context),tools:turnTools,
           adapter:async(services)=>{
-            // An own task works its question through on the same driver, in a session of its own (#312).
+            // An own task works its question through on the same driver, in a session of its own (#312). It never
+            // inherits private profile context, but keeps the fixed default presentation policy (zh-CN, standard).
+            const defaultOwnPresentation = defaultPresentationInstruction();
             ownHost={owner:{service_role_id:managementAssistant,kind:'management',owner_id:conversation,principal_id:actor.principal_id,fence:String(actor.authorization_revision)},
-              system,tools:()=>tools.filter(t=>t.function.name!==feishuCardToolName&&t.function.name!==replyTargetToolName&&t.function.name!==PREPARE_PERSONAL_PR_MERGE_TOOL_NAME),execute,check:guard,redact:value=>redactor.text(value),
+              system:baseSystem+'\n\n'+defaultOwnPresentation,tools:()=>tools.filter(t=>t.function.name!==feishuCardToolName&&t.function.name!==replyTargetToolName&&t.function.name!==PREPARE_PERSONAL_PR_MERGE_TOOL_NAME),execute,check:guard,redact:value=>redactor.text(value),
               run:async input=>serviceHarnessTurn({...turnSpec,system:input.system,prompt:input.prompt,tools:input.tools,guard:input.check,
                 ...(!readOnly&&computerOffered?{
                   assistantSsh:{...managementSshProvider,subject:managementSshProvider.subject+':own:'+input.scope,verify:input.check,live:()=>managementSshProvider.live()&&!ownTaskStopped(this.store,input.scope)},
@@ -1042,7 +1132,7 @@ export class ManagementAgent {
                 }:{}),
                 execute:async(name,args)=>execute(name,args,'harness:'+randomId(),input.scope)} as import('../agent/runtime.js').AgentSpec<string>,services,role!,computer,conversation+':'+fence+':'+input.scope,toolImages)};
             // The request context, rebuilt after its source changed (an edited message).
-            const currentContext=async()=>{replyTarget?.reset();cardTurn?.reset();const liveSsh=!readOnly&&computerOffered?managementSshTargets().map(toAssistantSshTarget):[];const liveSecrets=readOnly?[]:managementSecretsProjects();return JSON.stringify({...await this.context(base,conversation,id,input.content),...(input.board_context?{board_context:input.board_context}:{}),...(readOnly?{}:await pendingRequests()),...(liveSsh.length?{ssh_targets:liveSsh}:{}),...(liveSecrets.length?{secret_projects:secretProjectsContext(liveSecrets)}:{}),recent_tool_results:await resultFiles.recent()});};
+            const currentContext=async()=>{replyTarget?.reset();cardTurn?.reset();const liveSsh=!readOnly&&computerOffered?managementSshTargets().map(toAssistantSshTarget):[];const liveSecrets=readOnly?[]:managementSecretsProjects();return JSON.stringify({...await this.context(base,conversation,id,input.content),...(input.board_context?{board_context:input.board_context}:{}),...profileContextField,...(readOnly?{}:await pendingRequests()),...(liveSsh.length?{ssh_targets:liveSsh}:{}),...(liveSecrets.length?{secret_projects:secretProjectsContext(liveSecrets)}:{}),recent_tool_results:await resultFiles.recent()});};
             // On a steering driver (Pi) the turn streams its text, merges messages that arrive meanwhile, starts again after an
             // edit and may end through stay_silent for a timer or event subscription (#1253); the other harnesses ignore this.
             // Not the progress messages above (#435): what the Pi session itself does, as steps of this turn (#1296).
@@ -1051,7 +1141,7 @@ export class ManagementAgent {
               incoming,merged:batch=>{mustReply||=batch.direct;},source:{version:()=>sourceVersion,prompt:currentContext,seen:contextVersion},...(backgroundTurn?{silence:quiet}:{}),
               progress:piSteps.record,resume:resumed,pausable:!backgroundTurn};
             let message:string;
-            try{message=await serviceHarnessTurn({...turnSpec,execute:async(name,args)=>execute(name,args,'harness:'+randomId())} as import('../agent/runtime.js').AgentSpec<string>,services,role!,computer,conversation+':'+fence,toolImages,control);}
+            try{message=await serviceHarnessTurn({...turnSpec,execute:async(name,args)=>execute(name,args,'harness:'+randomId())} as import('../agent/runtime.js').AgentSpec<string>,services,role!,computer,conversation+':'+fence+profileContextKeySuffix,toolImages,control);}
             finally{piSteps.close();}
             // Inputs the answer did not take in are queued again before the turn completes, so they keep their place in the chat.
             await guard();await incoming?.finish();
@@ -1083,7 +1173,7 @@ export class ManagementAgent {
       else if(!stopped){
         const code=error instanceof HttpError||error instanceof TaskError?error.code:'management_agent_failed';
         // Service role configuration gaps are actionable by an administrator: say where to fix them.
-        const notice=code.startsWith('service_role_')?(error instanceof TaskError&&error.detail)||managementFailure(code):undefined;
+        const notice=code.startsWith('service_role_')?(error instanceof TaskError&&error.detail)||managementFailure(code,effectivePresentation.language):undefined;
         // Without a notice, the reason (for example no model output for 90 seconds through every retry) explains the failure.
         const detail=!notice&&error instanceof TaskError&&error.detail?redactor.text(error.detail):undefined;
         await this.finish(id,'failed',['error',{error:code,...(notice?{notice}:{}),...(detail?{detail}:{})}]);

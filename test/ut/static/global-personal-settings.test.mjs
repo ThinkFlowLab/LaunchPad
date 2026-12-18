@@ -223,6 +223,7 @@ test('Personal Settings keeps only pure personal items for every role and moves 
         ['身份与权限', '#/identity'],
         ['我的 Skill', '#/me/skills'],
         ['个人代理与授权', '#/me/delegates'],
+        ['个人画像', '#/identity/profile'],
         ['我的飞书', '#/identity/feishu'],
         ['个人助手记忆', '#/identity/memory'],
         ['Agent API 与令牌', '#/identity/agent-tokens'],

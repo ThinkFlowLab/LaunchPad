@@ -65,6 +65,14 @@ export async function concurrencyAvailable(sql: Queryable, scopes: BudgetScope[]
   return true;
 }
 
+/** Gives back one of this minute's notification slots (used when a claim defers before any remote request). */
+export async function releaseNotificationSlot(sql: Queryable, scopes: BudgetScope[], plan: Plan, at: number): Promise<void> {
+  const minute = Math.floor(at / 60000), category = categoryOf(plan);
+  for (const s of scopes) await sql`UPDATE schedule_notification_slots SET used = used - 1 WHERE scope=${s.scope} AND scope_id=${s.id} AND minute=${minute} AND used > 0`;
+  for (const s of scopes) await sql`UPDATE schedule_usage SET notifications = GREATEST(notifications - 1, 0)
+    WHERE scope=${s.scope} AND scope_id=${s.id} AND category=${category} AND day=${Math.floor(at / 86400000)} AND notifications > 0`;
+}
+
 /** Takes one of this minute's notification slots in every scope, or none; the caller holds the scopes' locks. */
 export async function notificationSlot(sql: Queryable, scopes: BudgetScope[], plan: Plan, now: number): Promise<boolean> {
   const minute = Math.floor(now / 60000), category = categoryOf(plan);

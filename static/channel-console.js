@@ -39,12 +39,14 @@ function personalSettingsNav() {
   const activeKey = /^#\/identity\/agent-tokens(?:$|\?|\/)/.test(hash) ? 'agent-tokens'
     : /^#\/(?:me|identity)\/skills(?:$|\?|\/)/.test(hash) ? 'skills'
     : /^#\/(?:me|identity)\/delegates(?:$|\?|\/)/.test(hash) ? 'delegates'
+    : /^#\/identity\/profile(?:$|\?|\/)/.test(hash) ? 'profile'
     : /^#\/identity\/memory(?:$|\?|\/)/.test(hash) ? 'memory'
     : /^#\/identity\/feishu(?:$|\?|\/)/.test(hash) ? 'feishu' : 'identity';
   const items = [
     ['identity', '#/identity', t('nav.identity')],
     ['skills', '#/me/skills', t('nav.personal_skills')],
     ['delegates', '#/me/delegates', t('nav.personal_delegates')],
+    ['profile', '#/identity/profile', t('nav.profile')],
     ['feishu', '#/identity/feishu', t('nav.feishu')],
     ['memory', '#/identity/memory', t('nav.personal_memory')],
     ['agent-tokens', '#/identity/agent-tokens', t('nav.agent_tokens_personal')],

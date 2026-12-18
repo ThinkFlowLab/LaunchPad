@@ -18,6 +18,7 @@ import { startServiceHarnessTurn, withServiceHarnessTurn } from '../service-role
 import {configuredRedactor} from '../core/redaction.js';
 import {progressText,serviceProgressReader,type ServiceProgress} from './service-progress.js';
 import {isPaused,maintenanceResumeMessage,safeShutdown} from '../maintenance/safe-shutdown.js';
+import {scrubProfileData} from '../identity/profile/isolation.js';
 
 /** Incremental session feeding hooks for persistent group Pi sessions (#1508):
  * warm turns feed only messages and edit/recall notices since the persisted cursor, while missing session files
@@ -80,7 +81,7 @@ export async function serviceHarnessTurn(
  spec={...spec,task:{...spec.task,id:turnId,service_session_id:binding}};
  const workspaceId=digest('workspace:'+binding).slice(0,48);
  const save=(value:Record<string,any>)=>{
-  state=spec.redactor.clean(value);
+  state=scrubProfileData(spec.redactor.clean(value));
   const encoded=JSON.stringify(state);
   writes.write(()=>withServiceHarnessTurn(spec.store,binding,turnId,async()=>{
    await spec.store.pg.sql`UPDATE service_harness_sessions SET state=${encoded},updated_at=${Date.now()} WHERE id=${binding}`;

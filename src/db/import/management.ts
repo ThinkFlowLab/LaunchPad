@@ -53,7 +53,7 @@ const columns: Record<string, string[]> = {
   management_commands: ['id', 'principal_id', 'tenant_id', 'project_id', 'channel', 'operation', 'target', 'arguments', 'expected_revision', 'idempotency_key',
     'parameter_hash', 'authorization_revision', 'execution_fence', 'source_conversation', 'source_message', 'state', 'result', 'before_revision', 'after_revision', 'created_at', 'updated_at'],
   management_conversations: ['id', 'principal_id', 'tenant_id', 'scope', 'created_at', 'title', 'title_revision', 'topic_key'],
-  management_messages: ['id', 'conversation_id', 'source_message', 'input', 'state', 'authorization_revision', 'created_at', 'updated_at', 'input_hash'],
+  management_messages: ['id', 'conversation_id', 'source_message', 'input', 'state', 'authorization_revision', 'created_at', 'updated_at', 'input_hash', 'origin_kind'],
   management_events: ['sequence', 'message_id', 'type', 'data', 'created_at'],
   onboarding_sessions: ['id', 'repository_id', 'conversation_id', 'state', 'questions', 'created_by', 'created_at', 'updated_at', 'closed_by', 'closed_at'],
   onboarding_plans: ['id', 'session_id', 'repository_id', 'version', 'plan', 'message_id', 'created_by', 'created_at'],
@@ -64,7 +64,7 @@ const columns: Record<string, string[]> = {
 };
 /** Columns a file may lack (added by later SQLite versions); they import as NULL. */
 const later: Record<string, string[]> = {
-  management_messages: ['input_hash'], management_conversations: ['title', 'title_revision', 'topic_key'], onboarding_requests: ['summary'],
+  management_messages: ['input_hash', 'origin_kind'], management_conversations: ['title', 'title_revision', 'topic_key'], onboarding_requests: ['summary'],
   app_manifest_states: ['scope_owner_id', 'return_path'],
 };
 
@@ -76,6 +76,7 @@ function read(source: DatabaseSync, entry: typeof tables[number]): ImportedTable
   for (const raw of found) {
     const row: Record<string, unknown> = Object.fromEntries([...columns[entry.table]!, ...(entry.seq ? ['seq'] : [])].map(column => [column, raw[column]]));
     for (const column of later[entry.table] ?? []) row[column] ??= null;
+    if (entry.table === 'management_messages') row.origin_kind ??= 'legacy_unknown';
     if (entry.table === 'app_manifest_states') row.mode ??= 'onboarding';
     const reason = convert(entry.table, row, entry.times, entry.optionalTimes ?? []);
     if (reason) skipped.push({ row: entry.key.map(column => String(row[column])).join(':'), reason });

@@ -71,7 +71,7 @@ export class ScheduleService {
     await sql`INSERT INTO schedule_audit(project_id,resource_id,initiator,actor_id,authorization_revision,revision,source,action,detail,created_at)
       VALUES(${row.project_id},${row.id},${initiator ?? null},${execution ?? null},${authorizationRevision},${row.revision ?? 0},${source},${action},${JSON.stringify(detail)},${this.clock()})`;
   }
-  async destination(id: string, project: string): Promise<{ row: Row; event: ChannelEvent }> {
+  async destination(id: string, project: string): Promise<{ row: Row; event: ChannelEvent; profileRecipientId: string | null }> {
     const row = await channelGet(this.store, 'SELECT * FROM channel_outbox WHERE id=? AND state=\'registered\'', id);
     if (!row) return fail(403, 'schedule_destination_unavailable');
     const payload = this.store.secrets.open(row.payload, 'channel-outbox:' + row.id), protection = payload.protection as Json;
@@ -80,6 +80,7 @@ export class ScheduleService {
     await this.channels.sourceNow(event);
     const tenant = this.store.directory.project(project)?.tenant_id;
     if (!tenant) return fail(403, 'schedule_destination_project_mismatch');
+    let profileRecipientId: string | null = null;
     if (event.chat_type === 'group') await this.channels.groupDestination(event, project);
     else {
       // A recipient's present read access is separate from a service schedule's execution rights.
@@ -88,8 +89,11 @@ export class ScheduleService {
       const connector = event.connector_id + ':' + event.app_id;
       if (!this.store.directory.identities(recipient.principal_id).some(i => i.provider === 'feishu' && i.connector === connector && i.external_tenant === event.actor_tenant &&
         i.external_actor === event.actor_id && i.status === 'active')) fail(403, 'schedule_destination_binding_revoked');
+      // Only a verified private-chat owner with an active human account can carry a personal quiet-hours policy.
+      const user = this.store.directory.userOfPrincipal(recipient.principal_id);
+      profileRecipientId = user && user.active ? String(user.id) : null;
     }
-    return { row, event };
+    return { row, event, profileRecipientId };
   }
   private grants(actor: ActorContext, plan: Plan, project: string, existing?: Row): Row {
     const required = this.required(plan.workflow);
