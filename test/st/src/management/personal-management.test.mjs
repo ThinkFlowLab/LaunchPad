@@ -266,16 +266,18 @@ test('private history cleanup erases management text and snapshots, including a 
   f.modelState.respond=async(body,res)=>reply(res,'private-cleanup-derived');
   const first=await im(f,'private-cleanup-original');assert.equal(first.row.state,'completed');
   let chat=(await channelGet(f.h.store, "SELECT * FROM channel_chats WHERE chat_id='oc_private'"));await f.service.ledger.cleanup(chat.id,Date.now(),chat.revision);
-  assert.ok(!copyGet(f.h.store, 'SELECT input FROM management_messages WHERE id=?',first.row.message_id).input.includes('private-cleanup-original'));
+  // A clean removes what a conversation deletion removes (#56): the messages and their events are gone, the model request
+  // bodies are gone, and the conversation is a tombstone nothing reads.
+  assert.equal(copyGet(f.h.store, 'SELECT count(*) n FROM management_messages WHERE id=?',first.row.message_id).n,0);
   assert.equal(copyGet(f.h.store, 'SELECT count(*) n FROM management_events WHERE message_id=?',first.row.message_id).n,0);
-  assert.equal(copyGet(f.h.store, 'SELECT request_snapshot FROM model_requests WHERE conversation_id=?',first.row.conversation_id).request_snapshot,null);
-  assert.equal((await f.admin('/api/management/conversations/'+first.row.conversation_id+'/events')).status,409);
+  assert.equal(copyGet(f.h.store, 'SELECT count(*) n FROM model_requests WHERE conversation_id=? AND request_snapshot IS NOT NULL',first.row.conversation_id).n,0);
+  assert.equal((await f.admin('/api/management/conversations/'+first.row.conversation_id+'/events')).status,404);
   let release;f.modelState.gate=new Promise(r=>release=r);t.after(()=>release());const before=f.requests.length;
   const receipt=await post(f.h,f.id,envelope('private-late-original'));await until(()=>f.requests.length>before);
   const row=(await channelGet(f.h.store, 'SELECT * FROM channel_inbox WHERE id=?',receipt.value.operation_id));
   chat=(await channelGet(f.h.store, 'SELECT * FROM channel_chats WHERE id=?',chat.id));await f.service.ledger.cleanup(chat.id,Date.now(),chat.revision);
   f.modelState.gate=null;release();assert.equal((await finished(f.h,receipt.value.operation_id)).state,'failed');
-  assert.equal(copyGet(f.h.store, 'SELECT request_snapshot FROM model_requests WHERE conversation_id=?',row.conversation_id).request_snapshot,null);
+  assert.equal(copyGet(f.h.store, 'SELECT count(*) n FROM model_requests WHERE conversation_id=? AND request_snapshot IS NOT NULL',row.conversation_id).n,0);
   assert.ok(!JSON.stringify(copyAll(f.h.store, 'SELECT data FROM management_events WHERE message_id=?',row.message_id)).includes('private-cleanup-derived'));
 });
 

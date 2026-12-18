@@ -77,8 +77,14 @@ export const conversationPurgeManifest: readonly PurgeStep[] = [
     await store.pg.sql`DELETE FROM channel_sessions WHERE conversation_id=${conversation_id}`;
   } },
   { table: 'channel_inbox', run: async (store, { conversation_id }) => {
-    // The receipt of a delivered message stays; its link to a conversation that no longer exists goes.
-    await store.pg.sql`UPDATE channel_inbox SET conversation_id=NULL,message_id=NULL WHERE conversation_id=${conversation_id}`;
+    // The receipt of a delivered message stays; its link to a conversation that no longer exists goes. A receipt of a turn
+    // that was still running is settled here, because the channel settles a receipt by its message and that message is
+    // gone; a message that has not started yet keeps its place and starts a new conversation.
+    await store.pg.sql`UPDATE channel_inbox SET
+      state=CASE WHEN message_id IS NOT NULL AND state IN ('running','submitted','merged') THEN 'failed' ELSE state END,
+      error=CASE WHEN message_id IS NOT NULL AND state IN ('running','submitted','merged') THEN 'conversation_deleted' ELSE error END,
+      conversation_id=NULL,message_id=NULL
+      WHERE conversation_id=${conversation_id}`;
   } },
   { table: 'channel_schedules', run: async (store, { conversation_id }) => {
     await store.pg.sql`UPDATE channel_schedules SET conversation_id=NULL WHERE conversation_id=${conversation_id}`;
