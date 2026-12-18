@@ -1252,10 +1252,13 @@
     if (!drawer || drawer.classList.contains('hidden')) return;
     ev.preventDefault();
     const rectWidth = drawer.getBoundingClientRect?.().width;
+    const startWidth = Number.isFinite(rectWidth) && rectWidth > 0 ? rectWidth : clampDrawerWidth(B.drawerWidth);
     B.drawerResize = {
       pointerId: ev.pointerId,
       startX: ev.clientX,
-      startWidth: Number.isFinite(rectWidth) && rectWidth > 0 ? rectWidth : clampDrawerWidth(B.drawerWidth),
+      startWidth,
+      lastApplied: startWidth,
+      moved: false,
       handle,
     };
     drawer.classList.add('resizing');
@@ -1266,20 +1269,26 @@
   function finishDrawerResize(ev) {
     if (!B.drawerResize) return;
     if (ev && B.drawerResize.pointerId != null && ev.pointerId != null && ev.pointerId !== B.drawerResize.pointerId) return;
-    const { handle, pointerId } = B.drawerResize;
+    const { handle, pointerId, moved } = B.drawerResize;
     B.drawerResize = null;
     try { handle?.releasePointerCapture?.(pointerId); } catch (e) { /* already released */ }
     $('#drawer')?.classList?.remove('resizing');
     document.body?.classList?.remove('drawer-resizing');
-    B.drawerWidth = saveDrawerWidth(B.drawerWidth);
-    applyDrawerWidth($('#drawer'), B.drawerWidth);
+    if (moved) {
+      B.drawerWidth = saveDrawerWidth(B.drawerWidth);
+      applyDrawerWidth($('#drawer'), B.drawerWidth);
+    }
   }
   window.addEventListener?.('pointermove', (ev) => {
     if (!B.drawerResize) return;
     if (B.drawerResize.pointerId != null && ev.pointerId != null && ev.pointerId !== B.drawerResize.pointerId) return;
     const next = clampDrawerWidth(B.drawerResize.startWidth + (B.drawerResize.startX - ev.clientX));
-    B.drawerWidth = next;
-    applyDrawerWidth($('#drawer'), next);
+    if (next !== B.drawerResize.lastApplied) {
+      B.drawerResize.moved = true;
+      B.drawerResize.lastApplied = next;
+      B.drawerWidth = next;
+      applyDrawerWidth($('#drawer'), next);
+    }
   });
   window.addEventListener?.('pointerup', finishDrawerResize);
   window.addEventListener?.('pointercancel', finishDrawerResize);
@@ -1294,14 +1303,14 @@
     if (ev.key === 'Escape' && B.drawer) { closeDrawer(); return; }
     const t = ev.target && ev.target.nodeType === 3 ? ev.target.parentElement : ev.target;
     if (!t?.closest?.('[data-drawer-resize]')) return;
-    if (ev.key === 'ArrowLeft') {
+    if (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight') {
       ev.preventDefault();
-      B.drawerWidth = saveDrawerWidth(clampDrawerWidth(B.drawerWidth + 32));
-      applyDrawerWidth($('#drawer'), B.drawerWidth);
-    } else if (ev.key === 'ArrowRight') {
-      ev.preventDefault();
-      B.drawerWidth = saveDrawerWidth(clampDrawerWidth(B.drawerWidth - 32));
-      applyDrawerWidth($('#drawer'), B.drawerWidth);
+      const cur = clampDrawerWidth(B.drawerWidth);
+      const next = clampDrawerWidth(cur + (ev.key === 'ArrowLeft' ? 32 : -32));
+      if (next !== cur) {
+        B.drawerWidth = saveDrawerWidth(next);
+        applyDrawerWidth($('#drawer'), B.drawerWidth);
+      }
     } else if (ev.key === 'Home' || ev.key === '0') {
       ev.preventDefault();
       B.drawerWidth = saveDrawerWidth(DRAWER_DEFAULT_WIDTH);

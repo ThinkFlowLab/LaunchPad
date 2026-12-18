@@ -913,9 +913,16 @@ test('single-repo board supports browser-direct Issue field editing from list an
     // and browser-local iteration / priority fields remain available alongside GitHub sync.
     await expect(drawer.locator('[data-dfield="priority"]')).toBeVisible();
     await expect(drawer.locator('[data-dfield="iteration"]')).toBeVisible();
+    // Editing a local field re-renders the same drawer item while preserving .drawer-scroll position.
     await drawer.locator('[data-dfield="iteration"]').fill('2026-W51');
+    await drawerScroll.evaluate((el) => {
+      el.scrollTop = 180;
+      el.dataset.beforeRerender = '1';
+    });
     await drawer.locator('[data-dfield="iteration"]').blur();
+    await expect.poll(() => drawer.locator('.drawer-scroll').getAttribute('data-before-rerender')).toBeNull();
     await expect(drawer.locator('[data-dfield="iteration"]')).toHaveValue('2026-W51');
+    expect(await drawer.locator('.drawer-scroll').evaluate((el) => el.scrollTop)).toBeGreaterThanOrEqual(150);
     await expect(drawer.locator('[data-ghfield="assignees"]')).toHaveValue('alice, bob');
     await expect(drawer.locator('[data-ghfield="due"]')).toHaveValue('2026-12-20');
     await expect(drawer.locator('[data-ghfield="priority"]')).toHaveValue('priority:P2');

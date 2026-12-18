@@ -80,18 +80,19 @@ function createLocalBoardHarness({ boardItems, repoLabels = ['bug', 'docs', 'pri
   return { localBoard: windowObj.GSBLocalBoard, fetchCalls, storage };
 }
 
-function loadBoardHelpers({ fetchImpl, requestImpl, innerWidth = 1440 } = {}) {
+function loadBoardHelpers({ fetchImpl, requestImpl, innerWidth = 1440, initialStorage = {} } = {}) {
   const code = readFileSync(resolve('public-board/single-repo/static/board.js'), 'utf8');
-  const storage = new Map();
+  const storage = new Map(Object.entries(initialStorage));
   const listeners = new Map();
   const windowListeners = new Map();
   const cssVars = new Map();
+  const scrollEl = { scrollTop: 0 };
   const drawerEl = {
     classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
     style: { setProperty: (k, v) => { cssVars.set(k, String(v)); }, getPropertyValue: (k) => cssVars.get(k) || '' },
     dataset: {},
     innerHTML: '',
-    querySelector: () => null,
+    querySelector: (sel) => (sel === '.drawer-scroll' ? scrollEl : null),
     getBoundingClientRect: () => ({ width: Number(String(cssVars.get('--drawer-width') || '720').replace('px', '')) || 720 }),
   };
   const documentStub = {
@@ -155,7 +156,7 @@ function loadBoardHelpers({ fetchImpl, requestImpl, innerWidth = 1440 } = {}) {
     console,
   };
   vm.runInNewContext(code, sandbox, { filename: 'board.js' });
-  return { board: windowObj.GSBBoard, storage, listeners, windowListeners, cssVars };
+  return { board: windowObj.GSBBoard, storage, listeners, windowListeners, cssVars, scrollEl };
 }
 
 test('GSBLocalBoard preserves lazy loading, derives priority from labels, persists synced overlay until newer snapshot, and never exports PAT', async () => {
@@ -573,4 +574,47 @@ test('single-repo static index.html keeps cache query versions aligned and click
   for (const fn of l2.get('dblclick') || []) fn({ target: handleTarget });
   assert.equal(s2.get('gsb.drawer.width'), '720');
   assert.equal(cv2.get('--drawer-width'), '720px');
+
+  // F1: when saved width (1100px) exceeds narrower viewport cap (1024px -> 962px),
+  // ArrowLeft or click-without-drag must NOT overwrite preference, and first ArrowRight narrows immediately to 930px.
+  const narrow = loadBoardHelpers({ innerWidth: 1024, initialStorage: { 'gsb.drawer.width': '1100' } });
+  const narrowHandle = {
+    nodeType: 1,
+    closest: (sel) => (sel === '[data-drawer-resize]' ? narrowHandle : null),
+    setPointerCapture() {},
+    releasePointerCapture() {},
+  };
+  for (const fn of narrow.listeners.get('pointerdown') || []) fn({ target: narrowHandle, button: 0, pointerId: 2, clientX: 62, preventDefault() {} });
+  for (const fn of narrow.windowListeners.get('pointerup') || []) fn({ pointerId: 2 });
+  assert.equal(narrow.storage.get('gsb.drawer.width'), '1100', 'zero-movement pointer click must preserve stored width');
+  for (const fn of narrow.listeners.get('keydown') || []) fn({ target: narrowHandle, key: 'ArrowLeft', preventDefault() {} });
+  assert.equal(narrow.storage.get('gsb.drawer.width'), '1100', 'ArrowLeft at viewport cap must not overwrite stored wider preference');
+  for (const fn of narrow.listeners.get('keydown') || []) fn({ target: narrowHandle, key: 'ArrowRight', preventDefault() {} });
+  assert.equal(narrow.cssVars.get('--drawer-width'), '930px', 'first ArrowRight at clamped cap must shrink immediately from clamped width');
+  assert.equal(narrow.storage.get('gsb.drawer.width'), '930');
+
+  // F2: re-rendering the same item preserves .drawer-scroll.scrollTop; switching to another item resets scrollTop to 0.
+  const mockBoard = {
+    repo: 'octo/hello',
+    fields: { status: { options: [] }, priority: { options: [] }, iterations: [] },
+    rules: {},
+    facets: { labels: [], repo_labels: [], assignees: [], authors: [], iterations: [] },
+    items: [
+      { id: 'issue:7', kind: 'issue', number: 7, title: 'Seven', url: 'https://github.com/octo/hello/issues/7', state: 'open', labels: [], assignees: [], assignee_names: [], linked: [] },
+      { id: 'issue:8', kind: 'issue', number: 8, title: 'Eight', url: 'https://github.com/octo/hello/issues/8', state: 'open', labels: [], assignees: [], assignee_names: [], linked: [] },
+    ],
+    history: [],
+  };
+  const scrollCtx = loadBoardHelpers({
+    requestImpl: async (url, opts) => (opts?.method === 'POST' ? { board: mockBoard } : (url === '/api/board' ? mockBoard : { body: '', cross_references: [] })),
+  });
+  await scrollCtx.board.openDrawer('issue:7');
+  scrollCtx.scrollEl.scrollTop = 240;
+  for (const fn of scrollCtx.listeners.get('change') || []) {
+    fn({ target: { matches: (sel) => sel === '[data-dfield]', dataset: { dfield: 'iteration' }, value: '2026-W52' } });
+  }
+  await flush();
+  assert.equal(scrollCtx.scrollEl.scrollTop, 240, 'same-item drawer re-render must preserve scrollTop');
+  await scrollCtx.board.openDrawer('issue:8');
+  assert.equal(scrollCtx.scrollEl.scrollTop, 0, 'switching to another item must reset drawer scrollTop to 0');
 });
