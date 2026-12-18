@@ -535,6 +535,8 @@ export class ManagementAgent {
       const [found]=await sql`SELECT principal_id,deleted_at FROM management_conversations WHERE id=${id} FOR UPDATE`;
       if(!found||String(found.principal_id)!==actor.principal_id)return fail(404,'conversation_not_found');
       if(found.deleted_at)return null;
+      // The onboarding flow is retired: nothing writes onboarding_sessions and its conversations answer 410, so no
+      // deletion can strand a flow, and the tombstone keeps the reference a session row still holds.
       // The tombstone first: a send that waits for this row finds a conversation that no longer accepts messages.
       if(!await tombstoneConversation(this.store,id))return null;
       return await purgeConversationRows(this.store,id);

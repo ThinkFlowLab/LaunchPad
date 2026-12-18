@@ -140,3 +140,20 @@ test('a turn that is running is fenced by the deletion of its conversation', asy
   // The control plane still answers.
   assert.equal((await admin('/api/management/conversations')).status, 200);
 });
+
+test('an onboarding session of the retired flow does not stand in the way, and keeps its reference', async t => {
+  const f = await managementFixture(t), { h, admin } = f, sql = h.store.pg.sql;
+  const conversation = (await admin('/api/management/conversations', 'POST', { scope: 'project:101' })).value.conversation.id;
+  const ts = new Date().toISOString();
+  await sql`INSERT INTO onboarding_sessions(id,repository_id,conversation_id,state,created_by,created_at,updated_at)
+    VALUES('session-open','101',${conversation},'open','p1',${ts},${ts})`;
+  // The flow is retired: nothing runs in such a conversation (its scope answers 410 and it is never listed), so the
+  // deletion goes through and the session row is left as it is, pointing at the tombstone.
+  assert.equal((await admin('/api/management/conversations/' + conversation, 'DELETE')).status, 204);
+  assert.equal((await admin('/api/management/conversations/' + conversation)).status, 404);
+  const [row] = await sql`SELECT deleted_at FROM management_conversations WHERE id=${conversation}`;
+  assert.ok(row.deleted_at);
+  const [session] = await sql`SELECT conversation_id,state FROM onboarding_sessions WHERE id='session-open'`;
+  assert.equal(session.conversation_id, conversation);
+  assert.equal(session.state, 'open');
+});
