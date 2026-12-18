@@ -1104,7 +1104,16 @@
             normalized.push(s);
           } else if (s.aggregated && !seenEv.has(s.event)) {
             seenEv.add(s.event);
-            normalized.push({ ...s, branch: filterBranch, aggregated: false, branch_count: 1 });
+            normalized.push({
+              ...s,
+              branch: filterBranch,
+              aggregated: true,
+              branch_scoped: true,
+              branch_count: 1,
+              failure_streak: 0,
+              failing_jobs: [],
+              recent_fail_dates: [],
+            });
           }
         }
       }
@@ -1206,11 +1215,11 @@
       if (isExpanded && canExpand) {
         for (const { sub, dayRunsList, windowTotal } of visibleSubs) {
           const evLabel = EVENT_DESC[sub.event] || sub.event;
-          const isDefBranch = !sub.aggregated && sub.branch === defRef;
+          const isDefBranch = (!sub.aggregated || sub.branch_scoped) && sub.branch === defRef;
           const failDesc = !sub.aggregated && sub.failure_streak > 0 && sub.failing_jobs?.length
             ? ` (${sub.recent_fail_dates?.join('、') || ''} 失败：${sub.failing_jobs.join('、')})`
             : '';
-          const aggDesc = sub.aggregated && !filterBranch
+          const aggDesc = sub.aggregated && !sub.branch_scoped && !filterBranch
             ? `${sub.branch_count > 1 ? ` · 聚合 ${n(sub.branch_count)} 个分支` : ''} · 近 ${win} 天 ${n(windowTotal)} 次`
             : `${isDefBranch ? ' · 默认分支' : ''} · 近 ${win} 天 ${n(windowTotal)} 次`;
           const subNote = `${evLabel}${aggDesc}${failDesc}`;

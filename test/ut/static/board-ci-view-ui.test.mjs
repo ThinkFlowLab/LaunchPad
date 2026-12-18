@@ -340,7 +340,7 @@ test('GSBCiView large-repo defaults collapse calendar & topology, filter empty w
       calendar_30d: cal,
       calendar_overflow: {},
       event_branch_summary: i === 1 ? [
-        { event: 'pull_request', branch: '→ main', aggregated: true, target_branch: 'main', branch_count: 2, total: 2, failure_streak: 1, failing_jobs: [], recent_fail_dates: [] },
+        { event: 'pull_request', branch: '→ main', aggregated: true, target_branch: 'main', branch_count: 2, total: 2, failure_streak: 3, failing_jobs: ['other-pr-job'], recent_fail_dates: ['12/17'] },
         { event: 'workflow_dispatch', branch: 'old-branch', aggregated: false, total: 1, failure_streak: 0, failing_jobs: [], recent_fail_dates: [] },
       ] : [],
     });
@@ -431,13 +431,18 @@ test('GSBCiView large-repo defaults collapse calendar & topology, filter empty w
   const expanded30d = V.render({ status: 'ok', data: ciData }, { key: 'main', ref: 'main', default: true }, { generated_at: '2026-12-18T12:00:00Z' }, { fetchShard: false });
   assert.match(expanded30d, /old-branch/, 'sub-row with runs in 30d window appears when viewing 30d');
 
-  // F4: Switching to branch grouping mode does NOT mislabel a single-branch sub-row as "聚合 N 个分支".
+  // F4 + F6: Switching to branch grouping mode does NOT mislabel a single-branch sub-row as
+  // "聚合 N 个分支" AND does NOT leak repo-wide aggregated PR failure_streak / failing_jobs onto that branch.
   catalog[0].active_branches = [{ branch: 'feat/pr-a', total: 1, success: 1, failure: 0, cancelled: 0, failure_streak: 0, latest_conclusion: 'success' }];
   V.state.groupMode = 'branch';
   V.state.dayWindow = 12;
   const branchModeHtml = V.render({ status: 'ok', data: ciData }, { key: 'main', ref: 'main', default: true }, { generated_at: '2026-12-18T12:00:00Z' }, { fetchShard: false });
-  assert.match(branchModeHtml, /feat\/pr-a/);
-  assert.doesNotMatch(branchModeHtml, /聚合 \d+ 个分支/, 'single-branch sub-row in branch grouping mode must not display aggregated branch count');
+  const subRowMatches = branchModeHtml.match(/<tr class="ci-sub-row"[\s\S]*?<\/tr>/g) || [];
+  assert.equal(subRowMatches.length, 1, 'branch grouping renders the single feat/pr-a PR sub-row');
+  assert.match(subRowMatches[0], /feat\/pr-a/);
+  assert.match(subRowMatches[0], /近 12 天 1 次/);
+  assert.doesNotMatch(subRowMatches[0], /聚合 \d+ 个分支/, 'single-branch sub-row in branch grouping mode must not display aggregated branch count (F4)');
+  assert.doesNotMatch(subRowMatches[0], /连败|other-pr-job|12\/17|ci-mini-tag bad/, 'single-branch sub-row must not leak repo-wide aggregated PR failure streak or failing jobs (F6)');
   V.state.groupMode = 'trigger';
 
   // F2 + F5: Chinese cleanup workflow demotes to 其他任务 even without ASCII separators, and overdue required-gate reflects in top pill!
