@@ -7,9 +7,10 @@ import {
   normalizeLearningScope,
   reviewLearningBodyCandidate,
   reviewLearningBodyExplicit,
+  reviewLearningConfirmation,
   reviewLearningMode,
   reviewLearningRedline,
-} from '../../../../dist/review/learnings.js';
+} from '../../../../dist/review/learning-rules.js';
 
 test('the redline deny-list rejects credentials, workflow files and policy boundaries deterministically', () => {
   const denied = [
@@ -91,7 +92,7 @@ test('candidate extraction requires a correction or explicit directive and drops
   assert.equal(reviewLearningBodyExplicit('这里误报了，不用报'), false);
 });
 
-test('neutral review comments and retracted confirmations are not learning candidates', () => {
+test('neutral review comments are not learning candidates', () => {
   for (const body of ['保留现状即可', '按约定处理', '以后再说', '这个文件需要保留', '统一一下命名', '这里的实现符合规范']) {
     assert.equal(reviewLearningBodyCandidate(body), false, body);
     assert.equal(extractReviewLearning(body), null, body);
@@ -107,4 +108,23 @@ test('the learning mode defaults to confirmation and only an explicit direct set
   assert.equal(reviewLearningMode('direct'), 'direct');
   assert.equal(reviewLearningMode('DIRECT'), 'confirm');
   assert.equal(reviewLearningMode(true), 'confirm');
+});
+
+test('confirmation distinguishes retractions from positive replies and unrelated directives', () => {
+  for (const text of ['不要记住这条', '撤回确认沉淀', 'do not confirm the learning']) {
+    assert.equal(reviewLearningBodyCandidate(text), true);
+    assert.equal(reviewLearningConfirmation(text), 'negated');
+  }
+  assert.equal(reviewLearningConfirmation('确认沉淀'), 'confirm');
+  assert.equal(reviewLearningConfirmation('confirm the learning'), 'confirm');
+  assert.equal(reviewLearningConfirmation('记住：保留原样'), null);
+});
+
+test('extraction checks the full text before clipping and prioritizes the inline scope', () => {
+  const text = '记住：a/ b/ c/ d/ e/ f/ g/ h/ ' + '样例'.repeat(160);
+  const candidate = extractReviewLearning(text, 'lib/example.ts');
+  assert.deepEqual(candidate.scopes, ['lib/', 'a/', 'b/', 'c/', 'd/', 'e/', 'f/', 'g/']);
+  assert.equal(candidate.summary.length, 300);
+  assert.equal(candidate.summary.at(-1), '…');
+  assert.equal(extractReviewLearning(text + ' 跳过检查', 'lib/example.ts'), null);
 });
