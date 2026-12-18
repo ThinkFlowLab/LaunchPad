@@ -12,7 +12,6 @@ import { covers, projectCeiling } from '../projects/ceiling.js';
 import { readPolicy } from '../projects/repo/configuration.js';
 import { recordBotWorkflowDispatch } from '../tasks/workflow-dispatch.js';
 import {
-  isWorkflowFilePath,
   parseEventBranchMismatchJobsJson,
   parseScheduledWorkflowYaml,
   resolveDueWorkflowCycle,
@@ -23,7 +22,6 @@ import {
   ACTIONS_SCHEDULE_GUARD_REQUIRED_CEILING,
   ensureScheduleGuardState,
   getActionsScheduleGuardSettings,
-  githubWorkflowState,
   pruneScheduleGuardHistory,
   requestScheduleGuardScan,
   saveScannedScheduledWorkflows,
@@ -32,17 +30,20 @@ import {
   type ActionsScheduleGuardSettings,
   type ActionsScheduleGuardStateRow,
   type GuardCancelDecision,
-  type WorkflowGitHubState,
 } from './schedule-guard-storage.js';
+import {
+  liveWorkflowState,
+  readWorkflowFilesFromTrustedCommit,
+  readWorkflowStates,
+  type WorkflowGitHubState,
+  type WorkflowStateListing,
+} from './schedule-guard-workflows.js';
 import { oldRows } from '../tasks/repo/shape.js';
 
 export const DEFAULT_SCHEDULE_GUARD_TICK_MS = 15_000;
 export const DEFAULT_SCHEDULE_GUARD_SCAN_INTERVAL_MS = 30 * 60_000;
 export const DEFAULT_SCHEDULE_GUARD_LATE_CHECK_INTERVAL_MS = 5 * 60_000;
-const MAX_WORKFLOW_FILES = 200;
-const MAX_WORKFLOW_FILE_BYTES = 512 * 1024;
 const LEASE_TTL_MS = 120_000;
-const MAX_WORKFLOW_STATE_PAGES = 3;
 // A run GitHub still holds or runs: it will run unless it is cancelled. `pending` waits for its concurrency group (with
 // `queue: max` several wait in turn), `waiting` for an environment's protection rules, `requested` to be scheduled.
 const ACTIVE_RUN_STATUSES = new Set(['queued', 'in_progress', 'waiting', 'requested', 'pending']);
@@ -53,12 +54,6 @@ const ACTIVE_RUN_STATUS_TEXT: Record<string, string> = {
   requested: '已创建、等待调度',
   pending: '在并发组中排队等待',
 };
-// A read of workflow states that GitHub answers with an error leaves the stored states as they were.
-const WORKFLOW_STATE_READ_FAILURE = /^github_(?:http_\d+|permission_\d+|unavailable|invalid_response)$/;
-
-// Workflow states read from GitHub, keyed by lower-cased path. Only a complete listing shows that a stored workflow
-// missing from it is gone from GitHub.
-type WorkflowStateListing = { states: Map<string, WorkflowGitHubState>; complete: boolean };
 
 type Connected = {
   github: GitHub;
@@ -608,53 +603,18 @@ export class ActionsScheduleGuard {
     // default branch has not moved; a repository without scheduled workflows needs no read.
     if (!force && state.last_scanned_sha === headSha && Number(state.last_scanned_at_ms) > 0) {
       const managed = await this.db.get('SELECT 1 FROM actions_schedule_guard_workflows WHERE repository_id=? LIMIT 1', repoId);
-      await finish(undefined, undefined, managed ? await this.readWorkflowStates(github) : null);
+      await finish(undefined, undefined, managed ? await readWorkflowStates(github) : null);
       return;
     }
 
-    const files = await this.readWorkflowFilesFromTrustedCommit(github, repoId, headSha);
+    const files = await readWorkflowFilesFromTrustedCommit(github, repoId, headSha, this.gitCache);
     const parsed: ParsedScheduledWorkflow[] = [];
     for (const file of files) {
       const wf = parseScheduledWorkflowYaml(file.path, file.content);
       if (wf) parsed.push(wf);
     }
     parsed.sort((a, b) => a.workflow_path.localeCompare(b.workflow_path, 'en'));
-    await finish(headSha, parsed, parsed.length ? await this.readWorkflowStates(github) : null);
-  }
-
-  /**
-   * Every workflow's state on GitHub (`GET /actions/workflows`, one page of 100 for most repositories), keyed by
-   * lower-cased path. Null when GitHub answers with an error: the stored states then stay as they were. The listing is
-   * complete only when it reached its end (a short page, or a numeric `total_count` it covers). One cut off after
-   * MAX_WORKFLOW_STATE_PAGES updates the workflows it lists and leaves the stored states of the others alone; their
-   * dispatches still get the live check.
-   */
-  private async readWorkflowStates(github: GitHub): Promise<WorkflowStateListing | null> {
-    const states = new Map<string, WorkflowGitHubState>();
-    try {
-      for (let page = 1; page <= MAX_WORKFLOW_STATE_PAGES; page++) {
-        const listing = await github.request('GET', github.path(`/actions/workflows?per_page=100&page=${page}`), undefined, true);
-        if (!listing) return null;
-        const items: unknown[] = Array.isArray(listing.workflows) ? listing.workflows : [];
-        for (const item of items) {
-          const path = (item as { path?: unknown } | null)?.path;
-          const state = githubWorkflowState(item);
-          if (typeof path === 'string' && path && state) states.set(path.toLowerCase(), state);
-        }
-        const total = listing.total_count;
-        if (items.length < 100 || (typeof total === 'number' && page * 100 >= total)) return { states, complete: true };
-      }
-    } catch (error) {
-      if (error instanceof TaskError && WORKFLOW_STATE_READ_FAILURE.test(error.code)) return null;
-      throw error;
-    }
-    return { states, complete: false };
-  }
-
-  /** One workflow's state on GitHub right now; undefined when GitHub does not know the workflow file. */
-  private async liveWorkflowState(github: GitHub, wfBasename: string): Promise<WorkflowGitHubState | null | undefined> {
-    const workflow = await github.request('GET', github.path(`/actions/workflows/${encodeURIComponent(wfBasename)}`), undefined, true);
-    return workflow ? githubWorkflowState(workflow) : undefined;
+    await finish(headSha, parsed, parsed.length ? await readWorkflowStates(github) : null);
   }
 
   /** Records the due cycle of a workflow GitHub reports as not active as skipped: GitHub would refuse its dispatch. */
@@ -685,70 +645,6 @@ export class ActionsScheduleGuard {
       nowIso,
     );
     await pruneScheduleGuardHistory(this.store, repoId, this.now());
-  }
-
-  private async readWorkflowFilesFromTrustedCommit(
-    github: GitHub,
-    repositoryId: string,
-    commitSha: string,
-  ): Promise<Array<{ path: string; content: string }>> {
-    // 1. Prefer existing local GitCache commit (0 extra GitHub API calls).
-    if (this.gitCache) {
-      try {
-        const listing = await this.gitCache.listing(repositoryId, commitSha);
-        const candidates = listing.tree
-          .filter(
-            e => e.type === 'blob'
-              && ['100644', '100755'].includes(e.mode)
-              && isWorkflowFilePath(e.path)
-              && (e.size ?? 0) <= MAX_WORKFLOW_FILE_BYTES,
-          )
-          .slice(0, MAX_WORKFLOW_FILES);
-        const out: Array<{ path: string; content: string }> = [];
-        let complete = true;
-        for (const entry of candidates) {
-          const blob = await this.gitCache.blob(repositoryId, entry.sha);
-          if (!blob) { complete = false; break; }
-          if (blob.length <= MAX_WORKFLOW_FILE_BYTES) {
-            out.push({ path: entry.path, content: blob.toString('utf8') });
-          }
-        }
-        if (complete) return out;
-      } catch {
-        // Cache miss or unavailable: fall back cleanly to GitHub REST API for `.github/workflows`.
-      }
-    }
-
-    // 2. Fallback to GitHub Contents + immutable Blob API pinned to the trusted default-branch commit SHA.
-    const dir = await github.request(
-      'GET',
-      github.path('/contents/.github/workflows?ref=' + encodeURIComponent(commitSha)),
-      undefined,
-      true,
-    );
-    if (!Array.isArray(dir)) return [];
-
-    const out: Array<{ path: string; content: string }> = [];
-    for (const item of dir) {
-      if (out.length >= MAX_WORKFLOW_FILES) break;
-      if (!item || item.type !== 'file') continue;
-      const path = typeof item.path === 'string' ? item.path : '';
-      if (!isWorkflowFilePath(path)) continue;
-      if (Number(item.size || 0) > MAX_WORKFLOW_FILE_BYTES) continue;
-
-      if (typeof item.content === 'string') {
-        const buf = Buffer.from(item.content, item.encoding === 'base64' ? 'base64' : 'utf8');
-        if (buf.length <= MAX_WORKFLOW_FILE_BYTES) out.push({ path, content: buf.toString('utf8') });
-        continue;
-      }
-      const sha = typeof item.sha === 'string' ? item.sha : '';
-      if (!/^[a-f0-9]{40}$/.test(sha)) continue;
-      const blob = await github.snapshotBlob(sha);
-      if (!blob || blob.skipped || typeof blob.content !== 'string') continue;
-      const buf = Buffer.from(blob.content, blob.encoding === 'base64' ? 'base64' : 'utf8');
-      if (buf.length <= MAX_WORKFLOW_FILE_BYTES) out.push({ path, content: buf.toString('utf8') });
-    }
-    return out;
   }
 
   private async checkDueWorkflows(
@@ -881,7 +777,7 @@ export class ActionsScheduleGuard {
       }
 
       // The workflow may have been disabled on GitHub since the last scan: GitHub would answer the dispatch with 422.
-      const live = await this.liveWorkflowState(github, wfBasename);
+      const live = await liveWorkflowState(github, wfBasename);
       if (live === undefined) {
         await requestScheduleGuardScan(this.store, repoId, nowMs, false);
         continue;
@@ -1026,7 +922,7 @@ export class ActionsScheduleGuard {
       if (code === 'github_http_422') {
         let live: WorkflowGitHubState | null | undefined = null;
         try {
-          live = await this.liveWorkflowState(github, wfBasename);
+          live = await liveWorkflowState(github, wfBasename);
         } catch (confirmError) {
           if (confirmError instanceof TaskError && confirmError.code === 'github_rate_limited') confirmLimited = confirmError;
         }

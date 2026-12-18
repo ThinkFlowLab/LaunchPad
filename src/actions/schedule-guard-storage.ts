@@ -19,6 +19,9 @@ import {
   type ParsedScheduledWorkflow,
   type WorkflowRecommendation,
 } from './schedule-guard-parser.js';
+import type { WorkflowGitHubState } from './schedule-guard-workflows.js';
+
+export { githubWorkflowState, type WorkflowGitHubState } from './schedule-guard-workflows.js';
 
 export const ACTIONS_SCHEDULE_GUARD_REQUIRED_CEILING: Ceiling = 'issue';
 
@@ -463,25 +466,11 @@ export async function saveScannedScheduledWorkflows(
   });
 }
 
-/** A workflow's state as GitHub's Actions API reports it, with the workflow's `updated_at` there. */
-export interface WorkflowGitHubState {
-  state: string;
-  updated_at: string | null;
-}
-
 /**
  * Whether GitHub reports the workflow as not active (`disabled_manually`, `disabled_inactivity`, `disabled_fork`, ...):
  * GitHub then runs neither its schedule nor a workflow_dispatch of it. An unknown state (null) is not inactive.
  */
 export const workflowInactiveOnGitHub = (state: unknown): boolean => typeof state === 'string' && state !== '' && state !== 'active';
-
-/** The state in a workflow object of GitHub's Actions API, or null when it has none. */
-export function githubWorkflowState(workflow: unknown): WorkflowGitHubState | null {
-  const wf = workflow as { state?: unknown; updated_at?: unknown } | null;
-  if (!wf || typeof wf.state !== 'string' || !wf.state) return null;
-  const at = typeof wf.updated_at === 'string' ? Date.parse(wf.updated_at) : NaN;
-  return { state: wf.state, updated_at: Number.isFinite(at) ? new Date(at).toISOString() : null };
-}
 
 /**
  * Records the states GitHub reports for a repository's scheduled workflows, keyed by lower-cased workflow path. With

@@ -57,7 +57,8 @@
 
 控制面内置独立确定性后台服务 `ActionsScheduleGuard`，零模型调用、零 `manager.check` 任务开销，复用 `GitCache`、`GitHub` 最小权限令牌并与 `bot_workflow_dispatches` 按 `source='schedule_guard'` 区分隔离（不触发事件触发器反自递归拦截）：
 
-- **可信默认分支扫描与 YAML 解析（`schedule-guard-parser.ts`）**：
+- **可信默认分支扫描与 YAML 解析**
+  - `schedule-guard-workflows.ts` 读取指定提交的工作流文件，分页查询 GitHub 工作流状态，并提供单项实时查询。`schedule-guard-parser.ts` 解析文件内容。`ActionsScheduleGuard` 选择可信提交，在租约内保存扫描结果，并决定是否补发或取消运行。
   - 仅读取默认分支最新提交 SHA（严禁读取外部 PR 或未合入分支）；优先命中控制面本地 `GitCache`（零额外 GitHub API 调用），未命中时回退至固定提交 SHA 的 `GET /contents/.github/workflows?ref=<sha>` + 不可变 `snapshotBlob`，并在提交 SHA 未变时直接短路跳过文件拉取。
   - 使用 5 段 UTC POSIX Cron 解析器（兼容 `0`/`7` 周日、`JAN-DEC`/`SUN-SAT` 与多 `on.schedule` 合并时间轴），精确计算逻辑周期 `[cycleAt, nextCycleAt)`，并对周期短于宽限期的高频 Cron 按 `now - grace` 连续停摆窗口收敛，防止漏检或风暴补发。
   - 自动识别 `on.workflow_dispatch`、无默认值的 `required: true` inputs（自动跳过防 422）、**job 级事件分支一致性（`event_branch_mismatch`）**、顶层 `concurrency.cancel-in-progress`（`false` / `true` / `expression` / `unset`）、顶层 `concurrency.queue`（`single` / `max` / `expression` / `unset`）与仓库侧 `guard` 提示，生成结构化就绪状态与仓库侧推荐建议。`queue` 为 `max` 或表达式时独立于 `cancel-in-progress` 判断，给出 `concurrency_queue_max`（warn）建议：`max` 让组内最多保留 100 个等待中的运行、不再由新运行顶掉旧的，周期性 workflow 单次耗时超过周期就会堆积；与 `cancel-in-progress: true` 同时出现时两条建议并列（GitHub 本身拒绝这一组合）。其中事件分支检测通过有界 GitHub Actions 表达式部分求值器，将每个 job 级 `if:` 分别在 `schedule`（`github.event_name='schedule'`、`inputs.*=null`、单/多 cron `github.event.schedule`）与无参 `workflow_dispatch`（`github.event_name='workflow_dispatch'`、`inputs.*` 与 `github.event.inputs.*` 套用声明的默认值、`github.event.schedule=null`）两种语境下按三值/符号化简并比对结果；对可证明等价的分支（如仅在非空手动 `inputs` 传入时启用额外 job 或 `skip_*` 默认 `false`）零误报放行，对分歧 job（分类为 `schedule_only` / `dispatch_only` / `event_divergent`，排除仅做 `workflow_dispatch` 去重检查的标准 `guard` job）以 fail-closed 方式落库到 `event_branch_mismatch_jobs_json`，在补触发与迟到取消链路均自动跳过；老库升级新增该列时自动重置 `scan_needed=1, last_scanned_sha=NULL, next_scan_at_ms=0` 触发立即全量重扫。
