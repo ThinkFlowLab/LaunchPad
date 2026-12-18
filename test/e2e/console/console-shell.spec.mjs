@@ -62,7 +62,7 @@ test('shared desktop rail and mobile navigation expose real destinations across 
     const picker=page.getByLabel('当前页面',{exact:true});
     for(const key of ['release','activity','costs','basic','members']) await expect(picker.locator(`option[value="#/projects/101/${key}"]`)).toHaveCount(1);
     await page.locator('#console-account').click();
-    await expect(page.locator('#console-account-menu .console-link:visible')).toHaveText(['Agent API 与 Skill','个人设置','系统设置']);
+    await expect(page.locator('#console-account-menu .console-link:visible')).toHaveText(['Agent API 与 Skill','个人设置','系统设置','飞书会话']);
     await page.locator('#console-account-menu').getByRole('link',{name:'系统设置',exact:true}).click();
     await expect(page).toHaveURL(/#\/settings\/access$/);await expect(page.locator('#console-account-menu')).toBeHidden();
     await expect(picker.locator('option[value="#/settings/access"]')).toHaveCount(1);
@@ -171,7 +171,7 @@ test('permissions, in-flight navigation, keyboard and history keep their boundar
     expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
     await page.keyboard.press('Tab');
     // The account menu holds Agent API 与 Skill, 个人设置, and 系统设置 for every logged-in role.
-    await page.locator('#console-account').click();await expect(page.locator('#console-account-menu .console-link:visible')).toHaveText(['Agent API 与 Skill','个人设置','系统设置']);
+    await page.locator('#console-account').click();await expect(page.locator('#console-account-menu .console-link:visible')).toHaveText(['Agent API 与 Skill','个人设置','系统设置','飞书会话']);
     await page.locator('#console-account-menu').getByRole('link',{name:'个人设置',exact:true}).click();await expect(page.locator('#identity-panel')).toBeVisible();
     await page.goBack();await expect(page.getByRole('heading',{name:'用量与成本',exact:true})).toBeVisible();
     await page.locator('#console-account').click();await page.locator('#console-account-menu').getByRole('button',{name:'退出登录',exact:true}).click();await expect(page.locator('#console-mobile-nav')).toBeHidden();await expect(page.locator('#console-sidebar')).toBeHidden();

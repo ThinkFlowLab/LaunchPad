@@ -351,7 +351,7 @@ test('系统设置「组织与用户」移除重复项目大表，提供项目�
     }
     await page.goto(h.admin + '/#/projects');
     await page.setViewportSize({width: 390, height: 844});
-    await clickAccountMenuEntry(page, '系统设置', ['Agent API 与 Skill', '个人设置', '系统设置']);
+    await clickAccountMenuEntry(page, '系统设置', ['Agent API 与 Skill', '个人设置', '系统设置', '飞书会话']);
     await page.getByLabel('当前页面', {exact: true}).selectOption('#/settings/organizations');
     await expect(page.getByTestId('settings-organizations-projects-strip')).toBeVisible();
     expect(errors).toEqual([]);

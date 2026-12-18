@@ -197,7 +197,7 @@ test.describe('admin-area', () => {
       // On the phone the account menu carries Agent API 与 Skill, 个人设置, and 系统设置.
       await page.setViewportSize({ width: 390, height: 844 });
       await page.goto(h.admin + '/#/projects');
-      await clickAccountMenuEntry(page, '系统设置', ['Agent API 与 Skill', '个人设置', '系统设置']);
+      await clickAccountMenuEntry(page, '系统设置', ['Agent API 与 Skill', '个人设置', '系统设置', '飞书会话']);
       await expect(page).toHaveURL(/#\/settings\/access$/);
       const picker = page.getByLabel('当前页面', { exact: true });
       await expect(picker).toBeVisible();
@@ -226,7 +226,7 @@ test.describe('admin-area', () => {
 
         await member.setViewportSize({ width: 390, height: 844 });
         await member.goto(h.admin + '/#/projects');
-        await openAccountMenu(member, ['Agent API 与 Skill', '个人设置', '系统设置']);
+        await openAccountMenu(member, ['Agent API 与 Skill', '个人设置', '系统设置', '飞书会话']);
         await expect(member.evaluate(() => document.documentElement.scrollWidth)).resolves.toBeLessThanOrEqual(390);
 
         // Remaining management addresses still open. #/events is not a page.
@@ -278,7 +278,7 @@ test.describe('primary-nav', () => {
 
       await page.setViewportSize({ width: 1440, height: 900 });
       await login(page, h, 'nav-member', password);
-      expect(await visiblePrimaryCaptions(page)).toEqual(['项目', '待处理', '管理助手', '用量与成本', 'Agent API 与 Skill', '系统设置', '个人设置']);
+      expect(await visiblePrimaryCaptions(page)).toEqual(['项目', '待处理', '管理助手', '用量与成本', '飞书会话', 'Agent API 与 Skill', '系统设置', '个人设置']);
       for (const name of ['更多功能', '存储', '全局设置']) await expect(page.locator('#console-sidebar').getByRole('link', { name, exact: true })).toHaveCount(0);
       await expect(page.locator('#console-sidebar').getByRole('button', { name: '仓库事件', exact: true })).toHaveCount(0);
       await expect(page.evaluate(() => document.documentElement.scrollWidth)).resolves.toBeLessThanOrEqual(1440);
@@ -307,7 +307,7 @@ test.describe('primary-nav', () => {
 
       await page.setViewportSize({ width: 768, height: 900 });
       await expect(page.locator('#console-sidebar')).toBeVisible();
-      expect(await visiblePrimaryCaptions(page)).toEqual(['项目', '待处理', '管理助手', '用量与成本', 'Agent API 与 Skill', '系统设置', '个人设置']);
+      expect(await visiblePrimaryCaptions(page)).toEqual(['项目', '待处理', '管理助手', '用量与成本', '飞书会话', 'Agent API 与 Skill', '系统设置', '个人设置']);
       await expect(page.evaluate(() => document.documentElement.scrollWidth)).resolves.toBeLessThanOrEqual(768);
 
       await page.setViewportSize({ width: 390, height: 844 });
@@ -327,7 +327,7 @@ test.describe('primary-nav', () => {
       await expect(page).toHaveURL(/#\/identity$/);
       const picker = page.getByLabel('当前页面', { exact: true });
       await expect(picker.locator('option')).toHaveText(personal);
-      await clickAccountMenuEntry(page, '系统设置', ['Agent API 与 Skill', '个人设置', '系统设置']);
+      await clickAccountMenuEntry(page, '系统设置', ['Agent API 与 Skill', '个人设置', '系统设置', '飞书会话']);
       await expect(page).toHaveURL(/#\/settings\/access$/);
       await expect(picker.locator('option[value="#/settings/storage"]')).toHaveText('存储与清理');
       await picker.selectOption('#/settings/storage');

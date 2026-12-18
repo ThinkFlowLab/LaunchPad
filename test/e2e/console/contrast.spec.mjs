@@ -117,7 +117,7 @@ test('#563 辅助文字与默认芯片对比度至少 4.5:1，侧栏标签至少
     // login at 390: logout first. Since #481 the phone header keeps sign-out in the account menu, and since #1369 the
     // settings entries too; they read like the rest of the menu.
     await page.getByRole('button', { name: '账号菜单' }).click();
-    await expect(page.locator('#console-account-menu .console-link:visible')).toHaveText(['Agent API 与 Skill', '个人设置', '系统设置']);
+    await expect(page.locator('#console-account-menu .console-link:visible')).toHaveText(['Agent API 与 Skill', '个人设置', '系统设置', '飞书会话']);
     const menu = await page.evaluate(contrastScript());
     expect(menu.accountLink.contrast).toBeGreaterThanOrEqual(4.5);
     await page.getByRole('button', { name: '退出登录' }).click();

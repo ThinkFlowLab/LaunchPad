@@ -36,7 +36,7 @@ test('#554 侧栏与移动端底栏使用线性图标，1440 与 390 可识别�
     // Switching the language re-translates every [data-i18n] node; the sidebar entries must keep their icons both ways.
     const sidebarEntries = sidebar.locator('[data-console-nav]');
     const entryCount = await sidebarEntries.count();
-    expect(entryCount).toBe(7);
+    expect(entryCount).toBe(8);
     await selectLocale(page, 'English');
     await expect(sidebar.getByRole('link', { name: 'Projects', exact: true })).toBeVisible();
     await expect(sidebar.getByRole('button', { name: 'Repository events', exact: true })).toHaveCount(0);
@@ -109,8 +109,8 @@ test('#554 #1369 项目管理员的桌面侧栏与超管同样用线性图标，
     await expect(page.getByRole('heading', { name: '项目', exact: true })).toBeVisible();
     await expect(page.locator('#who')).toContainText('项目管理员');
     const sidebar = page.locator('#console-sidebar'), entries = sidebar.locator('[data-console-nav]');
-    await expect(entries).toHaveText(['项目', '待处理', '管理助手', '用量与成本', 'Agent API 与 Skill', '系统设置', '个人设置']);
-    for (let i = 0; i < 7; i++) await expect(entries.nth(i).locator('svg.console-icon')).toHaveCount(1);
+    await expect(entries).toHaveText(['项目', '待处理', '管理助手', '用量与成本', '飞书会话', 'Agent API 与 Skill', '系统设置', '个人设置']);
+    for (let i = 0; i < 8; i++) await expect(entries.nth(i).locator('svg.console-icon')).toHaveCount(1);
     await expect(sidebar.getByRole('link', { name: '用量与成本', exact: true }).locator('svg.console-icon-chart')).toBeVisible();
     await expect(sidebar.getByRole('link', { name: '更多功能', exact: true })).toHaveCount(0);
     expect(await page.locator('#console-sidebar').innerText()).not.toMatch(glyphs);
