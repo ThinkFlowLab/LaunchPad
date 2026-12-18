@@ -138,13 +138,14 @@ export async function purgeConversationRows(store: Store, conversation: string):
 
 /** Removes what a purged conversation left outside its rows. Throws when something of it is still there. */
 export async function purgeConversationFiles(store: Store, conversation: string, feedback: readonly string[]): Promise<void> {
-  // Never rejects: a file it cannot remove is audited through the store's cleanup hook, and the job below retries.
-  await store.trajectories.remove({ conversation_id: conversation });
+  // Never rejects: a file it cannot remove is audited through the store's cleanup hook and named in what it returns.
+  const failed = await store.trajectories.remove({ conversation_id: conversation });
   for (const id of feedback) removeFeedbackFile(store, id);
-  // A file written after the purge, or one whose removal failed, still has its row: the job is not done.
+  // A file whose removal failed, or one written after the purge, still has its row; the removal reports the files it
+  // could not remove whose rows are gone. Either way the job is not done.
   const [left] = await store.pg.sql`SELECT (SELECT count(*) FROM trajectory_files WHERE conversation_id=${conversation})
     + (SELECT count(*) FROM tool_result_files WHERE conversation_id=${conversation}) AS files`;
-  if (Number(left?.files ?? 0) > 0) throw new Error('conversation_files_not_removed');
+  if (failed.length || Number(left?.files ?? 0) > 0) throw new Error('conversation_files_not_removed' + (failed.length ? ': ' + failed.join('; ') : ''));
 }
 
 /**
@@ -170,12 +171,18 @@ export async function settleConversationPurge(store: Store, conversation: string
 
 /**
  * Runs the purges whose files are still to be removed; the control plane calls it when it starts and every five minutes
- * (src/main.ts), so a purge that failed is retried without waiting for a restart.
+ * (src/main.ts), so a purge that failed is retried without waiting for a restart. It works through what is due in
+ * batches of 100 until nothing is due any more, at most 50 batches a call.
  */
 export async function recoverConversationPurges(store: Store): Promise<number> {
   if (store.isClosed) return 0;
-  const due = await store.pg.sql`SELECT conversation_id FROM management_conversation_purges
-    WHERE state<>'completed' AND next_attempt_at<=now() ORDER BY next_attempt_at LIMIT 100`;
-  for (const row of due) await settleConversationPurge(store, String(row.conversation_id));
-  return due.length;
+  let settled = 0;
+  for (let batch = 0; batch < 50; batch++) {
+    const due = await store.pg.sql`SELECT conversation_id FROM management_conversation_purges
+      WHERE state<>'completed' AND next_attempt_at<=now() ORDER BY next_attempt_at LIMIT 100`;
+    if (!due.length) break;
+    for (const row of due) await settleConversationPurge(store, String(row.conversation_id));
+    settled += due.length;
+  }
+  return settled;
 }
