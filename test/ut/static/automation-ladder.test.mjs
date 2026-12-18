@@ -4,7 +4,7 @@ import { loadConsole } from '../../fixtures/console-page.mjs';
 
 const SCRIPTS = ['static/i18n.js', 'static/app.js', 'static/views.js', 'static/project.js'];
 
-test('automationLadder builds native progressive radio steps with SVG icons, hover tooltips, and cumulative state syncing', () => {
+test('automationLadder builds compact progressive segmented radio controls with SVG icons, hover tooltips, and state syncing', () => {
   const page = loadConsole(SCRIPTS, () => [200, {}]);
   const res = JSON.parse(JSON.stringify(page.run(`(() => {
     const changes = [];
@@ -13,7 +13,6 @@ test('automationLadder builds native progressive radio steps with SVG icons, hov
       legend: '能力上限',
       options: githubWriteLadderItems(projectCeilingOptions),
       value: 'issue',
-      scale: ['保守只读', '高度自动'],
       onChange: value => changes.push(value),
     });
     const steps = ladder.querySelectorAll('.automation-ladder-step');
@@ -30,15 +29,21 @@ test('automationLadder builds native progressive radio steps with SVG icons, hov
       tipBody: s.querySelector('.automation-ladder-tip-body').textContent,
       hasAriaDescribedBy: !!s.querySelector('input').getAttribute('aria-describedby'),
     }));
-    const initialSummary = ladder.querySelector('[data-ladder-summary-text], .automation-ladder-summary-text').textContent;
-    const initialPill = ladder.querySelector('.automation-ladder-summary-pill').textContent;
+    const initialSummary = ladder.querySelector('[data-ladder-summary]').textContent;
+    const hasLegacyBloat = !!(
+      ladder.querySelector('.automation-ladder-scale')
+      || ladder.querySelector('.automation-ladder-rail')
+      || ladder.querySelector('.automation-ladder-badge')
+      || ladder.querySelector('.automation-ladder-kicker')
+      || ladder.querySelector('.automation-ladder-summary-pill')
+    );
 
-    // Switch via setter and verify progressive fill & active summary update.
+    // Switch via setter and verify progressive state & quiet caption update.
     ladder.value = 'develop';
     const afterSet = steps.map(s => [s.dataset.value, s.classList.contains('is-passed'), s.classList.contains('is-current')]);
-    const developPill = ladder.querySelector('.automation-ladder-summary-pill').textContent;
+    const developSummary = ladder.querySelector('[data-ladder-summary]').textContent;
 
-    // Disable highest step and sync: disabled notice in tooltip becomes visible.
+    // Disable highest step directly: disabled class and tooltip warning both activate.
     ladder.controls.get('merge').disabled = true;
     ladder.sync();
     const mergeStep = steps[4];
@@ -46,6 +51,16 @@ test('automationLadder builds native progressive radio steps with SVG icons, hov
       stepDisabled: mergeStep.classList.contains('is-disabled'),
       tipHidden: mergeStep.querySelector('.automation-ladder-tip-disabled').hidden,
     };
+
+    // Inherited fieldset:disabled state marks segments disabled without showing the per-option ceiling warning.
+    const readRadio = ladder.controls.get('read');
+    readRadio.matches = selector => selector === ':disabled';
+    ladder.sync();
+    const inheritedDisabledState = {
+      stepDisabled: steps[0].classList.contains('is-disabled'),
+      tipHidden: steps[0].querySelector('.automation-ladder-tip-disabled').hidden,
+    };
+    delete readRadio.matches;
 
     // Trigger native change listener on comment radio.
     const commentRadio = ladder.controls.get('comment');
@@ -58,12 +73,13 @@ test('automationLadder builds native progressive radio steps with SVG icons, hov
       radioCount: radios.length,
       iconCount: icons.length,
       tipCount: tips.length,
+      hasLegacyBloat,
       initialStates,
       initialSummary,
-      initialPill,
       afterSet,
-      developPill,
+      developSummary,
       mergeDisabledState,
+      inheritedDisabledState,
       finalValue: ladder.value,
       changes,
     };
@@ -74,6 +90,7 @@ test('automationLadder builds native progressive radio steps with SVG icons, hov
   assert.equal(res.radioCount, 5);
   assert.equal(res.iconCount, 5);
   assert.equal(res.tipCount, 5);
+  assert.equal(res.hasLegacyBloat, false);
   assert.deepEqual(res.initialStates.map(s => s.title), ['只读', '可评论', '可提 Issue', '可开 PR', '可合并']);
   assert.deepEqual(res.initialStates.map(s => [s.passed, s.current, s.future]), [
     [true, false, false],
@@ -83,7 +100,6 @@ test('automationLadder builds native progressive radio steps with SVG icons, hov
     [false, false, true],
   ]);
   assert.ok(res.initialStates.every(s => s.hasAriaDescribedBy && s.tipBody.length > 10));
-  assert.equal(res.initialPill, '当前模式 · 第 3/5 档 · 可提 Issue');
   assert.match(res.initialSummary, /新建 Issue/);
   assert.deepEqual(res.afterSet, [
     ['read', true, false],
@@ -92,13 +108,14 @@ test('automationLadder builds native progressive radio steps with SVG icons, hov
     ['develop', false, true],
     ['merge', false, false],
   ]);
-  assert.equal(res.developPill, '当前模式 · 第 4/5 档 · 可开 PR');
+  assert.match(res.developSummary, /交付 bot PR/);
   assert.deepEqual(res.mergeDisabledState, { stepDisabled: true, tipHidden: false });
+  assert.deepEqual(res.inheritedDisabledState, { stepDisabled: true, tipHidden: true });
   assert.equal(res.finalValue, 'comment');
   assert.deepEqual(res.changes, ['comment']);
 });
 
-test('automationLadder standalone legacy option does not falsely mark progressive steps as passed, and preset item builders cover all ladders', () => {
+test('automationLadder standalone legacy option does not falsely mark progressive steps as passed, and preset builders map by semantics', () => {
   const page = loadConsole([...SCRIPTS, 'static/channels.js'], () => [200, {}]);
   const res = JSON.parse(JSON.stringify(page.run(`(() => {
     const taskOpts = groupTaskLadderItems([...groupTaskOptions, ['custom', '保留旧权限', '旧版自定义权限说明']]);
@@ -109,7 +126,7 @@ test('automationLadder standalone legacy option does not falsely mark progressiv
       passed: s.classList.contains('is-passed'),
       current: s.classList.contains('is-current'),
     }));
-    const customPill = taskLadder.querySelector('.automation-ladder-summary-pill').textContent;
+    const customSummary = taskLadder.querySelector('[data-ladder-summary]').textContent;
 
     const autoMerge = autoMergeLadderItems(projectAutoMergeOptions);
     const participation = participationLadderItems();
@@ -118,7 +135,10 @@ test('automationLadder standalone legacy option does not falsely mark progressiv
       ['成员：提问、创建任务、管理自己发起的任务', ['tasks.read', 'tasks.write']],
       ['项目管理员：本项目的全部能力，也能再授权', ['all']],
     ]);
-    return { customStates, customPill, autoMerge, participation, grants };
+    const adminOnlyGrant = memberGrantLadderItems([
+      ['项目管理员：本项目的全部能力，也能再授权', ['all']],
+    ]);
+    return { customStates, customSummary, autoMerge, participation, grants, adminOnlyGrant };
   })()`)));
 
   assert.deepEqual(res.customStates, [
@@ -128,7 +148,7 @@ test('automationLadder standalone legacy option does not falsely mark progressiv
     { value: 'write', standalone: false, passed: false, current: false },
     { value: 'custom', standalone: true, passed: false, current: true },
   ]);
-  assert.equal(res.customPill, '当前模式 · 保留旧权限');
+  assert.equal(res.customSummary, '旧版自定义权限说明');
   assert.deepEqual(res.autoMerge.map(x => [x.value, x.icon, x.tone]), [
     ['disallow', 'shieldLock', 0],
     ['non_bot_only', 'splitGuard', 2],
@@ -143,5 +163,8 @@ test('automationLadder standalone legacy option does not falsely mark progressiv
     ['只读', 'eye', 0],
     ['成员', 'memberUser', 2],
     ['项目管理员', 'adminShield', 4],
+  ]);
+  assert.deepEqual(res.adminOnlyGrant.map(x => [x.title, x.icon, x.tone, x.modeTag]), [
+    ['项目管理员', 'adminShield', 4, '项目管理员'],
   ]);
 });

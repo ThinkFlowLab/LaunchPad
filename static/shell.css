@@ -30,11 +30,9 @@
   --space-7: 24px; --space-8: 32px; --space-9: 40px; --space-10: 48px;
   --radius-control: 7px;
   --content-max: 1120px;
-  --color-ladder-0: #475569; --color-ladder-0-bg: #f1f5f9; --color-ladder-0-border: #cbd5e1;
-  --color-ladder-1: #0369a1; --color-ladder-1-bg: #e8f4fd; --color-ladder-1-border: #93c5fd;
-  --color-ladder-2: #245de0; --color-ladder-2-bg: #edf2ff; --color-ladder-2-border: #9db8f8;
-  --color-ladder-3: #5b21b6; --color-ladder-3-bg: #f1ecff; --color-ladder-3-border: #c4b5fd;
-  --color-ladder-4: #0f766e; --color-ladder-4-bg: #e6f7f4; --color-ladder-4-border: #7fd4c8;
+  --color-segment-track: #eaedf3;
+  --shadow-segment: 0 1px 2px rgba(23, 36, 59, .10), 0 1px 1px rgba(23, 36, 59, .05);
+  --color-ladder-0: #475569; --color-ladder-1: #0369a1; --color-ladder-2: #245de0; --color-ladder-3: #6d28d9; --color-ladder-4: #0f766e;
   --color-tooltip-bg: #17243b; --color-tooltip-text: #ffffff; --color-tooltip-muted: #dbe4f0;
 }
 ::selection { background: var(--color-brand-weak); color: var(--color-text); }

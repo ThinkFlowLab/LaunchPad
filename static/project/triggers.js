@@ -41,7 +41,6 @@ function projectPermissionsPolicyForm(save, editable) {
     legend: '能力上限（bot 在本项目最高写入档位）',
     options: githubWriteLadderItems(projectCeilingOptions),
     value: savedCeiling,
-    scale: ['保守只读 · 人工把关', '高度自动 · 开发合入'],
     className: 'project-ceiling-choices',
   });
   const qaGate = checkbox('pull_request_qa', savedQa, '普通任务开 PR 前需要独立 QA 通过');
@@ -51,7 +50,6 @@ function projectPermissionsPolicyForm(save, editable) {
     legend: '自动合并策略',
     options: autoMergeLadderItems(projectAutoMergeOptions),
     value: savedAutoMerge,
-    scale: ['纯人工把关', '全自动合并'],
     className: 'project-auto-merge-choices',
   });
 

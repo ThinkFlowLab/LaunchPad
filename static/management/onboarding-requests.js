@@ -62,7 +62,6 @@ function startRequestCard(request, models, reload) {
       ariaLabel: '能力上限',
       options: githubWriteLadderItems(projectCeilingOptions),
       value: summary.capability_ceiling || 'issue',
-      scale: ['保守只读', '高度自动'],
       compact: true,
     });
     const trust = document.createElement('input'); trust.type = 'checkbox'; trust.name = 'trust';

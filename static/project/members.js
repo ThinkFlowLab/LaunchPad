@@ -75,7 +75,6 @@ function membersSection() {
       ariaLabel: '授权级别',
       options: memberGrantLadderItems(levels),
       value: '0',
-      scale: ['最小权限', '全面管理'],
       compact: true,
     });
     const submit = button('授权', async () => {

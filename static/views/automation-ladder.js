@@ -1,7 +1,7 @@
-// Progressive left-to-right stepped selector for automation, capability, and permission ladders.
+// Progressive left-to-right segmented control for automation, capability, and permission ladders.
 // Built on native <input type="radio"> groups so form.elements[name].value, keyboard arrow navigation,
-// fieldset:disabled inheritance, and exact accessible labels stay native while providing escalating SVG icons,
-// cumulative track fill, hover/focus work-mode tooltips, and an always-visible active mode summary.
+// fieldset:disabled inheritance, and exact accessible labels stay native while providing crisp escalating
+// SVG icons, Apple-style joined segments, hover/focus work-mode tooltips, and a quiet active-mode caption.
 
 let automationLadderSeq = 0;
 
@@ -42,11 +42,8 @@ const automationLadderIconSpecs = {
     ['path', { d: 'M10.5 11.2V9.8a1.5 1.5 0 0 1 3 0v1.4' }],
   ],
   splitGuard: [
-    ['circle', { cx: '7', cy: '6.6', r: '2', fill: 'currentColor', 'fill-opacity': '0.2' }],
-    ['path', { d: 'M4.2 14.2a2.8 2.8 0 0 1 5.6 0v.8H4.2Z', fill: 'currentColor', 'fill-opacity': '0.16' }],
-    ['path', { d: 'M7 15v4.5M11.6 19.5h4.2' }],
-    ['path', { d: 'M17.2 4.2 13.6 10h2.9l-.9 5.8 4.4-6.4h-3l.2-5.2Z', fill: 'currentColor', 'fill-opacity': '0.22' }],
-    ['path', { d: 'M12.5 17.5 14.3 19.3 17.8 15.8' }],
+    ['path', { d: 'M12 3.2 5 6.2v5.4c0 4.6 3 7.8 7 9.2 4-1.4 7-4.6 7-9.2V6.2Z', fill: 'currentColor', 'fill-opacity': '0.16' }],
+    ['path', { d: 'M9 12.2 11.2 14.4 15.5 9.8' }],
   ],
   rocket: [
     ['path', { d: 'M12 3.2c2.9 2.1 4.4 5.4 4.4 9.1l-2.3 2.3H9.9l-2.3-2.3c0-3.7 1.5-7 4.4-9.1Z', fill: 'currentColor', 'fill-opacity': '0.18' }],
@@ -104,7 +101,7 @@ function ladderSvgIcon(name) {
   svg.setAttribute('viewBox', '0 0 24 24');
   svg.setAttribute('fill', 'none');
   svg.setAttribute('stroke', 'currentColor');
-  svg.setAttribute('stroke-width', '1.8');
+  svg.setAttribute('stroke-width', '1.9');
   svg.setAttribute('stroke-linecap', 'round');
   svg.setAttribute('stroke-linejoin', 'round');
   svg.setAttribute('aria-hidden', 'true');
@@ -118,11 +115,11 @@ function ladderSvgIcon(name) {
 }
 
 const githubWriteLadderMeta = {
-  read: { icon: 'eye', tone: 0, kicker: '只看不写', modeTag: '只读观察' },
-  comment: { icon: 'comment', tone: 1, kicker: '评论检视', modeTag: '评论协作' },
-  issue: { icon: 'issue', tone: 2, kicker: '建单打标', modeTag: 'Issue 协作' },
-  develop: { icon: 'pullRequest', tone: 3, kicker: '写码开 PR', modeTag: '自动开发' },
-  merge: { icon: 'mergeAuto', tone: 4, kicker: '自动合入', modeTag: '全自动合并' },
+  read: { icon: 'eye', tone: 0, modeTag: '只读观察' },
+  comment: { icon: 'comment', tone: 1, modeTag: '评论协作' },
+  issue: { icon: 'issue', tone: 2, modeTag: 'Issue 协作' },
+  develop: { icon: 'pullRequest', tone: 3, modeTag: '自动开发' },
+  merge: { icon: 'mergeAuto', tone: 4, modeTag: '全自动合并' },
 };
 
 function githubWriteLadderItems(entries) {
@@ -130,15 +127,15 @@ function githubWriteLadderItems(entries) {
     const value = Array.isArray(entry) ? entry[0] : entry.id;
     const title = Array.isArray(entry) ? entry[1] : entry.title;
     const detail = Array.isArray(entry) ? entry[2] : (entry.scope || entry.detail || '');
-    const meta = githubWriteLadderMeta[value] || { icon: 'eye', tone: 0, kicker: '', modeTag: '' };
+    const meta = githubWriteLadderMeta[value] || { icon: 'eye', tone: 0, modeTag: '' };
     return { value, title, detail, ...meta };
   });
 }
 
 const autoMergeLadderMeta = {
-  disallow: { icon: 'shieldLock', tone: 0, kicker: '纯人工把关', modeTag: '人工确认' },
-  non_bot_only: { icon: 'splitGuard', tone: 2, kicker: '半自动分流', modeTag: '选择性自动' },
-  allow_all: { icon: 'rocket', tone: 4, kicker: '全自动合入', modeTag: '全自动合并' },
+  disallow: { icon: 'shieldLock', tone: 0, modeTag: '人工确认' },
+  non_bot_only: { icon: 'splitGuard', tone: 2, modeTag: '选择性自动' },
+  allow_all: { icon: 'rocket', tone: 4, modeTag: '全自动合并' },
 };
 
 function autoMergeLadderItems(entries) {
@@ -146,16 +143,16 @@ function autoMergeLadderItems(entries) {
     value,
     title,
     detail,
-    ...(autoMergeLadderMeta[value] || { icon: 'shieldLock', tone: 0, kicker: '', modeTag: '' }),
+    ...(autoMergeLadderMeta[value] || { icon: 'shieldLock', tone: 0, modeTag: '' }),
   }));
 }
 
 const groupTaskLadderMeta = {
-  none: { icon: 'lockOff', tone: 0, kicker: '隔离无权', modeTag: '隔离模式' },
-  read: { icon: 'eye', tone: 1, kicker: '查看进展', modeTag: '只读旁观' },
-  create: { icon: 'taskPlus', tone: 2, kicker: '可派新活', modeTag: '协同派活' },
-  write: { icon: 'controlBolt', tone: 4, kicker: '全程操控', modeTag: '完全读写' },
-  custom: { icon: 'legacyClock', tone: 0, kicker: '旧版配置', modeTag: '保留旧权限', standalone: true },
+  none: { icon: 'lockOff', tone: 0, modeTag: '隔离模式' },
+  read: { icon: 'eye', tone: 1, modeTag: '只读旁观' },
+  create: { icon: 'taskPlus', tone: 2, modeTag: '协同派活' },
+  write: { icon: 'controlBolt', tone: 4, modeTag: '完全读写' },
+  custom: { icon: 'legacyClock', tone: 0, modeTag: '保留旧权限', standalone: true },
 };
 
 function groupTaskLadderItems(entries) {
@@ -163,7 +160,7 @@ function groupTaskLadderItems(entries) {
     value,
     title,
     detail,
-    ...(groupTaskLadderMeta[value] || { icon: 'legacyClock', tone: 0, kicker: '', modeTag: '' }),
+    ...(groupTaskLadderMeta[value] || { icon: 'legacyClock', tone: 0, modeTag: '' }),
   }));
 }
 
@@ -172,7 +169,6 @@ function participationLadderItems() {
     {
       value: 'mentions',
       title: '仅回应 @',
-      kicker: '点名才答',
       modeTag: '被动响应',
       icon: 'atMention',
       tone: 0,
@@ -181,7 +177,6 @@ function participationLadderItems() {
     {
       value: 'questions',
       title: '提问或求助时回应',
-      kicker: '识别求助',
       modeTag: '智能接话',
       icon: 'questionChat',
       tone: 2,
@@ -190,7 +185,6 @@ function participationLadderItems() {
     {
       value: 'all',
       title: '读取每条消息按需发言',
-      kicker: '主动旁听',
       modeTag: '全量感知',
       icon: 'radarWaves',
       tone: 4,
@@ -199,24 +193,29 @@ function participationLadderItems() {
   ];
 }
 
+const memberGrantLadderMeta = {
+  只读: { icon: 'eye', tone: 0, modeTag: '只读访问' },
+  成员: { icon: 'memberUser', tone: 2, modeTag: '成员协作' },
+  项目管理员: { icon: 'adminShield', tone: 4, modeTag: '项目管理员' },
+};
+const memberGrantFallbackMeta = [
+  { icon: 'eye', tone: 0, modeTag: '只读访问' },
+  { icon: 'memberUser', tone: 2, modeTag: '成员协作' },
+  { icon: 'adminShield', tone: 4, modeTag: '项目管理员' },
+];
+
 function memberGrantLadderItems(levels) {
-  const icons = ['eye', 'memberUser', 'adminShield'];
-  const tones = [0, 2, 4];
-  const kickers = ['看进展提问', '发起管任务', '全面管理'];
-  const modeTags = ['只读访问', '成员协作', '项目管理员'];
   return levels.map(([rawLabel], index) => {
     const split = rawLabel.indexOf('：');
     const title = split > 0 ? rawLabel.slice(0, split) : rawLabel;
     const detail = split > 0 ? rawLabel.slice(split + 1) : rawLabel;
-    const slot = levels.length === 2 && index === 1 ? 2 : Math.min(index, 2);
+    const meta = memberGrantLadderMeta[title]
+      || memberGrantFallbackMeta[levels.length === 2 && index === 1 ? 2 : Math.min(index, 2)];
     return {
       value: String(index),
       title,
       detail,
-      icon: icons[slot],
-      tone: tones[slot],
-      kicker: kickers[slot],
-      modeTag: modeTags[slot],
+      ...meta,
     };
   });
 }
@@ -227,7 +226,6 @@ function automationLadder({
   ariaLabel = '',
   options = [],
   value = '',
-  scale = null,
   className = '',
   compact = false,
   disabled = false,
@@ -246,26 +244,14 @@ function automationLadder({
   const legendNode = legend ? element('legend', legend, 'automation-ladder-legend') : null;
   if (legendNode) root.append(legendNode);
 
-  let scaleNode = null;
-  if (Array.isArray(scale) && scale.length === 2) {
-    scaleNode = element('div', '', 'automation-ladder-scale');
-    scaleNode.setAttribute('aria-hidden', 'true');
-    const line = element('span', '', 'automation-ladder-scale-line');
-    scaleNode.append(element('span', scale[0], 'automation-ladder-scale-start'), line, element('span', scale[1], 'automation-ladder-scale-end'));
-    root.append(scaleNode);
-  }
-
   const track = element('div', '', 'automation-ladder-track');
   track.dataset.ladderTrack = '';
   root.append(track);
 
-  let summaryBox = null, summaryPill = null, summaryText = null;
+  let summaryBox = null;
   if (showSummary) {
-    summaryBox = element('div', '', 'automation-ladder-summary');
+    summaryBox = element('p', '', 'muted automation-ladder-summary automation-ladder-summary-text');
     summaryBox.dataset.ladderSummary = '';
-    summaryPill = element('span', '', 'automation-ladder-summary-pill');
-    summaryText = element('p', '', 'automation-ladder-summary-text');
-    summaryBox.append(summaryPill, summaryText);
     root.append(summaryBox);
   }
 
@@ -282,7 +268,6 @@ function automationLadder({
     const activeVal = selectedValue();
     const activeIndex = items.findIndex(item => item.value === activeVal);
     const activeItem = activeIndex >= 0 ? items[activeIndex] : items[0] || null;
-    const progressiveCount = items.filter(item => !item.standalone).length;
     const activeStandalone = !!activeItem?.standalone;
 
     steps.forEach((step, idx) => {
@@ -291,13 +276,14 @@ function automationLadder({
       const isCurrent = idx === activeIndex;
       const isPassed = progressive && !activeStandalone && !item.standalone && activeIndex >= 0 && idx < activeIndex;
       const isFuture = !isCurrent && !isPassed;
-      const isDisabled = !!ctrl?.disabled;
+      const isOptionDisabled = !!ctrl?.disabled;
+      const isEffectivelyDisabled = isOptionDisabled || (typeof ctrl?.matches === 'function' && ctrl.matches(':disabled'));
       step.classList.toggle('is-current', isCurrent);
       step.classList.toggle('is-passed', isPassed);
       step.classList.toggle('is-future', isFuture);
-      step.classList.toggle('is-disabled', isDisabled);
+      step.classList.toggle('is-disabled', isEffectivelyDisabled);
       const disabledTip = step.querySelector('.automation-ladder-tip-disabled');
-      if (disabledTip) disabledTip.hidden = !isDisabled;
+      if (disabledTip) disabledTip.hidden = !isOptionDisabled;
     });
 
     if (activeItem) {
@@ -306,10 +292,7 @@ function automationLadder({
       const text = typeof summaryFormatter === 'function' ? summaryFormatter(activeItem, activeIndex, items) : (activeItem.detail || '');
       if (summaryBox) {
         summaryBox.dataset.tone = tone;
-        summaryPill.textContent = activeItem.standalone
-          ? `当前模式 · ${activeItem.title}`
-          : `当前模式 · 第 ${activeIndex + 1}/${progressiveCount || items.length} 档 · ${activeItem.title}`;
-        summaryText.textContent = text;
+        summaryBox.textContent = text;
         summaryBox.hidden = !text;
       }
       if (summaryNode) summaryNode.textContent = text;
@@ -334,11 +317,6 @@ function automationLadder({
       step.dataset.value = opt.value;
       if (opt.standalone) step.classList.add('is-standalone');
 
-      const railLeft = element('span', '', 'automation-ladder-rail automation-ladder-rail-left');
-      railLeft.setAttribute('aria-hidden', 'true');
-      const railRight = element('span', '', 'automation-ladder-rail automation-ladder-rail-right');
-      railRight.setAttribute('aria-hidden', 'true');
-
       const card = element('div', '', 'automation-ladder-card');
 
       const radio = document.createElement('input');
@@ -356,19 +334,10 @@ function automationLadder({
         onChange?.(radio.value, opt);
       });
 
-      const badgeNode = element('span', '', 'automation-ladder-badge');
-      badgeNode.setAttribute('aria-hidden', 'true');
-      badgeNode.append(ladderSvgIcon(opt.icon));
-
       const titleLabel = element('label', '', 'automation-ladder-title');
       titleLabel.setAttribute('for', inputId);
       titleLabel.append(radio, element('span', opt.title));
-      card.append(badgeNode, titleLabel);
-      if (!compact && opt.kicker) {
-        const kickerNode = element('span', opt.kicker, 'automation-ladder-kicker');
-        kickerNode.setAttribute('aria-hidden', 'true');
-        card.append(kickerNode);
-      }
+      card.append(ladderSvgIcon(opt.icon), titleLabel);
 
       const tip = element('div', '', 'automation-ladder-tip');
       tip.id = tipId;
@@ -382,7 +351,7 @@ function automationLadder({
       tipDisabled.hidden = !radio.disabled;
       tip.append(tipHead, tipBody, tipDisabled);
 
-      step.append(railLeft, railRight, card, tip);
+      step.append(card, tip);
       controls.set(opt.value, radio);
       steps.push(step);
       fragment.push(step);

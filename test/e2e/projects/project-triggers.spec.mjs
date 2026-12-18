@@ -35,7 +35,7 @@ for (const role of ['super_admin', 'project_admin']) test(`${role} configures pr
     expect(roleReads).toEqual([]); // Project listeners do not need to load any role definition.
     await expect(page.getByLabel('Manager 提示词', { exact: true })).toHaveCount(0);
     // Capability ceiling, auto-merge policy, and direct branch writes share one unified PATCH /policy form (#1555),
-    // rendered as left-to-right progressive automation ladders with escalating icons and hover work-mode tooltips.
+    // rendered as compact left-to-right segmented controls with escalating icons and hover work-mode tooltips.
     const ceilingLadder = page.locator('.project-ceiling-choices');
     const autoMergeLadder = page.locator('.project-auto-merge-choices');
     await expect(ceilingLadder.locator('.automation-ladder-icon')).toHaveCount(5);
@@ -44,6 +44,10 @@ for (const role of ['super_admin', 'project_admin']) test(`${role} configures pr
     expect(ceilingXs.every((x, i) => i === 0 || x > ceilingXs[i - 1])).toBe(true);
     const mergeXs = await autoMergeLadder.locator('.automation-ladder-step').evaluateAll(nodes => nodes.map(n => n.getBoundingClientRect().x));
     expect(mergeXs.every((x, i) => i === 0 || x > mergeXs[i - 1])).toBe(true);
+    const ceilingTrackBox = await ceilingLadder.locator('[data-ladder-track]').boundingBox();
+    const mergeTrackBox = await autoMergeLadder.locator('[data-ladder-track]').boundingBox();
+    expect(ceilingTrackBox.height).toBeLessThanOrEqual(48);
+    expect(mergeTrackBox.height).toBeLessThanOrEqual(48);
     // Hovering a step reveals its work-mode tooltip without causing horizontal overflow.
     const mergeStep = ceilingLadder.locator('.automation-ladder-step[data-value="merge"]');
     await mergeStep.hover();

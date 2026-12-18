@@ -310,9 +310,9 @@ function githubWriteRow(permissions, change, prefix, fixed, tier, options) {
     ariaLabel: prefix + 'GitHub 写入',
     options: githubWriteLadderItems(entries),
     value: currentTier,
-    scale: ['只读观察', '可合并 PR'],
     compact: true,
     disabled: fixed,
+    disabledTipText: '该内置角色的 GitHub 写入档位固定，不可修改。',
     summaryFormatter: active => (active.detail ? active.detail + '。' : '') + suffix,
     onChange: value => { permissions.github_write = value; change(); },
   });

@@ -660,7 +660,6 @@ async function openActivation(row, after) {
     legend: '能力上限：bot 在这个项目里最多能写到哪一步',
     options: githubWriteLadderItems(projectCeilingOptions),
     value: 'issue',
-    scale: ['保守只读', '高度自动'],
     compact: true,
   });
   const detailNode = ceilingLadder.querySelector('.automation-ladder-summary-text');

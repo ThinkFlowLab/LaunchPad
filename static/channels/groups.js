@@ -221,7 +221,6 @@ function buildGroupBindingEditor(data, { targetChatId = null, onClose = () => { 
     legend: 'GitHub 权限',
     options: githubWriteLadderItems(githubWriteOptions),
     value: 'comment',
-    scale: ['只读观察', '最高写入'],
     className: 'feishu-level-choices',
     disabledTipText: '当前档位超出所选仓库能力上限，或「可开 PR」需要先开启「只读 + 可新增」以上项目任务权限。',
   });
@@ -241,7 +240,6 @@ function buildGroupBindingEditor(data, { targetChatId = null, onClose = () => { 
     legend: '项目任务权限',
     options: groupTaskLadderItems(groupTaskOptions),
     value: 'none',
-    scale: ['隔离不可见', '完全可读写'],
     className: 'feishu-level-choices',
   });
   const selectedTaskMode = () => taskModes.value || 'none';
@@ -601,7 +599,6 @@ function buildGroupBindingEditor(data, { targetChatId = null, onClose = () => { 
     legend: '助手发言范围',
     options: participationLadderItems(),
     value: 'mentions',
-    scale: ['被动点名 · 低消耗', '主动旁听 · 高响应'],
     className: 'feishu-level-choices',
   });
   form.append(participation);

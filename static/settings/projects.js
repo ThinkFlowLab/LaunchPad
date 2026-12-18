@@ -90,7 +90,6 @@ async function trustedOrganizations(request) {
       ariaLabel: `${owner} 的默认能力上限`,
       options: githubWriteLadderItems(projectCeilingOptions),
       value: value?.capability_ceiling || 'issue',
-      scale: ['保守只读', '高度自动'],
       compact: true,
     });
     return { model, ceiling, controls: [field('默认模型', model), ceiling] };
