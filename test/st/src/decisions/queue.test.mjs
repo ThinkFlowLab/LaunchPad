@@ -4,9 +4,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { identityFixture } from '../../../fixtures/identity-fixture.mjs';
-import { pgFault } from '../../../fixtures/store.mjs';
+import { pgFault, pgStatements, storeDatabaseUrl } from '../../../fixtures/store.mjs';
 import { createSession } from '../../../../dist/identity/users.js';
+import { Database } from '../../../../dist/db/database.js';
 import { DecisionSync, markDecisionDirty, pendingDecisionProjects, syncProjectDecisions } from '../../../../dist/decisions/projection.js';
+import { collectDecisionSources } from '../../../../dist/decisions/sources.js';
+import { currentDecisionSources } from '../../../../dist/decisions/queries.js';
 
 // A console client of a session: JSON in and out, with the session's CSRF token on writes. A mutation always carries a
 // JSON body, even when the route reads none: the server parses one for every write.
@@ -526,4 +529,63 @@ test('what changes a decision marks its project, losing access removes an item a
   assert.deepEqual((await sql`SELECT (SELECT count(*)::int FROM decision_sync_jobs) AS jobs, (SELECT count(*)::int FROM repositories) AS projects`)[0], { jobs: 2, projects: 2 });
   assert.deepEqual(await pendingDecisionProjects(sql, 5), []);
   assert.equal((await itemOf(sql, 'task:t-other', '201')).status, 'active');
+});
+
+test('the projects in scope are read in one pass, whatever their number (#55 review: no per-project loop)', async t => {
+  const f = await identityFixture(t), p = await people(f), sql = f.h.store.pg.sql;
+  await configure(f, p, { architects: [p.A], ses: (api, web) => [{ component_id: api.id, principal_ids: [p.C] }, { component_id: web.id, principal_ids: [p.F] }] });
+  // The same shape in both projects: two tasks that ask, and an open Issue and pull request for the context maps.
+  for (const project of ['101', '201']) {
+    await waiting(sql, `t-${project}-api`, project, { labels: ['api'], question: `Which backoff ${project}?` });
+    await waiting(sql, `t-${project}-web`, project, { labels: ['web'], question: `Which layout ${project}?` });
+    await sql`INSERT INTO board_objects (repository_id, object_type, object_number, title, github_state, last_seen)
+      VALUES (${project}, 'issue', 1, 'An Issue', 'open', ${stamp}), (${project}, 'pr', 2, 'A pull request', 'open', ${stamp})`;
+  }
+  await f.h.store.auditWritten();
+
+  // The two statements that make a pass over the projects: one for the open objects, one for the tasks waiting.
+  const objects = seen => seen.filter(statement => /FROM board_objects o\s+JOIN repositories r ON r\.id=o\.repository_id\s+WHERE o\.repository_id IN \(/.test(statement)).length;
+  const tasks = seen => seen.filter(statement => /FROM tasks t\s+JOIN repositories r ON r\.id=t\.repository_id\s+WHERE t\.repository_id IN \(/.test(statement)).length;
+  // The reads run on a connection of their own, so the statements counted are the read's own and nothing else: the
+  // control plane's background writes cannot make a count of one project differ from a count of two.
+  const statements = [];
+  const reader = new Database({ url: storeDatabaseUrl(f.h.database), applicationName: 'decision-source-read', max: 1, log: () => {}, onStatement: statement => statements.push(statement) });
+  t.after(() => reader.close());
+  const read = async run => { statements.length = 0; const result = await run(reader.sql); return { result, seen: [...statements] }; };
+  const one = await read(sql_ => collectDecisionSources(['101'], { sql: sql_ }));
+  const other = await read(sql_ => collectDecisionSources(['201'], { sql: sql_ }));
+  const both = await read(sql_ => collectDecisionSources(['101', '201'], { sql: sql_ }));
+  assert.deepEqual(one.result.map(source => source.id), ['task:t-101-api', 'task:t-101-web']);
+  assert.deepEqual(other.result.map(source => source.id), ['task:t-201-api', 'task:t-201-web']);
+  // A second project adds rows to the queries, never a query.
+  assert.deepEqual([both.seen.length, other.seen.length], [one.seen.length, one.seen.length]);
+  assert.deepEqual([objects(both.seen), tasks(both.seen)], [1, 1]);
+  // What a read of both returns is what the two single reads returned, project after project, in the order asked for.
+  assert.deepEqual(both.result.map(source => source.id), [...one.result.map(source => source.id), ...other.result.map(source => source.id)]);
+  assert.deepEqual(both.result.map(source => source.fingerprint), [...one.result.map(source => source.fingerprint), ...other.result.map(source => source.fingerprint)]);
+
+  // The read model collects the sources of every project of a scope the same way.
+  const model = await read(sql_ => currentDecisionSources(sql_, ['101', '201']));
+  assert.equal(model.seen.length, one.seen.length);
+  assert.deepEqual([...model.result.get('101').keys()], ['task:t-101-api', 'task:t-101-web']);
+  assert.deepEqual([...model.result.get('201').keys()], ['task:t-201-api', 'task:t-201-web']);
+
+  // The same through the console: a personal queue and a global inbox that span both projects read the sources once.
+  await syncProjectDecisions(f.h.store, '101');
+  await syncProjectDecisions(f.h.store, '201');
+  const [administrator] = await sql`SELECT id FROM users WHERE username = 'administrator'`;
+  for (const [project, key] of [['101', 'task:t-101-api'], ['201', 'task:t-201-api']]) {
+    const item = await itemOf(sql, key, project);
+    const named = await f.admin(`/api/decisions/${item.id}/assign`, 'POST', { revision: item.revision, principal_id: String(administrator.id), reason: 'the administrator answers for this one' });
+    assert.equal(named.status, 201, JSON.stringify(named.value));
+  }
+  await f.h.store.auditWritten();
+  const mine = await pgStatements(f.h.store, () => f.admin('/api/decisions/mine'));
+  assert.equal(mine.result.status, 200, JSON.stringify(mine.result.value));
+  assert.deepEqual([objects(mine.seen), tasks(mine.seen)], [1, 1]);
+  assert.deepEqual([...new Set(mine.result.value.items.map(item => item.repository_id))].sort(), ['101', '201']);
+  const inbox = await pgStatements(f.h.store, () => f.admin('/api/workbench'));
+  assert.equal(inbox.result.status, 200, JSON.stringify(inbox.result.value));
+  assert.deepEqual([objects(inbox.seen), tasks(inbox.seen)], [1, 1]);
+  assert.deepEqual([...new Set(inbox.result.value.decisions.map(item => item.repository_id))].sort(), ['101', '201']);
 });
