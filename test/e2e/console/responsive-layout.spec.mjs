@@ -193,9 +193,9 @@ test('#562 390 / 768 / 1440 核心页不横向溢出，主操作不被浮钮或�
       };
     });
     expect(tablet.overflow).toBe(768);
-    // #707, #1555: the 6 project settings categories wrap instead of scrolling sideways (roles moved to AI 团队 → 角色池).
+    // #707, #1555: the 7 project settings categories wrap instead of scrolling sideways (roles moved to AI 团队 → 角色池).
     expect(tablet.wrap).toBe('wrap');
-    expect(tablet.settingsCategories).toBe(6);
+    expect(tablet.settingsCategories).toBe(7);
     expect(tablet.allOnScreen).toBe(true);
     await page.goto(h.admin + '/#/costs');
     await expect(page.getByRole('heading', { name: '用量与成本', exact: true })).toBeVisible();

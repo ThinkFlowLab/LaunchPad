@@ -385,10 +385,10 @@ test.describe('eval-task-bank-ui', () => {
 });
 
 test.describe('flatten-settings-nav', () => {
-  const projectSettings = [['基本与自动化','basic'],['模型','model'],['运行环境','machine'],['定时与通知','schedules'],['成员与权限','members'],['接入与对外','integrations']];
+  const projectSettings = [['基本与自动化','basic'],['模型','model'],['运行环境','machine'],['定时与通知','schedules'],['成员与权限','members'],['职责与路由','responsibilities'],['接入与对外','integrations']];
   const manager = { call: async (_method, path) => ({ repository_id: path.split('/')[3], generation: 1, state: 'ready', desired: 'ready', revision: 1, computer: {} }) };
 
-  test('project settings expose 6 role-uniform business categories and share the phone picker', async ({ page, browser }) => {
+  test('project settings expose 7 role-uniform business categories and share the phone picker', async ({ page, browser }) => {
     test.setTimeout(120000);
     const h = await harness(undefined, manager, store => ({ engine: new TaskEngine(store, { call: async () => null }) })), errors=[];
     page.on('pageerror', e=>errors.push(e.message));
@@ -423,7 +423,7 @@ test.describe('flatten-settings-nav', () => {
       }
       await page.reload(); await expect(categories.locator('[aria-current=page]')).toHaveText('接入与对外');
 
-      // Non-super-admin project_admin sees the exact same 6 business categories, and legacy #/projects/101/admin redirects to basic.
+      // Non-super-admin project_admin sees the exact same 7 business categories, and legacy #/projects/101/admin redirects to basic.
       const ctx = await browser.newContext({ viewport: { width: 1440, height: 1000 } }), member = await ctx.newPage();
       try {
         await member.goto(h.admin + '/#/projects/101/basic');
