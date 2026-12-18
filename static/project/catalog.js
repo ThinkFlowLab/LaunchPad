@@ -16,6 +16,7 @@ const projectSections = [
   ['machine', '运行环境'],
   ['schedules', '定时与通知'],
   ['members', '成员与权限'],
+  ['responsibilities', '职责与路由'],
   ['integrations', '接入与对外'],
 ];
 // Six role-uniform project settings categories organized purely by business domain (role configuration is entered from AI 团队 → 角色池).
@@ -25,6 +26,7 @@ const projectSettingsSections = [
   ['machine', '运行环境', '虚拟电脑、资源与节点、预编译构建、工具卷、环境密钥与 SSH 主机'],
   ['schedules', '定时与通知', '项目定时任务与事件通知'],
   ['members', '成员与权限', '项目成员授权来源与本地项目管理员分配'],
+  ['responsibilities', '职责与路由', '组件与匹配规则、架构师、组件 SE 与项目 Owner'],
   ['integrations', '接入与对外', 'GitHub 处理账号、公开看板与外部执行端'],
 ];
 function isSuperAdminUser() { return typeof me !== 'undefined' && me?.role === 'super_admin'; }

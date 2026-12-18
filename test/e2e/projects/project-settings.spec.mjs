@@ -136,7 +136,7 @@ test('member read failures replace previous grants, and a project administrator 
     const context = await browser.newContext({ viewport: { width: 390, height: 844 } }), member = await context.newPage();
     try {
       await login(member, f, '/#/projects/101/members', 'project-member', password);
-      await expect(member.locator('.project-nav a')).toHaveCount(6);
+      await expect(member.locator('.project-nav a')).toHaveCount(7);
       await expect(member.locator('.project-nav a[href="#/projects/101/roles"]')).toHaveCount(0);
       await expect(member.locator('.project-nav a[href="#/projects/101/members"]')).toHaveCount(1);
       await expect(member.locator('.project-nav a[href="#/projects/101/admin"]')).toHaveCount(0);
