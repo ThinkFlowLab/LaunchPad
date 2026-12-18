@@ -534,3 +534,33 @@ test('ordinary binding questions and JSON remain visible while actual binding co
     assert.equal(view.sensitive,false,text);assert.equal(view.content,text);
   }
 });
+
+test('a history clean removes what a conversation deletion removes and leaves a tombstone the chat no longer uses', async t => {
+  const { store, ledger, chat } = await fixture(t), sql = store.pg.sql;
+  await ledger.merge(chat, message('old', 10), 'live');
+  await sql`INSERT INTO management_conversations(id,principal_id,tenant_id,scope,created_at,title) VALUES('conversation-1','p1','','platform',now(),'旧会话')`;
+  await sql`INSERT INTO management_messages(id,conversation_id,source_message,input,state,authorization_revision,created_at,updated_at)
+    VALUES('message-1','conversation-1','feishu:inbox-1','{"content":"secret"}','completed',1,now(),now())`;
+  await sql`INSERT INTO management_events(message_id,type,data,created_at) VALUES('message-1','reply','{"text":"secret"}',now())`;
+  await sql`INSERT INTO service_role_own_tasks(id,service_role_id,owner_kind,owner_id,principal_id,fence,title,state,history,created_at,updated_at)
+    VALUES('own-1','management-assistant','management','conversation-1','p1','fence','整理进展','running','[]',1,1)`;
+  await sql`INSERT INTO channel_sessions(id,connector_id,installation_tenant,actor_tenant,actor_id,chat_id,thread_id,project_id,principal_id,conversation_id)
+    VALUES('session-1','connector','tenant','tenant','alice','dm','','','p1','conversation-1')`;
+  await sql`INSERT INTO channel_schedules(id,chat_id,kind,owner_id,created_by,name,prompt,timezone,start_at,state,revision,conversation_id,created_at,updated_at)
+    VALUES('schedule-1',${chat.id},'personal','p1','p1','日报','汇总进展','Asia/Shanghai',1,'active',1,'conversation-1',1,1)`;
+  await seed(store, `INSERT INTO channel_inbox(id,connector_id,event_id,dedup_key,payload,state,conversation_id,created_at,context_revision)
+    VALUES('inbox-1','connector','event-1','dedup-1',?,'completed','conversation-1',10,1)`,
+    store.secrets.seal({ chat_id: 'group', installation_tenant: 'tenant', app_id: 'app', created_at: 10 }, 'channel-event:inbox-1'));
+  await ledger.cleanup(chat.id, 100, (await channelGet(store, 'SELECT revision FROM channel_chats WHERE id=?', chat.id)).revision);
+  // The same derived content a deletion removes is gone, and the conversation is a tombstone.
+  assert.equal((await sql`SELECT count(*)::int AS n FROM management_messages WHERE conversation_id='conversation-1'`)[0].n, 0);
+  assert.equal((await sql`SELECT count(*)::int AS n FROM management_events WHERE message_id='message-1'`)[0].n, 0);
+  assert.equal((await sql`SELECT count(*)::int AS n FROM service_role_own_tasks WHERE owner_id='conversation-1'`)[0].n, 0);
+  const [tombstone] = await sql`SELECT deleted_at,title FROM management_conversations WHERE id='conversation-1'`;
+  assert.ok(tombstone.deleted_at); assert.equal(tombstone.title, null);
+  // The chat and its timer no longer point at it: the next message or run starts a new conversation.
+  assert.equal((await channelGet(store, 'SELECT count(*) n FROM channel_sessions WHERE conversation_id=?', 'conversation-1')).n, 0);
+  assert.equal((await channelGet(store, 'SELECT conversation_id FROM channel_schedules WHERE id=?', 'schedule-1')).conversation_id, null);
+  assert.equal((await channelGet(store, 'SELECT conversation_id FROM channel_inbox WHERE id=?', 'inbox-1')).conversation_id, null);
+  assert.equal((await sql`SELECT state FROM management_conversation_purges WHERE conversation_id='conversation-1'`)[0].state, 'completed');
+});
