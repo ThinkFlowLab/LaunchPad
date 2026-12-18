@@ -97,11 +97,12 @@ export class ChannelConsole {
     const connectors = [...new Set([chat.connector_id, ...(await channelAll(this.service.store, 'SELECT id FROM channel_connectors WHERE provider=? AND app_id=? AND installation_tenant=?',
       chat.provider, chat.app_id, chat.installation_tenant)).map(row => row.id)])];
     return (await channelAll(this.service.store, `SELECT s.conversation_id AS id FROM channel_sessions s
-      JOIN channel_connectors c ON c.id=s.connector_id JOIN management_conversations m ON m.id=s.conversation_id
+      JOIN channel_connectors c ON c.id=s.connector_id JOIN management_conversations m ON m.id=s.conversation_id AND m.deleted_at IS NULL
       WHERE c.provider=? AND c.app_id=? AND c.installation_tenant=? AND s.installation_tenant=? AND s.chat_id=? AND s.project_id=''
       UNION SELECT m.conversation_id AS id FROM channel_messages h
       JOIN channel_inbox i ON i.connector_id IN (${connectors.map(() => '?').join(',')}) AND i.dedup_key='message:'||h.message_id
       JOIN management_messages m ON m.id=i.message_id AND m.conversation_id=i.conversation_id AND m.source_message='feishu:'||i.id
+      JOIN management_conversations c ON c.id=m.conversation_id AND c.deleted_at IS NULL
       WHERE h.chat_id=?`,
       chat.provider, chat.app_id, chat.installation_tenant, chat.installation_tenant, chat.chat_id,
       ...connectors, chat.id)).map(row => row.id);

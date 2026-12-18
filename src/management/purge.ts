@@ -1,0 +1,159 @@
+import type { Store } from '../storage/database.js';
+import { changedModelRequests } from '../models/repo.js';
+import { removeFeedbackFile } from '../feedback/storage.js';
+import { managementTurnStates } from './repo.js';
+
+// What a conversation's deletion removes, in one place, used by every entry point that deletes a management
+// conversation: the console's DELETE (#56) and a channel history clean (src/channels/ledger.ts). Both remove the same
+// derived content, so neither can leave behind what the other took away.
+//
+// The rows go in the caller's transaction; what a row points at on disk (trajectory files, tool result files, feedback
+// payloads) goes after it commits, recorded in management_conversation_purges and retried until it is done.
+
+// The conversations this process deleted. A turn that is running checks synchronously whether its conversation is still
+// there; the database answer comes with its next guard, this one answers at once.
+const deletedConversations = new Set<string>();
+/** Whether this process deleted the conversation; the synchronous liveness checks of a running turn read it. */
+export function conversationDeleted(id: string): boolean { return deletedConversations.has(id); }
+
+/** What a purge of one conversation found, for the caller that removes its files afterwards. */
+export interface ConversationPurgeFacts {
+  conversation_id: string;
+  /** The conversation's message ids, read before the rows that refer to them go. */
+  messages: string[];
+  /** Feedback entries of the conversation, whose payload files are removed after the rows commit. */
+  feedback: string[];
+}
+
+interface PurgeStep {
+  /** The table this step writes, for the reader of this manifest and of a failing statement. */
+  table: string;
+  /** What it does to the rows a conversation owns. */
+  run: (store: Store, facts: ConversationPurgeFacts) => Promise<void>;
+}
+
+/**
+ * Every table a management conversation's derived content lives in, in the order the rows have to go. A table added
+ * here is removed by both entry points at once; nothing else in the control plane deletes these rows.
+ */
+export const conversationPurgeManifest: readonly PurgeStep[] = [
+  { table: 'management_events', run: async (store, { messages }) => {
+    if (messages.length) await store.pg.sql`DELETE FROM management_events WHERE message_id=ANY(${messages}::text[])`;
+  } },
+  { table: 'management_messages', run: async (store, { conversation_id }) => {
+    await store.pg.sql`DELETE FROM management_messages WHERE conversation_id=${conversation_id}`;
+  } },
+  { table: 'service_harness_events', run: async (store, { messages }) => {
+    if (!messages.length) return;
+    await store.pg.sql`DELETE FROM service_harness_events WHERE session_id IN (
+      SELECT id FROM service_harness_sessions WHERE split_part(turn_id,':',1)=ANY(${messages}::text[]))`;
+  } },
+  { table: 'service_harness_sessions', run: async (store, { messages }) => {
+    if (!messages.length) return;
+    await store.pg.sql`DELETE FROM service_harness_sessions WHERE split_part(turn_id,':',1)=ANY(${messages}::text[])`;
+  } },
+  { table: 'service_role_own_tasks', run: async (store, { conversation_id }) => {
+    await store.pg.sql`DELETE FROM service_role_own_tasks WHERE owner_kind='management' AND owner_id=${conversation_id}`;
+  } },
+  { table: 'channel_turn_inputs', run: async (store, { messages }) => {
+    if (messages.length) await store.pg.sql`DELETE FROM channel_turn_inputs WHERE turn_id=ANY(${messages}::text[])`;
+  } },
+  { table: 'feedback_entries', run: async (store, facts) => {
+    facts.feedback = (await store.pg.sql`DELETE FROM feedback_entries WHERE conversation_id=${facts.conversation_id} RETURNING id`).map(row => String(row.id));
+  } },
+  { table: 'model_requests', run: async (store, { conversation_id }) => {
+    // The billing facts stay (id, model, usage, state, times); the bodies of the requests and responses go.
+    const requests = await store.pg.sql`UPDATE model_requests SET request_snapshot=NULL,response_snapshot=NULL,request_ref=NULL,response_ref=NULL
+      WHERE conversation_id=${conversation_id} AND num_nonnulls(request_snapshot,response_snapshot,request_ref,response_ref)>0 RETURNING id`;
+    await changedModelRequests(store, requests.map(row => row.id));
+  } },
+  { table: 'management_commands', run: async (store, { conversation_id }) => {
+    // What a command did stays (operation, target, state, revisions, idempotency key); what the person asked for goes.
+    await store.pg.sql`UPDATE management_commands SET arguments='{}'
+      WHERE source_conversation=ANY(${[conversation_id, 'console:conversation:' + conversation_id]}::text[]) AND arguments<>'{}'`;
+  } },
+  { table: 'channel_sessions', run: async (store, { conversation_id }) => {
+    // A private chat or timer that used the conversation starts a new one at its next message or run.
+    await store.pg.sql`DELETE FROM channel_sessions WHERE conversation_id=${conversation_id}`;
+  } },
+  { table: 'channel_inbox', run: async (store, { conversation_id }) => {
+    // The receipt of a delivered message stays; its link to a conversation that no longer exists goes.
+    await store.pg.sql`UPDATE channel_inbox SET conversation_id=NULL,message_id=NULL WHERE conversation_id=${conversation_id}`;
+  } },
+  { table: 'channel_schedules', run: async (store, { conversation_id }) => {
+    await store.pg.sql`UPDATE channel_schedules SET conversation_id=NULL WHERE conversation_id=${conversation_id}`;
+  } },
+];
+
+/**
+ * Marks a conversation deleted in the caller's transaction: it keeps no title and no topic, and from then on no reader
+ * and no writer finds it. Says whether it was still live.
+ */
+export async function tombstoneConversation(store: Store, id: string): Promise<boolean> {
+  const rows = await store.pg.sql`UPDATE management_conversations
+    SET deleted_at=now(),lifecycle_revision=lifecycle_revision+1,title=NULL,title_revision=NULL,topic_key=NULL
+    WHERE id=${id} AND deleted_at IS NULL RETURNING id`;
+  if (!rows.length) return false;
+  await store.pg.afterCommit(() => { deletedConversations.add(id); });
+  return true;
+}
+
+/**
+ * Removes every row a conversation's derived content lives in, in the caller's transaction, and records what still has
+ * to go from disk. Repeating it changes nothing more. The conversation's own row is the caller's to tombstone.
+ */
+export async function purgeConversationRows(store: Store, conversation: string): Promise<ConversationPurgeFacts> {
+  const facts: ConversationPurgeFacts = {
+    conversation_id: conversation,
+    messages: (await store.pg.sql`SELECT id FROM management_messages WHERE conversation_id=${conversation} ORDER BY seq FOR UPDATE`).map(row => String(row.id)),
+    feedback: [],
+  };
+  for (const step of conversationPurgeManifest) await step.run(store, facts);
+  // A turn of this process follows its message's state in memory: a message that is gone is not running.
+  const states = managementTurnStates(store);
+  await store.pg.afterCommit(() => { for (const message of facts.messages) states.forget(message); });
+  await store.pg.sql`INSERT INTO management_conversation_purges(conversation_id,state,payload_ids) VALUES(${conversation},'pending',${facts.feedback}::text[])
+    ON CONFLICT (conversation_id) DO UPDATE SET state='pending',payload_ids=excluded.payload_ids,next_attempt_at=now(),updated_at=now()`;
+  return facts;
+}
+
+/** Removes what a purged conversation left outside its rows. Throws when something of it is still there. */
+export async function purgeConversationFiles(store: Store, conversation: string, feedback: readonly string[]): Promise<void> {
+  // Never rejects: a file it cannot remove is audited through the store's cleanup hook, and the job below retries.
+  await store.trajectories.remove({ conversation_id: conversation });
+  for (const id of feedback) removeFeedbackFile(store, id);
+  // A file written after the purge, or one whose removal failed, still has its row: the job is not done.
+  const [left] = await store.pg.sql`SELECT (SELECT count(*) FROM trajectory_files WHERE conversation_id=${conversation})
+    + (SELECT count(*) FROM tool_result_files WHERE conversation_id=${conversation}) AS files`;
+  if (Number(left?.files ?? 0) > 0) throw new Error('conversation_files_not_removed');
+}
+
+/**
+ * Removes the files of a conversation whose rows are gone and records the outcome: completed, or a retry with a
+ * backoff of one second to one hour. Never throws; a purge that keeps failing is audited, not raised to a caller.
+ */
+export async function settleConversationPurge(store: Store, conversation: string): Promise<void> {
+  if (store.isClosed) return;
+  const sql = store.pg.sql;
+  const [job] = await sql`SELECT payload_ids FROM management_conversation_purges WHERE conversation_id=${conversation} AND state<>'completed'`;
+  if (!job) return;
+  try {
+    await purgeConversationFiles(store, conversation, (job.payload_ids ?? []).map(String));
+    await sql`UPDATE management_conversation_purges SET state='completed',last_error=NULL,updated_at=now() WHERE conversation_id=${conversation}`;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    await sql`UPDATE management_conversation_purges SET state='retry',attempts=attempts+1,last_error=${message},
+      next_attempt_at=now()+least(interval '1 hour',interval '1 second'*power(2,attempts)),updated_at=now() WHERE conversation_id=${conversation}`;
+    console.error('[management] conversation purge failed for ' + conversation + ':', message);
+    store.audit('system', 'management.conversation.purge_failed', conversation, null);
+  }
+}
+
+/** Runs the purges whose files are still to be removed; the control plane calls it when it starts. */
+export async function recoverConversationPurges(store: Store): Promise<number> {
+  if (store.isClosed) return 0;
+  const due = await store.pg.sql`SELECT conversation_id FROM management_conversation_purges
+    WHERE state<>'completed' AND next_attempt_at<=now() ORDER BY next_attempt_at LIMIT 100`;
+  for (const row of due) await settleConversationPurge(store, String(row.conversation_id));
+  return due.length;
+}

@@ -1,6 +1,7 @@
 import type { Store } from '../storage/database.js';
 import type { Queryable } from '../db/database.js';
 import { changedModelRequests } from '../models/repo.js';
+import { recoverConversationPurges } from './purge.js';
 
 /**
  * What the control plane settles when it starts, as the only process that runs management turns and applies onboarding
@@ -11,6 +12,8 @@ export async function settleManagementState(store: Store): Promise<void> {
   const sql = store.pg.sql;
   // No turn of this process runs yet: nothing follows these messages' states.
   await sql`UPDATE management_messages SET state='interrupted' WHERE state IN ('pending','running')`;
+  // A deletion whose files could not be removed when it ran is finished here.
+  await recoverConversationPurges(store);
   await sql`UPDATE onboarding_receipts SET state='failed',error='onboarding_item_interrupted',updated_at=now() WHERE state='running'`;
   // A command still waiting for approval from before the approval flow was retired never runs: it ends as failed.
   await store.pg.transaction(async tx => {

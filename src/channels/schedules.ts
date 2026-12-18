@@ -471,7 +471,7 @@ export class ChannelSchedules {
       actor = restrictActor(this.host.personalActor(owner.principal_id, chat, 'api'), guard);
     }
     let conversation = row.conversation_id as string | null;
-    if (!conversation || !(await this.store.pg.sql`SELECT 1 FROM management_conversations WHERE id=${conversation} AND principal_id=${actor.principal_id}`).length) {
+    if (!conversation || !(await this.store.pg.sql`SELECT 1 FROM management_conversations WHERE id=${conversation} AND principal_id=${actor.principal_id} AND deleted_at IS NULL`).length) {
       conversation = String(((await management.create(actor, { scope: this.host.personalScope(actor) })).conversation as Json).id);
       await channelRun(this.store, 'UPDATE channel_schedules SET conversation_id=? WHERE id=?', conversation, row.id);
     }

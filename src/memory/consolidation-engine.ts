@@ -319,7 +319,7 @@ export class MemoryConsolidationService {
       if (humans.length) for (const row of await store.pg.sql`SELECT subject AS principal_id, tenant FROM assistant_homes
           WHERE kind='person' AND subject=ANY(${humans}::text[])
         UNION SELECT principal_id, tenant_id FROM management_conversations
-          WHERE principal_id=ANY(${humans}::text[]) AND scope NOT LIKE 'onboarding:%'`) {
+          WHERE principal_id=ANY(${humans}::text[]) AND deleted_at IS NULL AND scope NOT LIKE 'onboarding:%'`) {
         seen.get(String(row.principal_id))?.add(String(row.tenant ?? ''));
       }
       for (const principalId of humans) {
@@ -350,7 +350,7 @@ export class MemoryConsolidationService {
     }
     const { principalId } = parsePersonalScopeId(scopeId);
     return (await store.pg.sql`SELECT 1 FROM management_messages m JOIN management_conversations c ON c.id=m.conversation_id
-      WHERE c.principal_id=${principalId} AND m.state IN ('pending','running') LIMIT 1`).length > 0;
+      WHERE c.principal_id=${principalId} AND c.deleted_at IS NULL AND m.state IN ('pending','running') LIMIT 1`).length > 0;
   }
 
   /** One scheduler tick: checks nightly window, enumerates eligible subjects, yields to real-time work, respects concurrency cap. */
@@ -1041,7 +1041,7 @@ export class MemoryConsolidationService {
 
     const state = await getConsolidationState(store, 'personal_assistant', run.scope_id);
     const convCount = Number((await store.pg.sql`SELECT count(*)::int AS n FROM management_conversations
-      WHERE principal_id=${principalId} AND scope NOT LIKE 'onboarding:%'${tenant ? store.pg.sql` AND (tenant_id='' OR tenant_id=${tenant})` : store.pg.sql``}`)[0]?.n ?? 0);
+      WHERE principal_id=${principalId} AND deleted_at IS NULL AND scope NOT LIKE 'onboarding:%'${tenant ? store.pg.sql` AND (tenant_id='' OR tenant_id=${tenant})` : store.pg.sql``}`)[0]?.n ?? 0);
     const privateChats = await listBoundPersonalPrivateChats(store, principalId, tenant);
     const listedMem = await homes.list(prepared.directory, 'memory', true).catch(() => ({ exists: false, entries: [], truncated: false }));
 

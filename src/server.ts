@@ -500,6 +500,17 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     const publicRequest = path === '/api/setup' && method === 'POST' || path === '/api/auth/login' && method === 'POST';
     let user = publicRequest ? null : actor(store, req);
     if (user && mutation && req.headers['x-csrf-token'] !== user.csrf) fail(403, 'csrf_required');
+    // Deleting a management conversation (#56) sends no body, so it is answered before the generic JSON body read: the
+    // session, Origin and CSRF checks above still decide who may ask.
+    if (method === 'DELETE' && /^\/api\/management\/conversations\/[a-f0-9]+$/.test(path)) {
+      if (!user) return fail(401, 'login_required');
+      if (githubIdentity && await githubIdentity.renewIfLapsed(user.id)) user = actor(store, req);
+      const managementActor = resolveActor(store, sessionToken(req), { channel: 'web' });
+      await store.withAuthorizationGuard(() => assertCurrent(managementActor), async () => {
+        respond(res, 200, (await managementApi.api(managementActor, method, url, {}))!);
+      }, managementActor.principal_id, digest(sessionToken(req)));
+      return;
+    }
     // Streaming binary/archive upload for per-project read-only tools volume (#1322): runs BEFORE the 1 MiB JSON buffer
     // path so multi-GB tool packages stream straight to disk without buffering in control-plane memory.
     const projectToolsUpload = method === 'POST' ? /^\/api\/repositories\/([1-9]\d{0,19})\/tools\/upload$/.exec(path) : null;

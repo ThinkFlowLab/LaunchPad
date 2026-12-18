@@ -42,6 +42,7 @@ import { feishuCardToolName, FeishuCardTurn, makeFeishuCardTool } from '../chann
 import { formatReplyTargetObservation, replyTargetTool, replyTargetToolName, type ReplyTargetTurn, type ResolvedReplyTarget } from '../channels/reply-target.js';
 import { sameRepositoryName } from './repository-name.js';
 import { managementTurnStates, messageEvents, messagesChanged, setMessageState } from './repo.js';
+import { conversationDeleted, purgeConversationRows, settleConversationPurge, tombstoneConversation } from './purge.js';
 import { oldRow, oldRows } from '../tasks/repo/shape.js';
 import type { Queryable } from '../db/database.js';
 import {
@@ -140,7 +141,8 @@ export class ManagementAgent {
     if(project&&!this.service.projects(scoped).length)fail(403,'scope_forbidden');return scoped;
   }
   private async conversationRow(actor:ActorContext,id:string):Promise<Row>{
-    const [found]=await this.store.pg.sql`SELECT * FROM management_conversations WHERE id=${id}`;
+    // A deleted conversation is a tombstone (#56): nothing reads it, and nothing writes to it.
+    const [found]=await this.store.pg.sql`SELECT * FROM management_conversations WHERE id=${id} AND deleted_at IS NULL`;
     if(!found)return fail(404,'conversation_not_found');
     return this.ownConversation(actor,oldRow(found));
   }
@@ -157,9 +159,11 @@ export class ManagementAgent {
   /**
    * For synchronous liveness checks: everything conversation() checks but what reads the database, the transport's source
    * and the unstarted repositories of a tenant conversation (scoped). The turn's next guard checks them. `row` is the
-   * conversation as the turn read it: its person and scope never change, and conversations are never deleted.
+   * conversation as the turn read it: its person and scope never change.
    */
   private conversationNow(actor:ActorContext,row:Row):{row:Row;actor:ActorContext}{
+    // A conversation deleted while the turn runs (#56) is gone at once for these checks; the turn's next guard reads it.
+    if(conversationDeleted(String(row.id)))fail(404,'conversation_not_found');
     return {row:this.ownConversation(actor,row),actor:this.scopedNow(actor,row.scope)};
   }
   async create(actor:ActorContext,input:Json):Promise<Json>{
@@ -185,7 +189,7 @@ export class ManagementAgent {
       // concurrent first open loses the insert below to the unique index and then finds the winner's row.
       for(let attempt=0;;attempt++){
         if(topicKey){
-          const [found]=await sql`SELECT id FROM management_conversations WHERE principal_id=${actor.principal_id} AND scope=${scope} AND topic_key=${topicKey} FOR UPDATE`;
+          const [found]=await sql`SELECT id FROM management_conversations WHERE principal_id=${actor.principal_id} AND scope=${scope} AND topic_key=${topicKey} AND deleted_at IS NULL FOR UPDATE`;
           if(found){
             const existing=(await conversationView(sql,String(found.id),rev))!;
             await this.sourceGuard?.(actor,String(existing.id));
@@ -199,7 +203,7 @@ export class ManagementAgent {
         const id=randomId(),createdAt=now();
         const inserted=await sql`INSERT INTO management_conversations(id,principal_id,tenant_id,scope,topic_key,created_at,title,title_revision)
           VALUES(${id},${actor.principal_id},${scoped.tenant_id??''},${scope},${topicKey},${createdAt},${cleanTitle},${cleanTitle?rev:null})
-          ON CONFLICT (principal_id,scope,topic_key) WHERE topic_key IS NOT NULL DO NOTHING RETURNING id`;
+          ON CONFLICT (principal_id,scope,topic_key) WHERE topic_key IS NOT NULL AND deleted_at IS NULL DO NOTHING RETURNING id`;
         if(inserted.length)return {conversation:(await conversationView(sql,id,rev))!,created:true};
         if(attempt)return fail(409,'conversation_conflict');
       }
@@ -212,7 +216,7 @@ export class ManagementAgent {
     const scopes=new Map<string,Promise<ActorContext>>();
     const sql=this.store.pg.sql;
     const rows=oldRows(await sql`SELECT ${conversationFields(sql,revision)} FROM management_conversations c
-      WHERE c.principal_id=${actor.principal_id} AND c.scope NOT LIKE 'onboarding:%' ORDER BY last_activity_at DESC,c.created_at DESC,c.id DESC LIMIT 100`);
+      WHERE c.principal_id=${actor.principal_id} AND c.deleted_at IS NULL AND c.scope NOT LIKE 'onboarding:%' ORDER BY last_activity_at DESC,c.created_at DESC,c.id DESC LIMIT 100`);
     for(const row of rows){try{
       const scope=String(row.scope);
       if(!scopes.has(scope))scopes.set(scope,this.scoped(actor,scope));
@@ -310,7 +314,7 @@ export class ManagementAgent {
     const [current]=await this.store.pg.sql`SELECT title_revision,(SELECT input::jsonb->>'content' FROM management_messages
         WHERE conversation_id=${conversation} AND authorization_revision=${revision} AND jsonb_typeof(input::jsonb->'content')='string'
           AND trim(input::jsonb->>'content')<>'' ORDER BY seq LIMIT 1) AS content
-      FROM management_conversations WHERE id=${conversation}`;
+      FROM management_conversations WHERE id=${conversation} AND deleted_at IS NULL`;
     const content=String(current?.content??'').trim().slice(0,4000);
     if(!current||current.title_revision!==null&&Number(current.title_revision)===revision||this.titling.get(conversation)===revision||!content)return;
     this.titling.set(conversation,revision);
@@ -332,7 +336,8 @@ export class ManagementAgent {
       if(typeof answer?.content!=='string'||answer.tool_calls?.length)return;
       const title=redactor.text(answer.content).replace(/[\p{Cc}\p{Cf}\s]+/gu,' ').trim();
       if(title&&Array.from(title).length<=96)
-        await this.store.pg.sql`UPDATE management_conversations SET title=${title},title_revision=${revision} WHERE id=${conversation} AND title_revision IS DISTINCT FROM ${revision}`;
+        await this.store.pg.sql`UPDATE management_conversations SET title=${title},title_revision=${revision}
+          WHERE id=${conversation} AND deleted_at IS NULL AND title_revision IS DISTINCT FROM ${revision}`;
     }finally{
       this.releaseTitle(conversation,revision);
     }
@@ -459,9 +464,14 @@ export class ManagementAgent {
     // While the control plane pauses for an update (#1463) the message is kept and answered once the new version runs. A
     // timer's message is not: its turn cannot pause and nothing would resume it, so it runs to its end like any timer turn.
     const deferred=safeShutdown.pausing&&!options.timer;
-    const inserted=await sql`INSERT INTO management_messages(id,conversation_id,source_message,input,state,authorization_revision,created_at,updated_at,input_hash)
-      VALUES(${id},${conversationId},${String(input.source_message)},${JSON.stringify(input)},${deferred?'queued':'pending'},${actor.authorization_revision},${time},${time},${inputHash})
-      ON CONFLICT (conversation_id,source_message) DO NOTHING RETURNING id`;
+    // The deletion of the conversation takes its row before it purges, so a message is never written to a conversation
+    // that is going away (#56): the insert waits for a deletion in progress and then finds nothing to write to.
+    const inserted=await this.store.pg.transaction(async tx=>{
+      if(!(await tx`SELECT 1 FROM management_conversations WHERE id=${conversationId} AND deleted_at IS NULL FOR SHARE`).length)return fail(404,'conversation_not_found');
+      return await tx`INSERT INTO management_messages(id,conversation_id,source_message,input,state,authorization_revision,created_at,updated_at,input_hash)
+        VALUES(${id},${conversationId},${String(input.source_message)},${JSON.stringify(input)},${deferred?'queued':'pending'},${actor.authorization_revision},${time},${time},${inputHash})
+        ON CONFLICT (conversation_id,source_message) DO NOTHING RETURNING id`;
+    });
     if(!inserted.length)return (await replay())!;
     await messagesChanged(this.store,[id]);
     if(deferred)return {id,state:'queued'};
@@ -507,11 +517,34 @@ export class ManagementAgent {
   async resumeWeb():Promise<void>{
     if(safeShutdown.pausing||this.store.isClosed)return;
     for(const row of await this.store.pg.sql`SELECT m.id,m.conversation_id,m.source_message,c.principal_id,c.tenant_id FROM management_messages m
-      JOIN management_conversations c ON c.id=m.conversation_id WHERE m.state IN ('paused','queued') ORDER BY m.created_at,m.seq`){
+      JOIN management_conversations c ON c.id=m.conversation_id AND c.deleted_at IS NULL WHERE m.state IN ('paused','queued') ORDER BY m.created_at,m.seq`){
       if(messageSourceKind(row.source_message)!=='web_console')continue;
       try{await this.resume(resolvePrincipalActor(this.store,String(row.principal_id),String(row.tenant_id),undefined,'web'),String(row.conversation_id),String(row.id));}
       catch(error){await this.finish(String(row.id),'interrupted',['error',{error:(error as any)?.code??'management_resume_failed'}],['paused','queued']);}
     }
+  }
+  /**
+   * Deletes a conversation and everything derived from it (#56); it cannot be undone. The row stays as a tombstone that
+   * holds no title and no topic, its messages, events, model request bodies, own tasks, harness sessions, feedback and
+   * files go, and the billing facts of its model requests and the audit of its commands stay. Deleting a tombstone again
+   * answers the same way. A turn that is running is fenced: it stops, and what it writes later finds no message.
+   */
+  async remove(actor:ActorContext,id:string):Promise<Json>{
+    assertCurrent(actor);
+    const facts=await this.store.pg.transaction(async sql=>{
+      const [found]=await sql`SELECT principal_id,deleted_at FROM management_conversations WHERE id=${id} FOR UPDATE`;
+      if(!found||String(found.principal_id)!==actor.principal_id)return fail(404,'conversation_not_found');
+      if(found.deleted_at)return null;
+      // The tombstone first: a send that waits for this row finds a conversation that no longer accepts messages.
+      if(!await tombstoneConversation(this.store,id))return null;
+      return await purgeConversationRows(this.store,id);
+    });
+    if(!facts)return {conversation_id:id,deleted:true,already_deleted:true};
+    for(const message of facts.messages)this.active.get(message)?.controller.abort();
+    this.titling.delete(id);
+    await settleConversationPurge(this.store,id);
+    this.store.audit(actor.principal_id,'management.conversation.delete',id,null);
+    return {conversation_id:id,deleted:true};
   }
   async stop(actor:ActorContext,conversation:string,message:string):Promise<Json>{
     await this.conversation(actor,conversation);
@@ -537,8 +570,10 @@ export class ManagementAgent {
     };
     // The person's own computer (#457), shared by their Feishu private chat and console conversations of the same scope. Its
     // HOME follows the repositories they may access (started projects and unstarted installed repositories they administer).
-    const [conversationRow]=await this.store.pg.sql`SELECT * FROM management_conversations WHERE id=${conversation}`;
-    const row:Row|undefined=conversationRow?oldRow(conversationRow):undefined;
+    // Deleted while the message waited to start (#56): the message went with its conversation, so there is no turn.
+    const [conversationRow]=await this.store.pg.sql`SELECT * FROM management_conversations WHERE id=${conversation} AND deleted_at IS NULL`;
+    if(!conversationRow)return;
+    const row:Row|undefined=oldRow(conversationRow);
     const tenant=String(row?.tenant_id??''),fence=personFence(this.store,actor.principal_id,tenant);
     const conversationNow=()=>this.conversationNow(base,row??fail(404,'conversation_not_found'));
     // A super administrator decides start requests (#933) here as on 待处理: in their private chat they answer its notice. While

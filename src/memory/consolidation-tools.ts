@@ -1237,7 +1237,7 @@ export function createPersonalConsolidationExecutor(deps: PersonalConsolidationT
   const redactor = () => configuredRedactor(store);
 
   const visibleConversation = async (conversationId: string): Promise<Row | null> => {
-    const row = await oldSql(store.pg).get("SELECT * FROM management_conversations WHERE id=? AND principal_id=? AND scope NOT LIKE 'onboarding:%'", conversationId, actor.principal_id);
+    const row = await oldSql(store.pg).get("SELECT * FROM management_conversations WHERE id=? AND principal_id=? AND deleted_at IS NULL AND scope NOT LIKE 'onboarding:%'", conversationId, actor.principal_id);
     if (!row) return null;
     if (tenant && row.tenant_id && String(row.tenant_id) !== tenant) return null;
     return row;
@@ -1290,12 +1290,12 @@ export function createPersonalConsolidationExecutor(deps: PersonalConsolidationT
                   coalesce((SELECT max(m.updated_at) FROM management_messages m WHERE m.conversation_id=c.id AND m.authorization_revision=?),c.created_at) AS last_activity_at,
                   count(*) OVER () AS total
            FROM management_conversations c
-           WHERE c.principal_id=? AND c.scope NOT LIKE 'onboarding:%'${tenantClause}
+           WHERE c.principal_id=? AND c.deleted_at IS NULL AND c.scope NOT LIKE 'onboarding:%'${tenantClause}
            ORDER BY last_activity_at DESC, c.created_at DESC, c.id DESC LIMIT ? OFFSET ?`,
           authRev, authRev, authRev, actor.principal_id, ...tenantArgs, limit, offset,
         );
         const total = rows.length ? Number(rows[0]!.total) : offset ? Number((await oldSql(store.pg).get(
-          `SELECT count(*)::int AS n FROM management_conversations c WHERE c.principal_id=? AND c.scope NOT LIKE 'onboarding:%'${tenantClause}`,
+          `SELECT count(*)::int AS n FROM management_conversations c WHERE c.principal_id=? AND c.deleted_at IS NULL AND c.scope NOT LIKE 'onboarding:%'${tenantClause}`,
           actor.principal_id, ...tenantArgs))?.n ?? 0) : 0;
         return {
           conversations: rows.map(r => ({
@@ -1385,7 +1385,7 @@ export function createPersonalConsolidationExecutor(deps: PersonalConsolidationT
         if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 50) fail(400, 'invalid_pagination');
         const tenantClause = tenant ? " AND (c.tenant_id='' OR c.tenant_id=?)" : '';
         const tenantArgs = tenant ? [tenant] : [];
-        const ownerIds=(await oldSql(store.pg).all(`SELECT id FROM management_conversations c WHERE c.principal_id=?${tenantClause}`,
+        const ownerIds=(await oldSql(store.pg).all(`SELECT id FROM management_conversations c WHERE c.principal_id=? AND c.deleted_at IS NULL${tenantClause}`,
           actor.principal_id,...tenantArgs)).map(row=>String(row.id));
         const {rows,total} = await pageOwnTasks(store,{kind:'management',owner_id:'',service_role_id:managementAssistant,principal_id:actor.principal_id,fence:String(authRev)},limit,offset,ownerIds);
         return {
@@ -1410,7 +1410,7 @@ export function createPersonalConsolidationExecutor(deps: PersonalConsolidationT
         fields(args, ['task_id']);
         const tenantClause = tenant ? " AND (c.tenant_id='' OR c.tenant_id=?)" : '';
         const tenantArgs = tenant ? [tenant] : [];
-        const ownerIds=(await oldSql(store.pg).all(`SELECT id FROM management_conversations c WHERE c.principal_id=?${tenantClause}`,
+        const ownerIds=(await oldSql(store.pg).all(`SELECT id FROM management_conversations c WHERE c.principal_id=? AND c.deleted_at IS NULL${tenantClause}`,
           actor.principal_id,...tenantArgs)).map(row=>String(row.id));
         const row = await findOwnTask(store,{kind:'management',owner_id:'',service_role_id:managementAssistant,principal_id:actor.principal_id,fence:String(authRev)},text(args.task_id,100),ownerIds);
         if (!row) return { error: 'own_task_not_found' };

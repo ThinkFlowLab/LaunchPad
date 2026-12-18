@@ -1,4 +1,3 @@
-import { changedModelRequests } from '../models/repo.js';
 import type { Row, Store } from '../storage/database.js';
 import { oldRow, oldRows } from '../tasks/repo/shape.js';
 
@@ -83,24 +82,4 @@ export async function readMessage(store: Store, id: string): Promise<Row | undef
 export async function messageCommands(store: Store, conversations: string[], sourceMessage: string): Promise<Row[]> {
   return oldRows(await store.pg.sql`SELECT * FROM management_commands WHERE source_conversation=ANY(${conversations}) AND source_message=${sourceMessage}
     ORDER BY created_at, id`);
-}
-
-/**
- * Clears personal management conversations a channel history clean named, in the caller's transaction: their events
- * go, each message keeps only its source. Repeating it changes nothing more.
- */
-export async function clearManagementConversations(store: Store, conversations: string[]): Promise<void> {
-  if (!conversations.length) return;
-  await store.pg.transaction(async sql => {
-    const messages = await sql`SELECT id,source_message FROM management_messages WHERE conversation_id=ANY(${conversations}) ORDER BY seq FOR UPDATE`;
-    const ids = messages.map(row => String(row.id));
-    await sql`DELETE FROM management_events WHERE message_id=ANY(${ids})`;
-    for (const message of messages) await sql`UPDATE management_messages SET input=${JSON.stringify({ source_message: message.source_message, content: '本地保留范围已清理。' })},
-      state=CASE WHEN state IN ('pending','running') THEN 'interrupted' ELSE state END WHERE id=${message.id}`;
-    await messagesChanged(store, ids);
-    // The request bodies the model ledger kept for these conversations go with them.
-    const requests = await sql`UPDATE model_requests SET request_snapshot=NULL,response_snapshot=NULL,request_ref=NULL,response_ref=NULL
-      WHERE conversation_id=ANY(${conversations}) AND num_nonnulls(request_snapshot,response_snapshot,request_ref,response_ref)>0 RETURNING id`;
-    await changedModelRequests(store, requests.map(row => row.id));
-  });
 }

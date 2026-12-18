@@ -1,4 +1,4 @@
-import {clearManagementConversations} from '../management/repo.js';
+import {purgeConversationRows, settleConversationPurge, tombstoneConversation} from '../management/purge.js';
 import {cleanRoleConversation} from '../roles/repo/conversations.js';
 import { channelAll, channelGet, channelRun, channelSourcesChanged, channelTransaction, lockChannelKey } from './repo.js';
 import { configuredRedactor } from '../core/redaction.js';
@@ -359,6 +359,7 @@ export class ChannelLedger {
     // Trajectory and encrypted resource files are removed only after the transaction commits: a later failure rolls the rows
     // back, and files of kept messages/conversations must not disappear with it.
     const removedConversations = new Set<string>();
+    const purgedConversations = new Set<string>();
     let removedResources: string[] = [];
     await channelTransaction(this.store, async () => {
       const chat = await channelGet(this.store, 'SELECT * FROM channel_chats WHERE id=? AND revision=? FOR UPDATE', id, revision);
@@ -380,10 +381,16 @@ export class ChannelLedger {
         }
       }
       // Personal management context is derived from the same local sources. Keep command audit/receipts. The conversations
-      // and the group's role conversation, with the request bodies the model ledger kept for them, are in PostgreSQL too:
-      // they are cleared in this transaction.
-      await clearManagementConversations(this.store, [...management]);
-      for (const conversation of management) removedConversations.add(conversation);
+      // and the group's role conversation are in PostgreSQL too: their derived content goes in this transaction, by the
+      // same purge a conversation's deletion uses (#56), so a clean leaves nothing a deletion would have removed.
+      // An inbox row of a group names the group's own conversation, which is not a management conversation: its derived
+      // content goes with cleanRoleConversation below.
+      for (const conversation of management) {
+        if (!(await channelGet(this.store, 'SELECT 1 FROM management_conversations WHERE id=? AND deleted_at IS NULL', conversation))) continue;
+        if (!(await tombstoneConversation(this.store, conversation))) continue;
+        await purgeConversationRows(this.store, conversation);
+        purgedConversations.add(conversation);
+      }
       await channelRun(this.store, "UPDATE channel_service_turns SET reply=NULL,updated_at=CASE WHEN state='running' THEN ? ELSE updated_at END,state=CASE WHEN state='running' THEN 'interrupted' ELSE state END,error=CASE WHEN state='running' THEN 'conversation_history_cleaned' ELSE error END WHERE chat_id=?",Date.now(),id);
       await channelRun(this.store, 'DELETE FROM channel_service_events WHERE turn_id IN (SELECT id FROM channel_service_turns WHERE chat_id=?)', id);
       await cleanRoleConversation(this.store, id, Date.now());
@@ -404,6 +411,8 @@ export class ChannelLedger {
       const removed = removeResourceFiles(this.store, removedResources);
       if (removed.failed) this.store.audit('system', 'channel.history_cleanup_failed', id, null);
     }
+    // What the management conversations left on disk goes with their rows, and is retried until it does.
+    await Promise.all([...purgedConversations].map(conversation => settleConversationPurge(this.store, conversation)));
     // A failure here is audited after the rows committed, the same way a project deletion records files it could not remove (#771).
     await Promise.all([...removedConversations].map(async conversation => {
       try { await this.store.trajectories.remove({ conversation_id: conversation }); }
