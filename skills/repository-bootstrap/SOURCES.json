@@ -1,0 +1,20 @@
+{
+  "repository": "https://github.com/DigMate-org/LaunchPad",
+  "revision": "1abf9d7f18c266e40ac017bc734f6b1177e451a0",
+  "license": "Apache-2.0",
+  "references": [
+    "AGENTS.md",
+    "docs/features/onboarding-and-access.md",
+    "https://github.com/apache/magpie/blob/cc864e1cdf598a06dd08cb1698ab298bebcbb51b/plugins/magpie-utilities/skills/prepare-for-agents/SKILL.md",
+    "https://github.com/poteto/verification-skill-example/blob/d5abe70d0d8c671672b6cef4069363f26c488feb/.cursor/skills/verify-atlas/references/features/README.md",
+    "https://github.com/poteto/verification-skill-example/blob/d5abe70d0d8c671672b6cef4069363f26c488feb/.cursor/skills/verify-atlas/references/features/sign-in.md",
+    "https://github.com/yetone/magpie/blob/383bc23acffbcff7e540a68641cc018d624a5c97/docs/subsystems/README.md",
+    "https://github.com/yetone/magpie/blob/383bc23acffbcff7e540a68641cc018d624a5c97/docs/code-standards.md",
+    "https://github.com/ScienceDiscovery/sciencediscovery/blob/278773060d699c3756570f7fa56c4f6a9804ab/.ci/README.md",
+    "https://github.com/ScienceDiscovery/sciencediscovery/blob/278773060d699c3756570f7fa56c4f6a9804ab/.ci/ci-contract.mjs",
+    "https://github.com/ScienceDiscovery/sciencediscovery/blob/278773060d699c3756570f7fa56c4f6a9804ab/.github/workflows/ci.yml",
+    "https://github.com/warpdotdev/open-factory-spec/blob/b1eb020dfc8de1c475c6bfdc8d2a9b6274370785/SPEC.md",
+    "https://github.com/warpdotdev/open-factory-spec/blob/b1eb020dfc8de1c475c6bfdc8d2a9b6274370785/docs/blueprints.md"
+  ],
+  "adaptation": "Original LaunchPad wording and scaffold. The references inform inventory, feature verification, design ownership, before/after evidence, shared test discovery, cumulative CI, the stable merge gate, and the Blueprint's stage transitions and scoped publication gate."
+}

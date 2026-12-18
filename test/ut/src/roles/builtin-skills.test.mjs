@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {existsSync, readdirSync, readFileSync, statSync} from 'node:fs';
 import {builtinSkillFiles, builtinSkillSummary} from '../../../../dist/roles/builtin-skills.js';
+import {parse} from 'yaml';
 
 // Every built-in skill under skills/ is a self-contained bundle an agent can load: its front matter names it, its sources
 // and license are recorded, and every link inside it reaches a file the bundle actually serves.
@@ -29,7 +30,7 @@ test('a bundle serves SKILL.md, SOURCES.json and its references, and every relat
   for (const id of ids) {
     const files = builtinSkillFiles(id), paths = files.map(f => f.path), byPath = new Map(files.map(f => [f.path, f.content]));
     assert.deepEqual(paths.slice(0, 2), ['SKILL.md', 'SOURCES.json'], id);
-    const references = existsSync(new URL(id + '/references/', root)) ? readdirSync(new URL(id + '/references/', root)).filter(n => n.endsWith('.md')).sort().map(n => 'references/' + n) : [];
+    const references = existsSync(new URL(id + '/references/', root)) ? readdirSync(new URL(id + '/references/', root)).filter(n => /\.(md|ya?ml)$/.test(n)).sort().map(n => 'references/' + n) : [];
     assert.deepEqual(paths.slice(2), references, id);
     for (const file of files) assert.equal(file.bytes, Buffer.byteLength(file.content), file.path);
     for (const [path, content] of byPath) {
@@ -43,6 +44,30 @@ test('a bundle serves SKILL.md, SOURCES.json and its references, and every relat
       }
     }
   }
+});
+
+test('the repository bootstrap blueprint routes local verification through authorization before publication', () => {
+  const file = builtinSkillFiles('repository-bootstrap').find(f => f.path === 'references/bootstrap-blueprint.yaml');
+  const { blueprint } = parse(file.content);
+  const { stages } = blueprint;
+  const targets = edges => typeof edges === 'string' ? [edges] : edges.map(edge => edge.stage);
+  const entry = targets(blueprint.start.to);
+  assert.deepEqual(entry, ['intake']);
+  for (const [name, stage] of Object.entries(stages)) {
+    assert.equal(stage.worker, blueprint.worker, name);
+    assert.ok(stage.inputs && stage.outputs && stage.prompt, name);
+    assert.ok(targets(stage.to).every(target => target === 'end' || Object.hasOwn(stages, target)), name);
+  }
+  const reached = new Set(entry);
+  for (const name of reached) {
+    if (name !== 'end') for (const target of targets(stages[name].to)) reached.add(target);
+  }
+  assert.deepEqual([...reached].sort(), [...Object.keys(stages), 'end'].sort());
+  assert.deepEqual(targets(stages.intake.to), ['prepare_new', 'inspect_existing', 'handoff']);
+  assert.deepEqual(targets(stages.verify.to), ['adapt', 'authorize_publish', 'handoff']);
+  assert.deepEqual(Object.keys(stages).filter(name => targets(stages[name].to).includes('publish')), ['authorize_publish']);
+  assert.ok(stages.authorize_publish.gates.publish_scope.when);
+  assert.deepEqual(targets(stages.publish.to), ['observe', 'handoff']);
 });
 
 test('the CI gate skill states the rules its users rely on', () => {

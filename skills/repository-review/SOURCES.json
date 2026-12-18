@@ -1,0 +1,11 @@
+{
+  "repository": "https://github.com/DigMate-org/LaunchPad",
+  "revision": "1abf9d7f18c266e40ac017bc734f6b1177e451a0",
+  "license": "Apache-2.0",
+  "references": [
+    "docs/prompts/pr-review.md",
+    "https://github.com/yetone/magpie/blob/383bc23acffbcff7e540a68641cc018d624a5c97/docs/code-standards.md",
+    "https://github.com/poteto/verification-skill-example/blob/d5abe70d0d8c671672b6cef4069363f26c488feb/README.md"
+  ],
+  "adaptation": "Original LaunchPad wording. Recording the reviewed revision and verifying a claim at its real entry point are drawn from the referenced workflows."
+}

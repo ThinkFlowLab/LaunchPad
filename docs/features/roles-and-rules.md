@@ -82,11 +82,15 @@ launchpad 把单个仓库的行为集中收敛在控制台的项目配置里（�
   - **平台权限**：`delegation`（委派角色）、`project_tasks`（同项目其他任务只读查询 `list_project_tasks`/`read_project_task`，读写还可修改任务、声明依赖等待 `wait_for_tasks`、调整优先级与关联任务）、`project_memory`（项目共享知识读/写）。
   - **GitHub 权限**：一个「GitHub 写入」档位（`github_write`：只读 / 可评论 / 可提 Issue / 可开 PR / 可合并，与能力上限同一条阶梯），加各资源读取 `github_issues`、`github_pull_requests`、`github_actions`、`github_contents`、`github_checks`、`github_statuses`（无/只读）。内置 Manager 为「可合并」，其余内置角色为「只读」（它们的交付走任务写入授权）。升级前保存的逐资源读写不改写，按能写的内容推算档位（Contents 写为「可合并」，Pull Request 写为「可开 PR」，Issue 或 Actions 写为「可提 Issue」）；在编辑器里选一档保存后，各资源只保留读取。
   - **内置基础能力**：使用虚拟电脑（文件与命令）是所有工作角色的内置能力，不单独设权限开关。全平台角色与助手（含全部 5 种后端 `pi`/`claude_code`/`codex`/`icode`/`workswarm`、项目工作角色、对象 Manager 分派、角色对话、个人管理助手、飞书群聊助手与夜间自动记忆整理）同时默认获得只写工具 `submit_feedback`（append-only），用于反馈真实、可复现的平台问题（Skill、工具、提示词、流程或环境）；该工具不扩大任何业务或 GitHub 权限，也不向任何角色暴露读取、检索、修改或删除意见箱的能力，并受全局意见箱开关与单次运行提交上限约束（在「系统设置 → 角色意见箱」配置）。部署带有网页读取服务时，项目工作角色、Manager 分派和角色对话还默认获得 `web_read`，用来读取公开网页正文，但只在本次运行的项目电脑开了外网出口时提供；关掉外网出口的项目看不到这个工具。它不替代任何已有能力：外部 CLI 自带的 WebFetch/WebSearch 和项目电脑里的浏览器照常可用。
-- **内置 Skill 与角色默认绑定（`skills/bundles.json`）**：平台内置五个 Skill，并按角色提供默认直接绑定与一键勾选推荐组合（`skills/bundles.json` 仅作为轻量推荐预设，不再要求用户维护中间「技能包」）：
+- **内置 Skill 与角色默认绑定（`skills/bundles.json`）**：平台按角色提供默认直接绑定与一键勾选推荐组合（`skills/bundles.json` 作为推荐预设）：
   - `roadmap-decomposition`（规划与拆分）：默认绑定给 `Manager`；
   - `layered-ci-gates`（CI 门禁规范）：默认绑定给 `Manager`、`Developer`、`Reviewer` 与全局管理助手；
   - `test-driven-development`、`systematic-debugging`（开发与排障实践）：默认绑定给 `Developer`、`Tester`；
-  - `feishu-cards`（飞书互动卡片，仅飞书渠道生效）：默认绑定给全局管理助手（Web 控制台自动过滤）与飞书群聊助手。
+  - `feishu-cards`（飞书互动卡片，仅飞书渠道生效）：默认绑定给全局管理助手（Web 控制台自动过滤）与飞书群聊助手；
+  - `public-board-customization`（公开看板定制）：默认绑定给全局管理助手；
+  - `repository-bootstrap`（建仓与基础配置）：默认绑定给 `Manager` 与全局管理助手，提供 Node.js + TypeScript 模板和已有仓盘点流程；
+  - `repository-development`（仓库开发与行为验证）：默认绑定给 `Developer`、`Tester`，指导按实际入口验证行为并提交测试结果；
+  - `repository-review`（仓库变更检视）：默认绑定给 `Manager`、`Reviewer`，指导在明确的 base/head 提交上核对行为、测试和 CI 证据。
   - **版本演进策略**：使用默认配置（`follows_default`）的项目自动跟随最新内置 Skill 版本；已保存自定义配置的项目锁定原版本，当镜像带来新版内置 Skill 时，角色概览与角色编辑页给出「有新版本」提示并支持一键升级，绝不静默覆盖。
 
 ## 5. 仓库 Skill（`.agents/skills/`）与独立技能库

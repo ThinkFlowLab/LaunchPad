@@ -1,0 +1,33 @@
+name: Checks
+
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  validate:
+    uses: ./.github/workflows/validate.yml
+    with:
+      integration: ${{ github.event_name != 'pull_request' }}
+
+  checks:
+    name: checks
+    if: always()
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    env:
+      VALIDATION: ${{ needs.validate.result }}
+    steps:
+      - name: Require validation for this event
+        run: test "$VALIDATION" = success

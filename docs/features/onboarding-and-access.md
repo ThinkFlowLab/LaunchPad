@@ -44,6 +44,30 @@
 
 面向仓库维护者（仓库 Admin / 组织 Owner）与超级管理员，接入分两步：
 
+### 可选准备：按建仓规范初始化新仓
+
+Agent 根据项目和仓库归属选模板、补上真实行为并验收。脚手架按确定的输入生成本地基础文件。维护者或具备权限的连接负责发布首个提交，并确认远端 CI 和分支规则。完整的文件基线、阶段门禁和验收记录见[建仓规范](../../skills/repository-bootstrap/references/repository-standard.md)。
+
+[建仓蓝图](../../skills/repository-bootstrap/references/bootstrap-workflow.md)参考 Open Factory Spec，把新仓和已有仓的入口、验收失败后的回退、远端发布前的授权核对，以及发布后的提交与 CI 核验写成明确阶段。管理助手和 Manager 按阶段读取指引，由 LaunchPad 的现有权限控制发布。
+
+在 LaunchPad 源码目录运行以下命令。Node.js 要求 22.13 或更新版本，目标目录须尚未创建。
+
+```sh
+node skills/repository-bootstrap/scripts/scaffold.mjs --name example-app --to ../example-app
+cd ../example-app
+npm ci
+npm run check
+npm test
+npm run test:integration
+npm start -- Ada
+```
+
+生成的仓库含 `AGENTS.md`、开发和设计文档、按功能组织的验证说明、行为测试和 GitHub Actions。根 `AGENTS.md` 先给出通用规则，再按任务链接到开发、修复、验证、评审、文档和 CI 流程。每个流程按需指向相关子系统或功能的细节。用 `--dry-run` 可先查看将生成的位置。维护者将初始提交推送到 GitHub 后再安装 App。对于已有仓库，可以让管理助手先盘点缺项，确认后按现有开发流程提交补齐 PR。
+
+Node.js 模板参考 ScienceDiscovery 的累积分层、统一测试发现和稳定合入检查。PR 跑 L1 静态检查和 L2 构建、单测，合并队列和主干推送跑 L3 集成验证，L4 夜间扩展 Node.js 版本，L5 版本发布验证压缩包。合并队列需要在 GitHub 上启用，实际运行状态以各阶段的检查结果为准。[ScienceDiscovery CI 说明](https://github.com/ScienceDiscovery/sciencediscovery/blob/278773060d699c3756570f7fa56c4f6a9804ab/.ci/README.md)
+
+模板的 `CONTRIBUTING.md` 从定位受影响的行为写到 PR 交付。子系统设计页链接到实现入口、行为契约和相关测试。功能验证页列出实际入口、前置条件、可复现步骤、预期结果和易误判的现象。PR 模板保留测试的提交 SHA、命令及实际结果，修复时可并列记录旧实现失败与修复后通过的证据。[Magpie 子系统文档](https://github.com/yetone/magpie/blob/383bc23acffbcff7e540a68641cc018d624a5c97/docs/subsystems/README.md) · [Magpie 开发规范](https://github.com/yetone/magpie/blob/383bc23acffbcff7e540a68641cc018d624a5c97/docs/code-standards.md) · [poteto 功能验证示例](https://github.com/poteto/verification-skill-example/blob/d5abe70d0d8c671672b6cef4069363f26c488feb/.cursor/skills/verify-atlas/references/features/sign-in.md)
+
 ### 第一步：安装 GitHub App 并同步
 
 1. 打开 App 安装页（如 `https://github.com/apps/agent-ci-infra-bot/installations/select_target`），勾选目标仓库（支持公开或私有仓库，要求至少有一个提交，不限开发语言）。安装完成后若浏览器经 Setup URL 返回控制台，即使本次安装未从控制台发起，页面也会友好提示等待 Webhook 自动同步而非报错。

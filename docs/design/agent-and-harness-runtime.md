@@ -28,6 +28,7 @@
 每次角色执行都是 `task_runs` 中的一次版本化 RoleRun，统一经历 `prepare → start → events / checkpoint / cancel → collect / recover`：
 
 - **不可变运行快照（`RunContext`）**：启动时按内容哈希固化角色定义、模型版本、Skill 文件与哈希、有效权限、环境、预算及不可变 `source_ref`/`candidate_ref`；写入前强制经 `assertSecretFree` 校验无密钥泄漏。
+- **Skill 按需读取**：工作角色的初始任务上下文提供固定 Bundle 的版本及各 Skill 的名称、描述和入口路径。原生运行时读取挂载的入口与配套文件，工具运行时可用 `read_skill` 查询完整清单或读取单个文件。
 - **单调租约（`lease_epoch`）与短时运行令牌（`rrt_…`）**：
   - 每次绑定分配单调递增 `lease_epoch` 并签发 15 分钟续期运行令牌（仅存哈希，绑定租户/项目/任务/run/epoch/角色/能力）；新 run 接管或取消时旧令牌立即撤销，旧 epoch 迟到事件/提交全部拒绝。
 - **能力准入（`admitRun`）与累计预算**：

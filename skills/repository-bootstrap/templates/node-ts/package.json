@@ -1,0 +1,20 @@
+{
+  "name": "launchpad-node-ts",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "check": "tsc --noEmit && node scripts/check-test-layout.mjs",
+    "build": "tsc",
+    "test": "npm run build && node --test \"test/unit/**/*.test.mjs\"",
+    "start": "node dist/cli.js",
+    "test:integration": "npm run build && node --test \"test/integration/**/*.test.mjs\""
+  },
+  "devDependencies": {
+    "@types/node": "22.20.5",
+    "typescript": "5.9.3"
+  }
+}

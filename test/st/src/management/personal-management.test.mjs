@@ -332,7 +332,7 @@ test('the management assistant reads a built-in skill on demand, by its own path
   // What the model knows before reading: the skill's name, purpose and entry path.
   assert.match(description,/layered-ci-gates\/SKILL\.md \(Design or review a repository's CI as cumulative gates/);
   const results=w.history.events.filter(e=>e.type==='tool_result'&&e.data.name==='read_skill').map(e=>e.data.result);
-  assert.deepEqual(results[0].skills.map(s=>s.name),['layered-ci-gates','public-board-customization']);
+  assert.deepEqual(results[0].skills.map(s=>s.name),['layered-ci-gates','public-board-customization','repository-bootstrap']);
   assert.ok(results[0].skills[0].files.some(file=>file.path==='layered-ci-gates/references/layers.md'));
   assert.ok(!results[0].skills[0].files.some(file=>file.path.endsWith('LICENSE')));
   assert.match(results[1].content,/^---\nname: layered-ci-gates/);

@@ -1,0 +1,125 @@
+# Blueprint fragment using the Open Factory Spec v0.2.0 shape.
+blueprint:
+  worker: foreman
+  start:
+    to: intake
+  stages:
+    intake:
+      worker: foreman
+      inputs: The user's request, any supplied target, and the current checkout.
+      outputs: Repository target, requested scope, stack, and classification as new, existing, or unresolved.
+      prompt: >-
+        Resolve the purpose, owner, repository name, visibility, default branch, and available access.
+        Check whether there is a trusted base commit. Resolve necessary input with the user and keep reversible defaults explicit.
+      to:
+        - stage: prepare_new
+          when: A new repository or an empty remote is in scope and the local target and starter are known.
+        - stage: inspect_existing
+          when: The target contains a trusted base commit.
+        - stage: handoff
+          when: The request is advisory or work is blocked by missing target or access information.
+
+    prepare_new:
+      worker: foreman
+      inputs: Resolved local destination, template revision, and first usable behavior.
+      outputs: Local scaffold and its template revision, or the exact generation blocker.
+      prompt: >-
+        Use the versioned scaffold for the selected stack. Preview the destination before generating.
+        Preserve existing directories and keep remote operations for the publication path.
+      to:
+        - stage: adapt
+          when: A new scaffold is ready to adapt or verify.
+        - stage: handoff
+          when: Generation requires a different destination, template, or capability.
+
+    inspect_existing:
+      worker: foreman
+      inputs: Trusted base SHA and the user's requested additions.
+      outputs: Evidence-backed gaps and the agreed update scope.
+      prompt: >-
+        Inspect the base branch's instructions, docs, build and test commands, and CI.
+        Preserve established workflows. Plan the agreed changes for normal PR delivery.
+      to:
+        - stage: adapt
+          when: The user requested changes and the inspection found gaps in scope.
+        - stage: handoff
+          when: The task is an audit, there are no gaps in scope, or implementation is blocked.
+
+    adapt:
+      worker: foreman
+      inputs: Scaffold or base checkout, agreed changes, and any failed local verification.
+      outputs: A local candidate with matching product behavior, docs, tests, and CI.
+      prompt: >-
+        Implement the requested behavior or agreed additions. Keep a labeled runnable example for a scaffold-only request.
+        When returning from verification, repair the current candidate within scope.
+      to:
+        - stage: verify
+          when: A local candidate is ready to check.
+        - stage: handoff
+          when: The current scope or capabilities prevent completing the candidate.
+
+    verify:
+      worker: foreman
+      inputs: Local candidate, template or base revision, and the repository creation standard.
+      outputs: Candidate SHA and actual local check results, or a specific failure or blocker.
+      prompt: >-
+        Verify required files and links, install locked dependencies, run checks and tests, and exercise the real
+        entry point. Validate the workflow definitions and record command results. Repeat the checks after any repair.
+      to:
+        - stage: adapt
+          when: A failed required check can be fixed within the current scope.
+        - stage: authorize_publish
+          when: Required local checks passed and the user requested remote delivery.
+        - stage: handoff
+          when: Local delivery is sufficient or a required check failed or remains blocked.
+
+    authorize_publish:
+      worker: foreman
+      inputs: Verified candidate SHA, exact repository target, and existing authorization.
+      outputs: Confirmed delivery scope, revised scope, or a publication blocker.
+      prompt: >-
+        Compare the intended repository, visibility, branch or PR, and write action with the user's request and
+        the connection's actual permissions. Keep this stage read-only.
+      gates:
+        publish_scope:
+          when: A requested remote write materially exceeds or differs from the destination, visibility, or action already authorized.
+          prompt: Present the proposed destination, visibility, and write action for the user's decision.
+          outputs: Approve the proposed scope, revise it with details, or decline publication.
+      to:
+        - stage: intake
+          when: The user revised the repository target or scope.
+        - stage: publish
+          when: The exact scope is authorized, required local checks passed, and the connection permits the write.
+        - stage: handoff
+          when: Publication was declined or the required authorization or connection permission is unavailable.
+
+    publish:
+      worker: foreman
+      inputs: Verified candidate SHA and confirmed scope from authorize_publish.
+      outputs: Remote URL and observed SHA, PR URL when applicable, or the exact write failure.
+      prompt: >-
+        Publish the verified first commit to the agreed new repository, or open the agreed PR for an existing repository.
+        Use the authorized connection and read back the branch or PR head to compare it with the verified candidate.
+      to:
+        - stage: observe
+          when: The remote branch or PR head matches the verified candidate.
+        - stage: handoff
+          when: Publication failed or the remote revision could not be verified.
+
+    observe:
+      worker: foreman
+      inputs: Verified remote revision and the checks expected for its event.
+      outputs: Hosted run links and actual outcomes, plus any pending event or repository setting.
+      prompt: >-
+        Read hosted checks for the published revision and separately verify any repository protection in scope.
+        Record failures, pending checks, and unavailable events. Use the normal PR flow for follow-up fixes in scope.
+      to: handoff
+
+    handoff:
+      worker: foreman
+      inputs: The current plan, candidate, or observed remote state and any blocker.
+      outputs: Completion record with separate local checks, remote publication, hosted CI, and settings.
+      prompt: >-
+        Report the scope, template revision or trusted base, candidate SHA, commands and results, and verified remote links.
+        Name the precise blocker for any incomplete required step and retain the verified local commit.
+      to: end
