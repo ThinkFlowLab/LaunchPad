@@ -206,13 +206,18 @@ export async function syncProjectDecisions(store: Store, repositoryId: string): 
   const lease = randomId();
   const dirtyAtStart = await store.pg.transaction(async sql => {
     await sql`INSERT INTO decision_sync_jobs (repository_id) VALUES (${repositoryId}) ON CONFLICT (repository_id) DO NOTHING`;
-    const [job] = await sql`SELECT dirty_revision::text AS dirty, processed_revision::text AS processed, lease, lease_until, next_attempt
-      FROM decision_sync_jobs WHERE repository_id = ${repositoryId} FOR UPDATE`;
+    // Whether this project may be synced is decided on the database's own clock. The dirty marks wrote `next_attempt`
+    // with `now()`, so a control plane whose clock runs a few milliseconds behind the database would read a mark made
+    // a moment ago as still lying in the future and skip a project that is dirty right now.
+    const [job] = await sql`SELECT dirty_revision::text AS dirty, clock_timestamp() AS clock
+      FROM decision_sync_jobs
+      WHERE repository_id = ${repositoryId}
+        AND dirty_revision > processed_revision
+        AND next_attempt <= clock_timestamp()
+        AND (lease IS NULL OR lease_until IS NULL OR lease_until <= clock_timestamp())
+      FOR UPDATE`;
     if (!job) return null;
-    const now = new Date();
-    if (job.lease && job.lease_until && new Date(job.lease_until as string | Date) > now) return null;
-    if (BigInt(String(job.dirty)) <= BigInt(String(job.processed))) return null;
-    if (new Date(job.next_attempt as string | Date) > now) return null;
+    const now = new Date(job.clock as string | Date);
     await sql`UPDATE decision_sync_jobs SET lease = ${lease}, lease_until = ${new Date(now.getTime() + LEASE_MS)}, last_error = NULL
       WHERE repository_id = ${repositoryId}`;
     return String(job.dirty);
@@ -234,8 +239,12 @@ export async function syncProjectDecisions(store: Store, repositoryId: string): 
         FROM decision_items WHERE repository_id = ${repositoryId} AND status IN ('active', 'overdue') FOR UPDATE`)
         .map(row => liveItem(row as Record<string, unknown>));
       const byItemKey = new Map(live.map(item => [item.source_key, item]));
-      const now = new Date();
-      const tenant = (await sql`SELECT tenant_id FROM repositories WHERE id = ${repositoryId}`)[0]?.tenant_id ?? null;
+      // One clock for the whole snapshot, and it is the database's: the reads derive `overdue` from `due_at <= now()`
+      // and the dirty marks are stamped with `now()`, so a deadline or a spacing computed from another clock would not
+      // agree with either.
+      const [project] = await sql`SELECT tenant_id, clock_timestamp() AS clock FROM repositories WHERE id = ${repositoryId}`;
+      const tenant = project?.tenant_id ?? null;
+      const now = project?.clock ? new Date(project.clock as string | Date) : new Date();
 
       const facts = await loadSourceFacts(store, [...new Set(sources.map(source => source.task_id).filter((id): id is string => Boolean(id)))]);
       const routing = await routingForProject(sql, repositoryId, tenant);
@@ -303,15 +312,16 @@ export async function syncProjectDecisions(store: Store, repositoryId: string): 
       }
 
       await sql`UPDATE decision_sync_jobs SET processed_revision = ${dirtyAtStart}, lease = NULL, lease_until = NULL, last_error = NULL,
-          next_attempt = ${new Date(Date.now() + SPACING_MS)}
+          next_attempt = ${new Date(now.getTime() + SPACING_MS)}
         WHERE repository_id = ${repositoryId} AND lease = ${lease}`;
       return outcome;
     });
     return result;
   } catch (error) {
-    // Nothing was written: the transaction rolled back. Record why, and let the next attempt start later.
+    // Nothing was written: the transaction rolled back. Record why, and let the next attempt start later — again on the
+    // database's clock, which is the one the marks are stamped with.
     await store.pg.sql`UPDATE decision_sync_jobs SET lease = NULL, lease_until = NULL, last_error = ${String((error as Error)?.message ?? error).slice(0, 500)},
-        next_attempt = ${new Date(Date.now() + RETRY_MS)}
+        next_attempt = clock_timestamp() + ${`${RETRY_MS} milliseconds`}::interval
       WHERE repository_id = ${repositoryId} AND lease = ${lease}`.catch(() => {});
     throw error;
   }
