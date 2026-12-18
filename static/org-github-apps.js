@@ -242,6 +242,17 @@ function orgBatchMigrateCard(org, projects, migrationTargets, options, redraw) {
   return section;
 }
 
+// A confirmation must survive a repaint of this page: the console redraws it on its own (a finished GitHub permission
+// check calls route()), and a repaint that lands while a button's draw is still reading would otherwise leave the person
+// who clicked without the sentence. One sentence per app id waits here until a draw that owns the page paints it; a draw
+// that turns out stale takes nothing.
+const orgGithubAppNotices = new Map();
+function takeOrgGithubAppNotice(id) {
+  const text = orgGithubAppNotices.get(id);
+  orgGithubAppNotices.delete(id);
+  return text || '';
+}
+
 async function renderOrgGithubAppDetail(container, request, id, initialCreated) {
   let mounted = container.isConnected === true;
   const isCurrent = () => {
@@ -270,7 +281,7 @@ async function renderOrgGithubAppDetail(container, request, id, initialCreated) 
     headerBar.append(back);
     layout.append(headerBar);
 
-    const effectiveNotice = noticeText || (initialCreated ? '组织专属 GitHub App 已创建！请先点击「前往 GitHub 安装到本组织」，完成后点「同步安装列表」。' : '');
+    const effectiveNotice = noticeText || takeOrgGithubAppNotice(id) || (initialCreated ? '组织专属 GitHub App 已创建！请先点击「前往 GitHub 安装到本组织」，完成后点「同步安装列表」。' : '');
     initialCreated = false;
     if (effectiveNotice) {
       const flash = element('p', effectiveNotice, `${tone} flash`);
@@ -332,7 +343,14 @@ async function renderOrgGithubAppDetail(container, request, id, initialCreated) 
         const res = await api(`/api/org-github-apps/${encId}/sync`, 'POST', {});
         if (typeof forgetConsoleGaps === 'function') forgetConsoleGaps();
         const count = res?.result?.repositories ?? 0;
-        await draw(`安装列表已同步：当前在本组织覆盖 ${count} 个仓库。`);
+        // The page can be repainted while this draw reads (a finished GitHub permission check calls route()), and that
+        // repaint must not cost the reader the confirmation: the sentence waits for whichever draw owns the page.
+        orgGithubAppNotices.set(id, `安装列表已同步：当前在本组织覆盖 ${count} 个仓库。`);
+        if (isCurrent()) await draw();
+        if (orgGithubAppNotices.has(id)) {
+          // No draw of this page took it: repaint the app the reader is still on, or drop it once they have left.
+          if (orgGithubAppsRoute().id === id) route().catch(error); else orgGithubAppNotices.delete(id);
+        }
       } catch (err) {
         if (isCurrent()) actionFeedback.textContent = orgGithubAppError(err);
       } finally {

@@ -587,7 +587,9 @@ test('a local account completes Feishu ?bind= deep-link binding without GitHub l
     const id = await connector(f.admin), local = await f.member('local-feishu-user', { repository_ids: ['101'] });
     const actor = { sender: { sender_id: { open_id: 'ou_local_browser' } } };
     const started = await post(f.h, id, envelope('你好', actor)); expect((await finished(f.h, started.value.operation_id)).error).toBe('external_binding_required');
-    const outbox = (await channelGet(f.h.store, 'SELECT * FROM channel_outbox WHERE source_event=?', started.value.operation_id));
+    // The receipt is settled before its reply is queued: the failed inbox row is written first and the binding prompt
+    // goes into channel_outbox afterwards, so wait for the row the settled receipt does not promise yet.
+    const outbox = await until(() => channelGet(f.h.store, 'SELECT * FROM channel_outbox WHERE source_event=?', started.value.operation_id));
     const body = f.h.store.secrets.open(outbox.payload, 'channel-outbox:' + outbox.id);
     expect(JSON.stringify(body)).toContain(`#/identity/feishu?bind=${id}`);
     await page.goto(f.h.admin + '/#/identity/feishu?bind=' + id);
