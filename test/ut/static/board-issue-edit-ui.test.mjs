@@ -80,12 +80,22 @@ function createLocalBoardHarness({ boardItems, repoLabels = ['bug', 'docs', 'pri
   return { localBoard: windowObj.GSBLocalBoard, fetchCalls, storage };
 }
 
-function loadBoardHelpers({ fetchImpl, requestImpl } = {}) {
+function loadBoardHelpers({ fetchImpl, requestImpl, innerWidth = 1440 } = {}) {
   const code = readFileSync(resolve('public-board/single-repo/static/board.js'), 'utf8');
   const storage = new Map();
   const listeners = new Map();
-  const drawerEl = { classList: { add() {}, remove() {}, toggle() {} }, innerHTML: '' };
+  const windowListeners = new Map();
+  const cssVars = new Map();
+  const drawerEl = {
+    classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+    style: { setProperty: (k, v) => { cssVars.set(k, String(v)); }, getPropertyValue: (k) => cssVars.get(k) || '' },
+    dataset: {},
+    innerHTML: '',
+    querySelector: () => null,
+    getBoundingClientRect: () => ({ width: Number(String(cssVars.get('--drawer-width') || '720').replace('px', '')) || 720 }),
+  };
   const documentStub = {
+    body: { classList: { add() {}, remove() {} } },
     querySelector: (sel) => (sel === '#drawer' ? drawerEl : null),
     querySelectorAll: () => [],
     addEventListener: (type, fn) => {
@@ -94,6 +104,11 @@ function loadBoardHelpers({ fetchImpl, requestImpl } = {}) {
     },
   };
   const windowObj = {
+    innerWidth,
+    addEventListener: (type, fn) => {
+      if (!windowListeners.has(type)) windowListeners.set(type, []);
+      windowListeners.get(type).push(fn);
+    },
     GSB: {
       esc: (s) => String(s ?? ''),
       ago: () => '刚刚',
@@ -140,7 +155,7 @@ function loadBoardHelpers({ fetchImpl, requestImpl } = {}) {
     console,
   };
   vm.runInNewContext(code, sandbox, { filename: 'board.js' });
-  return { board: windowObj.GSBBoard, storage, listeners };
+  return { board: windowObj.GSBBoard, storage, listeners, windowListeners, cssVars };
 }
 
 test('GSBLocalBoard preserves lazy loading, derives priority from labels, persists synced overlay until newer snapshot, and never exports PAT', async () => {
@@ -518,4 +533,44 @@ test('single-repo static index.html keeps cache query versions aligned and click
   dispatchClick(cardBodyTarget);
   await flush();
   assert.ok(requested.includes('/api/board/item/issue/8'), 'clicking Kanban card body must open drawer for that item');
+
+  // Drawer width persistence, clamping, drag/keyboard/dblclick resizing, and sticky top header layout.
+  const styleSrc = readFileSync(resolve('public-board/single-repo/static/style.css'), 'utf8');
+  assert.match(styleSrc, /width:\s*min\(var\(--drawer-width,\s*720px\),\s*94vw\)/);
+  assert.match(styleSrc, /\.drawer-top\s*\{[\s\S]*?flex:\s*none;/);
+  assert.match(styleSrc, /\.drawer-scroll\s*\{[\s\S]*?overflow-y:\s*auto;/);
+  assert.match(boardSrc, /class="drawer-top"/);
+  assert.match(boardSrc, /class="drawer-scroll"/);
+  assert.match(boardSrc, /data-drawer-resize/);
+
+  const { board: b2, storage: s2, listeners: l2, windowListeners: wl2, cssVars: cv2 } = loadBoardHelpers({ innerWidth: 1440 });
+  const dw = b2._drawer;
+  assert.equal(dw.DRAWER_WIDTH_KEY, 'gsb.drawer.width');
+  assert.equal(dw.DRAWER_DEFAULT_WIDTH, 720);
+  assert.equal(dw.loadDrawerWidth(), 720);
+  assert.equal(dw.clampDrawerWidth(300, 1440), 420);
+  assert.equal(dw.clampDrawerWidth(1600, 1440), 1280);
+  assert.equal(dw.clampDrawerWidth(960, 800), 752);
+  assert.equal(dw.clampDrawerWidth('bad', 1440), 720);
+
+  // Drag resizer left by 180px (720 -> 900) and persist to localStorage.
+  const handleTarget = {
+    nodeType: 1,
+    closest: (sel) => (sel === '[data-drawer-resize]' ? handleTarget : null),
+    setPointerCapture() {},
+    releasePointerCapture() {},
+  };
+  for (const fn of l2.get('pointerdown') || []) fn({ target: handleTarget, button: 0, pointerId: 1, clientX: 720, preventDefault() {} });
+  for (const fn of wl2.get('pointermove') || []) fn({ pointerId: 1, clientX: 540 });
+  for (const fn of wl2.get('pointerup') || []) fn({ pointerId: 1 });
+  assert.equal(cv2.get('--drawer-width'), '900px');
+  assert.equal(s2.get('gsb.drawer.width'), '900');
+  assert.equal(dw.loadDrawerWidth(), 900);
+
+  // Keyboard ArrowRight narrows by 32px, dblclick resets to default 720px.
+  for (const fn of l2.get('keydown') || []) fn({ target: handleTarget, key: 'ArrowRight', preventDefault() {} });
+  assert.equal(s2.get('gsb.drawer.width'), '868');
+  for (const fn of l2.get('dblclick') || []) fn({ target: handleTarget });
+  assert.equal(s2.get('gsb.drawer.width'), '720');
+  assert.equal(cv2.get('--drawer-width'), '720px');
 });

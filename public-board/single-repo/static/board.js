@@ -9,6 +9,10 @@
   const $ = (sel, root = document) => root.querySelector(sel);
   const MARKER = 'github-status-board';
   const LS_KEY = 'gsb.board.prefs';
+  const DRAWER_WIDTH_KEY = 'gsb.drawer.width';
+  const DRAWER_DEFAULT_WIDTH = 720;
+  const DRAWER_MIN_WIDTH = 420;
+  const DRAWER_MAX_WIDTH = 1280;
   const GH_TOKEN_KEY = 'gsb.github.pat.v1';
   const GH_API_PREFIX = 'https://api.github.com/';
   const GH_HEADING = '### Target Completion Date (完成时间)';
@@ -223,6 +227,28 @@
     el.className = `gh-sync-msg ${tone}`.trim();
   }
 
+  function clampDrawerWidth(raw, viewportWidth = (typeof window !== 'undefined' ? window.innerWidth : 1440)) {
+    const nVal = Number(raw);
+    if (!Number.isFinite(nVal)) return DRAWER_DEFAULT_WIDTH;
+    const vw = Number.isFinite(viewportWidth) && viewportWidth > 0 ? viewportWidth : 1440;
+    const maxW = Math.max(DRAWER_MIN_WIDTH, Math.min(DRAWER_MAX_WIDTH, Math.floor(vw * 0.94)));
+    return Math.round(Math.max(DRAWER_MIN_WIDTH, Math.min(maxW, nVal)));
+  }
+  function loadDrawerWidth() {
+    try {
+      const saved = Number(localStorage.getItem(DRAWER_WIDTH_KEY));
+      if (Number.isFinite(saved) && saved >= DRAWER_MIN_WIDTH) {
+        return Math.round(Math.min(DRAWER_MAX_WIDTH, saved));
+      }
+    } catch (e) { /* private mode */ }
+    return DRAWER_DEFAULT_WIDTH;
+  }
+  function saveDrawerWidth(px) {
+    const rounded = Math.round(Math.max(DRAWER_MIN_WIDTH, Math.min(DRAWER_MAX_WIDTH, Number(px) || DRAWER_DEFAULT_WIDTH)));
+    try { localStorage.setItem(DRAWER_WIDTH_KEY, String(rounded)); } catch (e) { /* private mode */ }
+    return rounded;
+  }
+
   const B = {
     data: null,
     error: null,
@@ -234,6 +260,8 @@
     drag: null,
     lastDragEndAt: 0,
     drawer: null,
+    drawerWidth: loadDrawerWidth(),
+    drawerResize: null,
     details: {},
     repoLabels: null,
     repoLabelsRepo: null,
@@ -744,20 +772,33 @@
   }, true);
 
   // ------------------------------------------------------------ drawer
+  function applyDrawerWidth(el = $('#drawer'), preferred = B.drawerWidth) {
+    const applied = clampDrawerWidth(preferred);
+    if (el && el.style) {
+      el.style.setProperty('--drawer-width', `${applied}px`);
+      const handle = el.querySelector?.('[data-drawer-resize]');
+      if (handle) handle.setAttribute('aria-valuenow', String(applied));
+    }
+    return applied;
+  }
+  const drawerResizerHtml = (width = clampDrawerWidth(B.drawerWidth)) =>
+    `<div class="drawer-resizer" data-drawer-resize role="separator" aria-orientation="vertical" aria-label="拖拽调整侧栏宽度（双击恢复默认宽度）" aria-valuemin="${DRAWER_MIN_WIDTH}" aria-valuemax="${DRAWER_MAX_WIDTH}" aria-valuenow="${width}" tabindex="0"${tip('拖拽调整侧栏宽度（双击恢复默认）')}></div>`;
   async function openDrawer(id) {
     B.drawer = id;
     if (!B.data || B.stale) {
       const el = $('#drawer');
       if (el) {
         el.classList.remove('hidden');
-        el.innerHTML = `<div class="drawer-head"><span class="ktag">${esc(id)}</span><span class="grow"></span><button class="icon-btn" data-baction="close-drawer"${tip('关闭')}>✕</button></div><div class="skeleton"><span class="spinner"></span>载入详情…</div>`;
+        const applied = applyDrawerWidth(el);
+        el.innerHTML = `${drawerResizerHtml(applied)}<div class="drawer-top"><div class="drawer-head"><span class="ktag">${esc(id)}</span><span class="grow"></span><button type="button" class="icon-btn drawer-close-btn" data-baction="close-drawer" aria-label="关闭侧栏"${tip('关闭')}>✕</button></div></div><div class="drawer-scroll"><div class="skeleton"><span class="spinner"></span>载入详情…</div></div>`;
       }
       await load();
       if (B.drawer !== id) return;
       if (!B.data) {
         if (el) {
           el.classList.remove('hidden');
-          el.innerHTML = `<div class="drawer-head"><span class="ktag">${esc(id)}</span><span class="grow"></span><button class="icon-btn" data-baction="close-drawer"${tip('关闭')}>✕</button></div><div class="banner error"><span class="icon">⛔</span><div><div class="title">无法加载详情</div><div>${esc(B.error || '看板数据不可用')}</div></div></div>`;
+          const applied = applyDrawerWidth(el);
+          el.innerHTML = `${drawerResizerHtml(applied)}<div class="drawer-top"><div class="drawer-head"><span class="ktag">${esc(id)}</span><span class="grow"></span><button type="button" class="icon-btn drawer-close-btn" data-baction="close-drawer" aria-label="关闭侧栏"${tip('关闭')}>✕</button></div></div><div class="drawer-scroll"><div class="banner error"><span class="icon">⛔</span><div><div class="title">无法加载详情</div><div>${esc(B.error || '看板数据不可用')}</div></div></div></div>`;
         }
         return;
       }
@@ -770,7 +811,20 @@
       if (!B.repoMilestones || B.repoMilestonesRepo !== B.data?.repo) loadRepoMilestones();
     }
   }
-  function closeDrawer() { B.drawer = null; $('#drawer').classList.add('hidden'); }
+  function closeDrawer() {
+    B.drawer = null;
+    if (B.drawerResize) {
+      try { B.drawerResize.handle?.releasePointerCapture?.(B.drawerResize.pointerId); } catch (e) { /* already released */ }
+      B.drawerResize = null;
+    }
+    document.body?.classList?.remove('drawer-resizing');
+    const el = $('#drawer');
+    if (el) {
+      el.classList.remove('resizing');
+      el.classList.add('hidden');
+      if (el.dataset) delete el.dataset.renderedId;
+    }
+  }
   function renderDrawerRefsAndBody(i, d, det) {
     const refs = det && !det.error ? (det.cross_references || []) : [];
     const refsHtml = refs.length || i.linked.length
@@ -823,9 +877,15 @@
     const opts = (list, cur, none) => `<option value=""${cur ? '' : ' selected'}>${none}</option>${list.map((o) => `<option value="${esc(o.name)}"${o.name === cur ? ' selected' : ''}>${esc(o.label || o.name)}</option>`).join('')}`;
     const { refsHtml, bodyHtml } = renderDrawerRefsAndBody(i, d, det);
     const hist = (d.history || []).filter((e) => e.item === i.id).slice(0, 8);
+    const prevScrollTop = el.dataset?.renderedId === i.id ? (el.querySelector?.('.drawer-scroll')?.scrollTop || 0) : 0;
     el.classList.remove('hidden');
-    el.innerHTML = `<div class="drawer-head">${kindTag(i)} ${i.state === 'open' ? badge('open', 'good') : badge(i.merged ? 'merged' : 'closed', 'none')}<span class="grow"></span>${link(i.url, '在 GitHub 打开 ↗')}<button class="icon-btn" data-baction="close-drawer"${tip('关闭')}>✕</button></div>
-      <h2 class="drawer-title">${esc(i.title)}</h2>
+    const appliedWidth = applyDrawerWidth(el);
+    el.innerHTML = `${drawerResizerHtml(appliedWidth)}
+      <div class="drawer-top">
+        <div class="drawer-head">${kindTag(i)} ${i.state === 'open' ? badge('open', 'good') : badge(i.merged ? 'merged' : 'closed', 'none')}<span class="grow"></span>${link(i.url, '在 GitHub 打开 ↗', ' class="drawer-gh-link"')}<button type="button" class="icon-btn drawer-close-btn" data-baction="close-drawer" aria-label="关闭侧栏"${tip('关闭')}>✕</button></div>
+        <h2 class="drawer-title" title="${esc(i.title)}">${esc(i.title)}</h2>
+      </div>
+      <div class="drawer-scroll">
       <div class="drawer-meta">${esc(i.author_name || i.author || '')} 创建于 ${date(i.created_at)} · 更新 ${ago(i.updated_at)}${i.target_completion_date ? ` · 完成时间 ${esc(i.target_completion_date)}` : ''}${i.milestone ? ` · 里程碑 ${esc(i.milestone)}` : ''}${i.kind === 'pr' ? ` · <code>${esc(i.head || '')}</code> → <code>${esc(i.base || '')}</code>` : ''}</div>
       <div class="drawer-meta">${labelChips(i.labels)} ${i.assignee_names.length ? `负责人：${i.assignee_names.map(esc).join('、')}` : '<span class="muted">未指派</span>'}</div>
       <div class="field-grid">
@@ -885,7 +945,11 @@
       <div id="drawer-refs-slot">${refsHtml}</div>
       <h4>正文</h4>
       <div id="drawer-body-slot">${bodyHtml}</div>
-      ${hist.length ? `<h4>本卡变更</h4><ul class="checks">${hist.map((e) => `<li><span class="muted">${ago(e.at)}</span> ${esc(e.kind)} ${esc(e.from || '—')} → ${esc(e.to || '—')} <span class="muted">${e.actor === 'rule' ? '自动' : '手动'}</span></li>`).join('')}</ul>` : ''}`;
+      ${hist.length ? `<h4>本卡变更</h4><ul class="checks">${hist.map((e) => `<li><span class="muted">${ago(e.at)}</span> ${esc(e.kind)} ${esc(e.from || '—')} → ${esc(e.to || '—')} <span class="muted">${e.actor === 'rule' ? '自动' : '手动'}</span></li>`).join('')}</ul>` : ''}
+      </div>`;
+    if (el.dataset) el.dataset.renderedId = i.id;
+    const nextScroll = el.querySelector?.('.drawer-scroll');
+    if (nextScroll) nextScroll.scrollTop = prevScrollTop;
   }
   /** Minimal markdown: headings, lists, fenced/inline code, links, bold, #123 references. Input is escaped first. */
   function markdown(text, repo) {
@@ -1180,7 +1244,70 @@
   document.addEventListener('submit', (ev) => {
     if (ev.target.id === 'settings-form') { ev.preventDefault(); saveSettings(ev.target); }
   });
-  document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape' && B.drawer) closeDrawer(); });
+  document.addEventListener('pointerdown', (ev) => {
+    const t = ev.target && ev.target.nodeType === 3 ? ev.target.parentElement : ev.target;
+    const handle = t?.closest?.('[data-drawer-resize]');
+    if (!handle || (typeof ev.button === 'number' && ev.button !== 0)) return;
+    const drawer = $('#drawer');
+    if (!drawer || drawer.classList.contains('hidden')) return;
+    ev.preventDefault();
+    const rectWidth = drawer.getBoundingClientRect?.().width;
+    B.drawerResize = {
+      pointerId: ev.pointerId,
+      startX: ev.clientX,
+      startWidth: Number.isFinite(rectWidth) && rectWidth > 0 ? rectWidth : clampDrawerWidth(B.drawerWidth),
+      handle,
+    };
+    drawer.classList.add('resizing');
+    document.body?.classList?.add('drawer-resizing');
+    $('#tooltip')?.classList?.add('hidden');
+    try { handle.setPointerCapture?.(ev.pointerId); } catch (e) { /* synthetic pointer */ }
+  });
+  function finishDrawerResize(ev) {
+    if (!B.drawerResize) return;
+    if (ev && B.drawerResize.pointerId != null && ev.pointerId != null && ev.pointerId !== B.drawerResize.pointerId) return;
+    const { handle, pointerId } = B.drawerResize;
+    B.drawerResize = null;
+    try { handle?.releasePointerCapture?.(pointerId); } catch (e) { /* already released */ }
+    $('#drawer')?.classList?.remove('resizing');
+    document.body?.classList?.remove('drawer-resizing');
+    B.drawerWidth = saveDrawerWidth(B.drawerWidth);
+    applyDrawerWidth($('#drawer'), B.drawerWidth);
+  }
+  window.addEventListener?.('pointermove', (ev) => {
+    if (!B.drawerResize) return;
+    if (B.drawerResize.pointerId != null && ev.pointerId != null && ev.pointerId !== B.drawerResize.pointerId) return;
+    const next = clampDrawerWidth(B.drawerResize.startWidth + (B.drawerResize.startX - ev.clientX));
+    B.drawerWidth = next;
+    applyDrawerWidth($('#drawer'), next);
+  });
+  window.addEventListener?.('pointerup', finishDrawerResize);
+  window.addEventListener?.('pointercancel', finishDrawerResize);
+  window.addEventListener?.('resize', () => { if (B.drawer) applyDrawerWidth(); });
+  document.addEventListener('dblclick', (ev) => {
+    const t = ev.target && ev.target.nodeType === 3 ? ev.target.parentElement : ev.target;
+    if (!t?.closest?.('[data-drawer-resize]')) return;
+    B.drawerWidth = saveDrawerWidth(DRAWER_DEFAULT_WIDTH);
+    applyDrawerWidth($('#drawer'), B.drawerWidth);
+  });
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && B.drawer) { closeDrawer(); return; }
+    const t = ev.target && ev.target.nodeType === 3 ? ev.target.parentElement : ev.target;
+    if (!t?.closest?.('[data-drawer-resize]')) return;
+    if (ev.key === 'ArrowLeft') {
+      ev.preventDefault();
+      B.drawerWidth = saveDrawerWidth(clampDrawerWidth(B.drawerWidth + 32));
+      applyDrawerWidth($('#drawer'), B.drawerWidth);
+    } else if (ev.key === 'ArrowRight') {
+      ev.preventDefault();
+      B.drawerWidth = saveDrawerWidth(clampDrawerWidth(B.drawerWidth - 32));
+      applyDrawerWidth($('#drawer'), B.drawerWidth);
+    } else if (ev.key === 'Home' || ev.key === '0') {
+      ev.preventDefault();
+      B.drawerWidth = saveDrawerWidth(DRAWER_DEFAULT_WIDTH);
+      applyDrawerWidth($('#drawer'), B.drawerWidth);
+    }
+  });
   // Wheel over column headings / gutters scrolls the board horizontally (columns scroll vertically themselves).
   document.addEventListener('wheel', (ev) => {
     const board = ev.target.closest?.('.board');
@@ -1222,6 +1349,15 @@
     render,
     mount,
     openDrawer,
+    _drawer: {
+      DRAWER_WIDTH_KEY,
+      DRAWER_DEFAULT_WIDTH,
+      DRAWER_MIN_WIDTH,
+      DRAWER_MAX_WIDTH,
+      clampDrawerWidth,
+      loadDrawerWidth,
+      saveDrawerWidth,
+    },
     _gh: {
       GH_TOKEN_KEY,
       isPriorityLabel,

@@ -722,7 +722,8 @@ test('single-repo board supports browser-direct Issue field editing from list an
       created_at: new Date(Date.now() - 2 * 86400_000).toISOString(),
       updated_at: new Date(Date.now() - 3600_000).toISOString(),
       closed_at: null,
-      body: '### Summary\n\nKeep original summary intact.\n\n### Target Completion Date (完成时间)\n\n2026-12-20\n\n### Extra\n\nKeep trailing section.',
+      body: '### Summary\n\nKeep original summary intact.\n\n### Target Completion Date (完成时间)\n\n2026-12-20\n\n### Extra\n\nKeep trailing section.\n\n'
+        + Array.from({ length: 18 }, (_, idx) => `Paragraph ${idx + 1}: long issue detail content to ensure the drawer body scrolls cleanly while the top bar stays fixed.`).join('\n\n'),
       reactions: { total_count: 0 },
     },
     8: {
@@ -872,11 +873,42 @@ test('single-repo board supports browser-direct Issue field editing from list an
     await expect(drawer).toContainText('同步到 GitHub Issue');
     expect(boardDataRequests.some(u => /\/data\/board\.json\?v=/.test(u))).toBe(true);
     expect(boardDataRequests.some(u => /\/data\/details\.json\?v=/.test(u))).toBe(true);
-    // Closing and clicking another non-link cell on the row also opens the drawer directly.
+
+    // Drawer opens wider by default (~720px), keeps its top header (title / GitHub link / close button) fixed during body scroll,
+    // and supports drag-resizing with width persisted in browser localStorage.
+    const initialDrawerBox = await drawer.boundingBox();
+    expect(initialDrawerBox.width).toBeGreaterThanOrEqual(700);
+    expect(initialDrawerBox.width).toBeLessThanOrEqual(740);
+    const drawerTop = drawer.locator('.drawer-top');
+    const drawerScroll = drawer.locator('.drawer-scroll');
+    const topBeforeScroll = await drawerTop.boundingBox();
+    const scrolledTop = await drawerScroll.evaluate((el) => {
+      el.scrollTop = el.scrollHeight;
+      return el.scrollTop;
+    });
+    expect(scrolledTop).toBeGreaterThan(100);
+    const topAfterScroll = await drawerTop.boundingBox();
+    expect(Math.abs(topAfterScroll.y - topBeforeScroll.y)).toBeLessThanOrEqual(1);
+    await expect(drawerTop.locator('.drawer-title')).toBeVisible();
+    await expect(drawerTop.locator('a.drawer-gh-link')).toBeVisible();
+    await expect(drawerTop.locator('[data-baction="close-drawer"]')).toBeVisible();
+
+    const resizerBox = await drawer.locator('[data-drawer-resize]').boundingBox();
+    await page.mouse.move(resizerBox.x + resizerBox.width / 2, resizerBox.y + 160);
+    await page.mouse.down();
+    await page.mouse.move(resizerBox.x - 160, resizerBox.y + 160, { steps: 6 });
+    await page.mouse.up();
+    const resizedDrawerBox = await drawer.boundingBox();
+    expect(resizedDrawerBox.width).toBeGreaterThanOrEqual(850);
+    const persistedWidth = Number(await page.evaluate(() => localStorage.getItem('gsb.drawer.width')));
+    expect(persistedWidth).toBeGreaterThanOrEqual(850);
+
+    // Closing and clicking another non-link cell on the row also opens the drawer directly at the persisted width.
     await drawer.locator('[data-baction="close-drawer"]').click();
     await expect(drawer).toBeHidden();
     await row7.locator('td').nth(2).click();
     await expect(drawer).toBeVisible();
+    expect((await drawer.boundingBox()).width).toBeGreaterThanOrEqual(850);
     // Multi-assignee input preserves both existing assignees, closed milestone stays protected as __current__,
     // and browser-local iteration / priority fields remain available alongside GitHub sync.
     await expect(drawer.locator('[data-dfield="priority"]')).toBeVisible();
@@ -970,6 +1002,12 @@ test('single-repo board supports browser-direct Issue field editing from list an
     await expect(drawer).toBeHidden();
 
     await card7.locator('[data-open="issue:7"]').click();
+    await expect(drawer).toBeVisible();
+    // Width preference persisted across page.reload(), and double-clicking the resize handle resets to default 720px.
+    expect((await drawer.boundingBox()).width).toBeGreaterThanOrEqual(850);
+    await drawer.locator('[data-drawer-resize]').dblclick();
+    await expect.poll(async () => Math.round((await drawer.boundingBox()).width)).toBe(720);
+    expect(await page.evaluate(() => localStorage.getItem('gsb.drawer.width'))).toBe('720');
     await expect(drawer.locator('#drawer-body-slot')).toContainText('2026-12-28');
     await expect(drawer.locator('#drawer-body-slot')).not.toContainText('2026-12-20');
     await expect(drawer.locator('[data-dfield="iteration"]')).toHaveValue('2026-W51');

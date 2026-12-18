@@ -397,9 +397,43 @@ details { margin-top: 4px; }
 .board-history { margin-bottom: 10px; }
 
 /* drawer */
-.drawer { position: fixed; top: 0; right: 0; width: min(560px, 92vw); max-width: 100vw; height: 100vh; overflow-y: auto; overflow-x: hidden; background: var(--surface); border-left: 1px solid var(--border); box-shadow: -8px 0 24px rgba(0,0,0,.12); padding: 14px 18px 30px; z-index: 30; font-size: 13.5px; }
+.drawer {
+  position: fixed; top: 0; right: 0; width: min(var(--drawer-width, 720px), 94vw); max-width: 100vw;
+  height: 100vh; height: 100dvh; display: flex; flex-direction: column; overflow: hidden;
+  background: var(--surface); border-left: 1px solid var(--border);
+  box-shadow: -8px 0 24px rgba(0,0,0,.12); padding: 0; z-index: 30; font-size: 13.5px;
+}
+.drawer-resizer {
+  position: absolute; top: 0; bottom: 0; left: 0; width: 10px;
+  cursor: col-resize; z-index: 4; touch-action: none;
+}
+.drawer-resizer::after {
+  content: ""; position: absolute; top: 0; bottom: 0; left: 0; width: 3px;
+  background: transparent; transition: background 0.12s ease;
+}
+.drawer-resizer:hover::after, .drawer-resizer:focus-visible::after, .drawer.resizing .drawer-resizer::after {
+  background: var(--s1);
+}
+.drawer-resizer:focus-visible { outline: none; }
+body.drawer-resizing { user-select: none; cursor: col-resize; }
+.drawer-top {
+  flex: none; padding: 12px 18px 10px 20px; background: var(--surface);
+  border-bottom: 1px solid var(--border); z-index: 2;
+}
+.drawer-scroll {
+  flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden;
+  padding: 12px 18px 30px 20px; overscroll-behavior: contain;
+}
 .drawer-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.drawer-title { font-size: 17px; margin: 8px 0 6px; line-height: 1.3; overflow-wrap: anywhere; }
+.drawer-gh-link { white-space: nowrap; font-size: 13px; }
+.drawer-close-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 28px; min-height: 28px; font-size: 15px; line-height: 1;
+}
+.drawer-title {
+  font-size: 17px; margin: 6px 0 0; line-height: 1.32; overflow-wrap: anywhere;
+  display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
+}
 .drawer-meta { color: var(--ink-2); font-size: 12.5px; margin-bottom: 4px; overflow-wrap: anywhere; }
 .drawer h4 { margin: 14px 0 6px; font-size: 13px; color: var(--ink-2); }
 .field-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px 12px; margin-top: 10px; }
@@ -407,7 +441,10 @@ details { margin-top: 4px; }
 .field-grid label.wide { grid-column: span 2; }
 .field-grid select, .field-grid input, .field-grid textarea { font: inherit; font-size: 13px; padding: 5px 8px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); color: var(--ink); width: 100%; max-width: 100%; min-width: 0; }
 @media (max-width: 600px) {
-  .drawer { width: 100vw; padding: 12px 14px 28px; }
+  .drawer { width: 100vw; }
+  .drawer-resizer { display: none; }
+  .drawer-top { padding: 10px 14px 8px; }
+  .drawer-scroll { padding: 10px 14px 28px; }
   .field-grid { grid-template-columns: minmax(0, 1fr); }
   .field-grid label.wide { grid-column: span 1; }
   .gh-labels-head { flex-wrap: wrap; }
