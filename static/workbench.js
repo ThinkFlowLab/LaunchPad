@@ -55,6 +55,31 @@ function formatWorkbenchWaited(iso) {
   return typeof timestamp === 'function' ? (timestamp(iso) || '') : '';
 }
 
+// #55 (slice 2): what a durable decision item says about itself beyond the card its source shows. The server enumerates
+// the reason and sends ids and display names; the wording is built here and never stored, so a locale or a rename never
+// needs a migration. A workbench card has no `routing` and keeps the card it always was.
+const WORKBENCH_ROUTING_REASONS = {
+  explicit_assignee: '由人明确指派',
+  component_se: '组件 SE',
+  architect: '架构师',
+  owner_fallback: '项目 Owner 兜底',
+  unassigned: '暂未指派',
+};
+
+function workbenchDecisionRouting(item) {
+  const routing = item.routing;
+  if (!routing) return null;
+  const rows = [
+    ['指派原因', WORKBENCH_ROUTING_REASONS[routing.reason_code] || routing.reason_code || '暂未指派'],
+    ['组件', (routing.components || []).map(component => component.name).join('、') || '未归属组件'],
+    ['处理人', (routing.assignees || []).map(assignee => assignee.display_name).join('、') || '暂无'],
+  ];
+  if (routing.assigned_by_name) rows.push(['指派于', `${routing.assigned_by_name}${routing.assigned_at ? ' · ' + (timestamp(routing.assigned_at) || '') : ''}`]);
+  const box = element('div', '', 'wb-card-routing');
+  box.append(facts(rows));
+  return box;
+}
+
 function formatWorkbenchDuration(ms) {
   if (!Number.isFinite(ms) || ms < 0) return '';
   if (typeof formatDurationMs === 'function') return formatDurationMs(ms);
@@ -196,6 +221,12 @@ function renderWorkbenchDecisionCard(item, { showProject = false, canWriteTasks 
     timeEl.title = typeof timestamp === 'function' ? (timestamp(item.waiting_since || item.updated_at) || '') : '';
     meta.append(timeEl);
   }
+  if (item.status === 'overdue') meta.append(badge('已逾期', 'danger'));
+  if (item.due_at) {
+    const dueEl = element('span', `截止 ${typeof timestamp === 'function' ? (timestamp(item.due_at) || item.due_at) : item.due_at}`, 'wb-card-time');
+    dueEl.dataset.decisionDue = item.due_at;
+    meta.append(dueEl);
+  }
   card.append(meta);
 
   if (item.title && item.title !== decision.question) {
@@ -241,9 +272,24 @@ function renderWorkbenchDecisionCard(item, { showProject = false, canWriteTasks 
     card.append(element('p', `确认后：${decision.resume_hint}`, 'wb-card-context'));
   }
 
+  const routing = workbenchDecisionRouting(item);
+  if (routing) card.append(routing);
+
   const actions = element('div', '', 'wb-card-actions');
-  const canRespond = Boolean(item.can_respond_directly && item.task_id && canWriteTasks && item.can_write_tasks !== false);
+  // A durable item says whether this reader may answer it (`can_respond`); a workbench card still answers from what the
+  // page was told about the reader's tasks.write.
+  const directRespond = Boolean(item.can_respond_directly && item.task_id);
+  const permitted = typeof item.can_respond === 'boolean' ? item.can_respond : (canWriteTasks && item.can_write_tasks !== false);
+  const canRespond = directRespond && permitted;
   let replyForm = null;
+
+  // #55 §3.3: a reader who may not answer is told that a permitted person must act, so a card without a reply control
+  // never reads as a broken one. The card stays read-only: nothing here writes.
+  if (directRespond && !permitted) {
+    const note = element('p', '你没有回复这项决定的权限，需要有任务回复权限的人来处理。', 'wb-card-readonly');
+    note.dataset.decisionReadonly = '1';
+    card.append(note);
+  }
 
   if (canRespond) {
     replyForm = element('form', '', 'wb-reply-form');
@@ -304,9 +350,13 @@ function renderWorkbenchDecisionCard(item, { showProject = false, canWriteTasks 
       fb.textContent = '正在提交决定并重新入队…';
       fb.hidden = false;
       try {
+        // A durable item names the generation the reader saw, so the server refuses an answer to a question that has
+        // since changed (409) instead of answering the new one. A workbench card has no item and answers as before.
+        const durable = typeof item.revision === 'string' && typeof item.source_fingerprint === 'string';
         await api(`/api/tasks/${encodeURIComponent(item.task_id)}/respond-decision`, 'POST', {
           ...(selectedOptId ? { option_id: selectedOptId, option_title: optionMap.get(selectedOptId) || undefined } : {}),
           ...(textVal ? { instruction: textVal } : {}),
+          ...(durable ? { decision_item_id: item.id, decision_revision: item.revision, source_fingerprint: item.source_fingerprint } : {}),
         });
         fb.className = 'wb-reply-feedback view-success';
         fb.textContent = '已记录决定，任务已重新入队继续执行。';
@@ -329,7 +379,10 @@ function renderWorkbenchDecisionCard(item, { showProject = false, canWriteTasks 
 
   const ghUrl = decision.source_url || item.url;
   if (ghUrl) {
-    const ghLink = link(ghUrl, canRespond ? '去 GitHub 查看' : '去 GitHub 确认', `button-link ${canRespond ? 'btn-secondary' : 'btn-primary'}`);
+    // GitHub is the place to act only when this card cannot be answered here; a card that is answerable in the console
+    // (by this reader or by a permitted one) keeps a neutral link instead of a primary call to action.
+    const ghIsAction = !directRespond;
+    const ghLink = link(ghUrl, ghIsAction ? '去 GitHub 确认' : '去 GitHub 查看', `button-link ${ghIsAction ? 'btn-primary' : 'btn-secondary'}`);
     actions.append(ghLink);
   }
 
@@ -646,8 +699,13 @@ function createCollaborationWorkbenchController({
       btn.append(element('span', label, 'wb-strip-label'), element('strong', valueText, 'wb-strip-value'));
       return btn;
     };
+    // #55 (slice 2): the pill is the reader's own queue, counted by the server on the items routed to this person. The
+    // section below it lists every decision source of the project, so its count is the server's count of exactly that
+    // list; the durable count (`counts.all_decisions`) can be one projection tick behind the cards it heads.
+    const myDecisions = Number(counts.my_decisions ?? counts.decisions ?? 0);
+    const listedDecisions = Number(counts.decisions ?? decisions.length);
     strip.append(
-      makeStripPill('待我决定', String(counts.decisions ?? 0), (counts.decisions ?? 0) > 0 ? 'is-warning' : '', 'workbench-section-decisions'),
+      makeStripPill('待我决定', String(myDecisions), myDecisions > 0 ? 'is-warning' : '', 'workbench-section-decisions'),
       makeStripPill('待我检视 PR', String(counts.human_reviews ?? 0), (counts.human_reviews ?? 0) > 0 ? 'is-info' : '', 'workbench-section-reviews'),
       makeStripPill('AI 运行中', `${counts.running ?? 0}/${counts.slots ?? '—'} 并发名额${(counts.queued ?? 0) > 0 ? ` · 排队 ${counts.queued}` : ''}`, (counts.running ?? 0) > 0 ? 'is-info' : '', 'workbench-section-running'),
       makeStripPill('系统异常', String(counts.blockers ?? 0), (counts.blockers ?? 0) > 0 ? 'is-danger' : '', 'workbench-section-blockers', true),
@@ -698,7 +756,7 @@ function createCollaborationWorkbenchController({
     const decTitleGroup = element('div', '', 'wb-section-title-group');
     decTitleGroup.append(
       element('h2', '需要人决定', 'wb-section-title'),
-      element('span', String(decisions.length), `wb-section-count${decisions.length ? ' is-warning' : ''}`),
+      element('span', String(listedDecisions), `wb-section-count${listedDecisions ? ' is-warning' : ''}`),
     );
     decHead.append(decTitleGroup);
     decSec.append(decHead);

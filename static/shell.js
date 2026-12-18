@@ -17,6 +17,17 @@ function syncConsoleInboxBadge(total) {
     else delete mobileLink.dataset.unread;
   }
 }
+// #55 (slice 2): the reader's own decision count, beside the total pending badge. It is the server's count of the
+// items routed to this reader (deduped by item), never the length of a page, and it is drawn as a pseudo-element so
+// the link's text and accessible name stay exactly its destination.
+let consoleDecisionCount = 0;
+function syncConsoleDecisionBadge(total) {
+  consoleDecisionCount = Number.isFinite(Number(total)) && Number(total) > 0 ? Number(total) : 0;
+  const sideLink = $('console-inbox-link');
+  if (!sideLink) return;
+  if (consoleDecisionCount > 0) sideLink.dataset.decisionCount = consoleDecisionCount > 99 ? '99+' : String(consoleDecisionCount);
+  else delete sideLink.dataset.decisionCount;
+}
 // What a project is currently short of, from the installation snapshot: one read per project and page session, because the
 // navigation is redrawn on every route and must not turn a badge into a request per click.
 const consoleGaps = new Map();
@@ -194,6 +205,7 @@ function syncConsoleNavigation(repo) {
   reconcile(primary, rows); reconcile(settings, pinned); settings.hidden = !pinned.length;
   if (desktopProject && current?.id === id && current.repository && !current.unavailable) syncProjectAiCounts(id);
   syncConsoleInboxBadge(consoleInboxCount);
+  syncConsoleDecisionBadge(consoleDecisionCount);
   const identityPrefs = $('console-identity-prefs');
   if (identityPrefs) {
     if (active === 'preferences') identityPrefs.setAttribute('aria-current', 'page');
@@ -273,7 +285,7 @@ function syncConsoleShell() {
     if (typeof resetScheduleViews === 'function') resetScheduleViews();
     if (typeof resetPersonalApps === 'function') resetPersonalApps();
     consoleOwner = me?.id || null; consolePositions.clear(); consoleRouteKey = null;
-    consoleInboxProjectFilter = ''; consoleInboxRepos = []; syncConsoleInboxBadge(0);
+    consoleInboxProjectFilter = ''; consoleInboxRepos = []; syncConsoleInboxBadge(0); syncConsoleDecisionBadge(0);
     syncConsoleScope();
     closeScopePicker(false);
     $('console-secondary-nav').replaceChildren(); $('console-page').replaceChildren();
@@ -461,22 +473,49 @@ async function renderConsoleInbox(request) {
   try {
     const params = new URLSearchParams({ limit: '50', offset: String(offset) });
     if (effectiveRepoId) params.set('repository_id', effectiveRepoId);
+    // #55 (slice 2): 「待我决定」 is the reader's own queue, so it is its own read. Both reads start together and an
+    // answer is used only while this render is the live one: a failed workbench read still fails the whole page (the
+    // queue cannot be trusted to describe a scope the page could not read), and a failed queue read stays in its group.
+    const mineQuery = effectiveRepoId ? '?repository_id=' + encodeURIComponent(effectiveRepoId) : '';
+    const mineRead = api('/api/decisions/mine' + mineQuery).then(page => ({ page, error: null }), error => ({ page: null, error }));
+    const live = () => request === renderVersion && tab === 'inbox' && body.isConnected;
     const result = await api('/api/workbench?' + params);
-    if (request !== renderVersion || tab !== 'inbox' || !body.isConnected) return;
+    if (!live()) return;
     if (!id) {
       if (!effectiveRepoId && Array.isArray(result.repositories)) {
         consoleInboxRepos = result.repositories;
         populateProjectSelect(consoleInboxRepos);
         syncConsoleInboxBadge(result.counts?.total ?? 0);
+        syncConsoleDecisionBadge(result.counts?.my_decisions ?? 0);
       } else if (projectSelect && !consoleInboxRepos.length && Array.isArray(result.repositories)) {
         populateProjectSelect(result.repositories);
       }
     }
-    const decisions = offset === 0 && Array.isArray(result.decisions) ? result.decisions : [];
+    const personal = await mineRead;
+    if (!live()) return;
     const humanReviews = offset === 0 && Array.isArray(result.human_reviews) ? result.human_reviews : [];
     const blockers = Array.isArray(result.blockers) ? result.blockers : [];
+    const personalItems = Array.isArray(personal.page?.items) ? personal.page.items : [];
+    const allDecisions = Number(result.counts?.all_decisions ?? 0);
+    const showPersonal = personalItems.length > 0 || !!personal.error || allDecisions > 0;
+    // Nothing is routed to this reader, and nothing else waits: the backlog of the projects in scope is not this page's
+    // business, so it is named in the hint instead of making the queue look empty by accident.
+    const personalHint = () => {
+      const hint = element('p', allDecisions > 0
+        ? (effectiveRepoId ? `这个项目还有 ${allDecisions} 项待决定没有指派给你。` : `当前范围还有 ${allDecisions} 项待决定没有指派给你。`)
+        : '目前没有指派给你的决定。', 'muted wb-inbox-hint');
+      const backlogs = effectiveRepoId
+        ? [{ id: effectiveRepoId, full_name: '' }]
+        : (Array.isArray(result.repositories) ? result.repositories : []).filter(row => Number(row?.all_decisions ?? 0) > 0);
+      for (const row of backlogs) {
+        const to = element('a', row.full_name ? `${row.full_name} 的待决定` : '查看项目待决定', 'wb-inbox-hint-link');
+        to.href = `#/projects/${row.id}/decisions`;
+        hint.append(' ', to);
+      }
+      return hint;
+    };
     body.replaceChildren();
-    if (!decisions.length && !humanReviews.length && !blockers.length) {
+    if (!showPersonal && !humanReviews.length && !blockers.length) {
       body.append(consoleState('当前范围没有待处理任务', '这表示未发现待拍板、待检视 PR 或等待/失败事项，不代表服务、CI 或其他任务已经全部成功。'));
       const next = element('div', '', 'console-inbox-next');
       next.append(
@@ -485,21 +524,53 @@ async function renderConsoleInbox(request) {
       );
       body.append(next);
     } else {
-      if (decisions.length && typeof renderWorkbenchDecisionCard === 'function') {
+      if (showPersonal) {
         const sec = element('section', '', 'wb-inbox-group');
         sec.dataset.testid = 'inbox-group-decisions';
         const gHead = element('div', '', 'wb-inbox-group-head');
-        gHead.append(element('h2', '待我决定', 'wb-section-title'), element('span', String(decisions.length), 'wb-section-count is-warning'));
-        const list = element('div', '', 'wb-card-list');
-        for (const item of decisions) {
-          list.append(renderWorkbenchDecisionCard(item, {
+        gHead.append(element('h2', '待我决定', 'wb-section-title'));
+        // The count is the server's total of the items routed to this reader, never the length of the page below it.
+        const personalTotal = Number(personal.page?.total);
+        if (personal.page && Number.isFinite(personalTotal)) gHead.append(element('span', String(personalTotal), 'wb-section-count is-warning'));
+        sec.append(gHead);
+        if (personal.error) {
+          sec.append(consoleState('待我决定的事项未能读取', readErrorText(personal.error) + '。其余分组不受影响。', { tone: 'error', retry: () => renderConsoleInbox(++renderVersion) }));
+        } else if (typeof renderWorkbenchDecisionCard !== 'function') {
+          // A bare page that does not load the workbench cards still says what the queue holds.
+          if (personalItems.length) sec.append(element('p', `有 ${personalItems.length} 项待你决定的事项。`, 'muted'));
+          else sec.append(personalHint());
+        } else {
+          const list = element('div', '', 'wb-card-list');
+          const cardOf = item => renderWorkbenchDecisionCard(item, {
             showProject: !effectiveRepoId,
-            canWriteTasks: item.can_write_tasks !== false,
+            canWriteTasks: true, // a durable item says itself whether this reader may answer
             onResponded: () => renderConsoleInbox(++renderVersion),
             headingTag: 'h3',
-          }));
+          });
+          for (const item of personalItems) list.append(cardOf(item));
+          sec.append(list);
+          if (!personalItems.length) sec.append(personalHint());
+          // The queue is paged by the cursor the read model hands back; the next page is appended to this same group.
+          const moreError = element('p', '', 'view-error'); moreError.hidden = true; moreError.setAttribute('role', 'alert');
+          let nextBefore = typeof personal.page?.next_before === 'string' ? personal.page.next_before : null;
+          if (nextBefore) {
+            const more = button('加载更多决定', async () => {
+              more.disabled = true; moreError.hidden = true;
+              try {
+                const next = await api('/api/decisions/mine?before=' + encodeURIComponent(nextBefore) + (mineQuery ? '&' + mineQuery.slice(1) : ''));
+                if (!live()) return;
+                for (const item of Array.isArray(next?.items) ? next.items : []) list.append(cardOf(item));
+                nextBefore = typeof next?.next_before === 'string' ? next.next_before : null;
+              } catch (err) {
+                if (!live()) return;
+                moreError.textContent = '更多待决定的事项未能读取：' + readErrorText(err); moreError.hidden = false;
+              }
+              more.disabled = false; more.hidden = !nextBefore;
+            }, 'btn-secondary');
+            sec.append(more);
+          }
+          sec.append(moreError);
         }
-        sec.append(gHead, list);
         body.append(sec);
       }
       if (humanReviews.length && typeof renderWorkbenchReviewCard === 'function') {
@@ -595,6 +666,7 @@ function consoleIcon(name) {
 consoleIcon.shapes = {
   home: [['path', { d: 'M4 11.5 12 4l8 7.5' }], ['path', { d: 'M6 10.8V20a1 1 0 0 0 1 1h3.5v-6h3v6H17a1 1 0 0 0 1-1v-9.2' }]],
   board: [['rect', { x: '3.5', y: '4', width: '5', height: '16', rx: '1' }], ['rect', { x: '9.5', y: '4', width: '5', height: '10', rx: '1' }], ['rect', { x: '15.5', y: '4', width: '5', height: '13', rx: '1' }]],
+  decisions: [['circle', { cx: '12', cy: '12', r: '8.5' }], ['path', { d: 'M9.9 9.7a2.2 2.2 0 1 1 3.3 1.9c-.7.4-1.2.9-1.2 1.6' }], ['path', { d: 'M12 16.4h.01' }]],
   inbox: [['path', { d: 'M4 13h4l1.2 2.4a1 1 0 0 0 .9.6h3.8a1 1 0 0 0 .9-.6L16 13h4' }], ['path', { d: 'M5.5 13 7 20h10l1.5-7' }], ['path', { d: 'M12 4v8' }], ['path', { d: 'M8.5 8.5 12 12l3.5-3.5' }]],
   chat: [['path', { d: 'M5 6h14a2 2 0 0 1 2 2v7.5a2 2 0 0 1-2 2H9l-4.5 3.2V8a2 2 0 0 1 2-2z' }]],
   messages: [['path', { d: 'M7 15.5H5.5A1.5 1.5 0 0 1 4 14V6.5A1.5 1.5 0 0 1 5.5 5h11A1.5 1.5 0 0 1 18 6.5V8' }], ['path', { d: 'M8 10h11.5A1.5 1.5 0 0 1 21 11.5V18a1.5 1.5 0 0 1-1.5 1.5H14l-3.5 2.4V19.5H9.5A1.5 1.5 0 0 1 8 18z' }]],
@@ -633,6 +705,7 @@ consoleIcon.shapes = {
 function consoleIconName(href) {
   const path = String(href || '').replace(/^#/, '');
   if (/^\/projects\/[^/]+\/overview/.test(path) || path === '/projects') return 'home';
+  if (/^\/projects\/[^/]+\/decisions(?:\/|$)/.test(path)) return 'decisions';
   if (/\/board(?:\/|$)/.test(path)) return 'board';
   if (/\/new-task(?:\/|$)/.test(path)) return 'plus';
   if (/\/inbox(?:\/|$)/.test(path)) return 'inbox';

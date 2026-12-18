@@ -4,6 +4,7 @@ const projectSections = [
   ['overview', '项目总览'],
   ['management', '管理助手'],
   ['inbox', '待处理'],
+  ['decisions', '待决定'],
   ['ai', 'AI 团队'],
   ['costs', '用量与成本'],
   ['new-task', '新建任务'],
@@ -43,7 +44,7 @@ function projectAiCaption(item) {
 }
 // The phone picker retains the existing work destinations. Desktop groups AI views in the sidebar.
 function projectWorkSections() {
-  return [['overview', t('nav.project_overview')], ['inbox', t('nav.inbox')], ['management', t('nav.management')],
+  return [['overview', t('nav.project_overview')], ['inbox', t('nav.inbox')], ['decisions', t('nav.project_decisions')], ['management', t('nav.management')],
     ['release', t('nav.project_release')], ['knowledge', t('nav.project_knowledge')], ['activity', t('nav.project_activity')],
     ['costs', t('nav.costs')]];
 }

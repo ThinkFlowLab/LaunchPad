@@ -323,6 +323,27 @@
   font-size: var(--font-size-label);
   color: var(--color-text);
 }
+/* #55 (slice 2): why a durable decision item reached this reader, and who else answers for it. */
+.wb-card-routing {
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-2);
+  background: var(--color-surface-alt);
+  min-width: 0;
+}
+.wb-card-routing .facts {
+  margin: 0;
+}
+.wb-card-readonly {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border-left: 3px solid var(--color-info-border);
+  background: var(--color-info-bg);
+  color: var(--color-info);
+  font-size: var(--font-size-label);
+  line-height: var(--line-height-body);
+  overflow-wrap: anywhere;
+}
 .wb-card-actions {
   display: flex;
   align-items: center;
@@ -762,21 +783,92 @@
   font-weight: 650;
   color: var(--color-text);
 }
-/* Visual-only pending count badge on desktop sidebar inbox link (pseudo-element keeps link textContent untouched). */
-#console-inbox-link[data-inbox-count]::after {
-  content: attr(data-inbox-count);
-  margin-left: auto;
+/* Visual-only badges on the desktop sidebar inbox link (pseudo-elements keep the link's textContent untouched): the
+   total pending count, and #55's personal decision count, which counts the items routed to this reader, never a page. */
+#console-inbox-link[data-inbox-count]::after,
+#console-inbox-link[data-decision-count]::before {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   min-width: 20px;
   padding: 1px 6px;
   border-radius: 999px;
-  background: var(--color-warning-bg);
-  color: var(--color-warning);
   font-size: var(--font-size-1);
   font-weight: 700;
   font-variant-numeric: tabular-nums;
+}
+#console-inbox-link[data-inbox-count]::after {
+  content: attr(data-inbox-count);
+  order: 3;
+  margin-left: auto;
+  background: var(--color-warning-bg);
+  color: var(--color-warning);
+}
+#console-inbox-link[data-decision-count]::before {
+  content: attr(data-decision-count);
+  order: 2;
+  margin-left: auto;
+  background: var(--color-info-bg);
+  color: var(--color-info);
+}
+/* Both pills sit at the right end of the flex link; the first one takes the free space. */
+#console-inbox-link[data-decision-count][data-inbox-count]::after {
+  margin-left: var(--space-2);
+}
+/* #55 (slice 2): the personal queue's hint on #/inbox, and the project's decision backlog page. */
+.wb-inbox-hint {
+  margin: 0;
+  font-size: var(--font-size-label);
+  line-height: var(--line-height-body);
+  color: var(--color-text-muted);
+}
+.wb-inbox-hint-link {
+  color: var(--color-brand);
+}
+.decisions-layout {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-width: 0;
+}
+.decisions-note,
+.decisions-summary {
+  margin: 0;
+  max-width: 60em;
+  font-size: var(--font-size-label);
+  line-height: var(--line-height-body);
+  color: var(--color-text-muted);
+}
+.decisions-filters {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+}
+.decisions-filters[hidden] {
+  display: none;
+}
+.decisions-filters select {
+  min-width: 180px;
+  max-width: 100%;
+  min-height: var(--control-min, 44px);
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  background: var(--color-surface);
+  color: var(--color-text);
+  font-size: var(--font-size-label);
+}
+@media (min-width: 768px) and (pointer: fine) {
+  .decisions-filters select {
+    min-height: var(--control-desktop, 34px);
+  }
+}
+.decisions-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-width: 0;
 }
 
 @media (max-width: 1024px) {
