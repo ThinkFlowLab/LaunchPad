@@ -25,11 +25,11 @@ const contract = {
   endpoint: 'report',
 };
 const repo101 = 'agent-test-zone/admin-fixture-101';
-// The result row can be visible before its after-commit hook queues the timeline write.
-const deliveries = (f, taskId, state) => until(async () => {
+// Separate transactions queue their timeline writes after commit. Either entry can become visible first.
+const deliveries = (f, taskId, ...states) => until(async () => {
   const rows = await f.h.store.pg.sql`SELECT data FROM task_history WHERE task_id=${taskId} AND type='channel_result_delivery' ORDER BY id`;
   return rows.map(row => JSON.parse(row.data));
-}, history => history.some(entry => entry.state === state));
+}, history => states.every(state => history.some(entry => entry.state === state)));
 const resultRows = async (f, taskId) =>
   (await channelAll(f.h.store, 'SELECT * FROM channel_task_results WHERE task_id=? ORDER BY id', taskId));
 const extractCallbackPayload = requestText => {
@@ -294,7 +294,7 @@ test('model failures degrade gracefully to concise structured card with PR/Issue
   assert.match(text401, /Issue：\[https:\/\/github\.com\/agent-test-zone\/admin-fixture-101\/issues\/1827\]/);
   const row401 = await until(async () => (await resultRows(f, task401))[0], r => r && r.state === 'delivered');
   assert.equal(row401.attempts, 1, 'permanent model error degrades immediately without extra retry');
-  const hist401 = await deliveries(f, task401, 'delivered');
+  const hist401 = await deliveries(f, task401, 'fallback', 'delivered');
   assert.ok(hist401.some(h => h.state === 'fallback' && h.error_code === 'model_authentication_failed'));
   assert.ok(hist401.some(h => h.state === 'delivered'));
 
