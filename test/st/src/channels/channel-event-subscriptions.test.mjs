@@ -1132,6 +1132,7 @@ test('Slice 2 enforces daily semantic budget fail-closed, malformed JSON fail-cl
   assert.equal(delivered504.reason, 'semantic:重试后判定命中');
 
   // 4. preview_dry_run with match_prompt degrades gracefully with warning when chat model is unconfigured.
+  const savedModelId = (await channelGet(f.h.store, 'SELECT model_id FROM channel_service_bindings WHERE chat_id=?', group.id)).model_id;
   await seed(f.h.store, 'UPDATE channel_service_bindings SET model_id=NULL WHERE chat_id=?', group.id);
   const noModelPreview = await f.admin('/api/channels/chats/' + group.id + '/event-subscriptions/preview', 'POST', {
     projects: ['agent-test-zone/admin-fixture-101'],
@@ -1142,6 +1143,7 @@ test('Slice 2 enforces daily semantic budget fail-closed, malformed JSON fail-cl
   assert.ok(noModelPreview.value.stage1_matched >= 1);
   assert.equal(noModelPreview.value.semantic_evaluated, 0);
   assert.ok(noModelPreview.value.warnings.some(w => w.code === 'channel_service_model_not_configured'));
+  await seed(f.h.store, 'UPDATE channel_service_bindings SET model_id=? WHERE chat_id=?', savedModelId, group.id);
 
   // 5. Crash recovery + spec transition (pending_semantic <-> pending): enqueue #505, then stop background ChannelService
   //    polling so recover() and PATCH state-transition assertions cannot race against background ticks.
@@ -1150,7 +1152,7 @@ test('Slice 2 enforces daily semantic budget fail-closed, malformed JSON fail-cl
     issue: { number: 505, title: 'Dead lease recovery test', state: 'open', labels: [], user: { login: 'u' }, html_url: 'https://github.com/agent-test-zone/admin-fixture-101/issues/505' },
   }, 'deliv-505', { now: now + 4000 });
   await f.service.eventSubscriptions.fanOut();
-  await f.service.close();
+  f.service.eventSubscriptions.close();
 
   await seed(
     f.h.store,
@@ -1162,17 +1164,20 @@ test('Slice 2 enforces daily semantic budget fail-closed, malformed JSON fail-cl
   assert.equal(recovered505.state, 'pending_semantic');
   assert.equal(recovered505.engine_owner, null, 'recover() must clear dead engine_owner on pending_semantic rows');
 
-  const cleared = (await f.admin('/api/channels/event-subscriptions/' + resilienceSub.id, 'PATCH', {
+  const clearRes = await f.admin('/api/channels/event-subscriptions/' + resilienceSub.id, 'PATCH', {
     expected_revision: resilienceSub.revision,
     match_prompt: null,
-  })).value.subscription;
+  });
+  assert.equal(clearRes.status, 200, JSON.stringify(clearRes.value));
+  const cleared = clearRes.value.subscription;
   const afterClear = (await deliveries(f, resilienceSub.id)).find(r => r.dedup_key === 'issue:505:opened');
   assert.equal(afterClear.state, 'pending', 'clearing match_prompt must promote pending_semantic to pending');
 
-  await f.admin('/api/channels/event-subscriptions/' + resilienceSub.id, 'PATCH', {
+  const reAddRes = await f.admin('/api/channels/event-subscriptions/' + resilienceSub.id, 'PATCH', {
     expected_revision: cleared.revision,
     match_prompt: '新的语义条件',
   });
+  assert.equal(reAddRes.status, 200, JSON.stringify(reAddRes.value));
   const afterReAdd = (await deliveries(f, resilienceSub.id)).find(r => r.dedup_key === 'issue:505:opened');
   assert.equal(afterReAdd.state, 'pending_semantic', 'adding match_prompt must move unjudged pending rows to pending_semantic');
 });
