@@ -1,6 +1,6 @@
 import { TaskError } from '../agent/common.js';
 import type { RuntimeModel } from '../agent/model.js';
-import { fail, fields, HttpError, randomId, text, type Json } from '../core/security.js';
+import { digest, fail, fields, HttpError, randomId, text, type Json } from '../core/security.js';
 import { assertCurrent, authorize, restrictActor, revision, type ActorContext } from '../identity/authorization.js';
 import { safeShutdown } from '../maintenance/safe-shutdown.js';
 import { lastEvent, readMessage } from '../management/repo.js';
@@ -569,10 +569,11 @@ export class ChannelEventSubscriptions {
         // so concurrent Stage 3 ticks can never claim an un-migrated pending row and bypass Stage 2 semantic filtering.
         const pendingRows = await channelAll(
           this.store,
-          "SELECT id, project_id, event_type, event_payload, state, reason FROM channel_event_deliveries WHERE subscription_id=? AND state IN ('pending', 'pending_semantic') FOR UPDATE",
+          "SELECT id, project_id, event_type, event_payload, state, reason, semantic_digest FROM channel_event_deliveries WHERE subscription_id=? AND state IN ('pending', 'pending_semantic') FOR UPDATE",
           old.id,
         );
         const matchPromptChanged = nextSpec.match_prompt !== current.match_prompt;
+        const nextSemanticDigest = nextSpec.match_prompt ? digest(nextSpec.match_prompt) : null;
         const suppressIds: string[] = [];
         const toPendingIds: string[] = [];
         const toSemanticIds: string[] = [];
@@ -588,9 +589,9 @@ export class ChannelEventSubscriptions {
           });
           if (!stillMatches) {
             suppressIds.push(String(item.id));
-          } else if (nextSpec.match_prompt && item.state === 'pending' && (matchPromptChanged || !String(item.reason ?? '').startsWith('semantic:'))) {
+          } else if (nextSemanticDigest !== null && item.state === 'pending' && String(item.semantic_digest ?? '') !== nextSemanticDigest) {
             toSemanticIds.push(String(item.id));
-          } else if (!nextSpec.match_prompt && item.state === 'pending_semantic') {
+          } else if (nextSemanticDigest === null && item.state === 'pending_semantic') {
             toPendingIds.push(String(item.id));
           } else if (matchPromptChanged && item.state === 'pending_semantic') {
             resetSemanticIds.push(String(item.id));
@@ -606,17 +607,17 @@ export class ChannelEventSubscriptions {
         }
         if (toSemanticIds.length) {
           await this.store.pg.sql`UPDATE channel_event_deliveries
-            SET state='pending_semantic', engine_owner=NULL, reason=NULL, subscription_revision=${nextRev}, updated_at=${now}
+            SET state='pending_semantic', engine_owner=NULL, reason=NULL, semantic_digest=NULL, subscription_revision=${nextRev}, updated_at=${now}
             WHERE id = ANY(${toSemanticIds}::text[]) AND state='pending'`;
         }
         if (toPendingIds.length) {
           await this.store.pg.sql`UPDATE channel_event_deliveries
-            SET state='pending', engine_owner=NULL, subscription_revision=${nextRev}, updated_at=${now}
+            SET state='pending', engine_owner=NULL, semantic_digest=NULL, subscription_revision=${nextRev}, updated_at=${now}
             WHERE id = ANY(${toPendingIds}::text[]) AND state='pending_semantic'`;
         }
         if (resetSemanticIds.length) {
           await this.store.pg.sql`UPDATE channel_event_deliveries
-            SET engine_owner=NULL, subscription_revision=${nextRev}, updated_at=${now}
+            SET engine_owner=NULL, semantic_digest=NULL, subscription_revision=${nextRev}, updated_at=${now}
             WHERE id = ANY(${resetSemanticIds}::text[]) AND state='pending_semantic'`;
         }
         if (keepIds.length) {
@@ -1375,9 +1376,11 @@ export class ChannelEventSubscriptions {
             if (siblings.length) candidateItems = [...dueNow, ...siblings];
           }
 
-          // Re-verify any pending items queued under an older subscription revision against current scope/filters
-          // and guarantee no pending row can ever bypass an active Stage 2 match_prompt (F2 defense in depth).
+          // Re-verify any pending items queued under an older subscription revision against current Stage 1 scope/filters,
+          // and verify `semantic_digest` against current `match_prompt` so pause/resume or non-semantic revision bumps
+          // preserve valid Stage 2 verdicts (F4) while added/changed `match_prompt` rules can never be bypassed (F2).
           const currentRev = Number(sub.revision);
+          const expectedSemanticDigest = spec.match_prompt ? digest(spec.match_prompt) : null;
           const staleIds: string[] = [];
           const reSemanticIds: string[] = [];
           const dueItems: Row[] = [];
@@ -1394,11 +1397,8 @@ export class ChannelEventSubscriptions {
                 staleIds.push(String(item.id));
                 continue;
               }
-              if (spec.match_prompt) {
-                reSemanticIds.push(String(item.id));
-                continue;
-              }
-            } else if (spec.match_prompt && !String(item.reason ?? '').startsWith('semantic:')) {
+            }
+            if (expectedSemanticDigest !== null && String(item.semantic_digest ?? '') !== expectedSemanticDigest) {
               reSemanticIds.push(String(item.id));
               continue;
             }
@@ -1411,7 +1411,7 @@ export class ChannelEventSubscriptions {
           }
           if (reSemanticIds.length) {
             await this.store.pg.sql`UPDATE channel_event_deliveries
-              SET state='pending_semantic', engine_owner=NULL, reason=NULL, subscription_revision=${currentRev}, updated_at=${now}
+              SET state='pending_semantic', engine_owner=NULL, reason=NULL, semantic_digest=NULL, subscription_revision=${currentRev}, updated_at=${now}
               WHERE id = ANY(${reSemanticIds}::text[]) AND state='pending'`;
             await notifyChannelWork(this.store);
           }
@@ -1869,12 +1869,14 @@ export class ChannelEventSubscriptions {
       await guard();
       if (judged.match) {
         const reasonTag = `semantic:${judged.reason}`.slice(0, 180);
+        const promptDigest = digest(spec.match_prompt!);
         const updated = await channelRun(
           this.store,
           `UPDATE channel_event_deliveries
-           SET state='pending', reason=?, error=NULL, engine_owner=NULL, attempts=0, updated_at=?
+           SET state='pending', reason=?, semantic_digest=?, error=NULL, engine_owner=NULL, attempts=0, updated_at=?
            WHERE id=? AND state='pending_semantic' AND engine_owner=?`,
           reasonTag,
+          promptDigest,
           now,
           deliveryId,
           owner,

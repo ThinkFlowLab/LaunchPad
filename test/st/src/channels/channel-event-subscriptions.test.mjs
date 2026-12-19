@@ -1367,4 +1367,67 @@ test('Slice 2 F1/F2/F3 regressions: immutable cross-midnight & edit-proof semant
   assert.ok(previewCalls < 8, `circuit breaker must stop before calling all 8 samples (got ${previewCalls})`);
   assert.ok(brokenPreview.value.warnings.some(w => w.code === 'semantic_preview_truncated'), JSON.stringify(brokenPreview.value.warnings));
   assert.equal(brokenPreview.value.estimated_triggers, 8, 'when all semantic samples fail via breaker, degrade gracefully to Stage 1 estimate');
+
+  // F4: Pausing and resuming a subscription with unchanged match_prompt bumps subscription revision,
+  // but already-verified pending deliveries (matching semantic_digest) MUST deliver cleanly without
+  // re-entering Stage 2 or burning daily semantic budget again!
+  await f.admin('/api/channels/event-subscriptions/' + f2Sub.id, 'PATCH', {
+    expected_revision: f2Sub.revision,
+    enabled: false,
+  });
+  const f4Sub = (await f.admin('/api/channels/chats/' + group.id + '/event-subscriptions', 'POST', {
+    name: 'F4 暂停恢复保留语义判定测试',
+    prompt: '简报核心故障。',
+    match_prompt: '只匹配核心崩溃',
+    projects: ['agent-test-zone/admin-fixture-101'],
+    events: ['issue.opened'],
+    aggregate_ms: 300_000,
+    max_semantic_evals_per_day: 1,
+  })).value.subscription;
+
+  let f4Stage2Calls = 0;
+  f.modelState.respond = async (body, res) => {
+    const sys = String(body.messages?.[0]?.content ?? '');
+    if (sys.includes('binary event relevance classifier')) {
+      f4Stage2Calls++;
+      replyChatCompletion(res, { role: 'assistant', content: JSON.stringify({ match: true, reason: '核心崩溃命中' }) }, { stream: Boolean(body.stream), usage: { prompt_tokens: 10, completion_tokens: 5 } });
+      return;
+    }
+    replyChatCompletion(res, { role: 'assistant', content: '已送达核心崩溃告警 #605。' }, { stream: Boolean(body.stream), usage: { prompt_tokens: 20, completion_tokens: 8 } });
+  };
+
+  await ingestWebhookChannelEvent(f.h.store, '101', 'issues', {
+    action: 'opened',
+    issue: { number: 605, title: 'Core worker crash on startup', state: 'open', labels: [], user: { login: 'u' }, html_url: 'https://github.com/agent-test-zone/admin-fixture-101/issues/605' },
+  }, 'deliv-605', { now: now + 3000 });
+
+  await f.service.eventSubscriptions.tick();
+  const row605Pending = await until(
+    async () => (await deliveries(f, f4Sub.id)).find(r => r.dedup_key === 'issue:605:opened'),
+    d => d && d.state === 'pending',
+  );
+  await f.service.eventSubscriptions.drain();
+  assert.equal(f4Stage2Calls, 1);
+  assert.ok(row605Pending.semantic_digest, 'passed Stage 2 delivery must record semantic_digest');
+
+  // Pause (rev 1 -> 2) and Resume (rev 2 -> 3) while daily semantic budget (1/1) is already full.
+  const pausedF4 = (await f.admin('/api/channels/event-subscriptions/' + f4Sub.id, 'PATCH', {
+    expected_revision: f4Sub.revision,
+    enabled: false,
+  })).value.subscription;
+  await f.admin('/api/channels/event-subscriptions/' + f4Sub.id, 'PATCH', {
+    expected_revision: pausedF4.revision,
+    enabled: true,
+  });
+
+  // Advance past aggregate_ms -> Stage 3 must deliver #605 directly with ZERO extra Stage 2 calls!
+  now += 310_000;
+  await f.service.eventSubscriptions.tick();
+  const row605Delivered = await until(
+    async () => (await deliveries(f, f4Sub.id)).find(r => r.dedup_key === 'issue:605:opened'),
+    d => d && d.state !== 'pending' && d.state !== 'running',
+  );
+  await f.service.eventSubscriptions.drain();
+  assert.equal(row605Delivered.state, 'delivered', `expected delivered after pause/resume, got ${row605Delivered.state} (${row605Delivered.reason || row605Delivered.error})`);
+  assert.equal(f4Stage2Calls, 1, 'pause/resume must NOT re-evaluate Stage 2 or consume daily semantic budget twice');
 });
