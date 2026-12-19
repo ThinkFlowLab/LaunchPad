@@ -104,6 +104,9 @@ export const conversationPurgeManifest: readonly PurgeStep[] = [
   { table: 'channel_schedules', run: async (store, { conversation_id }) => {
     await store.pg.sql`UPDATE channel_schedules SET conversation_id=NULL WHERE conversation_id=${conversation_id}`;
   } },
+  { table: 'channel_event_subscriptions', run: async (store, { conversation_id }) => {
+    await store.pg.sql`UPDATE channel_event_subscriptions SET conversation_id=NULL WHERE conversation_id=${conversation_id}`;
+  } },
 ];
 
 /**
@@ -208,7 +211,8 @@ async function conversationContentLeft(store: Store, conversation: string, messa
     + (SELECT count(*) FROM management_commands WHERE source_conversation=ANY(${[conversation, 'console:conversation:' + conversation]}::text[]) AND arguments<>'{}')
     + (SELECT count(*) FROM channel_sessions WHERE conversation_id=${conversation})
     + (SELECT count(*) FROM channel_inbox WHERE conversation_id=${conversation})
-    + (SELECT count(*) FROM channel_schedules WHERE conversation_id=${conversation}) AS rows`;
+    + (SELECT count(*) FROM channel_schedules WHERE conversation_id=${conversation})
+    + (SELECT count(*) FROM channel_event_subscriptions WHERE conversation_id=${conversation}) AS rows`;
   return Number(left?.rows ?? 0);
 }
 

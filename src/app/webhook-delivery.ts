@@ -2,6 +2,7 @@ import { boardVisibility, boardWebhook } from '../public-board/state.js';
 import { boardExtensionWebhook } from '../public-board/extension-triggers.js';
 import { evaluateWebhookEventTriggers } from '../triggers/engine.js';
 import { recordWorkflowRunMetadata } from '../triggers/storage.js';
+import { ingestWebhookChannelEvent } from '../channels/event-ingest.js';
 import type { Row, Store } from '../storage/database.js';
 import type { Json } from '../core/security.js';
 import { Redactor } from '../agent/common.js';
@@ -127,6 +128,12 @@ export async function processWebhookDelivery(
       Object.assign(tasks, {
         event_triggers_matched: eventTriggerMatch.matched,
         event_trigger_tasks_created: eventTriggerMatch.createdTaskIds.length,
+      });
+    }
+    if (policy?.enabled) {
+      await ingestWebhookChannelEvent(store, ownerId, item.event, payload, item.delivery_id, {
+        now: nowMs,
+        githubUrl: options.githubUrl,
       });
     }
     if (

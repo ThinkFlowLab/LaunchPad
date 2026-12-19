@@ -18,6 +18,7 @@ import {
 } from './data.js';
 import { consoleOriginCandidates, independentBoardOrigin, publicOrigin, publishedRepositories, resolveBoardNow } from './state.js';
 import { evaluateBoardDataUploadedTriggers } from '../triggers/engine.js';
+import { emitBoardDataUploadedChannelEvent } from '../channels/event-ingest.js';
 import { onboardingObject } from '../onboarding/settings.js';
 import { oldSql } from '../db/old-sql.js';
 import { lockProjectConfiguration } from '../projects/repo/configuration.js';
@@ -925,6 +926,23 @@ export async function ingestBoardDataViaOidc(opts: IngestBoardOidcOptions): Prom
       event_name: claims.event_name,
       run_id: claims.run_id,
       run_attempt: claims.run_attempt,
+      actor: claims.actor,
+      created_at_ms: nowMs,
+    });
+    await emitBoardDataUploadedChannelEvent(store, {
+      repository_id: repoId,
+      upload_id: uploadId,
+      source: 'oidc',
+      rule_id: matchedRule.id,
+      rule_name: matchedRule.name,
+      paths: uploadedPaths,
+      total_bytes: uploadedBytes,
+      sha256: batchHash,
+      workflow_ref: claims.workflow_ref,
+      git_ref: claims.ref,
+      commit_sha: claims.sha,
+      event_name: claims.event_name,
+      run_id: claims.run_id,
       actor: claims.actor,
       created_at_ms: nowMs,
     });

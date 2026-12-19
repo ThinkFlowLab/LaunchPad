@@ -117,6 +117,25 @@ async function releaseRepository(store: Store, id: string, audit?: () => void): 
     await sql`DELETE FROM schedule_occurrences WHERE project_id=${id}`;
     for (const table of ['notification_outbox', 'schedules', 'notification_subscriptions', 'schedule_events', 'schedule_operations', 'schedule_audit', 'schedule_migrations'] as const)
       await sql`DELETE FROM ${sql(table)} WHERE project_id=${id}`;
+    await sql`DELETE FROM channel_event_deliveries WHERE project_id=${id}`;
+    await sql`DELETE FROM channel_event_feed WHERE project_id=${id}`;
+    const eventSubs = await sql`SELECT id, projects, state FROM channel_event_subscriptions WHERE state <> 'deleted'`;
+    const nowMs = Date.now();
+    for (const sub of eventSubs) {
+      let projects: string[] = [];
+      try { projects = JSON.parse(String(sub.projects || '[]')); } catch { continue; }
+      if (!Array.isArray(projects) || !projects.includes(id)) continue;
+      const remaining = projects.filter(p => p !== id);
+      if (remaining.length === 0) {
+        await sql`UPDATE channel_event_subscriptions
+          SET projects='[]', state='paused', reason='project_deleted', revision=revision+1, updated_at=${nowMs}
+          WHERE id=${String(sub.id)}`;
+      } else {
+        await sql`UPDATE channel_event_subscriptions
+          SET projects=${JSON.stringify(remaining)}, revision=revision+1, updated_at=${nowMs}
+          WHERE id=${String(sub.id)}`;
+      }
+    }
     // The project computer, its operations, node binding and volumes, its own SSH targets and the bindings of shared
     // ones (W9c), by name so the in-memory views of the bindings and SSH targets forget them.
     for (const statement of [

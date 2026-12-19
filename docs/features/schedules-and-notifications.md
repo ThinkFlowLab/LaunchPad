@@ -8,6 +8,7 @@ launchpad 区分 **项目定时任务**、**飞书会话定时任务** 与 **事
 | --- | --- | --- | --- | --- |
 | **项目定时任务** | 项目的「定时任务与通知」页 | 项目 Manager / 项目角色团队 | 留在项目任务记录与 GitHub（如提 Issue、巡检报告），**不发到飞书** | 每天 09:00 巡检 Nightly 指标并提 Issue；每日 02:00 仓库概览看护 |
 | **飞书会话定时任务** | 「飞书会话」详情页的「定时任务」折叠面板（从「飞书绑定」直达 `#/conversations/<chat-id>?section=schedules`，或直接对话管理） | 私聊管理助手 / 本群群聊助手 | 直接一次性回复完整最终结果到该私聊或该群（无中途进度播报；无异常时可保持沉默） | 每天早 8 点在群里发项目日报；定期检查 CI，仅失败时提醒 |
+| **飞书会话事件订阅** | 通过 `conversation_subscriptions` 对话管理（群内 `@bot`、飞书私聊或 Web 管理助手）及渠道订阅 API | 私聊管理助手 / 本群群聊助手（**严格只读模式**） | 命中 GitHub 或平台事件后聚合/去重唤醒对应会话助手整理汇报、发交互卡片或调用 `stay_silent` 静默（不做固定模板直发） | 某 CI 工作流失败且 bot 提报待人工处理 Issue 时立刻发群汇报；关注指定仓库主题/路径 PR 与检视进展 |
 
 ## 2. 项目定时任务
 
@@ -37,6 +38,21 @@ launchpad 区分 **项目定时任务**、**飞书会话定时任务** 与 **事
 - **单次完整输出**：定时任务执行时不提供主动发消息工具（`send_message`），也不会在数据查询或助手电脑排队期间向飞书发送中途进度播报；助手会先完成全部数据拉取与核对，再一次性发出完整最终结果（文本或单张交互卡片）。
 - **静默汇报**：在提示词中写明「没有异常就不发消息」时，助手检测到无内容可报会调用 `stay_silent` 记为「无需通知」，不打扰会话。
 - **运行边界**：严格在私聊主人当前权限或群绑定权限范围内执行；解绑或群停用时自动暂停。
+
+### 3.1 飞书会话事件订阅（事件驱动唤醒助手）
+
+与按时间驱动的会话定时任务对称，每个已绑定的飞书私聊和已启用的飞书群支持挂载多条 **飞书会话事件订阅（`channel_event_subscriptions`）**（每会话最多 30 条），所有命中事件均交由对应群聊助手或私聊管理助手处理（不提供固定模板直发模式）：
+
+- **支持事件目录（16 种）**：
+  - **GitHub 事件**：`issue.opened`、`issue.labeled`、`issue.closed`、`issue.commented`、`pull_request.opened`、`pull_request.ready_for_review`、`pull_request.merged`、`pull_request.closed`、`pull_request.review_submitted`、`workflow_run.completed`（携带动态 `run_name` / `display_title`、`schedule_guard_fallback` 与 `bot_dispatched`）、`workflow_job.completed`、`release.published`；
+  - **LaunchPad 平台事件**：`task.needs_human`（任务停在待人工处理状态、产出 `human_decision` 或 `actions.run_failed` / `event_trigger` 排查提报待人工处理的 Issue，透出根因摘要、动态 `workflow_run_name` 与已建 Issue/PR 链接）、`task.completed`、`review.published`、`board_data.uploaded`。
+- **结构化确定性过滤（Stage 1）与防刷屏护栏**：
+  - 每条订阅必须声明明确的 `projects`（拒绝空列表或通配符）与 `events`，支持按 `workflow`、动态 `workflow_run_name` 通配符（如 `L3 UI E2E*`）、`job_name`、`branch`、`base_branch`、`conclusions`、`trigger_events`（`schedule` 等效匹配定时 Actions 兜底运行）、`exclude_bot_dispatched`、`labels_any`/`labels_none`、`authors`、`assignees`、`path_patterns`、`keywords_any`、`exclude_actors`、`task_outcomes`、`task_sources`、`review_conclusions`、`board_sources` 与 `rule_ids` 组合过滤；
+  - 支持 `(subscription_id, dedup_key)` 幂等去重、聚合窗口（`aggregate_ms` 合并短窗内多条事件为一次唤醒，只扣 1 次配额）、静默时段（`quiet_start`/`quiet_end` + IANA 时区，支持 `defer` 顺延汇总或 `drop` 丢弃）、冷却时间（`cooldown_ms`）、每日触发配额（`max_triggers_per_day`，默认 20）以及建前近 7 天历史事件 `preview_dry_run` 预估命中。
+- **管理权限与抗 Prompt Injection 红线**：
+  - 群聊订阅：群绑定有效时，群内成员可直接 `@bot` 通过 `conversation_subscriptions` 管理本群订阅，范围严格锁定在本群绑定 `scope` 内的项目；私聊与 Web 管理助手也可通过 `conversation_subscriptions`（`action: "groups"` + `group_id`）代管本人有权管理的群订阅；
+  - 私聊订阅：严格归属本人（`channel_personal_owners`），仅允许订阅本人当前可读项目（组织专属飞书应用同步受组织范围隔离）；
+  - **严格只读唤醒回合（`write_policy = "read_only"`）**：外部 Issue/PR/CI 日志均为不可信数据，订阅唤醒的群聊/私聊助手回合硬锁只读——仅提供只读查询、只读分析、飞书卡片与 `stay_silent`，禁止直接调用 `github_write`、改配置、建/改任务、执行助手电脑命令或访问 SSH/项目密钥；投递前实时重验权限，失权/解绑/移出范围自动暂停订阅（`authority_revoked`）；不可恢复故障不降级直发模板，群订阅按既有运维告警机制私聊通知群维护人。
 
 ## 4. 事件通知订阅（发往飞书）
 

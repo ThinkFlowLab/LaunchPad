@@ -53,6 +53,15 @@ export class ChannelApi {
     if (schedule && !schedule[2] && method === 'PATCH') return this.service.schedules.update(actor, schedule[1]!, input);
     if (schedule && !schedule[2] && method === 'DELETE') return this.service.schedules.remove(actor, schedule[1]!, input);
     if (schedule && schedule[2] && method === 'POST') return this.service.schedules.runNow(actor, schedule[1]!, input);
+    // Conversation-scoped Feishu event subscriptions (#159).
+    const eventSubs = /^\/api\/channels\/chats\/([a-f0-9]{48})\/event-subscriptions(\/preview)?$/.exec(path);
+    if (eventSubs && !eventSubs[2] && method === 'GET') return this.service.eventSubscriptions.list(actor, eventSubs[1]!);
+    if (eventSubs && !eventSubs[2] && method === 'POST') return this.service.eventSubscriptions.create(actor, eventSubs[1]!, input);
+    if (eventSubs && eventSubs[2] && method === 'POST') return this.service.eventSubscriptions.previewDryRun(actor, eventSubs[1]!, input);
+    const eventSub = /^\/api\/channels\/event-subscriptions\/([a-f0-9]{48})(\/history)?$/.exec(path);
+    if (eventSub && !eventSub[2] && method === 'PATCH') return this.service.eventSubscriptions.update(actor, eventSub[1]!, input);
+    if (eventSub && !eventSub[2] && method === 'DELETE') return this.service.eventSubscriptions.remove(actor, eventSub[1]!, input);
+    if (eventSub && eventSub[2] && method === 'GET') return this.service.eventSubscriptions.history(actor, eventSub[1]!, url.searchParams.get('limit') ?? 30);
     const conversation=/^\/api\/channels\/chats\/([a-f0-9]{48})\/conversation$/.exec(path);
     if(conversation&&method==='GET')return console.conversation(actor,conversation[1]!,Number(url.searchParams.get('offset')??0));
     // Stopping a running group answer (#435); its progress messages already sent stay.
@@ -423,6 +432,8 @@ export class ChannelApi {
               await channelRun(store, 'UPDATE channel_employee_grants SET enabled=0,revision=revision+1 WHERE id=?', grant.id);
             }
             await channelRun(store, "UPDATE channel_schedules SET state='paused',reason='connector_deleted',revision=revision+1,updated_at=? WHERE chat_id=? AND state='active'", now, chatId);
+            await channelRun(store, "UPDATE channel_event_subscriptions SET state='paused',reason='connector_deleted',revision=revision+1,updated_at=? WHERE chat_id=? AND state='active'", now, chatId);
+            await channelRun(store, "UPDATE channel_event_deliveries SET state='suppressed',reason='connector_deleted',updated_at=? WHERE chat_id=? AND state IN ('pending_semantic','pending')", now, chatId);
             await channelRun(store, "UPDATE channel_sync_jobs SET state='paused',lease_token=NULL,lease_until=0,last_error='connector_deleted' WHERE chat_id=?", chatId);
             await clearChatTopicSummaries(store, chatId);
             await channelRun(store, "UPDATE channel_chats SET state=CASE WHEN state='active' THEN 'connector_deleted' ELSE state END,context_revision=context_revision+1 WHERE id=?", chatId);

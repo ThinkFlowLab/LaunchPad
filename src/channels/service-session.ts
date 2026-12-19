@@ -37,6 +37,8 @@ import { staySilent, staySilentName, staySilentTool } from '../service-roles/sta
 import { directMention, type TurnMessages } from './turn-messages.js';
 import type { ChannelMembers } from './members.js';
 import { conversationScheduleName, type ChannelSchedules } from './schedules.js';
+import { conversationSubscriptionName } from './event-catalog.js';
+import type { ChannelEventSubscriptions } from './event-subscriptions.js';
 import { makeReadSkillTool, parseStoredServiceSkillIds, readSkill, readSkillName, resolveServiceRoleSkills } from '../service-roles/skills.js';
 import { materializeSkillSet, NATIVE_SKILL_HARNESSES, resolveSkillStoreRoot, serviceSkillScope } from '../roles/skill-store.js';
 import { feishuCardToolName, feishuCardToolWithReplyTarget, FeishuCardTurn, type StagedFeishuCard } from './cards.js';
@@ -52,6 +54,25 @@ import { channelAll, channelGet, channelRun, channelTransaction } from './repo.j
 import { registeredProject } from '../projects/registry.js';
 
 export { serviceTools } from './service-tool-catalog.js';
+
+/** Strict allowlist of tools permitted in read-only event subscription callback turns (anti-prompt-injection boundary). */
+export const READ_ONLY_GROUP_SUBSCRIPTION_TOOLS: ReadonlySet<string> = new Set([
+  'read_tool_result',
+  'list_projects',
+  'list_chat_members',
+  'search_conversation_history',
+  'read_conversation_summary',
+  'read_conversation_message',
+  'github_read',
+  'github_search',
+  'read_job_log',
+  'list_project_tasks',
+  'read_project_task',
+  'management_query',
+  readSkillName,
+  feishuCardToolName,
+  ...ownTaskNames,
+]);
 
 // Cold-start & incremental prompt window bounds (#1508). Synchronous pre-reply folding is retired in favor of
 // Pi native compaction + asynchronous background topic summaries.
@@ -115,6 +136,7 @@ const compactTask = (t: Json): Json => {
  * the outbox id; timer and task-result turns omit it (#1367, #1544). */
 export interface ServiceTurn { chat: Row; binding: Row; source_message: string; event?: ChannelEvent; request: string; allowSilence: boolean;
   schedule?: { name: string; guard: () => Promise<void> };
+  eventSubscription?: { subscription_id: string; delivery_id: string; name: string; readOnly: true; guard: () => Promise<void> };
   taskResult?: { event_id: number; task_id: string; repository: string; guard: () => Promise<void>; requester?: { id: string; tenant: string } };
   stage?: (message: { turn_id: string; fence: string; text: string; sequence: number; reply_target?: ResolvedReplyTarget }) => Promise<string> }
 /** One group chat turn of a bound service role: its own model, budget and usage ledger, tools limited to the binding's scope. */
@@ -124,6 +146,8 @@ export class ChannelServiceSessions {
   private readonly active = new Map<string, AbortController>();
   /** The chat timers' service (#851), set by the channel service that owns both. */
   schedules?: Pick<ChannelSchedules, 'conversation'>;
+  /** The chat event subscriptions service (#159), set by the channel service that owns both. */
+  eventSubscriptions?: Pick<ChannelEventSubscriptions, 'conversation'>;
   private stopped = false;
   readonly own: OwnTasks;
   constructor(readonly store: Store, readonly bindings: ChannelServiceBindings, readonly ledger: ChannelLedger, readonly management: ManagementService, readonly githubUrl?: string, readonly media?: ChannelMedia, readonly origin = '') {
@@ -235,6 +259,7 @@ export class ChannelServiceSessions {
         if (await this.bindings.fence(chat.id) !== fence) fail(409, 'conversation_source_changed');
         if (turn.event) await this.bindings.employees.currentMessage(chat, turn.event);
         await turn.schedule?.guard();
+        await turn.eventSubscription?.guard();
         await turn.taskResult?.guard();
       } catch (error) { refused ??= error; throw error; }
       check();
@@ -317,8 +342,10 @@ export class ChannelServiceSessions {
         expected_revision: text(args.expected_revision, 200), ...source });
     };
     const scheduled = !!turn.schedule;
-    const systemCallback = scheduled || !!turn.taskResult;
-    const replyTargetTurn = !scheduled && (turn.event || turn.taskResult) ? new ReplyTargetTurn(this.store, chat.id, () => ({ projects: scope, fence })) : undefined;
+    const eventSub = !!turn.eventSubscription;
+    const readOnlyTurn = !!turn.eventSubscription?.readOnly;
+    const systemCallback = scheduled || !!turn.taskResult || eventSub;
+    const replyTargetTurn = !scheduled && !eventSub && (turn.event || turn.taskResult) ? new ReplyTargetTurn(this.store, chat.id, () => ({ projects: scope, fence })) : undefined;
     // A progress message (#435): recorded and queued together; the outbox checks the binding and fence again right before sending.
     const progress = async (input: unknown) => stageMessage(input, Number((await channelGet(this.store, 'SELECT count(*) n FROM channel_service_turn_messages WHERE turn_id=?', id))!.n), async (text, sequence, replyTarget) => {
       await channelTransaction(this.store, async () => {
@@ -339,7 +366,7 @@ export class ChannelServiceSessions {
       }
     };
     const groupSshTargets = () => {
-      if (!computing || !permitsTool(permissions(), 'run_command') || !groupSshLive()) return [];
+      if (readOnlyTurn || !computing || !permitsTool(permissions(), 'run_command') || !groupSshLive()) return [];
       return latest ? this.bindings.sshTargets(latest) : [];
     };
     const groupSshProvider: AssistantSshProvider = {
@@ -352,7 +379,7 @@ export class ChannelServiceSessions {
     let commandSshGrant: { payload: SshGrantPayload; close: () => void } | null = null;
     const closeCommandSsh = () => { commandSshGrant?.close(); commandSshGrant = null; };
     const commandSshPayload = (): SshGrantPayload | null => {
-      if (!computing || !permitsTool(permissions(), 'run_command')) return null;
+      if (readOnlyTurn || !computing || !permitsTool(permissions(), 'run_command')) return null;
       if (!commandSshGrant) commandSshGrant = sshAccess.issueAssistant({ store: this.store, ...groupSshProvider });
       return commandSshGrant?.payload ?? null;
     };
@@ -362,9 +389,9 @@ export class ChannelServiceSessions {
       // verify() refuses once the fence moves, so the computer stays bound to the turn's own.
       fence: () => fence, check: verify,
       facts: () => ({ binding: binding.id, role: binding.service_role_id, repositories: this.bindings.reach(binding).projects.map(p => p.id) }),
-      projectTools: () => activeProjectToolsForProjects(this.store, this.bindings.reach(binding).projects),
+      projectTools: () => readOnlyTurn ? Promise.resolve([]) : activeProjectToolsForProjects(this.store, this.bindings.reach(binding).projects),
       ssh: commandSshPayload,
-      commands: () => permitsTool(permissions(), 'run_command'),
+      commands: () => !readOnlyTurn && permitsTool(permissions(), 'run_command'),
       eligible: () => { if (!this.bindings.reach(binding, ['tasks.read']).projects.length) fail(403, 'capability_forbidden'); },
       ...(systemCallback ? {} : { notify: text => progress({ text }) }) });
     const skillStoreRoot = resolveSkillStoreRoot(this.store);
@@ -383,7 +410,8 @@ export class ChannelServiceSessions {
       : null;
     const serviceSkillRevs = resolvedSkills.revisions;
     const nativeServiceSkills = () => Boolean(
-      serviceSkillSet
+      !readOnlyTurn
+      && serviceSkillSet
       && computing
       && NATIVE_SKILL_HARNESSES.has(String(binding.harness ?? 'pi'))
       && permitsTool(permissions(), 'read_file'),
@@ -400,22 +428,24 @@ export class ChannelServiceSessions {
     // revision, so it holds for the whole turn; the per-minute window is the group's own. Web pages may quote tokens, so
     // results lose credential shapes as well as the platform's own secrets before the model reads them.
     const searchUrl = searchServiceUrl();
-    const webSearch = searchUrl && bindingWebSearch(binding) ? new WebSearchTurn({ url: searchUrl, owner: 'binding:' + binding.id, signal: controller.signal,
+    const webSearch = !readOnlyTurn && searchUrl && bindingWebSearch(binding) ? new WebSearchTurn({ url: searchUrl, owner: 'binding:' + binding.id, signal: controller.signal,
       redact: value => publicContent(redactor.clean(value), configuredRedactor(this.store)) }) : null;
     // Web page reading follows the same switch and window owner; the deployment must also have a reader.
     const readService = webReadService();
-    const webRead = readService && bindingWebSearch(binding) ? new WebReadTurn({ service: readService, owner: 'binding:' + binding.id, signal: controller.signal,
+    const webRead = !readOnlyTurn && readService && bindingWebSearch(binding) ? new WebReadTurn({ service: readService, owner: 'binding:' + binding.id, signal: controller.signal,
       redact: value => publicContent(redactor.clean(value), configuredRedactor(this.store)) }) : null;
     const availableTools = () => serviceTools
       .filter(t => offered(permissions(), t.function.name)
+        && (!readOnlyTurn || READ_ONLY_GROUP_SUBSCRIPTION_TOOLS.has(t.function.name))
+        && (t.function.name !== conversationSubscriptionName || !!this.eventSubscriptions)
         && (!systemCallback || t.function.name !== sendMessageName)
         && (t.function.name !== replyTargetToolName || !!replyTargetTurn)
         && (t.function.name !== readSkillName || (!nativeServiceSkills() && !!activeReadSkillTool))
-        && (t.function.name !== SUBMIT_FEEDBACK_TOOL_NAME || isFeedbackEnabled(this.store))
+        && (t.function.name !== SUBMIT_FEEDBACK_TOOL_NAME || (!readOnlyTurn && isFeedbackEnabled(this.store)))
         && (t.function.name !== webSearchName || !!webSearch)
         && (t.function.name !== webReadName || !!webRead)
         && (!mediaTools.includes(t as any) || !!media)
-        && (!computerTool(t.function.name) || computing))
+        && (!computerTool(t.function.name) || (!readOnlyTurn && computing)))
       .map(t => t.function.name === readSkillName && activeReadSkillTool ? activeReadSkillTool
         : !replyTargetTurn ? t
         : t.function.name === sendMessageName ? feishuSendMessageTool
@@ -434,6 +464,8 @@ export class ChannelServiceSessions {
     const executeRaw = async (name: string, args: unknown, key: string, ownTaskId?: string): Promise<unknown> => {
       check();
       if (!serviceTools.some(t => t.function.name === name) || !offered(permissions(), name)
+        || (readOnlyTurn && !READ_ONLY_GROUP_SUBSCRIPTION_TOOLS.has(name))
+        || (name === conversationSubscriptionName && !this.eventSubscriptions)
         || (systemCallback && name === sendMessageName)
         || (name === webSearchName && !webSearch)
         || (name === webReadName && !webRead)
@@ -582,6 +614,7 @@ export class ChannelServiceSessions {
         if (name === 'github_write') return await write(input);
         if (ownTaskNames.includes(name)) return ownHost ? await this.own.invoke(name, input, ownHost) : { error: 'tool_not_allowed' };
         if (name === conversationScheduleName) return this.schedules ? this.schedules.conversation(chat.id, { binding: binding.id }, input) : { error: 'tool_not_allowed' };
+        if (name === conversationSubscriptionName) return this.eventSubscriptions ? this.eventSubscriptions.conversation(chat.id, { binding: binding.id }, input) : { error: 'tool_not_allowed' };
         return await tasks(name, input, key);
         };
         const out = await runTool();
@@ -599,7 +632,7 @@ export class ChannelServiceSessions {
         return { error: error.code, ...(error.detail ? { detail: redactor.text(error.detail) } : {}) };
       }
     };
-    const resultFiles=new ResultSession(this.store,resultScope(this.store,{id,conversation_id:chat.id}),()=>assistantResultOwner(ownerId({kind:'group',subject:chat.id,tenant:String(chat.installation_tenant??'')})),verify,redactor.values,()=>computing&&permitsTool(permissions(),'run_command'));
+    const resultFiles=new ResultSession(this.store,resultScope(this.store,{id,conversation_id:chat.id}),()=>assistantResultOwner(ownerId({kind:'group',subject:chat.id,tenant:String(chat.installation_tenant??'')})),verify,redactor.values,()=>!readOnlyTurn&&computing&&permitsTool(permissions(),'run_command'));
     const execute=(name:string,args:unknown,key:string,ownTaskId?:string)=>resultFiles.execute(name,args,()=>executeRaw(name,args,key,ownTaskId),false);
     try {
       // The turn runs on the group's computer: start taking it now, while recent names and identity are read (#1254).
@@ -622,18 +655,18 @@ export class ChannelServiceSessions {
       const pausedNotice = reach.paused.length ? await pausedGroupNotice(this.store, reach.paused) : '';
       const ceilings = await projectCeilings(this.store, reach.projects.slice(0, 50).map(p => p.id));
       await verify();
-      const computerOffered = computing && assistantComputerNames.some(name => offered(granted, name));
+      const computerOffered = !readOnlyTurn && computing && assistantComputerNames.some(name => offered(granted, name));
       const hasProjectToolsOnComputer = computerOffered && (!this.management.projectTools || this.management.projectTools.available());
       const mountedProjectTools = hasProjectToolsOnComputer ? await activeProjectToolsForProjects(this.store, reach.projects) : [];
       const mountedProjectToolsById = new Map(mountedProjectTools.map(item => [item.repository_id, item]));
-      const availableSshTargets = computing && permitsTool(granted, 'run_command') ? groupSshTargets().map(toAssistantSshTarget) : [];
-      const mergeProjects = offered(granted, 'github_write') ? await projectMergePolicies(this.store, projects) : [];
+      const availableSshTargets = !readOnlyTurn && computing && permitsTool(granted, 'run_command') ? groupSshTargets().map(toAssistantSshTarget) : [];
+      const mergeProjects = !readOnlyTurn && offered(granted, 'github_write') ? await projectMergePolicies(this.store, projects) : [];
       const system = groupSystemPrompt({
         granted, mergeProjects, participation: binding.participation, maintainerPrompt: binding.prompt,
-        scheduled, taskResult: !!turn.taskResult, allowSilence: turn.allowSilence, replyTarget: !!replyTargetTurn,
+        scheduled, taskResult: !!turn.taskResult, eventSubscription: eventSub, allowSilence: turn.allowSilence, replyTarget: !!replyTargetTurn,
         media: !!media, nativeServiceSkills: nativeServiceSkills(), skills: resolvedSkills.skills,
         computerOffered, projectTools: mountedProjectTools.length > 0, sshTargets: availableSshTargets,
-        feedbackGuidance: feedbackEnabled ? feedbackGuidance : undefined,
+        feedbackGuidance: !readOnlyTurn && feedbackEnabled ? feedbackGuidance : undefined,
       });
       effectiveSystem = system;
       // A turn that may stay silent ends silently only through stay_silent (#489); own tasks never get the tool.
@@ -649,7 +682,7 @@ export class ChannelServiceSessions {
       const recentAtStart = await resultFiles.recent();
       const turnSpec:import('../agent/runtime.js').AgentSpec<unknown>={ resultSession:resultFiles, store: this.store, task: { id, repository_id: billed, service_role_id: roleId, kind: 'channel.service', conversation_id: chat.id, source_message: turn.source_message },
         redactor,guard,model,executionSignal:controller.signal,
-        ...(computing && permitsTool(granted, 'run_command') ? { assistantSsh: groupSshProvider } : {}),
+        ...(!readOnlyTurn && computing && permitsTool(granted, 'run_command') ? { assistantSsh: groupSshProvider } : {}),
         harnessSkillSet: serviceSkillSet,
         harnessSkillRevisions: serviceSkillRevs,
         containerOptions: {
@@ -667,7 +700,7 @@ export class ChannelServiceSessions {
           ownHost = { owner: { service_role_id: roleId, kind: 'channel', owner_id: binding.id, principal_id: binding.principal_id, fence }, system,
             tools: () => availableTools().filter(t => t.function.name !== feishuCardToolName && t.function.name !== replyTargetToolName), execute, check:guard, redact: value => redactor.text(value),
             run: async input => serviceHarnessTurn({ ...turnSpec, system: input.system, prompt: input.prompt, tools: input.tools, guard: input.check,
-              ...(computing && permitsTool(granted, 'run_command') ? { assistantSsh: { ...groupSshProvider, subject: groupSshProvider.subject + ':own:' + input.scope, verify:input.check, live: () => groupSshProvider.live() && !ownTaskStopped(this.store, input.scope) } } : {}),
+              ...(!readOnlyTurn && computing && permitsTool(granted, 'run_command') ? { assistantSsh: { ...groupSshProvider, subject: groupSshProvider.subject + ':own:' + input.scope, verify:input.check, live: () => groupSshProvider.live() && !ownTaskStopped(this.store, input.scope) } } : {}),
               execute: async (name, args) => execute(name, args, 'harness:' + randomId(), input.scope) } as import('../agent/runtime.js').AgentSpec<string>, services, harnessRole, computers, chat.id + ':' + fence + ':' + input.scope, media) };
           // The harness runs the tools itself; each call is still a step of this turn.
           const harnessTurn = (spec: Partial<import('../agent/runtime.js').AgentSpec<unknown>>, control?: ServiceTurnControl) =>
@@ -866,7 +899,7 @@ export class ChannelServiceSessions {
             reply = redactor.text(await harnessTurn({ prompt: '' }, {
               incoming,
               resume: !!resumed,
-              pausable: !turn.schedule,
+              pausable: !turn.schedule && !turn.eventSubscription,
               merged: batch => {
                 mustReply ||= batch.direct;
                 const msgs = (batch.content as Json)?.messages;

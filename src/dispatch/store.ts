@@ -1047,7 +1047,14 @@ async function createGenericDispatchedTask(store: Store, event: Row, checked: De
     ...webhookPayload,
     ...(event.type === 'actions.run_failed' ? {
       run_id: facts.run?.id,
-      actions_failure: { attempt: facts.run?.attempt, head_sha: facts.run?.head_sha },
+      actions_failure: {
+        attempt: facts.run?.attempt,
+        head_sha: facts.run?.head_sha,
+        ...(facts.run?.workflow ? { workflow: facts.run.workflow } : {}),
+        ...(facts.run?.display_title ? { display_title: facts.run.display_title } : {}),
+        ...(facts.run?.workflow_path ? { workflow_path: facts.run.workflow_path } : {}),
+        ...(facts.run?.branch ? { branch: facts.run.branch } : {}),
+      },
       context_files: { 'run.json': JSON.stringify({ run: facts.run, failed_jobs: facts.failed_jobs }, null, 2) },
     } : {}),
     generic: true,

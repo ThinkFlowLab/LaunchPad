@@ -13,7 +13,10 @@ type Failed = { job: any; output: ReturnType<typeof failedStepOutput> };
 export async function requestAnalysis(store: Store, github: GitHub, run: any, failed: Failed[], tag: string | null): Promise<void> {
   const facts = github.redactor.clean({
     run: {
-      id: run.id, attempt: run.run_attempt, workflow: run.name, event: run.event,
+      id: run.id, attempt: run.run_attempt, workflow: run.name,
+      ...(typeof run.display_title === 'string' && run.display_title.trim() ? { display_title: run.display_title.trim() } : {}),
+      ...(typeof run.path === 'string' && run.path.trim() ? { workflow_path: run.path.trim() } : {}),
+      event: run.event,
       ...(tag ? { tag_run: true, tag } : { branch: run.head_branch }), head_sha: run.head_sha,
       url: `https://github.com/${github.fullName}/actions/runs/${run.id}`,
     },

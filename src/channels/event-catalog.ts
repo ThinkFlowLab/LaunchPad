@@ -1,0 +1,299 @@
+import type { Json } from '../core/security.js';
+
+export const GITHUB_CHANNEL_EVENT_TYPES = [
+  'issue.opened',
+  'issue.labeled',
+  'issue.closed',
+  'issue.commented',
+  'pull_request.opened',
+  'pull_request.ready_for_review',
+  'pull_request.merged',
+  'pull_request.closed',
+  'pull_request.review_submitted',
+  'workflow_run.completed',
+  'workflow_job.completed',
+  'release.published',
+] as const;
+
+export const PLATFORM_CHANNEL_EVENT_TYPES = [
+  'task.needs_human',
+  'task.completed',
+  'review.published',
+  'board_data.uploaded',
+] as const;
+
+export const CHANNEL_EVENT_TYPES = [
+  ...GITHUB_CHANNEL_EVENT_TYPES,
+  ...PLATFORM_CHANNEL_EVENT_TYPES,
+] as const;
+
+export type ChannelEventType = typeof CHANNEL_EVENT_TYPES[number];
+export const CHANNEL_EVENT_TYPE_SET: ReadonlySet<string> = new Set(CHANNEL_EVENT_TYPES);
+
+export const CHANNEL_EVENT_CONCLUSIONS = [
+  'failure',
+  'timed_out',
+  'cancelled',
+  'action_required',
+  'startup_failure',
+  'stale',
+  'success',
+  'neutral',
+  'skipped',
+] as const;
+
+export const CHANNEL_EVENT_TRIGGER_EVENTS = [
+  'schedule',
+  'push',
+  'pull_request',
+  'workflow_dispatch',
+  'release',
+  'merge_group',
+  'workflow_call',
+  'repository_dispatch',
+] as const;
+
+export const CHANNEL_EVENT_TASK_OUTCOMES = [
+  'needs_human',
+  'waiting_permission',
+  'waiting_configuration',
+  'waiting_environment',
+  'waiting_publication',
+  'needs_replan',
+  'issue_filed',
+  'human_decision',
+  'failed',
+  'pr_opened',
+  'completed',
+  'cancelled',
+] as const;
+
+export const CHANNEL_EVENT_TASK_SOURCES = [
+  'actions.run_failed',
+  'event_trigger',
+  'issue_dev',
+  'pr_dev',
+  'review',
+  'schedule',
+  'manual',
+  'dispatch',
+] as const;
+
+export const CHANNEL_EVENT_REVIEW_CONCLUSIONS = [
+  'approved',
+  'changes_requested',
+  'commented',
+  'dismissed',
+  'ready_for_development',
+  'needs_information',
+  'human_decision_required',
+  'no_code_change',
+  'must_fix',
+  'suggestions_only',
+  'clean',
+] as const;
+
+export const CHANNEL_EVENT_BOARD_SOURCES = ['oidc', 'task'] as const;
+
+export const CHANNEL_EVENT_LIMITS = {
+  max_subscriptions_per_chat: 30,
+  max_projects_per_subscription: 50,
+  max_events_per_subscription: CHANNEL_EVENT_TYPES.length,
+  max_aggregate_ms: 3_600_000,
+  max_cooldown_ms: 86_400_000,
+  min_triggers_per_day: 1,
+  max_triggers_per_day: 100,
+  default_triggers_per_day: 20,
+  min_semantic_evals_per_day: 1,
+  max_semantic_evals_per_day: 200,
+  default_semantic_evals_per_day: 50,
+  max_batch_size: 20,
+  max_array_filter_items: 30,
+  max_filter_item_length: 120,
+  max_name_length: 100,
+  max_prompt_length: 8000,
+  max_match_prompt_length: 2000,
+  feed_retention_ms: 14 * 86_400_000,
+  dry_run_window_ms: 7 * 86_400_000,
+  dry_run_scan_limit: 500,
+  delivery_retention_ms: 30 * 86_400_000,
+  min_deliveries_retained_per_sub: 200,
+} as const;
+
+export interface ChannelEventFilters {
+  workflow?: string;
+  workflow_run_name?: string;
+  job_name?: string;
+  branch?: string;
+  conclusions?: string[];
+  trigger_events?: string[];
+  exclude_bot_dispatched?: boolean;
+  labels_any?: string[];
+  labels_none?: string[];
+  authors?: string[];
+  assignees?: string[];
+  base_branch?: string;
+  path_patterns?: string[];
+  keywords_any?: string[];
+  exclude_actors?: string[];
+  task_outcomes?: string[];
+  task_sources?: string[];
+  review_conclusions?: string[];
+  board_sources?: string[];
+  rule_ids?: string[];
+}
+
+export type QuietPolicy = 'defer' | 'drop';
+
+export interface ChannelEventSubscriptionSpec {
+  name: string;
+  prompt: string;
+  match_prompt: string | null;
+  projects: string[];
+  events: ChannelEventType[];
+  filters: ChannelEventFilters;
+  timezone: string;
+  aggregate_ms: number;
+  cooldown_ms: number;
+  quiet_start: string | null;
+  quiet_end: string | null;
+  quiet_policy: QuietPolicy;
+  max_triggers_per_day: number;
+  max_semantic_evals_per_day: number;
+  write_policy: 'read_only';
+}
+
+export interface ChannelEventDeliveryLink {
+  number: number | null;
+  url: string;
+  title?: string | null;
+  state?: string | null;
+}
+
+export interface ChannelNormalizedEvent {
+  event_key: string;
+  project_id: string;
+  repository: string;
+  event_type: ChannelEventType;
+  dedup_key: string;
+  created_at: number;
+  payload: Json;
+}
+
+export const CHANNEL_EVENT_METADATA: Readonly<Record<ChannelEventType, { category: 'github' | 'platform'; label: string }>> = {
+  'issue.opened': { category: 'github', label: 'Issue 新建' },
+  'issue.labeled': { category: 'github', label: 'Issue 打标签' },
+  'issue.closed': { category: 'github', label: 'Issue 关闭' },
+  'issue.commented': { category: 'github', label: 'Issue/PR 评论' },
+  'pull_request.opened': { category: 'github', label: 'PR 新建' },
+  'pull_request.ready_for_review': { category: 'github', label: 'PR 转为待检视' },
+  'pull_request.merged': { category: 'github', label: 'PR 已合入' },
+  'pull_request.closed': { category: 'github', label: 'PR 未合入关闭' },
+  'pull_request.review_submitted': { category: 'github', label: 'PR 检视提交' },
+  'workflow_run.completed': { category: 'github', label: 'Actions 工作流完成' },
+  'workflow_job.completed': { category: 'github', label: 'Actions 作业完成' },
+  'release.published': { category: 'github', label: 'Release 发布' },
+  'task.needs_human': { category: 'platform', label: '平台任务需人工处理' },
+  'task.completed': { category: 'platform', label: '平台任务完成' },
+  'review.published': { category: 'platform', label: 'AI 检视已发布' },
+  'board_data.uploaded': { category: 'platform', label: '看板数据已上传' },
+};
+
+export const FILTER_PROPERTIES_SCHEMA: Json = {
+  workflow: { type: 'string', maxLength: 160, description: 'Glob matching workflow name or .github/workflows/*.yml path.' },
+  workflow_run_name: { type: 'string', maxLength: 160, description: 'Case-insensitive glob matching dynamic workflow run_name / display_title (e.g. "L3 UI E2E*"). Works for workflow_run.completed, workflow_job.completed, and task.* events linked to a workflow run.' },
+  job_name: { type: 'string', maxLength: 160, description: 'Case-insensitive glob matching workflow_job name.' },
+  branch: { type: 'string', maxLength: 160, description: 'Glob matching branch name (head_branch / base_branch / tag).' },
+  conclusions: { type: 'array', maxItems: 10, items: { type: 'string', enum: [...CHANNEL_EVENT_CONCLUSIONS] } },
+  trigger_events: { type: 'array', maxItems: 10, items: { type: 'string', enum: [...CHANNEL_EVENT_TRIGGER_EVENTS] }, description: 'Workflow trigger events (schedule also matches Actions Schedule Guard fallback runs).' },
+  exclude_bot_dispatched: { type: 'boolean', description: 'Exclude workflow runs dispatched by AI tasks/github_write while keeping human runs and Actions Schedule Guard fallbacks.' },
+  labels_any: { type: 'array', maxItems: 30, items: { type: 'string', maxLength: 120 } },
+  labels_none: { type: 'array', maxItems: 30, items: { type: 'string', maxLength: 120 } },
+  authors: { type: 'array', maxItems: 30, items: { type: 'string', maxLength: 120 } },
+  assignees: { type: 'array', maxItems: 30, items: { type: 'string', maxLength: 120 } },
+  base_branch: { type: 'string', maxLength: 160 },
+  path_patterns: { type: 'array', maxItems: 30, items: { type: 'string', maxLength: 160 }, description: 'Glob patterns matching changed files or board data paths.' },
+  keywords_any: { type: 'array', maxItems: 30, items: { type: 'string', maxLength: 120 }, description: 'Case-insensitive substring keywords matching title, summary, body excerpt, or run title.' },
+  exclude_actors: { type: 'array', maxItems: 30, items: { type: 'string', maxLength: 120 } },
+  task_outcomes: { type: 'array', maxItems: 12, items: { type: 'string', enum: [...CHANNEL_EVENT_TASK_OUTCOMES] } },
+  task_sources: { type: 'array', maxItems: 10, items: { type: 'string', enum: [...CHANNEL_EVENT_TASK_SOURCES] } },
+  review_conclusions: { type: 'array', maxItems: 12, items: { type: 'string', enum: [...CHANNEL_EVENT_REVIEW_CONCLUSIONS] } },
+  board_sources: { type: 'array', maxItems: 2, items: { type: 'string', enum: [...CHANNEL_EVENT_BOARD_SOURCES] } },
+  rule_ids: { type: 'array', maxItems: 30, items: { type: 'string', maxLength: 120 } },
+};
+
+export const conversationSubscriptionName = 'conversation_subscriptions';
+
+function buildSubscriptionTool(forManagementAssistant: boolean) {
+  const actions = forManagementAssistant
+    ? ['groups', 'list', 'preview_dry_run', 'create', 'update', 'pause', 'resume', 'delete', 'history']
+    : ['list', 'preview_dry_run', 'create', 'update', 'pause', 'resume', 'delete', 'history'];
+  return {
+    type: 'function' as const,
+    function: {
+      name: conversationSubscriptionName,
+      description:
+        'Event subscriptions for Feishu chats (react to GitHub and LaunchPad platform events by waking this chat\'s assistant in strict read-only mode to analyze, report with Markdown or a Feishu card, or stay_silent—never deterministic direct templates and never write actions during subscription turns). '
+        + (forManagementAssistant
+          ? 'In a Feishu private chat, omit group_id to manage this private chat\'s personal subscriptions (strictly limited to your readable repositories); call action "groups" to list bound Feishu groups you may manage and your active personal chats, and pass group_id (or chat_id from Web console) to manage a specific chat\'s subscriptions. '
+          : 'Manages this bound group\'s own event subscriptions; subscribed projects are strictly restricted to this group\'s bound scope (list_projects). ')
+        + 'Always specify explicit projects (repository full_name owner/repo, never wildcard) and explicit events from the catalog. '
+        + 'Call preview_dry_run before creating a broad subscription to estimate hits over the last 7 days of recorded events. '
+        + 'Actions: '
+        + (forManagementAssistant ? 'groups (list manageable groups & personal chats), ' : '')
+        + 'list, preview_dry_run {projects, events, filters?, aggregate_ms?, quiet_start?, quiet_end?, quiet_policy?, timezone?}, '
+        + 'create {name, prompt, projects, events, filters?, timezone?, aggregate_ms?, cooldown_ms?, quiet_start?, quiet_end?, quiet_policy?, max_triggers_per_day?, enabled?}, '
+        + 'update {id, plus only changed fields}, pause {id}, resume {id}, delete {id}, history {id, limit?}. '
+        + 'Write prompt as clear handling instructions for the read-only assistant callback (what to summarize, links to include, and when to call stay_silent).',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: actions },
+          ...(forManagementAssistant
+            ? {
+                group_id: { type: 'string', maxLength: 64, description: 'Target bound group id (internal id or Feishu oc_... chat_id from action "groups") when managing a Feishu group subscription.' },
+                chat_id: { type: 'string', maxLength: 64, description: 'Target Feishu chat id (internal id or Feishu oc_... chat_id for a group or personal chat from action "groups").' },
+              }
+            : {}),
+          id: { type: 'string', maxLength: 64, description: 'Subscription ID for update/pause/resume/delete/history.' },
+          name: { type: 'string', maxLength: CHANNEL_EVENT_LIMITS.max_name_length },
+          prompt: { type: 'string', maxLength: CHANNEL_EVENT_LIMITS.max_prompt_length },
+          match_prompt: { anyOf: [{ type: 'string', maxLength: CHANNEL_EVENT_LIMITS.max_match_prompt_length }, { type: 'null' }] },
+          projects: {
+            type: 'array',
+            minItems: 1,
+            maxItems: CHANNEL_EVENT_LIMITS.max_projects_per_subscription,
+            items: { type: 'string', maxLength: 200 },
+            description: 'Explicit repository full names (owner/name) or project IDs in scope. Wildcards are forbidden.',
+          },
+          events: {
+            type: 'array',
+            minItems: 1,
+            maxItems: CHANNEL_EVENT_LIMITS.max_events_per_subscription,
+            items: { type: 'string', enum: [...CHANNEL_EVENT_TYPES] },
+          },
+          filters: {
+            type: 'object',
+            properties: FILTER_PROPERTIES_SCHEMA,
+            additionalProperties: false,
+          },
+          timezone: { type: 'string', maxLength: 64 },
+          aggregate_ms: { type: 'integer', minimum: 0, maximum: CHANNEL_EVENT_LIMITS.max_aggregate_ms },
+          cooldown_ms: { type: 'integer', minimum: 0, maximum: CHANNEL_EVENT_LIMITS.max_cooldown_ms },
+          quiet_start: { anyOf: [{ type: 'string', pattern: '^([01]\\d|2[0-3]):[0-5]\\d$' }, { type: 'null' }] },
+          quiet_end: { anyOf: [{ type: 'string', pattern: '^([01]\\d|2[0-3]):[0-5]\\d$' }, { type: 'null' }] },
+          quiet_policy: { type: 'string', enum: ['defer', 'drop'] },
+          max_triggers_per_day: { type: 'integer', minimum: CHANNEL_EVENT_LIMITS.min_triggers_per_day, maximum: CHANNEL_EVENT_LIMITS.max_triggers_per_day },
+          max_semantic_evals_per_day: { type: 'integer', minimum: CHANNEL_EVENT_LIMITS.min_semantic_evals_per_day, maximum: CHANNEL_EVENT_LIMITS.max_semantic_evals_per_day },
+          enabled: { type: 'boolean' },
+          limit: { type: 'integer', minimum: 1, maximum: 100 },
+        },
+        required: ['action'],
+        additionalProperties: false,
+      },
+    },
+  };
+}
+
+export const groupConversationSubscriptionTool = buildSubscriptionTool(false);
+export const managementConversationSubscriptionTool = buildSubscriptionTool(true);

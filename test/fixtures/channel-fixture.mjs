@@ -136,7 +136,10 @@ export async function bindFixture(h, id, principal, actor = 'ou_alice', tenant =
 }
 export async function channelFixture(t, options = {}, manager = undefined) {
   const wire = transport(); let service;
-  const f = await managementFixture(t, store => ({ ...(typeof options === 'function' ? options(store) : options), channels: { origin: 'https://console.example.test', fetch: wire.fetch, longConnections: false }, onChannels: s => { service = s; } }), manager);
+  const f = await managementFixture(t, store => {
+    const resolved = typeof options === 'function' ? options(store) : options;
+    return { ...resolved, channels: { origin: 'https://console.example.test', fetch: wire.fetch, longConnections: false, ...(resolved?.channels ?? {}) }, onChannels: s => { service = s; } };
+  }, manager);
   f.h.channels = service;
   const id = await connector(f.admin), principal = (await f.admin('/api/auth/me')).value.id;
   await bindFixture(f.h, id, principal);

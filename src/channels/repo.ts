@@ -15,12 +15,13 @@ export const channelTables = ['channel_credentials', 'channel_connectors', 'chan
   'channel_topic_summaries', 'channel_topic_summary_state', 'channel_resources', 'channel_resource_data', 'channel_outbox_parts',
   'channel_user_names', 'channel_chat_rosters', 'channel_interactive_cards', 'channel_service_bindings', 'channel_service_turns',
   'channel_service_events', 'channel_service_tasks', 'channel_service_turn_messages', 'channel_turn_inputs', 'channel_schedules',
-  'channel_schedule_runs', 'channel_task_results', 'channel_result_cursor'];
+  'channel_schedule_runs', 'channel_task_results', 'channel_result_cursor',
+  'channel_event_feed', 'channel_event_cursor', 'channel_event_task_queue', 'channel_event_subscriptions', 'channel_event_deliveries'];
 const known = new Set(channelTables);
 
 const writeTarget = /^\s*(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|UPDATE|DELETE\s+FROM)\s+([A-Za-z_]+)/i;
 const insertWrite = /^\s*INSERT(?:\s+OR\s+\w+)?\s+INTO\s+/i;
-const workTables = new Set(['channel_inbox', 'channel_outbox', 'channel_reactions', 'channel_task_results']);
+const workTables = new Set(['channel_inbox', 'channel_outbox', 'channel_reactions', 'channel_task_results', 'channel_event_feed', 'channel_event_task_queue', 'channel_event_deliveries']);
 const workListeners = new WeakMap<Store, Set<() => void>>();
 const syncWorkListeners = new WeakMap<Store, Set<() => void>>();
 export function onChannelWork(store: Store, listener: () => void): () => void {
@@ -42,6 +43,10 @@ function notifyListeners(store: Store, registry: WeakMap<Store, Set<() => void>>
     for (const listener of [...listeners]) try { listener(); } catch {}
   });
 }
+export async function notifyChannelWork(store: Store): Promise<void> {
+  await store.notifications.notify('channel_work');
+  await notifyListeners(store, workListeners);
+}
 const values = (params: readonly unknown[]) => params.map(value => value === undefined ? null : typeof value === 'bigint' ? value.toString() : value);
 /** Rows in the SQLite shape, without the arrival order (`seq`) that only orders reads, or a joined table's row version. */
 function shaped(rows: readonly Record<string, unknown>[]): Row[] {
@@ -62,6 +67,7 @@ export async function channelRun(store: Store, text: string, ...params: unknown[
       isInsert
       || (table === 'channel_inbox' && /state\s*=\s*(?:'queued'|'submitted'|\?)/i.test(text))
       || (table === 'channel_task_results' && /state\s*=\s*'pending'/i.test(text))
+      || (table === 'channel_event_deliveries' && /state\s*=\s*(?:'pending'|'pending_semantic'|\?)/i.test(text))
     );
     if (queuesWork) {
       await store.notifications.notify('channel_work');

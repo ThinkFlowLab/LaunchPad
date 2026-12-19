@@ -22,6 +22,7 @@ import { covers, projectCeiling, ceilingMessage, type WriteTier } from '../proje
 import { updateTask } from './repo/tasks.js';
 import type { PublicBoards } from '../public-board/service.js';
 import { executeTaskBoardDataWrite } from '../public-board/task-data.js';
+import { emitBoardDataUploadedChannelEvent, emitReviewPublishedChannelEvent } from '../channels/event-ingest.js';
 import { executeTaskActionsRerun } from './actions-rerun.js';
 import { executeTaskWorkflowDispatch } from './workflow-dispatch.js';
 import { evaluateBoardDataUploadedTriggers } from '../triggers/engine.js';
@@ -311,6 +312,36 @@ export async function publishReviewDelivery(
         });
       }
     }
+    const actionableFindingsCount = renderedFindings.filter((f: any) => f?.actionable === true).length;
+    const reviewVerdict = normalized.target.type === 'pr'
+      ? (actionableFindingsCount > 0 ? 'must_fix' : renderedFindings.length > 0 ? 'suggestions_only' : 'clean')
+      : null;
+    await emitReviewPublishedChannelEvent(store, {
+      repositoryId: String(task.repository_id),
+      taskId: String(task.id),
+      targetType: normalized.target.type,
+      targetNumber: normalized.target.number,
+      title: typeof targetObj?.title === 'string' ? targetObj.title : null,
+      conclusion: normalized.conclusion ?? reviewVerdict,
+      verdict: reviewVerdict,
+      findingsCount: renderedFindings.length,
+      actionableFindingsCount,
+      requiresHumanDecision: Boolean(normalized.human_decision) || reviewNeedsHuman(reviewPayload),
+      summary: renderedSummary,
+      labels: [
+        ...new Set([
+          ...((Array.isArray(currentLabels) ? currentLabels : []).map((l: any) => (typeof l === 'string' ? l : String(l?.name ?? ''))).filter(Boolean)),
+          ...appliedLabels,
+        ]),
+      ],
+      changedFiles: normalized.target.type === 'pr' ? files.map((f: any) => String(f?.filename ?? '')).filter(Boolean) : undefined,
+      baseBranch: normalized.target.type === 'pr' && typeof targetObj?.base?.ref === 'string' ? targetObj.base.ref : null,
+      headBranch: normalized.target.type === 'pr' && typeof targetObj?.head?.ref === 'string' ? targetObj.head.ref : null,
+      author: typeof targetObj?.user?.login === 'string' ? targetObj.user.login : null,
+      htmlUrl: summaryCommentOut?.html_url ?? (typeof targetObj?.html_url === 'string' ? targetObj.html_url : null),
+      summaryCommentId: summaryCommentOut?.id ?? null,
+      reviewedSha,
+    });
     return {
       ok: true,
       target: normalized.target,
@@ -509,6 +540,18 @@ export function grantedTaskWrite(
             source_trigger_id: notice.source_trigger_id,
             created_at_ms: notice.created_at_ms,
           }).catch(error => console.error('[board] data trigger evaluation failed:', error));
+          await emitBoardDataUploadedChannelEvent(store, {
+            repository_id: notice.repository_id,
+            upload_id: notice.upload_id,
+            source: 'task',
+            rule_id: notice.rule_id,
+            rule_name: notice.rule_name,
+            paths: notice.paths,
+            total_bytes: notice.bytes,
+            sha256: notice.sha256,
+            task_id: notice.task_id,
+            created_at_ms: notice.created_at_ms,
+          });
         },
       });
     }

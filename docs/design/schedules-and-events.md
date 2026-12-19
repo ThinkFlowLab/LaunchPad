@@ -31,6 +31,17 @@
 - 无论群聊还是私聊定时任务，执行回合均禁用 `send_message` 并解除助手电脑排队提示与中途 `stage` 投递通道，确保单次定时运行仅向飞书发送一条完整最终结果（文本或单张卡片），或在允许且无异常时经 `stay_silent` 静默结束。
 - 三个入口共用同一套群定时记录与运行路径：控制台 API（`list/create/update/remove`）、会话助手的 `conversation_schedules`（私聊与群聊均可直接管理本会话定时，含私聊定时回合自身；群定时以绑定主体为作者），以及管理助手的 `group_schedules`（`ChannelSchedules.managed`）。`group_schedules` 只是控制台 API 的对话封装：`groups` 列出当前用户可管理的已启用群（与控制台同一 `manage` 判定，带群名），其余动作直接调用控制台方法并由工具读取当前 revision；私聊定时器不经此工具。仅当当前用户至少能管理一个已绑定群时才提供该工具。工具契约与提示词均明确引导一次性检查/提醒优先使用原生 `run_at`。
 
+## 3.1 会话事件订阅（`src/channels/event-*.ts`）
+
+- **持久化表与规范化事件流（PostgreSQL 迁移 `0065`）**：
+  - `channel_event_feed`（14 天滚动留存，供实时消费与近 7 天 `preview_dry_run` 共用）与 `channel_event_cursor` 采用共享/排他咨询锁（`hashtextextended('channel_event_feed', 0)`）保证游标推进绝不越过未提交事件；`channel_event_task_queue` 由 `tasks` 表 `AFTER UPDATE OF status, result, error_code` 触发器原子入队，后台异步消费时补全 `dispatch_events`、`workflow_run_metadata`（新增 `display_title` 列保存动态 `run-name`）与 `extractTaskDeliveryLinks`（已建 Issue/PR 链接），产出规范化 `task.needs_human` 与 `task.completed` 事件；GitHub Webhook（12 种事件）、`publishReviewDelivery`（`review.published`）与 `ingestBoardDataViaOidc`/`write_board_data`（`board_data.uploaded`）同步脱敏写入 `channel_event_feed`。
+  - `channel_event_subscriptions`（每会话上限 30 条，密封存储 `prompt`/`match_prompt`，硬锁 `write_policy='read_only'`，乐观锁 `revision`）与 `channel_event_deliveries`（`UNIQUE(subscription_id, dedup_key)` 幂等去重、聚合批次 `batch_id`、静默/冷却/按订阅时区本地日 `YYYYMMDD` 计数的每日配额账本，以及崩溃恢复用 `engine_owner`）。
+- **确定性 Stage 1 过滤与 Stage 3 只读唤醒**：
+  - `matchStage1`（`src/channels/event-filter.ts`）零 LLM 成本执行项目、事件与闭合 Schema 过滤（线性时间安全 Glob/路径匹配，`schedule_guard_fallback` 命中 `trigger_events: ['schedule']` 且不被 `exclude_bot_dispatched` 过滤）。
+  - 到期批次在事务内依次复核订阅活跃态、实时静默窗口（`defer`/`drop`）、冷却窗口与本地日配额（聚合批次仅计 1 次配额）后认领并唤醒对应群聊助手（复用 `ChannelService.exclusive` 群串行锁）或私聊管理助手（优先复用活跃私聊 `channel_sessions` 会话以便直接承接追问，并发检查避让进行中私聊回合）；所有回调回合硬锁显式只读工具白名单（`READ_ONLY_GROUP_SUBSCRIPTION_TOOLS` / `READ_ONLY_MANAGEMENT_SUBSCRIPTION_TOOLS`），剥离 `github_write`、`management_command`、任务创建/变更、助手电脑写/命令、SSH、项目密钥、联网检索与 `send_message`，保留 `set_feishu_card` 与 `stay_silent`，并将事件载荷隔离标注为 `untrusted_event_data`。
+  - 投递前实时重验群绑定/私聊绑定与项目可读范围，全部订阅项目失权或绑定停用时自动将订阅暂停并标记原因（`authority_revoked` / 绑定失权码）；不可恢复故障不降级模板直发，群订阅经 `notifyGroupBackgroundFailure` 私聊通知维护人；删除连接器时暂停关联活跃订阅，删除管理会话时由 `src/management/purge.ts` 同步解除 `channel_event_subscriptions.conversation_id` 引用，删除项目时由 `src/projects/removal.ts` 清理对应事件流与投递记录。
+- **统一对话工具与 REST 接口**：群聊助手、私聊管理助手与 Web 管理助手共享闭集工具 `conversation_subscriptions`（群聊按群绑定授权管理本群订阅且范围锁定群 `scope`；私聊与 Web 管理助手可管理个人私聊订阅并通过 `groups` + `group_id`/`chat_id` 代管本人有权管理的群订阅），并与 `/api/channels/chats/:id/event-subscriptions*`、`/api/channels/event-subscriptions/:id*` 共用同一套校验、权限与 7 天 `preview_dry_run` 逻辑。
+
 ## 4. 事件订阅与通知 Outbox
 
 - **事件源原子落库**：任务失败（`task.failed`）由 PostgreSQL 触发器与业务状态同事务写入事件 Outbox；CI 失败（`ci.failed`）与恢复（`ci.recovered`，仅限此前存在故障）在 Webhook 验签事务内入队。审批收紧（`approval.tightened`）由质量巡检事务写入；检视规则裁剪建议（`review.pruning.suggested`）与热点目录并发（`review.hotspot.concurrency`）由每日巡检按（仓库 × 规则/目录 × 日期）事件键 `ON CONFLICT DO NOTHING` 去重写入，避免重复告警。

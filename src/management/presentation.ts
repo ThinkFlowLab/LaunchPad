@@ -11,7 +11,7 @@ const modelFault=/^(model_unavailable|model_http_|model_authentication_failed|mo
 const outputFault=/^(management_model_invalid|service_model_invalid|own_task_model_invalid|model_response_invalid|model_response_too_large|conversation_reply_invalid)$/;
 const contextFault=/^(agent_context_too_large|model_request_invalid)$/;
 const speakerInputFault=/^(channel_resource_too_large|channel_image_model_unsupported|channel_image_model_limit|channel_image_format_unsupported|channel_binary_requires_computer)$/;
-const turnControlFault=/conversation_source_changed|channel_service_binding|channel_sensitive_message|channel_source_message|channel_schedule_changed|channel_schedule_run_inactive|channel_stopped/;
+const turnControlFault=/conversation_source_changed|channel_service_binding|channel_sensitive_message|channel_source_message|channel_schedule_changed|channel_schedule_run_inactive|channel_event_delivery_inactive|channel_stopped/;
 const modelConfigFault=/^(service_role_model_not_configured|channel_service_model_not_configured|channel_service_model_unavailable|service_role_.*|model_not_available|model_not_configured|model_key_missing|model_configuration_changed|task_models_.*)$/;
 
 export type ServiceFailureCategory = 'model_config' | 'model_auth' | 'model_service' | 'model_output' | 'channel_config' | 'system';
@@ -58,6 +58,9 @@ export function managementFailure(code:string):string {
   if(code==='onboarding_request_closed')return '这份启动申请已经有人处理过，或者已经失效（仓库移出了安装、项目已经启动或组织已受信任），请在控制台「待处理」查看。';
   if(code==='onboarding_apply_running')return '这个仓库正在应用另一份接入方案，请等它结束后再同意。';
   if(code==='channel_application_tenant_forbidden')return'这个飞书机器人属于一个 GitHub 组织，经它只能使用你在该组织内的权限，而你在该组织还没有可访问的项目。请改用其他机器人，或请组织管理员为你授权。';
+  if(code==='channel_event_project_out_of_scope')return '所选仓库不在当前会话允许订阅的项目范围内，请确认仓库名或当前权限后重试。';
+  if(code==='channel_event_project_wildcard_forbidden')return '事件订阅必须指定明确的项目列表，不支持通配符或全平台订阅。';
+  if(code==='channel_event_semantic_filter_unavailable')return '当前版本暂未启用语义精筛条件（match_prompt），请先使用结构化过滤条件。';
   if(code==='principal_inactive')return '当前关联的平台账户已停用，请联系管理员处理。';
   if(code==='external_binding_required')return '当前飞书身份尚未有效绑定，请在私聊发送任意消息或「绑定」获取绑定入口。';
   if(/forbidden|scope|required.*permission/.test(code))return '当前账户或会话没有访问此对象或执行此操作的权限，请检查身份与权限。';

@@ -14,6 +14,7 @@ import { webReadName, webReadTool } from '../service-roles/web-read.js';
 import { computerMediaTools, mediaTools, mediaPermission } from './media.js';
 import { sendMessageName, sendMessageTool } from '../service-roles/stage-messages.js';
 import { conversationScheduleName, conversationScheduleTool } from './schedules.js';
+import { conversationSubscriptionName, groupConversationSubscriptionTool } from './event-catalog.js';
 import { makeReadSkillTool, readSkillName, resolveServiceRoleSkills } from '../service-roles/skills.js';
 import { feishuCardTool, feishuCardToolName } from './cards.js';
 import { replyTargetTool, replyTargetToolName } from './reply-target.js';
@@ -48,7 +49,7 @@ export const serviceTools = [readToolResult,
       target: { type: 'object', properties: { type: { type: 'string', enum: ['issue', 'pr', 'branch', 'commit'] }, number: { type: 'integer', minimum: 1 }, ref: { type: 'string', maxLength: 256 } }, required: ['type'], additionalProperties: false },
       intent: { type: 'string', enum: ['report', 'development', 'review', 'test'] },
       writes: { type: 'array', items: { type: 'string', enum: ['pull_request', 'review', 'github', 'actions_rerun'] }, maxItems: 4 } }, ['repository', 'request', 'contract']),
-  ...ownTaskTools, ...assistantComputerTools, checkoutRepositoryTool, ...managementTools, ...mediaTools, sendMessageTool, conversationScheduleTool,
+  ...ownTaskTools, ...assistantComputerTools, checkoutRepositoryTool, ...managementTools, ...mediaTools, sendMessageTool, conversationScheduleTool, groupConversationSubscriptionTool,
   makeReadSkillTool(resolveServiceRoleSkills(undefined, null, groupAssistant, 'feishu')), feishuCardTool, replyTargetTool, submitFeedbackTool, webSearchTool, webReadTool,
 ];
 // Delegation reaches a project only through its Manager: create a task, find it again, change or cancel it as a whole.
@@ -60,4 +61,4 @@ export const computerTool = (name: string) => assistantComputerNames.includes(na
 // separate from project-level schedules and independent of GitHub write permissions.
 // Web search (#1533) and web page reading share the binding's own switch; each also needs its deployment service, checked
 // per turn.
-export const offered = (permissions: RolePermissions, name: string) => name === webSearchName || name === webReadName || name === conversationScheduleName || name === 'list_projects' || name === listChatMembers || name === sendMessageName || name === readSkillName || name === feishuCardToolName || name === replyTargetToolName || name === SUBMIT_FEEDBACK_TOOL_NAME || ownTaskNames.includes(name) || (name === checkoutRepositoryName ? githubReadScopes(permissions).includes('contents') : mediaTools.some(t=>t.function.name===name) ? !mediaPermission(name)||permitsTool(permissions,mediaPermission(name)!) : permitsTool(permissions, computerPermission(name)));
+export const offered = (permissions: RolePermissions, name: string) => name === webSearchName || name === webReadName || name === conversationScheduleName || name === conversationSubscriptionName || name === 'list_projects' || name === listChatMembers || name === sendMessageName || name === readSkillName || name === feishuCardToolName || name === replyTargetToolName || name === SUBMIT_FEEDBACK_TOOL_NAME || ownTaskNames.includes(name) || (name === checkoutRepositoryName ? githubReadScopes(permissions).includes('contents') : mediaTools.some(t=>t.function.name===name) ? !mediaPermission(name)||permitsTool(permissions,mediaPermission(name)!) : permitsTool(permissions, computerPermission(name)));

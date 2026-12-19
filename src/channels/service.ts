@@ -24,6 +24,7 @@ import { bindingScope, ChannelServiceBindings } from './service-bindings.js';
 import { ChannelServiceSessions } from './service-session.js';
 import { ChannelTopicSummarizer } from './topic-summaries.js';
 import { ChannelSchedules } from './schedules.js';
+import { ChannelEventSubscriptions } from './event-subscriptions.js';
 import { currentRoleConfiguration } from '../roles/definition.js';
 import { assertManagedExecution, taskAuthorizationFence } from '../tasks/management.js';
 import type { Manager } from '../projects/service.js';
@@ -101,6 +102,7 @@ export class ChannelService {
   readonly topicSummaries: ChannelTopicSummarizer;
   readonly reactions: ChannelReactions;
   readonly schedules: ChannelSchedules;
+  readonly eventSubscriptions: ChannelEventSubscriptions;
   readonly turnMessages: ChannelTurnMessages;
   readonly members: ChannelMembers;
   readonly cards: ChannelInteractiveCards;
@@ -201,9 +203,11 @@ export class ChannelService {
       },verify:row=>this.employees.guardPersonal(chat.id,actor.principal_id,row.id),senderName:senderName(chat),request:event});
     };
     this.schedules = new ChannelSchedules(store, this);
-    // The assistants manage their conversation's timers (#851): the group sessions directly, the management assistant for
-    // the owner of the private chat its conversation belongs to.
+    this.eventSubscriptions = new ChannelEventSubscriptions(store, this, options.clock);
+    // The assistants manage their conversation's timers (#851) and event subscriptions (#159): the group sessions directly,
+    // the management assistant for the owner of the private chat its conversation belongs to and any manageable bound groups.
     this.serviceSessions.schedules = this.schedules;
+    this.serviceSessions.eventSubscriptions = this.eventSubscriptions;
     // Tasks a group delegated are linked to it when created, and stop once that group may no longer delegate there.
     this.employees.bindingGuard = origin => this.serviceBindings.guardTask(origin);
     // Tasks the management assistant creates in a private chat report back to that chat (#844).
@@ -215,8 +219,10 @@ export class ChannelService {
     });
     this.historySync = new ChannelHistorySync(store, this.ledger, (c, guard) => this.adapter(c, guard), chat => this.syncGuard(chat), (chat, message) => this.recover(chat, message));
     management.sourceGuard=async(actor,conversation,input)=>{
-      const source=input?.source_message?.toString().startsWith('feishu:')
-        ? (await channelGet(store, 'SELECT * FROM channel_inbox WHERE conversation_id=? AND id=?',conversation,String(input.source_message).slice(7)))
+      const rawSource=input?.source_message?.toString()??'';
+      if(rawSource.startsWith('event_sub:'))return;
+      const source=rawSource.startsWith('feishu:')
+        ? (await channelGet(store, 'SELECT * FROM channel_inbox WHERE conversation_id=? AND id=?',conversation,rawSource.slice(7)))
         : (await channelGet(store, 'SELECT * FROM channel_inbox WHERE conversation_id=? AND context_revision IS NOT NULL ORDER BY seq DESC LIMIT 1',conversation));
       if(!source)return;
       const e=store.secrets.open(source.payload,'channel-event:'+source.id) as unknown as ChannelEvent;
@@ -238,9 +244,21 @@ export class ChannelService {
     };
     // The timers of bound groups (#1362), for a person who may manage at least one of them, in any of their conversations.
     management.groupSchedules=async actor=>(await this.schedules.groups(actor)).length?args=>this.schedules.managed(actor,args):undefined;
+    // Conversation event subscriptions (#159): available in Feishu private chats, or in Web console when the user
+    // manages at least one bound Feishu group or owns an active Feishu private chat.
+    management.conversationSubscriptions=async(actor,conversation)=>{
+      const chat=await personalChat(conversation)
+        ?? await channelGet(store, "SELECT h.* FROM channel_event_subscriptions s JOIN channel_chats h ON h.id=s.chat_id WHERE s.conversation_id=? AND s.kind='personal' AND s.owner_id=? LIMIT 1", conversation, actor.principal_id);
+      if(chat&&chat.chat_type==='p2p'){
+        return args=>this.eventSubscriptions.conversation(chat.id,{actor},args);
+      }
+      const [groups,personal]=await Promise.all([this.eventSubscriptions.groups(actor),this.eventSubscriptions.personalChats(actor)]);
+      if(!groups.length&&!personal.length)return;
+      return args=>this.eventSubscriptions.conversation(null,{actor},args);
+    };
     management.replyTarget=async(actor,conversation,input)=>{
       const source=String(input.source_message??'');
-      if(source.startsWith('schedule:')||actor.channel==='web')return;
+      if(source.startsWith('schedule:')||source.startsWith('event_sub:')||actor.channel==='web')return;
       const row=(await channelGet(store, 'SELECT * FROM channel_inbox WHERE id=? AND conversation_id=?',source.replace(/^feishu:/,''),conversation));
       if(!row)return;
       const e=this.turnMessages.event(row);
@@ -252,6 +270,10 @@ export class ChannelService {
       const source=String(input.source_message??'');
       if(source.startsWith('schedule:')){
         const row=(await channelGet(store, "SELECT s.chat_id FROM channel_schedule_runs r JOIN channel_schedules s ON s.id=r.schedule_id WHERE r.id=? AND s.kind='personal'",source.slice(9)));
+        return row?new FeishuCardTurn(this.options.origin??'',clean):undefined;
+      }
+      if(source.startsWith('event_sub:')){
+        const row=(await channelGet(store, "SELECT s.chat_id FROM channel_event_deliveries d JOIN channel_event_subscriptions s ON s.id=d.subscription_id WHERE d.id=? AND s.kind='personal'",source.slice(10)));
         return row?new FeishuCardTurn(this.options.origin??'',clean):undefined;
       }
       if(actor.channel==='web')return;
@@ -285,6 +307,10 @@ export class ChannelService {
         const timer=(await channelGet(store, "SELECT s.name,s.chat_id FROM channel_schedule_runs r JOIN channel_schedules s ON s.id=r.schedule_id WHERE r.id=? AND s.kind='personal'",source.slice(9)));
         return {timer_name:timer?.name??null,chat_name:await chatName(timer?.chat_id)};
       }
+      if(source.startsWith('event_sub:')){
+        const sub=(await channelGet(store, "SELECT s.name,s.chat_id FROM channel_event_deliveries d JOIN channel_event_subscriptions s ON s.id=d.subscription_id WHERE d.id=? AND s.kind='personal'",source.slice(10)));
+        return {subscription_name:sub?.name??null,chat_name:await chatName(sub?.chat_id)};
+      }
       const row=(await channelGet(store, 'SELECT * FROM channel_inbox WHERE id=? AND conversation_id=?',source.replace(/^feishu:/,''),conversation));
       const event=row?this.turnMessages.event(row):undefined;
       const chatRow=event?(await channelGet(store, 'SELECT id FROM channel_chats WHERE connector_id=? AND chat_id=?',event.connector_id,event.chat_id)):undefined;
@@ -309,7 +335,7 @@ export class ChannelService {
     // deliver only their final result without mid-turn progress messages (#1367).
     management.stageMessage=async(actor,conversation,input,message,text,sequence,replyTarget)=>{
       const source=String(input.source_message);
-      if(source.startsWith('schedule:'))return;
+      if(source.startsWith('schedule:')||source.startsWith('event_sub:'))return;
       const row=(await channelGet(store, 'SELECT * FROM channel_inbox WHERE id=? AND conversation_id=?',source.replace(/^feishu:/,''),conversation));
       if(!row)return;
       const e=store.secrets.open(row.payload,'channel-event:'+row.id) as unknown as ChannelEvent;
@@ -354,6 +380,7 @@ export class ChannelService {
     await ChannelServiceSessions.interruptRunning(store);
     await this.turnMessages.recover();
     await this.schedules.recover();
+    await this.eventSubscriptions.recover();
     // An interrupted model turn must be inspected in Web, never submitted again on restart.
     await channelRun(store, "UPDATE channel_inbox SET state='failed',error='interrupted_check_operation' WHERE state='running'");
     await channelRun(store, "UPDATE channel_outbox SET state='retry',last_error='delivery_interrupted' WHERE state='sending'");
@@ -432,6 +459,7 @@ export class ChannelService {
       void this.employees.tick().catch(() => {});
     }
     void this.schedules.tick().catch(() => {});
+    void this.eventSubscriptions.tick().catch(() => {});
     if (now - this.lastCardPrune > 3600_000) { this.lastCardPrune = now; void this.cards.prune().catch(() => {}); }
   }
   /** Schedules the recent-window sync of every bound group, or of one chat if it is one (#1399); the history sync does the rest. */
@@ -477,11 +505,11 @@ export class ChannelService {
     this.stopped = true;
     this.unfollowSources(); this.unfollowWork(); this.unfollowSyncWork(); this.unfollowResume?.();
     void this.unlistenWork?.().catch(() => {}); void this.unlistenSources?.().catch(() => {});
-    this.topicSummaries.close(); this.schedules.close(); this.reactions.close(); this.serviceSessions.stop(); this.historySync.close(); this.employees.close();
+    this.topicSummaries.close(); this.schedules.close(); this.eventSubscriptions.close(); this.reactions.close(); this.serviceSessions.stop(); this.historySync.close(); this.employees.close();
     clearInterval(this.timer);
     clearInterval(this.syncTimer);
   }
-  async drain():Promise<void>{await Promise.allSettled([...this.business.values(),...this.taskResultRuns.values(),this.resultHistoryWrites,this.topicSummaries.drain(),this.reactions.drain(),this.schedules.drain()]);}
+  async drain():Promise<void>{await Promise.allSettled([...this.business.values(),...this.taskResultRuns.values(),this.resultHistoryWrites,this.topicSummaries.drain(),this.reactions.drain(),this.schedules.drain(),this.eventSubscriptions.drain()]);}
   /** Console readers of a chat's local history: platform managers, its binding's managers, the personal owner or a legacy maintainer. */
   async authorizeHistory(actor:ActorContext,id:string):Promise<void>{
     if(await this.serviceBindings.canView(actor,id))return;
@@ -1572,7 +1600,7 @@ export class ChannelService {
     code:string,
     category:ServiceFailureCategory,
     rawDetail:string|undefined,
-    meta:{source:'message'|'schedule'|'task_result';sourceId:string;label?:string},
+    meta:{source:'message'|'schedule'|'task_result'|'event_subscription';sourceId:string;label?:string},
   ):Promise<{notified:boolean;queued:boolean;reason?:string}> {
     const now=this.clock();
     this.pruneFailureCooldowns(now);
@@ -1628,7 +1656,7 @@ export class ChannelService {
    * Sends a redacted private-chat ops alert to the group's maintainer for background group failures without posting to the
    * group. Never fails its caller: the alert is a side channel of a failure the caller is already handling.
    */
-  async notifyGroupBackgroundFailure(chatId:string,error:unknown,meta:{source:'schedule'|'task_result';sourceId:string;label?:string}):Promise<void> {
+  async notifyGroupBackgroundFailure(chatId:string,error:unknown,meta:{source:'schedule'|'task_result'|'event_subscription';sourceId:string;label?:string}):Promise<void> {
     if(this.stopped||isPaused(error))return;
     const code=errorCode(error);
     const category=serviceFailureCategory(code);
@@ -1639,6 +1667,8 @@ export class ChannelService {
       if(!chat||!binding)return;
       const turn=meta.source==='schedule'
         ? await channelGet(this.store,'SELECT error_detail FROM channel_service_turns WHERE chat_id=? AND source_message=?',chat.id,'schedule:'+meta.sourceId)
+        : meta.source==='event_subscription'
+        ? await channelGet(this.store,'SELECT error_detail FROM channel_service_turns WHERE chat_id=? AND source_message=?',chat.id,'event_sub:'+meta.sourceId)
         : await channelGet(this.store,'SELECT error_detail FROM channel_service_turns WHERE chat_id=? AND (source_message=? OR source_message LIKE ?) ORDER BY created_at DESC,seq DESC LIMIT 1',
             chat.id,'task_result:'+meta.sourceId,'task_result:'+meta.sourceId+':r%');
       const rawDetail=(error instanceof TaskError&&error.detail?error.detail:undefined)??(turn?.error_detail?String(turn.error_detail):undefined);
@@ -1748,11 +1778,11 @@ export class ChannelService {
       }
       return;
     }
-    if(['employee','personal_conversation','personal_task','service_binding','service_binding_notice','service_task','channel_schedule','onboarding_request','group_failure_alert'].includes(protection?.kind)){
+    if(['employee','personal_conversation','personal_task','service_binding','service_binding_notice','service_task','channel_schedule','channel_event_subscription','onboarding_request','group_failure_alert'].includes(protection?.kind)){
       if(protection.task_id&&['employee','personal_conversation','service_task'].includes(protection.kind))await this.checkManaged(String(protection.task_id));
       const guard=()=>{this.source(event);if(this.stopped)fail(409,'channel_stopped');};
       const verify=async()=>{
-        if(['service_binding','service_task','channel_schedule'].includes(String(protection.kind))&&protection.binding_id){
+        if(['service_binding','service_task','channel_schedule','channel_event_subscription'].includes(String(protection.kind))&&protection.binding_id){
           const binding=await this.serviceBindings.get(String(protection.chat_id));
           if(!binding||binding.id!==protection.binding_id)fail(409,'conversation_source_changed');
           await this.serviceBindings.verifyRole(binding!);
@@ -1778,6 +1808,7 @@ export class ChannelService {
           return;
         }
         if(protection.kind==='channel_schedule'){await this.schedules.guardDelivery(protection);return;}
+        if(protection.kind==='channel_event_subscription'){await this.eventSubscriptions.guardDelivery(protection);return;}
         if(protection.kind==='personal_task'){await this.personalTaskAllowed(protection);return;}
         if(protection.kind==='service_task'){
           const binding=await this.serviceBindings.get(protection.chat_id);
@@ -1810,8 +1841,8 @@ export class ChannelService {
       };
       await verify();
       const remote=await this.sendParts(row,event,delivery,protection,guard,async(remote,part)=>{
-        // Private timer results, operational alerts and private-chat task results are personal replies: they join no group's context.
-        if(protection.kind==='personal_task'||protection.kind==='onboarding_request'||protection.kind==='group_failure_alert'||protection.kind==='channel_schedule'&&!protection.binding_id)return;
+        // Private timer/event-subscription results, operational alerts and private-chat task results are personal replies: they join no group's context.
+        if(protection.kind==='personal_task'||protection.kind==='onboarding_request'||protection.kind==='group_failure_alert'||(protection.kind==='channel_schedule'||protection.kind==='channel_event_subscription')&&!protection.binding_id)return;
         const chat=(await channelGet(this.store, 'SELECT * FROM channel_chats WHERE id=?',protection.chat_id))!;
         const content=part.message_type==='post'?String((part.content.zh_cn as any)?.content?.[0]?.[0]?.text??''):part.message_type==='image'?'[图片附件]':part.message_type==='file'?'[文件附件]':cardText(part.content);
         const replied=part.reply_to?(await channelGet(this.store, 'SELECT root_id,thread_id FROM channel_messages WHERE chat_id=? AND message_id=?',chat.id,part.reply_to)):undefined;
@@ -1822,11 +1853,11 @@ export class ChannelService {
         await channelTransaction(this.store,async()=>{
         await this.ledger.merge(chat,{message_id:remote,sender_id:c.bot_open_id,sender_tenant:c.installation_tenant,sender_type:'app',message_type:part.message_type??'interactive',content,raw_content:JSON.stringify(part.content),created_at:Date.now(),updated_at:Date.now(),parent_id:parentId,root_id:rootId,thread_id:threadId,deleted:false},'live');
         const fence=protection.source_fence??await this.serviceBindings.fence(chat.id);
-        await channelRun(this.store, 'INSERT INTO channel_message_scopes(chat_id,message_id,project_id,fence) VALUES(?,?,?,?) ON CONFLICT(chat_id,message_id) DO UPDATE SET project_id=excluded.project_id,fence=excluded.fence',chat.id,remote,['service_binding','service_task','channel_schedule'].includes(protection.kind)?bindingScope(protection.binding_id):protection.project_id,fence);
+        await channelRun(this.store, 'INSERT INTO channel_message_scopes(chat_id,message_id,project_id,fence) VALUES(?,?,?,?) ON CONFLICT(chat_id,message_id) DO UPDATE SET project_id=excluded.project_id,fence=excluded.fence',chat.id,remote,['service_binding','service_task','channel_schedule','channel_event_subscription'].includes(protection.kind)?bindingScope(protection.binding_id):protection.project_id,fence);
         });
       },verify);
-      // A private timer's result is a personal reply: it is not part of any group's context.
-      if(protection.kind==='channel_schedule'&&!protection.binding_id){if(!this.stopped)await channelRun(this.store, "UPDATE channel_outbox SET state='sent',last_error=NULL,remote_message_id=? WHERE id=?",remote,row.id);return;}
+      // A private timer or event subscription result is a personal reply: it is not part of any group's context.
+      if((protection.kind==='channel_schedule'||protection.kind==='channel_event_subscription')&&!protection.binding_id){if(!this.stopped)await channelRun(this.store, "UPDATE channel_outbox SET state='sent',last_error=NULL,remote_message_id=? WHERE id=?",remote,row.id);return;}
       if(!this.stopped)await channelRun(this.store, "UPDATE channel_outbox SET state='sent',last_error=NULL,remote_message_id=? WHERE id=?",remote,row.id);return;
     }
     const actor = protection ? await this.actor(event) : undefined;
@@ -1863,6 +1894,7 @@ export class ChannelService {
   private async mentionGate(event: ChannelEvent, protection: Json | undefined, text: string): Promise<MentionGate> {
     const own = protection?.kind === 'service_binding'
       || protection?.kind === 'channel_schedule' && !!protection.binding_id
+      || protection?.kind === 'channel_event_subscription' && !!protection.binding_id
       || protection?.kind === 'service_task' && !!protection.turn_id;
     const chat = own && event.chat_type === 'group' ? (await channelGet(this.store, 'SELECT * FROM channel_chats WHERE id=?', String(protection!.chat_id))) : undefined;
     const req = protection?.requester && typeof protection.requester === 'object' ? protection.requester as { id?: unknown; tenant?: unknown } : undefined;
@@ -2053,9 +2085,13 @@ export class ChannelService {
         EXISTS(SELECT 1 FROM channel_outbox WHERE state IN ('queued','retry','sending') AND next_attempt<=$1) AS outbox,
         EXISTS(SELECT 1 FROM channel_reactions WHERE state IN ('pending','adding','active','removing') AND next_attempt<=$1) AS reactions,
         coalesce((SELECT max(id) FROM channel_task_results)>(SELECT sequence FROM channel_result_cursor WHERE id=1), false) AS results,
-        ${checkSources ? sourcesFingerprint : 'NULL::text'} AS sources`, [now] as never) as unknown as { inbox: Row[] | string; outbox: boolean; reactions: boolean; results: boolean; sources: string | null }[];
+        (coalesce((SELECT max(id) FROM channel_event_feed)>(SELECT sequence FROM channel_event_cursor WHERE id=1), false)
+          OR EXISTS(SELECT 1 FROM channel_event_task_queue WHERE state='pending' AND next_attempt<=$1)
+          OR EXISTS(SELECT 1 FROM channel_event_deliveries WHERE state IN ('pending_semantic','pending') AND deliver_after<=$1)) AS event_subs,
+        ${checkSources ? sourcesFingerprint : 'NULL::text'} AS sources`, [now] as never) as unknown as { inbox: Row[] | string; outbox: boolean; reactions: boolean; results: boolean; event_subs: boolean; sources: string | null }[];
       if (checkSources && probe!.sources !== null && probe!.sources !== this.sourcesSeen) await this.loadSources(probe!.sources);
       if (probe!.reactions) void this.reactions.tick().catch(() => {});
+      if (probe!.event_subs) void this.eventSubscriptions.tick().catch(() => {});
       const inbox = (typeof probe!.inbox === 'string' ? JSON.parse(probe!.inbox) as Row[] : probe!.inbox).map(({ seq: _, ...row }) => row as Row);
       let handled = false;
       for (const row of inbox) {
@@ -2144,7 +2180,7 @@ export class ChannelService {
       if (handled) await this.processTaskResults(); else if (probe!.results) await this.processTaskResults(true);
       if (handled && !probe!.reactions) void this.reactions.tick().catch(() => {});
       await this.resultHistoryWrites;
-      const active = inbox.length > 0 || probe!.outbox || probe!.reactions || probe!.results || handled
+      const active = inbox.length > 0 || probe!.outbox || probe!.reactions || probe!.results || probe!.event_subs || handled
         || this.business.size > 0 || this.taskResultRuns.size > 0 || this.reactions.hasActive();
       if (active) {
         this.lastWorkAt = Date.now();
