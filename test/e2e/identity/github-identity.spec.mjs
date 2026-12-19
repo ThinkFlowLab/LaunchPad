@@ -156,13 +156,17 @@ test('已登录但没有仓库时可以去 GitHub 选择仓库，接入向导接
     await expect(page.locator('#identity-panel')).toContainText('已登录 GitHub，但还没有授权任何仓库');
     const go = page.getByRole('link', { name: '去 GitHub 选择仓库', exact: true });
     await expect(go).toBeVisible();
-    await expect(go).toHaveAttribute('href', 'https://github.com/apps/fixture-app/installations/select_target');
+    const installTarget = 'https://github.com/apps/fixture-app/installations/select_target';
+    await expect(go).toHaveAttribute('href', installTarget);
     await expect(go).toHaveAttribute('rel', /noopener/);
+    // Keep the real state-bearing navigation local and let it commit before returning to the console.
+    await page.route('https://github.com/**', route => route.fulfill({ contentType: 'text/html', body: '<title>Choose installation</title>' }));
     const [installRequest] = await Promise.all([
-      page.waitForRequest(request => request.url().startsWith('https://github.com/apps/fixture-app/installations/select_target')),
+      page.waitForRequest(request => request.isNavigationRequest() && request.url().startsWith(installTarget + '?')),
       go.click(),
     ]);
     expect(new URL(installRequest.url()).searchParams.get('state')).toMatch(/^[a-f0-9]{48}$/);
+    await expect(page).toHaveURL(installRequest.url());
     await page.goto(f.h.admin + '/#/identity');
     await expect(go).toBeVisible();
     const status = await page.evaluate(async () => (await fetch('/api/onboarding')).status);
