@@ -4,7 +4,9 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { REVIEW_CREDENTIAL_PATTERNS, reviewScanSummary, scanPullRequestChanges } from '../../../../dist/review/pre-scan.js';
+import {
+  REVIEW_CREDENTIAL_PATTERNS, REVIEW_SCAN_VERSION, reviewScanSummary, runReviewPreScan, scanPullRequestChanges,
+} from '../../../../dist/review/pre-scan.js';
 
 function gitRepo(t, files) {
   const dir = mkdtempSync(join(tmpdir(), 'review-prescan-'));
@@ -146,6 +148,36 @@ test('the comparison base is the merge base so unrelated base-branch changes are
   assert.equal(result.comparison_base_sha, repo.base);
   assert.equal(result.changed_files, 1);
   assert.equal(result.findings.length, 0);
+});
+
+test('review tasks without a Git cache keep the scan result shape and normalized revisions', async () => {
+  const events = [];
+  const result = await runReviewPreScan({
+    headSha: 'A'.repeat(40), baseSha: 'B'.repeat(40), log: event => events.push(event),
+  });
+  assert.deepEqual(result, {
+    version: REVIEW_SCAN_VERSION, scanner: 'deterministic-pre-scan', status: 'unavailable',
+    base_sha: 'b'.repeat(40), head_sha: 'a'.repeat(40), comparison_base_sha: null,
+    changed_files: 0, scanned_files: 0, findings: [], truncated: false, skipped_files: [],
+    reason: 'git_cache_unavailable',
+  });
+  assert.deepEqual(events, [{
+    type: 'review_pre_scan', status: 'unavailable', head_sha: result.head_sha, reason: result.reason,
+  }]);
+});
+
+test('a failed review cache lookup logs a bounded reason and drops an invalid base', async () => {
+  const events = [];
+  const result = await runReviewPreScan({
+    gitCache: { path(id) { throw new Error(id + 'x'.repeat(250)); } },
+    repositoryId: 'repo', headSha: 'A'.repeat(40), baseSha: 'not-a-sha', log: event => events.push(event),
+  });
+  assert.equal(result.status, 'unavailable');
+  assert.equal(result.base_sha, null);
+  assert.equal(result.reason, 'scan_failed:repo' + 'x'.repeat(196));
+  assert.deepEqual(events, [{
+    type: 'review_pre_scan', status: 'unavailable', head_sha: 'a'.repeat(40), reason: result.reason,
+  }]);
 });
 
 test('a missing base commit makes the scan unavailable instead of failing the review', async t => {

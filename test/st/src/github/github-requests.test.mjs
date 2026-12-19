@@ -7,6 +7,7 @@ import { generateKeyPairSync } from 'node:crypto';
 import { harness, setup, account, repository, pinLegacyTaskConfiguration } from '../../../fixtures/helpers.mjs';
 import { TaskEngine } from '../../../../dist/agent/engine.js';
 import { piRuntime } from '../../../../dist/agent/pi.js';
+import { blobValue, taskInput } from '../../../../dist/storage/payloads.js';
 import { setGrant } from '../../../../dist/tasks/grants.js';
 
 import { seed } from '../../../fixtures/store.mjs';
@@ -103,12 +104,18 @@ test('a PR review stays within its GitHub request budget, and a second one skips
   };
   let task = await f.run(7);
   assert.equal(task.status, 'succeeded', task.error_code); assert.equal(f.reviews.length, 1); assert.equal(f.comments.length, 1);
-  // A PR review updates the launchpad/code-review Check Run for its reviewed commit using the pre-scan summary.
+  // This engine has no Git cache. The review context and Check Run must distinguish an unavailable scan from a skipped one.
+  const input = taskInput(f.h.store, task.input);
+  assert.equal(input.review_scan.status, 'unavailable');
+  assert.equal(input.review_scan.reason, 'git_cache_unavailable');
+  assert.equal(input.review_scan.head_sha, head);
+  assert.deepEqual(JSON.parse(blobValue(f.h.store, input.context_files)['review_scan.json']), input.review_scan);
+  assert.equal(input.target_meta.review_scan.reason, input.review_scan.reason);
   assert.equal(f.checkRuns.length, 1);
   assert.equal(f.checkRuns[0].name, 'launchpad/code-review');
   assert.equal(f.checkRuns[0].head_sha, head);
   assert.equal(f.checkRuns[0].conclusion, 'action_required');
-  assert.match(f.checkRuns[0].output.summary, /review_scan/);
+  assert.match(f.checkRuns[0].output.summary, /review_scan.*unavailable.*git_cache_unavailable/);
   // Unified task.request separates the least-privilege read token from the scoped review write token (+1 token exchange, still <= 22 installation requests).
   budget(f.requests, 28, 22);
   // Unified task.request reads the PR once to prepare and once to publish (well within the legacy 7-read budget).

@@ -40,16 +40,9 @@ import { writeBoardDataTool } from '../public-board/task-data.js';
 import type { PublicBoards } from '../public-board/service.js';
 import { scheduledIssueWrite } from './schedule-write.js';
 import { githubWriteTool, grantedGithubWriteTool, withMergePolicy } from '../github/write.js';
-import { pushBotBranchTool, hasCommit, isAncestor, HEX40 } from '../github/git-push.js';
+import { pushBotBranchTool, hasCommit, isAncestor } from '../github/git-push.js';
 import { linkedIssueNumbers, reviewWalkthroughInstructions } from '../review/walkthrough.js';
-import {
-  REVIEW_CREDENTIAL_PATTERNS,
-  REVIEW_SCAN_VERSION,
-  reviewScanNeedles,
-  reviewScanSummary,
-  scanPullRequestChanges,
-  type ReviewScanResult,
-} from '../review/pre-scan.js';
+import { reviewScanSummary, runReviewPreScan, type ReviewScanResult } from '../review/pre-scan.js';
 import { pushBranchFromWorkspace } from './git-push.js';
 import {
   loadRoundPushSession,
@@ -647,39 +640,7 @@ export async function runRequest(
 
     const reviewPreScan = async (headSha: string, baseSha: string | null | undefined): Promise<ReviewScanResult | null> => {
       if (!(targetSpec?.type === 'pr' && (hasReviewWrite || input.delivery === 'review'))) return null;
-      const normalizedBase = HEX40.test(String(baseSha || '')) ? String(baseSha).toLowerCase() : null;
-      const unavailable = (reason: string): ReviewScanResult => {
-        const result: ReviewScanResult = {
-          version: REVIEW_SCAN_VERSION,
-          scanner: 'deterministic-pre-scan',
-          status: 'unavailable',
-          base_sha: normalizedBase,
-          head_sha: String(headSha || '').toLowerCase(),
-          comparison_base_sha: null,
-          changed_files: 0,
-          scanned_files: 0,
-          findings: [],
-          truncated: false,
-          skipped_files: [],
-          reason,
-        };
-        log({ type: 'review_pre_scan', status: result.status, head_sha: result.head_sha, reason });
-        return result;
-      };
-      if (!gitCache) return unavailable('git_cache_unavailable');
-      try {
-        const result = await scanPullRequestChanges({
-          cwd: gitCache.path(String(task.repository_id)),
-          baseSha: normalizedBase,
-          headSha,
-          needles: reviewScanNeedles(store, redactor),
-          patterns: REVIEW_CREDENTIAL_PATTERNS,
-        });
-        log({ type: 'review_pre_scan', status: result.status, head_sha: result.head_sha, changed_files: result.changed_files, findings: result.findings.length, truncated: result.truncated, ...(result.reason ? { reason: result.reason } : {}) });
-        return result;
-      } catch (error) {
-        return unavailable('scan_failed:' + (error instanceof Error ? error.message : String(error)).slice(0, 200));
-      }
+      return runReviewPreScan({ store, redactor, gitCache, repositoryId: task.repository_id, headSha, baseSha, log });
     };
 
     const moveReviewHead = async (object: any) => {

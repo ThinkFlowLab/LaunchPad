@@ -1,4 +1,5 @@
 import { Redactor, safePath } from '../agent/common.js';
+import type { GitCache } from '../agent/git-cache.js';
 import { registeredRedactor } from '../core/redaction.js';
 import {
   HEX40,
@@ -81,6 +82,11 @@ function displayPath(path: string): string {
   return clipped.replace(/[\u0000-\u001f\u007f]/g, ch => JSON.stringify(ch).slice(1, -1));
 }
 
+function normalizeBaseSha(value: string | null | undefined): string | null {
+  const sha = String(value || '').toLowerCase();
+  return HEX40.test(sha) ? sha : null;
+}
+
 function unavailable(baseSha: string | null, headSha: string, reason: string): ReviewScanResult {
   return {
     version: REVIEW_SCAN_VERSION,
@@ -115,8 +121,7 @@ export async function scanPullRequestChanges(options: {
   maxFindings?: number;
 }): Promise<ReviewScanResult> {
   const headSha = String(options.headSha || '').toLowerCase();
-  const rawBase = String(options.baseSha || '').toLowerCase();
-  const baseSha = HEX40.test(rawBase) ? rawBase : null;
+  const baseSha = normalizeBaseSha(options.baseSha);
   if (!HEX40.test(headSha)) return unavailable(baseSha, headSha, 'invalid_head_sha');
   if (!baseSha) return unavailable(null, headSha, 'missing_base_sha');
   const cwd = options.cwd;
@@ -286,6 +291,42 @@ export async function scanPullRequestChanges(options: {
     skipped_files: skipped.sort((a, b) => a.path.localeCompare(b.path) || a.reason.localeCompare(b.reason)),
     ...(status === 'unavailable' ? { reason: `unverified_skipped_files:${unverifiedSkips.length}` } : {}),
   };
+}
+
+/** Run the configured scan for a review task. Missing cache or scan errors still produce a review result. */
+export async function runReviewPreScan(options: {
+  store: Store;
+  redactor: Redactor;
+  gitCache?: Pick<GitCache, 'path'>;
+  repositoryId: string;
+  headSha: string;
+  baseSha: string | null | undefined;
+  log: (event: Record<string, unknown>) => void;
+}): Promise<ReviewScanResult> {
+  const { store, redactor, gitCache, repositoryId, headSha, baseSha, log } = options;
+  const failed = (reason: string) => {
+    const result = unavailable(normalizeBaseSha(baseSha), String(headSha || '').toLowerCase(), reason);
+    log({ type: 'review_pre_scan', status: result.status, head_sha: result.head_sha, reason });
+    return result;
+  };
+  if (!gitCache) return failed('git_cache_unavailable');
+  try {
+    const result = await scanPullRequestChanges({
+      cwd: gitCache.path(String(repositoryId)),
+      baseSha,
+      headSha,
+      needles: reviewScanNeedles(store, redactor),
+      patterns: REVIEW_CREDENTIAL_PATTERNS,
+    });
+    log({
+      type: 'review_pre_scan', status: result.status, head_sha: result.head_sha,
+      changed_files: result.changed_files, findings: result.findings.length, truncated: result.truncated,
+      ...(result.reason ? { reason: result.reason } : {}),
+    });
+    return result;
+  } catch (error) {
+    return failed('scan_failed:' + (error instanceof Error ? error.message : String(error)).slice(0, 200));
+  }
 }
 
 export function reviewScanSummary(result: ReviewScanResult | undefined) {
