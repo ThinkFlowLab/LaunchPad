@@ -13,8 +13,8 @@ import { startModelBridge } from './model-relay.mjs';
 import { local, runnerRoot, tasksDirectory, workspaceRoot } from './paths.mjs';
 import { bashProfile, loginProfile } from './login-profile.mjs';
 import { ACP_LEASE_MS, acpLeaseFile, acpRunHome, reapAcpDescendants } from './acp-lease.mjs';
-import { releaseWorkSwarmPorts } from './workswarm.mjs';
-import { icodeProductId, requiresAcpRunHome, workswarmProductId } from './acp-products.mjs';
+import { releaseAcpPorts } from './workswarm.mjs';
+import { icodeProductId, requiresAcpRunHome } from './acp-products.mjs';
 import { cleanupStagedCliConfig, stageLocalCliConfig } from './cli-config.mjs';
 import { createTokenExchange } from './token-exchange.mjs';
 
@@ -124,7 +124,7 @@ const boot = bootLine ? bootLine.slice(bootLine.lastIndexOf(')') + 2).split(' ')
 
 let instanceId = null;
 let isolatedAcpHome = false;
-let workswarm = false;
+let acp = false;
 let hasWrittenRunning = false;
 
 let currentState = {
@@ -248,10 +248,9 @@ try {
   await rename(agentDir + '/harness.json.tmp', agentDir + '/harness.json');
 
   const harness = rawConfig.harness;
-  const acp = harness === 'acp';
+  acp = harness === 'acp';
   const productId = rawConfig.acp_product?.id;
   const icode = acp && productId === icodeProductId;
-  workswarm = acp && productId === workswarmProductId;
   isolatedAcpHome = acp && requiresAcpRunHome(productId);
   if (isolatedAcpHome && (local || !instanceId)) throw new Error(productId + '_requires_project_computer');
   if (!acp && harness !== 'claude_code' && harness !== 'codex') throw new Error('unsupported_container_harness');
@@ -636,7 +635,7 @@ try {
         : 'failed';
 
   if (acp) await reapAcpDescendants(instanceId);
-  if (workswarm) await releaseWorkSwarmPorts(instanceId);
+  if (acp) await releaseAcpPorts(instanceId);
   if (isolatedAcpHome) await rm(acpRunHome(agentDir, instanceId), { recursive: true, force: true }).catch(() => {});
   await shutdown({
     state: finalState,
@@ -654,9 +653,9 @@ try {
   await reapOwnGroup(acp || killHandled || signalTerminated);
   process.exit(0);
 } catch (err) {
+  if (acp && instanceId) await releaseAcpPorts(instanceId);
   if (isolatedAcpHome && !local && instanceId) {
     await reapAcpDescendants(instanceId);
-    if (workswarm) await releaseWorkSwarmPorts(instanceId);
     await rm(acpRunHome(agentDir, instanceId), { recursive: true, force: true }).catch(() => {});
   }
   await shutdown({

@@ -24,13 +24,15 @@ if yaml.safe_load(config.read_text(encoding="utf-8")).get("permissions") != poli
     raise SystemExit("WorkSwarm permissions changed during workspace preparation")
 `;
 
-export async function releaseWorkSwarmPorts(instanceId) {
+export async function releaseAcpPorts(instanceId) {
   if (!runId.test(instanceId ?? '')) return;
   await Promise.all((await readdir(reservations).catch(() => [])).map(async port => {
     const path = join(reservations, port);
     if (await readlink(path).catch(() => '') === instanceId) await unlink(path).catch(() => {});
   }));
 }
+
+export const releaseWorkSwarmPorts = releaseAcpPorts;
 
 function canBind(port) {
   return new Promise((resolve, reject) => {
@@ -40,23 +42,41 @@ function canBind(port) {
   });
 }
 
+export async function reserveAcpPorts(instanceId, names, nextPort = () => randomInt(18_000, 28_000)) {
+  if (!runId.test(instanceId ?? '')) throw new Error('acp_instance_required');
+  if (!Array.isArray(names) || new Set(names).size !== names.length ||
+      names.some(name => typeof name !== 'string' || !/^[\w-]+$/.test(name))) throw new Error('acp_port_names_invalid');
+  if (!names.length) return {};
+  await mkdir(reservations, { recursive: true, mode: 0o700 });
+  const pending = [...names];
+  const ports = {};
+  const created = [];
+  try {
+    // Preserve ownership until bind. Stay below the usual Linux ephemeral range so
+    // simultaneous listen(0) sockets and model connections do not take the advertised ports.
+    for (let attempt = 0; pending.length && attempt < 128; attempt++) {
+      const port = nextPort();
+      if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error('acp_port_candidate_invalid');
+      const path = join(reservations, String(port));
+      try { await symlink(instanceId, path); }
+      catch (error) { if (error.code === 'EEXIST') continue; throw error; }
+      created.push(path);
+      if (await canBind(port)) ports[pending.shift()] = port;
+      else await unlink(path);
+    }
+    if (pending.length) throw new Error('acp_ports_unavailable');
+    return ports;
+  } catch (error) {
+    await Promise.all(created.map(async path => {
+      if (await readlink(path).catch(() => '') === instanceId) await unlink(path).catch(() => {});
+    }));
+    throw error;
+  }
+}
+
 export async function reserveWorkSwarmPorts(instanceId) {
   if (!runId.test(instanceId ?? '')) throw new Error('workswarm_instance_required');
-  await mkdir(reservations, { recursive: true, mode: 0o700 });
-  const names = ['agent-server', 'gateway', 'web'];
-  const ports = {};
-  // Preserve ownership through Python startup. Stay below the usual Linux ephemeral
-  // range so WebSocket clients and model connections do not take the advertised ports.
-  for (let attempt = 0; names.length && attempt < 128; attempt++) {
-    const port = randomInt(18_000, 28_000);
-    const path = join(reservations, String(port));
-    try { await symlink(instanceId, path); }
-    catch (error) { if (error.code === 'EEXIST') continue; throw error; }
-    if (await canBind(port)) ports[names.shift()] = port;
-    else await unlink(path);
-  }
-  if (names.length) throw new Error('workswarm_ports_unavailable');
-  return ports;
+  return reserveAcpPorts(instanceId, ['agent-server', 'gateway', 'web']);
 }
 
 export async function workSwarmToolNames(agentDir) {
