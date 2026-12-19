@@ -24,7 +24,13 @@ async function fixture(t) {
   const manager = { call: (method, path, input, timeout) => (path.startsWith('/v1/assistant-computers') || path.startsWith('/v1/defaults'))
     ? assistant.manager.call(method, path, input, timeout)
     : Promise.resolve(method === 'GET' ? { generation: 1, state: 'ready' } : { ok: true, result: {} }) };
-  const f = await channelFixture(t, store => ({ engine: new TaskEngine(store, manager), assistantHomes: assistant.homes }), manager);
+  // Only interactive turns may drive the scripted model. Nightly consolidation and the periodic
+  // topic scan can both send tool-free summary requests through the same provider.
+  const f = await channelFixture(t, store => ({
+    engine: new TaskEngine(store, manager), assistantHomes: assistant.homes,
+    consolidation: { automatic: false },
+  }), manager);
+  f.h.channels.topicSummaries.close();
   await shareAssistantModel(f);
   f.groupModelId = f.assistantModel.id;
   // Every group bound below may use its assistant computer (#849: an item of the binding's level).
