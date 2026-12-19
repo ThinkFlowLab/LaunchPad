@@ -795,7 +795,12 @@ function buildGroupBindingsList(data) {
 
     if (canViewChat) actions.append(channelLink('#/conversations/' + b.chat_id, '查看聊天记录', 'button-link quiet'));
     if (b.can_manage) actions.append(channelLink('#/identity/feishu/groups/' + b.chat_id, b.enabled ? '配置群聊助手' : '重新启用并配置', 'button-link quiet'));
-    if (b.enabled && b.can_manage) actions.append(channelLink(`#/conversations/${b.chat_id}?section=schedules`, '定时任务', 'button-link quiet'));
+    if (b.enabled && b.can_manage) {
+      actions.append(
+        channelLink(`#/conversations/${b.chat_id}?section=schedules`, '定时任务', 'button-link quiet'),
+        channelLink(`#/conversations/${b.chat_id}?section=subscriptions`, '事件订阅', 'button-link quiet'),
+      );
+    }
     if (b.can_transfer) {
       transferDrawer.append(channelOwnerTransfer(b));
       actions.append(button('转交负责人', () => { transferDrawer.hidden = !transferDrawer.hidden; }, 'quiet'));
@@ -804,7 +809,7 @@ function buildGroupBindingsList(data) {
       actions.append(button('停用群聊助手', async () => {
         const confirmed = await askConfirm({
           title: '停用群聊助手',
-          body: [`停用「${channelChatName(b.chat)}」的群聊助手后，本群将不再响应机器人消息，本群定时任务也会暂停；已保存的历史记录保留，随时可重新启用。`],
+          body: [`停用「${channelChatName(b.chat)}」的群聊助手后，本群将不再响应机器人消息，本群定时任务与事件订阅也会暂停；已保存的历史记录保留，随时可重新启用。`],
           action: '确认停用',
           danger: true,
           run: () => api('/api/channels/chats/' + b.chat_id + '/service-binding', 'PUT', { enabled: false, expected_revision: b.revision }),

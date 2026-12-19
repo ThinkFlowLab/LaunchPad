@@ -59,6 +59,7 @@
   "channel-conversation": 40.845,
   "channel-employees": 9.042,
   "channel-event-subscriptions": 21.1,
+  "channel-event-subscriptions-ui": 0.15,
   "channel-feishu-cards": 10.345,
   "channel-group-error-ux": 10.86,
   "channel-group-quiet": 5.071,

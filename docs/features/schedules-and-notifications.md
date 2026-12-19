@@ -8,7 +8,7 @@ launchpad 区分 **项目定时任务**、**飞书会话定时任务** 与 **事
 | --- | --- | --- | --- | --- |
 | **项目定时任务** | 项目的「定时任务与通知」页 | 项目 Manager / 项目角色团队 | 留在项目任务记录与 GitHub（如提 Issue、巡检报告），**不发到飞书** | 每天 09:00 巡检 Nightly 指标并提 Issue；每日 02:00 仓库概览看护 |
 | **飞书会话定时任务** | 「飞书会话」详情页的「定时任务」折叠面板（从「飞书绑定」直达 `#/conversations/<chat-id>?section=schedules`，或直接对话管理） | 私聊管理助手 / 本群群聊助手 | 直接一次性回复完整最终结果到该私聊或该群（无中途进度播报；无异常时可保持沉默） | 每天早 8 点在群里发项目日报；定期检查 CI，仅失败时提醒 |
-| **飞书会话事件订阅** | 通过 `conversation_subscriptions` 对话管理（群内 `@bot`、飞书私聊或 Web 管理助手）及渠道订阅 API | 私聊管理助手 / 本群群聊助手（**严格只读模式**） | 命中 GitHub 或平台事件后聚合/去重唤醒对应会话助手整理汇报、发交互卡片或调用 `stay_silent` 静默（不做固定模板直发） | 某 CI 工作流失败且 bot 提报待人工处理 Issue 时立刻发群汇报；关注指定仓库主题/路径 PR 与检视进展 |
+| **飞书会话事件订阅** | 「飞书会话」详情页的「事件订阅」折叠面板（从「飞书绑定」直达 `#/conversations/<chat-id>?section=subscriptions`），或通过 `conversation_subscriptions` 对话管理（群内 `@bot`、飞书私聊或 Web 管理助手） | 私聊管理助手 / 本群群聊助手（**严格只读模式**） | 命中 GitHub 或平台事件后聚合/去重唤醒对应会话助手整理汇报、发交互卡片或调用 `stay_silent` 静默（不做固定模板直发） | 某 CI 工作流失败且 bot 提报待人工处理 Issue 时立刻发群汇报；关注指定仓库主题/路径 PR 与检视进展 |
 
 ## 2. 项目定时任务
 
@@ -50,7 +50,8 @@ launchpad 区分 **项目定时任务**、**飞书会话定时任务** 与 **事
   - **Stage 1（结构化确定性过滤，零 LLM 成本）**：每条订阅必须声明明确的 `projects`（拒绝空列表或通配符）与 `events`，支持按 `workflow`（支持 `*`/`?` 通配符）、动态 `workflow_run_name` 通配符（如 `L3 UI E2E*`）、`job_name`、`branch`、`base_branch`、`conclusions`、`trigger_events`（`schedule` 等效匹配定时 Actions 兜底运行）、`exclude_bot_dispatched`、`labels_any`/`labels_none`、`authors`、`assignees`、`path_patterns`、`keywords_any`、`exclude_actors`、`task_outcomes`、`task_sources`、`review_conclusions`、`board_sources` 与 `rule_ids` 组合过滤；
   - **Stage 2（可选轻量语义精筛，`match_prompt`）**：对已通过 Stage 1 的事件，若配置了 `match_prompt`，复用当前会话现有模型（群绑定模型或管理助手共享模型，无需单独配置快模型）执行单次无工具、不启助手电脑、不带聊天历史的轻量 JSON 判定（`{ match, reason }`），外部载荷隔离在 `untrusted_event_data` 中并遵循失败关闭原则（未命中记为 `filtered_semantic`，不唤醒助手；解析或持久异常记为 `failed` 并通知群维护人，不降级直发或放行）；受每日语义判定预算 `max_semantic_evals_per_day`（默认 50，超限时失败关闭 `semantic_budget_exceeded`）约束，并在冷却、静默丢弃或当日触发配额已满时跳过多余判定；
   - **Stage 3（聚合/静默/配额护栏与 7 天演练）**：支持 `(subscription_id, project_id, dedup_key)` 幂等去重、聚合窗口（`aggregate_ms` 合并短窗内多条事件为一次唤醒，只扣 1 次配额）、静默时段（`quiet_start`/`quiet_end` + IANA 时区，支持 `defer` 顺延汇总或 `drop` 丢弃）、冷却时间（`cooldown_ms`）、每日触发配额（`max_triggers_per_day`，默认 20）以及建前近 7 天历史事件 `preview_dry_run`（扫描最新 500 条事件；填写 `match_prompt` 时额外试跑最新至多 10 条 Stage 1 命中事件的语义判定并回显命中率与逐条判定理由）。
-- **管理权限与抗 Prompt Injection 红线**：
+- **管理入口、权限边界与抗 Prompt Injection 红线**：
+  - 控制台入口：在「飞书会话」（`#/conversations/<chat-id>`）展开「事件订阅」面板，或从「个人设置 → 我的飞书」（`#/identity/feishu`）对应个人私聊或已启用群条目点击「事件订阅」直达（`#/conversations/<chat-id>?section=subscriptions` 自动展开），支持显式勾选项目与 16 种事件类型、配置 Stage 1 结构化过滤条件与可选 Stage 2 语义精筛、配置聚合/冷却/静默时段与每日配额、点击「试跑近 7 天事件」预览 Stage 1 + Stage 2 命中率与逐条判定依据、暂停/恢复/编辑/二次确认删除以及展开「投递记录」抽屉查看最近 30 条事件状态与链接（超级管理员对他人私聊仅提供只读查看与「停用（管理员）」应急停用）；
   - 群聊订阅：群绑定有效时，群内成员可直接 `@bot` 通过 `conversation_subscriptions` 管理本群订阅，范围严格锁定在本群绑定 `scope` 内的项目；私聊与 Web 管理助手也可通过 `conversation_subscriptions`（`action: "groups"` + `group_id`）代管本人有权管理的群订阅；
   - 私聊订阅：严格归属本人（`channel_personal_owners`），仅允许订阅本人当前可读项目（组织专属飞书应用同步受组织范围隔离）；
   - **严格只读唤醒回合（`write_policy = "read_only"`）**：外部 Issue/PR/CI 日志均为不可信数据，订阅唤醒的群聊/私聊助手回合硬锁只读——仅提供只读查询、只读分析、飞书卡片与 `stay_silent`，禁止直接调用 `github_write`、改配置、建/改任务、执行助手电脑命令或访问 SSH/项目密钥；投递前实时重验权限，失权/解绑/移出范围自动暂停订阅（`authority_revoked`）；不可恢复故障不降级直发模板，群订阅按既有运维告警机制私聊通知群维护人。

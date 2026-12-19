@@ -1,6 +1,6 @@
 // Feishu bindings page (#/identity/feishu): two clean stacked cards (personal identity bindings & group chat assistants),
 // plus a dedicated group binding configuration route (#/identity/feishu/groups/new and #/identity/feishu/groups/<chat-id>).
-// Chat schedules live inside Feishu Conversations (#/conversations/<chat-id>?section=schedules). Each group binding
+// Chat schedules and event subscriptions live inside Feishu Conversations (#/conversations/<chat-id>?section=schedules|subscriptions). Each group binding
 // configures its own repository scope, permissions, model, prompt and harness directly (#1249).
 function buildOrgBindingNotices(app, githubProofState) {
   if (!app?.organization) return [];
@@ -381,7 +381,10 @@ async function renderFeishuBindingsPage(panel, current) {
           entry.chatActionSlot.append(channelLink('#/conversations/' + chat.id, chats.length > 1 ? `查看聊天记录 ${index + 1}` : '查看聊天记录', 'button-link quiet'));
         });
         if (entry.active) {
-          entry.chatActionSlot.append(channelLink(`#/conversations/${chats[0].id}?section=schedules`, '定时任务', 'button-link quiet'));
+          entry.chatActionSlot.append(
+            channelLink(`#/conversations/${chats[0].id}?section=schedules`, '定时任务', 'button-link quiet'),
+            channelLink(`#/conversations/${chats[0].id}?section=subscriptions`, '事件订阅', 'button-link quiet'),
+          );
         }
       } else if (entry.active) {
         entry.chatHint.textContent = '身份已绑定，尚无私聊记录；请先在飞书给该机器人发送一条普通消息，之后即可查看聊天记录。';

@@ -199,8 +199,14 @@ export class ChannelConsole {
       WHERE id=ANY(${turns.map(turn => String(turn.id))}::text[])`).map(row => [String(row.id), String(row.state)]) : []);
     const sourceOf = (turn: Json) => String(turn.source_message).replace(/^feishu:/, '');
     const sequenceOf = (message: string | Json, index: number) => typeof message === 'string' ? index + 1 : Number(message.sequence);
-    const keys = turns.flatMap(turn => [sourceOf(turn) + suffix,
-      ...(service ? [] : ((turn.messages ?? []) as (string | Json)[]).map((message, index) => sourceOf(turn) + ':stage:' + sequenceOf(message, index)))]);
+    const keys = turns.flatMap(turn => {
+      const source = sourceOf(turn);
+      return [
+        source + suffix,
+        ...(source.startsWith('event_sub:') ? ['channel-event-sub:' + source.slice('event_sub:'.length)] : []),
+        ...(service ? [] : ((turn.messages ?? []) as (string | Json)[]).map((message, index) => source + ':stage:' + sequenceOf(message, index))),
+      ];
+    });
     const byKey = new Map((keys.length ? await channelAll(this.service.store, 'SELECT idempotency_key,state,last_error FROM channel_outbox WHERE connector_id=? AND idempotency_key=ANY(?::text[])',
       chat.connector_id, keys) : []).map(row => [String(row.idempotency_key), row]));
     const byId = new Map((resultOutboxes.size ? await channelAll(this.service.store, 'SELECT id,state,last_error FROM channel_outbox WHERE id=ANY(?::text[])', [...resultOutboxes.values()]) : [])
@@ -210,6 +216,7 @@ export class ChannelConsole {
     conversation.turns = turns.map((turn: Json) => {
       const source = sourceOf(turn);
       const delivery = byKey.get(source + suffix)
+        ?? (source.startsWith('event_sub:') ? byKey.get('channel-event-sub:' + source.slice('event_sub:'.length)) : undefined)
         ?? (service && source.startsWith('task_result:') ? byId.get(resultOutboxes.get(String(turn.id)) ?? '') : undefined);
       const rawState = rawStates.get(String(turn.id));
       const progress = ((turn.messages ?? []) as (string | Json)[]).map((message, index) => {

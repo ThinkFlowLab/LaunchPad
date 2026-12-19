@@ -8,7 +8,7 @@ import { harness, setup, account, repository, testPassword } from '../../fixture
 import { writeFileSync, rmSync } from 'node:fs';
 
 import { seed } from '../../fixtures/store.mjs';
-import { channelGet } from '../../../dist/channels/repo.js';
+import { channelGet, channelRun } from '../../../dist/channels/repo.js';
 import { copyGet } from '../../fixtures/identity-copies.mjs';
 test('an edited supplemental message has a Chinese status in the conversation at desktop and phone widths', async ({page}) => {
   const f=await channelFixture(),errors=[];let release,executing=false,calls=0;
@@ -484,4 +484,175 @@ test.describe('channels', () => {
       expect(errors).toEqual([]);
     } finally { await f.close(); rmSync(h.directory, { recursive: true, force: true }); }
   });
+});
+
+test('Feishu conversation event subscriptions support deep link, 7-day semantic preview, CRUD and delivery history at desktop and phone widths', async ({ page }) => {
+  const f = await channelFixture(), errors = [];
+  page.on('pageerror', err => errors.push(err.message));
+  try {
+    await repositoryAssistant(f);
+    const group = await boundGroup(f);
+    const personal = await privateChat(f);
+    const now = Date.now();
+    // Seed recent channel_event_feed history for 7-day dry-run preview (advance cursor so background fan-out does not auto-deliver).
+    await channelRun(
+      f.h.store,
+      `INSERT INTO channel_event_feed (event_key, project_id, event_type, dedup_key, payload, created_at)
+       VALUES (?, '101', 'workflow_run.completed', 'wf:9001:1', ?, ?),
+              (?, '101', 'workflow_run.completed', 'wf:9002:1', ?, ?)`,
+      'e2e:wf:9001',
+      JSON.stringify({
+        repository: 'agent-test-zone/admin-fixture-101',
+        workflow_name: 'L3 E2E',
+        workflow_path: '.github/workflows/l3-e2e.yml',
+        workflow_run_name: 'L3 UI E2E Nightly',
+        display_title: 'L3 UI E2E Nightly',
+        branch: 'main',
+        conclusion: 'failure',
+        trigger_event: 'schedule',
+        schedule_guard_fallback: true,
+        bot_dispatched: false,
+        title: 'L3 UI E2E Nightly',
+        html_url: 'https://github.com/agent-test-zone/admin-fixture-101/actions/runs/9001',
+      }),
+      now - 3600_000,
+      'e2e:wf:9002',
+      JSON.stringify({
+        repository: 'agent-test-zone/admin-fixture-101',
+        workflow_name: 'Unit Lint',
+        workflow_path: '.github/workflows/lint.yml',
+        workflow_run_name: 'Unit Lint Check',
+        display_title: 'Unit Lint Check',
+        branch: 'main',
+        conclusion: 'failure',
+        trigger_event: 'push',
+        bot_dispatched: false,
+        title: 'Unit Lint Check',
+        html_url: 'https://github.com/agent-test-zone/admin-fixture-101/actions/runs/9002',
+      }),
+      now - 1800_000,
+    );
+    await f.h.store.pg.sql`UPDATE channel_event_cursor SET sequence = COALESCE((SELECT MAX(id) FROM channel_event_feed), 0) WHERE id = 1`;
+
+    // Script Stage 2 semantic judge model response for preview_dry_run.
+    f.modelState.respond = async (_body, res) => {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({
+        choices: [{ message: { role: 'assistant', content: '{"match":true,"reason":"命中核心 L3 UI E2E 定时巡检失败"}' } }],
+        usage: { prompt_tokens: 40, completion_tokens: 18 },
+      }));
+    };
+
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    await login(page, f, '#/identity/feishu');
+    // Both personal and group binding cards expose the 事件订阅 deep link.
+    await expect(page.getByLabel('个人飞书绑定列表').getByRole('link', { name: '事件订阅', exact: true }))
+      .toHaveAttribute('href', `#/conversations/${personal.id}?section=subscriptions`);
+    const groupSubLink = page.getByLabel('飞书群绑定列表').getByRole('link', { name: '事件订阅', exact: true });
+    await expect(groupSubLink).toHaveAttribute('href', `#/conversations/${group.id}?section=subscriptions`);
+    await groupSubLink.click();
+
+    await expect(page).toHaveURL(new RegExp(`#/conversations/${group.id}\\?section=subscriptions$`));
+    const panel = page.locator('.channel-event-subscriptions-details');
+    await expect(panel).toBeVisible();
+    const form = panel.getByTestId('channel-event-subscription-form');
+    await expect(form).toBeVisible();
+
+    await form.getByLabel('订阅名称', { exact: true }).fill('L3 UI E2E 失败监控');
+    const projectsField = form.getByTestId('event-sub-projects');
+    await projectsField.getByLabel('agent-test-zone/admin-fixture-101', { exact: true }).check();
+    const eventsField = form.getByTestId('event-sub-events');
+    await eventsField.getByLabel('Actions 工作流完成（workflow_run.completed）', { exact: true }).check();
+    await eventsField.getByLabel('平台任务需人工处理（task.needs_human）', { exact: true }).check();
+    await form.getByLabel('助手处理提示词（强制只读唤醒）', { exact: true }).fill('汇总失败根因与已建 Issue/PR 链接；若仅为瞬时抖动则调用 stay_silent。');
+    await form.getByLabel('Stage 2 语义精筛条件（可选，复用本会话现有模型）', { exact: true }).fill('仅当涉及核心 L3 UI E2E 主流程失败时触发。');
+
+    const stage1 = form.getByTestId('event-sub-stage1-filters');
+    await stage1.locator('> summary').click();
+    await stage1.getByLabel('运行名称通配符（workflow_run_name）', { exact: true }).fill('L3 UI E2E*');
+    await stage1.getByLabel('工作流/作业结论（逗号分隔）', { exact: true }).fill('failure');
+    await stage1.getByLabel('排除 AI 任务自动派发的工作流运行（保留人工与定时巡检补跑）', { exact: true }).check();
+
+    // Run 7-day dry-run preview (Stage 1 + Stage 2 semantic evaluation).
+    await form.getByTestId('event-sub-preview-btn').click();
+    const preview = form.getByTestId('event-subscription-preview');
+    await expect(preview).toBeVisible();
+    await expect(preview).toContainText('扫描近 7 天事件 2 条');
+    await expect(preview).toContainText('Stage 1 命中 1 条');
+    await expect(preview).toContainText('Stage 2 语义判定 1 条（命中 1 / 过滤 0）');
+    await expect(preview).toContainText('命中核心 L3 UI E2E 定时巡检失败');
+    await expect(preview.getByRole('link', { name: 'L3 UI E2E Nightly' })).toHaveAttribute(
+      'href',
+      'https://github.com/agent-test-zone/admin-fixture-101/actions/runs/9001',
+    );
+
+    // Save subscription and verify card + persisted database state.
+    await form.getByTestId('event-sub-submit-btn').click();
+    const card = panel.getByRole('article', { name: '事件订阅 L3 UI E2E 失败监控' });
+    await expect(card).toBeVisible();
+    await expect(card).toContainText('生效中 · L3 UI E2E 失败监控');
+    await expect(card).toContainText('只读唤醒');
+    await expect(card).toContainText('语义精筛');
+    await expect(card).toContainText('运行名: L3 UI E2E*');
+    await expect(card).toContainText('排除 AI 自身派发');
+
+    const saved = await channelGet(f.h.store, 'SELECT id, kind, state, has_semantic_filter, write_policy, revision FROM channel_event_subscriptions WHERE chat_id=?', group.id);
+    expect({ kind: saved.kind, state: saved.state, has_semantic_filter: Number(saved.has_semantic_filter), write_policy: saved.write_policy, revision: Number(saved.revision) })
+      .toEqual({ kind: 'group', state: 'active', has_semantic_filter: 1, write_policy: 'read_only', revision: 1 });
+
+    // Seed one delivery record and verify the inline history drawer renders it cleanly.
+    await channelRun(
+      f.h.store,
+      `INSERT INTO channel_event_deliveries
+        (id, subscription_id, chat_id, project_id, event_type, dedup_key, event_payload, state, reason, subscription_revision, deliver_after, attempts, day, created_at, updated_at)
+       VALUES ('del_e2e_1', ?, ?, '101', 'workflow_run.completed', 'wf:9001:1', ?, 'delivered', 'semantic:命中核心 L3 UI E2E 定时巡检失败', 1, ?, 1, 20261219, ?, ?)`,
+      saved.id,
+      group.id,
+      JSON.stringify({
+        repository: 'agent-test-zone/admin-fixture-101',
+        title: 'L3 UI E2E Nightly',
+        html_url: 'https://github.com/agent-test-zone/admin-fixture-101/actions/runs/9001',
+      }),
+      now - 1000,
+      now - 1000,
+      now - 1000,
+    );
+    await card.getByRole('button', { name: '投递记录', exact: true }).click();
+    const history = card.getByTestId('event-subscription-history');
+    await expect(history).toBeVisible();
+    await expect(history).toContainText('已发送消息');
+    await expect(history).toContainText('语义命中：命中核心 L3 UI E2E 定时巡检失败');
+    await expect(history.getByRole('link', { name: 'L3 UI E2E Nightly' })).toBeVisible();
+
+    // Pause, edit, and verify layout has zero horizontal overflow at both desktop and phone widths.
+    await card.getByRole('button', { name: '暂停', exact: true }).click();
+    await expect(panel.getByRole('article', { name: '事件订阅 L3 UI E2E 失败监控' })).toContainText('已暂停 · L3 UI E2E 失败监控');
+    expect((await channelGet(f.h.store, 'SELECT state, reason FROM channel_event_subscriptions WHERE id=?', saved.id))).toMatchObject({ state: 'paused', reason: 'user_paused' });
+
+    await panel.getByRole('article', { name: '事件订阅 L3 UI E2E 失败监控' }).getByRole('button', { name: '编辑', exact: true }).click();
+    await expect(form.getByLabel('订阅名称', { exact: true })).toHaveValue('L3 UI E2E 失败监控');
+    await form.getByLabel('订阅名称', { exact: true }).fill('L3 UI E2E 监控（已更新）');
+    await form.getByLabel('Stage 2 语义精筛条件（可选，复用本会话现有模型）', { exact: true }).fill('');
+    await form.getByLabel('保存后立即生效', { exact: true }).check();
+    await form.getByTestId('event-sub-submit-btn').click();
+    const updatedCard = panel.getByRole('article', { name: '事件订阅 L3 UI E2E 监控（已更新）' });
+    await expect(updatedCard).toContainText('生效中 · L3 UI E2E 监控（已更新）');
+    await expect(updatedCard).not.toContainText('语义精筛');
+    expect(Number((await channelGet(f.h.store, 'SELECT has_semantic_filter FROM channel_event_subscriptions WHERE id=?', saved.id)).has_semantic_filter)).toBe(0);
+
+    for (const width of [1440, 390]) {
+      await page.setViewportSize({ width, height: 900 });
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), String(width)).toBe(true);
+    }
+
+    // Delete with confirmation dialog and verify soft-deleted DB state.
+    await updatedCard.getByRole('button', { name: '删除', exact: true }).click();
+    await page.getByRole('dialog').getByRole('button', { name: '确认删除', exact: true }).click();
+    await expect(panel.getByRole('article', { name: '事件订阅 L3 UI E2E 监控（已更新）' })).toHaveCount(0);
+    await expect(panel).toContainText('还没有事件订阅');
+    expect((await channelGet(f.h.store, 'SELECT state FROM channel_event_subscriptions WHERE id=?', saved.id)).state).toBe('deleted');
+    expect(errors).toEqual([]);
+  } finally {
+    await f.close();
+  }
 });

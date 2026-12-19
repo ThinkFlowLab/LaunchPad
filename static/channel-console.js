@@ -118,6 +118,7 @@ async function channelBindingOverview(data) {
 const channelStepLabels = { running: '开始执行', model_start: '请求模型', model_done: '模型已返回', model_request: '模型请求已记录', model_retry: '模型请求失败，等待后重试', tool_call: '调用工具', tool_result: '工具已返回', tool_error: '工具调用失败', done: '本轮完成', error: '本轮失败', stopped: '已停止' };
 const channelToolLabels = { list_projects: '查看项目范围', list_project_tasks: '查询项目任务', read_project_task: '读取任务', create_project_task: '创建项目任务', manage_project_task: '管理项目任务',
   start_own_task: '开始独立任务', continue_own_task: '继续独立任务', list_own_tasks: '查看独立任务', management_query: '查询管理信息', management_command: '执行管理操作', github_read: '读取 GitHub', github_write: '写入 GitHub', send_message: '发布进展消息',
+  conversation_schedules: '管理定时任务', conversation_subscriptions: '管理事件订阅', set_feishu_card: '发送飞书卡片', stay_silent: '保持静默',
   // Pi's own tools on the assistant's computer (#1296).
   bash: '在电脑上执行命令', read: '读取电脑文件', write: '写入电脑文件', edit: '修改电脑文件', grep: '在电脑上搜索', find: '在电脑上查找文件', ls: '查看电脑目录' };
 const channelTime = value => timestamp(typeof value === 'number' ? value : Date.parse(value));
@@ -143,7 +144,7 @@ async function renderChannelConsole(request) {
     channelLink('#/identity/feishu', '返回飞书绑定', 'button-link quiet'),
   );
   headTop.append(element('h1', '飞书会话'), headActions);
-  head.append(element('p', '消息与执行', 'eyebrow'), headTop, note('在同一处查看成员消息、助手执行过程、会话定时任务、派生任务与本地消息同步。'));
+  head.append(element('p', '消息与执行', 'eyebrow'), headTop, note('在同一处查看成员消息、助手执行过程、会话定时任务、事件订阅、派生任务与本地消息同步。'));
   const layout = element('div', '', 'channel-console-layout'), sidebar = element('aside', '', 'channel-chat-list'), thread = element('section', '', 'channel-thread'), related = element('aside', '', 'channel-related');
   sidebar.setAttribute('aria-label', '可查看的飞书会话'); thread.setAttribute('aria-label', '当前飞书会话'); related.setAttribute('aria-label', '会话派生任务');
   layout.append(sidebar, thread, related); root.append(head, layout); page.replaceChildren(root);
@@ -220,6 +221,20 @@ async function renderChannelConsole(request) {
   };
   schedulesDetails.addEventListener('toggle', () => {
     if (schedulesDetails.open) void ensureSchedulesLoaded().catch(error);
+  });
+  const subscriptionsDetails = element('details', '', 'fold channel-event-subscriptions-details'), subscriptionsBody = element('div');
+  subscriptionsDetails.hidden = true;
+  subscriptionsDetails.append(element('summary', '事件订阅'), subscriptionsBody);
+  let subscriptionsOpenedFromQuery = false;
+  const ensureSubscriptionsLoaded = async () => {
+    if (subscriptionsDetails.dataset.loaded) return;
+    subscriptionsDetails.dataset.loaded = '1';
+    subscriptionsBody.replaceChildren(note('正在读取事件订阅…'));
+    const content = await channelEventSubscriptions(selected);
+    if (alive() && subscriptionsBody.isConnected) subscriptionsBody.replaceChildren(content);
+  };
+  subscriptionsDetails.addEventListener('toggle', () => {
+    if (subscriptionsDetails.open) void ensureSubscriptionsLoaded().catch(error);
   });
   const diagnostics = element('details', '', 'fold channel-sync-details'), diagnosticText = note('');
   const syncStatus = element('p', '', 'muted'); syncStatus.setAttribute('role', 'status');
@@ -306,7 +321,7 @@ async function renderChannelConsole(request) {
     retentionStatus,
     retentionForm,
   );
-  thread.append(toolbar, older, history, schedulesDetails, diagnostics, localSearch, retentionDetails, note('请在飞书中继续对话。生成内容与实际送达分别记录；展开记录时自动刷新暂停，手动刷新仍可使用。'));
+  thread.append(toolbar, older, history, schedulesDetails, subscriptionsDetails, diagnostics, localSearch, retentionDetails, note('请在飞书中继续对话。生成内容与实际送达分别记录；展开记录时自动刷新暂停，手动刷新仍可使用。'));
   let messages = new Map(), turns = new Map(), tasks = new Map(), refreshTimer, conversationMode;
   const time = value => typeof value === 'number' ? value : Date.parse(value);
   function drawTimeline() {
@@ -442,6 +457,14 @@ async function renderChannelConsole(request) {
         schedulesDetails.open = true;
         void ensureSchedulesLoaded().catch(error);
         schedulesDetails.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }
+      const canViewEventSubscriptions = !!result.chat.can_view_event_subscriptions;
+      subscriptionsDetails.hidden = !canViewEventSubscriptions;
+      if (canViewEventSubscriptions && requestedSection === 'subscriptions' && !subscriptionsOpenedFromQuery) {
+        subscriptionsOpenedFromQuery = true;
+        subscriptionsDetails.open = true;
+        void ensureSubscriptionsLoaded().catch(error);
+        subscriptionsDetails.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       }
       diagnosticText.textContent = `本地同步：${channelSyncText(result.sync_state)}。缺口：${(Array.isArray(result.gaps) ? result.gaps : []).map(g => channelGapText(g.reason)).join('、') || '本次未报告'}。保留策略：${result.retention?.days === null || result.retention?.days === undefined ? '保留至管理员显式清理' : result.retention.days + ' 天'}。可见范围受飞书权限与保留策略约束。模型请求 ${result.conversation?.usage?.requests || 0} 次；未知费用不按零处理。`;
       syncActions.hidden = !result.chat.can_sync;
