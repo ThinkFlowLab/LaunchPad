@@ -4,8 +4,10 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import postgres from 'postgres';
 import { seed } from '../../../fixtures/store.mjs';
 import { fixtureStore } from '../../../fixtures/database-fixture.mjs';
+import { testDatabase } from '../../../fixtures/postgres.mjs';
 import { copyAll, copyGet } from '../../../fixtures/identity-copies.mjs';
 
 function databases(t) {
@@ -47,4 +49,73 @@ test('schema fixtures generate current timestamps and reopening retains that dat
     assert.equal(copyGet(reopened, "SELECT count(*) n FROM accounts WHERE id='kept'").n, 1);
     assert.ok(roles(reopened).every(row => row.created_at === new Date(now).toISOString()));
   } finally { reopened.close(); }
+});
+
+test('pooled testDatabase reuses clean databases, resets rows/sequences/seed rows, and isolates concurrent handles', async t => {
+  const a = await testDatabase(null), b = await testDatabase(null);
+  t.after(async () => { await b.drop(); });
+  assert.notEqual(a.name, b.name);
+  let oidA;
+  const sqlA = postgres(a.url, { max: 1, fetch_types: false, onnotice: () => {} });
+  try {
+    oidA = (await sqlA`SELECT oid::text AS oid FROM pg_database WHERE datname = current_database()`)[0].oid;
+    await sqlA`INSERT INTO accounts(id,name,type,credentials,created_at) VALUES('pool-a','Pool A','bot_account','{}',now())`;
+    await sqlA`ANALYZE accounts`;
+    await sqlA`SELECT nextval('task_queue_seq')`;
+    await sqlA`UPDATE channel_result_cursor SET sequence = 77 WHERE id = 1`;
+  } finally { await sqlA.end(); }
+  await a.drop();
+
+  const c = await testDatabase(null);
+  t.after(async () => { await c.drop(); });
+  const sqlC = postgres(c.url, { max: 1, fetch_types: false, onnotice: () => {} });
+  try {
+    const oidC = (await sqlC`SELECT oid::text AS oid FROM pg_database WHERE datname = current_database()`)[0].oid;
+    if (process.env.BOT_TEST_DATABASE_POOL === '1') {
+      assert.equal(c.name, a.name, 'clean released database is recycled');
+      assert.equal(oidC, oidA, 'recycled database keeps the same PostgreSQL OID without re-cloning');
+    }
+    assert.equal((await sqlC`SELECT count(*)::int AS n FROM accounts`)[0].n, 0);
+    const [stats] = await sqlC`SELECT pg_relation_size(c.oid)::int AS bytes, c.reltuples::int AS tuples,
+      (SELECT count(*)::int FROM pg_statistic WHERE starelid = c.oid) AS stats
+      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relname = 'accounts'`;
+    assert.equal(stats.bytes, 0, 'VACUUM truncates empty touched tables back to zero heap bytes');
+    assert.equal(stats.stats, 0, 'pg_statistic entries from earlier ANALYZE are cleared');
+    assert.ok(stats.tuples <= 0, `planner tuple estimate resets after clear_stats (got ${stats.tuples})`);
+    assert.equal((await sqlC`SELECT last_value FROM pg_sequences WHERE schemaname = 'public' AND sequencename = 'task_queue_seq'`)[0].last_value, null);
+    assert.equal(Number((await sqlC`SELECT sequence FROM channel_result_cursor WHERE id = 1`)[0].sequence), 0);
+    assert.equal((await sqlC`SELECT count(*)::int AS n FROM model_catalog_snapshot WHERE id = 1`)[0].n, 1);
+  } finally { await sqlC.end(); }
+});
+
+test('pooled testDatabase fails closed and drops databases mutated by DDL or schema_migrations edits', async t => {
+  const ddl = await testDatabase(null);
+  let oidDdl;
+  const sqlDdl = postgres(ddl.url, { max: 1, fetch_types: false, onnotice: () => {} });
+  try {
+    oidDdl = (await sqlDdl`SELECT oid::text AS oid FROM pg_database WHERE datname = current_database()`)[0].oid;
+    await sqlDdl.unsafe(`CREATE FUNCTION leaked_pool_fn() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NEW; END$$;
+      CREATE TRIGGER leaked_pool_tr BEFORE INSERT ON settings FOR EACH ROW EXECUTE FUNCTION leaked_pool_fn()`);
+  } finally { await sqlDdl.end(); }
+  await ddl.drop();
+
+  const afterDdl = await testDatabase(null);
+  let oidAfterDdl;
+  const sqlMig = postgres(afterDdl.url, { max: 1, fetch_types: false, onnotice: () => {} });
+  try {
+    oidAfterDdl = (await sqlMig`SELECT oid::text AS oid FROM pg_database WHERE datname = current_database()`)[0].oid;
+    assert.notEqual(oidAfterDdl, oidDdl, 'DDL-mutated database must be dropped and replaced, never recycled');
+    assert.equal((await sqlMig`SELECT count(*)::int AS n FROM pg_trigger WHERE tgname = 'leaked_pool_tr'`)[0].n, 0);
+    await sqlMig`INSERT INTO schema_migrations(version, name, checksum) VALUES (999999, 'tampered_fixture', 'deadbeef')`;
+  } finally { await sqlMig.end(); }
+  await afterDdl.drop();
+
+  const afterMig = await testDatabase(null);
+  t.after(async () => { await afterMig.drop(); });
+  const sqlClean = postgres(afterMig.url, { max: 1, fetch_types: false, onnotice: () => {} });
+  try {
+    const oidAfterMig = (await sqlClean`SELECT oid::text AS oid FROM pg_database WHERE datname = current_database()`)[0].oid;
+    assert.notEqual(oidAfterMig, oidAfterDdl, 'schema_migrations-mutated database must be dropped and replaced, never recycled');
+    assert.equal((await sqlClean`SELECT count(*)::int AS n FROM schema_migrations WHERE version = 999999`)[0].n, 0);
+  } finally { await sqlClean.end(); }
 });

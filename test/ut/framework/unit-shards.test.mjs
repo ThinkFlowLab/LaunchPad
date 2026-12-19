@@ -277,7 +277,7 @@ test('recursive discovery scans nested ut and st tiers, skips live/docker/accept
   assert.throws(() => discoverSets(defaultTestFiles(root)), /duplicate test-set name "board"/);
 });
 
-test('unsharded fresh runs sort by checked-in weights, cap default jobs at 8, and disable GitHub pacing sleeps by default', async t => {
+test('unsharded fresh runs sort by checked-in weights, cap default jobs at 12, and disable GitHub pacing sleeps by default', async t => {
   mkdirSync('.tmp', { recursive: true });
   const dir = mkdtempSync(resolve('.tmp/runner-order-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -319,8 +319,8 @@ test('light', () => { appendFileSync(${JSON.stringify(orderFile)}, ${JSON.string
   assert.equal(ordered.code, 0, ordered.output);
   assert.deepEqual(readFileSync(orderFile, 'utf8').trim().split('\n'), [heavyName, lightName]);
 
-  // Default jobs without BOT_TEST_JOBS / --jobs is capped at Math.min(availableParallelism(), 8).
-  const expectedCap = Math.min(availableParallelism(), 8);
+  // Default jobs without BOT_TEST_JOBS / --jobs is capped at Math.min(availableParallelism(), 12).
+  const expectedCap = Math.min(availableParallelism(), 12);
   const capped = await runInDir([heavy], cleanEnv);
   assert.equal(capped.code, 0, capped.output);
   assert.match(capped.output, new RegExp(`^# 1 test sets, up to ${expectedCap} at a time, in `, 'm'));
@@ -383,4 +383,119 @@ test('E2E specs do not use fixed waitForTimeout sleeps', () => {
   };
   walk(e2eRoot);
   assert.deepEqual(violations, []);
+});
+
+test('pure UT batching preserves exact per-set TAP counts, report schema, failure isolation and network-guard attribution', async t => {
+  mkdirSync('.tmp', { recursive: true });
+  const dir = mkdtempSync(resolve('.tmp/ut-batch-check-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, 'test', 'ut'), { recursive: true });
+  const passA = 'test/ut/batch-pass-a.test.mjs';
+  const passB = 'test/ut/batch-pass-b.test.mjs';
+  const failC = 'test/ut/batch-fail-c.test.mjs';
+  const netD = 'test/ut/batch-net-d.test.mjs';
+  writeFileSync(join(dir, passA), `import { test } from 'node:test';
+import assert from 'node:assert/strict';
+test('a1', () => { assert.equal(1 + 1, 2); });
+test('a2', async t => { await t.test('sub', () => { assert.ok(true); }); });
+`);
+  writeFileSync(join(dir, passB), `import { test } from 'node:test';
+test('b1', () => {});
+test('b2', { skip: true }, () => {});
+`);
+  writeFileSync(join(dir, failC), `import { test } from 'node:test';
+import assert from 'node:assert/strict';
+test('c-fail', () => { assert.equal(1, 2); });
+`);
+  writeFileSync(join(dir, netD), `import { test } from 'node:test';
+import net from 'node:net';
+test('d-net', async () => {
+  await new Promise(resolve => {
+    const s = net.connect(443, '198.51.100.1');
+    s.on('error', () => resolve());
+  });
+});
+`);
+  const cleanEnv = { ...process.env, BOT_TEST_JOBS: '4' };
+  for (const key of ['NODE_TEST_CONTEXT', 'NODE_OPTIONS', 'BOT_TEST_SHARD', 'BOT_TEST_REPORT', 'BOT_TEST_SUMMARY', 'BOT_TEST_NO_UT_BATCH']) {
+    delete cleanEnv[key];
+  }
+  const runInDir = (args, env) => new Promise((done, reject) => {
+    const child = spawn(process.execPath, [resolve('test/framework/test-sets.mjs'), ...args], { cwd: dir, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const chunks = [];
+    child.stdout.on('data', d => chunks.push(d));
+    child.stderr.on('data', d => chunks.push(d));
+    child.on('error', reject);
+    child.on('close', code => done({ code, output: Buffer.concat(chunks).toString() }));
+  });
+
+  // 1) Passing batch produces exact mergeReports-compatible BOT_TEST_REPORT with per-set counts.
+  const passReport = join(dir, 'pass-report.json');
+  const passed = await runInDir([passA, passB], { ...cleanEnv, BOT_TEST_REPORT: passReport });
+  assert.equal(passed.code, 0, passed.output);
+  const report = JSON.parse(readFileSync(passReport, 'utf8'));
+  const byName = new Map(report.sets.map(s => [s.name, s]));
+  assert.equal(report.version, 1);
+  assert.equal(report.jobs, 4);
+  assert.equal(report.sets.length, 2);
+  assert.deepEqual(byName.get('batch-pass-a').files, [passA]);
+  assert.deepEqual(byName.get('batch-pass-b').files, [passB]);
+  assert.deepEqual(byName.get('batch-pass-a').counts, { tests: 3, pass: 3, fail: 0, cancelled: 0, skipped: 0, todo: 0 });
+  assert.deepEqual(byName.get('batch-pass-b').counts, { tests: 2, pass: 1, fail: 0, cancelled: 0, skipped: 1, todo: 0 });
+  assert.ok(Number.isFinite(byName.get('batch-pass-a').seconds) && byName.get('batch-pass-a').seconds >= 0);
+
+  // Verify the batch report passes unit-shards mergeReports unchanged.
+  const mergedCheck = await new Promise((done, reject) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', `
+      import { readFileSync } from 'node:fs';
+      import { discoverSets, planShards } from ${JSON.stringify(new URL('../../framework/test-plan.mjs', import.meta.url).href)};
+      import { mergeReports } from ${JSON.stringify(new URL('../../framework/unit-shards.mjs', import.meta.url).href)};
+      const report = JSON.parse(readFileSync(${JSON.stringify(passReport)}, 'utf8'));
+      const plan = planShards(discoverSets([${JSON.stringify(passA)}, ${JSON.stringify(passB)}]), 1);
+      const merged = mergeReports(plan, [report]);
+      console.log(JSON.stringify(merged.counts));
+    `], { cwd: dir, env: cleanEnv, stdio: ['ignore', 'pipe', 'pipe'] });
+    const out = [], err = [];
+    child.stdout.on('data', d => out.push(d));
+    child.stderr.on('data', d => err.push(d));
+    child.on('error', reject);
+    child.on('close', code => done({ code, out: Buffer.concat(out).toString(), err: Buffer.concat(err).toString() }));
+  });
+  assert.equal(mergedCheck.code, 0, mergedCheck.err);
+  assert.deepEqual(JSON.parse(mergedCheck.out.trim()), { tests: 5, pass: 4, fail: 0, cancelled: 0, skipped: 1, todo: 0 });
+
+  // 2) Failure in one file only fails that set while sibling sets in the same batch still report passed.
+  const failReport = join(dir, 'fail-report.json');
+  const failed = await runInDir([passA, failC], { ...cleanEnv, BOT_TEST_REPORT: failReport });
+  assert.equal(failed.code, 1, failed.output);
+  const failedByName = new Map(JSON.parse(readFileSync(failReport, 'utf8')).sets.map(s => [s.name, s]));
+  assert.equal(failedByName.get('batch-pass-a').ok, true);
+  assert.equal(failedByName.get('batch-fail-c').ok, false);
+  assert.equal(failedByName.get('batch-fail-c').counts.fail, 1);
+
+  // 3) Out-of-loopback connection inside a batched UT file is caught and attributed to that set.
+  const netReport = join(dir, 'net-report.json');
+  const blocked = await runInDir([passA, netD], { ...cleanEnv, BOT_TEST_REPORT: netReport });
+  assert.equal(blocked.code, 1, blocked.output);
+  const netByName = new Map(JSON.parse(readFileSync(netReport, 'utf8')).sets.map(s => [s.name, s]));
+  assert.equal(netByName.get('batch-pass-a').ok, true);
+  assert.equal(netByName.get('batch-net-d').ok, false);
+  assert.match(blocked.output, /batch-net-d.*failed \(connected outside loopback\)/);
+
+  // 4) Files that mutate prototypes run solo so prototype patches never leak into sibling pure UTs.
+  const protoE = 'test/ut/batch-proto-e.test.mjs', checkF = 'test/ut/batch-check-f.test.mjs';
+  writeFileSync(join(dir, protoE), `import { test } from 'node:test';
+test('mutates prototype', () => { Object.defineProperty(Object.prototype, '__batchLeakTest', { configurable: true, get() { return 1; } }); });
+`);
+  writeFileSync(join(dir, checkF), `import { test } from 'node:test';
+import assert from 'node:assert/strict';
+test('clean prototype', () => { const obj = {}; Object.assign(obj, { __batchLeakTest: 2 }); assert.equal(obj.__batchLeakTest, 2); });
+`);
+  const protoReport = join(dir, 'proto-report.json');
+  const isolated = await runInDir([protoE, checkF, passA], { ...cleanEnv, BOT_TEST_REPORT: protoReport });
+  assert.equal(isolated.code, 0, isolated.output);
+  const protoSets = new Map(JSON.parse(readFileSync(protoReport, 'utf8')).sets.map(s => [s.name, s]));
+  assert.equal(protoSets.get('batch-proto-e').ok, true);
+  assert.equal(protoSets.get('batch-check-f').ok, true);
+  assert.equal(protoSets.get('batch-pass-a').ok, true);
 });

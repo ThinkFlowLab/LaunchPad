@@ -127,7 +127,7 @@ export async function pinLegacyTaskConfiguration(store, id) {
   const tasks = id ? copyAll(store, 'SELECT * FROM tasks WHERE id=?', id) : copyAll(store, 'SELECT * FROM tasks');
   for (const task of tasks) {
     await captureTaskConfiguration(store, task.id);
-    const fixed = await taskConfiguration(store, task); if (!fixed) continue;
+    const fixed = await taskConfiguration(store, task); if (!fixed || fixed.roles?.enabled === false) continue;
     fixed.roles = { ...fixed.roles, enabled: false };
     await seed(store, 'UPDATE task_execution_configs SET snapshot=? WHERE task_id=?', JSON.stringify(fixed), task.id);
   }

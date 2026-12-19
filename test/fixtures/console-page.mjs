@@ -30,12 +30,12 @@ class FakeElement {
   addEventListener(type, listener) { (this.listeners[type] ||= []).push(listener); }
   append(...nodes) {
     for (const node of nodes) {
-      const child = typeof node === 'string' ? Object.assign(new FakeElement('#text'), { textContent: node }) : node;
+      const child = typeof node === 'string' ? Object.assign(new this.constructor('#text'), { textContent: node }) : node;
       child.remove(); child.parentElement = this; this.children.push(child);
     }
   }
   replaceChildren(...nodes) { for (const child of [...this.children]) child.remove(); this.append(...nodes); }
-  createTHead() { const head = new FakeElement('thead'); this.prepend(head); return head; }
+  createTHead() { const head = new this.constructor('thead'); this.prepend(head); return head; }
   add(option) { this.append(option); }
   prepend(...nodes) { const previous=[...this.children]; this.replaceChildren(...nodes, ...previous); }
   replaceWith(...nodes) {
@@ -81,11 +81,14 @@ function select(root, selector) {
 
 /** `respond(method, path, body)` returns `[status, json]`; every request is recorded in `requests` as "METHOD path". */
 export function loadConsole(files, respond) {
-  const root = new FakeElement('html'), byId = new Map(), requests = [];
+  // Give each console sandbox its own Node subclass so tests that patch Node.prototype (e.g. isConnected) never leak
+  // across loadConsole() calls or batched unit tests in the same process.
+  class PageElement extends FakeElement {}
+  const root = new PageElement('html'), byId = new Map(), requests = [];
   const document = {
-    body: new FakeElement('body'), createElement: tag => new FakeElement(tag), createElementNS: (ns, tag) => new FakeElement(tag), addEventListener() {},
+    body: new PageElement('body'), createElement: tag => new PageElement(tag), createElementNS: (ns, tag) => new PageElement(tag), addEventListener() {},
     // Elements the scripts look up by id hang under one root, so document-wide selectors such as `#rows .row` find them.
-    getElementById(id) { if (!byId.has(id)) { const element = Object.assign(new FakeElement('div'), { id }); root.append(element); byId.set(id, element); } return byId.get(id); },
+    getElementById(id) { if (!byId.has(id)) { const element = Object.assign(new PageElement('div'), { id }); root.append(element); byId.set(id, element); } return byId.get(id); },
     querySelectorAll: selector => select(root, selector), querySelector: selector => select(root, selector)[0] || null,
   };
   const fetch = async (path, init = {}) => {
@@ -94,8 +97,8 @@ export function loadConsole(files, respond) {
     return { ok: status < 400, status, json: async () => value };
   };
   // `new Option(text, value)` as a select's entry.
-  const Option = function (text, value) { return Object.assign(new FakeElement('option'), { textContent: text, value, disabled: false }); };
-  const context = vm.createContext({ document, Node: FakeElement, Option, fetch, location: { hash: '', pathname: '/' }, history: { pushState() {} }, addEventListener() {},
+  const Option = function (text, value) { return Object.assign(new PageElement('option'), { textContent: text, value, disabled: false }); };
+  const context = vm.createContext({ document, Node: PageElement, Option, fetch, location: { hash: '', pathname: '/' }, history: { pushState() {} }, addEventListener() {},
     matchMedia: media => ({ media, matches: false, addEventListener() {} }),
     setInterval: () => 0, clearInterval() {}, setTimeout, clearTimeout, URL, URLSearchParams, AbortController, console });
   context.window = context;

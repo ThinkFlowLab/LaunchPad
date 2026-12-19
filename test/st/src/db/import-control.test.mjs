@@ -1,6 +1,6 @@
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { digest } from '../../../../dist/core/security.js';
@@ -12,18 +12,23 @@ import { testDatabase } from '../../../fixtures/postgres.mjs';
 import { openStore, storeDatabase } from '../../../fixtures/store.mjs';
 import { randomBytes } from 'node:crypto';
 
-// The fixed sample (test/fixtures/import/control-sample.sql) imported into a database with every control migration.
-async function setup(t, { clean = false } = {}) {
-  const directory = mkdtempSync(join(tmpdir(), 'import-control-'));
-  t.after(() => rmSync(directory, { recursive: true, force: true }));
-  const source = join(directory, 'control.sqlite'), sqlite = new DatabaseSync(source);
-  sqlite.exec(readFileSync(new URL('../../../fixtures/import/control-sample.sql', import.meta.url), 'utf8'));
+const controlSampleSql = readFileSync(new URL('../../../fixtures/import/control-sample.sql', import.meta.url), 'utf8');
+let templateDir;
+const templatePaths = {};
+function sampleTemplate(clean) {
+  const key = clean ? 'clean' : 'raw';
+  if (templatePaths[key]) return templatePaths[key];
+  templateDir ??= mkdtempSync(join(tmpdir(), 'import-control-tpl-'));
+  const target = join(templateDir, `${key}.sqlite`), sqlite = new DatabaseSync(target);
+  sqlite.exec('PRAGMA synchronous = OFF; PRAGMA journal_mode = MEMORY');
+  if (clean) sqlite.exec('PRAGMA foreign_keys = OFF');
+  sqlite.exec('BEGIN');
+  sqlite.exec(controlSampleSql);
   // Diagnostic conversions intentionally exercise bad rows. Cutover tests keep a coherent subset.
   if (clean) {
     const keep = new Set(['settings', 'identity_migrations', 'users', 'principals', 'accounts', 'repositories', 'tasks',
       'task_records', 'task_history', 'task_logs', 'task_runs', 'notification_subscriptions', 'channel_result_cursor',
       'external_clients', 'external_event_cursors']);
-    sqlite.exec('PRAGMA foreign_keys = OFF');
     for (const { name } of sqlite.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'").all())
       if (!keep.has(name)) sqlite.exec(`DELETE FROM "${name}"`);
     sqlite.exec(`DELETE FROM settings WHERE key IN ('feedback_box','project_tools.quota_gb');
@@ -33,7 +38,18 @@ async function setup(t, { clean = false } = {}) {
       DELETE FROM external_clients WHERE id='client-orphan';
       DELETE FROM external_event_cursors WHERE client_id='client-orphan';`);
   }
+  sqlite.exec('COMMIT');
   sqlite.close();
+  return templatePaths[key] = target;
+}
+after(() => { if (templateDir) rmSync(templateDir, { recursive: true, force: true }); });
+
+// The fixed sample (test/fixtures/import/control-sample.sql) imported into a database with every control migration.
+async function setup(t, { clean = false } = {}) {
+  const directory = mkdtempSync(join(tmpdir(), 'import-control-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const source = join(directory, 'control.sqlite');
+  copyFileSync(sampleTemplate(clean), source);
   const { url, drop } = await testDatabase(null);
   const db = new Database({ url, applicationName: 'import-test', log: () => {} });
   t.after(async () => { await db.close(); await drop(); });

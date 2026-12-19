@@ -30,7 +30,7 @@ import { deleteUser } from '../../dist/identity/users.js';
 import { oldRow } from '../../dist/tasks/repo/shape.js';
 import { taskChanged, taskCreated } from '../../dist/tasks/repo/tasks.js';
 import { traceOperation, tracePublication } from '../../dist/tasks/trace.js';
-import { testDatabase } from './postgres.mjs';
+import { closeTestDatabasePools, testDatabase } from './postgres.mjs';
 import { copiesIn, identityCopies, loadCopies, registerStoreDatabase, withCopies } from './identity-copies.mjs';
 
 const files = new Map(), open = new Set(), openPaths = new Map();
@@ -44,7 +44,12 @@ const releasing = new Map();
 // still has it open: nothing can open that file again.
 async function dropOrphans() {
   for (const [path, target] of files) {
-    if (openPaths.has(path) || existsSync(dirname(path))) continue;
+    if (existsSync(dirname(path))) continue;
+    // Wait for a synchronous store.close() whose directory was already removed so the released slot database can be
+    // recycled immediately instead of racing into an overflow clone.
+    const pending = releasing.get(path);
+    if (pending?.size) await Promise.all([...pending]);
+    if (openPaths.has(path)) continue;
     files.delete(path);
     await target.drop().catch(() => {});
   }
@@ -58,7 +63,10 @@ const warnMockedTimers = () => {
 
 if (process.env.NODE_TEST_CONTEXT || /\.test\.m?js$/.test(process.argv[1] ?? '')) {
   const { after } = await import('node:test');
-  after(async () => { for (const entry of [...open]) await entry.release(); });
+  after(async () => {
+    for (const entry of [...open]) await entry.release();
+    await closeTestDatabasePools();
+  });
 }
 
 /** `options` are the Store options other than the database. */

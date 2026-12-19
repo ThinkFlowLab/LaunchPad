@@ -181,6 +181,11 @@ test('running container CLI conversation turns protect their activeCliVersions a
   await interruptRuns(f.store);
   assert.equal(copyGet(f.store, 'SELECT state FROM role_conversation_turns').state,'running','another process may still hold the live lease');
   await f.store.pg.sql`UPDATE role_conversations SET lease_until=0 WHERE id=${f.source.id}`;
+  // Let the live owner observe its expired lease and unwind before startup recovery runs; its lease-fenced cleanup
+  // leaves the turn running, and waiting avoids its FOR UPDATE OF c lock causing SKIP LOCKED to skip this row.
+  f.releaseStall();
+  await running.catch(()=>{});
+  assert.equal(copyGet(f.store, 'SELECT state FROM role_conversation_turns').state,'running');
   await interruptRuns(f.store);
   const turn=copyGet(f.store, 'SELECT * FROM role_conversation_turns');
   const conv=copyGet(f.store, 'SELECT * FROM role_conversations WHERE id=?',f.source.id);
@@ -188,8 +193,6 @@ test('running container CLI conversation turns protect their activeCliVersions a
   assert.equal(conv.lease,null);
   assert.equal(conv.lease_until,0);
   assert.deepEqual(await activeCliVersions(f.store,'claude_code'),[]);
-  f.releaseStall();
-  await running.catch(()=>{});
 });
 
 // web_read follows the project computer's internet egress (LocalManager computers have it); a conversation without a

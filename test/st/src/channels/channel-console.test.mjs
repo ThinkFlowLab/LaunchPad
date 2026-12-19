@@ -272,12 +272,13 @@ test('platform managers read another owner’s complete private history across a
 // What the page decides, counted on the page's own side: a slow fixture cannot hide a lookup it started, and a redraw
 // that starts none leaves the number where it was.
 const nameLookups = page => page.run('globalThis.__nameLookups.length');
+const pendingLookups = page => page.run('channelNameRequests.size');
 const settle = async page => {
   let last = -1, quiet = 0;
   while (quiet < 5) {
     await new Promise(resolve => setTimeout(resolve, 10));
     const now = nameLookups(page);
-    if (now === last) quiet += 1; else { quiet = 0; last = now; }
+    if (now === last && pendingLookups(page) === 0) quiet += 1; else { quiet = 0; last = now; }
   }
   return last;
 };

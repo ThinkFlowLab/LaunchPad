@@ -148,8 +148,12 @@ export const identityCopies = {
   ...automationCopies,
 };
 
-/** The copies `sql` names. */
-export const copiesIn = sql => Object.keys(identityCopies).filter(table => new RegExp(`\\b${table}\\b`, 'i').test(sql));
+/** The copies `sql` names, matched once via token extraction instead of compiling hundreds of RegExps per call. */
+const copyTableOrder = Object.keys(identityCopies);
+export const copiesIn = sql => {
+  const tokens = new Set(sql.toLowerCase().match(/[a-z0-9_]+/g));
+  return copyTableOrder.filter(table => tokens.has(table));
+};
 
 // A PostgreSQL value as the old SQLite column held it.
 const old = value => value === null || value === undefined ? null : typeof value === 'boolean' ? (value ? 1 : 0)
@@ -162,6 +166,8 @@ export const readCopies = (pg, tables) => Promise.all(tables.map(async table => 
 /** The rows of `tables` in the old shape, read in the caller's PostgreSQL transaction or a snapshot of their own. */
 export async function loadCopies(store, tables) {
   if (!tables.length) return new Map();
+  // A single-table read outside an active transaction is already a consistent snapshot without BEGIN/COMMIT round-trips.
+  if (!store.pg.inTransaction && tables.length === 1) return new Map(await readCopies(store.pg.sql, tables));
   return new Map(await store.pg.transaction(pg => readCopies(pg, tables), { isolation: 'repeatable read', readOnly: true }));
 }
 
@@ -189,7 +195,7 @@ export function loadCopiesNow(store, tables) {
  * Runs `fn` synchronously in a test-only in-memory SQLite database populated from `loaded`. `fn` may change them; the
  * rows they held before and after are returned next to its result, for `seed` to write back what changed.
  */
-export function withCopies(loaded, fn) {
+export function withCopies(loaded, fn, trackChanges = true) {
   const db = new DatabaseSync(':memory:');
   try {
     for (const [table, rows] of loaded) {
@@ -199,6 +205,7 @@ export function withCopies(loaded, fn) {
         VALUES(${columns.map(() => '?').join(',')})`);
       for (const row of rows) insert.run(...columns.map(column => row[column]));
     }
+    if (!trackChanges) return { result: fn(db) };
     const rows = () => new Map([...loaded.keys()].map(table => [table, db.prepare(`SELECT * FROM "${table}"`).all()]));
     const before = rows(), result = fn(db);
     return { result, before, after: rows() };
@@ -207,11 +214,11 @@ export function withCopies(loaded, fn) {
 
 /** The first row `sql` reads, with the identity tables it names read from PostgreSQL in their old shapes. */
 export function copyGet(store, sql, ...params) {
-  return withCopies(loadCopiesNow(store, copiesIn(sql)), db => db.prepare(sql).get(...params)).result;
+  return withCopies(loadCopiesNow(store, copiesIn(sql)), db => db.prepare(sql).get(...params), false).result;
 }
 /** Every row `sql` reads, as copyGet. */
 export function copyAll(store, sql, ...params) {
-  return withCopies(loadCopiesNow(store, copiesIn(sql)), db => db.prepare(sql).all(...params)).result;
+  return withCopies(loadCopiesNow(store, copiesIn(sql)), db => db.prepare(sql).all(...params), false).result;
 }
 /** copyAll and copyGet once the audit rows the store writes in the background (Store.audit outside a transaction) are written. */
 export async function auditAll(store, sql, ...params) { await store.auditWritten(); return copyAll(store, sql, ...params); }

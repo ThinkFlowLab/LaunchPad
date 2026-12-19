@@ -32,7 +32,10 @@ async function setup(t, fill) {
   const directory = mkdtempSync(join(tmpdir(), 'import-manager-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const source = join(directory, 'manager.sqlite'), sqlite = new DatabaseSync(source);
-  sqlite.exec(schema); fill(sqlite); sqlite.close();
+  sqlite.exec('PRAGMA synchronous = OFF; PRAGMA journal_mode = MEMORY; BEGIN');
+  sqlite.exec(schema); fill(sqlite);
+  sqlite.exec('COMMIT');
+  sqlite.close();
   const { url, drop } = await testDatabase(null, { target: 'manager' });
   const db = new Database({ url, applicationName: 'import-test', log: () => {} });
   t.after(async () => { await db.close(); await drop(); });
