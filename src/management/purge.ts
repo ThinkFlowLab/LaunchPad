@@ -4,7 +4,7 @@ import { removeFeedbackFile } from '../feedback/storage.js';
 import { managementTurnStates, messagesChanged } from './repo.js';
 
 // What a conversation's deletion removes, in one place, used by every entry point that deletes a management
-// conversation: the console's DELETE (#56) and a channel history clean (src/channels/ledger.ts). Both remove the same
+// conversation: the console's DELETE (#56) and a channel history clean (src/channels/history-cleanup.ts). Both remove the same
 // derived content, so neither can leave behind what the other took away.
 //
 // The rows go in the caller's transaction; what a row points at on disk (trajectory files, tool result files, feedback

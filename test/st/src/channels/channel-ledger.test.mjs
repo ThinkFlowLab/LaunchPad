@@ -272,6 +272,23 @@ test('local pagination searches decrypted safe text and metadata, hides sensitiv
   assert.ok((await ledger.query(chat.id)).gaps.some(g => g.reason === 'retention'));
 });
 
+test('history cleanup rejects invalid cutoffs and stale revisions without advancing retention or clearing chat data', async t => {
+  const { store, ledger, chat } = await fixture(t);
+  await ledger.merge(chat, message('old', 10), 'live');
+  await seed(store, 'INSERT INTO channel_chat_summaries VALUES(?,1,1,10,?, ?,?)', chat.id, 'old', '[]', 'sealed-placeholder');
+  const state = () => channelGet(store, 'SELECT revision,context_revision,retained_after FROM channel_chats WHERE id=?', chat.id);
+  const original = await state();
+
+  for (const before of [-1, 10.5, Number.MAX_SAFE_INTEGER]) {
+    await assert.rejects(ledger.cleanup(chat.id, before, original.revision), { status: 400, code: 'channel_retention_invalid' });
+  }
+  await assert.rejects(ledger.cleanup(chat.id, 100, original.revision - 1), { status: 409, code: 'channel_revision_conflict' });
+
+  assert.deepEqual(await state(), original);
+  assert.deepEqual((await ledger.query(chat.id)).messages.map(row => row.message_id), ['old']);
+  assert.equal((await channelGet(store, 'SELECT count(*) n FROM channel_chat_summaries WHERE chat_id=?', chat.id)).n, 1);
+});
+
 test('a failure inside cleanup rolls the rows back and keeps the selected conversations\' trajectory files on disk', async t => {
   const { store, ledger, chat } = await fixture(t);
   await ledger.merge(chat, message('old', 10), 'live');
