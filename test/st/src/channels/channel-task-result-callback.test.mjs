@@ -16,7 +16,7 @@ import { safeShutdown } from '../../../../dist/maintenance/safe-shutdown.js';
 import { replyChatCompletion } from '../../../fixtures/openai-sse.mjs';
 
 import { seed } from '../../../fixtures/store.mjs';
-import { copyAll, copyGet } from '../../../fixtures/identity-copies.mjs';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 import { channelAll, channelGet, channelRun } from '../../../../dist/channels/repo.js';
 const contract = {
   goal: '修复飞书群任务回传与 PR 链接提取问题',
@@ -25,11 +25,11 @@ const contract = {
   endpoint: 'report',
 };
 const repo101 = 'agent-test-zone/admin-fixture-101';
-// The timeline row of a delivery is written once its SQLite state has committed; drain waits for it.
-const deliveries = async (f, taskId) => {
-  await f.service.drain();
-  return copyAll(f.h.store, "SELECT data FROM task_history WHERE task_id=? AND type='channel_result_delivery' ORDER BY id", taskId).map(r => JSON.parse(r.data));
-};
+// The result row can be visible before its after-commit hook queues the timeline write.
+const deliveries = (f, taskId, state) => until(async () => {
+  const rows = await f.h.store.pg.sql`SELECT data FROM task_history WHERE task_id=${taskId} AND type='channel_result_delivery' ORDER BY id`;
+  return rows.map(row => JSON.parse(row.data));
+}, history => history.some(entry => entry.state === state));
 const resultRows = async (f, taskId) =>
   (await channelAll(f.h.store, 'SELECT * FROM channel_task_results WHERE task_id=? ORDER BY id', taskId));
 const extractCallbackPayload = requestText => {
@@ -176,7 +176,7 @@ test('group-delegated generic task completion wakes group assistant with structu
   assert.equal(round2Payload.previous_posted_count, 1);
   assert.equal(f.wire.sent.length, sentBeforeRound2, 'stay_silent must not post to Feishu');
   await until(async () => (await channelGet(f.h.store, 'SELECT sequence FROM channel_result_cursor')).sequence >= secondEvent.id);
-  assert.ok((await deliveries(f, taskId)).some(d => d.state === 'silent' && d.phase === 'assistant'));
+  assert.ok((await deliveries(f, taskId, 'silent')).some(d => d.state === 'silent' && d.phase === 'assistant'));
 });
 
 test('group assistant callback supports set_feishu_card and deduplicates duplicate result rows & restart replays', async t => {
@@ -294,7 +294,7 @@ test('model failures degrade gracefully to concise structured card with PR/Issue
   assert.match(text401, /Issue：\[https:\/\/github\.com\/agent-test-zone\/admin-fixture-101\/issues\/1827\]/);
   const row401 = await until(async () => (await resultRows(f, task401))[0], r => r && r.state === 'delivered');
   assert.equal(row401.attempts, 1, 'permanent model error degrades immediately without extra retry');
-  const hist401 = await deliveries(f, task401);
+  const hist401 = await deliveries(f, task401, 'delivered');
   assert.ok(hist401.some(h => h.state === 'fallback' && h.error_code === 'model_authentication_failed'));
   assert.ok(hist401.some(h => h.state === 'delivered'));
 
@@ -319,7 +319,7 @@ test('model failures degrade gracefully to concise structured card with PR/Issue
   assert.equal(emptyCalls, 2, 'must retry once before degrading');
   const rowEmpty = await until(async () => (await resultRows(f, taskEmpty))[0], r => r && r.state === 'delivered');
   assert.equal(rowEmpty.attempts, 2);
-  assert.ok((await deliveries(f, taskEmpty)).some(h => h.state === 'fallback' && h.error_code === 'conversation_reply_invalid'));
+  assert.ok((await deliveries(f, taskEmpty, 'fallback')).some(h => h.state === 'fallback' && h.error_code === 'conversation_reply_invalid'));
 });
 
 test('safe shutdown pauses a running group task-result callback without degrading, then resumes and delivers once (#1463, #1544)', async t => {
