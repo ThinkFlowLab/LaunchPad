@@ -134,9 +134,11 @@ test.describe('computer-defaults', () => {
       await defaults.getByRole('button', { name: '保存', exact: true }).click();
       await expect(defaults).toContainText('已保存：新建的虚拟电脑立即使用，已有的在空闲时重建');
       expect(await projects.resourceDefaults()).toEqual({ cpus: 4, memory_mb: 8192, pids: 1024, tmp_mb: 4096 });
-      // Saving reconciles at once; no task runs on 101, so it is rebuilt with the new defaults.
-      await expect.poll(() => [host()?.NanoCpus, host()?.Memory]).toEqual([4e9, 8192 * mib]);
-      expect((await projects.describe('101')).computer.resources_pending).toBe(false);
+      // Docker exposes the replacement before the manager commits its applied resources.
+      await expect.poll(async () => {
+        const config = host();
+        return [config?.NanoCpus, config?.Memory, (await projects.describe('101')).computer.resources_pending];
+      }).toEqual([4e9, 8192 * mib, false]);
 
       // The manager can apply the defaults before the control plane finishes the refresh and accepts another operation.
       await expect.poll(async () => (await admin('/api/environments/101')).value.environment.operation_pending).toBe(false);
