@@ -969,6 +969,7 @@ export async function pruneChannelEventHistory(store: Store, nowMs = Date.now())
   const deliveryCutoff = nowMs - CHANNEL_EVENT_LIMITS.delivery_retention_ms;
   await store.pg.sql`DELETE FROM channel_event_feed WHERE created_at < ${feedCutoff}`;
   await store.pg.sql`DELETE FROM channel_event_task_queue WHERE state <> 'pending' AND created_at < ${queueCutoff}`;
+  await store.pg.sql`DELETE FROM channel_event_semantic_usage WHERE updated_at < ${deliveryCutoff}`;
   await store.pg.sql`DELETE FROM channel_event_deliveries d
     WHERE d.created_at < ${deliveryCutoff}
       AND d.state NOT IN ('pending_semantic', 'pending', 'running')

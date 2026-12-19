@@ -751,6 +751,34 @@ test('F5 busy requeue preserves cooldown, F8 task-queue retries and recovers pro
   assert.equal(deliveredAfterBusy.state, 'delivered', deliveredAfterBusy.error || deliveredAfterBusy.reason);
   await f.service.eventSubscriptions.drain();
 
+  // F10: Insert 501 feed events across project 101 in one statement -> preview_dry_run scans the NEWEST 500
+  // (truncated=true, scanned_events=500, sample_matches[0] is #501, oldest #1 excluded).
+  await f.h.store.pg.sql`DELETE FROM channel_event_feed WHERE project_id='101' AND event_type='issue.labeled'`;
+  const baseTs = now - 600_000;
+  await f.h.store.pg.sql`INSERT INTO channel_event_feed (event_key, project_id, event_type, dedup_key, payload, created_at)
+    SELECT 'gh:issue.labeled:101:bulk-' || g,
+           '101',
+           'issue.labeled',
+           'issue:' || g || ':labeled',
+           json_build_object('repository', 'agent-test-zone/admin-fixture-101', 'title', 'Bulk Issue #' || g, 'labels', json_build_array('bug'))::text,
+           ${baseTs}::bigint + g::bigint * 1000
+    FROM generate_series(1, 501) AS g`;
+
+  const bulkPreview = await f.admin('/api/channels/chats/' + dm.id + '/event-subscriptions/preview', 'POST', {
+    projects: ['agent-test-zone/admin-fixture-101'],
+    events: ['issue.labeled'],
+    filters: { labels_any: ['bug'] },
+  });
+  assert.equal(bulkPreview.status, 201, JSON.stringify(bulkPreview.value));
+  assert.equal(bulkPreview.value.truncated, true, '501 events must mark preview truncated=true');
+  assert.equal(bulkPreview.value.scanned_events, 500);
+  assert.equal(bulkPreview.value.stage1_matched, 500);
+  assert.equal(bulkPreview.value.sample_matches[0].dedup_key, 'issue:501:labeled', 'preview must scan newest 500 events, not oldest 500');
+  assert.ok(!bulkPreview.value.sample_matches.some(m => m.dedup_key === 'issue:1:labeled'));
+
+  // Stop background ChannelService polling so direct channel_event_task_queue assertions below are 100% deterministic.
+  await f.service.close();
+
   // F8: channel_event_task_queue retries with backoff on emitTask failure, marks failed at attempt cap,
   // and recover() resets stale `processing` rows left by a process crash back to `pending`.
   const nowIso = new Date(now).toISOString();
@@ -810,31 +838,6 @@ test('F5 busy requeue preserves cooldown, F8 task-queue retries and recovers pro
   const [exhaustedQ] = await f.h.store.pg.sql`SELECT state, attempts FROM channel_event_task_queue WHERE task_id='task-f8-retry' ORDER BY id DESC LIMIT 1`;
   assert.equal(exhaustedQ.state, 'failed');
   assert.equal(Number(exhaustedQ.attempts), 5);
-
-  // F10: Insert 501 feed events across project 101 in one statement -> preview_dry_run scans the NEWEST 500
-  // (truncated=true, scanned_events=500, sample_matches[0] is #501, oldest #1 excluded).
-  await f.h.store.pg.sql`DELETE FROM channel_event_feed WHERE project_id='101' AND event_type='issue.labeled'`;
-  const baseTs = now - 600_000;
-  await f.h.store.pg.sql`INSERT INTO channel_event_feed (event_key, project_id, event_type, dedup_key, payload, created_at)
-    SELECT 'gh:issue.labeled:101:bulk-' || g,
-           '101',
-           'issue.labeled',
-           'issue:' || g || ':labeled',
-           json_build_object('repository', 'agent-test-zone/admin-fixture-101', 'title', 'Bulk Issue #' || g, 'labels', json_build_array('bug'))::text,
-           ${baseTs}::bigint + g::bigint * 1000
-    FROM generate_series(1, 501) AS g`;
-
-  const bulkPreview = await f.admin('/api/channels/chats/' + dm.id + '/event-subscriptions/preview', 'POST', {
-    projects: ['agent-test-zone/admin-fixture-101'],
-    events: ['issue.labeled'],
-    filters: { labels_any: ['bug'] },
-  });
-  assert.equal(bulkPreview.status, 201, JSON.stringify(bulkPreview.value));
-  assert.equal(bulkPreview.value.truncated, true, '501 events must mark preview truncated=true');
-  assert.equal(bulkPreview.value.scanned_events, 500);
-  assert.equal(bulkPreview.value.stage1_matched, 500);
-  assert.equal(bulkPreview.value.sample_matches[0].dedup_key, 'issue:501:labeled', 'preview must scan newest 500 events, not oldest 500');
-  assert.ok(!bulkPreview.value.sample_matches.some(m => m.dedup_key === 'issue:1:labeled'));
 });
 
 test('Slice 2 group Stage 2 semantic filter reuses group model tool-free, filters non-matches, and delivers matches read-only', async t => {
@@ -1170,4 +1173,198 @@ test('Slice 2 enforces daily semantic budget fail-closed, malformed JSON fail-cl
   assert.ok(noModelPreview.value.stage1_matched >= 1);
   assert.equal(noModelPreview.value.semantic_evaluated, 0);
   assert.ok(noModelPreview.value.warnings.some(w => w.code === 'channel_service_model_not_configured'));
+});
+
+test('Slice 2 F1/F2/F3 regressions: immutable cross-midnight & edit-proof semantic budget, Stage 3 semantic bypass guard, and preview circuit breaker', async t => {
+  // 2026-12-19 23:30 Asia/Shanghai == 2026-12-19T15:30:00Z (inside 23:00-08:00 quiet defer window)
+  let now = Date.parse('2026-12-19T15:30:00Z');
+  const f = await channelFixture(t, { channels: { clock: () => now } });
+  await repositoryAssistant(f);
+  const group = await boundGroup(f, ['101']);
+
+  // F1a: Event evaluated on Day D (2026-12-19 23:30 Asia/Shanghai) and deferred across midnight to Day D+1 (08:00)
+  // must charge Day D (20261219) ONLY, never double-charging Day D+1 (20261220) after Stage 3 overwrites deliveries.day!
+  const midnightSub = (await f.admin('/api/channels/chats/' + group.id + '/event-subscriptions', 'POST', {
+    name: '跨午夜预算测试',
+    prompt: '简报。',
+    match_prompt: '只匹配告警',
+    projects: ['agent-test-zone/admin-fixture-101'],
+    events: ['issue.opened'],
+    timezone: 'Asia/Shanghai',
+    quiet_start: '23:00',
+    quiet_end: '08:00',
+    quiet_policy: 'defer',
+    max_semantic_evals_per_day: 1,
+  })).value.subscription;
+
+  await ingestWebhookChannelEvent(f.h.store, '101', 'issues', {
+    action: 'opened',
+    issue: { number: 601, title: 'Late night alert', state: 'open', labels: [], user: { login: 'u' }, html_url: 'https://github.com/agent-test-zone/admin-fixture-101/issues/601' },
+  }, 'deliv-601', { now });
+
+  let semanticCalls = 0;
+  f.modelState.respond = async (body, res) => {
+    const sys = String(body.messages?.[0]?.content ?? '');
+    if (sys.includes('binary event relevance classifier')) {
+      semanticCalls++;
+      replyChatCompletion(res, { role: 'assistant', content: JSON.stringify({ match: true, reason: '夜间告警命中' }) }, { stream: Boolean(body.stream), usage: { prompt_tokens: 10, completion_tokens: 5 } });
+      return;
+    }
+    replyChatCompletion(res, { role: 'assistant', content: '已汇总告警。' }, { stream: Boolean(body.stream), usage: { prompt_tokens: 20, completion_tokens: 8 } });
+  };
+
+  // Day D 23:30: Stage 2 runs and promotes #601 to pending (deliver_after = 2026-12-20 08:00 Asia/Shanghai).
+  await f.service.eventSubscriptions.tick();
+  const row601Pending = await until(
+    async () => (await deliveries(f, midnightSub.id)).find(r => r.dedup_key === 'issue:601:opened'),
+    d => d && d.state === 'pending',
+  );
+  await f.service.eventSubscriptions.drain();
+  assert.equal(semanticCalls, 1);
+
+  // Advance to Day D+1 08:05 Asia/Shanghai (2026-12-20T00:05:00Z): Stage 3 delivers #601 and stamps deliveries.day = 20261220.
+  now = Date.parse('2026-12-20T00:05:00Z');
+  await f.service.eventSubscriptions.tick();
+  const row601Delivered = await until(
+    async () => (await deliveries(f, midnightSub.id)).find(r => r.dedup_key === 'issue:601:opened'),
+    d => d && d.state === 'delivered',
+  );
+  await f.service.eventSubscriptions.drain();
+  assert.equal(Number(row601Delivered.day), 20261220);
+
+  // Now emit #602 on Day D+1 (08:06 Asia/Shanghai): Day D+1 has its own fresh budget of 1 -> MUST be evaluated (NOT suppressed)!
+  now = Date.parse('2026-12-20T00:06:00Z');
+  await ingestWebhookChannelEvent(f.h.store, '101', 'issues', {
+    action: 'opened',
+    issue: { number: 602, title: 'Morning alert on day D+1', state: 'open', labels: [], user: { login: 'u' }, html_url: 'https://github.com/agent-test-zone/admin-fixture-101/issues/602' },
+  }, 'deliv-602', { now });
+  await f.service.eventSubscriptions.tick();
+  await until(async () => {
+    const row = (await deliveries(f, midnightSub.id)).find(r => r.dedup_key === 'issue:602:opened');
+    return row && row.state !== 'pending_semantic';
+  });
+  await f.service.eventSubscriptions.drain();
+  const row602 = (await deliveries(f, midnightSub.id)).find(r => r.dedup_key === 'issue:602:opened');
+  assert.notEqual(row602.reason, 'semantic_budget_exceeded', 'yesterday deferred event must NOT consume Day D+1 semantic budget');
+  assert.equal(semanticCalls, 2);
+
+  await f.admin('/api/channels/event-subscriptions/' + midnightSub.id, 'PATCH', {
+    expected_revision: midnightSub.revision,
+    enabled: false,
+  });
+
+  // F1b: Editing match_prompt on Day D+1 after consuming the 1 daily eval must NOT reset semantic budget.
+  const editBudgetSub = (await f.admin('/api/channels/chats/' + group.id + '/event-subscriptions', 'POST', {
+    name: '编辑不重置预算测试',
+    prompt: '简报。',
+    match_prompt: '初版条件',
+    projects: ['agent-test-zone/admin-fixture-101'],
+    events: ['issue.opened'],
+    aggregate_ms: 300_000,
+    max_semantic_evals_per_day: 1,
+  })).value.subscription;
+
+  await ingestWebhookChannelEvent(f.h.store, '101', 'issues', {
+    action: 'opened',
+    issue: { number: 603, title: 'Edit budget probe', state: 'open', labels: [], user: { login: 'u' }, html_url: 'https://github.com/agent-test-zone/admin-fixture-101/issues/603' },
+  }, 'deliv-603', { now: now + 1000 });
+
+  const callsBefore603 = semanticCalls;
+  await f.service.eventSubscriptions.tick();
+  await until(async () => {
+    const row = (await deliveries(f, editBudgetSub.id)).find(r => r.dedup_key === 'issue:603:opened');
+    return row && row.state === 'pending';
+  });
+  await f.service.eventSubscriptions.drain();
+  assert.equal(semanticCalls, callsBefore603 + 1);
+
+  // Edit match_prompt -> moves #603 back to pending_semantic with reason=NULL, but channel_event_semantic_usage already has 1/1!
+  const editedSub = (await f.admin('/api/channels/event-subscriptions/' + editBudgetSub.id, 'PATCH', {
+    expected_revision: editBudgetSub.revision,
+    match_prompt: '新版条件',
+  })).value.subscription;
+  await f.service.eventSubscriptions.tick();
+  const row603AfterEdit = await until(
+    async () => (await deliveries(f, editedSub.id)).find(r => r.dedup_key === 'issue:603:opened'),
+    d => d && d.state !== 'pending_semantic',
+  );
+  await f.service.eventSubscriptions.drain();
+  assert.equal(row603AfterEdit.state, 'suppressed');
+  assert.equal(row603AfterEdit.reason, 'semantic_budget_exceeded');
+  assert.equal(semanticCalls, callsBefore603 + 1, 'editing match_prompt must NOT allow re-evaluation beyond daily semantic budget');
+
+  await f.admin('/api/channels/event-subscriptions/' + editedSub.id, 'PATCH', {
+    expected_revision: editedSub.revision,
+    enabled: false,
+  });
+
+  // F2: Stage 3 defense-in-depth — a stale un-migrated pending row (subscription_revision < currentRev without semantic pass)
+  // must be routed back to pending_semantic instead of bypassing Stage 2 and waking the assistant!
+  const f2Sub = (await f.admin('/api/channels/chats/' + group.id + '/event-subscriptions', 'POST', {
+    name: 'F2 绕过防护测试',
+    prompt: '简报。',
+    match_prompt: '只匹配核心崩溃',
+    projects: ['agent-test-zone/admin-fixture-101'],
+    events: ['issue.opened'],
+    aggregate_ms: 0,
+    max_semantic_evals_per_day: 5,
+  })).value.subscription;
+
+  await ingestWebhookChannelEvent(f.h.store, '101', 'issues', {
+    action: 'opened',
+    issue: { number: 604, title: 'Irrelevant doc typo', state: 'open', labels: [], user: { login: 'u' }, html_url: 'https://github.com/agent-test-zone/admin-fixture-101/issues/604' },
+  }, 'deliv-604', { now: now + 2000 });
+  await f.service.eventSubscriptions.fanOut();
+  // Simulate a stale pending row from an older revision (before match_prompt was added) with deliver_after <= now.
+  await seed(
+    f.h.store,
+    "UPDATE channel_event_deliveries SET state='pending', reason=NULL, subscription_revision=0, deliver_after=? WHERE subscription_id=? AND dedup_key='issue:604:opened'",
+    now,
+    f2Sub.id,
+  );
+  let f2Stage3Woken = false;
+  f.modelState.respond = async (body, res) => {
+    const sys = String(body.messages?.[0]?.content ?? '');
+    if (sys.includes('binary event relevance classifier')) {
+      replyChatCompletion(res, { role: 'assistant', content: JSON.stringify({ match: false, reason: '非核心崩溃' }) }, { stream: Boolean(body.stream), usage: { prompt_tokens: 10, completion_tokens: 5 } });
+      return;
+    }
+    f2Stage3Woken = true;
+    replyChatCompletion(res, { role: 'assistant', content: 'SHOULD NOT WAKE' }, { stream: Boolean(body.stream) });
+  };
+  await f.service.eventSubscriptions.tick();
+  await f.service.eventSubscriptions.tick();
+  const row604 = await until(
+    async () => (await deliveries(f, f2Sub.id)).find(r => r.dedup_key === 'issue:604:opened'),
+    d => d && d.state === 'filtered_semantic',
+  );
+  await f.service.eventSubscriptions.drain();
+  assert.equal(row604.state, 'filtered_semantic');
+  assert.equal(f2Stage3Woken, false, 'Stage 3 must NEVER deliver an unjudged stale pending row when match_prompt is active');
+
+  // F3: preview_dry_run short-circuits on consecutive model errors with semantic_preview_truncated warning instead of
+  // serially grinding through all 10 samples.
+  await f.h.store.pg.sql`DELETE FROM channel_event_feed WHERE project_id='101' AND event_type='issue.closed'`;
+  for (let i = 1; i <= 8; i++) {
+    await ingestWebhookChannelEvent(f.h.store, '101', 'issues', {
+      action: 'closed',
+      issue: { number: 700 + i, title: `Closed issue #${i}`, state: 'closed', labels: [], user: { login: 'u' }, html_url: `https://github.com/agent-test-zone/admin-fixture-101/issues/${700 + i}` },
+    }, `deliv-f3-${i}`, { now: now - (10 - i) * 1000 });
+  }
+  let previewCalls = 0;
+  f.modelState.respond = async (_body, res) => {
+    previewCalls++;
+    res.writeHead(500, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: { message: 'backend error' } }));
+  };
+  const brokenPreview = await f.admin('/api/channels/chats/' + group.id + '/event-subscriptions/preview', 'POST', {
+    projects: ['agent-test-zone/admin-fixture-101'],
+    events: ['issue.closed'],
+    match_prompt: '只匹配严重回归',
+  });
+  assert.equal(brokenPreview.status, 201, JSON.stringify(brokenPreview.value));
+  assert.equal(brokenPreview.value.stage1_matched, 8);
+  assert.ok(previewCalls < 8, `circuit breaker must stop before calling all 8 samples (got ${previewCalls})`);
+  assert.ok(brokenPreview.value.warnings.some(w => w.code === 'semantic_preview_truncated'), JSON.stringify(brokenPreview.value.warnings));
+  assert.equal(brokenPreview.value.estimated_triggers, 8, 'when all semantic samples fail via breaker, degrade gracefully to Stage 1 estimate');
 });
