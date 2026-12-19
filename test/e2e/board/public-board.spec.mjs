@@ -1,7 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { nextFrames } from '../helpers/settle.mjs';
 import { mkdir, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { calendarRuns, panoramaWorkflows, publicBoardFixture, scheduledNightly } from '../../fixtures/public-board-fixtures.mjs';
 
 test.use({ locale: 'zh-CN' });
@@ -335,8 +335,10 @@ test('custom static-site tabs support zero-intrusive ResizeObserver auto-height,
 
     // 2. Seed published static sites under board/apps/<slug>/ in the active snapshot.
     const [activeJob] = await f.h.store.pg.sql`SELECT active_path FROM public_board_jobs WHERE repository_id='101'`;
-    const plainDir = join(String(activeJob.active_path), 'board/apps/plain-docs');
-    const spaDir = join(String(activeJob.active_path), 'board/apps/prod-metrics');
+    const activePath = activeJob?.active_path;
+    expect(isAbsolute(activePath ?? ''), 'Board collection must publish a snapshot before seeding static sites').toBe(true);
+    const plainDir = join(activePath, 'board/apps/plain-docs');
+    const spaDir = join(activePath, 'board/apps/prod-metrics');
     await mkdir(join(plainDir, 'guide'), { recursive: true });
     await mkdir(spaDir, { recursive: true });
 
