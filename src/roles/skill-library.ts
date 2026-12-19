@@ -622,6 +622,69 @@ export async function syncBuiltinSkills(
   let created = 0, updated = 0, unchanged = 0;
   const skills: SkillSummary[] = [];
 
+  // Fast batch path for fresh databases (no existing built-in skills): registers every validated built-in skill in one
+  // transaction instead of N serial transactions + a full catalog reload query.
+  if (useDefaultCache && prepared.length > 0 && errors.length === 0) {
+    const batch = await store.pg.transaction(async sql => {
+      const lockKeys = prepared.map(item => `builtin-skill:${item.id}`).sort();
+      await sql`SELECT pg_advisory_xact_lock(hashtextextended(k, 0)) FROM unnest(${lockKeys}::text[]) AS k`;
+      const [existing] = await sql`SELECT 1 FROM skills WHERE scope_kind = 'builtin' LIMIT 1`;
+      if (existing) return null;
+      const now = nowIso();
+      const skillRows = prepared.map(item => ({
+        id: item.id,
+        scope_kind: 'builtin',
+        repository_id: null,
+        slug: item.slug,
+        origin: 'builtin',
+        name: item.validated.name,
+        description: item.validated.description,
+        latest_version: 1,
+        source_path: `skills/${item.slug}`,
+        created_at: now,
+        updated_at: now,
+        created_by: actor,
+        updated_by: actor,
+      }));
+      const versionRows = prepared.map(item => {
+        const sourceMeta: Record<string, unknown> = {
+          ...(imageTag ? { image_tag: imageTag } : {}),
+          ...(item.sourceRevision ? { source_revision: item.sourceRevision } : {}),
+        };
+        return {
+          skill_id: item.id,
+          version: 1,
+          name: item.validated.name,
+          description: item.validated.description,
+          content_hash: item.validated.content_hash,
+          files: JSON.stringify(item.validated.files),
+          file_count: item.validated.file_count,
+          total_bytes: item.validated.total_bytes,
+          source_meta: JSON.stringify(sourceMeta),
+          created_at: now,
+          created_by: actor,
+        };
+      });
+      const [insertedSkills, insertedVersions] = await Promise.all([
+        sql`INSERT INTO skills ${sql(skillRows)} RETURNING *`,
+        sql`INSERT INTO skill_versions ${sql(versionRows)} RETURNING *`,
+      ]);
+      return { insertedSkills, insertedVersions };
+    });
+    if (batch) {
+      const versionBySkill = new Map(batch.insertedVersions.map(v => [String(v.skill_id), oldRow(v)]));
+      const catalog = new Map<string, BuiltinSkillEntry>();
+      for (const rawSkill of batch.insertedSkills) {
+        const sRow = oldRow(rawSkill), vRow = versionBySkill.get(String(sRow.id))!;
+        const entry: BuiltinSkillEntry = { skill: toSkillSummary(sRow, vRow), version: toVersionDetail(vRow) };
+        catalog.set(String(sRow.id), entry);
+        skills.push(entry.skill);
+      }
+      builtinCatalogs.set(store, { generation: ++builtinCatalogGeneration, skills: catalog });
+      return { scanned, created: prepared.length, updated: 0, unchanged: 0, skills, errors };
+    }
+  }
+
   for (const item of prepared) {
     const sourceMeta: Record<string, unknown> = {
       ...(imageTag ? { image_tag: imageTag } : {}),

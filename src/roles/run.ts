@@ -29,7 +29,7 @@ import { resolveSkillBundleFile, skillSummariesFromFiles } from './skill-default
 import { materializeSkillSet, NATIVE_SKILL_HARNESSES, projectSkillMountReady, projectSkillScope, resolveSkillStoreRoot, type MaterializedSkillSet } from './skill-store.js';
 import type { PiRoleEnvironment } from '../agent/pi.js';
 import type { Row,Store } from '../storage/database.js';
-import { assertManagedTask, assertManagedExecution, assertTaskRole, managedTaskOrigin, roleTaskCaller, taskExecutor, taskAuthorizationFence, taskManagementTools, taskToolAllowed, withTaskPermissions } from '../tasks/management.js';
+import { allowedTaskTools, assertManagedTask, assertManagedExecution, assertTaskRole, managedTaskOrigin, roleTaskCaller, taskExecutor, taskAuthorizationFence, taskManagementTools, taskToolAllowed, withTaskPermissions } from '../tasks/management.js';
 import { collectTaskRoleResult, lockRuntimeTask, lockTaskRoleInstance, readRoleInstance, reserveRoleSequence, roleInstanceById, updateTaskRoleInstance } from './repo/runtime.js';
 import { TaskCommands } from '../tasks/commands.js';
 import { resolvePrincipalActor } from '../identity/authorization.js';
@@ -285,9 +285,8 @@ async function prepareRun<T>(spec:AgentSpec<T>,role:string,assignment:string|und
     await assertTaskRole(s,task,role,current);
     const reason=await checkRoleAuthority(s,task.repository_id,snapshot,governed(tool)?undefined:tool,direct,current);
     if(reason){denied(tool??null,reason);stop('role_authority_revoked','waiting_configuration',`${role}：${reason}`);}
-    if(tool&&!governed(tool)&&!await taskToolAllowed(s,task,role,tool)){denied(tool,'source_permission_ceiling');stop('role_authority_revoked','waiting_permission','源请求不允许此能力。');}
+    if(tool&&!governed(tool)&&!await taskToolAllowed(s,task,role,tool,current)){denied(tool,'source_permission_ceiling');stop('role_authority_revoked','waiting_permission','源请求不允许此能力。');}
   };
-  const permitted=async(names:readonly string[])=>{const out:string[]=[];for(const name of names)if(await taskToolAllowed(s,task,role,name))out.push(name);return out;};
   // Flat permissions filter every offered tool, including the submission tool.
   const allowedTools=snapshot.capability.tools;
   // grant_writes (#814) is a task-management tool of the project's controller only.
@@ -298,14 +297,15 @@ async function prepareRun<T>(spec:AgentSpec<T>,role:string,assignment:string|und
   const checkout=await taskCheckoutContext(s,task);
   const canAddProjectSecrets=checkout.trustedCheckout&&snapshot.kind!=='evaluator';
   const secretTools=task.repository_id?projectSecretTools(canAddProjectSecrets):[];
-  const roleHarnessAccess=harnessAccess(resolved.definition.permissions,Boolean(env.containerOptions?.egress),s.directory.project(String(task.repository_id))?.full_name??null,{read:await taskToolAllowed(s,task,role,'read_file'),write:await taskToolAllowed(s,task,role,'write_file'),commands:await taskToolAllowed(s,task,role,'run_command'),trustedCheckout:checkout.trustedCheckout,trustedAgentsMd:checkout.trustedAgentsMd,trustedClaudeMd:checkout.trustedClaudeMd});
+  const computerTools=await allowedTaskTools(s,task,role,['read_file','write_file','run_command']);
+  const roleHarnessAccess=harnessAccess(resolved.definition.permissions,Boolean(env.containerOptions?.egress),s.directory.project(String(task.repository_id))?.full_name??null,{read:computerTools.has('read_file'),write:computerTools.has('write_file'),commands:computerTools.has('run_command'),trustedCheckout:checkout.trustedCheckout,trustedAgentsMd:checkout.trustedAgentsMd,trustedClaudeMd:checkout.trustedClaudeMd});
   const roleSkillFiles=snapshot.skills?await readSkillFiles(s,task.repository_id,snapshot.skills):[];
   const skillStoreRoot=roleSkillFiles.length?resolveSkillStoreRoot(s):null;
   const skillSet:MaterializedSkillSet|null=roleSkillFiles.length&&skillStoreRoot?materializeSkillSet({root:skillStoreRoot,scope:projectSkillScope(String(task.repository_id)),files:roleSkillFiles}):null;
   const hasMountedRuntime=harness==='pi'?Boolean(env.pi??spec.pi):Boolean(env.containerOptions?.manager||spec.containerOptions?.manager||env.roleWorkspace||spec.roleWorkspace);
   const nativeSkillLoading=Boolean(skillSet&&NATIVE_SKILL_HARNESSES.has(harness)&&hasMountedRuntime&&roleHarnessAccess.fileTools!=='none'&&await projectSkillMountReady(s,String(task.repository_id)));
   const offeredTools=[...(spec.tools??[]).filter(t=>!taskManagementTools.some(m=>m.function.name===t.function.name)&&t.function.name!==SUBMIT_FEEDBACK_TOOL_NAME&&t.function.name!==webReadName&&!isProjectSecretToolName(t.function.name)),...managedTools,...(snapshot.skills&&!nativeSkillLoading?[skillTool]:[]),...feedbackTools,...(webRead?[webReadTool]:[]),...secretTools].filter(t=>governed(t.function.name)?spec.grants!(t.function.name)===true:!allowedTools||allowedTools.includes(t.function.name));
-  const sourceAllowed=new Set(await permitted(offeredTools.filter(t=>!governed(t.function.name)).map(t=>t.function.name)));
+  const sourceAllowed=await allowedTaskTools(s,task,role,offeredTools.filter(t=>!governed(t.function.name)).map(t=>t.function.name));
   const rawTools=offeredTools.filter(t=>governed(t.function.name)||sourceAllowed.has(t.function.name));
   const cmdConfigured=await configuredCommandTimeout(s,task,role),cmdBudget=cmdConfigured!==null?await resolveCommandTimeout(s,task,role,cmdConfigured):null;
   const tools=cmdBudget?rawTools.map(t=>t.function.name==='run_command'?retimeCommandTool(t,cmdBudget.defaultSeconds,cmdBudget.maxSeconds):t):rawTools;
@@ -396,7 +396,7 @@ async function prepareRun<T>(spec:AgentSpec<T>,role:string,assignment:string|und
       const actor=principal?resolvePrincipalActor(s,principal,null,task.repository_id):undefined;
       return roleTaskCaller(s,task.repository_id,role,{actor,conversation_id:origin?.conversation_id??undefined,source_message:origin?.source_message??undefined,
         allowed_capabilities:origin?.principal_capabilities?JSON.parse(origin.principal_capabilities):undefined,
-        source_task_id:task.id,source_run_id:b?.run_id,allowed_tools:snapshot.capability.tools?await permitted(snapshot.capability.tools):undefined,
+        source_task_id:task.id,source_run_id:b?.run_id,allowed_tools:snapshot.capability.tools?[...await allowedTaskTools(s,task,role,snapshot.capability.tools)]:undefined,
         guard:()=>{roleAuthorityNow(name);if(b)revokedStop(b);}});
      };
      const references=name==='delegate_role'?args?.refs:name==='delegate_roles'&&Array.isArray(args?.assignments)?args.assignments.flatMap((a:any)=>Array.isArray(a?.refs)?a.refs:[]):[];

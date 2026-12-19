@@ -78,47 +78,62 @@ interface Rows {
 async function read(sql: Queryable, wanted: readonly Part[], principals?: readonly string[]): Promise<Rows> {
   const rows: Rows = {}, has = (part: Part) => wanted.includes(part);
   let principalIds: string[] | undefined, userIds: string[] | undefined, refs: string[] | undefined;
+  const tasks: Promise<void>[] = [];
   if (principals) {
     // The closure over project delegations: a delegation counts only while its grantor holds what it delegated.
     const seen = new Set<string>(), all: DirectoryPrincipal[] = [], grants: DirectoryGrant[] = [];
     for (let frontier = [...new Set(principals)]; frontier.length;) {
       for (const id of frontier) seen.add(id);
-      all.push(...(await sql`SELECT * FROM principals WHERE id = ANY(${frontier}::text[]) ORDER BY id COLLATE "C"`).map(principalRow));
-      const found = (await sql`SELECT * FROM scoped_grants WHERE principal_id = ANY(${frontier}::text[]) ORDER BY id COLLATE "C"`).map(grantRow);
-      grants.push(...found);
-      frontier = [...new Set(found.map(g => g.grantor_id).filter((id): id is string => !!id && !seen.has(id)))];
+      const [foundPrincipals, foundGrants] = await Promise.all([
+        sql`SELECT * FROM principals WHERE id = ANY(${frontier}::text[]) ORDER BY id COLLATE "C"`,
+        sql`SELECT * FROM scoped_grants WHERE principal_id = ANY(${frontier}::text[]) ORDER BY id COLLATE "C"`,
+      ]);
+      all.push(...foundPrincipals.map(principalRow));
+      const mapped = foundGrants.map(grantRow);
+      grants.push(...mapped);
+      frontier = [...new Set(mapped.map(g => g.grantor_id).filter((id): id is string => !!id && !seen.has(id)))];
     }
     rows.principals = all; rows.grants = grants;
     principalIds = [...seen];
     userIds = all.map(p => p.user_id).filter((id): id is string => !!id);
     refs = [...new Set(grants.map(g => g.installation_ref).filter((ref): ref is string => !!ref))];
   } else {
-    if (has('principals')) rows.principals = (await sql`SELECT * FROM principals ORDER BY id COLLATE "C"`).map(principalRow);
-    if (has('grants')) rows.grants = (await sql`SELECT * FROM scoped_grants ORDER BY id COLLATE "C"`).map(grantRow);
+    if (has('principals')) tasks.push(sql`SELECT * FROM principals ORDER BY id COLLATE "C"`.then(res => { rows.principals = res.map(principalRow); }));
+    if (has('grants')) tasks.push(sql`SELECT * FROM scoped_grants ORDER BY id COLLATE "C"`.then(res => { rows.grants = res.map(grantRow); }));
   }
-  if (has('users')) rows.users = (await (userIds ? sql`SELECT id, username, role, active FROM users WHERE id = ANY(${userIds}::text[]) ORDER BY id COLLATE "C"`
-    : sql`SELECT id, username, role, active FROM users ORDER BY id COLLATE "C"`)).map(row => ({ id: String(row.id), username: String(row.username), role: String(row.role), active: !!row.active }));
-  if (has('sessions') && !principals) rows.sessions = (await sql`SELECT token_hash, user_id, csrf, tenant_id, identity_id, expires_at FROM sessions WHERE expires_at > now()`)
-    .map(row => ({ token_hash: String(row.token_hash), user_id: String(row.user_id), csrf: String(row.csrf), tenant_id: text(row.tenant_id),
+  if (has('users')) tasks.push((userIds ? sql`SELECT id, username, role, active FROM users WHERE id = ANY(${userIds}::text[]) ORDER BY id COLLATE "C"`
+    : sql`SELECT id, username, role, active FROM users ORDER BY id COLLATE "C"`).then(res => {
+    rows.users = res.map(row => ({ id: String(row.id), username: String(row.username), role: String(row.role), active: !!row.active }));
+  }));
+  if (has('sessions') && !principals) tasks.push(sql`SELECT token_hash, user_id, csrf, tenant_id, identity_id, expires_at FROM sessions WHERE expires_at > now()`.then(res => {
+    rows.sessions = res.map(row => ({ token_hash: String(row.token_hash), user_id: String(row.user_id), csrf: String(row.csrf), tenant_id: text(row.tenant_id),
       identity_id: text(row.identity_id), expires_at: ms(row.expires_at)! }));
-  if (has('identities')) rows.identities = (await (principalIds
+  }));
+  if (has('identities')) tasks.push((principalIds
     ? sql`SELECT *, credentials IS NOT NULL AS has_credentials FROM external_identities WHERE principal_id = ANY(${principalIds}::text[]) ORDER BY id COLLATE "C"`
-    : sql`SELECT *, credentials IS NOT NULL AS has_credentials FROM external_identities ORDER BY id COLLATE "C"`)).map(identityRow);
-  if (has('tenants')) rows.tenants = (await sql`SELECT id, github_host, github_account_id, display_name FROM tenants ORDER BY id COLLATE "C"`)
-    .map(row => ({ id: String(row.id), github_host: String(row.github_host), github_account_id: String(row.github_account_id), display_name: String(row.display_name) }));
-  if (has('projects') && !principals) rows.projects = (await sql`SELECT r.id, r.full_name, r.owner_id, r.account_id, r.tenant_id, r.removing_by,
+    : sql`SELECT *, credentials IS NOT NULL AS has_credentials FROM external_identities ORDER BY id COLLATE "C"`).then(res => {
+    rows.identities = res.map(identityRow);
+  }));
+  if (has('tenants')) tasks.push(sql`SELECT id, github_host, github_account_id, display_name FROM tenants ORDER BY id COLLATE "C"`.then(res => {
+    rows.tenants = res.map(row => ({ id: String(row.id), github_host: String(row.github_host), github_account_id: String(row.github_account_id), display_name: String(row.display_name) }));
+  }));
+  if (has('projects') && !principals) tasks.push(sql`SELECT r.id, r.full_name, r.owner_id, r.account_id, r.tenant_id, r.removing_by,
       coalesce(i.private, true) AS private, coalesce(p.enabled, 0) <> 0 AS enabled
     FROM repositories r LEFT JOIN installed_repositories i ON i.account_id = r.account_id AND i.repository_id = r.id
-      LEFT JOIN policies p ON p.repository_id = r.id`)
-    .map(row => ({ id: String(row.id), full_name: String(row.full_name), owner_id: String(row.owner_id), account_id: String(row.account_id), tenant_id: text(row.tenant_id),
+      LEFT JOIN policies p ON p.repository_id = r.id`.then(res => {
+    rows.projects = res.map(row => ({ id: String(row.id), full_name: String(row.full_name), owner_id: String(row.owner_id), account_id: String(row.account_id), tenant_id: text(row.tenant_id),
       private: !!row.private, enabled: !!row.enabled, removing_by: text(row.removing_by) }));
-  if (has('installations')) rows.installations = (await (refs ? sql`SELECT ref, status, scope_pending, revision FROM github_installations WHERE ref = ANY(${refs}::text[])`
-    : sql`SELECT ref, status, scope_pending, revision FROM github_installations`))
-    .map(row => ({ ref: String(row.ref), status: String(row.status), scope_pending: !!row.scope_pending, revision: Number(row.revision) }));
-  if (has('presence')) rows.presence = (await (refs
+  }));
+  if (has('installations')) tasks.push((refs ? sql`SELECT ref, status, scope_pending, revision FROM github_installations WHERE ref = ANY(${refs}::text[])`
+    : sql`SELECT ref, status, scope_pending, revision FROM github_installations`).then(res => {
+    rows.installations = res.map(row => ({ ref: String(row.ref), status: String(row.status), scope_pending: !!row.scope_pending, revision: Number(row.revision) }));
+  }));
+  if (has('presence')) tasks.push((refs
     ? sql`SELECT installation_ref, repository_id FROM installation_repositories WHERE present AND installation_ref = ANY(${refs}::text[])`
-    : sql`SELECT installation_ref, repository_id FROM installation_repositories WHERE present`))
-    .map(row => ({ installation_ref: String(row.installation_ref), repository_id: String(row.repository_id) }));
+    : sql`SELECT installation_ref, repository_id FROM installation_repositories WHERE present`).then(res => {
+    rows.presence = res.map(row => ({ installation_ref: String(row.installation_ref), repository_id: String(row.repository_id) }));
+  }));
+  if (tasks.length) await Promise.all(tasks);
   return rows;
 }
 function principalRow(row: Record<string, unknown>): DirectoryPrincipal {
@@ -220,9 +235,16 @@ export class IdentityDirectory implements IdentityView {
   /** Loads every part and starts following other processes' writes; resolves once loaded. */
   async start(): Promise<void> {
     this.refreshes.start();
-    this.unlisten ??= await this.notifications.listen(directoryChannel,
-      payload => void this.refresh(payload.split(',').filter(Boolean)).catch(logRefreshFailure),
-      () => void this.refresh().catch(logRefreshFailure));
+    if (!this.unlisten) {
+      let initialized = false;
+      this.unlisten = await this.notifications.listen(directoryChannel,
+        payload => void this.refresh(payload.split(',').filter(Boolean)).catch(logRefreshFailure),
+        () => {
+          if (!initialized) return;
+          void this.refresh().catch(logRefreshFailure);
+        });
+      initialized = true;
+    }
     await this.refresh();
   }
   async stop(): Promise<void> {

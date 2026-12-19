@@ -257,7 +257,7 @@ export class ChannelApi {
           connection_enabled: c?.enabled ?? null, can_read_name: canRead ? 1 : 0, organization_name: c?.owner_tenant ? tenantName(store, c.owner_tenant) : '' };
       }),
       // Public identifiers let users bind before receiving any project grants; an organization's app only to its members (#424).
-      applications: (await channelAll(store, 'SELECT id,app_id,app_name,tenant_name,owner_tenant FROM channel_connectors WHERE enabled=1'))
+      applications: (await channelAll(store, 'SELECT id,app_id,app_name,tenant_name,owner_tenant FROM channel_connectors WHERE enabled=1 ORDER BY created_at,id'))
         .filter(c => applicationVisible(store, actor.principal_id, c)).map(({ owner_tenant, ...c }) => ({ ...c,
           organization: owner_tenant ? tenantName(store, owner_tenant) : null,
           has_org_projects: owner_tenant ? hasOrgProjects(String(owner_tenant)) : true,

@@ -206,9 +206,11 @@ export class ChannelEmployees {
     return roleTaskCaller(this.store, project, grant.role_id, { actor, conversation_id: chatId, source_message: source, guard, check });
   }
   async guardOrigin(origin: Row): Promise<void> {
-    const grant = (await channelGet(this.store, 'SELECT * FROM channel_employee_grants WHERE principal_id=?', origin.principal_id ?? ''));
+    const grant = origin.principal_id
+      ? await channelGet(this.store, 'SELECT * FROM channel_employee_grants WHERE principal_id=?', origin.principal_id)
+      : undefined;
     if (!grant) {
-      await this.bindingGuard?.(origin);
+      if (origin.principal_id) await this.bindingGuard?.(origin);
       const chat=origin.conversation_id&&(await channelGet(this.store, "SELECT * FROM channel_chats WHERE id=? AND chat_type='p2p'",origin.conversation_id));
       // A task a private chat created before #301 stays bound to that chat's owner and source message.
       if(chat)await this.guardPersonal(chat.id,origin.principal_id,origin.source_message);

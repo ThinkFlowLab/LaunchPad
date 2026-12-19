@@ -15,7 +15,7 @@ function parseInt8(raw: string): number {
 const types = { int8: { from: [20], parse: parseInt8 } } satisfies Record<string, postgres.PostgresType>;
 
 function createPool(url: string, options: postgres.Options<typeof types>) {
-  return postgres(url, { ...options, types });
+  return postgres(url, { fetch_types: false, ...options, types });
 }
 export type Sql = ReturnType<typeof createPool>;
 type Types = Sql extends postgres.Sql<infer T> ? T : never;

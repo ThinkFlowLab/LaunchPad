@@ -39,10 +39,17 @@ export abstract class MemoryView<Part extends string> {
   /** Loads the view and follows the writes of every process; resolves once loaded. */
   async follow(notifications: Notifications): Promise<void> {
     this.stopped = false;
-    this.unlisten ??= await notifications.listen(this.channel, payload => {
-      const named = this.parse(payload);
-      void (named ? this.refresh(named[0], [named[1]]) : this.refreshAll()).then(() => this.notified(), this.report);
-    }, () => void this.refreshAll().then(() => this.notified(), this.report));
+    if (!this.unlisten) {
+      let initialized = false;
+      this.unlisten = await notifications.listen(this.channel, payload => {
+        const named = this.parse(payload);
+        void (named ? this.refresh(named[0], [named[1]]) : this.refreshAll()).then(() => this.notified(), this.report);
+      }, () => {
+        if (!initialized) return;
+        void this.refreshAll().then(() => this.notified(), this.report);
+      });
+      initialized = true;
+    }
     try { await this.refreshAll(); }
     catch (error) { await this.stop(); throw error; }
   }
@@ -106,11 +113,10 @@ export abstract class MemoryView<Part extends string> {
           let applies: (() => void)[];
           try {
             // The parts of one round come from one snapshot, outside any caller's transaction.
-            applies = await this.db.outside(() => this.db.transaction(async sql => {
-              const out: (() => void)[] = [];
-              for (const [part, wanted] of round) out.push(await this.read(sql, part, wanted));
-              return out;
-            }, { isolation: 'repeatable read', readOnly: true }));
+            applies = await this.db.outside(() => this.db.transaction(
+              sql => Promise.all(round.map(([part, wanted]) => this.read(sql, part, wanted))),
+              { isolation: 'repeatable read', readOnly: true },
+            ));
           } catch (error) {
             // Lost notifications must not leave permissions or routing stale until the next write.
             this.stale = true;

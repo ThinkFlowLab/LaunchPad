@@ -58,10 +58,17 @@ export class PlatformSettings {
   async start(): Promise<void> {
     this.refreshes.start();
     // Self-writes refresh in `afterCommit`; ignoring our own notification echo avoids a duplicate SELECT after commit.
-    this.unlisten ??= await this.notifications.listen(channel, payload => {
-      if (payload.startsWith(`${this.origin}:`)) return;
-      void this.refresh().catch(logRefreshFailure);
-    }, () => void this.refresh().catch(logRefreshFailure));
+    if (!this.unlisten) {
+      let initialized = false;
+      this.unlisten = await this.notifications.listen(channel, payload => {
+        if (payload.startsWith(`${this.origin}:`)) return;
+        void this.refresh().catch(logRefreshFailure);
+      }, () => {
+        if (!initialized) return;
+        void this.refresh().catch(logRefreshFailure);
+      });
+      initialized = true;
+    }
     await this.refresh();
   }
 

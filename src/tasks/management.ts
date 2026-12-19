@@ -195,8 +195,7 @@ async function readOriginChain(store: Store, task: Row): Promise<Row[]> {
   }
   return result;
 }
-/** Recovered work checks current grants and source facts, without trusting serialized ActorContext values. */
-export async function assertManagedExecution(store: Store, task: Row, configuration?: RoleConfiguration): Promise<Row | undefined> {
+async function checkManagedExecution(store: Store, task: Row, configuration?: RoleConfiguration): Promise<{ chain: Row[]; config: RoleConfiguration | null }> {
   const chain = await taskOriginChain(store, task);
   const config = chain.some(origin => origin.source_role) ? configuration ?? await liveRoleConfiguration(store, task.repository_id) : null;
   for (let index = 0; index < chain.length; index++) {
@@ -224,34 +223,67 @@ export async function assertManagedExecution(store: Store, task: Row, configurat
     if (child && origin.source_kind === 'role' && child.source_role !== origin.source_role && (fixed.delegation !== 'allow' || live.permissions.delegation !== 'allow')) fail(403, 'task_delegation_forbidden');
   }
   }
-  return chain[0];
+  return { chain, config };
 }
-/** A role may narrow a delegated run, never lend an external write it did not receive. QA submission is a framework gate. */
-export async function taskToolAllowed(store: Store, task: Row, role: string, name: string): Promise<boolean> {
-  await assertManagedExecution(store, task);
+/** Recovered work checks current grants and source facts, without trusting serialized ActorContext values. */
+export async function assertManagedExecution(store: Store, task: Row, configuration?: RoleConfiguration): Promise<Row | undefined> {
+  return (await checkManagedExecution(store, task, configuration)).chain[0];
+}
+interface OriginCeiling {
+  fixed: RolePermissions;
+  current: RolePermissions | undefined;
+  teamChild: boolean;
+}
+function originCeilings(origins: readonly Row[], config: RoleConfiguration): OriginCeiling[] {
+  return origins.map(origin => {
+    const fixed = JSON.parse(origin.permissions) as RolePermissions;
+    const current = enabledRole(config, origin.source_role)?.permissions;
+    return {
+      fixed,
+      current,
+      teamChild: Boolean(current && origin.source_role === config.controller.role && fixed.delegation === 'allow' && current.delegation === 'allow'),
+    };
+  });
+}
+function toolPermittedByCeilings(ceilings: readonly OriginCeiling[], role: string, name: string): boolean {
   if (role === 'qa' && name === 'submit_acceptance') return true;
-  const origins = (await taskOriginChain(store, task)).filter(o => o.source_kind === 'role');
-  if (!origins.length) return true;
-  const config = await liveRoleConfiguration(store, task.repository_id);
-  for (const origin of origins) {
-  const fixed = JSON.parse(origin.permissions) as RolePermissions, current = enabledRole(config!, origin.source_role)?.permissions;
-  if (!current) return false;
-  // A Task Manager delegates execution through the same project team, with or without parent linkage. The controller's lack of a personal
-  // computer does not remove the configured worker's computer; every upstream non-controller ceiling still applies.
-  // Never relax GitHub writes, delegation, project policy or principal authorization.
-  const teamChild=origin.source_role===config.controller.role&&fixed.delegation==='allow'&&current.delegation==='allow';
-  if(teamChild&&permitsTool({computer:'allow'},name)&&['read_file','write_file','run_command','read_version_file','compare_versions'].includes(name))continue;
-  if (!permitsTool(fixed, name) || !permitsTool(current, name)) return false;
+  if (!ceilings.length) return true;
+  for (const { fixed, current, teamChild } of ceilings) {
+    if (!current) return false;
+    // A Task Manager delegates execution through the same project team, with or without parent linkage. The controller's lack of a personal
+    // computer does not remove the configured worker's computer; every upstream non-controller ceiling still applies.
+    // Never relax GitHub writes, delegation, project policy or principal authorization.
+    if (teamChild && permitsTool({ computer: 'allow' }, name) && ['read_file', 'write_file', 'run_command', 'read_version_file', 'compare_versions'].includes(name)) continue;
+    if (!permitsTool(fixed, name) || !permitsTool(current, name)) return false;
   }
   return true;
 }
+/** A role may narrow a delegated run, never lend an external write it did not receive. QA submission is a framework gate. */
+export async function taskToolAllowed(store: Store, task: Row, role: string, name: string, configuration?: RoleConfiguration): Promise<boolean> {
+  const { chain, config } = await checkManagedExecution(store, task, configuration);
+  if (role === 'qa' && name === 'submit_acceptance') return true;
+  const origins = chain.filter(o => o.source_kind === 'role');
+  if (!origins.length) return true;
+  const roleConfig = config ?? await liveRoleConfiguration(store, task.repository_id);
+  return toolPermittedByCeilings(originCeilings(origins, roleConfig), role, name);
+}
+/** Evaluates `taskToolAllowed` across a batch of tool names against one managed-execution check and role configuration read. */
+export async function allowedTaskTools(store: Store, task: Row, role: string, names: readonly string[], configuration?: RoleConfiguration): Promise<Set<string>> {
+  if (!names.length) return new Set();
+  const { chain, config } = await checkManagedExecution(store, task, configuration);
+  const origins = chain.filter(o => o.source_kind === 'role');
+  const ceilings = origins.length ? originCeilings(origins, config ?? await liveRoleConfiguration(store, task.repository_id)) : [];
+  const allowed = new Set<string>();
+  for (const name of names) if (toolPermittedByCeilings(ceilings, role, name)) allowed.add(name);
+  return allowed;
+}
 export async function assertTaskRole(store: Store, task: Row, role: string, configuration?: RoleConfiguration): Promise<void> {
-  await assertManagedExecution(store, task, configuration); if (role === 'qa') return;
-  const origins = (await taskOriginChain(store, task)).filter(o => o.source_kind === 'role' && o.source_role !== role);
+  const { chain, config } = await checkManagedExecution(store, task, configuration); if (role === 'qa') return;
+  const origins = chain.filter(o => o.source_kind === 'role' && o.source_role !== role);
   if (!origins.length) return;
-  const config = configuration ?? await liveRoleConfiguration(store, task.repository_id);
+  const roleConfig = config ?? await liveRoleConfiguration(store, task.repository_id);
   for (const origin of origins) {
-  const fixed = JSON.parse(origin.permissions) as RolePermissions, current = enabledRole(config!, origin.source_role)?.permissions;
+  const fixed = JSON.parse(origin.permissions) as RolePermissions, current = enabledRole(roleConfig, origin.source_role)?.permissions;
   if (fixed.delegation !== 'allow' || current?.delegation !== 'allow') fail(403, 'task_delegation_forbidden');
   }
 }

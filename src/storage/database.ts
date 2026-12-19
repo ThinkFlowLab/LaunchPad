@@ -1,5 +1,5 @@
 import { failInterruptedOwnTasks } from '../service-roles/repo.js';
-import { loadBuiltinSkillCatalog, syncBuiltinSkills } from '../roles/skill-library.js';
+import { syncBuiltinSkills } from '../roles/skill-library.js';
 import { configuredRedactor } from '../core/redaction.js';
 import { modelCatalog } from '../models/catalog.js';
 import { existsSync, mkdirSync } from 'node:fs';
@@ -133,38 +133,41 @@ export class Store {
     // imported would fill PostgreSQL and so stop the import (it fills only an empty database) from ever taking it.
     if (this.path !== ':memory:' && existsSync(this.path) && this.settings.get('sqlite_import') === undefined)
       throw new Error(`${this.path} was never imported into PostgreSQL: run node dist/db/import/main.js ${this.path} before starting the control plane`);
-    // Before anything that may write a trace: the redactor reads the credentials from this view, and the models' keys
-    // from the model catalog's (which every model request and the role checks read too).
-    await credentialView(this).follow(this.notifications);
-    await modelCatalog(this).follow();
-    // The defaults read the built-in skills from memory; syncBuiltinSkills below reads them again once registered.
-    await loadBuiltinSkillCatalog(this);
-    await prepareServiceRoles(this);
-    // Group bindings left on Native move to Pi at every start (#1257).
-    await pinGroupBindingsToPi(this);
-    await repairLegacySchedules(this);
-    // The built-in compute node is there from the start (inserted before clusterView starts listening so startup does not echo a self-notification).
-    await ensureLocalComputeNode(this);
-    // What the node hub, the SSH grants, the redactor and the management assistant read synchronously (W11e3), loaded
-    // before the steps below write what they follow.
-    await clusterView(this).follow(this.notifications);
-    await sshTargetView(this).follow(this.notifications);
-    await serviceRoleDirectory(this).follow(this.notifications);
-    await migrateLegacyServiceBindings(this);
-    await syncBuiltinSkills(this, { strict: false });
-    await settleManagementState(this);
+    // Phase 1: independent in-memory views, built-in skill catalog sync, and local compute node registration.
+    // Built-in skills and modelCatalog load before prepareServiceRoles; compute_nodes is inserted before clusterView listens.
+    await Promise.all([
+      credentialView(this).follow(this.notifications),
+      modelCatalog(this).follow(),
+      sshTargetView(this).follow(this.notifications),
+      this.directory.start(),
+      this.listenForProjectConfiguration(),
+      ensureLocalComputeNode(this),
+      syncBuiltinSkills(this, { strict: false }),
+    ]);
+    // Phase 2: steps that read Phase 1 views/catalogs (e.g. prepareServiceRoles -> modelCatalog, clusterView -> compute_nodes)
+    // plus independent startup sweeps and upgrades.
+    await Promise.all([
+      prepareServiceRoles(this),
+      pinGroupBindingsToPi(this),
+      repairLegacySchedules(this),
+      clusterView(this).follow(this.notifications),
+      settleManagementState(this),
+      failInterruptedEvalRuns(this),
+      failInterruptedEvalReplayRuns(this),
+      skillCandidateEvalsStorage(this),
+      releaseIdleDrafts(this.pg.sql, null, Date.now()),
+      retireLegacyTasks(this),
+      migrateModelGrants(this),
+      // When collecting run time and usage began (the costs page); tasks older than that have runtime_complete false.
+      this.settings.setIfAbsent('task_metrics_v1', new Date().toISOString()),
+    ]);
+    // Phase 3: views and migrations that depend on service_roles written by prepareServiceRoles (and after pinGroupBindingsToPi).
+    await Promise.all([
+      serviceRoleDirectory(this).follow(this.notifications),
+      migrateLegacyServiceBindings(this),
+    ]);
+    // Phase 4: steps that read serviceRoleDirectory.
     await failInterruptedOwnTasks(this);
-    await failInterruptedEvalRuns(this);
-    await failInterruptedEvalReplayRuns(this);
-    await skillCandidateEvalsStorage(this);
-    await releaseIdleDrafts(this.pg.sql, null, Date.now());
-    await retireLegacyTasks(this);
-    await this.directory.start();
-    await this.listenForProjectConfiguration();
-    // Upgrades of rows that read who may see what.
-    await migrateModelGrants(this);
-    // When collecting run time and usage began (the costs page); tasks older than that have runtime_complete false.
-    await this.settings.setIfAbsent('task_metrics_v1', new Date().toISOString());
     // The start went through: what was audited before it may reach PostgreSQL now.
     const early = this.earlyAudit ?? [];
     this.earlyAudit = null;

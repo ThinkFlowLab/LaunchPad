@@ -454,7 +454,8 @@ export class ChannelServiceBindings {
    * still allows delegation, and the grantor still holds the repository. Checked whenever the task engine rechecks a task's source.
    */
   async guardTask(origin: Row): Promise<void> {
-    const binding = (await channelGet(this.store, 'SELECT * FROM channel_service_bindings WHERE principal_id=?', origin.principal_id ?? ''));
+    if (!origin.principal_id) return;
+    const binding = (await channelGet(this.store, 'SELECT * FROM channel_service_bindings WHERE principal_id=?', origin.principal_id));
     if (!binding) return;
     const current = await this.assertUsable(binding);
     if (this.permissions(current).delegation !== 'allow') fail(403, 'channel_service_delegation_revoked');

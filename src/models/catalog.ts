@@ -146,7 +146,16 @@ export class ModelCatalog {
     if (this.unlisten) return;
     this.refreshes.start();
     this.store.changes.observe(async tables => { if (tables.some(table => viewTables.includes(table))) await this.store.pg.afterCommit(() => this.reload()); });
-    this.unlisten = await this.store.notifications.listen('model_catalog', () => void this.reload().catch(logReloadFailure), () => void this.reload().catch(logReloadFailure));
+    let initialized = false;
+    this.unlisten = await this.store.notifications.listen(
+      'model_catalog',
+      () => void this.reload().catch(logReloadFailure),
+      () => {
+        if (!initialized) return;
+        void this.reload().catch(logReloadFailure);
+      },
+    );
+    initialized = true;
     await this.reload();
   }
   async stopFollowing(): Promise<void> { this.refreshes.stop(); const unlisten=this.unlisten;this.unlisten=undefined;await unlisten?.(); }
@@ -156,17 +165,22 @@ export class ModelCatalog {
   }
   private async read(): Promise<void> {
     const { entries, revision, overrides, prices, models, grants, state } = await this.store.pg.outside(() => this.store.pg.transaction(async sql => {
-      const [status] = await sql`SELECT revision,fetched_at,last_attempt_at,last_error,rejected,skipped FROM model_catalog_snapshot WHERE id=1`;
+      const [[status], rawOverrides, rawPrices, rawModels, grants] = await Promise.all([
+        sql`SELECT revision,fetched_at,last_attempt_at,last_error,rejected,skipped,
+          CASE WHEN revision <> ${this.revision} THEN data END AS data FROM model_catalog_snapshot WHERE id=1`,
+        sql`SELECT * FROM model_catalog_overrides`,
+        sql`SELECT model_id,currency,input_per_million,output_per_million,cache_per_million FROM model_pricing`,
+        // In id order, so lists built from the view come out the same in every process.
+        sql`SELECT * FROM models ORDER BY id`,
+        sql`SELECT model_id,repository_id FROM model_projects`,
+      ]);
       let entries = this.entries, revision = this.revision;
       if (status && Number(status.revision) !== revision) {
-        const [row] = await sql`SELECT data FROM model_catalog_snapshot WHERE id=1`;
-        entries = row?.data ? JSON.parse(String(row.data)) : []; revision = Number(status.revision);
+        entries = status.data ? JSON.parse(String(status.data)) : []; revision = Number(status.revision);
       }
-      const overrides = oldRows(await sql`SELECT * FROM model_catalog_overrides`) as Row[];
-      const prices = oldRows(await sql`SELECT model_id,currency,input_per_million,output_per_million,cache_per_million FROM model_pricing`) as Row[];
-      // In id order, so lists built from the view come out the same in every process.
-      const models = oldRows(await sql`SELECT * FROM models ORDER BY id`) as Row[];
-      const grants = await sql`SELECT model_id,repository_id FROM model_projects`;
+      const overrides = oldRows(rawOverrides) as Row[];
+      const prices = oldRows(rawPrices) as Row[];
+      const models = oldRows(rawModels) as Row[];
       const [state] = status ? oldRows([status]) as Row[] : [];
       return { entries, revision, overrides, prices, models, grants, state };
     }, { isolation: 'repeatable read', readOnly: true }));
