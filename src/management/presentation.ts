@@ -8,7 +8,7 @@ const reauthorize='你的 GitHub 授权已失效（可能已在 GitHub 上撤销
 // not use and a context over the request limit are different failures with different fixes (#333). Assistant turns have no
 // step limit since #435: they end with an answer, a stop or a loss of authorization.
 const modelFault=/^(model_unavailable|model_http_|model_authentication_failed|model_not_available|model_not_configured|model_key_missing|model_configuration_changed|task_models_)/;
-const outputFault=/^(management_model_invalid|service_model_invalid|own_task_model_invalid|model_response_invalid|model_response_too_large|conversation_reply_invalid)$/;
+const outputFault=/^(management_model_invalid|service_model_invalid|own_task_model_invalid|model_response_invalid|model_response_too_large|conversation_reply_invalid|semantic_judge_invalid_response)$/;
 const contextFault=/^(agent_context_too_large|model_request_invalid)$/;
 const speakerInputFault=/^(channel_resource_too_large|channel_image_model_unsupported|channel_image_model_limit|channel_image_format_unsupported|channel_binary_requires_computer)$/;
 const turnControlFault=/conversation_source_changed|channel_service_binding|channel_sensitive_message|channel_source_message|channel_schedule_changed|channel_schedule_run_inactive|channel_event_delivery_inactive|channel_stopped/;

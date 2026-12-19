@@ -1,10 +1,12 @@
 import { TaskError } from '../agent/common.js';
+import type { RuntimeModel } from '../agent/model.js';
 import { fail, fields, HttpError, randomId, text, type Json } from '../core/security.js';
 import { assertCurrent, authorize, restrictActor, revision, type ActorContext } from '../identity/authorization.js';
 import { safeShutdown } from '../maintenance/safe-shutdown.js';
 import { lastEvent, readMessage } from '../management/repo.js';
 import { sameRepositoryName } from '../management/repository-name.js';
 import { quietUntil } from '../schedules/time.js';
+import { groupBindingModel, managementAssistant, serviceRoleModel } from '../service-roles/roles.js';
 import type { Row, Store } from '../storage/database.js';
 import { engineInstance, orphanedOwners } from '../tasks/repo/claims.js';
 import { computeEventTriggerWebhookPreflight } from '../triggers/service.js';
@@ -30,10 +32,15 @@ import {
   validateSubscriptionTimingAndBudgets,
 } from './event-filter.js';
 import { processPendingTaskChannelEvents, pruneChannelEventHistory, readEventFeedRow, recoverPendingTaskChannelEvents } from './event-ingest.js';
+import { DEFAULT_SEMANTIC_TIMEOUT_MS, evaluateEventSemanticMatch } from './event-semantic.js';
 import { chatProfiles } from './profiles.js';
 import { channelAll, channelGet, channelRun, channelTransaction, notifyChannelWork } from './repo.js';
 import { transient as scheduleTransient, withdrawn as scheduleWithdrawn } from './schedules.js';
+import { scopeProjects } from './service-bindings.js';
 import type { ChannelService } from './service.js';
+
+const MAX_CONCURRENT_SEMANTIC = 4;
+const SEMANTIC_LEASE_STALE_MS = 60_000;
 
 const code = (error: unknown) => (error instanceof HttpError || error instanceof TaskError ? error.code : 'channel_event_delivery_failed');
 
@@ -43,6 +50,8 @@ const isWithdrawnAuthority = (error: unknown): boolean =>
 
 export interface ChannelEventSubscriptionOptions {
   allowSemanticFilter?: boolean;
+  semanticTimeoutMs?: number;
+  semanticRetryDelayMs?: number;
 }
 
 const MUTABLE_FIELDS = [
@@ -66,10 +75,15 @@ const MUTABLE_FIELDS = [
 export class ChannelEventSubscriptions {
   private readonly running = new Map<string, Promise<void>>();
   private readonly runningChats = new Set<string>();
+  private readonly runningSemantic = new Set<Promise<void>>();
+  private readonly inFlightSemanticIds = new Set<string>();
+  private readonly shutdownController = new AbortController();
   private ticking?: Promise<void>;
   private stopped = false;
   private lastPruneAt = 0;
   private allowSemanticFilter: boolean;
+  private readonly semanticTimeoutMs: number;
+  private readonly semanticRetryDelayMs: number;
 
   constructor(
     readonly store: Store,
@@ -77,14 +91,17 @@ export class ChannelEventSubscriptions {
     readonly clock = () => Date.now(),
     options: ChannelEventSubscriptionOptions = {},
   ) {
-    this.allowSemanticFilter = Boolean(options.allowSemanticFilter);
+    this.allowSemanticFilter = options.allowSemanticFilter ?? true;
+    this.semanticTimeoutMs = options.semanticTimeoutMs ?? DEFAULT_SEMANTIC_TIMEOUT_MS;
+    this.semanticRetryDelayMs = options.semanticRetryDelayMs ?? 1000;
   }
 
   /** At start-up: mark any in-flight deliveries owned by dead engine instances as failed without blind replay,
-   * and release stale `processing` task-event queue rows back to `pending`. */
+   * release stale Stage 2 semantic leases, and release stale `processing` task-event queue rows back to `pending`. */
   async recover(): Promise<void> {
     await recoverPendingTaskChannelEvents(this.store);
-    const claims = await this.store.pg.sql`SELECT DISTINCT engine_owner FROM channel_event_deliveries WHERE state='running' AND engine_owner IS NOT NULL`;
+    const claims = await this.store.pg.sql`SELECT DISTINCT engine_owner FROM channel_event_deliveries
+      WHERE state IN ('running', 'pending_semantic') AND engine_owner IS NOT NULL`;
     const dead = await orphanedOwners(this.store, claims.map(row => String(row.engine_owner)));
     const now = this.clock();
     await this.store.pg.sql`WITH interrupted AS (
@@ -97,10 +114,20 @@ export class ChannelEventSubscriptions {
       SET state='failed', error='channel_event_delivery_interrupted', updated_at=${now}
       FROM interrupted i
       WHERE d.batch_id=i.id AND d.state='batched'`;
+    if (dead.length) {
+      await this.store.pg.sql`UPDATE channel_event_deliveries
+        SET engine_owner=NULL, updated_at=${now}
+        WHERE state='pending_semantic' AND engine_owner=ANY(${dead}::text[])`;
+    }
   }
 
-  close(): void { this.stopped = true; }
-  async drain(): Promise<void> { await Promise.allSettled([...this.running.values()]); }
+  close(): void {
+    this.stopped = true;
+    this.shutdownController.abort();
+  }
+  async drain(): Promise<void> {
+    await Promise.allSettled([...this.runningSemantic, ...this.running.values()]);
+  }
 
   // --- Authority & Scope ---------------------------------------------------------------------------------------------
   private async owner(chat: Row, principal: string): Promise<Row> {
@@ -529,12 +556,14 @@ export class ChannelEventSubscriptions {
       // Re-evaluate queued pending deliveries against the updated scope/filters so edits take effect immediately.
       const pendingRows = await channelAll(
         this.store,
-        "SELECT id, project_id, event_type, event_payload, state FROM channel_event_deliveries WHERE subscription_id=? AND state IN ('pending', 'pending_semantic')",
+        "SELECT id, project_id, event_type, event_payload, state, reason FROM channel_event_deliveries WHERE subscription_id=? AND state IN ('pending', 'pending_semantic')",
         old.id,
       );
+      const matchPromptChanged = nextSpec.match_prompt !== current.match_prompt;
       const suppressIds: string[] = [];
       const toPendingIds: string[] = [];
       const toSemanticIds: string[] = [];
+      const resetSemanticIds: string[] = [];
       const keepIds: string[] = [];
       for (const item of pendingRows) {
         let payload: Json = {};
@@ -546,10 +575,12 @@ export class ChannelEventSubscriptions {
         });
         if (!stillMatches) {
           suppressIds.push(String(item.id));
-        } else if (nextSpec.match_prompt && item.state === 'pending') {
+        } else if (nextSpec.match_prompt && item.state === 'pending' && (matchPromptChanged || !String(item.reason ?? '').startsWith('semantic:'))) {
           toSemanticIds.push(String(item.id));
         } else if (!nextSpec.match_prompt && item.state === 'pending_semantic') {
           toPendingIds.push(String(item.id));
+        } else if (matchPromptChanged && item.state === 'pending_semantic') {
+          resetSemanticIds.push(String(item.id));
         } else {
           keepIds.push(String(item.id));
         }
@@ -557,24 +588,40 @@ export class ChannelEventSubscriptions {
       const nextRev = Number(updatedRow.revision);
       if (suppressIds.length) {
         await this.store.pg.sql`UPDATE channel_event_deliveries
-          SET state='suppressed', reason='subscription_updated', updated_at=${now}
+          SET state='suppressed', reason='subscription_updated', engine_owner=NULL, updated_at=${now}
           WHERE id = ANY(${suppressIds}::text[]) AND state IN ('pending', 'pending_semantic')`;
       }
       if (toSemanticIds.length) {
         await this.store.pg.sql`UPDATE channel_event_deliveries
-          SET state='pending_semantic', subscription_revision=${nextRev}, updated_at=${now}
+          SET state='pending_semantic', engine_owner=NULL, reason=NULL, subscription_revision=${nextRev}, updated_at=${now}
           WHERE id = ANY(${toSemanticIds}::text[]) AND state='pending'`;
       }
       if (toPendingIds.length) {
         await this.store.pg.sql`UPDATE channel_event_deliveries
-          SET state='pending', subscription_revision=${nextRev}, updated_at=${now}
+          SET state='pending', engine_owner=NULL, subscription_revision=${nextRev}, updated_at=${now}
           WHERE id = ANY(${toPendingIds}::text[]) AND state='pending_semantic'`;
+      }
+      if (resetSemanticIds.length) {
+        await this.store.pg.sql`UPDATE channel_event_deliveries
+          SET engine_owner=NULL, subscription_revision=${nextRev}, updated_at=${now}
+          WHERE id = ANY(${resetSemanticIds}::text[]) AND state='pending_semantic'`;
       }
       if (keepIds.length) {
         await this.store.pg.sql`UPDATE channel_event_deliveries
           SET subscription_revision=${nextRev}, updated_at=${now}
           WHERE id = ANY(${keepIds}::text[]) AND state IN ('pending', 'pending_semantic')`;
       }
+      if (enabled && (toSemanticIds.length || toPendingIds.length || resetSemanticIds.length) && !this.stopped) {
+        void notifyChannelWork(this.store).catch(() => {});
+      }
+    }
+    if (!enabled) {
+      await channelRun(
+        this.store,
+        "UPDATE channel_event_deliveries SET engine_owner=NULL, updated_at=? WHERE subscription_id=? AND state='pending_semantic' AND engine_owner IS NOT NULL",
+        now,
+        old.id,
+      );
     }
     this.store.audit(by, 'channel.event_subscription.' + (hasSpecChange ? 'updated' : enabled ? 'resumed' : 'paused'), old.id, chat.id);
     return updatedRow;
@@ -632,7 +679,7 @@ export class ChannelEventSubscriptions {
     };
   }
 
-  /** Dry-run preview against up to 7 days of recorded `channel_event_feed` history (Stage 1 in Slice 1). */
+  /** Dry-run preview against up to 7 days of recorded `channel_event_feed` history (Stage 1 + optional Stage 2 semantic sample). */
   async previewDryRun(
     actor: ActorContext,
     chatId: string,
@@ -655,6 +702,61 @@ export class ChannelEventSubscriptions {
     const chat = await this.host.employees.chat(chatId);
     await this.manage(actor, chat);
     return this.executeDryRun(chat, { actor }, input);
+  }
+
+  private simulateTriggerBatches(
+    events: Array<{ created_at: number }>,
+    timing: Pick<
+      ChannelEventSubscriptionSpec,
+      'timezone' | 'aggregate_ms' | 'cooldown_ms' | 'quiet_start' | 'quiet_end' | 'quiet_policy' | 'max_triggers_per_day'
+    >,
+  ): { quietDropped: number; estimatedTriggers: number } {
+    let quietDropped = 0;
+    let estimatedTriggers = 0;
+    let windowEnd = -1;
+    let lastTriggerAt = -1;
+    const dayCounts = new Map<number, number>();
+    for (const ev of events) {
+      const plan = computeDeliverAfter(timing, ev.created_at);
+      if (plan.action === 'drop') {
+        quietDropped++;
+        continue;
+      }
+      const dueAt = plan.deliverAfter;
+      if (windowEnd >= 0 && ev.created_at <= windowEnd && dueAt <= windowEnd + Math.max(0, timing.aggregate_ms)) {
+        continue; // merged into current batch
+      }
+      if (lastTriggerAt >= 0 && timing.cooldown_ms > 0 && dueAt - lastTriggerAt < timing.cooldown_ms) {
+        continue; // suppressed by cooldown
+      }
+      const day = localDayKey(dueAt, timing.timezone);
+      const count = dayCounts.get(day) ?? 0;
+      if (count >= timing.max_triggers_per_day) continue;
+      dayCounts.set(day, count + 1);
+      estimatedTriggers++;
+      windowEnd = dueAt;
+      lastTriggerAt = dueAt;
+    }
+    return { quietDropped, estimatedTriggers };
+  }
+
+  /** Resolves the existing conversation model (group binding or management assistant) used for Stage 2 semantic judging. */
+  private async resolveChatSemanticModel(
+    chat: Row,
+    bindingOverride?: Row,
+  ): Promise<{ kind: 'group' | 'personal'; model: RuntimeModel; billedRepo: string | null }> {
+    if (chat.chat_type === 'p2p') {
+      const model = await serviceRoleModel(this.store, managementAssistant);
+      return { kind: 'personal', model, billedRepo: null };
+    }
+    const binding = bindingOverride ?? await this.host.serviceBindings.active(chat.id);
+    if (!binding) return fail(403, 'channel_service_binding_disabled');
+    await this.host.serviceBindings.assertUsable(binding);
+    const projects = scopeProjects(this.store, String(binding.principal_id));
+    if (!projects.length) return fail(403, 'authority_revoked');
+    const model = groupBindingModel(this.store, binding, projects);
+    const billedRepo = binding.scope === 'repositories' && projects.length === 1 ? projects[0]! : null;
+    return { kind: 'group', model, billedRepo };
   }
 
   private async executeDryRun(
@@ -694,51 +796,118 @@ export class ChannelEventSubscriptions {
       }
     }
 
-    // Estimate trigger batches after quiet window drop/defer, aggregation window, cooldown, and daily quota.
-    let quietDropped = 0;
-    let estimatedTriggers = 0;
-    let windowEnd = -1;
-    let lastTriggerAt = -1;
-    const dayCounts = new Map<number, number>();
-    for (const ev of matched) {
-      const plan = computeDeliverAfter(timing, ev.created_at);
-      if (plan.action === 'drop') {
-        quietDropped++;
-        continue;
+    const stage1Sim = this.simulateTriggerBatches(matched, timing);
+    let quietDropped = stage1Sim.quietDropped;
+    let estimatedTriggers = stage1Sim.estimatedTriggers;
+    const warnings = await this.webhookWarnings(projectIds, events);
+
+    let semanticSummary: Json | null = null;
+    const semanticById = new Map<number, { match: boolean | null; reason: string | null }>();
+
+    if (rawMatchPrompt !== null) {
+      const sampleLimit = CHANNEL_EVENT_LIMITS.dry_run_semantic_sample_limit;
+      const sampleEvents = matched.slice(-sampleLimit);
+      let semanticEvaluated = 0;
+      let semanticMatched = 0;
+      let semanticFiltered = 0;
+      let semanticErrors = 0;
+      const semanticSampled = matched.length > sampleEvents.length;
+
+      if (sampleEvents.length) {
+        let modelTarget: { kind: 'group' | 'personal'; model: RuntimeModel; billedRepo: string | null } | null = null;
+        try {
+          modelTarget = await this.resolveChatSemanticModel(chat, 'binding' in caller ? caller.binding : undefined);
+        } catch (error) {
+          warnings.push({
+            code: code(error),
+            message: error instanceof TaskError && error.detail ? error.detail : '当前会话尚未配置可用的模型，无法试跑 Stage 2 语义精筛。',
+          });
+        }
+
+        if (modelTarget) {
+          for (const ev of sampleEvents) {
+            if (this.stopped) break;
+            const repoName = String(ev.payload.repository ?? this.store.directory.project(ev.project_id)?.full_name ?? ev.project_id);
+            try {
+              const judged = await evaluateEventSemanticMatch({
+                store: this.store,
+                kind: modelTarget.kind,
+                chatId: String(chat.id),
+                billedRepo: modelTarget.billedRepo,
+                model: modelTarget.model,
+                subscriptionName: 'preview_dry_run',
+                matchPrompt: rawMatchPrompt,
+                event: {
+                  project_id: ev.project_id,
+                  event_type: ev.event_type,
+                  repository: repoName,
+                  dedup_key: ev.dedup_key,
+                  created_at: ev.created_at,
+                  payload: ev.payload,
+                },
+                requestKey: 'preview-' + randomId(),
+                timeoutMs: this.semanticTimeoutMs,
+                guard: async () => { if (this.stopped) fail(409, 'channel_stopped'); },
+                externalSignal: this.shutdownController.signal,
+              });
+              semanticEvaluated++;
+              if (judged.match) semanticMatched++;
+              else semanticFiltered++;
+              semanticById.set(ev.id, { match: judged.match, reason: judged.reason });
+            } catch (error) {
+              semanticErrors++;
+              semanticById.set(ev.id, { match: null, reason: code(error) });
+            }
+          }
+
+          if (semanticEvaluated > 0) {
+            const passedEvents = sampleEvents.filter(ev => semanticById.get(ev.id)?.match === true);
+            const stage2Sim = this.simulateTriggerBatches(passedEvents, timing);
+            if (!semanticSampled) {
+              quietDropped = stage2Sim.quietDropped;
+              estimatedTriggers = stage2Sim.estimatedTriggers;
+            } else {
+              const passRate = semanticMatched / semanticEvaluated;
+              estimatedTriggers = semanticMatched === 0
+                ? 0
+                : Math.max(stage2Sim.estimatedTriggers, Math.round(stage1Sim.estimatedTriggers * passRate));
+            }
+          } else if (semanticErrors > 0) {
+            estimatedTriggers = 0;
+          }
+        }
       }
-      const dueAt = plan.deliverAfter;
-      if (windowEnd >= 0 && ev.created_at <= windowEnd && dueAt <= windowEnd + Math.max(0, timing.aggregate_ms)) {
-        continue; // merged into current batch
-      }
-      if (lastTriggerAt >= 0 && timing.cooldown_ms > 0 && dueAt - lastTriggerAt < timing.cooldown_ms) {
-        continue; // suppressed by cooldown
-      }
-      const day = localDayKey(dueAt, timing.timezone);
-      const count = dayCounts.get(day) ?? 0;
-      if (count >= timing.max_triggers_per_day) continue;
-      dayCounts.set(day, count + 1);
-      estimatedTriggers++;
-      windowEnd = dueAt;
-      lastTriggerAt = dueAt;
+
+      semanticSummary = {
+        semantic_evaluated: semanticEvaluated,
+        semantic_matched: semanticMatched,
+        semantic_filtered: semanticFiltered,
+        semantic_errors: semanticErrors,
+        semantic_sampled: semanticSampled,
+      };
     }
 
-    const warnings = await this.webhookWarnings(projectIds, events);
     return {
       window_days: 7,
       scanned_events: feedRows.length,
       truncated,
       stage1_matched: matched.length,
+      ...(semanticSummary ?? {}),
       quiet_dropped: quietDropped,
       estimated_triggers: estimatedTriggers,
-      sample_matches: matched.slice(-10).reverse().map(m => ({
-        event_type: m.event_type,
-        project_id: m.project_id,
-        repository: String(m.payload.repository ?? this.store.directory.project(m.project_id)?.full_name ?? m.project_id),
-        dedup_key: m.dedup_key,
-        title: m.payload.title ?? m.payload.display_title ?? m.payload.workflow_run_name ?? m.payload.tag_name ?? null,
-        html_url: m.payload.html_url ?? m.payload.console_url ?? null,
-        created_at: m.created_at,
-      })),
+      sample_matches: matched.slice(-10).reverse().map(m => {
+        const sem = semanticById.get(m.id);
+        return {
+          event_type: m.event_type,
+          project_id: m.project_id,
+          repository: String(m.payload.repository ?? this.store.directory.project(m.project_id)?.full_name ?? m.project_id),
+          dedup_key: m.dedup_key,
+          title: m.payload.title ?? m.payload.display_title ?? m.payload.workflow_run_name ?? m.payload.tag_name ?? null,
+          html_url: m.payload.html_url ?? m.payload.console_url ?? null,
+          created_at: m.created_at,
+          ...(rawMatchPrompt !== null ? { semantic_match: sem?.match ?? null, semantic_reason: sem?.reason ?? null } : {}),
+        };
+      }),
       ...(warnings.length ? { warnings } : {}),
     };
   }
@@ -1000,6 +1169,10 @@ export class ChannelEventSubscriptions {
       this.lastPruneAt = now;
       void pruneChannelEventHistory(this.store, now).catch(() => {});
     }
+
+    // Stage 2: claim & launch lightweight semantic filtering without blocking group/personal chats.
+    await this.processPendingSemantic(now);
+    if (this.stopped || safeShutdown.pausing) return;
 
     const dueSubs = await channelAll(
       this.store,
@@ -1296,6 +1469,370 @@ export class ChannelEventSubscriptions {
     await this.host.serviceBindings.assertUsable(binding);
   }
 
+  // --- Stage 2 Semantic Filter Pipeline ------------------------------------------------------------------------------
+  /**
+   * Claims `pending_semantic` deliveries with bounded concurrency, enforcing daily semantic evaluation budgets
+   * (`max_semantic_evals_per_day`) fail-closed before launching tool-free single-shot model evaluations.
+   */
+  private async processPendingSemantic(now: number): Promise<void> {
+    const slots = MAX_CONCURRENT_SEMANTIC - this.inFlightSemanticIds.size;
+    if (slots <= 0) return;
+
+    const staleBefore = now - SEMANTIC_LEASE_STALE_MS;
+    const candidates = await channelAll(
+      this.store,
+      `SELECT id, subscription_id FROM channel_event_deliveries
+       WHERE state='pending_semantic' AND (engine_owner IS NULL OR updated_at < ?)
+       ORDER BY created_at ASC, seq ASC
+       LIMIT ?`,
+      staleBefore,
+      Math.max(slots * 2, 8),
+    );
+    if (!candidates.length) return;
+
+    await engineInstance(this.store).start(this.store.pg);
+    const owner = engineInstance(this.store).id;
+    let launched = 0;
+
+    for (const candidate of candidates) {
+      if (this.stopped || safeShutdown.pausing || launched >= slots) break;
+      const deliveryId = String(candidate.id);
+      if (this.inFlightSemanticIds.has(deliveryId)) continue;
+
+      const claimed = await channelTransaction(this.store, async () => {
+        const item = await channelGet(
+          this.store,
+          `SELECT * FROM channel_event_deliveries
+           WHERE id=? AND state='pending_semantic' AND (engine_owner IS NULL OR updated_at < ?)
+           FOR UPDATE SKIP LOCKED`,
+          deliveryId,
+          staleBefore,
+        );
+        if (!item) return null;
+
+        const sub = await channelGet(this.store, 'SELECT * FROM channel_event_subscriptions WHERE id=? FOR UPDATE', String(item.subscription_id));
+        if (!sub || sub.state !== 'active') {
+          await channelRun(
+            this.store,
+            "UPDATE channel_event_deliveries SET state='suppressed', reason='subscription_inactive', engine_owner=NULL, updated_at=? WHERE id=?",
+            now,
+            deliveryId,
+          );
+          return null;
+        }
+        const spec = this.parseSpec(sub);
+
+        // Re-check Stage 1 if subscription revision changed after fan-out.
+        if (Number(item.subscription_revision) !== Number(sub.revision)) {
+          let payload: Json = {};
+          try { payload = JSON.parse(String(item.event_payload || '{}')) as Json; } catch {}
+          if (!matchStage1(spec, { project_id: String(item.project_id), event_type: String(item.event_type) as ChannelEventType, payload })) {
+            await channelRun(
+              this.store,
+              "UPDATE channel_event_deliveries SET state='suppressed', reason='subscription_updated', engine_owner=NULL, updated_at=? WHERE id=?",
+              now,
+              deliveryId,
+            );
+            return null;
+          }
+        }
+
+        // If semantic filter was removed on update, promote straight to Stage 3 pending.
+        if (!spec.match_prompt) {
+          await channelRun(
+            this.store,
+            "UPDATE channel_event_deliveries SET state='pending', engine_owner=NULL, subscription_revision=?, updated_at=? WHERE id=?",
+            Number(sub.revision),
+            now,
+            deliveryId,
+          );
+          return null;
+        }
+
+        // Save semantic tokens when live quiet window drops events.
+        if (spec.quiet_start && spec.quiet_end && spec.quiet_policy === 'drop') {
+          const quietEnd = quietUntil({ timezone: spec.timezone, quiet_start: spec.quiet_start, quiet_end: spec.quiet_end }, now);
+          if (quietEnd > now) {
+            await channelRun(
+              this.store,
+              "UPDATE channel_event_deliveries SET state='suppressed', reason='quiet_dropped', engine_owner=NULL, updated_at=? WHERE id=?",
+              now,
+              deliveryId,
+            );
+            return null;
+          }
+        }
+
+        // Save semantic tokens if cooldown already suppresses this delivery at its scheduled delivery time.
+        const lastTriggeredAt = sub.last_triggered_at != null ? Number(sub.last_triggered_at) : null;
+        if (lastTriggeredAt !== null && lastTriggeredAt > 0 && spec.cooldown_ms > 0
+          && Math.max(now, Number(item.deliver_after)) - lastTriggeredAt < spec.cooldown_ms) {
+          await channelRun(
+            this.store,
+            "UPDATE channel_event_deliveries SET state='suppressed', reason='cooldown_active', engine_owner=NULL, updated_at=? WHERE id=?",
+            now,
+            deliveryId,
+          );
+          return null;
+        }
+
+        // Save semantic tokens if today's Stage 3 trigger quota is already exhausted and this event delivers today.
+        const today = localDayKey(now, spec.timezone);
+        const deliverDay = localDayKey(Math.max(now, Number(item.deliver_after)), spec.timezone);
+        if (deliverDay === today) {
+          const [triggerQuotaRow] = await this.store.pg.sql`SELECT count(*)::int AS count
+            FROM channel_event_deliveries
+            WHERE subscription_id=${String(sub.id)} AND day=${today}
+              AND state IN ('running', 'delivered', 'silent')
+              AND (batch_id IS NULL OR batch_id = id)`;
+          if (Number(triggerQuotaRow?.count ?? 0) >= spec.max_triggers_per_day) {
+            await channelRun(
+              this.store,
+              "UPDATE channel_event_deliveries SET state='suppressed', reason='daily_quota_exceeded', engine_owner=NULL, updated_at=? WHERE id=?",
+              now,
+              deliveryId,
+            );
+            return null;
+          }
+        }
+
+        // Daily semantic evaluation budget guardrail (fail-closed: never silently passes unjudged events).
+        const [budgetRow] = await this.store.pg.sql`SELECT count(*)::int AS count
+          FROM channel_event_deliveries
+          WHERE subscription_id=${String(sub.id)}
+            AND day=${today}
+            AND (
+              state = 'filtered_semantic'
+              OR (state = 'pending_semantic' AND engine_owner IS NOT NULL)
+              OR (state IN ('pending', 'batched', 'running', 'delivered', 'silent', 'failed') AND reason LIKE 'semantic:%')
+            )`;
+        if (Number(budgetRow?.count ?? 0) >= spec.max_semantic_evals_per_day) {
+          await channelRun(
+            this.store,
+            "UPDATE channel_event_deliveries SET state='suppressed', reason='semantic_budget_exceeded', engine_owner=NULL, updated_at=? WHERE id=?",
+            now,
+            deliveryId,
+          );
+          return null;
+        }
+
+        await channelRun(
+          this.store,
+          `UPDATE channel_event_deliveries
+           SET engine_owner=?, subscription_revision=?, day=?, attempts=attempts+1, updated_at=?
+           WHERE id=? AND state='pending_semantic'`,
+          owner,
+          Number(sub.revision),
+          today,
+          now,
+          deliveryId,
+        );
+        return { sub, spec, item };
+      });
+
+      if (!claimed) continue;
+      launched++;
+      this.startSemanticEvaluation(claimed.sub, claimed.spec, claimed.item, owner);
+    }
+  }
+
+  private startSemanticEvaluation(sub: Row, spec: ChannelEventSubscriptionSpec, item: Row, owner: string): void {
+    const deliveryId = String(item.id);
+    this.inFlightSemanticIds.add(deliveryId);
+    const work = this.runSemanticEvaluation(sub, spec, item, owner)
+      .catch(err => console.error('[channel-events] semantic evaluation completion failed:', err))
+      .finally(() => {
+        this.inFlightSemanticIds.delete(deliveryId);
+        this.runningSemantic.delete(work);
+      });
+    this.runningSemantic.add(work);
+  }
+
+  private async runSemanticEvaluation(
+    sub: Row,
+    spec: ChannelEventSubscriptionSpec,
+    item: Row,
+    owner: string,
+  ): Promise<void> {
+    const subId = String(sub.id);
+    const deliveryId = String(item.id);
+    const chatId = String(sub.chat_id);
+    const guard = async () => {
+      if (this.stopped) fail(409, 'channel_stopped');
+      const live = await channelGet(
+        this.store,
+        `SELECT s.state AS sub_state, d.state AS del_state, d.engine_owner
+         FROM channel_event_subscriptions s
+         LEFT JOIN channel_event_deliveries d ON d.id=? AND d.subscription_id=s.id
+         WHERE s.id=?`,
+        deliveryId,
+        subId,
+      );
+      if (!live || live.sub_state !== 'active' || live.del_state !== 'pending_semantic' || live.engine_owner !== owner) {
+        fail(409, 'channel_event_delivery_inactive');
+      }
+    };
+
+    try {
+      await guard();
+      const chat = await this.host.employees.chat(chatId);
+      let modelTarget: { kind: 'group' | 'personal'; model: RuntimeModel; billedRepo: string | null };
+
+      if (sub.kind === 'personal') {
+        const confined = Boolean(this.host.applicationTenant(chat));
+        await this.host.renewal([String(sub.owner_id)], { confined });
+        const ownerRow = await this.owner(chat, String(sub.owner_id));
+        const syncGuard = () => { if (this.stopped) fail(409, 'channel_stopped'); };
+        let actor = restrictActor(this.host.personalActor(ownerRow.principal_id, chat, 'api'), syncGuard);
+        if (confined && !this.host.management.service.projects(actor).length && !await this.host.proofLapsed(ownerRow.principal_id, { confined: true })) {
+          await this.host.syncPrincipalFromCache(ownerRow.principal_id);
+          actor = restrictActor(this.host.personalActor(ownerRow.principal_id, chat, 'api'), syncGuard);
+        }
+        const allowedSet = new Set(this.host.management.service.projects(actor));
+        if (spec.projects.every(id => !allowedSet.has(id))) {
+          fail(403, 'authority_revoked');
+        }
+        if (!allowedSet.has(String(item.project_id))) {
+          await channelRun(
+            this.store,
+            "UPDATE channel_event_deliveries SET state='suppressed', reason='authority_revoked', engine_owner=NULL, updated_at=? WHERE id=? AND state='pending_semantic' AND engine_owner=?",
+            this.clock(),
+            deliveryId,
+            owner,
+          );
+          return;
+        }
+        modelTarget = await this.resolveChatSemanticModel(chat);
+      } else {
+        const binding = await this.host.serviceBindings.active(chat.id);
+        if (!binding) return fail(403, 'channel_service_binding_disabled');
+        await this.host.serviceBindings.assertUsable(binding);
+        const reach = this.host.serviceBindings.reach(binding);
+        const allowedSet = new Set(reach.projects.map(p => String(p.id)));
+        if (spec.projects.every(id => !allowedSet.has(id))) {
+          fail(403, 'authority_revoked');
+        }
+        if (!allowedSet.has(String(item.project_id))) {
+          await channelRun(
+            this.store,
+            "UPDATE channel_event_deliveries SET state='suppressed', reason='authority_revoked', engine_owner=NULL, updated_at=? WHERE id=? AND state='pending_semantic' AND engine_owner=?",
+            this.clock(),
+            deliveryId,
+            owner,
+          );
+          return;
+        }
+        modelTarget = await this.resolveChatSemanticModel(chat, binding);
+      }
+
+      const parsedEvent = this.parseBatchEvents([item])[0]!;
+      let judged;
+      let attempt = 0;
+      for (;;) {
+        attempt++;
+        try {
+          judged = await evaluateEventSemanticMatch({
+            store: this.store,
+            kind: modelTarget.kind,
+            chatId,
+            billedRepo: modelTarget.billedRepo,
+            model: modelTarget.model,
+            subscriptionName: spec.name,
+            matchPrompt: spec.match_prompt!,
+            event: parsedEvent,
+            requestKey: `${deliveryId}:a${attempt}`,
+            timeoutMs: this.semanticTimeoutMs,
+            guard,
+            externalSignal: this.shutdownController.signal,
+          });
+          break;
+        } catch (error) {
+          if (attempt < 2 && !this.stopped && scheduleTransient(error)) {
+            await new Promise(resolve => setTimeout(resolve, this.semanticRetryDelayMs));
+            await guard();
+            continue;
+          }
+          throw error;
+        }
+      }
+
+      const now = this.clock();
+      await guard();
+      if (judged.match) {
+        const reasonTag = `semantic:${judged.reason}`.slice(0, 180);
+        const updated = await channelRun(
+          this.store,
+          `UPDATE channel_event_deliveries
+           SET state='pending', reason=?, error=NULL, engine_owner=NULL, attempts=0, updated_at=?
+           WHERE id=? AND state='pending_semantic' AND engine_owner=?`,
+          reasonTag,
+          now,
+          deliveryId,
+          owner,
+        );
+        if (updated.changes && !this.stopped) {
+          await notifyChannelWork(this.store);
+        }
+      } else {
+        await channelRun(
+          this.store,
+          `UPDATE channel_event_deliveries
+           SET state='filtered_semantic', reason=?, error=NULL, engine_owner=NULL, updated_at=?
+           WHERE id=? AND state='pending_semantic' AND engine_owner=?`,
+          judged.reason || 'semantic_no_match',
+          now,
+          deliveryId,
+          owner,
+        );
+      }
+    } catch (error) {
+      if (this.stopped) return;
+      const reason = code(error);
+      if (reason === 'channel_event_delivery_inactive') return;
+      const withdrawn = isWithdrawnAuthority(error);
+      const now = this.clock();
+
+      await channelTransaction(this.store, async () => {
+        if (withdrawn) {
+          await channelRun(
+            this.store,
+            "UPDATE channel_event_deliveries SET state='suppressed', reason=?, error=NULL, engine_owner=NULL, updated_at=? WHERE id=? AND state='pending_semantic' AND engine_owner=?",
+            reason,
+            now,
+            deliveryId,
+            owner,
+          );
+          await channelRun(
+            this.store,
+            "UPDATE channel_event_subscriptions SET state='paused', reason=?, revision=revision+1, updated_at=? WHERE id=? AND state='active'",
+            reason === 'channel_event_project_out_of_scope' ? 'authority_revoked' : reason,
+            now,
+            subId,
+          );
+        } else {
+          // Fail closed: never silently promote unjudged events to Stage 3; stamp `semantic:failed` so it counts against daily budget.
+          await channelRun(
+            this.store,
+            "UPDATE channel_event_deliveries SET state='failed', reason='semantic:failed', error=?, engine_owner=NULL, updated_at=? WHERE id=? AND state='pending_semantic' AND engine_owner=?",
+            reason,
+            now,
+            deliveryId,
+            owner,
+          );
+        }
+      });
+
+      if (withdrawn) return;
+      if (sub.kind === 'group') {
+        await this.host.notifyGroupBackgroundFailure(chatId, error, {
+          source: 'event_subscription',
+          sourceId: deliveryId,
+          label: `事件订阅「${spec.name}」（语义筛选）`,
+        });
+      }
+    }
+  }
+
   private async finishBatch(
     leaderId: string,
     state: 'delivered' | 'silent' | 'suppressed' | 'failed',
@@ -1304,7 +1841,7 @@ export class ChannelEventSubscriptions {
     const now = this.clock();
     await this.store.pg.sql`UPDATE channel_event_deliveries
       SET state=${state},
-          reason=${options.reason ?? null},
+          reason=COALESCE(${options.reason ?? null}, reason),
           error=${options.error ?? null},
           outbox_id=COALESCE(${options.outboxId ?? null}, outbox_id),
           turn_id=COALESCE(${options.turnId ?? null}, turn_id),
@@ -1382,12 +1919,13 @@ export class ChannelEventSubscriptions {
     return { authorized, revokedIds, allSubProjectsRevoked };
   }
 
-  private parseBatchEvents(items: Row[]): Array<{ event_type: string; repository: string; dedup_key: string; created_at: number; payload: Json }> {
+  private parseBatchEvents(items: Row[]): Array<{ project_id: string; event_type: string; repository: string; dedup_key: string; created_at: number; payload: Json }> {
     return items.map(item => {
       let payload: Json = {};
       try { payload = JSON.parse(String(item.event_payload || '{}')) as Json; } catch {}
       const repo = this.store.directory.project(String(item.project_id));
       return {
+        project_id: String(item.project_id),
         event_type: String(item.event_type),
         repository: String(payload.repository ?? repo?.full_name ?? item.project_id),
         dedup_key: String(item.dedup_key),

@@ -321,7 +321,8 @@ export function validateSubscriptionSpec(
   const rawMatchPrompt = input.match_prompt === undefined || input.match_prompt === null || input.match_prompt === ''
     ? null
     : text(input.match_prompt, CHANNEL_EVENT_LIMITS.max_match_prompt_length);
-  if (rawMatchPrompt !== null && !options.allowSemanticFilter) {
+  const allowSemantic = options.allowSemanticFilter ?? true;
+  if (rawMatchPrompt !== null && !allowSemantic) {
     fail(400, 'channel_event_semantic_filter_unavailable', 'match_prompt');
   }
   if (!resolvedProjectIds.length || resolvedProjectIds.length > CHANNEL_EVENT_LIMITS.max_projects_per_subscription) {

@@ -116,6 +116,7 @@ export const CHANNEL_EVENT_LIMITS = {
   feed_retention_ms: 14 * 86_400_000,
   dry_run_window_ms: 7 * 86_400_000,
   dry_run_scan_limit: 500,
+  dry_run_semantic_sample_limit: 10,
   delivery_retention_ms: 30 * 86_400_000,
   min_deliveries_retained_per_sub: 200,
 } as const;
@@ -238,11 +239,12 @@ function buildSubscriptionTool(forManagementAssistant: boolean) {
           ? 'In a Feishu private chat, omit group_id to manage this private chat\'s personal subscriptions (strictly limited to your readable repositories); call action "groups" to list bound Feishu groups you may manage and your active personal chats, and pass group_id (or chat_id from Web console) to manage a specific chat\'s subscriptions. '
           : 'Manages this bound group\'s own event subscriptions; subscribed projects are strictly restricted to this group\'s bound scope (list_projects). ')
         + 'Always specify explicit projects (repository full_name owner/repo, never wildcard) and explicit events from the catalog. '
-        + 'Call preview_dry_run before creating a broad subscription to estimate hits over the last 7 days of recorded events. '
+        + 'Use filters for deterministic Stage 1 narrowing first; optionally add match_prompt for lightweight Stage 2 semantic filtering (reuses this chat\'s existing model in a single tool-free judgment, bounded by max_semantic_evals_per_day). '
+        + 'Call preview_dry_run before creating a broad subscription to estimate Stage 1 + optional Stage 2 semantic hits over the last 7 days of recorded events. '
         + 'Actions: '
         + (forManagementAssistant ? 'groups (list manageable groups & personal chats), ' : '')
-        + 'list, preview_dry_run {projects, events, filters?, aggregate_ms?, quiet_start?, quiet_end?, quiet_policy?, timezone?}, '
-        + 'create {name, prompt, projects, events, filters?, timezone?, aggregate_ms?, cooldown_ms?, quiet_start?, quiet_end?, quiet_policy?, max_triggers_per_day?, enabled?}, '
+        + 'list, preview_dry_run {projects, events, filters?, match_prompt?, aggregate_ms?, quiet_start?, quiet_end?, quiet_policy?, timezone?}, '
+        + 'create {name, prompt, match_prompt?, projects, events, filters?, timezone?, aggregate_ms?, cooldown_ms?, quiet_start?, quiet_end?, quiet_policy?, max_triggers_per_day?, max_semantic_evals_per_day?, enabled?}, '
         + 'update {id, plus only changed fields}, pause {id}, resume {id}, delete {id}, history {id, limit?}. '
         + 'Write prompt as clear handling instructions for the read-only assistant callback (what to summarize, links to include, and when to call stay_silent).',
       parameters: {

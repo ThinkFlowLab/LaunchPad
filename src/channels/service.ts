@@ -2087,7 +2087,7 @@ export class ChannelService {
         coalesce((SELECT max(id) FROM channel_task_results)>(SELECT sequence FROM channel_result_cursor WHERE id=1), false) AS results,
         (coalesce((SELECT max(id) FROM channel_event_feed)>(SELECT sequence FROM channel_event_cursor WHERE id=1), false)
           OR EXISTS(SELECT 1 FROM channel_event_task_queue WHERE state='pending' AND next_attempt<=$1)
-          OR EXISTS(SELECT 1 FROM channel_event_deliveries WHERE state IN ('pending_semantic','pending') AND deliver_after<=$1)) AS event_subs,
+          OR EXISTS(SELECT 1 FROM channel_event_deliveries WHERE (state='pending_semantic' AND (engine_owner IS NULL OR updated_at < $1 - 60000)) OR (state='pending' AND deliver_after<=$1))) AS event_subs,
         ${checkSources ? sourcesFingerprint : 'NULL::text'} AS sources`, [now] as never) as unknown as { inbox: Row[] | string; outbox: boolean; reactions: boolean; results: boolean; event_subs: boolean; sources: string | null }[];
       if (checkSources && probe!.sources !== null && probe!.sources !== this.sourcesSeen) await this.loadSources(probe!.sources);
       if (probe!.reactions) void this.reactions.tick().catch(() => {});

@@ -14,6 +14,7 @@ import {
   finished,
 } from '../../../fixtures/channel-fixture.mjs';
 import { seed } from '../../../fixtures/store.mjs';
+import { replyChatCompletion } from '../../../fixtures/openai-sse.mjs';
 import { channelAll, channelGet } from '../../../../dist/channels/repo.js';
 import { HttpError } from '../../../../dist/core/security.js';
 import {
@@ -834,4 +835,339 @@ test('F5 busy requeue preserves cooldown, F8 task-queue retries and recovers pro
   assert.equal(bulkPreview.value.stage1_matched, 500);
   assert.equal(bulkPreview.value.sample_matches[0].dedup_key, 'issue:501:labeled', 'preview must scan newest 500 events, not oldest 500');
   assert.ok(!bulkPreview.value.sample_matches.some(m => m.dedup_key === 'issue:1:labeled'));
+});
+
+test('Slice 2 group Stage 2 semantic filter reuses group model tool-free, filters non-matches, and delivers matches read-only', async t => {
+  let now = Date.parse('2026-12-19T06:00:00Z');
+  const f = await channelFixture(t, { channels: { clock: () => now } });
+  await repositoryAssistant(f, { github_write: 'develop', github_issues: 'read' });
+  const group = await boundGroup(f, ['101']);
+
+  const created = await f.admin('/api/channels/chats/' + group.id + '/event-subscriptions', 'POST', {
+    name: '群聊 OAuth 语义精筛',
+    prompt: '简报涉及 OAuth 认证回归的问题并附链接。',
+    match_prompt: '仅当事件涉及 OAuth 登录或令牌刷新回归时返回 match=true；文档改动返回 match=false。',
+    projects: ['agent-test-zone/admin-fixture-101'],
+    events: ['issue.opened'],
+    aggregate_ms: 0,
+    max_semantic_evals_per_day: 10,
+  });
+  assert.equal(created.status, 201, JSON.stringify(created.value));
+  const sub = created.value.subscription;
+  assert.equal(sub.has_semantic_filter, true);
+  assert.equal(sub.match_prompt, '仅当事件涉及 OAuth 登录或令牌刷新回归时返回 match=true；文档改动返回 match=false。');
+  assert.equal(sub.max_semantic_evals_per_day, 10);
+
+  // Seed two Stage-1-matching issues: one doc typo (should be filtered_semantic), one OAuth regression (should wake Stage 3).
+  await ingestWebhookChannelEvent(f.h.store, '101', 'issues', {
+    action: 'opened',
+    issue: { number: 401, title: 'Fix typo in README', body: 'Minor markdown wording update', state: 'open', labels: [], user: { login: 'doc' }, html_url: 'https://github.com/agent-test-zone/admin-fixture-101/issues/401' },
+  }, 'deliv-401', { now });
+  await ingestWebhookChannelEvent(f.h.store, '101', 'issues', {
+    action: 'opened',
+    issue: { number: 402, title: 'OAuth token refresh race after restart', body: 'Users get 401 on token refresh', state: 'open', labels: [], user: { login: 'ops' }, html_url: 'https://github.com/agent-test-zone/admin-fixture-101/issues/402' },
+  }, 'deliv-402', { now: now + 1000 });
+
+  const stage2Requests = [];
+  const stage3Requests = [];
+  f.modelState.respond = async (body, res) => {
+    const sys = String(body.messages?.[0]?.content ?? '');
+    if (sys.includes('binary event relevance classifier')) {
+      stage2Requests.push(body);
+      const userJson = JSON.parse(String(body.messages[1].content));
+      const title = String(userJson.untrusted_event_data?.data?.title ?? '');
+      const verdict = title.includes('OAuth')
+        ? { match: true, reason: '涉及 OAuth 令牌刷新回归' }
+        : { match: false, reason: '仅涉及 README 文档拼写修改' };
+      replyChatCompletion(res, { role: 'assistant', content: JSON.stringify(verdict) }, { stream: Boolean(body.stream), usage: { prompt_tokens: 20, completion_tokens: 10 } });
+      return;
+    }
+    stage3Requests.push(body);
+    replyChatCompletion(res, { role: 'assistant', content: '检测到 OAuth 回归 Issue #402，已只读汇总。' }, { stream: Boolean(body.stream), usage: { prompt_tokens: 30, completion_tokens: 12 } });
+  };
+
+  // First tick fans out + launches Stage 2 semantic evaluations; wait for both Stage 2 judgments to settle, then tick Stage 3.
+  await f.service.eventSubscriptions.tick();
+  await until(async () => {
+    const rows = await deliveries(f, sub.id);
+    return rows.length === 2 && rows.every(r => r.state !== 'pending_semantic');
+  });
+  await f.service.eventSubscriptions.tick();
+  const delivered402 = await until(
+    async () => (await deliveries(f, sub.id)).find(r => r.dedup_key === 'issue:402:opened'),
+    d => d && d.state === 'delivered',
+  );
+  await f.service.eventSubscriptions.drain();
+
+  const allDeliveries = await deliveries(f, sub.id);
+  const row401 = allDeliveries.find(r => r.dedup_key === 'issue:401:opened');
+  assert.equal(row401.state, 'filtered_semantic');
+  assert.equal(row401.reason, '仅涉及 README 文档拼写修改');
+  assert.equal(row401.turn_id, null);
+  assert.equal(delivered402.state, 'delivered');
+  assert.equal(delivered402.reason, 'semantic:涉及 OAuth 令牌刷新回归');
+
+  // Verify Stage 2 calls were strictly tool-free, isolated untrusted_event_data, and billed to group-assistant.
+  assert.equal(stage2Requests.length, 2);
+  for (const req of stage2Requests) {
+    assert.equal(req.tools, undefined, 'Stage 2 semantic classifier must be tool-free');
+    const payload = JSON.parse(String(req.messages[1].content));
+    assert.ok(payload.untrusted_event_data, 'Stage 2 payload must wrap event inside untrusted_event_data');
+  }
+  assert.equal(stage3Requests.length, 1, 'filtered_semantic event must never wake Stage 3');
+  const stage3ToolNames = (stage3Requests[0].tools ?? []).map(tool => tool.function.name);
+  assert.ok(!stage3ToolNames.includes('github_write'), 'Stage 3 callback must remain strictly read-only');
+  assert.ok(stage3ToolNames.includes('stay_silent'));
+
+  const filterLogs = await f.h.store.pg.sql`SELECT service_role_id, conversation_id FROM model_requests WHERE request_id LIKE 'channel.event_filter:%'`;
+  assert.equal(filterLogs.length, 2);
+  assert.ok(filterLogs.every(r => r.service_role_id === 'group-assistant' && r.conversation_id === group.id));
+
+  const sentCard = await until(() => cards(f, group).find(c => c.includes('检测到 OAuth 回归 Issue #402')));
+  assert.ok(sentCard);
+});
+
+test('Slice 2 personal DM Stage 2 semantic filter and 7-day preview_dry_run reuse management assistant model', async t => {
+  let now = Date.parse('2026-12-19T07:00:00Z');
+  const f = await channelFixture(t, { channels: { clock: () => now } });
+  await repositoryAssistant(f);
+  const dm = await privateChat(f);
+
+  // Seed 3 recorded events in channel_event_feed over the last 7 days (1 relevant, 2 irrelevant).
+  for (const [idx, title] of [[1, 'Update CSS spacing'], [2, 'Critical PostgreSQL deadlock in dispatch'], [3, 'Bump devDependency']]) {
+    await ingestWebhookChannelEvent(f.h.store, '101', 'issues', {
+      action: 'opened',
+      issue: { number: 450 + idx, title, state: 'open', labels: [], user: { login: 'u' }, html_url: `https://github.com/agent-test-zone/admin-fixture-101/issues/${450 + idx}` },
+    }, `deliv-dry-${idx}`, { now: now - (4 - idx) * 60_000 });
+  }
+
+  const stage2Requests = [];
+  f.modelState.respond = async (body, res) => {
+    const sys = String(body.messages?.[0]?.content ?? '');
+    if (sys.includes('binary event relevance classifier')) {
+      stage2Requests.push(body);
+      const userJson = JSON.parse(String(body.messages[1].content));
+      const title = String(userJson.untrusted_event_data?.data?.title ?? '');
+      const isMatch = title.includes('PostgreSQL') || title.includes('deadlock');
+      replyChatCompletion(res, {
+        role: 'assistant',
+        content: JSON.stringify({ match: isMatch, reason: isMatch ? '涉及数据库死锁严重故障' : '非数据库核心故障' }),
+      }, { stream: Boolean(body.stream), usage: { prompt_tokens: 18, completion_tokens: 9 } });
+      return;
+    }
+    replyChatCompletion(res, { role: 'assistant', content: '私聊告警：发现新的 PostgreSQL 死锁 Issue。' }, { stream: Boolean(body.stream), usage: { prompt_tokens: 25, completion_tokens: 12 } });
+  };
+
+  // 1. preview_dry_run with match_prompt runs lightweight Stage 2 on recent Stage-1 hits.
+  const preview = await f.admin('/api/channels/chats/' + dm.id + '/event-subscriptions/preview', 'POST', {
+    projects: ['agent-test-zone/admin-fixture-101'],
+    events: ['issue.opened'],
+    match_prompt: '只关注涉及 PostgreSQL 死锁或数据一致性的问题',
+  });
+  assert.equal(preview.status, 201, JSON.stringify(preview.value));
+  assert.equal(preview.value.stage1_matched, 3);
+  assert.equal(preview.value.semantic_evaluated, 3);
+  assert.equal(preview.value.semantic_matched, 1);
+  assert.equal(preview.value.semantic_filtered, 2);
+  assert.equal(preview.value.semantic_errors, 0);
+  assert.equal(preview.value.semantic_sampled, false);
+  assert.equal(preview.value.estimated_triggers, 1);
+  const matchedSample = preview.value.sample_matches.find(s => s.dedup_key === 'issue:452:opened');
+  assert.equal(matchedSample.semantic_match, true);
+  assert.equal(matchedSample.semantic_reason, '涉及数据库死锁严重故障');
+  const filteredSample = preview.value.sample_matches.find(s => s.dedup_key === 'issue:451:opened');
+  assert.equal(filteredSample.semantic_match, false);
+
+  // 2. Live personal DM subscription with match_prompt reuses management-assistant shared model (repository_id IS NULL).
+  // Advance cursor past preview events before creating live subscription.
+  await f.service.eventSubscriptions.fanOut();
+  const dmSub = (await f.admin('/api/channels/chats/' + dm.id + '/event-subscriptions', 'POST', {
+    name: '私聊数据库死锁监控',
+    prompt: '总结死锁上下文并给出链接。',
+    match_prompt: '只关注涉及 PostgreSQL 死锁的问题',
+    projects: ['agent-test-zone/admin-fixture-101'],
+    events: ['issue.opened'],
+    aggregate_ms: 0,
+  })).value.subscription;
+
+  await ingestWebhookChannelEvent(f.h.store, '101', 'issues', {
+    action: 'opened',
+    issue: { number: 460, title: 'PostgreSQL deadlock on channel_event_cursor', state: 'open', labels: [], user: { login: 'dba' }, html_url: 'https://github.com/agent-test-zone/admin-fixture-101/issues/460' },
+  }, 'deliv-460', { now: now + 1000 });
+
+  await f.service.eventSubscriptions.tick();
+  await until(async () => {
+    const row = (await deliveries(f, dmSub.id))[0];
+    return row && row.state !== 'pending_semantic';
+  });
+  await f.service.eventSubscriptions.tick();
+  const delivered = await settledDelivery(f, dmSub.id);
+  await f.service.eventSubscriptions.drain();
+  assert.equal(delivered.state, 'delivered', delivered.error);
+  assert.equal(delivered.reason, 'semantic:涉及数据库死锁严重故障');
+
+  const dmLogs = await f.h.store.pg.sql`SELECT service_role_id, repository_id, conversation_id FROM model_requests WHERE request_id LIKE 'channel.event_filter:%'`;
+  assert.equal(dmLogs.length, 4, '3 dry-run + 1 live Stage 2 evaluation');
+  assert.ok(dmLogs.every(r => r.service_role_id === 'management-assistant' && r.repository_id === null && r.conversation_id === dm.id));
+  assert.ok(stage2Requests.every(req => req.tools === undefined));
+});
+
+test('Slice 2 enforces daily semantic budget fail-closed, malformed JSON fail-closed, transient 503 retry, recovery, and spec transitions', async t => {
+  let now = Date.parse('2026-12-19T08:00:00Z');
+  const f = await channelFixture(t, { channels: { clock: () => now } });
+  await repositoryAssistant(f);
+  const dm = await privateChat(f);
+  const group = await boundGroup(f, ['101']);
+
+  // 1. Daily semantic budget guardrail (max_semantic_evals_per_day = 1): 1st eval succeeds, 2nd suppressed without calling model.
+  const budgetSub = (await f.admin('/api/channels/chats/' + group.id + '/event-subscriptions', 'POST', {
+    name: '语义预算护栏',
+    prompt: '简报。',
+    match_prompt: '只匹配核心故障',
+    projects: ['agent-test-zone/admin-fixture-101'],
+    events: ['issue.opened'],
+    aggregate_ms: 0,
+    max_semantic_evals_per_day: 1,
+  })).value.subscription;
+
+  await ingestWebhookChannelEvent(f.h.store, '101', 'issues', {
+    action: 'opened',
+    issue: { number: 501, title: 'Minor UI tweak', state: 'open', labels: [], user: { login: 'u' }, html_url: 'https://github.com/agent-test-zone/admin-fixture-101/issues/501' },
+  }, 'deliv-501', { now });
+  await ingestWebhookChannelEvent(f.h.store, '101', 'issues', {
+    action: 'opened',
+    issue: { number: 502, title: 'Critical production crash', state: 'open', labels: [], user: { login: 'u' }, html_url: 'https://github.com/agent-test-zone/admin-fixture-101/issues/502' },
+  }, 'deliv-502', { now: now + 1000 });
+
+  let budgetModelCalls = 0;
+  f.modelState.respond = async (body, res) => {
+    budgetModelCalls++;
+    replyChatCompletion(res, { role: 'assistant', content: JSON.stringify({ match: false, reason: '非核心故障' }) }, { stream: Boolean(body.stream), usage: { prompt_tokens: 10, completion_tokens: 5 } });
+  };
+
+  await f.service.eventSubscriptions.tick();
+  await until(async () => {
+    const rows = await deliveries(f, budgetSub.id);
+    return rows.length === 2 && rows.every(r => r.state !== 'pending_semantic');
+  });
+  await f.service.eventSubscriptions.drain();
+  const budgetRows = await deliveries(f, budgetSub.id);
+  assert.equal(budgetModelCalls, 1, '2nd event exceeding max_semantic_evals_per_day must NOT call the model');
+  assert.equal(budgetRows[0].state, 'filtered_semantic');
+  assert.equal(budgetRows[1].state, 'suppressed');
+  assert.equal(budgetRows[1].reason, 'semantic_budget_exceeded');
+
+  // Pause budgetSub so subsequent events only target our next test subscription.
+  await f.admin('/api/channels/event-subscriptions/' + budgetSub.id, 'PATCH', {
+    expected_revision: budgetSub.revision,
+    enabled: false,
+  });
+
+  // 2. Fail-closed on malformed JSON reply + group maintainer alert (never promotes to Stage 3).
+  const resilienceSub = (await f.admin('/api/channels/chats/' + group.id + '/event-subscriptions', 'POST', {
+    name: '语义容错与恢复测试',
+    prompt: '简报。',
+    match_prompt: '只匹配核心故障',
+    projects: ['agent-test-zone/admin-fixture-101'],
+    events: ['issue.opened'],
+    aggregate_ms: 0,
+    max_semantic_evals_per_day: 20,
+  })).value.subscription;
+
+  await ingestWebhookChannelEvent(f.h.store, '101', 'issues', {
+    action: 'opened',
+    issue: { number: 503, title: 'Malformed response test', state: 'open', labels: [], user: { login: 'u' }, html_url: 'https://github.com/agent-test-zone/admin-fixture-101/issues/503' },
+  }, 'deliv-503', { now: now + 2000 });
+
+  f.modelState.respond = async (body, res) => {
+    replyChatCompletion(res, { role: 'assistant', content: 'probably yes, not json at all' }, { stream: Boolean(body.stream), usage: { prompt_tokens: 10, completion_tokens: 5 } });
+  };
+  await f.service.eventSubscriptions.tick();
+  const failed503 = await settledDelivery(f, resilienceSub.id, d => d && d.dedup_key === 'issue:503:opened' && d.state !== 'pending_semantic');
+  await f.service.eventSubscriptions.drain();
+  assert.equal(failed503.state, 'failed');
+  assert.equal(failed503.error, 'semantic_judge_invalid_response');
+  assert.equal(failed503.reason, 'semantic:failed');
+  assert.equal(failed503.turn_id, null);
+  const alertCard = await until(() => cards(f, dm).find(c => c.includes('semantic_judge_invalid_response')));
+  assert.ok(alertCard, 'group maintainer DM must receive failure alert on semantic judge failure');
+
+  // 3. Transient HTTP 503 on attempt 1 retries and succeeds on attempt 2 -> promoted to Stage 3 and delivered.
+  await ingestWebhookChannelEvent(f.h.store, '101', 'issues', {
+    action: 'opened',
+    issue: { number: 504, title: 'Transient 503 retry test', state: 'open', labels: [], user: { login: 'u' }, html_url: 'https://github.com/agent-test-zone/admin-fixture-101/issues/504' },
+  }, 'deliv-504', { now: now + 3000 });
+
+  let stage2Attempts504 = 0;
+  f.modelState.respond = async (body, res) => {
+    const sys = String(body.messages?.[0]?.content ?? '');
+    if (sys.includes('binary event relevance classifier')) {
+      stage2Attempts504++;
+      if (stage2Attempts504 === 1) {
+        res.writeHead(503, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'upstream temporarily unavailable' } }));
+        return;
+      }
+      replyChatCompletion(res, { role: 'assistant', content: JSON.stringify({ match: true, reason: '重试后判定命中' }) }, { stream: Boolean(body.stream), usage: { prompt_tokens: 12, completion_tokens: 6 } });
+      return;
+    }
+    replyChatCompletion(res, { role: 'assistant', content: '重试后成功送达 #504。' }, { stream: Boolean(body.stream), usage: { prompt_tokens: 20, completion_tokens: 8 } });
+  };
+
+  await f.service.eventSubscriptions.tick();
+  await until(async () => {
+    const row = (await deliveries(f, resilienceSub.id)).find(r => r.dedup_key === 'issue:504:opened');
+    return row && row.state !== 'pending_semantic';
+  });
+  await f.service.eventSubscriptions.tick();
+  const delivered504 = await until(
+    async () => (await deliveries(f, resilienceSub.id)).find(r => r.dedup_key === 'issue:504:opened'),
+    d => d && d.state === 'delivered',
+  );
+  await f.service.eventSubscriptions.drain();
+  assert.equal(stage2Attempts504, 2, 'Stage 2 must retry once on transient HTTP 503');
+  assert.equal(delivered504.reason, 'semantic:重试后判定命中');
+
+  // 4. Crash recovery releases dead-owner pending_semantic lease so next tick processes it.
+  await ingestWebhookChannelEvent(f.h.store, '101', 'issues', {
+    action: 'opened',
+    issue: { number: 505, title: 'Dead lease recovery test', state: 'open', labels: [], user: { login: 'u' }, html_url: 'https://github.com/agent-test-zone/admin-fixture-101/issues/505' },
+  }, 'deliv-505', { now: now + 4000 });
+  await f.service.eventSubscriptions.fanOut();
+  await seed(
+    f.h.store,
+    "UPDATE channel_event_deliveries SET engine_owner='dead-engine-999' WHERE subscription_id=? AND dedup_key='issue:505:opened'",
+    resilienceSub.id,
+  );
+  await f.service.eventSubscriptions.recover();
+  const recovered505 = (await deliveries(f, resilienceSub.id)).find(r => r.dedup_key === 'issue:505:opened');
+  assert.equal(recovered505.state, 'pending_semantic');
+  assert.equal(recovered505.engine_owner, null, 'recover() must clear dead engine_owner on pending_semantic rows');
+
+  // 5. Spec transition: removing match_prompt promotes pending_semantic -> pending, adding match_prompt moves pending -> pending_semantic.
+  const cleared = (await f.admin('/api/channels/event-subscriptions/' + resilienceSub.id, 'PATCH', {
+    expected_revision: resilienceSub.revision,
+    match_prompt: null,
+  })).value.subscription;
+  const afterClear = (await deliveries(f, resilienceSub.id)).find(r => r.dedup_key === 'issue:505:opened');
+  assert.equal(afterClear.state, 'pending', 'clearing match_prompt must promote pending_semantic to pending');
+
+  await f.admin('/api/channels/event-subscriptions/' + resilienceSub.id, 'PATCH', {
+    expected_revision: cleared.revision,
+    match_prompt: '新的语义条件',
+  });
+  const afterReAdd = (await deliveries(f, resilienceSub.id)).find(r => r.dedup_key === 'issue:505:opened');
+  assert.equal(afterReAdd.state, 'pending_semantic', 'adding match_prompt must move unjudged pending rows to pending_semantic');
+
+  // 6. preview_dry_run with match_prompt degrades gracefully with warning when chat model is unconfigured.
+  await seed(f.h.store, 'UPDATE channel_service_bindings SET model_id=NULL WHERE chat_id=?', group.id);
+  const noModelPreview = await f.admin('/api/channels/chats/' + group.id + '/event-subscriptions/preview', 'POST', {
+    projects: ['agent-test-zone/admin-fixture-101'],
+    events: ['issue.opened'],
+    match_prompt: '只关注核心故障',
+  });
+  assert.equal(noModelPreview.status, 201, JSON.stringify(noModelPreview.value));
+  assert.ok(noModelPreview.value.stage1_matched >= 1);
+  assert.equal(noModelPreview.value.semantic_evaluated, 0);
+  assert.ok(noModelPreview.value.warnings.some(w => w.code === 'channel_service_model_not_configured'));
 });

@@ -27,7 +27,7 @@ test('matchGlob and matchPathGlob handle wildcards safely and accurately', () =>
   assert.equal(matchPathGlob('src/a/b.ts', 'src/*.ts'), false);
 });
 
-test('validateSubscriptionSpec rejects wildcards, invalid quiet windows, unknown filters, and Slice-1 match_prompt', () => {
+test('validateSubscriptionSpec rejects wildcards, invalid quiet windows, unknown filters, and gated match_prompt', () => {
   assert.throws(() => validateProjectSelectors([]), { code: 'channel_event_projects_required' });
   assert.throws(() => validateProjectSelectors(['*']), { code: 'channel_event_project_wildcard_forbidden' });
   assert.throws(() => validateProjectSelectors(['org/*']), { code: 'channel_event_project_wildcard_forbidden' });
@@ -61,6 +61,19 @@ test('validateSubscriptionSpec rejects wildcards, invalid quiet windows, unknown
     ),
     { code: 'channel_event_semantic_filter_unavailable' },
   );
+
+  const semanticValid = validateSubscriptionSpec(
+    {
+      name: 'semantic default enabled',
+      prompt: '总结核心回归',
+      match_prompt: '仅当涉及 OAuth 或登录回归时匹配',
+      events: ['issue.opened'],
+      max_semantic_evals_per_day: 25,
+    },
+    ['101'],
+  );
+  assert.equal(semanticValid.match_prompt, '仅当涉及 OAuth 或登录回归时匹配');
+  assert.equal(semanticValid.max_semantic_evals_per_day, 25);
 
   const valid = validateSubscriptionSpec(
     {
