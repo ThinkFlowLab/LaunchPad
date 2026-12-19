@@ -13,6 +13,11 @@ import { parse } from 'yaml';
 const dir = '.github/workflows', read = name => parse(readFileSync(`${dir}/${name}`, 'utf8'));
 const images = read('images.yml'), nightly = read('nightly.yml'), release = read('release.yml');
 const onMain = "github.ref == 'refs/heads/main'";
+// Workspace tests have no GITHUB_REPOSITORY; Actions sets it to the current owner/repository, so a future repository
+// rename or move fails here instead of only in the Nightly image push.
+const [repositoryOwner, repositoryName] = (process.env.GITHUB_REPOSITORY || 'ThinkFlowLab/LaunchPad').split('/');
+if (!repositoryOwner || !repositoryName) throw new Error(`GITHUB_REPOSITORY must be owner/repository, got ${process.env.GITHUB_REPOSITORY}`);
+const namespace = `ghcr.io/${repositoryOwner.toLowerCase()}`, sourceUrl = `https://github.com/${repositoryOwner}/${repositoryName}`;
 
 test('only Nightly builds the images, and only a run of main publishes them', () => {
   assert.deepEqual(Object.keys(images.on), ['workflow_call'], 'images.yml has no push, pull_request or merge_group trigger');
@@ -53,6 +58,40 @@ test('the release job logs in to GHCR before it looks for the images', () => {
   assert.ok(login > -1 && login < wait);
 });
 
+test('image publishing, release tagging, compose and docs all use the current repository namespace', () => {
+  const owner = repositoryOwner.toLowerCase();
+  const files = ['.github/workflows/images.yml', '.github/workflows/release.yml', 'docker/compose.yaml',
+    'docker/compose.node.yaml', 'docs/features/deployment-and-operations.md'];
+  for (const file of files) {
+    const text = readFileSync(file, 'utf8');
+    const owners = [...text.matchAll(/ghcr\.io\/([a-z0-9-]+)\//gi)].map(match => match[1].toLowerCase());
+    assert.ok(owners.includes(owner), `${file} references ${namespace}`);
+    assert.deepEqual([...new Set(owners.filter(name => name !== owner && name !== 'searxng'))], [],
+      `${file} has no GHCR namespace other than ${owner} (except third-party searxng)`);
+  }
+  assert.equal(images.jobs.image.env.IMAGE, `${namespace}/\${{ matrix.name }}`);
+  const sourceLine = `org.opencontainers.image.source=${sourceUrl}`;
+  assert.ok(images.jobs.image.env.LABELS.split('\n').includes(sourceLine), `images.yml labels the package with ${sourceUrl}`);
+  const latest = images.jobs.latest.steps.find(step => step.name === 'Move latest to this commit').run;
+  assert.ok(latest.includes(`--tag "${namespace}/$name:latest" "${namespace}/$name:sha-\${GITHUB_SHA::12}"`),
+    'latest retags the sha- image in the current namespace');
+  const releaseSteps = release.jobs.release.steps;
+  const waitRun = releaseSteps.find(step => step.name === 'Wait for the images of the tagged commit').run;
+  assert.ok(waitRun.includes(`imagetools inspect "${namespace}/$name:sha-$short"`), 'release waits for the current namespace');
+  const tagRun = releaseSteps.find(step => step.name === 'Tag the images').run;
+  assert.ok(tagRun.includes(`--tag "${namespace}/$name:$TAG" "${namespace}/$name:sha-$SHORT"`), 'release tags images in the current namespace');
+  const notesRun = releaseSteps.find(step => step.name === 'Create the GitHub release').run;
+  assert.ok(notesRun.includes('- \\`' + namespace + '/$name:$TAG\\`'), 'release notes name the current namespace');
+  const compose = readFileSync('docker/compose.yaml', 'utf8'), nodeCompose = readFileSync('docker/compose.node.yaml', 'utf8');
+  const docs = readFileSync('docs/features/deployment-and-operations.md', 'utf8');
+  for (const name of release.env.IMAGES.split(' ')) {
+    assert.ok(compose.includes(`image: ${namespace}/${name}:`), `compose.yaml pulls ${namespace}/${name}`);
+    assert.ok(docs.includes(`\`${namespace}/${name}\``), `deployment docs list ${namespace}/${name}`);
+  }
+  for (const name of ['bot-computer-manager', 'bot-project-computer'])
+    assert.ok(nodeCompose.includes(`image: ${namespace}/${name}:`), `compose.node.yaml pulls ${namespace}/${name}`);
+});
+
 const sha = '0123456789abcdef0123456789abcdef01234567', short = sha.slice(0, 12);
 const all = release.env.IMAGES.split(' ');
 const fakes = {
@@ -73,7 +112,7 @@ esac
 fake=$(dirname "$0")
 printf 'docker %s\\n' "$*" >> "$fake/calls.log"
 [ "$1 $2 $3" = "buildx imagetools inspect" ] || exit 2
-name=\${4#ghcr.io/digmate-org/}
+name=\${4#${namespace}/}
 [ "\${name#*:}" = "sha-$(cat "$fake/short")" ] && grep -qx "\${name%%:*}" "$fake/published"
 `,
   // A Nightly run that is going publishes the names in arrive during the first wait, then completes.
@@ -107,7 +146,7 @@ test('a commit whose four images Nightly published is released at once', t => {
   const run = wait(t, { published: all });
   assert.equal(run.status, 0, run.log);
   assert.equal(run.output, `short=${short}\n`);
-  assert.deepEqual(run.calls.filter(call => call.startsWith('docker')), all.map(name => `docker buildx imagetools inspect ghcr.io/digmate-org/${name}:sha-${short}`));
+  assert.deepEqual(run.calls.filter(call => call.startsWith('docker')), all.map(name => `docker buildx imagetools inspect ${namespace}/${name}:sha-${short}`));
   assert.deepEqual([run.sleeps, run.runLists.length], [0, 0]);
 });
 

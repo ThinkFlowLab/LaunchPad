@@ -39,10 +39,10 @@ BOT_BUILD_CONTEXT=. docker compose --project-directory . -f docker/compose.yaml 
 
 | 镜像 | 用途 | Compose 服务 |
 | --- | --- | --- |
-| `ghcr.io/digmate-org/bot-control-plane` | 控制面、密钥初始化、入口网关与预编译 5 平台 `bot-ssh-relay` 二进制分发 | `bot`、`key-init`、`db-init`、`webhook` |
-| `ghcr.io/digmate-org/bot-computer-manager` | 管理动态项目电脑与助手电脑（唯一挂载本地 Docker socket；亦作为远端计算节点 `node-agent` 镜像） | `manager` / `node-agent` |
-| `ghcr.io/digmate-org/bot-project-computer` | 项目电脑与助手电脑批准基础镜像（预装 OpenSSH 客户端、rsync、开发工具链、Chromium 与 X11 虚拟桌面） | `project-image` |
-| `ghcr.io/digmate-org/bot-cloudflare-tunnel` | 可选 Cloudflare Tunnel 连接器 | `tunnel` |
+| `ghcr.io/thinkflowlab/bot-control-plane` | 控制面、密钥初始化、入口网关与预编译 5 平台 `bot-ssh-relay` 二进制分发 | `bot`、`key-init`、`db-init`、`webhook` |
+| `ghcr.io/thinkflowlab/bot-computer-manager` | 管理动态项目电脑与助手电脑（唯一挂载本地 Docker socket；亦作为远端计算节点 `node-agent` 镜像） | `manager` / `node-agent` |
+| `ghcr.io/thinkflowlab/bot-project-computer` | 项目电脑与助手电脑批准基础镜像（预装 OpenSSH 客户端、rsync、开发工具链、Chromium 与 X11 虚拟桌面） | `project-image` |
+| `ghcr.io/thinkflowlab/bot-cloudflare-tunnel` | 可选 Cloudflare Tunnel 连接器 | `tunnel` |
 
 另有三个第三方镜像，在 `compose.yaml` 里固定到具体版本。`postgres:18.7-alpine` 为中心和远端计算节点分别提供数据库服务。`ghcr.io/searxng/searxng` 运行助手联网搜索用的 `searxng` 服务，见下文[联网搜索（SearXNG）](#联网搜索searxng)；`unclecode/crawl4ai` 运行网页读取用的 `crawl4ai` 服务，见下文[网页读取（crawl4ai）](#网页读取crawl4ai)。
 

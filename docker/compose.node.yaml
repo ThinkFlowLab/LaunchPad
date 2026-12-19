@@ -20,7 +20,7 @@
 # PostgreSQL (database bot_manager, volume postgres-data); never add --volumes (-v) to `down`.
 services:
   node-agent:
-    image: ghcr.io/digmate-org/bot-computer-manager:${BOT_IMAGE_TAG:-latest}
+    image: ghcr.io/thinkflowlab/bot-computer-manager:${BOT_IMAGE_TAG:-latest}
     command: ["node", "manager/node-agent.mjs"]
     depends_on:
       project-image:
@@ -43,7 +43,7 @@ services:
       MANAGER_DATABASE_URL: postgres://bot_manager@postgres:5432/bot_manager
       MANAGER_DATABASE_PASSWORD_FILE: /run/database-keys/password
       BOT_SYNC_CACHE_DIR: /data/sync-cache
-      BOT_PROJECT_IMAGE: ghcr.io/digmate-org/bot-project-computer:${BOT_IMAGE_TAG:-latest}
+      BOT_PROJECT_IMAGE: ghcr.io/thinkflowlab/bot-project-computer:${BOT_IMAGE_TAG:-latest}
       BOT_IMAGE_TAG: "${BOT_IMAGE_TAG:-latest}"
       BOT_AGENT_TOOLS_DIR: /opt/agent-tools
       BOT_PROJECT_TOOLS_DIR: /project-tools
@@ -76,7 +76,7 @@ services:
 
   # Writes the database password once (kept across restarts): postgres (uid 70) reads it as "other", node-agent as owner.
   database-key:
-    image: ghcr.io/digmate-org/bot-computer-manager:${BOT_IMAGE_TAG:-latest}
+    image: ghcr.io/thinkflowlab/bot-computer-manager:${BOT_IMAGE_TAG:-latest}
     command: ["node", "-e", "const fs = require('node:fs'), file = '/database-keys/password'; try { fs.writeFileSync(file, require('node:crypto').randomBytes(32).toString('hex'), { flag: 'wx', mode: 0o644 }); } catch (error) { if (error.code !== 'EEXIST') throw error; } if (!fs.readFileSync(file, 'utf8').trim()) throw new Error('Empty database password file'); fs.chmodSync(file, 0o644);"]
     network_mode: none
     read_only: true
@@ -122,7 +122,7 @@ services:
 
   # Pulls the matching project computer image into this node's local Docker daemon before node-agent starts.
   project-image:
-    image: ghcr.io/digmate-org/bot-project-computer:${BOT_IMAGE_TAG:-latest}
+    image: ghcr.io/thinkflowlab/bot-project-computer:${BOT_IMAGE_TAG:-latest}
     entrypoint: ["true"]
     network_mode: none
     read_only: true
