@@ -1131,15 +1131,30 @@ test('Slice 2 enforces daily semantic budget fail-closed, malformed JSON fail-cl
   assert.equal(stage2Attempts504, 2, 'Stage 2 must retry once on transient HTTP 503');
   assert.equal(delivered504.reason, 'semantic:重试后判定命中');
 
-  // 4. Crash recovery releases dead-owner pending_semantic lease so next tick processes it.
+  // 4. preview_dry_run with match_prompt degrades gracefully with warning when chat model is unconfigured.
+  await seed(f.h.store, 'UPDATE channel_service_bindings SET model_id=NULL WHERE chat_id=?', group.id);
+  const noModelPreview = await f.admin('/api/channels/chats/' + group.id + '/event-subscriptions/preview', 'POST', {
+    projects: ['agent-test-zone/admin-fixture-101'],
+    events: ['issue.opened'],
+    match_prompt: '只关注核心故障',
+  });
+  assert.equal(noModelPreview.status, 201, JSON.stringify(noModelPreview.value));
+  assert.ok(noModelPreview.value.stage1_matched >= 1);
+  assert.equal(noModelPreview.value.semantic_evaluated, 0);
+  assert.ok(noModelPreview.value.warnings.some(w => w.code === 'channel_service_model_not_configured'));
+
+  // 5. Crash recovery + spec transition (pending_semantic <-> pending): enqueue #505, then stop background ChannelService
+  //    polling so recover() and PATCH state-transition assertions cannot race against background ticks.
   await ingestWebhookChannelEvent(f.h.store, '101', 'issues', {
     action: 'opened',
     issue: { number: 505, title: 'Dead lease recovery test', state: 'open', labels: [], user: { login: 'u' }, html_url: 'https://github.com/agent-test-zone/admin-fixture-101/issues/505' },
   }, 'deliv-505', { now: now + 4000 });
   await f.service.eventSubscriptions.fanOut();
+  await f.service.close();
+
   await seed(
     f.h.store,
-    "UPDATE channel_event_deliveries SET engine_owner='dead-engine-999' WHERE subscription_id=? AND dedup_key='issue:505:opened'",
+    "UPDATE channel_event_deliveries SET state='pending_semantic', engine_owner='dead-engine-999' WHERE subscription_id=? AND dedup_key='issue:505:opened'",
     resilienceSub.id,
   );
   await f.service.eventSubscriptions.recover();
@@ -1147,7 +1162,6 @@ test('Slice 2 enforces daily semantic budget fail-closed, malformed JSON fail-cl
   assert.equal(recovered505.state, 'pending_semantic');
   assert.equal(recovered505.engine_owner, null, 'recover() must clear dead engine_owner on pending_semantic rows');
 
-  // 5. Spec transition: removing match_prompt promotes pending_semantic -> pending, adding match_prompt moves pending -> pending_semantic.
   const cleared = (await f.admin('/api/channels/event-subscriptions/' + resilienceSub.id, 'PATCH', {
     expected_revision: resilienceSub.revision,
     match_prompt: null,
@@ -1161,18 +1175,6 @@ test('Slice 2 enforces daily semantic budget fail-closed, malformed JSON fail-cl
   });
   const afterReAdd = (await deliveries(f, resilienceSub.id)).find(r => r.dedup_key === 'issue:505:opened');
   assert.equal(afterReAdd.state, 'pending_semantic', 'adding match_prompt must move unjudged pending rows to pending_semantic');
-
-  // 6. preview_dry_run with match_prompt degrades gracefully with warning when chat model is unconfigured.
-  await seed(f.h.store, 'UPDATE channel_service_bindings SET model_id=NULL WHERE chat_id=?', group.id);
-  const noModelPreview = await f.admin('/api/channels/chats/' + group.id + '/event-subscriptions/preview', 'POST', {
-    projects: ['agent-test-zone/admin-fixture-101'],
-    events: ['issue.opened'],
-    match_prompt: '只关注核心故障',
-  });
-  assert.equal(noModelPreview.status, 201, JSON.stringify(noModelPreview.value));
-  assert.ok(noModelPreview.value.stage1_matched >= 1);
-  assert.equal(noModelPreview.value.semantic_evaluated, 0);
-  assert.ok(noModelPreview.value.warnings.some(w => w.code === 'channel_service_model_not_configured'));
 });
 
 test('Slice 2 F1/F2/F3 regressions: immutable cross-midnight & edit-proof semantic budget, Stage 3 semantic bypass guard, and preview circuit breaker', async t => {
@@ -1310,18 +1312,6 @@ test('Slice 2 F1/F2/F3 regressions: immutable cross-midnight & edit-proof semant
     max_semantic_evals_per_day: 5,
   })).value.subscription;
 
-  await ingestWebhookChannelEvent(f.h.store, '101', 'issues', {
-    action: 'opened',
-    issue: { number: 604, title: 'Irrelevant doc typo', state: 'open', labels: [], user: { login: 'u' }, html_url: 'https://github.com/agent-test-zone/admin-fixture-101/issues/604' },
-  }, 'deliv-604', { now: now + 2000 });
-  await f.service.eventSubscriptions.fanOut();
-  // Simulate a stale pending row from an older revision (before match_prompt was added) with deliver_after <= now.
-  await seed(
-    f.h.store,
-    "UPDATE channel_event_deliveries SET state='pending', reason=NULL, subscription_revision=0, deliver_after=? WHERE subscription_id=? AND dedup_key='issue:604:opened'",
-    now,
-    f2Sub.id,
-  );
   let f2Stage3Woken = false;
   f.modelState.respond = async (body, res) => {
     const sys = String(body.messages?.[0]?.content ?? '');
@@ -1332,6 +1322,16 @@ test('Slice 2 F1/F2/F3 regressions: immutable cross-midnight & edit-proof semant
     f2Stage3Woken = true;
     replyChatCompletion(res, { role: 'assistant', content: 'SHOULD NOT WAKE' }, { stream: Boolean(body.stream) });
   };
+
+  // Directly seed a stale un-migrated pending row from an older revision (semantic_digest IS NULL, deliver_after <= now)
+  // so Stage 3 MUST intercept it and route it back to pending_semantic without waking the assistant.
+  await f.h.store.pg.sql`INSERT INTO channel_event_deliveries
+    (id, subscription_id, chat_id, event_id, project_id, event_type, dedup_key, event_payload,
+     state, batch_id, reason, error, subscription_revision, deliver_after, attempts, day,
+     message_id, turn_id, outbox_id, engine_owner, created_at, updated_at, semantic_digest)
+    VALUES ('deliv-f2-stale-604', ${f2Sub.id}, ${group.id}, NULL, '101', 'issue.opened', 'issue:604:opened',
+      ${JSON.stringify({ repository: 'agent-test-zone/admin-fixture-101', title: 'Irrelevant doc typo', html_url: 'https://github.com/agent-test-zone/admin-fixture-101/issues/604' })},
+      'pending', NULL, NULL, NULL, 0, ${now}, 0, 20261220, NULL, NULL, NULL, NULL, ${now}, ${now}, NULL)`;
   await f.service.eventSubscriptions.tick();
   await f.service.eventSubscriptions.tick();
   const row604 = await until(
