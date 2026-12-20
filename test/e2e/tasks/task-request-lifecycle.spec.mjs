@@ -65,7 +65,7 @@ async function fixture() {
       engine = new TaskEngine(store, manager, githubUrl + '/github');
       const tick = engine.tick.bind(engine);
       // Hold scheduling until the real pause/retry round trip has completed; never fabricate task states.
-      engine.tick = () => { if (advance) tick(); };
+      engine.tick = () => advance ? tick() : Promise.resolve();
       return { engine };
     });
     const { admin, password } = await setup(h), a = await account(admin); await repository(admin, a.id, '101');
@@ -79,7 +79,14 @@ async function fixture() {
       // In process, on the test-only scripted driver (Manager and QA run only on Pi in production, #1337).
       roles: ['manager', 'dev', 'qa'].map(role_id => ({ role_id, harness_ref: { id: scriptedHarness } })) })).status).toBe(200);
     return { h, admin, password, requests, qaStarted, releaseQA, close,
-      async run() { advance = true; await engine.tick(); return Promise.all(engine.active.values()); } };
+      async startQueuedTasks() {
+        advance = true;
+        await engine.tick();
+        // Keep the task promise in the array: completion depends on the test releasing QA.
+        const work = engine.working('101');
+        expect(work).toHaveLength(1);
+        return work;
+      } };
   } catch (error) { await close(); throw error; }
 }
 
@@ -106,7 +113,7 @@ for (const width of [1440, 390]) test(`a new report survives pause/retry and sho
     await expect(page.locator('#task-badges')).toContainText('已暂停');
     await page.getByRole('button', { name: '重试', exact: true }).click();
     await expect(page.locator('#task-badges')).toContainText('待执行');
-    running = await f.run(); await f.qaStarted;
+    [running] = await f.startQueuedTasks(); await f.qaStarted;
     await page.getByRole('button', { name: '刷新任务', exact: true }).click();
     const dialog = page.locator('#task-view');
     await expect(dialog).toContainText('独立 QA 正在新的上下文里验收候选');
