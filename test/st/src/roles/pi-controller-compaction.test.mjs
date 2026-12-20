@@ -48,7 +48,12 @@ test('Pi local command execution honors the configured cap, reports it, and reta
     { command: 'cat ../agent/live.json', timeout_seconds: 400 },
     { command: 'cat ../agent/live.json', timeout_seconds: 900 },
     { command: `node -e 'const fs=require("node:fs"),s=require("node:http").createServer((q,r)=>r.end("pi-ready"));s.listen(0,"127.0.0.1",()=>fs.writeFileSync("port",String(s.address().port)))' > service.log 2>&1`, keep_background: true, timeout_seconds: 400 },
-    { command: `node -e 'fetch("http://127.0.0.1:"+require("node:fs").readFileSync("port","utf8")).then(r=>r.text()).then(console.log)'` }
+    // The background snapshot can precede the listen callback that publishes the port.
+    {
+      command: `until [ -s port ]; do sleep 0.05; done
+        node -e 'fetch("http://127.0.0.1:"+require("node:fs").readFileSync("port","utf8")).then(r=>r.text()).then(console.log)'`,
+      timeout_seconds: 10,
+    }
   ];
   const f = await entryFixture(t, 'task.request', body => {
     const count = body.messages.filter(m => m.role === 'assistant').flatMap(m => m.tool_calls ?? []).filter(c => c.function.name === 'run_command').length;
