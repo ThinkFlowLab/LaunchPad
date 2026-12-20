@@ -5,7 +5,7 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import postgres from 'postgres';
-import { seed } from '../../../fixtures/store.mjs';
+import { releaseTestStores, seed } from '../../../fixtures/store.mjs';
 import { fixtureStore } from '../../../fixtures/database-fixture.mjs';
 import { testDatabase } from '../../../fixtures/postgres.mjs';
 import { copyAll, copyGet } from '../../../fixtures/identity-copies.mjs';
@@ -49,6 +49,24 @@ test('schema fixtures generate current timestamps and reopening retains that dat
     assert.equal(copyGet(reopened, "SELECT count(*) n FROM accounts WHERE id='kept'").n, 1);
     assert.ok(roles(reopened).every(row => row.created_at === new Date(now).toISOString()));
   } finally { reopened.close(); }
+});
+
+test('file teardown waits for synchronous store closes before draining the reset clients', async () => {
+  const store = await fixtureStore(':memory:', randomBytes(32));
+  const closing = Promise.withResolvers(), resume = Promise.withResolvers(), events = [];
+  const close = store.pg.close.bind(store.pg);
+  store.pg.close = async () => {
+    closing.resolve();
+    await resume.promise;
+    await close();
+    events.push('database closed');
+  };
+  store.close();
+  await closing.promise;
+  const teardown = releaseTestStores().then(() => events.push('stores released'));
+  resume.resolve();
+  await Promise.all([teardown, store.closeAsync()]);
+  assert.deepEqual(events, ['database closed', 'stores released']);
 });
 
 test('pooled testDatabase reuses clean databases, resets rows/sequences/seed rows, and isolates concurrent handles', async t => {

@@ -61,10 +61,15 @@ const warnMockedTimers = () => {
   if (globalThis.clearInterval !== realClearInterval) console.error('[test store] closed while setInterval/clearInterval are mocked: call t.mock.timers.reset() before the store closes, or this process never exits');
 };
 
+// Drain both forgotten stores and releases that a synchronous close() started but did not await.
+export async function releaseTestStores() {
+  for (const entry of [...open]) await entry.release();
+}
+
 if (process.env.NODE_TEST_CONTEXT || /\.test\.m?js$/.test(process.argv[1] ?? '')) {
   const { after } = await import('node:test');
   after(async () => {
-    for (const entry of [...open]) await entry.release();
+    await releaseTestStores();
     await closeTestDatabasePools();
   });
 }
@@ -89,15 +94,15 @@ export async function openStore(path, key, options = {}) {
   statementRecorders.set(store, fn => { recorder = fn; });
   // Closing the store also closes its pool, and drops the database of an in-memory store, which nothing can reopen.
   const close = store.close.bind(store), closeAsync = store.closeAsync.bind(store);
+  // An in-memory drop can open a reset client. Keep the entry visible to file teardown until that drop finishes.
   let released;
   const entry = {
     release: () => released ??= (async () => {
-      open.delete(entry);
       await closeAsync().catch(() => {});
       await database.close();
       closed();
       if (path === ':memory:') await target.drop();
-    })(),
+    })().finally(() => open.delete(entry)),
   };
   open.add(entry);
   store.close = () => {
