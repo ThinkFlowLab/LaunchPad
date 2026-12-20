@@ -554,23 +554,3 @@ def prepare_runtime_workspace(*, migrate_config=True):
   await assert.rejects(configure(join(home, 'changed-policy'), { FIXTURE_CHANGES_POLICY: '1' }),
     /WorkSwarm permissions changed during workspace preparation/);
 });
-
-test('concurrent WorkSwarm runs reserve distinct ports and release only their own reservations', t => {
-  const root = mkdtempSync(join(tmpdir(), 'workswarm-ports-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const module = pathToFileURL(resolve('runner/workswarm.mjs')).href;
-  const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
-    import assert from 'node:assert/strict';
-    import { readdir } from 'node:fs/promises';
-    import { reserveWorkSwarmPorts, releaseWorkSwarmPorts } from ${JSON.stringify(module)};
-    const dev = 'a'.repeat(48), reviewer = 'b'.repeat(48);
-    const allocated = await Promise.all([reserveWorkSwarmPorts(dev), reserveWorkSwarmPorts(reviewer)]);
-    assert.equal(new Set(allocated.flatMap(Object.values)).size, 6);
-    await releaseWorkSwarmPorts(dev);
-    const directory = process.env.BOT_LOCAL_WORKSPACE + '/.workswarm-ports';
-    assert.deepEqual((await readdir(directory)).sort(), Object.values(allocated[1]).map(String).sort());
-    await releaseWorkSwarmPorts(reviewer);
-    assert.deepEqual(await readdir(directory), []);
-  `], { env: { ...process.env, BOT_LOCAL_EXECUTION: 'true', BOT_LOCAL_WORKSPACE: root }, encoding: 'utf8' });
-  assert.equal(child.status, 0, child.stderr);
-});

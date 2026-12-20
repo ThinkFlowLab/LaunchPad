@@ -32,8 +32,6 @@ export async function releaseAcpPorts(instanceId) {
   }));
 }
 
-export const releaseWorkSwarmPorts = releaseAcpPorts;
-
 function canBind(port) {
   return new Promise((resolve, reject) => {
     const server = createServer();

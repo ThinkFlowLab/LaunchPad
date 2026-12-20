@@ -32,7 +32,7 @@ test('generic ACP port reservations are non-ephemeral, exclusive across runs and
     import assert from 'node:assert/strict';
     import { readdir, readlink } from 'node:fs/promises';
     import { join } from 'node:path';
-    import { releaseAcpPorts, releaseWorkSwarmPorts, reserveAcpPorts, reserveWorkSwarmPorts } from ${JSON.stringify(moduleUrl)};
+    import { releaseAcpPorts, reserveAcpPorts, reserveWorkSwarmPorts } from ${JSON.stringify(moduleUrl)};
     const dev = 'a'.repeat(48), reviewer = 'b'.repeat(48);
     const [devPorts, reviewerPorts] = await Promise.all([
       reserveAcpPorts(dev, ['fixture', 'sidecar']),
@@ -53,7 +53,7 @@ test('generic ACP port reservations are non-ephemeral, exclusive across runs and
     assert.deepEqual(Object.keys(swarm).sort(), ['agent-server', 'gateway', 'web']);
     assert.equal(new Set(Object.values(swarm)).size, 3);
     for (const port of Object.values(swarm)) assert.ok(port >= 18_000 && port < 28_000);
-    await releaseWorkSwarmPorts(dev);
+    await releaseAcpPorts(dev);
     assert.deepEqual(await readdir(directory), []);
     await assert.rejects(reserveAcpPorts('short', ['fixture']), /acp_instance_required/);
     await assert.rejects(reserveAcpPorts(dev, ['fixture', 'fixture']), /acp_port_names_invalid/);
