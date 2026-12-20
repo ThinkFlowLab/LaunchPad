@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test';
+import { test as base, expect } from '@playwright/test';
 import { useSetupSession } from '../helpers/setup-session.mjs';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
@@ -11,12 +11,24 @@ import { TaskEngine } from '../../../dist/agent/engine.js';
 import { workswarmLaunch, workswarmRelease } from '../../../runner/acp-products.mjs';
 import { consoleSave, confirmDiscard } from '../helpers/console-save.mjs';
 import { registerRoleHarness, harnesses } from '../../../dist/roles/harness.js';
-
 import { seed, seedRoleHead } from '../../fixtures/store.mjs';
-test('角色按能力选择 Agent 后端，展示外部后端的就绪状态与模型来源', async ({ page }) => {
-  const prevToolsDir = process.env.BOT_AGENT_TOOLS_DIR;
-  const toolsDir = mkdtempSync(join(tmpdir(), 'e2e-agent-tools-'));
-  process.env.BOT_AGENT_TOOLS_DIR = toolsDir;
+
+const test = base.extend({
+  toolsDir: async ({}, use) => {
+    const previous = process.env.BOT_AGENT_TOOLS_DIR;
+    const dir = mkdtempSync(join(tmpdir(), 'e2e-agent-tools-'));
+    process.env.BOT_AGENT_TOOLS_DIR = dir;
+    try {
+      await use(dir);
+    } finally {
+      if (previous === undefined) delete process.env.BOT_AGENT_TOOLS_DIR;
+      else process.env.BOT_AGENT_TOOLS_DIR = previous;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+});
+
+test('角色按能力选择 Agent 后端，展示外部后端的就绪状态与模型来源', async ({ page, toolsDir }) => {
   const arch = process.arch === 'arm64' ? 'arm64' : 'x64';
   mkdirSync(join(toolsDir, 'codex', '0.166.0', 'bin'), { recursive: true });
   writeFileSync(join(toolsDir, 'codex', '0.166.0', 'bin', 'codex'), '#!/bin/sh\nexit 0\n');
@@ -48,11 +60,10 @@ test('角色按能力选择 Agent 后端，展示外部后端的就绪状态与�
 
   const h = await harness(undefined, undefined, store => ({ engine: new TaskEngine(store, { call: async () => null }), maxBodyBytes: 1024 * 1024 })), errors = [];
   page.on('pageerror', error => errors.push(error.message));
-  let readerContext, legacyPage;
+  let readerContext;
   try {
     const { admin } = await setup(h), a = await account(admin);
     await repository(admin, a.id, '101');
-    await repository(admin, a.id, '102');
     const port = upstream.address().port;
     const model = await admin('/api/models', 'POST', { repository_id: '101', model_name: 'Fixture', api_url: `http://127.0.0.1:${port}/v1`, api_key: testPassword() });
     const responsesModel = await admin('/api/models', 'POST', { repository_id: '101', provider_name: 'Responses', model_name: 'Fixture-Responses', api_url: `http://127.0.0.1:${port}/v1/responses`, api_key: testPassword() });
@@ -62,8 +73,6 @@ test('角色按能力选择 Agent 后端，展示外部后端的就绪状态与�
     // Load the signed-out reader's login page alongside the admin console. Only sign in after the probe.
     readerContext = await page.context().browser().newContext({ viewport: { width: 1440, height: 1000 } });
     const readerPage = await readerContext.newPage();
-    legacyPage = await page.context().newPage();
-    legacyPage.on('pageerror', error => errors.push(error.message));
     readerPage.on('pageerror', error => errors.push(error.message));
     await Promise.all([
       page.goto(h.admin + '/#/projects/101/roles'),
@@ -73,20 +82,16 @@ test('角色按能力选择 Agent 后端，展示外部后端的就绪状态与�
     await expect(page.getByTestId('backend-availability-card')).toBeVisible();
     await expect(page.getByTestId('backend-availability-card')).toContainText('Claude Code');
     await expect(page.getByTestId('backend-availability-card')).toContainText('Codex');
-    // The migration replaces a role head. Use a different project so it can run alongside
-    // the two sessions that must see the same probe, within this test's single deadline.
-    await checkTogether(
-      checkCurrentBackends({ page, readerPage, h, admin, toolsDir, responsesModel, anthropicModel }),
-      checkDefaultsAndMigration({ page: legacyPage, h, admin }),
-    );
+    for (const role of ['manager', 'test', 'ux', 'qa']) {
+      await goRolePage(page, { role });
+      await checkBackendChoice(page, role);
+    }
+    await checkCurrentBackends({ page, readerPage, h, admin, responsesModel, anthropicModel });
     expect(errors).toEqual([]);
   } finally {
-    if (prevToolsDir === undefined) delete process.env.BOT_AGENT_TOOLS_DIR;
-    else process.env.BOT_AGENT_TOOLS_DIR = prevToolsDir;
-    await Promise.all([readerContext?.close(), legacyPage?.close()]);
+    await readerContext?.close();
     await h.stop();
     await new Promise(r => { upstream.close(r); upstream.closeAllConnections(); });
-    rmSync(toolsDir, { recursive: true, force: true });
   }
 });
 
@@ -106,23 +111,18 @@ async function checkBackendChoice(page, role) {
   for (const backend of ['pi', 'claude_code', 'codex']) expect(options.find(o => o.value === backend).disabled).toBe(false);
 }
 
-async function checkDefaultsAndMigration({ page, h, admin }) {
-  await page.goto(h.admin + '/#/projects/102/roles/manager');
-  await checkBackendChoice(page, 'manager');
-  for (const role of ['test', 'ux', 'qa']) {
-    await goRolePage(page, { role });
-    await checkBackendChoice(page, role);
-  }
-
+// Discard the WorkSwarm selection to read an imported V2 head in the existing developer form.
+// The model probe and its two sessions use a separate store, so this cannot overwrite their data.
+async function checkLegacyMigration(page, h, admin) {
   // Start from a persisted V2 definition without the attribution marker.
-  const path = '/api/repositories/102/roles';
+  const path = '/api/repositories/101/roles';
   expect((await admin(path, 'PUT', { expected_revision: 0, enabled: true, roles: [] })).status).toBe(200);
-  const [head] = await h.store.pg.sql`SELECT config FROM role_config_heads WHERE repository_id='102'`;
+  const [head] = await h.store.pg.sql`SELECT config FROM role_config_heads WHERE repository_id='101'`;
   const old = JSON.parse(head.config);
   const dev = old.roles.find(r => r.role_id === 'dev');
   delete dev.entry_harness_source; dev.harness_ref = { id: 'codex', version: '1' };
-  await seedRoleHead(h.store, '102', old);
-  await goRolePage(page, { role: 'dev' });
+  await seedRoleHead(h.store, '101', old);
+  await confirmDiscard(page);
   const warning = page.getByText('检视与 Actions 的开发执行器仍为 Pi，直到该角色的后端选择发生变更', { exact: true });
   await expect(warning).toBeVisible();
   await expect(page.getByRole('combobox', { name: 'dev Agent 后端', exact: true })).toHaveValue('codex');
@@ -131,7 +131,11 @@ async function checkDefaultsAndMigration({ page, h, admin }) {
   await expect(warning).toBeVisible();
   expect((await admin(path)).value.configuration.roles.find(r => r.role_id === 'dev').entry_harness_source).toBeUndefined();
   await page.getByRole('combobox', { name: 'dev Agent 后端', exact: true }).selectOption('claude_code');
-  await consoleSave(page).click();
+  const [save] = await Promise.all([
+    page.waitForResponse(r => r.url() === h.admin + path && r.request().method() === 'PUT'),
+    consoleSave(page).click(),
+  ]);
+  expect(save.status()).toBe(200);
   await expect(page.locator('#project-page .flash')).toContainText('角色配置已保存');
   await expect(warning).toHaveCount(0);
   await page.reload();
@@ -140,10 +144,17 @@ async function checkDefaultsAndMigration({ page, h, admin }) {
   expect((await admin(path)).value.configuration.roles.find(r => r.role_id === 'dev').entry_harness_source).toBe('role');
 }
 
-async function checkCurrentBackends({ page, readerPage, h, admin, toolsDir, responsesModel, anthropicModel }) {
-  await goRolePage(page, { role: 'dev' });
-  await checkBackendChoice(page, 'dev');
+async function checkWorkSwarm(page, toolsDir, admin) {
+  // Configure the relay only after checking the product declaration without a model.
+  // Both WorkSwarm and the Claude Code selection saved during migration accept Messages.
+  const model = await admin('/api/models', 'POST', {
+    repository_id: '101', model_name: 'Fixture-Claude', api_url: 'http://127.0.0.1:9/v1/messages', api_key: testPassword(),
+  });
+  expect(model.status).toBe(201);
+  expect((await admin('/api/repositories/101/policy', 'PATCH', { model_id: model.value.model.id })).status).toBe(200);
+  await confirmDiscard(page);
   const acpPicker = page.getByLabel('dev Agent 后端', { exact: true });
+  await expect(acpPicker).toHaveValue('pi');
   await acpPicker.selectOption('workswarm');
   const swarmStatus = page.getByTestId('backend-runtime-status');
   await expect(swarmStatus).toContainText('WorkSwarm');
@@ -153,7 +164,7 @@ async function checkCurrentBackends({ page, readerPage, h, admin, toolsDir, resp
   for (const width of [1440, 390]) {
     await page.setViewportSize({ width, height: 900 });
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-    await swarmStatus.scrollIntoViewIfNeeded();
+    await expect(swarmStatus).toBeVisible();
   }
   const swarmRoot = join(toolsDir, 'acp', 'workswarm');
   const swarmVersion = join(swarmRoot, workswarmRelease.version);
@@ -174,8 +185,14 @@ async function checkCurrentBackends({ page, readerPage, h, admin, toolsDir, resp
   for (const width of [1440, 390]) {
     await page.setViewportSize({ width, height: 900 });
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-    await swarmStatus.scrollIntoViewIfNeeded();
+    await expect(swarmStatus).toBeVisible();
   }
+  await page.setViewportSize({ width: 1440, height: 1000 });
+}
+
+async function checkCurrentBackends({ page, readerPage, h, admin, responsesModel, anthropicModel }) {
+  await goRolePage(page, { role: 'dev' });
+  await checkBackendChoice(page, 'dev');
   await page.setViewportSize({ width: 1440, height: 900 });
   // Save both edits from the reviewer page so the refreshed form shows the model source.
   await page.getByRole('combobox', { name: 'dev Agent 后端', exact: true }).selectOption('claude_code');
@@ -310,7 +327,7 @@ test.describe('agent-backends-declared', () => {
   // #1192 review F1/F4: a driver registered by the product that ships it (environment `workspace` with task tools) must
   // read as a product-managed backend on a real page, at phone and desktop widths, and its role box must not offer the
   // tool-volume path — that volume installs Claude Code and Codex, not an ACP product.
-  test('a product-declared backend reads as product-managed at 390 and 1440', async ({ page }) => {
+  test('a product-declared backend reads as product-managed at 390 and 1440', async ({ page, toolsDir }) => {
     registerRoleHarness({
       id: 'declared_page_fixture', version: '1', session: 'external_session', events: 'acp_session_events',
       kinds: ['writer', 'observer', 'evaluator'], model_api: ['openai-chat-completions'], environment: 'workspace',
@@ -341,7 +358,7 @@ test.describe('agent-backends-declared', () => {
         await expect(row).not.toContainText('请平台管理员');
         expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
       }
-      // The role form states the same declaration and offers no tool-volume action.
+      // Contrast the tool-managed ACP runtime with the product-managed driver on the same form.
       await goRolePage(page, { role: 'dev' });
       await page.getByTestId('role-form').getByRole('combobox', { name: 'dev Agent 后端', exact: true }).selectOption('declared_page_fixture');
       const box = page.getByTestId('backend-runtime-status');
@@ -353,6 +370,8 @@ test.describe('agent-backends-declared', () => {
       await expect(box).toContainText('平台网关（按角色配置解析）');
       await expect(box).not.toContainText('工具卷');
       await expect(box.getByRole('link', { name: '打开工具卷设置' })).toHaveCount(0);
+      await checkWorkSwarm(page, toolsDir, admin);
+      await checkLegacyMigration(page, h, admin);
       expect(errors).toEqual([]);
     } finally {
       // The registry is process-wide: drop the fixture so a following spec file in the same worker still sees exactly the
