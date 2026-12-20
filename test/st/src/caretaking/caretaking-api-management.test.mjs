@@ -101,8 +101,7 @@ async function seedSucceededRun(store, repoId, taskId, runExtra = {}, goals = []
 }
 
 test('Overview REST API enforces RBAC, supports full CRUD, keeps /overview/status pure SQLite, and validates settings/optimistic locks', async t => {
-  const h = await harness();
-  t.after(() => h.stop());
+  const h = await harness(t);
   const { admin, password } = await setup(h);
   const acc = await account(admin);
   await repository(admin, acc.id, '101');
@@ -373,7 +372,7 @@ test('Overview REST API enforces RBAC, supports full CRUD, keeps /overview/statu
 
 test('ManagementService exposes 4 read queries & 5 write commands, enforces RBAC, and supports Issue-created-but-backlink-failed recovery', async t => {
   const store = await openStore(':memory:', randomBytes(32));
-  t.after(() => store.close());
+  t.after(() => store.closeAsync());
 
   await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('acc-1','fixture','github_app','1',?,'now')", store.secrets.seal({ private_key: 'pem-stub' }, 'account:acc-1'));
   await seed(store, "INSERT INTO repositories VALUES('101','acme/caretaking','10','acc-1')");
@@ -637,7 +636,7 @@ test('ManagementService exposes 4 read queries & 5 write commands, enforces RBAC
 
 test('F1: ScheduleService validates and registers manager.check with mode=overview_caretaking and rejects unknown modes', async t => {
   const store = await openStore(':memory:', randomBytes(32));
-  t.after(() => store.close());
+  t.after(() => store.closeAsync());
 
   const now = Date.parse('2026-12-04T00:00:00Z');
   await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('acc-1','fixture','github_app','1',?,'now')", store.secrets.seal({ private_key: 'pem-stub' }, 'account:acc-1'));
