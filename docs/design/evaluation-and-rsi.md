@@ -297,7 +297,7 @@ S4 把回放运行、配对对比、晋升门禁与回滚收敛到既有评测�
 
 ### 模块职责与契约
 
-- `src/review/rule-catalog.ts`：声明内置稳定规则 ID 与分类映射；`normalizeRuleId` 接受内置 ID、`skill:<name>`、`check:<key>`（后者规范化为小写），拒绝其他值。`src/review/findings.ts`、`src/review/post-review-input.ts`、`src/agent/model.ts` 在 `finish_review`/`post_review` 的 finding schema 校验并归一化可选 `rule_id`；`src/tasks/github-write.ts` 把 `rule_id` 与 `path` 传给 `recordAiReviewMetric`，`src/pr-metrics/collector.ts` 写入 `pr_ai_review_findings`（冲突时用 `COALESCE` 保留已有标记）。
+- `src/review/rule-catalog.ts`：声明内置稳定规则 ID 与分类映射；`normalizeRuleId` 接受内置 ID、`skill:<name>`、`check:<key>`（后者规范化为小写），拒绝其他值。`src/review/findings.ts`、`src/review/post-review-input.ts`、`src/agent/model.ts` 在 `finish_review`/`post_review` 的 finding schema 校验并归一化可选 `rule_id`；`src/review/publish-delivery.ts` 把 `rule_id` 与 `path` 传给 `recordAiReviewMetric`，`src/pr-metrics/collector.ts` 写入 `pr_ai_review_findings`（冲突时用 `COALESCE` 保留已有标记）。
 - `policy.ts` 是纯函数层：90d 规则评估（`insufficient_data` 门限 20 次 exposure；零采纳或采纳 <10% 且驳回 >50% 给出建议）、路径规范化与缺陷签名、30d 热点聚合（同一 PR 同目录去重、按命中数排序取 top N）与开放 PR 并发计数。
 - `storage.ts`：规则设置读写、候选/聚合读取、`schedule_events` 去重写入（`pg_advisory_xact_lock_shared('schedule_events')` + `ON CONFLICT (event_key) DO NOTHING RETURNING sequence`）。
 - `service.ts`：`readPruningOverview` 只读计算规则评估/热点并读取已持久化候选与归档；`runReviewPruningInspection` 先归档超 180d 原始 finding 到 `review_rule_rollups` 并删除原表行，再持久化 180d 缺陷候选（≥2 次；已存在候选保留确认/驳回状态并更新出现次数，低于阈值的旧候选更新为 0），随后读取总览、按事件键为每个建议和并发热点写 `schedule_events`（`review.pruning.suggested` / `review.hotspot.concurrency`）并写 `review.pruning.inspected` 审计；`updatePruningSettings` 与 `resolveDefectCluster` 校验输入/原因并写设置与 `review.pruning.settings_updated`、`review.pruning.cluster_confirmed`/`dismissed` 审计。确认候选只登记状态、原因与审计，不生成或修改任何文件/配置。

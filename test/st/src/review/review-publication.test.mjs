@@ -3,7 +3,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { acceptanceFixture } from '../../../fixtures/acceptance-fixture.mjs';
 import { emptyRepositoryFixture } from '../../../fixtures/empty-repository-helpers.mjs';
-import { TaskError } from '../../../../dist/agent/common.js';
+import { Redactor, TaskError } from '../../../../dist/agent/common.js';
+import { publishReviewDelivery } from '../../../../dist/tasks/github-write.js';
 import { queueWebhook } from '../../../../dist/review/queue.js';
 import { dispatchUpdateDataPg } from '../../../../dist/storage/dispatch-payloads.js';
 import { roleApi } from '../../../../dist/roles/api.js';
@@ -33,6 +34,43 @@ async function comment(h, id, body) {
 }
 const logs = (h, type) => copyAll(h.store, 'SELECT content FROM task_logs WHERE task_id=? ORDER BY rowid', h.taskId).map(row => JSON.parse(row.content)).filter(value => value.type === type);
 const task = h => copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', h.taskId);
+
+test('review publication refreshes changed files after a head change and rejects stale skipped paths before writing', async t => {
+  const reviewed = 'a'.repeat(40), updated = 'b'.repeat(40);
+  let head = reviewed;
+  const writes = [], fileReads = [];
+  const h = await emptyRepositoryFixture(t, {
+    github(path, send, res) {
+      if (res.req.method !== 'GET') writes.push(path);
+      if (path.endsWith('/pulls/1')) {
+        send({ number: 1, state: 'open', head: { sha: head } });
+        return true;
+      }
+      if (path.endsWith('/pulls/1/files')) {
+        fileReads.push(head);
+        send([{ filename: 'new.js' }]);
+        return true;
+      }
+    },
+  });
+  const row = { ...task(h), head_sha: reviewed };
+  const publish = path => publishReviewDelivery(h.store, row, {
+    target: { type: 'pr', number: 1 }, key: null, summary: 'Reviewed the change.',
+    findings: [], labels: [], resolved_comments: [], skipped_files: [{ path, reason: 'Generated' }],
+  }, new Redactor(), async () => {}, undefined, h.githubUrl, { files: [{ filename: 'old.js' }] });
+
+  const first = await publish('new.js');
+  assert.equal(first.error, 'invalid_arguments');
+  assert.equal(first.path, 'new.js');
+  assert.deepEqual(fileReads, []);
+
+  head = updated;
+  const second = await publish('old.js');
+  assert.equal(second.error, 'invalid_arguments');
+  assert.equal(second.path, 'old.js');
+  assert.deepEqual(fileReads, [updated]);
+  assert.deepEqual(writes, []);
+});
 
 /**
  * The engine, ticked by the test only: a finished review's next round is queued, and the test reads it before it runs.
