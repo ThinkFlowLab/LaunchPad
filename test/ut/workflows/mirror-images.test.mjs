@@ -84,23 +84,32 @@ const sha256 = text => `sha256:${createHash('sha256').update(text).digest('hex')
 const upstream = '{"manifests":["upstream"]}';
 const source = `docker.io/library/fixture:1.0@${sha256(upstream)}`, target = 'ghcr.io/thinkflowlab/mirror/fixture:1.0';
 // inspect --raw prints the mirror's manifest (the file target) or fails when there is none; create copies the manifest
-// named in copy (upstream unless a test changes it) to the mirror.
+// named in copy (upstream unless a test changes it) to the mirror, after refusing as many times as the file refusals
+// says. sleep only records its call.
 const fake = `#!/bin/sh
 fake=$(dirname "$0")
 printf 'docker %s\\n' "$*" >> "$fake/calls.log"
 case "$1 $2 $3" in
   "buildx imagetools inspect") [ "$4 $5" = "--raw ${target}" ] && [ -e "$fake/target" ] && cat "$fake/target" ;;
-  "buildx imagetools create") [ "$4 $5 $6" = "--tag ${target} ${source}" ] && cat "$fake/copy" > "$fake/target" ;;
+  "buildx imagetools create")
+    left=$(cat "$fake/refusals")
+    if [ "$left" -gt 0 ]; then echo $((left - 1)) > "$fake/refusals"; echo 'denied: permission_denied: write_package' >&2; exit 1; fi
+    [ "$4 $5 $6" = "--tag ${target} ${source}" ] && cat "$fake/copy" > "$fake/target" ;;
   *) exit 2 ;;
 esac
 `;
+const fakeSleep = `#!/bin/sh
+printf 'sleep %s\\n' "$*" >> "$(dirname "$0")/calls.log"
+`;
 
-function copy(t, { onMain = true, mirrored, copied = upstream } = {}) {
+function copy(t, { onMain = true, mirrored, copied = upstream, refusals = 0 } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'mirror-copy-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const bin = join(root, 'bin'), script = join(root, 'copy.sh');
   mkdirSync(bin);
   writeFileSync(join(bin, 'docker'), fake); chmodSync(join(bin, 'docker'), 0o755);
+  writeFileSync(join(bin, 'sleep'), fakeSleep); chmodSync(join(bin, 'sleep'), 0o755);
+  writeFileSync(join(bin, 'refusals'), String(refusals));
   writeFileSync(join(bin, 'calls.log'), ''); writeFileSync(join(bin, 'copy'), copied);
   if (mirrored !== undefined) writeFileSync(join(bin, 'target'), mirrored);
   writeFileSync(script, job.steps.find(step => step.name === 'Copy the pinned image').run);
@@ -109,7 +118,8 @@ function copy(t, { onMain = true, mirrored, copied = upstream } = {}) {
     env: { PATH: `${bin}:${process.env.PATH}`, SOURCE: source, TARGET: target, PUBLISH: String(onMain) } });
   const calls = readFileSync(join(bin, 'calls.log'), 'utf8').trim().split('\n').filter(Boolean);
   const mirror = existsSync(join(bin, 'target')) ? readFileSync(join(bin, 'target'), 'utf8') : undefined;
-  return { status: result.status, log: `${result.stdout}${result.stderr}`, creates: calls.filter(call => call.includes(' create ')), mirror };
+  return { status: result.status, log: `${result.stdout}${result.stderr}`, creates: calls.filter(call => call.includes(' create ')),
+    sleeps: calls.filter(call => call.startsWith('sleep ')), mirror };
 }
 
 test('a mirror that already has the pinned digest is not copied again', t => {
@@ -126,6 +136,20 @@ test('on main a missing or outdated mirror is copied from the pinned upstream di
     assert.deepEqual(run.creates, [`docker buildx imagetools create --tag ${target} ${source}`]);
     assert.equal(run.mirror, upstream);
   }
+});
+
+// GHCR refused the first push to three new packages at once (write_package) while it linked them to the repository.
+test('a refused copy is tried three times before the job fails', t => {
+  const create = `docker buildx imagetools create --tag ${target} ${source}`;
+  const retried = copy(t, { refusals: 2 });
+  assert.equal(retried.status, 0, retried.log);
+  assert.deepEqual(retried.creates, [create, create, create]);
+  assert.deepEqual(retried.sleeps, ['sleep 20', 'sleep 40']);
+  assert.equal(retried.mirror, upstream);
+  const refused = copy(t, { refusals: 3 });
+  assert.equal(refused.status, 1, refused.log);
+  assert.equal(refused.creates.length, 3);
+  assert.equal(refused.mirror, undefined);
 });
 
 test('a copy that ends with another digest fails the job', t => {

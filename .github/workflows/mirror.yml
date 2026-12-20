@@ -77,7 +77,14 @@ jobs:
             echo "::error title=$TARGET is not mirrored::It does not have $pinned yet. Only a run of main copies it from $SOURCE."
             exit 1
           fi
-          docker buildx imagetools create --tag "$TARGET" "$SOURCE"
+          # The first push to a new package can be refused (403 permission_denied: write_package) while GHCR is still
+          # linking the package it has just created to this repository; a later attempt goes through.
+          for attempt in 1 2 3; do
+            if docker buildx imagetools create --tag "$TARGET" "$SOURCE"; then break; fi
+            if [ "$attempt" = 3 ]; then exit 1; fi
+            echo "Copy attempt $attempt failed; retrying in $((attempt * 20)) s."
+            sleep $((attempt * 20))
+          done
           current=$(digest "$TARGET")
           if [ "$current" != "$pinned" ]; then
             echo "::error title=$TARGET has another digest::The copy of $SOURCE is $current."
