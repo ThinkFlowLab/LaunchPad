@@ -47,10 +47,7 @@ export function roleHash(name, view) {
 
 /** Navigate within the current project to the role list, a role form, or an in-page tab (manager/library). */
 export async function goRolePage(page, { role, view, tab } = {}) {
-  const project = await page.evaluate(() => {
-    const m = location.hash.match(/#\/projects\/([^/]+)/);
-    return m ? m[1] : '101';
-  });
+  const project = new URL(page.url()).hash.match(/#\/projects\/([^/]+)/)?.[1] ?? '101';
   const id = roleIds[role] || role;
   const activeTab = tab || view;
   const next = activeTab ? `#/projects/${project}/roles?tab=${activeTab}`
@@ -58,8 +55,9 @@ export async function goRolePage(page, { role, view, tab } = {}) {
     : `#/projects/${project}/roles`;
   await page.evaluate(h => { location.hash = h; }, next);
   if (role) {
-    await expect(page.getByTestId('role-form')).toBeVisible({ timeout: 15000 });
-    await expect(page.locator(`[id="role-${id}-basic"]`)).toBeVisible({ timeout: 15000 });
+    // The previous form can still be visible while the requested role loads.
+    const form = page.getByTestId('role-form').filter({ visible: true });
+    await expect(form.locator(`[id="role-${id}-basic"]`)).toBeVisible({ timeout: 15000 });
   }
   else if (!activeTab) {
     await expect(page.getByRole('heading', { name: '角色概览', exact: true }).or(page.getByRole('heading', { name: 'Roles', exact: true }))).toBeVisible({ timeout: 15000 });

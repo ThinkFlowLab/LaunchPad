@@ -1,13 +1,12 @@
 import { test, expect } from '@playwright/test';
 import { useSetupSession } from '../helpers/setup-session.mjs';
-import { nextFrames } from '../helpers/settle.mjs';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { harness, setup, account, repository, testPassword } from '../../fixtures/helpers.mjs';
-import { openRoleAdvanced, goRolePage, openRoleFormAdvanced } from '../helpers/open-role-advanced.mjs';
+import { openRoleAdvanced, goRolePage } from '../helpers/open-role-advanced.mjs';
 import { TaskEngine } from '../../../dist/agent/engine.js';
 import { workswarmLaunch, workswarmRelease } from '../../../runner/acp-products.mjs';
 import { consoleSave, confirmDiscard } from '../helpers/console-save.mjs';
@@ -49,6 +48,7 @@ test('角色按能力选择 Agent 后端，展示外部后端的就绪状态与�
 
   const h = await harness(undefined, undefined, store => ({ engine: new TaskEngine(store, { call: async () => null }), maxBodyBytes: 1024 * 1024 })), errors = [];
   page.on('pageerror', error => errors.push(error.message));
+  let readerContext;
   try {
     const { admin } = await setup(h), a = await account(admin);
     await repository(admin, a.id, '101');
@@ -58,7 +58,14 @@ test('角色按能力选择 Agent 后端，展示外部后端的就绪状态与�
     const anthropicModel = await admin('/api/models', 'POST', { repository_id: '101', provider_name: 'Anthropic', model_name: 'Fixture-Claude', api_url: `http://127.0.0.1:${port}/v1/messages`, api_key: testPassword() });
     await admin('/api/repositories/101/policy', 'PATCH', { model_id: model.value.model.id });
     await useSetupSession(page, admin);
-    await page.goto(h.admin + '/#/projects/101/roles');
+    // Load the signed-out reader's login page alongside the admin console. Only sign in after the probe.
+    readerContext = await page.context().browser().newContext({ viewport: { width: 1440, height: 1000 } });
+    const readerPage = await readerContext.newPage();
+    readerPage.on('pageerror', error => errors.push(error.message));
+    await Promise.all([
+      page.goto(h.admin + '/#/projects/101/roles'),
+      readerPage.goto(h.admin + '/#/projects/101/roles/reviewer'),
+    ]);
     // Leave the developer form open for the WorkSwarm checks below.
     const roles = ['manager', 'test', 'reviewer', 'ux', 'qa', 'dev'];
     await openRoleAdvanced(page);
@@ -174,12 +181,8 @@ test('角色按能力选择 Agent 后端，展示外部后端的就绪状态与�
     await expect(page.getByTestId('local-config-notice')).toHaveCount(0);
     await expect(page.getByTestId('backend-runtime-status')).toContainText('连通性未探测');
     await expect(page.getByTestId('probe-role-model')).toBeVisible();
-    const scrollUnderSticky = async (targetPage, locator) => {
-      await locator.evaluate(el => window.scrollTo(0, Math.max(0, el.getBoundingClientRect().top + window.scrollY - 120)));
-      await nextFrames(targetPage, 2);
-    };
     await page.setViewportSize({ width: 1440, height: 1000 });
-    await scrollUnderSticky(page, page.getByTestId('backend-runtime-status'));
+    await page.getByTestId('probe-role-model').evaluate(el => el.scrollIntoView({ block: 'center' }));
 
     const probeResp = page.waitForResponse(r => r.url().endsWith('/api/repositories/101/roles/probe-model') && r.request().method() === 'POST');
     await page.getByTestId('probe-role-model').click();
@@ -188,9 +191,8 @@ test('角色按能力选择 Agent 后端，展示外部后端的就绪状态与�
 
     // Both sessions can read the same completed probe. Finish both before replacing the role head.
     const checkAdmin = async () => {
-      await scrollUnderSticky(page, page.getByTestId('backend-runtime-status'));
       await page.setViewportSize({ width: 390, height: 844 });
-      await scrollUnderSticky(page, page.getByTestId('backend-runtime-status'));
+      await expect(page.getByTestId('backend-runtime-status')).toBeVisible();
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 
       await page.setViewportSize({ width: 1440, height: 1000 });
@@ -215,9 +217,8 @@ test('角色按能力选择 Agent 后端，展示外部后端的就绪状态与�
       await expect(page.getByTestId('backend-availability-card')).toBeVisible();
       await expect(page.getByTestId('backend-availability-card')).toContainText('连通正常（HTTP 200）');
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-      await scrollUnderSticky(page, page.getByTestId('backend-availability-card'));
       await page.setViewportSize({ width: 1440, height: 1000 });
-      await scrollUnderSticky(page, page.getByTestId('backend-availability-card'));
+      await expect(page.getByTestId('backend-availability-card')).toBeVisible();
     };
     const checkReader = async () => {
       // Read-only viewer (tasks.read without roles.edit) sees connectivity status without the probe mutation button.
@@ -225,29 +226,22 @@ test('角色按能力选择 Agent 后端，展示外部后端的就绪状态与�
       const createdReader = await admin('/api/users', 'POST', { username: 'role-reader', password: readerPassword, role: 'project_admin', repository_ids: ['101'] });
       expect(createdReader.status).toBe(201);
       await seed(h.store, "UPDATE scoped_grants SET capabilities='[\"tasks.read\"]' WHERE principal_id=(SELECT id FROM principals WHERE user_id=?)", createdReader.value.user.id);
-      const readerContext = await page.context().browser().newContext({ viewport: { width: 1440, height: 1000 } });
-      try {
-        const readerPage = await readerContext.newPage();
-        readerPage.on('pageerror', error => errors.push(error.message));
-        await readerPage.goto(h.admin + '/#/projects/101/roles/reviewer');
-        await readerPage.getByLabel('用户名', { exact: true }).fill('role-reader');
-        await readerPage.getByLabel('密码', { exact: true }).fill(readerPassword);
-        await readerPage.getByRole('button', { name: '登录', exact: true }).click();
-        await expect(readerPage.getByTestId('backend-runtime-status')).toContainText('连通正常（HTTP 200）');
-        await expect(readerPage.getByTestId('probe-role-model')).toHaveCount(0);
-        await scrollUnderSticky(readerPage, readerPage.getByTestId('backend-runtime-status'));
-        await readerPage.setViewportSize({ width: 390, height: 844 });
-        await scrollUnderSticky(readerPage, readerPage.getByTestId('backend-runtime-status'));
-        expect(await readerPage.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-        // #740: a project administrator cannot open the tool volume category, so the same role page names who can install.
-        await readerPage.goto(h.admin + '/#/projects/101/roles/dev');
-        await expect(readerPage.getByTestId('backend-runtime-status')).toContainText('请平台管理员在「系统设置 → 工作电脑与工具」中安装兼容版本。');
-        await expect(readerPage.getByTestId('backend-runtime-status').getByRole('link', { name: '打开工具卷设置' })).toHaveCount(0);
-      } finally {
-        await readerContext.close();
-      }
+      await readerPage.getByLabel('用户名', { exact: true }).fill('role-reader');
+      await readerPage.getByLabel('密码', { exact: true }).fill(readerPassword);
+      await readerPage.getByRole('button', { name: '登录', exact: true }).click();
+      await expect(readerPage.getByTestId('backend-runtime-status')).toContainText('连通正常（HTTP 200）');
+      await expect(readerPage.getByTestId('probe-role-model')).toHaveCount(0);
+      await readerPage.setViewportSize({ width: 390, height: 844 });
+      await expect(readerPage.getByTestId('backend-runtime-status')).toBeVisible();
+      expect(await readerPage.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+      // #740: a project administrator cannot open the tool volume category, so the same role page names who can install.
+      await readerPage.goto(h.admin + '/#/projects/101/roles/dev');
+      await expect(readerPage.getByTestId('backend-runtime-status')).toContainText('请平台管理员在「系统设置 → 工作电脑与工具」中安装兼容版本。');
+      await expect(readerPage.getByTestId('backend-runtime-status').getByRole('link', { name: '打开工具卷设置' })).toHaveCount(0);
     };
     const checks = await Promise.allSettled([checkAdmin(), checkReader()]);
+    await readerContext.close();
+    readerContext = undefined;
     for (const result of checks) {
       if (result.status === 'rejected') throw result.reason;
     }
@@ -278,6 +272,7 @@ test('角色按能力选择 Agent 后端，展示外部后端的就绪状态与�
   } finally {
     if (prevToolsDir === undefined) delete process.env.BOT_AGENT_TOOLS_DIR;
     else process.env.BOT_AGENT_TOOLS_DIR = prevToolsDir;
+    await readerContext?.close();
     await h.stop();
     await new Promise(r => { upstream.close(r); upstream.closeAllConnections(); });
     rmSync(toolsDir, { recursive: true, force: true });
