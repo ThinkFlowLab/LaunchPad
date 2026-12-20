@@ -171,9 +171,13 @@ test('#50 S2 快捷命令面板按权限过滤项目、任务与待处理事项'
     expect(groups).toEqual(expect.arrayContaining(['commands', 'projects', 'tasks', 'efficiency']));
     expect(groups).not.toContain('actions');
 
-    await page.locator('#command-palette-input').fill('202');
-    await expect(page.locator('.command-palette-empty')).toBeVisible();
-    await expect(page.locator('.command-palette-option')).toHaveCount(0);
+    // Searching names the hidden project and the hidden task. A bare `202` is no good query: visible projects are also
+    // searched by their account id, 48 random hex characters, which contain `202` in about 1% of runs (#205).
+    for (const query of ['project-202', '绝密项目']) {
+      await page.locator('#command-palette-input').fill(query);
+      await expect(page.locator('.command-palette-empty')).toBeVisible();
+      await expect(page.locator('.command-palette-option')).toHaveCount(0);
+    }
     await page.locator('#command-palette-input').fill('fixture');
     await expect(results).toContainText('fixture/project-101');
     await expect(results).not.toContainText('fixture/project-202');
