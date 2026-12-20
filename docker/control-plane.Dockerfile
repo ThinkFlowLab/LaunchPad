@@ -1,4 +1,8 @@
-FROM node:22-bookworm-slim AS build
+# Base images come from this organization's GHCR mirror at the digests pinned in .github/workflows/mirror.yml, not
+# from Docker Hub. A build that cannot reach GHCR can pass another base, e.g. --build-arg NODE_IMAGE=node:22-bookworm-slim.
+ARG NODE_IMAGE=ghcr.io/thinkflowlab/mirror/node:22.24.0-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e
+ARG GO_IMAGE=ghcr.io/thinkflowlab/mirror/golang:1.24.13-alpine@sha256:8bee1901f1e530bfb4a7850aa7a479d17ae3a18beb6e09064ed54cfd245b7191
+FROM ${NODE_IMAGE} AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
 COPY public-board/dashboard/package.json ./public-board/dashboard/package.json
@@ -11,20 +15,20 @@ COPY public-board ./public-board
 RUN npm run build
 
 # Production dependencies only; the runtime image has no compiler or dev tooling.
-FROM node:22-bookworm-slim AS dependencies
+FROM ${NODE_IMAGE} AS dependencies
 WORKDIR /app
 COPY package.json package-lock.json ./
 COPY public-board/dashboard/package.json ./public-board/dashboard/package.json
 RUN npm ci --omit=dev --ignore-scripts
 
 # Zero-dependency pure-Go cross-compilation of the lightweight reverse SSH relay binaries (#1443).
-FROM golang:1.24-alpine AS relay-builder
+FROM ${GO_IMAGE} AS relay-builder
 WORKDIR /src
 COPY relay ./relay
 COPY scripts/build-relay-binaries.sh ./scripts/build-relay-binaries.sh
 RUN sh ./scripts/build-relay-binaries.sh /out/relay-bin
 
-FROM node:22-bookworm-slim AS runtime
+FROM ${NODE_IMAGE} AS runtime
 WORKDIR /app
 # git keeps the repository mirrors (/data/git-cache) that tasks copy their files from.
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates python3 tzdata && rm -rf /var/lib/apt/lists/*

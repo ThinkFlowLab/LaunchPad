@@ -4,6 +4,7 @@ import { randomBytes } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { chromium } from '@playwright/test';
+import { postgresImage } from '../../framework/images.mjs';
 
 const output = resolve('.tmp/github-login-163/docker'); mkdirSync(output, { recursive: true });
 const suffix = randomBytes(4).toString('hex'), project = 'bot-github-163-' + suffix, image = project + ':test';
@@ -15,7 +16,7 @@ writeFileSync(file, JSON.stringify({ services: {
     environment: { BOT_DATABASE_URL: 'postgres://postgres@postgres:5432/postgres' },
     volumes: ['data:/data', `${resolve('test/fixtures/github-identity-control.mjs')}:/app/test/fixtures/github-identity-control.mjs:ro`],
     ports: ['127.0.0.1::8791', '127.0.0.1::8080'], read_only: true, tmpfs: ['/tmp'] },
-  postgres: { image: 'postgres:18.7-alpine', environment: { POSTGRES_HOST_AUTH_METHOD: 'trust' }, volumes: ['postgres:/var/lib/postgresql'],
+  postgres: { image: postgresImage, environment: { POSTGRES_HOST_AUTH_METHOD: 'trust' }, volumes: ['postgres:/var/lib/postgresql'],
     healthcheck: { test: ['CMD', 'pg_isready', '-U', 'postgres', '-h', '127.0.0.1'], interval: '1s', retries: 60 } },
 }, volumes: { data: {}, postgres: {} } }));
 const compose = args => docker(['compose', '--env-file', empty, '-p', project, '-f', file, ...args]);

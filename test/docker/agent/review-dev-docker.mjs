@@ -4,6 +4,7 @@ import { mkdirSync,writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { randomBytes,createHmac,createHash } from 'node:crypto';
 import { chromium } from '@playwright/test';
+import { nodeImage } from '../../framework/images.mjs';
 
 mkdirSync('.tmp/review-dev',{recursive:true});
 const project='dept-bot-agent-e2e-'+randomBytes(4).toString('hex'),override=resolve('.tmp/review-dev/compose.test.yaml');
@@ -19,7 +20,7 @@ writeFileSync(override,`services:
   project-image:
     image: ${image('project-computer')}
   fixtures:
-    image: node:22-bookworm-slim
+    image: ${nodeImage}
     command: [node, /fixtures/agent-server.mjs]
     volumes: [${JSON.stringify(resolve('test/fixtures')+':/fixtures:ro')}]
     networks: [control]
@@ -29,7 +30,7 @@ writeFileSync(override,`services:
   # The product only accepts plain HTTP to this machine (#755), so the model fixture is reached as 127.0.0.1:9100
   # inside the bot container's own network namespace; this process forwards that loopback port to the fixture.
   model-forwarder:
-    image: node:22-bookworm-slim
+    image: ${nodeImage}
     command: [node, /fixtures/forward.mjs, 127.0.0.1:9100, fixtures:9100]
     volumes: [${JSON.stringify(resolve('test/fixtures')+':/fixtures:ro')}]
     network_mode: "service:bot"

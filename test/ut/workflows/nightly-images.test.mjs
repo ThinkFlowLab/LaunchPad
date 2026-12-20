@@ -27,7 +27,7 @@ test('only Nightly builds the images, and only a run of main publishes them', ()
     .filter(name => Object.values(read(name).jobs ?? {}).some(job => job.uses === './.github/workflows/images.yml'));
   assert.deepEqual(callers, ['nightly.yml']);
   assert.equal(nightly.jobs.images.with.publish, `\${{ ${onMain} }}`, 'Nightly publishes on main only');
-  assert.equal(nightly.jobs.images.needs, undefined, 'publishing does not wait for the Nightly checks');
+  assert.equal(nightly.jobs.images.needs, 'mirror', 'publishing waits for the mirror of its base images, not for the Nightly checks');
   // images.yml refuses another ref even when a caller asks it to publish.
   assert.equal(images.jobs.image.env.PUBLISH, `\${{ inputs.publish && ${onMain} }}`);
   assert.equal(images.jobs.latest.if, `inputs.publish && ${onMain}`);

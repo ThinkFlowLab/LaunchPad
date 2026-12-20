@@ -1,6 +1,9 @@
+# Base images come from this organization's GHCR mirror at the digests pinned in .github/workflows/mirror.yml, not
+# from Docker Hub. A build that cannot reach GHCR can pass another base, e.g. --build-arg NODE_IMAGE=node:22-bookworm-slim.
+ARG NODE_IMAGE=ghcr.io/thinkflowlab/mirror/node:22.24.0-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e
 # The manager reuses the control plane's PostgreSQL access (src/db: connection, migrations, the manager.sqlite import);
 # only those modules are compiled here.
-FROM node:22-bookworm-slim AS build
+FROM ${NODE_IMAGE} AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
 COPY public-board/dashboard/package.json ./public-board/dashboard/package.json
@@ -10,7 +13,7 @@ COPY src/db/database.ts src/db/migrate.ts ./src/db/
 COPY src/db/import/engine.ts src/db/import/convert.ts src/db/import/manager.ts src/db/import/manager-main.ts ./src/db/import/
 RUN npx tsc -p tsconfig.json
 
-FROM node:22-bookworm-slim
+FROM ${NODE_IMAGE}
 WORKDIR /app
 # package.json marks dist/*.js as ES modules; postgres has no dependencies of its own.
 COPY package.json ./package.json

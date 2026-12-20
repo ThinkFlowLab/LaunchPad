@@ -33,8 +33,10 @@ flowchart LR
 | `manager` / `node-agent` | `manager/` | **唯一挂载本地 Docker socket 的计算面服务**（永不暴露 Docker TCP）。单机部署运行 `manager/main.mjs` 作为内置 `local` 节点；分布式扩展节点复用同一镜像运行 `manager/node-agent.mjs`（`ComputeDriver` Linux Docker 实现，预留 `host` 返回 501），通过主动反向 WS / 长轮询接入控制面，保留本机 manager 数据库（PostgreSQL `bot_manager`，节点部署自带一个 PostgreSQL 容器）、容器与预编译镜像缓存。 |
 | `runner` | `runner/` | 预装在项目/助手电脑镜像内的常驻守护进程（`runner/daemon.mjs`），经每容器隔离挂载的 UDS（`/run/bot-runner/runner.sock`，带一次性 Bearer 令牌鉴权，容器间及非 `manager` 服务均不可见）提供统一 HTTP/1.1 + WebSocket 线协议，进程内直接执行命令（异步流式 + 心跳 + HTTP 长轮询降级）、文件/二进制流、Git、Harness 与 inotify 邮箱唤醒，并维护本地 journal；`runner/runner.mjs --stdin` 保留供本地开发与 `docker exec` 大载荷兼容回退使用。 |
 | `webhook`、`tunnel` | `webhook/`、`tunnel/` | 边界转发网关与可选 Cloudflare Tunnel；`tunnel` 仅位于 `edge` 网络，只能经 `webhook` 到达 `bot:8791`，无法触及 `manager`。`webhook` 除转发普通 HTTP 请求外，还按严格路径白名单转发 `Upgrade` 连接（`/cluster/nodes/ws` 对应 `Upgrade: websocket`、`/cluster/nodes/ssh-tunnel` 对应 `Upgrade: bot-ssh-tunnel`）到固定上游 `bot:8791`，拒绝任意其他升级路径。 |
-| `searxng` | 第三方镜像 `ghcr.io/searxng/searxng`（固定版本） | 助手 `web_search` 工具背后的元搜索服务（#1533）：只在 `search` 网络上，这个网络里只有 `bot`；不发布端口，也到不了 `manager`、`webhook`、`tunnel`。它自己出网请求各搜索引擎，以非 root 用户、只读根文件系统运行并有资源上限。`bot` 不依赖它启动，它不可用时工具只返回错误。 |
-| `crawl4ai` | 第三方镜像 `unclecode/crawl4ai`（固定版本） | `web_read` 工具背后的网页读取服务：用无头 Chromium 打开公开网页并转成 Markdown。只在 `webread` 网络上，这个网络里只有 `bot`；不发布端口，也到不了 `manager`、`webhook`、`tunnel`。以非 root 用户、只读根文件系统运行并有资源上限，凭 `key-init` 生成的 API 令牌接受请求。`bot` 不依赖它启动，它不可用时工具只返回错误。 |
+| `searxng` | 第三方镜像 SearXNG（`ghcr.io/thinkflowlab/mirror/searxng`，固定 digest） | 助手 `web_search` 工具背后的元搜索服务（#1533）：只在 `search` 网络上，这个网络里只有 `bot`；不发布端口，也到不了 `manager`、`webhook`、`tunnel`。它自己出网请求各搜索引擎，以非 root 用户、只读根文件系统运行并有资源上限。`bot` 不依赖它启动，它不可用时工具只返回错误。 |
+| `crawl4ai` | 第三方镜像 crawl4ai（`ghcr.io/thinkflowlab/mirror/crawl4ai`，固定 digest） | `web_read` 工具背后的网页读取服务：用无头 Chromium 打开公开网页并转成 Markdown。只在 `webread` 网络上，这个网络里只有 `bot`；不发布端口，也到不了 `manager`、`webhook`、`tunnel`。以非 root 用户、只读根文件系统运行并有资源上限，凭 `key-init` 生成的 API 令牌接受请求。`bot` 不依赖它启动，它不可用时工具只返回错误。 |
+
+> 第三方镜像和四个核心镜像的基础镜像只从本组织的 GHCR 镜像仓库 `ghcr.io/thinkflowlab/mirror` 拉取，引用时带上固定 digest。由 `.github/workflows/mirror.yml` 从上游按 digest 原样复制，Docker Hub 不可用或限流时，构建、测试和部署都不受影响。
 
 > 四个核心常驻服务（`bot`、`manager`、`webhook`、`tunnel`）在 `docker/compose.yaml` 中统一启用 `init: true`，且各进程在收到 `SIGTERM`/`SIGINT` 后立即关闭空闲 HTTP keep-alive 连接、经有限排空后主动收口并在 `stop_grace_period` 之前自主退出，避免升级重建时因连接滞留触发 Docker `SIGKILL`。`bot` 在关闭前先做最多 40 秒的安全停机（运行停在模型请求之前并保存，见 [部署与运维](../features/deployment-and-operations.md#安全停机更新前暂停在途工作)）；版本更新则在重建之前显式执行安全停机，因为重建会先停 `manager` 及其项目电脑。
 

@@ -18,8 +18,9 @@ concurrency:
 # checks.yml and codeql.yml are the same definitions the pull requests run. Images are built only here: on main (the
 # schedule, or a manual run on main) images.yml publishes the sha-<12-character commit> images of the commit and moves
 # latest to them; a manual run on any other branch only builds them. Publishing does not wait for checks: every commit
-# of main already passed them in the merge queue, so a flaky test here should not hold back a day's images. mirror.yml
-# copies a pinned third-party image that ghcr.io/thinkflowlab/mirror does not have yet (on main only).
+# of main already passed them in the merge queue, so a flaky test here should not hold back a day's images. They do
+# wait for mirror.yml, which first copies a pinned third-party image that ghcr.io/thinkflowlab/mirror does not have yet
+# (on main only): the images build from those bases.
 jobs:
   checks:
     uses: ./.github/workflows/checks.yml
@@ -31,6 +32,7 @@ jobs:
     uses: ./.github/workflows/mirror.yml
 
   images:
+    needs: mirror
     permissions:
       contents: read
       packages: write # Push the images to GHCR; images.yml only does so on main.

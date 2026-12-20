@@ -60,7 +60,10 @@ jobs:
         with:
           persist-credentials: false
 
+      # The builder container runs the BuildKit of the GHCR mirror (mirror.yml), not moby/buildkit from Docker Hub.
       - uses: docker/setup-buildx-action@v4
+        with:
+          driver-opts: image=ghcr.io/thinkflowlab/mirror/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
 
       - name: Log in to GHCR
         if: env.PUBLISH == 'true'
@@ -159,7 +162,10 @@ jobs:
       # The images of the matrix above.
       IMAGES: bot-control-plane bot-computer-manager bot-project-computer bot-cloudflare-tunnel
     steps:
+      # imagetools needs no builder container, so the docker driver starts none.
       - uses: docker/setup-buildx-action@v4
+        with:
+          driver: docker
 
       - uses: docker/login-action@v4
         with:

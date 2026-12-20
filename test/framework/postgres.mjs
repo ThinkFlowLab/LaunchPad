@@ -12,9 +12,10 @@
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import postgres from 'postgres';
+import { postgresImage } from './images.mjs';
 
 // PostgreSQL 18 keeps PGDATA under /var/lib/postgresql/18/docker, so the tmpfs covers /var/lib/postgresql.
-export const postgresImage = 'postgres:18.7-alpine';
+export { postgresImage };
 const label = 'launchpad-test=postgres';
 
 const docker = (...args) => execFileSync('docker', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();

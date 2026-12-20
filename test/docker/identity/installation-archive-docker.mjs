@@ -4,6 +4,7 @@ import { randomBytes, generateKeyPairSync, createHmac } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { chromium } from '@playwright/test';
+import { postgresImage } from '../../framework/images.mjs';
 
 const output = resolve('.tmp/install-archive-162/docker'); mkdirSync(output, { recursive: true });
 const suffix = randomBytes(4).toString('hex'), project = 'bot-install-archive-162-' + suffix, image = 'bot-install-archive-162:' + suffix;
@@ -20,7 +21,7 @@ const composeConfig = {
       volumes: [`${resolve('test/fixtures/installation-github.mjs')}:/app/test/fixtures/installation-github.mjs:ro`] },
     'key-init': { image, command: ['node', 'dist/keygen.js', '/keys/master.key', '/internal/manager.token'], environment: passwords,
       volumes: ['keys:/keys', 'internal:/internal', ...dbKeys], network_mode: 'none' },
-    postgres: { image: 'postgres:18.7-alpine', user: '70:70', depends_on: { 'key-init': { condition: 'service_completed_successfully' } },
+    postgres: { image: postgresImage, user: '70:70', depends_on: { 'key-init': { condition: 'service_completed_successfully' } },
       volumes: ['pgdata:/var/lib/postgresql', 'postgreskeys:/database-keys/postgres:ro'], environment: { POSTGRES_PASSWORD_FILE: passwords.POSTGRES_PASSWORD_FILE },
       healthcheck: { test: ['CMD', 'pg_isready', '-h', '127.0.0.1', '-U', 'postgres'], interval: '2s', timeout: '3s', retries: 30 } },
     'db-init': { image, command: ['node', 'dist/db-init.js'], volumes: dbKeys.map(volume => volume + ':ro'),

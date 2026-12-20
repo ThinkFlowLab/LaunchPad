@@ -4,6 +4,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { randomBytes, createHash } from 'node:crypto';
 import { chromium } from '@playwright/test';
+import { nodeImage } from '../../framework/images.mjs';
 
 // Docker acceptance of the project controller: the control plane, manager and a real project computer from this
 // checkout, in a Compose project of its own with its own image tags, ports and volumes. The controller runs the Pi SDK
@@ -21,7 +22,7 @@ writeFileSync(override, `services:
   project-image:
     image: ${image('project-computer')}
   fixtures:
-    image: node:22-bookworm-slim
+    image: ${nodeImage}
     command: [node, /fixtures/pi-controller-server.mjs]
     volumes: [${JSON.stringify(resolve('test/fixtures') + ':/fixtures:ro')}]
     networks: [control]
@@ -31,7 +32,7 @@ writeFileSync(override, `services:
   # The product only accepts plain HTTP to this machine (#755), so the model fixture is reached as 127.0.0.1:9100
   # inside the bot container's own network namespace; this process forwards that loopback port to the fixture.
   model-forwarder:
-    image: node:22-bookworm-slim
+    image: ${nodeImage}
     command: [node, /fixtures/forward.mjs, 127.0.0.1:9100, fixtures:9100]
     volumes: [${JSON.stringify(resolve('test/fixtures') + ':/fixtures:ro')}]
     network_mode: "service:bot"

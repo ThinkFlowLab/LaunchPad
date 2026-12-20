@@ -15,7 +15,7 @@ const mounts = service => (service.volumes ?? []).filter(volume => volume.starts
 
 test('crawl4ai is a pinned, unpublished service on its own network shared only with bot', () => {
   assert.ok(crawl4ai, 'docker/compose.yaml defines crawl4ai');
-  assert.match(crawl4ai.image, /^unclecode\/crawl4ai:\d+\.\d+\.\d+$/, 'a fixed release tag, never latest');
+  assert.match(crawl4ai.image, /^ghcr\.io\/thinkflowlab\/mirror\/crawl4ai:\d+\.\d+\.\d+@sha256:[0-9a-f]{64}$/, 'a fixed release tag and digest from the GHCR mirror, never latest');
   assert.equal(crawl4ai.ports, undefined); assert.equal(crawl4ai.expose, undefined);
   assert.deepEqual(crawl4ai.networks, ['webread']);
   // A bridge network (not internal): the reader's browser loads the pages itself.

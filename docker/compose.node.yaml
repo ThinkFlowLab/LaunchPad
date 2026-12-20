@@ -90,7 +90,7 @@ services:
 
   # The node's PostgreSQL: only node-agent reaches it, over the internal database network.
   postgres:
-    image: postgres:18.7-alpine
+    image: ghcr.io/thinkflowlab/mirror/postgres:18.7-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
     depends_on:
       database-key:
         condition: service_completed_successfully

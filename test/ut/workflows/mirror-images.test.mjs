@@ -35,8 +35,49 @@ test('every mirrored image pins a fully qualified upstream digest under the same
     assert.match(target, /^[a-z0-9._-]+:[A-Za-z0-9._-]+$/);
     assert.equal(target.split(':')[1], upstream[1], `${target} keeps the upstream tag`);
   }
-  const names = entries.map(entry => entry.target.split(':')[0]);
-  assert.equal(new Set(names).size, names.length, 'one pin per image');
+  // A tag may be pinned once; two tags of one image can overlap while consumers move from one to the other.
+  const targets = entries.map(entry => entry.target);
+  assert.equal(new Set(targets).size, targets.length, 'one pin per tag');
+});
+
+const mirrored = 'ghcr.io/thinkflowlab/mirror/', pins = new Map(entries.map(({ target, source }) => [mirrored + target, source.split('@')[1]]));
+// A mirror reference with its digest, as consumers must write it.
+const pinned = ref => { const [name, digest] = ref.split('@'); return pins.has(name) && pins.get(name) === digest; };
+
+test('the Dockerfiles build only on mirrored bases, at the digests mirror.yml copies', () => {
+  for (const file of ['control-plane', 'manager', 'project-computer', 'tunnel'].map(name => `docker/${name}.Dockerfile`)) {
+    const text = readFileSync(file, 'utf8'), stages = new Set(), args = new Map();
+    for (const [, name, value] of text.matchAll(/^ARG (\w+_IMAGE)=(\S+)$/gm)) {
+      assert.ok(pinned(value), `${file}: ${name}=${value}`); args.set(name, value);
+    }
+    for (const [, from, stage] of text.matchAll(/^FROM (\S+)(?: AS (\S+))?$/gm)) {
+      const arg = /^\$\{(\w+)\}$/.exec(from)?.[1];
+      assert.ok(args.has(arg) || stages.has(from), `${file}: FROM ${from} is a pinned base or an earlier stage`);
+      if (stage) stages.add(stage);
+    }
+    assert.ok(args.size > 0, `${file} names its bases`);
+  }
+});
+
+test('Compose, the image builds and the tests pull third-party images only from the mirror', () => {
+  const own = /^ghcr\.io\/thinkflowlab\/bot-[a-z-]+:\$\{BOT_IMAGE_TAG:-latest\}$/;
+  for (const file of ['docker/compose.yaml', 'docker/compose.node.yaml']) {
+    for (const [name, service] of Object.entries(parse(readFileSync(file, 'utf8')).services))
+      if (service.image) assert.ok(own.test(service.image) || pinned(service.image), `${file}: ${name} runs ${service.image}`);
+  }
+  // The BuildKit daemon of the image builds; jobs that only run imagetools start none.
+  const images = read('images.yml'), release = read('release.yml');
+  const buildx = steps => steps.find(step => step.uses?.startsWith('docker/setup-buildx-action@'));
+  assert.ok(pinned(/^image=(\S+)$/.exec(buildx(images.jobs.image.steps).with['driver-opts'])?.[1] ?? ''), 'images.yml builds with the mirrored BuildKit');
+  assert.equal(buildx(images.jobs.latest.steps).with.driver, 'docker');
+  assert.equal(buildx(release.jobs.release.steps).with.driver, 'docker');
+  assert.equal(nightly.jobs.images.needs, 'mirror', 'Nightly mirrors a new pin before it builds on it');
+  // The tests' PostgreSQL and Node.js containers, including the Docker acceptance scripts.
+  const exported = [...readFileSync('test/framework/images.mjs', 'utf8').matchAll(/^export const \w+ = '(\S+)';$/gm)].map(match => match[1]);
+  assert.ok(exported.length >= 2 && exported.every(pinned), `test/framework/images.mjs: ${exported}`);
+  for (const file of ['agent/pi-controller-docker', 'agent/review-dev-docker', 'identity/github-identity-docker', 'identity/installation-archive-docker'].map(name => `test/docker/${name}.mjs`))
+    for (const [, image] of readFileSync(file, 'utf8').matchAll(/\bimage: *(\$\{[^}]*\}|[^\s,}]+)/g))
+      assert.match(image, /^(?:\$\{\w+(?:\('[a-z-]+'\))?\}|image|nodeImage|postgresImage)$/, `${file}: image ${image}`);
 });
 
 const sha256 = text => `sha256:${createHash('sha256').update(text).digest('hex')}`;

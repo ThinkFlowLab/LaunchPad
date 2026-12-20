@@ -33,7 +33,7 @@ services:
   # db-init reach it, on the internal network database; nothing publishes its port. The data stays in the volume
   # postgres-data across upgrades of the image's minor version; a new major version needs a dump and restore.
   postgres:
-    image: postgres:18.7-alpine
+    image: ghcr.io/thinkflowlab/mirror/postgres:18.7-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
     depends_on:
       key-init:
         condition: service_completed_successfully
@@ -241,7 +241,7 @@ services:
   # engines, which answer differently from different hosts). The secret key signs nothing that outlives the container
   # (no image proxy, limiter or sessions), so a new one is drawn at every start.
   searxng:
-    image: ghcr.io/searxng/searxng:2026.12.1-21ec6283b
+    image: ghcr.io/thinkflowlab/mirror/searxng:2026.12.1-21ec6283b@sha256:d33fb80abb0cfc1fcb131d2d6eb85f9de0db11c6b0c37b173f2131611cc5566e
     user: "977:977"
     entrypoint: ["/bin/sh", "-c", "printf '%s\\n' \"$$SEARXNG_BOT_SETTINGS\" > /etc/searxng/settings.yml && SEARXNG_SECRET=$$(od -An -N32 -tx1 /dev/urandom | tr -d ' \\n') exec /usr/local/searxng/entrypoint.sh"]
     environment:
@@ -302,7 +302,7 @@ services:
   # (entrypoint.sh reads /run/secrets/api_token; without a token it listens on its own loopback only). Its settings stay
   # the image's config.yml. uid 999 is the image's appuser in this version; check it when changing the tag.
   crawl4ai:
-    image: unclecode/crawl4ai:0.9.6
+    image: ghcr.io/thinkflowlab/mirror/crawl4ai:0.9.6@sha256:4603d7c4d69769673dfa1214fa9abbcac2a874d4d9af07d784782af528b65c68
     user: "999:999"
     depends_on:
       key-init:

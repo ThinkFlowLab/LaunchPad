@@ -9,7 +9,7 @@ const { bot, searxng } = compose.services;
 
 test('searxng is a pinned, unpublished service on its own network shared only with bot', () => {
   assert.ok(searxng, 'docker/compose.yaml defines searxng');
-  assert.match(searxng.image, /^ghcr\.io\/searxng\/searxng:\d{4}\.\d{1,2}\.\d{1,2}-[0-9a-f]{7,}$/, 'a fixed release tag, never latest');
+  assert.match(searxng.image, /^ghcr\.io\/thinkflowlab\/mirror\/searxng:\d{4}\.\d{1,2}\.\d{1,2}-[0-9a-f]{7,}@sha256:[0-9a-f]{64}$/, 'a fixed release tag and digest from the GHCR mirror, never latest');
   assert.equal(searxng.ports, undefined); assert.equal(searxng.expose, undefined);
   assert.deepEqual(searxng.networks, ['search']);
   // A bridge network (not internal): SearXNG queries the search engines itself.

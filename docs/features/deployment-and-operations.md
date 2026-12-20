@@ -44,7 +44,9 @@ BOT_BUILD_CONTEXT=. docker compose --project-directory . -f docker/compose.yaml 
 | `ghcr.io/thinkflowlab/bot-project-computer` | 项目电脑与助手电脑批准基础镜像（预装 OpenSSH 客户端、rsync、开发工具链、Chromium 与 X11 虚拟桌面） | `project-image` |
 | `ghcr.io/thinkflowlab/bot-cloudflare-tunnel` | 可选 Cloudflare Tunnel 连接器 | `tunnel` |
 
-另有三个第三方镜像，在 `compose.yaml` 里固定到具体版本。`postgres:18.7-alpine` 为中心和远端计算节点分别提供数据库服务。`ghcr.io/searxng/searxng` 运行助手联网搜索用的 `searxng` 服务，见下文[联网搜索（SearXNG）](#联网搜索searxng)；`unclecode/crawl4ai` 运行网页读取用的 `crawl4ai` 服务，见下文[网页读取（crawl4ai）](#网页读取crawl4ai)。
+另有三个第三方镜像：PostgreSQL 18.7（`postgres`）为中心和远端计算节点分别提供数据库服务；SearXNG（`searxng`）运行助手联网搜索用的 `searxng` 服务，见下文[联网搜索（SearXNG）](#联网搜索searxng)；crawl4ai（`crawl4ai`）运行网页读取用的 `crawl4ai` 服务，见下文[网页读取（crawl4ai）](#网页读取crawl4ai)。
+
+部署和构建都不从 Docker Hub 拉镜像。上面三个第三方镜像，以及四个核心镜像的基础镜像（Node.js、Go、cloudflared），都由 [`.github/workflows/mirror.yml`](../../.github/workflows/mirror.yml) 按固定 digest 原样复制到 `ghcr.io/thinkflowlab/mirror/<名称>:<上游标签>`。`compose.yaml` 和各 Dockerfile 引用时写上同一个 digest，拉到的内容与上游逐字节一致。
 
 ## 2. 端口与常用环境变量
 
@@ -131,7 +133,7 @@ BOT_BUILD_CONTEXT=. docker compose --project-directory . -f docker/compose.yaml 
 
 ### 网页读取（crawl4ai）
 
-部署自带一个 crawl4ai 服务（Compose 服务 `crawl4ai`，镜像 `unclecode/crawl4ai`，约 2.2 GB 下载、8 GB 解压），供 `web_read` 工具读取公开网页：控制面把网址交给它，它用无头 Chromium 打开页面，控制面把标题、最终网址和截断后的 Markdown 正文返回给模型。使用方：
+部署自带一个 crawl4ai 服务（Compose 服务 `crawl4ai`，镜像 `ghcr.io/thinkflowlab/mirror/crawl4ai`，即上游 `unclecode/crawl4ai` 的原样副本，约 2.2 GB 下载、8 GB 解压），供 `web_read` 工具读取公开网页：控制面把网址交给它，它用无头 Chromium 打开页面，控制面把标题、最终网址和截断后的 Markdown 正文返回给模型。使用方：
 
 - 管理助手和飞书群聊助手：部署配置了 crawl4ai 就提供；群聊助手和 `web_search` 共用群配置的「联网搜索与网页读取」开关。
 - 项目任务角色、Manager 分派和角色会话：只在本次运行的项目电脑开了外网出口（egress）时提供，所有执行后端（Pi、Claude Code、Codex 等）都一样。关了外网出口的项目不会看到这个工具。
@@ -157,7 +159,7 @@ BOT_BUILD_CONTEXT=. docker compose --project-directory . -f docker/compose.yaml 
 - **数据外发**：网址会发到外部网站。工具说明要求网址里不带对话内容、私有仓库内容、凭据或个人信息；读回的页面内容按平台的脱敏规则过滤后才交给模型，并作为不可信数据而非指令。
 - **关闭**：
   - 关某个群：控制台「飞书群聊助手 → 配置群聊助手 → 联网搜索与网页读取」取消勾选；搜索和读网页一起关闭。
-  - 关整个部署：`.env` 写 `BOT_CRAWL4AI_URL=`（留空），再 `docker compose up -d`。如果连容器也不想运行（例如磁盘紧张），再在 `compose.override.yaml` 里给 `crawl4ai` 加 `profiles: [disabled]`，并用 `docker image rm unclecode/crawl4ai:<版本>` 释放镜像空间。
+  - 关整个部署：`.env` 写 `BOT_CRAWL4AI_URL=`（留空），再 `docker compose up -d`。如果连容器也不想运行（例如磁盘紧张），再在 `compose.override.yaml` 里给 `crawl4ai` 加 `profiles: [disabled]`，并用 `docker image rm ghcr.io/thinkflowlab/mirror/crawl4ai:<版本>` 释放镜像空间。
 - **远端计算节点**：`compose.node.yaml` 不需要它，读取由控制面完成。
 
 ## 3. 日常升级、版本发布与服务器自动部署

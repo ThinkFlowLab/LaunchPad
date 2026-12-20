@@ -10,7 +10,7 @@ const { postgres, 'db-init': init, 'key-init': keyInit, bot, manager } = compose
 const mounts = service => (service.volumes ?? []).map(volume => volume.split(':')[0]);
 
 test('postgres is a pinned, unpublished, locked-down service on an internal network shared only with its clients', () => {
-  assert.match(postgres.image, /^postgres:\d+\.\d+-alpine$/, 'a fixed minor version, never latest');
+  assert.match(postgres.image, /^ghcr\.io\/thinkflowlab\/mirror\/postgres:\d+\.\d+-alpine@sha256:[0-9a-f]{64}$/, 'a fixed minor version and digest from the GHCR mirror, never latest');
   assert.equal(postgres.ports, undefined); assert.equal(postgres.expose, undefined);
   assert.deepEqual(postgres.networks, ['database']);
   assert.deepEqual(compose.networks.database, { driver: 'bridge', internal: true });
