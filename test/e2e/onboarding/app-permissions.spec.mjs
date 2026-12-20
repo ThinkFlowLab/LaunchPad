@@ -86,8 +86,13 @@ test('App 定义只在机器人账号检查，各功能的安装权限和事件�
     await page.setViewportSize({ width: 1365, height: 900 }); await page.goto(h.admin + '/#/projects');
     await expect(page.getByRole('button', { name: '检查接入', exact: true })).toHaveCount(0);
     const row = id => page.locator(`#rows .project-list-row[data-repository-id="${id}"]`), message = page.locator('#message'), chip = id => row(id).locator('[data-permission]');
-    const sync = page.getByRole('button', { name: '同步安装列表', exact: true });
-    await sync.click(); await expect(message).toContainText('权限和事件订阅并非全部正常。');
+    const syncButton = page.getByRole('button', { name: '同步安装列表', exact: true });
+    async function sync() {
+      await syncButton.click();
+      // The click handler re-enables the button only after refreshing rows and writing the notice.
+      await page.waitForFunction(() => document.querySelector('#sync:enabled') !== null, undefined, { timeout: 5000 });
+    }
+    await sync(); await expect(message).toContainText('权限和事件订阅并非全部正常。');
     await expect(message).toContainText('fixture（安装 7）：Actions 需要「Read and write」，现在「Read-only」（影响发版本、触发 Actions 工作流）');
     await expect(message).toContainText('未订阅事件 Pull request review（影响检视、开发）'); await expect(message).toContainText('未订阅事件 Check run（影响控制台检查状态展示）'); await expect(message).toContainText('未订阅事件 Workflow run（影响看板、Actions 失败分析）');
     await expect(message).not.toContainText('paused');
@@ -118,9 +123,9 @@ test('App 定义只在机器人账号检查，各功能的安装权限和事件�
       expect(await gapsView.evaluate(view => view.scrollWidth <= view.clientWidth)).toBe(true);
     }
     await page.setViewportSize({ width: 1365, height: 900 }); await gapsView.getByRole('button', { name: '关闭', exact: true }).click(); await expect(gapsView).toBeHidden();
-    app.events = ['issues', 'pull_request']; await sync.click();
+    app.events = ['issues', 'pull_request']; await sync();
     await expect(message).toContainText('App 定义仍有缺口，请到「系统设置 → GitHub 接入」查看。');
-    app.events = allEvents; installations[0].permissions = everything; await sync.click();
+    app.events = allEvents; installations[0].permissions = everything; await sync();
     await expect(chip('101')).toHaveText('事件未订阅');
     await row('101').getByRole('button', { name: '设置', exact: true }).click();
     await expect(page.locator('#console-permission [data-permission]')).toHaveText('事件未订阅');
@@ -143,7 +148,7 @@ test('App 定义只在机器人账号检查，各功能的安装权限和事件�
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     }
     await page.goto(h.admin + '/#/projects');
-    installations[0].events = allEvents; await sync.click();
+    installations[0].events = allEvents; await sync();
     await expect(message.locator('span')).toHaveText('安装列表已同步，1 个安装的权限和事件订阅都正常。');
     await expect(message.locator('span')).toHaveClass('view-success');
     // #977: a fresh empty reading names its state on the settings table too, instead of leaving an empty cell.
@@ -151,7 +156,7 @@ test('App 定义只在机器人账号检查，各功能的安装权限和事件�
     // Without workflow_run both rows are flagged; switching the feature on only raises that row from blue to amber.
     installations[0].events = [...events, 'check_run', 'check_suite', 'status', 'push', 'release'];
     expect((await admin('/api/repositories/101/policy', 'PATCH', { actions_failures_enabled: true })).status).toBe(200);
-    await sync.click(); await expect(message).toContainText('未订阅事件 Workflow run（影响看板、Actions 失败分析）');
+    await sync(); await expect(message).toContainText('未订阅事件 Workflow run（影响看板、Actions 失败分析）');
     await expect(chip('101')).toHaveText('事件未订阅'); await expect(chip('101')).toHaveClass(/status-warning/);
     await expect(chip('202')).toHaveText('事件未订阅'); await expect(chip('202')).toHaveClass(/status-info/);
     await chip('101').click(); await expect(items).toHaveCount(1); await expect(guidance).toContainText('涉及：看板（未开启）、Actions 失败分析（已开启）');
@@ -163,10 +168,10 @@ test('App 定义只在机器人账号检查，各功能的安装权限和事件�
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     }
     await page.setViewportSize({ width: 1365, height: 900 });
-    installations[0].events = allEvents; await sync.click();
+    installations[0].events = allEvents; await sync();
     await expect(message.locator('span')).toHaveText('安装列表已同步，1 个安装的权限和事件订阅都正常。'); await expect(chip('101')).toHaveText('正常');
     // A failed account sync cannot turn cached grants into an all-normal conclusion.
-    failInstallations = true; await sync.click();
+    failInstallations = true; await sync();
     await expect(message).toContainText('部分账号同步失败：Department App（github_http_503）');
     await expect(message).toContainText('因此还不能判断全部安装的权限和事件订阅是否正常。');
     // #527: the same widget is drawn on the account row and in the wizard. Its words come from static/i18n.js now, so an
@@ -214,49 +219,14 @@ test('App 定义只在机器人账号检查，各功能的安装权限和事件�
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `horizontal overflow in the wizard with the report open at ${width}px`).toBe(true);
       expect(cjkWords(await wizardResult.innerText()), `Chinese text left in the wizard report at ${width}px`).toEqual([]);
     }
-    // #527: the check's failure branch was the last place the widget interpolated readErrorText(), so an English
-    // console read one English sentence with a Chinese clause inside it. Each kind the widget can name is a dictionary
-    // sentence now; the captures are taken before the assertions so a red run still writes the before images.
-    const englishFailures = [
-      { name: 'network', fulfil: route => route.abort('connectionrefused'),
-        sentence: 'Check failed: the network request failed, try again shortly' },
-      { name: 'gateway-500', fulfil: route => route.fulfill({ status: 500, contentType: 'text/html', body: '<html><body>502 Bad Gateway</body></html>' }),
-        sentence: 'Check failed: the gateway answered 500 · an error page with no reason; try again shortly, and ask an administrator to check the service log if it keeps happening' },
-      { name: 'authorization-changed', fulfil: route => route.fulfill({ status: 409, contentType: 'application/json', body: '{"error":"authorization_changed"}' }),
-        sentence: 'Check failed: your permissions changed; refresh the page and retry with your current permissions' },
-    ];
-    await page.goto(h.admin + '/#/settings/accounts');
-    const checkRow = page.locator('tr.gh-account-row', { hasText: 'Department App' });
-    if (await checkRow.locator('.gh-tree-toggle').getAttribute('aria-expanded') !== 'true') {
-      await checkRow.locator('.gh-tree-toggle').click();
-    }
-    const checkDrawer = page.locator('.gh-account-drawer').first();
-    await checkDrawer.locator('.permission-check').waitFor();
-    const failures = [];
-    for (const failure of englishFailures) {
-      await page.route('**/api/accounts/*/permissions', failure.fulfil);
-      await checkDrawer.locator('.permission-check button').first().click();
-      const box = checkDrawer.locator('.permission-result');
-      await expect(box.locator('p.view-error')).toBeVisible();
-      failures.push({ failure, text: await box.innerText() });
-      for (const [width, height] of [[1440, 900], [768, 1024], [390, 844]]) {
-        await page.setViewportSize({ width, height }); await box.scrollIntoViewIfNeeded();
-        expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `horizontal overflow in the ${failure.name} strip at ${width}px`).toBe(true);
-      }
-      await page.unroute('**/api/accounts/*/permissions', failure.fulfil);
-    }
-    for (const { failure, text } of failures) {
-      expect(text, `the English failure sentence for ${failure.name}`).toBe(failure.sentence);
-      expect(cjkWords(text), `Chinese text left in the English failure sentence for ${failure.name}`).toEqual([]);
-      expect(text, `a raw i18n key left in the ${failure.name} sentence`).not.toContain('permissions.check_failed');
-    }
     expect(errors).toEqual([]);
   } finally { await h.stop(); await new Promise(resolve => github.close(resolve)); }
 });
 
-// #527: moving the failure line into the dictionary must not reword the Chinese console. Each sentence below is the
-// string the old code produced by concatenating 检查失败： with what readErrorText() or api() answered.
-test('中文界面的权限检查失败句逐字不变', async ({ page }) => {
+// #527: translating the error must preserve the exact Chinese text and leave no Chinese clause in English.
+test('权限检查失败时保留中文原句并完整翻译英文错误提示', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
   const h = await harness();
   try {
     const { admin, password } = await setup(h), keys = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -270,19 +240,48 @@ test('中文界面的权限检查失败句逐字不变', async ({ page }) => {
     const row = page.locator('tr.gh-account-row', { hasText: 'Department App' });
     await row.locator('.gh-tree-toggle').click();
     const drawer = page.locator('.gh-account-drawer').first();
-    const zhFailures = [
+    const failures = [
       { name: 'network', fulfil: route => route.abort('connectionrefused'),
-        sentence: '检查失败：网络连接失败，请稍后重试' },
+        zh: '检查失败：网络连接失败，请稍后重试',
+        en: 'Check failed: the network request failed, try again shortly' },
       { name: 'gateway-500', fulfil: route => route.fulfill({ status: 500, contentType: 'text/html', body: '<html><body>502 Bad Gateway</body></html>' }),
-        sentence: '检查失败：500 · 入口网关返回了错误页面，没有带回具体原因。请稍后重试；持续出现时请管理员查看服务日志。' },
+        zh: '检查失败：500 · 入口网关返回了错误页面，没有带回具体原因。请稍后重试；持续出现时请管理员查看服务日志。',
+        en: 'Check failed: the gateway answered 500 · an error page with no reason; try again shortly, and ask an administrator to check the service log if it keeps happening' },
       { name: 'authorization-changed', fulfil: route => route.fulfill({ status: 409, contentType: 'application/json', body: '{"error":"authorization_changed"}' }),
-        sentence: '检查失败：权限已变化，请刷新页面后按当前权限重试。' },
+        zh: '检查失败：权限已变化，请刷新页面后按当前权限重试。',
+        en: 'Check failed: your permissions changed; refresh the page and retry with your current permissions' },
     ];
-    for (const failure of zhFailures) {
-      await page.route('**/api/accounts/*/permissions', failure.fulfil);
-      await drawer.locator('.permission-check button').first().click();
-      await expect(drawer.locator('.permission-result'), `the Chinese failure sentence for ${failure.name}`).toHaveText(failure.sentence);
-      await page.unroute('**/api/accounts/*/permissions', failure.fulfil);
+    async function checkFailures(locale) {
+      await drawer.locator('.permission-check').waitFor();
+      for (const failure of failures) {
+        await page.route('**/api/accounts/*/permissions', failure.fulfil);
+        try {
+          await drawer.locator('.permission-check button').first().click();
+          const box = drawer.locator('.permission-result');
+          await expect(box, `the ${locale} failure sentence for ${failure.name}`).toHaveText(failure[locale]);
+          if (locale === 'zh') continue;
+          await expect(box.locator('p.view-error')).toBeVisible();
+          const text = await box.innerText();
+          expect(text, `the English failure sentence for ${failure.name}`).toBe(failure.en);
+          expect(cjkWords(text), `Chinese text left in the English failure sentence for ${failure.name}`).toEqual([]);
+          expect(text, `a raw i18n key left in the ${failure.name} sentence`).not.toContain('permissions.check_failed');
+          for (const [width, height] of [[1440, 900], [768, 1024], [390, 844]]) {
+            await page.setViewportSize({ width, height }); await box.scrollIntoViewIfNeeded();
+            expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `horizontal overflow in the ${failure.name} strip at ${width}px`).toBe(true);
+          }
+        } finally {
+          await page.unroute('**/api/accounts/*/permissions', failure.fulfil);
+        }
+      }
     }
+    await checkFailures('zh');
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await selectLocale(page, 'English');
+    await expect(page.locator('html')).toHaveAttribute('lang', 'en');
+    if (await row.locator('.gh-tree-toggle').getAttribute('aria-expanded') !== 'true') {
+      await row.locator('.gh-tree-toggle').click();
+    }
+    await checkFailures('en');
+    expect(errors).toEqual([]);
   } finally { await h.stop(); }
 });
