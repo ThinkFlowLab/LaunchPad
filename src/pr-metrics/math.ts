@@ -1,3 +1,14 @@
+import type { DeliveryWindow } from './types.js';
+
+export function windowToDays(window: DeliveryWindow): number {
+  switch (window) {
+    case '7d': return 7;
+    case '30d': return 30;
+    case '90d': return 90;
+    case '180d': return 180;
+  }
+}
+
 export function round1(n: number): number {
   return Number(n.toFixed(1));
 }

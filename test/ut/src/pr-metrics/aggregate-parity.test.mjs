@@ -363,10 +363,23 @@ test('weekly timeseries SQL aggregates match the original row-level reads and CI
     assert.equal(point.ci_first_pass_rate_pct, null);
     assert.equal(point.ttfr_p50_hours, null);
     assert.equal(point.opened_count, null);
+    assert.equal(point.conflict_ratio_pct, null);
   }
   const emptyWindow = await getRepositoryDeliveryTimeseries(store, '101', { window: '7d', nowMs: NOW });
   assert.ok(emptyWindow.length >= 1);
   assert.equal(emptyWindow[0].issue_created_count, null);
+
+  // The first days of January still belong to December's last UTC Monday.
+  await db.run(
+    `INSERT INTO repository_delivery_daily_snapshots(repository_id, snapshot_date, open_non_draft, conflicted, updated_at)
+     VALUES ('103', '2026-12-28', 2, 1, '2026-12-28T12:00:00Z'),
+            ('103', '2027-01-03', 6, 1, '2027-01-03T23:59:59Z'),
+            ('103', '2027-01-04', 3, 0, '2027-01-04T00:00:00Z')`,
+  );
+  const rollover = await getRepositoryDeliveryTimeseries(store, '103', {
+    window: '7d', nowMs: Date.parse('2027-01-04T00:00:00Z'),
+  });
+  assert.deepEqual(rollover.map(p => [p.week_start, p.conflict_ratio_pct]), [['2026-12-28', 25], ['2027-01-04', 0]]);
 });
 
 test('snapshot aggregates and observability rework queries match raw-row reads at boundaries', async t => {

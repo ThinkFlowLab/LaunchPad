@@ -18,6 +18,19 @@ export const metrics = oldSqlTables('pr-metrics', [
 ]);
 
 /**
+ * Normalizes an approval JSON column the way `safeJsonArray(oldValue(column))` reads it: the collector stores a
+ * JSON string holding a JSON array (double-encoded), while imports may hold a JSON array; everything else is [].
+ */
+export function normalizedApproverArraySql(column: 'human_approver_ids' | 'bot_approver_ids'): string {
+  const text = `(${column} #>> '{}')`;
+  return `CASE
+    WHEN jsonb_typeof(${column}) = 'array' THEN ${column}
+    WHEN jsonb_typeof(${column}) = 'string' AND pg_input_is_valid(${text}, 'jsonb')
+      THEN CASE WHEN jsonb_typeof(${text}::jsonb) = 'array' THEN ${text}::jsonb ELSE '[]'::jsonb END
+    ELSE '[]'::jsonb END`;
+}
+
+/**
  * Reads rows of pr-metrics aggregate queries in the legacy old-shape (ISO text timestamps, 0/1 booleans, JSON
  * text) without going through the shared `oldShape` mapper. Unlike `metrics.all`, callers must project
  * explicit columns so only the values an aggregate actually reads are decoded and converted. The statement
