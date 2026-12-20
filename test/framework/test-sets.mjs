@@ -57,6 +57,8 @@ mkdirSync('.tmp', { recursive: true });
 const timings = resolve('.tmp/test-set-durations.json'), previous = (() => { try { return JSON.parse(readFileSync(timings, 'utf8')); } catch { return {}; } })();
 const rank = set => previous[set.name] ?? set.weight;
 const orderedSets = [...sets.values()].sort((a, b) => rank(b) - rank(a) || b.size - a.size || a.name.localeCompare(b.name, 'en'));
+const exclusiveSets = orderedSets.filter(set => set.exclusive);
+const parallelSets = orderedSets.filter(set => !set.exclusive);
 
 // Pure unit test files (no PostgreSQL, no process/env/global mutation, no subprocess spawns, no explicit test-set
 // grouping) can share one Node.js process via ut-batch-runner.mjs to eliminate 100+ cold starts while preserving exact
@@ -76,11 +78,11 @@ const isBatchablePureUt = set => {
   try { return !nonBatchablePattern.test(readFileSync(set.files[0], 'utf8')); } catch { return false; }
 };
 
-const batchableUt = orderedSets.filter(isBatchablePureUt);
+const batchableUt = parallelSets.filter(isBatchablePureUt);
 const useUtBatching = batchableUt.length >= 2;
 const batchableNames = new Set(useUtBatching ? batchableUt.map(s => s.name) : []);
 const workItems = [];
-for (const set of orderedSets) {
+for (const set of parallelSets) {
   if (!batchableNames.has(set.name)) workItems.push({ kind: 'set', set, rank: rank(set) });
 }
 if (useUtBatching) {
@@ -254,14 +256,19 @@ async function runUtBatch(batch, slot) {
   if (allOk) rmSync(root, { recursive: true, force: true });
 }
 
-const workerCount = Math.min(jobs, queue.length);
-await Promise.all(Array.from({ length: workerCount }, async (_, workerIndex) => {
-  const slot = database.poolEnabled ? {
-    controlName: `s_${database.runTag}_${workerIndex}_c`,
-    controlReady: false,
-    managerName: `s_${database.runTag}_${workerIndex}_m`,
-    managerReady: false,
-  } : null;
+const workerCount = Math.min(jobs, queue.length || 1);
+const slots = Array.from({ length: workerCount }, (_, workerIndex) => database.poolEnabled ? {
+  controlName: `s_${database.runTag}_${workerIndex}_c`,
+  controlReady: false,
+  managerName: `s_${database.runTag}_${workerIndex}_m`,
+  managerReady: false,
+} : null);
+// Wall-clock benchmarks need an idle pool. Use the same slot, cleanup and reporting as ordinary sets.
+for (const set of exclusiveSets) {
+  if (stopping) break;
+  await runSet(set, slots[0]);
+}
+await Promise.all(slots.map(async slot => {
   while (queue.length && !stopping) {
     const item = queue.shift();
     if (item.kind === 'ut-batch') await runUtBatch(item, slot);

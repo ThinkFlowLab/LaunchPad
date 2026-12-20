@@ -39,6 +39,11 @@ export function discoverSets(files = defaultTestFiles()) {
       throw new Error(`duplicate test-set name "${name}" (${sets.get(name).files[0]} and ${file}); rename one file or declare "// test-set: <name> <reason>" in both`);
     if (named) explicit.add(name);
     const set = sets.get(name) || { name, files: [], size: 0 };
+    const exclusive = /^\/\/ test-set-exclusive:(.*)$/m.exec(text);
+    if (exclusive) {
+      if (!exclusive[1].trim()) throw new Error(`${file}: write "// test-set-exclusive: <why this measurement needs an idle worker pool>"`);
+      set.exclusive = true;
+    }
     set.files.push(file); set.size += statSync(file).size; sets.set(name, set);
   }
   return [...sets.values()];

@@ -160,12 +160,33 @@ test('weight candidates need three complete runs and normalize whole-runner slow
   assert.throws(() => candidateWeights(f.plan, [sample(1), sample(1), broken], f.weights), /missing or extra/);
 });
 
-async function run(args, env) {
-  const child = spawn(process.execPath, ['test/framework/test-sets.mjs', ...args], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+async function run(args, env, cwd) {
+  const child = spawn(process.execPath, [resolve('test/framework/test-sets.mjs'), ...args], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
   const chunks = []; child.stdout.on('data', data => chunks.push(data)); child.stderr.on('data', data => chunks.push(data));
   const code = await new Promise((done, reject) => { child.on('error', reject); child.on('close', done); });
   return { code, output: Buffer.concat(chunks).toString() };
 }
+
+test('a failed exclusive measurement runs alone, stays in the report and leaves the parallel pool intact', async t => {
+  const { dir, files } = fixture(t);
+  const [a, b, c, d] = files;
+  writeFileSync(b, '// test-set-exclusive:   \n');
+  assert.throws(() => discoverSets([b]), /test-set-exclusive/);
+  // One member marks the entire named set. Its failure must not stop the two other sets.
+  writeFileSync(b, "// test-set: shared one resource must remain serial\n// test-set-exclusive: measure wall time\n"
+    + "import { test } from 'node:test'; test('benchmark', () => { throw new Error('over budget'); });\n");
+  const env = { ...process.env, BOT_TEST_REPORT: join(dir, 'report.json') };
+  for (const key of ['NODE_TEST_CONTEXT', 'NODE_OPTIONS', 'BOT_TEST_SHARD', 'BOT_TEST_SUMMARY']) delete env[key];
+  const result = await run(['--jobs', '4', c, d, a, b], env, dir);
+  assert.equal(result.code, 1, result.output);
+  assert.match(result.output, /3 of 3 test sets ran, at most 2 at the same time/);
+  const report = JSON.parse(readFileSync(env.BOT_TEST_REPORT, 'utf8'));
+  assert.equal(report.jobs, 4);
+  assert.deepEqual(report.sets[0].files, [a, b]);
+  assert.equal(report.sets[0].counts.fail, 1);
+  assert.deepEqual(report.sets.filter(s => s.ok).map(s => s.name).sort(), ['c', 'd']);
+  assert.throws(() => mergeReports(planShards(discoverSets([c, d, a, b]), 1), [report]), /failed test set/);
+});
 
 test('the real runner executes both shards, reports exact coverage and rejects malformed shard arguments', async t => {
   const f = fixture(t), env = { ...process.env, BOT_TEST_JOBS: '4' };

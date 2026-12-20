@@ -86,6 +86,7 @@ npm run test:e2e
 1. **资源隔离**：临时目录与 SQLite 放在 `mkdtempSync(join(tmpdir(), '<prefix>-'))` 并在 `t.after` 中清理；HTTP 服务一律监听 `127.0.0.1` 随机端口（`listen(0, '127.0.0.1')`）；使用本机 runner 工作区时用 `randomWorkspaceId()` 生成唯一 ID。
 2. **禁止访问外网**：`npm test` 经 `test/framework/test-network-guard.mjs` 阻止任何非回环网络连接；涉及真实外网的测试只能放进 `test/live/`。
 3. **测试纳入 CI**：新增测试必须能被 `test/framework/test-sets.mjs` 或 `test/e2e/playwright.config.mjs` 自动发现；`npm run check` 会对 `manager/`、`runner/`、`static/`、`test/` 等目录的 JS/MJS 做语法检查。
+   - 用墙钟耗时断言性能预算，且已证实同一分片内其他集会干扰计时时，在文件头写明 `// test-set-exclusive: <原因>`。该集会在所属分片内单独跑完，再启动普通测试集。普通慢测试仍并行执行。
 4. **保持 E2E 精简高效与架构不腐化**（完整设计原则见 [`docs/design/testing-architecture.md`](docs/design/testing-architecture.md)）：
    - 优先按业务主题归并回归用例并复用夹具，避免“一 Issue 一文件”式的单用例微 E2E 碎片化；与 `test/ut/static/` 重复的纯文案/错误码矩阵留在 UT。
    - 不在长期提交的 E2E 用例中保留无断言的 `page.screenshot(...)` 验收截图或 `evidence.json` 写盘（PR 贴图应在独立验证时采集并按规范附在 PR 描述或评论中）。

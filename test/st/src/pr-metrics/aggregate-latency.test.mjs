@@ -1,3 +1,4 @@
+// test-set-exclusive: Other sets competing for CPU and PostgreSQL distort the 200 ms wall-clock P95.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { oldSql } from '../../../../dist/db/old-sql.js';
