@@ -1,64 +1,53 @@
-// The migration loader rejects two files with the same four-digit version prefix when a process starts, which turns a
-// parallel-PR version collision into a startup failure after merge. The pre-merge check catches that collision in
-// `npm run check` instead, while still accepting version gaps left by removed or renumbered migrations.
-import { test } from 'node:test';
+// #138: two pull requests that each add the next migration number only collide in one tree (the merge group), where
+// every process would then refuse to start (`two migrations share version N`). `npm run check` runs
+// scripts/check-migrations.mjs, which applies the loader's own rules to db/migrations before any test runs.
+import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { findDuplicateMigrationVersions } from '../../../scripts/check-migrations.mjs';
+import { migrationFileName, migrationProblems } from '../../../scripts/check-migrations.mjs';
 
-const root = fileURLToPath(new URL('../../../', import.meta.url));
-const script = join(root, 'scripts/check-migrations.mjs');
+const script = join(process.cwd(), 'scripts/check-migrations.mjs');
 
-function fixture(t) {
-  const dir = mkdtempSync(join(tmpdir(), 'migration-versions-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  return dir;
+// A checkout whose db/migrations holds the given files ({ target: [file, ...] }); returns its root.
+function checkout(t, targets) {
+  const root = mkdtempSync(join(tmpdir(), 'migration-versions-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const [target, files] of Object.entries(targets)) {
+    mkdirSync(join(root, 'db/migrations', target), { recursive: true });
+    for (const file of files) writeFileSync(join(root, 'db/migrations', target, file), 'SELECT 1;\n');
+  }
+  return root;
 }
+const check = cwd => spawnSync(process.execPath, [script], { cwd, encoding: 'utf8' });
 
-function migration(dir, target, file, sql = 'SELECT 1;\n') {
-  const targetDir = join(dir, 'db', 'migrations', target);
-  mkdirSync(targetDir, { recursive: true });
-  writeFileSync(join(targetDir, file), sql);
-}
-
-function cli(cwd) {
-  return spawnSync(process.execPath, [script], { cwd, encoding: 'utf8' });
-}
-
-test('duplicate four-digit versions are reported with their target directory and conflicting files', t => {
-  const dir = fixture(t);
-  migration(dir, 'control', '0001_alpha.sql');
-  migration(dir, 'control', '0002_other.sql');
-  migration(dir, 'control', '0001_gamma.sql');
-
-  assert.deepEqual(findDuplicateMigrationVersions(join(dir, 'db', 'migrations')), [
-    { target: 'control', version: '0001', dir: join(dir, 'db', 'migrations', 'control'), files: ['0001_alpha.sql', '0001_gamma.sql'] },
-  ]);
-
-  const result = cli(dir);
-  assert.notEqual(result.status, 0, `duplicate versions must fail the check:\n${result.stdout}\n${result.stderr}`);
-  assert.match(result.stderr, /control/);
-  assert.match(result.stderr, /0001_alpha\.sql/);
-  assert.match(result.stderr, /0001_gamma\.sql/);
-  assert.doesNotMatch(result.stderr, /0002_other\.sql/);
+test('npm run check fails on a version that two files of one target share, naming both', t => {
+  const root = checkout(t, { control: ['0054_delivery.sql', '0055_pr_steward.sql', '0055_review_learnings.sql'] });
+  assert.deepEqual(migrationProblems(join(root, 'db/migrations')), ['control: version 0055 is shared by 0055_pr_steward.sql, 0055_review_learnings.sql']);
+  const run = check(root);
+  assert.equal(run.status, 1, run.stdout + run.stderr);
+  assert.match(run.stderr, /^Migration control: version 0055 is shared by 0055_pr_steward\.sql, 0055_review_learnings\.sql$/m);
+  assert.ok(JSON.parse(readFileSync('package.json', 'utf8')).scripts.check.includes('node scripts/check-migrations.mjs'));
 });
 
-test('version gaps and identical versions in separate target directories pass', t => {
-  const dir = fixture(t);
-  for (const file of ['0001_alpha.sql', '0003_gap.sql', '0052_tail.sql']) migration(dir, 'control', file);
-  migration(dir, 'manager', '0001_manager.sql');
-
-  assert.deepEqual(findDuplicateMigrationVersions(join(dir, 'db', 'migrations')), []);
-  const result = cli(dir);
-  assert.equal(result.status, 0, `valid migrations must pass:\n${result.stdout}\n${result.stderr}`);
+test('a .sql file the loader would refuse by its name fails too; other files are ignored', t => {
+  const root = checkout(t, { control: ['0001_ok.sql', '0002-hyphen.sql', '3_short.sql', '0004_Upper.sql', 'README.md'] });
+  assert.deepEqual(migrationProblems(join(root, 'db/migrations')), ['0002-hyphen.sql', '0004_Upper.sql', '3_short.sql']
+    .map(file => `control/${file} is not named NNNN_<lowercase_name>.sql`));
+  assert.equal(check(root).status, 1);
 });
 
-test('the repository migration directories pass the check', () => {
-  assert.deepEqual(findDuplicateMigrationVersions(join(root, 'db', 'migrations')), []);
-  const result = spawnSync(process.execPath, [script], { cwd: root, encoding: 'utf8' });
-  assert.equal(result.status, 0, `repository migrations must pass:\n${result.stdout}\n${result.stderr}`);
+test('gaps, and the same version in different targets, are fine', t => {
+  const root = checkout(t, { control: ['0001_a.sql', '0003_after_gap.sql'], manager: ['0001_manager.sql'] });
+  const run = check(root);
+  assert.equal(run.status, 0, run.stdout + run.stderr);
+  assert.match(run.stdout, /Migration file names and versions are unique/);
+});
+
+test('the repository passes, under the same file name rule as the loader', () => {
+  assert.deepEqual(migrationProblems(join(process.cwd(), 'db/migrations')), []);
+  const loader = /^const fileName = \/(.+)\/;$/m.exec(readFileSync('src/db/migrate.ts', 'utf8'));
+  assert.equal(loader?.[1], migrationFileName.source, 'scripts/check-migrations.mjs and src/db/migrate.ts use one rule');
 });
