@@ -148,15 +148,18 @@ test('manager failures retain bounded connection diagnostics without credentials
 // operations with a scan of it, twice per project, and the manager stayed unready for minutes after every start.
 test('recovery reads only the running operations, through their partial index', async t => {
   const db = await managerDatabase(t);
-  // With sequential scans off the planner takes an index whenever one can serve the statement: the partial index must.
+  // On an empty ledger the plan can depend on index pages left by a previous test. Model the few calls still running.
+  await db.sql`INSERT INTO operations (id, repository_id, action, generation, input, input_sha256, input_ref, state, result_ref)
+    SELECT 'finished-' || i, '101', 'execute', 1, '{}', 'h', 'f:0:1:h', 'completed', 'f:1:1:h' FROM generate_series(1, 500) i`;
+  await db.sql`INSERT INTO operations (id, repository_id, action, generation, input, input_sha256, input_ref, state)
+    VALUES ('a', '101', 'execute', 1, '{}', 'h', 'f:0:1:h', 'running')`;
+  await db.sql`ANALYZE operations`;
   const plan = query => db.transaction(async sql => {
     await sql`SET LOCAL enable_seqscan = off`;
     return (await sql.unsafe('EXPLAIN ' + query)).map(row => row['QUERY PLAN']).join(' | ');
   });
   const statement = "UPDATE operations SET state = 'interrupted' WHERE repository_id = '101' AND state = 'running' RETURNING action";
   assert.match(await plan(statement), /Index Scan using operations_running/, statement);
-  // Recovery interrupts the running operation and leaves the finished one alone.
-  await db.sql`INSERT INTO operations (id, repository_id, action, generation, input, input_sha256, input_ref, state, result_ref)
-    VALUES ('a', '101', 'execute', 1, '{}', 'h', 'f:0:1:h', 'running', NULL), ('b', '101', 'execute', 1, '{}', 'h', 'f:0:1:h', 'completed', 'f:1:1:h')`;
   assert.deepEqual((await db.sql`UPDATE operations SET state = 'interrupted' WHERE repository_id = '101' AND state = 'running' RETURNING id`).map(row => row.id), ['a']);
+  assert.equal((await db.sql`SELECT count(*) AS n FROM operations WHERE state = 'completed'`)[0].n, 500);
 });
