@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { setImmediate as nextPollTurn } from 'node:timers/promises';
 import { server } from '../../../fixtures/agent-server.mjs';
 import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
 import { configureDispatch, Dispatcher } from '../../../../dist/dispatch/worker.js';
@@ -25,7 +26,14 @@ test('the Docker model fixture serves checked Manager decisions and preserves ta
   // The fixture's Manager decides every event here: no standing rules (#815).
   const manager = (await admin('/api/repositories/101/manager')).value.manager;
   await admin('/api/repositories/101/manager', 'PUT', { expected_revision: manager.prompt.revision, standing_rules: [] });
-  const dispatcher = new Dispatcher(h.store), run = async () => { dispatcher.tick(); await dispatcher.idle(); };
+  const dispatcher = new Dispatcher(h.store);
+  const run = async () => {
+    await dispatcher.tick();
+    await dispatcher.idle();
+    // Drain the follow-up poll before the next write. Otherwise tick() can join a query that missed that event.
+    await nextPollTurn();
+    await dispatcher.idle();
+  };
   const issue = { number: 1, state: 'open', title: 'Fix addition', body: 'Fix add to sum both numbers.' }, sender = { id: 700, login: 'maintainer', type: 'User' };
   await queueWebhook(h.store, '101', 'issues', { action: 'opened', issue, sender }, 'fixture-opened');
   assert.equal(copyGet(h.store, 'SELECT count(*) n FROM tasks').n, 0);
