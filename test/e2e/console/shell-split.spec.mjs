@@ -12,25 +12,39 @@ async function login(page, h, password) {
 }
 
 async function desktopFrame(page, height = 900) {
-  const sidebar = await page.locator('#console-sidebar').boundingBox();
-  const rail = await page.locator('#console-sidebar').evaluate(node => node.getBoundingClientRect().width);
+  await Promise.all([
+    expect(page.locator('body > header')).toBeHidden(),
+    expect(page.locator('#main-content')).toBeVisible(),
+    expect(page.locator('#console-sidebar > .console-sidebar-brand')).toBeVisible(),
+    expect(page.locator('#console-sidebar > .console-sidebar-brand #locale-switch #locale-trigger')).toBeVisible(),
+    expect(page.locator('#console-sidebar-meta #locale-switch')).toHaveCount(0),
+    expect(page.locator('#console-sidebar #identity')).toBeVisible(),
+    expect(page.locator('#console-sidebar #identity #console-identity-prefs')).toBeVisible(),
+    expect(page.locator('#console-sidebar #logout')).toBeVisible(),
+  ]);
+  // Read the whole frame from one layout on each route, including the scroll boundary.
+  const { sidebar, prefs, logout, main, header, fits } = await page.evaluate(() => {
+    function box(selector) {
+      const nodes = document.querySelectorAll(selector);
+      if (nodes.length !== 1) throw new Error(`Expected one ${selector}, found ${nodes.length}`);
+      return nodes[0].getBoundingClientRect().toJSON();
+    }
+    return {
+      sidebar: box('#console-sidebar'),
+      prefs: box('#console-sidebar #identity #console-identity-prefs'),
+      logout: box('#console-sidebar #logout'),
+      main: box('#main-content'),
+      header: getComputedStyle(document.body).getPropertyValue('--console-header').trim(),
+      fits: document.documentElement.scrollWidth <= innerWidth + 1,
+    };
+  });
   expect(sidebar.y).toBe(0);
   expect(Math.round(sidebar.height)).toBe(height);
-  await expect(page.locator('body > header')).toBeHidden();
-  await expect(page.locator('#console-sidebar > .console-sidebar-brand')).toBeVisible();
-  await expect(page.locator('#console-sidebar > .console-sidebar-brand #locale-switch #locale-trigger')).toBeVisible();
-  await expect(page.locator('#console-sidebar-meta #locale-switch')).toHaveCount(0);
-  await expect(page.locator('#console-sidebar #identity')).toBeVisible();
-  await expect(page.locator('#console-sidebar #identity #console-identity-prefs')).toBeVisible();
-  await expect(page.locator('#console-sidebar #logout')).toBeVisible();
-  const prefsBox = await page.locator('#console-sidebar #identity #console-identity-prefs').boundingBox();
-  const logoutBox = await page.locator('#console-sidebar #logout').boundingBox();
-  expect(Math.abs(prefsBox.width - logoutBox.width)).toBeLessThanOrEqual(1);
-  expect(Math.abs(prefsBox.height - logoutBox.height)).toBeLessThanOrEqual(1);
-  const mainBox = await page.locator('#main-content').boundingBox();
-  expect(Math.abs(mainBox.x - rail)).toBeLessThanOrEqual(1);
-  expect(await page.evaluate(() => getComputedStyle(document.body).getPropertyValue('--console-header').trim())).toBe('0px');
-  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
+  expect(Math.abs(prefs.width - logout.width)).toBeLessThanOrEqual(1);
+  expect(Math.abs(prefs.height - logout.height)).toBeLessThanOrEqual(1);
+  expect(Math.abs(main.x - sidebar.width)).toBeLessThanOrEqual(1);
+  expect(header).toBe('0px');
+  expect(fits).toBe(true);
 }
 
 async function mobileHeader(page) {
