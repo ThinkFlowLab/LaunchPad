@@ -138,6 +138,9 @@ test.describe('computer-defaults', () => {
       await expect.poll(() => [host()?.NanoCpus, host()?.Memory]).toEqual([4e9, 8192 * mib]);
       expect((await projects.describe('101')).computer.resources_pending).toBe(false);
 
+      // The manager can apply the defaults before the control plane finishes the refresh and accepts another operation.
+      await expect.poll(async () => (await admin('/api/environments/101')).value.environment.operation_pending).toBe(false);
+
       // The project resource override form leaves resources that follow the default empty; a value of its own stays when the default changes.
       await page.goto(h.admin + '/#/projects/101/machine');
       const form = page.locator('.project-form').filter({ has: page.getByLabel('CPU（核）', { exact: true }) }), cores = form.getByLabel('CPU（核）', { exact: true });
