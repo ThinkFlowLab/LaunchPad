@@ -252,11 +252,15 @@ test('权限检查失败时保留中文原句并完整翻译英文错误提示',
         en: 'Check failed: your permissions changed; refresh the page and retry with your current permissions' },
     ];
     async function checkFailures(locale) {
-      await drawer.locator('.permission-check').waitFor();
+      // The language changes before the expanded drawer is rebuilt. Only the new button owns the visible result.
+      const check = drawer.locator('.permission-check').getByRole('button', {
+        name: locale === 'en' ? 'Check permissions and events' : '检查权限和事件订阅', exact: true,
+      });
+      await expect(check).toBeVisible();
       for (const failure of failures) {
         await page.route('**/api/accounts/*/permissions', failure.fulfil);
         try {
-          await drawer.locator('.permission-check button').first().click();
+          await check.click();
           const box = drawer.locator('.permission-result');
           await expect(box, `the ${locale} failure sentence for ${failure.name}`).toHaveText(failure[locale]);
           if (locale === 'zh') continue;
@@ -278,9 +282,6 @@ test('权限检查失败时保留中文原句并完整翻译英文错误提示',
     await page.setViewportSize({ width: 1440, height: 900 });
     await selectLocale(page, 'English');
     await expect(page.locator('html')).toHaveAttribute('lang', 'en');
-    if (await row.locator('.gh-tree-toggle').getAttribute('aria-expanded') !== 'true') {
-      await row.locator('.gh-tree-toggle').click();
-    }
     await checkFailures('en');
     expect(errors).toEqual([]);
   } finally { await h.stop(); }
