@@ -78,7 +78,7 @@ async function startLocalManager(db, dir) {
   };
 }
 
-async function createClusterHarness(t, extraSyncOptions = {}) {
+async function createClusterHarness(t, { directAssistantTurns = false, ...extraSyncOptions } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'cluster-st-'));
   // The center's manager database; the teardown below runs before it closes.
   const db = await managerDatabase(t);
@@ -98,8 +98,10 @@ async function createClusterHarness(t, extraSyncOptions = {}) {
     staticDirectory: join(process.cwd(), 'static'),
     projects,
     cluster,
-    assistantHomes: local.assistantHomes,
-    syncOptions: { tokens: syncTokens, ...extraSyncOptions },
+    // Direct cluster turns need HOME sync, but the control plane's assistant sweep would
+    // discard them because it has no record of their holders.
+    assistantHomes: directAssistantTurns ? undefined : local.assistantHomes,
+    syncOptions: { tokens: syncTokens, assistantHomesRoot: local.assistantHomes, ...extraSyncOptions },
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -414,7 +416,7 @@ test('graceful drain blocks new claims & failed auto-restarts, safe rebind flush
 });
 
 test('assistant single-writer cross-node handoff (stop-old-before-start-new), UDS model proxy without API keys, default-deny TCP tunnel, and revoke cleanup', { timeout: 60_000 }, async t => {
-  const { h, admin, acc } = await createClusterHarness(t);
+  const { h, admin, acc } = await createClusterHarness(t, { directAssistantTurns: true });
   await repository(admin, acc.id, '101');
 
   // Disable local node for assistant placement so assistants place strictly on node-a / node-b
@@ -505,6 +507,9 @@ test('assistant single-writer cross-node handoff (stop-old-before-start-new), UD
   });
   assert.equal(acq3.state, 'ready');
   assert.equal(acq3.node_id, 'node-b');
+  const containerName = nodeB.agent.driver.assistants.name(owner);
+  const handedOff = nodeB.docker.containers.get(containerName);
+  assert.ok(handedOff?.State.Running);
   assert.deepEqual(timeline, ['node-a:delete', 'node-b:create'], 'old node container MUST be deleted before new node creates container');
   assert.equal(readFileSync(join(nodeB.homesDir, owner, 'home-1', 'memory', 'memo.md'), 'utf8'), 'updated-on-node-a\n');
 
@@ -1016,6 +1021,7 @@ test('assistant single-writer cross-node handoff (stop-old-before-start-new), UD
 
   // 5. Revoking node-b stops/deletes its containers, revokes sessions & sync tokens, and blocks re-auth
   assert.ok(nodeB.docker.containers.size > 0);
+  assert.equal(nodeB.docker.containers.get(containerName), handedOff, 'the same assistant must survive until revocation');
   const revoked = await admin('/api/nodes/node-b/revoke', 'POST', { confirm: true, force: true });
   assert.equal(revoked.status, 201);
   assert.equal(revoked.value.node.status, 'revoked');
