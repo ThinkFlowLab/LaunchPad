@@ -121,6 +121,7 @@ npm run test:e2e
 - [`.github/workflows/nightly.yml`](.github/workflows/nightly.yml) 每天北京时间 0 点运行（也可在 Actions 页手动运行），复用 `checks.yml`，执行 [`.github/workflows/codeql.yml`](.github/workflows/codeql.yml) 代码扫描，并由 [`.github/workflows/images.yml`](.github/workflows/images.yml) 构建四个 Docker 镜像、对项目电脑基础镜像做 Chromium/虚拟桌面冒烟测试：
   - 在 `main` 上运行（定时或手动）时发布该提交的 `sha-<12 位提交>` 镜像，四个镜像都发布成功后把 `latest` 移到该提交；冒烟不通过的项目电脑镜像不发布，`latest` 也不移动。
   - 在其他分支手动运行只构建、不发布。镜像问题要到合入后的 Nightly 才会在 CI 暴露，因此改动 `docker/` 或镜像内容时，合入前请在本地叠加 `docker/compose.build.yaml` 构建验证，或在该分支手动运行 Nightly。
+- [`.github/workflows/mirror.yml`](.github/workflows/mirror.yml) 把构建、测试和部署用到的第三方镜像（Docker Hub 上的基础镜像、PostgreSQL、crawl4ai、SearXNG、BuildKit）按固定 digest 原样复制到 `ghcr.io/thinkflowlab/mirror/<名称>:<上游标签>`，digest 与上游一致。它只在 `main` 上复制，触发时机有三种：修改该文件的提交合入 `main` 时、在 Actions 页手动运行时、每次 Nightly 运行时。已有固定 digest 的镜像直接跳过，所以只有新增或更换固定版本时才会访问上游仓库。
 - 请保持分支提交历史线性整洁，避免混入 merge commit 或与当前 PR 无关的改动。
 - 入队前检查、保持提交历史 rebase 安全以及 `invalid_merge_commit` 出队排查，见 [`.agents/skills/merge-queue/SKILL.md`](.agents/skills/merge-queue/SKILL.md)。
 

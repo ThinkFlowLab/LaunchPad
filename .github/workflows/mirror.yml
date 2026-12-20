@@ -1,0 +1,97 @@
+name: Mirror
+
+# Copies the third-party images that the builds, tests and deployments start from into this organization's GHCR as
+# ghcr.io/thinkflowlab/mirror/<target>, so none of them depends on Docker Hub (pull rate limits, outages) or on another
+# namespace keeping an old tag. Each entry pins the upstream digest. With a single source, imagetools pushes the upstream
+# index byte for byte, so the mirror has the same digest, and a consumer that names the mirror with that digest runs
+# exactly the upstream image. Only runs of main push. A mirror that already has its pinned digest is left alone, so the
+# upstream registry is contacted only for a new or changed pin: when the change reaches main (the push trigger) and
+# again from Nightly, which also restores a mirror that went missing.
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/mirror.yml]
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  mirror:
+    name: ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    # crawl4ai is the largest copy (about 2 GiB per platform); a stalled registry ends long before the platform default.
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # The tag of target repeats the upstream tag; the digest is what consumers pin. To move an image to a newer
+        # upstream release, change its tag and digest here and in its consumers in the same pull request.
+        include:
+          - target: node:22.24.0-bookworm-slim
+            source: docker.io/library/node:22.24.0-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e
+          - target: golang:1.24.13-alpine
+            source: docker.io/library/golang:1.24.13-alpine@sha256:8bee1901f1e530bfb4a7850aa7a479d17ae3a18beb6e09064ed54cfd245b7191
+          - target: cloudflared:2026.10.3
+            source: docker.io/cloudflare/cloudflared:2026.10.3@sha256:faa8e0a1475f137c910be6025f43c8e4092fdd35461b31e19fd1390657a1ff39
+          - target: postgres:18.7-alpine
+            source: docker.io/library/postgres:18.7-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
+          - target: crawl4ai:0.9.6
+            source: docker.io/unclecode/crawl4ai:0.9.6@sha256:4603d7c4d69769673dfa1214fa9abbcac2a874d4d9af07d784782af528b65c68
+          - target: searxng:2026.12.1-21ec6283b
+            source: ghcr.io/searxng/searxng:2026.12.1-21ec6283b@sha256:d33fb80abb0cfc1fcb131d2d6eb85f9de0db11c6b0c37b173f2131611cc5566e
+          # The BuildKit daemon that docker/setup-buildx-action starts for the image builds (images.yml).
+          - target: buildkit:v0.35.2
+            source: docker.io/moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+    env:
+      TARGET: ghcr.io/thinkflowlab/mirror/${{ matrix.target }}
+      SOURCE: ${{ matrix.source }}
+      PUBLISH: ${{ github.ref == 'refs/heads/main' }}
+    steps:
+      # imagetools needs no builder container, so the docker driver starts nothing (and pulls no BuildKit image).
+      - uses: docker/setup-buildx-action@v4
+        with:
+          driver: docker
+
+      - name: Log in to GHCR
+        if: env.PUBLISH == 'true'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Copy the pinned image
+        run: |
+          pinned=${SOURCE##*@}
+          # A manifest's digest is the SHA-256 of its raw bytes.
+          digest() { docker buildx imagetools inspect --raw "$1" | sha256sum | sed 's/ .*//; s/^/sha256:/'; }
+          current=$(digest "$TARGET" 2>/dev/null) || current=
+          if [ "$current" = "$pinned" ]; then
+            echo "$TARGET already has $pinned."
+            exit 0
+          fi
+          if [ "$PUBLISH" != true ]; then
+            echo "::error title=$TARGET is not mirrored::It does not have $pinned yet. Only a run of main copies it from $SOURCE."
+            exit 1
+          fi
+          docker buildx imagetools create --tag "$TARGET" "$SOURCE"
+          current=$(digest "$TARGET")
+          if [ "$current" != "$pinned" ]; then
+            echo "::error title=$TARGET has another digest::The copy of $SOURCE is $current."
+            exit 1
+          fi
+          echo "Copied $SOURCE to $TARGET."
+
+      # A package created by this repository's GITHUB_TOKEN takes the repository's visibility, so it is normally public
+      # at once. If the organization keeps it private, anonymous pulls by local builds and deployments fail; say so here.
+      - name: Check anonymous pull
+        if: env.PUBLISH == 'true'
+        run: |
+          if DOCKER_CONFIG="$(mktemp -d)" docker manifest inspect "$TARGET@${SOURCE##*@}" > /dev/null 2>&1; then
+            echo "$TARGET can be pulled anonymously."
+          else
+            echo "::warning title=$TARGET is not public::Anonymous pulls fail until an organization owner sets the package visibility to Public (package settings, Danger Zone)."
+          fi
