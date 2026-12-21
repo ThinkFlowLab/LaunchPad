@@ -691,10 +691,23 @@ test('#1543 edge cases: closed PR records pr_settlement_skipped(pr_closed), lega
   await e1.run(tClosed, 'c61-1');
   assert.equal(copyGet(fx.store, 'SELECT status FROM tasks WHERE id=?', tClosed)?.status, 'waiting_event');
 
+  // Resume through the actual subscription transition. Changing status alone leaves a live
+  // listener, which must defer delivery even if another trigger starts the task (#196).
+  const wakeOnCI = async (id, issue) => {
+    const wake = await matchWebhookSubscriptions(fx.store, '101', 'workflow_run', {
+      action: 'completed',
+      workflow_run: { id: 88000 + issue, name: 'CI', status: 'completed', conclusion: 'success',
+        head_branch: `bot/issue-${issue}`, head_sha: committedSha },
+    }, `deliv-ci-${issue}`);
+    assert.deepEqual(wake.tasksWoken, [id]);
+    assert.equal(copyGet(fx.store, 'SELECT status FROM tasks WHERE id=?', id)?.status, 'queued');
+  };
+
   // Human closes PR #10 on GitHub before wakeup
   fx.state.prs.find(p => p.number === 10).state = 'closed';
   scenario = 'closed-pr-run2';
-  await seed(fx.store, "UPDATE tasks SET status='running',phase='model',claim_token='c61-2',error_code=NULL WHERE id=?", tClosed);
+  await wakeOnCI(tClosed, 61);
+  await seed(fx.store, "UPDATE tasks SET status='running',claim_token='c61-2' WHERE id=?", tClosed);
   await seed(fx.store, "INSERT OR REPLACE INTO task_claims VALUES(?,'101','c61-2','now')", tClosed);
   const e2 = new TaskEngine(fx.store, fx.computer, fx.apiUrl, fx.gitCache);
   t.after(() => e2.close());
@@ -730,7 +743,8 @@ test('#1543 edge cases: closed PR records pr_settlement_skipped(pr_closed), lega
   await seed(fx.store, "DELETE FROM task_history WHERE task_id=? AND type IN ('branch_pushed','pr_written')", tLegacy);
   const qaBeforeLegacyResume = qaRuns;
   scenario = 'legacy-run2';
-  await seed(fx.store, "UPDATE tasks SET status='running',phase='model',claim_token='c62-2',error_code=NULL WHERE id=?", tLegacy);
+  await wakeOnCI(tLegacy, 62);
+  await seed(fx.store, "UPDATE tasks SET status='running',claim_token='c62-2' WHERE id=?", tLegacy);
   await seed(fx.store, "INSERT OR REPLACE INTO task_claims VALUES(?,'101','c62-2','now')", tLegacy);
   const e4 = new TaskEngine(fx.store, fx.computer, fx.apiUrl, fx.gitCache);
   t.after(() => e4.close());
