@@ -13,6 +13,7 @@
 | 领域 | 文档 | 覆盖模块与核心设计 |
 | --- | --- | --- |
 | 总体架构 | [系统总体架构与安全边界](architecture.md) | 控制面 / Manager / Runner / Webhook / Tunnel 拓扑、容器与网络隔离、凭据边界与可观测性。 |
+| 平台适配 | [多 Git 平台与办公生态适配器解耦架构设计](provider-adapters.md) | 待评审。托管平台契约、渠道受众、飞书划词评论验证与分步迁移。 |
 | 身份与安装 | [身份登录、安装档案与统一授权](identity-and-installations.md) | 独立 OAuth 登录、GitHub App 安装档案与持久化同步、本地成员缓存、`ActorContext` 与授权版本。 |
 | 分派与任务 | [事件分派、通用任务引擎与交付验收](dispatch-and-tasks.md) | 单对象持久 Manager 线程、常设规则、`task.request` 通用任务引擎、任务优先级/父子拆解/协调、候选快照、独立 QA 与幂等发布。 |
 | 运行时与电脑 | [Agent 运行时、RoleRun 协议、Harness 与虚拟电脑](agent-and-harness-runtime.md) | `runAgent` 与模型网关、`github_write`/只读探索工具、`bot.role-run/1` 协议与 `TaskToolGateway`、Pi/Claude Code/Codex/iCode/WorkSwarm 后端、项目电脑与助手电脑生命周期及预装桌面环境。 |
