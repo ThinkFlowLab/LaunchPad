@@ -1,3 +1,4 @@
+import { personalJobsConsole } from './personal-jobs.js';
 import { randomBytes } from 'node:crypto';
 import type { Store, Row } from '../storage/database.js';
 import { oldSql } from '../db/old-sql.js';
@@ -415,6 +416,7 @@ export async function agentTokensConsoleApi(
   publicOrigin?: string,
 ): Promise<{ status: number; body: Json; headers?: Record<string, string> } | undefined> {
   const path = url.pathname;
+  if (path === '/api/identity/personal-jobs') return personalJobsConsole(store, user, method, url, body);
   if (path === '/api/identity/tokens') {
     if (method === 'GET') {
       const origin = (publicOrigin || '').replace(/\/+$/, '');

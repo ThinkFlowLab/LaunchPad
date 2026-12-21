@@ -36,6 +36,8 @@ Explicitly **excluded** from Agent API (even for `super_admin` tokens):
 
 | Tool | Scope | Mode | REST Alias | Purpose |
 | --- | --- | --- | --- | --- |
+| `personal_jobs_list` | `tasks` | Read | `POST /api/agent/v1/tools/personal_jobs_list` | List private assignments for this token in `project`. Never relay them to shared channels. |
+| `personal_job_update` | `tasks` | Write | `POST /api/agent/v1/tools/personal_job_update` | Provide `project`, `job_id`, `expected_revision` and `action`. Claim before work. Use progress, complete or fail with a summary. Only complete accepts an optional existing PR number. |
 | `tasks_list` | `read` | Read | `GET /api/agent/v1/projects/:project/tasks` | List recent tasks for a project (or all accessible projects). |
 | `task_get` | `read` | Read | `GET /api/agent/v1/projects/:project/tasks/:taskId` | Read task `detail`, `logs`, `runs`, `events`, or `roles` (`section` param). |
 | `task_create` | `tasks` | Write | `POST /api/agent/v1/projects/:project/tasks` | Create a governed task with `request` + `contract` (`goal`, `scope`, `criteria`, `endpoint`), optional `writes` (including narrow `workflow_dispatch` / `board_data`), `workflow_dispatch_policy`, and `board_data_rule_ids`. |

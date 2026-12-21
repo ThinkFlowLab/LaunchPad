@@ -224,6 +224,19 @@ curl -fsS -X POST "$LAUNCHPAD_URL/api/agent/v1/projects/owner%2Frepo/board/exten
 
 ---
 
+### 5.4 领取和回写个人派单
+
+在「Agent API 与令牌 → 派给我的本地 Agent」选定接单令牌。需要 `tasks` 作用域和本人当前项目读写权限。通过 MCP 的 `tools/call` 或 `POST /api/agent/v1/tools/<工具名>` 传入以下参数。
+
+| 工具 | 示例参数 |
+| --- | --- |
+| `personal_jobs_list` | `{"project":"owner/repo"}` |
+| `personal_job_update` | `{"project":"owner/repo","job_id":"<id>","expected_revision":1,"action":"claim"}` |
+| `personal_job_update` | `{"project":"owner/repo","job_id":"<id>","expected_revision":2,"action":"progress","summary":"已复现，正在回归测试"}` |
+| `personal_job_update` | `{"project":"owner/repo","job_id":"<id>","expected_revision":3,"action":"complete","summary":"测试通过，产物见 PR","pr_number":42}` |
+
+仅处理本人明确指定的派单。核对 `full_name`、`issue_number` 与 `request`，领取成功后再执行。每次使用最新返回的 `revision`，遇到 409 请停止并重读状态。失败时用 `fail` 和 `summary` 说明原因。进度和结果摘要最多 2000 字符，更新会覆盖上次摘要。只有 `complete` 可附带已有 PR 编号，它不会触发发布或接管。不得回写密钥、令牌或私密日志。
+
 ## 6. 并发控制、幂等与错误码
 
 - **统一响应包络**：

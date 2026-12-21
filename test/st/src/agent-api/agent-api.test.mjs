@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { harness, setup, account, repository, testPassword } from '../../../fixtures/helpers.mjs';
 import { PublicBoards } from '../../../../dist/public-board/service.js';
+import { auditAll } from '../../../fixtures/identity-copies.mjs';
 import { seed } from '../../../fixtures/store.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -345,4 +346,98 @@ test('Agent API supports Personal Token CRUD, Standard Web API, MCP Streamable H
     body: { jsonrpc: '2.0', id: 5, method: 'ping', params: {} },
   });
   assert.equal(afterRevokeMcp.status, 401);
+});
+
+test('private assignments bind one owner, project and token across REST and MCP and reject stale writers', async t => {
+  const h = await harness(t);
+  const { admin } = await setup(h);
+  const acc = await account(admin);
+  const repo = await repository(admin, acc.id, '101');
+  await repository(admin, acc.id, '102');
+  const project = repo.id;
+  const path = '/api/identity/personal-jobs';
+  const createToken = async (client, scopes) => (await client('/api/identity/tokens', 'POST',
+    { name: 'Local', project_ids: [project], scopes })).value;
+  const assigned = await createToken(admin, ['tasks']);
+  const sibling = await createToken(admin, ['tasks']);
+  const reader = await createToken(admin, ['read']);
+  const other = h.client(), password = testPassword();
+  await admin('/api/users', 'POST', { username: 'other-worker', password, repository_ids: [project] });
+  assert.equal((await other('/api/auth/login', 'POST', { username: 'other-worker', password })).status, 200);
+  const outsider = await createToken(other, ['tasks']);
+  const dispatch = { project, token_id: assigned.record.id, request: 'Investigate the import regression', issue_number: 14 };
+  const submit = patch => admin(path, 'POST', { ...dispatch, ...patch });
+  const call = (token, tool, args = {}) => agentFetch(h.admin, '/api/agent/v1/tools/' + tool, token,
+    { method: 'POST', body: { project, ...args } });
+  const list = (token, args) => call(token, 'personal_jobs_list', args);
+  const update = (token, args) => call(token, 'personal_job_update', args);
+  const mcp = args => agentFetch(h.admin, '/api/agent/v1/mcp', assigned.token,
+    { method: 'POST', body: { jsonrpc: '2.0', id: 8, method: 'tools/call',
+      params: { name: 'personal_job_update', arguments: { project, ...args } } } });
+
+  assert.equal((await submit({ project: '102' })).status, 403);
+  assert.equal((await submit({ token_id: reader.record.id })).status, 403);
+  assert.equal((await submit({ token_id: outsider.record.id })).status, 403);
+  assert.equal((await submit({ request: assigned.token })).status, 400);
+  assert.equal((await submit({ issue_number: -1 })).status, 400);
+  const created = await submit({});
+  assert.equal(created.status, 201);
+  const job = created.value.job;
+  assert.equal(job.full_name, repo.full_name);
+  assert.equal(job.state, 'queued');
+  assert.equal(job.revision, 1);
+  const claim = { job_id: job.id, action: 'claim', expected_revision: 1 };
+  assert.equal((await list(reader.token)).status, 403);
+  assert.equal((await list(assigned.token, { project: '102' })).status, 403);
+  for (const token of [sibling.token, outsider.token]) {
+    assert.deepEqual((await list(token)).json.result.jobs, []);
+    assert.equal((await update(token, claim)).status, 404);
+  }
+  assert.deepEqual((await other(path + '?project=' + project)).value.jobs, []);
+  assert.equal((await other(path, 'POST', { ...claim, action: 'cancel', project })).status, 404);
+  const inbox = await list(assigned.token, { project: repo.full_name });
+  assert.deepEqual(inbox.json.result.jobs, [job]);
+  assert.equal(inbox.headers.get('cache-control'), 'no-store');
+  assert.equal((await update(assigned.token, { ...claim, action: 'complete', summary: 'skipped' })).status, 409);
+  const concurrent = await Promise.all([update(assigned.token, claim), update(assigned.token, claim)]);
+  assert.deepEqual(concurrent.map(r => r.status).sort(), [200, 409]);
+  const progress = { job_id: job.id, action: 'progress', summary: 'Tests running', expected_revision: 2 };
+  assert.equal((await update(assigned.token, { ...progress, summary: assigned.token })).status, 400);
+  const reported = (await mcp(progress)).json.result.structuredContent.job;
+  assert.equal(reported.state, 'running');
+  assert.equal(reported.revision, 3);
+  assert.equal((await admin(path + '?project=' + project)).value.jobs[0].summary, progress.summary);
+  const finish = { job_id: job.id, action: 'complete', summary: 'Fixed import. All 9 tests passed.', expected_revision: 3, pr_number: 72 };
+  const complete = (await update(assigned.token, finish)).json.result.job;
+  assert.equal(complete.state, 'completed');
+  assert.equal(complete.pr_number, 72);
+  assert.equal((await update(assigned.token, { ...finish, expected_revision: 4 })).status, 409);
+  const [stored] = await h.store.pg.sql`SELECT payload FROM personal_agent_jobs WHERE id=${job.id}`;
+  assert.ok(!stored.payload.includes(finish.summary) && !stored.payload.includes(dispatch.request));
+  const audit = await auditAll(h.store, "SELECT * FROM audit WHERE action LIKE 'personal_job.%'");
+  assert.equal(audit.length, 4);
+  for (const secret of [assigned.token, dispatch.request, finish.summary]) assert.ok(!JSON.stringify(audit).includes(secret));
+
+  const next = (await submit({})).value.job;
+  const cancel = { project, action: 'cancel', job_id: next.id, expected_revision: 1 };
+  assert.equal((await admin(path, 'POST', cancel)).value.job.state, 'cancelled');
+  assert.equal((await update(assigned.token, { ...claim, job_id: next.id, expected_revision: 2 })).status, 409);
+  const stop = (await submit({})).value.job;
+  await update(assigned.token, { ...claim, job_id: stop.id });
+  const failed = await update(assigned.token, { ...progress, job_id: stop.id, action: 'fail', summary: 'CI unavailable' });
+  assert.equal(failed.json.result.job.state, 'failed');
+  assert.equal((await agentFetch(h.admin, path + '?project=' + project, assigned.token)).status, 401);
+
+  const delegated = (await other(path, 'POST', { ...dispatch, token_id: outsider.record.id })).value.job;
+  assert.equal((await list(outsider.token)).json.result.jobs.length, 1);
+  assert.equal((await admin('/api/project-admin-assignments', 'PUT', {
+    user_id: outsider.record.user_id, repository_ids: [],
+  })).status, 200);
+  assert.equal((await list(outsider.token)).status, 404);
+  assert.equal((await update(outsider.token, { ...claim, job_id: delegated.id })).status, 404);
+
+  const last = (await submit({})).value.job;
+  await admin('/api/identity/tokens/' + assigned.record.id, 'DELETE', {});
+  assert.equal((await update(assigned.token, { ...claim, job_id: last.id })).status, 401);
+  assert.equal((await admin(path, 'POST', { ...cancel, job_id: last.id })).value.job.state, 'cancelled');
 });

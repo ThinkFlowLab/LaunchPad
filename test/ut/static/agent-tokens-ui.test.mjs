@@ -121,10 +121,11 @@ test('#/identity/agent-tokens streamlines token creation without scope pickers, 
   await page.run('renderIdentity()');
   const layout = page.$('identity-panel').querySelector('.agent-tokens-layout');
   // 1. Order: tokens list + create -> one-click copy prompt -> manual setup docs last
-  assert.equal(layout.children.length, 3);
+  assert.equal(layout.children.length, 4);
   assert.equal(layout.children[0].dataset.testid, 'agent-tokens-manage-card');
   assert.equal(layout.children[1].dataset.testid, 'agent-paste-prompt-card');
-  assert.equal(layout.children[2].dataset.testid, 'agent-manual-guide-card');
+  assert.equal(layout.children[2].dataset.testid, 'personal-jobs');
+  assert.equal(layout.children[3].dataset.testid, 'agent-manual-guide-card');
 
   // 2. No scope or project checkboxes in create form
   const formCheckboxes = page.run(`$('identity-panel').querySelector('.agent-token-form').querySelectorAll('input').filter(i => i.type === 'checkbox').length`);
@@ -183,7 +184,7 @@ test('#/identity/agent-tokens streamlines token creation without scope pickers, 
   assert.match(redactedPrompt, /<请替换为你的 bpat_\.\.\. 个人令牌>/);
 
   // 7. Manual docs section at bottom keeps doc links & snippets
-  const manualText = textOf(layout.children[2]);
+  const manualText = textOf(layout.children[3]);
   assert.match(manualText, /手动接入与文档说明/);
   assert.match(manualText, /看板 OIDC 上传发现 JSON/);
   assert.match(manualText, /https:\/\/bot\.example\.test\/api\/agent\/v1\/mcp/);

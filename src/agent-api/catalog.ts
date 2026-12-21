@@ -126,6 +126,31 @@ export const AGENT_TOOL_CATALOG: readonly AgentToolDefinition[] = [
 
   // ---- Tasks & Execution ----
   {
+    name: 'personal_jobs_list',
+    title: 'List My Local Assignments',
+    category: 'tasks',
+    scope: 'tasks',
+    read_only: true, destructive: false, idempotent: true,
+    description: 'List up to 20 private jobs assigned to this exact token in one project, active first. Claim a queued job before working. A job never grants extra project or GitHub permissions.',
+    input_schema: schema({ project: projectParam }, ['project']),
+  },
+  {
+    name: 'personal_job_update',
+    title: 'Update My Local Assignment',
+    category: 'tasks',
+    scope: 'tasks',
+    read_only: false, destructive: false, idempotent: false,
+    description: 'Claim a queued private job, then report progress, complete or fail with a summary. Use the latest revision. On conflict stop and reload. Never include credentials. An optional PR number on completion only records a reference.',
+    input_schema: schema({
+      project: projectParam,
+      job_id: { type: 'string', minLength: 1, maxLength: 120 },
+      expected_revision: { type: 'integer', minimum: 1 },
+      action: { type: 'string', enum: ['claim', 'progress', 'complete', 'fail'] },
+      summary: { type: 'string', minLength: 1, maxLength: 2000 },
+      pr_number: { type: 'integer', minimum: 1 },
+    }, ['project','job_id','expected_revision','action']),
+  },
+  {
     name: 'tasks_list',
     title: 'List Project Tasks',
     category: 'tasks',

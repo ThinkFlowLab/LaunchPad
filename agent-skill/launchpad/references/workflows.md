@@ -43,6 +43,10 @@ curl -fsS "$LAUNCHPAD_URL/api/agent/v1/tools" \
   -H "Authorization: Bearer $LAUNCHPAD_TOKEN" | jq '.tools[] | {name, scope, rest}'
 ```
 
+### Work on a private assignment from the owner (`tasks` scope)
+
+Call `personal_jobs_list` with `project`. Only act on the job the owner explicitly requested. Verify its repository, Issue, constraints and acceptance criteria. With read permission, check `project_get_config` and `knowledge_search` for relevant rules. Call `personal_job_update` with `project`, `job_id`, `expected_revision` from the latest response and `action: "claim"`. Start only after a successful claim. Report `progress` with a short `summary`, then `complete` or `fail` with the outcome. If already authorized to publish, you can reference an existing PR via `pr_number` on completion. On cancellation, conflict or lost access, stop and check the current state. Never share private content or credentials in group chats.
+
 ### Create a governed development task (`tasks` scope)
 
 ```sh

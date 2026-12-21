@@ -1,3 +1,4 @@
+import { personalJobTool } from './personal-jobs.js';
 import type { Store } from '../storage/database.js';
 import { fail, HttpError, object, randomId, type Json } from '../core/security.js';
 import { effectiveRepositories } from '../identity/authorization.js';
@@ -237,6 +238,10 @@ export class AgentApiService {
           arguments: { offset, limit },
         });
       }
+
+      case 'personal_jobs_list':
+      case 'personal_job_update':
+        return personalJobTool(this.store, auth, this.resolveProjectId(auth, args.project), tool.name, args);
 
       case 'task_get': {
         const projectId = this.resolveProjectId(auth, args.project);

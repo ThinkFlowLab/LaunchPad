@@ -188,6 +188,7 @@ async function renderAgentTokensPage(panel, current) {
   let actionError = '';
   const secretCache = new Map();
   const revealedTokenIds = new Set();
+  const draft = { project: '', token: '', issue: '', request: '' };
 
   panel.replaceChildren(consoleState('正在载入 Agent API 与 Skill 配置…', '读取个人令牌与接入地址。', { tone: 'loading' }));
 
@@ -642,9 +643,150 @@ async function renderAgentTokensPage(panel, current) {
       agentTokenCodeBox('3. 标准 Web API 验证（curl）', buildAgentCurlSnippet(endpoints), '复制 curl 示例'),
     );
 
-    layout.append(tokensCard, promptCard, manualCard);
+    const jobs = personalJobsCard(projects, tokens, draft, () => current() && layout.isConnected);
+    layout.append(tokensCard, promptCard, jobs, manualCard);
     panel.replaceChildren(layout);
   };
 
   paint();
+}
+
+function personalJobsCard(projects, tokens, draft, current) {
+  const box = card('派给我的本地 Agent');
+  box.dataset.testid = 'personal-jobs';
+  const path = '/api/identity/personal-jobs';
+  const labels = { queued: '待接单', running: '进行中', completed: '已完成', failed: '未完成', cancelled: '已取消' };
+  const form = element('form', '', 'personal-job-form');
+  const field = (name, label, tag) => {
+    const group = element('label', '', 'agent-token-field');
+    const control = document.createElement(tag);
+    control.name = name;
+    control.value = draft[name];
+    control.addEventListener(tag === 'select' ? 'change' : 'input', () => { draft[name] = control.value; });
+    group.append(element('span', label), control);
+    form.append(group);
+    return control;
+  };
+  const project = field('project', '目标项目', 'select');
+  project.required = true;
+  project.add(new Option('请选择项目', ''));
+  for (const repo of projects) project.add(new Option(repo.full_name, repo.id));
+  project.value = projects.some(p => p.id === draft.project) ? draft.project : '';
+  const token = field('token', '接单令牌', 'select');
+  token.required = true;
+  const issue = field('issue', 'Issue 编号（选填）', 'input');
+  issue.type = 'number';
+  issue.min = '1';
+  const request = field('request', '任务说明与验收标准', 'textarea');
+  request.maxLength = 4000;
+  request.required = true;
+  request.rows = 3;
+  request.placeholder = '写明预期结果、范围和约束，请勿粘贴令牌或密钥';
+  const submit = element('button', '派单', 'btn-primary');
+  submit.type = 'submit';
+  const feedback = element('p', '', 'muted');
+  feedback.setAttribute('role', 'status');
+  const list = element('div', '', 'agent-token-list');
+  const refresh = element('button', '刷新进度', 'btn-secondary');
+  refresh.type = 'button';
+  const bar = element('div', '', 'agent-prompt-bar');
+  bar.append(feedback, refresh);
+  form.append(submit);
+  box.append(element('p', '仅本人和所选令牌可查看。请在本地客户端使用接单指令，派单不会自动启动程序或授予仓库写权限。', 'muted'), form, bar, list);
+
+  const errorMessage = error => ({
+    personal_job_contains_secret: '内容疑似包含凭据，请移除后再试。',
+    personal_job_token_unavailable: '令牌已失效或无权接收本项目的任务。',
+    personal_job_limit: '本项目最多同时等待或执行 20 单，请先取消不再需要的任务。',
+    personal_job_revision_conflict: '进度已有变化，请刷新后重试。',
+    capability_forbidden: '需要本项目的任务写入权限。',
+  })[error.code] || readErrorText(error);
+
+  const open = job => job.state === 'queued' || job.state === 'running';
+  let generation = 0, timer;
+  const renderJob = job => {
+    const row = element('article', '', 'agent-token-row');
+    const body = element('div', '', 'agent-token-row-body');
+    const client = tokens.find(t => t.id === job.token_id && t.status === 'active');
+    body.append(element('strong', labels[job.state] + (job.issue_number ? ' · Issue #' + job.issue_number : '')),
+      element('div', job.request, 'personal-job-text'));
+    if (job.summary) body.append(element('div', job.summary, 'agent-token-feedback personal-job-text'));
+    const pr = job.pr_number ? ' · Agent 报告 PR #' + job.pr_number : '';
+    body.append(element('div', (client?.name || '令牌已失效') + pr + ' · ' + agentTokenTime(job.updated_at), 'muted'));
+    row.append(body);
+    if (!open(job)) return row;
+    const actions = element('div', '', 'agent-token-row-actions');
+    if (client && job.state === 'queued') {
+      const copy = element('button', '复制接单指令', 'btn-secondary');
+      copy.addEventListener('click', () => agentTokenCopyText(
+        `请使用已配置的 LaunchPad 个人令牌调用 personal_jobs_list，project 为 ${job.project}，只处理编号 ${job.id}。核对仓库 full_name、Issue 和要求。有 read 权限时先用 project_get_config 和 knowledge_search 核对项目规则。使用 personal_job_update 及当前 expected_revision 执行 claim，成功后再开始工作。用 progress 回写进度，完成时用 complete 提交 summary 和可选 pr_number，失败用 fail。每次使用最新 revision，冲突或取消时停止。请勿输出令牌，也不要把任务转发到群聊。`, copy));
+      actions.append(copy);
+    }
+    const cancel = element('button', '取消派单', 'btn-secondary');
+    cancel.addEventListener('click', async () => {
+      if (!confirm('取消后不再接受进度回写。已启动的本地进程需要在本机停止。')) return;
+      cancel.disabled = true;
+      try {
+        await api(path, 'POST', { project: job.project, job_id: job.id, action: 'cancel', expected_revision: job.revision });
+        if (current() && project.value === job.project) await reload();
+      } catch (error) {
+        cancel.disabled = false;
+        if (current() && project.value === job.project) feedback.textContent = errorMessage(error);
+      }
+    });
+    actions.append(cancel);
+    row.append(actions);
+    return row;
+  };
+  async function reload() {
+    clearTimeout(timer);
+    const version = ++generation;
+    if (!project.value) return;
+    try {
+      const { jobs } = await api(path + '?project=' + encodeURIComponent(project.value));
+      if (!current() || version !== generation) return;
+      list.replaceChildren(...jobs.map(renderJob));
+      const active = jobs.filter(open).length;
+      feedback.textContent = active ? `${active} 单等待或执行中，自动刷新进度` : jobs.length ? '最近的派单' : '当前项目暂无派单';
+      if (active) timer = setTimeout(() => { if (current()) void reload(); }, 5000);
+    } catch (error) {
+      if (!current() || version !== generation) return;
+      list.replaceChildren();
+      feedback.textContent = errorMessage(error);
+    }
+  }
+  function selectProject() {
+    const allowed = tokens.filter(t => t.status === 'active' && t.scopes.includes('tasks') &&
+      (!t.project_ids || t.project_ids.includes(project.value)));
+    token.replaceChildren();
+    if (allowed.length > 1) token.add(new Option('请选择接单令牌', ''));
+    for (const item of allowed) token.add(new Option(item.name + ' · ' + item.token_prefix, item.id));
+    if (allowed.some(t => t.id === draft.token)) token.value = draft.token;
+    if (!allowed.length) token.add(new Option('需要本项目的 tasks 令牌', ''));
+    submit.disabled = token.disabled = !project.value || !allowed.length;
+    refresh.disabled = !project.value;
+    list.replaceChildren();
+    feedback.textContent = project.value ? '正在读取派单…' : '选择项目查看派单';
+    void reload();
+  }
+  project.addEventListener('change', selectProject);
+  refresh.addEventListener('click', reload);
+  form.addEventListener('submit', async e => {
+    e.preventDefault();
+    if (submit.disabled) return;
+    submit.disabled = true;
+    project.disabled = issue.disabled = request.disabled = token.disabled = true;
+    try {
+      await api(path, 'POST', { project: project.value, token_id: token.value, request: request.value,
+        ...(issue.value ? { issue_number: Number(issue.value) } : {}) });
+      if (!current()) return;
+      draft.request = request.value = '';
+      draft.issue = issue.value = '';
+      await reload();
+    } catch (error) {
+      if (current()) feedback.textContent = errorMessage(error);
+    } finally { submit.disabled = project.disabled = issue.disabled = request.disabled = token.disabled = false; }
+  });
+  selectProject();
+  return box;
 }

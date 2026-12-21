@@ -179,3 +179,40 @@ test('permissions, in-flight navigation, keyboard and history keep their boundar
     await page.locator('#console-account').click();await page.locator('#console-account-menu').getByRole('button',{name:'退出登录',exact:true}).click();await expect(page.locator('#console-mobile-nav')).toBeHidden();await expect(page.locator('#console-sidebar')).toBeHidden();
   }finally{await h.stop();}
 });
+
+test('a personal assignment moves from the console to the selected local client and back', async ({ page }) => {
+  const h = await harness();
+  try {
+    const { admin, password } = await setup(h);
+    const acc = await account(admin);
+    const project = (await repository(admin, acc.id, '101')).id;
+    const { token } = (await admin('/api/identity/tokens', 'POST', {
+      name: 'Local client', scopes: ['tasks'], project_ids: [project],
+    })).value;
+    await login(page, h, password, 'administrator', '#/identity/agent-tokens');
+    const card = page.getByTestId('personal-jobs');
+    await card.getByLabel('目标项目').selectOption(project);
+    await card.getByLabel('Issue 编号').fill('42');
+    await card.getByLabel('任务说明与验收标准').fill('Check migration without publishing');
+    await card.getByRole('button', { name: '派单', exact: true }).click();
+    await expect(card.getByText('待接单 · Issue #42')).toBeVisible();
+    await expect(card.getByText('复制接单指令')).toBeVisible();
+    const tool = async (name, args = {}) => {
+      const result = await fetch(h.admin + '/api/agent/v1/tools/' + name, {
+        method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ project, ...args }),
+      });
+      expect(result.status).toBe(200);
+      return (await result.json()).result;
+    };
+    const [job] = (await tool('personal_jobs_list')).jobs;
+    const { job: claimed } = await tool('personal_job_update', { job_id: job.id, action: 'claim', expected_revision: job.revision });
+    await tool('personal_job_update', { job_id: job.id, action: 'complete', expected_revision: claimed.revision,
+      summary: 'Migration checked on a fresh instance', pr_number: 108 });
+    await expect(card.getByText('Migration checked on a fresh instance')).toBeVisible({ timeout: 12000 });
+    await expect(card.getByText(/Agent 报告 PR #108/)).toBeVisible();
+    await expect(card.getByText('取消派单')).toHaveCount(0);
+    await page.setViewportSize({ width: 390, height: 844 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  } finally { await h.stop(); }
+});
