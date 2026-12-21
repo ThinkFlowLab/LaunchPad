@@ -86,3 +86,62 @@ test('Docker stdout frames may split UTF-8 characters in paginated results',asyn
   docker.request=async(_method,path)=>path.endsWith('/start')?Buffer.concat(frames):path.endsWith('/json')?{Running:false,ExitCode:0}:{Id:'exec'};
   assert.deepEqual(await docker.runner('computer',{operation_id:'a'.repeat(48)}),{ok:true,result:{data:'中😀'.repeat(1000)}});
 });
+
+test('quick background commands return their result without a duplicate notification', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'bg-quick-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const events = [];
+  const result = await command('printf ERROR; exit 2', directory, null, {
+    keepBackground: true, onBackground: event => events.push(event),
+  });
+  assert.equal(result.exit_code, 2);
+  assert.equal(result.output, 'ERROR');
+  assert.deepEqual(events, []);
+});
+
+test('monitored background work emits one masked warning then a bounded exit update within two seconds', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'bg-notice-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const secret = 'secret-token-for-this-test';
+  const events = [];
+  const done = Promise.withResolvers();
+  const result = await command(
+    `sleep 1; printf 'ERROR: %s FAILED' "$GH_TOKEN"; ${quote(process.execPath)} -e 'console.log("x".repeat(3000),process.env.GH_TOKEN,Date.now())'; exit 7`,
+    directory, null, { keepBackground: true, secretEnv: { GH_TOKEN: secret }, onBackground(event) {
+      events.push(event);
+      if (event.reason === 'exit') done.resolve(Date.now());
+    } },
+  );
+  assert.equal(result.running, true);
+  assert.equal((await command('printf independent', directory)).output, 'independent');
+  const timeout = setTimeout(() => done.reject(new Error('missing background exit')), 8000);
+  t.after(() => clearTimeout(timeout));
+  const delivered = await done.promise;
+  assert.deepEqual(events.map(e => e.reason), ['keyword', 'exit']);
+  assert.ok(!JSON.stringify(events).includes(secret));
+  assert.match(events[0].tail, /ERROR: \[REDACTED\]/);
+  assert.equal(events[1].pid, result.pid);
+  assert.equal(events[1].exit_code, 7);
+  assert.ok(events[1].tail.length <= 2000);
+  assert.match(events[1].tail, /\[REDACTED\] \d+\s*$/);
+  assert.ok(delivered - Number(events[1].tail.trim().split(' ').at(-1)) <= 2000);
+});
+
+test('explicit background deadline ends a long command once, preserving its masked tail', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'bg-deadline-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const done = Promise.withResolvers(), events = [];
+  const result = await command('printf starting; sleep 30', directory, 1500, {
+    keepBackground: true, backgroundDeadline: true, onBackground(event) { events.push(event); done.resolve(event); },
+  });
+  assert.equal(result.running, true);
+  const timeout = setTimeout(() => done.reject(new Error('missing background timeout')), 8000);
+  t.after(() => clearTimeout(timeout));
+  const event = await done.promise;
+  assert.equal(event.reason, 'timeout');
+  assert.equal(event.timed_out, true);
+  assert.equal(event.tail, 'starting');
+  await new Promise(resolve => setTimeout(resolve, 150));
+  assert.equal(events.length, 1);
+  assert.throws(() => process.kill(result.pid, 0), { code: 'ESRCH' });
+});

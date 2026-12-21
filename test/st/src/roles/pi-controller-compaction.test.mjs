@@ -53,9 +53,13 @@ test('Pi local command execution honors the configured cap, reports it, and reta
       command: `until [ -s port ]; do sleep 0.05; done
         node -e 'fetch("http://127.0.0.1:"+require("node:fs").readFileSync("port","utf8")).then(r=>r.text()).then(console.log)'`,
       timeout_seconds: 10,
-    }
+    },
+    { command: 'until [ -f worker-go ]; do sleep 0.05; done; printf worker-complete; exit 8', keep_background: true, timeout_seconds: 30 },
+    { command: 'touch worker-go; sleep 1; printf independent' },
   ];
+  let received = false;
   const f = await entryFixture(t, 'task.request', body => {
+    received ||= body.messages.some(m => m.role === 'user' && JSON.stringify(m.content).includes('Background command update') && JSON.stringify(m.content).includes('worker-complete'));
     const count = body.messages.filter(m => m.role === 'assistant').flatMap(m => m.tool_calls ?? []).filter(c => c.function.name === 'run_command').length;
     return count < commands.length ? call('run_command', commands[count]) : call('finish_review', { summary: 'Verified local commands', findings: [] });
   });
@@ -77,7 +81,14 @@ test('Pi local command execution honors the configured cap, reports it, and reta
   });
   assert.equal(out.summary, 'Verified local commands');
   const done = f.logs.filter(l => l.type === 'tool' && l.name === 'run_command').map(l => l.result);
-  assert.equal(done.length, 5);
+  assert.equal(done.length, 7);
+  assert.equal(done[5].running, true);
+  assert.equal(done[6].output.trim(), 'independent');
+  assert.equal(received, true);
+  const updates = f.logs.filter(l => l.type === 'background_command');
+  assert.deepEqual(updates.map(event => [event.reason, event.exit_code]), [['exit', 8]]);
+  assert.equal(copyAll(f.store, "SELECT data FROM task_history WHERE task_id=? AND type='background_command'", f.task.id).length, 1);
+  assert.equal((await auditAll(f.store, "SELECT action FROM audit WHERE action='task.background_command'")).length, 1);
   assert.deepEqual(done.slice(0, 3).map(r => JSON.parse(r.output).timeout_ms), [null, 400000, 450000]);
   assert.equal(done[2].timeout_notice.requested_seconds, 900); assert.equal(done[2].timeout_notice.max_seconds, 450);
   assert.equal(done[3].running, true); assert.equal(done[4].output.trim(), 'pi-ready');
@@ -85,7 +96,7 @@ test('Pi local command execution honors the configured cap, reports it, and reta
 
 // The SDK reads the generated file, so this covers the actual runner contract as well as the provider boundary.
 import {ModelCatalog} from '../../../../dist/models/catalog.js';
-import { copyGet, copyAll } from '../../../fixtures/identity-copies.mjs';
+import { auditAll, copyGet, copyAll } from '../../../fixtures/identity-copies.mjs';
 for (const matched of [false,true]) test(`Pi receives selected model capabilities and output budget (catalog=${matched})`, {skip,timeout:90000}, async t=>{
   const f=await entryFixture(t,'task.request',()=>call('finish_review',{summary:'Verified report',findings:[]}));
   if(matched){

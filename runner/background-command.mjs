@@ -22,8 +22,8 @@ function openScriptFd(command) {
   }
 }
 
-// The runner disconnects after startup; keep draining and masking both streams for the lifetime of the service.
-process.once('message', ({ command, secrets }) => {
+// The detached logger must keep draining both streams even when the owning session disconnects.
+process.once('message', ({ command, secrets, notify, deadline }) => {
   const send = message => { if (process.connected) process.send(message, () => {}); };
   let child;
   if (Buffer.byteLength(command, 'utf8') <= INLINE_ARGV_COMMAND_LIMIT) {
@@ -42,11 +42,48 @@ process.once('message', ({ command, secrets }) => {
       if (scriptFd !== undefined) closeSync(scriptFd);
     }
   }
+  let tail = '', warned = false, reported = false;
+  const report = (code, signal) => {
+    if (reported) return;
+    reported = true;
+    send({ type: 'exit', code, signal, tail });
+  };
+  // Only an explicit timeout on a monitored command limits the lifetime of its process group.
+  const timer = deadline ? setTimeout(() => {
+    if (reported) return;
+    reported = true;
+    const killGroup = () => { try { process.kill(-process.pid, 'SIGKILL'); } catch {} };
+    if (process.connected) process.send({ type: 'timeout', tail }, killGroup);
+    else killGroup();
+  }, Math.max(1, deadline - Date.now())) : null;
   for (const stream of [child.stdout, child.stderr]) {
-    const masked = maskedStream(secrets, text => writeSync(1, text));
+    let prefix = '';
+    const masked = maskedStream(secrets, text => {
+      writeSync(1, text);
+      if (!notify || reported) return;
+      tail = (tail + text).slice(-2000);
+      if (warned) return;
+      const sample = prefix + text;
+      prefix = sample.slice(-16);
+      const match = /\b(?:error|fatal|panic|failed)\b/i.exec(sample);
+      if (match) {
+        warned = true;
+        const start = Math.max(0, match.index - 200);
+        send({ type: 'keyword', tail: sample.slice(start, start + 2000) });
+      }
+    });
     stream.on('data', masked.data); stream.on('end', masked.end);
   }
-  child.on('exit', (code, signal) => { send({ type: 'exit', code, signal }); });
-  child.on('error', error => { writeSync(2, String(error.message)); send({ type: 'exit', code: 127, signal: null }); });
-  child.on('close', () => { if (process.connected) process.disconnect(); });
+  child.on('exit', (code, signal) => {
+    clearTimeout(timer);
+    // Allow pipes to drain, but do not wait indefinitely for descendants holding a descriptor.
+    if (notify) setTimeout(() => report(code, signal), 100).unref();
+    else report(code, signal);
+  });
+  child.on('error', error => { writeSync(2, String(error.message)); report(127, null); });
+  child.on('close', (code, signal) => {
+    clearTimeout(timer);
+    report(code, signal);
+    if (process.connected) process.disconnect();
+  });
 });

@@ -12,6 +12,7 @@ import { secretAccess, type AssistantSecretProvider, type SecretGrantPayload } f
 import { registerModelGatewaySession } from '../harness/model-gateway.js';
 import { DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS, type ModelInterfaceType } from '../models/catalog.js';
 import { consumePendingTaskUpdates } from '../review/bot-pr-wake.js';
+import { traceEvent } from '../tasks/trace.js';
 import { updateTask } from '../tasks/repo/tasks.js';
 import { RUNNER_TRANSFER_CHUNK_BYTES } from '../../runner/command-policy.mjs';
 import { isPaused, pausedError } from '../maintenance/safe-shutdown.js';
@@ -256,6 +257,12 @@ export function piAdapter<T>(session: PiSession<T>) {
         const event = list[i];
         // Streamed text comes directly from the control-plane model gateway; ignore any legacy text_delta events.
         if (event.type === 'text_delta') continue;
+        if (event.type === 'background_command' && taskId && task.repository_id) {
+          const info = redactor.clean({ call_id: event.call_id, pid: event.pid, reason: event.reason,
+            exit_code: event.exit_code, signal: event.signal, timed_out: event.timed_out });
+          await traceEvent(store, taskId, 'background_command', info, task.trace_run_id);
+          store.audit('framework', 'task.background_command', taskId, String(task.repository_id));
+        }
         if (service && event.type === 'model_retry') await service.retry({ retry: Number(event.retry) || 1, retries: Number(event.retries) || 1, delay_ms: Number(event.delay_ms) || 0, error: redactor.text(String(event.error ?? '')) });
         if (service && event.type === 'model' && !event.agent) service.responded(Array.isArray(event.tool_calls) && event.tool_calls.length > 0);
         workspace.log(redactor.clean(Object.fromEntries(Object.entries(event).filter(([name]) => !/^(reasoning.*|thinking.*|analysis)$/i.test(name)))));

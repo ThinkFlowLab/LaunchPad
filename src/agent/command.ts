@@ -77,7 +77,7 @@ export function commandTool(defaultSeconds: number | null, description = 'Run a 
       command: { type: 'string', description: commandLengthNotice },
       // The runtime clamps values above the limit, so the schema must allow them to reach it (including Pi validation).
       timeout_seconds: { type: 'integer', minimum: 1, description: `Optional timeout in seconds; configured maximum ${maxSeconds}. Larger values are reduced with a result notice.` },
-      keep_background: { type: 'boolean', description: 'Keep servers and watchers available for later commands of this task; output is automatically written to the returned log_path. Kept processes stop when the task ends.' }
+      keep_background: { type: 'boolean', description: 'Run in background until task end (log_path). Pi reports first error keyword, exit or explicit timeout_seconds deadline in-session.' }
     }, required: ['command'], additionalProperties: false } } };
 }
 /**
