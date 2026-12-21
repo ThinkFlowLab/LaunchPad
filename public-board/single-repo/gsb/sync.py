@@ -17,6 +17,22 @@ DETAILS_VERSION = 5
 # Fields of run records that only the removed gate, coverage and E2E views used (#938).
 RETIRED_RUN_FIELDS = ("tests", "coverage", "coverage_summaries", "gates", "tagged", "reports_status", "inspected", "inspected_at")
 
+# Unfinished-run refresh and deleted-run reconciliation (#235). The incremental scan only lists runs created
+# since the last poll, so a run that was still queued then keeps its old state unless it is read again.
+STALE_RUN_AGE = timedelta(hours=1)
+STALE_RECHECK_LIMIT = 40
+# Each round compares every workflow's run count in the board window with GitHub's (`per_page=1`, one request
+# per workflow) and bisects mismatching windows until a window fits in one page that can be compared run by run.
+RECONCILE_WINDOW = timedelta(days=31)
+# Runs created in the last hour are still being picked up by the incremental scan.
+RECONCILE_GUARD = timedelta(hours=1)
+RECONCILE_COUNT_LIMIT = 60
+RECONCILE_STEP_LIMIT = 30
+# After a workflow's windows were re-listed, a remaining mismatch (for example a run GitHub counts but hides)
+# does not trigger another re-list for a while.
+RECONCILE_COOLDOWN = timedelta(hours=6)
+RECONCILE_PAGE = 100
+
 
 def stamp(value):
     return value.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
@@ -229,6 +245,149 @@ class Sync:
             job["due"] = stamp(self.now)
         self.queue("run:" + key)
 
+    def latest_runs(self):
+        """The latest stored attempt of every run, as the views count them."""
+        latest = {}
+        for _, row in self.history.rows("runs"):
+            prev = latest.get(row["id"])
+            if not prev or row["attempt"] > prev["attempt"]:
+                latest[row["id"]] = row
+        return latest
+
+    def mark_deleted(self, run_id, attempts):
+        """GitHub answered 404 for this run: its stored attempts 1..`attempts` leave stats, calendar and alerts (#235).
+
+        The records stay in History so a later listing that still returns the run simply overwrites them."""
+        for attempt in range(1, int(attempts) + 1):
+            key = f"{run_id}-{attempt}"
+            record = self.history.get("runs", key)
+            if record and not record.get("deleted"):
+                record["deleted"] = True
+                record["deleted_at"] = stamp(self.now)
+                self.history.put("runs", record)
+            self.state["pending"].pop("run:" + key, None)
+            self.state.setdefault("stale", {}).pop(key, None)
+
+    def run_exists(self, run_id):
+        """False only when GitHub answers 404 for the run itself; other errors propagate."""
+        try:
+            self.gh.get(self.base + f"/actions/runs/{run_id}")
+        except GitHubError as err:
+            if err.kind == "not_found":
+                return False
+            raise
+        return True
+
+    def refresh_stale_runs(self, limit=STALE_RECHECK_LIMIT):
+        """Read again every run created over an hour ago that is still stored as unfinished (#235).
+
+        The detail queue handles only a few dozen jobs a round, so in a busy repository an unfinished run
+        could wait days for its turn. Runs not checked for the longest go first when there are more than `limit`."""
+        cutoff = stamp(self.now - STALE_RUN_AGE)
+        checks = self.state.setdefault("stale", {})
+        stale = {f"{row['id']}-{row['attempt']}": row for row in self.latest_runs().values()
+                 if row.get("status") != "completed" and not row.get("deleted") and (row.get("created_at") or "") <= cutoff}
+        for key in [k for k in checks if k not in stale]:
+            del checks[key]
+        order = sorted(stale, key=lambda k: (checks.get(k, ""), stale[k].get("created_at") or "", k))
+        for key in order[:limit]:
+            row = stale[key]
+            checks[key] = stamp(self.now)
+            try:
+                raw = self.gh.get(self.base + f"/actions/runs/{row['id']}")
+            except GitHubError as err:
+                if err.kind != "not_found":
+                    raise
+                self.mark_deleted(row["id"], row["attempt"])
+                continue
+            self.save_run(raw)
+            if raw.get("status") == "completed" or raw.get("run_attempt", 1) != row["attempt"]:
+                checks.pop(key, None)
+
+    def _reconcile_window(self, wf_id, window, local):
+        """One request for one window of a workflow's runs. Returns the sub-windows still to compare.
+
+        Equal counts end the window. A window of at most one page is compared run by run: listed runs the
+        board lacks are saved, stored runs GitHub no longer lists are marked deleted. Larger mismatching
+        windows are split in half; a single saturated second is left alone."""
+        response = self.gh.get(self.base + f"/actions/workflows/{wf_id}/runs", {
+            "created": window["lo"] + ".." + window["hi"], "per_page": RECONCILE_PAGE})
+        total = response.get("total_count", 0)
+        rows = response.get("workflow_runs") or []
+        mine = {r["id"]: r for r in local if window["lo"] <= (r.get("created_at") or "") <= window["hi"]}
+        if total == len(mine):
+            return []
+        if total <= RECONCILE_PAGE and len(rows) == total:
+            seen = set()
+            for raw in rows:
+                seen.add(raw.get("id"))
+                stored = mine.get(raw.get("id"))
+                if not stored or stored.get("status") != raw.get("status") or stored.get("attempt") != raw.get("run_attempt", 1):
+                    self.save_run(raw)
+            for run_id, stored in mine.items():
+                if run_id not in seen:
+                    self.mark_deleted(run_id, stored["attempt"])
+            return []
+        lo, hi = date(window["lo"]), date(window["hi"])
+        if lo >= hi:
+            return []
+        mid = lo + timedelta(seconds=int((hi - lo).total_seconds()) // 2)
+        return [{"lo": stamp(lo), "hi": stamp(mid)}, {"lo": stamp(mid + timedelta(seconds=1)), "hi": stamp(hi)}]
+
+    def reconcile_deletions(self, count_limit=RECONCILE_COUNT_LIMIT, step_limit=RECONCILE_STEP_LIMIT):
+        """Find completed runs deleted on GitHub by comparing per-workflow counts in the board window (#235).
+
+        Runs only once the backfill has listed the whole history, and after the live lanes in a round,
+        so it spends what budget is left. Bisection jobs are resumable across rounds."""
+        if not self.state["backfill"].get("runs", {}).get("done"):
+            return
+        store = self.state.setdefault("deletions", {})
+        checked, jobs, relisted = (store.setdefault(k, {}) for k in ("checked", "jobs", "relisted"))
+        lo, hi = stamp(self.now - RECONCILE_WINDOW), stamp(self.now - RECONCILE_GUARD)
+        local: dict[int, list] = {}
+        for row in self.latest_runs().values():
+            if not row.get("deleted") and row.get("workflow_id") is not None:
+                local.setdefault(int(row["workflow_id"]), []).append(row)
+        steps = 0
+        for wf_key in list(jobs):
+            job = jobs[wf_key]
+            while job["windows"] and steps < step_limit:
+                window = job["windows"].pop()
+                steps += 1
+                try:
+                    job["windows"].extend(self._reconcile_window(wf_key, window, local.get(int(wf_key), [])))
+                except GitHubError as err:
+                    if err.kind != "not_found":
+                        job["windows"].append(window)
+                        raise
+                    job["windows"] = []
+            if not job["windows"]:
+                del jobs[wf_key]
+                relisted[wf_key] = stamp(self.now)
+        cooldown = stamp(self.now - RECONCILE_COOLDOWN)
+        for wf_key in [k for k, at in relisted.items() if at < cooldown]:
+            del relisted[wf_key]
+        candidates = []
+        for wf_id, rows in local.items():
+            count = sum(1 for r in rows if lo <= (r.get("created_at") or "") <= hi)
+            wf_key = str(wf_id)
+            if count and wf_key not in jobs and wf_key not in relisted:
+                candidates.append((checked.get(wf_key, ""), wf_id, count))
+        for wf_key in [k for k in checked if not k.isdigit() or int(k) not in local]:
+            del checked[wf_key]
+        for _, wf_id, count in sorted(candidates)[:count_limit]:
+            wf_key = str(wf_id)
+            checked[wf_key] = stamp(self.now)
+            try:
+                total = self.gh.get(self.base + f"/actions/workflows/{wf_id}/runs",
+                                    {"created": lo + ".." + hi, "per_page": 1}).get("total_count", 0)
+            except GitHubError as err:
+                if err.kind == "not_found":
+                    continue
+                raise
+            if total != count:
+                jobs[wf_key] = {"windows": [{"lo": lo, "hi": hi}], "started_at": stamp(self.now)}
+
     def runs(self, mode, pages=4):
         state = self.state[mode]
         scan = state.setdefault("runs", {"windows": [], "done": False})
@@ -315,6 +474,9 @@ class Sync:
         # Keep half the remaining slots for old backlog after the bounded hints.
         due = urgent + latest + sorted((item for item in ready if item[0] not in selected), key=lambda item: (item[1]["due"], item[0]))[:remaining-len(latest)]
         for key, job in due:
+            if key not in self.state["pending"]:
+                # Dropped earlier in this loop, e.g. another attempt of a run that turned out deleted.
+                continue
             kind, ident = key.split(":", 1)
             try:
                 if kind == "pr":
@@ -324,7 +486,20 @@ class Sync:
                 run_id, attempt = ident.split("-")
                 row = self.history.get("runs", ident)
                 if kind == "attempt" or not row or row["status"] != "completed":
-                    raw = self.gh.get(self.base + f"/actions/runs/{run_id}/attempts/{attempt}")
+                    try:
+                        raw = self.gh.get(self.base + f"/actions/runs/{run_id}/attempts/{attempt}")
+                    except GitHubError as err:
+                        if err.kind != "not_found":
+                            raise
+                        if kind == "run" and row:
+                            # Deleted on GitHub (#235): leave the views instead of retrying with backoff for a week.
+                            # Only the run's own 404 decides, as in refresh_stale_runs; a run that still exists
+                            # keeps its job and backs off like any other failed read.
+                            if self.run_exists(run_id):
+                                raise err
+                            self.mark_deleted(int(run_id), int(attempt))
+                        self.state["pending"].pop(key, None)
+                        continue
                     raw["run_attempt"] = int(attempt)
                     self.save_run(raw)
                     row = self.history.get("runs", ident)
@@ -468,7 +643,11 @@ class Sync:
             self.guarded("reconcile:runs", lambda: self.runs("reconcile", pages=1))
             self.guarded("reconcile:releases", lambda: self.releases("reconcile", pages=1))
         self.guarded("results", lambda: self.queue_results())
+        # Before the detail queue: an unfinished run must not wait for its turn there (#235).
+        self.guarded("stale_runs", self.refresh_stale_runs)
         self.guarded("details", lambda: self.pending(priority={"run:" + key for _, key in self.changed_jobs}))
+        # Last, with what budget is left: per-workflow counts find completed runs deleted on GitHub (#235).
+        self.guarded("deleted_runs", self.reconcile_deletions)
         self.state["last_poll"] = stamp(self.now)
         return self
 

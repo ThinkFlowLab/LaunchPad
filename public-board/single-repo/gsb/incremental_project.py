@@ -211,6 +211,8 @@ def build_snapshot_bundle(sync, old_snapshot=None, *, require_shards=False):
         previous = index.get(row["id"])
         if not previous or row["attempt"] > previous["attempt"]:
             index[row["id"]] = row
+    # Runs deleted on GitHub stay in History but leave every view (#235).
+    index = {ident: row for ident, row in index.items() if not row.get("deleted")}
     all_prs = [row for _, row in history.rows("prs")]
     by_number = {row.get("number"): row for row in all_prs}
     run_line = {ident: line_of(target_of(row, all_prs, by_number), lines, row.get("created_at")) for ident, row in index.items()}
@@ -265,7 +267,7 @@ def build_snapshot_bundle(sync, old_snapshot=None, *, require_shards=False):
         )
         ci.update(panorama)
         all_ci_shards.update(line_shards)
-        runs = [project_run(row) for row in history.select("runs", lambda r, key=key: run_line.get(r["id"]) == key and r["attempt"] == index[r["id"]]["attempt"], limit=100)]
+        runs = [project_run(row) for row in history.select("runs", lambda r, key=key: r["id"] in index and run_line.get(r["id"]) == key and r["attempt"] == index[r["id"]]["attempt"], limit=100)]
         views[key] = {"ci": wrap(ci), "runs": runs}
     main = views[lines[0]["key"]]
     runs = main["runs"]

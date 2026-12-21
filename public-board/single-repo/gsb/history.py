@@ -18,9 +18,10 @@ def read_json(path, default):
 
 # Searchable summary of each record. Runs keep what places them on a branch
 # line (trigger, linked PRs, target, head repository); PRs keep their branches.
+# `deleted` marks a run GitHub no longer has (#235): it stays in History but leaves every view.
 INDEX_FIELDS = ("id", "number", "attempt", "tag", "name", "title", "state", "status", "conclusion", "channel", "workflow_id",
                 "event", "pull_requests", "base_branch", "head_repo", "head", "base", "head_sha", "started_at", "duration_s", "author",
-                "labels", "assignees", "created_at", "updated_at", "closed_at", "merged_at", "branch", "sha", "url")
+                "labels", "assignees", "created_at", "updated_at", "closed_at", "merged_at", "branch", "sha", "url", "deleted")
 
 
 def contributions(kind, row):
@@ -32,10 +33,11 @@ def contributions(kind, row):
             if row.get(field):
                 out[f"{kind}:{field}:{row[field][:10]}"] = 1
     elif kind == "runs":
+        outcome = "deleted" if row.get("deleted") else str(row.get("conclusion") or row["status"])
         for group in ("all", "channel:" + row["channel"], "workflow:" + str(row["workflow_id"]), "day:" + row["created_at"][:10]):
             prefix = f"runs:{group}:"
             out[prefix + "total"] = 1
-            out[prefix + str(row.get("conclusion") or row["status"])] = 1
+            out[prefix + outcome] = 1
     return out
 
 

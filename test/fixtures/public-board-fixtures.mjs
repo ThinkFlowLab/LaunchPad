@@ -44,11 +44,34 @@ export async function publicBoardFixture(t, collector, options = {}, extraServer
       permissions: { contents: 'read', issues: 'read', pull_requests: 'read', actions: 'read', checks: 'read', metadata: 'read' } });
     if (path === '/app/installations/1/access_tokens') { state.tokens++; return send(201, { token: 'ghs_fixture_read', expires_at: '2099-01-01T00:00:00Z', permissions: body.permissions }); }
     if (path === '/repositories/101' || path === '/repos/octo/hello') return send(200, meta());
+    const allRuns = () => [...(state.runs ? [{ id: 900, name: 'CI', workflow_id: 12, event: 'push', status: 'completed', conclusion: 'success', head_branch: 'main', head_sha: 'a'.repeat(40), run_attempt: 1, created_at: new Date().toISOString(), run_started_at: new Date().toISOString(), updated_at: new Date().toISOString(), html_url: 'https://github.com/octo/hello/actions/runs/900', pull_requests: [] }] : []), ...state.extraRuns];
     if (path.endsWith('/actions/runs')) {
       const window = new URL(req.url, 'http://fake').searchParams.get('created');
       if (state.failRunBackfill && window?.startsWith(meta().created_at + '..')) return send(503, {});
-      const runs = [...(state.runs ? [{ id: 900, name: 'CI', workflow_id: 12, event: 'push', status: 'completed', conclusion: 'success', head_branch: 'main', head_sha: 'a'.repeat(40), run_attempt: 1, created_at: new Date().toISOString(), run_started_at: new Date().toISOString(), updated_at: new Date().toISOString(), html_url: 'https://github.com/octo/hello/actions/runs/900', pull_requests: [] }] : []), ...state.extraRuns];
+      const runs = allRuns();
       return send(200, { total_count: runs.length, workflow_runs: runs });
+    }
+    // Single runs and per-workflow lists answer with the latest attempt of each run, like GitHub; unknown runs are 404.
+    const latestRuns = () => {
+      const byId = new Map();
+      for (const r of allRuns()) {
+        if (!byId.has(r.id) || (r.run_attempt || 1) >= (byId.get(r.id).run_attempt || 1)) byId.set(r.id, r);
+      }
+      return [...byId.values()];
+    };
+    const singleRun = /\/actions\/runs\/(\d+)$/.exec(path)?.[1];
+    if (singleRun) {
+      const found = latestRuns().find(r => String(r.id) === singleRun);
+      return found ? send(200, found) : send(404, { message: 'Not Found' });
+    }
+    const workflowRuns = /\/actions\/workflows\/(\d+)\/runs$/.exec(path)?.[1];
+    if (workflowRuns) {
+      const params = new URL(req.url, 'http://fake').searchParams;
+      const [lo, hi] = (params.get('created') || '..').split('..');
+      const rows = latestRuns()
+        .filter(r => String(r.workflow_id) === workflowRuns && (!lo || r.created_at >= lo) && (!hi || r.created_at <= hi))
+        .sort((a, b) => b.id - a.id);
+      return send(200, { total_count: rows.length, workflow_runs: rows.slice(0, Number(params.get('per_page') || 30)) });
     }
     const runOf = /\/actions\/runs\/(\d+)\//.exec(path)?.[1], suite = /\/check-suites\/(\d+)\/check-runs$/.exec(path)?.[1], blob = /\/actions\/artifacts\/(\d+)\/zip$/.exec(path)?.[1];
     if (suite) return send(200, { total_count: (state.checkRuns[suite] || []).length, check_runs: state.checkRuns[suite] || [] });
