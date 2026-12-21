@@ -31,7 +31,7 @@ function workspaceOverview() {
   const root = element('section', '', 'workspace-overview');
   const alive = () => root.isConnected && me?.id === owner && current?.id === id && current.section === 'overview' && location.hash === routeKey;
 
-  // Six primary tabs: 协作看板, 角色视图, Issue 与 PR, 交付指标, 现网指标, 项目体检.
+  // Five primary tabs: 协作看板, 角色视图, Issue 与 PR, 交付指标, 项目体检.
   const topBar = element('div', '', 'workbench-top');
   const viewTabs = element('nav', '', 'workbench-tabs');
   viewTabs.setAttribute('aria-label', '项目工作台视图');
@@ -71,12 +71,6 @@ function workspaceOverview() {
   deliveryTab.append(element('span', '交付指标'), deliveryStatusBadge);
   if (viewMode === 'delivery') deliveryTab.setAttribute('aria-current', 'page');
 
-  const opsTab = element('a', '', 'workbench-tab');
-  opsTab.href = `#/projects/${id}/overview/ops`;
-  opsTab.dataset.workbenchView = 'ops';
-  opsTab.append(element('span', '现网指标'));
-  if (viewMode === 'ops') opsTab.setAttribute('aria-current', 'page');
-
   const healthTab = element('a', '', 'workbench-tab');
   healthTab.href = `#/projects/${id}/overview/health`;
   healthTab.dataset.workbenchView = 'health';
@@ -85,7 +79,7 @@ function workspaceOverview() {
   healthTab.append(element('span', '项目体检'), summaryScoreBadge);
   if (viewMode === 'health') healthTab.setAttribute('aria-current', 'page');
 
-  viewTabs.append(workbenchTab, rolesTab, objectsTab, deliveryTab, opsTab, healthTab);
+  viewTabs.append(workbenchTab, rolesTab, objectsTab, deliveryTab, healthTab);
 
   const rightBar = element('div', '', 'workbench-right-bar');
   const liveSummary = element('div', '', 'workbench-live-stats');
@@ -244,11 +238,6 @@ function workspaceOverview() {
   const deliverySection = element('section', '', 'workbench-delivery-section');
   deliverySection.dataset.testid = 'project-delivery-metrics';
   deliverySection.hidden = viewMode !== 'delivery';
-
-  // Ops Metrics Section (overview/ops: configurable sibling dashboard; currently empty data source by default)
-  const opsSection = element('section', '', 'workbench-ops-section');
-  opsSection.dataset.testid = 'project-ops-metrics';
-  opsSection.hidden = viewMode !== 'ops';
 
   // Project Checkup (formerly AI Evaluation & Roadmap) Section (#1564, overview/health & legacy overview/summary)
   const summarySection = element('section', '', 'workbench-summary-section');
@@ -512,7 +501,6 @@ function workspaceOverview() {
     ...(viewMode === 'objects' ? [objectsFlow] : []),
     ...(viewMode === 'workbench' ? [workbenchSection] : []),
     ...(viewMode === 'delivery' ? [deliverySection] : []),
-    ...(viewMode === 'ops' ? [opsSection] : []),
     ...(viewMode === 'health' ? [summarySection] : []),
     ...(viewMode === 'roles' ? [roleSection] : []),
     ...(viewMode === 'tasks' ? [taskSection] : []),
@@ -943,16 +931,6 @@ function workspaceOverview() {
       })
     : null;
 
-  const deliveryOverviewPanel = viewMode === 'delivery' && typeof createOverviewDashboardPanel === 'function'
-    ? createOverviewDashboardPanel({ repositoryId: id, dashboard: 'delivery', alive, onRevoke: revoke })
-    : null;
-  if (deliveryOverviewPanel) root.insertBefore(deliveryOverviewPanel.section, deliverySection);
-
-  const opsOverviewPanel = viewMode === 'ops' && typeof createOverviewDashboardPanel === 'function'
-    ? createOverviewDashboardPanel({ repositoryId: id, dashboard: 'ops', alive, onRevoke: revoke })
-    : null;
-  if (opsOverviewPanel) opsSection.append(opsOverviewPanel.section);
-
   const publicBoard = (viewMode === 'health' || viewMode === 'delivery')
     ? createOverviewPublicBoard({ repositoryId: id, alive, onRevoke: revoke })
     : null;
@@ -1007,14 +985,7 @@ function workspaceOverview() {
       } else if (viewMode === 'delivery' && deliveryCtrl) {
         if (!initialLoaded || manual) {
           initialLoaded = true;
-          await Promise.all([deliveryCtrl.loadFull(), deliveryOverviewPanel?.load(), publicBoard.load(), loadRoleBoard(), environment()]);
-        } else {
-          await loadRoleBoard();
-        }
-      } else if (viewMode === 'ops') {
-        if (!initialLoaded || manual) {
-          initialLoaded = true;
-          await Promise.all([opsOverviewPanel?.load(), loadRoleBoard(), environment()]);
+          await Promise.all([deliveryCtrl.loadFull(), publicBoard.load(), loadRoleBoard(), environment()]);
         } else {
           await loadRoleBoard();
         }

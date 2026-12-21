@@ -12,7 +12,6 @@ import { githubWriteTierOptions } from '../roles/catalog.js';
 import { isCeiling, lowestTier, projectCeilings, type Ceiling, type WriteTier } from '../projects/ceiling.js';
 import { commands } from '../management/catalog.js';
 import { BOARD_MANAGEMENT_COMMAND_SET, BOARD_MANAGEMENT_QUERY_SET } from '../public-board/management.js';
-import { OVERVIEW_DASHBOARD_MANAGEMENT_COMMAND_SET, OVERVIEW_DASHBOARD_MANAGEMENT_QUERY_SET } from '../overview-dashboards/management.js';
 import type { ChannelEmployees } from './employees.js';
 import type { ChannelEvent } from './types.js';
 import { applicationVisible, tenantName } from './applications.js';
@@ -417,8 +416,6 @@ export class ChannelServiceBindings {
       || operation === 'project_secrets.add'
       || BOARD_MANAGEMENT_QUERY_SET.has(operation)
       || BOARD_MANAGEMENT_COMMAND_SET.has(operation)
-      || OVERVIEW_DASHBOARD_MANAGEMENT_QUERY_SET.has(operation)
-      || OVERVIEW_DASHBOARD_MANAGEMENT_COMMAND_SET.has(operation)
     ) fail(403, denied);
     const permissions = this.permissions(binding);
     if (permissions.project_tasks === 'create') {

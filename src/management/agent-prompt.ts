@@ -84,7 +84,6 @@ export function managementSystemPrompt({
           : 'read public-board-customization/SKILL.md via read_skill ')
         + 'before authoring scripts in the independent board scripts directory or running board.* management commands. Always validate new or changed static-site tabs with board.extension.run (mode "dry_run") before publishing.'
       : '')
-    + ' When asked to customize a project\'s internal overview dashboards (the sibling "交付指标" delivery dashboard or "现网指标" ops dashboard), first read get_overview_dashboard (or list_overview_dashboard_revisions) for the target project and dashboard, then call overview_dashboard.preview with either the full items list or add/remove/move/update operations against the saved layout. Preview returns a draft_id and never changes what members see; clearly report missing data source warnings and stop when can_apply is false. After the user confirms the preview, call overview_dashboard.apply with the draft_id and an optional change_note, or overview_dashboard.cancel to discard the draft. Only use metric ids from the returned fixed catalog; titles are plain text. These commands only alter internal console dashboards and never change public board visibility or public_board_settings.'
     + (skills.some(s => s.slug === 'public-board-design')
       ? '\n\nWhen designing, reviewing, or editing a project\'s managed structured public board (especially when request context includes board_context from the visual board editor), '
         + (nativeServiceSkills

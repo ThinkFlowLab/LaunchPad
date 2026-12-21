@@ -33,8 +33,6 @@ import {
 } from '../actions/schedule-guard-storage.js';
 import { PR_METRICS_MANAGEMENT_QUERIES } from '../pr-metrics/management.js';
 import { DELIVERY_WEEKLY_REPORT_MANAGEMENT_QUERIES } from '../pr-metrics/weekly-report.js';
-import { OVERVIEW_DASHBOARD_MANAGEMENT_QUERIES } from '../overview-dashboards/management.js';
-import { OVERVIEW_DASHBOARD_MAX_CHANGE_NOTE_CHARS, OVERVIEW_DASHBOARD_MAX_ITEMS } from '../overview-dashboards/types.js';
 import { DELIVERY_WINDOWS } from '../pr-metrics/types.js';
 
 export { str, obj } from './catalog-base.js';
@@ -62,23 +60,6 @@ const caretakingPinnedLinkSchema = obj({
   relation_note: { type: 'string', maxLength: 500 },
 }, ['object_type']);
 
-const overviewDashboardItemSchema = obj({
-  item_id: { ...str, maxLength: 40 },
-  metric_id: { ...str, maxLength: 80 },
-  chart_type: { type: 'string', enum: ['stat', 'trend'] },
-  title: { type: 'string', maxLength: 80 },
-  span: { type: 'string', enum: ['half', 'full'] },
-}, ['metric_id']);
-const overviewDashboardOperationSchema = obj({
-  action: { type: 'string', enum: ['add', 'remove', 'move', 'update'] },
-  item_id: { ...str, maxLength: 40 },
-  metric_id: { ...str, maxLength: 80 },
-  chart_type: { type: 'string', enum: ['stat', 'trend'] },
-  title: { type: 'string', maxLength: 80 },
-  span: { type: 'string', enum: ['half', 'full'] },
-  to_index: { type: 'integer', minimum: 0, maximum: OVERVIEW_DASHBOARD_MAX_ITEMS - 1 },
-  position: { type: 'integer', minimum: 0, maximum: OVERVIEW_DASHBOARD_MAX_ITEMS },
-}, ['action']);
 const computerArgs = obj({
   cpus: nullableNum,
   memory_mb: nullableInt,
@@ -329,35 +310,11 @@ export const commands: Record<string, { capability: string; arguments: Json; des
     }),
     description: '更新项目 PR 交付效能与质量健康指标阈值（合入耗时 P90 目标、开放冲突占比阈值、高风险滞留 SLA、主干 CI 红灯告警时长、发版周期/计划发版日、敏感路径规则及关注的定时回归 Nightly 工作流清单）。',
   },
-  'overview_dashboard.preview': {
-    capability: 'config.write',
-    arguments: obj({
-      dashboard: { type: 'string', enum: ['delivery', 'ops'] },
-      items: { type: 'array', maxItems: OVERVIEW_DASHBOARD_MAX_ITEMS, items: overviewDashboardItemSchema },
-      operations: { type: 'array', minItems: 1, maxItems: OVERVIEW_DASHBOARD_MAX_ITEMS * 2, items: overviewDashboardOperationSchema },
-    }, ['dashboard']),
-    description: '为项目总览的「交付指标」或「现网指标」看板生成草稿预览（仅具备 config.write 的个人人类管理助手可用，飞书群聊助手拒绝）。传 items 整份布局，或传 operations 在当前已保存布局上执行 add/remove/move/update；指标只能来自固定目录，标题为纯文本。预览不改变任何成员看到的总览，返回 draft_id、预览值/图表、缺失数据源警告与 can_apply；缺少数据源时明确提示并阻止应用。',
-  },
-  'overview_dashboard.apply': {
-    capability: 'config.write',
-    arguments: obj({
-      draft_id: { ...str, maxLength: 80 },
-      change_note: { type: 'string', maxLength: OVERVIEW_DASHBOARD_MAX_CHANGE_NOTE_CHARS },
-    }, ['draft_id']),
-    description: '把管理助手自己创建且仍开放的项目总览看板草稿应用到当前项目（仅个人人类管理助手可用）：校验草稿基线 revision 未被并发修改、缺失数据源必须为空，追加不可变修订并保留操作者、时间与变更说明，返回新 revision 与 console_path。不会修改公开看板配置或触发公开可见性变化。',
-  },
-  'overview_dashboard.cancel': {
-    capability: 'config.write',
-    arguments: obj({
-      draft_id: { ...str, maxLength: 80 },
-    }, ['draft_id']),
-    description: '取消管理助手自己创建的项目总览看板草稿（仅个人人类管理助手可用），不改变已保存配置；写入审计便于追溯。',
-  },
   ...schedulingCommands,
 };
 export const schedulingQueries = ['list_schedules','list_subscriptions','list_occurrences','list_notification_deliveries','list_schedule_audit','list_schedule_destinations','preview_schedule','preview_subscription','list_schedule_migrations'];
-export const queries = ['list_projects','list_tasks','get_task','get_effective_config','list_skills','get_skill','list_skill_versions','get_usage','list_audit','get_capabilities','search_knowledge','read_knowledge','knowledge_versions','get_computer_defaults','get_environment','list_precompiled_images','list_project_secrets',...BOARD_MANAGEMENT_QUERIES, ...CARETAKING_MANAGEMENT_QUERIES, ...PR_METRICS_MANAGEMENT_QUERIES, ...OVERVIEW_DASHBOARD_MANAGEMENT_QUERIES, ...EVENT_TRIGGER_MANAGEMENT_QUERIES, ...ACTIONS_SCHEDULE_GUARD_MANAGEMENT_QUERIES, ...DELIVERY_WEEKLY_REPORT_MANAGEMENT_QUERIES, ...schedulingQueries] as const;
-export const querySchema = obj({ operation: { type:'string', enum: queries }, target: obj({ project_id: str, task_id: str }), arguments: obj({ offset: integer, limit: { type:'integer',minimum:1,maximum:100 }, section: { type:'string',enum:['detail','logs','runs','events','roles','source'] }, source: str, query: str, id:str, path: { type:'string', minLength:1, maxLength: BOARD_SCRIPTS_LIMITS.max_path_length }, prefix: { type:'string', maxLength: BOARD_DATA_LIMITS.max_path_length }, goal_id: { ...str, maxLength: 120 }, run_id: { ...str, maxLength: 120 }, trigger_id: { ...str, maxLength: 120 }, status: { type:'string', enum: [...CARETAKING_GOAL_STATUSES] }, kind: { type:'string', enum: [...CARETAKING_GOAL_KINDS] }, slug: { ...str, maxLength: BOARD_EXTENSION_LIMITS.slug_max_length }, environment: { ...str, maxLength: 64 }, revision:{type:'integer',minimum:1}, base_revision:{type:'integer',minimum:1}, target_block_id:{ anyOf: [{ type:'null' }, { ...str, maxLength: 64 }] }, operations:{ type:'array', minItems:1, maxItems:30, items:{ type:'object' } }, summary:{ ...str, maxLength: 240 }, version:{type:'integer',minimum:1}, origin:{type:'string',enum:['builtin','repository','console']}, include_builtin:bool, include_content:bool, include_files:bool, window: { type:'string', enum: [...DELIVERY_WINDOWS] }, dashboard: { type:'string', enum:['delivery','ops'] }, include_timeseries: bool, only_breached: bool, baseline:str, plan: planSchema, subscription: subscriptionSchema, schedule_id: str }) }, ['operation','target','arguments']);
+export const queries = ['list_projects','list_tasks','get_task','get_effective_config','list_skills','get_skill','list_skill_versions','get_usage','list_audit','get_capabilities','search_knowledge','read_knowledge','knowledge_versions','get_computer_defaults','get_environment','list_precompiled_images','list_project_secrets',...BOARD_MANAGEMENT_QUERIES, ...CARETAKING_MANAGEMENT_QUERIES, ...PR_METRICS_MANAGEMENT_QUERIES, ...EVENT_TRIGGER_MANAGEMENT_QUERIES, ...ACTIONS_SCHEDULE_GUARD_MANAGEMENT_QUERIES, ...DELIVERY_WEEKLY_REPORT_MANAGEMENT_QUERIES, ...schedulingQueries] as const;
+export const querySchema = obj({ operation: { type:'string', enum: queries }, target: obj({ project_id: str, task_id: str }), arguments: obj({ offset: integer, limit: { type:'integer',minimum:1,maximum:100 }, section: { type:'string',enum:['detail','logs','runs','events','roles','source'] }, source: str, query: str, id:str, path: { type:'string', minLength:1, maxLength: BOARD_SCRIPTS_LIMITS.max_path_length }, prefix: { type:'string', maxLength: BOARD_DATA_LIMITS.max_path_length }, goal_id: { ...str, maxLength: 120 }, run_id: { ...str, maxLength: 120 }, trigger_id: { ...str, maxLength: 120 }, status: { type:'string', enum: [...CARETAKING_GOAL_STATUSES] }, kind: { type:'string', enum: [...CARETAKING_GOAL_KINDS] }, slug: { ...str, maxLength: BOARD_EXTENSION_LIMITS.slug_max_length }, environment: { ...str, maxLength: 64 }, revision:{type:'integer',minimum:1}, base_revision:{type:'integer',minimum:1}, target_block_id:{ anyOf: [{ type:'null' }, { ...str, maxLength: 64 }] }, operations:{ type:'array', minItems:1, maxItems:30, items:{ type:'object' } }, summary:{ ...str, maxLength: 240 }, version:{type:'integer',minimum:1}, origin:{type:'string',enum:['builtin','repository','console']}, include_builtin:bool, include_content:bool, include_files:bool, window: { type:'string', enum: [...DELIVERY_WINDOWS] }, include_timeseries: bool, only_breached: bool, baseline:str, plan: planSchema, subscription: subscriptionSchema, schedule_id: str }) }, ['operation','target','arguments']);
 export const commandSchema = obj({ operation: { type:'string',enum:Object.keys(commands) }, target: targetSchema, arguments: { type:'object' }, expected_revision: str,
   idempotency_key: { ...str,maxLength:240 }, source_conversation: { ...str,maxLength:240 }, source_message: { ...str,maxLength:240 } }, ['operation','target','arguments','expected_revision','idempotency_key','source_conversation','source_message']);
 

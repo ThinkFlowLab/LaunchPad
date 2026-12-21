@@ -65,12 +65,6 @@ import {
   runPrMetricsManagementQuery,
 } from '../pr-metrics/management.js';
 import {
-  OVERVIEW_DASHBOARD_MANAGEMENT_COMMAND_SET,
-  OVERVIEW_DASHBOARD_MANAGEMENT_QUERY_SET,
-  executeOverviewDashboardManagementCommand,
-  runOverviewDashboardManagementQuery,
-} from '../overview-dashboards/management.js';
-import {
   EVENT_TRIGGER_MANAGEMENT_COMMAND_SET,
   EVENT_TRIGGER_MANAGEMENT_QUERY_SET,
   executeEventTriggerManagementCommand,
@@ -350,7 +344,7 @@ export class ManagementService {
     if(!principal||principal.kind!=='human')fail(403,'capability_forbidden');
   }
   private async refuseGroupBinding(actor:ActorContext,operation:string): Promise<void> {
-    if(operation!=='project_secrets.add'&&!BOARD_MANAGEMENT_COMMAND_SET.has(operation)&&!OVERVIEW_DASHBOARD_MANAGEMENT_COMMAND_SET.has(operation)&&!OVERVIEW_DASHBOARD_MANAGEMENT_QUERY_SET.has(operation))return;
+    if(operation!=='project_secrets.add'&&!BOARD_MANAGEMENT_COMMAND_SET.has(operation))return;
     if(await channelGet(this.store, 'SELECT 1 FROM channel_service_bindings WHERE principal_id=?',actor.principal_id))fail(403,'capability_forbidden');
   }
   private async assertHumanProjectSecretsActor(actor:ActorContext): Promise<void> {
@@ -372,7 +366,7 @@ export class ManagementService {
       if(!this.computer)fail(503,'manager_not_configured');
       return;
     }
-    if(operation==='project_secrets.add'||BOARD_MANAGEMENT_COMMAND_SET.has(operation)||OVERVIEW_DASHBOARD_MANAGEMENT_COMMAND_SET.has(operation))this.assertHumanActor(actor);
+    if(operation==='project_secrets.add'||BOARD_MANAGEMENT_COMMAND_SET.has(operation))this.assertHumanActor(actor);
     const sql=this.store.pg.sql;
     // The project and the task, read at once; a refused or missing project is reported first.
     const [project,task]=await Promise.all([this.scope(actor,target.project_id,capability),
@@ -387,7 +381,6 @@ export class ManagementService {
       return;
     }
     if(CARETAKING_METADATA_COMMAND_SET.has(operation))return;
-    if(OVERVIEW_DASHBOARD_MANAGEMENT_COMMAND_SET.has(operation))return;
     if(PR_METRICS_MANAGEMENT_COMMAND_SET.has(operation))return;
     if(operation==='actions_schedule_guard.update')return;
     if(environmentOperations.has(operation)){
@@ -521,13 +514,6 @@ export class ManagementService {
       const rev = target.project_id && target.project_id !== 'platform' ? await this.revision({ project_id: target.project_id }) : undefined;
       return traceClean(await runPrMetricsManagementQuery(this.store,actor,operation,target.project_id,ids,args,rev));
     }
-    if(OVERVIEW_DASHBOARD_MANAGEMENT_QUERY_SET.has(operation)){
-      if(!target.project_id||target.project_id==='platform')fail(400,'project_target_required');
-      this.assertHumanActor(actor);
-      await this.refuseGroupBinding(actor,operation);
-      await this.scope(actor,target.project_id,'config.write');
-      return traceClean(await runOverviewDashboardManagementQuery(this.store,actor,operation,target.project_id,args,await this.revision({project_id:target.project_id})));
-    }
     if(EVENT_TRIGGER_MANAGEMENT_QUERY_SET.has(operation)){
       if(!target.project_id||target.project_id==='platform')fail(400,'project_target_required');
       await this.scope(actor,target.project_id,'tasks.read');
@@ -631,7 +617,7 @@ export class ManagementService {
       : input;
     validate(commandSchema,normalizedInput);const submitted=normalizedInput as unknown as ManagementCommand,entry=commands[submitted.operation]!;
     validate(entry.arguments,submitted.arguments);
-    if(submitted.operation==='project_secrets.add'||BOARD_MANAGEMENT_COMMAND_SET.has(submitted.operation)||OVERVIEW_DASHBOARD_MANAGEMENT_COMMAND_SET.has(submitted.operation))this.assertHumanActor(actor);
+    if(submitted.operation==='project_secrets.add'||BOARD_MANAGEMENT_COMMAND_SET.has(submitted.operation))this.assertHumanActor(actor);
     if(!platformComputerOperations.has(submitted.operation))await this.scope(actor,submitted.target.project_id,entry.capability);
     const usesRawBoardFiles=submitted.operation==='board.script.save'||submitted.operation==='board.data.save'||submitted.operation==='board.extension.save'||(submitted.operation==='board.extension.run'&&submitted.arguments.draft!==undefined);
     const cleanedArgs=configuredRedactor(this.store).clean(submitted.arguments);
@@ -737,22 +723,6 @@ export class ManagementService {
         const repoRedactor=configuredRedactor(this.store,command.target.project_id);
         try{
           const result=await executeCaretakingManagementCommand(
-            this.store,
-            actor,
-            command.operation,
-            command.target.project_id,
-            command.arguments,
-          );
-          await this.finish(id,'succeeded',repoRedactor.clean(result) as Json);
-        }catch(error){
-          await this.finish(id,'failed',repoRedactor.clean({error:error instanceof HttpError||error instanceof TaskError?error.code:'management_tool_failed',http_status:error instanceof HttpError?error.status:503,...(error instanceof HttpError&&error.field?{field:error.field}:{}),...(error instanceof HttpError&&error.detail?{detail:error.detail}:{})}) as Json);
-        }
-      }else if(OVERVIEW_DASHBOARD_MANAGEMENT_COMMAND_SET.has(command.operation)){
-        await this.expectCurrent(command,checked);
-        await this.executing(id);
-        const repoRedactor=configuredRedactor(this.store,command.target.project_id);
-        try{
-          const result=await executeOverviewDashboardManagementCommand(
             this.store,
             actor,
             command.operation,

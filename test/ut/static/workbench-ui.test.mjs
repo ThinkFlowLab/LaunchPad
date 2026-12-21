@@ -32,6 +32,7 @@ test('parseWorkbenchRoute maps 5 primary tabs and preserves all legacy overview 
 
   // Legacy route compatibility
   assert.deepEqual(parse('summary'), { view: 'health', subview: null, group: 'all', offset: 0 });
+  assert.deepEqual(parse('ops'), { view: 'delivery', subview: null, group: 'all', offset: 0 });
   assert.deepEqual(parse('issues'), { view: 'objects', subview: 'issues', group: 'all', offset: 0 });
   assert.deepEqual(parse('issues.needs_human.20'), { view: 'objects', subview: 'issues', group: 'needs_human', offset: 20 });
   assert.deepEqual(parse('prs'), { view: 'objects', subview: 'prs', group: 'all', offset: 0 });
