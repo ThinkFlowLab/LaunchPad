@@ -9,7 +9,7 @@ exclusive job health are computed independently without cross-workflow washout.
 from __future__ import annotations
 
 from collections import Counter
-from datetime import timedelta
+from datetime import datetime, time, timedelta
 import hashlib
 import re
 import statistics
@@ -20,7 +20,10 @@ from .lines import PR_EVENTS
 from .project import duration_seconds
 
 FAILURE_CONCLUSIONS = ("failure", "timed_out", "startup_failure")
-CANCELLED_CONCLUSIONS = ("cancelled", "skipped")
+# Cancelled runs were mostly replaced by a newer commit; skipped runs did not meet a condition. Counted apart (#238).
+CANCELLED_CONCLUSIONS = ("cancelled",)
+SKIPPED_CONCLUSIONS = ("skipped",)
+NO_RESULT_CONCLUSIONS = (*CANCELLED_CONCLUSIONS, *SKIPPED_CONCLUSIONS)
 DISABLED_STATES = ("disabled_inactivity", "disabled_manually", "disabled_fork", "removed", "deleted")
 REMOVED_STATES = ("removed", "deleted")
 AGGREGATED_PR_EVENTS = (
@@ -36,8 +39,36 @@ MAINTENANCE_WORKFLOW_RE = re.compile(
     r"(?:(?:^|[\s\-_/.(])(?:cleanup|clean[\s\-_]?up|maintenance|housekeeping|prune|purge|stale|sweeper|janitor)(?:$|[\s\-_/.):]))|清理|维护",
     re.IGNORECASE,
 )
-ALERT_TIER_ORDER = {"gate": 0, "scheduled": 1, "other": 2}
+ALERT_TIER_ORDER = {"gate": 0, "scheduled": 1, "other": 2, "maintenance": 3}
 MAX_CALENDAR_CELL_RUNS = 24
+
+# Fixed rules behind the health overview and the problem list (#238, design 3.3/3.4). No model is involved:
+# every problem names the numbers it is based on.
+STUCK_MIN_HOURS = 6
+STUCK_P90_FACTOR = 3
+LOW_SUCCESS_RATE = 80
+LOW_SUCCESS_MIN_FAILURES = 3
+STREAK_PROBLEM_MIN = 2
+SLOW_RATIO = 1.25
+SLOW_MIN_P50_S = 60
+SLOW_MIN_SAMPLES = 3
+# PR wait: the runs a push to a PR head creates arrive within seconds; later runs on the same head were
+# re-triggered (labels, reruns, reopen) and would not measure how long the push waited.
+PR_WAIT_EVENTS = ("pull_request", "pull_request_target")
+PR_WAVE_SECONDS = 30 * 60
+SEVERITY_ORDER = {"critical": 0, "warn": 1, "info": 2}
+PROBLEM_TYPE_ORDER = {"stuck": 0, "failure_streak": 1, "schedule_missed": 2, "low_success": 3, "slow": 4}
+WAITING_STATUS_TEXT = {"queued": "排队等 runner", "pending": "在并发组里等前一次", "waiting": "等待审批", "requested": "刚请求", "in_progress": "运行中"}
+PR_DEFAULT_TYPES = frozenset(("opened", "synchronize", "reopened"))
+PR_TYPE_TEXT = {
+    "labeled": "加标签", "unlabeled": "去标签", "opened": "新建", "reopened": "重开", "synchronize": "推新提交",
+    "ready_for_review": "转为可评审", "converted_to_draft": "转草稿", "edited": "编辑", "closed": "关闭",
+    "assigned": "指派", "unassigned": "取消指派", "review_requested": "请求评审", "review_request_removed": "撤回评审请求",
+    "auto_merge_enabled": "开启自动合并", "auto_merge_disabled": "关闭自动合并", "enqueued": "入队", "dequeued": "出队",
+    "locked": "锁定", "unlocked": "解锁", "milestoned": "设里程碑", "demilestoned": "去里程碑",
+    "submitted": "提交评审", "dismissed": "撤销评审", "created": "新建", "deleted": "删除", "completed": "完成",
+    "requested": "请求", "published": "发布", "released": "发布", "prereleased": "预发布",
+}
 MAX_SHARD_RUNS = 100
 MAX_JOB_HEALTH_RUNS = 60
 MAX_ACTIVE_BRANCHES = 15
@@ -69,13 +100,62 @@ def _run_duration(row: dict) -> int | None:
     return dur
 
 
+def _p50(values: list) -> int | None:
+    return int(statistics.median(values)) if values else None
+
+
+def _p90(values: list) -> int | None:
+    if len(values) > 1:
+        return int(statistics.quantiles(values, n=10, method="inclusive")[8])
+    return int(values[0]) if values else None
+
+
+def _success_durations(runs: list[dict]) -> list[int]:
+    return [d for r in runs if r.get("conclusion") == "success" and (d := _run_duration(r)) is not None and d > 0]
+
+
+def _window_stats(runs: list[dict]) -> dict:
+    """Counts and success-run durations of one window; success rate excludes cancelled and skipped runs."""
+    ok = sum(1 for r in runs if r.get("conclusion") == "success")
+    fail = sum(1 for r in runs if r.get("conclusion") in FAILURE_CONCLUSIONS)
+    durations = _success_durations(runs)
+    return {
+        "total": len(runs),
+        "success": ok,
+        "failure": fail,
+        "cancelled": sum(1 for r in runs if r.get("conclusion") in CANCELLED_CONCLUSIONS),
+        "skipped": sum(1 for r in runs if r.get("conclusion") in SKIPPED_CONCLUSIONS),
+        "waiting": sum(1 for r in runs if r.get("status") != "completed"),
+        "success_rate": round(ok * 100 / (ok + fail), 1) if ok + fail else None,
+        "median_duration_s": _p50(durations),
+        "p90_duration_s": _p90(durations),
+    }
+
+
+def _day_stats(runs: list[dict]) -> dict:
+    """One day of one workflow from all its runs (#237): counts, success-run P50/P90, total run time.
+
+    Zero counts are left out to keep the snapshot small; a missing key means 0."""
+    if not runs:
+        return {"total": 0}
+    stats = _window_stats(runs)
+    day = {
+        "total": stats["total"], "success": stats["success"], "failure": stats["failure"],
+        "cancelled": stats["cancelled"], "skipped": stats["skipped"], "waiting": stats["waiting"],
+        "p50_s": stats["median_duration_s"], "p90_s": stats["p90_duration_s"],
+        "duration_s": sum(d for r in runs if r.get("status") == "completed" and (d := _run_duration(r))),
+    }
+    return {k: v for k, v in day.items() if v or k == "total"}
+
+
 def _rate_stats(runs: list[dict], now) -> dict:
     decided = [r for r in runs if r.get("conclusion") in ("success", *FAILURE_CONCLUSIONS)]
     ok = sum(1 for r in decided if r.get("conclusion") == "success")
     fail = len(decided) - ok
     cancelled = sum(1 for r in runs if r.get("conclusion") in CANCELLED_CONCLUSIONS)
+    skipped = sum(1 for r in runs if r.get("conclusion") in SKIPPED_CONCLUSIONS)
     in_progress = sum(1 for r in runs if r.get("status") != "completed")
-    ok_durations = [d for r in runs if r.get("conclusion") == "success" and (d := _run_duration(r)) is not None and d > 0]
+    ok_durations = _success_durations(runs)
     decided_durations = [d for r in decided if (d := _run_duration(r)) is not None and d > 0]
     durations = ok_durations or decided_durations
     week_ago = now - timedelta(days=7)
@@ -96,14 +176,11 @@ def _rate_stats(runs: list[dict], now) -> dict:
         "success": ok,
         "failure": fail,
         "cancelled": cancelled,
+        "skipped": skipped,
         "in_progress": in_progress,
         "success_rate": round(ok * 100 / len(decided), 1) if decided else None,
-        "median_duration_s": int(statistics.median(durations)) if durations else None,
-        "p90_duration_s": (
-            int(statistics.quantiles(durations, n=10, method="inclusive")[8])
-            if len(durations) > 1
-            else (durations[0] if durations else None)
-        ),
+        "median_duration_s": _p50(durations),
+        "p90_duration_s": _p90(durations),
         "max_duration_s": max(durations) if durations else None,
         "failures_7d": failures_7d,
         "last_failure_at": last_failure_at,
@@ -126,7 +203,7 @@ def _failure_streak(runs: list[dict], history) -> tuple[int, str | None, str | N
                 latest_run_url = r.get("url")
             continue
         concl = r.get("conclusion")
-        if latest_conclusion is None or latest_conclusion not in ("success", *FAILURE_CONCLUSIONS, *CANCELLED_CONCLUSIONS):
+        if latest_conclusion is None or latest_conclusion not in ("success", *FAILURE_CONCLUSIONS, *NO_RESULT_CONCLUSIONS):
             latest_conclusion = concl
             latest_run_at = r.get("created_at")
             latest_run_url = r.get("url")
@@ -182,16 +259,19 @@ def _is_maintenance_workflow(name: str, filename: str) -> bool:
     return bool(hay and MAINTENANCE_WORKFLOW_RE.search(hay))
 
 
-def _alert_tier(wf: dict) -> str:
-    if wf.get("state") == "active" and wf.get("required_gate"):
+def _tier(wf: dict, dispatched_by_schedule: bool = False) -> str:
+    """Impact order of problems: required gate, core scheduled regression (including workflows a scheduled
+    workflow dispatches, design 2.1 item 4), other CI, maintenance jobs."""
+    if wf.get("state") != "active":
+        return "other"
+    if wf.get("required_gate"):
         return "gate"
-    if (
-        wf.get("state") == "active"
-        and (wf.get("schedule_status") or {}).get("is_scheduled")
-        and not _is_maintenance_workflow(wf.get("name", ""), wf.get("filename", ""))
-    ):
+    if _is_maintenance_workflow(wf.get("name", ""), wf.get("filename", "")):
+        return "maintenance"
+    if (wf.get("schedule_status") or {}).get("is_scheduled") or dispatched_by_schedule:
         return "scheduled"
     return "other"
+
 
 
 def _primary_group(entry: dict, observed_events: set[str]) -> str:
@@ -209,6 +289,373 @@ def _primary_group(entry: dict, observed_events: set[str]) -> str:
     if "workflow_run" in events and (entry.get("triggered_by") or not (events - {"workflow_run", "workflow_dispatch"})):
         return "downstream"
     return "manual_other"
+
+
+def _list_text(items: list[str], unit: str, limit: int = 2, sep: str = "、") -> str:
+    """`a、b` or `a 等 N <unit>` for longer lists."""
+    items = [str(x) for x in items if x]
+    if len(items) <= limit:
+        return sep.join(items)
+    return f"{items[0]} 等 {len(items)} {unit}"
+
+
+def _branch_text(branches: list[str]) -> str:
+    return _list_text(branches, "个分支", sep="/")
+
+
+def _types_text(types: list[str]) -> str:
+    return "/".join(PR_TYPE_TEXT.get(t, t) for t in types)
+
+
+def _pr_event_only(trigger: dict) -> bool:
+    """A pull_request trigger limited to actions that are not pushes (labels, closing, review requests...)."""
+    types = set(trigger.get("types") or [])
+    return bool(types) and not types & {"opened", "synchronize"}
+
+
+def _paths_suffix(trigger: dict) -> str:
+    if trigger.get("paths"):
+        return f"，仅改动 {_list_text(trigger['paths'], '类路径')} 时"
+    if trigger.get("paths_ignore"):
+        return f"，只改 {_list_text(trigger['paths_ignore'], '类路径')} 时不跑"
+    return ""
+
+
+OTHER_EVENT_TEXT = {
+    "pull_request_review": "PR 收到评审时", "pull_request_review_comment": "PR 有评审评论时", "merge_group": "进入合并队列时",
+    "issue_comment": "Issue/PR 有评论时", "issues": "Issue 变化时", "release": "发布版本时", "create": "新建分支或 tag 时",
+    "delete": "删除分支或 tag 时", "repository_dispatch": "外部调用 API 时", "page_build": "Pages 构建时",
+    "discussion": "Discussion 变化时", "discussion_comment": "Discussion 有评论时", "fork": "仓库被 fork 时",
+    "watch": "仓库被加星时", "status": "提交状态变化时", "check_run": "检查运行变化时", "check_suite": "检查套件变化时",
+    "deployment": "部署时", "deployment_status": "部署状态变化时", "registry_package": "发布包时", "label": "标签变化时",
+    "milestone": "里程碑变化时", "gollum": "Wiki 更新时", "public": "仓库公开时", "branch_protection_rule": "分支保护规则变化时",
+}
+
+
+def _trigger_sentences(item: dict, dispatchers: list[dict], default_branch: str) -> dict:
+    """The declaration layer (`on:`) in plain words (#238, design 3.5): primary conditions, secondary ones
+    (manual / callable) and the job-level `if:` conditions the parser could translate."""
+    main: list[str] = []
+    extra: list[str] = []
+    for d in dispatchers:
+        cst = d.get("cst_summary")
+        main.append(f"由 {d['name']}{' ' + cst if cst else ''} 派发")
+    for t in item.get("triggers") or []:
+        ev = t.get("event")
+        if ev in ("pull_request", "pull_request_target"):
+            text = "PR" + (f" → {_branch_text(t['branches'])}" if t.get("branches") else "")
+            if t.get("branches_ignore"):
+                text += f"（不含 → {_branch_text(t['branches_ignore'])}）"
+            types = t.get("types") or []
+            if _pr_event_only(t):
+                text += f" {_types_text(types)}时"
+            elif set(types) - PR_DEFAULT_TYPES - {"ready_for_review", "converted_to_draft", "edited"}:
+                text += f"（含{_types_text([x for x in types if x not in PR_DEFAULT_TYPES])}）"
+            main.append(text + _paths_suffix(t))
+        elif ev == "push":
+            br, tags = t.get("branches") or [], t.get("tags") or []
+            if br and tags:
+                text = f"推送到 {_branch_text(br)} 或打 tag {_list_text(tags, '种')}"
+            elif tags:
+                text = f"打 tag {_list_text(tags, '种')}"
+            elif br:
+                text = f"推送到 {_branch_text(br)}"
+            elif t.get("branches_ignore"):
+                text = f"推送到 {_branch_text(t['branches_ignore'])} 以外的分支"
+            else:
+                text = "任意推送"
+            main.append(text + _paths_suffix(t))
+        elif ev == "schedule":
+            for s in t.get("schedules") or []:
+                label = s.get("cst_label") or s.get("cron")
+                if label and label not in main:
+                    main.append(label)
+        elif ev == "workflow_run":
+            when = "开始后" if set(t.get("types") or []) == {"requested"} else "完成后"
+            text = f"{_list_text(t.get('workflows') or [], '个')} {when}".strip()
+            if t.get("branches"):
+                text += f"（仅 {_branch_text(t['branches'])}）"
+            main.append(text)
+        elif ev == "workflow_dispatch":
+            extra.append("可手动")
+        elif ev == "workflow_call":
+            callers = [c["name"] for c in item.get("called_by") or []]
+            extra.append(f"被 {_list_text(callers, '个流程')} 调用" if callers else "可被调用")
+        elif ev:
+            text = OTHER_EVENT_TEXT.get(ev) or str(ev)
+            if t.get("types") and ev in ("issues", "release", "pull_request_review", "issue_comment", "discussion", "label"):
+                text = text.removesuffix("时").removesuffix("变化") + f"（{_types_text(t['types'])}）时"
+            main.append(text)
+    if not item.get("triggers") and not dispatchers:
+        if item.get("source") == "dynamic":
+            main.append("GitHub 托管的动态流程")
+        elif item.get("id") is not None and not item.get("has_yaml"):
+            events = list((item.get("stats_30d") or {}).get("by_event", {}))[:2]
+            suffix = f"（{'/'.join(events)}）" if events else ""
+            if item.get("scenario") == "branch_only":
+                main.append(f"{default_branch} 上没有此 YAML，只在分支上运行过{suffix}")
+            else:
+                main.append(f"没有读到 {default_branch} 上的 YAML，按运行记录归类{suffix}")
+    if not main and extra:
+        # Only secondary triggers: the first one becomes the main condition, worded as such.
+        first = {"可手动": "手动触发", "可被调用": "被其他流程调用"}.get(extra[0], extra[0])
+        main, extra = [first], extra[1:]
+    conditions: list[dict] = []
+    for job in item.get("jobs_detail") or []:
+        for cond in job.get("conditions") or []:
+            text = cond.get("text") or f"条件 {cond.get('raw', '')}"
+            hit = next((c for c in conditions if c["text"] == text), None)
+            if hit:
+                hit["jobs"].append(job.get("name") or job.get("id"))
+            else:
+                conditions.append({"text": text, "jobs": [job.get("name") or job.get("id")], "translated": bool(cond.get("text"))})
+    return {"main": main, "extra": extra, "conditions": conditions[:6]}
+
+
+def _job_summary(item: dict) -> str:
+    """What the CI does in one line: job names, the reusable workflows it calls and what it dispatches."""
+    jobs = [j for j in item.get("jobs_defined") or [] if "${{" not in (j.get("name") or "")]
+    parts = []
+    # Jobs often share a display name (one per platform), so list each name once.
+    names = list(dict.fromkeys(j["name"] for j in jobs if not j.get("uses")))[:3]
+    if names:
+        parts.append(" · ".join(names) + (f" 等 {len(jobs)} 个 Job" if len(jobs) > len(names) else ""))
+    calls = list(dict.fromkeys(c["target_name"] for c in item.get("calls") or [] if c.get("target_name")))
+    if calls:
+        parts.append("调用 " + _list_text(calls, "个流程"))
+    remote = list(dict.fromkeys(f"{c['repo']} 的 {_filename(c.get('path') or '')}" for c in item.get("remote_calls") or [] if c.get("repo")))
+    if remote:
+        parts.append("调用 " + _list_text(remote, "个跨仓流程"))
+    dispatches = list(dict.fromkeys(d["name"] for d in item.get("dispatches") or [] if d.get("name")))
+    if dispatches:
+        parts.append("派发 " + _list_text(dispatches, "个流程"))
+    if not parts and item.get("jobs_defined"):
+        parts.append(f"{len(item['jobs_defined'])} 个 Job（名称由输入参数决定）")
+    return "；".join(parts)
+
+
+def _scenario(item: dict, observed_events: set[str], dispatched_by_schedule: bool, ran_on_line: bool) -> str:
+    """Trigger scenario of the CI list (#238, design 3.1): pr_all, pr_path, pr_event, downstream, push, schedule,
+    manual, other, and the groups folded under the table: branch_only, dynamic, idle, disabled, removed, reusable.
+
+    `ran_on_line` says whether the CI ran on the line's own branch in the window."""
+    if item["state"] in REMOVED_STATES:
+        return "removed"
+    if item["state"] in DISABLED_STATES:
+        return "disabled"
+    if item["reusable_only"]:
+        return "reusable"
+    if not (item.get("stats_30d") or {}).get("total"):
+        return "idle"
+    if item.get("source") == "dynamic":
+        return "dynamic"
+    triggers = item.get("triggers") or []
+    if not triggers:
+        if item.get("id") is None or item.get("has_yaml"):
+            return "manual"
+        if not ran_on_line:
+            return "branch_only"
+        # No YAML was read, yet the CI runs on this branch: group it by the events it ran for.
+        triggers = [{"event": ev} for ev in sorted(observed_events)]
+    if dispatched_by_schedule:
+        return "schedule"
+    events = {t.get("event") for t in triggers}
+    prs = [t for t in triggers if t.get("event") in ("pull_request", "pull_request_target")]
+    if prs:
+        if all(_pr_event_only(t) for t in prs):
+            return "pr_event"
+        if all(t.get("paths") for t in prs if not _pr_event_only(t)):
+            return "pr_path"
+        return "pr_all"
+    if events & {"pull_request_review", "pull_request_review_comment"}:
+        return "pr_event"
+    if "merge_group" in events:
+        return "pr_all"
+    if "workflow_run" in events:
+        return "downstream"
+    if "schedule" in events:
+        return "schedule"
+    if events & {"push", "release", "create"}:
+        return "push"
+    if events <= {"workflow_dispatch", "workflow_call", "repository_dispatch"}:
+        return "manual"
+    return "other"
+
+
+def _hours_text(hours: float) -> str:
+    if hours >= 48:
+        return f"{int(hours // 24)} 天"
+    return f"{max(1, int(hours))} 小时"
+
+
+def _dur_text(seconds) -> str:
+    if seconds is None:
+        return "—"
+    s = int(seconds)
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        return f"{s // 60}m{s % 60:02d}s" if s < 600 and s % 60 else f"{s // 60}m"
+    return f"{s // 3600}h{(s % 3600) // 60:02d}m"
+
+
+def _stuck_runs(runs: list[dict], p90_s, now) -> tuple[list[dict], float]:
+    """Unfinished runs older than max(6 h, 3 × the CI's P90) (design 3.3)."""
+    threshold_h = max(STUCK_MIN_HOURS, STUCK_P90_FACTOR * (p90_s or 0) / 3600)
+    stuck = []
+    for r in runs:
+        created = parse_ts(r.get("created_at"))
+        if r.get("status") != "completed" and created and (now - created).total_seconds() / 3600 > threshold_h:
+            stuck.append(r)
+    return stuck, threshold_h
+
+
+def _problems_for(item: dict, ctx: dict, now) -> list[dict]:
+    """The five rules of design 3.4 for one active CI. `ctx` carries what the item itself does not:
+    stuck runs, 7-day windows, the failure branches of the week and the trigger background."""
+    if item["state"] != "active" or item["reusable_only"]:
+        return []
+    tier = item["tier"]
+    serious = "info" if tier == "maintenance" else ("critical" if tier in ("gate", "scheduled") else "warn")
+    mild = "info" if tier == "maintenance" else "warn"
+    base = {"tier": tier, "workflow_key": item["key"], "workflow_id": item["id"], "workflow_name": item["name"],
+            "context": ctx["context"]}
+    out = []
+    stuck, threshold_h = ctx["stuck"], ctx["stuck_threshold_h"]
+    if stuck:
+        first = min(stuck, key=lambda r: r.get("created_at") or "")
+        first_ts = parse_ts(first.get("created_at"))
+        kinds = Counter(r.get("status") or "queued" for r in stuck)
+        detail = "，".join(f"{n} 次{WAITING_STATUS_TEXT.get(k, k)}" for k, n in kinds.most_common())
+        since_text = first_ts.astimezone(ZONE).strftime("%m/%d") if first_ts else "—"
+        text = f"自 {since_text} 起 {len(stuck)} 次运行超过 {_hours_text(threshold_h)}仍未结束（{detail}）"
+        last_done = ctx.get("last_completed_at")
+        if last_done and (now - last_done).total_seconds() > 86400:
+            text += f"，已 {_hours_text((now - last_done).total_seconds() / 3600)}没有产出结果"
+        out.append({**base, "type": "stuck", "severity": serious, "text": text, "url": first.get("url"),
+                    "evidence": {"runs": len(stuck), "since": first.get("created_at"), "threshold_hours": round(threshold_h, 1),
+                                 "statuses": dict(kinds)}})
+    streak = item["default_branch_streak"]
+    if streak["failure_streak"] >= STREAK_PROBLEM_MIN:
+        text = f"{streak['branch']} 上连续失败 {streak['failure_streak']} 次，30 天成功率 {_rate_text(item['stats_30d']['success_rate'])}"
+        if streak.get("failing_jobs"):
+            text += f"，失败 Job：{_list_text(streak['failing_jobs'], '个')}"
+        ok_dispatchers = [d["name"] for d in ctx["dispatchers"] if d.get("latest_conclusion") == "success"]
+        if ok_dispatchers:
+            text += f"；派发它的 {ok_dispatchers[0]} 显示成功，看不出这个失败"
+        out.append({**base, "type": "failure_streak", "severity": serious, "text": text, "url": streak.get("latest_run_url"),
+                    "evidence": {"streak": streak["failure_streak"], "branch": streak["branch"],
+                                 "success_rate_30d": item["stats_30d"]["success_rate"]}})
+    sched = item["schedule_status"]
+    if sched.get("overdue"):
+        if sched.get("hours_since_last_run") is not None:
+            text = f"按 {sched.get('cst_summary') or '定时声明'}，最长间隔约 {_hours_text(sched['expected_max_gap_hours'])}，已 {_hours_text(sched['hours_since_last_run'])}没有定时运行"
+        else:
+            text = f"声明了定时（{sched.get('cst_summary') or '—'}），超过 {_hours_text(sched['overdue_threshold_hours'])}仍没有一次定时运行"
+        out.append({**base, "type": "schedule_missed", "severity": mild, "text": text, "url": item.get("html_url"),
+                    "evidence": {"hours_since_last_run": sched.get("hours_since_last_run"),
+                                 "expected_max_gap_hours": sched.get("expected_max_gap_hours")}})
+    week = item["stats_7d"]
+    if (week["success_rate"] is not None and week["success_rate"] < LOW_SUCCESS_RATE
+            and week["failure"] >= LOW_SUCCESS_MIN_FAILURES and streak["failure_streak"] < STREAK_PROBLEM_MIN):
+        text = f"近 7 天成功率 {_rate_text(week['success_rate'])}（成功 {week['success']} 次，失败 {week['failure']} 次）"
+        branches = ctx["failure_branches_7d"]
+        if len(branches) > 1:
+            text += f"，失败分散在 {len(branches)} 个分支，没有形成 {streak['branch']} 上的连续失败"
+        out.append({**base, "type": "low_success", "severity": mild, "text": text, "url": ctx.get("last_failure_url"),
+                    "evidence": {"success_rate_7d": week["success_rate"], "failure_7d": week["failure"], "success_7d": week["success"]}})
+    prev = item["stats_prev_7d"]
+    cur_p50, prev_p50 = week["median_duration_s"], prev["median_duration_s"]
+    if (cur_p50 and prev_p50 and cur_p50 >= SLOW_MIN_P50_S and cur_p50 >= prev_p50 * SLOW_RATIO
+            and ctx["success_samples_7d"] >= SLOW_MIN_SAMPLES and ctx["success_samples_prev_7d"] >= SLOW_MIN_SAMPLES):
+        pct_slower = round((cur_p50 / prev_p50 - 1) * 100)
+        text = f"近 7 天成功运行的耗时中位数 {_dur_text(cur_p50)}，比前 7 天的 {_dur_text(prev_p50)} 慢 {pct_slower}%"
+        out.append({**base, "type": "slow", "severity": mild, "text": text, "url": ctx.get("last_success_url"),
+                    "evidence": {"p50_7d_s": cur_p50, "p50_prev_7d_s": prev_p50, "slower_pct": pct_slower}})
+    return out
+
+
+def _rate_text(rate) -> str:
+    return "—" if rate is None else f"{rate}%"
+
+
+def _pr_wait(runs: list[dict], since, until) -> dict:
+    """PR wait (design 3.3): per head commit, from the first PR-event run created to the last one finished.
+
+    Only the first attempt of runs created within 30 minutes of the first one counts, and skipped runs are left
+    out: label, rerun and reopen triggers come later on the same head and would not measure the push's wait.
+    Heads with a run still unfinished are not counted yet. `since`/`until` bound the first run's creation."""
+    by_sha: dict[str, list[dict]] = {}
+    for r in runs:
+        if r.get("event") in PR_WAIT_EVENTS and r.get("sha") and r.get("attempt", 1) == 1 and r.get("conclusion") not in SKIPPED_CONCLUSIONS:
+            by_sha.setdefault(r["sha"], []).append(r)
+    waits = []
+    for group in by_sha.values():
+        times = [(parse_ts(r.get("created_at")), r) for r in group]
+        times = [(t, r) for t, r in times if t]
+        if not times:
+            continue
+        first = min(t for t, _ in times)
+        if not (since <= first < until):
+            continue
+        wave = [r for t, r in times if (t - first).total_seconds() <= PR_WAVE_SECONDS]
+        if any(r.get("status") != "completed" for r in wave):
+            continue
+        ends = [parse_ts(r.get("updated_at")) for r in wave]
+        ends = [e for e in ends if e]
+        if ends:
+            waits.append(max(0, int((max(ends) - first).total_seconds())))
+    return {"pr_wait_p50_s": _p50(waits), "pr_wait_p90_s": _p90(waits), "pr_wait_samples": len(waits)}
+
+
+def _overview_text(active: int, cur: dict, days: int, counts: Counter) -> str:
+    if cur["total"]:
+        head = f"{active} 个启用中的 CI 近 {days} 天共运行 {cur['total']:,} 次，成功率 {_rate_text(cur['success_rate'])}（不含取消/跳过）"
+    else:
+        head = f"{active} 个启用中的 CI 近 {days} 天没有运行"
+    if counts["critical"] or counts["warn"]:
+        tail = f"{counts['critical']} 项严重问题、{counts['warn']} 项需要关注"
+    else:
+        tail = "没有需要处理的问题"
+    if counts["info"]:
+        tail += f"，另有 {counts['info']} 项维护任务提醒"
+    return f"{head}；{tail}。"
+
+
+def _overview(items: list[dict], item_ctx: dict, problems: list[dict], first_day, since_date, now) -> dict:
+    """Health overview (design 3.1/3.4): plain sums over the active CI for the last 7 and 30 days and the
+    period before each, plus PR wait. `complete` is false when history does not reach back to the window start."""
+    active = [w for w in items if w["state"] == "active" and not w["reusable_only"]]
+    start = lambda offset: datetime.combine(first_day + timedelta(days=offset), time.min, tzinfo=ZONE)
+    end = now + timedelta(seconds=1)
+    bounds = {7: ((start(WINDOW - 7), end), (start(WINDOW - 14), start(WINDOW - 7))),
+              30: ((start(0), end), (start(-WINDOW), start(0)))}
+    counts = Counter(p["severity"] for p in problems)
+
+    def pack(per_item: list[list[dict]], lo, hi) -> dict:
+        runs = [r for rows in per_item for r in rows]
+        stats = _window_stats(runs)
+        total = stats["total"]
+        return {
+            **stats,
+            "no_result_pct": round((stats["cancelled"] + stats["skipped"]) * 100 / total, 1) if total else None,
+            "workflows_ran": sum(1 for rows in per_item if rows),
+            "duration_s": sum(d for r in runs if r.get("status") == "completed" and (d := _run_duration(r))),
+            **_pr_wait(runs, lo, hi),
+            "complete": since_date is not None and since_date <= lo.date(),
+        }
+
+    windows = {}
+    for days, ((cur_lo, cur_hi), (prev_lo, prev_hi)) in bounds.items():
+        cur = pack([item_ctx[w["key"]]["windows"][f"{days}d"][0] for w in active], cur_lo, cur_hi)
+        prev = pack([item_ctx[w["key"]]["windows"][f"{days}d"][1] for w in active], prev_lo, prev_hi)
+        windows[f"{days}d"] = {"days": days, "current": cur, "previous": prev,
+                               "summary_text": _overview_text(len(active), cur, days, counts)}
+    return {
+        "active_workflows": len(active),
+        "problems": {"critical": counts["critical"], "warn": counts["warn"], "info": counts["info"], "total": len(problems)},
+        "windows": windows,
+    }
 
 
 def _summarize_trigger_group_sub(items: list[dict], group_key: str) -> str:
@@ -488,6 +935,10 @@ def build_ci_panorama_and_shards(
             "has_yaml": ym is not None,
             "parsed": parsed,
             "runs": runs_by_wf.get(wf_id, []),
+            # When the workflow appeared in Actions: a new schedule is not overdue before its first slot (#236).
+            "api_created_at": w.get("created_at"),
+            # GitHub-managed workflows (Dependency Graph, Copilot...) live under `dynamic/`, not in the repository.
+            "source": "dynamic" if norm_p.startswith("dynamic/") else ("yaml" if ym else "runs"),
         }
 
     # 2. YAML-only workflows (e.g., pure `workflow_call` reusable workflows not registered in Actions API).
@@ -509,6 +960,8 @@ def build_ci_panorama_and_shards(
             "has_yaml": True,
             "parsed": parsed,
             "runs": [],
+            "api_created_at": None,
+            "source": "yaml",
         }
 
     # 3. Historical run workflows absent from live API (deleted/removed or API unavailable).
@@ -542,6 +995,8 @@ def build_ci_panorama_and_shards(
             "has_yaml": matched_ym is not None,
             "parsed": (matched_ym or {}).get("parsed") or {},
             "runs": wf_runs,
+            "api_created_at": None,
+            "source": "yaml" if matched_ym else ("dynamic" if latest.get("event") == "dynamic" else "runs"),
         }
 
     # Lookup indices for cross-workflow references.
@@ -590,6 +1045,37 @@ def build_ci_panorama_and_shards(
                 if not any(u["name"] == up_name.strip() for u in triggered_by_map[key]):
                     triggered_by_map[key].append({"key": None, "name": up_name.strip(), "path": ""})
 
+    # Workflows a step starts with `gh workflow run` / `createWorkflowDispatch` (#238, design 2.1 item 4).
+    # Targets are file names, workflow names or numeric IDs; those that match no workflow keep their text.
+    by_filename = {}
+    for e in merged.values():
+        if e["filename"] and e["filename"] not in by_filename:
+            by_filename[e["filename"]] = e
+    by_id = {str(e["id"]): e for e in merged.values() if e["id"] is not None}
+    dispatches_map: dict[str, list[dict]] = {k: [] for k in merged}
+    dispatched_by_map: dict[str, list[dict]] = {k: [] for k in merged}
+    remote_calls_map: dict[str, list[dict]] = {k: [] for k in merged}
+    for key, entry in merged.items():
+        parsed = entry["parsed"]
+        for d in parsed.get("dispatches") or []:
+            if not isinstance(d, dict) or not isinstance(d.get("target"), str) or d.get("repo"):
+                continue
+            raw_target = d["target"].strip()
+            target = (by_filename.get(_filename(raw_target)) or by_id.get(raw_target)
+                      or by_name_lower.get(raw_target.lower()))
+            if target and target["key"] == key:
+                continue
+            name = target["name"] if target else raw_target
+            if not any(x["name"] == name for x in dispatches_map[key]):
+                dispatches_map[key].append({"key": target["key"] if target else None, "name": name,
+                                            "path": target["path"] if target else "", "job_id": d.get("job_id") or ""})
+            if target and not any(x["key"] == key for x in dispatched_by_map[target["key"]]):
+                dispatched_by_map[target["key"]].append({"key": key, "name": entry["name"], "path": entry["path"]})
+        for call in parsed.get("remote_calls") or []:
+            if isinstance(call, dict) and call.get("repo") and call.get("path"):
+                remote_calls_map[key].append({"job_id": call.get("job_id") or "", "repo": call["repo"],
+                                              "path": call["path"], "ref": call.get("ref") or ""})
+
     # Shared 30-day Asia/Shanghai calendar axis.
     first_day = now.astimezone(ZONE).date() - timedelta(days=WINDOW - 1)
     since_dt = parse_ts(collected_since)
@@ -602,6 +1088,8 @@ def build_ci_panorama_and_shards(
     workflow_shards_index: dict[str, str] = {}
     shard_prefix = "data/ci" if is_default_line else f"data/ci/{line_key}"
     total_runs_30d = 0
+    item_ctx: dict[str, dict] = {}
+    shard_paths: dict[str, str] = {}
 
     for key, entry in merged.items():
         parsed = entry["parsed"]
@@ -609,14 +1097,19 @@ def build_ci_panorama_and_shards(
         declared_branches = parsed.get("declared_branches") if isinstance(parsed.get("declared_branches"), list) else []
         declared_tags = parsed.get("declared_tags") if isinstance(parsed.get("declared_tags"), list) else []
         declared_paths = parsed.get("declared_paths") if isinstance(parsed.get("declared_paths"), list) else []
-        jobs_defined = parsed.get("jobs") if isinstance(parsed.get("jobs"), list) else []
+        jobs_full = [j for j in parsed.get("jobs") or [] if isinstance(j, dict)] if isinstance(parsed.get("jobs"), list) else []
+        # The catalog keeps the job outline; runner, timeout and condition details go to the shard.
+        jobs_defined = [{k: j.get(k) for k in ("id", "name", "needs", "uses")} for j in jobs_full]
         is_reusable = bool(parsed.get("is_reusable"))
         reusable_only = bool(parsed.get("reusable_only")) and not entry["runs"]
         parse_error = parsed.get("parse_error")
 
-        all_runs = entry["runs"]
+        # Runs deleted on GitHub never count (#235); the snapshot index already drops them.
+        all_runs = [r for r in entry["runs"] if not r.get("deleted")]
         # Partition runs inside the 30-day Asia/Shanghai calendar window and load job/result details.
         runs_30d = []
+        runs_prev_30d = []
+        day_runs: list[list[dict]] = [[] for _ in range(WINDOW)]
         cal_buckets: list[list[tuple]] = [[] for _ in range(WINDOW)]
         observed_events: set[str] = set()
         observed_job_names: set[str] = set()
@@ -634,8 +1127,11 @@ def build_ci_panorama_and_shards(
                 continue
             local = created.astimezone(ZONE)
             col = (local.date() - first_day).days
+            if -WINDOW <= col < 0:
+                runs_prev_30d.append(r)
             if 0 <= col < WINDOW:
                 runs_30d.append(r)
+                day_runs[col].append(r)
                 ev = r.get("event")
                 if ev:
                     observed_events.add(ev)
@@ -670,22 +1166,34 @@ def build_ci_panorama_and_shards(
             bucket.sort(key=lambda item: (item[0], item[1]))
             cells = [item[2] for item in bucket]
             if len(cells) > MAX_CALENDAR_CELL_RUNS:
-                fails = [c for c in cells if c.get("conclusion") in FAILURE_CONCLUSIONS][-12:]
-                fail_ids = {c["id"] for c in fails}
-                rest = [c for c in cells if c["id"] not in fail_ids]
-                keep_rest = MAX_CALENDAR_CELL_RUNS - len(fails)
-                kept_ids = fail_ids | {c["id"] for c in rest[-keep_rest:]}
+                # Outcome-neutral sample (#237): the latest run of every event x branch pair, then the newest
+                # other runs. The day's colour comes from `daily_30d`, which counts every run.
+                kept_ids: set = set()
+                seen_pairs: set = set()
+                for c in reversed(cells):
+                    pair = (c.get("event"), c.get("branch"))
+                    if pair not in seen_pairs and len(kept_ids) < MAX_CALENDAR_CELL_RUNS:
+                        seen_pairs.add(pair)
+                        kept_ids.add(c["id"])
+                for c in reversed(cells):
+                    if len(kept_ids) >= MAX_CALENDAR_CELL_RUNS:
+                        break
+                    kept_ids.add(c["id"])
                 trimmed = [c for c in cells if c["id"] in kept_ids]
                 calendar_overflow[str(col_idx)] = len(cells) - len(trimmed)
                 calendar_30d.append(trimmed)
             else:
                 calendar_30d.append(cells)
+        daily_30d = [_day_stats(runs) for runs in day_runs]
 
         # Build detailed shard runs (up to latest MAX_SHARD_RUNS) and workflow-exclusive job_health & metrics.
         shard_runs = []
         jobs_by_name: dict[str, dict] = {}
         jobs_inspected = 0
         metric_units: dict[str, str] = {}
+        # Where the latest failures happen (design 3.2): failed job x failed step over the shard's runs.
+        hotspots: dict[tuple, dict] = {}
+        failed_runs_inspected = 0
 
         for r in all_runs[:MAX_SHARD_RUNS]:
             rec = get_record(r)
@@ -714,7 +1222,7 @@ def build_ci_panorama_and_shards(
                         continue
                     slot = jobs_by_name.setdefault(jname, {
                         "name": jname, "runs": 0, "success": 0, "failure": 0,
-                        "cancelled": 0, "skipped": 0, "durations": [], "last": None, "failed_steps": Counter(),
+                        "cancelled": 0, "skipped": 0, "durations": [], "ok_durations": [], "last": None, "failed_steps": Counter(),
                     })
                     slot["runs"] += 1
                     concl = j.get("conclusion") or "unknown"
@@ -728,10 +1236,24 @@ def build_ci_panorama_and_shards(
                         slot["skipped"] += 1
                     if j.get("duration_s"):
                         slot["durations"].append(j["duration_s"])
+                        if concl == "success":
+                            slot["ok_durations"].append(j["duration_s"])
                     if slot["last"] is None:
                         slot["last"] = {"conclusion": concl, "url": j.get("url"), "run_id": r["id"], "created_at": r.get("created_at")}
                     for st in j.get("failed_steps", []):
                         slot["failed_steps"][st] += 1
+
+            if r.get("conclusion") in FAILURE_CONCLUSIONS and slim_jobs:
+                failed_runs_inspected += 1
+                for j in slim_jobs:
+                    if j.get("conclusion") not in FAILURE_CONCLUSIONS or not j.get("name"):
+                        continue
+                    for step in j.get("failed_steps") or [None]:
+                        spot = hotspots.setdefault((j["name"], step), {"job": j["name"], "step": step, "count": 0,
+                                                                       "last_at": None, "last_url": None})
+                        spot["count"] += 1
+                        if not spot["last_at"] or (r.get("created_at") or "") > spot["last_at"]:
+                            spot["last_at"], spot["last_url"] = r.get("created_at"), j.get("url") or r.get("url")
 
             raw_results = rec.get("results") or {}
             res_metrics = raw_results.get("metrics") or []
@@ -773,6 +1295,7 @@ def build_ci_panorama_and_shards(
                 "skipped": slot["skipped"],
                 "success_rate": round(slot["success"] * 100 / decided, 1) if decided else None,
                 "median_duration_s": int(statistics.median(slot["durations"])) if slot["durations"] else None,
+                "success_median_duration_s": _p50(slot["ok_durations"]),
                 "last": slot["last"],
                 "top_failed_steps": [{"step": k, "count": v} for k, v in slot["failed_steps"].most_common(3)],
             })
@@ -781,6 +1304,14 @@ def build_ci_panorama_and_shards(
         metrics_list = [{"name": name, "unit": unit} for name, unit in metric_units.items()]
 
         stats_30d = _rate_stats(runs_30d, now)
+        # Calendar weeks in Asia/Shanghai, today included: the last 7 days and the 7 before (#238).
+        runs_7d = [r for col in range(WINDOW - 7, WINDOW) for r in day_runs[col]]
+        runs_prev_7d = [r for col in range(WINDOW - 14, WINDOW - 7) for r in day_runs[col]]
+        stats_7d, stats_prev_7d = _window_stats(runs_7d), _window_stats(runs_prev_7d)
+        failure_hotspots = sorted(hotspots.values(), key=lambda h: (-h["count"], h["job"], h["step"] or ""))[:12]
+        # Queue time of successful runs: created until started (waiting for a runner or a concurrency slot).
+        queue_waits = [q for r in runs_30d if r.get("conclusion") == "success"
+                       and (q := duration_seconds(r.get("created_at"), r.get("started_at"))) is not None]
 
         # Default branch (or current line ref) independent consecutive failure streak (excluding PR events).
         branch_runs = [r for r in all_runs if r.get("branch") == line_ref and r.get("event") not in NON_DEFAULT_BRANCH_PR_EVENTS]
@@ -904,26 +1435,34 @@ def build_ci_panorama_and_shards(
         sched_runs = [r for r in all_runs if r.get("event") == "schedule"]
         is_scheduled = has_yaml_schedule if has_valid_yaml else bool(sched_runs)
         gap_candidates = [float(s["max_gap_hours"]) for s in yaml_schedules if isinstance(s.get("max_gap_hours"), (int, float)) and s["max_gap_hours"] > 0]
-        expected_max_gap = min(gap_candidates) if gap_candidates else (24.0 if has_yaml_schedule else None)
+        # Crons limited to some months, or to days of month and weekdays at once, have no fixed gap and are
+        # never judged overdue; a schedule trigger without parsed crons keeps the daily assumption.
+        expected_max_gap = min(gap_candidates) if gap_candidates else (24.0 if has_yaml_schedule and not yaml_schedules else None)
         cst_labels = [s["cst_label"] for s in yaml_schedules if isinstance(s.get("cst_label"), str) and s["cst_label"]]
         cst_summary = " · ".join(dict.fromkeys(cst_labels))[:60] if cst_labels else None
         last_sched_ts = parse_ts(sched_runs[0].get("created_at")) if sched_runs else None
         hours_since_sched = round((now - last_sched_ts).total_seconds() / 3600, 1) if last_sched_ts else None
         overdue = False
-        if has_yaml_schedule and entry["state"] == "active" and expected_max_gap is not None:
-            threshold = _overdue_threshold_hours(expected_max_gap)
+        threshold = _overdue_threshold_hours(expected_max_gap) if expected_max_gap is not None else None
+        wf_created = parse_ts(entry.get("api_created_at"))
+        if has_yaml_schedule and entry["state"] == "active" and threshold is not None:
             if hours_since_sched is not None and hours_since_sched > threshold:
                 overdue = True
             elif last_sched_ts is None and backfill_runs_complete and since_dt is not None:
-                if (now - since_dt).total_seconds() / 3600 > threshold:
+                # Grace for new workflows (#236): count from when Actions created the workflow, so a schedule
+                # added today is not overdue before it had the chance to run.
+                reference = max(since_dt, wf_created) if wf_created else since_dt
+                if (now - reference).total_seconds() / 3600 > threshold:
                     overdue = True
 
         schedule_status = {
             "is_scheduled": is_scheduled,
             "overdue": overdue,
             "expected_max_gap_hours": expected_max_gap,
+            "overdue_threshold_hours": threshold,
             "hours_since_last_run": hours_since_sched,
             "last_scheduled_run_at": sched_runs[0].get("created_at") if sched_runs else None,
+            "workflow_created_at": entry.get("api_created_at"),
             "cst_summary": cst_summary,
         }
         shard_schedule_status = {k: v for k, v in schedule_status.items() if k != "hours_since_last_run"}
@@ -931,13 +1470,14 @@ def build_ci_panorama_and_shards(
         matched_required = _match_required_checks(required_checks, entry["name"], jobs_defined, observed_job_names)
         required_gate = bool(matched_required)
 
+        stuck, stuck_threshold_h = _stuck_runs(all_runs, stats_30d["p90_duration_s"], now)
         if entry["state"] in DISABLED_STATES:
             health = "disabled"
         elif reusable_only:
             health = "reusable"
         elif default_branch_streak["failure_streak"] >= 1:
             health = "bad"
-        elif overdue:
+        elif overdue or stuck:
             health = "warn"
         elif stats_30d["total"] == 0:
             health = "idle"
@@ -1008,8 +1548,37 @@ def build_ci_panorama_and_shards(
             "shard": public_shard_href,
         }
         catalog_item["primary_group"] = _primary_group(catalog_item, observed_events)
-        catalog_item["alert_tier"] = _alert_tier(catalog_item)
+        catalog_item.update({
+            "has_yaml": bool(entry["has_yaml"]),
+            "source": "dynamic" if "dynamic" in observed_events else entry["source"],
+            "remote_calls": remote_calls_map[key],
+            "dispatches": dispatches_map[key],
+            "dispatched_by": dispatched_by_map[key],
+            "stats_7d": stats_7d,
+            "stats_prev_7d": stats_prev_7d,
+            "daily_30d": daily_30d,
+        })
         catalog_entries.append(catalog_item)
+        fail_7d = sorted((r for r in runs_7d if r.get("conclusion") in FAILURE_CONCLUSIONS), key=lambda r: r.get("created_at") or "")
+        ok_7d = sorted((r for r in runs_7d if r.get("conclusion") == "success"), key=lambda r: r.get("created_at") or "")
+        last_completed = next((r for r in all_runs if r.get("status") == "completed"), None)
+        item_ctx[key] = {
+            "observed_events": observed_events,
+            "ran_on_line": any(r.get("branch") == line_ref for r in runs_30d),
+            "jobs_full": jobs_full,
+            "stuck": stuck,
+            "stuck_threshold_h": stuck_threshold_h,
+            "last_completed_at": parse_ts((last_completed or {}).get("updated_at") or (last_completed or {}).get("created_at")),
+            "failure_branches_7d": sorted({r.get("branch") or "" for r in fail_7d}),
+            "last_failure_url": fail_7d[-1].get("url") if fail_7d else None,
+            "last_success_url": ok_7d[-1].get("url") if ok_7d else None,
+            "success_samples_7d": len(_success_durations(runs_7d)),
+            "success_samples_prev_7d": len(_success_durations(runs_prev_7d)),
+            "windows": {
+                "7d": (runs_7d, runs_prev_7d),
+                "30d": (runs_30d, runs_prev_30d),
+            },
+        }
 
         # Build independent per-workflow shard payload.
         all_events = sorted(
@@ -1049,16 +1618,67 @@ def build_ci_panorama_and_shards(
                 "jobs_defined": jobs_defined,
                 "schedule_status": shard_schedule_status,
                 "health": health,
+                # Runner, timeout, matrix and translated `if:` of every job, and the workflow's concurrency.
+                "jobs_detail": jobs_full,
+                "concurrency": parsed.get("concurrency") if isinstance(parsed.get("concurrency"), dict) else None,
+                "remote_calls": remote_calls_map[key],
+                "dispatches": dispatches_map[key],
+                "dispatched_by": dispatched_by_map[key],
             },
             "branches": shard_branches,
             "events": all_events,
             "stats_30d": stats_30d,
+            "stats_7d": stats_7d,
+            "stats_prev_7d": stats_prev_7d,
+            "daily_30d": daily_30d,
             "default_branch_streak": default_branch_streak,
             "jobs_inspected": jobs_inspected,
             "job_health": job_health,
+            "failed_runs_inspected": failed_runs_inspected,
+            "failure_hotspots": failure_hotspots,
+            "queue_p50_s": _p50(queue_waits),
             "metrics": metrics_list,
             "runs": shard_runs,
         }
+        shard_paths[key] = rel_shard
+
+    # Scenario, tier, plain-language triggers and problems need the dispatching workflows' state as well.
+    by_key_item = {w["key"]: w for w in catalog_entries}
+    problems: list[dict] = []
+    for w in catalog_entries:
+        ctx = item_ctx[w["key"]]
+        dispatchers = []
+        for d in w["dispatched_by"]:
+            src = by_key_item.get(d["key"])
+            if not src:
+                continue
+            src_scheduled = src["state"] == "active" and src["schedule_status"]["is_scheduled"]
+            dispatchers.append({
+                "key": src["key"], "name": src["name"], "scheduled": src_scheduled,
+                "maintenance": _is_maintenance_workflow(src["name"], src["filename"]),
+                "cst_summary": src["schedule_status"]["cst_summary"] if src_scheduled else None,
+                "latest_conclusion": (src["last_run"] or {}).get("conclusion"),
+            })
+        w["scenario"] = _scenario(w, ctx["observed_events"], any(d["scheduled"] for d in dispatchers), ctx["ran_on_line"])
+        w["tier"] = _tier(w, any(d["scheduled"] and not d["maintenance"] for d in dispatchers))
+        w["alert_tier"] = "other" if w["tier"] == "maintenance" else w["tier"]
+        w["trigger_text"] = _trigger_sentences({**w, "jobs_detail": ctx["jobs_full"]}, dispatchers, line_ref)
+        w["job_summary"] = _job_summary(w)
+        sched = w["schedule_status"]
+        context = (sched["cst_summary"] if sched["is_scheduled"] and sched["cst_summary"] else None) or next(iter(w["trigger_text"]["main"]), "")
+        found = _problems_for(w, {**ctx, "dispatchers": dispatchers, "context": context}, now)
+        w["problem_count"] = len(found)
+        problems.extend(found)
+        shards_by_relpath[shard_paths[w["key"]]]["workflow"].update(
+            {k: w[k] for k in ("scenario", "tier", "trigger_text", "job_summary", "source", "has_yaml")})
+    problems.sort(key=lambda p: (
+        ALERT_TIER_ORDER.get(p["tier"], 9),
+        SEVERITY_ORDER.get(p["severity"], 9),
+        PROBLEM_TYPE_ORDER.get(p["type"], 9),
+        -((p.get("evidence") or {}).get("streak") or 0),
+        p["workflow_name"].lower(),
+    ))
+    overview = _overview(catalog_entries, item_ctx, problems, first_day, since_date, now)
 
     # Deterministic, user-friendly sort order for catalog.
     group_order = {"pr_mq": 0, "push_release": 1, "schedule_chain": 2, "downstream": 3, "manual_other": 4, "reusable_disabled": 5}
@@ -1132,6 +1752,7 @@ def build_ci_panorama_and_shards(
         "other_alert_count": sum(1 for a in alerts if a.get("tier") == "other"),
         "scheduled_count": sum(1 for w in catalog_entries if w["state"] == "active" and w["schedule_status"]["is_scheduled"]),
         "gate_count": sum(1 for w in catalog_entries if w["state"] == "active" and w["required_gate"]),
+        "problem_count": len(problems),
     }
 
     panorama = {
@@ -1141,6 +1762,9 @@ def build_ci_panorama_and_shards(
         "catalog": catalog_entries,
         "topology": topology,
         "alerts": alerts,
+        # Health overview and problem list computed by fixed rules (#238); `alerts` stays for older pages.
+        "overview": overview,
+        "problems": problems,
         "workflow_shards": workflow_shards_index,
     }
     return panorama, shards_by_relpath

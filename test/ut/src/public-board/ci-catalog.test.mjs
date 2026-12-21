@@ -945,3 +945,268 @@ with tempfile.TemporaryDirectory() as tmp:
   // Manual priority override wins over label-derived priority.
   assert.equal(out.manual_issue_priority, 'P3');
 });
+
+const BUILD_SCRIPT = `
+from datetime import datetime, timezone
+from pathlib import Path
+import tempfile
+from gsb.history import History
+from gsb.ci_catalog import build_ci_panorama_and_shards
+from gsb.collectors import parse_ts
+
+payload = json.load(sys.stdin)
+with tempfile.TemporaryDirectory() as tmp:
+    history = History(Path(tmp))
+    for run in payload["runs"]:
+        history.put("runs", run)
+    index = {}
+    for _, row in history.rows("runs"):
+        prev = index.get(row["id"])
+        if not prev or row["attempt"] > prev["attempt"]:
+            index[row["id"]] = row
+    panorama, shards = build_ci_panorama_and_shards(
+        repo="octo/hello", repo_url="https://github.com/octo/hello", line_key="main", line_ref="main",
+        is_default_line=True, default_branch="main", history=history, line_index=index,
+        workflow_catalog_doc=payload["workflow_catalog"], workflow_defs_doc=payload["workflow_defs"],
+        required_checks=payload["required_checks"], now=parse_ts(payload["now"]),
+        collected_since=payload["collected_since"], backfill_runs_complete=True, generated_at=payload["now"],
+    )
+    print(json.dumps({"panorama": panorama, "shards": shards}))
+`;
+
+function ciRun(id, wfId, event, branch, conclusion, createdAt, durSec, extra = {}) {
+  const created = new Date(createdAt);
+  const done = conclusion !== null;
+  return {
+    id,
+    attempt: 1,
+    workflow_id: wfId,
+    name: `wf-${wfId}`,
+    title: `run ${id}`,
+    channel: 'ci',
+    event,
+    branch,
+    sha: `${id}`.padEnd(40, 'f'),
+    status: done ? 'completed' : 'queued',
+    conclusion,
+    created_at: createdAt,
+    started_at: createdAt,
+    updated_at: done ? new Date(created.getTime() + (durSec || 0) * 1000).toISOString().replace('.000Z', 'Z') : createdAt,
+    duration_s: done ? durSec : null,
+    url: `https://github.com/octo/hello/actions/runs/${id}`,
+    pull_requests: [],
+    jobs: [],
+    jobs_status: 'available',
+    ...extra,
+  };
+}
+
+const daily = { cron: '0 18 * * *', cst_label: '每日 02:00', interval_hours: 24, max_gap_hours: 24 };
+const at = (day, hour = 10, minute = 0) => `2026-12-${String(day).padStart(2, '0')}T${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}:00Z`;
+
+test('ci_catalog health rules: problems with evidence, #236 created_at grace, #237 exact day counts, skip/cancel split, dispatch and cross-repo calls', () => {
+  const wf = (id, name, file, extra = {}) => ({
+    id, name, path: `.github/workflows/${file}`, state: 'active', created_at: '2025-01-01T00:00:00Z',
+    html_url: `https://github.com/octo/hello/actions/workflows/${file}`, ...extra,
+  });
+  const workflows = [
+    wf(100, 'Gate CI', 'gate.yml'),
+    wf(200, 'Nightly', 'nightly.yml'),
+    wf(300, 'Downstream', 'downstream.yml'),
+    wf(400, 'New Cron', 'new-cron.yml', { created_at: '2026-12-21T05:00:00Z' }),
+    wf(500, 'Old Cron', 'old-cron.yml'),
+    wf(600, 'Half-year Report', 'half-year.yml'),
+    wf(700, 'Flaky PR', 'flaky.yml'),
+    wf(800, 'Stuck Job', 'stuck.yml'),
+    wf(900, 'Busy', 'busy.yml'),
+    wf(1000, 'Manual Tool', 'manual.yml'),
+  ];
+  const blobs = {
+    gate: { name: 'Gate CI', triggers: [{ event: 'pull_request', branches: ['main'] }, { event: 'push', branches: ['main'] }], jobs: [{ id: 'gate-unit', name: 'gate-unit', needs: [] }] },
+    nightly: { name: 'Nightly', triggers: [{ event: 'schedule', schedules: [daily] }], jobs: [{ id: 'kick', name: 'kick', needs: [] }], dispatches: [{ job_id: 'kick', target: 'downstream.yml', via: 'gh' }] },
+    downstream: {
+      name: 'Downstream', triggers: [{ event: 'workflow_dispatch' }],
+      jobs: [{ id: 'build', name: 'build', needs: [], uses: 'org/shared/.github/workflows/build.yml@v1' }],
+      remote_calls: [{ job_id: 'build', repo: 'org/shared', path: '.github/workflows/build.yml', ref: 'v1' }],
+    },
+    'new-cron': { name: 'New Cron', triggers: [{ event: 'schedule', schedules: [daily] }], jobs: [] },
+    'old-cron': { name: 'Old Cron', triggers: [{ event: 'schedule', schedules: [daily] }], jobs: [] },
+    'half-year': { name: 'Half-year Report', triggers: [{ event: 'schedule', schedules: [{ cron: '0 0 1 1,7 *', cst_label: '1/7 月 1 日 08:00', max_gap_hours: null }] }], jobs: [] },
+    flaky: { name: 'Flaky PR', triggers: [{ event: 'pull_request', paths: ['src/**'] }], jobs: [] },
+    stuck: { name: 'Stuck Job', triggers: [{ event: 'push', branches: ['main'] }], jobs: [] },
+    busy: { name: 'Busy', triggers: [{ event: 'push' }], jobs: [] },
+    manual: { name: 'Manual Tool', triggers: [{ event: 'workflow_dispatch' }], jobs: [{ id: 'linux', name: 'build', needs: [] }, { id: 'windows', name: 'build', needs: [] }] },
+  };
+  const files = Object.fromEntries(Object.keys(blobs).map((b) => [`.github/workflows/${b}.yml`, { path: `.github/workflows/${b}.yml`, sha: `sha-${b}` }]));
+
+  const runs = [
+    // Gate CI: two failures in a row on main, plus one cancelled and one skipped PR run (#238 split).
+    ciRun(1001, 100, 'push', 'main', 'success', at(19), 300),
+    ciRun(1002, 100, 'push', 'main', 'failure', at(20), 300),
+    ciRun(1003, 100, 'push', 'main', 'failure', at(21, 8), 300),
+    ciRun(1004, 100, 'pull_request', 'feat/a', 'cancelled', at(20, 3), 30),
+    ciRun(1005, 100, 'pull_request', 'feat/b', 'skipped', at(20, 4), 0),
+    // A run GitHub no longer has: never counted, never a streak (#235).
+    ciRun(1006, 100, 'push', 'main', 'failure', at(21, 11), 300, { deleted: true }),
+  ];
+  // Nightly: daily scheduled runs, 600 s in the week before and 900 s in the last week -> slow.
+  for (let d = 8; d <= 20; d++) runs.push(ciRun(2000 + d, 200, 'schedule', 'main', 'success', at(d, 18), d >= 15 ? 900 : 600));
+  runs.push(ciRun(3001, 300, 'workflow_dispatch', 'main', 'success', at(20, 18, 5), 120));
+  // Flaky PR: 3 failures on three PR branches, 2 successes, nothing on main -> low success, no streak.
+  ['x', 'y', 'z'].forEach((b, i) => runs.push(ciRun(7001 + i, 700, 'pull_request', `feat/${b}`, 'failure', at(17 + i), 200)));
+  runs.push(ciRun(7011, 700, 'pull_request', 'feat/x', 'success', at(20), 200));
+  runs.push(ciRun(7012, 700, 'pull_request', 'feat/y', 'success', at(20, 12), 200));
+  // Stuck Job: 300 s P90, one run queued for 36 h.
+  runs.push(ciRun(8001, 800, 'push', 'main', 'success', at(18), 300));
+  runs.push(ciRun(8002, 800, 'push', 'main', null, at(20, 0), null));
+  // Busy: two early failures and 30 later successes on one day; the cell keeps 24 runs, the day counts 32.
+  runs.push(ciRun(9001, 900, 'push', 'main', 'failure', '2026-12-19T01:00:00Z', 60));
+  runs.push(ciRun(9002, 900, 'push', 'main', 'failure', '2026-12-19T01:05:00Z', 60));
+  for (let i = 0; i < 30; i++) runs.push(ciRun(9100 + i, 900, 'push', 'main', 'success', `2026-12-19T02:${String(i).padStart(2, '0')}:00Z`, 60));
+
+  const { panorama, shards } = runPython(BUILD_SCRIPT, {
+    now: '2026-12-21T12:00:00Z',
+    collected_since: '2026-11-01T00:00:00Z',
+    required_checks: ['gate-unit'],
+    workflow_catalog: { schema: 1, repository: 'octo/hello', fetched: true, workflows },
+    workflow_defs: { schema: 1, default_branch: 'main', files, blobs: Object.fromEntries(Object.entries(blobs).map(([k, v]) => [`sha-${k}`, v])) },
+    runs,
+  });
+  const byKey = Object.fromEntries(panorama.catalog.map((w) => [w.key, w]));
+  const problemsOf = (key) => panorama.problems.filter((p) => p.workflow_key === key).map((p) => p.type);
+
+  // Gate CI: deleted run ignored, cancelled and skipped counted apart and outside the success rate.
+  const gate = byKey['100'];
+  assert.equal(gate.stats_30d.total, 5);
+  assert.equal(gate.stats_7d.cancelled, 1);
+  assert.equal(gate.stats_7d.skipped, 1);
+  assert.equal(gate.stats_7d.success_rate, 33.3);
+  assert.equal(gate.default_branch_streak.failure_streak, 2);
+  // 2026-12-20 in Asia/Shanghai: zero counts and missing durations are left out.
+  assert.deepEqual(gate.daily_30d[28], { total: 3, failure: 1, cancelled: 1, skipped: 1, duration_s: 330 });
+  assert.equal(gate.tier, 'gate');
+  assert.equal(gate.scenario, 'pr_all');
+  const streak = panorama.problems.find((p) => p.workflow_key === '100' && p.type === 'failure_streak');
+  assert.equal(streak.severity, 'critical');
+  assert.equal(streak.evidence.streak, 2);
+  assert.match(streak.text, /main 上连续失败 2 次/);
+  assert.equal(panorama.problems[0], streak, 'gate problems come first');
+
+  // Nightly: P50 900 s vs 600 s with 7 samples each -> slow, as a warning on a scheduled CI.
+  assert.deepEqual(problemsOf('200'), ['slow']);
+  const slow = panorama.problems.find((p) => p.workflow_key === '200');
+  assert.equal(slow.severity, 'warn');
+  assert.equal(slow.evidence.slower_pct, 50);
+  assert.equal(slow.context, '每日 02:00');
+
+  // Downstream: dispatched by the scheduled Nightly -> schedule scenario, core-regression tier, readable trigger.
+  const down = byKey['300'];
+  assert.deepEqual(down.dispatched_by.map((d) => d.key), ['200']);
+  assert.deepEqual(byKey['200'].dispatches.map((d) => d.key), ['300']);
+  assert.equal(down.scenario, 'schedule');
+  assert.equal(down.tier, 'scheduled');
+  assert.equal(down.trigger_text.main[0], '由 Nightly 每日 02:00 派发');
+  assert.deepEqual(down.trigger_text.extra, ['可手动']);
+  assert.equal(down.job_summary, '调用 org/shared 的 build.yml');
+  assert.equal(shards['data/ci/wf-300.json'].workflow.scenario, 'schedule');
+  // Manual-only: the manual trigger is the main condition; jobs sharing a display name are listed once.
+  assert.deepEqual(byKey['1000'].trigger_text.main, ['手动触发']);
+  assert.deepEqual(byKey['1000'].trigger_text.extra, []);
+  assert.equal(byKey['1000'].job_summary, 'build 等 2 个 Job');
+
+  // #236: a daily cron created 7 h ago is not overdue; the same cron that existed all along is.
+  assert.equal(byKey['400'].schedule_status.overdue, false);
+  assert.equal(byKey['500'].schedule_status.overdue, true);
+  assert.deepEqual(problemsOf('400'), []);
+  assert.deepEqual(problemsOf('500'), ['schedule_missed']);
+  // Crons limited to some months have no fixed gap and are never judged overdue.
+  assert.equal(byKey['600'].schedule_status.expected_max_gap_hours, null);
+  assert.equal(byKey['600'].schedule_status.overdue, false);
+  assert.equal(byKey['600'].scenario, 'idle');
+
+  // Flaky PR: 40% over the week with failures on three branches -> low success, path-limited PR scenario.
+  assert.deepEqual(problemsOf('700'), ['low_success']);
+  assert.match(panorama.problems.find((p) => p.workflow_key === '700').text, /失败分散在 3 个分支/);
+  assert.equal(byKey['700'].scenario, 'pr_path');
+
+  // Stuck Job: queued 36 h, beyond max(6 h, 3 x P90).
+  const stuck = panorama.problems.find((p) => p.workflow_key === '800');
+  assert.equal(stuck.type, 'stuck');
+  assert.equal(stuck.evidence.runs, 1);
+  assert.equal(stuck.evidence.threshold_hours, 6);
+  assert.equal(byKey['800'].health, 'warn');
+
+  // #237: the trimmed cell is not biased toward failures; the day aggregate counts every run.
+  const busy = byKey['900'];
+  const col = 27; // 2026-12-19 in Asia/Shanghai
+  assert.equal(busy.calendar_30d[col].length, 24);
+  assert.equal(busy.calendar_overflow[String(col)], 8);
+  assert.ok(busy.calendar_30d[col].every((c) => c.conclusion === 'success'));
+  assert.equal(busy.daily_30d[col].total, 32);
+  assert.equal(busy.daily_30d[col].failure, 2);
+  assert.equal(busy.daily_30d[col].success, 30);
+  assert.deepEqual(problemsOf('900'), []);
+
+  // Overview: plain sums over active CI, problem counts by severity, history completeness per window.
+  const { overview } = panorama;
+  assert.equal(overview.active_workflows, 10);
+  assert.deepEqual(overview.problems, { critical: 1, warn: 4, info: 0, total: 5 });
+  assert.equal(overview.windows['7d'].current.cancelled, 1);
+  assert.equal(overview.windows['7d'].current.skipped, 1);
+  assert.equal(overview.windows['7d'].current.waiting, 1);
+  assert.equal(overview.windows['7d'].current.complete, true);
+  assert.equal(overview.windows['7d'].previous.total, 6);
+  assert.equal(overview.windows['30d'].current.complete, true);
+  assert.equal(overview.windows['30d'].previous.complete, false);
+  assert.match(overview.windows['7d'].summary_text, /10 个启用中的 CI 近 7 天共运行 \d+ 次/);
+  assert.equal(panorama.summary.problem_count, 5);
+});
+
+test('ci_catalog groups a CI without YAML by the events it ran for, unless it only ran on other branches', () => {
+  const wf = (id, name, file) => ({ id, name, path: `.github/workflows/${file}`, state: 'active', created_at: '2025-01-01T00:00:00Z',
+    html_url: `https://github.com/octo/hello/actions/workflows/${file}` });
+  // No YAML was read at all: Nightly runs on main, Preview only on the branch of an unmerged PR.
+  const { panorama } = runPython(BUILD_SCRIPT, {
+    now: '2026-12-21T12:00:00Z',
+    collected_since: '2026-11-01T00:00:00Z',
+    required_checks: [],
+    workflow_catalog: { schema: 1, repository: 'octo/hello', fetched: true, workflows: [wf(10, 'Nightly', 'nightly.yml'), wf(20, 'Preview', 'preview.yml')] },
+    workflow_defs: { schema: 1, default_branch: 'main', files: {}, blobs: {} },
+    runs: [
+      ciRun(11, 10, 'schedule', 'main', 'success', at(19, 18), 600),
+      ciRun(12, 10, 'workflow_dispatch', 'main', 'success', at(20, 18), 600),
+      ciRun(21, 20, 'pull_request', 'feat/new-ci', 'success', at(20), 60),
+    ],
+  });
+  const byKey = Object.fromEntries(panorama.catalog.map((w) => [w.key, w]));
+  assert.equal(byKey['10'].scenario, 'schedule');
+  assert.match(byKey['10'].trigger_text.main[0], /^没有读到 main 上的 YAML，按运行记录归类/);
+  assert.equal(byKey['20'].scenario, 'branch_only');
+  assert.match(byKey['20'].trigger_text.main[0], /^main 上没有此 YAML，只在分支上运行过/);
+});
+
+test('ci_catalog PR wait counts the first wave of runs per head commit and skips unfinished heads', () => {
+  const out = runPython(`
+from gsb.ci_catalog import _pr_wait
+from gsb.collectors import parse_ts
+p = json.load(sys.stdin)
+print(json.dumps(_pr_wait(p["runs"], parse_ts(p["since"]), parse_ts(p["until"]))))
+`, {
+    since: '2026-12-14T16:00:00Z',
+    until: '2026-12-21T16:00:00Z',
+    runs: [
+      // Head A: two runs of the push wave end 900 s after the first started; a label run 3 h later is ignored.
+      ciRun(1, 1, 'pull_request', 'feat/a', 'success', at(20, 10), 600, { sha: 'a'.repeat(40) }),
+      ciRun(2, 2, 'pull_request', 'feat/a', 'failure', at(20, 10, 1), 840, { sha: 'a'.repeat(40) }),
+      ciRun(3, 3, 'pull_request', 'feat/a', 'success', at(20, 13), 5000, { sha: 'a'.repeat(40) }),
+      ciRun(4, 4, 'pull_request', 'feat/a', 'skipped', at(20, 10, 2), 9999, { sha: 'a'.repeat(40) }),
+      // Head B: 300 s.
+      ciRun(5, 1, 'pull_request', 'feat/b', 'success', at(19, 10), 300, { sha: 'b'.repeat(40) }),
+      // Head C: still running, not counted yet. Head D: before the window. Push runs never count.
+      ciRun(6, 1, 'pull_request', 'feat/c', null, at(21, 10), null, { sha: 'c'.repeat(40) }),
+      ciRun(7, 1, 'pull_request', 'feat/d', 'success', at(10, 10), 100, { sha: 'd'.repeat(40) }),
+      ciRun(8, 1, 'push', 'main', 'success', at(20, 10), 7000, { sha: 'e'.repeat(40) }),
+    ],
+  });
+  assert.deepEqual(out, { pr_wait_p50_s: 600, pr_wait_p90_s: 840, pr_wait_samples: 2 });
+});

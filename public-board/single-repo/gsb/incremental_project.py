@@ -58,7 +58,7 @@ def _stored_ci(history, index, workflow_catalog=None):
 
 def _ci_catalog_hash(workflow_catalog, workflow_defs, required_checks):
     stable = {
-        "catalog_logic_version": 2,
+        "catalog_logic_version": 3,
         "catalog": {
             "fetched": bool((workflow_catalog or {}).get("fetched")),
             "workflows": (workflow_catalog or {}).get("workflows") or [],
