@@ -2,6 +2,7 @@ import type { Store } from '../storage/database.js';
 import { changedModelRequests } from '../models/repo.js';
 import { removeFeedbackFile } from '../feedback/storage.js';
 import { managementTurnStates, messagesChanged } from './repo.js';
+import { removeResourceFiles } from './resources.js';
 
 // What a conversation's deletion removes, in one place, used by every entry point that deletes a management
 // conversation: the console's DELETE (#56) and a channel history clean (src/channels/history-cleanup.ts). Both remove the same
@@ -38,6 +39,8 @@ export interface ConversationPurgeFacts {
   messages: string[];
   /** Feedback entries of the conversation, whose payload files are removed after the rows commit. */
   feedback: string[];
+  /** Console image attachments of the conversation, whose sealed files are removed after the rows commit (#56). */
+  resources: string[];
 }
 
 interface PurgeStep {
@@ -52,6 +55,10 @@ interface PurgeStep {
  * here is removed by both entry points at once; nothing else in the control plane deletes these rows.
  */
 export const conversationPurgeManifest: readonly PurgeStep[] = [
+  // Before the messages: a bound resource points at the message it was sent with.
+  { table: 'management_resources', run: async (store, facts) => {
+    facts.resources = (await store.pg.sql`DELETE FROM management_resources WHERE conversation_id=${facts.conversation_id} RETURNING id`).map(row => String(row.id));
+  } },
   { table: 'management_events', run: async (store, { messages }) => {
     if (messages.length) await store.pg.sql`DELETE FROM management_events WHERE message_id=ANY(${messages}::text[])`;
   } },
@@ -130,34 +137,37 @@ export async function tombstoneConversation(store: Store, id: string): Promise<b
  */
 export async function purgeConversationRows(store: Store, conversation: string, knownMessages: readonly string[] = []): Promise<ConversationPurgeFacts> {
   const found = (await store.pg.sql`SELECT id FROM management_messages WHERE conversation_id=${conversation} ORDER BY seq FOR UPDATE`).map(row => String(row.id));
-  const facts: ConversationPurgeFacts = { conversation_id: conversation, messages: [...new Set([...knownMessages, ...found])], feedback: [] };
+  const facts: ConversationPurgeFacts = { conversation_id: conversation, messages: [...new Set([...knownMessages, ...found])], feedback: [], resources: [] };
   for (const step of conversationPurgeManifest) await step.run(store, facts);
   // A turn of this process follows its message's state in memory: a message that is gone is not running.
   const states = managementTurnStates(store);
   await store.pg.afterCommit(() => { for (const message of facts.messages) states.forget(message); });
-  // A pass that runs again keeps what an earlier one still had to remove and adds what this one found: the payload and
-  // message ids are needed to remove files and the rows keyed by a message, and their own rows are gone by then.
-  const [job] = await store.pg.sql`INSERT INTO management_conversation_purges(conversation_id,state,payload_ids,message_ids) VALUES(${conversation},'pending',${facts.feedback}::text[],${facts.messages}::text[])
+  // A pass that runs again keeps what an earlier one still had to remove and adds what this one found: the payload, message
+  // and resource ids are needed to remove files and the rows keyed by a message, and their own rows are gone by then.
+  const [job] = await store.pg.sql`INSERT INTO management_conversation_purges(conversation_id,state,payload_ids,message_ids,resource_ids)
+    VALUES(${conversation},'pending',${facts.feedback}::text[],${facts.messages}::text[],${facts.resources}::text[])
     ON CONFLICT (conversation_id) DO UPDATE SET state='pending',
       payload_ids=ARRAY(SELECT DISTINCT unnest(management_conversation_purges.payload_ids || excluded.payload_ids)),
       message_ids=ARRAY(SELECT DISTINCT unnest(management_conversation_purges.message_ids || excluded.message_ids)),
+      resource_ids=ARRAY(SELECT DISTINCT unnest(management_conversation_purges.resource_ids || excluded.resource_ids)),
       next_attempt_at=now(),updated_at=now()
-    RETURNING payload_ids,message_ids`;
-  facts.feedback = (job?.payload_ids ?? []).map(String); facts.messages = (job?.message_ids ?? []).map(String);
+    RETURNING payload_ids,message_ids,resource_ids`;
+  facts.feedback = (job?.payload_ids ?? []).map(String); facts.messages = (job?.message_ids ?? []).map(String); facts.resources = (job?.resource_ids ?? []).map(String);
   return facts;
 }
 
 /**
  * Erases what a channel history clean removes from a management conversation it keeps (#56): the events and the inputs
- * of the messages created before `before`, as the retired clearManagementConversations did, and the bodies of the model
- * requests those messages made. The conversation, its bindings (`channel_sessions`, `channel_schedules`) and its newer
- * messages stay. Returns the ids of the messages it erased, for stripConversationFiles.
+ * of the messages created before `before`, the bodies of the model requests those messages made, and the attachments
+ * they bound. The conversation, its bindings (`channel_sessions`, `channel_schedules`) and its newer messages stay.
+ * Returns what stripConversationFiles has to remove from disk.
  */
-export async function stripConversationBefore(store: Store, conversation: string, before: number): Promise<string[]> {
+export async function stripConversationBefore(store: Store, conversation: string, before: number): Promise<{ turns: string[]; resources: string[] }> {
   const sql = store.pg.sql, cutoff = new Date(before);
   const messages = await sql`SELECT id,source_message FROM management_messages WHERE conversation_id=${conversation} AND created_at<${cutoff} ORDER BY seq FOR UPDATE`;
-  if (!messages.length) return [];
+  if (!messages.length) return { turns: [], resources: [] };
   const ids = messages.map(row => String(row.id)), sources = messages.map(row => String(row.source_message));
+  const resources = (await sql`DELETE FROM management_resources WHERE message_id=ANY(${ids}::text[]) RETURNING id`).map(row => String(row.id));
   await sql`DELETE FROM management_events WHERE message_id=ANY(${ids}::text[])`;
   for (const message of messages) await sql`UPDATE management_messages SET input=${JSON.stringify({ source_message: message.source_message, content: '本地保留范围已清理。' })},
     state=CASE WHEN state IN ('pending','running') THEN 'interrupted' ELSE state END WHERE id=${message.id}`;
@@ -173,34 +183,39 @@ export async function stripConversationBefore(store: Store, conversation: string
           AND (split_part(model_requests.request_ref,':',1)=f.id OR split_part(model_requests.response_ref,':',1)=f.id)))))
     RETURNING id`;
   await changedModelRequests(store, requests.map(row => row.id));
-  return ids;
+  return { turns: ids, resources };
 }
 
 /**
- * Removes from disk what stripConversationBefore erased: the trajectory files of the turns it named and the tool results
- * registered before the cutoff. What the conversation holds from at or after the cutoff stays. Never rejects; a file it
- * could not remove is audited through the store's cleanup hook and named in the result.
+ * Removes from disk what stripConversationBefore erased: the trajectory files of the turns it named, the tool results
+ * registered before the cutoff and the sealed files of the attachments those turns bound (one of those that cannot be
+ * removed is logged with its id by removeResourceFiles). What the conversation holds from at or after the cutoff stays.
+ * Never rejects; a file it could not remove is audited through the store's cleanup hook and named in the result.
  */
-export async function stripConversationFiles(store: Store, conversation: string, turns: readonly string[], before: number): Promise<string[]> {
-  return store.trajectories.removeBefore({ conversation_id: conversation, before: new Date(before), turns });
+export async function stripConversationFiles(store: Store, conversation: string, stripped: { turns: readonly string[]; resources: readonly string[] }, before: number): Promise<string[]> {
+  const failed = await store.trajectories.removeBefore({ conversation_id: conversation, before: new Date(before), turns: stripped.turns });
+  removeResourceFiles(store, stripped.resources);
+  return failed;
 }
 
 /** Removes what a purged conversation left outside its rows. Throws when something of it is still there. */
-export async function purgeConversationFiles(store: Store, conversation: string, feedback: readonly string[]): Promise<void> {
+export async function purgeConversationFiles(store: Store, conversation: string, feedback: readonly string[], resources: readonly string[] = []): Promise<void> {
   // Never rejects: a file it cannot remove is audited through the store's cleanup hook and named in what it returns.
   const failed = await store.trajectories.remove({ conversation_id: conversation });
   for (const id of feedback) removeFeedbackFile(store, id);
+  const files = removeResourceFiles(store, resources);
   // A file whose removal failed, or one written after the purge, still has its row; the removal reports the files it
   // could not remove whose rows are gone. Either way the job is not done.
   const [left] = await store.pg.sql`SELECT (SELECT count(*) FROM trajectory_files WHERE conversation_id=${conversation})
     + (SELECT count(*) FROM tool_result_files WHERE conversation_id=${conversation}) AS files`;
-  if (failed.length || Number(left?.files ?? 0) > 0) throw new Error('conversation_files_not_removed' + (failed.length ? ': ' + failed.join('; ') : ''));
+  if (failed.length || files.failed || Number(left?.files ?? 0) > 0) throw new Error('conversation_files_not_removed' + (failed.length ? ': ' + failed.join('; ') : ''));
 }
 
 /** How many rows of a purged conversation's derived content are still there: every table of the manifest, by its own key. */
 async function conversationContentLeft(store: Store, conversation: string, messages: readonly string[]): Promise<number> {
   const [left] = await store.pg.sql`SELECT
     (SELECT count(*) FROM management_messages WHERE conversation_id=${conversation})
+    + (SELECT count(*) FROM management_resources WHERE conversation_id=${conversation})
     + (SELECT count(*) FROM management_events WHERE message_id=ANY(${messages}::text[]))
     + (SELECT count(*) FROM service_harness_sessions WHERE split_part(turn_id,':',1)=ANY(${messages}::text[]))
     + (SELECT count(*) FROM service_harness_events WHERE session_id IN (SELECT id FROM service_harness_sessions WHERE split_part(turn_id,':',1)=ANY(${messages}::text[])))
@@ -229,7 +244,7 @@ export async function settleConversationPurge(store: Store, conversation: string
     // A writer that outlived the purge (a turn of another process, or one the deletion could not wait for) puts rows
     // back after it: they go again here, and the job is done only when nothing of the conversation is left.
     const facts = await store.pg.transaction(() => purgeConversationRows(store, conversation, (job.message_ids ?? []).map(String)));
-    await purgeConversationFiles(store, conversation, facts.feedback);
+    await purgeConversationFiles(store, conversation, facts.feedback, facts.resources);
     if (await conversationContentLeft(store, conversation, facts.messages)) throw new Error('conversation_content_not_purged');
     await sql`UPDATE management_conversation_purges SET state='completed',last_error=NULL,updated_at=now() WHERE conversation_id=${conversation}`;
   } catch (error) {

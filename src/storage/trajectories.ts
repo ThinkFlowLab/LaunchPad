@@ -53,6 +53,28 @@ interface Handle {
 }
 
 const sha256 = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
+/** An inline image, as a model request carries it: a base64 data URL. */
+const inlineImageData = /^data:image\/[a-z0-9.+-]+;base64,/i;
+/**
+ * The same JSON with every inline image payload replaced by a placeholder (#56): the bytes of a picture a model was
+ * shown stay in the sealed store they came from and never enter a trajectory. A value with no payload is returned as
+ * it was, so a request without images is recorded byte for byte.
+ */
+export function withoutImagePayloads<T>(value: T): T {
+  if (typeof value === 'string') return (inlineImageData.test(value) ? '[image]' : value) as T;
+  if (Array.isArray(value)) {
+    let changed = false;
+    const next = value.map(item => { const out = withoutImagePayloads(item); if (out !== item) changed = true; return out; });
+    return (changed ? next : value) as T;
+  }
+  if (value && typeof value === 'object') {
+    let changed = false;
+    const next: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(value as Record<string, unknown>)) { const out = withoutImagePayloads(item); if (out !== item) changed = true; next[key] = out; }
+    return (changed ? next : value) as T;
+  }
+  return value;
+}
 /** A path segment from an id: letters, digits, "_" and "-" only, never "." or "..". */
 export const segment = (value: unknown) => String(value ?? '').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 120) || '_';
 const refPattern = /^([a-f0-9]{16}):(\d+):(\d+):([a-f0-9]{64})$/;
@@ -235,10 +257,10 @@ export class Trajectories {
    * The caller has already removed the credentials registered for this run.
    */
   appendModelRequest(scope: TrajectoryScope, id: string, body: Record<string, any>): string {
-    const handle = this.handle(scope), hasMessages = Array.isArray(body.messages), messages: any[] = hasMessages ? body.messages : [];
+    const recorded = withoutImagePayloads(body), handle = this.handle(scope), hasMessages = Array.isArray(recorded.messages), messages: any[] = hasMessages ? recorded.messages : [];
     const hashes = hasMessages ? messages.map(message => sha256(JSON.stringify(message))) : [], last = handle.lastRequest;
     const delta = hasMessages && !!last && last.depth < maxRequestDepth && last.hashes.length <= hashes.length && last.hashes.every((hash, i) => hash === hashes[i]);
-    const data = delta ? { previous: last!.ref, from: last!.hashes.length, body: { ...body, messages: messages.slice(last!.hashes.length) } } : { body };
+    const data = delta ? { previous: last!.ref, from: last!.hashes.length, body: { ...recorded, messages: messages.slice(last!.hashes.length) } } : { body: recorded };
     const ref = this.append(scope, 'model_request', id, { ...data, body: this.clean(data.body) });
     // append() may have replaced a broken handle; the chain state belongs to the file the line went to.
     const target = this.handles.get(parseRef(ref).file);
@@ -248,7 +270,7 @@ export class Trajectories {
 
   /** A model response, redacted like its request: the model can repeat what a tool printed. */
   appendModelResponse(scope: TrajectoryScope, id: string, value: unknown): string {
-    return this.append(scope, 'model_response', id, this.clean(value));
+    return this.append(scope, 'model_response', id, this.clean(withoutImagePayloads(value)));
   }
 
   /** The full body of a model request written by appendModelRequest. */

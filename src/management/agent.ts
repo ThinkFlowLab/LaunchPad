@@ -44,6 +44,7 @@ import { formatReplyTargetObservation, replyTargetTool, replyTargetToolName, typ
 import { sameRepositoryName } from './repository-name.js';
 import { managementTurnStates, messageEvents, messagesChanged, setMessageState } from './repo.js';
 import { conversationDeleted, purgeConversationRows, settleConversationPurge, tombstoneConversation } from './purge.js';
+import { attachmentToolNames, attachmentTools, attachmentsOf, bindResources, hasBoundResources, ManagementAttachmentTurn, withAttachments } from './resources.js';
 import { oldRow, oldRows } from '../tasks/repo/shape.js';
 import type { Queryable } from '../db/database.js';
 import {
@@ -243,15 +244,20 @@ export class ManagementAgent {
     // Old facts are hidden after any authorization revision. A persistent conversation never restores removed access.
     const [,revision]=this.fence(row,scoped),current=revision[0]!;
     // Messages, events and the conversation's activity from one snapshot, so they agree.
-    const {messages,events,conversation}=await this.store.pg.transaction(async sql=>({
-      messages:oldRows(await sql`SELECT id,conversation_id,source_message,input,state,authorization_revision,created_at,updated_at,input_hash
-        FROM management_messages WHERE conversation_id=${id} AND authorization_revision=${current} ORDER BY seq DESC LIMIT 100`).reverse(),
-      events:oldRows(await sql`SELECT e.sequence,e.message_id,e.type,e.data,e.created_at FROM management_events e JOIN management_messages m ON m.id=e.message_id
-        WHERE m.conversation_id=${id} AND m.authorization_revision=${current} AND e.sequence>${after} ORDER BY e.sequence LIMIT 100`),
-      conversation:await conversationView(sql,id,current),
-    }),{isolation:'repeatable read',readOnly:true});
+    const {messages,events,conversation,attachments}=await this.store.pg.transaction(async sql=>{
+      const messages=oldRows(await sql`SELECT id,conversation_id,source_message,input,state,authorization_revision,created_at,updated_at,input_hash
+        FROM management_messages WHERE conversation_id=${id} AND authorization_revision=${current} ORDER BY seq DESC LIMIT 100`).reverse();
+      return {
+        messages,
+        events:oldRows(await sql`SELECT e.sequence,e.message_id,e.type,e.data,e.created_at FROM management_events e JOIN management_messages m ON m.id=e.message_id
+          WHERE m.conversation_id=${id} AND m.authorization_revision=${current} AND e.sequence>${after} ORDER BY e.sequence LIMIT 100`),
+        conversation:await conversationView(sql,id,current),
+        // What each message binds, from the same snapshot (#56).
+        attachments:await attachmentsOf(sql,messages.map(m=>String(m.id))),
+      };
+    },{isolation:'repeatable read',readOnly:true});
     return {conversation_id:id,scope:row.scope,conversation,title_pending:this.titling.get(id)===scoped.authorization_revision,
-      messages:messages.map(m=>({...m,input:JSON.parse(String(m.input))})),events:events.map(e=>({...e,data:JSON.parse(String(e.data))})),next_after:Number(events.at(-1)?.sequence??after),has_more:events.length===100};
+      messages:messages.map(m=>withAttachments(m,attachments)),events:events.map(e=>({...e,data:JSON.parse(String(e.data))})),next_after:Number(events.at(-1)?.sequence??after),has_more:events.length===100};
   }
   /** Reverse-paged turn history (#1489): fetches only the requested page of messages and their events from one snapshot. */
   async historyPage(actor:ActorContext,id:string,options:{before?:number;limit?:number}={}):Promise<Json>{
@@ -271,7 +277,8 @@ export class ManagementAgent {
       const rawEvents=messageIds.length?oldRows(await sql`SELECT sequence,message_id,type,data,created_at FROM management_events
         WHERE message_id=ANY(${messageIds}) ORDER BY sequence`):[];
       // The conversation's activity is read in the same snapshot as its messages, so the two agree.
-      return {latest:Number(latestRow?.latest_sequence??0),rawMessages,rawEvents,conversation:await conversationView(sql,id,current)};
+      return {latest:Number(latestRow?.latest_sequence??0),rawMessages,rawEvents,conversation:await conversationView(sql,id,current),
+        attachments:await attachmentsOf(sql,messageIds)};
     },{isolation:'repeatable read',readOnly:true});
     const {rawMessages,rawEvents,conversation}=page;
     const hasOlder=rawMessages.length>limit;
@@ -288,7 +295,7 @@ export class ManagementAgent {
       scope:row.scope,
       conversation,
       title_pending:this.titling.get(id)===scoped.authorization_revision,
-      messages:rawMessages.map(({_rowid,...m})=>({...m,input:JSON.parse(String(m.input))})),
+      messages:rawMessages.map(({_rowid,...m})=>withAttachments(m,page.attachments)),
       events,
       has_older:hasOlder,
       oldest_cursor:oldestCursor,
@@ -429,6 +436,8 @@ export class ManagementAgent {
     const previous=oldRows(await sql`SELECT id,input,state,source_message,created_at FROM management_messages WHERE conversation_id=${conversation}
       AND authorization_revision=${revision[0]!} AND id<>${message} ORDER BY seq DESC LIMIT 20`).reverse();
     const ids=previous.map(m=>String(m.id)),sources=[conversation,'console:conversation:'+conversation];
+    // What this message and each earlier round bind, by id and display name: the model reads the bytes through the tool.
+    const attachments=await attachmentsOf(sql,[...ids,message]);
     // Each earlier round's progress messages and last reply, and the commands it started, in three reads.
     const events=ids.length?oldRows(await sql`SELECT DISTINCT ON (message_id,type,CASE WHEN type='message' THEN sequence END) message_id,type,data FROM management_events
       WHERE message_id=ANY(${ids}) AND type IN ('message','reply') ORDER BY message_id,type,CASE WHEN type='message' THEN sequence END,sequence DESC`):[];
@@ -439,6 +448,7 @@ export class ManagementAgent {
     const history=previous.map((m,index)=>{
       const own=events.filter(e=>e.message_id===m.id),sent=own.filter(e=>e.type==='message').map(e=>String(JSON.parse(String(e.data)).text??''));
       return {request:JSON.parse(String(m.input)),source:messageSourceKind(m.source_message),state:m.state,created_at:m.created_at,
+        ...(attachments.get(String(m.id))?.length?{attachments:attachments.get(String(m.id))}:{}),
         ...(incomingHistory?{incoming_messages:incoming[index]!}:{}),
         ...(sent.length?{progress_messages:sent.map(text=>text.slice(0,1000))}:{}),
         reply:own.find(e=>e.type==='reply')?.data as string|undefined,
@@ -451,7 +461,8 @@ export class ManagementAgent {
     // Where this message came from (#1360), judged by the message itself: a private chat's conversation can go on in the console.
     const kind=messageSourceKind(source);
     const messageSource={kind,...(kind==='web_console'?{}:await this.sourceNames?.(conversation,String(source)))};
-    const context={scope:row.scope,request,message_source:messageSource,history,source_message:source};
+    const context={scope:row.scope,request,message_source:messageSource,history,source_message:source,
+      ...(attachments.get(message)?.length?{attachments:attachments.get(message)}:{})};
     const projected=await this.sourceContext?.(conversation,context)??context,projectedHistory=projected.history as Json[];
     let omitted=0;while(projectedHistory.length>1&&Buffer.byteLength(JSON.stringify(projectedHistory))>historyBytes){projectedHistory.shift();omitted++;}
     return {...projected,...(omitted?{earlier_rounds_omitted:omitted}:{})};
@@ -469,8 +480,12 @@ export class ManagementAgent {
         summary:{type:'object'},
       },['id','type','title','breadcrumb'])]},
     },['project_id','board_revision']);
-    validate(obj({source_message:{...str,maxLength:240},content:{...str,maxLength:16000},board_context:boardContextSchema,query:managementTools[0]!.function.parameters,command:managementTools[1]!.function.parameters},['source_message']),input);
+    // The images a console message binds are named by id only; their limits are checked where they are bound.
+    validate(obj({source_message:{...str,maxLength:240},content:{...str,maxLength:16000,minLength:0},board_context:boardContextSchema,query:managementTools[0]!.function.parameters,command:managementTools[1]!.function.parameters,
+      attachments:{type:'array',items:{type:'string',minLength:1,maxLength:120}}},['source_message']),input);
     if([input.content,input.query,input.command].filter(v=>v!==undefined).length!==1)fail(400,'one_management_input_required');
+    // A message carries words, a query or a command; only a message that binds console images may carry no words at all.
+    if(input.content!==undefined&&!String(input.content).trim()&&!(Array.isArray(input.attachments)&&input.attachments.length))fail(400,'one_management_input_required');
     const {actor,row}=await this.conversation(base,conversationId);
     if(input.board_context!==undefined){
       const bc=input.board_context as Record<string,unknown>;
@@ -499,9 +514,12 @@ export class ManagementAgent {
     // that is going away (#56): the insert waits for a deletion in progress and then finds nothing to write to.
     const inserted=await this.store.pg.transaction(async tx=>{
       if(!(await tx`SELECT 1 FROM management_conversations WHERE id=${conversationId} AND deleted_at IS NULL FOR SHARE`).length)return fail(404,'conversation_not_found');
-      return await tx`INSERT INTO management_messages(id,conversation_id,source_message,input,state,authorization_revision,created_at,updated_at,input_hash)
+      const rows=await tx`INSERT INTO management_messages(id,conversation_id,source_message,input,state,authorization_revision,created_at,updated_at,input_hash)
         VALUES(${id},${conversationId},${String(input.source_message)},${JSON.stringify(input)},${deferred?'queued':'pending'},${actor.authorization_revision},${time},${time},${inputHash})
         ON CONFLICT (conversation_id,source_message) DO NOTHING RETURNING id`;
+      // What the message binds is bound in the message's own transaction: a refusal takes the message with it (#56).
+      if(rows.length)await bindResources(tx,actor.principal_id,conversationId,String(rows[0]!.id),Array.isArray(input.attachments)?input.attachments as string[]:[]);
+      return rows;
     });
     if(!inserted.length)return (await replay())!;
     await messagesChanged(this.store,[id]);
@@ -722,6 +740,11 @@ export class ManagementAgent {
     const repositories=new ServiceRepositories(this.store,new Redactor(),guard,resolveAuthorizedRepository,()=>githubReadScopes(JSON.parse(serviceRole(this.store,managementAssistant)!.permissions)),this.service.githubUrl);
     let modelImageInput=true;
     const media=await this.mediaTurn?.(actor,conversation,input,computer,()=>{assertCurrent(actor);conversationNow();},()=>modelImageInput);
+    // Console image attachments (#56): a turn may show its model what the person bound to a message of this conversation.
+    const attachmentTurn=new ManagementAttachmentTurn(this.store,conversation,actor.principal_id,()=>{assertCurrent(actor);conversationNow();},()=>modelImageInput);
+    const attachmentsOffered=await hasBoundResources(this.store.pg.sql,conversation,actor.principal_id);
+    // The harness takes the images a tool queued for the next model request: a Feishu turn's and a console message's alike.
+    const toolImages=(media||attachmentsOffered)?{takeToolImages:(name:string,observation:unknown)=>[...(media?.takeToolImages(name,observation)??[]),...(attachmentsOffered?attachmentTurn.takeToolImages(name,observation):[])]}:undefined;
     const schedules=readOnly?undefined:await this.conversationSchedules?.(actor,conversation);
     const groupTimers=readOnly?undefined:await this.groupSchedules?.(actor);
     const subscriptions=readOnly?undefined:await this.conversationSubscriptions?.(actor,conversation);
@@ -781,7 +804,7 @@ export class ManagementAgent {
     // Web page reading whenever the deployment has a reader, on the same terms as search.
     const readService=webReadService();
     const webRead=!readOnly&&readService?new WebReadTurn({service:readService,owner:'person:'+actor.principal_id,signal,redact:value=>publicContent(value,configuredRedactor(this.store))}):null;
-    const rawTools=[readToolResult,...managementTools,...offeredProjectToolTools,...(permitsManagement(permissions(),'project.update',true)?[startRepositoryTool]:[]),...(deciding?[startRequestsTool]:[]),...(schedules?[conversationScheduleTool]:[]),...(groupTimers?[groupScheduleTool]:[]),...(subscriptions?[managementConversationSubscriptionTool]:[]),...ownTaskTools,...serviceRepositoryTools,...(canCheckout()?[checkoutRepositoryTool]:[]),...(nativeServiceSkills||!activeReadSkillTool?[]:[activeReadSkillTool]),...(cardTurn?[makeFeishuCardTool(!!replyTarget)]:[]),...(replyTarget?[replyTargetTool]:[]),...(permitsTool(permissions(),'github_write')?[scopedGithubWriteTool]:[]),...(computerOffered?assistantComputerTools:[]),...(media?mediaTools.filter(t=>computerOffered||!computerMediaTools.has(t.function.name)):[]),...(feedbackEnabled?[submitFeedbackTool]:[]),...(webSearch?[webSearchTool]:[]),...(webRead?[webReadTool]:[]),...(backgroundTurn?[]:[replyTarget?feishuSendMessageTool:sendMessageTool])];
+    const rawTools=[readToolResult,...managementTools,...offeredProjectToolTools,...(permitsManagement(permissions(),'project.update',true)?[startRepositoryTool]:[]),...(deciding?[startRequestsTool]:[]),...(schedules?[conversationScheduleTool]:[]),...(groupTimers?[groupScheduleTool]:[]),...(subscriptions?[managementConversationSubscriptionTool]:[]),...ownTaskTools,...serviceRepositoryTools,...(canCheckout()?[checkoutRepositoryTool]:[]),...(nativeServiceSkills||!activeReadSkillTool?[]:[activeReadSkillTool]),...(cardTurn?[makeFeishuCardTool(!!replyTarget)]:[]),...(replyTarget?[replyTargetTool]:[]),...(permitsTool(permissions(),'github_write')?[scopedGithubWriteTool]:[]),...(computerOffered?assistantComputerTools:[]),...(media?mediaTools.filter(t=>computerOffered||!computerMediaTools.has(t.function.name)):[]),...(attachmentsOffered?attachmentTools:[]),...(feedbackEnabled?[submitFeedbackTool]:[]),...(webSearch?[webSearchTool]:[]),...(webRead?[webReadTool]:[]),...(backgroundTurn?[]:[replyTarget?feishuSendMessageTool:sendMessageTool])];
     const tools=readOnly?rawTools.filter(t=>READ_ONLY_MANAGEMENT_SUBSCRIPTION_TOOLS.has(t.function.name)):rawTools;
     // Only a timer or event subscription turn may end silently, and only through stay_silent (#489); own tasks never get the tool.
     const turnTools=backgroundTurn?[...tools,staySilentTool]:tools;let silence:string|undefined;
@@ -874,6 +897,7 @@ export class ManagementAgent {
         }
         else if(name==='read_tool_result')result=await resultFiles.read(args);
         else if(media&&mediaTools.some(t=>t.function.name===name))result=await media.execute(name,args);
+        else if(attachmentToolNames.has(name)){if(!attachmentsOffered)fail(403,'tool_not_allowed');result=await attachmentTurn.execute(name,args);}
         else if(serviceRepositoryTools.some(t=>t.function.name===name))result=await repositories.execute(name,args);
         else if(name===checkoutRepositoryName){if(!canCheckout())fail(403,'tool_not_allowed');result=await executeCheckoutRepository({store:this.store,redactor,guard,resolveRepository:resolveAuthorizedRepository,scopes:()=>githubReadScopes(permissions()),computer,gitCache:this.service.gitCache,apiUrl:this.service.githubUrl},args);if(args&&typeof args==='object'&&(args.pull_request||args.pr||args.ref||args.branch))untrustedCheckout=true;}
         else if(name==='github_write'){if(!permitsTool(permissions(),'github_write'))fail(403,'tool_not_allowed');result=await write(args);}
@@ -951,7 +975,7 @@ export class ManagementAgent {
         const secretProjects=readOnly?[]:managementSecretsProjects();
         const system = managementSystemPrompt({
           githubWrite: !readOnly && permitsTool(permissions(), 'github_write'),
-          timer, eventSubscription, media: !!media, incoming: !!incoming, schedules: !!schedules, groupTimers: !!groupTimers, subscriptions: !!subscriptions,
+          timer, eventSubscription, media: !!media, attachments: attachmentsOffered, incoming: !!incoming, schedules: !!schedules, groupTimers: !!groupTimers, subscriptions: !!subscriptions,
           cardTurn: !!cardTurn, replyTarget: !!replyTarget,
           computerOffered: !readOnly && computerOffered, sshTargets, secretProjects, projectTools: !readOnly && offeredProjectToolTools.length > 0,
           skills: resolvedSkills.skills, nativeServiceSkills, feedbackEnabled, administratorPrompt,
@@ -984,7 +1008,7 @@ export class ManagementAgent {
                   assistantSsh:{...managementSshProvider,subject:managementSshProvider.subject+':own:'+input.scope,verify:input.check,live:()=>managementSshProvider.live()&&!ownTaskStopped(this.store,input.scope)},
                   assistantSecrets:{...managementSecretsProvider,subject:managementSecretsProvider.subject+':own:'+input.scope,verify:input.check,live:()=>managementSecretsProvider.live()&&!ownTaskStopped(this.store,input.scope)},
                 }:{}),
-                execute:async(name,args)=>execute(name,args,'harness:'+randomId(),input.scope)} as import('../agent/runtime.js').AgentSpec<string>,services,role!,computer,conversation+':'+fence+':'+input.scope,media)};
+                execute:async(name,args)=>execute(name,args,'harness:'+randomId(),input.scope)} as import('../agent/runtime.js').AgentSpec<string>,services,role!,computer,conversation+':'+fence+':'+input.scope,toolImages)};
             // The request context, rebuilt after its source changed (an edited message).
             const currentContext=async()=>{replyTarget?.reset();cardTurn?.reset();const liveSsh=!readOnly&&computerOffered?managementSshTargets().map(toAssistantSshTarget):[];const liveSecrets=readOnly?[]:managementSecretsProjects();return JSON.stringify({...await this.context(base,conversation,id,input.content),...(input.board_context?{board_context:input.board_context}:{}),...(readOnly?{}:await pendingRequests()),...(liveSsh.length?{ssh_targets:liveSsh}:{}),...(liveSecrets.length?{secret_projects:secretProjectsContext(liveSecrets)}:{}),recent_tool_results:await resultFiles.recent()});};
             // On a steering driver (Pi) the turn streams its text, merges messages that arrive meanwhile, starts again after an
@@ -995,7 +1019,7 @@ export class ManagementAgent {
               incoming,merged:batch=>{mustReply||=batch.direct;},source:{version:()=>sourceVersion,prompt:currentContext,seen:contextVersion},...(backgroundTurn?{silence:quiet}:{}),
               progress:piSteps.record,resume:resumed,pausable:!backgroundTurn};
             let message:string;
-            try{message=await serviceHarnessTurn({...turnSpec,execute:async(name,args)=>execute(name,args,'harness:'+randomId())} as import('../agent/runtime.js').AgentSpec<string>,services,role!,computer,conversation+':'+fence,media,control);}
+            try{message=await serviceHarnessTurn({...turnSpec,execute:async(name,args)=>execute(name,args,'harness:'+randomId())} as import('../agent/runtime.js').AgentSpec<string>,services,role!,computer,conversation+':'+fence,toolImages,control);}
             finally{piSteps.close();}
             // Inputs the answer did not take in are queued again before the turn completes, so they keep their place in the chat.
             await guard();await incoming?.finish();

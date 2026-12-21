@@ -167,6 +167,20 @@ async function body(req: IncomingMessage, limit: number): Promise<{ bytes: Buffe
 function respond(res: ServerResponse, status: number, value: Json): void {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(value));
 }
+/**
+ * The rest of a body that was answered before it was read (#56): what the client still sends is dropped as it arrives and
+ * never kept, so the answer reaches it and the connection stays usable. A client that keeps sending past the grace period
+ * loses its connection; destroying a socket a client is still writing to would reset it and take the answer with it.
+ */
+function dropRestOfBody(req: IncomingMessage, res: ServerResponse, graceMs = 5000): void {
+  if (req.readableEnded || req.destroyed) return;
+  const discard = () => {};
+  const stop = () => { clearTimeout(timer); req.off('data', discard); };
+  const timer = setTimeout(() => { stop(); res.socket?.destroy(); }, graceMs);
+  timer.unref?.();
+  req.on('data', discard);
+  req.once('end', stop); req.once('close', stop); req.once('error', stop);
+}
 // The notes-volume half of readiness: the volumes the manager still owns for repositories this deployment no longer has,
 // with their count, their oldest age and the tiers that decide when the deployment reports itself unhealthy (#771).
 async function notesReport(store: Store, options: Options): Promise<ReclaimReport> {
@@ -519,6 +533,49 @@ export function createControlPlane(options: Options, security: { trustedProxies?
         // The deletion answers with no content, and so does a repeated one: what it removed is not something the answer
         // has to repeat. An unhandled route is not a deletion.
         if (!(await managementApi.api(managementActor, method, url, {}))) fail(404, 'conversation_not_found');
+        res.writeHead(204); res.end();
+      }, managementActor.principal_id, digest(sessionToken(req)));
+      return;
+    }
+    // Console image attachments (#56): an upload's body is the image itself and a read answers with the bytes, so both
+    // are answered before the generic JSON body read; the session, Origin and CSRF checks above still decide who may ask.
+    const resourceUpload = method === 'POST' ? /^\/api\/management\/conversations\/([a-f0-9]+)\/resources$/.exec(path) : null;
+    const resourceRead = /^\/api\/management\/resources\/([a-zA-Z0-9_-]{2,120})$/.exec(path);
+    if (resourceUpload || resourceRead && (method === 'GET' || method === 'DELETE')) {
+      if (!user) return fail(401, 'login_required');
+      if (githubIdentity && await githubIdentity.renewIfLapsed(user.id)) user = actor(store, req);
+      const managementActor = resolveActor(store, sessionToken(req), { channel: 'web' });
+      await store.withAuthorizationGuard(() => assertCurrent(managementActor), async () => {
+        if (resourceUpload) {
+          // The display name travels in the query (UTF-8) or in X-Filename; it is only ever shown, never a path.
+          const filename = url.searchParams.get('filename') ?? String(req.headers['x-filename'] ?? '');
+          req.setTimeout(0); res.setTimeout(0);
+          try { respond(res, 201, await managementApi.uploadResource(managementActor, resourceUpload[1]!, filename, req)); }
+          catch (error) {
+            // The body passed the 10 MiB cap and was left unread: the answer goes out now and the rest is dropped. A
+            // refusal that read the whole body (an image too large in pixels) carries its reason in `detail`, and
+            // dropping is then a no-op.
+            if (!(error instanceof HttpError && error.code === 'attachment_too_large')) throw error;
+            respond(res, 413, { error: error.code, ...(error.detail ? { detail: error.detail } : {}) });
+            dropRestOfBody(req, res);
+          }
+          return;
+        }
+        if (method === 'GET') {
+          const { data, mime, name, inline } = await managementApi.resourceBytes(managementActor, resourceRead![1]!);
+          // The display name may be in any script: a header carries ASCII, so the real name travels in filename* (RFC 5987).
+          const fallback = name.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_');
+          const encoded = encodeURIComponent(name).replace(/['()*]/g, character => '%' + character.charCodeAt(0).toString(16).toUpperCase());
+          res.writeHead(200, {
+            'Content-Type': mime, 'Content-Length': data.length,
+            'Content-Disposition': `${inline ? 'inline' : 'attachment'}; filename="${fallback}"; filename*=UTF-8''${encoded}`,
+            'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff',
+            'Referrer-Policy': 'no-referrer', 'Cross-Origin-Resource-Policy': 'same-origin',
+          });
+          res.end(data);
+          return;
+        }
+        await managementApi.removeResource(managementActor, resourceRead![1]!);
         res.writeHead(204); res.end();
       }, managementActor.principal_id, digest(sessionToken(req)));
       return;

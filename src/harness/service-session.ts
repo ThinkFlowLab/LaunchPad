@@ -68,7 +68,7 @@ const sourceEdited='service_turn_source_edited';
 
 /** Non-project assistants connect to the same drivers, using the conversation owner's computer, never a random project. */
 export async function serviceHarnessTurn(
- spec:AgentSpec<string>,services:AgentServices,role:Row,computer:AssistantComputer|undefined,scope:string,media?:MediaTurn,control?:ServiceTurnControl,
+ spec:AgentSpec<string>,services:AgentServices,role:Row,computer:AssistantComputer|undefined,scope:string,media?:Pick<MediaTurn,'takeToolImages'>,control?:ServiceTurnControl,
 ):Promise<string>{
  if(!computer)return stop('harness_environment_required','waiting_environment','所选 Harness 需要助手会话运行环境。');
  const driver=roleHarness(String(role.harness)),digest=(v:string)=>createHash('sha256').update(v).digest('hex');

@@ -1,9 +1,10 @@
-import type { ServerResponse } from 'node:http';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { ActorContext } from '../identity/authorization.js';
 import { assertCurrent } from '../identity/authorization.js';
 import { fail, fields, HttpError, randomId, type Json } from '../core/security.js';
 import { ManagementService } from './service.js';
 import { ManagementAgent } from './agent.js';
+import { createResource, deleteResource, readResourceBytes } from './resources.js';
 import { retiredApi } from '../app/retired.js';
 import { readManagerPrompt } from '../dispatch/settings.js';
 import { managerView } from '../dispatch/api.js';
@@ -67,6 +68,23 @@ export class ManagementApi {
     }
     retiredApi(url);
     return fail(404,'management_endpoint_not_found');
+  }
+  /**
+   * The console's image attachments (#56). Their routes carry the image itself (an upload) or answer with it, so
+   * src/server.ts answers them before the generic JSON body read; the session, Origin and CSRF checks still decide who
+   * may ask, and each one reads only what its own principal uploaded.
+   */
+  async uploadResource(actor: ActorContext, conversation: string, filename: string, req: IncomingMessage): Promise<Json> {
+    assertCurrent(actor);
+    return createResource(this.service.store, actor.principal_id, conversation, { req, filename });
+  }
+  async resourceBytes(actor: ActorContext, id: string): Promise<{ data: Buffer; mime: string; name: string; inline: boolean }> {
+    assertCurrent(actor);
+    return readResourceBytes(this.service.store, actor.principal_id, id);
+  }
+  async removeResource(actor: ActorContext, id: string): Promise<void> {
+    assertCurrent(actor);
+    return deleteResource(this.service.store, actor.principal_id, id);
   }
   async stream(actor:ActorContext,url:URL,res:ServerResponse):Promise<void>{
     const match=/^\/api\/management\/conversations\/([a-f0-9]+)\/events$/.exec(url.pathname);if(!match)fail(404,'not_found');

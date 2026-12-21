@@ -59,6 +59,8 @@ export class Store {
   readonly trajectories: Trajectories;
   // Encrypted Feishu attachment bytes beside `path` (temp dir inside trajectories root for :memory: stores).
   readonly channelResourcesDir: string;
+  // Encrypted management-assistant console attachment bytes beside `path`, named by their id alone (#56).
+  readonly managementResourcesDir: string;
   // Encrypted Feishu interactive card specs beside `path` (temp dir inside trajectories root for :memory: stores).
   readonly channelCardsDir: string;
   // Plaintext gzipped role feedback payloads beside `path` (temp dir inside trajectories root for :memory: stores).
@@ -100,6 +102,7 @@ export class Store {
     this.trajectories = new Trajectories(this.pg, { id: () => engineInstance(this).id, orphaned: owners => orphanedOwners(this, owners) },
       path === ':memory:' ? null : join(dirname(path), 'trajectories'), undefined, value => configuredRedactor(this).clean(value));
     this.channelResourcesDir = path === ':memory:' ? join(this.trajectories.root, '.channel-resources') : join(dirname(path), 'channel-resources');
+    this.managementResourcesDir = path === ':memory:' ? join(this.trajectories.root, '.management-resources') : join(dirname(path), 'management-resources');
     this.channelCardsDir = path === ':memory:' ? join(this.trajectories.root, '.channel-cards') : join(dirname(path), 'channel-cards');
     this.feedbackDir = path === ':memory:' ? join(this.trajectories.root, '.feedback') : join(dirname(path), 'feedback');
     this.caretakingDir = path === ':memory:' ? join(this.trajectories.root, '.caretaking') : join(dirname(path), 'caretaking');

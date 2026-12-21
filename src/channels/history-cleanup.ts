@@ -25,7 +25,7 @@ export async function cleanupChannelHistory(store: Store, id: string, before: nu
   // back, and files of kept messages/conversations must not disappear with it.
   const removedConversations = new Set<string>();
   const purgedConversations = new Set<string>();
-  const strippedConversations = new Map<string, string[]>();
+  const strippedConversations = new Map<string, { turns: string[]; resources: string[] }>();
   let removedResources: string[] = [];
   await channelTransaction(store, async () => {
     const chat = await channelGet(store, 'SELECT * FROM channel_chats WHERE id=? AND revision=? FOR UPDATE', id, revision);
@@ -87,7 +87,7 @@ export async function cleanupChannelHistory(store: Store, id: string, before: nu
   await Promise.all([...purgedConversations].map(conversation => settleConversationPurge(store, conversation)));
   // What the kept conversations held from before the cutoff goes from disk too; a file that cannot be removed is
   // audited through the store's cleanup hook.
-  await Promise.all([...strippedConversations].map(([conversation, turns]) => stripConversationFiles(store, conversation, turns, before)));
+  await Promise.all([...strippedConversations].map(([conversation, stripped]) => stripConversationFiles(store, conversation, stripped, before)));
   // A failure here is audited after the rows committed, the same way a project deletion records files it could not remove (#771).
   await Promise.all([...removedConversations].map(async conversation => {
     try { await store.trajectories.remove({ conversation_id: conversation }); }

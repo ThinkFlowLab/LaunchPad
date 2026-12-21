@@ -30,6 +30,7 @@ import { WorkspaceCleanup } from './projects/workspace-cleanup.js';
 import { StorageReport } from './app/storage.js';
 import { RetentionCleanup } from './storage/retention.js';
 import { recoverConversationPurges } from './management/purge.js';
+import { sweepExpiredManagementResources } from './management/resources.js';
 import { commandTimeoutLimit } from './agent/command.js';
 import { AgentToolManager, AgentToolsAutoInstaller, DEFAULT_AGENT_TOOLS_ROOT } from './harness/agent-tools.js';
 import { agentToolsRetainCount } from './app/agent-tools.js';
@@ -153,9 +154,19 @@ const reclaimer = new NotesReclaimer(store, projects, {
 const reclaimTimer = setInterval(() => void reclaimer.sweep().catch(error => console.error('[reclaim] sweep failed:', error)), 5 * 60_000);
 void reclaimer.sweep().catch(error => console.error('[reclaim] first sweep failed:', error));
 // A conversation purge whose files could not be removed when it ran is retried here, not only at the next start (#56).
+// Console uploads that were never sent leave their row and their sealed file behind after a day: swept at the start and
+// on the same five-minute pass (#56). Only counts are logged; a file it could not remove is counted, never raised.
+const runResourceSweep = (label: string) => {
+  if (store.isClosed) return;
+  void sweepExpiredManagementResources(store).then(result => {
+    if (result.count || result.failed) console.log(`[management-resources] ${label}: removed=${result.count} failed=${result.failed}`);
+  }).catch(error => console.error(`[management-resources] ${label} failed:`, error));
+};
+runResourceSweep('first sweep');
 const conversationPurgeTimer = setInterval(() => {
   if (store.isClosed) return;
   void recoverConversationPurges(store).catch(error => console.error('[management] conversation purge recovery failed:', error));
+  runResourceSweep('sweep');
 }, 5 * 60_000);
 conversationPurgeTimer.unref?.();
 // Finished tasks' workspaces leave the project computers: first five minutes after start, then every hour.
