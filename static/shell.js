@@ -17,17 +17,6 @@ function syncConsoleInboxBadge(total) {
     else delete mobileLink.dataset.unread;
   }
 }
-// #55 (slice 2): the reader's own decision count, beside the total pending badge. It is the server's count of the
-// items routed to this reader (deduped by item), never the length of a page, and it is drawn as a pseudo-element so
-// the link's text and accessible name stay exactly its destination.
-let consoleDecisionCount = 0;
-function syncConsoleDecisionBadge(total) {
-  consoleDecisionCount = Number.isFinite(Number(total)) && Number(total) > 0 ? Number(total) : 0;
-  const sideLink = $('console-inbox-link');
-  if (!sideLink) return;
-  if (consoleDecisionCount > 0) sideLink.dataset.decisionCount = consoleDecisionCount > 99 ? '99+' : String(consoleDecisionCount);
-  else delete sideLink.dataset.decisionCount;
-}
 // What a project is currently short of, from the installation snapshot: one read per project and page session, because the
 // navigation is redrawn on every route and must not turn a badge into a request per click.
 const consoleGaps = new Map();
@@ -205,7 +194,6 @@ function syncConsoleNavigation(repo) {
   reconcile(primary, rows); reconcile(settings, pinned); settings.hidden = !pinned.length;
   if (desktopProject && current?.id === id && current.repository && !current.unavailable) syncProjectAiCounts(id);
   syncConsoleInboxBadge(consoleInboxCount);
-  syncConsoleDecisionBadge(consoleDecisionCount);
   const identityPrefs = $('console-identity-prefs');
   if (identityPrefs) {
     if (active === 'preferences') identityPrefs.setAttribute('aria-current', 'page');
@@ -285,7 +273,7 @@ function syncConsoleShell() {
     if (typeof resetScheduleViews === 'function') resetScheduleViews();
     if (typeof resetPersonalApps === 'function') resetPersonalApps();
     consoleOwner = me?.id || null; consolePositions.clear(); consoleRouteKey = null;
-    consoleInboxProjectFilter = ''; consoleInboxRepos = []; syncConsoleInboxBadge(0); syncConsoleDecisionBadge(0);
+    consoleInboxProjectFilter = ''; consoleInboxRepos = []; syncConsoleInboxBadge(0);
     syncConsoleScope();
     closeScopePicker(false);
     $('console-secondary-nav').replaceChildren(); $('console-page').replaceChildren();
@@ -486,7 +474,6 @@ async function renderConsoleInbox(request) {
         consoleInboxRepos = result.repositories;
         populateProjectSelect(consoleInboxRepos);
         syncConsoleInboxBadge(result.counts?.total ?? 0);
-        syncConsoleDecisionBadge(result.counts?.my_decisions ?? 0);
       } else if (projectSelect && !consoleInboxRepos.length && Array.isArray(result.repositories)) {
         populateProjectSelect(result.repositories);
       }

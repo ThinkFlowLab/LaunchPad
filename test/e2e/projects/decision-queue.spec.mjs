@@ -1,5 +1,6 @@
-// #55 (slice 2): the personal decision queue of #/inbox, the badge that follows it, and the read-only project backlog.
-// Two SEs of one project: each is shown exactly what the rules routed to them, the badge is the server's count of their
+// #55 (slice 2): the personal decision queue of #/inbox, the read-only project backlog, and the count the project
+// workbench shows for the reader's own items.
+// Two SEs of one project: each is shown exactly what the rules routed to them, the count is the server's count of their
 // own items, answering an item ends it for everyone, and reading the backlog asks nobody to answer anything.
 import { test, expect } from '@playwright/test';
 import { harness, setup, account, repository, testPassword } from '../../fixtures/helpers.mjs';
@@ -31,13 +32,12 @@ async function signIn(page, origin, username, password) {
   await page.getByLabel('用户名', { exact: true }).fill(username);
   await page.getByLabel('密码', { exact: true }).fill(password);
   await page.getByRole('button', { name: '登录', exact: true }).click();
-  await expect(page.locator('#console-inbox-link')).toBeVisible();
   // Signing in lands on the project list when the address was reset with the session; the queue is opened by its address.
   await page.goto(origin + '/#/inbox');
   await expect(page.getByRole('heading', { name: '待处理', exact: true })).toBeVisible();
 }
 
-test('the personal decision queue, its badge and the project backlog (#55 slice 2)', async ({ page }) => {
+test('the personal decision queue and the project backlog (#55 slice 2)', async ({ page }) => {
   test.setTimeout(120000);
   const manager = { call: async (_method, path) => ({ repository_id: path.split('/')[3], generation: 1, state: 'ready', desired: 'ready', revision: 1, computer: {} }) };
   const h = await harness(undefined, manager);
@@ -76,7 +76,7 @@ test('the personal decision queue, its badge and the project backlog (#55 slice 
     await expect(page.getByRole('heading', { name: '待处理', exact: true })).toBeVisible();
     await expect(page.getByTestId('inbox-group-unrouted')).toHaveCount(0);
 
-    // 1. The SE is shown their own item, with why it is theirs, and a badge that counts their items.
+    // 1. The SE is shown their own item, with why it is theirs; the count is the server's total, not the page's rows.
     const group = page.getByTestId('inbox-group-decisions');
     await expect(group).toBeVisible();
     await expect(group.locator('.wb-section-count')).toHaveText('1');
@@ -87,16 +87,12 @@ test('the personal decision queue, its badge and the project backlog (#55 slice 
     await expect(card).toContainText('API');
     await expect(card).toContainText('dq-se-a');
     await expect(card.locator('[data-decision-due]')).toBeVisible();
-    // The badge is a second pill on the same link: the link's text and the total-pending pill are untouched.
-    await expect(page.locator('#console-inbox-link')).toHaveText('待处理');
-    await expect(page.locator('#console-inbox-link')).toHaveAttribute('data-decision-count', '1');
 
-    // 2. Answering ends the item for everyone: this reader's queue is empty and their badge is gone.
+    // 2. Answering ends the item for everyone: this reader's queue is empty.
     await card.locator('[data-decision-respond-trigger="t-dq-api"]').click();
     const form = card.locator('[data-decision-reply-form="t-dq-api"]');
     await form.locator('textarea').fill('采用指数退避');
     await form.getByRole('button', { name: '回复并继续执行', exact: true }).click();
-    await expect(page.locator('#console-inbox-link')).not.toHaveAttribute('data-decision-count', /\d/);
     await expect(group.locator('.wb-decision-card')).toHaveCount(0);
     // What the projects in scope still wait for is not this reader's queue; it is named, with a way to look at it.
     await expect(group).toContainText('当前范围还有 1 项待决定没有指派给你。');
@@ -118,9 +114,8 @@ test('the personal decision queue, its badge and the project backlog (#55 slice 
     await page.getByTestId('decisions-filter-component').selectOption({ label: 'API' });
     await expect(page.getByTestId('decisions-summary')).toContainText('共 0 项');
     await expect(backlog).toContainText('当前筛选下没有待决定的事项');
-    // Reading the backlog is not being asked to answer it: back on the inbox, this reader's queue and badge are unchanged.
+    // Reading the backlog is not being asked to answer it: back on the inbox, this reader's queue is unchanged.
     await page.goto(h.admin + '/#/inbox');
-    await expect(page.locator('#console-inbox-link')).not.toHaveAttribute('data-decision-count', /\d/);
     await expect(page.getByTestId('inbox-group-decisions').locator('.wb-decision-card')).toHaveCount(0);
 
     // 4. Another person is another queue: the architect is shown their own item, and nothing of the previous reader.
@@ -132,7 +127,13 @@ test('the personal decision queue, its badge and the project backlog (#55 slice 
     await expect(otherGroup.locator('.wb-decision-card')).toContainText('这个项目用哪个数据库？');
     await expect(otherGroup.locator('.wb-decision-card')).toContainText('架构师');
     await expect(otherGroup.locator('.wb-decision-card')).toContainText('dq-se-b');
-    await expect(page.locator('#console-inbox-link')).toHaveAttribute('data-decision-count', '1');
+
+    // 5. The same server count is what the project workbench's 「待我决定」 status pill shows: one item routed to this
+    // reader, and the other reader's item is not counted for them.
+    await page.goto(h.admin + '/#/projects/101/overview');
+    const pill = page.getByTestId('workbench-status-strip').locator('.wb-strip-pill', { hasText: '待我决定' });
+    await expect(pill).toHaveCount(1);
+    await expect(pill.locator('strong')).toHaveText('1');
 
     expect(errors).toEqual([]);
     expect(cspViolations).toEqual([]);

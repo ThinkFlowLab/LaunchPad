@@ -783,37 +783,21 @@
   font-weight: 650;
   color: var(--color-text);
 }
-/* Visual-only badges on the desktop sidebar inbox link (pseudo-elements keep the link's textContent untouched): the
-   total pending count, and #55's personal decision count, which counts the items routed to this reader, never a page. */
-#console-inbox-link[data-inbox-count]::after,
-#console-inbox-link[data-decision-count]::before {
+/* Visual-only pending count badge on desktop sidebar inbox link (pseudo-element keeps link textContent untouched). */
+#console-inbox-link[data-inbox-count]::after {
+  content: attr(data-inbox-count);
+  margin-left: auto;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   min-width: 20px;
   padding: 1px 6px;
   border-radius: 999px;
+  background: var(--color-warning-bg);
+  color: var(--color-warning);
   font-size: var(--font-size-1);
   font-weight: 700;
   font-variant-numeric: tabular-nums;
-}
-#console-inbox-link[data-inbox-count]::after {
-  content: attr(data-inbox-count);
-  order: 3;
-  margin-left: auto;
-  background: var(--color-warning-bg);
-  color: var(--color-warning);
-}
-#console-inbox-link[data-decision-count]::before {
-  content: attr(data-decision-count);
-  order: 2;
-  margin-left: auto;
-  background: var(--color-info-bg);
-  color: var(--color-info);
-}
-/* Both pills sit at the right end of the flex link; the first one takes the free space. */
-#console-inbox-link[data-decision-count][data-inbox-count]::after {
-  margin-left: var(--space-2);
 }
 /* #55 (slice 2): the personal queue's hint on #/inbox, and the project's decision backlog page. */
 .wb-inbox-hint {

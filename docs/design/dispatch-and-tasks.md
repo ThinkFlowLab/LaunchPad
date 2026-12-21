@@ -101,7 +101,7 @@ flowchart TD
     - **同步**：`syncProjectDecisions` 先在短事务里取 `decision_sync_jobs` 行租约，再在写事务里取项目级 `pg_advisory_xact_lock`、读完整来源快照、`FOR UPDATE` 锁住活跃事项，upsert 非终态、迁移、关闭缺失来源并重算指派；只有完整成功的快照才关闭缺失来源，失败整批回滚、事项不动，只记 `last_error` 并退避。加锁顺序确定：快照与回应（`resolveDecisionItemsForTask`）都按 `id` 升序锁事项，标脏与全量入队都按 `id` 升序写 `decision_sync_jobs`。`DecisionSync` 由 `src/main.ts` 启动与关闭：每 5 秒处理被标脏的项目、每 5 分钟把所有项目重新入队做补偿扫描、首次部署即全量入队。投影只读控制库已持久化的事实，不调用 GitHub。
     - **标脏**：任务状态与决策记录变化、对象开关、职责与组件、授权、主体活跃性等由延迟约束触发器在同一事务提交时标脏（避免与任务、对象、授权的加锁顺序互锁），两个改派接口在锁住事项后显式标脏。
     - **`respond-decision` 的加性扩展**：请求体可附带 `decision_item_id`、`decision_revision`、`source_fingerprint`（各自可选，形状不符即 `400 decision_invalid`）；事项不属于该任务的项目 `400 decision_invalid`，事项已结束 `409 decision_settled`，版本或问题指纹与读者所见不符 `409 decision_revision_conflict`。成功回应在同一个 `store.pg.transaction` 里结束该任务的事项以及它所回答的对象事项（`resolveDecisionItemsForTask`，连同全部活跃指派），响应附带 `decisions_resolved`；旧客户端不带这些字段时行为不变。
-    - **滞后与兜底**：读取端以「来源仍在当前快照里且调用者此刻有读权限」为有效性谓词，投影滞后不会让已关闭、已不再等待或已撤权的事项继续出现在队列与角标里；`counts.all_decisions` 可能比协作看板已列出的卡片晚一个投影周期（通常几秒，最迟 5 分钟）。
+    - **滞后与兜底**：读取端以「来源仍在当前快照里且调用者此刻有读权限」为有效性谓词，投影滞后不会让已关闭、已不再等待或已撤权的事项继续出现在个人队列里；`counts.all_decisions` 可能比协作看板已列出的卡片晚一个投影周期（通常几秒，最迟 5 分钟）。
 
 ## 3. 交付候选、独立 QA 与幂等发布（`src/review/`、`src/github/`）
 
