@@ -10,6 +10,8 @@ import { changeAuthority } from '../identity/authorization.js';
 import { revokeIdentityRows } from '../identity/bindings.js';
 import { raiseRevisions } from '../identity/records.js';
 import { shouldRevokeGithubLoginOnAppWebhook } from '../identity/github-login.js';
+import { invalidateGitHubTeamMembers } from '../identity/codeowners.js';
+import { revokePersonalDelegationsOnAppWebhook } from '../personal-delegates/auth.js';
 import { markInstallationMemberCacheDirty, markRepositoryMemberCacheDirty } from '../identity/storage.js';
 import { pruneRejectedArchive, rejectionHeaders, rejectionSummary } from './delivery-audit.js';
 import { deliverySummary, inlineDeliveryBytes, removeDeliveryBody, writeDeliveryBody, type StoredBody } from '../storage/webhook-bodies.js';
@@ -26,15 +28,20 @@ import {
  * redelivery repeats them harmlessly.
  */
 async function revokeWebhookAuthority(store: Store, accountId: string, event: string, action: string, payload: Json): Promise<void> {
-  // Only the App the GitHub login uses ends login identities: revoking an old or unrelated App leaves the sessions alone.
-  if (event === 'github_app_authorization' && action === 'revoked' && await shouldRevokeGithubLoginOnAppWebhook(store, accountId)) {
+  if (event === 'github_app_authorization' && action === 'revoked') {
     const sender = String((payload.sender as Json)?.id || '');
+    const revokesLogin = await shouldRevokeGithubLoginOnAppWebhook(store, accountId);
     await store.pg.transaction(async sql => {
-      const identities = await sql`SELECT * FROM external_identities WHERE provider = 'github' AND external_actor = ${sender}
-        AND status <> 'revoked' ORDER BY id FOR UPDATE`;
-      for (const identity of identities) await revokeIdentityRows(sql, String(identity.principal_id), identity);
-      await raiseRevisions(sql, identities.map(identity => String(identity.principal_id)));
-      if (identities.length) await store.changes.changed('external_identities', 'scoped_grants', 'sessions', 'principals');
+      // Any working App revocation immediately revokes personal delegations bound to that working App.
+      await revokePersonalDelegationsOnAppWebhook(sql, accountId, sender);
+      // Only the App the GitHub login uses ends login identities: revoking an old or unrelated App leaves the sessions alone.
+      if (revokesLogin) {
+        const identities = await sql`SELECT * FROM external_identities WHERE provider = 'github' AND external_actor = ${sender}
+          AND status <> 'revoked' ORDER BY id FOR UPDATE`;
+        for (const identity of identities) await revokeIdentityRows(sql, String(identity.principal_id), identity);
+        await raiseRevisions(sql, identities.map(identity => String(identity.principal_id)));
+        if (identities.length) await store.changes.changed('external_identities', 'scoped_grants', 'sessions', 'principals');
+      }
     });
   }
   if (event === 'organization' && action === 'member_removed' || event === 'member' && action === 'removed') {
@@ -93,6 +100,12 @@ async function markWebhookMemberCacheDirty(store: Store, accountId: string, even
   }
 
   if (event === 'membership' || event === 'team') {
+    if (orgId) {
+      const teamSlug = typeof (payload.team as Json | undefined)?.slug === 'string'
+        ? String((payload.team as Json).slug)
+        : null;
+      await invalidateGitHubTeamMembers(store, orgId, teamSlug);
+    }
     for (const ref of refs) await markInstallationMemberCacheDirty(store, ref, true);
     return [...refs];
   }

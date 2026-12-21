@@ -6,7 +6,7 @@ import type { Row, Store } from '../storage/database.js';
 import { oldSql } from '../db/old-sql.js';
 import { type Actor, superAdmin } from '../app/auth.js';
 import { fail, fields, randomId, text, type Json } from '../core/security.js';
-import { publicOrigin, probeGet, registrationPath, sameOriginHostname, setupPath } from './public-url.js';
+import { loginCallbackPath, publicOrigin, probeGet, registrationPath, sameOriginHostname, setupPath } from './public-url.js';
 import { boardOriginView, consoleOriginCandidates } from '../public-board/state.js';
 import { appJwt } from '../github/client.js';
 import { anonymousBucket, appBucket } from '../github/rate-limits.js';
@@ -299,7 +299,8 @@ export class Onboarding {
         VALUES(${state},${user.id},${account},${endpoint},${Date.now() + 15 * 60000},'pending',NULL,'onboarding','/#/settings/onboarding/2')`;
       // Everything GitHub keeps in the App lives on the verified entry. redirect_url only returns this browser once, to the
       // console it started from.
-      const manifest = { name, url: address.origin, redirect_url: consoleOrigin + registrationPath, setup_url: address.origin + setupPath, public: input.public===true,
+      const manifest = { name, url: address.origin, redirect_url: consoleOrigin + registrationPath, setup_url: address.origin + setupPath,
+        callback_urls: [address.origin + loginCallbackPath], public: input.public===true,
         hook_attributes: { url: address.origin + `/hooks/github/${account}/${endpoint}`, active: true },
         default_permissions: { ...allPermissions }, default_events: [...allEvents] };
       return { manifest, create_url: `https://github.com/organizations/${encodeURIComponent(org)}/settings/apps/new?state=${state}`, expires_in: 900 };
@@ -346,6 +347,7 @@ export class Onboarding {
       url: address.origin,
       redirect_url: consoleOrigin + registrationPath,
       setup_url: address.origin + setupPath,
+      callback_urls: [address.origin + loginCallbackPath],
       public: input.public === true,
       hook_attributes: { url: address.origin + `/hooks/github/${account}/${endpoint}`, active: true },
       default_permissions: { ...allPermissions },

@@ -14,12 +14,12 @@ import { safeSkillSubpath, skillEntryPath, skillTreePath, trustedCachedRuleFiles
 import { listBuiltinSkillSlugs, MAX_SKILL_BUNDLES, readBuiltinSkillDirectory, SKILL_MAX_FILES } from './builtin-skills.js';
 import type { SkillStoreFile } from './skill-store.js';
 
-export type SkillOrigin = 'builtin' | 'repository' | 'console';
-export type SkillScopeKind = 'builtin' | 'project';
+export type SkillOrigin = 'builtin' | 'repository' | 'console' | 'personal';
+export type SkillScopeKind = 'builtin' | 'project' | 'personal';
 export type SkillFileEncoding = 'utf8' | 'base64';
 
 export const SKILL_SLUG_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
-export const SKILL_ID_PATTERN = /^(?:builtin:[a-z0-9][a-z0-9._-]{0,63}|(?:repository|console):[A-Za-z0-9._-]{1,64}:[a-z0-9][a-z0-9._-]{0,63})$/;
+export const SKILL_ID_PATTERN = /^(?:builtin:[a-z0-9][a-z0-9._-]{0,63}|(?:repository|console|personal):[A-Za-z0-9._-]{1,64}:[a-z0-9][a-z0-9._-]{0,63})$/;
 export { SKILL_MAX_FILES, MAX_SKILL_BUNDLES };
 export const SKILL_MAX_FILE_BYTES = 512 * 1024;
 export const SKILL_MAX_TOTAL_BYTES = 8 * 1024 * 1024;
@@ -66,6 +66,7 @@ export interface SkillSummary {
   id: string;
   scope_kind: SkillScopeKind;
   repository_id: string | null;
+  owner_principal_id?: string | null;
   slug: string;
   origin: SkillOrigin;
   name: string;
@@ -127,18 +128,27 @@ export function projectSkillId(origin: 'repository' | 'console', repositoryId: s
   return `${origin}:${repositoryId}:${slug}`;
 }
 
-export function parseSkillId(id: string): { scope_kind: SkillScopeKind; origin: SkillOrigin; repository_id: string | null; slug: string } | null {
+export function personalSkillId(principalId: string, slug: string): string {
+  if (!SKILL_SLUG_PATTERN.test(slug)) fail(400, 'invalid_skill_slug', 'slug');
+  if (!/^[A-Za-z0-9._-]{1,64}$/.test(principalId)) fail(400, 'invalid_principal_id', 'principal_id');
+  return `personal:${principalId}:${slug}`;
+}
+
+export function parseSkillId(id: string): { scope_kind: SkillScopeKind; origin: SkillOrigin; repository_id: string | null; owner_principal_id?: string | null; slug: string } | null {
   if (typeof id !== 'string' || !SKILL_ID_PATTERN.test(id)) return null;
   if (id.startsWith('builtin:')) {
-    return { scope_kind: 'builtin', origin: 'builtin', repository_id: null, slug: id.slice('builtin:'.length) };
+    return { scope_kind: 'builtin', origin: 'builtin', repository_id: null, owner_principal_id: null, slug: id.slice('builtin:'.length) };
   }
   const first = id.indexOf(':');
   const second = id.indexOf(':', first + 1);
   if (first < 0 || second < 0) return null;
-  const origin = id.slice(0, first) as 'repository' | 'console';
-  const repositoryId = id.slice(first + 1, second);
+  const origin = id.slice(0, first) as 'repository' | 'console' | 'personal';
+  const scopeId = id.slice(first + 1, second);
   const slug = id.slice(second + 1);
-  return { scope_kind: 'project', origin, repository_id: repositoryId, slug };
+  if (origin === 'personal') {
+    return { scope_kind: 'personal', origin: 'personal', repository_id: null, owner_principal_id: scopeId, slug };
+  }
+  return { scope_kind: 'project', origin, repository_id: scopeId, owner_principal_id: null, slug };
 }
 
 export function deriveSkillSlug(rawPath: string): string {
@@ -416,12 +426,15 @@ export function stripSkillVersionContent(version: SkillVersionDetail): SkillVers
 }
 
 function toSkillSummary(row: Row, latestVersionRow?: Row): SkillSummary {
+  const origin = String(row.origin) as SkillOrigin;
+  const ownerPrincipalId = row.owner_principal_id == null ? null : String(row.owner_principal_id);
   return {
     id: String(row.id),
     scope_kind: String(row.scope_kind) as SkillScopeKind,
     repository_id: row.repository_id == null ? null : String(row.repository_id),
+    ...(ownerPrincipalId !== null ? { owner_principal_id: ownerPrincipalId } : {}),
     slug: String(row.slug),
-    origin: String(row.origin) as SkillOrigin,
+    origin,
     name: String(row.name),
     description: String(row.description ?? ''),
     latest_version: Number(row.latest_version ?? 0),
@@ -430,7 +443,7 @@ function toSkillSummary(row: Row, latestVersionRow?: Row): SkillSummary {
     total_bytes: Number(latestVersionRow?.total_bytes ?? 0),
     source_path: row.source_path == null ? null : String(row.source_path),
     source_meta: parseJsonObject(latestVersionRow?.source_meta),
-    can_edit: String(row.origin) === 'console',
+    can_edit: origin === 'console' || origin === 'personal',
     created_at: String(row.created_at),
     updated_at: String(row.updated_at),
     created_by: row.created_by == null ? null : String(row.created_by),
@@ -482,6 +495,7 @@ async function upsertSkillVersion(
     id: string;
     scope_kind: SkillScopeKind;
     repository_id: string | null;
+    owner_principal_id?: string | null;
     slug: string;
     origin: SkillOrigin;
     source_path: string | null;
@@ -494,9 +508,10 @@ async function upsertSkillVersion(
     createOnly?: boolean;
   },
 ): Promise<{ skill: SkillSummary; version: SkillVersionDetail; created: boolean; newSkill: boolean }> {
-  const { id, scope_kind, repository_id, slug, origin, source_path, source_meta, validated, actor, expectedVersion, createOnly } = params;
+  const { id, scope_kind, repository_id, owner_principal_id = null, slug, origin, source_path, source_meta, validated, actor, expectedVersion, createOnly } = params;
   return store.pg.transaction(async sql => {
     if (repository_id !== null) await lockProjectConfiguration(sql, repository_id);
+    else if (owner_principal_id !== null) await sql`SELECT pg_advisory_xact_lock(hashtextextended(${'personal-skill:' + owner_principal_id + ':' + slug}, 0))`;
     else await sql`SELECT pg_advisory_xact_lock(hashtextextended(${'builtin-skill:' + id}, 0))`;
     const [existing] = await sql`SELECT * FROM skills WHERE id=${id} FOR UPDATE`;
     if (!existing && expectedVersion !== undefined) return fail(404, 'skill_not_found');
@@ -509,11 +524,11 @@ async function upsertSkillVersion(
       if (previous && previous.content_hash === validated.content_hash)
         return { skill: toSkillSummary(oldRow(existing), oldRow(previous)), version: toVersionDetail(oldRow(previous)), created: false, newSkill: false };
     }
-    if (existing) await checkBaselineFreeze(store, id, params.freezeExemptCandidateId);
+    if (existing && scope_kind !== 'personal') await checkBaselineFreeze(store, id, params.freezeExemptCandidateId);
     // Rollback moves the pointer but keeps history. Allocate above every retained version.
     const [history] = await sql`SELECT max(version) AS highest FROM skill_versions WHERE skill_id=${id}`;
     const now = nowIso(), version = Number(history?.highest ?? 0) + 1;
-    const values = { id, scope_kind, repository_id, slug, origin, name: validated.name, description: validated.description,
+    const values = { id, scope_kind, repository_id, owner_principal_id, slug, origin, name: validated.name, description: validated.description,
       latest_version: version, source_path: source_path ?? existing?.source_path ?? null, created_at: existing?.created_at ?? now, updated_at: now,
       created_by: existing ? existing.created_by : actor, updated_by: actor };
     const [skill] = await sql`INSERT INTO skills ${sql(values)} ON CONFLICT(id) DO UPDATE SET
@@ -1490,4 +1505,251 @@ export function resolveLibraryBundleItems(
     }
   }
   return { items, files };
+}
+
+// ---------------------------------------------------------------------------
+// Strictly owner-isolated Personal Skill Library (`scope_kind = 'personal'`).
+// Only `owner_principal_id === principalId` can ever read, mutate, or mount.
+// ---------------------------------------------------------------------------
+
+function resolvePersonalSkillId(principalId: string, slugOrId: string): { id: string; slug: string } {
+  if (typeof slugOrId !== 'string' || !slugOrId.trim()) fail(400, 'invalid_skill_slug', 'slug');
+  const raw = slugOrId.trim();
+  if (raw.startsWith('personal:')) {
+    const parsed = parseSkillId(raw);
+    if (!parsed || parsed.scope_kind !== 'personal' || parsed.owner_principal_id !== principalId) {
+      // Never disclose existence of another principal's personal skill.
+      return fail(404, 'skill_not_found');
+    }
+    return { id: raw, slug: parsed.slug };
+  }
+  if (!SKILL_SLUG_PATTERN.test(raw)) fail(400, 'invalid_skill_slug', 'slug');
+  return { id: personalSkillId(principalId, raw), slug: raw };
+}
+
+async function readOwnedPersonalSkill(store: Store, principalId: string, slugOrId: string): Promise<Row | undefined> {
+  const { id } = resolvePersonalSkillId(principalId, slugOrId);
+  const [row] = await store.pg.sql`
+    SELECT * FROM skills
+    WHERE id = ${id} AND scope_kind = 'personal' AND owner_principal_id = ${principalId}
+  `;
+  return row ? oldRow(row) : undefined;
+}
+
+export async function listPersonalSkills(
+  store: Store,
+  principalId: string,
+  options: { query?: string; offset?: number; limit?: number } = {},
+): Promise<{ skills: SkillSummary[]; total: number; next_offset: number | null }> {
+  const sql = store.pg.sql;
+  const q = options.query?.trim().toLowerCase();
+  const pattern = q ? `%${q.replace(/[%_\\]/g, ch => '\\' + ch)}%` : null;
+  const where = sql`s.scope_kind = 'personal' AND s.owner_principal_id = ${principalId}
+    ${pattern ? sql`AND (lower(s.slug) LIKE ${pattern} ESCAPE '\\' OR lower(s.name) LIKE ${pattern} ESCAPE '\\' OR lower(s.description) LIKE ${pattern} ESCAPE '\\')` : sql``}`;
+  const [count] = await sql`SELECT count(*)::int AS n FROM skills s WHERE ${where}`;
+  const total = Number(count?.n ?? 0);
+  const offset = Math.max(0, options.offset ?? 0);
+  const limit = Math.min(100, Math.max(1, options.limit ?? 50));
+  const rows = await sql`
+    SELECT s.*, v.content_hash AS v_content_hash, v.file_count AS v_file_count, v.total_bytes AS v_total_bytes, v.source_meta AS v_source_meta
+    FROM skills s
+    LEFT JOIN skill_versions v ON v.skill_id = s.id AND v.version = s.latest_version
+    WHERE ${where}
+    ORDER BY s.updated_at DESC, s.slug COLLATE "C"
+    LIMIT ${limit} OFFSET ${offset}
+  `;
+  const skills = rows.map(item => oldRow(item)).map(row => toSkillSummary(row, {
+    content_hash: row.v_content_hash,
+    file_count: row.v_file_count,
+    total_bytes: row.v_total_bytes,
+    source_meta: row.v_source_meta,
+  }));
+  return { skills, total, next_offset: offset + skills.length < total ? offset + skills.length : null };
+}
+
+export async function getPersonalSkill(
+  store: Store,
+  principalId: string,
+  slugOrId: string,
+  options: { version?: number; include_content?: boolean } = {},
+): Promise<{ skill: SkillSummary; version: SkillVersionDetail | SkillVersionSummary; versions: SkillVersionSummary[] }> {
+  const row = await readOwnedPersonalSkill(store, principalId, slugOrId);
+  if (!row) fail(404, 'skill_not_found');
+  const skillId = String(row!.id);
+  const latestNum = Number(row!.latest_version);
+  const targetVersion = options.version ?? latestNum;
+  if (!Number.isSafeInteger(targetVersion) || targetVersion < 1) fail(400, 'invalid_skill_version', 'version');
+  const sql = store.pg.sql;
+  const [picked, history] = await Promise.all([
+    sql`SELECT * FROM skill_versions WHERE skill_id = ${skillId} AND version IN (${latestNum}, ${targetVersion})`,
+    sql`SELECT * FROM skill_versions WHERE skill_id = ${skillId} ORDER BY version DESC LIMIT 50`,
+  ]);
+  const rows = picked.map(item => oldRow(item));
+  const latestRow = rows.find(item => Number(item.version) === latestNum);
+  const targetRow = rows.find(item => Number(item.version) === targetVersion);
+  if (!targetRow) fail(404, 'skill_version_not_found');
+  return {
+    skill: toSkillSummary(row!, latestRow),
+    version: options.include_content === false ? toVersionSummary(targetRow!) : toVersionDetail(targetRow!),
+    versions: history.map(item => toVersionSummary(oldRow(item))),
+  };
+}
+
+export async function listPersonalSkillVersions(
+  store: Store,
+  principalId: string,
+  slugOrId: string,
+  options: { offset?: number; limit?: number } = {},
+): Promise<{ skill_id: string; versions: SkillVersionSummary[]; total: number; next_offset: number | null }> {
+  const row = await readOwnedPersonalSkill(store, principalId, slugOrId);
+  if (!row) fail(404, 'skill_not_found');
+  const skillId = String(row!.id);
+  const offset = Math.max(0, options.offset ?? 0);
+  const limit = Math.min(100, Math.max(1, options.limit ?? 50));
+  const sql = store.pg.sql;
+  const [count] = await sql`SELECT count(*)::int AS n FROM skill_versions WHERE skill_id = ${skillId}`;
+  const total = Number(count?.n ?? 0);
+  const rows = await sql`SELECT * FROM skill_versions WHERE skill_id = ${skillId} ORDER BY version DESC LIMIT ${limit} OFFSET ${offset}`;
+  return {
+    skill_id: skillId,
+    versions: rows.map(item => toVersionSummary(oldRow(item))),
+    total,
+    next_offset: offset + rows.length < total ? offset + rows.length : null,
+  };
+}
+
+export async function createPersonalSkill(
+  store: Store,
+  principalId: string,
+  input: { slug: unknown; files: unknown },
+  actor: string,
+): Promise<{ skill: SkillSummary; version: SkillVersionDetail; created: boolean }> {
+  if (typeof input.slug !== 'string' || !SKILL_SLUG_PATTERN.test(input.slug)) {
+    fail(400, 'invalid_skill_slug', 'slug');
+  }
+  const slug = input.slug as string;
+  const id = personalSkillId(principalId, slug);
+  const redactor = configuredRedactor(store);
+  const validated = validateSkillFiles(input.files, { redact: value => redactor.text(value), field: 'files' });
+  const { newSkill: _newSkill, ...result } = await upsertSkillVersion(store, {
+    id,
+    scope_kind: 'personal',
+    repository_id: null,
+    owner_principal_id: principalId,
+    slug,
+    origin: 'personal',
+    source_path: null,
+    source_meta: { origin: 'personal' },
+    validated,
+    actor,
+    createOnly: true,
+  });
+  store.audit(actor, 'personal_skill.created', `${id}@${result.version.version}`);
+  return result;
+}
+
+export async function updatePersonalSkill(
+  store: Store,
+  principalId: string,
+  slugOrId: string,
+  input: { expected_version: unknown; files: unknown },
+  actor: string,
+): Promise<{ skill: SkillSummary; version: SkillVersionDetail; created: boolean }> {
+  const row = await readOwnedPersonalSkill(store, principalId, slugOrId);
+  if (!row) fail(404, 'skill_not_found');
+  if (!Number.isSafeInteger(input.expected_version) || Number(input.expected_version) < 1) {
+    fail(400, 'expected_version_required', 'expected_version');
+  }
+  const redactor = configuredRedactor(store);
+  const validated = validateSkillFiles(input.files, { redact: value => redactor.text(value), field: 'files' });
+  const skillId = String(row!.id);
+  const { newSkill: _newSkill, ...result } = await upsertSkillVersion(store, {
+    id: skillId,
+    scope_kind: 'personal',
+    repository_id: null,
+    owner_principal_id: principalId,
+    slug: String(row!.slug),
+    origin: 'personal',
+    source_path: null,
+    source_meta: { origin: 'personal' },
+    validated,
+    actor,
+    expectedVersion: Number(input.expected_version),
+  });
+  if (result.created) {
+    store.audit(actor, 'personal_skill.updated', `${skillId}@${result.version.version}`);
+  }
+  return result;
+}
+
+export async function deletePersonalSkill(
+  store: Store,
+  principalId: string,
+  slugOrId: string,
+  expectedVersion: unknown,
+  actor: string,
+): Promise<{ deleted: true; id: string }> {
+  const row = await readOwnedPersonalSkill(store, principalId, slugOrId);
+  if (!row) fail(404, 'skill_not_found');
+  if (!Number.isSafeInteger(expectedVersion) || Number(expectedVersion) < 1) {
+    fail(400, 'expected_version_required', 'expected_version');
+  }
+  const skillId = String(row!.id);
+  const slug = String(row!.slug);
+  return store.pg.transaction(async sql => {
+    await sql`SELECT pg_advisory_xact_lock(hashtextextended(${'personal-skill:' + principalId + ':' + slug}, 0))`;
+    const [current] = await sql`
+      SELECT latest_version FROM skills
+      WHERE id = ${skillId} AND scope_kind = 'personal' AND owner_principal_id = ${principalId}
+      FOR UPDATE
+    `;
+    if (!current) return fail(404, 'skill_not_found');
+    if (Number(current.latest_version) !== Number(expectedVersion)) {
+      return fail(409, 'skill_revision_conflict', 'expected_version', { current_version: Number(current.latest_version) });
+    }
+    const delegates = await sql`
+      SELECT id, skill_ids FROM personal_delegates WHERE owner_principal_id = ${principalId}
+    `;
+    if (delegates.some(d => Array.isArray(d.skill_ids) && (d.skill_ids as unknown[]).some(s => String(s) === skillId || String(s) === slug))) {
+      return fail(409, 'skill_in_use', 'id');
+    }
+    await sql`DELETE FROM skill_versions WHERE skill_id = ${skillId}`;
+    await sql`DELETE FROM skills WHERE id = ${skillId} AND owner_principal_id = ${principalId}`;
+    store.audit(actor, 'personal_skill.deleted', skillId);
+    return { deleted: true as const, id: skillId };
+  });
+}
+
+/**
+ * Loads latest immutable versions of personal skills strictly owned by `principalId` for isolated container mounting.
+ * Never loads another user's skills, project skills, or repository checkout skills.
+ */
+export async function readPersonalSkillBundle(
+  store: Store,
+  principalId: string,
+  skillRefs: readonly string[],
+): Promise<{ versions: { skill_id: string; slug: string; version: number; content_hash: string }[]; files: SkillStoreFile[] }> {
+  const versions: { skill_id: string; slug: string; version: number; content_hash: string }[] = [];
+  const files: SkillStoreFile[] = [];
+  const seen = new Set<string>();
+  let totalFiles = 0;
+  let totalBytes = 0;
+  for (const rawRef of skillRefs) {
+    const { id } = resolvePersonalSkillId(principalId, rawRef);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const detail = await getPersonalSkill(store, principalId, id, { include_content: true });
+    const ver = detail.version as SkillVersionDetail;
+    totalFiles += ver.file_count;
+    totalBytes += ver.total_bytes;
+    if (totalFiles > LIBRARY_BUNDLE_MAX_FILES) {
+      fail(400, 'too_many_skill_files', 'skill_ids');
+    }
+    if (totalBytes > LIBRARY_BUNDLE_MAX_BYTES) {
+      fail(400, 'skill_file_too_large', 'skill_ids');
+    }
+    versions.push({ skill_id: detail.skill.id, slug: detail.skill.slug, version: ver.version, content_hash: ver.content_hash });
+    files.push(...toSkillStoreFiles(detail.skill.slug, ver.files));
+  }
+  return { versions, files };
 }

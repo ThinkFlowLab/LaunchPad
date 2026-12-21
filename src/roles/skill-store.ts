@@ -130,6 +130,13 @@ export function serviceSkillScope(): string {
   return 'service';
 }
 
+export function personalSkillScope(principalId: string): string {
+  if (typeof principalId !== 'string' || !SCOPE_ID_PATTERN.test(principalId)) {
+    throw new Error('skill_store_scope_invalid');
+  }
+  return `personal/${principalId}`;
+}
+
 export function ensureProjectSkillScope(root: string, repositoryId: string): string {
   const scope = projectSkillScope(repositoryId);
   const parts = scope.split('/');
@@ -140,6 +147,13 @@ export function ensureProjectSkillScope(root: string, repositoryId: string): str
 
 export function ensureServiceSkillScope(root: string): string {
   const scopeDir = ensureReadableTree(root, ['service']);
+  ensureReadableDir(join(scopeDir, 'sets'));
+  return scopeDir;
+}
+
+export function ensurePersonalSkillScope(root: string, principalId: string): string {
+  const scope = personalSkillScope(principalId);
+  const scopeDir = ensureReadableTree(root, scope.split('/'));
   ensureReadableDir(join(scopeDir, 'sets'));
   return scopeDir;
 }
@@ -343,7 +357,7 @@ export function materializeSkillSet(options: {
   const { root, scope, files } = options;
   if (!files.length) return null;
   const scopeParts = assertSafeRelativePath(scope).split('/');
-  if (scopeParts[0] === 'projects') {
+  if (scopeParts[0] === 'projects' || scopeParts[0] === 'personal') {
     if (scopeParts.length !== 2 || !SCOPE_ID_PATTERN.test(scopeParts[1] ?? '')) throw new Error('skill_store_scope_invalid');
   } else if (scope !== 'service') {
     throw new Error('skill_store_scope_invalid');
@@ -618,6 +632,21 @@ export async function pruneUnusedSkillSets(
             result.bytes += bytes;
           }
         }
+      } catch {
+        result.failed++;
+      }
+    }
+  }
+
+  const personalDir = join(base, 'personal');
+  if (existsSync(personalDir)) {
+    const pInfo = lstatSync(personalDir);
+    if (pInfo.isSymbolicLink() || !pInfo.isDirectory()) throw new Error('skill_store_path_invalid');
+    for (const entry of readdirSync(personalDir, { withFileTypes: true })) {
+      const ownerDir = join(personalDir, entry.name);
+      if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
+      try {
+        pruneSetsDir(join(ownerDir, 'sets'));
       } catch {
         result.failed++;
       }

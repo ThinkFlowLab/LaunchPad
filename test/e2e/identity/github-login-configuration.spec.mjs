@@ -175,7 +175,7 @@ test('切换或新建仓库 App 不会改动独立 OAuth 登录配置',async({pa
     const{admin,password}=await setup(h);await onboarding.save('public',{origin:'https://bot.invalid'});
     expect((await admin('/api/onboarding/github-login','PUT',{enabled:true,client_id:'Ov23.existing-login',client_secret:testPassword()})).status).toBe(200);
     const manifest=await admin('/api/onboarding/manifest','POST',{organization:'fixture',name:'new-repository-app'});
-    expect(manifest.value.manifest.callback_urls).toBeUndefined();
+    expect(manifest.value.manifest.callback_urls).toEqual(['https://bot.invalid/auth/github/callback']);
     await localLogin(page,h.admin,password);await page.goto(h.admin+'/onboarding/github/callback?code=manifest-code&state='+new URL(manifest.value.create_url).searchParams.get('state'));
     await expect(page.getByLabel('Client ID',{exact:true})).toHaveValue('Ov23.existing-login');await expect(page.getByLabel('启用 GitHub 账号登录',{exact:true})).toBeChecked();
     await expect(page.locator('#onboarding-panel')).toContainText('更换第 2 步的仓库默认 App 不会自动更改此处的登录配置');

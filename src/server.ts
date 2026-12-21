@@ -1,4 +1,6 @@
 import { sshTargetsApi } from './projects/ssh-targets.js';
+import { personalMeApi } from './personal-delegates/api.js';
+import { beginWorkingAppDelegateOAuth, completeWorkingAppDelegateOAuth, isDelegateOAuthState } from './personal-delegates/auth.js';
 import { responsibilitiesWriteApi, responsibilityPaths } from './projects/responsibilities.js';
 import { onboardingObject } from './onboarding/settings.js';
 import { projectSecretsApi } from './projects/secrets.js';
@@ -461,11 +463,52 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       const browser = randomId(), result = await githubIdentity.begin(browser, 'login');
       res.setHeader('Set-Cookie', browserCookie(req, browser)); res.writeHead(303, { Location: result.url }); res.end(); return;
     }
+    if (method === 'GET' && path === '/auth/github/delegate/start') {
+      if (!initialized()) return fail(409, 'local_recovery_setup_required');
+      const currentUser = actor(store, req);
+      const principalId = currentUser.context?.principal_id || currentUser.id;
+      const accountId = url.searchParams.get('account_id') || '';
+      const returnTo = url.searchParams.get('return_to') || undefined;
+      const browser = randomId();
+      const result = await beginWorkingAppDelegateOAuth(store, {
+        principalId,
+        browser,
+        sessionRef: sessionToken(req),
+        accountId,
+        returnTo,
+        consoleOrigin: deploymentOrigin(req),
+        webUrl: options.githubOAuth?.webUrl,
+      });
+      res.setHeader('Set-Cookie', browserCookie(req, browser));
+      res.writeHead(303, { Location: result.url });
+      res.end();
+      return;
+    }
     if (method === 'GET' && path === '/auth/github/callback') {
-      if (!githubIdentity) return fail(503, 'github_login_not_configured');
       res.setHeader('Referrer-Policy', 'no-referrer');
+      const oauthState = url.searchParams.get('state') || '';
+      const oauthCode = url.searchParams.get('code') || '';
+      if (await isDelegateOAuthState(store, oauthState)) {
+        try {
+          const outcome = await completeWorkingAppDelegateOAuth(store, browserToken(req), oauthState, oauthCode, sessionToken(req), {
+            consoleOrigin: deploymentOrigin(req),
+            apiUrl: options.githubUrl || options.githubOAuth?.apiUrl,
+            webUrl: options.githubOAuth?.webUrl,
+          });
+          res.setHeader('Set-Cookie', browserCookie(req, ''));
+          res.writeHead(303, { Location: '/?delegate_auth=1' + outcome.return_to.slice(1) });
+          res.end();
+        } catch (error) {
+          const code = error instanceof HttpError ? error.code : 'github_oauth_unavailable';
+          res.setHeader('Set-Cookie', browserCookie(req, ''));
+          res.writeHead(303, { Location: '/?delegate_auth_error=' + encodeURIComponent(code) + '#/me/delegates' });
+          res.end();
+        }
+        return;
+      }
+      if (!githubIdentity) return fail(503, 'github_login_not_configured');
       try {
-        const result = await githubIdentity.callback(browserToken(req), url.searchParams.get('state') || '', url.searchParams.get('code') || '', sessionToken(req));
+        const result = await githubIdentity.callback(browserToken(req), oauthState, oauthCode, sessionToken(req));
         if (githubLogin.identity !== githubIdentity) return fail(409, 'github_login_configuration_changed');
         const credentials = await githubIdentity.issueSession(result.principal_id, result.identity_id);
         if (result.setup_state) await installationSetup.bindIdentity(result.setup_state, githubIdentity.sessionReference(credentials.token));
@@ -738,6 +781,12 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       } finally {
         if (timer) clearTimeout(timer);
       }
+    }
+    if (path.startsWith('/api/me/')) {
+      const meResult = await personalMeApi(store, user, method, url, input, { consoleOrigin: deploymentOrigin(req) });
+      if (!meResult) return fail(404, 'not_found');
+      respond(res, meResult.status, meResult.body);
+      return;
     }
     if (path === '/api/auth/logout' && method === 'POST') {
       fields(input, []);

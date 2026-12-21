@@ -96,6 +96,9 @@
 ### 日常身份操作
 
 - **个人身份与权限页（`#/identity`）**：顶部「我的 GitHub 连接」显示连接状态、已启动仓库与待接入仓库；下方并排「GitHub 身份与绑定」与「飞书身份与绑定」两张卡片，可直接绑定 GitHub 账号、通过「重新验证 GitHub 权限」立即复核权限或解除 GitHub 绑定。诊断信息、当前组织范围切换和授权记录收在「高级／诊断」折叠区。
+- **个人 GitHub 代理授权与渠道无关的个人源头权限表（`/api/me/github-delegations*`、`/api/me/github-permissions`）**：
+  - **直接复用各仓库已安装的工作 GitHub App**：无需新建第二个 GitHub App；按选定仓库自动按所属工作 App 分组展示就绪状态（平台登录 App 支持显式一键开启复用、其他/组织工作 App 经 `/auth/github/delegate/start` 与统一回调 `/auth/github/callback` 完成授权并强校验 GitHub 数字 `user.id` 匹配本人身份；新建工作 App Manifest 默认写入 `callback_urls` 零手工配置）。撤销个人代理授权绝不影响控制台正常登录。
+  - **渠道无关的源头权限表**：在个人身份源头按工作 App/单仓统一管理五项能力（`pr.review.comment`、`pr.review.approve`、`pr.review.request_changes`、`pr.label.write` 含用户自定义标签白名单、`pr.merge`）与触发模式（`disabled` / `interactive` / `autonomous`），所有能力默认关闭；`pr.merge` 硬禁止设为 `autonomous`，仅支持本人实时交互触发且不受项目给 Bot 设定的 `capability_ceiling` 限制，由 GitHub 按本人原生角色（`admin`/`maintain`/`write`/`triage`/`read`）与分支保护规则实时裁决。飞书、Web 控制台与个人自动代理均统一遵循此源头权限表。
 - **停用与删除项目**：
   - **停用**：停止接收新事件、中止运行中任务并停止项目电脑，保留全部数据，后续可重新启用。超级管理员可从「工作区 → 项目」列表行内、项目总览 header 的「项目状态」徽章旁、项目设置 → 基本设置「项目概况」的「项目状态」行，以及项目设置 → 管理页执行停用或启用。
   - **删除**（仅超管）：仅在仓库已从 GitHub 删除、移出安装或暂停安装导致完全无法访问时允许；当场向 GitHub 核对后清理项目记录、容器、网络与笔记卷（工作卷与审计保留）。权限不足的仓库不能删除，列表会显示「权限不足」「事件未订阅」等具体缺项提示。

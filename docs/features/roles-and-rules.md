@@ -107,6 +107,7 @@ launchpad 把单个仓库的行为集中收敛在控制台的项目配置里（�
   - **驳回（reject，必填原因）**是超管的显式裁决，不消费配对证据，原因与审计全程留痕。
   - **回滚（rollback）**把技能 `latest_version` 指针移回候选快照的基线版本：不删除任何版本行（历史保持不可变与可追溯），候选保留 `promoted` 状态并追加回滚轨迹事件与审计；回滚只允许撤销最后一步——当前指针必须仍指向该候选晋升出的版本且内容一致，否则返回 `409 skill_rollback_conflict`，绝不无声倒退过其后的任何工作。回滚后的下一次版本写入会使用新的版本号（永不复用历史版本号）。
   - 晋升仅适用于控制台创建的技能（内置与仓库来源技能由其来源所有，晋升返回 `409 skill_promotion_origin_readonly`）。
+- **个人私有 Skill 库（`scope_kind = 'personal'`，`/api/me/skills*`）**：每个登录用户可维护仅归属本人（`owner_principal_id`）的版本化私有 Skill（标识格式 `personal:<principal_id>:<slug>`，独立物化至 `/opt/bot-skills` 下的 `personal/<principal_id>/sets/<hash>`），与项目 Skill 列表及项目管理员完全隔离（他人读写均返回 `404`），沿用同一套 `SKILL.md` frontmatter、路径/大小上限与凭据脱敏校验；被本人托管代理引用时拒绝删除（`409 skill_in_use`）。
 - **刷新与查看**：在「角色与工作流 → Manager 提示词与规则」的「仓库 skill」区查看当前已加载列表并手动刷新，在顶栏切至「技能」页签，或通过 `/api/repositories/:id/skills*` 及管理助手 `list_skills`/`get_skill`/`list_skill_versions` 与 `skill.save`/`skill.import`/`skill.delete` 管理版本库。
 
 ## 6. 标签与虚拟电脑规格
