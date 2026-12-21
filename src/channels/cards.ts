@@ -109,6 +109,7 @@ const feishuCardSchema = {
   description: 'Card JSON 2.0 definition plus optional platform-managed interactive fields (views, paginated_list blocks, actions).',
   properties: {
     schema: { type: 'string', enum: ['2.0'] },
+    receipt: { type: 'boolean', description: 'Offer a shared read receipt. The first click marks this card as seen for everyone. No approval, task change or model turn.' },
     config: {
       type: 'object',
       properties: {
@@ -226,6 +227,7 @@ export interface SanitizedCardAction {
 }
 
 export interface SanitizedCardSpec {
+  receipt?: boolean;
   config: { width_mode: 'default' | 'fill' | 'compact'; update_multi: true; enable_forward: boolean };
   header?: Json;
   elements: Json[];
@@ -237,12 +239,13 @@ export interface SanitizedCardSpec {
 }
 
 export interface InteractiveCardState {
+  acknowledged?: boolean;
   view: string | null;
   lists: Record<string, { page: number; filters: Record<string, string> }>;
 }
 
 export interface CardActionDescriptor {
-  kind: 'view' | 'view_select' | 'page' | 'filter' | 'reset' | 'followup';
+  kind: 'view' | 'view_select' | 'page' | 'filter' | 'reset' | 'followup' | 'receipt';
   target: string;
   label: string;
   delta?: number;
@@ -1321,6 +1324,18 @@ export function renderFeishuCard(
     expand(activeView.elements);
   }
 
+  if (spec.receipt && cardId) {
+    if (state.acknowledged) {
+      bodyElements.push({ tag: 'markdown', content: '✓ 已有人确认收到 · 仅作回执', text_size: 'notation' });
+    } else {
+      actions.receipt = { kind: 'receipt', target: 'receipt', label: '确认收到' };
+      bodyElements.push({
+        tag: 'button', text: { tag: 'plain_text', content: '确认收到（共享回执）' }, type: 'default',
+        behaviors: [{ type: 'callback', value: { card: cardId, act: 'receipt' } }],
+      });
+    }
+  }
+
   if (spec.actions.length && cardId) {
     bodyElements.push({ tag: 'hr' });
     bodyElements.push({
@@ -1482,7 +1497,10 @@ export function buildFeishuCard(args: unknown, options: { origin?: string; clean
     : widthModes.has(String(rawConfig.width_mode)) ? String(rawConfig.width_mode) as 'default' | 'fill' | 'compact'
     : cardFail('card_invalid', 'card.config.width_mode must be "default", "fill", or "compact".');
 
-  const interactive = views.length > 0 || ctx.seenListIds.size > 0 || actions.length > 0;
+  if (cardInput.receipt !== undefined && typeof cardInput.receipt !== 'boolean') {
+    cardFail('card_invalid', 'card.receipt must be a boolean.');
+  }
+  const interactive = views.length > 0 || ctx.seenListIds.size > 0 || actions.length > 0 || cardInput.receipt === true;
   const spec: SanitizedCardSpec = {
     config: { width_mode: widthMode, update_multi: true, enable_forward: rawConfig.enable_forward !== false },
     ...(header ? { header } : {}),
@@ -1490,6 +1508,7 @@ export function buildFeishuCard(args: unknown, options: { origin?: string; clean
     views,
     default_view: defaultView,
     view_switcher: viewSwitcher,
+    ...(cardInput.receipt === true ? { receipt: true } : {}),
     actions,
     interactive,
   };
@@ -1581,14 +1600,17 @@ export function applyInteractiveCardAction(
   option?: string,
 ): { kind: 'update'; nextState: InteractiveCardState; toast: string } | { kind: 'followup'; label: string; prompt: string } | { kind: 'invalid'; toast: string } {
   const { actions } = renderFeishuCard(spec, state, cardId);
-  const descriptor = actions[act];
+  const descriptor = Object.hasOwn(actions, act) ? actions[act] : undefined;
   if (!descriptor) return { kind: 'invalid', toast: '该操作已过期，请刷新卡片后重试' };
 
+  if (descriptor.kind === 'receipt') {
+    return { kind: 'update', nextState: { ...state, acknowledged: true }, toast: '已确认收到，仅作回执' };
+  }
   if (descriptor.kind === 'followup') {
     return { kind: 'followup', label: descriptor.label, prompt: descriptor.prompt! };
   }
   const next: InteractiveCardState = {
-    view: state.view,
+    ...state,
     lists: Object.fromEntries(Object.entries(state.lists).map(([k, v]) => [k, { page: v.page, filters: { ...v.filters } }])),
   };
   if (descriptor.kind === 'view') {

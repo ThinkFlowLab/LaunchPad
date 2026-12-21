@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import {
   applyInteractiveCardAction,
@@ -393,4 +394,30 @@ test('table and paginated_list normalize widths, row_height, header_style, tag c
   assert.equal(healedTable.header_style.text_size, 'heading');
   assert.deepEqual(healedTable.columns.map(c => c.width), ['80px', '80px']);
   assert.equal(healedTable.rows[0].status[0].color, 'neutral');
+});
+
+test('engineering recipes compile and receipt only updates the shared card once', () => {
+  const guide = readFileSync(new URL('../../../../skills/feishu-cards/references/engineering.md', import.meta.url), 'utf8');
+  const recipes = [...guide.matchAll(/```json\n([\s\S]*?)```/g)].map(match => JSON.parse(match[1]));
+  assert.equal(recipes.length, 4);
+  for (const recipe of recipes) {
+    const { spec, state, interactive } = buildFeishuCard(recipe);
+    assert.ok(interactive);
+    const received = applyInteractiveCardAction(spec, state, 'sample', 'receipt');
+    assert.equal(received.kind, 'update');
+    assert.equal(received.nextState.acknowledged, true);
+    const rendered = renderFeishuCard(spec, received.nextState, 'sample');
+    assert.match(rendered.summary, /已有人确认收到/);
+    assert.equal(rendered.actions.receipt, undefined);
+    assert.equal(applyInteractiveCardAction(spec, received.nextState, 'sample', 'receipt').kind, 'invalid');
+    for (const action of recipe.card.actions) {
+      const follow = applyInteractiveCardAction(spec, received.nextState, 'sample', 'a:' + action.id);
+      assert.equal(follow.kind, 'followup');
+      assert.equal(follow.prompt, action.prompt);
+    }
+  }
+  const input = { elements: [{ tag: 'markdown', content: 'hello' }] };
+  const plain = buildFeishuCard({ card: input });
+  assert.equal(applyInteractiveCardAction(plain.spec, plain.state, 'sample', 'receipt').kind, 'invalid');
+  assert.throws(() => buildFeishuCard({ card: { ...input, receipt: 'true' } }), err => err.code === 'card_invalid');
 });

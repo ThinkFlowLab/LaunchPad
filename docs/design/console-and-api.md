@@ -91,6 +91,10 @@ Issue 详情的关联 PR（`GET /api/board/issues/:repo/:number` 的 `linked_pul
 - **管理命令与权限**：`management.ts` 提供查询 `get_overview_dashboard`、`list_overview_dashboard_revisions` 与命令 `overview_dashboard.preview`、`overview_dashboard.apply`、`overview_dashboard.cancel`。全部要求目标项目 `config.write` 的个人人类操作者；`ManagementService` 在 `checkNow`、`submit` 与 `query` 中拒绝群聊绑定与非人类主体，`ChannelServiceBindings.checkOperation` 亦双重拒绝群聊助手。预览持久化草稿但不改可见配置；应用前重新解析并阻止缺失数据源的布局（`400 overview_dashboard_missing_sources`，`detail.missing_sources`）；应用写审计 `repository.overview_dashboard.updated`，取消写 `repository.overview_dashboard.draft_cancelled`。所有路径均不读写 `public_board_settings`。
 - **只读控制台 API**：`api.ts` 提供 `GET /api/repositories/:id/overview-dashboards`（两套看板当前解析结果与指标目录）、`GET /api/repositories/:id/overview-dashboards/:dashboard?window=7d|30d|90d`（默认 `7d`）与 `GET .../:dashboard/revisions`；共享项目 `tasks.read` 授权，跨项目 403，未知 dashboard 返回 `404 overview_dashboard_not_found`，非 GET 返回 405。
 
+### 个人协作记录
+
+`GET /api/repositories/:id/pr-metrics/my-contributions` 在项目 `tasks.read` 检查后只查询当前 principal。按仓库和 Bot PR 关联任务来源（优先 `task_origins`，缺失时使用授权主体）、提交纠偏的审计、当前有效 GitHub 数字身份参与的人工审校及生效的来源检视规则。仅返回编号、参与类别和合入后 720 小时内未驳回的回滚结果。页面按需调用，个人信息不并入共享快照及导出。
+
 ### 任务协作视图（#50 S3，`static/views/`）
 
 - 任务详情页由 `static/views/widgets.js` 的 `ensureTaskDetailView()` 组装，`static/views/task-session.js` 的 `startTaskDetailSession()`/`refreshTask()` 驱动 2 秒轮询，`static/views/task-detail.js` 负责标题操作、摘要、实时命令输出和 Esc 关闭交互，`static/views/task-cards.js` 负责各只读区块渲染，样式位于 `static/views.css`。DOM 顺序为：标题摘要卡（目标、下一步、故障提示、外部关联、角色流转框图）→ `#task-collab` 协作视图 → `details#task-diagnostics` 诊断详情抽屉 → `details#task-archive-fold` 归档审计抽屉。

@@ -1,4 +1,5 @@
 import { seed } from '../../../fixtures/store.mjs';
+import { auditAll } from '../../../fixtures/identity-copies.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
@@ -138,6 +139,7 @@ test('interactive card handles view switch, paginated_list filter/page, followup
     ['set_feishu_card', {
       card: {
         header: { title: '交互式多视图卡片', template: 'indigo' },
+        receipt: true,
         default_view: 'items',
         views: [
           {
@@ -191,10 +193,24 @@ test('interactive card handles view switch, paginated_list filter/page, followup
   assert.equal(cardRow.spec, 'file');
   assert.ok(existsSync(channelCardPath(f.h.store, cardRow.id)));
 
+  const receipt = interactiveClick(cardRow.id, 'receipt', { actor: 'ou_bob', chat: 'oc_group_interactive' });
+  const forged = interactiveClick(cardRow.id, 'receipt', { message: 'wrong', chat: 'oc_group_interactive' });
+  assert.equal((await post(f.h, f.id, forged)).value.toast.type, 'warning');
+  const result = await post(f.h, f.id, receipt);
+  assert.match(JSON.stringify(result.value.card.data), /已有人确认收到/);
+  assert.doesNotMatch(JSON.stringify(result.value.card.data), /ou_bob/);
+  const retry = await post(f.h, f.id, receipt);
+  assert.equal(retry.value.toast.content, '操作已处理');
+  assert.match(JSON.stringify(retry.value.card.data), /已有人确认收到/);
+  const audits = await auditAll(f.h.store, "SELECT user_id FROM audit WHERE action='channel.card.received' AND resource_id=?", cardRow.id);
+  assert.equal(audits.length, 1);
+  assert.match(audits[0].user_id, /^feishu:[0-9a-f]{64}$/);
+
   // 1) Page next -> returns toast AND updated Card JSON 2.0 synchronously (no async PATCH wait)
   const pageEvent = interactiveClick(cardRow.id, 'p:rows:next', { message: 'remote-1', chat: 'oc_group_interactive' });
   const pageRes = await post(f.h, f.id, pageEvent);
   assert.equal(pageRes.status, 200);
+  assert.match(JSON.stringify(pageRes.value.card.data), /已有人确认收到/);
   assert.equal(pageRes.value.toast.type, 'info');
   assert.match(pageRes.value.toast.content, /第 2 页/);
   assert.equal(pageRes.value.card.type, 'raw');
@@ -252,6 +268,7 @@ test('interactive card handles view switch, paginated_list filter/page, followup
   assert.match(blocked.value.toast.content, /失效/);
   assert.equal(blocked.value.card, undefined);
   // Retrying an earlier event_id after fence revocation must NOT leak card content
+  assert.equal((await post(f.h, f.id, receipt)).value.card, undefined);
   const retryAfterDisable = await post(f.h, f.id, pageEvent);
   assert.equal(retryAfterDisable.value.toast.content, '操作已处理');
   assert.equal(retryAfterDisable.value.card, undefined);

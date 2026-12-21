@@ -1,4 +1,5 @@
 import { metrics } from './repo.js';
+import { myContributions } from './contributions.js';
 import type { Store } from '../storage/database.js';
 import { repository, scope, type Actor } from '../app/auth.js';
 import { authorize } from '../identity/authorization.js';
@@ -99,6 +100,11 @@ export async function prMetricsApi(
 
   const repoId = decodeURIComponent(repoMatch[1]!);
   const tail = repoMatch[2] || '';
+
+  if (method === 'GET' && tail === 'my-contributions') {
+    repository(store, user, repoId);
+    return myContributions(store, user, repoId);
+  }
 
   if (method === 'GET' && tail === 'overview') {
     repository(store, user, repoId);

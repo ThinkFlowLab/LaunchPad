@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { seed } from '../../../fixtures/store.mjs';
 import assert from 'node:assert/strict';
 import { oldSql } from '../../../../dist/db/old-sql.js';
 import { harness, setup, account, repository, testPassword } from '../../../fixtures/helpers.mjs';
@@ -239,4 +240,50 @@ test('observability APIs: definitions/RBAC/cross-project isolation, compare/tren
   ]) {
     assert.ok(!publicText.includes(secret), `public board leaked ${secret}`);
   }
+});
+
+test('my contributions are scoped to this principal, this repository and confirmed identity evidence', async t => {
+  const h = await harness(t);
+  const { admin } = await setup(h);
+  const acc = await account(admin);
+  await repository(admin, acc.id, '101');
+  await repository(admin, acc.id, '102');
+  const login = { username: 'contributor', password: testPassword() };
+  const created = await admin('/api/users', 'POST', { ...login, repository_ids: ['101'] });
+  const principal = created.value.user.id;
+  const me = h.client();
+  assert.equal((await me('/api/auth/login', 'POST', login)).status, 200);
+  const url = '/api/repositories/101/pr-metrics/my-contributions';
+  assert.equal((await me(url.replace('101', '102'))).status, 403);
+  const sql = h.store.pg.sql;
+  await sql`INSERT INTO tasks(id,repository_id,kind,status,summary,created_at,updated_at)
+    VALUES('source','101','task.request','completed','PRIVATE',now(),now())`;
+  await sql`INSERT INTO task_origins(task_id,project_id,principal_id,source_kind,owner_key,config_revision)
+    VALUES('source','101',${principal},'console','owner',1)`;
+  await sql`INSERT INTO audit(id,user_id,repository_id,action,resource_id,created_at)
+    VALUES('steer',${principal},'101','task.steering','source',now())`;
+  await sql`INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id)
+    SELECT '101',n,n::text,'55','101','branch','sha',CASE WHEN n < 4 THEN 'source' ELSE 'other' END FROM generate_series(1,5) n`;
+  await sql`INSERT INTO pr_lifecycle_metrics(repository_id,pr_number,state,created_at,updated_at,merged_at)
+    SELECT '101',n,'merged',now()-interval '65 days',now(),now()-n*interval '15 days' FROM generate_series(1,5) n`;
+  await sql`INSERT INTO pr_outcome_attributions(id,repository_id,target_pr_number,outcome_kind,evidence_type,evidence_ref,confidence,detected_at)
+    VALUES('r2','101',2,'revert','pr','PRIVATE','manual_confirmed',now()-interval '20 days'),
+          ('r3','101',3,'revert','pr','PRIVATE','manual_dismissed',now()-interval '25 days')`;
+  await sql`INSERT INTO pr_lifecycle_events(id,repository_id,pr_number,event_type,actor_github_id,external_ref,occurred_at)
+    VALUES('ev','101',4,'human_changes_requested','314','PRIVATE',now())`;
+  await sql`INSERT INTO review_learnings(id,repository_id,source_pr_number,source_actor_id,status,summary)
+    VALUES('lr','101',4,'314','active','PRIVATE'),('other','101',5,'315','active','PRIVATE')`;
+  const first = await me(url);
+  assert.equal(first.status, 200, JSON.stringify(first.value));
+  assert.deepEqual(first.value.items.map(r => [r.pr_number, r.outcome]), [[3, 'no_revert'], [2, 'reverted'], [1, 'observing']]);
+  assert.ok(first.value.items.every(r => r.initiated && r.steered && !r.reviewed && !r.learned));
+  await seed(h.store, `INSERT INTO external_identities(id,principal_id,provider,host,connector,external_tenant,
+    external_actor,display_name,status,verified_at) VALUES('gh',?,'github','github.com','','','314','person','active',?)`, principal, Date.now());
+  const linked = await me(url);
+  assert.equal(linked.value.items.length, 4);
+  assert.deepEqual(linked.value.items[0], { pr_number: 4, initiated: false, steered: false, reviewed: true, learned: true, outcome: 'no_revert' });
+  assert.doesNotMatch(JSON.stringify(linked.value), /PRIVATE|314|source/);
+  assert.deepEqual((await admin(url + '?principal_id=' + principal)).value.items, []);
+  await seed(h.store, "UPDATE external_identities SET status='revoked' WHERE id='gh'");
+  assert.equal((await me(url)).value.items.length, 3);
 });

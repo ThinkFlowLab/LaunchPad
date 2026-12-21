@@ -1116,11 +1116,53 @@ function createDeliveryHealthDashboard({ repositoryId, initialData, initialWindo
     feedback: null,
     showSettings: false,
     showAttributions: false,
+    contributions: null,
     attributions: [],
     attributionsLoading: false,
     attributionsError: null,
     submitting: false,
   };
+
+  async function toggleContributions() {
+    if (dState.contributions) {
+      dState.contributions = null;
+      render();
+      return;
+    }
+    const request = { loading: true };
+    dState.contributions = request;
+    render();
+    try {
+      const result = await api(`/api/repositories/${encodeURIComponent(repositoryId)}/pr-metrics/my-contributions`);
+      request.items = result.items;
+    } catch (error) {
+      request.error = readErrorText(error);
+    } finally {
+      request.loading = false;
+      if (dState.contributions === request) render();
+    }
+  }
+
+  function contributionPanel(snap, result) {
+    const panel = element('article', '', 'delivery-obs-panel');
+    panel.dataset.testid = 'delivery-my-contributions';
+    panel.append(element('h4', '我的协作记录', 'delivery-metric-title'),
+      element('p', '仅本人可见 · 按编号展示最近 50 个参与的 Bot PR，独立于上方统计窗口。审校表示参与过评审，回滚以已采集的默认分支归因为准。', 'delivery-kv-sub'));
+    if (result.loading || result.error || !result.items?.length) {
+      panel.append(element('p', result.loading ? '正在读取…' : result.error || '暂无可关联的协作记录', result.error ? 'view-error' : 'muted'));
+      return panel;
+    }
+    const outcomes = { observing: '观察中', reverted: '30 天内回滚', no_revert: '满 30 天无回滚记录', unavailable: '暂无默认分支合入记录' };
+    const rows = result.items.map(item => {
+      const row = element('tr', '');
+      const roles = [item.initiated && '发起需求', item.steered && '提交纠偏', item.reviewed && '参与审校', item.learned && '沉淀检视规则'];
+      row.append(deliveryDrillLinkCell(snap.full_name, 'pr', item.pr_number, `PR #${item.pr_number}`),
+        element('td', roles.filter(Boolean).join(' · ')), element('td', outcomes[item.outcome] || '—'));
+      return row;
+    });
+    panel.append(deliveryDrillTable('delivery-contributions-table', ['PR', '我的参与', '合入后结果'], rows));
+    return panel;
+  }
 
   async function loadWindow(win) {
     dState.window = win;
@@ -1469,6 +1511,10 @@ function createDeliveryHealthDashboard({ repositoryId, initialData, initialWindo
     }, 'quiet');
     attrBtn.dataset.testid = 'delivery-attributions-toggle';
     ctrlWrap.append(attrBtn);
+    const mine = button(dState.contributions ? '收起协作记录' : '我的协作记录', () => void toggleContributions(), 'quiet');
+    mine.dataset.testid = 'delivery-my-contributions-toggle';
+    mine.setAttribute('aria-expanded', String(Boolean(dState.contributions)));
+    ctrlWrap.append(mine);
 
     if (canConfigure) {
       const cfgBtn = button(dState.showSettings ? '收起配置' : '指标阈值与定时回归配置', () => {
@@ -1493,6 +1539,7 @@ function createDeliveryHealthDashboard({ repositoryId, initialData, initialWindo
       nodes.push(fb);
     }
 
+    if (dState.contributions) nodes.push(contributionPanel(snap, dState.contributions));
     if (dState.showSettings && canConfigure) nodes.push(renderSettingsForm(snap));
     if (dState.showAttributions) nodes.push(renderAttributionsPanel());
 

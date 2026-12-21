@@ -159,6 +159,10 @@ test('PR delivery health metrics render across #/projects snapshot, single-proje
     await expect(page).toHaveURL(/#\/projects\/101\/overview\/delivery$/);
     await expect(page.locator('[data-workbench-view="delivery"]')).toHaveAttribute('aria-current', 'page');
     const dashboard = page.getByTestId('delivery-health-dashboard');
+    await page.getByTestId('delivery-my-contributions-toggle').click();
+    await expect(page.getByTestId('delivery-my-contributions')).toContainText('暂无可关联的协作记录');
+    await page.getByTestId('delivery-my-contributions-toggle').click();
+    await expect(page.getByTestId('delivery-my-contributions')).toHaveCount(0);
     await expect(dashboard).toBeVisible();
     await expect(page.getByTestId('delivery-breach-banner')).toBeVisible();
     await expect(page.getByTestId('delivery-goal-quality')).toContainText('回滚 1 次');

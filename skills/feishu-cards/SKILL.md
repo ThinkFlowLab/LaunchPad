@@ -32,6 +32,10 @@ description: Decide when to reply in Feishu with a general-purpose Card JSON 2.0
    - Never fabricate metrics, counts, or statuses to fill out a visual template.
    - Always finish your turn with a concise plain-text summary (used as fallback if Feishu rejects the card and recorded in conversation history).
 
+## Engineering updates
+
+For review evidence, benchmark comparisons, long-running work with a decision, or resource diagnosis, consult [Engineering templates](references/engineering.md). Replace all example values with verified data. Set `receipt: true` only when a shared acknowledgment is useful. One reader marks the card as received for everyone. This never approves a PR, authorizes a deployment, changes a task or starts a model turn. Use a separate visible follow-up for further investigation.
+
 ## Reference Guides
 
 - Component syntax, `table` column types, and mobile-safe VChart `chart` recipes: [Component Reference](references/components.md)

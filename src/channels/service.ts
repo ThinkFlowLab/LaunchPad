@@ -937,6 +937,10 @@ export class ChannelService {
     }
     const { spec, footer_note, console_url } = opened;
     const currentState = JSON.parse(cardRow.state);
+    if (action.act === 'receipt' && (action.tag !== 'button' || !cardRow.remote_message_id || action.option !== undefined)) {
+      await recordIgnored();
+      return toast('warning', '回执未绑定有效的卡片消息');
+    }
     const outcome = applyInteractiveCardAction(spec, currentState, cardRow.id, action.act!, action.option);
     if (outcome.kind === 'invalid') { await recordIgnored(); return toast('warning', outcome.toast); }
     if (outcome.kind === 'update') {
@@ -950,6 +954,11 @@ export class ChannelService {
         await channelRun(this.store, "INSERT INTO channel_inbox(id,connector_id,event_id,dedup_key,payload,state,chat_ref,created_at) VALUES(?,?,?,?,?,'completed',?,?)",
           inboxId, c.id, event.event_id, 'card:' + event.event_id, this.store.secrets.seal(event, 'channel-event:' + inboxId), chat.id, now);
         await channelRun(this.store, 'UPDATE channel_connectors SET last_received_at=?,last_error=NULL WHERE id=?', now, c.id);
+        if (action.act === 'receipt') {
+          // A receipt belongs to the shared card, never to the card creator or a project approver.
+          const actor = digest(JSON.stringify([c.id, event.actor_tenant, event.actor_id]));
+          this.store.audit('feishu:' + actor, 'channel.card.received', cardRow.id);
+        }
         // Keep the local message ledger synchronized immediately alongside the synchronous callback card response.
         if (event.message_id && await channelGet(this.store, 'SELECT 1 FROM channel_messages WHERE chat_id=? AND message_id=?', chat.id, event.message_id)) {
           await this.ledger.merge(chat, { message_id: event.message_id, sender_id: c.bot_open_id, sender_tenant: c.installation_tenant, sender_type: 'app',
