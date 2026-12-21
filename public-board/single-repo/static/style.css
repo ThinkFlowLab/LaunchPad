@@ -1119,6 +1119,7 @@ td.nowrap { white-space: nowrap; }
 .ci-job-pill.success { border-color: var(--ci-ok-border); background: var(--ci-ok-bg); color: var(--ci-ok-ink); }
 .ci-job-pill.failure { border-color: var(--ci-bad-border); background: var(--ci-bad-bg); color: var(--ci-bad-ink); }
 .ci-job-pill.cancelled { border-color: var(--ci-cancel-border); background: var(--ci-cancel-bg); color: var(--ci-cancel-ink); }
+
 @media (max-width: 1120px) {
   .ci-wf-analytics { grid-template-columns: minmax(0, 1fr); }
 }
@@ -1255,8 +1256,32 @@ td.nowrap { white-space: nowrap; }
 .ci-folded-row td { background: var(--surface-2); text-align: left; }
 .ci-list-row.is-linked td, .ci-list-row.is-linked .ci-list-name { background: var(--ci-blue-bg); }
 
+/* Single workflow: when / what, daily charts, hotspots */
+.ci-wf-explain { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px; }
+.ci-when-list, .ci-cond-list { margin: 0 0 6px; padding-left: 18px; font-size: 13px; }
+.ci-when-list li { font-weight: 600; }
+.ci-cond-list li { margin: 2px 0; overflow-wrap: anywhere; }
+.ci-explain-sub { margin: 10px 0 4px; font-size: 12px; font-weight: 650; color: var(--ink-2); }
+.ci-paths { font-size: 12.5px; margin-top: 4px; }
+.ci-paths summary { cursor: pointer; color: var(--link); }
+.ci-paths ul { margin: 4px 0; padding-left: 18px; max-height: 220px; overflow-y: auto; }
+.ci-relations { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 8px 0 4px; font-size: 13px; }
+.ci-daily-grid { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 14px; }
+.ci-daily-grid figure { margin: 0; min-width: 0; }
+.ci-daily-svg { width: 100%; height: auto; display: block; }
+.ci-daily-svg .bar-ok { fill: var(--good); }
+.ci-daily-svg .bar-fail { fill: var(--critical); }
+.ci-daily-svg .bar-cancel { fill: var(--muted); }
+.ci-daily-svg .bar-skip { fill: var(--axis); }
+.ci-daily-svg .trend-line.p50, .ci-daily-svg .trend-dot.p50 { --c: var(--s1); }
+.ci-daily-svg .trend-line.p90, .ci-daily-svg .trend-dot.p90 { --c: var(--s2); }
+.ci-pill-sw.skipped { background: var(--axis); border-color: var(--axis); }
+.ci-line-sw { display: inline-block; width: 14px; height: 3px; border-radius: 2px; background: var(--s1); }
+.ci-line-sw.p90 { background: var(--s2); }
+
 @media (max-width: 1120px) {
   .ci-health-tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .ci-wf-explain, .ci-daily-grid { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 900px) {
   .ci-list-tools input[type="search"] { min-width: 0; flex: 1 1 180px; min-height: 44px; }
@@ -1295,4 +1320,8 @@ td.nowrap { white-space: nowrap; }
   .ci-list-row .ci-day { width: 14px; }
   .ci-list-table .ci-group-row th, .ci-list-table .ci-folded-row td { display: block; }
   .ci-list-table .ci-group-row .ci-group-head { position: static; width: auto; max-width: none; }
+  /* Daily charts keep a readable text size and scroll sideways instead of shrinking. */
+  .ci-daily-grid figure { overflow-x: auto; }
+  .ci-daily-svg { min-width: 520px; }
+  .ci-def-jobs th:first-child, .ci-def-jobs td:first-child { min-width: 84px; }
 }

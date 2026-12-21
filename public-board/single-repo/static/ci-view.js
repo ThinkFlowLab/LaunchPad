@@ -1707,6 +1707,28 @@
   }
 
   // --------------------------------------------------- single workflow detail
+  // Full counts for the detail KPIs from the collector's per-day statistics (#238). The shard keeps only the newest
+  // runs, so counting them undercounts busy CIs; durations exist for the 7- and 30-day windows only.
+  function fullWindowStats(shard, dayWin) {
+    const daily = shard?.daily_30d;
+    const s30 = shard?.stats_30d;
+    if (!Array.isArray(daily) || !daily.length || !s30) return null;
+    const slice = daily.slice(Math.max(0, daily.length - dayWin));
+    const sum = (k) => slice.reduce((acc, d) => acc + (d[k] || 0), 0);
+    const ok = sum('success');
+    const fail = sum('failure');
+    const durs = dayWin >= 30 ? s30 : dayWin === 7 ? shard.stats_7d : null;
+    return {
+      total: sum('total'), ok, fail, cancelled: sum('cancelled'), skipped: sum('skipped'),
+      success_rate: ok + fail ? Math.round((ok * 1000) / (ok + fail)) / 10 : null,
+      durations: durs ? { median: durs.median_duration_s ?? null, p90: durs.p90_duration_s ?? null, max: dayWin >= 30 ? s30.max_duration_s ?? null : null } : null,
+      failures_7d: s30.failures_7d || 0,
+      last_failure_at: s30.last_failure_at || null,
+      by_event: dayWin >= 30 ? s30.by_event || {} : null,
+      streak: shard.default_branch_streak?.failure_streak,
+    };
+  }
+
   function computeFilteredWorkflowView(shard, catalogItem) {
     const wf = shard?.workflow || catalogItem;
     const allDays = shard?.calendar_days || CI_STATE.context?.ciData?.calendar_days || [];
@@ -1731,7 +1753,8 @@
     const decided = filteredRuns.filter((r) => r.conclusion === 'success' || FAILURE_SET.has(r.conclusion));
     const ok = decided.filter((r) => r.conclusion === 'success').length;
     const fail = decided.length - ok;
-    const cancelled = filteredRuns.filter((r) => CANCEL_SET.has(r.conclusion)).length;
+    const cancelled = filteredRuns.filter((r) => r.conclusion === 'cancelled').length;
+    const skipped = filteredRuns.filter((r) => r.conclusion === 'skipped').length;
     const okDurs = filteredRuns.filter((r) => r.conclusion === 'success' && r.duration_s > 0).map((r) => r.duration_s);
     const decDurs = decided.filter((r) => r.duration_s > 0).map((r) => r.duration_s);
     const durs = (okDurs.length ? okDurs : decDurs).slice().sort((a, b) => a - b);
@@ -1840,20 +1863,35 @@
       })),
     ];
 
+    const sampled = {
+      total: filteredRuns.length,
+      ok, fail, cancelled, skipped,
+      success_rate: decided.length ? Math.round((ok * 1000) / decided.length) / 10 : null,
+      median_duration_s: medianDur,
+      p90_duration_s: p90Dur,
+      max_duration_s: maxDur,
+      failures_7d: failRuns7d.length,
+      last_failure_at: lastFailure?.created_at || null,
+      by_event: byEvent,
+    };
+    // A branch or event filter can only be answered from the sampled runs.
+    const full = !branchFilter && !eventFilter ? fullWindowStats(shard, dayWin) : null;
+    const stats = full ? {
+      ...sampled,
+      total: full.total, ok: full.ok, fail: full.fail, cancelled: full.cancelled, skipped: full.skipped,
+      success_rate: full.success_rate,
+      ...(full.durations ? { median_duration_s: full.durations.median, p90_duration_s: full.durations.p90, max_duration_s: full.durations.max ?? maxDur } : {}),
+      failures_7d: full.failures_7d, last_failure_at: full.last_failure_at,
+      by_event: full.by_event,
+    } : sampled;
+
     return {
       wf, days, zone, dayWin, targetBranch,
-      stats: {
-        total: filteredRuns.length,
-        ok, fail, cancelled,
-        success_rate: decided.length ? Math.round((ok * 1000) / decided.length) / 10 : null,
-        median_duration_s: medianDur,
-        p90_duration_s: p90Dur,
-        max_duration_s: maxDur,
-        failures_7d: failRuns7d.length,
-        last_failure_at: lastFailure?.created_at || null,
-        by_event: byEvent,
-      },
-      streak,
+      stats,
+      countsSampled: !full,
+      durationsSampled: !full?.durations,
+      sampleSize: allRuns.length,
+      streak: full && full.streak != null ? full.streak : streak,
       calRows,
       jobHealth,
       metricOptions,
@@ -1971,7 +2009,7 @@
       </div>
       ${wf.parse_error ? `<div class="banner warn ci-inline-banner"><span class="icon">⚠</span><div><div class="title">Workflow YAML 解析异常</div><div class="small">${esc(wf.parse_error)}</div></div></div>` : ''}
       <div class="ci-wf-defs">
-        <span class="ci-def-group"><span class="muted small">触发规则：</span>${triggerTags}</span>
+        ${(wf.trigger_text || catalogItem.trigger_text) ? '' : `<span class="ci-def-group"><span class="muted small">触发规则：</span>${triggerTags}</span>`}
         ${callsHtml}${calledByHtml}${downstreamHtml}${upstreamHtml}
       </div>
       <div class="ci-wf-filters">
@@ -1995,17 +2033,24 @@
 
     const view = computeFilteredWorkflowView(shard, catalogItem);
     const s = view.stats;
-    const evBreakdown = Object.entries(s.by_event).slice(0, 3).map(([ev, cnt]) => `${EVENT_DESC[ev] || EVENT_SHORT[ev] || ev} ${cnt}`).join(' · ');
+    const evBreakdown = s.by_event
+      ? Object.entries(s.by_event).slice(0, 3).map(([ev, cnt]) => `${EVENT_DESC[ev] || EVENT_SHORT[ev] || ev} ${n(cnt)}`).join(' · ')
+      : s.total ? `日均 ${n(Math.round(s.total / view.dayWin))} 次` : '';
+    const fullTotal = shard?.stats_30d?.total;
+    const sampleNote = view.countsSampled && fullTotal > view.sampleSize
+      ? `<p class="muted small ci-sample-note">按分支或事件筛选时，指标只能用分片里最近 ${n(view.sampleSize)} 次运行计算（近 30 天共 ${n(fullTotal)} 次）。</p>`
+      : '';
 
     // 1. 6 Exclusive KPI tiles
+    const noResultPct = s.total ? Math.round(((s.cancelled + s.skipped) * 1000) / s.total) / 10 : null;
     const kpiHtml = `<div class="tiles ci-wf-kpis">
-      <div class="tile ${rateTone(s.success_rate)}"><div class="label"><span>总体成功率</span></div><div class="value num">${pct(s.success_rate)}</div><div class="foot">${n(s.ok)} 成功 / ${n(s.fail)} 失败${s.cancelled ? ` / ${n(s.cancelled)} 取消` : ''}</div></div>
-      <div class="tile ${view.streak > 0 ? 'bad' : 'good'}"><div class="label"><span>${esc(view.targetBranch || '主干')} 当前连败</span></div><div class="value num">${n(view.streak)}<small>次</small></div><div class="foot">仅统计 ${esc(wf.name)} 自身</div></div>
-      <div class="tile ${s.failures_7d > 0 ? 'warn' : ''}"><div class="label"><span>7 天失败</span></div><div class="value num">${n(s.failures_7d)}</div><div class="foot">${s.last_failure_at ? `最近失败：${ago(s.last_failure_at)}` : '近 7 天无失败'}</div></div>
-      <div class="tile"><div class="label"><span>中位耗时</span></div><div class="value num">${dur(s.median_duration_s)}</div><div class="foot">成功运行样本</div></div>
-      <div class="tile"><div class="label"><span>P90 耗时</span></div><div class="value num">${dur(s.p90_duration_s)}</div><div class="foot">${s.max_duration_s != null ? `最长 ${dur(s.max_duration_s)}` : '暂无样本'}</div></div>
       <div class="tile"><div class="label"><span>近 ${view.dayWin} 天运行</span></div><div class="value num">${n(s.total)}</div><div class="foot">${esc(evBreakdown || '暂无运行')}</div></div>
-    </div>`;
+      <div class="tile ${rateTone(s.success_rate)}"><div class="label"><span>成功率</span></div><div class="value num">${pct(s.success_rate)}</div><div class="foot">${n(s.ok)} 成功 / ${n(s.fail)} 失败 · 不含取消/跳过</div></div>
+      <div class="tile"><div class="label"><span>取消 / 跳过</span></div><div class="value num">${n(s.cancelled)} <small>/ ${n(s.skipped)}</small></div><div class="foot">${noResultPct == null ? '暂无运行' : `占全部运行 ${noResultPct}%`}</div></div>
+      <div class="tile"><div class="label"><span>耗时 P50 / P90</span></div><div class="value num">${compactDur(s.median_duration_s)} <small>/ ${compactDur(s.p90_duration_s)}</small></div><div class="foot">${s.median_duration_s == null ? '暂无样本' : `${view.durationsSampled && !view.countsSampled ? `最近 ${n(view.sampleSize)} 次里的成功运行` : '成功运行'}${s.max_duration_s != null ? ` · 最长 ${dur(s.max_duration_s)}` : ''}`}</div></div>
+      <div class="tile ${s.failures_7d > 0 ? 'warn' : ''}"><div class="label"><span>近 7 天失败</span></div><div class="value num">${n(s.failures_7d)}</div><div class="foot">${s.last_failure_at ? `最近失败：${ago(s.last_failure_at)}` : '近 7 天无失败'}</div></div>
+      <div class="tile ${view.streak > 0 ? 'bad' : 'good'}"><div class="label"><span>${esc(view.targetBranch || '主干')} 连续失败</span></div><div class="value num">${n(view.streak)}<small>次</small></div><div class="foot">仅统计 ${esc(wf.name)} 自身</div></div>
+    </div>${sampleNote}`;
 
     // 2. Dynamic event x branch calendar
     const axisTh = view.days.map((d) => `<th scope="col" class="ci-day-th"><time datetime="${esc(d.date)}">${dayLabel(d.date)}</time></th>`).join('');
@@ -2135,7 +2180,177 @@
         : '<div class="empty">当前筛选范围内没有运行记录</div>'}
     </section>`;
 
-    return `${headerHtml}${kpiHtml}${calHtml}${analyticsHtml}${runsCard}`;
+    // Design 3.2 order: when / what, how it runs, where failures concentrate, recent runs.
+    return `${headerHtml}${renderWhenWhat(shard, catalogItem)}${kpiHtml}${renderDailyCharts(shard, catalogItem)}${renderHotspots(shard)}${calHtml}${analyticsHtml}${runsCard}`;
+  }
+
+  // ------------------------------------------- single workflow: when / what / charts
+  function concurrencyText(conc, scope) {
+    if (!conc || !conc.group) return '';
+    const cancel = conc.cancel_in_progress;
+    const how = cancel === true
+      ? '新运行到来时取消正在跑的那次'
+      : cancel === false
+        ? '正在跑的不取消；期间又来的运行只保留最新一个排队，旧的排队运行会被取消'
+        : `是否取消正在跑的由表达式 ${cancel} 决定`;
+    return `${scope}同一并发组同时只跑 1 次，${how}`;
+  }
+
+  function renderWhenWhat(shard, catalogItem) {
+    const wf = shard?.workflow || catalogItem;
+    const trg = wf.trigger_text || catalogItem.trigger_text;
+    if (!trg) return '';
+    const jobs = Array.isArray(wf.jobs_detail) ? wf.jobs_detail : [];
+    const jobName = new Map((wf.jobs_defined || []).map((j) => [j.id, j.name || j.id]));
+    const whenItems = trg.main.map((t) => `<li>${esc(t)}</li>`).join('');
+    const extras = trg.extra.map((x) => `<span class="ci-trg-extra">${esc(x)}</span>`).join('');
+    const pathBlocks = (wf.triggers || []).flatMap((t) => [
+      t.paths?.length ? { label: `${t.event} 仅在改动以下路径时触发`, list: t.paths } : null,
+      t.paths_ignore?.length ? { label: `${t.event} 只改以下路径时不触发`, list: t.paths_ignore } : null,
+    ]).filter(Boolean);
+    const pathsHtml = pathBlocks.map((b) => `<details class="ci-paths"><summary>${esc(b.label)}（${b.list.length}）</summary><ul>${b.list.map((p) => `<li><code>${esc(p)}</code></li>`).join('')}</ul></details>`).join('');
+    const condRows = jobs.filter((j) => j.conditions?.length).map((j) => {
+      const parts = j.conditions.map((c) => (c.text ? esc(c.text) : `<code${tip('无法自动翻译，原样显示')}>${esc(c.raw)}</code>`));
+      return `<li><strong>${esc(jobName.get(j.id) || j.id)}</strong>：${parts.join('；')}</li>`;
+    }).join('');
+    const concLines = [
+      concurrencyText(wf.concurrency, '整个流程：'),
+      ...jobs.filter((j) => j.concurrency).map((j) => concurrencyText(j.concurrency, `Job ${jobName.get(j.id) || j.id}：`)),
+    ].filter(Boolean);
+    const concGroups = [wf.concurrency, ...jobs.map((j) => j.concurrency)].filter((c) => c?.group).map((c) => c.group);
+
+    const health = new Map((shard?.job_health || []).map((j) => [j.name, j]));
+    const jobRows = jobs.map((j) => {
+      const name = jobName.get(j.id) || j.id;
+      const def = (wf.jobs_defined || []).find((d) => d.id === j.id) || {};
+      const h = health.get(name);
+      const matrix = j.matrix ? (j.matrix.expression ? '动态矩阵' : `矩阵 ${j.matrix.size ?? '?'} 组${j.matrix.max_parallel === 1 ? '（串行）' : j.matrix.max_parallel ? `（最多并行 ${j.matrix.max_parallel}）` : ''}`) : '';
+      const uses = def.uses ? `调用 ${def.uses.replace(/^\.\//, '')}` : '';
+      const needs = def.needs?.length ? `依赖 ${def.needs.map((x) => jobName.get(x) || x).join('、')}` : '';
+      return `<tr>
+        <td><strong>${esc(name)}</strong>${[matrix, uses, needs].filter(Boolean).length ? `<div class="sub">${esc([matrix, uses, needs].filter(Boolean).join(' · '))}</div>` : ''}</td>
+        <td>${j.runs_on ? `<code>${esc(j.runs_on)}</code>` : '<span class="muted">—</span>'}</td>
+        <td class="num nowrap">${j.timeout_minutes != null ? `${esc(String(j.timeout_minutes))} 分钟` : '<span class="muted">默认 360 分钟</span>'}</td>
+        <td class="num">${h?.success_median_duration_s != null ? dur(h.success_median_duration_s) : '<span class="muted">—</span>'}</td>
+      </tr>`;
+    }).join('');
+    const relations = [
+      ...(wf.remote_calls || []).map((c) => `调用 ${esc(c.repo)} 的 ${esc(String(c.path || '').split('/').pop())}${c.ref ? `@${esc(c.ref)}` : ''}`),
+      ...(wf.dispatches || []).map((d) => (d.key ? `派发 <button type="button" class="ci-inline-link" data-ci-select="${esc(d.key)}">${esc(d.name)}</button>` : `派发 ${esc(d.name)}`)),
+      ...(wf.dispatched_by || []).map((d) => `由 <button type="button" class="ci-inline-link" data-ci-select="${esc(d.key)}">${esc(d.name)}</button> 派发`),
+    ];
+    const queue = shard?.queue_p50_s;
+    return `<div class="ci-wf-explain">
+      <section class="card" aria-label="什么时候跑">
+        <div class="ci-card-head"><div class="ci-card-title-wrap"><h3>什么时候跑</h3><span class="sub">按 YAML 的 on: 和 Job 的 if: 翻译</span></div></div>
+        ${whenItems ? `<ul class="ci-when-list">${whenItems}</ul>` : '<div class="muted small">没有可读的触发声明</div>'}
+        ${extras ? `<div class="ci-trg-extras">${extras}</div>` : ''}
+        ${pathsHtml}
+        ${condRows ? `<div class="ci-explain-sub">执行条件（Job 级 if:）</div><ul class="ci-cond-list">${condRows}</ul>` : ''}
+        ${concLines.length ? `<div class="ci-explain-sub">并发策略</div><ul class="ci-cond-list">${concLines.map((l) => `<li>${esc(l)}</li>`).join('')}</ul><div class="muted small">并发组：${concGroups.map((g) => `<code>${esc(g)}</code>`).join('、')}。被新运行顶掉的会记为“取消”，不是故障。</div>` : ''}
+      </section>
+      <section class="card" aria-label="做什么">
+        <div class="ci-card-head"><div class="ci-card-title-wrap"><h3>做什么</h3><span class="sub">${esc(wf.job_summary || catalogItem.job_summary || '')}</span></div></div>
+        ${jobRows ? `<div class="table-wrap"><table class="ci-def-jobs"><thead><tr><th>Job</th><th>运行环境</th><th class="num">超时</th><th class="num">成功时中位耗时</th></tr></thead><tbody>${jobRows}</tbody></table></div>` : '<div class="muted small">没有 Job 定义</div>'}
+        ${relations.length ? `<div class="ci-relations">${relations.map((r) => `<span>${r}</span>`).join('')}</div>` : ''}
+        ${queue != null ? `<div class="muted small">成功运行排队等 runner 的中位时间：${esc(dur(queue))}</div>` : ''}
+      </section>
+    </div>`;
+  }
+
+  // Daily results split into success/failure and cancelled/skipped rows (each with its own scale), and the
+  // P50/P90 of successful runs, from the exact per-day counts of all runs.
+  function renderDailyCharts(shard, catalogItem) {
+    const daily = shard?.daily_30d;
+    const allDays = shard?.calendar_days || [];
+    if (!Array.isArray(daily) || !daily.length || !allDays.length) return '';
+    const win = CI_STATE.detailDays === 7 ? 7 : CI_STATE.detailDays === 14 ? 14 : 30;
+    const start = Math.max(0, allDays.length - win);
+    const days = allDays.slice(start).map((d, i) => ({ ...d, stats: daily[start + i] || { total: 0 } }));
+    const W = 720, left = 44, right = 8, colW = (W - left - right) / days.length, barW = Math.max(3, Math.min(18, colW * 0.62));
+    const x = (i) => left + i * colW + (colW - barW) / 2;
+    const label = (i) => `${dayLabel(days[i].date)}`;
+    const every = Math.max(1, Math.ceil(days.length / 10));
+    const xTicks = (y) => days.map((_, i) => (i % every === 0 || i === days.length - 1
+      ? `<text class="trend-tick" x="${(x(i) + barW / 2).toFixed(1)}" y="${y}" text-anchor="middle">${esc(label(i))}</text>` : '')).join('');
+    const rowH = 64;
+    const band = (top, keys, classes) => {
+      const max = Math.max(1, ...days.map((d) => keys.reduce((s, k) => s + (d.stats[k] || 0), 0)));
+      let html = `<text class="trend-tick" x="${left - 6}" y="${top + 8}" text-anchor="end">${esc(n(max))}</text><line class="trend-grid" x1="${left}" x2="${W - right}" y1="${top + rowH}" y2="${top + rowH}"></line>`;
+      days.forEach((d, i) => {
+        let y = top + rowH;
+        keys.forEach((k, ki) => {
+          const v = d.stats[k] || 0;
+          if (!v) return;
+          const h = Math.max(1.5, (v / max) * rowH);
+          y -= h;
+          html += `<rect class="${classes[ki]}" x="${x(i).toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}"></rect>`;
+        });
+        const t = [`${d.date} · ${n(d.stats.total || 0)} 次`, `成功 ${n(d.stats.success || 0)} · 失败 ${n(d.stats.failure || 0)}`, `取消 ${n(d.stats.cancelled || 0)} · 跳过 ${n(d.stats.skipped || 0)}`].join('\n');
+        html += `<rect class="sched-hit" x="${(left + i * colW).toFixed(1)}" y="${top}" width="${colW.toFixed(1)}" height="${rowH}"${tip(t)}></rect>`;
+      });
+      return html;
+    };
+    const resultsSvg = `<svg class="trend-svg ci-daily-svg" viewBox="0 0 ${W} ${rowH * 2 + 54}" role="img" aria-label="${esc(`${catalogItem.name} 每日结果`)}">
+      <text class="trend-tick" x="${left}" y="10">成功 / 失败</text>
+      ${band(14, ['success', 'failure'], ['bar-ok', 'bar-fail'])}
+      <text class="trend-tick" x="${left}" y="${rowH + 30}">取消 / 跳过</text>
+      ${band(rowH + 34, ['cancelled', 'skipped'], ['bar-cancel', 'bar-skip'])}
+      ${xTicks(rowH * 2 + 50)}
+    </svg>`;
+
+    const durDays = days.map((d, i) => ({ i, p50: d.stats.p50_s, p90: d.stats.p90_s })).filter((d) => d.p50 != null);
+    let durSvg = '<div class="empty small">窗口内没有成功运行的耗时</div>';
+    if (durDays.length) {
+      const H = 150, top = 10, bottom = 22;
+      const vmax = Math.max(...durDays.map((d) => d.p90 ?? d.p50));
+      const yAt = (v) => top + (1 - v / (vmax || 1)) * (H - top - bottom);
+      const cx = (i) => x(i) + barW / 2;
+      const line = (key, cls) => {
+        const pts = durDays.filter((d) => d[key] != null);
+        return pts.length > 1 ? `<polyline class="trend-line ${cls}" points="${pts.map((d) => `${cx(d.i).toFixed(1)},${yAt(d[key]).toFixed(1)}`).join(' ')}"></polyline>` : '';
+      };
+      const dots = durDays.map((d) => `<circle class="trend-dot p50" cx="${cx(d.i).toFixed(1)}" cy="${yAt(d.p50).toFixed(1)}" r="3"></circle>${d.p90 != null ? `<circle class="trend-dot p90" cx="${cx(d.i).toFixed(1)}" cy="${yAt(d.p90).toFixed(1)}" r="3"></circle>` : ''}<rect class="sched-hit" x="${(left + d.i * colW).toFixed(1)}" y="${top}" width="${colW.toFixed(1)}" height="${H - top - bottom}"${tip(`${days[d.i].date}\nP50 ${dur(d.p50)} · P90 ${dur(d.p90)}`)}></rect>`).join('');
+      durSvg = `<svg class="trend-svg ci-daily-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(`${catalogItem.name} 每日成功耗时 P50/P90`)}">
+        <text class="trend-tick" x="${left - 6}" y="${top + 8}" text-anchor="end">${esc(compactDur(vmax))}</text>
+        <line class="trend-grid" x1="${left}" x2="${W - right}" y1="${H - bottom}" y2="${H - bottom}"></line>
+        ${line('p90', 'p90')}${line('p50', 'p50')}${dots}${xTicks(H - 6)}
+      </svg>`;
+    }
+    const s = shard.stats_30d || catalogItem.stats_30d || {};
+    let reading = '';
+    if (s.median_duration_s != null && s.p90_duration_s != null) {
+      const gap = s.p90_duration_s - s.median_duration_s;
+      reading = gap > Math.max(60, s.median_duration_s * 0.5)
+        ? `近 30 天 P90 比 P50 高约 ${dur(gap)}：少数运行明显更慢，可在下方最近运行里按耗时对比。`
+        : `近 30 天 P50 ${dur(s.median_duration_s)}、P90 ${dur(s.p90_duration_s)}，耗时比较稳定。`;
+    }
+    return `<section class="card ci-daily-card" aria-label="每日结果与耗时">
+      <div class="ci-card-head"><div class="ci-card-title-wrap"><h3>近 ${win} 天每日结果与耗时</h3><span class="sub">按全部运行统计，不受上方分支/事件筛选影响</span></div></div>
+      <div class="ci-daily-grid">
+        <figure>${resultsSvg}<figcaption class="ci-legend"><span><i class="ci-pill-sw success"></i>成功</span><span><i class="ci-pill-sw failure"></i>失败</span><span><i class="ci-pill-sw cancelled"></i>取消</span><span><i class="ci-pill-sw skipped"></i>跳过</span><span class="muted">上下两行各用各的刻度</span></figcaption></figure>
+        <figure>${durSvg}<figcaption class="ci-legend"><span><i class="ci-line-sw p50"></i>P50</span><span><i class="ci-line-sw p90"></i>P90</span><span class="muted">${esc(reading)}</span></figcaption></figure>
+      </div>
+    </section>`;
+  }
+
+  function renderHotspots(shard) {
+    const spots = shard?.failure_hotspots;
+    if (!Array.isArray(spots)) return '';
+    const inspected = shard.failed_runs_inspected || 0;
+    const failures30 = shard.stats_30d?.failure || 0;
+    const body = spots.length
+      ? `<div class="table-wrap"><table class="ci-hotspot-table"><thead><tr><th>失败 Job</th><th>失败步骤</th><th class="num">次数</th><th>最近一次</th></tr></thead><tbody>${spots.map((h) => `<tr>
+          <td><strong>${esc(h.job)}</strong></td>
+          <td>${h.step ? esc(h.step) : '<span class="muted">未记录步骤</span>'}</td>
+          <td class="num">${n(h.count)}</td>
+          <td class="nowrap">${extLink(h.last_url, esc(ago(h.last_at)))}</td>
+        </tr>`).join('')}</tbody></table></div>`
+      : `<div class="empty small">${failures30 && !inspected ? `近 30 天有 ${n(failures30)} 次失败，还没有采集到这些运行的 Job 明细` : '近 30 天没有失败'}</div>`;
+    return `<section class="card ci-hotspot-card" aria-label="失败集中在哪">
+      <div class="ci-card-head"><div class="ci-card-title-wrap"><h3>失败集中在哪</h3><span class="sub">${inspected ? `最近 ${n(inspected)} 次失败运行，` : ''}按 Job 和失败步骤汇总</span></div></div>
+      ${body}
+    </section>`;
   }
 
   // ------------------------------------------------ single workflow SVG chart

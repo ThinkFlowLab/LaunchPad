@@ -616,6 +616,76 @@ test('GSBCiView health overview: summary, six tiles, problem list, scenario-grou
   V.state.listView = 'list';
 });
 
+test('GSBCiView detail page explains when and what, charts daily results and durations, and lists failure hotspots', () => {
+  const V = loadCiView();
+  const ciData = withHealthModel(makeSampleCiData());
+  const nightly = ciData.catalog[0];
+  const shard = {
+    schema_version: 6, line: 'main', default_branch: 'main', calendar_zone: 'Asia/Shanghai', calendar_days: ciData.calendar_days,
+    workflow: {
+      ...nightly,
+      triggers: [{ event: 'pull_request', paths: ['src/**', 'docs/**'] }, ...nightly.triggers],
+      jobs_detail: [{
+        id: 'e2e-real-scenarios', runs_on: 'self-hosted · Linux · X64', timeout_minutes: 90, matrix: { size: 2, keys: ['suite'], max_parallel: 1 },
+        conditions: [{ text: '仓库变量 ENABLE_E2E 打开', raw: "vars.ENABLE_E2E == 'true'" }, { text: null, raw: 'matrix.flag <x>' }],
+      }],
+      concurrency: { group: 'nightly-${{ github.ref }}', cancel_in_progress: false },
+      remote_calls: [{ job_id: 'x', repo: 'org/shared', path: '.github/workflows/build.yml', ref: 'v1' }],
+      dispatches: [{ key: '41', name: 'Publish Report', path: '.github/workflows/publish.yml' }],
+      dispatched_by: [],
+    },
+    branches: nightly.active_branches, events: ['schedule'], metrics: [], runs: [],
+    stats_30d: nightly.stats_30d,
+    daily_30d: nightly.daily_30d,
+    job_health: [{ name: 'e2e-real-scenarios', success_median_duration_s: 1200 }],
+    failure_hotspots: [{ job: 'e2e-real-scenarios', step: 'Run scenario suite', count: 2, last_at: '2026-12-01T02:00:00Z', last_url: 'https://github.com/octo/hello/actions/runs/842' }],
+    failed_runs_inspected: 2,
+    queue_p50_s: 3,
+  };
+  V.state.shards.set('main:40', { status: 'ok', key: '40', generatedAt: '2026-12-11T12:00:00Z', data: shard });
+  const html = V.render({ status: 'ok', data: ciData }, { key: 'main', ref: 'main', default: true }, { generated_at: '2026-12-11T12:00:00Z' }, { hashSection: '40', fetchShard: false });
+
+  assert.match(html, /data-ci-mode="single"/);
+  assert.match(html, /ci-sidebar/, 'the detail page keeps the sidebar to move between CI');
+  // When: plain-language triggers replace the raw trigger pills; paths, if: conditions and concurrency are spelled out.
+  assert.doesNotMatch(html, /触发规则：/);
+  assert.match(html, /<li>每日 02:00<\/li>/);
+  assert.match(html, /pull_request 仅在改动以下路径时触发（2）/);
+  assert.match(html, /仓库变量 ENABLE_E2E 打开；<code[^>]*>matrix\.flag &lt;x&gt;<\/code>/);
+  assert.match(html, /整个流程：同一并发组同时只跑 1 次，正在跑的不取消/);
+  // What: runner, timeout, matrix, success duration, cross-repo call and dispatch.
+  assert.match(html, /<code>self-hosted · Linux · X64<\/code>/);
+  assert.match(html, /90 分钟/);
+  assert.match(html, /矩阵 2 组（串行）/);
+  assert.match(html, /调用 org\/shared 的 build\.yml@v1/);
+  assert.match(html, /派发 <button type="button" class="ci-inline-link" data-ci-select="41">Publish Report<\/button>/);
+  assert.match(html, /排队等 runner 的中位时间：3s/);
+  // How it runs: six tiles with skipped apart from cancelled, and the two daily charts.
+  assert.match(html, /<span>取消 \/ 跳过<\/span>/);
+  assert.match(html, /<span>耗时 P50 \/ P90<\/span>/);
+  // The shard keeps no runs here, so the counts must come from the collector's per-day statistics.
+  const total30 = nightly.daily_30d.reduce((sum, d) => sum + (d.total || 0), 0);
+  assert.ok(total30 > 0);
+  assert.match(html, new RegExp(`近 30 天运行</span></div><div class="value num">${total30}</div>`));
+  assert.doesNotMatch(html, /ci-sample-note/);
+  V.state.detailEvent = 'schedule';
+  const filtered = V.render({ status: 'ok', data: ciData }, { key: 'main', ref: 'main', default: true }, { generated_at: '2026-12-11T12:00:00Z' }, { hashSection: '40', fetchShard: false });
+  assert.match(filtered, /按分支或事件筛选时，指标只能用分片里最近 0 次运行计算/);
+  V.state.detailEvent = '';
+  assert.match(html, /近 30 天每日结果与耗时/);
+  assert.match(html, /class="bar-ok"/);
+  assert.match(html, /class="bar-skip"/);
+  assert.match(html, /trend-line p50|trend-dot p50/);
+  // Where failures concentrate.
+  assert.match(html, /失败集中在哪/);
+  assert.match(html, /最近 2 次失败运行/);
+  assert.match(html, /Run scenario suite/);
+  // Old shards without the new fields keep the previous detail page.
+  V.state.shards.set('main:40', { status: 'ok', key: '40', generatedAt: '2026-12-11T12:00:00Z', data: { ...shard, daily_30d: undefined, failure_hotspots: undefined } });
+  const legacy = V.render({ status: 'ok', data: ciData }, { key: 'main', ref: 'main', default: true }, { generated_at: '2026-12-11T12:00:00Z' }, { hashSection: '40', fetchShard: false });
+  assert.doesNotMatch(legacy, /每日结果与耗时|失败集中在哪/);
+});
+
 test('GSBLocalBoard supports both legacy inline board/details and on-demand versioned sidecar loading', async () => {
   const code = readFileSync(resolve('public-board/single-repo/static/board-local.js'), 'utf8');
   const fetchCalls = [];

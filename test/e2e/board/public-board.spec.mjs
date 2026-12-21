@@ -92,12 +92,14 @@ test('public dashboard and repository board show generic data without console lo
     await page.locator('#tab-issues [data-work-view="issues"] button[data-val="table"]').click();
     await page.locator('[data-tab="ci"]').click();
     await expect(page.locator('#tab-ci')).toBeVisible();
+    // The CI tab opens on the health overview and the CI list; the topology stays below.
+    await expect(page.getByTestId('ci-health-overview')).toContainText('个启用中的 CI');
+    await expect(page.getByTestId('ci-list')).toContainText('Nightly');
     await expect(page.locator('#tab-ci')).toContainText('触发与依赖全景图');
-    await expect(page.locator('#tab-ci')).toContainText('全景运行日历');
     await expect(page.locator('#tab-ci')).not.toContainText('质量门禁');
-    await capture('board-ci-panorama', page.locator('#tab-ci .ci-cal-card'));
+    await capture('board-ci-overview', page.getByTestId('ci-list'));
     // Drill down into the scheduled Nightly workflow: exclusive job health, metric trend chart, and metric selector.
-    await page.locator('#tab-ci .ci-sidebar [data-ci-select="40"]').click();
+    await page.getByTestId('ci-list').locator('[data-ci-select="40"]').click();
     await expect(page.locator('#tab-ci [data-ci-mode="single"]')).toBeVisible();
     await expect(page.locator('#tab-ci')).toContainText('Nightly 专属 Job 健康');
     await expect(page.locator('#tab-ci .ci-job-table')).toContainText('npm test ×1');
@@ -145,6 +147,8 @@ test('the Actions calendar shows run details and keeps the date a reader scrolle
     expect(errors).toEqual([]);
     await expect(legacyCalendar).toHaveCount(0);
     await page.getByRole('button', { name: '刷新视图' }).click();
+    // The live snapshot opens on the CI list; the calendar is one click away.
+    await page.locator('#tab-ci [data-ci-list-view="calendar"]').click();
     const calendar = page.getByRole('table', { name: '全景运行日历' });
     await expect(calendar).toBeVisible();
     // Switch to 30-day window so uncollected days and horizontal scroll retention are exercised.
@@ -534,7 +538,7 @@ test('custom static-site tabs support zero-intrusive ResizeObserver auto-height,
   } finally { for (const fn of cleanup.reverse()) await fn(); }
 });
 
-test('CI panorama displays trigger topology, expandable calendar, single workflow drill-down and Schema 5 fallback at 1440px and 390px', async ({ page }) => {
+test('CI tab leads from health overview and problems to the CI list, calendar, topology and single workflow detail, with Schema 5 fallback at 1440px and 390px', async ({ page }) => {
   const cleanup = [];
   const f = await publicBoardFixture({ after: fn => cleanup.push(fn) });
   const errors = []; page.on('pageerror', error => errors.push(error.message));
@@ -573,34 +577,65 @@ test('CI panorama displays trigger topology, expandable calendar, single workflo
     await expect(page.locator('#tab-ci')).toContainText('Workflow 健康');
     await expect(page.locator('#tab-ci .ci-shell')).toHaveCount(0);
 
-    // 2. Live Schema 6 Panorama at 1440px.
+    // 2. The live snapshot opens on the health overview, the problem list and the CI list, without the sidebar.
     await page.getByRole('button', { name: '刷新视图' }).click();
-    await expect(page.locator('#tab-ci .ci-shell[data-ci-mode="panorama"]')).toBeVisible();
-    const sidebar = page.locator('#tab-ci .ci-sidebar');
-    await expect(sidebar.locator('.ci-side-all')).toHaveAttribute('aria-current', 'page');
-    await expect(sidebar).toContainText('CI Checks');
-    await expect(sidebar).toContainText('Nightly E2E');
-    await expect(sidebar).toContainText('_reusable-unit.yml');
-    await expect(sidebar).toContainText('Stale Check');
-    await expect(sidebar).toContainText('Legacy Bench');
-
-    // Top CI alert strip shows active-only tiered independent alerts (no duplicate legacy delivery-ci card, disabled_inactivity Stale Check excluded) + isolated YAML error badge.
+    await expect(page.locator('#tab-ci .ci-shell[data-ci-mode="overview"]')).toBeVisible();
+    await expect(page.locator('#tab-ci .ci-sidebar')).toHaveCount(0);
     await expect(page.locator('#tab-ci [data-testid="public-board-delivery-ci"]')).toHaveCount(0);
-    const alerts = page.locator('#tab-ci .ci-alert-strip');
-    await expect(alerts).toContainText('CI 异常 (1)');
-    await expect(alerts).toContainText('核心定时回归');
-    await expect(alerts).toContainText('Nightly E2E');
-    await expect(alerts).toContainText('连败 2 次');
-    await expect(alerts).not.toContainText('Stale Check');
-    await expect(alerts).toContainText('1 个 YAML 解析异常');
+    const overview = page.getByTestId('ci-health-overview');
+    await expect(overview).toContainText('1 项严重问题');
+    await expect(overview).toContainText('1 个 YAML 解析异常');
+    await overview.locator('[data-ci-owin="7d"]').click();
+    await expect(overview).toContainText('近 7 天共运行');
 
-    // Panorama calendar sits directly above topology card so readers reach run history on the first screen.
-    const calBox = await page.locator('#tab-ci .ci-cal-card').boundingBox();
-    const topoBox = await page.locator('#tab-ci .ci-topo-card').boundingBox();
-    expect(calBox && topoBox && calBox.y < topoBox.y).toBe(true);
+    // Only the scheduled Nightly E2E is in trouble: its two failures in a row on main are the one problem.
+    const problems = page.getByTestId('ci-problem-list');
+    await expect(problems.locator('.ci-problem')).toHaveCount(1);
+    await expect(problems).toContainText('Nightly E2E');
+    await expect(problems).toContainText('main 上连续失败 2 次');
 
-    // Compact SVG topology renders 3 columns, supports filter + collapse/expand + hover linkage.
+    // CI list grouped by trigger scenario; disabled, idle and reusable-only CI fold under the table.
+    const list = page.getByTestId('ci-list');
+    const nightlyRow = list.locator('.ci-list-row[data-wf-key="102"]');
+    await expect(list.locator('.ci-group-row[data-scenario="schedule"]')).toContainText('1 个有问题');
+    await expect(nightlyRow).toContainText('每日 02:00');
+    await expect(nightlyRow.locator('.ci-day')).toHaveCount(14);
+    await expect(list.locator('.ci-list-row[data-wf-key="103"]')).toContainText('Nightly E2E 完成后');
+    await expect(list).not.toContainText('Stale Check');
+    await list.locator('[data-ci-folded-toggle]').click();
+    for (const name of ['Stale Check', 'Legacy Bench', 'Docs Preview', '_reusable-unit.yml']) await expect(list).toContainText(name);
+    await list.locator('[data-ci-list-search]').fill('nightly');
+    await expect(list.locator('.ci-list-row')).toHaveCount(1);
+    await list.locator('[data-ci-list-search]').fill('');
+    await list.locator('[data-ci-problems-only]').check();
+    await expect(list.locator('.ci-list-row')).toHaveCount(1);
+    await list.locator('[data-ci-problems-only]').uncheck();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+
+    // The calendar is one click away: Nightly E2E expands into event x branch rows with Publish Report aligned.
+    await page.locator('#tab-ci [data-ci-list-view="calendar"]').click();
+    const cal = page.locator('#tab-ci .ci-panorama-table');
+    await expect(cal.locator('.ci-sub-row[data-parent-wf="102"]')).toHaveCount(3);
+    await expect(cal.locator('.ci-sub-downstream[data-parent-wf="102"]')).toContainText('Publish Report');
+    await expect(cal).toContainText('Docs Preview');
+    await expect(cal).toContainText('近 30 天未触发');
+    await page.locator('#tab-ci [data-ci-group="branch"]').click();
+    await expect(cal).toContainText('release/2.0');
+    await page.locator('#tab-ci [data-ci-group="flat"]').click();
+    await expect(cal.locator('.ci-cal-row')).toHaveCount(8);
+    await page.locator('#tab-ci [data-ci-group="trigger"]').click();
+    // WCAG AA contrast on run pills.
+    const pillColors = await page.evaluate(() => [...['.ci-pill.success', '.ci-pill.failure']].map((sel) => {
+      const st = getComputedStyle(document.querySelector(`#tab-ci ${sel}`));
+      return { fg: st.color, bg: st.backgroundColor };
+    }));
+    for (const { fg, bg } of pillColors) expect(contrastRatio(fg, bg)).toBeGreaterThanOrEqual(4.5);
+    await page.locator('#tab-ci [data-ci-list-view="list"]').click();
+
+    // The topology starts collapsed below the list; expanded, it filters and highlights the matching list row.
     const topoSvg = page.locator('#tab-ci .ci-topo-svg');
+    await expect(topoSvg).toHaveCount(0);
+    await page.locator('#tab-ci [data-ci-topo-toggle]').click();
     await expect(topoSvg).toBeVisible();
     await expect(topoSvg).toContainText('workflow_call');
     await expect(topoSvg).toContainText('workflow_run');
@@ -608,72 +643,41 @@ test('CI panorama displays trigger topology, expandable calendar, single workflo
     await expect(topoSvg.locator('.topo-wf[data-wf-key="102"]')).toHaveCount(1);
     await expect(topoSvg.locator('.topo-wf[data-wf-key="101"]')).toHaveCount(0);
     await page.locator('#tab-ci .ci-topo-card [data-ci-topo-filter="all"]').click();
-    await page.locator('#tab-ci [data-ci-topo-toggle]').click();
-    await expect(topoSvg).toHaveCount(0);
-    await page.locator('#tab-ci [data-ci-topo-toggle]').click();
-    await expect(topoSvg).toBeVisible();
+    await topoSvg.locator('.topo-wf[data-wf-key="102"]').hover();
+    await expect(nightlyRow).toHaveClass(/is-linked/);
+    await page.mouse.move(1, 1);
+    await expect(nightlyRow).not.toHaveClass(/is-linked/);
 
-    // Panorama calendar: Nightly E2E auto-expanded with event x branch sub-rows and inline aligned Publish Report downstream row.
-    const cal = page.locator('#tab-ci .ci-panorama-table');
-    await expect(cal.locator('.ci-sub-row[data-parent-wf="102"]')).toHaveCount(3);
-    await expect(cal.locator('.ci-sub-downstream[data-parent-wf="102"]')).toContainText('Publish Report');
-    await expect(cal).toContainText('Docs Preview');
-    await expect(cal).toContainText('近 30 天未触发');
-
-    // Switch grouping to by-branch and flat, then back to trigger.
-    await page.locator('#tab-ci [data-ci-group="branch"]').click();
-    await expect(cal).toContainText('release/2.0');
-    await page.locator('#tab-ci [data-ci-group="flat"]').click();
-    await expect(cal.locator('.ci-cal-row')).toHaveCount(8);
-    await page.locator('#tab-ci [data-ci-group="trigger"]').click();
-
-    // Sidebar search and quick filter chips.
-    await sidebar.locator('[data-ci-search]').fill('nightly');
-    await expect(sidebar.locator('.ci-side-item')).toHaveCount(1);
-    await sidebar.locator('[data-ci-search]').fill('');
-    await sidebar.locator('[data-ci-sfilter="gate"]').click();
-    await expect(sidebar.locator('.ci-side-item')).toHaveCount(1);
-    await expect(sidebar.locator('.ci-side-item')).toContainText('CI Checks');
-    await sidebar.locator('[data-ci-sfilter="all"]').click();
-
-    // Verify WCAG AA contrast on active sidebar item & run pills.
-    const contrastSample = await page.evaluate(() => {
-      const sideAll = document.querySelector('#tab-ci .ci-side-all.active');
-      const okPill = document.querySelector('#tab-ci .ci-pill.success');
-      const badPill = document.querySelector('#tab-ci .ci-pill.failure');
-      const read = (el) => {
-        if (!el) return null;
-        const s = getComputedStyle(el);
-        return { fg: s.color, bg: s.backgroundColor };
-      };
-      return { sideAll: read(sideAll), okPill: read(okPill), badPill: read(badPill) };
-    });
-    expect(contrastRatio(contrastSample.sideAll.fg, contrastSample.sideAll.bg)).toBeGreaterThanOrEqual(4.5);
-    expect(contrastRatio(contrastSample.okPill.fg, contrastSample.okPill.bg)).toBeGreaterThanOrEqual(4.5);
-    expect(contrastRatio(contrastSample.badPill.fg, contrastSample.badPill.bg)).toBeGreaterThanOrEqual(4.5);
-    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-
-    // 3. Drill into Single Workflow Detail (Nightly E2E -> #ci/102).
-    await sidebar.locator('[data-ci-select="102"]').click();
+    // 3. Single workflow detail (Nightly E2E -> #ci/102): when, what, how well and where it fails.
+    await nightlyRow.locator('[data-ci-select="102"]').click();
     await expect(page).toHaveURL(/#ci\/102$/);
     await expect(page.locator('#tab-ci .ci-shell[data-ci-mode="single"]')).toBeVisible();
-    await expect(page.locator('#tab-ci .ci-wf-header')).toContainText('每日 02:00');
+    const sidebar = page.locator('#tab-ci .ci-sidebar');
+    await expect(sidebar.locator('.ci-side-item.active')).toHaveAttribute('aria-current', 'page');
+    const sideColors = await sidebar.locator('.ci-side-item.active').evaluate((el) => ({ fg: getComputedStyle(el).color, bg: getComputedStyle(el).backgroundColor }));
+    expect(contrastRatio(sideColors.fg, sideColors.bg)).toBeGreaterThanOrEqual(4.5);
     await expect(page.locator('#tab-ci .ci-wf-header')).toContainText('uses: _reusable-unit.yml');
     await expect(page.locator('#tab-ci .ci-wf-header')).toContainText('触发 → Publish Report');
+    const explain = page.locator('#tab-ci .ci-wf-explain');
+    await expect(explain).toContainText('每日 02:00');
+    await expect(explain.locator('.ci-def-jobs')).toContainText('e2e-real-scenarios');
+    await expect(explain.locator('.ci-def-jobs')).toContainText('ubuntu-latest');
     await expect(page.locator('#tab-ci .ci-wf-kpis')).toContainText('2次');
+    await expect(page.locator('#tab-ci .ci-daily-svg')).toHaveCount(2);
+    await expect(page.locator('#tab-ci .ci-hotspot-table')).toContainText('Run scenario suite');
     await expect(page.locator('#tab-ci .ci-job-table')).toContainText('e2e-real-scenarios');
     await expect(page.locator('#tab-ci .ci-job-table')).toContainText('Run scenario suite ×2');
     await expect(page.locator('#tab-ci [data-wf-chart="102"] svg')).toBeVisible();
     await expect(page.locator('#tab-ci .ci-run-detail-row')).toHaveCount(1);
 
-    // Filter Single Workflow by branch release/2.0 -> KPIs and calendar update dynamically to 100% / 0 streak.
+    // Filter by branch release/2.0 -> KPIs and calendar update dynamically to 100% / 0 streak.
     await page.locator('#tab-ci [data-ci-dbranch="release/2.0"]').click();
     await expect(page.locator('#tab-ci .ci-wf-kpis')).toContainText('100.0%');
     await expect(page.locator('#tab-ci .ci-wf-kpis')).toContainText('0次');
     await page.locator('#tab-ci [data-ci-dbranch=""]').click();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 
-    // 4. Narrow screen 390px: zero horizontal overflow, mobile switcher >= 44px, drawer toggles cleanly across both views.
+    // 4. Narrow screen 390px: zero horizontal overflow, mobile switcher >= 44px, the drawer leads back to the overview.
     for (const [width, height] of [[390, 844], [390, 640]]) {
       await page.setViewportSize({ width, height });
       await nextFrames(page, 2);
@@ -686,9 +690,14 @@ test('CI panorama displays trigger topology, expandable calendar, single workflo
     await page.locator('#tab-ci [data-ci-mobile-drawer]').click();
     await expect(sidebar).toBeVisible();
     await sidebar.locator('.ci-side-all').click();
-    await expect(page.locator('#tab-ci .ci-shell[data-ci-mode="panorama"]')).toBeVisible();
+    await expect(page.locator('#tab-ci .ci-shell[data-ci-mode="overview"]')).toBeVisible();
     await nextFrames(page, 2);
-    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'panorama-390').toBe(true);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'overview-390').toBe(true);
+    // The CI list turns into one card per CI: the numbers sit under the name instead of in a scrolled-away column.
+    const nameBox = await nightlyRow.locator('.ci-list-name').boundingBox();
+    const rateBox = await nightlyRow.locator('td[data-label="成功率"]').boundingBox();
+    expect(rateBox.y).toBeGreaterThan(nameBox.y + nameBox.height - 1);
+    expect(rateBox.x + rateBox.width).toBeLessThanOrEqual(390);
 
     expect(errors).toEqual([]);
   } finally { for (const fn of cleanup.reverse()) await fn(); }
