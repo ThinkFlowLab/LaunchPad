@@ -79,7 +79,139 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
   }, 'quiet');
   send.type = 'submit'; send.disabled = true; stopButton.hidden = true;
   const footer = element('div', '', 'management-input-footer'), controls = element('div', '', 'actions');
-  controls.append(stopButton, send); footer.append(element('span', '支持 Markdown · Ctrl / ⌘ + Enter 发送', 'muted'), controls); input.append(recommendationBar, message, footer); main.append(input);
+  // #56: console image attachments. A picture is uploaded the moment it is chosen, shown as a thumbnail, and sent by id
+  // with the message; the server decides what it accepts, so every refusal is shown next to the file it refused.
+  const attachmentList = document.createElement('ul');
+  attachmentList.className = 'management-attachments'; attachmentList.setAttribute('aria-label', '已添加的图片'); attachmentList.hidden = true;
+  const picker = document.createElement('input');
+  picker.type = 'file'; picker.accept = 'image/png,image/jpeg,image/webp'; picker.multiple = true; picker.hidden = true;
+  picker.className = 'management-attachment-picker'; picker.tabIndex = -1; picker.setAttribute('aria-hidden', 'true');
+  const attach = button('添加图片', () => picker.click(), 'quiet management-attach');
+  attach.setAttribute('aria-label', '添加图片'); attach.disabled = true;
+  controls.append(attach, stopButton, send); footer.append(element('span', '支持 Markdown · Ctrl / ⌘ + Enter 发送', 'muted'), controls);
+  input.append(recommendationBar, attachmentList, picker, message, footer); main.append(input);
+  const attachmentFailures = {
+    attachment_too_large: '图片超过 10 MiB 上限，未添加。',
+    attachment_too_large_dimensions: '图片像素尺寸超过上限（4000 万像素、长边 12000 像素），未添加。',
+    attachment_unsupported_type: '只支持 PNG、JPEG、WebP 图片，未添加。',
+    attachment_invalid: '图片文件不完整、已损坏或与声明的类型不一致，未添加。',
+    attachment_invalid_dimensions: '读不出图片的像素尺寸，文件可能已损坏，未添加。',
+    attachment_quota_exceeded: '图片存储额度已满，请先发送或移除已添加的图片。',
+    attachment_too_many: '一条消息最多 8 张图片、合计 30 MiB，未添加。',
+    attachment_not_found: '图片已失效，请重新添加。',
+    attachment_already_bound: '这张图片已经随另一条消息发送。',
+    attachment_bound: '这张图片已经随消息发送，不能移除。',
+    attachment_upload_aborted: '上传中断，请重试。',
+    conversation_not_found: '会话已不存在，图片未添加。',
+    login_required: '登录已过期，请重新登录后再添加图片。',
+  };
+  // A refusal that names its reason in `detail` is told apart from the others of its code.
+  const attachmentErrorText = err => {
+    const reason = err?.detail?.reason;
+    const key = err?.code === 'attachment_too_large' && reason === 'dimensions' ? 'attachment_too_large_dimensions'
+      : err?.code === 'attachment_invalid' && reason === 'unreadable_dimensions' ? 'attachment_invalid_dimensions'
+        : err?.code;
+    return attachmentFailures[key] || readErrorText(err);
+  };
+  const attachmentSize = bytes => bytes >= 1048576 ? (bytes / 1048576).toFixed(1) + ' MiB' : Math.max(1, Math.round(bytes / 1024)) + ' KiB';
+  const resourceUrl = id => /^[a-zA-Z0-9_-]{2,120}$/.test(String(id ?? '')) ? endpoint + '/resources/' + encodeURIComponent(String(id)) : null;
+  const attachments = [];
+  let attachmentKey = 0;
+  const readyAttachments = () => attachments.filter(entry => entry.state === 'ready');
+  function renderAttachments() {
+    attachmentList.hidden = !attachments.length;
+    // The list is rebuilt, so the control the person is on is looked up again by its entry: an upload that finishes
+    // beside it leaves the focus where it is, and one that takes the entry away continues at the next entry.
+    const focused = attachmentList.contains(document.activeElement) ? document.activeElement : null;
+    const focusedKey = focused?.closest?.('.management-attachment')?.dataset.attachmentKey ?? null;
+    const focusedRetry = focused?.classList?.contains('management-attachment-retry') ?? false;
+    attachmentList.replaceChildren(...attachments.map(entry => {
+      const item = element('li', '', 'management-attachment'); item.dataset.state = entry.state; item.dataset.attachmentKey = String(entry.key);
+      const body = element('div', '', 'management-attachment-body');
+      const url = entry.state === 'ready' ? resourceUrl(entry.resource_id) : null;
+      if (url) {
+        const thumb = document.createElement('img'); thumb.className = 'management-attachment-thumb'; thumb.src = url; thumb.alt = entry.name; thumb.loading = 'lazy'; thumb.decoding = 'async';
+        item.append(thumb);
+      } else item.append(element('span', entry.state === 'uploading' ? '上传中…' : '未添加', 'management-attachment-placeholder'));
+      body.append(element('span', entry.name + ' · ' + attachmentSize(entry.size), 'management-attachment-name'));
+      if (entry.state === 'failed') {
+        const reason = element('span', entry.error, 'management-attachment-error'); reason.setAttribute('role', 'alert'); body.append(reason);
+        const retry = button('重试', () => { void uploadAttachment(entry.file, entry); }, 'quiet management-attachment-retry');
+        retry.setAttribute('aria-label', '重试上传 ' + entry.name); body.append(retry);
+      }
+      const remove = button('移除', () => { void removeAttachment(entry); }, 'quiet management-attachment-remove');
+      remove.setAttribute('aria-label', '移除图片 ' + entry.name); body.append(remove);
+      item.append(body);
+      return item;
+    }));
+    // The control the person was on is gone with its entry: continue from the next one, or from the button that adds images.
+    if (focused) {
+      const item = focusedKey === null ? null : attachmentList.querySelector(`.management-attachment[data-attachment-key="${focusedKey}"]`);
+      const same = item?.querySelector(focusedRetry ? '.management-attachment-retry' : '.management-attachment-remove') ?? null;
+      (same ?? item?.querySelector('.management-attachment-remove') ?? attachmentList.querySelector('.management-attachment-remove') ?? attach).focus({ preventScroll: true });
+    }
+    updateBusy();
+  }
+  async function removeAttachment(entry) {
+    const index = attachments.indexOf(entry); if (index < 0) return;
+    attachments.splice(index, 1); renderAttachments();
+    if (entry.state !== 'ready') return;
+    try { await api(endpoint + '/resources/' + encodeURIComponent(entry.resource_id), 'DELETE'); }
+    catch (err) { /* An upload nobody sends any more is swept by the server after a day. */ }
+  }
+  async function uploadAttachment(file, again = null) {
+    if (!conversation || disposed) return;
+    const entry = again ?? { key: ++attachmentKey, name: file.name || '图片', size: file.size, state: 'uploading', file };
+    if (again) { entry.state = 'uploading'; entry.error = null; } else attachments.push(entry);
+    if (!again && attachments.filter(item => item.state !== 'failed').length > 8) {
+      entry.state = 'failed'; entry.error = attachmentFailures.attachment_too_many; renderAttachments(); return;
+    }
+    renderAttachments();
+    const id = conversation, generation = scopeGeneration;
+    try {
+      const response = await fetch(endpoint + '/conversations/' + id + '/resources?filename=' + encodeURIComponent(entry.name), {
+        method: 'POST', headers: { 'Content-Type': file.type || 'application/octet-stream', ...(me ? { 'X-CSRF-Token': me.csrf_token } : {}) }, body: file });
+      let value = null;
+      try { value = await response.json(); } catch { /* A gateway page instead of the service's answer is a failure below. */ }
+      if (!response.ok) throw Object.assign(new Error(`${response.status} · ${value?.error ?? 'attachment_upload_failed'}`), { status: response.status, code: value?.error, detail: value?.detail });
+      if (disposed || !alive(generation) || conversation !== id || !attachments.includes(entry)) {
+        // The conversation changed while the picture was uploading, or the person removed it: it belongs to the one it was
+        // uploaded to, not to this composer, so it is removed again instead of being sent with a message of another
+        // conversation. An upload nobody sends is swept by the server after a day.
+        try { await api(endpoint + '/resources/' + encodeURIComponent(value.resource_id), 'DELETE'); } catch { /* Swept after a day. */ }
+        const index = attachments.indexOf(entry); if (index >= 0) attachments.splice(index, 1);
+        return;
+      }
+      entry.state = 'ready'; entry.resource_id = value.resource_id; entry.name = value.filename || entry.name; entry.size = Number(value.bytes ?? file.size); entry.mime = value.mime;
+    } catch (err) {
+      if (attachments.includes(entry)) { entry.state = 'failed'; entry.error = attachmentErrorText(err); }
+    }
+    if (!disposed) renderAttachments();
+  }
+  const uploadFiles = files => { for (const file of files) void uploadAttachment(file); };
+  // Pictures uploaded for the conversation that is open belong to it: they leave the composer with it, on the server too.
+  // One that is still uploading is removed by its own answer, which finds the composer it was meant for gone.
+  function dropAttachments() {
+    for (const entry of attachments.splice(0)) {
+      if (entry.state === 'ready') void api(endpoint + '/resources/' + encodeURIComponent(entry.resource_id), 'DELETE').catch(() => {});
+    }
+    renderAttachments();
+  }
+  picker.addEventListener('change', () => { uploadFiles([...picker.files]); picker.value = ''; });
+  message.addEventListener('paste', event => {
+    const files = [...(event.clipboardData?.files ?? [])];
+    if (!files.length) return;
+    if (!event.clipboardData.getData('text/plain')) event.preventDefault();
+    uploadFiles(files);
+  });
+  input.addEventListener('dragover', event => { if (event.dataTransfer?.types?.includes('Files')) { event.preventDefault(); input.classList.add('is-dragover'); } });
+  input.addEventListener('dragleave', event => { if (!input.contains(event.relatedTarget)) input.classList.remove('is-dragover'); });
+  input.addEventListener('drop', event => {
+    input.classList.remove('is-dragover');
+    const files = [...(event.dataTransfer?.files ?? [])];
+    if (!files.length) return;
+    event.preventDefault(); uploadFiles(files);
+  });
   const HISTORY_PAGE_SIZE = 15, TOP_LOAD_THRESHOLD = 120;
   let conversation = null, cursor = 0, active = null, reading = null, scopeGeneration = 0, streamController = null, olderController = null;
   let disposed = false, opening = false, submitting = false, historyReady = false, followOutput = true, unseenOutput = false, renderFrame = 0;
@@ -259,8 +391,10 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
     // An empty scope is the state a deletion leaves behind: nothing is read, but a new conversation can still be started.
     const composerDisabled = opening || !conversation;
     message.disabled = composerDisabled;
+    attach.disabled = composerDisabled;
     for (const choose of recommendationButtons) choose.disabled = composerDisabled;
-    send.disabled = !conversationIdle(); stopButton.hidden = !active;
+    // A picture still on its way up is not sent: the send waits for it instead of sending a message without it.
+    send.disabled = !conversationIdle() || attachments.some(entry => entry.state === 'uploading'); stopButton.hidden = !active;
     fresh.disabled = opening || submitting || (!conversation && !emptyScope); sessionToggle.disabled = opening || (!conversation && !emptyScope);
     syncRecommendationVisibility();
     input.classList.toggle('is-running', !!active); onActivity(!!active);
@@ -284,7 +418,27 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
     const record = messages.get(id), item = element('article', '', 'management-turn'), request = record?.input;
     if (request) {
       const userMessage = element('div', '', 'management-user');
-      userMessage.append(element('strong', '你'), element('p', request.content ?? managementOperationLabels[request.query?.operation ?? request.command?.operation] ?? request.query?.operation ?? request.command?.operation ?? '管理请求')); item.append(userMessage);
+      const text = request.content ?? managementOperationLabels[request.query?.operation ?? request.command?.operation] ?? request.query?.operation ?? request.command?.operation ?? '管理请求';
+      userMessage.append(element('strong', '你'));
+      if (text) userMessage.append(element('p', text));
+      // #56: the images this message was sent with, by id. The console shows what the server keeps and never puts bytes it
+      // was given into the page: a picture is an <img> whose address is the owner's own read of that resource.
+      const images = (Array.isArray(record?.attachments) ? record.attachments : []).flatMap(image => {
+        const url = resourceUrl(image?.resource_id);
+        return url ? [{ url, name: String(image.name ?? '图片') }] : [];
+      });
+      if (images.length) {
+        const list = document.createElement('ul');
+        list.className = 'management-turn-attachments'; list.setAttribute('aria-label', '这条消息的图片');
+        for (const image of images) {
+          const entry = document.createElement('li'), link = document.createElement('a'), thumb = document.createElement('img');
+          link.href = image.url; link.target = '_blank'; link.rel = 'noopener noreferrer'; link.setAttribute('aria-label', '查看原图 ' + image.name);
+          thumb.className = 'management-turn-attachment'; thumb.src = image.url; thumb.alt = image.name; thumb.loading = 'lazy'; thumb.decoding = 'async';
+          link.append(thumb); entry.append(link); list.append(entry);
+        }
+        userMessage.append(list);
+      }
+      item.append(userMessage);
     }
     const assistant = element('div', '', 'management-assistant'), avatar = element('span', '', 'management-avatar'); avatar.setAttribute('aria-hidden', 'true');
     const content = element('div', '', 'management-assistant-content'), meta = element('div', '', 'management-assistant-meta');
@@ -914,6 +1068,7 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
   // so a deleted conversation never comes back as an empty one, and the next one starts from an explicit action.
   function showEmptyConversations(all) {
     ++scopeGeneration; streamController?.abort(); olderController?.abort(); olderController = null;
+    dropAttachments();
     conversation = null; active = null; submitting = false; historyReady = false; opening = false; emptyScope = true; dynamicRecommendations = null;
     loadedInitial = false; hasOlder = false; oldestCursor = null; loadingOlder = false; olderError = null; loadedOlderOnce = false; initialTurnCount = 0;
     cursor = 0; lastScrollTop = 0; expectedScrollTop = null; historyBarKey = '';
@@ -990,6 +1145,7 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
   }
   async function openConversation(create = false, selected = null) {
     if (conversation) drafts.set(conversation, message.value);
+    dropAttachments();
     const generation = ++scopeGeneration; streamController?.abort(); olderController?.abort(); olderController = null;
     conversation = null; active = null; submitting = false; historyReady = false; opening = true; emptyScope = false; dynamicRecommendations = null;
     loadedInitial = false; hasOlder = false; oldestCursor = null; loadingOlder = false; olderError = null; loadedOlderOnce = false; initialTurnCount = 0;
@@ -1045,7 +1201,7 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
       if (alive(generation)) showAccessError(err);
     } finally { if (alive(generation)) { opening = false; updateBusy(); } }
   }
-  async function submit(body, sourceMessage = crypto.randomUUID()) {
+  async function submit(body, sourceMessage = crypto.randomUUID(), sentAttachments = null) {
     if (!conversationIdle()) return false;
     const id = conversation, generation = scopeGeneration; submitting = true; updateBusy(); showStatus();
     try {
@@ -1054,14 +1210,21 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
       prefilledDrafts.delete(id);
       const currentItem = sessionItems.find(item => item.id === id);
       if (currentItem) currentItem.message_count = Math.max(1, Number(currentItem.message_count ?? 0) + 1);
-      messages.set(result.id, { source_message: sourceMessage, input: body, state: result.state, created_at: new Date().toISOString() }); turn(result.id); active = result.id;
+      messages.set(result.id, { source_message: sourceMessage, input: body, state: result.state, created_at: new Date().toISOString(),
+        ...(sentAttachments?.length ? { attachments: sentAttachments } : {}) }); turn(result.id); active = result.id;
       followOutput = true; setSessionsOpen(false); scrollOutput(true); showStatus('请求已发送 · 正在连接助手'); void read(); return true;
     } catch (err) { if (alive(generation)) showError(err); return false; }
     finally { if (alive(generation)) { submitting = false; updateBusy(); } }
   }
   input.onsubmit = async event => {
     event.preventDefault(); const value = message.value, id = conversation;
-    if (!value.trim() || !await submit({ content: value })) return;
+    // Pictures are sent by id with the message; one that is still uploading or was refused is not sent with it.
+    const sent = readyAttachments();
+    if (!value.trim() && !sent.length) return;
+    const body = { content: value, ...(sent.length ? { attachments: sent.map(entry => entry.resource_id) } : {}) };
+    if (!await submit(body, undefined, sent.map(entry => ({ resource_id: entry.resource_id, name: entry.name, mime: entry.mime, bytes: entry.size })))) return;
+    for (const entry of sent) { const index = attachments.indexOf(entry); if (index >= 0) attachments.splice(index, 1); }
+    renderAttachments();
     // The receipt belongs to the sending conversation even if another one is now visible. Drop the sent draft,
     // but keep any newer text the person composed while waiting for it.
     if (drafts.get(id) === value) drafts.delete(id);
@@ -1096,6 +1259,10 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
     draft(text) { message.value = text; if (conversation) drafts.set(conversation, text); message.focus(); },
     setRecommendations(items) { syncRecommendations(items); },
     applyOnboarding() { return applyQueuedOnboarding(); },
-    dispose() { disposed = true; scopeGeneration++; streamController?.abort(); olderController?.abort(); olderController = null; clearInterval(elapsedTimer); cancelAnimationFrame(renderFrame); document.removeEventListener('selectionchange', selectionChanged); pendingMarkdown.clear(); recommendationButtons.clear(); drafts.clear(); prefilledDrafts.clear(); }
+    dispose() { disposed = true; scopeGeneration++; streamController?.abort(); olderController?.abort(); olderController = null;
+      for (const entry of attachments.splice(0)) {
+        if (entry.state === 'ready') void api(endpoint + '/resources/' + encodeURIComponent(entry.resource_id), 'DELETE').catch(() => {});
+      }
+      clearInterval(elapsedTimer); cancelAnimationFrame(renderFrame); document.removeEventListener('selectionchange', selectionChanged); pendingMarkdown.clear(); recommendationButtons.clear(); drafts.clear(); prefilledDrafts.clear(); }
   };
 }
