@@ -1,6 +1,7 @@
-/* GitHub 状态看板 — CI 全景融合视图与单 Workflow 专属详情页（无构建、无依赖）。
- * 消费 Schema v6 snapshot.json 的 sections.ci.data.{catalog,topology,alerts,workflow_shards}
- * 与按需加载的 ./data/ci/wf-<key>.json 分片；Schema <= 5 快照由 app.js 自动回退旧视图。 */
+/* GitHub 状态看板 — CI 健康概览、问题清单、按场景分组的 CI 清单与单 Workflow 详情页（无构建、无依赖）。
+ * 消费 Schema v6 snapshot.json 的 sections.ci.data.{overview,problems,catalog,topology,alerts,workflow_shards}
+ * 与按需加载的 ./data/ci/wf-<key>.json 分片；没有 overview 的旧快照回退到告警条 + 全景日历，
+ * Schema <= 5 快照由 app.js 自动回退旧视图。 */
 (() => {
   'use strict';
 
@@ -146,6 +147,8 @@
     const state = run?.conclusion || run?.status;
     if (run?.status && run.status !== 'completed') return 'running';
     if (state === 'success') return 'success';
+    // Skipped runs are told apart from cancelled ones (#237): skipping is usually by design.
+    if (state === 'skipped') return 'skipped';
     if (CANCEL_SET.has(state)) return 'cancelled';
     if (FAILURE_SET.has(state)) return 'failure';
     return 'other';
@@ -255,6 +258,11 @@
     detailDays: 30,
     detailMetrics: {},
     expandedRuns: {},
+    overviewWindow: '30d',
+    listQuery: '',
+    listProblemsOnly: false,
+    listView: 'list',
+    listFoldedOpen: false,
     shards: new Map(),
     fetchToken: 0,
     context: null,
@@ -275,7 +283,8 @@
     if (prevLine !== lineKey) {
       CI_STATE.expandedKeys = new Set();
       CI_STATE.expandMode = activeCount > LARGE_REPO_EXPAND_THRESHOLD ? 'collapsed' : 'alerts';
-      CI_STATE.topoCollapsed = activeCount > LARGE_REPO_TOPO_THRESHOLD;
+      // The health overview comes first; the topology stays folded until asked for.
+      CI_STATE.topoCollapsed = hasHealthModel(ciData) || activeCount > LARGE_REPO_TOPO_THRESHOLD;
       if (activeCount > LARGE_REPO_TOPO_THRESHOLD) {
         const wfNodes = ciData.topology?.workflow_nodes || [];
         const hasFocus = wfNodes.some((w) => w.required_gate || w.is_scheduled || w.failure_streak > 0);
@@ -643,6 +652,304 @@
     </div>`;
   }
 
+  // ------------------------------------------------ health overview & CI list
+  // Snapshots from collectors with the fixed health rules (#238) carry `overview`, `problems` and per-CI
+  // `daily_30d` / `scenario` / `trigger_text`; older snapshots keep the alert strip and calendar.
+  const SCENARIO_META = {
+    pr_all: { label: '提 PR 时每次都跑', tone: 'blue' },
+    pr_path: { label: '提 PR 时改到相关路径才跑', tone: 'blue' },
+    pr_event: { label: 'PR 评审 / 标签事件', tone: 'purple' },
+    downstream: { label: '上游 CI 完成后连锁运行', tone: 'teal' },
+    push: { label: '推送 / 合入后', tone: 'green' },
+    schedule: { label: '定时运行（含被定时流程派发的）', tone: 'amber' },
+    manual: { label: '手动 / 被其他流程调用', tone: 'slate' },
+    other: { label: '其他事件', tone: 'slate' },
+    branch_only: { label: '只在分支上出现过（默认分支没有 YAML）', tone: 'slate' },
+    dynamic: { label: 'GitHub 托管的动态流程', tone: 'slate' },
+    idle: { label: '近 30 天没运行过', tone: 'slate' },
+    disabled: { label: '已停用', tone: 'slate' },
+    removed: { label: '已删除', tone: 'slate' },
+    reusable: { label: '仅供调用的可复用流程', tone: 'slate' },
+  };
+  const MAIN_SCENARIOS = ['pr_all', 'pr_path', 'pr_event', 'downstream', 'push', 'schedule', 'manual', 'other'];
+  const FOLDED_SCENARIOS = ['branch_only', 'dynamic', 'idle', 'disabled', 'removed', 'reusable'];
+  const PROBLEM_TYPE_LABEL = {
+    stuck: '卡住', failure_streak: '连续失败', schedule_missed: '定时没跑', low_success: '成功率低', slow: '变慢',
+  };
+  const SEVERITY_META = {
+    critical: { label: '严重', tone: 'bad' },
+    warn: { label: '关注', tone: 'warn' },
+    info: { label: '提醒', tone: 'slate' },
+  };
+  const TIER_LABEL = { gate: '主干门禁', scheduled: '核心定时回归', other: '其他 CI', maintenance: '维护任务' };
+  const LIST_DAYS = 14;
+
+  function hasHealthModel(ciData) {
+    return Boolean(ciData?.overview && Array.isArray(ciData.problems));
+  }
+
+  // Signed change against the previous period; `lowerIsBetter` flips the tone.
+  function deltaHtml(cur, prev, { unit = '', lowerIsBetter = false, digits = 0, complete = true, ratio = false, neutral = false } = {}) {
+    if (cur == null || prev == null || !complete) return '';
+    const diff = ratio ? (prev ? ((cur - prev) / prev) * 100 : null) : cur - prev;
+    if (diff == null || !Number.isFinite(diff)) return '';
+    const shown = Math.abs(diff) < 10 ** -digits / 2 ? 0 : diff;
+    if (!shown) return '<span class="ci-delta flat">与上期持平</span>';
+    const better = lowerIsBetter ? shown < 0 : shown > 0;
+    const text = `${shown > 0 ? '+' : '−'}${Math.abs(shown).toFixed(digits)}${ratio ? '%' : unit}`;
+    return `<span class="ci-delta ${neutral ? 'flat' : better ? 'good' : 'bad'}">${shown > 0 ? '↑' : '↓'} ${text}</span>`;
+  }
+
+  function renderHealthOverview(ciData) {
+    const ov = ciData.overview;
+    const winKey = CI_STATE.overviewWindow === '7d' ? '7d' : '30d';
+    const win = ov.windows?.[winKey] || {};
+    const cur = win.current || {};
+    const prev = win.previous || {};
+    const days = win.days || (winKey === '7d' ? 7 : 30);
+    const prevOk = Boolean(prev.complete);
+    const counts = ov.problems || {};
+    const winBtns = [['7d', '近 7 天'], ['30d', '近 30 天']].map(([id, label]) =>
+      `<button type="button" class="${winKey === id ? 'on' : ''}" data-ci-owin="${id}" aria-pressed="${winKey === id}">${label}</button>`).join('');
+    const noResult = cur.total ? Math.round(((cur.cancelled || 0) + (cur.skipped || 0)) * 1000 / cur.total) / 10 : null;
+    const prevNoResult = prev.total ? Math.round(((prev.cancelled || 0) + (prev.skipped || 0)) * 1000 / prev.total) / 10 : null;
+    const urgent = (counts.critical || 0) + (counts.warn || 0);
+    const tiles = [
+      {
+        label: '运行次数', value: n(cur.total), tone: '',
+        foot: `日均 ${n(cur.total ? Math.round(cur.total / days) : 0)} · ${n(cur.workflows_ran || 0)} 个 CI 跑过`,
+        delta: deltaHtml(cur.total, prev.total, { complete: prevOk, ratio: true, neutral: true }),
+      },
+      {
+        label: '成功率', value: pct(cur.success_rate), tone: rateTone(cur.success_rate),
+        foot: `失败 ${n(cur.failure || 0)} 次 · 不含取消/跳过`,
+        delta: deltaHtml(cur.success_rate, prev.success_rate, { unit: ' 点', digits: 1, complete: prevOk }),
+      },
+      {
+        label: '取消 / 跳过', value: noResult == null ? '—' : `${noResult}%`, tone: '',
+        foot: `取消 ${n(cur.cancelled || 0)} · 跳过 ${n(cur.skipped || 0)}`,
+        delta: deltaHtml(noResult, prevNoResult, { unit: ' 点', digits: 1, complete: prevOk, lowerIsBetter: true }),
+      },
+      {
+        label: '单次耗时 P50 / P90', value: `${compactDur(cur.median_duration_s)} <small>/ ${compactDur(cur.p90_duration_s)}</small>`, tone: '',
+        foot: '成功运行，从开始到结束',
+        delta: deltaHtml(cur.median_duration_s, prev.median_duration_s, { complete: prevOk, ratio: true, lowerIsBetter: true }),
+      },
+      {
+        label: 'PR 等 CI 时长 P50 / P90', value: cur.pr_wait_samples ? `${compactDur(cur.pr_wait_p50_s)} <small>/ ${compactDur(cur.pr_wait_p90_s)}</small>` : '—', tone: '',
+        foot: cur.pr_wait_samples ? `${n(cur.pr_wait_samples)} 个 PR 提交，首个运行创建到最后一个结束` : '窗口内没有已跑完的 PR 提交',
+        delta: deltaHtml(cur.pr_wait_p50_s, prev.pr_wait_p50_s, { complete: prevOk && cur.pr_wait_samples && prev.pr_wait_samples, ratio: true, lowerIsBetter: true }),
+      },
+      {
+        label: '需要处理的问题', value: n(urgent), tone: counts.critical ? 'bad' : urgent ? 'warn' : 'good',
+        foot: `严重 ${n(counts.critical || 0)} · 关注 ${n(counts.warn || 0)}${counts.info ? ` · 维护提醒 ${n(counts.info)}` : ''}`,
+        delta: '',
+      },
+    ];
+    const tileHtml = tiles.map((t) => `<div class="tile ${t.tone}"><div class="label">${esc(t.label)}</div><div class="value num">${t.value}${t.delta}</div><div class="foot">${esc(t.foot)}</div></div>`).join('');
+    const prevNote = prevOk ? `变化与前 ${days} 天比较` : `前 ${days} 天的记录不完整，不显示变化`;
+    // YAML files that fail to parse belong to no CI row, so they are named here.
+    const sum = ciData.summary || {};
+    const badFiles = (sum.yaml_error_files || []).map((f) => f.path).filter(Boolean);
+    const yamlNote = sum.yaml_parse_errors
+      ? `<p class="ci-health-note"><span class="ci-mini-tag warn"${tip((sum.yaml_error_files || []).map((f) => `${f.path}: ${f.error}`).join('\n'))}>${n(sum.yaml_parse_errors)} 个 YAML 解析异常</span> ${esc(badFiles.slice(0, 3).join('、'))}${badFiles.length > 3 ? ` 等 ${n(badFiles.length)} 个` : ''}</p>`
+      : '';
+    return `<section class="card ci-health-card" aria-label="CI 健康概览" data-testid="ci-health-overview">
+      <div class="ci-card-head">
+        <div class="ci-card-title-wrap">
+          <h3>CI 健康概览</h3>
+          <span class="sub">${esc(prevNote)} · 数据按全部运行统计</span>
+        </div>
+        <div class="seg small-seg" role="group" aria-label="统计窗口">${winBtns}</div>
+      </div>
+      <p class="ci-health-summary ${counts.critical ? 'bad' : urgent ? 'warn' : 'good'}">${esc(win.summary_text || '')}</p>
+      <div class="tiles ci-health-tiles">${tileHtml}</div>${yamlNote}
+    </section>`;
+  }
+
+  function renderProblemList(ciData) {
+    const problems = ciData.problems || [];
+    if (!problems.length) {
+      return `<section class="card ci-problem-card" aria-label="需要关注" data-testid="ci-problem-list">
+        <div class="ci-card-head"><div class="ci-card-title-wrap"><h3>需要关注</h3></div></div>
+        <div class="ci-problem-empty"><span class="ci-dot good" aria-hidden="true"></span>没有卡住、连续失败、定时没跑、成功率低或变慢的 CI。</div>
+      </section>`;
+    }
+    const rows = problems.map((p) => {
+      const sev = SEVERITY_META[p.severity] || SEVERITY_META.warn;
+      const link = safeHttps(p.url) ? extLink(p.url, '最近运行 ↗', ' class="ci-problem-link"') : '';
+      return `<li class="ci-problem sev-${esc(p.severity)}" data-problem-type="${esc(p.type)}">
+        <span class="ci-mini-tag ${sev.tone}">${esc(sev.label)}</span>
+        <span class="ci-problem-type">${esc(PROBLEM_TYPE_LABEL[p.type] || p.type)}</span>
+        <span class="ci-problem-main">
+          <span class="ci-problem-title"><button type="button" class="ci-inline-link" data-ci-select="${esc(p.workflow_key)}">${esc(p.workflow_name)}</button>${p.context ? `<span class="muted">${esc(p.context)}</span>` : ''}<span class="ci-problem-tier">${esc(TIER_LABEL[p.tier] || '')}</span></span>
+          <span class="ci-problem-text">${esc(p.text)}</span>
+        </span>
+        ${link}
+      </li>`;
+    }).join('');
+    return `<section class="card ci-problem-card" aria-label="需要关注" data-testid="ci-problem-list">
+      <div class="ci-card-head">
+        <div class="ci-card-title-wrap"><h3>需要关注（${problems.length}）</h3><span class="sub">按主干门禁、核心定时回归、其他 CI、维护任务排序；每条写出依据</span></div>
+      </div>
+      <ul class="ci-problem-list">${rows}</ul>
+    </section>`;
+  }
+
+  // One cell per day, coloured by the day's failure share among runs with a result.
+  function dayCellClass(day) {
+    if (!day || !day.total) return 'none';
+    const decided = (day.success || 0) + (day.failure || 0);
+    if (!decided) return (day.waiting || 0) && !(day.cancelled || day.skipped) ? 'waiting' : 'noresult';
+    const share = (day.failure || 0) / decided;
+    if (share >= 0.5) return 'f4';
+    if (share >= 0.2) return 'f3';
+    if (share >= 0.05) return 'f2';
+    return 'f1';
+  }
+
+  function renderDailyStrip(wf, calendarDays) {
+    const daily = Array.isArray(wf.daily_30d) ? wf.daily_30d : [];
+    const start = Math.max(0, calendarDays.length - LIST_DAYS);
+    const cells = calendarDays.slice(start).map((d, i) => {
+      if (!d.collected) return `<span class="ci-day uncollected"${tip(`${dayLabel(d.date)} 未采集`)}></span>`;
+      const day = daily[start + i] || { total: 0 };
+      const cls = dayCellClass(day);
+      const lines = [`${dayLabel(d.date)} · ${day.total ? `${n(day.total)} 次` : '当天没跑'}`];
+      if (day.total) {
+        lines.push(`成功 ${n(day.success || 0)} · 失败 ${n(day.failure || 0)}`);
+        if (day.cancelled || day.skipped) lines.push(`取消 ${n(day.cancelled || 0)} · 跳过 ${n(day.skipped || 0)}`);
+        if (day.waiting) lines.push(`排队/运行中 ${n(day.waiting)}`);
+        if (day.p50_s != null) lines.push(`成功耗时 P50 ${dur(day.p50_s)}`);
+      }
+      return `<span class="ci-day ${cls}"${tip(lines.join('\n'))} aria-label="${esc(lines.join('，'))}"></span>`;
+    }).join('');
+    return `<div class="ci-day-strip" style="--ci-list-days:${Math.min(LIST_DAYS, calendarDays.length)}">${cells}</div>`;
+  }
+
+  function listRowHtml(wf, problemTypes) {
+    const s = wf.stats_30d || {};
+    const trg = wf.trigger_text || { main: [], extra: [] };
+    const decided = (s.success || 0) + (s.failure || 0);
+    const noResultPct = s.total ? Math.round(((s.cancelled || 0) + (s.skipped || 0)) * 100 / s.total) : 0;
+    const types = problemTypes.get(wf.key) || [];
+    const last = wf.last_run;
+    const lastState = last ? (last.status !== 'completed' ? last.status : last.conclusion) : null;
+    const lastTone = last ? runOutcome(last) : 'none';
+    const badges = [
+      wf.required_gate ? '<span class="ci-mini-tag purple">门禁</span>' : '',
+      ...types.map((t) => `<span class="ci-mini-tag ${t === 'slow' || t === 'schedule_missed' || t === 'low_success' ? 'warn' : 'bad'}">${esc(PROBLEM_TYPE_LABEL[t] || t)}</span>`),
+      wf.parse_error ? '<span class="ci-mini-tag warn">YAML 解析异常</span>' : '',
+    ].join('');
+    const mainTrg = trg.main.length ? trg.main.map(esc).join('；') : '<span class="muted">—</span>';
+    const extraTrg = trg.extra.map((x) => `<span class="ci-trg-extra">${esc(x)}</span>`).join('');
+    const slow = types.includes('slow');
+    return `<tr class="ci-list-row${types.length ? ' has-problem' : ''}" data-wf-key="${esc(wf.key)}">
+      <th scope="row" class="ci-list-name">
+        <div class="ci-list-title"><button type="button" class="ci-wf-name-btn" data-ci-select="${esc(wf.key)}">${esc(wf.name)}</button>${badges}</div>
+        ${wf.job_summary ? `<div class="ci-list-jobs"${tip(wf.job_summary)}>${esc(wf.job_summary)}</div>` : ''}
+      </th>
+      <td class="ci-list-trigger" data-label="触发"><div class="ci-trg-main">${mainTrg}</div>${extraTrg ? `<div class="ci-trg-extras">${extraTrg}</div>` : ''}</td>
+      <td class="ci-list-days" data-label="近 ${LIST_DAYS} 天">${renderDailyStrip(wf, CI_STATE.context?.ciData?.calendar_days || [])}</td>
+      <td class="num" data-label="30 天运行">${n(s.total || 0)}</td>
+      <td class="num" data-label="成功率"><span class="${rateTone(s.success_rate)}-text">${pct(s.success_rate)}</span><div class="sub">${n(decided)} 次有结论${noResultPct > 30 ? ` · 取消/跳过 ${noResultPct}%` : ''}</div></td>
+      <td class="num nowrap" data-label="P50 / P90">${compactDur(s.median_duration_s)} / ${compactDur(s.p90_duration_s)}${slow ? `<span class="ci-slow-arrow"${tip('近 7 天 P50 比前 7 天明显变慢')}>↑</span>` : ''}</td>
+      <td class="nowrap" data-label="最近一次">${last ? `${extLink(last.url, esc(CONCLUSION_NAME[lastState] || lastState || '—'), ` class="ci-last ${lastTone}"`)}<div class="sub"${tip(fmtDate(last.created_at))}>${ago(last.created_at)}</div>` : '<span class="muted">—</span>'}</td>
+    </tr>`;
+  }
+
+  function renderCiList(ciData) {
+    const catalog = ciData.catalog || [];
+    const q = CI_STATE.listQuery.trim().toLowerCase();
+    const problemTypes = new Map();
+    for (const p of ciData.problems || []) {
+      if (!problemTypes.has(p.workflow_key)) problemTypes.set(p.workflow_key, []);
+      if (!problemTypes.get(p.workflow_key).includes(p.type)) problemTypes.get(p.workflow_key).push(p.type);
+    }
+    const matches = (w) => {
+      if (CI_STATE.listProblemsOnly && !problemTypes.has(w.key)) return false;
+      if (q && !`${w.name || ''} ${w.filename || ''} ${w.path || ''}`.toLowerCase().includes(q)) return false;
+      return true;
+    };
+    const byScenario = new Map();
+    for (const w of catalog) {
+      const sc = SCENARIO_META[w.scenario] ? w.scenario : 'other';
+      if (!byScenario.has(sc)) byScenario.set(sc, []);
+      byScenario.get(sc).push(w);
+    }
+    const sortRows = (rows) => rows.slice().sort((a, b) => (
+      (problemTypes.has(b.key) ? 1 : 0) - (problemTypes.has(a.key) ? 1 : 0)
+      || Number(Boolean(b.required_gate)) - Number(Boolean(a.required_gate))
+      || (b.stats_30d?.total || 0) - (a.stats_30d?.total || 0)
+      || String(a.name).localeCompare(String(b.name))
+    ));
+    const colCount = 7;
+    const groupHtml = (sc, rows, { folded = false } = {}) => {
+      const shown = sortRows(rows.filter(matches));
+      if (!shown.length) return '';
+      const meta = SCENARIO_META[sc];
+      const bad = rows.filter((w) => problemTypes.has(w.key)).length;
+      const status = folded ? '' : bad ? `<span class="bad-text">${bad} 个有问题</span>` : '<span class="good-text">全部正常</span>';
+      return `<tr class="ci-group-row tone-${meta.tone}" data-scenario="${esc(sc)}">
+        <th colspan="${colCount}" scope="colgroup"><div class="ci-group-head"><span class="ci-group-bar"></span><strong>${esc(meta.label)}</strong><span class="muted">${shown.length} 个</span>${status}</div></th>
+      </tr>${shown.map((w) => listRowHtml(w, problemTypes)).join('')}`;
+    };
+    const mainBody = MAIN_SCENARIOS.map((sc) => groupHtml(sc, byScenario.get(sc) || [])).join('');
+    const foldedCount = FOLDED_SCENARIOS.reduce((sum, sc) => sum + (byScenario.get(sc) || []).filter(matches).length, 0);
+    const foldedOpen = CI_STATE.listFoldedOpen || Boolean(q);
+    const foldedBody = foldedOpen ? FOLDED_SCENARIOS.map((sc) => groupHtml(sc, byScenario.get(sc) || [], { folded: true })).join('') : '';
+    const foldedToggle = foldedCount
+      ? `<tr class="ci-folded-row"><td colspan="${colCount}"><button type="button" class="btn small" data-ci-folded-toggle aria-expanded="${foldedOpen}">${foldedOpen ? '收起' : '展开'}分支临时、动态、30 天未运行、已停用、已删除和仅供调用的 CI（${foldedCount}）</button></td></tr>`
+      : '';
+    const empty = !mainBody && !foldedCount
+      ? `<tr><td colspan="${colCount}" class="empty">${catalog.length ? '没有匹配的 CI' : '当前仓库尚未采集到任何 GitHub Actions Workflow 或运行记录。'}</td></tr>`
+      : '';
+    const days = ciData.calendar_days || [];
+    const listDays = days.slice(Math.max(0, days.length - LIST_DAYS));
+    const dayRange = listDays.length ? `${dayLabel(listDays[0].date)}–${dayLabel(listDays[listDays.length - 1].date)}` : '';
+    return `<section class="card ci-list-card" aria-label="CI 清单" data-testid="ci-list">
+      <div class="ci-card-head">
+        <div class="ci-card-title-wrap"><h3>CI 清单</h3><span class="sub">按触发场景分组 · 点名称看单个 CI 详情</span></div>
+        ${renderListTools(true)}
+      </div>
+      <div class="ci-list-scroll">
+        <table class="ci-list-table">
+          <thead><tr>
+            <th scope="col">CI · 做什么</th>
+            <th scope="col">触发条件</th>
+            <th scope="col">近 ${LIST_DAYS} 天每日结果<div class="sub">${esc(dayRange)}</div></th>
+            <th scope="col" class="num">运行次数<div class="sub">30 天</div></th>
+            <th scope="col" class="num">成功率</th>
+            <th scope="col" class="num">耗时 P50 / P90</th>
+            <th scope="col">最近一次</th>
+          </tr></thead>
+          <tbody>${mainBody}${foldedToggle}${foldedBody}${empty}</tbody>
+        </table>
+      </div>
+      <div class="ci-cal-foot">
+        <div class="ci-legend">
+          <span><i class="ci-day f1"></i>失败 &lt;5%</span>
+          <span><i class="ci-day f2"></i>5–20%</span>
+          <span><i class="ci-day f3"></i>20–50%</span>
+          <span><i class="ci-day f4"></i>≥50%</span>
+          <span><i class="ci-day noresult"></i>只有取消/跳过</span>
+          <span><i class="ci-day waiting"></i>一直排队/等待</span>
+          <span><i class="ci-day none"></i>当天没跑</span>
+        </div>
+        <span class="muted small">失败率 = 失败 ÷（成功 + 失败）</span>
+      </div>
+    </section>`;
+  }
+
+  // Search, problems-only and the calendar switch, shared by the list and calendar views.
+  function renderListTools(withSearch) {
+    return `<div class="ci-list-tools">
+      ${withSearch ? `<input type="search" data-ci-list-search placeholder="搜索名称或 .yml 文件名…" value="${esc(CI_STATE.listQuery)}" aria-label="搜索 CI">
+      <label class="ci-check"><input type="checkbox" data-ci-problems-only${CI_STATE.listProblemsOnly ? ' checked' : ''}> 只看有问题</label>` : ''}
+      <button type="button" class="btn small" data-ci-list-view="${CI_STATE.listView === 'calendar' ? 'list' : 'calendar'}" aria-pressed="${CI_STATE.listView === 'calendar'}">${CI_STATE.listView === 'calendar' ? '返回 CI 清单' : '日历视图'}</button>
+    </div>`;
+  }
+
   // ------------------------------------------------------------- SVG topology
   function renderTopologyCard(ciData) {
     const topo = ciData.topology || {};
@@ -671,7 +978,8 @@
       `<button type="button" class="${filter === id ? 'on' : ''}" data-ci-topo-filter="${id}" aria-pressed="${filter === id}">${label}</button>`
     ).join('');
 
-    const body = collapsed ? '' : renderTopologySvg(topo, filter, catalogByKey);
+    const listTarget = hasHealthModel(ciData) && CI_STATE.listView !== 'calendar' ? '清单' : '日历';
+    const body = collapsed ? '' : renderTopologySvg(topo, filter, catalogByKey, listTarget);
 
     const summaryBits = [
       `${n(activeCount)} 个活跃 Workflow`,
@@ -683,7 +991,7 @@
 
     const collapsedBar = collapsed
       ? `<div class="ci-topo-collapsed-bar">
-          <span class="muted small">${esc(summaryBits)}（大仓默认折叠以保障首屏直达运行日历）</span>
+          <span class="muted small">${esc(summaryBits)}（${hasHealthModel(ciData) ? '默认折叠，先看上方清单' : '大仓默认折叠以保障首屏直达运行日历'}）</span>
           <div class="ci-topo-collapsed-actions">
             ${focusCount > 0 ? `<button type="button" class="btn small" data-ci-topo-expand-filter="focus">展开门禁与定时 (${focusCount})</button>` : ''}
             <button type="button" class="btn small" data-ci-topo-expand-filter="all">展开全部 (${allWfNodes.length})</button>
@@ -695,7 +1003,7 @@
       <div class="ci-card-head">
         <div class="ci-card-title-wrap">
           <h3>触发与依赖全景图</h3>
-          <span class="sub">展示「触发方式 → CI → 复用/下游」关系，与上方运行日历双向联动高亮</span>
+          <span class="sub">展示「触发方式 → CI → 复用/下游」关系，与上方${listTarget === '清单' ? '清单' : '运行日历'}双向联动高亮</span>
         </div>
         <div class="ci-card-actions">
           <div class="seg small-seg" role="group" aria-label="拓扑筛选">${filterBtns}</div>
@@ -706,7 +1014,7 @@
     </section>`;
   }
 
-  function renderTopologySvg(topo, filter, catalogByKey = new Map()) {
+  function renderTopologySvg(topo, filter, catalogByKey = new Map(), listTarget = '日历') {
     const allWfNodes = topo.workflow_nodes || [];
     const allTriggerGroups = topo.trigger_groups || [];
     const allReusable = topo.reusable_nodes || [];
@@ -906,7 +1214,7 @@
         '点击定位上方日历并展开明细',
       ].filter(Boolean).join('\n');
 
-      nodeEls.push(`<g class="topo-node topo-wf ${hClass}" data-topo-node="${esc(w.id)}" data-wf-key="${esc(w.key)}" role="button" tabindex="0" aria-label="${esc(`${w.name}，${rightText}，点击定位上方日历`)}"${tip(wfTip)}>
+      nodeEls.push(`<g class="topo-node topo-wf ${hClass}" data-topo-node="${esc(w.id)}" data-wf-key="${esc(w.key)}" role="button" tabindex="0" aria-label="${esc(`${w.name}，${rightText}，点击定位上方${listTarget}`)}"${tip(wfTip)}>
         <title>${esc(wfTip)}</title>
         <rect class="topo-box" x="${b.x}" y="${b.y}" width="${b.w}" height="${b.h}" rx="8"></rect>
         <circle class="topo-dot ${healthTone(w.health)}" cx="${b.x + 15}" cy="${b.cy}" r="4.5"></circle>
@@ -987,7 +1295,8 @@
   }
 
   // ------------------------------------------------------- panorama calendar
-  function renderDayCell(runs, day, zone, wfName, extraCount = 0, expandKey = null) {
+  // `dayStats` is the collector's exact count for the day (#237); the pills are only a sample of its runs.
+  function renderDayCell(runs, day, zone, wfName, extraCount = 0, expandKey = null, dayStats = null) {
     if (!day.collected) {
       return `<td class="uncollected" aria-label="未采集"${tip(`${day.date} 未采集`)}></td>`;
     }
@@ -1003,7 +1312,9 @@
       const state = r.conclusion || r.status;
       const labelText = outcome === 'cancelled'
         ? '取消'
-        : outcome === 'running'
+        : outcome === 'skipped'
+          ? '跳过'
+          : outcome === 'running'
           ? '运行中'
           : compactDur(r.duration_s);
       const failLine = r.failed_jobs?.length ? `\n失败 Job：${r.failed_jobs.join('、')}` : '';
@@ -1016,8 +1327,12 @@
       return extLink(r.url, esc(labelText), ` class="ci-pill ${outcome}" aria-label="${esc(detail)}"${tip(detail)}`);
     }).join('');
 
+    const totals = dayStats?.total
+      ? `当天共 ${n(dayStats.total)} 次：${[['success', '成功'], ['failure', '失败'], ['cancelled', '取消'], ['skipped', '跳过'], ['waiting', '未结束']]
+        .filter(([k]) => dayStats[k]).map(([k, label]) => `${label} ${n(dayStats[k])}`).join(' · ')}\n`
+      : '';
     const moreHtml = moreCount > 0
-      ? `<span class="ci-pill-more" ${expandKey ? `data-ci-expand="${esc(expandKey)}"` : ''}${tip(`当天另有 ${moreCount} 次运行：\n${hidden.slice(0, 6).map((r) => `${r.time || ''} · ${CONCLUSION_NAME[r.conclusion || r.status] || r.conclusion || '未知'} · ${dur(r.duration_s)} (${r.branch || '—'})`).join('\n')}`)}>+${moreCount}</span>`
+      ? `<span class="ci-pill-more" ${expandKey ? `data-ci-expand="${esc(expandKey)}"` : ''}${tip(`${totals}当天另有 ${moreCount} 次运行：\n${hidden.slice(0, 6).map((r) => `${r.time || ''} · ${CONCLUSION_NAME[r.conclusion || r.status] || r.conclusion || '未知'} · ${dur(r.duration_s)} (${r.branch || '—'})`).join('\n')}`)}>+${moreCount}</span>`
       : '';
 
     return `<td><div class="ci-cell-stack">${pills}${moreHtml}</div></td>`;
@@ -1178,7 +1493,8 @@
         const rawRuns = calSlice[i] || [];
         const dayRuns = filterBranch ? rawRuns.filter((r) => (r.branch || '(未知分支)') === filterBranch) : rawRuns;
         const extra = filterBranch ? 0 : (overflowMap[String(startIdx + i)] || 0);
-        return renderDayCell(dayRuns, d, zone, wf.name, extra, allowExpand && !isExpanded ? wf.key : null);
+        const dayStats = filterBranch ? null : (wf.daily_30d || [])[startIdx + i];
+        return renderDayCell(dayRuns, d, zone, wf.name, extra, allowExpand && !isExpanded ? wf.key : null, dayStats);
       }).join('');
 
       const visibleSubs = allowExpand ? buildVisibleSubRows(wf, calSlice, filterBranch) : [];
@@ -1801,7 +2117,7 @@
 
       const jobsPills = r.jobs.map((j) => {
         const jTone = runOutcome(j);
-        const icon = jTone === 'success' ? '✓' : jTone === 'failure' ? '✗' : jTone === 'cancelled' ? '⊘' : '•';
+        const icon = jTone === 'success' ? '✓' : jTone === 'failure' ? '✗' : jTone === 'cancelled' || jTone === 'skipped' ? '⊘' : '•';
         const failSteps = j.failed_steps?.length ? `（失败步骤：${esc(j.failed_steps.join('、'))}）` : '';
         return `<span class="ci-job-pill ${jTone}">${icon} ${extLink(j.url, esc(j.name))} <span class="muted">${dur(j.duration_s)}</span>${failSteps ? `<span class="bad-text">${failSteps}</span>` : ''}</span>`;
       }).join('');
@@ -1970,6 +2286,9 @@
   }
 
   // -------------------------------------------------- bidirectional highlight
+  const LINKED_ROWS = '.ci-cal-row[data-wf-key], .ci-list-row[data-wf-key]';
+  const linkedRow = (key) => document.querySelector(`#tab-ci :is(.ci-cal-row, .ci-list-row)[data-wf-key="${CSS.escape ? CSS.escape(key) : key}"]`);
+
   function applyHoverLink(wfKeys) {
     const root = document.getElementById('tab-ci');
     if (!root) return;
@@ -1999,7 +2318,7 @@
       node.classList.toggle('is-linked', active && nodeIds.has(id));
       node.classList.toggle('is-dimmed', active && !hit);
     });
-    root.querySelectorAll('.ci-cal-row[data-wf-key]').forEach((row) => {
+    root.querySelectorAll(LINKED_ROWS).forEach((row) => {
       const hit = keySet.has(row.dataset.wfKey);
       row.classList.toggle('is-linked', active && hit);
     });
@@ -2019,6 +2338,16 @@
 
     if (selectedItem && opts.fetchShard !== false) {
       void ensureShardLoaded(selectedItem.key, d, line, snap, opts.rerender || (() => {}));
+    }
+
+    if (!selectedItem && hasHealthModel(d)) {
+      // Overview: no sidebar, the CI list itself is the searchable navigation (design 3.1).
+      const listHtml = CI_STATE.listView === 'calendar'
+        ? `<div class="ci-calendar-switch">${renderListTools(false)}</div>${renderPanoramaCalendar(d, line)}`
+        : renderCiList(d);
+      return `<div class="ci-shell" data-ci-mode="overview">
+        <div class="ci-main">${renderHealthOverview(d)}${renderProblemList(d)}${listHtml}${renderTopologyCard(d)}</div>
+      </div>`;
     }
 
     const sidebarHtml = renderSidebar(d, selectedKey);
@@ -2069,6 +2398,27 @@
       const mobileToggle = ev.target.closest('[data-ci-mobile-drawer]');
       if (mobileToggle) {
         CI_STATE.mobileDrawerOpen = !CI_STATE.mobileDrawerOpen;
+        triggerRerender();
+        return;
+      }
+
+      const owin = ev.target.closest('[data-ci-owin]');
+      if (owin) {
+        CI_STATE.overviewWindow = owin.dataset.ciOwin === '7d' ? '7d' : '30d';
+        triggerRerender();
+        return;
+      }
+
+      const listView = ev.target.closest('[data-ci-list-view]');
+      if (listView) {
+        CI_STATE.listView = listView.dataset.ciListView === 'calendar' ? 'calendar' : 'list';
+        triggerRerender();
+        return;
+      }
+
+      const foldedToggle = ev.target.closest('[data-ci-folded-toggle]');
+      if (foldedToggle) {
+        CI_STATE.listFoldedOpen = !CI_STATE.listFoldedOpen;
         triggerRerender();
         return;
       }
@@ -2173,7 +2523,7 @@
           CI_STATE.expandMode = 'custom';
           triggerRerender();
           requestAnimationFrame(() => {
-            const row = document.querySelector(`#tab-ci .ci-cal-row[data-wf-key="${CSS.escape ? CSS.escape(k) : k}"]`);
+            const row = linkedRow(k);
             if (row) {
               row.scrollIntoView({ behavior: 'smooth', block: 'center' });
               applyHoverLink([k]);
@@ -2190,7 +2540,7 @@
         const keys = (topoTrg.dataset.triggerKeys || '').split(',').filter(Boolean);
         if (keys.length) {
           applyHoverLink(keys);
-          const firstRow = document.querySelector(`#tab-ci .ci-cal-row[data-wf-key="${CSS.escape ? CSS.escape(keys[0]) : keys[0]}"]`);
+          const firstRow = linkedRow(keys[0]);
           firstRow?.scrollIntoView({ behavior: 'smooth', block: 'center' });
           setTimeout(() => applyHoverLink([]), 1600);
         }
@@ -2241,12 +2591,14 @@
     });
 
     document.addEventListener('input', (ev) => {
-      const search = ev.target.closest?.('#tab-ci [data-ci-search]');
+      const search = ev.target.closest?.('#tab-ci [data-ci-search], #tab-ci [data-ci-list-search]');
       if (!search) return;
-      CI_STATE.sidebarQuery = search.value;
+      const attr = search.hasAttribute('data-ci-list-search') ? 'data-ci-list-search' : 'data-ci-search';
+      if (attr === 'data-ci-list-search') CI_STATE.listQuery = search.value;
+      else CI_STATE.sidebarQuery = search.value;
       const pos = search.selectionStart;
       triggerRerender();
-      const again = document.querySelector('#tab-ci [data-ci-search]');
+      const again = document.querySelector(`#tab-ci [${attr}]`);
       if (again) {
         again.focus();
         try { again.setSelectionRange(pos, pos); } catch { /* ignore */ }
@@ -2254,6 +2606,12 @@
     });
 
     document.addEventListener('change', (ev) => {
+      const only = ev.target.closest?.('#tab-ci [data-ci-problems-only]');
+      if (only) {
+        CI_STATE.listProblemsOnly = only.checked;
+        triggerRerender();
+        return;
+      }
       const pick = ev.target.closest?.('#tab-ci [data-wf-metric]');
       if (!pick) return;
       CI_STATE.detailMetrics[pick.dataset.wfMetric] = pick.value;
@@ -2267,12 +2625,12 @@
       if (topoWf) { applyHoverLink([topoWf.dataset.wfKey]); return; }
       const topoTrg = ev.target.closest('.topo-trigger[data-trigger-keys]');
       if (topoTrg) { applyHoverLink((topoTrg.dataset.triggerKeys || '').split(',').filter(Boolean)); return; }
-      const calRow = ev.target.closest('.ci-cal-row[data-wf-key]');
+      const calRow = ev.target.closest(LINKED_ROWS);
       if (calRow) { applyHoverLink([calRow.dataset.wfKey]); return; }
     });
     document.addEventListener('mouseout', (ev) => {
       if (!ev.target.closest?.('#tab-ci')) return;
-      const leaving = ev.target.closest('.topo-node[data-wf-key], .topo-trigger[data-trigger-keys], .ci-cal-row[data-wf-key]');
+      const leaving = ev.target.closest(`.topo-node[data-wf-key], .topo-trigger[data-trigger-keys], ${LINKED_ROWS}`);
       if (leaving && !leaving.contains(ev.relatedTarget)) {
         applyHoverLink([]);
       }
@@ -2303,6 +2661,9 @@
     renderTopologySvg,
     renderPanoramaCalendar,
     renderSingleWorkflow,
+    renderHealthOverview,
+    renderProblemList,
+    renderCiList,
     triggerPillsForCatalog,
     dedupeWorkflowCalls,
   };

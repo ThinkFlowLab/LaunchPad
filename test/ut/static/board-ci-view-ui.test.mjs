@@ -490,6 +490,132 @@ test('GSBCiView large-repo defaults collapse calendar & topology, filter empty w
   assert.doesNotMatch(edgeHtml, /核心定时回归 \(1\)/);
 });
 
+function withHealthModel(ciData) {
+  // Collector output with the fixed health rules (#238): overview, problems and per-CI plain-language fields.
+  const daily = (total, extra = {}) => ({ total, ...extra });
+  const nightly = ciData.catalog[0];
+  Object.assign(nightly, {
+    scenario: 'schedule', tier: 'scheduled', problem_count: 1,
+    trigger_text: { main: ['每日 02:00'], extra: ['可手动'], conditions: [] },
+    job_summary: 'e2e-real-scenarios；调用 _reusable-unit.yml',
+    daily_30d: [...Array.from({ length: 12 }, () => daily(0)), daily(1, { failure: 1 }), daily(4, { success: 1, failure: 1, cancelled: 1, skipped: 1, p50_s: 2100 })],
+    last_run: { id: 842, status: 'completed', conclusion: 'failure', created_at: '2026-12-01T02:00:00Z', url: 'https://github.com/octo/hello/actions/runs/842' },
+  });
+  Object.assign(ciData.catalog[1], {
+    scenario: 'downstream', tier: 'other', problem_count: 0,
+    trigger_text: { main: ['Nightly E2E 完成后'], extra: [], conditions: [] },
+    job_summary: 'publish',
+    daily_30d: [...Array.from({ length: 13 }, () => daily(0)), daily(1, { success: 1, p50_s: 60 })],
+  });
+  Object.assign(ciData.catalog[2], { scenario: 'reusable', tier: 'other', problem_count: 0, trigger_text: { main: ['可被调用'], extra: [], conditions: [] }, daily_30d: [] });
+  Object.assign(ciData.catalog[3], { scenario: 'disabled', tier: 'other', problem_count: 0, trigger_text: { main: ['每日 08:00'], extra: [], conditions: [] }, daily_30d: [] });
+  ciData.problems = [{
+    type: 'failure_streak', severity: 'critical', tier: 'scheduled', workflow_key: '40', workflow_id: 40, workflow_name: 'Nightly E2E',
+    context: '每日 02:00', text: 'main 上连续失败 2 次，30 天成功率 78.4%，失败 Job：e2e-real-scenarios <b>',
+    url: 'https://github.com/octo/hello/actions/runs/842', evidence: { streak: 2 },
+  }];
+  const window = (total, rate) => ({
+    total, success: 30, failure: 8, cancelled: 1, skipped: 1, waiting: 0, success_rate: rate, median_duration_s: 2538, p90_duration_s: 3370,
+    no_result_pct: 5, workflows_ran: 2, duration_s: 90000, pr_wait_p50_s: null, pr_wait_p90_s: null, pr_wait_samples: 0, complete: true,
+  });
+  ciData.overview = {
+    active_workflows: 2,
+    problems: { critical: 1, warn: 0, info: 0, total: 1 },
+    windows: {
+      '7d': { days: 7, current: window(12, 70), previous: window(10, 80), summary_text: '2 个启用中的 CI 近 7 天共运行 12 次，成功率 70%（不含取消/跳过）；1 项严重问题、0 项需要关注。' },
+      '30d': { days: 30, current: window(40, 78.9), previous: { ...window(30, 90), complete: false }, summary_text: '2 个启用中的 CI 近 30 天共运行 40 次，成功率 78.9%（不含取消/跳过）；1 项严重问题、0 项需要关注。' },
+    },
+  };
+  return ciData;
+}
+
+test('GSBCiView health overview: summary, six tiles, problem list, scenario-grouped CI list with folded groups, filters and escaping', () => {
+  const V = loadCiView();
+  const ciData = withHealthModel(makeSampleCiData());
+  const line = { key: 'main', ref: 'main', default: true };
+  const render = () => V.render({ status: 'ok', data: ciData }, line, { generated_at: '2026-12-11T12:00:00Z' }, { fetchShard: false });
+  const html = render();
+
+  // No sidebar on the overview; overview -> problems -> CI list -> topology (collapsed by default).
+  assert.match(html, /data-ci-mode="overview"/);
+  assert.doesNotMatch(html, /ci-sidebar/);
+  const order = ['ci-health-overview', 'ci-problem-list', 'ci-list', 'ci-topo-card'].map((m) => html.indexOf(m));
+  assert.ok(order.every((i, k) => i > 0 && (k === 0 || i > order[k - 1])), `section order ${order}`);
+  assert.match(html, /ci-topo-card is-collapsed/);
+
+  // 30-day window by default; the previous period is incomplete, so no change is shown.
+  assert.match(html, /近 30 天共运行 40 次/);
+  assert.match(html, /前 30 天的记录不完整，不显示变化/);
+  assert.equal((html.match(/class="ci-delta/g) || []).length, 0);
+  for (const label of ['运行次数', '成功率', '取消 / 跳过', '单次耗时 P50 / P90', 'PR 等 CI 时长 P50 / P90', '需要处理的问题']) {
+    assert.ok(html.includes(`<div class="label">${label}</div>`), label);
+  }
+  V.state.overviewWindow = '7d';
+  const weekHtml = render();
+  assert.match(weekHtml, /近 7 天共运行 12 次/);
+  assert.match(weekHtml, /ci-delta bad">↓ −10\.0 点/, 'success rate drop is shown against the previous 7 days');
+  assert.match(weekHtml, /运行次数<\/div><div class="value num">12<span class="ci-delta flat">↑ \+20%<\/span>/, 'run count change is neutral');
+  V.state.overviewWindow = '30d';
+
+  // YAML files that fail to parse have no CI row, so the overview names them.
+  assert.doesNotMatch(html, /ci-health-note/);
+  ciData.summary = { ...ciData.summary, yaml_parse_errors: 1, yaml_error_files: [{ path: '.github/workflows/broken<x>.yml', error: 'bad indent' }] };
+  assert.match(render(), /1 个 YAML 解析异常<\/span> \.github\/workflows\/broken&lt;x&gt;\.yml/);
+
+  // Problem rows: severity, type, CI, trigger background and an escaped sentence.
+  assert.match(html, /需要关注（1）/);
+  assert.match(html, /data-problem-type="failure_streak"/);
+  assert.match(html, /<span class="ci-problem-type">连续失败<\/span>/);
+  assert.match(html, /e2e-real-scenarios &lt;b&gt;/);
+  assert.doesNotMatch(html, /e2e-real-scenarios <b>/);
+
+  // Scenario groups with counts and problem status; folded groups stay closed until asked for.
+  assert.match(html, /data-scenario="schedule"[\s\S]*?定时运行（含被定时流程派发的）[\s\S]*?1 个有问题/);
+  assert.match(html, /data-scenario="downstream"[\s\S]*?全部正常/);
+  assert.doesNotMatch(html, /data-scenario="reusable"/);
+  assert.match(html, /data-ci-folded-toggle aria-expanded="false">展开[^<]*（2）/);
+  assert.match(html, /<span class="ci-trg-extra">可手动<\/span>/);
+  // Day cells: 1 failure of 1 -> f4, 1 failure of 2 decided -> f4 as well, success only -> f1, nothing -> none.
+  const row = (key) => html.match(new RegExp(`<tr class="ci-list-row[^"]*" data-wf-key="${key}">[\\s\\S]*?</tr>`))[0];
+  assert.equal((row('40').match(/class="ci-day f4"/g) || []).length, 2);
+  assert.equal((row('41').match(/class="ci-day f1"/g) || []).length, 1);
+  assert.equal((row('41').match(/class="ci-day none"/g) || []).length, 13);
+
+  V.state.listFoldedOpen = true;
+  const foldedHtml = render();
+  assert.match(foldedHtml, /data-scenario="reusable"/);
+  assert.match(foldedHtml, /data-scenario="disabled"/);
+  assert.match(foldedHtml, /&lt;img src=x onerror=alert\(1\)&gt;/);
+  assert.doesNotMatch(foldedHtml, /<img src=x/);
+
+  // "只看有问题" and search narrow the rows.
+  V.state.listProblemsOnly = true;
+  const onlyHtml = render();
+  assert.match(onlyHtml, /data-wf-key="40"/);
+  assert.doesNotMatch(onlyHtml, /class="ci-list-row[^"]*" data-wf-key="41"/);
+  V.state.listProblemsOnly = false;
+  V.state.listQuery = 'publish.yml';
+  const searchHtml = render();
+  assert.match(searchHtml, /class="ci-list-row" data-wf-key="41"/);
+  assert.doesNotMatch(searchHtml, /class="ci-list-row[^"]*" data-wf-key="40"/);
+  V.state.listQuery = '';
+
+  // The calendar view stays available as a switch. A skipped run reads 跳过 rather than 取消, and the
+  // day's exact counts from the collector sit in the "+N" tip next to the sampled pills (#237).
+  const nightly = ciData.catalog[0];
+  nightly.calendar_30d[13] = [
+    { id: 840, attempt: 1, status: 'completed', conclusion: 'skipped', duration_s: 0, event: 'schedule', branch: 'main', sha: '0a1b2c3', time: '01:00:00', url: 'https://github.com/octo/hello/actions/runs/840' },
+    ...nightly.calendar_30d[13],
+  ];
+  V.state.listView = 'calendar';
+  const calHtml = render();
+  assert.match(calHtml, /ci-cal-card/);
+  assert.match(calHtml, /返回 CI 清单/);
+  assert.match(calHtml, /class="ci-pill skipped"[^>]*>跳过</);
+  assert.match(calHtml, /当天共 4 次：成功 1 · 失败 1 · 取消 1 · 跳过 1/);
+  V.state.listView = 'list';
+});
+
 test('GSBLocalBoard supports both legacy inline board/details and on-demand versioned sidecar loading', async () => {
   const code = readFileSync(resolve('public-board/single-repo/static/board-local.js'), 'utf8');
   const fetchCalls = [];

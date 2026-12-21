@@ -422,7 +422,19 @@
     const runLink = (r) => (r ? ` ${link(r.url, '查看运行')}` : '');
     // Unreadable data is unknown, never healthy.
     [[ci, 'CI', '#ci'], [prs, 'PR', '#prs'], [iss, 'Issue', '#issues']].forEach(([value, name, href]) => { if (!value) items.push(['warn', `${name} 数据暂不可读取，状态未知`, href]); });
-    if (Array.isArray(ci?.alerts)) {
+    const hints = [];
+    if (Array.isArray(ci?.problems)) {
+      // Problems computed by the collector's fixed rules (#238); maintenance reminders go to the hints.
+      const typeLabel = { stuck: '卡住', failure_streak: '连续失败', schedule_missed: '定时没跑', low_success: '成功率低', slow: '变慢' };
+      const urgent = ci.problems.filter((p) => p.severity !== 'info');
+      urgent.slice(0, 6).forEach((p) => {
+        items.push([p.severity === 'critical' ? 'critical' : 'warn', `${esc(typeLabel[p.type] || p.type)}：${esc(p.workflow_name)}${p.context ? `（${esc(p.context)}）` : ''}，${esc(p.text)}`, `#ci/${encodeURIComponent(p.workflow_key)}`]);
+      });
+      if (urgent.length > 6) items.push(['warn', `另有 ${urgent.length - 6} 项 CI 问题`, '#ci']);
+      ci.problems.filter((p) => p.severity === 'info').slice(0, 3).forEach((p) => {
+        hints.push(['info', `${esc(typeLabel[p.type] || p.type)}：${esc(p.workflow_name)}，${esc(p.text)}`, `#ci/${encodeURIComponent(p.workflow_key)}`]);
+      });
+    } else if (Array.isArray(ci?.alerts)) {
       ci.alerts.slice(0, 6).forEach((a) => {
         const href = `#ci/${encodeURIComponent(a.workflow_key)}`;
         if (a.type === 'branch_streak') {
@@ -457,7 +469,6 @@
       const last = snap.line_sections?.[l.key]?.ci?.data?.latest_main?.run;
       if (last?.conclusion === 'failure') items.push(['warn', `<code>${esc(l.ref)}</code> 分支最近一次运行失败（${date(last.created_at)}）${runLink(last)}`, '#ci']);
     });
-    const hints = [];
     if (iss?.no_response_count) hints.push(['info', `${iss.no_response_count} 个开放 Issue 还没有评论，${iss.unassigned_count} 个无人认领`, '#issues']);
     if (iss?.stale_count) hints.push(['info', `${iss.stale_count} 个 Issue 超过 ${iss.stale_days_threshold} 天没有更新`, '#issues']);
     if (ops?.releases?.unreleased?.commits > 50) hints.push(['info', `自 ${esc(ops.releases.latest?.tag)} 以来已有 ${n(ops.releases.unreleased.commits)} 个提交未发布`, releaseURL]);
