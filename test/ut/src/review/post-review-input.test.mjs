@@ -49,3 +49,31 @@ test('a renamed file can be skipped by its previous name but inline comments nee
   assert.equal(inline.error.error, 'inline_line_not_in_diff');
   assert.equal(inline.error.path, path);
 });
+
+test('post_review validates optional PR verdict, review_event (never APPROVE), and launchpad/* check_name', () => {
+  const valid = validateReviewDelivery(pr, {
+    summary: 'Blocked by rubric',
+    verdict: 'veto',
+    review_event: 'REQUEST_CHANGES',
+    check_name: 'launchpad/bot-review',
+  }, files);
+  assert.equal(valid.ok, true);
+  assert.equal(valid.value.verdict, 'veto');
+  assert.equal(valid.value.review_event, 'REQUEST_CHANGES');
+  assert.equal(valid.value.check_name, 'launchpad/bot-review');
+
+  const badVerdict = validateReviewDelivery(pr, { summary: 'Review', verdict: 'maybe' });
+  assert.equal(badVerdict.error.error, 'invalid_arguments');
+  assert.match(badVerdict.error.detail, /verdict/);
+  const badEvent = validateReviewDelivery(pr, { summary: 'Review', review_event: 'APPROVE' });
+  assert.equal(badEvent.error.error, 'invalid_arguments');
+  assert.match(badEvent.error.detail, /review_event/);
+  const badCheck = validateReviewDelivery(pr, { summary: 'Review', check_name: 'other/check' });
+  assert.equal(badCheck.error.error, 'invalid_arguments');
+  assert.match(badCheck.error.detail, /check_name/);
+
+  // All three Check/PR review signals are rejected on Issue targets.
+  assert.equal(validateReviewDelivery(pr, { summary: 'Review', issue_number: 8, verdict: 'veto' }).error.error, 'invalid_arguments');
+  assert.equal(validateReviewDelivery(pr, { summary: 'Review', issue_number: 8, review_event: 'REQUEST_CHANGES' }).error.error, 'invalid_arguments');
+  assert.equal(validateReviewDelivery(pr, { summary: 'Review', issue_number: 8, check_name: 'launchpad/code-review' }).error.error, 'invalid_arguments');
+});

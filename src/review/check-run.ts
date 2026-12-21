@@ -1,32 +1,102 @@
-import type { GitHub } from '../github/client.js';
+import { GitHub } from '../github/client.js';
 import { HEX40 } from '../github/git-push.js';
+import { publicText } from '../core/redaction.js';
+import { Redactor } from '../agent/common.js';
+import type { Row, Store } from '../storage/database.js';
+import { taskInput } from '../storage/payloads.js';
+import { readPolicy } from '../projects/repo/configuration.js';
+import { readRepository } from '../tasks/repo/reads.js';
+import { grantedWrites, reviewCheckGates, type ReviewCheckBlockingConclusion } from '../tasks/grants.js';
 import type { ReviewScanResult } from './pre-scan.js';
 
 export const CODE_REVIEW_CHECK_NAME = 'launchpad/code-review';
+export const REVIEW_CHECK_NAME_PATTERN = /^launchpad\/[a-z0-9][a-z0-9._-]{0,63}$/;
 const MAX_SUMMARY_CHARS = 4000;
+const MAX_REVIEW_EXCERPT_CHARS = 1800;
 const MAX_SCAN_ITEMS = 10;
 const MAX_CHECK_RUN_PAGES = 10;
+const MAX_ANNOTATIONS = 50;
+const MAX_ANNOTATION_TITLE = 160;
+const MAX_ANNOTATION_MESSAGE = 1000;
 
 export type ReviewScanSummary = Pick<ReviewScanResult, 'status' | 'findings' | 'truncated' | 'reason'> &
   Partial<Pick<ReviewScanResult, 'changed_files' | 'scanned_files'>>;
 
+export type ReviewVerdictSignal = 'pass' | 'veto';
+
+export interface CodeReviewCheckAnnotation {
+  path: string;
+  start_line: number;
+  end_line: number;
+  annotation_level: 'failure' | 'warning' | 'notice';
+  message: string;
+  title?: string;
+}
+
 export interface CodeReviewCheckInput {
   headSha: string;
   source: 'review' | 'bot';
+  checkName?: string;
   scan?: ReviewScanSummary | null;
   actionableFindings?: number;
   totalFindings?: number;
   qaOutcome?: string | null;
+  verdict?: ReviewVerdictSignal | null;
+  blockingConclusion?: ReviewCheckBlockingConclusion;
+  reviewSummary?: string | null;
+  annotations?: CodeReviewCheckAnnotation[];
+  existingCheckRunId?: number | null;
+  redactor?: Pick<Redactor, 'publicationPattern'> | null;
 }
 
 export interface CodeReviewCheckOutput {
-  conclusion: 'success' | 'action_required';
+  conclusion: 'success' | ReviewCheckBlockingConclusion;
   title: string;
   summary: string;
+  annotations: CodeReviewCheckAnnotation[];
 }
 
 export interface CodeReviewCheckResult extends CodeReviewCheckOutput {
   id: number;
+  checkName: string;
+  updated: boolean;
+  skipped?: string;
+}
+
+export interface StartCodeReviewCheckInput {
+  headSha: string;
+  checkName?: string;
+  detail?: string;
+  existingCheckRunId?: number | null;
+}
+
+export interface StartCodeReviewCheckResult {
+  id: number;
+  checkName: string;
+  status: 'in_progress' | 'completed';
+  title: string;
+  summary: string;
+  updated: boolean;
+  skipped?: string;
+}
+
+export interface ConcludeCodeReviewCheckInput {
+  headSha: string;
+  checkName?: string;
+  conclusion: 'failure' | 'neutral';
+  title: string;
+  summary: string;
+  existingCheckRunId?: number | null;
+  onlyIfInProgress?: boolean;
+  onlyIfNotCompleted?: boolean;
+}
+
+export interface ConcludeCodeReviewCheckResult {
+  id: number;
+  checkName: string;
+  conclusion: 'failure' | 'neutral';
+  title: string;
+  summary: string;
   updated: boolean;
   skipped?: string;
 }
@@ -36,10 +106,59 @@ const clip = (value: unknown, limit: number): string => {
   return text.length > limit ? text.slice(0, limit - 1).trimEnd() + '…' : text;
 };
 
+const safeText = (value: unknown, redactor?: Pick<Redactor, 'publicationPattern'> | null): string => {
+  const raw = String(value ?? '');
+  if (!raw) return '';
+  return redactor ? publicText(raw, redactor) : raw;
+};
+
+export function normalizeReviewCheckName(raw?: unknown): string {
+  if (raw === undefined || raw === null || raw === '') return CODE_REVIEW_CHECK_NAME;
+  if (typeof raw !== 'string') throw new Error('invalid_check_run_name');
+  const trimmed = raw.trim();
+  if (!REVIEW_CHECK_NAME_PATTERN.test(trimmed)) throw new Error('invalid_check_run_name');
+  return trimmed;
+}
+
 /**
- * A deterministic verdict for the `launchpad/code-review` Check Run. Blocking sources are must-fix review findings,
- * high-severity deterministic pre-scan findings (reused from `review_scan`), and — for a Bot PR — internal QA that did
- * not pass. An unavailable pre-scan (missing git cache/base, unverified skips) never blocks a review by itself.
+ * Converts blocking inline PR findings into GitHub Check Run annotations (max 50 per request).
+ * Non-inline or non-actionable findings stay in the review summary without cluttering diff failure markers.
+ */
+export function buildCodeReviewAnnotations(
+  findings: readonly any[],
+  redactor?: Pick<Redactor, 'publicationPattern'> | null,
+): CodeReviewCheckAnnotation[] {
+  const annotations: CodeReviewCheckAnnotation[] = [];
+  for (const finding of findings) {
+    if (annotations.length >= MAX_ANNOTATIONS) break;
+    if (!finding || finding.format !== 'inline' || finding.actionable !== true) continue;
+    const path = typeof finding.path === 'string' ? finding.path.trim() : '';
+    const line = Number(finding.line);
+    if (!path || !Number.isSafeInteger(line) || line < 1) continue;
+    const rawStart = finding.start_line !== undefined ? Number(finding.start_line) : line;
+    const startLine = Number.isSafeInteger(rawStart) && rawStart >= 1 && rawStart <= line ? rawStart : line;
+    const titleRaw = typeof finding.title === 'string' && finding.title.trim()
+      ? finding.title.trim()
+      : (typeof finding.id === 'string' && finding.id.trim() ? `${finding.id.trim()} 阻塞缺陷` : '阻塞缺陷');
+    const messageRaw = safeText(finding.body ?? titleRaw, redactor).trim();
+    if (!messageRaw) continue;
+    annotations.push({
+      path,
+      start_line: startLine,
+      end_line: line,
+      annotation_level: 'failure',
+      title: clip(safeText(titleRaw, redactor).replace(/[\r\n]+/g, ' '), MAX_ANNOTATION_TITLE),
+      message: clip(messageRaw, MAX_ANNOTATION_MESSAGE),
+    });
+  }
+  return annotations;
+}
+
+/**
+ * A deterministic verdict for the `launchpad/code-review` Check Run. Blocking sources are explicit prompt/skill veto
+ * (`verdict === 'veto'`), must-fix review findings (`actionable > 0`), high-severity deterministic pre-scan findings
+ * (reused from `review_scan`), and — for a Bot PR — internal QA that did not pass. `verdict: 'pass'` can never
+ * override actionable findings or deterministic pre-scan hits. An unavailable pre-scan never blocks a review by itself.
  */
 export function codeReviewCheckOutput(input: CodeReviewCheckInput): CodeReviewCheckOutput {
   const scan = input.scan ?? null;
@@ -49,7 +168,9 @@ export function codeReviewCheckOutput(input: CodeReviewCheckInput): CodeReviewCh
   const total = Number.isFinite(Number(input.totalFindings)) ? Math.max(0, Math.trunc(Number(input.totalFindings))) : 0;
   const qaOutcome = String(input.qaOutcome ?? '');
   const qaPassed = qaOutcome === 'pass' || qaOutcome === 'pass_with_issues';
-  const blocking = actionable > 0 || scanIssues || (input.source === 'bot' && !qaPassed);
+  const vetoed = input.verdict === 'veto';
+  const blocking = vetoed || actionable > 0 || scanIssues || (input.source === 'bot' && !qaPassed);
+  const blockingConclusion: ReviewCheckBlockingConclusion = input.blockingConclusion === 'action_required' ? 'action_required' : 'failure';
   const head = String(input.headSha || '').toLowerCase();
   const lines: string[] = [`提交：\`${head || 'unknown'}\``];
 
@@ -57,7 +178,8 @@ export function codeReviewCheckOutput(input: CodeReviewCheckInput): CodeReviewCh
     lines.push(`内部独立检视与 QA 验收：${qaPassed ? '通过' : '未通过'}${qaOutcome ? `（${qaOutcome}）` : ''}`);
     lines.push('确定性安全扫描（推送门禁）：通过');
   } else {
-    lines.push(`语义检视：${actionable} 条阻塞缺陷，共 ${total} 条发现`);
+    const verdictNote = vetoed ? '（已否决）' : '';
+    lines.push(`语义检视：${actionable} 条阻塞缺陷，共 ${total} 条发现${verdictNote}`);
     if (scan) {
       const counts = [
         typeof scan.changed_files === 'number' ? `变更 ${scan.changed_files} 个文件` : '',
@@ -78,63 +200,313 @@ export function codeReviewCheckOutput(input: CodeReviewCheckInput): CodeReviewCh
       lines.push(`- …（其余 ${Math.max(0, scanFindings.length - MAX_SCAN_ITEMS)} 项已省略）`);
     }
   }
-  if (actionable > 0) lines.push('', '存在阻塞缺陷：修复并重新检视后会自动更新本检查。');
+  if (vetoed && actionable === 0 && !scanIssues) {
+    lines.push('', '检视结论为否决：请根据检视摘要修改并推送新提交后重新检视。');
+  } else if (actionable > 0) {
+    lines.push('', '存在阻塞缺陷：修复并重新检视后会自动更新本检查。');
+  }
   if (input.source === 'bot' && !qaPassed) lines.push('', '内部独立检视与 QA 未通过，本检查不会落绿。');
 
+  const reviewExcerpt = safeText(input.reviewSummary ?? '', input.redactor).trim();
+  if (reviewExcerpt) {
+    lines.push('', '---', '', clip(reviewExcerpt, MAX_REVIEW_EXCERPT_CHARS));
+  }
+
   const title = blocking
-    ? (input.source === 'bot' ? '内部检视或 QA 未通过' : '发现阻塞问题')
+    ? (input.source === 'bot'
+      ? '内部检视或 QA 未通过'
+      : vetoed && actionable === 0 && !scanIssues
+        ? '检视未通过：已否决'
+        : '发现阻塞问题')
     : (input.source === 'bot' ? '内部检视与 QA 已通过' : '检视通过：无阻塞缺陷');
-  return { conclusion: blocking ? 'action_required' : 'success', title, summary: clip(lines.join('\n'), MAX_SUMMARY_CHARS) };
+
+  const annotations = Array.isArray(input.annotations) ? input.annotations.slice(0, MAX_ANNOTATIONS) : [];
+  return {
+    conclusion: blocking ? blockingConclusion : 'success',
+    title,
+    summary: clip(lines.join('\n'), MAX_SUMMARY_CHARS),
+    annotations,
+  };
 }
 
-/**
- * Creates or updates one `launchpad/code-review` Check Run for a commit. Existing runs are found by our external_id
- * marker so re-running a review or push for the same head updates that run instead of stacking history.
- */
-export async function upsertCodeReviewCheckRun(github: GitHub, input: CodeReviewCheckInput, token?: string): Promise<CodeReviewCheckResult> {
-  const headSha = String(input.headSha || '').toLowerCase();
-  if (!HEX40.test(headSha)) throw new Error('invalid_check_run_head_sha');
-  const output = codeReviewCheckOutput(input);
-  const externalId = `${CODE_REVIEW_CHECK_NAME}:${headSha}`;
-  let existing: any = null;
-  for (let page = 1; page <= MAX_CHECK_RUN_PAGES && !existing; page++) {
+function hasChecksWriteInstallation(github: GitHub): boolean {
+  const installation = (github as any).installationPermissions;
+  return !(installation && typeof installation === 'object' && installation.checks !== 'write');
+}
+
+function withChecksWrite<T>(github: GitHub, fn: (token?: string) => Promise<T>): Promise<T> {
+  const permissions = (github as any).permissions && typeof (github as any).permissions === 'object' ? (github as any).permissions : {};
+  if (permissions.checks === 'write') return fn(undefined);
+  return github.withPermissions({ checks: 'write' }, token => fn(token));
+}
+
+async function findExistingCheckRun(
+  github: GitHub,
+  headSha: string,
+  checkName: string,
+  externalId: string,
+  token?: string,
+): Promise<any | null> {
+  for (let page = 1; page <= MAX_CHECK_RUN_PAGES; page++) {
     const listed = await github.request(
       'GET',
-      github.path(`/commits/${headSha}/check-runs?check_name=${encodeURIComponent(CODE_REVIEW_CHECK_NAME)}&filter=all&per_page=100&page=${page}`),
+      github.path(`/commits/${headSha}/check-runs?check_name=${encodeURIComponent(checkName)}&filter=all&per_page=100&page=${page}`),
       undefined,
       false,
       token,
     );
     const runs = Array.isArray(listed?.check_runs) ? listed.check_runs : [];
-    existing = runs.find((run: any) => run?.name === CODE_REVIEW_CHECK_NAME && String(run?.external_id ?? '') === externalId) ?? null;
+    const found = runs.find((run: any) => run?.name === checkName && String(run?.external_id ?? '') === externalId) ?? null;
+    if (found) return found;
     if (runs.length < 100) break;
   }
+  return null;
+}
+
+/**
+ * Creates or updates one `launchpad/*` Check Run for a commit. Existing runs are found by our external_id
+ * marker (or optional `existingCheckRunId`) so re-running a review or push for the same head updates that run
+ * instead of stacking history.
+ */
+export async function upsertCodeReviewCheckRun(github: GitHub, input: CodeReviewCheckInput, token?: string): Promise<CodeReviewCheckResult> {
+  const headSha = String(input.headSha || '').toLowerCase();
+  if (!HEX40.test(headSha)) throw new Error('invalid_check_run_head_sha');
+  const checkName = normalizeReviewCheckName(input.checkName);
+  const output = codeReviewCheckOutput(input);
+  const externalId = `${checkName}:${headSha}`;
   const payload = {
     status: 'completed',
     conclusion: output.conclusion,
     completed_at: new Date().toISOString(),
-    output: { title: output.title, summary: output.summary },
+    output: {
+      title: output.title,
+      summary: output.summary,
+      ...(output.annotations.length ? { annotations: output.annotations } : {}),
+    },
   };
+  const knownId = Number.isSafeInteger(Number(input.existingCheckRunId)) && Number(input.existingCheckRunId) > 0
+    ? Number(input.existingCheckRunId)
+    : null;
+  if (knownId !== null) {
+    const patched = await github.request('PATCH', github.path(`/check-runs/${knownId}`), payload, true, token);
+    if (patched && typeof patched === 'object' && patched.id) {
+      return { ...output, checkName, id: Number(patched.id ?? knownId), updated: true };
+    }
+  }
+  const existing = await findExistingCheckRun(github, headSha, checkName, externalId, token);
   if (existing) {
     const updated = await github.request('PATCH', github.path(`/check-runs/${existing.id}`), payload, false, token);
-    return { ...output, id: Number(updated?.id ?? existing.id), updated: true };
+    return { ...output, checkName, id: Number(updated?.id ?? existing.id), updated: true };
   }
   const created = await github.request('POST', github.path('/check-runs'), {
-    name: CODE_REVIEW_CHECK_NAME,
+    name: checkName,
     head_sha: headSha,
     external_id: externalId,
     ...payload,
   }, false, token);
-  return { ...output, id: Number(created?.id ?? 0), updated: false };
+  return { ...output, checkName, id: Number(created?.id ?? 0), updated: false };
 }
 
-/** Posts the check run with the installation's `checks: write` permission, reusing an existing token that has it. */
+/** Posts the completed check run with the installation's `checks: write` permission, reusing an existing token that has it. */
 export async function postCodeReviewCheckRun(github: GitHub, input: CodeReviewCheckInput): Promise<CodeReviewCheckResult> {
-  const installation = (github as any).installationPermissions;
-  if (installation && typeof installation === 'object' && installation.checks !== 'write') {
-    return { ...codeReviewCheckOutput(input), id: 0, updated: false, skipped: 'checks_permission_missing' };
+  const checkName = normalizeReviewCheckName(input.checkName);
+  if (!hasChecksWriteInstallation(github)) {
+    return { ...codeReviewCheckOutput(input), checkName, id: 0, updated: false, skipped: 'checks_permission_missing' };
   }
-  const permissions = (github as any).permissions && typeof (github as any).permissions === 'object' ? (github as any).permissions : {};
-  if (permissions.checks === 'write') return upsertCodeReviewCheckRun(github, input);
-  return github.withPermissions({ checks: 'write' }, token => upsertCodeReviewCheckRun(github, input, token));
+  return withChecksWrite(github, token => upsertCodeReviewCheckRun(github, input, token));
+}
+
+/** Marks a PR commit's review check run as `in_progress` when review starts or advances to a new head. */
+export async function startCodeReviewCheckRun(github: GitHub, input: StartCodeReviewCheckInput): Promise<StartCodeReviewCheckResult> {
+  const headSha = String(input.headSha || '').toLowerCase();
+  if (!HEX40.test(headSha)) throw new Error('invalid_check_run_head_sha');
+  const checkName = normalizeReviewCheckName(input.checkName);
+  const title = '正在检视 PR…';
+  const summary = clip([
+    `提交：\`${headSha}\``,
+    input.detail ? String(input.detail) : 'LaunchPad 正在对该提交执行代码检视，完成后会自动更新最终结果。',
+  ].join('\n'), MAX_SUMMARY_CHARS);
+  if (!hasChecksWriteInstallation(github)) {
+    return { id: 0, checkName, status: 'in_progress', title, summary, updated: false, skipped: 'checks_permission_missing' };
+  }
+  const externalId = `${checkName}:${headSha}`;
+  return withChecksWrite(github, async token => {
+    const knownId = Number.isSafeInteger(Number(input.existingCheckRunId)) && Number(input.existingCheckRunId) > 0
+      ? Number(input.existingCheckRunId)
+      : null;
+    const patchBody = { status: 'in_progress', output: { title, summary } };
+    if (knownId !== null) {
+      const fetched = await github.request('GET', github.path(`/check-runs/${knownId}`), undefined, true, token);
+      if (fetched && typeof fetched === 'object' && fetched.id && String(fetched.external_id ?? '') === externalId) {
+        if (String(fetched.status || '') === 'completed') {
+          return { id: Number(fetched.id), checkName, status: 'completed' as const, title, summary, updated: false, skipped: 'already_completed' };
+        }
+        const patched = await github.request('PATCH', github.path(`/check-runs/${knownId}`), patchBody, true, token);
+        if (patched && typeof patched === 'object' && patched.id) {
+          return { id: Number(patched.id ?? knownId), checkName, status: 'in_progress' as const, title, summary, updated: true };
+        }
+      }
+    }
+    const existing = await findExistingCheckRun(github, headSha, checkName, externalId, token);
+    if (existing) {
+      // GitHub's Checks API does not allow transitioning a completed Check Run back to in_progress (422);
+      // preserve the prior verdict until publication updates it in place via existingCheckRunId.
+      if (String(existing.status || '') === 'completed') {
+        return { id: Number(existing.id), checkName, status: 'completed' as const, title, summary, updated: false, skipped: 'already_completed' };
+      }
+      const updated = await github.request('PATCH', github.path(`/check-runs/${existing.id}`), patchBody, false, token);
+      return { id: Number(updated?.id ?? existing.id), checkName, status: 'in_progress' as const, title, summary, updated: true };
+    }
+    const created = await github.request('POST', github.path('/check-runs'), {
+      name: checkName,
+      head_sha: headSha,
+      external_id: externalId,
+      status: 'in_progress',
+      started_at: new Date().toISOString(),
+      output: { title, summary },
+    }, false, token);
+    return { id: Number(created?.id ?? 0), checkName, status: 'in_progress' as const, title, summary, updated: false };
+  });
+}
+
+/**
+ * Concludes an existing or pending review check run on terminal non-publish outcomes:
+ * - Superseded head / closed or draft PR: `neutral` with `onlyIfInProgress: true` so completed verdicts stay intact.
+ * - Fail-closed task error/cancellation: `failure` with `onlyIfNotCompleted: true` so already-published checks stay intact.
+ */
+export async function concludeCodeReviewCheckRun(github: GitHub, input: ConcludeCodeReviewCheckInput): Promise<ConcludeCodeReviewCheckResult> {
+  const headSha = String(input.headSha || '').toLowerCase();
+  if (!HEX40.test(headSha)) throw new Error('invalid_check_run_head_sha');
+  const checkName = normalizeReviewCheckName(input.checkName);
+  const title = clip(input.title, 160);
+  const summary = clip(input.summary, MAX_SUMMARY_CHARS);
+  if (!hasChecksWriteInstallation(github)) {
+    return { id: 0, checkName, conclusion: input.conclusion, title, summary, updated: false, skipped: 'checks_permission_missing' };
+  }
+  const externalId = `${checkName}:${headSha}`;
+  return withChecksWrite(github, async token => {
+    let existing: any = null;
+    const knownId = Number.isSafeInteger(Number(input.existingCheckRunId)) && Number(input.existingCheckRunId) > 0
+      ? Number(input.existingCheckRunId)
+      : null;
+    if (knownId !== null) {
+      const fetched = await github.request('GET', github.path(`/check-runs/${knownId}`), undefined, true, token);
+      if (fetched && typeof fetched === 'object' && fetched.id && String(fetched.external_id ?? '') === externalId) {
+        existing = fetched;
+      }
+    }
+    if (!existing) existing = await findExistingCheckRun(github, headSha, checkName, externalId, token);
+
+    const status = String(existing?.status || '');
+    if (input.onlyIfInProgress && (!existing || (status !== 'in_progress' && status !== 'queued'))) {
+      return { id: Number(existing?.id ?? 0), checkName, conclusion: input.conclusion, title, summary, updated: false, skipped: 'not_in_progress' };
+    }
+    if (input.onlyIfNotCompleted && existing && status === 'completed') {
+      return { id: Number(existing.id ?? 0), checkName, conclusion: input.conclusion, title, summary, updated: false, skipped: 'already_completed' };
+    }
+    const payload = {
+      status: 'completed',
+      conclusion: input.conclusion,
+      completed_at: new Date().toISOString(),
+      output: { title, summary },
+    };
+    if (existing) {
+      const updated = await github.request('PATCH', github.path(`/check-runs/${existing.id}`), payload, false, token);
+      return { id: Number(updated?.id ?? existing.id), checkName, conclusion: input.conclusion, title, summary, updated: true };
+    }
+    const created = await github.request('POST', github.path('/check-runs'), {
+      name: checkName,
+      head_sha: headSha,
+      external_id: externalId,
+      ...payload,
+    }, false, token);
+    return { id: Number(created?.id ?? 0), checkName, conclusion: input.conclusion, title, summary, updated: false };
+  });
+}
+
+const TERMINAL_UNPUBLISHED_CHECK_STATES = new Set(['superseded', 'failed', 'cancelled', 'needs_replan']);
+
+/**
+ * Settles a PR review task's Check Run when the task ends without publishing:
+ * - Superseded or closed/draft PR -> `neutral` (only if currently `in_progress`, preserving completed verdicts).
+ * - Terminal failure/cancellation/needs_replan -> fail-closed `failure` (unless already completed or fail-closed disabled,
+ *   in which case any lingering `in_progress` run closes as `neutral`).
+ */
+export async function settleReviewCheckRunOnTaskEnd(
+  store: Store,
+  task: Row,
+  currentStatus: string,
+  currentErrorCode: string | null | undefined,
+  githubUrl?: string,
+): Promise<ConcludeCodeReviewCheckResult | null> {
+  if (!TERMINAL_UNPUBLISHED_CHECK_STATES.has(currentStatus)) return null;
+  if (Number(task.publication_started) === 1) return null;
+
+  const input = (() => { try { return taskInput(store, task.input); } catch { return {}; } })();
+  const startedCheck = input?.review_check_run && typeof input.review_check_run === 'object' ? input.review_check_run : null;
+  const isPrTarget = task.kind === 'review.pr' || input?.target?.type === 'pr';
+  if (!isPrTarget) return null;
+
+  const writes = (await grantedWrites(store, String(task.id)).catch(() => null)) ?? [];
+  if (writes.includes('pull_request')) return null;
+  const isReviewTask = task.kind === 'review.pr'
+    || writes.includes('review')
+    || input?.intent === 'review'
+    || input?.delivery === 'review'
+    || input?.contract?.endpoint === 'review'
+    || Boolean(startedCheck);
+  if (!isReviewTask) return null;
+
+  const headSha = String(task.head_sha || startedCheck?.head_sha || '').toLowerCase();
+  if (!HEX40.test(headSha)) return null;
+
+  const repo = await readRepository(store, String(task.repository_id));
+  if (!repo) return null;
+  const policy = await readPolicy(store, String(task.repository_id));
+  const gates = reviewCheckGates(policy);
+  const checkName = (() => {
+    try { return normalizeReviewCheckName(startedCheck?.check_name); } catch { return CODE_REVIEW_CHECK_NAME; }
+  })();
+  const existingCheckRunId = startedCheck
+    && String(startedCheck.head_sha || '').toLowerCase() === headSha
+    && Number.isSafeInteger(Number(startedCheck.id))
+    && Number(startedCheck.id) > 0
+      ? Number(startedCheck.id)
+      : null;
+
+  const neutralClose = currentStatus === 'superseded' || currentErrorCode === 'object_closed_or_draft';
+  const conclusion: 'failure' | 'neutral' = neutralClose || !gates.fail_closed ? 'neutral' : 'failure';
+  const title = currentStatus === 'superseded'
+    ? '已被新提交替代'
+    : currentErrorCode === 'object_closed_or_draft'
+      ? 'PR 已关闭或转为草稿'
+      : conclusion === 'failure'
+        ? '检视未完成'
+        : '检视已终止';
+  const reasonLine = currentErrorCode ? `（状态：${currentStatus}，原因：${currentErrorCode}）` : `（状态：${currentStatus}）`;
+  const summary = neutralClose
+    ? `提交：\`${headSha}\`\n本轮检视已结束${reasonLine}。`
+    : conclusion === 'failure'
+      ? `提交：\`${headSha}\`\nPR 检视未发布结果即终止${reasonLine}。按项目 fail-closed 策略标为红灯，修复或重试后会自动更新。`
+      : `提交：\`${headSha}\`\nPR 检视未发布结果即终止${reasonLine}。`;
+
+  const github = new GitHub(store, repo, new Redactor(), async () => {}, githubUrl);
+  github.purpose = 'review';
+  try {
+    await github.connect(true, undefined, { checks: 'write' }, false);
+    return await concludeCodeReviewCheckRun(github, {
+      headSha,
+      checkName,
+      conclusion,
+      title,
+      summary,
+      existingCheckRunId,
+      onlyIfInProgress: neutralClose || !gates.fail_closed,
+      onlyIfNotCompleted: conclusion === 'failure',
+    });
+  } catch {
+    return null;
+  } finally {
+    await github.revokeTokens('review_check_settle').catch(() => {});
+  }
 }

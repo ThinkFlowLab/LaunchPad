@@ -438,7 +438,13 @@ test('the QA gate before a PR is on by default, shown with the policy, decoupled
   const { s } = await grantFixture(t);
   assert.equal(await pullRequestQaRequired(s, 'r'), true, 'independent QA before a PR is on by default');
   assert.equal(await pullRequestQaRequired(s, 'r'), true);
-  assert.deepEqual((await policyView(s, copyGet(s, "SELECT * FROM policies WHERE repository_id='r'"), 'r')).delivery_gates, { pull_request_qa: true, plan_first_mode: 'transparent' });
+  assert.deepEqual((await policyView(s, copyGet(s, "SELECT * FROM policies WHERE repository_id='r'"), 'r')).delivery_gates, {
+    pull_request_qa: true,
+    plan_first_mode: 'transparent',
+    review_check_blocking_conclusion: 'failure',
+    review_check_fail_closed: true,
+    review_request_changes_on_veto: false,
+  });
   await assert.rejects(() => setDeliveryGates(s, 'r', { pull_request_qa: 'no' }, 'operator'), { code: 'invalid_delivery_gates' });
   await assert.rejects(() => setDeliveryGates(s, 'r', { merge: true }, 'operator'), { code: 'invalid_delivery_gates' });
   await setDeliveryGates(s, 'r', { pull_request_qa: false }, 'operator');
@@ -449,7 +455,13 @@ test('the QA gate before a PR is on by default, shown with the policy, decoupled
   await seed(s, "UPDATE policies SET test_command='node --test' WHERE repository_id='r'");
   const view = (await policyView(s, copyGet(s, "SELECT * FROM policies WHERE repository_id='r'"), 'r'));
   assert.equal(view.test_command, undefined);
-  assert.deepEqual(view.delivery_gates, { pull_request_qa: false, plan_first_mode: 'transparent' });
+  assert.deepEqual(view.delivery_gates, {
+    pull_request_qa: false,
+    plan_first_mode: 'transparent',
+    review_check_blocking_conclusion: 'failure',
+    review_check_fail_closed: true,
+    review_request_changes_on_veto: false,
+  });
   // Tightening pull_request_qa back on invalidates any QA-off policy hash, whereas relaxing it keeps a QA-on hash valid.
   const taskRow = { repository_id: 'r' };
   const qaOffHash = await requestPolicyHash(s, taskRow);

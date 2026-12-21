@@ -143,3 +143,71 @@ test('event triggers UI renders webhook preflight warnings and live editor warni
   assert.match(formState.jobText, /未订阅 workflow_job/);
   assert.equal(formState.runHidden, true);
 });
+
+test('event triggers UI supports pull_request target_mode, review write, and skipped_no_pr run status', async () => {
+  const page = loadConsole(['static/app.js', 'static/views.js', 'static/project.js', 'static/event-triggers.js'], (method, path) => {
+    if (method === 'GET' && path === '/api/repositories/101/board/task-data-rules') return [200, { rules: [] }];
+    return [200, {}];
+  });
+  page.run(`(() => {
+    const panel = element('div', '');
+    $('project-page').replaceChildren(panel);
+    savedCommand = null;
+    renderEventTriggerEditor(panel, {
+      project: '101',
+      read: async (op) => {
+        if (op === 'list_event_triggers') {
+          return {
+            revision: 'rev-3',
+            triggers: [{
+              id: 'et_pr_1',
+              name: 'L1 -> PR Review',
+              state: 'active',
+              revision: 1,
+              spec: {
+                name: 'L1 -> PR Review',
+                event: 'workflow_run',
+                filters: { workflow: 'lint-l1.yml', conclusions: ['success'], trigger_events: ['pull_request'] },
+                guardrails: { exclude_bot_dispatched: true, cooldown_ms: 0, max_runs_per_day: 20 },
+                task: { instruction: 'Run review', target_mode: 'pull_request', writes: ['review'] },
+              },
+              latest_run: { status: 'skipped_no_pr', reason: 'no_associated_pr', created_at: '2026-12-21T08:00:00Z' },
+            }],
+          };
+        }
+        return {
+          revision: 'rev-3',
+          runs: [{ id: 'etr_nopr', event_type: 'workflow_run', status: 'skipped_no_pr', task_id: null, reason: 'no_associated_pr', created_at: '2026-12-21T08:00:00Z' }],
+        };
+      },
+      command: async (op, args) => { savedCommand = { op, args }; },
+      busy: () => false,
+      invalidate: () => false,
+      active: () => true,
+    });
+  })()`);
+  await settle();
+  await settle();
+  const renderedText = textOf(page.run(`$('project-page')`));
+  assert.match(renderedText, /目标: 关联 PR/);
+  assert.match(renderedText, /未关联 PR 跳过/);
+
+  const submitted = page.run(`(() => {
+    const host = $('project-page');
+    const all = (el, out = []) => { out.push(el); for (const c of el.children || []) all(c, out); return out; };
+    const nodes = all(host);
+    nodes.find(e => e.tagName === 'BUTTON' && e.textContent === '编辑').click();
+    const formNodes = all(host);
+    const form = formNodes.find(e => e.tagName === 'FORM');
+    const modeSel = formNodes.find(e => e.tagName === 'SELECT' && e.getAttribute('aria-label') === '任务目标模式');
+    const modeValue = modeSel.value;
+    form.onsubmit({ preventDefault() {} });
+    return { modeValue, savedCommand };
+  })()`);
+  assert.equal(submitted.modeValue, 'pull_request');
+  const saved = JSON.parse(JSON.stringify(submitted.savedCommand));
+  assert.equal(saved.op, 'event_trigger.save');
+  assert.equal(saved.args.task.target_mode, 'pull_request');
+  assert.equal(saved.args.task.target_branch, undefined);
+  assert.deepEqual(saved.args.task.writes, ['review']);
+});

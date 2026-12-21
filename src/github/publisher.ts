@@ -127,8 +127,9 @@ export class Publisher {
     await this.validate();return outputs;
   }
   // language: the words of the summary comment; trigger: the person's comment this review answers, if any.
-  async review(result:any,files:any[],options:{language:'zh'|'en',trigger?:{actor?:string|null,url?:string|null,what?:Prompted},target?:{type:'issue'|'pr';number:number}}={language:'en'}){
+  async review(result:any,files:any[],options:{language:'zh'|'en',trigger?:{actor?:string|null,url?:string|null,what?:Prompted},target?:{type:'issue'|'pr';number:number},reviewEvent?:'COMMENT'|'REQUEST_CHANGES',dismissPriorBlockingReviews?:boolean}={language:'en'}){
     const target=this.resolveTarget(options.target),objectNumber=target.number,pr=target.type==='pr';
+    const reviewEvent:'COMMENT'|'REQUEST_CHANGES'=pr&&options.reviewEvent==='REQUEST_CHANGES'?'REQUEST_CHANGES':'COMMENT';
     const inline:any[]=[], locations = new Map<string, any>(), language=options.language;
     // The bot's earlier top-level inline comments, when the review refers to them: a finding that is one of them still
     // applying (comment_id) is not posted again, and the ones it says are fixed (resolved_comments) get their threads resolved.
@@ -148,7 +149,7 @@ export class Publisher {
     const outputs:any[]=[];
     if(inline.length){
       const path=this.github.path(`/pulls/${objectNumber}/reviews`),marker=this.marker('inline');
-      const payload=this.published({commit_id:result.reviewed_sha,event:'COMMENT',body:coverage+'\n\n'+marker,comments:inline});
+      const payload=this.published({commit_id:result.reviewed_sha,event:reviewEvent,body:coverage+'\n\n'+marker,comments:inline});
       const review=await this.effect('inline','review',payload,()=>this.github.request('POST',path,payload),async()=>
         (await this.github.pages(path)).find(r=>String(r.user?.id)===this.github.actorId&&r.commit_id===result.reviewed_sha&&String(r.body).includes(marker)));
       const comments=await this.github.pages(path+'/'+review.id+'/comments');
@@ -158,6 +159,25 @@ export class Publisher {
           finding_id:markerId&&result.findings.some((f:any)=>String(f.id)===markerId)?markerId:null};
       })};
       await changeEffect(this.store,operationId(this.scope+':inline'),null,JSON.stringify(output));outputs.push(output);
+    }else if(pr&&reviewEvent==='REQUEST_CHANGES'){
+      const path=this.github.path(`/pulls/${objectNumber}/reviews`),marker=this.marker('blocking-review');
+      const payload=this.published({commit_id:result.reviewed_sha,event:'REQUEST_CHANGES',body:coverage+'\n\n'+marker});
+      const review=await this.effect('blocking-review','review',payload,()=>this.github.request('POST',path,payload),async()=>
+        (await this.github.pages(path)).find(r=>String(r.user?.id)===this.github.actorId&&r.commit_id===result.reviewed_sha&&String(r.body).includes(marker)));
+      outputs.push(review);
+    }
+    if(pr&&options.dismissPriorBlockingReviews&&reviewEvent==='COMMENT'){
+      try{
+        const path=this.github.path(`/pulls/${objectNumber}/reviews`);
+        const prior=(await this.github.pages(path)).filter((r:any)=>String(r.user?.id)===this.github.actorId&&String(r.state).toUpperCase()==='CHANGES_REQUESTED');
+        for(const stale of prior){
+          const id=Number(stale.id);
+          if(!Number.isSafeInteger(id)||id<1)continue;
+          await this.github.request('PUT',`${path}/${id}/dismissals`,{message:'Blocking review findings were cleared in the latest review.'},true).catch(()=>null);
+        }
+      }catch(error){
+        this.log({type:'review_dismiss_failed',object_number:objectNumber,detail:error instanceof Error?error.message:String(error)});
+      }
     }
     const inlineOutput:any=inline.length?outputs[0]:undefined;
     const newInline=new Map<string,any>((inlineOutput?.inline_comments||[]).filter((c:any)=>c.finding_id).map((c:any)=>[String(c.finding_id),c]));

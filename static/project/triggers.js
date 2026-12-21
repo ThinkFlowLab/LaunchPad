@@ -33,6 +33,9 @@ function projectPermissionsPolicyForm(save, editable) {
   const savedCeiling = projectCeilingOf(policy);
   const savedQa = policy.delivery_gates?.pull_request_qa !== false;
   const savedPlanFirst = policy.delivery_gates?.plan_first_mode === 'confirm' ? 'confirm' : 'transparent';
+  const savedReviewBlocking = policy.delivery_gates?.review_check_blocking_conclusion === 'action_required' ? 'action_required' : 'failure';
+  const savedReviewFailClosed = policy.delivery_gates?.review_check_fail_closed !== false;
+  const savedReviewReqChanges = policy.delivery_gates?.review_request_changes_on_veto === true;
   const savedAutoMerge = policy.auto_merge_policy || 'disallow';
   const savedDirectWrites = Number(policy.direct_branch_writes ?? 0) === 1;
   const savedLearningMode = policy.review_learning_mode === 'direct' ? 'direct' : 'confirm';
@@ -57,6 +60,21 @@ function projectPermissionsPolicyForm(save, editable) {
   }
   const planFirstField = element('label', '编码前方案对齐模式');
   planFirstField.append(planFirstSelect);
+
+  const reviewBlockingSelect = element('select');
+  reviewBlockingSelect.name = 'review_check_blocking_conclusion';
+  reviewBlockingSelect.setAttribute('aria-label', 'PR 检视阻塞时 Check Run 结论');
+  reviewBlockingSelect.dataset.testid = 'policy-review-check-blocking-conclusion';
+  for (const [value, label] of [
+    ['failure', '红灯失败 failure（默认，可作为分支保护必需检查拦合入）'],
+    ['action_required', '需处理 action_required（橙色感叹号）'],
+  ]) {
+    const option = element('option', label); option.value = value; option.selected = value === savedReviewBlocking; reviewBlockingSelect.append(option);
+  }
+  const reviewBlockingField = element('label', 'PR 检视阻塞时 Check Run 结论');
+  reviewBlockingField.append(reviewBlockingSelect);
+  const reviewFailClosed = checkbox('review_check_fail_closed', savedReviewFailClosed, 'PR 检视未发布结果即异常终止时按 fail-closed 标为红灯');
+  const reviewReqChanges = checkbox('review_request_changes_on_veto', savedReviewReqChanges, 'PR 检视阻塞时允许以 bot 身份提交 REQUEST_CHANGES（复审通过自动 dismiss）');
 
   const autoMergeGroup = automationLadder({
     name: 'auto_merge_policy',
@@ -94,6 +112,10 @@ function projectPermissionsPolicyForm(save, editable) {
     note('角色、飞书群与私聊的 GitHub 写入档位均以权限上限为顶；关闭独立 QA 后，普通任务通过安全与冲突预检即可开 PR。'),
     planFirstField,
     note('编码前方案对齐检查点要求 Manager 先提交实施计划再修改代码。透明直通为默认；高风险先确认仅对达到风险阈值的计划暂停任务，确认、调整或取消前不会修改代码或产生外部状态变更。'),
+    reviewBlockingField,
+    reviewFailClosed,
+    reviewReqChanges,
+    note('通用 PR 检视会回写 launchpad/code-review Check Run（开始时标为进行中、阻塞时标为红灯或需处理、附行内告警）；开启 REQUEST_CHANGES 仅对阻塞结论生效，复审无阻塞时自动撤销旧阻塞状态，永不经 post_review 发送 APPROVE。'),
     autoMergeGroup,
     directWrites,
     note('允许直接写分支仅对「可合并」档项目角色生效（飞书群和助手始终只通过任务改代码）；写默认分支仍受自动合并策略约束。'),
@@ -104,6 +126,9 @@ function projectPermissionsPolicyForm(save, editable) {
     const nextCeiling = form.elements.capability_ceiling.value;
     const nextQa = form.elements.pull_request_qa.checked;
     const nextPlanFirst = form.elements.plan_first_mode.value === 'confirm' ? 'confirm' : 'transparent';
+    const nextReviewBlocking = form.elements.review_check_blocking_conclusion.value === 'action_required' ? 'action_required' : 'failure';
+    const nextReviewFailClosed = form.elements.review_check_fail_closed.checked;
+    const nextReviewReqChanges = form.elements.review_request_changes_on_veto.checked;
     const nextAutoMerge = form.elements.auto_merge_policy.value;
     const nextDirect = form.elements.direct_branch_writes.checked;
     const nextLearningMode = form.elements.review_learning_mode.value;
@@ -112,6 +137,9 @@ function projectPermissionsPolicyForm(save, editable) {
     const gates = {};
     if (nextQa !== savedQa) gates.pull_request_qa = nextQa;
     if (nextPlanFirst !== savedPlanFirst) gates.plan_first_mode = nextPlanFirst;
+    if (nextReviewBlocking !== savedReviewBlocking) gates.review_check_blocking_conclusion = nextReviewBlocking;
+    if (nextReviewFailClosed !== savedReviewFailClosed) gates.review_check_fail_closed = nextReviewFailClosed;
+    if (nextReviewReqChanges !== savedReviewReqChanges) gates.review_request_changes_on_veto = nextReviewReqChanges;
     if (Object.keys(gates).length) patch.delivery_gates = gates;
     if (nextAutoMerge !== savedAutoMerge) patch.auto_merge_policy = nextAutoMerge;
     if (nextDirect !== savedDirectWrites) patch.direct_branch_writes = nextDirect;

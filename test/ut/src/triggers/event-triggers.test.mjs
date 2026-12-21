@@ -1208,3 +1208,143 @@ test('concurrent firings of one trigger take turns: a daily budget of one and a 
   assert.deepEqual(Object.fromEntries(created.map(r => [r.trigger_id, r.n])), { [budget]: 1, [overlap]: 1 });
   assert.equal((await store.pg.sql`SELECT count(*)::int AS n FROM tasks WHERE repository_id = 'repo-1'`)[0].n, 2);
 });
+
+test('event triggers pass PR context through workflow_run/workflow_job into PR review tasks and skip with skipped_no_pr when unassociated', async t => {
+  const { store, adminActor } = await createFixture(t, 'comment');
+  const now = Date.parse('2026-12-21T08:00:00Z');
+
+  // Validation: pull_request target_mode is invalid on board_data.uploaded or combined with explicit target_branch.
+  await assert.rejects(() => saveEventTrigger(store, adminActor, 'repo-1', {
+    name: 'Invalid Board PR Mode',
+    event: 'board_data.uploaded',
+    actor_id: 'auto',
+    task: { instruction: 'Nope', target_mode: 'pull_request' },
+  }), err => err.code === 'invalid_event_trigger_task');
+  await assert.rejects(() => saveEventTrigger(store, adminActor, 'repo-1', {
+    name: 'Invalid Combined Target',
+    event: 'workflow_run',
+    actor_id: 'auto',
+    task: { instruction: 'Nope', target_mode: 'pull_request', target_branch: 'main' },
+  }), err => err.code === 'invalid_event_trigger_task');
+
+  await saveEventTrigger(store, adminActor, 'repo-1', {
+    name: 'L1 Passed -> PR Review',
+    event: 'workflow_run',
+    actor_id: 'auto',
+    owner_id: 'self',
+    maintainer_id: 'self',
+    filters: {
+      workflow: 'lint-l1.yml',
+      conclusions: ['success'],
+      trigger_events: ['pull_request'],
+    },
+    guardrails: { exclude_bot_dispatched: true, cooldown_ms: 0, max_runs_per_day: 20, concurrency: 5 },
+    task: {
+      instruction: 'L1 passed; run general PR review.',
+      target_mode: 'pull_request',
+      writes: ['review'],
+    },
+  });
+
+  await saveEventTrigger(store, adminActor, 'repo-1', {
+    name: 'L1 Job Passed -> PR Review',
+    event: 'workflow_job',
+    actor_id: 'auto',
+    owner_id: 'self',
+    maintainer_id: 'self',
+    filters: {
+      workflow: 'lint-l1.yml',
+      job_name: 'lint-*',
+      conclusions: ['success'],
+    },
+    guardrails: { exclude_bot_dispatched: true, cooldown_ms: 0, max_runs_per_day: 20, concurrency: 5 },
+    task: {
+      instruction: 'L1 job passed; run PR review.',
+      target_mode: 'pull_request',
+      writes: ['review'],
+    },
+  });
+
+  // 1. workflow_run with pull_requests creates a PR-targeted review task.
+  const makeLintRunPayload = overrides => ({
+    ...makeWorkflowRunPayload({
+      name: 'Lint L1',
+      path: '.github/workflows/lint-l1.yml',
+      event: 'pull_request',
+      conclusion: 'success',
+      ...overrides,
+    }),
+    workflow: { id: 22, name: 'Lint L1', path: '.github/workflows/lint-l1.yml' },
+  });
+  const shaPr42 = '4'.repeat(40);
+  const runHit = await evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_run', makeLintRunPayload({
+    id: 92001,
+    head_branch: 'feat/demo',
+    head_sha: shaPr42,
+    pull_requests: [{ number: 42 }],
+  }), 'del-pr-42', { now });
+  assert.equal(runHit.createdTaskIds.length, 1);
+  const taskPr42 = copyGet(store, 'SELECT * FROM tasks WHERE id=?', runHit.createdTaskIds[0]);
+  assert.equal(taskPr42.object_number, 42);
+  assert.equal(taskPr42.head_sha, shaPr42);
+  const inputPr42 = JSON.parse(taskPr42.input);
+  assert.equal(inputPr42.intent, 'review');
+  assert.equal(inputPr42.contract?.endpoint, 'review');
+  assert.deepEqual(inputPr42.target, { type: 'pr', number: 42, ref: shaPr42 });
+  assert.equal(inputPr42.trigger.pr_number, 42);
+  assert.deepEqual(await grantedWrites(store, taskPr42.id), ['review']);
+
+  // 2. workflow_job resolves pr_number from workflow_run_metadata recorded when workflow_run arrived.
+  await recordWorkflowRunMetadata(store, 'repo-1', 'workflow_run', {
+    action: 'in_progress',
+    workflow: { id: 22, name: 'Lint L1', path: '.github/workflows/lint-l1.yml' },
+    workflow_run: {
+      id: 92002,
+      name: 'Lint L1',
+      path: '.github/workflows/lint-l1.yml',
+      event: 'pull_request',
+      head_branch: 'feat/job',
+      head_sha: '5'.repeat(40),
+      pull_requests: [{ number: 43 }],
+    },
+  }, now + 1000);
+  const resolvedJob = await resolveWorkflowJobMetadata(store, 'repo-1', {
+    action: 'completed',
+    workflow_job: { id: 93002, run_id: 92002, workflow_name: 'Lint L1', name: 'lint-check', head_branch: 'feat/job', head_sha: '5'.repeat(40), conclusion: 'success' },
+  });
+  assert.equal(resolvedJob.pr_number, 43);
+  const jobHit = await evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_job', {
+    action: 'completed',
+    workflow_job: { id: 93002, run_id: 92002, workflow_name: 'Lint L1', name: 'lint-check', head_branch: 'feat/job', head_sha: '5'.repeat(40), conclusion: 'success' },
+    sender: { id: 1234, login: 'human-dev', type: 'User' },
+  }, 'del-job-pr-43', { now: now + 2000 });
+  assert.equal(jobHit.createdTaskIds.length, 1);
+  const taskPr43 = copyGet(store, 'SELECT * FROM tasks WHERE id=?', jobHit.createdTaskIds[0]);
+  assert.equal(taskPr43.object_number, 43);
+  assert.deepEqual(JSON.parse(taskPr43.input).target, { type: 'pr', number: 43, ref: '5'.repeat(40) });
+
+  // 3. Fork PR where GitHub leaves workflow_run.pull_requests=[] falls back via pr_lifecycle_metrics by head_sha.
+  const shaFork = '6'.repeat(40);
+  await store.pg.sql`
+    INSERT INTO pr_lifecycle_metrics(repository_id, pr_number, state, head_sha, created_at, updated_at)
+    VALUES ('repo-1', 44, 'open', ${shaFork}, '2026-12-21T07:50:00Z', '2026-12-21T07:55:00Z')
+  `;
+  const forkHit = await evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_run', makeLintRunPayload({
+    id: 92003,
+    head_branch: 'fork-branch',
+    head_sha: shaFork,
+    pull_requests: [],
+  }), 'del-fork-44', { now: now + 3000 });
+  assert.equal(forkHit.createdTaskIds.length, 1);
+  assert.equal(copyGet(store, 'SELECT object_number FROM tasks WHERE id=?', forkHit.createdTaskIds[0]).object_number, 44);
+
+  // 4. Unassociated commit with target_mode='pull_request' is skipped cleanly with status 'skipped_no_pr'.
+  const noPr = await evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_run', makeLintRunPayload({
+    id: 92004,
+    head_branch: 'orphan',
+    head_sha: '7'.repeat(40),
+    pull_requests: [],
+  }), 'del-no-pr', { now: now + 4000 });
+  assert.equal(noPr.createdTaskIds.length, 0);
+  assert.equal(noPr.skipped[0].status, 'skipped_no_pr');
+});

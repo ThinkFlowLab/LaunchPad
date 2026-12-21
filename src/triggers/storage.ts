@@ -22,7 +22,17 @@ export interface ResolvedWorkflowJobMetadata {
   workflow_name: string | null;
   display_title: string | null;
   trigger_event: string | null;
+  pr_number: number | null;
   source: WorkflowJobMetadataSource;
+}
+
+function firstPullRequestNumber(raw: unknown): number | null {
+  if (!Array.isArray(raw)) return null;
+  for (const item of raw) {
+    const n = Number((item as any)?.number);
+    if (Number.isSafeInteger(n) && n >= 1) return n;
+  }
+  return null;
 }
 
 function cleanText(raw: unknown, maxLen: number): string | null {
@@ -56,20 +66,22 @@ export async function recordWorkflowRunMetadata(
   const displayTitle = cleanText(run.display_title ?? run.name, 260);
   const triggerEvent = cleanText(run.event, 80)?.toLowerCase() ?? null;
   const headBranch = cleanText(run.head_branch, 200);
-  if (!wfPath && !wfName && !displayTitle && !triggerEvent) return;
+  const prNumber = firstPullRequestNumber(run.pull_requests);
+  if (!wfPath && !wfName && !displayTitle && !triggerEvent && prNumber === null) return;
 
   // Each statement stands alone: a retried webhook upserts the same row again, and pruning is housekeeping.
   const db = oldSql(store.pg);
   await db.run(
     `INSERT INTO workflow_run_metadata
-      (repository_id, run_id, workflow_path, workflow_name, display_title, trigger_event, head_branch, updated_at_ms)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      (repository_id, run_id, workflow_path, workflow_name, display_title, trigger_event, head_branch, pr_number, updated_at_ms)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(repository_id, run_id) DO UPDATE SET
        workflow_path = COALESCE(excluded.workflow_path, workflow_run_metadata.workflow_path),
        workflow_name = COALESCE(excluded.workflow_name, workflow_run_metadata.workflow_name),
        display_title = COALESCE(excluded.display_title, workflow_run_metadata.display_title),
        trigger_event = COALESCE(excluded.trigger_event, workflow_run_metadata.trigger_event),
        head_branch = COALESCE(excluded.head_branch, workflow_run_metadata.head_branch),
+       pr_number = COALESCE(excluded.pr_number, workflow_run_metadata.pr_number),
        updated_at_ms = excluded.updated_at_ms`,
     repositoryId,
     runId,
@@ -78,6 +90,7 @@ export async function recordWorkflowRunMetadata(
     displayTitle,
     triggerEvent,
     headBranch,
+    prNumber,
     nowMs,
   );
 
@@ -121,6 +134,7 @@ export async function resolveWorkflowJobMetadata(
   let wfName = cleanText(job?.workflow_name ?? wf?.name, 200);
   let displayTitle: string | null = null;
   let triggerEvent: string | null = null;
+  let prNumber: number | null = null;
   let source: WorkflowJobMetadataSource = wfPath ? 'payload' : 'none';
 
   const runIdRaw = job?.run_id;
@@ -129,7 +143,7 @@ export async function resolveWorkflowJobMetadata(
   const db = oldSql(store.pg);
   if (runId !== null) {
     const row = await db.get(
-      'SELECT workflow_path, workflow_name, display_title, trigger_event FROM workflow_run_metadata WHERE repository_id=? AND run_id=?',
+      'SELECT workflow_path, workflow_name, display_title, trigger_event, pr_number FROM workflow_run_metadata WHERE repository_id=? AND run_id=?',
       repositoryId,
       runId,
     );
@@ -146,6 +160,10 @@ export async function resolveWorkflowJobMetadata(
       }
       if (typeof row.trigger_event === 'string' && row.trigger_event.trim()) {
         triggerEvent = row.trigger_event.trim().toLowerCase();
+      }
+      const savedPr = Number(row.pr_number);
+      if (Number.isSafeInteger(savedPr) && savedPr >= 1) {
+        prNumber = savedPr;
       }
     }
     if (!wfPath) {
@@ -218,5 +236,5 @@ export async function resolveWorkflowJobMetadata(
     }
   }
 
-  return { workflow_path: wfPath, workflow_name: wfName, display_title: displayTitle, trigger_event: triggerEvent, source };
+  return { workflow_path: wfPath, workflow_name: wfName, display_title: displayTitle, trigger_event: triggerEvent, pr_number: prNumber, source };
 }

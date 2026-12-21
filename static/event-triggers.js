@@ -15,6 +15,7 @@ const eventTriggerRunStatusLabels = {
   skipped_overlap: '并发重叠跳过',
   skipped_disabled: '项目已停用跳过',
   skipped_auth: '服务身份授权异常跳过',
+  skipped_no_pr: '未关联 PR 跳过',
 };
 
 function renderEventTriggerEditor(panel, ctx) {
@@ -78,6 +79,7 @@ function renderEventTriggerEditor(panel, ctx) {
         concurrency: 1,
         overlap_policy: 'skip',
         instruction: '',
+        target_mode: 'branch',
         target_branch: 'trigger',
         writes: [],
         allowed_workflows: '',
@@ -110,6 +112,7 @@ function renderEventTriggerEditor(panel, ctx) {
       concurrency: g.concurrency ?? 1,
       overlap_policy: g.overlap_policy || 'skip',
       instruction: t.instruction || '',
+      target_mode: t.target_mode === 'pull_request' ? 'pull_request' : 'branch',
       target_branch: t.target_branch || '',
       writes: Array.isArray(t.writes) ? [...t.writes] : [],
       allowed_workflows: Array.isArray(wd.allowed_workflows) ? wd.allowed_workflows.join(', ') : '',
@@ -186,11 +189,12 @@ function renderEventTriggerEditor(panel, ctx) {
         const writes = spec.task?.writes || [];
         const meta = [
           filterSummary,
+          spec.task?.target_mode === 'pull_request' ? '目标: 关联 PR' : '',
           `防自递归: ${g.exclude_bot_dispatched !== false ? '开' : '关'}`,
           `冷却: ${Math.round((g.cooldown_ms ?? 0) / 1000)}s`,
           `日限: ${g.max_runs_per_day ?? 20}`,
           writes.length ? `授权写入: ${writes.join(', ')}` : '只读报告',
-        ].join(' | ');
+        ].filter(Boolean).join(' | ');
         const acts = element('div', '', 'actions');
         const editBtn = button('编辑', () => {
           selectedId = item.id;
@@ -303,6 +307,19 @@ function renderEventTriggerEditor(panel, ctx) {
       }
       overlapSel.value = editing.overlap_policy;
 
+      const targetModeSel = document.createElement('select');
+      targetModeSel.setAttribute('aria-label', '任务目标模式');
+      for (const [val, text] of [
+        ['branch', '按分支检出（默认）'],
+        ['pull_request', '透传关联 PR（用于 CI 完成后触发 PR 检视）'],
+      ]) {
+        const opt = document.createElement('option');
+        opt.value = val;
+        opt.textContent = text;
+        targetModeSel.append(opt);
+      }
+      targetModeSel.value = editing.target_mode;
+
       const targetBranchIn = document.createElement('input');
       targetBranchIn.value = editing.target_branch;
       targetBranchIn.placeholder = '填 trigger 自动检出触发分支，或填固定分支名，留空用默认分支';
@@ -316,6 +333,7 @@ function renderEventTriggerEditor(panel, ctx) {
       const writeChecks = new Map();
       const writesBox = element('div', '', 'actions');
       for (const [id, label] of [
+        ['review', '发布正式检视（post_review）'],
         ['workflow_dispatch', '受控触发 Workflow（dispatch_workflow）'],
         ['board_data', '受窄写入看板数据（write_board_data）'],
         ['actions_rerun', '重跑失败 Actions（rerun_failed_run）'],
@@ -373,12 +391,18 @@ function renderEventTriggerEditor(panel, ctx) {
       eventPreflightWarn.setAttribute('data-testid', 'event-trigger-form-webhook-warning');
       eventPreflightWarn.hidden = true;
 
+      const targetModeRow = wrap('任务目标模式', targetModeSel);
+      const targetBranchRow = wrap('任务检出分支', targetBranchIn);
+
       const syncVisibility = () => {
         const ev = eventSel.value;
+        const prTarget = ev !== 'board_data.uploaded' && targetModeSel.value === 'pull_request';
         wfGroup.hidden = ev === 'board_data.uploaded';
         jobRow.hidden = ev !== 'workflow_job';
         trigEvRow.hidden = ev !== 'workflow_run';
         boardEvGroup.hidden = ev !== 'board_data.uploaded';
+        targetModeRow.hidden = ev === 'board_data.uploaded';
+        targetBranchRow.hidden = prTarget;
         wdGroup.hidden = !writeChecks.get('workflow_dispatch').checked;
         bdGroup.hidden = !writeChecks.get('board_data').checked;
         if (ev === 'workflow_job' && preflight?.workflow_job_webhook_ok === false) {
@@ -393,6 +417,7 @@ function renderEventTriggerEditor(panel, ctx) {
         }
       };
       eventSel.onchange = syncVisibility;
+      targetModeSel.onchange = syncVisibility;
       for (const cb of writeChecks.values()) cb.onchange = syncVisibility;
       syncVisibility();
 
@@ -419,9 +444,12 @@ function renderEventTriggerEditor(panel, ctx) {
               ...(parseCsv(conclIn.value).length ? { conclusions: parseCsv(conclIn.value) } : {}),
               ...(ev === 'workflow_run' && parseCsv(trigEvIn.value).length ? { trigger_events: parseCsv(trigEvIn.value) } : {}),
             };
+        const prTargetMode = ev !== 'board_data.uploaded' && targetModeSel.value === 'pull_request';
         const taskSpec = {
           instruction: instIn.value.trim(),
-          ...(targetBranchIn.value.trim() ? { target_branch: targetBranchIn.value.trim() } : {}),
+          ...(prTargetMode
+            ? { target_mode: 'pull_request' }
+            : (targetBranchIn.value.trim() ? { target_branch: targetBranchIn.value.trim() } : {})),
           writes: selectedWrites,
           ...(selectedWrites.includes('workflow_dispatch')
             ? {
@@ -469,7 +497,8 @@ function renderEventTriggerEditor(panel, ctx) {
         wrap('每日最多触发次数', budgetIn),
         wrap('单规则最大并发任务数', concIn),
         wrap('并发重叠策略', overlapSel),
-        wrap('任务检出分支', targetBranchIn),
+        targetModeRow,
+        targetBranchRow,
         wrap('AI 分析任务指令', instIn),
         element('strong', '受控写入权限（最小权限，从不授予 pull_request）'),
         writesBox,

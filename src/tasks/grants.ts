@@ -244,6 +244,30 @@ export async function grantTaskWrites(store: Store, task: Row, input: { writes?:
   });
 }
 
+export type ReviewCheckBlockingConclusion = 'failure' | 'action_required';
+
+export interface ReviewCheckGates {
+  blocking_conclusion: ReviewCheckBlockingConclusion;
+  fail_closed: boolean;
+  request_changes_on_veto: boolean;
+}
+
+export function reviewCheckGates(policy: Row | undefined): ReviewCheckGates {
+  let saved: Record<string, unknown> = {};
+  try {
+    const parsed = JSON.parse(String(policy?.delivery_gates ?? '{}'));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) saved = parsed as Record<string, unknown>;
+  } catch { /* defaults */ }
+  const blockingConclusion: ReviewCheckBlockingConclusion = saved.review_check_blocking_conclusion === 'action_required'
+    ? 'action_required'
+    : 'failure';
+  return {
+    blocking_conclusion: blockingConclusion,
+    fail_closed: saved.review_check_fail_closed !== false,
+    request_changes_on_veto: saved.review_request_changes_on_veto === true,
+  };
+}
+
 export function pullRequestQaGate(_store: Store, _repositoryId: string, policy: Row | undefined): boolean {
   try { return JSON.parse(String(policy?.delivery_gates ?? '{}'))?.pull_request_qa !== false; } catch { return true; }
 }
@@ -253,13 +277,25 @@ export async function pullRequestQaRequired(store: Store, repositoryId: string):
   return pullRequestQaGate(store, repositoryId, await readPolicy(store, repositoryId));
 }
 
+const DELIVERY_GATE_KEYS = [
+  'pull_request_qa',
+  'plan_first_mode',
+  'review_check_blocking_conclusion',
+  'review_check_fail_closed',
+  'review_request_changes_on_veto',
+] as const;
+
 export async function setDeliveryGates(store: Store, repositoryId: string, value: unknown, actor: string) {
-  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(key => !['pull_request_qa', 'plan_first_mode'].includes(key)))
+  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(key => !(DELIVERY_GATE_KEYS as readonly string[]).includes(key)))
     fail(400, 'invalid_delivery_gates', 'delivery_gates');
   const raw = value as Record<string, unknown>;
-  if (!('pull_request_qa' in raw) && !('plan_first_mode' in raw)) fail(400, 'invalid_delivery_gates', 'delivery_gates');
+  if (!DELIVERY_GATE_KEYS.some(key => key in raw)) fail(400, 'invalid_delivery_gates', 'delivery_gates');
   if ('pull_request_qa' in raw && typeof raw.pull_request_qa !== 'boolean') fail(400, 'invalid_delivery_gates', 'delivery_gates');
   if ('plan_first_mode' in raw && !['transparent', 'confirm'].includes(String(raw.plan_first_mode))) fail(400, 'invalid_delivery_gates', 'delivery_gates');
+  if ('review_check_blocking_conclusion' in raw && !['failure', 'action_required'].includes(String(raw.review_check_blocking_conclusion)))
+    fail(400, 'invalid_delivery_gates', 'delivery_gates');
+  if ('review_check_fail_closed' in raw && typeof raw.review_check_fail_closed !== 'boolean') fail(400, 'invalid_delivery_gates', 'delivery_gates');
+  if ('review_request_changes_on_veto' in raw && typeof raw.review_request_changes_on_veto !== 'boolean') fail(400, 'invalid_delivery_gates', 'delivery_gates');
   await store.pg.transaction(async sql => {
     await lockProjectConfiguration(sql, repositoryId);
     const policy = await readPolicy(store, repositoryId);
@@ -269,9 +305,24 @@ export async function setDeliveryGates(store: Store, repositoryId: string, value
     const afterQa = typeof raw.pull_request_qa === 'boolean' ? raw.pull_request_qa : beforeQa;
     const beforeMode = planFirstModeFromGates(policy?.delivery_gates);
     const afterMode = typeof raw.plan_first_mode === 'string' ? raw.plan_first_mode : beforeMode;
-    const gates: Record<string, unknown> = { ...saved, pull_request_qa: afterQa }; if ('plan_first_mode' in raw || saved.plan_first_mode !== undefined) gates.plan_first_mode = afterMode; await writePolicy(store, sql, repositoryId, { delivery_gates: JSON.stringify(gates) });
+    const beforeReview = reviewCheckGates(policy);
+    const afterBlocking: ReviewCheckBlockingConclusion = typeof raw.review_check_blocking_conclusion === 'string'
+      ? (raw.review_check_blocking_conclusion as ReviewCheckBlockingConclusion)
+      : beforeReview.blocking_conclusion;
+    const afterFailClosed = typeof raw.review_check_fail_closed === 'boolean' ? raw.review_check_fail_closed : beforeReview.fail_closed;
+    const afterReqChanges = typeof raw.review_request_changes_on_veto === 'boolean' ? raw.review_request_changes_on_veto : beforeReview.request_changes_on_veto;
+
+    const gates: Record<string, unknown> = { ...saved, pull_request_qa: afterQa };
+    if ('plan_first_mode' in raw || saved.plan_first_mode !== undefined) gates.plan_first_mode = afterMode;
+    if ('review_check_blocking_conclusion' in raw || saved.review_check_blocking_conclusion !== undefined) gates.review_check_blocking_conclusion = afterBlocking;
+    if ('review_check_fail_closed' in raw || saved.review_check_fail_closed !== undefined) gates.review_check_fail_closed = afterFailClosed;
+    if ('review_request_changes_on_veto' in raw || saved.review_request_changes_on_veto !== undefined) gates.review_request_changes_on_veto = afterReqChanges;
+    await writePolicy(store, sql, repositoryId, { delivery_gates: JSON.stringify(gates) });
     if (beforeQa !== afterQa) store.audit(actor, 'policy.delivery_gates', `pull_request_qa: ${beforeQa} -> ${afterQa}`, repositoryId);
     if (beforeMode !== afterMode) store.audit(actor, 'policy.delivery_gates', `plan_first_mode: ${beforeMode} -> ${afterMode}`, repositoryId);
+    if (beforeReview.blocking_conclusion !== afterBlocking) store.audit(actor, 'policy.delivery_gates', `review_check_blocking_conclusion: ${beforeReview.blocking_conclusion} -> ${afterBlocking}`, repositoryId);
+    if (beforeReview.fail_closed !== afterFailClosed) store.audit(actor, 'policy.delivery_gates', `review_check_fail_closed: ${beforeReview.fail_closed} -> ${afterFailClosed}`, repositoryId);
+    if (beforeReview.request_changes_on_veto !== afterReqChanges) store.audit(actor, 'policy.delivery_gates', `review_request_changes_on_veto: ${beforeReview.request_changes_on_veto} -> ${afterReqChanges}`, repositoryId);
   });
 }
 

@@ -1,7 +1,13 @@
 // #133: the launchpad/code-review Check Run verdict is deterministic and reuses the pre-scan result.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { codeReviewCheckOutput, CODE_REVIEW_CHECK_NAME } from '../../../../dist/review/check-run.js';
+import {
+  buildCodeReviewAnnotations,
+  codeReviewCheckOutput,
+  CODE_REVIEW_CHECK_NAME,
+  normalizeReviewCheckName,
+} from '../../../../dist/review/check-run.js';
+import { Redactor } from '../../../../dist/agent/common.js';
 
 const scan = (status, findings = [], extra = {}) => ({
   version: 1, scanner: 'deterministic-pre-scan', status,
@@ -18,13 +24,22 @@ test('a review with no actionable findings and a passing scan is green', () => {
   assert.match(out.summary, /0 条阻塞缺陷/);
 });
 
-test('actionable review findings or pre-scan issues turn the check action_required', () => {
+test('actionable review findings, pre-scan issues, or explicit veto default to failure and allow action_required opt-in', () => {
   const finding = { rule: 'credential_pattern', severity: 'high', path: 'src/config.ts', message: 'token' };
   const actionable = codeReviewCheckOutput({ headSha, source: 'review', totalFindings: 1, actionableFindings: 1, scan: scan('pass') });
-  assert.equal(actionable.conclusion, 'action_required');
+  assert.equal(actionable.conclusion, 'failure');
+  const legacy = codeReviewCheckOutput({ headSha, source: 'review', totalFindings: 1, actionableFindings: 1, scan: scan('pass'), blockingConclusion: 'action_required' });
+  assert.equal(legacy.conclusion, 'action_required');
   const scanned = codeReviewCheckOutput({ headSha, source: 'review', totalFindings: 0, actionableFindings: 0, scan: scan('issues', [finding]) });
-  assert.equal(scanned.conclusion, 'action_required');
+  assert.equal(scanned.conclusion, 'failure');
   assert.match(scanned.summary, /credential_pattern src\/config\.ts/);
+  const vetoed = codeReviewCheckOutput({ headSha, source: 'review', totalFindings: 0, actionableFindings: 0, scan: scan('pass'), verdict: 'veto' });
+  assert.equal(vetoed.conclusion, 'failure');
+  assert.match(vetoed.title, /否决/);
+  assert.match(vetoed.summary, /已否决/);
+  // verdict: 'pass' can never override actionable findings or deterministic pre-scan hits.
+  assert.equal(codeReviewCheckOutput({ headSha, source: 'review', totalFindings: 1, actionableFindings: 1, scan: scan('pass'), verdict: 'pass' }).conclusion, 'failure');
+  assert.equal(codeReviewCheckOutput({ headSha, source: 'review', totalFindings: 0, actionableFindings: 0, scan: scan('issues', [finding]), verdict: 'pass' }).conclusion, 'failure');
 });
 
 test('an unavailable pre-scan is reported but does not block the check by itself', () => {
@@ -34,9 +49,51 @@ test('an unavailable pre-scan is reported but does not block the check by itself
   assert.match(out.summary, /missing_base_sha/);
 });
 
+test('reviewSummary excerpt and inline blocking annotations are redacted and capped at 50', () => {
+  const redactor = new Redactor();
+  redactor.add('ghp_secret_value_999999');
+  const out = codeReviewCheckOutput({
+    headSha,
+    source: 'review',
+    totalFindings: 1,
+    actionableFindings: 1,
+    scan: scan('pass'),
+    reviewSummary: '总分 62/100，泄露 ghp_secret_value_999999 请修复。',
+    redactor,
+  });
+  assert.match(out.summary, /总分 62\/100/);
+  assert.doesNotMatch(out.summary, /ghp_secret_value_999999/);
+
+  const findings = [
+    { id: 'F1', format: 'inline', actionable: true, path: 'src/a.ts', start_line: 3, line: 5, title: '空指针', body: 'leak ghp_secret_value_999999' },
+    { id: 'F2', format: 'inline', actionable: false, path: 'src/a.ts', line: 8, body: 'nit' },
+    { id: 'F3', format: 'summary', actionable: true, path: 'src/b.ts', line: 1, body: 'summary only' },
+    ...Array.from({ length: 60 }, (_, i) => ({ id: `X${i}`, format: 'inline', actionable: true, path: `src/f${i}.ts`, line: i + 1, body: `err ${i}` })),
+  ];
+  const annotations = buildCodeReviewAnnotations(findings, redactor);
+  assert.equal(annotations.length, 50);
+  assert.deepEqual(annotations[0], {
+    path: 'src/a.ts',
+    start_line: 3,
+    end_line: 5,
+    annotation_level: 'failure',
+    title: '空指针',
+    message: annotations[0].message,
+  });
+  assert.doesNotMatch(annotations[0].message, /ghp_secret_value_999999/);
+});
+
+test('normalizeReviewCheckName enforces launchpad/* namespace', () => {
+  assert.equal(normalizeReviewCheckName(undefined), 'launchpad/code-review');
+  assert.equal(normalizeReviewCheckName('launchpad/security-gate.v1'), 'launchpad/security-gate.v1');
+  assert.throws(() => normalizeReviewCheckName('custom/code-review'), /invalid_check_run_name/);
+  assert.throws(() => normalizeReviewCheckName('launchpad/Bad Name'), /invalid_check_run_name/);
+});
+
 test('a Bot PR check run is green only after internal QA passes', () => {
   assert.equal(codeReviewCheckOutput({ headSha, source: 'bot', qaOutcome: 'pass' }).conclusion, 'success');
   assert.equal(codeReviewCheckOutput({ headSha, source: 'bot', qaOutcome: 'pass_with_issues' }).conclusion, 'success');
-  assert.equal(codeReviewCheckOutput({ headSha, source: 'bot', qaOutcome: 'fail' }).conclusion, 'action_required');
-  assert.equal(codeReviewCheckOutput({ headSha, source: 'bot', qaOutcome: null }).conclusion, 'action_required');
+  assert.equal(codeReviewCheckOutput({ headSha, source: 'bot', qaOutcome: 'fail' }).conclusion, 'failure');
+  assert.equal(codeReviewCheckOutput({ headSha, source: 'bot', qaOutcome: null }).conclusion, 'failure');
+  assert.equal(codeReviewCheckOutput({ headSha, source: 'bot', qaOutcome: 'fail', blockingConclusion: 'action_required' }).conclusion, 'action_required');
 });

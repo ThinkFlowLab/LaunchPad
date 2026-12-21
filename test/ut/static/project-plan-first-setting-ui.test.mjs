@@ -74,3 +74,39 @@ test('project delivery gates echo plan_first_mode and save it with the QA gate p
   await settle();
   assert.deepEqual(JSON.parse(JSON.stringify(fresh.run('savedPatch'))), { delivery_gates: { pull_request_qa: false, plan_first_mode: 'confirm' } });
 });
+
+test('project delivery gates expose review check conclusion, fail-closed, and request-changes controls', async () => {
+  const page = policyPage({
+    capability_ceiling: 'comment',
+    auto_merge_policy: 'disallow',
+    review_learning_mode: 'confirm',
+    delivery_gates: {
+      pull_request_qa: true,
+      plan_first_mode: 'transparent',
+      review_check_blocking_conclusion: 'failure',
+      review_check_fail_closed: true,
+      review_request_changes_on_veto: false,
+    },
+  });
+  const form = page.run('card.settingForm');
+  const blockingSel = form.querySelectorAll('select').find(node => node.name === 'review_check_blocking_conclusion');
+  const failClosed = form.querySelectorAll('input').find(node => node.name === 'review_check_fail_closed');
+  const reqChanges = form.querySelectorAll('input').find(node => node.name === 'review_request_changes_on_veto');
+  assert.ok(blockingSel && failClosed && reqChanges);
+  assert.equal(blockingSel.value, 'failure');
+  assert.equal(failClosed.checked, true);
+  assert.equal(reqChanges.checked, false);
+
+  blockingSel.value = 'action_required';
+  failClosed.checked = false;
+  reqChanges.checked = true;
+  form.listeners.submit[0]({ preventDefault() {} });
+  await settle();
+  assert.deepEqual(JSON.parse(JSON.stringify(page.run('savedPatch'))), {
+    delivery_gates: {
+      review_check_blocking_conclusion: 'action_required',
+      review_check_fail_closed: false,
+      review_request_changes_on_veto: true,
+    },
+  });
+});

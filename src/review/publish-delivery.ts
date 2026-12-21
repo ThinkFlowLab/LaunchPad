@@ -15,7 +15,8 @@ import { updateTask } from '../tasks/repo/tasks.js';
 import { emitReviewPublishedChannelEvent } from '../channels/event-ingest.js';
 import type { NormalizedReviewDelivery } from './post-review-input.js';
 import { readRepository } from '../tasks/repo/reads.js';
-import { postCodeReviewCheckRun } from './check-run.js';
+import { buildCodeReviewAnnotations, normalizeReviewCheckName, postCodeReviewCheckRun } from './check-run.js';
+import { reviewCheckGates } from '../tasks/grants.js';
 import { reviewEnrichmentProblem, walkthroughProblem } from './walkthrough.js';
 import { readTaskDeliverySummary } from '../tasks/delivery-summary.js';
 
@@ -92,7 +93,9 @@ export async function publishReviewDelivery(
     );
     if (enrichmentProblem) return { error: enrichmentProblem.code, message: enrichmentProblem.detail };
     const reviewedSha = normalized.target.type === 'pr' ? String(targetObj.head?.sha || task.head_sha || 'HEAD') : String(task.head_sha || 'HEAD');
-    const setting = (await readPolicy(store, String(task.repository_id)))?.review_language;
+    const policy = await readPolicy(store, String(task.repository_id));
+    const reviewGates = reviewCheckGates(policy);
+    const setting = policy?.review_language;
     const language = reviewLanguage(setting, `${targetObj?.title ?? ''}\n${targetObj?.body ?? ''}\n${normalized.summary}`);
     const scope = normalized.key ? `${publicationScope(task)}:review:${normalized.key}` : publicationScope(task);
     const publisher = new Publisher(store, github, task, guard, undefined, log, options?.onFirstWrite, scope);
@@ -156,12 +159,33 @@ export async function publishReviewDelivery(
       ...(deliverySummary ? { delivery_summary: deliverySummary } : {}),
     };
 
-    const outputs = await publisher.review(reviewPayload, files, { language, target: normalized.target });
+    const actionableFindingsCount = renderedFindings.filter((f: any) => f?.actionable === true).length;
+    const scan = taskInput.review_scan ?? null;
+    const scanIssues = Boolean(scan && (scan.status === 'issues' || (Array.isArray(scan.findings) && scan.findings.length > 0)));
+    const isBlocking = normalized.target.type === 'pr'
+      && (normalized.verdict === 'veto' || actionableFindingsCount > 0 || scanIssues);
+    const effectiveReviewEvent: 'COMMENT' | 'REQUEST_CHANGES' =
+      normalized.target.type === 'pr'
+      && reviewGates.request_changes_on_veto
+      && isBlocking
+      && normalized.review_event !== 'COMMENT'
+        ? 'REQUEST_CHANGES'
+        : 'COMMENT';
+    const dismissPriorBlockingReviews =
+      normalized.target.type === 'pr'
+      && reviewGates.request_changes_on_veto
+      && !isBlocking;
+
+    const outputs = await publisher.review(reviewPayload, files, {
+      language,
+      target: normalized.target,
+      reviewEvent: effectiveReviewEvent,
+      dismissPriorBlockingReviews,
+    });
 
     if (normalized.target.type === 'pr') {
       try {
-        const actionableCount = renderedFindings.filter((f: any) => f?.actionable === true).length;
-        const verdict = actionableCount > 0 ? 'must_fix' : renderedFindings.length > 0 ? 'suggestions_only' : 'clean';
+        const verdict = isBlocking ? 'must_fix' : renderedFindings.length > 0 ? 'suggestions_only' : 'clean';
         const changedPaths = files.map((f: any) => String(f?.filename || '')).filter(Boolean);
         const inlineByFinding = new Map<string, number>();
         for (const output of outputs as any[]) {
@@ -237,15 +261,32 @@ export async function publishReviewDelivery(
     const summaryCommentOut = outputs.at(-1);
     if (normalized.target.type === 'pr' && /^[a-f0-9]{40}$/i.test(reviewedSha)) {
       try {
-        const actionableCount = renderedFindings.filter((f: any) => f?.actionable === true).length;
+        const checkName = normalizeReviewCheckName(normalized.check_name);
+        const startedCheck = taskInput.review_check_run;
+        const existingCheckRunId = startedCheck
+          && typeof startedCheck === 'object'
+          && String(startedCheck.head_sha || '').toLowerCase() === reviewedSha.toLowerCase()
+          && String(startedCheck.check_name || '') === checkName
+          && Number.isSafeInteger(Number(startedCheck.id))
+          && Number(startedCheck.id) > 0
+            ? Number(startedCheck.id)
+            : null;
+        const annotations = buildCodeReviewAnnotations(renderedFindings, redactor);
         const checkRun = await postCodeReviewCheckRun(github, {
           headSha: reviewedSha,
           source: 'review',
-          actionableFindings: actionableCount,
+          checkName,
+          actionableFindings: actionableFindingsCount,
           totalFindings: renderedFindings.length,
-          scan: taskInput.review_scan ?? null,
+          scan,
+          verdict: normalized.verdict ?? null,
+          blockingConclusion: reviewGates.blocking_conclusion,
+          reviewSummary: renderedSummary,
+          annotations,
+          existingCheckRunId,
+          redactor,
         });
-        log({ type: 'review_check_run', source: 'review', head_sha: reviewedSha, id: checkRun.id, updated: checkRun.updated, conclusion: checkRun.conclusion });
+        log({ type: 'review_check_run', source: 'review', check_name: checkRun.checkName, head_sha: reviewedSha, id: checkRun.id, updated: checkRun.updated, conclusion: checkRun.conclusion });
       } catch (error) {
         log({
           type: 'review_check_run_failed',
@@ -256,9 +297,8 @@ export async function publishReviewDelivery(
         });
       }
     }
-    const actionableFindingsCount = renderedFindings.filter((f: any) => f?.actionable === true).length;
     const reviewVerdict = normalized.target.type === 'pr'
-      ? (actionableFindingsCount > 0 ? 'must_fix' : renderedFindings.length > 0 ? 'suggestions_only' : 'clean')
+      ? (isBlocking ? 'must_fix' : renderedFindings.length > 0 ? 'suggestions_only' : 'clean')
       : null;
     await emitReviewPublishedChannelEvent(store, {
       repositoryId: String(task.repository_id),

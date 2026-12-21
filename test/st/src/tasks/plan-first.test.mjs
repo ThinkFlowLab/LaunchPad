@@ -70,7 +70,13 @@ test('plan-first project mode defaults to transparent, persists confirm with aud
   const patchOnly = await admin('/api/repositories/101/policy', 'PATCH', { delivery_gates: { plan_first_mode: 'confirm' } });
   assert.equal(patchOnly.status, 200);
   const policyView = await admin('/api/repositories/101/policy');
-  assert.deepEqual(policyView.value.policy.delivery_gates, { pull_request_qa: false, plan_first_mode: 'confirm' });
+  assert.deepEqual(policyView.value.policy.delivery_gates, {
+    pull_request_qa: false,
+    plan_first_mode: 'confirm',
+    review_check_blocking_conclusion: 'failure',
+    review_check_fail_closed: true,
+    review_request_changes_on_veto: false,
+  });
 
   const saved = await admin('/api/repositories/101/approval-policy', 'PUT', {
     document: {

@@ -6,12 +6,22 @@ import { once } from 'node:events';
 import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
 import { GitHub } from '../../../../dist/github/client.js';
 import { Redactor } from '../../../../dist/agent/common.js';
-import { postCodeReviewCheckRun } from '../../../../dist/review/check-run.js';
+import {
+  concludeCodeReviewCheckRun,
+  postCodeReviewCheckRun,
+  settleReviewCheckRunOnTaskEnd,
+  startCodeReviewCheckRun,
+} from '../../../../dist/review/check-run.js';
+import { publishReviewDelivery } from '../../../../dist/review/publish-delivery.js';
+import { setDeliveryGates, setGrant } from '../../../../dist/tasks/grants.js';
+import { seed } from '../../../fixtures/store.mjs';
 import { copyGet } from '../../../fixtures/identity-copies.mjs';
 
 async function fixture(t) {
-  const state = { runs: [], requests: [], next: 100 };
+  const state = { runs: [], reviews: [], comments: [], dismissals: [], requests: [], next: 100, nextReview: 500 };
   const repo = '/repos/fixture/project-101';
+  const headDefault = 'b'.repeat(40);
+  const baseDefault = 'a'.repeat(40);
   const server = createServer(async (req, res) => {
     let raw = ''; for await (const chunk of req) raw += chunk;
     const body = raw ? JSON.parse(raw) : {};
@@ -20,6 +30,50 @@ async function fixture(t) {
     const send = (value, status = 200) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(value)); };
     if (path === '/user') return send({ id: 999, login: 'fixture-bot' });
     if (path === '/repositories/101') return send({ id: 101, owner: { id: 10 }, full_name: 'fixture/project-101', default_branch: 'main' });
+    if (path === repo + '/pulls/7') {
+      return send({
+        id: 7007, number: 7, state: 'open', draft: false, title: 'PR #7', body: 'Test PR',
+        user: { id: 800, login: 'contributor' },
+        head: { sha: headDefault, ref: 'feat', repo: { id: 101 } },
+        base: { ref: 'main', sha: baseDefault },
+        labels: [],
+      });
+    }
+    if (path === repo + '/pulls/7/files') return send([{ filename: 'src/app.ts', status: 'modified', patch: '@@ -1,2 +1,2 @@\n-old\n+new' }]);
+    if (path === repo + '/pulls/7/comments') return send([]);
+    if (path === repo + '/pulls/7/reviews') {
+      if (req.method === 'POST') {
+        const rev = { id: state.nextReview++, user: { id: 999 }, state: body.event === 'REQUEST_CHANGES' ? 'CHANGES_REQUESTED' : 'COMMENTED', ...body };
+        state.reviews.push(rev);
+        return send(rev, 200);
+      }
+      return send(state.reviews);
+    }
+    const revComments = /^\/repos\/fixture\/project-101\/pulls\/7\/reviews\/(\d+)\/comments$/.exec(path);
+    if (revComments && req.method === 'GET') return send([]);
+    const dismiss = /^\/repos\/fixture\/project-101\/pulls\/7\/reviews\/(\d+)\/dismissals$/.exec(path);
+    if (dismiss && req.method === 'PUT') {
+      const target = state.reviews.find(r => String(r.id) === dismiss[1]);
+      if (target) target.state = 'DISMISSED';
+      state.dismissals.push({ id: Number(dismiss[1]), message: body.message });
+      return send({ id: Number(dismiss[1]), state: 'DISMISSED' });
+    }
+    if (path === repo + '/issues/7/comments') {
+      if (req.method === 'POST') {
+        const c = { id: 300 + state.comments.length, user: { id: 999 }, html_url: 'https://github.invalid/c/300', ...body };
+        state.comments.push(c);
+        return send(c, 201);
+      }
+      return send(state.comments);
+    }
+    const patchComment = /^\/repos\/fixture\/project-101\/issues\/comments\/(\d+)$/.exec(path);
+    if (patchComment && req.method === 'PATCH') {
+      const target = state.comments.find(c => String(c.id) === patchComment[1]);
+      if (target) Object.assign(target, body);
+      return send(target ?? { id: Number(patchComment[1]), user: { id: 999 }, ...body });
+    }
+    if (path === repo + '/labels') return send([]);
+    if (path === repo + '/issues/7/labels') return send(req.method === 'POST' ? (body.labels || []).map(name => ({ name })) : []);
     const list = /^\/repos\/fixture\/project-101\/commits\/([a-f0-9]{40})\/check-runs$/.exec(path);
     if (list && req.method === 'GET') {
       const name = url.searchParams.get('check_name');
@@ -33,9 +87,16 @@ async function fixture(t) {
       return send(run, 201);
     }
     const one = /^\/repos\/fixture\/project-101\/check-runs\/(\d+)$/.exec(path);
+    if (one && req.method === 'GET') {
+      const run = state.runs.find(r => String(r.id) === one[1]);
+      return run ? send(run) : send({ message: 'Not Found' }, 404);
+    }
     if (one && req.method === 'PATCH') {
       const run = state.runs.find(r => String(r.id) === one[1]);
       if (!run) return send({ message: 'Not Found' }, 404);
+      if (run.status === 'completed' && body.status === 'in_progress') {
+        return send({ message: 'Cannot transition completed check run to in_progress' }, 422);
+      }
       Object.assign(run, body);
       return send(run);
     }
@@ -44,39 +105,201 @@ async function fixture(t) {
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections?.(); }));
+  const apiUrl = 'http://127.0.0.1:' + server.address().port;
   const h = await harness(t), { admin } = await setup(h), a = await account(admin, { token: 'fixture-token' });
   await repository(admin, a.id, '101');
-  const github = new GitHub(h.store, copyGet(h.store, "SELECT * FROM repositories WHERE id='101'"), new Redactor(), async () => {}, 'http://127.0.0.1:' + server.address().port);
+  const github = new GitHub(h.store, copyGet(h.store, "SELECT * FROM repositories WHERE id='101'"), new Redactor(), async () => {}, apiUrl);
   await github.connect(false, undefined, { contents: 'read' });
-  return { state, github };
+  return { h, admin, state, github, apiUrl };
 }
 
-test('code-review check run is created once per commit and updated on re-review', async t => {
+test('code-review check run supports in_progress -> failure/success in place, never reopens completed runs, and writes annotations', async t => {
   const f = await fixture(t);
   const head = 'b'.repeat(40);
   const scanPass = { status: 'pass', findings: [], truncated: false, changed_files: 2, scanned_files: 2 };
-  const first = await postCodeReviewCheckRun(f.github, { headSha: head, source: 'review', totalFindings: 1, actionableFindings: 1, scan: scanPass });
-  assert.equal(first.updated, false);
-  assert.equal(first.conclusion, 'action_required');
+
+  // 1. Start in_progress check run on a fresh commit.
+  const started = await startCodeReviewCheckRun(f.github, { headSha: head, detail: '正在检视 PR #7' });
+  assert.equal(started.updated, false);
+  assert.equal(started.status, 'in_progress');
   assert.equal(f.state.runs.length, 1);
-  assert.equal(f.state.runs[0].name, 'launchpad/code-review');
-  assert.equal(f.state.runs[0].head_sha, head);
+  assert.equal(f.state.runs[0].status, 'in_progress');
   assert.equal(f.state.runs[0].external_id, 'launchpad/code-review:' + head);
+
+  // 2. Publish blocking review reuses existingCheckRunId -> default conclusion 'failure' + inline annotations.
+  const first = await postCodeReviewCheckRun(f.github, {
+    headSha: head,
+    source: 'review',
+    totalFindings: 1,
+    actionableFindings: 1,
+    scan: scanPass,
+    existingCheckRunId: started.id,
+    annotations: [{ path: 'src/app.ts', start_line: 1, end_line: 2, annotation_level: 'failure', title: 'Null check', message: 'Guard null' }],
+  });
+  assert.equal(first.updated, true);
+  assert.equal(first.id, started.id);
+  assert.equal(first.conclusion, 'failure');
+  assert.equal(f.state.runs.length, 1);
   assert.equal(f.state.runs[0].status, 'completed');
-  assert.ok(f.state.requests.some(r => r.startsWith('GET ') && r.includes('check_name=launchpad%2Fcode-review')));
-  const second = await postCodeReviewCheckRun(f.github, { headSha: head, source: 'review', totalFindings: 0, actionableFindings: 0, scan: scanPass });
+  assert.equal(f.state.runs[0].conclusion, 'failure');
+  assert.equal(f.state.runs[0].output.annotations.length, 1);
+
+  // 3. Re-calling startCodeReviewCheckRun on an already-completed run must NOT attempt completed -> in_progress (422).
+  const restart = await startCodeReviewCheckRun(f.github, { headSha: head });
+  assert.equal(restart.skipped, 'already_completed');
+  assert.equal(restart.id, first.id);
+  assert.equal(f.state.runs[0].status, 'completed');
+
+  // 4. Re-review turning green updates the same check run in place.
+  const second = await postCodeReviewCheckRun(f.github, {
+    headSha: head,
+    source: 'review',
+    totalFindings: 0,
+    actionableFindings: 0,
+    scan: scanPass,
+    existingCheckRunId: restart.id,
+  });
   assert.equal(second.updated, true);
   assert.equal(second.conclusion, 'success');
   assert.equal(f.state.runs.length, 1, 're-review of the same commit updates the existing run');
   assert.equal(f.state.runs[0].id, first.id);
   assert.equal(f.state.runs[0].conclusion, 'success');
   assert.ok(f.state.requests.some(r => r === `PATCH /repos/fixture/project-101/check-runs/${first.id}`));
-  // A different head gets its own green run for the Bot PR's internal QA pass.
+
+  // 5. A different head gets its own green run for the Bot PR's internal QA pass.
   const other = await postCodeReviewCheckRun(f.github, { headSha: 'c'.repeat(40), source: 'bot', qaOutcome: 'pass' });
   assert.equal(other.conclusion, 'success');
   assert.equal(other.updated, false);
   assert.equal(f.state.runs.length, 2);
   assert.match(f.state.runs[1].output.summary, /QA/);
+});
+
+test('concludeCodeReviewCheckRun and settleReviewCheckRunOnTaskEnd enforce neutral on supersede/closed and fail-closed on failure', async t => {
+  const f = await fixture(t);
+  const shaSuperseded = '1'.repeat(40);
+  const shaFailed = '2'.repeat(40);
+  const shaFailOpen = '3'.repeat(40);
+  const shaAlreadyGreen = '4'.repeat(40);
+
+  // Start in_progress runs for superseded, failed, and fail-open commits; complete one green run.
+  const runSup = await startCodeReviewCheckRun(f.github, { headSha: shaSuperseded });
+  const runFail = await startCodeReviewCheckRun(f.github, { headSha: shaFailed });
+  const runOpen = await startCodeReviewCheckRun(f.github, { headSha: shaFailOpen });
+  const runGreen = await postCodeReviewCheckRun(f.github, { headSha: shaAlreadyGreen, source: 'review', totalFindings: 0, actionableFindings: 0 });
+
+  // onlyIfInProgress / onlyIfNotCompleted never clobber a completed check run.
+  assert.equal((await concludeCodeReviewCheckRun(f.github, { headSha: shaAlreadyGreen, conclusion: 'neutral', title: 't', summary: 's', existingCheckRunId: runGreen.id, onlyIfInProgress: true })).skipped, 'not_in_progress');
+  assert.equal((await concludeCodeReviewCheckRun(f.github, { headSha: shaAlreadyGreen, conclusion: 'failure', title: 't', summary: 's', existingCheckRunId: runGreen.id, onlyIfNotCompleted: true })).skipped, 'already_completed');
+  assert.equal(f.state.runs.find(r => r.id === runGreen.id).conclusion, 'success');
+
+  // Seed review tasks and verify settleReviewCheckRunOnTaskEnd across states.
+  const seedTask = async (id, sha, checkId) => {
+    await seed(f.h.store,
+      "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,head_sha,input,publication_started) VALUES(?,'101','task.request','running','Review PR #7',7,?,?,0)",
+      id, sha, JSON.stringify({ target: { type: 'pr', number: 7, ref: sha }, intent: 'review', review_check_run: { head_sha: sha, check_name: 'launchpad/code-review', id: checkId } }),
+    );
+    await setGrant(f.h.store, copyGet(f.h.store, 'SELECT * FROM tasks WHERE id=?', id), ['review'], 'fixture', null);
+    return copyGet(f.h.store, 'SELECT * FROM tasks WHERE id=?', id);
+  };
+
+  const tSup = await seedTask('t-sup', shaSuperseded, runSup.id);
+  const resSup = await settleReviewCheckRunOnTaskEnd(f.h.store, tSup, 'superseded', 'pull_request_head_changed', f.apiUrl);
+  assert.equal(resSup?.conclusion, 'neutral');
+  assert.equal(f.state.runs.find(r => r.id === runSup.id).conclusion, 'neutral');
+
+  const tFail = await seedTask('t-fail', shaFailed, runFail.id);
+  const resFail = await settleReviewCheckRunOnTaskEnd(f.h.store, tFail, 'failed', 'model_timeout', f.apiUrl);
+  assert.equal(resFail?.conclusion, 'failure');
+  assert.equal(f.state.runs.find(r => r.id === runFail.id).conclusion, 'failure');
+
+  // Disable fail-closed on project policy -> terminal failure closes lingering in_progress run as neutral.
+  await setDeliveryGates(f.h.store, '101', { review_check_fail_closed: false }, 'operator');
+  const tOpen = await seedTask('t-open', shaFailOpen, runOpen.id);
+  const resOpen = await settleReviewCheckRunOnTaskEnd(f.h.store, tOpen, 'failed', 'model_timeout', f.apiUrl);
+  assert.equal(resOpen?.conclusion, 'neutral');
+  assert.equal(f.state.runs.find(r => r.id === runOpen.id).conclusion, 'neutral');
+});
+
+test('publishReviewDelivery enforces review_request_changes_on_veto policy and auto-dismisses prior bot blocking reviews on pass', async t => {
+  const f = await fixture(t);
+  const head = 'b'.repeat(40);
+  await seed(f.h.store, "UPDATE policies SET capability_ceiling='comment' WHERE repository_id='101'");
+
+  const makeTask = async id => {
+    await seed(f.h.store,
+      "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,head_sha,input) VALUES(?,'101','task.request','running','Review PR #7',7,?,?)",
+      id, head, JSON.stringify({ target: { type: 'pr', number: 7, ref: head }, intent: 'review' }),
+    );
+    await setGrant(f.h.store, copyGet(f.h.store, 'SELECT * FROM tasks WHERE id=?', id), ['review'], 'fixture', null);
+    return copyGet(f.h.store, 'SELECT * FROM tasks WHERE id=?', id);
+  };
+
+  // 1. Default policy (review_request_changes_on_veto: false): REQUEST_CHANGES is downgraded to COMMENT, check run is still failure.
+  const t1 = await makeTask('t-rev-1');
+  const out1 = await publishReviewDelivery(f.h.store, t1, {
+    target: { type: 'pr', number: 7 },
+    key: null,
+    summary: '总分 55/100，未达门槛，否决。',
+    findings: [],
+    labels: [],
+    verdict: 'veto',
+    review_event: 'REQUEST_CHANGES',
+    recommendation: 'comment',
+    resolved_comments: [],
+    skipped_files: [],
+    overlapping_work: [],
+  }, new Redactor(), async () => {}, () => {}, f.apiUrl);
+  assert.equal(out1.ok, true);
+  assert.equal(f.state.runs.length, 1);
+  assert.equal(f.state.runs[0].conclusion, 'failure');
+  assert.equal(f.state.reviews.length, 0, '0-inline veto does not post REQUEST_CHANGES when policy disables it');
+
+  // 2. Enable review_request_changes_on_veto + verify audit & action_required opt-in validation.
+  await setDeliveryGates(f.h.store, '101', { review_request_changes_on_veto: true, review_check_blocking_conclusion: 'action_required' }, 'operator');
+  await f.h.store.auditWritten();
+  const audits = await f.h.store.pg.sql`SELECT resource_id FROM audit WHERE action='policy.delivery_gates' AND repository_id='101'`;
+  assert.ok(audits.some(a => String(a.resource_id).includes('review_request_changes_on_veto: false -> true')));
+  assert.ok(audits.some(a => String(a.resource_id).includes('review_check_blocking_conclusion: failure -> action_required')));
+
+  const t2 = await makeTask('t-rev-2');
+  const out2 = await publishReviewDelivery(f.h.store, t2, {
+    target: { type: 'pr', number: 7 },
+    key: null,
+    summary: '总分 55/100，未达门槛，否决。',
+    findings: [],
+    labels: [],
+    verdict: 'veto',
+    review_event: 'REQUEST_CHANGES',
+    recommendation: 'comment',
+    resolved_comments: [],
+    skipped_files: [],
+    overlapping_work: [],
+  }, new Redactor(), async () => {}, () => {}, f.apiUrl);
+  assert.equal(out2.ok, true);
+  assert.equal(f.state.runs[0].conclusion, 'action_required');
+  assert.equal(f.state.reviews.length, 1);
+  assert.equal(f.state.reviews[0].event, 'REQUEST_CHANGES');
+  assert.equal(f.state.reviews[0].state, 'CHANGES_REQUESTED');
+
+  // 3. Subsequent non-blocking pass submits COMMENT (not REQUEST_CHANGES), turns check green, and auto-dismisses prior bot CHANGES_REQUESTED review.
+  const t3 = await makeTask('t-rev-3');
+  const out3 = await publishReviewDelivery(f.h.store, t3, {
+    target: { type: 'pr', number: 7 },
+    key: null,
+    summary: '总分 92/100，问题已全部修复，通过。',
+    findings: [],
+    labels: [],
+    verdict: 'pass',
+    recommendation: 'comment',
+    resolved_comments: [],
+    skipped_files: [],
+    overlapping_work: [],
+  }, new Redactor(), async () => {}, () => {}, f.apiUrl);
+  assert.equal(out3.ok, true);
+  assert.equal(f.state.runs[0].conclusion, 'success');
+  assert.equal(f.state.dismissals.length, 1);
+  assert.equal(f.state.dismissals[0].id, f.state.reviews[0].id);
+  assert.equal(f.state.reviews[0].state, 'DISMISSED');
 });
 
 test('installations without checks:write skip the check run without failing the caller', async t => {

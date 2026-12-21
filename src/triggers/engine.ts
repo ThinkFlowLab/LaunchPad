@@ -114,22 +114,24 @@ function renderSummary(
   }
   if (facts.event === 'workflow_run') {
     const wf = facts.workflow || facts.workflow_path || 'workflow';
-    const branch = facts.branch ? `@${facts.branch}` : '';
+    const prTag = Number.isSafeInteger(Number(facts.pr_number)) && Number(facts.pr_number) >= 1 ? ` PR #${Number(facts.pr_number)}` : '';
+    const branch = !prTag && facts.branch ? `@${facts.branch}` : '';
     const concl = facts.conclusion ? ` (${facts.conclusion})` : '';
     const run = facts.run_id ? ` #${facts.run_id}` : '';
-    return summarizeTaskTitle(`[${spec.name}] ${wf}${branch}${run}${concl}`, 160);
+    return summarizeTaskTitle(`[${spec.name}]${prTag} ${wf}${branch}${run}${concl}`, 160);
   }
   if (facts.event === 'workflow_job') {
     const job = facts.job_name || 'job';
+    const prTag = Number.isSafeInteger(Number(facts.pr_number)) && Number(facts.pr_number) >= 1 ? ` PR #${Number(facts.pr_number)}` : '';
     const wf = facts.workflow ? `${facts.workflow} / ` : '';
     const concl = facts.conclusion ? ` (${facts.conclusion})` : '';
-    return summarizeTaskTitle(`[${spec.name}] ${wf}${job}${concl}`, 160);
+    return summarizeTaskTitle(`[${spec.name}]${prTag} ${wf}${job}${concl}`, 160);
   }
   const firstPath = Array.isArray(facts.paths) && facts.paths.length ? String(facts.paths[0]) : '';
   return summarizeTaskTitle(`[${spec.name}] ${firstPath || spec.task.instruction}`, 160);
 }
 
-function buildTriggerCriteria(spec: EventTriggerSpec): string[] {
+function buildTriggerCriteria(spec: EventTriggerSpec, reviewEndpoint = false): string[] {
   const criteria: string[] = [
     'Analyze the triggering event facts using verified logs, artifacts, and repository evidence.',
   ];
@@ -139,7 +141,11 @@ function buildTriggerCriteria(spec: EventTriggerSpec): string[] {
   if (spec.task.writes.includes('board_data')) {
     criteria.push('Publish structured, secret-free diagnostic results via write_board_data to the authorized path_prefix when ready.');
   }
-  criteria.push('Finish with a concise verified report via submit_report.');
+  if (reviewEndpoint) {
+    criteria.push('Publish the Pull Request review via post_review (updating the PR check run).');
+  } else {
+    criteria.push('Finish with a concise verified report via submit_report.');
+  }
   return criteria;
 }
 
@@ -150,10 +156,48 @@ async function activeTriggerTaskCount(store: Store, triggerId: string): Promise<
   return Number(row?.count ?? 0);
 }
 
+async function resolveAssociatedPrNumber(
+  store: Store,
+  projectId: string,
+  facts: Record<string, unknown>,
+  headSha: string | null,
+): Promise<number | null> {
+  const direct = Number(facts.pr_number);
+  if (Number.isSafeInteger(direct) && direct >= 1) return direct;
+  if (!headSha) return null;
+  const sql = store.pg.sql;
+  const [metric] = await sql`SELECT pr_number FROM pr_lifecycle_metrics
+    WHERE repository_id = ${projectId} AND head_sha = ${headSha} AND state = 'open'
+    ORDER BY updated_at DESC LIMIT 1`;
+  if (metric && Number.isSafeInteger(Number(metric.pr_number)) && Number(metric.pr_number) >= 1) {
+    return Number(metric.pr_number);
+  }
+  const [botPr] = await sql`SELECT number FROM bot_pull_requests
+    WHERE repository_id = ${projectId} AND sha = ${headSha}
+    ORDER BY number DESC LIMIT 1`;
+  if (botPr && Number.isSafeInteger(Number(botPr.number)) && Number(botPr.number) >= 1) {
+    return Number(botPr.number);
+  }
+  const [priorTask] = await sql`SELECT object_number FROM tasks
+    WHERE repository_id = ${projectId} AND head_sha = ${headSha} AND object_number IS NOT NULL
+      AND (kind = 'review.pr' OR target_type = 'pr')
+    ORDER BY created_at DESC LIMIT 1`;
+  if (priorTask && Number.isSafeInteger(Number(priorTask.object_number)) && Number(priorTask.object_number) >= 1) {
+    return Number(priorTask.object_number);
+  }
+  return null;
+}
+
 function resolveTaskTarget(
   spec: EventTriggerSpec,
   facts: Record<string, unknown>,
-): { type: 'branch'; ref: string } | undefined {
+  resolvedPrNumber: number | null,
+  headSha: string | null,
+): { type: 'branch'; ref: string } | { type: 'pr'; number: number; ref?: string } | undefined {
+  if (spec.task.target_mode === 'pull_request') {
+    if (!resolvedPrNumber) return undefined;
+    return { type: 'pr', number: resolvedPrNumber, ...(headSha ? { ref: headSha } : {}) };
+  }
   const configured = spec.task.target_branch;
   if (!configured) return undefined;
   if (configured === 'trigger') {
@@ -304,18 +348,29 @@ async function fireLocked(
         .filter((r): r is NonNullable<typeof r> => Boolean(r && r.enabled))
     : [];
 
-  const target = resolveTaskTarget(spec, input.facts);
-  const goal = spec.task.instruction;
-  const summary = renderSummary(spec, input.facts);
   const headSha = typeof input.facts.head_sha === 'string' && /^[a-f0-9]{40}$/i.test(input.facts.head_sha)
     ? input.facts.head_sha
     : null;
+  const resolvedPrNumber = spec.task.target_mode === 'pull_request'
+    ? await resolveAssociatedPrNumber(store, projectId, input.facts, headSha)
+    : (Number.isSafeInteger(Number(input.facts.pr_number)) && Number(input.facts.pr_number) >= 1 ? Number(input.facts.pr_number) : null);
+  if (spec.task.target_mode === 'pull_request' && !resolvedPrNumber) {
+    return skip('skipped_no_pr', 'no_associated_pull_request');
+  }
+  const effectiveFacts: Record<string, unknown> = resolvedPrNumber
+    ? { ...input.facts, pr_number: resolvedPrNumber }
+    : input.facts;
+
+  const target = resolveTaskTarget(spec, effectiveFacts, resolvedPrNumber, headSha);
+  const goal = spec.task.instruction;
+  const summary = renderSummary(spec, effectiveFacts);
+  const reviewEndpoint = target?.type === 'pr' && initialWrites.includes('review');
 
   const contract = {
     goal,
     scope: [spec.name],
-    criteria: buildTriggerCriteria(spec),
-    endpoint: 'report',
+    criteria: buildTriggerCriteria(spec, reviewEndpoint),
+    endpoint: reviewEndpoint ? 'review' : 'report',
     source: {
       type: 'event_trigger',
       trigger_id: triggerId,
@@ -330,7 +385,7 @@ async function fireLocked(
     kind: 'event_trigger',
     trigger_id: triggerId,
     trigger_name: spec.name,
-    ...input.facts,
+    ...effectiveFacts,
     ...(spec.task.workflow_dispatch_policy ? { workflow_dispatch_policy: spec.task.workflow_dispatch_policy } : {}),
     ...(boardRules.length
       ? {
@@ -353,6 +408,7 @@ async function fireLocked(
     contract,
     trigger: triggerContext,
     event_trigger_id: triggerId,
+    ...(reviewEndpoint ? { intent: 'review' } : {}),
     ...(target ? { target } : {}),
     ...(spec.task.workflow_dispatch_policy ? { workflow_dispatch_policy: spec.task.workflow_dispatch_policy } : {}),
     ...(spec.task.board_data_rule_ids?.length ? { board_data_rule_ids: spec.task.board_data_rule_ids } : {}),
@@ -364,7 +420,9 @@ async function fireLocked(
   const nowIso = new Date(input.nowMs).toISOString();
   if (!await insertTask(store, {
     id: taskId, repository_id: projectId, kind: 'task.request', status: 'queued', summary, unique_key: uniqueKey,
-    input: await storedInput(store, taskPayload, projectId), head_sha: headSha, source_delivery_id: input.deliveryId,
+    input: await storedInput(store, taskPayload, projectId),
+    ...(target?.type === 'pr' ? { object_number: target.number } : {}),
+    head_sha: headSha, source_delivery_id: input.deliveryId,
     created_at: nowIso, updated_at: nowIso,
   }, { ignoreConflict: true })) {
     // Unreachable while the trigger's row lock is held (the unique key was free above); kept as the insert's contract.
@@ -395,7 +453,7 @@ async function fireLocked(
     taskId,
     status: 'created',
     reason: null,
-    facts: input.facts,
+    facts: effectiveFacts,
     nowMs: input.nowMs,
   });
   await sql`UPDATE project_event_triggers SET last_triggered_at=${input.nowMs} WHERE id=${triggerId}`;
@@ -443,6 +501,17 @@ function matchWebhookTrigger(
     const runId = Number(run.id);
     if (!Number.isSafeInteger(runId) || runId < 1) return null;
     const attempt = Number.isSafeInteger(Number(run.run_attempt)) && Number(run.run_attempt) >= 1 ? Number(run.run_attempt) : 1;
+    const pullRequests = Array.isArray(run.pull_requests)
+      ? run.pull_requests
+          .filter((pr: any) => pr && Number.isSafeInteger(Number(pr.number)) && Number(pr.number) >= 1)
+          .slice(0, 10)
+          .map((pr: any) => ({
+            number: Number(pr.number),
+            ...(typeof pr.head?.sha === 'string' ? { head_sha: pr.head.sha } : {}),
+            ...(typeof pr.base?.ref === 'string' ? { base_ref: pr.base.ref } : {}),
+          }))
+      : [];
+    const prNumber = pullRequests[0]?.number ?? null;
     return {
       dedupKey: `workflow_run:${runId}:${attempt}`,
       facts: {
@@ -456,6 +525,8 @@ function matchWebhookTrigger(
         run_attempt: attempt,
         branch: branch || null,
         head_sha: typeof run.head_sha === 'string' ? run.head_sha : null,
+        pr_number: prNumber,
+        ...(pullRequests.length ? { pull_requests: pullRequests } : {}),
         conclusion: conclusion || null,
         trigger_event: triggerEvent || null,
         ...(scheduleGuardFallback
@@ -502,6 +573,7 @@ function matchWebhookTrigger(
         run_id: runId,
         branch: branch || null,
         head_sha: typeof job.head_sha === 'string' ? job.head_sha : null,
+        pr_number: resolvedJobMeta?.pr_number ?? null,
         conclusion: conclusion || null,
         ...(resolvedJobMeta?.trigger_event ? { trigger_event: resolvedJobMeta.trigger_event } : {}),
         ...(scheduleGuardFallback

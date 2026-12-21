@@ -30,6 +30,7 @@ import {
   EVENT_TRIGGER_MANAGEMENT_QUERIES,
   EVENT_TRIGGER_MANAGEMENT_QUERY_SET,
   EVENT_TRIGGER_OVERLAP_POLICIES,
+  EVENT_TRIGGER_TARGET_MODES,
   EVENT_TRIGGER_TYPES,
   type EventTriggerAllowedWrite,
   type EventTriggerBoardDataSource,
@@ -41,6 +42,7 @@ import {
   type EventTriggerRunStatus,
   type EventTriggerSpec,
   type EventTriggerState,
+  type EventTriggerTargetMode,
   type EventTriggerTaskConfig,
   type EventTriggerType,
   type EventTriggerView,
@@ -60,6 +62,7 @@ const WRITE_SET = new Set<string>(EVENT_TRIGGER_ALLOWED_WRITES);
 const CONCLUSION_SET = new Set<string>(EVENT_TRIGGER_CONCLUSIONS);
 const BOARD_SOURCE_SET = new Set<string>(EVENT_TRIGGER_BOARD_DATA_SOURCES);
 const OVERLAP_SET = new Set<string>(EVENT_TRIGGER_OVERLAP_POLICIES);
+const TARGET_MODE_SET = new Set<string>(EVENT_TRIGGER_TARGET_MODES);
 
 const MISSING_SERVICE_IDENTITY_MSG =
   'actor_id is not a service identity of this project. For a new event trigger pass actor_id "auto" to reuse or create the project service identity.';
@@ -260,10 +263,11 @@ async function validateTaskConfig(
   actor: ActorContext,
   projectId: string,
   raw: unknown,
+  event: EventTriggerType,
 ): Promise<EventTriggerTaskConfig> {
   const input: Record<string, any> = object(raw);
   for (const key of Object.keys(input)) {
-    if (!['instruction', 'summary_template', 'target_branch', 'writes', 'workflow_dispatch_policy', 'board_data_rule_ids', 'file_issues', 'executor_role'].includes(key)) {
+    if (!['instruction', 'summary_template', 'target_mode', 'target_branch', 'writes', 'workflow_dispatch_policy', 'board_data_rule_ids', 'file_issues', 'executor_role'].includes(key)) {
       fail(400, 'invalid_event_trigger_task', `task.${key}`);
     }
   }
@@ -280,8 +284,20 @@ async function validateTaskConfig(
     summaryTemplate = input.summary_template.trim();
   }
 
+  let targetMode: EventTriggerTargetMode | undefined;
+  if (input.target_mode !== undefined && input.target_mode !== null && input.target_mode !== '') {
+    if (typeof input.target_mode !== 'string') fail(400, 'invalid_event_trigger_task', 'task.target_mode');
+    const cleanMode = input.target_mode.trim().toLowerCase();
+    if (!TARGET_MODE_SET.has(cleanMode)) fail(400, 'invalid_event_trigger_task', 'task.target_mode');
+    if (cleanMode === 'pull_request' && event === 'board_data.uploaded') {
+      fail(400, 'invalid_event_trigger_task', 'task.target_mode');
+    }
+    targetMode = cleanMode as EventTriggerTargetMode;
+  }
+
   let targetBranch: string | undefined;
   if (input.target_branch !== undefined && input.target_branch !== null && input.target_branch !== '') {
+    if (targetMode === 'pull_request') fail(400, 'invalid_event_trigger_task', 'task.target_branch');
     if (typeof input.target_branch !== 'string') fail(400, 'invalid_event_trigger_task', 'task.target_branch');
     const clean = input.target_branch.trim().replace(/^refs\/heads\//, '');
     if (clean.length > EVENT_TRIGGER_LIMITS.max_branch_length || /[\x00-\x1f\x7f\s\\~^:?[\]*]/.test(clean) || clean.includes('..')) {
@@ -366,6 +382,7 @@ async function validateTaskConfig(
   return {
     instruction,
     ...(summaryTemplate ? { summary_template: summaryTemplate } : {}),
+    ...(targetMode ? { target_mode: targetMode } : {}),
     ...(targetBranch ? { target_branch: targetBranch } : {}),
     writes,
     ...(workflowDispatchPolicy ? { workflow_dispatch_policy: workflowDispatchPolicy } : {}),
@@ -737,6 +754,7 @@ export async function saveEventTrigger(
     actor,
     projectId,
     rawSpec.task !== undefined ? rawSpec.task : existingSpec?.task,
+    event,
   );
 
   const spec: EventTriggerSpec = {

@@ -44,6 +44,7 @@ import { githubWriteTool, grantedGithubWriteTool, withMergePolicy } from '../git
 import { pushBotBranchTool, hasCommit, isAncestor } from '../github/git-push.js';
 import { linkedIssueNumbers, reviewWalkthroughInstructions } from '../review/walkthrough.js';
 import { reviewScanSummary, runReviewPreScan, type ReviewScanResult } from '../review/pre-scan.js';
+import { CODE_REVIEW_CHECK_NAME, concludeCodeReviewCheckRun, startCodeReviewCheckRun } from '../review/check-run.js';
 import { pushBranchFromWorkspace } from './git-push.js';
 import {
   loadRoundPushSession,
@@ -644,6 +645,55 @@ export async function runRequest(
       return runReviewPreScan({ store, redactor, gitCache, repositoryId: task.repository_id, headSha, baseSha, log });
     };
 
+    const isPrReviewCheckTarget = () => targetSpec?.type === 'pr' && !hasPrWrite && (hasReviewWrite || reviewDelivery());
+    const markReviewCheckInProgress = async (nextSha: string | null | undefined, previousSha?: string | null) => {
+      if (!isPrReviewCheckTarget()) return;
+      const head = typeof nextSha === 'string' && /^[a-f0-9]{40}$/i.test(nextSha) ? nextSha.toLowerCase() : null;
+      const prev = typeof previousSha === 'string' && /^[a-f0-9]{40}$/i.test(previousSha) ? previousSha.toLowerCase() : null;
+      const existing = input.review_check_run && typeof input.review_check_run === 'object' ? input.review_check_run : null;
+      if (prev && (!head || prev !== head)) {
+        try {
+          const prevId = existing && String(existing.head_sha || '').toLowerCase() === prev && Number.isSafeInteger(Number(existing.id)) && Number(existing.id) > 0
+            ? Number(existing.id)
+            : null;
+          await concludeCodeReviewCheckRun(github, {
+            headSha: prev,
+            checkName: typeof existing?.check_name === 'string' ? existing.check_name : CODE_REVIEW_CHECK_NAME,
+            conclusion: 'neutral',
+            title: '已被新提交替代',
+            summary: `提交 \`${prev}\` 已被新提交${head ? ` \`${head}\`` : ''} 替代。`,
+            existingCheckRunId: prevId,
+            onlyIfInProgress: true,
+          });
+        } catch { /* best-effort check run update */ }
+      }
+      if (!head) return;
+      if (existing && String(existing.head_sha || '').toLowerCase() === head && Number.isSafeInteger(Number(existing.id)) && Number(existing.id) > 0) {
+        return;
+      }
+      try {
+        const prNum = Number(targetSpec?.number ?? task.object_number ?? 0);
+        const started = await startCodeReviewCheckRun(github, {
+          headSha: head,
+          checkName: CODE_REVIEW_CHECK_NAME,
+          detail: prNum > 0 ? `正在检视 PR #${prNum}（提交 \`${head.slice(0, 7)}\`），完成后会自动更新最终结果。` : undefined,
+        });
+        if (started.id > 0) {
+          input.review_check_run = { head_sha: head, check_name: started.checkName, id: started.id };
+          if (!started.skipped) {
+            log({ type: 'review_check_run_started', head_sha: head, check_name: started.checkName, id: started.id, updated: started.updated });
+          }
+        }
+      } catch (error) {
+        log({
+          type: 'review_check_run_start_failed',
+          head_sha: head,
+          code: error instanceof TaskError ? error.code : 'review_check_run_start_failed',
+          detail: error instanceof Error ? error.message : String(error),
+        });
+      }
+    };
+
     const moveReviewHead = async (object: any) => {
       const previous = String(task.head_sha || '');
       const next = String(object.head.sha);
@@ -662,9 +712,11 @@ export async function runRequest(
       const shared = Boolean(held && (await heldBy(store, String(task.repository_id), String(held.worktree_id))).some(row => row.task_id !== task.id));
       const moved = mirror && !shared ? await workspace.advance(next, mirror, base ? [base] : [], String(heads.length)) : null;
       if (!moved) {
+        await markReviewCheckInProgress(null, previous);
         await update({ phase: 'prepare', head_sha: next, workspace_id: null, generation: null, result: null, model_started: 0, publication_started: 0, attempt: task.attempt + 1 });
         return stop('pull_request_head_changed', 'queued', `PR #${number} 有了新提交 ${next}，工作区不能原地移到新提交（${!mirror ? 'Git 缓存不可用' : shared ? '这个 worktree 还有别的任务在用' : '不是 git worktree，或移动失败'}），任务在新工作区按新提交重新准备。`);
       }
+      await markReviewCheckInProgress(next, previous);
       const compare = await github.request('GET', github.path(`/compare/${previous}...${next}`)).then(headComparison, (error: any) => ({ error: String(error?.code || 'compare_unavailable') }));
       const files = await github.pages(github.path(`/pulls/${number}/files`));
       if (files.length >= 3000) stop('pull_request_file_limit', 'failed', `PR #${number} 返回 ${files.length} 个文件，已达到 GitHub 的 3000 文件列表上限，无法确认完整差异。`);
@@ -941,6 +993,7 @@ export async function runRequest(
           input.reviewed_heads = prevHeads;
           delete input.move_to_sha;
         }
+        await markReviewCheckInProgress(targetSha, consumedMoveToSha && task.head_sha && task.head_sha !== targetSha ? String(task.head_sha) : null);
         const owned = await ownedBotPr(store, String(task.repository_id), targetSpec.number!);
         if (owned && ((await grantedWrites(store, task.id)) ?? []).includes('pull_request')) {
           input.bot_pr = pr;

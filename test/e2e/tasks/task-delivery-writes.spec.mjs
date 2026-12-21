@@ -68,12 +68,24 @@ test('the capability ceiling form turns the QA gate before a PR off and on', asy
     }
     await gate.uncheck();
     await consoleSave(page).click();
-    await expect.poll(async () => (await admin('/api/repositories/101')).value.policy.delivery_gates).toEqual({ pull_request_qa: false, plan_first_mode: 'transparent' });
+    await expect.poll(async () => (await admin('/api/repositories/101')).value.policy.delivery_gates).toEqual({
+      pull_request_qa: false,
+      plan_first_mode: 'transparent',
+      review_check_blocking_conclusion: 'failure',
+      review_check_fail_closed: true,
+      review_request_changes_on_veto: false,
+    });
     // The ceiling itself is unchanged when only the gate is saved.
     expect((await admin('/api/repositories/101')).value.policy.capability_ceiling).toBe('read');
     await page.reload(); await expect(gate).not.toBeChecked();
     await gate.check(); await consoleSave(page).click();
-    await expect.poll(async () => (await admin('/api/repositories/101')).value.policy.delivery_gates).toEqual({ pull_request_qa: true, plan_first_mode: 'transparent' });
+    await expect.poll(async () => (await admin('/api/repositories/101')).value.policy.delivery_gates).toEqual({
+      pull_request_qa: true,
+      plan_first_mode: 'transparent',
+      review_check_blocking_conclusion: 'failure',
+      review_check_fail_closed: true,
+      review_request_changes_on_veto: false,
+    });
     expect(errors).toEqual([]);
   } finally { await h.stop(); rmSync(h.directory, { recursive: true, force: true }); }
 });

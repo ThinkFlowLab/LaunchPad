@@ -5,6 +5,7 @@ import { normalizeRuleId } from './rule-catalog.js';
 import { humanDecisionSchema, validateHumanDecision, type HumanDecisionCard } from '../board/decision.js';
 import type { Row } from '../storage/database.js';
 import type { ReviewOverlapReport } from './pr-overlap.js';
+import { REVIEW_CHECK_NAME_PATTERN, type ReviewVerdictSignal } from './check-run.js';
 import {
   complianceProblem,
   linkedIssueNumberList,
@@ -28,7 +29,7 @@ const fn = (name: string, description: string, properties: any, required: string
  */
 export const postReviewTool = fn(
   'post_review',
-  'Publish a formal review on a Pull Request or Issue of this repository via Publisher.review: always a COMMENT review (never approves or requests changes), validates inline diff line anchors before sending, edits the existing bot summary comment in-place on follow-up reviews, and resolves fixed bot inline threads. Pass pull_number or issue_number (or omit to use the task target), summary (or body), optional inline comments or structured findings, optional resolved_comments / labels / conclusion / recommendation, and an optional idempotency key.',
+  'Publish a formal review on a Pull Request or Issue of this repository via Publisher.review: never approves a PR; publishes COMMENT by default or REQUEST_CHANGES when blocking and enabled by project policy; validates inline diff line anchors before sending, edits the existing bot summary comment in-place on follow-up reviews, updates the PR check run (red/green), and resolves fixed bot inline threads. Pass pull_number or issue_number (or omit to use the task target), summary (or body), optional inline comments or structured findings, optional verdict ("pass" | "veto") / review_event ("COMMENT" | "REQUEST_CHANGES") / check_name ("launchpad/...") for PR reviews, optional resolved_comments / labels / conclusion / recommendation, and an optional idempotency key.',
   {
     target: {
       type: 'object',
@@ -142,6 +143,21 @@ export const postReviewTool = fn(
       },
     },
     labels: { type: 'array', items: { type: 'string' } },
+    verdict: {
+      type: 'string',
+      enum: ['pass', 'veto'],
+      description: 'Optional (Pull Request reviews only): explicit pass/veto signal for the PR Check Run when project instructions or skills define veto criteria. Passing "pass" never overrides actionable findings or deterministic security pre-scan hits. Put any scoring or workflow guidance directly in summary.',
+    },
+    review_event: {
+      type: 'string',
+      enum: ['COMMENT', 'REQUEST_CHANGES'],
+      description: 'Optional (Pull Request reviews only): never approves; REQUEST_CHANGES takes effect only when the review is blocking and the project enables review_request_changes_on_veto.',
+    },
+    check_name: {
+      type: 'string',
+      maxLength: 74,
+      description: 'Optional (Pull Request reviews only): namespaced Check Run name matching ^launchpad/[a-z0-9][a-z0-9._-]{0,63}$ (defaults to "launchpad/code-review").',
+    },
     media: commentMediaSchema,
     recommendation: { type: 'string' },
     conclusion: { type: 'string', enum: [...reviewConclusions] },
@@ -197,6 +213,9 @@ export interface NormalizedReviewDelivery {
   findings: any[];
   resolved_comments: number[];
   labels: string[];
+  verdict?: ReviewVerdictSignal;
+  review_event?: 'COMMENT' | 'REQUEST_CHANGES';
+  check_name?: string;
   media_paths?: string[];
   media?: StoredMedia[];
   recommendation?: string;
@@ -218,6 +237,9 @@ const allowedReviewKeys = new Set([
   'findings',
   'resolved_comments',
   'labels',
+  'verdict',
+  'review_event',
+  'check_name',
   'media',
   'recommendation',
   'conclusion',
@@ -301,6 +323,30 @@ export function validateReviewDelivery(
     : undefined;
   if (target.type === 'issue' && (args.walkthrough !== undefined || args.compliance !== undefined)) {
     return { ok: false, error: { error: 'invalid_arguments', detail: 'walkthrough and compliance apply only to Pull Request reviews. Nothing was sent.' } };
+  }
+  if (target.type === 'issue' && (args.verdict !== undefined || args.review_event !== undefined || args.check_name !== undefined)) {
+    return { ok: false, error: { error: 'invalid_arguments', detail: 'verdict, review_event, and check_name apply only to Pull Request reviews. Nothing was sent.' } };
+  }
+  let verdict: ReviewVerdictSignal | undefined;
+  if (args.verdict !== undefined) {
+    if (args.verdict !== 'pass' && args.verdict !== 'veto') {
+      return { ok: false, error: { error: 'invalid_arguments', detail: 'verdict must be "pass" or "veto". Nothing was sent.' } };
+    }
+    verdict = args.verdict;
+  }
+  let reviewEvent: 'COMMENT' | 'REQUEST_CHANGES' | undefined;
+  if (args.review_event !== undefined) {
+    if (args.review_event !== 'COMMENT' && args.review_event !== 'REQUEST_CHANGES') {
+      return { ok: false, error: { error: 'invalid_arguments', detail: 'review_event must be "COMMENT" or "REQUEST_CHANGES" (post_review never approves). Nothing was sent.' } };
+    }
+    reviewEvent = args.review_event;
+  }
+  let checkName: string | undefined;
+  if (args.check_name !== undefined) {
+    if (typeof args.check_name !== 'string' || !REVIEW_CHECK_NAME_PATTERN.test(args.check_name.trim())) {
+      return { ok: false, error: { error: 'invalid_arguments', detail: 'check_name must match ^launchpad/[a-z0-9][a-z0-9._-]{0,63}$. Nothing was sent.' } };
+    }
+    checkName = args.check_name.trim();
   }
   if (args.walkthrough !== undefined) {
     const problem = walkthroughProblem(args.walkthrough, reviewChangedPaths);
@@ -466,6 +512,9 @@ export function validateReviewDelivery(
       findings: rawFindings,
       resolved_comments: resolved,
       labels,
+      ...(verdict ? { verdict } : {}),
+      ...(reviewEvent ? { review_event: reviewEvent } : {}),
+      ...(checkName ? { check_name: checkName } : {}),
       ...(mediaPaths.length ? { media_paths: mediaPaths } : {}),
       ...(typeof args.recommendation === 'string' && args.recommendation.trim() ? { recommendation: args.recommendation.trim() } : {}),
       ...(typeof args.conclusion === 'string' && args.conclusion.trim() ? { conclusion: args.conclusion.trim() } : {}),

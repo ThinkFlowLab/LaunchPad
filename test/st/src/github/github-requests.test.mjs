@@ -59,6 +59,7 @@ async function reviewFixture(t, options = {}) {
       Object.assign(run, JSON.parse(raw));
       return send(run);
     }
+    if (path === '/installation/token' && method === 'DELETE') { res.writeHead(204); return res.end(); }
     return send({ message: 'Not Found' }, 404);
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening'); t.after(() => new Promise(resolve => server.close(resolve)));
@@ -114,17 +115,19 @@ test('a PR review stays within its GitHub request budget, and a second one skips
   assert.equal(f.checkRuns.length, 1);
   assert.equal(f.checkRuns[0].name, 'launchpad/code-review');
   assert.equal(f.checkRuns[0].head_sha, head);
-  assert.equal(f.checkRuns[0].conclusion, 'action_required');
+  assert.equal(f.checkRuns[0].conclusion, 'failure');
+  assert.equal(f.checkRuns[0].output.annotations?.length, 1);
+  assert.equal(f.checkRuns[0].output.annotations[0].path, 'a.js');
   assert.match(f.checkRuns[0].output.summary, /review_scan.*unavailable.*git_cache_unavailable/);
-  // Unified task.request separates the least-privilege read token from the scoped review write token (+1 token exchange, still <= 22 installation requests).
-  budget(f.requests, 28, 22);
+  // Unified task.request separates the least-privilege read token, the scoped in_progress check-run token, and the review write token.
+  budget(f.requests, 31, 24);
   // Unified task.request reads the PR once to prepare and once to publish (well within the legacy 7-read budget).
   assert.ok((tally(f.requests)['GET /repos/fixture/project-101/pulls/7'] || 0) <= 7);
   task = await f.run(8); assert.equal(task.status, 'succeeded', task.error_code);
   // A second review of the same head updates the same Check Run instead of stacking a duplicate.
   assert.equal(f.checkRuns.length, 1);
   assert.ok(f.requests.some(r => r.request === 'PATCH /repos/fixture/project-101/check-runs/900'));
-  budget(f.requests, 26, 21);
+  budget(f.requests, 28, 22);
   assert.deepEqual(['GET /app', 'GET /users/fixture-app[bot]'].map(request => tally(f.requests)[request] || 0), [0, 0]);
 });
 

@@ -32,6 +32,7 @@ import { RUNNER_TRANSFER_CHUNK_BYTES } from '../agent/command.js';
 import { blobValue } from '../storage/payloads.js';
 import { isWorkflowPath, workflowsPermissionMissingDetail } from '../github/workflow-changes.js';
 import { evaluateDelivery, isTestFixturePath } from './acceptance.js';
+import { readPolicy } from '../projects/repo/configuration.js';
 import { assertRequestPullRequest, genericTask, policyHashSatisfies, pullRequestRefusal, requestPolicyHash } from './pull-request.js';
 import { pullRequestQaRequired, waitForPermission, waitsForPermission } from './grants.js';
 import { resolveExpectedWorkspaceHead } from './delivery-context.js';
@@ -39,6 +40,7 @@ import { publicationFact } from './publication.js';
 import { TaskRecords, type Verdict } from './service.js';
 import { syncBotPullRequestState } from '../review/bot-pr-wake.js';
 import { postCodeReviewCheckRun } from '../review/check-run.js';
+import { reviewCheckGates } from './grants.js';
 import { readRepository } from './repo/reads.js';
 import { taskBasis } from '../dispatch/basis.js';
 import { developmentReady } from '../review/queue.js';
@@ -869,7 +871,8 @@ export async function pushBranchFromWorkspace(params: PushBranchParams): Promise
     // PR is opened or updated so Bot PRs satisfy the same required `launchpad/code-review` check as human PRs.
     if (qaVerdict && ['pass', 'pass_with_issues'].includes(qaVerdict.outcome)) {
       try {
-        const checkRun = await postCodeReviewCheckRun(github, { headSha, source: 'bot', qaOutcome: qaVerdict.outcome });
+        const gates = reviewCheckGates(await readPolicy(store, repoId));
+        const checkRun = await postCodeReviewCheckRun(github, { headSha, source: 'bot', qaOutcome: qaVerdict.outcome, blockingConclusion: gates.blocking_conclusion });
         log({ type: 'review_check_run', source: 'bot', head_sha: headSha, id: checkRun.id, updated: checkRun.updated, conclusion: checkRun.conclusion });
       } catch (error) {
         log({

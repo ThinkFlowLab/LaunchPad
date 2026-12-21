@@ -61,6 +61,9 @@ export type EventTriggerBoardDataSource = (typeof EVENT_TRIGGER_BOARD_DATA_SOURC
 export const EVENT_TRIGGER_OVERLAP_POLICIES = ['skip', 'queue'] as const;
 export type EventTriggerOverlapPolicy = (typeof EVENT_TRIGGER_OVERLAP_POLICIES)[number];
 
+export const EVENT_TRIGGER_TARGET_MODES = ['branch', 'pull_request'] as const;
+export type EventTriggerTargetMode = (typeof EVENT_TRIGGER_TARGET_MODES)[number];
+
 export const EVENT_TRIGGER_LIMITS = {
   max_triggers_per_repo: 30,
   max_name_length: 120,
@@ -101,6 +104,7 @@ export interface EventTriggerGuardrails {
 export interface EventTriggerTaskConfig {
   instruction: string;
   summary_template?: string;
+  target_mode?: EventTriggerTargetMode;
   target_branch?: string;
   writes: EventTriggerAllowedWrite[];
   workflow_dispatch_policy?: TaskWorkflowDispatchPolicy;
@@ -129,6 +133,7 @@ export type EventTriggerRunStatus =
   | 'skipped_cooldown'
   | 'skipped_budget'
   | 'skipped_overlap'
+  | 'skipped_no_pr'
   | 'skipped_disabled'
   | 'skipped_auth';
 

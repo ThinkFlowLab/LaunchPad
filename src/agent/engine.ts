@@ -44,6 +44,7 @@ import { dueProgress, settleProgress } from '../review/progress.js';
 import { developmentApproved, developmentStopped, ownedPullRequest, developmentLabelForTask, queueDevelopment, type DevelopmentOffer, type GoAhead } from '../review/development.js';
 import { BotPrWakeScanner, carryUnconsumedTaskUpdates } from '../review/bot-pr-wake.js';
 import { emitReviewOverlapEvents } from '../review/pr-overlap.js';
+import { settleReviewCheckRunOnTaskEnd } from '../review/check-run.js';
 import { actionsDevelopmentAllowed, actionsSourceIssue } from '../actions/safety.js';
 import { currentOperation, FinalizeFailed, VolumeFull, Workspace } from './workspace.js';
 import { runningRole } from './runtime.js';
@@ -1000,8 +1001,17 @@ export class TaskEngine {
         log({ type: 'fault', state, code: failure.code, ...(cycle != null ? { retry_cycle_started_at: cycle } : {}), ...(detail ? { detail, detail_sha: sha(detail) } : {}) });
       }
     } finally {
-      const [current] = await this.store.pg.sql`SELECT status,error_code FROM tasks WHERE id=${id}`;
+      const [current] = await this.store.pg.sql`SELECT status,error_code,publication_started,head_sha,input FROM tasks WHERE id=${id}`;
       if (['completed', 'succeeded', 'pr_opened'].includes(current?.status)) await resolveExecutionRetries(this.store, id);
+      if (current && ['superseded', 'failed', 'cancelled', 'needs_replan'].includes(String(current.status))) {
+        await settleReviewCheckRunOnTaskEnd(
+          this.store,
+          { ...task, publication_started: current.publication_started ?? task.publication_started, head_sha: current.head_sha ?? task.head_sha, input: current.input ?? task.input },
+          String(current.status),
+          current.error_code ?? null,
+          this.githubUrl,
+        ).catch(() => null);
+      }
       // Settle Issue progress (developing & needs_human labels + status comment) after catch writes the final/waiting status.
       if (current && !['queued', 'running', 'preparing', 'implementing', 'validating', 'publishing'].includes(String(current.status)) ) {
         const progressRepo = await readRepository(this.store, String(task.repository_id));
