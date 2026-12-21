@@ -81,7 +81,7 @@ flowchart LR
 - **授权**：读取 `tasks.read`；组件与角色配置 `config.write`；Owner 首次指定仅限不受限的平台管理员（`platform.manage`），之后仅限平台管理员或仍在任的 Owner，项目管理员不能把自己指定为 Owner。全部在服务端、事务内复核。
 - **并发**：每个写接口先 `INSERT … ON CONFLICT DO NOTHING` 再 `SELECT … FOR UPDATE` 锁住项目的版本行，版本不匹配即 `409`；一次写入只产生一个新版本，审计记录操作者、项目与版本号。
 
-## 6. 决策投影与授权边界（`src/decisions/`、`db/migrations/control/0056_decision_items.sql`）
+## 6. 决策投影与授权边界（`src/decisions/`、`db/migrations/control/0068_decision_items.sql`）
 
 事项（item）是「一个来源此刻在等谁决定什么」的持久投影。路由仍然只解释归属：权限只来自 `scoped_grants` 与 `ActorContext`，职责与指派都不进 `IdentityDirectory` 快照，读取时直接查 PostgreSQL、不跨请求缓存。
 
