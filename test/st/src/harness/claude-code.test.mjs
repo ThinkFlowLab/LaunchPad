@@ -13,6 +13,7 @@ import { roleApi } from '../../../../dist/roles/api.js';
 import { resolveRole, roleConfiguration, saveConfiguration } from '../../../../dist/roles/definition.js';
 import { instanceUsage, revokeRunTokens } from '../../../../dist/roles/role-run.js';
 import { claudeCodeRuntime, ClaudeJsonStream } from '../../../../dist/harness/claude-code-protocol.js';
+import { LocalRunnerWorker } from '../../../../dist/projects/local-runner-worker.js';
 import { claudeBinary } from '../../../../dist/harness/claude-code.js';
 import { contentHash } from '../../../../dist/roles/protocol.js';
 import { claudeFixture, tool, model } from '../../../fixtures/claude-code-fixture.mjs';
@@ -20,6 +21,56 @@ import { seed } from '../../../fixtures/store.mjs';
 import { copyGet, copyAll } from '../../../fixtures/identity-copies.mjs';
 
 export { claudeFixture };
+
+test('finish rechecks usage when the mailbox request arrives a poll before its stdout', { timeout: 30_000 }, async t => {
+  const f = await claudeFixture(t);
+  const prepared = await roleRuns.prepare(f.spec, 'dev', undefined, 'claude_code');
+  const { wrapped } = prepared;
+  const parsed = Promise.withResolvers();
+  const { guard, onHarnessEvent, onExternalUsage } = wrapped;
+  const { validate } = wrapped.finish;
+  const { execute } = LocalRunnerWorker.prototype;
+  let held = false, validating = false, observed = false, reported = 0, checked = false;
+
+  // The runner reads stdout before scanning the mailbox. After the first tool reply,
+  // hold the cursor until finish validation starts, then read the pending frame.
+  t.mock.method(LocalRunnerWorker.prototype, 'execute', async function (input, timeout) {
+    if (input.type === 'workspace_agent_tool') held = true;
+    const reply = await execute.call(this, input, timeout);
+    if (held && !validating && input.type === 'workspace_harness_poll' && reply.ok) {
+      return { ...reply, result: { ...reply.result, stdout_base64: '', next_offset: input.offset } };
+    }
+    return reply;
+  });
+  wrapped.finish.validate = async (...args) => {
+    const result = await validate(...args);
+    validating = true;
+    await parsed.promise;
+    return result;
+  };
+  wrapped.onHarnessEvent = event => {
+    if (event.type === 'tool' && event.phase === 'started' && event.name === 'mcp__bot__finish') {
+      assert.ok(validating);
+      observed = true;
+      parsed.resolve();
+    }
+    onHarnessEvent(event);
+  };
+  wrapped.onExternalUsage = usage => {
+    reported = usage.model_requests;
+    onExternalUsage(usage);
+  };
+  wrapped.guard = async () => {
+    if (observed) {
+      assert.equal(reported, 2, 'the final guard must include the newly parsed finish response');
+      checked = true;
+    }
+    await guard();
+  };
+  const result = await roleRuns.collect(await roleRuns.start(prepared));
+  assert.ok(checked);
+  assert.equal(result.result.summary, 'read through gateway');
+});
 
 test('Claude Code protocol fixture: seven RoleRun operations, container stdio MCP + relay, exact resume and cumulative usage', async t => {
   const f = await claudeFixture(t);

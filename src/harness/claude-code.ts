@@ -512,6 +512,16 @@ export async function runClaudeCode<T>(
   // Parse frames synchronously but reconcile their usage in order. The poll awaits this chain before
   // checking the budget or dispatching tools, so a failed lookup must propagate to the poll as well.
   let usageReported: Promise<void> = Promise.resolve();
+  // A mailbox tool can still be validating its submission when another poll parses
+  // stdout. Its next guard must also see any usage queued while it was waiting.
+  const guardAfterUsage = async () => {
+    let pending: Promise<void>;
+    do {
+      pending = usageReported;
+      await pending;
+    } while (pending !== usageReported);
+    await spec.guard();
+  };
 
   const reportProvisionalUsage = (messageId: string, final?: ClaudeUsage | null) => {
     const snapshot: ExternalUsage = {
@@ -697,7 +707,7 @@ export async function runClaudeCode<T>(
 
   try {
     return await withContainerHarnessSession(
-      spec,
+      { ...spec, guard: guardAfterUsage },
       {
         cli: 'claude_code',
         ...(prepared.modelSource ? { modelSource: prepared.modelSource } : {}),
@@ -769,8 +779,7 @@ export async function runClaudeCode<T>(
         } catch (err) {
           throw err;
         }
-        await usageReported;
-        await spec.guard();
+        await guardAfterUsage();
         if (signal.aborted) throw signal.reason;
 
         emit({
