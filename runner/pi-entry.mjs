@@ -8,6 +8,7 @@ import {piSessionDirectory,dropOtherSessions,prepareSessionDirectory} from './se
 import {randomBytes} from 'node:crypto';
 import {compact,createAgentSession,createExtensionRuntime,DefaultResourceLoader,createBashTool,createCodingTools,ModelRuntime,SessionManager,SettingsManager,estimateTokens} from '@earendil-works/pi-coding-agent';
 import {workspace as runnerWorkspace,notSelected} from './workspace.mjs';
+import {ephemeralNoteArtifact,extractProjectNoteRelativePath} from './note-path.mjs';
 import {commandOptions} from './command-policy.mjs';
 import {startModelBridge} from './model-relay.mjs';
 import {toolCapabilityError,platformWrites} from './capabilities.mjs';
@@ -182,9 +183,12 @@ try{
       else if(name==='read_tool_result')result=await repositoryTool(name,args,signal);
       else if(name==='read_file')result=await workspace({type:'workspace_read',workspace_id:cfg.workspace_id,path:args.path},signal);
       else if(name==='write_file'){
-        const note=typeof args.path==='string'&&args.path.startsWith('../notes/');
-        try{const text=note?secrets.text(String(args.content)):args.content;const data=Buffer.from(text);if(!note&&data.length>48000)throw new Error('file_too_large');result=await workspace({type:'workspace_write',workspace_id:cfg.workspace_id,path:args.path,base64:data.toString('base64'),offset:0,final:true,mode:'100644'},signal);}
-        catch(error){result={error:String(error.message)};}
+        const noteRel=extractProjectNoteRelativePath(args.path);
+        const note=noteRel!==null;
+        const blocked=note?ephemeralNoteArtifact(noteRel):null;
+        if(blocked){result={error:blocked.code,reason:blocked.reason,message:blocked.message};}
+        else try{const text=note?secrets.text(String(args.content)):args.content;const data=Buffer.from(text);if(!note&&data.length>48000)throw new Error('file_too_large');result=await workspace({type:'workspace_write',workspace_id:cfg.workspace_id,path:args.path,base64:data.toString('base64'),offset:0,final:true,mode:'100644'},signal);}
+        catch(error){result={error:String(error.code||error.message),...(error.detail?{message:String(error.detail)}:{})};}
       }else if(name==='run_command'){
         const policy=cfg.command_timeout??{default_seconds:null,max_seconds:600};
         const options=commandOptions(args,policy.default_seconds,policy.max_seconds);

@@ -296,3 +296,51 @@ test('#1278 manager file-tree quarantines unreadable files on list and returns 5
     await chmod(lockedPath, 0o600).catch(() => {});
   }
 });
+
+test('ephemeral process artifacts are blocked on all project-notes write paths while pre-existing legacy files remain readable and deletable', async t => {
+  const f = await managerFixture(t), h = await harness(t, f.manager), { admin } = await setup(h), a = await account(admin);
+  await repository(admin, a.id, '101');
+  const notesRoot = join(f.projects.notesRoot, '101');
+  const tasksDir = join(f.root, 'tasks');
+  const wsId = id();
+  await workspace({ type: 'workspace_init', workspace_id: wsId }, tasksDir, undefined, notesRoot);
+
+  const blockedNames = ['pr-1333-body.md', 'issue-228-pr-body.md', 'comment-patch.json', 'shot.png', 'capture.mjs', 'ci-run.log'];
+  for (const name of blockedNames) {
+    // 1. Runner workspace_write (../notes/ and symlinked path) rejects ephemeral artifacts.
+    await assert.rejects(
+      workspace({ type: 'workspace_write', workspace_id: wsId, path: '../notes/' + name, base64: Buffer.from('draft').toString('base64'), offset: 0, final: true, mode: '100644' }, tasksDir, undefined, notesRoot),
+      err => err.code === 'ephemeral_note_artifact_forbidden' || /ephemeral_note_artifact_forbidden/.test(err.message),
+      `workspace_write must reject ${name}`,
+    );
+    // 2. Control-plane knowledge-files POST rejects ephemeral artifacts.
+    const postRes = await admin('/api/repositories/101/knowledge-files', 'POST', { name, content: 'draft' });
+    assert.equal(postRes.status, 400, `POST knowledge-files must reject ${name}`);
+    assert.equal(postRes.value.error, 'ephemeral_note_artifact_forbidden');
+    // 3. Legacy /notes/:name PUT rejects ephemeral artifacts.
+    const putRes = await admin('/api/repositories/101/notes/' + encodeURIComponent(name), 'PUT', { content: 'draft' });
+    assert.equal(putRes.status, 400, `PUT /notes/${name} must reject ${name}`);
+    assert.equal(putRes.value.error, 'ephemeral_note_artifact_forbidden');
+  }
+
+  // Moving a durable note onto an ephemeral artifact destination is also rejected.
+  const durable = (await admin('/api/repositories/101/knowledge-files', 'POST', { name: 'guides.md', content: '# Guides' })).value.file;
+  const moveRes = await admin(`/api/repositories/101/knowledge-files/${encodeURIComponent(durable.id)}/move`, 'POST', {
+    path: 'pr-1333-body.md',
+    expected_revision: 1,
+  });
+  assert.equal(moveRes.status, 400);
+  assert.equal(moveRes.value.error, 'ephemeral_note_artifact_forbidden');
+
+  // Backward compatibility: pre-existing legacy drafts/payloads/images already on disk stay readable and deletable!
+  await writeFile(join(notesRoot, 'pr-1333-body.md'), 'Legacy round-1 draft');
+  await writeFile(join(notesRoot, 'comment-patch.json'), '{"body":"legacy"}');
+  const listed = (await admin('/api/repositories/101/knowledge-files?recursive=1')).value.files;
+  const legacyDraft = listed.find(file => file.path === 'pr-1333-body.md');
+  const legacyPatch = listed.find(file => file.path === 'comment-patch.json');
+  assert.ok(legacyDraft && legacyPatch, 'pre-existing legacy files remain listable');
+  assert.equal((await admin(`/api/repositories/101/knowledge-files/${encodeURIComponent(legacyDraft.id)}`)).value.file.content, 'Legacy round-1 draft');
+  assert.equal((await workspace({ type: 'workspace_read', workspace_id: wsId, path: '../notes/pr-1333-body.md' }, tasksDir, undefined, notesRoot)).content, 'Legacy round-1 draft');
+  assert.equal((await admin(`/api/repositories/101/knowledge-files/${encodeURIComponent(legacyDraft.id)}`, 'DELETE', { expected_revision: legacyDraft.revision })).status, 200);
+  assert.equal((await admin('/api/repositories/101/notes/' + encodeURIComponent('comment-patch.json'), 'DELETE', {})).status, 200);
+});

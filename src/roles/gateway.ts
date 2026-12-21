@@ -26,7 +26,7 @@ export const gatewayTools = [
   tool('list_task_records', 'List references (type and ref, no bodies) of this task\'s durable records, newest first. Expand one with read_task_record.', { types: { type: 'array', items: { type: 'string' } }, before: { type: 'integer' }, limit: { type: 'integer' } }),
   tool('search_knowledge', 'Search this project\'s shared notes in ../notes/ by filename, path or content. Previews are not proof; read the exact revision before relying on it.', { query: { type: 'string' }, path: { type: 'string' }, offset: { type: 'integer' }, limit: { type: 'integer' } }),
   tool('read_knowledge', 'Read one exact project note file revision from ../notes/ by file id or path.', { id: { type: 'string' }, revision: { type: 'integer' }, offset: { type: 'integer' } }, ['id']),
-  tool('propose_experience', 'Save a shared project note in ../notes/ with its evidence references. It does not publish to GitHub or finish this task.', { key: { type: 'string' }, path: { type: 'string' }, body: { type: 'string' }, evidence: { type: 'array', items: { type: 'string' } }, request_id: { type: 'string' } }, ['key', 'body', 'evidence'])
+  tool('propose_experience', 'Save a durable shared project note in ../notes/ with its evidence references (never write ephemeral PR/comment drafts, JSON payloads, raw logs, scripts, or images into ../notes/). It does not publish to GitHub or finish this task.', { key: { type: 'string' }, path: { type: 'string' }, body: { type: 'string' }, evidence: { type: 'array', items: { type: 'string' } }, request_id: { type: 'string' } }, ['key', 'body', 'evidence'])
 ];
 export const gatewayToolNames = gatewayTools.map(t => t.function.name);
 // The resource-tool aliases used by flat permissions.

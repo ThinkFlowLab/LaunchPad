@@ -4,6 +4,70 @@ import { constants } from 'node:fs';
 // A name is one path component. Besides the separators it may not carry a control character: NUL already, and now the
 // rest of C0, DEL, the C1 range and the two line separators, which no reader of the catalog can show or round-trip.
 const controlCharacter = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
+const FORBIDDEN_NOTE_BINARY_OR_LOG_EXT = /\.(?:png|jpe?g|gif|webp|bmp|ico|tiff?|avif|heic|heif|mp4|webm|mov|avi|mkv|m4v|mp3|wav|ogg|m4a|flac|pdf|zip|tar|gz|tgz|bz2|xz|7z|rar|wasm|exe|dll|so|dylib|bin|dmg|deb|rpm|apk|log|out|err|patch|diff|tmp|temp|bak|orig|swp)$/i;
+const FORBIDDEN_NOTE_SCRIPT_EXT = /\.(?:sh|bash|zsh|ps1|bat|cmd|py|js|mjs|cjs|ts|tsx|jsx)$/i;
+const EPHEMERAL_NOTE_DRAFT_NAME = new RegExp([
+  '^(?:pr|pull[_-]?request|issue|review|comment)[_-](?:\\d+[_-])?(?:pr[_-])?(?:body|draft|patch|payload)(?:$|[._-])',
+  '^(?:pr|pull[_-]?request|issue)[_-]\\d+[_-](?:comment|reply|description|review|summary)(?:$|[._-])',
+  '(?:^|[_-])(?:pr|issue|review|comment)[_-](?:body|patch|payload)(?:$|[._-])',
+  '^(?:api|github|graphql|webhook)[_-](?:patch|payload|body|request|response)(?:$|[._-])',
+  '^evidence\\.json$',
+].join('|'), 'i');
+
+export function extractProjectNoteRelativePath(value) {
+  if (typeof value !== 'string') return null;
+  if (value.startsWith('../notes/')) return value.slice('../notes/'.length);
+  if (value.startsWith('/workspace/project-notes/')) return value.slice('/workspace/project-notes/'.length);
+  return null;
+}
+
+/**
+ * Detects obvious ephemeral task artifacts (PR/Issue/review/comment drafts, API JSON payloads, raw logs/diffs,
+ * temporary scripts, binary media/archives, or `.tmp/` scratch paths) that must NOT be written into `../notes/`.
+ * Enforced ONLY on write/create/move-destination paths so pre-existing historical files remain readable and deletable.
+ */
+export function ephemeralNoteArtifact(value) {
+  if (typeof value !== 'string' || !value) return null;
+  const parts = value.split('/').filter(Boolean);
+  if (!parts.length) return null;
+  if (parts.some(part => part.toLowerCase() === '.tmp')) {
+    return {
+      code: 'ephemeral_note_artifact_forbidden',
+      reason: 'tmp_directory',
+      message: '../notes/ is reserved for durable project knowledge; do not place .tmp/ scratch files inside ../notes/. Put temporary task files in the worktree .tmp/ directory or /tmp/ instead.',
+    };
+  }
+  const base = parts.at(-1);
+  if (FORBIDDEN_NOTE_BINARY_OR_LOG_EXT.test(base)) {
+    return {
+      code: 'ephemeral_note_artifact_forbidden',
+      reason: 'forbidden_extension',
+      message: '../notes/ is reserved for durable UTF-8 text/Markdown project knowledge; do not write binary images/media, archives, raw logs, diffs, or temp files into ../notes/. Put ephemeral task artifacts in the worktree .tmp/ directory or /tmp/ instead.',
+    };
+  }
+  if (FORBIDDEN_NOTE_SCRIPT_EXT.test(base)) {
+    return {
+      code: 'ephemeral_note_artifact_forbidden',
+      reason: 'script_artifact',
+      message: '../notes/ is reserved for durable text/Markdown project notes, not temporary or executable scripts (such as screenshot or verification scripts). Put temporary scripts in the worktree .tmp/ directory or /tmp/ instead.',
+    };
+  }
+  if (EPHEMERAL_NOTE_DRAFT_NAME.test(base)) {
+    return {
+      code: 'ephemeral_note_artifact_forbidden',
+      reason: 'ephemeral_draft',
+      message: '../notes/ is reserved for durable, verified project knowledge; do not write one-off PR/Issue/review/comment drafts or JSON payloads (such as pr-*-body.md, issue-*-pr-body*.md, or comment-patch.json) into ../notes/. Put temporary drafts and payloads in the worktree .tmp/ directory or /tmp/ instead.',
+    };
+  }
+  return null;
+}
+
+export function assertDurableNoteWritePath(value) {
+  const blocked = ephemeralNoteArtifact(value);
+  if (blocked) {
+    throw Object.assign(new Error(blocked.code), { status: 400, code: blocked.code, detail: blocked.message, reason: blocked.reason });
+  }
+}
 export function noteComponent(value) {
   if (typeof value !== 'string' || !value || value.includes('/') || value.includes('\\') || controlCharacter.test(value) || ['.', '..', '.git'].includes(value.toLowerCase()) || value.startsWith('.write-') || value.startsWith('.expired-') || value.startsWith('.sync-')) throw new Error('invalid_note_name');
   return value;

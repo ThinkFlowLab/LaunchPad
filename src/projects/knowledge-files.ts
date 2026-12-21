@@ -1,5 +1,6 @@
 import type { Store } from '../storage/database.js';
 import type { Manager } from './service.js';
+import { ephemeralNoteArtifact } from '../../runner/note-path.mjs';
 import { repository, type Actor } from '../app/auth.js';
 import { configuredRedactor } from '../core/redaction.js';
 import { fail, fields, type Json } from '../core/security.js';
@@ -85,6 +86,8 @@ export async function knowledgeFilesApi(store: Store, manager: Manager | undefin
       if (input.name !== undefined && (typeof input.name !== 'string' || controlCharacter.test(input.name))) fail(400, 'invalid_note_name');
       const path = filePath(input.path ?? input.name);
       if (input.name !== undefined && path.includes('/')) fail(400, 'invalid_note_name');
+      const blocked = ephemeralNoteArtifact(path);
+      if (blocked) fail(400, blocked.code, input.name !== undefined ? 'name' : 'path', { reason: blocked.reason, message: blocked.message });
       if (typeof input.content !== 'string') return fail(400, 'invalid_note_content');
       const content = configuredRedactor(store).text(input.content);
       const file = await call('POST', '', { path, content, actor: 'user:' + access.actor.principal_id });
@@ -100,7 +103,11 @@ export async function knowledgeFilesApi(store: Store, manager: Manager | undefin
   if (method !== 'GET') {
     fields(input, operation === 'move' ? ['path', 'expected_revision'] : operation === 'restore' ? ['revision', 'expected_revision'] : method === 'DELETE' ? ['expected_revision'] : ['content', 'expected_revision']);
     if (!Number.isSafeInteger(input.expected_revision) || Number(input.expected_revision) < 1) fail(400, 'invalid_note_revision');
-    if (operation === 'move') filePath(input.path);
+    if (operation === 'move') {
+      const moveTarget = filePath(input.path);
+      const blocked = ephemeralNoteArtifact(moveTarget);
+      if (blocked) fail(400, blocked.code, 'path', { reason: blocked.reason, message: blocked.message });
+    }
   }
   if (!physicalId(id)) return fail(404, 'note_not_found');
   const path = '/' + encodeURIComponent(id);

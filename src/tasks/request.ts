@@ -59,6 +59,7 @@ import {
 import { roundHistoryFloor } from '../roles/nomination.js';
 import { autoMergePolicy, mergeBoundary } from '../github/merge-policy.js';
 import { memoryTools, memoryTool } from '../memory/project.js';
+import { ephemeralNoteArtifact, extractProjectNoteRelativePath } from '../../runner/note-path.mjs';
 import { traceEvent, traceSnapshot, retainedTextArtifact } from './trace.js';
 import { relatedDeliveryIndex, relatedDeliveries, relatedArtifactTool, readRelatedArtifact } from './related.js';
 import { observation, boundedCandidate } from './evidence.js';
@@ -2185,6 +2186,9 @@ export async function runRequest(
             }
             if (name === 'write_file') {
               if (!validWorkspaceToolPath(args?.path)) return { error: 'invalid_artifact_path', message: 'Use a repository-relative path, ../notes/<file>, /workspace/... or /tmp/...' };
+              const noteRel = extractProjectNoteRelativePath(args?.path);
+              const blocked = noteRel !== null ? ephemeralNoteArtifact(noteRel) : null;
+              if (blocked) return { error: blocked.code, reason: blocked.reason, message: blocked.message };
               if (typeof args?.content !== 'string') return { error: 'invalid_artifact_content' };
             }
             if (name === 'run_command' && (typeof args?.command !== 'string' || !args.command.trim())) return { error: 'invalid_command' };

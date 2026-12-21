@@ -17,6 +17,7 @@ import { activeProjectToolRevision } from './tools.js';
 import { recentProjectLogs } from './recent-logs.js';
 import { ensureProjectSkillScope, resolveSkillStoreRoot } from '../roles/skill-store.js';
 import { MAX_CLI_CONFIG_BYTES } from '../../runner/cli-config.mjs';
+import { ephemeralNoteArtifact } from '../../runner/note-path.mjs';
 import { isRepositoryNodeClaimable, LOCAL_NODE_ID, recordOperationNodeBinding, repositoryNodesClaimable } from '../cluster/storage.js';
 import { clusterSql } from '../cluster/repo.js';
 import { clusterView } from '../cluster/view.js';
@@ -561,6 +562,8 @@ export class ProjectService {
     if (!['GET','PUT','DELETE'].includes(method) || method !== 'GET' && !name) fail(404, 'not_found');
     fields(input, method === 'PUT' ? ['content'] : []);
     if (method === 'PUT') {
+      const blocked = ephemeralNoteArtifact(name);
+      if (blocked) fail(400, blocked.code, 'name', { reason: blocked.reason, message: blocked.message });
       const content = input.content;
       if (typeof content !== 'string') return fail(400, 'invalid_note_content');
     }

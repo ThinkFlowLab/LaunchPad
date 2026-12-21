@@ -52,6 +52,11 @@ import {
   projectConsolidationTools,
   type ConsolidationMutationTracker,
 } from './consolidation-tools.js';
+import {
+  AssistantMemoryStaging,
+  ProjectNotesStaging,
+  type ConsolidationStagingHandle,
+} from './consolidation-staging.js';
 import { executeSubmitFeedback, feedbackGuidance, isFeedbackEnabled, SUBMIT_FEEDBACK_TOOL_NAME, submitFeedbackTool } from '../feedback/tool.js';
 import { RecentToolTracker } from '../feedback/snapshot.js';
 import { channelAll, channelGet } from '../channels/repo.js';
@@ -230,7 +235,7 @@ function scopeKey(kind: ConsolidationScopeKind, id: string): string {
  * - Zero external side effects (no Feishu messages, no GitHub writes, no user schedules).
  */
 export class MemoryConsolidationService {
-  readonly active = new Map<string, { runId: string; controller: AbortController; promise: Promise<ConsolidationRunRow | null> }>();
+  readonly active = new Map<string, { runId: string; controller: AbortController; promise: Promise<ConsolidationRunRow | null>; pendingCount: () => number }>();
   private timer?: ReturnType<typeof setInterval>;
   private first?: ReturnType<typeof setTimeout>;
   private stopped = false;
@@ -284,9 +289,11 @@ export class MemoryConsolidationService {
       entry.controller.abort(new TaskError('consolidation_cancelled', 'cancelled'));
     }
     if (current) {
+      const discarded = entry?.pendingCount?.() ?? 0;
       const updated = await finishConsolidationRun(this.deps.store, current.id, {
         status: 'cancelled',
         error_code: 'consolidation_cancelled',
+        ...(discarded > 0 ? { error_detail: `已手动停止本轮记忆整理（已丢弃 ${discarded} 项未提交暂存变更，正式笔记未被修改）。` } : {}),
         finished_at: new Date(this.now()).toISOString(),
       });
       return { stopped: true, run: updated };
@@ -469,7 +476,9 @@ export class MemoryConsolidationService {
   private startExecution(run: ConsolidationRunRow, model: RuntimeModel): void {
     const key = scopeKey(run.scope_kind, run.scope_id);
     const controller = new AbortController();
-    const promise = this.executeRun(run, model, controller.signal)
+    let activeStaging: ConsolidationStagingHandle | undefined;
+    const bindStaging = (handle: ConsolidationStagingHandle) => { activeStaging = handle; };
+    const promise = this.executeRun(run, model, controller.signal, bindStaging)
       .catch(error => {
         console.error(`[memory-consolidation] unhandled failure for ${key}:`, error instanceof Error ? error.message : error);
         return null;
@@ -477,14 +486,24 @@ export class MemoryConsolidationService {
       .finally(() => {
         if (this.active.get(key)?.runId === run.id) this.active.delete(key);
       });
-    this.active.set(key, { runId: run.id, controller, promise });
+    this.active.set(key, { runId: run.id, controller, promise, pendingCount: () => activeStaging?.pendingCount() ?? 0 });
   }
 
-  private async executeRun(run: ConsolidationRunRow, model: RuntimeModel, signal: AbortSignal): Promise<ConsolidationRunRow | null> {
+  private async executeRun(
+    run: ConsolidationRunRow,
+    model: RuntimeModel,
+    signal: AbortSignal,
+    bindStaging: (handle: ConsolidationStagingHandle) => void,
+  ): Promise<ConsolidationRunRow | null> {
     const { store } = this.deps;
     const mutations = createMutationTracker();
     const redactor = new Redactor();
     redactor.add(model.key);
+    let currentStaging: ConsolidationStagingHandle | undefined;
+    const registerStaging = (handle: ConsolidationStagingHandle) => {
+      currentStaging = handle;
+      bindStaging(handle);
+    };
 
     const checkBase = async () => {
       if (this.stopped || signal.aborted) fail(409, 'consolidation_cancelled');
@@ -494,10 +513,10 @@ export class MemoryConsolidationService {
 
     try {
       const submission = run.scope_kind === 'project'
-        ? await this.runProject(run, model, signal, redactor, checkBase, mutations)
+        ? await this.runProject(run, model, signal, redactor, checkBase, mutations, registerStaging)
         : run.scope_kind === 'group_assistant'
-          ? await this.runGroup(run, model, signal, redactor, checkBase, mutations)
-          : await this.runPersonal(run, model, signal, redactor, checkBase, mutations);
+          ? await this.runGroup(run, model, signal, redactor, checkBase, mutations, registerStaging)
+          : await this.runPersonal(run, model, signal, redactor, checkBase, mutations, registerStaging);
 
       // Final guard check before recording completed state
       await checkBase();
@@ -515,11 +534,24 @@ export class MemoryConsolidationService {
       if (!existing || existing.status === 'cancelled') return null;
       const code = error instanceof HttpError || error instanceof TaskError
         ? error.code
-        : 'consolidation_failed';
+        : typeof (error as { code?: unknown })?.code === 'string' && /^[a-z0-9_]+$/.test(String((error as { code?: unknown }).code))
+          ? String((error as { code?: unknown }).code)
+          : 'consolidation_failed';
       const cancelled = code === 'consolidation_cancelled' || code === 'consolidation_stopped' || code === 'harness_cancelled' || signal.aborted;
-      const rawDetail = error instanceof TaskError && error.detail
+      const httpDetail = error instanceof HttpError && error.detail
+        ? (typeof error.detail === 'string'
+          ? error.detail
+          : typeof (error.detail as { message?: unknown })?.message === 'string'
+            ? String((error.detail as { message?: unknown }).message)
+            : '')
+        : '';
+      const baseDetail = error instanceof TaskError && error.detail
         ? error.detail
-        : error instanceof Error ? error.message : String(error);
+        : httpDetail || (error instanceof Error ? error.message : String(error));
+      const discarded = currentStaging?.pendingCount() ?? 0;
+      const rawDetail = discarded > 0 && !baseDetail.includes('已丢弃') && !baseDetail.toLowerCase().includes('discarded')
+        ? `${baseDetail ? baseDetail + ' ' : ''}（已丢弃 ${discarded} 项未提交暂存变更，正式笔记未被修改）`
+        : baseDetail;
       const detail = configuredRedactor(store).text(redactor.text(rawDetail)).slice(0, 1000);
       return await finishConsolidationRun(store, run.id, {
         status: cancelled ? 'cancelled' : 'failed',
@@ -627,6 +659,7 @@ export class MemoryConsolidationService {
     tenantId: string;
     principalRef: string;
     environmentProfile: 'workspace' | 'assistant';
+    staging: ConsolidationStagingHandle;
   }): Promise<ConsolidationSubmission> {
     const { store } = this.deps;
     const driver = roleHarness('pi');
@@ -664,9 +697,14 @@ export class MemoryConsolidationService {
         name: 'finish_consolidation',
         validate: args => validateSubmission(args),
       },
-      onTurnEnd: turn => ({
-        summary: turn.text.trim() ? turn.text.trim().slice(0, 4000) : 'Memory consolidation pass completed.',
-      }),
+      onTurnEnd: turn => {
+        if (input.staging.hasPending()) {
+          stop('consolidation_not_finished', 'failed', '记忆整理会话未调用 finish_consolidation 收口，已丢弃全部暂存变更，正式笔记未被修改。');
+        }
+        return {
+          summary: turn.text.trim() ? turn.text.trim().slice(0, 4000) : 'Memory consolidation pass completed.',
+        };
+      },
       roleWorkspace: input.workspace,
       harnessAccess: {
         workspace: 'none',
@@ -747,6 +785,7 @@ export class MemoryConsolidationService {
     redactor: Redactor,
     checkBase: () => Promise<void>,
     mutations: ConsolidationMutationTracker,
+    registerStaging: (handle: ConsolidationStagingHandle) => void,
   ): Promise<ConsolidationSubmission> {
     const { store, manager, projects } = this.deps;
     const repoId = run.scope_id;
@@ -793,10 +832,12 @@ export class MemoryConsolidationService {
         total_historical_tasks: taskCount,
         total_dispatch_threads: threadCount,
       },
-      instruction: 'Inspect all existing project notes and freely explore full historical tasks, task records/traces/logs, and dispatch threads using the offered tools. Consolidate durable knowledge, resolve contradictions, remove obsolete or redundant files, maintain INDEX.md, and call finish_consolidation when done.',
+      instruction: 'Inspect all existing project notes and freely explore full historical tasks, task records/traces/logs, and dispatch threads using the offered tools. Before writing any normative claim about human reviewer/maintainer acceptance, preferences, or rule exemptions, verify the actual human review text in historical records and cite date, PR/Issue number, and record ref; delete unverified leftover drafts/scripts directly instead of promoting them. All edits/moves/deletes are staged and committed atomically only when you call finish_consolidation.',
     });
 
-    const baseExecute = createProjectConsolidationExecutor({ store, manager, repositoryId: repoId, runId: run.id, guard, mutations });
+    const staging = new ProjectNotesStaging({ store, manager, repositoryId: repoId, runId: run.id, guard, mutations });
+    registerStaging(staging);
+    const baseExecute = createProjectConsolidationExecutor({ store, manager, repositoryId: repoId, runId: run.id, guard, mutations, staging });
     const { system, tools, execute } = this.withFeedback({
       run, model, system: baseSystem, tools: projectConsolidationTools, execute: baseExecute, redactor,
       repositoryId: repoId, repositoryFullName: String(repo.full_name),
@@ -805,10 +846,12 @@ export class MemoryConsolidationService {
     });
 
     if (this.deps.runner) {
-      return await this.deps.runner({
+      const submission = await this.deps.runner({
         run, scope_kind: 'project', scope_id: repoId, model, system, prompt,
         tools, execute, guard, signal, mutations,
       });
+      await staging.commit();
+      return submission;
     }
 
     let env = await manager.call('GET', '/v1/projects/' + repoId);
@@ -833,7 +876,7 @@ export class MemoryConsolidationService {
       // Lightweight workspace_init ONLY — mounts ../notes/ without checking out any git worktree!
       const init = await workspace.call('consolidation-init:' + randomId(), { type: 'workspace_init' });
       if (init?.error) stop('controller_workspace_unavailable', 'waiting_environment', '初始化项目记忆整理工作区失败。');
-      return await this.runPiSession({
+      const submission = await this.runPiSession({
         run, model, system, prompt, tools, execute, guard, signal, redactor,
         workspace,
         resultOwner: () => projectResultOwner(repoId),
@@ -842,7 +885,10 @@ export class MemoryConsolidationService {
         tenantId: String(repo.owner_id ?? 'project'),
         principalRef: 'system:memory-consolidation',
         environmentProfile: 'workspace',
+        staging,
       });
+      await staging.commit();
+      return submission;
     } finally {
       await workspace.release(false).catch(() => {});
     }
@@ -855,6 +901,7 @@ export class MemoryConsolidationService {
     redactor: Redactor,
     checkBase: () => Promise<void>,
     mutations: ConsolidationMutationTracker,
+    registerStaging: (handle: ConsolidationStagingHandle) => void,
   ): Promise<ConsolidationSubmission> {
     const { store, manager, channels, assistants } = this.deps;
     if (!channels) return fail(503, 'channels_unavailable');
@@ -930,7 +977,7 @@ export class MemoryConsolidationService {
         total_own_tasks: ownTaskCount,
         reachable_projects: channels.serviceBindings.reach(binding).projects.map(p => p.full_name),
       },
-      instruction: 'Inspect all existing files under ~/memory/ and freely explore structured topic summaries (read_conversation_summary, filterable by time/participant/keyword), raw group messages (search_conversation_history / read_conversation_message), cached members, own tasks, and authorized project context using the offered tools. Consolidate durable group preferences and facts into ~/memory/, remove redundant or obsolete files, maintain ~/memory/INDEX.md, and call finish_consolidation when done.',
+      instruction: 'Inspect all existing files under ~/memory/ and freely explore structured topic summaries (read_conversation_summary, filterable by time/participant/keyword), raw group messages (search_conversation_history / read_conversation_message), cached members, own tasks, and authorized project context using the offered tools. Verify normative claims about human decisions or preferences against original messages/records and cite date and source ref; delete unverified scratchpads directly instead of promoting them. All edits/deletes are staged and committed atomically only when you call finish_consolidation.',
     });
 
     let computer: ReturnType<AssistantComputerService['turn']> | undefined;
@@ -948,10 +995,13 @@ export class MemoryConsolidationService {
       });
     }
 
+    const homeAccessor = { homes, ownerId: ownerKey, generation: initialGeneration, directory: prepared.directory, mode: prepared.mode, ...(computer ? { computer } : {}) };
+    const staging = new AssistantMemoryStaging({ store, home: homeAccessor, guard, mutations });
+    registerStaging(staging);
     const baseExecute = createGroupConsolidationExecutor({
       store, manager, channels, chat, binding, fence: initialFence,
-      home: { homes, ownerId: ownerKey, generation: initialGeneration, directory: prepared.directory, mode: prepared.mode, ...(computer ? { computer } : {}) },
-      guard, mutations,
+      home: homeAccessor,
+      guard, mutations, staging,
     });
     const { system, tools, execute } = this.withFeedback({
       run, model, system: baseSystem, tools: baseTools, execute: baseExecute, redactor,
@@ -962,10 +1012,12 @@ export class MemoryConsolidationService {
 
     if (this.deps.runner) {
       try {
-        return await this.deps.runner({
+        const submission = await this.deps.runner({
           run, scope_kind: 'group_assistant', scope_id: chatId, model, system, prompt,
           tools, execute, guard, signal, mutations,
         });
+        await staging.commit();
+        return submission;
       } finally {
         await homes.measure(ownerKey).catch(() => {});
       }
@@ -986,7 +1038,7 @@ export class MemoryConsolidationService {
     let workspace: Workspace | undefined;
     try {
       workspace = await activeComputer.sessionWorkspace(taskRow, workspaceId, redactor, () => {});
-      return await this.runPiSession({
+      const submission = await this.runPiSession({
         run, model, system, prompt, tools, execute, guard, signal, redactor,
         workspace,
         resultOwner: () => assistantResultOwner(ownerKey),
@@ -995,7 +1047,10 @@ export class MemoryConsolidationService {
         tenantId: String(chat.installation_tenant ?? 'service'),
         principalRef: `service:${groupAssistant}`,
         environmentProfile: 'assistant',
+        staging,
       });
+      await staging.commit();
+      return submission;
     } finally {
       await workspace?.release(false).catch(() => {});
       await activeComputer.close(await channels.serviceBindings.fence(chatId) !== initialFence).catch(() => {});
@@ -1010,6 +1065,7 @@ export class MemoryConsolidationService {
     redactor: Redactor,
     checkBase: () => Promise<void>,
     mutations: ConsolidationMutationTracker,
+    registerStaging: (handle: ConsolidationStagingHandle) => void,
   ): Promise<ConsolidationSubmission> {
     const { store, manager, management, channels, assistants } = this.deps;
     const homes = assistants?.homes;
@@ -1066,7 +1122,7 @@ export class MemoryConsolidationService {
         bound_feishu_private_chats: privateChats.map(c => ({ chat_id: c.id, app_name: c.app_name || '', tenant_name: c.tenant_name || '' })),
         accessible_projects: management.projects(actor).length,
       },
-      instruction: 'Inspect all existing files under ~/memory/ and freely explore all your Web management conversations, bound Feishu private chat history, own tasks, and authorized projects using the offered tools. Consolidate durable personal working preferences, recurring project context, and lessons into ~/memory/, remove redundant or obsolete files, maintain ~/memory/INDEX.md, and call finish_consolidation when done.',
+      instruction: 'Inspect all existing files under ~/memory/ and freely explore all your Web management conversations, bound Feishu private chat history, own tasks, and authorized projects using the offered tools. Verify normative claims about human decisions or preferences against original messages/conversations and cite date and source ref; delete unverified scratchpads directly instead of promoting them. All edits/deletes are staged and committed atomically only when you call finish_consolidation.',
     });
 
     let computer: ReturnType<AssistantComputerService['turn']> | undefined;
@@ -1085,10 +1141,13 @@ export class MemoryConsolidationService {
       });
     }
 
+    const homeAccessor = { homes, ownerId: ownerKey, generation: initialGeneration, directory: prepared.directory, mode: prepared.mode, ...(computer ? { computer } : {}) };
+    const staging = new AssistantMemoryStaging({ store, home: homeAccessor, guard, mutations });
+    registerStaging(staging);
     const baseExecute = createPersonalConsolidationExecutor({
       store, manager, management, channels, actor, scopeId: run.scope_id, tenant,
-      home: { homes, ownerId: ownerKey, generation: initialGeneration, directory: prepared.directory, mode: prepared.mode, ...(computer ? { computer } : {}) },
-      guard, mutations,
+      home: homeAccessor,
+      guard, mutations, staging,
     });
     const { system, tools, execute } = this.withFeedback({
       run, model, system: baseSystem, tools: personalConsolidationTools, execute: baseExecute, redactor,
@@ -1099,10 +1158,12 @@ export class MemoryConsolidationService {
 
     if (this.deps.runner) {
       try {
-        return await this.deps.runner({
+        const submission = await this.deps.runner({
           run, scope_kind: 'personal_assistant', scope_id: run.scope_id, model, system, prompt,
           tools, execute, guard, signal, mutations,
         });
+        await staging.commit();
+        return submission;
       } finally {
         await homes.measure(ownerKey).catch(() => {});
       }
@@ -1123,7 +1184,7 @@ export class MemoryConsolidationService {
     let workspace: Workspace | undefined;
     try {
       workspace = await activeComputer.sessionWorkspace(taskRow, workspaceId, redactor, () => {});
-      return await this.runPiSession({
+      const submission = await this.runPiSession({
         run, model, system, prompt, tools, execute, guard, signal, redactor,
         workspace,
         resultOwner: () => assistantResultOwner(ownerKey),
@@ -1132,7 +1193,10 @@ export class MemoryConsolidationService {
         tenantId: tenant || 'service',
         principalRef: `service:${managementAssistant}`,
         environmentProfile: 'assistant',
+        staging,
       });
+      await staging.commit();
+      return submission;
     } finally {
       await workspace?.release(false).catch(() => {});
       await activeComputer.close(personFence(store, principalId, tenant) !== initialFence).catch(() => {});

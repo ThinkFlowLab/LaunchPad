@@ -91,6 +91,15 @@ test('memoryTool searches filenames, paths and bodies with previews, respects pr
     const res = await memoryTool(s, task, 'remember_project_memory', { path: bad, body: 'nope' }, { manager });
     assert.match(res.error, /memory_sensitive_path|invalid_memory_path/);
   }
+  for (const ephemeral of ['pr-1333-body.md', 'issue-228-pr-body.md', 'comment-patch.json', 'capture.mjs', 'shot.png', 'build.log']) {
+    await assert.rejects(
+      saveProjectNote(s, manager, '101', { path: ephemeral, content: 'ephemeral' }, owner),
+      { code: 'ephemeral_note_artifact_forbidden' },
+    );
+    const res = await memoryTool(s, task, 'remember_project_memory', { path: ephemeral, body: 'ephemeral' }, { manager });
+    assert.equal(res.error, 'ephemeral_note_artifact_forbidden');
+    assert.match(res.message, /\.tmp\/|\/tmp\//);
+  }
   assert.equal(notePathFromKey('runtime:retry'), 'runtime-retry.md');
   assert.equal(notePathFromKey('pi.candidate'), 'pi.candidate.md');
   assert.equal(notePathFromKey('../notes/ops/runbook.md'), 'ops/runbook.md');

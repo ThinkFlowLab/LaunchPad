@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { ephemeralNoteArtifact } from '../../runner/note-path.mjs';
 import { configuredRedactor } from '../core/redaction.js';
 import { memoryAuthorize, taskMemoryAccess } from './access.js';
 import { migrateLegacyProjectMemories, type NotesManagerLike } from './migration.js';
@@ -153,6 +154,8 @@ export async function saveProjectNote(
     });
   }
   const rel = knowledgePath(stripNotesPrefix(String(input.path ?? '')));
+  const blocked = ephemeralNoteArtifact(rel);
+  if (blocked) fail(400, blocked.code, 'path', { reason: blocked.reason, message: blocked.message });
   const listed = await manager.call('GET', `/v1/projects/${repo}/file-tree?` + new URLSearchParams({
     directory: '',
     query: '',
@@ -198,7 +201,7 @@ export const memoryTools = [
   ),
   tool(
     'remember_project_memory',
-    'Save or update a shared project note file in ../notes/ visible to all project roles and the console; cannot publish to GitHub or finish this task.',
+    'Save or update a durable shared project note file in ../notes/ visible to all project roles and the console; never write ephemeral PR/comment drafts, JSON payloads, raw logs, scripts, or images into ../notes/ (use .tmp/ or /tmp/ instead); cannot publish to GitHub or finish this task.',
     {
       path: { type: 'string', description: 'Relative path inside ../notes/ (e.g. guides/retry.md).' },
       key: { type: 'string', description: 'Short note key mapped to a Markdown file in ../notes/ when path is omitted.' },
@@ -290,6 +293,8 @@ export async function memoryTool(store: Store, task: Row, name: string, args: an
       : typeof args?.key === 'string' && args.key.trim()
         ? notePathFromKey(args.key)
         : fail(400, 'invalid_memory_path');
+    const blocked = ephemeralNoteArtifact(targetPath);
+    if (blocked) return { error: blocked.code, reason: blocked.reason, message: blocked.message };
 
     let saved: any;
     const actor = 'agent:' + task.id;

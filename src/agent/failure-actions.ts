@@ -88,6 +88,7 @@ export const codeActions: Record<string,string> = {
   acceptance_budget_exhausted:'独立验收尚未形成结论，候选与观察已保留；系统将有限重试，不把它记为成果不合格。',
   agent_output_budget_exhausted:'模型耗尽本次输出预算，尚未提交有效结果。请从持久化事实重建精简上下文后重试。',
   agent_turn_limit:'Agent 已达到本次运行轮次上限。先检查已有结果，再调整任务范围或运行限制后重试。',
+  consolidation_not_finished:'记忆整理模型在存在待提交的笔记改动时结束了会话，但未调用 finish_consolidation；所有暂存变更已自动丢弃，正式笔记未被修改，可重新运行记忆整理。',
   repository_has_no_commit:'向仓库推送第一个提交后自动继续。',
   pr_head_pending:'正在等待 GitHub 把 PR head 更新到刚推送的提交，确认后自动继续。',
   github_installation_access_revoked:'GitHub App 安装已暂停、卸载、仓库被移出安装，或安装范围正在核实。安装同步确认仓库可以访问后任务自动继续，无需点「重试」；安装确实被撤销时，先在 GitHub 恢复安装或把仓库加回安装范围。',

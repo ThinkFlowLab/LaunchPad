@@ -25,6 +25,10 @@ import {
   normalizeAssistantMemoryPath,
 } from '../../../../dist/service-roles/assistant-computers.js';
 import { Notes } from '../../../../runner/notes.mjs';
+import { loadConsolidationPrompt } from '../../../../dist/memory/consolidation-engine.js';
+import { finishConsolidationTool, personalConsolidationTools, projectConsolidationTools } from '../../../../dist/memory/consolidation-tools.js';
+import { workspaceProfile } from '../../../../dist/agent/profiles.js';
+import { rolePrompts, systemInstructions } from '../../../../dist/roles/pool.js';
 
 test('consolidation defaults are enabled and window evaluator handles same-day and overnight windows', async () => {
   const store = await openStore(':memory:', Buffer.alloc(32, 1));
@@ -250,5 +254,67 @@ test('project-notes Notes.pruneHistory keeps union of keepVersions and keepDays,
     assert.equal(readdirSync(blobsDir).length, blobsBefore);
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('memory consolidation prompt and tool schemas enforce strong external verification and staged atomic commits', () => {
+  const prompt = loadConsolidationPrompt();
+  for (const required of [
+    /strong external verification/i,
+    /normative conclusion/i,
+    /list_project_tasks|read_project_task|read_task_record/,
+    /list_dispatch_threads|read_dispatch_thread/,
+    /verbatim human review comment/i,
+    /YYYY-MM-DD/,
+    /NEVER infer external review outcomes from leftover drafts or task self-reports/i,
+    /delete it directly/i,
+    /NEVER distill or promote it into a long-term guideline/i,
+    /UNVERIFIED/i,
+    /staged in memory/i,
+    /finish_consolidation/,
+  ]) {
+    assert.match(prompt, required, `memory-consolidation.md missing contract: ${required}`);
+  }
+
+  const saveTool = projectConsolidationTools.find(t => t.function.name === 'save_project_note');
+  const moveTool = projectConsolidationTools.find(t => t.function.name === 'move_project_note');
+  const delTool = projectConsolidationTools.find(t => t.function.name === 'delete_project_note');
+  const writeTool = personalConsolidationTools.find(t => t.function.name === 'write_file');
+  const delFileTool = personalConsolidationTools.find(t => t.function.name === 'delete_file');
+
+  assert.match(saveTool.function.description, /Stage creating or updating/i);
+  assert.match(saveTool.function.description, /finish_consolidation/);
+  assert.match(saveTool.function.description, /verify the actual human review text/i);
+  assert.match(saveTool.function.description, /never infer review outcomes from leftover drafts/i);
+  assert.match(saveTool.function.description, /pr-\*-body\.md/);
+  assert.match(moveTool.function.description, /Stage moving/i);
+  assert.match(delTool.function.description, /Stage soft-deleting/i);
+  assert.match(delTool.function.description, /delete unverified leftover drafts/i);
+  assert.match(writeTool.function.description, /Stage creating or replacing/i);
+  assert.match(writeTool.function.description, /verify the actual human statement/i);
+  assert.match(delFileTool.function.description, /Stage deleting/i);
+  assert.match(finishConsolidationTool.function.description, /Atomically commit all staged memory changes/i);
+  assert.match(finishConsolidationTool.function.description, /discarded/i);
+});
+
+test('built-in workspace, role, and review/development prompts forbid writing ephemeral process artifacts into ../notes/', () => {
+  const readPrompt = name => readFileSync(new URL(`../../../../docs/prompts/${name}`, import.meta.url), 'utf8');
+  const surfaces = [
+    ['workspaceProfile(development.issue)', workspaceProfile('development.issue', {}).system],
+    ['workspaceProfile(review.issue)', workspaceProfile('review.issue', {}).system],
+    ['workspaceProfile(review.pr)', workspaceProfile('review.pr', {}).system],
+    ['workspaceProfile(actions.failures)', workspaceProfile('actions.failures', {}).system],
+    ['pool.systemInstructions', systemInstructions],
+    ['pool.dev', rolePrompts.dev],
+    ['docs/prompts/issue-development.md', readPrompt('issue-development.md')],
+    ['docs/prompts/issue-review.md', readPrompt('issue-review.md')],
+    ['docs/prompts/pr-review.md', readPrompt('pr-review.md')],
+  ];
+  for (const [label, content] of surfaces) {
+    const flat = content.replace(/\s+/g, ' ');
+    assert.match(flat, /pr-\*-body\.md/i, `${label} must forbid pr-*-body.md in ../notes/`);
+    assert.match(flat, /issue-\*-pr-body\*\.md/i, `${label} must forbid issue-*-pr-body*.md in ../notes/`);
+    assert.match(flat, /comment-patch\.json/i, `${label} must forbid comment-patch.json in ../notes/`);
+    assert.match(flat, /\.tmp\/|\/tmp\//, `${label} must direct ephemeral artifacts to .tmp/ or /tmp/`);
   }
 });

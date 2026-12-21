@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, chmod, stat, writeFile, readFile, rename, symlink, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { noteComponent, notePath, withNoteDirectory, withNoteParent } from '../../../runner/note-path.mjs';
+import { assertDurableNoteWritePath, ephemeralNoteArtifact, extractProjectNoteRelativePath, noteComponent, notePath, withNoteDirectory, withNoteParent } from '../../../runner/note-path.mjs';
 import { Notes, withNotesLock } from '../../../runner/notes.mjs';
 
 async function fixture(t) {
@@ -110,5 +110,72 @@ test('#1278 withNoteDirectory creates 0o770 directories even under umask 0o077 a
   for (const rel of ['.write-history', '.write-history/blobs', 'nested', 'nested/sub']) {
     const mode = (await stat(join(root, rel))).mode & 0o777;
     assert.equal(mode, 0o770, `${rel} must be 0o770, got 0o${mode.toString(8)}`);
+  }
+});
+
+test('ephemeral note write guard rejects drafts, payloads, logs, scripts, and binary media while keeping durable notes and legacy read/delete paths intact', () => {
+  assert.equal(extractProjectNoteRelativePath('../notes/pr-1333-body.md'), 'pr-1333-body.md');
+  assert.equal(extractProjectNoteRelativePath('/workspace/project-notes/sub/shot.png'), 'sub/shot.png');
+  assert.equal(extractProjectNoteRelativePath('src/pr-1333-body.md'), null);
+  assert.equal(extractProjectNoteRelativePath('/tmp/pr-1333-body.md'), null);
+
+  const rejected = [
+    ['pr-1333-body.md', 'ephemeral_draft'],
+    ['drafts/pr-1333-body-v2.md', 'ephemeral_draft'],
+    ['pr_body.md', 'ephemeral_draft'],
+    ['issue-228-pr-body.md', 'ephemeral_draft'],
+    ['issue-228-pr-body-round2.md', 'ephemeral_draft'],
+    ['comment-patch.json', 'ephemeral_draft'],
+    ['review-payload.json', 'ephemeral_draft'],
+    ['pr-1333-comment.md', 'ephemeral_draft'],
+    ['round2-pr-body.md', 'ephemeral_draft'],
+    ['evidence.json', 'ephemeral_draft'],
+    ['github-payload.json', 'ephemeral_draft'],
+    ['build.log', 'forbidden_extension'],
+    ['test-output.out', 'forbidden_extension'],
+    ['changes.patch', 'forbidden_extension'],
+    ['changes.diff', 'forbidden_extension'],
+    ['ui/screenshot.png', 'forbidden_extension'],
+    ['before.webp', 'forbidden_extension'],
+    ['demo.mp4', 'forbidden_extension'],
+    ['bundle.zip', 'forbidden_extension'],
+    ['capture-ui.mjs', 'script_artifact'],
+    ['scripts/screenshot.py', 'script_artifact'],
+    ['verify.sh', 'script_artifact'],
+    ['render.js', 'script_artifact'],
+    ['.tmp/scratch.md', 'tmp_directory'],
+    ['sub/.tmp/note.md', 'tmp_directory'],
+  ];
+  for (const [rel, expectedReason] of rejected) {
+    // Base notePath() stays permissive so pre-existing legacy files remain readable and deletable.
+    assert.equal(notePath(rel), rel, `notePath must stay compatible for reading/deleting legacy ${rel}`);
+    const check = ephemeralNoteArtifact(rel);
+    assert.ok(check, `expected write guard to reject ${rel}`);
+    assert.equal(check.code, 'ephemeral_note_artifact_forbidden');
+    assert.equal(check.reason, expectedReason, rel);
+    assert.match(check.message, /\.tmp\/|\/tmp\//);
+    assert.throws(() => assertDurableNoteWritePath(rel), err => err.code === 'ephemeral_note_artifact_forbidden' && err.status === 400);
+  }
+
+  for (const allowed of [
+    'INDEX.md',
+    'repository.md',
+    'preferences.md',
+    'corrections.md',
+    'guides/pr-review.md',
+    'guides/issue-review.md',
+    'guides/pr-workflow.md',
+    'guides/testing.md',
+    'temp-note.md',
+    '2317-verification.md',
+    'sub-review/report.md',
+    '仓库经验',
+    '自由文件 #?%.txt',
+    '任意格式 #?%.data',
+    '.hidden',
+    'config.json',
+  ]) {
+    assert.equal(ephemeralNoteArtifact(allowed), null, `durable note path must stay allowed: ${allowed}`);
+    assert.doesNotThrow(() => assertDurableNoteWritePath(allowed));
   }
 });

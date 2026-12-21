@@ -99,11 +99,21 @@ flowchart LR
 - **全入口直连与写入凭据脱敏一致性**：
   - 控制台 `/api/repositories/:id/knowledge-files`、管理助手/群聊助手（`src/memory/management.ts`：`search_knowledge`、`read_knowledge`、`knowledge_versions`、`knowledge.revise`）、`TaskToolGateway`（`src/roles/gateway.ts`）与工作角色工具（`search_project_memory`、`read_project_memory`、`remember_project_memory`）统一直连 `manager/file-tree` 物理笔记卷，按项目授权边界（`knowledge.read` / `knowledge.write`）鉴权，不再维护角色受众隔离（`audience: role:<id>`）、审批流（`review`）、`supersedes` 链、`knowledge_fence` 或 `ProjectMemory.context()` 硬编码召回；旧 `/api/(repositories|projects)/:id/(memories|knowledge)*` 接口返回 `410 project_memory_api_removed`。
   - 所有经控制面或代理写入物理笔记卷的路径（控制台 `knowledge-files` / `notes` API、`knowledge.revise`、`remember_project_memory`、存量迁出、夜间整理工具、Pi 网关及直连 `write_file("../notes/...")`）统一执行已登记凭据脱敏；助手 `HOME` 目录的 `~/memory/` 写入（含 live 助手电脑 `write_file`、控制台轻量记忆管理 API 与夜间整理工具）亦经 fd 锚定防符号链接逃逸校验（`O_DIRECTORY | O_NOFOLLOW` + `/proc/self/fd` 验证）并统一经 `configuredRedactor` 脱敏。
+  - **一次性过程产物写入护栏（`runner/note-path.mjs`）**：共享检验函数 `ephemeralNoteArtifact` / `assertDurableNoteWritePath` 在所有 `../notes/` 写/建/移动目标入口（`runner/workspace.mjs`、`runner/pi-entry.mjs`、`src/tasks/request.ts`、`src/tasks/event-run.ts`、`src/memory/project.ts`、`src/memory/consolidation-staging.ts`、`src/projects/knowledge-files.ts`、`src/projects/service.ts`）拦截明显非笔记类过程文件（PR/Issue/审阅/评论草稿与 JSON 载荷如 `pr-*-body.md`、`issue-*-pr-body*.md`、`comment-patch.json`、`evidence.json`，二进制图片/音视频/压缩包/日志/补丁/临时扩展名，可执行/截屏脚本扩展名，以及 `../notes/.tmp/`），返回 `400 ephemeral_note_artifact_forbidden` 并指引写入工作树 `.tmp/` 或 `/tmp/`；基础 `notePath` 与 `knowledgePath` 保持向后兼容，确保既有历史遗留文件仍可正常列表、读取、查看版本与删除清理。内置工作区、角色池及检视/开发提示词同步明令禁止向 `../notes/` 写入过程产物。
   - **`.write-history` 历史裁剪与孤立 Blob 回收（`runner/notes.mjs`、`manager/file-tree.mjs`、`src/storage/retention.ts`）**：`POST /v1/projects/:id/file-tree/prune` 在文件锁内按 `project_notes_keep_versions`（默认 50）与 `project_notes_keep_days`（默认 30）的并集裁剪每文件历史修订（始终保留最新版本），确认全部历史索引可读后执行 fail-closed 孤立 `.write-history/blobs/` 回收；由每日 `RetentionCleanup` 与手动「立即回收」统一调度。
 
 ## 5. 全平台夜间自动记忆整理引擎（`src/memory/consolidation-*.ts`）
 
 控制面内置纯后台记忆整理引擎（`MemoryConsolidationService`），以独立系统提示词（`docs/prompts/memory-consolidation.md`）统一维护三类长期记忆轨，**不进入用户定时任务，也不产生任何飞书外发消息或 GitHub 写操作**：
+
+- **外部结论强核验红线（`docs/prompts/memory-consolidation.md`、`src/memory/consolidation-tools.ts`）**：
+  - 凡向长期记忆写入或保留涉及“人工审阅接受/拒绝某方案、维护者偏好、可豁免或降级仓库规则/门禁”等规范性结论，必须先通过历史任务、任务记录/轨迹、分派线程/事件或原始会话账本核对真实人工原文，并在笔记中保留精确 `YYYY-MM-DD` 日期、PR/Issue 编号（或会话消息标识）及记录引用；
+  - 严禁仅凭残留过程草稿（如 `pr-*-body.md`、`comment-patch.json`、临时脚本）或任务自述推断外部审阅结论；查不到权威外部结局的一次性草稿直接删除，绝不升格为长期规范；证据不足或存在轮次矛盾时显式标注 `[UNVERIFIED - pending human confirmation]` 或省略，禁止脑补。
+- **内存暂存、乐观锁提交与失败回滚保护（`src/memory/consolidation-staging.ts`、`src/memory/consolidation-engine.ts`）**：
+  - 项目轨（`ProjectNotesStaging`，覆盖 `../notes/`）与助手轨（`AssistantMemoryStaging`，覆盖 `~/memory/`）在整合运行期间将全部新建、修改、移动与删除暂存在内存叠加层，不触碰正式目录，同时为同轮次的列举、检索与读取提供 read-your-own-writes 一致视图；
+  - 仅当整合正常完成并调用 `finish_consolidation` 收口时才执行 `commit()`（若 Pi 会话存在未提交暂存变更但未调用 `finish_consolidation` 即结束，直接按 `consolidation_not_finished` 失败并丢弃全部暂存）；
+  - 提交前先对全部涉及条目做全量实况基线预检（项目轨核对 `manager/file-tree` 实时 `id`/`path`/`revision`/`deleted`，助手轨核对 `~/memory/` 实时 SHA-256 及待删目录新增文件），任意条目发生并发变更立即拒绝整批提交（`409 note_revision_changed` / `409 memory_revision_changed`），零静默覆盖白天任务或人工的新写入；提交过程中每步仍携带 `expected_revision` 与 `guard()` 复核，若中途遭遇竞态、取消或故障，按逆序自动执行补偿回滚（新建软删、修改/删除 `restore` 恢复原修订、移动还原原路径，助手轨恢复精确原字节）；
+  - 凡未成功提交的运行（失败、超时、取消、冲突），正式目录保持零污染，运行记录的 `changed_files` / `deleted_files` 如实为空并在 `error_detail` 中注明已丢弃的未提交暂存数。
 
 - **三轨覆盖与隔离**：
   1. **项目共享知识（`project`，`../notes/`）**：覆盖全部已启用项目；仅执行轻量 `workspace_init` 挂载 `../notes/`，**绝不检出默认分支代码或创建 git worktree**，避免把多分支差异误判为过时内容。提供全量分页/检索只读工具访问 `../notes/`（含版本历史）、全量历史 `tasks`、`task_history`/`task_logs`/`task_tools`/JSONL 轨迹正文（经 `traceSource` + `traceClean` + `configuredRedactor`）与 `dispatch_threads`，以及 `save_project_note` / `move_project_note` / `delete_project_note`（软删入 `.write-history` 支持控制台一键恢复）。

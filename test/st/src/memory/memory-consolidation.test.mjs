@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { mkdtempSync, mkdirSync, rmSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, existsSync, writeFileSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
@@ -483,4 +483,395 @@ test('console APIs enforce permissions, ~/memory/ redaction, retention pruning, 
   assert.ok(copyGet(h.store, "SELECT 1 FROM memory_consolidation_state WHERE scope_kind='project' AND scope_id='101'"));
   await removeProjectRecords(h.store, '101', { files: false });
   assert.equal(copyGet(h.store, "SELECT 1 FROM memory_consolidation_state WHERE scope_kind='project' AND scope_id='101'"), undefined);
+});
+
+test('project consolidation stages all mutations until finish, rolls back on failure/cancel/conflict, and allows cleaning legacy drafts', async t => {
+  const mf = await managerFixture({ after: fn => t.after(fn) });
+  let mode = 'mid_run_fail';
+  let consolidation;
+  let stopPromise;
+
+  const h = await harness(t, mf.manager, {
+    consolidation: {
+      automatic: false,
+      runner: async ctx => {
+        if (mode === 'mid_run_fail') {
+          // Ephemeral write guard blocks creating/moving drafts during consolidation, while reading/deleting legacy drafts succeeds.
+          const blockedSave = await ctx.execute('save_project_note', { path: 'pr-1333-body.md', content: 'draft' });
+          assert.equal(blockedSave.error, 'ephemeral_note_artifact_forbidden');
+          const blockedMove = await ctx.execute('move_project_note', { id: 'guides/ui.md', path: 'comment-patch.json', expected_revision: 1 });
+          assert.equal(blockedMove.error, 'ephemeral_note_artifact_forbidden');
+
+          // Stage create, update, move, and delete (including pre-existing legacy draft pr-1333-body.md).
+          const created = await ctx.execute('save_project_note', { path: 'INDEX.md', content: '# Staged Index\n' });
+          assert.equal(created.staged, true);
+          const updated = await ctx.execute('save_project_note', { path: 'guides/ui.md', content: '# Poisoned mid-run edit\n', expected_revision: 1 });
+          assert.equal(updated.staged, true);
+          const moved = await ctx.execute('move_project_note', { id: 'keep.md', path: 'guides/keep-moved.md', expected_revision: 1 });
+          assert.equal(moved.staged, true);
+          const deleted = await ctx.execute('delete_project_note', { path: 'pr-1333-body.md' });
+          assert.equal(deleted.staged, true);
+
+          // Read-your-own-writes inside the consolidation session reflects all staged operations.
+          const overlayList = await ctx.execute('list_project_notes', { recursive: true });
+          const overlayPaths = overlayList.files.map(f => f.path).sort();
+          assert.deepEqual(overlayPaths, ['INDEX.md', 'guides/keep-moved.md', 'guides/ui.md']);
+          const overlayRead = await ctx.execute('read_project_memory', { id: 'guides/ui.md' });
+          assert.equal(overlayRead.body, '# Poisoned mid-run edit\n');
+          const overlaySearch = await ctx.execute('search_project_memory', { query: 'Staged Index' });
+          assert.equal(overlaySearch.items.length, 1);
+          assert.equal(overlaySearch.items[0].path, 'INDEX.md');
+
+          // Live manager/file-tree MUST remain 100% untouched while the pass is still running!
+          const liveTree = await mf.manager.call('GET', '/v1/projects/101/file-tree?directory=&query=&include_deleted=0&deleted_only=0&recursive=1&preview=0');
+          assert.deepEqual(liveTree.files.map(f => f.path).sort(), ['guides/ui.md', 'keep.md', 'pr-1333-body.md']);
+
+          throw new Error('simulated_mid_run_crash');
+        }
+
+        if (mode === 'cancel_mid_run') {
+          await ctx.execute('save_project_note', { path: 'INDEX.md', content: '# Cancelled Index\n' });
+          await ctx.execute('delete_project_note', { path: 'pr-1333-body.md' });
+          stopPromise = consolidation.stopScope('project', '101');
+          await stopPromise;
+          await ctx.guard();
+          return { summary: 'unreachable' };
+        }
+
+        if (mode === 'concurrent_conflict') {
+          await ctx.execute('read_project_memory', { id: 'guides/ui.md' });
+          await ctx.execute('save_project_note', { path: 'guides/ui.md', content: '# Stale nightly rewrite\n', expected_revision: 1 });
+          await ctx.execute('save_project_note', { path: 'INDEX.md', content: '# Should not commit on conflict\n' });
+          // Daytime task concurrently updates guides/ui.md to revision 2 before finish_consolidation commits!
+          const liveUi = (await mf.manager.call('GET', '/v1/projects/101/file-tree?directory=&query=&include_deleted=0&deleted_only=0&recursive=1&preview=0')).files.find(f => f.path === 'guides/ui.md');
+          await mf.manager.call('PUT', `/v1/projects/101/file-tree/${encodeURIComponent(liveUi.id)}`, {
+            content: '# Daytime human-verified edit\n',
+            expected_revision: 1,
+            actor: 'agent:daytime-task',
+          });
+          return { summary: 'Attempt commit over concurrent edit' };
+        }
+
+        if (mode === 'clean_commit') {
+          const ui = await ctx.execute('read_project_memory', { id: 'guides/ui.md' });
+          await ctx.execute('save_project_note', { path: 'INDEX.md', content: '# Clean Index\n- guides/ui.md\n' });
+          await ctx.execute('save_project_note', { path: 'guides/ui.md', content: ui.body + '\nVerified on 2026-12-21.\n', expected_revision: ui.revision });
+          await ctx.execute('move_project_note', { id: 'keep.md', path: 'guides/keep.md', expected_revision: 1 });
+          await ctx.execute('delete_project_note', { path: 'pr-1333-body.md' });
+          return { summary: 'Committed verified notes and deleted unverified pr-1333-body.md.' };
+        }
+        return { summary: 'noop' };
+      },
+    },
+    onConsolidation: svc => { consolidation = svc; },
+  });
+
+  const { admin } = await setup(h);
+  const acc = await account(admin);
+  await repository(admin, acc.id, '101');
+  const model = (await admin('/api/models', 'POST', {
+    provider_name: 'Fixture', api_url: 'http://127.0.0.1:9999/v1', model_name: 'stage-test', api_key: 'sk-stage-key-123456',
+  })).value.model;
+  await admin('/api/repositories/101/policy', 'PATCH', { model_id: model.id });
+
+  // Seed two durable notes plus one pre-existing legacy PR body draft directly on disk.
+  await mf.manager.call('POST', '/v1/projects/101/file-tree', { path: 'guides/ui.md', content: '# Original UI Guide\n', actor: 'user:1', create_parents: true });
+  await mf.manager.call('POST', '/v1/projects/101/file-tree', { path: 'keep.md', content: '# Keep\n', actor: 'user:1', create_parents: true });
+  writeFileSync(join(mf.projects.notesRoot, '101', 'pr-1333-body.md'), 'Unverified static render draft');
+
+  const liveFiles = async () => (await mf.manager.call('GET', '/v1/projects/101/file-tree?directory=&query=&include_deleted=0&deleted_only=0&recursive=1&preview=0')).files;
+  const runOnce = async () => {
+    const started = await consolidation.triggerManual('project', '101');
+    await Promise.allSettled([...consolidation.active.values()].map(e => e.promise));
+    const runs = (await listConsolidationRuns(h.store, { scope_kind: 'project', scope_id: '101', limit: 20 })).runs;
+    return runs.find(r => r.id === started.id);
+  };
+
+  // 1. Mid-run failure: zero live mutations, run records status=failed, empty changed/deleted files, discarded notice.
+  mode = 'mid_run_fail';
+  const failedRun = await runOnce();
+  assert.equal(failedRun.status, 'failed');
+  assert.deepEqual(failedRun.changed_files, []);
+  assert.deepEqual(failedRun.deleted_files, []);
+  assert.match(failedRun.error_detail, /已丢弃 4 项未提交暂存变更/);
+  const afterFail = await liveFiles();
+  assert.deepEqual(afterFail.map(f => f.path).sort(), ['guides/ui.md', 'keep.md', 'pr-1333-body.md']);
+  const uiAfterFail = await mf.manager.call('GET', `/v1/projects/101/file-tree/${encodeURIComponent(afterFail.find(f => f.path === 'guides/ui.md').id)}`);
+  assert.equal((uiAfterFail.file ?? uiAfterFail).content, '# Original UI Guide\n');
+
+  // 2. Cancellation mid-run: zero live mutations, status=cancelled, discarded notice recorded.
+  mode = 'cancel_mid_run';
+  const cancelledRun = await runOnce();
+  assert.equal(cancelledRun.status, 'cancelled');
+  assert.deepEqual(cancelledRun.changed_files, []);
+  assert.deepEqual(cancelledRun.deleted_files, []);
+  assert.match(cancelledRun.error_detail || '', /已丢弃 2 项未提交暂存变更/);
+  assert.deepEqual((await liveFiles()).map(f => f.path).sort(), ['guides/ui.md', 'keep.md', 'pr-1333-body.md']);
+
+  // 3. Concurrent revision conflict before commit: neither guides/ui.md nor INDEX.md is written!
+  mode = 'concurrent_conflict';
+  const conflictRun = await runOnce();
+  assert.equal(conflictRun.status, 'failed');
+  assert.equal(conflictRun.error_code, 'note_revision_changed');
+  assert.deepEqual(conflictRun.changed_files, []);
+  assert.deepEqual(conflictRun.deleted_files, []);
+  assert.match(conflictRun.error_detail || '', /guides\/ui\.md/);
+  const afterConflict = await liveFiles();
+  assert.deepEqual(afterConflict.map(f => f.path).sort(), ['guides/ui.md', 'keep.md', 'pr-1333-body.md']);
+  const uiAfterConflict = await mf.manager.call('GET', `/v1/projects/101/file-tree/${encodeURIComponent(afterConflict.find(f => f.path === 'guides/ui.md').id)}`);
+  assert.equal((uiAfterConflict.file ?? uiAfterConflict).content, '# Daytime human-verified edit\n', 'daytime edit must never be overwritten');
+  assert.equal((uiAfterConflict.file ?? uiAfterConflict).revision, 2);
+
+  // 4. Clean finish commits create + update + move + delete (including legacy draft cleanup) atomically.
+  mode = 'clean_commit';
+  const okRun = await runOnce();
+  assert.equal(okRun.status, 'completed', JSON.stringify(okRun));
+  assert.deepEqual(okRun.changed_files.map(f => f.path).sort(), ['INDEX.md', 'guides/keep.md', 'guides/ui.md']);
+  assert.deepEqual(okRun.deleted_files.map(f => f.path), ['pr-1333-body.md']);
+  const afterCommit = await liveFiles();
+  assert.deepEqual(afterCommit.map(f => f.path).sort(), ['INDEX.md', 'guides/keep.md', 'guides/ui.md']);
+  const uiFinal = await mf.manager.call('GET', `/v1/projects/101/file-tree/${encodeURIComponent(afterCommit.find(f => f.path === 'guides/ui.md').id)}`);
+  assert.ok((uiFinal.file ?? uiFinal).content.includes('# Daytime human-verified edit'));
+  assert.ok((uiFinal.file ?? uiFinal).content.includes('Verified on 2026-12-21.'));
+});
+
+test('project consolidation mid-commit race rolls back already-applied writes cleanly', async t => {
+  const mf = await managerFixture({ after: fn => t.after(fn) });
+  // Intercept the 2nd write during commit (PUT on second.md) to simulate a concurrent race after first.md already committed.
+  let injectRace = false;
+  let injectedOnce = false;
+  const racingManager = {
+    call: async (method, path, body, timeout) => {
+      if (injectRace && !injectedOnce && method === 'PUT' && path.includes('/file-tree/') && String(body?.content || '').includes('SECOND_NEW')) {
+        injectedOnce = true;
+        throw Object.assign(new Error('note_revision_changed'), { status: 409, code: 'note_revision_changed' });
+      }
+      return mf.manager.call(method, path, body, timeout);
+    },
+  };
+
+  let consolidation;
+  const h = await harness(t, racingManager, {
+    consolidation: {
+      automatic: false,
+      runner: async ctx => {
+        await ctx.execute('save_project_note', { path: 'first.md', content: '# FIRST_NEW\n', expected_revision: 1 });
+        await ctx.execute('save_project_note', { path: 'second.md', content: '# SECOND_NEW\n', expected_revision: 1 });
+        injectRace = true;
+        return { summary: 'Attempt two-file commit' };
+      },
+    },
+    onConsolidation: svc => { consolidation = svc; },
+  });
+
+  const { admin } = await setup(h);
+  const acc = await account(admin);
+  await repository(admin, acc.id, '101');
+  const model = (await admin('/api/models', 'POST', {
+    provider_name: 'Fixture', api_url: 'http://127.0.0.1:9999/v1', model_name: 'race-test', api_key: 'sk-race-key-123456',
+  })).value.model;
+  await admin('/api/repositories/101/policy', 'PATCH', { model_id: model.id });
+
+  const f1 = await mf.manager.call('POST', '/v1/projects/101/file-tree', { path: 'first.md', content: '# FIRST_ORIGINAL\n', actor: 'user:1' });
+  const f2 = await mf.manager.call('POST', '/v1/projects/101/file-tree', { path: 'second.md', content: '# SECOND_ORIGINAL\n', actor: 'user:1' });
+
+  const started = await consolidation.triggerManual('project', '101');
+  await Promise.allSettled([...consolidation.active.values()].map(e => e.promise));
+  const run = (await listConsolidationRuns(h.store, { scope_kind: 'project', scope_id: '101' })).runs.find(r => r.id === started.id);
+  assert.equal(run.status, 'failed');
+  assert.equal(run.error_code, 'note_revision_changed');
+  assert.deepEqual(run.changed_files, []);
+  assert.deepEqual(run.deleted_files, []);
+
+  // Verify first.md was rolled back to its exact original content and second.md stayed untouched!
+  const after1 = await mf.manager.call('GET', `/v1/projects/101/file-tree/${encodeURIComponent(f1.id)}`);
+  const after2 = await mf.manager.call('GET', `/v1/projects/101/file-tree/${encodeURIComponent(f2.id)}`);
+  assert.equal((after1.file ?? after1).content, '# FIRST_ORIGINAL\n');
+  assert.equal((after2.file ?? after2).content, '# SECOND_ORIGINAL\n');
+});
+
+test('real Pi session ending without finish_consolidation discards staged project notes and fails with consolidation_not_finished', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'mc-real-pi-unfin-'));
+  const store = await openStore(':memory:', Buffer.alloc(32, 11));
+  const manager = new LocalManager('101', root);
+  let step = 0;
+
+  const mockProvider = createServer(async (req, res) => {
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    const body = JSON.parse(raw);
+    step++;
+    res.setHeader('Content-Type', 'application/json');
+    const message = step === 1
+      ? {
+          role: 'assistant',
+          content: null,
+          tool_calls: [
+            { id: 'call_stage_1', type: 'function', function: { name: 'save_project_note', arguments: JSON.stringify({ path: 'INDEX.md', content: '# Unfinished Staged Edit\n' }) } },
+          ],
+        }
+      : { role: 'assistant', content: 'Stopped early without calling finish_consolidation.' };
+
+    if (body.stream) {
+      res.setHeader('Content-Type', 'text/event-stream');
+      const chunk = {
+        id: 'chatcmpl-' + step,
+        object: 'chat.completion.chunk',
+        choices: [{
+          index: 0,
+          delta: message.tool_calls
+            ? { role: 'assistant', tool_calls: message.tool_calls.map((tc, i) => ({ index: i, ...tc })) }
+            : { role: 'assistant', content: message.content },
+          finish_reason: message.tool_calls ? 'tool_calls' : 'stop',
+        }],
+      };
+      res.end(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`);
+    } else {
+      res.end(JSON.stringify({ choices: [{ message }], usage: { prompt_tokens: 50, completion_tokens: 20 } }));
+    }
+  });
+
+  mockProvider.listen(0, '127.0.0.1');
+  await once(mockProvider, 'listening');
+  t.after(async () => {
+    await manager.recover();
+    await new Promise(r => { mockProvider.close(r); mockProvider.closeAllConnections(); });
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,'{}','now')");
+  await seed(store, "INSERT INTO repositories VALUES('101','fixture/unfin','10','a')");
+  await seed(store, "INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m1','101',?,'pi-unfin',?,'now')",
+    `http://127.0.0.1:${mockProvider.address().port}/v1`, store.secrets.seal({ value: 'sk-pi-unfin' }, 'model:m1'));
+  await seed(store, "INSERT INTO policies(repository_id,enabled,model_id) VALUES('101',1,'m1')");
+  await manager.call('POST', '/v1/projects/101/file-tree', { path: 'INDEX.md', content: '# Original Index\n', actor: 'user:1' });
+
+  const rules = new RuleService(store, manager);
+  const taskCommands = new TaskCommands(store);
+  const management = new ManagementService(store, rules, taskCommands, manager);
+  const consolidation = new MemoryConsolidationService({ store, manager, management });
+
+  const started = await consolidation.triggerManual('project', '101');
+  await Promise.allSettled([...consolidation.active.values()].map(e => e.promise));
+  const run = (await listConsolidationRuns(store, { scope_kind: 'project', scope_id: '101' })).runs.find(r => r.id === started.id);
+  assert.equal(run.status, 'failed');
+  assert.equal(run.error_code, 'consolidation_not_finished');
+  assert.deepEqual(run.changed_files, []);
+  assert.deepEqual(run.deleted_files, []);
+
+  // Original INDEX.md must remain completely untouched!
+  const tree = await manager.call('GET', '/v1/projects/101/file-tree?directory=&query=&include_deleted=0&deleted_only=0&recursive=1&preview=0');
+  const idx = await manager.call('GET', `/v1/projects/101/file-tree/${encodeURIComponent(tree.files[0].id)}`);
+  assert.equal((idx.file ?? idx).content, '# Original Index\n');
+});
+
+test('assistant ~/memory/ consolidation stages edits until finish, protects against mid-run failures and concurrent disk edits', async t => {
+  const homesDir = mkdtempSync(join(tmpdir(), 'mc-asst-stage-homes-'));
+  const mf = await managerFixture({ after: fn => t.after(fn) });
+  t.after(() => rmSync(homesDir, { recursive: true, force: true }));
+
+  let mode = 'mid_run_fail';
+  let consolidation;
+  let memoryDir;
+
+  const h = await harness(t, mf.manager, {
+    assistantHomes: homesDir,
+    consolidation: {
+      automatic: false,
+      runner: async ctx => {
+        if (mode === 'mid_run_fail') {
+          await ctx.execute('write_file', { path: '~/memory/INDEX.md', content: '# Staged Private Index\n' });
+          await ctx.execute('write_file', { path: '~/memory/prefs.md', content: '# Overwritten mid-run\n' });
+          await ctx.execute('delete_file', { path: '~/memory/old.md' });
+
+          // Overlay inside session sees staged writes/deletes.
+          const listed = await ctx.execute('list_files', { path: '~/memory', recursive: true });
+          assert.deepEqual(listed.entries.map(e => e.path).sort(), ['INDEX.md', 'prefs.md']);
+          const readBack = await ctx.execute('read_file', { path: '~/memory/prefs.md' });
+          assert.equal(readBack.content, '# Overwritten mid-run\n');
+
+          // Disk ~/memory/ is still untouched mid-run!
+          assert.equal(existsSync(join(memoryDir, 'INDEX.md')), false);
+          assert.equal(readFileSync(join(memoryDir, 'prefs.md'), 'utf8'), '# Original Prefs\n');
+          assert.equal(existsSync(join(memoryDir, 'old.md')), true);
+
+          throw new Error('assistant_mid_run_error');
+        }
+
+        if (mode === 'concurrent_conflict') {
+          await ctx.execute('read_file', { path: '~/memory/prefs.md' });
+          await ctx.execute('write_file', { path: '~/memory/prefs.md', content: '# Stale consolidation write\n' });
+          await ctx.execute('write_file', { path: '~/memory/INDEX.md', content: '# Should not persist\n' });
+          // Simulate concurrent live edit on disk before commit.
+          writeFileSync(join(memoryDir, 'prefs.md'), '# Concurrent human edit\n');
+          return { summary: 'Attempt commit over concurrent edit' };
+        }
+
+        if (mode === 'clean_commit') {
+          const prefs = await ctx.execute('read_file', { path: '~/memory/prefs.md' });
+          await ctx.execute('write_file', { path: '~/memory/INDEX.md', content: '# Final Private Index\n' });
+          await ctx.execute('write_file', { path: '~/memory/prefs.md', content: prefs.content + 'Verified.\n' });
+          await ctx.execute('delete_file', { path: '~/memory/old.md' });
+          return { summary: 'Committed ~/memory/ cleanly.' };
+        }
+        return { summary: 'noop' };
+      },
+    },
+    onConsolidation: svc => { consolidation = svc; },
+  });
+
+  const { admin } = await setup(h);
+  const shared = (await admin('/api/models', 'POST', {
+    provider_name: 'Fixture', api_url: 'http://127.0.0.1:9999/v1', model_name: 'asst-stage', api_key: 'sk-asst-stage-123456',
+  })).value.model;
+  const roleRow = copyGet(h.store, "SELECT revision FROM service_roles WHERE id='management-assistant'");
+  await admin('/api/service-roles/management-assistant', 'PATCH', {
+    name: '管理助手', responsibility: 'test', prompt: '', model_id: shared.id, expected_revision: roleRow.revision,
+  });
+
+  const adminPrincipal = copyGet(h.store, "SELECT id FROM principals WHERE kind='human' LIMIT 1").id;
+  const scopeId = personalScopeId(adminPrincipal, '');
+  const adminOwner = ownerId({ kind: 'person', subject: adminPrincipal, tenant: '' });
+  // Seed initial ~/memory/ files through the API so HOME generation is initialized.
+  await admin('/api/identity/memory-files/content', 'PUT', { path: 'prefs.md', content: '# Original Prefs\n' });
+  await admin('/api/identity/memory-files/content', 'PUT', { path: 'old.md', content: 'Obsolete scratchpad\n' });
+  memoryDir = join(homesDir, adminOwner, 'home-1', 'memory');
+
+  const runPersonal = async () => {
+    const started = await consolidation.triggerManual('personal_assistant', scopeId);
+    await Promise.allSettled([...consolidation.active.values()].map(e => e.promise));
+    return (await listConsolidationRuns(h.store, { scope_kind: 'personal_assistant', scope_id: scopeId, limit: 20 })).runs.find(r => r.id === started.id);
+  };
+
+  // 1. Mid-run failure: disk untouched, changed/deleted empty, discarded notice present.
+  mode = 'mid_run_fail';
+  const failed = await runPersonal();
+  assert.equal(failed.status, 'failed');
+  assert.deepEqual(failed.changed_files, []);
+  assert.deepEqual(failed.deleted_files, []);
+  assert.match(failed.error_detail || '', /已丢弃 3 项未提交暂存变更/);
+  assert.equal(existsSync(join(memoryDir, 'INDEX.md')), false);
+  assert.equal(readFileSync(join(memoryDir, 'prefs.md'), 'utf8'), '# Original Prefs\n');
+  assert.equal(existsSync(join(memoryDir, 'old.md')), true);
+
+  // 2. Concurrent disk edit: commit aborted with memory_revision_changed, concurrent edit preserved, INDEX.md not written.
+  mode = 'concurrent_conflict';
+  const conflicted = await runPersonal();
+  assert.equal(conflicted.status, 'failed');
+  assert.equal(conflicted.error_code, 'memory_revision_changed');
+  assert.deepEqual(conflicted.changed_files, []);
+  assert.deepEqual(conflicted.deleted_files, []);
+  assert.equal(existsSync(join(memoryDir, 'INDEX.md')), false);
+  assert.equal(readFileSync(join(memoryDir, 'prefs.md'), 'utf8'), '# Concurrent human edit\n');
+
+  // 3. Clean finish: staged writes and delete commit atomically.
+  mode = 'clean_commit';
+  const ok = await runPersonal();
+  assert.equal(ok.status, 'completed', JSON.stringify(ok));
+  assert.deepEqual(ok.changed_files.map(f => f.path).sort(), ['INDEX.md', 'prefs.md']);
+  assert.deepEqual(ok.deleted_files.map(f => f.path), ['old.md']);
+  assert.equal(readFileSync(join(memoryDir, 'INDEX.md'), 'utf8'), '# Final Private Index\n');
+  assert.equal(readFileSync(join(memoryDir, 'prefs.md'), 'utf8'), '# Concurrent human edit\nVerified.\n');
+  assert.equal(existsSync(join(memoryDir, 'old.md')), false);
 });

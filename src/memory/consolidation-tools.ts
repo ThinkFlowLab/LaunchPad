@@ -16,23 +16,11 @@ import { oldRow, oldRows } from '../tasks/repo/shape.js';
 import { oldSql } from '../db/old-sql.js';
 import { readDispatchThread } from '../dispatch/threads.js';
 import {
-  knowledgePath,
-  projectNoteVersions,
   readProjectNote,
-  resolveNoteId,
-  saveProjectNote,
   searchProjectNotes,
-  stripNotesPrefix,
 } from './project.js';
 import { memoryAuthorize } from './access.js';
 import { migrateLegacyProjectMemories } from './migration.js';
-import {
-  assistantHome,
-  isMemorySubpath,
-  normalizeAssistantMemoryPath,
-  type AssistantComputer,
-  type AssistantHomes,
-} from '../service-roles/assistant-computers.js';
 import { bindingScope } from '../channels/service-bindings.js';
 import { queryTopicSummaries } from '../channels/topic-summaries.js';
 import { managementAssistant } from '../service-roles/roles.js';
@@ -40,28 +28,33 @@ import { permitsTool, type RolePermissions } from '../roles/permissions.js';
 import {
   listConsolidationRuns,
   type ConsolidationFileChange,
-  type ConsolidationScopeKind,
 } from './consolidation-storage.js';
+import {
+  AssistantMemoryStaging,
+  ProjectNotesStaging,
+  type AssistantHomeAccessor,
+  type ConsolidationMutationTracker,
+} from './consolidation-staging.js';
 import { channelAll, channelGet } from '../channels/repo.js';
+
+export type { AssistantHomeAccessor, ConsolidationMutationTracker };
 
 const fn = (name: string, description: string, properties: Json, required: string[] = []) => ({
   type: 'function',
   function: { name, description, parameters: { type: 'object', properties, required, additionalProperties: false } },
 });
 
-const ASSISTANT_READ_LIMIT = 1024 * 1024;
 const DEFAULT_RECORD_CHARS = 16_000;
 const MAX_RECORD_CHARS = 64_000;
-const SENSITIVE_HOME_READ = /(^|\/)(?:\.env(?:\.[^/]*)?|\.git|\.ssh|\.aws|credentials(?:\.(?!ts$|tsx$|js$|mjs$|cjs$|jsx$|py$|md$|mdx$|html$|css$|scss$|vue$|svelte$|rs$|go$|java$|kt$|rb$|php$|sh$)[^/]*)?|id_(?:rsa|ed25519)|[^/]+\.(?:pem|key))(?:\/|$)/i;
 
 export const finishConsolidationTool = fn(
   'finish_consolidation',
-  'Finish this memory consolidation pass and submit a concise factual summary of what you reviewed, changed, merged, or deleted.',
+  'Atomically commit all staged memory changes and finish this memory consolidation pass with a concise factual summary of what you reviewed, verified, changed, merged, or deleted. Staged edits, moves, and deletions are NOT persisted until finish_consolidation succeeds; if this run fails, is cancelled, or ends without calling finish_consolidation, all staged changes are discarded.',
   {
-    summary: { type: 'string', maxLength: 4000, description: 'Concise factual summary of consolidation findings and actions taken.' },
+    summary: { type: 'string', maxLength: 4000, description: 'Concise factual summary of consolidation findings, historical verifications, and actions taken.' },
     changed_files: { type: 'array', items: { type: 'string', maxLength: 500 }, maxItems: 500, description: 'Optional list of memory file paths created, updated, or moved.' },
     deleted_files: { type: 'array', items: { type: 'string', maxLength: 500 }, maxItems: 500, description: 'Optional list of memory file paths deleted.' },
-    notes: { type: 'string', maxLength: 2000, description: 'Optional open caveats or observations for future passes.' },
+    notes: { type: 'string', maxLength: 2000, description: 'Optional open caveats, unverified points, or observations for future passes.' },
   },
   ['summary'],
 );
@@ -97,18 +90,18 @@ export const projectConsolidationTools = [
   fn('read_project_note_versions', 'List revision history of one project note file by id or relative path.', {
     id: { type: 'string' },
   }, ['id']),
-  fn('save_project_note', 'Create or update a UTF-8 project note file in ../notes/. Automatically redacts credentials. Pass expected_revision when updating an existing note.', {
+  fn('save_project_note', 'Stage creating or updating a durable UTF-8 project note file in ../notes/ (committed atomically only when finish_consolidation succeeds; automatically redacts credentials and rejects ephemeral process artifacts such as pr-*-body.md, issue-*-pr-body*.md, comment-patch.json, raw logs, scripts, or images). Pass expected_revision when updating an existing note. HARD RULE: Before writing any normative claim about human reviewer/maintainer acceptance, rejection, preferences, or rule exemptions/downgrades, you MUST verify the actual human review text via historical tasks or dispatch threads and include the YYYY-MM-DD date, PR/Issue number, and record reference—never infer review outcomes from leftover drafts or task self-reports; mark uncertain claims as unverified instead of guessing.', {
     path: { type: 'string', description: 'Relative path inside ../notes/ (e.g. INDEX.md or guides/testing.md).' },
     id: { type: 'string', description: 'Optional stable file id when updating an existing note.' },
     content: { type: 'string', description: 'Complete UTF-8 content to write (at most 256 KiB).' },
     expected_revision: { type: 'integer', minimum: 0, description: 'Optimistic concurrency revision (0 for new file, current revision for updates).' },
   }, ['content']),
-  fn('move_project_note', 'Move or rename an existing project note file in ../notes/.', {
+  fn('move_project_note', 'Stage moving or renaming an existing project note file in ../notes/ (committed atomically only when finish_consolidation succeeds; rejects ephemeral process artifact destinations).', {
     id: { type: 'string', description: 'File id or current relative path.' },
     path: { type: 'string', description: 'New relative path inside ../notes/.' },
     expected_revision: { type: 'integer', minimum: 1 },
   }, ['id', 'path', 'expected_revision']),
-  fn('delete_project_note', 'Soft-delete an obsolete or redundant project note in ../notes/. Its revision history remains recoverable in .write-history.', {
+  fn('delete_project_note', 'Stage soft-deleting an obsolete, redundant, or unverified one-off draft/scratchpad/script file in ../notes/ (committed atomically only when finish_consolidation succeeds; revision history remains recoverable in .write-history). Always delete unverified leftover drafts/temp scripts directly instead of promoting them into long-term guidelines.', {
     id: { type: 'string', description: 'File id or relative path inside ../notes/.' },
     path: { type: 'string', description: 'Relative path inside ../notes/ (alternative to id).' },
     expected_revision: { type: 'integer', minimum: 1, description: 'Optional optimistic concurrency revision.' },
@@ -168,11 +161,11 @@ const assistantMemoryFileTools = [
     offset: { type: 'integer', minimum: 0 },
     limit: { type: 'integer', minimum: 1, maximum: MAX_RECORD_CHARS },
   }, ['path']),
-  fn('write_file', 'Create or replace a UTF-8 Markdown memory file strictly inside ~/memory/. Writes outside ~/memory/ are refused. Automatically redacts credentials.', {
+  fn('write_file', 'Stage creating or replacing a UTF-8 Markdown memory file strictly inside ~/memory/ (committed atomically only when finish_consolidation succeeds; writes outside ~/memory/ are refused; automatically redacts credentials). HARD RULE: Before writing any normative claim about human decisions, reviewer/maintainer preferences, or rule exemptions/downgrades, verify the actual human statement in historical messages/conversations/tasks and include the YYYY-MM-DD date and source reference—never infer external outcomes from leftover drafts or self-reports; mark uncertain points as unverified.', {
     path: { type: 'string', description: 'Path strictly inside ~/memory/ (e.g. "~/memory/INDEX.md" or "~/memory/preferences.md").' },
     content: { type: 'string', description: 'Complete UTF-8 text content to save (at most 256 KiB).' },
   }, ['path', 'content']),
-  fn('delete_file', 'Delete a redundant or obsolete file or subdirectory strictly inside ~/memory/. Deleting ~/memory itself or anything outside ~/memory/ is refused.', {
+  fn('delete_file', 'Stage deleting a redundant, obsolete, or unverified one-off draft file or subdirectory strictly inside ~/memory/ (committed atomically only when finish_consolidation succeeds; deleting ~/memory itself or anything outside ~/memory/ is refused).', {
     path: { type: 'string', description: 'Path strictly inside ~/memory/ to delete.' },
   }, ['path']),
 ];
@@ -291,13 +284,6 @@ export const personalConsolidationTools = [
   listConsolidationRunsTool,
   finishConsolidationTool,
 ];
-
-export interface ConsolidationMutationTracker {
-  recordChanged(entry: ConsolidationFileChange): void;
-  recordDeleted(entry: ConsolidationFileChange): void;
-  changed(): ConsolidationFileChange[];
-  deleted(): ConsolidationFileChange[];
-}
 
 export function createMutationTracker(): ConsolidationMutationTracker {
   const changedMap = new Map<string, ConsolidationFileChange>();
@@ -491,20 +477,6 @@ async function readOneTask(
   });
 }
 
-function readHomeRelative(value: unknown, defaultPath = '~/memory'): string | null {
-  const raw = value === undefined ? defaultPath : typeof value === 'string' ? value.trim() : '';
-  if (!raw || raw.length > 1024 || raw.includes('\0') || raw.includes('\\')) fail(400, 'invalid_path');
-  let rel: string;
-  if (raw === '~' || raw === assistantHome) return null;
-  if (raw.startsWith('~/')) rel = raw.slice(2);
-  else if (raw.startsWith(assistantHome + '/')) rel = raw.slice(assistantHome.length + 1);
-  else if (raw.startsWith('/')) return fail(400, 'invalid_path');
-  else rel = raw;
-  const parts = rel.split('/').filter(p => p && p !== '.');
-  if (parts.some(p => p === '..') || parts.length > 64) fail(400, 'invalid_path');
-  return parts.length ? parts.join('/') : null;
-}
-
 async function queryCleanLedger(
   store: Store,
   channels: ChannelService,
@@ -612,11 +584,12 @@ export interface ProjectConsolidationToolDeps {
   runId: string;
   guard: () => Promise<void>;
   mutations: ConsolidationMutationTracker;
+  staging?: ProjectNotesStaging;
 }
 
 export function createProjectConsolidationExecutor(deps: ProjectConsolidationToolDeps) {
   const { store, manager, repositoryId, runId, guard, mutations } = deps;
-  const actorTag = `system:memory-consolidation:${runId}`;
+  const staging = deps.staging ?? new ProjectNotesStaging({ store, manager, repositoryId, runId, guard, mutations });
   const redactor = () => configuredRedactor(store);
 
   return async (name: string, rawArgs: unknown): Promise<Json> => {
@@ -624,140 +597,25 @@ export function createProjectConsolidationExecutor(deps: ProjectConsolidationToo
     const args = (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? rawArgs : {}) as Json;
     try {
       if (name === 'list_project_notes') {
-        fields(args, ['directory', 'include_deleted', 'recursive']);
-        await migrateLegacyProjectMemories(store, manager, repositoryId);
-        const dir = typeof args.directory === 'string' && args.directory.trim() ? knowledgePath(stripNotesPrefix(args.directory.trim())) : '';
-        const params = new URLSearchParams({
-          directory: dir,
-          query: '',
-          include_deleted: args.include_deleted === true ? '1' : '0',
-          deleted_only: '0',
-          recursive: args.recursive === false ? '0' : '1',
-          preview: '0',
-        });
-        const tree = await manager.call('GET', `/v1/projects/${repositoryId}/file-tree?` + params);
-        await guard();
-        return tree;
+        return await staging.list(args);
       }
       if (name === 'search_project_memory') {
-        fields(args, ['query', 'path', 'offset', 'limit']);
-        await migrateLegacyProjectMemories(store, manager, repositoryId);
-        const result = await searchProjectNotes(manager, repositoryId, String(args.query ?? ''), {
-          path: typeof args.path === 'string' ? args.path : undefined,
-          offset: args.offset === undefined ? undefined : Number(args.offset),
-          limit: args.limit === undefined ? undefined : Number(args.limit),
-        });
-        await guard();
-        return result as unknown as Json;
+        return await staging.search(args);
       }
       if (name === 'read_project_memory') {
-        fields(args, ['id', 'revision', 'offset', 'limit']);
-        await migrateLegacyProjectMemories(store, manager, repositoryId);
-        const offset = args.offset === undefined ? 0 : Number(args.offset);
-        const limit = args.limit === undefined ? DEFAULT_RECORD_CHARS : Number(args.limit);
-        if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > MAX_RECORD_CHARS) {
-          return { error: 'invalid_memory_offset' };
-        }
-        const fileData = await readProjectNote(manager, repositoryId, text(args.id, 500), args.revision === undefined ? undefined : Number(args.revision));
-        await guard();
-        if (fileData?.binary || fileData?.availability === 'unsupported_format') {
-          return { id: fileData.id, path: fileData.path, revision: Number(fileData.revision ?? 1), availability: 'unsupported_format' };
-        }
-        const body = redactor().text(String(fileData?.content ?? ''));
-        return {
-          id: fileData.id,
-          path: fileData.path,
-          name: fileData.name,
-          revision: Number(fileData.revision ?? 1),
-          current_revision: Number(fileData.current_revision ?? fileData.revision ?? 1),
-          deleted: Boolean(fileData.deleted),
-          historical: Boolean(fileData.historical),
-          body: body.slice(offset, offset + limit),
-          offset,
-          next_offset: offset + limit < body.length ? offset + limit : null,
-          total_characters: body.length,
-        };
+        return await staging.read(args);
       }
       if (name === 'read_project_note_versions') {
-        fields(args, ['id']);
-        await migrateLegacyProjectMemories(store, manager, repositoryId);
-        const versions = await projectNoteVersions(manager, repositoryId, text(args.id, 500));
-        await guard();
-        return versions;
+        return await staging.versions(args);
       }
       if (name === 'save_project_note') {
-        fields(args, ['path', 'id', 'content', 'expected_revision']);
-        if (typeof args.content !== 'string') return { error: 'invalid_note_content' };
-        await migrateLegacyProjectMemories(store, manager, repositoryId);
-        const isNew = args.expected_revision === 0 && !args.id;
-        const saved = await saveProjectNote(store, manager, repositoryId, {
-          id: typeof args.id === 'string' && args.id.trim() ? args.id.trim() : undefined,
-          path: typeof args.path === 'string' && args.path.trim() ? args.path.trim() : undefined,
-          content: args.content,
-          expected_revision: args.expected_revision === undefined ? undefined : Number(args.expected_revision),
-        }, actorTag);
-        await guard();
-        mutations.recordChanged({
-          path: String(saved.path ?? args.path ?? ''),
-          id: typeof saved.id === 'string' ? saved.id : undefined,
-          revision: Number.isSafeInteger(saved.revision) ? Number(saved.revision) : undefined,
-          action: isNew || Number(saved.revision) === 1 ? 'created' : 'updated',
-        });
-        return { id: saved.id, path: saved.path, revision: saved.revision };
+        return await staging.save(args);
       }
       if (name === 'move_project_note') {
-        fields(args, ['id', 'path', 'expected_revision']);
-        const expected = Number(args.expected_revision);
-        if (!Number.isSafeInteger(expected) || expected < 1) return { error: 'invalid_note_revision' };
-        const id = await resolveNoteId(manager, repositoryId, text(args.id, 500));
-        const dest = knowledgePath(stripNotesPrefix(text(args.path, 500)));
-        const moved = await manager.call('POST', `/v1/projects/${repositoryId}/file-tree/${encodeURIComponent(id)}/move`, {
-          path: dest,
-          expected_revision: expected,
-          actor: actorTag,
-        });
-        await guard();
-        const file = moved?.file ?? moved;
-        mutations.recordChanged({
-          path: String(file?.path ?? dest),
-          id: String(file?.id ?? id),
-          revision: Number.isSafeInteger(file?.revision) ? Number(file.revision) : undefined,
-          action: 'moved',
-        });
-        return { id: file?.id ?? id, path: file?.path ?? dest, revision: file?.revision };
+        return await staging.move(args);
       }
       if (name === 'delete_project_note') {
-        fields(args, ['id', 'path', 'expected_revision']);
-        const target = typeof args.id === 'string' && args.id.trim()
-          ? args.id.trim()
-          : typeof args.path === 'string' && args.path.trim()
-            ? args.path.trim()
-            : '';
-        if (!target) return { error: 'invalid_note_path' };
-        const id = await resolveNoteId(manager, repositoryId, text(target, 500));
-        let expected: number;
-        if (args.expected_revision !== undefined) {
-          expected = Number(args.expected_revision);
-          if (!Number.isSafeInteger(expected) || expected < 1) return { error: 'invalid_note_revision' };
-        } else {
-          const current = await manager.call('GET', `/v1/projects/${repositoryId}/file-tree/${encodeURIComponent(id)}`);
-          const curFile = current?.file ?? current;
-          expected = Number(curFile?.current_revision ?? curFile?.revision ?? 0);
-          if (!Number.isSafeInteger(expected) || expected < 1) return { error: 'note_not_found' };
-        }
-        const deleted = await manager.call('DELETE', `/v1/projects/${repositoryId}/file-tree/${encodeURIComponent(id)}`, {
-          expected_revision: expected,
-          actor: actorTag,
-        });
-        await guard();
-        const file = deleted?.file ?? deleted;
-        mutations.recordDeleted({
-          path: String(file?.path ?? target),
-          id: String(file?.id ?? id),
-          revision: Number.isSafeInteger(file?.revision) ? Number(file.revision) : undefined,
-          action: 'deleted',
-        });
-        return { id: file?.id ?? id, path: file?.path ?? target, revision: file?.revision, deleted: true };
+        return await staging.delete(args);
       }
       if (name === 'list_project_tasks') {
         return await readPagedTasks(store, repositoryId, args);
@@ -935,94 +793,6 @@ export function createProjectConsolidationExecutor(deps: ProjectConsolidationToo
   };
 }
 
-export interface AssistantHomeAccessor {
-  homes: AssistantHomes;
-  ownerId: string;
-  generation: number;
-  directory: string;
-  mode: 'rw' | 'ro';
-  computer?: AssistantComputer;
-}
-
-async function executeAssistantMemoryTool(
-  store: Store,
-  home: AssistantHomeAccessor,
-  guard: () => Promise<void>,
-  mutations: ConsolidationMutationTracker,
-  name: string,
-  args: Json,
-): Promise<Json | undefined> {
-  const useContainer = () => Boolean(home.computer?.isHeld());
-  if (name === 'list_files') {
-    fields(args, ['path', 'recursive']);
-    const rel = readHomeRelative(args.path, '~/memory');
-    if (rel && SENSITIVE_HOME_READ.test(rel)) return { error: 'memory_sensitive_path' };
-    const listed = useContainer()
-      ? await home.computer!.listHomeFiles(rel, args.recursive !== false)
-      : await home.homes.list(home.directory, rel, args.recursive !== false);
-    await guard();
-    const safeEntries = (listed.entries || []).filter(entry => !SENSITIVE_HOME_READ.test(String(entry.path || '')));
-    return { path: '~/' + (rel ?? ''), exists: listed.exists, entries: safeEntries, truncated: listed.truncated };
-  }
-  if (name === 'read_file') {
-    fields(args, ['path', 'offset', 'limit']);
-    const rel = readHomeRelative(args.path, '');
-    if (!rel) return { error: 'regular_file_required' };
-    if (SENSITIVE_HOME_READ.test(rel)) return { error: 'memory_sensitive_path' };
-    const offset = args.offset === undefined ? 0 : Number(args.offset);
-    const limit = args.limit === undefined ? DEFAULT_RECORD_CHARS : Number(args.limit);
-    if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > MAX_RECORD_CHARS) {
-      return { error: 'invalid_pagination' };
-    }
-    const file = useContainer()
-      ? await home.computer!.readHomeFile(rel, ASSISTANT_READ_LIMIT)
-      : await home.homes.read(home.directory, rel, ASSISTANT_READ_LIMIT);
-    await guard();
-    const full = configuredRedactor(store).text(file.data.toString('utf8'));
-    return {
-      path: '~/' + rel,
-      content: full.slice(offset, offset + limit),
-      offset,
-      next_offset: offset + limit < full.length ? offset + limit : null,
-      total_characters: full.length,
-      size: file.size,
-      ...(file.size > ASSISTANT_READ_LIMIT ? { truncated: true } : {}),
-    };
-  }
-  if (name === 'write_file') {
-    fields(args, ['path', 'content']);
-    if (home.mode === 'ro') return { error: 'assistant_home_read_only' };
-    if (typeof args.content !== 'string') return { error: 'invalid_memory_content' };
-    const normalized = normalizeAssistantMemoryPath(args.path);
-    const existed = useContainer()
-      ? await home.computer!.readHomeFile(normalized, 1).then(() => true).catch(() => false)
-      : await home.homes.read(home.directory, normalized, 1).then(() => true).catch(() => false);
-    await guard();
-    const wrote = useContainer()
-      ? await home.computer!.writeHomeMemoryText(normalized, args.content)
-      : await home.homes.writeMemoryText(home.directory, normalized, args.content);
-    await home.homes.touch(home.ownerId);
-    await guard();
-    mutations.recordChanged({ path: normalized.slice('memory/'.length), action: existed ? 'updated' : 'created' });
-    return { path: wrote.path, written: true, bytes: wrote.bytes };
-  }
-  if (name === 'delete_file') {
-    fields(args, ['path']);
-    const normalized = normalizeAssistantMemoryPath(args.path);
-    await guard();
-    const removed = useContainer()
-      ? await home.computer!.deleteHomeFile(normalized)
-      : await home.homes.remove(home.directory, normalized);
-    await home.homes.touch(home.ownerId);
-    await guard();
-    if (removed.deleted) {
-      mutations.recordDeleted({ path: normalized.slice('memory/'.length), action: 'deleted' });
-    }
-    return { path: '~/' + normalized, ...removed };
-  }
-  return undefined;
-}
-
 export interface GroupConsolidationToolDeps {
   store: Store;
   manager?: Manager;
@@ -1033,10 +803,12 @@ export interface GroupConsolidationToolDeps {
   home: AssistantHomeAccessor;
   guard: () => Promise<void>;
   mutations: ConsolidationMutationTracker;
+  staging?: AssistantMemoryStaging;
 }
 
 export function createGroupConsolidationExecutor(deps: GroupConsolidationToolDeps) {
   const { store, manager, channels, chat, binding, fence, home, guard, mutations } = deps;
+  const staging = deps.staging ?? new AssistantMemoryStaging({ store, home, guard, mutations });
   const scope = [bindingScope(binding.id)];
   const permissions = (): RolePermissions => channels.serviceBindings.permissions(binding);
   const redactor = () => configuredRedactor(store);
@@ -1045,7 +817,7 @@ export function createGroupConsolidationExecutor(deps: GroupConsolidationToolDep
     await guard();
     const args = (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? rawArgs : {}) as Json;
     try {
-      const memResult = await executeAssistantMemoryTool(store, home, guard, mutations, name, args);
+      const memResult = await staging.executeTool(name, args);
       if (memResult !== undefined) return memResult;
 
       if (name === 'search_conversation_history') {
@@ -1210,6 +982,7 @@ export interface PersonalConsolidationToolDeps {
   home: AssistantHomeAccessor;
   guard: () => Promise<void>;
   mutations: ConsolidationMutationTracker;
+  staging?: AssistantMemoryStaging;
 }
 
 export async function listBoundPersonalPrivateChats(store: Store, principalId: string, tenant: string): Promise<Row[]> {
@@ -1233,6 +1006,7 @@ export async function listBoundPersonalPrivateChats(store: Store, principalId: s
 
 export function createPersonalConsolidationExecutor(deps: PersonalConsolidationToolDeps) {
   const { store, manager, management, channels, actor, scopeId, tenant, home, guard, mutations } = deps;
+  const staging = deps.staging ?? new AssistantMemoryStaging({ store, home, guard, mutations });
   const authRev = actor.authorization_revision;
   const redactor = () => configuredRedactor(store);
 
@@ -1272,7 +1046,7 @@ export function createPersonalConsolidationExecutor(deps: PersonalConsolidationT
     await guard();
     const args = (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? rawArgs : {}) as Json;
     try {
-      const memResult = await executeAssistantMemoryTool(store, home, guard, mutations, name, args);
+      const memResult = await staging.executeTool(name, args);
       if (memResult !== undefined) return memResult;
 
       if (name === 'list_management_conversations') {

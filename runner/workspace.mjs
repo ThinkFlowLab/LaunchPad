@@ -11,6 +11,7 @@ import { git as storeGit, storeRoot } from './store.mjs';
 import {withWorkspaceLock} from './workspace-lock.mjs';
 import {clearStaleGitLocks,lockGraceMs} from './git-locks.mjs';
 import { Notes } from './notes.mjs';
+import { assertDurableNoteWritePath } from './note-path.mjs';
 import { tasksDirectory, worktreesDirectory, workspaceRoot as projectRoot } from './paths.mjs';
 import { ArtifactArchiveError, extractArtifactZip, MAX_ARTIFACT_COMPRESSED_BYTES } from './artifact-zip.mjs';
 import { noSpace } from './disk.mjs';
@@ -406,6 +407,7 @@ export async function workspace(input,workspaceRoot=tasksDirectory,gitRoot=store
   const notePath=!input.sha&&!input.snapshot?await noteTarget(input.path):null;
   if(notePath!==null&&input.type==='workspace_write'){
     if(input.mode!=='100644'||typeof input.base64!=='string'||!Number.isSafeInteger(input.offset)||input.offset<0)throw new Error('invalid_note_write');
+    assertDurableNoteWritePath(notePath);
     const chunk=Buffer.from(input.base64,'base64');
     if(input.offset===0&&input.final===true)return notes.write(notePath,chunk.toString('utf8'));
     await mkdir(root,{recursive:true});

@@ -19,6 +19,7 @@ import { TaskRecords } from './service.js';
 import { taskTools, taskRecordInstructions } from './record-tools.js';
 import { eventSubscriptionInstructions, eventSubscriptionToolNames, eventSubscriptionTools, executeTaskSubscriptionTool } from './event-subscriptions.js';
 import { memoryTool, memoryTools } from '../memory/project.js';
+import { ephemeralNoteArtifact, extractProjectNoteRelativePath } from '../../runner/note-path.mjs';
 import { taskTraceAccess } from '../memory/access.js';
 import { runTeam } from '../roles/team.js';
 import { roleWorkspaces } from '../roles/workspace.js';
@@ -212,6 +213,9 @@ export async function runEventTeam(options: {
         if (!validNotesPath(args?.path)) {
           return { error: 'invalid_artifact_path', message: 'Event tasks may only write persistent project notes at ../notes/<name>.' };
         }
+        const noteRel = extractProjectNoteRelativePath(args?.path);
+        const blocked = noteRel !== null ? ephemeralNoteArtifact(noteRel) : null;
+        if (blocked) return { error: blocked.code, reason: blocked.reason, message: blocked.message };
         if (typeof args?.content !== 'string') return { error: 'invalid_artifact_content' };
       }
       if (name === 'run_command' && (typeof args?.command !== 'string' || !args.command.trim())) {
