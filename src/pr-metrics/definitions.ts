@@ -91,6 +91,8 @@ export interface MetricDefinition {
 export const PR_METRICS_DEFINITIONS: readonly MetricDefinition[] = [
   { id: 'pr_opened', label: 'PR 新建数', category: 'funnel', unit: 'count', trend: true, compare: true, historical_backfillable: true, formula: '窗口内新建 PR 数（按 created_at）' },
   { id: 'pr_merged', label: 'PR 合入数', category: 'funnel', unit: 'count', trend: true, compare: true, historical_backfillable: true, formula: '窗口内合并 PR 数，区分默认分支与非默认分支' },
+  { id: 'effective_merges_30d', label: '有效合入（满 30 天）', category: 'funnel', unit: 'count', trend: false, compare: true, historical_backfillable: true, formula: '窗口内满 30 天的默认分支合入 PR 中，前 720 小时内无未驳回的回滚归因的数量' },
+  { id: 'cohort_revert_rate_30d', label: '同批 30 天回滚率', category: 'quality', unit: 'per_1k', trend: false, compare: true, historical_backfillable: true, formula: '同批满 30 天的默认分支合入 PR 中，前 720 小时内有未驳回回滚归因的 PR 数 / 同批 PR 数 × 1000' },
   { id: 'closed_unmerged_rate', label: '未合入关闭率（弃单率）', category: 'funnel', unit: 'pct', trend: true, compare: true, historical_backfillable: true, formula: '窗口内关闭且未合入 PR / 已终结 PR（合并+关闭未合并）' },
   { id: 'net_backlog_change', label: '净积压变化', category: 'funnel', unit: 'count', trend: true, compare: true, historical_backfillable: true, formula: 'Opened - Merged - ClosedUnmerged（窗口内）' },
   { id: 'bot_pr_adoption_rate', label: 'Bot PR 采纳合入率', category: 'funnel', unit: 'pct', trend: true, compare: true, historical_backfillable: true, formula: '窗口内已终结 Bot PR 中合入的比例；多轮修订后合入率仅统计 review_rounds>0 的 Bot PR' },

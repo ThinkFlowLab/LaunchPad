@@ -1571,6 +1571,11 @@ function createDeliveryHealthDashboard({ repositoryId, initialData, initialWindo
     );
     const g2Grid = element('dl', '', 'delivery-kv-grid');
     addKv(g2Grid, '近 7d 合入总数', `${vel.merged_7d_count ?? 0} 个`, `窗口内 ${vel.merged_window_count ?? 0} 个`);
+    const cohort = snap.observability?.funnel?.throughput_30d;
+    if (cohort) {
+      addKv(g2Grid, '有效合入 · 满 30 天', cohort.samples ? `${cohort.effective} / ${cohort.samples} 个` : '暂无样本',
+        `同批回滚 ${cohort.reverted} 个 · ${fmtDeliveryPermille(cohort.revert_rate_per_1k)} · 合入时间 ${cohort.merge_from.slice(0, 10)} 至 ${cohort.merge_to.slice(0, 10)}`);
+    }
     addKv(g2Grid, '合入耗时 P50 / P90', `${fmtDeliveryHours(vel.merge_time_p50_hours)} / ${fmtDeliveryHours(vel.merge_time_p90_hours)}`, '7 天默认分支');
     addKv(g2Grid, '检视轮次 P95 / 等审批 P50', `${vel.review_rounds_p95 != null ? `${vel.review_rounds_p95} 轮` : '—'} / ${fmtDeliveryHours(vel.wait_for_approval_p50_hours)}`, '辅助过程观测');
     g2.append(g2Head, g2Grid);

@@ -122,6 +122,12 @@ async function renderEfficiencyPage(request) {
           const baseTo = String(headline.window.baseline_to || '').slice(0, 10);
           card.append(element('p', `对比窗口：近 30 天 ${from} ~ ${to} · 基线 ${baseFrom} ~ ${baseTo} · 已合 PR ${Number(headline.merged_current || 0)} / 基线 ${Number(headline.merged_baseline || 0)}`, 'eff-window-note'));
         }
+        const cohort = row.throughput_30d;
+        if (cohort) {
+          card.append(element('p', cohort.samples
+            ? `有效合入 ${cohort.effective} / ${cohort.samples}（满 30 天） · 同批回滚率 ${cohort.revert_rate_per_1k}‰`
+            : '有效合入与同批回滚率 · 暂无满 30 天的样本', 'eff-window-note'));
+        }
         card.append(renderEfficiencyHeadline(row, { compact: false }));
         list.append(card);
       }

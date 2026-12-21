@@ -242,6 +242,8 @@ test('PR delivery health metrics render across #/projects snapshot, single-proje
     await settingsForm.getByRole('button', { name: '保存指标配置' }).click();
     expect((await saveResp).status()).toBe(200);
     await expect(page.getByTestId('delivery-goal-velocity')).toContainText('36h');
+    await expect(page.getByTestId('delivery-goal-velocity')).toContainText('有效合入');
+    await expect(page.getByTestId('delivery-goal-velocity')).toContainText('同批回滚');
 
     // Verify Project Checkup (formerly AI Evaluation & Roadmap, #/projects/101/overview/health) stays focused on AI Caretaking without mixing in delivery-health-dashboard
     await page.locator('[data-workbench-view="health"]').click();
@@ -391,6 +393,8 @@ test('PR delivery health metrics render across #/projects snapshot, single-proje
     await expect(singleObs).toHaveAttribute('data-observability', 'present');
     await expect(page.getByTestId('public-board-observability-meta')).toContainText('observability-v1');
     await expect(page.getByTestId('public-board-observability-funnel')).toContainText('默认分支合入');
+    await expect(page.getByTestId('public-board-observability-funnel')).toContainText('有效合入');
+    await expect(page.getByTestId('public-board-observability-funnel')).toContainText('同批回滚');
     await expect(page.getByTestId('public-board-observability-funnel')).toContainText('人类');
     await expect(page.getByTestId('public-board-observability-funnel')).toContainText('Bot');
     await expect(page.getByTestId('public-board-observability-funnel-table')).toBeVisible();
@@ -483,6 +487,8 @@ test('PR delivery health metrics render across #/projects snapshot, single-proje
     await expect(efficiency).toContainText('fixture/project-101');
     await expect(page.getByTestId('public-delivery-window')).toContainText('observability-v1');
     await expect(page.getByTestId('public-delivery-funnel')).toContainText('默认分支合入');
+    await expect(page.getByTestId('public-delivery-funnel')).toContainText('有效合入');
+    await expect(page.getByTestId('public-delivery-funnel')).toContainText('同批回滚');
     await expect(page.getByTestId('public-delivery-dwell')).toContainText('Draft → Ready');
     await expect(page.getByTestId('public-delivery-dwell')).toContainText('获批 → 合入');
     await expect(page.getByTestId('public-delivery-aging')).toContainText('1 ~ 3 天');

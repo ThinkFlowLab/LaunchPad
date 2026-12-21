@@ -514,10 +514,20 @@ export interface AiTaskRoiRow {
   avg_cost_by_currency: Array<{ currency: string; amount: number }>;
 }
 
+export interface EffectiveThroughput {
+  merge_from: string;
+  merge_to: string;
+  samples: number;
+  effective: number | null;
+  reverted: number;
+  revert_rate_per_1k: number | null;
+}
+
 export interface DeliveryObservability {
   definitions_version: string;
   window: { from: string; to: string; days: number };
   funnel: {
+    throughput_30d: EffectiveThroughput;
     opened: number;
     opened_default: number;
     merged_default: number;
@@ -659,6 +669,7 @@ export interface CrossRepoEfficiencyHeadline {
 }
 
 export interface CrossRepoDeliveryRow {
+  throughput_30d: EffectiveThroughput;
   repository_id: string;
   full_name: string;
   default_branch: string;

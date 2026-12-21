@@ -303,6 +303,11 @@
       tiles([
         { label: '新建 PR', value: n(f.opened), sub: `默认分支新建 ${n(f.opened_default)}` },
         { label: '默认分支合入', value: n(f.merged_default), sub: `其他分支合入 ${n(f.merged_other)}` },
+        ...(f.throughput_30d ? [{
+          label: '有效合入（满 30 天）',
+          value: f.throughput_30d.samples ? `${n(f.throughput_30d.effective)} / ${n(f.throughput_30d.samples)}` : '暂无样本',
+          sub: `同批回滚率 ${perK(f.throughput_30d.revert_rate_per_1k)}`,
+        }] : []),
         { label: '关闭未合入', value: n(f.closed_unmerged), sub: `关闭未合入率 ${pct(f.closed_unmerged_rate_pct)}` },
         { label: '净积压变化', value: signed(f.net_backlog_change), sub: `开放 ${n(wip.open_total)}（草稿 ${n(wip.draft)} · 非草稿 ${n(wip.non_draft)}）` },
       ]) + `<div class="table-wrap" style="margin-top:10px"><table data-testid="public-board-observability-funnel-table" style="min-width:520px">

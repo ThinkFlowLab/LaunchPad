@@ -855,6 +855,7 @@ export async function getCrossRepoDeliverySnapshot(
       breach_count: breachCount,
       attention_count: attentionCount,
       breaches: snap.breaches,
+      throughput_30d: snap.observability.funnel.throughput_30d,
       merged_7d: snap.velocity.merged_7d_count,
       merge_p50_hours: snap.velocity.merge_time_p50_hours,
       merge_p90_hours: snap.velocity.merge_time_p90_hours,

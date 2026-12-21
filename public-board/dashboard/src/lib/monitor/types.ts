@@ -364,6 +364,14 @@ export type PublicBoardObservability = {
     opened: number
     opened_default: number
     merged_default: number
+    throughput_30d?: {
+      merge_from: string
+      merge_to: string
+      samples: number
+      effective: number | null
+      reverted: number
+      revert_rate_per_1k: number | null
+    }
     merged_other: number
     closed_unmerged: number
     closed_unmerged_rate_pct: number | null

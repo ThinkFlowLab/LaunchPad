@@ -173,6 +173,24 @@ export async function computeDeliveryObservability(
   const notes: string[] = [];
   const reads = new ReadBatch();
 
+  // Bucket by completion of the 30-day observation, so even a 7-day report has a fully observed cohort.
+  // Keep the bound on merged_at indexable, with no overlap between adjacent reporting periods.
+  const horizon = 30 * 86_400_000;
+  const mergeFrom = new Date(Date.parse(fromIso) - horizon).toISOString();
+  const mergeTo = new Date(Math.min(Date.parse(toIso), nowMs) - horizon).toISOString();
+  const maturePromise = reads.start(fastGet(store,
+    `SELECT count(*) AS samples,
+            count(*) FILTER (WHERE EXISTS (
+              SELECT 1 FROM pr_outcome_attributions a
+              WHERE a.repository_id=m.repository_id AND a.target_pr_number=m.pr_number
+                AND a.outcome_kind='revert' AND a.confidence <> 'manual_dismissed'
+                AND a.detected_at >= m.merged_at AND a.detected_at <= m.merged_at + interval '720 hours'
+            )) AS reverted
+     FROM pr_lifecycle_metrics m
+     WHERE repository_id=? AND state='merged' AND target_is_default_branch=1
+       AND merged_at > ? AND merged_at <= ?`,
+    repositoryId, mergeFrom, mergeTo,
+  ));
   const createdPromise = reads.start(fastAll(store,
     `SELECT pr_number, target_is_default_branch, is_bot_pr, created_at, ready_for_review_at,
             first_effective_feedback_at, author_github_id, author_login
@@ -316,6 +334,9 @@ export async function computeDeliveryObservability(
   const changesRequestedPrs = new Set(changesRequestedRows.map(r => Number(r.pr_number)));
 
   // ---- 1. Funnel & human/bot split ----
+  const mature = await reads.settle(maturePromise);
+  const samples = Number(mature?.samples ?? 0);
+  const reverted = Number(mature?.reverted ?? 0);
   const opened = createdRows.length;
   const openedDefault = createdRows.filter(r => Number(r.target_is_default_branch) === 1).length;
   const mergedDefaultCount = mergedDefault.length;
@@ -731,6 +752,14 @@ export async function computeDeliveryObservability(
       opened,
       opened_default: openedDefault,
       merged_default: mergedDefaultCount,
+      throughput_30d: {
+        merge_from: mergeFrom,
+        merge_to: mergeTo,
+        samples,
+        effective: samples ? samples - reverted : null,
+        reverted,
+        revert_rate_per_1k: samples ? round2(reverted * 1000 / samples) : null,
+      },
       merged_other: mergedOtherCount,
       closed_unmerged: closedUnmerged,
       closed_unmerged_rate_pct: closedUnmergedRate,
@@ -947,6 +976,11 @@ async function computeAiTaskRoi(
 export function observabilityMetricValue(obs: DeliveryObservability, metricId: string): { value: number | null; samples: number | null } {
   switch (metricId) {
     case 'pr_opened': return { value: obs.funnel.opened, samples: null };
+    case 'effective_merges_30d':
+    case 'cohort_revert_rate_30d': {
+      const cohort = obs.funnel.throughput_30d;
+      return { value: metricId === 'effective_merges_30d' ? cohort.effective : cohort.revert_rate_per_1k, samples: cohort.samples };
+    }
     case 'pr_merged': return { value: obs.funnel.merged_default, samples: null };
     case 'closed_unmerged_rate': return { value: obs.funnel.closed_unmerged_rate_pct, samples: obs.funnel.opened };
     case 'net_backlog_change': return { value: obs.funnel.net_backlog_change, samples: null };

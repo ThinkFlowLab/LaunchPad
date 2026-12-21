@@ -55,6 +55,16 @@ const METRIC_GROUPS: MetricGroup[] = [
             : '—',
       },
       {
+        id: 'effective_merges_30d',
+        label: '有效合入（满 30 天） / 同批回滚率',
+        cell: (health) => {
+          const cohort = health.observability?.funnel.throughput_30d
+          return cohort?.samples
+            ? `${cohort.effective} / ${cohort.samples} · ${cohort.revert_rate_per_1k}‰`
+            : '—'
+        },
+      },
+      {
         id: 'closed_unmerged',
         label: '关闭未合入率',
         cell: (health) =>

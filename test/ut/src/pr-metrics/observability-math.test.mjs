@@ -128,6 +128,8 @@ test('observability with empty data and missing timestamps reports zero/null wit
   assert.equal(empty.definitions_version, PR_METRICS_DEFINITIONS_VERSION);
   assert.equal(empty.funnel.opened, 0);
   assert.equal(empty.funnel.merged_default, 0);
+  assert.equal(empty.funnel.throughput_30d.effective, null);
+  assert.equal(empty.funnel.throughput_30d.revert_rate_per_1k, null);
   assert.equal(empty.funnel.closed_unmerged_rate_pct, null);
   assert.equal(empty.wip.open_total, 0);
   assert.equal(empty.dwell.ttfr.samples, 0);
@@ -218,4 +220,33 @@ test('issue lifecycle recomputation counts reopen, ignores author/noise-bot comm
   assert.equal(obs.issues.ttfr.samples, 1);
   assert.equal(obs.issues.ttfr.p50_hours, 4);
   assert.equal(obs.issues.ttfr.within_30m_pct, 0);
+});
+
+test('only count matured default branch merges and deduplicate non-dismissed reverts within 720h', async t => {
+  const store = await createTempStore(t);
+  const sql = oldSql(store.pg);
+  const nowMs = Date.parse('2026-12-01T12:00Z');
+  const ago = hours => new Date(nowMs - hours * 3600000).toISOString();
+  // First three qualify. The others are immature, at the preceding period boundary or off main.
+  for (const [pr, age] of [[1, 720], [2, 721], [3, 722], [4, 719], [5, 888], [6, 750]]) {
+    await sql.run(`INSERT INTO pr_lifecycle_metrics
+      (repository_id,pr_number,state,target_is_default_branch,created_at,merged_at,updated_at)
+      VALUES('101',?,'merged',?,?,?,?)`, pr, pr === 6 ? 0 : 1, ago(age + 1), ago(age), ago(age));
+  }
+  for (const [ref, pr, age] of [['exact', 1, 0], ['duplicate', 1, 24], ['late', 2, 0], ['dismissed', 3, 1], ['early', 3, 730]]) {
+    await sql.run(`INSERT INTO pr_outcome_attributions
+      (id,repository_id,target_pr_number,outcome_kind,evidence_type,evidence_ref,confidence,detected_at)
+      VALUES(?,'101',?,'revert','pr',?,?,?)`,
+      ref, pr, ref, ref === 'dismissed' ? 'manual_dismissed' : 'deterministic', ago(age));
+  }
+  const obs = await computeDeliveryObservability(store, '101', { fromIso: ago(168), toIso: ago(0), nowMs });
+  assert.deepEqual(obs.funnel.throughput_30d, {
+    merge_from: ago(888), merge_to: ago(720), samples: 3, effective: 2, reverted: 1, revert_rate_per_1k: 333.33,
+  });
+  assert.deepEqual(observabilityMetricValue(obs, 'effective_merges_30d'), { value: 2, samples: 3 });
+  assert.deepEqual(observabilityMetricValue(obs, 'cohort_revert_rate_30d'), { value: 333.33, samples: 3 });
+  const future = await computeDeliveryObservability(store, '101', { fromIso: ago(1), toIso: ago(-1), nowMs });
+  assert.equal(future.funnel.throughput_30d.samples, 1);
+  assert.equal(future.funnel.throughput_30d.effective, 0);
+  assert.equal(future.funnel.throughput_30d.revert_rate_per_1k, 1000);
 });

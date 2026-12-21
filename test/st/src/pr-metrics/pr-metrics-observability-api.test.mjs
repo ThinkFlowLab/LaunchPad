@@ -142,6 +142,11 @@ test('observability APIs: definitions/RBAC/cross-project isolation, compare/tren
   const openedRow = cmp.value.rows.find(r => r.id === 'pr_opened');
   assert.equal(openedRow.base, 0);
   assert.equal(openedRow.compare, 2);
+  for (const id of ['effective_merges_30d', 'cohort_revert_rate_30d']) {
+    const row = cmp.value.rows.find(r => r.id === id);
+    assert.equal(row.compare, null);
+    assert.equal(row.compare_samples, 0);
+  }
   assert.equal(openedRow.relative_delta_pct, null);
   assert.equal((await pAdmin('/api/repositories/101/pr-metrics/compare?base_from=2026-12-10T00:00:00Z&base_to=2026-12-01T00:00:00Z')).status, 400);
   assert.equal((await pAdmin('/api/repositories/101/pr-metrics/compare?base_from=2020-01-01T00:00:00Z&base_to=2026-12-01T00:00:00Z')).status, 400);
@@ -205,6 +210,10 @@ test('observability APIs: definitions/RBAC/cross-project isolation, compare/tren
   const safe = sanitizeDeliverySnapshotForPublicBoard(snapshot, []);
   assert.ok(safe.observability);
   assert.equal(safe.observability.funnel.opened, 2);
+  assert.equal(safe.observability.funnel.throughput_30d.samples, 0);
+  assert.equal(json.value.observability.funnel.throughput_30d.effective, null);
+  assert.ok(lines.some(line => line.startsWith('effective_merges_30d,')));
+  assert.ok(lines.some(line => line.startsWith('cohort_revert_rate_30d,')));
   assert.equal(safe.observability.conflicts.hotspots_count, 1);
   assert.equal(safe.observability.conflicts.hotspots_available, true);
   assert.equal('hotspots' in safe.observability.conflicts, false);

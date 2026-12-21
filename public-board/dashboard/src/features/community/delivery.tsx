@@ -142,6 +142,7 @@ function BarRow({
 
 function FunnelSection({ obs }: { obs: PublicBoardObservability }) {
   const { funnel, wip } = obs
+  const cohort = funnel.throughput_30d
   return (
     <SectionCard
       title='交付漏斗'
@@ -159,6 +160,13 @@ function FunnelSection({ obs }: { obs: PublicBoardObservability }) {
           value={formatExact(funnel.merged_default)}
           sub={`其他分支合入 ${formatExact(funnel.merged_other)}`}
         />
+        {cohort && (
+          <Tile
+            label='有效合入（满 30 天）'
+            value={cohort.samples ? `${cohort.effective} / ${cohort.samples}` : '暂无样本'}
+            sub={cohort.samples ? `同批回滚率 ${cohort.revert_rate_per_1k}‰` : '暂无同批回滚率'}
+          />
+        )}
         <Tile
           label='关闭未合入'
           value={formatExact(funnel.closed_unmerged)}
