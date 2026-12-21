@@ -260,7 +260,7 @@ export async function createResource(store: Store, principal: string, conversati
         : Number(stored?.total ?? 0) + data.length > storedLimit ? 'stored' : null;
       if (over) return fail(413, 'attachment_quota_exceeded', undefined, { reason: over });
       await sql`INSERT INTO management_resources(id,conversation_id,principal_id,tenant_id,origin,kind,filename,mime,bytes,sha256,state,metadata,expires_at)
-        VALUES(${id},${conversation},${principal},${String(conversationRow.tenant_id ?? '')},'user_upload','image',${filename},${mime},${data.length},${sha256(data)},'ready','{}'::jsonb,now()+interval '24 hours')`;
+        VALUES(${id},${conversation},${principal},${String(conversationRow.tenant_id ?? '')},'user_upload','image',${filename},${mime},${data.length},${sha256(data)},'ready','{}'::jsonb,now()+make_interval(secs => ${unboundLifetimeMs / 1000}::double precision))`;
     });
   } catch (error) {
     try { removeResourceFile(store, id); } catch { /* Best-effort cleanup of the file no row points at. */ }
@@ -351,11 +351,11 @@ export function withAttachments(message: Row, attachments: Map<string, Json[]>):
  * Sweeps what the console leaves behind: uploads that were never sent and are past their expiry (rows and sealed files),
  * and files no row points at any more. A file it cannot remove is counted, never raised to the caller.
  */
-export async function sweepExpiredManagementResources(store: Store, now?: number): Promise<{ count: number; bytes: number; failed: number }> {
+export async function sweepExpiredManagementResources(store: Store): Promise<{ count: number; bytes: number; failed: number }> {
   const result = { count: 0, bytes: 0, failed: 0 };
   if (store.isClosed) return result;
-  // A row is due by the clock that wrote its expiry, the database's; a caller that passes a time is taken at its word.
-  const due = now === undefined ? store.pg.sql`now()` : store.pg.sql`${new Date(now)}`;
+  // A row is due by the clock that wrote its expiry, the database's.
+  const due = store.pg.sql`now()`;
   for (let batch = 0; batch < 50; batch++) {
     // The delete takes only what is still unbound, so an upload bound between the read and the delete stays with its message.
     const removed = await store.pg.sql`DELETE FROM management_resources WHERE id IN (
@@ -373,7 +373,7 @@ export async function sweepExpiredManagementResources(store: Store, now?: number
   let shards;
   try { shards = readdirSync(root, { withFileTypes: true }); }
   catch (error) { result.failed++; console.error('[management-resources] orphan sweep failed reading root:', error); return result; }
-  const cutoff = (now ?? Date.now()) - orphanGraceMs, candidates: { path: string; id?: string; size: number }[] = [], shardDirs: string[] = [];
+  const cutoff = Date.now() - orphanGraceMs, candidates: { path: string; id?: string; size: number }[] = [], shardDirs: string[] = [];
   for (const shard of shards) {
     if (!shard.isDirectory() || !/^[a-zA-Z0-9_-]{2}$/.test(shard.name)) continue;
     const shardDir = join(root, shard.name);
