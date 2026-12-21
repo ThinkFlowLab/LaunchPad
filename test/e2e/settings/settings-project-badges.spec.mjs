@@ -26,11 +26,13 @@ test('#978 项目列表：门禁与看板徽章在 1280/1440 完整可读，换�
   // past the right edge; a row that refused to grow would clip the wrapped lines past the bottom.
   // The activity poll replaces the board chip even when its text stays the same. Resolve and measure it in
   // one browser task so the range and the hit tests cannot refer to a detached chip.
-  const fits = async (selector, label, checkHits = false) => {
-    const box = await page.evaluate(({ selector, checkHits }) => {
+  const fits = async (selector, label, expectedText) => {
+    const box = await page.evaluate(selector => {
       const chips = document.querySelectorAll(selector);
       if (chips.length !== 1) throw new Error(`Expected one chip for ${selector}, found ${chips.length}`);
       const [el] = chips;
+      // A second card can be below the fold. Hit testing uses viewport coordinates.
+      if (innerWidth < 1280) el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
       const chipBox = el.getBoundingClientRect(), range = document.createRange();
       range.selectNodeContents(el);
       const lines = [...range.getClientRects()].filter(rect => rect.width > 0 && rect.height > 0);
@@ -38,18 +40,21 @@ test('#978 项目列表：门禁与看板徽章在 1280/1440 完整可读，换�
         && rect.top >= chipBox.top - 0.5 && rect.bottom <= chipBox.bottom + 0.5);
       // Lines inside the chip can still be covered by the board switch. Sample each line at three points.
       const misses = [];
-      if (checkHits) lines.forEach((rect, line) => {
+      lines.forEach((rect, line) => {
         for (const fx of [0.25, 0.5, 0.75]) {
           const hit = document.elementFromPoint(rect.left + rect.width * fx, rect.top + rect.height / 2);
           if (!hit || !el.contains(hit)) misses.push({ line, fx, hit: hit ? `${hit.tagName}.${hit.className}` : 'off-document' });
         }
       });
-      return { inside, lines: lines.length, clippedDown: el.scrollHeight > el.clientHeight + 1, misses };
-    }, { selector, checkHits });
+      return { text: el.textContent.trim(), connected: el.isConnected, inside, lines: lines.length,
+        clippedDown: el.scrollHeight > el.clientHeight + 1, misses };
+    }, selector);
+    expect(box.connected, `${label} 节点仍在页面中`).toBe(true);
+    expect(box.text, `${label} 状态文字完整`).toBe(expectedText);
     expect(box.lines, `${label} 有渲染文字`).toBeGreaterThan(0);
     expect(box.inside, `${label} 每一行都在徽章内`).toBe(true);
     expect(box.clippedDown, `${label} 高度不被裁剪`).toBe(false);
-    if (checkHits) expect(box.misses, `${label} 每行命中测试（不得被开关等元素盖住）`).toEqual([]);
+    expect(box.misses, `${label} 每行命中测试（不得被开关等元素盖住）`).toEqual([]);
     return box;
   };
   const readRow = async (id, width) => {
@@ -58,10 +63,9 @@ test('#978 项目列表：门禁与看板徽章在 1280/1440 完整可读，换�
     const board = `${line} .project-cell[data-label="board"] [data-board-status]`;
     // The exact sentences the columns used to lose: the gate chip has no integration to report (so it is the full
     // 发布检查未完成), and the board was just switched on (看板采集中).
-    await expect(page.locator(gate)).toHaveText('发布检查未完成');
-    await expect(page.locator(board)).toHaveText('看板采集中');
-    await fits(gate, `${width} 门禁`, true);
-    const boardBox = await fits(board, `${width} 看板`, true);
+    await fits(gate, `${width} 门禁`, '发布检查未完成');
+    const boardBox = await fits(board, `${width} 看板`, '看板采集中');
+    if (width < 1280) return;
     // A chip squeezed to one character per line technically keeps every glyph inside its box, and that shape is what
     // the 看板 cell used to fold into while the switch covered it; a five-character sentence must not read as a
     // five-line column.
@@ -86,22 +90,12 @@ test('#978 项目列表：门禁与看板徽章在 1280/1440 完整可读，换�
     await page.getByLabel('密码', { exact: true }).fill(password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
     await expect(page.locator('#rows .project-list-row')).toHaveCount(2);
-    for (const width of [1280, 1440]) {
+    for (const width of [1280, 1440, 1279, 1024, 390]) {
       await page.setViewportSize({ width, height: 900 });
-      await expect(page.locator('.project-table-head')).toBeVisible();
+      if (width >= 1280) await expect(page.locator('.project-table-head')).toBeVisible();
+      else await expect(page.locator(`${rowSelector('101')} .project-cell[data-label="gates"]`)).toBeVisible();
       for (const id of ['101', '202']) await readRow(id, width);
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), String(width)).toBe(true);
-    }
-    // Below the breakpoint the same cells become labelled pairs, and that card layout already fits every chip; the
-    // wrapping rule must not follow it down there.
-    for (const width of [1279, 1024, 390]) {
-      await page.setViewportSize({ width, height: 900 });
-      await expect(page.locator(`${rowSelector('101')} .project-cell[data-label="gates"]`)).toBeVisible();
-      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), String(width)).toBe(true);
-      for (const id of ['101', '202']) {
-        await fits(`${rowSelector(id)} [data-integration]`, `${width} 门禁`);
-        await fits(`${rowSelector(id)} [data-board-status]`, `${width} 看板`);
-      }
     }
     expect(errors).toEqual([]);
   } finally { await h.stop(); }
