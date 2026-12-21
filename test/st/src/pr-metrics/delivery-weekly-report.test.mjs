@@ -119,6 +119,7 @@ test('delivery weekly report config requires config.write, validates eligible gr
   assert.equal(saved.settings.revision, 1);
   assert.equal(saved.settings.updated_by, f.principal);
   failed(await command(f, 'delivery_weekly_report.update', { revision: 0, enabled: false }), 'delivery_weekly_report_revision_conflict');
+  await f.h.store.auditWritten();
   const audits = await f.h.store.pg.sql`SELECT action FROM audit WHERE repository_id='101' AND action='delivery_weekly_report.settings_updated'`;
   assert.ok(audits.length >= 1);
   const after = (await query(f, 'get_delivery_weekly_report')).value;
@@ -159,6 +160,8 @@ test('delivery weekly report tick is idempotent, sends only whitelisted aggregat
   for (const secret of ['TOP-SECRET-PR-TITLE', 'top-secret-author', 'SECRET-PATH', 'private.ts', 'notes']) {
     assert.ok(!cardText.includes(secret), `weekly report leaked forbidden text: ${secret}`);
   }
+  // Outside a transaction, the run state commits before its background audit write.
+  await f.h.store.auditWritten();
   const runAudits = await f.h.store.pg.sql`SELECT action FROM audit WHERE repository_id='101' AND action='delivery_weekly_report.run.sent'`;
   assert.ok(runAudits.length >= 1);
   failed(await command(f, 'delivery_weekly_report.send_now', {}), 'delivery_weekly_report_already_sent');
@@ -212,6 +215,7 @@ test('delivery weekly report outbox protection blocks disabled binding and chang
   assert.equal(run.state, 'blocked');
   assert.equal(run.error_code, 'delivery_weekly_report_binding_unavailable');
   assert.equal(f.wire.sent.filter(item => /交付效能周报/.test(JSON.stringify(item.content))).length, 0);
+  await f.h.store.auditWritten();
   assert.ok((await f.h.store.pg.sql`SELECT count(*)::int n FROM audit WHERE repository_id='101' AND action='delivery_weekly_report.run.blocked'`)[0].n >= 1);
 
   // Manual trigger while still disabled records the blocked result without throwing away the run.
