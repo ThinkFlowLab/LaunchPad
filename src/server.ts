@@ -66,8 +66,6 @@ import { HttpError, digest, fail, fields, hashPassword, object, password, random
 import type { JWTVerifyGetKey } from 'jose';
 import { PublicBoards } from './public-board/service.js';
 import { publicBoardApi } from './public-board/api.js';
-import { renderManagedBoardSandboxPreview } from './public-board/managed.js';
-import { registerManagedBoardScheduleHandler } from './public-board/managed-ai-steps.js';
 import { createBoardOidcHttpHandler } from './public-board/oidc-http.js';
 import { configurePublicBoard, independentBoardOrigin } from './public-board/state.js';
 import { hostMatchesOrigin, sameOriginHostname } from './onboarding/public-url.js';
@@ -295,7 +293,6 @@ export function createControlPlane(options: Options, security: { trustedProxies?
   options.onDeliveryWeeklyReport?.(deliveryWeeklyReport);
   const schedules = new ScheduleService(store, sharedManagement, channels, options.schedules?.clock);
   registerScheduledChecks(schedules);
-  registerManagedBoardScheduleHandler(schedules, { wakeEngine: () => options.engine?.tick() });
   const scheduler = new Scheduler(schedules); options.onSchedules?.(scheduler);
   const consolidation = new MemoryConsolidationService({
     store,
@@ -372,7 +369,9 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     const done = options.stalls?.request(req.method || 'GET', req.url?.includes('/pr-media') ? '/pr-media' : req.url);
     if (done) res.on('close', done);
     res.setHeader('Cache-Control', 'no-store'); res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Content-Security-Policy', "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' https://avatars.githubusercontent.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self' https://github.com");
+    const consoleBoardOrigin = independentBoardOrigin(store);
+    const consoleFrameSrc = consoleBoardOrigin ? `frame-src 'self' ${consoleBoardOrigin}` : `frame-src 'self'`;
+    res.setHeader('Content-Security-Policy', `default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' https://avatars.githubusercontent.com; ${consoleFrameSrc}; frame-ancestors 'none'; base-uri 'none'; form-action 'self' https://github.com`);
     try { await fn(req, res); }
     catch (error) {
       if (!res.headersSent) respond(res, error instanceof HttpError ? error.status : 503, { error: error instanceof HttpError ? error.code : 'service_unavailable', ...(error instanceof HttpError && error.field ? { field: error.field } : {}),
@@ -416,6 +415,12 @@ export function createControlPlane(options: Options, security: { trustedProxies?
         res.end();
         return;
       }
+      return fail(404, 'not_found');
+    }
+    // Degraded opaque-origin sandbox preview on console host when no independent board origin is configured:
+    // token-authenticated before session handling so cookies are never read or issued, and enforced via sandbox CSP.
+    if (options.boards && /^\/board-preview(\/|$)/.test(path)) {
+      if (await options.boards.serveSandboxPreview(req, res, url)) return;
       return fail(404, 'not_found');
     }
     if (req.method === 'GET' && path === '/healthz') { if (store.isClosed) fail(503, 'closed'); respond(res, 200, { ok: true }); return; }
@@ -727,19 +732,6 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       res.setHeader('Set-Cookie', cookie(req, credentials.token)); respond(res, 200, { ok: true, csrf_token: credentials.csrf }); return;
     }
     if (!user) return fail(401, 'login_required');
-    const managedPreviewMatch = method === 'GET' ? /^\/api\/repositories\/([^/]+)\/board\/managed\/preview-frame$/.exec(path) : null;
-    if (managedPreviewMatch) {
-      const repoId = managedPreviewMatch[1]!;
-      repository(store, user, repoId);
-      const preview = await renderManagedBoardSandboxPreview(store, repoId, options.boards?.directory);
-      // Strict opaque-origin sandbox CSP: zero script execution, zero cookie or parent console DOM access.
-      res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src https: data:; frame-ancestors 'self'");
-      res.setHeader('Cache-Control', 'no-store');
-      res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      res.end(preview.html);
-      return;
-    }
     if (method === 'GET' && await sendBrowserEvidence(store, user, url, req, res)) return;
     // github_verification: the progress of a GitHub permission check running for this account (at sign-in, say), else null.
     if (path === '/api/auth/me' && method === 'GET') {
@@ -868,7 +860,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       respond(res, method === 'POST' ? 201 : 200, result); return;
     }
     if(path.startsWith('/api/management/')){
-      if(method==='POST'&&path==='/api/management/commands'&&input.operation==='board.extension.run')res.setTimeout(960_000);
+      if(method==='POST'&&((path==='/api/management/commands'&&input.operation==='board.extension.run')||(path==='/api/management/query'&&input.operation==='preview_board_extension_change')))res.setTimeout(960_000);
       const managementActor=resolveActor(store,sessionToken(req),{channel:path.includes('/conversations')?'web':'api'});
       await store.withAuthorizationGuard(() => assertCurrent(managementActor), async () => {
         if(method==='GET'&&url.searchParams.get('stream')==='1')await managementApi.stream(managementActor,url,res);
@@ -897,7 +889,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     let resourceProject = /^\/api\/repositories\/([^/]+)/.exec(path)?.[1];
     const taskId = /^\/api\/tasks\/([^/]+)/.exec(path)?.[1];
     if (taskId) resourceProject = (await store.pg.sql`SELECT repository_id FROM tasks WHERE id=${taskId}`)[0]?.repository_id;
-    const capability = /\/board\/managed\/preview-patch$/.test(path) ? 'tasks.read'
+    const capability = /\/board\/extensions\/[^/]+\/editor-preview-session$/.test(path) ? 'tasks.read'
       : /\/releases(?:\/|$)/.test(path) ? 'release.manage' : /\/(?:roles|skills)(?:\/|$)/.test(path) ? 'roles.edit'
       : /\/(?:memory|memories|memory-consolidation|knowledge|knowledge-files|knowledge-directories|notes|review-learnings)(?:\/|$)/.test(path) ? 'knowledge.write'
       : (path.startsWith('/api/tasks') || /\/overview\/(?:evaluate|goals|findings)(?:\/|$)/.test(path)) ? 'tasks.write' : 'config.write';
@@ -916,7 +908,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     guard();
     if (path === '/api/agent-tools/install' || path === '/api/agent-tools/upgrade') res.setTimeout(1_200_000);
     if (mutation && (path.startsWith('/api/nodes/') || /^\/api\/repositories\/[^/]+\/node$/.test(path))) res.setTimeout(300_000);
-    if (mutation && /^\/api\/repositories\/[^/]+\/board\/extensions\/[^/]+\/runs$/.test(path)) res.setTimeout(960_000);
+    if (mutation && /^\/api\/repositories\/[^/]+\/board\/extensions\/[^/]+\/(?:runs|apply-preview)$/.test(path)) res.setTimeout(960_000);
     const switchRuntime = {
       engine: options.engine,
       webhooks,
@@ -959,8 +951,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       ?? await approvalTighteningApi(store, user, method, url, input)
       ?? await reviewPruningApi(store, user, method, url, input)
       ?? await publicBoardApi(store, user, method, url, input, options.boards, options.publicOrigin, {
-        management: sharedManagement,
-        wakeEngine: () => options.engine?.tick(),
+        consoleOrigin: (mutation && req.headers.origin) || deploymentOrigin(req),
       })
       ?? await onboarding.api(user, method, url, input, mutation && req.headers.origin || deploymentOrigin(req), writableOrigins(req), () => verifiedGithubSessionRef(user.id, sessionToken(req)))
       ?? await orgGithubAppsApi(store, user, method, url, input, mutation && req.headers.origin || deploymentOrigin(req), {

@@ -53,13 +53,13 @@
    * Validates custom static-site entry paths strictly: must stay relative to this repository's
    * `./apps/<slug>/` directory on the independent public-board origin.
    */
-  function safeStaticTabUrl(raw, slug, isManaged = false) {
+  function safeStaticTabUrl(raw, slug) {
     if (typeof slug !== 'string' || !/^[a-z0-9][a-z0-9-]{0,31}$/.test(slug)) return null;
     const base = safeUrl(raw);
     if (!base) return null;
     if (base.startsWith('http://') || base.startsWith('https://') || base.startsWith('/')) return null;
     const normalized = base.startsWith('./') ? base : `./${base}`;
-    const expectedPrefix = isManaged ? './managed/' : `./apps/${slug}/`;
+    const expectedPrefix = `./apps/${slug}/`;
     if (!normalized.startsWith(expectedPrefix)) return null;
     return normalized;
   }
@@ -104,9 +104,8 @@
   }
 
   function buildStaticTabFrameUrl(extMeta, opts = {}) {
-    const isManaged = extMeta?.is_managed === true;
-    const defaultBase = isManaged ? './managed/' : (extMeta?.slug ? `./apps/${extMeta.slug}/` : '');
-    const safeBase = safeStaticTabUrl(extMeta?.app_path || defaultBase, extMeta?.slug, isManaged);
+    const defaultBase = extMeta?.slug ? `./apps/${extMeta.slug}/` : '';
+    const safeBase = safeStaticTabUrl(extMeta?.app_path || defaultBase, extMeta?.slug);
     if (!safeBase) return null;
     const params = [];
     if (Number.isSafeInteger(Number(extMeta.revision)) && Number(extMeta.revision) > 0) {
@@ -157,7 +156,7 @@
       : '';
     const frameKey = `${extMeta.revision ?? 1}:${extMeta.last_collected_at ?? ''}:${helpers.reloadNonce || 0}:1`;
     const initialHeight = clampFrameHeight(extState?.appHeight) || STATIC_TAB_DEFAULT_HEIGHT;
-    const modeLabel = extMeta.is_managed === true ? '受管结构化看板' : extMeta.routing_mode === 'spa' ? '静态站 · SPA' : '静态站';
+    const modeLabel = extMeta.routing_mode === 'spa' ? '静态站 · SPA' : '静态站';
     const openLinkHtml = `<a class="btn small" data-ext-app-open="${esc(extMeta.slug)}" href="${esc(openHref)}" target="_blank" rel="noopener">在新标签页打开 ↗</a>`;
 
     return `<div class="ext-app-banner-slot">${bannersHtml}</div>`

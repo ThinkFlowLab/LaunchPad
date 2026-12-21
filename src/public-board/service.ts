@@ -35,7 +35,6 @@ import {
   type BoardScope,
 } from './state.js';
 import {
-  BoardStagingSecurityError,
   RETIRED_PREV_PATHS,
   runFinalizeBoardStagingWorker,
   type FinalizeBoardStagingInput,
@@ -43,16 +42,11 @@ import {
   type SeedExtensionCacheEntry,
 } from './redaction-worker.js';
 import {
-  buildManagedBoardManifestEntry,
-  buildManagedBoardStaticStage,
-  getManagedBoardView,
-  readManagedBoardRow,
-  recordManagedBoardPublished,
-  recordManagedBoardPublishFailure,
-  type ManagedBoardStateView,
-} from './managed.js';
-import { recordManagedBoardAiStepWrite } from './managed-ai-steps.js';
-import { defaultManagedBoardDocument, type ManagedBoardDocument } from './managed-schema.js';
+  revokeEditorPreviewSessionsForRepo,
+  revokeEditorPreviewSessionsForSlug,
+  serveEditorPreviewAsset,
+} from './editor-preview.js';
+import { invalidateBoardExtensionPreviewsForRepo } from './editor-change.js';
 import {
   buildManifestExtensions,
   getBoardExtensionRow,
@@ -306,8 +300,10 @@ export class PublicBoards {
   workingForProject(repositoryId: string): Promise<unknown>[] {
     return [...(this.workingByRepo.get(repositoryId) ?? [])];
   }
-  /** Removes all on-disk board snapshots, extension state directories, board scripts, and board data for a deleted repository. */
+  /** Removes all on-disk board snapshots, extension state/preview directories, board scripts, and board data for a deleted repository. */
   async removeProject(repositoryId: string): Promise<void> {
+    revokeEditorPreviewSessionsForRepo(repositoryId);
+    invalidateBoardExtensionPreviewsForRepo(repositoryId);
     await removeProjectBoardScripts(this.directory, repositoryId);
     await removeProjectBoardData(this.directory, repositoryId);
     let entries;
@@ -337,6 +333,8 @@ export class PublicBoards {
         repositoryId,
       );
       if (options.removeSlug) {
+        revokeEditorPreviewSessionsForSlug(repositoryId, options.removeSlug);
+        invalidateBoardExtensionPreviewsForRepo(repositoryId, options.removeSlug);
         const accountIds = new Set(jobs.map(j => String(j.account_id)));
         try {
           for (const entry of await readdir(this.directory, { withFileTypes: true })) {
@@ -348,6 +346,7 @@ export class PublicBoards {
           await rm(join(boardRoot, 'state/extensions', options.removeSlug), { recursive: true, force: true }).catch(() => {});
           await rm(join(boardRoot, 'state/published-ext', options.removeSlug), { recursive: true, force: true }).catch(() => {});
           await rm(join(boardRoot, 'state/published-apps', options.removeSlug), { recursive: true, force: true }).catch(() => {});
+          await rm(join(boardRoot, 'state/preview-apps', options.removeSlug), { recursive: true, force: true }).catch(() => {});
         }
       }
       for (const job of jobs) {
@@ -362,15 +361,13 @@ export class PublicBoards {
           const redactor = boardRedactorForRepo(this.store, repositoryId);
           const removedSet = options.removeSlug ? new Set([options.removeSlug]) : new Set<string>();
           const seedCaches = await this.collectSeedCaches(repositoryId, prevDir, root, removedSet);
-          const seedManagedCacheDir = await this.detectSeedManagedCacheDir(repositoryId, prevDir, root);
           const skipPrevPaths = await this.computeSkipPrevPaths(
             repositoryId,
             prevDir,
             options.removeSlug ? [options.removeSlug] : [],
           );
           const publishedSlugs = await this.detectPublishedSlugs(repositoryId, prevDir, root, removedSet);
-          const hasManagedFiles = await this.detectPublishedManagedBoard(repositoryId, prevDir, root);
-          await this.writeMergedManifest(staging, repositoryId, fullName, prevDir, publishedSlugs, undefined, hasManagedFiles);
+          await this.writeMergedManifest(staging, repositoryId, fullName, prevDir, publishedSlugs);
           const finalize = this.options.finalizer ?? runFinalizeBoardStagingWorker;
           await finalize({
             stagingDir: staging,
@@ -378,9 +375,8 @@ export class PublicBoards {
             redactorValues: [...redactor.values],
             fullRedaction: false,
             skipPrevPaths,
-            failClosedPrefixes: ['board/apps/', 'board/managed/'],
+            failClosedPrefixes: ['board/apps/'],
             seedCaches,
-            seedManagedCacheDir,
             stateRoot: join(root, 'state'),
           });
           await updateBoardJob(this.store, accountId, repositoryId, { active_path: staging });
@@ -439,40 +435,9 @@ export class PublicBoards {
           skip.add(`board/apps/${slug}`);
         }
       }
-      const managedRow = await readManagedBoardRow(this.store, repositoryId);
-      if (!managedRow || Number(managedRow.enabled) !== 1 || !hasIndependentOrigin) {
-        skip.add('board/managed');
-      }
       if (stagingDir) await addObsoleteCiShards(skip, prevDir, stagingDir);
     }
     return [...skip];
-  }
-  private async detectSeedManagedCacheDir(
-    repositoryId: string,
-    prevDir: string | undefined,
-    boardRoot: string,
-  ): Promise<string | undefined> {
-    if (!independentBoardOrigin(this.store)) return undefined;
-    const managedRow = await readManagedBoardRow(this.store, repositoryId);
-    if (!managedRow || Number(managedRow.enabled) !== 1 || !managedRow.published_json) return undefined;
-    const prevHasManaged = prevDir ? await regularFileExists(join(prevDir, 'board/managed/index.html')) : false;
-    if (prevHasManaged) return undefined;
-    const cacheDir = join(boardRoot, 'state/published-managed');
-    return (await regularFileExists(join(cacheDir, 'index.html'))) ? cacheDir : undefined;
-  }
-  private async detectPublishedManagedBoard(
-    repositoryId: string,
-    prevDir: string | undefined,
-    boardRoot: string,
-    forcePublished = false,
-  ): Promise<boolean> {
-    if (!independentBoardOrigin(this.store)) return false;
-    const managedRow = await readManagedBoardRow(this.store, repositoryId);
-    if (!managedRow || Number(managedRow.enabled) !== 1) return false;
-    if (forcePublished) return true;
-    if (!managedRow.published_json) return false;
-    if (prevDir && await regularFileExists(join(prevDir, 'board/managed/index.html'))) return true;
-    return regularFileExists(join(boardRoot, 'state/published-managed/index.html'));
   }
   private async collectSeedCaches(
     repositoryId: string,
@@ -527,8 +492,6 @@ export class PublicBoards {
     snapshotSourceDir: string | undefined,
     publishedSlugs: ReadonlySet<string>,
     overrideExt?: { slug: string; lastCollectedAt: number; lastStatus: string; lastError: string | null },
-    hasManagedFiles = false,
-    overrideManaged?: { published: boolean; revision: number; publishedAt: number },
   ): Promise<void> {
     let generatedAt: string | null = null;
     const candidates: Array<{ dir: string; file: string }> = [
@@ -549,21 +512,10 @@ export class PublicBoards {
         }
       } catch { /* try next candidate */ }
     }
-    const [settings, manifestExtensions, managedEntryRaw] = await Promise.all([
+    const [settings, manifestExtensions] = await Promise.all([
       readProjectBoardSettings(this.store, repositoryId, fullName),
       buildManifestExtensions(this.store, repositoryId, publishedSlugs),
-      buildManagedBoardManifestEntry(this.store, repositoryId, hasManagedFiles || Boolean(overrideManaged?.published)),
     ]);
-    const managedBoard = managedEntryRaw && overrideManaged
-      ? {
-          ...managedEntryRaw,
-          published: overrideManaged.published,
-          published_revision: overrideManaged.revision,
-          published_at: overrideManaged.publishedAt,
-          last_publish_status: 'succeeded',
-          last_publish_error: null,
-        }
-      : managedEntryRaw;
     const extensions: BoardManifestExtensionEntry[] = manifestExtensions
       .map(entry =>
         overrideExt && entry.slug === overrideExt.slug
@@ -584,145 +536,9 @@ export class PublicBoards {
       generated_at: generatedAt,
       independent_origin: Boolean(independentBoardOrigin(this.store)),
       builtin_tabs: settings.config.builtin_tabs,
-      ...(managedBoard ? { managed_board: managedBoard } : {}),
       extensions,
     };
     await writeAtomicJson(join(stagingDir, 'board/data/manifest.json'), manifest);
-  }
-  /**
-   * Deterministically renders and atomically publishes a project's managed structured public board
-   * onto the independent public-board domain (fail-closed scanned off the main thread).
-   */
-  async publishManagedBoard(
-    repositoryId: string,
-    actorId: string,
-    options: { expectedRevision?: number; summary?: string; refreshOnly?: boolean } = {},
-  ): Promise<ManagedBoardStateView> {
-    if (!independentBoardOrigin(this.store)) return fail(409, 'board_origin_required');
-    const publishedRepo = (await publishedRepositories(this.store, repositoryId)).find(
-      row => String(row.repository_id) === repositoryId,
-    );
-    if (!publishedRepo) return fail(409, 'board_not_enabled');
-
-    const accountId = String(publishedRepo.account_id);
-    const fullName = String(publishedRepo.full_name);
-
-    return this.withRepoLock(repositoryId, async () => {
-      const row = await readManagedBoardRow(this.store, repositoryId);
-      const currentRevision = row ? Number(row.draft_revision ?? 1) : 1;
-      if (!options.refreshOnly && options.expectedRevision !== undefined && options.expectedRevision !== currentRevision) {
-        return fail(409, 'board_revision_conflict', 'expected_revision', {
-          expected_revision: options.expectedRevision,
-          current_revision: currentRevision,
-        });
-      }
-      if (options.refreshOnly && (!row || !row.published_json || Number(row.enabled) !== 1)) {
-        return getManagedBoardView(this.store, repositoryId, this.directory);
-      }
-
-      const rawJson = options.refreshOnly ? String(row!.published_json) : (row ? String(row.draft_json) : '');
-      const doc: ManagedBoardDocument = rawJson
-        ? (JSON.parse(rawJson) as ManagedBoardDocument)
-        : defaultManagedBoardDocument(fullName);
-      const targetRevision = options.refreshOnly
-        ? Number(row!.published_revision ?? currentRevision)
-        : currentRevision;
-
-      let built: { stageDir: string; fullName: string; redactorValues: string[] };
-      try {
-        built = await buildManagedBoardStaticStage(this.store, repositoryId, this.directory, doc, targetRevision);
-      } catch (err) {
-        if (err instanceof BoardStagingSecurityError) {
-          if (row) await recordManagedBoardPublishFailure(this.store, repositoryId, 'rejected', err.code).catch(() => {});
-          return fail(400, 'managed_board_secret_blocked', 'publish', { code: err.code, reason: err.reason });
-        }
-        if (row) await recordManagedBoardPublishFailure(this.store, repositoryId, 'failed', 'managed_board_publish_failed').catch(() => {});
-        throw err;
-      }
-
-      const boardRoot = resolve(this.directory, accountId, repositoryId);
-      const nowMs = this.now();
-      try {
-        if (!options.refreshOnly) {
-          await recordManagedBoardPublished(this.store, repositoryId, doc, targetRevision, actorId, {
-            summary: options.summary,
-            nowMs,
-          });
-        }
-        await mkdir(boardRoot, { recursive: true });
-        await replaceDirectoryFromStage(join(boardRoot, 'state/published-managed'), built.stageDir);
-
-        const [job] = await this.store.pg.sql`SELECT active_path FROM public_board_jobs WHERE account_id=${accountId} AND repository_id=${repositoryId}`;
-        const prevDir = typeof job?.active_path === 'string' && job.active_path ? job.active_path : undefined;
-        if (prevDir && await pathExists(join(prevDir, 'board/data/snapshot.json'))) {
-          let staging: string | undefined = await mkdtemp(join(boardRoot, 'snapshot-'));
-          try {
-            await copyDirectoryTree(join(boardRoot, 'state/published-managed'), join(staging, 'board/managed'));
-            const seedRedactor = boardRedactorForRepo(this.store, repositoryId);
-            const seedCaches = await this.collectSeedCaches(repositoryId, prevDir, boardRoot);
-            const skipPrevPaths = [...(await this.computeSkipPrevPaths(repositoryId, prevDir)), 'board/managed'];
-            const publishedSlugs = await this.detectPublishedSlugs(repositoryId, prevDir, boardRoot);
-            await this.writeMergedManifest(
-              staging,
-              repositoryId,
-              fullName,
-              prevDir,
-              publishedSlugs,
-              undefined,
-              true,
-              { published: true, revision: targetRevision, publishedAt: nowMs },
-            );
-            const finalize = this.options.finalizer ?? runFinalizeBoardStagingWorker;
-            const finalized = await finalize({
-              stagingDir: staging,
-              prevDir,
-              redactorValues: [...new Set([...seedRedactor.values, ...built.redactorValues])],
-              fullRedaction: false,
-              skipPrevPaths,
-              failClosedPrefixes: ['board/apps/', 'board/managed/'],
-              seedCaches,
-              stateRoot: join(boardRoot, 'state'),
-            });
-            if (String(finalized.snapshotRepoName || '').toLowerCase() !== fullName.toLowerCase()) {
-              throw new Error('snapshot_scope_changed');
-            }
-            await updateBoardJob(this.store, accountId, repositoryId, { active_path: staging });
-            staging = undefined;
-            setTimeout(() => { void rm(prevDir, { recursive: true, force: true }).catch(() => {}); }, 60_000).unref();
-          } finally {
-            if (staging) await rm(staging, { recursive: true, force: true }).catch(() => {});
-          }
-        }
-      } finally {
-        await rm(built.stageDir, { recursive: true, force: true }).catch(() => {});
-      }
-
-      return getManagedBoardView(this.store, repositoryId, this.directory);
-    });
-  }
-  /**
-   * Called after `write_board_data` or OIDC ingest persists new `$BOARD_DATA_DIR` files:
-   * updates matching managed AI step status and automatically refreshes the published managed board.
-   */
-  async onBoardDataUpdated(
-    repositoryId: string,
-    writtenPaths: readonly string[],
-    meta: { source: 'task' | 'oidc'; taskId?: string | null; nowMs?: number },
-  ): Promise<void> {
-    const nowMs = meta.nowMs ?? this.now();
-    if (meta.source === 'task') {
-      await recordManagedBoardAiStepWrite(this.store, repositoryId, writtenPaths, meta.taskId ?? null, nowMs).catch(() => {});
-    }
-    if (!independentBoardOrigin(this.store)) return;
-    const row = await readManagedBoardRow(this.store, repositoryId);
-    if (!row || Number(row.enabled) !== 1 || !row.published_json) return;
-    const publishedRepo = (await publishedRepositories(this.store, repositoryId)).find(
-      r => String(r.repository_id) === repositoryId,
-    );
-    if (!publishedRepo) return;
-    await this.publishManagedBoard(repositoryId, meta.source === 'task' ? `task:${meta.taskId ?? 'ai'}` : 'oidc', {
-      refreshOnly: true,
-    }).catch(() => {});
   }
   private async publishExtensionOutputs(input: PublishExtensionOutputsInput): Promise<void> {
     await this.withRepoLock(input.repositoryId, async () => {
@@ -758,16 +574,14 @@ export class PublicBoards {
           await copyDirectoryTree(input.appStageDir, join(staging, 'board/apps', input.slug));
           const seedRedactor = boardRedactorForRepo(this.store, input.repositoryId);
           const seedCaches = await this.collectSeedCaches(input.repositoryId, prevDir, boardRoot, new Set([input.slug]));
-          const seedManagedCacheDir = await this.detectSeedManagedCacheDir(input.repositoryId, prevDir, boardRoot);
           const skipPrevPaths = await this.computeSkipPrevPaths(input.repositoryId, prevDir, [input.slug]);
           const publishedSlugs = await this.detectPublishedSlugs(input.repositoryId, prevDir, boardRoot, new Set(), input.slug);
-          const hasManagedFiles = await this.detectPublishedManagedBoard(input.repositoryId, prevDir, boardRoot);
           await this.writeMergedManifest(staging, input.repositoryId, input.fullName, prevDir, publishedSlugs, {
             slug: input.slug,
             lastCollectedAt: input.finishedAt,
             lastStatus: 'succeeded',
             lastError: null,
-          }, hasManagedFiles);
+          });
           const finalize = this.options.finalizer ?? runFinalizeBoardStagingWorker;
           const finalized = await finalize({
             stagingDir: staging,
@@ -775,9 +589,8 @@ export class PublicBoards {
             redactorValues: [...new Set([...seedRedactor.values, ...input.redactorValues])],
             fullRedaction: false,
             skipPrevPaths,
-            failClosedPrefixes: ['board/apps/', 'board/managed/'],
+            failClosedPrefixes: ['board/apps/'],
             seedCaches,
-            seedManagedCacheDir,
             stateRoot: join(boardRoot, 'state'),
           });
           if (String(finalized.snapshotRepoName || '').toLowerCase() !== input.fullName.toLowerCase()) {
@@ -859,11 +672,9 @@ export class PublicBoards {
           const prevDirectory = freshJob?.active_path ? String(freshJob.active_path) : undefined;
           const redactor = boardRedactorForRepo(this.store, String(repo.repository_id), github.redactor);
           const seedCaches = await this.collectSeedCaches(String(repo.repository_id), prevDirectory, root);
-          const seedManagedCacheDir = await this.detectSeedManagedCacheDir(String(repo.repository_id), prevDirectory, root);
           const skipPrevPaths = await this.computeSkipPrevPaths(String(repo.repository_id), prevDirectory, [], staging!);
           const publishedSlugs = await this.detectPublishedSlugs(String(repo.repository_id), prevDirectory, root);
-          const hasManagedFiles = await this.detectPublishedManagedBoard(String(repo.repository_id), prevDirectory, root);
-          await this.writeMergedManifest(staging!, String(repo.repository_id), String(repo.full_name), prevDirectory, publishedSlugs, undefined, hasManagedFiles);
+          await this.writeMergedManifest(staging!, String(repo.repository_id), String(repo.full_name), prevDirectory, publishedSlugs);
           {
             try {
               const deliverySnap = await getRepositoryDeliverySnapshot(this.store, String(repo.repository_id), { window: '7d', nowMs: this.now() });
@@ -891,9 +702,8 @@ export class PublicBoards {
             redactorValues: [...redactor.values],
             fullRedaction,
             skipPrevPaths,
-            failClosedPrefixes: ['board/apps/', 'board/managed/'],
+            failClosedPrefixes: ['board/apps/'],
             seedCaches,
-            seedManagedCacheDir,
             isolateFailClosedSlugs: fullRedaction,
             stateRoot: join(root, 'state'),
           });
@@ -953,5 +763,17 @@ export class PublicBoards {
   }
   async serve(req: IncomingMessage, res: ServerResponse, url: URL, serveOptions: ServeBoardOptions = {}): Promise<boolean> {
     return servePublishedBoard(this.store, req, res, url, serveOptions, { boardRedactorForRepo, regularFileExists, boardDirectory: this.directory });
+  }
+  /** Serves sandbox-degraded editor preview assets on `/board-preview/<token>/*` when no independent board origin is configured. */
+  async serveSandboxPreview(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
+    const match = /^\/board-preview\/([A-Za-z0-9_-]{24,96})(?:\/(.*))?$/.exec(url.pathname);
+    if (!match) return false;
+    return serveEditorPreviewAsset(this.store, req, res, url, {
+      kind: 'sandbox_degraded',
+      token: match[1]!,
+      subpath: match[2],
+      boardRedactorForRepo,
+      regularFileExists,
+    });
   }
 }

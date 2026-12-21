@@ -1,16 +1,21 @@
-// Persistent side-by-side assistant for the logged-in Public Board Visual Editor (#121 + #120).
-// Manages block-selection reference chips (decoupled from user input drafts), sends minimal visible
-// `board_context`, streams real management conversations, and drives the preview-before-apply confirmation loop.
+// Persistent side-by-side assistant for the unified Public Board Visual Editor (#233 + #120).
+// Operates directly on existing `public_board_extensions` custom static-site tabs:
+// - Displays XSS-safe (textContent-only) selected-region chips from the real preview iframe picker
+// - Sends minimal visible `board_context` (project_id, extension_slug, extension_title, extension_revision,
+//   scripts_revision, preview_source, selected_region)
+// - Renders read-only `preview_board_extension_change` confirmation cards with Save / Save & Publish / Cancel
+//   and automatic stale-version / tab-switch invalidation.
 
 function createBoardEditorAssistant({
   projectId,
   repoFullName,
   canConfigure,
-  getCurrentRevision,
-  getSelectedBlock,
+  getBoardState,
+  getSelectedRegion,
   onStartPick,
   onClearSelection,
-  onPreviewPatch,
+  onPreviewChange,
+  onFocusPreviewView,
   onClearPreview,
   onApplyPreview,
 }) {
@@ -23,7 +28,7 @@ function createBoardEditorAssistant({
   const headLeft = element('div', '');
   headLeft.append(
     element('h2', '看板编辑助手'),
-    element('p', '点选左侧区块再说「这里怎么改」，先预览对比、确认后再保存。', 'board-assistant-sub'),
+    element('p', '点选真实页面区块后直接提需求，先看 Diff 与试跑画面，确认后再保存发布。', 'board-assistant-sub'),
   );
   const newChatBtn = button('新会话', () => { void openConversation(true); }, 'quiet');
   newChatBtn.dataset.testid = 'board-assistant-new-chat';
@@ -52,7 +57,7 @@ function createBoardEditorAssistant({
   textareaEl.name = 'board-assistant-input';
   textareaEl.rows = 3;
   textareaEl.maxLength = 16000;
-  textareaEl.placeholder = '输入问题或修改指令，例如：「这里怎么改一下？」或「这里改成按周趋势，强调超过阈值项」…';
+  textareaEl.placeholder = '输入问题或修改指令，例如：「这里怎么改一下？」或「把这里改成 390px 手机端卡片布局并试跑预览」…';
   textareaEl.setAttribute('aria-label', '看板助手输入框');
   textareaEl.dataset.testid = 'board-assistant-input';
 
@@ -110,43 +115,57 @@ function createBoardEditorAssistant({
     stopBtn.hidden = !activeMessageId;
   };
 
+  function regionDisplayLabel(region) {
+    if (!region) return '';
+    const primary = region.heading || region.block_id || region.breadcrumb || region.selector || region.tag;
+    const secondary = region.block_id && region.block_id !== primary ? ` [${region.block_id}]` : '';
+    return `${primary}${secondary}`;
+  }
+
   function syncQuickPrompts() {
-    const sel = getSelectedBlock();
+    const sel = getSelectedRegion();
+    const st = getBoardState();
     const suggestions = sel
       ? [
-          { label: '这里怎么改一下？', text: '这里怎么改一下？' },
-          { label: '优化重点强调与口径', text: '请帮我优化这里：突出最关键指标并补全清晰的口径说明，旁边的区块保持不变。' },
-          { label: '检查窄屏适配', text: '检查这里在 390px 手机端和 768px 平板端会不会溢出或拥挤，并给出改动预览。' },
+          { label: '这里怎么改一下？', text: '这里怎么改一下？请基于当前区块的真实代码给出建议，改动前先生成预览。' },
+          { label: '优化重点与口径', text: '请帮我优化这个区域：突出最关键指标、补全清晰口径说明，只改动相关区块并先试跑预览。' },
+          { label: '优化 390px 窄屏排版', text: '检查这个区块在 390px 和 768px 视口下会不会溢出或拥挤，先生成代码 Diff 与试跑预览。' },
         ]
-      : [
-          { label: '按 5 原则体检看板', text: '请按好看板 5 条内容原则和多分辨率响应式规范体检当前看板，给出最关键的改进建议。' },
-          { label: '设计 AI 归因刷新步骤', text: '帮我为异常分析区规划一个 AI 刷新步骤（明确要干什么、改哪块、写到哪里以及触发方式），先给我预览。' },
-        ];
-    promptBar.replaceChildren(...suggestions.map(item => {
-      const b = button(item.label, () => {
-        // Quick prompt fills draft without auto-sending.
-        textareaEl.value = item.text;
-        textareaEl.focus();
-      }, 'quiet');
-      return b;
-    }));
+      : st?.extension
+        ? [
+            { label: '按 5 原则体检当前页', text: `请按好看板 5 条内容原则与多端响应式规范体检自定义标签页「${st.extension.title}」（${st.extension.slug}），不要编造假数据。` },
+            { label: '接入 $BOARD_DATA_DIR 报告', text: `请帮我为「${st.extension.title}」（${st.extension.slug}）接入 $BOARD_DATA_DIR 中的最新数据文件，先生成变更预览。` },
+          ]
+        : [
+            { label: '规划首个自定义标签页', text: '当前项目还没有自定义公开看板标签页，请按好看板 5 条原则帮我规划一个基于真实数据的自定义静态标签页。' },
+          ];
+    promptBar.replaceChildren(...suggestions.map(item => button(item.label, () => {
+      // Quick prompt fills textarea without auto-sending.
+      textareaEl.value = item.text;
+      textareaEl.focus();
+    }, 'quiet')));
   }
 
   function renderReferenceChip() {
-    const sel = getSelectedBlock();
+    const sel = getSelectedRegion();
+    const st = getBoardState();
     refBar.replaceChildren();
     if (!sel) {
-      const pickHintBtn = button('选择左侧区块作为引用', () => { onStartPick(); }, 'quiet');
-      pickHintBtn.dataset.testid = 'board-assistant-pick-trigger';
-      refBar.append(pickHintBtn);
+      if (st?.extension && st?.hasPreviewFrame) {
+        const pickHintBtn = button('点击左侧真实页面选择区域', () => { onStartPick(); }, 'quiet');
+        pickHintBtn.dataset.testid = 'board-assistant-pick-trigger';
+        refBar.append(pickHintBtn);
+      }
       syncQuickPrompts();
       return;
     }
     const chip = element('div', '', 'board-assistant-ref-chip');
     chip.dataset.testid = 'board-assistant-ref-chip';
-    chip.dataset.blockId = sel.id;
-    const textSpan = element('span', sel.breadcrumb);
-    textSpan.title = `${sel.breadcrumb} (${sel.id})`;
+    if (sel.block_id) chip.dataset.blockId = sel.block_id;
+    const textSpan = document.createElement('span');
+    // Strictly textContent to prevent XSS from untrusted static-site DOM strings.
+    textSpan.textContent = regionDisplayLabel(sel);
+    textSpan.title = `${sel.breadcrumb || sel.selector} (${sel.selector})`;
     const repickBtn = button('重选', () => { onStartPick(); }, 'quiet');
     repickBtn.dataset.testid = 'board-assistant-ref-repick';
     const removeBtn = button('×', () => {
@@ -160,6 +179,21 @@ function createBoardEditorAssistant({
     syncQuickPrompts();
   }
 
+  function isPreviewStillFresh(preview) {
+    const st = getBoardState();
+    if (!st?.extension) return { ok: false, reason: '目标自定义标签页已不存在，已拒绝应用旧预览。' };
+    if (st.extension.slug !== preview.slug) {
+      return { ok: false, reason: `当前已切换到标签页「${st.extension.slug}」（预览属于「${preview.slug}」），已拒绝误套旧预览。` };
+    }
+    if (st.extension.revision !== preview.expected_revision) {
+      return { ok: false, reason: `标签页版本已变更为 r${st.extension.revision}（预览基线为 r${preview.expected_revision}），已拒绝误套旧预览，请重新生成预览。` };
+    }
+    if (st.scriptsRevision !== preview.expected_scripts_revision) {
+      return { ok: false, reason: `看板脚本版本已变更为 r${st.scriptsRevision}（预览基线为 r${preview.expected_scripts_revision}），已拒绝误套旧预览，请重新生成预览。` };
+    }
+    return { ok: true };
+  }
+
   function renderPreviewCard(container, preview) {
     const card = element('div', '', 'board-assistant-preview-card');
     card.dataset.testid = 'board-patch-preview-card';
@@ -167,96 +201,161 @@ function createBoardEditorAssistant({
 
     const headRow = element('div', '', 'board-step-head');
     headRow.append(
-      element('strong', '改动预览（尚未保存）'),
-      element('span', `基线版本 v${preview.base_revision}`, 'board-editor-pill is-info'),
+      element('strong', '变更预览（尚未保存）'),
+      element('span', `${preview.slug} · 标签 r${preview.expected_revision} / 脚本 r${preview.expected_scripts_revision}`, 'board-editor-pill is-info'),
     );
-    const summaryP = element('p', preview.summary || '助手生成了增量修改预览，请核对左侧画布高亮变化。');
+
+    const summaryP = document.createElement('p');
+    summaryP.textContent = preview.summary || '助手已生成自定义标签页变更预览，请核对 Diff 与试跑画面。';
+
     const ul = element('ul', '', 'board-assistant-preview-list');
-    const kindLabels = { added: '新增', updated: '修改', removed: '删除', moved: '移动' };
-    for (const ch of preview.diff?.changes || []) {
-      const fieldsText = ch.fields?.length ? `（改动项：${ch.fields.join('、')}）` : '';
-      ul.append(element('li', `[${kindLabels[ch.kind] || ch.kind}] ${ch.breadcrumb || ch.block_title}${fieldsText}`));
+    const opLabels = { create: '新建脚本', update: '修改脚本', delete: '删除脚本' };
+    for (const fd of preview.file_diffs || []) {
+      const li = document.createElement('li');
+      li.textContent = `[${opLabels[fd.op] || fd.op}] ${fd.path} (+${fd.added_lines || 0} / -${fd.removed_lines || 0})`;
+      ul.append(li);
     }
-    for (const st of preview.diff?.ai_step_changes || []) {
-      ul.append(element('li', `[AI 步骤·${kindLabels[st.kind] || st.kind}] ${st.name}`));
+    for (const ed of preview.extension_diff || []) {
+      const li = document.createElement('li');
+      li.textContent = `[标签配置] ${ed.field}: ${JSON.stringify(ed.before)} → ${JSON.stringify(ed.after)}`;
+      ul.append(li);
     }
-    if (!ul.childElementCount) {
-      ul.append(element('li', '更新看板基础信息或配置。'));
+
+    const dryInfo = element('p', '', 'board-assistant-status');
+    const dr = preview.dry_run;
+    if (dr?.executed && dr.status === 'succeeded' && dr.preview_run_id) {
+      dryInfo.textContent = `隔离试跑通过：${dr.output_files} 个产物文件（未触碰线上站点）。`;
+    } else if (dr?.executed && dr.status && dr.status !== 'succeeded') {
+      dryInfo.textContent = `隔离试跑未通过（${dr.error_code || dr.status}）：${dr.error_message || '请查看变更 Diff 与日志。'}`;
+      dryInfo.classList.add('view-error');
+    } else if (dr?.skipped_reason === 'config_write_required') {
+      dryInfo.textContent = '只读成员模式：已生成代码 Diff 预览（未在项目电脑执行试跑）。';
+    } else if (dr?.skipped_reason === 'project_computer_unavailable') {
+      dryInfo.textContent = '项目电脑暂未就绪：已生成代码 Diff 预览，可先核对代码。';
+    } else {
+      dryInfo.textContent = '已生成只读变更 Diff 预览（零写盘、零写库）。';
+    }
+
+    const viewSwitchRow = element('div', '', 'actions');
+    const diffBtn = button('查看变更 Diff', () => { onFocusPreviewView('diff', preview); }, 'quiet');
+    diffBtn.dataset.testid = 'board-patch-view-diff-btn';
+    viewSwitchRow.append(diffBtn);
+    if (dr?.preview_run_id) {
+      const frameBtn = button('查看试跑画面', () => { onFocusPreviewView('dry_run', preview); }, 'quiet');
+      frameBtn.dataset.testid = 'board-patch-view-dryrun-btn';
+      viewSwitchRow.append(frameBtn);
     }
 
     const feedback = element('p', '', 'board-assistant-status');
     feedback.setAttribute('role', 'status');
 
     const actions = element('div', '', 'actions');
-    const state = { stale: false, applied: false, cancelled: false };
+    const cardState = { stale: false, applied: false, cancelled: false };
+
+    let saveBtn = null;
+    let savePublishBtn = null;
 
     const markStale = reason => {
-      state.stale = true;
+      cardState.stale = true;
       card.classList.add('is-stale');
       feedback.textContent = reason;
       feedback.classList.add('view-error');
-      if (applyBtn) applyBtn.disabled = true;
+      if (saveBtn) saveBtn.disabled = true;
+      if (savePublishBtn) savePublishBtn.disabled = true;
     };
 
-    let applyBtn = null;
-    if (canConfigure) {
-      applyBtn = button('确认应用改动', async () => {
-        if (state.stale || state.applied || state.cancelled) return;
-        const liveRev = getCurrentRevision();
-        if (liveRev !== preview.base_revision) {
-          markStale(`看板版本已变更为 v${liveRev}（预览基线为 v${preview.base_revision}），已拒绝误套旧预览，请重新生成预览。`);
+    const runApply = async (publish) => {
+      if (cardState.stale || cardState.applied || cardState.cancelled) return;
+      const fresh = isPreviewStillFresh(preview);
+      if (!fresh.ok) {
+        markStale(fresh.reason);
+        onClearPreview();
+        return;
+      }
+      if (saveBtn) saveBtn.disabled = true;
+      if (savePublishBtn) savePublishBtn.disabled = true;
+      cancelBtn.disabled = true;
+      feedback.classList.remove('view-error');
+      feedback.textContent = publish ? '正在校验乐观锁、保存并发布到公开看板…' : '正在校验乐观锁并保存变更…';
+      try {
+        await onApplyPreview(preview, { publish });
+        cardState.applied = true;
+        card.classList.add('is-applied');
+        headRow.firstChild.textContent = publish ? '已保存并发布到公开看板' : '变更已保存到脚本与标签配置';
+        feedback.textContent = publish
+          ? '已原子更新 $BOARD_SCRIPTS_DIR 与标签配置，并触发正式发布。'
+          : '已原子更新 $BOARD_SCRIPTS_DIR 与标签配置；可随时点击顶部「发布到公开看板」上线。';
+        actions.replaceChildren();
+      } catch (err) {
+        const code = err?.code || '';
+        if (
+          code === 'board_extension_revision_conflict'
+          || code === 'board_scripts_revision_conflict'
+          || code === 'board_extension_not_found'
+          || code === 'board_preview_scope_mismatch'
+          || code === 'board_preview_expired'
+        ) {
+          markStale(
+            code === 'board_extension_not_found'
+              ? '目标自定义标签页已被删除，已拒绝应用旧预览。'
+              : code === 'board_scripts_revision_conflict'
+                ? '看板脚本已被其他人更新（版本冲突），已拒绝应用旧预览，请刷新后重新预览。'
+                : code === 'board_preview_expired'
+                  ? '该预览已过期，请让助手重新生成预览。'
+                  : '标签页或版本已变化（版本冲突），已拒绝应用旧预览，请刷新后重新预览。',
+          );
           onClearPreview();
-          return;
+        } else {
+          feedback.textContent = '应用失败：' + (typeof boardEditorErrorText === 'function' ? boardEditorErrorText(err) : String(err?.message || err));
+          feedback.classList.add('view-error');
+          if (saveBtn) saveBtn.disabled = false;
+          if (savePublishBtn) savePublishBtn.disabled = false;
+          cancelBtn.disabled = false;
         }
-        applyBtn.disabled = true;
-        cancelBtn.disabled = true;
-        feedback.classList.remove('view-error');
-        feedback.textContent = '正在校验版本并应用改动…';
-        try {
-          await onApplyPreview(preview);
-          state.applied = true;
-          card.classList.add('is-applied');
-          headRow.firstChild.textContent = '改动已应用到草稿';
-          feedback.textContent = '仅更新了目标改动范围，其他区块保持不变。';
-          actions.replaceChildren();
-        } catch (err) {
-          const code = err?.code || '';
-          if (code === 'board_revision_conflict' || code === 'target_block_not_found' || code === 'patch_out_of_target_scope') {
-            markStale(code === 'target_block_not_found'
-              ? '目标区块已被删除，已拒绝应用旧预览，请重新选择区块。'
-              : code === 'board_revision_conflict'
-                ? '看板已被其他人更新（版本冲突），已拒绝应用旧预览，请刷新后重新预览。'
-                : '改动超出选中区块范围，已被安全拦截。');
-            onClearPreview();
-          } else {
-            feedback.textContent = '应用失败：' + (typeof readErrorText === 'function' ? readErrorText(err) : String(err?.message || err));
-            feedback.classList.add('view-error');
-            applyBtn.disabled = false;
-            cancelBtn.disabled = false;
-          }
-        }
-      }, 'btn-primary');
-      applyBtn.dataset.testid = 'board-patch-apply-btn';
-      actions.append(applyBtn);
+      }
+    };
+
+    const st = getBoardState();
+    const canPublishNow = Boolean(
+      canConfigure
+      && st?.hasIndependentOrigin
+      && st?.boardEnabled
+      && (preview.extension_patch?.enabled !== undefined ? preview.extension_patch.enabled : st?.extension?.enabled),
+    );
+
+    if (canConfigure) {
+      saveBtn = button('确认保存', () => { void runApply(false); }, 'btn-secondary');
+      saveBtn.dataset.testid = 'board-patch-apply-btn';
+      savePublishBtn = button('确认保存并发布', () => { void runApply(true); }, 'btn-primary');
+      savePublishBtn.dataset.testid = 'board-patch-apply-publish-btn';
+      if (!canPublishNow) {
+        savePublishBtn.disabled = true;
+        savePublishBtn.title = !st?.hasIndependentOrigin
+          ? '需先配置独立公开看板域名才能发布'
+          : !st?.boardEnabled
+            ? '需先开启项目公开看板才能发布'
+            : '请先启用该自定义标签页后再发布';
+      }
+      actions.append(saveBtn, savePublishBtn);
     } else {
-      feedback.textContent = '当前账号无看板编辑权限，仅可预览改动效果，无法保存应用。';
+      feedback.textContent = '当前账号无看板编辑权限，仅可查看变更预览，无法保存或发布。';
     }
 
     const cancelBtn = button(canConfigure ? '取消预览' : '关闭预览', () => {
-      state.cancelled = true;
+      cardState.cancelled = true;
       onClearPreview();
       if (activePreview?.preview_id === preview.preview_id) {
         activePreview = null;
         activePreviewCard = null;
       }
-      headRow.firstChild.textContent = '已取消改动预览';
-      feedback.textContent = '未修改任何看板配置。';
+      headRow.firstChild.textContent = '已取消变更预览';
+      feedback.textContent = '未写入任何脚本或标签配置。';
       actions.replaceChildren();
     }, 'quiet');
     cancelBtn.dataset.testid = 'board-patch-cancel-btn';
     actions.append(cancelBtn);
 
-    card.append(headRow, summaryP, ul, feedback, actions);
+    card.append(headRow, summaryP, ul, dryInfo, viewSwitchRow, feedback, actions);
     container.append(card);
     return { card, markStale };
   }
@@ -268,8 +367,11 @@ function createBoardEditorAssistant({
     box.dataset.messageId = messageId;
     if (userInput?.content) {
       const u = element('div', '', 'board-assistant-user-msg');
-      if (userInput.board_context?.selected_block?.breadcrumb) {
-        u.append(element('span', `引用：${userInput.board_context.selected_block.breadcrumb}`, 'board-assistant-user-ref'));
+      const sel = userInput.board_context?.selected_region;
+      if (sel) {
+        const refTag = element('span', '', 'board-assistant-user-ref');
+        refTag.textContent = `引用：${regionDisplayLabel(sel)}`;
+        u.append(refTag);
       }
       u.append(document.createTextNode(String(userInput.content)));
       box.append(u);
@@ -297,16 +399,24 @@ function createBoardEditorAssistant({
       if (t.text) renderMarkdownSafe(t.replyBox, t.text);
     } else if (ev.type === 'tool_result') {
       const res = data.result;
-      if (res && typeof res === 'object' && res.preview && res.preview.preview_id && String(res.preview.project_id) === String(projectId)) {
+      if (
+        res
+        && typeof res === 'object'
+        && res.preview
+        && res.preview.kind === 'board_extension_change'
+        && res.preview.preview_id
+        && String(res.preview.project_id) === String(projectId)
+      ) {
         const preview = res.preview;
         const rendered = renderPreviewCard(t.extras, preview);
         if (!historical) {
-          if (preview.base_revision === getCurrentRevision()) {
+          const fresh = isPreviewStillFresh(preview);
+          if (fresh.ok) {
             activePreview = preview;
             activePreviewCard = rendered;
-            onPreviewPatch(preview);
+            onPreviewChange(preview);
           } else {
-            rendered.markStale('该预览基于旧版本生成，当前看板已更新，请重新生成预览。');
+            rendered.markStale(fresh.reason);
           }
         } else {
           rendered.markStale('历史预览记录（如需应用请基于当前版本重新生成）。');
@@ -399,8 +509,8 @@ function createBoardEditorAssistant({
       if (!turns.size) {
         const welcome = element('div', '', 'board-assistant-reply');
         welcome.append(
-          element('p', '你好！我已加载「好看板内容设计 + 多端响应式 HTML 布局」规范。'),
-          element('p', '点击顶部「选择区域」或点选左侧任意组件，再告诉我「这里怎么改」，我会先在画布上生成增量预览供你确认。'),
+          element('p', '你好！我会直接围绕当前项目的自定义静态站标签页（$BOARD_SCRIPTS_DIR 与 public_board_extensions）协助你优化内容与排版。'),
+          element('p', '点击顶部「选择区域」并在左侧真实页面上点选任意区块，再告诉我「这里怎么改」，我会先生成代码 Diff 与隔离试跑画面供你确认。'),
         );
         feed.append(welcome);
       }
@@ -429,17 +539,24 @@ function createBoardEditorAssistant({
     setNotice('');
     setStatus('正在发送…');
     syncButtons();
-    const sel = getSelectedBlock();
+    const st = getBoardState();
+    const sel = getSelectedRegion();
     const boardContext = {
       project_id: String(projectId),
-      board_revision: getCurrentRevision(),
-      selected_block: sel
+      extension_slug: st?.extension?.slug ?? null,
+      extension_title: st?.extension?.title ?? null,
+      extension_revision: st?.extension?.revision ?? null,
+      scripts_revision: Number(st?.scriptsRevision ?? 0),
+      preview_source: st?.previewSource || 'none',
+      selected_region: sel
         ? {
-            id: sel.id,
-            type: sel.type,
-            title: sel.title,
-            breadcrumb: sel.breadcrumb,
-            summary: sel.summary || {},
+            block_id: sel.block_id ?? null,
+            selector: String(sel.selector || sel.tag || 'section').slice(0, 240),
+            tag: String(sel.tag || 'div').slice(0, 32),
+            heading: sel.heading ?? null,
+            breadcrumb: sel.breadcrumb ?? null,
+            text_excerpt: sel.text_excerpt ?? null,
+            html_snippet: sel.html_snippet ?? null,
           }
         : null,
     };
@@ -454,7 +571,7 @@ function createBoardEditorAssistant({
       textareaEl.value = '';
       ensureTurn(sent.id, { content, board_context: boardContext });
       activeMessageId = sent.id;
-      setStatus('助手正在分析并生成回复…');
+      setStatus('助手正在分析并生成变更预览…');
       syncButtons();
       void streamLoop();
     } catch (err) {

@@ -30,6 +30,25 @@ const boardExtensionRuntimeSchema = obj({
   github_read: bool,
   max_output_bytes: { type: 'integer', minimum: BOARD_EXTENSION_LIMITS.min_max_output_bytes, maximum: BOARD_EXTENSION_LIMITS.max_output_bytes_super_admin },
 });
+
+export const boardScriptChangeSchema = obj({
+  op: { type: 'string', enum: ['upsert', 'delete'] },
+  path: { type: 'string', minLength: 1, maxLength: BOARD_SCRIPTS_LIMITS.max_path_length },
+  content: { type: 'string' },
+  encoding: { type: 'string', enum: ['utf8', 'base64'] },
+  executable: bool,
+}, ['op', 'path']);
+
+export const boardExtensionPatchSchema = obj({
+  title: { ...str, maxLength: BOARD_EXTENSION_LIMITS.title_max_length },
+  sort_order: { type: 'integer', minimum: 0, maximum: 10000 },
+  enabled: bool,
+  command: { ...str, maxLength: BOARD_EXTENSION_LIMITS.command_max_length },
+  output_dir: { anyOf: [{ type: 'string', maxLength: BOARD_EXTENSION_LIMITS.output_dir_max_length }, { type: 'null' }] },
+  routing_mode: { type: 'string', enum: ['static', 'spa'] },
+  triggers: boardExtensionTriggersSchema,
+  runtime: boardExtensionRuntimeSchema,
+});
 const boardBranchLineSchema = obj({
   key: { ...str, maxLength: 31 },
   ref: { ...str, maxLength: 128 },

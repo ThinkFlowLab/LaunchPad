@@ -12,7 +12,7 @@ import { fail } from '../core/security.js';
 import type { Store, Row } from '../storage/database.js';
 import { normalizeStoredBoardConfig } from './config.js';
 import { getBoardExtensionRow } from './extensions.js';
-import { readManagedBoardRow } from './managed.js';
+import { serveEditorPreviewAsset } from './editor-preview.js';
 import { PRECOMPRESS_MIN_BYTES } from './redaction-worker.js';
 import {
   ACTIVE_WEB_CONTENT_EXTENSIONS,
@@ -403,7 +403,7 @@ export async function servePublishedBoard(
   res: ServerResponse,
   url: URL,
   serveOptions: ServeBoardOptions,
-  { boardRedactorForRepo, regularFileExists, boardDirectory }: {
+  { boardRedactorForRepo, regularFileExists }: {
     boardRedactorForRepo: (store: Store, repositoryId: string) => Redactor;
     regularFileExists: (target: string) => Promise<boolean>;
     boardDirectory?: string;
@@ -413,6 +413,19 @@ export async function servePublishedBoard(
   if (!/^\/(dashboard|boards)(\/|$)/.test(path)) return false;
   if (!['GET', 'HEAD'].includes(req.method || '')) return fail(404, 'not_found');
   if (!serveOptions.independentHost || !independentBoardOrigin(store)) return fail(404, 'not_found');
+  // Token-authenticated visual editor preview on the independent board origin (/boards/<owner>/<repo>/editor-preview/<token>/*).
+  // Runs before publishedRepositories() so administrators can preview unpublished or draft custom static tabs.
+  const editorPreviewMatch = /^\/boards\/([^/]+\/[^/]+)\/editor-preview\/([A-Za-z0-9_-]{24,96})(?:\/(.*))?$/.exec(path);
+  if (editorPreviewMatch) {
+    return serveEditorPreviewAsset(store, req, res, url, {
+      kind: 'independent_origin',
+      repoKey: editorPreviewMatch[1]!,
+      token: editorPreviewMatch[2]!,
+      subpath: editorPreviewMatch[3],
+      boardRedactorForRepo,
+      regularFileExists,
+    });
+  }
   if (path === '/dashboard') { res.writeHead(308, { Location: '/dashboard/' }); res.end(); return true; }
   const repos = await publishedRepositories(store), available = repos.filter(row => row.active_path);
   const json = (value: unknown) => { res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff' }); res.end(req.method === 'HEAD' ? undefined : JSON.stringify(publicContent(value, configuredRedactor(store)))); return true; };
@@ -496,44 +509,8 @@ export async function servePublishedBoard(
       let asset: string;
       try { asset = decodeURIComponent(board![2] || 'index.html'); } catch { return fail(404, 'not_found'); }
 
-      // Managed structured public board (/boards/<owner>/<repo>/managed/*) requires an independent board origin.
-      if (/^managed(?:\/|$)/.test(asset)) {
-        if (!serveOptions.independentHost || !independentBoardOrigin(store)) return fail(404, 'not_found');
-        if (/[\x00-\x1f\\]/.test(asset)) return fail(404, 'not_found');
-        const managedMatch = /^managed(?:\/(.*))?$/.exec(asset);
-        if (!managedMatch) return fail(404, 'not_found');
-        const managedRow = await readManagedBoardRow(store, String(repo.repository_id));
-        if (!managedRow || Number(managedRow.enabled) !== 1 || !managedRow.published_json) return fail(404, 'not_found');
-        if (managedMatch[1] === undefined) {
-          res.writeHead(308, { Location: `/boards/${key}/managed/${url.search}` });
-          res.end();
-          return true;
-        }
-        const rawSub = managedMatch[1];
-        const cleanSub = rawSub.endsWith('/') ? rawSub.slice(0, -1) : rawSub;
-        const segments = cleanSub ? cleanSub.split('/') : [];
-        if (segments.some(p => !p || p === '.' || p === '..' || p.startsWith('.'))) {
-          return fail(404, 'not_found');
-        }
-        const candidateRoots: string[] = [];
-        if (repo.active_path) candidateRoots.push(join(repo.active_path, 'board/managed'));
-        if (boardDirectory) candidateRoots.push(join(boardDirectory, String(repo.account_id), String(repo.repository_id), 'state/published-managed'));
-        let resolvedFile: string | null = null;
-        for (const rootDir of candidateRoots) {
-          const target = !cleanSub || rawSub.endsWith('/')
-            ? join(rootDir, ...segments, 'index.html')
-            : join(rootDir, ...segments);
-          if (await regularFileExists(target)) {
-            if (!ALLOWED_APP_OUTPUT_EXTENSIONS.has(extname(target).toLowerCase())) return fail(404, 'not_found');
-            resolvedFile = target;
-            break;
-          }
-        }
-        if (!resolvedFile) return fail(404, 'not_found');
-        file = resolvedFile;
-        isExportedAsset = true;
-        isAppAsset = true;
-      } else if (/^apps(?:\/|$)/.test(asset)) {
+      // Custom static-site tab (/boards/<owner>/<repo>/apps/<slug>/*) requires an independent board origin.
+      if (/^apps(?:\/|$)/.test(asset)) {
         if (!serveOptions.independentHost || !independentBoardOrigin(store)) return fail(404, 'not_found');
         if (/[\x00-\x1f\\]/.test(asset)) return fail(404, 'not_found');
         const appMatch = /^apps\/([a-z0-9][a-z0-9-]{0,31})(?:\/(.*))?$/.exec(asset);

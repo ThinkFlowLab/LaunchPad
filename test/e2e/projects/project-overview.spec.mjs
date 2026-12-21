@@ -286,7 +286,7 @@ test('delivery tab opens on the public board card with no custom dashboard panel
     // The tab bar is directly followed by the public board card, then the delivery metrics.
     await page.locator('[data-workbench-view="delivery"]').click();
     await expect(page).toHaveURL(/#\/projects\/101\/overview\/delivery$/);
-    await expect(page.getByTestId('overview-board-open-editor')).toHaveText('编辑公开看板');
+    await expect(page.getByTestId('overview-board-open-editor')).toHaveText('可视化编辑公开看板');
     await expect(page.locator('.workspace-overview > .workbench-top + .overview-public-board + [data-testid="project-delivery-metrics"]')).toHaveCount(1);
     await expect(page.getByTestId('delivery-health-dashboard')).toBeVisible();
     await expect(page.getByTestId('delivery-custom-dashboard')).toHaveCount(0);

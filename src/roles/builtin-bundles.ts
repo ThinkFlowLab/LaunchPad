@@ -103,7 +103,7 @@ const BUILTIN_SKILL_LABELS: Record<string, { name: string; description: string }
   },
   'public-board-design': {
     name: '好看板设计与响应式布局',
-    description: '好看板 5 条内容信息设计原则、AI 刷新步骤轻约束编排、内置排版/业务组件复用及 390/768/1024/1440px 多端响应式 HTML 布局规范。',
+    description: '面向自定义公开看板标签（public_board_extensions）的 5 条内容信息设计原则、零假数据规范、原生 AI 刷新配置、data-board-block 响应式 HTML/CSS 范式及 390/768/1024/1440px 多端布局规范。',
   },
 };
 

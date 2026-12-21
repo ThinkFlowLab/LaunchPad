@@ -14,68 +14,87 @@ function loadStaticTabHelper() {
   return windowObj.GSBStaticTab;
 }
 
-test('GSBStaticTab supports managed structured board tab path while blocking traversal and cross-origin URLs', () => {
+test('GSBStaticTab only allows ./apps/<slug>/ paths and blocks legacy ./managed/, traversal, and cross-origin URLs', () => {
   const S = loadStaticTabHelper();
-  assert.equal(S.safeStaticTabUrl('./managed/', 'custom-board', true), './managed/');
-  assert.equal(S.safeStaticTabUrl('./managed/index.html', 'custom-board', true), './managed/index.html');
-  assert.equal(S.safeStaticTabUrl('./apps/custom-board/', 'custom-board', true), null);
-  assert.equal(S.safeStaticTabUrl('./managed/../data/snapshot.json', 'custom-board', true), null);
-  assert.equal(S.safeStaticTabUrl('https://evil.example/managed/', 'custom-board', true), null);
+  assert.equal(S.safeStaticTabUrl('./apps/quality/', 'quality'), './apps/quality/');
+  assert.equal(S.safeStaticTabUrl('./apps/quality/index.html', 'quality'), './apps/quality/index.html');
+  assert.equal(S.safeStaticTabUrl('./managed/', 'custom-board'), null);
+  assert.equal(S.safeStaticTabUrl('./managed/index.html', 'custom-board'), null);
+  assert.equal(S.safeStaticTabUrl('./apps/other-slug/', 'quality'), null);
+  assert.equal(S.safeStaticTabUrl('./apps/quality/../../data/snapshot.json', 'quality'), null);
+  assert.equal(S.safeStaticTabUrl('https://evil.example/apps/quality/', 'quality'), null);
 
   assert.equal(
     S.buildStaticTabFrameUrl({
-      slug: 'custom-board',
-      is_managed: true,
+      slug: 'quality',
       revision: 7,
       last_collected_at: 1730000000000,
+      app_path: './apps/quality/',
+    }),
+    './apps/quality/?rev=7&ts=1730000000000',
+  );
+  assert.equal(
+    S.buildStaticTabFrameUrl({
+      slug: 'custom-board',
+      revision: 1,
       app_path: './managed/',
     }),
-    './managed/?rev=7&ts=1730000000000',
+    null,
   );
 });
 
-test('board editor route parsing, component catalog, pure-DOM renderer, and error mappings work cleanly', () => {
+test('unified board editor route parsing, query tab, unified diff DOM renderer, and error hints work cleanly', () => {
   const page = loadConsole(scripts, () => [200, {}]);
 
-  // Route parsing accepts hyphenated board-editor section.
   assert.deepEqual(
-    JSON.parse(JSON.stringify(page.run(`projectRoute('#/projects/101/board-editor')`))),
+    JSON.parse(JSON.stringify(page.run(`projectRoute('#/projects/101/board-editor?tab=quality-report')`))),
     { id: '101', section: 'board-editor', item: null },
   );
+  assert.equal(page.run(`boardEditorQueryTab('#/projects/101/board-editor?tab=Quality-Report')`), 'quality-report');
+  assert.equal(page.run(`boardEditorQueryTab('#/projects/101/board-editor')`), null);
 
-  // All 15 built-in component types exist (8 layout + 7 business widgets) and create valid defaults.
-  const catalog = JSON.parse(JSON.stringify(page.run(`BOARD_EDITOR_COMPONENT_CATALOG`)));
-  assert.equal(catalog.filter(c => c.category === 'layout').length, 8);
-  assert.equal(catalog.filter(c => c.category === 'widget').length, 7);
-
-  const builtCount = page.run(`(() => {
-    const blocks = BOARD_EDITOR_COMPONENT_CATALOG.map(c => createDefaultBoardBlock(c.type));
-    const doc = { schema: 'launchpad.managed-board/v1', slug: 'custom-board', title: '测试看板', subtitle: '副标题', blocks, ai_steps: [] };
-    const meta = buildBoardBlockMetaMap(doc);
-    const canvas = renderManagedBoardCanvasDom(doc, {
-      resolved: { renderedAtIso: '2026-12-18T10:00:00Z', files: {}, aiSteps: {} },
-      selectedBlockId: blocks[0].id,
-      pickMode: true,
-      canConfigure: true,
-      diffByBlockId: new Map([[blocks[0].id, { kind: 'updated', fields: ['title'] }]]),
-      activeTabs: new Map(),
-      onSelectBlock: () => {},
-      onInspectBlock: () => {},
-      onAddChild: () => {},
-      onDeleteBlock: () => {},
-      onMoveBlock: () => {},
-      onTabChange: () => {},
-    });
-    return { blocksLen: blocks.length, metaSize: meta.size, childCount: canvas.children.length };
+  // Unified diff renderer safely renders config diff & file diffs with textContent (no raw HTML injection).
+  const diffCheck = page.run(`(() => {
+    const textOf = n => [n.textContent || '', ...(n.children || []).map(textOf)].join(' ');
+    const emptyDom = renderUnifiedDiffDom(null);
+    const preview = {
+      slug: 'quality-report',
+      summary: '优化标题并高亮失败率 <script>alert(1)</script>',
+      expected_revision: 3,
+      expected_scripts_revision: 5,
+      extension_diff: [{ field: 'title', before: '旧标题', after: '新标题' }],
+      file_diffs: [{
+        path: 'quality-report/build.mjs',
+        op: 'update',
+        added_lines: 2,
+        removed_lines: 1,
+        unified_diff: '--- a/quality-report/build.mjs\\n+++ b/quality-report/build.mjs\\n@@ -1,1 +1,2 @@\\n-old\\n+new1\\n+new2',
+      }],
+    };
+    const dom = renderUnifiedDiffDom(preview);
+    const emptyText = textOf(emptyDom);
+    const domText = textOf(dom);
+    return {
+      emptyHasState: emptyText.includes('暂无待确认的变更 Diff'),
+      hasPath: domText.includes('$BOARD_SCRIPTS_DIR/quality-report/build.mjs'),
+      hasAdded: domText.includes('+2'),
+      hasRemoved: domText.includes('-1'),
+      hasConfigDiff: domText.includes('旧标题') && domText.includes('新标题'),
+      scriptTagCount: dom.querySelectorAll('script').length,
+    };
   })()`);
-  assert.equal(builtCount.blocksLen, 15);
-  assert.ok(builtCount.metaSize >= 15);
-  assert.ok(builtCount.childCount >= 16);
+  assert.equal(diffCheck.emptyHasState, true);
+  assert.equal(diffCheck.hasPath, true);
+  assert.equal(diffCheck.hasAdded, true);
+  assert.equal(diffCheck.hasRemoved, true);
+  assert.equal(diffCheck.hasConfigDiff, true);
+  assert.equal(diffCheck.scriptTagCount, 0);
 
-  // Error hints map every structured board editor error cleanly in Chinese.
-  assert.match(page.run(`boardEditorErrorText({ code: 'board_revision_conflict' })`), /版本已发生变化/);
-  assert.match(page.run(`boardEditorErrorText({ code: 'managed_board_secret_blocked' })`), /安全扫描/);
-  assert.match(page.run(`boardEditorErrorText({ code: 'managed_ai_step_self_recursion' })`), /防自递归|自递归/);
-  assert.match(page.run(`boardEditorErrorText({ code: 'patch_out_of_target_scope' })`), /超出/);
-  assert.match(page.run(`boardEditorErrorText({ code: 'target_block_not_found' })`), /已被删除/);
+  // Error hints map every unified board editor error cleanly in Chinese.
+  assert.match(page.run(`boardEditorErrorText({ code: 'board_extension_revision_conflict' })`), /版本冲突/);
+  assert.match(page.run(`boardEditorErrorText({ code: 'board_scripts_revision_conflict' })`), /版本冲突/);
+  assert.match(page.run(`boardEditorErrorText({ code: 'board_script_secret_blocked' })`), /安全扫描/);
+  assert.match(page.run(`boardEditorErrorText({ code: 'board_preview_scope_mismatch' })`), /不匹配/);
+  assert.match(page.run(`boardEditorErrorText({ code: 'board_preview_expired' })`), /已过期/);
+  assert.match(page.run(`boardEditorErrorText({ code: 'board_origin_required' })`), /独立公开看板域名/);
 });

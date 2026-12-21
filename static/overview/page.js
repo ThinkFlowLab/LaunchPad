@@ -87,7 +87,7 @@ function createOverviewPublicBoard({ repositoryId, alive, onRevoke }) {
       const { board, can_configure } = await api(`/api/repositories/${encodeURIComponent(repositoryId)}/board`);
       if (!alive()) return;
 
-      editorLink.textContent = can_configure ? '编辑公开看板' : '预览公开看板';
+      editorLink.textContent = can_configure ? '可视化编辑公开看板' : '预览公开看板';
       settings.textContent = can_configure ? '看板设置' : '查看看板设置';
       if (!actionWrap.isConnected) section.append(actionWrap);
       address.replaceChildren();

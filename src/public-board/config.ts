@@ -8,8 +8,7 @@ export const BUILTIN_BOARD_TABS = ['overview', 'issues', 'prs', 'ci'] as const;
 export type BuiltinBoardTabId = (typeof BUILTIN_BOARD_TABS)[number];
 
 export const BOARD_MANAGEMENT_READ_QUERIES = [
-  'get_managed_board',
-  'preview_managed_board_patch',
+  'preview_board_extension_change',
 ] as const;
 
 export const BOARD_MANAGEMENT_READ_QUERY_SET = new Set<string>(BOARD_MANAGEMENT_READ_QUERIES);

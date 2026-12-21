@@ -37,6 +37,10 @@ import {
   validateBoardRelativePath,
 } from './security-scan.js';
 import {
+  validateAndStageScriptChanges,
+  type BoardExtensionScriptChange,
+} from './editor-change.js';
+import {
   BoardStagingSecurityError,
   runScanBoardDirectoryWorker,
 } from './redaction-worker.js';
@@ -63,7 +67,7 @@ export interface CollectedBoardFileMeta {
   bytes: number;
 }
 
-export type { BoardExtensionDraftOverride };
+export type { BoardExtensionDraftOverride, BoardExtensionScriptChange };
 
 export interface RunBoardExtensionRequest {
   repositoryId: string;
@@ -73,6 +77,10 @@ export interface RunBoardExtensionRequest {
   triggerRef?: string | null;
   triggerContext?: Record<string, unknown>;
   draft?: BoardExtensionDraftOverride;
+  /** Optional in-memory `$BOARD_SCRIPTS_DIR` overrides (dry_run only; never writes to disk scripts dir). */
+  scriptOverrides?: readonly BoardExtensionScriptChange[];
+  /** When false (used by read-only change previews), skips inserting/updating `public_board_extension_runs` rows. */
+  persistRunRecord?: boolean;
 }
 
 export interface PublishExtensionOutputsInput {
@@ -1103,6 +1111,7 @@ function buildDryRunPreview(
   fileMetas: readonly CollectedBoardFileMeta[],
   totalBytes: number,
   commitSha: string | null,
+  previewRunId: string | null = null,
 ): Json {
   return {
     routing_mode: routingMode,
@@ -1110,11 +1119,44 @@ function buildDryRunPreview(
     independent_origin: hasIndependentOrigin,
     has_index_html: fileMetas.some(f => f.path === 'index.html'),
     ...(commitSha ? { commit_sha: commitSha } : {}),
+    ...(previewRunId ? { preview_run_id: previewRunId, has_preview_artifact: true } : {}),
     total_files: fileMetas.length,
     total_bytes: totalBytes,
     truncated: fileMetas.length > MAX_PREVIEW_FILES,
     files: fileMetas.slice(0, MAX_PREVIEW_FILES).map(f => ({ path: f.path, bytes: f.bytes })),
   };
+}
+
+/**
+ * Atomically persists a verified dry-run static-site artifact under `<boardRoot>/state/preview-apps/<slug>/<runId>/`
+ * and removes older preview runs for the same slug so disk usage stays bounded without touching `active_path`,
+ * `state/published-apps`, or `state/extensions`.
+ */
+async function saveDryRunPreviewArtifact(
+  boardRoot: string,
+  slug: string,
+  runId: string,
+  outStageDir: string,
+): Promise<void> {
+  const slugPreviewRoot = join(boardRoot, 'state/preview-apps', slug);
+  await mkdir(slugPreviewRoot, { recursive: true });
+  const targetDir = join(slugPreviewRoot, runId);
+  const staging = await mkdtemp(join(slugPreviewRoot, '.preview-stage-'));
+  try {
+    await copyDirectoryTree(outStageDir, staging);
+    await rm(targetDir, { recursive: true, force: true }).catch(() => {});
+    await rename(staging, targetDir);
+  } catch (err) {
+    await rm(staging, { recursive: true, force: true }).catch(() => {});
+    throw err;
+  }
+  let entries;
+  try { entries = await readdir(slugPreviewRoot, { withFileTypes: true }); }
+  catch { return; }
+  for (const entry of entries) {
+    if (entry.name === runId || entry.name.startsWith('.preview-stage-')) continue;
+    await rm(join(slugPreviewRoot, entry.name), { recursive: true, force: true }).catch(() => {});
+  }
 }
 
 /**
@@ -1135,6 +1177,9 @@ export async function runBoardExtension(
 
   if (req.draft && req.mode !== 'dry_run') {
     return fail(400, 'board_extension_draft_dry_run_only', 'draft');
+  }
+  if (req.scriptOverrides?.length && req.mode !== 'dry_run') {
+    return fail(400, 'board_extension_script_overrides_dry_run_only', 'script_overrides');
   }
   if (req.mode === 'publish' && !ext.enabled) {
     return fail(409, 'board_extension_disabled');
@@ -1161,9 +1206,12 @@ export async function runBoardExtension(
   const startedAt = deps.now();
   const createdAtIso = new Date(startedAt).toISOString();
 
-  await store.pg.sql`INSERT INTO public_board_extension_runs
-      (id, extension_id, repository_id, mode, trigger_kind, trigger_ref, status, started_at, created_at)
-     VALUES (${runId}, ${ext.id}, ${req.repositoryId}, ${req.mode}, ${req.triggerKind}, ${req.triggerRef ?? null}, 'running', ${startedAt}, ${new Date(startedAt)})`;
+  const persistRun = req.persistRunRecord !== false;
+  if (persistRun) {
+    await store.pg.sql`INSERT INTO public_board_extension_runs
+        (id, extension_id, repository_id, mode, trigger_kind, trigger_ref, status, started_at, created_at)
+       VALUES (${runId}, ${ext.id}, ${req.repositoryId}, ${req.mode}, ${req.triggerKind}, ${req.triggerRef ?? null}, 'running', ${startedAt}, ${new Date(startedAt)})`;
+  }
 
   const finishRun = async (result: {
     status: BoardExtensionRunStatus;
@@ -1176,23 +1224,27 @@ export async function runBoardExtension(
   }): Promise<BoardExtensionRunView> => {
     const finishedAt = deps.now();
     const durationMs = Math.max(0, finishedAt - startedAt);
-    await store.pg.transaction(async sql => {
-      await sql`UPDATE public_board_extension_runs
-            SET status=${result.status}, finished_at=${finishedAt}, duration_ms=${durationMs}, output_bytes=${result.outputBytes ?? 0},
-                output_files=${result.outputFiles ?? 0}, log_excerpt=${result.logExcerpt ?? null},
-                preview_json=${result.preview ? JSON.stringify(result.preview) : null}, error_code=${result.errorCode ?? null},
-                error_message=${result.errorMessage ?? null}
-          WHERE id=${runId}`;
-      if (req.mode === 'publish' && result.errorCode !== 'board_extension_publish_aborted') {
-        if (result.status === 'succeeded') {
-          await sql`UPDATE public_board_extensions SET last_collected_at=${finishedAt}, last_status='succeeded', last_error=NULL WHERE id=${ext.id}`;
-        } else {
-          await sql`UPDATE public_board_extensions SET last_status=${result.status}, last_error=${result.errorCode || 'collection_failed'} WHERE id=${ext.id}`;
+    if (persistRun) {
+      await store.pg.transaction(async sql => {
+        await sql`UPDATE public_board_extension_runs
+              SET status=${result.status}, finished_at=${finishedAt}, duration_ms=${durationMs}, output_bytes=${result.outputBytes ?? 0},
+                  output_files=${result.outputFiles ?? 0}, log_excerpt=${result.logExcerpt ?? null},
+                  preview_json=${result.preview ? JSON.stringify(result.preview) : null}, error_code=${result.errorCode ?? null},
+                  error_message=${result.errorMessage ?? null}
+            WHERE id=${runId}`;
+        if (req.mode === 'publish' && result.errorCode !== 'board_extension_publish_aborted') {
+          if (result.status === 'succeeded') {
+            await sql`UPDATE public_board_extensions SET last_collected_at=${finishedAt}, last_status='succeeded', last_error=NULL WHERE id=${ext.id}`;
+          } else {
+            await sql`UPDATE public_board_extensions SET last_status=${result.status}, last_error=${result.errorCode || 'collection_failed'} WHERE id=${ext.id}`;
+          }
         }
-      }
-      await pruneBoardExtensionRuns(store, ext.id);
-    });
-    return await getBoardExtensionRun(store, ext.id, runId) ?? {
+        await pruneBoardExtensionRuns(store, ext.id);
+      });
+      const stored = await getBoardExtensionRun(store, ext.id, runId);
+      if (stored) return stored;
+    }
+    return {
       id: runId,
       extension_id: ext.id,
       repository_id: req.repositoryId,
@@ -1291,9 +1343,13 @@ export async function runBoardExtension(
       githubToken = null;
     }
 
-    // 2. Pack & upload project independent board scripts ($BOARD_SCRIPTS_DIR), read-only project board data
-    //    ($BOARD_DATA_DIR), previous published site ($BOARD_PREV_DIR), and persisted private state ($BOARD_STATE_DIR).
-    const scriptFiles = await loadBoardScriptsForRun(deps.boardDirectory, req.repositoryId);
+    // 2. Pack & upload project independent board scripts ($BOARD_SCRIPTS_DIR, with optional in-memory dry_run
+    //    scriptOverrides that also undergo strict fail-closed scanning without touching disk), read-only project
+    //    board data ($BOARD_DATA_DIR), previous published site ($BOARD_PREV_DIR), and persisted private state.
+    const baseScriptFiles = await loadBoardScriptsForRun(deps.boardDirectory, req.repositoryId);
+    const scriptFiles = req.scriptOverrides?.length
+      ? validateAndStageScriptChanges(baseScriptFiles, req.scriptOverrides, [...redactor.values]).mergedFiles
+      : baseScriptFiles;
     const scriptParts = await uploadSeedBundle(deps.manager, req.repositoryId, generation, workspaceId, 'seed-scripts', scriptFiles);
 
     const dataFiles = await loadBoardDataForRun(deps.boardDirectory, req.repositoryId);
@@ -1732,9 +1788,11 @@ export async function runBoardExtension(
       throw scanErr;
     }
 
-    // 7. Dry-run returns sanitized preview & diagnostics without mutating active_path or persisted state.
+    // 7. Dry-run persists verified static preview into state/preview-apps/<slug>/<runId>/ (cleaning older
+    //    previews for the same slug) without mutating active_path, state/published-apps, or state/extensions.
     if (req.mode === 'dry_run') {
-      const preview = buildDryRunPreview(routingMode, outputDir, hasIndependentOrigin, outFileMetas, totalOutBytes, checkout.commitSha);
+      await saveDryRunPreviewArtifact(boardRoot, ext.slug, runId, outStageDir);
+      const preview = buildDryRunPreview(routingMode, outputDir, hasIndependentOrigin, outFileMetas, totalOutBytes, checkout.commitSha, runId);
       return await finishRun({
         status: 'succeeded',
         outputBytes: totalOutBytes,

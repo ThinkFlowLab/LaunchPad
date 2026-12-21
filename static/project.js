@@ -8,7 +8,6 @@
  * project/board.js
  * project/board-extensions.js
  * project/board-data-oidc.js
- * project/board-editor-renderer.js
  * project/board-editor-assistant.js
  * project/board-editor.js
  * project/triggers.js

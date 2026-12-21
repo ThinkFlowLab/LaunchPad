@@ -1,13 +1,111 @@
 import { test, expect } from '@playwright/test';
-import { createServer } from 'node:http';
+import http, { createServer } from 'node:http';
+import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { publicBoardFixture } from '../../fixtures/public-board-fixtures.mjs';
 import { scriptedServiceAssistants, withLentSessionWorkspaces } from '../../fixtures/scripted-roles.mjs';
 import { testPassword } from '../../fixtures/helpers.mjs';
-import { defaultManagedBoardDocument } from '../../../dist/public-board/managed-schema.js';
+import { createModelGatewayHub } from '../../../dist/harness/model-gateway.js';
+import { RunnerClient } from '../../../manager/runner-client.mjs';
+import { validateCall } from '../../../manager/project-runner-calls.mjs';
 import { seed } from '../../fixtures/store.mjs';
 
+const daemonModulePath = fileURLToPath(new URL('../../../runner/daemon.mjs', import.meta.url));
 const isTitleReq = body => body.messages?.[0]?.content?.startsWith('Generate a short conversation title');
+
+async function startRealRunnerManager(cleanup, repositoryId) {
+  const root = mkdtempSync(join(tmpdir(), 'e2e-board-editor-runner-'));
+  const sockDir = mkdtempSync('/tmp/e2ebed-');
+  const runnerSock = join(sockDir, 'runner.sock');
+  const secretSock = join(sockDir, 'secret-agent.sock');
+  const daemonToken = 'c'.repeat(64);
+
+  const gw = createModelGatewayHub();
+  const gwServer = http.createServer((req, res) => gw.handleIncoming(req, res));
+  gwServer.on('upgrade', (req, socket, head) => gw.handleUpgrade(req, socket, head));
+  gwServer.listen(0, '127.0.0.1');
+  await once(gwServer, 'listening');
+  const gwPort = gwServer.address().port;
+
+  const bootScript = `
+    import { startRunnerDaemon } from ${JSON.stringify(daemonModulePath)};
+    const d = await startRunnerDaemon({
+      socketPath: process.env.TEST_RUNNER_SOCK,
+      token: process.env.TEST_DAEMON_TOKEN,
+      ssh: false,
+      secrets: {
+        socketPath: process.env.TEST_SECRET_SOCK,
+        upstream: { url: process.env.TEST_UPSTREAM_URL },
+      },
+    });
+    process.stdout.write('READY\\n');
+    const stop = async () => { await d.close(); process.exit(0); };
+    process.on('SIGTERM', stop);
+    process.on('SIGINT', stop);
+  `;
+  const daemonProc = spawn(process.execPath, ['--input-type=module', '-e', bootScript], {
+    env: {
+      PATH: process.env.PATH,
+      BOT_LOCAL_EXECUTION: 'true',
+      BOT_LOCAL_WORKSPACE: root,
+      TEST_RUNNER_SOCK: runnerSock,
+      TEST_SECRET_SOCK: secretSock,
+      TEST_DAEMON_TOKEN: daemonToken,
+      TEST_UPSTREAM_URL: `http://127.0.0.1:${gwPort}`,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let daemonErr = '';
+  daemonProc.stderr.on('data', chunk => { daemonErr += chunk.toString('utf8'); });
+  await new Promise((resolveReady, rejectReady) => {
+    let out = '';
+    const onData = chunk => {
+      out += chunk.toString('utf8');
+      if (out.includes('READY')) {
+        daemonProc.stdout.off('data', onData);
+        resolveReady();
+      }
+    };
+    daemonProc.stdout.on('data', onData);
+    daemonProc.once('exit', code => rejectReady(new Error(`daemon exited early (${code}): ${daemonErr}`)));
+    daemonProc.once('error', rejectReady);
+  });
+
+  cleanup.push(async () => {
+    if (daemonProc.exitCode === null) {
+      daemonProc.kill('SIGTERM');
+      await Promise.race([once(daemonProc, 'exit'), new Promise(r => setTimeout(r, 3000))]);
+      if (daemonProc.exitCode === null) daemonProc.kill('SIGKILL');
+    }
+    await new Promise(resolve => { gwServer.close(resolve); gwServer.closeAllConnections?.(); });
+    rmSync(sockDir, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const client = new RunnerClient({ socketPath: runnerSock, token: daemonToken });
+  return {
+    async call(method, path, input) {
+      if (method === 'GET' && path === `/v1/projects/${repositoryId}`) {
+        return { repository_id: repositoryId, state: 'ready', generation: 1, revision: 1 };
+      }
+      if (method === 'POST' && path === `/v1/projects/${repositoryId}/execute`) {
+        validateCall(input.request);
+        const rawReq = {
+          ...input.request,
+          operation_id: input.operation_id,
+          ...(input.ssh ? { ssh: input.ssh } : {}),
+          ...(input.secrets ? { secrets: input.secrets } : {}),
+        };
+        return await client.execute(rawReq, { timeoutMs: (rawReq.timeout_ms || 30_000) + 30_000 });
+      }
+      throw new Error(`unexpected manager call ${method} ${path}`);
+    },
+  };
+}
 
 async function createEditorHarness(cleanup) {
   const modelRequests = [];
@@ -18,7 +116,7 @@ async function createEditorHarness(cleanup) {
     const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
     if (isTitleReq(body)) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: '公开看板编辑会话' } }], usage: { prompt_tokens: 10, completion_tokens: 5 } }));
+      res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: '自定义公开看板编辑会话' } }], usage: { prompt_tokens: 10, completion_tokens: 5 } }));
       return;
     }
     modelRequests.push(body);
@@ -33,10 +131,11 @@ async function createEditorHarness(cleanup) {
   await once(modelServer, 'listening');
   cleanup.push(() => new Promise(r => { modelServer.close(r); modelServer.closeAllConnections?.(); }));
 
+  const runnerManager = await startRealRunnerManager(cleanup, '101');
   const f = await publicBoardFixture(
     { after: fn => cleanup.push(fn) },
     undefined,
-    { independentOrigin: true },
+    { independentOrigin: true, manager: runnerManager },
     withLentSessionWorkspaces({}),
   );
   await scriptedServiceAssistants(f.h.store);
@@ -55,21 +154,25 @@ async function createEditorHarness(cleanup) {
     model_id: createdModel.id,
   });
 
-  // Ensure board is enabled & initial snapshot built.
   await f.admin('/api/repositories/101/board', 'PATCH', { enabled: true });
   await f.boards.drain();
 
   return { f, modelRequests, modelState };
 }
 
-test('public board visual editor: multi-viewport layout, sandbox preview, component palette, AI refresh steps, and live publish', async ({ page }) => {
-  test.setTimeout(90000);
+test('unified public_board_extensions visual editor: zero-fake-data empty state, starter template build, multi-tab switching, multi-viewport layout, native AI refresh rule, live publish consistency, and degraded sandbox fallback', async ({ page }) => {
+  test.setTimeout(120000);
   const cleanup = [];
   const errors = [];
   page.on('pageerror', err => errors.push(err.message));
 
   try {
     const { f } = await createEditorHarness(cleanup);
+    await f.admin('/api/repositories/101/board/data', 'PUT', {
+      path: 'ai-board/custom-overview/brief.json',
+      content: JSON.stringify({ verdict: '近 7 天 CI 门禁稳定', updated_at: '2026-12-20T09:00:00Z' }),
+    });
+
     await page.setViewportSize({ width: 1440, height: 960 });
     await page.goto(`${f.h.admin}/#/projects/101/integrations?tab=board`);
     await page.getByLabel('用户名', { exact: true }).fill('administrator');
@@ -81,11 +184,37 @@ test('public board visual editor: multi-viewport layout, sandbox preview, compon
     await expect(openEditorBtn).toBeVisible({ timeout: 15000 });
     await openEditorBtn.click();
     await expect(page).toHaveURL(/#\/projects\/101\/board-editor$/);
-    await expect(page.getByTestId('board-editor-split')).toBeVisible({ timeout: 15000 });
-    await expect(page.getByTestId('board-editor-canvas-root')).toBeVisible();
-    await expect(page.getByTestId('board-editor-assistant')).toBeVisible();
 
-    // Switch across 390 / 768 / 1024 / 1440px preview presets AND browser widths: zero horizontal overflow.
+    // 1. Empty project shows honest zero-fake-data empty state + link to built-in 4-tab board.
+    await expect(page.getByTestId('board-editor-empty-state')).toBeVisible({ timeout: 15000 });
+    await expect(page.getByTestId('board-editor-empty-open-builtin')).toBeVisible();
+
+    // Create a real custom static-site tab from starter template -> writes $BOARD_SCRIPTS_DIR + runs initial dry_run!
+    await page.getByTestId('board-template-card-delivery-overview').click();
+    await page.getByTestId('board-template-create-btn').click();
+    await expect(page).toHaveURL(/#\/projects\/101\/board-editor\?tab=custom-overview/, { timeout: 25000 });
+    await expect(page.getByTestId('board-editor-dryrun-banner')).toBeVisible({ timeout: 25000 });
+
+    const previewFrame = page.frameLocator('[data-testid="board-editor-preview-iframe"]');
+    await expect(previewFrame.locator('[data-board-block="hero-summary"]')).toContainText('交付总览', { timeout: 20000 });
+    await expect(previewFrame.locator('[data-board-block="ai-insights"]')).toContainText('近 7 天 CI 门禁稳定');
+
+    // Verify iframe uses cross-origin independent public board domain (not console origin).
+    const iframeSrc = await page.getByTestId('board-editor-preview-iframe').getAttribute('src');
+    expect(iframeSrc).toContain(`${f.boardOrigin}/boards/octo/hello/editor-preview/`);
+
+    // Create a second custom static-site tab and verify tab switching syncs ?tab=<slug>.
+    await page.getByTestId('board-editor-new-tab-btn').click();
+    const createDlg = page.getByRole('dialog');
+    await createDlg.getByTestId('board-template-card-ci-quality-report').click();
+    await createDlg.getByTestId('board-template-create-btn').click();
+    await expect(page).toHaveURL(/#\/projects\/101\/board-editor\?tab=quality-report/, { timeout: 25000 });
+    await expect(previewFrame.locator('[data-board-block="hero-summary"]')).toContainText('质量报告', { timeout: 20000 });
+    await page.getByTestId('board-editor-tab-select').selectOption('custom-overview');
+    await expect(page).toHaveURL(/#\/projects\/101\/board-editor\?tab=custom-overview/, { timeout: 25000 });
+    await expect(previewFrame.locator('[data-board-block="hero-summary"]')).toContainText('交付总览', { timeout: 20000 });
+
+    // 2. Switch across 390 / 768 / 1024 / 1440px preview presets AND browser widths: zero horizontal overflow.
     for (const vp of ['390', '768', '1024', '1440']) {
       await page.getByTestId(`board-viewport-${vp}`).click();
       await expect(page.getByTestId('board-editor-viewport-frame')).toHaveAttribute('data-viewport', vp);
@@ -94,73 +223,51 @@ test('public board visual editor: multi-viewport layout, sandbox preview, compon
     for (const width of [390, 768, 1024, 1440]) {
       await page.setViewportSize({ width, height: 900 });
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `viewport ${width}`).toBe(true);
-      const overlap = await page.evaluate(() => {
-        const blocks = [...document.querySelectorAll('.mb-canvas-root > .mb-block-wrap')];
-        if (blocks.length < 2) return null;
-        const hero = blocks[0].querySelector('.mb-hero');
-        const next = blocks[1];
-        if (!hero || !next) return null;
-        return { heroBottom: hero.getBoundingClientRect().bottom, nextTop: next.getBoundingClientRect().top };
-      });
-      if (overlap) expect(overlap.heroBottom, `hero must not overlap next block at ${width}px`).toBeLessThanOrEqual(overlap.nextTop + 1);
     }
     await page.setViewportSize({ width: 1440, height: 960 });
     await page.getByTestId('board-viewport-auto').click();
 
-    // Switch to isolated sandbox iframe preview and verify opaque-origin sandbox attribute & rendered HTML.
-    await page.getByTestId('board-mode-sandbox').click();
-    const sandboxFrame = page.getByTestId('board-editor-sandbox-iframe');
-    await expect(sandboxFrame).toBeVisible();
-    await expect(sandboxFrame).toHaveAttribute('sandbox', '');
-    await page.getByTestId('board-mode-canvas').click();
-    await expect(page.getByTestId('board-editor-canvas-root')).toBeVisible();
+    // 3. Native AI Refresh Configuration modal creates a public_board_task_data_rules rule bound to custom-overview.
+    await page.getByTestId('board-editor-ai-refresh-btn').click();
+    const aiDialog = page.getByRole('dialog');
+    await expect(aiDialog.getByTestId('board-ai-refresh-rules')).toBeVisible({ timeout: 15000 });
+    await aiDialog.getByTestId('board-ai-refresh-create-rule').click();
+    await expect(aiDialog.getByTestId('board-ai-refresh-rules')).toContainText('ai-board/custom-overview/', { timeout: 15000 });
+    await aiDialog.getByRole('button', { name: '关闭', exact: true }).first().click();
 
-    // Add a Callout component from palette, save draft, and configure an AI refresh step.
-    const beforeCallouts = await page.locator('.mb-callout').count();
-    await page.getByTestId('board-editor-add-component').click();
-    await page.getByTestId('board-palette-add-callout').click();
-    await expect(page.locator('.mb-callout')).toHaveCount(beforeCallouts + 1);
+    const rulesAfter = await f.admin('/api/repositories/101/board/task-data-rules');
+    expect(rulesAfter.status).toBe(200);
+    expect(rulesAfter.value.rules.some(r => r.trigger_extensions.includes('custom-overview'))).toBe(true);
 
-    await page.getByTestId('board-editor-save-draft').click();
-    await expect(page.getByTestId('board-editor-flash')).toContainText('已保存');
-
-    // One-stop AI refresh step configuration & manual run.
-    await page.getByTestId('board-editor-ai-steps-btn').click();
-    await page.getByTestId('board-ai-step-add').click();
-    const dlg = page.getByRole('dialog');
-    await dlg.locator('input[name="step_name"]').fill('每日夜间回归归因');
-    await dlg.locator('textarea[name="step_prompt"]').fill('Analyze nightly integration failures and write concise root cause summary.');
-    await dlg.locator('input[name="output_path"]').fill('ai-board/nightly-triage.json');
-    await dlg.getByTestId('board-ai-step-save-draft').click();
-    await dlg.getByTestId('board-ai-steps-persist').click();
-    await expect(page.getByTestId('board-editor-flash')).toContainText('AI 刷新步骤与触发器已同步');
-
-    // Reopen AI steps modal and trigger manual run -> verify narrow `writes: ['board_data']` task created.
-    await page.getByTestId('board-editor-ai-steps-btn').click();
-    const runButtons = page.locator('[data-testid^="board-ai-step-run-"]');
-    await expect(runButtons.first()).toBeVisible();
-    await runButtons.last().click();
-    await expect(page.getByTestId('board-editor-flash')).toContainText('已触发 AI 刷新步骤');
-    await expect(page.getByRole('dialog')).toHaveCount(0);
-
-    const [aiTask] = await f.h.store.pg.sql`SELECT id, input FROM tasks WHERE repository_id='101' ORDER BY created_at DESC LIMIT 1`;
-    expect(aiTask).toBeTruthy();
-    const [grantRow] = await f.h.store.pg.sql`SELECT writes FROM task_write_grants WHERE task_id=${aiTask.id}`;
-    expect(grantRow).toBeTruthy();
-    expect(Array.isArray(grantRow.writes) ? grantRow.writes : JSON.parse(String(grantRow.writes))).toEqual(['board_data']);
-
-    // Publish managed board to independent public-board origin and verify live page renders cleanly.
+    // 4. Publish to public board -> verify live hosted /boards/octo/hello/apps/custom-overview/ matches editor preview identically!
     await page.getByTestId('board-editor-publish').click();
-    await expect(page.getByTestId('board-editor-flash')).toContainText('已成功发布版本');
+    await expect(page.getByTestId('board-editor-flash')).toContainText('已成功发布到公开看板', { timeout: 25000 });
+    await expect(previewFrame.locator('[data-board-block="hero-summary"]')).toContainText('交付总览', { timeout: 15000 });
 
-    const managedHttp = await fetch(`${f.boardOrigin}/boards/octo/hello/managed/`);
-    expect(managedHttp.status).toBe(200);
-    const managedHtml = await managedHttp.text();
-    expect(managedHtml).toContain('octo/hello');
-    const manifestRes = await f.get('/boards/octo/hello/data/manifest.json');
-    expect(manifestRes.status).toBe(200);
-    expect(manifestRes.data.managed_board?.enabled).toBe(true);
-    expect(manifestRes.data.managed_board?.app_path).toBe('./managed/');
+    const liveRes = await fetch(`${f.boardOrigin}/boards/octo/hello/apps/custom-overview/`);
+    expect(liveRes.status).toBe(200);
+    const liveHtml = await liveRes.text();
+    expect(liveHtml).toContain('交付总览');
+    expect(liveHtml).toContain('近 7 天 CI 门禁稳定');
+    expect(liveHtml).not.toContain('data-launchpad-board-picker');
+
+    // 5. Return to Project Settings -> Public Board -> Custom Static Tabs and open directly via「可视化编辑」button!
+    await page.goto(`${f.h.admin}/#/projects/101/integrations?tab=board`);
+    const rowVisualBtn = page.getByTestId('board-ext-visual-edit-custom-overview');
+    await expect(rowVisualBtn).toBeVisible({ timeout: 15000 });
+    await rowVisualBtn.click();
+    await expect(page).toHaveURL(/#\/projects\/101\/board-editor\?tab=custom-overview/, { timeout: 25000 });
+    await expect(page.getByTestId('board-editor-tab-select')).toHaveValue('custom-overview', { timeout: 15000 });
+
+    // 6. Degraded opaque-origin sandbox fallback when independent board origin is removed.
+    await f.h.store.settings.remove('public_board.origin');
+    await page.getByTestId('board-view-dry-run').click();
+    await page.getByTestId('board-editor-dry-run').click();
+    await expect(page.getByTestId('board-editor-flash')).toContainText('试跑预览构建成功', { timeout: 25000 });
+    const sandboxIframe = page.getByTestId('board-editor-preview-iframe');
+    await expect(sandboxIframe).toHaveAttribute('sandbox', 'allow-scripts', { timeout: 15000 });
+    const sandboxSrc = await sandboxIframe.getAttribute('src');
+    expect(sandboxSrc).toMatch(/^\/board-preview\//);
 
     expect(errors).toEqual([]);
   } finally {
@@ -168,8 +275,8 @@ test('public board visual editor: multi-viewport layout, sandbox preview, compon
   }
 });
 
-test('side assistant block selection (#120): preserves draft, restores normal clicks, scopes diff preview, confirms apply, handles stale revision, and enforces read-only viewer', async ({ page }) => {
-  test.setTimeout(90000);
+test('real-page click-to-select picker (#120) & side assistant dry-run diff preview, confirm save+publish, stale revision guard, and read-only viewer', async ({ page }) => {
+  test.setTimeout(120000);
   const cleanup = [];
   const errors = [];
   page.on('pageerror', err => errors.push(err.message));
@@ -177,65 +284,98 @@ test('side assistant block selection (#120): preserves draft, restores normal cl
   try {
     const { f, modelRequests, modelState } = await createEditorHarness(cleanup);
 
-    // Seed draft with two similar trend charts + a tabs block to test disambiguation & normal click restoration.
-    const doc = defaultManagedBoardDocument('octo/hello');
-    doc.blocks.push(
-      {
-        id: 'chart-first',
-        type: 'trend_chart',
-        title: '构建通过率趋势（图一）',
-        chart_type: 'line',
-        y_unit: '%',
-        series: [{ name: 'main', tone: 'brand', points: [{ label: 'D1', value: 96 }, { label: 'D2', value: 98 }] }],
-      },
-      {
-        id: 'chart-second',
-        type: 'trend_chart',
-        title: '发布耗时趋势（图二）',
-        chart_type: 'bar',
-        y_unit: 'm',
-        series: [{ name: 'release', tone: 'warning', points: [{ label: 'D1', value: 12 }, { label: 'D2', value: 14 }] }],
-      },
-      {
-        id: 'tabs-demo',
-        type: 'tabs',
-        title: '交互页签测试',
-        tabs: [
-          { id: 'tab-a', label: '页签甲', children: [{ id: 'note-a', type: 'callout', title: '甲内容', body: '页签甲正文' }] },
-          { id: 'tab-b', label: '页签乙', children: [{ id: 'note-b', type: 'callout', title: '乙内容', body: '页签乙正文' }] },
-        ],
-      },
-    );
-    const savedInit = await f.admin('/api/repositories/101/board/managed', 'PUT', { expected_revision: 1, draft: doc });
-    expect(savedInit.status).toBe(200);
-    const initRev = savedInit.value.managed_board.draft_revision;
+    // Seed a real custom static-site tab with two semantic blocks and an interactive native button.
+    const initialScript = `import { mkdir, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+const out = process.env.BOARD_OUT_DIR;
+await mkdir(out, { recursive: true });
+const html = \`<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+  body { margin: 0; padding: 16px; font-family: sans-serif; background: #f6f8fb; color: #0f172a; }
+  .grid { display: grid; gap: 14px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .card { background: #fff; border: 1px solid #d8e1ec; border-radius: 12px; padding: 16px; }
+  @media (max-width: 640px) { .grid { grid-template-columns: 1fr; } }
+</style></head>
+<body>
+  <header class="card" data-board-block="hero-banner">
+    <h1>发布质量指标</h1>
+    <button id="native-counter" type="button">原生交互次数：0</button>
+  </header>
+  <div class="grid" style="margin-top:14px;">
+    <section class="card" data-board-block="block-chart-a">
+      <h2>构建通过率（区块甲）</h2>
+      <p>口径：近 7 天默认分支主门禁</p>
+    </section>
+    <section class="card" data-board-block="block-chart-b">
+      <h2>发布耗时趋势（区块乙）</h2>
+      <p>口径：近 7 天发版流水线耗时</p>
+    </section>
+  </div>
+  <script>
+    let count = 0;
+    document.getElementById('native-counter').addEventListener('click', (e) => {
+      count += 1;
+      e.currentTarget.textContent = '原生交互次数：' + count;
+    });
+  </script>
+</body></html>\`;
+await writeFile(join(out, 'index.html'), html, 'utf8');
+`;
+    const scriptSave = await f.admin('/api/repositories/101/board/scripts', 'PUT', {
+      path: 'metrics/build.mjs',
+      content: initialScript,
+      executable: true,
+    });
+    expect(scriptSave.status).toBe(200);
+    const extCreate = await f.admin('/api/repositories/101/board/extensions', 'POST', {
+      slug: 'metrics',
+      title: '发布质量指标',
+      enabled: true,
+      command: 'node "$BOARD_SCRIPTS_DIR/metrics/build.mjs"',
+    });
+    expect(extCreate.status).toBe(201);
+    const initPub = await f.admin('/api/repositories/101/board/extensions/metrics/runs', 'POST', { mode: 'publish' });
+    expect(initPub.status).toBe(201);
+    expect(initPub.value.run.status).toBe('succeeded');
 
-    // Stub model: inspects board_context.selected_block and calls read-only preview_managed_board_patch scoped to selected block.
+    // Stub model: inspects board_context.selected_region and calls read-only preview_board_extension_change with isolated dry_run.
     modelState.respond = async (body, res) => {
       const ctx = JSON.parse(body.messages[1].content);
       const calls = body.messages.filter(m => m.role === 'assistant').flatMap(m => m.tool_calls ?? []);
-      const sel = ctx.board_context?.selected_block;
+      const sel = ctx.board_context?.selected_region;
       res.writeHead(200, { 'Content-Type': 'application/json' });
       if (!calls.length && sel) {
-        const nextTitle = String(ctx.request).includes('按周') ? '按周发布耗时趋势（已改图二）' : '图二优化建议标题';
+        const nextHeading = String(ctx.request).includes('按周')
+          ? '按周发布耗时趋势（区块乙已更新）'
+          : '发布耗时建议标题（仅预览）';
+        const nextScript = initialScript.replace('发布耗时趋势（区块乙）', nextHeading);
         res.end(JSON.stringify({
           choices: [{
             message: {
               role: 'assistant',
               content: null,
               tool_calls: [{
-                id: 'call-preview-1',
+                id: 'call-preview-ext-1',
                 type: 'function',
                 function: {
                   name: 'management_query',
                   arguments: JSON.stringify({
-                    operation: 'preview_managed_board_patch',
+                    operation: 'preview_board_extension_change',
                     target: { project_id: '101' },
                     arguments: {
-                      base_revision: ctx.board_context.board_revision,
-                      target_block_id: sel.id,
-                      summary: `仅修改选中区块 ${sel.title}`,
-                      operations: [{ op: 'update_block', block_id: sel.id, patch: { title: nextTitle, chart_type: 'line' } }],
+                      slug: ctx.board_context.extension_slug,
+                      expected_revision: ctx.board_context.extension_revision,
+                      expected_scripts_revision: ctx.board_context.scripts_revision,
+                      summary: `针对选中区域 ${sel.block_id || sel.heading} 更新标题`,
+                      script_changes: [{
+                        op: 'upsert',
+                        path: 'metrics/build.mjs',
+                        content: nextScript,
+                        executable: true,
+                      }],
+                      run_dry_run: true,
                     },
                   }),
                 },
@@ -247,88 +387,100 @@ test('side assistant block selection (#120): preserves draft, restores normal cl
         return;
       }
       res.end(JSON.stringify({
-        choices: [{ message: { role: 'assistant', content: `已针对「${sel?.title || '看板'}」生成改动预览，请在左侧画布核对后点击确认应用。` } }],
+        choices: [{ message: { role: 'assistant', content: `已针对「${sel?.heading || sel?.block_id || '当前标签页'}」生成试跑预览与代码 Diff，请核对后确认保存。` } }],
         usage: { prompt_tokens: 20, completion_tokens: 20 },
       }));
     };
 
-    let boardWriteCalls = 0;
+    let applyCalls = 0;
     page.on('request', req => {
-      if (['PUT', 'POST'].includes(req.method()) && /\/api\/repositories\/101\/board\/managed(?:\/apply-patch)?$/.test(new URL(req.url()).pathname)) {
-        boardWriteCalls++;
+      if (req.method() === 'POST' && /\/api\/repositories\/101\/board\/extensions\/metrics\/apply-preview$/.test(new URL(req.url()).pathname)) {
+        applyCalls += 1;
       }
     });
 
     await page.setViewportSize({ width: 1440, height: 960 });
-    await page.goto(`${f.h.admin}/#/projects/101/board-editor`);
+    await page.goto(`${f.h.admin}/#/projects/101/board-editor?tab=metrics`);
     await page.getByLabel('用户名', { exact: true }).fill('administrator');
     await page.getByLabel('密码', { exact: true }).fill(f.password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
 
-    await expect(page.getByTestId('board-block-chart-second')).toBeVisible({ timeout: 15000 });
+    const previewFrame = page.frameLocator('[data-testid="board-editor-preview-iframe"]');
+    await expect(previewFrame.locator('[data-board-block="block-chart-b"]')).toBeVisible({ timeout: 20000 });
     await expect(page.getByTestId('board-assistant-send')).toBeEnabled({ timeout: 15000 });
 
-    // Type draft text FIRST, then pick second chart -> draft text MUST stay intact, zero writes!
+    // 1. With pick mode OFF, native interactions inside cross-origin preview iframe work normally.
+    await previewFrame.locator('#native-counter').click();
+    await expect(previewFrame.locator('#native-counter')).toHaveText('原生交互次数：1');
+
+    // 2. Type draft text FIRST -> enable pick mode -> click block-chart-b inside cross-origin iframe!
     const input = page.getByTestId('board-assistant-input');
-    await input.fill('这里怎么改一下？');
+    await input.fill('这里怎么改更好看？');
     await page.getByTestId('board-editor-pick-toggle').click();
     await expect(page.getByTestId('board-editor-pick-banner')).toBeVisible();
-    await page.getByTestId('board-block-chart-second').click();
+    await previewFrame.locator('[data-board-block="block-chart-b"]').click();
     await expect(page.getByTestId('board-editor-pick-banner')).toHaveCount(0);
-    await expect(page.getByTestId('board-assistant-ref-chip')).toContainText('发布耗时趋势（图二）');
-    await expect(input).toHaveValue('这里怎么改一下？');
-    expect(boardWriteCalls).toBe(0);
+    await expect(page.getByTestId('board-assistant-ref-chip')).toContainText('发布耗时趋势（区块乙）');
+    await expect(input).toHaveValue('这里怎么改更好看？');
+    expect(applyCalls).toBe(0);
 
-    // Exiting pick mode restored normal component interactions (switching Tabs works cleanly).
-    await page.getByTestId('board-block-tabs-demo').getByRole('tab', { name: '页签乙', exact: true }).click();
-    await expect(page.getByTestId('board-block-tabs-demo')).toContainText('页签乙正文');
+    // Exiting pick mode immediately restores native interactions inside the preview iframe.
+    await previewFrame.locator('#native-counter').click();
+    await expect(previewFrame.locator('#native-counter')).toHaveText('原生交互次数：2');
 
-    // Turn 1: send message -> preview highlights ONLY chart-second; cancel preview -> zero writes!
+    // 3. Turn 1: send message -> preview runs real scriptOverrides dry_run + unified diff; Cancel writes nothing!
     await page.getByTestId('board-assistant-send').click();
     const firstCard = page.getByTestId('board-patch-preview-card').last();
-    await expect(firstCard).toBeVisible({ timeout: 15000 });
-    await expect(page.getByTestId('board-block-chart-second')).toHaveAttribute('data-diff-kind', 'updated');
-    expect(await page.getByTestId('board-block-chart-first').getAttribute('data-diff-kind')).toBeNull();
-    expect(boardWriteCalls).toBe(0);
+    await expect(firstCard).toBeVisible({ timeout: 25000 });
+    await expect(firstCard).toContainText('metrics/build.mjs');
+    await expect(previewFrame.locator('[data-board-block="block-chart-b"]')).toContainText('发布耗时建议标题（仅预览）', { timeout: 20000 });
+    expect(applyCalls).toBe(0);
 
-    // Verify minimal board_context was sent to model.
+    // Verify minimal board_context was passed to the assistant model.
     const sentCtx = JSON.parse(modelRequests[0].messages[1].content);
     expect(sentCtx.board_context.project_id).toBe('101');
-    expect(sentCtx.board_context.board_revision).toBe(initRev);
-    expect(sentCtx.board_context.selected_block.id).toBe('chart-second');
+    expect(sentCtx.board_context.extension_slug).toBe('metrics');
+    expect(sentCtx.board_context.selected_region.block_id).toBe('block-chart-b');
 
+    // Inspect unified diff view and then cancel preview -> zero writes!
+    await firstCard.getByTestId('board-patch-view-diff-btn').click();
+    await expect(page.getByTestId('board-editor-diff-view')).toContainText('发布耗时建议标题（仅预览）');
     await firstCard.getByTestId('board-patch-cancel-btn').click();
-    await expect(firstCard).toContainText('未修改任何看板配置');
-    expect(boardWriteCalls).toBe(0);
+    await expect(firstCard).toContainText('未写入任何脚本或标签配置');
+    expect(applyCalls).toBe(0);
 
-    // Turn 2: confirm apply -> ONLY chart-second updates, chart-first remains completely untouched!
-    await input.fill('请把这里改成按周趋势');
+    // 4. Turn 2: confirm Save & Publish -> updates ONLY block-chart-b and publishes live /apps/metrics/!
+    await page.getByTestId('board-view-published').click();
+    await input.fill('把这里改成按周发布耗时趋势');
     await page.getByTestId('board-assistant-send').click();
     const secondCard = page.getByTestId('board-patch-preview-card').last();
-    await expect(secondCard.getByTestId('board-patch-apply-btn')).toBeVisible({ timeout: 15000 });
-    await secondCard.getByTestId('board-patch-apply-btn').click();
-    await expect(page.getByTestId('board-editor-flash')).toContainText('已确认应用助手改动');
-    await expect(page.getByTestId('board-block-chart-second')).toContainText('按周发布耗时趋势（已改图二）');
-    await expect(page.getByTestId('board-block-chart-first')).toContainText('构建通过率趋势（图一）');
-    expect(boardWriteCalls).toBe(1);
+    await expect(secondCard.getByTestId('board-patch-apply-publish-btn')).toBeVisible({ timeout: 25000 });
+    await secondCard.getByTestId('board-patch-apply-publish-btn').click();
+    await expect(page.getByTestId('board-editor-flash')).toContainText('已保存变更并成功发布', { timeout: 25000 });
+    await expect(previewFrame.locator('[data-board-block="block-chart-b"]')).toContainText('按周发布耗时趋势（区块乙已更新）', { timeout: 20000 });
+    await expect(previewFrame.locator('[data-board-block="block-chart-a"]')).toContainText('构建通过率（区块甲）');
+    expect(applyCalls).toBe(1);
 
-    // Turn 3: stale revision guard — generate preview, bump revision externally on server, confirm apply MUST fail closed!
-    await input.fill('再调一次标题');
+    const liveMetricsHtml = await (await fetch(`${f.boardOrigin}/boards/octo/hello/apps/metrics/`)).text();
+    expect(liveMetricsHtml).toContain('按周发布耗时趋势（区块乙已更新）');
+    expect(liveMetricsHtml).toContain('构建通过率（区块甲）');
+
+    // 5. Turn 3: stale revision guard — re-pick block-chart-b, generate preview, bump scripts revision externally, confirm MUST fail closed!
+    await page.getByTestId('board-editor-pick-toggle').click();
+    await previewFrame.locator('[data-board-block="block-chart-b"]').click();
+    await input.fill('再微调一次这里');
     await page.getByTestId('board-assistant-send').click();
     const thirdCard = page.getByTestId('board-patch-preview-card').last();
-    await expect(thirdCard.getByTestId('board-patch-apply-btn')).toBeVisible({ timeout: 15000 });
+    await expect(thirdCard.getByTestId('board-patch-apply-btn')).toBeVisible({ timeout: 25000 });
 
-    const latestBeforeBump = (await f.admin('/api/repositories/101/board/managed')).value.managed_board;
-    const bumped = JSON.parse(JSON.stringify(latestBeforeBump.draft));
-    bumped.subtitle = '外部并发更新';
-    await f.admin('/api/repositories/101/board/managed', 'PUT', {
-      expected_revision: latestBeforeBump.draft_revision,
-      draft: bumped,
+    await f.admin('/api/repositories/101/board/scripts', 'PUT', {
+      path: 'metrics/extra.txt',
+      content: 'external bump\n',
     });
     await thirdCard.getByTestId('board-patch-apply-btn').click();
-    await expect(thirdCard).toContainText('版本冲突');
+    await expect(thirdCard).toContainText('版本冲突', { timeout: 15000 });
 
-    // Read-only (tasks.read) collaborator sees read-only banner and has no save/publish controls.
+    // 6. Read-only (tasks.read) collaborator sees read-only banner and has no save/publish/create controls.
     const viewerPassword = testPassword();
     const viewer = await f.admin('/api/users', 'POST', {
       username: 'board-viewer',
@@ -348,10 +500,11 @@ test('side assistant block selection (#120): preserves draft, restores normal cl
     await page.getByLabel('用户名', { exact: true }).fill('board-viewer');
     await page.getByLabel('密码', { exact: true }).fill(viewerPassword);
     await page.getByRole('button', { name: '登录', exact: true }).click();
-    await page.evaluate(() => { location.hash = '#/projects/101/board-editor'; });
+    await page.evaluate(() => { location.hash = '#/projects/101/board-editor?tab=metrics'; });
     await expect(page.getByTestId('board-editor-readonly-banner')).toBeVisible({ timeout: 15000 });
-    await expect(page.getByTestId('board-editor-save-draft')).toHaveCount(0);
+    await expect(page.getByTestId('board-editor-dry-run')).toHaveCount(0);
     await expect(page.getByTestId('board-editor-publish')).toHaveCount(0);
+    await expect(page.getByTestId('board-editor-new-tab-btn')).toHaveCount(0);
 
     expect(errors).toEqual([]);
   } finally {

@@ -499,7 +499,8 @@ test('built-in public-board-customization and public-board-design skills are bou
   assert.match(mainDoc.content, /dry_run/);
 
   const designDoc = readSkill({ path: 'public-board-design/SKILL.md' }, mgmtWeb);
-  assert.match(designDoc.content, /preview_managed_board_patch/);
+  assert.match(designDoc.content, /preview_board_extension_change/);
+  assert.match(designDoc.content, /data-board-block/);
   assert.match(designDoc.content, /390px/);
   assert.match(designDoc.content, /1440px/);
   assert.match(designDoc.content, /BOARD_DATA_DIR/);

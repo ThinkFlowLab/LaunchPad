@@ -1,12 +1,13 @@
 {
   "repository": "https://github.com/ThinkFlowLab/LaunchPad",
-  "revision": "08070ebc0578d2ce69c2b106c4b7a6059c0485d3",
+  "revision": "9b74c3dce80eab493a74d1c41667dfad9027b3a0",
   "license": "Apache-2.0",
   "references": [
-    "src/public-board/managed-schema.ts",
-    "src/public-board/managed-renderer.ts",
-    "src/public-board/managed-patch.ts",
-    "src/public-board/managed-ai-steps.ts"
+    "src/public-board/editor-preview.ts",
+    "src/public-board/editor-templates.ts",
+    "src/public-board/editor-change.ts",
+    "src/public-board/extension-runner.ts",
+    "static/project/board-editor.js"
   ],
-  "adaptation": "Original built-in skill authored for LaunchPad's managed structured public board visual editor (content hierarchy principles, responsive multi-viewport HTML layout standards across 390/768/1024/1440px, built-in component composition, AI refresh steps, and side-assistant block-targeted patch preview workflow)."
+  "adaptation": "Original built-in skill authored for LaunchPad's unified public_board_extensions visual board editor (content hierarchy principles, zero fake data, responsive multi-viewport HTML/CSS patterns across 390/768/1024/1440px, data-board-block markers, native AI refresh primitives, and side-assistant click-to-select dry-run preview/confirm workflow)."
 }

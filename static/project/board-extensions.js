@@ -605,6 +605,10 @@ function projectBoardStaticTabsSection(ctx) {
       }
 
       const actions = element('div', '', 'board-ext-actions');
+      const visualEditLink = element('a', canConfigure ? '可视化编辑' : '可视化预览', 'button-link btn-secondary');
+      visualEditLink.href = `#/projects/${encodeURIComponent(repoId)}/board-editor?tab=${encodeURIComponent(ext.slug)}`;
+      visualEditLink.setAttribute('data-testid', `board-ext-visual-edit-${ext.slug}`);
+      actions.append(visualEditLink);
       if (canConfigure) {
         const toggleBtn = button(ext.enabled ? '停用' : '启用', async () => {
           toggleBtn.disabled = true;

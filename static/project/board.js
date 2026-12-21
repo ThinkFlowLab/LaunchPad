@@ -188,7 +188,7 @@ function projectBoardSection({ showVisibilityToggle = false } = {}) {
     actionError.setAttribute('role', 'alert');
 
     const statusActions = element('div', '', 'project-board-status-actions');
-    const editorLink = element('a', canConfigure ? '打开可视化看板编辑器' : '预览可视化看板编辑器', 'button-link btn-primary');
+    const editorLink = element('a', canConfigure ? '可视化编辑自定义公开看板' : '预览自定义公开看板', 'button-link btn-primary');
     editorLink.href = `#/projects/${encodeURIComponent(id)}/board-editor`;
     editorLink.dataset.testid = 'project-board-open-editor';
     statusActions.append(editorLink);

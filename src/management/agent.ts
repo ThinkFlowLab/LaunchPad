@@ -480,15 +480,21 @@ export class ManagementAgent {
   async send(base:ActorContext,conversationId:string,input:Json,options:{timer?:boolean;eventSubscription?:boolean}={}):Promise<Json>{
     const boardContextSchema=obj({
       project_id:{...str,maxLength:64},
-      board_revision:{type:'integer',minimum:1},
-      selected_block:{anyOf:[{type:'null'},obj({
-        id:{...str,maxLength:64},
-        type:{...str,maxLength:48},
-        title:{...str,maxLength:120},
-        breadcrumb:{...str,maxLength:320},
-        summary:{type:'object'},
-      },['id','type','title','breadcrumb'])]},
-    },['project_id','board_revision']);
+      extension_slug:{anyOf:[{type:'null'},{...str,maxLength:32}]},
+      extension_title:{anyOf:[{type:'null'},{...str,maxLength:64}]},
+      extension_revision:{anyOf:[{type:'null'},{type:'integer',minimum:1}]},
+      scripts_revision:{type:'integer',minimum:0},
+      preview_source:{type:'string',enum:['published','dry_run','none']},
+      selected_region:{anyOf:[{type:'null'},obj({
+        block_id:{anyOf:[{type:'null'},{...str,maxLength:80}]},
+        selector:{...str,maxLength:240},
+        tag:{...str,maxLength:32},
+        heading:{anyOf:[{type:'null'},{...str,maxLength:120}]},
+        breadcrumb:{anyOf:[{type:'null'},{...str,maxLength:240}]},
+        text_excerpt:{anyOf:[{type:'null'},{...str,maxLength:400}]},
+        html_snippet:{anyOf:[{type:'null'},{...str,maxLength:600}]},
+      },['selector','tag'])]},
+    },['project_id','scripts_revision']);
     // The images a console message binds are named by id only; their limits are checked where they are bound.
     validate(obj({source_message:{...str,maxLength:240},content:{...str,maxLength:16000,minLength:0},board_context:boardContextSchema,query:managementTools[0]!.function.parameters,command:managementTools[1]!.function.parameters,
       attachments:{type:'array',items:{type:'string',minLength:1,maxLength:120}}},['source_message']),input);

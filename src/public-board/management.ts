@@ -20,7 +20,7 @@ export {
   BOARD_MANAGEMENT_QUERY_SET,
   BOARD_MANAGEMENT_READ_QUERY_SET,
 };
-import { getManagedBoardView, previewManagedBoardPatch } from './managed.js';
+import { previewBoardExtensionChange } from './editor-change.js';
 import {
   boardOriginView,
   boardStatus,
@@ -129,7 +129,7 @@ export function sanitizeBoardExtensionCommandArgs(
 export async function runBoardManagementQuery(
   store: Store,
   actor: ActorContext,
-  _user: Actor,
+  user: Actor,
   operation: string,
   projectId: string,
   args: Record<string, any>,
@@ -148,39 +148,15 @@ export async function runBoardManagementQuery(
   const origin = boardOriginView(store);
   const consolePath = boardConsolePath(projectId);
 
-  if (operation === 'get_managed_board') {
-    const view = await getManagedBoardView(store, projectId, boards?.directory);
-    return {
-      project_id: projectId,
-      project_name: fullName,
-      revision: projectRevision,
-      managed_board: {
-        exists: view.exists,
-        slug: view.slug,
-        title: view.title,
-        enabled: view.enabled,
-        draft_revision: view.draft_revision,
-        published_revision: view.published_revision,
-        published_at: view.published_at,
-        has_unpublished_changes: view.has_unpublished_changes,
-        public_url: view.public_url,
-        draft: view.draft,
-        block_index: view.block_index,
-        ai_step_statuses: view.ai_step_statuses,
-        available_data_files: view.available_data_files,
-      },
-      board_origin: origin,
-      can_configure: canConfigureBoard(actor, projectId),
-      console_path: `#/projects/${projectId}/board-editor`,
-    } as unknown as Json;
-  }
-
-  if (operation === 'preview_managed_board_patch') {
-    const preview = await previewManagedBoardPatch(store, projectId, {
-      base_revision: args.base_revision,
-      ...(args.target_block_id !== undefined ? { target_block_id: args.target_block_id } : {}),
-      operations: args.operations,
-      ...(args.summary !== undefined ? { summary: args.summary } : {}),
+  if (operation === 'preview_board_extension_change') {
+    const preview = await previewBoardExtensionChange(store, boards, actor, user, projectId, {
+      slug: args.slug,
+      expected_revision: args.expected_revision,
+      expected_scripts_revision: args.expected_scripts_revision,
+      summary: args.summary,
+      ...(args.script_changes !== undefined ? { script_changes: args.script_changes } : {}),
+      ...(args.extension_patch !== undefined ? { extension_patch: args.extension_patch } : {}),
+      ...(args.run_dry_run !== undefined ? { run_dry_run: args.run_dry_run } : {}),
     });
     return {
       project_id: projectId,
@@ -188,7 +164,7 @@ export async function runBoardManagementQuery(
       revision: projectRevision,
       can_configure: canConfigureBoard(actor, projectId),
       preview,
-      console_path: `#/projects/${projectId}/board-editor`,
+      console_path: `#/projects/${projectId}/board-editor?tab=${encodeURIComponent(preview.slug)}`,
     } as unknown as Json;
   }
 
