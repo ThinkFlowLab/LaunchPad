@@ -278,12 +278,32 @@ test('QA receives compact related indexes rather than repeated repository manife
 });
 test('QA sees which roles produced results for the candidate and the Manager\'s note, as facts beside its checklist (#1250)',async t=>{
  const {traceEvent}=await import('../../../../dist/tasks/trace.js');
- const seen=[];const f=await fixture(t,body=>{seen.push(JSON.parse(body.messages[1].content));return {role:'assistant',content:JSON.stringify(pass)};});
+ const seen=[];const seenBodies=[];const f=await fixture(t,body=>{seenBodies.push(body);seen.push(JSON.parse(body.messages[1].content));return {role:'assistant',content:JSON.stringify(pass)};});
  const dev=await traceEvent(f.h.store,'delivery','role_result',{role:'dev',result:{summary:'implemented'}});
  await traceEvent(f.h.store,'delivery','delivery_nominated',{result_ref:dev,candidate_participation:{candidate_ref:dev,dev_results:1,inspected_by:[],earlier_candidates_only:[],summary:'dev only: no independent role inspected this candidate'},checks_note:'Wording-only change.'});
  await evaluateDelivery(f.h.store,f.task,{call:async()=>({content:'Actual observed artifact'})},new Redactor(),async()=>{},false);
  assert.deepEqual(seen[0].candidate_participation,{candidate_ref:dev,dev_results:1,inspected_by:[],earlier_candidates_only:[],summary:'dev only: no independent role inspected this candidate',checks_note:'Wording-only change.'});
- assert.equal(seen[0].checklist.length,3,'the facts add no checklist item');
+ assert.equal(seen[0].checklist.length,4,'the facts add no checklist item beyond the 4-item gatekeeper checklist');
+ assert.match(seen[0].checklist[3],/UI visual evidence & severe breakage/i);
+ assert.match(seen[0].checklist[3],/renderToStaticMarkup.*file:\/\/\*\.html.*page\.setContent/i);
+ assert.match(seen[0].checklist[3],/page\.route.*addStyleTag/i);
+ assert.match(seen[0].checklist[3],/severe layout breakage.*overlap\/occlusion/i);
+ const submitTool=seenBodies[0].tools.find(tool=>tool.function.name==='submit_acceptance');
+ assert.match(submitTool.function.parameters.properties.pass.description,/4-item gatekeeper checklist/);
+});
+test('QA gatekeeper receives UI visual integrity rules and blocks fabricated UI screenshots or severe visual breakage',async t=>{
+ const seenSystems=[];
+ const f=await fixture(t,(body,n)=>{
+  seenSystems.push(body.messages[0].content);
+  if(n===1)return {role:'assistant',content:null,tool_calls:[{id:'hist1',type:'function',function:{name:'read_task_history',arguments:JSON.stringify({offset:0,limit:10})}}]};
+  return {role:'assistant',content:null,tool_calls:[{id:'reject1',type:'function',function:{name:'submit_acceptance',arguments:JSON.stringify({pass:false,issues:['Fabricated before/after UI screenshot generated via static file://*.html instead of real base and head full-application renders.','Visible text overlap and hidden label in raw after screenshot.']})}}]};
+ });
+ const verdict=await evaluateDelivery(f.h.store,f.task,{call:async()=>({content:'ok'})},new Redactor(),async()=>{},false);
+ assert.equal(verdict.outcome,'return');assert.equal(verdict.pass,false);
+ assert.equal(verdict.issues.length,2);
+ assert.match(verdict.issues[0],/Fabricated before\/after UI screenshot/);
+ assert.match(seenSystems[0],/UI visual evidence integrity & severe visual breakage/i);
+ assert.match(seenSystems[0],/never waive fabricated\/distorted UI screenshots or obvious severe visual regressions/i);
 });
 // #1403: a submitted candidate keeps its code file lists as blobs. Acceptance reads them back, so a forbidden file inside
 // a large list is still found before QA runs, and an API caller gets the full lists, not the references.

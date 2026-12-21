@@ -21,7 +21,12 @@ flowchart LR
 3. **Review**: when `start_agent` is available, start an independent reviewer: give it the goal, tell it to read
    the change with `git diff` and the files around it, to report only real defects with `path:line` evidence, and
    pass `permissions` with `write_workspace: false`. It has its own session and does not see this conversation, so
-   put everything it needs in its instructions. Check each defect it reports against the code; for a real one, go
+   put everything it needs in its instructions. When the change touches user-visible frontend/desktop UI or attaches UI
+   screenshots, explicitly require independent visual review (`ux` or `reviewer`) of both screenshot provenance
+   authenticity (real `base`/`head` full-app capture commands/traces, rejecting static HTML, fake-CSS single-component
+   shells, `page.route`/`addStyleTag`/flag-toggled fake `before`, or reused stale screenshots) and raw image visual
+   quality (intact app chrome, no overlap/occlusion/clipping, sound alignment/spacing, no hidden or removed existing
+   labels/controls). Check each defect it reports against the code; for a real one, go
    back to step 2. Without `start_agent`, review the diff yourself the same way.
 4. **Test & deliver**: run the repository's real tests and report the `completed` milestone. Create clean local Git commits, verify `git diff <base>...HEAD`, call `push_bot_branch` (the control plane validates commits, runs safety scans and independent QA when enabled, and executes a real `git push` returning the confirmed `remote_sha`), then open or update the bot PR via `github_write` (`POST /pulls` or `PATCH /pulls/{n}`) and finish with your final delivery/report tool. When a test or gate fails, go back to step 2; nothing is pushed and no pull request is opened until the checks pass.
 
@@ -120,6 +125,17 @@ a single-path blocker). An unchanged tree publishes nothing. Do not guess.
   commands and actual results in the PR body you write via `github_write`.
 - Do not make real model calls, network calls or paid API calls in tests unless the repository
   explicitly provides a fake or fixture for them.
+- **UI visual evidence authenticity (hard rule)**: when changing user-visible frontend/desktop UI and providing
+  screenshots, capture authentic `before` and `after` images from the **real `base` commit** and **real `head` commit**
+  rendering the **full application page** at matching viewports, including both **full-page context** and **focused
+  local detail** (plus paired locales or light/dark themes when the repository requires them). **Strictly forbidden**:
+  static HTML rendering (`renderToStaticMarkup`, `file://*.html`, `page.setContent`), temporary single-component shells
+  (such as ad-hoc Vite harnesses) with hand-written fake outer layout CSS, faking `before` on the post-fix build via
+  `page.route` CSS interception, `page.addStyleTag`, or toggling local flags/switches (or omitting `before` while
+  claiming comparison), and reusing stale screenshots from earlier PRs/commits after edits or rebases. Inspect the raw
+  images before publishing for intact app chrome, no overlap/occlusion/clipping, sound alignment/spacing, and no hidden
+  or removed existing labels/controls. If the container environment cannot run the real UI, declare the blocker honestly
+  and ask a human for real-device verification—never fabricate screenshots.
 
 ## The pull request
 

@@ -61,7 +61,7 @@ const builtinNames: Record<string, [string, string]> = {
   manager: ['Manager', 'Manages project event dispatch, coordinates multi-role task execution, and handles cross-task scheduling and dependencies.'],
   dev: ['Developer', 'Implements or investigates the task within the entry point\'s existing authority.'],
   test: ['Tester', 'Independently tests the fixed candidate.'], reviewer: ['Reviewer', 'Independently inspects the fixed candidate for actionable defects.'],
-  ux: ['UX reviewer', 'Inspects user interactions, visible state and accessibility of the candidate.'], qa: ['Independent QA', 'Decides whether the exact candidate meets the task contract, in a fresh context.']
+  ux: ['UX reviewer', 'Inspects user interactions, visible state, accessibility, UI screenshot provenance authenticity and raw image visual quality of the candidate.'], qa: ['Independent QA', 'Decides whether the exact candidate meets the task contract, in a fresh context.']
 };
 // Own properties only: a custom role may be called "constructor".
 const names = (id: string): [string, string] => Object.hasOwn(builtinNames, id) ? builtinNames[id]! : [id, 'Project observer role: inspects the fixed candidate and reports findings.'];

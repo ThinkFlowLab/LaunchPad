@@ -15,8 +15,8 @@
 | --- | --- |
 | [`labels.md`](labels.md) | 分类标签选择规则（只选仓库已有标签、不建新标签、分类不等于授权） |
 | [`issue-review.md`](issue-review.md) | Issue 检视流程、根因分析、认领判断与 `finish_review` 结论 |
-| [`pr-review.md`](pr-review.md) | PR 检视流程、一轮报全、复审收敛与 `COMMENT` 输出边界 |
-| [`issue-development.md`](issue-development.md) | Issue 开发资格、范围、里程碑回报与 PR 说明规范 |
+| [`pr-review.md`](pr-review.md) | PR 检视流程、一轮报全、UI 截图防伪与视觉缺陷复核、复审收敛与 `COMMENT` 输出边界 |
+| [`issue-development.md`](issue-development.md) | Issue 开发资格、范围、里程碑回报、UI 视觉证据真实性红线与 PR 说明规范 |
 | [`release-observe.md`](release-observe.md) | 发版本 CI 观察提示词 |
 | [`manager-dispatch.md`](manager-dispatch.md) | 默认 Manager 分派提示词（按六大场景分章，每章含 Mermaid 流程图与边界准则，见[角色配置与规则](../features/roles-and-rules.md#3-manager-流程提示词与常设规则)） |
 | [`manager-flows.md`](manager-flows.md) | 管理助手讲解与修改协作流程指引（先展示修改前后对比流程图，确认后再通过 `manager.update` 写回） |

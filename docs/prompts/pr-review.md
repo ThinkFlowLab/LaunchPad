@@ -66,9 +66,19 @@ blocking the PR on.
   existing callers
 - error handling: swallowed errors, missing cleanup on failure paths, crashes on expected input
 - significant performance regressions: accidental quadratic work, N+1 calls, blocking hot paths
+- UI visual defects and fabricated screenshots: on PRs touching user-visible frontend/desktop UI or attaching screenshots,
+  report fabricated/distorted visual evidence (static HTML via `renderToStaticMarkup`/`file://*.html`/`page.setContent`,
+  isolated single-component mock shells with fake outer CSS, post-fix builds faking `before` via `page.route`/`addStyleTag`/flag
+  toggles, missing `before` on claimed comparisons, same-SHA fake comparisons, or reused stale screenshots from older PRs/commits)
+  and raw-image visual regressions (missing app chrome, overlapping/occluded/clipped text or controls, broken centering/alignment/spacing,
+  or silently hidden/removed existing labels/controls) as `high` / `must-fix`. Inspect the actual images (via native read or
+  `fetch_github_media`) and capture commands/scripts/traces when available; expect authentic real `base` vs real `head` full-application
+  renders at matching viewports (full-page context + focused detail; paired locales/themes as required), or an honest environment blocker
+  requesting human real-device verification instead of fake images.
 
-Do not report style, naming, formatting, comment or documentation wording, missing tests on their
-own (except as described below), or "consider adding" ideas with no concrete failure.
+Do not report code style, naming, formatting, comment or documentation wording, missing tests on their
+own (except as described below), or "consider adding" ideas with no concrete failure (visible UI layout
+breakage, occluded/hidden controls, and fabricated screenshots above are real defects, not style nitpicks).
 
 ## Whether the implementation is right
 

@@ -201,6 +201,7 @@ const gatekeeperChecklist = [
   '1. Missing tests: Did a code behavior change or bug fix unintentionally omit or skip regression tests?',
   '2. Obvious mistakes: Did the candidate modify the wrong target, leave obvious syntax/logic/debug errors, or fail to answer the requested goal?',
   '3. Data safety: Does the diff, review or report leak credentials, tokens or private internal paths/data?',
+  '4. UI visual evidence & severe breakage (when touching user-visible UI or attaching UI screenshots): Are before/after screenshots genuinely captured from full-application renders of real base and real head at matching viewports (not static HTML via renderToStaticMarkup/file://*.html/page.setContent, fake-CSS single-component harnesses, page.route/addStyleTag/flag-toggled fake before on post-fix builds, or reused stale PR screenshots; honest environment blockers requesting human real-device verification are acceptable), and are the raw images free of obvious severe layout breakage, overlap/occlusion, clipping, missing app chrome, or silently hidden/missing labels or controls?',
 ];
 
 export async function evaluateDelivery(store: Store, task: Row, workspace: Workspace, redactor: Redactor, guard: () => Promise<void>, shell = true): Promise<Verdict> {
@@ -242,7 +243,7 @@ async function evaluateCandidate(store: Store, task: Row, workspace: Workspace, 
       parameters: {
         type: 'object',
         properties: {
-          pass: { type: 'boolean', description: 'True when the candidate passes the 3-item gatekeeper checklist; false when concrete issues require repair.' },
+          pass: { type: 'boolean', description: 'True when the candidate passes the 4-item gatekeeper checklist; false when concrete issues require repair.' },
           issues: { type: 'array', items: { type: 'string' }, description: 'Empty array when pass is true; non-empty list of concrete blocking issues when pass is false.' },
         },
         required: [],
@@ -314,7 +315,7 @@ async function evaluateCandidate(store: Store, task: Row, workspace: Workspace, 
           context_files: [...new Set(contextFiles)],
           previous_acceptance: record.pending || record.acceptance,
           delivery_boundary: files?.kind === 'code' ? { stage: 'pre_publication', remaining: 'Framework creates or updates the PR after acceptance; judge candidate readiness, do not require an unpublished URL.' } : undefined,
-          workspace: 'Shared task workspace: candidate files, installed dependencies and build caches are available in place.',
+          workspace: 'Shared task workspace: candidate files, generated artifacts/screenshots, installed dependencies and build caches are available in place.',
         }),
         tools,
         requestPrefix: `acceptance:${evaluationId}:`,

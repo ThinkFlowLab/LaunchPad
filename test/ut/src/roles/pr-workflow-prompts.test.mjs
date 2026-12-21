@@ -7,7 +7,8 @@ import { groupSystemPrompt } from '../../../../dist/channels/service-prompt.js';
 import { openStore, seed } from '../../../fixtures/store.mjs';
 import { resolveRole } from '../../../../dist/roles/definition.js';
 import { actionsFailurePrompt } from '../../../../dist/actions/analysis.js';
-import { systemInstructions, rolePrompts, dispatchInstructions } from '../../../../dist/roles/pool.js';
+import { systemInstructions, rolePrompts, dispatchInstructions, acceptanceInstructions } from '../../../../dist/roles/pool.js';
+import { pullRequestMediaSchema, commentMediaSchema } from '../../../../dist/github/pull-request-media.js';
 import { githubWriteTool, grantedGithubWriteTool, scopedGithubWriteTool, githubWriteInstructions } from '../../../../dist/github/write.js';
 import { callbackReplyTargetInstructions, replyTargetInstructions } from '../../../../dist/channels/reply-target.js';
 import { credentialSafetyInstructions, stageMessageInstructions } from '../../../../dist/service-roles/stage-messages.js';
@@ -275,4 +276,64 @@ test('Manager, Dev, delivery tools, and continuation prompts consistently enforc
   assert.doesNotMatch(issueDevPrompt, /the platform appends the Issue link|no Closes\/Fixes/i);
   assert.doesNotMatch(milestoneTool.function.description, /\bcreate_pull_request\b/);
   assert.match(milestoneTool.function.description, /adds the pull request link to this Issue status comment/);
+});
+
+test('UI visual evidence authenticity red lines, independent visual review, and QA visual gatekeeper checks are enforced across prompts and media schemas', async t => {
+  const flat = text => text.replace(/\s+/g, ' ');
+  const prReviewPrompt = readFileSync(new URL('../../../../docs/prompts/pr-review.md', import.meta.url), 'utf8');
+  assert.ok(Buffer.byteLength(issueDevPrompt, 'utf8') <= 16384, 'issue-development.md must stay <= 16384 bytes');
+  assert.ok(Buffer.byteLength(prReviewPrompt, 'utf8') <= 16384, 'pr-review.md must stay <= 16384 bytes');
+
+  for (const [label, content] of [
+    ['pool.systemInstructions', systemInstructions],
+    ['pool.dev', rolePrompts.dev],
+    ['pool.manager', rolePrompts.manager],
+    ['pool.reviewer', rolePrompts.reviewer],
+    ['pool.ux', rolePrompts.ux],
+    ['pool.qa', acceptanceInstructions],
+    ['docs/prompts/issue-development.md', issueDevPrompt],
+    ['docs/prompts/pr-review.md', prReviewPrompt],
+    ['pullRequestMediaSchema', pullRequestMediaSchema.description],
+    ['commentMediaSchema', commentMediaSchema.description],
+    ['githubWriteTool.media', githubWriteTool.function.parameters.properties.media.description],
+  ]) {
+    const normalized = flat(content);
+    assert.match(normalized, /renderToStaticMarkup.*file:\/\/\*\.html.*page\.setContent/i, `${label}: must forbid static HTML rendering screenshots`);
+    assert.match(normalized, /single-component.*(?:fake outer|hand-written outer) (?:layout )?CSS/i, `${label}: must forbid fake-CSS single-component harnesses`);
+    assert.match(normalized, /page\.route.*addStyleTag/i, `${label}: must forbid faking before screenshots via page.route/addStyleTag`);
+    assert.match(normalized, /reus(?:e|ed|ing) (?:stale|historical).*screenshots|stale screenshots reused/i, `${label}: must forbid reusing stale PR screenshots`);
+    assert.match(normalized, /real `?base`?.*real `?head`?/i, `${label}: must require real base and real head captures`);
+    assert.match(normalized, /full-page context.*focused (?:local )?detail/i, `${label}: must require full-page context and focused detail`);
+    assert.match(normalized, /human (?:for )?real-device verification|real-device human verification/i, `${label}: must require honest blocker and human real-device verification when real UI cannot run`);
+  }
+
+  for (const [label, content] of [
+    ['pool.manager', rolePrompts.manager],
+    ['pool.reviewer', rolePrompts.reviewer],
+    ['pool.ux', rolePrompts.ux],
+    ['pool.qa', acceptanceInstructions],
+  ]) {
+    const normalized = flat(content);
+    assert.match(normalized, /provenance authenticity/i, `${label}: must require screenshot provenance authenticity audit`);
+    assert.match(normalized, /read_task_history.*read_evidence/i, `${label}: must point visual auditors at execution traces/history`);
+    assert.match(normalized, /overlap.*occlu|occlu.*clip/i, `${label}: must check for overlapping/occluded/clipped UI elements`);
+    assert.match(normalized, /silently hidden(?:\/| or )(?:removed|missing) existing labels/i, `${label}: must catch silently hidden or removed labels/controls`);
+  }
+
+  const manager = flat(rolePrompts.manager);
+  assert.match(manager, /delegate an independent visual review \(`ux` or explicit visual audit by `reviewer`\)/i);
+  assert.match(flat(acceptanceInstructions), /four failure classes/i);
+  assert.match(flat(acceptanceInstructions), /never waive fabricated\/distorted UI screenshots or obvious severe visual regressions.*as "style details"/i);
+  assert.match(flat(prReviewPrompt), /visible UI layout breakage, occluded\/hidden controls, and fabricated screenshots above are real defects, not style nitpicks/i);
+
+  const store = await openStore(':memory:', randomBytes(32));
+  t.after(() => store.close());
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','github_app','1','{}','now')");
+  await seed(store, "INSERT INTO repositories VALUES('r','fixture/r','o','a')");
+  await seed(store, "INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m','r','http://127.0.0.1:9/v1','fixture',?,'now')", store.secrets.seal({ value: 'fixture-key' }, 'model:m'));
+  await seed(store, "INSERT INTO policies(repository_id,model_id,enabled,development_enabled,review_enabled) VALUES('r','m',1,1,1)");
+  for (const roleId of ['manager', 'dev', 'reviewer', 'ux', 'qa']) {
+    const resolved = await resolveRole(store, 'r', roleId, 'task.request', { persist: false });
+    assert.match(flat(resolved.system), /renderToStaticMarkup.*page\.setContent/i, `resolveRole(${roleId}).system must carry UI screenshot integrity rules`);
+  }
 });
