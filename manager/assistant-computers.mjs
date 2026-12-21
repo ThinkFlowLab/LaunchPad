@@ -370,15 +370,18 @@ export class AssistantComputers {
     if (!name) throw new ManagerError('assistant_homes_unavailable', 503);
     return this.volumeName = name;
   }
-  async serviceSkillsMount() {
+  async serviceSkillsMount(skillScope = 'service') {
     if (!this.skillStoreMount || !this.skillStoreVolume) return [];
     const volume = await this.skillStoreVolume();
     if (!volume) return [];
-    const checkPath = `${this.skillStoreMount}/service`;
+    if (skillScope !== 'service' && !/^personal\/[A-Za-z0-9._-]+$/.test(skillScope)) {
+      throw new ManagerError('skill_store_path_invalid', 400);
+    }
+    const checkPath = `${this.skillStoreMount}/${skillScope}`;
     const info = await lstat(checkPath).catch(() => null);
     if (!info) return [];
     if (info.isSymbolicLink() || !info.isDirectory()) throw new ManagerError('skill_store_path_invalid', 409);
-    return [{ Type: 'volume', Source: volume, Target: '/opt/bot-skills', ReadOnly: true, VolumeOptions: { NoCopy: true, Subpath: 'service' } }];
+    return [{ Type: 'volume', Source: volume, Target: '/opt/bot-skills', ReadOnly: true, VolumeOptions: { NoCopy: true, Subpath: skillScope } }];
   }
   view(lease) {
     const holders = [...lease.holders.values()];
@@ -458,8 +461,10 @@ export class AssistantComputers {
     if (input?.harness !== undefined && typeof input.harness !== 'boolean') throw new ManagerError('invalid_assistant_request', 400);
     if (input?.exclusive !== undefined && typeof input.exclusive !== 'boolean') throw new ManagerError('invalid_assistant_request', 400);
     if (input?.workspace_id !== undefined && !idPattern.test(input.workspace_id || '')) throw new ManagerError('invalid_assistant_request', 400);
-    if (!input || typeof input !== 'object' || Object.keys(input).some(k => !['turn', 'fence', 'home_generation', 'home_mode', 'harness', 'exclusive', 'project_tools', 'workspace_id'].includes(k))) throw new ManagerError('invalid_assistant_request', 400);
+    if (input?.skill_scope !== undefined && input.skill_scope !== 'service' && !/^personal\/[A-Za-z0-9._-]+$/.test(String(input.skill_scope || ''))) throw new ManagerError('invalid_assistant_request', 400);
+    if (!input || typeof input !== 'object' || Object.keys(input).some(k => !['turn', 'fence', 'home_generation', 'home_mode', 'harness', 'exclusive', 'project_tools', 'workspace_id', 'skill_scope'].includes(k))) throw new ManagerError('invalid_assistant_request', 400);
     const { turn, fence, home_generation: generation, home_mode: mode } = input;
+    const skillScope = input.skill_scope || 'service';
     const wantExclusive = input.exclusive === true;
     const holderWorkspaceId = input.workspace_id || defaultHolderWorkspaceId(owner, turn);
     const projectTools = normalizeAssistantProjectTools(input.project_tools);
@@ -494,7 +499,7 @@ export class AssistantComputers {
         }
       }
       const env = globalEnv.env, envSignature = JSON.stringify(Object.entries(env).sort());
-      const wantSkills = (await this.serviceSkillsMount()).length > 0;
+      const wantSkills = (await this.serviceSkillsMount(skillScope)).length > 0;
       let lease = this.leases.get(owner);
       if (lease?.state === 'busy') {
         const abandoned = [...lease.holders.values()].filter(h => h.turn !== turn && !h.inflight && now - h.renewed >= abandonAfterMs);
@@ -557,6 +562,7 @@ export class AssistantComputers {
         const current = !lease.needsDiscardOnIdle && lease.fence === fence && lease.generation === generation && lease.mode === mode && (!input.harness || lease.harness)
           && lease.image === targetImage && (lease.envSignature ?? '[]') === envSignature
           && (lease.projectToolsSignature ?? '[]') === projectToolsSignature
+          && (lease.skillScope ?? 'service') === skillScope
           && (lease.skillsMounted ?? false) === wantSkills
           && lease.egress === settings.egress && JSON.stringify(lease.resources) === JSON.stringify(effectiveResources) && now - lease.created < settings.max_lifetime_minutes * 60_000;
         const running = current && (await this.inspect(owner).catch(() => null))?.State?.Running === true;
@@ -620,7 +626,7 @@ export class AssistantComputers {
       }
       this.waiting = this.waiting.filter(t => t.owner !== owner);
       const holders = new Map([[turn, makeHolder(turn, holderWorkspaceId, now, input.harness === true, wantExclusive)]]);
-      lease = { owner, holders, fence, generation, mode, harness: input.harness === true, exclusive: wantExclusive, needsDiscardOnIdle: false, resources: effectiveResources, egress: settings.egress, image: targetImage, env, envSignature, projectTools, projectToolsSignature, sshConfigured: false, state: 'creating', created: now, used: now, renewed: now };
+      lease = { owner, holders, fence, generation, mode, harness: input.harness === true, exclusive: wantExclusive, needsDiscardOnIdle: false, resources: effectiveResources, egress: settings.egress, image: targetImage, env, envSignature, projectTools, projectToolsSignature, skillScope, sshConfigured: false, state: 'creating', created: now, used: now, renewed: now };
       this.leases.set(owner, lease);
       try {
         await this.create(lease);
@@ -659,7 +665,7 @@ export class AssistantComputers {
     // Docker answers 404 (no such image) with nothing: a clear creation failure, not a container gone missing later.
     const networkMode = lease.egress ? await this.ensureNetwork() : 'none';
     const tools=lease.harness?await this.agentTools?.():null, modelGatewayVol = await this.modelGateway?.(), results=await this.resultMount?.(owner)??[];
-    const skillMounts = await this.serviceSkillsMount();
+    const skillMounts = await this.serviceSkillsMount(lease.skillScope ?? 'service');
     lease.skillsMounted = skillMounts.length > 0;
     const projectToolMounts = [];
     const mountedProjectTools = [];

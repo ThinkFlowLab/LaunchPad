@@ -23,6 +23,7 @@ import { readDelivery } from '../storage/repo/event-intake.js';
 import type { Queryable } from '../db/database.js';
 import { readAccount, readRepository } from '../tasks/repo/reads.js';
 import { readPolicy } from '../projects/repo/configuration.js';
+import { evaluatePersonalDelegatesForWebhook } from '../personal-delegates/matcher.js';
 import type { WebhookInboxRow } from './webhook-processor.js';
 
 export interface BranchCleanupTarget {
@@ -45,7 +46,12 @@ export interface WebhookProcessResult {
 export async function processWebhookDelivery(
   store: Store,
   item: WebhookInboxRow,
-  options: { githubUrl?: string; now?: () => number; lease?: string | null } = {},
+  options: {
+    githubUrl?: string;
+    now?: () => number;
+    lease?: string | null;
+    personalDelegates?: { wake(): void; cancelRun(runId: string): void };
+  } = {},
 ): Promise<WebhookProcessResult> {
   const notProcessed = { processed: false, response: null, branchCleanup: null };
   const delivery = await readDelivery(store.pg.sql, item.delivery_record_id);
@@ -135,6 +141,17 @@ export async function processWebhookDelivery(
         now: nowMs,
         githubUrl: options.githubUrl,
       });
+      const delegateMatch = await evaluatePersonalDelegatesForWebhook(store, taskOwner, item.event, payload, item.delivery_id, {
+        githubUrl: options.githubUrl,
+        onCancelRun: runId => options.personalDelegates?.cancelRun(runId),
+        onEnqueued: () => options.personalDelegates?.wake(),
+      });
+      if (delegateMatch.queuedRunIds.length || delegateMatch.cancelledRunIds.length) {
+        Object.assign(tasks, {
+          personal_delegates_queued: delegateMatch.queuedRunIds.length,
+          ...(delegateMatch.cancelledRunIds.length ? { personal_delegates_cancelled: delegateMatch.cancelledRunIds.length } : {}),
+        });
+      }
     }
     if (
       policy?.enabled

@@ -1,0 +1,204 @@
+/* Personal Skills Library (#/me/skills) & Personal Delegates / GitHub Delegation (#/me/delegates).
+   Uses only shared design tokens from static/shell.css (no :root declarations). */
+
+.pd-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+}
+
+.pd-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: var(--space-4);
+}
+
+.pd-card-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin-bottom: var(--space-3);
+}
+
+.pd-card-header h2,
+.pd-card-header h3 {
+  margin: 0;
+}
+
+.pd-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  align-items: center;
+}
+
+.pd-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px var(--space-2);
+  border-radius: var(--radius-2);
+  font-size: var(--font-size-1);
+  font-weight: 550;
+  background: var(--color-status-neutral-bg);
+  color: var(--color-status-neutral);
+}
+
+.pd-badge-ok {
+  background: var(--color-success-bg);
+  color: var(--color-success);
+}
+
+.pd-badge-warn {
+  background: var(--color-warning-bg);
+  color: var(--color-warning);
+}
+
+.pd-badge-danger {
+  background: var(--color-danger-bg);
+  color: var(--color-danger);
+}
+
+.pd-badge-info {
+  background: var(--color-info-bg);
+  color: var(--color-info);
+}
+
+.pd-subcard {
+  background: var(--color-surface-alt);
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-3);
+  padding: var(--space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.pd-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.pd-form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: var(--space-3);
+}
+
+.pd-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  font-size: var(--font-size-label);
+}
+
+.pd-field textarea,
+.pd-field input[type="text"],
+.pd-field input[type="number"],
+.pd-field select {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  background: var(--color-surface);
+  color: var(--color-text);
+  padding: var(--space-2) var(--space-3);
+}
+
+.pd-field textarea {
+  min-height: 120px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: var(--font-size-1);
+  line-height: var(--line-height-body);
+}
+
+.pd-checklist {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-4);
+  padding: var(--space-2) 0;
+}
+
+.pd-check-item {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--font-size-label);
+  cursor: pointer;
+}
+
+.pd-perm-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--font-size-label);
+}
+
+.pd-perm-table th,
+.pd-perm-table td {
+  text-align: left;
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--color-border-subtle);
+  vertical-align: middle;
+}
+
+.pd-perm-table th {
+  color: var(--color-text-muted);
+  font-weight: 600;
+  font-size: var(--font-size-1);
+}
+
+.pd-runs-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.pd-run-row {
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-2);
+  padding: var(--space-3);
+  background: var(--color-surface);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.pd-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: var(--font-size-1);
+  background: var(--color-surface-alt);
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-2);
+  padding: var(--space-2) var(--space-3);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.pd-banner {
+  border-radius: var(--radius-3);
+  padding: var(--space-3) var(--space-4);
+  font-size: var(--font-size-label);
+  border: 1px solid var(--color-info-border);
+  background: var(--color-info-bg);
+  color: var(--color-info);
+}
+
+.pd-banner-warn {
+  border-color: var(--color-warning-border);
+  background: var(--color-warning-bg);
+  color: var(--color-warning);
+}
+
+.pd-banner-ok {
+  border-color: var(--color-success);
+  background: var(--color-success-bg);
+  color: var(--color-success);
+}
+
+.pd-banner-error {
+  border-color: var(--color-danger);
+  background: var(--color-danger-bg);
+  color: var(--color-danger);
+}

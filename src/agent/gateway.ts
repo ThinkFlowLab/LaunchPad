@@ -140,7 +140,7 @@ async function modelRequest(input: ModelRequest): Promise<{ value: any; status: 
   // Bodies go to the trajectory file of the run (or conversation turn, or dispatch): a request as the messages added
   // since the previous one. The row keeps refs. Without a file to put them in, the row keeps snapshots as before.
   const scope=store.trajectories.scopeOf(task);
-  const snapshot=(value:unknown,part:string)=>task.conversation_id?store.secrets.seal({snapshot:traceSnapshot(value)},'conversation-model-'+part+':'+requestLog):traceSnapshot(value);
+  const snapshot=(value:unknown,part:string)=>(task.conversation_id||task.kind==='personal.delegate')?store.secrets.seal({snapshot:traceSnapshot(value)},'conversation-model-'+part+':'+requestLog):traceSnapshot(value);
   // A conversation that was deleted (#56) takes its trajectory files with it: a request that starts or answers after the
   // deletion keeps its facts in the ledger and leaves no file behind. Both ends are checked, because the deletion can come
   // while the request is in flight; an id that names no management conversation is not held back.

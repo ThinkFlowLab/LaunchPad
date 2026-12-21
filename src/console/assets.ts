@@ -10,6 +10,8 @@ export const consoleAssets: Record<string, [string, string]> = {
   '/identity.js': ['identity.js', 'text/javascript'],
   '/agent-tokens.js': ['agent-tokens.js', 'text/javascript'],
   '/agent-tokens.css': ['agent-tokens.css', 'text/css'],
+  '/personal-delegates.js': ['personal-delegates.js', 'text/javascript'],
+  '/personal-delegates.css': ['personal-delegates.css', 'text/css'],
   '/management.js': ['management.js', 'text/javascript'],
   '/schedules.js': ['schedules.js', 'text/javascript'],
   '/actions-schedule-guard.js': ['actions-schedule-guard.js', 'text/javascript'],

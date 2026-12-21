@@ -37,6 +37,7 @@ export interface WebhookProcessorOptions {
   githubUrl?: string;
   engine?: { botPrWake?: { scheduleBranchCleanup(repositoryId: string, prNumber: number): unknown } };
   actionsScheduleGuard?: { wake(): void };
+  personalDelegates?: { wake(): void; cancelRun(runId: string): void };
   concurrency?: number;
   pollIntervalMs?: number;
   retryBaseMs?: number;
@@ -531,6 +532,7 @@ export class WebhookProcessor {
         githubUrl: this.options.githubUrl,
         now: this.now,
         lease: item.lease,
+        personalDelegates: this.options.personalDelegates,
       });
       if (outcome.scheduleGuardWake && !this.stopped) {
         this.options.actionsScheduleGuard?.wake();

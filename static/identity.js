@@ -223,6 +223,24 @@ async function renderIdentity() {
     await renderFeishuBindingsPage(panel, current);
     return;
   }
+  if (/^#\/(?:me|identity)\/skills(?:$|\?|\/)/.test(location.hash)) {
+    $('count').textContent = '';
+    if (typeof renderPersonalSkillsPage === 'function') {
+      await renderPersonalSkillsPage(panel, current);
+    } else {
+      panel.replaceChildren(consoleState('个人 Skill 库暂不可用', '当前环境未加载个人 Skill 组件。'));
+    }
+    return;
+  }
+  if (/^#\/(?:me|identity)\/delegates(?:$|\?|\/)/.test(location.hash)) {
+    $('count').textContent = '';
+    if (typeof renderPersonalDelegatesPage === 'function') {
+      await renderPersonalDelegatesPage(panel, current);
+    } else {
+      panel.replaceChildren(consoleState('个人代理页暂不可用', '当前环境未加载个人代理组件。'));
+    }
+    return;
+  }
   if (/^#\/identity\/agent-tokens(?:$|\?|\/)/.test(location.hash)) {
     $('count').textContent = '';
     if (typeof renderAgentTokensPage === 'function') {

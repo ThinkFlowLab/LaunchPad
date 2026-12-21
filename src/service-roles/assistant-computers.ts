@@ -670,6 +670,8 @@ export interface TurnOptions {
   ssh?: () => SshGrantPayload | null;
   /** Controlled project secrets grant for direct run_command calls on a project admin's management assistant computer (#1464). */
   secrets?: () => SecretGrantPayload | null;
+  /** Optional skill-store subpath to mount read-only at `/opt/bot-skills` (defaults to `'service'`; personal delegates mount `'personal/<principal_id>'`). */
+  skillScope?: string;
   /** Tells the conversation that the turn waits for a computer. */
   notify?: (text: string) => Promise<unknown> | unknown;
 }
@@ -725,7 +727,7 @@ export class AssistantComputer {
       await this.options.check();
       const projectTools = await this.options.projectTools?.() ?? [];
       const result = await this.service.manager!.call('PUT', '/v1/assistant-computers/' + home.id,
-        { turn: this.options.turn, workspace_id: this.workspaceId, fence: await this.options.fence(), home_generation: home.generation, home_mode: home.mode, ...(runtime ? { harness: true } : {}), ...(this.options.exclusive ? { exclusive: true } : {}), ...(projectTools.length ? { project_tools: projectTools } : {}) }, 120_000).catch(error => {
+        { turn: this.options.turn, workspace_id: this.workspaceId, fence: await this.options.fence(), home_generation: home.generation, home_mode: home.mode, ...(runtime ? { harness: true } : {}), ...(this.options.exclusive ? { exclusive: true } : {}), ...(this.options.skillScope ? { skill_scope: this.options.skillScope } : {}), ...(projectTools.length ? { project_tools: projectTools } : {}) }, 120_000).catch(error => {
         if (error instanceof HttpError && error.code === 'disk_full') throw new Refusal({ error: 'assistant_computer_disk_full', detail: '宿主机数据盘剩余空间低于安全预留，已拒绝创建助手电脑以保护控制面与持久化数据。' });
         // No fallback to a project computer or the host: the turn learns that the computer is unavailable.
         if (error instanceof HttpError && ['manager_unavailable', 'docker_operation_failed', 'assistant_computer_create_failed', 'runner_not_ready', 'assistant_homes_unavailable', 'assistant_home_missing', 'not_found', 'no_eligible_compute_node', 'node_unavailable', 'node_offline', 'node_revoked'].includes(error.code)) fail(503, 'assistant_computer_unavailable');

@@ -200,7 +200,7 @@ test('route() redirects legacy dual-track routes (#/storage, #/external, #/ident
   assert.equal(page.run("unknownAddress('#/identity/memory')"), false);
 });
 
-test('Personal Settings keeps exactly 4 pure personal items for every role and moves org apps / storage / external / conversations out', async () => {
+test('Personal Settings keeps only pure personal items for every role and moves org apps / storage / external / conversations out', async () => {
   const page = loadConsole(scripts, (method, path) => {
     if (path === '/api/identity') return [200, { actor: { authorization_revision: 1 }, scopes: [], tenants: [], identities: [], github_connection: null, can_manage_org_github_apps: true }];
     if (path === '/api/channels/bindings') return [200, { bindings: [], can_manage_applications: true }];
@@ -221,6 +221,8 @@ test('Personal Settings keeps exactly 4 pure personal items for every role and m
       nav.querySelectorAll('a').map(a => [a.textContent, a.href]),
       [
         ['身份与权限', '#/identity'],
+        ['我的 Skill', '#/me/skills'],
+        ['个人代理与授权', '#/me/delegates'],
         ['我的飞书', '#/identity/feishu'],
         ['个人助手记忆', '#/identity/memory'],
         ['Agent API 与令牌', '#/identity/agent-tokens'],

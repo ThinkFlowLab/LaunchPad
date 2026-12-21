@@ -1,5 +1,6 @@
 import { sshTargetsApi } from './projects/ssh-targets.js';
 import { personalMeApi } from './personal-delegates/api.js';
+import { PersonalDelegateEngine, type PersonalDelegateEngineOptions } from './personal-delegates/runner.js';
 import { beginWorkingAppDelegateOAuth, completeWorkingAppDelegateOAuth, isDelegateOAuthState } from './personal-delegates/auth.js';
 import { responsibilitiesWriteApi, responsibilityPaths } from './projects/responsibilities.js';
 import { onboardingObject } from './onboarding/settings.js';
@@ -160,7 +161,10 @@ interface Options { store: Store; staticDirectory: string; secureCookies?: boole
   relayBinariesDir?: string;
   /** Optional configuration for the async webhook_inbox consumer (#1402). */
   webhooks?: Omit<WebhookProcessorOptions, 'githubUrl' | 'engine'> & { automatic?: boolean };
-  onWebhooks?: (processor: WebhookProcessor) => void; }
+  onWebhooks?: (processor: WebhookProcessor) => void;
+  /** Optional configuration for the isolated personal delegates execution engine. */
+  personalDelegates?: PersonalDelegateEngineOptions & { automatic?: boolean };
+  onPersonalDelegates?: (engine: PersonalDelegateEngine) => void; }
 async function body(req: IncomingMessage, limit: number): Promise<{ bytes: Buffer; complete: boolean }> {
   const chunks: Buffer[] = []; let size = 0, complete = true;
   for await (const chunk of req) {
@@ -311,7 +315,21 @@ export function createControlPlane(options: Options, security: { trustedProxies?
   const prevOnDisabled = channels.serviceBindings.onDisabled;
   channels.serviceBindings.onDisabled = chatId => { prevOnDisabled?.(chatId); void consolidation.stopScope('group_assistant', chatId).catch(error => console.error('[memory-consolidation] stopping a disabled group failed:', error)); };
   options.onConsolidation?.(consolidation);
-  const webhooks = new WebhookProcessor(store, { githubUrl: options.githubUrl, engine: options.engine, actionsScheduleGuard: options.actionsScheduleGuard, ...options.webhooks });
+  const personalDelegates = new PersonalDelegateEngine(store, {
+    githubUrl: options.githubUrl,
+    consoleOrigin: options.publicOrigin ?? null,
+    assistants,
+    gitCache: options.gitCache ?? options.engine?.gitCache,
+    ...options.personalDelegates,
+  });
+  options.onPersonalDelegates?.(personalDelegates);
+  const webhooks = new WebhookProcessor(store, {
+    githubUrl: options.githubUrl,
+    engine: options.engine,
+    actionsScheduleGuard: options.actionsScheduleGuard,
+    personalDelegates,
+    ...options.webhooks,
+  });
   options.onWebhooks?.(webhooks);
   const removal = new ProjectRemoval(store, options.installations, options.projects, options.engine, 120_000, projectTools, consolidation, webhooks, options.boards);
   const storage = options.storage ?? new StorageReport(store, options.projects?.manager, {}, undefined, undefined, options.stalls);
@@ -656,8 +674,8 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       // Notes and the Manager prompt are written as administrators write them, without a size limit of their own.
       // Skill library writes accept up to 8 MiB raw files (~12 MiB JSON with base64 asset encoding).
       const noteWrite = (['PUT','POST'].includes(method) && /^\/api\/repositories\/[^/]+\/knowledge-files(?:\/[^/]+)?$/.test(path)) || method === 'PUT' && (/^\/api\/repositories\/[^/]+\/notes\/[^/]+$/.test(path) || /^\/api\/repositories\/[^/]+\/manager$/.test(path));
-      const skillWrite = (method === 'POST' && /^\/api\/repositories\/[^/]+\/skills$/.test(path))
-        || (method === 'PUT' && /^\/api\/repositories\/[^/]+\/skills\/[^/]+$/.test(path));
+      const skillWrite = (method === 'POST' && (/^\/api\/repositories\/[^/]+\/skills$/.test(path) || path === '/api/me/skills'))
+        || (method === 'PUT' && (/^\/api\/repositories\/[^/]+\/skills\/[^/]+$/.test(path) || /^\/api\/me\/skills\/[^/]+$/.test(path)));
       const boardDataWrite = method === 'PUT' && /^\/api\/repositories\/[^/]+\/board\/data$/.test(path);
       const boardExtensionWrite = (method === 'PUT' && /^\/api\/repositories\/[^/]+\/board\/scripts$/.test(path))
         || (method === 'POST' && /^\/api\/repositories\/[^/]+\/board\/extensions$/.test(path))
@@ -783,7 +801,10 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       }
     }
     if (path.startsWith('/api/me/')) {
-      const meResult = await personalMeApi(store, user, method, url, input, { consoleOrigin: deploymentOrigin(req) });
+      const meResult = await personalMeApi(store, user, method, url, input, {
+        consoleOrigin: deploymentOrigin(req),
+        onPersonalDelegateRunQueued: () => personalDelegates.wake(),
+      });
       if (!meResult) return fail(404, 'not_found');
       respond(res, meResult.status, meResult.body);
       return;
@@ -1021,6 +1042,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     if (options.schedules?.automatic !== false) void channelsStarted.then(() => { if (!closing) scheduler.start(); });
     if (options.consolidation?.automatic !== false) consolidation.start();
     if (options.webhooks?.automatic !== false) void webhooks.start().catch(error => console.error('[webhook-inbox] start failed:', error));
+    if (options.personalDelegates?.automatic !== false) void personalDelegates.start().catch(error => console.error('[personal-delegates] start failed:', error));
     if (options.channels?.longConnections !== false) {
       const reconcileConnections = () => { void channelConnections.reconcile().catch(error => console.error("[channels] connection reconcile failed:", error)); };
       reconcileConnections();
@@ -1037,7 +1059,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     channels.close();
     channelConnections.close();
     githubLogin.identity?.close();
-    drained = Promise.allSettled([cluster.close(), webhooks.close(), channelsStarted.then(() => channels.drain()),
+    drained = Promise.allSettled([cluster.close(), webhooks.close(), personalDelegates.close(), channelsStarted.then(() => channels.drain()),
       assistants.close(), projectTools.stop(), scheduler.close(), consolidation.stop(), managementApi.agent.close(), githubLogin.identity?.drain()]);
   });
   const close=server.close.bind(server);
@@ -1047,5 +1069,5 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     void cluster.hub.close();
     return close(error=>{void drained.then(()=>callback?.(error));});
   }) as typeof server.close;
-  return { server, sync, cluster, webhooks, deliveryWeeklyReport };
+  return { server, sync, cluster, webhooks, personalDelegates, deliveryWeeklyReport };
 }

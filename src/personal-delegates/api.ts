@@ -22,6 +22,16 @@ import {
   getDelegationCoverageForRepositories,
   revokePersonalGitHubDelegation,
 } from './auth.js';
+import {
+  createManualShadowTestRun,
+  createPersonalDelegate,
+  deletePersonalDelegate,
+  getPersonalDelegate,
+  listAvailableModelsForPersonalDelegate,
+  listPersonalDelegateRuns,
+  listPersonalDelegates,
+  updatePersonalDelegate,
+} from './service.js';
 
 function principalIdOf(actor: Actor): string {
   const pid = actor.context?.principal_id || actor.id;
@@ -42,7 +52,7 @@ export async function personalMeApi(
   method: string,
   url: URL,
   input: Json,
-  options: { consoleOrigin?: string } = {},
+  options: { consoleOrigin?: string; onPersonalDelegateRunQueued?: () => void } = {},
 ): Promise<{ status: number; body: Json } | null> {
   const path = url.pathname;
   if (!path.startsWith('/api/me/')) return null;
@@ -166,6 +176,103 @@ export async function personalMeApi(
       fields(input, ['permissions']);
       const saved = await savePersonalGitHubPermissions(store, principalId, input.permissions, principalId);
       return { status: 200, body: { permissions: saved } as unknown as Json };
+    }
+    return fail(405, 'method_not_allowed');
+  }
+
+  // --- Available Models for Personal Delegates (Sanitized, No Secrets) ---
+  if (path === '/api/me/models' && method === 'GET') {
+    const rawIds = url.searchParams.get('repository_ids') ?? '';
+    const repositoryIds = rawIds.split(',').map(s => s.trim()).filter(Boolean);
+    const models = await listAvailableModelsForPersonalDelegate(store, principalId, repositoryIds);
+    return { status: 200, body: { models } as unknown as Json };
+  }
+
+  // --- Personal Delegates CRUD & Shadow Test Runs ---
+  if (path === '/api/me/delegates') {
+    if (method === 'GET') {
+      const delegates = await listPersonalDelegates(store, principalId);
+      return { status: 200, body: { delegates } as unknown as Json };
+    }
+    if (method === 'POST') {
+      fields(input, [
+        'name',
+        'enabled',
+        'mode',
+        'repository_ids',
+        'skill_ids',
+        'instruction',
+        'model_override',
+        'trigger_events',
+        'trigger_conditions',
+        'allowed_actions',
+        'human_only_paths',
+        'max_changed_lines',
+        'notify_mode',
+        'max_runs_per_day',
+      ]);
+      const delegate = await createPersonalDelegate(store, principalId, input);
+      return { status: 201, body: { delegate } as unknown as Json };
+    }
+    return fail(405, 'method_not_allowed');
+  }
+
+  const delegateRunsMatch = /^\/api\/me\/delegates\/([^/]+)\/runs$/.exec(path);
+  if (delegateRunsMatch) {
+    if (method !== 'GET') return fail(405, 'method_not_allowed');
+    const delegateId = decodeURIComponent(delegateRunsMatch[1]!);
+    const limit = url.searchParams.get('limit') ? Number(url.searchParams.get('limit')) : undefined;
+    const offset = url.searchParams.get('offset') ? Number(url.searchParams.get('offset')) : undefined;
+    const state = url.searchParams.get('state') ?? undefined;
+    const listed = await listPersonalDelegateRuns(store, principalId, delegateId, { limit, offset, state });
+    return { status: 200, body: listed as unknown as Json };
+  }
+
+  const delegateTestRunMatch = /^\/api\/me\/delegates\/([^/]+)\/test-run$/.exec(path);
+  if (delegateTestRunMatch) {
+    if (method !== 'POST') return fail(405, 'method_not_allowed');
+    const delegateId = decodeURIComponent(delegateTestRunMatch[1]!);
+    fields(input, ['repository_id', 'pr_number', 'head_sha']);
+    const run = await createManualShadowTestRun(store, principalId, delegateId, {
+      repository_id: String(input.repository_id ?? ''),
+      pr_number: Number(input.pr_number),
+      ...(input.head_sha ? { head_sha: String(input.head_sha) } : {}),
+    });
+    options.onPersonalDelegateRunQueued?.();
+    return { status: 201, body: { run } as unknown as Json };
+  }
+
+  const delegateOneMatch = /^\/api\/me\/delegates\/([^/]+)$/.exec(path);
+  if (delegateOneMatch) {
+    const delegateId = decodeURIComponent(delegateOneMatch[1]!);
+    if (method === 'GET') {
+      const delegate = await getPersonalDelegate(store, principalId, delegateId);
+      return { status: 200, body: { delegate } as unknown as Json };
+    }
+    if (method === 'PATCH') {
+      fields(input, [
+        'expected_revision',
+        'name',
+        'enabled',
+        'mode',
+        'repository_ids',
+        'skill_ids',
+        'instruction',
+        'model_override',
+        'trigger_events',
+        'trigger_conditions',
+        'allowed_actions',
+        'human_only_paths',
+        'max_changed_lines',
+        'notify_mode',
+        'max_runs_per_day',
+      ]);
+      const delegate = await updatePersonalDelegate(store, principalId, delegateId, input);
+      return { status: 200, body: { delegate } as unknown as Json };
+    }
+    if (method === 'DELETE') {
+      const deleted = await deletePersonalDelegate(store, principalId, delegateId);
+      return { status: 200, body: deleted as unknown as Json };
     }
     return fail(405, 'method_not_allowed');
   }
