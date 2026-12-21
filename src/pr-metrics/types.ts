@@ -567,6 +567,7 @@ export interface DeliveryObservability {
     formal_approved_rate_pct: number | null;
     human_approved_rate_pct: number | null;
     ai_approved_rate_pct: number | null;
+    fix_forward_count: number;
     short_term_rework_files: Array<{ path: string; count: number }>;
   };
   ai_review: {
@@ -767,7 +768,7 @@ export interface PublicBoardObservability {
     hotspots_available: boolean;
     hotspots_count: number;
   };
-  quality_review: Omit<DeliveryObservability['quality_review'], 'short_term_rework_files'> & {
+  quality_review: Omit<DeliveryObservability['quality_review'], 'short_term_rework_files' | 'fix_forward_count'> & {
     short_term_rework_files_count: number;
   };
   ai_review: DeliveryObservability['ai_review'];

@@ -5,6 +5,54 @@ let crossRepoDeliveryWindow = '7d';
 let crossRepoDeliveryOnlyBreached = false;
 let crossRepoDeliverySeq = 0;
 
+// Both the efficiency cards and the project dashboard download the authenticated
+// export for the displayed window. A replaced view must not start a late download.
+function deliveryExportControls(repositoryId, name, windowName, prefix, alive) {
+  const repoId = String(repositoryId);
+  const row = element('div', '', 'eff-export-row');
+  const status = element('span', '', 'eff-export-status');
+  status.dataset.testid = `${prefix}-export-status`;
+  status.setAttribute('role', 'status');
+  status.setAttribute('aria-live', 'polite');
+  const buttons = [];
+  async function download(format) {
+    for (const btn of buttons) btn.disabled = true;
+    status.textContent = '正在准备导出…';
+    try {
+      const exported = await api(`/api/repositories/${encodeURIComponent(repoId)}/pr-metrics/export?format=${format}&window=${encodeURIComponent(windowName)}`);
+      if (!alive() || !row.isConnected) return;
+      const filename = exported.filename || `pr-metrics-${repoId}.${format}`;
+      const content = format === 'csv' ? exported.content : JSON.stringify(exported, null, 2);
+      const type = format === 'csv' ? exported.content_type : 'application/json';
+      const address = URL.createObjectURL(new Blob([content], { type }));
+      try {
+        const anchor = document.createElement('a');
+        anchor.href = address;
+        anchor.download = filename;
+        anchor.click();
+        status.textContent = `已导出 ${filename}`;
+      } finally {
+        setTimeout(() => URL.revokeObjectURL(address), 1000);
+      }
+    } catch (err) {
+      if (alive()) status.textContent = `导出失败：${readErrorText(err)}`;
+    } finally {
+      for (const btn of buttons) btn.disabled = false;
+    }
+  }
+  for (const format of ['json', 'csv']) {
+    const caption = `导出 ${format.toUpperCase()}`;
+    const btn = button(caption, () => void download(format), 'btn-secondary');
+    btn.dataset.testid = `${prefix}-export-${format}`;
+    btn.dataset.format = format;
+    btn.dataset.repositoryId = repoId;
+    btn.setAttribute('aria-label', `${name || `项目 ${repoId}`} ${caption}`);
+    buttons.push(btn);
+  }
+  row.append(...buttons, status);
+  return row;
+}
+
 function ensureProjectsViewSwitch(visible) {
   const toolbar = document.querySelector('.list-panel .heading.toolbar');
   if (!toolbar) return null;

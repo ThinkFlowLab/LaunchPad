@@ -33,7 +33,7 @@ test('PR delivery health metrics render across #/projects snapshot, single-proje
     await repository(admin, acc.id, '101');
     await repository(admin, acc.id, '102');
 
-    // Bulk seed realistic delivery health state inside a single SQLite transaction
+    // Bulk seed realistic delivery health state inside a single PostgreSQL transaction
     const nowMs = Date.now();
     const hoursAgo = (hrs) => new Date(nowMs - hrs * 3_600_000).toISOString();
     const daysAgo = (days) => new Date(nowMs - days * 86_400_000).toISOString();
@@ -97,6 +97,9 @@ test('PR delivery health metrics render across #/projects snapshot, single-proje
         mergeableState: 'dirty', createdAt: hoursAgo(30), readyForReviewAt: hoursAgo(30),
         files: ['src/app.ts', '.github/workflows/release.yml'], source: 'webhook', updatedAt: hoursAgo(1),
       });
+      await h.store.pg.sql`INSERT INTO pr_outcome_attributions
+        (id, repository_id, target_pr_number, outcome_kind, evidence_type, evidence_ref, confidence, detected_at)
+        VALUES ('repair-11','101',11,'fix_forward','pr','12','manual_confirmed',${hoursAgo(1)})`;
       // Seed an open issue with a first response for the #42 Issue lifecycle drill-down.
       await oldSql(h.store.pg).run(
         `INSERT INTO issue_lifecycle_metrics(repository_id,issue_number,title,state,is_bot_issue,created_at,first_effective_response_at,waiting_human_since,updated_at)
@@ -166,6 +169,23 @@ test('PR delivery health metrics render across #/projects snapshot, single-proje
     await expect(page.getByTestId('delivery-goal-nightly-release')).toContainText('连红 2 次');
     await expect(page.getByTestId('delivery-formal-approval-observation')).toContainText('仅客观观测');
     await expect(page.getByTestId('delivery-health-trend')).toBeVisible();
+
+    // Download the actual file after changing the window, not the CSV response envelope.
+    await dashboard.locator('[data-delivery-window="30d"]').click();
+    for (const format of ['json', 'csv']) {
+      const file = page.waitForEvent('download');
+      const response = page.waitForResponse(res => res.url().endsWith(`/101/pr-metrics/export?format=${format}&window=30d`));
+      await dashboard.getByTestId(`delivery-export-${format}`).click();
+      expect((await response).status()).toBe(200);
+      const downloaded = await file;
+      expect(downloaded.suggestedFilename()).toMatch(/^pr-metrics-101-/);
+      const contents = readFileSync(await downloaded.path(), 'utf8');
+      if (format === 'json') expect(JSON.parse(contents).window.name).toBe('30d');
+      else {
+        expect(contents).toMatch(/^metric_id,label,category,unit,value,samples,/);
+        expect(contents).toMatch(/^fix_forward_count,[^,]+,quality,count,1,/m);
+      }
+    }
 
     // #42 phase B: single-repo delivery observability UI (trend switch, funnel, aging, hotspots, drill-down, compare)
     await expect(page.getByTestId('delivery-observability-panel')).toBeVisible();

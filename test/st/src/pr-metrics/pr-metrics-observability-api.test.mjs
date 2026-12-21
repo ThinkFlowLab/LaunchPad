@@ -79,6 +79,16 @@ test('observability APIs: definitions/RBAC/cross-project isolation, compare/tren
     ago(20), ago(19),
   );
 
+  await sql.run("UPDATE issue_lifecycle_metrics SET waiting_human_ms=5400000 WHERE repository_id='101' AND issue_number=1");
+  await sql.run(
+    `INSERT INTO pr_outcome_attributions(id, repository_id, target_pr_number, outcome_kind, evidence_type, evidence_ref, confidence, detected_at)
+     VALUES ('ff1', '101', 10, 'fix_forward', 'pr', '11', 'deterministic', ?),
+            ('ff2', '101', 10, 'fix_forward', 'pr', '12', 'manual_dismissed', ?),
+            ('ff3', '102', 30, 'fix_forward', 'pr', '31', 'deterministic', ?),
+            ('ff4', '101', 10, 'fix_forward', 'pr', '13', 'manual_confirmed', ?)`,
+    ago(30), ago(29), ago(28), ago(2),
+  );
+
   // Versioned definitions are readable by an authenticated user but not anonymous callers.
   const defRes = await pAdmin('/api/pr-metrics/definitions');
   assert.equal(defRes.status, 200);
@@ -96,6 +106,7 @@ test('observability APIs: definitions/RBAC/cross-project isolation, compare/tren
   assert.equal(obs.conflicts.hotspots.length, 1);
   assert.equal(obs.conflicts.hotspots[0].path, 'secret/path/hot-101.ts');
   assert.equal(obs.quality_review.review_coverage_rate_pct, 100);
+  assert.equal(obs.quality_review.fix_forward_count, 2);
   assert.equal(obs.ai_review.available, true);
   assert.equal(obs.ai_review.resolution_rate_pct, 100);
   assert.equal(obs.issues.available, true);
@@ -140,6 +151,8 @@ test('observability APIs: definitions/RBAC/cross-project isolation, compare/tren
   assert.equal(cmp.status, 200);
   assert.equal(cmp.value.definitions_version, defRes.value.definitions_version);
   const openedRow = cmp.value.rows.find(r => r.id === 'pr_opened');
+  const fixes = cmp.value.rows.find(r => r.id === 'fix_forward_count');
+  assert.deepEqual([fixes.base, fixes.compare, fixes.absolute_delta], [0, 1, 1]);
   assert.equal(openedRow.base, 0);
   assert.equal(openedRow.compare, 2);
   assert.equal(openedRow.relative_delta_pct, null);
@@ -173,6 +186,12 @@ test('observability APIs: definitions/RBAC/cross-project isolation, compare/tren
   const lines = String(csv.value.content).trimEnd().split('\r\n');
   assert.equal(lines[0], 'metric_id,label,category,unit,value,samples,definitions_version,window_from,window_to');
   assert.equal(lines.length, PR_METRICS_DEFINITIONS.length + 1);
+  for (const [id, value] of Object.entries({
+    wip_open: '1', aging_le_24h: '0', conflict_hotspot_files: '1',
+    fix_forward_count: '2', short_term_rework_files: '0', issue_waiting_human: '1.5', ai_task_cost: '',
+  })) {
+    assert.equal(lines.find(line => line.startsWith(id + ','))?.split(',')[4], value, id);
+  }
   for (const line of lines.slice(1)) {
     // Count RFC 4180 fields; every data row has the same nine columns.
     let fields = 1, quoted = false;
@@ -209,6 +228,7 @@ test('observability APIs: definitions/RBAC/cross-project isolation, compare/tren
   assert.equal(safe.observability.conflicts.hotspots_available, true);
   assert.equal('hotspots' in safe.observability.conflicts, false);
   assert.equal('oldest' in safe.observability.wip, false);
+  assert.equal('fix_forward_count' in safe.observability.quality_review, false);
   assert.equal('short_term_rework_files' in safe.observability.quality_review, false);
   assert.equal(typeof safe.observability.quality_review.short_term_rework_files_count, 'number');
   assert.equal('tasks' in safe.observability.ai_roi, false);

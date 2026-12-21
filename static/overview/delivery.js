@@ -84,6 +84,7 @@ const DELIVERY_OBS_TREND_METRICS = [
   { key: 'ttfr', label: '首次反馈 TTFR P50/P90', unit: 'hours', series: [{ field: 'ttfr_p50_hours', label: 'P50' }, { field: 'ttfr_p90_hours', label: 'P90' }] },
   { key: 'conflict', label: '冲突率', unit: 'pct', series: [{ field: 'conflict_ratio_pct', label: '开放冲突率' }, { field: 'ever_conflicted_rate_pct', label: '曾经冲突率' }] },
   { key: 'revert', label: '回退率（全部 PR）', unit: 'per_1k', series: [{ field: 'revert_rate_per_1k', label: '回退率（全部合入 PR）' }] },
+  { key: 'fix_forward', label: '回归修复', unit: 'count', series: [{ field: 'fix_forward_count', label: '修复归因数' }] },
   { key: 'bare_merge', label: '零审阅裸合率', unit: 'pct', series: [{ field: 'bare_merge_rate_pct', label: '裸合率' }] },
   { key: 'ci_pass', label: 'CI 首次通过率', unit: 'pct', series: [{ field: 'ci_first_pass_rate_pct', label: '首次通过率' }] },
   { key: 'ci_duration', label: 'CI 耗时 P50', unit: 'hours', series: [{ field: 'ci_duration_p50_hours', label: 'P50' }] },
@@ -106,6 +107,7 @@ const DELIVERY_COMPARE_LABEL_OVERRIDES = {
   // Backend compare maps revert_rate to funnel.human.revert_rate_per_1k, while the timeseries
   // revert_rate_per_1k counts all merged PRs; label the difference explicitly.
   revert_rate: '回退率（仅人类 PR）',
+  ai_task_cost: '单件成本（按类别和币种见 JSON）',
 };
 const DELIVERY_WAITING_LABELS = { conflict: '等待解冲', author: '等待作者', ci: '等待 CI', review: '等待审阅' };
 const DELIVERY_AGING_BUCKET_META = [
@@ -240,7 +242,9 @@ function renderDeliveryObsTrendSvg(points, metricKey) {
   }
 
   const minVal = Math.min(0, ...values);
-  const maxVal = Math.max(...values, minVal + 1);
+  // Count axes need integral steps even when a week has only one repair.
+  const peak = Math.max(...values, minVal + 1);
+  const maxVal = meta.unit === 'count' ? Math.ceil(peak / 3) * 3 : peak;
   const xOf = idx => (list.length > 1 ? padL + (plotW * idx) / (list.length - 1) : padL + plotW / 2);
   const yOf = val => padT + plotH - ((val - minVal) / (maxVal - minVal)) * plotH;
 
@@ -645,6 +649,11 @@ function deliveryAiReviewPanel(obs, state, onDrill) {
       'delivery-kv-sub',
     ));
   }
+  const categories = { issue_review: 'Issue 检视', pr_review: 'PR 检视', dev_pr: '自主开发', other: '其他' };
+  for (const task of obs.ai_roi?.tasks || []) {
+    const costs = task.avg_cost_by_currency.map(c => `${c.currency} ${c.amount.toFixed(2)}`).join(' / ');
+    panel.append(element('p', `${categories[task.category]} · ${task.tasks} 个任务 · 执行 P50 ${fmtDeliveryHours(task.p50_execution_hours)} · 平均单件成本 ${costs || '—'}`, 'delivery-kv-sub'));
+  }
   const actions = element('div', '', 'overview-item-actions');
   const drillBtn = button(state.drill?.kind === 'ai_findings' && state.drill?.loading ? '正在下钻…' : '下钻 AI 检视发现', () => onDrill('ai_findings'), 'quiet');
   drillBtn.dataset.testid = 'delivery-drill-ai-findings';
@@ -694,6 +703,7 @@ function deliveryRevertsPanel(snap, state, onDrill) {
       `近 7d 回退 ${q.reverts_7d_count ?? 0} 次（${fmtDeliveryPermille(q.reverts_7d_rate_per_1k)}） · 近 30d 回退 ${q.reverts_30d_count ?? 0} 次（${fmtDeliveryPermille(q.reverts_30d_rate_per_1k)}） · 近 30d 修复 ${q.fix_forward_30d_count ?? 0} 次`,
       'delivery-obs-main',
     ),
+    element('p', `所选窗口修复归因 ${snap.observability?.quality_review?.fix_forward_count ?? '—'} 次`, 'delivery-kv-sub'),
     element('p', '与回退归因同源；下钻仅展示 PR 编号、状态与归因元数据，不展示作者登录名或正文。', 'delivery-kv-sub'),
   );
   const actions = element('div', '', 'overview-item-actions');
@@ -1143,6 +1153,7 @@ function createDeliveryHealthDashboard({ repositoryId, initialData, initialWindo
       render();
     } catch (err) {
       dState.loading = false;
+      dState.window = dState.snapshot.window;
       dState.error = err;
       render();
     }
@@ -1461,6 +1472,9 @@ function createDeliveryHealthDashboard({ repositoryId, initialData, initialWindo
       winBar.append(btn);
     }
     ctrlWrap.append(winBar);
+    if (!dState.loading) {
+      ctrlWrap.append(deliveryExportControls(repositoryId, snap.full_name, snap.window, 'delivery', () => section.isConnected));
+    }
 
     const attrBtn = button(dState.showAttributions ? '收起归因核对' : '归因核对', () => {
       dState.showAttributions = !dState.showAttributions;
@@ -1763,7 +1777,7 @@ function createDeliveryHealthDashboard({ repositoryId, initialData, initialWindo
       const activeTrend = DELIVERY_OBS_TREND_METRICS.find(m => m.key === dState.trendMetric) || DELIVERY_OBS_TREND_METRICS[0];
       trendPanelHead.append(
         element('h4', '多指标趋势（近 12 周）', 'delivery-metric-title'),
-        element('span', '切换指标查看周级趋势；复用 overview 已返回的 180 天 timeseries，不新增聚合请求', 'delivery-kv-sub'),
+        element('span', '按周查看各项指标，空缺表示该周没有可用数据', 'delivery-kv-sub'),
       );
       const switchBar = element('div', '', 'overview-filter-bar delivery-trend-switch');
       for (const metric of DELIVERY_OBS_TREND_METRICS) {

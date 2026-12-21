@@ -423,7 +423,10 @@ const sampleObservability = {
     duration: { samples: 12, p50_hours: 0.5, p90_hours: 1.5 }, runs: 12,
     queue_exit_rate_pct: 5, queue_exit_available: true,
   },
-  ai_roi: { non_working_share_pct: 30, non_working_samples: 10, tasks: [] },
+  ai_roi: { non_working_share_pct: 30, non_working_samples: 10, tasks: [
+    { category: 'pr_review', tasks: 2, p50_execution_hours: 0.5,
+      avg_cost_by_currency: [{ currency: 'CNY', amount: 1.2 }, { currency: 'USD', amount: 0.4 }] },
+  ] },
   notes: [],
 };
 
@@ -514,6 +517,9 @@ test('delivery observability UI renders metric trend switcher, four-stage funnel
   assert.equal(trend.dataset.metric, 'revert');
   assert.match(trend.getAttribute('aria-label'), /回退率（全部 PR）/);
   assert.match(textOf(findByTestId(section, 'delivery-observability-panel')), /全部合入 PR/);
+  findByTestId(section, 'delivery-trend-metric-fix_forward').click();
+  assert.equal(findByTestId(section, 'delivery-observability-trend').dataset.metric, 'fix_forward');
+  assert.match(textOf(findByTestId(section, 'delivery-ai-review-observation')), /CNY 1.20 \/ USD 0.40/);
   assert.ok(calls.every(call => call.startsWith('GET /api/') === false), 'switching metrics stays client-side');
 });
 

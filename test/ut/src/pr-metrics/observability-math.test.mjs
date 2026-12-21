@@ -160,6 +160,9 @@ test('observability with empty data and missing timestamps reports zero/null wit
   assert.ok(!JSON.stringify(partial).includes('NaN'));
   assert.equal(observabilityMetricValue(empty, 'pr_opened').value, 0);
   assert.equal(observabilityMetricValue(empty, 'ttfr').value, null);
+  assert.equal(observabilityMetricValue(empty, 'conflict_hotspot_files').value, null);
+  assert.equal(observabilityMetricValue(empty, 'issue_waiting_human').value, null);
+  assert.equal(observabilityMetricValue(empty, 'fix_forward_count').value, 0);
   assert.equal(observabilityMetricValue(empty, 'unknown_metric').value, null);
 });
 

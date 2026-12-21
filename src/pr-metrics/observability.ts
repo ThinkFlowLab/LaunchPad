@@ -251,6 +251,18 @@ export async function computeDeliveryObservability(
        AND (m.state='open' OR m.merged_at >= ? OR m.closed_at >= ?)`,
     repositoryId, toIso, fromIso, fromIso,
   ));
+  // Match weekly attribution counts. Detection can be much later than the merge,
+  // so neither the 14-day rework limit nor the fixed 30-day quality card applies.
+  const fixForwardPromise = reads.start(fastGet(store,
+    `SELECT count(*) AS n
+     FROM pr_outcome_attributions a
+     INNER JOIN pr_lifecycle_metrics m
+       ON m.repository_id = a.repository_id AND m.pr_number = a.target_pr_number
+     WHERE a.repository_id=? AND a.outcome_kind='fix_forward' AND a.confidence != 'manual_dismissed'
+       AND m.state='merged' AND m.target_is_default_branch=1
+       AND a.detected_at >= ? AND a.detected_at <= ?`,
+    repositoryId, fromIso, toIso,
+  ));
   const reworkFilesPromise = reads.start(fastAll(store,
     `WITH targets AS (
        SELECT DISTINCT a.target_pr_number
@@ -785,6 +797,7 @@ export async function computeDeliveryObservability(
       formal_approved_rate_pct: pct(formalApproved, mergedDefault.length),
       human_approved_rate_pct: pct(humanApproved, mergedDefault.length),
       ai_approved_rate_pct: pct(aiApproved, mergedDefault.length),
+      fix_forward_count: Number((await reads.settle(fixForwardPromise))?.n ?? 0),
       short_term_rework_files: reworkFiles,
     },
     ai_review: {
@@ -951,15 +964,20 @@ export function observabilityMetricValue(obs: DeliveryObservability, metricId: s
     case 'closed_unmerged_rate': return { value: obs.funnel.closed_unmerged_rate_pct, samples: obs.funnel.opened };
     case 'net_backlog_change': return { value: obs.funnel.net_backlog_change, samples: null };
     case 'bot_pr_adoption_rate': return { value: obs.funnel.bot.adoption_rate_pct, samples: obs.funnel.bot.prs };
+    case 'wip_open': return { value: obs.wip.open_total, samples: null };
     case 'draft_to_ready': return { value: obs.dwell.draft_to_ready.p50_hours, samples: obs.dwell.draft_to_ready.samples };
     case 'ttfr': return { value: obs.dwell.ttfr.p50_hours, samples: obs.dwell.ttfr.samples };
     case 'review_to_approval': return { value: obs.dwell.review_to_approval.p50_hours, samples: obs.dwell.review_to_approval.samples };
     case 'approval_to_merge': return { value: obs.dwell.approval_to_merge.p50_hours, samples: obs.dwell.approval_to_merge.samples };
     case 'changes_requested_rate': return { value: obs.dwell.changes_requested_rate_pct, samples: obs.dwell.changes_requested_samples };
+    case 'aging_le_24h': return { value: obs.wip.aging_buckets.lt_24h, samples: obs.wip.non_draft };
     case 'open_conflict_rate': return { value: obs.conflicts.open_conflict_ratio_pct, samples: obs.conflicts.open_non_draft };
     case 'ever_conflicted_rate': return { value: obs.conflicts.ever_conflicted_rate_pct, samples: obs.conflicts.ever_conflicted_merged_samples };
     case 'conflict_resolutions': return { value: obs.conflicts.resolution_count.p50, samples: obs.conflicts.resolution_count.samples };
+    case 'conflict_hotspot_files': return { value: obs.conflicts.hotspots_available ? obs.conflicts.hotspots.length : null, samples: null };
     case 'revert_rate': return { value: obs.funnel.human.revert_rate_per_1k, samples: obs.funnel.human.merged };
+    case 'fix_forward_count': return { value: obs.quality_review.fix_forward_count, samples: null };
+    case 'short_term_rework_files': return { value: obs.quality_review.short_term_rework_files.length, samples: null };
     case 'review_coverage_rate': return { value: obs.quality_review.review_coverage_rate_pct, samples: obs.quality_review.merged_default_samples };
     case 'bare_merge_rate': return { value: obs.quality_review.bare_merge_rate_pct, samples: obs.quality_review.merged_default_samples };
     case 'ai_finding_resolution_rate': return { value: obs.ai_review.resolution_rate_pct, samples: obs.ai_review.findings_total };
@@ -969,10 +987,13 @@ export function observabilityMetricValue(obs: DeliveryObservability, metricId: s
     case 'issue_ttfr': return { value: obs.issues.ttfr.p50_hours, samples: obs.issues.ttfr.samples };
     case 'issue_close_cycle': return { value: obs.issues.close_cycle.p50_hours, samples: obs.issues.close_cycle.samples };
     case 'issue_lead_time': return { value: obs.issues.lead_time.p50_hours, samples: obs.issues.lead_time.samples };
+    case 'issue_waiting_human': return { value: obs.issues.waiting_human_avg_hours, samples: null };
     case 'ci_first_pass_rate': return { value: obs.ci_gate.first_pass_rate_pct, samples: obs.ci_gate.runs };
     case 'ci_rerun_waste_rate': return { value: obs.ci_gate.rerun_waste_rate_pct, samples: obs.ci_gate.runs };
     case 'ci_duration': return { value: obs.ci_gate.duration.p50_hours, samples: obs.ci_gate.duration.samples };
     case 'ai_non_working_share': return { value: obs.ai_roi.non_working_share_pct, samples: obs.ai_roi.non_working_samples };
+    // No currency column in the scalar format. Keep each category and currency in JSON.
+    case 'ai_task_cost':
     default: return { value: null, samples: null };
   }
 }
