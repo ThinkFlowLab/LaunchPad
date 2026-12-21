@@ -8,11 +8,7 @@ const scripts = [
   'static/app/boot.js',
   'static/app/api.js',
   'static/app/addresses.js',
-  'static/views/status-text.js',
-  'static/views/widgets.js',
-  'static/views/task-session.js',
-  'static/views/task-cards.js',
-  'static/views/task-records.js',
+  'static/views.js',
   'static/workspace.js',
 ];
 

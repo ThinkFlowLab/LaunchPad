@@ -6,6 +6,7 @@
  * views/save-bar.js
  * views/prompt-reader.js
  * views/task-session.js
+ * views/task-detail.js
  * views/timeline.js
  * views/task-records.js
  * views/task-cards.js

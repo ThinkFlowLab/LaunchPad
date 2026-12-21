@@ -6,8 +6,7 @@ import { loadConsole } from '../../fixtures/console-page.mjs';
 // "automatically continues when any result arrives". The summary now names each child's status, error code and recovery.
 // The aggregate cause and settings destination must come from each child's failure cause (status + error code), so a
 // model/repository wait never opens the wrong settings page and disagreeing children fall back to the child entries.
-const scripts = ['static/app/states.js', 'static/app/state.js', 'static/app/api.js', 'static/app/addresses.js', 'static/views/status-text.js',
-  'static/views/widgets.js', 'static/views/task-session.js', 'static/views/task-records.js'];
+const scripts = ['static/app/states.js', 'static/app/state.js', 'static/app/api.js', 'static/app/addresses.js', 'static/views.js'];
 const child = (id, status, error_code, recovery) => ({ id, status, error_code, recovery });
 const task = (blocked, error_cause = null) => ({
   id: 'parent', repository_id: '101', status: 'waiting_coordination', error_code: 'task_children_pending',
@@ -108,7 +107,7 @@ test('#1285: the progress sentence keeps only the short aggregate label while th
 describe('task-goal-text', () => {
   // #1106: a review task's goal quotes the pull request body. The task view kept it on one line and showed the bot's hidden
   // `<!-- dept-bot:… -->` marker, which GitHub never shows. The goal now keeps its line breaks and leaves HTML comments out.
-  const scripts = ['static/app/state.js', 'static/app/api.js', 'static/views/status-text.js', 'static/views/widgets.js', 'static/views/task-session.js'];
+  const scripts = ['static/app/state.js', 'static/app/api.js', 'static/views.js'];
 
   test('#1106: the task goal keeps its line breaks and leaves out HTML comments such as the bot markers', () => {
     const page = loadConsole(scripts, async () => [200, {}]);
@@ -130,8 +129,6 @@ describe('task-goal-text', () => {
 describe('task-preemption-status', () => {
   // #476: a task preempted by a higher priority one is queued again, keeps its queue ticket and does not spend an attempt.
   // The console must explain that instead of showing a bare error code (or the generic queue line) as the reason.
-  const scripts = ['static/app/states.js', 'static/app/state.js', 'static/app/api.js', 'static/app/addresses.js', 'static/views/status-text.js',
-    'static/views/widgets.js', 'static/views/task-session.js', 'static/views/task-records.js'];
   const preempted = caption => ({ id: 'task-1', repository_id: '101', status: 'queued', error_code: 'preempted_by_priority', queue_seq: 12,
     summary: 'Docs task', error_detail: caption, error_cause: { cause: 'task_changed', label: '任务条件已变化', action: caption, automatic: true } });
 
