@@ -32,6 +32,7 @@ import {
   eventSubscriptionToolNames,
   eventSubscriptionTools,
   executeTaskSubscriptionTool,
+  hasActiveEventSubscriptions,
   taskEventSubscriptionContext,
 } from './event-subscriptions.js';
 import { grantedTaskWrite, postReviewTool, rerunFailedRunTool, taskGithubWrite, validateReviewDelivery, publishReviewDelivery } from './github-write.js';
@@ -1745,6 +1746,12 @@ export async function runRequest(
         await refreshGrants();
         beforeRole = refreshGrants;
         const effective = () => writesNow;
+        const waitBeforeDelivery = async () => {
+          if (!await hasActiveEventSubscriptions(store, task.id)) return;
+          await traceEvent(store, task.id, 'event_delivery_deferred', {}, spaces.runId, 'framework');
+          store.audit('framework', 'task.event_delivery_deferred', task.id, task.repository_id);
+          stop('event_subscription_pending', 'waiting_event', '仍有未完成的事件订阅，暂停交付并释放执行槽。');
+        };
         const offeredNow = (name: string) =>
           name === 'submit_report'
             ? true
@@ -1897,6 +1904,7 @@ export async function runRequest(
             name: generic ? (effective().includes('review') && !effective().includes('pull_request') ? 'post_review' : 'submit_report') : 'submit_delivery',
             ...(generic ? { names: ['submit_report', 'post_review'] } : {}),
             validate: async (value: any, name?: string) => {
+              await waitBeforeDelivery();
               if (generic && name === 'post_review') {
                 // One rule with the review grant (#1540): never granted, above the ceiling, or above a source's tier.
                 const notHeld = (await effectiveWrites(store, task)).includes('review') ? null : await heldWriteRefusal(store, task, 'review');
@@ -2140,6 +2148,7 @@ export async function runRequest(
             return result;
           },
           validate: async content => {
+            await waitBeforeDelivery();
             let value;
             try {
               value = JSON.parse(content.replace(/^```(?:json)?\s*|\s*```$/g, ''));
@@ -2149,6 +2158,7 @@ export async function runRequest(
             return validateReport(value);
           },
         }, async (result, nominationCtx) => {
+          await waitBeforeDelivery();
           const liveWrites = generic ? await effectiveWrites(store, task) : [];
           const contract = (await records.get(task.id)).contract;
           if (generic && contract?.endpoint === 'review' && liveWrites.includes('review') && !liveWrites.includes('pull_request') && result.delivery !== 'review') {

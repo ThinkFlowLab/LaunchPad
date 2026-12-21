@@ -5,7 +5,7 @@ export const codeActions: Record<string,string> = {
   obsolete_closed:'Issue 或 PR（或这个任务来源的那个）已关闭或合入，任务已自动移出待处理，无需处理。原来的失败保留在时间线里；仍需要时可以点「重试」。',
   obsolete_expired:'这是很久以前因平台或临时原因（限流、服务不可用、上下文或响应超限、运行异常等）留下的失败，之后没有新的动静，已自动移出待处理，无需处理。原来的失败保留在时间线里；仍需要时可以点「重试」。',
   task_children_pending:'正在等待子任务返回；任一结果到达后由父任务 Manager 自动继续协调，无需人工重试。',
-  event_subscription_pending:'正在等待已订阅的仓库事件触发；匹配事件到达或到达超时时间后任务会自动唤醒继续执行，期间不占用并发名额，无需人工重试。',
+  event_subscription_pending:'正在等待事件或定时唤醒。事件匹配或到达约定时间后任务会自动继续，期间不占用并发名额，无需人工重试。',
   preempted_by_priority:'有更高优先级的任务占用了这个仓库的并发名额，本任务已回到原来的排队位置，保留已完成的进度与工作区，也不消耗重试次数；并发名额空出后会自动继续，无需处理。',
   // #1463: a safe shutdown before a version update saved the run at a safe point; the new version continues it.
   maintenance_paused:'系统更新前在安全点暂停，工作区、会话和已完成的工具结果都已保留；新版本启动后自动从暂停处继续，无需处理。',

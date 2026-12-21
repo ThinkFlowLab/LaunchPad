@@ -67,7 +67,9 @@ const notifyWake = () => {
 export const terminalStatuses = ['succeeded', 'pr_opened', 'completed', 'cancelled', 'superseded', 'failed'];
 const defaultTimeoutSeconds = 1800;
 const minTimeoutSeconds = 5;
-const maxTimeoutSeconds = 86400;
+const maxTimeoutSeconds = 7 * 86400;
+const minTimerSeconds = 300;
+const maxConsecutiveTimers = 3;
 const maxActivePerTask = 10;
 const completionDefaultEvents = new Set(['workflow_run', 'workflow_job', 'check_suite', 'check_run']);
 
@@ -96,11 +98,11 @@ const hintProperties: Record<string, unknown> = {
 export const eventSubscriptionTools = [
   fn(
     'subscribe_event',
-    'Register a lightweight repository webhook subscription for this task and (by default) release the current execution slot until a matching GitHub webhook arrives or timeout_seconds elapses. Use this instead of sleeping or polling after starting a workflow, rerunning CI, or waiting for a PR/comment/check update. Hints are optional and loose: exact matches wake the task directly; if a webhook misses the filter fields while active subscriptions exist, the project Manager can still match and continue your task; if timeout_seconds expires first, the task wakes with wake_reason="timeout" so you can inspect current state via github_read / read_job_log.',
+    `Wait without polling. A matching webhook or timeout resumes this task. The Manager may route near matches. Use events:[] with only note and timeout_seconds for a one-shot timer (minimum ${minTimerSeconds}s, at most ${maxConsecutiveTimers} consecutive timer wakes). Active waits block final delivery until resolved or cancelled.`,
     {
       events: {
         type: 'array',
-        minItems: 1,
+        minItems: 0,
         maxItems: 10,
         items: { type: 'string', maxLength: 80 },
         description: 'Coarse GitHub webhook event types to watch, such as ["workflow_run"], ["check_suite", "check_run"], ["pull_request"], ["issue_comment"], ["issues"], ["push"], ["deployment_status"], or ["status"].',
@@ -337,7 +339,9 @@ export async function taskEventSubscriptionContext(store: Store, taskId: string)
   const timedOut = latest?.wake_reason === 'timeout';
   const scheduled = latest?.wake_reason === 'scheduled';
   return {
-    instruction: scheduled
+    instruction: scheduled && latest.hints?.agent_timer === true
+      ? 'Your one-shot timer fired. Read the wakeup note and verify current state before continuing.'
+      : scheduled
       ? 'A scheduled wakeup arranged by a person woke this task at the arranged time. Inspect the current state of the work (CI, pull request, discussion) before deciding how to continue; do not assume anything changed while it waited.'
       : timedOut
       ? 'One or more event subscriptions timed out before a matching webhook arrived. Do not assume the external workflow or action succeeded or failed: use github_read and read_job_log to inspect the actual current state on GitHub, then decide whether to subscribe again, retry, or finish and report.'
@@ -392,8 +396,8 @@ export async function executeTaskSubscriptionTool(
   if (Object.keys(args).some(k => !allowedKeys.has(k))) {
     return { error: 'invalid_arguments', detail: 'Unsupported field in subscribe_event.' };
   }
-  if (!Array.isArray(args.events) || args.events.length < 1 || args.events.length > 10) {
-    return { error: 'invalid_arguments', detail: 'events must be a non-empty array of 1..10 GitHub webhook event names.' };
+  if (!Array.isArray(args.events) || args.events.length > 10) {
+    return { error: 'invalid_arguments', detail: 'events must be an array of up to 10 GitHub webhook event names.' };
   }
   const events: string[] = [];
   for (const rawEvent of args.events) {
@@ -424,6 +428,15 @@ export async function executeTaskSubscriptionTool(
   }
   const releaseSlot = args.release_slot !== false;
 
+  const timer = events.length === 0;
+  if (timer) {
+    if (!note || !releaseSlot || !Number.isSafeInteger(args.timeout_seconds) || timeoutSeconds < minTimerSeconds ||
+        Object.keys(args).some(key => !['events', 'note', 'timeout_seconds', 'release_slot'].includes(key))) {
+      return { error: 'invalid_arguments', detail: `A timer needs a note, timeout_seconds >= ${minTimerSeconds}, no filters and immediate slot release.` };
+    }
+    Object.assign(hints, { scheduled: true, agent_timer: true, previous_status: 'paused' });
+  }
+
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
   const timeoutAt = nowMs + timeoutSeconds * 1000;
@@ -433,12 +446,26 @@ export async function executeTaskSubscriptionTool(
 
   // The task's row is locked first: two subscribe calls of one task count each other against the limit.
   const created: { error: string; detail: string } | { row: EventSubscriptionView; replayed: boolean; trace: Record<string, unknown> | null } = await store.pg.transaction(async sql => {
-    const [owner] = await sql`SELECT id FROM tasks WHERE id=${String(task.id)} FOR UPDATE`;
+    const [owner] = await sql`SELECT id, status, input, claim_token FROM tasks WHERE id=${String(task.id)} FOR UPDATE`;
     if (!owner) return { error: 'task_not_found', detail: 'The task no longer exists.' };
+    if (timer) {
+      if (owner.status !== 'running' || (task.claim_token && task.claim_token !== owner.claim_token)) {
+        return { error: 'task_not_running', detail: 'Only the current running task may set a timer.' };
+      }
+      if ((await scheduledWakeups(store, String(task.id), sql)).length) {
+        return { error: 'timer_exists', detail: 'A timer is already active.' };
+      }
+      const history = taskInput(store, owner.input).event_wakeups;
+      if (Array.isArray(history) && history.length >= maxConsecutiveTimers &&
+          history.slice(-maxConsecutiveTimers).every(w => w?.wake_reason === 'scheduled' && w.hints?.agent_timer === true)) {
+        return { error: 'timer_limit', detail: 'Consecutive timer limit reached. Wait for a real event or report your progress.' };
+      }
+    }
     const [duplicate] = views(await sql`SELECT * FROM event_subscriptions WHERE task_id=${String(task.id)} AND state='active'
       AND events=${eventsJson} AND hints=${hintsJson} AND note=${note} ORDER BY seq LIMIT 1`);
     if (duplicate) {
       await sql`UPDATE event_subscriptions SET timeout_at=${timeoutAt}, updated_at=${new Date(nowMs)} WHERE id=${duplicate.id}`;
+      store.audit(actor, 'task.event_subscribed', duplicate.id, String(task.repository_id));
       const trace = releaseSlot
         ? {
             subscription_id: duplicate.id,
@@ -470,6 +497,7 @@ export async function executeTaskSubscriptionTool(
       timeout_at: new Date(timeoutAt).toISOString(),
       release_slot: releaseSlot,
     };
+    store.audit(actor, 'task.event_subscribed', id, String(task.repository_id));
     return { row: saved!, replayed: false, trace };
   });
 
@@ -980,6 +1008,7 @@ function wakeTaskFromSubscription(
     try { input = taskInput(store, task.input); } catch { input = {}; }
     const existingWakeups = Array.isArray(input.event_wakeups) ? input.event_wakeups : [];
     const nextWakeups = [...existingWakeups, wakeup].slice(-20);
+    store.audit('framework', 'task.event_woken', wakeup.subscription_id, String(task.repository_id));
     await updateTask(store, taskId, { input: await storedInput(store, { ...input, event_wakeups: nextWakeups }, String(task.repository_id)), updated_at: wakeup.woken_at });
 
     await traceEvent(

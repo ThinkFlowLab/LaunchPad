@@ -25,7 +25,7 @@ import {
   resumeExpiredEventSubscriptions,
   taskEventSubscriptionsDetail,
 } from '../../../../dist/tasks/event-subscriptions.js';
-import { copyAll, copyGet } from '../../../fixtures/identity-copies.mjs';
+import { auditAll, copyAll, copyGet } from '../../../fixtures/identity-copies.mjs';
 
 // Exercise the real Manager dispatch loop for subscription fallback checks.
 configureDispatch(null);
@@ -614,4 +614,77 @@ test('subscription cancel, terminal task trigger, retention pruning and deletePr
   // Project deletion handles non-empty event_subscriptions without FK constraint errors
   await removeProjectRecords(f.h.store, '101', { files: false });
   assert.equal(copyGet(f.h.store, "SELECT count(*) AS n FROM event_subscriptions WHERE repository_id='101'").n, 0);
+});
+
+function waitCall(id, name, args) {
+  return { role: 'assistant', content: null, tool_calls: [
+    { id, type: 'function', function: { name, arguments: JSON.stringify(args) } },
+  ] };
+}
+
+const waitReport = { summary: 'Inspected the result', artifacts: [], evidence: [{ source: 'index.mjs', result: 'ok' }] };
+const waitRequest = {
+  request: 'Check the result after waiting', executor_role: 'test',
+  contract: { goal: 'Wait and check', scope: ['index.mjs'], criteria: ['Check result'], endpoint: 'report' },
+};
+
+test('agent one-shot timer releases the slot, restores the memo once and bounds consecutive waits (#196)', async t => {
+  const turns = [];
+  const f = await createSubscriptionFixture(t, async body => {
+    const prompt = JSON.parse(body.messages.findLast(m => m.role === 'user').content);
+    turns.push(prompt.event_subscriptions);
+    if (turns.length === 5) return waitCall('done', 'submit_report', waitReport);
+    return waitCall('timer_' + turns.length, 'subscribe_event', { events: [], note: 'Inspect run ' + turns.length, timeout_seconds: 90000 });
+  });
+  const taskId = await f.createTask(waitRequest);
+  const store = f.h.store;
+  for (let i = 1; i <= 3; i++) {
+    await f.waitFor(taskId, 'waiting_event', true);
+    const [sub] = await taskEventSubscriptionsDetail(store, taskId);
+    assert.deepEqual(sub.events, []);
+    assert.equal(sub.hints.agent_timer, true);
+    assert.equal(sub.note, 'Inspect run ' + i);
+    const sweep = now => resumeExpiredEventSubscriptions(store, id => f.engine.active.has(id), now);
+    assert.deepEqual(await sweep(sub.timeout_at - 1), []);
+    assert.equal(turns.length, i);
+    assert.deepEqual(await sweep(sub.timeout_at), [taskId]);
+    assert.deepEqual(await sweep(sub.timeout_at), []);
+  }
+  await f.waitFor(taskId, 'completed');
+  assert.equal(turns.length, 5);
+  assert.equal(turns[3].wakeups.at(-1).wake_reason, 'scheduled');
+  assert.equal(turns[3].wakeups.at(-1).note, 'Inspect run 3');
+  assert.match(turns[3].instruction, /one-shot/);
+  assert.equal((await taskEventSubscriptionsDetail(store, taskId)).length, 3);
+  assert.equal((await auditAll(store, "SELECT action FROM audit WHERE action='task.event_woken'")).length, 3);
+});
+
+test('one-shot timers reject short or implicit waits, filters, empty notes and retained slots (#196)', async t => {
+  const f = await createSubscriptionFixture(t, async () => ({ role: 'assistant', content: '{}' }));
+  const args = { events: [], note: 'Check CI', timeout_seconds: 300 };
+  for (const patch of [{ timeout_seconds: 299 }, { timeout_seconds: undefined }, { timeout_seconds: 604801 },
+    { note: ' ' }, { release_slot: false }, { hints: { scheduled: true } }, { action: 'opened' }]) {
+    const result = await executeTaskSubscriptionTool(f.h.store, {}, 'subscribe_event', { ...args, ...patch });
+    assert.equal(result.error, 'invalid_arguments');
+  }
+});
+
+test('an unfinished listener defers early delivery until the deadline (#196)', async t => {
+  let calls = 0;
+  const f = await createSubscriptionFixture(t, async () => {
+    if (++calls === 1) return waitCall('watch', 'subscribe_event', {
+      events: ['workflow_run'], run_id: 7001, note: 'Check the outcome', timeout_seconds: 3600, release_slot: false,
+    });
+    return waitCall('report_' + calls, 'submit_report', waitReport);
+  });
+  const taskId = await f.createTask(waitRequest);
+  await f.waitFor(taskId, 'waiting_event', true);
+  assert.equal(calls, 2);
+  const store = f.h.store;
+  const [sub] = await taskEventSubscriptionsDetail(store, taskId);
+  assert.equal(sub.state, 'active');
+  assert.equal(copyAll(store, "SELECT data FROM task_history WHERE task_id=? AND type='event_delivery_deferred'", taskId).length, 1);
+  assert.deepEqual(await resumeExpiredEventSubscriptions(store, () => false, sub.timeout_at), [taskId]);
+  await f.waitFor(taskId, 'completed');
+  assert.equal(calls, 3);
 });
