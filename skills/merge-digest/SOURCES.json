@@ -1,0 +1,10 @@
+{
+  "repository": "https://github.com/ThinkFlowLab/LaunchPad",
+  "revision": "8a3517bfbe6a102372e5398810d31737027a75ea",
+  "license": "Apache-2.0",
+  "references": [
+    "src/github/open-prs.ts",
+    "src/personal-delegates/feishu-merge.ts"
+  ],
+  "adaptation": "Original built-in skill authored for LaunchPad's periodic open-PR merge digest and Feishu interactive personal PR merge confirmation flow."
+}

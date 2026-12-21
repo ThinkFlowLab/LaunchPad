@@ -50,6 +50,11 @@ import { RecentToolTracker } from '../feedback/snapshot.js';
 import { sshAccess, toAssistantSshTarget, type AssistantSshProvider, type SshGrantPayload } from '../projects/ssh-access.js';
 import { groupSystemPrompt } from './service-prompt.js';
 import { computerTool, listChatMembers, offered, serviceTools } from './service-tool-catalog.js';
+import { LIST_OPEN_PULL_REQUESTS_TOOL_NAME } from '../github/open-prs.js';
+import {
+  executePreparePersonalPrMerge,
+  PREPARE_PERSONAL_PR_MERGE_TOOL_NAME,
+} from '../personal-delegates/feishu-merge.js';
 import { channelAll, channelGet, channelRun, channelTransaction } from './repo.js';
 import { registeredProject } from '../projects/registry.js';
 
@@ -66,6 +71,7 @@ export const READ_ONLY_GROUP_SUBSCRIPTION_TOOLS: ReadonlySet<string> = new Set([
   'github_read',
   'github_search',
   'read_job_log',
+  LIST_OPEN_PULL_REQUESTS_TOOL_NAME,
   'list_project_tasks',
   'read_project_task',
   'management_query',
@@ -148,6 +154,8 @@ export class ChannelServiceSessions {
   schedules?: Pick<ChannelSchedules, 'conversation'>;
   /** The chat event subscriptions service (#159), set by the channel service that owns both. */
   eventSubscriptions?: Pick<ChannelEventSubscriptions, 'conversation'>;
+  /** Sends a platform-managed interactive card directly to this Feishu chat (e.g. personal PR merge confirmation). */
+  deliverDirectCard?: (chat: Row, card: Json, idempotencyKey: string) => Promise<void>;
   private stopped = false;
   readonly own: OwnTasks;
   constructor(readonly store: Store, readonly bindings: ChannelServiceBindings, readonly ledger: ChannelLedger, readonly management: ManagementService, readonly githubUrl?: string, readonly media?: ChannelMedia, readonly origin = '') {
@@ -610,7 +618,26 @@ export class ChannelServiceSessions {
           return await (write?this.management.submit(actor,{...scoped,idempotency_key:digest(chat.id+':'+turn.source_message+':'+key),source_conversation:chat.id,source_message:'feishu:'+turn.source_message} as any)
             :this.management.query(actor,scoped));
         }
-        if (['github_read', 'github_search', 'read_job_log'].includes(name)) return await github(name, input);
+        if (['github_read', 'github_search', 'read_job_log', LIST_OPEN_PULL_REQUESTS_TOOL_NAME].includes(name)) return await github(name, input);
+        if (name === PREPARE_PERSONAL_PR_MERGE_TOOL_NAME) {
+          if (readOnlyTurn || ownTaskId) return { error: 'tool_not_allowed' };
+          return await executePreparePersonalPrMerge({
+            store: this.store,
+            connectorId: String(chat.connector_id),
+            connectorAppId: String(chat.app_id),
+            chatId: String(chat.chat_id),
+            actorOpenId: turn.event?.actor_id ? String(turn.event.actor_id) : null,
+            actorTenant: turn.event?.actor_tenant ? String(turn.event.actor_tenant) : null,
+            resolveRepository: selected => {
+              const project = this.bindings.project(binding, selected);
+              if (!project) return fail(403, 'repository_out_of_scope');
+              return registeredProject(this.store, project.id)!;
+            },
+            deliverCard: this.deliverDirectCard ? (card, idem) => this.deliverDirectCard!(chat, card, idem) : undefined,
+            githubUrl: this.githubUrl,
+            consoleOrigin: this.origin || undefined,
+          }, input);
+        }
         if (name === 'github_write') return await write(input);
         if (ownTaskNames.includes(name)) return ownHost ? await this.own.invoke(name, input, ownHost) : { error: 'tool_not_allowed' };
         if (name === conversationScheduleName) return this.schedules ? this.schedules.conversation(chat.id, { binding: binding.id }, input) : { error: 'tool_not_allowed' };

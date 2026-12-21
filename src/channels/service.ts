@@ -25,6 +25,7 @@ import { ChannelServiceSessions } from './service-session.js';
 import { ChannelTopicSummarizer } from './topic-summaries.js';
 import { ChannelSchedules } from './schedules.js';
 import { ChannelEventSubscriptions } from './event-subscriptions.js';
+import { handlePersonalMergeCardCallback } from '../personal-delegates/feishu-merge.js';
 import { deliveryWeeklyReportTargetError, getDeliveryWeeklyReportSettings } from '../pr-metrics/weekly-report-storage.js';
 import { currentRoleConfiguration } from '../roles/definition.js';
 import { assertManagedExecution, taskAuthorizationFence } from '../tasks/management.js';
@@ -209,6 +210,17 @@ export class ChannelService {
     // the management assistant for the owner of the private chat its conversation belongs to and any manageable bound groups.
     this.serviceSessions.schedules = this.schedules;
     this.serviceSessions.eventSubscriptions = this.eventSubscriptions;
+    this.serviceSessions.deliverDirectCard = async (chat, card, idempotencyKey) => {
+      const c = await channelGet(store, 'SELECT * FROM channel_connectors WHERE id=? AND enabled=1', chat.connector_id);
+      if (!c) return fail(409, 'channel_connector_inactive');
+      const adapter = await this.adapter(c);
+      await adapter.send({
+        receive_id: String(chat.chat_id),
+        receive_id_type: 'chat_id',
+        content: card,
+        message_type: 'interactive',
+      }, idempotencyKey);
+    };
     // Tasks a group delegated are linked to it when created, and stop once that group may no longer delegate there.
     this.employees.bindingGuard = origin => this.serviceBindings.guardTask(origin);
     // Tasks the management assistant creates in a private chat report back to that chat (#844).
@@ -280,6 +292,37 @@ export class ChannelService {
       if(actor.channel==='web')return;
       const chat=await personalChat(conversation);if(!chat||chat.chat_type!=='p2p')return;
       return new FeishuCardTurn(this.options.origin??'',clean,replyTarget);
+    };
+    management.personalMerge=async(actor,conversation,input)=>{
+      const source=String(input.source_message??'');
+      let chat: Row | undefined;
+      if(source.startsWith('schedule:')){
+        chat=await channelGet(store, "SELECT h.* FROM channel_schedule_runs r JOIN channel_schedules s ON s.id=r.schedule_id JOIN channel_chats h ON h.id=s.chat_id WHERE r.id=? AND s.kind='personal'",source.slice(9));
+      }else if(actor.channel!=='web'){
+        chat=await personalChat(conversation);
+      }
+      if(!chat||chat.chat_type!=='p2p')return undefined;
+      const connector=await channelGet(store, 'SELECT * FROM channel_connectors WHERE id=? AND enabled=1', chat.connector_id);
+      if(!connector)return undefined;
+      const actorOpenId=chat.actor_id?String(chat.actor_id):null;
+      const actorTenant=chat.installation_tenant?String(chat.installation_tenant):null;
+      return {
+        connectorId:String(connector.id),
+        connectorAppId:String(connector.app_id),
+        chatId:String(chat.chat_id),
+        actorOpenId,
+        actorTenant,
+        consoleOrigin:this.options.origin??null,
+        deliverCard:async(card,idempotencyKey)=>{
+          const adapter=await this.adapter(connector);
+          await adapter.send({
+            receive_id:actorOpenId||String(chat!.chat_id),
+            receive_id_type:actorOpenId?'open_id':'chat_id',
+            content:card,
+            message_type:'interactive',
+          },idempotencyKey);
+        },
+      };
     };
     management.sourceContext=async(conversation,context)=>{
       const chat=await personalChat(conversation);if(!chat)return context;
@@ -898,6 +941,20 @@ export class ChannelService {
     const action = event.card_action!;
     if (action.card_id?.startsWith('binding:') && action.act === 'unlink') {
       return await this.handleBindingUnlinkCardAction(c, event, action.card_id.slice('binding:'.length));
+    }
+    if (action.card_id?.startsWith('pmerge:') && action.act === 'confirm') {
+      const previous = await this.findInboxDuplicate(String(c.id), event.event_id, 'card:' + event.event_id);
+      if (previous) return { toast: { type: 'info', content: '操作已处理' } };
+      const ticketId = action.card_id.slice('pmerge:'.length);
+      const outcome = await handlePersonalMergeCardCallback(this.store, c, event, ticketId, {
+        githubUrl: this.options.githubUrl,
+        consoleOrigin: this.options.origin ?? null,
+      });
+      const id = randomId();
+      await channelRun(this.store, "INSERT OR IGNORE INTO channel_inbox(id,connector_id,event_id,dedup_key,payload,state,created_at) VALUES(?,?,?,?,?,'completed',?)",
+        id, c.id, event.event_id, 'card:' + event.event_id, this.store.secrets.seal(event, 'channel-event:' + id), Date.now());
+      await channelRun(this.store, 'UPDATE channel_connectors SET last_received_at=?,last_error=NULL WHERE id=?', Date.now(), c.id);
+      return outcome;
     }
     const cardRow = await this.cards.get(action.card_id!, c.id);
     const toast = (type: 'info' | 'success' | 'warning' | 'error', content: string) => ({ toast: { type, content } });

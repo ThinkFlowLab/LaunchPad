@@ -71,6 +71,19 @@
       "service_roles": [
         "management-assistant"
       ]
+    },
+    {
+      "id": "merge-digest",
+      "name": "待合入 PR 汇总与交互合入",
+      "description": "面向管理助手与飞书群聊助手的定期 PR 合入汇总（list_open_pull_requests + 无匹配静默）及飞书个人权限确认合入指引。",
+      "skills": [
+        "merge-digest"
+      ],
+      "default_roles": [],
+      "service_roles": [
+        "management-assistant",
+        "group-assistant"
+      ]
     }
   ]
 }

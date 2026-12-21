@@ -122,7 +122,7 @@ for (const width of [1440, 390]) test(`maintainer binds a group to the repositor
     await page.getByRole('button', { name: '保存群聊助手', exact: true }).click();
     await expect(binding).toContainText('联网搜索与网页读取 关闭');
     expect((await channelGet(h.store, 'SELECT web_search FROM channel_service_bindings')).web_search).toBe(0);
-    expect(JSON.parse((await channelGet(h.store, 'SELECT skill_ids FROM channel_service_bindings')).skill_ids)).toEqual(['layered-ci-gates', 'feishu-cards']);
+    expect(JSON.parse((await channelGet(h.store, 'SELECT skill_ids FROM channel_service_bindings')).skill_ids)).toEqual(['layered-ci-gates', 'feishu-cards', 'merge-digest']);
     await expect(binding).toContainText('GitHub 写入「可合并」（fixture/project-101 按上限「可提 Issue」）；不读 Contents');
     await expect(binding).toContainText('项目任务 完全可读写');
     await expect(binding).toContainText('平台 项目共享知识 读写');

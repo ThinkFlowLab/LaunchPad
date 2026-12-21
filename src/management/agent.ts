@@ -40,6 +40,12 @@ import { startRequestsName, startRequestsTool } from './onboarding-requests.js';
 import { makeReadSkillTool, parseStoredServiceSkillIds, readSkill, readSkillName, resolveServiceRoleSkills } from '../service-roles/skills.js';
 import { materializeSkillSet, NATIVE_SKILL_HARNESSES, resolveSkillStoreRoot, serviceSkillScope } from '../roles/skill-store.js';
 import { feishuCardToolName, FeishuCardTurn, makeFeishuCardTool } from '../channels/cards.js';
+import { LIST_OPEN_PULL_REQUESTS_TOOL_NAME } from '../github/open-prs.js';
+import {
+  executePreparePersonalPrMerge,
+  PREPARE_PERSONAL_PR_MERGE_TOOL_NAME,
+  preparePersonalPrMergeTool,
+} from '../personal-delegates/feishu-merge.js';
 import { formatReplyTargetObservation, replyTargetTool, replyTargetToolName, type ReplyTargetTurn, type ResolvedReplyTarget } from '../channels/reply-target.js';
 import { sameRepositoryName } from './repository-name.js';
 import { managementTurnStates, messageEvents, messagesChanged, setMessageState } from './repo.js';
@@ -81,6 +87,7 @@ export const READ_ONLY_MANAGEMENT_SUBSCRIPTION_TOOLS:ReadonlySet<string>=new Set
   'github_read',
   'github_search',
   'read_job_log',
+  LIST_OPEN_PULL_REQUESTS_TOOL_NAME,
   readSkillName,
   feishuCardToolName,
   ...ownTaskNames,
@@ -110,6 +117,8 @@ export class ManagementAgent {
   conversationSubscriptions?:(actor:ActorContext,conversation:string)=>ScheduleTool|undefined|Promise<ScheduleTool|undefined>;
   // Feishu Card JSON 2.0 staging for Feishu private chats and personal timers (#1219); none for Web console conversations.
   feishuCard?:(actor:ActorContext,conversation:string,input:Json,clean:(value:string)=>string,replyTarget?:ReplyTargetTurn)=>FeishuCardTurn|undefined|Promise<FeishuCardTurn|undefined>;
+  // Interactive personal PR merge confirmation cards for Feishu private chats and personal timers.
+  personalMerge?:(actor:ActorContext,conversation:string,input:Json)=>Promise<{connectorId:string;connectorAppId:string;chatId:string;actorOpenId?:string|null;actorTenant?:string|null;deliverCard:(card:Json,idempotencyKey:string)=>Promise<void>;consoleOrigin?:string|null}|undefined>;
   // Explicit Feishu reply target selection for interactive private chat turns (#1385); none for Web console or timer turns.
   replyTarget?:(actor:ActorContext,conversation:string,input:Json)=>ReplyTargetTurn|undefined|Promise<ReplyTargetTurn|undefined>;
   readonly own:OwnTasks;
@@ -776,6 +785,7 @@ export class ManagementAgent {
     };
     const replyTarget=backgroundTurn?undefined:await this.replyTarget?.(actor,conversation,input);
     const cardTurn=await this.feishuCard?.(actor,conversation,input,value=>publicText(redactor.text(value),configuredRedactor(this.store)),replyTarget);
+    const personalMergeTurn=readOnly?undefined:await this.personalMerge?.(actor,conversation,input);
     const roleRowForSkills=await readServiceRole(this.store,managementAssistant);
     const resolvedSkills=resolveServiceRoleSkills(
       this.store,
@@ -804,7 +814,7 @@ export class ManagementAgent {
     // Web page reading whenever the deployment has a reader, on the same terms as search.
     const readService=webReadService();
     const webRead=!readOnly&&readService?new WebReadTurn({service:readService,owner:'person:'+actor.principal_id,signal,redact:value=>publicContent(value,configuredRedactor(this.store))}):null;
-    const rawTools=[readToolResult,...managementTools,...offeredProjectToolTools,...(permitsManagement(permissions(),'project.update',true)?[startRepositoryTool]:[]),...(deciding?[startRequestsTool]:[]),...(schedules?[conversationScheduleTool]:[]),...(groupTimers?[groupScheduleTool]:[]),...(subscriptions?[managementConversationSubscriptionTool]:[]),...ownTaskTools,...serviceRepositoryTools,...(canCheckout()?[checkoutRepositoryTool]:[]),...(nativeServiceSkills||!activeReadSkillTool?[]:[activeReadSkillTool]),...(cardTurn?[makeFeishuCardTool(!!replyTarget)]:[]),...(replyTarget?[replyTargetTool]:[]),...(permitsTool(permissions(),'github_write')?[scopedGithubWriteTool]:[]),...(computerOffered?assistantComputerTools:[]),...(media?mediaTools.filter(t=>computerOffered||!computerMediaTools.has(t.function.name)):[]),...(attachmentsOffered?attachmentTools:[]),...(feedbackEnabled?[submitFeedbackTool]:[]),...(webSearch?[webSearchTool]:[]),...(webRead?[webReadTool]:[]),...(backgroundTurn?[]:[replyTarget?feishuSendMessageTool:sendMessageTool])];
+    const rawTools=[readToolResult,...managementTools,...offeredProjectToolTools,...(permitsManagement(permissions(),'project.update',true)?[startRepositoryTool]:[]),...(deciding?[startRequestsTool]:[]),...(schedules?[conversationScheduleTool]:[]),...(groupTimers?[groupScheduleTool]:[]),...(subscriptions?[managementConversationSubscriptionTool]:[]),...ownTaskTools,...serviceRepositoryTools,...(canCheckout()?[checkoutRepositoryTool]:[]),...(nativeServiceSkills||!activeReadSkillTool?[]:[activeReadSkillTool]),...(cardTurn?[makeFeishuCardTool(!!replyTarget)]:[]),...(personalMergeTurn?[preparePersonalPrMergeTool]:[]),...(replyTarget?[replyTargetTool]:[]),...(permitsTool(permissions(),'github_write')?[scopedGithubWriteTool]:[]),...(computerOffered?assistantComputerTools:[]),...(media?mediaTools.filter(t=>computerOffered||!computerMediaTools.has(t.function.name)):[]),...(attachmentsOffered?attachmentTools:[]),...(feedbackEnabled?[submitFeedbackTool]:[]),...(webSearch?[webSearchTool]:[]),...(webRead?[webReadTool]:[]),...(backgroundTurn?[]:[replyTarget?feishuSendMessageTool:sendMessageTool])];
     const tools=readOnly?rawTools.filter(t=>READ_ONLY_MANAGEMENT_SUBSCRIPTION_TOOLS.has(t.function.name)):rawTools;
     // Only a timer or event subscription turn may end silently, and only through stay_silent (#489); own tasks never get the tool.
     const turnTools=backgroundTurn?[...tools,staySilentTool]:tools;let silence:string|undefined;
@@ -906,6 +916,22 @@ export class ManagementAgent {
         else if(name===webReadName){if(!webRead)fail(403,'tool_not_allowed');result=await webRead!.execute(args);}
         else if(name===readSkillName){if(!hasSkills)fail(403,'tool_not_allowed');result=readSkill(args,resolvedSkills);if(typeof result?.path==='string')skillsRead.add(result.path);}
         else if(name===feishuCardToolName){if(!cardTurn||ownTaskId)return fail(403,'tool_not_allowed');result=await cardTurn.execute(args);}
+        else if(name===PREPARE_PERSONAL_PR_MERGE_TOOL_NAME){
+          if(!personalMergeTurn||ownTaskId)return fail(403,'tool_not_allowed');
+          result=await executePreparePersonalPrMerge({
+            store:this.store,
+            connectorId:personalMergeTurn.connectorId,
+            connectorAppId:personalMergeTurn.connectorAppId,
+            chatId:personalMergeTurn.chatId,
+            actorPrincipalId:actor.principal_id,
+            actorOpenId:personalMergeTurn.actorOpenId??null,
+            actorTenant:personalMergeTurn.actorTenant??null,
+            resolveRepository:resolveAuthorizedRepository,
+            deliverCard:personalMergeTurn.deliverCard,
+            githubUrl:this.service.githubUrl,
+            consoleOrigin:personalMergeTurn.consoleOrigin??null,
+          },args);
+        }
         else if(name===replyTargetToolName){if(!replyTarget||ownTaskId)return fail(403,'tool_not_allowed');result=await replyTarget.execute(args);}
         else if(name===startRepositoryName){if(!permitsManagement(permissions(),'project.update',true))fail(403,'tool_not_allowed');validate(startRepositoryTool.function.parameters,args);result=await this.onboarding.tool(actor,args);}
         else if(name===conversationScheduleName){if(!schedules)fail(403,'tool_not_allowed');result=await schedules!(args);}
@@ -1002,7 +1028,7 @@ export class ManagementAgent {
           adapter:async(services)=>{
             // An own task works its question through on the same driver, in a session of its own (#312).
             ownHost={owner:{service_role_id:managementAssistant,kind:'management',owner_id:conversation,principal_id:actor.principal_id,fence:String(actor.authorization_revision)},
-              system,tools:()=>tools.filter(t=>t.function.name!==feishuCardToolName&&t.function.name!==replyTargetToolName),execute,check:guard,redact:value=>redactor.text(value),
+              system,tools:()=>tools.filter(t=>t.function.name!==feishuCardToolName&&t.function.name!==replyTargetToolName&&t.function.name!==PREPARE_PERSONAL_PR_MERGE_TOOL_NAME),execute,check:guard,redact:value=>redactor.text(value),
               run:async input=>serviceHarnessTurn({...turnSpec,system:input.system,prompt:input.prompt,tools:input.tools,guard:input.check,
                 ...(!readOnly&&computerOffered?{
                   assistantSsh:{...managementSshProvider,subject:managementSshProvider.subject+':own:'+input.scope,verify:input.check,live:()=>managementSshProvider.live()&&!ownTaskStopped(this.store,input.scope)},

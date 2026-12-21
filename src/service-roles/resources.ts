@@ -2,12 +2,12 @@ import type { Store, Row } from '../storage/database.js';
 import { Redactor } from '../agent/common.js';
 import type { Json } from '../core/security.js';
 import { ReadTokens } from '../agent/read-token.js';
-import { RepositoryExplorer, repositoryTools } from '../agent/exploration.js';
+import { listOpenPullRequestsTool, RepositoryExplorer, repositoryTools } from '../agent/exploration.js';
 
 const fn=(name:string,description:string,properties:Json,required:string[]=[])=>({type:'function',function:{name,description,
   parameters:{type:'object',properties,required,additionalProperties:false}}});
 const repository={type:'string',description:'An authorized repository full name, never a host path.'};
-export const serviceRepositoryTools=repositoryTools.map(({function:tool})=>fn(tool.name,
+export const serviceRepositoryTools=[...repositoryTools, listOpenPullRequestsTool].map(({function:tool})=>fn(tool.name,
   tool.description.replace(/\s*Call github_read_token first\./g,'')+' Select an authorized repository by full name.',
   {repository,...tool.parameters.properties},['repository',...tool.parameters.required]));
 

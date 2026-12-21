@@ -1,6 +1,11 @@
 import { readToolResult } from '../agent/tool-results.js';
 import type { Json } from '../core/security.js';
-import { repositoryTools } from '../agent/exploration.js';
+import { listOpenPullRequestsTool, repositoryTools } from '../agent/exploration.js';
+import { LIST_OPEN_PULL_REQUESTS_TOOL_NAME } from '../github/open-prs.js';
+import {
+  PREPARE_PERSONAL_PR_MERGE_TOOL_NAME,
+  preparePersonalPrMergeTool,
+} from '../personal-delegates/feishu-merge.js';
 import { conversationHistoryTools } from '../roles/conversation.js';
 import { permitsTool, githubReadScopes, type RolePermissions } from '../roles/permissions.js';
 import { scopedGithubWriteTool } from '../github/write.js';
@@ -25,8 +30,9 @@ const fn = (name: string, description: string, properties: Json, required: strin
 const repository = { type: 'string', description: 'Repository full name (owner/name) as returned by list_projects.' };
 export const listChatMembers = 'list_chat_members';
 // The task-scoped exploration tools, with the repository chosen per call and checked against the group's scope.
+const allRepoTools = [...repositoryTools, listOpenPullRequestsTool];
 const scoped = (name: string) => {
-  const tool = repositoryTools.find(t => t.function.name === name)!.function;
+  const tool = allRepoTools.find(t => t.function.name === name)!.function;
   return fn(name, tool.description.replace(/\s*Call github_read_token first\./g, '') + ' The repository argument selects one repository from list_projects; any other repository is refused.',
     { repository, ...tool.parameters.properties }, ['repository', ...tool.parameters.required]);
 };
@@ -35,7 +41,7 @@ export const serviceTools = [readToolResult,
   fn(listChatMembers, 'List the members of this group: id (open_id, the stable identity) and display name when known, from a cache refreshed at most every 10 minutes. Names can be missing (for example external members) or shared by several people: tell people apart by id. query filters by name or id.',
     { query: { type: 'string', maxLength: 100 }, offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 200 } }),
   ...conversationHistoryTools,
-  scoped('github_read'), scoped('github_search'), scoped('read_job_log'), scopedGithubWriteTool,
+  scoped('github_read'), scoped('github_search'), scoped('read_job_log'), scoped(LIST_OPEN_PULL_REQUESTS_TOOL_NAME), scopedGithubWriteTool, preparePersonalPrMergeTool,
   fn('list_project_tasks', 'List recent tasks of one repository in scope, newest first, with status and the revision needed to change them.',
     { repository, offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 20 } }, ['repository']),
   fn('read_project_task', 'Read one task of a repository in scope: detail (default), logs, runs or events, with pagination.',
@@ -61,4 +67,4 @@ export const computerTool = (name: string) => assistantComputerNames.includes(na
 // separate from project-level schedules and independent of GitHub write permissions.
 // Web search (#1533) and web page reading share the binding's own switch; each also needs its deployment service, checked
 // per turn.
-export const offered = (permissions: RolePermissions, name: string) => name === webSearchName || name === webReadName || name === conversationScheduleName || name === conversationSubscriptionName || name === 'list_projects' || name === listChatMembers || name === sendMessageName || name === readSkillName || name === feishuCardToolName || name === replyTargetToolName || name === SUBMIT_FEEDBACK_TOOL_NAME || ownTaskNames.includes(name) || (name === checkoutRepositoryName ? githubReadScopes(permissions).includes('contents') : mediaTools.some(t=>t.function.name===name) ? !mediaPermission(name)||permitsTool(permissions,mediaPermission(name)!) : permitsTool(permissions, computerPermission(name)));
+export const offered = (permissions: RolePermissions, name: string) => name === webSearchName || name === webReadName || name === conversationScheduleName || name === conversationSubscriptionName || name === 'list_projects' || name === listChatMembers || name === sendMessageName || name === readSkillName || name === feishuCardToolName || name === replyTargetToolName || name === SUBMIT_FEEDBACK_TOOL_NAME || name === PREPARE_PERSONAL_PR_MERGE_TOOL_NAME || ownTaskNames.includes(name) || (name === LIST_OPEN_PULL_REQUESTS_TOOL_NAME ? githubReadScopes(permissions).includes('pull_requests') : name === checkoutRepositoryName ? githubReadScopes(permissions).includes('contents') : mediaTools.some(t=>t.function.name===name) ? !mediaPermission(name)||permitsTool(permissions,mediaPermission(name)!) : permitsTool(permissions, computerPermission(name)));
