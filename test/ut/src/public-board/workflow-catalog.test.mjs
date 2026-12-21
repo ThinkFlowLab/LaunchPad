@@ -70,6 +70,19 @@ test('describeCronCst converts UTC cron patterns to Asia/Shanghai labels and exp
   assert.equal(monthly.cst_label, '每月 2 日 02:00');
   assert.equal(monthly.max_gap_hours, 744);
 
+  // Crons limited to some months, or to days of month and weekdays at once, get a label but no gap.
+  assert.deepEqual(describeCronCst('0 0 1 JAN,JUL *'), {
+    cron: '0 0 1 JAN,JUL *',
+    cst_label: '1/7 月 1 日 08:00',
+    interval_hours: null,
+    max_gap_hours: null,
+  });
+  assert.equal(describeCronCst('30 20 * */3 *').cst_label, '每 3 个月的每日 04:30');
+  assert.equal(describeCronCst('0 18 1,15 * 5').cst_label, '2/16 日或每周六 02:00');
+  assert.equal(describeCronCst('0 18 1,15 * 5').max_gap_hours, null);
+  // Hours on both sides of CST midnight keep the raw expression.
+  assert.equal(describeCronCst('0 10,20 1 6 *').cst_label, '0 10,20 1 6 * (UTC)');
+
   // Malformed cron degrades gracefully without throwing.
   const bad = describeCronCst('not a cron');
   assert.equal(bad.interval_hours, null);
@@ -148,7 +161,12 @@ jobs:
     name: 'E2E Suite',
     needs: ['unit', 'external-sec'],
     uses: null,
+    runs_on: 'ubuntu-latest',
   });
+  // Reusable workflows of other repositories are kept apart and shown as text, not linked.
+  assert.deepEqual(rich.remote_calls, [
+    { job_id: 'external-sec', repo: 'org/shared', path: '.github/workflows/sec.yml', ref: 'v1', raw_uses: 'org/shared/.github/workflows/sec.yml@v1' },
+  ]);
 
   // 4. Pure reusable workflow (`workflow_call` only)
   const reusable = parseWorkflowYaml('on:\n  workflow_call:\njobs:\n  run:\n    runs-on: ubuntu-latest\n', {
@@ -167,6 +185,124 @@ jobs:
 
   const listRoot = parseWorkflowYaml('- item1\n- item2\n', { path: '.github/workflows/list.yml' });
   assert.match(listRoot.parse_error, /mapping/i);
+});
+
+test('parseWorkflowYaml translates job if: conditions, keeps runner/timeout/matrix/concurrency and finds dispatched workflows', () => {
+  const yaml = `name: Client gate
+on:
+  pull_request:
+    branches: [main]
+concurrency:
+  group: gate-\${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  classify:
+    name: Classify inputs
+    runs-on: ubuntu-latest
+    outputs:
+      client: \${{ steps.filter.outputs.client }}
+      script: \${{ steps.decide.outputs.run }}
+    steps:
+      - id: filter
+        uses: dorny/paths-filter@v3
+        with:
+          filters: |
+            client:
+              - 'client/**'
+              - 'build/**'
+              - 'hap/**'
+      - id: decide
+        run: ./scripts/decide.sh
+  compile:
+    name: Compile
+    needs: classify
+    if: \${{ vars.ENABLE_GATE == 'true' && needs.classify.outputs.client == 'true' && github.event.pull_request.draft == false }}
+    runs-on: [self-hosted, Linux, X64, main-full]
+    timeout-minutes: 90
+    strategy:
+      max-parallel: 1
+      matrix:
+        suite: [ut, st]
+        os: [linux]
+    steps:
+      - run: make
+  scripted:
+    needs: classify
+    if: needs.classify.outputs.script == 'true' && always()
+    runs-on: { group: big, labels: [gpu] }
+    steps:
+      - run: make
+  labels:
+    if: (github.event_name == 'push' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo
+  odd:
+    if: \${{ !cancelled() && matrix.flag && github.event_name != 'schedule' }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo
+  dispatch:
+    runs-on: ubuntu-latest
+    concurrency: dispatch
+    steps:
+      - run: |
+          gh workflow run nightly-e2e.yml --ref main -f suite=full
+          gh workflow run -R other/repo remote.yml
+          gh workflow run "\$WORKFLOW"
+          gh workflow run deploy.yml --repo \${{ github.repository }}
+          curl -X POST https://api.github.com/repos/\${{ github.repository }}/actions/workflows/1234/dispatches
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.actions.createWorkflowDispatch({ ...context.repo, workflow_id: 'ui-e2e.yml', ref: 'main' })
+            await github.rest.actions.createWorkflowDispatch({ owner: 'org', repo: 'tools', workflow_id: 'sync.yml', ref: 'main' })
+      - uses: benc-uk/workflow-dispatch@v1
+        with:
+          workflow: Docs Build
+`;
+  const wf = parseWorkflowYaml(yaml, { path: '.github/workflows/gate.yml', sha: 'beef' });
+  assert.equal(wf.parse_error, null);
+  assert.equal(wf.parser_version, 2);
+  assert.deepEqual(wf.concurrency, { group: 'gate-${{ github.ref }}', cancel_in_progress: true });
+  const job = (id) => wf.jobs.find((j) => j.id === id);
+
+  assert.deepEqual(job('classify').paths_filter, { client: ['client/**', 'build/**', 'hap/**'] });
+  const compile = job('compile');
+  assert.equal(compile.runs_on, 'self-hosted · Linux · X64 · main-full');
+  assert.equal(compile.timeout_minutes, 90);
+  assert.deepEqual(compile.matrix, { size: 2, keys: ['suite', 'os'], max_parallel: 1 });
+  assert.deepEqual(compile.conditions.map((c) => c.text), [
+    '仓库变量 ENABLE_GATE 打开',
+    '改动 client/** 等 3 类路径时（Job Classify inputs 判断）',
+    'PR 不是草稿',
+  ]);
+  assert.equal(compile.if, "vars.ENABLE_GATE == 'true' && needs.classify.outputs.client == 'true' && github.event.pull_request.draft == false");
+
+  // Flow-control functions are dropped; a custom script output names the deciding job.
+  const scripted = job('scripted');
+  assert.equal(scripted.runs_on, 'runner 组 big · gpu');
+  assert.deepEqual(scripted.conditions, [
+    { text: '由 Job Classify inputs 的判断结果（script）决定', raw: "needs.classify.outputs.script == 'true'" },
+  ]);
+  // `||` inside parentheses becomes one sentence; fork checks are translated.
+  assert.deepEqual(job('labels').conditions.map((c) => c.text), ['推送触发时 或 PR 带标签 full-ci', 'PR 来自本仓（不是 fork）']);
+  // Unknown parts stay raw, known ones are still translated.
+  assert.deepEqual(job('odd').conditions, [
+    { text: null, raw: 'matrix.flag' },
+    { text: '不是定时触发时', raw: "github.event_name != 'schedule'" },
+  ]);
+
+  assert.deepEqual(job('dispatch').concurrency, { group: 'dispatch', cancel_in_progress: false });
+  assert.deepEqual(wf.dispatches, [
+    { job_id: 'dispatch', target: 'nightly-e2e.yml', via: 'gh' },
+    { job_id: 'dispatch', target: 'remote.yml', via: 'gh', repo: 'other/repo' },
+    { job_id: 'dispatch', target: 'deploy.yml', via: 'gh' },
+    { job_id: 'dispatch', target: '1234', via: 'api' },
+    { job_id: 'dispatch', target: 'ui-e2e.yml', via: 'github-script' },
+    { job_id: 'dispatch', target: 'sync.yml', via: 'github-script', repo: 'org/tools' },
+    { job_id: 'dispatch', target: 'Docs Build', via: 'action' },
+  ]);
 });
 
 test('collectWorkflowDefs caches parsed YAML by Git blob SHA, isolates broken files and handles missing directories', async (t) => {

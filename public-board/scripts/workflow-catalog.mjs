@@ -11,9 +11,11 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import path from 'node:path'
 import { parseDocument } from 'yaml'
 import { RateLimitError } from './lib/github.mjs'
+import { parseJobDetails } from './lib/workflow-jobs.mjs'
 
 export const WORKFLOW_DEFS_SCHEMA = 1
-export const PARSER_VERSION = 1
+// 2: job runner/condition/matrix details, concurrency, dispatches, remote calls, month-limited crons (#238).
+export const PARSER_VERSION = 2
 
 const MAX_YAML_BYTES = 512 * 1024
 const MAX_BRANCH_REFS = 20
@@ -29,6 +31,9 @@ const DOW_MAP = {
   sat: 6,
 }
 const DOW_ZH = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
+const MONTH_MAP = {
+  jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12,
+}
 
 function pad2(value) {
   return String(value).padStart(2, '0')
@@ -58,7 +63,7 @@ function asStringArray(value) {
   return []
 }
 
-function parseCronField(expr, min, max, { mapDow = false } = {}) {
+function parseCronField(expr, min, max, { mapDow = false, names = null } = {}) {
   const raw = String(expr ?? '').trim()
   if (!raw) return null
   if (raw === '*') return { kind: 'all', values: null, step: null }
@@ -66,6 +71,7 @@ function parseCronField(expr, min, max, { mapDow = false } = {}) {
   const normalizeToken = (tok) => {
     const lower = tok.toLowerCase()
     if (mapDow && Object.hasOwn(DOW_MAP, lower)) return DOW_MAP[lower]
+    if (names && Object.hasOwn(names, lower)) return names[lower]
     if (!/^\d+$/.test(tok)) return null
     let num = Number(tok)
     if (mapDow && num === 7) num = 0
@@ -163,7 +169,7 @@ export function describeCronCst(rawCron) {
   const minF = parseCronField(minRaw, 0, 59)
   const hourF = parseCronField(hourRaw, 0, 23)
   const domF = parseCronField(domRaw, 1, 31)
-  const monthF = parseCronField(monthRaw, 1, 12)
+  const monthF = parseCronField(monthRaw, 1, 12, { names: MONTH_MAP })
   const dowF = parseCronField(dowRaw, 0, 6, { mapDow: true })
   if (!minF || !hourF || !domF || !monthF || !dowF) return fallback
 
@@ -290,6 +296,33 @@ export function describeCronCst(rawCron) {
     }
   }
 
+  // Limited to some months, or to days of month and weekdays at once (cron fires when either matches):
+  // readable label, but no fixed gap, so these are never judged overdue.
+  if (hourF.values?.length && minF.values?.length && (monthF.kind !== 'all' || (domF.kind !== 'all' && dowF.kind !== 'all'))) {
+    const wraps = hourF.values.map((h) => h + CST_OFFSET_HOURS >= 24)
+    // Hours on both sides of CST midnight would shift only some slots to the next day.
+    if (wraps.some(Boolean) && !wraps.every(Boolean)) return fallback
+    const shift = wraps[0] ? 1 : 0
+    const times = [...new Set(hourF.values.flatMap((h) => minF.values.map((m) => `${pad2((h + CST_OFFSET_HOURS) % 24)}:${pad2(m)}`)))].sort()
+    const timeSummary = times.length <= 2 ? times.join('/') : `${times[0]} 等 ${times.length} 次`
+    const dayParts = []
+    if (domF.kind !== 'all') {
+      const doms = [...new Set(domF.values.map((d) => (d + shift > 31 ? 1 : d + shift)))].sort((a, b) => a - b)
+      dayParts.push(doms.length <= 3 ? `${doms.join('/')} 日` : `${doms.slice(0, 2).join('/')} 等 ${doms.length} 天`)
+    }
+    if (dowF.kind !== 'all') dayParts.push(formatCstDowGroup(dowF.values.map((d) => (d + shift) % 7)))
+    let monthPart = ''
+    if (monthF.kind === 'step') monthPart = `每 ${monthF.step} 个月`
+    else if (monthF.kind === 'list') monthPart = `${monthF.values.join('/')} 月`
+    const dayPart = dayParts.length ? dayParts.join('或') : '每日'
+    return {
+      cron,
+      cst_label: `${monthPart ? `${monthPart}${dayParts.length ? ' ' : '的'}` : ''}${dayPart} ${timeSummary}`,
+      interval_hours: null,
+      max_gap_hours: null,
+    }
+  }
+
   return fallback
 }
 
@@ -365,6 +398,9 @@ export function parseWorkflowYaml(rawText, meta = {}) {
     calls: [],
     workflow_run_sources: [],
     jobs: [],
+    remote_calls: [],
+    dispatches: [],
+    concurrency: null,
     is_reusable: false,
     reusable_only: false,
     parse_error: null,
@@ -429,6 +465,8 @@ export function parseWorkflowYaml(rawText, meta = {}) {
 
   const jobs = []
   const calls = []
+  const extra = parseJobDetails(parsed.jobs, parsed.concurrency)
+  const detailById = new Map(extra.details.map((d) => [d.id, d]))
   if (parsed.jobs && typeof parsed.jobs === 'object' && !Array.isArray(parsed.jobs)) {
     for (const [jobId, jobDef] of Object.entries(parsed.jobs)) {
       const id = String(jobId).trim()
@@ -437,7 +475,7 @@ export function parseWorkflowYaml(rawText, meta = {}) {
       const jobName = typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim() : id
       const needs = asStringArray(obj.needs)
       const uses = typeof obj.uses === 'string' && obj.uses.trim() ? obj.uses.trim() : null
-      jobs.push({ id, name: jobName, needs, uses })
+      jobs.push({ ...detailById.get(id), id, name: jobName, needs, uses })
       if (uses) {
         const call = normalizeLocalWorkflowCall(uses)
         if (call?.local && call.path) {
@@ -460,6 +498,9 @@ export function parseWorkflowYaml(rawText, meta = {}) {
     calls,
     workflow_run_sources: workflowRunSources,
     jobs,
+    remote_calls: extra.remoteCalls,
+    dispatches: extra.dispatches,
+    concurrency: extra.concurrency,
     is_reusable: isReusable,
     reusable_only: reusableOnly,
     parse_error: null,

@@ -291,6 +291,17 @@ def _primary_group(entry: dict, observed_events: set[str]) -> str:
     return "manual_other"
 
 
+_CJK_RE = re.compile(r"[\u4e00-\u9fff）]")
+
+
+def _cat(left: str, right: str) -> str:
+    """Joins two phrases with a space, except between two Chinese characters."""
+    if not left or not right:
+        return left or right
+    joint = "" if _CJK_RE.match(left[-1]) and _CJK_RE.match(right[0]) else " "
+    return f"{left}{joint}{right}"
+
+
 def _list_text(items: list[str], unit: str, limit: int = 2, sep: str = "、") -> str:
     """`a、b` or `a 等 N <unit>` for longer lists."""
     items = [str(x) for x in items if x]
@@ -315,9 +326,9 @@ def _pr_event_only(trigger: dict) -> bool:
 
 def _paths_suffix(trigger: dict) -> str:
     if trigger.get("paths"):
-        return f"，仅改动 {_list_text(trigger['paths'], '类路径')} 时"
+        return "，仅改动 " + _cat(_list_text(trigger["paths"], "类路径"), "时")
     if trigger.get("paths_ignore"):
-        return f"，只改 {_list_text(trigger['paths_ignore'], '类路径')} 时不跑"
+        return "，只改 " + _cat(_list_text(trigger["paths_ignore"], "类路径"), "时不跑")
     return ""
 
 
@@ -372,7 +383,7 @@ def _trigger_sentences(item: dict, dispatchers: list[dict], default_branch: str)
                     main.append(label)
         elif ev == "workflow_run":
             when = "开始后" if set(t.get("types") or []) == {"requested"} else "完成后"
-            text = f"{_list_text(t.get('workflows') or [], '个')} {when}".strip()
+            text = _cat(_list_text(t.get("workflows") or [], "个"), when)
             if t.get("branches"):
                 text += f"（仅 {_branch_text(t['branches'])}）"
             main.append(text)
@@ -380,11 +391,11 @@ def _trigger_sentences(item: dict, dispatchers: list[dict], default_branch: str)
             extra.append("可手动")
         elif ev == "workflow_call":
             callers = [c["name"] for c in item.get("called_by") or []]
-            extra.append(f"被 {_list_text(callers, '个流程')} 调用" if callers else "可被调用")
+            extra.append("被 " + _cat(_list_text(callers, "个流程"), "调用") if callers else "可被调用")
         elif ev:
             text = OTHER_EVENT_TEXT.get(ev) or str(ev)
             if t.get("types") and ev in ("issues", "release", "pull_request_review", "issue_comment", "discussion", "label"):
-                text = text.removesuffix("时").removesuffix("变化") + f"（{_types_text(t['types'])}）时"
+                text = text.removesuffix("时").removesuffix("变化").rstrip() + f"（{_types_text(t['types'])}）时"
             main.append(text)
     if not item.get("triggers") and not dispatchers:
         if item.get("source") == "dynamic":
@@ -1058,7 +1069,8 @@ def build_ci_panorama_and_shards(
     for key, entry in merged.items():
         parsed = entry["parsed"]
         for d in parsed.get("dispatches") or []:
-            if not isinstance(d, dict) or not isinstance(d.get("target"), str) or d.get("repo"):
+            # Dispatches into another repository are not linked.
+            if not isinstance(d, dict) or not isinstance(d.get("target"), str) or str(d.get("repo") or repo).lower() != repo.lower():
                 continue
             raw_target = d["target"].strip()
             target = (by_filename.get(_filename(raw_target)) or by_id.get(raw_target)
