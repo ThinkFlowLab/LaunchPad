@@ -462,7 +462,7 @@ function accountSwitchErrorMessage(err) {
     github_app_check_failed: '向 GitHub 核验该 App 凭据失败，请确认 App ID 与 RSA 私钥正确且网络可达。',
     invalid_rsa_private_key: '这不是有效的 RSA 私钥（PEM）。',
     account_has_projects: '该账号下仍有已登记项目，请先将全部项目迁出清零后再删除。',
-    account_used_for_github_login: '该 GitHub App 当前正用于控制台 GitHub 登录认证，请先到「系统初始化第 3 步」切换或停用登录后再删除。',
+    account_used_for_github_login: '该 GitHub App 当前正用于控制台 GitHub 登录认证，请先到「系统设置 → GitHub 接入 → GitHub 登录」切换或停用登录后再删除。',
   };
   if (map[code]) return err?.detail ? `${map[code]}（${err.detail}）` : map[code];
   return readErrorText(err);
@@ -479,7 +479,7 @@ const removalErrors = {
   repository_deleting: '这个项目正在删除。',
   last_super_admin: '不能删除最后一名活跃的管理员。',
   account_has_projects: '还有项目使用这个账号，请先在账号详情页批量迁移项目，或删除这些项目后再删账号。',
-  account_used_for_github_login: '这个 GitHub App 正用于控制台 GitHub 登录认证，请先到「系统初始化第 3 步」切换或停用登录后再删账号。',
+  account_used_for_github_login: '这个 GitHub App 正用于控制台 GitHub 登录认证，请先到「系统设置 → GitHub 接入 → GitHub 登录」切换或停用登录后再删账号。',
   project_account_pending: '项目的虚拟电脑还有未完成的操作，稍后再删除。',
 };
 function removalMessage(err) {

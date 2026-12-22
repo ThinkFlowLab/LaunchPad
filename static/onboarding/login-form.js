@@ -1,5 +1,27 @@
-function githubLoginForm(saved, app) {
-  saved ||= {
+// The GitHub login editor. The wizard's third step and System Settings → GitHub 接入 draw this same form, so the two never
+// write the configuration differently. `saved` is the github_login view of /api/onboarding; `app` is the wizard's
+// repository App (its webhook URL, and the App GitHub App mode offers first).
+// options.context: 'wizard' (default) or 'settings'.
+// options.onSaved(view, payload, message): after the login configuration was saved; the wizard redraws the console.
+// options.onChanged(view): after the list of registered OAuth Apps changed, with the view the server returned.
+const githubLoginOAuthErrors = {
+  github_login_oauth_app_exists: 'github_login.error.oauth_app_exists',
+  github_login_oauth_app_in_use: 'github_login.error.oauth_app_in_use',
+  github_login_oauth_app_not_found: 'github_login.error.oauth_app_not_found',
+  github_login_oauth_app_limit: 'github_login.error.oauth_app_limit',
+  invalid_github_login_oauth_app_name: 'github_login.error.oauth_app_name',
+  github_login_oauth_app_required: 'github_login.error.oauth_app_required',
+  invalid_github_client_id: 'github_login.error.client_id_invalid',
+  github_client_id_required: 'github_login.error.client_id_required',
+  github_login_secret_required: 'github_login.error.secret_required',
+  invalid_github_client_secret: 'github_login.error.secret_invalid',
+  invalid_github_login_oauth_app: 'github_login.error.nothing_to_save',
+};
+const githubLoginErrorCode = err => err?.code || String(err?.message || '').replace(/^\d+\s*·\s*/, '');
+
+function githubLoginForm(saved, app, options = {}) {
+  const inSettings = options.context === 'settings';
+  let view = saved || {
     enabled: false,
     client_id: '',
     secret_configured: false,
@@ -9,21 +31,23 @@ function githubLoginForm(saved, app) {
     account_id: null,
     account: null,
     available_apps: [],
+    oauth_app_id: null,
+    oauth_apps: [],
     legacy_unlinked: false,
     migration_required: false,
     source: 'empty',
   };
-  const availableApps = Array.isArray(saved.available_apps) ? saved.available_apps : [];
-  const legacyUnlinked = Boolean(saved.legacy_unlinked || saved.migration_required);
-  const savedIsLinkedApp = saved.application_type === 'github_app' && Boolean(saved.account_id);
+  const availableApps = Array.isArray(view.available_apps) ? view.available_apps : [];
+  const legacyUnlinked = Boolean(view.legacy_unlinked || view.migration_required);
+  const savedIsLinkedApp = view.application_type === 'github_app' && Boolean(view.account_id);
   const initialMode = savedIsLinkedApp
     ? 'github_app'
-    : saved.source === 'deployment' && saved.application_type === 'github_app' && availableApps.length
+    : view.source === 'deployment' && view.application_type === 'github_app' && availableApps.length
       ? 'github_app'
       : 'oauth_app';
 
   const pickInitialAppId = () => {
-    if (saved.account_id && availableApps.some(item => item.id === saved.account_id)) return saved.account_id;
+    if (view.account_id && availableApps.some(item => item.id === view.account_id)) return view.account_id;
     if (app?.account_id && availableApps.some(item => item.id === app.account_id)) return app.account_id;
     const ready = availableApps.find(item => item.credentials_configured);
     return (ready || availableApps[0])?.id || '';
@@ -31,23 +55,23 @@ function githubLoginForm(saved, app) {
 
   let mode = initialMode;
   let selectedAccountId = pickInitialAppId();
-  let oauthDraftClientId = saved.application_type === 'oauth_app' && !legacyUnlinked ? (saved.client_id || '') : '';
   const manualAppDraftClientIds = new Map();
-  if (savedIsLinkedApp && saved.client_id) {
-    manualAppDraftClientIds.set(saved.account_id, saved.client_id);
+  if (savedIsLinkedApp && view.client_id) {
+    manualAppDraftClientIds.set(view.account_id, view.client_id);
   }
 
   const findSelectedApp = () => availableApps.find(item => item.id === selectedAccountId) || null;
   const appSecretReady = selected => {
     if (!selected) return false;
-    if (savedIsLinkedApp && saved.account_id === selected.id) return Boolean(saved.secret_configured);
+    if (savedIsLinkedApp && view.account_id === selected.id) return Boolean(view.secret_configured);
     return Boolean(selected.oauth_secret_configured);
   };
 
+  // GitHub App mode pastes the selected App's OAuth credentials here; OAuth App mode keeps them in the registered list.
   const client = input('client_id', '', { maxLength: 200, autocomplete: 'off' });
   const secret = input('client_secret', '', { type: 'password', autocomplete: 'new-password', maxLength: 32768 });
-  const enabled = checkbox('enabled', !!saved.enabled, '启用 GitHub 账号登录');
-  const revoke = checkbox('revoke_secret', false, '清除登录 Client secret，并停用 GitHub 登录');
+  const enabled = checkbox('enabled', !!view.enabled, t('github_login.enable'));
+  const revoke = checkbox('revoke_secret', false, t('github_login.revoke'));
   const loginEnabled = enabled.querySelector('input');
   const revokeBox = revoke.querySelector('input');
 
@@ -56,23 +80,170 @@ function githubLoginForm(saved, app) {
   accountSelect.dataset.testid = 'github-login-app-select';
   for (const item of availableApps) {
     const statusTag = !item.credentials_configured
-      ? '（凭据已撤销）'
+      ? t('github_login.app_tag.revoked')
       : item.oauth_client_id && item.oauth_secret_configured
-        ? ' · 已含 OAuth 凭据'
+        ? t('github_login.app_tag.ready')
         : item.oauth_client_id
-          ? ' · 需补填 Client secret'
-          : ' · 需补填 OAuth 凭据';
+          ? t('github_login.app_tag.need_secret')
+          : t('github_login.app_tag.need_oauth');
     const slugPart = item.app_slug ? ` (${item.app_slug})` : '';
     accountSelect.add(new Option(`${item.name}${slugPart} · App ID ${item.app_id}${statusTag}`, item.id));
   }
   if (selectedAccountId) accountSelect.value = selectedAccountId;
 
   const clientWrap = field('Client ID', client);
-  const secretWrap = field('Client secret（只保存，不回读）', secret);
-  const accountWrap = field('选择工作 GitHub App', accountSelect);
+  const secretWrap = field(t('github_login.client_secret_field'), secret);
+  const accountWrap = field(t('github_login.work_app_field'), accountSelect);
+
+  // The registered login-only OAuth Apps: choose one for the login, or add, rename, re-key and delete them. Their
+  // editors sit inside the login form, so their inputs carry no name and Enter runs the editor's own button.
+  const oauthApps = () => (Array.isArray(view.oauth_apps) ? view.oauth_apps : []);
+  // A login on an OAuth App outside the list (one the deployment's environment supplies) stays on it until a listed App
+  // is chosen explicitly: the select starts on that App, and saving without a choice keeps it.
+  const unlistedClientId = () => (view.application_type === 'oauth_app' && !view.oauth_app_id && view.client_id) || '';
+  let selectedOAuthAppId = view.oauth_app_id || (unlistedClientId() ? '' : oauthApps()[0]?.id || '');
+  const findOAuthApp = () => oauthApps().find(item => item.id === selectedOAuthAppId) || null;
+  const oauthSelect = document.createElement('select');
+  oauthSelect.dataset.testid = 'github-login-oauth-app-select';
+  const oauthSelectWrap = field(t('github_login.oauth_select_field'), oauthSelect);
+  const oauthPanel = element('div', '', 'login-oauth-apps');
+  let oauthEditor = null;
+  const oauthAppLabel = item => {
+    const usage = item.selected ? t(view.enabled ? 'github_login.oauth_usage_active' : 'github_login.oauth_usage_selected') : '';
+    return `${item.name === item.client_id ? item.name : `${item.name} · ${item.client_id}`}${item.secret_configured ? '' : t('github_login.oauth_no_secret')}${usage}`;
+  };
+  const changed = next => { view = next; options.onChanged?.(next); };
+  const oauthError = err => {
+    const key = githubLoginOAuthErrors[githubLoginErrorCode(err)];
+    return key ? t(key) : readErrorText(err);
+  };
+
+  const oauthEditorGroup = (kind, label, fields, caption, run) => {
+    const group = element('div', '', 'login-oauth-editor'), error = element('p', '', 'view-error'), actions = element('div', '', 'actions');
+    group.dataset.editor = kind;
+    group.setAttribute('role', 'group');
+    group.setAttribute('aria-label', label);
+    error.setAttribute('role', 'alert');
+    const primary = button(caption, async () => {
+      error.textContent = '';
+      primary.disabled = true;
+      try { await run(error); } catch (err) { error.textContent = oauthError(err); } finally { primary.disabled = false; }
+    }, '');
+    actions.append(primary, button(t('github_login.cancel'), () => { oauthEditor = null; drawOAuthPanel(); }));
+    group.addEventListener('keydown', event => {
+      if (event.key === 'Enter' && event.target?.tagName === 'INPUT') { event.preventDefault(); primary.click(); }
+    });
+    group.append(element('strong', label), ...fields, error, actions);
+    return group;
+  };
+  const openOAuthAdd = () => {
+    const name = input('', '', { maxLength: 100, autocomplete: 'off', placeholder: t('github_login.add.name_placeholder') });
+    const id = input('', '', { maxLength: 200, autocomplete: 'off', placeholder: t('github_login.add.id_placeholder') });
+    const key = input('', '', { type: 'password', autocomplete: 'new-password', maxLength: 32768, placeholder: t('github_login.add.secret_placeholder') });
+    oauthEditor = oauthEditorGroup('add', t('github_login.add.title'), [
+      note(t('github_login.add.note')),
+      field(t('github_login.add.name_field'), name), field(t('github_login.add.id_field'), id), field(t('github_login.add.secret_field'), key),
+    ], t('github_login.add.submit'), async error => {
+      if (!name.value.trim() || !id.value.trim() || !key.value.trim()) { error.textContent = t('github_login.add.all_required'); return; }
+      const result = await api('/api/onboarding/github-login/oauth-apps', 'POST', { name: name.value, client_id: id.value, client_secret: key.value });
+      key.value = '';
+      changed(result.github_login);
+      selectedOAuthAppId = result.oauth_app_id;
+      oauthEditor = null;
+      drawOAuthPanel(t('github_login.add.done', { name: name.value.trim() }));
+    });
+    drawOAuthPanel();
+    name.focus();
+  };
+  const openOAuthEdit = selected => {
+    const name = input('', selected.name, { maxLength: 100, autocomplete: 'off' });
+    const key = input('', '', { type: 'password', autocomplete: 'new-password', maxLength: 32768, placeholder: t('github_login.edit.secret_placeholder') });
+    oauthEditor = oauthEditorGroup('edit', t('github_login.edit.title', { name: selected.name }), [
+      field(t('github_login.add.name_field'), name), field(t('github_login.edit.secret_field'), key),
+      note(t('github_login.edit.note')),
+    ], t('github_login.edit.submit'), async error => {
+      const body = {
+        ...(name.value.trim() && name.value.trim() !== selected.name ? { name: name.value } : {}),
+        ...(key.value.trim() ? { client_secret: key.value } : {}),
+      };
+      if (!Object.keys(body).length) { error.textContent = t('github_login.error.nothing_to_save'); return; }
+      const result = await api('/api/onboarding/github-login/oauth-apps/' + encodeURIComponent(selected.id), 'PATCH', body);
+      key.value = '';
+      changed(result.github_login);
+      oauthEditor = null;
+      drawOAuthPanel(t('github_login.edit.done', { name: findOAuthApp()?.name || selected.name }));
+    });
+    drawOAuthPanel();
+    name.focus();
+  };
+  const deleteOAuthApp = async selected => {
+    if (!await askConfirm({
+      title: t('github_login.delete.title', { name: selected.name }),
+      body: [t('github_login.delete.body_saved'), t('github_login.delete.body_github')],
+      action: t('github_login.delete.button'),
+      danger: true,
+    })) return;
+    try {
+      changed((await api('/api/onboarding/github-login/oauth-apps/' + encodeURIComponent(selected.id), 'DELETE', {})).github_login);
+      if (selectedOAuthAppId === selected.id) selectedOAuthAppId = '';
+      oauthEditor = null;
+      drawOAuthPanel(t('github_login.delete.done', { name: selected.name }));
+    } catch (err) { drawOAuthPanel('', oauthError(err)); }
+  };
+
+  const drawOAuthPanel = (flash = '', failure = '') => {
+    const apps = oauthApps();
+    const unlisted = unlistedClientId();
+    if (!apps.some(item => item.id === selectedOAuthAppId)) selectedOAuthAppId = unlisted ? '' : apps[0]?.id || '';
+    oauthSelect.replaceChildren(
+      ...(unlisted ? [new Option(t('github_login.oauth_current_unlisted', { client_id: unlisted }), '')] : []),
+      ...apps.map(item => new Option(oauthAppLabel(item), item.id)),
+    );
+    oauthSelect.value = selectedOAuthAppId;
+    const nodes = [apps.length ? oauthSelectWrap : note(t('github_login.oauth_empty'))];
+    const selected = findOAuthApp();
+    const actions = element('div', '', 'actions login-oauth-actions');
+    const add = button(t('github_login.add.title'), openOAuthAdd);
+    add.dataset.testid = 'github-login-oauth-add';
+    actions.append(add);
+    if (selected) {
+      const stamp = (at, by) => [timeText(at), by].filter(Boolean).join(' · ');
+      nodes.push(facts([
+        ['Client ID', selected.client_id],
+        ['Client secret', t(selected.secret_configured ? 'github_login.fact.secret_saved' : 'github_login.fact.secret_missing')],
+        [t('github_login.fact.usage'), t(selected.selected ? (view.enabled ? 'github_login.fact.usage_active' : 'github_login.fact.usage_selected') : 'github_login.fact.usage_none')],
+        [t('github_login.fact.added'), stamp(selected.created_at, selected.created_by_name)],
+        [t('github_login.fact.updated'), stamp(selected.updated_at, selected.updated_by_name)],
+      ]));
+      const edit = button(t('github_login.edit.button'), () => openOAuthEdit(selected));
+      edit.dataset.testid = 'github-login-oauth-edit';
+      const remove = button(t('github_login.delete.button'), () => deleteOAuthApp(selected), 'quiet destructive');
+      remove.dataset.testid = 'github-login-oauth-delete';
+      // The server refuses it too (github_login_oauth_app_in_use); the button says so before anyone asks.
+      const inUse = selected.selected && view.enabled;
+      remove.disabled = inUse;
+      if (inUse) remove.title = t('github_login.delete.in_use');
+      actions.append(edit, remove);
+    }
+    nodes.push(actions);
+    if (oauthEditor) nodes.push(oauthEditor);
+    if (flash || failure) {
+      const line = element('p', flash || failure, flash ? 'view-success' : 'view-error');
+      line.setAttribute('role', flash ? 'status' : 'alert');
+      nodes.push(line);
+    }
+    oauthPanel.replaceChildren(...nodes);
+  };
+  oauthSelect.addEventListener('change', () => {
+    selectedOAuthAppId = oauthSelect.value;
+    revokeBox.checked = false;
+    // An open rename belongs to the App it was opened for.
+    if (oauthEditor?.dataset.editor === 'edit') oauthEditor = null;
+    drawOAuthPanel();
+  });
 
   const modeFieldset = element('fieldset', '', 'login-mode-fieldset');
-  const modeLegend = element('legend', '认证方式', 'login-mode-legend');
+  const modeLegend = element('legend', t('github_login.mode_legend'), 'login-mode-legend');
   const modeChoices = element('div', '', 'choices login-mode-choices');
   const buildChoice = (value, title, description, testid) => {
     const label = element('label', '', 'choice login-mode-choice');
@@ -85,14 +256,14 @@ function githubLoginForm(saved, app) {
   };
   const oauthChoice = buildChoice(
     'oauth_app',
-    '自定义独立 OAuth App',
-    '单独登记仅用于登录的 OAuth App（空 scope），与仓库 GitHub App 完全解耦。',
+    t('github_login.mode.oauth_title'),
+    t('github_login.mode.oauth_desc'),
     'github-login-mode-oauth-app',
   );
   const githubAppChoice = buildChoice(
     'github_app',
-    '使用现有工作 GitHub App',
-    '复用已登记的平台共享工作 GitHub App 完成登录认证，无需额外创建独立 OAuth App。',
+    t('github_login.mode.app_title'),
+    t('github_login.mode.app_desc'),
     'github-login-mode-github-app',
   );
   modeChoices.append(oauthChoice.label, githubAppChoice.label);
@@ -103,31 +274,13 @@ function githubLoginForm(saved, app) {
 
   const requireClient = () => {
     const selected = findSelectedApp();
-    if (mode === 'github_app') {
-      client.required = loginEnabled.checked && Boolean(selected) && !selected.oauth_client_id;
-    } else {
-      client.required = loginEnabled.checked;
-    }
+    client.required = mode === 'github_app' && loginEnabled.checked && Boolean(selected) && !selected.oauth_client_id;
   };
 
   const syncControls = () => {
     if (mode === 'oauth_app') {
-      client.readOnly = false;
-      client.value = oauthDraftClientId;
-      client.placeholder = '粘贴独立 OAuth App 的 Client ID';
-      const oauthSecretSaved = saved.application_type === 'oauth_app' && !legacyUnlinked && Boolean(saved.secret_configured);
-      secret.placeholder = oauthSecretSaved ? '已保存；留空保留原值' : '粘贴独立 OAuth App 的 Client secret';
-      const oauthDraftView = {
-        ...saved,
-        client_id: oauthDraftClientId,
-        secret_configured: oauthSecretSaved,
-      };
-      guideHost.replaceChildren(githubLoginGuide(oauthDraftView, {
-        client: clientWrap,
-        secret: secretWrap,
-        enabled,
-        revoke,
-      }));
+      drawOAuthPanel();
+      guideHost.replaceChildren(githubLoginGuide(view, { oauthApps: oauthPanel, enabled, revoke }));
     } else {
       const selected = findSelectedApp();
       const readySecret = appSecretReady(selected);
@@ -138,25 +291,23 @@ function githubLoginForm(saved, app) {
       } else {
         client.readOnly = false;
         client.value = selected ? (manualAppDraftClientIds.get(selected.id) || '') : '';
-        client.placeholder = '粘贴该 GitHub App 的 Client ID（如 Iv1. 或 Iv23li...）';
+        client.placeholder = t('github_login.app_client_placeholder');
       }
-      secret.placeholder = readySecret ? '已保存；留空直接复用' : '粘贴该 GitHub App 的 Client secret';
-      guideHost.replaceChildren(githubAppLoginGuide(saved, availableApps, selected, readySecret, {
+      secret.placeholder = t(readySecret ? 'github_login.app_secret_saved_placeholder' : 'github_login.app_secret_placeholder');
+      guideHost.replaceChildren(githubAppLoginGuide(view, availableApps, selected, readySecret, {
         account: accountWrap,
         client: clientWrap,
         secret: secretWrap,
         enabled,
         revoke,
-      }));
+      }, inSettings));
     }
-    addressesHost.replaceChildren(wizardDetails('GitHub 地址及用途', ...githubAddresses(saved, app, mode)));
+    addressesHost.replaceChildren(wizardDetails(t('github_login.addresses_title'), ...githubAddresses(view, app, mode)));
     requireClient();
   };
 
   client.addEventListener('input', () => {
-    if (mode === 'oauth_app') {
-      oauthDraftClientId = client.value;
-    } else if (selectedAccountId && !findSelectedApp()?.oauth_client_id) {
+    if (mode === 'github_app' && selectedAccountId && !findSelectedApp()?.oauth_client_id) {
       manualAppDraftClientIds.set(selectedAccountId, client.value);
     }
   });
@@ -190,74 +341,85 @@ function githubLoginForm(saved, app) {
 
   const notices = [];
   if (legacyUnlinked) {
-    notices.push(element('p', '当前登录仍使用历史遗留的 GitHub App 凭据（未关联到已登记的工作 GitHub App 账号）。你可以直接关联一个现有的工作 GitHub App，或切换为自定义独立 OAuth App；保存前旧登录继续可用。切换后原 GitHub 会话失效，已有账号在重新登录后保留绑定。', 'endpoint-warning'));
+    notices.push(element('p', t('github_login.notice.legacy'), 'endpoint-warning'));
   }
-  if (saved.previous_callback_url) {
-    const targetLabel = saved.application_type === 'github_app' ? '所选 GitHub App' : 'OAuth App';
-    notices.push(element('p', `Callback URL 已随统一入口从 ${saved.previous_callback_url} 改为 ${saved.callback_url}。请在${targetLabel}中更新回调地址，再保存一次。`, 'endpoint-warning'));
+  if (view.source === 'deployment' && view.application_type === 'oauth_app' && view.client_id) {
+    notices.push(element('p', t('github_login.notice.deployment', { client_id: view.client_id }), 'endpoint-warning'));
   }
-  if (saved.origin_source === 'local') {
-    notices.push(element('p', '还没有验证公网 HTTPS 地址，下面的 Callback URL 只适合在本机测试。完成第 1 步后它会改为公网地址。', 'endpoint-warning'));
+  if (view.previous_callback_url) {
+    const target = t(view.application_type === 'github_app' ? 'github_login.notice.target_app' : 'github_login.notice.target_oauth');
+    notices.push(element('p', t('github_login.notice.callback_moved', { from: view.previous_callback_url, to: view.callback_url, target }), 'endpoint-warning'));
+  }
+  if (view.origin_source === 'local') {
+    notices.push(element('p', t(inSettings ? 'github_login.notice.local_settings' : 'github_login.notice.local_wizard'), 'endpoint-warning'));
   }
 
-  const section = wizardForm('GitHub 登录配置', [
-    note('支持两种 GitHub 登录认证方式并可随时互切：复用平台已登记的工作 GitHub App，或配置自定义独立 OAuth App。仓库权限核验与自动化始终由已安装的仓库 GitHub App 完成；更换第 2 步的仓库默认 App 不会自动更改此处的登录配置。'),
+  const save = async () => {
+    const clear = revokeBox.checked;
+    const enableLogin = loginEnabled.checked && !clear;
+    const payload = mode === 'github_app'
+      ? { application_type: mode, enabled: enableLogin, account_id: selectedAccountId || null, client_id: client.value, client_secret: clear ? '' : secret.value, revoke_secret: clear }
+      : { application_type: mode, enabled: enableLogin, oauth_app_id: selectedOAuthAppId || null, revoke_secret: clear };
+    let result;
+    try {
+      result = await api('/api/onboarding/github-login', 'PUT', payload);
+    } catch (err) {
+      const code = githubLoginErrorCode(err);
+      const keys = {
+        github_client_id_required: mode === 'github_app' ? 'github_login.save.app_client_required' : 'github_login.save.oauth_required',
+        github_login_secret_required: mode === 'github_app' ? 'github_login.save.app_secret_required' : 'github_login.save.oauth_secret_required',
+        github_login_oauth_app_required: 'github_login.save.oauth_app_required',
+        github_login_oauth_app_not_found: 'github_login.save.oauth_not_found',
+        github_login_account_required: 'github_login.save.account_required',
+        github_app_not_found: 'github_login.save.app_not_found',
+        org_scoped_app_not_allowed: 'github_login.save.org_scoped',
+        github_credentials_missing: 'github_login.save.credentials_missing',
+        github_login_client_id_mismatch: 'github_login.save.client_id_mismatch',
+        github_login_github_app_client_id_invalid: 'github_login.save.github_app_client_id_invalid',
+        github_login_https_required: inSettings ? 'github_login.save.https_settings' : 'github_login.save.https_wizard',
+        invalid_admin_origin: 'github_login.save.admin_origin',
+        invalid_github_client_id: 'github_login.error.client_id_invalid',
+        conflicting_credentials: 'github_login.save.conflicting',
+      };
+      throw new Error(keys[code] ? t(keys[code]) : readErrorText(err));
+    }
+    secret.value = '';
+    const enabledMessage = mode === 'github_app'
+      ? t('github_login.save.enabled_app', { name: findSelectedApp()?.name || client.value })
+      : t('github_login.save.enabled_oauth', { name: findOAuthApp()?.name || unlistedClientId() });
+    const message = payload.enabled ? enabledMessage : t('github_login.save.disabled');
+    if (options.onSaved) await options.onSaved(result.github_login, payload, message);
+    else { await start(); notice('message', message); }
+  };
+
+  const form = element('form', '', 'project-form'), formError = element('p', '', 'view-error'), submit = element('button', t('github_login.submit'));
+  formError.setAttribute('role', 'alert');
+  submit.type = 'submit';
+  form.append(
+    note(t(inSettings ? 'github_login.intro_settings' : 'github_login.intro_wizard')),
     ...notices,
     modeFieldset,
     guideHost,
-    note('保存后立即生效，重启后保留。已有环境变量配置可继续使用；在这里保存后，以向导配置为准。'),
-    note('首次 GitHub 登录会创建独立账号；已有本地账号应先登录后绑定。项目与组织管理员不会获得系统超级管理员权限。'),
-  ], '保存登录配置', async (value, form) => {
-    const clear = form.elements.revoke_secret.checked;
-    const enableLogin = form.elements.enabled.checked && !clear;
-    const payload = {
-      application_type: mode,
-      enabled: enableLogin,
-      ...(mode === 'github_app' ? { account_id: selectedAccountId || null } : {}),
-      client_id: client.value,
-      client_secret: clear ? '' : secret.value,
-      revoke_secret: clear,
-    };
-    try {
-      await api('/api/onboarding/github-login', 'PUT', payload);
-    } catch (err) {
-      const code = err.code || String(err.message).replace(/^\d+\s*·\s*/, '');
-      const messages = {
-        github_client_id_required: mode === 'github_app'
-          ? '请填写所选工作 GitHub App 的 Client ID。'
-          : '请填写独立 OAuth App 的 Client ID。',
-        github_login_secret_required: mode === 'github_app'
-          ? '启用前需要保存所选工作 GitHub App 的 Client secret。'
-          : '启用前需要保存这个 OAuth App 的 Client secret。',
-        github_login_oauth_app_required: '当前选择的是「自定义独立 OAuth App」模式，不能使用仓库 GitHub App 的 Client ID；如需使用现有工作 GitHub App，请将上方认证方式切换为「使用现有工作 GitHub App」，或到 Developer settings → OAuth Apps 创建独立 OAuth App。',
-        github_login_account_required: '请先选择一个平台共享的工作 GitHub App，或切换为「自定义独立 OAuth App」。',
-        github_app_not_found: '所选工作 GitHub App 不存在，请刷新页面后重新选择。',
-        org_scoped_app_not_allowed: '组织专属 GitHub App 仅用于对应组织的仓库连接，不能用于全平台 GitHub 登录认证；请选择平台共享 GitHub App 或切换为自定义独立 OAuth App。',
-        github_credentials_missing: '所选工作 GitHub App 的凭据已撤销，请先在「GitHub 连接」重新登记凭据，或改选其他认证方式。',
-        github_login_client_id_mismatch: '填写的 Client ID 与所选工作 GitHub App 不一致，请核对该 App 的 Client ID。',
-        github_login_github_app_client_id_invalid: '这个 Client ID 属于独立 OAuth App（Ov...）；如需使用独立 OAuth App，请将上方认证方式切换为「自定义独立 OAuth App」。',
-        github_login_https_required: 'GitHub 登录需要 HTTPS 地址：先在第 1 步验证公网 HTTPS 地址；本机测试可从 127.0.0.1 或 localhost 打开。',
-        invalid_admin_origin: '无法生成登录回调，请先验证公网 HTTPS 地址。',
-        invalid_github_client_id: 'Client ID 格式无效，请从 GitHub 应用设置页面复制。',
-        conflicting_credentials: '不能同时填写新的 Client secret 并勾选清除凭据。',
-      };
-      throw new Error(messages[code] || readErrorText(err));
-    }
-    secret.value = '';
-    await start();
-    const enabledMessage = mode === 'github_app'
-      ? `GitHub 登录已启用（工作 GitHub App：${findSelectedApp()?.name || client.value}），用户可从登录页授权登录。`
-      : 'GitHub 登录已启用，用户可从登录页授权登录。';
-    notice('message', payload.enabled ? enabledMessage : '已保存；当前使用本地账号登录。');
-    return false;
+    note(t(inSettings ? 'github_login.persist_settings' : 'github_login.persist_wizard')),
+    note(t('github_login.first_signin')),
+    formError,
+    submit,
+  );
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    submit.disabled = true;
+    formError.textContent = '';
+    try { await save(); } catch (err) { formError.textContent = readErrorText(err); } finally { submit.disabled = false; }
   });
 
   const docLinks = element('div', '', 'login-doc-links');
   docLinks.append(
-    githubLinkElement('GitHub 文档：创建 OAuth App', 'https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/creating-an-oauth-app'),
+    githubLinkElement(t('github_login.doc_oauth'), 'https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/creating-an-oauth-app'),
     ' · ',
-    githubLinkElement('GitHub 文档：使用 GitHub App 生成用户访问令牌', 'https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-user-access-token-for-a-github-app'),
+    githubLinkElement(t('github_login.doc_app_token'), 'https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-user-access-token-for-a-github-app'),
   );
-  section.append(addressesHost, docLinks);
+  // The wizard shows it as a card of the step; the settings page already gives it one (static/settings/github-connections.js).
+  const section = inSettings ? element('div', '', 'github-login-settings') : card(t('github_login.card_title'));
+  section.append(form, addressesHost, docLinks);
   return section;
 }

@@ -344,9 +344,9 @@ test('global settings change the wizard settings and shared models without a pro
   assert.match(text(section('当前运行版本')), /v9\.9\.9/);
   assert.equal(String(section('同时运行的任务').querySelector('input').value), '2');
   await open('access'); assert.deepEqual(cards(), ['公网 HTTPS 地址', '公开看板独立域名', 'Cloudflare Tunnel', 'GitHub 登录（只读）', '外部执行兑换地址']);
-  // 登录配置在这页只读，值来自同一次 /api/onboarding；没有输入框，只有一条去向导第 3 步的链接。
+  // 登录配置在这页只读，值来自同一次 /api/onboarding；没有输入框，只有一条去「GitHub 接入 → GitHub 登录」的链接。
   assert.match(text(section('GitHub 登录（只读）')), /Iv1\.console/);
-  assert.match(text(section('GitHub 登录（只读）')), /控制台向导保存/);
+  assert.match(text(section('GitHub 登录（只读）')), /控制台保存/);
   assert.equal(section('GitHub 登录（只读）').querySelectorAll('input, select, textarea, button').length, 0);
   // One-time wizard steps stay in the wizard: nothing here creates an App or installs one.
   assert.ok(!panel.querySelectorAll('button').some(b => /创建|安装|跳过|manifest/i.test(b.textContent)));
@@ -369,8 +369,11 @@ test('global settings change the wizard settings and shared models without a pro
   assert.match(text(section('Cloudflare Tunnel')), /未配置/); assert.equal(buttons(section('Cloudflare Tunnel'), '撤销 token').length, 0);
 
   // The accounts category merges bot accounts and installation archives into the unified Bot -> Org -> Repo table,
-  // followed by the wizard's App (flagging the webhook left on the old address) and rate limits.
-  await open('accounts'); assert.deepEqual(cards(), ['机器人与组织仓库', '系统初始化使用的 GitHub App', '平台排队限流状态', 'GitHub 请求额度']);
+  // followed by the wizard's App (flagging the webhook left on the old address), the GitHub login editor and rate limits.
+  await open('accounts'); assert.deepEqual(cards(), ['机器人与组织仓库', '系统初始化使用的 GitHub App', 'GitHub 登录', '平台排队限流状态', 'GitHub 请求额度']);
+  // The login editor is the wizard's own form, drawn from the same /api/onboarding answer.
+  assert.match(text(section('GitHub 登录')), /当前登录仍使用历史遗留的 GitHub App 凭据/);
+  assert.equal(section('GitHub 登录').querySelectorAll('button').filter(b => b.textContent === '保存登录配置').length, 1);
   const app = () => section('系统初始化使用的 GitHub App');
   assert.match(text(app()), /webhook 不在当前公网地址下/);
   assert.deepEqual(section('机器人与组织仓库').querySelectorAll('tr.gh-account-row .gh-account-name').map(node => node.textContent), ['First App', 'Second App', 'Token account']);

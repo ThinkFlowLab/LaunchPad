@@ -88,10 +88,11 @@ async function renderOnboarding(request,panel,feedback=''){
     for(const [path,content]of Object.entries(data.defaults))if(sectionNames[path])panel.append(collapsible(sectionNames[path]+' · 内置文本',content));
     panel.append(note('仓库还可提供 .agents/skills/**/SKILL.md。项目「模型」页配置项目默认模型、项目专属模型与 CLI 本地配置，「AI 团队 → 角色池」可按角色单独指定模型、职责、权限和预算，并在「Manager 提示词与规则」页签编辑分派提示词、常设规则并查看仓库 skill。项目「基本与自动化」页配置权限上限、事件来源和标签触发。项目电脑的规格、构建、环境密钥、计算节点与 SSH 主机统一在「运行环境」管理。'));next();
   }else{
+    const loginOAuthApp = (data.github_login?.oauth_apps || []).find(item => item.id === data.github_login.oauth_app_id);
     const loginSummary = data.github_login?.enabled
       ? (data.github_login.application_type === 'github_app'
         ? `已启用（工作 GitHub App${data.github_login.account?.name ? '：' + data.github_login.account.name : ''}）`
-        : '已启用（独立 OAuth App）')
+        : `已启用（独立 OAuth App${loginOAuthApp ? '：' + loginOAuthApp.name : ''}）`)
       : '使用本地账号';
     const summary=card('接入状态');summary.append(facts([['公网地址',data.public_address?.origin||'待验证'],['App',data.app?.slug||'待选择'],['安装',progress[3].text],['GitHub 登录',loginSummary],['默认模型',progress[4].ready?models.find(m=>m.id===data.model_id)?.model_name||'已配置':'待配置'],['Agent','Pi 1.4.0 · 每仓库长期容器 · 模型请求经控制面代理']]));panel.append(summary);
     const missing=progress.slice(0,6).map((item,index)=>({...item,index})).filter(item=>!item.ready);

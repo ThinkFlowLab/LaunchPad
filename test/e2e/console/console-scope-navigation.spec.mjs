@@ -141,7 +141,7 @@ test.describe('console-addresses', () => {
       await expect(nav.getByRole('link')).toHaveText(['公网与外部接入', 'GitHub 接入', '飞书接入', '共享模型', '平台助手与记忆', '工作电脑与工具', '计算节点与 SSH', '组织与用户', '存储与清理', '角色意见箱']);
       for (const [caption, key, tabTestId, expectedHash, shown] of [
         ['公网与外部接入', 'access', null, '#/settings/access', ['公网 HTTPS 地址', '公开看板独立域名', 'Cloudflare Tunnel', 'GitHub 登录（只读）', '外部执行兑换地址']],
-        ['GitHub 接入', 'github', null, '#/settings/github', ['机器人与组织仓库', '系统初始化使用的 GitHub App', '平台排队限流状态', 'GitHub 请求额度']],
+        ['GitHub 接入', 'github', null, '#/settings/github', ['机器人与组织仓库', '系统初始化使用的 GitHub App', 'GitHub 登录', '平台排队限流状态', 'GitHub 请求额度']],
         ['飞书接入', 'feishu', null, '#/settings/feishu', ['飞书应用连接']],
         ['共享模型', 'models', null, '#/settings/models', ['默认共享模型', '平台共享模型']],
         ['平台助手与记忆', 'assistant', 'settings-tab-assistant-memory', '#/settings/assistant?tab=memory', ['夜间自动记忆整理', '全平台最近整理记录']],

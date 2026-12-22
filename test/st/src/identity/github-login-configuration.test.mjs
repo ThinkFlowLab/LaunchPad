@@ -494,3 +494,201 @@ test('active login GitHub App blocks deletion, fails closed on credential revoca
   assert.equal((await admin(`/api/accounts/${appA.id}`, 'DELETE', { confirm: true })).status, 200);
   assert.equal((await admin('/api/onboarding')).value.github_login.account_id, null);
 });
+
+// Registered login-only OAuth Apps (identity.github_login_oauth_apps): the login names one, switching never loses the others.
+const oauthApps = '/api/onboarding/github-login/oauth-apps';
+const openSetting = (h, key) => h.store.secrets.open(h.store.settings.get(key), key);
+
+test('registered OAuth Apps keep their credentials across switches, so the login chooses a former App again without its secret', async t => {
+  const f = await identityFixture(t, { wizardOnly: true }), { h, admin } = f;
+  const pem = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const appSecrets = h.store.secrets.open(copyGet(h.store, 'SELECT credentials FROM accounts WHERE id=?', f.a.id).credentials, `account:${f.a.id}`);
+  await seed(h.store, 'UPDATE accounts SET credentials=? WHERE id=?',
+    h.store.secrets.seal({ ...appSecrets, private_key: pem, oauth_client_id: 'Iv1.work-app', oauth_client_secret: 'work-secret' }, `account:${f.a.id}`), f.a.id);
+  const secretA = testPassword(), secretB = testPassword();
+  const active = async () => new URL((await fetch(h.admin + '/auth/github/start', { redirect: 'manual' })).headers.get('location')).searchParams.get('client_id');
+  const signIn = async () => {
+    const identity = f.githubLogin.identity, begun = new URL((await identity.begin('apps-browser', 'login')).url);
+    const callback = new URL((await fetch(begun, { redirect: 'manual' })).headers.get('location'));
+    const result = await identity.callback('apps-browser', callback.searchParams.get('state'), callback.searchParams.get('code'));
+    await result.verification;
+    return { ...await createSession(h.store, result.principal_id, result.identity_id), principal_id: result.principal_id };
+  };
+
+  // Registering does not change the login; choosing is a separate save.
+  const addedA = await admin(oauthApps, 'POST', { name: 'Login A', client_id: 'Ov23.a', client_secret: secretA });
+  assert.equal(addedA.status, 201);
+  const idA = addedA.value.oauth_app_id;
+  assert.deepEqual(addedA.value.github_login.oauth_apps.map(app => [app.id, app.name, app.client_id, app.secret_configured, app.selected]), [[idA, 'Login A', 'Ov23.a', true, false]]);
+  assert.equal(addedA.value.github_login.oauth_apps[0].created_by_name, 'administrator');
+  assert.equal(addedA.value.github_login.enabled, false);
+  assert.equal((await admin(path, 'PUT', { application_type: 'oauth_app', enabled: true, oauth_app_id: idA })).value.github_login.oauth_app_id, idA);
+  assert.equal(await active(), 'Ov23.a');
+  const sessionA = await signIn();
+
+  // B joins the list and becomes the login: the GitHub sessions made under A end, A stays registered with its secret.
+  const idB = (await admin(oauthApps, 'POST', { name: 'Login B', client_id: 'Ov23.b', client_secret: secretB })).value.oauth_app_id;
+  const onB = (await admin(path, 'PUT', { application_type: 'oauth_app', enabled: true, oauth_app_id: idB })).value.github_login;
+  assert.equal(onB.oauth_app_id, idB); assert.equal(await active(), 'Ov23.b');
+  assert.throws(() => resolveActor(h.store, sessionA.token), /login_required/);
+  assert.deepEqual(onB.oauth_apps.map(app => [app.client_id, app.secret_configured, app.selected]), [['Ov23.a', true, false], ['Ov23.b', true, true]]);
+
+  // The working GitHub App, then A again: no secret pasted, A's own secret signs in.
+  assert.equal((await admin(path, 'PUT', { application_type: 'github_app', enabled: true, account_id: f.a.id })).status, 200);
+  assert.equal(await active(), 'Iv1.work-app');
+  assert.equal((await admin('/api/onboarding')).value.github_login.oauth_app_id, null);
+  const back = await admin(path, 'PUT', { application_type: 'oauth_app', enabled: true, oauth_app_id: idA });
+  assert.equal(back.status, 200); assert.equal(back.value.github_login.oauth_app_id, idA); assert.equal(await active(), 'Ov23.a');
+  assert.equal(openSetting(h, 'identity.github_login').client_secret, secretA);
+  const again = await signIn();
+  // Saving the App already in use keeps its GitHub sessions, as saving the same Client ID always has.
+  assert.equal((await admin(path, 'PUT', { application_type: 'oauth_app', enabled: true, oauth_app_id: idA })).status, 200);
+  assert.equal(resolveActor(h.store, again.token).principal_id, again.principal_id);
+
+  // A new secret for the App in use re-keys the login and keeps its sessions; renaming touches the list only.
+  const rotated = testPassword(), before = h.store.settings.get('identity.github_login');
+  const renamed = (await admin(oauthApps + '/' + idA, 'PATCH', { name: 'Login A (renamed)' })).value.github_login;
+  assert.equal(renamed.oauth_apps.find(app => app.id === idA).name, 'Login A (renamed)');
+  assert.equal(h.store.settings.get('identity.github_login'), before);
+  assert.equal((await admin(oauthApps + '/' + idA, 'PATCH', { client_secret: rotated })).status, 200);
+  assert.equal(openSetting(h, 'identity.github_login').client_secret, rotated);
+  assert.equal(openSetting(h, 'identity.github_login').client_id, 'Ov23.a');
+  assert.equal(resolveActor(h.store, again.token).principal_id, again.principal_id);
+  // A new secret for an App the login does not use leaves the login alone.
+  const unrelated = h.store.settings.get('identity.github_login');
+  assert.equal((await admin(oauthApps + '/' + idB, 'PATCH', { client_secret: testPassword() })).status, 200);
+  assert.equal(h.store.settings.get('identity.github_login'), unrelated);
+
+  // Neither response nor stored list shows a secret.
+  const view = JSON.stringify((await admin('/api/onboarding')).value);
+  for (const secret of [secretA, secretB, rotated, 'work-secret']) assert.ok(!view.includes(secret));
+  const [list] = await h.store.pg.sql`SELECT value FROM settings WHERE key='identity.github_login_oauth_apps'`;
+  assert.ok(!list.value.includes(secretB) && !list.value.includes(rotated));
+  assert.ok(await auditGet(h.store, "SELECT 1 FROM audit WHERE action='github_login.oauth_app_added'"));
+  assert.ok(await auditGet(h.store, "SELECT 1 FROM audit WHERE action='github_login.oauth_app_updated'"));
+});
+
+test('the OAuth App list validates entries, is super-administrator only, and keeps the App in use from deletion', async t => {
+  const h = await harness(t), { admin } = await setup(h), a = await account(admin); await repository(admin, a.id, '101');
+  const pem = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const work = await account(admin, { name: 'Work App', type: 'github_app', app_id: '555', token: undefined, private_key: pem });
+  await seed(h.store, 'UPDATE accounts SET credentials=? WHERE id=?',
+    h.store.secrets.seal({ private_key: pem, oauth_client_id: 'Ov23.recorded-by-app', oauth_client_secret: testPassword() }, `account:${work.id}`), work.id);
+  const add = body => admin(oauthApps, 'POST', { name: 'Login', client_id: 'Ov23.login', client_secret: testPassword(), ...body });
+  assert.equal((await add({ name: ' ' })).value.error, 'invalid_github_login_oauth_app_name');
+  assert.equal((await add({ name: 'x'.repeat(101) })).value.error, 'invalid_github_login_oauth_app_name');
+  assert.equal((await add({ client_id: 'Iv1.repository-app' })).value.error, 'github_login_oauth_app_required');
+  assert.equal((await add({ client_id: 'Ov23.recorded-by-app' })).value.error, 'github_login_oauth_app_required');
+  assert.equal((await add({ client_id: 'not a client id' })).value.error, 'invalid_github_client_id');
+  assert.equal((await add({ client_id: '' })).value.error, 'github_client_id_required');
+  assert.equal((await add({ client_secret: '' })).value.error, 'github_login_secret_required');
+  assert.equal((await add({ scope: 'repo' })).value.error, 'unknown_field');
+  assert.equal(h.store.settings.get('identity.github_login_oauth_apps'), undefined);
+  const id = (await add({})).value.oauth_app_id;
+  assert.equal((await add({ name: 'Same App' })).status, 409);
+  assert.equal((await add({ name: 'Same App' })).value.error, 'github_login_oauth_app_exists');
+
+  // Platform super administrators only, with the console's CSRF check.
+  const password = testPassword(); await admin('/api/users', 'POST', { username: 'tenant-admin', password, organization_ids: ['10'] });
+  const member = h.client(); await member('/api/auth/login', 'POST', { username: 'tenant-admin', password });
+  assert.equal((await member(oauthApps, 'POST', { name: 'Other', client_id: 'Ov23.other', client_secret: testPassword() })).status, 403);
+  assert.equal((await member(oauthApps + '/' + id, 'PATCH', { name: 'Taken over' })).status, 403);
+  assert.equal((await member(oauthApps + '/' + id, 'DELETE', {})).status, 403);
+  assert.equal((await admin(oauthApps + '/' + id, 'DELETE', {}, { 'X-CSRF-Token': '' })).status, 403);
+
+  // Choosing: an unknown App, a Client ID that is not the App's, and an OAuth App in GitHub App mode are refused.
+  assert.equal((await admin(path, 'PUT', { application_type: 'oauth_app', enabled: true, oauth_app_id: 'abc123' })).value.error, 'github_login_oauth_app_not_found');
+  assert.equal((await admin(path, 'PUT', { application_type: 'oauth_app', enabled: true, oauth_app_id: id, client_id: 'Ov23.other' })).value.error, 'github_login_client_id_mismatch');
+  assert.equal((await admin(path, 'PUT', { application_type: 'github_app', enabled: true, oauth_app_id: id })).value.error, 'invalid_github_login_configuration');
+  assert.equal((await admin(path, 'PUT', { application_type: 'oauth_app', enabled: true })).value.error, 'github_client_id_required');
+  assert.equal((await admin(oauthApps + '/' + id, 'PATCH', {})).value.error, 'invalid_github_login_oauth_app');
+  assert.equal((await admin(oauthApps + '/abc123', 'PATCH', { name: 'Gone' })).value.error, 'github_login_oauth_app_not_found');
+
+  // The App an enabled login uses cannot be deleted; once the login is disabled it can, and the login forgets its credentials.
+  assert.equal((await admin(path, 'PUT', { application_type: 'oauth_app', enabled: true, oauth_app_id: id })).status, 200);
+  assert.equal((await admin(oauthApps + '/' + id, 'DELETE', {})).status, 409);
+  assert.equal((await admin(oauthApps + '/' + id, 'DELETE', {})).value.error, 'github_login_oauth_app_in_use');
+  assert.equal((await admin(path, 'PUT', { application_type: 'oauth_app', enabled: false, oauth_app_id: id })).status, 200);
+  const deleted = (await admin(oauthApps + '/' + id, 'DELETE', {})).value.github_login;
+  assert.deepEqual(deleted.oauth_apps, []); assert.equal(deleted.oauth_app_id, null);
+  assert.equal(deleted.client_id, ''); assert.equal(deleted.secret_configured, false);
+  assert.equal(openSetting(h, 'identity.github_login').client_secret, '');
+  assert.ok(await auditGet(h.store, "SELECT 1 FROM audit WHERE action='github_login.oauth_app_deleted'"));
+
+  // Clearing the login secret clears the chosen App's too; a new secret for the App makes it usable again.
+  const key = testPassword(), next = (await add({ client_id: 'Ov23.next' })).value.oauth_app_id;
+  assert.equal((await admin(path, 'PUT', { application_type: 'oauth_app', enabled: true, oauth_app_id: next })).status, 200);
+  const revoked = (await admin(path, 'PUT', { application_type: 'oauth_app', enabled: false, oauth_app_id: next, revoke_secret: true })).value.github_login;
+  assert.equal(revoked.oauth_apps[0].secret_configured, false);
+  assert.equal((await admin(path, 'PUT', { application_type: 'oauth_app', enabled: true, oauth_app_id: next })).value.error, 'github_login_secret_required');
+  assert.equal((await admin(oauthApps + '/' + next, 'PATCH', { client_secret: key })).status, 200);
+  assert.equal((await admin(path, 'PUT', { application_type: 'oauth_app', enabled: true, oauth_app_id: next })).status, 200);
+  assert.equal(openSetting(h, 'identity.github_login').client_secret, key);
+});
+
+test('a login OAuth App saved before the list existed joins it on upgrade, and its sign-ins and sessions go on', async t => {
+  const f = await identityFixture(t, { wizardOnly: true }), { h, admin } = f, secret = testPassword();
+  // The configuration an upgraded deployment has: no list, the OAuth App only in the login configuration.
+  await legacyConfiguration(h, h.admin, { enabled: true, client_id: 'Ov23.legacy', client_secret: secret, application_type: 'oauth_app' });
+  const identity = f.githubLogin.identity, begun = new URL((await identity.begin('legacy-browser', 'login')).url);
+  const callback = new URL((await fetch(begun, { redirect: 'manual' })).headers.get('location'));
+  const signedIn = await identity.callback('legacy-browser', callback.searchParams.get('state'), callback.searchParams.get('code'));
+  await signedIn.verification;
+  const session = await createSession(h.store, signedIn.principal_id, signedIn.identity_id);
+  const saved = h.store.settings.get('identity.github_login');
+
+  const view = (await admin('/api/onboarding')).value.github_login;
+  assert.equal(view.oauth_apps.length, 1);
+  const [legacy] = view.oauth_apps;
+  assert.deepEqual([legacy.name, legacy.client_id, legacy.secret_configured, legacy.selected], ['Ov23.legacy', 'Ov23.legacy', true, true]);
+  assert.equal(view.oauth_app_id, legacy.id); assert.equal(view.enabled, true);
+  assert.ok(!JSON.stringify(view).includes(secret));
+  // The login configuration itself is untouched: the same sign-in path, the same session.
+  assert.equal(h.store.settings.get('identity.github_login'), saved);
+  assert.equal(f.githubLogin.identity, identity);
+  assert.equal(resolveActor(h.store, session.token).principal_id, signedIn.principal_id);
+  assert.equal((await admin('/api/onboarding')).value.github_login.oauth_apps.length, 1);
+
+  // Switching away and back needs no secret: the list kept the one the old configuration had.
+  const other = (await admin(oauthApps, 'POST', { name: 'Other', client_id: 'Ov23.other', client_secret: testPassword() })).value.oauth_app_id;
+  assert.equal((await admin(path, 'PUT', { application_type: 'oauth_app', enabled: true, oauth_app_id: other })).status, 200);
+  assert.equal((await admin(path, 'PUT', { application_type: 'oauth_app', enabled: true, oauth_app_id: legacy.id })).status, 200);
+  assert.equal(openSetting(h, 'identity.github_login').client_secret, secret);
+
+  // The form before the list (a Client ID and secret, no oauth_app_id) registers the App it names, or reuses it.
+  const posted = (await admin(path, 'PUT', { enabled: true, client_id: 'Ov23.posted', client_secret: testPassword() })).value.github_login;
+  assert.deepEqual(posted.oauth_apps.map(app => app.client_id), ['Ov23.legacy', 'Ov23.other', 'Ov23.posted']);
+  assert.equal(posted.oauth_apps.find(app => app.id === posted.oauth_app_id).client_id, 'Ov23.posted');
+  assert.equal((await admin(path, 'PUT', { enabled: true, client_id: 'Ov23.other' })).value.github_login.oauth_apps.length, 3);
+});
+
+test('an OAuth App the deployment environment supplies stays out of the list until a listed App is chosen', async t => {
+  const environmentSecret = testPassword();
+  const h = await harness(t, undefined, { githubOAuth: { clientId: 'Ov23.deployment', clientSecret: environmentSecret, redirectUri: 'http://127.0.0.1/auth/github/callback' } });
+  const { admin } = await setup(h);
+  const listed = async () => (await admin('/api/onboarding')).value.github_login;
+  const initial = await listed();
+  assert.deepEqual([initial.source, initial.oauth_apps, initial.oauth_app_id], ['deployment', [], null]);
+
+  // Saving without naming an App keeps the environment's App as the login and copies it into the configuration only.
+  for (const body of [{ enabled: false }, { application_type: 'oauth_app', enabled: true, oauth_app_id: null }, { enabled: true }]) {
+    assert.equal((await admin(path, 'PUT', body)).status, 200);
+    const view = await listed();
+    assert.deepEqual([view.client_id, view.oauth_apps, view.oauth_app_id], ['Ov23.deployment', [], null]);
+    assert.equal(h.store.settings.get('identity.github_login_oauth_apps'), undefined);
+  }
+  assert.equal((await admin('/api/auth/github/status')).value.enabled, true);
+  assert.equal(openSetting(h, 'identity.github_login').client_secret, environmentSecret);
+  await h.stop(); await h.start();
+  assert.deepEqual((await listed()).oauth_apps, []);
+
+  // A registered App joins the list on its own; the login moves to it only when it is chosen, and the copy never joins.
+  const id = (await admin(oauthApps, 'POST', { name: 'Listed', client_id: 'Ov23.listed', client_secret: testPassword() })).value.oauth_app_id;
+  assert.equal((await admin(path, 'PUT', { application_type: 'oauth_app', enabled: true, oauth_app_id: null })).value.github_login.client_id, 'Ov23.deployment');
+  const chosen = (await admin(path, 'PUT', { application_type: 'oauth_app', enabled: true, oauth_app_id: id })).value.github_login;
+  assert.deepEqual([chosen.client_id, chosen.oauth_app_id], ['Ov23.listed', id]);
+  assert.equal(openSetting(h, 'identity.github_login').from_environment, undefined);
+  assert.equal((await admin(path, 'PUT', { enabled: false })).status, 200);
+  assert.deepEqual((await listed()).oauth_apps.map(app => app.client_id), ['Ov23.listed']);
+  assert.ok(!JSON.stringify(await listed()).includes(environmentSecret));
+});

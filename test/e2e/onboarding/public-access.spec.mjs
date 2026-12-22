@@ -6,7 +6,7 @@ import { recordAccountActor } from '../../../dist/app/accounts.js';
 import { seed } from '../../fixtures/store.mjs';
 
 // 公网接入页：公网地址、它的检查结果、Tunnel 状态和 GitHub 登录配置要能同屏读完。登录配置在这里只读，
-// 编辑仍然只在接入向导第 3 步，所以这一页不新增请求，也不出现能改配置的控件。
+// 编辑在「GitHub 接入 → GitHub 登录」（与向导第 3 步共用一份表单），所以这一页不新增请求，也不出现能改配置的控件。
 async function localLogin(page, origin, password) {
   await page.goto(origin);
   await page.getByLabel('用户名', { exact: true }).fill('administrator');
@@ -39,10 +39,10 @@ test('公网接入同屏显示地址、验证结果、Tunnel 与只读的 GitHub
     await expect(card).toContainText('未填写');
     await expect(card).toContainText('未保存');
     await expect(card).toContainText(h.admin + '/auth/github/callback');
-    // 只读：没有输入框、选择框或按钮，只有一条去向导第 3 步的链接。
+    // 只读：没有输入框、选择框或按钮，只有一条去「GitHub 接入」登录卡片的链接。
     await expect(card.locator('input, select, textarea, button')).toHaveCount(0);
-    await expect(card.getByRole('link', { name: '系统初始化第 3 步（GitHub 登录）', exact: true })).toHaveAttribute('href', '#/settings/onboarding/2');
-    await expect(card).toContainText('切换认证方式、更换 GitHub App 或更换 Client ID 后，现有 GitHub 会话将失效');
+    await expect(card.getByRole('link', { name: 'GitHub 接入 → GitHub 登录', exact: true })).toHaveAttribute('href', '#/settings/github');
+    await expect(card).toContainText('切换认证方式、更换 GitHub App 或改用另一个 OAuth App 后，现有 GitHub 会话将失效');
     await expect(page.locator('#settings-panel')).toContainText('还没有验证过的公网地址');
     // 这一页沿用打开控制台时已经发出的请求：只读登录配置不再多读一次接口。
     expect(reads.filter(path => path === '/api/onboarding')).toHaveLength(1);
@@ -65,7 +65,9 @@ test('已启用独立 OAuth App 时只读页显示生效值，且不回显 Clien
     await expect(card).toContainText('Client ID');
     await expect(card).toContainText('Ov23.login');
     await expect(card).toContainText('已保存（接口不回读）');
-    await expect(card).toContainText('控制台向导保存');
+    await expect(card).toContainText('控制台保存');
+    // 按 Client ID 保存的登录也登记进了 OAuth App 列表，只读卡写出它的名称。
+    await expect(card).toContainText(/使用的 OAuth App\s*Ov23\.login/);
     await expect(card).toContainText(h.admin + '/auth/github/callback');
     await expect(card).not.toContainText('仍复用仓库 GitHub App');
     // secret 不回读：整页文本里不能出现刚保存的那个值。

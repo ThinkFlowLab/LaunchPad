@@ -212,6 +212,16 @@ export class Onboarding {
       if (!this.options.githubLogin) return fail(503, 'github_login_configuration_unavailable');
       return { github_login: await this.options.githubLogin.update(user, input, consoleOrigin) };
     }
+    // The registered login-only OAuth Apps: add one, rename it or replace its secret, delete it.
+    const oauthApp = /^\/api\/onboarding\/github-login\/oauth-apps(?:\/([a-f0-9]{1,64}))?$/.exec(url.pathname);
+    if (oauthApp) {
+      const login = this.options.githubLogin;
+      if (!login) return fail(503, 'github_login_configuration_unavailable');
+      const id = oauthApp[1];
+      if (!id && method === 'POST') return login.addOAuthApp(user, input, consoleOrigin);
+      if (id && method === 'PATCH') return login.updateOAuthApp(user, id, input, consoleOrigin);
+      if (id && method === 'DELETE') return login.deleteOAuthApp(user, id, consoleOrigin);
+    }
     if(method==='POST'&&url.pathname==='/api/onboarding/installation-target'){fields(input,['target']);return this.installationTarget(input.target, identitySessionRef?.());}
     if (method === 'POST' && url.pathname === '/api/onboarding/model') {
       fields(input, ['model_id']); const model = (await this.store.pg.sql`SELECT id FROM models WHERE id=${text(input.model_id)} AND repository_id IS NULL AND api_key IS NOT NULL`)[0];

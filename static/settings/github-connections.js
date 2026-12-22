@@ -1193,6 +1193,19 @@ function githubConnectionsCard(view, reloadAll) {
   return { section, render, setBanner };
 }
 
+// GitHub login, edited with the wizard's own form (static/onboarding/login-form.js) so the two never write it differently.
+// The connections tab is super administrators' only; the server checks the same on every write.
+function githubLoginSettingsBody(view, redraw) {
+  const login = view.onboarding?.github_login;
+  if (!login) return [note(t('settings.github.login_unavailable'))];
+  if (typeof githubLoginForm !== 'function') return [note(t('settings.github.login_form_missing'))];
+  return [githubLoginForm(login, view.onboarding.app, {
+    context: 'settings',
+    onSaved: (next, _payload, message) => { view.onboarding.github_login = next; redraw(message); },
+    onChanged: next => { view.onboarding.github_login = next; },
+  })];
+}
+
 async function renderGithubConnectionsPage(request) {
   let onboarding, topology, limits;
   const loadData = async () => {
@@ -1226,6 +1239,7 @@ async function renderGithubConnectionsPage(request) {
 
   let connectionsWidget = null;
   let onboardingCard = null;
+  let loginCard = null;
   let pacingCard = null;
   let rateLimitsCard = null;
 
@@ -1240,6 +1254,7 @@ async function renderGithubConnectionsPage(request) {
     connectionsWidget.render();
     if (noticeText) connectionsWidget.setBanner(noticeText, failed);
     onboardingCard.redraw('');
+    loginCard.redraw('');
     pacingCard.redraw('');
     rateLimitsCard.redraw('');
   };
@@ -1249,6 +1264,8 @@ async function renderGithubConnectionsPage(request) {
     redraw(msg);
     connectionsWidget.render();
   }), 'h2');
+  loginCard = liveCard(t('settings.github.login_title'), redraw => githubLoginSettingsBody(view, redraw), 'h2');
+  loginCard.section.dataset.testid = 'settings-github-login';
   pacingCard = liveCard(t('settings.github.pacing_title'), redraw => pacingStatusBody(view, redraw, () => {
     if (rateLimitsCard) rateLimitsCard.redraw('');
   }), 'h2');
@@ -1256,5 +1273,5 @@ async function renderGithubConnectionsPage(request) {
     if (pacingCard) pacingCard.redraw('');
   }), 'h2');
 
-  return [connectionsWidget.section, onboardingCard.section, pacingCard.section, rateLimitsCard.section];
+  return [connectionsWidget.section, onboardingCard.section, loginCard.section, pacingCard.section, rateLimitsCard.section];
 }

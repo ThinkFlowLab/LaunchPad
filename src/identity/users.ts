@@ -73,3 +73,18 @@ export async function endSessions(store: Store, by: { token_hash?: string; user_
   if (by.identity_id) await sql`DELETE FROM sessions WHERE identity_id = ${by.identity_id}`;
   await store.changes.changed('sessions');
 }
+
+/** Display name of a user/principal for audit/metadata summaries without leaking opaque placeholders. */
+export function resolvePrincipalDisplayName(store: Store, principalId: string | null | undefined): string | null {
+  if (!principalId) return null;
+  const id = String(principalId);
+  const ext = store.directory.identities(id).filter(i => i.provider === 'github' && i.status !== 'revoked')
+    .sort((a, b) => b.verified_at - a.verified_at)[0];
+  if (typeof ext?.display_name === 'string' && ext.display_name.trim()) return ext.display_name.trim();
+  const user = store.directory.user(id);
+  if (typeof user?.username === 'string' && user.username.trim()) {
+    const placeholder = user.username.match(/^github:(\d+):/);
+    return placeholder ? `账号 #${placeholder[1]}` : user.username;
+  }
+  return null;
+}

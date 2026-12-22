@@ -103,6 +103,12 @@ label.check{flex-direction:row;align-items:flex-start;gap:8px;font-size:var(--fo
 .login-doc-links{margin-top:var(--space-3);font-size:var(--font-size-label);line-height:var(--line-height-relaxed);overflow-wrap:anywhere}
 .github-login-callback{padding:8px;background:var(--color-status-neutral-bg);white-space:normal;overflow-wrap:anywhere;word-break:break-word;min-width:0}
 .login-addresses{min-width:0}.login-addresses code{overflow-wrap:anywhere;word-break:break-word}
+/* The registered login OAuth Apps: the choice, the chosen App's facts, its actions and the inline add / rename editor. */
+.login-oauth-apps{display:flex;flex-direction:column;gap:var(--space-2);min-width:0}.login-oauth-apps p{margin:0}
+.login-oauth-apps select{width:100%;max-width:100%;min-width:0}
+.login-oauth-apps .login-oauth-actions{justify-content:flex-start;flex-wrap:wrap}
+.login-oauth-editor{display:flex;flex-direction:column;gap:var(--space-2);padding:var(--space-3);background:var(--color-surface);border:1px dashed var(--color-border);border-radius:var(--radius-3);min-width:0}
+.login-oauth-editor input{width:100%;max-width:100%;min-width:0;box-sizing:border-box}.login-oauth-editor .actions{justify-content:flex-start}
 .release-panel>label,.release-panel>details,.release-record>label,.release-record>details{margin-top:10px}.release-history{display:grid;gap:12px;margin-top:10px}.release-panel .release-jobs{display:grid;gap:8px;margin-top:10px}.release-job{padding:8px 10px;border:1px solid var(--color-border);border-radius:var(--radius-2)}.release-job p{margin:0 0 4px}.release-panel summary{cursor:pointer;color:var(--color-brand);font-size:var(--font-size-label)}.release-record textarea{font:var(--font-size-label)/1.5 ui-monospace,monospace;min-height:240px}.release-record .actions a{font-size:var(--font-size-label)}.release-panel>.view-error:empty{display:none}.release-panel .release-check-failed{color:var(--color-danger);font-weight:600}
 .form-actions{justify-content:flex-start}.view-success{margin:0;color:var(--color-success)}.flash{padding:8px 12px;border-radius:var(--radius-2);background:var(--color-success-bg)}.view-progress{margin:0;color:var(--color-info)}.view-success:empty,.view-progress:empty{display:none}
 .status-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--space-6);align-items:stretch}.status-grid>.side-card{min-width:0;height:100%;display:flex;flex-direction:column}

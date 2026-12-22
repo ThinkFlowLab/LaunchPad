@@ -6,15 +6,13 @@ function githubAddresses(saved, app, mode) {
     value.append(element('code', url), element('span', where, 'muted'));
     return value;
   };
-  const loginWhere = activeMode === 'github_app'
-    ? '所选工作 GitHub App → Identifying and authorizing users → Callback URL（添加回调，不覆盖 Setup URL）'
-    : '独立 OAuth App → Authorization callback URL';
+  const loginWhere = t(activeMode === 'github_app' ? 'github_login.addr.login_where_app' : 'github_login.addr.login_where_oauth');
   const list = facts([
-    ['登录 Callback URL', row(saved.callback_url || origin + '/auth/github/callback', loginWhere)],
-    ['安装 Setup URL', row(origin + '/onboarding/github/setup', '仓库 GitHub App → Post installation → Setup URL；向导自动填写')],
-    ['App 注册回调', row('/onboarding/github/callback', '只在向导创建仓库 GitHub App 时使用一次，不填进登录 Callback URL')],
-    ['Webhook URL', row(app?.webhook_url || origin + '/hooks/github/<account_id>/<endpoint_id>', '仓库 GitHub App → Webhook URL；由向导写入')],
+    [t('github_login.addr.login'), row(saved.callback_url || origin + '/auth/github/callback', loginWhere)],
+    [t('github_login.addr.setup'), row(origin + '/onboarding/github/setup', t('github_login.addr.setup_where'))],
+    [t('github_login.addr.register'), row('/onboarding/github/callback', t('github_login.addr.register_where'))],
+    ['Webhook URL', row(app?.webhook_url || origin + '/hooks/github/<account_id>/<endpoint_id>', t('github_login.addr.webhook_where'))],
   ]);
   list.classList.add('login-addresses');
-  return [note('各类 GitHub 回调地址各有用途，请勿互相替代：'), list];
+  return [note(t('github_login.addr.intro')), list];
 }

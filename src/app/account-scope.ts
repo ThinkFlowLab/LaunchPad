@@ -9,6 +9,7 @@ import {
   type ActorContext,
 } from '../identity/authorization.js';
 import { tenantId } from '../identity/storage.js';
+import { resolvePrincipalDisplayName } from '../identity/users.js';
 import { trustedOrganization } from './trusted-organizations.js';
 import { dropUninstalledIntegrations } from '../projects/integrations.js';
 import { detachGithubLoginAccount } from '../identity/github-login.js';
@@ -67,21 +68,6 @@ export async function resolveScopeOwnerLogin(store: Store, ownerId: string | nul
 /** Best-known GitHub owner type ('Organization' or 'User') for a numeric owner_id (ownerNames). */
 export async function resolveScopeOwnerType(store: Store, ownerId: string): Promise<'Organization' | 'User'> {
   return (await ownerNames(store, [ownerId])).get(String(ownerId))?.type ?? 'Organization';
-}
-
-/** Display name of a user/principal for audit/metadata summaries without leaking opaque placeholders. */
-export function resolvePrincipalDisplayName(store: Store, principalId: string | null | undefined): string | null {
-  if (!principalId) return null;
-  const id = String(principalId);
-  const ext = store.directory.identities(id).filter(i => i.provider === 'github' && i.status !== 'revoked')
-    .sort((a, b) => b.verified_at - a.verified_at)[0];
-  if (typeof ext?.display_name === 'string' && ext.display_name.trim()) return ext.display_name.trim();
-  const user = store.directory.user(id);
-  if (typeof user?.username === 'string' && user.username.trim()) {
-    const placeholder = user.username.match(/^github:(\d+):/);
-    return placeholder ? `账号 #${placeholder[1]}` : user.username;
-  }
-  return null;
 }
 
 /** Whether `principalId` currently holds an active derived GitHub admin grant covering an installed repo in `ownerId`. */
