@@ -1,11 +1,36 @@
-// Unified Logged-in Visual Public Board Editor (#/projects/:id/board-editor?tab=<slug>).
-// Operates directly on the project's existing `public_board_extensions` custom static-site tabs:
-// - Live preview of real published static site or isolated dry_run artifacts (cross-origin on independent
-//   board origin, or strict opaque-origin sandbox="allow-scripts" fallback when unconfigured)
+// Unified Logged-in Visual Public Board Editor (#/projects/:id/board-editor?tab=<slug|builtin>).
+// Operates directly on the project's existing `public_board_extensions` custom static-site tabs
+// alongside WYSIWYG live-board chrome listing both built-in tabs (overview/issues/prs/ci) and custom tabs:
+// - Live-board-style horizontal tab bar with built-in tab preview, custom tab switching, inline rename, & "+ 新建标签"
+// - Live preview of real built-in public board, published custom static site, or isolated dry_run artifacts
 // - Real-page click-to-select region picker bridged via postMessage (consoleOrigin + nonce verified)
 // - Multi-resolution viewport switcher (auto / 1440 / 1024 / 768 / 390px) + Unified Diff view
-// - Zero-fake-data empty state & responsive starter template creation ($BOARD_SCRIPTS_DIR + public_board_extensions)
+// - Zero-fake-data empty state & live-style starter template creation ($BOARD_SCRIPTS_DIR + public_board_extensions)
 // - Native AI Refresh Configuration modal reusing public_board_task_data_rules, project_event_triggers & schedules
+
+const BOARD_BUILTIN_TABS = [
+  { id: 'overview', label: '总览' },
+  { id: 'issues', label: 'Issue' },
+  { id: 'prs', label: 'PR' },
+  { id: 'ci', label: 'CI' },
+];
+const BOARD_BUILTIN_TAB_MAP = Object.fromEntries(BOARD_BUILTIN_TABS.map(t => [t.id, t]));
+
+function boardEditorVisibleBuiltinTabs(config) {
+  const configured = config?.builtin_tabs;
+  const builtins = [];
+  if (Array.isArray(configured) && configured.length) {
+    const seen = new Set();
+    for (const entry of configured) {
+      if (!entry || typeof entry !== 'object') continue;
+      const meta = BOARD_BUILTIN_TAB_MAP[entry.id];
+      if (!meta || seen.has(meta.id)) continue;
+      seen.add(meta.id);
+      if (entry.enabled !== false) builtins.push(meta);
+    }
+  }
+  return builtins.length ? builtins : BOARD_BUILTIN_TABS.slice();
+}
 
 const BOARD_EDITOR_ERROR_HINTS = {
   board_extension_not_found: '该自定义标签页不存在或已被删除，请刷新列表。',
@@ -14,6 +39,7 @@ const BOARD_EDITOR_ERROR_HINTS = {
   board_scripts_revision_conflict: '项目看板脚本目录已被更新（版本冲突），请刷新后重试。',
   board_origin_required: '需先由超级管理员在「系统设置 → 公网与外部接入」配置独立公开看板域名后才能发布到公开看板（仍可保存草稿与试跑预览）。',
   board_not_enabled: '请先在「项目设置 → 接入与对外 → 公开看板」开启本项目公开看板后再发布。',
+  board_builtin_not_collected: '内置公开看板尚无已采集的静态快照，请先开启公开看板并执行一次采集后再预览内置页签。',
   board_extension_disabled: '请先启用该自定义标签页后再发布到公开看板。',
   board_extension_not_published: '该自定义标签页尚未发布到公开看板，可先点击「试跑预览（Dry-run）」或「发布到公开看板」。',
   board_extension_preview_not_found: '尚无可用的试跑预览产物，请先点击「试跑预览（Dry-run）」构建一次。',
@@ -152,35 +178,50 @@ function boardEditorSection() {
 
   const live = () => current === target && renderToken === token && current.section === 'board-editor' && host.isConnected !== false;
 
+  const initialTabParam = boardEditorQueryTab(location.hash);
   const state = {
     loading: true,
     loadError: null,
     data: null, // GET /api/repositories/:id/board/editor
-    selectedSlug: boardEditorQueryTab(location.hash),
+    selectedTabKind: initialTabParam && BOARD_BUILTIN_TAB_MAP[initialTabParam] ? 'builtin' : (initialTabParam ? 'extension' : 'empty'), // 'extension' | 'builtin' | 'empty'
+    selectedSlug: initialTabParam && !BOARD_BUILTIN_TAB_MAP[initialTabParam] ? initialTabParam : null,
+    selectedBuiltinTab: initialTabParam && BOARD_BUILTIN_TAB_MAP[initialTabParam] ? initialTabParam : 'overview',
+    renamingSlug: null,
+    renamingBusy: false,
     viewMode: 'published', // 'published' | 'dry_run' | 'diff'
     viewport: 'auto', // 'auto' | '1440' | '1024' | '768' | '390'
     pickMode: true, // Default: Selection mode (选择模式); toggleable to Interactive mode (交互模式)
     selectedRegion: null,
     activePreview: null, // BoardExtensionChangePreview from assistant
     previewSession: null, // IssuedEditorPreviewSessionView
-    previewSessionKey: '', // `${slug}:${source}:${runId}:${nonceCounter}`
+    previewSessionKey: '', // `${kind}:${id}:${source}:${runId}:${nonceCounter}`
     previewLoading: false,
     previewError: null,
     previewErrorCode: null,
     previewNonceCounter: 0,
     runningDryRun: false,
     runningPublish: false,
+    runningCollect: false,
     flash: null,
     assistant: null,
   };
 
   let previewIframeEl = null;
+  let viewportFrameEl = null;
+  let liveChromeSlotEl = null;
+  let viewportContentSlotEl = null;
   let sessionSeq = 0;
   let flashTimer = null;
 
   function currentExtension() {
+    if (state.selectedTabKind !== 'extension') return null;
     if (!state.data?.extensions?.length || !state.selectedSlug) return null;
     return state.data.extensions.find(e => e.slug === state.selectedSlug) || null;
+  }
+
+  function currentBuiltinMeta() {
+    if (state.selectedTabKind !== 'builtin') return null;
+    return BOARD_BUILTIN_TAB_MAP[state.selectedBuiltinTab] || BOARD_BUILTIN_TABS[0];
   }
 
   function postToPreviewFrame(payload) {
@@ -234,12 +275,32 @@ function boardEditorSection() {
     } else if (msg.type === 'launchpad:board-picker:cancelled') {
       state.pickMode = false;
       renderToolbar();
+    } else if (
+      msg.type === 'launchpad:board-picker:tab-changed'
+      && typeof msg.tab === 'string'
+      && BOARD_BUILTIN_TAB_MAP[msg.tab]
+      && state.selectedTabKind === 'builtin'
+      && state.selectedBuiltinTab !== msg.tab
+    ) {
+      state.selectedBuiltinTab = msg.tab;
+      state.selectedRegion = null;
+      boardEditorSyncUrlTab(projectId, msg.tab);
+      renderLiveTabBar();
+      renderToolbar();
+      state.assistant?.syncSelection();
     }
   };
 
   const onWindowKeyDown = ev => {
-    if (ev.key === 'Escape' && state.pickMode && live() && !document.querySelector('dialog[open]')) {
-      setPickMode(false);
+    if (ev.key === 'Escape' && live() && !document.querySelector('dialog[open]')) {
+      if (state.renamingSlug) {
+        state.renamingSlug = null;
+        renderLiveTabBar();
+        return;
+      }
+      if (state.pickMode) {
+        setPickMode(false);
+      }
     }
   };
 
@@ -288,6 +349,60 @@ function boardEditorSection() {
   }
 
   async function ensurePreviewSession(forceReload = false) {
+    if (state.selectedTabKind === 'builtin') {
+      const tabId = state.selectedBuiltinTab || 'overview';
+      // Reuse existing mounted builtin preview session when switching between built-in tabs!
+      if (
+        !forceReload
+        && state.previewSession?.source === 'builtin'
+        && previewIframeEl
+        && previewIframeEl.isConnected
+      ) {
+        postToPreviewFrame({ type: 'launchpad:board-picker:set-tab', tab: tabId });
+        postToPreviewFrame({ type: 'launchpad:board-picker:clear-highlight' });
+        return;
+      }
+
+      const desiredKey = `builtin:${forceReload ? ++state.previewNonceCounter : state.previewNonceCounter}`;
+      if (!forceReload && state.previewSession?.source === 'builtin' && state.previewSessionKey === desiredKey) {
+        return;
+      }
+
+      const mySeq = ++sessionSeq;
+      state.previewLoading = true;
+      state.previewError = null;
+      state.previewErrorCode = null;
+      state.previewSession = null;
+      renderViewportContent();
+
+      try {
+        const session = await api(
+          `/api/repositories/${encodeURIComponent(projectId)}/board/editor/builtin-preview-session`,
+          'POST',
+          { tab: tabId },
+        );
+        if (!live() || mySeq !== sessionSeq) return;
+        state.previewSession = session;
+        state.previewSessionKey = desiredKey;
+        state.previewLoading = false;
+        state.previewError = null;
+        state.previewErrorCode = null;
+        renderViewportContent();
+        renderToolbar();
+        state.assistant?.syncSelection();
+      } catch (err) {
+        if (!live() || mySeq !== sessionSeq) return;
+        state.previewSession = null;
+        state.previewLoading = false;
+        state.previewError = err;
+        state.previewErrorCode = err?.code || null;
+        renderViewportContent();
+        renderToolbar();
+        state.assistant?.syncSelection();
+      }
+      return;
+    }
+
     const ext = currentExtension();
     if (!ext || state.viewMode === 'diff') {
       state.previewLoading = false;
@@ -302,7 +417,7 @@ function boardEditorSection() {
         : (ext.latest_preview_run_id || null))
       : null;
 
-    const desiredKey = `${ext.slug}:${source}:${runId || ''}:${forceReload ? ++state.previewNonceCounter : state.previewNonceCounter}`;
+    const desiredKey = `ext:${ext.slug}:${source}:${runId || ''}:${forceReload ? ++state.previewNonceCounter : state.previewNonceCounter}`;
     if (!forceReload && state.previewSession && state.previewSessionKey === desiredKey) {
       return;
     }
@@ -312,7 +427,7 @@ function boardEditorSection() {
     state.previewError = null;
     state.previewErrorCode = null;
     state.previewSession = null;
-    renderCanvasPane();
+    renderViewportContent();
 
     try {
       const payload = { source, ...(runId ? { run_id: runId } : {}) };
@@ -327,7 +442,7 @@ function boardEditorSection() {
       state.previewLoading = false;
       state.previewError = null;
       state.previewErrorCode = null;
-      renderCanvasPane();
+      renderViewportContent();
       renderToolbar();
       state.assistant?.syncSelection();
     } catch (err) {
@@ -336,30 +451,75 @@ function boardEditorSection() {
       state.previewLoading = false;
       state.previewError = err;
       state.previewErrorCode = err?.code || null;
-      renderCanvasPane();
+      renderViewportContent();
       renderToolbar();
       state.assistant?.syncSelection();
     }
   }
 
-  async function loadEditorState({ flashText = null, flashTone = 'success', preferredSlug = null, preferredView = null, forceReloadFrame = false } = {}) {
+  async function loadEditorState({
+    flashText = null,
+    flashTone = 'success',
+    preferredSlug = null,
+    preferredBuiltinTab = null,
+    preferredView = null,
+    forceReloadFrame = false,
+  } = {}) {
     state.loading = !state.data;
     state.loadError = null;
     try {
+      const prevKind = state.selectedTabKind;
       const prevExt = currentExtension();
-      const prevScriptsRev = state.data?.scripts_revision;
+      const prevBuiltin = state.selectedBuiltinTab;
       const data = await api(`/api/repositories/${encodeURIComponent(projectId)}/board/editor`);
       if (!live()) return;
       state.data = data;
       state.loading = false;
 
       const list = Array.isArray(data.extensions) ? data.extensions : [];
-      const wanted = preferredSlug || state.selectedSlug || boardEditorQueryTab(location.hash);
-      const matched = wanted ? list.find(e => e.slug === wanted) : null;
-      const nextSlug = matched ? matched.slug : (list[0]?.slug || null);
-      const slugChanged = nextSlug !== state.selectedSlug;
+      const visibleBuiltins = boardEditorVisibleBuiltinTabs(data.board?.config);
+      const currentTarget = state.selectedTabKind === 'extension'
+        ? state.selectedSlug
+        : state.selectedTabKind === 'builtin'
+          ? state.selectedBuiltinTab
+          : null;
+      const wanted = preferredSlug || preferredBuiltinTab || currentTarget || boardEditorQueryTab(location.hash);
+
+      let nextKind = 'empty';
+      let nextSlug = null;
+      let nextBuiltin = visibleBuiltins[0]?.id || 'overview';
+
+      if (preferredBuiltinTab && BOARD_BUILTIN_TAB_MAP[preferredBuiltinTab]) {
+        nextKind = 'builtin';
+        nextBuiltin = preferredBuiltinTab;
+      } else if (preferredSlug && list.some(e => e.slug === preferredSlug)) {
+        nextKind = 'extension';
+        nextSlug = preferredSlug;
+      } else if (wanted && list.some(e => e.slug === wanted)) {
+        nextKind = 'extension';
+        nextSlug = wanted;
+      } else if (wanted && BOARD_BUILTIN_TAB_MAP[wanted]) {
+        nextKind = 'builtin';
+        nextBuiltin = wanted;
+      } else if (list.length > 0) {
+        nextKind = 'extension';
+        nextSlug = list[0].slug;
+      } else {
+        nextKind = 'empty';
+      }
+
+      const targetChanged = nextKind !== prevKind
+        || (nextKind === 'extension' && nextSlug !== prevExt?.slug)
+        || (nextKind === 'builtin' && nextBuiltin !== prevBuiltin);
+
+      state.selectedTabKind = nextKind;
       state.selectedSlug = nextSlug;
-      boardEditorSyncUrlTab(projectId, nextSlug);
+      if (nextKind === 'builtin') state.selectedBuiltinTab = nextBuiltin;
+      if (state.renamingSlug && !list.some(e => e.slug === state.renamingSlug)) {
+        state.renamingSlug = null;
+      }
+
+      boardEditorSyncUrlTab(projectId, nextKind === 'extension' ? nextSlug : nextKind === 'builtin' ? nextBuiltin : null);
 
       const nextExt = currentExtension();
       if (state.activePreview) {
@@ -371,29 +531,31 @@ function boardEditorSection() {
           state.activePreview = null;
           state.assistant?.notifyInvalidation(
             !nextExt
-              ? '目标自定义标签页已不存在，已清除旧预览。'
-              : slugChanged
+              ? (nextKind === 'builtin' ? '已切换到内置页签，原自定义标签页的变更预览已失效。' : '目标自定义标签页已不存在，已清除旧预览。')
+              : targetChanged
                 ? `已切换到标签页「${nextExt.title}」，旧标签页的变更预览已失效。`
                 : '标签页或脚本版本已发生变化，旧变更预览已清除。',
           );
         }
       }
-      if (prevExt && (!nextExt || prevExt.slug !== nextExt.slug)) {
+      if (targetChanged) {
         state.selectedRegion = null;
-      } else if (prevScriptsRev !== undefined && prevScriptsRev !== data.scripts_revision && !state.activePreview) {
-        // Keep selection cleared if underlying scripts changed drastically on reload.
       }
 
-      if (preferredView) {
-        state.viewMode = preferredView;
-      } else if (slugChanged || !state.previewSession) {
-        state.viewMode = pickDefaultViewForExt(nextExt);
+      if (nextKind === 'extension') {
+        if (preferredView) {
+          state.viewMode = preferredView;
+        } else if (targetChanged || !state.previewSession || state.previewSession.source === 'builtin') {
+          state.viewMode = pickDefaultViewForExt(nextExt);
+        }
       }
 
       renderShell();
       if (flashText) setFlash(flashText, flashTone);
-      if (nextExt && state.viewMode !== 'diff') {
-        await ensurePreviewSession(forceReloadFrame || slugChanged);
+      if (nextKind === 'builtin') {
+        await ensurePreviewSession(forceReloadFrame || prevKind !== 'builtin');
+      } else if (nextKind === 'extension' && nextExt && state.viewMode !== 'diff') {
+        await ensurePreviewSession(forceReloadFrame || targetChanged);
       }
     } catch (err) {
       if (!live()) return;
@@ -403,8 +565,38 @@ function boardEditorSection() {
     }
   }
 
-  async function selectTab(slug) {
-    if (!slug || slug === state.selectedSlug) return;
+  async function selectBuiltinTab(tabId) {
+    if (!BOARD_BUILTIN_TAB_MAP[tabId]) return;
+    if (state.selectedTabKind === 'builtin' && state.selectedBuiltinTab === tabId && state.previewSession?.source === 'builtin') {
+      return;
+    }
+    const wasBuiltin = state.selectedTabKind === 'builtin' && state.previewSession?.source === 'builtin' && previewIframeEl?.isConnected;
+    state.renamingSlug = null;
+    state.selectedTabKind = 'builtin';
+    state.selectedSlug = null;
+    state.selectedBuiltinTab = tabId;
+    state.selectedRegion = null;
+    if (state.activePreview) {
+      state.activePreview = null;
+      state.assistant?.notifyInvalidation(`已切换到内置页签「${BOARD_BUILTIN_TAB_MAP[tabId].label}」，原自定义标签页的变更预览已失效。`);
+    }
+    boardEditorSyncUrlTab(projectId, tabId);
+    renderLiveTabBar();
+    renderToolbar();
+    state.assistant?.syncSelection();
+    if (wasBuiltin) {
+      postToPreviewFrame({ type: 'launchpad:board-picker:set-tab', tab: tabId });
+      postToPreviewFrame({ type: 'launchpad:board-picker:clear-highlight' });
+      return;
+    }
+    await ensurePreviewSession(true);
+  }
+
+  async function selectCustomTab(slug) {
+    if (!slug) return;
+    if (state.selectedTabKind === 'extension' && state.selectedSlug === slug) return;
+    state.renamingSlug = null;
+    state.selectedTabKind = 'extension';
     state.selectedSlug = slug;
     state.selectedRegion = null;
     if (state.activePreview && state.activePreview.slug !== slug) {
@@ -414,9 +606,92 @@ function boardEditorSection() {
     boardEditorSyncUrlTab(projectId, slug);
     const ext = currentExtension();
     state.viewMode = pickDefaultViewForExt(ext);
+    renderLiveTabBar();
     renderToolbar();
     state.assistant?.syncSelection();
     await ensurePreviewSession(true);
+  }
+
+  async function submitInlineRename(ext, rawTitle) {
+    if (!ext || !state.data?.can_configure || state.renamingBusy) return;
+    const nextTitle = String(rawTitle || '').trim();
+    if (!nextTitle || nextTitle.length > 64) {
+      setFlash('标签页显示名称需为 1–64 个字符。', 'error');
+      const inp = liveChromeSlotEl?.querySelector('[data-testid="board-tab-rename-input"]');
+      if (inp) inp.focus();
+      return;
+    }
+    if (nextTitle === ext.title) {
+      state.renamingSlug = null;
+      renderLiveTabBar();
+      return;
+    }
+    state.renamingBusy = true;
+    renderLiveTabBar();
+    try {
+      const updated = await api(
+        `/api/repositories/${encodeURIComponent(projectId)}/board/extensions/${encodeURIComponent(ext.slug)}`,
+        'PUT',
+        { expected_revision: ext.revision, title: nextTitle },
+      );
+      if (!live()) return;
+      const savedExt = updated?.extension;
+      if (savedExt && Array.isArray(state.data?.extensions)) {
+        state.data.extensions = state.data.extensions.map(item => (
+          item.slug === ext.slug
+            ? {
+                ...item,
+                ...savedExt,
+                has_published_artifact: item.has_published_artifact,
+                latest_preview_run_id: item.latest_preview_run_id,
+                public_tab_url: item.public_tab_url,
+              }
+            : item
+        ));
+      }
+      state.renamingSlug = null;
+      if (state.activePreview?.slug === ext.slug) {
+        state.activePreview = null;
+        state.assistant?.notifyInvalidation(`已将标签页重命名为「${nextTitle}」（版本更新），旧变更预览已清除。`);
+      }
+      renderLiveTabBar();
+      renderToolbar();
+      state.assistant?.syncSelection();
+      setFlash(`已将标签页重命名为「${nextTitle}」并同步至公开看板导航。`, 'success');
+    } catch (err) {
+      if (!live()) return;
+      setFlash('重命名失败：' + boardEditorErrorText(err), 'error');
+      if (err?.code === 'board_extension_revision_conflict' || err?.code === 'board_extension_not_found') {
+        state.renamingSlug = null;
+        await loadEditorState();
+      }
+    } finally {
+      state.renamingBusy = false;
+      if (live()) renderLiveTabBar();
+    }
+  }
+
+  async function runBuiltinCollect() {
+    if (!state.data?.can_configure || state.runningCollect) return;
+    state.runningCollect = true;
+    setFlash('已触发内置公开看板重新采集，请稍候…', 'info');
+    renderToolbar();
+    try {
+      await api(`/api/repositories/${encodeURIComponent(projectId)}/board/collect`, 'POST', {});
+      if (!live()) return;
+      await loadEditorState({
+        flashText: '已提交内置公开看板重新采集任务；采集完成后点击任意内置页签即可看到最新快照。',
+        flashTone: 'success',
+        preferredBuiltinTab: state.selectedTabKind === 'builtin' ? state.selectedBuiltinTab : 'overview',
+        forceReloadFrame: true,
+      });
+    } catch (err) {
+      if (!live()) return;
+      setFlash('触发采集失败：' + boardEditorErrorText(err), 'error');
+    } finally {
+      state.runningCollect = false;
+      if (live()) renderToolbar();
+    }
   }
 
   async function runDryRun() {
@@ -614,9 +889,9 @@ function boardEditorSection() {
 
   function openNewTabModal() {
     if (!state.data?.can_configure) return;
-    openDialog('新建自定义静态标签页（内置响应式起手模板）', (body, dlg) => {
+    openDialog('新建自定义静态标签页（与线上同风格响应式模板）', (body, dlg) => {
       body.append(
-        note('将在 $BOARD_SCRIPTS_DIR/<slug>/build.mjs 写入零依赖响应式构建脚本（遵循 LaunchPad 令牌、含 data-board-block 语义标记、读取真实看板快照与 $BOARD_DATA_DIR，绝不填假数据），并创建标准 public_board_extensions 记录。'),
+        note('将在 $BOARD_SCRIPTS_DIR/<slug>/build.mjs 写入零依赖响应式构建脚本（完全对齐线上公开看板暖白视觉与深色模式，内置 KPI 卡片、交互式历史趋势 SVG 图表、分布条形图、AI 洞察与可搜索可排序表格，读取真实快照与 $BOARD_DATA_DIR，绝不填假数据），并注册标准 public_board_extensions 标签页。'),
         buildTemplateCreatorForm(async (created, dryRunMsg, initialView) => {
           dlg.close();
           await loadEditorState({
@@ -976,8 +1251,10 @@ function boardEditorSection() {
       toolbarSlot.replaceChildren();
       return;
     }
-    const extensions = state.data.extensions || [];
     const ext = currentExtension();
+    const builtinMeta = currentBuiltinMeta();
+    const isCustom = Boolean(ext);
+    const isBuiltin = Boolean(builtinMeta);
     const canConfigure = state.data.can_configure === true;
     const hasOrigin = Boolean(state.data.board_origin?.origin);
     const boardEnabled = Boolean(state.data.board?.enabled);
@@ -990,7 +1267,7 @@ function boardEditorSection() {
     const srHeading = element('h1', '公开看板编辑器', 'board-editor-sr-only');
     bar.append(srHeading);
 
-    // Left: back link + tab selector + concise status badge + new tab button
+    // Left: back link + active tab status badge + read-only indicator
     const left = element('div', '', 'board-editor-toolbar-group');
     const back = element('a', '← 设置', 'button-link quiet');
     back.href = `#/projects/${encodeURIComponent(projectId)}/integrations?tab=board`;
@@ -998,74 +1275,57 @@ function boardEditorSection() {
     back.setAttribute('aria-label', '返回看板设置');
     left.append(back);
 
-    if (extensions.length) {
-      const sel = document.createElement('select');
-      sel.className = 'board-editor-tab-select';
-      sel.setAttribute('aria-label', '选择自定义标签页');
-      sel.dataset.testid = 'board-editor-tab-select';
-      for (const item of extensions) {
-        const statusSuffix = !item.enabled ? '（已停用）' : item.has_published_artifact ? '（已发布）' : '（未发布）';
-        sel.add(new Option(`${item.title} (${item.slug}) ${statusSuffix}`, item.slug));
-      }
-      sel.value = ext?.slug || extensions[0].slug;
-      if (ext) {
-        sel.title = `${repoFullName} · ${ext.title} (${ext.slug}) · 标签 r${ext.revision} · 脚本 r${state.data.scripts_revision}`;
-      }
-      sel.addEventListener('change', () => { void selectTab(sel.value); });
-      left.append(sel);
-    }
-
     if (ext) {
       const statusText = !ext.enabled ? '已停用' : ext.has_published_artifact ? '已发布' : '未发布';
       const statusCls = !ext.enabled ? '' : ext.has_published_artifact ? 'is-good' : 'is-warn';
       const statusPill = element('span', statusText, `board-editor-pill ${statusCls}`);
       statusPill.dataset.testid = 'board-editor-status-pill';
-      statusPill.title = `标签 r${ext.revision} · 脚本 r${state.data.scripts_revision}`;
+      statusPill.title = `${ext.title} (${ext.slug}) · 标签 r${ext.revision} · 脚本 r${state.data.scripts_revision}`;
+      left.append(statusPill);
+    } else if (builtinMeta) {
+      const statusPill = element('span', `内置 · ${builtinMeta.label}`, 'board-editor-pill is-info');
+      statusPill.dataset.testid = 'board-editor-status-pill';
+      statusPill.title = '托管公开看板原生内置页签（与线上完全一致，只读预览；自定义标签页可在下方标签栏新增与编辑）';
       left.append(statusPill);
     }
 
     if (!canConfigure) {
       const roPill = element('span', '只读模式', 'board-editor-pill is-info');
       roPill.dataset.testid = 'board-editor-readonly-banner';
-      roPill.title = '当前账号为只读模式：可切换真实自定义标签页与多分辨率视口、点选区块并与右侧助手沟通，不能保存脚本、应用变更或发布。';
+      roPill.title = '当前账号为只读模式：可切换内置与自定义标签页、多分辨率视口与点选区块，不能新建、重命名、保存脚本或发布。';
       left.append(roPill);
     }
 
-    if (canConfigure) {
-      const newBtn = button('+ 新建', openNewTabModal, 'quiet');
-      newBtn.title = '新建自定义标签页';
-      newBtn.setAttribute('aria-label', '新建自定义标签页');
-      newBtn.dataset.testid = 'board-editor-new-tab-btn';
-      left.append(newBtn);
-    }
-
-    // Center: view switcher (Published / Dry-run / Diff) + viewport switcher + mode switcher (Interact / Select)
+    // Center: view switcher (custom tabs) + viewport switcher + mode switcher (Interact / Select)
     const center = element('div', '', 'board-editor-toolbar-group');
-    if (ext) {
-      const viewSeg = element('div', '', 'board-editor-seg');
-      viewSeg.setAttribute('role', 'group');
-      viewSeg.setAttribute('aria-label', '预览视图切换');
-      for (const [m, label, title, tid] of [
-        ['published', '线上', '线上已发布版本', 'board-view-published'],
-        ['dry_run', '试跑', '试跑预览（Dry-run）', 'board-view-dry-run'],
-        ['diff', 'Diff', '待确认代码与配置变更 Diff', 'board-view-diff'],
-      ]) {
-        const isActive = state.viewMode === m;
-        const hasPending = m === 'diff' && Boolean(state.activePreview);
-        const b = button(label, () => {
-          state.viewMode = m;
-          if (m === 'diff') {
-            renderToolbar();
-            renderCanvasPane();
-          } else {
-            renderToolbar();
-            void ensurePreviewSession(false);
-          }
-        }, 'quiet' + (isActive ? ' is-active' : '') + (hasPending ? ' has-pending' : ''));
-        b.title = title;
-        b.setAttribute('aria-pressed', isActive ? 'true' : 'false');
-        b.dataset.testid = tid;
-        viewSeg.append(b);
+    if (isCustom || isBuiltin) {
+      if (isCustom) {
+        const viewSeg = element('div', '', 'board-editor-seg');
+        viewSeg.setAttribute('role', 'group');
+        viewSeg.setAttribute('aria-label', '预览视图切换');
+        for (const [m, label, title, tid] of [
+          ['published', '线上', '线上已发布版本', 'board-view-published'],
+          ['dry_run', '试跑', '试跑预览（Dry-run）', 'board-view-dry-run'],
+          ['diff', 'Diff', '待确认代码与配置变更 Diff', 'board-view-diff'],
+        ]) {
+          const isActive = state.viewMode === m;
+          const hasPending = m === 'diff' && Boolean(state.activePreview);
+          const b = button(label, () => {
+            state.viewMode = m;
+            if (m === 'diff') {
+              renderToolbar();
+              renderViewportContent();
+            } else {
+              renderToolbar();
+              void ensurePreviewSession(false);
+            }
+          }, 'quiet' + (isActive ? ' is-active' : '') + (hasPending ? ' has-pending' : ''));
+          b.title = title;
+          b.setAttribute('aria-pressed', isActive ? 'true' : 'false');
+          b.dataset.testid = tid;
+          viewSeg.append(b);
+        }
+        center.append(viewSeg);
       }
 
       const vpSeg = element('div', '', 'board-editor-seg');
@@ -1081,8 +1341,7 @@ function boardEditorSection() {
       ]) {
         const b = button(label, () => {
           state.viewport = key;
-          const frame = canvasPaneEl?.querySelector('.board-editor-viewport-frame');
-          if (frame) frame.dataset.viewport = key;
+          if (viewportFrameEl) viewportFrameEl.dataset.viewport = key;
           renderToolbar();
         }, state.viewport === key ? 'quiet is-active' : 'quiet');
         b.title = title;
@@ -1091,13 +1350,13 @@ function boardEditorSection() {
         vpSeg.append(b);
       }
 
-      const canSwitchMode = state.viewMode !== 'diff' && Boolean(state.previewSession);
+      const canSwitchMode = (isBuiltin || state.viewMode !== 'diff') && Boolean(state.previewSession);
       const modeSeg = element('div', '', 'board-editor-seg board-editor-mode-seg');
       modeSeg.setAttribute('role', 'group');
       modeSeg.setAttribute('aria-label', '预览模式切换');
       modeSeg.dataset.testid = 'board-editor-mode-switcher';
       for (const [isPick, label, title, tid] of [
-        [false, '交互模式', '交互模式：直接点击并操作预览页面内控件与链接', 'board-mode-interact'],
+        [false, '交互模式', '交互模式：直接点击并操作预览页面内图表、筛选器与控件', 'board-mode-interact'],
         [true, '选择模式', '选择模式（默认）：在左侧真实页面点选区块交给右侧助手', 'board-mode-select'],
       ]) {
         const active = state.pickMode === isPick;
@@ -1112,10 +1371,10 @@ function boardEditorSection() {
         modeSeg.append(b);
       }
 
-      center.append(viewSeg, vpSeg, modeSeg);
+      center.append(vpSeg, modeSeg);
     }
 
-    // Right: Dry-run / Publish / Scripts / AI Refresh / Live Public Link
+    // Right: Custom-tab actions OR built-in tab collect/open actions
     const right = element('div', '', 'board-editor-toolbar-group');
     if (ext) {
       if (canConfigure) {
@@ -1147,40 +1406,244 @@ function boardEditorSection() {
         openLive.dataset.testid = 'board-editor-open-public';
         right.append(openLive);
       }
+    } else if (builtinMeta) {
+      if (canConfigure && boardEnabled && hasOrigin) {
+        const collectBtn = button(state.runningCollect ? '采集中…' : '刷新快照', () => { void runBuiltinCollect(); }, 'quiet');
+        collectBtn.disabled = state.runningCollect;
+        collectBtn.title = '立即触发一次内置公开看板数据采集';
+        collectBtn.dataset.testid = 'board-editor-collect-builtin';
+        right.append(collectBtn);
+      }
+      if (boardEnabled && state.data.board?.url) {
+        const openLive = link(`${state.data.board.url}#${encodeURIComponent(builtinMeta.id)}`, '公开页 ↗', 'button-link quiet');
+        openLive.title = '在新标签页打开托管公开看板对应内置页签';
+        openLive.dataset.testid = 'board-editor-open-public';
+        right.append(openLive);
+      }
     }
 
     bar.append(left, center, right);
     toolbarSlot.replaceChildren(bar);
   }
 
-  function renderCanvasPane() {
-    if (!canvasPaneEl || !state.data) return;
-    canvasPaneEl.replaceChildren();
+  function renderLiveTabBar() {
+    if (!liveChromeSlotEl || !state.data) return;
+    const canConfigure = state.data.can_configure === true;
+    const builtinTabs = boardEditorVisibleBuiltinTabs(state.data.board?.config);
+    const extensions = Array.isArray(state.data.extensions) ? state.data.extensions : [];
+    const titleLabel = state.data.board?.config?.title_label;
+    const brandText = titleLabel ? `${titleLabel} · GitHub 状态看板` : 'GitHub 状态看板';
+
+    const chrome = element('div', '', 'board-live-chrome');
+    chrome.dataset.testid = 'board-live-chrome';
+
+    const brand = element('div', '', 'board-live-brand');
+    const brandTitle = element('span', brandText, 'board-live-brand-title');
+    brandTitle.title = brandText;
+    const repoBadge = element('span', repoFullName, 'board-live-repo');
+    repoBadge.title = repoFullName;
+    brand.append(brandTitle, repoBadge);
+
+    const tabsNav = element('div', '', 'board-live-tabs');
+    tabsNav.setAttribute('role', 'tablist');
+    tabsNav.setAttribute('aria-label', '公开看板标签栏');
+    tabsNav.dataset.testid = 'board-editor-tab-bar';
+
+    // 1. Built-in tabs (identical order & labels to live hosted public board)
+    for (const bt of builtinTabs) {
+      const isActive = state.selectedTabKind === 'builtin' && state.selectedBuiltinTab === bt.id;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.role = 'tab';
+      btn.className = 'quiet board-live-tab is-builtin' + (isActive ? ' is-active' : '');
+      btn.textContent = bt.label;
+      btn.setAttribute('aria-selected', isActive ? 'true' : 'false');
+      btn.title = `内置页签「${bt.label}」· 点击预览真实线上看板`;
+      btn.dataset.testid = `board-tab-builtin-${bt.id}`;
+      btn.dataset.tabId = bt.id;
+      btn.addEventListener('click', () => { void selectBuiltinTab(bt.id); });
+      tabsNav.append(btn);
+    }
+
+    // Subtle visual divider between built-in tabs and custom static-site tabs when any exist
+    if (extensions.length || canConfigure) {
+      const sep = element('span', '', 'board-live-tabs-sep');
+      sep.setAttribute('aria-hidden', 'true');
+      tabsNav.append(sep);
+    }
+
+    // 2. Custom static-site tabs (public_board_extensions) with inline rename
+    for (const item of extensions) {
+      const isActive = state.selectedTabKind === 'extension' && state.selectedSlug === item.slug;
+      const isEditing = canConfigure && state.renamingSlug === item.slug;
+
+      const wrap = element('div', '', 'board-live-tab-item' + (isActive ? ' is-active' : '') + (isEditing ? ' is-editing' : ''));
+      wrap.dataset.extSlug = item.slug;
+
+      if (isEditing) {
+        const form = document.createElement('form');
+        form.className = 'board-live-rename-form';
+        form.dataset.testid = 'board-tab-rename-form';
+
+        const inp = document.createElement('input');
+        inp.type = 'text';
+        inp.className = 'board-live-rename-input';
+        inp.value = item.title;
+        inp.maxLength = 64;
+        inp.required = true;
+        inp.disabled = state.renamingBusy;
+        inp.setAttribute('aria-label', `重命名标签页 ${item.slug}`);
+        inp.dataset.testid = 'board-tab-rename-input';
+
+        const saveBtn = document.createElement('button');
+        saveBtn.type = 'submit';
+        saveBtn.className = 'quiet board-live-rename-btn is-save';
+        saveBtn.textContent = '✓';
+        saveBtn.disabled = state.renamingBusy;
+        saveBtn.title = '保存标签名称';
+        saveBtn.setAttribute('aria-label', '保存标签名称');
+        saveBtn.dataset.testid = 'board-tab-rename-save';
+
+        const cancelBtn = document.createElement('button');
+        cancelBtn.type = 'button';
+        cancelBtn.className = 'quiet board-live-rename-btn is-cancel';
+        cancelBtn.textContent = '×';
+        cancelBtn.disabled = state.renamingBusy;
+        cancelBtn.title = '取消重命名';
+        cancelBtn.setAttribute('aria-label', '取消重命名');
+        cancelBtn.dataset.testid = 'board-tab-rename-cancel';
+        cancelBtn.addEventListener('click', () => {
+          state.renamingSlug = null;
+          renderLiveTabBar();
+        });
+
+        inp.addEventListener('keydown', ev => {
+          if (ev.key === 'Escape') {
+            ev.preventDefault();
+            ev.stopPropagation();
+            state.renamingSlug = null;
+            renderLiveTabBar();
+          }
+        });
+        form.addEventListener('submit', ev => {
+          ev.preventDefault();
+          void submitInlineRename(item, inp.value);
+        });
+
+        form.append(inp, saveBtn, cancelBtn);
+        wrap.append(form);
+        queueMicrotask(() => {
+          if (inp.isConnected) {
+            inp.focus();
+            inp.select();
+          }
+        });
+      } else {
+        const tabBtn = document.createElement('button');
+        tabBtn.type = 'button';
+        tabBtn.role = 'tab';
+        tabBtn.className = 'quiet board-live-tab is-custom' + (isActive ? ' is-active' : '');
+        tabBtn.setAttribute('aria-selected', isActive ? 'true' : 'false');
+        tabBtn.dataset.testid = `board-tab-${item.slug}`;
+        tabBtn.dataset.tabSlug = item.slug;
+
+        const statusLabel = !item.enabled ? '已停用' : item.has_published_artifact ? '已发布' : '未发布';
+        tabBtn.title = `${item.title} (${item.slug}) · ${statusLabel}${canConfigure ? ' · 双击或点右侧铅笔图标重命名' : ''}`;
+
+        const dotCls = !item.enabled ? 'is-disabled' : item.has_published_artifact ? 'is-published' : 'is-draft';
+        const dot = element('span', '', `board-live-tab-dot ${dotCls}`);
+        dot.setAttribute('aria-hidden', 'true');
+        const labelSpan = element('span', '', 'board-live-tab-label');
+        labelSpan.textContent = item.title;
+        tabBtn.append(dot, labelSpan);
+
+        tabBtn.addEventListener('click', () => { void selectCustomTab(item.slug); });
+        if (canConfigure) {
+          tabBtn.addEventListener('dblclick', ev => {
+            ev.preventDefault();
+            state.renamingSlug = item.slug;
+            renderLiveTabBar();
+          });
+        }
+        wrap.append(tabBtn);
+
+        if (canConfigure) {
+          const renameBtn = document.createElement('button');
+          renameBtn.type = 'button';
+          renameBtn.className = 'quiet board-live-tab-rename';
+          renameBtn.textContent = '✎';
+          renameBtn.title = `重命名「${item.title}」`;
+          renameBtn.setAttribute('aria-label', `重命名标签页 ${item.title}`);
+          renameBtn.dataset.testid = `board-tab-rename-${item.slug}`;
+          renameBtn.addEventListener('click', ev => {
+            ev.stopPropagation();
+            state.renamingSlug = item.slug;
+            renderLiveTabBar();
+          });
+          wrap.append(renameBtn);
+        }
+      }
+
+      tabsNav.append(wrap);
+    }
+
+    // 3. Direct "+ 新建标签" button right on the tab bar
+    if (canConfigure) {
+      const addBtn = document.createElement('button');
+      addBtn.type = 'button';
+      addBtn.className = 'quiet board-live-tab-add';
+      addBtn.textContent = '+ 新建标签';
+      addBtn.title = '从与线上同风格的内置响应式模板新建自定义静态标签页';
+      addBtn.setAttribute('aria-label', '新建自定义标签页');
+      addBtn.dataset.testid = 'board-editor-new-tab-btn';
+      addBtn.addEventListener('click', openNewTabModal);
+      tabsNav.append(addBtn);
+    }
+
+    chrome.append(brand, tabsNav);
+    liveChromeSlotEl.replaceChildren(chrome);
+  }
+
+  function renderViewportContent() {
+    if (!viewportContentSlotEl || !viewportFrameEl || !state.data) return;
+    viewportContentSlotEl.replaceChildren();
     previewIframeEl = null;
 
     const ext = currentExtension();
+    const builtinMeta = currentBuiltinMeta();
     const canConfigure = state.data.can_configure === true;
+    const hasOrigin = Boolean(state.data.board_origin?.origin);
+    const boardEnabled = Boolean(state.data.board?.enabled);
 
-    // Empty state: project has NO custom static-site tabs yet (NO fake data!).
-    if (!ext) {
+    viewportFrameEl.classList.remove('is-diff', 'is-placeholder');
+    viewportContentSlotEl.classList.remove('is-scrollable');
+
+    // Empty state: project has NO custom static-site tabs yet & user hasn't picked a built-in tab yet.
+    if (state.selectedTabKind === 'empty' || (!ext && !builtinMeta)) {
+      viewportFrameEl.classList.add('is-placeholder');
+      viewportContentSlotEl.classList.add('is-scrollable');
       const emptyWrap = element('div', '', 'board-editor-empty-wrap');
       const emptyCard = element('section', '', 'card board-editor-empty');
       emptyCard.dataset.testid = 'board-editor-empty-state';
       emptyCard.append(
         element('h2', '当前项目尚未创建自定义静态标签页'),
-        note('托管公开看板目前仅展示内置 4 页签（总览 / Issue / PR / CI）。可视化看板编辑器直接编辑托管站上的真实自定义静态站标签页（public_board_extensions），不展示虚假示例数据。'),
+        note('上方标签栏已列出本项目线上的原生内置页签（总览 / Issue / PR / CI）：可直接点击任意内置页签实时预览线上真实看板，或点「+ 新建标签」/ 下方模板一键创建新的自定义静态标签页（零假数据）。'),
       );
-      if (state.data.board?.enabled && state.data.board?.url) {
-        const liveWrap = element('div', '', 'actions');
-        const liveLink = link(state.data.board.url, '打开托管公开看板（内置 4 页签）↗', 'button-link btn-secondary');
+      const quickActs = element('div', '', 'actions');
+      const previewBuiltinBtn = button('预览内置「总览」页', () => { void selectBuiltinTab('overview'); }, 'btn-secondary');
+      previewBuiltinBtn.dataset.testid = 'board-editor-empty-preview-builtin';
+      quickActs.append(previewBuiltinBtn);
+      if (boardEnabled && state.data.board?.url) {
+        const liveLink = link(state.data.board.url, '打开托管公开看板（内置 4 页签）↗', 'button-link quiet');
         liveLink.dataset.testid = 'board-editor-empty-open-builtin';
-        liveWrap.append(liveLink);
-        emptyCard.append(liveWrap);
+        quickActs.append(liveLink);
       }
+      emptyCard.append(quickActs);
+
       if (canConfigure) {
         emptyCard.append(
-          element('h3', '从内置响应式起手模板一键创建（零假数据）'),
-          note('模板会向 $BOARD_SCRIPTS_DIR/<slug>/build.mjs 写入零依赖响应式构建脚本（遵循 LaunchPad 令牌、带 data-board-block 语义标记、读取真实快照与 $BOARD_DATA_DIR）并注册标准自定义标签页。'),
+          element('h3', '从内置响应式起手模板一键创建（与线上同风格 · 零假数据）'),
+          note('模板会向 $BOARD_SCRIPTS_DIR/<slug>/build.mjs 写入零依赖构建脚本（与线上看板一致的暖白视觉与深色模式，内置 KPI 卡片、交互式历史趋势图表、分布条形图与可搜索排序表格）并注册标准自定义标签页。'),
           buildTemplateCreatorForm(async (created, dryRunMsg, initialView) => {
             await loadEditorState({
               flashText: `已创建自定义标签页「${created.extension.title}」（脚本 ${created.script.path}）${dryRunMsg}。`,
@@ -1192,30 +1655,56 @@ function boardEditorSection() {
           }),
         );
       } else {
-        emptyCard.append(note('请联系项目管理员创建自定义静态标签页，或前往「看板设置」查看当前内置页签配置。'));
+        emptyCard.append(note('请联系项目管理员创建自定义静态标签页，或直接点击上方「总览 / Issue / PR / CI」预览内置页签。'));
       }
       emptyWrap.append(emptyCard);
-      canvasPaneEl.append(emptyWrap);
+      viewportContentSlotEl.append(emptyWrap);
       return;
     }
 
-    const shell = element('div', '', 'board-editor-canvas-shell');
-    const frame = element('div', '', 'board-editor-viewport-frame');
-    frame.dataset.viewport = state.viewport;
-    frame.dataset.testid = 'board-editor-viewport-frame';
+    if (ext && state.viewMode === 'diff') {
+      viewportFrameEl.classList.add('is-diff');
+      viewportContentSlotEl.classList.add('is-scrollable');
+      viewportContentSlotEl.append(renderUnifiedDiffDom(state.activePreview));
+      return;
+    }
 
-    if (state.viewMode === 'diff') {
-      frame.classList.add('is-diff');
-      frame.append(renderUnifiedDiffDom(state.activePreview));
-    } else if (state.previewLoading) {
-      frame.classList.add('is-placeholder');
+    if (state.previewLoading) {
+      viewportFrameEl.classList.add('is-placeholder');
+      viewportContentSlotEl.classList.add('is-scrollable');
       const box = element('div', '', 'board-editor-frame-placeholder');
-      box.append(consoleState('正在签发隔离预览会话', `正在加载「${ext.title}」的真实静态站页面…`, { tone: 'loading' }));
-      frame.append(box);
-    } else if (state.previewError || !state.previewSession) {
-      frame.classList.add('is-placeholder');
+      const loadingLabel = builtinMeta ? `内置「${builtinMeta.label}」页签` : `「${ext.title}」`;
+      box.append(consoleState('正在签发隔离预览会话', `正在加载${loadingLabel}的真实公开看板页面…`, { tone: 'loading' }));
+      viewportContentSlotEl.append(box);
+      return;
+    }
+
+    if (state.previewError || !state.previewSession) {
+      viewportFrameEl.classList.add('is-placeholder');
+      viewportContentSlotEl.classList.add('is-scrollable');
       const box = element('div', '', 'board-editor-frame-placeholder');
       const code = state.previewErrorCode;
+
+      if (builtinMeta) {
+        const isNotCollected = code === 'board_builtin_not_collected';
+        const title = isNotCollected ? `内置「${builtinMeta.label}」页签尚无已采集快照` : '无法加载内置页签预览';
+        const desc = isNotCollected
+          ? '请先在「看板设置」开启本项目公开看板并执行一次快照采集；采集完成后即可在此直接预览「总览 / Issue / PR / CI」真实页面。'
+          : boardEditorErrorText(state.previewError);
+        box.append(consoleState(title, desc, { tone: isNotCollected ? 'neutral' : 'error' }));
+        const actRow = element('div', '', 'actions');
+        if (canConfigure && boardEnabled && hasOrigin) {
+          actRow.append(button(state.runningCollect ? '采集中…' : '立即触发快照采集', () => { void runBuiltinCollect(); }, 'btn-primary'));
+        } else {
+          const cfgLink = element('a', '前往公开看板设置 →', 'button-link btn-secondary');
+          cfgLink.href = `#/projects/${encodeURIComponent(projectId)}/integrations?tab=board`;
+          actRow.append(cfgLink);
+        }
+        box.append(actRow);
+        viewportContentSlotEl.append(box);
+        return;
+      }
+
       const isMissingPublished = code === 'board_extension_not_published';
       const isMissingDryRun = code === 'board_extension_preview_not_found';
       const title = isMissingPublished
@@ -1247,38 +1736,61 @@ function boardEditorSection() {
         }, 'btn-secondary'));
       }
       box.append(stateEl, actRow);
-      frame.append(box);
-    } else {
-      const iframe = document.createElement('iframe');
-      iframe.className = 'board-editor-preview-frame';
-      iframe.dataset.testid = 'board-editor-preview-iframe';
-      iframe.dataset.previewMode = state.previewSession.mode;
-      iframe.dataset.previewSource = state.previewSession.source;
-      iframe.title = `${repoFullName} · ${ext.title} 公开看板预览`;
-      iframe.referrerPolicy = 'no-referrer';
-      // Strict isolation:
-      // - independent_origin: hosted on separate board domain (no console cookies / no console API access).
-      // - sandbox_degraded: hosted on /board-preview/<token>/ with opaque origin sandbox="allow-scripts" (NEVER allow-same-origin).
-      if (state.previewSession.mode === 'sandbox_degraded') {
-        iframe.setAttribute('sandbox', 'allow-scripts');
-      }
-      iframe.addEventListener('load', () => {
-        if (live() && previewIframeEl === iframe) syncPreviewPickerState();
-      });
-      iframe.src = state.previewSession.preview_url;
-      previewIframeEl = iframe;
-      frame.append(iframe);
+      viewportContentSlotEl.append(box);
+      return;
     }
 
-    shell.append(frame);
-    canvasPaneEl.append(shell);
+    const iframe = document.createElement('iframe');
+    iframe.className = 'board-editor-preview-frame';
+    iframe.dataset.testid = 'board-editor-preview-iframe';
+    iframe.dataset.previewMode = state.previewSession.mode;
+    iframe.dataset.previewSource = state.previewSession.source;
+    iframe.title = builtinMeta
+      ? `${repoFullName} · 内置「${builtinMeta.label}」公开看板预览`
+      : `${repoFullName} · ${ext.title} 公开看板预览`;
+    iframe.referrerPolicy = 'no-referrer';
+    // Strict isolation:
+    // - independent_origin: hosted on separate board domain (no console cookies / no console API access).
+    // - sandbox_degraded: hosted on /board-preview/<token>/ with opaque origin sandbox="allow-scripts" (NEVER allow-same-origin).
+    if (state.previewSession.mode === 'sandbox_degraded') {
+      iframe.setAttribute('sandbox', 'allow-scripts');
+    }
+    iframe.addEventListener('load', () => {
+      if (live() && previewIframeEl === iframe) {
+        syncPreviewPickerState();
+        if (state.selectedTabKind === 'builtin' && state.selectedBuiltinTab) {
+          postToPreviewFrame({ type: 'launchpad:board-picker:set-tab', tab: state.selectedBuiltinTab });
+        }
+      }
+    });
+    iframe.src = state.previewSession.preview_url;
+    previewIframeEl = iframe;
+    viewportContentSlotEl.append(iframe);
+  }
+
+  function renderCanvasPane() {
+    if (!canvasPaneEl || !state.data) return;
+    if (!viewportFrameEl || !liveChromeSlotEl || !viewportContentSlotEl || !viewportFrameEl.isConnected) {
+      canvasPaneEl.replaceChildren();
+      const shell = element('div', '', 'board-editor-canvas-shell');
+      viewportFrameEl = element('div', '', 'board-editor-viewport-frame');
+      viewportFrameEl.dataset.testid = 'board-editor-viewport-frame';
+      liveChromeSlotEl = element('div', '', 'board-live-chrome-slot');
+      viewportContentSlotEl = element('div', '', 'board-editor-viewport-content');
+      viewportFrameEl.append(liveChromeSlotEl, viewportContentSlotEl);
+      shell.append(viewportFrameEl);
+      canvasPaneEl.append(shell);
+    }
+    viewportFrameEl.dataset.viewport = state.selectedTabKind === 'empty' ? 'auto' : state.viewport;
+    renderLiveTabBar();
+    renderViewportContent();
   }
 
   function renderShell() {
     if (state.loading) {
       toolbarSlot.replaceChildren();
       toastSlot.replaceChildren();
-      bodySlot.replaceChildren(consoleState('正在打开公开看板编辑器', '正在加载项目自定义静态标签页列表与预览状态。', { tone: 'loading' }));
+      bodySlot.replaceChildren(consoleState('正在打开公开看板编辑器', '正在加载项目公开看板标签页与预览状态。', { tone: 'loading' }));
       return;
     }
     if (state.loadError) {
@@ -1303,20 +1815,25 @@ function boardEditorSection() {
         projectId,
         repoFullName,
         canConfigure: state.data.can_configure === true,
-        getBoardState: () => ({
-          extension: currentExtension(),
-          scriptsRevision: state.data?.scripts_revision ?? 0,
-          previewSource: state.previewSession?.source || 'none',
-          hasPreviewFrame: Boolean(state.previewSession),
-          hasIndependentOrigin: Boolean(state.data?.board_origin?.origin),
-          boardEnabled: Boolean(state.data?.board?.enabled),
-        }),
+        getBoardState: () => {
+          const builtinMeta = currentBuiltinMeta();
+          return {
+            extension: currentExtension(),
+            builtinTab: builtinMeta?.id ?? null,
+            builtinTabLabel: builtinMeta?.label ?? null,
+            scriptsRevision: state.data?.scripts_revision ?? 0,
+            previewSource: state.previewSession?.source || 'none',
+            hasPreviewFrame: Boolean(state.previewSession),
+            hasIndependentOrigin: Boolean(state.data?.board_origin?.origin),
+            boardEnabled: Boolean(state.data?.board?.enabled),
+          };
+        },
         getSelectedRegion: () => state.selectedRegion,
         onStartPick: () => {
           if (!state.previewSession) return;
-          if (state.viewMode === 'diff') {
+          if (state.selectedTabKind === 'extension' && state.viewMode === 'diff') {
             state.viewMode = state.previewSession.source === 'dry_run' ? 'dry_run' : 'published';
-            renderCanvasPane();
+            renderViewportContent();
           }
           state.pickMode = true;
           postToPreviewFrame({ type: 'launchpad:board-picker:set-mode', active: true });
@@ -1336,7 +1853,7 @@ function boardEditorSection() {
           } else {
             state.viewMode = 'diff';
             renderToolbar();
-            renderCanvasPane();
+            renderViewportContent();
           }
         },
         onFocusPreviewView: (mode, preview) => {
@@ -1344,7 +1861,7 @@ function boardEditorSection() {
           state.viewMode = mode;
           renderToolbar();
           if (mode === 'diff') {
-            renderCanvasPane();
+            renderViewportContent();
           } else {
             void ensurePreviewSession(true);
           }

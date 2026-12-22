@@ -1062,7 +1062,9 @@
       return requested;
     }
     STATE.hashSection = null;
-    if (STATE.manifestLoaded && raw) history.replaceState(history.state, '', location.pathname + location.search + '#' + fallback);
+    if (STATE.manifestLoaded && raw) {
+      try { history.replaceState(history.state, '', location.pathname + location.search + '#' + fallback); } catch { /* opaque sandbox */ }
+    }
     return fallback;
   };
 
@@ -1232,7 +1234,9 @@
     const tabs = syncTabNav();
     if (!tabs.some((t) => t.id === STATE.tab)) {
       STATE.tab = tabs[0]?.id || 'overview';
-      if (STATE.manifestLoaded && location.hash) history.replaceState(history.state, '', location.pathname + location.search + '#' + STATE.tab);
+      if (STATE.manifestLoaded && location.hash) {
+        try { history.replaceState(history.state, '', location.pathname + location.search + '#' + STATE.tab); } catch { /* opaque sandbox */ }
+      }
     }
     btn.disabled = !!STATE.status?.refreshing;
     btn.textContent = btn.disabled ? '读取中…' : '刷新视图';

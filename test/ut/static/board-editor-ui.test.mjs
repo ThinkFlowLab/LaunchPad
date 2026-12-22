@@ -51,7 +51,36 @@ test('unified board editor route parsing, query tab, unified diff DOM renderer, 
     { id: '101', section: 'board-editor', item: null },
   );
   assert.equal(page.run(`boardEditorQueryTab('#/projects/101/board-editor?tab=Quality-Report')`), 'quality-report');
+  assert.equal(page.run(`boardEditorQueryTab('#/projects/101/board-editor?tab=Overview')`), 'overview');
   assert.equal(page.run(`boardEditorQueryTab('#/projects/101/board-editor')`), null);
+
+  // Built-in tab resolution matches live public board order, enabled flags, and fallback.
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(page.run(`boardEditorVisibleBuiltinTabs(null).map(t => t.id)`))),
+    ['overview', 'issues', 'prs', 'ci'],
+  );
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(page.run(`boardEditorVisibleBuiltinTabs({
+      builtin_tabs: [
+        { id: 'ci', enabled: true },
+        { id: 'issues', enabled: false },
+        { id: 'overview', enabled: true },
+        { id: 'prs', enabled: true },
+      ],
+    }).map(t => t.id)`))),
+    ['ci', 'overview', 'prs'],
+  );
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(page.run(`boardEditorVisibleBuiltinTabs({
+      builtin_tabs: [
+        { id: 'overview', enabled: false },
+        { id: 'issues', enabled: false },
+        { id: 'prs', enabled: false },
+        { id: 'ci', enabled: false },
+      ],
+    }).map(t => t.id)`))),
+    ['overview', 'issues', 'prs', 'ci'],
+  );
 
   // Unified diff renderer safely renders config diff & file diffs with textContent (no raw HTML injection).
   const diffCheck = page.run(`(() => {
@@ -97,4 +126,5 @@ test('unified board editor route parsing, query tab, unified diff DOM renderer, 
   assert.match(page.run(`boardEditorErrorText({ code: 'board_preview_scope_mismatch' })`), /不匹配/);
   assert.match(page.run(`boardEditorErrorText({ code: 'board_preview_expired' })`), /已过期/);
   assert.match(page.run(`boardEditorErrorText({ code: 'board_origin_required' })`), /独立公开看板域名/);
+  assert.match(page.run(`boardEditorErrorText({ code: 'board_builtin_not_collected' })`), /静态快照/);
 });

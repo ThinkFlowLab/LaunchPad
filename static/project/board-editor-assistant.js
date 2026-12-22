@@ -125,20 +125,30 @@ function createBoardEditorAssistant({
   function syncQuickPrompts() {
     const sel = getSelectedRegion();
     const st = getBoardState();
-    const suggestions = sel
+    const suggestions = sel && st?.builtinTab
       ? [
-          { label: '这里怎么改一下？', text: '这里怎么改一下？请基于当前区块的真实代码给出建议，改动前先生成预览。' },
-          { label: '优化重点与口径', text: '请帮我优化这个区域：突出最关键指标、补全清晰口径说明，只改动相关区块并先试跑预览。' },
-          { label: '优化 390px 窄屏排版', text: '检查这个区块在 390px 和 768px 视口下会不会溢出或拥挤，先生成代码 Diff 与试跑预览。' },
+          { label: '仿照该内置区块做自定义页', text: `请参考我在内置「${st.builtinTabLabel || st.builtinTab}」页签中选中的这个区块风格与指标结构，帮我规划一个新的自定义静态标签页（基于真实数据，零假数据）。` },
+          { label: '解读当前区块指标口径', text: `请帮我解读内置「${st.builtinTabLabel || st.builtinTab}」页签中该区块的指标口径，并说明如何用自定义标签页扩展补充维度。` },
         ]
-      : st?.extension
+      : sel
         ? [
-            { label: '按 5 原则体检当前页', text: `请按好看板 5 条内容原则与多端响应式规范体检自定义标签页「${st.extension.title}」（${st.extension.slug}），不要编造假数据。` },
-            { label: '接入 $BOARD_DATA_DIR 报告', text: `请帮我为「${st.extension.title}」（${st.extension.slug}）接入 $BOARD_DATA_DIR 中的最新数据文件，先生成变更预览。` },
+            { label: '这里怎么改一下？', text: '这里怎么改一下？请基于当前区块的真实代码给出建议，改动前先生成预览。' },
+            { label: '优化重点与口径', text: '请帮我优化这个区域：突出最关键指标、补全清晰口径说明，只改动相关区块并先试跑预览。' },
+            { label: '优化 390px 窄屏排版', text: '检查这个区块在 390px 和 768px 视口下会不会溢出或拥挤，先生成代码 Diff 与试跑预览。' },
           ]
-        : [
-            { label: '规划首个自定义标签页', text: '当前项目还没有自定义公开看板标签页，请按好看板 5 条原则帮我规划一个基于真实数据的自定义静态标签页。' },
-          ];
+        : st?.builtinTab
+          ? [
+              { label: '仿照内置页规划自定义页', text: `我当前在查看内置「${st.builtinTabLabel || st.builtinTab}」页签，请帮我设计一个与线上看板风格一致的自定义静态标签页（带历史趋势图与交互表格，基于真实数据）。` },
+              { label: '如何新增 AI 洞察页签？', text: '请说明如何新增一个自定义静态标签页并绑定 $BOARD_DATA_DIR 与 AI 自动刷新规则。' },
+            ]
+          : st?.extension
+            ? [
+                { label: '按 5 原则体检当前页', text: `请按好看板 5 条内容原则与多端响应式规范体检自定义标签页「${st.extension.title}」（${st.extension.slug}），不要编造假数据。` },
+                { label: '接入 $BOARD_DATA_DIR 报告', text: `请帮我为「${st.extension.title}」（${st.extension.slug}）接入 $BOARD_DATA_DIR 中的最新数据文件，先生成变更预览。` },
+              ]
+            : [
+                { label: '规划首个自定义标签页', text: '当前项目还没有自定义公开看板标签页，请按好看板 5 条原则帮我规划一个基于真实数据的自定义静态标签页。' },
+              ];
     promptBar.replaceChildren(...suggestions.map(item => button(item.label, () => {
       // Quick prompt fills textarea without auto-sending.
       textareaEl.value = item.text;
@@ -540,6 +550,7 @@ function createBoardEditorAssistant({
       extension_slug: st?.extension?.slug ?? null,
       extension_title: st?.extension?.title ?? null,
       extension_revision: st?.extension?.revision ?? null,
+      builtin_tab: st?.builtinTab ?? null,
       scripts_revision: Number(st?.scriptsRevision ?? 0),
       preview_source: st?.previewSource || 'none',
       selected_region: sel

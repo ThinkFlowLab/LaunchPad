@@ -66,6 +66,8 @@ import { oldRows } from '../tasks/repo/shape.js';
 import {
   findExtensionPublishedArtifactDir,
   findLatestExtensionPreviewRun,
+  hasBuiltinBoardSnapshot,
+  issueBuiltinEditorPreviewSession,
   issueEditorPreviewSession,
   resolveRepositoryBoardLocation,
 } from './editor-preview.js';
@@ -193,8 +195,8 @@ export async function publicBoardApi(
   fallbackPublicOrigin?: string,
   runtime: { consoleOrigin?: string } = {},
 ): Promise<Json | undefined> {
-  // 0. Unified visual public board editor bootstrap & starter templates: /api/repositories/:id/board/editor[/...]
-  const editorMatch = /^\/api\/repositories\/([^/]+)\/board\/editor(?:\/(templates|from-template))?$/.exec(url.pathname);
+  // 0. Unified visual public board editor bootstrap, builtin preview & starter templates: /api/repositories/:id/board/editor[/...]
+  const editorMatch = /^\/api\/repositories\/([^/]+)\/board\/editor(?:\/(templates|from-template|builtin-preview-session))?$/.exec(url.pathname);
   if (editorMatch) {
     const repoId = editorMatch[1]!;
     const sub = editorMatch[2];
@@ -219,6 +221,7 @@ export async function publicBoardApi(
           location = null;
         }
       }
+      const hasBuiltinSnapshot = location ? await hasBuiltinBoardSnapshot(location) : false;
       const enrichedExtensions = await Promise.all(extensions.map(async ext => {
         const publishedDir = location ? await findExtensionPublishedArtifactDir(location, ext.slug) : null;
         const latestPreview = location ? await findLatestExtensionPreviewRun(location.boardRoot, ext.slug) : null;
@@ -236,6 +239,7 @@ export async function publicBoardApi(
           url: live.url,
           revision: rows.settings.revision,
           config: rows.settings.config,
+          has_builtin_snapshot: hasBuiltinSnapshot,
         },
         board_origin: origin as unknown as Json,
         can_configure: canConfigure,
@@ -248,6 +252,16 @@ export async function publicBoardApi(
 
     if (sub === 'templates' && method === 'GET') {
       return { templates: BOARD_EDITOR_TEMPLATES as unknown as Json };
+    }
+
+    if (sub === 'builtin-preview-session' && method === 'POST') {
+      if (!boards) return fail(503, 'board_service_unavailable');
+      const consoleOrigin = runtime.consoleOrigin || fallbackPublicOrigin || url.origin;
+      const session = await issueBuiltinEditorPreviewSession(store, boards.directory, repoId, input, {
+        consoleOrigin,
+        principalId: user.context?.principal_id ?? user.id,
+      });
+      return session as unknown as Json;
     }
 
     if (sub === 'from-template' && method === 'POST') {

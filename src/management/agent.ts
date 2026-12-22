@@ -494,7 +494,8 @@ export class ManagementAgent {
       extension_title:{anyOf:[{type:'null'},{...str,maxLength:64}]},
       extension_revision:{anyOf:[{type:'null'},{type:'integer',minimum:1}]},
       scripts_revision:{type:'integer',minimum:0},
-      preview_source:{type:'string',enum:['published','dry_run','none']},
+      preview_source:{type:'string',enum:['published','dry_run','builtin','none']},
+      builtin_tab:{anyOf:[{type:'null'},{type:'string',enum:['overview','issues','prs','ci']}]},
       selected_region:{anyOf:[{type:'null'},obj({
         block_id:{anyOf:[{type:'null'},{...str,maxLength:80}]},
         selector:{...str,maxLength:240},

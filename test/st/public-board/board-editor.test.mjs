@@ -185,12 +185,35 @@ test('unified public_board_extensions visual editor: migration cleanup, starter 
   const legacyRoute = await admin('/api/repositories/101/board/managed');
   assert.equal(legacyRoute.status, 404);
 
-  // 2. Empty editor state & starter templates.
+  // 2. Empty editor state, built-in preview session, & starter templates.
   const emptyEditor = await admin('/api/repositories/101/board/editor');
   assert.equal(emptyEditor.status, 200);
   assert.deepEqual(emptyEditor.value.extensions, []);
   assert.equal(emptyEditor.value.templates.length, 3);
   assert.equal(emptyEditor.value.can_configure, true);
+  assert.equal(emptyEditor.value.board.has_builtin_snapshot, true);
+
+  // Built-in preview session serves live single-repo board HTML with hidden topbar + picker + real snapshot/delivery data.
+  const badBuiltinTab = await admin('/api/repositories/101/board/editor/builtin-preview-session', 'POST', { tab: 'nope' });
+  assert.equal(badBuiltinTab.status, 400);
+  const builtinSess = await admin('/api/repositories/101/board/editor/builtin-preview-session', 'POST', { tab: 'overview' });
+  assert.equal(builtinSess.status, 201);
+  assert.equal(builtinSess.value.source, 'builtin');
+  assert.equal(builtinSess.value.mode, 'independent_origin');
+  assert.ok(builtinSess.value.preview_url.startsWith(`${f.boardOrigin}/boards/octo/hello/editor-preview/`));
+  assert.ok(builtinSess.value.preview_url.endsWith('#overview'));
+
+  const builtinHtmlRes = await fetch(builtinSess.value.preview_url);
+  assert.equal(builtinHtmlRes.status, 200);
+  const builtinHtml = await builtinHtmlRes.text();
+  assert.ok(builtinHtml.includes('data-launchpad-editor-embed="1"'), 'builtin preview must hide duplicate topbar');
+  assert.ok(builtinHtml.includes('data-launchpad-board-picker="1"'), 'builtin preview must inject read-only picker');
+  assert.equal((await fetch(new URL('./style.css', builtinSess.value.preview_url))).status, 200);
+  const builtinSnap = await (await fetch(new URL('./data/snapshot.json', builtinSess.value.preview_url))).json();
+  assert.equal(builtinSnap.overview.open_issues, 5);
+  assert.equal((await fetch(new URL('./data/delivery-health.json', builtinSess.value.preview_url))).status, 200);
+  const builtinManifest = await (await fetch(new URL('./data/manifest.json', builtinSess.value.preview_url))).json();
+  assert.deepEqual(builtinManifest.extensions, []);
 
   const tplList = await admin('/api/repositories/101/board/editor/templates');
   assert.equal(tplList.status, 200);
@@ -252,8 +275,19 @@ test('unified public_board_extensions visual editor: migration cleanup, starter 
   assert.match(previewCsp, new RegExp(`frame-ancestors 'self' ${h.admin.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
   const previewHtml = await previewHtmlRes.text();
   assert.ok(previewHtml.includes('data-launchpad-board-picker="1"'), 'editor preview HTML must inject read-only picker script');
-  assert.ok(previewHtml.includes('data-board-block='), 'starter template HTML must expose data-board-block');
+  assert.ok(previewHtml.includes('data-board-block="hero-summary"'), 'starter template HTML must expose hero-summary');
+  assert.ok(previewHtml.includes('data-board-block="history-trend-chart"'), 'starter template HTML must expose SVG history chart');
+  assert.ok(previewHtml.includes('data-board-block="distribution-bars"'), 'starter template HTML must expose distribution bars');
+  assert.ok(previewHtml.includes('data-board-block="data-inventory"'), 'starter template HTML must expose interactive table');
   assert.ok(previewHtml.includes('主干回归稳定'), 'starter template must render real $BOARD_DATA_DIR data');
+
+  // Relative ./styles.css aligns 1:1 with live board warm-paper palette, and ./app.js is valid JS.
+  const relCssRes = await fetch(new URL('./styles.css', sessRes.value.preview_url));
+  assert.equal(relCssRes.status, 200);
+  const relCss = await relCssRes.text();
+  assert.ok(relCss.includes('#f9f9f7'), 'starter template CSS must align with live board warm-paper palette');
+  const relJsRes = await fetch(new URL('./app.js', sessRes.value.preview_url));
+  assert.equal(relJsRes.status, 200);
 
   // Relative ./data.json and ../../data/snapshot.json both resolve with 200 on the preview path!
   const relDataRes = await fetch(new URL('./data.json', sessRes.value.preview_url));
@@ -306,6 +340,18 @@ test('unified public_board_extensions visual editor: migration cleanup, starter 
   const sandboxDataRes = await fetch(`${h.admin}${degradedSess.value.preview_url}data.json`);
   assert.equal(sandboxDataRes.status, 200);
   assert.equal(sandboxDataRes.headers.get('access-control-allow-origin'), '*');
+
+  // Degraded sandbox also supports built-in tab preview with opaque origin and CORS headers.
+  const degradedBuiltin = await admin('/api/repositories/101/board/editor/builtin-preview-session', 'POST', { tab: 'ci' });
+  assert.equal(degradedBuiltin.status, 201);
+  assert.equal(degradedBuiltin.value.mode, 'sandbox_degraded');
+  assert.equal(degradedBuiltin.value.sandbox, 'allow-scripts');
+  assert.ok(degradedBuiltin.value.preview_url.startsWith('/board-preview/'));
+  assert.ok(degradedBuiltin.value.preview_url.endsWith('#ci'));
+  const degradedBuiltinHtmlRes = await fetch(`${h.admin}${degradedBuiltin.value.preview_url.split('#')[0]}`);
+  assert.equal(degradedBuiltinHtmlRes.status, 200);
+  assert.equal(degradedBuiltinHtmlRes.headers.get('access-control-allow-origin'), '*');
+  assert.ok((await degradedBuiltinHtmlRes.text()).includes('data-launchpad-editor-embed="1"'));
 
   // Re-enabling independent origin fails closed on degraded /board-preview/ URL!
   await h.store.settings.set('public_board.origin', { origin: savedBoardOrigin, checked_at: new Date().toISOString() });

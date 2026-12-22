@@ -185,13 +185,33 @@ test('unified public_board_extensions visual editor: zero-fake-data empty state,
     await openEditorBtn.click();
     await expect(page).toHaveURL(/#\/projects\/101\/board-editor$/);
 
-    // 1. Empty project shows honest zero-fake-data empty state + link to built-in 4-tab board.
-    await expect(page.getByTestId('board-editor-empty-state')).toBeVisible({ timeout: 15000 });
+    // 1. Empty project shows live-board horizontal tab bar (built-in tabs + "+ 新建标签") above zero-fake-data empty state.
+    const tabBar = page.getByTestId('board-editor-tab-bar');
+    await expect(tabBar).toBeVisible({ timeout: 15000 });
+    await expect(page.getByTestId('board-editor-tab-select')).toHaveCount(0);
+    await expect(page.getByTestId('board-tab-builtin-overview')).toBeVisible();
+    await expect(page.getByTestId('board-tab-builtin-issues')).toBeVisible();
+    await expect(page.getByTestId('board-tab-builtin-prs')).toBeVisible();
+    await expect(page.getByTestId('board-tab-builtin-ci')).toBeVisible();
+    await expect(page.getByTestId('board-editor-empty-state')).toBeVisible();
     await expect(page.getByTestId('board-editor-empty-open-builtin')).toBeVisible();
 
-    // Create a real custom static-site tab from starter template -> writes $BOARD_SCRIPTS_DIR + runs initial dry_run!
-    await page.getByTestId('board-template-card-delivery-overview').click();
-    await page.getByTestId('board-template-create-btn').click();
+    // Clicking built-in tabs directly previews the real live public board without duplicate topbar!
+    await page.getByTestId('board-tab-builtin-overview').click();
+    await expect(page).toHaveURL(/#\/projects\/101\/board-editor\?tab=overview/, { timeout: 15000 });
+    const previewFrame = page.frameLocator('[data-testid="board-editor-preview-iframe"]');
+    await expect(previewFrame.locator('#tab-overview.active')).toBeVisible({ timeout: 20000 });
+    await expect(previewFrame.locator('header.topbar')).toBeHidden();
+    // Instant tab switch between built-in tabs via postMessage.
+    await page.getByTestId('board-tab-builtin-ci').click();
+    await expect(page).toHaveURL(/#\/projects\/101\/board-editor\?tab=ci/, { timeout: 15000 });
+    await expect(previewFrame.locator('#tab-ci.active')).toBeVisible({ timeout: 15000 });
+
+    // Create a real custom static-site tab from "+ 新建标签" right on the live-board tab bar!
+    await page.getByTestId('board-editor-new-tab-btn').click();
+    const firstCreateDlg = page.getByRole('dialog');
+    await firstCreateDlg.getByTestId('board-template-card-delivery-overview').click();
+    await firstCreateDlg.getByTestId('board-template-create-btn').click();
     await expect(page).toHaveURL(/#\/projects\/101\/board-editor\?tab=custom-overview/, { timeout: 25000 });
     await expect(page.getByTestId('board-view-dry-run')).toHaveAttribute('aria-pressed', 'true', { timeout: 25000 });
     await expect(page.getByTestId('board-editor-status-pill')).toContainText('未发布');
@@ -204,9 +224,24 @@ test('unified public_board_extensions visual editor: zero-fake-data empty state,
     await expect(page.getByTestId('board-mode-select')).toHaveAttribute('aria-pressed', 'true');
     await expect(page.getByTestId('board-mode-interact')).toHaveAttribute('aria-pressed', 'false');
 
-    const previewFrame = page.frameLocator('[data-testid="board-editor-preview-iframe"]');
+    // Verify live-board styled starter template renders KPI tiles, SVG history chart, distribution bars, AI insights, and interactive searchable/sortable table!
     await expect(previewFrame.locator('[data-board-block="hero-summary"]')).toContainText('交付总览', { timeout: 20000 });
+    await expect(previewFrame.locator('[data-board-block="kpi-grid"] .tile').first()).toBeVisible();
+    await expect(previewFrame.locator('[data-board-block="history-trend-chart"]')).toBeVisible();
+    await expect(previewFrame.locator('[data-board-block="distribution-bars"]')).toBeVisible();
     await expect(previewFrame.locator('[data-board-block="ai-insights"]')).toContainText('近 7 天 CI 门禁稳定');
+    await expect(previewFrame.locator('[data-board-block="data-inventory"] table')).toBeVisible();
+
+    // Switch to Interactive Mode to switch to data-files view, filter, and sort the starter template's real data table.
+    await page.getByTestId('board-mode-interact').click();
+    await previewFrame.locator('[data-table-mode="data_files"]').click();
+    await expect(previewFrame.locator('[data-board-block="data-inventory"] tbody tr').first()).toContainText('brief.json');
+    await previewFrame.locator('#table-search').fill('brief');
+    await expect(previewFrame.locator('#table-count')).toContainText('1 / 1 条');
+    await previewFrame.locator('th[data-sort-key="bytes"]').click();
+    await expect(previewFrame.locator('th[data-sort-key="bytes"]')).toHaveAttribute('aria-sort', /ascending|descending/);
+    await previewFrame.locator('#table-search').fill('');
+    await page.getByTestId('board-mode-select').click();
 
     // Verify full-height desktop split layout with compact single-row top bar and viewport-locked outer document.
     const desktopFit = await page.evaluate(() => {
@@ -224,16 +259,35 @@ test('unified public_board_extensions visual editor: zero-fake-data empty state,
     const iframeSrc = await page.getByTestId('board-editor-preview-iframe').getAttribute('src');
     expect(iframeSrc).toContain(`${f.boardOrigin}/boards/octo/hello/editor-preview/`);
 
-    // Create a second custom static-site tab and verify tab switching syncs ?tab=<slug>.
+    // Create a second custom static-site tab from the tab bar and switch back by clicking the tab directly!
     await page.getByTestId('board-editor-new-tab-btn').click();
     const createDlg = page.getByRole('dialog');
     await createDlg.getByTestId('board-template-card-ci-quality-report').click();
     await createDlg.getByTestId('board-template-create-btn').click();
     await expect(page).toHaveURL(/#\/projects\/101\/board-editor\?tab=quality-report/, { timeout: 25000 });
     await expect(previewFrame.locator('[data-board-block="hero-summary"]')).toContainText('质量报告', { timeout: 20000 });
-    await page.getByTestId('board-editor-tab-select').selectOption('custom-overview');
+    await page.getByTestId('board-tab-custom-overview').click();
     await expect(page).toHaveURL(/#\/projects\/101\/board-editor\?tab=custom-overview/, { timeout: 25000 });
     await expect(previewFrame.locator('[data-board-block="hero-summary"]')).toContainText('交付总览', { timeout: 20000 });
+
+    // Inline rename custom tab directly on the tab bar -> stays compact single-row, persists, and syncs live manifest!
+    await page.getByTestId('board-tab-rename-custom-overview').click();
+    const renameInput = page.getByTestId('board-tab-rename-input');
+    await expect(renameInput).toBeVisible();
+    const chromeStyleCheck = await page.evaluate(() => {
+      const form = document.querySelector('[data-testid="board-tab-rename-form"]');
+      const builtinTab = document.querySelector('[data-testid="board-tab-builtin-overview"]');
+      return {
+        renameSingleRow: Boolean(form && form.getBoundingClientRect().height <= 36),
+        builtinBg: builtinTab ? getComputedStyle(builtinTab).backgroundColor : '',
+      };
+    });
+    expect(chromeStyleCheck.renameSingleRow).toBe(true);
+    expect(chromeStyleCheck.builtinBg).toBe('rgba(0, 0, 0, 0)');
+    await renameInput.fill('核心交付看板');
+    await page.getByTestId('board-tab-rename-save').click();
+    await expect(page.getByTestId('board-tab-custom-overview')).toContainText('核心交付看板', { timeout: 15000 });
+    await expect(page.getByTestId('board-editor-flash')).toContainText('已将标签页重命名为「核心交付看板」');
 
     // 2. Switch across 390 / 768 / 1024 / 1440px preview presets AND browser widths: zero horizontal overflow.
     for (const vp of ['390', '768', '1024', '1440']) {
@@ -272,13 +326,19 @@ test('unified public_board_extensions visual editor: zero-fake-data empty state,
     expect(liveHtml).toContain('近 7 天 CI 门禁稳定');
     expect(liveHtml).not.toContain('data-launchpad-board-picker');
 
+    // Live board manifest also reflects the inline-renamed tab title!
+    const liveManifestRes = await fetch(`${f.boardOrigin}/boards/octo/hello/data/manifest.json`);
+    expect(liveManifestRes.status).toBe(200);
+    const liveManifest = await liveManifestRes.json();
+    expect(liveManifest.extensions.find(e => e.slug === 'custom-overview')?.title).toBe('核心交付看板');
+
     // 5. Return to Project Settings -> Public Board -> Custom Static Tabs and open directly via「可视化编辑」button!
     await page.goto(`${f.h.admin}/#/projects/101/integrations?tab=board`);
     const rowVisualBtn = page.getByTestId('board-ext-visual-edit-custom-overview');
     await expect(rowVisualBtn).toBeVisible({ timeout: 15000 });
     await rowVisualBtn.click();
     await expect(page).toHaveURL(/#\/projects\/101\/board-editor\?tab=custom-overview/, { timeout: 25000 });
-    await expect(page.getByTestId('board-editor-tab-select')).toHaveValue('custom-overview', { timeout: 15000 });
+    await expect(page.getByTestId('board-tab-custom-overview')).toHaveAttribute('aria-selected', 'true', { timeout: 15000 });
 
     // 6. Degraded opaque-origin sandbox fallback when independent board origin is removed.
     await f.h.store.settings.remove('public_board.origin');
@@ -567,9 +627,12 @@ await writeFile(join(out, 'index.html'), html, 'utf8');
     await page.getByRole('button', { name: '登录', exact: true }).click();
     await page.evaluate(() => { location.hash = '#/projects/101/board-editor?tab=metrics'; });
     await expect(page.getByTestId('board-editor-readonly-banner')).toBeVisible({ timeout: 15000 });
+    await expect(page.getByTestId('board-tab-builtin-overview')).toBeVisible();
+    await expect(page.getByTestId('board-tab-metrics')).toBeVisible();
     await expect(page.getByTestId('board-editor-dry-run')).toHaveCount(0);
     await expect(page.getByTestId('board-editor-publish')).toHaveCount(0);
     await expect(page.getByTestId('board-editor-new-tab-btn')).toHaveCount(0);
+    await expect(page.getByTestId('board-tab-rename-metrics')).toHaveCount(0);
 
     expect(errors).toEqual([]);
   } finally {

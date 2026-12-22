@@ -42,34 +42,41 @@ Every custom static-site tab must render cleanly with **zero horizontal page ove
 
 ### Reusable Layout & Business Component HTML+CSS Patterns
 
-Use semantic, zero-dependency HTML+CSS aligned with LaunchPad's `static/shell.css` color palette (`#f6f8fb` page bg, `#ffffff` surface, `#1f2937` text, `#4b5563` muted, `#1d4ed8` brand, `#15803d` success, `#b45309` warning, `#b91c1c` danger, `#d8dee9` border; WCAG AA contrast `>= 4.5:1` for body text):
+Use semantic, zero-dependency HTML+CSS aligned **1:1 with the live single-repo public board design system** (`public-board/single-repo/static/style.css` — warm paper `#f9f9f7` page bg, `#fcfcfb` card surface, `#f3f2ee` muted surface, `#0b0b0b` ink, `#52514e` secondary ink, `#898781` muted ink, `#e1e0d9` grid hairlines, `rgba(11,11,11,0.10)` borders, dataviz palette `--s1: #2a78d6`, `--s2: #eb6834`, `--s3: #1baf7a`, `--s4: #eda100`, `--s5: #e87ba4`, `--s7: #4a3aa7`, `--s8: #e34948`, status colors `--good: #0ca30c` / `--good-text: #006300` / `--warning: #fab219` / `--critical: #d03b3b`, and `@media (prefers-color-scheme: dark)` dark mode `#0d0d0d` / `#1a1a19` / `#232322`; WCAG AA contrast `>= 4.5:1` for body text):
 
-- **Page Shell & Hero (`data-board-block="hero"`)**:
+- **Health Overview Header (`data-board-block="hero-summary"`)**:
   ```html
-  <header class="board-hero" data-board-block="hero" data-block-title="Overview Summary">
-    <div class="board-hero-top">
-      <div><h1>Tab Title</h1><p class="muted">Audience &amp; objective</p></div>
-      <span class="pill">Data updated: --</span>
+  <section class="card health" data-board-block="hero-summary" data-block-title="Overview Summary">
+    <div class="health-head">
+      <div class="health-left">
+        <h1>Tab Title</h1>
+        <span class="badge good">Healthy</span>
+      </div>
+      <div class="health-meta">Snapshot: -- · Built: --</div>
     </div>
-  </header>
+    <p class="subtitle">Audience, decision goal, and exact data scope.</p>
+  </section>
   ```
-- **Responsive Grid (`data-board-block="kpi-grid"`)**:
+- **Compact KPI Tile Row (`data-board-block="kpi-grid"`)**:
   ```css
-  .kpi-grid { display: grid; gap: 14px; grid-template-columns: repeat(4, minmax(0, 1fr)); }
-  .kpi-card { min-width: 0; background: #fff; border: 1px solid #d8dee9; border-radius: 12px; padding: 14px 16px; }
-  .kpi-value { font-size: clamp(1.35rem, 2.2vw, 1.85rem); font-weight: 700; overflow-wrap: anywhere; }
-  @media (max-width: 1120px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-  @media (max-width: 560px) { .kpi-grid { grid-template-columns: 1fr; } }
+  .tiles { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
+  .tile { min-width: 0; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; }
+  .tile .label { font-size: 12px; color: var(--ink-2); }
+  .tile .value { font-size: 24px; font-weight: 650; font-variant-numeric: tabular-nums; }
+  .tile .foot { font-size: 12px; color: var(--muted); }
   ```
-- **Primary/Secondary Split (`data-board-block="analysis-split"`)**:
+- **Interactive SVG History Trend Chart (`data-board-block="history-trend-chart"`)**:
+  - Match `.trend-card` + `.trend-svg` (`viewBox`, `width: 100%; height: auto; display: block;`): include range selector pills (`.seg`, e.g. `近 14 天` / `近 30 天` / `近 12 周`), series toggle pills, subtle dashed horizontal gridlines (`var(--grid)`), soft area fill + crisp 2px polyline + hover crosshair/tooltip (`.tooltip`), and a collapsible `<details>` raw data table for accessibility.
+- **Horizontal Bar & Stacked Distribution Charts (`data-board-block="distribution-bars"`)**:
+  - Use `.bars` (`display: grid; grid-template-columns: minmax(90px, 140px) minmax(0, 1fr) auto;`) and `.stack` (`height: 12px; border-radius: 6px; overflow: hidden;`) with wrapping `.legend` swatches using `--s1..--s8` / `--good` / `--warning` / `--critical`.
+- **Interactive Searchable & Sortable Data Table (`data-board-block="data-inventory"`)**:
+  - Include compact `.filters` (text search input + category/status `<select>` + live matched count), clickable `th.sortable` headers with `aria-sort`, and wrap `<table>` in `.table-wrap { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }` (with stacked card layout on `<= 560px`) so wide tables never push `document.documentElement.scrollWidth` past `innerWidth`.
+- **Two-Column Detail Split (`data-board-block="analysis-split"`)**:
   ```css
-  .board-split { display: grid; gap: 16px; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); }
-  @media (max-width: 900px) { .board-split { grid-template-columns: 1fr; } }
+  .grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); }
+  .grid.wide { grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); }
+  @media (max-width: 560px) { .grid, .grid.wide { grid-template-columns: 1fr; } }
   ```
-- **Overflow-Safe Comparison Table & Matrix (`data-board-block="details-table"`)**:
-  - Always wrap `<table>` in `.table-wrap { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }` or switch to stacked key-value cards below `560px` so tables never push `document.documentElement.scrollWidth` past `innerWidth`.
-- **Responsive SVG Charts (`data-board-block="trend-chart"`)**:
-  - Use `viewBox` + `width: 100%; height: auto; display: block;` with concise axis labels, explicit units, optional threshold line, and wrapping legend items so labels never collide at `390px`.
 - **Relative Assets & Live Snapshot Paths**:
   - Custom static-site tabs live at `/boards/<owner>/<repo>/apps/<slug>/` (and editor previews run at the identical two-segment depth `/boards/<owner>/<repo>/editor-preview/<token>/`).
   - Reference sibling outputs with relative paths (`./data.json`, `./app.css`) and read live built-in repository snapshots via `../../data/snapshot.json` and `../../data/delivery-health.json` (gracefully handling 404/offline states during initial `dry_run`).
@@ -82,7 +89,7 @@ Use semantic, zero-dependency HTML+CSS aligned with LaunchPad's `static/shell.cs
 When working inside the logged-in public board visual editor (`#/projects/:id/board-editor?tab=<slug>`):
 
 1. **Inspect `board_context` First**
-   - `board_context` gives the active `project_id`, `extension_slug`, `extension_title`, `extension_revision`, `scripts_revision`, `preview_source` (`published` or `dry_run`), and—when the user clicked an element on the preview canvas—`selected_region` (`block_id`, `selector`, `tag`, `heading`, `breadcrumb`, `text_excerpt`, `html_snippet`).
+   - `board_context` gives the active `project_id`, `extension_slug`, `extension_title`, `extension_revision`, `builtin_tab` (`overview` / `issues` / `prs` / `ci` when the user is previewing a live built-in tab), `scripts_revision`, `preview_source` (`published`, `dry_run`, or `builtin`), and—when the user clicked an element on the preview canvas—`selected_region` (`block_id`, `selector`, `tag`, `heading`, `breadcrumb`, `text_excerpt`, `html_snippet`).
    - When the user says "这里" ("here"), "这个卡片" ("this card"), or "这张图" ("this chart"), resolve the exact target using `selected_region.block_id`, `selected_region.heading`, `selected_region.breadcrumb`, and `selected_region.selector` instead of guessing.
 2. **Read Persisted Tab & Scripts Before Proposing Changes**
    - Call `management_query` with `get_board_extension` (`slug: board_context.extension_slug`), `list_board_scripts`, and `read_board_script` on the relevant script files (plus `list_board_data` / `read_board_data` if data schema matters).

@@ -897,7 +897,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     let resourceProject = /^\/api\/repositories\/([^/]+)/.exec(path)?.[1];
     const taskId = /^\/api\/tasks\/([^/]+)/.exec(path)?.[1];
     if (taskId) resourceProject = (await store.pg.sql`SELECT repository_id FROM tasks WHERE id=${taskId}`)[0]?.repository_id;
-    const capability = /\/board\/extensions\/[^/]+\/editor-preview-session$/.test(path) ? 'tasks.read'
+    const capability = /\/board\/(?:extensions\/[^/]+\/editor-preview-session|editor\/builtin-preview-session)$/.test(path) ? 'tasks.read'
       : /\/releases(?:\/|$)/.test(path) ? 'release.manage' : /\/(?:roles|skills)(?:\/|$)/.test(path) ? 'roles.edit'
       : /\/(?:memory|memories|memory-consolidation|knowledge|knowledge-files|knowledge-directories|notes|review-learnings)(?:\/|$)/.test(path) ? 'knowledge.write'
       : (path.startsWith('/api/tasks') || /\/overview\/(?:evaluate|goals|findings)(?:\/|$)/.test(path)) ? 'tasks.write' : 'config.write';
