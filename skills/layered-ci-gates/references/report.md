@@ -20,14 +20,15 @@ Then the health of each layer: `working`, `partial` (what is missing) or `not se
 
 Follow with:
 
-- whether to use a merge queue, and why; without one, where L3 cases go and what that delays;
+- for [costly tests and review flows](pr-flow.md), map local layer names to commands, triggers and tested SHAs. Compare feasible routes, recommend one with reasons, and leave the choice to the user. Identify who approves, when to notify, and what blocks merge or publication.
+- where deferred cases run, how long failures may go unnoticed and who follows up.
 - the per-layer local commands to add and the tags or markers to use;
 - gaps that are not about placement (aggregate check, `merge_group` triggers, credentials, timeouts, contract tests);
 - **needs a decision:** anything that would weaken an existing gate, with what is lost.
 
 ## 4. Estimated time and cost
 
-Per layer: wall time, runner minutes per run, runs per day (PR pushes, queue entries, nightly), paid calls or other spending per run. Say which numbers are estimates.
+Per layer: wall time, runner minutes per run, runs per day (PR pushes, authorized runs, preflights, queue builds including rebuilds, scheduled runs), paid calls or other spending per run. Say which numbers are estimates.
 
 ## 5. Settings a person must change
 

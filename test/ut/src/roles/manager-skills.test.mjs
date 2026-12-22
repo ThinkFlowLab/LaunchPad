@@ -145,7 +145,9 @@ test('built-in ci-gates bundle explicitly supplies layered-ci-gates to Manager, 
     const paths = resolved.snapshot.skills.files.map(f => f.path);
     assert.ok(paths.includes('defaults/layered-ci-gates/SKILL.md'), `${roleId} includes layered-ci-gates`);
     assert.ok(paths.includes('defaults/layered-ci-gates/references/layers.md'), `${roleId} includes references`);
-    assert.match((await readSkillFiles(s, 'r', resolved.snapshot.skills)).find(f => f.path === 'defaults/layered-ci-gates/references/report.md').content, /# Recommendation report/);
+    const files = await readSkillFiles(s, 'r', resolved.snapshot.skills);
+    assert.match(files.find(f => f.path === 'defaults/layered-ci-gates/references/report.md').content, /# Recommendation report/);
+    assert.ok(files.some(f => f.path === 'defaults/layered-ci-gates/references/pr-flow.md' && f.content), `${roleId} can read the PR decision guide`);
   }
   assert.equal((await resolveRole(s, 'r', 'qa', 'development.issue')).snapshot.skills, null, 'QA stays clean by default');
 

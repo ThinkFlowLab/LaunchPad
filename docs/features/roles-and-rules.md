@@ -84,7 +84,7 @@ launchpad 把单个仓库的行为集中收敛在控制台的项目配置里（�
   - **内置基础能力**：使用虚拟电脑（文件与命令）是所有工作角色的内置能力，不单独设权限开关。全平台角色与助手（含全部 5 种后端 `pi`/`claude_code`/`codex`/`icode`/`workswarm`、项目工作角色、对象 Manager 分派、角色对话、个人管理助手、飞书群聊助手与夜间自动记忆整理）同时默认获得只写工具 `submit_feedback`（append-only），用于反馈真实、可复现的平台问题（Skill、工具、提示词、流程或环境）；该工具不扩大任何业务或 GitHub 权限，也不向任何角色暴露读取、检索、修改或删除意见箱的能力，并受全局意见箱开关与单次运行提交上限约束（在「系统设置 → 角色意见箱」配置）。部署带有网页读取服务时，项目工作角色、Manager 分派和角色对话还默认获得 `web_read`，用来读取公开网页正文，但只在本次运行的项目电脑开了外网出口时提供；关掉外网出口的项目看不到这个工具。它不替代任何已有能力：外部 CLI 自带的 WebFetch/WebSearch 和项目电脑里的浏览器照常可用。
 - **内置 Skill 与角色默认绑定（`skills/bundles.json`）**：平台内置五个 Skill，并按角色提供默认直接绑定与一键勾选推荐组合（`skills/bundles.json` 仅作为轻量推荐预设，不再要求用户维护中间「技能包」）：
   - `roadmap-decomposition`（规划与拆分）：默认绑定给 `Manager`；
-  - `layered-ci-gates`（CI 门禁规范）：默认绑定给 `Manager`、`Developer`、`Reviewer` 与全局管理助手；
+  - `layered-ci-gates`（CI 门禁规范）：默认绑定给 `Manager`、`Developer`、`Reviewer` 与全局管理助手。咨询 CI 改进方案时，角色会按仓库的层级名称、测试成本和权限比较随 PR 运行、维护者打标、合并队列验证和队列加按需预检，说明检视、飞书提醒和合入后回归的衔接。可参考[选型指引](../../skills/layered-ci-gates/references/pr-flow.md)，由维护者选择方案。咨询不会修改工作流、仓库设置或个人授权。
   - `test-driven-development`、`systematic-debugging`（开发与排障实践）：默认绑定给 `Developer`、`Tester`；
   - `feishu-cards`（飞书互动卡片，仅飞书渠道生效）：默认绑定给全局管理助手（Web 控制台自动过滤）与飞书群聊助手。
   - **版本演进策略**：使用默认配置（`follows_default`）的项目自动跟随最新内置 Skill 版本；已保存自定义配置的项目锁定原版本，当镜像带来新版内置 Skill 时，角色概览与角色编辑页给出「有新版本」提示并支持一键升级，绝不静默覆盖。

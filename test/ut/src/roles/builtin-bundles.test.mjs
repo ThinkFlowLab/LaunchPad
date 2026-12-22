@@ -209,6 +209,9 @@ test('service roles configure direct skill_ids, accept legacy skill_bundle_ids, 
   const feishuDefault = resolveServiceRoleSkills(s, null, managementAssistant, 'feishu');
   assert.deepEqual(feishuDefault.skillIds, ['layered-ci-gates', 'feishu-cards', 'public-board-customization', 'public-board-design', 'merge-digest']);
   assert.deepEqual(feishuDefault.skills.map(sk => sk.slug), ['layered-ci-gates', 'feishu-cards', 'public-board-customization', 'public-board-design', 'merge-digest']);
+  for (const skills of [webDefault, feishuDefault]) {
+    assert.equal(readSkill({ path: 'references/pr-flow.md' }, skills).path, 'layered-ci-gates/references/pr-flow.md');
+  }
   assert.match(readSkill({ path: 'feishu-cards/SKILL.md' }, feishuDefault).content, /feishu/i);
   assert.throws(() => readSkill({ path: 'feishu-cards/SKILL.md' }, webDefault), err => err.status === 400 && err.code === 'skill_file_not_found');
 

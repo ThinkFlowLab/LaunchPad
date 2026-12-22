@@ -43,7 +43,7 @@ Requirements and settings a person sets in the default branch's ruleset (or bran
 
 Queue runs test a temporary branch `gh-readonly-queue/<base>/pr-<number>-<sha>`; results belong to that SHA, not the PR head. A PR removed and re-added runs L3 again, paid calls included.
 
-When a repository cannot use a merge queue (plan, merge policy or volume), L3 moves to post-merge or daily; see [layers.md](layers.md#without-a-merge-queue).
+When a repository cannot use a merge queue (plan, merge policy or volume), identify pre-merge blockers before proposing post-merge or daily coverage. See [layers.md](layers.md#without-a-merge-queue).
 
 ## Credentials
 

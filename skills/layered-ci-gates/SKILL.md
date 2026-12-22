@@ -1,11 +1,13 @@
 ---
 name: layered-ci-gates
-description: Design or review a repository's CI as cumulative gates (PR, merge queue, daily, release) fitted to what the repository is, its languages and its architecture. Use when onboarding a repository's CI, when asked which checks should run where, or before changing .github/workflows/ or per-layer test scripts in a CI task.
+description: Design or review a repository's CI as cumulative gates (PR, merge queue, daily, release) fitted to what the repository is, its languages and its architecture. Use when onboarding a repository's CI, when choosing PR review and merge gates for costly CI, when asked which checks should run where, or before changing .github/workflows/ or per-layer test scripts in a CI task.
 ---
 
 # Layered CI gates
 
-Gates grow with trust and cost. A pull request gets fast checks that need no special environment and cost nothing. After a person has reviewed the change, the merge queue can run complex and costly suites. Daily and release runs add more on top. Each layer runs everything the layer before it runs, plus its own cases.
+For CI improvement plans, costly L2 tests or PR review and merge workflows, read [references/pr-flow.md](references/pr-flow.md). Map the repository's terms first. Some teams call GPU or paid tests L2 and post-merge integration L3. Compare direct PR checks, a maintainer label, queue-only testing and selective preflight with the user before choosing.
+
+The default profiles below are cumulative. Each adds cases as trust and cost allow. They use L2 for cheap PR checks and L3 for the queue.
 
 | Layer | Runs on | What belongs there |
 |---|---|---|
@@ -22,7 +24,7 @@ Budgets, trust rules and placement rules are in [references/layers.md](reference
 1. Start with L1 + L2, then grow one layer at a time. Do not propose all five layers at once for a repository that has no working PR gate. Size the plan to the repository: when its whole suite takes seconds and it ships nothing, L1 + L2 and a release check may be all it needs; do not add artifacts, matrices or repeated runs it has no use for.
 2. Never weaken an existing gate without a person's explicit decision. Removing a required check, moving a case to a later layer, adding a skip, `continue-on-error` or a path filter to a required workflow, a documentation-only fast path that skips cases, or dropping `merge_group` all weaken it. List such proposals under "needs a decision" with what is lost.
 3. An empty layer is "not set up", not "passing". A layer that has no trigger, a job that ran zero cases, and a required check that was skipped all count as missing.
-4. Without a merge queue, L3 cases move to post-merge (push to the default branch) or to daily. Say what that delays: how long until a failure is seen, that it lands on the default branch, and who receives the signal.
+4. Preserve pre-merge blockers. Without a queue, consider an authorized, isolated PR run for costly secret-free checks. For cases allowed to run later, propose post-merge (default-branch push) or daily runs and say how long a regression could stay on the default branch and who receives the signal.
 5. When a layer has no script, propose creating one: its name, its local command, and the tags or markers that select its cases. Workflows call these scripts and never keep their own lists of cases.
 6. Credentials never reach `pull_request` jobs, and `pull_request_target` never checks out PR code.
 7. Every workflow change goes through a bot pull request from a development task and is reviewed and merged by a person. Repository settings (rulesets, required checks, merge queue, Environments, secrets) are changed by a person: list them and never report them as done.
@@ -44,9 +46,9 @@ List one row per runnable entry point (a command, not a single test): what it co
 
 Put each case in the first layer whose budget and trust allow it, by the rules in [references/layers.md](references/layers.md#placement). Split a case when one part needs a stricter environment than the rest. Record why each case sits where it does.
 
-### 4. Decide on a merge queue
+### 4. Recommend a trigger
 
-Recommend one when cases that must block a merge cannot run on PRs (credentials, cost, duration, special environment), or when many PRs merge daily and must be tested against each other. Otherwise L3 stays empty and its cases go post-merge or daily (rule 4). [references/github-setup.md](references/github-setup.md) gives the queue settings and the stable aggregate check that works with or without it.
+Recommend a merge queue when cases that must block a merge cannot run on PRs (credentials, cost, duration, special environment), or when many PRs merge daily and must be tested against each other. Without a queue, separate checks that still have to block merge from those that can wait (rule 4). [references/github-setup.md](references/github-setup.md) gives the queue settings and the stable aggregate check that works with or without it.
 
 ### 5. Find and fill the gaps
 
@@ -54,7 +56,7 @@ Typical gaps: cases no layer runs; layers without a local command; case lists ma
 
 ### 6. Report and plan
 
-Write the recommendation in the format of [references/report.md](references/report.md): repository profile, current CI, proposed layers with a case table, estimated time and cost, settings a person must change, and the PR plan. Split the plan into small pull requests, each one leaving CI working: per-layer scripts and the L1 + L2 aggregate check first, then the merge queue's L3, then daily, then release.
+Write the recommendation in the format of [references/report.md](references/report.md): repository profile, current CI, proposed layers with a case table, estimated time and cost, settings a person must change, and the PR plan. Split the plan into small pull requests, each one leaving CI working: per-layer scripts and the L1 + L2 aggregate check first, then the chosen pre-merge gate, post-merge, daily and release checks as needed.
 
 ## Evidence
 

@@ -53,7 +53,8 @@ Put a case in the first layer whose budget and trust allow it:
 | A build, local processes, in-memory or local fakes; deterministic; no secret, network service or special hardware | L2 |
 | A browser, Docker, real databases or other local services, and the layer still fits the L2 budget | L2, otherwise L3 |
 | Any credential, paid call or external service, and it must block a merge | L3 (needs a merge queue) |
-| Long duration, broad matrix, other operating systems, installers, hardware, self-hosted runners, or external flakiness people accept | L4 |
+| Scarce hardware required before merge | Reviewed queue candidate or an isolated, authorized PR run (see below) |
+| Long duration, broad matrix, other operating systems, installers, or hardware checks that can wait | L4 |
 | Release artifacts, signing, publishing, full benchmarks, upgrade from the previous version | L5 |
 
 Further rules:
@@ -66,12 +67,12 @@ Further rules:
 
 ## Without a merge queue
 
-Without a merge queue, the default branch receives changes that only passed L2. Cases that would be L3 go to one of:
+Without a queue, keep fast PR checks required. For a costly but isolated, secret-free blocker, consider a [maintainer grant](pr-flow.md#validate-the-proposed-gate) tied to the PR head. Explain that this cannot prove compatibility with the latest base. With explicit agreement, defer cases that can wait to one of:
 
 - **Post-merge:** a `push` workflow on the default branch. Failures appear minutes after the merge, on the default branch, after the author has moved on; the next PRs may already be built on top. Needs someone to watch it or an automatic issue.
 - **Daily:** joins L4. Failures appear up to a day after the merge, mixed with every other change of that day, so finding the culprit takes bisecting.
 
-State which one, the delay, and who gets the signal. If that delay is unacceptable, the case belongs in L2 (if it can be made hermetic and fast) or the repository needs a merge queue.
+State which one, the delay, and who gets the signal. If the delay is unacceptable and no safe pre-merge runner exists, flag the missing prerequisite. Never silently defer a blocker.
 
 ## Layer health
 
