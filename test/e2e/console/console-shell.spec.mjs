@@ -91,14 +91,14 @@ test('shared desktop rail and mobile navigation expose real destinations across 
     expect(mainBox.y+mainBox.height).toBeLessThanOrEqual(settingsBox.y);
     expect(settingsBox.y+settingsBox.height).toBeLessThanOrEqual(metaBox.y);
     expect(metaBox.y+metaBox.height).toBeLessThanOrEqual(500);
-    const accountPrefs=meta.locator('#identity').getByRole('link',{name:'个人设置',exact:true});
-    await accountPrefs.click();
+    const pinnedPrefs=settings.getByRole('link',{name:'个人设置',exact:true});
+    await pinnedPrefs.click();
     await expect(page.getByRole('heading',{name:'身份与权限',exact:true})).toBeVisible();
     await expect(redundantBar).toBeVisible();
     await expect(redundantBar.locator('#page-title')).toBeVisible();
     await expect(redundantBar.locator('#refresh')).toBeVisible();
     await expect(page.locator('#console-platform-header')).toBeHidden();
-    await expect(accountPrefs).toHaveAttribute('aria-current','page');
+    await expect(pinnedPrefs).toHaveAttribute('aria-current','page');
     await page.locator('#console-secondary-nav').getByRole('link',{name:'Agent API 与令牌',exact:true}).click();
     await expect(page).toHaveURL(/#\/identity\/agent-tokens$/);
     await expect(page.locator('h1:visible')).toHaveCount(1);
@@ -150,8 +150,8 @@ test('permissions, in-flight navigation, keyboard and history keep their boundar
     await expect(page.getByRole('heading',{name:'系统设置',exact:true})).toHaveCount(0);
     await expect(page.getByRole('link',{name:'飞书接入',exact:false})).toHaveCount(0);
     await page.setViewportSize({width:1440,height:900});
-    // Both roles share the same left-rail entries (Agent API 与 Skill, 系统设置, 个人设置); System Settings filters categories by capability.
-    const prefs=page.locator('#console-sidebar #identity').getByRole('link',{name:'个人设置',exact:true});
+    // Both roles share the same left-rail entries (Agent API 与 Skill, 个人设置, 系统设置); System Settings filters categories by capability.
+    const prefs=page.locator('.console-settings-nav').getByRole('link',{name:'个人设置',exact:true});
     await expect(prefs).toBeVisible();
     await prefs.click();
     await expect(page.locator('#identity-panel')).toBeVisible();

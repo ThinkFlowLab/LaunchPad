@@ -19,11 +19,12 @@ async function desktopFrame(page, height = 900) {
     expect(page.locator('#console-sidebar > .console-sidebar-brand #locale-switch #locale-trigger')).toBeVisible(),
     expect(page.locator('#console-sidebar-meta #locale-switch')).toHaveCount(0),
     expect(page.locator('#console-sidebar #identity')).toBeVisible(),
-    expect(page.locator('#console-sidebar #identity #console-identity-prefs')).toBeVisible(),
+    expect(page.locator('#console-sidebar .console-settings-nav [data-console-nav=preferences]')).toBeVisible(),
+    expect(page.locator('#console-sidebar #identity [data-console-nav]')).toHaveCount(0),
     expect(page.locator('#console-sidebar #logout')).toBeVisible(),
   ]);
   // Read the whole frame from one layout on each route, including the scroll boundary.
-  const { sidebar, prefs, logout, main, header, fits } = await page.evaluate(() => {
+  const { sidebar, prefs, settings, main, header, fits } = await page.evaluate(() => {
     function box(selector) {
       const nodes = document.querySelectorAll(selector);
       if (nodes.length !== 1) throw new Error(`Expected one ${selector}, found ${nodes.length}`);
@@ -31,8 +32,8 @@ async function desktopFrame(page, height = 900) {
     }
     return {
       sidebar: box('#console-sidebar'),
-      prefs: box('#console-sidebar #identity #console-identity-prefs'),
-      logout: box('#console-sidebar #logout'),
+      prefs: box('#console-sidebar .console-settings-nav [data-console-nav=preferences]'),
+      settings: box('#console-sidebar .console-settings-nav [data-console-nav=settings]'),
       main: box('#main-content'),
       header: getComputedStyle(document.body).getPropertyValue('--console-header').trim(),
       fits: document.documentElement.scrollWidth <= innerWidth + 1,
@@ -40,8 +41,12 @@ async function desktopFrame(page, height = 900) {
   });
   expect(sidebar.y).toBe(0);
   expect(Math.round(sidebar.height)).toBe(height);
-  expect(Math.abs(prefs.width - logout.width)).toBeLessThanOrEqual(1);
-  expect(Math.abs(prefs.height - logout.height)).toBeLessThanOrEqual(1);
+  // 个人设置 is the pinned row directly above 系统设置, with the same column and row size.
+  expect(Math.abs(prefs.x - settings.x)).toBeLessThanOrEqual(1);
+  expect(Math.abs(prefs.width - settings.width)).toBeLessThanOrEqual(1);
+  expect(Math.abs(prefs.height - settings.height)).toBeLessThanOrEqual(1);
+  expect(settings.y - (prefs.y + prefs.height)).toBeGreaterThanOrEqual(0);
+  expect(settings.y - (prefs.y + prefs.height)).toBeLessThanOrEqual(2);
   expect(Math.abs(main.x - sidebar.width)).toBeLessThanOrEqual(1);
   expect(header).toBe('0px');
   expect(fits).toBe(true);

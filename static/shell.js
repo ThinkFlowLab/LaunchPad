@@ -151,8 +151,11 @@ function syncConsoleNavigation(repo) {
     // its address stays the platform one even while the rail shows a project's work sections.
     { key: 'conversations', caption: t('nav.conversations'), href: '#/conversations' }];
   const showSystemSettings = typeof hasAccessibleSystemSettings === 'function' ? hasAccessibleSystemSettings() : !!me;
+  // Personal settings sits in every scope directly above System settings, so it reads as a first-class entry
+  // rather than a button in the account card.
   const pinned = [
     ...(!desktopProject ? [{ key: 'agent-tokens', caption: t('nav.agent_tokens'), href: '#/identity/agent-tokens' }] : []),
+    { key: 'preferences', caption: t('nav.preferences'), href: '#/identity' },
     ...(showSystemSettings ? [{ key: 'settings', caption: t('nav.settings'), href: '#/settings/access' }] : []),
   ];
   const reconcile = (container, items) => {
@@ -183,7 +186,7 @@ function syncConsoleNavigation(repo) {
         if (item.group) nodes.push(element('p', item.group, 'console-nav-label'));
         const a = consoleLink(item.href, item.caption); a.dataset.consoleNav = item.key;
         if (item.key === 'inbox') a.id = 'console-inbox-link';
-        const icon = consoleIcon(item.key === 'settings' ? 'gear' : consoleIconName(item.href)); icon.classList.add('console-nav-icon'); a.prepend(icon); nodes.push(a);
+        const icon = consoleIcon(item.key === 'settings' ? 'gear' : item.key === 'preferences' ? 'user' : consoleIconName(item.href)); icon.classList.add('console-nav-icon'); a.prepend(icon); nodes.push(a);
       }
       container.replaceChildren(...nodes); container.dataset.entries = signature;
     }
@@ -194,11 +197,6 @@ function syncConsoleNavigation(repo) {
   reconcile(primary, rows); reconcile(settings, pinned); settings.hidden = !pinned.length;
   if (desktopProject && current?.id === id && current.repository && !current.unavailable) syncProjectAiCounts(id);
   syncConsoleInboxBadge(consoleInboxCount);
-  const identityPrefs = $('console-identity-prefs');
-  if (identityPrefs) {
-    if (active === 'preferences') identityPrefs.setAttribute('aria-current', 'page');
-    else identityPrefs.removeAttribute('aria-current');
-  }
 }
 function syncConsoleHeaderHeight() {
   const header = document.querySelector('body > header');
@@ -823,17 +821,8 @@ function initConsoleShell() {
   document.body.append(mobile);
   // #481: the phone header cannot carry a login, a role and a separate sign-out button. They move into one account menu
   // that opens from a single control; the working sign-out handler stays the one the header always had.
+  // Personal settings is a pinned rail entry (syncConsoleNavigation); the desktop account card keeps only sign-out.
   const identity = $('identity');
-  const identityActions = element('div', '', 'console-identity-actions');
-  const identityPrefs = element('a', '', 'console-identity-prefs');
-  identityPrefs.id = 'console-identity-prefs';
-  identityPrefs.href = '#/identity';
-  identityPrefs.dataset.consoleNav = 'preferences';
-  const identityPrefsIcon = consoleIcon('user');
-  identityPrefsIcon.classList.add('console-nav-icon');
-  const identityPrefsLabel = element('span', t('nav.preferences'));
-  identityPrefsLabel.setAttribute('data-i18n', 'nav.preferences');
-  identityPrefs.append(identityPrefsIcon, identityPrefsLabel);
   const logoutBtn = $('logout');
   if (logoutBtn) {
     logoutBtn.removeAttribute('data-i18n');
@@ -843,8 +832,6 @@ function initConsoleShell() {
     logoutLabel.setAttribute('data-i18n', 'chrome.logout');
     logoutBtn.replaceChildren(logoutIcon, logoutLabel);
   }
-  identityActions.append(identityPrefs, logoutBtn);
-  identity.append(identityActions);
   const account = button('', () => setAccountMenu($('console-account-menu').hidden), 'quiet console-account');
   account.id = 'console-account'; account.setAttribute('aria-expanded', 'false');
   account.setAttribute('aria-controls', 'console-account-menu'); account.setAttribute('aria-label', t('chrome.account_menu')); account.setAttribute('data-i18n', 'chrome.account_menu'); account.setAttribute('data-i18n-attr', 'aria-label');
