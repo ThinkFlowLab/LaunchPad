@@ -236,8 +236,34 @@ test('a schedule version conflict retains the draft and requires comparison befo
   const before=await read(f,'list_schedules'),plan=before.schedules[0];await editPlan(page, plan.id);await page.getByLabel('计划名称',{exact:true}).fill('my preserved draft');
   const key=randomId(),receipt=await f.admin('/api/management/commands','POST',{operation:'schedule.update',target:{project_id:'101'},arguments:{id:plan.id,revision:plan.revision,plan:{...plan.spec,name:'another maintainer'}},expected_revision:before.revision,idempotency_key:key,source_conversation:'fixture',source_message:key});expect(receipt.value.state).toBe('succeeded');
   await page.getByRole('button',{name:'保存计划',exact:true}).click();await expect(page.getByLabel('计划名称',{exact:true})).toHaveValue('my preserved draft');await expect(page.getByRole('button',{name:'保存计划',exact:true})).toBeDisabled();
-  await page.getByRole('button',{name:'刷新定时与通知',exact:true}).click();await expect(page.locator('.schedule-conflict')).toContainText('another maintainer');await expect(page.getByLabel('计划名称',{exact:true})).toHaveValue('my preserved draft');
-  await page.getByRole('button',{name:'比较后保留草稿并采用当前版本',exact:true}).click();await page.getByRole('dialog').getByRole('button',{name:'保留草稿',exact:true}).click();await page.getByRole('button',{name:'保存计划',exact:true}).click();await expect.poll(async()=>(await read(f,'list_schedules')).schedules[0].spec.name).toBe('my preserved draft');
+  const editor = page.getByRole('dialog', { name: '编辑计划' });
+  await scheduleButton(editor, '刷新定时与通知').click();
+  await expect(editor.locator('.schedule-conflict')).toContainText('another maintainer');
+  await expect(editor.getByLabel('计划名称',{exact:true})).toHaveValue('my preserved draft');
+  await scheduleButton(editor, '比较后保留草稿并采用当前版本').click();
+  await scheduleButton(page, '保留草稿').click();
+  await scheduleButton(editor, '保存计划').click();
+  await expect.poll(async()=>(await read(f,'list_schedules')).schedules[0].spec.name).toBe('my preserved draft');
+
+  // A refresh with the draft closed must also require comparison, even before a stale save.
+  await editPlan(page, plan.id);
+  await editor.getByLabel('计划名称', {exact:true}).fill('unsaved on refresh');
+  await scheduleButton(editor, '关闭').click();
+  const current = await read(f, 'list_schedules');
+  const saved = current.schedules[0];
+  const updateKey = randomId();
+  const update = await f.admin('/api/management/commands', 'POST', {
+    operation: 'schedule.update', target: {project_id:'101'},
+    arguments: {id:saved.id, revision:saved.revision, plan:{...saved.spec, name:'new server name'}},
+    expected_revision:current.revision, idempotency_key:updateKey, source_conversation:'fixture', source_message:updateKey,
+  });
+  expect(update.value.state).toBe('succeeded');
+  await scheduleButton(page, '刷新定时与通知').click();
+  await expect(page.getByRole('article', {name:'new server name'})).toBeVisible();
+  await scheduleButton(page, '继续编辑草稿').click();
+  await expect(editor.locator('.schedule-conflict')).toContainText('new server name');
+  await expect(editor.getByLabel('计划名称',{exact:true})).toHaveValue('unsaved on refresh');
+  await expect(scheduleButton(editor, '保存计划')).toBeDisabled();
  }finally{await f.close();rmSync(f.h.directory,{recursive:true,force:true});}
 });
 
@@ -688,6 +714,13 @@ test('actions schedule guard panel renders preflight, workflows, recommendations
     // The database changes before the command receipt replaces the panel. Work with the restored form.
     await expect(nightlyCard.locator('.schedule-state')).toContainText('托管中');
     await scheduleButton(section,'兜底设置').click();
+    const grace = section.getByTestId('asg-grace-minutes');
+    const savedGrace = await grace.inputValue();
+    await grace.fill('42');
+    await page.keyboard.press('Escape');
+    await scheduleButton(page, '放弃修改').click();
+    await expect(grace).toHaveValue(savedGrace);
+    await scheduleButton(section, '兜底设置').click();
     const submittedForm = await section.getByTestId('asg-settings-form').elementHandle();
     await section.getByTestId('asg-grace-minutes').fill('25');
     await section.getByTestId('asg-cancel-late').uncheck();

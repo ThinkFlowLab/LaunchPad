@@ -55,11 +55,6 @@ a.status-link:hover{text-decoration:underline}
 .login-guide strong { display: block; margin-bottom: 2px; }
 .login-guide p { margin: 2px 0; }
 .login-addresses dd > span > .muted { display: block; }
-.schedule-panel{grid-column:1/-1;min-width:0;border-top:1px solid var(--color-border);padding-top:1rem}
-.schedule-panel>form,.schedule-panel>section{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1rem}
-.schedule-panel>form>pre,.schedule-panel>form>details,.schedule-panel>section>h4,.schedule-panel>section>article{grid-column:1/-1}
-.schedule-panel input[type=checkbox]{width:auto}
-@media(max-width:650px){.schedule-panel>form,.schedule-panel>section{grid-template-columns:minmax(0,1fr)}}
 
 #channels-panel form{display:grid;gap:.75rem}#channels-panel label{display:grid;gap:.35rem}#channels-panel label:has(input[type=checkbox]){display:flex;flex-direction:row;align-items:center;gap:.5rem}#channels-panel input[type=checkbox]{width:auto}
 

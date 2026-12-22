@@ -269,7 +269,7 @@ function renderDeliveryWeeklyReport(panel, ctx) {
       runBox.append(note('周报后台任务未就绪，手动发送此时不可用。'));
     }
     detail.append(runBox);
-    const show = scheduleDrawer(host, '交付周报（飞书）', detail, { discard:true });
+    const show = scheduleDrawer(host, '交付周报（飞书）', detail, { discard:true, close: changed => { if (changed) draw(); } });
     bar.append(refreshBtn, button('周报设置与记录', show));
   };
 

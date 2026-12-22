@@ -320,7 +320,7 @@ function renderActionsScheduleGuard(panel, ctx) {
       formErr,
       formActions,
     );
-    const showConfig = scheduleDrawer(host, '定时 Actions 延迟兜底触发', form, { discard:true });
+    const showConfig = scheduleDrawer(host, '定时 Actions 延迟兜底触发', form, { discard:true, close: changed => { if (changed) draw(); } });
     const showRecords = scheduleDrawer(host, '兜底记录', recBox);
     const showChecks = scheduleDrawer(host, '前置体检', preflightBox);
     toolbar.append(statusBadge, note(settings.enabled ? '已开启 · 宽限 ' + settings.grace_minutes + ' 分钟' : '已关闭'),

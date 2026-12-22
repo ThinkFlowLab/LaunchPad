@@ -231,7 +231,7 @@ function renderEventTriggerEditor(panel, ctx) {
     const newBtn = button('新建事件触发器', () => {
       editing = makeDraft(null);
       draw();
-    });
+    }, 'btn-primary');
     newBtn.disabled = busy();
     const recBox = element('div', '', 'schedule-records');
     const showRuns = scheduleDrawer(host, '触发记录', recBox);
@@ -251,7 +251,7 @@ function renderEventTriggerEditor(panel, ctx) {
     }
 
     if (!triggers.length && !editing) {
-      host.append(note('当前尚未配置项目事件触发器。可点击「新建事件触发器」配置 CI 完成后自动诊断并回写公开看板的无人值守闭环。'));
+      host.append(note('暂无事件触发器。新建规则后，可在 CI 完成或看板数据写入时自动执行任务。'));
     } else if (triggers.length) {
       for (const item of triggers) {
         const spec = item.spec || {};
@@ -268,7 +268,7 @@ function renderEventTriggerEditor(panel, ctx) {
               f.conclusions?.length ? `结论: ${f.conclusions.join('/')}` : '',
               f.trigger_events?.length ? `来源事件: ${f.trigger_events.join('/')}` : '',
             ].filter(Boolean).join(' · ');
-        const trigger = element('div', eventTriggerTypeLabels[spec.event] || spec.event);
+        const trigger = element('div', { workflow_run:'工作流完成', workflow_job:'作业完成', 'board_data.uploaded':'看板数据写入' }[spec.event] || spec.event);
         trigger.append(note(filterSummary));
         const writes = spec.task?.writes || [];
         const task = element('div', writes.length ? '授权写入: ' + writes.join('、') : '只读报告');

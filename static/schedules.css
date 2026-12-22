@@ -1,7 +1,9 @@
-.schedule-panel{padding:0;border:0;min-width:0}
+.schedule-panel{grid-column:1/-1;min-width:0}
+.schedule-panel input[type=checkbox]{width:auto}
 .schedule-panel [hidden],.schedule-panel p:empty,.schedule-receipt:empty{display:none!important}
 .schedule-panel :is(pre,p,dd,strong,summary,label){overflow-wrap:anywhere}
 .schedule-panel :is(h3,h4,p){margin:0}
+.schedule-panel .asg-workflows>p{margin-inline:18px}
 .schedule-panel pre{white-space:pre-wrap;max-width:100%;font-size:var(--font-size-1)}
 .schedule-tabs.project-subtabs{padding:0;gap:4px}
 .console-ready .schedule-tabs button.project-subtab{border:0;border-bottom:3px solid transparent;background:transparent;padding:9px 15px;color:var(--color-text-muted);font-weight:600}

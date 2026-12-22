@@ -76,7 +76,7 @@ function renderSubscriptionEditor(host, { project, destinations, read, command, 
   }
   async function select(row) {
     if (busy() || !live() || !ready) return;
-    if (model.fields && model.selected === (row?.id || '')) { openEditor(); return; }
+    if (model.fields && row && model.selected === row.id) { openEditor(); return; }
     if (model.fields && !await askConfirm({title:'切换订阅并放弃未保存修改？',body:['只清除当前订阅草稿，计划表单保留。'],action:'切换订阅'})) return;
     if (!live()) return;
     Object.assign(model, { selected:row?.id || '', fields:null, baseRevision:row?.revision ?? null, draftRevision:null,
@@ -158,7 +158,7 @@ function renderSubscriptionEditor(host, { project, destinations, read, command, 
       rows=[...new Map(incoming.map(row=>[row.id,row])).values()];next=value.next_offset;model.lastReadRevision=value.revision;observedAt=timestamp(new Date());selected=rows.find(row=>row.id===model.selected)||null;ready=true;
       if(model.fields&&(model.conflict||model.draftRevision!==value.revision||model.selected&&model.baseRevision!==selected?.revision)){model.conflict=true;model.candidate={revision:value.revision,record:selected};}
       else if(!model.fields){model.baseRevision=selected?.revision??null;model.conflict=false;model.candidate=null;}
-      message.textContent=rows.length?'已读取 '+rows.length+' 条事件订阅 · '+observedAt:'当前项目没有事件订阅；事件尚未到达也不会生成通知。';fill();drawList();drawComparison();update();if(model.open)openEditor();
+      message.textContent=rows.length?'已读取 '+rows.length+' 条事件订阅 · '+observedAt:'当前项目没有事件订阅；事件尚未到达也不会生成通知。';fill();drawList();drawComparison();update();if (model.open && !root.closest('[hidden]')) openEditor();
     }catch(error){if(!live()||request!==generation||invalidate(error))return;ready=false;message.textContent='事件订阅读取失败，最新状态未知。'+(rows.length?'保留上次读取的 '+rows.length+' 条（'+observedAt+'）。':'')+readErrorText(error)+'。';}
     finally{if(live()&&request===generation){loading=false;update();}}
   }

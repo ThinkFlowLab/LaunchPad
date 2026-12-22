@@ -20,7 +20,8 @@ function scheduleDrawer(host, title, content, { close, discard = false } = {}) {
   dialog.addEventListener('input', () => { changed = true; });
   dialog.addEventListener('cancel', event => { event.preventDefault(); void dismiss(); });
   dialog.addEventListener('close', () => {
-    if (dialog.isConnected && !dialog.open) close?.();
+    if (dialog.isConnected && !dialog.open) close?.(changed);
+    changed = false;
   });
   return (label = title) => {
     if (typeof label !== 'string') label = title;
@@ -109,6 +110,7 @@ async function renderSchedules(panel, project) {
   const state = scheduleViews.get(project) || { selected: '', fields: null, envelope: null, receipt: null, sending: false };
   scheduleViews.set(project, state);
   state.subscription ||= { selected: '', fields: null };
+  state.subscription.update = null;
   const isSubscription = operation => operation === 'notification.register' || operation?.startsWith('subscription.');
   const markConflict = (operation, message) => { if (!isSubscription(operation) && operation !== 'schedule.update' && operation !== 'schedule.register') return; const target = isSubscription(operation) ? state.subscription : state; target.conflict = /revision.*conflict|revision_changed/.test(message || ''); if(isSubscription(operation)){target.error=message;target.candidate=null;} };
   const container = panel; panel = element('section', '', 'schedule-panel'); container.replaceChildren(panel);
@@ -164,19 +166,25 @@ async function renderSchedules(panel, project) {
   };
   function showReceipt() {
     if (!live()) return; receiptBox.replaceChildren(); lock();
-    receiptBox.setAttribute('aria-label', isSubscription(state.envelope?.operation) ? '订阅操作确认记录' : '计划操作确认记录');
+
     if (!state.envelope) return;
-    const subscriptionOperation=isSubscription(state.envelope.operation);
+    const operation = state.envelope.operation;
+    const subject = isSubscription(operation) ? '订阅' : operation.startsWith('schedule.') ? '计划' : '';
+    receiptBox.setAttribute('aria-label', subject + '操作确认记录');
     const receipt = state.receipt;
     receiptBox.append(element('h4', receipt ? '管理确认记录：' + receipt.state : '操作结果待核对'), note('操作绑定项目 ' + project + (state.envelope.arguments.id ? '、对象 ' + state.envelope.arguments.id : '') + '，核对仍使用同一次操作的幂等键。'));
     if (receipt) receiptBox.append(note('确认记录编号：' + receipt.id));
     if (receipt && ['failed','rejected'].includes(receipt.state)) {
-      receiptBox.append(note(receipt.result?.error || receipt.state), button(subscriptionOperation?'返回订阅草稿':'返回计划草稿', async () => {
-        markConflict(state.envelope.operation,state.receipt.result?.error || ''); state.envelope = null; state.receipt = null; await renderSchedules(container,project);
+      receiptBox.append(note(receipt.result?.error || receipt.state), button(subject ? '返回' + subject + '草稿' : '返回设置', async () => {
+        markConflict(operation, receipt.result?.error || '');
+        state.envelope = null;
+        state.receipt = null;
+        if (subject) await renderSchedules(container, project);
+        else showReceipt();
       }, 'quiet'));
     } else {
       receiptBox.append(note('尚未确认操作完成，先核对确认记录。'));
-      const check = button(receipt ? (subscriptionOperation?'刷新订阅操作确认记录':'刷新计划操作确认记录') : (subscriptionOperation?'核对同一次订阅操作':'核对同一次计划操作'), async () => {
+      const check = button(receipt ? '刷新' + subject + '操作确认记录' : '核对同一次' + subject + '操作', async () => {
         if (state.sending) return;
         if (!receipt) { await send(); return; }
         state.sending = true; showReceipt();
@@ -218,7 +226,7 @@ async function renderSchedules(panel, project) {
   state.update = () => { if (!live()) return; if (state.receipt?.state === 'succeeded') void finish(); else showReceipt(); };
   const command = async (operation, args, expectedRevision = revision) => {
     if (!live() || state.envelope || state.sending) return;
-    if ((isSubscription(operation) && state.subscription.conflict) || (operation === 'schedule.update' && state.conflict)) { status.textContent='请先重新读取并比较当前版本，再明确保留草稿。'; return; }
+    if ((isSubscription(operation) && state.subscription.conflict) || (['schedule.register','schedule.update'].includes(operation) && state.conflict)) { status.textContent='请先重新读取并比较当前版本，再明确保留草稿。'; return; }
     status.textContent = '';
     const key = 'console-schedule:' + crypto.randomUUID();
     state.envelope = { operation, target, arguments: args, expected_revision: expectedRevision,
@@ -274,13 +282,14 @@ async function renderSchedules(panel, project) {
   const start = input('有效期开始', new Date().toISOString(), 'text'), end = input('有效期结束（可留空）', '', 'text');
   const checkMode = select('执行模式', [['default', '常规项目定时任务'], ['overview_caretaking', '仓库概览与日常看护评估']]);
   const checkModeField = field('执行模式', checkMode);
-  checkModeField.append(note('选择「仓库概览与日常看护评估」时，到点会只读评估可信基准分支 6 维健康度与目标进展，不改代码、不自动发 Issue；可在「项目总览 → 仓库概览」查看最新快照。'));
+  const caretakingHint = note('只读评估仓库健康度和目标进展，可在项目总览查看快照。不会改代码或自动发 Issue。');
+  checkModeField.append(caretakingHint);
   const instruction=document.createElement('textarea');instruction.rows=3;instruction.setAttribute('aria-label','要做什么');instruction.dataset.scheduleField='要做什么';
   instruction.placeholder='例如：检查 Nightly 的结果，指标变差就分析原因并提 Issue。';
   const instructionField=field('要做什么',instruction);
   const fileIssues=select('创建 Issue 的权限',[['inherit','跟随角色（未设置）'],['allow','允许创建或回复 Issue'],['deny','拒绝创建或回复 Issue']]);
   const fileIssuesField=field('创建 Issue 的权限',fileIssues);
-  fileIssuesField.append(note('这项计划开关会覆盖执行角色的 GitHub 写权限：允许时即使角色没有写权限也可以在本项目仓库创建或回复 Issue；拒绝时即使角色有写权限也不允许；跟随角色（未设置）时不写入该标志，沿用角色策略。无论哪种选择，写入仍受项目权限上限约束，也不会改代码或发布。新建计划默认跟随角色。'));
+  fileIssuesField.append(note('允许或拒绝会覆盖角色设置，仍受项目权限上限约束。'));
   const misfire = select('遗漏策略', [['skip', '跳过遗漏'], ['once', '宽限期内只补一次']]), grace = input('宽限期分钟', '1', 'number');
   timeRules.append(field('计划时区（IANA）',zone),field('有效期开始（ISO 时间）',start),field('有效期结束（可留空）',end),field('遗漏策略',misfire),field('宽限期分钟',grace));
   const limits = {};
@@ -295,7 +304,7 @@ async function renderSchedules(panel, project) {
   const resumeDraft = button('继续编辑草稿', () => openPlan(state.selected));
   resumeDraft.hidden = !state.fields;
   toolbar.append(table.filter, resumeDraft, historyButton('运行记录', 'list_occurrences'),
-    button('新建计划', () => openPlan(''), 'btn-primary'));
+    button('新建计划', () => openPlan('', true), 'btn-primary'));
   summary.append(toolbar, table.list);
   for (const item of plans.schedules) {
     const p = item.spec;
@@ -365,6 +374,7 @@ async function renderSchedules(panel, project) {
     if (cron.parentElement) cron.parentElement.hidden = recurrence.value !== 'cron';
     if (interval.parentElement) interval.parentElement.hidden = recurrence.value !== 'interval';
     fileIssuesField.hidden = checkMode.value === 'overview_caretaking';
+    caretakingHint.hidden = !fileIssuesField.hidden;
   };
   kind.onchange = syncFields; checkMode.onchange = syncFields; recurrence.onchange = () => { syncFields(); syncPreset(); };
   for (const node of [cron, interval]) { node.addEventListener('input', () => syncPreset()); node.addEventListener('change', () => syncPreset()); }
@@ -386,14 +396,16 @@ async function renderSchedules(panel, project) {
     zone.value = p.timezone; recurrence.value = p.cron ? 'cron' : 'interval'; cron.value = p.cron ?? ''; interval.value = String((p.interval_ms ?? 86400000) / 60000);
     start.value = new Date(p.start_at).toISOString(); end.value = p.end_at ? new Date(p.end_at).toISOString() : '';
     misfire.value = p.misfire; grace.value = String(p.grace_ms / 60000); for (const [k, v] of Object.entries(p.limits)) limits[k].value = String(v);
-    parsed.textContent = original.state + (original.reason ? ' · ' + original.reason : '') + '\n时区：' + p.timezone + '\n下次触发：' + (original.next_at ? new Date(original.next_at).toISOString() : '无') + '\n最近成功：' + (original.last_success ? new Date(original.last_success).toISOString() : '尚无') + '\n处理器：' + (original.supported ? '可用' : '不支持') + '\n维护人：' + p.maintainer_id;
+    parsed.textContent = '下次触发：' + (original.next_at ? time(original.next_at,p.timezone) : '无') +
+      '\n最近成功：' + (original.last_success ? time(original.last_success,p.timezone) : '尚无');
     checkMode.value=p.parameters?.mode==='overview_caretaking'?'overview_caretaking':'default'; instruction.value=p.parameters?.instruction || ''; fileIssues.value=p.parameters?.file_issues===true?'allow':p.parameters?.file_issues===false?'deny':'inherit'; syncPreset(true); syncFields(); updateMeta();
   };
-  async function openPlan(id) {
+  async function openPlan(id, fresh = false) {
     if (busy()) return;
-    if (state.selected !== id && dirty && !await askConfirm({title:'切换计划并丢弃未保存修改？',body:['当前计划的未保存修改将被清除。'],action:'切换计划'})) return;
+    const switching = fresh || state.selected !== id;
+    if (switching && dirty && !await askConfirm({title:'切换计划并丢弃未保存修改？',body:['当前计划的未保存修改将被清除。'],action:'切换计划'})) return;
     if (!live()) return;
-    if (id !== state.selected) {
+    if (switching) {
       state.selected = id;
       state.fields = null;
       state.conflict = false;
@@ -441,7 +453,7 @@ async function renderSchedules(panel, project) {
       } catch(error) { if (live() && index===activePreview && !revoked(error)) { parsed.textContent=error.code === 'schedule_has_no_future_occurrence' ? '无下一次触发：按当前时间规则与有效期，服务端找不到未来触发。' : '未来触发状态未知；请重新预览。'; status.textContent = readErrorText(error); } }
     },'quiet');
   const save = element('button', '保存计划'); save.type = 'submit'; save.dataset.scheduleWrite='1'; form.append(save);
-  form.onsubmit = e => { e.preventDefault(); void command(original ? 'schedule.update' : 'schedule.register', original ? { id: original.id, revision: original.revision, plan: spec() } : { plan: spec() }); };
+  form.onsubmit = e => { e.preventDefault(); if (save.disabled) return; void command(original ? 'schedule.update' : 'schedule.register', original ? { id: original.id, revision: original.revision, plan: spec() } : { plan: spec() }); };
   const controls = () => [...form.querySelectorAll('[data-schedule-field]')];
   const capture = () => Object.fromEntries(controls().map(node=>[node.dataset.scheduleField,{value:node.value,checked:node.checked}]));
   function restore(values) {
@@ -457,9 +469,14 @@ async function renderSchedules(panel, project) {
     state.editor = '';
     state.conflict = !!state.fields;
   }
-  if (state.fields) restore(state.fields);
+  if (state.fields) {
+    // A refresh or a command in another tab must not silently rebase an edit onto a newer plan.
+    if (original && state.baseRevision !== original.revision) state.conflict = true;
+    restore(state.fields);
+  }
   dirty=!!state.fields;
   function changed() {
+    if (!dirty) state.baseRevision = original?.revision;
     dirty=true;
     resumeDraft.hidden=false;
     state.fields=capture();
@@ -480,11 +497,13 @@ async function renderSchedules(panel, project) {
   const reload=button('刷新定时与通知',refresh);
   editor.prepend(reload);
   reload.hidden = !state.conflict;
-  if(state.conflict && original){
+  if (state.conflict && (original || !state.selected)) {
     const comparison=element('section','','schedule-conflict');comparison.setAttribute('role','alert');
-    comparison.append(element('h4','计划版本已变化，草稿已保留'),note('以下是重新读取的当前计划；比较后再明确采用当前版本保存草稿。'),element('pre',JSON.stringify(original?.spec || {},null,2)),button('比较后保留草稿并采用当前版本',async()=>{
+    comparison.append(element('h4','计划版本已变化，草稿已保留'),note('请核对重新读取的计划，再决定是否采用当前版本。'),element('pre',JSON.stringify(original?.spec ?? plans.schedules.map(s => s.spec.name),null,2)),button('比较后保留草稿并采用当前版本',async()=>{
       if(!await askConfirm({title:'使用当前版本保存草稿？',body:['当前服务端计划已展示在比较区；后续保存将使用重新读取的版本和你的草稿。'],action:'保留草稿'}))return;
-      if(!live())return;state.conflict=false;comparison.remove();showReceipt();
+      if (!live()) return;
+      state.baseRevision = original?.revision;
+      state.conflict=false;comparison.remove();showReceipt();
     },'quiet'));editor.prepend(comparison);
   }
   syncPreset(true); syncFields(); updateMeta();
