@@ -169,6 +169,23 @@ test('inline findings may carry a suggested replacement anchored on the right si
   }
 });
 
+test('an unanchorable inline finding with a suggested replacement degrades instead of rejecting the delivery', () => {
+  // Line 3 sits outside the diff hunk, but the suggestion rides on: the publisher degrades it into the summary
+  // comment's fenced block instead of the whole delivery failing (#133).
+  const degraded = validateReviewDelivery(pr, {
+    summary: 'Review',
+    findings: [{ body: 'Fix', format: 'inline', selection_reason: 'line', path: 'src/new.ts', line: 3, suggested_replacement: 'new line' }],
+  }, files);
+  assert.equal(degraded.ok, true);
+  assert.equal(degraded.value.findings[0].suggested_replacement, 'new line');
+  // The same unanchorable inline comment without a suggestion is still a hard reject: nothing was sent.
+  const plain = validateReviewDelivery(pr, {
+    summary: 'Review',
+    findings: [{ body: 'Fix', format: 'inline', selection_reason: 'line', path: 'src/new.ts', line: 3 }],
+  }, files);
+  assert.equal(plain.error.error, 'inline_line_not_in_diff');
+});
+
 test('validateReview enforces the same suggestion shape on finish_review results', () => {
   const base = {
     summary: 'Summary',

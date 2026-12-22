@@ -302,6 +302,41 @@ test('publishReviewDelivery enforces review_request_changes_on_veto policy and a
   assert.equal(f.state.reviews[0].state, 'DISMISSED');
 });
 
+// #133: an inline suggestion that cannot anchor a review comment degrades into the summary comment's fenced block
+// instead of the delivery being rejected; the check run stays blocking but gets no annotation for the unverified
+// position, which would fail the whole annotation batch.
+test('publishReviewDelivery degrades an unanchorable suggested replacement into the summary comment', async t => {
+  const f = await fixture(t);
+  const head = 'b'.repeat(40);
+  await seed(f.h.store,
+    "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,head_sha,input) VALUES(?,'101','task.request','running','Review PR #7',7,?,?)",
+    't-rev-degrade', head, JSON.stringify({ target: { type: 'pr', number: 7, ref: head }, intent: 'review' }),
+  );
+  const row = copyGet(f.h.store, 'SELECT * FROM tasks WHERE id=?', 't-rev-degrade');
+  await setGrant(f.h.store, row, ['review'], 'fixture', null);
+  const out = await publishReviewDelivery(f.h.store, row, {
+    target: { type: 'pr', number: 7 },
+    key: null,
+    summary: 'One deterministic fix.',
+    findings: [{
+      id: 'F1', body: 'Off by one: `b` should be `a`.', format: 'inline', path: 'src/missing.ts', line: 3, side: 'RIGHT',
+      suggested_replacement: 'const b = a;', actionable: true, requires_human_decision: false,
+    }],
+    labels: [], resolved_comments: [], skipped_files: [], overlapping_work: [],
+  }, new Redactor(), async () => {}, () => {}, f.apiUrl);
+  assert.equal(out.ok, true);
+  // No inline review comment was posted (nothing could anchor); the block rides the summary comment, indented
+  // inside the pending-details fence of the summary rendering.
+  assert.equal(f.state.reviews.length, 0);
+  assert.equal(f.state.comments.length, 1);
+  assert.ok(/```suggestion\n\s*const b = a;\n\s*```/.test(String(f.state.comments[0].body)), JSON.stringify(f.state.comments[0].body));
+  assert.equal(out.summary_comment_id, f.state.comments[0].id);
+  // The check run is still blocking (one actionable finding) but carries no annotation for the unverified position.
+  assert.equal(f.state.runs.length, 1);
+  assert.equal(f.state.runs[0].conclusion, 'failure');
+  assert.equal((f.state.runs[0].output.annotations || []).length, 0);
+});
+
 test('installations without checks:write skip the check run without failing the caller', async t => {
   const h = await harness(t), { admin } = await setup(h), a = await account(admin, { token: 'fixture-token' });
   await repository(admin, a.id, '101');

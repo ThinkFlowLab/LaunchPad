@@ -46,13 +46,28 @@ test('review suggestions render a commit-suggestion block after the body; fences
   // A replacement whose lines start with fences gets a longer opening fence, so it cannot close the block.
   const fenced = inlineCommentBody({ ...finding, suggested_replacement: '```\ncode\n```' }, 'review');
   assert.ok(fenced.includes('\n````suggestion\n```\ncode\n```\n````\n'), JSON.stringify(fenced));
-  // CRLF normalizes to LF and leading/trailing blank lines drop; the real marker still wins over a quoted one.
+  // CRLF normalizes to LF; the replacement's own leading blank line is kept as exact content, and the finding
+  // marker still wins over a quoted one.
   const crlf = inlineCommentBody({ ...finding, suggested_replacement: '\r\nconst a = 1;\r\nconst b = 2;\r\n' }, 'review');
-  assert.ok(crlf.includes('```suggestion\nconst a = 1;\nconst b = 2;\n```'), JSON.stringify(crlf));
+  assert.ok(crlf.includes('```suggestion\n\nconst a = 1;\nconst b = 2;\n```'), JSON.stringify(crlf));
   assert.ok(crlf.endsWith('<!-- dept-bot-finding:F2 -->'));
   assert.equal(findingMarkerId(crlf), 'F2');
   // Reply comments never render a suggestion; a blank or missing suggestion leaves the body unchanged.
   assert.equal(inlineCommentBody({ ...finding, suggested_replacement: 'const a = 1;' }, 'reply'), inlineCommentBody(finding, 'reply'));
   assert.equal(inlineCommentBody({ ...finding, suggested_replacement: ' \n ' }, 'review'), inlineCommentBody(finding, 'review'));
   assert.equal(inlineCommentBody(finding, 'review'), inlineCommentBody({ ...finding, suggested_replacement: undefined }, 'review'));
+});
+
+test('suggestion fences outgrow indented closing fences and keep the replacement exactly', () => {
+  const finding = { id: 'F4', body: 'Docs block.' };
+  // A closing fence may carry up to three leading spaces (CommonMark), so an indented fence inside the replacement
+  // must grow the suggestion fence too, or GitHub would close the block early and commit a truncated patch.
+  const indented = inlineCommentBody({ ...finding, suggested_replacement: 'text\n\n   ```js\nnested\n   ```\ntail' }, 'review');
+  assert.ok(indented.includes('\n````suggestion\ntext\n\n   ```js\nnested\n   ```\ntail\n````\n'), JSON.stringify(indented));
+  // The replacement is exact: leading and trailing blank lines are content, and one trailing newline is only the
+  // final line's terminator, never an extra blank line.
+  const exact = inlineCommentBody({ ...finding, suggested_replacement: '\nconst x = 1;\n\n' }, 'review');
+  assert.ok(exact.includes('```suggestion\n\nconst x = 1;\n\n```'), JSON.stringify(exact));
+  const trailing = inlineCommentBody({ ...finding, suggested_replacement: 'const x = 1;\n' }, 'review');
+  assert.ok(trailing.includes('```suggestion\nconst x = 1;\n```'), JSON.stringify(trailing));
 });

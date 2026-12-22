@@ -449,7 +449,9 @@ export function validateReviewDelivery(
       }
     }
     for (const f of rawFindings) {
-      if (f.format === 'inline' && f.comment_id === undefined) {
+      // A suggestion that cannot anchor degrades into the summary comment at publish time instead of rejecting the
+      // delivery (#133); every other unanchored inline comment is still a hard error.
+      if (f.format === 'inline' && f.comment_id === undefined && f.suggested_replacement === undefined) {
         const loc = inlineLocation(f, files);
         if (!loc) {
           return {

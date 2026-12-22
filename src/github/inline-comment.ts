@@ -16,21 +16,24 @@ function findingMeta(finding: FindingFields): FindingMeta {
 
 /**
  * The commit-suggestion block (#133): the replacement content a person can apply with GitHub's one-click
- * "Commit suggestion". The fence grows past the longest backtick run that starts a line of the replacement, so
- * fenced content of its own (docs, nested code blocks) cannot close the suggestion block. Returns null when
- * there is nothing to render; the caller then leaves the comment body alone.
+ * "Commit suggestion". The content is exact: only line endings normalize, leading/trailing blank lines stay (they
+ * are part of the replacement) and a single trailing newline is just the final line's terminator. The fence grows
+ * past the longest backtick run that starts a line — including runs behind up to three leading spaces, which
+ * CommonMark still counts as a closing fence — so fenced content of its own (docs, nested or indented code
+ * blocks) cannot close the suggestion block. Returns null when there is nothing to render; the caller then leaves
+ * the comment body alone.
  */
 export function suggestionBlock(replacement: unknown): string | null {
   if (typeof replacement !== 'string') return null;
-  const content = replacement.replace(/\r\n?/g, '\n').replace(/^\n+/, '').replace(/\n+$/, '');
+  const content = replacement.replace(/\r\n?/g, '\n');
   if (!content.trim()) return null;
   let longest = 0;
   for (const line of content.split('\n')) {
-    const ticks = /^(`+)/.exec(line)?.[1] ?? '';
+    const ticks = /^ {0,3}(`+)/.exec(line)?.[1] ?? '';
     if (ticks.length > longest) longest = ticks.length;
   }
   const fence = '`'.repeat(Math.max(3, longest + 1));
-  return `${fence}suggestion\n${content}\n${fence}`;
+  return `${fence}suggestion\n${content}${content.endsWith('\n') ? '' : '\n'}${fence}`;
 }
 
 export function inlineCommentBody(

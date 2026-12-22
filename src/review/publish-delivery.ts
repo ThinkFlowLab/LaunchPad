@@ -80,7 +80,9 @@ export async function publishReviewDelivery(
         }
       }
       for (const f of normalized.findings) {
-        if (f.format === 'inline' && f.comment_id === undefined && !inlineLocation(f, files)) {
+        // An unanchorable suggestion degrades into the summary comment (Publisher.review) instead of failing the
+        // whole delivery (#133); a plain unanchorable inline comment still rejects before any GitHub write.
+        if (f.format === 'inline' && f.comment_id === undefined && f.suggested_replacement === undefined && !inlineLocation(f, files)) {
           return {
             error: 'inline_line_not_in_diff',
             path: f.path,
@@ -495,7 +497,10 @@ export async function publishReviewDelivery(
           && Number(startedCheck.id) > 0
             ? Number(startedCheck.id)
             : null;
-        const annotations = buildCodeReviewAnnotations(renderedFindings, redactor);
+        // A degraded suggestion finding has no verified diff position; an annotation for it could point outside the
+        // file and fail the whole annotation batch, so it stays in the summary comment only.
+        const degraded = (f: any) => f?.format === 'inline' && f?.comment_id === undefined && f?.suggested_replacement !== undefined && !inlineLocation(f, files);
+        const annotations = buildCodeReviewAnnotations(renderedFindings.filter(f => !degraded(f)), redactor);
         const checkRun = await postCodeReviewCheckRun(github, {
           headSha: reviewedSha,
           source: 'review',
