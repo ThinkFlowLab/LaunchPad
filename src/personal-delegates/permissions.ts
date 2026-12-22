@@ -3,8 +3,9 @@ import { fail, randomId } from '../core/security.js';
 
 /**
  * Channel-agnostic personal GitHub capabilities controlled at the source personal identity layer.
- * Every entry point (Feishu interactive actions, Web console, autonomous personal delegates, or future channels)
- * checks this single source table — never channel-specific switches.
+ * Every personal write path checks this single source table — never channel-specific switches. Today the
+ * `interactive` trigger is only the Feishu merge confirmation card (`pr.merge`); review comments, approvals,
+ * change requests and labels are only written by personal delegates with the `autonomous` trigger.
  */
 export const PERSONAL_GITHUB_CAPABILITIES = [
   'pr.review.comment',
@@ -43,6 +44,21 @@ export interface PersonalGitHubPermissionInput {
   capability: PersonalGitHubCapability;
   grant_mode: PersonalGrantMode;
   constraints?: PersonalPermissionConstraints | null;
+}
+
+/**
+ * One change in a save request. `inherit` is accepted only for a repository override and deletes that row, so the
+ * capability falls back to the working-App default (or the default `disabled`) instead of being pinned explicitly.
+ */
+export type PersonalGitHubPermissionChange =
+  | PersonalGitHubPermissionInput
+  | { account_id: string; repository_id: string; capability: PersonalGitHubCapability; grant_mode: 'inherit'; constraints: PersonalPermissionConstraints };
+
+export interface PersonalGitHubPermissionSaveResult {
+  /** Rows written with an explicit mode. */
+  permissions: PersonalGitHubPermissionEntry[];
+  /** Repository overrides removed by `inherit` changes (only rows that existed). */
+  inherited: { account_id: string; repository_id: string; capability: PersonalGitHubCapability }[];
 }
 
 export interface PersonalPermissionDecision {
@@ -96,7 +112,7 @@ export function normalizePersonalPermissionConstraints(
   return labels.length ? { label_allowlist: labels } : {};
 }
 
-export function validatePersonalPermissionInput(raw: unknown): PersonalGitHubPermissionInput {
+export function validatePersonalPermissionInput(raw: unknown): PersonalGitHubPermissionChange {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     fail(400, 'invalid_personal_permission');
   }
@@ -114,6 +130,15 @@ export function validatePersonalPermissionInput(raw: unknown): PersonalGitHubPer
     fail(400, 'invalid_personal_capability', 'capability');
   }
   const grantMode = typeof input.grant_mode === 'string' ? input.grant_mode.trim() : '';
+  if (grantMode === 'inherit') {
+    // The working-App default is the top of the chain: it has nothing to inherit from.
+    if (!repositoryId) fail(400, 'personal_inherit_requires_repository', 'repository_id');
+    if (input.constraints !== undefined && input.constraints !== null
+      && (typeof input.constraints !== 'object' || Array.isArray(input.constraints) || Object.keys(input.constraints).length)) {
+      fail(400, 'invalid_personal_permission_constraints', 'constraints');
+    }
+    return { account_id: accountId, repository_id: repositoryId!, capability: capability as PersonalGitHubCapability, grant_mode: 'inherit', constraints: {} };
+  }
   if (!GRANT_MODE_SET.has(grantMode)) {
     fail(400, 'invalid_personal_grant_mode', 'grant_mode');
   }
@@ -168,7 +193,8 @@ export async function listPersonalGitHubPermissions(
 }
 
 /**
- * Upserts one or more personal GitHub permission entries owned strictly by `principalId`.
+ * Applies one or more personal GitHub permission changes owned strictly by `principalId`, in one transaction:
+ * explicit modes are upserted, `inherit` deletes the caller's own repository override row for that capability.
  * Validates that every referenced `account_id` (and optional `repository_id` belonging to it) exists.
  */
 export async function savePersonalGitHubPermissions(
@@ -176,11 +202,11 @@ export async function savePersonalGitHubPermissions(
   principalId: string,
   rawEntries: unknown,
   actor: string,
-): Promise<PersonalGitHubPermissionEntry[]> {
+): Promise<PersonalGitHubPermissionSaveResult> {
   if (!Array.isArray(rawEntries) || !rawEntries.length || rawEntries.length > 100) {
     return fail(400, 'invalid_personal_permissions', 'permissions');
   }
-  const entries: PersonalGitHubPermissionInput[] = rawEntries.map(validatePersonalPermissionInput);
+  const entries = rawEntries.map(validatePersonalPermissionInput);
   const accountIds: string[] = [...new Set(entries.map(e => e.account_id))];
   const repoIds: string[] = [...new Set(entries.map(e => e.repository_id).filter((id): id is string => id !== null))];
 
@@ -205,7 +231,27 @@ export async function savePersonalGitHubPermissions(
 
     const now = new Date();
     const saved: PersonalGitHubPermissionEntry[] = [];
+    const inherited: PersonalGitHubPermissionSaveResult['inherited'] = [];
     for (const entry of entries) {
+      if (entry.grant_mode === 'inherit') {
+        const removed = await sql`
+          DELETE FROM personal_github_permissions
+          WHERE principal_id = ${principalId}
+            AND account_id = ${entry.account_id}
+            AND repository_id = ${entry.repository_id}
+            AND capability = ${entry.capability}
+          RETURNING id
+        `;
+        if (!removed.length) continue;
+        inherited.push({ account_id: entry.account_id, repository_id: entry.repository_id, capability: entry.capability });
+        store.audit(
+          actor,
+          'personal_github_permission.inherited',
+          `${entry.account_id}:${entry.repository_id}:${entry.capability}`,
+          entry.repository_id,
+        );
+        continue;
+      }
       const [existing] = await sql`
         SELECT id FROM personal_github_permissions
         WHERE principal_id = ${principalId}
@@ -238,7 +284,7 @@ export async function savePersonalGitHubPermissions(
         entry.repository_id ?? undefined,
       );
     }
-    return saved;
+    return { permissions: saved, inherited };
   });
 }
 

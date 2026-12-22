@@ -174,9 +174,10 @@ export async function personalMeApi(
       return { status: 200, body: { permissions } as unknown as Json };
     }
     if (method === 'PUT') {
+      // Each entry sets an explicit mode, or `grant_mode: "inherit"` on a repository override to delete it.
       fields(input, ['permissions']);
       const saved = await savePersonalGitHubPermissions(store, principalId, input.permissions, principalId);
-      return { status: 200, body: { permissions: saved } as unknown as Json };
+      return { status: 200, body: saved as unknown as Json };
     }
     return fail(405, 'method_not_allowed');
   }

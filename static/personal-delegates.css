@@ -157,6 +157,231 @@
   font-size: var(--font-size-1);
 }
 
+/* Source permission table: one block per working App, general policy on top, repository overrides indented below. */
+.pd-mode-legend {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  font-size: var(--font-size-label);
+}
+
+.pd-mode-legend li {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-3);
+}
+
+.pd-mode-legend .pd-mode-chip {
+  flex-shrink: 0;
+  min-width: 64px;
+  justify-content: center;
+}
+
+.pd-mode-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px var(--space-3);
+  border-radius: 999px;
+  font-size: var(--font-size-1);
+  font-weight: 600;
+  white-space: nowrap;
+  background: var(--color-status-neutral-bg);
+  color: var(--color-status-neutral);
+}
+
+.pd-mode-chip[data-mode="interactive"] {
+  background: var(--color-info-bg);
+  color: var(--color-info);
+}
+
+.pd-mode-chip[data-mode="autonomous"] {
+  background: var(--color-success-bg);
+  color: var(--color-success);
+}
+
+.pd-perm-apps {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+  min-width: 0;
+}
+
+.pd-perm-app {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-width: 0;
+  padding: var(--space-5);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-card);
+  background: var(--color-surface);
+}
+
+.pd-perm-app h3,
+.pd-perm-app h4 {
+  margin: 0;
+}
+
+.pd-perm-level {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+/* The indent and rail show that overrides sit under (and inherit from) the general policy above. */
+.pd-perm-overrides {
+  margin-left: var(--space-5);
+  padding-left: var(--space-5);
+  border-left: 2px solid var(--color-border);
+}
+
+.pd-perm-override {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-3);
+  background: var(--color-surface-alt);
+}
+
+.pd-perm-override > .pd-card-header {
+  margin-bottom: 0;
+}
+
+/* Every row is its own grid, so the selector column has a fixed width to keep the selectors of all rows aligned. */
+.pd-perm-row {
+  display: grid;
+  grid-template-columns: minmax(180px, 1fr) 330px minmax(180px, 1fr);
+  align-items: center;
+  gap: var(--space-2) var(--space-5);
+  padding: var(--space-2) 0;
+  border-top: 1px solid var(--color-border-subtle);
+  min-width: 0;
+}
+
+.pd-perm-cap {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  font-size: var(--font-size-label);
+}
+
+.pd-perm-cap .muted {
+  font-size: var(--font-size-1);
+}
+
+.pd-perm-control {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.pd-perm-control .automation-ladder {
+  margin: 0;
+}
+
+.pd-perm-control input[type="text"] {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 320px;
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  background: var(--color-surface);
+  color: var(--color-text);
+  font-size: var(--font-size-1);
+}
+
+.pd-perm-control input[hidden] {
+  display: none;
+}
+
+.pd-perm-effective-note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-2);
+  font-size: var(--font-size-1);
+  min-width: 0;
+}
+
+.pd-perm-effective-note[hidden] {
+  display: none;
+}
+
+.pd-perm-add {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  align-items: center;
+}
+
+.pd-perm-add select {
+  width: auto;
+  flex: 0 1 320px;
+  min-width: 0;
+  max-width: 100%;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  background: var(--color-surface);
+  color: var(--color-text);
+}
+
+.pd-table-scroll {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.pd-perm-matrix .pd-perm-table td {
+  white-space: nowrap;
+}
+
+.pd-mode-source {
+  display: block;
+  margin-top: 2px;
+  font-size: var(--font-size-caption);
+  color: var(--color-text-muted);
+}
+
+.pd-mode-source[data-source="repository_override"] {
+  color: var(--color-text);
+  font-weight: 600;
+}
+
+@media (max-width: 1100px) {
+  .pd-perm-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 760px) {
+  .pd-perm-app {
+    padding: var(--space-4) var(--space-3);
+  }
+  .pd-perm-overrides {
+    margin-left: var(--space-1);
+    padding-left: var(--space-3);
+  }
+  .pd-perm-override {
+    padding: var(--space-3);
+  }
+  /* Four labelled segments must fit a phone row, so the icons give way to the text. */
+  .pd-perm-control .automation-ladder-icon {
+    display: none;
+  }
+  .pd-perm-control .automation-ladder-card {
+    padding: 4px 8px;
+  }
+}
+
 .pd-runs-list {
   display: flex;
   flex-direction: column;

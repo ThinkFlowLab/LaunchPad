@@ -67,101 +67,262 @@ test('#/me/skills renders owner skills and allows arbitrary user-defined delegat
   assert.deepEqual(split.removeLabels, ['needs-work']);
 });
 
-test('#/me/delegates renders multi-App coverage, enforces interactive-only pr.merge in permission table, and lists delegates', async () => {
-  const page = loadConsole(scripts, (method, path) => {
-    if (method === 'GET' && path === '/api/me/identity') {
-      return [200, {
-        identity: {
-          principal_id: 'u1',
-          username: 'alice',
-          active: true,
-          github: { identity_id: 'gh-1', github_user_id: '5001', login: 'alice-gh', status: 'active', has_credentials: true },
-          feishu: [{ identity_id: 'fs-1', connector: 'c1:cli_1', external_tenant: 't1', open_id: 'ou_1', display_name: 'Alice', status: 'active' }],
-        },
-        repositories: [
-          { repository_id: 'r1', full_name: 'orgA/api', account_id: 'acc-a', owner_id: '10', github_role: 'maintain', is_org_owner: false, source: 'collaborators' },
-          { repository_id: 'r2', full_name: 'orgB/web', account_id: 'acc-b', owner_id: '20', github_role: 'write', is_org_owner: false, source: 'collaborators' },
-        ],
-      }];
-    }
-    if (method === 'GET' && path.startsWith('/api/me/github-delegations')) {
-      return [200, {
-        groups: [
-          {
-            account_id: 'acc-a',
-            account_name: 'OrgA Work App',
-            app_id: '111',
-            state: 'login_app_reusable',
-            authorize_url: null,
-            callback_url: 'https://bot.example/auth/github/callback',
-            app_settings_url: null,
-            delegation: null,
-            repositories: [{ repository_id: 'r1', full_name: 'orgA/api', github_role: 'maintain', is_org_owner: false }],
-          },
-          {
-            account_id: 'acc-b',
-            account_name: 'OrgB Work App',
-            app_id: '222',
-            state: 'needs_working_app_oauth',
-            authorize_url: 'https://bot.example/auth/github/delegate/start?account_id=acc-b',
-            callback_url: 'https://bot.example/auth/github/callback',
-            app_settings_url: null,
-            delegation: null,
-            repositories: [{ repository_id: 'r2', full_name: 'orgB/web', github_role: 'write', is_org_owner: false }],
-          },
-        ],
-      }];
-    }
-    if (method === 'GET' && path === '/api/me/github-permissions') {
-      return [200, { permissions: [] }];
-    }
-    if (method === 'GET' && path === '/api/me/delegates') {
-      return [200, {
-        delegates: [{
-          id: 'del-1',
-          name: 'My Codeowner Delegate',
-          enabled: true,
-          mode: 'shadow',
-          repository_ids: ['r1'],
-          skill_ids: [],
-          trigger_events: ['pull_request.review_requested'],
-          trigger_conditions: {},
-          allowed_actions: ['review.approve'],
-          human_only_paths: [],
-          max_changed_lines: 600,
-          notify_mode: 'escalations_only',
-          max_runs_per_day: 50,
-          revision: 1,
-        }],
-      }];
-    }
+// Coverage groups exactly as GET /api/me/github-delegations returns them (WorkingAppDelegationGroup in src/personal-delegates/auth.ts).
+const coverageGroup = (accountId, name, state, extra = {}) => ({
+  account_id: accountId,
+  account_name: name,
+  account_type: state === 'unsupported_token_account' ? 'bot_account' : 'github_app',
+  app_id: state === 'unsupported_token_account' ? null : accountId.replace(/\D/g, '') || '1',
+  scope_owner_id: null,
+  is_login_app: false,
+  state,
+  delegation: null,
+  oauth_configured: state === 'oauth_required' || state === 'ready',
+  settings_url: null,
+  expected_callback_url: 'https://bot.example/auth/github/callback',
+  auth_start_url: null,
+  repositories: [],
+  permissions: [],
+  ...extra,
+});
+
+const delegatesIdentity = repositories => [200, {
+  identity: {
+    principal_id: 'u1',
+    username: 'alice',
+    active: true,
+    github: { identity_id: 'gh-1', github_user_id: '5001', login: 'alice-gh', status: 'active', has_credentials: true },
+    feishu: [{ identity_id: 'fs-1', connector: 'c1:cli_1', external_tenant: 't1', open_id: 'ou_1', display_name: 'Alice', status: 'active' }],
+  },
+  repositories,
+}];
+
+function delegatesPage({ groups, permissions = [], delegates = [], onRequest = () => null }) {
+  const repositories = groups.flatMap(g => g.repositories.map(r => ({ ...r, account_id: g.account_id, owner_id: '10', source: 'collaborators' })));
+  const state = { permissions };
+  const page = loadConsole(scripts, (method, path, body) => {
+    const custom = onRequest(method, path, body, state);
+    if (custom) return custom;
+    if (method === 'GET' && path === '/api/me/identity') return delegatesIdentity(repositories);
+    if (method === 'GET' && path.startsWith('/api/me/github-delegations')) return [200, { github_bound: true, groups, uncovered_repository_ids: [] }];
+    if (method === 'GET' && path === '/api/me/github-permissions') return [200, { permissions: state.permissions }];
+    if (method === 'GET' && path === '/api/me/delegates') return [200, { delegates }];
     if (method === 'GET' && path === '/api/me/skills') return [200, { skills: [], total: 0 }];
     if (method === 'GET' && path === '/api/me/models') return [200, { models: [] }];
     return [200, {}];
   });
-
   page.run("me = { id: 'u1', role: 'project_admin', username: 'alice', csrf_token: 'csrf' }; tab = 'identity'; location.hash = '#/me/delegates';");
-  await page.run('renderIdentity()');
+  return { page, state };
+}
 
+const radios = ladder => ladder.querySelectorAll('input');
+const checkedMode = ladder => radios(ladder).find(r => r.checked)?.value;
+// Picks a segment the way a browser does: one radio checked, then its change event.
+function choose(ladder, value) {
+  const target = radios(ladder).find(r => r.value === value);
+  assert.ok(target, `segment ${value}`);
+  for (const r of radios(ladder)) r.checked = r === target;
+  for (const fn of target.listeners.change || []) fn({ type: 'change', target });
+}
+const settle = () => new Promise(resolve => setTimeout(resolve, 30));
+
+test('#/me/delegates authorization card renders the action of every backend coverage state and lists delegates', async () => {
+  let enabledBody = null;
+  const repo = (id, fullName, role = 'write') => ({ repository_id: id, full_name: fullName, github_role: role, is_org_owner: false });
+  const { page } = delegatesPage({
+    groups: [
+      coverageGroup('acc-1', 'Login App', 'login_app_available', { is_login_app: true, repositories: [repo('r1', 'orgA/api', 'maintain')] }),
+      coverageGroup('acc-2', 'OrgB Work App', 'oauth_required', {
+        auth_start_url: '/auth/github/delegate/start?account_id=acc-2&return_to=%2F%23%2Fme%2Fdelegates',
+        repositories: [repo('r2', 'orgB/web')],
+      }),
+      coverageGroup('acc-3', 'Legacy App', 'oauth_unconfigured', {
+        settings_url: 'https://github.com/organizations/orgC/settings/apps/legacy',
+        repositories: [repo('r3', 'orgC/legacy', 'admin')],
+      }),
+      coverageGroup('acc-4', 'Bot PAT', 'unsupported_token_account', { repositories: [repo('r4', 'orgD/pat')] }),
+      coverageGroup('acc-5', 'Ready App', 'ready', {
+        delegation: { id: 'pgd_1', auth_kind: 'working_app_oauth', github_user_id: '5001', github_login: 'alice-gh', status: 'active', expires_at: null, updated_at: '2026-12-21T10:00:00Z' },
+        repositories: [repo('r5', 'orgE/ready')],
+      }),
+    ],
+    delegates: [{
+      id: 'del-1', name: 'My Codeowner Delegate', enabled: true, mode: 'shadow', repository_ids: ['r1'], skill_ids: [],
+      trigger_events: ['pull_request.review_requested'], trigger_conditions: {}, allowed_actions: ['review.approve'],
+      human_only_paths: [], max_changed_lines: 600, notify_mode: 'escalations_only', max_runs_per_day: 50, revision: 1,
+    }],
+    onRequest: (method, path, body) => {
+      if (method === 'POST' && path === '/api/me/github-delegations/enable-login-app') { enabledBody = body; return [201, { delegation: {} }]; }
+      return null;
+    },
+  });
+  await page.run('renderIdentity()');
   const panel = page.$('identity-panel');
-  assert.ok(panel.querySelector('[data-testid=personal-delegates-page]'));
-  assert.ok(panel.querySelector('[data-testid=working-app-group-acc-a]'));
-  assert.ok(panel.querySelector('[data-testid=working-app-group-acc-b]'));
-  assert.match(textOf(panel), /OrgA Work App/);
-  assert.match(textOf(panel), /OrgB Work App/);
+  const group = id => panel.querySelector(`[data-testid=working-app-group-${id}]`);
+
+  // login_app_available: reuse the login App's authorization in place.
+  assert.match(textOf(group('acc-1')), /可直接复用登录 App/);
+  const reuse = group('acc-1').querySelector('[data-testid=working-app-enable-login]');
+  assert.ok(reuse, 'login App reuse button');
+  reuse.click();
+  await settle();
+  assert.deepEqual(enabledBody, { account_id: 'acc-1' });
+
+  // oauth_required: go to that working App's OAuth flow.
+  const authorize = group('acc-2').querySelector('[data-testid=working-app-authorize]');
+  assert.ok(authorize, 'authorize link');
+  assert.equal(authorize.href, '/auth/github/delegate/start?account_id=acc-2&return_to=%2F%23%2Fme%2Fdelegates');
+
+  // oauth_unconfigured: no authorize action; the callback URL to register and the App settings page instead.
+  assert.equal(group('acc-3').querySelector('[data-testid=working-app-authorize]'), null);
+  assert.match(textOf(group('acc-3').querySelector('[data-testid=working-app-oauth-setup]')), /https:\/\/bot\.example\/auth\/github\/callback/);
+  assert.equal(group('acc-3').querySelector('[data-testid=working-app-settings]').href, 'https://github.com/organizations/orgC/settings/apps/legacy');
+
+  // unsupported_token_account: says it is not supported and offers nothing.
+  assert.match(textOf(group('acc-4')), /令牌账号/);
+  assert.equal(group('acc-4').querySelectorAll('button, a').length, 0);
+
+  // ready: shows how it was authorized and can be revoked.
+  assert.match(textOf(group('acc-5')), /授权方式：工作 App OAuth/);
+  assert.ok(group('acc-5').querySelectorAll('button').some(b => b.textContent === '撤销个人授权'));
+
   assert.match(textOf(panel), /orgA\/api \(maintain\)/);
   assert.ok(panel.querySelector('[data-testid=personal-delegate-row-del-1]'));
 
-  // Source personal permission table must NEVER offer autonomous mode for pr.merge.
-  const mergeSelect = panel.querySelector('[data-testid=perm-mode-pr-merge]');
-  assert.ok(mergeSelect);
-  const mergeValues = mergeSelect.querySelectorAll('option').map(o => o.value);
-  assert.deepEqual(mergeValues, ['disabled', 'interactive']);
+  // Token accounts cannot hold personal permissions, so they get no block in the permission table.
+  assert.equal(panel.querySelector('[data-testid=perm-app-acc-4]'), null);
+  const general = panel.querySelector('[data-testid=perm-general-acc-2]');
+  // pr.merge never offers autonomous; the App policy has no "inherit" segment.
+  assert.deepEqual(radios(general.querySelector('[data-testid=perm-mode-pr-merge]')).map(r => r.value), ['disabled', 'interactive']);
+  assert.deepEqual(radios(general.querySelector('[data-testid=perm-mode-pr-review-approve]')).map(r => r.value), ['disabled', 'interactive', 'autonomous']);
+  // The page no longer claims the console writes GitHub through this table.
+  assert.match(textOf(panel.querySelector('[data-testid=personal-permissions-card]')), /控制台目前没有按这张表代你写 GitHub 的入口/);
+});
 
-  const approveSelect = panel.querySelector('[data-testid=perm-mode-pr-review-approve]');
-  assert.ok(approveSelect);
-  const approveValues = approveSelect.querySelectorAll('option').map(o => o.value);
-  assert.deepEqual(approveValues, ['disabled', 'interactive', 'autonomous']);
+test('effective personal permissions follow repository override > App policy > default disabled, and only changed rows are saved', () => {
+  const { page } = delegatesPage({ groups: [] });
+  const rows = JSON.stringify([
+    { account_id: 'acc', repository_id: null, capability: 'pr.review.approve', grant_mode: 'autonomous', constraints: {} },
+    { account_id: 'acc', repository_id: 'r1', capability: 'pr.review.approve', grant_mode: 'disabled', constraints: {} },
+    { account_id: 'acc', repository_id: 'r1', capability: 'pr.label.write', grant_mode: 'autonomous', constraints: { label_allowlist: ['ready'] } },
+  ]);
+  const effective = (repo, cap) => JSON.parse(JSON.stringify(page.run(`pdEffectivePermission(pdPermissionRows(${rows}), 'acc', ${JSON.stringify(repo)}, ${JSON.stringify(cap)})`)));
+  assert.deepEqual(effective('r1', 'pr.review.approve'), { mode: 'disabled', source: 'repository_override', label_allowlist: [] });
+  assert.deepEqual(effective('r2', 'pr.review.approve'), { mode: 'autonomous', source: 'account_default', label_allowlist: [] });
+  assert.deepEqual(effective('r2', 'pr.review.comment'), { mode: 'disabled', source: 'default_disabled', label_allowlist: [] });
+  assert.deepEqual(effective('r1', 'pr.label.write'), { mode: 'autonomous', source: 'repository_override', label_allowlist: ['ready'] });
+
+  const changes = JSON.parse(JSON.stringify(page.run(`(() => {
+    const saved = pdPermissionRows(${rows});
+    const draft = new Map(saved);
+    draft.delete(pdPermissionKey('acc', 'r1', 'pr.review.approve'));                                 // back to inherit
+    draft.set(pdPermissionKey('acc', 'r2', 'pr.merge'), { grant_mode: 'interactive', label_allowlist: [] }); // new override
+    draft.set(pdPermissionKey('acc', '', 'pr.review.comment'), { grant_mode: 'disabled', label_allowlist: [] }); // same as no row
+    return pdPermissionChanges(saved, draft);
+  })()`)));
+  assert.deepEqual(changes, [
+    { account_id: 'acc', repository_id: 'r1', capability: 'pr.review.approve', grant_mode: 'inherit' },
+    { account_id: 'acc', repository_id: 'r2', capability: 'pr.merge', grant_mode: 'interactive', constraints: {} },
+  ]);
+});
+
+test('permission table shows App policy above indented overrides, inherited values, effective matrix, and saves inherit as deletion', async () => {
+  const puts = [];
+  const repo = (id, fullName) => ({ repository_id: id, full_name: fullName, github_role: 'write', is_org_owner: false });
+  const { page, state } = delegatesPage({
+    groups: [coverageGroup('acc-1', 'Work App', 'ready', { repositories: [repo('r1', 'org/api'), repo('r2', 'org/web')] })],
+    permissions: [
+      { id: 'p1', account_id: 'acc-1', repository_id: null, capability: 'pr.review.comment', grant_mode: 'autonomous', constraints: {} },
+      { id: 'p2', account_id: 'acc-1', repository_id: 'r1', capability: 'pr.review.approve', grant_mode: 'interactive', constraints: {} },
+    ],
+    onRequest: (method, path, body, current) => {
+      if (method === 'PUT' && path === '/api/me/github-permissions') {
+        puts.push(body.permissions);
+        current.permissions = [current.permissions[0], { id: 'p3', account_id: 'acc-1', repository_id: 'r1', capability: 'pr.review.comment', grant_mode: 'interactive', constraints: {} }];
+        return [200, { permissions: [], inherited: [] }];
+      }
+      return null;
+    },
+  });
+  await page.run('renderIdentity()');
+  const panel = page.$('identity-panel');
+  const app = () => panel.querySelector('[data-testid=perm-app-acc-1]');
+  const override = id => app().querySelector(`[data-testid=perm-override-${id}]`);
+  const row = (scope, cap) => scope.querySelectorAll('.pd-perm-row').find(r => r.dataset.capability === cap);
+  const cell = (repoId, cap) => app().querySelectorAll('tr').find(tr => tr.dataset.repository === repoId).querySelectorAll('td').find(td => td.dataset.capability === cap);
+  const saveBar = panel.querySelector('[data-testid=perm-save-bar]');
+
+  // The saved override for r1 sits under the App policy; unset capabilities there inherit and say what they inherit.
+  assert.ok(app().querySelector('[data-testid=perm-overrides-acc-1]').contains(override('r1')));
+  assert.equal(override('r2'), null);
+  const comment = row(override('r1'), 'pr-review-comment');
+  assert.deepEqual(radios(comment.querySelector('[data-testid=perm-mode-pr-review-comment]')).map(r => r.value), ['inherit', 'disabled', 'interactive', 'autonomous']);
+  assert.equal(checkedMode(comment.querySelector('[data-testid=perm-mode-pr-review-comment]')), 'inherit');
+  assert.match(textOf(comment.querySelector('[data-testid=perm-effective]')), /自动代理.*来自App 通用策略/);
+  assert.equal(checkedMode(row(override('r1'), 'pr-review-approve').querySelector('[data-testid=perm-mode-pr-review-approve]')), 'interactive');
+  assert.deepEqual(radios(row(override('r1'), 'pr-merge').querySelector('[data-testid=perm-mode-pr-merge]')).map(r => r.value), ['inherit', 'disabled', 'interactive']);
+
+  // Effective matrix: every repository, every capability, with its source.
+  assert.match(textOf(cell('r1', 'pr-review-approve')), /本人确认.*单仓覆盖/);
+  assert.match(textOf(cell('r2', 'pr-review-approve')), /关闭.*默认关闭/);
+  assert.match(textOf(cell('r2', 'pr-review-comment')), /自动代理.*App 通用策略/);
+  assert.equal(saveBar.saveButton.disabled, true);
+
+  // Pin comment explicitly in r1 and send approve back to inherit: effective values move before saving.
+  choose(comment.querySelector('[data-testid=perm-mode-pr-review-comment]'), 'interactive');
+  assert.match(textOf(comment.querySelector('[data-testid=perm-effective]')), /本人确认.*来自单仓覆盖/);
+  assert.match(textOf(cell('r1', 'pr-review-comment')), /本人确认.*单仓覆盖/);
+  choose(row(override('r1'), 'pr-review-approve').querySelector('[data-testid=perm-mode-pr-review-approve]'), 'inherit');
+  assert.match(textOf(cell('r1', 'pr-review-approve')), /关闭.*默认关闭/);
+  assert.equal(saveBar.saveButton.disabled, false);
+
+  saveBar.saveButton.click();
+  await settle();
+  assert.deepEqual(JSON.parse(JSON.stringify(puts)), [[
+    { account_id: 'acc-1', repository_id: 'r1', capability: 'pr.review.approve', grant_mode: 'inherit' },
+    { account_id: 'acc-1', repository_id: 'r1', capability: 'pr.review.comment', grant_mode: 'interactive', constraints: {} },
+  ]]);
+  assert.equal(state.permissions.length, 2);
+  assert.equal(panel.querySelector('[data-testid=perm-save-bar]').saveButton.disabled, true);
+
+  // Adding an override offers only this App's repositories without one; an empty override changes nothing.
+  const pick = app().querySelector('[data-testid=perm-override-repo]');
+  assert.deepEqual(pick.querySelectorAll('option').map(o => o.value), ['r2']);
+  pick.value = 'r2';
+  app().querySelector('[data-testid=perm-override-add]').click();
+  assert.ok(override('r2'));
+  assert.equal(checkedMode(row(override('r2'), 'pr-review-comment').querySelector('[data-testid=perm-mode-pr-review-comment]')), 'inherit');
+  assert.equal(panel.querySelector('[data-testid=perm-save-bar]').saveButton.disabled, true);
+
+  // Removing the r1 override returns all of its rows to inherit.
+  override('r1').querySelector('[data-testid=perm-override-remove]').click();
+  assert.equal(override('r1'), null);
+  assert.match(textOf(cell('r1', 'pr-review-comment')), /自动代理.*App 通用策略/);
+  panel.querySelector('[data-testid=perm-save-bar]').saveButton.click();
+  await settle();
+  assert.deepEqual(JSON.parse(JSON.stringify(puts.at(-1))), [
+    { account_id: 'acc-1', repository_id: 'r1', capability: 'pr.review.comment', grant_mode: 'inherit' },
+  ]);
+});
+
+test('an inherited label capability shows the policy allowlist and only an explicit override edits its own', async () => {
+  const repo = { repository_id: 'r1', full_name: 'org/api', github_role: 'write', is_org_owner: false };
+  const { page } = delegatesPage({
+    groups: [coverageGroup('acc-1', 'Work App', 'ready', { repositories: [repo] })],
+    permissions: [
+      { id: 'p1', account_id: 'acc-1', repository_id: null, capability: 'pr.label.write', grant_mode: 'autonomous', constraints: { label_allowlist: ['ready', 'qa-ok'] } },
+      { id: 'p2', account_id: 'acc-1', repository_id: 'r1', capability: 'pr.review.comment', grant_mode: 'interactive', constraints: {} },
+    ],
+  });
+  await page.run('renderIdentity()');
+  const panel = page.$('identity-panel');
+  const labelRow = panel.querySelector('[data-testid=perm-override-r1]').querySelectorAll('.pd-perm-row').find(r => r.dataset.capability === 'pr-label-write');
+  const input = labelRow.querySelector('[data-testid=perm-label-allowlist]');
+  assert.equal(input.hidden, true);
+  assert.match(textOf(labelRow.querySelector('[data-testid=perm-effective]')), /标签：ready、qa-ok/);
+  choose(labelRow.querySelector('[data-testid=perm-mode-pr-label-write]'), 'autonomous');
+  assert.equal(input.hidden, false);
+  assert.match(textOf(labelRow.querySelector('[data-testid=perm-effective]')), /标签不限/);
 });
 
 test('#/me/delegates editor supports filter_script, Event JSON Schema viewer, 7-day dry-run preview, and submits filter_script', async () => {

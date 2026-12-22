@@ -92,6 +92,11 @@ const automationLadderIconSpecs = {
     ['path', { d: 'M12 3.2 5 6.2v5.4c0 4.6 3 7.8 7 9.2 4-1.4 7-4.6 7-9.2V6.2Z', fill: 'currentColor', 'fill-opacity': '0.16' }],
     ['path', { d: 'M12 7.6l1.2 2.4 2.6.4-1.9 1.8.5 2.6-2.4-1.3-2.4 1.3.5-2.6-1.9-1.8 2.6-.4Z', fill: 'currentColor', 'fill-opacity': '0.26' }],
   ],
+  // A branch dropping from the parent level: "follow the setting above".
+  inherit: [
+    ['rect', { x: '4', y: '3.6', width: '8.4', height: '5.6', rx: '1.6', fill: 'currentColor', 'fill-opacity': '0.16' }],
+    ['path', { d: 'M8.2 9.2v5.4a2.6 2.6 0 0 0 2.6 2.6h8.4M16.4 14.4l2.8 2.8-2.8 2.8' }],
+  ],
 };
 
 function ladderSvgIcon(name) {
@@ -343,7 +348,9 @@ function automationLadder({
       tip.id = tipId;
       tip.setAttribute('role', 'tooltip');
       const tipHead = element('div', '', 'automation-ladder-tip-head');
-      if (!opt.standalone) tipHead.append(element('span', `第 ${idx + 1} 档`, 'automation-ladder-tip-step'));
+      // Standalone segments (such as a leading "inherit") are not tiers, so they do not shift the tier numbers.
+      const tier = items.slice(0, idx).filter(item => !item.standalone).length + 1;
+      if (!opt.standalone) tipHead.append(element('span', `第 ${tier} 档`, 'automation-ladder-tip-step'));
       tipHead.append(element('strong', opt.title));
       if (opt.modeTag) tipHead.append(element('span', opt.modeTag, 'automation-ladder-tip-mode'));
       const tipBody = element('p', opt.detail || opt.title, 'automation-ladder-tip-body');

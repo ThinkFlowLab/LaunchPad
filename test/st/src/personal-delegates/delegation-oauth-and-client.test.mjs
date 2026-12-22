@@ -16,6 +16,10 @@ import {
 } from '../../../../dist/personal-delegates/auth.js';
 import { acceptWebhook } from '../../../../dist/app/webhook.js';
 import { createSession, createUser, usersChanged } from '../../../../dist/identity/users.js';
+import { auditAll } from '../../../fixtures/identity-copies.mjs';
+import { loadConsole } from '../../../fixtures/console-page.mjs';
+
+const textOf = node => [node.textContent, ...node.children.flatMap(textOf)].join(' ');
 
 function signWebhook(secret, body) {
   return 'sha256=' + createHmac('sha256', secret).update(body).digest('hex');
@@ -151,6 +155,17 @@ test('multi-working-App delegation coverage, OAuth binding, isolated revocation,
   assert.equal(byAcc[legacyApp.id].state, 'oauth_unconfigured');
   assert.equal(byAcc[legacyApp.id].expected_callback_url, `${h.admin}/auth/github/callback`);
   assert.equal(byAcc[patAcc.id].state, 'unsupported_token_account');
+
+  // The console renders this exact output (#274: the page once read other state and field names, so no action showed).
+  const page = loadConsole(['static/app.js', 'static/views.js', 'static/project.js', 'static/personal-delegates.js'], () => [200, {}]);
+  const box = group => page.run(`pdCoverageGroupBox(${JSON.stringify(group)}, { onEnableLoginApp() {}, onRevoke() {} })`);
+  assert.ok(box(byAcc[loginApp.id]).querySelector('[data-testid=working-app-enable-login]'), 'login App reuse button');
+  assert.equal(box(byAcc[orgApp.id]).querySelector('[data-testid=working-app-authorize]').href, byAcc[orgApp.id].auth_start_url);
+  const legacyBox = box(byAcc[legacyApp.id]);
+  assert.equal(legacyBox.querySelector('[data-testid=working-app-authorize]'), null);
+  assert.ok(textOf(legacyBox.querySelector('[data-testid=working-app-oauth-setup]')).includes(byAcc[legacyApp.id].expected_callback_url));
+  assert.equal(Boolean(legacyBox.querySelector('[data-testid=working-app-settings]')), Boolean(byAcc[legacyApp.id].settings_url));
+  assert.equal(box(byAcc[patAcc.id]).querySelectorAll('button, a').length, 0);
 
   // 3. Explicit opt-in for login working App, and verify revoking it leaves console login intact!
   const enabledLogin = await enableLoginAppDelegation(h.store, 'p-alice', loginApp.id);
@@ -329,4 +344,82 @@ test('HTTP /api/me/* routes enforce strict owner isolation for skills, identity,
   const mePerms = await callAs(sAlice, '/api/me/github-permissions');
   assert.equal(mePerms.status, 200);
   assert.deepEqual(mePerms.value.permissions, []);
+});
+
+test('PUT /api/me/github-permissions returns a repository override to inherit only for the caller and only within its App', async t => {
+  const h = await harness(t);
+  const { admin } = await setup(h);
+  const pem = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const workApp = await account(admin, { name: 'Work App', type: 'github_app', app_id: '3001', private_key: pem, token: undefined });
+  const otherApp = await account(admin, { name: 'Other App', type: 'github_app', app_id: '3002', private_key: pem, token: undefined });
+  await repository(admin, workApp.id, '301');
+  await repository(admin, otherApp.id, '302');
+  await createUser(h.store.pg.sql, { id: 'p-alice', username: 'alice', passwordHash: '!x', role: 'project_admin' });
+  await createUser(h.store.pg.sql, { id: 'p-bob', username: 'bob', passwordHash: '!x', role: 'project_admin' });
+  await usersChanged(h.store);
+  const sAlice = await createSession(h.store, 'p-alice');
+  const sBob = await createSession(h.store, 'p-bob');
+  const put = async (session, permissions) => {
+    const res = await fetch(h.admin + '/api/me/github-permissions', {
+      method: 'PUT',
+      headers: { Cookie: `bot_session=${session.token}`, Origin: h.admin, 'X-CSRF-Token': session.csrf ?? session.csrf_token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ permissions }),
+    });
+    return { status: res.status, value: await res.json() };
+  };
+  const rows = principal => h.store.pg.sql`
+    SELECT repository_id, capability, grant_mode FROM personal_github_permissions WHERE principal_id = ${principal} ORDER BY repository_id NULLS FIRST, capability
+  `;
+  const target = { account_id: workApp.id, repository_id: '301' };
+
+  // Alice: App policy plus a repository override for two capabilities, in one request.
+  const saved = await put(sAlice, [
+    { account_id: workApp.id, repository_id: null, capability: 'pr.review.comment', grant_mode: 'autonomous' },
+    { ...target, capability: 'pr.review.comment', grant_mode: 'interactive' },
+    { ...target, capability: 'pr.merge', grant_mode: 'interactive' },
+  ]);
+  assert.equal(saved.status, 200);
+  assert.equal(saved.value.permissions.length, 3);
+  assert.deepEqual(saved.value.inherited, []);
+
+  // Bob sending "inherit" for the same App and repository only touches his own (absent) rows.
+  const bob = await put(sBob, [{ ...target, capability: 'pr.review.comment', grant_mode: 'inherit' }]);
+  assert.equal(bob.status, 200);
+  assert.deepEqual(bob.value.inherited, []);
+  assert.equal((await rows('p-alice')).length, 3);
+
+  // Alice returns comment to inherit and changes merge back in the same request: the row is deleted, not set to disabled.
+  const back = await put(sAlice, [
+    { ...target, capability: 'pr.review.comment', grant_mode: 'inherit' },
+    { ...target, capability: 'pr.merge', grant_mode: 'disabled' },
+  ]);
+  assert.equal(back.status, 200);
+  assert.deepEqual(back.value.inherited, [{ ...target, capability: 'pr.review.comment' }]);
+  assert.deepEqual((await rows('p-alice')).map(r => ({ ...r })), [
+    { repository_id: null, capability: 'pr.review.comment', grant_mode: 'autonomous' },
+    { repository_id: '301', capability: 'pr.merge', grant_mode: 'disabled' },
+  ]);
+  const audit = await auditAll(h.store, "SELECT user_id, action, resource_id, repository_id FROM audit WHERE action = 'personal_github_permission.inherited'");
+  assert.deepEqual(audit.map(r => ({ ...r })), [{ user_id: 'p-alice', action: 'personal_github_permission.inherited', resource_id: `${workApp.id}:301:pr.review.comment`, repository_id: '301' }]);
+
+  // Inheriting an override that does not exist is a no-op.
+  assert.deepEqual((await put(sAlice, [{ ...target, capability: 'pr.label.write', grant_mode: 'inherit' }])).value.inherited, []);
+
+  // Refusals: the App policy has nothing to inherit from, a repository of another App, and autonomous merge.
+  const noRepo = await put(sAlice, [{ account_id: workApp.id, repository_id: null, capability: 'pr.review.comment', grant_mode: 'inherit' }]);
+  assert.equal(noRepo.status, 400);
+  assert.equal(noRepo.value.error, 'personal_inherit_requires_repository');
+  const mismatch = await put(sAlice, [{ account_id: workApp.id, repository_id: '302', capability: 'pr.merge', grant_mode: 'inherit' }]);
+  assert.equal(mismatch.status, 400);
+  assert.equal(mismatch.value.error, 'repository_account_mismatch');
+  const autoMerge = await put(sAlice, [{ ...target, capability: 'pr.merge', grant_mode: 'autonomous' }]);
+  assert.equal(autoMerge.status, 400);
+  assert.equal(autoMerge.value.error, 'personal_merge_autonomous_forbidden');
+  // A refused request writes nothing, including its valid entries.
+  const mixed = await put(sAlice, [
+    { ...target, capability: 'pr.merge', grant_mode: 'inherit' },
+    { account_id: workApp.id, repository_id: '302', capability: 'pr.merge', grant_mode: 'interactive' },
+  ]);
+  assert.equal(mixed.status, 400);
+  assert.equal((await rows('p-alice')).length, 2);
 });

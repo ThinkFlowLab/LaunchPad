@@ -14,20 +14,36 @@ const PD_TRIGGER_EVENT_LABELS = [
 const PD_NATIVE_ROLES = ['admin', 'maintain', 'write', 'triage', 'read'];
 
 const PD_CAPABILITY_META = [
-  { id: 'pr.review.comment', label: '提交 Review 评论', allowAutonomous: true, note: '允许在 PR 上提交普通 Review 评论' },
-  { id: 'pr.review.approve', label: '提交 Review Approve', allowAutonomous: true, note: '以本人身份提交正式 APPROVED（可满足 CODEOWNERS）' },
-  { id: 'pr.review.request_changes', label: '提交 Request Changes', allowAutonomous: true, note: '以本人身份要求修改（阻塞合入）' },
-  { id: 'pr.label.write', label: '增删 PR 标签', allowAutonomous: true, note: '可填写允许操作的自定义标签白名单（留空表示不限制具体标签名）' },
-  { id: 'pr.merge', label: '合入 PR / 入队', allowAutonomous: false, note: '仅限本人实时交互（飞书确认卡/控制台）；平台存储层强制禁止自动代理合入' },
+  { id: 'pr.review.comment', label: '提交 Review 评论', short: 'Review 评论', allowAutonomous: true, note: '以本人身份在 PR 上提交普通 Review 评论' },
+  { id: 'pr.review.approve', label: '提交 Review Approve', short: 'Approve', allowAutonomous: true, note: '以本人身份提交正式 APPROVED（可满足 CODEOWNERS）' },
+  { id: 'pr.review.request_changes', label: '提交 Request Changes', short: 'Request Changes', allowAutonomous: true, note: '以本人身份要求修改（阻塞合入）' },
+  { id: 'pr.label.write', label: '增删 PR 标签', short: '标签', allowAutonomous: true, note: '可限定允许操作的标签，留空表示不限制标签名' },
+  { id: 'pr.merge', label: '合入 PR / 入队', short: '合入', allowAutonomous: false, note: '只能由你本人在飞书合入确认卡里当场确认；平台禁止个人代理自动合入' },
 ];
 
-const PD_COVERAGE_LABELS = {
-  ready: ['已授权就绪', 'pd-badge-ok'],
-  login_app_reusable: ['可一键复用登录 App', 'pd-badge-info'],
-  needs_working_app_oauth: ['待前往该工作 App 授权', 'pd-badge-warn'],
-  callback_url_missing: ['工作 App 缺少回调 URL', 'pd-badge-danger'],
-  app_credentials_missing: ['工作 App 缺少 OAuth 凭据', 'pd-badge-danger'],
-  non_app_account: ['非 GitHub App 账号', 'pd-badge-warn'],
+// State names and fields follow WorkingAppCoverageState / WorkingAppDelegationGroup in src/personal-delegates/auth.ts;
+// pdCoverageGroupBox renders the one action each state allows.
+const PD_COVERAGE_STATES = {
+  ready: { label: '已授权', badge: 'pd-badge-ok' },
+  login_app_available: { label: '可直接复用登录 App', badge: 'pd-badge-info' },
+  oauth_required: { label: '待前往该工作 App 授权', badge: 'pd-badge-warn' },
+  oauth_unconfigured: { label: '该 App 缺少 OAuth 配置', badge: 'pd-badge-danger' },
+  unsupported_token_account: { label: '令牌账号，不支持个人授权', badge: 'pd-badge' },
+};
+
+// Segments of the source-permission selector, least to most: the override-only "inherit", then the three stored modes.
+const PD_GRANT_MODES = {
+  inherit: { title: '继承', modeTag: '跟随通用策略', icon: 'inherit', tone: 0, standalone: true, detail: '这个仓库不单独设置这一项，沿用该 App 的通用策略。' },
+  disabled: { title: '关闭', modeTag: '不可用', icon: 'lockOff', tone: 0, detail: '不能以你的身份执行这项操作。' },
+  interactive: { title: '本人确认', modeTag: '当场确认', icon: 'shieldLock', tone: 2, detail: '只有你本人当场确认时可用，个人代理不能自动执行。' },
+  autonomous: { title: '自动代理', modeTag: '代理可自动执行', icon: 'rocket', tone: 4, detail: '个人代理也可以自动执行；你本人当场确认的操作同样可用。' },
+};
+
+// Where an effective mode comes from; same values as PersonalPermissionDecision.source on the server.
+const PD_PERMISSION_SOURCES = {
+  repository_override: '单仓覆盖',
+  account_default: 'App 通用策略',
+  default_disabled: '默认关闭',
 };
 
 const PD_RUN_STATE_LABELS = {
@@ -359,6 +375,382 @@ async function renderPersonalSkillsPage(panel, current) {
 // Page 2: Personal Delegates, Working-App Delegation & Source Permissions (#/me/delegates)
 // ---------------------------------------------------------------------------
 
+function pdLink(text, href, cls, testid = '') {
+  const link = element('a', text, cls);
+  link.href = href;
+  if (/^https?:/.test(href)) { link.target = '_blank'; link.rel = 'noopener noreferrer'; }
+  if (testid) link.dataset.testid = testid;
+  return link;
+}
+
+/**
+ * One working App in the authorization card: its coverage state, the single action that moves it forward
+ * (authorize, reuse the login App, or ask an administrator to finish the App's OAuth setup), and its repositories.
+ */
+function pdCoverageGroupBox(group, { onEnableLoginApp = null, onRevoke = null } = {}) {
+  const state = PD_COVERAGE_STATES[group.state] || { label: String(group.state), badge: 'pd-badge' };
+  const box = element('div', '', 'pd-subcard');
+  box.dataset.testid = `working-app-group-${group.account_id}`;
+  box.dataset.state = String(group.state);
+  const head = element('div', '', 'pd-card-header');
+  const left = element('div', '', 'pd-badges');
+  left.append(element('strong', group.account_name || group.account_id), pdBadge(state.label, state.badge));
+  if (group.is_login_app) left.append(pdBadge('控制台登录用 App', 'pd-badge-info'));
+  if (group.app_id) left.append(pdBadge(`App #${group.app_id}`));
+  const right = element('div', '', 'actions');
+  const details = [];
+  const callbackChip = () => element('code', group.expected_callback_url, 'pd-code-chip');
+
+  if (group.state === 'ready') {
+    if (group.delegation) {
+      details.push(element('p', `授权方式：${group.delegation.auth_kind === 'login_app_reuse' ? '复用登录 App' : '工作 App OAuth'} · 最近更新：${pdFormatTime(group.delegation.updated_at)}`, 'muted'));
+    }
+    if (group.delegation?.id && onRevoke) {
+      const revokeBtn = element('button', '撤销个人授权', 'btn-danger');
+      revokeBtn.type = 'button';
+      revokeBtn.addEventListener('click', () => onRevoke(group, revokeBtn));
+      right.append(revokeBtn);
+    }
+  } else if (group.state === 'login_app_available') {
+    const reuseBtn = element('button', '开启复用登录 App', 'btn-primary');
+    reuseBtn.type = 'button';
+    reuseBtn.dataset.testid = 'working-app-enable-login';
+    if (onEnableLoginApp) reuseBtn.addEventListener('click', () => onEnableLoginApp(group, reuseBtn));
+    right.append(reuseBtn);
+    details.push(note('这是控制台登录用的 GitHub App，可以直接复用你登录时的授权，不必再跳转 GitHub。'));
+  } else if (group.state === 'oauth_required') {
+    if (group.auth_start_url) right.append(pdLink('前往该工作 App 授权', group.auth_start_url, 'button-link btn-primary', 'working-app-authorize'));
+    if (group.expected_callback_url) {
+      const hint = note('将跳转到 GitHub，以你本人身份授权该 App。若 GitHub 提示回调地址无效，请管理员在该 App 的 Callback URL 中加入 ');
+      hint.append(callbackChip());
+      details.push(hint);
+    }
+  } else if (group.state === 'oauth_unconfigured') {
+    const hint = pdBanner(group.expected_callback_url
+      ? '该工作 App 缺少 OAuth 凭据（Client ID 与 Client Secret）或回调地址，暂时不能授权。请平台管理员补全凭据，并在 GitHub App 设置页的 Callback URL 中加入：'
+      : '该工作 App 缺少 OAuth 凭据（Client ID 与 Client Secret），暂时不能授权；平台公网地址也尚未验证，验证后才能确定要登记的回调地址。', 'warn');
+    hint.dataset.testid = 'working-app-oauth-setup';
+    if (group.expected_callback_url) hint.append(callbackChip());
+    details.push(hint);
+    if (group.settings_url) details.push(pdLink('打开 GitHub App 设置页', group.settings_url, 'button-link btn-secondary', 'working-app-settings'));
+  } else if (group.state === 'unsupported_token_account') {
+    details.push(note('这些仓库由令牌账号接入，不是 GitHub App，个人代理与飞书个人合入不能代你操作。'));
+  }
+
+  head.append(left, right);
+  const repoBadges = element('div', '', 'pd-badges');
+  for (const r of group.repositories || []) {
+    repoBadges.append(pdBadge(`${r.full_name} (${r.github_role}${r.is_org_owner ? '/org_owner' : ''})`));
+  }
+  box.append(head, repoBadges, ...details);
+  return box;
+}
+
+function pdPermissionKey(accountId, repositoryId, capability) {
+  return [accountId, repositoryId || '', capability].join('\n');
+}
+
+/** Saved rows from GET /api/me/github-permissions, keyed by App + repository ('' = App default) + capability. */
+function pdPermissionRows(entries) {
+  const rows = new Map();
+  for (const e of entries || []) {
+    rows.set(pdPermissionKey(String(e.account_id), e.repository_id == null ? '' : String(e.repository_id), e.capability), {
+      grant_mode: e.grant_mode,
+      label_allowlist: Array.isArray(e.constraints?.label_allowlist) ? [...e.constraints.label_allowlist] : [],
+    });
+  }
+  return rows;
+}
+
+/** Same precedence as evaluatePersonalGitHubPermission: repository override > App default > default disabled. */
+function pdEffectivePermission(rows, accountId, repositoryId, capability) {
+  const own = repositoryId ? rows.get(pdPermissionKey(accountId, repositoryId, capability)) : null;
+  if (own) return { mode: own.grant_mode, source: 'repository_override', label_allowlist: own.label_allowlist };
+  const fallback = rows.get(pdPermissionKey(accountId, '', capability));
+  if (fallback) return { mode: fallback.grant_mode, source: 'account_default', label_allowlist: fallback.label_allowlist };
+  return { mode: 'disabled', source: 'default_disabled', label_allowlist: [] };
+}
+
+/**
+ * PUT /api/me/github-permissions entries that turn `saved` into `draft`. Only rows that changed are sent: a repository
+ * row that is gone goes back to "inherit" (the server deletes it), and an App default without a row counts as an
+ * explicit "disabled", so switching between the two writes nothing.
+ */
+function pdPermissionChanges(saved, draft) {
+  const none = { grant_mode: 'disabled', label_allowlist: [] };
+  const same = (a, b) => a.grant_mode === b.grant_mode && a.label_allowlist.join('\n') === b.label_allowlist.join('\n');
+  const changes = [];
+  for (const key of new Set([...saved.keys(), ...draft.keys()])) {
+    const [accountId, repositoryId, capability] = key.split('\n');
+    const before = saved.get(key), after = draft.get(key);
+    const target = { account_id: accountId, repository_id: repositoryId || null, capability };
+    if (repositoryId && !after) {
+      if (before) changes.push({ ...target, grant_mode: 'inherit' });
+      continue;
+    }
+    if (same(before || none, after || none)) continue;
+    const row = after || none;
+    changes.push({ ...target, grant_mode: row.grant_mode, constraints: row.label_allowlist.length ? { label_allowlist: row.label_allowlist } : {} });
+  }
+  return changes;
+}
+
+function pdModeChip(mode) {
+  const chip = element('span', PD_GRANT_MODES[mode]?.title || String(mode), 'pd-mode-chip');
+  chip.dataset.mode = String(mode);
+  return chip;
+}
+
+let pdPermissionLadderSeq = 0;
+
+/**
+ * The source permission card. Each working App is one block: its general policy on top, repository overrides indented
+ * below (each capability may "inherit" the policy above), and a matrix of the effective mode and its source for every
+ * repository. Edits stay in a draft until the save bar sends only the changed rows in one request.
+ */
+function pdPermissionCard(groups, permissions, current) {
+  const permCard = card('个人 GitHub 源头权限表', 'h2');
+  permCard.dataset.testid = 'personal-permissions-card';
+  permCard.append(note('按工作 GitHub App 设置允许以你本人 GitHub 身份执行的操作：先定该 App 的通用策略，再按需给单个仓库覆盖。单仓覆盖里选「继承」的项跟随通用策略；什么都没设的项默认关闭。'));
+  const legend = element('ul', '', 'pd-mode-legend');
+  for (const [mode, text] of [
+    ['disabled', '不能以你的身份执行。'],
+    ['interactive', '只有你本人当场确认时可用。目前只有飞书私聊或群聊里的合入确认卡（合入 PR / 入队）走这一档。'],
+    ['autonomous', '个人代理也可以自动执行，并包含本人确认。Review 评论、Approve、Request Changes 和增删标签目前只由个人代理自动执行，要让代理做这些事需选这一档。'],
+  ]) {
+    const item = element('li');
+    item.append(pdModeChip(mode), element('span', text));
+    legend.append(item);
+  }
+  permCard.append(legend, note('控制台目前没有按这张表代你写 GitHub 的入口。个人合入走你的 GitHub 原生权限，不受项目给 Bot 设定的权限上限限制。'));
+
+  const appGroups = groups.filter(g => g.state !== 'unsupported_token_account');
+  if (!appGroups.length) {
+    permCard.append(note('绑定 GitHub 并接入至少一个由工作 GitHub App 管理的仓库后，即可在此配置。'));
+    return permCard;
+  }
+
+  let saved = pdPermissionRows(permissions);
+  let draft = new Map(saved);
+  // Overrides added on the page that have no explicit capability yet (nothing to save until one is set).
+  const added = new Map();
+  let refreshers = [];
+  const body = element('div', '', 'pd-perm-apps');
+
+  const refreshSaveBar = () => {
+    const dirty = pdPermissionChanges(saved, draft).length > 0;
+    saveBar.refresh({ dirty, status: dirty ? '有未保存的更改' : '已保存' });
+  };
+  const changed = () => { for (const refresh of refreshers) refresh(); refreshSaveBar(); };
+  const save = async () => {
+    const changes = pdPermissionChanges(saved, draft);
+    if (!changes.length) return;
+    saveBar.messageEl.textContent = '';
+    saveBar.refresh({ busy: true, status: '正在保存…' });
+    try {
+      await api('/api/me/github-permissions', 'PUT', { permissions: changes });
+      const refreshed = await api('/api/me/github-permissions');
+      if (!current()) return;
+      saved = pdPermissionRows(refreshed.permissions);
+      draft = new Map(saved);
+      added.clear();
+      renderBody();
+      saveBar.refresh({ busy: false, dirty: false, status: '已保存' });
+    } catch (err) {
+      if (!current()) return;
+      saveBar.messageEl.textContent = readErrorText(err);
+      saveBar.refresh({ busy: false, status: '保存失败，修改仍保留在页面上' });
+    }
+  };
+  const saveBar = consoleSaveBar({
+    status: '已保存',
+    saveLabel: '保存权限设置',
+    onSave: () => { void save(); },
+    onDiscard: () => { draft = new Map(saved); added.clear(); renderBody(); refreshSaveBar(); },
+    testid: 'perm-save-bar',
+  });
+
+  // One capability row: label, segmented selector, and (for overrides) what is in effect and where it comes from.
+  const capabilityRow = (group, repositoryId, meta) => {
+    const accountId = String(group.account_id);
+    const key = pdPermissionKey(accountId, repositoryId, meta.id);
+    const slug = meta.id.replace(/\./g, '-');
+    const row = element('div', '', 'pd-perm-row');
+    row.dataset.capability = slug;
+    const cap = element('div', '', 'pd-perm-cap');
+    cap.append(element('strong', meta.label), element('span', meta.note, 'muted'));
+
+    let allowlist = null;
+    const ladder = automationLadder({
+      name: `pd_perm_${++pdPermissionLadderSeq}`,
+      ariaLabel: `${meta.label}的授权模式`,
+      options: [...(repositoryId ? ['inherit'] : []), 'disabled', 'interactive', ...(meta.allowAutonomous ? ['autonomous'] : [])]
+        .map(value => ({ value, ...PD_GRANT_MODES[value] })),
+      value: draft.get(key)?.grant_mode || (repositoryId ? 'inherit' : 'disabled'),
+      compact: true,
+      showSummary: false,
+      onChange: mode => {
+        if (repositoryId && mode === 'inherit') draft.delete(key);
+        else draft.set(key, { grant_mode: mode, label_allowlist: allowlist ? pdParseCsv(allowlist.value) : [] });
+        changed();
+      },
+    });
+    ladder.dataset.testid = `perm-mode-${slug}`;
+    const control = element('div', '', 'pd-perm-control');
+    control.append(ladder);
+
+    if (meta.id === 'pr.label.write') {
+      allowlist = element('input');
+      allowlist.type = 'text';
+      allowlist.placeholder = '允许的标签，逗号分隔（留空不限）';
+      allowlist.setAttribute('aria-label', '允许操作的标签白名单');
+      allowlist.dataset.testid = 'perm-label-allowlist';
+      allowlist.value = (draft.get(key)?.label_allowlist || []).join(', ');
+      allowlist.addEventListener('input', () => {
+        const labels = pdParseCsv(allowlist.value);
+        const existing = draft.get(key);
+        if (existing) draft.set(key, { ...existing, label_allowlist: labels });
+        else if (!repositoryId) draft.set(key, { grant_mode: 'disabled', label_allowlist: labels });
+        changed();
+      });
+      control.append(allowlist);
+    }
+
+    const effective = element('div', '', 'pd-perm-effective-note');
+    effective.dataset.testid = 'perm-effective';
+    const refresh = () => {
+      const own = draft.get(key);
+      // An inherited capability uses the policy's allowlist, so the override's own list is only editable when set explicitly.
+      if (allowlist) allowlist.hidden = Boolean(repositoryId) && !own;
+      if (!repositoryId) { effective.hidden = true; return; }
+      const result = pdEffectivePermission(draft, accountId, repositoryId, meta.id);
+      const labels = meta.id === 'pr.label.write' && result.mode !== 'disabled'
+        ? [element('span', result.label_allowlist.length ? `标签：${result.label_allowlist.join('、')}` : '标签不限', 'muted')]
+        : [];
+      effective.replaceChildren(element('span', '生效', 'muted'), pdModeChip(result.mode), element('span', `来自${PD_PERMISSION_SOURCES[result.source]}`, 'muted'), ...labels);
+    };
+    refreshers.push(refresh);
+    refresh();
+    row.append(cap, control, effective);
+    return row;
+  };
+
+  const appBlock = group => {
+    const accountId = String(group.account_id);
+    const repos = group.repositories || [];
+    const repoName = id => repos.find(r => String(r.repository_id) === id)?.full_name || `仓库 #${id}（当前无访问权限）`;
+    const box = element('section', '', 'pd-perm-app');
+    box.dataset.testid = `perm-app-${accountId}`;
+    const state = PD_COVERAGE_STATES[group.state] || { label: String(group.state), badge: 'pd-badge' };
+    const head = element('div', '', 'pd-badges');
+    head.append(element('h3', group.account_name || accountId), pdBadge(state.label, state.badge), pdBadge(`${repos.length} 个仓库`));
+    box.append(head);
+    if (group.state !== 'ready') box.append(note('完成上方该 App 的个人授权后，这里的设置才会用到。可以先配好。'));
+
+    const general = element('div', '', 'pd-perm-level');
+    general.dataset.testid = `perm-general-${accountId}`;
+    general.append(element('h4', '通用策略'), note('该 App 下所有仓库的默认值。'));
+    for (const meta of PD_CAPABILITY_META) general.append(capabilityRow(group, '', meta));
+
+    const overrides = element('div', '', 'pd-perm-level pd-perm-overrides');
+    overrides.dataset.testid = `perm-overrides-${accountId}`;
+    overrides.append(element('h4', '单仓覆盖'));
+    const overridden = new Set(added.get(accountId) || []);
+    for (const key of draft.keys()) {
+      const [acc, repositoryId] = key.split('\n');
+      if (acc === accountId && repositoryId) overridden.add(repositoryId);
+    }
+    const ordered = [...overridden].sort((a, b) => repoName(a).localeCompare(repoName(b)));
+    if (!ordered.length) overrides.append(note('还没有单仓覆盖，所有仓库都按通用策略执行。'));
+    for (const repositoryId of ordered) {
+      const item = element('div', '', 'pd-perm-override');
+      item.dataset.testid = `perm-override-${repositoryId}`;
+      const itemHead = element('div', '', 'pd-card-header');
+      const remove = element('button', '删除覆盖', 'btn-text');
+      remove.type = 'button';
+      remove.dataset.testid = 'perm-override-remove';
+      remove.addEventListener('click', () => {
+        for (const meta of PD_CAPABILITY_META) draft.delete(pdPermissionKey(accountId, repositoryId, meta.id));
+        added.get(accountId)?.delete(repositoryId);
+        renderBody();
+        refreshSaveBar();
+      });
+      itemHead.append(element('strong', repoName(repositoryId)), remove);
+      item.append(itemHead);
+      for (const meta of PD_CAPABILITY_META) item.append(capabilityRow(group, repositoryId, meta));
+      overrides.append(item);
+    }
+    const candidates = repos.filter(r => !overridden.has(String(r.repository_id)));
+    if (candidates.length) {
+      const addRow = element('div', '', 'pd-perm-add');
+      const select = element('select');
+      select.setAttribute('aria-label', `选择 ${group.account_name || accountId} 下要单独设置的仓库`);
+      select.dataset.testid = 'perm-override-repo';
+      for (const r of candidates) {
+        const option = element('option', r.full_name);
+        option.value = String(r.repository_id);
+        select.append(option);
+      }
+      const addBtn = element('button', '添加单仓覆盖', 'btn-secondary');
+      addBtn.type = 'button';
+      addBtn.dataset.testid = 'perm-override-add';
+      addBtn.addEventListener('click', () => {
+        if (!select.value) return;
+        if (!added.has(accountId)) added.set(accountId, new Set());
+        added.get(accountId).add(select.value);
+        renderBody();
+      });
+      addRow.append(select, addBtn);
+      overrides.append(addRow);
+    }
+
+    // Effective mode of every capability in every repository of this App, from the draft (what saving would apply).
+    const matrix = element('div', '', 'pd-perm-level pd-perm-matrix');
+    matrix.dataset.testid = `perm-effective-${accountId}`;
+    matrix.append(element('h4', '最终生效'), note('按页面上的当前设置计算，保存后生效。'));
+    const scroll = element('div', '', 'pd-table-scroll');
+    const table = element('table', '', 'pd-perm-table');
+    const thead = element('thead');
+    const headRow = element('tr');
+    headRow.append(element('th', '仓库'), ...PD_CAPABILITY_META.map(meta => element('th', meta.short)));
+    thead.append(headRow);
+    const tbody = element('tbody');
+    for (const r of repos) {
+      const repositoryId = String(r.repository_id);
+      const tr = element('tr');
+      tr.dataset.repository = repositoryId;
+      tr.append(element('td', r.full_name));
+      for (const meta of PD_CAPABILITY_META) {
+        const cell = element('td');
+        cell.dataset.capability = meta.id.replace(/\./g, '-');
+        refreshers.push(() => {
+          const result = pdEffectivePermission(draft, accountId, repositoryId, meta.id);
+          const source = element('span', PD_PERMISSION_SOURCES[result.source], 'pd-mode-source');
+          source.dataset.source = result.source;
+          cell.replaceChildren(pdModeChip(result.mode), source);
+        });
+        tr.append(cell);
+      }
+      tbody.append(tr);
+    }
+    table.append(thead, tbody);
+    scroll.append(table);
+    matrix.append(scroll);
+
+    box.append(general, overrides, matrix);
+    return box;
+  };
+
+  const renderBody = () => {
+    refreshers = [];
+    body.replaceChildren(...appGroups.map(appBlock));
+    for (const refresh of refreshers) refresh();
+  };
+  renderBody();
+  permCard.append(saveBar, body);
+  return permCard;
+}
+
 function pdConsumeAuthBanner() {
   const params = new URLSearchParams(location.search);
   const ok = params.get('delegate_auth');
@@ -434,235 +826,30 @@ async function renderPersonalDelegatesPage(panel, current) {
   } else if (!groups.length) {
     authCard.append(note('当前尚未检测到你有原生权限且已接入 LaunchPad 的仓库。'));
   } else {
-    for (const group of groups) {
-      const box = element('div', '', 'pd-subcard');
-      box.dataset.testid = `working-app-group-${group.account_id}`;
-      const [labelText, badgeCls] = PD_COVERAGE_LABELS[group.state] || [group.state, 'pd-badge'];
-      const head = element('div', '', 'pd-card-header');
-      const left = element('div', '', 'pd-badges');
-      left.append(element('strong', group.account_name || group.account_id), pdBadge(labelText, badgeCls));
-      if (group.app_id) left.append(pdBadge(`App #${group.app_id}`));
-      const right = element('div', '', 'actions');
-
-      if (group.state === 'login_app_reusable') {
-        const reuseBtn = element('button', '开启复用登录 App', 'btn-primary');
-        reuseBtn.type = 'button';
-        reuseBtn.addEventListener('click', async () => {
-          reuseBtn.disabled = true;
-          authFeedback.replaceChildren();
-          try {
-            await api('/api/me/github-delegations/enable-login-app', 'POST', { account_id: group.account_id });
-            if (current()) await renderPersonalDelegatesPage(panel, current);
-          } catch (err) {
-            if (current()) authFeedback.replaceChildren(pdBanner(readErrorText(err), 'error'));
-            reuseBtn.disabled = false;
-          }
-        });
-        right.append(reuseBtn);
-      } else if (group.state === 'needs_working_app_oauth' && group.authorize_url) {
-        const oauthLink = element('a', '前往该工作 App 授权', 'button-link btn-primary');
-        oauthLink.href = group.authorize_url;
-        right.append(oauthLink);
-      } else if (group.state === 'ready' && group.delegation?.id) {
-        const revokeBtn = element('button', '撤销个人授权', 'btn-danger');
-        revokeBtn.type = 'button';
-        revokeBtn.addEventListener('click', async () => {
-          if (!confirm(`确定撤销工作 App「${group.account_name}」的个人代签授权吗？这不会退出你的控制台登录。`)) return;
-          revokeBtn.disabled = true;
-          authFeedback.replaceChildren();
-          try {
-            await api('/api/me/github-delegations/' + encodeURIComponent(group.delegation.id), 'DELETE', {});
-            if (current()) await renderPersonalDelegatesPage(panel, current);
-          } catch (err) {
-            if (current()) authFeedback.replaceChildren(pdBanner(readErrorText(err), 'error'));
-            revokeBtn.disabled = false;
-          }
-        });
-        right.append(revokeBtn);
+    const reload = () => (current() ? renderPersonalDelegatesPage(panel, current) : undefined);
+    const run = async (btn, request) => {
+      btn.disabled = true;
+      authFeedback.replaceChildren();
+      try {
+        await request();
+        await reload();
+      } catch (err) {
+        if (current()) authFeedback.replaceChildren(pdBanner(readErrorText(err), 'error'));
+        btn.disabled = false;
       }
-
-      head.append(left, right);
-      box.append(head);
-
-      const repoBadges = element('div', '', 'pd-badges');
-      for (const r of group.repositories || []) {
-        repoBadges.append(pdBadge(`${r.full_name} (${r.github_role}${r.is_org_owner ? '/org_owner' : ''})`));
-      }
-      box.append(repoBadges);
-
-      if (group.state === 'callback_url_missing' && group.callback_url) {
-        const hint = pdBanner(`请组织管理员先在该 GitHub App 设置页的 Callback URLs 中补充：${group.callback_url}`, 'warn');
-        box.append(hint);
-        if (group.app_settings_url) {
-          const settingsLink = element('a', '打开 GitHub App 设置页', 'button-link btn-secondary');
-          settingsLink.href = group.app_settings_url;
-          settingsLink.target = '_blank';
-          settingsLink.rel = 'noopener noreferrer';
-          box.append(settingsLink);
-        }
-      } else if (group.delegation) {
-        box.append(element('p', `授权方式：${group.delegation.auth_kind === 'login_app_reuse' ? '复用登录 App' : '工作 App OAuth'} · 最近更新：${pdFormatTime(group.delegation.updated_at)}`, 'muted'));
-      }
-      authCard.append(box);
-    }
+    };
+    const handlers = {
+      onEnableLoginApp: (group, btn) => run(btn, () => api('/api/me/github-delegations/enable-login-app', 'POST', { account_id: group.account_id })),
+      onRevoke: (group, btn) => {
+        if (!confirm(`确定撤销工作 App「${group.account_name}」的个人代签授权吗？这不会退出你的控制台登录。`)) return;
+        return run(btn, () => api('/api/me/github-delegations/' + encodeURIComponent(group.delegation.id), 'DELETE', {}));
+      },
+    };
+    for (const group of groups) authCard.append(pdCoverageGroupBox(group, handlers));
   }
 
   // --- Section 2: Channel-Agnostic Source Personal Permission Table ---
-  const permCard = card('个人 GitHub 源头权限表（渠道无关）', 'h2');
-  permCard.dataset.testid = 'personal-permissions-card';
-  permCard.append(
-    note('所有入口（飞书私聊/群聊交互确认、Web 控制台、后台个人托管代理）统一受此权限表约束。默认全部关闭；单仓覆写优先于工作 App 默认设置。个人交互合入走你的 GitHub 原生权限，不受项目 Bot 上限限制。'),
-  );
-  const permFeedback = element('div');
-  permCard.append(permFeedback);
-
-  if (groups.length) {
-    const scopeRow = element('div', '', 'pd-form-grid');
-    const appField = element('label', '', 'pd-field');
-    appField.append(element('span', '工作 GitHub App'));
-    const appSelect = element('select');
-    appSelect.dataset.testid = 'perm-account-select';
-    for (const g of groups) {
-      const opt = element('option', g.account_name || g.account_id);
-      opt.value = g.account_id;
-      appSelect.append(opt);
-    }
-    appField.append(appSelect);
-
-    const repoField = element('label', '', 'pd-field');
-    repoField.append(element('span', '生效范围'));
-    const repoSelect = element('select');
-    repoSelect.dataset.testid = 'perm-repo-select';
-    repoField.append(repoSelect);
-    scopeRow.append(appField, repoField);
-    permCard.append(scopeRow);
-
-    const tableWrap = element('div');
-    permCard.append(tableWrap);
-
-    const populateRepoSelect = () => {
-      const g = groupByAccountId.get(appSelect.value);
-      repoSelect.replaceChildren();
-      const defOpt = element('option', '该工作 App 下所有仓库（默认）');
-      defOpt.value = '';
-      repoSelect.append(defOpt);
-      for (const r of g?.repositories || []) {
-        const opt = element('option', `单仓覆写：${r.full_name} (${r.github_role})`);
-        opt.value = String(r.repository_id);
-        repoSelect.append(opt);
-      }
-    };
-
-    const renderPermTable = () => {
-      const accountId = appSelect.value;
-      const repoId = repoSelect.value || null;
-      const matching = new Map();
-      for (const entry of permissions) {
-        if (String(entry.account_id) === accountId && (entry.repository_id ?? null) === repoId) {
-          matching.set(entry.capability, entry);
-        }
-      }
-
-      const form = element('form', '', 'pd-form');
-      const table = element('table', '', 'pd-perm-table');
-      const thead = element('thead');
-      const htr = element('tr');
-      for (const col of ['能力项', '授权模式', '约束条件 / 说明']) htr.append(element('th', col));
-      thead.append(htr);
-      const tbody = element('tbody');
-      const controls = [];
-
-      for (const meta of PD_CAPABILITY_META) {
-        const tr = element('tr');
-        const currentEntry = matching.get(meta.id);
-        const modeSelect = element('select');
-        modeSelect.dataset.testid = `perm-mode-${meta.id.replace(/\./g, '-')}`;
-        const opts = [
-          ['disabled', '关闭（默认）'],
-          ['interactive', '仅本人实时交互（interactive）'],
-          ...(meta.allowAutonomous ? [['autonomous', '允许自动代理与交互（autonomous）']] : []),
-        ];
-        for (const [val, label] of opts) {
-          const o = element('option', label);
-          o.value = val;
-          modeSelect.append(o);
-        }
-        modeSelect.value = currentEntry?.grant_mode || 'disabled';
-
-        const constraintTd = element('td');
-        let allowlistInput = null;
-        if (meta.id === 'pr.label.write') {
-          allowlistInput = element('input');
-          allowlistInput.type = 'text';
-          allowlistInput.placeholder = '自定义标签白名单，逗号分隔（留空不限）';
-          allowlistInput.dataset.testid = 'perm-label-allowlist';
-          const existingList = Array.isArray(currentEntry?.constraints?.label_allowlist)
-            ? currentEntry.constraints.label_allowlist
-            : [];
-          allowlistInput.value = existingList.join(', ');
-          constraintTd.append(allowlistInput, element('div', meta.note, 'muted'));
-        } else {
-          constraintTd.append(element('span', meta.note, 'muted'));
-        }
-
-        const capTd = element('td');
-        capTd.append(element('strong', meta.label), element('div', meta.id, 'muted'));
-        const modeTd = element('td');
-        modeTd.append(modeSelect);
-        tr.append(capTd, modeTd, constraintTd);
-        tbody.append(tr);
-        controls.push({ capability: meta.id, modeSelect, allowlistInput });
-      }
-
-      table.append(thead, tbody);
-      const actions = element('div', '', 'actions');
-      const saveBtn = element('button', '保存个人权限设置', 'btn-primary');
-      saveBtn.type = 'submit';
-      saveBtn.dataset.testid = 'perm-save-btn';
-      actions.append(saveBtn);
-      form.append(table, actions);
-
-      form.addEventListener('submit', async ev => {
-        ev.preventDefault();
-        saveBtn.disabled = true;
-        permFeedback.replaceChildren();
-        try {
-          const payload = controls.map(c => {
-            const allowlist = c.allowlistInput ? pdParseCsv(c.allowlistInput.value) : [];
-            return {
-              account_id: accountId,
-              repository_id: repoId,
-              capability: c.capability,
-              grant_mode: c.modeSelect.value,
-              constraints: allowlist.length ? { label_allowlist: allowlist } : {},
-            };
-          });
-          await api('/api/me/github-permissions', 'PUT', { permissions: payload });
-          if (current()) {
-            permFeedback.replaceChildren(pdBanner('个人 GitHub 源头权限表已保存。', 'ok'));
-            const refreshed = await api('/api/me/github-permissions');
-            if (current()) {
-              permissions.splice(0, permissions.length, ...(refreshed.permissions || []));
-              renderPermTable();
-            }
-          }
-        } catch (err) {
-          if (current()) permFeedback.replaceChildren(pdBanner(readErrorText(err), 'error'));
-        } finally {
-          saveBtn.disabled = false;
-        }
-      });
-
-      tableWrap.replaceChildren(form);
-    };
-
-    populateRepoSelect();
-    renderPermTable();
-    appSelect.addEventListener('change', () => { populateRepoSelect(); renderPermTable(); });
-    repoSelect.addEventListener('change', renderPermTable);
-  } else {
-    permCard.append(note('绑定 GitHub 并接入至少一个仓库后即可在此配置个人权限表。'));
-  }
+  const permCard = pdPermissionCard(groups, permissions, current);
 
   // --- Section 3: Personal Delegates CRUD + Shadow Test Run + Runs History ---
   const delCard = card(`个人托管代理（${delegates.length}）`, 'h2');
