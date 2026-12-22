@@ -343,10 +343,12 @@ function escapeInlineJson(value: unknown): string {
 
 /**
  * Generates the lightweight read-only region picker script injected strictly into editor-preview HTML.
- * - Inactive by default: zero interference with native clicks, tabs, charts, or links.
- * - When enabled by the console via postMessage (verified by consoleOrigin + nonce), hovers highlight
- *   the nearest semantic region ([data-board-block], [data-block-id], section/article/card/table/svg/canvas)
- *   and clicking captures minimal, strictly truncated visible metadata back to the console.
+ * - Inactive until the authenticated console editor enables it via verified postMessage (consoleOrigin + nonce).
+ * - When in selection mode (default enabled by the editor on ready), hovers highlight the nearest semantic region
+ *   ([data-board-block], [data-block-id], section/article/card/table/svg/canvas) and clicking selects that region
+ *   while staying in selection mode for easy re-selection.
+ * - Switching to interactive mode (active: false) immediately clears hover highlights and passes all clicks
+ *   natively to controls inside the preview page.
  */
 export function buildBoardPickerScriptTag(consoleOrigin: string, nonce: string): string {
   const cfg = escapeInlineJson({ consoleOrigin, nonce });
@@ -401,22 +403,27 @@ export function buildBoardPickerScriptTag(consoleOrigin: string, nonce: string):
       return;
     }
     const r = el.getBoundingClientRect();
-    if (r.width <= 0 || r.height <= 0) {
+    if (
+      r.width <= 0 || r.height <= 0
+      || r.bottom <= 0 || r.top >= window.innerHeight
+      || r.right <= 0 || r.left >= window.innerWidth
+    ) {
       box.style.display = 'none';
       if (withLabel && label) label.style.display = 'none';
       return;
     }
     box.style.display = 'block';
-    box.style.left = Math.max(0, r.left) + 'px';
-    box.style.top = Math.max(0, r.top) + 'px';
+    box.style.left = r.left + 'px';
+    box.style.top = r.top + 'px';
     box.style.width = Math.max(4, r.width) + 'px';
     box.style.height = Math.max(4, r.height) + 'px';
     if (withLabel && label) {
       label.textContent = text || el.tagName.toLowerCase();
       label.style.display = 'block';
-      const top = r.top >= 28 ? r.top - 26 : Math.min(window.innerHeight - 28, r.bottom + 4);
+      const preferredTop = r.top >= 28 ? r.top - 26 : r.bottom + 4;
+      const top = Math.max(4, Math.min(window.innerHeight - 28, preferredTop));
       label.style.left = Math.max(4, Math.min(window.innerWidth - 220, r.left)) + 'px';
-      label.style.top = Math.max(4, top) + 'px';
+      label.style.top = top + 'px';
     }
   };
 
@@ -574,15 +581,17 @@ export function buildBoardPickerScriptTag(consoleOrigin: string, nonce: string):
     ev.stopPropagation();
     ev.stopImmediatePropagation();
     const region = findSemanticRegion(ev.target) || hoverEl;
-    setActive(false);
-    if (!region) {
-      post({ type: 'launchpad:board-picker:cancelled' });
-      return;
-    }
+    if (!region) return;
     selectedEl = region;
     ensureOverlays();
     positionBox(selectedOverlay, selectedEl, false, '');
     post({ type: 'launchpad:board-picker:selected', region: describeRegion(region) });
+  };
+
+  const onMouseLeave = () => {
+    hoverEl = null;
+    if (overlay) overlay.style.display = 'none';
+    if (label) label.style.display = 'none';
   };
 
   const onKeyDown = (ev) => {
@@ -603,6 +612,7 @@ export function buildBoardPickerScriptTag(consoleOrigin: string, nonce: string):
 
   window.addEventListener('mousemove', onMouseMove, true);
   window.addEventListener('click', onClick, true);
+  document.documentElement.addEventListener('mouseleave', onMouseLeave);
   window.addEventListener('keydown', onKeyDown, true);
   window.addEventListener('scroll', syncSelectedOverlay, true);
   window.addEventListener('resize', syncSelectedOverlay);

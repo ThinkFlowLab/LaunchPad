@@ -193,11 +193,32 @@ test('unified public_board_extensions visual editor: zero-fake-data empty state,
     await page.getByTestId('board-template-card-delivery-overview').click();
     await page.getByTestId('board-template-create-btn').click();
     await expect(page).toHaveURL(/#\/projects\/101\/board-editor\?tab=custom-overview/, { timeout: 25000 });
-    await expect(page.getByTestId('board-editor-dryrun-banner')).toBeVisible({ timeout: 25000 });
+    await expect(page.getByTestId('board-view-dry-run')).toHaveAttribute('aria-pressed', 'true', { timeout: 25000 });
+    await expect(page.getByTestId('board-editor-status-pill')).toContainText('未发布');
+
+    // Verify consolidated single top bar: no duplicate project-head, no stacked dry-run banner, no viewport meta strip, no redundant pick button in assistant.
+    await expect(page.locator('#project-page .project-head')).toHaveCount(0);
+    await expect(page.locator('.board-editor-viewport-label')).toHaveCount(0);
+    await expect(page.getByTestId('board-editor-dryrun-banner')).toHaveCount(0);
+    await expect(page.getByTestId('board-assistant-pick-trigger')).toHaveCount(0);
+    await expect(page.getByTestId('board-mode-select')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.getByTestId('board-mode-interact')).toHaveAttribute('aria-pressed', 'false');
 
     const previewFrame = page.frameLocator('[data-testid="board-editor-preview-iframe"]');
     await expect(previewFrame.locator('[data-board-block="hero-summary"]')).toContainText('交付总览', { timeout: 20000 });
     await expect(previewFrame.locator('[data-board-block="ai-insights"]')).toContainText('近 7 天 CI 门禁稳定');
+
+    // Verify full-height desktop split layout with compact single-row top bar and viewport-locked outer document.
+    const desktopFit = await page.evaluate(() => {
+      const tb = document.querySelector('[data-testid="board-editor-toolbar"]');
+      return {
+        hasModeClass: document.body.classList.contains('board-editor-mode'),
+        singleRowToolbar: Boolean(tb && tb.getBoundingClientRect().height <= 56),
+        noPageOverflowY: document.documentElement.scrollHeight <= window.innerHeight,
+        noPageOverflowX: document.documentElement.scrollWidth <= window.innerWidth,
+      };
+    });
+    expect(desktopFit).toEqual({ hasModeClass: true, singleRowToolbar: true, noPageOverflowY: true, noPageOverflowX: true });
 
     // Verify iframe uses cross-origin independent public board domain (not console origin).
     const iframeSrc = await page.getByTestId('board-editor-preview-iframe').getAttribute('src');
@@ -313,6 +334,10 @@ const html = \`<!doctype html>
       <p>口径：近 7 天发版流水线耗时</p>
     </section>
   </div>
+  <section class="card" data-board-block="tall-tail" style="margin-top:14px;min-height:1100px;">
+    <h2>长页面独立滚动验证区</h2>
+    <p>用于验证左侧预览 iframe 在全高编辑区域内可以单独滚动。</p>
+  </section>
   <script>
     let count = 0;
     document.getElementById('native-counter').addEventListener('click', (e) => {
@@ -408,23 +433,44 @@ await writeFile(join(out, 'index.html'), html, 'utf8');
     const previewFrame = page.frameLocator('[data-testid="board-editor-preview-iframe"]');
     await expect(previewFrame.locator('[data-board-block="block-chart-b"]')).toBeVisible({ timeout: 20000 });
     await expect(page.getByTestId('board-assistant-send')).toBeEnabled({ timeout: 15000 });
+    await expect(page.getByTestId('board-assistant-pick-trigger')).toHaveCount(0);
 
-    // 1. With pick mode OFF, native interactions inside cross-origin preview iframe work normally.
-    await previewFrame.locator('#native-counter').click();
-    await expect(previewFrame.locator('#native-counter')).toHaveText('原生交互次数：1');
+    // 0. Full-height independent scrolling: preview iframe scrolls vertically on its own without scrolling the outer document or right assistant feed.
+    const iframeScroll = await previewFrame.locator('body').evaluate(() => {
+      window.scrollTo(0, 320);
+      return { y: Math.round(window.scrollY), scrollH: document.documentElement.scrollHeight, clientH: window.innerHeight };
+    });
+    expect(iframeScroll.scrollH).toBeGreaterThan(iframeScroll.clientH);
+    expect(iframeScroll.y).toBeGreaterThan(200);
+    expect(await page.evaluate(() => ({
+      winY: window.scrollY,
+      feedY: document.querySelector('[data-testid="board-assistant-feed"]')?.scrollTop ?? -1,
+      noOuterOverflowY: document.documentElement.scrollHeight <= window.innerHeight,
+    }))).toEqual({ winY: 0, feedY: 0, noOuterOverflowY: true });
+    await previewFrame.locator('body').evaluate(() => window.scrollTo(0, 0));
 
-    // 2. Type draft text FIRST -> enable pick mode -> click block-chart-b inside cross-origin iframe!
+    // 1. Default mode is Selection Mode (选择模式): clicking blocks directly selects them without toggling a pick button, and stays in Selection Mode for immediate re-selection!
+    await expect(page.getByTestId('board-mode-select')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.getByTestId('board-mode-interact')).toHaveAttribute('aria-pressed', 'false');
+
     const input = page.getByTestId('board-assistant-input');
     await input.fill('这里怎么改更好看？');
-    await page.getByTestId('board-editor-pick-toggle').click();
-    await expect(page.getByTestId('board-editor-pick-banner')).toBeVisible();
+    await previewFrame.locator('[data-board-block="block-chart-a"]').click();
+    await expect(page.getByTestId('board-assistant-ref-chip')).toContainText('构建通过率（区块甲）');
+    await expect(page.getByTestId('board-mode-select')).toHaveAttribute('aria-pressed', 'true');
+
+    // Click block-chart-b directly to switch selection while draft text stays preserved!
     await previewFrame.locator('[data-board-block="block-chart-b"]').click();
-    await expect(page.getByTestId('board-editor-pick-banner')).toHaveCount(0);
     await expect(page.getByTestId('board-assistant-ref-chip')).toContainText('发布耗时趋势（区块乙）');
     await expect(input).toHaveValue('这里怎么改更好看？');
     expect(applyCalls).toBe(0);
 
-    // Exiting pick mode immediately restores native interactions inside the preview iframe.
+    // 2. Switch to Interactive Mode (交互模式): native interactions inside the cross-origin preview iframe work normally!
+    await page.getByTestId('board-mode-interact').click();
+    await expect(page.getByTestId('board-mode-interact')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.getByTestId('board-mode-select')).toHaveAttribute('aria-pressed', 'false');
+    await previewFrame.locator('#native-counter').click();
+    await expect(previewFrame.locator('#native-counter')).toHaveText('原生交互次数：1');
     await previewFrame.locator('#native-counter').click();
     await expect(previewFrame.locator('#native-counter')).toHaveText('原生交互次数：2');
 
@@ -465,8 +511,27 @@ await writeFile(join(out, 'index.html'), html, 'utf8');
     expect(liveMetricsHtml).toContain('按周发布耗时趋势（区块乙已更新）');
     expect(liveMetricsHtml).toContain('构建通过率（区块甲）');
 
-    // 5. Turn 3: stale revision guard — re-pick block-chart-b, generate preview, bump scripts revision externally, confirm MUST fail closed!
-    await page.getByTestId('board-editor-pick-toggle').click();
+    // Verify right assistant feed scrolls independently from both outer window and left preview iframe!
+    const rightScroll = await page.evaluate(() => {
+      const feed = document.querySelector('[data-testid="board-assistant-feed"]');
+      if (!feed) return null;
+      const before = feed.scrollTop;
+      feed.scrollTop = 0;
+      const atTop = feed.scrollTop;
+      feed.scrollTop = feed.scrollHeight;
+      return {
+        overflowY: getComputedStyle(feed).overflowY,
+        canScroll: feed.scrollHeight > feed.clientHeight,
+        moved: feed.scrollTop !== atTop || before !== atTop,
+        winY: window.scrollY,
+      };
+    });
+    expect(rightScroll?.overflowY).toBe('auto');
+    expect(rightScroll?.winY).toBe(0);
+
+    // 5. Turn 3: stale revision guard — switch back to Selection Mode (选择模式), re-pick block-chart-b, generate preview, bump scripts revision externally, confirm MUST fail closed!
+    await page.getByTestId('board-mode-select').click();
+    await expect(page.getByTestId('board-mode-select')).toHaveAttribute('aria-pressed', 'true');
     await previewFrame.locator('[data-board-block="block-chart-b"]').click();
     await input.fill('再微调一次这里');
     await page.getByTestId('board-assistant-send').click();

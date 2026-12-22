@@ -18,7 +18,7 @@ async function renderProject(route) {
   // An unsaved knowledge file keeps its page: knowledge.js asks before leaving and puts the old address back.
   // The comparison is with the page on screen (shownSection), which includes another page's pending loading state:
   // current.section only changes once loadProject() answers, so going back mid-read would otherwise look like a refresh.
-  else if (current.repository && route.section !== current.shownSection && !(typeof knowledgeUnsaved === 'function' && knowledgeUnsaved())) { current.shownSection = route.section; page.replaceChildren(projectHeader(route.section), projectLoadingBody(route.section)); if (typeof syncConsoleShell === 'function') syncConsoleShell(); }
+  else if (current.repository && route.section !== current.shownSection && !(typeof knowledgeUnsaved === 'function' && knowledgeUnsaved())) { current.shownSection = route.section; page.replaceChildren(...(route.section === 'board-editor' ? [] : [projectHeader(route.section)]), projectLoadingBody(route.section)); if (typeof syncConsoleShell === 'function') syncConsoleShell(); }
   if (focusAnchor) current.focusAnchor = focusAnchor;
   try { await loadProject(route.id,route.section); } catch (err) {
     if (token !== renderToken) return;
@@ -60,7 +60,7 @@ async function renderProject(route) {
   if (!repositories.some(repo => String(repo.id) === String(current.id))) repositories.push(current.repository);
   // #642: an unknown section is not quietly replaced by another page: the address and the content have to agree.
   const missing = section !== route.section; setNotFoundTitle(missing);
-  current.section = missing ? null : section; current.shownSection = route.section; current.item = route.item || projectQueryParams().get('client') || null; page.replaceChildren(projectHeader(), projectBody(current.section));
+  current.section = missing ? null : section; current.shownSection = route.section; current.item = route.item || projectQueryParams().get('client') || null; page.replaceChildren(...(current.section === 'board-editor' ? [] : [projectHeader()]), projectBody(current.section));
   const inboxReturn = typeof inboxReturnLink === 'function' ? inboxReturnLink(current.id) : null;
   if (inboxReturn) page.prepend(inboxReturn);
   if (typeof syncConsoleShell === 'function') syncConsoleShell();
@@ -203,13 +203,6 @@ function projectHeader(section = current.section) {
     backToPool.href = `#/projects/${current.id}/ai/roles`;
     backToPool.dataset.testid = 'roles-back-to-pool';
     actions.append(backToPool);
-    head.append(actions);
-  } else if (section === 'board-editor') {
-    const actions = element('div', '', 'actions');
-    const backToBoard = element('a', '看板设置', 'button-link btn-secondary');
-    backToBoard.href = `#/projects/${current.id}/integrations?tab=board`;
-    backToBoard.dataset.testid = 'board-editor-back-to-settings';
-    actions.append(backToBoard);
     head.append(actions);
   } else if (isProjectSettingsSection(section)) {
     const actions = element('div', '', 'actions');

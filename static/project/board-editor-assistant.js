@@ -148,14 +148,8 @@ function createBoardEditorAssistant({
 
   function renderReferenceChip() {
     const sel = getSelectedRegion();
-    const st = getBoardState();
     refBar.replaceChildren();
     if (!sel) {
-      if (st?.extension && st?.hasPreviewFrame) {
-        const pickHintBtn = button('点击左侧真实页面选择区域', () => { onStartPick(); }, 'quiet');
-        pickHintBtn.dataset.testid = 'board-assistant-pick-trigger';
-        refBar.append(pickHintBtn);
-      }
       syncQuickPrompts();
       return;
     }
@@ -510,7 +504,7 @@ function createBoardEditorAssistant({
         const welcome = element('div', '', 'board-assistant-reply');
         welcome.append(
           element('p', '你好！我会直接围绕当前项目的自定义静态站标签页（$BOARD_SCRIPTS_DIR 与 public_board_extensions）协助你优化内容与排版。'),
-          element('p', '点击顶部「选择区域」并在左侧真实页面上点选任意区块，再告诉我「这里怎么改」，我会先生成代码 Diff 与隔离试跑画面供你确认。'),
+          element('p', '默认处于「选择模式」，直接在左侧真实页面上点选任意区块后告诉我「这里怎么改」，我会先生成代码 Diff 与隔离试跑画面供你确认；如需操作页面内控件，可在顶栏切换为「交互模式」。'),
         );
         feed.append(welcome);
       }

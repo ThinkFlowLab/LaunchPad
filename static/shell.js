@@ -284,6 +284,7 @@ function syncConsoleShell() {
     updateConsoleAssistant();
   }
   if (!signedIn) {
+    document.body.classList.remove('board-editor-mode');
     syncGlobalSettingsToolbar(false);
     $('console-section-region').hidden = true;
     permission?.replaceChildren();
@@ -367,6 +368,12 @@ function syncConsoleShell() {
   $('console-section-region').hidden = !sectionPicker.options.length;
   syncConsoleMobileCurrent();
   $('console-sidebar').classList.toggle('console-platform', platform);
+  const isBoardEditor = Boolean(
+    project?.section === 'board-editor'
+    && !$('project-page').hidden
+    && $('project-page').querySelector('.board-editor-page'),
+  );
+  document.body.classList.toggle('board-editor-mode', isBoardEditor);
   syncConsoleHeaderHeight();
 }
 // #481: 助手 is the assistant itself: while the chat is open the bar reports it as the current destination instead of
