@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
 import { Dispatcher } from '../../../../dist/dispatch/worker.js';
+import { claimDispatchEvent } from '../../../../dist/dispatch/repo.js';
 import { copyGet, copyAll } from '../../../fixtures/identity-copies.mjs';
 
 // The dispatcher claims due events from one bounded scan window. Events of one Issue are decided in order, so a backlog
@@ -116,4 +117,56 @@ test('draining a synchronous ignore backlog yields to timers between batches and
   }
   assert.equal(Number((await h.store.pg.sql`SELECT count(*) n FROM dispatch_events WHERE state='decided' AND decision='ignore'`)[0].n), 24);
   assert.equal(appliedCalls, 0, 'pure ignore decisions must not trigger redundant engine ticks');
+});
+
+test('subscription.check backlog never starves core repository events while preserving per-object order', async t => {
+  const { h, admin, a } = await projects(t);
+  for (const id of ['801', '802']) {
+    await repository(admin, a.id, id);
+    await admin(`/api/repositories/${id}/policy`, 'PATCH', { review_enabled: true });
+  }
+  const base = Date.parse('2026-11-11T00:00:00.000Z'), at = i => new Date(base + i * 1000).toISOString();
+  // Seed a burst of earlier subscription.check events on repo 801 (including one on PR #7817).
+  for (let i = 0; i < 10; i++) {
+    await seed(
+      h.store,
+      `INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,thread_key,state,next_run_at,created_at)
+       VALUES(?,'801',?,'subscription.check','github',NULL,NULL,?,'{"webhook_event":"workflow_run"}','[]',?,'pending',0,?)`,
+      `sub-burst-${i}`, `key-sub-burst-${i}`, `sub check ${i}`, `801:event:sub-${i}`, at(i),
+    );
+  }
+  await seed(
+    h.store,
+    `INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,thread_key,state,next_run_at,created_at)
+     VALUES('sub-pr-7817','801','key-sub-pr-7817','subscription.check','github','pr',7817,'sub check 7817','{"webhook_event":"pull_request"}','[]','801:pr:7817','pending',0,?)`,
+    at(11),
+  );
+  // Later core events: one on the SAME PR #7817 (must wait behind sub-pr-7817), one on another Issue in 801, one in repo 802.
+  await seed(
+    h.store,
+    `INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,thread_key,state,next_run_at,created_at)
+     VALUES('same-pr-7817','801','key-same-pr-7817','pull_request.updated','github','pr',7817,'update 7817','{}',?,'801:pr:7817','pending',0,?),
+           ('core-issue-801','801','key-core-issue-801','issue.updated','github','issue',100,'update 100','{}',?,'801:issue:100','pending',0,?),
+           ('core-issue-802','802','key-core-issue-802','issue.updated','github','issue',200,'update 200','{}',?,'802:issue:200','pending',0,?)`,
+    offered, at(12), offered, at(13), offered, at(14),
+  );
+
+  const decider = held(), dispatcher = new Dispatcher(h.store, decider.decide, undefined, 2);
+  dispatcher.tick();
+  await decider.reached(2);
+  assert.deepEqual(
+    decider.seen.sort(),
+    ['core-issue-801', 'core-issue-802'],
+    'core events on other objects/repos must be claimed ahead of subscription.check backlog',
+  );
+  assert.equal(
+    copyGet(h.store, "SELECT state FROM dispatch_events WHERE id='same-pr-7817'").state,
+    'pending',
+    'same-PR core event must still wait behind its earlier subscription.check on the same thread/object',
+  );
+  // With both runnable core events already dispatching, the next claim must take the oldest subscription.check head
+  // (never same-pr-7817, which is still behind sub-pr-7817 on thread 801:pr:7817).
+  const nextClaim = await claimDispatchEvent(h.store);
+  assert.equal(nextClaim?.id, 'sub-burst-0');
+  assert.equal(copyGet(h.store, "SELECT state FROM dispatch_events WHERE id='same-pr-7817'").state, 'pending');
 });

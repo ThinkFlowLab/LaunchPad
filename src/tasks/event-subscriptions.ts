@@ -65,6 +65,29 @@ const notifyWake = () => {
 
 // The PostgreSQL trigger event_subscriptions_task_ended (db/migrations/control/0016) names the same statuses.
 export const terminalStatuses = ['succeeded', 'pr_opened', 'completed', 'cancelled', 'superseded', 'failed'];
+/** Active task statuses whose subscriptions can be matched and continued via Object Manager fallback. */
+export const subscriptionActiveTaskStatuses = [
+  'queued',
+  'retry_wait',
+  'waiting_coordination',
+  'waiting_event',
+  'waiting_configuration',
+  'waiting_environment',
+  'waiting_permission',
+  'waiting_publication',
+  'running',
+  'preparing',
+  'implementing',
+  'validating',
+  'publishing',
+  'result_ready',
+] as const;
+
+export interface SubscriptionFallbackSignal {
+  event: string;
+  action: string | null;
+  object_numbers: number[];
+}
 const defaultTimeoutSeconds = 1800;
 const minTimeoutSeconds = 5;
 const maxTimeoutSeconds = 7 * 86400;
@@ -178,6 +201,10 @@ function normalizeEventName(raw: unknown): string | null {
   const base = trimmed.split('.')[0]!;
   if (!/^[a-z][a-z0-9_]{1,63}$/.test(base)) return null;
   return base === 'issue' ? 'issues' : base === 'pr' ? 'pull_request' : base;
+}
+
+function normalizeWebhookEvent(raw: string): string {
+  return normalizeEventName(raw) ?? raw.trim().toLowerCase();
 }
 
 function parseRow(row: Row): EventSubscriptionView {
@@ -639,7 +666,7 @@ export function extractWebhookSubscriptionFacts(
 ): ExtractedWebhookFacts {
   const p = payload as any;
   const action = typeof p?.action === 'string' && p.action ? p.action.toLowerCase() : null;
-  const normalizedEvent = event === 'issue' ? 'issues' : event;
+  const normalizedEvent = normalizeWebhookEvent(event);
   const route = normalizedEvent + (action ? `.${action}` : '');
 
   const runIdRaw = p?.workflow_run?.id ?? p?.workflow_job?.run_id ?? p?.check_run?.id ?? null;
@@ -695,8 +722,10 @@ export function extractWebhookSubscriptionFacts(
   for (const candidate of [
     p?.issue?.number,
     p?.pull_request?.number,
+    ...(normalizedEvent === 'workflow_job' && resolvedJobMeta?.pr_number ? [resolvedJobMeta.pr_number] : []),
     ...(Array.isArray(p?.workflow_run?.pull_requests) ? p.workflow_run.pull_requests.map((pr: any) => pr?.number) : []),
     ...(Array.isArray(p?.check_suite?.pull_requests) ? p.check_suite.pull_requests.map((pr: any) => pr?.number) : []),
+    ...(Array.isArray(p?.check_run?.pull_requests) ? p.check_run.pull_requests.map((pr: any) => pr?.number) : []),
     ...(Array.isArray(p?.check_run?.check_suite?.pull_requests) ? p.check_run.check_suite.pull_requests.map((pr: any) => pr?.number) : []),
   ]) {
     if (Number.isSafeInteger(Number(candidate)) && Number(candidate) > 0) nums.add(Number(candidate));
@@ -891,6 +920,7 @@ async function isBotCommentEcho(store: Store, repositoryId: string, event: strin
 }
 
 function subscriptionDirectlyMatches(sub: EventSubscriptionView, facts: ExtractedWebhookFacts): boolean {
+  if (isScheduledWakeup(sub) || sub.events.length === 0) return false;
   const eventMatched = sub.events.includes('*') || sub.events.includes(facts.event);
   if (!eventMatched) return false;
 
@@ -949,8 +979,84 @@ function subscriptionDirectlyMatches(sub: EventSubscriptionView, facts: Extracte
 }
 
 /** A timer carries no event filter and marks itself, so one predicate separates it from a webhook subscription (#39). */
-export function isScheduledWakeup(sub: EventSubscriptionView): boolean {
+export function isScheduledWakeup(sub: Pick<EventSubscriptionView, 'events' | 'hints'>): boolean {
   return sub.events.length === 0 && sub.hints.scheduled === true;
+}
+
+/**
+ * Coarse Manager fallback eligibility check for one subscription against an incoming webhook signal:
+ * - Excludes pure scheduled wakeups / empty-event timers.
+ * - Requires the subscription to watch this webhook event type (`*` or exact normalized event).
+ * - Evaluates `completionDefaultEvents` non-terminal action filtering per subscription (not across unrelated rows).
+ * - Rejects when the subscription explicitly constrains `hints.object_number` and the webhook carries non-empty
+ *   `object_numbers` that do not include it, while still permitting near-match fallback on workflow/action/head_sha
+ *   or webhooks without object numbers.
+ */
+export function subscriptionMatchesFallback(
+  sub: Pick<EventSubscriptionView, 'events' | 'hints'>,
+  signal: SubscriptionFallbackSignal,
+): boolean {
+  if (isScheduledWakeup(sub) || sub.events.length === 0) return false;
+  const normalizedEvent = normalizeWebhookEvent(signal.event);
+  if (!sub.events.includes('*') && !sub.events.includes(normalizedEvent)) return false;
+
+  const action = typeof signal.action === 'string' && signal.action.trim()
+    ? signal.action.trim().toLowerCase()
+    : null;
+  if (completionDefaultEvents.has(normalizedEvent) && action !== 'completed') {
+    const expectedAction = typeof sub.hints.action === 'string' && sub.hints.action.trim()
+      ? sub.hints.action.trim().toLowerCase()
+      : null;
+    const wantsNonTerminal = expectedAction === '*' || (expectedAction !== null && expectedAction === action);
+    if (!wantsNonTerminal) return false;
+  }
+
+  if (sub.hints.object_number !== undefined) {
+    const wantedNumber = Number(sub.hints.object_number);
+    if (
+      Number.isSafeInteger(wantedNumber)
+      && wantedNumber > 0
+      && signal.object_numbers.length > 0
+      && !signal.object_numbers.includes(wantedNumber)
+    ) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+/** Extracts the webhook event/action/object_numbers signal stored on a `subscription.check` dispatch event. */
+export function extractDispatchEventFallbackSignal(event: Record<string, any>): SubscriptionFallbackSignal | null {
+  let facts: Record<string, any> = {};
+  try {
+    facts = typeof event.facts === 'string' ? JSON.parse(event.facts || '{}') : (event.facts ?? {});
+  } catch {
+    facts = {};
+  }
+  const rawEvent = typeof facts?.webhook_event === 'string' && facts.webhook_event.trim()
+    ? facts.webhook_event.trim()
+    : typeof facts?.event === 'string' && facts.event.trim()
+      ? facts.event.trim()
+      : null;
+  if (!rawEvent) return null;
+  const action = typeof facts?.action === 'string' && facts.action.trim()
+    ? facts.action.trim().toLowerCase()
+    : null;
+  const nums = new Set<number>();
+  if (Array.isArray(facts?.object_numbers)) {
+    for (const candidate of facts.object_numbers) {
+      const n = Number(candidate);
+      if (Number.isSafeInteger(n) && n > 0) nums.add(n);
+    }
+  }
+  if (!nums.size) {
+    for (const candidate of [facts?.pull_request?.number, facts?.issue?.number, event.object_number]) {
+      const n = Number(candidate);
+      if (Number.isSafeInteger(n) && n > 0) nums.add(n);
+    }
+  }
+  return { event: normalizeWebhookEvent(rawEvent), action, object_numbers: [...nums] };
 }
 
 /**
@@ -1077,7 +1183,7 @@ export async function matchWebhookSubscriptions(
     return { matched: [], tasksWoken: [] };
   }
   const activeRows = views(await store.pg.sql`SELECT * FROM event_subscriptions WHERE repository_id=${repositoryId} AND state='active'
-    AND timeout_at>${now} ORDER BY created_at, seq`);
+    AND timeout_at>${now} AND events <> '[]' ORDER BY created_at, seq`);
   if (!activeRows.length) return { matched: [], tasksWoken: [] };
 
   const resolvedJobMeta = event === 'workflow_job'
@@ -1131,30 +1237,50 @@ export async function shouldFallbackWebhookToManager(
   payload: Json,
   now = Date.now(),
 ): Promise<boolean> {
-  if (await isBotCommentEcho(store, repositoryId, event, payload)) return false;
-  const activeRows = views(await store.pg.sql`SELECT * FROM event_subscriptions WHERE repository_id=${repositoryId} AND state='active' AND timeout_at>${now}`);
+  const activeRows = views(await store.pg.sql`SELECT s.* FROM event_subscriptions s
+    JOIN tasks t ON t.id = s.task_id
+    WHERE s.repository_id=${repositoryId} AND s.state='active' AND s.timeout_at>${now}
+      AND s.events <> '[]'
+      AND t.status = ANY(${[...subscriptionActiveTaskStatuses]}::text[])`)
+    .filter(sub => !isScheduledWakeup(sub) && sub.events.length > 0);
   if (!activeRows.length) return false;
 
-  const normalizedEvent = event === 'issue' ? 'issues' : event;
-  const action = typeof (payload as any)?.action === 'string' ? String((payload as any).action).toLowerCase() : null;
-  if (completionDefaultEvents.has(normalizedEvent) && action !== 'completed') {
-    const wantsNonTerminal = activeRows.some(sub => {
-      const a = typeof sub.hints.action === 'string' ? sub.hints.action.toLowerCase() : null;
-      return a === '*' || (a !== null && a === action);
-    });
-    if (!wantsNonTerminal) return false;
+  const normalizedEvent = normalizeWebhookEvent(event);
+  if (!activeRows.some(sub => sub.events.includes('*') || sub.events.includes(normalizedEvent))) {
+    return false;
   }
-  return true;
+  if (await isBotCommentEcho(store, repositoryId, event, payload)) return false;
+
+  const resolvedJobMeta = normalizedEvent === 'workflow_job'
+    ? await resolveWorkflowJobMetadata(store, repositoryId, payload)
+    : undefined;
+  const facts = extractWebhookSubscriptionFacts(event, payload, resolvedJobMeta);
+  const signal: SubscriptionFallbackSignal = {
+    event: facts.event,
+    action: facts.action,
+    object_numbers: facts.object_numbers,
+  };
+  return activeRows.some(sub => subscriptionMatchesFallback(sub, signal));
 }
 
-export async function activeRepositorySubscriptions(store: Store, repositoryId: string, now = Date.now()) {
+export async function activeRepositorySubscriptions(
+  store: Store,
+  repositoryId: string,
+  now = Date.now(),
+  filterSignal?: SubscriptionFallbackSignal | null,
+) {
   const rows = oldShape(await store.pg.sql`SELECT s.*, t.summary AS task_summary, t.status AS task_status, t.kind AS task_kind
     FROM event_subscriptions s JOIN tasks t ON t.id = s.task_id
-    WHERE s.repository_id=${repositoryId} AND s.state='active' AND s.timeout_at>${now} AND t.status <> ALL(${terminalStatuses}::text[])
-    ORDER BY s.created_at, s.seq LIMIT 30`) as Row[];
-  return rows.map(row => {
+    WHERE s.repository_id=${repositoryId} AND s.state='active' AND s.timeout_at>${now}
+      AND s.events <> '[]'
+      AND t.status = ANY(${[...subscriptionActiveTaskStatuses]}::text[])
+    ORDER BY s.created_at, s.seq`) as Row[];
+  const out = [];
+  for (const row of rows) {
     const parsed = parseRow(row);
-    return {
+    if (isScheduledWakeup(parsed) || parsed.events.length === 0) continue;
+    if (filterSignal && !subscriptionMatchesFallback(parsed, filterSignal)) continue;
+    out.push({
       subscription_id: parsed.id,
       task_id: parsed.task_id,
       task_kind: String(row.task_kind),
@@ -1166,8 +1292,10 @@ export async function activeRepositorySubscriptions(store: Store, repositoryId: 
       note: parsed.note || null,
       timeout_at: new Date(parsed.timeout_at).toISOString(),
       created_at: parsed.created_at,
-    };
-  });
+    });
+    if (out.length >= 30) break;
+  }
+  return out;
 }
 
 export async function listRepositorySubscriptionsForManager(store: Store, repositoryId: string, rawArgs: unknown): Promise<Json> {
@@ -1238,7 +1366,8 @@ export async function resolveSubscriptionsByManager(store: Store, taskId: string
         matching = active.filter(s => s.events.includes('*') || s.events.includes(candidate));
         if (matching.length) break;
       }
-      const targets = matching.length ? matching : [active[0]!];
+      const nonTimers = active.filter(s => !isScheduledWakeup(s) && s.events.length > 0);
+      const targets = matching.length ? matching : nonTimers.length ? [nonTimers[0]!] : [active[0]!];
       for (const sub of targets) {
         await sql`UPDATE event_subscriptions
           SET state='matched', wake_reason='manager_assigned', matched_delivery_id=${dispatchEvent.delivery_id ?? null},

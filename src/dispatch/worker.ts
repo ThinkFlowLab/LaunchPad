@@ -113,21 +113,30 @@ export class Dispatcher {
         ? { type: event.object_type === 'pr' ? 'pr' as const : 'issue' as const, number: Number(event.object_number) }
         : null;
       const hasSubscriptions = Boolean(context.subscriptions?.length);
+      const staleSubscriptionCheck = event.type === 'subscription.check'
+        && (!context.configuration?.policy?.enabled || !hasSubscriptions || !context.continuations.length);
       const rawRuled = !answering && hasWork && event.type !== 'subscription.check'
         ? await ruleDecision(this.store, context, async (role, writes) => !await genericRefusal(this.store, context, role, writes, defaultTarget),
           await readStandingRules(this.store, String(event.repository_id)))
         : null;
       const ruled = hasSubscriptions && rawRuled?.decision === 'ignore' ? null : rawRuled;
-      const decision: Decision = ruled ?? (answering || (context.options.length || context.continuations.length)
-        ? await this.decide(this.store, context)
-        : {
+      const decision: Decision = staleSubscriptionCheck
+        ? {
             decision: 'ignore',
             option_ids: [],
             model: null,
-            reason: context.unavailable.length
-              ? `没有可以新建的工作，也没有可续接的任务：${[...new Set(context.unavailable.map(work => work.reason))].join(' ')}`.slice(0, 1000)
-              : '没有可选的处理方式：相关工作已关闭，或可续接的任务已经结束。',
-          });
+            reason: '当前仓库已无匹配该事件类型或对象的活跃事件订阅，无需调用 Manager 核对。',
+          }
+        : ruled ?? (answering || (context.options.length || context.continuations.length)
+            ? await this.decide(this.store, context)
+            : {
+                decision: 'ignore',
+                option_ids: [],
+                model: null,
+                reason: context.unavailable.length
+                  ? `没有可以新建的工作，也没有可续接的任务：${[...new Set(context.unavailable.map(work => work.reason))].join(' ')}`.slice(0, 1000)
+                  : '没有可选的处理方式：相关工作已关闭，或可续接的任务已经结束。',
+              });
       const applied = await applyDecision(this.store, event, { ...decision, seen: context.continuations.map(option => option.id), configuration_seen: context.configuration && { manager: context.configuration.manager.revision, roles: context.configuration.roles.revision } }, lease);
       if (applied.created.length || applied.continued.length) this.onApplied();
     } catch (error) {

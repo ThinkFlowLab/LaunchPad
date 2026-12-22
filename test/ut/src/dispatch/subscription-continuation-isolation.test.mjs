@@ -15,7 +15,13 @@ import { ruleDecider } from '../../../../dist/dispatch/worker.js';
 import { queueWebhook } from '../../../../dist/review/queue.js';
 import { setGrant } from '../../../../dist/tasks/grants.js';
 import { captureTaskConfiguration } from '../../../../dist/tasks/configuration.js';
-import { executeTaskSubscriptionTool, resolveSubscriptionsByManager, taskEventSubscriptionsDetail } from '../../../../dist/tasks/event-subscriptions.js';
+import {
+  activeRepositorySubscriptions,
+  executeTaskSubscriptionTool,
+  resolveSubscriptionsByManager,
+  shouldFallbackWebhookToManager,
+  taskEventSubscriptionsDetail,
+} from '../../../../dist/tasks/event-subscriptions.js';
 import { scriptedRoles } from '../../../fixtures/scripted-roles.mjs';
 import { copyAll, copyGet } from '../../../fixtures/identity-copies.mjs';
 
@@ -349,4 +355,144 @@ test('resolveSubscriptionsByManager ignores synthetic control-plane facts.event 
   const afterCommentPrefer = new Map((await taskEventSubscriptionsDetail(store, 't-multi-sub')).map(s => [s.id, s]));
   assert.equal(afterCommentPrefer.get(commentSub.id)?.state, 'matched');
   assert.equal(afterCommentPrefer.get(prSub3.id)?.state, 'active');
+});
+
+test('shouldFallbackWebhookToManager, activeRepositorySubscriptions, and subscription.check continuations isolate timers, event types, object_number, and completionDefaultEvents', async t => {
+  const { store, seedTask, subscribe } = await createFixture(t);
+
+  // 1) Pure agent timer (`events: []`) must never trigger fallback, appear in activeRepositorySubscriptions,
+  //    or expose cross-object subscription continuations.
+  const timerTask = await seedTask('t-timer', {
+    status: 'running',
+    objectNumber: 7001,
+    target: { type: 'pr', number: 7001, ref: SHA_1314 },
+  });
+  await assert.rejects(
+    executeTaskSubscriptionTool(store, timerTask, 'subscribe_event', {
+      events: [],
+      note: 'Check again in 10 minutes',
+      timeout_seconds: 600,
+    }),
+    { code: 'event_subscription_pending' },
+  );
+  await seed(store, "UPDATE tasks SET status='waiting_event' WHERE id='t-timer'");
+
+  assert.deepEqual(await activeRepositorySubscriptions(store, '101'), []);
+  assert.equal(
+    await shouldFallbackWebhookToManager(store, '101', 'workflow_run', {
+      action: 'completed',
+      workflow_run: { id: 1001, name: 'CI', conclusion: 'success' },
+    }),
+    false,
+  );
+  assert.equal(
+    await shouldFallbackWebhookToManager(store, '101', 'pull_request', {
+      action: 'closed',
+      pull_request: { number: 7001 },
+    }),
+    false,
+  );
+
+  // 2) A PR #7817 subscription with action:'*' plus a workflow_run completion subscription must NOT let
+  //    PR #7817's action:'*' leak into workflow_run.in_progress, and must reject unrelated events / other PRs.
+  const prSubTask = await seedTask('t-7817', {
+    status: 'waiting_event',
+    objectNumber: 7817,
+    target: { type: 'pr', number: 7817, ref: SHA_1314 },
+  });
+  await subscribe(prSubTask, {
+    events: ['pull_request'],
+    object_number: 7817,
+    action: '*',
+    note: 'Wait for PR #7817 changes',
+  });
+  const ciSubTask = await seedTask('t-ci', {
+    status: 'waiting_event',
+    objectNumber: 7820,
+    target: { type: 'pr', number: 7820, ref: SHA_1445 },
+  });
+  await subscribe(ciSubTask, {
+    events: ['workflow_run'],
+    workflow: 'nightly.yml',
+    note: 'Wait for nightly workflow completion',
+  });
+
+  // completionDefaultEvents non-terminal filter is evaluated only against subscriptions matching workflow_run (not prSubTask's action:'*').
+  assert.equal(
+    await shouldFallbackWebhookToManager(store, '101', 'workflow_run', {
+      action: 'in_progress',
+      workflow_run: { id: 2001, name: 'Nightly', status: 'in_progress' },
+    }),
+    false,
+  );
+  assert.equal(
+    await shouldFallbackWebhookToManager(store, '101', 'workflow_run', {
+      action: 'completed',
+      workflow_run: { id: 2001, name: 'Nightly', status: 'completed', conclusion: 'success' },
+    }),
+    true,
+  );
+
+  // Unrelated event types (check_run, workflow_job, issues) and other PRs (#7818) do NOT fallback.
+  assert.equal(
+    await shouldFallbackWebhookToManager(store, '101', 'check_run', {
+      action: 'completed',
+      check_run: { id: 3001, name: 'lint', conclusion: 'success', pull_requests: [{ number: 7817 }] },
+    }),
+    false,
+  );
+  assert.equal(
+    await shouldFallbackWebhookToManager(store, '101', 'pull_request', {
+      action: 'closed',
+      pull_request: { number: 7818 },
+    }),
+    false,
+  );
+  assert.equal(
+    await shouldFallbackWebhookToManager(store, '101', 'pull_request', {
+      action: 'edited',
+      pull_request: { number: 7817 },
+    }),
+    true,
+  );
+
+  // 3) For subscription.check events, continuations() and dispatchContext() only expose matching subscriptions/tasks.
+  const subCheckWorkflow = {
+    id: 'ev-sub-wf',
+    repository_id: '101',
+    type: 'subscription.check',
+    source: 'github',
+    object_type: null,
+    object_number: null,
+    summary: '订阅事件核对：workflow_run.completed',
+    facts: JSON.stringify({ webhook_event: 'workflow_run', action: 'completed' }),
+    options: '[]',
+    merge: null,
+    thread_key: '101:event:subscription.check:wf-1',
+  };
+  const wfCtx = await dispatchContext(store, subCheckWorkflow);
+  assert.deepEqual(wfCtx.continuations.map(c => c.task_id), ['t-ci']);
+  assert.deepEqual(wfCtx.subscriptions?.map(s => s.task_id), ['t-ci']);
+
+  const subCheckOtherPr = {
+    ...subCheckWorkflow,
+    id: 'ev-sub-other-pr',
+    object_type: 'pr',
+    object_number: 7818,
+    facts: JSON.stringify({ webhook_event: 'pull_request', action: 'closed', object_numbers: [7818] }),
+    thread_key: '101:pr:7818',
+  };
+  const otherPrCtx = await dispatchContext(store, subCheckOtherPr);
+  assert.deepEqual(otherPrCtx.continuations, []);
+  assert.equal(otherPrCtx.subscriptions, undefined);
+
+  const subCheckUnrelatedType = {
+    ...subCheckWorkflow,
+    id: 'ev-sub-check-run',
+    facts: JSON.stringify({ webhook_event: 'check_run', action: 'completed', object_numbers: [7817] }),
+    thread_key: '101:event:subscription.check:cr-1',
+  };
+  const checkRunCtx = await dispatchContext(store, subCheckUnrelatedType);
+  assert.deepEqual(checkRunCtx.continuations, []);
+  assert.equal(checkRunCtx.subscriptions, undefined);
 });

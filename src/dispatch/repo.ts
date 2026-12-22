@@ -42,20 +42,27 @@ export async function claimDispatchEvent(store: Store, excluded: string[] = []):
   const instance = engineInstance(store);
   await instance.start(store.pg);
   const sql = store.pg.sql;
-  const candidates = await sql<Row[]>`SELECT id,thread_key,repository_id,object_type,object_number FROM dispatch_events e
-    WHERE ${due(sql)} AND ${isHead(sql)} AND NOT (id=ANY(${excluded}::text[])) ORDER BY seq LIMIT 200`;
-  for (const candidate of candidates) {
-    const claimed = await store.pg.transaction(async tx => {
-      if (!await lockDispatchKeys(tx, candidate, true)) return;
-      const [head] = await tx`SELECT id FROM dispatch_events e WHERE id=${candidate.id} AND ${due(tx)} AND ${isHead(tx)} FOR UPDATE SKIP LOCKED`;
-      if (!head) return;
-      const [row] = await tx<Row[]>`UPDATE dispatch_events SET state='dispatching', lease=${randomId()}, lease_owner=${instance.id},
-        lease_until=(extract(epoch FROM clock_timestamp())*1000)::bigint+${dispatchLeaseMs}, attempts=attempts+1
-        WHERE id=${candidate.id} RETURNING *`;
-      return row;
-    });
-    if (claimed) return claimed;
-  }
+  // Prioritize core repository events ahead of `subscription.check` fallback probes while still enforcing per-thread
+  // and per-object head ordering (`isHead`), so a fallback burst never starves `issue.opened` / `review.published` /
+  // `pull_request.*` on other objects or repositories.
+  const tryClaim = async (subscriptionCheck: boolean): Promise<Row | undefined> => {
+    const typeFilter = subscriptionCheck ? sql`e.type='subscription.check'` : sql`e.type<>'subscription.check'`;
+    const candidates = await sql<Row[]>`SELECT id,thread_key,repository_id,object_type,object_number FROM dispatch_events e
+      WHERE ${due(sql)} AND ${typeFilter} AND ${isHead(sql)} AND NOT (id=ANY(${excluded}::text[])) ORDER BY seq LIMIT 200`;
+    for (const candidate of candidates) {
+      const claimed = await store.pg.transaction(async tx => {
+        if (!await lockDispatchKeys(tx, candidate, true)) return;
+        const [head] = await tx`SELECT id FROM dispatch_events e WHERE id=${candidate.id} AND ${due(tx)} AND ${isHead(tx)} FOR UPDATE SKIP LOCKED`;
+        if (!head) return;
+        const [row] = await tx<Row[]>`UPDATE dispatch_events SET state='dispatching', lease=${randomId()}, lease_owner=${instance.id},
+          lease_until=(extract(epoch FROM clock_timestamp())*1000)::bigint+${dispatchLeaseMs}, attempts=attempts+1
+          WHERE id=${candidate.id} RETURNING *`;
+        return row;
+      });
+      if (claimed) return claimed;
+    }
+  };
+  return (await tryClaim(false)) ?? (await tryClaim(true));
 }
 
 export async function recoverDispatchClaims(store: Store): Promise<void> {

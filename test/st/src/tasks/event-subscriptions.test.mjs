@@ -688,3 +688,156 @@ test('an unfinished listener defers early delivery until the deadline (#196)', a
   await f.waitFor(taskId, 'completed');
   assert.equal(calls, 3);
 });
+
+test('pull_request + object_number subscription and pure timers never queue subscription.check for unrelated webhooks, while same-PR near-match still wakes and stale queued checks ignore without LLM (#263)', async t => {
+  let managerCalls = 0;
+  const f = await createSubscriptionFixture(t, async body => {
+    const sys = body.messages[0]?.content || '';
+    const lastMsg = body.messages.at(-1);
+
+    if (sys.includes('# Project Manager prompt')) {
+      managerCalls++;
+      const payload = JSON.parse(lastMsg.content);
+      assert.equal(payload.pending_subscriptions?.length, 1);
+      assert.equal(payload.pending_subscriptions[0].hints?.object_number, 7817);
+      return {
+        role: 'assistant',
+        content: null,
+        tool_calls: [{
+          id: 'mgr_wake_7817',
+          type: 'function',
+          function: {
+            name: 'continue_task',
+            arguments: JSON.stringify({
+              task_id: payload.pending_subscriptions[0].task_id,
+              reason: 'PR #7817 已关闭合并，唤醒订阅任务继续处理。',
+            }),
+          },
+        }],
+      };
+    }
+
+    const parsed = JSON.parse(body.messages.findLast(m => m.role === 'user').content);
+    if (String(parsed.request || '').includes('Pure timer task')) {
+      if (!parsed.event_subscriptions?.wakeups?.length) {
+        return waitCall('sub_timer_only', 'subscribe_event', {
+          events: [],
+          note: 'Wait 15 minutes before checking again',
+          timeout_seconds: 900,
+        });
+      }
+      return waitCall('done_timer', 'submit_report', waitReport);
+    }
+
+    if (!parsed.event_subscriptions?.wakeups?.length) {
+      return waitCall('sub_pr_7817', 'subscribe_event', {
+        events: ['pull_request'],
+        object_number: 7817,
+        // Imprecise action hint ("merged" instead of GitHub's "closed") so direct match misses and Manager fallback handles PR #7817.
+        action: 'merged',
+        note: 'Wait for PR #7817 to be merged.',
+        timeout_seconds: 600,
+      });
+    }
+
+    const wakeup = parsed.event_subscriptions.wakeups.at(-1);
+    return waitCall('done_pr_7817', 'submit_report', {
+      summary: `Woken on PR #7817 via ${wakeup.wake_reason}`,
+      artifacts: [],
+      evidence: [{ source: 'manager', result: wakeup.summary }],
+    });
+  });
+
+  // 1) Pure timer task alone: no webhook may ever queue subscription.check.
+  const timerTask = await f.createTask({
+    request: 'Pure timer task',
+    executor_role: 'test',
+    contract: { goal: 'Wait via timer', scope: ['index.mjs'], criteria: ['Done'], endpoint: 'report' },
+  });
+  await f.waitFor(timerTask, 'waiting_event', true);
+
+  for (const [ev, payload] of [
+    ['check_run', { action: 'completed', check_run: { id: 9101, name: 'unit', status: 'completed', conclusion: 'success', pull_requests: [{ number: 7817 }] } }],
+    ['workflow_job', { action: 'completed', workflow_job: { id: 9102, run_id: 9200, name: 'build', status: 'completed', conclusion: 'success' } }],
+    ['workflow_run', { action: 'completed', workflow_run: { id: 9200, name: 'CI', path: '.github/workflows/ci.yml', status: 'completed', conclusion: 'success', head_sha: f.headSha, head_branch: 'main', pull_requests: [] } }],
+    ['pull_request', { action: 'closed', pull_request: { number: 7817, state: 'closed', merged: true, title: 'PR #7817', head: { sha: f.headSha, ref: 'feat/7817' }, base: { ref: 'main' } } }],
+  ]) {
+    const res = await f.sendWebhook(ev, payload);
+    assert.equal(res.subscription_fallback_queued, undefined, `pure timer must not queue subscription.check for ${ev}`);
+  }
+  assert.equal(Number((await f.h.store.pg.sql`SELECT count(*) n FROM dispatch_events WHERE type='subscription.check'`)[0].n), 0);
+  assert.equal(managerCalls, 0);
+
+  // 2) Add a task watching only PR #7817 (`events: ["pull_request"], hints: { object_number: 7817, action: "merged" }`).
+  const prTask = await f.createTask({
+    request: 'Watch PR #7817 close/merge',
+    executor_role: 'test',
+    contract: { goal: 'Watch PR #7817', scope: ['index.mjs'], criteria: ['Done'], endpoint: 'report' },
+  });
+  await f.waitFor(prTask, 'waiting_event', true);
+
+  // Unrelated event types and other PR numbers must NOT queue subscription.check or invoke Manager.
+  for (const [ev, payload] of [
+    ['check_run', { action: 'completed', check_run: { id: 9301, name: 'lint', status: 'completed', conclusion: 'success', pull_requests: [{ number: 7817 }] } }],
+    ['workflow_job', { action: 'completed', workflow_job: { id: 9302, run_id: 9400, name: 'test', status: 'completed', conclusion: 'success' } }],
+    ['workflow_run', { action: 'completed', workflow_run: { id: 9400, name: 'CI', path: '.github/workflows/ci.yml', status: 'completed', conclusion: 'success', head_sha: f.headSha, head_branch: 'main', pull_requests: [{ number: 7817 }] } }],
+    ['issues', { action: 'closed', issue: { number: 7817, state: 'closed', title: 'Issue #7817' } }],
+    ['pull_request', { action: 'closed', pull_request: { number: 7818, state: 'closed', merged: true, title: 'Other PR #7818', head: { sha: f.headSha, ref: 'feat/7818' }, base: { ref: 'main' } } }],
+  ]) {
+    const res = await f.sendWebhook(ev, payload);
+    assert.equal(res.subscription_fallback_queued, undefined, `pull_request #7817 subscription must not queue subscription.check for ${ev}`);
+  }
+  assert.equal(Number((await f.h.store.pg.sql`SELECT count(*) n FROM dispatch_events WHERE type='subscription.check'`)[0].n), 0);
+  assert.equal(managerCalls, 0);
+
+  // 3) Pre-existing stale/mismatched subscription.check rows (e.g. left in queue after subscription ended or from an
+  //    earlier version, even with a prior failure error) must be deterministically ignored at worker time without LLM.
+  const now = new Date().toISOString();
+  await seed(
+    f.h.store,
+    `INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,thread_key,state,error,next_run_at,created_at)
+     VALUES('stale-cr','101','subscription.check:stale-cr','subscription.check','github',NULL,NULL,'stale check_run',?,'[]','101:event:stale-cr','pending',?,0,?),
+           ('stale-pr','101','subscription.check:stale-pr','subscription.check','github','pr',7818,'stale other PR',?,'[]','101:pr:7818','pending',NULL,0,?)`,
+    JSON.stringify({ webhook_event: 'check_run', action: 'completed', object_numbers: [7817] }),
+    JSON.stringify({ code: 'dispatch_runtime_failure', detail: 'transient 503', attempts: 1 }),
+    now,
+    JSON.stringify({ webhook_event: 'pull_request', action: 'closed', object_numbers: [7818] }),
+    now,
+  );
+  await f.engine.dispatcher.tick();
+  await f.engine.dispatcher.idle();
+  const staleRows = await f.h.store.pg.sql`SELECT id,state,decision,model FROM dispatch_events WHERE id IN ('stale-cr','stale-pr') ORDER BY id`;
+  assert.deepEqual(
+    staleRows.map(r => ({ id: r.id, state: r.state, decision: r.decision, model: r.model })),
+    [
+      { id: 'stale-cr', state: 'decided', decision: 'ignore', model: null },
+      { id: 'stale-pr', state: 'decided', decision: 'ignore', model: null },
+    ],
+  );
+  assert.equal(managerCalls, 0, 'stale/mismatched subscription.check must never invoke Manager LLM');
+
+  // 4) Legitimate near-match on PR #7817 (`pull_request.closed` when hint was `action: "merged"`) still falls back and wakes prTask!
+  const matchedRes = await f.sendWebhook('pull_request', {
+    action: 'closed',
+    pull_request: { number: 7817, state: 'closed', merged: true, title: 'PR #7817', head: { sha: f.headSha, ref: 'feat/7817' }, base: { ref: 'main' } },
+  });
+  assert.equal(matchedRes.subscription_fallback_queued, 1);
+  await f.waitFor(prTask, 'completed');
+  assert.equal(managerCalls, 1);
+  const prResult = JSON.parse(copyGet(f.h.store, 'SELECT result FROM tasks WHERE id=?', prTask).result);
+  assert.equal(prResult.summary, 'Woken on PR #7817 via manager_assigned');
+
+  // 5) Once PR #7817 subscription is resolved, a late queued subscription.check for PR #7817 is deterministically ignored with 0 LLM calls.
+  await seed(
+    f.h.store,
+    `INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,thread_key,state,next_run_at,created_at)
+     VALUES('stale-after-done','101','subscription.check:after-done','subscription.check','github','pr',7817,'late PR #7817',?,'[]','101:pr:7817','pending',0,?)`,
+    JSON.stringify({ webhook_event: 'pull_request', action: 'closed', object_numbers: [7817] }),
+    now,
+  );
+  await f.engine.dispatcher.tick();
+  await f.engine.dispatcher.idle();
+  const [lateRow] = await f.h.store.pg.sql`SELECT state,decision,model FROM dispatch_events WHERE id='stale-after-done'`;
+  assert.deepEqual({ state: lateRow.state, decision: lateRow.decision, model: lateRow.model }, { state: 'decided', decision: 'ignore', model: null });
+  assert.equal(managerCalls, 1, 'late subscription.check after subscription ended must not call Manager LLM');
+});
