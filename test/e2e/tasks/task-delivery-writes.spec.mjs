@@ -70,7 +70,6 @@ test('the capability ceiling form turns the QA gate before a PR off and on', asy
     await consoleSave(page).click();
     await expect.poll(async () => (await admin('/api/repositories/101')).value.policy.delivery_gates).toEqual({
       pull_request_qa: false,
-      plan_first_mode: 'transparent',
       review_check_blocking_conclusion: 'failure',
       review_check_fail_closed: true,
       review_request_changes_on_veto: false,
@@ -81,7 +80,6 @@ test('the capability ceiling form turns the QA gate before a PR off and on', asy
     await gate.check(); await consoleSave(page).click();
     await expect.poll(async () => (await admin('/api/repositories/101')).value.policy.delivery_gates).toEqual({
       pull_request_qa: true,
-      plan_first_mode: 'transparent',
       review_check_blocking_conclusion: 'failure',
       review_check_fail_closed: true,
       review_request_changes_on_veto: false,

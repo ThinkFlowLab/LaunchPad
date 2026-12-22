@@ -1893,29 +1893,3 @@ fieldset:disabled .automation-ladder-step:not(:first-child):not(.is-current):hov
   .task-diagnostics > summary { padding: 12px 14px; }
   .task-diagnostics > .task-trace-section { padding: 12px; }
 }
-
-/* Plan-first checkpoint panel (#50 S4) */
-.task-plan-first{display:grid;gap:8px;min-width:0;margin-top:10px;padding:10px 12px;border:1px solid #ecd9b3;border-radius:6px;background:#fffbf3}
-.task-plan-first[hidden]{display:none}
-.task-plan-first-head{display:flex;align-items:center;justify-content:space-between;gap:6px 10px;flex-wrap:wrap;min-width:0}
-.task-plan-first-title{margin:0;font-size:var(--font-size-label);color:#8a5a12}
-.task-plan-first-meta{display:flex;align-items:center;gap:4px 8px;flex-wrap:wrap;min-width:0;font-size:var(--font-size-1)}
-.task-plan-first-status{margin:0;font-size:var(--font-size-label);line-height:1.55;overflow-wrap:anywhere;min-width:0}
-.task-plan-first-adjustment{margin:0;font-size:var(--font-size-label);color:#6b4a14;overflow-wrap:anywhere;min-width:0}
-.task-plan-first-plan{display:grid;gap:5px;min-width:0;font-size:var(--font-size-label)}
-.task-plan-first-row{display:flex;align-items:baseline;gap:4px 8px;flex-wrap:wrap;min-width:0}
-.task-plan-first-key{color:#8a5a12;font-size:var(--font-size-1);white-space:nowrap}
-.task-plan-first-value{min-width:0;overflow-wrap:anywhere}
-.task-plan-first-list{list-style:none;margin:0;padding:0;display:grid;gap:2px;min-width:0;max-width:100%}
-.task-plan-first-list li{min-width:0;overflow-wrap:anywhere}
-.task-plan-first-files{list-style:none;margin:0;padding:0;display:flex;flex-wrap:wrap;gap:4px;min-width:0;max-width:100%}
-.task-plan-first-files li{min-width:0;max-width:100%}
-.task-plan-first-files code{display:inline-block;max-width:100%;box-sizing:border-box;padding:1px 5px;border-radius:4px;background:#f3ead8;font-size:var(--font-size-1);overflow-wrap:anywhere;word-break:break-word}
-.task-plan-first-assessment{margin:0}
-.task-plan-first-feedback{margin:0;font-size:var(--font-size-label);overflow-wrap:anywhere}
-.task-plan-first-notice{color:#1f7a43}
-.task-plan-first-actions{display:flex;gap:6px;flex-wrap:wrap}
-.task-plan-first-adjust{display:grid;gap:6px;min-width:0}
-.task-plan-first-adjust label{display:grid;gap:4px;font-size:var(--font-size-label);min-width:0}
-.task-plan-first-adjust textarea{width:100%;box-sizing:border-box;min-height:72px;font:inherit;font-size:var(--font-size-label);padding:6px 8px;border:1px solid #cfdbe8;border-radius:5px;resize:vertical}
-@media(max-width:640px){.task-plan-first{padding:8px 9px}.task-plan-first-key{white-space:normal}}

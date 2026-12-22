@@ -19,10 +19,6 @@ export const codeActions: Record<string,string> = {
   role_capacity:'这个角色已达到项目设定的并发上限，任务在队列里等一个运行结束；不消耗尝试次数，也不要手动重试。',
   role_nomination_stages_incomplete:'主控需先读取阶段计划并委派尚未完成的必需阶段；提名不能替代阶段证据或 QA。',
   task_coordination_requested:'显式任务依赖等待已持久化，框架会在依赖满足或阻塞后自动续接；不占用执行名额。',
-  plan_first_required:'Manager 在提交实施计划前尝试修改代码或外部状态，已被拦截；任务会自动重试并要求先通过 submit_plan 提交计划，无需人工处理。',
-  plan_first_confirmation:'方案触发高风险确认检查点，任务在等待人工确认、调整或取消方案；确认前不会修改代码、推送分支或产生外部状态变更。',
-  plan_first_timeout:'方案确认等待已超过 30 分钟，任务转为需人工决定；请通过 `POST /api/tasks/:id/plan-first` 确认、调整或取消方案（控制台详情页操作按钮尚未接线），任务不会自动继续。',
-  plan_first_cancelled:'任务已按人工取消方案的决定结束，无需处理。',
   script_error_circuit_open:'事件筛选脚本当日报错升级次数已达上限，已熔断停止因脚本异常自动唤醒助手；请检查报错行号与事件 JSON Schema 并修复筛选脚本。',
   task_coordination_pending:'协调上下文已变化，读取通知并记录处理意见后重新提交给独立 QA；旧验收不会认证新上下文。',
   acp_not_configured:'ACP 外部后端已下线；请在项目「角色」页改用 Pi、Claude Code 或 Codex 并保存配置后重试。',
@@ -137,6 +133,9 @@ export const codeActions: Record<string,string> = {
   agent_compaction_failed:'Pi 压缩会话时失败了（通常是生成摘要的模型请求出错），原因见故障详情。任务会自动重试并续接同一会话；反复出现时检查模型服务。',
   // Codes of the .bot/ files, which are no longer read (#935): what they stopped on is gone.
   ...Object.fromEntries(['bot_rule_too_large','invalid_bot_rule_file','invalid_bot_label','invalid_bot_computer','unsafe_bot_rule'].map(code=>[code,'仓库的 .bot/ 规则文件已不再读取（规则已迁入 Manager 提示词、项目设置和机器配置），点「重试」即可继续。'])),
+  // Retired #49 S4 plan-first codes (shipped in v0.5.3): keep historical tasks readable without misclassifying as bot faults.
+  ...Object.fromEntries(['plan_first_required','plan_first_confirmation','plan_first_timeout'].map(code=>[code,'旧版本的独立编码前方案对齐门禁已移除，当前版本不再要求单独确认方案；点「重试」即可按现有流程继续。'])),
+  plan_first_cancelled:'任务已按旧版本方案确认流程取消结束，无需处理。',
   invalid_skill_file:'.agents/skills/ 下的文件必须是普通文件（不能是符号链接或子模块）：修正后提交到默认分支，再点「重试」。',
   unsafe_skill_file:'.agents/skills/ 下包含符号链接：换成普通文件后提交，再点「重试」。',
   too_many_bot_skills:'.agents/skills/ 下最多 256 个技能文件：合并或删掉一些，提交到默认分支后点「重试」。',

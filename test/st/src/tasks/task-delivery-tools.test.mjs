@@ -440,15 +440,25 @@ test('the QA gate before a PR is on by default, shown with the policy, decoupled
   assert.equal(await pullRequestQaRequired(s, 'r'), true);
   assert.deepEqual((await policyView(s, copyGet(s, "SELECT * FROM policies WHERE repository_id='r'"), 'r')).delivery_gates, {
     pull_request_qa: true,
-    plan_first_mode: 'transparent',
     review_check_blocking_conclusion: 'failure',
     review_check_fail_closed: true,
     review_request_changes_on_veto: false,
   });
   await assert.rejects(() => setDeliveryGates(s, 'r', { pull_request_qa: 'no' }, 'operator'), { code: 'invalid_delivery_gates' });
   await assert.rejects(() => setDeliveryGates(s, 'r', { merge: true }, 'operator'), { code: 'invalid_delivery_gates' });
+  await assert.rejects(() => setDeliveryGates(s, 'r', { plan_first_mode: 'confirm' }, 'operator'), { code: 'invalid_delivery_gates' });
+  // Legacy rows carrying retired plan_first_mode stay readable and strip the retired key on subsequent delivery_gates updates.
+  await seed(s, `UPDATE policies SET delivery_gates='{"pull_request_qa":true,"plan_first_mode":"confirm"}' WHERE repository_id='r'`);
+  assert.equal(await pullRequestQaRequired(s, 'r'), true);
+  assert.deepEqual((await policyView(s, copyGet(s, "SELECT * FROM policies WHERE repository_id='r'"), 'r')).delivery_gates, {
+    pull_request_qa: true,
+    review_check_blocking_conclusion: 'failure',
+    review_check_fail_closed: true,
+    review_request_changes_on_veto: false,
+  });
   await setDeliveryGates(s, 'r', { pull_request_qa: false }, 'operator');
   assert.equal(await pullRequestQaRequired(s, 'r'), false);
+  assert.equal('plan_first_mode' in JSON.parse(String(copyGet(s, "SELECT delivery_gates FROM policies WHERE repository_id='r'").delivery_gates)), false);
   // Decoupled from retired policies.test_command: turning the gate off takes effect immediately without requiring any test_command.
   assert.equal(await pullRequestQaRequired(s, 'r'), false);
   // Retired test_command column is silently ignored and omitted from policyView even when a legacy DB row still holds a value.
@@ -457,7 +467,6 @@ test('the QA gate before a PR is on by default, shown with the policy, decoupled
   assert.equal(view.test_command, undefined);
   assert.deepEqual(view.delivery_gates, {
     pull_request_qa: false,
-    plan_first_mode: 'transparent',
     review_check_blocking_conclusion: 'failure',
     review_check_fail_closed: true,
     review_request_changes_on_veto: false,

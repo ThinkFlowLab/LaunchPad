@@ -60,7 +60,6 @@ function resetTaskRendering() {
   if (actions?.dataset) delete actions.dataset.signature;
   const fault = $('task-fault-box');
   if (fault?.dataset) delete fault.dataset.signature;
-  if (typeof resetTaskPlanFirst === 'function') resetTaskPlanFirst();
 }
 
 function computeTaskReturnLabel() {
@@ -226,10 +225,9 @@ async function startTaskDetailSession(id, routeRequest = null) {
   $('task-next-text').textContent = '';
   $('task-fault-box').hidden = true;
   $('task-fault-box').replaceChildren();
-  for (const part of ['timeline', 'role-runs-list', 'task-side', 'task-badges', 'task-actions', 'task-goal-box', 'task-plan-first', 'task-progress', 'task-delivery-summary', 'task-external-bar', 'task-flow-bar', 'task-browser-evidence', 'task-collab-timeline', 'task-guidance-list']) {
+  for (const part of ['timeline', 'role-runs-list', 'task-side', 'task-badges', 'task-actions', 'task-goal-box', 'task-progress', 'task-delivery-summary', 'task-external-bar', 'task-flow-bar', 'task-browser-evidence', 'task-collab-timeline', 'task-guidance-list']) {
     $(part)?.replaceChildren();
   }
-  if ($('task-plan-first')) $('task-plan-first').hidden = true;
   if ($('task-guidance-input')) $('task-guidance-input').value = '';
   if ($('task-guidance-status')) { $('task-guidance-status').className = 'task-guidance-status'; $('task-guidance-status').textContent = ''; }
   if ($('task-guidance-readonly')) $('task-guidance-readonly').hidden = true;
@@ -248,8 +246,6 @@ async function startTaskDetailSession(id, routeRequest = null) {
   taskPollError = '';
   notice('task-error');
   $('timeline-live').hidden = true;
-  $('task-plan-first').hidden = true;
-  $('task-plan-first').replaceChildren();
   $('task-progress').hidden = true;
   $('task-delivery-summary').hidden = true;
   if (typeof scrollTo === 'function') scrollTo(0, 0);
@@ -380,7 +376,6 @@ async function refreshTask() {
     renderTaskHeader(detail.task, detail);
     renderTaskNext(detail.task, roles, purposes);
     renderTaskSummaryBody(detail.task, detail);
-    if (typeof renderTaskPlanFirst === 'function') renderTaskPlanFirst(progress, detail.task, { canManage: detail.can_manage !== false });
     if (typeof renderTaskProgress === 'function') renderTaskProgress(progress);
     if (typeof renderTaskDeliverySummary === 'function') renderTaskDeliverySummary(deliverySummary);
 
@@ -410,7 +405,7 @@ async function refreshTask() {
     if (poll.terminal) {
       resetTaskRendering();
       taskLogState = { id, logs: [], page: null, error: '', olderPending: false, roleRuns: [] };
-      for (const part of ['timeline', 'role-runs-list', 'task-side', 'task-badges', 'task-actions', 'task-log-controls', 'task-goal-box', 'task-plan-first', 'task-progress', 'task-delivery-summary', 'task-external-bar', 'task-flow-bar', 'task-fault-box', 'task-browser-evidence']) {
+      for (const part of ['timeline', 'role-runs-list', 'task-side', 'task-badges', 'task-actions', 'task-log-controls', 'task-goal-box', 'task-progress', 'task-delivery-summary', 'task-external-bar', 'task-flow-bar', 'task-fault-box', 'task-browser-evidence']) {
         $(part)?.replaceChildren();
       }
       $('task-next').hidden = $('timeline-command').hidden = $('timeline-live').hidden = $('task-fault-box').hidden = true;

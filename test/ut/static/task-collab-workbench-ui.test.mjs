@@ -22,18 +22,6 @@ const progress = {
   current_action: { kind: 'editing', text: '正在修改文件 static/views/task-cards.js', at: '2026-12-19T07:00:00Z' },
   files: { proposed: ['static/views/task-cards.js'], changed: ['static/views/task-cards.js'] },
   verification: { total: 1, passed: 1, failed: 0, running: 0, latest: [{ command: 'npm run check', state: 'passed', exit_code: 0, at: '2026-12-19T07:01:00Z' }] },
-  plan_first: {
-    mode: 'confirm', status: 'awaiting_confirmation',
-    plan: {
-      understanding: '把任务详情页整理成过程时间线与指导面板',
-      files: ['static/views/task-cards.js', 'static/views/widgets.js'],
-      estimated_changed_lines: 180,
-      verification: ['npm run check', 'npm test'],
-      assumptions: ['不新增接口'], uncertainties: ['E2E 选择器需要同步'],
-    },
-    assessment: { high_risk: true, changed_files: 2, estimated_changed_lines: 180, reasons: ['涉及控制台核心视图'] },
-    timeout_at: '2026-12-19T07:30:00Z', adjustment: null,
-  },
 };
 const summary = {
   task_id: 't9', generated_at: '2026-12-19T07:01:00Z', target: { type: 'pr', number: 18, url: null },
@@ -74,7 +62,7 @@ function taskPage(detail, { progressValue = progress, summaryValue = summary, lo
   return { page, requests, bodies };
 }
 
-test('collaboration view shows timeline, evidence, plan-first checkpoint and a working guidance composer, with raw trace in diagnostics', async t => {
+test('collaboration view shows timeline, evidence and a working guidance composer, with raw trace in diagnostics', async t => {
   const { page, requests, bodies } = taskPage({ task: runningTask, can_manage: true });
   t.after(() => page.run('taskView.close(); clearTimeout(taskTimer);'));
   await page.run("openTask('t9')");
@@ -86,14 +74,7 @@ test('collaboration view shows timeline, evidence, plan-first checkpoint and a w
   for (const expected of ['开始', '方案', '人工指导', '先搭结构再补测试', '先补静态单测']) assert.ok(text(timeline).includes(expected), expected);
   assert.ok(text(page.$('task-delivery-summary')).includes('交付信任摘要'), 'evidence summary stays visible');
   assert.ok(text(page.$('task-collab')).includes('控制台视图'), 'walkthrough change scope is shown');
-
-  assert.equal(page.run("document.querySelectorAll('#task-plan-first').length"), 1, 'plan-first checkpoint mounts exactly one container');
-  assert.equal(page.run("document.querySelectorAll('#task-guidance #task-plan-first').length"), 0, 'guidance sidebar no longer carries a duplicate plan-first container');
-  const plan = page.$('task-plan-first');
-  assert.equal(plan.hidden, false);
-  const planText = text(plan);
-  for (const expected of ['方案对齐检查点', '高风险先确认', '等待人工确认', '把任务详情页整理成过程时间线与指导面板', 'static/views/task-cards.js']) assert.ok(planText.includes(expected), expected);
-  assert.equal(plan.querySelectorAll('button').length, 0, 'a running task stays read-only until it parks for plan confirmation');
+  assert.equal(page.run("document.querySelectorAll('#task-plan-first').length"), 0, 'retired plan-first panel is not mounted');
 
   const diagnostics = page.$('task-diagnostics');
   assert.ok(diagnostics, 'diagnostics drawer exists');
@@ -118,7 +99,7 @@ test('collaboration view shows timeline, evidence, plan-first checkpoint and a w
   assert.match(text(page.$('task-guidance-status')), /指导已提交/);
 });
 
-test('a read-only viewer or terminal task gets no guidance composer, while plan-first stays visible without actions', async t => {
+test('a read-only viewer or terminal task gets no guidance composer', async t => {
   const reader = taskPage({ task: runningTask, can_manage: false });
   t.after(() => reader.page.run('taskView.close(); clearTimeout(taskTimer);'));
   await reader.page.run("openTask('t9')");
@@ -126,8 +107,6 @@ test('a read-only viewer or terminal task gets no guidance composer, while plan-
   assert.equal(reader.page.$('task-guidance-form').hidden, true);
   assert.equal(reader.page.$('task-guidance-readonly').hidden, false);
   assert.match(text(reader.page.$('task-guidance-readonly')), /仅可查看/);
-  assert.equal(reader.page.$('task-plan-first').hidden, false, 'plan-first display still shows to viewers');
-  assert.equal(reader.page.run("document.querySelectorAll('#task-plan-first').length"), 1, 'read-only viewers see a single plan-first container');
   await reader.page.run("$('task-guidance-form').listeners.submit[0]({ preventDefault() {} })");
   assert.equal(reader.bodies.some(entry => entry.path === '/api/tasks/t9/steering'), false);
 

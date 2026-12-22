@@ -4,7 +4,6 @@ import { historyBody } from '../storage/history-bodies.js';
 import {fail,type Json} from '../core/security.js';
 import {pgScope,type Actor} from '../app/auth.js';
 import {traceEvent} from './trace.js';
-import { PLAN_FIRST_CONFIRM_CODE, sweepPlanFirstTimeouts } from './plan-first.js';
 import {TaskRecords} from './service.js';
 import {expr,readTask,updateTask} from './repo/tasks.js';
 import {oldRows} from './repo/shape.js';
@@ -115,13 +114,12 @@ export async function readProjectTask(s:Store,repositoryId:string,a:any){
 
 /** Wakes tasks waiting on declared `wait_for_tasks` dependencies once ready or blocked, and unblocks any pre-#1218 advisory waits. */
 export async function resumeCoordinatedTasks(s:Store,active:(id:string)=>boolean){
- await sweepPlanFirstTimeouts(s,active);
  for(const {id,repository_id} of await s.pg.sql`SELECT id,repository_id FROM tasks WHERE status='waiting_coordination'`){
   if(active(id))continue;
   await s.pg.transaction(async sql=>{
    await sql`SELECT pg_advisory_xact_lock(hashtextextended(${'coordination:'+repository_id},0))`;
    const t=await readTask(s,id,true);
-   if(!t||t.status!=='waiting_coordination'||t.error_code==='task_children_pending'||t.error_code===PLAN_FIRST_CONFIRM_CODE||active(id))return;
+   if(!t||t.status!=='waiting_coordination'||t.error_code==='task_children_pending'||active(id))return;
    const dependencies=await coordinationDependencies(s,id);
    if(dependencies.some(d=>!d.ready)&&!dependencies.some(d=>d.blocked))return;
    const input=taskInput(s,t.input);

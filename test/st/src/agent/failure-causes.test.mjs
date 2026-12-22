@@ -64,11 +64,8 @@ test('causes separate outages, GitHub settings, GitHub refusals, the model, the 
   assert.match(fixedCand.action, /fixed_candidate_read.*反馈给 bot 维护者/);
   const otherCap = explainFailure('unsupported_capability','waiting_configuration','reviewer（custom）缺少能力：raw_evidence；未启动运行，也不会换用其他执行后端。');
   assert.equal(otherCap.cause, 'role_configuration');
-  assert.equal(failureCause('plan_first_required','retry_wait'), 'role_configuration');
-  for (const code of ['plan_first_confirmation','plan_first_timeout','plan_first_cancelled']) assert.equal(failureCause(code), 'task_changed', code);
-  assert.match(explainFailure('plan_first_required','retry_wait').action, /submit_plan/);
-  assert.match(explainFailure('plan_first_confirmation','waiting_coordination').action, /确认、调整或取消方案/);
-  assert.match(explainFailure('plan_first_timeout','needs_help').action, /30 分钟.*POST \/api\/tasks\/:id\/plan-first/);
+  for (const code of ['plan_first_required','plan_first_confirmation','plan_first_timeout','plan_first_cancelled']) assert.equal(failureCause(code), 'task_changed', code);
+  assert.match(explainFailure('plan_first_timeout','needs_help').action, /已移除.*重试/);
   assert.equal(explainFailure('plan_first_timeout','needs_help').automatic, false);
   assert.match(explainFailure('plan_first_cancelled','cancelled').action, /无需处理/);
 });

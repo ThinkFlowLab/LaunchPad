@@ -4,7 +4,6 @@ import { roleKind } from './catalog.js';
 import { projectCeiling } from '../projects/ceiling.js';
 import { createHash } from 'node:crypto';
 import { pullRequestQaGate, reviewCheckGates } from '../tasks/grants.js';
-import { planFirstModeFromPolicy } from '../tasks/plan-first.js';
 import type { Store, Row } from '../storage/database.js';
 import { fail, type Json } from '../core/security.js';
 import { liveRoleConfiguration, type RoleConfiguration } from './definition.js';
@@ -81,7 +80,6 @@ export async function policyView(store: Store, policy: Json | undefined, reposit
   return { ...kept, ...await projectLabels(store, repositoryId), capability_ceiling: projectCeiling(store, repositoryId, policy), role_concurrency: roleConcurrency(store, repositoryId, policy, config),
     delivery_gates: {
       pull_request_qa: pullRequestQaGate(store, repositoryId, policy as any),
-      plan_first_mode: planFirstModeFromPolicy(policy as any),
       review_check_blocking_conclusion: reviewGates.blocking_conclusion,
       review_check_fail_closed: reviewGates.fail_closed,
       review_request_changes_on_veto: reviewGates.request_changes_on_veto,

@@ -34,7 +34,6 @@ import { developmentTaskEndpoint, taskEndpointDescription, taskEndpoints } from 
 import { validateWorkflowDispatchPolicy, type TaskWorkflowDispatchPolicy } from './workflow-dispatch.js';
 import { getBoardTaskDataRule } from '../public-board/task-data.js';
 import { assertHumanBoardAdminActor } from '../public-board/management.js';
-import { planFirstCommand } from './plan-first.js';
 
 export interface NormalizedTaskTarget {
   type: 'issue' | 'pr' | 'branch' | 'commit';
@@ -399,11 +398,6 @@ export class TaskCommands {
       // Audited last: the audit is an SQLite row, written at once, and the checks above may still roll the task back.
       await auditTask(this.store,user.id,'task.create',id,repositoryId);
       });await this.hooks.tick?.();return {id};
-    }
-    const planFirst = /^\/api\/tasks\/([^/]+)\/plan-first$/.exec(url.pathname);
-    if (planFirst && method === 'POST') {
-      if (!await this.scopedTask(user, planFirst[1]!)) return fail(404, 'task_not_found');
-      return await planFirstCommand(this.store, user, planFirst[1]!, input as Record<string, unknown>, this.hooks.tick);
     }
     const respondDecision = /^\/api\/tasks\/([^/]+)\/respond-decision$/.exec(url.pathname);
     if (respondDecision && method === 'POST') {

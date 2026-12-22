@@ -161,34 +161,6 @@ test('Task Manager completes a routine review directly via post_review and small
   assert.equal(JSON.parse(copyGet(f2.s, "SELECT data FROM task_history WHERE task_id='t' AND type='manager_direct_delivery'").data).tool, 'submit_report');
 });
 
-test('Plan-first confirm gate refuses github_write before a plan is accepted, with no GitHub write or local side effect', async t => {
-  let step = 0;
-  const executed = [];
-  const f = await teamFixture(t, body => {
-    if (step++ === 0) return call('github_write', { method: 'POST', path: '/issues/1/comments', body: 'must not post' });
-    const refusal = body.messages.filter(m => m.role === 'tool').at(-1)?.content ?? '';
-    assert.match(refusal, /plan_first_required/);
-    return call('submit_report', { summary: 'Plan required before any GitHub write.', artifacts: [] });
-  }, { writes: ['github'], ceiling: 'develop' });
-  await f.s.pg.sql`UPDATE policies SET delivery_gates='{"plan_first_mode":"confirm"}' WHERE repository_id='r'`;
-  const result = await runTeam({
-    store: f.s,
-    task: f.task,
-    redactor: new Redactor(),
-    guard: async () => {},
-    system: 'Task execution',
-    prompt: JSON.stringify({ request: 'Update issue status.' }),
-    tools: [tool('read_file'), tool('github_write'), tool('submit_report')],
-    finish: { name: 'submit_report', names: ['submit_report'], validate: v => ({ ...v, delivery: 'report' }) },
-    execute: async (name, args) => { executed.push({ name, args }); return { ok: true }; },
-  }, { entry: 'request', prepare: async () => {} });
-
-  assert.deepEqual(executed, [], 'github_write must never reach execute under an unaccepted confirm-mode plan');
-  assert.equal(result.summary, 'Plan required before any GitHub write.');
-  assert.equal(copyGet(f.s, "SELECT count(*) n FROM task_history WHERE task_id='t' AND type='execution_evidence'").n, 0);
-  assert.equal(copyGet(f.s, "SELECT count(*) n FROM task_history WHERE task_id='t' AND type='plan_first_plan'").n, 0);
-});
-
 test('Task Manager cannot bypass write grants via direct post_review; refused calls fall back cleanly to submit_report', async t => {
   let step = 0;
   const f = await teamFixture(t, body => {

@@ -32,7 +32,6 @@ function projectPermissionsPolicyForm(save, editable) {
   const target = current, policy = target.policy;
   const savedCeiling = projectCeilingOf(policy);
   const savedQa = policy.delivery_gates?.pull_request_qa !== false;
-  const savedPlanFirst = policy.delivery_gates?.plan_first_mode === 'confirm' ? 'confirm' : 'transparent';
   const savedReviewBlocking = policy.delivery_gates?.review_check_blocking_conclusion === 'action_required' ? 'action_required' : 'failure';
   const savedReviewFailClosed = policy.delivery_gates?.review_check_fail_closed !== false;
   const savedReviewReqChanges = policy.delivery_gates?.review_request_changes_on_veto === true;
@@ -48,18 +47,6 @@ function projectPermissionsPolicyForm(save, editable) {
     className: 'project-ceiling-choices',
   });
   const qaGate = checkbox('pull_request_qa', savedQa, '普通任务开 PR 前需要独立 QA 通过');
-  const planFirstSelect = element('select');
-  planFirstSelect.name = 'plan_first_mode';
-  planFirstSelect.setAttribute('aria-label', '编码前方案对齐模式');
-  planFirstSelect.dataset.testid = 'policy-plan-first-mode';
-  for (const [value, label] of [
-    ['transparent', '透明直通（默认，计划记录后自动继续）'],
-    ['confirm', '高风险先确认（仅高风险计划暂停，等待确认/调整/取消）'],
-  ]) {
-    const option = element('option', label); option.value = value; option.selected = value === savedPlanFirst; planFirstSelect.append(option);
-  }
-  const planFirstField = element('label', '编码前方案对齐模式');
-  planFirstField.append(planFirstSelect);
 
   const reviewBlockingSelect = element('select');
   reviewBlockingSelect.name = 'review_check_blocking_conclusion';
@@ -110,8 +97,6 @@ function projectPermissionsPolicyForm(save, editable) {
     ceilingGroup,
     qaGate,
     note('角色、飞书群与私聊的 GitHub 写入档位均以权限上限为顶；关闭独立 QA 后，普通任务通过安全与冲突预检即可开 PR。'),
-    planFirstField,
-    note('编码前方案对齐检查点要求 Manager 先提交实施计划再修改代码。透明直通为默认；高风险先确认仅对达到风险阈值的计划暂停任务，确认、调整或取消前不会修改代码或产生外部状态变更。'),
     reviewBlockingField,
     reviewFailClosed,
     reviewReqChanges,
@@ -125,7 +110,6 @@ function projectPermissionsPolicyForm(save, editable) {
   ], async form => {
     const nextCeiling = form.elements.capability_ceiling.value;
     const nextQa = form.elements.pull_request_qa.checked;
-    const nextPlanFirst = form.elements.plan_first_mode.value === 'confirm' ? 'confirm' : 'transparent';
     const nextReviewBlocking = form.elements.review_check_blocking_conclusion.value === 'action_required' ? 'action_required' : 'failure';
     const nextReviewFailClosed = form.elements.review_check_fail_closed.checked;
     const nextReviewReqChanges = form.elements.review_request_changes_on_veto.checked;
@@ -136,7 +120,6 @@ function projectPermissionsPolicyForm(save, editable) {
     if (nextCeiling !== savedCeiling) patch.capability_ceiling = nextCeiling;
     const gates = {};
     if (nextQa !== savedQa) gates.pull_request_qa = nextQa;
-    if (nextPlanFirst !== savedPlanFirst) gates.plan_first_mode = nextPlanFirst;
     if (nextReviewBlocking !== savedReviewBlocking) gates.review_check_blocking_conclusion = nextReviewBlocking;
     if (nextReviewFailClosed !== savedReviewFailClosed) gates.review_check_fail_closed = nextReviewFailClosed;
     if (nextReviewReqChanges !== savedReviewReqChanges) gates.review_request_changes_on_veto = nextReviewReqChanges;
