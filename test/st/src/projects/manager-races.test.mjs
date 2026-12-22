@@ -38,11 +38,21 @@ test('one operation sent twice at once over two connections runs once, and both 
     t.mock.method(trajectories, 'indexed', async ref => { looked.push(ref); if (looked.length === 2) both_looked.resolve(); await both_looked.promise; return indexed(ref); });
   }
   const input = call(generation, { type: 'workspace_command', command: 'npm test' });
-  const both = Promise.allSettled([f.projects.operate('101', 'execute', input), other.operate('101', 'execute', input)]);
-  // The loser of the insert answers at once from the winner's running row; then the winner's command may end.
-  for (let i = 0; i < 400 && ran === 0; i++) await new Promise(resolve => setTimeout(resolve, 5));
-  release.resolve();
-  const outcomes = await both;
+  const calls = [f.projects.operate('101', 'execute', input), other.operate('101', 'execute', input)];
+  const both = Promise.allSettled(calls);
+  // Starting the runner does not mean the other connection has read the row yet. Hold the winner until
+  // the losing call answers, or it could legitimately replay the completed result instead.
+  let timer, outcomes;
+  try {
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('the duplicate call did not settle while the winner was held')), 2000);
+    });
+    await assert.rejects(Promise.race([...calls, deadline]), { message: 'operation_interrupted' });
+  } finally {
+    clearTimeout(timer);
+    release.resolve();
+    outcomes = await both;
+  }
   assert.equal(ran, 1, 'the runner ran the call once');
   assert.equal(outcomes.filter(outcome => outcome.status === 'fulfilled' && outcome.value.result.output === 'once').length, 1);
   assert.equal(outcomes.filter(outcome => outcome.status === 'rejected' && outcome.reason.message === 'operation_interrupted').length, 1);
