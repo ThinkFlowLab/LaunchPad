@@ -838,35 +838,41 @@ test('real OpenSSH ssh/scp/rsync/-L/-R and jump host work with prefixed assistan
   assert.equal(readFileSync(join(remoteDir, 'synced.txt'), 'utf8'), 'assistant-rsync-payload\n');
 
   // 3) Real -L local port forwarding & -R remote port forwarding, then live revocation tears down the tunnel!
-  const localFwdPort = await freePort(), remoteFwdPort = await freePort();
-  const fwdProc = spawn('ssh', [
-    '-F', configPath, '-N', '-o', 'ExitOnForwardFailure=yes',
-    '-L', `127.0.0.1:${localFwdPort}:127.0.0.1:${backendEcho.address().port}`,
-    '-R', `127.0.0.1:${remoteFwdPort}:127.0.0.1:${localService.address().port}`,
-    'acme__web--prod-box',
-  ], { env: sshEnv, detached: true, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
-  t.after(() => { try { process.kill(-fwdProc.pid, 'SIGKILL'); } catch {} });
-  assert.ok(broker.register(fwdProc.pid, grant.payload, 'command'));
-
-  const echoReply = await until(async () => new Promise(resolve => {
-    const s = tcpConnect({ host: '127.0.0.1', port: localFwdPort });
+  // freePort() closes its probe before ssh (-L) and the target server (-R) bind the ports, so a parallel test can take
+  // either one in between. ssh then exits (ExitOnForwardFailure), and the forward is retried on fresh ports (#253).
+  // The echo backend answers once the client ends its side; the local service answers and ends by itself.
+  const ping = (port, message, endAfterWrite) => new Promise(resolve => {
+    const s = tcpConnect({ host: '127.0.0.1', port });
     let data = '';
     s.on('error', () => resolve(null));
-    s.on('connect', () => { s.write('ping-L'); s.end(); });
+    s.on('connect', () => { s.write(message); if (endAfterWrite) s.end(); });
     s.on('data', chunk => { data += chunk; });
     s.on('end', () => resolve(data));
-  }), v => v === 'echo:ping-L', 10_000);
-  assert.equal(echoReply, 'echo:ping-L');
-
-  const remoteReply = await until(async () => new Promise(resolve => {
-    const s = tcpConnect({ host: '127.0.0.1', port: remoteFwdPort });
-    let data = '';
-    s.on('error', () => resolve(null));
-    s.on('connect', () => { s.write('ping-R'); });
-    s.on('data', chunk => { data += chunk; });
-    s.on('end', () => resolve(data));
-  }), v => v === 'local:ping-R', 10_000);
-  assert.equal(remoteReply, 'local:ping-R');
+  });
+  let fwdProc;
+  for (let attempt = 1; !fwdProc; attempt++) {
+    const localFwdPort = await freePort(), remoteFwdPort = await freePort();
+    const proc = spawn('ssh', [
+      '-F', configPath, '-N', '-o', 'ExitOnForwardFailure=yes',
+      '-L', `127.0.0.1:${localFwdPort}:127.0.0.1:${backendEcho.address().port}`,
+      '-R', `127.0.0.1:${remoteFwdPort}:127.0.0.1:${localService.address().port}`,
+      'acme__web--prod-box',
+    ], { env: sshEnv, detached: true, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    t.after(() => { try { process.kill(-proc.pid, 'SIGKILL'); } catch {} });
+    assert.ok(broker.register(proc.pid, grant.payload, 'command'));
+    let stderr = '';
+    proc.stderr.on('data', chunk => { stderr += chunk; });
+    // Both directions answer, or ssh gave up on a forward.
+    const state = await until(async () => {
+      if (proc.exitCode !== null || proc.signalCode !== null) return 'exited';
+      if (await ping(localFwdPort, 'ping-L', true) !== 'echo:ping-L') return null;
+      return await ping(remoteFwdPort, 'ping-R', false) === 'local:ping-R' ? 'up' : null;
+    }, Boolean, 10_000).catch(() => 'timeout');
+    if (state === 'up') { fwdProc = proc; break; }
+    broker.release(proc.pid);
+    try { process.kill(-proc.pid, 'SIGKILL'); } catch {}
+    assert.ok(state === 'exited' && attempt < 3, `ssh -L/-R forward ${state} on attempt ${attempt}: ${stderr.trim()}`);
+  }
 
   // Removing projRow from allowIds and calling access.reconcile() terminates the active -L/-R tunnel immediately!
   const fwdClosed = new Promise(resolve => fwdProc.once('close', code => resolve(code)));
