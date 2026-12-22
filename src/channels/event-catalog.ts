@@ -1,4 +1,5 @@
 import type { Json } from '../core/security.js';
+import { EVENT_FILTER_LIMITS } from '../events/types.js';
 
 export const GITHUB_CHANNEL_EVENT_TYPES = [
   'issue.opened',
@@ -104,19 +105,18 @@ export const CHANNEL_EVENT_LIMITS = {
   min_triggers_per_day: 1,
   max_triggers_per_day: 100,
   default_triggers_per_day: 20,
-  min_semantic_evals_per_day: 1,
-  max_semantic_evals_per_day: 200,
-  default_semantic_evals_per_day: 50,
+  min_script_error_escalations_per_day: EVENT_FILTER_LIMITS.min_error_escalations_per_day,
+  max_script_error_escalations_per_day: EVENT_FILTER_LIMITS.max_error_escalations_per_day,
+  default_script_error_escalations_per_day: EVENT_FILTER_LIMITS.default_error_escalations_per_day,
+  max_filter_script_bytes: EVENT_FILTER_LIMITS.max_script_bytes,
   max_batch_size: 20,
   max_array_filter_items: 30,
   max_filter_item_length: 120,
   max_name_length: 100,
   max_prompt_length: 8000,
-  max_match_prompt_length: 2000,
   feed_retention_ms: 14 * 86_400_000,
   dry_run_window_ms: 7 * 86_400_000,
   dry_run_scan_limit: 500,
-  dry_run_semantic_sample_limit: 10,
   delivery_retention_ms: 30 * 86_400_000,
   min_deliveries_retained_per_sub: 200,
 } as const;
@@ -149,7 +149,7 @@ export type QuietPolicy = 'defer' | 'drop';
 export interface ChannelEventSubscriptionSpec {
   name: string;
   prompt: string;
-  match_prompt: string | null;
+  filter_script: string | null;
   projects: string[];
   events: ChannelEventType[];
   filters: ChannelEventFilters;
@@ -160,7 +160,7 @@ export interface ChannelEventSubscriptionSpec {
   quiet_end: string | null;
   quiet_policy: QuietPolicy;
   max_triggers_per_day: number;
-  max_semantic_evals_per_day: number;
+  max_script_error_escalations_per_day: number;
   write_policy: 'read_only';
 }
 
@@ -227,8 +227,8 @@ export const conversationSubscriptionName = 'conversation_subscriptions';
 
 function buildSubscriptionTool(forManagementAssistant: boolean) {
   const actions = forManagementAssistant
-    ? ['groups', 'list', 'preview_dry_run', 'create', 'update', 'pause', 'resume', 'delete', 'history']
-    : ['list', 'preview_dry_run', 'create', 'update', 'pause', 'resume', 'delete', 'history'];
+    ? ['groups', 'describe_schema', 'list', 'preview_dry_run', 'create', 'update', 'pause', 'resume', 'delete', 'history']
+    : ['describe_schema', 'list', 'preview_dry_run', 'create', 'update', 'pause', 'resume', 'delete', 'history'];
   return {
     type: 'function' as const,
     function: {
@@ -239,12 +239,12 @@ function buildSubscriptionTool(forManagementAssistant: boolean) {
           ? 'In a Feishu private chat, omit group_id to manage this private chat\'s personal subscriptions (strictly limited to your readable repositories); call action "groups" to list bound Feishu groups you may manage and your active personal chats, and pass group_id (or chat_id from Web console) to manage a specific chat\'s subscriptions. '
           : 'Manages this bound group\'s own event subscriptions; subscribed projects are strictly restricted to this group\'s bound scope (list_projects). ')
         + 'Always specify explicit projects (repository full_name owner/repo, never wildcard) and explicit events from the catalog. '
-        + 'Use filters for deterministic Stage 1 narrowing first; optionally add match_prompt for lightweight Stage 2 semantic filtering (reuses this chat\'s existing model in a single tool-free judgment, bounded by max_semantic_evals_per_day). '
-        + 'Call preview_dry_run before creating a broad subscription to estimate Stage 1 + optional Stage 2 semantic hits over the last 7 days of recorded events. '
+        + 'Use filters for basic deterministic narrowing first, and optionally add a pure JavaScript filter_script (QuickJS WASM sandbox, <= 16 KiB, zero I/O) defining `function filter(event, helpers)` returning `{ decision: "ignore" | "match" | "unknown" | "error", reason: string, tags?: string[] }`. '
+        + 'Call action "describe_schema" first before authoring or editing filter_script so you use exact Event JSON Schema fields and helpers rather than guessing; then call preview_dry_run to verify four-state outcomes over the last 7 days of recorded events with zero LLM cost. '
         + 'Actions: '
         + (forManagementAssistant ? 'groups (list manageable groups & personal chats), ' : '')
-        + 'list, preview_dry_run {projects, events, filters?, match_prompt?, aggregate_ms?, quiet_start?, quiet_end?, quiet_policy?, timezone?}, '
-        + 'create {name, prompt, match_prompt?, projects, events, filters?, timezone?, aggregate_ms?, cooldown_ms?, quiet_start?, quiet_end?, quiet_policy?, max_triggers_per_day?, max_semantic_evals_per_day?, enabled?}, '
+        + 'describe_schema {events?}, list, preview_dry_run {projects, events, filters?, filter_script?, aggregate_ms?, quiet_start?, quiet_end?, quiet_policy?, timezone?}, '
+        + 'create {name, prompt, filter_script?, projects, events, filters?, timezone?, aggregate_ms?, cooldown_ms?, quiet_start?, quiet_end?, quiet_policy?, max_triggers_per_day?, max_script_error_escalations_per_day?, enabled?}, '
         + 'update {id, plus only changed fields}, pause {id}, resume {id}, delete {id}, history {id, limit?}. '
         + 'Write prompt as clear handling instructions for the read-only assistant callback (what to summarize, links to include, and when to call stay_silent).',
       parameters: {
@@ -260,7 +260,16 @@ function buildSubscriptionTool(forManagementAssistant: boolean) {
           id: { type: 'string', maxLength: 64, description: 'Subscription ID for update/pause/resume/delete/history.' },
           name: { type: 'string', maxLength: CHANNEL_EVENT_LIMITS.max_name_length },
           prompt: { type: 'string', maxLength: CHANNEL_EVENT_LIMITS.max_prompt_length },
-          match_prompt: { anyOf: [{ type: 'string', maxLength: CHANNEL_EVENT_LIMITS.max_match_prompt_length }, { type: 'null' }] },
+          filter_script: {
+            anyOf: [
+              {
+                type: 'string',
+                maxLength: CHANNEL_EVENT_LIMITS.max_filter_script_bytes,
+                description: 'Optional ES2020 JavaScript defining `function filter(event, helpers)` returning `{ decision: "ignore" | "match" | "unknown" | "error", reason: string, tags?: string[] }`. Runs in isolated QuickJS WASM sandbox (<= 16 KiB, 16 MiB RAM, 80 ms hard interrupt, zero I/O). Reference `event.data.changed_files` or add `// @requires pr.changed_files` to trigger on-demand PR file fetching.',
+              },
+              { type: 'null' },
+            ],
+          },
           projects: {
             type: 'array',
             minItems: 1,
@@ -286,7 +295,12 @@ function buildSubscriptionTool(forManagementAssistant: boolean) {
           quiet_end: { anyOf: [{ type: 'string', pattern: '^([01]\\d|2[0-3]):[0-5]\\d$' }, { type: 'null' }] },
           quiet_policy: { type: 'string', enum: ['defer', 'drop'] },
           max_triggers_per_day: { type: 'integer', minimum: CHANNEL_EVENT_LIMITS.min_triggers_per_day, maximum: CHANNEL_EVENT_LIMITS.max_triggers_per_day },
-          max_semantic_evals_per_day: { type: 'integer', minimum: CHANNEL_EVENT_LIMITS.min_semantic_evals_per_day, maximum: CHANNEL_EVENT_LIMITS.max_semantic_evals_per_day },
+          max_script_error_escalations_per_day: {
+            type: 'integer',
+            minimum: CHANNEL_EVENT_LIMITS.min_script_error_escalations_per_day,
+            maximum: CHANNEL_EVENT_LIMITS.max_script_error_escalations_per_day,
+            description: 'Daily cap on waking the assistant for distinct filter_script errors before circuit-breaking (default 5).',
+          },
           enabled: { type: 'boolean' },
           limit: { type: 'integer', minimum: 1, maximum: 100 },
         },
@@ -299,3 +313,49 @@ function buildSubscriptionTool(forManagementAssistant: boolean) {
 
 export const groupConversationSubscriptionTool = buildSubscriptionTool(false);
 export const managementConversationSubscriptionTool = buildSubscriptionTool(true);
+
+export const eventFilterScriptAssistName = 'event_filter_script_assist';
+
+/**
+ * Strict read-only + controlled-proposal tool offered ONLY during read-only Feishu event subscription callback turns.
+ * Prevents prompt injection from mutating subscriptions directly while allowing the assistant to inspect canonical
+ * Event JSON Schemas, verify a proposed script patch via 7-day dry-run, and emit a Feishu confirmation card that
+ * requires a real authorized human click to apply.
+ */
+export const eventFilterScriptAssistTool = {
+  type: 'function' as const,
+  function: {
+    name: eventFilterScriptAssistName,
+    description:
+      'Read-only helper available during event subscription callback turns (especially when filter_script returned "unknown" or "error"). '
+      + 'Never directly modifies any subscription. Actions: '
+      + '1) describe_schema {events?}: inspect exact Event JSON Schema (Draft 2020-12), helpers API, and examples. '
+      + '2) preview_dry_run {filter_script}: test a candidate filter_script against the last 7 days of recorded events for THIS subscription (zero LLM cost, returns before/after four-state comparison). '
+      + '3) propose_script_update {filter_script, summary}: send at most ONE interactive Feishu confirmation card with a controlled "应用更新后的筛选脚本" button so an authorized human maintainer can review the diff + 7-day dry-run comparison and click to apply.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['describe_schema', 'preview_dry_run', 'propose_script_update'] },
+        events: {
+          type: 'array',
+          minItems: 1,
+          maxItems: CHANNEL_EVENT_LIMITS.max_events_per_subscription,
+          items: { type: 'string', enum: [...CHANNEL_EVENT_TYPES] },
+          description: 'Optional event types to inspect for describe_schema (defaults to the current subscription events).',
+        },
+        filter_script: {
+          type: 'string',
+          maxLength: CHANNEL_EVENT_LIMITS.max_filter_script_bytes,
+          description: 'Candidate JavaScript filter_script defining function filter(event, helpers) for preview_dry_run or propose_script_update.',
+        },
+        summary: {
+          type: 'string',
+          maxLength: 300,
+          description: 'Concise Simplified Chinese summary of what this script update fixes or refines (required for propose_script_update).',
+        },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+  },
+};

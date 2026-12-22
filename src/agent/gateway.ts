@@ -109,11 +109,11 @@ async function modelRequest(input: ModelRequest): Promise<{ value: any; status: 
   // its trusted organization, else the assistant's own. The repository only carries the usage.
   const billedOnly = Boolean(task.onboarding) || !task.repository_id;
   // The current role grant, the model and whether the task row exists are read from PostgreSQL.
-  const usesBinding = (task.kind === 'channel.service' || task.kind === 'channel.topic_summary' || (task.kind === 'channel.event_filter' && task.service_role_id === groupAssistant)) && task.conversation_id;
+  const usesBinding = (task.kind === 'channel.service' || task.kind === 'channel.topic_summary') && task.conversation_id;
   const role = task.service_role_id && task.kind !== 'memory.consolidation' && (task.trusted_owner || !usesBinding)
     ? (await store.pg.sql`SELECT enabled,model_id FROM service_roles WHERE id=${String(task.service_role_id)}`)[0] : undefined;
   const current = await currentModelRow(store, task, model.id, role, Boolean(usesBinding), billedOnly);
-  if (!current) return stop('model_not_available', 'waiting_configuration', task.kind === 'memory.consolidation' ? '夜间记忆整理所选模型已被更换、删除或不再授权给当前范围。' : (task.kind === 'channel.service' || task.kind === 'channel.topic_summary' || (task.kind === 'channel.event_filter' && task.service_role_id === groupAssistant)) ? '本群聊助手的模型已被更换、删除或不再授权给这个项目。' : task.service_role_id ? '管理助手的模型已被更换、删除或不再授权给这个项目。' : '任务模型已被删除或撤销项目访问权限。');
+  if (!current) return stop('model_not_available', 'waiting_configuration', task.kind === 'memory.consolidation' ? '夜间记忆整理所选模型已被更换、删除或不再授权给当前范围。' : (task.kind === 'channel.service' || task.kind === 'channel.topic_summary') ? '本群聊助手的模型已被更换、删除或不再授权给这个项目。' : task.service_role_id ? '管理助手的模型已被更换、删除或不再授权给这个项目。' : '任务模型已被删除或撤销项目访问权限。');
   if (!current.api_key) return stop('model_not_configured', 'waiting_configuration', '固定模型的凭据已撤销；重新设置 Key 后可以继续。');
   const currentKey = String(store.secrets.open(current.api_key, `model:${current.id}`).value || '');
   if (Number(current.version) !== model.version || String(current.api_url) !== model.url || String(current.model_name) !== model.model)

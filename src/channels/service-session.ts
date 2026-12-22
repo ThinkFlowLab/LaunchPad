@@ -37,7 +37,7 @@ import { staySilent, staySilentName, staySilentTool } from '../service-roles/sta
 import { directMention, type TurnMessages } from './turn-messages.js';
 import type { ChannelMembers } from './members.js';
 import { conversationScheduleName, type ChannelSchedules } from './schedules.js';
-import { conversationSubscriptionName } from './event-catalog.js';
+import { conversationSubscriptionName, eventFilterScriptAssistName } from './event-catalog.js';
 import type { ChannelEventSubscriptions } from './event-subscriptions.js';
 import { makeReadSkillTool, parseStoredServiceSkillIds, readSkill, readSkillName, resolveServiceRoleSkills } from '../service-roles/skills.js';
 import { materializeSkillSet, NATIVE_SKILL_HARNESSES, resolveSkillStoreRoot, serviceSkillScope } from '../roles/skill-store.js';
@@ -77,6 +77,7 @@ export const READ_ONLY_GROUP_SUBSCRIPTION_TOOLS: ReadonlySet<string> = new Set([
   'management_query',
   readSkillName,
   feishuCardToolName,
+  eventFilterScriptAssistName,
   ...ownTaskNames,
 ]);
 
@@ -142,7 +143,7 @@ const compactTask = (t: Json): Json => {
  * the outbox id; timer and task-result turns omit it (#1367, #1544). */
 export interface ServiceTurn { chat: Row; binding: Row; source_message: string; event?: ChannelEvent; request: string; allowSilence: boolean;
   schedule?: { name: string; guard: () => Promise<void> };
-  eventSubscription?: { subscription_id: string; delivery_id: string; name: string; readOnly: true; guard: () => Promise<void> };
+  eventSubscription?: { subscription_id: string; delivery_id: string; name: string; readOnly: true; guard: () => Promise<void>; scriptAssist?: (args: Json) => Promise<Json> };
   taskResult?: { event_id: number; task_id: string; repository: string; guard: () => Promise<void>; requester?: { id: string; tenant: string } };
   stage?: (message: { turn_id: string; fence: string; text: string; sequence: number; reply_target?: ResolvedReplyTarget }) => Promise<string> }
 /** One group chat turn of a bound service role: its own model, budget and usage ledger, tools limited to the binding's scope. */
@@ -446,6 +447,7 @@ export class ChannelServiceSessions {
       .filter(t => offered(permissions(), t.function.name)
         && (!readOnlyTurn || READ_ONLY_GROUP_SUBSCRIPTION_TOOLS.has(t.function.name))
         && (t.function.name !== conversationSubscriptionName || !!this.eventSubscriptions)
+        && (t.function.name !== eventFilterScriptAssistName || (readOnlyTurn && !!turn.eventSubscription?.scriptAssist))
         && (!systemCallback || t.function.name !== sendMessageName)
         && (t.function.name !== replyTargetToolName || !!replyTargetTurn)
         && (t.function.name !== readSkillName || (!nativeServiceSkills() && !!activeReadSkillTool))
@@ -474,6 +476,7 @@ export class ChannelServiceSessions {
       if (!serviceTools.some(t => t.function.name === name) || !offered(permissions(), name)
         || (readOnlyTurn && !READ_ONLY_GROUP_SUBSCRIPTION_TOOLS.has(name))
         || (name === conversationSubscriptionName && !this.eventSubscriptions)
+        || (name === eventFilterScriptAssistName && (!readOnlyTurn || !turn.eventSubscription?.scriptAssist || !!ownTaskId))
         || (systemCallback && name === sendMessageName)
         || (name === webSearchName && !webSearch)
         || (name === webReadName && !webRead)
@@ -642,6 +645,7 @@ export class ChannelServiceSessions {
         if (ownTaskNames.includes(name)) return ownHost ? await this.own.invoke(name, input, ownHost) : { error: 'tool_not_allowed' };
         if (name === conversationScheduleName) return this.schedules ? this.schedules.conversation(chat.id, { binding: binding.id }, input) : { error: 'tool_not_allowed' };
         if (name === conversationSubscriptionName) return this.eventSubscriptions ? this.eventSubscriptions.conversation(chat.id, { binding: binding.id }, input) : { error: 'tool_not_allowed' };
+        if (name === eventFilterScriptAssistName) return turn.eventSubscription?.scriptAssist ? turn.eventSubscription.scriptAssist(input) : { error: 'tool_not_allowed' };
         return await tasks(name, input, key);
         };
         const out = await runTool();

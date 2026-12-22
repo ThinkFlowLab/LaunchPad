@@ -8,7 +8,7 @@ const reauthorize='你的 GitHub 授权已失效（可能已在 GitHub 上撤销
 // not use and a context over the request limit are different failures with different fixes (#333). Assistant turns have no
 // step limit since #435: they end with an answer, a stop or a loss of authorization.
 const modelFault=/^(model_unavailable|model_http_|model_authentication_failed|model_not_available|model_not_configured|model_key_missing|model_configuration_changed|task_models_)/;
-const outputFault=/^(management_model_invalid|service_model_invalid|own_task_model_invalid|model_response_invalid|model_response_too_large|conversation_reply_invalid|semantic_judge_invalid_response)$/;
+const outputFault=/^(management_model_invalid|service_model_invalid|own_task_model_invalid|model_response_invalid|model_response_too_large|conversation_reply_invalid)$/;
 const contextFault=/^(agent_context_too_large|model_request_invalid)$/;
 const speakerInputFault=/^(channel_resource_too_large|channel_image_model_unsupported|channel_image_model_limit|channel_image_format_unsupported|channel_binary_requires_computer)$/;
 const turnControlFault=/conversation_source_changed|channel_service_binding|channel_sensitive_message|channel_source_message|channel_schedule_changed|channel_schedule_run_inactive|channel_event_delivery_inactive|channel_stopped/;
@@ -60,7 +60,7 @@ function managementFailureZh(code:string):string {
   if(code==='channel_application_tenant_forbidden')return'这个飞书机器人属于一个 GitHub 组织，经它只能使用你在该组织内的权限，而你在该组织还没有可访问的项目。请改用其他机器人，或请组织管理员为你授权。';
   if(code==='channel_event_project_out_of_scope')return '所选仓库不在当前会话允许订阅的项目范围内，请确认仓库名或当前权限后重试。';
   if(code==='channel_event_project_wildcard_forbidden')return '事件订阅必须指定明确的项目列表，不支持通配符或全平台订阅。';
-  if(code==='channel_event_semantic_filter_unavailable')return '当前版本暂未启用语义精筛条件（match_prompt），请先使用结构化过滤条件。';
+  if(code==='channel_event_filter_script_invalid')return '筛选脚本语法无效、未定义 function filter(event, helpers) 或超出 16 KiB 限制，请检查后重试。';
   if(code==='principal_inactive')return '当前关联的平台账户已停用，请联系管理员处理。';
   if(code==='external_binding_required')return '当前飞书身份尚未有效绑定，请在私聊发送任意消息或「绑定」获取绑定入口。';
   if(/forbidden|scope|required.*permission/.test(code))return '当前账户或会话没有访问此对象或执行此操作的权限，请检查身份与权限。';

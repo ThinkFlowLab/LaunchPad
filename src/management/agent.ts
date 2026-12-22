@@ -34,7 +34,7 @@ import { feishuSendMessageTool, sendMessageName, sendMessageTool, stageMessage, 
 import { staySilent, staySilentName, staySilentTool } from '../service-roles/stay-silent.js';
 import type { TurnMessages } from '../channels/turn-messages.js';
 import { conversationScheduleName, conversationScheduleTool, groupScheduleName, groupScheduleTool } from '../channels/schedules.js';
-import { conversationSubscriptionName, managementConversationSubscriptionTool } from '../channels/event-catalog.js';
+import { conversationSubscriptionName, eventFilterScriptAssistName, eventFilterScriptAssistTool, managementConversationSubscriptionTool } from '../channels/event-catalog.js';
 import { RepositoryOnboarding, onboardingRepositoryOf, startRepositoryName, startRepositoryTool } from './onboarding.js';
 import { startRequestsName, startRequestsTool } from './onboarding-requests.js';
 import { makeReadSkillTool, parseStoredServiceSkillIds, readSkill, readSkillName, resolveServiceRoleSkills } from '../service-roles/skills.js';
@@ -95,6 +95,7 @@ export const READ_ONLY_MANAGEMENT_SUBSCRIPTION_TOOLS:ReadonlySet<string>=new Set
   LIST_OPEN_PULL_REQUESTS_TOOL_NAME,
   readSkillName,
   feishuCardToolName,
+  eventFilterScriptAssistName,
   ...ownTaskNames,
 ]);
 /** Conversation transport state is separate from business tasks. Submitted commands outlive the browser connection. */
@@ -487,7 +488,7 @@ export class ManagementAgent {
   }
   /** `timer` marks a message sent by one of the user's chat timers (#330); `eventSubscription` marks a strict read-only event subscription callback (#159).
    * `origin` is supplied by the trusted server caller, never by the client, and is persisted as origin_kind. */
-  async send(base:ActorContext,conversationId:string,input:Json,options:{timer?:boolean;eventSubscription?:boolean;origin?:'web'|'feishu'|'timer'}={}):Promise<Json>{
+  async send(base:ActorContext,conversationId:string,input:Json,options:{timer?:boolean;eventSubscription?:boolean;eventScriptAssist?:(args:Json)=>Promise<Json>;origin?:'web'|'feishu'|'timer'}={}):Promise<Json>{
     const boardContextSchema=obj({
       project_id:{...str,maxLength:64},
       extension_slug:{anyOf:[{type:'null'},{...str,maxLength:32}]},
@@ -555,15 +556,15 @@ export class ManagementAgent {
     if(!inserted.length)return (await replay())!;
     await messagesChanged(this.store,[id]);
     if(deferred)return {id,state:'queued'};
-    this.start(base,actor,id,conversationId,input,!!options.timer,false,!!options.eventSubscription);
+    this.start(base,actor,id,conversationId,input,!!options.timer,false,!!options.eventSubscription,options.eventScriptAssist);
     return {id,state:'pending'};
   }
-  private start(base:ActorContext,actor:ActorContext,id:string,conversationId:string,input:Json,timer:boolean,resumed=false,eventSubscription=false){
+  private start(base:ActorContext,actor:ActorContext,id:string,conversationId:string,input:Json,timer:boolean,resumed=false,eventSubscription=false,eventScriptAssist?:(args:Json)=>Promise<Json>){
     const controller=new AbortController();
     // A process/database shutdown may prevent the terminal event from committing; restart marks that row interrupted.
     // The turn starts once the caller of send has resumed and recorded what the message belongs to (a channel's inbox row,
     // which the turn's incoming messages look up): send is awaited, so its caller continues only after its own microtasks.
-    const work=new Promise<void>(resolve=>setImmediate(resolve)).then(()=>this.run(base,actor,id,conversationId,input,controller.signal,timer,resumed,eventSubscription)).catch(()=>{}).finally(()=>{
+    const work=new Promise<void>(resolve=>setImmediate(resolve)).then(()=>this.run(base,actor,id,conversationId,input,controller.signal,timer,resumed,eventSubscription,eventScriptAssist)).catch(()=>{}).finally(()=>{
       this.active.delete(id);managementTurnStates(this.store).forget(id);
       // A web message kept by a safe shutdown that waited for this one continues now (#1463).
       if(safeShutdown.pausing)return;
@@ -647,7 +648,7 @@ export class ManagementAgent {
       this.active.get(message)?.controller.abort();sshAccess.reconcile();secretAccess.reconcile();
     }return {id:message,state:(await sql`SELECT state FROM management_messages WHERE id=${message}`)[0]!.state};
   }
-  private async run(base:ActorContext,actor:ActorContext,id:string,conversation:string,input:Json,signal:AbortSignal,timer=false,resumed=false,eventSubscription=false):Promise<void>{
+  private async run(base:ActorContext,actor:ActorContext,id:string,conversation:string,input:Json,signal:AbortSignal,timer=false,resumed=false,eventSubscription=false,eventScriptAssist?:(args:Json)=>Promise<Json>):Promise<void>{
     const readOnly=eventSubscription;
     const backgroundTurn=timer||eventSubscription;
     // The synchronous checks below read the message's state from memory, as this process writes it (start() forgets it).
@@ -892,7 +893,7 @@ export class ManagementAgent {
     // Web page reading whenever the deployment has a reader, on the same terms as search.
     const readService=webReadService();
     const webRead=!readOnly&&readService?new WebReadTurn({service:readService,owner:'person:'+actor.principal_id,signal,redact:value=>publicContent(value,configuredRedactor(this.store))}):null;
-    const rawTools=[readToolResult,...managementTools,...offeredProjectToolTools,...(permitsManagement(permissions(),'project.update',true)?[startRepositoryTool]:[]),...(deciding?[startRequestsTool]:[]),...(schedules?[conversationScheduleTool]:[]),...(groupTimers?[groupScheduleTool]:[]),...(subscriptions?[managementConversationSubscriptionTool]:[]),...ownTaskTools,...serviceRepositoryTools,...(canCheckout()?[checkoutRepositoryTool]:[]),...(nativeServiceSkills||!activeReadSkillTool?[]:[activeReadSkillTool]),...(cardTurn?[makeFeishuCardTool(!!replyTarget)]:[]),...(personalMergeTurn?[preparePersonalPrMergeTool]:[]),...(replyTarget?[replyTargetTool]:[]),...(permitsTool(permissions(),'github_write')?[scopedGithubWriteTool]:[]),...(computerOffered?assistantComputerTools:[]),...(media?mediaTools.filter(t=>computerOffered||!computerMediaTools.has(t.function.name)):[]),...(attachmentsOffered?attachmentTools:[]),...(feedbackEnabled?[submitFeedbackTool]:[]),...(webSearch?[webSearchTool]:[]),...(webRead?[webReadTool]:[]),...(backgroundTurn?[]:[replyTarget?feishuSendMessageTool:sendMessageTool])];
+    const rawTools=[readToolResult,...managementTools,...offeredProjectToolTools,...(permitsManagement(permissions(),'project.update',true)?[startRepositoryTool]:[]),...(deciding?[startRequestsTool]:[]),...(schedules?[conversationScheduleTool]:[]),...(groupTimers?[groupScheduleTool]:[]),...(subscriptions?[managementConversationSubscriptionTool]:[]),...(readOnly&&eventScriptAssist?[eventFilterScriptAssistTool]:[]),...ownTaskTools,...serviceRepositoryTools,...(canCheckout()?[checkoutRepositoryTool]:[]),...(nativeServiceSkills||!activeReadSkillTool?[]:[activeReadSkillTool]),...(cardTurn?[makeFeishuCardTool(!!replyTarget)]:[]),...(personalMergeTurn?[preparePersonalPrMergeTool]:[]),...(replyTarget?[replyTargetTool]:[]),...(permitsTool(permissions(),'github_write')?[scopedGithubWriteTool]:[]),...(computerOffered?assistantComputerTools:[]),...(media?mediaTools.filter(t=>computerOffered||!computerMediaTools.has(t.function.name)):[]),...(attachmentsOffered?attachmentTools:[]),...(feedbackEnabled?[submitFeedbackTool]:[]),...(webSearch?[webSearchTool]:[]),...(webRead?[webReadTool]:[]),...(backgroundTurn?[]:[replyTarget?feishuSendMessageTool:sendMessageTool])];
     const tools=readOnly?rawTools.filter(t=>READ_ONLY_MANAGEMENT_SUBSCRIPTION_TOOLS.has(t.function.name)):rawTools;
     // Only a timer or event subscription turn may end silently, and only through stay_silent (#489); own tasks never get the tool.
     const turnTools=backgroundTurn?[...tools,staySilentTool]:tools;let silence:string|undefined;
@@ -1025,6 +1026,7 @@ export class ManagementAgent {
         else if(name===conversationScheduleName){if(!schedules)fail(403,'tool_not_allowed');result=await schedules!(args);}
         else if(name===groupScheduleName){if(!groupTimers)fail(403,'tool_not_allowed');validate(groupScheduleTool.function.parameters,args);result=await groupTimers!(args);}
         else if(name===conversationSubscriptionName){if(!subscriptions)fail(403,'tool_not_allowed');result=await subscriptions!(args);}
+        else if(name===eventFilterScriptAssistName){if(!readOnly||!eventScriptAssist||ownTaskId)fail(403,'tool_not_allowed');result=await eventScriptAssist!(args);}
         else if(name===startRequestsName){if(!deciding)fail(403,'tool_not_allowed');validate(startRequestsTool.function.parameters,args);result=await requests.tool(actor,args);}
         else if(projectToolsAssistantNames.includes(name)){
           const projectTools=this.service.projectTools;
@@ -1125,7 +1127,7 @@ export class ManagementAgent {
             // inherits private profile context, but keeps the fixed default presentation policy (zh-CN, standard).
             const defaultOwnPresentation = defaultPresentationInstruction();
             ownHost={owner:{service_role_id:managementAssistant,kind:'management',owner_id:conversation,principal_id:actor.principal_id,fence:String(actor.authorization_revision)},
-              system:baseSystem+'\n\n'+defaultOwnPresentation,tools:()=>tools.filter(t=>t.function.name!==feishuCardToolName&&t.function.name!==replyTargetToolName&&t.function.name!==PREPARE_PERSONAL_PR_MERGE_TOOL_NAME),execute,check:guard,redact:value=>redactor.text(value),
+              system:baseSystem+'\n\n'+defaultOwnPresentation,tools:()=>tools.filter(t=>t.function.name!==feishuCardToolName&&t.function.name!==replyTargetToolName&&t.function.name!==PREPARE_PERSONAL_PR_MERGE_TOOL_NAME&&t.function.name!==eventFilterScriptAssistName),execute,check:guard,redact:value=>redactor.text(value),
               run:async input=>serviceHarnessTurn({...turnSpec,system:input.system,prompt:input.prompt,tools:input.tools,guard:input.check,
                 ...(!readOnly&&computerOffered?{
                   assistantSsh:{...managementSshProvider,subject:managementSshProvider.subject+':own:'+input.scope,verify:input.check,live:()=>managementSshProvider.live()&&!ownTaskStopped(this.store,input.scope)},

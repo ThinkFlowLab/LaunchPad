@@ -1,4 +1,5 @@
 import { sshTargetsApi } from './projects/ssh-targets.js';
+import { describeEventSchemas, EVENT_SURFACES, type EventSurface } from './events/index.js';
 import { personalMeApi } from './personal-delegates/api.js';
 import { PersonalDelegateEngine, type PersonalDelegateEngineOptions } from './personal-delegates/runner.js';
 import { beginWorkingAppDelegateOAuth, completeWorkingAppDelegateOAuth, isDelegateOAuthState } from './personal-delegates/auth.js';
@@ -796,6 +797,19 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       } finally {
         if (timer) clearTimeout(timer);
       }
+    }
+    // Canonical Event JSON Schema registry (shared across Feishu subscriptions, project triggers, and personal delegates).
+    if (path === '/api/events/schemas' && method === 'GET') {
+      const surfaceRaw = url.searchParams.get('surface');
+      const surface = surfaceRaw && (EVENT_SURFACES as readonly string[]).includes(surfaceRaw)
+        ? (surfaceRaw as EventSurface)
+        : undefined;
+      if (surfaceRaw && !surface) return fail(400, 'invalid_field', 'surface');
+      const rawEvents = url.searchParams.get('events');
+      const eventTypes = rawEvents ? rawEvents.split(',').map(s => s.trim()).filter(Boolean) : undefined;
+      const includeExamples = url.searchParams.get('examples') !== '0';
+      respond(res, 200, describeEventSchemas({ surface, event_types: eventTypes, include_examples: includeExamples }));
+      return;
     }
     // #78: /api/me/profile is the owner's private presentation, served by profileApi in the guarded
     // dispatch chain below. The personal-delegates console routes take every other /api/me/* path.

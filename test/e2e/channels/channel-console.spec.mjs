@@ -534,15 +534,6 @@ test('Feishu conversation event subscriptions support deep link, 7-day semantic 
     );
     await f.h.store.pg.sql`UPDATE channel_event_cursor SET sequence = COALESCE((SELECT MAX(id) FROM channel_event_feed), 0) WHERE id = 1`;
 
-    // Script Stage 2 semantic judge model response for preview_dry_run.
-    f.modelState.respond = async (_body, res) => {
-      res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({
-        choices: [{ message: { role: 'assistant', content: '{"match":true,"reason":"命中核心 L3 UI E2E 定时巡检失败"}' } }],
-        usage: { prompt_tokens: 40, completion_tokens: 18 },
-      }));
-    };
-
     await page.setViewportSize({ width: 1440, height: 1000 });
     await login(page, f, '#/identity/feishu');
     // Both personal and group binding cards expose the 事件订阅 deep link.
@@ -565,7 +556,9 @@ test('Feishu conversation event subscriptions support deep link, 7-day semantic 
     await eventsField.getByLabel('Actions 工作流完成（workflow_run.completed）', { exact: true }).check();
     await eventsField.getByLabel('平台任务需人工处理（task.needs_human）', { exact: true }).check();
     await form.getByLabel('助手处理提示词（强制只读唤醒）', { exact: true }).fill('汇总失败根因与已建 Issue/PR 链接；若仅为瞬时抖动则调用 stay_silent。');
-    await form.getByLabel('Stage 2 语义精筛条件（可选，复用本会话现有模型）', { exact: true }).fill('仅当涉及核心 L3 UI E2E 主流程失败时触发。');
+    await form.getByLabel('筛选脚本（可选，QuickJS WASM 沙箱）', { exact: true }).fill(
+      'function filter(event, helpers) { return helpers.glob(event.data.display_title || "", "L3 UI E2E*", true) ? { decision: "match", reason: "命中核心 L3 UI E2E 定时巡检失败" } : { decision: "ignore", reason: "非 L3 巡检" }; }',
+    );
 
     const stage1 = form.getByTestId('event-sub-stage1-filters');
     await stage1.locator('> summary').click();
@@ -573,13 +566,13 @@ test('Feishu conversation event subscriptions support deep link, 7-day semantic 
     await stage1.getByLabel('工作流/作业结论（逗号分隔）', { exact: true }).fill('failure');
     await stage1.getByLabel('排除 AI 任务自动派发的工作流运行（保留人工与定时巡检补跑）', { exact: true }).check();
 
-    // Run 7-day dry-run preview (Stage 1 + Stage 2 semantic evaluation).
+    // Run 7-day dry-run preview (Stage 1 + QuickJS WASM four-state filter_script, 0 LLM cost).
     await form.getByTestId('event-sub-preview-btn').click();
     const preview = form.getByTestId('event-subscription-preview');
     await expect(preview).toBeVisible();
     await expect(preview).toContainText('扫描近 7 天事件 2 条');
-    await expect(preview).toContainText('Stage 1 命中 1 条');
-    await expect(preview).toContainText('Stage 2 语义判定 1 条（命中 1 / 过滤 0）');
+    await expect(preview).toContainText('基础过滤命中 1 条');
+    await expect(preview).toContainText('筛选脚本评估 1 条（命中 1 / 忽略 0 / 未知 0 / 报错 0）');
     await expect(preview).toContainText('命中核心 L3 UI E2E 定时巡检失败');
     await expect(preview.getByRole('link', { name: 'L3 UI E2E Nightly' })).toHaveAttribute(
       'href',
@@ -592,20 +585,20 @@ test('Feishu conversation event subscriptions support deep link, 7-day semantic 
     await expect(card).toBeVisible();
     await expect(card).toContainText('生效中 · L3 UI E2E 失败监控');
     await expect(card).toContainText('只读唤醒');
-    await expect(card).toContainText('语义精筛');
+    await expect(card).toContainText('筛选脚本');
     await expect(card).toContainText('运行名: L3 UI E2E*');
     await expect(card).toContainText('排除 AI 自身派发');
 
-    const saved = await channelGet(f.h.store, 'SELECT id, kind, state, has_semantic_filter, write_policy, revision FROM channel_event_subscriptions WHERE chat_id=?', group.id);
-    expect({ kind: saved.kind, state: saved.state, has_semantic_filter: Number(saved.has_semantic_filter), write_policy: saved.write_policy, revision: Number(saved.revision) })
-      .toEqual({ kind: 'group', state: 'active', has_semantic_filter: 1, write_policy: 'read_only', revision: 1 });
+    const saved = await channelGet(f.h.store, 'SELECT id, kind, state, filter_script, write_policy, revision FROM channel_event_subscriptions WHERE chat_id=?', group.id);
+    expect({ kind: saved.kind, state: saved.state, has_script: Boolean(saved.filter_script), write_policy: saved.write_policy, revision: Number(saved.revision) })
+      .toEqual({ kind: 'group', state: 'active', has_script: true, write_policy: 'read_only', revision: 1 });
 
     // Seed one delivery record and verify the inline history drawer renders it cleanly.
     await channelRun(
       f.h.store,
       `INSERT INTO channel_event_deliveries
-        (id, subscription_id, chat_id, project_id, event_type, dedup_key, event_payload, state, reason, subscription_revision, deliver_after, attempts, day, created_at, updated_at)
-       VALUES ('del_e2e_1', ?, ?, '101', 'workflow_run.completed', 'wf:9001:1', ?, 'delivered', 'semantic:命中核心 L3 UI E2E 定时巡检失败', 1, ?, 1, 20261219, ?, ?)`,
+        (id, subscription_id, chat_id, project_id, event_type, dedup_key, event_payload, state, reason, script_decision, script_reason, subscription_revision, deliver_after, attempts, day, created_at, updated_at)
+       VALUES ('del_e2e_1', ?, ?, '101', 'workflow_run.completed', 'wf:9001:1', ?, 'delivered', 'script_unknown:待确认的新失败类型', 'unknown', '待确认的新失败类型', 1, ?, 1, 20261219, ?, ?)`,
       saved.id,
       group.id,
       JSON.stringify({
@@ -621,7 +614,7 @@ test('Feishu conversation event subscriptions support deep link, 7-day semantic 
     const history = card.getByTestId('event-subscription-history');
     await expect(history).toBeVisible();
     await expect(history).toContainText('已发送消息');
-    await expect(history).toContainText('语义命中：命中核心 L3 UI E2E 定时巡检失败');
+    await expect(history).toContainText('脚本未知交助手：待确认的新失败类型');
     await expect(history.getByRole('link', { name: 'L3 UI E2E Nightly' })).toBeVisible();
 
     // Pause, edit, and verify layout has zero horizontal overflow at both desktop and phone widths.
@@ -632,13 +625,13 @@ test('Feishu conversation event subscriptions support deep link, 7-day semantic 
     await panel.getByRole('article', { name: '事件订阅 L3 UI E2E 失败监控' }).getByRole('button', { name: '编辑', exact: true }).click();
     await expect(form.getByLabel('订阅名称', { exact: true })).toHaveValue('L3 UI E2E 失败监控');
     await form.getByLabel('订阅名称', { exact: true }).fill('L3 UI E2E 监控（已更新）');
-    await form.getByLabel('Stage 2 语义精筛条件（可选，复用本会话现有模型）', { exact: true }).fill('');
+    await form.getByLabel('筛选脚本（可选，QuickJS WASM 沙箱）', { exact: true }).fill('');
     await form.getByLabel('保存后立即生效', { exact: true }).check();
     await form.getByTestId('event-sub-submit-btn').click();
     const updatedCard = panel.getByRole('article', { name: '事件订阅 L3 UI E2E 监控（已更新）' });
     await expect(updatedCard).toContainText('生效中 · L3 UI E2E 监控（已更新）');
-    await expect(updatedCard).not.toContainText('语义精筛');
-    expect(Number((await channelGet(f.h.store, 'SELECT has_semantic_filter FROM channel_event_subscriptions WHERE id=?', saved.id)).has_semantic_filter)).toBe(0);
+    await expect(updatedCard).not.toContainText('筛选脚本');
+    expect((await channelGet(f.h.store, 'SELECT filter_script FROM channel_event_subscriptions WHERE id=?', saved.id)).filter_script).toBeNull();
 
     for (const width of [1440, 390]) {
       await page.setViewportSize({ width, height: 900 });

@@ -23,6 +23,7 @@ export const codeActions: Record<string,string> = {
   plan_first_confirmation:'方案触发高风险确认检查点，任务在等待人工确认、调整或取消方案；确认前不会修改代码、推送分支或产生外部状态变更。',
   plan_first_timeout:'方案确认等待已超过 30 分钟，任务转为需人工决定；请通过 `POST /api/tasks/:id/plan-first` 确认、调整或取消方案（控制台详情页操作按钮尚未接线），任务不会自动继续。',
   plan_first_cancelled:'任务已按人工取消方案的决定结束，无需处理。',
+  script_error_circuit_open:'事件筛选脚本当日报错升级次数已达上限，已熔断停止因脚本异常自动唤醒助手；请检查报错行号与事件 JSON Schema 并修复筛选脚本。',
   task_coordination_pending:'协调上下文已变化，读取通知并记录处理意见后重新提交给独立 QA；旧验收不会认证新上下文。',
   acp_not_configured:'ACP 外部后端已下线；请在项目「角色」页改用 Pi、Claude Code 或 Codex 并保存配置后重试。',
   acp_configuration_invalid:'ACP 外部后端已下线；请在项目「角色」页改用 Pi、Claude Code 或 Codex 并保存配置后重试。',

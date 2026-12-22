@@ -53,7 +53,12 @@ export class ChannelApi {
     if (schedule && !schedule[2] && method === 'PATCH') return this.service.schedules.update(actor, schedule[1]!, input);
     if (schedule && !schedule[2] && method === 'DELETE') return this.service.schedules.remove(actor, schedule[1]!, input);
     if (schedule && schedule[2] && method === 'POST') return this.service.schedules.runNow(actor, schedule[1]!, input);
-    // Conversation-scoped Feishu event subscriptions (#159).
+    // Conversation-scoped Feishu event subscriptions (#159) & canonical Event JSON Schema registry.
+    if (path === '/api/channels/event-schemas' && method === 'GET') {
+      const rawEvents = url.searchParams.get('events');
+      const eventList = rawEvents ? rawEvents.split(',').map(s => s.trim()).filter(Boolean) : null;
+      return this.service.eventSubscriptions.describeSchemas(eventList);
+    }
     const eventSubs = /^\/api\/channels\/chats\/([a-f0-9]{48})\/event-subscriptions(\/preview)?$/.exec(path);
     if (eventSubs && !eventSubs[2] && method === 'GET') return this.service.eventSubscriptions.list(actor, eventSubs[1]!);
     if (eventSubs && !eventSubs[2] && method === 'POST') return this.service.eventSubscriptions.create(actor, eventSubs[1]!, input);
@@ -433,7 +438,7 @@ export class ChannelApi {
             }
             await channelRun(store, "UPDATE channel_schedules SET state='paused',reason='connector_deleted',revision=revision+1,updated_at=? WHERE chat_id=? AND state='active'", now, chatId);
             await channelRun(store, "UPDATE channel_event_subscriptions SET state='paused',reason='connector_deleted',revision=revision+1,updated_at=? WHERE chat_id=? AND state='active'", now, chatId);
-            await channelRun(store, "UPDATE channel_event_deliveries SET state='suppressed',reason='connector_deleted',updated_at=? WHERE chat_id=? AND state IN ('pending_semantic','pending')", now, chatId);
+            await channelRun(store, "UPDATE channel_event_deliveries SET state='suppressed',reason='connector_deleted',updated_at=? WHERE chat_id=? AND state='pending'", now, chatId);
             await channelRun(store, "UPDATE channel_sync_jobs SET state='paused',lease_token=NULL,lease_until=0,last_error='connector_deleted' WHERE chat_id=?", chatId);
             await clearChatTopicSummaries(store, chatId);
             await channelRun(store, "UPDATE channel_chats SET state=CASE WHEN state='active' THEN 'connector_deleted' ELSE state END,context_revision=context_revision+1 WHERE id=?", chatId);

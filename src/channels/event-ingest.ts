@@ -2,6 +2,8 @@ import { findScheduleGuardFallbackByRunId } from '../actions/schedule-guard-stor
 import { Redactor } from '../agent/common.js';
 import { configuredRedactor, publicContent, publicText } from '../core/redaction.js';
 import { digest, type Json } from '../core/security.js';
+import { pruneScriptErrorBuckets } from '../events/escalation.js';
+import { detectScriptDataDependencies } from '../events/schemas.js';
 import { GitHub, revokeInstallationToken } from '../github/client.js';
 import type { Row, Store } from '../storage/database.js';
 import { taskInput } from '../storage/payloads.js';
@@ -147,7 +149,7 @@ export async function recordChannelEvent(store: Store, event: ChannelNormalizedE
 }
 
 async function needsPrPathFetch(store: Store, projectId: string, eventType: ChannelEventType): Promise<boolean> {
-  const rows = await store.pg.sql`SELECT filters, projects, events FROM channel_event_subscriptions WHERE state='active'`;
+  const rows = await store.pg.sql`SELECT filters, filter_script, projects, events FROM channel_event_subscriptions WHERE state='active'`;
   for (const row of rows) {
     try {
       const projects = JSON.parse(String(row.projects)) as string[];
@@ -156,6 +158,9 @@ async function needsPrPathFetch(store: Store, projectId: string, eventType: Chan
       if (!Array.isArray(events) || !events.includes(eventType)) continue;
       const filters = JSON.parse(String(row.filters)) as Record<string, unknown>;
       if (Array.isArray(filters?.path_patterns) && filters.path_patterns.length > 0) return true;
+      if (typeof row.filter_script === 'string' && detectScriptDataDependencies(row.filter_script).includes('pr.changed_files')) {
+        return true;
+      }
     } catch {
       continue;
     }
@@ -962,17 +967,19 @@ export async function processPendingTaskChannelEvents(
   return emitted;
 }
 
-/** Bounded housekeeping: prunes expired feed events, processed task queue rows, and aged delivery records. */
+/** Bounded housekeeping: prunes expired feed events, processed task queue rows, aged error buckets/proposals, and aged delivery records. */
 export async function pruneChannelEventHistory(store: Store, nowMs = Date.now()): Promise<void> {
   const feedCutoff = nowMs - CHANNEL_EVENT_LIMITS.feed_retention_ms;
   const queueCutoff = nowMs - 7 * 86_400_000;
   const deliveryCutoff = nowMs - CHANNEL_EVENT_LIMITS.delivery_retention_ms;
   await store.pg.sql`DELETE FROM channel_event_feed WHERE created_at < ${feedCutoff}`;
   await store.pg.sql`DELETE FROM channel_event_task_queue WHERE state <> 'pending' AND created_at < ${queueCutoff}`;
-  await store.pg.sql`DELETE FROM channel_event_semantic_usage WHERE updated_at < ${deliveryCutoff}`;
+  await pruneScriptErrorBuckets(store, nowMs, CHANNEL_EVENT_LIMITS.delivery_retention_ms);
+  await store.pg.sql`UPDATE channel_event_script_proposals SET status='expired' WHERE status='pending' AND expires_at <= ${nowMs}`;
+  await store.pg.sql`DELETE FROM channel_event_script_proposals WHERE created_at < ${deliveryCutoff}`;
   await store.pg.sql`DELETE FROM channel_event_deliveries d
     WHERE d.created_at < ${deliveryCutoff}
-      AND d.state NOT IN ('pending_semantic', 'pending', 'running')
+      AND d.state NOT IN ('pending', 'running')
       AND d.id NOT IN (
         SELECT keep.id FROM channel_event_deliveries keep
         WHERE keep.subscription_id = d.subscription_id

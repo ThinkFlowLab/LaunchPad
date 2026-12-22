@@ -1,9 +1,9 @@
-// Conversation-scoped GitHub & platform event subscriptions (#159): Stage 1 deterministic filters + optional Stage 2
-// lightweight semantic filter (reusing this chat's existing model) + Stage 3 strict read-only assistant callback.
+// Conversation-scoped GitHub & platform event subscriptions (#159): Stage 1 deterministic filters + optional
+// QuickJS WASM executable filter_script (four-state ignore/match/unknown/error) + strict read-only assistant callback.
 const eventSubStates = { active: '生效中', paused: '已暂停', deleted: '已删除' };
 const eventDeliveryStates = {
-  pending_semantic: ['待语义判定', 'info'],
-  filtered_semantic: ['语义未命中', ''],
+  filtered_script: ['脚本已忽略', ''],
+  filtered_semantic: ['历史语义过滤', ''],
   pending: ['待触发', 'info'],
   batched: ['已合并触发', 'info'],
   running: ['助手处理中', 'info'],
@@ -46,15 +46,13 @@ const eventSubErrors = {
   channel_event_quiet_policy_invalid: '静默时段策略仅支持延后汇总或静默期丢弃。',
   channel_event_aggregate_invalid: '聚合窗口须在 0 到 3600 秒之间。',
   channel_event_cooldown_invalid: '冷却时间须在 0 到 86400 秒之间。',
-  channel_event_quota_invalid: '每日触发上限须为 1–100，每日语义判定上限须为 1–200。',
-  channel_event_semantic_filter_unavailable: '当前部署暂未启用 Stage 2 语义精筛。',
+  channel_event_quota_invalid: '每日触发上限须为 1–100，每日脚本错误升级上限须为 1–20。',
+  channel_event_filter_script_invalid: '筛选脚本语法无效、未定义 function filter(event, helpers) 或超出 16 KiB 上限，请检查后重试。',
   channel_event_delivery_interrupted: '服务重启时中断',
   channel_event_delivery_inactive: '本次投递已结束或已取消',
   channel_event_delivery_failed: '助手处理事件失败',
-  semantic_judge_invalid_response: '语义判定模型返回格式无效，已按安全策略跳过',
-  semantic_budget_exceeded: '已达当日语义判定预算上限',
-  semantic_no_match: '语义精筛未命中',
-  semantic_preview_aborted: '语义试跑已中止',
+  script_error_folded: '相同脚本错误指纹已折叠（未重复唤醒助手）',
+  script_error_circuit_open: '已达当日脚本错误升级上限，已熔断停止自动唤醒',
   daily_quota_exceeded: '已达当日触发次数上限',
   cooldown_active: '冷却时间内已抑制',
   quiet_dropped: '静默时段内已按策略丢弃',
@@ -78,7 +76,9 @@ function eventSubError(value) {
 function eventSubReasonText(reason) {
   const raw = String(reason ?? '');
   if (!raw) return '';
-  if (raw.startsWith('semantic:')) return '语义命中：' + raw.slice('semantic:'.length);
+  if (raw.startsWith('script_unknown:')) return '脚本未知交助手：' + raw.slice('script_unknown:'.length);
+  if (raw.startsWith('script_error:')) return '脚本报错交助手：' + raw.slice('script_error:'.length);
+  if (raw.startsWith('semantic:')) return '历史语义命中：' + raw.slice('semantic:'.length);
   return eventSubError(raw);
 }
 function eventSubCsv(raw) {
@@ -140,7 +140,7 @@ async function channelEventSubscriptions(chatId) {
 
   const load = async () => {
     box.replaceChildren(
-      note('订阅 GitHub 与 LaunchPad 平台事件：先经 Stage 1 确定性粗筛，可选经 Stage 2 轻量语义精筛（复用本会话现有模型），命中后统一在强制只读模式下唤醒本会话助手分析汇报或保持静默，不提供直发模板模式。'),
+      note('订阅 GitHub 与 LaunchPad 平台事件：先经基础结构化粗筛，可选运行独立 QuickJS WASM 筛选脚本（四态 ignore/match/unknown/error，零 LLM 成本拦截噪声），命中或未知/报错后统一在强制只读模式下唤醒本会话助手分析汇报或保持静默。'),
     );
     let data;
     try {
@@ -174,8 +174,8 @@ async function channelEventSubscriptions(chatId) {
         element('span', eventSubStates[s.state] || s.state, 'feishu-binding-badge ' + (s.state === 'active' ? 'feishu-binding-badge-success' : 'feishu-binding-badge-muted')),
         element('span', '只读唤醒', 'feishu-binding-badge feishu-binding-badge-info'),
       );
-      if (s.has_semantic_filter || s.match_prompt) {
-        titleRow.append(element('span', '语义精筛', 'feishu-binding-badge feishu-binding-badge-warning'));
+      if (s.has_filter_script || s.filter_script) {
+        titleRow.append(element('span', '筛选脚本', 'feishu-binding-badge feishu-binding-badge-warning'));
       }
       row.append(titleRow);
 
@@ -193,8 +193,8 @@ async function channelEventSubscriptions(chatId) {
         '冷却 ' + eventSubDuration(s.cooldown_ms),
         `每日触发上限 ${s.max_triggers_per_day} 次`,
       ];
-      if (s.has_semantic_filter || s.match_prompt) {
-        guardrailParts.push(`每日语义上限 ${s.max_semantic_evals_per_day} 次`);
+      if (s.has_filter_script || s.filter_script) {
+        guardrailParts.push(`脚本错误每日升级上限 ${s.max_script_error_escalations_per_day ?? 5} 次`);
       }
       if (s.quiet_start && s.quiet_end) {
         guardrailParts.push(`静默 ${s.quiet_start}–${s.quiet_end}（${s.quiet_policy === 'drop' ? '丢弃' : '延后'}，${s.timezone}）`);
@@ -205,7 +205,7 @@ async function channelEventSubscriptions(chatId) {
       row.append(note(guardrailParts.join(' · ')));
 
       row.append(element('p', '处理提示词：' + s.prompt));
-      if (s.match_prompt) row.append(note('Stage 2 语义判定条件：' + s.match_prompt));
+      if (s.filter_script) row.append(note('筛选脚本：已配置（' + s.filter_script.length + ' 字符）'));
 
       const latest = Array.isArray(s.deliveries) ? s.deliveries[0] : null;
       if (latest) {
@@ -378,17 +378,16 @@ async function channelEventSubscriptions(chatId) {
     prompt.placeholder = '例如：汇总失败根因、关联 Issue/PR 链接；若仅为已知临时抖动且无需人工介入，请调用 stay_silent。';
     form.append(field('助手处理提示词（强制只读唤醒）', prompt));
 
-    const matchPrompt = document.createElement('textarea');
-    matchPrompt.name = 'event_sub_match_prompt_' + chatId;
-    matchPrompt.value = '';
-    matchPrompt.rows = 2;
-    matchPrompt.maxLength = 2000;
-    matchPrompt.placeholder = '可选：留空则仅用 Stage 1 规则过滤；例如：仅当改动涉及认证授权、数据库迁移或核心主流程失败时触发。';
-    form.append(field('Stage 2 语义精筛条件（可选，复用本会话现有模型）', matchPrompt));
+    const filterScript = document.createElement('textarea');
+    filterScript.name = 'event_sub_filter_script_' + chatId;
+    filterScript.value = '';
+    filterScript.rows = 6;
+    filterScript.placeholder = '可选：纯 JavaScript（ES2020+，QuickJS WASM 沙箱），定义 function filter(event, helpers) 返回 { decision: "ignore"|"match"|"unknown"|"error", reason: "..." }。留空则仅按基础过滤条件触发。';
+    form.append(field('筛选脚本（可选，QuickJS WASM 沙箱）', filterScript));
 
-    const maxSemantic = channelField(form, '每日语义判定上限（1–200）', 'event_sub_max_semantic_' + chatId, '50', 'number');
-    maxSemantic.min = '1';
-    maxSemantic.max = '200';
+    const maxScriptErrors = channelField(form, '每日脚本错误升级上限（1–20）', 'event_sub_max_script_errors_' + chatId, '5', 'number');
+    maxScriptErrors.min = '1';
+    maxScriptErrors.max = '20';
 
     // Stage 1 deterministic filters (collapsible so basic subscriptions stay compact).
     const stage1Details = element('details', '', 'feishu-guide-details');
@@ -509,16 +508,16 @@ async function channelEventSubscriptions(chatId) {
         quiet_end: qe || null,
         quiet_policy: quietPolicy.value || 'defer',
         max_triggers_per_day: Number(maxTriggers.value || 20),
-        max_semantic_evals_per_day: Number(maxSemantic.value || 50),
+        max_script_error_escalations_per_day: Number(maxScriptErrors.value || 5),
       };
     };
 
     const buildSpec = () => {
-      const mp = String(matchPrompt.value || '').trim();
+      const fs = String(filterScript.value || '').trim();
       return {
         name: String(name.value || '').trim(),
         prompt: String(prompt.value || '').trim(),
-        match_prompt: mp || null,
+        filter_script: fs ? String(filterScript.value) : null,
         projects: selectedProjects(),
         events: selectedEvents(),
         filters: buildFilters(),
@@ -533,8 +532,8 @@ async function channelEventSubscriptions(chatId) {
       cancelBtn.hidden = true;
       name.value = '';
       prompt.value = '';
-      matchPrompt.value = '';
-      maxSemantic.value = '50';
+      filterScript.value = '';
+      maxScriptErrors.value = '5';
       for (const p of projectChecks) p.input.checked = availableProjects.length === 1;
       for (const e of eventChecks) e.input.checked = false;
       for (const ctrl of [fWorkflow, fRunName, fJobName, fBranch, fBaseBranch, fConclusions, fTriggerEvents, fTaskSources,
@@ -560,8 +559,8 @@ async function channelEventSubscriptions(chatId) {
       cancelBtn.hidden = false;
       name.value = s.name || '';
       prompt.value = s.prompt || '';
-      matchPrompt.value = s.match_prompt || '';
-      maxSemantic.value = String(s.max_semantic_evals_per_day ?? 50);
+      filterScript.value = s.filter_script || '';
+      maxScriptErrors.value = String(s.max_script_error_escalations_per_day ?? 5);
       const selectedSet = new Set(Array.isArray(s.project_ids) ? s.project_ids : []);
       for (const p of projectChecks) p.input.checked = selectedSet.has(p.id);
       const eventSet = new Set(Array.isArray(s.events) ? s.events : []);
@@ -617,26 +616,27 @@ async function channelEventSubscriptions(chatId) {
       previewBox.hidden = false;
       previewBox.replaceChildren(note('正在试跑近 7 天历史事件…'));
       try {
-        const mp = String(matchPrompt.value || '').trim();
+        const fs = String(filterScript.value || '').trim();
         const result = await api('/api/channels/chats/' + chatId + '/event-subscriptions/preview', 'POST', {
           projects,
           events,
           filters: buildFilters(),
-          match_prompt: mp || null,
+          filter_script: fs ? String(filterScript.value) : null,
           ...buildTimingAndBudgets(),
         });
         previewBox.replaceChildren();
         const summaryParts = [
           `扫描近 ${result.window_days || 7} 天事件 ${result.scanned_events} 条${result.truncated ? '（已达 500 条扫描上限）' : ''}`,
-          `Stage 1 命中 ${result.stage1_matched} 条`,
+          `基础过滤命中 ${result.stage1_matched} 条`,
         ];
-        if (result.semantic_evaluated !== undefined) {
+        if (result.script_counts) {
+          const c = result.script_counts;
           summaryParts.push(
-            `Stage 2 语义判定 ${result.semantic_evaluated} 条（命中 ${result.semantic_matched} / 过滤 ${result.semantic_filtered}${result.semantic_errors ? ` / 异常 ${result.semantic_errors}` : ''}）`,
+            `筛选脚本评估 ${result.script_evaluated} 条（命中 ${c.match} / 忽略 ${c.ignore} / 未知 ${c.unknown} / 报错 ${c.error}）`,
           );
         }
         if (result.quiet_dropped) summaryParts.push(`静默丢弃 ${result.quiet_dropped} 条`);
-        summaryParts.push(`预计触发 ${result.estimated_triggers} 次${result.semantic_sampled ? '（按样本推算）' : ''}`);
+        summaryParts.push(`预计触发 ${result.estimated_triggers} 次`);
         previewBox.append(element('strong', '近 7 天试跑结果'), note(summaryParts.join(' · ')));
 
         if (Array.isArray(result.warnings) && result.warnings.length) {
@@ -647,6 +647,12 @@ async function channelEventSubscriptions(chatId) {
         if (samples.length) {
           const sampleList = element('div', '', 'channel-event-sample-list');
           const tz = zone.value.trim() || 'Asia/Shanghai';
+          const decisionMeta = {
+            match: ['脚本命中', 'feishu-binding-badge-success'],
+            ignore: ['脚本忽略', 'feishu-binding-badge-muted'],
+            unknown: ['脚本未知（交助手）', 'feishu-binding-badge-warning'],
+            error: ['脚本报错', 'feishu-binding-badge-warning'],
+          };
           for (const item of samples) {
             const entry = element('div', '', 'channel-event-sample-item');
             const head = element('div', '', 'channel-event-history-head');
@@ -654,10 +660,9 @@ async function channelEventSubscriptions(chatId) {
               element('strong', eventLabelMap.get(item.event_type) || item.event_type),
               element('span', `${item.repository || item.project_id} · ${scheduleTime(item.created_at, tz)}`, 'muted'),
             );
-            if (Object.hasOwn(item, 'semantic_match')) {
-              const semLabel = item.semantic_match === true ? '语义命中' : item.semantic_match === false ? '语义未命中' : '语义判定异常';
-              const semTone = item.semantic_match === true ? 'feishu-binding-badge-success' : item.semantic_match === false ? 'feishu-binding-badge-muted' : 'feishu-binding-badge-warning';
-              head.append(element('span', semLabel, 'feishu-binding-badge ' + semTone));
+            if (item.script_decision) {
+              const [label, tone] = decisionMeta[item.script_decision] || [item.script_decision, 'feishu-binding-badge-muted'];
+              head.append(element('span', label, 'feishu-binding-badge ' + tone));
             }
             entry.append(head);
             const titleText = item.title || item.dedup_key;
@@ -666,8 +671,9 @@ async function channelEventSubscriptions(chatId) {
               titleLine.append(item.html_url ? channelLink(item.html_url, String(titleText)) : element('span', String(titleText)));
               entry.append(titleLine);
             }
-            if (item.semantic_reason) {
-              entry.append(note('语义依据：' + (item.semantic_match === null ? eventSubError(item.semantic_reason) : item.semantic_reason)));
+            if (item.script_reason) {
+              const lineHint = item.script_error_line != null ? `（第 ${item.script_error_line} 行）` : '';
+              entry.append(note(`脚本说明${lineHint}：${item.script_reason}`));
             }
             sampleList.append(entry);
           }

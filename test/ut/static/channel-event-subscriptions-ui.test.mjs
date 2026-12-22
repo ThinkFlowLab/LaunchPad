@@ -17,7 +17,9 @@ const CATALOG = [
   { type: 'board_data.uploaded', category: 'platform', label: '看板数据已上传' },
 ];
 
-test('channel event subscriptions UI maps error/reason copy, renders cards/history, previews 7-day dry-run, and edits/deletes', async () => {
+const SAMPLE_SCRIPT = 'function filter(event, helpers) { return { decision: "match", reason: "命中核心 L3 UI E2E" }; }';
+
+test('channel event subscriptions UI maps error/reason copy, renders cards/history, previews 7-day four-state dry-run, and edits/deletes', async () => {
   const requests = [];
   const createdAt = Date.UTC(2026, 11, 18, 8, 30, 0); // 2026-12-18 16:30:00 Asia/Shanghai
   let subscriptions = [
@@ -27,8 +29,8 @@ test('channel event subscriptions UI maps error/reason copy, renders cards/histo
       kind: 'group',
       name: 'L3 UI E2E 失败告警',
       prompt: '汇报失败根因和关联 Issue/PR 链接。',
-      match_prompt: '仅当涉及主流程 UI E2E 失败时触发',
-      has_semantic_filter: true,
+      filter_script: SAMPLE_SCRIPT,
+      has_filter_script: true,
       projects: [{ id: '101', full_name: 'acme/app' }],
       project_ids: ['101'],
       project_names: ['acme/app'],
@@ -46,7 +48,7 @@ test('channel event subscriptions UI maps error/reason copy, renders cards/histo
       quiet_end: '08:00',
       quiet_policy: 'defer',
       max_triggers_per_day: 15,
-      max_semantic_evals_per_day: 40,
+      max_script_error_escalations_per_day: 6,
       write_policy: 'read_only',
       state: 'active',
       reason: null,
@@ -55,7 +57,7 @@ test('channel event subscriptions UI maps error/reason copy, renders cards/histo
         id: 'del-latest',
         event_type: 'workflow_run.completed',
         state: 'delivered',
-        reason: 'semantic:主流程页面渲染失败',
+        reason: 'script_unknown:待确认的新失败类型',
         error: null,
         created_at: createdAt,
       }],
@@ -67,8 +69,8 @@ test('channel event subscriptions UI maps error/reason copy, renders cards/histo
       kind: 'group',
       name: '看板数据同步',
       prompt: '检查数据完整性，正常则 stay_silent。',
-      match_prompt: null,
-      has_semantic_filter: false,
+      filter_script: null,
+      has_filter_script: false,
       projects: [{ id: '102', full_name: 'acme/docs' }],
       project_ids: ['102'],
       project_names: ['acme/docs'],
@@ -81,7 +83,7 @@ test('channel event subscriptions UI maps error/reason copy, renders cards/histo
       quiet_end: null,
       quiet_policy: 'defer',
       max_triggers_per_day: 20,
-      max_semantic_evals_per_day: 50,
+      max_script_error_escalations_per_day: 5,
       write_policy: 'read_only',
       state: 'paused',
       reason: 'authority_revoked',
@@ -116,7 +118,7 @@ test('channel event subscriptions UI maps error/reason copy, renders cards/histo
             event_type: 'workflow_run.completed',
             dedup_key: 'run:9001',
             state: 'delivered',
-            reason: 'semantic:L3 主流程断言失败',
+            reason: 'script_unknown:待确认的新失败类型',
             error: null,
             title: 'L3 UI E2E Nightly #9001',
             html_url: 'https://github.com/acme/app/actions/runs/9001',
@@ -127,7 +129,7 @@ test('channel event subscriptions UI maps error/reason copy, renders cards/histo
             repository: 'acme/app',
             event_type: 'workflow_run.completed',
             dedup_key: 'run:9002',
-            state: 'filtered_semantic',
+            state: 'filtered_script',
             reason: '仅为文档拼写检查',
             error: null,
             title: 'L3 UI E2E Docs #9002',
@@ -140,7 +142,7 @@ test('channel event subscriptions UI maps error/reason copy, renders cards/histo
             event_type: 'task.needs_human',
             dedup_key: 'task:55',
             state: 'suppressed',
-            reason: 'semantic_budget_exceeded',
+            reason: 'script_error_circuit_open',
             error: null,
             title: '排查失败',
             html_url: null,
@@ -155,16 +157,12 @@ test('channel event subscriptions UI maps error/reason copy, renders cards/histo
         scanned_events: 42,
         truncated: true,
         stage1_matched: 6,
-        semantic_evaluated: 4,
-        semantic_matched: 2,
-        semantic_filtered: 1,
-        semantic_errors: 1,
-        semantic_sampled: true,
+        script_evaluated: 6,
+        script_counts: { ignore: 2, match: 2, unknown: 1, error: 1 },
         quiet_dropped: 1,
         estimated_triggers: 3,
         warnings: [
           { code: 'webhook_event_missing', repository: 'acme/app', message: 'GitHub App 尚未订阅 workflow_run 事件。' },
-          { code: 'semantic_preview_truncated', message: '语义试跑因模型响应较慢已提前结束，仅基于已完成样本估算。' },
         ],
         sample_matches: [
           {
@@ -175,8 +173,8 @@ test('channel event subscriptions UI maps error/reason copy, renders cards/histo
             title: 'L3 UI E2E Nightly',
             html_url: 'https://github.com/acme/app/actions/runs/9001',
             created_at: createdAt,
-            semantic_match: true,
-            semantic_reason: '核心主流程失败',
+            script_decision: 'match',
+            script_reason: '核心主流程失败',
           },
           {
             event_type: 'workflow_run.completed',
@@ -186,8 +184,9 @@ test('channel event subscriptions UI maps error/reason copy, renders cards/histo
             title: 'L3 UI E2E Flake',
             html_url: null,
             created_at: createdAt - 30_000,
-            semantic_match: null,
-            semantic_reason: 'semantic_judge_invalid_response',
+            script_decision: 'error',
+            script_reason: 'TypeError: cannot read property',
+            script_error_line: 4,
           },
         ],
       }];
@@ -210,13 +209,12 @@ test('channel event subscriptions UI maps error/reason copy, renders cards/histo
   page.run('confirmDialog = async () => globalThis.__confirmReply;');
   page.run('globalThis.__confirmReply = true;');
 
-  // Error copy, HTTP-prefixed error matching, reason formatting, filter summary, and duration helper.
   assert.equal(page.run("eventSubError('400 · channel_event_projects_required')"), '请至少显式勾选一个可访问的项目（不支持通配符）。');
   assert.equal(page.run("eventSubError('channel_event_project_wildcard_forbidden')"), '不支持通配符订阅，请显式选择具体项目。');
-  assert.equal(page.run("eventSubError('semantic_judge_invalid_response')"), '语义判定模型返回格式无效，已按安全策略跳过');
-  assert.equal(page.run("eventSubError('semantic_budget_exceeded')"), '已达当日语义判定预算上限');
+  assert.equal(page.run("eventSubError('script_error_folded')"), '相同脚本错误指纹已折叠（未重复唤醒助手）');
+  assert.equal(page.run("eventSubError('script_error_circuit_open')"), '已达当日脚本错误升级上限，已熔断停止自动唤醒');
   assert.equal(page.run("eventSubError('quiet_dropped')"), '静默时段内已按策略丢弃');
-  assert.equal(page.run("eventSubReasonText('semantic:涉及权限边界改动')"), '语义命中：涉及权限边界改动');
+  assert.equal(page.run("eventSubReasonText('script_unknown:待确认的新失败类型')"), '脚本未知交助手：待确认的新失败类型');
   assert.equal(page.run("eventSubDuration(0)"), '即时（0 秒）');
   assert.equal(page.run("eventSubDuration(120000)"), '2 分钟');
   assert.equal(page.run("eventSubDuration(45000)"), '45 秒');
@@ -229,18 +227,18 @@ test('channel event subscriptions UI maps error/reason copy, renders cards/histo
   const firstText = textOf(articles[0]);
   assert.match(firstText, /生效中 · L3 UI E2E 失败告警/);
   assert.match(firstText, /只读唤醒/);
-  assert.match(firstText, /语义精筛/);
+  assert.match(firstText, /筛选脚本/);
   assert.match(firstText, /项目：acme\/app/);
   assert.match(firstText, /运行名: L3 UI E2E\*/);
   assert.match(firstText, /排除 AI 自身派发/);
   assert.match(firstText, /任务来源: actions\.run_failed/);
-  assert.match(firstText, /聚合 2 分钟 · 冷却 5 分钟 · 每日触发上限 15 次 · 每日语义上限 40 次 · 静默 23:00–08:00（延后，Asia\/Shanghai）/);
-  assert.match(firstText, /语义命中：主流程页面渲染失败/);
+  assert.match(firstText, /聚合 2 分钟 · 冷却 5 分钟 · 每日触发上限 15 次 · 脚本错误每日升级上限 6 次 · 静默 23:00–08:00（延后，Asia\/Shanghai）/);
+  assert.match(firstText, /脚本未知交助手：待确认的新失败类型/);
 
   const secondText = textOf(articles[1]);
   assert.match(secondText, /已暂停 · 看板数据同步/);
   assert.match(secondText, /原因：项目权限或会话授权已变化，订阅已自动暂停/);
-  assert.doesNotMatch(secondText, /语义精筛/);
+  assert.doesNotMatch(secondText, /筛选脚本/);
 
   // History drawer toggles open, fetches deliveries, sanitizes unsafe URLs, and toggles closed.
   const histBtn = findAll(articles[0], n => n.tagName === 'BUTTON' && n.textContent === '投递记录')[0];
@@ -251,10 +249,10 @@ test('channel event subscriptions UI maps error/reason copy, renders cards/histo
   assert.equal(histBtn.textContent, '收起记录');
   const drawerText = textOf(drawer);
   assert.match(drawerText, /已发送消息/);
-  assert.match(drawerText, /语义未命中/);
+  assert.match(drawerText, /脚本已忽略/);
   assert.match(drawerText, /已抑制/);
-  assert.match(drawerText, /语义命中：L3 主流程断言失败/);
-  assert.match(drawerText, /已达当日语义判定预算上限/);
+  assert.match(drawerText, /脚本未知交助手：待确认的新失败类型/);
+  assert.match(drawerText, /已达当日脚本错误升级上限，已熔断停止自动唤醒/);
   const histLinks = findAll(drawer, n => n.tagName === 'A');
   assert.equal(histLinks.length, 1);
   assert.equal(histLinks[0].href, 'https://github.com/acme/app/actions/runs/9001');
@@ -279,18 +277,18 @@ test('channel event subscriptions UI maps error/reason copy, renders cards/histo
   assert.equal(previewBox.hidden, false);
   const previewText = textOf(previewBox);
   assert.match(previewText, /扫描近 7 天事件 42 条（已达 500 条扫描上限）/);
-  assert.match(previewText, /Stage 1 命中 6 条/);
-  assert.match(previewText, /Stage 2 语义判定 4 条（命中 2 \/ 过滤 1 \/ 异常 1）/);
+  assert.match(previewText, /基础过滤命中 6 条/);
+  assert.match(previewText, /筛选脚本评估 6 条（命中 2 \/ 忽略 2 \/ 未知 1 \/ 报错 1）/);
   assert.match(previewText, /静默丢弃 1 条/);
-  assert.match(previewText, /预计触发 3 次（按样本推算）/);
+  assert.match(previewText, /预计触发 3 次/);
   assert.match(previewText, /核心主流程失败/);
-  assert.match(previewText, /语义判定模型返回格式无效，已按安全策略跳过/);
+  assert.match(previewText, /第 4 行/);
   assert.match(previewText, /GitHub App 尚未订阅 workflow_run 事件/);
-  assert.match(previewText, /语义试跑因模型响应较慢已提前结束/);
 
   const previewReq = requests.find(r => r.path === '/api/channels/chats/chat-1/event-subscriptions/preview');
   assert.deepEqual(previewReq.body.projects, ['101']);
   assert.deepEqual(previewReq.body.events, ['workflow_run.completed', 'task.needs_human']);
+  assert.equal(previewReq.body.filter_script, SAMPLE_SCRIPT);
   assert.equal(previewReq.body.filters.workflow_run_name, 'L3 UI E2E*');
   assert.equal(previewReq.body.filters.exclude_bot_dispatched, true);
   assert.equal(previewReq.body.aggregate_ms, 120_000);
@@ -302,7 +300,8 @@ test('channel event subscriptions UI maps error/reason copy, renders cards/histo
   const patchReq = requests.find(r => r.method === 'PATCH' && r.path === '/api/channels/event-subscriptions/sub-1');
   assert.equal(patchReq.body.expected_revision, 2);
   assert.equal(patchReq.body.name, 'L3 UI E2E 失败告警');
-  assert.equal(patchReq.body.max_semantic_evals_per_day, 40);
+  assert.equal(patchReq.body.filter_script, SAMPLE_SCRIPT);
+  assert.equal(patchReq.body.max_script_error_escalations_per_day, 6);
 
   // Cancel confirmation leaves sub-2 intact; confirmed deletion sends DELETE with expected_revision.
   const latestArticles = findAll(box, n => n.tagName === 'ARTICLE');
@@ -346,8 +345,8 @@ test('channel event subscriptions UI hides form for read-only platform admin and
           kind: 'personal',
           name: '个人关注',
           prompt: '提醒我。',
-          match_prompt: null,
-          has_semantic_filter: false,
+          filter_script: null,
+          has_filter_script: false,
           projects: [{ id: '101', full_name: 'acme/app' }],
           project_ids: ['101'],
           project_names: ['acme/app'],
@@ -360,7 +359,7 @@ test('channel event subscriptions UI hides form for read-only platform admin and
           quiet_end: null,
           quiet_policy: 'defer',
           max_triggers_per_day: 20,
-          max_semantic_evals_per_day: 50,
+          max_script_error_escalations_per_day: 5,
           write_policy: 'read_only',
           state: 'active',
           reason: null,

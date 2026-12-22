@@ -27,7 +27,7 @@ test('matchGlob and matchPathGlob handle wildcards safely and accurately', () =>
   assert.equal(matchPathGlob('src/a/b.ts', 'src/*.ts'), false);
 });
 
-test('validateSubscriptionSpec rejects wildcards, invalid quiet windows, unknown filters, and gated match_prompt', () => {
+test('validateSubscriptionSpec rejects wildcards, invalid quiet windows, unknown filters, and oversized filter_script', () => {
   assert.throws(() => validateProjectSelectors([]), { code: 'channel_event_projects_required' });
   assert.throws(() => validateProjectSelectors(['*']), { code: 'channel_event_project_wildcard_forbidden' });
   assert.throws(() => validateProjectSelectors(['org/*']), { code: 'channel_event_project_wildcard_forbidden' });
@@ -55,25 +55,32 @@ test('validateSubscriptionSpec rejects wildcards, invalid quiet windows, unknown
 
   assert.throws(
     () => validateSubscriptionSpec(
-      { name: 'semantic', prompt: 'p', match_prompt: 'only checkout bugs', events: ['issue.opened'] },
+      { name: 'huge script', prompt: 'p', filter_script: 'a'.repeat(17 * 1024), events: ['issue.opened'] },
       ['101'],
-      { allowSemanticFilter: false },
     ),
-    { code: 'channel_event_semantic_filter_unavailable' },
+    { code: 'channel_event_filter_script_invalid' },
   );
 
-  const semanticValid = validateSubscriptionSpec(
+  assert.throws(
+    () => validateSubscriptionSpec(
+      { name: 'bad cap', prompt: 'p', events: ['issue.opened'], max_script_error_escalations_per_day: 99 },
+      ['101'],
+    ),
+    { code: 'channel_event_quota_invalid' },
+  );
+
+  const scriptValid = validateSubscriptionSpec(
     {
-      name: 'semantic default enabled',
+      name: 'script enabled',
       prompt: '总结核心回归',
-      match_prompt: '仅当涉及 OAuth 或登录回归时匹配',
+      filter_script: 'function filter(event) { return { decision: "match", reason: "ok" }; }',
       events: ['issue.opened'],
-      max_semantic_evals_per_day: 25,
+      max_script_error_escalations_per_day: 7,
     },
     ['101'],
   );
-  assert.equal(semanticValid.match_prompt, '仅当涉及 OAuth 或登录回归时匹配');
-  assert.equal(semanticValid.max_semantic_evals_per_day, 25);
+  assert.equal(scriptValid.filter_script, 'function filter(event) { return { decision: "match", reason: "ok" }; }');
+  assert.equal(scriptValid.max_script_error_escalations_per_day, 7);
 
   const valid = validateSubscriptionSpec(
     {
@@ -341,6 +348,30 @@ test('buildEventCallbackPrompt isolates untrusted event payloads and locks write
   assert.equal(envelope.truncated, true);
   assert.equal(envelope.batch_size, 20);
   assert.ok(Array.isArray(envelope.untrusted_event_data));
+
+  // When an event was escalated via unknown/error, callback prompt embeds current script + diagnostic + Event JSON Schema.
+  const escalatedPrompt = buildEventCallbackPrompt({
+    subscriptionName: '脚本演进测试',
+    subscriptionPrompt: '处理事件',
+    filterScript: 'function filter(event) { return { decision: "unknown", reason: "uncertain label" }; }',
+    timezone: 'Asia/Shanghai',
+    nowMs: Date.parse('2026-12-19T08:00:00Z'),
+    events: [{
+      event_type: 'issue.opened',
+      repository: 'org/repo',
+      dedup_key: 'issue:2:opened',
+      created_at: Date.parse('2026-12-19T07:59:00Z'),
+      payload: { title: 'Edge case issue' },
+      script_decision: 'unknown',
+      script_reason: 'uncertain label',
+      script_tags: ['triage'],
+    }],
+  });
+  assert.match(escalatedPrompt, /FILTER SCRIPT EVOLUTION NOTICE/);
+  assert.match(escalatedPrompt, /event_filter_script_assist/);
+  const escJson = JSON.parse(escalatedPrompt.slice(escalatedPrompt.indexOf('{')));
+  assert.equal(escJson.filter_script_context.escalated_events[0].decision, 'unknown');
+  assert.ok(escJson.filter_script_context.event_schemas.events.some(e => e.event_type === 'issue.opened'));
 });
 
 test('matchStage1 supports workflow glob patterns (* and ?) on workflow name, path, and basename', () => {

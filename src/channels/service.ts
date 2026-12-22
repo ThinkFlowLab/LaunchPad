@@ -27,6 +27,7 @@ import { ChannelServiceSessions } from './service-session.js';
 import { ChannelTopicSummarizer } from './topic-summaries.js';
 import { ChannelSchedules } from './schedules.js';
 import { ChannelEventSubscriptions } from './event-subscriptions.js';
+import { handleEventScriptProposalCardCallback, SCRIPT_PROPOSAL_CARD_PREFIX } from './event-script-proposals.js';
 import { handlePersonalMergeCardCallback } from '../personal-delegates/feishu-merge.js';
 import { deliveryWeeklyReportTargetError, getDeliveryWeeklyReportSettings } from '../pr-metrics/weekly-report-storage.js';
 import { currentRoleConfiguration } from '../roles/definition.js';
@@ -212,17 +213,7 @@ export class ChannelService {
     // the management assistant for the owner of the private chat its conversation belongs to and any manageable bound groups.
     this.serviceSessions.schedules = this.schedules;
     this.serviceSessions.eventSubscriptions = this.eventSubscriptions;
-    this.serviceSessions.deliverDirectCard = async (chat, card, idempotencyKey) => {
-      const c = await channelGet(store, 'SELECT * FROM channel_connectors WHERE id=? AND enabled=1', chat.connector_id);
-      if (!c) return fail(409, 'channel_connector_inactive');
-      const adapter = await this.adapter(c);
-      await adapter.send({
-        receive_id: String(chat.chat_id),
-        receive_id_type: 'chat_id',
-        content: card,
-        message_type: 'interactive',
-      }, idempotencyKey);
-    };
+    this.serviceSessions.deliverDirectCard = (chat, card, idempotencyKey) => this.deliverDirectCard(chat, card, idempotencyKey);
     // Tasks a group delegated are linked to it when created, and stop once that group may no longer delegate there.
     this.employees.bindingGuard = origin => this.serviceBindings.guardTask(origin);
     // Tasks the management assistant creates in a private chat report back to that chat (#844).
@@ -939,6 +930,18 @@ export class ChannelService {
     await this.readSource(String(chat.connector_id));
     return this.queueRichCard(this.chatEvent(chat), chat, staged, key, source, protection, owner, options);
   }
+  /** Sends a platform-managed interactive Card JSON 2.0 directly to a Feishu chat (e.g. merge/script confirmation). */
+  async deliverDirectCard(chat: Row, card: Json, idempotencyKey: string): Promise<void> {
+    const c = await channelGet(this.store, 'SELECT * FROM channel_connectors WHERE id=? AND enabled=1', chat.connector_id);
+    if (!c) return fail(409, 'channel_connector_inactive');
+    const adapter = await this.adapter(c);
+    await adapter.send({
+      receive_id: String(chat.chat_id),
+      receive_id_type: 'chat_id',
+      content: card,
+      message_type: 'interactive',
+    }, idempotencyKey);
+  }
   private async queueRichCard(e: ChannelEvent, chat: Row, staged: StagedFeishuCard, key: string, source: string, protection: Json, owner: { kind: 'personal' | 'group'; id: string; fence: string }, options?: { resources?: string[]; replyTarget?: ResolvedReplyTarget; footerNote?: string; consoleUrl?: string }): Promise<string> {
     const previous = await channelGet(this.store, 'SELECT id FROM channel_outbox WHERE idempotency_key=?', key);
     if (previous) return previous.id;
@@ -974,6 +977,17 @@ export class ChannelService {
         githubUrl: this.options.githubUrl,
         consoleOrigin: this.options.origin ?? null,
       });
+      const id = randomId();
+      await channelRun(this.store, "INSERT OR IGNORE INTO channel_inbox(id,connector_id,event_id,dedup_key,payload,state,created_at) VALUES(?,?,?,?,?,'completed',?)",
+        id, c.id, event.event_id, 'card:' + event.event_id, this.store.secrets.seal(event, 'channel-event:' + id), Date.now());
+      await channelRun(this.store, 'UPDATE channel_connectors SET last_received_at=?,last_error=NULL WHERE id=?', Date.now(), c.id);
+      return outcome;
+    }
+    if (action.card_id?.startsWith(SCRIPT_PROPOSAL_CARD_PREFIX) && (action.act === 'apply' || action.act === 'dismiss')) {
+      const previous = await this.findInboxDuplicate(String(c.id), event.event_id, 'card:' + event.event_id);
+      if (previous) return { toast: { type: 'info', content: '操作已处理' } };
+      const proposalId = action.card_id.slice(SCRIPT_PROPOSAL_CARD_PREFIX.length);
+      const outcome = await handleEventScriptProposalCardCallback(this, c, event, proposalId, action.act, this.options.clock?.() ?? Date.now());
       const id = randomId();
       await channelRun(this.store, "INSERT OR IGNORE INTO channel_inbox(id,connector_id,event_id,dedup_key,payload,state,created_at) VALUES(?,?,?,?,?,'completed',?)",
         id, c.id, event.event_id, 'card:' + event.event_id, this.store.secrets.seal(event, 'channel-event:' + id), Date.now());
@@ -2265,7 +2279,7 @@ export class ChannelService {
         coalesce((SELECT max(id) FROM channel_task_results)>(SELECT sequence FROM channel_result_cursor WHERE id=1), false) AS results,
         (coalesce((SELECT max(id) FROM channel_event_feed)>(SELECT sequence FROM channel_event_cursor WHERE id=1), false)
           OR EXISTS(SELECT 1 FROM channel_event_task_queue WHERE state='pending' AND next_attempt<=$1)
-          OR EXISTS(SELECT 1 FROM channel_event_deliveries WHERE (state='pending_semantic' AND (engine_owner IS NULL OR updated_at < $1 - 60000)) OR (state='pending' AND deliver_after<=$1))) AS event_subs,
+          OR EXISTS(SELECT 1 FROM channel_event_deliveries WHERE state='pending' AND deliver_after<=$1)) AS event_subs,
         ${checkSources ? sourcesFingerprint : 'NULL::text'} AS sources`, [now] as never) as unknown as { inbox: Row[] | string; outbox: boolean; reactions: boolean; results: boolean; event_subs: boolean; sources: string | null }[];
       if (checkSources && probe!.sources !== null && probe!.sources !== this.sourcesSeen) await this.loadSources(probe!.sources);
       if (probe!.reactions) void this.reactions.tick().catch(() => {});
