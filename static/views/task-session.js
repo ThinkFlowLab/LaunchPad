@@ -73,7 +73,7 @@ function computeTaskReturnLabel() {
     const isTaskList = proj.section === 'overview' && /^(tasks|active|queued|attention|all|completed)(?:[./]|$)/.test(item);
     const isIssues = proj.section === 'overview' && /^issues(?:[./]|$)/.test(item);
     const isPrs = proj.section === 'overview' && /^prs(?:[./]|$)/.test(item);
-    const viewName = isTaskList ? '任务视图' : isIssues ? 'Issue 进展' : isPrs ? 'PR 进展' : proj.section === 'overview' ? '角色视图' : '项目页';
+    const viewName = isTaskList ? '任务视图' : isIssues ? 'Issue 进展' : isPrs ? 'PR 进展' : proj.section === 'overview' ? '项目总览' : '项目页';
     return `返回 ${name} ${viewName}`;
   }
   if (typeof tab !== 'undefined') {

@@ -41,14 +41,16 @@ test('project defaults to collaboration workbench and switches cleanly to health
     await expect(page.locator('[data-workbench-view="health"]')).toHaveAttribute('aria-current','page');
     await expect(page.getByTestId('project-caretaking-overview')).toBeVisible();
 
-    // Switch to Role View (#952) via primary tab / footer quick link
-    await page.locator('.workbench-quick-links').getByRole('link',{name:'角色视图 →',exact:true}).click();
-    await expect(page).toHaveURL(/overview\/roles$/);
-    await expect(page.locator('.workbench-tabs [data-workbench-view="roles"]')).toHaveAttribute('aria-current','page');
+    // Switch to AI 团队 -> 角色池 (merged Role View) via footer quick link, toggle concurrency board, then open Task View
+    await page.locator('.workbench-quick-links').getByRole('link',{name:'角色池 →',exact:true}).click();
+    await expect(page).toHaveURL(/ai\/roles$/);
+    await expect(page.locator('#console-sidebar [aria-current=page]')).toHaveText('角色池');
+    await expect(page.locator('[data-role="manager"]')).toContainText('排队 12');
+    await page.getByTestId('ai-pool-view-board').click();
     await expect(page.getByTestId('project-role-board')).toBeVisible();
     await expect(page.locator('[data-role-row="manager"]')).toContainText('排队 12');
 
-    // Switch to Task View via Role View header link
+    // Switch to Task View via Role Pool summary bar link
     await page.locator('[data-workbench-view="tasks"]').click();
     await expect(page).toHaveURL(/overview\/tasks$/);
     await expect(metric(page,'all')).toHaveText('92');await expect(metric(page,'active')).toHaveText('2');
@@ -278,8 +280,9 @@ test('delivery tab opens on the public board card with no custom dashboard panel
     // A saved overview/ops link lands on the delivery tab instead of a not-found page.
     await login(page,h,password,'administrator','#/projects/101/overview/ops');
     const tabs=page.locator('.workbench-tabs [data-workbench-view]');
-    await expect(tabs).toHaveCount(5);
+    await expect(tabs).toHaveCount(4);
     await expect(page.locator('.workbench-tabs')).not.toContainText('现网指标');
+    await expect(page.locator('.workbench-tabs')).not.toContainText('角色视图');
     await expect(page.locator('[data-workbench-view="delivery"]')).toHaveAttribute('aria-current','page');
     await expect(page.getByTestId('project-delivery-metrics')).toBeVisible();
 

@@ -280,26 +280,52 @@ async function aiHistoryPage(id, params, start) {
 
 function aiRoleDetail(id, role, board) {
   const base = '#/projects/' + id;
+  const projectConcurrency = board.project?.task_concurrency ?? null;
+  const unsupportedQueue = Array.isArray(board.unsupported) && board.unsupported.includes('role_queue');
+  const cap = roleCapacityMeta(role, projectConcurrency);
+  const { activeRuns, delegatedRuns, readyList } = cap;
+
   const box = element('div', '', 'ai-profile');
   const head = element('div', '', 'ai-profile-head');
-  head.append(aiAvatar(role.role, role.name), aiCaption(role.name || role.role,
-    (roleDutyLabels[role.kind] || role.role) + ' · ' + (role.enabled ? '已启用' : '已停用')));
+  const headMeta = element('div', '', 'ai-profile-head-actions');
+  headMeta.append(badge(cap.text, cap.tone));
   if (board.can_edit) {
     const edit = element('a', '配置 Bot', 'button-link btn-secondary');
     edit.href = base + '/roles/' + encodeURIComponent(role.role);
-    head.append(edit);
+    headMeta.append(edit);
   }
+  head.append(
+    aiAvatar(role.role, role.name),
+    aiCaption(role.name || role.role, (roleDutyLabels[role.kind] || role.role) + ' · ' + (role.enabled ? '已启用' : '已停用')),
+    headMeta,
+  );
+
+  const capacityText = !role.enabled
+    ? '已停用'
+    : role.limit !== null
+      ? `${activeRuns.length} / ${role.limit}（角色限额）`
+      : Number.isFinite(projectConcurrency)
+        ? `${activeRuns.length} / ${projectConcurrency}（共享项目并发）`
+        : `${activeRuns.length}（未单独限制）`;
+
   const config = element('dl', '', 'ai-properties');
-  for (const [key, value] of [['执行后端', harnessName(role.harness)], ['模型', role.model || (['codex', 'claude_code'].includes(role.harness) ? '由后端管理' : '未配置')],
-    ['绑定技能', role.skill_count + ' 项']]) {
+  for (const [key, value] of [
+    ['执行后端', harnessName(role.harness)],
+    ['模型', role.model || (['codex', 'claude_code'].includes(role.harness) ? '由后端管理' : '未配置')],
+    ['并发容量', capacityText],
+    ['绑定技能', role.skill_count + ' 项'],
+  ]) {
     const pair = element('div');
     pair.append(element('dt', key), element('dd', value));
     config.append(pair);
   }
   box.append(head, element('p', roleConfigDuty(role.role, role.responsibility) || '尚未填写职责'), config);
-  const heading = (caption, link, label) => {
+
+  const heading = (caption, links) => {
     const line = element('div', '', 'ai-bar ai-section-title');
-    line.append(element('h3', caption), consoleLink(link, label));
+    const linkGroup = element('div', '', 'ai-section-links');
+    for (const [href, label] of links) linkGroup.append(consoleLink(href, label));
+    line.append(element('h3', caption), linkGroup);
     box.append(line);
   };
   const task = (entry, status) => {
@@ -308,40 +334,115 @@ function aiRoleDetail(id, role, board) {
     line.append(aiTaskButton(taskId, entry.summary || taskId), status);
     box.append(line);
   };
-  heading('当前任务', base + '/ai/running', '查看正在处理');
-  for (const row of role.running) task(row, aiStatus(row.delegated_active ? '已转交' : '执行中', 'info'));
-  for (const row of role.ready) task(row, aiStatus('排队中', 'warning'));
-  if (!role.running.length && !role.ready.length) box.append(element('p', '暂无当前任务', 'muted'));
+
+  heading('当前任务', [
+    [base + '/ai/running', '查看正在处理'],
+    [base + '/overview/tasks', '全部任务表'],
+  ]);
+  if (activeRuns.length > 0 || readyList.length > 0) {
+    const chipList = element('div', '', 'role-chip-list ai-profile-chips');
+    for (const run of activeRuns) chipList.append(renderRoleRunningChip(run));
+    readyList.forEach((item, idx) => chipList.append(renderRoleQueuedChip(item, idx)));
+    box.append(chipList);
+  }
+  if (delegatedRuns.length > 0) {
+    box.append(element('p', `已委派子角色推进中（${delegatedRuns.length} 项）`, 'muted ai-delegated-note'));
+    for (const row of delegatedRuns) task(row, aiStatus('已转交', 'info'));
+  }
+  if (!activeRuns.length && !delegatedRuns.length && !readyList.length) {
+    box.append(element('p', unsupportedQueue ? '暂无当前任务 · 多候选阶段策略，调度时确定归属' : '暂无当前任务', 'muted'));
+  } else if (!readyList.length && unsupportedQueue) {
+    box.append(element('p', '多候选阶段策略，调度时确定归属。', 'muted'));
+  }
   if (board.ready_more) box.append(element('p', '队列较长，仅展示部分排队任务。', 'muted'));
-  heading('最近执行', base + '/ai/history?days=all&role=' + encodeURIComponent(role.role), '全部记录');
-  for (const row of role.recent) task(row, aiResult(row.status));
-  if (!role.recent.length) box.append(element('p', '暂无历史任务', 'muted'));
+
+  heading('最近执行', [[base + '/ai/history?days=all&role=' + encodeURIComponent(role.role), '全部记录']]);
+  for (const row of role.recent || []) task(row, aiResult(row.status));
+  if (!(role.recent || []).length) box.append(element('p', '暂无历史任务', 'muted'));
   return box;
 }
 
-function aiRolePool(id, data, params, remember) {
-  const active = role => role.running.some(run => !run.delegated_active);
-  const queued = role => role.ready.length > 0;
+function aiRolePool(id, data, params, remember, { updatedAt = null, onRefresh = null, onSelectView = null, onInspectRole = null } = {}) {
+  const active = role => (role.running || []).some(run => !run.delegated_active);
+  const queued = role => (role.ready || []).length > 0;
+  const allRoles = data.roles || [];
+  const enabledRoles = allRoles.filter(r => r.enabled);
+  const projectConcurrency = data.project?.task_concurrency ?? null;
+  const unsupportedQueue = Array.isArray(data.unsupported) && data.unsupported.includes('role_queue');
+  const activeRoleCount = enabledRoles.filter(active).length;
+  const queuedTaskCount = data.project?.queued_tasks ?? 0;
+  const capacityWaitingCount = data.project?.capacity_waiting_tasks ?? 0;
+  const unattributedQueued = data.project?.unattributed_queued ?? 0;
+  const runningSlots = data.project?.running_tasks ?? 0;
+  const maxSlots = projectConcurrency ?? '—';
+
+  // Live project concurrency & queue status summary (merged from 项目总览 → 角色视图).
+  const summaryStrip = element('div', '', 'ai-pool-summary');
+  const summaryMain = element('div', '', 'ai-pool-summary-main');
+  const liveStats = element('div', '', 'workbench-live-stats');
+  liveStats.append(
+    element('span', `正在执行：${activeRoleCount} 个角色`, 'workbench-stat'),
+    element('span', capacityWaitingCount > 0
+      ? `排队中：${queuedTaskCount} 项（另 ${capacityWaitingCount} 项等并发名额）`
+      : `排队中：${queuedTaskCount} 项`, 'workbench-stat'),
+    element('span', `项目并发名额：${runningSlots} / ${maxSlots}`, 'workbench-stat'),
+  );
+  const roleStatus = element('p',
+    `共启用 ${enabledRoles.length} 个项目角色 · 角色并发限额${data.enforced ? '已启用' : '未单独限制（共享项目并发名额）'}${unattributedQueued > 0 ? ` · ${unattributedQueued} 项排队任务待调度确定角色` : ''}${updatedAt ? ` · 更新于 ${timestamp(updatedAt)}` : ''}`,
+    'muted workspace-role-status');
+  roleStatus.setAttribute('role', 'status');
+  summaryMain.append(liveStats, roleStatus);
+
+  const summaryActions = element('div', '', 'ai-pool-summary-actions');
+  if (typeof onRefresh === 'function') {
+    const refreshBtn = button('刷新', onRefresh, 'quiet');
+    refreshBtn.dataset.poolRefresh = '';
+    summaryActions.append(refreshBtn);
+  }
+  const tasksLink = element('a', '全部任务表 →', 'wb-section-link');
+  tasksLink.href = `#/projects/${id}/overview/tasks`;
+  tasksLink.dataset.workbenchView = 'tasks';
+  summaryActions.append(tasksLink);
+  const newTaskBtn = element('a', '+ 新建任务', 'button-link btn-primary workbench-new-task');
+  newTaskBtn.href = consolePageAddress('new-task', id);
+  newTaskBtn.hidden = data.can_write_tasks === false;
+  summaryActions.append(newTaskBtn);
+  summaryStrip.append(summaryMain, summaryActions);
+
   const groups = [
-    ['all', '全部', data.roles],
-    ['running', '执行中', data.roles.filter(active)],
-    ['queued', '有排队', data.roles.filter(queued)],
-    ['idle', '空闲', data.roles.filter(role => role.enabled && !active(role) && !queued(role))],
+    ['all', '全部', allRoles],
+    ['running', '执行中', allRoles.filter(active)],
+    ['queued', '有排队', allRoles.filter(queued)],
+    ['idle', '空闲', allRoles.filter(role => role.enabled && !active(role) && !queued(role))],
   ];
   const [group, , roles] = groups.find(([key]) => key === params.get('group')) || groups[0];
+  const viewMode = params.get('view') === 'board' ? 'board' : 'pool';
+
   const bar = element('div', '', 'ai-bar');
-  // A new load group starts with its own default Bot. Keep the selection on the current deep link.
+  // A new load group starts with its own default Bot while keeping the active view mode.
   const groupParams = new URLSearchParams(params);
   groupParams.delete('role');
   bar.append(aiFilters('角色负载', groups.map(([key, name, rows]) => [key, name, rows.length]), group, groupParams));
+
   const actions = element('div', '', 'ai-pool-actions');
+  const viewSwitch = element('div', '', 'ai-pool-view-switch');
+  viewSwitch.setAttribute('role', 'group');
+  viewSwitch.setAttribute('aria-label', '角色池视图切换');
+  for (const [mode, label, testId] of [['pool', '分栏详情', 'ai-pool-view-pool'], ['board', '并发总览', 'ai-pool-view-board']]) {
+    const btn = button(label, () => onSelectView?.(mode), 'quiet');
+    btn.dataset.poolView = mode;
+    btn.dataset.testid = testId;
+    btn.setAttribute('aria-pressed', String(viewMode === mode));
+    if (viewMode === mode) btn.classList.add('is-active');
+    viewSwitch.append(btn);
+  }
   const manager = element('a', 'Manager 提示词与规则', 'button-link btn-secondary');
   manager.href = '#/projects/' + id + '/roles?tab=manager';
   manager.dataset.testid = 'ai-pool-manager-link';
   const library = element('a', '技能库', 'button-link btn-secondary');
   library.href = '#/projects/' + id + '/roles?tab=library';
   library.dataset.testid = 'ai-pool-library-link';
-  actions.append(manager, library);
+  actions.append(viewSwitch, manager, library);
   if (data.can_edit) {
     const add = element('a', '新增 Bot', 'button-link btn-primary');
     add.href = '#/projects/' + id + '/roles?new=1';
@@ -349,30 +450,62 @@ function aiRolePool(id, data, params, remember) {
     actions.append(add);
   }
   bar.append(actions);
+
   const footer = element('div', '', 'ai-bar ai-pool-footer');
-  footer.append(element('p', '角色配置与技能绑定仅对本项目生效。', 'muted'));
+  const disabledHiddenCount = viewMode === 'board' ? roles.filter(r => !r.enabled).length : 0;
+  footer.append(element('p', disabledHiddenCount > 0
+    ? `角色配置与技能绑定仅对本项目生效；并发总览已隐藏 ${disabledHiddenCount} 个已停用角色，可在「分栏详情」查看。`
+    : '角色配置与技能绑定仅对本项目生效。', 'muted'));
   const overview = consoleLink('#/projects/' + id + '/roles', '全部角色与后端状态');
   overview.dataset.testid = 'ai-pool-all-roles';
   footer.append(overview);
-  if (!roles.length) return [bar, consoleState('暂无符合条件的 Bot', '可以切换其他负载状态查看。'), footer];
+
+  if (viewMode === 'board') {
+    const visibleRoles = roles.filter(r => r.enabled);
+    if (!visibleRoles.length) {
+      return [summaryStrip, bar, consoleState('暂无符合条件的启用角色', '可以切换其他负载状态或切回「分栏详情」查看。'), footer];
+    }
+    const roleTable = element('div', '', 'role-board-table');
+    roleTable.dataset.testid = 'project-role-board';
+    const roleHead = element('div', '', 'role-board-head');
+    roleHead.append(
+      element('span', '角色与执行后端'),
+      element('span', '状态 / 容量'),
+      element('span', '正在执行'),
+      element('span', '排队队列'),
+    );
+    const roleRows = element('div', '', 'role-board-rows');
+    roleRows.append(...visibleRoles.map(r => renderRoleBoardRow(r, unsupportedQueue, projectConcurrency, { onInspectRole })));
+    roleTable.append(roleHead, roleRows);
+    return [summaryStrip, bar, roleTable, footer];
+  }
+
+  if (!roles.length) return [summaryStrip, bar, consoleState('暂无符合条件的 Bot', '可以切换其他负载状态查看。'), footer];
   const selected = roles.find(r => r.role === params.get('role')) || roles.find(active) || roles[0];
   const split = aiSplit('项目 Bot', roles, selected, (row, role) => {
-    const count = role.running.filter(run => !run.delegated_active).length;
+    const cap = roleCapacityMeta(role, projectConcurrency);
     const status = element('span', '', 'ai-load');
-    if (count) status.append(aiStatus('执行中 ' + count, 'info'));
-    if (queued(role)) status.append(aiStatus('排队 ' + role.ready.length, 'warning'));
-    if (!status.childElementCount) status.append(aiStatus(role.enabled ? '空闲' : '已停用'));
+    status.append(aiStatus(cap.text, cap.tone));
+    const caption = aiCaption(role.name || role.role, (roleDutyLabels[role.kind] || role.role) + ' · ' + roleBackendModelText(role));
+    const livePreview = cap.activeRuns.length > 0
+      ? `${roleTaskRefLabel(cap.activeRuns[0])} ${clipText(cap.activeRuns[0].summary || (kindLabels[cap.activeRuns[0].kind] || cap.activeRuns[0].kind), 26)}`
+      : cap.delegatedRuns.length > 0
+        ? `已委派子角色推进中（${cap.delegatedRuns.length} 项）`
+        : cap.readyList.length > 0
+          ? `排队 ${roleTaskRefLabel(cap.readyList[0])}${cap.readyList[0].queue_reason === 'role_capacity' ? ' · 等并发名额' : ''}`
+          : '';
+    if (livePreview) caption.append(element('small', livePreview, 'ai-choice-live'));
     row.dataset.role = role.role;
-    row.append(aiAvatar(role.role, role.name), aiCaption(role.name || role.role,
-      (roleDutyLabels[role.kind] || role.role) + ' · ' + harnessName(role.harness)), status);
+    row.append(aiAvatar(role.role, role.name), caption, status);
   }, role => aiRoleDetail(id, role, data), role => remember('role', role.role));
   split.classList.add('ai-pool');
-  return [bar, split, footer];
+  return [summaryStrip, bar, split, footer];
 }
 
 function projectAiPage() {
   const { id, item } = current, owner = me, token = renderToken;
   let hash = location.hash, pending = false;
+  let lastBoard = null, lastBoardAt = null, lastBoardSig = '';
   const params = projectQueryParams(), start = Number(params.get('offset') || 0);
   const base = '/api/repositories/' + id;
   const section = element('section', '', 'ai-page');
@@ -386,13 +519,69 @@ function projectAiPage() {
     history.replaceState(history.state, '', hash);
     hash = location.hash;
   };
+  const restoreFocus = focus => {
+    if (!focus || focus.isConnected) return;
+    const task = focus.dataset.attentionTask, toggle = focus.dataset.aiToggle;
+    const roleKey = focus.dataset.role, viewKey = focus.dataset.poolView, inspectKey = focus.dataset.roleInspect;
+    const target = task ? section.querySelector('[data-attention-task="' + CSS.escape(task) + '"]')
+      : toggle ? section.querySelector('[data-ai-toggle="' + CSS.escape(toggle) + '"]')
+      : roleKey ? section.querySelector('[data-role="' + CSS.escape(roleKey) + '"]')
+      : viewKey ? section.querySelector('[data-pool-view="' + CSS.escape(viewKey) + '"]')
+      : inspectKey ? (section.querySelector('[data-role-inspect="' + CSS.escape(inspectKey) + '"]') || section.querySelector('[data-role="' + CSS.escape(inspectKey) + '"]'))
+      : focus.dataset.poolRefresh !== undefined ? section.querySelector('[data-pool-refresh]')
+      : Array.from(section.querySelectorAll('a')).find(a => a.href === focus.href);
+    target?.focus({ preventScroll: true });
+  };
+  const renderPool = (data, { force = false } = {}) => {
+    const viewKey = params.get('view') === 'board' ? 'board' : 'pool';
+    const nextSig = JSON.stringify([data, viewKey, params.get('group') || 'all']);
+    if (!force && lastBoardSig === nextSig && section.querySelector('.ai-pool-summary') && !section.querySelector('.workspace-role-status.view-error')) {
+      refreshWorkbenchTimes(section);
+      return;
+    }
+    lastBoardSig = nextSig;
+    const focus = section.contains(document.activeElement) ? document.activeElement : null;
+    const nodes = aiRolePool(id, data, params, remember, {
+      updatedAt: lastBoardAt,
+      onRefresh: () => void load({ manual: true }),
+      onSelectView: mode => {
+        remember('view', mode === 'board' ? 'board' : null);
+        if (lastBoard) renderPool(lastBoard, { force: true });
+      },
+      onInspectRole: roleId => {
+        remember('role', roleId);
+        remember('view', null);
+        if (lastBoard) renderPool(lastBoard, { force: true });
+      },
+    });
+    section.replaceChildren(...nodes);
+    restoreFocus(focus);
+  };
+  const schedulePoll = delay => {
+    clearTimeout(projectTimer);
+    projectTimer = setTimeout(() => {
+      if (!live()) return;
+      if (document.hidden) schedulePoll(delay);
+      else void load();
+    }, delay);
+  };
   section.dataset.aiView = item;
   section.append(consoleState('正在加载', projectAiCaption(item), { tone: 'loading' }));
-  const load = async () => {
+  const load = async ({ manual = false } = {}) => {
     if (pending || token !== renderToken || owner !== me || hash !== location.hash) return;
     pending = true;
     clearTimeout(projectTimer);
     try {
+      if (item === 'roles') {
+        const data = await api(base + '/role-board?recent=1');
+        if (!live()) return;
+        lastBoard = data;
+        lastBoardAt = new Date().toISOString();
+        renderPool(data, { force: manual });
+        tryRestoreTaskReturn({ settle: true });
+        schedulePoll(5000);
+        return;
+      }
       let nodes;
       if (item === 'decisions') {
         const data = await api(base + '/workbench?work=decisions');
@@ -406,8 +595,9 @@ function projectAiPage() {
         if (!live()) return;
         nodes = aiRunningPage(data, params, start, load, expanded);
         syncProjectAiCounts(id);
-      } else if (item === 'history') nodes = await aiHistoryPage(id, params, start);
-      else nodes = aiRolePool(id, await api(base + '/role-board?recent=1'), params, remember);
+      } else {
+        nodes = await aiHistoryPage(id, params, start);
+      }
       if (!live()) return;
       // Poll only the task rows and footer. Leave the user's search text and keyboard selection alone.
       const focus = section.contains(document.activeElement) ? document.activeElement : null;
@@ -416,17 +606,20 @@ function projectAiPage() {
         section.querySelector('.ai-list').replaceWith(nodes[1]);
         section.lastElementChild.replaceWith(nodes[2]);
       } else section.replaceChildren(...nodes);
-      if (focus && !focus.isConnected) {
-        const task = focus.dataset.attentionTask, toggle = focus.dataset.aiToggle;
-        const target = task ? section.querySelector('[data-attention-task="' + CSS.escape(task) + '"]')
-          : toggle ? section.querySelector('[data-ai-toggle="' + CSS.escape(toggle) + '"]')
-          : Array.from(section.querySelectorAll('a')).find(a => a.href === focus.href);
-        target?.focus({ preventScroll: true });
-      }
+      restoreFocus(focus);
       tryRestoreTaskReturn({ settle: true });
-      if (item === 'running') projectTimer = setTimeout(() => { if (live()) void load(); }, 10000);
+      if (item === 'running') schedulePoll(10000);
     } catch (err) {
-      if (live()) section.replaceChildren(consoleState('读取失败', readErrorText(err), { tone: 'error', retry: load }));
+      if (!live()) return;
+      if (item === 'roles' && lastBoard && section.querySelector('.workspace-role-status')) {
+        const status = section.querySelector('.workspace-role-status');
+        status.classList.add('view-error');
+        status.setAttribute('role', 'alert');
+        status.textContent = `${readErrorText(err)}。保留上次成功数据（${timestamp(lastBoardAt)}），可能已过期。可用“刷新”重试。`;
+        schedulePoll(5000);
+      } else {
+        section.replaceChildren(consoleState('读取失败', readErrorText(err), { tone: 'error', retry: () => void load({ manual: true }) }));
+      }
     } finally { pending = false; }
   };
   void load();

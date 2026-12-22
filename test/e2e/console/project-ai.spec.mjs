@@ -118,9 +118,19 @@ test('desktop project AI views link scoped decisions, live tasks, filtered histo
     await expect(body.locator('article')).toHaveCount(1);
     await expect(body.getByLabel('任务状态')).toHaveValue('completed');
     await nav.getByText('角色池').click();
+    await expect(body.locator('.ai-pool-summary')).toContainText('项目并发名额');
+    await expect(body.locator('.workspace-role-status')).toContainText('共启用 6 个项目角色');
     await expect(body.locator('.ai-pane')).toContainText('项目列表');
+    await expect(body.locator('.ai-properties')).toContainText('并发容量');
     await checkDesktopWidths(page, 'roles');
-    await body.locator('[data-role=manager]').click();
+    // Switch to merged Concurrency Board view inside Role Pool and drill back into a role profile.
+    await body.getByTestId('ai-pool-view-board').click();
+    await expect(page).toHaveURL(/ai\/roles\?view=board$/);
+    await expect(body.getByTestId('project-role-board')).toBeVisible();
+    await expect(body.locator('[data-role-row="dev"]')).toContainText('项目列表');
+    await checkDesktopWidths(page, 'roles');
+    await body.locator('[data-role-inspect="manager"]').click();
+    await expect(page).toHaveURL(/ai\/roles\?role=manager$/);
     await expect(body.locator('.ai-pane')).toContainText('汇总本周合并记录');
     await page.reload();
     await expect(body.locator('[data-role=manager]')).toHaveAttribute('aria-pressed', 'true');

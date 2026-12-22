@@ -1,11 +1,11 @@
 // Project workbench (#952, #1215, #1222, #1564, Human-AI Collaboration Workbench):
-// Five primary tabs under #/projects/:id/overview:
+// Four primary tabs under #/projects/:id/overview:
 // 1. Default "协作看板" (Collaboration Workbench, overview): human decisions, PRs awaiting human review, live AI activity + steppers, recent outcomes + skip reasons, and collapsed system blockers.
-// 2. "角色视图" (Role View, overview/roles): per-role backend/model, concurrency capacity, active runs, and queued tasks, with quick link to the full task list (overview/tasks).
-// 3. "Issue 与 PR" (Objects, overview/objects, overview/issues, overview/prs): per-Issue and per-PR lifecycle boards with expandable dispatch/task chains.
-// 4. "交付指标" (Delivery Metrics, overview/delivery): real-time objective PR delivery efficiency, quality stability, Nightly/release health, guardrails, formal approval observation, and weekly trend.
-// 5. "项目体检" (Project Checkup, formerly AI Evaluation & Roadmap, overview/health, legacy overview/summary): 6-dim native SVG health radar, trend, findings, public board link, and unified roadmap goals.
-// Secondary drill-down route overview/tasks remains fully functional with a back-to-roles bar.
+// 2. "Issue 与 PR" (Objects, overview/objects, overview/issues, overview/prs): per-Issue and per-PR lifecycle boards with expandable dispatch/task chains.
+// 3. "交付指标" (Delivery Metrics, overview/delivery): real-time objective PR delivery efficiency, quality stability, Nightly/release health, guardrails, formal approval observation, and weekly trend.
+// 4. "项目体检" (Project Checkup, formerly AI Evaluation & Roadmap, overview/health, legacy overview/summary): 6-dim native SVG health radar, trend, findings, public board link, and unified roadmap goals.
+// Role concurrency monitoring has been merged into AI 团队 -> 角色池 (#/projects/:id/ai/roles); legacy overview/roles redirects there in normalizeProjectHash.
+// Secondary drill-down route overview/tasks remains fully functional with return links to overview and role pool.
 // The retired overview/ops route falls back to the delivery tab so saved links keep working.
 
 const workspaceTaskGroups = [
@@ -77,7 +77,6 @@ const roleDutyLabels = {
 
 function parseWorkbenchRoute(item) {
   if (!item || item === 'workbench') return { view: 'workbench', subview: null, group: 'all', offset: 0 };
-  if (item === 'roles') return { view: 'roles', subview: null, group: 'all', offset: 0 };
   if (item === 'objects') return { view: 'objects', subview: 'issues', group: 'all', offset: 0 };
   if (item === 'delivery' || item === 'ops') return { view: 'delivery', subview: null, group: 'all', offset: 0 };
   if (item === 'health' || item === 'summary') return { view: 'health', subview: null, group: 'all', offset: 0 };

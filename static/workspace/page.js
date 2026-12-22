@@ -31,14 +31,12 @@ function workspaceOverview() {
   const root = element('section', '', 'workspace-overview');
   const alive = () => root.isConnected && me?.id === owner && current?.id === id && current.section === 'overview' && location.hash === routeKey;
 
-  // Five primary tabs: 协作看板, 角色视图, Issue 与 PR, 交付指标, 项目体检.
+  // Four primary tabs: 协作看板, Issue 与 PR, 交付指标, 项目体检 (角色并发视图已合并至 AI 团队 → 角色池).
   const topBar = element('div', '', 'workbench-top');
   const viewTabs = element('nav', '', 'workbench-tabs');
   viewTabs.setAttribute('aria-label', '项目工作台视图');
   viewTabs.dataset.projectId = id;
 
-  const roleCountBadge = element('span', '', 'workbench-tab-count');
-  roleCountBadge.hidden = true;
   const taskTotalBadge = element('span', '—', 'workbench-tab-count');
   const issueTotalBadge = element('span', '—', 'workbench-tab-count');
   const prTotalBadge = element('span', '—', 'workbench-tab-count');
@@ -50,12 +48,6 @@ function workspaceOverview() {
   workbenchPendingBadge.hidden = true;
   workbenchTab.append(element('span', '协作看板'), workbenchPendingBadge);
   if (viewMode === 'workbench') workbenchTab.setAttribute('aria-current', 'page');
-
-  const rolesTab = element('a', '', 'workbench-tab');
-  rolesTab.href = `#/projects/${id}/overview/roles`;
-  rolesTab.dataset.workbenchView = 'roles';
-  rolesTab.append(element('span', '角色视图'), roleCountBadge);
-  if (viewMode === 'roles') rolesTab.setAttribute('aria-current', 'page');
 
   const objectsTab = element('a', '', 'workbench-tab');
   objectsTab.href = `#/projects/${id}/overview/objects`;
@@ -79,7 +71,7 @@ function workspaceOverview() {
   healthTab.append(element('span', '项目体检'), summaryScoreBadge);
   if (viewMode === 'health') healthTab.setAttribute('aria-current', 'page');
 
-  viewTabs.append(workbenchTab, rolesTab, objectsTab, deliveryTab, healthTab);
+  viewTabs.append(workbenchTab, objectsTab, deliveryTab, healthTab);
 
   const rightBar = element('div', '', 'workbench-right-bar');
   const liveSummary = element('div', '', 'workbench-live-stats');
@@ -162,11 +154,11 @@ function workspaceOverview() {
   const flowNote = element('p', '', 'wb-objects-flow-note');
   objectsFlow.append(flowHead, flowStatus, flowCards, flowNote);
 
-  // Drill-down bar for full task list route (overview/tasks) with one-click return to 角色视图.
+  // Drill-down bar for full task list route (overview/tasks) with direct return to 协作看板 and AI 团队 → 角色池.
   const drillBar = element('div', '', 'wb-drill-bar');
   drillBar.hidden = viewMode !== 'tasks';
-  const backToRoles = element('a', '← 返回角色视图', 'wb-drill-back');
-  backToRoles.href = `#/projects/${id}/overview/roles`;
+  const backToOverview = element('a', '← 返回协作看板', 'wb-drill-back');
+  backToOverview.href = `#/projects/${id}/overview`;
   const drillNav = element('nav', '', 'wb-objects-switch');
   drillNav.setAttribute('aria-label', '执行详情视图');
   const drillTasksLink = element('a', '', 'wb-objects-btn');
@@ -174,8 +166,10 @@ function workspaceOverview() {
   drillTasksLink.dataset.workbenchView = 'tasks';
   drillTasksLink.append(element('span', '全部任务表'), taskTotalBadge);
   if (viewMode === 'tasks') drillTasksLink.setAttribute('aria-current', 'page');
-  drillNav.append(drillTasksLink);
-  drillBar.append(backToRoles, drillNav);
+  const drillPoolLink = element('a', '角色池 →', 'wb-objects-btn');
+  drillPoolLink.href = `#/projects/${id}/ai/roles`;
+  drillNav.append(drillTasksLink, drillPoolLink);
+  drillBar.append(backToOverview, drillNav);
 
   if (viewMode === 'objects') root.append(objectsSwitch);
   if (viewMode === 'tasks') root.append(drillBar);
@@ -243,31 +237,6 @@ function workspaceOverview() {
   const summarySection = element('section', '', 'workbench-summary-section');
   summarySection.dataset.testid = 'project-caretaking-overview';
   summarySection.hidden = viewMode !== 'health';
-
-  // Role View Section (primary tab: overview/roles)
-  const roleSection = element('section', '', 'workbench-role-section');
-  roleSection.hidden = viewMode !== 'roles';
-  roleSection.append(element('h2', '角色并发视图', 'sr-only'));
-  const roleHeaderBar = element('div', '', 'workbench-role-head');
-  const roleStatus = note('正在读取角色队列与并发状态…');
-  roleStatus.classList.add('workspace-role-status');
-  roleStatus.setAttribute('role', 'status');
-  const roleToTasksLink = element('a', '全部任务表 →', 'wb-section-link');
-  roleToTasksLink.href = `#/projects/${id}/overview/tasks`;
-  roleToTasksLink.dataset.workbenchView = 'tasks';
-  roleHeaderBar.append(roleStatus, roleToTasksLink);
-  const roleTable = element('div', '', 'role-board-table');
-  roleTable.dataset.testid = 'project-role-board';
-  const roleHead = element('div', '', 'role-board-head');
-  roleHead.append(
-    element('span', '角色与执行后端'),
-    element('span', '状态 / 容量'),
-    element('span', '正在执行'),
-    element('span', '排队队列'),
-  );
-  const roleRows = element('div', '', 'role-board-rows');
-  roleTable.append(roleHead, roleRows);
-  roleSection.append(roleHeaderBar, roleTable);
 
   // Task View Section
   const taskSection = element('section', '', 'workbench-task-section');
@@ -483,7 +452,7 @@ function workspaceOverview() {
   healthStatus.setAttribute('role', 'status');
   const quickLinks = element('div', '', 'workbench-quick-links');
   const footerLinkSpec = [
-    ['角色视图 →', `#/projects/${id}/overview/roles`],
+    ['角色池 →', `#/projects/${id}/ai/roles`],
     ['全部任务 →', `#/projects/${id}/overview/tasks`],
     ['交付指标 →', `#/projects/${id}/overview/delivery`],
     ['角色与并发配置 →', `#/projects/${id}/roles`],
@@ -502,15 +471,14 @@ function workspaceOverview() {
     ...(viewMode === 'workbench' ? [workbenchSection] : []),
     ...(viewMode === 'delivery' ? [deliverySection] : []),
     ...(viewMode === 'health' ? [summarySection] : []),
-    ...(viewMode === 'roles' ? [roleSection] : []),
     ...(viewMode === 'tasks' ? [taskSection] : []),
     ...(isIssuesView ? [issueSection] : []),
     ...(isPrsView ? [prSection] : []),
     footer,
   );
 
-  let pending = false, lastRoles = null, lastTasks = null, lastIssues = null, lastPrs = null, lastHealth = null;
-  let roleSignature = '', signature = '', issueSignature = '', prSignature = '', taskReqSeq = 0, issueReqSeq = 0, prReqSeq = 0;
+  let pending = false, lastTasks = null, lastIssues = null, lastPrs = null, lastHealth = null;
+  let signature = '', issueSignature = '', prSignature = '', taskReqSeq = 0, issueReqSeq = 0, prReqSeq = 0;
   let latestIssuesList = [];
   let latestPrsList = [];
   let flowReqSeq = 0, flowLoadedAt = null;
@@ -541,19 +509,12 @@ function workspaceOverview() {
     try {
       const board = await api(`/api/repositories/${id}/role-board`);
       if (!alive()) return;
-      lastRoles = new Date().toISOString();
-      roleStatus.classList.remove('view-error');
-      roleStatus.setAttribute('role', 'status');
       newTaskBtn.hidden = board.can_write_tasks === false;
 
       const visibleRoles = (board.roles || []).filter(r => r.enabled);
-      roleCountBadge.textContent = String(visibleRoles.length);
-      roleCountBadge.hidden = !visibleRoles.length;
-
       const activeRoleCount = visibleRoles.filter(r => (r.running || []).some(run => !run.delegated_active)).length;
       const queuedTaskCount = board.project?.queued_tasks ?? 0;
       const capacityWaitingCount = board.project?.capacity_waiting_tasks ?? 0;
-      const unattributedQueued = board.project?.unattributed_queued ?? 0;
       const runningSlots = board.project?.running_tasks ?? 0;
       const projectConcurrency = board.project?.task_concurrency ?? null;
       const maxSlots = projectConcurrency ?? '—';
@@ -562,25 +523,8 @@ function workspaceOverview() {
         ? `排队中：${queuedTaskCount} 项（另 ${capacityWaitingCount} 项等并发名额）`
         : `排队中：${queuedTaskCount} 项`;
       statSlots.textContent = `项目并发名额：${runningSlots} / ${maxSlots}`;
-
-      const unsupportedQueue = Array.isArray(board.unsupported) && board.unsupported.includes('role_queue');
-      roleStatus.textContent = `共启用 ${visibleRoles.length} 个项目角色 · 角色并发限额${board.enforced ? '已启用' : '未单独限制（共享项目并发名额）'}${unattributedQueued > 0 ? ` · ${unattributedQueued} 项排队任务待调度确定角色` : ''} · 更新于 ${timestamp(lastRoles)}`;
-
-      if (viewMode === 'roles') {
-        const nextSig = JSON.stringify([visibleRoles, board.unsupported, projectConcurrency]);
-        if (roleSignature !== nextSig || !roleRows.childElementCount) {
-          roleSignature = nextSig;
-          const focusedTask = roleRows.contains(document.activeElement) ? document.activeElement.dataset?.attentionTask : null;
-          roleRows.replaceChildren(...visibleRoles.map(r => renderRoleBoardRow(r, unsupportedQueue, projectConcurrency)));
-          if (focusedTask) roleRows.querySelector(`[data-attention-task="${CSS.escape(focusedTask)}"]`)?.focus({ preventScroll: true });
-        } else {
-          refreshWorkbenchTimes(roleRows);
-        }
-        if (typeof tryRestoreTaskReturn === 'function') tryRestoreTaskReturn({ settle: true });
-      }
     } catch (err) {
       if (!alive() || revoke(err)) return;
-      expired(roleStatus, err, lastRoles);
     }
   }
 
@@ -1000,9 +944,6 @@ function workspaceOverview() {
       } else if (viewMode === 'objects') {
         initialLoaded = true;
         await Promise.all([loadIssues(), loadPrs(), loadFlow(), loadRoleBoard(), environment()]);
-      } else if (viewMode === 'roles') {
-        initialLoaded = true;
-        await Promise.all([loadRoleBoard(), environment()]);
       } else {
         initialLoaded = true;
         await Promise.all([tasks(), loadRoleBoard(), environment()]);

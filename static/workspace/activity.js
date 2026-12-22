@@ -32,7 +32,97 @@ function refreshWorkbenchTimes(container) {
   }
 }
 
-function renderRoleBoardRow(role, unsupportedQueue, projectConcurrency) {
+function roleBackendModelText(role) {
+  const backendName = typeof harnessName === 'function' ? harnessName(role.harness) : (role.harness || '默认后端');
+  return role.model ? `${backendName} · ${role.model}` : `${backendName}${['claude_code', 'codex'].includes(role.harness) ? '' : ' · 未配置模型'}`;
+}
+
+function roleCapacityMeta(role, projectConcurrency) {
+  const activeRuns = (role.running || []).filter(r => !r.delegated_active);
+  const delegatedRuns = (role.running || []).filter(r => r.delegated_active);
+  const readyList = role.ready || [];
+  const limit = role.limit;
+  if (role.enabled === false) {
+    return { text: '已停用', tone: '', activeRuns, delegatedRuns, readyList };
+  }
+  if (limit !== null && activeRuns.length >= limit) {
+    return {
+      text: `满载 ${activeRuns.length}/${limit}${readyList.length ? ` · 排队 ${readyList.length}` : ''}`,
+      tone: 'warning',
+      activeRuns,
+      delegatedRuns,
+      readyList,
+    };
+  }
+  if (activeRuns.length > 0) {
+    return {
+      text: `执行中 ${limit !== null ? `${activeRuns.length}/${limit}` : activeRuns.length}${readyList.length ? ` · 排队 ${readyList.length}` : ''}`,
+      tone: 'info',
+      activeRuns,
+      delegatedRuns,
+      readyList,
+    };
+  }
+  if (readyList.length > 0) {
+    return { text: `待调度 · 排队 ${readyList.length}`, tone: 'warning', activeRuns, delegatedRuns, readyList };
+  }
+  return {
+    text: limit !== null ? `空闲 0/${limit}` : Number.isFinite(projectConcurrency) ? `空闲 0/${projectConcurrency}` : '空闲',
+    tone: '',
+    activeRuns,
+    delegatedRuns,
+    readyList,
+  };
+}
+
+function renderRoleRunningChip(run) {
+  const chip = element('button', '', 'quiet role-task-chip role-task-running');
+  chip.type = 'button';
+  chip.dataset.taskId = run.task_id;
+  chip.dataset.attentionTask = run.task_id;
+  chip.addEventListener('click', () => openTask(run.task_id).catch(error));
+  const pulse = element('span', '', 'flow-pulse-dot');
+  pulse.setAttribute('aria-hidden', 'true');
+  const ref = element('strong', roleTaskRefLabel(run), 'role-chip-ref');
+  const sum = element('span', clipText(run.summary || (kindLabels[run.kind] || run.kind), 44), 'role-chip-summary');
+  const dur = formatElapsedText(run.started_at);
+  chip.append(pulse, ref, sum);
+  if (run.started_at) {
+    const timeSpan = element('span', dur, 'role-chip-time');
+    timeSpan.dataset.startedAt = run.started_at;
+    timeSpan.hidden = !dur;
+    chip.append(timeSpan);
+  }
+  return chip;
+}
+
+function renderRoleQueuedChip(item, idx) {
+  const chip = element('button', '', 'quiet role-task-chip role-task-queued');
+  chip.type = 'button';
+  chip.dataset.taskId = item.task_id;
+  chip.dataset.attentionTask = item.task_id;
+  chip.addEventListener('click', () => openTask(item.task_id).catch(error));
+  chip.append(
+    element('span', `#${idx + 1}`, 'role-queue-pos'),
+    element('strong', roleTaskRefLabel(item), 'role-chip-ref'),
+    element('span', clipText(item.summary || (kindLabels[item.kind] || item.kind), 40), 'role-chip-summary'),
+  );
+  if (item.priority && item.priority !== 'P2') {
+    chip.append(badge(item.priority, item.priority === 'P0' ? 'danger' : item.priority === 'P1' ? 'warning' : ''));
+  }
+  if (item.queue_reason === 'role_capacity') {
+    chip.append(badge('等并发名额', 'warning'));
+  } else if (item.queued_at) {
+    const waited = typeof waitedFor === 'function' ? waitedFor(item.queued_at) : null;
+    const waitSpan = element('span', waited || '', 'role-chip-time');
+    waitSpan.dataset.queuedAt = item.queued_at;
+    waitSpan.hidden = !waited;
+    chip.append(waitSpan);
+  }
+  return chip;
+}
+
+function renderRoleBoardRow(role, unsupportedQueue, projectConcurrency, { onInspectRole = null } = {}) {
   const row = element('div', '', 'role-board-row');
   row.dataset.roleRow = role.role;
 
@@ -41,58 +131,33 @@ function renderRoleBoardRow(role, unsupportedQueue, projectConcurrency) {
   const titleLine = element('div', '', 'role-title-line');
   const dot = element('span', '', `role-dot role-dot-${role.kind || 'worker'}`);
   dot.setAttribute('aria-hidden', 'true');
-  titleLine.append(dot, element('strong', role.name || role.role, 'role-name-text'));
+  const nameNode = element('strong', role.name || role.role, 'role-name-text');
+  if (typeof onInspectRole === 'function') {
+    const inspectBtn = button('', () => onInspectRole(role.role), 'btn-text role-name-btn');
+    inspectBtn.dataset.roleInspect = role.role;
+    inspectBtn.append(nameNode);
+    titleLine.append(dot, inspectBtn);
+  } else {
+    titleLine.append(dot, nameNode);
+  }
   if (roleDutyLabels[role.kind]) titleLine.append(element('span', roleDutyLabels[role.kind], 'role-duty-tag'));
-  const backendName = typeof harnessName === 'function' ? harnessName(role.harness) : (role.harness || '默认后端');
-  const modelText = role.model ? `${backendName} · ${role.model}` : `${backendName}${['claude_code', 'codex'].includes(role.harness) ? '' : ' · 未配置模型'}`;
-  idCell.append(titleLine, element('p', modelText, 'muted role-backend-line'));
+  idCell.append(titleLine, element('p', roleBackendModelText(role), 'muted role-backend-line'));
 
   // 2. Capacity & status badge
+  const cap = roleCapacityMeta(role, projectConcurrency);
+  const { activeRuns, delegatedRuns, readyList } = cap;
   const capCell = element('div', '', 'role-cell role-cell-capacity');
-  const activeRuns = (role.running || []).filter(r => !r.delegated_active);
-  const delegatedCount = (role.running || []).length - activeRuns.length;
-  const readyList = role.ready || [];
-  const limit = role.limit;
-  let capBadge;
-  if (limit !== null && activeRuns.length >= limit) {
-    capBadge = badge(`满载 ${activeRuns.length}/${limit}${readyList.length ? ` · 排队 ${readyList.length}` : ''}`, 'warning');
-  } else if (activeRuns.length > 0) {
-    capBadge = badge(`执行中 ${limit !== null ? `${activeRuns.length}/${limit}` : activeRuns.length}${readyList.length ? ` · 排队 ${readyList.length}` : ''}`, 'info');
-  } else if (readyList.length > 0) {
-    capBadge = badge(`待调度 · 排队 ${readyList.length}`, 'warning');
-  } else {
-    capBadge = badge(limit !== null ? `空闲 0/${limit}` : Number.isFinite(projectConcurrency) ? `空闲 0/${projectConcurrency}` : '空闲', '');
-  }
-  capCell.append(capBadge);
+  capCell.append(badge(cap.text, cap.tone));
 
   // 3. Running tasks
   const runCell = element('div', '', 'role-cell role-cell-running');
   runCell.append(element('span', '正在执行', 'role-mobile-label'));
   if (activeRuns.length > 0) {
     const list = element('div', '', 'role-chip-list');
-    for (const run of activeRuns) {
-      const chip = element('button', '', 'quiet role-task-chip role-task-running');
-      chip.type = 'button';
-      chip.dataset.taskId = run.task_id;
-      chip.dataset.attentionTask = run.task_id;
-      chip.addEventListener('click', () => openTask(run.task_id).catch(error));
-      const pulse = element('span', '', 'flow-pulse-dot');
-      pulse.setAttribute('aria-hidden', 'true');
-      const ref = element('strong', roleTaskRefLabel(run), 'role-chip-ref');
-      const sum = element('span', clipText(run.summary || (kindLabels[run.kind] || run.kind), 44), 'role-chip-summary');
-      const dur = formatElapsedText(run.started_at);
-      chip.append(pulse, ref, sum);
-      if (run.started_at) {
-        const timeSpan = element('span', dur, 'role-chip-time');
-        timeSpan.dataset.startedAt = run.started_at;
-        timeSpan.hidden = !dur;
-        chip.append(timeSpan);
-      }
-      list.append(chip);
-    }
+    for (const run of activeRuns) list.append(renderRoleRunningChip(run));
     runCell.append(list);
-  } else if (delegatedCount > 0) {
-    runCell.append(element('span', `已委派子角色推进中（${delegatedCount} 项）`, 'muted role-idle-note'));
+  } else if (delegatedRuns.length > 0) {
+    runCell.append(element('span', `已委派子角色推进中（${delegatedRuns.length} 项）`, 'muted role-idle-note'));
   } else {
     runCell.append(element('span', '当前空闲', 'muted role-idle-note'));
   }
@@ -102,31 +167,7 @@ function renderRoleBoardRow(role, unsupportedQueue, projectConcurrency) {
   queueCell.append(element('span', '排队队列', 'role-mobile-label'));
   if (readyList.length > 0) {
     const list = element('div', '', 'role-chip-list');
-    readyList.forEach((item, idx) => {
-      const chip = element('button', '', 'quiet role-task-chip role-task-queued');
-      chip.type = 'button';
-      chip.dataset.taskId = item.task_id;
-      chip.dataset.attentionTask = item.task_id;
-      chip.addEventListener('click', () => openTask(item.task_id).catch(error));
-      chip.append(
-        element('span', `#${idx + 1}`, 'role-queue-pos'),
-        element('strong', roleTaskRefLabel(item), 'role-chip-ref'),
-        element('span', clipText(item.summary || (kindLabels[item.kind] || item.kind), 40), 'role-chip-summary'),
-      );
-      if (item.priority && item.priority !== 'P2') {
-        chip.append(badge(item.priority, item.priority === 'P0' ? 'danger' : item.priority === 'P1' ? 'warning' : ''));
-      }
-      if (item.queue_reason === 'role_capacity') {
-        chip.append(badge('等并发名额', 'warning'));
-      } else if (item.queued_at) {
-        const waited = typeof waitedFor === 'function' ? waitedFor(item.queued_at) : null;
-        const waitSpan = element('span', waited || '', 'role-chip-time');
-        waitSpan.dataset.queuedAt = item.queued_at;
-        waitSpan.hidden = !waited;
-        chip.append(waitSpan);
-      }
-      list.append(chip);
-    });
+    readyList.forEach((item, idx) => list.append(renderRoleQueuedChip(item, idx)));
     queueCell.append(list);
   } else if (unsupportedQueue) {
     queueCell.append(element('span', '多候选阶段策略，调度时确定归属', 'muted role-idle-note'));

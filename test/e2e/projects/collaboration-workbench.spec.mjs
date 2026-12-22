@@ -154,9 +154,10 @@ test('human-AI collaboration workbench renders 4 sections + collapsed blockers, 
     await page.getByLabel('密码', { exact: true }).fill(password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
 
-    // 1. Default view is the 5-tab Collaboration Workbench (协作看板, 角色视图, Issue 与 PR, 交付指标, 项目体检)
-    await expect(page.locator('.workbench-tabs [data-workbench-view]')).toHaveCount(5);
+    // 1. Default view is the 4-tab Collaboration Workbench (协作看板, Issue 与 PR, 交付指标, 项目体检; Role View merged into AI 团队 -> 角色池)
+    await expect(page.locator('.workbench-tabs [data-workbench-view]')).toHaveCount(4);
     await expect(page.locator('.workbench-tabs')).not.toContainText('现网指标');
+    await expect(page.locator('.workbench-tabs')).not.toContainText('角色视图');
     await expect(page.locator('[data-workbench-view="health"]')).toContainText('项目体检');
     await expect(page.locator('[data-workbench-view="health"]')).not.toContainText('AI 评估与路线图');
     await expect(page.locator('[data-workbench-view="workbench"]')).toHaveAttribute('aria-current', 'page');
@@ -241,12 +242,13 @@ test('human-AI collaboration workbench renders 4 sections + collapsed blockers, 
     }).toBe('queued');
     await expect(decSec.locator('[data-task-id="t-wb-help"]')).toHaveCount(0);
 
-    // 4. Tab switching (角色视图, Issue 与 PR, 交付指标, 项目体检) & legacy overview/summary compatibility
-    await page.locator('[data-workbench-view="roles"]').click();
-    await expect(page).toHaveURL(/#\/projects\/101\/overview\/roles$/);
-    await expect(page.locator('[data-workbench-view="roles"]')).toHaveAttribute('aria-current', 'page');
+    // 4. Drill-down from "AI 正在干什么" to AI 团队 -> 角色池 (concurrency board) & overview tab switching (Issue 与 PR, 交付指标, 项目体检)
+    await wb.getByRole('link', { name: '角色并发详情 →', exact: true }).click();
+    await expect(page).toHaveURL(/#\/projects\/101\/ai\/roles\?view=board$/);
+    await expect(page.locator('#console-sidebar [aria-current=page]')).toHaveText('角色池');
     await expect(page.getByTestId('project-role-board')).toBeVisible();
 
+    await page.goto(h.admin + '/#/projects/101/overview');
     await page.locator('[data-workbench-view="objects"]').click();
     await expect(page).toHaveURL(/#\/projects\/101\/overview\/objects$/);
     await page.locator('[data-workbench-subview="prs"]').click();

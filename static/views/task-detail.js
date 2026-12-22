@@ -3,7 +3,7 @@ function renderTaskHeader(task, detail = null) {
   const backLink = $('task-back-link');
   if (backLink && !taskReturnOrigin) {
     const repoLabel = task.full_name ? task.full_name.split('/').pop() : (task.repository_id ? `项目 ${task.repository_id}` : '工作区');
-    backLink.textContent = `← 返回 ${repoLabel} 角色视图`;
+    backLink.textContent = `← 返回 ${repoLabel} 项目总览`;
     backLink.href = task.repository_id ? `#/projects/${task.repository_id}/overview` : '#/projects';
   }
 

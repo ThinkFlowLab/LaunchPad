@@ -6,29 +6,42 @@ import vm from 'node:vm';
 import { readConsoleScriptSync } from '../../../dist/console/modules.js';
 
 const workspaceSrc = readConsoleScriptSync(fileURLToPath(new URL('../../../static/workspace.js', import.meta.url)));
+const projectSrc = readConsoleScriptSync(fileURLToPath(new URL('../../../static/project.js', import.meta.url)));
 const workbenchSrc = readFileSync(new URL('../../../static/workbench.js', import.meta.url), 'utf8');
 const indexHtml = readFileSync(new URL('../../../static/index.html', import.meta.url), 'utf8');
 const assetsSrc = readFileSync(new URL('../../../src/console/assets.ts', import.meta.url), 'utf8');
 
 function loadFn(src, names) {
-  const ctx = vm.createContext({ console });
+  const ctx = vm.createContext({ console, URLSearchParams });
   vm.runInContext(`${src}\n;globalThis.__exports = { ${names.join(', ')} };`, ctx);
   return ctx.__exports;
 }
 
-test('parseWorkbenchRoute maps 5 primary tabs and preserves all legacy overview subroutes', () => {
-  const { parseWorkbenchRoute } = loadFn(workspaceSrc, ['parseWorkbenchRoute']);
+test('parseWorkbenchRoute maps 4 primary tabs, preserves legacy overview subroutes, and redirects overview/roles to ai/roles', () => {
+  const { parseWorkbenchRoute, roleCapacityMeta } = loadFn(workspaceSrc, ['parseWorkbenchRoute', 'roleCapacityMeta']);
+  const { normalizeProjectHash } = loadFn(projectSrc, ['normalizeProjectHash']);
 
   const parse = item => structuredClone(parseWorkbenchRoute(item));
 
-  // Default & 5 primary tabs
+  // Default & 4 primary tabs (Role View merged into AI 团队 -> 角色池)
   assert.deepEqual(parse(''), { view: 'workbench', subview: null, group: 'all', offset: 0 });
   assert.deepEqual(parse(undefined), { view: 'workbench', subview: null, group: 'all', offset: 0 });
   assert.deepEqual(parse('workbench'), { view: 'workbench', subview: null, group: 'all', offset: 0 });
-  assert.deepEqual(parse('roles'), { view: 'roles', subview: null, group: 'all', offset: 0 });
+  assert.equal(parse('roles'), null);
   assert.deepEqual(parse('objects'), { view: 'objects', subview: 'issues', group: 'all', offset: 0 });
   assert.deepEqual(parse('delivery'), { view: 'delivery', subview: null, group: 'all', offset: 0 });
   assert.deepEqual(parse('health'), { view: 'health', subview: null, group: 'all', offset: 0 });
+
+  // Legacy overview/roles redirects cleanly into AI 团队 -> 角色池 concurrency board
+  assert.deepEqual(structuredClone(normalizeProjectHash('#/projects/101/overview/roles')), { hash: '#/projects/101/ai/roles?view=board' });
+  assert.deepEqual(structuredClone(normalizeProjectHash('#/projects/101/overview/roles?group=running')), { hash: '#/projects/101/ai/roles?group=running&view=board' });
+
+  // Shared role capacity formatter used by both Role Pool split and concurrency board
+  assert.equal(roleCapacityMeta({ enabled: false, limit: 1, running: [], ready: [] }, 3).text, '已停用');
+  assert.equal(roleCapacityMeta({ enabled: true, limit: 1, running: [{ delegated_active: false }], ready: [{}] }, 3).text, '满载 1/1 · 排队 1');
+  assert.equal(roleCapacityMeta({ enabled: true, limit: null, running: [], ready: [] }, 4).text, '空闲 0/4');
+  assert.equal(roleCapacityMeta({ enabled: true, limit: 2, running: [], ready: [] }, 4).text, '空闲 0/2');
+  assert.equal(roleCapacityMeta({ enabled: true, limit: null, running: [{ delegated_active: true }], ready: [{}] }, 3).text, '待调度 · 排队 1');
 
   // Legacy route compatibility
   assert.deepEqual(parse('summary'), { view: 'health', subview: null, group: 'all', offset: 0 });

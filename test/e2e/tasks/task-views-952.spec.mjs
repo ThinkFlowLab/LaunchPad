@@ -127,13 +127,13 @@ test('role view, task flow list view, and #/tasks/:id two-level collapsible deta
     await page.getByLabel('密码', { exact: true }).fill(f.password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
 
-    // 1. Default Role View checks
-    await expect(page.locator('[data-workbench-view="roles"]')).toHaveAttribute('aria-current', 'page');
+    // 1. Legacy overview/roles redirects cleanly to AI 团队 -> 角色池 (concurrency board)
+    await expect(page).toHaveURL(/#\/projects\/101\/ai\/roles\?view=board$/);
+    await expect(page.locator('#console-sidebar [aria-current=page]')).toHaveText('角色池');
+    await expect(page.getByTestId('ai-pool-view-board')).toHaveAttribute('aria-pressed', 'true');
     const roleBoard = page.getByTestId('project-role-board');
     await expect(roleBoard).toBeVisible();
-    await expect(page.locator('.workbench-top .workbench-tabs')).toBeVisible();
-    await expect(page.locator('.project-head .workbench-tabs')).toHaveCount(0);
-    // No inline configuration forms mixed into Role View
+    // No inline configuration forms mixed into the concurrency board
     expect(await roleBoard.locator('select, textarea, input').count()).toBe(0);
 
     const devRow = page.locator('[data-role-row="dev"]');
@@ -320,10 +320,12 @@ test('role view, task flow list view, and #/tasks/:id two-level collapsible deta
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     expect(await page.locator('.workspace-overview').evaluate(el => el.querySelectorAll('[style]').length)).toBe(0);
 
-    await page.locator('[data-workbench-view="roles"]').click();
-    await expect(page).toHaveURL(/#\/projects\/101\/overview\/roles$/);
+    await page.locator('.wb-drill-bar').getByRole('link', { name: '角色池 →', exact: true }).click();
+    await expect(page).toHaveURL(/#\/projects\/101\/ai\/roles$/);
+    await expect(page.locator('[data-role="dev"]')).toContainText('gpt-5.4');
+    await page.getByTestId('ai-pool-view-board').click();
     await expect(page.locator('[data-role-row="dev"]')).toContainText('gpt-5.4');
-    await expect(page.locator('.workbench-tabs [data-workbench-view="roles"]')).toHaveAttribute('aria-current', 'page');
+    await expect(page.getByTestId('ai-pool-view-board')).toHaveAttribute('aria-pressed', 'true');
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 
     // 4. Read-only viewer perspective (`tasks.read` only): hides `+ 新建任务` and task mutation controls
