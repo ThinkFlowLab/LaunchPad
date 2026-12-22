@@ -692,3 +692,46 @@ test('an OAuth App the deployment environment supplies stays out of the list unt
   assert.deepEqual((await listed()).oauth_apps.map(app => app.client_id), ['Ov23.listed']);
   assert.ok(!JSON.stringify(await listed()).includes(environmentSecret));
 });
+
+test('a work GitHub App added from the sign-in form joins the shared Apps without replacing the repository App, and GitHub returns to that form', async t => {
+  const pem = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const appSecret = testPassword();
+  let onboarding, created = 0;
+  const h = await harness(t, undefined, store => ({
+    onboarding: onboarding = new Onboarding(store, {
+      fetcher: async () => { created += 1; return new Response(JSON.stringify({
+        id: 700 + created, slug: `login-app-${created}`, name: `Login App ${created}`, owner: { login: 'fixture-org', type: 'Organization' },
+        html_url: `https://github.com/apps/login-app-${created}`, pem, webhook_secret: testPassword(), client_id: `Iv1.login-app-${created}`, client_secret: appSecret,
+      })); },
+    }),
+  }));
+  const { admin } = await setup(h);
+  await onboarding.save('public', { origin: 'https://bot.invalid' });
+  await onboarding.save('app', { account_id: 'repository-app', app_id: '123', slug: 'repository-app' });
+  const manifest = body => admin('/api/onboarding/manifest', 'POST', { organization: 'fixture-org', name: 'Login App', ...body });
+  assert.equal((await manifest({ for_login: 'elsewhere' })).value.error, 'invalid_manifest_for_login');
+
+  const accounts = [];
+  for (const [forLogin, form] of [['settings', '#/settings/github'], ['wizard', '#/settings/onboarding/2']]) {
+    const prepared = (await manifest({ for_login: forLogin })).value;
+    // The same manifest as onboarding's: GitHub keeps the sign-in callback with the App.
+    assert.deepEqual(prepared.manifest.callback_urls, ['https://bot.invalid/auth/github/callback']);
+    const state = new URL(prepared.create_url).searchParams.get('state');
+    const returned = await fetch(`${h.admin}/onboarding/github/callback?code=manifest-code&state=${state}`, { redirect: 'manual' });
+    assert.equal(returned.status, 303);
+    const accountId = new URL(returned.headers.get('location'), h.admin).searchParams.get('github_login_app');
+    assert.equal(returned.headers.get('location'), `/?github_login_app=${accountId}${form}`);
+    accounts.push(accountId);
+    const view = (await admin('/api/onboarding')).value;
+    // The wizard's repository App and the sign-in settings stay as they were; the App waits in the list, ready for sign-in.
+    assert.equal(view.app.account_id, 'repository-app');
+    assert.deepEqual([view.github_login.enabled, view.github_login.application_type, view.github_login.account_id], [false, 'oauth_app', null]);
+    const listed = view.github_login.available_apps.find(app => app.id === accountId);
+    assert.deepEqual([listed.name, listed.oauth_client_id, listed.oauth_secret_configured], [`Login App ${created}`, `Iv1.login-app-${created}`, true]);
+    assert.ok(!JSON.stringify(view).includes(appSecret));
+  }
+  // Choosing it is all the login needs: the App brought its Client ID and secret.
+  const saved = await admin(path, 'PUT', { application_type: 'github_app', enabled: true, account_id: accounts[1], client_id: 'Iv1.login-app-2', client_secret: '' });
+  assert.equal(saved.status, 200);
+  assert.equal(new URL((await fetch(h.admin + '/auth/github/start', { redirect: 'manual' })).headers.get('location')).searchParams.get('client_id'), 'Iv1.login-app-2');
+});

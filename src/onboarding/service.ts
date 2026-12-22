@@ -300,13 +300,18 @@ export class Onboarding {
       this.store.audit(user.id, 'onboarding.tunnel_updated', 'tunnel'); return { tunnel: await this.tunnelStatus() };
     }
     if (method === 'POST' && url.pathname === '/api/onboarding/manifest') {
-      fields(input, ['organization', 'name','public']); const org = text(input.organization, 100), name = text(input.name, 100), address = this.saved('public');
+      fields(input, ['organization', 'name','public','for_login']); const org = text(input.organization, 100), name = text(input.name, 100), address = this.saved('public');
       if(input.public!==undefined&&typeof input.public!=='boolean')fail(400,'invalid_app_visibility');
+      // for_login: the GitHub sign-in form asked for this App ('settings' or 'wizard', where it is drawn). Such an App joins
+      // the platform-shared Apps without becoming the wizard's repository App, and GitHub returns to that form.
+      const forLogin = input.for_login;
+      if (forLogin !== undefined && forLogin !== 'settings' && forLogin !== 'wizard') fail(400, 'invalid_manifest_for_login');
       if (!/^[a-zA-Z0-9][a-zA-Z0-9-]{0,99}$/.test(org)) fail(400, 'invalid_organization');
       if (!address?.origin) fail(409, 'public_address_not_verified');
       const state = randomId(), account = randomId(), endpoint = randomId();
+      const mode = forLogin ? 'login_app' : 'onboarding', returnPath = forLogin === 'settings' ? '/#/settings/github' : '/#/settings/onboarding/2';
       await this.store.pg.sql`INSERT INTO app_manifest_states(state,user_id,account_id,endpoint_id,expires_at,status,scope_owner_id,mode,return_path)
-        VALUES(${state},${user.id},${account},${endpoint},${Date.now() + 15 * 60000},'pending',NULL,'onboarding','/#/settings/onboarding/2')`;
+        VALUES(${state},${user.id},${account},${endpoint},${Date.now() + 15 * 60000},'pending',NULL,${mode},${returnPath})`;
       // Everything GitHub keeps in the App lives on the verified entry. redirect_url only returns this browser once, to the
       // console it started from.
       const manifest = { name, url: address.origin, redirect_url: consoleOrigin + registrationPath, setup_url: address.origin + setupPath,
@@ -381,6 +386,7 @@ export class Onboarding {
     if (!owner?.active) return refuse(409, 'manifest_state_invalid_or_used');
     const scopeOwnerId = pending.scope_owner_id ? String(pending.scope_owner_id) : null;
     const isOrgApp = pending.mode === 'org_app' || !!scopeOwnerId;
+    const forLogin = !isOrgApp && pending.mode === 'login_app';
     if (!isOrgApp) {
       if (owner.role !== 'super_admin') return refuse(409, 'manifest_state_invalid_or_used');
     } else {
@@ -423,7 +429,7 @@ export class Onboarding {
           } : undefined);
         await recordAccountActor(this.store, accountId, `${value.slug}[bot]`);
         await rememberAppSettings(this.store, accountId, value);
-        if (!isOrgApp) await this.save('app', { account_id: accountId, app_id: String(value.id), slug: value.slug, ...this.owner(value), install_url: githubAppInstallUrl(value.slug) });
+        if (!isOrgApp && !forLogin) await this.save('app', { account_id: accountId, app_id: String(value.id), slug: value.slug, ...this.owner(value), install_url: githubAppInstallUrl(value.slug) });
         await tx`UPDATE app_manifest_states SET status='completed' WHERE state=${state} AND status='exchanging'`;
         this.store.audit(String(pending.user_id), isOrgApp ? 'org_github_app.created' : 'onboarding.app_created', accountId);
       });
@@ -431,11 +437,13 @@ export class Onboarding {
       await failed();
       throw error;
     }
-    const redirect = typeof pending.return_path === 'string' && pending.return_path.startsWith('/#/')
+    const returnPath = typeof pending.return_path === 'string' && pending.return_path.startsWith('/#/')
       ? pending.return_path
       : isOrgApp
         ? `/#/settings/github/org-apps/${encodeURIComponent(accountId)}?created=1`
         : '/#/settings/onboarding/2';
+    // The sign-in form reads ?github_login_app once and starts with the new App chosen (static/onboarding/login-form.js).
+    const redirect = forLogin ? `/?github_login_app=${encodeURIComponent(accountId)}${returnPath.slice(1)}` : returnPath;
     return { redirect, account_id: accountId, scope_owner_id: isOrgApp ? scopeOwnerId : null };
   }
 }

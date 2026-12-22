@@ -1,6 +1,8 @@
-// The GitHub login form the wizard's third step and System Settings → GitHub 接入 share: in OAuth App mode it chooses
-// a registered OAuth App by id and never sends a secret with the login; registering, renaming and re-keying go to the
-// list's own endpoints from an editor whose Enter never submits the login form.
+// The GitHub login form the wizard's third step and System Settings → GitHub 接入 share. Both modes choose an App the same
+// way: a select of that kind of App with an add button beside it, whose guide opens only when asked for. In OAuth App mode
+// the login names a registered OAuth App by id and never sends a secret; registering, renaming and re-keying go to the
+// list's own endpoints from an editor whose Enter never submits the login form. In GitHub App mode adding an App prepares a
+// login manifest, and the App GitHub creates comes back chosen.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { loadConsole } from '../../fixtures/console-page.mjs';
@@ -19,13 +21,23 @@ const settle = () => new Promise(resolve => setTimeout(resolve, 0));
 const text = node => [node.textContent, ...node.children.map(text)].join(' ');
 const byTestId = (root, id) => root.querySelectorAll('select, button').find(node => node.dataset.testid === id);
 
-function draw(respond, { locale = 'zh-CN', view = loginView() } = {}) {
+const workApp = (id, name, extra = {}) => ({
+  id, name, app_id: '9', app_slug: 'work-app', credentials_configured: true, oauth_client_id: 'Iv1.work', oauth_secret_configured: true,
+  settings_url: 'https://github.com/organizations/fixture/settings/apps/work-app', ...extra,
+});
+const inputs = (root, name) => root.querySelectorAll('input').filter(node => node.name === name);
+const chooseGithubApp = form => {
+  const radio = form.querySelectorAll('input').find(node => node.dataset.testid === 'github-login-mode-github-app');
+  radio.checked = true; radio.listeners.change[0]();
+};
+
+function draw(respond, { locale = 'zh-CN', view = loginView(), before = '' } = {}) {
   const sent = [];
   const page = loadConsole(['static/app.js', 'static/views.js', 'static/project.js', 'static/settings.js', 'static/onboarding.js'], (method, path, body) => {
     if (method !== 'GET') sent.push([method, path, body]);
     return respond(method, path, body);
   });
-  page.run(`setLocale(${JSON.stringify(locale)}); var savedLogins = [], changedLogins = [];
+  page.run(`setLocale(${JSON.stringify(locale)}); var savedLogins = [], changedLogins = []; ${before}
     var loginForm = githubLoginForm(${JSON.stringify(view)}, null, { context: 'settings',
       onSaved: (view, payload, message) => { savedLogins.push([payload, message]); }, onChanged: view => { changedLogins.push(view); } });`);
   return { page, sent, form: page.run('loginForm') };
@@ -36,6 +48,9 @@ test('OAuth App mode lists the registered Apps, keeps the one in use from deleti
   const select = byTestId(form, 'github-login-oauth-app-select');
   assert.deepEqual(select.options.map(option => option.textContent), ['Login A · Ov23.a · 登录正在使用', 'Ov23.b（未保存 Client secret）']);
   assert.equal(select.value, 'a1');
+  // The select and the button that adds another OAuth App sit in one row; the creation guide stays closed until asked for.
+  assert.deepEqual(form.querySelector('.login-oauth-apps .login-app-picker-row').children.map(node => node.tagName), ['LABEL', 'BUTTON']);
+  assert.equal(form.querySelector('.github-login-callback'), null);
   assert.equal(byTestId(form, 'github-login-oauth-delete').disabled, true);
   assert.match(text(form), /当前登录正在使用/);
   // The login form itself has no Client ID or secret field in this mode: the list holds them.
@@ -78,7 +93,11 @@ test('registering an OAuth App posts to the list, selects the new App and leaves
     return [500, { error: 'unexpected' }];
   });
   form.querySelectorAll('button').find(node => node.textContent === '添加 OAuth App').click();
-  const editor = form.querySelector('.login-oauth-editor');
+  const editor = form.querySelector('.login-app-editor');
+  // The guide: create the App on GitHub with this callback, then register it here.
+  assert.deepEqual(editor.querySelectorAll('.login-guide > li > strong').map(node => node.textContent), ['创建独立 OAuth App', '登记到这里']);
+  assert.equal(editor.querySelector('.github-login-callback').textContent, 'https://bot.example.com/auth/github/callback');
+  assert.equal(byTestId(form, 'github-login-oauth-add').getAttribute('aria-expanded'), 'true');
   const fields = editor.querySelectorAll('input');
   // Nameless, so the login form's data never carries them.
   assert.deepEqual(fields.map(node => node.name), ['', '', '']);
@@ -94,7 +113,7 @@ test('registering an OAuth App posts to the list, selects the new App and leaves
   assert.deepEqual(sent.map(([method, path]) => `${method} ${path}`), ['POST /api/onboarding/github-login/oauth-apps', 'POST /api/onboarding/github-login/oauth-apps']);
   assert.deepEqual(sent[1][2], { name: 'Login C', client_id: 'Ov23.c', client_secret: 'pasted-secret' });
   assert.equal(fields[2].value, '');
-  assert.equal(form.querySelector('.login-oauth-editor'), null);
+  assert.equal(form.querySelector('.login-app-editor'), null);
   assert.equal(byTestId(form, 'github-login-oauth-app-select').value, 'c3');
   assert.match(text(form.querySelector('.login-oauth-apps')), /已登记 OAuth App「Login C」并在下拉框中选中；保存登录配置后，登录才会改用它/);
   assert.equal(page.run('changedLogins.length'), 1);
@@ -106,7 +125,7 @@ test('renaming sends only what changed, and a new secret goes to the App without
     ? [200, { github_login: loginView({ oauth_apps: [oauthApp('a1', body.name || 'Login A', 'Ov23.a', { selected: true }), loginView().oauth_apps[1]] }) }]
     : [500, { error: 'unexpected' }]);
   byTestId(form, 'github-login-oauth-edit').click();
-  const editor = form.querySelector('.login-oauth-editor'), [name, key] = editor.querySelectorAll('input');
+  const editor = form.querySelector('.login-app-editor'), [name, key] = editor.querySelectorAll('input');
   assert.equal(name.value, 'Login A');
   const save = () => editor.querySelectorAll('button').find(node => node.textContent === '保存修改').click();
   save(); await settle();
@@ -123,13 +142,94 @@ test('the form follows the console language: an English console shows both modes
   assert.deepEqual(cjk(form), []);
   assert.deepEqual(byTestId(form, 'github-login-oauth-app-select').options.map(option => option.textContent), ['Login A · Ov23.a · used for sign-in', 'Ov23.b (no Client secret saved)']);
   form.querySelectorAll('button').find(node => node.textContent === 'Add OAuth App').click();
-  const editor = form.querySelector('.login-oauth-editor'), fields = editor.querySelectorAll('input');
+  const editor = form.querySelector('.login-app-editor'), fields = editor.querySelectorAll('input');
   [fields[0].value, fields[1].value, fields[2].value] = ['Repo App', 'Iv1.repo', 'pasted-secret'];
   editor.querySelectorAll('button').find(node => node.textContent === 'Register OAuth App').click(); await settle(); await settle();
   assert.match(text(editor), /This is a GitHub App Client ID/);
   assert.deepEqual(cjk(form), []);
-  const githubApp = form.querySelectorAll('input').find(node => node.dataset.testid === 'github-login-mode-github-app');
-  githubApp.checked = true; githubApp.listeners.change[0]();
-  assert.match(text(form), /Choose an existing work GitHub App/);
+  chooseGithubApp(form);
+  assert.equal(byTestId(form, 'github-login-app-add').textContent, 'Add GitHub App');
+  byTestId(form, 'github-login-app-add').click();
+  assert.match(text(form.querySelector('.login-work-apps .login-app-editor')), /Verify the address under “Public & external access”/);
   assert.deepEqual(cjk(form), []);
+});
+
+test('GitHub App mode chooses a work App the same way, and asks only for the OAuth credentials the App has not saved', async () => {
+  const view = loginView({ available_apps: [workApp('w1', 'Work App'), workApp('w2', 'Manual App', { app_slug: null, oauth_client_id: null, oauth_secret_configured: false, settings_url: null })] });
+  const { sent, form } = draw(() => [200, { github_login: loginView({ application_type: 'github_app', account_id: 'w1' }) }], { view });
+  chooseGithubApp(form);
+  const panel = form.querySelector('.login-work-apps'), select = byTestId(form, 'github-login-app-select');
+  assert.deepEqual(panel.querySelector('.login-app-picker-row').children.map(node => node.tagName), ['LABEL', 'BUTTON']);
+  assert.equal(byTestId(form, 'github-login-app-add').textContent, '添加 GitHub App');
+  assert.equal(select.value, 'w1');
+  // A manifest App saved its credentials: the Client ID is a fact, and the secret field waits behind 更换 Client secret.
+  assert.deepEqual(inputs(form, 'client_id'), []);
+  assert.match(text(panel), /Client ID Iv1\.work/);
+  assert.match(text(panel), /已保存，选中即可启用/);
+  const fold = panel.querySelectorAll('details').find(node => text(node).includes('更换 Client secret'));
+  assert.equal(inputs(fold, 'client_secret').length, 1);
+  assert.equal(panel.querySelector('.github-login-callback').textContent, 'https://bot.example.com/auth/github/callback');
+  const submit = () => form.querySelector('form').listeners.submit[0]({ preventDefault() {} });
+  await submit();
+  assert.deepEqual(sent.pop(), ['PUT', '/api/onboarding/github-login', { application_type: 'github_app', enabled: true, account_id: 'w1', client_id: 'Iv1.work', client_secret: '', revoke_secret: false }]);
+
+  // An App registered by hand asks for both, in the open.
+  select.value = 'w2'; select.listeners.change[0]();
+  const [client] = inputs(form, 'client_id'), [secret] = inputs(form, 'client_secret');
+  assert.equal(client.readOnly, false); assert.equal(client.value, '');
+  assert.equal(panel.querySelectorAll('details').some(node => node.contains(secret)), false);
+  assert.match(text(panel), /尚未保存可用的 Client secret/);
+  client.value = 'Iv1.manual'; client.listeners.input[0](); secret.value = 'manual-secret';
+  await submit();
+  assert.deepEqual(sent.pop()[2], { application_type: 'github_app', enabled: true, account_id: 'w2', client_id: 'Iv1.manual', client_secret: 'manual-secret', revoke_secret: false });
+});
+
+test('adding a work GitHub App prepares a login manifest and submits it to GitHub from the click; without a verified address it points to where one is verified', async () => {
+  let refuse = true;
+  const prepared = { manifest: { name: 'Login App', callback_urls: ['https://bot.example.com/auth/github/callback'] }, create_url: 'https://github.com/organizations/fixture/settings/apps/new?state=s1', expires_in: 900 };
+  const { page, sent, form } = draw((method, path) => method === 'POST' && path === '/api/onboarding/manifest'
+    ? (refuse ? [400, { error: 'invalid_organization' }] : [200, prepared]) : [500, { error: 'unexpected' }], { view: loginView({ available_apps: [] }) });
+  chooseGithubApp(form);
+  // No work App yet: the row says so and keeps the add button beside it.
+  const row = form.querySelector('.login-work-apps .login-app-picker-row');
+  assert.deepEqual(row.children.map(node => node.tagName), ['P', 'BUTTON']);
+  assert.match(text(row), /还没有平台共享的工作 GitHub App/);
+  byTestId(form, 'github-login-app-add').click();
+  const editor = form.querySelector('.login-work-apps .login-app-editor');
+  assert.deepEqual(editor.querySelectorAll('.login-guide > li > strong').map(node => node.textContent), ['填写新 App 的信息', '在 GitHub 确认创建']);
+  const [organization, name, visibility] = editor.querySelectorAll('input');
+  organization.value = 'fixture'; name.value = 'Login App'; visibility.checked = true;
+  const prepare = editor.querySelectorAll('button').find(node => node.textContent === '准备 GitHub 确认页');
+  prepare.click(); await settle(); await settle();
+  assert.match(text(editor), /组织名无效/);
+  refuse = false;
+  prepare.click(); await settle(); await settle();
+  assert.deepEqual(sent.map(entry => entry.slice(0, 2)), [['POST', '/api/onboarding/manifest'], ['POST', '/api/onboarding/manifest']]);
+  assert.deepEqual(sent[1][2], { organization: 'fixture', name: 'Login App', public: true, for_login: 'settings' });
+  // The manifest goes to GitHub in a form of its own, posted inside the click and gone afterwards.
+  page.run('var posted = [], postedForms = []; Node.prototype.submit = function () { postedForms.push(this); posted.push({ method: this.method, action: this.action, target: this.target, manifest: this.children[0].value, attached: document.body.contains(this) }); };');
+  byTestId(form, 'github-login-app-manifest-go').click();
+  assert.deepEqual(JSON.parse(JSON.stringify(page.run('posted'))), [{ method: 'POST', action: prepared.create_url, target: '_blank', manifest: JSON.stringify(prepared.manifest), attached: true }]);
+  assert.equal(page.run('postedForms[0].parentElement'), null);
+  assert.equal(form.contains(page.run('postedForms[0]')), false);
+  assert.equal(page.run('savedLogins.length'), 0);
+
+  const local = draw(() => [500, { error: 'unexpected' }], { view: loginView({ origin_source: 'local' }) });
+  chooseGithubApp(local.form);
+  byTestId(local.form, 'github-login-app-add').click();
+  const blocked = local.form.querySelector('.login-work-apps .login-app-editor');
+  assert.match(text(blocked), /创建 GitHub App 需要先验证公网 HTTPS 地址/);
+  assert.equal(blocked.querySelector('a').href, '#/settings/access');
+  assert.equal(blocked.querySelectorAll('button').find(node => node.textContent === '准备 GitHub 确认页').disabled, true);
+  assert.deepEqual(local.sent, []);
+});
+
+test('the work GitHub App GitHub just created comes back chosen in GitHub App mode, and the address forgets it', () => {
+  const view = loginView({ available_apps: [workApp('w1', 'Work App'), workApp('w9', 'New Login App', { oauth_client_id: 'Iv1.new' })] });
+  const { page, form } = draw(() => [500, { error: 'unexpected' }], { view,
+    before: "location.search = '?github_login_app=w9&tab=x'; location.hash = '#/settings/github'; var replaced = []; history.replaceState = (state, title, url) => replaced.push(url);" });
+  assert.equal(form.querySelectorAll('input').find(node => node.dataset.testid === 'github-login-mode-github-app').checked, true);
+  assert.equal(byTestId(form, 'github-login-app-select').value, 'w9');
+  assert.match(text(form.querySelector('.login-work-apps')), /已创建 GitHub App「New Login App」并在下拉框中选中；勾选启用并保存登录配置后，登录才会改用它/);
+  assert.deepEqual(JSON.parse(JSON.stringify(page.run('replaced'))), ['/?tab=x#/settings/github']);
 });

@@ -13,7 +13,7 @@ async function localLogin(page, origin, password) {
   await page.getByLabel('密码', { exact: true }).fill(password); await page.getByRole('button', { name: '登录', exact: true }).click();
   await expect(page.locator('#identity')).toBeVisible();
 }
-// Registers a login OAuth App with the form's inline editor; Enter in its last field runs 登记, not the login form's save.
+// Registers a login OAuth App through the guide beside the select; Enter in its last field runs 登记, not the login form's save.
 async function addOAuthApp(scope, name, clientId, secret) {
   await scope.getByRole('button', { name: '添加 OAuth App', exact: true }).click();
   const editor = scope.getByRole('group', { name: '添加 OAuth App', exact: true });
@@ -31,18 +31,22 @@ test('独立 OAuth App 登录指引与仓库 App 分开，登记 OAuth App 后�
   try {
     await h.store.settings.set('onboarding.app', {account_id:'legacy',app_id:'123',slug:'repository-app'});
     await localLogin(page,h.admin,password);await page.goto(h.admin+'/#/settings/onboarding/2');
-    const panel=page.locator('#onboarding-panel'),guide=panel.locator('.login-guide');
-    await expect(guide.locator(':scope > li > strong')).toHaveText(['创建独立 OAuth App','选择或登记 OAuth App','保存并启用登录']);
+    const panel=page.locator('#onboarding-panel'),picker=panel.locator('.login-oauth-apps');
+    // Nothing registered yet: the row says so beside its add button, and the creation guide opens only from that button.
+    await expect(picker.locator('.login-app-picker-row')).toContainText('还没有登记 OAuth App');await expect(panel.locator('.login-guide')).toHaveCount(0);
+    await expect(page.getByLabel('Client ID',{exact:true})).toHaveCount(0);
+    await expect(panel.getByRole('button',{name:'刷新 App 信息',exact:true})).toHaveCount(0);
+    await picker.getByRole('button',{name:'添加 OAuth App',exact:true}).click();
+    const guide=picker.getByRole('group',{name:'添加 OAuth App',exact:true}).locator('.login-guide');
+    await expect(guide.locator(':scope > li > strong')).toHaveText(['创建独立 OAuth App','登记到这里']);
     await expect(guide.getByRole('link',{name:'在 GitHub 创建 OAuth App',exact:true})).toHaveAttribute('href','https://github.com/settings/applications/new');
     await expect(guide).toContainText('不申请额外 scope');await expect(guide).toContainText('不要复制第 2 步仓库 App 的凭据');
-    await expect(guide).toContainText('还没有登记 OAuth App');await expect(page.getByLabel('Client ID',{exact:true})).toHaveCount(0);
     await expect(guide.locator('.github-login-callback')).toHaveText(h.admin+'/auth/github/callback');
-    await expect(panel.getByRole('button',{name:'刷新 App 信息',exact:true})).toHaveCount(0);
     // A repository App's Client ID never joins the list of login OAuth Apps.
-    const editor=await addOAuthApp(guide,'Bot 登录','Iv1.repository-app',testPassword());
+    const editor=await addOAuthApp(picker,'Bot 登录','Iv1.repository-app',testPassword());
     await expect(editor).toContainText('这是 GitHub App 的 Client ID');
     await editor.getByLabel('OAuth App 的 Client ID',{exact:true}).fill('Ov23.login');await editor.getByRole('button',{name:'登记 OAuth App',exact:true}).click();
-    await expect(guide).toContainText('已登记 OAuth App「Bot 登录」');await expect(editor).toHaveCount(0);
+    await expect(picker).toContainText('已登记 OAuth App「Bot 登录」');await expect(editor).toHaveCount(0);
     await expect(page.getByTestId('github-login-oauth-app-select').locator('option:checked')).toHaveText('Bot 登录 · Ov23.login');
     // Registering alone changes nothing: the login is still off until it is saved.
     expect((await fetch(h.admin+'/auth/github/start',{redirect:'manual'})).status).toBe(503);
@@ -68,8 +72,8 @@ test('旧 GitHub App 未关联账号登录提示重新关联或切换，登记�
     // The legacy App's credentials never become an OAuth App: nothing is registered until the administrator adds one.
     expect(await active()).toBe('Iv1.legacy');await page.getByRole('button',{name:'保存登录配置',exact:true}).click();
     await expect(page.locator('#onboarding-panel')).toContainText('请先选择或添加一个 OAuth App');
-    expect(await active()).toBe('Iv1.legacy');await addOAuthApp(page.locator('.login-guide'),'迁移后的登录','Ov23.migrated',testPassword());
-    await expect(page.locator('.login-guide')).toContainText('已登记 OAuth App「迁移后的登录」');
+    expect(await active()).toBe('Iv1.legacy');await addOAuthApp(page.locator('.login-oauth-apps'),'迁移后的登录','Ov23.migrated',testPassword());
+    await expect(page.locator('.login-oauth-apps')).toContainText('已登记 OAuth App「迁移后的登录」');
     await page.getByRole('button',{name:'保存登录配置',exact:true}).click();await expect(page.locator('#message')).toContainText('GitHub 登录已启用');
     expect(await active()).toBe('Ov23.migrated');await expect(page.locator('#onboarding-panel')).not.toContainText('当前登录仍使用历史遗留的 GitHub App 凭据');
   }finally{await h.stop();rmSync(h.directory,{recursive:true,force:true});}
@@ -106,7 +110,7 @@ test('向导里登记 OAuth App 后切到工作 GitHub App 并完成登录，再
     const panel = page.locator('#onboarding-panel');
     await expect(page.getByTestId('github-login-mode-oauth-app')).toBeChecked();
     // Start on a registered OAuth App.
-    await addOAuthApp(panel.locator('.login-guide'), 'Login A', 'Ov23.login-a', testPassword());
+    await addOAuthApp(panel.locator('.login-oauth-apps'), 'Login A', 'Ov23.login-a', testPassword());
     await page.getByLabel('启用 GitHub 账号登录', { exact: true }).check();
     await page.getByRole('button', { name: '保存登录配置', exact: true }).click();
     await expect(page.locator('#message')).toContainText('GitHub 登录已启用（OAuth App：Login A）');
@@ -120,18 +124,18 @@ test('向导里登记 OAuth App 后切到工作 GitHub App 并完成登录，再
     await expect(select).not.toContainText('Org Private App');
     await select.selectOption(f.a.id);
 
-    await expect(panel.locator('.login-guide > li > strong')).toHaveText([
-      '选择现有工作 GitHub App',
-      '在该 GitHub App 中配置登录 Callback URL',
-      '核对或补充该 GitHub App 的 OAuth 凭据',
-      '保存并启用登录',
-    ]);
+    // The same shape as OAuth App mode: the select with 添加 GitHub App beside it, then the chosen App; no step list.
+    const appPicker = panel.locator('.login-work-apps');
+    await expect(appPicker.locator('.login-app-picker-row').getByRole('button', { name: '添加 GitHub App', exact: true })).toBeVisible();
+    await expect(panel.locator('.login-guide')).toHaveCount(0);
     await expect(panel.getByRole('link', { name: '打开该 GitHub App 设置页', exact: true }))
       .toHaveAttribute('href', 'https://github.com/organizations/fixture/settings/apps/platform-work-app');
     await expect(panel.locator('.github-login-callback')).toHaveText(f.h.admin + '/auth/github/callback');
-    await expect(page.getByLabel('Client ID', { exact: true })).toHaveValue('Iv1.platform-work');
-    await expect(page.getByLabel('Client ID', { exact: true })).toHaveAttribute('readonly', '');
-    await expect(panel).toContainText('已加密保存该 GitHub App 的 Client secret，留空即可直接复用');
+    // Its manifest saved the OAuth credentials, so there is nothing to fill in.
+    await expect(page.getByLabel('Client ID', { exact: true })).toHaveCount(0);
+    await expect(appPicker).toContainText('Iv1.platform-work');
+    await expect(appPicker).toContainText('已保存，选中即可启用');
+    await expect(page.getByLabel('Client secret（只保存，不回读）', { exact: true })).toBeHidden();
 
     // Enable directly reusing manifest OAuth credentials (leave Client secret blank).
     await page.getByLabel('启用 GitHub 账号登录', { exact: true }).check();
@@ -143,7 +147,7 @@ test('向导里登记 OAuth App 后切到工作 GitHub App 并完成登录，再
     await page.reload();
     await expect(page.getByTestId('github-login-mode-github-app')).toBeChecked();
     await expect(page.getByTestId('github-login-app-select')).toHaveValue(f.a.id);
-    await expect(page.getByLabel('Client ID', { exact: true })).toHaveValue('Iv1.platform-work');
+    await expect(appPicker).toContainText('Iv1.platform-work');
 
     const redirect = new URL((await fetch(f.h.admin + '/auth/github/start', { redirect: 'manual' })).headers.get('location'));
     expect(redirect.searchParams.get('client_id')).toBe('Iv1.platform-work');
@@ -192,9 +196,11 @@ test('向导里登记 OAuth App 后切到工作 GitHub App 并完成登录，再
   }
 });
 
-test('切换或新建仓库 App 不会改动独立 OAuth 登录配置',async({page})=>{
-  const pem=generateKeyPairSync('rsa',{modulusLength:2048}).privateKey.export({type:'pkcs8',format:'pem'});let onboarding;
-  const h=await harness(undefined,undefined,store=>({onboarding:onboarding=new Onboarding(store,{fetcher:async()=>new Response(JSON.stringify({id:123,slug:'new-repository-app',pem,webhook_secret:testPassword(),client_id:'Iv1.repository',client_secret:testPassword()}))})}));
+test('切换或新建仓库 App 不会改动独立 OAuth 登录配置；登录卡片「添加 GitHub App」新建的 App 回到卡片并选中，不替换仓库默认 App',async({page})=>{
+  const pem=generateKeyPairSync('rsa',{modulusLength:2048}).privateKey.export({type:'pkcs8',format:'pem'});let onboarding,created=0;
+  // Each manifest conversion returns a new App: the first is the repository App, the second the one the sign-in card adds.
+  const converted=()=>{created+=1;const slug=created===1?'new-repository-app':'login-work-app';return new Response(JSON.stringify({id:122+created,slug,name:slug,pem,webhook_secret:testPassword(),client_id:created===1?'Iv1.repository':'Iv1.login-work',client_secret:testPassword()}));};
+  const h=await harness(undefined,undefined,store=>({onboarding:onboarding=new Onboarding(store,{fetcher:async()=>converted()})}));
   try{
     const{admin,password}=await setup(h);await onboarding.save('public',{origin:'https://bot.invalid'});
     const saved=await admin('/api/onboarding/github-login','PUT',{enabled:true,client_id:'Ov23.existing-login',client_secret:testPassword()});expect(saved.status).toBe(200);
@@ -203,7 +209,35 @@ test('切换或新建仓库 App 不会改动独立 OAuth 登录配置',async({pa
     await localLogin(page,h.admin,password);await page.goto(h.admin+'/onboarding/github/callback?code=manifest-code&state='+new URL(manifest.value.create_url).searchParams.get('state'));
     await expect(page.getByTestId('github-login-oauth-app-select')).toHaveValue(saved.value.github_login.oauth_app_id);await expect(page.getByLabel('启用 GitHub 账号登录',{exact:true})).toBeChecked();
     await expect(page.locator('#onboarding-panel')).toContainText('更换第 2 步的仓库默认 App 不会自动更改此处的登录配置');
-    expect(new URL((await fetch(h.admin+'/auth/github/start',{redirect:'manual'})).headers.get('location')).searchParams.get('client_id')).toBe('Ov23.existing-login');
+    expect(await activeClient(h.admin)).toBe('Ov23.existing-login');
+
+    // From the sign-in card: the guide prepares a manifest, which goes to GitHub in a new tab from the click.
+    await page.goto(h.admin+'/#/settings/github');
+    const card=page.getByTestId('settings-github-login');
+    await card.getByTestId('github-login-mode-github-app').check();
+    await card.getByTestId('github-login-app-add').click();
+    const adder=card.getByRole('group',{name:'添加 GitHub App',exact:true});
+    await adder.getByLabel('App 所属组织',{exact:true}).fill('fixture');await adder.getByLabel('App 名称',{exact:true}).fill('login-work-app');
+    await adder.getByRole('button',{name:'准备 GitHub 确认页',exact:true}).click();
+    const posted=[];
+    await page.context().route('https://github.com/**',route=>{posted.push({method:route.request().method(),url:route.request().url(),body:route.request().postData()||''});return route.fulfill({status:200,contentType:'text/html',body:'<p>GitHub</p>'});});
+    const [github]=await Promise.all([page.context().waitForEvent('page'),adder.getByRole('button',{name:'前往 GitHub 确认创建',exact:true}).click()]);
+    await github.waitForLoadState();await github.close();
+    expect(posted).toHaveLength(1);expect(posted[0].method).toBe('POST');
+    const createUrl=new URL(posted[0].url);expect(createUrl.pathname).toBe('/organizations/fixture/settings/apps/new');
+    expect(JSON.parse(new URLSearchParams(posted[0].body).get('manifest')).callback_urls).toEqual(['https://bot.invalid/auth/github/callback']);
+    // GitHub confirms: the card comes back with the new App chosen, and the address no longer names it.
+    await page.goto(h.admin+'/onboarding/github/callback?code=manifest-code&state='+createUrl.searchParams.get('state'));
+    await expect(card.getByTestId('github-login-mode-github-app')).toBeChecked();
+    await expect(card.getByTestId('github-login-app-select').locator('option:checked')).toContainText('login-work-app');
+    await expect(card.locator('.login-work-apps')).toContainText('已创建 GitHub App「login-work-app」并在下拉框中选中');
+    await expect.poll(()=>new URL(page.url()).search).toBe('');expect(new URL(page.url()).hash).toBe('#/settings/github');
+    // Nothing changed until saving: the repository App and the sign-in stay as they were.
+    expect((await admin('/api/onboarding')).value.app.slug).toBe('new-repository-app');
+    expect(await activeClient(h.admin)).toBe('Ov23.existing-login');
+    await card.getByRole('button',{name:'保存登录配置',exact:true}).click();
+    await expect(card.locator('.flash')).toContainText('GitHub 登录已启用（工作 GitHub App：login-work-app）');
+    expect(await activeClient(h.admin)).toBe('Iv1.login-work');
   }finally{await h.stop();rmSync(h.directory,{recursive:true,force:true});}
 });
 
@@ -226,7 +260,8 @@ test('系统设置「GitHub 接入」直接配置 GitHub 登录：登记 A 启�
     const option = () => select.locator('option:checked');
     const save = () => card.getByRole('button', { name: '保存登录配置', exact: true }).click();
     await expect(card.getByRole('heading', { name: 'GitHub 登录', exact: true })).toBeVisible();
-    // Without a verified public address the callback stays on this console, and the card says it only suits local testing.
+    // Without a verified public address the callback the add guide gives stays on this console, and the card says it only suits local testing.
+    await card.getByTestId('github-login-oauth-add').click();
     await expect(card.locator('.github-login-callback')).toHaveText(f.h.admin + '/auth/github/callback');
     await expect(card).toContainText('只适合在本机测试');
 
@@ -266,7 +301,11 @@ test('系统设置「GitHub 接入」直接配置 GitHub 登录：登记 A 启�
     await expect(option()).toHaveText('Login A · Ov23.login-a · 登录正在使用');
     await page.setViewportSize({ width: 390, height: 844 });
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    // On a phone the add button wraps under the select, and its guide fits the screen.
+    await card.getByTestId('github-login-oauth-add').click();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     expect(await card.locator('.github-login-callback').evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    await card.getByRole('group', { name: '添加 OAuth App', exact: true }).getByRole('button', { name: '取消', exact: true }).click();
 
     // B is not in use any more: it can be deleted after confirming.
     await select.selectOption({ label: 'Login B · Ov23.login-b' });
