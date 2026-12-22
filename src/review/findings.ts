@@ -40,6 +40,24 @@ export function skippedFilesProblem(list: unknown): string | null {
   for (const item of list) { const problem = skippedFileProblem(item); if (problem) return problem; }
   return null;
 }
+/** The commit-suggestion patch (#133): the exact replacement content an inline finding's anchored range can take. */
+export const findingSuggestionLimit = 4000;
+/**
+ * A `suggested_replacement` is only valid on a fresh inline finding anchored on the new side of the diff: GitHub's
+ * one-click suggestion commits the lines the review comment anchors, so a discussion finding, a carried earlier
+ * comment (`comment_id`, not posted again) or a LEFT-side anchor cannot carry one.
+ */
+export function findingSuggestionProblem(finding: any): string | null {
+  const suggestion = finding?.suggested_replacement;
+  if (suggestion === undefined) return null;
+  if (finding?.format !== 'inline') return 'suggested_replacement is only allowed on an inline finding; a discussion finding explains its fix in the body';
+  if (finding?.comment_id !== undefined) return 'suggested_replacement cannot be combined with comment_id: an earlier comment that still applies is not posted again';
+  if (typeof suggestion !== 'string' || !suggestion.trim()) return 'suggested_replacement must be a non-empty string';
+  if (suggestion.length > findingSuggestionLimit) return `suggested_replacement must be at most ${findingSuggestionLimit} characters`;
+  if (finding.side !== undefined && finding.side !== 'RIGHT') return 'suggested_replacement requires side RIGHT, the new side of the diff a suggestion commits';
+  if (finding.start_line !== undefined && finding.start_side !== undefined && finding.start_side !== 'RIGHT') return 'suggested_replacement requires start_side RIGHT, the new side of the diff a suggestion commits';
+  return null;
+}
 export function validateReview(value: any) {
   if (value?.product_defect !== undefined && typeof value.product_defect !== 'boolean') stop('model_review_invalid');
   if (!value || typeof value.summary !== 'string' || value.summary.length > 16000 || !Array.isArray(value.findings) || value.findings.length > 100
@@ -53,6 +71,7 @@ export function validateReview(value: any) {
   for(const finding of value.findings)if(['actionable','within_goal','requires_human_decision'].some(key=>finding[key]!==undefined&&typeof finding[key]!=='boolean'))stop('model_finding_invalid', undefined, '检视意见中的 actionable、within_goal 和 requires_human_decision 必须为布尔值。');
   for(const finding of value.findings)if(finding.comment_id!==undefined&&(!Number.isSafeInteger(finding.comment_id)||finding.comment_id<1))stop('model_finding_invalid', undefined, '检视意见的 comment_id 必须是行内评论 ID（正整数）。');
   for(const finding of value.findings)if(finding.human_action!==undefined&&(typeof finding.human_action!=='string'||finding.human_action.length>2000))stop('model_finding_invalid', undefined, '检视意见的 human_action 必须是不超过 2000 字符的字符串。');
+  for(const finding of value.findings){const suggestionProblem=findingSuggestionProblem(finding);if(suggestionProblem)stop('model_finding_invalid', undefined, `检视意见的 ${suggestionProblem}。`);}
   for (const finding of value.findings) {
     const titleProblem = findingTitleProblem(finding.title);
     if (titleProblem) stop('model_finding_invalid', undefined, `${titleProblem}。`);

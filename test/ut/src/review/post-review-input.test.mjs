@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { validateReviewDelivery } from '../../../../dist/review/post-review-input.js';
+import { validateReview } from '../../../../dist/review/findings.js';
 
 const pr = { kind: 'review.pr', object_number: 7 };
 const files = [{
@@ -141,5 +142,51 @@ test('post_review accepts and normalizes assignees and remove_labels on Issues w
     const res = validateReviewDelivery(issueTask, { summary: 'Review', remove_labels: bad });
     assert.equal(res.ok, false, `expected remove_labels=${JSON.stringify(bad)} to fail`);
     assert.equal(res.error.error, 'invalid_arguments');
+  }
+});
+test('inline findings may carry a suggested replacement anchored on the right side only', () => {
+  const finding = (extra) => ({ body: 'Fix', format: 'inline', selection_reason: 'line', path: 'src/new.ts', line: 2, ...extra });
+  const ok = validateReviewDelivery(pr, { summary: 'Review', findings: [finding({ suggested_replacement: 'new line\n' })] }, files);
+  assert.equal(ok.ok, true);
+  assert.equal(ok.value.findings[0].suggested_replacement, 'new line\n');
+  // A suggestion that defaults its side to RIGHT is fine; every other shape is rejected before anything is sent.
+  const defaulted = validateReviewDelivery(pr, { summary: 'Review', findings: [finding({ suggested_replacement: 'new' })] }, files);
+  assert.equal(defaulted.ok, true);
+  assert.equal(defaulted.value.findings[0].suggested_replacement, 'new');
+  for (const extra of [
+    { format: 'discussion', suggested_replacement: 'x' },
+    { comment_id: 12, suggested_replacement: 'x' },
+    { side: 'LEFT', suggested_replacement: 'x' },
+    { start_line: 1, start_side: 'LEFT', suggested_replacement: 'x' },
+    { suggested_replacement: '  \n ' },
+    { suggested_replacement: 'x'.repeat(4001) },
+    { suggested_replacement: 42 },
+  ]) {
+    const bad = validateReviewDelivery(pr, { summary: 'Review', findings: [finding(extra)] }, files);
+    assert.equal(bad.ok, false, JSON.stringify(extra));
+    assert.equal(bad.error.error, 'invalid_arguments');
+    assert.match(bad.error.detail, /suggested_replacement/);
+  }
+});
+
+test('validateReview enforces the same suggestion shape on finish_review results', () => {
+  const base = {
+    summary: 'Summary',
+    findings: [{
+      body: 'Fix', format: 'inline', selection_reason: 'line', actionable: true, within_goal: true, requires_human_decision: false,
+      path: 'src/new.ts', line: 2, side: 'RIGHT', suggested_replacement: 'new',
+    }],
+  };
+  assert.equal(validateReview(structuredClone(base)).findings[0].suggested_replacement, 'new');
+  for (const mutate of [
+    f => ({ ...f, format: 'discussion' }),
+    f => ({ ...f, side: 'LEFT' }),
+    f => ({ ...f, start_line: 1, start_side: 'LEFT' }),
+    f => ({ ...f, comment_id: 5 }),
+    f => ({ ...f, suggested_replacement: ' '.repeat(4001) }),
+  ]) {
+    const bad = structuredClone(base);
+    bad.findings[0] = mutate(bad.findings[0]);
+    assert.throws(() => validateReview(bad), /model_finding_invalid/);
   }
 });

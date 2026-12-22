@@ -1,6 +1,6 @@
 import { TaskError } from '../agent/common.js';
 import { commentMediaSchema, planMarkdownMedia, type StoredMedia } from '../github/pull-request-media.js';
-import { inlineLocation, reviewConclusions, findingTitleProblem, findingSeverityProblem, findingRuleIdProblem, skippedFilesProblem, type SkippedFile } from './findings.js';
+import { findingSuggestionLimit, findingSuggestionProblem, inlineLocation, reviewConclusions, findingTitleProblem, findingSeverityProblem, findingRuleIdProblem, skippedFilesProblem, type SkippedFile } from './findings.js';
 import { normalizeRuleId } from './rule-catalog.js';
 import { humanDecisionSchema, validateHumanDecision, type HumanDecisionCard } from '../board/decision.js';
 import type { Row } from '../storage/database.js';
@@ -92,6 +92,10 @@ export const postReviewTool = fn(
           },
           comment_id: { type: 'integer', minimum: 1 },
           selection_reason: { type: 'string' },
+          suggested_replacement: {
+            type: 'string', maxLength: findingSuggestionLimit,
+            description: 'For a local, deterministic, directly replaceable fix on this inline finding: the exact replacement content for the anchored range (the single line, or the whole start_line..line range), rendered by the control plane as a one-click GitHub suggestion the author can commit. Only with format inline, side RIGHT, and no comment_id; never for new files, design choices, multi-site changes, or anything a commit of this range could not fix alone.',
+          },
         },
       },
     },
@@ -409,6 +413,8 @@ export function validateReviewDelivery(
     if (severityProblem) return { ok: false, error: { error: 'invalid_arguments', detail: `${severityProblem}. Nothing was sent.` } };
     const ruleProblem = findingRuleIdProblem(f.rule_id);
     if (ruleProblem) return { ok: false, error: { error: 'invalid_arguments', detail: `${ruleProblem}. Nothing was sent.` } };
+    const suggestionProblem = findingSuggestionProblem(f);
+    if (suggestionProblem) return { ok: false, error: { error: 'invalid_arguments', detail: `${suggestionProblem}. Nothing was sent.` } };
     const ruleId = f.rule_id !== undefined ? normalizeRuleId(f.rule_id) : null;
     rawFindings.push({
       id: typeof f.id === 'string' && f.id.trim() ? f.id.trim() : `F${seq++}`,
@@ -421,6 +427,7 @@ export function validateReviewDelivery(
       ...(f.line !== undefined ? { line: Number(f.line) } : {}),
       ...(f.side !== undefined ? { side: f.side } : f.format === 'inline' ? { side: 'RIGHT' } : {}),
       ...(f.start_line !== undefined ? { start_line: Number(f.start_line), start_side: f.start_side ?? f.side ?? 'RIGHT' } : {}),
+      ...(f.suggested_replacement !== undefined ? { suggested_replacement: f.suggested_replacement } : {}),
       ...(f.comment_id !== undefined ? { comment_id: Number(f.comment_id) } : {}),
       actionable: Boolean(f.actionable),
       requires_human_decision: Boolean(f.requires_human_decision),

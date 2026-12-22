@@ -7,6 +7,7 @@ import { harness, setup, account, repository } from '../../../fixtures/helpers.m
 import { enqueue } from '../../../../dist/review/queue.js';
 import { GitHub } from '../../../../dist/github/client.js';
 import { Publisher } from '../../../../dist/github/publisher.js';
+import { findingMarkerId } from '../../../../dist/github/inline-comment.js';
 import { Redactor } from '../../../../dist/agent/common.js';
 import { validateReview } from '../../../../dist/review/findings.js';
 import { reviewLanguage, summaryComment, promptedBy, humanItems, reviewText } from '../../../../dist/github/text.js';
@@ -539,4 +540,20 @@ test('an unconfirmed summary replay recovers the remote comment and rebuilds its
   assert.equal(f.state.comments.length, 1);
   assert.ok(f.state.requests.slice(writes).some(request => request === 'GET /repos/fixture/project-101/issues/7/comments'));
   assert.equal((await f.h.store.pg.sql`SELECT comment_id FROM review_summaries`)[0].comment_id, commentId);
+});
+
+test('an inline finding with a suggested replacement posts a commit-suggestion block, and degrades fenced when unanchorable', async t => {
+  const f = await fixture(t);
+  // Anchored on the diff: the suggestion renders as a GitHub-native suggestion block inside the inline review comment.
+  await f.review('b', { summary: 'Summary', findings: [{ ...inlineFinding, suggested_replacement: 'const b = a;' }] });
+  const posted = f.state.reviewComments[0].body;
+  assert.ok(posted.includes('Off by one: `b` should be `a`.\n\n```suggestion\nconst b = a;\n```\n\n<!-- dept-bot-finding:f-inline -->'), JSON.stringify(posted));
+  assert.equal(findingMarkerId(posted), 'f-inline');
+  // No anchor in the live diff: the finding is not posted as a review comment; the block degrades into the summary
+  // comment's pending details, fenced (indented by the renderer) but not clickable.
+  await f.review('c', { summary: 'Degrade', findings: [{ ...inlineFinding, suggested_replacement: 'const b = a;' }] }, { language: 'zh', files: [{ filename: 'other.js', patch: '@@ -1 +1 @@\n+x' }] });
+  assert.equal(f.state.reviewComments.length, 1);
+  const summary = f.state.comments[0].body;
+  assert.ok(summary.includes('```suggestion'), JSON.stringify(summary));
+  assert.ok(summary.includes('const b = a;'), JSON.stringify(summary));
 });

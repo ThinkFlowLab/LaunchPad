@@ -14,11 +14,33 @@ function findingMeta(finding: FindingFields): FindingMeta {
   return meta;
 }
 
+/**
+ * The commit-suggestion block (#133): the replacement content a person can apply with GitHub's one-click
+ * "Commit suggestion". The fence grows past the longest backtick run that starts a line of the replacement, so
+ * fenced content of its own (docs, nested code blocks) cannot close the suggestion block. Returns null when
+ * there is nothing to render; the caller then leaves the comment body alone.
+ */
+export function suggestionBlock(replacement: unknown): string | null {
+  if (typeof replacement !== 'string') return null;
+  const content = replacement.replace(/\r\n?/g, '\n').replace(/^\n+/, '').replace(/\n+$/, '');
+  if (!content.trim()) return null;
+  let longest = 0;
+  for (const line of content.split('\n')) {
+    const ticks = /^(`+)/.exec(line)?.[1] ?? '';
+    if (ticks.length > longest) longest = ticks.length;
+  }
+  const fence = '`'.repeat(Math.max(3, longest + 1));
+  return `${fence}suggestion\n${content}\n${fence}`;
+}
+
 export function inlineCommentBody(
-  finding: FindingFields & { id: string; body: string },
+  finding: FindingFields & { id: string; body: string; suggested_replacement?: unknown },
   kind: 'reply' | 'review',
 ): string {
-  const body = finding.body + `\n\n<!-- dept-bot-finding:${finding.id} -->`;
+  // A suggestion block only rides a review comment, where a real diff position makes it committable; the finding
+  // marker stays the last marker on the wire so a replacement quoting another marker cannot win.
+  const block = kind === 'review' ? suggestionBlock(finding.suggested_replacement) : null;
+  const body = finding.body + (block ? `\n\n${block}` : '') + `\n\n<!-- dept-bot-finding:${finding.id} -->`;
   if (kind === 'reply') return body;
   const meta = findingMeta(finding);
   return meta.title || meta.severity ? body + `\n<!-- dept-bot-meta:${encodeURIComponent(JSON.stringify(meta))} -->` : body;

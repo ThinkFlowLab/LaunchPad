@@ -37,3 +37,22 @@ test('legacy comments only derive a display title when resolved and keep the vis
   assert.deepEqual(resolvedCommentDetails(body), { title: 'x'.repeat(159) + '…', body: visible });
   assert.deepEqual(resolvedCommentDetails('<!-- dept-bot-finding:F1 -->'), {});
 });
+
+test('review suggestions render a commit-suggestion block after the body; fences grow past fenced content', () => {
+  const finding = { id: 'F2', body: 'Guard is inverted.' };
+  // The block sits between the body and the finding marker, so the marker stays the last marker on the wire.
+  const plain = inlineCommentBody({ ...finding, suggested_replacement: 'if (total < 0) {\n  throw new Error("negative");\n}\n' }, 'review');
+  assert.ok(plain.startsWith('Guard is inverted.\n\n```suggestion\nif (total < 0) {\n  throw new Error("negative");\n}\n```\n\n<!-- dept-bot-finding:F2 -->'), JSON.stringify(plain));
+  // A replacement whose lines start with fences gets a longer opening fence, so it cannot close the block.
+  const fenced = inlineCommentBody({ ...finding, suggested_replacement: '```\ncode\n```' }, 'review');
+  assert.ok(fenced.includes('\n````suggestion\n```\ncode\n```\n````\n'), JSON.stringify(fenced));
+  // CRLF normalizes to LF and leading/trailing blank lines drop; the real marker still wins over a quoted one.
+  const crlf = inlineCommentBody({ ...finding, suggested_replacement: '\r\nconst a = 1;\r\nconst b = 2;\r\n' }, 'review');
+  assert.ok(crlf.includes('```suggestion\nconst a = 1;\nconst b = 2;\n```'), JSON.stringify(crlf));
+  assert.ok(crlf.endsWith('<!-- dept-bot-finding:F2 -->'));
+  assert.equal(findingMarkerId(crlf), 'F2');
+  // Reply comments never render a suggestion; a blank or missing suggestion leaves the body unchanged.
+  assert.equal(inlineCommentBody({ ...finding, suggested_replacement: 'const a = 1;' }, 'reply'), inlineCommentBody(finding, 'reply'));
+  assert.equal(inlineCommentBody({ ...finding, suggested_replacement: ' \n ' }, 'review'), inlineCommentBody(finding, 'review'));
+  assert.equal(inlineCommentBody(finding, 'review'), inlineCommentBody({ ...finding, suggested_replacement: undefined }, 'review'));
+});

@@ -153,6 +153,11 @@ at a removed (`-`) line. A finding with a real diff position uses `format: inlin
 commit does not contain the line you mean, use `format: discussion` instead of pretending it has a
 valid inline position.
 
+For a local, deterministic, directly replaceable defect, add `suggested_replacement` to the inline
+finding: the exact replacement content for the anchored range (the single `line`, or
+`start_line`..`line`) on `side: RIGHT`, rendered as a one-click GitHub suggestion: real code for
+that range only, never prose, ellipsis or secrets.
+
 Changes to `.agents/skills/` change what the bot does. The summary must say explicitly
 that those changes need a human decision, and they never take effect for the current task.
 

@@ -5,7 +5,7 @@ import { GitHub } from './client.js';
 import { operationId, sha, stop, TaskError } from '../agent/common.js';
 import { reviewText, summaryComment, humanItems, markHuman, type HumanItem, type Place, type Prompted } from './text.js';
 import { inlineLocation } from '../review/findings.js';
-import { findingMarkerId, inlineCommentBody, pendingCommentMeta, resolvedCommentDetails } from './inline-comment.js';
+import { findingMarkerId, inlineCommentBody, pendingCommentMeta, resolvedCommentDetails, suggestionBlock } from './inline-comment.js';
 import { indexedReviewSummary, recordBotPrHead, saveReviewSummary } from '../review/repo.js';
 import { assertTaskExternalEffect } from '../tasks/management.js';
 import { objectReviewPublishHistory, recordReviewPublishState, reviewPacingConfig } from '../review/pacing.js';
@@ -138,7 +138,14 @@ export class Publisher {
       .filter(c=>String(c.user?.id)===this.github.actorId&&!c.in_reply_to_id).map(c=>[Number(c.id),c]):[]);
     const kept=new Map<string,any>();for(const f of result.findings){const c=earlier.get(Number(f.comment_id));if(c)kept.set(f.id,c);}
     for (const finding of result.findings) { const location = pr && finding.format==='inline' && !kept.has(finding.id) ? inlineLocation(finding,files) : null; if(location)locations.set(finding.id,location); }
-    const text = reviewText(result.summary, result.findings.map((finding:any)=>({...finding,body:markHuman(language,finding)})), new Set([...locations.keys(),...kept.keys()]));
+    // An inline finding that cannot anchor a review comment (fork or permission cases) degrades into the summary
+    // comment; its suggested replacement rides along as a fenced block instead of being lost (#133).
+    const degraded=(finding:any)=>{
+      const body=markHuman(language,finding);
+      const block=pr&&finding.format==='inline'&&!locations.has(finding.id)&&!kept.has(finding.id)?suggestionBlock(finding.suggested_replacement):null;
+      return block?{...finding,body:body+`\n\n${block}`}:{...finding,body};
+    };
+    const text = reviewText(result.summary, result.findings.map(degraded), new Set([...locations.keys(),...kept.keys()]));
     for(const finding of text.findings){
       const location=locations.get(finding.id);
       if(location)inline.push({body:inlineCommentBody(finding,'review'),...location});
