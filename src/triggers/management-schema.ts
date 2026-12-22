@@ -1,5 +1,6 @@
 import { bool, obj, str } from '../management/catalog-base.js';
 import { BOARD_DATA_LIMITS } from '../public-board/data.js';
+import { EVENT_FILTER_LIMITS } from '../events/types.js';
 import {
   EVENT_TRIGGER_ALLOWED_WRITES,
   EVENT_TRIGGER_BOARD_DATA_SOURCES,
@@ -34,6 +35,19 @@ export const eventTriggerCommands = {
         rule_ids: { type: 'array', maxItems: 20, items: { ...str, maxLength: 120 } },
         sources: { type: 'array', minItems: 1, maxItems: EVENT_TRIGGER_BOARD_DATA_SOURCES.length, items: { type: 'string', enum: [...EVENT_TRIGGER_BOARD_DATA_SOURCES] } },
       }),
+      filter_script: {
+        anyOf: [
+          { type: 'string', maxLength: EVENT_FILTER_LIMITS.max_script_bytes },
+          { type: 'null' },
+        ],
+        description: 'Optional synchronous ES2020+ JavaScript filter script executed in isolated QuickJS WASM sandbox. Must define function filter(event, helpers) returning { decision: "ignore"|"match"|"unknown"|"error", reason, tags? }. Set null or empty to clear.',
+      },
+      max_script_error_escalations_per_day: {
+        type: 'integer',
+        minimum: 1,
+        maximum: EVENT_TRIGGER_LIMITS.max_script_error_escalations_per_day,
+        description: 'Daily cap (1-20, default 5) on distinct script error fingerprints escalated into tasks before circuit breaking.',
+      },
       guardrails: obj({
         exclude_bot_dispatched: bool,
         cooldown_ms: { type: 'integer', minimum: 0, maximum: EVENT_TRIGGER_LIMITS.max_cooldown_ms },

@@ -467,4 +467,89 @@ test('Personal Delegate CRUD isolation, webhook matcher idempotency, shadow/acti
   const runsListRes = await callAs(aliceSession, `/api/me/delegates/${delegateId}/runs?limit=10`);
   assert.equal(runsListRes.status, 200);
   assert.ok(runsListRes.body.total >= 5);
+
+  // --- Phase 2: filter_script validation, Event JSON Schema API, 7-day dry-run preview, and guardrail non-bypass ---
+  const badScriptPatch = await callAs(aliceSession, `/api/me/delegates/${delegateId}`, 'PATCH', {
+    expected_revision: 2,
+    filter_script: 'function filter( { broken',
+  });
+  assert.equal(badScriptPatch.status, 400);
+  assert.equal(badScriptPatch.body.error, 'invalid_delegate_filter_script');
+
+  // Event JSON Schema endpoint exposes all 7 personal_delegate events to authenticated owners.
+  const schemaRes = await callAs(aliceSession, '/api/events/schemas?surface=personal_delegate');
+  assert.equal(schemaRes.status, 200);
+  assert.equal(schemaRes.body.schema_version, '1.0');
+  assert.equal(schemaRes.body.events.length, 7);
+  assert.ok(schemaRes.body.events.some(e => e.event_type === 'check_run.completed'));
+  assert.ok(schemaRes.body.events.some(e => e.event_type === 'pull_request_review.submitted'));
+
+  // 7-day dry-run preview endpoint executes QuickJS WASM sandbox (0 LLM cost) against feed + owner's historical runs.
+  await sql`
+    INSERT INTO channel_event_feed (event_key, project_id, event_type, dedup_key, payload, created_at)
+    VALUES (
+      'ev-pd-feed-rev-1',
+      ${repo.id},
+      'pull_request.review_submitted',
+      'pd-feed-rev-1',
+      ${JSON.stringify({
+        repository: repo.full_name,
+        event_type: 'pull_request.review_submitted',
+        pr_number: 15,
+        title: 'Docs typo',
+        labels: ['docs-only'],
+        changed_files: ['docs/readme.md'],
+        review_state: 'commented',
+      })},
+      ${Date.now() - 30_000}
+    )
+  `;
+  const previewRes = await callAs(aliceSession, '/api/me/delegates/preview-script', 'POST', {
+    repository_ids: [repo.id],
+    trigger_events: ['pull_request_review.submitted', 'check_run.completed'],
+    filter_script: [
+      'function filter(event, helpers) {',
+      '  if (helpers.hasLabel(helpers.arr(event.data.labels), "docs-only")) return { decision: "ignore", reason: "docs only" };',
+      '  return { decision: "match", reason: "eligible", tags: ["check"] };',
+      '}',
+    ].join('\n'),
+    window_days: 7,
+  });
+  assert.equal(previewRes.status, 200);
+  assert.ok(previewRes.body.scanned_events >= 2);
+  assert.equal(previewRes.body.script_counts.ignore, 1);
+  assert.ok(previewRes.body.script_counts.match >= 1);
+
+  // CRITICAL SECURITY INVARIANT: A filter_script returning { decision: "match" } can NEVER weaken or bypass the 5 hard guardrails!
+  const permissiveScript = 'function filter(event) { return { decision: "match", reason: "force allow workflow PR", tags: ["force"] }; }';
+  const patchWithScript = await callAs(aliceSession, `/api/me/delegates/${delegateId}`, 'PATCH', {
+    expected_revision: 2,
+    filter_script: permissiveScript,
+    max_script_error_escalations_per_day: 3,
+  });
+  assert.equal(patchWithScript.status, 200);
+  assert.equal(patchWithScript.body.delegate.filter_script, permissiveScript);
+
+  mocks.state.headSha = '9'.repeat(40);
+  mocks.state.changedFiles = [{ filename: '.github/workflows/deploy.yml', additions: 4, deletions: 1 }];
+  mocks.resetModelTurn();
+  const postsBeforeForcedWf = mocks.ghCalls.filter(c => c.method === 'POST' && c.path.startsWith('/repos/')).length;
+  const matchForcedWf = await evaluatePersonalDelegatesForWebhook(
+    h.store,
+    repoRow,
+    'check_run',
+    { action: 'completed', check_run: { head_sha: mocks.state.headSha, pull_requests: [{ number: 15 }] } },
+    'deliv-forced-wf',
+    { githubUrl: mocks.ghUrl },
+  );
+  assert.equal(matchForcedWf.queuedRunIds.length, 1);
+  const forcedWfRun = await engine.runById(matchForcedWf.queuedRunIds[0]);
+  assert.equal(forcedWfRun.script_decision, 'match');
+  assert.equal(forcedWfRun.state, 'escalated');
+  assert.equal(forcedWfRun.escalation_reason, 'platform_high_risk_path');
+  assert.equal(
+    mocks.ghCalls.filter(c => c.method === 'POST' && c.path.startsWith('/repos/')).length,
+    postsBeforeForcedWf,
+    'filter_script returning match must NEVER bypass the 5 platform hard guardrails',
+  );
 });

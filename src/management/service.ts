@@ -515,6 +515,9 @@ export class ManagementService {
       return traceClean(await runPrMetricsManagementQuery(this.store,actor,operation,target.project_id,ids,args,rev));
     }
     if(EVENT_TRIGGER_MANAGEMENT_QUERY_SET.has(operation)){
+      if(operation==='describe_event_schemas'&&(!target.project_id||target.project_id==='platform')){
+        return traceClean(await runEventTriggerManagementQuery(this.store,actor,operation,'platform',args,'platform'));
+      }
       if(!target.project_id||target.project_id==='platform')fail(400,'project_target_required');
       await this.scope(actor,target.project_id,'tasks.read');
       return traceClean(await runEventTriggerManagementQuery(this.store,actor,operation,target.project_id,args,await this.revision({project_id:target.project_id})));

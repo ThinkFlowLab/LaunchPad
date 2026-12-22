@@ -20,6 +20,19 @@ import { validateWorkflowDispatchPolicy } from '../tasks/workflow-dispatch.js';
 import { liveRoleConfiguration } from '../roles/definition.js';
 import { readPolicy } from '../projects/repo/configuration.js';
 import { oldSql } from '../db/old-sql.js';
+import { matchesBranchPattern, matchesWorkflowPattern } from '../public-board/extension-triggers.js';
+import {
+  describeEventSchemas,
+  detectScriptDataDependencies,
+  dryRunFilterScript,
+  fromChannelEventItem,
+  fromProjectTriggerFacts,
+  resolveCanonicalEventType,
+  validateFilterScript,
+  EVENT_FILTER_LIMITS,
+  type CanonicalEventEnvelope,
+  type EventSurface,
+} from '../events/index.js';
 import {
   EVENT_TRIGGER_ALLOWED_WRITES,
   EVENT_TRIGGER_BOARD_DATA_SOURCES,
@@ -258,6 +271,35 @@ function validateGuardrails(raw: unknown): EventTriggerGuardrails {
   };
 }
 
+async function validateOptionalTriggerFilterScript(raw: unknown): Promise<string | null> {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'string') return fail(400, 'invalid_event_trigger_filter_script', 'filter_script');
+  if (!raw.trim()) return null;
+  if (raw.includes('\0') || Buffer.byteLength(raw, 'utf8') > EVENT_FILTER_LIMITS.max_script_bytes) {
+    return fail(400, 'invalid_event_trigger_filter_script', 'filter_script');
+  }
+  const checked = await validateFilterScript(raw);
+  if (!checked.valid) {
+    return fail(400, 'invalid_event_trigger_filter_script', 'filter_script', {
+      error_code: checked.error_code ?? 'syntax_error',
+      reason: checked.reason ?? 'Invalid filter script',
+      line: checked.line ?? null,
+    });
+  }
+  return raw;
+}
+
+function validateTriggerMaxScriptErrorEscalations(raw: unknown, fallback?: number): number {
+  if (raw === undefined || raw === null) {
+    return fallback ?? EVENT_TRIGGER_LIMITS.default_script_error_escalations_per_day;
+  }
+  const val = Number(raw);
+  if (!Number.isSafeInteger(val) || val < 1 || val > EVENT_TRIGGER_LIMITS.max_script_error_escalations_per_day) {
+    return fail(400, 'invalid_event_trigger_guardrails', 'max_script_error_escalations_per_day');
+  }
+  return val;
+}
+
 async function validateTaskConfig(
   store: Store,
   actor: ActorContext,
@@ -489,6 +531,13 @@ export function projectEventTriggerRunRow(row: Row): EventTriggerRunRecord {
     const parsed = JSON.parse(String(row.facts_json || '{}'));
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) facts = parsed;
   } catch { /* ignore */ }
+  let scriptTags: string[] = [];
+  if (row.script_tags) {
+    try {
+      const parsedTags = typeof row.script_tags === 'string' ? JSON.parse(row.script_tags) : row.script_tags;
+      if (Array.isArray(parsedTags)) scriptTags = parsedTags.filter((v): v is string => typeof v === 'string');
+    } catch { /* ignore */ }
+  }
   return {
     id: String(row.id),
     trigger_id: String(row.trigger_id),
@@ -499,6 +548,12 @@ export function projectEventTriggerRunRow(row: Row): EventTriggerRunRecord {
     task_id: row.task_id ? String(row.task_id) : null,
     status: String(row.status) as EventTriggerRunStatus,
     reason: row.reason ? String(row.reason) : null,
+    script_decision: row.script_decision ? String(row.script_decision) as EventTriggerRunRecord['script_decision'] : null,
+    script_reason: row.script_reason ? String(row.script_reason) : null,
+    script_tags: scriptTags,
+    script_error_code: row.script_error_code ? String(row.script_error_code) : null,
+    script_error_line: row.script_error_line != null ? Number(row.script_error_line) : null,
+    script_error_fingerprint: row.script_error_fingerprint ? String(row.script_error_fingerprint) : null,
     facts,
     day: Number(row.day || 0),
     created_at_ms: Number(row.created_at_ms || 0),
@@ -748,6 +803,13 @@ export async function saveEventTrigger(
   }
 
   const filters = validateFilters(event, rawSpec.filters !== undefined ? rawSpec.filters : existingSpec?.filters);
+  const filterScript = rawSpec.filter_script !== undefined
+    ? await validateOptionalTriggerFilterScript(rawSpec.filter_script)
+    : (existingSpec?.filter_script ?? null);
+  const maxScriptErrorEscalations = validateTriggerMaxScriptErrorEscalations(
+    rawSpec.max_script_error_escalations_per_day,
+    existingSpec?.max_script_error_escalations_per_day,
+  );
   const guardrails = validateGuardrails(rawSpec.guardrails !== undefined ? rawSpec.guardrails : existingSpec?.guardrails);
   const taskConfig = await validateTaskConfig(
     store,
@@ -765,6 +827,8 @@ export async function saveEventTrigger(
     owner_id: ownerId,
     maintainer_id: maintainerId,
     filters,
+    ...(filterScript ? { filter_script: filterScript } : {}),
+    max_script_error_escalations_per_day: maxScriptErrorEscalations,
     guardrails,
     task: taskConfig,
   };
@@ -911,6 +975,180 @@ export async function controlEventTrigger(
   });
 }
 
+function structuredMatchesTriggerEnvelope(
+  event: EventTriggerType,
+  filters: EventTriggerFilters,
+  env: CanonicalEventEnvelope,
+): boolean {
+  const d = env.data;
+  if (event === 'workflow_run' || event === 'workflow_job') {
+    const wfName = String(d.workflow_name ?? d.workflow ?? '');
+    const wfPath = String(d.workflow_path ?? '');
+    const branch = String(d.branch ?? '');
+    const conclusion = typeof d.conclusion === 'string' ? d.conclusion.toLowerCase() : '';
+    const triggerEvent = typeof d.trigger_event === 'string' ? d.trigger_event.toLowerCase() : '';
+    const jobName = String(d.job_name ?? '');
+    if (filters.workflow && !matchesWorkflowPattern(wfName, wfPath, filters.workflow)) return false;
+    if (event === 'workflow_job' && filters.job_name && !matchesBranchPattern(jobName.toLowerCase(), filters.job_name.toLowerCase())) return false;
+    if (filters.branch && !matchesBranchPattern(branch, filters.branch)) return false;
+    if (filters.conclusions?.length && (!conclusion || !filters.conclusions.includes(conclusion))) return false;
+    if (event === 'workflow_run' && filters.trigger_events?.length) {
+      const matched = Boolean(triggerEvent && filters.trigger_events.includes(triggerEvent));
+      const fallback = Boolean(d.schedule_guard_fallback && triggerEvent === 'workflow_dispatch' && filters.trigger_events.includes('schedule'));
+      if (!matched && !fallback) return false;
+    }
+    return true;
+  }
+  const sources = filters.sources?.length ? filters.sources : ['oidc'];
+  const source = typeof d.source === 'string' ? d.source.toLowerCase() : '';
+  if (!sources.includes(source as EventTriggerBoardDataSource)) return false;
+  if (filters.rule_ids?.length && !filters.rule_ids.includes(String(d.rule_id ?? ''))) return false;
+  const paths = Array.isArray(d.paths) ? d.paths.map(String) : [];
+  if (filters.path_prefix && !paths.some(p => p === filters.path_prefix || p.startsWith(`${filters.path_prefix}/`))) return false;
+  return true;
+}
+
+/** Zero-LLM 7-day dry-run of an event trigger's structured filters + optional QuickJS filter_script. */
+export async function previewEventTriggerScript(
+  store: Store,
+  projectId: string,
+  rawArgs: Record<string, any>,
+  clock: () => number = Date.now,
+): Promise<Json> {
+  const eventRaw = typeof rawArgs.event === 'string' ? rawArgs.event.trim() : '';
+  if (!EVENT_TYPE_SET.has(eventRaw)) {
+    return fail(400, 'invalid_event_trigger_event', 'event', { allowed: [...EVENT_TRIGGER_TYPES] });
+  }
+  const event = eventRaw as EventTriggerType;
+  const filters = validateFilters(event, rawArgs.filters);
+  const filterScript = await validateOptionalTriggerFilterScript(rawArgs.filter_script);
+  const canonicalType = resolveCanonicalEventType(event)!;
+  const nowMs = clock();
+  const windowDays = 7;
+  const sinceMs = nowMs - windowDays * 86_400_000;
+  const repository = String(store.directory.project(projectId)?.full_name ?? projectId);
+
+  const feedRows = await store.pg.sql`
+    SELECT project_id, event_type, dedup_key, payload, created_at
+    FROM channel_event_feed
+    WHERE project_id = ${projectId}
+      AND event_type = ${canonicalType}
+      AND created_at >= ${sinceMs}
+    ORDER BY created_at DESC, id DESC
+    LIMIT 501
+  `;
+  const truncated = feedRows.length > 500;
+  const envelopes: Array<{ envelope: CanonicalEventEnvelope; created_at: number }> = [];
+  const seenDedup = new Set<string>();
+  for (const row of feedRows.slice(0, 500)) {
+    let payload: Json = {};
+    try { payload = JSON.parse(String(row.payload || '{}')) as Json; } catch { continue; }
+    const dedupKey = String(row.dedup_key);
+    seenDedup.add(dedupKey);
+    envelopes.push({
+      envelope: fromChannelEventItem({
+        project_id: projectId,
+        repository,
+        event_type: canonicalType,
+        dedup_key: dedupKey,
+        created_at: Number(row.created_at),
+        payload,
+      }, store),
+      created_at: Number(row.created_at),
+    });
+  }
+
+  // Supplement with recent project_event_trigger_runs facts when channel_event_feed has gaps.
+  if (envelopes.length < 500) {
+    const runRows = await store.pg.sql`
+      SELECT dedup_key, event_type, facts_json, created_at_ms
+      FROM project_event_trigger_runs
+      WHERE project_id = ${projectId}
+        AND event_type = ${event}
+        AND created_at_ms >= ${sinceMs}
+      ORDER BY created_at_ms DESC, id DESC
+      LIMIT ${500 - envelopes.length}
+    `;
+    for (const row of runRows) {
+      const dedupKey = String(row.dedup_key);
+      if (seenDedup.has(dedupKey)) continue;
+      let facts: Record<string, unknown> = {};
+      try { facts = JSON.parse(String(row.facts_json || '{}')) as Record<string, unknown>; } catch { continue; }
+      seenDedup.add(dedupKey);
+      envelopes.push({
+        envelope: fromProjectTriggerFacts({
+          project_id: projectId,
+          repository,
+          event_type: event,
+          dedup_key: dedupKey,
+          facts,
+          occurred_at_ms: Number(row.created_at_ms),
+          store,
+        }),
+        created_at: Number(row.created_at_ms),
+      });
+    }
+  }
+
+  const matched = envelopes.filter(entry => structuredMatchesTriggerEnvelope(event, filters, entry.envelope));
+  let scriptCounts: { ignore: number; match: number; unknown: number; error: number } | null = null;
+  let scriptEvaluated = 0;
+  let scriptTruncated = false;
+  let estimatedTriggers = matched.length;
+  const samples: Json[] = [];
+
+  if (filterScript) {
+    const dryRun = await dryRunFilterScript(filterScript, matched.map(m => m.envelope));
+    scriptCounts = dryRun.counts;
+    scriptEvaluated = dryRun.results.length;
+    scriptTruncated = dryRun.truncated_by_budget;
+    estimatedTriggers = dryRun.counts.match + dryRun.counts.unknown + dryRun.counts.error;
+    for (let i = 0; i < dryRun.results.length && samples.length < 25; i++) {
+      const m = matched[i]!;
+      const res = dryRun.results[i]!;
+      const d = m.envelope.data;
+      samples.push({
+        event_type: m.envelope.event_type,
+        dedup_key: m.envelope.dedup_key,
+        created_at: m.created_at,
+        title: String(d.display_title ?? d.job_name ?? d.workflow_name ?? d.rule_name ?? m.envelope.dedup_key),
+        html_url: typeof d.html_url === 'string' ? d.html_url : null,
+        script_decision: res.decision,
+        script_reason: res.reason,
+        script_tags: res.tags,
+        script_error_code: res.error_code ?? null,
+        script_error_line: res.line ?? null,
+      });
+    }
+  } else {
+    for (const m of matched.slice(0, 25)) {
+      const d = m.envelope.data;
+      samples.push({
+        event_type: m.envelope.event_type,
+        dedup_key: m.envelope.dedup_key,
+        created_at: m.created_at,
+        title: String(d.display_title ?? d.job_name ?? d.workflow_name ?? d.rule_name ?? m.envelope.dedup_key),
+        html_url: typeof d.html_url === 'string' ? d.html_url : null,
+      });
+    }
+  }
+
+  return {
+    window_days: windowDays,
+    event,
+    canonical_event_type: canonicalType,
+    scanned_events: envelopes.length,
+    truncated,
+    structured_matched: matched.length,
+    script_evaluated: scriptEvaluated,
+    script_counts: scriptCounts,
+    script_dependencies: filterScript ? detectScriptDataDependencies(filterScript) : [],
+    script_truncated: scriptTruncated,
+    estimated_triggers: estimatedTriggers,
+    samples,
+  };
+}
+
 export async function runEventTriggerManagementQuery(
   store: Store,
   actor: ActorContext,
@@ -919,7 +1157,24 @@ export async function runEventTriggerManagementQuery(
   args: Record<string, any>,
   projectRevision: string,
 ): Promise<Json> {
+  if (operation === 'describe_event_schemas') {
+    if (projectId !== 'platform') authorize(actor, 'tasks.read', { project_id: projectId });
+    const surface = typeof args.surface === 'string' ? (args.surface as EventSurface) : undefined;
+    const events = Array.isArray(args.events) ? args.events.map(String) : undefined;
+    const includeExamples = typeof args.include_examples === 'boolean' ? args.include_examples : true;
+    return {
+      revision: projectRevision,
+      ...describeEventSchemas({ surface, event_types: events, include_examples: includeExamples }),
+    } as Json;
+  }
   authorize(actor, 'tasks.read', { project_id: projectId });
+  if (operation === 'preview_event_trigger_script') {
+    const preview = await previewEventTriggerScript(store, projectId, args);
+    return {
+      revision: projectRevision,
+      ...preview,
+    } as Json;
+  }
   if (operation === 'list_event_triggers') {
     const listed = await listEventTriggers(store, projectId, {
       offset: typeof args.offset === 'number' ? args.offset : 0,

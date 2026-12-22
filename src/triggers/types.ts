@@ -19,6 +19,8 @@ export interface TaskWorkflowDispatchPolicy {
 export const EVENT_TRIGGER_MANAGEMENT_QUERIES = [
   'list_event_triggers',
   'list_event_trigger_runs',
+  'describe_event_schemas',
+  'preview_event_trigger_script',
 ] as const;
 
 export const EVENT_TRIGGER_MANAGEMENT_COMMANDS = [
@@ -79,6 +81,8 @@ export const EVENT_TRIGGER_LIMITS = {
   max_concurrency: 10,
   default_concurrency: 1,
   max_runs_retained_per_repo: 500,
+  default_script_error_escalations_per_day: 5,
+  max_script_error_escalations_per_day: 20,
 } as const;
 
 export interface EventTriggerFilters {
@@ -121,6 +125,8 @@ export interface EventTriggerSpec {
   owner_id: string;
   maintainer_id: string;
   filters: EventTriggerFilters;
+  filter_script?: string | null;
+  max_script_error_escalations_per_day?: number;
   guardrails: EventTriggerGuardrails;
   task: EventTriggerTaskConfig;
 }
@@ -135,7 +141,10 @@ export type EventTriggerRunStatus =
   | 'skipped_overlap'
   | 'skipped_no_pr'
   | 'skipped_disabled'
-  | 'skipped_auth';
+  | 'skipped_auth'
+  | 'skipped_script'
+  | 'skipped_script_error_folded'
+  | 'skipped_script_error_circuit_open';
 
 export interface EventTriggerRunRecord {
   id: string;
@@ -147,6 +156,12 @@ export interface EventTriggerRunRecord {
   task_id: string | null;
   status: EventTriggerRunStatus;
   reason: string | null;
+  script_decision?: 'ignore' | 'match' | 'unknown' | 'error' | null;
+  script_reason?: string | null;
+  script_tags?: string[];
+  script_error_code?: string | null;
+  script_error_line?: number | null;
+  script_error_fingerprint?: string | null;
   facts: Record<string, unknown>;
   day: number;
   created_at_ms: number;

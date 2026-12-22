@@ -18,6 +18,16 @@ import {
   mapDelegateRow,
   type PersonalDelegateRecord,
 } from './service.js';
+import {
+  evaluateFilterScript,
+  fromPersonalDelegateEvent,
+  recordAndEvaluateScriptErrorEscalation,
+  type EventFilterResult,
+} from '../events/index.js';
+import {
+  sendPersonalDelegateFeishuDm,
+  type PersonalFeishuCardSender,
+} from './notify.js';
 
 export interface LivePullRequestReviewSummary {
   userId: string;
@@ -420,6 +430,45 @@ export async function evaluateDelegateTriggerConditions(
   return { matched: true };
 }
 
+function extractPersonalDelegateWebhookExtra(event: string, payload: Json): {
+  actor: string | null;
+  added_label?: string | null;
+  check_name?: string | null;
+  check_conclusion?: string | null;
+  review_state?: string | null;
+  review_author?: string | null;
+  review_body_excerpt?: string | null;
+} {
+  const sender = payload.sender as Json | undefined;
+  const senderLogin = typeof sender?.login === 'string' && sender.login.trim() ? sender.login.trim() : null;
+  if (event === 'pull_request' && payload.action === 'labeled') {
+    const labelName = typeof (payload.label as Json | undefined)?.name === 'string'
+      ? String((payload.label as Json).name).trim()
+      : null;
+    return { actor: senderLogin, added_label: labelName };
+  }
+  if (event === 'check_run') {
+    const checkRun = payload.check_run as Json | undefined;
+    return {
+      actor: senderLogin,
+      check_name: typeof checkRun?.name === 'string' ? checkRun.name.trim() : null,
+      check_conclusion: typeof checkRun?.conclusion === 'string' ? checkRun.conclusion.trim() : null,
+    };
+  }
+  if (event === 'pull_request_review') {
+    const review = payload.review as Json | undefined;
+    const reviewUser = (review?.user as Json | undefined)?.login;
+    const reviewAuthor = typeof reviewUser === 'string' && reviewUser.trim() ? reviewUser.trim() : senderLogin;
+    return {
+      actor: reviewAuthor,
+      review_state: typeof review?.state === 'string' ? review.state.trim() : null,
+      review_author: reviewAuthor,
+      review_body_excerpt: typeof review?.body === 'string' && review.body.trim() ? review.body.slice(0, 1200) : null,
+    };
+  }
+  return { actor: senderLogin };
+}
+
 /**
  * Main webhook hook: cancels superseded runs on push/close/draft, then deterministically evaluates
  * candidate personal delegates subscribed to this repository and event with zero LLM cost.
@@ -432,6 +481,9 @@ export async function evaluatePersonalDelegatesForWebhook(
   deliveryId: string | null,
   options: {
     githubUrl?: string;
+    now?: number;
+    consoleOrigin?: string | null;
+    sendFeishuCard?: PersonalFeishuCardSender;
     onCancelRun?: (runId: string) => void;
     onEnqueued?: () => void;
     fetchSnapshot?: (repo: Row, prNumber: number) => Promise<LivePullRequestSnapshot>;
@@ -488,6 +540,8 @@ export async function evaluatePersonalDelegatesForWebhook(
   const queuedRunIds: string[] = [];
   const skipped: Array<{ delegate_id: string; pr_number: number; reason: string }> = [];
   let matched = 0;
+  const nowMs = options.now ?? Date.now();
+  const webhookExtra = extractPersonalDelegateWebhookExtra(event, payload);
 
   for (const prNumber of prNumbers) {
     let snapshot: LivePullRequestSnapshot;
@@ -513,6 +567,79 @@ export async function evaluatePersonalDelegatesForWebhook(
         continue;
       }
 
+      // Optional executable JS filter script (runs in isolated QuickJS WASM sandbox; NEVER relaxes the 5 platform guardrails).
+      let scriptResult: EventFilterResult | null = null;
+      if (delegate.filter_script) {
+        const envelope = fromPersonalDelegateEvent({
+          project_id: repositoryId,
+          repository: String(repository.full_name),
+          event_type: eventKey,
+          delivery_id: deliveryId,
+          occurred_at_ms: nowMs,
+          actor: webhookExtra.actor,
+          snapshot,
+          extra: webhookExtra,
+          store,
+        });
+        scriptResult = await evaluateFilterScript(delegate.filter_script, envelope);
+
+        // CRITICAL: Do NOT insert a `skipped` row on ignore/folded/circuit_open so a later event on the
+        // same (delegate_id, repository_id, pr_number, head_sha, attempt=1) can still match when labels/checks change.
+        if (scriptResult.decision === 'ignore') {
+          skipped.push({ delegate_id: delegate.id, pr_number: prNumber, reason: 'skipped_script' });
+          continue;
+        }
+        if (scriptResult.decision === 'error') {
+          const day = Math.floor(nowMs / 86_400_000);
+          const escalation = await recordAndEvaluateScriptErrorEscalation(store, {
+            scope_kind: 'personal_delegate',
+            scope_id: delegate.id,
+            day,
+            fingerprint: scriptResult.fingerprint ?? 'unknown_error',
+            error_code: scriptResult.error_code ?? 'runtime_error',
+            error_line: scriptResult.line ?? null,
+            sample_reason: scriptResult.reason,
+            max_escalations_per_day: delegate.max_script_error_escalations_per_day,
+            now_ms: nowMs,
+          });
+          if (escalation.action === 'fold') {
+            skipped.push({ delegate_id: delegate.id, pr_number: prNumber, reason: 'script_error_folded' });
+            continue;
+          }
+          if (escalation.action === 'circuit_open') {
+            if (escalation.first_trip) {
+              store.audit(
+                delegate.owner_principal_id,
+                'personal_delegate.script_circuit_open',
+                delegate.id,
+                `${scriptResult.error_code ?? 'runtime_error'}:${escalation.escalated_today}/${escalation.max_per_day}`,
+              );
+              if (delegate.notify_mode !== 'silent') {
+                const lineText = scriptResult.line != null ? `（第 ${scriptResult.line} 行）` : '';
+                await sendPersonalDelegateFeishuDm(store, delegate.owner_principal_id, {
+                  kind: 'script_circuit_open',
+                  runId: `circuit-${delegate.id}-${day}`,
+                  delegateName: delegate.name,
+                  repositoryFullName: String(repository.full_name),
+                  prNumber,
+                  prTitle: snapshot.title,
+                  prUrl: snapshot.htmlUrl,
+                  headSha: snapshot.headSha,
+                  escalationReason: scriptResult.error_code ?? 'runtime_error',
+                  detail: `筛选脚本今日报错升级已达上限（${escalation.escalated_today}/${escalation.max_per_day}）：${scriptResult.reason}${lineText}`,
+                  consoleOrigin: options.consoleOrigin,
+                }, {
+                  sendCard: options.sendFeishuCard,
+                  consoleOrigin: options.consoleOrigin,
+                }).catch(() => {});
+              }
+            }
+            skipped.push({ delegate_id: delegate.id, pr_number: prNumber, reason: 'script_error_circuit_open' });
+            continue;
+          }
+        }
+      }
+
       // Enforce per-delegate 24-hour quota to protect model budget from push loops or noisy events.
       const [quotaRow] = await store.pg.sql`
         SELECT count(*)::int AS recent_runs
@@ -531,11 +658,21 @@ export async function evaluatePersonalDelegatesForWebhook(
       const inserted = await store.pg.sql`
         INSERT INTO personal_delegate_runs (
           id, delegate_id, owner_principal_id, repository_id, pr_number, head_sha,
-          attempt, trigger_event, delivery_id, mode, state, created_at
+          attempt, trigger_event, delivery_id, mode, state,
+          script_decision, script_reason, script_tags,
+          script_error_code, script_error_line, script_error_fingerprint,
+          created_at
         ) VALUES (
           ${runId}, ${delegate.id}, ${delegate.owner_principal_id}, ${repositoryId},
           ${prNumber}, ${snapshot.headSha}, 1, ${eventKey}, ${deliveryId},
-          ${delegate.mode}, 'queued', now()
+          ${delegate.mode}, 'queued',
+          ${scriptResult?.decision ?? null},
+          ${scriptResult?.reason ?? null},
+          ${JSON.stringify(scriptResult?.tags ?? [])}::text::jsonb,
+          ${scriptResult?.error_code ?? null},
+          ${scriptResult?.line ?? null},
+          ${scriptResult?.fingerprint ?? null},
+          now()
         )
         ON CONFLICT (delegate_id, repository_id, pr_number, head_sha, attempt) DO NOTHING
         RETURNING id

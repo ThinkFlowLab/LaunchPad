@@ -143,6 +143,7 @@ export async function processWebhookDelivery(
       });
       const delegateMatch = await evaluatePersonalDelegatesForWebhook(store, taskOwner, item.event, payload, item.delivery_id, {
         githubUrl: options.githubUrl,
+        now: nowMs,
         onCancelRun: runId => options.personalDelegates?.cancelRun(runId),
         onEnqueued: () => options.personalDelegates?.wake(),
       });

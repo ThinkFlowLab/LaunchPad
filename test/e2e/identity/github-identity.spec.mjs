@@ -476,3 +476,86 @@ test('待启动仓库很多时项目列表和身份页默认折叠，可按名�
     }
   } finally { await f.close(); rmSync(f.h.directory, { recursive: true, force: true }); }
 });
+
+test('个人代理支持可执行筛选脚本、Event JSON Schema 查看与 7 天四态试跑，桌面与移动端无横向溢出', async ({ page }) => {
+  const f = await identityFixture(), errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  try {
+    await page.goto(f.h.admin);
+    await page.getByRole('link', { name: '使用 GitHub 登录' }).click();
+    await expect(page.getByRole('heading', { name: '我的 GitHub 连接' })).toBeVisible();
+
+    const ghId = copyGet(f.h.store, "SELECT external_actor FROM external_identities WHERE provider='github' LIMIT 1").external_actor;
+    const inst = copyGet(f.h.store, 'SELECT ref FROM github_installations LIMIT 1');
+    if (inst?.ref) {
+      await f.h.store.pg.sql`
+        INSERT INTO github_repository_collaborators (installation_ref, repository_id, github_user_id, login, role)
+        VALUES (${inst.ref}, '101', ${String(ghId)}, 'administrator', 'maintain')
+        ON CONFLICT DO NOTHING
+      `;
+    }
+    await f.h.store.pg.sql`
+      INSERT INTO channel_event_feed (event_key, project_id, event_type, dedup_key, payload, created_at)
+      VALUES
+        ('ev-e2e-pd-1', '101', 'pull_request.ready_for_review', 'e2e-pd-1', ${JSON.stringify({
+          repository: 'fixture/project-101',
+          event_type: 'pull_request.ready_for_review',
+          pr_number: 11,
+          title: 'Core refactor',
+          labels: ['backend'],
+          changed_files: ['src/core.ts'],
+        })}, ${Date.now() - 60_000}),
+        ('ev-e2e-pd-2', '101', 'pull_request.review_submitted', 'e2e-pd-2', ${JSON.stringify({
+          repository: 'fixture/project-101',
+          event_type: 'pull_request.review_submitted',
+          pr_number: 12,
+          title: 'WIP draft',
+          labels: ['wip'],
+          changed_files: ['docs/guide.md'],
+          review_state: 'commented',
+        })}, ${Date.now() - 30_000})
+    `;
+
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    await page.goto(f.h.admin + '/#/me/delegates');
+    await expect(page.getByTestId('personal-delegates-page')).toBeVisible();
+
+    await page.getByTestId('personal-delegate-create-btn').click();
+    const form = page.getByTestId('personal-delegate-form');
+    await expect(form).toBeVisible();
+    await form.locator('input[type="text"]').first().fill('Core Scripted Reviewer');
+    // Select repo 101 and ensure pull_request.ready_for_review + pull_request_review.submitted are checked.
+    const repoCheckbox = form.locator('input[type="checkbox"][value="101"]');
+    await repoCheckbox.check();
+    await form.locator('input[type="checkbox"][value="pull_request.ready_for_review"]').check();
+    await form.locator('input[type="checkbox"][value="pull_request_review.submitted"]').check();
+
+    // Open Draft 2020-12 Event JSON Schema viewer.
+    const schemaViewer = form.getByTestId('personal-delegate-schema-viewer');
+    await schemaViewer.locator('summary').first().click();
+    await expect(schemaViewer).toContainText('event.data.changed_files');
+    await expect(schemaViewer).toContainText('helpers.anyPathMatch');
+
+    // Insert template and run 7-day four-state dry-run (0 LLM cost).
+    await form.getByTestId('personal-delegate-insert-template-btn').click();
+    await expect(form.getByTestId('personal-delegate-script-bytes')).not.toContainText('0 / 16384 B');
+    await form.getByTestId('personal-delegate-dry-run-btn').click();
+    const dryRes = form.getByTestId('personal-delegate-dry-run-result');
+    await expect(dryRes).toContainText('扫描 2 条 PR 事件');
+    await expect(dryRes).toContainText('命中放行');
+    await expect(dryRes).toContainText('脚本忽略');
+
+    // Responsive check with form + Schema + dry-run expanded at 1440px and 390px.
+    for (const width of [1440, 390]) {
+      await page.setViewportSize({ width, height: 900 });
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    }
+    await page.setViewportSize({ width: 1440, height: 1000 });
+
+    // Submit and verify persisted delegate displays the filter script badge.
+    await form.getByRole('button', { name: '创建个人代理', exact: true }).click();
+    await expect(page.getByTestId('personal-delegates-list-card')).toContainText('Core Scripted Reviewer');
+    await expect(page.getByTestId('personal-delegates-list-card')).toContainText('筛选脚本');
+    expect(errors).toEqual([]);
+  } finally { await f.close(); rmSync(f.h.directory, { recursive: true, force: true }); }
+});

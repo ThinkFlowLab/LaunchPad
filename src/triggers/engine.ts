@@ -20,6 +20,14 @@ import {
   type EventTriggerSpec,
 } from './types.js';
 import {
+  buildEventEnvelopeSchema,
+  evaluateFilterScript,
+  fromProjectTriggerFacts,
+  recordAndEvaluateScriptErrorEscalation,
+  resolveCanonicalEventType,
+  type EventFilterResult,
+} from '../events/index.js';
+import {
   recordWorkflowRunMetadata,
   resolveWorkflowJobMetadata,
   type ResolvedWorkflowJobMetadata,
@@ -57,6 +65,15 @@ async function pruneTriggerRuns(store: Store, projectId: string): Promise<void> 
   );
 }
 
+interface TriggerScriptMetadata {
+  decision?: 'ignore' | 'match' | 'unknown' | 'error' | null;
+  reason?: string | null;
+  tags?: string[];
+  errorCode?: string | null;
+  errorLine?: number | null;
+  errorFingerprint?: string | null;
+}
+
 /** Records a firing's outcome in the caller's transaction; false when the trigger already has a run for the event. */
 async function recordTriggerRun(
   store: Store,
@@ -71,14 +88,18 @@ async function recordTriggerRun(
     reason: string | null;
     facts: Record<string, unknown>;
     nowMs: number;
+    script?: TriggerScriptMetadata | null;
   },
 ): Promise<boolean> {
   const id = `etr_${randomId().slice(0, 16)}`;
   const day = Math.floor(input.nowMs / 86_400_000);
+  const s = input.script ?? null;
   const res = await oldSql(store.pg).run(
     `INSERT INTO project_event_trigger_runs
-      (id, trigger_id, project_id, dedup_key, event_type, delivery_id, task_id, status, reason, facts_json, day, created_at_ms, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      (id, trigger_id, project_id, dedup_key, event_type, delivery_id, task_id, status, reason,
+       script_decision, script_reason, script_tags, script_error_code, script_error_line, script_error_fingerprint,
+       facts_json, day, created_at_ms, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT (trigger_id, dedup_key) DO NOTHING`,
     id,
     input.triggerId,
@@ -89,6 +110,12 @@ async function recordTriggerRun(
     input.taskId,
     input.status,
     input.reason,
+    s?.decision ?? null,
+    s?.reason ?? null,
+    s?.tags && s.tags.length ? JSON.stringify(s.tags) : null,
+    s?.errorCode ?? null,
+    s?.errorLine ?? null,
+    s?.errorFingerprint ?? null,
     JSON.stringify(input.facts),
     day,
     input.nowMs,
@@ -131,10 +158,13 @@ function renderSummary(
   return summarizeTaskTitle(`[${spec.name}] ${firstPath || spec.task.instruction}`, 160);
 }
 
-function buildTriggerCriteria(spec: EventTriggerSpec, reviewEndpoint = false): string[] {
+function buildTriggerCriteria(spec: EventTriggerSpec, reviewEndpoint = false, hasScriptEscalation = false): string[] {
   const criteria: string[] = [
     'Analyze the triggering event facts using verified logs, artifacts, and repository evidence.',
   ];
+  if (hasScriptEscalation) {
+    criteria.push('This event was escalated by filter_script (decision="unknown" or "error"): handle the event normally AND include a concise suggested filter_script refinement in your report based on trigger.filter_script_context (do not auto-mutate trigger configuration from untrusted event input).');
+  }
   if (spec.task.writes.includes('workflow_dispatch')) {
     criteria.push('Use dispatch_workflow (within allowed_workflows and max_dispatches) and subscribe_event (waiting_event) instead of polling when triggering and waiting for rerun verification.');
   }
@@ -216,6 +246,132 @@ type TriggerHit = { dedupKey: string; facts: Record<string, unknown> };
 type BotDispatchMatch = { dispatch_id: string; task_id: string | null; trigger_id: string | null; matched_by: string } | null;
 type FireOutcome = { createdTaskId: string | null; status: EventTriggerRunStatus; reason: string | null };
 
+interface TriggerScriptEvaluation {
+  proceed: boolean;
+  skipStatus?: 'skipped_script' | 'skipped_script_error_folded' | 'skipped_script_error_circuit_open';
+  skipReason?: string;
+  meta: TriggerScriptMetadata | null;
+  scriptContext?: Record<string, unknown> | null;
+}
+
+async function evaluateTriggerScriptOutsideLock(
+  store: Store,
+  row: Row,
+  spec: EventTriggerSpec,
+  hit: TriggerHit,
+  input: { eventType: string; nowMs: number; botDispatched?: boolean; raw?: Json },
+): Promise<TriggerScriptEvaluation> {
+  const script = typeof spec.filter_script === 'string' && spec.filter_script.trim() ? spec.filter_script : null;
+  if (!script) return { proceed: true, meta: null, scriptContext: null };
+
+  const triggerId = String(row.id);
+  const projectId = String(row.project_id);
+  const repository = String(store.directory.project(projectId)?.full_name ?? projectId);
+  const canonicalType = resolveCanonicalEventType(input.eventType);
+  const envelope = fromProjectTriggerFacts({
+    project_id: projectId,
+    repository,
+    event_type: input.eventType,
+    dedup_key: hit.dedupKey,
+    facts: hit.facts,
+    occurred_at_ms: input.nowMs,
+    bot_dispatched: input.botDispatched,
+    raw: input.raw,
+    store,
+  });
+
+  const res: EventFilterResult = await evaluateFilterScript(script, envelope);
+  const meta: TriggerScriptMetadata = {
+    decision: res.decision,
+    reason: res.reason,
+    tags: res.tags,
+    errorCode: res.error_code ?? null,
+    errorLine: res.line ?? null,
+    errorFingerprint: res.fingerprint ?? null,
+  };
+
+  if (res.decision === 'ignore') {
+    return {
+      proceed: false,
+      skipStatus: 'skipped_script',
+      skipReason: res.reason,
+      meta,
+      scriptContext: null,
+    };
+  }
+
+  if (res.decision === 'match') {
+    return { proceed: true, meta, scriptContext: null };
+  }
+
+  const eventSchema = canonicalType ? buildEventEnvelopeSchema(canonicalType) : null;
+  if (res.decision === 'unknown') {
+    return {
+      proceed: true,
+      meta,
+      scriptContext: {
+        decision: 'unknown',
+        reason: res.reason,
+        tags: res.tags,
+        current_filter_script: script,
+        event_schema: eventSchema,
+      },
+    };
+  }
+
+  // decision === 'error': apply same-fingerprint folding + daily escalation cap circuit breaker.
+  const day = Math.floor(input.nowMs / 86_400_000);
+  const fingerprint = res.fingerprint || `${res.error_code ?? 'runtime_error'}:${res.line ?? 0}`;
+  const escalation = await recordAndEvaluateScriptErrorEscalation(store, {
+    scope_kind: 'project_trigger',
+    scope_id: triggerId,
+    day,
+    fingerprint,
+    error_code: res.error_code ?? 'runtime_error',
+    error_line: res.line ?? null,
+    sample_reason: res.reason,
+    max_escalations_per_day: spec.max_script_error_escalations_per_day ?? EVENT_TRIGGER_LIMITS.default_script_error_escalations_per_day,
+    now_ms: input.nowMs,
+  });
+
+  if (escalation.action === 'fold') {
+    return {
+      proceed: false,
+      skipStatus: 'skipped_script_error_folded',
+      skipReason: `script_error_folded:${res.reason}`,
+      meta,
+      scriptContext: null,
+    };
+  }
+
+  if (escalation.action === 'circuit_open') {
+    if (escalation.first_trip) {
+      store.audit(`service:${row.actor_id}`, 'event_trigger.script_circuit_open', `${triggerId}:${fingerprint}`, projectId);
+    }
+    return {
+      proceed: false,
+      skipStatus: 'skipped_script_error_circuit_open',
+      skipReason: `script_error_circuit_open:${res.reason}`,
+      meta,
+      scriptContext: null,
+    };
+  }
+
+  return {
+    proceed: true,
+    meta,
+    scriptContext: {
+      decision: 'error',
+      error_code: res.error_code ?? 'runtime_error',
+      line: res.line ?? null,
+      fingerprint,
+      reason: res.reason,
+      current_filter_script: script,
+      event_schema: eventSchema,
+    },
+  };
+}
+
 /**
  * Fires one trigger for one event in a transaction (a savepoint of the caller's) holding the trigger's row lock: firings
  * of one trigger take turns, so the dedup, cooldown, daily budget and concurrency checks each see what an earlier firing
@@ -230,6 +386,7 @@ async function fireSingleTrigger(
     deliveryId: string | null;
     match: (spec: EventTriggerSpec) => TriggerHit | null;
     bot: (spec: EventTriggerSpec) => Promise<BotDispatchMatch> | BotDispatchMatch;
+    scriptEval?: TriggerScriptEvaluation | null;
     nowMs: number;
   },
 ): Promise<FireOutcome | null> {
@@ -245,7 +402,14 @@ async function fireSingleTrigger(
     if (!spec.enabled) return null;
     const hit = input.match(spec);
     if (!hit) return null;
-    return fireLocked(store, sql, row, spec, { ...hit, eventType: input.eventType, deliveryId: input.deliveryId, botDispatchMatch: await input.bot(spec), nowMs: input.nowMs });
+    return fireLocked(store, sql, row, spec, {
+      ...hit,
+      eventType: input.eventType,
+      deliveryId: input.deliveryId,
+      botDispatchMatch: await input.bot(spec),
+      scriptEval: input.scriptEval ?? null,
+      nowMs: input.nowMs,
+    });
   });
 }
 
@@ -254,11 +418,18 @@ async function fireLocked(
   sql: TransactionSql,
   row: Row,
   spec: EventTriggerSpec,
-  input: TriggerHit & { eventType: string; deliveryId: string | null; botDispatchMatch: BotDispatchMatch; nowMs: number },
+  input: TriggerHit & {
+    eventType: string;
+    deliveryId: string | null;
+    botDispatchMatch: BotDispatchMatch;
+    scriptEval: TriggerScriptEvaluation | null;
+    nowMs: number;
+  },
 ): Promise<FireOutcome> {
   const triggerId = String(row.id);
   const projectId = String(row.project_id);
   const day = Math.floor(input.nowMs / 86_400_000);
+  const scriptMeta = input.scriptEval?.meta ?? null;
   const skip = async (status: EventTriggerRunStatus, reason: string): Promise<FireOutcome> => {
     await recordTriggerRun(store, {
       triggerId,
@@ -271,6 +442,7 @@ async function fireLocked(
       reason,
       facts: input.facts,
       nowMs: input.nowMs,
+      script: scriptMeta,
     });
     return { createdTaskId: null, status, reason };
   };
@@ -289,6 +461,11 @@ async function fireLocked(
   // 2. Anti-self-recursion guardrail: always block direct self-triggering, and exclude bot-dispatched runs when enabled.
   if (input.botDispatchMatch && (input.botDispatchMatch.matched_by === 'self_trigger' || spec.guardrails.exclude_bot_dispatched)) {
     return skip('skipped_bot_dispatched', `bot_dispatched:${input.botDispatchMatch.dispatch_id} (${input.botDispatchMatch.matched_by})`);
+  }
+
+  // 2b. Four-state filter_script gate (ignore / folded error / circuit-open stop here with 0 task created & 0 budget spent).
+  if (input.scriptEval && !input.scriptEval.proceed && input.scriptEval.skipStatus) {
+    return skip(input.scriptEval.skipStatus, input.scriptEval.skipReason ?? input.scriptEval.skipStatus);
   }
 
   // 3. Re-verify project enabled + service principal delegation live.
@@ -366,10 +543,11 @@ async function fireLocked(
   const summary = renderSummary(spec, effectiveFacts);
   const reviewEndpoint = target?.type === 'pr' && initialWrites.includes('review');
 
+  const hasScriptEscalation = Boolean(input.scriptEval?.scriptContext);
   const contract = {
     goal,
     scope: [spec.name],
-    criteria: buildTriggerCriteria(spec, reviewEndpoint),
+    criteria: buildTriggerCriteria(spec, reviewEndpoint, hasScriptEscalation),
     endpoint: reviewEndpoint ? 'review' : 'report',
     source: {
       type: 'event_trigger',
@@ -386,6 +564,7 @@ async function fireLocked(
     trigger_id: triggerId,
     trigger_name: spec.name,
     ...effectiveFacts,
+    ...(input.scriptEval?.scriptContext ? { filter_script_context: input.scriptEval.scriptContext } : {}),
     ...(spec.task.workflow_dispatch_policy ? { workflow_dispatch_policy: spec.task.workflow_dispatch_policy } : {}),
     ...(boardRules.length
       ? {
@@ -452,9 +631,12 @@ async function fireLocked(
     deliveryId: input.deliveryId,
     taskId,
     status: 'created',
-    reason: null,
+    reason: input.scriptEval?.scriptContext
+      ? `script_${String(input.scriptEval.scriptContext.decision)}:${String(input.scriptEval.scriptContext.reason ?? '')}`
+      : null,
     facts: effectiveFacts,
     nowMs: input.nowMs,
+    script: scriptMeta,
   });
   await sql`UPDATE project_event_triggers SET last_triggered_at=${input.nowMs} WHERE id=${triggerId}`;
   store.audit(`service:${row.actor_id}`, 'event_trigger.fired', `${triggerId} -> task:${taskId} (${input.dedupKey})`, projectId);
@@ -518,7 +700,12 @@ function matchWebhookTrigger(
         event: 'workflow_run',
         action,
         workflow: wfName || wfPath || null,
+        workflow_name: wfName || null,
         workflow_path: wfPath || null,
+        display_title: typeof run.display_title === 'string' && run.display_title.trim()
+          ? run.display_title.trim()
+          : (wfName || wfPath || null),
+        run_name: typeof run.name === 'string' && run.name.trim() ? run.name.trim() : (wfName || null),
         workflow_id: run.workflow_id ?? wf?.id ?? null,
         run_id: runId,
         run_number: run.run_number ?? null,
@@ -644,14 +831,24 @@ export async function evaluateWebhookEventTriggers(
 
   // Each trigger fires in its own transaction (a delivery's webhook processing has none around this).
   for (const { row, spec } of rows) {
-    if (!match(spec)) continue;
+    const hit = match(spec);
+    if (!hit) continue;
     // Resolved before the trigger's lock is taken; inside it only a spec that changed meanwhile asks again.
-    if (spec.guardrails.exclude_bot_dispatched) await getBotMatch();
+    const botInfo = spec.guardrails.exclude_bot_dispatched ? await getBotMatch() : null;
+    const scriptEval = botInfo
+      ? null
+      : await evaluateTriggerScriptOutsideLock(store, row, spec, hit, {
+          eventType: event,
+          nowMs,
+          botDispatched: Boolean(botInfo),
+          raw: payload,
+        });
     const outcome = await fireSingleTrigger(store, String(row.id), {
       eventType: event,
       deliveryId,
       match,
       bot: locked => locked.guardrails.exclude_bot_dispatched ? getBotMatch() : null,
+      scriptEval,
       nowMs,
     });
     collectOutcome(result, String(row.id), outcome);
@@ -728,10 +925,17 @@ export async function evaluateBoardDataUploadedTriggers(
   // Inside the caller's transaction (the upload's receipt) each trigger is a savepoint of it, so the tasks commit with
   // the upload that caused them.
   for (const { row, spec } of rows) {
-    if (!match(spec)) continue;
+    const hit = match(spec);
+    if (!hit) continue;
     const triggerId = String(row.id);
     // Hard anti-self-recursion: a task created by trigger X writing board data NEVER re-triggers X.
     const selfTriggered = Boolean(notice.source_trigger_id && notice.source_trigger_id === triggerId);
+    const scriptEval = selfTriggered
+      ? null
+      : await evaluateTriggerScriptOutsideLock(store, row, spec, hit, {
+          eventType: 'board_data.uploaded',
+          nowMs: notice.created_at_ms,
+        });
     const outcome = await fireSingleTrigger(store, triggerId, {
       eventType: 'board_data.uploaded',
       deliveryId: null,
@@ -739,6 +943,7 @@ export async function evaluateBoardDataUploadedTriggers(
       bot: () => selfTriggered
         ? { dispatch_id: notice.upload_id, task_id: notice.task_id ?? null, trigger_id: notice.source_trigger_id ?? null, matched_by: 'self_trigger' }
         : null,
+      scriptEval,
       nowMs: notice.created_at_ms,
     });
     collectOutcome(result, triggerId, outcome);

@@ -571,6 +571,33 @@ test('actions schedule guard panel renders preflight, workflows, recommendations
     expect(trigRes.status).toBe(201);
     expect(trigRes.value.result.preflight.warnings.map(w => w.code)).toEqual(['workflow_job_webhook_missing']);
 
+    // Seed recent channel_event_feed rows so the Event Trigger 7-day four-state dry-run exercises real QuickJS WASM execution.
+    for (const [idx, conclusion, title] of [
+      [1, 'failure', 'nightly bench e2e'],
+      [2, 'skipped', 'doc lint'],
+      [3, 'success', 'unclassified run'],
+    ]) {
+      await store.pg.sql`
+        INSERT INTO channel_event_feed (event_key, project_id, event_type, dedup_key, payload, created_at)
+        VALUES (
+          ${'ev-e2e-et-wf-' + idx},
+          '101',
+          'workflow_run.completed',
+          ${'e2e-et-wf-' + idx},
+          ${JSON.stringify({
+            repository: 'fixture/project-101',
+            event_type: 'workflow_run.completed',
+            workflow_name: 'Nightly CI',
+            workflow_path: '.github/workflows/nightly.yml',
+            display_title: title,
+            branch: 'main',
+            conclusion,
+          })},
+          ${Date.now() - idx * 60_000}
+        )
+      `;
+    }
+
     await page.setViewportSize({ width: 1440, height: 1100 });
     await login(page, f);
 
@@ -582,6 +609,25 @@ test('actions schedule guard panel renders preflight, workflows, recommendations
     await triggerForm.locator('select').first().selectOption('workflow_job');
     await expect(triggerForm.getByTestId('event-trigger-form-webhook-warning')).toBeVisible();
     await expect(triggerForm.getByTestId('event-trigger-form-webhook-warning')).toContainText('未订阅 workflow_job');
+    await triggerForm.locator('select').first().selectOption('workflow_run');
+
+    // Interactive Draft 2020-12 Event JSON Schema viewer + QuickJS WASM 7-day four-state dry-run in event trigger form.
+    const schemaViewer = triggerForm.getByTestId('event-trigger-schema-viewer');
+    await schemaViewer.locator('summary').first().click();
+    await expect(schemaViewer).toContainText('event.data.conclusion');
+    await expect(schemaViewer).toContainText('helpers.includesAny');
+    await triggerForm.getByTestId('event-trigger-insert-template-btn').click();
+    await expect(triggerForm.getByTestId('event-trigger-script-bytes')).not.toContainText('0 / 16384 B');
+    await triggerForm.getByTestId('event-trigger-dry-run-btn').click();
+    const dryRunRes = triggerForm.getByTestId('event-trigger-dry-run-result');
+    await expect(dryRunRes).toContainText('扫描 3 条事件');
+    await expect(dryRunRes).toContainText('命中放行');
+    await expect(dryRunRes).toContainText('未知交 AI');
+    for (const width of [1440, 390]) {
+      await page.setViewportSize({ width, height: 900 });
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    }
+    await page.setViewportSize({ width: 1440, height: 1100 });
     await triggerForm.getByRole('button', { name: '取消', exact: true }).click();
 
     const section = page.getByTestId('actions-schedule-guard-section');

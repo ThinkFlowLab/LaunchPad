@@ -50,3 +50,33 @@
 .dwr-form .actions{display:flex;flex-wrap:wrap;gap:8px}
 @media(max-width:900px){.dwr-grid{grid-template-columns:minmax(0,1fr)}}
 @media(max-width:760px){.schedule-panel > section.actions-schedule-guard-panel,.schedule-panel > section.event-trigger-panel,.schedule-panel > section.delivery-weekly-report-panel{padding:12px}.asg-card,.asg-form,.asg-workflow-card,.asg-records,.dwr-card,.dwr-form,.dwr-records{padding:12px}}
+
+.et-script-section{display:grid;gap:var(--space-3);padding:var(--space-4);border:1px solid var(--color-border);border-radius:var(--radius-card);background:var(--color-surface-alt);min-width:0}
+.et-script-header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--space-2)}
+.et-script-counter{font-size:var(--font-size-1);font-variant-numeric:tabular-nums}
+.et-script-counter-over{color:var(--color-danger);font-weight:600}
+.console-ready .et-script-textarea,.et-script-textarea{width:100%;box-sizing:border-box;min-height:168px;padding:var(--space-3);border:1px solid var(--color-border);border-radius:var(--radius-control);background:var(--color-surface);color:var(--color-text);font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:var(--font-size-1);line-height:var(--line-height-body);tab-size:2;resize:vertical}
+.et-schema-box{border:1px solid var(--color-border);border-radius:var(--radius-3);background:var(--color-surface);padding:var(--space-3);min-width:0}
+.et-schema-box > summary{cursor:pointer;font-weight:600;min-height:var(--control-desktop);display:flex;align-items:center}
+.et-schema-body{display:grid;gap:var(--space-3);margin-top:var(--space-3);min-width:0}
+.et-schema-helpers,.et-schema-event{display:grid;gap:var(--space-2);min-width:0}
+.et-schema-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--space-2);min-width:0}
+.et-schema-field{display:flex;flex-direction:column;gap:2px;padding:var(--space-2);border:1px solid var(--color-border-subtle);border-radius:var(--radius-2);background:var(--color-surface-alt);font-size:var(--font-size-1);min-width:0;overflow-wrap:anywhere}
+.et-chip-row{display:flex;flex-wrap:wrap;gap:var(--space-2);align-items:center;min-width:0}
+.et-code-chip{font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:var(--font-size-caption);padding:2px var(--space-2);border-radius:var(--radius-1);background:var(--color-surface);border:1px solid var(--color-border);color:var(--color-text);max-width:100%;overflow-wrap:anywhere}
+.et-dryrun-box{display:grid;gap:var(--space-3);min-width:0}
+.et-dryrun-stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:var(--space-2);min-width:0}
+.et-stat-card{display:flex;flex-direction:column;gap:2px;padding:var(--space-3);border-radius:var(--radius-3);border:1px solid var(--color-border);background:var(--color-surface);min-width:0}
+.et-stat-card strong{font-size:var(--font-size-4);font-variant-numeric:tabular-nums}
+.et-stat-match{background:var(--color-success-bg);color:var(--color-success)}
+.et-stat-ignore{background:var(--color-status-neutral-bg);color:var(--color-status-neutral)}
+.et-stat-unknown{background:var(--color-warning-bg);color:var(--color-warning)}
+.et-stat-error{background:var(--color-danger-bg);color:var(--color-danger)}
+.et-dryrun-samples{display:grid;gap:var(--space-2);min-width:0}
+.et-dryrun-sample{display:grid;gap:var(--space-1);padding:var(--space-2) var(--space-3);border:1px solid var(--color-border-subtle);border-radius:var(--radius-2);background:var(--color-surface);min-width:0}
+.et-decision-badge{display:inline-flex;align-items:center;padding:2px var(--space-2);border-radius:var(--radius-2);font-size:var(--font-size-caption);font-weight:600}
+.et-decision-match{background:var(--color-success-bg);color:var(--color-success)}
+.et-decision-ignore{background:var(--color-status-neutral-bg);color:var(--color-status-neutral)}
+.et-decision-unknown{background:var(--color-warning-bg);color:var(--color-warning)}
+.et-decision-error{background:var(--color-danger-bg);color:var(--color-danger)}
+@media(max-width:760px){.et-schema-fields{grid-template-columns:minmax(0,1fr)}.et-dryrun-stats{grid-template-columns:repeat(2,minmax(0,1fr))}}

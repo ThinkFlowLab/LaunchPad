@@ -10,6 +10,18 @@ import {
   normalizeAllowedActions,
   type PersonalDelegateTriggerEvent,
 } from './guardrails.js';
+import {
+  EVENT_FILTER_DECISION_SET,
+  EVENT_FILTER_LIMITS,
+  buildCanonicalEventEnvelope,
+  detectScriptDataDependencies,
+  dryRunFilterScript,
+  fromChannelEventItem,
+  validateFilterScript,
+  type CanonicalEventEnvelope,
+  type EventDataDependency,
+  type EventFilterDecision,
+} from '../events/index.js';
 
 export type PersonalDelegateMode = 'shadow' | 'active';
 export type PersonalDelegateNotifyMode = 'always' | 'escalations_only' | 'silent';
@@ -43,6 +55,8 @@ export interface PersonalDelegateRecord {
   model_override: PersonalDelegateModelOverride | null;
   trigger_events: PersonalDelegateTriggerEvent[];
   trigger_conditions: PersonalDelegateTriggerConditions;
+  filter_script: string | null;
+  max_script_error_escalations_per_day: number;
   allowed_actions: string[];
   human_only_paths: string[];
   max_changed_lines: number | null;
@@ -67,6 +81,12 @@ export interface PersonalDelegateRunRecord {
   mode: PersonalDelegateMode;
   state: PersonalDelegateRunState;
   decision: Json | null;
+  script_decision: EventFilterDecision | null;
+  script_reason: string | null;
+  script_tags: string[];
+  script_error_code: string | null;
+  script_error_line: number | null;
+  script_error_fingerprint: string | null;
   executed_actions: Json[];
   escalation_reason: string | null;
   github_urls: string[];
@@ -243,6 +263,10 @@ export function mapDelegateRow(row: Record<string, unknown>): PersonalDelegateRe
       : null,
     trigger_events: parseJsonValue<string[]>(row.trigger_events, []) as PersonalDelegateTriggerEvent[],
     trigger_conditions: conditions,
+    filter_script: typeof row.filter_script === 'string' && row.filter_script.trim() ? String(row.filter_script) : null,
+    max_script_error_escalations_per_day: Number(
+      row.max_script_error_escalations_per_day ?? EVENT_FILTER_LIMITS.default_error_escalations_per_day,
+    ),
     allowed_actions: parseJsonValue<string[]>(row.allowed_actions, []).map(String),
     human_only_paths: parseJsonValue<string[]>(row.human_only_paths, []).map(String),
     max_changed_lines: row.max_changed_lines == null ? null : Number(row.max_changed_lines),
@@ -271,6 +295,14 @@ export function mapDelegateRunRow(row: Record<string, unknown>): PersonalDelegat
     mode: String(row.mode) === 'active' ? 'active' : 'shadow',
     state: String(row.state) as PersonalDelegateRunState,
     decision: parseJsonValue<Json | null>(row.decision, null),
+    script_decision: typeof row.script_decision === 'string' && EVENT_FILTER_DECISION_SET.has(row.script_decision)
+      ? (row.script_decision as EventFilterDecision)
+      : null,
+    script_reason: row.script_reason == null ? null : String(row.script_reason),
+    script_tags: parseJsonValue<string[]>(row.script_tags, []).map(String),
+    script_error_code: row.script_error_code == null ? null : String(row.script_error_code),
+    script_error_line: row.script_error_line == null ? null : Number(row.script_error_line),
+    script_error_fingerprint: row.script_error_fingerprint == null ? null : String(row.script_error_fingerprint),
     executed_actions: parseJsonValue<Json[]>(row.executed_actions, []),
     escalation_reason: row.escalation_reason == null ? null : String(row.escalation_reason),
     github_urls: parseJsonValue<string[]>(row.github_urls, []).map(String),
@@ -404,6 +436,45 @@ export async function getPersonalDelegate(
   return mapDelegateRow(row as Record<string, unknown>);
 }
 
+async function validateOptionalDelegateFilterScript(raw: unknown): Promise<string | null> {
+  if (raw === undefined || raw === null || raw === '') return null;
+  if (typeof raw !== 'string') {
+    return fail(400, 'invalid_delegate_filter_script', 'filter_script must be a string');
+  }
+  if (!raw.trim()) return null;
+  const validation = await validateFilterScript(raw);
+  if (!validation.valid) {
+    return fail(
+      400,
+      'invalid_delegate_filter_script',
+      validation.reason ?? validation.error_code ?? 'invalid filter script',
+      {
+        error_code: validation.error_code ?? null,
+        line: validation.line ?? null,
+        column: validation.column ?? null,
+        bytes: validation.bytes,
+      },
+    );
+  }
+  return raw;
+}
+
+function validateDelegateMaxScriptErrorEscalations(
+  raw: unknown,
+  fallback: number = EVENT_FILTER_LIMITS.default_error_escalations_per_day,
+): number {
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  const parsed = Number(raw);
+  if (
+    !Number.isSafeInteger(parsed)
+    || parsed < EVENT_FILTER_LIMITS.min_error_escalations_per_day
+    || parsed > EVENT_FILTER_LIMITS.max_error_escalations_per_day
+  ) {
+    return fail(400, 'invalid_field', 'max_script_error_escalations_per_day');
+  }
+  return parsed;
+}
+
 export async function createPersonalDelegate(
   store: Store,
   ownerPrincipalId: string,
@@ -423,6 +494,8 @@ export async function createPersonalDelegate(
   const modelOverride = await validateModelOverride(store, input.model_override, repositoryIds);
   const triggerEvents = normalizeTriggerEvents(input.trigger_events ?? []);
   const triggerConditions = normalizeTriggerConditions(input.trigger_conditions);
+  const filterScript = await validateOptionalDelegateFilterScript(input.filter_script);
+  const maxScriptErrorEscalations = validateDelegateMaxScriptErrorEscalations(input.max_script_error_escalations_per_day);
   const allowedActions = normalizeAllowedActions(input.allowed_actions ?? []);
   const humanOnlyPaths = normalizePathPatterns(input.human_only_paths, 'human_only_paths');
   let maxChangedLines: number | null = null;
@@ -447,8 +520,8 @@ export async function createPersonalDelegate(
     INSERT INTO personal_delegates (
       id, owner_principal_id, name, enabled, mode,
       repository_ids, skill_ids, instruction, model_override,
-      trigger_events, trigger_conditions, allowed_actions,
-      human_only_paths, max_changed_lines, notify_mode, max_runs_per_day,
+      trigger_events, trigger_conditions, filter_script, max_script_error_escalations_per_day,
+      allowed_actions, human_only_paths, max_changed_lines, notify_mode, max_runs_per_day,
       revision, created_at, updated_at
     ) VALUES (
       ${id}, ${ownerPrincipalId}, ${name}, ${enabled}, ${modeRaw},
@@ -458,6 +531,8 @@ export async function createPersonalDelegate(
       ${modelOverride ? JSON.stringify(modelOverride) : null}::text::jsonb,
       ${JSON.stringify(triggerEvents)}::text::jsonb,
       ${JSON.stringify(triggerConditions)}::text::jsonb,
+      ${filterScript},
+      ${maxScriptErrorEscalations},
       ${JSON.stringify(allowedActions)}::text::jsonb,
       ${JSON.stringify(humanOnlyPaths)}::text::jsonb,
       ${maxChangedLines},
@@ -509,6 +584,15 @@ export async function updatePersonalDelegate(
   const triggerConditions = input.trigger_conditions === undefined
     ? current.trigger_conditions
     : normalizeTriggerConditions(input.trigger_conditions);
+  const filterScript = input.filter_script === undefined
+    ? current.filter_script
+    : await validateOptionalDelegateFilterScript(input.filter_script);
+  const maxScriptErrorEscalations = input.max_script_error_escalations_per_day === undefined
+    ? current.max_script_error_escalations_per_day
+    : validateDelegateMaxScriptErrorEscalations(
+        input.max_script_error_escalations_per_day,
+        current.max_script_error_escalations_per_day,
+      );
   const allowedActions = input.allowed_actions === undefined
     ? current.allowed_actions
     : normalizeAllowedActions(input.allowed_actions);
@@ -548,6 +632,8 @@ export async function updatePersonalDelegate(
       model_override = ${modelOverride ? JSON.stringify(modelOverride) : null}::text::jsonb,
       trigger_events = ${JSON.stringify(triggerEvents)}::text::jsonb,
       trigger_conditions = ${JSON.stringify(triggerConditions)}::text::jsonb,
+      filter_script = ${filterScript},
+      max_script_error_escalations_per_day = ${maxScriptErrorEscalations},
       allowed_actions = ${JSON.stringify(allowedActions)}::text::jsonb,
       human_only_paths = ${JSON.stringify(humanOnlyPaths)}::text::jsonb,
       max_changed_lines = ${maxChangedLines},
@@ -710,4 +796,203 @@ export async function listAvailableModelsForPersonalDelegate(
     model_name: String(r.model_name),
     repository_id: r.repository_id == null ? null : String(r.repository_id),
   }));
+}
+
+export interface PersonalDelegateScriptPreviewResult {
+  window_days: number;
+  scanned_events: number;
+  truncated: boolean;
+  script_evaluated: number;
+  script_counts: Record<EventFilterDecision, number>;
+  script_dependencies: EventDataDependency[];
+  estimated_triggers: number;
+  samples: Array<{
+    event_type: string;
+    project_id: string;
+    repository: string;
+    dedup_key: string;
+    occurred_at: string;
+    decision: EventFilterDecision;
+    reason: string;
+    tags: string[];
+    error_code?: string;
+    line?: number | null;
+  }>;
+}
+
+/**
+ * Runs a zero-LLM 7-day dry-run of a candidate personal delegate `filter_script` against recent PR/Check/Review
+ * events from `channel_event_feed` and the owner's own historical `personal_delegate_runs`.
+ */
+export async function previewPersonalDelegateFilterScript(
+  store: Store,
+  ownerPrincipalId: string,
+  input: Json,
+): Promise<PersonalDelegateScriptPreviewResult> {
+  const repositoryIds = await validateRepositoryIdsForOwner(store, ownerPrincipalId, input.repository_ids ?? []);
+  const rawEvents = input.trigger_events;
+  const triggerEvents = rawEvents === undefined || rawEvents === null || (Array.isArray(rawEvents) && rawEvents.length === 0)
+    ? [...ALLOWED_TRIGGER_EVENTS]
+    : normalizeTriggerEvents(rawEvents);
+  const filterScript = await validateOptionalDelegateFilterScript(input.filter_script);
+  const windowDaysRaw = input.window_days === undefined ? 7 : Number(input.window_days);
+  const windowDays = Number.isFinite(windowDaysRaw) ? Math.max(1, Math.min(7, Math.floor(windowDaysRaw))) : 7;
+  const limitRaw = input.limit === undefined ? 200 : Number(input.limit);
+  const limit = Number.isFinite(limitRaw)
+    ? Math.max(1, Math.min(EVENT_FILTER_LIMITS.max_dry_run_events, Math.floor(limitRaw)))
+    : 200;
+
+  const emptyCounts: Record<EventFilterDecision, number> = { ignore: 0, match: 0, unknown: 0, error: 0 };
+  const deps = filterScript ? detectScriptDataDependencies(filterScript) : [];
+  if (!repositoryIds.length) {
+    return {
+      window_days: windowDays,
+      scanned_events: 0,
+      truncated: false,
+      script_evaluated: 0,
+      script_counts: emptyCounts,
+      script_dependencies: deps,
+      estimated_triggers: 0,
+      samples: [],
+    };
+  }
+
+  const repoRows = await store.pg.sql`
+    SELECT id, full_name FROM repositories WHERE id = ANY(${repositoryIds}::text[])
+  `;
+  const repoNameById = new Map(repoRows.map(r => [String(r.id), String(r.full_name)]));
+
+  const nowMs = Date.now();
+  const cutoffMs = nowMs - windowDays * 86_400_000;
+  const triggerSet = new Set<string>(triggerEvents);
+  const feedEventTypes = new Set<string>(triggerEvents);
+  if (triggerSet.has('pull_request_review.submitted')) {
+    feedEventTypes.add('pull_request.review_submitted');
+  }
+
+  const envelopes: CanonicalEventEnvelope[] = [];
+  const seenDedup = new Set<string>();
+  let truncated = false;
+
+  const feedRows = await store.pg.sql`
+    SELECT project_id, event_type, dedup_key, payload, created_at
+    FROM channel_event_feed
+    WHERE project_id = ANY(${repositoryIds}::text[])
+      AND event_type = ANY(${[...feedEventTypes]}::text[])
+      AND created_at >= ${cutoffMs}
+    ORDER BY created_at DESC
+    LIMIT ${limit + 1}
+  `;
+  if (feedRows.length > limit) truncated = true;
+
+  for (const row of feedRows.slice(0, limit)) {
+    const projectId = String(row.project_id);
+    const repository = repoNameById.get(projectId) ?? projectId;
+    const rawEventType = String(row.event_type);
+    const mappedEventType = rawEventType === 'pull_request.review_submitted' && triggerSet.has('pull_request_review.submitted')
+      ? 'pull_request_review.submitted'
+      : rawEventType;
+    const payload = parseJsonValue<Json>(row.payload, {});
+    const dedupKey = String(row.dedup_key);
+    seenDedup.add(dedupKey);
+    envelopes.push(fromChannelEventItem({
+      project_id: projectId,
+      repository,
+      event_type: mappedEventType,
+      dedup_key: dedupKey,
+      created_at: Number(row.created_at),
+      payload,
+    }, store));
+  }
+
+  const remaining = limit - envelopes.length;
+  if (remaining > 0) {
+    const runRows = await store.pg.sql`
+      SELECT id, repository_id, pr_number, head_sha, trigger_event, delivery_id, created_at
+      FROM personal_delegate_runs
+      WHERE owner_principal_id = ${ownerPrincipalId}
+        AND repository_id = ANY(${repositoryIds}::text[])
+        AND trigger_event = ANY(${triggerEvents}::text[])
+        AND created_at >= ${new Date(cutoffMs)}
+      ORDER BY created_at DESC
+      LIMIT ${remaining + 1}
+    `;
+    if (runRows.length > remaining) truncated = true;
+    for (const row of runRows.slice(0, remaining)) {
+      const projectId = String(row.repository_id);
+      const repository = repoNameById.get(projectId) ?? projectId;
+      const evType = String(row.trigger_event);
+      const prNumber = Number(row.pr_number);
+      const headSha = String(row.head_sha ?? '');
+      const dedupKey = `delegate:${evType}:pr:${prNumber}:${headSha || String(row.id)}`;
+      if (seenDedup.has(dedupKey)) continue;
+      seenDedup.add(dedupKey);
+      envelopes.push(buildCanonicalEventEnvelope({
+        event_type: evType,
+        occurred_at: row.created_at instanceof Date ? row.created_at : String(row.created_at),
+        project_id: projectId,
+        repository,
+        dedup_key: dedupKey,
+        data: {
+          repository,
+          event_type: evType,
+          pr_number: prNumber,
+          head_sha: headSha || null,
+          draft: false,
+          state: 'open',
+          labels: [],
+          changed_files: [],
+          changed_lines: 0,
+          check_conclusions: {},
+          latest_reviews: [],
+        },
+        store,
+      }));
+    }
+  }
+
+  if (!filterScript) {
+    return {
+      window_days: windowDays,
+      scanned_events: envelopes.length,
+      truncated,
+      script_evaluated: 0,
+      script_counts: { ignore: 0, match: envelopes.length, unknown: 0, error: 0 },
+      script_dependencies: [],
+      estimated_triggers: envelopes.length,
+      samples: envelopes.slice(0, 20).map(ev => ({
+        event_type: ev.event_type,
+        project_id: ev.project.id,
+        repository: ev.project.repository,
+        dedup_key: ev.dedup_key,
+        occurred_at: ev.occurred_at,
+        decision: 'match',
+        reason: '未配置筛选脚本，按基础触发条件放行',
+        tags: [],
+      })),
+    };
+  }
+
+  const dry = await dryRunFilterScript(filterScript, envelopes);
+  return {
+    window_days: windowDays,
+    scanned_events: envelopes.length,
+    truncated: truncated || dry.truncated_by_budget,
+    script_evaluated: dry.evaluated,
+    script_counts: dry.counts,
+    script_dependencies: dry.dependencies,
+    estimated_triggers: dry.counts.match + dry.counts.unknown + dry.counts.error,
+    samples: dry.results.slice(0, 20).map(item => ({
+      event_type: item.event_type,
+      project_id: item.project_id,
+      repository: item.repository,
+      dedup_key: item.dedup_key,
+      occurred_at: item.occurred_at,
+      decision: item.decision,
+      reason: item.reason,
+      tags: item.tags,
+      ...(item.error_code ? { error_code: item.error_code } : {}),
+      ...(item.line != null ? { line: item.line } : {}),
+    })),
+  };
 }

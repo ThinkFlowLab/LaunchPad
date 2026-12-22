@@ -30,6 +30,7 @@ import {
   listAvailableModelsForPersonalDelegate,
   listPersonalDelegateRuns,
   listPersonalDelegates,
+  previewPersonalDelegateFilterScript,
   updatePersonalDelegate,
 } from './service.js';
 
@@ -205,6 +206,8 @@ export async function personalMeApi(
         'model_override',
         'trigger_events',
         'trigger_conditions',
+        'filter_script',
+        'max_script_error_escalations_per_day',
         'allowed_actions',
         'human_only_paths',
         'max_changed_lines',
@@ -215,6 +218,13 @@ export async function personalMeApi(
       return { status: 201, body: { delegate } as unknown as Json };
     }
     return fail(405, 'method_not_allowed');
+  }
+
+  if (path === '/api/me/delegates/preview-script') {
+    if (method !== 'POST') return fail(405, 'method_not_allowed');
+    fields(input, ['repository_ids', 'trigger_events', 'filter_script', 'window_days', 'limit']);
+    const preview = await previewPersonalDelegateFilterScript(store, principalId, input);
+    return { status: 200, body: preview as unknown as Json };
   }
 
   const delegateRunsMatch = /^\/api\/me\/delegates\/([^/]+)\/runs$/.exec(path);
@@ -261,6 +271,8 @@ export async function personalMeApi(
         'model_override',
         'trigger_events',
         'trigger_conditions',
+        'filter_script',
+        'max_script_error_escalations_per_day',
         'allowed_actions',
         'human_only_paths',
         'max_changed_lines',

@@ -38,6 +38,55 @@ const PD_RUN_STATE_LABELS = {
   failed: ['执行失败', 'pd-badge-danger'],
 };
 
+const PD_SCRIPT_MAX_BYTES = 16384;
+
+const PD_SCRIPT_DECISION_LABELS = {
+  match: ['脚本命中', 'pd-badge-ok'],
+  ignore: ['脚本忽略', 'pd-badge'],
+  unknown: ['脚本未知（交代理诊断）', 'pd-badge-warn'],
+  error: ['脚本报错', 'pd-badge-danger'],
+};
+
+function pdUtf8Bytes(text) {
+  const s = String(text || '');
+  if (!s) return 0;
+  if (typeof Blob === 'function') return new Blob([s]).size;
+  let bytes = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 0x80) bytes += 1;
+    else if (c < 0x800) bytes += 2;
+    else if (c >= 0xd800 && c <= 0xdbff) { bytes += 4; i++; }
+    else bytes += 3;
+  }
+  return bytes;
+}
+
+function pdSchemaFieldType(def) {
+  if (!def || typeof def !== 'object') return 'any';
+  if (Array.isArray(def.enum) && def.enum.length) return def.enum.map(v => JSON.stringify(v)).join(' | ');
+  if (Array.isArray(def.type)) return def.type.join(' | ');
+  if (def.type === 'array') return (def.items ? pdSchemaFieldType(def.items) : 'any') + '[]';
+  return String(def.type || 'any');
+}
+
+function pdDefaultFilterScriptTemplate() {
+  return [
+    '// @requires pr.changed_files',
+    'function filter(event, helpers) {',
+    '  const files = helpers.arr(event.data.changed_files);',
+    '  const labels = helpers.arr(event.data.labels);',
+    '  if (helpers.hasAnyLabel(labels, ["wip", "do-not-review"])) {',
+    '    return { decision: "ignore", reason: "PR 带有暂缓审校标签" };',
+    '  }',
+    '  if (files.length > 0 && helpers.anyPathMatch(files, ["src/**", "db/migrations/**"])) {',
+    '    return { decision: "match", reason: "改动命中核心代码目录，交个人代理审校", tags: ["core"] };',
+    '  }',
+    '  return { decision: "unknown", reason: "边界改动交代理审校并在私聊摘要给出脚本建议" };',
+    '}',
+  ].join('\n');
+}
+
 function pdParseCsv(value) {
   return String(value || '')
     .split(/[\n,]/)
@@ -846,6 +895,219 @@ async function renderPersonalDelegatesPage(panel, current) {
     }
     roleChecksWrap.append(roleChecklist);
 
+    // Optional executable JS filter script (QuickJS WASM sandbox, strictly subordinate to the 5 platform guardrails)
+    const scriptSection = element('div', '', 'pd-script-section');
+    scriptSection.dataset.testid = 'personal-delegate-filter-script-section';
+    const scriptTop = element('div', '', 'pd-script-header');
+    scriptTop.append(element('strong', '可选：可执行筛选脚本（QuickJS WASM 沙箱）'));
+    const scriptCounter = element('span', '', 'pd-script-counter muted');
+    scriptCounter.dataset.testid = 'personal-delegate-script-bytes';
+    scriptTop.append(scriptCounter);
+
+    const scriptArea = element('textarea', '', 'pd-script-textarea');
+    scriptArea.rows = 8;
+    scriptArea.spellcheck = false;
+    scriptArea.dataset.testid = 'personal-delegate-filter-script-input';
+    scriptArea.value = existing?.filter_script || '';
+    scriptArea.placeholder = '留空表示仅使用上方确定性前置条件；填写 function filter(event, helpers) { return { decision: "match" | "ignore" | "unknown", reason: "..." }; }';
+
+    const updateScriptCounter = () => {
+      const bytes = pdUtf8Bytes(scriptArea.value);
+      scriptCounter.textContent = `${bytes} / ${PD_SCRIPT_MAX_BYTES} B`;
+      scriptCounter.classList.toggle('pd-script-counter-over', bytes > PD_SCRIPT_MAX_BYTES);
+    };
+    scriptArea.addEventListener('input', updateScriptCounter);
+    updateScriptCounter();
+
+    const scriptErrCapField = element('label', '', 'pd-field');
+    scriptErrCapField.append(element('span', '每日脚本错误升级上限（1–20，超限自动熔断跳过并私聊告警）'));
+    const scriptErrCapInput = element('input');
+    scriptErrCapInput.type = 'number';
+    scriptErrCapInput.min = '1';
+    scriptErrCapInput.max = '20';
+    scriptErrCapInput.value = String(existing?.max_script_error_escalations_per_day ?? 5);
+    scriptErrCapInput.dataset.testid = 'personal-delegate-script-error-cap';
+    scriptErrCapField.append(scriptErrCapInput);
+
+    const scriptActions = element('div', '', 'actions');
+    const insertScriptTplBtn = element('button', '插入四态模板', 'btn-secondary');
+    insertScriptTplBtn.type = 'button';
+    insertScriptTplBtn.dataset.testid = 'personal-delegate-insert-template-btn';
+    insertScriptTplBtn.addEventListener('click', () => {
+      scriptArea.value = pdDefaultFilterScriptTemplate();
+      updateScriptCounter();
+    });
+    const clearScriptBtn = element('button', '清空脚本', 'btn-text');
+    clearScriptBtn.type = 'button';
+    clearScriptBtn.addEventListener('click', () => {
+      scriptArea.value = '';
+      updateScriptCounter();
+    });
+    const dryRunScriptBtn = element('button', '试跑筛选脚本（近 7 天）', 'btn-secondary');
+    dryRunScriptBtn.type = 'button';
+    dryRunScriptBtn.dataset.testid = 'personal-delegate-dry-run-btn';
+    scriptActions.append(insertScriptTplBtn, clearScriptBtn, dryRunScriptBtn);
+
+    const dryRunSlot = element('div', '', 'pd-dryrun-box');
+    dryRunSlot.dataset.testid = 'personal-delegate-dry-run-result';
+
+    const schemaFold = document.createElement('details');
+    schemaFold.className = 'pd-schema-box';
+    schemaFold.dataset.testid = 'personal-delegate-schema-viewer';
+    const schemaSummary = document.createElement('summary');
+    schemaSummary.textContent = '查看所选 PR 事件 JSON Schema 与 helpers 参考（Draft 2020-12）';
+    const schemaBody = element('div', '', 'pd-schema-body');
+    schemaFold.append(schemaSummary, schemaBody);
+    let schemaSeq = 0;
+
+    const loadDelegateSchemas = async () => {
+      const mySeq = ++schemaSeq;
+      const chosenEvents = eventChecks.filter(c => c.checked).map(c => c.value);
+      const q = chosenEvents.length ? '&events=' + encodeURIComponent(chosenEvents.join(',')) : '';
+      schemaBody.replaceChildren(element('p', '正在加载事件 JSON Schema…', 'muted'));
+      try {
+        const doc = await api('/api/events/schemas?surface=personal_delegate' + q);
+        if (!current() || mySeq !== schemaSeq) return;
+        schemaBody.replaceChildren();
+        const helperEntries = doc?.contract?.helpers && typeof doc.contract.helpers === 'object'
+          ? Object.entries(doc.contract.helpers)
+          : [];
+        if (helperEntries.length) {
+          const hWrap = element('div', '', 'pd-schema-block');
+          hWrap.append(element('strong', '内置纯计算 helpers：'));
+          const chips = element('div', '', 'pd-badges');
+          for (const [sig, desc] of helperEntries) {
+            const chip = element('code', sig, 'pd-code-chip');
+            if (desc) chip.title = String(desc);
+            chips.append(chip);
+          }
+          hWrap.append(chips);
+          schemaBody.append(hWrap);
+        }
+        const evList = Array.isArray(doc?.events) ? doc.events : [];
+        for (const evDoc of evList) {
+          const evBlock = element('div', '', 'pd-schema-block');
+          evBlock.append(
+            element('strong', `${evDoc.label || evDoc.event_type}（${evDoc.event_type}）`),
+            element('p', evDoc.description || '', 'muted'),
+          );
+          if (Array.isArray(evDoc.optional_dependencies) && evDoc.optional_dependencies.length) {
+            const depRow = element('div', '', 'pd-badges');
+            depRow.append(element('span', '可用按需依赖：', 'muted'));
+            for (const dep of evDoc.optional_dependencies) {
+              const label = typeof dep === 'string'
+                ? dep
+                : `${dep.key || ''}${Array.isArray(dep.fields) && dep.fields.length ? ` (${dep.fields.join(', ')})` : ''}`;
+              const chip = element('code', label, 'pd-code-chip');
+              if (dep && typeof dep === 'object' && dep.note) chip.title = String(dep.note);
+              depRow.append(chip);
+            }
+            evBlock.append(depRow);
+          }
+          const fullSchema = evDoc.schema || evDoc.envelope_schema || null;
+          const props = fullSchema?.properties?.data?.properties || evDoc.data_schema?.properties || {};
+          const grid = element('div', '', 'pd-schema-fields');
+          for (const [fname, fdef] of Object.entries(props)) {
+            const cell = element('div', '', 'pd-schema-field');
+            cell.append(
+              element('code', `event.data.${fname}`, 'pd-code-chip'),
+              element('span', pdSchemaFieldType(fdef), 'muted'),
+              ...(fdef?.description ? [element('span', String(fdef.description), 'muted')] : []),
+            );
+            grid.append(cell);
+          }
+          evBlock.append(grid);
+          if (fullSchema) {
+            const rawFold = document.createElement('details');
+            const rawSum = document.createElement('summary');
+            rawSum.textContent = '展开完整 Draft 2020-12 JSON Schema 与示例';
+            const copyBtn = element('button', '复制 Schema', 'btn-text');
+            copyBtn.type = 'button';
+            copyBtn.addEventListener('click', () => {
+              const txt = JSON.stringify(fullSchema, null, 2);
+              if (navigator.clipboard?.writeText) void navigator.clipboard.writeText(txt);
+            });
+            const pre = element('pre', JSON.stringify({ example: evDoc.example ?? null, schema: fullSchema }, null, 2), 'pd-code');
+            rawFold.append(rawSum, copyBtn, pre);
+            evBlock.append(rawFold);
+          }
+          schemaBody.append(evBlock);
+        }
+      } catch (err) {
+        if (!current() || mySeq !== schemaSeq) return;
+        schemaBody.replaceChildren(pdBanner('加载事件 Schema 失败：' + readErrorText(err), 'error'));
+      }
+    };
+    schemaFold.addEventListener('toggle', () => {
+      if (schemaFold.open) void loadDelegateSchemas();
+    });
+    for (const cb of eventChecks) {
+      cb.addEventListener('change', () => {
+        if (schemaFold.open) void loadDelegateSchemas();
+      });
+    }
+
+    dryRunScriptBtn.addEventListener('click', async () => {
+      dryRunScriptBtn.disabled = true;
+      dryRunSlot.replaceChildren(element('p', '正在沙箱试跑近 7 天 PR 事件（0 LLM 成本）…', 'muted'));
+      try {
+        const res = await api('/api/me/delegates/preview-script', 'POST', {
+          repository_ids: repoChecks.filter(c => c.checked).map(c => c.value),
+          trigger_events: eventChecks.filter(c => c.checked).map(c => c.value),
+          filter_script: scriptArea.value.trim() ? scriptArea.value : null,
+          window_days: 7,
+        });
+        if (!current()) return;
+        dryRunSlot.replaceChildren();
+        const counts = res?.script_counts || { match: 0, ignore: 0, unknown: 0, error: 0 };
+        const stats = element('div', '', 'pd-dryrun-stats');
+        for (const [k, label] of [['match', '命中放行'], ['ignore', '脚本忽略'], ['unknown', '未知交代理'], ['error', '脚本报错']]) {
+          const box = element('div', '', `pd-stat-card pd-stat-${k}`);
+          box.append(element('strong', String(counts[k] ?? 0)), element('span', label, 'muted'));
+          stats.append(box);
+        }
+        dryRunSlot.append(
+          element('p', `近 ${res?.window_days ?? 7} 天扫描 ${res?.scanned_events ?? 0} 条 PR 事件，预计触发代理 ${res?.estimated_triggers ?? 0} 次（仅筛选放行，所有写动作仍受五重硬护栏约束）。`, 'muted'),
+          stats,
+        );
+        if (Array.isArray(res?.script_dependencies) && res.script_dependencies.length) {
+          dryRunSlot.append(element('p', '检测到数据依赖：' + res.script_dependencies.join(', '), 'muted'));
+        }
+        const samples = Array.isArray(res?.samples) ? res.samples : [];
+        if (samples.length) {
+          const list = element('div', '', 'pd-runs-list');
+          for (const s of samples.slice(0, 8)) {
+            const [dLabel, dCls] = PD_SCRIPT_DECISION_LABELS[s.decision] || [String(s.decision), 'pd-badge'];
+            const item = element('div', '', 'pd-run-row');
+            const head = element('div', '', 'pd-badges');
+            head.append(pdBadge(dLabel, dCls), element('span', `${s.repository} · ${s.event_type}`, 'muted'));
+            if (s.line != null) head.append(pdBadge(`第 ${s.line} 行`, 'pd-badge-danger'));
+            if (Array.isArray(s.tags)) {
+              for (const tg of s.tags) head.append(element('code', '#' + tg, 'pd-code-chip'));
+            }
+            item.append(head, element('p', s.reason || '', 'muted'));
+            list.append(item);
+          }
+          dryRunSlot.append(list);
+        }
+      } catch (err) {
+        if (!current()) return;
+        dryRunSlot.replaceChildren(pdBanner('试跑失败：' + readErrorText(err), 'error'));
+      } finally {
+        dryRunScriptBtn.disabled = false;
+      }
+    });
+
+    scriptSection.append(
+      scriptTop,
+      note('在上方确定性前置条件命中后于 QuickJS WASM 沙箱运行。返回 ignore 直接跳过且不占用该提交去重槽位；unknown/error 附事件 Schema 交由隔离代理评估并在私聊摘要中给出修改建议。任何筛选脚本绝不能放宽或绕过平台五重硬护栏（.github/workflows/**、CODEOWNERS、高危路径、最大行数、禁止自审与 pr.merge）。'),
+      scriptActions,
+      scriptArea,
+      scriptErrCapField,
+      schemaFold,
+      dryRunSlot,
+    );
+
     // Allowed actions (zero hardcoded label names!)
     const splitActions = pdSplitAllowedActions(existing?.allowed_actions || ['review.comment']);
     const actionSection = element('div', '', 'pd-field');
@@ -913,6 +1175,7 @@ async function renderPersonalDelegatesPage(panel, current) {
       condToggles,
       condGrid,
       roleChecksWrap,
+      scriptSection,
       actionSection,
       humanPathsField,
       instrField,
@@ -947,6 +1210,8 @@ async function renderPersonalDelegatesPage(panel, current) {
             required_labels_none: pdParseCsv(labelsNoneInput.value),
             changed_paths_any: pdParseCsv(pathsAnyInput.value),
           },
+          filter_script: scriptArea.value.trim() ? scriptArea.value : null,
+          max_script_error_escalations_per_day: Math.max(1, Math.min(20, Number(scriptErrCapInput.value || 5))),
           allowed_actions: pdNormalizeAllowedActionsFromForm(
             {
               'review.approve': approveCb.checked,
@@ -1062,11 +1327,17 @@ async function renderPersonalDelegatesPage(panel, current) {
         head.append(
           pdBadge(stLabel, stCls),
           pdBadge(r.mode === 'active' ? 'Active' : 'Shadow', r.mode === 'active' ? 'pd-badge-ok' : 'pd-badge-info'),
+          ...(r.script_decision ? [pdBadge(...(PD_SCRIPT_DECISION_LABELS[r.script_decision] || [r.script_decision, 'pd-badge']))] : []),
+          ...(r.script_error_line != null ? [pdBadge(`第 ${r.script_error_line} 行`, 'pd-badge-danger')] : []),
           element('strong', `${r.repository_full_name || r.repository_id}#${r.pr_number}`),
           pdBadge(String(r.head_sha || '').slice(0, 10)),
           element('span', `${r.trigger_event} · ${pdFormatTime(r.created_at)}`, 'muted'),
         );
         row.append(head);
+        if (r.script_reason) {
+          const tagsText = Array.isArray(r.script_tags) && r.script_tags.length ? ` [${r.script_tags.map(t => '#' + t).join(' ')}]` : '';
+          row.append(element('p', `脚本判定：${r.script_reason}${tagsText}`, 'muted'));
+        }
         if (r.escalation_reason) {
           row.append(element('p', `原因 / 护栏说明：${r.escalation_reason}`, 'muted'));
         }
@@ -1103,6 +1374,7 @@ async function renderPersonalDelegatesPage(panel, current) {
         element('strong', del.name),
         pdBadge(del.enabled ? '已启用' : '已停用', del.enabled ? 'pd-badge-ok' : ''),
         pdBadge(del.mode === 'active' ? 'Active 生效' : 'Shadow 试跑', del.mode === 'active' ? 'pd-badge-ok' : 'pd-badge-info'),
+        ...(del.filter_script ? [pdBadge('筛选脚本', 'pd-badge-info')] : []),
       );
       const right = element('div', '', 'actions');
       const editBtn = element('button', '编辑', 'btn-secondary');
@@ -1153,6 +1425,7 @@ async function renderPersonalDelegatesPage(panel, current) {
         `作用仓库：${repoNames.length ? repoNames.join('、') : '未选择'}`,
         `触发事件：${del.trigger_events.length ? del.trigger_events.join('、') : '未配置'}`,
         `允许动作：${del.allowed_actions.length ? del.allowed_actions.join('、') : '无（仅转人工/空操作）'}`,
+        ...(del.filter_script ? [`筛选脚本：已配置（错误日限 ${del.max_script_error_escalations_per_day ?? 5}）`] : []),
         `每日上限：${del.max_runs_per_day} 次${del.max_changed_lines ? ` · 最大变更行：${del.max_changed_lines}` : ''}`,
       ];
       box.append(head, element('p', summaryLines.join(' · '), 'muted'));

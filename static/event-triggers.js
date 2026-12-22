@@ -9,6 +9,9 @@ const eventTriggerTypeLabels = {
 
 const eventTriggerRunStatusLabels = {
   created: '已创建任务',
+  skipped_script: '脚本已忽略',
+  skipped_script_error_folded: '脚本同错已折叠跳过',
+  skipped_script_error_circuit_open: '脚本报错超限已熔断跳过',
   skipped_bot_dispatched: '已防递归跳过（AI 自身触发）',
   skipped_cooldown: '冷却期跳过',
   skipped_budget: '每日预算耗尽跳过',
@@ -17,6 +20,89 @@ const eventTriggerRunStatusLabels = {
   skipped_auth: '服务身份授权异常跳过',
   skipped_no_pr: '未关联 PR 跳过',
 };
+
+const EVENT_TRIGGER_SCRIPT_MAX_BYTES = 16384;
+
+const eventTriggerScriptDecisionLabels = {
+  match: ['脚本命中', 'et-decision-match'],
+  ignore: ['脚本忽略', 'et-decision-ignore'],
+  unknown: ['脚本未知（交 AI 诊断）', 'et-decision-unknown'],
+  error: ['脚本报错', 'et-decision-error'],
+};
+
+function eventTriggerUtf8Bytes(text) {
+  const s = String(text || '');
+  if (!s) return 0;
+  if (typeof Blob === 'function') return new Blob([s]).size;
+  let bytes = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 0x80) bytes += 1;
+    else if (c < 0x800) bytes += 2;
+    else if (c >= 0xd800 && c <= 0xdbff) { bytes += 4; i++; }
+    else bytes += 3;
+  }
+  return bytes;
+}
+
+function eventTriggerCanonicalEventType(ev) {
+  if (ev === 'workflow_run') return 'workflow_run.completed';
+  if (ev === 'workflow_job') return 'workflow_job.completed';
+  return String(ev || 'workflow_run.completed');
+}
+
+function eventTriggerSchemaFieldType(def) {
+  if (!def || typeof def !== 'object') return 'any';
+  if (Array.isArray(def.enum) && def.enum.length) return def.enum.map(v => JSON.stringify(v)).join(' | ');
+  if (Array.isArray(def.type)) return def.type.join(' | ');
+  if (def.type === 'array') return (def.items ? eventTriggerSchemaFieldType(def.items) : 'any') + '[]';
+  return String(def.type || 'any');
+}
+
+function eventTriggerScriptTemplate(ev) {
+  if (ev === 'board_data.uploaded') {
+    return [
+      'function filter(event, helpers) {',
+      '  const paths = helpers.arr(event.data.paths);',
+      '  if (helpers.anyPathMatch(paths, ["**/heartbeat.json", "**/tmp/**"])) {',
+      '    return { decision: "ignore", reason: "心跳或临时文件跳过" };',
+      '  }',
+      '  if (helpers.anyPathMatch(paths, ["**/summary.json", "**/results/**"])) {',
+      '    return { decision: "match", reason: "命中核心评测数据上传", tags: ["board-data"] };',
+      '  }',
+      '  return { decision: "unknown", reason: "未覆盖目录结构，交 AI 任务分析并完善脚本" };',
+      '}',
+    ].join('\n');
+  }
+  if (ev === 'workflow_job') {
+    return [
+      'function filter(event, helpers) {',
+      '  const job = helpers.str(event.data.job_name);',
+      '  const conclusion = helpers.lower(event.data.conclusion);',
+      '  if (conclusion === "success" || conclusion === "skipped") {',
+      '    return { decision: "ignore", reason: "作业已成功或跳过" };',
+      '  }',
+      '  if (conclusion === "failure" && helpers.includesAny(job, ["e2e", "bench", "release"])) {',
+      '    return { decision: "match", reason: "关键作业失败需 AI 诊断", tags: ["job-failure"] };',
+      '  }',
+      '  return { decision: "unknown", reason: "非常规作业失败，交 AI 分析" };',
+      '}',
+    ].join('\n');
+  }
+  return [
+    'function filter(event, helpers) {',
+    '  const title = helpers.str(event.data.display_title || event.data.workflow_name);',
+    '  const conclusion = helpers.lower(event.data.conclusion);',
+    '  if (conclusion === "cancelled" || conclusion === "skipped") {',
+    '    return { decision: "ignore", reason: "工作流已取消或跳过" };',
+    '  }',
+    '  if (conclusion === "failure" || helpers.includesAny(title, ["nightly", "bench"])) {',
+    '    return { decision: "match", reason: "命中需要自动分析的工作流完成事件", tags: ["ci"] };',
+    '  }',
+    '  return { decision: "unknown", reason: "边界情况交 AI 任务诊断并建议完善脚本" };',
+    '}',
+  ].join('\n');
+}
 
 function renderEventTriggerEditor(panel, ctx) {
   const { project, read, command, busy, invalidate, active } = ctx;
@@ -73,6 +159,8 @@ function renderEventTriggerEditor(panel, ctx) {
         trigger_events: '',
         path_prefix: '',
         sources: ['oidc'],
+        filter_script: '',
+        max_script_error_escalations_per_day: 5,
         exclude_bot_dispatched: true,
         cooldown_ms: 60000,
         max_runs_per_day: 20,
@@ -106,6 +194,8 @@ function renderEventTriggerEditor(panel, ctx) {
       trigger_events: Array.isArray(f.trigger_events) ? f.trigger_events.join(', ') : '',
       path_prefix: f.path_prefix || '',
       sources: Array.isArray(f.sources) && f.sources.length ? [...f.sources] : ['oidc'],
+      filter_script: spec.filter_script || '',
+      max_script_error_escalations_per_day: spec.max_script_error_escalations_per_day ?? 5,
       exclude_bot_dispatched: g.exclude_bot_dispatched !== false,
       cooldown_ms: g.cooldown_ms ?? 60000,
       max_runs_per_day: g.max_runs_per_day ?? 20,
@@ -173,6 +263,7 @@ function renderEventTriggerEditor(panel, ctx) {
         head.append(
           element('strong', item.name),
           element('span', item.state === 'active' ? '运行中' : '已暂停', 'badge'),
+          ...(spec.filter_script ? [element('span', '筛选脚本', 'badge')] : []),
           element('span', eventTriggerTypeLabels[spec.event] || spec.event, 'muted'),
         );
         const f = spec.filters || {};
@@ -189,6 +280,7 @@ function renderEventTriggerEditor(panel, ctx) {
         const writes = spec.task?.writes || [];
         const meta = [
           filterSummary,
+          spec.filter_script ? `脚本错误日限: ${spec.max_script_error_escalations_per_day ?? 5}` : '',
           spec.task?.target_mode === 'pull_request' ? '目标: 关联 PR' : '',
           `防自递归: ${g.exclude_bot_dispatched !== false ? '开' : '关'}`,
           `冷却: ${Math.round((g.cooldown_ms ?? 0) / 1000)}s`,
@@ -221,7 +313,9 @@ function renderEventTriggerEditor(panel, ctx) {
         if (item.latest_run) {
           const lr = item.latest_run;
           const label = eventTriggerRunStatusLabels[lr.status] || lr.status;
-          row.append(element('p', `最近记录：${label}${lr.reason ? `（${lr.reason}）` : ''} · ${lr.created_at ? timestamp(lr.created_at) : ''}`, 'muted'));
+          const linePart = lr.script_error_line != null ? ` · 第 ${lr.script_error_line} 行` : '';
+          const scriptPart = lr.script_decision ? ` · 脚本:${lr.script_decision}` : '';
+          row.append(element('p', `最近记录：${label}${scriptPart}${linePart}${lr.reason ? `（${lr.reason}）` : ''} · ${lr.created_at ? timestamp(lr.created_at) : ''}`, 'muted'));
         }
         row.append(acts);
         list.append(row);
@@ -276,6 +370,216 @@ function renderEventTriggerEditor(panel, ctx) {
       const prefixIn = document.createElement('input');
       prefixIn.value = editing.path_prefix;
       prefixIn.placeholder = '例如：gaia-results/full（留空匹配任意路径）';
+
+      // Optional executable JS filter script (QuickJS WASM sandbox, 4-state ignore/match/unknown/error)
+      const scriptSection = element('div', '', 'et-script-section');
+      scriptSection.setAttribute('data-testid', 'event-trigger-filter-script-section');
+      const scriptTop = element('div', '', 'et-script-header');
+      scriptTop.append(element('strong', '可选：可执行筛选脚本（QuickJS WASM 沙箱）'));
+      const scriptCounter = element('span', '', 'et-script-counter muted');
+      scriptCounter.setAttribute('data-testid', 'event-trigger-script-bytes');
+      scriptTop.append(scriptCounter);
+
+      const scriptIn = document.createElement('textarea');
+      scriptIn.rows = 8;
+      scriptIn.className = 'et-script-textarea';
+      scriptIn.setAttribute('data-testid', 'event-trigger-filter-script-input');
+      scriptIn.spellcheck = false;
+      scriptIn.value = editing.filter_script || '';
+      scriptIn.placeholder = '留空表示仅使用上方基础粗筛；填写 function filter(event, helpers) { return { decision: "match" | "ignore" | "unknown", reason: "..." }; }';
+
+      const updateScriptCounter = () => {
+        const bytes = eventTriggerUtf8Bytes(scriptIn.value);
+        scriptCounter.textContent = `${bytes} / ${EVENT_TRIGGER_SCRIPT_MAX_BYTES} B`;
+        scriptCounter.classList.toggle('et-script-counter-over', bytes > EVENT_TRIGGER_SCRIPT_MAX_BYTES);
+      };
+      scriptIn.addEventListener('input', updateScriptCounter);
+      updateScriptCounter();
+
+      const scriptErrCapIn = document.createElement('input');
+      scriptErrCapIn.type = 'number';
+      scriptErrCapIn.min = '1';
+      scriptErrCapIn.max = '20';
+      scriptErrCapIn.value = String(editing.max_script_error_escalations_per_day ?? 5);
+      scriptErrCapIn.setAttribute('data-testid', 'event-trigger-script-error-cap');
+
+      const scriptToolBar = element('div', '', 'actions');
+      const insertTplBtn = button('插入四态模板', () => {
+        scriptIn.value = eventTriggerScriptTemplate(eventSel.value);
+        updateScriptCounter();
+      }, 'quiet');
+      insertTplBtn.type = 'button';
+      insertTplBtn.setAttribute('data-testid', 'event-trigger-insert-template-btn');
+
+      const clearScriptBtn = button('清空脚本', () => {
+        scriptIn.value = '';
+        updateScriptCounter();
+      }, 'quiet');
+      clearScriptBtn.type = 'button';
+
+      const dryRunBtn = button('试跑近 7 天事件', null, 'quiet');
+      dryRunBtn.type = 'button';
+      dryRunBtn.setAttribute('data-testid', 'event-trigger-dry-run-btn');
+      scriptToolBar.append(insertTplBtn, clearScriptBtn, dryRunBtn);
+
+      const dryRunOut = element('div', '', 'et-dryrun-box');
+      dryRunOut.setAttribute('data-testid', 'event-trigger-dry-run-result');
+
+      const schemaFold = document.createElement('details');
+      schemaFold.className = 'et-schema-box';
+      schemaFold.setAttribute('data-testid', 'event-trigger-schema-viewer');
+      const schemaSummary = document.createElement('summary');
+      schemaSummary.textContent = '查看当前事件 JSON Schema 与 helpers 参考（Draft 2020-12）';
+      const schemaBody = element('div', '', 'et-schema-body');
+      schemaFold.append(schemaSummary, schemaBody);
+      let schemaSeq = 0;
+
+      const loadTriggerSchema = async () => {
+        const mySeq = ++schemaSeq;
+        const canonicalEv = eventTriggerCanonicalEventType(eventSel.value);
+        schemaBody.replaceChildren(element('p', '正在加载事件 JSON Schema…', 'muted'));
+        try {
+          const doc = await api('/api/events/schemas?surface=project_trigger&events=' + encodeURIComponent(canonicalEv));
+          if (!active() || mySeq !== schemaSeq) return;
+          schemaBody.replaceChildren();
+          const helperEntries = doc?.contract?.helpers && typeof doc.contract.helpers === 'object'
+            ? Object.entries(doc.contract.helpers)
+            : [];
+          if (helperEntries.length) {
+            const hWrap = element('div', '', 'et-schema-helpers');
+            hWrap.append(element('strong', '内置纯计算 helpers：'));
+            const chipRow = element('div', '', 'et-chip-row');
+            for (const [sig, desc] of helperEntries) {
+              const chip = element('code', sig, 'et-code-chip');
+              if (desc) chip.title = String(desc);
+              chipRow.append(chip);
+            }
+            hWrap.append(chipRow);
+            schemaBody.append(hWrap);
+          }
+          const evList = Array.isArray(doc?.events) ? doc.events : [];
+          for (const evDoc of evList) {
+            const cardEl = element('div', '', 'et-schema-event');
+            cardEl.append(
+              element('strong', `${evDoc.label || evDoc.event_type}（${evDoc.event_type}）`),
+              element('p', evDoc.description || '', 'muted'),
+            );
+            const fullSchema = evDoc.schema || evDoc.envelope_schema || null;
+            const props = fullSchema?.properties?.data?.properties || evDoc.data_schema?.properties || {};
+            const grid = element('div', '', 'et-schema-fields');
+            for (const [fname, fdef] of Object.entries(props)) {
+              const cell = element('div', '', 'et-schema-field');
+              cell.append(
+                element('code', `event.data.${fname}`, 'et-code-chip'),
+                element('span', eventTriggerSchemaFieldType(fdef), 'muted'),
+                ...(fdef?.description ? [element('span', String(fdef.description), 'muted')] : []),
+              );
+              grid.append(cell);
+            }
+            cardEl.append(grid);
+            if (fullSchema) {
+              const rawFold = document.createElement('details');
+              const rawSum = document.createElement('summary');
+              rawSum.textContent = '展开完整 Draft 2020-12 JSON Schema 与示例';
+              const copyBtn = button('复制 Schema', () => {
+                const txt = JSON.stringify(fullSchema, null, 2);
+                if (navigator.clipboard?.writeText) void navigator.clipboard.writeText(txt);
+              }, 'quiet');
+              copyBtn.type = 'button';
+              const pre = element('pre', JSON.stringify({ example: evDoc.example ?? null, schema: fullSchema }, null, 2), 'asg-snippet');
+              rawFold.append(rawSum, copyBtn, pre);
+              cardEl.append(rawFold);
+            }
+            schemaBody.append(cardEl);
+          }
+        } catch (err) {
+          if (!active() || mySeq !== schemaSeq) return;
+          schemaBody.replaceChildren(element('p', '加载事件 Schema 失败：' + readErrorText(err), 'error'));
+        }
+      };
+      schemaFold.addEventListener('toggle', () => {
+        if (schemaFold.open) void loadTriggerSchema();
+      });
+
+      const buildCurrentFilters = ev => (
+        ev === 'board_data.uploaded'
+          ? {
+              ...(prefixIn.value.trim() ? { path_prefix: prefixIn.value.trim() } : {}),
+              sources: ['oidc'],
+            }
+          : {
+              action: 'completed',
+              ...(wfIn.value.trim() ? { workflow: wfIn.value.trim() } : {}),
+              ...(ev === 'workflow_job' && jobIn.value.trim() ? { job_name: jobIn.value.trim() } : {}),
+              ...(branchIn.value.trim() ? { branch: branchIn.value.trim() } : {}),
+              ...(parseCsv(conclIn.value).length ? { conclusions: parseCsv(conclIn.value) } : {}),
+              ...(ev === 'workflow_run' && parseCsv(trigEvIn.value).length ? { trigger_events: parseCsv(trigEvIn.value) } : {}),
+            }
+      );
+
+      dryRunBtn.onclick = async () => {
+        dryRunBtn.disabled = true;
+        dryRunOut.replaceChildren(element('p', '正在沙箱试跑近 7 天事件（0 LLM 成本）…', 'muted'));
+        try {
+          const ev = eventSel.value;
+          const res = await read('preview_event_trigger_script', {
+            event: ev,
+            filters: buildCurrentFilters(ev),
+            ...(scriptIn.value.trim() ? { filter_script: scriptIn.value } : {}),
+            window_days: 7,
+          });
+          if (!active()) return;
+          dryRunOut.replaceChildren();
+          const counts = res?.script_counts || { match: 0, ignore: 0, unknown: 0, error: 0 };
+          const stats = element('div', '', 'et-dryrun-stats');
+          for (const [k, label] of [['match', '命中放行'], ['ignore', '脚本忽略'], ['unknown', '未知交 AI'], ['error', '脚本报错']]) {
+            const box = element('div', '', `et-stat-card et-stat-${k}`);
+            box.append(element('strong', String(counts[k] ?? 0)), element('span', label, 'muted'));
+            stats.append(box);
+          }
+          dryRunOut.append(
+            element('p', `近 ${res?.window_days ?? 7} 天扫描 ${res?.scanned_events ?? 0} 条事件，通过基础粗筛 ${res?.structured_matched ?? res?.stage1_matched ?? 0} 条，预计触发 AI 任务 ${res?.estimated_triggers ?? 0} 次。`, 'muted'),
+            stats,
+          );
+          if (Array.isArray(res?.script_dependencies) && res.script_dependencies.length) {
+            dryRunOut.append(element('p', '检测到按需数据依赖：' + res.script_dependencies.join(', '), 'muted'));
+          }
+          const samples = Array.isArray(res?.samples) ? res.samples : [];
+          if (samples.length) {
+            const listEl = element('div', '', 'et-dryrun-samples');
+            for (const s of samples.slice(0, 8)) {
+              const dec = s.script_decision ?? s.decision ?? 'match';
+              const errLine = s.script_error_line ?? s.line ?? null;
+              const tags = Array.isArray(s.script_tags) ? s.script_tags : (Array.isArray(s.tags) ? s.tags : []);
+              const reason = s.script_reason ?? s.reason ?? '';
+              const [dLabel, dCls] = eventTriggerScriptDecisionLabels[dec] || [String(dec), ''];
+              const itemEl = element('div', '', 'et-dryrun-sample');
+              const top = element('div', '', 'et-chip-row');
+              top.append(element('span', dLabel, 'et-decision-badge ' + dCls), element('span', s.title ? `${s.event_type} · ${s.title}` : s.event_type, 'muted'));
+              if (errLine != null) top.append(element('span', `第 ${errLine} 行`, 'et-decision-badge et-decision-error'));
+              for (const tg of tags) top.append(element('code', '#' + tg, 'et-code-chip'));
+              itemEl.append(top, element('p', reason, 'muted'));
+              listEl.append(itemEl);
+            }
+            dryRunOut.append(listEl);
+          }
+        } catch (err) {
+          if (!active()) return;
+          dryRunOut.replaceChildren(element('p', '试跑失败：' + readErrorText(err), 'error'));
+        } finally {
+          dryRunBtn.disabled = false;
+        }
+      };
+
+      scriptSection.append(
+        scriptTop,
+        note('在基础粗筛命中后运行纯 JS 筛选脚本（严禁 I/O，超时 50–100 ms 硬中断）。返回 ignore 直接跳过不创建任务；unknown 或 error 会附完整事件 JSON Schema 与行号交给 AI 任务诊断，并受同错折叠与每日上限熔断保护。'),
+        scriptToolBar,
+        scriptIn,
+        (() => { const l = document.createElement('label'); l.append(element('span', '每日脚本错误升级上限（1–20，超限自动熔断跳过）'), scriptErrCapIn); return l; })(),
+        schemaFold,
+        dryRunOut,
+      );
 
       const excludeBotCb = document.createElement('input');
       excludeBotCb.type = 'checkbox';
@@ -416,7 +720,10 @@ function renderEventTriggerEditor(panel, ctx) {
           eventPreflightWarn.hidden = true;
         }
       };
-      eventSel.onchange = syncVisibility;
+      eventSel.onchange = () => {
+        syncVisibility();
+        if (schemaFold.open) void loadTriggerSchema();
+      };
       targetModeSel.onchange = syncVisibility;
       for (const cb of writeChecks.values()) cb.onchange = syncVisibility;
       syncVisibility();
@@ -431,19 +738,7 @@ function renderEventTriggerEditor(panel, ctx) {
         errNote.textContent = '';
         const ev = eventSel.value;
         const selectedWrites = [...writeChecks.entries()].filter(([, cb]) => cb.checked).map(([id]) => id);
-        const filters = ev === 'board_data.uploaded'
-          ? {
-              ...(prefixIn.value.trim() ? { path_prefix: prefixIn.value.trim() } : {}),
-              sources: ['oidc'],
-            }
-          : {
-              action: 'completed',
-              ...(wfIn.value.trim() ? { workflow: wfIn.value.trim() } : {}),
-              ...(ev === 'workflow_job' && jobIn.value.trim() ? { job_name: jobIn.value.trim() } : {}),
-              ...(branchIn.value.trim() ? { branch: branchIn.value.trim() } : {}),
-              ...(parseCsv(conclIn.value).length ? { conclusions: parseCsv(conclIn.value) } : {}),
-              ...(ev === 'workflow_run' && parseCsv(trigEvIn.value).length ? { trigger_events: parseCsv(trigEvIn.value) } : {}),
-            };
+        const filters = buildCurrentFilters(ev);
         const prTargetMode = ev !== 'board_data.uploaded' && targetModeSel.value === 'pull_request';
         const taskSpec = {
           instruction: instIn.value.trim(),
@@ -464,12 +759,15 @@ function renderEventTriggerEditor(panel, ctx) {
             ? { board_data_rule_ids: parseCsv(bdRulesIn.value) }
             : {}),
         };
+        const trimmedScript = scriptIn.value.trim();
         const args = {
           ...(editing.id ? { id: editing.id, revision: editing.revision } : { actor_id: 'auto', owner_id: 'self', maintainer_id: 'self' }),
           name: nameIn.value.trim(),
           enabled: enabledCb.checked,
           event: ev,
           filters,
+          filter_script: trimmedScript ? scriptIn.value : null,
+          max_script_error_escalations_per_day: Math.max(1, Math.min(20, Number(scriptErrCapIn.value) || 5)),
           guardrails: {
             exclude_bot_dispatched: excludeBotCb.checked,
             cooldown_ms: Math.max(0, Number(cooldownIn.value) || 0),
@@ -492,6 +790,7 @@ function renderEventTriggerEditor(panel, ctx) {
         jobRow,
         trigEvRow,
         boardEvGroup,
+        scriptSection,
         wrap('排除本平台任务发起的 workflow_dispatch（防自递归，不拦截定时兜底补触发）', excludeBotCb),
         wrap('冷却时间（毫秒）', cooldownIn),
         wrap('每日最多触发次数', budgetIn),
@@ -516,8 +815,10 @@ function renderEventTriggerEditor(panel, ctx) {
       for (const run of runs.slice(0, 12)) {
         const line = element('p', '', 'muted');
         const label = eventTriggerRunStatusLabels[run.status] || run.status;
+        const linePart = run.script_error_line != null ? ` · 第 ${run.script_error_line} 行` : '';
+        const scriptPart = run.script_decision ? ` · 脚本:${run.script_decision}` : '';
         line.append(
-          `${run.created_at ? timestamp(run.created_at) : ''} · ${run.event_type} · ${label}`,
+          `${run.created_at ? timestamp(run.created_at) : ''} · ${run.event_type} · ${label}${scriptPart}${linePart}`,
           run.reason ? `（${run.reason}）` : '',
         );
         if (run.task_id) {

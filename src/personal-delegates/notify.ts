@@ -7,7 +7,7 @@ import { configuredRedactor, publicText, registeredRedactor } from '../core/reda
 import { verifiedOrigin } from '../onboarding/public-url.js';
 import type { DelegateDecision } from './guardrails.js';
 
-export type PersonalDelegateCardKind = 'shadow' | 'escalation' | 'missing_auth' | 'receipt';
+export type PersonalDelegateCardKind = 'shadow' | 'escalation' | 'missing_auth' | 'receipt' | 'script_circuit_open';
 
 export interface PersonalDelegateNotification {
   kind: PersonalDelegateCardKind;
@@ -116,6 +116,18 @@ export function buildPersonalDelegateFeishuCard(
     lines.push(...formatDecisionLines(notification.decision));
     if (notification.prUrl) buttons.push(buildLinkButton('前往 GitHub 处理', notification.prUrl, 'primary'));
     if (delegatesUrl) buttons.push(buildLinkButton('查看运行记录', delegatesUrl, 'default'));
+  } else if (notification.kind === 'script_circuit_open') {
+    title = `个人代理筛选脚本报错超限已熔断：${notification.delegateName}`;
+    template = 'orange';
+    if (notification.escalationReason) {
+      lines.push(`**错误类型**：\`${safeMd(notification.escalationReason)}\``);
+    }
+    if (notification.detail) {
+      lines.push(`**诊断详情**：${safeMd(notification.detail)}`);
+    }
+    lines.push('为防止故障脚本持续消耗模型配额，今日后续脚本报错将自动跳过（0 LLM 成本）；请前往个人代理设置修复或清空筛选脚本。');
+    if (notification.prUrl) buttons.push(buildLinkButton('查看 PR', notification.prUrl, 'default'));
+    if (delegatesUrl) buttons.push(buildLinkButton('打开个人代理设置', delegatesUrl, 'primary'));
   } else {
     title = `个人代理已代签执行：${notification.delegateName}`;
     template = 'green';

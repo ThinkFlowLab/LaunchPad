@@ -15,7 +15,14 @@ import {
   listBoardTaskDataWrites,
 } from '../../../../dist/public-board/task-data.js';
 import { createBoardExtension } from '../../../../dist/public-board/extensions.js';
-import { saveEventTrigger, controlEventTrigger, listEventTriggers, listEventTriggerRuns } from '../../../../dist/triggers/service.js';
+import {
+  saveEventTrigger,
+  controlEventTrigger,
+  listEventTriggers,
+  listEventTriggerRuns,
+  previewEventTriggerScript,
+  runEventTriggerManagementQuery,
+} from '../../../../dist/triggers/service.js';
 import { evaluateWebhookEventTriggers, evaluateBoardDataUploadedTriggers } from '../../../../dist/triggers/engine.js';
 import { recordWorkflowRunMetadata, resolveWorkflowJobMetadata } from '../../../../dist/triggers/storage.js';
 import { removeProjectRecords } from '../../../../dist/projects/removal.js';
@@ -31,7 +38,8 @@ import {
 } from '../../../../dist/tasks/event-subscriptions.js';
 import { grantedWrites, grantView, grantTaskWrites, setGrant } from '../../../../dist/tasks/grants.js';
 import { liveRoleConfiguration } from '../../../../dist/roles/definition.js';
-import { storedInput } from '../../../../dist/storage/payloads.js';
+import { storedInput, taskInput } from '../../../../dist/storage/payloads.js';
+import { closeEventFilterSandbox } from '../../../../dist/events/index.js';
 
 async function createFixture(t, ceiling = 'issue') {
   const boardDir = mkdtempSync(join(tmpdir(), 'ut-ev-trig-'));
@@ -1347,4 +1355,204 @@ test('event triggers pass PR context through workflow_run/workflow_job into PR r
   }), 'del-no-pr', { now: now + 4000 });
   assert.equal(noPr.createdTaskIds.length, 0);
   assert.equal(noPr.skipped[0].status, 'skipped_no_pr');
+});
+
+test('event triggers execute QuickJS WASM four-state filter_script with schema escalation, folding, circuit breaker, and 7-day dry-run', async t => {
+  const { store, adminActor } = await createFixture(t);
+  t.after(() => closeEventFilterSandbox());
+  const now = Date.parse('2026-12-22T08:00:00Z');
+
+  // Invalid filter_script (syntax error / missing filter function) is rejected at save time.
+  await assert.rejects(
+    () => saveEventTrigger(store, adminActor, 'repo-1', {
+      name: 'Bad Script Trigger',
+      event: 'workflow_run',
+      actor_id: 'auto',
+      owner_id: 'self',
+      maintainer_id: 'self',
+      filter_script: 'function filter( { broken',
+      task: { instruction: 'Analyze CI' },
+    }),
+    err => err?.code === 'invalid_event_trigger_filter_script',
+  );
+  await assert.rejects(
+    () => saveEventTrigger(store, adminActor, 'repo-1', {
+      name: 'No Filter Fn',
+      event: 'workflow_run',
+      actor_id: 'auto',
+      owner_id: 'self',
+      maintainer_id: 'self',
+      filter_script: 'const x = 1;',
+      task: { instruction: 'Analyze CI' },
+    }),
+    err => err?.code === 'invalid_event_trigger_filter_script',
+  );
+
+  // Save trigger with four-state filter_script covering ignore / match / unknown / error (line-numbered throws).
+  const script = [
+    'function filter(event, helpers) {',
+    '  const title = helpers.str(event.data.display_title || event.data.workflow_name);',
+    '  if (title.includes("IGNORE_ME")) return { decision: "ignore", reason: "noise run" };',
+    '  if (title.includes("MATCH_ME")) return { decision: "match", reason: "critical bench", tags: ["bench", "p0"] };',
+    '  if (title.includes("UNKNOWN_ME")) return { decision: "unknown", reason: "ambiguous pattern" };',
+    '  if (title.includes("ERR_A")) throw new Error("boom_alpha");',
+    '  if (title.includes("ERR_B")) {',
+    '    throw new Error("boom_beta");',
+    '  }',
+    '  return { decision: "ignore", reason: "default" };',
+    '}',
+  ].join('\n');
+
+  const saved = await saveEventTrigger(store, adminActor, 'repo-1', {
+    name: 'Scripted Bench Diagnosis',
+    event: 'workflow_run',
+    actor_id: 'auto',
+    owner_id: 'self',
+    maintainer_id: 'self',
+    filters: { workflow: 'bench.yml', conclusions: ['success', 'failure'] },
+    filter_script: script,
+    max_script_error_escalations_per_day: 1,
+    guardrails: { exclude_bot_dispatched: true, cooldown_ms: 0, max_runs_per_day: 20, concurrency: 10 },
+    task: { instruction: 'Diagnose workflow run.' },
+  });
+  assert.equal(saved.trigger.spec.filter_script, script);
+  assert.equal(saved.trigger.spec.max_script_error_escalations_per_day, 1);
+
+  // 1. ignore -> skipped_script (0 tasks created)
+  const ignored = await evaluateWebhookEventTriggers(
+    store, 'repo-1', 'workflow_run',
+    makeWorkflowRunPayload({ id: 70001, display_title: 'IGNORE_ME run' }),
+    'del-scr-ign', { now },
+  );
+  assert.equal(ignored.createdTaskIds.length, 0);
+  assert.equal(ignored.skipped[0].status, 'skipped_script');
+
+  // 2. match -> created task with script metadata
+  const matched = await evaluateWebhookEventTriggers(
+    store, 'repo-1', 'workflow_run',
+    makeWorkflowRunPayload({ id: 70002, display_title: 'MATCH_ME run' }),
+    'del-scr-mat', { now: now + 1000 },
+  );
+  assert.equal(matched.createdTaskIds.length, 1);
+  const matchedRun = (await listEventTriggerRuns(store, 'repo-1', { limit: 10 })).runs.find(r => r.task_id === matched.createdTaskIds[0]);
+  assert.equal(matchedRun.script_decision, 'match');
+  assert.deepEqual(matchedRun.script_tags, ['bench', 'p0']);
+
+  // 3. unknown -> created task carrying filter_script_context + canonical Draft 2020-12 event_schema
+  const unknown = await evaluateWebhookEventTriggers(
+    store, 'repo-1', 'workflow_run',
+    makeWorkflowRunPayload({ id: 70003, display_title: 'UNKNOWN_ME run' }),
+    'del-scr-unk', { now: now + 2000 },
+  );
+  assert.equal(unknown.createdTaskIds.length, 1);
+  const unkTaskInput = taskInput(store, copyGet(store, 'SELECT input FROM tasks WHERE id=?', unknown.createdTaskIds[0]).input);
+  assert.equal(unkTaskInput.trigger.filter_script_context.decision, 'unknown');
+  assert.equal(unkTaskInput.trigger.filter_script_context.reason, 'ambiguous pattern');
+  assert.equal(unkTaskInput.trigger.filter_script_context.current_filter_script, script);
+  assert.equal(unkTaskInput.trigger.filter_script_context.event_schema.$schema, 'https://json-schema.org/draft/2020-12/schema');
+  assert.equal(unkTaskInput.trigger.filter_script_context.event_schema.properties.event_type.const, 'workflow_run.completed');
+
+  // 4. error -> first occurrence escalates with line number + schema; same fingerprint folds; second distinct fingerprint trips circuit breaker!
+  const err1 = await evaluateWebhookEventTriggers(
+    store, 'repo-1', 'workflow_run',
+    makeWorkflowRunPayload({ id: 70004, display_title: 'ERR_A first' }),
+    'del-scr-err1', { now: now + 3000 },
+  );
+  assert.equal(err1.createdTaskIds.length, 1);
+  const err1Input = taskInput(store, copyGet(store, 'SELECT input FROM tasks WHERE id=?', err1.createdTaskIds[0]).input);
+  assert.equal(err1Input.trigger.filter_script_context.decision, 'error');
+  assert.equal(err1Input.trigger.filter_script_context.error_code, 'runtime_error');
+  assert.equal(err1Input.trigger.filter_script_context.line, 6);
+  assert.ok(err1Input.trigger.filter_script_context.event_schema);
+
+  const err1Folded = await evaluateWebhookEventTriggers(
+    store, 'repo-1', 'workflow_run',
+    makeWorkflowRunPayload({ id: 70005, display_title: 'ERR_A second' }),
+    'del-scr-err2', { now: now + 4000 },
+  );
+  assert.equal(err1Folded.createdTaskIds.length, 0);
+  assert.equal(err1Folded.skipped[0].status, 'skipped_script_error_folded');
+
+  const err2Circuit = await evaluateWebhookEventTriggers(
+    store, 'repo-1', 'workflow_run',
+    makeWorkflowRunPayload({ id: 70006, display_title: 'ERR_B tripped' }),
+    'del-scr-err3', { now: now + 5000 },
+  );
+  assert.equal(err2Circuit.createdTaskIds.length, 0);
+  assert.equal(err2Circuit.skipped[0].status, 'skipped_script_error_circuit_open');
+
+  // 5. board_data.uploaded also executes filter_script (ignore skips without creating task)
+  await saveEventTrigger(store, adminActor, 'repo-1', {
+    name: 'Board Upload Scripted',
+    event: 'board_data.uploaded',
+    actor_id: 'auto',
+    owner_id: 'self',
+    maintainer_id: 'self',
+    filters: { path_prefix: 'gaia', sources: ['oidc'] },
+    filter_script: 'function filter(event, helpers) { return helpers.anyPathMatch(helpers.arr(event.data.paths), ["gaia/heartbeat.json"]) ? { decision: "ignore", reason: "heartbeat" } : { decision: "match", reason: "real upload" }; }',
+    guardrails: { cooldown_ms: 0 },
+    task: { instruction: 'Analyze board upload.' },
+  });
+  const bdIgnored = await evaluateBoardDataUploadedTriggers(store, {
+    repository_id: 'repo-1',
+    upload_id: 'upl-scr-1',
+    source: 'oidc',
+    rule_id: 'rule-1',
+    rule_name: 'GAIA OIDC',
+    paths: ['gaia/heartbeat.json'],
+    total_bytes: 128,
+    sha256: 'a'.repeat(64),
+    run_id: '80001',
+    git_ref: 'refs/heads/main',
+    created_at_ms: now + 6000,
+  });
+  assert.equal(bdIgnored.createdTaskIds.length, 0);
+  assert.equal(bdIgnored.skipped[0].status, 'skipped_script');
+
+  // 6. Management queries: describe_event_schemas + preview_event_trigger_script (7-day 0-LLM dry-run)
+  const schemasDoc = await runEventTriggerManagementQuery(
+    store, adminActor, 'describe_event_schemas', 'repo-1', { surface: 'project_trigger' }, 'rev-1',
+  );
+  assert.equal(schemasDoc.schema_version, '1.0');
+  assert.ok(schemasDoc.events.some(e => e.event_type === 'workflow_run.completed'));
+  assert.ok(schemasDoc.events.some(e => e.event_type === 'board_data.uploaded'));
+
+  // Seed recent channel_event_feed items for 7-day dry-run preview.
+  for (const [idx, title] of [[1, 'IGNORE_ME'], [2, 'MATCH_ME'], [3, 'UNKNOWN_ME'], [4, 'ERR_A']]) {
+    await store.pg.sql`
+      INSERT INTO channel_event_feed (event_key, project_id, event_type, dedup_key, payload, created_at)
+      VALUES (
+        ${'ev-feed-wf-' + idx},
+        'repo-1',
+        'workflow_run.completed',
+        ${'feed-wf-' + idx},
+        ${JSON.stringify({
+          repository: 'openJiuwen-ai/DigitalMate',
+          event_type: 'workflow_run.completed',
+          workflow_name: 'GAIA Bench',
+          workflow_path: '.github/workflows/bench.yml',
+          display_title: title,
+          branch: 'bench-nullius',
+          conclusion: 'failure',
+        })},
+        ${Date.now() - idx * 60_000}
+      )
+    `;
+  }
+  const preview = await previewEventTriggerScript(store, 'repo-1', {
+    event: 'workflow_run',
+    filters: { workflow: 'bench.yml', conclusions: ['failure'] },
+    filter_script: script,
+    window_days: 7,
+  });
+  // 4 from channel_event_feed (conclusion=failure) + 6 from project_event_trigger_runs above (conclusion=success)
+  assert.equal(preview.scanned_events, 10);
+  assert.equal(preview.structured_matched, 4);
+  assert.equal(preview.script_counts.ignore, 1);
+  assert.equal(preview.script_counts.match, 1);
+  assert.equal(preview.script_counts.unknown, 1);
+  assert.equal(preview.script_counts.error, 1);
+  assert.equal(preview.estimated_triggers, 3);
+  const errSample = preview.samples.find(s => s.script_decision === 'error');
+  assert.equal(errSample.script_error_line, 6);
 });

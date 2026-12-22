@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { commands, commandSchema, managementTools, validate } from '../../../../dist/management/catalog.js';
-import { EVENT_TRIGGER_MANAGEMENT_COMMANDS } from '../../../../dist/triggers/types.js';
+import { commands, commandSchema, managementTools, querySchema, validate } from '../../../../dist/management/catalog.js';
+import { EVENT_TRIGGER_MANAGEMENT_COMMANDS, EVENT_TRIGGER_MANAGEMENT_QUERIES } from '../../../../dist/triggers/types.js';
 
 test('the API and assistant expose the trigger commands in service order with the same arguments', () => {
   const isTrigger = name => name.startsWith('event_trigger.');
@@ -33,4 +33,24 @@ test('trigger controls require an id and reject rule edits', () => {
     assert.throws(() => validate(schema, { revision: 1 }), { code: 'invalid_management_arguments' });
     assert.throws(() => validate(schema, { id: 'trigger-1', enabled: true }), { code: 'unexpected_management_field' });
   }
+});
+
+test('event_trigger.save accepts filter_script and script escalation cap and management queries expose schema & dry-run', () => {
+  const schema = commands['event_trigger.save'].arguments;
+  validate(schema, {
+    event: 'workflow_run',
+    filter_script: 'function filter(e) { return { decision: "match", reason: "ok" }; }',
+    max_script_error_escalations_per_day: 5,
+    task: { instruction: 'Analyze CI' },
+  });
+  validate(schema, { event: 'workflow_run', filter_script: null, task: { instruction: 'Clear script' } });
+  assert.throws(
+    () => validate(schema, { event: 'workflow_run', max_script_error_escalations_per_day: 25, task: { instruction: 'Bad cap' } }),
+    { code: 'invalid_management_arguments' },
+  );
+  for (const q of EVENT_TRIGGER_MANAGEMENT_QUERIES) {
+    assert.ok(querySchema.properties.operation.enum.includes(q), `querySchema should include ${q}`);
+  }
+  assert.ok(EVENT_TRIGGER_MANAGEMENT_QUERIES.includes('describe_event_schemas'));
+  assert.ok(EVENT_TRIGGER_MANAGEMENT_QUERIES.includes('preview_event_trigger_script'));
 });

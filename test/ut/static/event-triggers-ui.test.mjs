@@ -211,3 +211,132 @@ test('event triggers UI supports pull_request target_mode, review write, and ski
   assert.equal(saved.args.task.target_branch, undefined);
   assert.deepEqual(saved.args.task.writes, ['review']);
 });
+
+test('event triggers UI supports filter_script editor, Schema viewer, 7-day four-state dry-run, and script skip statuses', async () => {
+  let fetchedSchemaUrl = '';
+  let previewArgs = null;
+  const page = loadConsole(['static/app.js', 'static/views.js', 'static/project.js', 'static/event-triggers.js'], (method, path) => {
+    if (method === 'GET' && path === '/api/repositories/101/board/task-data-rules') return [200, { rules: [] }];
+    if (method === 'GET' && path.startsWith('/api/events/schemas')) {
+      fetchedSchemaUrl = path;
+      return [200, {
+        schema_version: '1.0',
+        contract: { helpers: { 'helpers.includesAny(text, keywords)': '关键词匹配' } },
+        events: [{
+          event_type: 'workflow_run.completed',
+          label: 'Actions 工作流完成',
+          description: 'Workflow 完成事件',
+          schema: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            properties: { data: { properties: { conclusion: { type: ['string', 'null'], description: '运行结论' } } } },
+          },
+          example: { event_type: 'workflow_run.completed' },
+        }],
+      }];
+    }
+    return [200, {}];
+  });
+  page.run(`(() => {
+    const panel = element('div', '');
+    $('project-page').replaceChildren(panel);
+    savedScriptCommand = null;
+    lastPreviewArgs = null;
+    renderEventTriggerEditor(panel, {
+      project: '101',
+      read: async (op, args) => {
+        if (op === 'preview_event_trigger_script') {
+          lastPreviewArgs = args;
+          return {
+            window_days: 7,
+            scanned_events: 5,
+            stage1_matched: 4,
+            script_counts: { match: 1, ignore: 1, unknown: 1, error: 1 },
+            script_dependencies: [],
+            estimated_triggers: 3,
+            samples: [
+              { event_type: 'workflow_run.completed', decision: 'error', reason: 'boom', line: 4, tags: ['ci'] },
+            ],
+          };
+        }
+        if (op === 'list_event_triggers') {
+          return {
+            revision: 'rev-4',
+            triggers: [{
+              id: 'et_scr_1',
+              name: 'Scripted Trigger',
+              state: 'active',
+              revision: 2,
+              spec: {
+                name: 'Scripted Trigger',
+                event: 'workflow_run',
+                filters: { workflow: 'bench.yml' },
+                filter_script: 'function filter(e) { return { decision: "match", reason: "ok" }; }',
+                max_script_error_escalations_per_day: 4,
+                guardrails: { exclude_bot_dispatched: true, cooldown_ms: 0, max_runs_per_day: 20 },
+                task: { instruction: 'Analyze CI', writes: [] },
+              },
+              latest_run: { status: 'skipped_script', script_decision: 'ignore', reason: 'noise', created_at: '2026-12-22T08:00:00Z' },
+            }],
+          };
+        }
+        return {
+          revision: 'rev-4',
+          runs: [
+            { id: 'r1', event_type: 'workflow_run', status: 'skipped_script', script_decision: 'ignore', reason: 'noise', created_at: '2026-12-22T08:00:00Z' },
+            { id: 'r2', event_type: 'workflow_run', status: 'skipped_script_error_folded', script_decision: 'error', script_error_line: 6, reason: 'boom', created_at: '2026-12-22T08:01:00Z' },
+            { id: 'r3', event_type: 'workflow_run', status: 'skipped_script_error_circuit_open', script_decision: 'error', script_error_line: 9, reason: 'boom2', created_at: '2026-12-22T08:02:00Z' },
+          ],
+        };
+      },
+      command: async (op, args) => { savedScriptCommand = { op, args }; },
+      busy: () => false,
+      invalidate: () => false,
+      active: () => true,
+    });
+  })()`);
+  await settle();
+  await settle();
+  const rendered = textOf(page.run(`$('project-page')`));
+  assert.match(rendered, /筛选脚本/);
+  assert.match(rendered, /脚本已忽略/);
+  assert.match(rendered, /脚本同错已折叠跳过/);
+  assert.match(rendered, /脚本报错超限已熔断跳过/);
+  assert.match(rendered, /第 6 行/);
+
+  // Open edit form, expand Schema viewer, insert template, run 7-day dry-run, and submit!
+  page.run(`(() => {
+    const host = $('project-page');
+    const all = (el, out = []) => { out.push(el); for (const c of el.children || []) all(c, out); return out; };
+    all(host).find(e => e.tagName === 'BUTTON' && e.textContent === '编辑').click();
+    const nodes = all(host);
+    const tplBtn = nodes.find(e => e.getAttribute && e.getAttribute('data-testid') === 'event-trigger-insert-template-btn');
+    tplBtn.click();
+    const schemaFold = nodes.find(e => e.getAttribute && e.getAttribute('data-testid') === 'event-trigger-schema-viewer');
+    schemaFold.open = true;
+    for (const fn of schemaFold.listeners?.toggle || []) fn({ type: 'toggle' });
+    const dryBtn = nodes.find(e => e.getAttribute && e.getAttribute('data-testid') === 'event-trigger-dry-run-btn');
+    dryBtn.onclick();
+  })()`);
+  await settle();
+  await settle();
+  assert.match(fetchedSchemaUrl, /surface=project_trigger/);
+  assert.match(fetchedSchemaUrl, /workflow_run\.completed/);
+  const afterTxt = textOf(page.run(`$('project-page')`));
+  assert.match(afterTxt, /event\.data\.conclusion/);
+  assert.match(afterTxt, /helpers\.includesAny/);
+  assert.match(afterTxt, /第 4 行/);
+  previewArgs = JSON.parse(JSON.stringify(page.run('lastPreviewArgs')));
+  assert.equal(previewArgs.event, 'workflow_run');
+  assert.match(previewArgs.filter_script, /function filter\(event, helpers\)/);
+
+  const submitted = JSON.parse(JSON.stringify(page.run(`(() => {
+    const host = $('project-page');
+    const all = (el, out = []) => { out.push(el); for (const c of el.children || []) all(c, out); return out; };
+    const form = all(host).find(e => e.tagName === 'FORM');
+    form.onsubmit({ preventDefault() {} });
+    return savedScriptCommand;
+  })()`)));
+  assert.equal(submitted.op, 'event_trigger.save');
+  assert.match(submitted.args.filter_script, /function filter\(event, helpers\)/);
+  assert.equal(submitted.args.max_script_error_escalations_per_day, 4);
+});

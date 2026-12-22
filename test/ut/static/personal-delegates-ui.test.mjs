@@ -163,3 +163,112 @@ test('#/me/delegates renders multi-App coverage, enforces interactive-only pr.me
   const approveValues = approveSelect.querySelectorAll('option').map(o => o.value);
   assert.deepEqual(approveValues, ['disabled', 'interactive', 'autonomous']);
 });
+
+test('#/me/delegates editor supports filter_script, Event JSON Schema viewer, 7-day dry-run preview, and submits filter_script', async () => {
+  let schemaPath = '';
+  let previewBody = null;
+  let savedBody = null;
+  const page = loadConsole(scripts, (method, path, body) => {
+    if (method === 'GET' && path === '/api/me/identity') {
+      return [200, {
+        identity: { principal_id: 'u1', username: 'alice', active: true, github: { github_user_id: '5001', login: 'alice-gh' }, feishu: [] },
+        repositories: [{ repository_id: 'r1', full_name: 'orgA/api', account_id: 'acc-a', owner_id: '10', github_role: 'maintain', is_org_owner: false }],
+      }];
+    }
+    if (method === 'GET' && path.startsWith('/api/me/github-delegations')) return [200, { groups: [] }];
+    if (method === 'GET' && path === '/api/me/github-permissions') return [200, { permissions: [] }];
+    if (method === 'GET' && path === '/api/me/skills') return [200, { skills: [], total: 0 }];
+    if (method === 'GET' && path === '/api/me/models') return [200, { models: [] }];
+    if (method === 'GET' && path === '/api/me/delegates') {
+      return [200, {
+        delegates: [{
+          id: 'del-scripted',
+          name: 'Scripted Delegate',
+          enabled: true,
+          mode: 'shadow',
+          repository_ids: ['r1'],
+          skill_ids: [],
+          trigger_events: ['pull_request.review_requested'],
+          trigger_conditions: {},
+          filter_script: 'function filter(e) { return { decision: "match", reason: "ok" }; }',
+          max_script_error_escalations_per_day: 3,
+          allowed_actions: ['review.comment'],
+          human_only_paths: [],
+          max_changed_lines: null,
+          notify_mode: 'escalations_only',
+          max_runs_per_day: 50,
+          revision: 1,
+        }],
+      }];
+    }
+    if (method === 'GET' && path.startsWith('/api/events/schemas')) {
+      schemaPath = path;
+      return [200, {
+        schema_version: '1.0',
+        contract: { helpers: { 'helpers.anyPathMatch(paths, patterns)': '路径 glob 匹配' } },
+        events: [{
+          event_type: 'pull_request.review_requested',
+          label: 'PR 请求审校',
+          description: '个人委托 PR 审校事件',
+          optional_dependencies: [{ key: 'pr.changed_files', fields: ['data.changed_files'], note: 'PR 改动文件列表' }],
+          schema: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            properties: { data: { properties: { changed_files: { type: 'array', items: { type: 'string' }, description: '改动文件列表' } } } },
+          },
+          example: { event_type: 'pull_request.review_requested' },
+        }],
+      }];
+    }
+    if (method === 'POST' && path === '/api/me/delegates/preview-script') {
+      previewBody = body;
+      return [200, {
+        window_days: 7,
+        scanned_events: 4,
+        truncated: false,
+        script_evaluated: 4,
+        script_counts: { match: 2, ignore: 1, unknown: 0, error: 1 },
+        script_dependencies: ['pr.changed_files'],
+        estimated_triggers: 3,
+        samples: [
+          { event_type: 'pull_request.review_requested', repository: 'orgA/api', decision: 'error', reason: 'ref err', line: 7, tags: ['core'] },
+        ],
+      }];
+    }
+    if (method === 'PATCH' && path === '/api/me/delegates/del-scripted') {
+      savedBody = body;
+      return [200, { delegate: { id: 'del-scripted', revision: 2 } }];
+    }
+    return [200, {}];
+  });
+
+  page.run("me = { id: 'u1', role: 'project_admin', username: 'alice', csrf_token: 'csrf' }; tab = 'identity'; location.hash = '#/me/delegates';");
+  await page.run('renderIdentity()');
+  const panel = page.$('identity-panel');
+  assert.match(textOf(panel), /筛选脚本/);
+
+  // Open edit form, insert template, open Schema viewer, run 7-day dry-run, and submit!
+  const editBtn = panel.querySelector('[data-testid=personal-delegate-row-del-scripted]').querySelectorAll('button').find(b => b.textContent === '编辑');
+  editBtn.click();
+  const tplBtn = panel.querySelector('[data-testid=personal-delegate-insert-template-btn]');
+  assert.ok(tplBtn);
+  tplBtn.click();
+  const schemaViewer = panel.querySelector('[data-testid=personal-delegate-schema-viewer]');
+  schemaViewer.open = true;
+  for (const fn of schemaViewer.listeners?.toggle || []) fn({ type: 'toggle' });
+  const dryRunBtn = panel.querySelector('[data-testid=personal-delegate-dry-run-btn]');
+  dryRunBtn.click();
+  await new Promise(r => setTimeout(r, 30));
+
+  assert.match(schemaPath, /surface=personal_delegate/);
+  assert.match(textOf(panel), /event\.data\.changed_files/);
+  assert.match(textOf(panel), /pr\.changed_files/);
+  assert.equal(textOf(panel).includes('[object Object]'), false);
+  assert.match(textOf(panel), /第 7 行/);
+  assert.match(previewBody.filter_script, /@requires pr\.changed_files/);
+
+  const form = panel.querySelector('[data-testid=personal-delegate-form]');
+  for (const fn of form.listeners?.submit || []) await fn({ type: 'submit', preventDefault() {} });
+  await new Promise(r => setTimeout(r, 30));
+  assert.match(savedBody.filter_script, /@requires pr\.changed_files/);
+  assert.equal(savedBody.max_script_error_escalations_per_day, 3);
+});

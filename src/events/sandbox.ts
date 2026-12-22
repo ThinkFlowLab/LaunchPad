@@ -128,6 +128,10 @@ class EventFilterSandboxPool {
       }
     });
 
+    // Call unref() AFTER registering the 'message' listener, because attaching a message
+    // listener implicitly re-refs a Node.js Worker and would otherwise keep CLI/test processes alive.
+    worker.unref();
+
     return slot;
   }
 
@@ -144,6 +148,7 @@ class EventFilterSandboxPool {
 
   private armIdleTimer(slot: WorkerSlot): void {
     if (slot.busy || !this.slots.has(slot)) return;
+    slot.worker.unref();
     if (slot.idleTimer) clearTimeout(slot.idleTimer);
     slot.idleTimer = setTimeout(() => {
       if (!slot.busy && this.slots.has(slot)) {
@@ -170,6 +175,8 @@ class EventFilterSandboxPool {
     this.clearSlotTimer(slot);
     slot.busy = true;
     slot.activeJob = job;
+    // Keep the event loop alive while a job is in flight; armIdleTimer() unrefs the worker once idle.
+    slot.worker.ref();
     slot.timer = setTimeout(() => {
       this.evictSlot(slot, new Error('QuickJS sandbox watchdog timeout'));
     }, job.watchdogMs);
