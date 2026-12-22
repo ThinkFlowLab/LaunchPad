@@ -244,6 +244,11 @@ export async function identityFixture(t, options = {}) {
   return { h, admin, password, state, a, get identity() { return identity; }, get githubLogin() { return githubLogin; }, base, snapshot, login, close: async () => { await h.stop(); await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }); } };
 }
 
+export async function mockGitHubAvatar(page) {
+  await page.route('https://avatars.githubusercontent.com/**', route => route.fulfill({ contentType: 'image/svg+xml',
+    body: '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="#16636b"/></svg>' }));
+}
+
 export async function waitForIdentityPage(page) {
   const { expect } = await import('@playwright/test');
   // The heading is translated: 「我的 GitHub 连接」 / "My GitHub connection".
