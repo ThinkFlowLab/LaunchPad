@@ -93,7 +93,7 @@ test('GitHub 页头展示用户名与头像，旧会话和改名可刷新，窄�
   } finally { await f.close(); rmSync(f.h.directory, { recursive: true, force: true }); }
 });
 
-test('绑定同一 GitHub 身份会显示冲突；本地会话可以完成新身份绑定', async ({ page }) => {
+test('绑定同一 GitHub 身份会显示冲突；本地会话可完成新身份绑定、解绑后彻底断开不再复活回超管', async ({ page }) => {
   const f = await identityFixture();
   try {
     await f.login(); await page.goto(f.h.admin);
@@ -107,11 +107,34 @@ test('绑定同一 GitHub 身份会显示冲突；本地会话可以完成新身
     await expect(page.getByRole('button', { name: '绑定 GitHub 账号', exact: true })).toHaveCount(0);
     await page.getByRole('button', { name: '连接 GitHub', exact: true }).click();
     await expect(page.locator('#message')).toContainText('已绑定其他账号');
-    f.state.id = 43;
+    f.state.id = 43; f.state.login = 'admin-linked-gh';
     await waitForIdentityPage(page);
     await page.getByRole('button', { name: '连接 GitHub', exact: true }).click();
+    await expect(page.locator('.identity-github-bindings .identity-binding')).toContainText('admin-linked-gh');
     await expect(page.locator('#identity-panel')).toContainText('已验证');
     await expect(page.locator('#identity-panel')).toContainText('平台管理员');
+    // Unlinking from the GitHub-backed session ends that external session immediately.
+    page.once('dialog', async dialog => {
+      expect(dialog.message()).toContain('彻底断开关联');
+      await dialog.accept();
+    });
+    await page.locator('.identity-github-bindings').getByRole('button', { name: '解除绑定', exact: true }).click();
+    await expect(page.getByRole('button', { name: '登录', exact: true })).toBeVisible();
+    // Logging back in with the local super_admin password shows a clean unbound GitHub card with no stale binding row.
+    await page.getByLabel('用户名', { exact: true }).fill('administrator'); await page.getByLabel('密码', { exact: true }).fill(f.password);
+    await page.getByRole('button', { name: '登录', exact: true }).click(); await consoleNavigate(page, '身份与权限');
+    await waitForIdentityPage(page);
+    await expect(page.locator('.identity-github-bindings .identity-binding')).toHaveCount(0);
+    await expect(page.locator('.identity-github-bindings')).toContainText('还没有绑定 GitHub 账号');
+    await expect(page.locator('.identity-github-bindings')).not.toContainText('admin-linked-gh');
+    // Signing out and logging in again with the unlinked GitHub account creates a separate project_admin account, never super_admin.
+    await page.getByRole('button', { name: '退出登录', exact: true }).click();
+    await expect(page.getByRole('link', { name: '使用 GitHub 登录', exact: true })).toBeVisible();
+    await page.getByRole('link', { name: '使用 GitHub 登录', exact: true }).click();
+    await expect(page.getByRole('heading', { name: '我的 GitHub 连接' })).toBeVisible();
+    const meResp = await page.evaluate(async () => ({ me: await (await fetch('/api/auth/me')).json(), usersStatus: (await fetch('/api/users')).status }));
+    expect(meResp.me.role).toBe('project_admin');
+    expect(meResp.usersStatus).toBe(403);
   } finally { await f.close(); rmSync(f.h.directory, { recursive: true, force: true }); }
 });
 

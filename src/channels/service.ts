@@ -1128,10 +1128,14 @@ export class ChannelService {
       chat_type: 'p2p',
       kind: 'message',
     };
+    const subject = externalSubject(p2pEvent);
+    const sameSubject = (row: { provider: string; host: string; connector: string; external_tenant: string; external_actor: string } | undefined) =>
+      !!row && row.provider === subject.provider && row.host === subject.host && row.connector === subject.connector
+      && row.external_tenant === subject.external_tenant && row.external_actor === subject.external_actor;
     const previous = await this.findInboxDuplicate(String(c.id), event.event_id, 'card:' + event.event_id);
     if (previous) {
-      const existing = this.store.directory.identityOf(externalSubject(p2pEvent));
-      if (existing && existing.id === identityId && existing.status !== 'active') {
+      const existing = this.store.directory.identity(identityId);
+      if (sameSubject(existing) && existing!.status !== 'active') {
         return { ...toast('info', '操作已处理'), card: { type: 'raw', data: unlinkedCard } };
       }
       return toast('info', '操作已处理');
@@ -1148,13 +1152,12 @@ export class ChannelService {
       await record(chat?.id ?? null);
       return toast('error', '仅支持在原私聊中解除绑定');
     }
-    const subject = externalSubject(p2pEvent);
-    const identity = this.store.directory.identityOf(subject);
-    if (!identity || identity.id !== identityId) {
+    const identity = this.store.directory.identity(identityId);
+    if (!sameSubject(identity)) {
       await record(String(chat.id));
       return toast('error', '无权操作他人的绑定卡片');
     }
-    if (identity.status !== 'active' || (identity.expires_at !== null && identity.expires_at <= this.clock())) {
+    if (identity!.status !== 'active' || (identity!.expires_at !== null && identity!.expires_at <= this.clock())) {
       await record(String(chat.id));
       return { ...toast('info', '当前飞书账号已解除绑定'), card: { type: 'raw', data: unlinkedCard } };
     }

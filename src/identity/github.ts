@@ -5,6 +5,7 @@ import { installationRef, numericId, type InstallationIdentity, type Installatio
 import type { Queryable, TransactionSql } from '../db/database.js';
 import { authorityHeld, changeAuthority, listEffectiveScopes, raiseIfLost, resolveActor, revision } from './authorization.js';
 import { currentRevision } from './records.js';
+import { lockExternalSubject } from './bindings.js';
 import { createSession, createUser, usersChanged } from './users.js';
 import {
   markInstallationMemberCacheDirty,
@@ -140,11 +141,11 @@ const reauthorization = ['github_reauthorization_required', 'github_oauth_failed
  * initial member-cache sync. `checked`: local member caches are settled, so missing grants mean GitHub gives no authority there.
  */
 export async function githubProof(store: Store, principal: string): Promise<{ state: 'reauthorize' | 'pending' | 'checked'; login: string } | null> {
-  const identity = store.directory.identities(principal).filter(i => i.provider === 'github')
-    .sort((a, b) => Number(a.status === 'revoked') - Number(b.status === 'revoked') || b.verified_at - a.verified_at)[0];
+  const identity = store.directory.identities(principal).filter(i => i.provider === 'github' && i.status !== 'revoked')
+    .sort((a, b) => b.verified_at - a.verified_at)[0];
   if (!identity) return null;
   const codes = (Array.isArray(identity.verification_issues) ? identity.verification_issues as { code: string }[] : []).map(issue => issue.code);
-  if (identity.status === 'revoked' || !identity.has_credentials || identity.status === 'pending_verification' && codes.some(code => reauthorization.includes(code))) {
+  if (!identity.has_credentials || identity.status === 'pending_verification' && codes.some(code => reauthorization.includes(code))) {
     return { state: 'reauthorize', login: String(identity.display_name) };
   }
   const hasPendingGrant = listEffectiveScopes(store, principal).some(g => g.source === 'github_derived' && g.state === 'pending_verification');
@@ -295,7 +296,10 @@ export class GitHubIdentity implements InstallationIdentity {
     const signedIn = await this.store.pg.transaction(async sql => {
       await this.assertConfiguration(sql);
       if (row.mode === 'bind' && resolveActor(this.store, sessionRef).principal_id !== row.principal_id) return fail(403, 'oauth_session_mismatch');
-      const [previous] = await sql`SELECT * FROM external_identities WHERE provider = 'github' AND host = 'github.com' AND external_actor = ${userId} FOR UPDATE`;
+      await lockExternalSubject(sql, { provider: 'github', host: 'github.com', connector: '', external_tenant: '', external_actor: userId });
+      const [previous] = await sql`SELECT * FROM external_identities
+        WHERE provider = 'github' AND host = 'github.com' AND connector = '' AND external_tenant = '' AND external_actor = ${userId}
+          AND status <> 'revoked' FOR UPDATE`;
       if (previous && row.mode === 'bind' && previous.principal_id !== row.principal_id) return fail(409, 'external_identity_conflict');
       const principal = String(previous?.principal_id || row.principal_id || randomId()), id = String(previous?.id || randomId());
       if ((await sql`SELECT 1 FROM external_identities WHERE principal_id = ${principal} AND provider = 'github' AND status <> 'revoked' AND id <> ${id}`).length)
@@ -900,7 +904,7 @@ export class GitHubIdentity implements InstallationIdentity {
   }
 
   async reverify(principal: string): Promise<string | undefined> {
-    const status = () => this.store.directory.identities(principal).filter(i => i.provider === 'github').sort((a, b) => b.verified_at - a.verified_at)[0]?.status;
+    const status = () => this.store.directory.identities(principal).filter(i => i.provider === 'github' && i.status !== 'revoked').sort((a, b) => b.verified_at - a.verified_at)[0]?.status;
     // Never sent to GitHub: the check only drops leftover derived grants.
     if (derivedGrantsExempt(this.store, principal)) { await this.dropDerived(principal); return status(); }
     await this.reactivate(principal);

@@ -189,7 +189,13 @@ class Snapshot implements IdentityView {
     if (rows.identities) {
       this.identitiesById = new Map(rows.identities.map(row => [row.id, row]));
       this.identitiesByPrincipal = group(rows.identities, row => row.principal_id);
-      this.identitiesBySubject = new Map(rows.identities.map(row => [subjectKey(row), row]));
+      // Partial unique index `external_identities_active_subject` guarantees at most one non-revoked row per subject;
+      // historical revoked rows must never shadow or hijack a live binding.
+      const bySubject = new Map<string, DirectoryIdentity>();
+      for (const row of rows.identities) {
+        if (row.status !== 'revoked') bySubject.set(subjectKey(row), row);
+      }
+      this.identitiesBySubject = bySubject;
     }
     if (rows.tenants) this.tenants = new Map(rows.tenants.map(row => [row.id, row]));
     if (rows.projects) {
@@ -353,7 +359,7 @@ export class IdentityDirectory implements IdentityView {
   principals(): DirectoryPrincipal[] { return [...this.view.principals.values()]; }
   allIdentities(): DirectoryIdentity[] { return [...this.view.identitiesById.values()]; }
   allGrants(): DirectoryGrant[] { return [...this.view.grantsById.values()]; }
-  /** The external identity of a subject (provider, host, connector, external tenant and actor), whatever its status. */
+  /** The current non-revoked external identity of a subject (provider, host, connector, external tenant and actor), or undefined when unlinked. */
   identityOf(subject: { provider: string; host: string; connector: string; external_tenant: string; external_actor: string }): DirectoryIdentity | undefined {
     return this.view.identitiesBySubject.get(subjectKey(subject));
   }

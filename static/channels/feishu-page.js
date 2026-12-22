@@ -306,7 +306,7 @@ async function renderFeishuBindingsPage(panel, current) {
       rowActions.append(button('解除飞书绑定', async () => {
         const confirmed = await askConfirm({
           title: '解除飞书绑定',
-          body: ['解除绑定后，这个飞书身份将无法继续通过私聊管理项目，本私聊的定时任务也会暂停。'],
+          body: ['解除绑定后，这个飞书身份将与当前平台账号彻底断开关联，无法继续通过私聊管理项目，本私聊的定时任务也会暂停；后续可重新绑定到任意平台账号。'],
           action: '确认解除',
           danger: true,
           run: () => api('/api/identity/bindings/' + b.id, 'DELETE', {}),

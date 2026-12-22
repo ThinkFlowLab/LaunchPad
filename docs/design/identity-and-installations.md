@@ -4,11 +4,11 @@
 
 ## 1. 核心数据与身份模型
 
-- **不可变数字主键**：一个租户对应 GitHub 数字 `owner_id`，一个项目对应数字 `repository_id`，一个外部用户绑定 `provider + host + numeric_user_id`；登录名和仓库名仅作为展示快照，改名不会合并或破坏身份。
+- **不可变数字主键与活跃唯一性**：一个租户对应 GitHub 数字 `owner_id`，一个项目对应数字 `repository_id`，一个外部用户绑定 `provider + host + numeric_user_id`；登录名和仓库名仅作为展示快照，改名不会合并或破坏身份。`external_identities` 通过部分唯一索引 `external_identities_active_subject`（`0078_external_identities_active_unique.sql`，`WHERE status <> 'revoked'`）保证同一外部主体至多存在一条活跃/待验证归属；解除绑定（`status = 'revoked'`）即彻底释放该外部身份归属，历史撤销行仅作审计留痕，不再占用唯一槽位或劫持后续登录/改绑。
 - **登录认证双模式与仓库 App 边界（`src/identity/github-login.ts`、`src/identity/github.ts`）**：
   - **自定义独立 OAuth App 模式（`application_type: 'oauth_app'`）**：仅用于控制台用户登录（`/auth/github/start`、`/auth/github/callback`），固定请求**空 `scope`**，采用浏览器绑定 `state`（10 分钟单次事务消费）+ `S256 PKCE`，只读取 `/user` 核实身份；若上游返回额外 scope 则直接拒绝（`403 github_oauth_excessive_scope`），并拦截误填 `Iv...` 或已登记 GitHub App 的 `oauth_client_id`。
   - **复用现有工作 GitHub App 模式（`application_type: 'github_app'`）**：允许超级管理员关联一台已登记的**平台共享**工作 GitHub App（`type = 'github_app' AND scope_owner_id IS NULL`，严格拒绝组织专属 App `409 org_scoped_app_not_allowed` 与凭据已撤销 App `409 github_credentials_missing`）作为登录认证来源；支持自动复用 Manifest 创建或 `/app` 读取时保存的 `oauth_client_id`/`oauth_client_secret`，也允许手工补充或轮换。登录凭据独立加密密封在 `settings['identity.github_login']`，切回独立 OAuth App 或清除登录凭据绝不修改 `accounts.credentials`（不影响私钥、安装令牌缓存与仓库连接）。支持 GitHub App 短期过期用户令牌（`ghu_...` + `ghr_...` 自动刷新）与非过期令牌。
-  - **切换、删除与撤销保护**：切换认证模式/应用、更换 Client ID 或停用登录时，在事务内清空 `github_oauth_states`、清除旧外部身份凭据、终止 GitHub 登录会话（保留本地管理员会话）并使派生授权待复核，下次登录按不可变数字 `userId` 无损延续绑定。正在用于登录的工作 GitHub App 禁止直接删除（`409 account_used_for_github_login`）；撤销其账号凭据时在同事务内 fail-closed 停用登录并清理会话。
+  - **切换、删除与撤销保护**：切换认证模式/应用、更换 Client ID 或停用登录时，在事务内清空 `github_oauth_states`、清除旧外部身份凭据、终止 GitHub 登录会话（保留本地管理员会话）并使派生授权待复核（状态为 `pending_verification`，不视为解绑），下次登录按不可变数字 `userId` 无损延续绑定。显式解除 GitHub 绑定（`revokeIdentityRows`）或收到当前登录 App 的 `github_app_authorization.revoked` Webhook 时，在同一事务内将 `external_identities.status` 置为 `revoked`、撤销 `github_derived` 授权、终止对应会话并同步撤销该主体关联的 `personal_github_delegations`；`GitHubIdentity.callback` 在事务内对外部主体加咨询锁（`lockExternalSubject`）并严格过滤 `status <> 'revoked'`，因此解绑后再用同一 GitHub 登录会创建独立 `project_admin` 账号而绝不复活绑回原账号，解绑后也可自由改绑至其他账号或显式重新绑回原账号（活跃/待验证期间他人抢绑仍拒绝 `409 external_identity_conflict`）。正在用于登录的工作 GitHub App 禁止直接删除（`409 account_used_for_github_login`）；撤销其账号凭据时在同事务内 fail-closed 停用登录并清理会话。
   - **仓库 GitHub App**：负责仓库连接、安装同步、成员权限核验与自动化执行；全局初始化与受信任组织专属 App 的 manifest 均统一以 `src/app/access.ts` 的 `allPermissions`（含 `workflows: 'write'`）与 `allEvents`（含 `check_run`、`check_suite`、`status`、`workflow_run`、`push`、`release`）为单一声明源，仅申请仓库级权限、不申请组织级 `Members` 权限，使新建 App 即满足 `appGaps() === []` 且仓库管理员无需组织 Owner 审批即可自助安装；运行时安装令牌仍严格遵循最小权限（`workflows: 'write'` 仅在 bot PR 推送涉及 `.github/workflows/` 的分支前按需申请）。更换全局默认仓库 App 不会自动改写登录配置。
 
 ## 2. GitHub App 安装档案与持久化同步（`src/installations/`）
@@ -69,11 +69,11 @@ flowchart LR
 - **两类委派与防固化**：
   - 超级管理员显式委派（`policy: independent`）独立持久；
   - 项目管理员项目内委派（`policy: project_delegation`）动态依赖授予人自身有效权限，检测授予链防循环互授，授予人失权时受授权限自动暂停。
-- **授权读模型（`src/identity/directory.ts`）**：授权判定读进程内的身份快照 `IdentityDirectory`（用户、会话、主体、授权、外部身份状态、租户、项目归属、安装状态与在装仓库），同步读取、不访问数据库；判定规则写成对「身份视图」的纯函数。写这些表的事务同事务 `NOTIFY identity`，提交后、`transaction()` 返回前刷新本进程快照；其他进程收到通知刷新对应部分，监听连接重建时全量刷新。显示名、项目所属租户、绑定列表、授权列表等业务读取同样读这份快照；快照不含凭据，登录口令校验、外部身份令牌和写前需要加锁的读取直接查 PostgreSQL。
+- **授权读模型（`src/identity/directory.ts`）**：授权判定读进程内的身份快照 `IdentityDirectory`（用户、会话、主体、授权、外部身份状态、租户、项目归属、安装状态与在装仓库），同步读取、不访问数据库；判定规则写成对「身份视图」的纯函数。`identityOf(subject)` 仅索引 `status <> 'revoked'` 的当前绑定行，确保历史撤销记录永不覆盖或干扰新绑定。写这些表的事务同事务 `NOTIFY identity`，提交后、`transaction()` 返回前刷新本进程快照；其他进程收到通知刷新对应部分，监听连接重建时全量刷新。显示名、项目所属租户、绑定列表、授权列表等业务读取同样读这份快照；快照不含凭据，登录口令校验、外部身份令牌和写前需要加锁的读取直接查 PostgreSQL。
 - **`authorization_revision` 语义**：仅在账号**失去**原有有效权限时递增（增权或不变不递增）。改授权的写事务在开始时和写完后各加载一次目标主体的局部视图（读本事务未提交的数据），比较有效权限，失权就在同一事务里递增（`changeAuthority`）；安装档案修订也在修订它的事务里让依赖旧修订、此前仍可用的派生授权失效并判定（`invalidateStaleGrants`）。
   - 控制台 Web 写请求在落库与调 GitHub 前按实时授权重验，不因版本数字变化误拒正常写操作。守卫下开启的 PostgreSQL 写事务先对请求主体的 `principals` 行加 `FOR SHARE` 锁并比较版本，快照落后（别的进程刚撤权、通知未到）时先刷新快照再执行检查；撤权的更新要等这个事务结束；
   - 后台长链路（管理助手对话历史分段、待发渠道消息、定时投递、个人助手电脑围栏）绑定授权版本，一旦降权立即隔离旧上下文并阻断后续敏感投递。
-- **外部身份绑定（`ExternalBindings` / `ChannelBindings`）**：控制台侧为已认证会话按指定连接器签发 5 分钟一次性 8 位去混淆 Base32 短码（同主体同连接器重签自动作废旧码），在渠道私聊收到该短码后按发送者限频保护并经事务原子消费，校验连接器归属、连接启停与原登录会话活性后将 `(provider, connector, external_tenant, external_actor)` 绑定到平台 `principal_id`；无自填外部 ID 接口，解绑后原归属不可被他人接管。签发、消费、解绑或解析主体时均须核验渠道来源有效，连接器已停用时拒绝操作。
+- **外部身份绑定（`ExternalBindings` / `ChannelBindings`）**：控制台侧为已认证会话按指定连接器签发 5 分钟一次性 8 位去混淆 Base32 短码（同主体同连接器重签自动作废旧码），在渠道私聊收到该短码后按发送者限频保护并经事务原子消费，在事务内对外部主体加咨询锁并仅检查 `status <> 'revoked'` 的当前绑定，校验连接器归属、连接启停与原登录会话活性后将 `(provider, connector, external_tenant, external_actor)` 绑定到平台 `principal_id`；无自填外部 ID 接口，活跃绑定期间拒绝他人抢绑（`409 external_identity_conflict`），解绑后彻底释放外部身份归属，允许重新绑定至其他账号或原账号（新建活跃记录并保留 `bind_challenges` 防重放与旧请求的 `state: 'revoked'`）。签发、消费、解绑或解析主体时均须核验渠道来源有效，连接器已停用时拒绝操作。
 
 ## 5. 用户画像存储与边界
 

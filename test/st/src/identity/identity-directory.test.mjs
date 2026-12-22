@@ -81,3 +81,26 @@ test('a guarded write locks its principal: a revocation waits for it, and a late
   assert.equal(ran, false);
   assert.equal(revision(b, 'u-1'), r0 + 1);
 });
+
+test('directory.identityOf indexes only non-revoked rows so revoked tombstones never shadow a live binding', async t => {
+  const { a, b } = await twoProcesses(t);
+  await seed(a, "INSERT INTO users(id,username,password_hash,role,active) VALUES('u-2','member-two','h','project_admin',1)");
+  const subject = { provider: 'feishu', host: 'open.feishu.cn', connector: 'c-1:cli_1', external_tenant: 't-1', external_actor: 'ou_subject' };
+  // Insert revoked rows with IDs sorting both BEFORE ('0-revoked') and AFTER ('z-revoked') the active row ('m-active').
+  await a.pg.sql`INSERT INTO external_identities (id, principal_id, provider, host, connector, external_tenant, external_actor, display_name, status, verified_at)
+    VALUES ('0-revoked', 'u-1', 'feishu', 'open.feishu.cn', 'c-1:cli_1', 't-1', 'ou_subject', 'old-1', 'revoked', now() - interval '2 hours'),
+           ('m-active', 'u-2', 'feishu', 'open.feishu.cn', 'c-1:cli_1', 't-1', 'ou_subject', 'live-user', 'active', now() - interval '1 hour'),
+           ('z-revoked', 'u-1', 'feishu', 'open.feishu.cn', 'c-1:cli_1', 't-1', 'ou_subject', 'old-2', 'revoked', now())`;
+  await a.changes.changed('external_identities');
+  await waitUntil(() => b.directory.identityOf(subject)?.id === 'm-active');
+  assert.equal(a.directory.identityOf(subject)?.id, 'm-active');
+  assert.equal(a.directory.identityOf(subject)?.principal_id, 'u-2');
+  assert.equal(b.directory.identityOf(subject)?.principal_id, 'u-2');
+
+  // Once the active row is revoked, identityOf returns undefined rather than falling back to a revoked row.
+  await a.pg.sql`UPDATE external_identities SET status = 'revoked' WHERE id = 'm-active'`;
+  await a.changes.changed('external_identities');
+  await waitUntil(() => b.directory.identityOf(subject) === undefined);
+  assert.equal(a.directory.identityOf(subject), undefined);
+  assert.equal(b.directory.identityOf(subject), undefined);
+});

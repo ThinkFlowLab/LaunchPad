@@ -42,7 +42,7 @@ function platformAdministrator(user: Actor): boolean {
 /** A display identifier only: never a contact, never an external credential. */
 export function displayName(store: Store, principal: string): string {
   const directory = store.directory;
-  const github = directory.identities(principal).filter(identity => identity.provider === 'github')
+  const github = directory.identities(principal).filter(identity => identity.provider === 'github' && identity.status !== 'revoked')
     .sort((left, right) => right.verified_at - left.verified_at)[0]?.display_name;
   const user = directory.principal(principal)?.user_id;
   return github || (user ? directory.user(user)?.username : undefined) || principal;

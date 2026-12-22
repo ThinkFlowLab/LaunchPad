@@ -255,7 +255,7 @@ test('request results retain the organization application visibility boundary af
   }
 });
 
-test('the owner reads only this request result, including a reactivated identity without another record', async t => {
+test('the owner reads only this request result, creating a fresh active identity after unlinking while keeping revoked history intact', async t => {
   const f = await channelFixture(t), { admin, h, id } = f;
   const original = copyGet(h.store, "SELECT id FROM external_identities WHERE external_actor='ou_alice'");
   assert.equal((await admin('/api/identity/bindings/' + original.id, 'DELETE', {})).status, 200);
@@ -269,17 +269,63 @@ test('the owner reads only this request result, including a reactivated identity
   const other = await f.member('other-request-reader', { repository_ids: ['101'] });
   assert.equal((await status(other.client, issued.request_id)).status, 404);
   const grants = copyGet(h.store, 'SELECT count(*) n FROM scoped_grants').n;
-  await f.service.bindings.redeem(issued.code, event(f, 'ou_alice', 'oc_reactivated'));
-  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM external_identities').n, 1);
+  const rebound = await f.service.bindings.redeem(issued.code, event(f, 'ou_alice', 'oc_reactivated'));
+  assert.notEqual(rebound.identity_id, original.id);
+  assert.equal(copyGet(h.store, 'SELECT status FROM external_identities WHERE id=?', original.id).status, 'revoked');
+  assert.equal(copyGet(h.store, 'SELECT status FROM external_identities WHERE id=?', rebound.identity_id).status, 'active');
   assert.deepEqual((await status(admin, issued.request_id)).value, {
-    request_id: issued.request_id, expires_at: issued.expires_at, state: 'completed', identity_id: original.id });
+    request_id: issued.request_id, expires_at: issued.expires_at, state: 'completed', identity_id: rebound.identity_id });
   await seed(h.store, 'UPDATE channel_bind_requests SET expires_at=0 WHERE challenge_hash=?', issued.request_id);
   assert.equal((await status(admin, issued.request_id)).value.state, 'completed', 'a late read still proves a completed binding');
   assert.equal(copyGet(h.store, 'SELECT count(*) n FROM scoped_grants').n, grants);
   await admin('/api/auth/me');
-  assert.equal((await admin('/api/identity/bindings/' + original.id, 'DELETE', {})).status, 200);
+  assert.equal((await admin('/api/identity/bindings/' + rebound.identity_id, 'DELETE', {})).status, 200);
   await admin('/api/auth/me');
   assert.equal((await status(admin, issued.request_id)).value.state, 'revoked');
+});
+
+test('unlinking a Feishu identity allows rebinding to another account while keeping old request status revoked and old codes non-replayable', async t => {
+  const f = await channelFixture(t), { admin, h, id } = f;
+  const other = await f.member('feishu-rebind-target', { repository_ids: ['101'] });
+
+  // 1. Admin binds ou_transfer.
+  const adminIssued = (await admin('/api/channels/bindings/issue', 'POST', { connector_id: id })).value;
+  const adminBound = await finished(h, (await post(h, id, dm(adminIssued.code, 'ou_transfer', 'oc_transfer'))).value.operation_id);
+  assert.equal(adminBound.state, 'completed');
+  const firstIdentity = copyGet(h.store, "SELECT id FROM external_identities WHERE external_actor='ou_transfer' AND status='active'");
+  assert.equal((await status(admin, adminIssued.request_id)).value.state, 'completed');
+
+  // 2. While active, another account cannot hijack ou_transfer.
+  const blockedIssued = (await other.client('/api/channels/bindings/issue', 'POST', { connector_id: id })).value;
+  const blocked = await finished(h, (await post(h, id, dm('重新绑定 ' + blockedIssued.code, 'ou_transfer', 'oc_transfer'))).value.operation_id);
+  assert.equal(blocked.error, 'external_identity_conflict');
+
+  // 3. Admin unlinks ou_transfer -> request status becomes revoked; clicking the old unlink receipt card reports already unlinked.
+  assert.equal((await admin('/api/identity/bindings/' + firstIdentity.id, 'DELETE', {})).status, 200);
+  await admin('/api/auth/me');
+  assert.equal((await status(admin, adminIssued.request_id)).value.state, 'revoked');
+  const staleCardBeforeRebind = await post(h, id, unlinkCardEvent(firstIdentity.id, 'ou_transfer', 'oc_transfer'));
+  assert.equal(staleCardBeforeRebind.status, 200);
+  assert.equal(staleCardBeforeRebind.value.toast?.type, 'info');
+  assert.ok(JSON.stringify(staleCardBeforeRebind.value.card).includes('已解除飞书绑定'));
+
+  // 4. Other account issues a fresh code and binds ou_transfer cleanly.
+  const otherIssued = (await other.client('/api/channels/bindings/issue', 'POST', { connector_id: id })).value;
+  const rebound = await finished(h, (await post(h, id, dm(otherIssued.code, 'ou_transfer', 'oc_transfer'))).value.operation_id);
+  assert.equal(rebound.state, 'completed');
+  const secondIdentity = copyGet(h.store, "SELECT id, principal_id FROM external_identities WHERE external_actor='ou_transfer' AND status='active'");
+  assert.equal(secondIdentity.principal_id, other.id);
+  assert.notEqual(secondIdentity.id, firstIdentity.id);
+  assert.equal((await status(other.client, otherIssued.request_id)).value.state, 'completed');
+  assert.equal((await status(admin, adminIssued.request_id)).value.state, 'revoked');
+
+  // 5. Replaying admin's old consumed code is still rejected, and clicking admin's old receipt card never unlinks other's active binding.
+  const replayOld = await finished(h, (await post(h, id, dm('重新绑定 ' + adminIssued.code, 'ou_transfer', 'oc_transfer'))).value.operation_id);
+  assert.equal(replayOld.error, 'binding_replayed');
+  const staleCardAfterRebind = await post(h, id, unlinkCardEvent(firstIdentity.id, 'ou_transfer', 'oc_transfer'));
+  assert.equal(staleCardAfterRebind.status, 200);
+  assert.equal(staleCardAfterRebind.value.toast?.type, 'info');
+  assert.equal(copyGet(h.store, 'SELECT status FROM external_identities WHERE id=?', secondIdentity.id).status, 'active');
 });
 
 test('request reads identify expiration, regeneration, connector replacement and a revoked issuing session', async t => {

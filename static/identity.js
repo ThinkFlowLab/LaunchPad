@@ -436,19 +436,18 @@ async function renderIdentity() {
   if (action === 'connect') identities.append(note(t('identity.bindings_empty')));
   if (actions.children.length) identities.append(actions);
   identities.append(bindingFeedback, provider);
-  for (const identity of data.identities.filter(i => i.provider !== 'feishu')) {
+  for (const identity of data.identities.filter(i => i.provider !== 'feishu' && i.status !== 'revoked')) {
     const row = element('div', '', 'row'), stateLabel = ({ active: t('identity.binding_active'), pending_verification: t('identity.binding_pending'), revoked: t('identity.binding_revoked') })[identity.status] || identity.status;
     row.classList.add('identity-binding');
     row.append(element('strong', identity.display_name), element('span', `${identity.provider} · ${stateLabel}`),
       facts([[t('identity.binding_source'), identity.host || identity.provider], [t('identity.last_verified'), identity.verified_at ? identityTime(identity.verified_at) : t('identity.never_verified')]]));
-    if (identity.status !== 'revoked') {
-      const revoke = element('button', t('identity.unbind'), 'btn-danger');
-      revoke.addEventListener('click', async () => {
-        if (!confirm(t('identity.unbind_confirm'))) return;
-        revoke.disabled = true; bindingFeedback.textContent = '';
-        try { await api('/api/identity/bindings/' + encodeURIComponent(identity.id), 'DELETE', {}); if (current()) await start(); } catch (err) { if (current()) bindingFeedback.textContent = readErrorText(err); revoke.disabled = false; }
-      }); row.append(revoke);
-    }
+    const revoke = element('button', t('identity.unbind'), 'btn-danger');
+    revoke.addEventListener('click', async () => {
+      const confirmKey = data.local_login === false ? 'identity.unbind_confirm_external_only' : 'identity.unbind_confirm';
+      if (!confirm(t(confirmKey))) return;
+      revoke.disabled = true; bindingFeedback.textContent = '';
+      try { await api('/api/identity/bindings/' + encodeURIComponent(identity.id), 'DELETE', {}); if (current()) await start(); } catch (err) { if (current()) bindingFeedback.textContent = readErrorText(err); revoke.disabled = false; }
+    }); row.append(revoke);
     identities.append(row);
   }
   const permissions = card(t('identity.permissions'));

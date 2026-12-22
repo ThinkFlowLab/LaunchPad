@@ -77,8 +77,7 @@ export const identityCopies = {
   external_identities: {
     columns: `id TEXT PRIMARY KEY, principal_id TEXT NOT NULL, provider TEXT NOT NULL, host TEXT NOT NULL, connector TEXT NOT NULL,
       external_tenant TEXT NOT NULL, external_actor TEXT NOT NULL, display_name TEXT NOT NULL, credentials TEXT, status TEXT NOT NULL,
-      verified_at INTEGER NOT NULL, expires_at INTEGER, refresh_expires_at INTEGER, verification_issues TEXT,
-      UNIQUE(provider,host,connector,external_tenant,external_actor)`,
+      verified_at INTEGER NOT NULL, expires_at INTEGER, refresh_expires_at INTEGER, verification_issues TEXT`,
     read: pg => pg.unsafe(`SELECT id, principal_id, provider, host, connector, external_tenant, external_actor, display_name, credentials, status,
       ${ms('verified_at')} AS verified_at, ${ms('expires_at')} AS expires_at, ${ms('refresh_expires_at')} AS refresh_expires_at, verification_issues
       FROM external_identities ORDER BY id`),

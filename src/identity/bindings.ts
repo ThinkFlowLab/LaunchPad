@@ -10,6 +10,12 @@ const subjectKeys = ['provider', 'host', 'connector', 'external_tenant', 'extern
 const valid = (subject: ExternalSubject) => subjectKeys.every(k => typeof subject[k] === 'string' && subject[k].length <= 256) && !!subject.provider && !!subject.host && !!subject.external_actor &&
   (subject.provider !== 'github' || subject.host === 'github.com' && !subject.connector && !subject.external_tenant && /^[1-9]\d*$/.test(subject.external_actor));
 
+/** Serializes concurrent login/bind transactions targeting the same external subject inside PostgreSQL. */
+export async function lockExternalSubject(sql: Queryable, subject: ExternalSubject): Promise<void> {
+  const key = 'external-identity:' + JSON.stringify(subjectKeys.map(k => subject[k]));
+  await sql`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
+}
+
 /**
  * Locks the session's row FOR SHARE in the caller's transaction: a binding commits only while its session lasts, and a
  * sign-out (from any process) waits for it or ends it first.
@@ -69,9 +75,10 @@ export class ExternalBindings {
       }
       if (row.expires_at.getTime() <= Date.now()) return fail(410, 'binding_expired');
       if ((await sql`SELECT 1 FROM bind_challenges WHERE provider = ${proof.provider} AND connector = ${proof.connector} AND proof_id = ${proof.proof_id}`).length) return fail(409, 'binding_replayed');
+      await lockExternalSubject(sql, proof);
       const [previous] = await sql`SELECT * FROM external_identities WHERE provider = ${proof.provider} AND host = ${proof.host} AND connector = ${proof.connector}
-        AND external_tenant = ${proof.external_tenant} AND external_actor = ${proof.external_actor} FOR UPDATE`;
-      // A revoked mapping remains owned by the original principal, preventing account reassignment.
+        AND external_tenant = ${proof.external_tenant} AND external_actor = ${proof.external_actor} AND status <> 'revoked' FOR UPDATE`;
+      // Only a live (non-revoked) mapping blocks another principal from binding the same external actor.
       if (previous && previous.principal_id !== actor.principal_id) return fail(409, 'external_identity_conflict');
       const id = previous ? String(previous.id) : randomId();
       if (previous) await sql`UPDATE external_identities SET status = 'active', verified_at = now() WHERE id = ${id}`;
@@ -130,9 +137,18 @@ export async function revokeIdentity(store: Store, principal: string, id: string
 }
 /** The rows `revokeIdentity` changes, in the caller's transaction, for a row read with FOR UPDATE. */
 export async function revokeIdentityRows(sql: Queryable, principal: string, row: Record<string, unknown>): Promise<void> {
-  await sql`UPDATE external_identities SET status = 'revoked', credentials = NULL WHERE id = ${String(row.id)}`;
-  if (row.provider === 'github') await sql`UPDATE scoped_grants SET revoked_at = now() WHERE principal_id = ${principal} AND source = 'github_derived'`;
-  await sql`DELETE FROM sessions WHERE identity_id = ${String(row.id)}`;
+  const id = String(row.id);
+  await sql`UPDATE external_identities SET status = 'revoked', credentials = NULL WHERE id = ${id}`;
+  if (row.provider === 'github') {
+    await sql`UPDATE scoped_grants SET revoked_at = now() WHERE principal_id = ${principal} AND source = 'github_derived' AND revoked_at IS NULL`;
+    const actorId = typeof row.external_actor === 'string' ? row.external_actor : String(row.external_actor ?? '');
+    await sql`UPDATE personal_github_delegations
+      SET status = 'revoked', credentials = NULL, revoked_at = now(), updated_at = now()
+      WHERE principal_id = ${principal}
+        AND status <> 'revoked'
+        AND (identity_id = ${id} OR (${actorId} <> '' AND github_user_id = ${actorId}))`;
+  }
+  await sql`DELETE FROM sessions WHERE identity_id = ${id}`;
 }
 export const beginExternalBinding = (service: ExternalBindings, ...args: Parameters<ExternalBindings['beginExternalBinding']>) => service.beginExternalBinding(...args);
 export const completeExternalBinding = (service: ExternalBindings, ...args: Parameters<ExternalBindings['completeExternalBinding']>) => service.completeExternalBinding(...args);

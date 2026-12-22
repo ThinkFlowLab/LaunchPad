@@ -16,8 +16,9 @@ function personName(store: Store, principalId: string | null | undefined): strin
   if (!principalId) return null;
   return githubName(store, principalId) || store.directory.user(principalId)?.username || principalId;
 }
-// The login of the principal's most recently verified GitHub identity.
-const githubName = (store: Store, principalId: string) => store.directory.identities(principalId).filter(i => i.provider === 'github')
+// The login of the principal's most recently verified live GitHub identity.
+const githubName = (store: Store, principalId: string) => store.directory.identities(principalId)
+  .filter(i => i.provider === 'github' && i.status !== 'revoked')
   .sort((a, b) => b.verified_at - a.verified_at)[0]?.display_name;
 // Only an authorization refusal means "no"; anything else still propagates.
 function permitted(check: () => void): boolean {
@@ -76,9 +77,13 @@ export async function identityApi(store: Store, user: Actor, token: string, meth
   if (path === '/api/identity' && method === 'GET') {
     const scopes = listEffectiveScopes(store, context.principal_id), platform = scopes.some(s => s.scope === 'platform');
     const tenants = store.directory.tenants().filter(t => platform || scopes.some(s => s.tenant_id === t.id && s.state === 'active')).map(t => ({ ...t }));
-    return { actor: context, tenants, scopes,
-      identities: store.directory.identities(context.principal_id).map(i => ({ id: i.id, provider: i.provider, host: i.host, display_name: i.display_name,
-        status: i.status, verified_at: i.verified_at })),
+    const [userRow] = await store.pg.sql`SELECT password_hash FROM users WHERE id = ${context.principal_id}`;
+    const local_login = !!userRow && String(userRow.password_hash ?? '!external-only') !== '!external-only';
+    return { actor: context, tenants, scopes, local_login,
+      identities: store.directory.identities(context.principal_id)
+        .filter(i => i.status !== 'revoked')
+        .map(i => ({ id: i.id, provider: i.provider, host: i.host, display_name: i.display_name,
+          status: i.status, verified_at: i.verified_at })),
       can_manage_org_github_apps: await canManageAnyOrgGithubApp(store, user),
       can_manage_feishu_apps: await applicationConsole(store, context),
       github_connection: await githubConnection(store, context.principal_id, { visible: user.repositories, tenant: context.tenant_id }) };

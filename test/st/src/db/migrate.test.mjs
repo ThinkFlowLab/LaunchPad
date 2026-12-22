@@ -130,16 +130,65 @@ test('control migration 0077 runs once on a database recorded up to 0076 and is 
   const control = loadMigrations(migrationsDir('control'));
   const profile = control.find(m => m.name === 'user_profile_and_quiet_hours');
   assert.equal(profile.version, 77);
+  const upTo77 = control.filter(m => m.version <= 77);
 
   const gapped = await connect(t);
-  await migrate(gapped.sql, control.filter(m => m !== profile), () => {});
-  assert.deepEqual((await migrate(gapped.sql, control, () => {})).applied, [profile.file]);
+  await migrate(gapped.sql, upTo77.filter(m => m !== profile), () => {});
+  assert.deepEqual((await migrate(gapped.sql, upTo77, () => {})).applied, [profile.file]);
 
   // As the build of #122 recorded it: version 51, after 0050 and before 0052.
   const asMerged = await connect(t);
-  await migrate(asMerged.sql, control.map(m => m === profile ? { ...m, version: 51, file: '0051_user_profile_and_quiet_hours.sql' } : m).sort((a, b) => a.version - b.version), () => {});
-  assert.deepEqual(await migrate(asMerged.sql, control, () => {}), { applied: [], current: control.at(-1).version });
-  assert.deepEqual(await versions(asMerged.sql), control.map(m => m.version));
+  await migrate(asMerged.sql, upTo77.map(m => m === profile ? { ...m, version: 51, file: '0051_user_profile_and_quiet_hours.sql' } : m).sort((a, b) => a.version - b.version), () => {});
+  assert.deepEqual(await migrate(asMerged.sql, upTo77, () => {}), { applied: [], current: 77 });
+  assert.deepEqual(await versions(asMerged.sql), upTo77.map(m => m.version));
+});
+
+test('control migration 0078 narrows external_identities uniqueness to non-revoked rows and cleans up stale delegations', async t => {
+  const control = loadMigrations(migrationsDir('control'));
+  const before78 = control.filter(m => m.version < 78);
+  const upTo78 = control.filter(m => m.version <= 78);
+  const { sql } = await connect(t);
+  await migrate(sql, before78, () => {});
+
+  await sql`INSERT INTO users (id, username, password_hash, role) VALUES ('u-admin', 'admin', 'hash', 'super_admin'), ('u-other', 'other', 'hash', 'project_admin')`;
+  await sql`INSERT INTO principals (id, kind, user_id) VALUES ('u-admin', 'human', 'u-admin'), ('u-other', 'human', 'u-other')`;
+  await sql`INSERT INTO accounts (id, name, type, app_id, credentials, created_at) VALUES ('acc-1', 'Work App 1', 'github_app', '100', 'sealed', now()), ('acc-2', 'Work App 2', 'github_app', '200', 'sealed', now())`;
+  await sql`INSERT INTO external_identities (id, principal_id, provider, host, connector, external_tenant, external_actor, display_name, status, verified_at)
+    VALUES ('id-revoked-1', 'u-admin', 'github', 'github.com', '', '', '42', 'octocat', 'revoked', now())`;
+  await sql`INSERT INTO personal_github_delegations (id, principal_id, account_id, auth_kind, identity_id, github_user_id, github_login, app_id, credentials, status)
+    VALUES ('pgd-reuse', 'u-admin', 'acc-1', 'login_app_reuse', 'id-revoked-1', '42', 'octocat', '100', NULL, 'active'),
+           ('pgd-oauth', 'u-admin', 'acc-2', 'working_app_oauth', NULL, '42', 'octocat', '200', 'sealed-token', 'active')`;
+
+  // Before 0078, the full-table UNIQUE constraint blocked binding the same actor even though the old row was revoked.
+  await assert.rejects(
+    sql`INSERT INTO external_identities (id, principal_id, provider, host, connector, external_tenant, external_actor, display_name, status, verified_at)
+      VALUES ('id-blocked', 'u-other', 'github', 'github.com', '', '', '42', 'octocat', 'active', now())`,
+    err => err.code === '23505',
+  );
+
+  assert.deepEqual((await migrate(sql, upTo78, () => {})).applied, ['0078_external_identities_active_unique.sql']);
+
+  // Stale delegations attached to the previously revoked GitHub identity are revoked and stripped of credentials.
+  const delegations = await sql`SELECT id, status, credentials, revoked_at FROM personal_github_delegations ORDER BY id`;
+  assert.deepEqual(delegations.map(r => [r.id, r.status, r.credentials, r.revoked_at !== null]), [
+    ['pgd-oauth', 'revoked', null, true],
+    ['pgd-reuse', 'revoked', null, true],
+  ]);
+
+  // After 0078, the revoked row no longer blocks a new active binding for another principal...
+  await sql`INSERT INTO external_identities (id, principal_id, provider, host, connector, external_tenant, external_actor, display_name, status, verified_at)
+    VALUES ('id-active-new', 'u-other', 'github', 'github.com', '', '', '42', 'octocat', 'active', now())`;
+  // ...and another historical revoked row for the same subject is also allowed...
+  await sql`INSERT INTO external_identities (id, principal_id, provider, host, connector, external_tenant, external_actor, display_name, status, verified_at)
+    VALUES ('id-revoked-2', 'u-admin', 'github', 'github.com', '', '', '42', 'octocat', 'revoked', now())`;
+  // ...while a second non-revoked row (active or pending_verification) is still strictly rejected!
+  for (const status of ['active', 'pending_verification']) {
+    await assert.rejects(
+      sql`INSERT INTO external_identities (id, principal_id, provider, host, connector, external_tenant, external_actor, display_name, status, verified_at)
+        VALUES (${'id-dup-' + status}, 'u-admin', 'github', 'github.com', '', '', '42', 'octocat', ${status}, now())`,
+      err => err.code === '23505',
+    );
+  }
 });
 
 test('a no-transaction migration can build an index concurrently', async t => {

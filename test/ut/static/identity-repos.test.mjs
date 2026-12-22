@@ -235,3 +235,64 @@ test('onboarding step 4 choose-account link mints a setup state with sync popup,
   await choose.listeners.click[0]({ button: 0, preventDefault() {} });
   assert.equal(page.run('window.__popups[1].closed'), true);
 });
+
+test('identity page omits revoked GitHub bindings and shows clear unlink confirmation copy for local vs external-only accounts', async () => {
+  const runCase = async ({ localLogin, locale }) => {
+    const confirmed = [];
+    const data = {
+      scopes: [],
+      tenants: [],
+      local_login: localLogin,
+      identities: [
+        { id: 'gh-active', provider: 'github', host: 'github.com', display_name: 'octocat', status: 'active', verified_at: Date.now() },
+        { id: 'gh-old', provider: 'github', host: 'github.com', display_name: 'stale-old-login', status: 'revoked', verified_at: Date.now() - 10_000 },
+      ],
+      actor: { tenant_id: null, authorization_revision: 1 },
+      github_connection: { state: 'connected', repository_count: 0, repositories: [], pending_repositories: [], action: null },
+    };
+    const page = loadConsole(['static/app.js', 'static/views.js', 'static/project.js', 'static/identity.js'], (method, path) => {
+      if (path === '/api/identity') return [200, data];
+      if (path === '/api/auth/github/status') return [200, { enabled: true }];
+      if (method === 'DELETE' && path === '/api/identity/bindings/gh-active') return [200, { ok: true }];
+      return [200, {}];
+    });
+    page.run(`
+      var projectRoute = () => null;
+      me = { role: 'project_admin', github_verification: null };
+      tab = 'identity';
+      location.hash = '#/identity';
+      applyLocale(${JSON.stringify(locale)}, { persist: false, notify: false });
+      confirm = msg => { window.__lastConfirm = msg; return false; };
+    `);
+    await page.run('render()');
+    const panel = page.$('identity-panel');
+    const bindings = panel.querySelectorAll('.identity-binding');
+    assert.equal(bindings.length, 1);
+    assert.equal(bindings[0].querySelector('strong').textContent, 'octocat');
+    assert.equal(panel.textContent.includes('stale-old-login'), false);
+    const unbindBtn = bindings[0].querySelector('button');
+    await unbindBtn.listeners.click[0]();
+    confirmed.push(page.run('window.__lastConfirm'));
+    return confirmed[0];
+  };
+
+  const zhLocal = await runCase({ localLogin: true, locale: 'zh-CN' });
+  assert.match(zhLocal, /彻底断开关联/);
+  assert.match(zhLocal, /个人代理授权/);
+  assert.match(zhLocal, /独立账号/);
+  assert.doesNotMatch(zhLocal, /没有本地密码/);
+
+  const zhExternal = await runCase({ localLogin: false, locale: 'zh-CN' });
+  assert.match(zhExternal, /没有本地密码/);
+  assert.match(zhExternal, /立即退出当前会话/);
+  assert.match(zhExternal, /新的独立账号/);
+
+  const enLocal = await runCase({ localLogin: true, locale: 'en' });
+  assert.match(enLocal, /completely disconnected/);
+  assert.match(enLocal, /personal GitHub delegations/);
+
+  const enExternal = await runCase({ localLogin: false, locale: 'en' });
+  assert.match(enExternal, /no local password/);
+  assert.match(enExternal, /signs you out immediately/);
+  assert.match(enExternal, /new separate account/);
+});

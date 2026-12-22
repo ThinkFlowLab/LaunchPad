@@ -184,7 +184,7 @@ export async function getDelegationCoverageForRepositories(
     let state: WorkingAppCoverageState;
     if (accType !== 'github_app') {
       state = 'unsupported_token_account';
-    } else if (del && String(del.status) === 'active') {
+    } else if (del && String(del.status) === 'active' && String(del.github_user_id) === gh.github_user_id) {
       const loginStillValid = String(del.auth_kind) !== 'login_app_reuse' || (gh.status === 'active' && gh.has_credentials);
       state = loginStillValid ? 'ready' : 'oauth_required';
     } else if (isLoginApp && gh.status === 'active' && gh.has_credentials) {
@@ -617,6 +617,10 @@ export async function resolvePersonalDelegationToken(
     (err as any).account_id = accountId;
     (err as any).auth_start_url = `/auth/github/delegate/start?account_id=${encodeURIComponent(accountId)}`;
     throw err;
+  }
+  const currentGithub = resolvePersonalIdentityByPrincipal(store, principalId)?.github;
+  if (!currentGithub || currentGithub.github_user_id !== String(del.github_user_id)) {
+    return fail(403, 'personal_delegation_reauth_required', 'account_id');
   }
 
   const delegationId = String(del.id);

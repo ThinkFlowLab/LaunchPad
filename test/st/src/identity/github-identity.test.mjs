@@ -176,6 +176,14 @@ test('binding requires both sessions, rejects conflicts, forged proofs, forwardi
   assert.equal(await bindings.resolveExternalPrincipal('signed'), result.principal_id);
   const im = resolvePrincipalActor(h.store, result.principal_id, 'github.com:10', '101', 'im'); authorize(im, 'knowledge.write');
   assert.throws(() => authorize({ ...im }, 'knowledge.write'), /untrusted_actor/);
+  // While the binding is active, another account trying to bind the same external subject is strictly rejected.
+  await admin('/api/auth/me');
+  const other = await admin('/api/users', 'POST', { username: 'other-user', password: testPassword(), organization_ids: ['10'] });
+  const otherSession = await createSession(h.store, other.value.user.id); await seed(h.store, 'UPDATE sessions SET tenant_id=? WHERE token_hash=?', 'github.com:10', digest(otherSession.token));
+  const conflict = await bindings.beginExternalBinding(otherSession.token, subject);
+  proofs.set('conflict', { ...proof, challenge: conflict.challenge, proof_id: 'signed-3' });
+  await assert.rejects(bindings.completeExternalBinding(otherSession.token, conflict.challenge, 'conflict'), /external_identity_conflict/);
+  // Revoking truly releases the external subject while preserving challenge replay protection.
   await bindings.revokeExternalBinding(adminToken, result.identity_id);
   assert.equal(await bindings.resolveExternalPrincipal('signed'), null);
   assert.throws(() => authorize(im, 'knowledge.write'), /authorization_changed/);
@@ -184,12 +192,19 @@ test('binding requires both sessions, rejects conflicts, forged proofs, forwardi
   proofs.set('expired', { ...proof, external_actor: 'expired', challenge: expired.challenge, proof_id: 'signed-2' });
   await h.store.pg.sql`UPDATE bind_challenges SET expires_at = to_timestamp(0) WHERE challenge_hash = ${digest(expired.challenge)}`;
   await assert.rejects(bindings.completeExternalBinding(adminToken, expired.challenge, 'expired'), /binding_expired/);
-  await admin('/api/auth/me');
-  const other = await admin('/api/users', 'POST', { username: 'other-user', password: testPassword(), organization_ids: ['10'] });
-  const otherSession = await createSession(h.store, other.value.user.id); await seed(h.store, 'UPDATE sessions SET tenant_id=? WHERE token_hash=?', 'github.com:10', digest(otherSession.token));
-  const conflict = await bindings.beginExternalBinding(otherSession.token, subject);
-  proofs.set('conflict', { ...proof, challenge: conflict.challenge, proof_id: 'signed-3' });
-  await assert.rejects(bindings.completeExternalBinding(otherSession.token, conflict.challenge, 'conflict'), /external_identity_conflict/);
+  // After revocation, another account can bind the released external subject with a fresh challenge and proof.
+  const transfer = await bindings.beginExternalBinding(otherSession.token, subject);
+  proofs.set('transfer', { ...proof, challenge: transfer.challenge, proof_id: 'signed-4' });
+  const rebound = await bindings.completeExternalBinding(otherSession.token, transfer.challenge, 'transfer');
+  assert.equal(rebound.principal_id, other.value.user.id);
+  assert.notEqual(rebound.identity_id, result.identity_id);
+  assert.equal(await bindings.resolveExternalPrincipal('transfer'), other.value.user.id);
+  // Old challenge and proof stay non-replayable even after reassignment.
+  await assert.rejects(bindings.completeExternalBinding(adminToken, begun.challenge, 'signed'), /binding_replayed/);
+  // While `other` actively holds the subject, the original account is rejected with 409 external_identity_conflict.
+  const stealBack = await bindings.beginExternalBinding(adminToken, subject);
+  proofs.set('steal-back', { ...proof, challenge: stealBack.challenge, proof_id: 'signed-5' });
+  await assert.rejects(bindings.completeExternalBinding(adminToken, stealBack.challenge, 'steal-back'), /external_identity_conflict/);
 });
 
 test('tenant boundaries cover API body, detail, list, logs and async contexts; project service credentials outlive the creator', async t => {
@@ -512,4 +527,103 @@ test('the identity-page install link mints a setup state that returns to the con
   const localSetup = await fetch(h.admin + '/onboarding/github/setup?state=' + localInstall.searchParams.get('state') + '&installation_id=77&setup_action=install', { redirect: 'manual' });
   assert.equal(localSetup.status, 303);
   assert.equal(localSetup.headers.get('location'), '/?github_setup=waiting_identity#/identity');
+});
+
+test('unlinking GitHub from super_admin truly releases ownership: re-login creates a separate project_admin account, allows rebind, and revokes personal delegations', async t => {
+  const f = await identityFixture(t), { h, admin } = f;
+  const adminMe = (await admin('/api/auth/me')).value;
+  const adminId = adminMe.id, adminToken = token(admin);
+  const bob = (await admin('/api/users', 'POST', { username: 'bob-rebind', password: testPassword() })).value.user;
+  const bobSession = await createSession(h.store, bob.id);
+
+  // 1. Bind GitHub #42 to local super_admin and attach both login_app_reuse and working_app_oauth personal delegations.
+  const bound = await f.login('bind', adminToken);
+  assert.equal(bound.result.principal_id, adminId);
+  const adminGithubSession = await createSession(h.store, adminId, bound.result.identity_id);
+  const secondAccId = 'acc-second-work-app';
+  await h.store.pg.sql`INSERT INTO accounts (id, name, type, app_id, credentials, created_at)
+    VALUES (${secondAccId}, 'Second Work App', 'github_app', '456', ${h.store.secrets.seal({ private_key: 'pem' }, `account:${secondAccId}`)}, now())`;
+  await h.store.pg.sql`INSERT INTO personal_github_delegations
+      (id, principal_id, account_id, auth_kind, identity_id, github_user_id, github_login, app_id, credentials, status)
+    VALUES
+      ('pgd-admin-reuse', ${adminId}, ${f.a.id}, 'login_app_reuse', ${bound.result.identity_id}, '42', 'administrator', '123', NULL, 'active'),
+      ('pgd-admin-oauth', ${adminId}, ${secondAccId}, 'working_app_oauth', NULL, '42', 'administrator', '456', ${h.store.secrets.seal({ access_token: 'ghu_secret' }, 'personal_delegation:pgd-admin-oauth')}, 'active')`;
+
+  const beforeUnlink = (await admin('/api/identity')).value;
+  assert.equal(beforeUnlink.local_login, true);
+  assert.equal(beforeUnlink.identities.length, 1);
+  assert.equal(beforeUnlink.identities[0].id, bound.result.identity_id);
+
+  // 2. While actively bound (or pending_verification), another user trying to bind GitHub #42 is strictly rejected with 409.
+  await assert.rejects(f.login('bind', bobSession.token), err => err.status === 409 && err.code === 'external_identity_conflict');
+  await seed(h.store, "UPDATE external_identities SET status='pending_verification' WHERE id=?", bound.result.identity_id);
+  await assert.rejects(f.login('bind', bobSession.token), err => err.status === 409 && err.code === 'external_identity_conflict');
+  await seed(h.store, "UPDATE external_identities SET status='active' WHERE id=?", bound.result.identity_id);
+
+  // 3. Unlink GitHub from admin via DELETE /api/identity/bindings/:id.
+  const unlinked = await admin('/api/identity/bindings/' + bound.result.identity_id, 'DELETE', {});
+  assert.equal(unlinked.status, 200);
+  // External session ends immediately; local password session stays alive.
+  assert.equal((await fetch(h.admin + '/api/auth/me', { headers: { Cookie: 'bot_session=' + adminGithubSession.token } })).status, 401);
+  assert.equal((await admin('/api/auth/me')).status, 200);
+  // Derived grants and both personal GitHub delegations are revoked and stripped of credentials.
+  assert.equal(copyAll(h.store, "SELECT id FROM scoped_grants WHERE principal_id=? AND source='github_derived' AND revoked_at IS NULL", adminId).length, 0);
+  const delegationsAfter = await h.store.pg.sql`SELECT id, status, credentials, revoked_at FROM personal_github_delegations WHERE principal_id = ${adminId} ORDER BY id`;
+  assert.deepEqual(delegationsAfter.map(r => [r.id, r.status, r.credentials, r.revoked_at !== null]), [
+    ['pgd-admin-oauth', 'revoked', null, true],
+    ['pgd-admin-reuse', 'revoked', null, true],
+  ]);
+  // GET /api/identity no longer shows the revoked GitHub binding as attached to admin.
+  const afterUnlink = (await admin('/api/identity')).value;
+  assert.equal(afterUnlink.local_login, true);
+  assert.deepEqual(afterUnlink.identities, []);
+  assert.equal(afterUnlink.github_connection.state, 'disconnected');
+  assert.equal(h.store.directory.identityOf({ provider: 'github', host: 'github.com', connector: '', external_tenant: '', external_actor: '42' }), undefined);
+
+  // 4. Signing in with the same GitHub account (#42) creates a brand-new independent project_admin account, never admin!
+  const freshLogin = await f.login('login');
+  assert.notEqual(freshLogin.result.principal_id, adminId);
+  assert.notEqual(freshLogin.result.identity_id, bound.result.identity_id);
+  assert.equal(copyGet(h.store, 'SELECT role FROM users WHERE id=?', freshLogin.result.principal_id).role, 'project_admin');
+  const freshSession = await createSession(h.store, freshLogin.result.principal_id, freshLogin.result.identity_id);
+  const freshHeaders = { Cookie: 'bot_session=' + freshSession.token };
+  assert.equal((await fetch(h.admin + '/api/users', { headers: freshHeaders })).status, 403);
+  const freshIdentityPage = await (await fetch(h.admin + '/api/identity', { headers: freshHeaders })).json();
+  assert.equal(freshIdentityPage.local_login, false);
+  assert.equal(freshIdentityPage.scopes.some(s => s.scope === 'platform'), false);
+  assert.equal(freshIdentityPage.identities.length, 1);
+  // Admin stays completely unbound.
+  const adminStillUnbound = (await admin('/api/identity')).value;
+  assert.deepEqual(adminStillUnbound.identities, []);
+  assert.equal(adminStillUnbound.github_connection.state, 'disconnected');
+
+  // 5. Unlinking the new GitHub-only user releases GitHub #42 so bob can bind it, and after bob unlinks, admin can explicitly rebind.
+  await revokeIdentity(h.store, freshLogin.result.principal_id, freshLogin.result.identity_id);
+  assert.equal((await fetch(h.admin + '/api/auth/me', { headers: freshHeaders })).status, 401);
+  const bobBound = await f.login('bind', bobSession.token);
+  assert.equal(bobBound.result.principal_id, bob.id);
+  assert.equal(h.store.directory.identityOf({ provider: 'github', host: 'github.com', connector: '', external_tenant: '', external_actor: '42' })?.principal_id, bob.id);
+  // While bob actively holds #42, admin cannot hijack it.
+  await assert.rejects(f.login('bind', adminToken), err => err.status === 409 && err.code === 'external_identity_conflict');
+  await revokeIdentity(h.store, bob.id, bobBound.result.identity_id);
+  const adminRebound = await f.login('bind', adminToken);
+  assert.equal(adminRebound.result.principal_id, adminId);
+  assert.notEqual(adminRebound.result.identity_id, bound.result.identity_id);
+  assert.equal(copyGet(h.store, 'SELECT status FROM external_identities WHERE id=?', bound.result.identity_id).status, 'revoked');
+  assert.equal(copyGet(h.store, 'SELECT status FROM external_identities WHERE id=?', adminRebound.result.identity_id).status, 'active');
+});
+
+test('pre-existing revoked GitHub rows from earlier versions never hijack a later login or block binding', async t => {
+  const f = await identityFixture(t), { h, admin } = f;
+  const adminId = (await admin('/api/auth/me')).value.id;
+  // Seed a legacy revoked row whose ID sorts lexicographically AFTER typical hex IDs to guard directory.identityOf too.
+  await h.store.pg.sql`INSERT INTO external_identities (id, principal_id, provider, host, connector, external_tenant, external_actor, display_name, status, verified_at)
+    VALUES ('zzz-legacy-revoked-gh', ${adminId}, 'github', 'github.com', '', '', '42', 'administrator', 'revoked', now() - interval '1 day')`;
+  await h.store.changes.changed('external_identities');
+
+  const login = await f.login('login');
+  assert.notEqual(login.result.principal_id, adminId);
+  assert.equal(copyGet(h.store, 'SELECT role FROM users WHERE id=?', login.result.principal_id).role, 'project_admin');
+  assert.equal(copyGet(h.store, "SELECT status FROM external_identities WHERE id='zzz-legacy-revoked-gh'").status, 'revoked');
+  assert.equal(h.store.directory.identityOf({ provider: 'github', host: 'github.com', connector: '', external_tenant: '', external_actor: '42' })?.id, login.result.identity_id);
 });

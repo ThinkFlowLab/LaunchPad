@@ -47,6 +47,8 @@ export async function setUserActive(sql: Queryable, id: string, active: boolean)
 export async function deleteUser(sql: Queryable, id: string): Promise<void> {
   await sql`UPDATE principals SET active = false, authorization_revision = authorization_revision + 1 WHERE user_id = ${id}`;
   await sql`UPDATE external_identities SET status = 'revoked', credentials = NULL WHERE principal_id = ${id}`;
+  await sql`UPDATE personal_github_delegations SET status = 'revoked', credentials = NULL, revoked_at = now(), updated_at = now()
+    WHERE principal_id = ${id} AND status <> 'revoked'`;
   await sql`DELETE FROM scoped_grants WHERE principal_id = ${id}`;
   await sql`DELETE FROM users WHERE id = ${id}`;
 }
