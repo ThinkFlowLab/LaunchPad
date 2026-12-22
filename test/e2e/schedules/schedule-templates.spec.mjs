@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { channelFixture, privateChat, registerDestination } from '../../fixtures/channel-fixture.mjs';
-import { openScheduleTimeRules, openScheduleIdentity, openSubscriptionAdvanced } from '../helpers/open-schedule-folds.mjs';
+import { editPlan, scheduleButton, openScheduleTimeRules, openScheduleIdentity, openSubscriptionAdvanced } from '../helpers/open-schedule-folds.mjs';
 import { copyGet } from '../../fixtures/identity-copies.mjs';
 
 async function environment() {
@@ -16,6 +16,7 @@ async function login(page, f) {
   await page.getByLabel('用户名', { exact: true }).fill('administrator');
   await page.getByLabel('密码', { exact: true }).fill(f.password);
   await page.getByRole('button', { name: '登录', exact: true }).click();
+  await scheduleButton(page, '新建计划').click();
   await expect(page.getByTestId('schedule-templates')).toBeVisible();
 }
 
@@ -27,7 +28,7 @@ test('#572 #1027 可用模板创建项目定时任务和失败时通知，没有
     await page.setViewportSize({ width: 1440, height: 1100 });
     await login(page, f);
     await expect(page.getByRole('button', { name: '使用项目定时任务模板', exact: true })).toBeVisible();
-    await expect(page.getByRole('button', { name: '使用失败时通知模板', exact: true })).toBeVisible();
+    await expect(scheduleButton(page, '使用失败时通知模板')).toHaveCount(0);
     // #1027: a project no longer sends a scheduled report to Feishu, so there is no daily digest template or destination.
     await expect(page.getByRole('button', { name: '使用每日摘要模板', exact: true })).toHaveCount(0);
     await expect(page.getByLabel('计划目的地', { exact: true })).toHaveCount(0);
@@ -37,10 +38,8 @@ test('#572 #1027 可用模板创建项目定时任务和失败时通知，没有
     await expect(page.getByLabel('计划时区', { exact: true })).toBeHidden();
     await expect(page.getByLabel('执行身份类型', { exact: true })).toBeHidden();
     await expect(page.getByLabel('有效期开始', { exact: true })).toBeHidden();
-    await expect(page.getByLabel('聚合窗口分钟', { exact: true })).toBeHidden();
-    await expect(page.getByLabel('订阅时区', { exact: true })).toBeHidden();
-    await expect(page.getByLabel('静默开始', { exact: true })).toBeHidden();
-
+    await openScheduleTimeRules(page);
+    await openScheduleIdentity(page);
     await page.getByRole('button', { name: '使用项目定时任务模板', exact: true }).click();
     await expect(page.getByLabel('计划名称', { exact: true })).toHaveValue('项目定时任务');
     await expect(page.getByLabel('常用触发时间', { exact: true })).toHaveValue('0 9 * * *');
@@ -55,6 +54,10 @@ test('#572 #1027 可用模板创建项目定时任务和失败时通知，没有
     expect(spec.destination_id).toBeUndefined();
     expect(spec.cron).toBe('0 18 * * *');
 
+    await scheduleButton(page,'飞书通知').click();
+    await scheduleButton(page,'新建订阅').click();
+    for(const label of ['聚合窗口分钟','订阅时区','静默开始']) await expect(page.getByLabel(label,{exact:true})).toBeHidden();
+    await openSubscriptionAdvanced(page);
     await page.getByRole('button', { name: '使用失败时通知模板', exact: true }).click();
     await expect(page.getByLabel('订阅名称', { exact: true })).toHaveValue('失败时通知');
     await expect(page.getByRole('checkbox', { name: '任务失败', exact: true })).toBeChecked();
@@ -68,16 +71,8 @@ test('#572 #1027 可用模板创建项目定时任务和失败时通知，没有
     expect(subSpec.events).toEqual(expect.arrayContaining(['task.failed', 'ci.failed']));
     expect(subSpec.events).not.toContain('ci.recovered');
 
-    await openScheduleTimeRules(page);
-    await openScheduleIdentity(page);
-    await openSubscriptionAdvanced(page);
-    await expect(page.getByLabel('Cron 表达式', { exact: true })).toBeVisible();
-    await expect(page.getByLabel('执行身份类型', { exact: true })).toBeVisible();
-    await expect(page.getByLabel('订阅时区', { exact: true })).toBeVisible();
-
-    await page.getByTestId('schedule-time-rules').evaluate(el => { el.open = false; });
-    await page.getByTestId('schedule-identity-fold').evaluate(el => { el.open = false; });
-    await page.getByTestId('subscription-advanced').evaluate(el => { el.open = false; });
+    await scheduleButton(page,'定时任务').click();
+    await scheduleButton(page,'新建计划').click();
     await page.setViewportSize({ width: 390, height: 844 });
     await page.evaluate(() => window.scrollTo(0, 0));
     await expect(page.getByTestId('schedule-templates')).toBeVisible();
@@ -97,13 +92,16 @@ test('已下线固定定时触发 workflow 模板，常用模板区提示使用�
     await expect(page.getByRole('button', { name: '使用定时触发 workflow 模板', exact: true })).toHaveCount(0);
     await expect(page.getByTestId('schedule-templates')).toContainText('定时 Actions 延迟兜底触发');
     await expect(page.getByTestId('schedule-templates')).toContainText('无需新建项目定时任务');
-    await expect(page.getByTestId('actions-schedule-guard-section')).toBeVisible();
+    await expect(page.getByTestId('actions-schedule-guard-section')).toBeHidden();
     await expect(page.evaluate(() => document.documentElement.scrollWidth)).resolves.toBeLessThanOrEqual(1440);
 
     await page.setViewportSize({ width: 390, height: 844 });
     await page.evaluate(() => { document.activeElement?.blur?.(); window.scrollTo(0, 0); });
     await expect(page.getByTestId('schedule-templates')).toBeVisible();
     await expect(page.getByTestId('schedule-templates')).toContainText('定时 Actions 延迟兜底触发');
+    await scheduleButton(page,'关闭').click();
+    await scheduleButton(page,'Actions 兜底').click();
+    await expect(page.getByTestId('actions-schedule-guard-section')).toBeVisible();
     await expect(page.evaluate(() => document.documentElement.scrollWidth)).resolves.toBeLessThanOrEqual(390);
   } finally { await f.close(); }
 });
@@ -111,7 +109,6 @@ test('已下线固定定时触发 workflow 模板，常用模板区提示使用�
 test('#905 可用模板创建项目定时任务，并在桌面与窄屏上看到要做什么和权限三态', async ({ page }) => {
   test.setTimeout(90000);
   const f = await environment();
-  const out893 = '.tmp/schedule-templates-893';
   try {
     await page.setViewportSize({ width: 1440, height: 1100 });
     await login(page, f);
@@ -137,11 +134,11 @@ test('#905 可用模板创建项目定时任务，并在桌面与窄屏上看到
     expect(spec.parameters.file_issues).toBe(true);
 
     await page.setViewportSize({ width: 390, height: 844 });
-    await page.getByLabel('编辑计划', { exact: true }).selectOption(plan.id);
+    await editPlan(page, plan.id);
     await expect(page.getByRole('combobox', { name: '创建 Issue 的权限', exact: true })).toHaveValue('allow');
     await page.evaluate(() => window.scrollTo(0, 0));
-    await expect(page.getByTestId('schedule-templates')).toBeVisible();
-    await expect(page.getByRole('button', { name: '使用项目定时任务模板', exact: true })).toBeVisible();
+    await expect(page.getByTestId('schedule-templates')).toBeHidden();
+    await expect(page.getByRole('button', { name: '使用项目定时任务模板', exact: true })).toBeHidden();
     await expect(page.evaluate(() => document.documentElement.scrollWidth)).resolves.toBeLessThanOrEqual(390);
   } finally { await f.close(); }
 });
@@ -163,24 +160,24 @@ test('#905 未设置的 file_issues 原样保存，允许与拒绝可以往返',
     await expect.poll(async () => (await f.h.store.pg.sql`SELECT count(*)::int n FROM schedules`)[0].n).toBe(1);
     expect(savedSpec().parameters.file_issues).toBeUndefined();
     const planId = copyGet(f.h.store, 'SELECT id FROM schedules').id;
-    await page.getByLabel('编辑计划', { exact: true }).selectOption(planId);
+    await editPlan(page, planId);
     await expect(page.getByRole('combobox', { name: '创建 Issue 的权限', exact: true })).toHaveValue('inherit');
     await page.getByRole('button', { name: '保存计划', exact: true }).click();
     await expect.poll(async () => (await f.h.store.pg.sql`SELECT revision FROM schedules`)[0].revision).toBe(2);
     expect(savedSpec().parameters.file_issues).toBeUndefined();
 
-    await page.getByLabel('编辑计划', { exact: true }).selectOption(planId);
+    await editPlan(page, planId);
     await page.getByRole('combobox', { name: '创建 Issue 的权限', exact: true }).selectOption('allow');
     await page.getByRole('button', { name: '保存计划', exact: true }).click();
     await expect.poll(() => savedSpec().parameters.file_issues).toBe(true);
 
-    await page.getByLabel('编辑计划', { exact: true }).selectOption(planId);
+    await editPlan(page, planId);
     await expect(page.getByRole('combobox', { name: '创建 Issue 的权限', exact: true })).toHaveValue('allow');
     await page.getByRole('combobox', { name: '创建 Issue 的权限', exact: true }).selectOption('deny');
     await page.getByRole('button', { name: '保存计划', exact: true }).click();
     await expect.poll(() => savedSpec().parameters.file_issues).toBe(false);
 
-    await page.getByLabel('编辑计划', { exact: true }).selectOption(planId);
+    await editPlan(page, planId);
     await expect(page.getByRole('combobox', { name: '创建 Issue 的权限', exact: true })).toHaveValue('deny');
     await page.getByRole('combobox', { name: '创建 Issue 的权限', exact: true }).selectOption('allow');
     await page.getByRole('button', { name: '保存计划', exact: true }).click();

@@ -241,9 +241,13 @@ test('#886 计划预览与事件订阅预览都有角色，名字不再挂在 ge
     await page.getByLabel('用户名', { exact: true }).fill('administrator');
     await page.getByLabel('密码', { exact: true }).fill(f.password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
-    await expect(page.getByLabel('订阅名称', { exact: true })).toBeEnabled();
-    // Each preview answers to its name as a group, so the name is announced and the axe rule is satisfied.
+    await page.getByRole('button', { name:'新建计划', exact:true }).click();
     await expect(page.getByRole('group', { name: '计划预览', exact: true })).toHaveCount(1);
+    expect(await unnamedGenerics(page)).toEqual([]);
+    await page.keyboard.press('Escape');
+    await page.getByRole('button', { name:'飞书通知', exact:true }).click();
+    await page.getByRole('button', { name:'新建订阅', exact:true }).click();
+    await expect(page.getByLabel('订阅名称', { exact: true })).toBeEnabled();
     await expect(page.getByRole('group', { name: '事件订阅时间预览', exact: true })).toHaveCount(1);
     expect(await unnamedGenerics(page)).toEqual([]);
     // The subscription preview keeps naming the times it computes, through the same box.

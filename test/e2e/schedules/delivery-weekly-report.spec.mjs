@@ -59,7 +59,9 @@ test('admin enables project delivery weekly report, simulated Monday 09:00 queue
   page.on('pageerror', e => errors.push(e.message));
   try {
     await login(page, f);
+    await page.getByRole('button', { name:'飞书通知', exact:true }).click();
     const panel = page.getByTestId('delivery-weekly-report-panel');
+    await panel.getByRole('button', { name:'周报设置与记录' }).click();
     await expect(panel).toBeVisible();
     await expect(panel.getByTestId('delivery-weekly-report-target-status')).toContainText('尚未选择');
     const groupSelect = panel.getByTestId('delivery-weekly-report-group');
@@ -86,6 +88,7 @@ test('admin enables project delivery weekly report, simulated Monday 09:00 queue
     for (const secret of ['TOP-SECRET-PR-TITLE', 'top-secret-author', 'SECRET-PATH', 'private.ts']) expect(content).not.toContain(secret);
     await f.weekly.tick();
     await page.getByTestId('delivery-weekly-report-refresh').click();
+    await panel.getByRole('button', { name:'周报设置与记录' }).click();
     const run = panel.getByTestId('delivery-weekly-report-run').first();
     await expect(run).toHaveAttribute('data-state', 'sent');
     await expect(run).toContainText('已发送');
@@ -107,12 +110,15 @@ test('disabled binding shows blocked reason on send_now, and a tasks.read user d
     expect(saved.value.state).toBe('succeeded');
     await seed(f.h.store, 'UPDATE channel_service_bindings SET enabled=0 WHERE id=?', f.bindingId);
     await login(page, f);
+    await page.getByRole('button', { name:'飞书通知', exact:true }).click();
     const panel = page.getByTestId('delivery-weekly-report-panel');
+    await panel.getByRole('button', { name:'周报设置与记录' }).click();
     await expect(panel).toBeVisible();
     await expect(panel.getByTestId('delivery-weekly-report-target-status')).toContainText('阻塞');
     await expect(panel.getByTestId('delivery-weekly-report-target-status')).toContainText('绑定已失效');
     await panel.getByTestId('delivery-weekly-report-send-now').click();
     await expect.poll(async () => (await f.h.store.pg.sql`SELECT state FROM delivery_weekly_report_runs WHERE repository_id='101' AND period_key='2026-12-21'`)[0]?.state).toBe('blocked');
+    await panel.getByRole('button', { name:'周报设置与记录' }).click();
     const run = panel.getByTestId('delivery-weekly-report-run').first();
     await expect(run).toHaveAttribute('data-state', 'blocked');
     await expect(run).toContainText('已阻止');

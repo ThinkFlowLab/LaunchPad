@@ -149,10 +149,22 @@ function renderScheduleRecords(host, { project, read, invalidate }) {
       status.textContent='本次读取失败，最新状态未知'+(records.length ? '；保留上次读取的 '+records.length+' 条。读取于 '+at(observedAt)+'。' : '。')+' '+readErrorText(error)+'。';
     } finally { if (live() && request===generation) { loading=false; draw(); } }
   }
-  for (const [key,label] of Object.entries(labels)) tabs.append(button(label,()=>{
-    if (!live()) return; ++generation; loading=false; operation=key; records=[]; next=null; void load(false);
-  },'quiet'));
+  function select(key) {
+    if (!live()) return;
+    ++generation;
+    loading = false;
+    if (operation !== key) { records = []; next = null; }
+    operation = key;
+    for (const tab of tabs.querySelectorAll('[data-operation]')) tab.setAttribute('aria-pressed', String(tab.dataset.operation === key));
+    void load(false);
+  }
+  for (const [key,label] of Object.entries(labels)) {
+    const tab = button(label, () => select(key));
+    tab.dataset.operation = key;
+    tabs.append(tab);
+  }
   tabs.append(button('重新读取当前记录',()=>load(false),'quiet'));
   pending.update = () => { if (live()) { showReceipt(); draw(); } };
   showReceipt();
+  return { select, pending: !!pending.envelope };
 }

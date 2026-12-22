@@ -24,7 +24,8 @@ async function environment() {
 }
 async function login(page,f){
   await page.goto(f.h.admin+'/#/projects/101/schedules');await page.getByLabel('用户名',{exact:true}).fill('administrator');await page.getByLabel('密码',{exact:true}).fill(f.password);await page.getByRole('button',{name:'登录',exact:true}).click();
-  await page.getByRole('button',{name:'查看通知及失败队列',exact:true}).click();
+  await page.getByRole('button',{name:'飞书通知',exact:true}).click();
+  await page.getByRole('button',{name:'发送记录',exact:true}).click();
   await expect(page.locator('.schedule-record')).toHaveCount(1);
 }
 const card=page=>page.locator('.schedule-record').first();
@@ -69,6 +70,7 @@ test('a confirmed reply arriving after a scope switch unlocks the reopened origi
     await seed(f.h.store, "update notification_outbox set state='dead' where id=?",f.delivery.id);await login(page,f);await card(page).locator(':scope > summary').click();
     await page.route('**/api/management/commands',async route=>{if(route.request().postDataJSON().operation!=='notification.retry'){await route.continue();return;}commands++;const response=await route.fetch();entered();await gate;await route.fulfill({response});});
     await page.getByRole('button',{name:'人工补发 '+f.delivery.id.slice(0,12),exact:true}).click();await page.getByRole('button',{name:'确认人工补发',exact:true}).click();await seen;
+    await page.keyboard.press('Escape');
     await switchConsoleProject(page, '102');await expect(page.getByLabel('通知补发确认记录')).toBeEmpty();
     await switchConsoleProject(page, '101');
     await expect(page.getByRole('button',{name:'核对同一次通知补发',exact:true})).toBeDisabled();release();

@@ -70,11 +70,9 @@ function renderDeliveryWeeklyReport(panel, ctx) {
   const draw = () => {
     if (!active()) return;
     host.replaceChildren();
-    host.append(
-      element('h3', '交付周报（飞书）'),
-      note('按配置的周期从公开看板同一脱敏交付效能投影生成固定中文周报，经控制面现有飞书投递通道发送到一个已绑定且可读取本项目的群。不调用模型、不读取 PR/Issue 明细；消息只含汇总计数/比率与近 12 周趋势摘要。默认关闭。'),
-    );
-
+    const bar = element('div', '', 'schedule-toolbar');
+    bar.append(element('strong', '交付周报（飞书）'));
+    host.append(bar);
     if (loadErr) {
       host.append(note('读取交付周报配置失败：' + loadErr), button('重试读取', () => void load(), 'quiet'));
       return;
@@ -106,7 +104,10 @@ function renderDeliveryWeeklyReport(panel, ctx) {
     if (settings.chat_id && target.available === false) {
       factBox.append(element('p', `阻塞：${dwrErrorText(target.error_code || 'delivery_weekly_report_binding_unavailable')}。请重新选择可用的已绑定群并保存。`, 'dwr-alert dwr-alert-danger'));
     }
-    host.append(factBox);
+    const detail = element('div', '', 'dwr-detail');
+    detail.append(factBox);
+    bar.append(note(settings.enabled ? factRows[1][1] : '已关闭'));
+    if (settings.chat_id && target.available === false) host.append(element('p', factRows[0][1], 'dwr-alert dwr-alert-danger'));
 
     // Settings form.
     const form = element('form', '', 'dwr-form');
@@ -243,8 +244,8 @@ function renderDeliveryWeeklyReport(panel, ctx) {
       formErr,
       element('div', '', 'actions'),
     );
-    form.lastElementChild.append(saveBtn, sendNowBtn, refreshBtn);
-    host.append(form);
+    form.lastElementChild.append(saveBtn, sendNowBtn);
+    detail.append(form);
 
     // Recent runs.
     const runBox = element('div', '', 'dwr-records');
@@ -267,7 +268,9 @@ function renderDeliveryWeeklyReport(panel, ctx) {
     if (!data.worker_available) {
       runBox.append(note('周报后台任务未就绪，手动发送此时不可用。'));
     }
-    host.append(runBox);
+    detail.append(runBox);
+    const show = scheduleDrawer(host, '交付周报（飞书）', detail, { discard:true });
+    bar.append(refreshBtn, button('周报设置与记录', show));
   };
 
   void load();

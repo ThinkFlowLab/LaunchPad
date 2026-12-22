@@ -396,6 +396,7 @@ test('repository overview renders 6-dim SVG radar with unknown axis, supports go
     // 7. Schedules page quick template for overview_caretaking
     await page.setViewportSize({ width: 1440, height: 920 });
     await page.goto(h.admin + '/#/projects/101/schedules');
+    await page.getByRole('button', { name:'新建计划', exact:true }).click();
     await expect(page.getByTestId('schedule-templates')).toBeVisible();
     await page.getByRole('button', { name: '使用仓库概览看护模板', exact: true }).click();
     await expect(page.getByLabel('执行模式', { exact: true })).toHaveValue('overview_caretaking');

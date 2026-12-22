@@ -96,6 +96,7 @@ function loadGuardModule() {
     timestamp(value) { return String(value); },
     readErrorText(err) { return err?.message || String(err); },
   });
+  new Script(readFileSync(new URL('../../../static/schedules.js', import.meta.url),'utf8')).runInContext(ctx);
   new Script(src, { filename: 'static/actions-schedule-guard.js' }).runInContext(ctx);
   return ctx;
 }

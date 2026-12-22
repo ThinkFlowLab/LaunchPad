@@ -113,7 +113,7 @@ function renderEventTriggerEditor(panel, ctx) {
   let triggersData = null;
   let runsData = null;
   let boardRules = [];
-  let selectedId = '';
+  const filters = {};
   let editing = null;
   let flash = '';
   let loadErr = '';
@@ -215,10 +215,7 @@ function renderEventTriggerEditor(panel, ctx) {
   const draw = () => {
     if (!active()) return;
     host.replaceChildren();
-    host.append(
-      element('h3', '事件触发 AI 任务（Event-Triggered Tasks）'),
-      note('当 GitHub Actions Workflow / Job 完成（支持 success/failure 结论与分支通配符）或公开看板 OIDC 数据上传后，自动拉起项目 AI 分析任务；支持防自递归、冷却、每日预算、受控 workflow_dispatch 白名单与受窄看板数据回写。'),
-    );
+    host.className = 'event-trigger-panel schedule-surface';
     if (flash) host.append(note(flash));
     if (loadErr) {
       host.append(note('加载事件触发器失败：' + loadErr), button('重试加载', () => void load(), 'quiet'));
@@ -229,14 +226,16 @@ function renderEventTriggerEditor(panel, ctx) {
     const runs = runsData?.runs || [];
     const preflight = triggersData?.preflight || null;
     const preflightWarnings = Array.isArray(preflight?.warnings) ? preflight.warnings : [];
-    const bar = element('div', '', 'actions');
+    const table = scheduleList(['规则名称', '触发条件', 'AI 任务'], { active:'启用中', paused:'已暂停' }, filters);
+    const bar = element('div', '', 'schedule-toolbar');
     const newBtn = button('新建事件触发器', () => {
-      selectedId = '';
       editing = makeDraft(null);
       draw();
     });
     newBtn.disabled = busy();
-    bar.append(newBtn, button('刷新触发器', () => void load(), 'quiet'));
+    const recBox = element('div', '', 'schedule-records');
+    const showRuns = scheduleDrawer(host, '触发记录', recBox);
+    bar.append(table.filter, button('触发记录', showRuns), newBtn);
     host.append(bar);
 
     if (preflightWarnings.length) {
@@ -254,18 +253,11 @@ function renderEventTriggerEditor(panel, ctx) {
     if (!triggers.length && !editing) {
       host.append(note('当前尚未配置项目事件触发器。可点击「新建事件触发器」配置 CI 完成后自动诊断并回写公开看板的无人值守闭环。'));
     } else if (triggers.length) {
-      const list = element('div', '', 'schedule-list');
       for (const item of triggers) {
         const spec = item.spec || {};
-        const row = element('div', '', 'schedule-item');
-        row.dataset.triggerId = item.id;
-        const head = element('div', '', 'actions');
-        head.append(
-          element('strong', item.name),
-          element('span', item.state === 'active' ? '运行中' : '已暂停', 'badge'),
-          ...(spec.filter_script ? [element('span', '筛选脚本', 'badge')] : []),
-          element('span', eventTriggerTypeLabels[spec.event] || spec.event, 'muted'),
-        );
+        const title = element('div', '', 'schedule-name');
+        title.append(element('strong', item.name));
+        if (spec.filter_script) title.append(element('span', '筛选脚本', 'badge'));
         const f = spec.filters || {};
         const filterSummary = spec.event === 'board_data.uploaded'
           ? [f.path_prefix ? `目录前缀 ${f.path_prefix}/` : '全部路径', `来源 ${(f.sources || ['oidc']).join('/')}`].join(' · ')
@@ -276,20 +268,13 @@ function renderEventTriggerEditor(panel, ctx) {
               f.conclusions?.length ? `结论: ${f.conclusions.join('/')}` : '',
               f.trigger_events?.length ? `来源事件: ${f.trigger_events.join('/')}` : '',
             ].filter(Boolean).join(' · ');
-        const g = spec.guardrails || {};
+        const trigger = element('div', eventTriggerTypeLabels[spec.event] || spec.event);
+        trigger.append(note(filterSummary));
         const writes = spec.task?.writes || [];
-        const meta = [
-          filterSummary,
-          spec.filter_script ? `脚本错误日限: ${spec.max_script_error_escalations_per_day ?? 5}` : '',
-          spec.task?.target_mode === 'pull_request' ? '目标: 关联 PR' : '',
-          `防自递归: ${g.exclude_bot_dispatched !== false ? '开' : '关'}`,
-          `冷却: ${Math.round((g.cooldown_ms ?? 0) / 1000)}s`,
-          `日限: ${g.max_runs_per_day ?? 20}`,
-          writes.length ? `授权写入: ${writes.join(', ')}` : '只读报告',
-        ].filter(Boolean).join(' | ');
+        const task = element('div', writes.length ? '授权写入: ' + writes.join('、') : '只读报告');
+        if (spec.task?.target_mode === 'pull_request') task.append(note('目标: 关联 PR'));
         const acts = element('div', '', 'actions');
         const editBtn = button('编辑', () => {
-          selectedId = item.id;
           editing = makeDraft(item);
           draw();
         }, 'quiet');
@@ -308,25 +293,28 @@ function renderEventTriggerEditor(panel, ctx) {
         editBtn.disabled = busy();
         toggleBtn.disabled = busy();
         delBtn.disabled = busy();
-        acts.append(editBtn, toggleBtn, delBtn);
-        row.append(head, element('p', meta, 'muted'));
+        acts.append(editBtn, scheduleMore(item.name, toggleBtn, delBtn));
+        const row = table.add(item.name, item.state, [title,trigger,task], acts);
+        row.dataset.triggerId = item.id;
         if (item.latest_run) {
           const lr = item.latest_run;
           const label = eventTriggerRunStatusLabels[lr.status] || lr.status;
           const linePart = lr.script_error_line != null ? ` · 第 ${lr.script_error_line} 行` : '';
           const scriptPart = lr.script_decision ? ` · 脚本:${lr.script_decision}` : '';
-          row.append(element('p', `最近记录：${label}${scriptPart}${linePart}${lr.reason ? `（${lr.reason}）` : ''} · ${lr.created_at ? timestamp(lr.created_at) : ''}`, 'muted'));
+          title.append(element('p', `最近记录：${label}${scriptPart}${linePart}${lr.reason ? `（${lr.reason}）` : ''} · ${lr.created_at ? timestamp(lr.created_at) : ''}`, 'muted'));
         }
-        row.append(acts);
-        list.append(row);
       }
-      host.append(list);
+      table.update();
+      host.append(table.list);
     }
+    const foot = element('div', '', 'schedule-links');
+    foot.append(note('事件触发 AI 任务。只需发送消息时，请使用「飞书通知」。'), button('刷新触发器', () => void load()));
+    host.append(foot);
 
     if (editing) {
       const form = element('form', '', 'schedule-form');
       form.setAttribute('data-testid', 'event-trigger-form');
-      form.append(element('h4', editing.id ? `编辑事件触发器（${editing.name}）` : '新建事件触发器'));
+      const caption = editing.id ? `编辑事件触发器（${editing.name}）` : '新建事件触发器';
       const errNote = element('p', '', 'error');
 
       const nameIn = document.createElement('input');
@@ -730,7 +718,7 @@ function renderEventTriggerEditor(panel, ctx) {
 
       const saveBtn = button(editing.id ? '保存修改' : '创建事件触发器', null);
       saveBtn.type = 'submit';
-      const cancelBtn = button('取消', () => { editing = null; draw(); }, 'quiet');
+      const cancelBtn = button('取消', () => form.closest('dialog').querySelector('.schedule-close').click(), 'quiet');
       cancelBtn.type = 'button';
 
       form.onsubmit = e => {
@@ -777,7 +765,6 @@ function renderEventTriggerEditor(panel, ctx) {
           },
           task: taskSpec,
         };
-        editing = null;
         void command('event_trigger.save', args, triggersData?.revision);
       };
 
@@ -790,27 +777,24 @@ function renderEventTriggerEditor(panel, ctx) {
         jobRow,
         trigEvRow,
         boardEvGroup,
-        scriptSection,
-        wrap('排除本平台任务发起的 workflow_dispatch（防自递归，不拦截定时兜底补触发）', excludeBotCb),
-        wrap('冷却时间（毫秒）', cooldownIn),
-        wrap('每日最多触发次数', budgetIn),
-        wrap('单规则最大并发任务数', concIn),
-        wrap('并发重叠策略', overlapSel),
+        scheduleFold('筛选脚本与试跑', scriptSection),
+        scheduleFold('防重复与运行限制',
+          wrap('排除本平台任务发起的 workflow_dispatch（防自递归，不拦截定时兜底补触发）', excludeBotCb),
+          wrap('冷却时间（毫秒）', cooldownIn),
+          wrap('每日最多触发次数', budgetIn),
+          wrap('单规则最大并发任务数', concIn),
+          wrap('并发重叠策略', overlapSel)),
         targetModeRow,
         targetBranchRow,
         wrap('AI 分析任务指令', instIn),
-        element('strong', '受控写入权限（最小权限，从不授予 pull_request）'),
-        writesBox,
-        wdGroup,
-        bdGroup,
+        scheduleFold('受控写入权限' + (editing.writes.length ? ' · ' + editing.writes.join('、') : ''), writesBox, wdGroup, bdGroup),
         errNote,
-        (() => { const a = element('div', '', 'actions'); a.append(saveBtn, cancelBtn); return a; })(),
+        (() => { const a = element('div', '', 'schedule-footer'); a.append(cancelBtn, saveBtn); return a; })(),
       );
-      host.append(form);
+      scheduleDrawer(host, caption, form, { discard:true, close: () => { editing = null; draw(); } })();
     }
 
     if (runs.length) {
-      const recBox = element('div', '', 'schedule-records');
       recBox.append(element('h4', `最近事件触发记录（近 ${runs.length} 条）`));
       for (const run of runs.slice(0, 12)) {
         const line = element('p', '', 'muted');
@@ -826,8 +810,7 @@ function renderEventTriggerEditor(panel, ctx) {
         }
         recBox.append(line);
       }
-      host.append(recBox);
-    }
+    } else recBox.append(note('暂无事件触发记录。'));
   };
 
   void load();

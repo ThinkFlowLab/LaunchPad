@@ -6,7 +6,7 @@ const settle = () => new Promise(resolve => setTimeout(resolve, 25));
 const textOf = node => [node.textContent, ...(node.children || []).flatMap(textOf)].join(' ');
 
 test('event triggers UI renders triggers, guardrails, and run ledger with #/tasks/:id links', async () => {
-  const page = loadConsole(['static/app.js', 'static/views.js', 'static/project.js', 'static/event-triggers.js'], (method, path) => {
+  const page = loadConsole(['static/app.js', 'static/views.js', 'static/project.js', 'static/schedules.js', 'static/event-triggers.js'], (method, path) => {
     if (method === 'GET' && path === '/api/repositories/101/board/task-data-rules') {
       return [200, { rules: [{ id: 'btdr_1', name: 'GAIA AI', path_prefix: 'gaia-analysis' }] }];
     }
@@ -62,7 +62,7 @@ test('event triggers UI renders triggers, guardrails, and run ledger with #/task
 });
 
 test('event triggers UI renders webhook preflight warnings and live editor warning for unsubscribed workflow_job', async () => {
-  const page = loadConsole(['static/app.js', 'static/views.js', 'static/project.js', 'static/event-triggers.js'], (method, path) => {
+  const page = loadConsole(['static/app.js', 'static/views.js', 'static/project.js', 'static/schedules.js', 'static/event-triggers.js'], (method, path) => {
     if (method === 'GET' && path === '/api/repositories/101/board/task-data-rules') {
       return [200, { rules: [] }];
     }
@@ -126,7 +126,7 @@ test('event triggers UI renders webhook preflight warnings and live editor warni
     };
     const newBtn = find(host, e => e.tagName === 'BUTTON' && e.textContent === '新建事件触发器');
     newBtn.click();
-    const sel = find(host, e => e.tagName === 'SELECT');
+    const sel = find(find(host, e => e.tagName === 'FORM'), e => e.tagName === 'SELECT');
     const warn = find(host, e => e.getAttribute && e.getAttribute('data-testid') === 'event-trigger-form-webhook-warning');
     const initialHidden = warn.hidden;
     sel.value = 'workflow_job';
@@ -145,7 +145,7 @@ test('event triggers UI renders webhook preflight warnings and live editor warni
 });
 
 test('event triggers UI supports pull_request target_mode, review write, and skipped_no_pr run status', async () => {
-  const page = loadConsole(['static/app.js', 'static/views.js', 'static/project.js', 'static/event-triggers.js'], (method, path) => {
+  const page = loadConsole(['static/app.js', 'static/views.js', 'static/project.js', 'static/schedules.js', 'static/event-triggers.js'], (method, path) => {
     if (method === 'GET' && path === '/api/repositories/101/board/task-data-rules') return [200, { rules: [] }];
     return [200, {}];
   });
@@ -215,7 +215,7 @@ test('event triggers UI supports pull_request target_mode, review write, and ski
 test('event triggers UI supports filter_script editor, Schema viewer, 7-day four-state dry-run, and script skip statuses', async () => {
   let fetchedSchemaUrl = '';
   let previewArgs = null;
-  const page = loadConsole(['static/app.js', 'static/views.js', 'static/project.js', 'static/event-triggers.js'], (method, path) => {
+  const page = loadConsole(['static/app.js', 'static/views.js', 'static/project.js', 'static/schedules.js', 'static/event-triggers.js'], (method, path) => {
     if (method === 'GET' && path === '/api/repositories/101/board/task-data-rules') return [200, { rules: [] }];
     if (method === 'GET' && path.startsWith('/api/events/schemas')) {
       fetchedSchemaUrl = path;

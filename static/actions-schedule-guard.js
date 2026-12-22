@@ -184,11 +184,7 @@ function renderActionsScheduleGuard(panel, ctx) {
   const draw = () => {
     if (!active()) return;
     host.replaceChildren();
-    host.append(
-      element('h3', '定时 Actions 延迟兜底触发'),
-      note('自动从可信默认分支扫描 .github/workflows/*.yml 中声明了 on.schedule（UTC Cron）的工作流。超过宽限期未见该周期 schedule 运行且实时确认无进行中或已成功运行时，由控制面确定性调用无参 workflow_dispatch 补触发（零 AI 成本，仅需项目权限上限至少「可提 Issue」及 App 具备 actions: write）；对必填 inputs 缺默认值或 schedule 与无参 workflow_dispatch 触发的 job 条件不一致的工作流会自动跳过防误触发，在 GitHub 上已停用的工作流不补触发、重新启用后下次扫描自动恢复；补触发运行可正常衔接下游事件触发 AI 分析与看板更新，迟到的重复 schedule 运行会先实时核验补触发 run 状态再安全取消，绝不双杀或误杀。'),
-    );
-
+    host.className = 'actions-schedule-guard-panel schedule-surface';
     if (loadErr) {
       host.append(note('读取定时 Actions 兜底状态失败：' + loadErr), button('重试读取', () => void load(), 'quiet'));
       return;
@@ -215,7 +211,7 @@ function renderActionsScheduleGuard(panel, ctx) {
       preflight.ready_for_dispatch ? '前置就绪' : (preflight.guard_enabled === false ? '已关闭' : '待补齐前置条件'),
       preflight.ready_for_dispatch ? 'status status-success' : (preflight.guard_enabled === false ? 'status' : 'status status-warning'),
     );
-    preflightHead.append(element('h4', '前置体检与默认分支扫描'), statusBadge);
+    preflightHead.append(element('h4', '前置体检与默认分支扫描'));
     preflightBox.append(
       preflightHead,
       facts([
@@ -228,14 +224,17 @@ function renderActionsScheduleGuard(panel, ctx) {
         ['最近扫描时间', scan.last_scanned_at ? timestamp(scan.last_scanned_at) : '尚未扫描'],
       ]),
     );
+    const alerts = element('div', '', 'event-trigger-alerts');
     for (const blocker of (preflight.blockers || [])) {
-      preflightBox.append(element('p', `阻塞：${blocker.message}`, 'asg-alert asg-alert-danger'));
+      alerts.append(element('p', `阻塞：${blocker.message}`, 'asg-alert asg-alert-danger'));
     }
     for (const warn of (preflight.warnings || [])) {
-      preflightBox.append(element('p', `提示：${warn.message}`, 'asg-alert asg-alert-warn'));
+      alerts.append(element('p', `提示：${warn.message}`, 'asg-alert asg-alert-warn'));
     }
-    const topGrid = element('div', '', 'asg-top-grid');
-    topGrid.append(preflightBox);
+    const toolbar = element('div', '', 'schedule-toolbar');
+    const recBox = element('div', '', 'asg-records');
+    recBox.setAttribute('data-testid', 'asg-records');
+    host.append(toolbar, alerts);
 
     // 2. Project-level controls form
     const form = element('form', '', 'asg-form');
@@ -285,7 +284,7 @@ function renderActionsScheduleGuard(panel, ctx) {
     refreshBtn.type = 'button';
 
     const formActions = element('div', '', 'actions');
-    formActions.append(saveBtn, scanBtn, refreshBtn);
+    formActions.append(saveBtn);
 
     form.onsubmit = e => {
       e.preventDefault();
@@ -321,36 +320,43 @@ function renderActionsScheduleGuard(panel, ctx) {
       formErr,
       formActions,
     );
-    topGrid.append(form);
-    host.append(topGrid);
+    const showConfig = scheduleDrawer(host, '定时 Actions 延迟兜底触发', form, { discard:true });
+    const showRecords = scheduleDrawer(host, '兜底记录', recBox);
+    const showChecks = scheduleDrawer(host, '前置体检', preflightBox);
+    toolbar.append(statusBadge, note(settings.enabled ? '已开启 · 宽限 ' + settings.grace_minutes + ' 分钟' : '已关闭'),
+      button('兜底记录', showRecords), button('兜底设置', showConfig, 'btn-primary'));
 
     // 3. Discovered scheduled workflows list
     const wfBox = element('div', '', 'asg-workflows');
     wfBox.setAttribute('data-testid', 'asg-workflows');
-    wfBox.append(
-      element('h4', `默认分支定时工作流清单（共 ${summary.total_workflows ?? workflows.length} 条）`),
+    const foot = element('div', '', 'schedule-links');
+    foot.append(
       note(`托管就绪 ${summary.ready_workflows ?? 0} 条 · 黑名单已排除 ${summary.excluded_workflows ?? 0} 条`
         + (summary.github_disabled_workflows ? ` · GitHub 上已停用 ${summary.github_disabled_workflows} 条` : '')
         + ` · 暂不可托管 ${summary.ineligible_workflows ?? 0} 条`),
     );
 
+    foot.append(button('前置体检', showChecks), scanBtn, refreshBtn);
     if (!workflows.length) {
       wfBox.append(note(
         scan.last_scanned_at
           ? '当前可信默认分支的 .github/workflows/*.yml 中未发现声明 on.schedule 的工作流。'
-          : '尚未完成默认分支扫描，可点击上方「立即扫描默认分支」发现定时工作流。',
+          : '尚未完成默认分支扫描，可点击「立即扫描默认分支」发现定时工作流。',
       ));
     } else {
       const grid = element('div', '', 'asg-workflow-list');
+      const columns = element('div', '', 'schedule-columns');
+      for (const label of ['工作流', '定时规则 · UTC', '最近周期', '托管状态', '操作']) columns.append(element('span', label));
+      grid.append(columns);
       for (const wf of workflows) {
         const card = element('article', '', 'asg-workflow-card');
         card.dataset.workflowPath = wf.workflow_path;
 
-        const head = element('div', '', 'asg-card-head');
+        const info = element('div', '', 'asg-card');
         const titleWrap = element('div', '', 'asg-wf-title');
         titleWrap.append(element('strong', wf.workflow_name || wf.workflow_basename), element('code', wf.workflow_path, 'asg-code'));
         const badgeInfo = asgReadinessLabels[wf.readiness] || { text: wf.readiness, cls: 'status' };
-        head.append(titleWrap, element('span', badgeInfo.text, badgeInfo.cls));
+
 
         const mismatchJobs = Array.isArray(wf.event_branch_mismatch_jobs) ? wf.event_branch_mismatch_jobs : [];
         const wdSummary = !wf.has_workflow_dispatch
@@ -366,8 +372,15 @@ function renderActionsScheduleGuard(panel, ctx) {
             + (wf.latest_dispatch.dispatch_run_id ? ` · run #${wf.latest_dispatch.dispatch_run_id}` : '')
           : '尚无周期记录';
 
-        card.append(
-          head,
+        const status = element('div', '', 'schedule-state');
+        status.append(element('span', badgeInfo.text, badgeInfo.cls));
+        const cron = element('div', '', 'schedule-cell');
+        cron.append(element('span','定时规则 · UTC','schedule-caption'), wf.crons?.join('；') || '无有效规则');
+        const latest = element('div', '', 'schedule-cell');
+        latest.append(element('span','最近周期','schedule-caption'),latestDispatchText);
+        const details = scheduleDrawer(card, wf.workflow_basename || wf.workflow_path, info);
+        card.append(titleWrap, cron, latest, status, button('查看', details));
+        info.append(
           note(wf.readiness_reason || ''),
           facts([
             ['UTC Cron', wf.crons?.length ? wf.crons.join('；') : (wf.invalid_crons?.length ? `无效：${wf.invalid_crons.join('；')}` : '无')],
@@ -401,7 +414,7 @@ function renderActionsScheduleGuard(panel, ctx) {
             );
             recList.append(details);
           }
-          card.append(recList);
+          info.append(recList);
         }
 
         const wfActions = element('div', '', 'actions');
@@ -419,17 +432,15 @@ function renderActionsScheduleGuard(panel, ctx) {
         toggleBtn.type = 'button';
         toggleBtn.disabled = busy();
         wfActions.append(toggleBtn);
-        card.append(wfActions);
+        info.append(wfActions);
         grid.append(card);
       }
       wfBox.append(grid);
     }
-    host.append(wfBox);
+    host.append(wfBox,foot);
 
     // 4. Recent fallback dispatches & late-cancel audit logs
     if (dispatches.length || cancels.length) {
-      const recBox = element('div', '', 'asg-records');
-      recBox.setAttribute('data-testid', 'asg-records');
       if (dispatches.length) {
         recBox.append(element('h4', `最近延迟兜底记录（近 ${dispatches.length} 条）`));
         for (const item of dispatches.slice(0, 12)) {
@@ -465,8 +476,7 @@ function renderActionsScheduleGuard(panel, ctx) {
           recBox.append(line);
         }
       }
-      host.append(recBox);
-    }
+    } else recBox.append(note('暂无兜底或迟到重复运行记录。'));
   };
 
   void load();
