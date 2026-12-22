@@ -619,10 +619,3 @@ html { scroll-padding-top: calc(var(--console-header) + 12px); }
 #console-sidebar .ai-sub .console-link { min-height: 34px; padding-block: var(--space-2); }
 #console-sidebar .ai-sub a[data-count]::after { content: attr(data-count); margin-left: auto; font-size: var(--font-size-1); padding: 1px 7px; border-radius: var(--radius-card); color: var(--color-brand); background: var(--color-brand-weak); }
 #console-sidebar .ai-sub a[aria-current][data-count]::after { background: var(--color-brand); color: var(--color-text-inverse); }
-
-
-/* #50 S2: collapsible technical details on settings/admin pages keep original engineering terms. */
-.technical-details { margin-top: var(--space-5); padding: var(--space-4); border: 1px solid var(--color-border); border-radius: var(--radius-3); background: var(--color-surface-alt); color: var(--color-text); font-size: var(--font-size-1); }
-.technical-details > summary { cursor: pointer; font-weight: 600; color: var(--color-text-muted); }
-.technical-details ul { margin: var(--space-3) 0 0; padding-left: var(--space-5); }
-.technical-details li, .technical-details p { overflow-wrap: anywhere; }

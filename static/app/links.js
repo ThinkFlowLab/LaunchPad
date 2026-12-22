@@ -31,29 +31,3 @@ function rewriteGithubAppInstallUrl(url, slug) {
     return out.href;
   } catch { return fallback || url; }
 }
-
-// #50 S2: normal UI copy uses plain terms; settings/admin pages keep the original engineering term inside a
-// collapsible Technical details block so operators can still match logs, docs and API fields.
-const technicalTermOriginals = [
-  ['项目接入', '安装档案', 'Connection'],
-  ['运行占用', '租约', 'Run lease'],
-  ['并发名额', '槽位', 'Concurrency slot'],
-  ['确认记录', '回执', 'Confirmation'],
-  ['权限上限', '能力上限', 'Permission limits'],
-];
-function technicalDetails(extra) {
-  const english = typeof currentLocale === 'function' && currentLocale() === 'en';
-  const details = element('details', '', 'technical-details');
-  details.dataset.testid = 'technical-details';
-  details.append(element('summary', english ? 'Technical details' : '技术详情（Technical details）'));
-  const list = element('ul', '');
-  const englishOriginals = ['installation archive', 'lease', 'slot', 'receipt', 'capability ceiling'];
-  technicalTermOriginals.forEach(([plain, original, term], index) => {
-    list.append(element('li', english
-      ? `${term} — original term: ${englishOriginals[index]}`
-      : `${plain}（${term}）· 原术语「${original}」`));
-  });
-  details.append(list);
-  if (extra) details.append(element('p', extra, 'muted'));
-  return details;
-}

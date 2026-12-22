@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { loadConsole } from '../../fixtures/console-page.mjs';
 
 const settle = () => new Promise(resolve => setTimeout(resolve, 25));
@@ -93,29 +94,121 @@ test('command palette groups follow the fixed order, cap each group at 5 and tot
   assert.deepEqual(res.unknown, []);
 });
 
-test('technical details keeps original engineering terms only inside a collapsible block while normal copy uses plain terms', () => {
-  const page = loadConsole(['static/app.js', 'static/views.js'], () => [200, {}]);
-  const res = JSON.parse(JSON.stringify(page.run(`(() => {
-    const details = technicalDetails();
-    return {
-      tag: details.tagName,
-      summary: details.children[0].textContent,
-      text: details.children[1].children.map(li => li.textContent).join(' '),
-      zhNav: i18nMessages['zh-CN']['settings.nav.installations'],
-      enNav: i18nMessages.en['settings.nav.installations'],
-      zhCeiling: i18nMessages['zh-CN']['taskCreate.error.capability_ceiling'],
-      enCeiling: i18nMessages.en['taskCreate.error.capability_ceiling'],
-      zhReceipt: i18nMessages['zh-CN']['taskCreate.receipt_aria'],
-    };
-  })()`)));
-  assert.equal(res.tag, 'DETAILS');
-  assert.equal(res.summary, '技术详情（Technical details）');
-  for (const original of ['安装档案', '租约', '槽位', '回执', '能力上限']) assert.ok(res.text.includes(original), original);
+test('plain-language labels stay intact while the glossary technical details block is removed from settings and receipt pages', async () => {
+  const scripts = [
+    'static/i18n.js',
+    'static/app.js',
+    'static/views.js',
+    'static/project.js',
+    'static/settings.js',
+    'static/management.js',
+    'static/workspace.js',
+    'static/release.js',
+    'static/knowledge.js',
+  ];
+  const page = loadConsole(scripts, (method, path) => {
+    if (path === '/api/repositories/101/manager') {
+      return [200, { manager: { prompt: { revision: 1 }, mention_names: [], events: { 'issue.labels': [], 'pull_request.labels': [] } } }];
+    }
+    if (path.startsWith('/api/tasks?')) return [200, { summary: { active: 0 }, tasks: [] }];
+    return [200, {}];
+  });
+  const res = JSON.parse(JSON.stringify(page.run(`(() => ({
+    technicalDetailsType: typeof technicalDetails,
+    technicalTermOriginalsType: typeof technicalTermOriginals,
+    zhNav: i18nMessages['zh-CN']['settings.nav.installations'],
+    enNav: i18nMessages.en['settings.nav.installations'],
+    zhCeiling: i18nMessages['zh-CN']['taskCreate.error.capability_ceiling'],
+    enCeiling: i18nMessages.en['taskCreate.error.capability_ceiling'],
+    zhReceipt: i18nMessages['zh-CN']['taskCreate.receipt_aria'],
+  }))()`)));
+  assert.equal(res.technicalDetailsType, 'undefined');
+  assert.equal(res.technicalTermOriginalsType, 'undefined');
   assert.equal(res.zhNav, '项目接入');
   assert.equal(res.enNav, 'Connections');
   assert.ok(res.zhCeiling.includes('权限上限'));
   assert.ok(res.enCeiling.includes('permission limits'));
   assert.equal(res.zhReceipt, '创建任务确认记录');
+
+  // Project settings keeps the real project-tech-info fold and no longer appends a technical-details glossary.
+  page.run(`
+    const nativeCreateElement = document.createElement;
+    document.createElement = tag => {
+      const el = nativeCreateElement(tag);
+      if (el.tagName === 'FORM') Object.defineProperty(el, 'elements', { get() {
+        const controls = el.querySelectorAll('input, select, textarea').filter(control => control.name);
+        const named = Object.assign([...controls], {});
+        for (const name of new Set(controls.map(control => control.name))) {
+          const radios = controls.filter(control => control.name === name && control.type === 'radio');
+          named[name] = radios.length ? { value: (radios.find(radio => radio.checked) || {}).value || '' } : controls.find(control => control.name === name);
+        }
+        return named;
+      } });
+      return el;
+    };
+    me = { id: 'u-admin', role: 'super_admin', csrf_token: 'csrf' };
+    current = {
+      id: '101',
+      section: 'basic',
+      canConfigure: true,
+      repository: { id: '101', full_name: 'acme/app', owner_id: '10', account_id: 'acc-1' },
+      account: { id: 'acc-1', name: 'bot-app' },
+      installed: { id: '101', owner_login: 'acme', installation_id: '9', installed: true },
+      policy: {
+        enabled: true,
+        capability_ceiling: 'review_only',
+        auto_merge_policy: 'disallow',
+        base_branch: 'main',
+        review_label: '',
+        development_label: 'ai:dev',
+        developing_label: '',
+        needs_human_label: '',
+      },
+      environment: { observation: { status: 'available', state: 'running' }, environment: { computer: { cpus: 2, memory_mb: 2048 } } },
+      rules: {},
+      models: [],
+    };
+  `);
+  const projectBodyNode = page.run("projectBody('basic')");
+  await settle();
+  assert.equal(byTestId(projectBodyNode, 'technical-details'), null);
+  assert.equal(projectBodyNode.querySelector('.technical-details'), null);
+  assert.ok(!textOf(projectBodyNode).includes('技术详情（Technical details）'));
+  assert.ok(byTestId(projectBodyNode, 'project-tech-info'));
+
+  // System settings no longer appends a technical-details glossary at the bottom of settings pages.
+  page.run(`
+    settingsCards.access = async () => [card('系统设置测试卡片')];
+    location.hash = '#/settings/access';
+    renderVersion = 1;
+  `);
+  await page.run('renderSettings(1)');
+  const settingsPanel = page.$('settings-panel');
+  assert.equal(byTestId(settingsPanel, 'technical-details'), null);
+  assert.equal(settingsPanel.querySelector('.technical-details'), null);
+  assert.ok(!textOf(settingsPanel).includes('技术详情（Technical details）'));
+
+  // Management receipt page no longer appends a technical-details glossary.
+  const receiptNodes = page.run(`managementReceiptBody({
+    id: 'cmd-1',
+    operation: 'task.create',
+    state: 'succeeded',
+    project_id: '101',
+    principal_id: 'u-admin',
+    channel: 'console',
+    created_at: '2026-12-20T00:00:00.000Z',
+    updated_at: '2026-12-20T00:00:05.000Z',
+    target: {},
+    arguments: { request: 'check build' },
+    result: { id: 'task-1' },
+  })`);
+  for (const node of receiptNodes) {
+    assert.equal(byTestId(node, 'technical-details'), null);
+    assert.equal(node.querySelector?.('.technical-details') ?? null, null);
+    assert.ok(!textOf(node).includes('技术详情（Technical details）'));
+  }
+
+  assert.ok(!readFileSync('static/shell.css', 'utf8').includes('.technical-details'));
 });
 
 test('efficiency deep-link query picks the 30d window and metric, falling back to the project delivery view for unknown values', () => {

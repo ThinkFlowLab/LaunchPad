@@ -247,6 +247,5 @@ function managementReceiptBody(receipt) {
   recordCard.append(recordBox); nodes.push(recordCard);
   // Read-only by design: retry and reconcile are executions, and they belong to the conversation that can show them.
   nodes.push(element('p', '这一页只读：不提供批准、重试或对账。需要重试或对账时回管理助手，那里的操作会重新校验权限与版本。', 'management-receipt-page-note'));
-  nodes.push(technicalDetails(typeof currentLocale === 'function' && currentLocale() === 'en' ? 'Receipt data fields and API error codes keep their server-side names for logs and docs.' : '确认记录数据字段与接口错误码保持原有名称，便于对照服务端日志与文档。'));
   return nodes;
 }

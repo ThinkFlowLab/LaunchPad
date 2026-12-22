@@ -73,7 +73,7 @@ async function renderSettings(request) {
     return;
   }
   if (request !== renderVersion) return;
-  content.replaceChildren(...(subtabs ? [subtabs] : []), ...cards, technicalDetails());
+  content.replaceChildren(...(subtabs ? [subtabs] : []), ...cards);
   // The organization Apps read can confirm access before session verification finishes. The shell has
   // already moved this nav into the sidebar and derives the mobile picker from its links.
   if (!hadAccess && canAccessSettingsSection(section)) {

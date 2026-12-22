@@ -245,7 +245,6 @@ function projectBody(section) {
   if (!section) content.append(pageNotFoundState(current.id));
   else if (section === 'ai') content.append(projectAiPage());
   else content.append(...({ overview: workspaceOverview, basic: basicSection, machine: machineSection, model: modelsSection, release: releaseSection, schedules: schedulesSection, knowledge: knowledgeSection, roles: rolesSection, members: membersSection, responsibilities: responsibilitiesSection, decisions: decisionsSection, integrations: integrationsSection, activity: activitySection, 'board-editor': boardEditorSection }[section])());
-  if (isProjectSettingsSection(section)) content.append(technicalDetails());
   body.append(content); return body;
 }
 const patchPolicy = changes => Object.keys(changes).length ? api(`/api/repositories/${current.id}/policy`, 'PATCH', changes) : Promise.resolve();
