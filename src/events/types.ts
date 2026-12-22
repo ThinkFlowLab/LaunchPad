@@ -62,13 +62,14 @@ export const PLATFORM_EVENT_TYPES = [
   'task.completed',
   'review.published',
   'board_data.uploaded',
-  // Personal delegate PR / Check / Review events
+  // Personal delegate PR / Check / Review / Comment events
   'pull_request.review_requested',
   'pull_request.labeled',
   'pull_request.synchronize',
   'pull_request.reopened',
   'check_run.completed',
   'pull_request_review.submitted',
+  'issue_comment.created',
 ] as const;
 
 export type PlatformEventType = (typeof PLATFORM_EVENT_TYPES)[number];

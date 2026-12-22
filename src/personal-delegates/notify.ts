@@ -23,6 +23,11 @@ export interface PersonalDelegateNotification {
   githubUrls?: string[];
   escalationReason?: string | null;
   detail?: string | null;
+  rebuttalComment?: {
+    authorLogin?: string | null;
+    bodyExcerpt?: string | null;
+    htmlUrl?: string | null;
+  } | null;
   missingDelegationAccountId?: string | null;
   missingDelegationAppName?: string | null;
   consoleOrigin?: string | null;
@@ -81,6 +86,13 @@ export function buildPersonalDelegateFeishuCard(
   let title = '个人代理通知';
   let template: 'blue' | 'orange' | 'green' | 'wathet' = 'blue';
   const lines: string[] = [prLinkLine, shaLine];
+  if (notification.rebuttalComment?.bodyExcerpt || notification.rebuttalComment?.authorLogin) {
+    const authorLabel = notification.rebuttalComment.authorLogin
+      ? `@${safeMd(notification.rebuttalComment.authorLogin)}`
+      : 'PR 评论者';
+    const excerpt = safeMd(notification.rebuttalComment.bodyExcerpt || '').slice(0, 400);
+    lines.push(excerpt ? `**触发复议评论（${authorLabel}）**：\n> ${excerpt.replace(/\n/g, '\n> ')}` : `**触发复议评论**：${authorLabel}`);
+  }
   const buttons: Json[] = [];
 
   if (notification.kind === 'shadow') {
@@ -110,11 +122,15 @@ export function buildPersonalDelegateFeishuCard(
     if (notification.escalationReason) {
       lines.push(`**转人工原因**：\`${safeMd(notification.escalationReason)}\``);
     }
+    if (notification.escalationReason === 'comment_rebuttal_requires_human_override') {
+      lines.push('代理在 PR 评论复议中建议放行或修改标签，但默认防注入护栏已拦截自动改判；请本人复核开发者回复后决定是否手动在 GitHub 处理。');
+    }
     if (notification.detail) {
       lines.push(`**说明**：${safeMd(notification.detail)}`);
     }
     lines.push(...formatDecisionLines(notification.decision));
-    if (notification.prUrl) buttons.push(buildLinkButton('前往 GitHub 处理', notification.prUrl, 'primary'));
+    const targetUrl = notification.rebuttalComment?.htmlUrl || notification.prUrl || '';
+    if (targetUrl) buttons.push(buildLinkButton(notification.rebuttalComment?.htmlUrl ? '查看复议评论并处理' : '前往 GitHub 处理', targetUrl, 'primary'));
     if (delegatesUrl) buttons.push(buildLinkButton('查看运行记录', delegatesUrl, 'default'));
   } else if (notification.kind === 'script_circuit_open') {
     title = `个人代理筛选脚本报错超限已熔断：${notification.delegateName}`;

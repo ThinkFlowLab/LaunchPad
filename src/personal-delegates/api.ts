@@ -211,6 +211,7 @@ export async function personalMeApi(
         'allowed_actions',
         'human_only_paths',
         'max_changed_lines',
+        'allow_comment_rebuttal_override',
         'notify_mode',
         'max_runs_per_day',
       ]);
@@ -276,6 +277,7 @@ export async function personalMeApi(
         'allowed_actions',
         'human_only_paths',
         'max_changed_lines',
+        'allow_comment_rebuttal_override',
         'notify_mode',
         'max_runs_per_day',
       ]);

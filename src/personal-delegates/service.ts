@@ -37,6 +37,9 @@ export interface PersonalDelegateTriggerConditions {
   require_no_changes_requested: boolean;
   require_codeowners_satisfied: boolean;
   changed_paths_any: string[];
+  rebuttal_require_mention_owner: boolean;
+  rebuttal_require_prior_delegate_review: boolean;
+  rebuttal_max_rounds_per_head: number;
 }
 
 export interface PersonalDelegateModelOverride {
@@ -60,6 +63,7 @@ export interface PersonalDelegateRecord {
   allowed_actions: string[];
   human_only_paths: string[];
   max_changed_lines: number | null;
+  allow_comment_rebuttal_override: boolean;
   notify_mode: PersonalDelegateNotifyMode;
   max_runs_per_day: number;
   revision: number;
@@ -77,6 +81,8 @@ export interface PersonalDelegateRunRecord {
   head_sha: string;
   attempt: number;
   trigger_event: string;
+  trigger_comment_id: number | null;
+  trigger_context: Json | null;
   delivery_id: string | null;
   mode: PersonalDelegateMode;
   state: PersonalDelegateRunState;
@@ -125,6 +131,9 @@ export function defaultTriggerConditions(): PersonalDelegateTriggerConditions {
     require_no_changes_requested: false,
     require_codeowners_satisfied: false,
     changed_paths_any: [],
+    rebuttal_require_mention_owner: true,
+    rebuttal_require_prior_delegate_review: true,
+    rebuttal_max_rounds_per_head: 2,
   };
 }
 
@@ -163,6 +172,9 @@ export function normalizeTriggerConditions(raw: unknown): PersonalDelegateTrigge
     'require_no_changes_requested',
     'require_codeowners_satisfied',
     'changed_paths_any',
+    'rebuttal_require_mention_owner',
+    'rebuttal_require_prior_delegate_review',
+    'rebuttal_max_rounds_per_head',
   ]);
   for (const key of Object.keys(obj)) {
     if (!allowedKeys.has(key)) fail(400, 'invalid_trigger_conditions', key);
@@ -173,6 +185,14 @@ export function normalizeTriggerConditions(raw: unknown): PersonalDelegateTrigge
     if (typeof val !== 'boolean') return fail(400, 'invalid_trigger_conditions', key);
     return val;
   };
+  let rebuttalMaxRounds = 2;
+  if (obj.rebuttal_max_rounds_per_head !== undefined && obj.rebuttal_max_rounds_per_head !== null) {
+    const parsed = Number(obj.rebuttal_max_rounds_per_head);
+    if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 5) {
+      return fail(400, 'invalid_trigger_conditions', 'rebuttal_max_rounds_per_head');
+    }
+    rebuttalMaxRounds = parsed;
+  }
   const rolesRaw = obj.required_github_roles;
   const requiredRoles: PersonalDelegateTriggerConditions['required_github_roles'] = [];
   if (rolesRaw !== undefined && rolesRaw !== null) {
@@ -198,6 +218,9 @@ export function normalizeTriggerConditions(raw: unknown): PersonalDelegateTrigge
     require_no_changes_requested: bool('require_no_changes_requested', false),
     require_codeowners_satisfied: bool('require_codeowners_satisfied', false),
     changed_paths_any: sanitizeStringArray(obj.changed_paths_any, 'changed_paths_any', 40, 256),
+    rebuttal_require_mention_owner: bool('rebuttal_require_mention_owner', true),
+    rebuttal_require_prior_delegate_review: bool('rebuttal_require_prior_delegate_review', true),
+    rebuttal_max_rounds_per_head: rebuttalMaxRounds,
   };
 }
 
@@ -239,6 +262,7 @@ function normalizePathPatterns(raw: unknown, field: string): string[] {
 
 export function mapDelegateRow(row: Record<string, unknown>): PersonalDelegateRecord {
   const rawConditions = parseJsonValue<Record<string, unknown>>(row.trigger_conditions, {});
+  const rawMaxRounds = Number(rawConditions.rebuttal_max_rounds_per_head);
   const conditions: PersonalDelegateTriggerConditions = {
     ...defaultTriggerConditions(),
     ...rawConditions,
@@ -247,6 +271,11 @@ export function mapDelegateRow(row: Record<string, unknown>): PersonalDelegateRe
     required_labels_all: Array.isArray(rawConditions.required_labels_all) ? rawConditions.required_labels_all.map(String) : [],
     required_labels_none: Array.isArray(rawConditions.required_labels_none) ? rawConditions.required_labels_none.map(String) : [],
     changed_paths_any: Array.isArray(rawConditions.changed_paths_any) ? rawConditions.changed_paths_any.map(String) : [],
+    rebuttal_require_mention_owner: rawConditions.rebuttal_require_mention_owner !== false,
+    rebuttal_require_prior_delegate_review: rawConditions.rebuttal_require_prior_delegate_review !== false,
+    rebuttal_max_rounds_per_head: Number.isSafeInteger(rawMaxRounds) && rawMaxRounds >= 1 && rawMaxRounds <= 5
+      ? rawMaxRounds
+      : 2,
   };
   const modelOverrideRaw = parseJsonValue<Record<string, unknown> | null>(row.model_override, null);
   return {
@@ -270,6 +299,7 @@ export function mapDelegateRow(row: Record<string, unknown>): PersonalDelegateRe
     allowed_actions: parseJsonValue<string[]>(row.allowed_actions, []).map(String),
     human_only_paths: parseJsonValue<string[]>(row.human_only_paths, []).map(String),
     max_changed_lines: row.max_changed_lines == null ? null : Number(row.max_changed_lines),
+    allow_comment_rebuttal_override: Boolean(row.allow_comment_rebuttal_override),
     notify_mode: (['always', 'escalations_only', 'silent'].includes(String(row.notify_mode))
       ? String(row.notify_mode)
       : 'escalations_only') as PersonalDelegateNotifyMode,
@@ -291,6 +321,8 @@ export function mapDelegateRunRow(row: Record<string, unknown>): PersonalDelegat
     head_sha: String(row.head_sha),
     attempt: Number(row.attempt ?? 1),
     trigger_event: String(row.trigger_event),
+    trigger_comment_id: row.trigger_comment_id == null ? null : Number(row.trigger_comment_id),
+    trigger_context: parseJsonValue<Json | null>(row.trigger_context, null),
     delivery_id: row.delivery_id == null ? null : String(row.delivery_id),
     mode: String(row.mode) === 'active' ? 'active' : 'shadow',
     state: String(row.state) as PersonalDelegateRunState,
@@ -506,6 +538,11 @@ export async function createPersonalDelegate(
     }
     maxChangedLines = parsed;
   }
+  const allowCommentRebuttalOverride = input.allow_comment_rebuttal_override === undefined
+    ? false
+    : typeof input.allow_comment_rebuttal_override === 'boolean'
+      ? input.allow_comment_rebuttal_override
+      : fail(400, 'invalid_field', 'allow_comment_rebuttal_override') as never;
   const notifyRaw = input.notify_mode === undefined ? 'escalations_only' : String(input.notify_mode).trim();
   if (!['always', 'escalations_only', 'silent'].includes(notifyRaw)) {
     fail(400, 'invalid_field', 'notify_mode');
@@ -521,7 +558,8 @@ export async function createPersonalDelegate(
       id, owner_principal_id, name, enabled, mode,
       repository_ids, skill_ids, instruction, model_override,
       trigger_events, trigger_conditions, filter_script, max_script_error_escalations_per_day,
-      allowed_actions, human_only_paths, max_changed_lines, notify_mode, max_runs_per_day,
+      allowed_actions, human_only_paths, max_changed_lines, allow_comment_rebuttal_override,
+      notify_mode, max_runs_per_day,
       revision, created_at, updated_at
     ) VALUES (
       ${id}, ${ownerPrincipalId}, ${name}, ${enabled}, ${modeRaw},
@@ -536,6 +574,7 @@ export async function createPersonalDelegate(
       ${JSON.stringify(allowedActions)}::text::jsonb,
       ${JSON.stringify(humanOnlyPaths)}::text::jsonb,
       ${maxChangedLines},
+      ${allowCommentRebuttalOverride},
       ${notifyRaw},
       ${maxRunsRaw},
       1, now(), now()
@@ -611,6 +650,11 @@ export async function updatePersonalDelegate(
       maxChangedLines = parsed;
     }
   }
+  const allowCommentRebuttalOverride = input.allow_comment_rebuttal_override === undefined
+    ? current.allow_comment_rebuttal_override
+    : typeof input.allow_comment_rebuttal_override === 'boolean'
+      ? input.allow_comment_rebuttal_override
+      : fail(400, 'invalid_field', 'allow_comment_rebuttal_override') as never;
   const notifyRaw = input.notify_mode === undefined ? current.notify_mode : String(input.notify_mode).trim();
   if (!['always', 'escalations_only', 'silent'].includes(notifyRaw)) {
     fail(400, 'invalid_field', 'notify_mode');
@@ -637,6 +681,7 @@ export async function updatePersonalDelegate(
       allowed_actions = ${JSON.stringify(allowedActions)}::text::jsonb,
       human_only_paths = ${JSON.stringify(humanOnlyPaths)}::text::jsonb,
       max_changed_lines = ${maxChangedLines},
+      allow_comment_rebuttal_override = ${allowCommentRebuttalOverride},
       notify_mode = ${notifyRaw},
       max_runs_per_day = ${maxRunsRaw},
       revision = revision + 1,
@@ -869,6 +914,9 @@ export async function previewPersonalDelegateFilterScript(
   if (triggerSet.has('pull_request_review.submitted')) {
     feedEventTypes.add('pull_request.review_submitted');
   }
+  if (triggerSet.has('issue_comment.created')) {
+    feedEventTypes.add('issue.commented');
+  }
 
   const envelopes: CanonicalEventEnvelope[] = [];
   const seenDedup = new Set<string>();
@@ -889,11 +937,56 @@ export async function previewPersonalDelegateFilterScript(
     const projectId = String(row.project_id);
     const repository = repoNameById.get(projectId) ?? projectId;
     const rawEventType = String(row.event_type);
+    const payload = parseJsonValue<Json>(row.payload, {});
+    const dedupKey = String(row.dedup_key);
+    if (rawEventType === 'issue.commented') {
+      if (!payload.is_pull_request) continue;
+      const prNum = Number(payload.issue_number);
+      if (!Number.isSafeInteger(prNum) || prNum < 1) continue;
+      seenDedup.add(dedupKey);
+      const commentAuthor = typeof payload.author === 'string'
+        ? payload.author
+        : typeof payload.actor === 'string'
+          ? payload.actor
+          : null;
+      const commentId = Number(payload.comment_id);
+      envelopes.push(buildCanonicalEventEnvelope({
+        event_type: 'issue_comment.created',
+        occurred_at: Number(row.created_at),
+        project_id: projectId,
+        repository,
+        actor: commentAuthor,
+        dedup_key: dedupKey,
+        data: {
+          repository,
+          event_type: 'issue_comment.created',
+          pr_number: prNum,
+          title: typeof payload.title === 'string' ? payload.title.slice(0, 300) : null,
+          draft: false,
+          state: 'open',
+          labels: Array.isArray(payload.labels) ? payload.labels.map(String).slice(0, 30) : [],
+          author: typeof payload.issue_author === 'string' ? payload.issue_author : null,
+          pr_author: typeof payload.issue_author === 'string' ? payload.issue_author : null,
+          comment_id: Number.isSafeInteger(commentId) && commentId >= 1 ? commentId : null,
+          comment_author: commentAuthor,
+          comment_body_excerpt: typeof payload.comment_body_excerpt === 'string'
+            ? payload.comment_body_excerpt.slice(0, 1200)
+            : null,
+          comment_url: typeof payload.html_url === 'string' ? payload.html_url : null,
+          actor: commentAuthor,
+          html_url: typeof payload.issue_url === 'string'
+            ? payload.issue_url
+            : typeof payload.html_url === 'string'
+              ? payload.html_url
+              : null,
+        },
+        store,
+      }));
+      continue;
+    }
     const mappedEventType = rawEventType === 'pull_request.review_submitted' && triggerSet.has('pull_request_review.submitted')
       ? 'pull_request_review.submitted'
       : rawEventType;
-    const payload = parseJsonValue<Json>(row.payload, {});
-    const dedupKey = String(row.dedup_key);
     seenDedup.add(dedupKey);
     envelopes.push(fromChannelEventItem({
       project_id: projectId,
@@ -908,7 +1001,7 @@ export async function previewPersonalDelegateFilterScript(
   const remaining = limit - envelopes.length;
   if (remaining > 0) {
     const runRows = await store.pg.sql`
-      SELECT id, repository_id, pr_number, head_sha, trigger_event, delivery_id, created_at
+      SELECT id, repository_id, pr_number, head_sha, trigger_event, trigger_comment_id, trigger_context, delivery_id, created_at
       FROM personal_delegate_runs
       WHERE owner_principal_id = ${ownerPrincipalId}
         AND repository_id = ANY(${repositoryIds}::text[])
@@ -924,14 +1017,27 @@ export async function previewPersonalDelegateFilterScript(
       const evType = String(row.trigger_event);
       const prNumber = Number(row.pr_number);
       const headSha = String(row.head_sha ?? '');
-      const dedupKey = `delegate:${evType}:pr:${prNumber}:${headSha || String(row.id)}`;
+      const triggerCommentId = row.trigger_comment_id == null ? null : Number(row.trigger_comment_id);
+      const triggerCtx = parseJsonValue<Json | null>(row.trigger_context, null);
+      const dedupKey = evType === 'issue_comment.created' && triggerCommentId
+        ? `delegate:${evType}:pr:${prNumber}:comment:${triggerCommentId}`
+        : `delegate:${evType}:pr:${prNumber}:${headSha || String(row.id)}`;
       if (seenDedup.has(dedupKey)) continue;
       seenDedup.add(dedupKey);
+      const commentData = evType === 'issue_comment.created'
+        ? {
+            comment_id: triggerCommentId,
+            comment_author: typeof triggerCtx?.author_login === 'string' ? triggerCtx.author_login : null,
+            comment_body_excerpt: typeof triggerCtx?.body === 'string' ? triggerCtx.body.slice(0, 1200) : null,
+            comment_url: typeof triggerCtx?.html_url === 'string' ? triggerCtx.html_url : null,
+          }
+        : {};
       envelopes.push(buildCanonicalEventEnvelope({
         event_type: evType,
         occurred_at: row.created_at instanceof Date ? row.created_at : String(row.created_at),
         project_id: projectId,
         repository,
+        actor: typeof triggerCtx?.author_login === 'string' ? triggerCtx.author_login : null,
         dedup_key: dedupKey,
         data: {
           repository,
@@ -945,6 +1051,7 @@ export async function previewPersonalDelegateFilterScript(
           changed_lines: 0,
           check_conclusions: {},
           latest_reviews: [],
+          ...commentData,
         },
         store,
       }));

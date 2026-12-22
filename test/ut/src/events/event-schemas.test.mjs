@@ -136,7 +136,7 @@ test('drift-prevention: channel_event_feed items, project trigger facts, and per
     assert.equal(check.valid, true, `trigger envelope ${env.event_type} failed: ${check.errors.join('; ')}`);
   }
 
-  // 2. Personal delegate snapshots across all 7 delegate trigger events
+  // 2. Personal delegate snapshots across all delegate trigger events
   const sampleSnapshot = {
     number: 108,
     title: 'fix(auth): validate state nonce',
@@ -175,6 +175,10 @@ test('drift-prevention: channel_event_feed items, project trigger facts, and per
         check_conclusion: eventType === 'check_run.completed' ? 'success' : null,
         review_state: eventType === 'pull_request_review.submitted' ? 'APPROVED' : null,
         review_body_excerpt: eventType === 'pull_request_review.submitted' ? 'LGTM' : null,
+        comment_id: eventType === 'issue_comment.created' ? 9501 : null,
+        comment_author: eventType === 'issue_comment.created' ? 'bob' : null,
+        comment_body_excerpt: eventType === 'issue_comment.created' ? '@alice Can we keep this fallback?' : null,
+        comment_url: eventType === 'issue_comment.created' ? 'https://github.com/acme/app/pull/108#issuecomment-9501' : null,
       },
     });
     const check = validateEventEnvelope(env);

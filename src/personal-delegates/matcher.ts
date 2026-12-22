@@ -1,5 +1,6 @@
 import type { Store, Row } from '../storage/database.js';
 import { randomId, type Json } from '../core/security.js';
+import { configuredRedactor, publicContent } from '../core/redaction.js';
 import { Redactor } from '../agent/common.js';
 import { GitHub, revokeInstallationToken } from '../github/client.js';
 import { readAccount } from '../tasks/repo/reads.js';
@@ -67,9 +68,63 @@ export interface WebhookDelegateMatchResult {
 
 const SUPPORTED_EVENT_SET = new Set<string>(ALLOWED_TRIGGER_EVENTS);
 
+export interface PersonalDelegateTriggerComment {
+  comment_id: number;
+  author_user_id: string | null;
+  author_login: string;
+  author_type: string;
+  body: string;
+  html_url: string | null;
+  created_at: string | null;
+}
+
+export function isBotGitHubUser(authorType: string | null | undefined, authorLogin: string | null | undefined): boolean {
+  const t = String(authorType ?? '').trim().toLowerCase();
+  const login = String(authorLogin ?? '').trim();
+  return t === 'bot' || /\[bot\]$/i.test(login);
+}
+
+/**
+ * Checks whether a PR comment body explicitly `@mentions` a given GitHub username outside fenced code blocks.
+ */
+export function commentMentionsGitHubLogin(body: string, login: string): boolean {
+  const cleanLogin = String(login ?? '').trim();
+  if (!cleanLogin || !body) return false;
+  const withoutFences = String(body)
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/~~~[\s\S]*?~~~/g, ' ');
+  const escaped = cleanLogin.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?:^|[^a-zA-Z0-9_-])@${escaped}(?=$|[^a-zA-Z0-9_-])`, 'i').test(withoutFences);
+}
+
+export function extractTriggerCommentFromWebhook(event: string, payload: Json): PersonalDelegateTriggerComment | null {
+  if (event !== 'issue_comment') return null;
+  const issue = payload.issue as Json | undefined;
+  if (!issue?.pull_request) return null;
+  const comment = payload.comment as Json | undefined;
+  if (!comment || typeof comment !== 'object') return null;
+  const commentId = Number(comment.id);
+  if (!Number.isSafeInteger(commentId) || commentId < 1) return null;
+  const user = comment.user as Json | undefined;
+  return {
+    comment_id: commentId,
+    author_user_id: user?.id != null ? String(user.id) : null,
+    author_login: typeof user?.login === 'string' ? user.login.trim() : '',
+    author_type: typeof user?.type === 'string' ? user.type.trim() : '',
+    body: typeof comment.body === 'string' ? comment.body : '',
+    html_url: typeof comment.html_url === 'string' && comment.html_url.trim() ? comment.html_url.trim() : null,
+    created_at: typeof comment.created_at === 'string' && comment.created_at.trim() ? comment.created_at.trim() : null,
+  };
+}
+
 export function personalDelegateEventKey(event: string, payload: Json): PersonalDelegateTriggerEvent | null {
   const action = typeof payload?.action === 'string' ? payload.action.trim() : '';
   const key = action ? `${event}.${action}` : event;
+  if (key === 'issue_comment.created') {
+    const issue = payload?.issue as Json | undefined;
+    if (!issue?.pull_request) return null;
+    return 'issue_comment.created';
+  }
   return SUPPORTED_EVENT_SET.has(key) ? (key as PersonalDelegateTriggerEvent) : null;
 }
 
@@ -257,6 +312,14 @@ async function resolvePullRequestNumbersFromWebhook(
   if (Number.isSafeInteger(directNumber) && directNumber >= 1) {
     return [directNumber];
   }
+  if (event === 'issue_comment') {
+    const issue = payload.issue as Json | undefined;
+    if (issue?.pull_request) {
+      const prNum = Number(issue.number);
+      if (Number.isSafeInteger(prNum) && prNum >= 1) return [prNum];
+    }
+    return [];
+  }
   if (event === 'check_run') {
     const checkRun = payload.check_run as Json | undefined;
     const prs = Array.isArray(checkRun?.pull_requests) ? checkRun!.pull_requests : [];
@@ -311,9 +374,10 @@ export async function evaluateDelegateTriggerConditions(
   delegate: PersonalDelegateRecord,
   repository: Row,
   snapshot: LivePullRequestSnapshot,
-  options: { githubUrl?: string } = {},
+  options: { githubUrl?: string; eventKey?: PersonalDelegateTriggerEvent | null } = {},
 ): Promise<{ matched: true } | { matched: false; reason: string }> {
   const cond = delegate.trigger_conditions;
+  const isCommentRebuttal = options.eventKey === 'issue_comment.created';
 
   if (snapshot.state !== 'open') return { matched: false, reason: 'pr_not_open' };
   if (cond.exclude_draft && snapshot.draft) return { matched: false, reason: 'pr_is_draft' };
@@ -327,7 +391,9 @@ export async function evaluateDelegateTriggerConditions(
     return { matched: false, reason: 'github_role_not_matched' };
   }
 
-  if (cond.require_requested_reviewer) {
+  // On PR comment rebuttal, GitHub already cleared the owner from requested_reviewers after their prior review;
+  // comment rebuttals are instead gated by `rebuttal_require_mention_owner` and `rebuttal_require_prior_delegate_review`.
+  if (cond.require_requested_reviewer && !isCommentRebuttal) {
     const ownerId = String(profile.github.github_user_id);
     const ownerLogin = String(profile.github.login).toLowerCase();
     let isRequested = snapshot.requestedReviewerIds.includes(ownerId)
@@ -368,7 +434,10 @@ export async function evaluateDelegateTriggerConditions(
   }
 
   if (cond.require_no_changes_requested) {
-    const hasBlocking = Object.values(snapshot.latestReviewByUser).some(r => r.state === 'CHANGES_REQUESTED');
+    const ownerId = String(profile.github.github_user_id);
+    const hasBlocking = Object.values(snapshot.latestReviewByUser).some(
+      r => r.state === 'CHANGES_REQUESTED' && (!isCommentRebuttal || String(r.userId) !== ownerId),
+    );
     if (hasBlocking) return { matched: false, reason: 'changes_requested_present' };
   }
 
@@ -438,6 +507,10 @@ function extractPersonalDelegateWebhookExtra(event: string, payload: Json): {
   review_state?: string | null;
   review_author?: string | null;
   review_body_excerpt?: string | null;
+  comment_id?: number | null;
+  comment_author?: string | null;
+  comment_body_excerpt?: string | null;
+  comment_url?: string | null;
 } {
   const sender = payload.sender as Json | undefined;
   const senderLogin = typeof sender?.login === 'string' && sender.login.trim() ? sender.login.trim() : null;
@@ -464,6 +537,17 @@ function extractPersonalDelegateWebhookExtra(event: string, payload: Json): {
       review_state: typeof review?.state === 'string' ? review.state.trim() : null,
       review_author: reviewAuthor,
       review_body_excerpt: typeof review?.body === 'string' && review.body.trim() ? review.body.slice(0, 1200) : null,
+    };
+  }
+  if (event === 'issue_comment') {
+    const comment = extractTriggerCommentFromWebhook(event, payload);
+    const author = comment?.author_login || senderLogin;
+    return {
+      actor: author,
+      comment_id: comment?.comment_id ?? null,
+      comment_author: author,
+      comment_body_excerpt: comment?.body.trim() ? comment.body.slice(0, 1200) : null,
+      comment_url: comment?.html_url ?? null,
     };
   }
   return { actor: senderLogin };
@@ -537,6 +621,28 @@ export async function evaluatePersonalDelegatesForWebhook(
     return { matched: 0, queuedRunIds: [], cancelledRunIds, skipped: [] };
   }
 
+  const triggerComment = eventKey === 'issue_comment.created'
+    ? extractTriggerCommentFromWebhook(event, payload)
+    : null;
+  if (eventKey === 'issue_comment.created') {
+    if (!triggerComment || !triggerComment.body.trim()) {
+      return {
+        matched: 0,
+        queuedRunIds: [],
+        cancelledRunIds,
+        skipped: delegates.map(d => ({ delegate_id: d.id, pr_number: prNumbers[0]!, reason: 'empty_comment' })),
+      };
+    }
+    if (isBotGitHubUser(triggerComment.author_type, triggerComment.author_login)) {
+      return {
+        matched: 0,
+        queuedRunIds: [],
+        cancelledRunIds,
+        skipped: delegates.map(d => ({ delegate_id: d.id, pr_number: prNumbers[0]!, reason: 'comment_from_bot' })),
+      };
+    }
+  }
+
   const queuedRunIds: string[] = [];
   const skipped: Array<{ delegate_id: string; pr_number: number; reason: string }> = [];
   let matched = 0;
@@ -559,8 +665,55 @@ export async function evaluatePersonalDelegatesForWebhook(
     if (!snapshot.headSha) continue;
 
     for (const delegate of delegates) {
+      if (eventKey === 'issue_comment.created' && triggerComment) {
+        const ownerProfile = resolvePersonalIdentityByPrincipal(store, delegate.owner_principal_id);
+        if (!ownerProfile?.github) {
+          skipped.push({ delegate_id: delegate.id, pr_number: prNumber, reason: 'missing_github_identity' });
+          continue;
+        }
+        const ownerId = String(ownerProfile.github.github_user_id);
+        const ownerLogin = String(ownerProfile.github.login || '');
+        // Unconditional self-loop protection: the delegate owner's own comments never re-trigger their delegate.
+        if (
+          (triggerComment.author_user_id && String(triggerComment.author_user_id) === ownerId)
+          || (ownerLogin && triggerComment.author_login.toLowerCase() === ownerLogin.toLowerCase())
+        ) {
+          skipped.push({ delegate_id: delegate.id, pr_number: prNumber, reason: 'comment_from_owner' });
+          continue;
+        }
+        if (delegate.trigger_conditions.rebuttal_require_mention_owner) {
+          if (!ownerLogin || !commentMentionsGitHubLogin(triggerComment.body, ownerLogin)) {
+            skipped.push({ delegate_id: delegate.id, pr_number: prNumber, reason: 'comment_missing_owner_mention' });
+            continue;
+          }
+        }
+        if (delegate.trigger_conditions.rebuttal_require_prior_delegate_review) {
+          const ownerReviewedOnGitHub = Boolean(
+            snapshot.latestReviewByUser[ownerId]
+            || (ownerLogin && Object.values(snapshot.latestReviewByUser).some(r => r.login.toLowerCase() === ownerLogin.toLowerCase())),
+          );
+          let hasPriorDelegateRun = ownerReviewedOnGitHub;
+          if (!hasPriorDelegateRun) {
+            const [priorRow] = await store.pg.sql`
+              SELECT 1 AS hit FROM personal_delegate_runs
+              WHERE delegate_id = ${delegate.id}
+                AND repository_id = ${repositoryId}
+                AND pr_number = ${prNumber}
+                AND state IN ('completed', 'escalated')
+              LIMIT 1
+            `;
+            hasPriorDelegateRun = Boolean(priorRow?.hit);
+          }
+          if (!hasPriorDelegateRun) {
+            skipped.push({ delegate_id: delegate.id, pr_number: prNumber, reason: 'no_prior_delegate_review' });
+            continue;
+          }
+        }
+      }
+
       const condResult = await evaluateDelegateTriggerConditions(store, delegate, repository, snapshot, {
         githubUrl: options.githubUrl,
+        eventKey,
       });
       if (!condResult.matched) {
         skipped.push({ delegate_id: delegate.id, pr_number: prNumber, reason: condResult.reason });
@@ -650,6 +803,97 @@ export async function evaluatePersonalDelegatesForWebhook(
       `;
       if (Number(quotaRow?.recent_runs ?? 0) >= delegate.max_runs_per_day) {
         skipped.push({ delegate_id: delegate.id, pr_number: prNumber, reason: 'daily_quota_exceeded' });
+        continue;
+      }
+
+      if (eventKey === 'issue_comment.created' && triggerComment) {
+        const redactor = configuredRedactor(store, repositoryId);
+        const triggerContext = publicContent({
+          comment_id: triggerComment.comment_id,
+          author_user_id: triggerComment.author_user_id,
+          author_login: triggerComment.author_login,
+          body: triggerComment.body.slice(0, 8000),
+          html_url: triggerComment.html_url,
+          created_at: triggerComment.created_at,
+        }, redactor) as Json;
+        const maxRounds = delegate.trigger_conditions.rebuttal_max_rounds_per_head;
+        const lockKey = `pd-rebuttal:${delegate.id}:${repositoryId}:${prNumber}:${snapshot.headSha}`;
+        const runId = randomId();
+        const txRes = await store.pg.transaction(async sql => {
+          await sql`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`;
+          const [dup] = await sql`
+            SELECT id FROM personal_delegate_runs
+            WHERE delegate_id = ${delegate.id}
+              AND repository_id = ${repositoryId}
+              AND pr_number = ${prNumber}
+              AND trigger_comment_id = ${triggerComment.comment_id}
+            LIMIT 1
+          `;
+          if (dup) return { status: 'duplicate' as const };
+
+          const [roundRow] = await sql`
+            SELECT count(*)::int AS rounds
+            FROM personal_delegate_runs
+            WHERE delegate_id = ${delegate.id}
+              AND repository_id = ${repositoryId}
+              AND pr_number = ${prNumber}
+              AND head_sha = ${snapshot.headSha}
+              AND trigger_event = 'issue_comment.created'
+              AND state <> 'skipped'
+          `;
+          if (Number(roundRow?.rounds ?? 0) >= maxRounds) {
+            return { status: 'cap_reached' as const };
+          }
+
+          // Reserve attempt=1 exclusively for normal PR/check/review runs so comment rebuttals never poison them.
+          const [maxRow] = await sql`
+            SELECT GREATEST(COALESCE(MAX(attempt), 1), 1)::int AS max_attempt
+            FROM personal_delegate_runs
+            WHERE delegate_id = ${delegate.id}
+              AND repository_id = ${repositoryId}
+              AND pr_number = ${prNumber}
+              AND head_sha = ${snapshot.headSha}
+          `;
+          const nextAttempt = Number(maxRow?.max_attempt ?? 1) + 1;
+
+          const inserted = await sql`
+            INSERT INTO personal_delegate_runs (
+              id, delegate_id, owner_principal_id, repository_id, pr_number, head_sha,
+              attempt, trigger_event, trigger_comment_id, trigger_context, delivery_id, mode, state,
+              script_decision, script_reason, script_tags,
+              script_error_code, script_error_line, script_error_fingerprint,
+              created_at
+            ) VALUES (
+              ${runId}, ${delegate.id}, ${delegate.owner_principal_id}, ${repositoryId},
+              ${prNumber}, ${snapshot.headSha}, ${nextAttempt}, ${eventKey},
+              ${triggerComment.comment_id}, ${JSON.stringify(triggerContext)}::text::jsonb,
+              ${deliveryId}, ${delegate.mode}, 'queued',
+              ${scriptResult?.decision ?? null},
+              ${scriptResult?.reason ?? null},
+              ${JSON.stringify(scriptResult?.tags ?? [])}::text::jsonb,
+              ${scriptResult?.error_code ?? null},
+              ${scriptResult?.line ?? null},
+              ${scriptResult?.fingerprint ?? null},
+              now()
+            )
+            ON CONFLICT (delegate_id, repository_id, pr_number, trigger_comment_id)
+              WHERE trigger_comment_id IS NOT NULL
+              DO NOTHING
+            RETURNING id
+          `;
+          return inserted.length
+            ? { status: 'queued' as const, id: String(inserted[0]!.id) }
+            : { status: 'duplicate' as const };
+        });
+
+        if (txRes.status === 'queued') {
+          matched++;
+          queuedRunIds.push(txRes.id);
+        } else if (txRes.status === 'cap_reached') {
+          skipped.push({ delegate_id: delegate.id, pr_number: prNumber, reason: 'rebuttal_round_cap_reached' });
+        } else {
+          skipped.push({ delegate_id: delegate.id, pr_number: prNumber, reason: 'duplicate_comment_id' });
+        }
         continue;
       }
 

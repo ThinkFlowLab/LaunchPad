@@ -123,10 +123,18 @@
 
 .pd-check-item {
   display: inline-flex;
+  flex-direction: row;
   align-items: center;
   gap: var(--space-2);
   font-size: var(--font-size-label);
+  color: var(--color-text);
   cursor: pointer;
+}
+
+.pd-check-item input[type="checkbox"] {
+  width: auto;
+  flex-shrink: 0;
+  margin: 0;
 }
 
 .pd-perm-table {

@@ -12,6 +12,7 @@ import {
   validateDelegateDecision,
 } from '../../../../dist/personal-delegates/guardrails.js';
 import {
+  commentMentionsGitHubLogin,
   evaluateDelegateTriggerConditions,
   evaluatePersonalDelegatesForWebhook,
   personalDelegateEventKey,
@@ -57,7 +58,15 @@ test('path pattern matching, allowed_actions validation, and decision validation
 
   assert.equal(personalDelegateEventKey('pull_request', { action: 'review_requested' }), 'pull_request.review_requested');
   assert.equal(personalDelegateEventKey('check_run', { action: 'completed' }), 'check_run.completed');
+  assert.equal(personalDelegateEventKey('issue_comment', { action: 'created', issue: { number: 7, pull_request: {} } }), 'issue_comment.created');
+  assert.equal(personalDelegateEventKey('issue_comment', { action: 'created', issue: { number: 7 } }), null);
   assert.equal(personalDelegateEventKey('push', {}), null);
+
+  assert.equal(commentMentionsGitHubLogin('Hi @Alice, can we keep this?', 'alice'), true);
+  assert.equal(commentMentionsGitHubLogin('(@alice)', 'alice'), true);
+  assert.equal(commentMentionsGitHubLogin('Contact user@alice.com for help', 'alice'), false);
+  assert.equal(commentMentionsGitHubLogin('Paging @alice-bot please', 'alice'), false);
+  assert.equal(commentMentionsGitHubLogin('```txt\n@alice inside code block\n```\nnormal text', 'alice'), false);
 });
 
 test('evaluateDelegateGuardrails enforces all five control-plane guardrails in strict order', async t => {
@@ -70,6 +79,7 @@ test('evaluateDelegateGuardrails enforces all five control-plane guardrails in s
   await sql`INSERT INTO repositories (id, account_id, full_name, owner_id) VALUES ('repo-1', 'acc-1', 'acme/app', '10')`;
 
     await savePersonalGitHubPermissions(store, 'p-alice', [
+      { account_id: 'acc-1', repository_id: null, capability: 'pr.review.comment', grant_mode: 'autonomous', constraints: {} },
       { account_id: 'acc-1', repository_id: null, capability: 'pr.review.approve', grant_mode: 'autonomous', constraints: {} },
       { account_id: 'acc-1', repository_id: null, capability: 'pr.label.write', grant_mode: 'autonomous', constraints: { label_allowlist: ['ready-l2'] } },
     ], 'p-alice');
@@ -196,6 +206,70 @@ test('evaluateDelegateGuardrails enforces all five control-plane guardrails in s
     if (!labelDenied.allow) {
       assert.equal(labelDenied.disposition, 'escalated');
       assert.match(labelDenied.reason, /personal_permission_/);
+    }
+
+    // Anti-prompt-injection rebuttal guardrail: on issue_comment.created, default (allowCommentRebuttalOverride=false)
+    // escalates APPROVE and label writes to human owner, while permitting COMMENT explanations!
+    const rebuttalApproveBlocked = await evaluateDelegateGuardrails({
+      ...baseInput(),
+      triggerEvent: 'issue_comment.created',
+      allowCommentRebuttalOverride: false,
+    });
+    assert.equal(rebuttalApproveBlocked.allow, false);
+    if (!rebuttalApproveBlocked.allow) {
+      assert.equal(rebuttalApproveBlocked.disposition, 'escalated');
+      assert.equal(rebuttalApproveBlocked.reason, 'comment_rebuttal_requires_human_override');
+    }
+
+    const rebuttalLabelBlocked = await evaluateDelegateGuardrails({
+      ...baseInput(),
+      triggerEvent: 'issue_comment.created',
+      allowCommentRebuttalOverride: false,
+      decision: validateDelegateDecision({
+        outcome: 'act',
+        review_event: 'NONE',
+        add_labels: ['ready-l2'],
+        summary: 'Add label after rebuttal.',
+      }),
+    });
+    assert.equal(rebuttalLabelBlocked.allow, false);
+    if (!rebuttalLabelBlocked.allow) {
+      assert.equal(rebuttalLabelBlocked.disposition, 'escalated');
+      assert.equal(rebuttalLabelBlocked.reason, 'comment_rebuttal_requires_human_override');
+    }
+
+    const rebuttalCommentAllowed = await evaluateDelegateGuardrails({
+      ...baseInput(),
+      allowedActions: ['review.comment', 'review.approve'],
+      triggerEvent: 'issue_comment.created',
+      allowCommentRebuttalOverride: false,
+      decision: validateDelegateDecision({
+        outcome: 'act',
+        review_event: 'COMMENT',
+        review_body: 'The null-check is still required on the retry path.',
+        summary: 'Replied standing by finding.',
+      }),
+    });
+    assert.equal(rebuttalCommentAllowed.allow, true);
+
+    // Explicit opt-in allowCommentRebuttalOverride=true permits APPROVE on safe files, but NEVER weakens platform floor.
+    const rebuttalOverrideOk = await evaluateDelegateGuardrails({
+      ...baseInput(),
+      triggerEvent: 'issue_comment.created',
+      allowCommentRebuttalOverride: true,
+    });
+    assert.equal(rebuttalOverrideOk.allow, true);
+
+    const rebuttalOverrideWfBlocked = await evaluateDelegateGuardrails({
+      ...baseInput(),
+      humanOnlyPaths: [],
+      triggerEvent: 'issue_comment.created',
+      allowCommentRebuttalOverride: true,
+      livePr: { ...baseInput().livePr, changedFiles: ['.github/workflows/ci.yml'] },
+    });
+    assert.equal(rebuttalOverrideWfBlocked.allow, false);
+    if (!rebuttalOverrideWfBlocked.allow) {
+      assert.equal(rebuttalOverrideWfBlocked.reason, 'platform_high_risk_path');
     }
 });
 
@@ -416,4 +490,193 @@ test('evaluatePersonalDelegatesForWebhook runs filter_script four-state routing 
   assert.equal(errTrip.skipped[0].reason, 'script_error_circuit_open');
   assert.equal(sentCards.length, 1);
   assert.match(JSON.stringify(sentCards[0].card), /熔断/);
+});
+
+test('evaluatePersonalDelegatesForWebhook handles issue_comment.created rebuttals with loop prevention, comment dedup, and per-head round caps', async t => {
+  const store = await openStore(':memory:', Buffer.alloc(32, 11));
+  t.after(() => store.close());
+  const sql = store.pg.sql;
+  await createUser(sql, { id: 'p-dana', username: 'dana', passwordHash: 'x', role: 'project_admin' });
+  await sql`INSERT INTO external_identities (id, principal_id, provider, host, connector, external_tenant, external_actor, display_name, status, verified_at)
+    VALUES ('id-dana-gh', 'p-dana', 'github', 'github.com', '', '', '6004', 'dana-gh', 'active', now())`;
+  const sealedAccCred = store.secrets.seal({ token: 'ghp_test_dana' }, 'account:acc-1');
+  await sql`INSERT INTO accounts (id, name, type, app_id, credentials, created_at) VALUES ('acc-1', 'WorkApp', 'github_app', '111', ${sealedAccCred}, '2026-12-21T00:00:00Z')`;
+  await sql`INSERT INTO repositories (id, account_id, full_name, owner_id) VALUES ('repo-1', 'acc-1', 'acme/app', '10')`;
+  await sql`INSERT INTO github_installations (ref, github_host, app_id, installation_id, account_id, target_id, target_type, target_login, status, updated_at)
+    VALUES ('inst-1', 'github.com', '111', '100', 'acc-1', '10', 'Organization', 'acme', 'active', now())`;
+  await sql`INSERT INTO github_repository_collaborators (installation_ref, repository_id, github_user_id, login, role)
+    VALUES ('inst-1', 'repo-1', '6004', 'dana-gh', 'maintain')`;
+  await store.directory.changed(['users', 'principals', 'external_identities', 'github_installations']);
+
+  const repo = { id: 'repo-1', account_id: 'acc-1', full_name: 'acme/app', owner_id: '10', owner_login: 'acme' };
+  const delegate = await createPersonalDelegate(store, 'p-dana', {
+    name: 'Dana Rebuttal Delegate',
+    repository_ids: ['repo-1'],
+    trigger_events: ['check_run.completed', 'issue_comment.created'],
+    trigger_conditions: {
+      exclude_draft: true,
+      require_requested_reviewer: true,
+      require_no_changes_requested: true,
+      rebuttal_require_mention_owner: true,
+      rebuttal_require_prior_delegate_review: true,
+      rebuttal_max_rounds_per_head: 2,
+    },
+    allowed_actions: ['review.comment', 'review.approve'],
+  });
+  assert.equal(delegate.allow_comment_rebuttal_override, false);
+  assert.equal(delegate.trigger_conditions.rebuttal_max_rounds_per_head, 2);
+
+  const headSha = 'e'.repeat(40);
+  const makeSnap = (overrides = {}) => ({
+    number: 88,
+    title: 'Refactor auth parser',
+    body: 'Body',
+    htmlUrl: 'https://github.com/acme/app/pull/88',
+    state: 'open',
+    draft: false,
+    headSha,
+    baseRef: 'main',
+    baseSha: '0'.repeat(40),
+    authorUserId: '9999',
+    authorLogin: 'dev-user',
+    labels: [],
+    requestedReviewerIds: [],
+    requestedReviewerLogins: [],
+    requestedTeamSlugs: [],
+    changedFiles: ['src/auth.ts'],
+    changedLines: 20,
+    checkConclusions: {},
+    latestReviewByUser: {},
+    ...overrides,
+  });
+
+  const commentPayload = (commentId, user, body, isPr = true) => ({
+    action: 'created',
+    issue: { number: 88, ...(isPr ? { pull_request: { url: 'https://api.github.com/repos/acme/app/pulls/88' } } : {}) },
+    comment: {
+      id: commentId,
+      user,
+      body,
+      html_url: `https://github.com/acme/app/pull/88#issuecomment-${commentId}`,
+      created_at: '2026-12-22T09:00:00Z',
+    },
+    sender: user,
+  });
+
+  // 1. Regular issue (not a PR) is ignored completely.
+  const regularIssue = await evaluatePersonalDelegatesForWebhook(
+    store, repo, 'issue_comment',
+    commentPayload(1001, { id: 9999, login: 'dev-user', type: 'User' }, '@dana-gh please look', false),
+    'd-issue',
+    { fetchSnapshot: async () => { throw new Error('must not fetch snapshot for regular issue'); } },
+  );
+  assert.equal(regularIssue.queuedRunIds.length, 0);
+
+  // 2. Bot comments are unconditionally ignored with 0 GitHub API calls.
+  const botComment = await evaluatePersonalDelegatesForWebhook(
+    store, repo, 'issue_comment',
+    commentPayload(1002, { id: 4444, login: 'dependabot[bot]', type: 'Bot' }, '@dana-gh rebasing'),
+    'd-bot',
+    { fetchSnapshot: async () => { throw new Error('must not fetch snapshot for bot comment'); } },
+  );
+  assert.equal(botComment.queuedRunIds.length, 0);
+  assert.equal(botComment.skipped[0].reason, 'comment_from_bot');
+
+  // 3. Owner's own comments are unconditionally ignored (loop prevention).
+  const selfComment = await evaluatePersonalDelegatesForWebhook(
+    store, repo, 'issue_comment',
+    commentPayload(1003, { id: 6004, login: 'dana-gh', type: 'User' }, '@dana-gh note to self'),
+    'd-self',
+    { fetchSnapshot: async () => makeSnap() },
+  );
+  assert.equal(selfComment.queuedRunIds.length, 0);
+  assert.equal(selfComment.skipped[0].reason, 'comment_from_owner');
+
+  // 4. Comment without @dana-gh mention is skipped.
+  const noMention = await evaluatePersonalDelegatesForWebhook(
+    store, repo, 'issue_comment',
+    commentPayload(1004, { id: 9999, login: 'dev-user', type: 'User' }, 'General update on this PR'),
+    'd-nomention',
+    { fetchSnapshot: async () => makeSnap() },
+  );
+  assert.equal(noMention.queuedRunIds.length, 0);
+  assert.equal(noMention.skipped[0].reason, 'comment_missing_owner_mention');
+
+  // 5. PR without prior delegate run or prior owner GitHub review is skipped.
+  const noPrior = await evaluatePersonalDelegatesForWebhook(
+    store, repo, 'issue_comment',
+    commentPayload(1005, { id: 9999, login: 'dev-user', type: 'User' }, '@dana-gh thoughts?'),
+    'd-noprior',
+    { fetchSnapshot: async () => makeSnap() },
+  );
+  assert.equal(noPrior.queuedRunIds.length, 0);
+  assert.equal(noPrior.skipped[0].reason, 'no_prior_delegate_review');
+
+  // 6. Once owner previously left CHANGES_REQUESTED (and GitHub cleared requested_reviewers),
+  //    @dana-gh rebuttal succeeds, allocates attempt=2 (preserving attempt=1 for check_run!), deduplicates same comment_id,
+  //    and caps rounds at rebuttal_max_rounds_per_head=2!
+  const snapWithDanaChanges = () => makeSnap({
+    latestReviewByUser: {
+      '6004': { userId: '6004', login: 'dana-gh', state: 'CHANGES_REQUESTED', commitId: headSha },
+    },
+  });
+
+  const reb1 = await evaluatePersonalDelegatesForWebhook(
+    store, repo, 'issue_comment',
+    commentPayload(1006, { id: 9999, login: 'dev-user', type: 'User' }, '@dana-gh This edge case is unreachable because caller validates input.'),
+    'd-reb1',
+    { fetchSnapshot: async () => snapWithDanaChanges() },
+  );
+  assert.equal(reb1.queuedRunIds.length, 1);
+  const [r1] = await sql`SELECT attempt, trigger_comment_id, trigger_context FROM personal_delegate_runs WHERE id = ${reb1.queuedRunIds[0]}`;
+  assert.equal(Number(r1.attempt), 2);
+  assert.equal(Number(r1.trigger_comment_id), 1006);
+  assert.equal(r1.trigger_context.author_login, 'dev-user');
+
+  // Duplicate delivery of comment 1006 is deduplicated.
+  const reb1Dup = await evaluatePersonalDelegatesForWebhook(
+    store, repo, 'issue_comment',
+    commentPayload(1006, { id: 9999, login: 'dev-user', type: 'User' }, '@dana-gh This edge case is unreachable because caller validates input.'),
+    'd-reb1-dup',
+    { fetchSnapshot: async () => snapWithDanaChanges() },
+  );
+  assert.equal(reb1Dup.queuedRunIds.length, 0);
+  assert.equal(reb1Dup.skipped[0].reason, 'duplicate_comment_id');
+
+  // Normal check_run event on same head_sha can still use attempt=1 (not poisoned by rebuttal!).
+  const checkRes = await evaluatePersonalDelegatesForWebhook(
+    store, repo, 'check_run',
+    { action: 'completed', check_run: { head_sha: headSha, pull_requests: [{ number: 88 }] } },
+    'd-chk',
+    {
+      fetchSnapshot: async () => makeSnap({
+        requestedReviewerIds: ['6004'],
+        requestedReviewerLogins: ['dana-gh'],
+      }),
+    },
+  );
+  assert.equal(checkRes.queuedRunIds.length, 1);
+  const [chkRow] = await sql`SELECT attempt FROM personal_delegate_runs WHERE id = ${checkRes.queuedRunIds[0]}`;
+  assert.equal(Number(chkRow.attempt), 1);
+
+  // Second rebuttal comment succeeds (attempt=3).
+  const reb2 = await evaluatePersonalDelegatesForWebhook(
+    store, repo, 'issue_comment',
+    commentPayload(1007, { id: 9999, login: 'dev-user', type: 'User' }, '@dana-gh Added a unit test link in comment.'),
+    'd-reb2',
+    { fetchSnapshot: async () => snapWithDanaChanges() },
+  );
+  assert.equal(reb2.queuedRunIds.length, 1);
+  const [r2] = await sql`SELECT attempt FROM personal_delegate_runs WHERE id = ${reb2.queuedRunIds[0]}`;
+  assert.equal(Number(r2.attempt), 3);
+
+  // Third rebuttal comment on same head_sha hits rebuttal_max_rounds_per_head=2 cap!
+  const reb3 = await evaluatePersonalDelegatesForWebhook(
+    store, repo, 'issue_comment',
+    commentPayload(1008, { id: 9999, login: 'dev-user', type: 'User' }, '@dana-gh Ping again!'),
+    'd-reb3',
+    { fetchSnapshot: async () => snapWithDanaChanges() },
+  );
+  assert.equal(reb3.queuedRunIds.length, 0);
+  assert.equal(reb3.skipped[0].reason, 'rebuttal_round_cap_reached');
 });

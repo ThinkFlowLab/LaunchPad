@@ -4,14 +4,14 @@ Use the team's names in the recommendation. First identify what must pass **befo
 
 ## Map the team's layers
 
-Some teams call the first expensive suite **L2**. In this guide “controlled L2” means that suite. The [cumulative profiles](layers.md) call the cheap PR suite L2 and the queue gate L3. Map **commands, events and trust** before comparing numbers. Give the mapping once, then use one vocabulary throughout the plan. For example, if L3 means post-merge, call the earlier gate “queue validation” throughout. Keep the cheap suite running even when access to an expensive runner is gated.
+This stratification is advisory rather than rigid. Some teams call the first expensive suite **L2** because L2 already requires dedicated resources or incurs material run cost, while **L3 is a higher-cost superset of L2** that runs across multiple PRs (for example post-merge or several times per day) rather than per PR. Under that model, **every layer from L2 upward must wait for controlled review before running**; if a team considers its L2 cheap enough to run unconditionally on every PR, it is effectively operating at the L1 tier. In this guide “controlled L2” means that first gated per-PR suite. The [cumulative profiles](layers.md) call the cheap PR suite L2 and the queue gate L3. Map **commands, events and trust** before comparing numbers. Give the mapping once, then use one vocabulary throughout the plan. For example, if L3 means post-merge, call the earlier gate “queue validation” throughout. Keep the cheap suite running even when access to an expensive runner is gated.
 
 | Team term | Example scope and trigger | Fit with the cumulative profiles |
 |---|---|---|
 | Common | Contribution guide, PR checklist, test conventions and a failure guide with owners and reproduction steps | Use for self-checks, project review and Actions diagnosis across layers |
 | L1 | Lint and local logic/unit tests on PR open and update | Static L1 and fast hermetic parts of PR L2 |
-| Controlled L2 | Core E2E, service startup or mandatory hardware tests before merge | Cheap, hermetic cases stay in PR L2. Gate costly cases as below, typically in queue L3 |
-| L3 | Default-branch push, real data and deployment combinations, correctness baselines, p99 latency and throughput | Post-merge feedback. Keep any merge blockers in the pre-merge gate |
+| Controlled L2 | Core E2E, service startup or mandatory scarce-resource tests gated per PR before merge | Cheap, hermetic cases stay in PR L2. Gate costly cases as below, typically via label or queue L3 |
+| L3 | Higher-cost superset of L2 running post-merge or across batches of multiple PRs (several times per day): real data and deployment combinations, correctness baselines, p99 latency and throughput | Post-merge or multi-PR batch feedback. Keep any merge blockers in the pre-merge gate |
 | L4 | Nightly full matrix, load and performance trends, runnable documentation examples | Daily L4 |
 | L5 | Weekly or pre-release soak, leak detection, dependency loss and recovery under resource pressure | Scheduled reliability runs and release L5. Keep publication separate |
 
@@ -26,7 +26,7 @@ Example feedback targets are minutes for L1, under 15 minutes through controlled
 5. Actions validate the grant and run controlled L2 for that head. Require a successful result on the current SHA before merge.
 6. Periodically send maintainers a Feishu group or private digest of merge-ready PRs. A human confirms the merge. For queue routes replace steps 4–6 with a digest of **ready to enqueue** PRs, maintainer confirmation, then candidate checks and automatic merge under the ruleset.
 
-Code owners and maintainers can each use a private personal skill and delegate. Start in `shadow` for previews. Active actions need explicit personal authorization, live GitHub permissions and an allowlist (e.g. `label.add:PR-ready`). Escalate self-review, sensitive files or missing authority to a human. For a configured assistant with `merge-digest`, use `list_open_pull_requests` when available and stay silent on empty scheduled results (`stay_silent`). A digest grants no permission. Interactive merge or `enqueue` requires the user's own permission and confirmation bound to the current `head_sha`. Keep workflow changes for human review and merge on GitHub.
+Code owners and maintainers can each use a private personal skill and delegate. Start in `shadow` for previews. Active actions need explicit personal authorization, live GitHub permissions and an allowlist (e.g. `label.add:PR-ready`). Escalate self-review, sensitive files or missing authority to a human. When contributors reply to dispute or clarify a delegate's finding, enabling PR comment rebuttal (`issue_comment.created`) lets the delegate re-evaluate safely under a per-head round cap and anti-injection guardrails (by default, replies may post a `COMMENT` explanation, while any waiver, `APPROVE` or label override escalates to the human owner via Feishu DM). For a configured assistant with `merge-digest`, use `list_open_pull_requests` when available and stay silent on empty scheduled results (`stay_silent`). A digest grants no permission. Interactive merge or `enqueue` requires the user's own permission and confirmation bound to the current `head_sha`. Keep workflow changes for human review and merge on GitHub.
 
 ## Compare the routes
 

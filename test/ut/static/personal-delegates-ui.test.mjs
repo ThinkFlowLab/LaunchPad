@@ -188,8 +188,13 @@ test('#/me/delegates editor supports filter_script, Event JSON Schema viewer, 7-
           mode: 'shadow',
           repository_ids: ['r1'],
           skill_ids: [],
-          trigger_events: ['pull_request.review_requested'],
-          trigger_conditions: {},
+          trigger_events: ['pull_request.review_requested', 'issue_comment.created'],
+          trigger_conditions: {
+            rebuttal_require_mention_owner: true,
+            rebuttal_require_prior_delegate_review: true,
+            rebuttal_max_rounds_per_head: 3,
+          },
+          allow_comment_rebuttal_override: false,
           filter_script: 'function filter(e) { return { decision: "match", reason: "ok" }; }',
           max_script_error_escalations_per_day: 3,
           allowed_actions: ['review.comment'],
@@ -245,10 +250,20 @@ test('#/me/delegates editor supports filter_script, Event JSON Schema viewer, 7-
   await page.run('renderIdentity()');
   const panel = page.$('identity-panel');
   assert.match(textOf(panel), /筛选脚本/);
+  assert.match(textOf(panel), /评论复议（仅评论\/转人工）/);
 
   // Open edit form, insert template, open Schema viewer, run 7-day dry-run, and submit!
   const editBtn = panel.querySelector('[data-testid=personal-delegate-row-del-scripted]').querySelectorAll('button').find(b => b.textContent === '编辑');
   editBtn.click();
+  assert.ok(panel.querySelector('[data-testid=personal-delegate-rebuttal-section]'));
+  const mentionCb = panel.querySelector('[data-testid=pd-rebuttal-mention-owner]');
+  const priorCb = panel.querySelector('[data-testid=pd-rebuttal-prior-review]');
+  const overrideCb = panel.querySelector('[data-testid=pd-rebuttal-allow-override]');
+  const roundsInput = panel.querySelector('[data-testid=pd-rebuttal-max-rounds]');
+  assert.equal(mentionCb.checked, true);
+  assert.equal(priorCb.checked, true);
+  assert.equal(overrideCb.checked, false);
+  assert.equal(roundsInput.value, '3');
   const tplBtn = panel.querySelector('[data-testid=personal-delegate-insert-template-btn]');
   assert.ok(tplBtn);
   tplBtn.click();
@@ -271,4 +286,8 @@ test('#/me/delegates editor supports filter_script, Event JSON Schema viewer, 7-
   await new Promise(r => setTimeout(r, 30));
   assert.match(savedBody.filter_script, /@requires pr\.changed_files/);
   assert.equal(savedBody.max_script_error_escalations_per_day, 3);
+  assert.equal(savedBody.allow_comment_rebuttal_override, false);
+  assert.equal(savedBody.trigger_conditions.rebuttal_require_mention_owner, true);
+  assert.equal(savedBody.trigger_conditions.rebuttal_require_prior_delegate_review, true);
+  assert.equal(savedBody.trigger_conditions.rebuttal_max_rounds_per_head, 3);
 });

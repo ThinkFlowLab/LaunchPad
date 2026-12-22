@@ -344,6 +344,10 @@ export function fromPersonalDelegateEvent(input: {
     review_state?: string | null;
     review_author?: string | null;
     review_body_excerpt?: string | null;
+    comment_id?: number | null;
+    comment_author?: string | null;
+    comment_body_excerpt?: string | null;
+    comment_url?: string | null;
   };
   raw?: Json;
   store?: Store | null;
@@ -351,7 +355,9 @@ export function fromPersonalDelegateEvent(input: {
   const canonicalType = resolveCanonicalEventType(input.event_type);
   if (!canonicalType) throw new Error(`Unsupported personal delegate event type: ${input.event_type}`);
   const s = input.snapshot;
-  const dedupKey = `delegate:${canonicalType}:pr:${s.number}:${s.headSha || input.delivery_id || 'na'}`;
+  const dedupKey = canonicalType === 'issue_comment.created' && input.extra?.comment_id
+    ? `delegate:${canonicalType}:pr:${s.number}:comment:${input.extra.comment_id}`
+    : `delegate:${canonicalType}:pr:${s.number}:${s.headSha || input.delivery_id || 'na'}`;
   const latestReviews = Object.values(s.latestReviewByUser).map(r => ({
     user_id: r.userId,
     login: r.login,
@@ -359,6 +365,10 @@ export function fromPersonalDelegateEvent(input: {
     commit_id: r.commitId,
   }));
 
+  const resolvedActor = strOrNull(
+    input.actor ?? input.extra?.comment_author ?? input.extra?.review_author ?? s.authorLogin,
+    120,
+  );
   const data: Json = {
     repository: input.repository,
     event_type: canonicalType,
@@ -378,13 +388,17 @@ export function fromPersonalDelegateEvent(input: {
     requested_teams: s.requestedTeamSlugs.slice(0, 30),
     check_conclusions: s.checkConclusions,
     latest_reviews: latestReviews,
-    actor: strOrNull(input.actor ?? input.extra?.review_author ?? s.authorLogin, 120),
+    actor: resolvedActor,
     html_url: s.htmlUrl || null,
     ...(input.extra?.added_label ? { added_label: input.extra.added_label } : {}),
     ...(input.extra?.check_name ? { check_name: input.extra.check_name } : {}),
     ...(input.extra?.check_conclusion ? { check_conclusion: input.extra.check_conclusion.toLowerCase() } : {}),
     ...(input.extra?.review_state ? { review_state: input.extra.review_state.toLowerCase(), review_conclusion: input.extra.review_state.toLowerCase() } : {}),
     ...(input.extra?.review_body_excerpt ? { review_body_excerpt: input.extra.review_body_excerpt.slice(0, 1200) } : {}),
+    ...(input.extra?.comment_id != null ? { comment_id: Number(input.extra.comment_id) } : {}),
+    ...(input.extra?.comment_author ? { comment_author: input.extra.comment_author } : {}),
+    ...(input.extra?.comment_body_excerpt ? { comment_body_excerpt: input.extra.comment_body_excerpt.slice(0, 1200) } : {}),
+    ...(input.extra?.comment_url ? { comment_url: input.extra.comment_url } : {}),
   };
 
   return buildCanonicalEventEnvelope({
@@ -392,7 +406,7 @@ export function fromPersonalDelegateEvent(input: {
     occurred_at: input.occurred_at_ms ?? Date.now(),
     project_id: input.project_id,
     repository: input.repository,
-    actor: strOrNull(input.actor ?? input.extra?.review_author ?? s.authorLogin, 120),
+    actor: resolvedActor,
     dedup_key: dedupKey,
     data,
     raw: input.raw,

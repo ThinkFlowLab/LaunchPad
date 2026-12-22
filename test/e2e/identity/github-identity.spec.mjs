@@ -524,16 +524,20 @@ test('个人代理支持可执行筛选脚本、Event JSON Schema 查看与 7 �
     const form = page.getByTestId('personal-delegate-form');
     await expect(form).toBeVisible();
     await form.locator('input[type="text"]').first().fill('Core Scripted Reviewer');
-    // Select repo 101 and ensure pull_request.ready_for_review + pull_request_review.submitted are checked.
+    // Select repo 101 and ensure pull_request.ready_for_review + pull_request_review.submitted + issue_comment.created are checked.
     const repoCheckbox = form.locator('input[type="checkbox"][value="101"]');
     await repoCheckbox.check();
     await form.locator('input[type="checkbox"][value="pull_request.ready_for_review"]').check();
     await form.locator('input[type="checkbox"][value="pull_request_review.submitted"]').check();
+    await form.locator('input[type="checkbox"][value="issue_comment.created"]').check();
+    await expect(form.getByTestId('personal-delegate-rebuttal-section')).toBeVisible();
+    await expect(form.getByTestId('pd-rebuttal-allow-override')).not.toBeChecked();
 
     // Open Draft 2020-12 Event JSON Schema viewer.
     const schemaViewer = form.getByTestId('personal-delegate-schema-viewer');
     await schemaViewer.locator('summary').first().click();
     await expect(schemaViewer).toContainText('event.data.changed_files');
+    await expect(schemaViewer).toContainText('event.data.comment_body_excerpt');
     await expect(schemaViewer).toContainText('helpers.anyPathMatch');
 
     // Insert template and run 7-day four-state dry-run (0 LLM cost).
@@ -545,17 +549,18 @@ test('个人代理支持可执行筛选脚本、Event JSON Schema 查看与 7 �
     await expect(dryRes).toContainText('命中放行');
     await expect(dryRes).toContainText('脚本忽略');
 
-    // Responsive check with form + Schema + dry-run expanded at 1440px and 390px.
+    // Responsive check with form + rebuttal controls + Schema + dry-run expanded at 1440px and 390px.
     for (const width of [1440, 390]) {
       await page.setViewportSize({ width, height: 900 });
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     }
     await page.setViewportSize({ width: 1440, height: 1000 });
 
-    // Submit and verify persisted delegate displays the filter script badge.
+    // Submit and verify persisted delegate displays both filter script and comment rebuttal badges.
     await form.getByRole('button', { name: '创建个人代理', exact: true }).click();
     await expect(page.getByTestId('personal-delegates-list-card')).toContainText('Core Scripted Reviewer');
     await expect(page.getByTestId('personal-delegates-list-card')).toContainText('筛选脚本');
+    await expect(page.getByTestId('personal-delegates-list-card')).toContainText('评论复议（仅评论/转人工）');
     expect(errors).toEqual([]);
   } finally { await f.close(); rmSync(f.h.directory, { recursive: true, force: true }); }
 });

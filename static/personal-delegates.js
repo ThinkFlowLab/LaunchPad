@@ -8,6 +8,7 @@ const PD_TRIGGER_EVENT_LABELS = [
   ['pull_request.synchronize', 'PR 推送新提交 (pull_request.synchronize)'],
   ['pull_request.ready_for_review', 'PR 转为 Ready (ready_for_review)'],
   ['pull_request.reopened', 'PR 重新打开 (reopened)'],
+  ['issue_comment.created', 'PR 评论复议 (issue_comment.created)'],
 ];
 
 const PD_NATIVE_ROLES = ['admin', 'maintain', 'write', 'triage', 'read'];
@@ -818,7 +819,7 @@ async function renderPersonalDelegatesPage(panel, current) {
 
     // Trigger events
     const eventSection = element('div', '', 'pd-field');
-    eventSection.append(element('span', '监听事件（命中后先零成本检查下方确定性前置条件，同一提交至多触发一次）'));
+    eventSection.append(element('span', '监听事件（命中后先零成本检查下方确定性前置条件；PR/Check 事件同一提交至多触发一次，PR 评论复议按评论去重并受单提交轮次上限约束）'));
     const eventChecklist = element('div', '', 'pd-checklist');
     const selectedEvents = new Set(existing?.trigger_events || ['pull_request.review_requested', 'check_run.completed']);
     const eventChecks = [];
@@ -894,6 +895,50 @@ async function renderPersonalDelegatesPage(panel, current) {
       roleChecklist.append(lbl);
     }
     roleChecksWrap.append(roleChecklist);
+
+    // Comment rebuttal controls (effective when issue_comment.created is selected)
+    const rebuttalSection = element('div', '', 'pd-subcard');
+    rebuttalSection.dataset.testid = 'personal-delegate-rebuttal-section';
+    rebuttalSection.append(
+      element('strong', 'PR 评论复议与防注入护栏（勾选 issue_comment.created 时生效）'),
+      note('当开发者在 PR 上回复解释或异议时触发复议（自动忽略普通 Issue、Bot 与本人评论）。默认防注入策略：评论复议仅允许发表 COMMENT 解释坚持意见；若代理建议放行（APPROVE）或改标签，默认拦截并转飞书私聊由本人拍板。'),
+    );
+    const rebuttalToggles = element('div', '', 'pd-checklist');
+    const makeRebuttalToggle = (label, checked, testId) => {
+      const lbl = element('label', '', 'pd-check-item');
+      const cb = element('input');
+      cb.type = 'checkbox';
+      cb.checked = checked;
+      cb.dataset.testid = testId;
+      lbl.append(cb, element('span', label));
+      rebuttalToggles.append(lbl);
+      return cb;
+    };
+    const rebuttalMentionCb = makeRebuttalToggle(
+      '仅当评论明确 @本人 GitHub 账号时触发',
+      cond.rebuttal_require_mention_owner !== false,
+      'pd-rebuttal-mention-owner',
+    );
+    const rebuttalPriorCb = makeRebuttalToggle(
+      '仅对本代理或本人此前审校过的 PR 触发',
+      cond.rebuttal_require_prior_delegate_review !== false,
+      'pd-rebuttal-prior-review',
+    );
+    const rebuttalOverrideCb = makeRebuttalToggle(
+      '允许评论复议直接放行/改标签（默认关闭，推荐保持关闭以防恶意评论注入）',
+      Boolean(existing?.allow_comment_rebuttal_override),
+      'pd-rebuttal-allow-override',
+    );
+    const rebuttalRoundsField = element('label', '', 'pd-field');
+    rebuttalRoundsField.append(element('span', '同一提交最大复议轮次 (1–5)'));
+    const rebuttalRoundsInput = element('input');
+    rebuttalRoundsInput.type = 'number';
+    rebuttalRoundsInput.min = '1';
+    rebuttalRoundsInput.max = '5';
+    rebuttalRoundsInput.value = String(cond.rebuttal_max_rounds_per_head ?? 2);
+    rebuttalRoundsInput.dataset.testid = 'pd-rebuttal-max-rounds';
+    rebuttalRoundsField.append(rebuttalRoundsInput);
+    rebuttalSection.append(rebuttalToggles, rebuttalRoundsField);
 
     // Optional executable JS filter script (QuickJS WASM sandbox, strictly subordinate to the 5 platform guardrails)
     const scriptSection = element('div', '', 'pd-script-section');
@@ -1175,6 +1220,7 @@ async function renderPersonalDelegatesPage(panel, current) {
       condToggles,
       condGrid,
       roleChecksWrap,
+      rebuttalSection,
       scriptSection,
       actionSection,
       humanPathsField,
@@ -1209,7 +1255,11 @@ async function renderPersonalDelegatesPage(panel, current) {
             required_labels_all: pdParseCsv(labelsAllInput.value),
             required_labels_none: pdParseCsv(labelsNoneInput.value),
             changed_paths_any: pdParseCsv(pathsAnyInput.value),
+            rebuttal_require_mention_owner: rebuttalMentionCb.checked,
+            rebuttal_require_prior_delegate_review: rebuttalPriorCb.checked,
+            rebuttal_max_rounds_per_head: Math.max(1, Math.min(5, Number(rebuttalRoundsInput.value || 2))),
           },
+          allow_comment_rebuttal_override: rebuttalOverrideCb.checked,
           filter_script: scriptArea.value.trim() ? scriptArea.value : null,
           max_script_error_escalations_per_day: Math.max(1, Math.min(20, Number(scriptErrCapInput.value || 5))),
           allowed_actions: pdNormalizeAllowedActionsFromForm(
@@ -1331,6 +1381,9 @@ async function renderPersonalDelegatesPage(panel, current) {
           ...(r.script_error_line != null ? [pdBadge(`第 ${r.script_error_line} 行`, 'pd-badge-danger')] : []),
           element('strong', `${r.repository_full_name || r.repository_id}#${r.pr_number}`),
           pdBadge(String(r.head_sha || '').slice(0, 10)),
+          ...(r.trigger_comment_id != null
+            ? [pdBadge(`评论 #${r.trigger_comment_id}${r.trigger_context?.author_login ? ` (@${r.trigger_context.author_login})` : ''}`, 'pd-badge-info')]
+            : []),
           element('span', `${r.trigger_event} · ${pdFormatTime(r.created_at)}`, 'muted'),
         );
         row.append(head);
@@ -1374,6 +1427,9 @@ async function renderPersonalDelegatesPage(panel, current) {
         element('strong', del.name),
         pdBadge(del.enabled ? '已启用' : '已停用', del.enabled ? 'pd-badge-ok' : ''),
         pdBadge(del.mode === 'active' ? 'Active 生效' : 'Shadow 试跑', del.mode === 'active' ? 'pd-badge-ok' : 'pd-badge-info'),
+        ...(del.trigger_events.includes('issue_comment.created')
+          ? [pdBadge(del.allow_comment_rebuttal_override ? '评论复议（允许改判）' : '评论复议（仅评论/转人工）', del.allow_comment_rebuttal_override ? 'pd-badge-warn' : 'pd-badge-info')]
+          : []),
         ...(del.filter_script ? [pdBadge('筛选脚本', 'pd-badge-info')] : []),
       );
       const right = element('div', '', 'actions');

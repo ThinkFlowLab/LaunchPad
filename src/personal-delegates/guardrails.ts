@@ -27,6 +27,7 @@ export const ALLOWED_TRIGGER_EVENTS = [
   'pull_request.reopened',
   'check_run.completed',
   'pull_request_review.submitted',
+  'issue_comment.created',
 ] as const;
 
 export type PersonalDelegateTriggerEvent = (typeof ALLOWED_TRIGGER_EVENTS)[number];
@@ -62,6 +63,8 @@ export interface GuardrailEvaluationInput {
   allowedActions: readonly string[];
   humanOnlyPaths: readonly string[];
   maxChangedLines: number | null;
+  triggerEvent?: string;
+  allowCommentRebuttalOverride?: boolean;
   decision: DelegateDecision;
 }
 
@@ -372,6 +375,17 @@ export async function evaluateDelegateGuardrails(
         disposition: 'escalated',
         reason: 'max_changed_lines_exceeded',
         detail: `PR changes ${livePr.changedLines} lines, exceeding max_changed_lines (${input.maxChangedLines}); escalated to human review.`,
+      };
+    }
+    // Anti-prompt-injection rebuttal guardrail: untrusted PR comments may never socially-engineer an automatic
+    // APPROVE or label change unless the owner explicitly opted in via `allow_comment_rebuttal_override`.
+    if (input.triggerEvent === 'issue_comment.created' && !input.allowCommentRebuttalOverride) {
+      return {
+        allow: false,
+        disposition: 'escalated',
+        reason: 'comment_rebuttal_requires_human_override',
+        detail:
+          'Comment-triggered rebuttal proposed APPROVE or label writes while allow_comment_rebuttal_override is disabled; escalated to human owner.',
       };
     }
   }
