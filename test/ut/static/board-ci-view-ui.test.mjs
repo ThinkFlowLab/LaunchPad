@@ -392,14 +392,14 @@ test('GSBCiView large-repo defaults collapse calendar & topology, filter empty w
 
   const html = V.render({ status: 'ok', data: ciData }, { key: 'main', ref: 'main', default: true }, { generated_at: '2026-12-18T12:00:00Z' }, { fetchShard: false });
 
-  // Large repo defaults: collapsed calendar sub-rows, collapsed topology, focus topology filter.
+  // Large repo defaults: collapsed calendar sub-rows; the topology has no fold and starts with every workflow node.
   assert.equal(V.state.expandMode, 'collapsed');
-  assert.equal(V.state.topoCollapsed, true);
-  assert.equal(V.state.topoFilter, 'focus');
+  assert.equal(V.state.topoFilter, 'all');
   assert.doesNotMatch(html, /class="ci-sub-row"/, 'large repo starts with all calendar sub-rows collapsed');
-  assert.doesNotMatch(html, /class="ci-topo-svg"/, 'large repo starts with topology collapsed');
-  assert.match(html, /ci-topo-collapsed-bar/);
-  assert.match(html, /展开门禁与定时/);
+  assert.match(html, /class="ci-topo-svg"/, 'large repo shows the topology unfolded');
+  assert.equal((html.match(/class="topo-node topo-wf /g) || []).length, wfNodes.length, 'every workflow node is drawn by default');
+  assert.doesNotMatch(html, /data-ci-topo-toggle|展开拓扑|收起拓扑/, 'the topology card offers no fold toggle');
+  assert.match(html, /data-ci-topo-filter="focus"/, 'the 门禁与定时 filter stays available on request');
 
   // Tiered alerts: gate before scheduled before other; disabled_manually excluded.
   assert.match(html, /CI 异常 \(3\)/);
@@ -536,12 +536,13 @@ test('GSBCiView health overview: summary, six tiles, problem list, scenario-grou
   const render = () => V.render({ status: 'ok', data: ciData }, line, { generated_at: '2026-12-11T12:00:00Z' }, { fetchShard: false });
   const html = render();
 
-  // No sidebar on the overview; overview -> problems -> CI list -> topology (collapsed by default).
+  // No sidebar on the overview; overview -> problems -> CI list -> topology (always unfolded).
   assert.match(html, /data-ci-mode="overview"/);
   assert.doesNotMatch(html, /ci-sidebar/);
   const order = ['ci-health-overview', 'ci-problem-list', 'ci-list', 'ci-topo-card'].map((m) => html.indexOf(m));
   assert.ok(order.every((i, k) => i > 0 && (k === 0 || i > order[k - 1])), `section order ${order}`);
-  assert.match(html, /ci-topo-card is-collapsed/);
+  assert.match(html, /<section class="card ci-topo-card" [^>]*>[\s\S]*class="ci-topo-svg"/, 'topology renders unfolded under the list');
+  assert.doesNotMatch(html, /data-ci-topo-toggle/);
 
   // 30-day window by default; the previous period is incomplete, so no change is shown.
   assert.match(html, /近 30 天共运行 40 次/);

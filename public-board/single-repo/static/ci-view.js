@@ -247,7 +247,6 @@
     mobileDrawerOpen: false,
     alertOtherExpanded: false,
     topoFilter: 'all',
-    topoCollapsed: false,
     groupMode: 'trigger',
     dayWindow: 12,
     expandMode: 'alerts',
@@ -283,15 +282,8 @@
     if (prevLine !== lineKey) {
       CI_STATE.expandedKeys = new Set();
       CI_STATE.expandMode = activeCount > LARGE_REPO_EXPAND_THRESHOLD ? 'collapsed' : 'alerts';
-      // The health overview comes first; the topology stays folded until asked for.
-      CI_STATE.topoCollapsed = hasHealthModel(ciData) || activeCount > LARGE_REPO_TOPO_THRESHOLD;
-      if (activeCount > LARGE_REPO_TOPO_THRESHOLD) {
-        const wfNodes = ciData.topology?.workflow_nodes || [];
-        const hasFocus = wfNodes.some((w) => w.required_gate || w.is_scheduled || w.failure_streak > 0);
-        CI_STATE.topoFilter = hasFocus ? 'focus' : 'all';
-      } else {
-        CI_STATE.topoFilter = 'all';
-      }
+      // The topology is never folded and starts with every node shown; the filters only narrow it on request.
+      CI_STATE.topoFilter = 'all';
       CI_STATE.sidebarRemovedOpen = false;
       CI_STATE.alertOtherExpanded = false;
     }
@@ -953,7 +945,6 @@
   // ------------------------------------------------------------- SVG topology
   function renderTopologyCard(ciData) {
     const topo = ciData.topology || {};
-    const collapsed = CI_STATE.topoCollapsed;
     const filter = CI_STATE.topoFilter;
     const allWfNodes = topo.workflow_nodes || [];
     const activeCount = (ciData.catalog || []).filter((w) => w.state === 'active' && !w.reusable_only).length;
@@ -962,11 +953,7 @@
       const cat = catalogByKey.get(w.key);
       return cat ? hasDeclaredSchedule(cat) : Boolean(w.is_scheduled);
     };
-    const gateCount = allWfNodes.filter((w) => w.required_gate).length;
     const focusCount = allWfNodes.filter((w) => w.required_gate || isTopoNodeScheduled(w) || w.failure_streak > 0).length;
-    const triggerCount = (topo.trigger_groups || []).length;
-    const reusableCount = (topo.reusable_nodes || []).length;
-    const downstreamCount = (topo.downstream_nodes || []).length;
 
     const filterDefs = [
       ['all', '全部'],
@@ -979,27 +966,8 @@
     ).join('');
 
     const listTarget = hasHealthModel(ciData) && CI_STATE.listView !== 'calendar' ? '清单' : '日历';
-    const body = collapsed ? '' : renderTopologySvg(topo, filter, catalogByKey, listTarget);
-
-    const summaryBits = [
-      `${n(activeCount)} 个活跃 Workflow`,
-      triggerCount ? `${n(triggerCount)} 类触发` : null,
-      gateCount ? `${n(gateCount)} 个门禁` : null,
-      reusableCount ? `${n(reusableCount)} 个复用子流` : null,
-      downstreamCount ? `${n(downstreamCount)} 条下游链` : null,
-    ].filter(Boolean).join(' · ');
-
-    const collapsedBar = collapsed
-      ? `<div class="ci-topo-collapsed-bar">
-          <span class="muted small">${esc(summaryBits)}（${hasHealthModel(ciData) ? '默认折叠，先看上方清单' : '大仓默认折叠以保障首屏直达运行日历'}）</span>
-          <div class="ci-topo-collapsed-actions">
-            ${focusCount > 0 ? `<button type="button" class="btn small" data-ci-topo-expand-filter="focus">展开门禁与定时 (${focusCount})</button>` : ''}
-            <button type="button" class="btn small" data-ci-topo-expand-filter="all">展开全部 (${allWfNodes.length})</button>
-          </div>
-        </div>`
-      : '';
-
-    return `<section class="card ci-topo-card${collapsed ? ' is-collapsed' : ''}" aria-label="触发与依赖全景图">
+    // Always rendered in full: the card has no fold, only the filter buttons.
+    return `<section class="card ci-topo-card" aria-label="触发与依赖全景图">
       <div class="ci-card-head">
         <div class="ci-card-title-wrap">
           <h3>触发与依赖全景图</h3>
@@ -1007,10 +975,9 @@
         </div>
         <div class="ci-card-actions">
           <div class="seg small-seg" role="group" aria-label="拓扑筛选">${filterBtns}</div>
-          <button type="button" class="btn small" data-ci-topo-toggle aria-expanded="${!collapsed}">${collapsed ? '展开拓扑 ▼' : '收起拓扑 ▲'}</button>
         </div>
       </div>
-      ${collapsed ? collapsedBar : `<div class="ci-topo-scroll">${body}</div>`}
+      <div class="ci-topo-scroll">${renderTopologySvg(topo, filter, catalogByKey, listTarget)}</div>
     </section>`;
   }
 
@@ -2659,25 +2626,9 @@
         return;
       }
 
-      const topoToggle = ev.target.closest('[data-ci-topo-toggle]');
-      if (topoToggle) {
-        CI_STATE.topoCollapsed = !CI_STATE.topoCollapsed;
-        triggerRerender();
-        return;
-      }
-
-      const topoExpandFilter = ev.target.closest('[data-ci-topo-expand-filter]');
-      if (topoExpandFilter) {
-        CI_STATE.topoFilter = topoExpandFilter.dataset.ciTopoExpandFilter || 'all';
-        CI_STATE.topoCollapsed = false;
-        triggerRerender();
-        return;
-      }
-
       const topoFilter = ev.target.closest('[data-ci-topo-filter]');
       if (topoFilter) {
         CI_STATE.topoFilter = topoFilter.dataset.ciTopoFilter || 'all';
-        if (CI_STATE.topoCollapsed) CI_STATE.topoCollapsed = false;
         triggerRerender();
         return;
       }

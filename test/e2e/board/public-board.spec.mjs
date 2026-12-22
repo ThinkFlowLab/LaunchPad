@@ -632,11 +632,10 @@ test('CI tab leads from health overview and problems to the CI list, calendar, t
     for (const { fg, bg } of pillColors) expect(contrastRatio(fg, bg)).toBeGreaterThanOrEqual(4.5);
     await page.locator('#tab-ci [data-ci-list-view="list"]').click();
 
-    // The topology starts collapsed below the list; expanded, it filters and highlights the matching list row.
+    // The topology sits unfolded below the list with no fold toggle; it filters and highlights the matching list row.
     const topoSvg = page.locator('#tab-ci .ci-topo-svg');
-    await expect(topoSvg).toHaveCount(0);
-    await page.locator('#tab-ci [data-ci-topo-toggle]').click();
     await expect(topoSvg).toBeVisible();
+    await expect(page.locator('#tab-ci [data-ci-topo-toggle]')).toHaveCount(0);
     await expect(topoSvg).toContainText('workflow_call');
     await expect(topoSvg).toContainText('workflow_run');
     await page.locator('#tab-ci .ci-topo-card [data-ci-topo-filter="scheduled"]').click();
