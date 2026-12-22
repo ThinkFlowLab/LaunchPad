@@ -1296,15 +1296,20 @@ test('compose.node.yaml volume labels pass real Projects/AssistantComputers trus
   const nodeFlaky = await h.spawnNode(createdOffline.value.pairing_token);
   const rebind102 = await admin('/api/repositories/102/node', 'PUT', { node_id: 'node-flaky' });
   assert.equal(rebind102.status, 200);
-  // Disconnect node-flaky and mark offline
+  // Join the rebind's background reconcile before disconnecting. Otherwise it can dispatch a
+  // request after the transport closes but before the center knows the node is offline.
+  await h.projects.reconcile();
   await nodeFlaky.agent.stop();
   await seed(h.store, "UPDATE compute_nodes SET status='offline' WHERE id='node-flaky'");
 
+  // The setup pass may have made 103 ready. Require the offline pass to refresh it.
+  await seed(h.store, "UPDATE project_environments SET state='unavailable' WHERE repository_id='103'");
   // Run reconcile(): repo 102 (ordered before 103) is bound to offline node-flaky, yet repo 103 on local MUST still reconcile to ready!
   await h.projects.reconcile();
   const env102 = copyGet(h.store, 'SELECT state,error FROM project_environments WHERE repository_id=?', '102');
   const env103 = copyGet(h.store, 'SELECT state FROM project_environments WHERE repository_id=?', '103');
   assert.equal(env102?.state, 'unavailable');
+  assert.equal(env102?.error, 'node_offline');
   assert.equal(env103?.state, 'ready', 'later healthy repository must still reconcile when an earlier repository node is offline');
 
   // Deleting repo 102 while its bound remote node is offline must succeed without wedging on GET /v1/projects/102
