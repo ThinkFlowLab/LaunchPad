@@ -31,6 +31,7 @@ test('channel event subscriptions UI maps error/reason copy, renders cards/histo
       prompt: '汇报失败根因和关联 Issue/PR 链接。',
       filter_script: SAMPLE_SCRIPT,
       has_filter_script: true,
+      script_dependencies: ['pr.changed_files'],
       projects: [{ id: '101', full_name: 'acme/app' }],
       project_ids: ['101'],
       project_names: ['acme/app'],
@@ -120,6 +121,9 @@ test('channel event subscriptions UI maps error/reason copy, renders cards/histo
             state: 'delivered',
             reason: 'script_unknown:待确认的新失败类型',
             error: null,
+            script_decision: 'unknown',
+            script_reason: '待确认的新失败类型',
+            script_tags: ['e2e', 'triage'],
             title: 'L3 UI E2E Nightly #9001',
             html_url: 'https://github.com/acme/app/actions/runs/9001',
             created_at: createdAt,
@@ -132,6 +136,9 @@ test('channel event subscriptions UI maps error/reason copy, renders cards/histo
             state: 'filtered_script',
             reason: '仅为文档拼写检查',
             error: null,
+            script_decision: 'ignore',
+            script_reason: '仅为文档拼写检查',
+            script_tags: [],
             title: 'L3 UI E2E Docs #9002',
             html_url: 'javascript:alert(1)',
             created_at: createdAt - 60_000,
@@ -144,11 +151,49 @@ test('channel event subscriptions UI maps error/reason copy, renders cards/histo
             state: 'suppressed',
             reason: 'script_error_circuit_open',
             error: null,
+            script_decision: 'error',
+            script_reason: 'TypeError: boom',
+            script_error_code: 'runtime_error',
+            script_error_line: 7,
+            script_tags: [],
             title: '排查失败',
             html_url: null,
             created_at: createdAt - 120_000,
           },
         ],
+      }];
+    }
+    if (method === 'GET' && path.startsWith('/api/channels/event-schemas')) {
+      return [200, {
+        schema_version: '1.0',
+        json_schema_draft: 'https://json-schema.org/draft/2020-12/schema',
+        contract: {
+          helpers: {
+            'helpers.glob(value, pattern, caseInsensitive?)': 'Linear-time glob matching',
+            'helpers.anyPathMatch(paths, patterns)': 'Path glob matching',
+          },
+        },
+        events: [{
+          event_type: 'workflow_run.completed',
+          label: 'Actions 工作流完成',
+          description: 'GitHub Actions workflow_run completed event.',
+          optional_dependencies: [{ key: 'pr.changed_files', note: '按需拉取 PR 改动文件列表' }],
+          schema: {
+            type: 'object',
+            properties: {
+              data: {
+                type: 'object',
+                required: ['repository', 'conclusion'],
+                properties: {
+                  repository: { type: 'string' },
+                  display_title: { type: ['string', 'null'] },
+                  conclusion: { type: ['string', 'null'] },
+                },
+              },
+            },
+          },
+          example: { event_type: 'workflow_run.completed', data: { display_title: 'L3 UI E2E Nightly' } },
+        }],
       }];
     }
     if (method === 'POST' && path === '/api/channels/chats/chat-1/event-subscriptions/preview') {
@@ -159,6 +204,7 @@ test('channel event subscriptions UI maps error/reason copy, renders cards/histo
         stage1_matched: 6,
         script_evaluated: 6,
         script_counts: { ignore: 2, match: 2, unknown: 1, error: 1 },
+        script_dependencies: ['pr.changed_files'],
         quiet_dropped: 1,
         estimated_triggers: 3,
         warnings: [
@@ -175,6 +221,7 @@ test('channel event subscriptions UI maps error/reason copy, renders cards/histo
             created_at: createdAt,
             script_decision: 'match',
             script_reason: '核心主流程失败',
+            script_tags: ['ci', 'p0'],
           },
           {
             event_type: 'workflow_run.completed',
@@ -186,7 +233,9 @@ test('channel event subscriptions UI maps error/reason copy, renders cards/histo
             created_at: createdAt - 30_000,
             script_decision: 'error',
             script_reason: 'TypeError: cannot read property',
+            script_error_code: 'runtime_error',
             script_error_line: 4,
+            script_tags: [],
           },
         ],
       }];
@@ -219,6 +268,10 @@ test('channel event subscriptions UI maps error/reason copy, renders cards/histo
   assert.equal(page.run("eventSubDuration(120000)"), '2 分钟');
   assert.equal(page.run("eventSubDuration(45000)"), '45 秒');
   assert.deepEqual([...page.run("eventSubCsv('failure, timed_out，cancelled\\naction_required')")], ['failure', 'timed_out', 'cancelled', 'action_required']);
+  assert.equal(page.run("eventSubUtf8Bytes('hello中文')"), 11);
+  assert.match(page.run("eventSubScriptTemplateForEvents(['pull_request.opened'])"), /@requires pr\.changed_files/);
+  assert.match(page.run("eventSubScriptTemplateForEvents(['workflow_run.completed'])"), /display_title/);
+  assert.match(page.run("eventSubScriptTemplateForEvents(['issue.opened'])"), /hasAnyLabel/);
 
   const box = await page.run("channelEventSubscriptions('chat-1')");
   const articles = findAll(box, n => n.tagName === 'ARTICLE');
@@ -228,6 +281,7 @@ test('channel event subscriptions UI maps error/reason copy, renders cards/histo
   assert.match(firstText, /生效中 · L3 UI E2E 失败告警/);
   assert.match(firstText, /只读唤醒/);
   assert.match(firstText, /筛选脚本/);
+  assert.match(firstText, /按需依赖: pr\.changed_files/);
   assert.match(firstText, /项目：acme\/app/);
   assert.match(firstText, /运行名: L3 UI E2E\*/);
   assert.match(firstText, /排除 AI 自身派发/);
@@ -251,6 +305,10 @@ test('channel event subscriptions UI maps error/reason copy, renders cards/histo
   assert.match(drawerText, /已发送消息/);
   assert.match(drawerText, /脚本已忽略/);
   assert.match(drawerText, /已抑制/);
+  assert.match(drawerText, /脚本未知（交助手）/);
+  assert.match(drawerText, /#e2e/);
+  assert.match(drawerText, /脚本报错/);
+  assert.match(drawerText, /第 7 行/);
   assert.match(drawerText, /脚本未知交助手：待确认的新失败类型/);
   assert.match(drawerText, /已达当日脚本错误升级上限，已熔断停止自动唤醒/);
   const histLinks = findAll(drawer, n => n.tagName === 'A');
@@ -279,11 +337,31 @@ test('channel event subscriptions UI maps error/reason copy, renders cards/histo
   assert.match(previewText, /扫描近 7 天事件 42 条（已达 500 条扫描上限）/);
   assert.match(previewText, /基础过滤命中 6 条/);
   assert.match(previewText, /筛选脚本评估 6 条（命中 2 \/ 忽略 2 \/ 未知 1 \/ 报错 1）/);
+  assert.match(previewText, /检测到脚本按需数据依赖：pr\.changed_files/);
+  assert.match(previewText, /命中 \(match\)/);
+  assert.match(previewText, /未知交助手 \(unknown\)/);
+  assert.match(previewText, /#ci/);
   assert.match(previewText, /静默丢弃 1 条/);
   assert.match(previewText, /预计触发 3 次/);
   assert.match(previewText, /核心主流程失败/);
   assert.match(previewText, /第 4 行/);
   assert.match(previewText, /GitHub App 尚未订阅 workflow_run 事件/);
+
+  // Interactive Event JSON Schema viewer loads selected events and renders helpers + data fields.
+  const schemaDetails = findAll(form, n => n.dataset?.testid === 'event-sub-schema-viewer')[0];
+  schemaDetails.open = true;
+  schemaDetails.listeners.toggle[0]();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  const schemaText = textOf(schemaDetails);
+  assert.match(schemaText, /helpers\.glob/);
+  assert.match(schemaText, /data\.display_title/);
+  assert.match(schemaText, /pr\.changed_files/);
+  assert.match(schemaText, /示例事件 JSON/);
+  assert.match(schemaText, /完整 JSON Schema（Draft 2020-12）/);
+
+  // Byte counter reflects current script size.
+  const bytesText = findAll(form, n => n.dataset?.testid === 'event-sub-script-bytes')[0].textContent;
+  assert.match(bytesText, /\d+ \/ 16384 B/);
 
   const previewReq = requests.find(r => r.path === '/api/channels/chats/chat-1/event-subscriptions/preview');
   assert.deepEqual(previewReq.body.projects, ['101']);

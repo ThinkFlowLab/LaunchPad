@@ -115,6 +115,96 @@ function eventSubFilterSummary(filters) {
   if (Array.isArray(f.rule_ids) && f.rule_ids.length) parts.push('规则 ID: ' + f.rule_ids.join(', '));
   return parts.join(' · ');
 }
+const EVENT_SUB_SCRIPT_MAX_BYTES = 16384;
+const eventScriptDecisionMeta = {
+  match: ['脚本命中', 'feishu-binding-badge-success'],
+  ignore: ['脚本忽略', 'feishu-binding-badge-muted'],
+  unknown: ['脚本未知（交助手）', 'feishu-binding-badge-warning'],
+  error: ['脚本报错', 'feishu-binding-badge-danger'],
+};
+function eventSubUtf8Bytes(text) {
+  const s = String(text || '');
+  if (!s) return 0;
+  if (typeof Blob === 'function') return new Blob([s]).size;
+  let bytes = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 0x80) bytes += 1;
+    else if (c < 0x800) bytes += 2;
+    else if (c >= 0xd800 && c <= 0xdbff) { bytes += 4; i++; }
+    else bytes += 3;
+  }
+  return bytes;
+}
+function eventSubDecisionBadge(decision) {
+  if (!decision) return null;
+  const [label, tone] = eventScriptDecisionMeta[decision] || [String(decision), 'feishu-binding-badge-muted'];
+  return element('span', label, 'feishu-binding-badge ' + tone);
+}
+function eventSubTagPills(tags) {
+  if (!Array.isArray(tags) || !tags.length) return null;
+  const wrap = element('span', '', 'channel-event-tags');
+  for (const tag of tags) {
+    wrap.append(element('span', '#' + String(tag), 'channel-event-code-chip'));
+  }
+  return wrap;
+}
+function eventSubSchemaFieldType(def) {
+  if (!def || typeof def !== 'object') return 'any';
+  if (Array.isArray(def.enum) && def.enum.length) return def.enum.map(v => JSON.stringify(v)).join(' | ');
+  if (Array.isArray(def.type)) return def.type.join(' | ');
+  if (def.type === 'array') {
+    const itemType = def.items ? eventSubSchemaFieldType(def.items) : 'any';
+    return itemType + '[]';
+  }
+  return String(def.type || 'any');
+}
+function eventSubScriptTemplateForEvents(events) {
+  const list = Array.isArray(events) ? events : [];
+  if (list.some(e => String(e).startsWith('pull_request.'))) {
+    return [
+      '// @requires pr.changed_files',
+      'function filter(event, helpers) {',
+      '  const files = helpers.arr(event.data.changed_files);',
+      '  if (helpers.anyPathMatch(files, ["docs/**", "*.md"])) {',
+      '    return { decision: "ignore", reason: "仅修改文档文件" };',
+      '  }',
+      '  if (helpers.anyPathMatch(files, ["src/**", "db/migrations/**"])) {',
+      '    return { decision: "match", reason: "命中核心代码或迁移改动", tags: ["core"] };',
+      '  }',
+      '  return { decision: "unknown", reason: "非预期目录改动，交助手判断并完善脚本" };',
+      '}',
+    ].join('\n');
+  }
+  if (list.some(e => e === 'workflow_run.completed' || e === 'workflow_job.completed')) {
+    return [
+      'function filter(event, helpers) {',
+      '  const title = helpers.str(event.data.display_title || event.data.workflow_name || event.data.job_name);',
+      '  const conclusion = helpers.lower(event.data.conclusion);',
+      '  if (conclusion === "success" || conclusion === "skipped") {',
+      '    return { decision: "ignore", reason: "运行已成功或跳过" };',
+      '  }',
+      '  if (conclusion === "failure" && helpers.includesAny(title, ["e2e", "release", "nightly"])) {',
+      '    return { decision: "match", reason: "核心巡检/E2E 失败", tags: ["ci-failure"] };',
+      '  }',
+      '  return { decision: "unknown", reason: "需要助手结合日志确认是否为偶发抖动" };',
+      '}',
+    ].join('\n');
+  }
+  return [
+    'function filter(event, helpers) {',
+    '  const title = helpers.str(event.data.title);',
+    '  const labels = helpers.arr(event.data.labels);',
+    '  if (helpers.hasAnyLabel(labels, ["wontfix", "duplicate"])) {',
+    '    return { decision: "ignore", reason: "已标记忽略标签" };',
+    '  }',
+    '  if (helpers.hasAnyLabel(labels, ["P0", "bug"]) || helpers.includesAny(title, ["regression", "OOM"])) {',
+    '    return { decision: "match", reason: "命中高优先级故障信号", tags: ["priority"] };',
+    '  }',
+    '  return { decision: "unknown", reason: "边界情况交助手判断" };',
+    '}',
+  ].join('\n');
+}
 function eventDeliveryBadge(stateKey) {
   const [caption, tone] = eventDeliveryStates[stateKey] || [String(stateKey || '未知'), ''];
   return element('span', caption, 'status' + (tone ? ' status-' + tone : ''));
@@ -177,6 +267,9 @@ async function channelEventSubscriptions(chatId) {
       if (s.has_filter_script || s.filter_script) {
         titleRow.append(element('span', '筛选脚本', 'feishu-binding-badge feishu-binding-badge-warning'));
       }
+      if (Array.isArray(s.script_dependencies) && s.script_dependencies.length) {
+        titleRow.append(element('span', '按需依赖: ' + s.script_dependencies.join(', '), 'feishu-binding-badge feishu-binding-badge-muted'));
+      }
       row.append(titleRow);
 
       const projectsText = Array.isArray(s.project_names) && s.project_names.length
@@ -205,7 +298,9 @@ async function channelEventSubscriptions(chatId) {
       row.append(note(guardrailParts.join(' · ')));
 
       row.append(element('p', '处理提示词：' + s.prompt));
-      if (s.filter_script) row.append(note('筛选脚本：已配置（' + s.filter_script.length + ' 字符）'));
+      if (s.filter_script) {
+        row.append(note(`筛选脚本：已配置（${eventSubUtf8Bytes(s.filter_script)} B / ${EVENT_SUB_SCRIPT_MAX_BYTES} B）`));
+      }
 
       const latest = Array.isArray(s.deliveries) ? s.deliveries[0] : null;
       if (latest) {
@@ -240,12 +335,21 @@ async function channelEventSubscriptions(chatId) {
               element('strong', eventLabelMap.get(item.event_type) || item.event_type),
               element('span', `${item.repository || item.project_id} · ${scheduleTime(item.created_at, s.timezone)}`, 'muted'),
             );
+            const decisionBadge = eventSubDecisionBadge(item.script_decision);
+            if (decisionBadge) head.append(decisionBadge);
+            const tagPills = eventSubTagPills(item.script_tags);
+            if (tagPills) head.append(tagPills);
             entry.append(head);
             const titleText = item.title || item.dedup_key;
             if (titleText) {
               const titleLine = element('div', '', 'channel-event-history-title');
               titleLine.append(item.html_url ? channelLink(item.html_url, String(titleText)) : element('span', String(titleText)));
               entry.append(titleLine);
+            }
+            if (item.script_reason) {
+              const lineHint = item.script_error_line != null ? `（第 ${item.script_error_line} 行）` : '';
+              const codeHint = item.script_error_code ? ` [${item.script_error_code}]` : '';
+              entry.append(note(`脚本判定${lineHint}${codeHint}：${item.script_reason}`));
             }
             if (item.error) entry.append(note('错误：' + eventSubError(item.error)));
             else if (item.reason) entry.append(note('说明：' + eventSubReasonText(item.reason)));
@@ -378,16 +482,202 @@ async function channelEventSubscriptions(chatId) {
     prompt.placeholder = '例如：汇总失败根因、关联 Issue/PR 链接；若仅为已知临时抖动且无需人工介入，请调用 stay_silent。';
     form.append(field('助手处理提示词（强制只读唤醒）', prompt));
 
-    const filterScript = document.createElement('textarea');
-    filterScript.name = 'event_sub_filter_script_' + chatId;
-    filterScript.value = '';
-    filterScript.rows = 6;
-    filterScript.placeholder = '可选：纯 JavaScript（ES2020+，QuickJS WASM 沙箱），定义 function filter(event, helpers) 返回 { decision: "ignore"|"match"|"unknown"|"error", reason: "..." }。留空则仅按基础过滤条件触发。';
-    form.append(field('筛选脚本（可选，QuickJS WASM 沙箱）', filterScript));
+    const scriptSection = element('div', '', 'channel-event-script-box');
+    scriptSection.setAttribute('data-testid', 'event-sub-script-section');
 
-    const maxScriptErrors = channelField(form, '每日脚本错误升级上限（1–20）', 'event_sub_max_script_errors_' + chatId, '5', 'number');
+    const scriptId = 'event_sub_filter_script_' + chatId;
+    const scriptHead = element('div', '', 'channel-event-script-head');
+    const scriptLabel = document.createElement('label');
+    scriptLabel.setAttribute('for', scriptId);
+    scriptLabel.textContent = '筛选脚本（可选，QuickJS WASM 沙箱）';
+    const scriptTools = element('div', '', 'channel-event-script-tools');
+    const byteCounter = element('span', `0 / ${EVENT_SUB_SCRIPT_MAX_BYTES} B`, 'channel-event-script-counter');
+    byteCounter.setAttribute('data-testid', 'event-sub-script-bytes');
+
+    const filterScript = document.createElement('textarea');
+    filterScript.id = scriptId;
+    filterScript.name = scriptId;
+    filterScript.className = 'channel-event-script-textarea';
+    filterScript.setAttribute('data-testid', 'event-sub-filter-script');
+    filterScript.setAttribute('spellcheck', 'false');
+    filterScript.setAttribute('autocomplete', 'off');
+    filterScript.setAttribute('autocapitalize', 'off');
+    filterScript.value = '';
+    filterScript.rows = 8;
+    filterScript.placeholder = '可选：纯 JavaScript（ES2020+，QuickJS WASM 沙箱），定义 function filter(event, helpers) 返回 { decision: "ignore"|"match"|"unknown"|"error", reason: "..." }。留空则仅按基础过滤条件触发。';
+
+    const updateScriptByteCounter = () => {
+      const bytes = eventSubUtf8Bytes(filterScript.value);
+      const over = bytes > EVENT_SUB_SCRIPT_MAX_BYTES;
+      byteCounter.textContent = `${bytes} / ${EVENT_SUB_SCRIPT_MAX_BYTES} B${over ? '（超出上限）' : ''}`;
+      byteCounter.className = 'channel-event-script-counter' + (over ? ' channel-event-script-counter-over' : '');
+    };
+    filterScript.addEventListener('input', updateScriptByteCounter);
+
+    const insertTemplateBtn = button('插入四态模板', async () => {
+      if (String(filterScript.value || '').trim()) {
+        const ok = await askConfirm({
+          title: '用四态筛选脚本模板替换当前内容？',
+          body: ['当前筛选脚本输入框已有内容，确认后将按已勾选的事件类型插入四态示例模板。'],
+          action: '替换脚本',
+        });
+        if (!ok) return;
+      }
+      filterScript.value = eventSubScriptTemplateForEvents(selectedEvents());
+      updateScriptByteCounter();
+      filterScript.focus();
+    }, 'quiet');
+    insertTemplateBtn.setAttribute('data-testid', 'event-sub-insert-template-btn');
+
+    const clearScriptBtn = button('清空脚本', () => {
+      filterScript.value = '';
+      updateScriptByteCounter();
+    }, 'quiet');
+    clearScriptBtn.setAttribute('data-testid', 'event-sub-clear-script-btn');
+
+    scriptTools.append(byteCounter, insertTemplateBtn, clearScriptBtn);
+    scriptHead.append(scriptLabel, scriptTools);
+    scriptSection.append(
+      scriptHead,
+      filterScript,
+      note('纯 JavaScript（ES2020+），同步返回 { decision: "ignore"|"match"|"unknown"|"error", reason, tags? }；50–100 ms / 16 MiB 隔离执行、零 I/O。未知（unknown）与报错（error）会携事件全文与 Schema 交助手处理，绝不静默丢弃事件。'),
+    );
+
+    const scriptMetaRow = element('div', '', 'channel-event-script-meta');
+    const maxScriptErrors = channelField(scriptMetaRow, '每日脚本错误升级上限（1–20）', 'event_sub_max_script_errors_' + chatId, '5', 'number');
     maxScriptErrors.min = '1';
     maxScriptErrors.max = '20';
+    scriptMetaRow.append(note('同错指纹自动折叠（0 LLM 成本），达当日上限后熔断并私聊提醒维护人。'));
+    scriptSection.append(scriptMetaRow);
+
+    // Interactive Event JSON Schema Viewer (single source of truth from GET /api/channels/event-schemas).
+    const schemaDetails = element('details', '', 'feishu-guide-details channel-event-schema-details');
+    schemaDetails.setAttribute('data-testid', 'event-sub-schema-viewer');
+    schemaDetails.append(element('summary', '所选事件 JSON Schema 与 helpers 参考（Draft 2020-12）'));
+    const schemaBody = element('div', '', 'feishu-guide-body channel-event-schema-body');
+    schemaBody.setAttribute('data-testid', 'event-sub-schema-body');
+    schemaBody.append(note('展开后将按上方勾选的事件类型加载统一 Event JSON Schema 与字段说明。'));
+    schemaDetails.append(schemaBody);
+    scriptSection.append(schemaDetails);
+
+    form.append(scriptSection);
+
+    let schemaSeq = 0;
+    const renderEventSchemas = async () => {
+      const evs = selectedEvents();
+      const seq = ++schemaSeq;
+      if (!evs.length) {
+        schemaBody.replaceChildren(note('请先在上方勾选至少一个订阅事件类型，即可查看对应的统一 Event JSON Schema、按需数据依赖与示例事件。'));
+        return;
+      }
+      schemaBody.replaceChildren(note('正在加载所选事件 JSON Schema…'));
+      try {
+        const resp = await api('/api/channels/event-schemas?events=' + encodeURIComponent(evs.join(',')));
+        if (seq !== schemaSeq) return;
+        const contract = resp && typeof resp.contract === 'object' ? resp.contract : null;
+        const items = Array.isArray(resp?.events) ? resp.events : [];
+        const nodes = [];
+
+        nodes.push(note(`协议版本：${resp.schema_version || '1.0'} · ${resp.json_schema_draft || 'Draft 2020-12'} · 通用信封：event.{schema_version, event_type, occurred_at, project.{id,repository}, actor, dedup_key, data, raw?}`));
+
+        if (contract && contract.helpers && typeof contract.helpers === 'object') {
+          const helpersWrap = element('div', '', 'channel-event-schema-helpers');
+          helpersWrap.append(element('strong', '内置纯计算 helpers（只读冻结）'));
+          const chipList = element('div', '', 'channel-event-helper-list');
+          for (const [sig, desc] of Object.entries(contract.helpers)) {
+            const chip = element('span', sig, 'channel-event-code-chip');
+            chip.setAttribute('title', String(desc || ''));
+            chipList.append(chip);
+          }
+          helpersWrap.append(chipList);
+          nodes.push(helpersWrap);
+        }
+
+        const cardsWrap = element('div', '', 'channel-event-schema-cards');
+        for (const item of items) {
+          const cardEl = element('div', '', 'channel-event-schema-card');
+          cardEl.dataset.eventSchemaType = item.event_type;
+          const head = element('div', '', 'channel-event-history-head');
+          head.append(
+            element('strong', item.label || eventLabelMap.get(item.event_type) || item.event_type),
+            element('span', item.event_type, 'channel-event-code-chip'),
+          );
+          cardEl.append(head);
+          if (item.description) cardEl.append(note(item.description));
+
+          const deps = Array.isArray(item.optional_dependencies) ? item.optional_dependencies : [];
+          if (deps.length) {
+            const depText = deps.map(d => `${d.key}${d.note ? `（${d.note}）` : ''}`).join('；');
+            cardEl.append(note('按需数据依赖：' + depText));
+          }
+
+          const dataProps = item.schema?.properties?.data?.properties;
+          const reqSet = new Set(Array.isArray(item.schema?.properties?.data?.required) ? item.schema.properties.data.required : []);
+          if (dataProps && typeof dataProps === 'object') {
+            const fieldsWrap = element('div', '', 'channel-event-schema-fields');
+            for (const [key, def] of Object.entries(dataProps)) {
+              const fRow = element('div', '', 'channel-event-schema-field');
+              fRow.append(
+                element('code', `data.${key}${reqSet.has(key) ? '*' : ''}`),
+                element('span', eventSubSchemaFieldType(def), 'muted'),
+              );
+              fieldsWrap.append(fRow);
+            }
+            cardEl.append(fieldsWrap);
+          }
+
+          if (item.example) {
+            const exFold = element('details', '', 'feishu-guide-details');
+            exFold.append(element('summary', '示例事件 JSON'));
+            exFold.append(element('pre', JSON.stringify(item.example, null, 2), 'channel-event-schema-pre'));
+            cardEl.append(exFold);
+          }
+
+          if (item.schema) {
+            const rawFold = element('details', '', 'feishu-guide-details');
+            rawFold.append(element('summary', '完整 JSON Schema（Draft 2020-12）'));
+            const copyStatus = element('span', '', 'muted');
+            const copyBtn = button('复制 JSON Schema', async () => {
+              const jsonText = JSON.stringify(item.schema, null, 2);
+              try {
+                if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+                  await navigator.clipboard.writeText(jsonText);
+                  copyStatus.textContent = '已复制';
+                } else {
+                  copyStatus.textContent = '当前环境不支持剪贴板，请手动选中下方 Schema 复制';
+                }
+              } catch {
+                copyStatus.textContent = '复制失败，请手动选中复制';
+              }
+            }, 'quiet');
+            const actionsRow = element('div', '', 'actions');
+            actionsRow.append(copyBtn, copyStatus);
+            rawFold.append(actionsRow, element('pre', JSON.stringify(item.schema, null, 2), 'channel-event-schema-pre'));
+            cardEl.append(rawFold);
+          }
+
+          cardsWrap.append(cardEl);
+        }
+        if (!items.length) {
+          nodes.push(note('未找到所选事件的 Schema 定义。'));
+        } else {
+          nodes.push(cardsWrap);
+        }
+        schemaBody.replaceChildren(...nodes);
+      } catch (err) {
+        if (seq !== schemaSeq) return;
+        schemaBody.replaceChildren(note('加载事件 Schema 失败：' + eventSubError(readErrorText(err))));
+      }
+    };
+
+    schemaDetails.addEventListener('toggle', () => {
+      if (schemaDetails.open) void renderEventSchemas();
+    });
+    for (const evCheck of eventChecks) {
+      evCheck.input.addEventListener('change', () => {
+        if (schemaDetails.open) void renderEventSchemas();
+      });
+    }
 
     // Stage 1 deterministic filters (collapsible so basic subscriptions stay compact).
     const stage1Details = element('details', '', 'feishu-guide-details');
@@ -533,6 +823,7 @@ async function channelEventSubscriptions(chatId) {
       name.value = '';
       prompt.value = '';
       filterScript.value = '';
+      updateScriptByteCounter();
       maxScriptErrors.value = '5';
       for (const p of projectChecks) p.input.checked = availableProjects.length === 1;
       for (const e of eventChecks) e.input.checked = false;
@@ -560,6 +851,7 @@ async function channelEventSubscriptions(chatId) {
       name.value = s.name || '';
       prompt.value = s.prompt || '';
       filterScript.value = s.filter_script || '';
+      updateScriptByteCounter();
       maxScriptErrors.value = String(s.max_script_error_escalations_per_day ?? 5);
       const selectedSet = new Set(Array.isArray(s.project_ids) ? s.project_ids : []);
       for (const p of projectChecks) p.input.checked = selectedSet.has(p.id);
@@ -600,6 +892,7 @@ async function channelEventSubscriptions(chatId) {
         guardrailDetails.open = true;
       }
       enabledWrap.querySelector('input').checked = s.state !== 'paused';
+      if (schemaDetails.open) void renderEventSchemas();
       status.textContent = '';
       previewBox.hidden = true;
       previewBox.replaceChildren();
@@ -639,6 +932,27 @@ async function channelEventSubscriptions(chatId) {
         summaryParts.push(`预计触发 ${result.estimated_triggers} 次`);
         previewBox.append(element('strong', '近 7 天试跑结果'), note(summaryParts.join(' · ')));
 
+        if (result.script_counts) {
+          const c = result.script_counts;
+          const statsGrid = element('div', '', 'channel-event-dryrun-grid');
+          statsGrid.setAttribute('data-testid', 'event-sub-preview-counts');
+          for (const [key, label, count] of [
+            ['match', '命中 (match)', c.match ?? 0],
+            ['ignore', '忽略 (ignore)', c.ignore ?? 0],
+            ['unknown', '未知交助手 (unknown)', c.unknown ?? 0],
+            ['error', '报错 (error)', c.error ?? 0],
+          ]) {
+            const tile = element('div', '', `channel-event-dryrun-stat channel-event-dryrun-stat-${key}`);
+            tile.append(element('strong', String(count)), element('small', label));
+            statsGrid.append(tile);
+          }
+          previewBox.append(statsGrid);
+        }
+
+        if (Array.isArray(result.script_dependencies) && result.script_dependencies.length) {
+          previewBox.append(note('检测到脚本按需数据依赖：' + result.script_dependencies.join('、')));
+        }
+
         if (Array.isArray(result.warnings) && result.warnings.length) {
           previewBox.append(eventSubWarningList(result.warnings, 'event-subscription-preview-warnings'));
         }
@@ -647,12 +961,6 @@ async function channelEventSubscriptions(chatId) {
         if (samples.length) {
           const sampleList = element('div', '', 'channel-event-sample-list');
           const tz = zone.value.trim() || 'Asia/Shanghai';
-          const decisionMeta = {
-            match: ['脚本命中', 'feishu-binding-badge-success'],
-            ignore: ['脚本忽略', 'feishu-binding-badge-muted'],
-            unknown: ['脚本未知（交助手）', 'feishu-binding-badge-warning'],
-            error: ['脚本报错', 'feishu-binding-badge-warning'],
-          };
           for (const item of samples) {
             const entry = element('div', '', 'channel-event-sample-item');
             const head = element('div', '', 'channel-event-history-head');
@@ -660,10 +968,10 @@ async function channelEventSubscriptions(chatId) {
               element('strong', eventLabelMap.get(item.event_type) || item.event_type),
               element('span', `${item.repository || item.project_id} · ${scheduleTime(item.created_at, tz)}`, 'muted'),
             );
-            if (item.script_decision) {
-              const [label, tone] = decisionMeta[item.script_decision] || [item.script_decision, 'feishu-binding-badge-muted'];
-              head.append(element('span', label, 'feishu-binding-badge ' + tone));
-            }
+            const decisionBadge = eventSubDecisionBadge(item.script_decision);
+            if (decisionBadge) head.append(decisionBadge);
+            const tagPills = eventSubTagPills(item.script_tags);
+            if (tagPills) head.append(tagPills);
             entry.append(head);
             const titleText = item.title || item.dedup_key;
             if (titleText) {
@@ -673,7 +981,8 @@ async function channelEventSubscriptions(chatId) {
             }
             if (item.script_reason) {
               const lineHint = item.script_error_line != null ? `（第 ${item.script_error_line} 行）` : '';
-              entry.append(note(`脚本说明${lineHint}：${item.script_reason}`));
+              const codeHint = item.script_error_code ? ` [${item.script_error_code}]` : '';
+              entry.append(note(`脚本说明${lineHint}${codeHint}：${item.script_reason}`));
             }
             sampleList.append(entry);
           }

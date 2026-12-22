@@ -486,7 +486,7 @@ test.describe('channels', () => {
   });
 });
 
-test('Feishu conversation event subscriptions support deep link, 7-day semantic preview, CRUD and delivery history at desktop and phone widths', async ({ page }) => {
+test('Feishu conversation event subscriptions support deep link, Event JSON Schema viewer, 7-day four-state script preview, CRUD and delivery history at desktop and phone widths', async ({ page }) => {
   const f = await channelFixture(), errors = [];
   page.on('pageerror', err => errors.push(err.message));
   try {
@@ -494,12 +494,14 @@ test('Feishu conversation event subscriptions support deep link, 7-day semantic 
     const group = await boundGroup(f);
     const personal = await privateChat(f);
     const now = Date.now();
-    // Seed recent channel_event_feed history for 7-day dry-run preview (advance cursor so background fan-out does not auto-deliver).
+    // Seed 4 recent channel_event_feed events so the 7-day four-state dry-run exercises match, ignore, unknown, and error.
     await channelRun(
       f.h.store,
       `INSERT INTO channel_event_feed (event_key, project_id, event_type, dedup_key, payload, created_at)
        VALUES (?, '101', 'workflow_run.completed', 'wf:9001:1', ?, ?),
-              (?, '101', 'workflow_run.completed', 'wf:9002:1', ?, ?)`,
+              (?, '101', 'workflow_run.completed', 'wf:9002:1', ?, ?),
+              (?, '101', 'workflow_run.completed', 'wf:9003:1', ?, ?),
+              (?, '101', 'workflow_run.completed', 'wf:9004:1', ?, ?)`,
       'e2e:wf:9001',
       JSON.stringify({
         repository: 'agent-test-zone/admin-fixture-101',
@@ -519,18 +521,48 @@ test('Feishu conversation event subscriptions support deep link, 7-day semantic 
       'e2e:wf:9002',
       JSON.stringify({
         repository: 'agent-test-zone/admin-fixture-101',
-        workflow_name: 'Unit Lint',
-        workflow_path: '.github/workflows/lint.yml',
-        workflow_run_name: 'Unit Lint Check',
-        display_title: 'Unit Lint Check',
+        workflow_name: 'L3 E2E',
+        workflow_path: '.github/workflows/l3-e2e.yml',
+        workflow_run_name: 'L3 UI E2E Docs Only',
+        display_title: 'L3 UI E2E Docs Only',
         branch: 'main',
         conclusion: 'failure',
         trigger_event: 'push',
         bot_dispatched: false,
-        title: 'Unit Lint Check',
+        title: 'L3 UI E2E Docs Only',
         html_url: 'https://github.com/agent-test-zone/admin-fixture-101/actions/runs/9002',
       }),
+      now - 2400_000,
+      'e2e:wf:9003',
+      JSON.stringify({
+        repository: 'agent-test-zone/admin-fixture-101',
+        workflow_name: 'L3 E2E',
+        workflow_path: '.github/workflows/l3-e2e.yml',
+        workflow_run_name: 'L3 UI E2E Experimental',
+        display_title: 'L3 UI E2E Experimental',
+        branch: 'main',
+        conclusion: 'failure',
+        trigger_event: 'workflow_dispatch',
+        bot_dispatched: false,
+        title: 'L3 UI E2E Experimental',
+        html_url: 'https://github.com/agent-test-zone/admin-fixture-101/actions/runs/9003',
+      }),
       now - 1800_000,
+      'e2e:wf:9004',
+      JSON.stringify({
+        repository: 'agent-test-zone/admin-fixture-101',
+        workflow_name: 'L3 E2E',
+        workflow_path: '.github/workflows/l3-e2e.yml',
+        workflow_run_name: 'L3 UI E2E CRASH_SAMPLE',
+        display_title: 'L3 UI E2E CRASH_SAMPLE',
+        branch: 'main',
+        conclusion: 'failure',
+        trigger_event: 'push',
+        bot_dispatched: false,
+        title: 'L3 UI E2E CRASH_SAMPLE',
+        html_url: 'https://github.com/agent-test-zone/admin-fixture-101/actions/runs/9004',
+      }),
+      now - 900_000,
     );
     await f.h.store.pg.sql`UPDATE channel_event_cursor SET sequence = COALESCE((SELECT MAX(id) FROM channel_event_feed), 0) WHERE id = 1`;
 
@@ -556,9 +588,32 @@ test('Feishu conversation event subscriptions support deep link, 7-day semantic 
     await eventsField.getByLabel('Actions 工作流完成（workflow_run.completed）', { exact: true }).check();
     await eventsField.getByLabel('平台任务需人工处理（task.needs_human）', { exact: true }).check();
     await form.getByLabel('助手处理提示词（强制只读唤醒）', { exact: true }).fill('汇总失败根因与已建 Issue/PR 链接；若仅为瞬时抖动则调用 stay_silent。');
-    await form.getByLabel('筛选脚本（可选，QuickJS WASM 沙箱）', { exact: true }).fill(
-      'function filter(event, helpers) { return helpers.glob(event.data.display_title || "", "L3 UI E2E*", true) ? { decision: "match", reason: "命中核心 L3 UI E2E 定时巡检失败" } : { decision: "ignore", reason: "非 L3 巡检" }; }',
-    );
+
+    // Interactive Event JSON Schema viewer loads checked event schemas and refreshes when checking pull_request.opened.
+    const schemaViewer = form.getByTestId('event-sub-schema-viewer');
+    await schemaViewer.locator('> summary').click();
+    await expect(schemaViewer).toContainText('helpers.glob');
+    await expect(schemaViewer).toContainText('data.display_title');
+    await expect(schemaViewer).toContainText('workflow_run.completed');
+    await eventsField.getByLabel('PR 新建（pull_request.opened）', { exact: true }).check();
+    await expect(schemaViewer).toContainText('pr.changed_files');
+    await eventsField.getByLabel('PR 新建（pull_request.opened）', { exact: true }).uncheck();
+
+    // Template insertion & byte counter work smoothly.
+    await form.getByTestId('event-sub-insert-template-btn').click();
+    await expect(form.getByTestId('event-sub-filter-script')).toHaveValue(/function filter\(event, helpers\)/);
+    await expect(form.getByTestId('event-sub-script-bytes')).not.toHaveText(/^0 \/ 16384 B/);
+
+    // Fill a four-state script that produces 1 match, 1 ignore, 1 unknown, and 1 error with line number.
+    await form.getByLabel('筛选脚本（可选，QuickJS WASM 沙箱）', { exact: true }).fill([
+      'function filter(event, helpers) {',
+      '  const t = helpers.str(event.data.display_title);',
+      '  if (t.includes("CRASH_SAMPLE")) throw new Error("simulated crash");',
+      '  if (t.includes("Docs Only")) return { decision: "ignore", reason: "仅文档构建失败" };',
+      '  if (t.includes("Nightly")) return { decision: "match", reason: "命中核心 L3 UI E2E 定时巡检失败", tags: ["l3", "nightly"] };',
+      '  return { decision: "unknown", reason: "实验分支交助手确认" };',
+      '}',
+    ].join('\n'));
 
     const stage1 = form.getByTestId('event-sub-stage1-filters');
     await stage1.locator('> summary').click();
@@ -570,10 +625,17 @@ test('Feishu conversation event subscriptions support deep link, 7-day semantic 
     await form.getByTestId('event-sub-preview-btn').click();
     const preview = form.getByTestId('event-subscription-preview');
     await expect(preview).toBeVisible();
-    await expect(preview).toContainText('扫描近 7 天事件 2 条');
-    await expect(preview).toContainText('基础过滤命中 1 条');
-    await expect(preview).toContainText('筛选脚本评估 1 条（命中 1 / 忽略 0 / 未知 0 / 报错 0）');
+    await expect(preview).toContainText('扫描近 7 天事件 4 条');
+    await expect(preview).toContainText('基础过滤命中 4 条');
+    await expect(preview).toContainText('筛选脚本评估 4 条（命中 1 / 忽略 1 / 未知 1 / 报错 1）');
+    const countsGrid = preview.getByTestId('event-sub-preview-counts');
+    await expect(countsGrid).toContainText('命中 (match)');
+    await expect(countsGrid).toContainText('忽略 (ignore)');
+    await expect(countsGrid).toContainText('未知交助手 (unknown)');
+    await expect(countsGrid).toContainText('报错 (error)');
     await expect(preview).toContainText('命中核心 L3 UI E2E 定时巡检失败');
+    await expect(preview).toContainText('#l3');
+    await expect(preview).toContainText('第 3 行');
     await expect(preview.getByRole('link', { name: 'L3 UI E2E Nightly' })).toHaveAttribute(
       'href',
       'https://github.com/agent-test-zone/admin-fixture-101/actions/runs/9001',
@@ -593,12 +655,13 @@ test('Feishu conversation event subscriptions support deep link, 7-day semantic 
     expect({ kind: saved.kind, state: saved.state, has_script: Boolean(saved.filter_script), write_policy: saved.write_policy, revision: Number(saved.revision) })
       .toEqual({ kind: 'group', state: 'active', has_script: true, write_policy: 'read_only', revision: 1 });
 
-    // Seed one delivery record and verify the inline history drawer renders it cleanly.
+    // Seed delivery records (unknown with tags + error with line) and verify inline history drawer renders four-state badges cleanly.
     await channelRun(
       f.h.store,
       `INSERT INTO channel_event_deliveries
-        (id, subscription_id, chat_id, project_id, event_type, dedup_key, event_payload, state, reason, script_decision, script_reason, subscription_revision, deliver_after, attempts, day, created_at, updated_at)
-       VALUES ('del_e2e_1', ?, ?, '101', 'workflow_run.completed', 'wf:9001:1', ?, 'delivered', 'script_unknown:待确认的新失败类型', 'unknown', '待确认的新失败类型', 1, ?, 1, 20261219, ?, ?)`,
+        (id, subscription_id, chat_id, project_id, event_type, dedup_key, event_payload, state, reason, script_decision, script_reason, script_tags, script_error_code, script_error_line, subscription_revision, deliver_after, attempts, day, created_at, updated_at)
+       VALUES ('del_e2e_1', ?, ?, '101', 'workflow_run.completed', 'wf:9001:1', ?, 'delivered', 'script_unknown:待确认的新失败类型', 'unknown', '待确认的新失败类型', '["triage"]', NULL, NULL, 1, ?, 1, 20261219, ?, ?),
+              ('del_e2e_2', ?, ?, '101', 'workflow_run.completed', 'wf:9004:1', ?, 'suppressed', 'script_error_circuit_open', 'error', 'Error: simulated crash', '[]', 'runtime_error', 3, 1, ?, 1, 20261219, ?, ?)`,
       saved.id,
       group.id,
       JSON.stringify({
@@ -609,11 +672,25 @@ test('Feishu conversation event subscriptions support deep link, 7-day semantic 
       now - 1000,
       now - 1000,
       now - 1000,
+      saved.id,
+      group.id,
+      JSON.stringify({
+        repository: 'agent-test-zone/admin-fixture-101',
+        title: 'L3 UI E2E CRASH_SAMPLE',
+        html_url: 'https://github.com/agent-test-zone/admin-fixture-101/actions/runs/9004',
+      }),
+      now - 500,
+      now - 500,
+      now - 500,
     );
     await card.getByRole('button', { name: '投递记录', exact: true }).click();
     const history = card.getByTestId('event-subscription-history');
     await expect(history).toBeVisible();
     await expect(history).toContainText('已发送消息');
+    await expect(history).toContainText('脚本未知（交助手）');
+    await expect(history).toContainText('#triage');
+    await expect(history).toContainText('脚本报错');
+    await expect(history).toContainText('第 3 行');
     await expect(history).toContainText('脚本未知交助手：待确认的新失败类型');
     await expect(history.getByRole('link', { name: 'L3 UI E2E Nightly' })).toBeVisible();
 

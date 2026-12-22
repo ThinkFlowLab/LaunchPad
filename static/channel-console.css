@@ -122,6 +122,40 @@
 .channel-event-sample-item > p, .channel-event-history-item > p { margin: 0; }
 .channel-event-history-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); min-width: 0; font-size: var(--font-size-1); }
 .channel-event-history-title { font-size: var(--font-size-2); overflow-wrap: anywhere; }
+.channel-event-script-box { display: grid; gap: var(--space-2); padding: var(--space-4); border: 1px solid var(--color-border); border-radius: var(--radius-3); background: var(--color-surface-alt); min-width: 0; }
+.channel-event-script-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); min-width: 0; }
+.channel-event-script-head > label { font-weight: 600; font-size: var(--font-size-2); margin: 0; }
+.channel-event-script-tools { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); min-width: 0; }
+.channel-event-script-counter { font-size: var(--font-size-1); font-variant-numeric: tabular-nums; color: var(--color-text-muted); }
+.channel-event-script-counter-over { color: var(--color-danger); font-weight: 600; }
+.console-ready .channel-event-script-textarea, .channel-event-script-textarea { width: 100%; min-width: 0; min-height: 168px; box-sizing: border-box; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: var(--font-size-1); line-height: var(--line-height-body); padding: var(--space-3); border: 1px solid var(--color-border); border-radius: var(--radius-control); background: var(--color-surface); color: var(--color-text); tab-size: 2; }
+.channel-event-script-meta { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-3); min-width: 0; }
+.channel-event-script-meta > label { margin: 0; flex: 0 1 260px; min-width: 0; }
+.channel-event-script-meta input { width: 100%; min-width: 0; }
+.channel-event-schema-details { margin-top: var(--space-1); }
+.channel-event-schema-body { display: grid; gap: var(--space-3); min-width: 0; }
+.channel-event-schema-helpers { display: grid; gap: var(--space-2); padding: var(--space-3); background: var(--color-surface); border: 1px solid var(--color-border); border-radius: var(--radius-3); min-width: 0; }
+.channel-event-helper-list { display: flex; flex-wrap: wrap; gap: var(--space-2); min-width: 0; }
+.channel-event-code-chip { display: inline-flex; align-items: center; padding: 2px var(--space-2); border-radius: var(--radius-2); background: var(--color-surface-alt); border: 1px solid var(--color-border); font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: var(--font-size-1); color: var(--color-text); overflow-wrap: anywhere; max-width: 100%; }
+.channel-event-schema-cards { display: grid; gap: var(--space-3); min-width: 0; }
+.channel-event-schema-card { display: grid; gap: var(--space-2); padding: var(--space-3); background: var(--color-surface); border: 1px solid var(--color-border); border-radius: var(--radius-3); min-width: 0; overflow-wrap: anywhere; }
+.channel-event-schema-card > p { margin: 0; }
+.channel-event-schema-fields { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: var(--space-2); min-width: 0; }
+.channel-event-schema-field { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-1); padding: var(--space-1) var(--space-2); background: var(--color-surface-alt); border: 1px solid var(--color-border-subtle); border-radius: var(--radius-2); font-size: var(--font-size-1); min-width: 0; overflow-wrap: anywhere; }
+.channel-event-schema-pre { margin: 0; padding: var(--space-3); background: var(--color-surface-alt); border: 1px solid var(--color-border); border-radius: var(--radius-2); font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: var(--font-size-1); line-height: var(--line-height-body); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 260px; overflow-y: auto; }
+.channel-event-dryrun-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--space-2); min-width: 0; }
+.channel-event-dryrun-stat { display: grid; gap: 2px; padding: var(--space-3); border-radius: var(--radius-3); border: 1px solid var(--color-border); background: var(--color-surface); min-width: 0; }
+.channel-event-dryrun-stat strong { font-size: var(--font-size-3); font-variant-numeric: tabular-nums; line-height: var(--line-height-tight); }
+.channel-event-dryrun-stat small { font-size: var(--font-size-1); color: var(--color-text-muted); }
+.channel-event-dryrun-stat-match { background: var(--color-success-bg); border-color: var(--color-border); }
+.channel-event-dryrun-stat-match strong { color: var(--color-success); }
+.channel-event-dryrun-stat-ignore { background: var(--color-status-neutral-bg); }
+.channel-event-dryrun-stat-ignore strong { color: var(--color-status-neutral); }
+.channel-event-dryrun-stat-unknown { background: var(--color-warning-bg); border-color: var(--color-warning-border); }
+.channel-event-dryrun-stat-unknown strong { color: var(--color-warning); }
+.channel-event-dryrun-stat-error { background: var(--color-danger-bg); border-color: var(--color-danger-weak); }
+.channel-event-dryrun-stat-error strong { color: var(--color-danger); }
+.channel-event-tags { display: inline-flex; flex-wrap: wrap; gap: var(--space-1); min-width: 0; }
 @media (max-width: 1279px) { .channel-console-layout { grid-template-columns: 210px minmax(0,1fr); } .channel-related { grid-column: 2; } }
 @media (max-width: 767px) {
   .channel-console-layout { grid-template-columns: minmax(0,1fr); }
@@ -135,5 +169,6 @@
   .feishu-creator-panel:not([hidden]), .feishu-binding-list > .feishu-binding-row:not([hidden]) { padding: var(--space-4); }
   .feishu-row-info:not([hidden]) { flex-basis: 100%; }
   .feishu-repo-grid:not([hidden]) { grid-template-columns: minmax(0,1fr); }
-  .channel-event-check-grid, .channel-event-filter-grid { grid-template-columns: minmax(0,1fr); }
+  .channel-event-check-grid, .channel-event-filter-grid, .channel-event-schema-fields { grid-template-columns: minmax(0,1fr); }
+  .channel-event-dryrun-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
