@@ -294,35 +294,31 @@ async function loadDecisionTaskEnrichment(store: Store, taskIds: string[]) {
   const acceptanceByTask = new Map<string, any>();
   const boardRefByTask = new Map<string, { object_type: 'issue' | 'pr'; object_number: number }>();
   if (!taskIds.length) return { dispositionByTask, acceptanceByTask, boardRefByTask };
-  const marks = taskIds.map(() => '?').join(',');
 
-  {
-    const rows = await oldSql(store.pg).all(
+  // Batch in chunks of 500 so unbounded decision task lists never exceed query parameter limits.
+  for (let start = 0; start < taskIds.length; start += 500) {
+    const batch = taskIds.slice(start, start + 500);
+    const marks = batch.map(() => '?').join(',');
+    const dispRows = await oldSql(store.pg).all(
       `SELECT task_id, data FROM (
          SELECT task_id, data, row_number() OVER (PARTITION BY task_id ORDER BY id DESC) AS rn
          FROM task_history
          WHERE task_id IN (${marks}) AND type='manager_disposition' AND length(data)<=32768
        ) ranked WHERE rn=1`,
-      ...taskIds,
+      ...batch,
     );
-    for (const row of rows) {
+    for (const row of dispRows) {
       const parsed = parseJsonSafe(row.data);
       if (parsed && typeof parsed === 'object') dispositionByTask.set(String(row.task_id), parsed);
     }
-  }
-  {
-    for (const row of await oldSql(store.pg).all(`SELECT task_id, acceptance FROM task_records WHERE task_id IN (${marks}) AND acceptance IS NOT NULL`, ...taskIds)) {
+    for (const row of await oldSql(store.pg).all(`SELECT task_id, acceptance FROM task_records WHERE task_id IN (${marks}) AND acceptance IS NOT NULL`, ...batch)) {
       const parsed = parseJsonSafe(row.acceptance);
       if (parsed && typeof parsed === 'object') acceptanceByTask.set(String(row.task_id), parsed);
     }
-  }
-  {
-    for (const row of await oldSql(store.pg).all(`SELECT task_id, object_number FROM board_issue_tasks WHERE task_id IN (${marks})`, ...taskIds)) {
+    for (const row of await oldSql(store.pg).all(`SELECT task_id, object_number FROM board_issue_tasks WHERE task_id IN (${marks})`, ...batch)) {
       boardRefByTask.set(String(row.task_id), { object_type: 'issue', object_number: Number(row.object_number) });
     }
-  }
-  {
-    for (const row of await oldSql(store.pg).all(`SELECT task_id, object_number FROM board_pr_tasks WHERE task_id IN (${marks})`, ...taskIds)) {
+    for (const row of await oldSql(store.pg).all(`SELECT task_id, object_number FROM board_pr_tasks WHERE task_id IN (${marks})`, ...batch)) {
       boardRefByTask.set(String(row.task_id), { object_type: 'pr', object_number: Number(row.object_number) });
     }
   }
@@ -397,8 +393,7 @@ async function collectDecisionsAndReviews(
      FROM tasks t
      JOIN repositories r ON r.id=t.repository_id
      WHERE ${taskClauses.join(' AND ')}
-     ORDER BY t.updated_at ASC, t.id ASC
-     LIMIT 200`,
+     ORDER BY t.updated_at ASC, t.id ASC`,
     ...taskArgs,
   );
   const decisionTaskById = new Map(decisionTaskRows.map(r => [String(r.id), r]));

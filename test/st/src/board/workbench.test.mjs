@@ -491,3 +491,26 @@ test('project AI views scope decisions, page work across groups and filter histo
     assert.deepEqual(response.value, { personal: 0, total: 3, decisions: [] });
   }
 });
+
+test('workbench decision scan does not silently truncate past 200 waiting decision tasks', async t => {
+  const { h, admin } = await fixture(t);
+  const baseMs = Date.parse('2026-12-01T00:00:00.000Z');
+  await h.store.pg.sql`
+    INSERT INTO tasks (id, repository_id, kind, status, priority, summary, created_at, updated_at)
+    SELECT 't-dec-' || lpad(n::text, 3, '0'), '101', 'task.request', 'needs_help', 'P2',
+           'Decision ' || n,
+           ${new Date(baseMs)}::timestamptz + (n || ' seconds')::interval,
+           ${new Date(baseMs)}::timestamptz + (n || ' seconds')::interval
+    FROM generate_series(1, 205) AS n`;
+  const repoWb = await admin('/api/repositories/101/workbench');
+  assert.equal(repoWb.status, 200);
+  assert.equal(repoWb.value.counts.decisions, 205);
+  assert.equal(repoWb.value.decisions.length, 205);
+  assert.ok(repoWb.value.decisions.some(d => d.task_id === 't-dec-205'));
+
+  const globalWb = await admin('/api/workbench');
+  assert.equal(globalWb.status, 200);
+  assert.equal(globalWb.value.counts.decisions, 205);
+  assert.equal(globalWb.value.decisions.length, 205);
+  assert.ok(globalWb.value.decisions.some(d => d.task_id === 't-dec-205'));
+});
