@@ -20,8 +20,6 @@
  * project/model-address.js
  * project/provider-editor.js
  * project/model-fields.js
- * project/responsibilities.js
- * project/decisions.js
  * project/members.js
  * project/integrations.js
  * project/activity.js

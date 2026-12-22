@@ -11,8 +11,7 @@ import { repositoryConcurrency } from '../app/settings.js';
 import { liveRoleConfiguration, type RoleConfiguration } from '../roles/definition.js';
 import { attributeCapacityWaitingRole, attributeControllerQueuedRole } from '../roles/flow.js';
 import { taskOriginsForDisplay } from '../tasks/origin-display.js';
-import { collectDecisionSources, type DecisionSource } from '../decisions/sources.js';
-import { decisionCounts } from '../decisions/queries.js';
+import { deriveIssueRow, loadContextMaps } from './issues.js';
 import { derivePrRow, loadPrContextMaps } from './prs.js';
 import { clipDecisionText, synthesizeHumanDecision, type HumanDecisionCard } from './decision.js';
 import { getRepositoryDeliveryGuardrails } from '../pr-metrics/snapshot.js';
@@ -26,6 +25,7 @@ const WORK_BLOCKED = ['paused', 'waiting_configuration', 'waiting_environment', 
 const statusList = (states: readonly string[]) => "('" + states.join("','") + "')";
 const ACTIVE_SQL = statusList(ACTIVE_STATUSES);
 const QUEUED_WAITING_SQL = statusList(QUEUED_WAITING);
+const DECISION_TASK_SQL = "('needs_help','needs_replan')";
 const BLOCKER_TASK_SQL = statusList(['failed', ...WORK_BLOCKED]);
 const WORK_STATUSES = [...ACTIVE_STATUSES, ...QUEUED_WAITING, ...WORK_BLOCKED];
 const WORK_SQL = statusList(WORK_STATUSES);
@@ -359,52 +359,19 @@ function standaloneDecision(t: Row, disp: any, acc: any) {
   };
 }
 
-/** Every decision source of the projects in scope, with the origin of the task behind each, in the console's order. */
-async function collectDecisions(store: Store, repositoryIds: readonly string[]) {
-  const ids = [...new Set(repositoryIds)];
-  // One pass over every project in scope: a page that spans thirty projects reads its decisions once, not thirty times.
-  const sources = await collectDecisionSources(ids, { sql: store.pg.sql });
-  const byRepository = new Map<string, DecisionSource[]>(ids.map(id => [id, [] as DecisionSource[]]));
-  for (const source of sources) {
-    const list = byRepository.get(source.repository_id);
-    if (list) list.push(source); else byRepository.set(source.repository_id, [source]);
-  }
-  const taskIds = [...new Set(sources.map(source => source.task_id).filter((id): id is string => Boolean(id)))];
-  const origins = taskIds.length ? await taskOriginsForDisplay(store, taskIds, true) : new Map<string, never>();
-  // What makes a decision a new one stays in the projection: a workbench card is the card a reader sees, nothing more.
-  const decisions = sources.map(({ fingerprint: _fingerprint, task_revision: _taskRevision, ...source }) => ({
-    ...source,
-    origin: source.task_id ? origins.get(source.task_id) ?? null : null,
-  }));
-  // Sort decisions: priority first (P0 > P1 > P2 > P3), then oldest waiting first.
-  decisions.sort((a, b) => {
-    const pa = PRIORITY_ORDER[a.priority] ?? 2;
-    const pb = PRIORITY_ORDER[b.priority] ?? 2;
-    if (pa !== pb) return pa - pb;
-    return String(a.waiting_since || '').localeCompare(String(b.waiting_since || ''));
-  });
-  return { decisions, byRepository };
-}
-
-/**
- * The pull requests waiting for a person's review, as the workbench has always listed them. A pull request that asks for
- * a decision is not a review: its key is in `decisionKeys`, which the shared source collection fills from the very cards
- * the decision lists show, so the two groups can never claim the same pull request.
- */
-async function collectReviews(
+async function collectDecisionsAndReviews(
   store: Store,
   accessSql: string,
   accessArgs: (string | number)[],
   repoId: string | null,
-  decisionKeys: ReadonlySet<string>,
 ) {
-  const objClauses = [accessSql, "coalesce(o.github_state,'open')<>'closed'", "o.object_type='pr'"];
+  const objClauses = [accessSql, "coalesce(o.github_state,'open')<>'closed'"];
   const objArgs: (string | number)[] = [...accessArgs];
   if (repoId) {
     objClauses.push('o.repository_id=?');
     objArgs.push(repoId);
   }
-  const prObjects = await oldSql(store.pg).all(
+  const openObjects = await oldSql(store.pg).all(
     `SELECT o.repository_id, o.object_type, o.object_number, o.title, o.github_state, o.draft, o.last_seen, r.full_name
      FROM board_objects o
      JOIN repositories r ON r.id=o.repository_id
@@ -412,14 +379,128 @@ async function collectReviews(
      ORDER BY o.last_seen DESC, o.repository_id, o.object_number DESC`,
     ...objArgs,
   );
+  const issueObjects = openObjects.filter(o => o.object_type === 'issue');
+  const prObjects = openObjects.filter(o => o.object_type === 'pr');
 
+  const issueMaps = await loadContextMaps(store, issueObjects);
   const prMaps = await loadPrContextMaps(store, prObjects);
 
+  // Load needs_help / needs_replan tasks across the same scope via partial open-task index.
+  const taskClauses = [
+    repoId ? 't.repository_id=?' : accessSql.replace(/\bo\.repository_id\b/g, 't.repository_id'),
+    `t.${NON_TERMINAL_PREDICATE}`,
+    `t.status IN ${DECISION_TASK_SQL}`,
+  ];
+  const taskArgs: (string | number)[] = repoId ? [repoId] : [...accessArgs];
+  const decisionTaskRows = await oldSql(store.pg).all(
+    `SELECT t.id, t.repository_id, t.kind, t.status, t.summary, t.priority, t.object_number, t.error_code, t.created_at, t.updated_at, r.full_name
+     FROM tasks t
+     JOIN repositories r ON r.id=t.repository_id
+     WHERE ${taskClauses.join(' AND ')}
+     ORDER BY t.updated_at ASC, t.id ASC
+     LIMIT 200`,
+    ...taskArgs,
+  );
+  const decisionTaskById = new Map(decisionTaskRows.map(r => [String(r.id), r]));
+  const { dispositionByTask, acceptanceByTask, boardRefByTask } = await loadDecisionTaskEnrichment(
+    store,
+    decisionTaskRows.map(r => String(r.id)),
+  );
+
+  // Index decision tasks by object key for deduplication with board_objects derivations.
+  const decisionTaskByObjectKey = new Map<string, Row>();
+  for (const t of decisionTaskRows) {
+    const mapped = boardRefByTask.get(String(t.id));
+    if (mapped) {
+      decisionTaskByObjectKey.set(`${t.repository_id}:${mapped.object_type}:${mapped.object_number}`, t);
+    } else if (Number.isSafeInteger(Number(t.object_number)) && Number(t.object_number) >= 1) {
+      const oType = String(t.kind).endsWith('.pr') ? 'pr' : 'issue';
+      const objKey = `${t.repository_id}:${oType}:${t.object_number}`;
+      if (!decisionTaskByObjectKey.has(objKey)) decisionTaskByObjectKey.set(objKey, t);
+    }
+  }
+
+  const decisions: Record<string, any>[] = [];
+  const consumedTaskIds = new Set<string>();
+
+  // 1. Issue-based decisions
+  for (const obj of issueObjects) {
+    const key = `${obj.repository_id}:${obj.object_number}`;
+    const dev = issueMaps.latestDev.get(key);
+    const rev = issueMaps.latestReview.get(key);
+    const progress = dev ? (issueMaps.progressByTask.get(String(dev.task_id)) ?? null) : null;
+    const derived = deriveIssueRow(
+      obj,
+      rev,
+      dev,
+      issueMaps.latestPr.get(key) ?? null,
+      issueMaps.latestReviewDispatch.get(key),
+      issueMaps.latestIntakeDispatch.get(key),
+      progress,
+      issueMaps.ceilings.get(String(obj.repository_id)) ?? 'issue',
+    ) as Record<string, any>;
+
+    const objKey = `${obj.repository_id}:issue:${obj.object_number}`;
+    const linkedHelpTask = (dev && decisionTaskById.get(String(dev.task_id)))
+      || (rev && decisionTaskById.get(String(rev.task_id)))
+      || decisionTaskByObjectKey.get(objKey)
+      || null;
+
+    const devStatus = dev ? String(dev.status) : '';
+    const isDecisionStatus = derived.status === 'human_decision_required' || derived.status === 'needs_information';
+    const isNoChangesConfirm = derived.status === 'blocked' && dev && devStatus === 'completed' && Number(dev.no_changes) === 1 && !derived.pr;
+    const isStoppedWithDecision = derived.status === 'blocked' && !!(progress?.stopped?.human_action || progress?.stopped?.options?.length);
+    if (!isDecisionStatus && !linkedHelpTask && !isNoChangesConfirm && !isStoppedWithDecision) continue;
+
+    const helpTaskId = linkedHelpTask ? String(linkedHelpTask.id) : (dev ? String(dev.task_id) : rev ? String(rev.task_id) : null);
+    if (linkedHelpTask) consumedTaskIds.add(String(linkedHelpTask.id));
+    const disp = linkedHelpTask ? dispositionByTask.get(String(linkedHelpTask.id)) : null;
+    const acc = linkedHelpTask ? acceptanceByTask.get(String(linkedHelpTask.id)) : null;
+    const card = synthesizeHumanDecision({
+      humanDecisionJson: linkedHelpTask ? (dev?.human_decision_json ?? rev?.human_decision_json) : (derived.human_decision ?? rev?.human_decision_json ?? dev?.human_decision_json),
+      conclusion: rev?.conclusion,
+      humanAction: rev?.human_action ?? dev?.human_action,
+      recommendation: rev?.recommendation ?? dev?.recommendation,
+      stopped: progress?.stopped ?? null,
+      disposition: disp,
+      taskStatus: linkedHelpTask?.status ?? devStatus,
+      taskSummary: linkedHelpTask?.summary ?? dev?.summary ?? rev?.summary,
+      acceptanceReason: acc?.reason,
+      noChanges: Boolean(isNoChangesConfirm),
+      sourceUrl: derived.url,
+    });
+    if (!card) continue;
+
+    const waitingSince = String(
+      linkedHelpTask?.updated_at
+        || (isDecisionStatus ? rev?.updated_at : dev?.updated_at)
+        || derived.last_activity
+        || obj.last_seen,
+    );
+    decisions.push({
+      id: `issue:${obj.repository_id}:${obj.object_number}`,
+      repository_id: String(obj.repository_id),
+      full_name: String(obj.full_name || ''),
+      source_type: 'issue',
+      object_number: Number(obj.object_number),
+      title: derived.title || `Issue #${obj.object_number}`,
+      url: derived.url,
+      task_id: helpTaskId,
+      task_status: linkedHelpTask ? String(linkedHelpTask.status) : (isDecisionStatus ? (rev?.status ? String(rev.status) : null) : (devStatus || null)),
+      can_respond_directly: Boolean(linkedHelpTask && ['needs_help', 'needs_replan'].includes(String(linkedHelpTask.status))),
+      badge_label: decisionBadgeLabel(card),
+      priority: linkedHelpTask?.priority ? String(linkedHelpTask.priority) : 'P2',
+      waiting_since: waitingSince,
+      updated_at: waitingSince,
+      decision: card,
+    });
+  }
+
+  // 2. PR-based decisions & Human Reviews (Sub-group A Bot PRs, Sub-group B Human PRs)
   const botPrReviews: Record<string, any>[] = [];
   const humanPrReviews: Record<string, any>[] = [];
 
   for (const obj of prObjects) {
-    if (decisionKeys.has(`pr:${obj.repository_id}:${obj.object_number}`)) continue;
     const key = `${obj.repository_id}:${obj.object_number}`;
     const rev = prMaps.latestReview.get(key);
     const dev = prMaps.latestDev.get(key);
@@ -435,7 +516,53 @@ async function collectReviews(
       prMaps.latestIntakeDispatch.get(key),
     ) as Record<string, any>;
 
-    if (derived.draft === true) continue;
+    const objKey = `${obj.repository_id}:pr:${obj.object_number}`;
+    const linkedHelpTask = (dev && decisionTaskById.get(String(dev.task_id)))
+      || (rev && decisionTaskById.get(String(rev.task_id)))
+      || decisionTaskByObjectKey.get(objKey)
+      || null;
+    const isDraft = derived.draft === true;
+
+    const hasReviewDecision = !isDraft && derived.status === 'needs_attention' && !!derived.human_decision && !linkedHelpTask;
+    if (linkedHelpTask || hasReviewDecision) {
+      if (linkedHelpTask) consumedTaskIds.add(String(linkedHelpTask.id));
+      const disp = linkedHelpTask ? dispositionByTask.get(String(linkedHelpTask.id)) : null;
+      const acc = linkedHelpTask ? acceptanceByTask.get(String(linkedHelpTask.id)) : null;
+      const card = synthesizeHumanDecision({
+        humanDecisionJson: linkedHelpTask ? (dev?.human_decision_json ?? rev?.human_decision_json) : (derived.human_decision ?? rev?.human_decision_json),
+        conclusion: rev?.conclusion,
+        humanAction: rev?.human_action ?? dev?.human_action,
+        recommendation: rev?.recommendation ?? dev?.recommendation,
+        disposition: disp,
+        taskStatus: linkedHelpTask?.status ?? dev?.status,
+        taskSummary: linkedHelpTask?.summary ?? dev?.summary ?? rev?.summary,
+        acceptanceReason: acc?.reason,
+        sourceUrl: derived.url,
+      });
+      if (card) {
+        const waitingSince = String(linkedHelpTask?.updated_at || rev?.updated_at || dev?.updated_at || derived.last_activity || obj.last_seen);
+        decisions.push({
+          id: `pr:${obj.repository_id}:${obj.object_number}`,
+          repository_id: String(obj.repository_id),
+          full_name: String(obj.full_name || ''),
+          source_type: 'pr',
+          object_number: Number(obj.object_number),
+          title: derived.title || `PR #${obj.object_number}`,
+          url: derived.url,
+          task_id: linkedHelpTask ? String(linkedHelpTask.id) : (rev?.task_id ? String(rev.task_id) : dev?.task_id ? String(dev.task_id) : null),
+          task_status: linkedHelpTask ? String(linkedHelpTask.status) : (rev?.status ? String(rev.status) : null),
+          can_respond_directly: Boolean(linkedHelpTask && ['needs_help', 'needs_replan'].includes(String(linkedHelpTask.status))),
+          badge_label: decisionBadgeLabel(card),
+          priority: linkedHelpTask?.priority ? String(linkedHelpTask.priority) : 'P2',
+          waiting_since: waitingSince,
+          updated_at: waitingSince,
+          decision: card,
+        });
+        continue;
+      }
+    }
+
+    if (isDraft) continue;
 
     // Human Review Sub-group A: Bot PR delivered (ready_for_human_review, OR Bot PR with failed CI and no active auto-fix/blocker)
     const devBlockedBySystem = !!dev && ['failed', 'paused', 'waiting_configuration', 'waiting_environment', 'waiting_permission', 'waiting_publication'].includes(String(dev.status));
@@ -502,6 +629,31 @@ async function collectReviews(
       });
     }
   }
+
+  // 3. Standalone tasks in needs_help / needs_replan not already represented via an open Issue/PR above
+  for (const t of decisionTaskRows) {
+    const taskId = String(t.id);
+    if (consumedTaskIds.has(taskId)) continue;
+    const entry = standaloneDecision(t, dispositionByTask.get(taskId), acceptanceByTask.get(taskId));
+    if (entry) decisions.push(entry);
+  }
+
+  // Attach plain-language task origin metadata (#699) to task-backed decisions.
+  const decisionOriginTaskIds = [...new Set(decisions.map(d => d.task_id).filter((tid): tid is string => Boolean(tid)))];
+  if (decisionOriginTaskIds.length) {
+    const decisionOrigins = await taskOriginsForDisplay(store, decisionOriginTaskIds, true);
+    for (const d of decisions) {
+      if (d.task_id) d.origin = decisionOrigins.get(String(d.task_id)) ?? null;
+    }
+  }
+
+  // Sort decisions: priority first (P0 > P1 > P2 > P3), then oldest waiting first.
+  decisions.sort((a, b) => {
+    const pa = PRIORITY_ORDER[a.priority] ?? 2;
+    const pb = PRIORITY_ORDER[b.priority] ?? 2;
+    if (pa !== pb) return pa - pb;
+    return String(a.waiting_since || '').localeCompare(String(b.waiting_since || ''));
+  });
 
   // Enrich pending human-review PRs with delivery risk/conflict guardrails so high-risk stale & conflicted PRs surface at the top.
   const cards = [...botPrReviews, ...humanPrReviews];
@@ -572,7 +724,7 @@ async function collectReviews(
     return String(a.waiting_since || '').localeCompare(String(b.waiting_since || ''));
   });
 
-  return { botPrReviews, humanPrReviews };
+  return { decisions, botPrReviews, humanPrReviews };
 }
 
 async function queryBlockers(
@@ -929,8 +1081,6 @@ export interface RepoWorkbenchQuery {
   work?: WorkPage;
   repoId: string;
   canWriteTasks: boolean;
-  /** Whose personal decision count the snapshot reports (`counts.my_decisions`). */
-  principalId: string;
   activityFilter: string;
   activityLimit: number;
   activityOffset: number;
@@ -950,8 +1100,6 @@ export interface GlobalWorkbenchQuery {
   offset: number;
   includeStartRequests: boolean;
   writableRepoIds: string[] | null; // null => super_admin (all writable)
-  /** Whose personal decision count the snapshot reports (`counts.my_decisions`). */
-  principalId: string;
 }
 
 /** A read-only PostgreSQL snapshot for `GET /api/repositories/:id/workbench`. */
@@ -1109,12 +1257,9 @@ export async function queryRepoWorkbench(store: Store, input: RepoWorkbenchQuery
       return { running, queued, blockers, counts };
     }
 
-    const { decisions, byRepository } = await collectDecisions(store, [input.repoId]);
-    const { botPrReviews, humanPrReviews } = await collectReviews(
-      store, 'o.repository_id=?', [input.repoId], input.repoId, new Set(decisions.map(decision => decision.id)),
+    const { decisions, botPrReviews, humanPrReviews } = await collectDecisionsAndReviews(
+      store, 'o.repository_id=?', [input.repoId], input.repoId,
     );
-    // The personal count is a count of items routed to this person, never the length of a page.
-    const decisionTotals = await decisionCounts(store, { projects: [input.repoId], principal: input.principalId, sources: byRepository });
     const recentActivity = await buildRecentActivity(
       store,
       input.repoId,
@@ -1139,9 +1284,6 @@ export async function queryRepoWorkbench(store: Store, input: RepoWorkbenchQuery
       sampled_at: new Date(input.nowMs).toISOString(),
       counts: {
         decisions: decisions.length,
-        my_decisions: decisionTotals.my,
-        all_decisions: decisionTotals.all,
-        unrouted_decisions: decisionTotals.unrouted,
         human_reviews: botPrReviews.length + humanPrReviews.length,
         bot_prs_ready: botPrReviews.length,
         human_prs_reviewed: humanPrReviews.length,
@@ -1190,28 +1332,15 @@ export async function queryRepoWorkbenchStatus(store: Store, input: RepoWorkbenc
 export async function queryGlobalWorkbench(store: Store, input: GlobalWorkbenchQuery): Promise<Json> {
   return store.pg.transaction(async () => {
     const writableSet = input.writableRepoIds ? new Set(input.writableRepoIds) : null;
-    // The projects in scope, so that each one is asked for its own decision sources: a count is never a page length.
-    const repositoryIds = input.repoId
-      ? [input.repoId]
-      : (await oldSql(store.pg).all(
-        `SELECT o.id FROM repositories o WHERE ${input.accessSql.replace(/\bo\.repository_id\b/g, 'o.id')} ORDER BY o.id`,
-        ...input.accessArgs,
-      )).map(row => String(row.id));
-    const { decisions, byRepository } = await collectDecisions(store, repositoryIds);
-    const { botPrReviews, humanPrReviews } = await collectReviews(
+    const { decisions, botPrReviews, humanPrReviews } = await collectDecisionsAndReviews(
       store,
       input.accessSql,
       input.accessArgs,
       input.repoId,
-      new Set(decisions.map(decision => decision.id)),
     );
-    const decisionTotals = await decisionCounts(store, { projects: repositoryIds, principal: input.principalId, sources: byRepository });
     const decoratedDecisions: Json[] = decisions.map((d): Json => ({
       ...d,
       can_write_tasks: writableSet === null || writableSet.has(String(d.repository_id)),
-      // Whether the projection has materialized this source yet. One that it has not is routed to nobody, so it is in no
-      // personal queue: the inbox shows it as not yet routed instead of hiding it until the next sync.
-      projected: decisionTotals.projected.get(String(d.repository_id))?.has(String(d.id)) === true,
     }));
     const humanReviews = [...botPrReviews, ...humanPrReviews];
 
@@ -1222,11 +1351,11 @@ export async function queryGlobalWorkbench(store: Store, input: GlobalWorkbenchQ
     const blockersData = await queryBlockers(store, blockerWhere, blockerArgs, input.limit, input.offset);
 
     // Aggregate per-repository counts for the project filter bar on global #/inbox.
-    const repoMap = new Map<string, { id: string; full_name: string; decisions: number; my_decisions: number; all_decisions: number; human_reviews: number; blockers: number; total: number }>();
+    const repoMap = new Map<string, { id: string; full_name: string; decisions: number; human_reviews: number; blockers: number; total: number }>();
     const touchRepo = (id: string, fullName: string) => {
       let entry = repoMap.get(id);
       if (!entry) {
-        entry = { id, full_name: fullName || id, decisions: 0, my_decisions: decisionTotals.byProject.get(id)?.my ?? 0, all_decisions: decisionTotals.byProject.get(id)?.all ?? 0, human_reviews: 0, blockers: 0, total: 0 };
+        entry = { id, full_name: fullName || id, decisions: 0, human_reviews: 0, blockers: 0, total: 0 };
         repoMap.set(id, entry);
       }
       return entry;
@@ -1266,9 +1395,6 @@ export async function queryGlobalWorkbench(store: Store, input: GlobalWorkbenchQ
       counts: {
         total: decoratedDecisions.length + humanReviews.length + blockersData.total + startRequests,
         decisions: decoratedDecisions.length,
-        my_decisions: decisionTotals.my,
-        all_decisions: decisionTotals.all,
-        unrouted_decisions: decisionTotals.unrouted,
         human_reviews: humanReviews.length,
         blockers: blockersData.total,
         start_requests: startRequests,
@@ -1371,7 +1497,6 @@ export async function workbenchApi(store: Store, user: Actor, method: string, ur
       repoId,
       ...(group ? { work: { group, limit: 20, offset, query: url.searchParams.get('q')?.trim().slice(0, 200) ?? '' } } : {}),
       canWriteTasks: canWriteTasksFor(user, repoId),
-      principalId: user.id,
       activityFilter,
       activityLimit,
       activityOffset,
@@ -1404,7 +1529,6 @@ export async function workbenchApi(store: Store, user: Actor, method: string, ur
       offset,
       includeStartRequests: user.role === 'super_admin' && !user.context?.tenant_id,
       writableRepoIds,
-      principalId: user.id,
     };
     return await queryGlobalWorkbench(store, input);
   }

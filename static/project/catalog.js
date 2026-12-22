@@ -4,7 +4,6 @@ const projectSections = [
   ['overview', '项目总览'],
   ['management', '管理助手'],
   ['inbox', '待处理'],
-  ['decisions', '待决定'],
   ['ai', 'AI 团队'],
   ['costs', '用量与成本'],
   ['new-task', '新建任务'],
@@ -17,7 +16,6 @@ const projectSections = [
   ['machine', '运行环境'],
   ['schedules', '定时与通知'],
   ['members', '成员与权限'],
-  ['responsibilities', '职责与路由'],
   ['integrations', '接入与对外'],
   ['board-editor', '公开看板编辑器'],
 ];
@@ -28,7 +26,6 @@ const projectSettingsSections = [
   ['machine', '运行环境', '虚拟电脑、资源与节点、预编译构建、工具卷、环境密钥与 SSH 主机'],
   ['schedules', '定时与通知', '项目定时任务与事件通知'],
   ['members', '成员与权限', '项目成员授权来源与本地项目管理员分配'],
-  ['responsibilities', '职责与路由', '组件与匹配规则、架构师、组件 SE 与项目 Owner'],
   ['integrations', '接入与对外', 'GitHub 处理账号、公开看板与外部执行端'],
 ];
 function isSuperAdminUser() { return typeof me !== 'undefined' && me?.role === 'super_admin'; }
@@ -44,7 +41,7 @@ function projectAiCaption(item) {
 }
 // The phone picker retains the existing work destinations. Desktop groups AI views in the sidebar.
 function projectWorkSections() {
-  return [['overview', t('nav.project_overview')], ['inbox', t('nav.inbox')], ['decisions', t('nav.project_decisions')], ['management', t('nav.management')],
+  return [['overview', t('nav.project_overview')], ['inbox', t('nav.inbox')], ['management', t('nav.management')],
     ['release', t('nav.project_release')], ['knowledge', t('nav.project_knowledge')], ['activity', t('nav.project_activity')],
     ['costs', t('nav.costs')]];
 }

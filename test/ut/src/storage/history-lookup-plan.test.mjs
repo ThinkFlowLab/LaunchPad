@@ -615,14 +615,14 @@ test('collaboration workbench queries read tasks, commit_checks, and ignored dis
   await seed(store, "INSERT INTO commit_checks(repository_id,head_sha,check_key,name,status,conclusion,details_url,updated_at) VALUES('101','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','ci:unit','unit','completed','success','',?)", now);
 
   const { seen } = await pgStatements(store, async () => {
-    await queryRepoWorkbench(store, { repoId: '101', canWriteTasks: true, principalId: 'p-reader', activityFilter: 'all', activityLimit: 20, activityOffset: 0, nowMs: Date.now() });
+    await queryRepoWorkbench(store, { repoId: '101', canWriteTasks: true, activityFilter: 'all', activityLimit: 20, activityOffset: 0, nowMs: Date.now() });
     await queryRepoWorkbenchStatus(store, { repoId: '101' });
-    await queryGlobalWorkbench(store, { accessSql: '1=1', accessArgs: [], repoId: null, section: 'all', limit: 50, offset: 0, includeStartRequests: false, writableRepoIds: null, principalId: 'p-reader' });
+    await queryGlobalWorkbench(store, { accessSql: '1=1', accessArgs: [], repoId: null, section: 'all', limit: 50, offset: 0, includeStartRequests: false, writableRepoIds: null });
   });
   // The AI navigation total and the running-page search both need the small open-task index.
   for (const query of ['', 'Running']) {
     const page = await pgStatements(store, () => queryRepoWorkbench(store, {
-      repoId: '101', canWriteTasks: true, principalId: 'p-reader', work: { group: 'all', limit: 20, offset: 0, query },
+      repoId: '101', canWriteTasks: true, work: { group: 'all', limit: 20, offset: 0, query },
     }));
     assert.deepEqual(page.result.counts, { running: 1, queued: 0, blocked: 0 });
     const counts = page.seen.filter(statement => /AS running,/.test(statement) && /AS blocked/.test(statement));

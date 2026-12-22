@@ -224,10 +224,10 @@ try {
     await page.getByRole('button',{name:'退出登录',exact:true}).click();await page.getByLabel('用户名',{exact:true}).fill('member');await page.getByLabel('密码',{exact:true}).fill(memberPassword);await page.getByRole('button',{name:'登录',exact:true}).click();
     await page.getByRole('heading',{name:'项目',exact:true}).waitFor();await page.locator('#rows .row').first().waitFor();assert.equal(await page.locator('#rows .row').count(),1);
     assert.ok((await page.locator('#rows').innerText()).includes('project-101'));assert.ok(!(await page.locator('#rows').innerText()).includes('project-202'));
-    // Settings opens 基本与自动化; its category nav lists the 7 role-uniform project settings pages, so 运行环境 is one click away.
+    // Settings opens 基本与自动化; its category nav lists the 6 role-uniform project settings pages, so 运行环境 is one click away.
     await page.locator('#rows .row').first().getByRole('button',{name:'设置',exact:true}).click();
     const categories=page.getByRole('navigation',{name:'项目设置类别'});await categories.waitFor();
-    assert.deepEqual((await categories.getByRole('link').allInnerTexts()).map(text=>text.trim()),['基本与自动化','模型','运行环境','定时与通知','成员与权限','职责与路由','接入与对外']);
+    assert.deepEqual((await categories.getByRole('link').allInnerTexts()).map(text=>text.trim()),['基本与自动化','模型','运行环境','定时与通知','成员与权限','接入与对外']);
     await categories.getByRole('link',{name:'运行环境',exact:true}).click();
     const machine=page.locator('#machine-status');await machine.waitFor();
     assert.equal((await categories.locator('[aria-current=page]').innerText()).trim(),'运行环境');

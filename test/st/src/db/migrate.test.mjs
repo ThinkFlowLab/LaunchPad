@@ -191,6 +191,61 @@ test('control migration 0078 narrows external_identities uniqueness to non-revok
   }
 });
 
+test('control migration 0082 drops responsibility and decision tables, functions and triggers cleanly', async t => {
+  const control = loadMigrations(migrationsDir('control'));
+  const before82 = control.filter(m => m.version < 82);
+  const upTo82 = control.filter(m => m.version <= 82);
+  const { sql } = await connect(t);
+  await migrate(sql, before82, () => {});
+
+  // Seed data across both 0052 (responsibilities) and 0068 (decisions) tables and fire deferred triggers.
+  await sql`INSERT INTO users (id, username, password_hash, role) VALUES ('u-1', 'owner', 'hash', 'super_admin')`;
+  await sql`INSERT INTO principals (id, kind, user_id) VALUES ('u-1', 'human', 'u-1')`;
+  await sql`INSERT INTO accounts (id, name, type, app_id, credentials, created_at) VALUES ('acc-1', 'App', 'github_app', '100', 'sealed', now())`;
+  await sql`INSERT INTO repositories (id, full_name, owner_id, account_id) VALUES ('101', 'org/repo', '1', 'acc-1')`;
+  await sql`INSERT INTO tasks (id, repository_id, kind, status, summary) VALUES ('t-1', '101', 'task.request', 'needs_help', 'Need input')`;
+  await sql`INSERT INTO task_records (task_id, contract) VALUES ('t-1', '{"goal":"test"}'::jsonb)`;
+  await sql`INSERT INTO board_objects (repository_id, object_type, object_number, title, github_state, last_seen)
+    VALUES ('101', 'issue', 1, 'Issue 1', 'open', now())`;
+  await sql`INSERT INTO project_responsibility_sets (repository_id, revision) VALUES ('101', 1)`;
+  await sql`INSERT INTO project_components (id, repository_id, name, name_key) VALUES ('c-1', '101', 'API', 'api')`;
+  await sql`INSERT INTO project_responsibilities (id, repository_id, principal_id, role, component_id, assigned_by)
+    VALUES ('r-1', '101', 'u-1', 'component_se', 'c-1', 'u-1')`;
+  await sql`INSERT INTO decision_items (id, repository_id, source_key, source_fingerprint, source_type, task_id, due_at)
+    VALUES ('d-1', '101', 'task:t-1', 'fp', 'task', 't-1', now() + interval '1 day')`;
+  await sql`INSERT INTO decision_item_components (item_id, repository_id, component_id) VALUES ('d-1', '101', 'c-1')`;
+  await sql`INSERT INTO decision_assignments (id, item_id, principal_id, reason_code, assigned_by)
+    VALUES ('da-1', 'd-1', 'u-1', 'component_se', 'u-1')`;
+  await sql`INSERT INTO decision_events (item_id, kind, actor_id) VALUES ('d-1', 'created', 'u-1')`;
+
+  assert.deepEqual((await migrate(sql, upTo82, () => {})).applied, ['0082_drop_responsibilities_and_decisions.sql']);
+
+  const droppedTables = [
+    'decision_events', 'decision_assignments', 'decision_item_components', 'decision_items', 'decision_sync_jobs',
+    'project_responsibilities', 'project_components', 'project_responsibility_sets',
+  ];
+  for (const table of droppedTables) {
+    assert.equal((await sql`SELECT to_regclass(${table}) AS rel`)[0].rel, null, `table ${table} should be dropped`);
+  }
+  const remainingFunctions = await sql`
+    SELECT proname FROM pg_proc
+    WHERE proname LIKE 'decision_%' AND pg_function_is_visible(oid)
+    ORDER BY proname`;
+  assert.deepEqual(remainingFunctions.map(r => r.proname), []);
+  const remainingTriggers = await sql`
+    SELECT tgname FROM pg_trigger
+    WHERE NOT tgisinternal AND tgname LIKE 'decision_%'
+    ORDER BY tgname`;
+  assert.deepEqual(remainingTriggers.map(r => r.tgname), []);
+
+  // Core tables remain clean and writable with no leftover triggers referencing dropped objects.
+  await sql`UPDATE tasks SET status = 'queued' WHERE id = 't-1'`;
+  await sql`UPDATE task_records SET revision = 2 WHERE task_id = 't-1'`;
+  await sql`UPDATE board_objects SET github_state = 'closed' WHERE repository_id = '101' AND object_type = 'issue' AND object_number = 1`;
+  await sql`UPDATE users SET active = false WHERE id = 'u-1'`;
+  await sql`UPDATE principals SET active = false WHERE id = 'u-1'`;
+});
+
 test('a no-transaction migration can build an index concurrently', async t => {
   const { sql } = await connect(t);
   const dir = directory(t, {

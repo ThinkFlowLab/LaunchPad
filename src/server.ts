@@ -3,7 +3,6 @@ import { describeEventSchemas, EVENT_SURFACES, type EventSurface } from './event
 import { personalMeApi } from './personal-delegates/api.js';
 import { PersonalDelegateEngine, type PersonalDelegateEngineOptions } from './personal-delegates/runner.js';
 import { beginWorkingAppDelegateOAuth, completeWorkingAppDelegateOAuth, isDelegateOAuthState } from './personal-delegates/auth.js';
-import { responsibilitiesWriteApi, responsibilityPaths } from './projects/responsibilities.js';
 import { onboardingObject } from './onboarding/settings.js';
 import { projectSecretsApi } from './projects/secrets.js';
 import { secretAccess } from './projects/secret-access.js';
@@ -29,7 +28,6 @@ import { queriesAsync } from './app/queries.js';
 import { taskChecksApi } from './tasks/external-links.js';
 import { boardApi } from './board/api.js';
 import { workbenchApi } from './board/workbench.js';
-import { decisionsApi, isDecisionPath } from './decisions/api.js';
 import { overviewApi } from './caretaking/api.js';
 import { prMetricsApi } from './pr-metrics/api.js';
 import { approvalPolicyApi } from './approval/api.js';
@@ -890,24 +888,6 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       }, managementActor.principal_id, sessionHash);
       return;
     }
-    // Project responsibilities (#55): the three writes answer here, ahead of the generic guard, because that guard asks
-    // for config.write of every mutation on a project path, while appointing or transferring the Owner is allowed to a
-    // holder who has no configuration right of their own. Each write checks its own authority, inside its transaction too.
-    if (responsibilityPaths.write.test(path)) {
-      const result = await store.withAuthorizationGuard(() => assertCurrent(context),
-        () => responsibilitiesWriteApi(store, current, method, url, input), context.principal_id, sessionHash);
-      if (!result) return fail(404, 'not_found');
-      respond(res, 200, result); return;
-    }
-    // Decisions (#55, slice 2): the reads answer from the durable projection and the two writes check `config.write` on
-    // the item's own project inside their own transaction, because a path that names an item names no project for the
-    // generic guard below. A read never writes and never calls GitHub.
-    if (isDecisionPath(path)) {
-      const result = await store.withAuthorizationGuard(() => assertCurrent(context),
-        () => decisionsApi(store, current, method, url, input), context.principal_id, sessionHash);
-      if (!result) return fail(404, 'not_found');
-      respond(res, method === 'POST' ? 201 : 200, result); return;
-    }
     let resourceProject = /^\/api\/repositories\/([^/]+)/.exec(path)?.[1];
     const taskId = /^\/api\/tasks\/([^/]+)/.exec(path)?.[1];
     if (taskId) resourceProject = (await store.pg.sql`SELECT repository_id FROM tasks WHERE id=${taskId}`)[0]?.repository_id;
@@ -1018,7 +998,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     context.principal_id, sessionHash);
     if (!result) return fail(404, 'not_found');
     // List visibility, board publication/configuration, account switching, skill library metadata and notes never change the desired state of a project computer.
-    const consoleOnly = /^\/api\/installations\/[1-9]\d*(?:\/(?:restore|board))?$/.test(path) || /^\/api\/repositories\/[^/]+\/(?:account|board|overview|pr-metrics|approval-policy|approval-tightening|review-pruning|rsi-console|ssh-targets|secrets|notes|knowledge-files|knowledge-directories|memory-consolidation|review-learnings|releases|skills|node|responsibilities|roles\/(?:resolve|probe-model))(?:\/.*)?$/.test(path);
+    const consoleOnly = /^\/api\/installations\/[1-9]\d*(?:\/(?:restore|board))?$/.test(path) || /^\/api\/repositories\/[^/]+\/(?:account|board|overview|pr-metrics|approval-policy|approval-tightening|review-pruning|rsi-console|ssh-targets|secrets|notes|knowledge-files|knowledge-directories|memory-consolidation|review-learnings|releases|skills|node|roles\/(?:resolve|probe-model))(?:\/.*)?$/.test(path);
     if (mutation && !consoleOnly && (path.startsWith('/api/repositories') || path.startsWith('/api/installations') || path === '/api/settings')) void options.projects?.reconcile().catch(() => {});
     const activatedRepo = method === 'POST' ? /^\/api\/installations\/([1-9]\d*)\/activate$/.exec(path)?.[1] : undefined;
     if (activatedRepo) githubLogin.identity?.scheduleRepositoryMemberSync(activatedRepo);

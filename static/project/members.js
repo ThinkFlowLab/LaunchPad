@@ -30,18 +30,11 @@ function membersSection() {
       return;
     }
     if (!isCurrent()) return;
-    // What each person is responsible for here (#55): routing and explanation only, never a capability.
-    const responsibilities = await api(`/api/repositories/${id}/responsibilities`).catch(() => null);
-    if (!isCurrent()) return;
     section.replaceChildren(element('h3', '项目成员与授权来源'), note(`本次读取：${timestamp(data.read_at)}。`));
     const list = element('div', '', 'project-member-list');
     for (const grant of data.grants) {
       const row = element('article', '', 'project-member'), inherited = grant.scope === 'tenant', github = grant.source === 'github_derived', delegated = grant.policy === 'project_delegation';
-      const heading = element('h4', grant.principal_name);
-      const held = (responsibilities?.responsibilities || []).filter(item => item.principal_id === grant.principal_id);
-      const labels = element('div', '', 'project-member-responsibilities');
-      for (const item of held) labels.append(badge(responsibilityLabel(responsibilities, item), item.eligible ? 'info' : 'warning'));
-      row.append(heading, ...(held.length ? [labels] : []), badge(({ active: '有效', revoked: '已撤销', inactive: '账号已停用', pending_verification: '待验证', quarantined: '归属待处理', suspended: '授权人已失去该权限' })[grant.state] || grant.state, grant.state === 'active' ? 'success' : 'warning'),
+      row.append(element('h4', grant.principal_name), badge(({ active: '有效', revoked: '已撤销', inactive: '账号已停用', pending_verification: '待验证', quarantined: '归属待处理', suspended: '授权人已失去该权限' })[grant.state] || grant.state, grant.state === 'active' ? 'success' : 'warning'),
         facts([['角色', ({ project_admin: '项目管理员', org_admin: '组织管理员', project_member: '项目成员', project_reader: '项目读者', delegated: '受委派成员', service: '项目服务身份' })[grant.role] || grant.role],
           ['生效范围', inherited ? '整个组织，包含本项目' : '仅本项目'],
           ['授权来源', github ? ({ project_member: '来自 GitHub：Write／Maintain 协作者', project_reader: '来自 GitHub：Triage／Read 协作者' })[grant.role] || '来自 GitHub（继承）'

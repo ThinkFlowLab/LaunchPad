@@ -130,7 +130,7 @@ async function loadProject(id,section=current.section) {
   const superUser = me.role === 'super_admin';
   // Capture the visited object before awaiting: a different project replaces current while this request is in flight.
   const knownSection = projectSections.some(([key, , superOnly]) => key === section && (!superOnly || superUser));
-  const overview = section === 'overview' || section === 'ai' || section === 'board-editor' || section === 'decisions' || projectConsolePages.includes(section) || !knownSection, target = current;
+  const overview = section === 'overview' || section === 'ai' || section === 'board-editor' || projectConsolePages.includes(section) || !knownSection, target = current;
   const [repo, environment, installed, rules, models] = await Promise.all([api('/api/repositories/' + id), overview ? null : api('/api/environments/' + id).catch(() => null), superUser ? api('/api/installations').catch(() => null) : null, overview ? null : api('/api/repositories/'+id+'/rules').catch(()=>null), overview ? null : api(superUser ? '/api/models' : '/api/models?repository_id='+id).catch(()=>null)]);
   const activeTab = projectQueryParams().get('tab') || '';
   const external = section === 'integrations' && activeTab === 'external' ? await loadExternalProject(id) : null;
@@ -244,7 +244,7 @@ function projectBody(section) {
   if (current.flash) { const flash = element('p', current.flash, 'view-success flash'); flash.setAttribute('role', 'status'); content.append(flash); current.flash = null; }
   if (!section) content.append(pageNotFoundState(current.id));
   else if (section === 'ai') content.append(projectAiPage());
-  else content.append(...({ overview: workspaceOverview, basic: basicSection, machine: machineSection, model: modelsSection, release: releaseSection, schedules: schedulesSection, knowledge: knowledgeSection, roles: rolesSection, members: membersSection, responsibilities: responsibilitiesSection, decisions: decisionsSection, integrations: integrationsSection, activity: activitySection, 'board-editor': boardEditorSection }[section])());
+  else content.append(...({ overview: workspaceOverview, basic: basicSection, machine: machineSection, model: modelsSection, release: releaseSection, schedules: schedulesSection, knowledge: knowledgeSection, roles: rolesSection, members: membersSection, integrations: integrationsSection, activity: activitySection, 'board-editor': boardEditorSection }[section])());
   body.append(content); return body;
 }
 const patchPolicy = changes => Object.keys(changes).length ? api(`/api/repositories/${current.id}/policy`, 'PATCH', changes) : Promise.resolve();
