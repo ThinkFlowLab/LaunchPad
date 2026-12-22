@@ -41,6 +41,23 @@ function safeMd(text: string): string {
   return String(text || '').replace(/\r/g, '').trim();
 }
 
+/**
+ * Neutralizes untrusted user text (e.g. PR comments) before embedding into Feishu card Markdown so
+ * attackers cannot inject clickable phishing links, images, headings, or unclosed code fences.
+ */
+export function escapeUntrustedFeishuMarkdown(text: string, maxChars = 400): string {
+  const normalized = String(text || '')
+    .replace(/\r/g, '')
+    .replace(/```+|~~~+/g, ' ')
+    .replace(/\n{2,}/g, '\n')
+    .trim()
+    .split('\n')
+    .slice(0, 6)
+    .join('\n')
+    .slice(0, maxChars);
+  return normalized.replace(/[\\`*_{}[\]()<>#!|~]/g, ch => `\\${ch}`);
+}
+
 function buildLinkButton(label: string, url: string, type: 'primary' | 'default' = 'default'): Json {
   return {
     tag: 'button',
@@ -88,9 +105,9 @@ export function buildPersonalDelegateFeishuCard(
   const lines: string[] = [prLinkLine, shaLine];
   if (notification.rebuttalComment?.bodyExcerpt || notification.rebuttalComment?.authorLogin) {
     const authorLabel = notification.rebuttalComment.authorLogin
-      ? `@${safeMd(notification.rebuttalComment.authorLogin)}`
+      ? `@${escapeUntrustedFeishuMarkdown(notification.rebuttalComment.authorLogin, 80)}`
       : 'PR 评论者';
-    const excerpt = safeMd(notification.rebuttalComment.bodyExcerpt || '').slice(0, 400);
+    const excerpt = escapeUntrustedFeishuMarkdown(notification.rebuttalComment.bodyExcerpt || '', 400);
     lines.push(excerpt ? `**触发复议评论（${authorLabel}）**：\n> ${excerpt.replace(/\n/g, '\n> ')}` : `**触发复议评论**：${authorLabel}`);
   }
   const buttons: Json[] = [];

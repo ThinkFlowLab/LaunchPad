@@ -649,6 +649,46 @@ export async function evaluatePersonalDelegatesForWebhook(
   const nowMs = options.now ?? Date.now();
   const webhookExtra = extractPersonalDelegateWebhookExtra(event, payload);
 
+  // For PR comment rebuttals, evaluate all locally decidable gates (owner identity, self-comment loop guard,
+  // and `@owner` mention) BEFORE fetching the live PR snapshot so unmatched PR chatter spends zero GitHub API quota.
+  let eligibleDelegates = delegates;
+  if (eventKey === 'issue_comment.created' && triggerComment) {
+    eligibleDelegates = [];
+    for (const delegate of delegates) {
+      const ownerProfile = resolvePersonalIdentityByPrincipal(store, delegate.owner_principal_id);
+      if (!ownerProfile?.github) {
+        for (const prNumber of prNumbers) {
+          skipped.push({ delegate_id: delegate.id, pr_number: prNumber, reason: 'missing_github_identity' });
+        }
+        continue;
+      }
+      const ownerId = String(ownerProfile.github.github_user_id);
+      const ownerLogin = String(ownerProfile.github.login || '');
+      // Unconditional self-loop protection: the delegate owner's own comments never re-trigger their delegate.
+      if (
+        (triggerComment.author_user_id && String(triggerComment.author_user_id) === ownerId)
+        || (ownerLogin && triggerComment.author_login.toLowerCase() === ownerLogin.toLowerCase())
+      ) {
+        for (const prNumber of prNumbers) {
+          skipped.push({ delegate_id: delegate.id, pr_number: prNumber, reason: 'comment_from_owner' });
+        }
+        continue;
+      }
+      if (delegate.trigger_conditions.rebuttal_require_mention_owner) {
+        if (!ownerLogin || !commentMentionsGitHubLogin(triggerComment.body, ownerLogin)) {
+          for (const prNumber of prNumbers) {
+            skipped.push({ delegate_id: delegate.id, pr_number: prNumber, reason: 'comment_missing_owner_mention' });
+          }
+          continue;
+        }
+      }
+      eligibleDelegates.push(delegate);
+    }
+    if (!eligibleDelegates.length) {
+      return { matched: 0, queuedRunIds: [], cancelledRunIds, skipped };
+    }
+  }
+
   for (const prNumber of prNumbers) {
     let snapshot: LivePullRequestSnapshot;
     try {
@@ -664,50 +704,30 @@ export async function evaluatePersonalDelegatesForWebhook(
     }
     if (!snapshot.headSha) continue;
 
-    for (const delegate of delegates) {
-      if (eventKey === 'issue_comment.created' && triggerComment) {
+    for (const delegate of eligibleDelegates) {
+      if (eventKey === 'issue_comment.created' && triggerComment && delegate.trigger_conditions.rebuttal_require_prior_delegate_review) {
         const ownerProfile = resolvePersonalIdentityByPrincipal(store, delegate.owner_principal_id);
-        if (!ownerProfile?.github) {
-          skipped.push({ delegate_id: delegate.id, pr_number: prNumber, reason: 'missing_github_identity' });
+        const ownerId = String(ownerProfile?.github?.github_user_id ?? '');
+        const ownerLogin = String(ownerProfile?.github?.login ?? '');
+        const ownerReviewedOnGitHub = Boolean(
+          (ownerId && snapshot.latestReviewByUser[ownerId])
+          || (ownerLogin && Object.values(snapshot.latestReviewByUser).some(r => r.login.toLowerCase() === ownerLogin.toLowerCase())),
+        );
+        let hasPriorDelegateRun = ownerReviewedOnGitHub;
+        if (!hasPriorDelegateRun) {
+          const [priorRow] = await store.pg.sql`
+            SELECT 1 AS hit FROM personal_delegate_runs
+            WHERE delegate_id = ${delegate.id}
+              AND repository_id = ${repositoryId}
+              AND pr_number = ${prNumber}
+              AND state IN ('completed', 'escalated')
+            LIMIT 1
+          `;
+          hasPriorDelegateRun = Boolean(priorRow?.hit);
+        }
+        if (!hasPriorDelegateRun) {
+          skipped.push({ delegate_id: delegate.id, pr_number: prNumber, reason: 'no_prior_delegate_review' });
           continue;
-        }
-        const ownerId = String(ownerProfile.github.github_user_id);
-        const ownerLogin = String(ownerProfile.github.login || '');
-        // Unconditional self-loop protection: the delegate owner's own comments never re-trigger their delegate.
-        if (
-          (triggerComment.author_user_id && String(triggerComment.author_user_id) === ownerId)
-          || (ownerLogin && triggerComment.author_login.toLowerCase() === ownerLogin.toLowerCase())
-        ) {
-          skipped.push({ delegate_id: delegate.id, pr_number: prNumber, reason: 'comment_from_owner' });
-          continue;
-        }
-        if (delegate.trigger_conditions.rebuttal_require_mention_owner) {
-          if (!ownerLogin || !commentMentionsGitHubLogin(triggerComment.body, ownerLogin)) {
-            skipped.push({ delegate_id: delegate.id, pr_number: prNumber, reason: 'comment_missing_owner_mention' });
-            continue;
-          }
-        }
-        if (delegate.trigger_conditions.rebuttal_require_prior_delegate_review) {
-          const ownerReviewedOnGitHub = Boolean(
-            snapshot.latestReviewByUser[ownerId]
-            || (ownerLogin && Object.values(snapshot.latestReviewByUser).some(r => r.login.toLowerCase() === ownerLogin.toLowerCase())),
-          );
-          let hasPriorDelegateRun = ownerReviewedOnGitHub;
-          if (!hasPriorDelegateRun) {
-            const [priorRow] = await store.pg.sql`
-              SELECT 1 AS hit FROM personal_delegate_runs
-              WHERE delegate_id = ${delegate.id}
-                AND repository_id = ${repositoryId}
-                AND pr_number = ${prNumber}
-                AND state IN ('completed', 'escalated')
-              LIMIT 1
-            `;
-            hasPriorDelegateRun = Boolean(priorRow?.hit);
-          }
-          if (!hasPriorDelegateRun) {
-            skipped.push({ delegate_id: delegate.id, pr_number: prNumber, reason: 'no_prior_delegate_review' });
-            continue;
-          }
         }
       }
 

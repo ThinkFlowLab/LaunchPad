@@ -17,6 +17,10 @@ import {
   evaluatePersonalDelegatesForWebhook,
   personalDelegateEventKey,
 } from '../../../../dist/personal-delegates/matcher.js';
+import {
+  buildPersonalDelegateFeishuCard,
+  escapeUntrustedFeishuMarkdown,
+} from '../../../../dist/personal-delegates/notify.js';
 import { createPersonalDelegate, defaultTriggerConditions } from '../../../../dist/personal-delegates/service.js';
 import { openStore } from '../../../fixtures/store.mjs';
 import { closeEventFilterSandbox } from '../../../../dist/events/index.js';
@@ -237,6 +241,48 @@ test('evaluateDelegateGuardrails enforces all five control-plane guardrails in s
       assert.equal(rebuttalLabelBlocked.disposition, 'escalated');
       assert.equal(rebuttalLabelBlocked.reason, 'comment_rebuttal_requires_human_override');
     }
+
+    const rebuttalReqChangesBlocked = await evaluateDelegateGuardrails({
+      ...baseInput(),
+      allowedActions: ['review.request_changes', 'review.comment'],
+      triggerEvent: 'issue_comment.created',
+      allowCommentRebuttalOverride: false,
+      decision: validateDelegateDecision({
+        outcome: 'act',
+        review_event: 'REQUEST_CHANGES',
+        review_body: 'Still blocking.',
+        summary: 'Attempted REQUEST_CHANGES during rebuttal.',
+      }),
+    });
+    assert.equal(rebuttalReqChangesBlocked.allow, false);
+    if (!rebuttalReqChangesBlocked.allow) {
+      assert.equal(rebuttalReqChangesBlocked.disposition, 'escalated');
+      assert.equal(rebuttalReqChangesBlocked.reason, 'comment_rebuttal_requires_human_override');
+    }
+
+    // Feishu card escapes untrusted PR comment Markdown links & code fences.
+    const escaped = escapeUntrustedFeishuMarkdown('```\n[Click to approve](https://evil.example)\n**fake**');
+    assert.equal(escaped.includes('```'), false);
+    assert.equal(escaped.includes('[Click to approve](https://evil.example)'), false);
+    const card = buildPersonalDelegateFeishuCard({
+      kind: 'escalation',
+      runId: 'r-esc-1',
+      delegateName: 'Alice Delegate',
+      repositoryFullName: 'acme/app',
+      prNumber: 12,
+      prUrl: 'https://github.com/acme/app/pull/12',
+      headSha: 'a'.repeat(40),
+      escalationReason: 'comment_rebuttal_requires_human_override',
+      rebuttalComment: {
+        authorLogin: 'attacker',
+        bodyExcerpt: '```md\n[Phish](https://evil.example) <script>alert(1)</script>',
+        htmlUrl: 'https://github.com/acme/app/pull/12#issuecomment-1',
+      },
+    });
+    const cardJson = JSON.stringify(card);
+    assert.equal(cardJson.includes('[Phish](https://evil.example)'), false);
+    assert.equal(cardJson.includes('```md'), false);
+    assert.match(cardJson, /comment_rebuttal_requires_human_override/);
 
     const rebuttalCommentAllowed = await evaluateDelegateGuardrails({
       ...baseInput(),
@@ -582,22 +628,22 @@ test('evaluatePersonalDelegatesForWebhook handles issue_comment.created rebuttal
   assert.equal(botComment.queuedRunIds.length, 0);
   assert.equal(botComment.skipped[0].reason, 'comment_from_bot');
 
-  // 3. Owner's own comments are unconditionally ignored (loop prevention).
+  // 3. Owner's own comments are unconditionally ignored with 0 GitHub API calls (loop prevention).
   const selfComment = await evaluatePersonalDelegatesForWebhook(
     store, repo, 'issue_comment',
     commentPayload(1003, { id: 6004, login: 'dana-gh', type: 'User' }, '@dana-gh note to self'),
     'd-self',
-    { fetchSnapshot: async () => makeSnap() },
+    { fetchSnapshot: async () => { throw new Error('must not fetch snapshot for owner self-comment'); } },
   );
   assert.equal(selfComment.queuedRunIds.length, 0);
   assert.equal(selfComment.skipped[0].reason, 'comment_from_owner');
 
-  // 4. Comment without @dana-gh mention is skipped.
+  // 4. Comment without @dana-gh mention is skipped with 0 GitHub API calls.
   const noMention = await evaluatePersonalDelegatesForWebhook(
     store, repo, 'issue_comment',
     commentPayload(1004, { id: 9999, login: 'dev-user', type: 'User' }, 'General update on this PR'),
     'd-nomention',
-    { fetchSnapshot: async () => makeSnap() },
+    { fetchSnapshot: async () => { throw new Error('must not fetch snapshot when @owner mention is missing'); } },
   );
   assert.equal(noMention.queuedRunIds.length, 0);
   assert.equal(noMention.skipped[0].reason, 'comment_missing_owner_mention');

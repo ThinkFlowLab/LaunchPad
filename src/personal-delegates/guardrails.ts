@@ -377,17 +377,20 @@ export async function evaluateDelegateGuardrails(
         detail: `PR changes ${livePr.changedLines} lines, exceeding max_changed_lines (${input.maxChangedLines}); escalated to human review.`,
       };
     }
-    // Anti-prompt-injection rebuttal guardrail: untrusted PR comments may never socially-engineer an automatic
-    // APPROVE or label change unless the owner explicitly opted in via `allow_comment_rebuttal_override`.
-    if (input.triggerEvent === 'issue_comment.created' && !input.allowCommentRebuttalOverride) {
-      return {
-        allow: false,
-        disposition: 'escalated',
-        reason: 'comment_rebuttal_requires_human_override',
-        detail:
-          'Comment-triggered rebuttal proposed APPROVE or label writes while allow_comment_rebuttal_override is disabled; escalated to human owner.',
-      };
-    }
+  }
+
+  // Anti-prompt-injection rebuttal guardrail: untrusted PR comments may never trigger state-changing reviews
+  // (APPROVE / REQUEST_CHANGES) or label writes unless the owner explicitly opted in via `allow_comment_rebuttal_override`.
+  // By default only explanatory COMMENT replies are permitted directly.
+  const hasRebuttalStateChange = hasApprovalOrLabelWrite || reviewEvent === 'REQUEST_CHANGES';
+  if (input.triggerEvent === 'issue_comment.created' && !input.allowCommentRebuttalOverride && hasRebuttalStateChange) {
+    return {
+      allow: false,
+      disposition: 'escalated',
+      reason: 'comment_rebuttal_requires_human_override',
+      detail:
+        'Comment-triggered rebuttal proposed state-changing review or label writes while allow_comment_rebuttal_override is disabled; escalated to human owner.',
+    };
   }
 
   // Guardrail 3: Self-PR protection
