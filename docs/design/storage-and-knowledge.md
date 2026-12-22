@@ -58,7 +58,7 @@ flowchart LR
 - **累计预算的用量（`src/roles/usage-counter.ts`）**：按角色实例累计的预算（模型请求、Token、工具调用、运行时长）在运行开始时按 `instanceUsage` 的口径读一次，之后在内存里累加：时间线行在提交后按 id 去重计入；模型请求账本（`model_requests`）的写入方调用 `changedModelRequests`，事务提交后按 id 重读这些行，用新值替换该行此前计入的份额（重读串行进行，同一行读两次不会重复计入）。预算守卫不再每次执行随事件数增长的聚合查询。会话型角色实例仍按会话读取用量。
 - **定时任务与文件清理**。更新计划时校验版本，手动触发和定时触发在同一行上互斥认领，完成时校验执行者。保留期清理在一次事务中收集要删除的文件，事务重试会重新收集，只有提交成功后才移除对应文件。看护目标定义按版本以硬链接发布，已存在的版本不会被覆盖。
 - **飞书回执**。待处理回执若能按旧任务结果原文精确匹配既有幂等键，导入器按目标库结果重新计算并更新关联键，避免 `jsonb` 键序变化导致重复投递。
-- **兼容边界**。旧库只由停机导入器读取。服务会话按绑定编号区分，不同绑定可以有同名轮次。看板投影在写入时保留已记录的交付时间，超出长度上限的决策使用合法 JSON。应用依赖的各域表与索引定义以 `db/migrations/control/` 和 `db/migrations/manager/` 的已提交迁移为准。每个目标目录内的迁移文件必须命名为 `NNNN_<lowercase_name>.sql`，四位版本号在同一目录内唯一（允许空号），已执行的文件不得改写，否则进程启动时拒绝迁移。`npm run check` 中的 `scripts/check-migrations.mjs` 按同样的规则检查文件名和版本号，并行 PR 的编号冲突在合并队列里就会失败。
+- **兼容边界**。旧库只由停机导入器读取。服务会话按绑定编号区分，不同绑定可以有同名轮次。看板投影在写入时保留已记录的交付时间，超出长度上限的决策使用合法 JSON。应用依赖的各域表与索引定义以 `db/migrations/control/` 和 `db/migrations/manager/` 的已提交迁移为准。每个目标目录内的迁移文件必须命名为 `NNNN_<lowercase_name>.sql`，四位版本号在同一目录内唯一（允许空号），已执行的文件不得改写，否则进程启动时拒绝迁移。版本号低于库里已记录最大版本的迁移不会执行（乱序保护）。因此，PR 合入时如果主干已有更大编号，其中的迁移要改用下一个空号，名称和内容保持不变，原编号以后不再使用；已经按原编号执行过的库，启动时按名称和校验和认出这条记录，在同一事务里把版本改成新号，不重复执行（例如画像迁移从 0051 改为 0077）。`npm run check` 中的 `scripts/check-migrations.mjs` 按同样的规则检查文件名和版本号，并行 PR 的编号冲突在合并队列里就会失败。
 - **运行时数据库**：控制面和 manager 只连接 PostgreSQL。控制面的写路径通过 `Store.changes` 通知身份和凭据等进程内视图，跨进程用 PostgreSQL 通知。启动时只检查旧 SQLite 文件是否存在以及 PostgreSQL 是否有导入标记。PostgreSQL 就绪后，`db-init` 从项目注册表准备工具结果目录，manager 随后可以恢复项目电脑。
 - **一次性导入（`src/db/import/`）**：切换版本停机时运行 `node dist/db/import/main.js /data/control.sqlite`，先执行迁移，再检查目标表为空、源库已有各步骤要求的一次性迁移标记，并在 SQLite 内检测 TEXT 的原始 NUL 字符。通过检查后，在一个事务里写入各业务域转换后的行，抽样回读比对并提交完成标记，输出每张表的读取、写入与跳过行数（含原因）。
   - 正式导入只允许略过已过期会话、撤销的令牌、一次性发布预检、已清除的向导值、已删项目的角色设置及 Manager 不再读取的设置。其余跳过或行数不符都回滚。两个导入器关闭导入事务的语句和空闲超时，禁止自动重试。
@@ -161,4 +161,4 @@ flowchart LR
 
 ## 画像密封存储、导入与密钥边界
 
-`user_profiles` 沿用 `SecretBox`（AES-256-GCM，AAD 绑定 `user-profile:<user_id>`），明文从不出现在数据库、审计、日志或备份导出中；`profile_audit` 只含字段名。控制库迁移 0051 同步导入层：SIGSTORE/SQLite 旧文件缺少画像表或新列时跳过或填默认值（`origin_kind=legacy_unknown`、`delivery_class=legacy_unknown`、两个 deferral 列置 0），新来源的密封画像与审计原样迁移并恢复 `profile_audit` 序列；`management_messages.origin_kind`、`notification_outbox` 与 `channel_outbox` 新列列在导入列清单中。密钥轮换仍依赖既有 `BOT_MASTER_KEY_FILE` 备份/恢复边界，本次不新增密钥轮换机制；任何 profile 读取或解密失败按 fail-closed 返回 `profile_unavailable`。
+`user_profiles` 沿用 `SecretBox`（AES-256-GCM，AAD 绑定 `user-profile:<user_id>`），明文从不出现在数据库、审计、日志或备份导出中；`profile_audit` 只含字段名。控制库迁移 0077（原 0051，见上文「兼容边界」）同步导入层：SIGSTORE/SQLite 旧文件缺少画像表或新列时跳过或填默认值（`origin_kind=legacy_unknown`、`delivery_class=legacy_unknown`、两个 deferral 列置 0），新来源的密封画像与审计原样迁移并恢复 `profile_audit` 序列；`management_messages.origin_kind`、`notification_outbox` 与 `channel_outbox` 新列列在导入列清单中。密钥轮换仍依赖既有 `BOT_MASTER_KEY_FILE` 备份/恢复边界，本次不新增密钥轮换机制；任何 profile 读取或解密失败按 fail-closed 返回 `profile_unavailable`。

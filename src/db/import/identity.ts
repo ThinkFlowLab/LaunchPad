@@ -97,7 +97,7 @@ export const identityImport: ImportStep = {
       }
       return { table, key: ['user_id', column], sourceRows: rows.length, rows: written, skipped };
     };
-    // Explicit user profiles and their content-free audit (0051). Legacy SQLite files predate them; a newer source that
+    // Explicit user profiles and their content-free audit (0077). Legacy SQLite files predate them; a newer source that
     // has the tables moves them as they are (sealed profile stays encrypted, audit has only field names).
     const profileTables: ImportedTable[] = [];
     if (hasSourceTable(source, 'user_profiles')) {

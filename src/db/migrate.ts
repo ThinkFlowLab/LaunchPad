@@ -12,6 +12,11 @@ import type { Sql } from './database.js';
 // A file whose first line is `-- migrate: no-transaction` runs outside a transaction (CREATE INDEX CONCURRENTLY,
 // ALTER TYPE … ADD VALUE). Such a file holds exactly one statement, and must be safe to run again, because a crash
 // after the statement and before its row in schema_migrations runs it a second time.
+//
+// A version below the highest recorded one never runs. A migration merged after migrations with higher numbers is
+// therefore moved to the next free number, its name and content unchanged, and its old number is never reused. A
+// database that recorded it under the old number still matches it by name and checksum: the row takes the new number
+// and the file does not run again.
 
 export type MigrationTarget = 'control' | 'manager';
 export interface Migration { version: number; name: string; file: string; sql: string; checksum: string; transactional: boolean }
@@ -60,18 +65,39 @@ export async function migrate(pool: Sql, migrations: Migration[], log: (line: st
         applied_at timestamptz NOT NULL DEFAULT now())`;
       const rows = await reserved<{ version: number; name: string; checksum: string }[]>`SELECT version, name, checksum FROM schema_migrations ORDER BY version`;
       const known = new Map(migrations.map(m => [m.version, m]));
+      const done = new Set(rows.map(row => row.version)), moves: { from: number; to: Migration }[] = [];
       for (const row of rows) {
         const migration = known.get(row.version);
-        // A version this build does not know means the database was migrated by a newer release: running an older
-        // build on it would read tables it does not understand.
-        if (!migration) throw new Error(`database has migration ${row.version} (${row.name}) that this build does not know; refusing to start an older build on a newer schema`);
+        if (!migration) {
+          // A renumbered migration: the same name and content under a higher version that is not recorded yet.
+          const moved = migrations.find(m => m.version > row.version && m.name === row.name && m.checksum === row.checksum && !done.has(m.version));
+          // Any other version this build does not know means the database was migrated by a newer release: running an
+          // older build on it would read tables it does not understand.
+          if (!moved) throw new Error(`database has migration ${row.version} (${row.name}) that this build does not know; refusing to start an older build on a newer schema`);
+          done.add(moved.version);
+          moves.push({ from: row.version, to: moved });
+          continue;
+        }
         if (migration.checksum !== row.checksum) throw new Error(`migration ${migration.file} changed after it ran (checksum ${row.checksum.slice(0, 12)} → ${migration.checksum.slice(0, 12)}); add a new migration instead`);
       }
-      const done = new Set(rows.map(row => row.version)), applied: string[] = [];
-      for (const migration of migrations) {
-        if (done.has(migration.version)) continue;
-        if (migration.version < (rows.at(-1)?.version ?? 0))
-          throw new Error(`migration ${migration.file} would run out of order; assign a new version`);
+      // Order is judged by the versions recorded before any move, so a database that stopped at a migration's old
+      // number still runs the ones numbered between its old and new number. Nothing is written until all checks pass.
+      const highest = rows.at(-1)?.version ?? 0, pending = migrations.filter(m => !done.has(m.version));
+      const early = pending.find(m => m.version < highest);
+      if (early) throw new Error(`migration ${early.file} would run out of order; assign a new version`);
+      if (moves.length) {
+        await reserved`BEGIN`;
+        try {
+          for (const { from, to } of moves) await reserved`UPDATE schema_migrations SET version = ${to.version} WHERE version = ${from}`;
+          await reserved`COMMIT`;
+        } catch (error) {
+          await reserved`ROLLBACK`.catch(() => {});
+          throw error;
+        }
+        for (const { from, to } of moves) log(`[db] migration ${to.file} already ran as version ${from}; recorded under its new version`);
+      }
+      const applied: string[] = [];
+      for (const migration of pending) {
         const started = Date.now();
         if (migration.transactional) {
           await reserved`BEGIN`;

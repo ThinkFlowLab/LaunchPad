@@ -64,6 +64,84 @@ test('an edited migration or one from a newer build stops the start', async t =>
   await assert.rejects(migrate(sql, loadMigrations(directory(t, { '0001_create.sql': 'CREATE TABLE a(id int);' })), () => {}), /migration 7 \(future\) that this build does not know/);
 });
 
+// A migration merged after higher numbers moves to the next free version with its name and content (#249).
+const late = 'CREATE TABLE late(id int);\nINSERT INTO late VALUES (1);';
+const oldLayout = { '0001_create.sql': 'CREATE TABLE a(id int);', '0002_late.sql': late, '0003_next.sql': 'CREATE TABLE next(id int);' };
+const newLayout = { '0001_create.sql': 'CREATE TABLE a(id int);', '0003_next.sql': 'CREATE TABLE next(id int);', '0004_late.sql': late };
+
+test('a renumbered migration runs once on fresh and gapped databases and is only re-recorded where it already ran', async t => {
+  const fresh = await connect(t);
+  assert.deepEqual((await migrate(fresh.sql, loadMigrations(directory(t, newLayout)), () => {})).applied, ['0001_create.sql', '0003_next.sql', '0004_late.sql']);
+
+  // Migrated before the late migration was merged: the gap is filled by its new number.
+  const gapped = await connect(t);
+  await migrate(gapped.sql, loadMigrations(directory(t, { '0001_create.sql': newLayout['0001_create.sql'], '0003_next.sql': newLayout['0003_next.sql'] })), () => {});
+  assert.deepEqual((await migrate(gapped.sql, loadMigrations(directory(t, newLayout)), () => {})).applied, ['0004_late.sql']);
+  assert.deepEqual(await versions(gapped.sql), [1, 3, 4]);
+
+  // Ran the late migration under its old number: the row moves, the file does not run again and its data stays.
+  const moved = await connect(t);
+  await migrate(moved.sql, loadMigrations(directory(t, oldLayout)), () => {});
+  const before = (await moved.sql`SELECT applied_at FROM schema_migrations WHERE version = 2`)[0].applied_at;
+  await moved.sql`INSERT INTO late VALUES (2)`;
+  const log = [];
+  assert.deepEqual(await migrate(moved.sql, loadMigrations(directory(t, newLayout)), line => log.push(line)), { applied: [], current: 4 });
+  assert.deepEqual(log, ['[db] migration 0004_late.sql already ran as version 2; recorded under its new version']);
+  assert.deepEqual(await versions(moved.sql), [1, 3, 4]);
+  assert.deepEqual((await moved.sql`SELECT applied_at FROM schema_migrations WHERE version = 4`)[0].applied_at, before);
+  assert.deepEqual((await moved.sql`SELECT id FROM late ORDER BY id`).map(r => r.id), [1, 2]);
+  assert.deepEqual(await migrate(moved.sql, loadMigrations(directory(t, newLayout)), () => {}), { applied: [], current: 4 });
+});
+
+test('a database that stopped at the old number still runs the migrations between the old and the new number', async t => {
+  const { sql } = await connect(t);
+  await migrate(sql, loadMigrations(directory(t, { '0001_create.sql': oldLayout['0001_create.sql'], '0002_late.sql': late })), () => {});
+  assert.deepEqual((await migrate(sql, loadMigrations(directory(t, newLayout)), () => {})).applied, ['0003_next.sql']);
+  assert.deepEqual(await versions(sql), [1, 3, 4]);
+});
+
+test('only the same name and content under a higher free version counts as a renumbering', async t => {
+  const { sql } = await connect(t);
+  await migrate(sql, loadMigrations(directory(t, oldLayout)), () => {});
+  // Edited while moving: still a version this build does not know.
+  await assert.rejects(migrate(sql, loadMigrations(directory(t, { ...newLayout, '0004_late.sql': `${late}\nSELECT 1;` })), () => {}),
+    /migration 2 \(late\) that this build does not know/);
+  // Same content under another name.
+  const { '0004_late.sql': content, ...rest } = newLayout;
+  await assert.rejects(migrate(sql, loadMigrations(directory(t, { ...rest, '0004_later.sql': content })), () => {}), /migration 2 \(late\) that this build does not know/);
+  // A move to a lower version is not a renumbering either.
+  const lower = await connect(t);
+  await migrate(lower.sql, loadMigrations(directory(t, newLayout)), () => {});
+  await assert.rejects(migrate(lower.sql, loadMigrations(directory(t, oldLayout)), () => {}), /migration 4 \(late\) that this build does not know/);
+  assert.deepEqual(await versions(sql), [1, 2, 3]);
+  assert.deepEqual(await versions(lower.sql), [1, 3, 4]);
+});
+
+test('a renumbering is not recorded when another migration would run out of order', async t => {
+  const { sql } = await connect(t);
+  const next = 'CREATE TABLE next(id int);';
+  await migrate(sql, loadMigrations(directory(t, { '0001_create.sql': oldLayout['0001_create.sql'], '0002_late.sql': late, '0005_next.sql': next })), () => {});
+  const build = { '0001_create.sql': oldLayout['0001_create.sql'], '0003_retired.sql': 'SELECT 1;', '0005_next.sql': next, '0006_late.sql': late };
+  await assert.rejects(migrate(sql, loadMigrations(directory(t, build)), () => {}), /0003_retired\.sql would run out of order/);
+  assert.deepEqual(await versions(sql), [1, 2, 5]);
+});
+
+test('control migration 0077 runs once on a database recorded up to 0076 and is re-recorded where it ran as 0051', async t => {
+  const control = loadMigrations(migrationsDir('control'));
+  const profile = control.find(m => m.name === 'user_profile_and_quiet_hours');
+  assert.equal(profile.version, 77);
+
+  const gapped = await connect(t);
+  await migrate(gapped.sql, control.filter(m => m !== profile), () => {});
+  assert.deepEqual((await migrate(gapped.sql, control, () => {})).applied, [profile.file]);
+
+  // As the build of #122 recorded it: version 51, after 0050 and before 0052.
+  const asMerged = await connect(t);
+  await migrate(asMerged.sql, control.map(m => m === profile ? { ...m, version: 51, file: '0051_user_profile_and_quiet_hours.sql' } : m).sort((a, b) => a.version - b.version), () => {});
+  assert.deepEqual(await migrate(asMerged.sql, control, () => {}), { applied: [], current: control.at(-1).version });
+  assert.deepEqual(await versions(asMerged.sql), control.map(m => m.version));
+});
+
 test('a no-transaction migration can build an index concurrently', async t => {
   const { sql } = await connect(t);
   const dir = directory(t, {
