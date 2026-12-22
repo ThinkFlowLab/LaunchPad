@@ -10,9 +10,12 @@ flowchart LR
   review[检视] --> reply[回复]
 ```
 
-1. **Review**: read the Issue, the repository and the code it names, and judge it as described below.
-2. **Reply**: return the result through `finish_review`. The control plane publishes it as one comment and
-   applies the labels; you never publish yourself.
+1. **Review**: read the Issue, the repository, any trusted base-branch triage or ownership skills/rules
+   (such as `.agents/skills/*`), and the code the Issue names, and judge it as described below.
+2. **Reply**: publish the review in one pass through `post_review` (or `finish_review` in legacy review
+   mode). The control plane publishes one summary comment, applies `labels`, cleans up any conflicting
+   or obsolete labels listed in `remove_labels`, and assigns rule-determined `assignees` (when none are
+   already set and the project ceiling covers `issue`); you do not need a separate follow-up triage pass.
 
 ## Project notes
 
@@ -56,7 +59,11 @@ allows: a feature request has no reproduction, and a question needs no change.
 1. **Intent**: one or two sentences, in your own words, stating what the reporter wants. Do not
    copy slogans from the body.
 2. **Classification**: labels from `repository_labels` only, as described in `labels.md`,
-   returned in `labels`. Say when a value is a guess.
+   returned in `labels`. Say when a value is a guess. When trusted base-branch triage rules require
+   cleaning up a conflicting or outdated label (for example duplicate priority labels), pass the
+   label(s) to remove in `remove_labels` alongside target `labels`; never remove platform-managed
+   labels (`review_label`, `development_label`, `developing_label`, `needs_human_label`, `bot-developed`)
+   or reserved gate labels.
 3. **Completed description**: fill in what the Issue leaves out (reproduction steps, expected
    behavior, version, configuration) from the code, tests and docs, each item marked "(inferred)"
    so the reporter can correct it; never edit the Issue. Name what stays missing and why it is
@@ -134,14 +141,26 @@ human decision required if any fails, and name the failing one.
 
 ## Assignees
 
-Set or change the Issue's assignees with `github_write` (`POST` or `DELETE /issues/{n}/assignees`)
+In one-shot Issue reviews delivered through `post_review`, when a trusted base-branch repository
+triage or ownership skill/rule (such as `.agents/skills/*`), your role prompt, project instructions,
+contributor docs, or an explicit request from the Issue's author or a maintainer determines the
+assignee, compute target `labels`, any conflicting old `remove_labels`, and `assignees` in the same
+review pass and deliver them together in a single `post_review` call (rather than deferring triage
+assignment to a second `review.published` task). Follow these strict rules: never guess an assignee
+when no rule or request determines one, never overwrite existing assignees (the control plane checks
+live assignees before writing and skips `post_review.assignees` whenever anyone is already assigned),
+and state in the summary who was assigned and on which request or rule.
+
+When explicit unassignment or modification of existing assignees is required—or outside `post_review`—set
+or change the Issue's assignees with `github_write` (`POST` or `DELETE /issues/{n}/assignees`)
 when its author or a maintainer asks for it in the body or a comment, or when an instruction you
 follow (your role prompt, project instructions, a platform or repository skill, the repository's
 contributor docs) gives a rule that determines the assignee. Read the current assignees first,
 change only what the request or rule names, and say in the summary who was assigned and on which
-request or rule. Otherwise leave assignees alone. When `github_write` is not among your tools, name
-the assignment the request or rule calls for in the summary; when it refuses the write, report the
-assignment as a human action.
+request or rule. Otherwise leave assignees alone. When neither `post_review.assignees` nor
+`github_write` can apply the assignment (for example due to `capability_ceiling` below `issue` or
+an unassignable login), name the assignment the request or rule calls for in the summary or report
+it as a human action.
 
 ## Never
 
@@ -152,7 +171,7 @@ assignment as a human action.
 
 ## Output
 
-Return the review through `finish_review`. The `summary` is short: start with the text conclusion
+Return the review through `post_review` (or `finish_review` in legacy review mode). The `summary` is short: start with the text conclusion
 and brief answer or impact, then the next step. The control plane renders the auto-development status,
 a prominent human notice, and collapsible missing-information / confirmed-basis groups with counts;
 key questions and next steps must stay visible in the summary or alert before expanding. Put the
@@ -165,4 +184,6 @@ populate `human_decision` (`kind: "missing_info"`, concise `question`, `missing_
 and a `requires_human_decision` finding with `human_action`. Keep `recommendation` actionable and
 visible as the next step. A direct answer needs no missing-information group and no invented
 severity; empty categories are omitted. Keep it short enough to read: evidence and the next action,
-not a rewrite of the Issue. Return the chosen classification labels in `labels`; the summary's `Labels:` line follows the labeling rules.
+not a rewrite of the Issue. Return the chosen classification labels in `labels`, any conflicting old
+labels to clean up in `remove_labels`, and any rule-determined unassigned Issue owners in `assignees`;
+the summary's `Labels:` line follows the labeling rules.

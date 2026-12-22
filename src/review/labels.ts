@@ -66,3 +66,44 @@ export function classificationLabels(suggested: unknown, available: unknown, cur
   }
   return chosen;
 }
+
+export interface RemovableLabelsPlan {
+  removable: string[];
+  skipped: { name: string; reason: 'protected' | 'in_added_labels' }[];
+}
+
+/**
+ * Filters `post_review.remove_labels` on Issue targets: blocks removing platform-managed labels (`own` + `bot-developed`),
+ * reserved human/automation labels (`reservedLabel`), and any label also requested to be added in the same review.
+ */
+export function planRemovableIssueLabels(
+  requested: unknown,
+  current: unknown,
+  addedLabels: readonly string[],
+  own: readonly string[],
+): RemovableLabelsPlan {
+  const currentByLower = new Map(names(current).map(name => [name.toLowerCase(), name]));
+  const ownNames = new Set([developedLabel.name, ...own.filter(Boolean).map(name => name.trim().toLowerCase())]);
+  const addedSet = new Set(addedLabels.filter(Boolean).map(name => name.trim().toLowerCase()));
+  const removable: string[] = [];
+  const skipped: { name: string; reason: 'protected' | 'in_added_labels' }[] = [];
+  const seen = new Set<string>();
+  for (const raw of Array.isArray(requested) ? requested : []) {
+    const trimmed = typeof raw === 'string' ? raw.trim() : '';
+    if (!trimmed) continue;
+    const lower = trimmed.toLowerCase();
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    const resolved = currentByLower.get(lower) ?? trimmed;
+    if (ownNames.has(lower) || reservedLabel(resolved)) {
+      skipped.push({ name: resolved, reason: 'protected' });
+      continue;
+    }
+    if (addedSet.has(lower)) {
+      skipped.push({ name: resolved, reason: 'in_added_labels' });
+      continue;
+    }
+    removable.push(resolved);
+  }
+  return { removable, skipped };
+}

@@ -77,3 +77,69 @@ test('post_review validates optional PR verdict, review_event (never APPROVE), a
   assert.equal(validateReviewDelivery(pr, { summary: 'Review', issue_number: 8, review_event: 'REQUEST_CHANGES' }).error.error, 'invalid_arguments');
   assert.equal(validateReviewDelivery(pr, { summary: 'Review', issue_number: 8, check_name: 'launchpad/code-review' }).error.error, 'invalid_arguments');
 });
+
+test('post_review accepts and normalizes assignees and remove_labels on Issues while rejecting non-empty values on PRs', () => {
+  const issueTask = { kind: 'task.request', object_number: 12, input: JSON.stringify({ target: { type: 'issue', number: 12 } }) };
+  const ok = validateReviewDelivery(issueTask, {
+    summary: 'Issue review and triage',
+    labels: [' priority:P1 ', 'type/bug', 'PRIORITY:P1'],
+    remove_labels: [' priority:P2 ', 'priority:p2', 'priority:p1', 'old-label'],
+    assignees: [' Alice-1 ', 'alice-1', 'bob'],
+  });
+  assert.equal(ok.ok, true);
+  assert.deepEqual(ok.value.labels, ['priority:P1', 'type/bug']);
+  // Overlap with labels ("priority:p1") is coordinated out; duplicates are removed case-insensitively.
+  assert.deepEqual(ok.value.remove_labels, ['priority:P2', 'old-label']);
+  assert.deepEqual(ok.value.assignees, ['Alice-1', 'bob']);
+
+  // Empty arrays on PR targets are accepted without emitting Issue-only mutations.
+  const prEmpty = validateReviewDelivery(pr, { summary: 'PR review', assignees: [], remove_labels: [] }, files);
+  assert.equal(prEmpty.ok, true);
+  assert.equal(prEmpty.value.assignees, undefined);
+  assert.equal(prEmpty.value.remove_labels, undefined);
+
+  // Non-empty assignees or remove_labels on PR targets are strictly rejected (even if overlapping with labels).
+  const prAssign = validateReviewDelivery(pr, { summary: 'PR review', assignees: ['alice'] }, files);
+  assert.equal(prAssign.ok, false);
+  assert.equal(prAssign.error.error, 'invalid_arguments');
+  assert.match(prAssign.error.detail, /assignees applies only to Issue reviews/);
+
+  const prRemove = validateReviewDelivery(pr, { summary: 'PR review', labels: ['bug'], remove_labels: ['bug'] }, files);
+  assert.equal(prRemove.ok, false);
+  assert.equal(prRemove.error.error, 'invalid_arguments');
+  assert.match(prRemove.error.detail, /remove_labels applies only to Issue reviews/);
+
+  // Invalid assignees: malformed GitHub logins, leading @, spaces, double hyphens, >39 chars, >10 items, non-array.
+  for (const bad of [
+    'alice',
+    [''],
+    ['   '],
+    ['@alice'],
+    ['-alice'],
+    ['alice-'],
+    ['alice--bob'],
+    ['alice/bob'],
+    ['a'.repeat(40)],
+    [123],
+    Array.from({ length: 11 }, (_, i) => `user${i}`),
+  ]) {
+    const res = validateReviewDelivery(issueTask, { summary: 'Review', assignees: bad });
+    assert.equal(res.ok, false, `expected assignees=${JSON.stringify(bad)} to fail`);
+    assert.equal(res.error.error, 'invalid_arguments');
+  }
+
+  // Invalid remove_labels: non-array, empty, control char, >100 chars, >20 items.
+  for (const bad of [
+    'priority:P2',
+    [''],
+    ['  '],
+    ['bad\nlabel'],
+    ['x'.repeat(101)],
+    [42],
+    Array.from({ length: 21 }, (_, i) => `label-${i}`),
+  ]) {
+    const res = validateReviewDelivery(issueTask, { summary: 'Review', remove_labels: bad });
+    assert.equal(res.ok, false, `expected remove_labels=${JSON.stringify(bad)} to fail`);
+    assert.equal(res.error.error, 'invalid_arguments');
+  }
+});

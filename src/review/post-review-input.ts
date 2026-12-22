@@ -25,11 +25,12 @@ const fn = (name: string, description: string, properties: any, required: string
 /**
  * Unified formal review delivery tool (#814, #1122): works for both Pull Requests and Issues, validates diff line anchors
  * before any GitHub request, updates the single summary comment (`review_summaries`) in-place across rounds, resolves
- * fixed bot inline threads (`resolved_comments`), and applies `review_label` + valid `labels`.
+ * fixed bot inline threads (`resolved_comments`), applies `review_label` + valid `labels`, and on Issues supports
+ * control-plane-guarded `remove_labels` and non-overwriting `assignees` for one-shot review + triage.
  */
 export const postReviewTool = fn(
   'post_review',
-  'Publish a formal review on a Pull Request or Issue of this repository via Publisher.review: never approves a PR; publishes COMMENT by default or REQUEST_CHANGES when blocking and enabled by project policy; validates inline diff line anchors before sending, edits the existing bot summary comment in-place on follow-up reviews, updates the PR check run (red/green), and resolves fixed bot inline threads. Pass pull_number or issue_number (or omit to use the task target), summary (or body), optional inline comments or structured findings, optional verdict ("pass" | "veto") / review_event ("COMMENT" | "REQUEST_CHANGES") / check_name ("launchpad/...") for PR reviews, optional resolved_comments / labels / conclusion / recommendation, and an optional idempotency key.',
+  'Publish a formal review on a Pull Request or Issue of this repository via Publisher.review: never approves a PR; publishes COMMENT by default or REQUEST_CHANGES when blocking and enabled by project policy; validates inline diff line anchors before sending, edits the existing bot summary comment in-place on follow-up reviews, updates the PR check run (red/green), and resolves fixed bot inline threads. Pass pull_number or issue_number (or omit to use the task target), summary (or body), optional inline comments or structured findings, optional verdict ("pass" | "veto") / review_event ("COMMENT" | "REQUEST_CHANGES") / check_name ("launchpad/...") for PR reviews, optional remove_labels / assignees for Issue reviews only (guarded by capability_ceiling >= issue and never overwriting existing assignees), optional resolved_comments / labels / conclusion / recommendation, and an optional idempotency key.',
   {
     target: {
       type: 'object',
@@ -143,6 +144,18 @@ export const postReviewTool = fn(
       },
     },
     labels: { type: 'array', items: { type: 'string' } },
+    remove_labels: {
+      type: 'array',
+      maxItems: 20,
+      items: { type: 'string', maxLength: 100 },
+      description: 'Optional (Issue reviews only): existing conflicting or obsolete label names to remove (for example cleaning up an outdated priority label). Rejected on Pull Request targets. Control plane requires capability_ceiling >= issue, never removes platform-managed/protected labels or labels also in labels, and ignores missing labels (404).',
+    },
+    assignees: {
+      type: 'array',
+      maxItems: 10,
+      items: { type: 'string', maxLength: 39 },
+      description: 'Optional (Issue reviews only): GitHub logins (without "@") to assign based on trusted repository triage/ownership rules or an explicit request. Rejected on Pull Request targets. Control plane requires capability_ceiling >= issue and never overwrites existing assignees (skips if the Issue already has any assignee).',
+    },
     verdict: {
       type: 'string',
       enum: ['pass', 'veto'],
@@ -206,6 +219,10 @@ const validFinding = (f: any) =>
     f.comment_id !== undefined ||
     (typeof f.path === 'string' && !!f.path.trim() && Number.isSafeInteger(f.line) && f.line >= 1));
 
+export const MAX_REVIEW_ASSIGNEES = 10;
+export const MAX_REVIEW_REMOVE_LABELS = 20;
+const GITHUB_LOGIN_PATTERN = /^[a-zA-Z0-9](?:[a-zA-Z0-9]|-(?=[a-zA-Z0-9])){0,38}$/;
+
 export interface NormalizedReviewDelivery {
   target: { type: 'issue' | 'pr'; number: number };
   key: string | null;
@@ -213,6 +230,8 @@ export interface NormalizedReviewDelivery {
   findings: any[];
   resolved_comments: number[];
   labels: string[];
+  remove_labels?: string[];
+  assignees?: string[];
   verdict?: ReviewVerdictSignal;
   review_event?: 'COMMENT' | 'REQUEST_CHANGES';
   check_name?: string;
@@ -237,6 +256,8 @@ const allowedReviewKeys = new Set([
   'findings',
   'resolved_comments',
   'labels',
+  'remove_labels',
+  'assignees',
   'verdict',
   'review_event',
   'check_name',
@@ -442,7 +463,75 @@ export function validateReviewDelivery(
   const resolved = Array.isArray(args.resolved_comments)
     ? args.resolved_comments.filter((n: unknown) => Number.isSafeInteger(n) && Number(n) >= 1).map(Number)
     : [];
-  const labels = Array.isArray(args.labels) ? args.labels.filter((l: unknown) => typeof l === 'string' && l.trim()).map((l: string) => l.trim()) : [];
+  const labels: string[] = [];
+  const seenLabels = new Set<string>();
+  for (const raw of Array.isArray(args.labels) ? args.labels : []) {
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seenLabels.has(key)) continue;
+    seenLabels.add(key);
+    labels.push(trimmed);
+  }
+
+  let assignees: string[] = [];
+  if (args.assignees !== undefined) {
+    if (!Array.isArray(args.assignees)) {
+      return { ok: false, error: { error: 'invalid_arguments', detail: 'assignees must be an array of GitHub login strings. Nothing was sent.' } };
+    }
+    if (args.assignees.length > MAX_REVIEW_ASSIGNEES) {
+      return { ok: false, error: { error: 'invalid_arguments', detail: `assignees supports at most ${MAX_REVIEW_ASSIGNEES} GitHub logins. Nothing was sent.` } };
+    }
+    const seenAssignees = new Set<string>();
+    for (const raw of args.assignees) {
+      if (typeof raw !== 'string') {
+        return { ok: false, error: { error: 'invalid_arguments', detail: 'assignees must contain only non-empty GitHub login strings. Nothing was sent.' } };
+      }
+      const trimmed = raw.trim();
+      if (!trimmed || !GITHUB_LOGIN_PATTERN.test(trimmed)) {
+        return { ok: false, error: { error: 'invalid_arguments', detail: `Invalid GitHub login in assignees ("${trimmed.slice(0, 60)}"). Pass plain GitHub usernames without "@". Nothing was sent.` } };
+      }
+      const key = trimmed.toLowerCase();
+      if (!seenAssignees.has(key)) {
+        seenAssignees.add(key);
+        assignees.push(trimmed);
+      }
+    }
+    if (target.type === 'pr' && assignees.length > 0) {
+      return { ok: false, error: { error: 'invalid_arguments', detail: 'assignees applies only to Issue reviews (not Pull Request reviews). Nothing was sent.' } };
+    }
+  }
+
+  let removeLabels: string[] = [];
+  if (args.remove_labels !== undefined) {
+    if (!Array.isArray(args.remove_labels)) {
+      return { ok: false, error: { error: 'invalid_arguments', detail: 'remove_labels must be an array of label name strings. Nothing was sent.' } };
+    }
+    if (args.remove_labels.length > MAX_REVIEW_REMOVE_LABELS) {
+      return { ok: false, error: { error: 'invalid_arguments', detail: `remove_labels supports at most ${MAX_REVIEW_REMOVE_LABELS} label names. Nothing was sent.` } };
+    }
+    const seenRemove = new Set<string>();
+    const rawRemove: string[] = [];
+    for (const raw of args.remove_labels) {
+      if (typeof raw !== 'string') {
+        return { ok: false, error: { error: 'invalid_arguments', detail: 'remove_labels must contain only non-empty label name strings. Nothing was sent.' } };
+      }
+      const trimmed = raw.trim();
+      if (!trimmed || trimmed.length > 100 || /[\u0000-\u001f]/.test(trimmed)) {
+        return { ok: false, error: { error: 'invalid_arguments', detail: 'remove_labels entries must be non-empty strings (<= 100 chars, no control characters). Nothing was sent.' } };
+      }
+      const key = trimmed.toLowerCase();
+      if (!seenRemove.has(key)) {
+        seenRemove.add(key);
+        rawRemove.push(trimmed);
+      }
+    }
+    if (target.type === 'pr' && rawRemove.length > 0) {
+      return { ok: false, error: { error: 'invalid_arguments', detail: 'remove_labels applies only to Issue reviews (not Pull Request reviews). Nothing was sent.' } };
+    }
+    removeLabels = rawRemove.filter(name => !seenLabels.has(name.toLowerCase()));
+  }
   let mediaPaths: string[] = [];
   const reviewTexts = [summaryRaw.trim(), ...rawFindings.map(f => String(f.body || ''))];
   if (args.media !== undefined || reviewTexts.some(text => text.includes('workspace:'))) {
@@ -512,6 +601,8 @@ export function validateReviewDelivery(
       findings: rawFindings,
       resolved_comments: resolved,
       labels,
+      ...(removeLabels.length ? { remove_labels: removeLabels } : {}),
+      ...(assignees.length ? { assignees } : {}),
       ...(verdict ? { verdict } : {}),
       ...(reviewEvent ? { review_event: reviewEvent } : {}),
       ...(checkName ? { check_name: checkName } : {}),

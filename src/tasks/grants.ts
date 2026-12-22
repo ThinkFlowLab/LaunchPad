@@ -23,7 +23,7 @@ export const grantCatalog: GrantDefinition[] = [
   { id: 'pull_request', title: '开或更新 bot PR', tool: 'push_bot_branch', level: 'develop',
     detail: '通过控制面安全扫描与独立 QA 门禁（开启时）后执行真实 git push 推送 bot 分支，并通过受窄 github_write 开或更新 bot PR；也可按请求或规则改本任务 Issue/PR 及其 bot PR 的负责人。' },
   { id: 'review', title: '发布正式检视', tool: 'post_review', level: 'comment',
-    detail: '在本项目的 PR 或 Issue 上发布正式检视（支持 diff 锚点校验、汇总评论原地更新与已修复线程自动 resolve）；从不批准或要求修改。也可以按请求或规则改这个 Issue/PR 的负责人。' },
+    detail: '在本项目的 PR 或 Issue 上发布正式检视（支持 diff 锚点校验、汇总评论原地更新与已修复线程自动 resolve；Issue 检视还可在项目能力上限及来源档位 ≥ issue 时一并移除冲突旧标签并按规则指派尚无负责人的 Issue，绝不覆盖已有负责人）；从不批准或要求修改。也可以按请求或规则改这个 Issue/PR 的负责人。' },
   { id: 'github', title: '评论、标签和 Issue', tool: 'github_write', level: 'comment',
     detail: '按 GitHub REST 写评论、标签、Issue 等；每次调用按这条写入所需的档位，核对项目上限和来源的 GitHub 写入档位。' },
   { id: 'actions_rerun', title: '重跑失败的 Actions 运行', tool: 'rerun_failed_run', level: 'issue',

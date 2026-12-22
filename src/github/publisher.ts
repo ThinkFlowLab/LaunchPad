@@ -364,12 +364,30 @@ export class Publisher {
   async removeLabel(name:string,objectNumber=this.resolveTarget().number){
     const path=this.github.path(`/issues/${objectNumber}/labels/${encodeURIComponent(name)}`);
     return this.effect('remove-label:'+name.toLowerCase(),'label',{remove:name},async()=>{
-      await this.github.request('DELETE',path,undefined,true);
-      return {removed:name};
+      const response=await this.github.request('DELETE',path,undefined,true);
+      return response===null?{removed:name,not_found:true}:{removed:name};
     },async()=>{
       const labels=await this.github.pages(this.github.path(`/issues/${objectNumber}/labels`));
       return labels.some(l=>String(l.name).toLowerCase()===name.toLowerCase())?null:{removed:name};
     },true);
+  }
+  async assignees(logins:string[],objectNumber=this.resolveTarget().number,options:{skipIfAssigned?:boolean}={skipIfAssigned:true}){
+    const path=this.github.path(`/issues/${objectNumber}/assignees`),payload={assignees:logins},wanted=logins.map(login=>login.toLowerCase());
+    const extract=(obj:any):string[]=>[...(Array.isArray(obj?.assignees)?obj.assignees:[]),...(obj?.assignee&&!obj.assignees?.length?[obj.assignee]:[])]
+      .map((a:any)=>String(a?.login||'')).filter(Boolean);
+    return this.effect('assignees','assignees',payload,async()=>{
+      if(options.skipIfAssigned!==false){
+        const live=await this.github.request('GET',this.github.path(`/issues/${objectNumber}`));
+        const existing=extract(live);
+        if(existing.length>0)return {requested:logins,assignees:[],skipped_existing_assignees:existing};
+      }
+      const updated=await this.github.request('POST',path,payload);
+      return {requested:logins,assignees:extract(updated)};
+    },async()=>{
+      const issue=await this.github.request('GET',this.github.path(`/issues/${objectNumber}`),undefined,true);
+      const current=extract(issue),have=new Set(current.map(login=>login.toLowerCase()));
+      return wanted.some(login=>have.has(login))?{requested:logins,assignees:current}:null;
+    },false);
   }
 }
 

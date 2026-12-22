@@ -172,6 +172,13 @@ test('assignees follow a request or a rule from any instruction in every flow, a
   assert.ok(issueReviewPrompt.includes('Never implement, claim, close, merge or push while reviewing'));
   assert.ok(issueReviewPrompt.includes('a person assigned them (an assignment this bot made on its own, `by_bot` with no request from a person in the discussion, is no claim; one it made because a person asked, or one you cannot attribute, is a person\'s)'));
   assert.ok(issueReviewPrompt.includes('(`assigned_by`, null when it could not be read; `by_bot` when this bot made it)'));
+  // One-shot Issue review & triage via post_review (labels + remove_labels + non-overwriting assignees).
+  assert.match(issueReviewPrompt, /post_review.*remove_labels.*assignees|remove_labels.*assignees.*post_review/i);
+  assert.match(issueReviewPrompt, /never overwrite existing assignees/i);
+  assert.match(flat(rolePrompts.reviewer), /One-shot Issue triage via `post_review`.*remove_labels.*assignees/i);
+  assert.match(flat(rolePrompts.reviewer), /never overwrite existing assignees/i);
+  assert.match(flat(rolePrompts.manager), /post_review.*remove_labels.*assignees/i);
+  assert.match(manager, /remove_labels.*non-overwriting `assignees`.*post_review/i);
 });
 
 test('human-first duplicate PR convergence and Event Dispatch Manager task tools are reflected in prompts', () => {
