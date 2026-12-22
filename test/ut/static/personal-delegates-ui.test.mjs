@@ -218,16 +218,21 @@ test('effective personal permissions follow repository override > App policy > d
     draft.delete(pdPermissionKey('acc', 'r1', 'pr.review.approve'));                                 // back to inherit
     draft.set(pdPermissionKey('acc', 'r2', 'pr.merge'), { grant_mode: 'interactive', label_allowlist: [] }); // new override
     draft.set(pdPermissionKey('acc', '', 'pr.review.comment'), { grant_mode: 'disabled', label_allowlist: [] }); // same as no row
+    // A new repository row that turns the App's autonomous approve off must be written: no row there means inherit.
+    draft.set(pdPermissionKey('acc', 'r2', 'pr.review.approve'), { grant_mode: 'disabled', label_allowlist: [] });
     return pdPermissionChanges(saved, draft);
   })()`)));
   assert.deepEqual(changes, [
     { account_id: 'acc', repository_id: 'r1', capability: 'pr.review.approve', grant_mode: 'inherit' },
     { account_id: 'acc', repository_id: 'r2', capability: 'pr.merge', grant_mode: 'interactive', constraints: {} },
+    { account_id: 'acc', repository_id: 'r2', capability: 'pr.review.approve', grant_mode: 'disabled', constraints: {} },
   ]);
 });
 
 test('permission table shows App policy above indented overrides, inherited values, effective matrix, and saves inherit as deletion', async () => {
   const puts = [];
+  const lockedDuringSave = [];
+  let panelRef = null;
   const repo = (id, fullName) => ({ repository_id: id, full_name: fullName, github_role: 'write', is_org_owner: false });
   const { page, state } = delegatesPage({
     groups: [coverageGroup('acc-1', 'Work App', 'ready', { repositories: [repo('r1', 'org/api'), repo('r2', 'org/web')] })],
@@ -238,6 +243,7 @@ test('permission table shows App policy above indented overrides, inherited valu
     onRequest: (method, path, body, current) => {
       if (method === 'PUT' && path === '/api/me/github-permissions') {
         puts.push(body.permissions);
+        lockedDuringSave.push(panelRef.querySelector('.pd-perm-apps').inert === true);
         current.permissions = [current.permissions[0], { id: 'p3', account_id: 'acc-1', repository_id: 'r1', capability: 'pr.review.comment', grant_mode: 'interactive', constraints: {} }];
         return [200, { permissions: [], inherited: [] }];
       }
@@ -246,6 +252,7 @@ test('permission table shows App policy above indented overrides, inherited valu
   });
   await page.run('renderIdentity()');
   const panel = page.$('identity-panel');
+  panelRef = panel;
   const app = () => panel.querySelector('[data-testid=perm-app-acc-1]');
   const override = id => app().querySelector(`[data-testid=perm-override-${id}]`);
   const row = (scope, cap) => scope.querySelectorAll('.pd-perm-row').find(r => r.dataset.capability === cap);
@@ -284,6 +291,9 @@ test('permission table shows App policy above indented overrides, inherited valu
   ]]);
   assert.equal(state.permissions.length, 2);
   assert.equal(panel.querySelector('[data-testid=perm-save-bar]').saveButton.disabled, true);
+  // Edits are locked out while the request runs (the response replaces the draft) and allowed again afterwards.
+  assert.deepEqual(lockedDuringSave, [true]);
+  assert.equal(panel.querySelector('.pd-perm-apps').inert, false);
 
   // Adding an override offers only this App's repositories without one; an empty override changes nothing.
   const pick = app().querySelector('[data-testid=perm-override-repo]');

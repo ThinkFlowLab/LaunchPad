@@ -606,15 +606,16 @@ test('个人源头权限表：App 通用策略、缩进的单仓覆盖、继承�
     await expect(commentRow.getByTestId('perm-effective')).toContainText('自动代理');
     await expect(commentRow.getByTestId('perm-effective')).toContainText('来自App 通用策略');
 
-    // 3. Pin one capability explicitly: the effective value and its source change before and after saving.
-    await commentRow.getByRole('radio', { name: '本人确认' }).check();
+    // 3. Turn that capability off for this repository only: an explicit "关闭" overrides the policy and is saved.
+    await commentRow.getByRole('radio', { name: '关闭' }).check();
     await expect(commentRow.getByTestId('perm-effective')).toContainText('来自单仓覆盖');
-    await expect(cell('pr-review-comment')).toContainText('本人确认');
+    await expect(cell('pr-review-comment')).toContainText('关闭');
     await expect(cell('pr-review-comment')).toContainText('单仓覆盖');
     await expect(cell('pr-review-approve')).toContainText('默认关闭');
     await save();
     await page.reload();
-    await expect(page.getByTestId('perm-override-101').locator('.pd-perm-row[data-capability="pr-review-comment"]').getByRole('radio', { name: '本人确认' })).toBeChecked();
+    await expect(page.getByTestId('perm-override-101').locator('.pd-perm-row[data-capability="pr-review-comment"]').getByRole('radio', { name: '关闭' })).toBeChecked();
+    await expect(cell('pr-review-comment')).toContainText('单仓覆盖');
     await expect(page.getByTestId('perm-override-101').locator('.pd-perm-row[data-capability="pr-review-approve"]').getByRole('radio', { name: '继承' })).toBeChecked();
 
     for (const width of [1440, 390]) {

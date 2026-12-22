@@ -472,25 +472,26 @@ function pdEffectivePermission(rows, accountId, repositoryId, capability) {
 }
 
 /**
- * PUT /api/me/github-permissions entries that turn `saved` into `draft`. Only rows that changed are sent: a repository
- * row that is gone goes back to "inherit" (the server deletes it), and an App default without a row counts as an
- * explicit "disabled", so switching between the two writes nothing.
+ * PUT /api/me/github-permissions entries that turn `saved` into `draft`; only rows that changed are sent.
+ * A missing row means different things per level: for a repository it means "inherit" (a row that is gone is sent as
+ * `inherit` and the server deletes it, while a new explicit row, even "disabled", must be written to override the
+ * policy); for an App default it is the same as "disabled", so switching between the two writes nothing.
  */
 function pdPermissionChanges(saved, draft) {
   const none = { grant_mode: 'disabled', label_allowlist: [] };
   const same = (a, b) => a.grant_mode === b.grant_mode && a.label_allowlist.join('\n') === b.label_allowlist.join('\n');
+  const explicit = (target, row) => ({ ...target, grant_mode: row.grant_mode, constraints: row.label_allowlist.length ? { label_allowlist: row.label_allowlist } : {} });
   const changes = [];
   for (const key of new Set([...saved.keys(), ...draft.keys()])) {
     const [accountId, repositoryId, capability] = key.split('\n');
     const before = saved.get(key), after = draft.get(key);
     const target = { account_id: accountId, repository_id: repositoryId || null, capability };
-    if (repositoryId && !after) {
-      if (before) changes.push({ ...target, grant_mode: 'inherit' });
+    if (repositoryId) {
+      if (!after) { if (before) changes.push({ ...target, grant_mode: 'inherit' }); }
+      else if (!before || !same(before, after)) changes.push(explicit(target, after));
       continue;
     }
-    if (same(before || none, after || none)) continue;
-    const row = after || none;
-    changes.push({ ...target, grant_mode: row.grant_mode, constraints: row.label_allowlist.length ? { label_allowlist: row.label_allowlist } : {} });
+    if (!same(before || none, after || none)) changes.push(explicit(target, after || none));
   }
   return changes;
 }
@@ -542,11 +543,18 @@ function pdPermissionCard(groups, permissions, current) {
     saveBar.refresh({ dirty, status: dirty ? '有未保存的更改' : '已保存' });
   };
   const changed = () => { for (const refresh of refreshers) refresh(); refreshSaveBar(); };
+  // The table is locked while saving: the response replaces the draft, so an edit made meanwhile would be lost.
+  const lock = locked => {
+    body.inert = locked;
+    if (locked) body.setAttribute('aria-busy', 'true');
+    else body.removeAttribute('aria-busy');
+  };
   const save = async () => {
     const changes = pdPermissionChanges(saved, draft);
     if (!changes.length) return;
     saveBar.messageEl.textContent = '';
     saveBar.refresh({ busy: true, status: '正在保存…' });
+    lock(true);
     try {
       await api('/api/me/github-permissions', 'PUT', { permissions: changes });
       const refreshed = await api('/api/me/github-permissions');
@@ -560,6 +568,8 @@ function pdPermissionCard(groups, permissions, current) {
       if (!current()) return;
       saveBar.messageEl.textContent = readErrorText(err);
       saveBar.refresh({ busy: false, status: '保存失败，修改仍保留在页面上' });
+    } finally {
+      lock(false);
     }
   };
   const saveBar = consoleSaveBar({
