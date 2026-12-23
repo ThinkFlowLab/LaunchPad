@@ -249,6 +249,330 @@
     return rounded;
   }
 
+  // ------------------------------------------------------------ embedded iframe viewport positioning
+  const CLIP_OVERFLOW_VALUES = new Set(['auto', 'scroll', 'hidden', 'clip']);
+  const embeddedVp = {
+    bound: false,
+    hostWin: null,
+    hostDoc: null,
+    rafWin: null,
+    rafId: 0,
+    onSchedule: null,
+  };
+  function setStyleProp(el, prop, value) {
+    if (!el?.style) return;
+    if (value == null || value === '') {
+      if (typeof el.style.removeProperty === 'function') el.style.removeProperty(prop);
+      else if (typeof el.style.setProperty === 'function') el.style.setProperty(prop, '');
+      else el.style[prop] = '';
+    } else if (typeof el.style.setProperty === 'function') {
+      el.style.setProperty(prop, String(value));
+    } else {
+      el.style[prop] = String(value);
+    }
+  }
+  function clearStyleProp(el, prop) {
+    setStyleProp(el, prop, '');
+  }
+  function getEmbeddedFrameContext(win = (typeof window !== 'undefined' ? window : null)) {
+    if (!win) return null;
+    try {
+      const parentWin = win.parent;
+      if (!parentWin || parentWin === win) return null;
+      const frameEl = win.frameElement;
+      if (!frameEl || typeof frameEl.getBoundingClientRect !== 'function') return null;
+      const hostDoc = frameEl.ownerDocument || parentWin.document;
+      const hostWin = hostDoc?.defaultView || parentWin;
+      if (!hostWin || !hostDoc) return null;
+      const hostHeight = Number(hostWin.innerHeight);
+      if (!Number.isFinite(hostHeight) || hostHeight <= 0) return null;
+      return { frameEl, hostWin, hostDoc, win };
+    } catch (e) {
+      return null;
+    }
+  }
+  function measureHostStickyTopOffset(hostDoc, hostWin, frameRect, hostHeight) {
+    if (!hostDoc || !hostWin || !frameRect || !(hostHeight > 0)) return 0;
+    const maxAllowed = hostHeight * 0.4;
+    let offset = 0;
+    try {
+      const list = typeof hostDoc.querySelectorAll === 'function'
+        ? hostDoc.querySelectorAll('.topbar')
+        : (hostDoc.querySelector?.('.topbar') ? [hostDoc.querySelector('.topbar')] : []);
+      for (const el of list || []) {
+        if (!el || typeof el.getBoundingClientRect !== 'function') continue;
+        const st = typeof hostWin.getComputedStyle === 'function' ? hostWin.getComputedStyle(el) : null;
+        if (st) {
+          if (st.display === 'none' || st.visibility === 'hidden') continue;
+          if (st.position !== 'sticky' && st.position !== 'fixed') continue;
+        }
+        const r = el.getBoundingClientRect();
+        if (!r || !(r.height > 0) || !(r.bottom > 0)) continue;
+        if (r.top > 16) continue;
+        if (Number.isFinite(Number(frameRect.left)) && Number.isFinite(Number(frameRect.right))) {
+          if (r.right <= frameRect.left || r.left >= frameRect.right) continue;
+        }
+        offset = Math.max(offset, Math.min(r.bottom, maxAllowed));
+      }
+    } catch (e) { /* ignore host style probe failure */ }
+    return offset;
+  }
+  function collectHostClipRects(frameEl, hostWin) {
+    const rects = [];
+    if (!frameEl || !hostWin || typeof hostWin.getComputedStyle !== 'function') return rects;
+    const docEl = frameEl.ownerDocument?.documentElement;
+    const bodyEl = frameEl.ownerDocument?.body;
+    let cur = frameEl.parentElement;
+    let guard = 0;
+    while (cur && cur !== docEl && cur !== bodyEl && guard < 64) {
+      guard += 1;
+      try {
+        const st = hostWin.getComputedStyle(cur);
+        const oy = st?.overflowY || st?.overflow || '';
+        if (CLIP_OVERFLOW_VALUES.has(oy) && typeof cur.getBoundingClientRect === 'function') {
+          const r = cur.getBoundingClientRect();
+          if (r && Number.isFinite(Number(r.top)) && Number.isFinite(Number(r.bottom))) {
+            const bt = Number(cur.clientTop) || parseFloat(st?.borderTopWidth) || 0;
+            const bb = parseFloat(st?.borderBottomWidth) || 0;
+            rects.push({ top: r.top + bt, bottom: r.bottom - bb });
+          }
+        }
+      } catch (e) { /* ignore */ }
+      cur = cur.parentElement;
+    }
+    return rects;
+  }
+  function computeEmbeddedViewportRect({
+    frameRect,
+    hostHeight,
+    stickyTopOffset = 0,
+    clipRects = [],
+    frameInnerHeight = null,
+    frameContentOffsetTop = 0,
+  } = {}) {
+    if (!frameRect || !Number.isFinite(Number(hostHeight)) || Number(hostHeight) <= 0) return null;
+    const hH = Number(hostHeight);
+    const rawTop = Number(frameRect.top);
+    const rawRectH = Number.isFinite(Number(frameRect.height))
+      ? Number(frameRect.height)
+      : (Number(frameRect.bottom) - rawTop);
+    if (!Number.isFinite(rawTop) || !Number.isFinite(rawRectH) || rawRectH <= 0) return null;
+
+    const contentOffset = Number.isFinite(Number(frameContentOffsetTop)) && Number(frameContentOffsetTop) > 0
+      ? Number(frameContentOffsetTop)
+      : 0;
+    const frameTop = rawTop + contentOffset;
+    const usableRectH = Math.max(0, rawRectH - contentOffset);
+    const innerH = Number(frameInnerHeight);
+    const maxFrameHeight = Math.floor(
+      Number.isFinite(innerH) && innerH > 0 ? Math.min(usableRectH, innerH) : usableRectH,
+    );
+    if (maxFrameHeight <= 0) return null;
+    const frameBottom = frameTop + maxFrameHeight;
+
+    let visTop = 0;
+    let visBottom = hH;
+    if (Array.isArray(clipRects)) {
+      for (const r of clipRects) {
+        if (!r) continue;
+        if (Number.isFinite(Number(r.top))) visTop = Math.max(visTop, Number(r.top));
+        if (Number.isFinite(Number(r.bottom))) visBottom = Math.min(visBottom, Number(r.bottom));
+      }
+    }
+
+    const rawSticky = Number(stickyTopOffset);
+    if (Number.isFinite(rawSticky) && rawSticky > 0) {
+      visTop = Math.max(visTop, Math.min(rawSticky, hH * 0.4));
+    }
+
+    const hostAvailH = Math.max(0, Math.floor(visBottom - visTop));
+    const clippedTop = Math.max(visTop, frameTop);
+    const clippedBottom = Math.min(visBottom, frameBottom);
+
+    let top;
+    let height;
+    if (clippedBottom > clippedTop) {
+      top = Math.max(0, Math.ceil(clippedTop - frameTop));
+      const localBottom = Math.min(maxFrameHeight, Math.floor(clippedBottom - frameTop));
+      if (localBottom >= top) {
+        height = localBottom - top;
+      } else {
+        top = Math.min(top, maxFrameHeight);
+        height = 0;
+      }
+    } else if (frameTop >= visBottom) {
+      top = 0;
+      height = Math.min(maxFrameHeight, hostAvailH);
+    } else {
+      height = Math.min(maxFrameHeight, hostAvailH);
+      top = Math.max(0, maxFrameHeight - height);
+    }
+
+    top = Math.max(0, Math.min(maxFrameHeight, top));
+    height = Math.max(0, Math.min(maxFrameHeight - top, height));
+    return { top, height, maxFrameHeight, visTop, visBottom };
+  }
+  function computeEmbeddedDialogRect(viewportRect, dialogHeight = 0) {
+    if (!viewportRect) return null;
+    const vpTop = Math.max(0, Number(viewportRect.top) || 0);
+    const vpHeight = Math.max(0, Number(viewportRect.height) || 0);
+    const maxFrameH = Math.max(0, Number(viewportRect.maxFrameHeight) || (vpTop + vpHeight));
+    const margin = Math.min(24, Math.floor(vpHeight * 0.05));
+    const maxHeight = Math.max(0, Math.min(Math.floor(vpHeight * 0.9), vpHeight - margin * 2));
+    const measured = Number(dialogHeight);
+    const effectiveH = Number.isFinite(measured) && measured > 0 ? Math.min(measured, maxHeight) : maxHeight;
+    let top = vpTop + Math.floor(Math.max(0, vpHeight - effectiveH) / 2);
+    if (top < vpTop + margin) top = vpTop + margin;
+    if (top + effectiveH > maxFrameH) top = Math.max(0, maxFrameH - effectiveH);
+    return { top: Math.round(top), maxHeight: Math.round(maxHeight) };
+  }
+  function measureEmbeddedViewport(ctx = getEmbeddedFrameContext()) {
+    if (!ctx) return null;
+    try {
+      const frameRect = ctx.frameEl.getBoundingClientRect();
+      const hostHeight = Number(ctx.hostWin.innerHeight);
+      const stickyTopOffset = measureHostStickyTopOffset(ctx.hostDoc, ctx.hostWin, frameRect, hostHeight);
+      const clipRects = collectHostClipRects(ctx.frameEl, ctx.hostWin);
+      const frameStyle = typeof ctx.hostWin.getComputedStyle === 'function' ? ctx.hostWin.getComputedStyle(ctx.frameEl) : null;
+      const framePadTop = frameStyle ? (parseFloat(frameStyle.paddingTop) || 0) : 0;
+      const frameContentOffsetTop = (Number(ctx.frameEl.clientTop) || 0) + framePadTop;
+      const candidates = [Number(ctx.win?.innerHeight), Number(ctx.frameEl.clientHeight)].filter((v) => Number.isFinite(v) && v > 0);
+      const frameInnerHeight = candidates.length ? Math.min(...candidates) : null;
+      return computeEmbeddedViewportRect({
+        frameRect,
+        hostHeight,
+        stickyTopOffset,
+        clipRects,
+        frameInnerHeight,
+        frameContentOffsetTop,
+      });
+    } catch (e) {
+      return null;
+    }
+  }
+  function applyDrawerViewport(el, vpRect) {
+    if (!el || !vpRect) return;
+    const nextTop = `${vpRect.top}px`;
+    const nextHeight = `${vpRect.height}px`;
+    if (el.style?.getPropertyValue?.('top') !== nextTop) setStyleProp(el, 'top', nextTop);
+    if (el.style?.getPropertyValue?.('height') !== nextHeight) setStyleProp(el, 'height', nextHeight);
+    if (el.style?.getPropertyValue?.('bottom') !== 'auto') setStyleProp(el, 'bottom', 'auto');
+  }
+  function clearDrawerViewport(el) {
+    if (!el) return;
+    clearStyleProp(el, 'top');
+    clearStyleProp(el, 'height');
+    clearStyleProp(el, 'bottom');
+  }
+  function applySettingsViewport(dlg, vpRect) {
+    if (!dlg || !vpRect) return;
+    const measuredH = Number(dlg.offsetHeight) || 0;
+    const rect = computeEmbeddedDialogRect(vpRect, measuredH);
+    if (!rect) return;
+    const nextTop = `${rect.top}px`;
+    const nextMaxH = `${rect.maxHeight}px`;
+    if (dlg.style?.getPropertyValue?.('top') !== nextTop) setStyleProp(dlg, 'top', nextTop);
+    if (dlg.style?.getPropertyValue?.('bottom') !== 'auto') setStyleProp(dlg, 'bottom', 'auto');
+    if (dlg.style?.getPropertyValue?.('margin-top') !== '0px') setStyleProp(dlg, 'margin-top', '0px');
+    if (dlg.style?.getPropertyValue?.('margin-bottom') !== '0px') setStyleProp(dlg, 'margin-bottom', '0px');
+    if (dlg.style?.getPropertyValue?.('max-height') !== nextMaxH) setStyleProp(dlg, 'max-height', nextMaxH);
+  }
+  function clearSettingsViewport(dlg) {
+    if (!dlg) return;
+    clearStyleProp(dlg, 'top');
+    clearStyleProp(dlg, 'bottom');
+    clearStyleProp(dlg, 'margin-top');
+    clearStyleProp(dlg, 'margin-bottom');
+    clearStyleProp(dlg, 'max-height');
+  }
+  function isOverlayOpen() {
+    const dlg = $('#board-settings');
+    return Boolean(B.drawer) || Boolean(dlg && dlg.open);
+  }
+  function teardownEmbeddedViewportListeners() {
+    if (embeddedVp.rafId && embeddedVp.rafWin) {
+      try { embeddedVp.rafWin.cancelAnimationFrame?.(embeddedVp.rafId); } catch (e) { /* ignore */ }
+    }
+    embeddedVp.rafId = 0;
+    embeddedVp.rafWin = null;
+    if (embeddedVp.bound && embeddedVp.onSchedule) {
+      try { embeddedVp.hostWin?.removeEventListener?.('scroll', embeddedVp.onSchedule); } catch (e) { /* ignore */ }
+      try { embeddedVp.hostWin?.removeEventListener?.('resize', embeddedVp.onSchedule); } catch (e) { /* ignore */ }
+      try { embeddedVp.hostDoc?.removeEventListener?.('scroll', embeddedVp.onSchedule, true); } catch (e) { /* ignore */ }
+    }
+    embeddedVp.bound = false;
+    embeddedVp.hostWin = null;
+    embeddedVp.hostDoc = null;
+    embeddedVp.onSchedule = null;
+  }
+  function releaseEmbeddedViewportListenersIfIdle() {
+    if (!isOverlayOpen()) teardownEmbeddedViewportListeners();
+  }
+  function syncEmbeddedOverlays({ forceDrawer = false, forceDialog = false } = {}) {
+    embeddedVp.rafId = 0;
+    embeddedVp.rafWin = null;
+    const ctx = getEmbeddedFrameContext();
+    const drawerEl = $('#drawer');
+    const dlgEl = $('#board-settings');
+    const drawerOpen = forceDrawer || Boolean(B.drawer && drawerEl && !drawerEl.classList?.contains?.('hidden'));
+    const dlgOpen = forceDialog || Boolean(dlgEl && dlgEl.open);
+    if (!ctx) {
+      if (drawerEl) clearDrawerViewport(drawerEl);
+      if (dlgEl) clearSettingsViewport(dlgEl);
+      teardownEmbeddedViewportListeners();
+      return null;
+    }
+    const vpRect = measureEmbeddedViewport(ctx);
+    if (!vpRect) {
+      if (drawerOpen && drawerEl) clearDrawerViewport(drawerEl);
+      if (dlgOpen && dlgEl) clearSettingsViewport(dlgEl);
+      return null;
+    }
+    if (drawerOpen && drawerEl) applyDrawerViewport(drawerEl, vpRect);
+    if (dlgOpen && dlgEl) applySettingsViewport(dlgEl, vpRect);
+    return vpRect;
+  }
+  function scheduleEmbeddedSync() {
+    if (!isOverlayOpen()) {
+      teardownEmbeddedViewportListeners();
+      return;
+    }
+    if (embeddedVp.rafId) return;
+    const rafWin = embeddedVp.hostWin && typeof embeddedVp.hostWin.requestAnimationFrame === 'function'
+      ? embeddedVp.hostWin
+      : (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function' ? window : null);
+    if (rafWin) {
+      embeddedVp.rafWin = rafWin;
+      embeddedVp.rafId = rafWin.requestAnimationFrame(() => syncEmbeddedOverlays());
+    } else {
+      syncEmbeddedOverlays();
+    }
+  }
+  function ensureEmbeddedViewportListeners() {
+    const ctx = getEmbeddedFrameContext();
+    if (!ctx) {
+      teardownEmbeddedViewportListeners();
+      return false;
+    }
+    if (embeddedVp.bound && embeddedVp.hostWin === ctx.hostWin && embeddedVp.hostDoc === ctx.hostDoc) {
+      return true;
+    }
+    teardownEmbeddedViewportListeners();
+    const handler = () => scheduleEmbeddedSync();
+    embeddedVp.hostWin = ctx.hostWin;
+    embeddedVp.hostDoc = ctx.hostDoc;
+    embeddedVp.onSchedule = handler;
+    embeddedVp.bound = true;
+    ctx.hostWin.addEventListener?.('scroll', handler, { passive: true });
+    ctx.hostWin.addEventListener?.('resize', handler, { passive: true });
+    ctx.hostDoc.addEventListener?.('scroll', handler, { capture: true, passive: true });
+    return true;
+  }
+  function onSettingsDialogClose() {
+    clearSettingsViewport($('#board-settings'));
+    releaseEmbeddedViewportListenersIfIdle();
+  }
+
   const B = {
     data: null,
     error: null,
@@ -315,7 +639,7 @@
       B.error = err.name === 'AbortError' ? '读取 /api/board 超时' : err.message;
       B.stale = true;
     }
-    B.loading = false; render(); if (B.drawer) renderDrawer();
+    B.loading = false; render(); if (B.drawer && B.data) renderDrawer();
   }
   function onSnapshot(snap) {
     if (!snap) return;
@@ -762,6 +1086,7 @@
       const pos = B.scroll.get(`${B.scope}:${scrollKey(el)}`);
       if (pos) [el.scrollLeft, el.scrollTop] = pos;
     });
+    if (isOverlayOpen()) scheduleEmbeddedSync();
   }
   const SCROLLABLE = '.board, .board-controls, .bcol-body';
   const scrollKey = (el) => (el.classList.contains('bcol-body')
@@ -790,6 +1115,8 @@
       if (el) {
         el.classList.remove('hidden');
         const applied = applyDrawerWidth(el);
+        ensureEmbeddedViewportListeners();
+        syncEmbeddedOverlays({ forceDrawer: true });
         el.innerHTML = `${drawerResizerHtml(applied)}<div class="drawer-top"><div class="drawer-head"><span class="ktag">${esc(id)}</span><span class="grow"></span><button type="button" class="icon-btn drawer-close-btn" data-baction="close-drawer" aria-label="关闭侧栏"${tip('关闭')}>✕</button></div></div><div class="drawer-scroll"><div class="skeleton"><span class="spinner"></span>载入详情…</div></div>`;
       }
       await load();
@@ -798,6 +1125,8 @@
         if (el) {
           el.classList.remove('hidden');
           const applied = applyDrawerWidth(el);
+          ensureEmbeddedViewportListeners();
+          syncEmbeddedOverlays({ forceDrawer: true });
           el.innerHTML = `${drawerResizerHtml(applied)}<div class="drawer-top"><div class="drawer-head"><span class="ktag">${esc(id)}</span><span class="grow"></span><button type="button" class="icon-btn drawer-close-btn" data-baction="close-drawer" aria-label="关闭侧栏"${tip('关闭')}>✕</button></div></div><div class="drawer-scroll"><div class="banner error"><span class="icon">⛔</span><div><div class="title">无法加载详情</div><div>${esc(B.error || '看板数据不可用')}</div></div></div></div>`;
         }
         return;
@@ -822,8 +1151,10 @@
     if (el) {
       el.classList.remove('resizing');
       el.classList.add('hidden');
+      clearDrawerViewport(el);
       if (el.dataset) delete el.dataset.renderedId;
     }
+    releaseEmbeddedViewportListenersIfIdle();
   }
   function renderDrawerRefsAndBody(i, d, det) {
     const refs = det && !det.error ? (det.cross_references || []) : [];
@@ -880,6 +1211,8 @@
     const prevScrollTop = el.dataset?.renderedId === i.id ? (el.querySelector?.('.drawer-scroll')?.scrollTop || 0) : 0;
     el.classList.remove('hidden');
     const appliedWidth = applyDrawerWidth(el);
+    ensureEmbeddedViewportListeners();
+    syncEmbeddedOverlays({ forceDrawer: true });
     el.innerHTML = `${drawerResizerHtml(appliedWidth)}
       <div class="drawer-top">
         <div class="drawer-head">${kindTag(i)} ${i.state === 'open' ? badge('open', 'good') : badge(i.merged ? 'merged' : 'closed', 'none')}<span class="grow"></span>${link(i.url, '在 GitHub 打开 ↗', ' class="drawer-gh-link"')}<button type="button" class="icon-btn drawer-close-btn" data-baction="close-drawer" aria-label="关闭侧栏"${tip('关闭')}>✕</button></div>
@@ -979,6 +1312,7 @@
   // ------------------------------------------------------------ settings dialog
   function openSettings() {
     const d = B.data, dlg = $('#board-settings');
+    if (!d || !dlg) return;
     const colors = ['s1', 's2', 's3', 's4', 's5', 's6', 's7', 's8'];
     const row = (o) => `<tr data-orig="${esc(o.name)}"><td><input name="name" value="${esc(o.name)}" required maxlength="40"></td>
       <td><select name="color">${colors.map((c) => `<option value="${c}"${o.color === c ? ' selected' : ''} style="color:var(--${c})">${c}</option>`).join('')}</select></td>
@@ -1008,7 +1342,14 @@
       <div id="settings-error" class="banner error hidden"></div>
       <footer><button type="button" class="btn" data-baction="cancel-settings">取消</button><button type="submit" class="btn primary">保存</button></footer>
     </form>`;
+    if (dlg.dataset && dlg.dataset.vpCloseBound !== '1') {
+      dlg.dataset.vpCloseBound = '1';
+      dlg.addEventListener?.('close', onSettingsDialogClose);
+    }
+    ensureEmbeddedViewportListeners();
+    syncEmbeddedOverlays({ forceDialog: true });
     dlg.showModal();
+    syncEmbeddedOverlays({ forceDialog: true });
   }
   async function saveSettings(form) {
     const d = B.data;
@@ -1033,6 +1374,7 @@
       for (const [l, a] of Object.entries(wanted)) if ((d.aliases || {})[l] !== a) await post('/api/board/aliases', { login: l, alias: a || null });
       for (const l of Object.keys(d.aliases || {})) if (!(l in wanted)) await post('/api/board/aliases', { login: l, alias: null });
       $('#board-settings').close();
+      onSettingsDialogClose();
     } catch (err) {
       errBox.textContent = err.message; errBox.classList.remove('hidden');
     }
@@ -1115,6 +1457,7 @@
     if (rowBtn) {
       const tr = rowBtn.closest('tr'), op = rowBtn.dataset.srow;
       if (op === 'del') tr.remove(); else if (op === 'up' && tr.previousElementSibling) tr.previousElementSibling.before(tr); else if (op === 'down' && tr.nextElementSibling) tr.nextElementSibling.after(tr);
+      if (isOverlayOpen()) scheduleEmbeddedSync();
       return;
     }
     const rmLabel = t.closest('[data-gh-rm-label]');
@@ -1152,9 +1495,9 @@
       if (H.ageFilter && H.ageFilter()[tab] != null) H.setAgeFilter(tab, null); else render();
     }
     else if (a === 'close-drawer') closeDrawer();
-    else if (a === 'cancel-settings') $('#board-settings').close();
-    else if (a === 'add-status') $('#status-rows').insertAdjacentHTML('beforeend', `<tr data-orig=""><td><input name="name" placeholder="新列" required maxlength="40"></td><td><select name="color">${['s1', 's2', 's3', 's4', 's5', 's6', 's7', 's8'].map((c) => `<option value="${c}">${c}</option>`).join('')}</select></td><td><input name="limit" type="number" min="0" placeholder="无" size="4"></td><td><input name="description" placeholder="说明"></td><td class="row-actions"><button type="button" data-srow="up">↑</button><button type="button" data-srow="down">↓</button><button type="button" data-srow="del" class="danger">删除</button></td></tr>`);
-    else if (a === 'add-alias') $('#alias-rows').insertAdjacentHTML('beforeend', '<tr><td><input name="alias-login" placeholder="login"></td><td><input name="alias-name" placeholder="显示名"></td><td class="row-actions"><button type="button" data-srow="del" class="danger">删除</button></td></tr>');
+    else if (a === 'cancel-settings') { $('#board-settings').close(); onSettingsDialogClose(); }
+    else if (a === 'add-status') { $('#status-rows').insertAdjacentHTML('beforeend', `<tr data-orig=""><td><input name="name" placeholder="新列" required maxlength="40"></td><td><select name="color">${['s1', 's2', 's3', 's4', 's5', 's6', 's7', 's8'].map((c) => `<option value="${c}">${c}</option>`).join('')}</select></td><td><input name="limit" type="number" min="0" placeholder="无" size="4"></td><td><input name="description" placeholder="说明"></td><td class="row-actions"><button type="button" data-srow="up">↑</button><button type="button" data-srow="down">↓</button><button type="button" data-srow="del" class="danger">删除</button></td></tr>`); if (isOverlayOpen()) scheduleEmbeddedSync(); }
+    else if (a === 'add-alias') { $('#alias-rows').insertAdjacentHTML('beforeend', '<tr><td><input name="alias-login" placeholder="login"></td><td><input name="alias-name" placeholder="显示名"></td><td class="row-actions"><button type="button" data-srow="del" class="danger">删除</button></td></tr>'); if (isOverlayOpen()) scheduleEmbeddedSync(); }
     else if (a === 'gh-sync-issue') void syncIssueToGitHub();
     else if (a === 'gh-refresh-labels') {
       void loadRepoLabels({ force: true });
@@ -1292,7 +1635,15 @@
   });
   window.addEventListener?.('pointerup', finishDrawerResize);
   window.addEventListener?.('pointercancel', finishDrawerResize);
-  window.addEventListener?.('resize', () => { if (B.drawer) applyDrawerWidth(); });
+  window.addEventListener?.('resize', () => {
+    if (B.drawer) applyDrawerWidth();
+    if (isOverlayOpen()) scheduleEmbeddedSync();
+  });
+  window.addEventListener?.('pagehide', () => {
+    clearDrawerViewport($('#drawer'));
+    clearSettingsViewport($('#board-settings'));
+    teardownEmbeddedViewportListeners();
+  });
   document.addEventListener('dblclick', (ev) => {
     const t = ev.target && ev.target.nodeType === 3 ? ev.target.parentElement : ev.target;
     if (!t?.closest?.('[data-drawer-resize]')) return;
@@ -1358,6 +1709,8 @@
     render,
     mount,
     openDrawer,
+    closeDrawer,
+    openSettings,
     _drawer: {
       DRAWER_WIDTH_KEY,
       DRAWER_DEFAULT_WIDTH,
@@ -1366,6 +1719,11 @@
       clampDrawerWidth,
       loadDrawerWidth,
       saveDrawerWidth,
+      getEmbeddedFrameContext,
+      computeEmbeddedViewportRect,
+      computeEmbeddedDialogRect,
+      syncEmbeddedOverlays,
+      isEmbeddedViewportBound: () => embeddedVp.bound,
     },
     _gh: {
       GH_TOKEN_KEY,

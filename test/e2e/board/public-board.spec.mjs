@@ -1,4 +1,6 @@
 import { test, expect } from '@playwright/test';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { isAbsolute, join } from 'node:path';
 import { nextFrames } from '../helpers/settle.mjs';
 import { calendarRuns, panoramaWorkflows, publicBoardFixture, scheduledNightly } from '../../fixtures/public-board-fixtures.mjs';
 
@@ -770,6 +772,239 @@ test('single-repo board supports browser-direct Issue field editing from list an
       const serialized = JSON.stringify({ url: req.url, headers: req.headers, postData: req.postData });
       expect(serialized, `control plane request must never see PAT: ${req.url}`).not.toContain(fakePat);
     }
+    expect(errors).toEqual([]);
+  } finally {
+    for (const fn of cleanup.reverse()) await fn();
+  }
+});
+
+test('embedded custom static-site Issue iframe aligns drawer and settings dialog to outer viewport while following host scroll without height loops (#289)', async ({ page }) => {
+  const cleanup = [];
+  const f = await publicBoardFixture({ after: fn => cleanup.push(fn) });
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.route('**/*', route => ['127.0.0.1', 'localhost'].includes(new URL(route.request().url()).hostname) ? route.continue() : route.abort());
+
+  try {
+    const activated = await f.admin('/api/installations/101/activate', 'POST', { account_id: f.owner.id });
+    expect(activated.status).toBe(201);
+    const port = new URL(f.h.webhook).port;
+    const boardOrigin = `http://localhost:${port}`;
+    await f.h.store.settings.set('public_board.origin', { origin: boardOrigin, checked_at: new Date().toISOString() });
+
+    const longBody = (idx) => `### Issue #${idx} Opening Summary\n\nFirst visible line for embedded iframe viewport check.\n\n`
+      + Array.from({ length: 18 }, (_, p) => `Detail paragraph ${p + 1} for issue #${idx}: verifying drawer internal scrolling without pushing iframe bounds.`).join('\n\n');
+    for (let num = 21; num <= 36; num += 1) {
+      f.state.extraIssues.push({
+        number: num,
+        title: `Embedded Iframe Issue #${num}`,
+        html_url: `https://github.com/octo/hello/issues/${num}`,
+        state: 'open',
+        user: { login: 'alice', type: 'User' },
+        labels: [{ name: 'bug', color: 'd73a4a' }],
+        assignees: num % 2 === 0 ? [{ login: 'alice' }] : [],
+        milestone: null,
+        comments: 1,
+        created_at: new Date(Date.now() - (num - 10) * 3600_000).toISOString(),
+        updated_at: new Date(Date.now() - (num - 20) * 600_000).toISOString(),
+        closed_at: null,
+        body: longBody(num),
+        reactions: { total_count: 0 },
+      });
+    }
+
+    await f.hook('embedded-iframe-drawer-init');
+    await f.boards.drain();
+
+    const created = await f.admin('/api/repositories/101/board/extensions', 'POST', {
+      slug: 'issue-ext',
+      title: 'Issue 扩展',
+      sort_order: 15,
+      enabled: true,
+      command: 'echo ok',
+      routing_mode: 'static',
+    });
+    expect(created.status).toBe(201);
+
+    const [activeJob] = await f.h.store.pg.sql`SELECT active_path FROM public_board_jobs WHERE repository_id='101'`;
+    const activePath = activeJob?.active_path;
+    expect(isAbsolute(activePath ?? '')).toBe(true);
+    const extDir = join(activePath, 'board/apps/issue-ext');
+    await mkdir(extDir, { recursive: true });
+    // Mirror a custom static-site Issue tab (like DI-augmented Issue board) reusing platform style.css, app.js, and board.js inside a tall stretched iframe.
+    await writeFile(
+      join(extDir, 'index.html'),
+      `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<base href="../../">
+<title>自定义 Issue 看板</title>
+<link rel="stylesheet" href="./style.css">
+<style>
+  .topbar { display: none; }
+  .custom-di-hero { height: 1100px; margin: 16px 20px 0; padding: 16px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="brand-title">Issue</span><a id="repo-link" href="#">—</a></div>
+  <nav class="tabs" id="tabs"><a href="#issues" data-tab="issues">Issue</a></nav>
+  <div class="topbar-status"><div class="meta"><time id="meta">载入中…</time></div><button id="refresh-btn" class="btn" type="button">刷新视图</button></div>
+</header>
+<div id="global-banner" class="banner hidden"></div>
+<section class="custom-di-hero"><h2>自定义指标区（撑高 iframe 以复现滚动后打开侧栏）</h2></section>
+<main id="main">
+  <section id="tab-overview" class="tab"></section>
+  <section id="tab-issues" class="tab active"></section>
+  <section id="tab-prs" class="tab"></section>
+  <section id="tab-ci" class="tab"></section>
+</main>
+<aside id="drawer" class="drawer hidden" aria-label="卡片详情"></aside>
+<dialog id="board-settings" class="settings"></dialog>
+<div id="tooltip" class="tooltip hidden"></div>
+<script>if (!location.hash) history.replaceState(null, '', location.pathname + location.search + '#issues');</script>
+<script src="./board-local.js"></script>
+<script src="./static-tab.js"></script>
+<script src="./ci-view.js"></script>
+<script src="./app.js"></script>
+<script src="./board.js"></script>
+</body>
+</html>`,
+      'utf8',
+    );
+    await f.boards.syncManifestAndPruneExtension('101');
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(`${boardOrigin}/boards/octo/hello/#issue-ext`);
+    const frameEl = page.locator('iframe[data-ext-app-frame="issue-ext"]');
+    const frame = page.frameLocator('iframe[data-ext-app-frame="issue-ext"]');
+    await expect(frame.locator('.custom-di-hero')).toBeVisible();
+    await expect(frame.locator('#tab-issues')).toContainText('Embedded Iframe Issue #21');
+
+    // Switch to Kanban view inside the embedded iframe and wait for the host ResizeObserver to stretch the iframe tall.
+    await frame.locator('#tab-issues [data-work-view="issues"] button[data-val="board"]').click();
+    await expect(frame.locator('#tab-issues .bcard[data-id="issue:21"]')).toBeVisible();
+    await expect.poll(() => frameEl.evaluate(el => Math.round(el.getBoundingClientRect().height))).toBeGreaterThan(2500);
+    const stretchedHeight = await frameEl.evaluate(el => Math.round(el.getBoundingClientRect().height));
+
+    // Scroll outer host page down past the custom hero into the Kanban board area.
+    await page.evaluate(() => window.scrollTo(0, 1800));
+    await nextFrames(page, 2);
+    const topbarBottom = await page.locator('header.topbar').evaluate(el => el.getBoundingClientRect().bottom);
+    expect(topbarBottom).toBeGreaterThan(20);
+
+    // Click Issue #21 card: drawer header, close button, and body opening must immediately appear inside the visible browser viewport.
+    await frame.locator('#tab-issues .bcard[data-id="issue:21"] [data-open="issue:21"]').click();
+    const drawer = frame.locator('#drawer');
+    const drawerTop = drawer.locator('.drawer-top');
+    const drawerScroll = drawer.locator('.drawer-scroll');
+    await expect(drawer).toBeVisible();
+    await expect(drawer).toContainText('First visible line for embedded iframe viewport check.');
+
+    const assertDrawerInViewport = async (label) => {
+      await nextFrames(page, 2);
+      const vpH = await page.evaluate(() => window.innerHeight);
+      const tbBottom = await page.locator('header.topbar').evaluate(el => el.getBoundingClientRect().bottom);
+      const drawerBox = await drawer.boundingBox();
+      const topBox = await drawerTop.boundingBox();
+      const titleBox = await drawerTop.locator('.drawer-title').boundingBox();
+      const closeBox = await drawerTop.locator('[data-baction="close-drawer"]').boundingBox();
+      const scrollBox = await drawerScroll.boundingBox();
+      expect(drawerBox, `${label} drawer box`).toBeTruthy();
+      expect(topBox, `${label} drawer-top box`).toBeTruthy();
+      expect(titleBox, `${label} title box`).toBeTruthy();
+      expect(closeBox, `${label} close box`).toBeTruthy();
+      expect(scrollBox, `${label} scroll box`).toBeTruthy();
+      expect(drawerBox.y, `${label} drawer top >= topbar bottom`).toBeGreaterThanOrEqual(tbBottom - 1);
+      expect(drawerBox.y + drawerBox.height, `${label} drawer bottom <= viewport`).toBeLessThanOrEqual(vpH + 1);
+      expect(topBox.y, `${label} drawer-top visible below topbar`).toBeGreaterThanOrEqual(tbBottom - 1);
+      expect(topBox.y + topBox.height, `${label} drawer-top inside viewport`).toBeLessThan(vpH);
+      expect(closeBox.y, `${label} close button clickable below topbar`).toBeGreaterThanOrEqual(tbBottom - 1);
+      expect(scrollBox.y, `${label} drawer-scroll starts below drawer-top`).toBeGreaterThanOrEqual(topBox.y + topBox.height - 1);
+      expect(scrollBox.height, `${label} drawer-scroll has visible height`).toBeGreaterThan(150);
+
+      // Hard invariant: inline top + height must never exceed iframe height (no ResizeObserver growth loop).
+      const bounds = await frame.locator('#drawer').evaluate((el) => {
+        const inlineTop = parseFloat(el.style.top || '0');
+        const inlineHeight = parseFloat(el.style.height || '0');
+        return { inlineTop, inlineHeight, innerH: window.innerHeight };
+      });
+      expect(bounds.inlineTop, `${label} inline top >= 0`).toBeGreaterThanOrEqual(0);
+      expect(bounds.inlineTop + bounds.inlineHeight, `${label} inline top + height <= iframe height`).toBeLessThanOrEqual(bounds.innerH);
+    };
+
+    await assertDrawerInViewport('scrolled-mid');
+    expect(await drawerScroll.evaluate(el => el.scrollTop)).toBe(0);
+
+    // Verify iframe height does not inflate in a ResizeObserver feedback loop while drawer is open.
+    await nextFrames(page, 4);
+    const heightWithDrawer = await frameEl.evaluate(el => Math.round(el.getBoundingClientRect().height));
+    expect(Math.abs(heightWithDrawer - stretchedHeight)).toBeLessThanOrEqual(2);
+
+    // Scroll outer host page further down to the bottom: drawer follows smoothly and stays aligned inside viewport & iframe bounds.
+    await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+    await assertDrawerInViewport('scrolled-bottom');
+
+    // Scroll back slightly up to another position: drawer continues to follow.
+    await page.evaluate(() => window.scrollTo(0, 1500));
+    await assertDrawerInViewport('scrolled-up');
+
+    // Scroll drawer body internally, then switch to Issue #23 (same leftmost column, uncovered by drawer): .drawer-scroll must reset to 0.
+    const scrolledInner = await drawerScroll.evaluate((el) => {
+      el.scrollTop = 260;
+      return el.scrollTop;
+    });
+    expect(scrolledInner).toBeGreaterThan(100);
+    await frame.locator('#tab-issues .bcard[data-id="issue:23"] [data-open="issue:23"]').click();
+    await expect(drawer).toContainText('Embedded Iframe Issue #23');
+    await expect.poll(() => drawerScroll.evaluate(el => el.scrollTop)).toBe(0);
+
+    // Close drawer: hidden and inline viewport styles cleared.
+    await drawerTop.locator('[data-baction="close-drawer"]').click();
+    await expect(drawer).toBeHidden();
+    const clearedDrawerStyles = await frame.locator('#drawer').evaluate((el) => ({
+      top: el.style.top,
+      height: el.style.height,
+      bottom: el.style.bottom,
+    }));
+    expect(clearedDrawerStyles).toEqual({ top: '', height: '', bottom: '' });
+
+    // Open board settings dialog while scrolled down inside the tall iframe: dialog must stay inside outer visible viewport.
+    await page.evaluate(() => window.scrollTo(0, 1650));
+    await nextFrames(page, 2);
+    await frame.locator('#tab-issues [data-baction="settings"]').click();
+    const dlg = frame.locator('#board-settings');
+    await expect(dlg).toBeVisible();
+    await nextFrames(page, 2);
+    const dlgBox = await dlg.boundingBox();
+    const hostVp = await page.evaluate(() => ({
+      scrollY: window.scrollY,
+      vh: window.innerHeight,
+      tbBottom: document.querySelector('header.topbar').getBoundingClientRect().bottom,
+    }));
+    expect(hostVp.scrollY).toBeGreaterThan(1000);
+    expect(dlgBox).toBeTruthy();
+    expect(dlgBox.y).toBeGreaterThanOrEqual(hostVp.tbBottom - 1);
+    expect(dlgBox.y + dlgBox.height).toBeLessThanOrEqual(hostVp.vh + 1);
+    await dlg.locator('[data-baction="cancel-settings"]').click();
+    await expect(dlg).toBeHidden();
+    const clearedDlgStyles = await frame.locator('#board-settings').evaluate((el) => ({
+      top: el.style.top,
+      maxHeight: el.style.maxHeight,
+    }));
+    expect(clearedDlgStyles).toEqual({ top: '', maxHeight: '' });
+
+    // Check zero horizontal overflow on desktop and mobile while drawer is open in embedded iframe.
+    await frame.locator('#tab-issues .bcard[data-id="issue:21"] [data-open="issue:21"]').click();
+    await expect(drawer).toBeVisible();
+    for (const [width, height] of [[1440, 900], [390, 844]]) {
+      await page.setViewportSize({ width, height });
+      await nextFrames(page, 2);
+      await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), { message: `embedded-drawer-${width}` }).toBe(true);
+    }
+
     expect(errors).toEqual([]);
   } finally {
     for (const fn of cleanup.reverse()) await fn();

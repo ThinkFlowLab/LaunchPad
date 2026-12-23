@@ -618,3 +618,497 @@ test('single-repo static index.html keeps cache query versions aligned and click
   await scrollCtx.board.openDrawer('issue:8');
   assert.equal(scrollCtx.scrollEl.scrollTop, 0, 'switching to another item must reset drawer scrollTop to 0');
 });
+
+function createStyleStub(map) {
+  return {
+    setProperty: (k, v) => { map.set(k, String(v)); },
+    removeProperty: (k) => { map.delete(k); },
+    getPropertyValue: (k) => map.get(k) || '',
+  };
+}
+
+function loadEmbeddedBoardHarness({
+  mode = 'same-origin',
+  innerWidth = 1400,
+  innerHeight = 9000,
+  hostHeight = 900,
+  frameRect = { top: -800, bottom: 8200, left: 20, right: 1420, height: 9000 },
+  topbarRect = { top: 0, bottom: 56, left: 0, right: 1440, height: 56 },
+  topbarStyle = { position: 'sticky', display: 'grid', visibility: 'visible' },
+  clipAncestors = [],
+  requestImpl,
+} = {}) {
+  const code = readFileSync(resolve('public-board/single-repo/static/board.js'), 'utf8');
+  const storage = new Map();
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const hostWinListeners = new Map();
+  const hostDocListeners = new Map();
+  const drawerStyles = new Map();
+  const dialogStyles = new Map();
+  const dialogListeners = new Map();
+  const drawerClasses = new Set(['hidden']);
+  const scrollEl = { scrollTop: 0 };
+
+  const state = {
+    innerHeight,
+    hostHeight,
+    frameRect: { ...frameRect },
+    topbarRect: topbarRect ? { ...topbarRect } : null,
+    topbarStyle: topbarStyle ? { ...topbarStyle } : null,
+  };
+
+  const drawerEl = {
+    classList: {
+      add: (c) => drawerClasses.add(c),
+      remove: (c) => drawerClasses.delete(c),
+      toggle: (c, force) => (force ? drawerClasses.add(c) : drawerClasses.delete(c)),
+      contains: (c) => drawerClasses.has(c),
+    },
+    style: createStyleStub(drawerStyles),
+    dataset: {},
+    innerHTML: '',
+    querySelector: (sel) => (sel === '.drawer-scroll' ? scrollEl : null),
+    getBoundingClientRect: () => ({ width: Number(String(drawerStyles.get('--drawer-width') || '720').replace('px', '')) || 720 }),
+  };
+
+  const dialogEl = {
+    open: false,
+    offsetHeight: 520,
+    style: createStyleStub(dialogStyles),
+    dataset: {},
+    innerHTML: '',
+    showModal() { this.open = true; },
+    close() {
+      this.open = false;
+      for (const fn of dialogListeners.get('close') || []) fn({ type: 'close' });
+    },
+    addEventListener(type, fn) {
+      if (!dialogListeners.has(type)) dialogListeners.set(type, []);
+      dialogListeners.get(type).push(fn);
+    },
+  };
+
+  const addTo = (map, type, fn, capture = false) => {
+    const key = `${type}:${capture ? 'cap' : 'bub'}`;
+    if (!map.has(key)) map.set(key, new Set());
+    map.get(key).add(fn);
+  };
+  const removeFrom = (map, type, fn, capture = false) => {
+    const key = `${type}:${capture ? 'cap' : 'bub'}`;
+    map.get(key)?.delete(fn);
+  };
+  const listenerCount = (map, type, capture = false) => map.get(`${type}:${capture ? 'cap' : 'bub'}`)?.size || 0;
+
+  const hostDocEl = { tagName: 'HTML' };
+  const hostBodyEl = { tagName: 'BODY', parentElement: hostDocEl };
+  const ancestorStyles = new WeakMap();
+  let parentChain = hostBodyEl;
+  for (let idx = clipAncestors.length - 1; idx >= 0; idx -= 1) {
+    const cfg = clipAncestors[idx];
+    const node = {
+      parentElement: parentChain,
+      clientTop: cfg.borderTop || 0,
+      getBoundingClientRect: () => ({ ...cfg.rect }),
+    };
+    ancestorStyles.set(node, {
+      overflowY: cfg.overflowY || 'auto',
+      overflow: cfg.overflowY || 'auto',
+      borderTopWidth: `${cfg.borderTop || 0}px`,
+      borderBottomWidth: `${cfg.borderBottom || 0}px`,
+    });
+    parentChain = node;
+  }
+
+  const topbarEl = state.topbarRect
+    ? { getBoundingClientRect: () => ({ ...state.topbarRect }) }
+    : null;
+
+  const hostDoc = {
+    documentElement: hostDocEl,
+    body: hostBodyEl,
+    defaultView: null,
+    querySelectorAll: (sel) => (sel === '.topbar' && topbarEl ? [topbarEl] : []),
+    addEventListener: (type, fn, opts) => addTo(hostDocListeners, type, fn, typeof opts === 'boolean' ? opts : Boolean(opts?.capture)),
+    removeEventListener: (type, fn, opts) => removeFrom(hostDocListeners, type, fn, typeof opts === 'boolean' ? opts : Boolean(opts?.capture)),
+  };
+
+  const hostWin = {
+    get innerHeight() { return state.hostHeight; },
+    document: hostDoc,
+    getComputedStyle: (el) => {
+      if (el === topbarEl) return state.topbarStyle;
+      if (ancestorStyles.has(el)) return ancestorStyles.get(el);
+      return { overflowY: 'visible', paddingTop: '0px' };
+    },
+    addEventListener: (type, fn, opts) => addTo(hostWinListeners, type, fn, typeof opts === 'boolean' ? opts : Boolean(opts?.capture)),
+    removeEventListener: (type, fn, opts) => removeFrom(hostWinListeners, type, fn, typeof opts === 'boolean' ? opts : Boolean(opts?.capture)),
+  };
+  hostDoc.defaultView = hostWin;
+
+  const frameEl = {
+    ownerDocument: hostDoc,
+    parentElement: parentChain,
+    clientTop: 0,
+    get clientHeight() { return state.innerHeight; },
+    getBoundingClientRect: () => ({ ...state.frameRect }),
+  };
+
+  const documentStub = {
+    body: { classList: { add() {}, remove() {} } },
+    querySelector: (sel) => (sel === '#drawer' ? drawerEl : sel === '#board-settings' ? dialogEl : null),
+    querySelectorAll: () => [],
+    addEventListener: (type, fn) => {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+  };
+
+  const windowObj = {
+    innerWidth,
+    get innerHeight() { return state.innerHeight; },
+    addEventListener: (type, fn) => {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    },
+    GSB: {
+      esc: (s) => String(s ?? ''),
+      ago: () => '刚刚',
+      days: () => '1 天',
+      date: () => '2026/12/23',
+      n: (v) => String(v),
+      badge: (t) => t,
+      labelChips: () => '',
+      link: (_h, t) => t,
+      codeify: (s) => s,
+      conclusionBadge: (c) => c,
+      tip: () => '',
+      empty: (t) => t,
+      snapshot: () => null,
+      manifest: () => null,
+      ageBucketOf: () => 0,
+      ageFilter: () => ({ issues: null, prs: null }),
+    },
+    GSBLocalBoard: { request: requestImpl || (async () => ({})) },
+    confirm: () => false,
+    getSelection: () => '',
+  };
+
+  if (mode === 'top-level') {
+    windowObj.parent = windowObj;
+    windowObj.frameElement = null;
+  } else if (mode === 'cross-origin') {
+    windowObj.parent = {
+      get document() { throw new Error('SecurityError: blocked cross-origin frame'); },
+    };
+    Object.defineProperty(windowObj, 'frameElement', {
+      get() { throw new Error('SecurityError: blocked cross-origin frame'); },
+    });
+  } else {
+    windowObj.parent = hostWin;
+    windowObj.frameElement = frameEl;
+  }
+
+  const sandbox = {
+    window: windowObj,
+    document: documentStub,
+    localStorage: {
+      getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+      setItem: (k, v) => { storage.set(k, String(v)); },
+      removeItem: (k) => { storage.delete(k); },
+    },
+    fetch: async () => { throw new Error('unexpected fetch'); },
+    Date,
+    Math,
+    Number,
+    Set,
+    Map,
+    Array,
+    Object,
+    JSON,
+    URL,
+    Blob: class {},
+    setTimeout,
+    clearTimeout,
+    console,
+  };
+  vm.runInNewContext(code, sandbox, { filename: 'board.js' });
+
+  const emitHostScroll = () => {
+    for (const fn of hostWinListeners.get('scroll:bub') || []) fn({ type: 'scroll' });
+    for (const fn of hostDocListeners.get('scroll:cap') || []) fn({ type: 'scroll' });
+  };
+  const emitHostResize = () => {
+    for (const fn of hostWinListeners.get('resize:bub') || []) fn({ type: 'resize' });
+  };
+  const emitWinEvent = (type) => {
+    for (const fn of winListeners.get(type) || []) fn({ type });
+  };
+
+  return {
+    board: windowObj.GSBBoard,
+    state,
+    drawerEl,
+    dialogEl,
+    drawerStyles,
+    dialogStyles,
+    scrollEl,
+    hostWinListeners,
+    hostDocListeners,
+    listenerCount,
+    emitHostScroll,
+    emitHostResize,
+    emitWinEvent,
+  };
+}
+
+test('embedded iframe viewport geometry aligns drawer and settings dialog to visible host slice without exceeding iframe bounds', () => {
+  const { board } = loadEmbeddedBoardHarness({ mode: 'top-level' });
+  const { computeEmbeddedViewportRect, computeEmbeddedDialogRect } = board._drawer;
+
+  // 1. Unscrolled host page (iframe starts below topbar and extends far below viewport).
+  const unscrolled = computeEmbeddedViewportRect({
+    frameRect: { top: 114, bottom: 9158, height: 9044 },
+    hostHeight: 900,
+    stickyTopOffset: 56,
+  });
+  assert.equal(unscrolled.top, 0);
+  assert.equal(unscrolled.height, 786);
+  assert.ok(unscrolled.top >= 0 && unscrolled.top + unscrolled.height <= 9044);
+
+  // 2. Host scrolled down past topbar into kanban columns.
+  const scrolled = computeEmbeddedViewportRect({
+    frameRect: { top: -800, bottom: 8244, height: 9044 },
+    hostHeight: 900,
+    stickyTopOffset: 56,
+  });
+  assert.equal(scrolled.top, 856);
+  assert.equal(scrolled.height, 844);
+  assert.equal(-800 + scrolled.top, 56, 'drawer top aligns directly under sticky topbar');
+  assert.equal(-800 + scrolled.top + scrolled.height, 900, 'drawer bottom aligns to host viewport bottom');
+
+  // 3. Host scrolled near the bottom of the iframe (must never overflow frame bottom).
+  const nearBottom = computeEmbeddedViewportRect({
+    frameRect: { top: -8184, bottom: 860, height: 9044 },
+    hostHeight: 900,
+    stickyTopOffset: 56,
+  });
+  assert.equal(nearBottom.top, 8240);
+  assert.equal(nearBottom.height, 804);
+  assert.equal(nearBottom.top + nearBottom.height, 9044);
+
+  // 4. Short iframe completely inside host viewport.
+  const shortFrame = computeEmbeddedViewportRect({
+    frameRect: { top: 120, bottom: 440, height: 320 },
+    hostHeight: 900,
+    stickyTopOffset: 56,
+  });
+  assert.equal(shortFrame.top, 0);
+  assert.equal(shortFrame.height, 320);
+
+  // 5. Scrollable/clipping ancestor container in host document narrows visible vertical slice.
+  const clipped = computeEmbeddedViewportRect({
+    frameRect: { top: -300, bottom: 1700, height: 2000 },
+    hostHeight: 900,
+    stickyTopOffset: 56,
+    clipRects: [{ top: 100, bottom: 700 }],
+  });
+  assert.equal(clipped.top, 400);
+  assert.equal(clipped.height, 600);
+  assert.ok(clipped.top + clipped.height <= 2000);
+
+  // 6. Oversized sticky header is capped to 40% of host viewport height.
+  const cappedHeader = computeEmbeddedViewportRect({
+    frameRect: { top: -400, bottom: 1600, height: 2000 },
+    hostHeight: 800,
+    stickyTopOffset: 500,
+  });
+  assert.equal(cappedHeader.top, 720);
+  assert.equal(cappedHeader.height, 480);
+
+  // 7. Subpixel coordinates round inward (ceil top, floor bottom) so topbar never overlaps and iframe never overflows.
+  const subpixel = computeEmbeddedViewportRect({
+    frameRect: { top: -500.4, bottom: 1499.6, height: 2000 },
+    hostHeight: 900,
+    stickyTopOffset: 56.3,
+    frameInnerHeight: 1999,
+  });
+  assert.equal(subpixel.top, 557);
+  assert.equal(subpixel.height, 843);
+  assert.ok(-500.4 + subpixel.top >= 56.3);
+  assert.ok(-500.4 + subpixel.top + subpixel.height <= 900);
+  assert.ok(subpixel.top + subpixel.height <= 1999);
+
+  // 8. Completely off-screen iframe stays clamped inside [0, maxFrameHeight].
+  const below = computeEmbeddedViewportRect({
+    frameRect: { top: 1200, bottom: 3200, height: 2000 },
+    hostHeight: 900,
+    stickyTopOffset: 56,
+  });
+  assert.equal(below.top, 0);
+  assert.equal(below.height, 844);
+  const above = computeEmbeddedViewportRect({
+    frameRect: { top: -2500, bottom: -500, height: 2000 },
+    hostHeight: 900,
+    stickyTopOffset: 56,
+  });
+  assert.equal(above.height, 844);
+  assert.equal(above.top, 2000 - 844);
+  assert.equal(above.top + above.height, 2000);
+
+  // 9. Settings dialog centers inside visible slice and respects 90% max-height and iframe bounds.
+  const dlgMid = computeEmbeddedDialogRect(scrolled, 520);
+  assert.equal(dlgMid.maxHeight, 759);
+  assert.equal(dlgMid.top, 856 + Math.floor((844 - 520) / 2));
+  assert.ok(dlgMid.top >= scrolled.top && dlgMid.top + 520 <= scrolled.top + scrolled.height);
+
+  const dlgShort = computeEmbeddedDialogRect(shortFrame, 600);
+  assert.ok(dlgShort.top >= 0);
+  assert.ok(dlgShort.top + dlgShort.maxHeight <= 320);
+});
+
+test('embedded iframe drawer and settings dialog follow host scroll/resize, clean up listeners/styles on close and pagehide, and degrade cleanly when top-level or cross-origin', async () => {
+  const mockBoard = {
+    repo: 'octo/hello',
+    fields: { status: { options: [{ name: '待处理', color: 's1', limit: null, description: '' }] }, priority: { options: [] }, iterations: [] },
+    rules: { default_status: '待处理', doing_status: '', review_status: '', done_status: '', closed_window_days: 30 },
+    facets: { labels: [], repo_labels: [], assignees: [], authors: [], iterations: [] },
+    aliases: {},
+    items: [
+      { id: 'issue:7', kind: 'issue', number: 7, title: 'Seven', url: 'https://github.com/octo/hello/issues/7', state: 'open', labels: [], assignees: [], assignee_names: [], linked: [] },
+      { id: 'issue:8', kind: 'issue', number: 8, title: 'Eight', url: 'https://github.com/octo/hello/issues/8', state: 'open', labels: [], assignees: [], assignee_names: [], linked: [] },
+    ],
+    history: [],
+  };
+
+  // Same-origin embedded iframe with delayed /api/board so loading skeleton state is verified too.
+  let resolveBoard;
+  const embedded = loadEmbeddedBoardHarness({
+    mode: 'same-origin',
+    innerHeight: 9044,
+    hostHeight: 900,
+    frameRect: { top: -800, bottom: 8244, left: 20, right: 1420, height: 9044 },
+    topbarRect: { top: 0, bottom: 56, left: 0, right: 1440, height: 56 },
+    requestImpl: async (url) => {
+      if (url === '/api/board') return new Promise((resolve) => { resolveBoard = () => resolve(mockBoard); });
+      return { body: 'Body content', cross_references: [] };
+    },
+  });
+
+  // Loading skeleton state immediately positions #drawer inside visible host viewport and attaches host listeners.
+  const openPromise = embedded.board.openDrawer('issue:7');
+  assert.equal(embedded.drawerStyles.get('top'), '856px');
+  assert.equal(embedded.drawerStyles.get('height'), '844px');
+  assert.equal(embedded.drawerStyles.get('bottom'), 'auto');
+  assert.equal(embedded.board._drawer.isEmbeddedViewportBound(), true);
+  assert.equal(embedded.listenerCount(embedded.hostWinListeners, 'scroll', false), 1);
+  assert.equal(embedded.listenerCount(embedded.hostWinListeners, 'resize', false), 1);
+  assert.equal(embedded.listenerCount(embedded.hostDocListeners, 'scroll', true), 1);
+
+  resolveBoard();
+  await openPromise;
+  assert.equal(embedded.drawerStyles.get('top'), '856px');
+  assert.equal(embedded.drawerStyles.get('height'), '844px');
+
+  // Scrolling host page down updates #drawer inline top/height dynamically.
+  embedded.state.frameRect = { top: -8184, bottom: 860, left: 20, right: 1420, height: 9044 };
+  embedded.emitHostScroll();
+  assert.equal(embedded.drawerStyles.get('top'), '8240px');
+  assert.equal(embedded.drawerStyles.get('height'), '804px');
+
+  // Switching to another Issue resets .drawer-scroll.scrollTop to 0 while keeping viewport alignment.
+  embedded.scrollEl.scrollTop = 310;
+  await embedded.board.openDrawer('issue:8');
+  assert.equal(embedded.scrollEl.scrollTop, 0);
+  assert.equal(embedded.drawerStyles.get('top'), '8240px');
+  assert.equal(embedded.drawerStyles.get('height'), '804px');
+
+  // Host resize recalculates drawer bounds cleanly.
+  embedded.state.hostHeight = 760;
+  embedded.state.frameRect = { top: -8184, bottom: 860, left: 20, right: 1420, height: 9044 };
+  embedded.emitHostResize();
+  assert.equal(embedded.drawerStyles.get('top'), '8240px');
+  assert.equal(embedded.drawerStyles.get('height'), '704px');
+
+  // Closing drawer clears inline styles and removes all host listeners.
+  embedded.board.closeDrawer();
+  assert.equal(embedded.drawerStyles.has('top'), false);
+  assert.equal(embedded.drawerStyles.has('height'), false);
+  assert.equal(embedded.drawerStyles.has('bottom'), false);
+  assert.equal(embedded.board._drawer.isEmbeddedViewportBound(), false);
+  assert.equal(embedded.listenerCount(embedded.hostWinListeners, 'scroll', false), 0);
+  assert.equal(embedded.listenerCount(embedded.hostWinListeners, 'resize', false), 0);
+  assert.equal(embedded.listenerCount(embedded.hostDocListeners, 'scroll', true), 0);
+
+  // Opening #board-settings positions dialog in visible slice, follows host scroll, and cleans up on close.
+  embedded.state.hostHeight = 900;
+  embedded.state.frameRect = { top: -1000, bottom: 8044, left: 20, right: 1420, height: 9044 };
+  embedded.board.openSettings();
+  assert.equal(embedded.dialogEl.open, true);
+  assert.equal(embedded.dialogStyles.get('top'), `${1056 + Math.floor((844 - 520) / 2)}px`);
+  assert.equal(embedded.dialogStyles.get('max-height'), '759px');
+  assert.equal(embedded.dialogStyles.get('bottom'), 'auto');
+  assert.equal(embedded.board._drawer.isEmbeddedViewportBound(), true);
+
+  embedded.state.frameRect = { top: -2000, bottom: 7044, left: 20, right: 1420, height: 9044 };
+  embedded.emitHostScroll();
+  assert.equal(embedded.dialogStyles.get('top'), `${2056 + Math.floor((844 - 520) / 2)}px`);
+
+  embedded.dialogEl.close();
+  assert.equal(embedded.dialogStyles.has('top'), false);
+  assert.equal(embedded.dialogStyles.has('max-height'), false);
+  assert.equal(embedded.dialogStyles.has('margin-top'), false);
+  assert.equal(embedded.board._drawer.isEmbeddedViewportBound(), false);
+
+  // Error state when /api/board fails still aligns #drawer to visible viewport; pagehide tears everything down.
+  const errHarness = loadEmbeddedBoardHarness({
+    mode: 'same-origin',
+    innerHeight: 5000,
+    hostHeight: 900,
+    frameRect: { top: -1200, bottom: 3800, left: 20, right: 1420, height: 5000 },
+    topbarRect: { top: 0, bottom: 56, left: 0, right: 1440, height: 56 },
+    requestImpl: async () => { throw new Error('network down'); },
+  });
+  await errHarness.board.openDrawer('issue:99');
+  assert.equal(errHarness.drawerStyles.get('top'), '1256px');
+  assert.equal(errHarness.drawerStyles.get('height'), '844px');
+  assert.equal(errHarness.board._drawer.isEmbeddedViewportBound(), true);
+  errHarness.emitWinEvent('pagehide');
+  assert.equal(errHarness.drawerStyles.has('top'), false);
+  assert.equal(errHarness.drawerStyles.has('height'), false);
+  assert.equal(errHarness.board._drawer.isEmbeddedViewportBound(), false);
+  assert.equal(errHarness.listenerCount(errHarness.hostWinListeners, 'scroll', false), 0);
+
+  // Scrollable ancestor container inside host document clips visible drawer area.
+  const nestedPane = loadEmbeddedBoardHarness({
+    mode: 'same-origin',
+    innerHeight: 4000,
+    hostHeight: 900,
+    frameRect: { top: -300, bottom: 3700, left: 20, right: 1420, height: 4000 },
+    topbarRect: { top: 0, bottom: 56, left: 0, right: 1440, height: 56 },
+    clipAncestors: [{ rect: { top: 100, bottom: 700 }, overflowY: 'auto', borderTop: 0, borderBottom: 0 }],
+    requestImpl: async (url) => (url === '/api/board' ? mockBoard : { body: '', cross_references: [] }),
+  });
+  await nestedPane.board.openDrawer('issue:7');
+  assert.equal(nestedPane.drawerStyles.get('top'), '400px');
+  assert.equal(nestedPane.drawerStyles.get('height'), '600px');
+  nestedPane.board.closeDrawer();
+
+  // Top-level non-iframe and cross-origin iframe gracefully fall back to default CSS with zero host listeners.
+  for (const mode of ['top-level', 'cross-origin']) {
+    const fallback = loadEmbeddedBoardHarness({
+      mode,
+      requestImpl: async (url) => (url === '/api/board' ? mockBoard : { body: '', cross_references: [] }),
+    });
+    assert.equal(fallback.board._drawer.getEmbeddedFrameContext(), null);
+    await fallback.board.openDrawer('issue:7');
+    assert.equal(fallback.drawerStyles.has('top'), false, `${mode} must not apply inline top`);
+    assert.equal(fallback.drawerStyles.has('height'), false, `${mode} must not apply inline height`);
+    assert.equal(fallback.board._drawer.isEmbeddedViewportBound(), false);
+    fallback.board.openSettings();
+    assert.equal(fallback.dialogStyles.has('top'), false, `${mode} settings must not apply inline top`);
+    assert.equal(fallback.dialogStyles.has('max-height'), false, `${mode} settings must not apply inline max-height`);
+    fallback.dialogEl.close();
+    fallback.board.closeDrawer();
+  }
+});
