@@ -80,3 +80,48 @@ test('the subscriptions card names the timer, its wake time and its own cancel a
   assert.match(text, /早上核对 CI/);
   assert.doesNotMatch(text, /匹配线索.*scheduled/, 'internal hints stay out of the person-facing card');
 });
+
+test('the subscriptions card renders QuickJS filter_script, webhook_script_matched, and sanitized last_filter_error (#309)', () => {
+  const page = loadConsole(scripts, async () => [200, {}]);
+  const scriptMatchedSub = {
+    id: 'sub-script-1',
+    task_id: 't1',
+    events: ['workflow_run'],
+    hints: { workflow: 'e2e.yml' },
+    filter_script: 'function filter(event) { return { decision: "match", reason: "ok" }; }',
+    last_filter_error: null,
+    note: '等待 E2E 命中',
+    state: 'matched',
+    timeout_at: wakeAt,
+    wake_reason: 'webhook_script_matched',
+    matched_event: 'workflow_run.completed',
+    matched_summary: 'workflow_run.completed Nightly E2E',
+  };
+  const scriptErrorSub = {
+    id: 'sub-script-2',
+    task_id: 't1',
+    events: ['workflow_run'],
+    hints: {},
+    filter_script: 'function filter(event) { throw new Error("boom"); }',
+    last_filter_error: JSON.stringify({
+      decision: 'error',
+      error_code: 'runtime_error',
+      line: 1,
+      fingerprint: 'abcdef1234567890',
+      reason: 'Error: boom',
+      event_type: 'workflow_run.completed',
+      occurrences: 3,
+      updated_at: '2026-12-23T09:00:00.000Z',
+    }),
+    note: '带脚本错误诊断',
+    state: 'active',
+    timeout_at: wakeAt,
+    wake_reason: null,
+  };
+  const card = page.run(`taskSubscriptionsCard(${JSON.stringify(pausedTask)}, ${JSON.stringify([scriptMatchedSub, scriptErrorSub])}, true)`);
+  const text = collectText(card);
+  assert.match(text, /筛选脚本确定性命中/);
+  assert.match(text, /QuickJS 沙箱/);
+  assert.match(text, /最近脚本诊断/);
+  assert.match(text, /脚本错误 · runtime_error · 第 1 行：Error: boom（累计 3 次）/);
+});

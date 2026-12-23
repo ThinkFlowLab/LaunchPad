@@ -654,7 +654,7 @@ test("a delivery's dispatch events are read through dispatch_events_delivery", a
   await seed(store, "INSERT INTO accounts(id,name,type,credentials,created_at) VALUES('acc','Account','bot_account','{}',?)", now);
   await seed(store, "INSERT INTO endpoints(id,account_id,secret) VALUES('ep','acc',?)", store.secrets.seal({ value: 'secret' }, 'endpoint:ep'));
   await seed(store, "INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES('101','fixture/project-101','10','acc')");
-  await seed(store, "INSERT INTO policies(repository_id) VALUES('101')");
+  await seed(store, "INSERT INTO policies(repository_id,enabled,review_enabled,review_issues,capability_ceiling) VALUES('101',1,1,1,'comment')");
   // Give the planner a project's waiting backlog and many distinct deliveries, as on the hot path.
   const pgSetup = store.pg.sql;
   await pgSetup`INSERT INTO dispatch_events
@@ -662,29 +662,24 @@ test("a delivery's dispatch events are read through dispatch_events_delivery", a
     SELECT 'unrelated-'||n,'101','unrelated-'||n,'issue.updated','github','delivery-'||n,'','{}','[]','101:issue:1',${now}
     FROM generate_series(1,1000) n`;
   await pgSetup`ANALYZE dispatch_events`;
-  // A waiting task's fuzzy subscription whose workflow matches e2e.yml while object_number misses empty pull_requests[],
-  // so the delivery goes to the coalesced fallback check.
-  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,created_at,updated_at) VALUES('task','101','task.request','waiting_event','Waiting',?,?)", now, now);
-  await seed(store, `INSERT INTO event_subscriptions(id,repository_id,task_id,events,hints,timeout_at,created_at,updated_at)
-    VALUES('sub','101','task','["workflow_run"]','{"workflow":"e2e.yml","object_number":42}',?,?,?)`, Date.now() + 600_000, now, now);
-  const raw = Buffer.from(JSON.stringify({ action: 'completed', repository: { id: 101, full_name: 'fixture/project-101', owner: { id: 10 } },
-    workflow_run: { id: 8802, name: 'Nightly E2E', path: '.github/workflows/e2e.yml', status: 'completed', conclusion: 'failure', head_sha: 'a'.repeat(40), head_branch: 'main' } }));
+  const raw = Buffer.from(JSON.stringify({
+    action: 'opened',
+    repository: { id: 101, full_name: 'fixture/project-101', owner: { id: 10 } },
+    sender: { id: 5, login: 'alice', type: 'User' },
+    issue: { number: 42, title: 'Need help', body: 'Details', state: 'open', labels: [], user: { id: 5, login: 'alice', type: 'User' } },
+  }));
   const signature = 'sha256=' + createHmac('sha256', 'secret').update(raw).digest('hex');
-  const { result: { status, response }, seen: pg } = await pgStatements(store, () =>
-    ingest(store, 'acc', 'ep', { 'x-github-delivery': 'delivery-1', 'x-github-event': 'workflow_run', 'x-hub-signature-256': signature }, raw, true));
+  const { result: { status, response } } = await pgStatements(store, () =>
+    ingest(store, 'acc', 'ep', { 'x-github-delivery': 'delivery-1', 'x-github-event': 'issues', 'x-hub-signature-256': signature }, raw, true));
   const { result: { events }, seen: listing } = await pgStatements(store, () => queries(store, { id: 'admin', role: 'super_admin' }, new URL('http://local/api/events?limit=50')));
   assert.equal(status, 200);
-  assert.deepEqual(events.map(event => [event.id, event.dispatch.map(item => item.type)]), [[response.record_id, ['subscription.check']]]);
-  const check = pg.find(sql => /FROM dispatch_events WHERE repository_id=\$\d+ AND delivery_id=\$\d+/.test(sql));
-  assert.ok(check, pg.join('\n'));
-  const pgLookup = await pgPlan(store, check);
-  assert.match(pgLookup, /dispatch_events_delivery/, pgLookup);
-  assert.doesNotMatch(pgLookup, /Seq Scan on dispatch_events/, pgLookup);
+  assert.deepEqual(events.map(event => [event.id, event.dispatch.map(item => item.type)]), [[response.record_id, ['issue.opened']]]);
   // The event list reads its page's dispatch events in PostgreSQL, by delivery id.
   const listed = listing.find(sql => /FROM dispatch_events\s+WHERE delivery_id=ANY\(/.test(sql));
   assert.ok(listed, listing.join('\n'));
   const listedPlan = await pgPlan(store, listed);
   assert.match(listedPlan, /dispatch_events_delivery/, listedPlan);
+  assert.doesNotMatch(listedPlan, /Seq Scan on dispatch_events/, listedPlan);
 });
 
 test('management history pagination and stream polling use indexes without full scans or sorting messages', async t => {
@@ -790,8 +785,8 @@ test('#301 claimDispatchEvent uses a single materialized active CTE + window fun
 
   // Now insert ~5,000 pending rows WITHOUT running ANALYZE (simulating sudden backlog spike with stale stats):
   // - 1 hot thread with a delayed head + 1,500 queued successors
-  // - 2,500 subscription.check events across 500 threads (older seq than core events)
-  // - 1,000 core events across 200 threads/objects
+  // - 2,500 delayed events across 500 threads (older seq than due core events)
+  // - 1,000 due core events across 200 threads/objects
   const nowAt = '2026-12-23T00:00:00.000Z';
   const futureMs = Date.now() + 3_600_000;
   await sql`INSERT INTO dispatch_events (id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,state,thread_key,next_run_at,created_at)
@@ -800,7 +795,7 @@ test('#301 claimDispatchEvent uses a single materialized active CTE + window fun
     SELECT 'hot-'||n,'r1','hot-'||n,'pull_request.updated','github','pr',999,'hot','{}','[]','pending','r1:pr:999',0,${nowAt}
     FROM generate_series(1, 1500) n`;
   await sql`INSERT INTO dispatch_events (id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,state,thread_key,next_run_at,created_at)
-    SELECT 'sub-'||n,'r1','sub-'||n,'subscription.check','github',NULL,NULL,'sub','{}','[]','pending','r1:sub:'||(n % 500),0,${nowAt}
+    SELECT 'delayed-'||n,'r1','delayed-'||n,'issue.updated','github',NULL,NULL,'delayed','{}','[]','pending','r1:delayed:'||(n % 500),${futureMs},${nowAt}
     FROM generate_series(1, 2500) n`;
   await sql`INSERT INTO dispatch_events (id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,state,thread_key,next_run_at,created_at)
     SELECT 'core-'||n,'r2','core-'||n,'issue.updated','github','issue',1 + (n % 200),'core','{}','[]','pending','r2:issue:'||(1 + (n % 200)),0,${nowAt}
@@ -810,7 +805,7 @@ test('#301 claimDispatchEvent uses a single materialized active CTE + window fun
   const { result: claimed, calls } = await pgStatements(store, () => claimDispatchEvent(store));
   const elapsedMs = performance.now() - started;
 
-  assert.equal(claimed?.id, 'core-1', 'must claim the earliest due core head ahead of earlier subscription.check backlog and delayed hot thread');
+  assert.equal(claimed?.id, 'core-1', 'must claim the earliest due core head ahead of delayed backlog and delayed hot thread');
   const outerCalls = calls.filter(c => /WITH active AS MATERIALIZED/.test(c.statement));
   assert.equal(outerCalls.length, 1, 'single candidate query per claimDispatchEvent call');
   const [{ 'QUERY PLAN': [profile] }] = await sql.unsafe(

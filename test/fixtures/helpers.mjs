@@ -10,7 +10,6 @@ import { configureDispatch, ruleDecider } from '../../dist/dispatch/worker.js';
 import { configureModelRetry } from '../../dist/agent/runtime.js';
 import { configureGithubPacing, DISABLED_GITHUB_PACING } from '../../dist/github/pacer.js';
 import { configureReviewPacing } from '../../dist/review/pacing.js';
-import { configureSubscriptionFallback } from '../../dist/tasks/event-subscriptions.js';
 import { captureTaskConfiguration, taskConfiguration } from '../../dist/tasks/configuration.js';
 import { seed } from './store.mjs';
 import { copyAll } from './identity-copies.mjs';
@@ -22,7 +21,6 @@ configureModelRetry({ baseMs: 1 });
 // cooldowns); fixture suites disable wall-clock waits by default while pacing tests explicitly configure windows.
 configureGithubPacing(DISABLED_GITHUB_PACING);
 configureReviewPacing({ pushDebounceMs: 0, maxPushDebounceMs: 0, reviewCooldownMs: 0, maxRoundsPerHour: 0, burstCooldownMs: 0 });
-configureSubscriptionFallback({ debounceMs: 0, cooldownMs: 0 });
 
 // Tests that exercise what happens after dispatch decide events at once, with the control plane's pre-#207 rules; the
 // Manager's own model call is tested in test/st/src/dispatch/dispatch.test.mjs, which turns this off.

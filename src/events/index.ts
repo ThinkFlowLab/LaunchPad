@@ -5,3 +5,4 @@ export * from './sandbox.js';
 export * from './escalation.js';
 export * from './feed.js';
 export * from './webhook-intake.js';
+export * from './matcher.js';

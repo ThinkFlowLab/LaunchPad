@@ -98,7 +98,7 @@ const settingsCards = {
       const repos = Array.isArray(snap?.top_repositories) && snap.top_repositories.length
         ? `；积压最多的仓库：${snap.top_repositories.map(r => `${r.repository_name || r.repository_id}（${count(r.pending_count)} 条）`).join('、')}`
         : '';
-      alert.append(element('p', `当前待处理分派事件 ${count(snap?.pending_count ?? 0)} 条（已到期 ${count(snap?.due_pending_count ?? 0)} 条，常规 ${count(snap?.pending_core ?? 0)} 条，subscription.check ${count(snap?.pending_subscription_check ?? 0)} 条），最老事件已滞留 ${ageMin} 分钟${repos}。`
+      alert.append(element('p', `当前待处理分派事件 ${count(snap?.pending_count ?? 0)} 条（已到期 ${count(snap?.due_pending_count ?? 0)} 条），最老事件已滞留 ${ageMin} 分钟${repos}。`
         + (backlog.started_at ? `告警自 ${time(backlog.started_at)} 持续至今。` : ''), 'view-error'));
       cards.push(alert);
     }

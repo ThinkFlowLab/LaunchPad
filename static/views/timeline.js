@@ -272,7 +272,7 @@ function summarizeLogStep(log, index) {
     if (value.detail) bodyNodes.push(element('p', value.detail, 'say'));
   } else if (value.type === 'event_wakeup') {
     const tone = value.wake_reason === 'timeout' ? 'warning' : 'success';
-    const label = value.wake_reason === 'timeout' ? '超时唤醒' : value.wake_reason === 'manager_assigned' ? 'Manager 唤醒' : '事件唤醒';
+    const label = value.wake_reason === 'timeout' ? '超时唤醒' : value.wake_reason === 'webhook_script_matched' ? '脚本命中唤醒' : value.wake_reason === 'manager_assigned' ? 'Manager 唤醒' : '事件唤醒';
     caption = `${label}${value.event ? ' · ' + value.event : ''}`;
     badgeNode = badge(label, tone);
     if (value.detail) bodyNodes.push(element('p', value.detail, 'say'));
@@ -1750,7 +1750,7 @@ function step(log) {
     if (value.detail) add(element('p', value.detail, 'say'));
   } else if (value.type === 'event_wakeup') {
     const tone = value.wake_reason === 'timeout' ? 'warning' : 'success';
-    const label = value.wake_reason === 'timeout' ? '超时唤醒' : value.wake_reason === 'manager_assigned' ? 'Manager 唤醒' : '事件唤醒';
+    const label = value.wake_reason === 'timeout' ? '超时唤醒' : value.wake_reason === 'webhook_script_matched' ? '脚本命中唤醒' : value.wake_reason === 'manager_assigned' ? 'Manager 唤醒' : '事件唤醒';
     title.textContent = `${label}${value.event ? ' · ' + value.event : ''}`;
     meta.prepend(badge(label, tone));
     if (value.detail) add(element('p', value.detail, 'say'));

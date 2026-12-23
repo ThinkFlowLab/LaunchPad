@@ -57,7 +57,7 @@ test('single-pass webhook intake executes workflow_job enrichment lookups at mos
   await seed(f.h.store, "UPDATE policies SET enabled=1 WHERE repository_id='101'");
   const dm = await privateChat(f);
 
-  // 1. Seed a waiting task with a workflow_job subscription (non-matching job so fallback path also runs and checks facts).
+  // 1. Seed a waiting task with a workflow_job subscription (non-matching job so Stage 1 fast path evaluates facts).
   await seed(
     f.h.store,
     `INSERT INTO tasks(id, repository_id, kind, status, summary, input, created_at, updated_at)
