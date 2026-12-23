@@ -263,7 +263,7 @@ function ensureTaskDetailView() {
     const traceH2 = slot('h2', 'timeline-heading');
     traceH2.textContent = '任务执行过程（按角色流转历史）';
     const traceSub = slot('span', 'task-trace-subtitle', 'muted');
-    traceSub.textContent = '已完成角色默认折叠，当前执行中角色默认展开；点击任意步骤可独立展开详情。';
+    traceSub.textContent = '每一棒默认显示本棒输入与本棒输出；中间过程默认折叠，展开可查看执行记录，运行中角色自动刷新。';
     traceTitles.append(traceH2, traceSub);
     const foldBtns = slot('div', 'task-fold-buttons', 'actions task-fold-buttons');
     const expandAll = slot('button', 'task-expand-all', 'quiet');

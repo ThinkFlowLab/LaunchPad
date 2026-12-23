@@ -6,6 +6,12 @@ import { TaskEngine } from '../../../../dist/agent/engine.js';
 import { seed } from '../../../fixtures/store.mjs';
 const longOutput = 'A'.repeat(6990) + 'LONG-END';
 
+async function runSteps(admin, taskId, runId) {
+  const response = await admin(`/api/tasks/${taskId}/runs/${runId}/steps`);
+  assert.equal(response.status, 200, JSON.stringify(response.value));
+  return response.value;
+}
+
 async function fixture(t) {
   const h = await harness(t, undefined, store => ({ engine: new TaskEngine(store, { call: async () => null }) })), { admin } = await setup(h), a = await account(admin);
   await repository(admin, a.id, '101');
@@ -83,8 +89,11 @@ test('#1207: a recorded model request is its own step with separate input and ou
   assert.equal(detail.status, 200);
   const run = detail.value.role_runs.find(item => item.run_id === 'run-io');
   assert.ok(run, 'the run is listed');
+  assert.equal(run.steps_loaded, false, 'completed runs load their steps per run on demand');
+  assert.deepEqual(run.history_steps, []);
+  const steps = (await runSteps(admin, 't-io', 'run-io')).history_steps;
 
-  const requests = run.history_steps.filter(step => step.kind === 'model' && step.input_source);
+  const requests = steps.filter(step => step.kind === 'model' && step.input_source);
   assert.ok(requests.length >= 2, 'adjacent model_request steps are present');
   const [request, next] = requests;
   assert.equal(request.input_source, 'model_requests:mr-1:request');
@@ -116,7 +125,8 @@ test('#1207: model messages survive native tool rows and keep the whole text rea
   const { admin } = await fixture(t);
   const detail = await admin('/api/tasks/t-io');
   const run = detail.value.role_runs.find(item => item.run_id === 'run-io');
-  const message = run.history_steps.find(step => step.kind === 'model' && !step.input_source);
+  const steps = (await runSteps(admin, 't-io', 'run-io')).history_steps;
+  const message = steps.find(step => step.kind === 'model' && !step.input_source);
   assert.ok(message, 'the model message is still a step when tool_started rows exist');
   assert.equal(message.input_missing, true);
   assert.equal(message.output.length, 6000);
@@ -131,8 +141,9 @@ test('#1207: model messages survive native tool rows and keep the whole text rea
 test('#1207: two steps with the same tool name keep their own input and output', async t => {
   const { admin } = await fixture(t);
   const detail = await admin('/api/tasks/t-io');
-  const run = detail.value.role_runs.find(item => item.run_id === 'run-io');
-  const reads = run.history_steps.filter(step => step.kind === 'tool' && step.tool === 'read_file');
+  assert.ok(detail.value.role_runs.find(item => item.run_id === 'run-io'));
+  const steps = (await runSteps(admin, 't-io', 'run-io')).history_steps;
+  const reads = steps.filter(step => step.kind === 'tool' && step.tool === 'read_file');
   assert.equal(reads.length, 2);
   assert.notEqual(reads[0].id, reads[1].id);
   assert.notEqual(reads[0].input_source, reads[1].input_source);
@@ -150,10 +161,13 @@ test('#1207: two steps with the same tool name keep their own input and output',
 test('#1207: a request state maps to ok, error or unknown instead of comparing against received alone', async t => {
   const { admin } = await fixture(t);
   const detail = await admin('/api/tasks/t-io');
-  const run = detail.value.role_runs.find(item => item.run_id === 'run-io');
-  const step = id => run.history_steps.find(item => item.kind === 'model' && item.input_source === `model_requests:${id}:request`);
+  assert.ok(detail.value.role_runs.find(item => item.run_id === 'run-io'));
+  const steps = (await runSteps(admin, 't-io', 'run-io')).history_steps;
+  const step = id => steps.find(item => item.kind === 'model' && item.input_source === `model_requests:${id}:request`);
 
   assert.equal(step('mr-ex').status, 'ok', 'an externally accounted request is not a failure');
+  assert.equal(step('mr-ex').output_preview, 'done mr-ex', 'visible model text ships with the step list');
+  assert.equal(step('mr-ex').output_preview_truncated, false);
   assert.equal(step('mr-exu').status, 'ok', 'an unknown external usage is not a failure');
   assert.equal(step('mr-http').status, 'error');
   assert.equal(step('mr-odd').status, 'unknown', 'an unrecognised state is not turned into an error');
@@ -162,16 +176,17 @@ test('#1207: a request state maps to ok, error or unknown instead of comparing a
 test('#1207: a tool row over 64 KiB keeps its step and its readable input or output', async t => {
   const { admin, ids } = await fixture(t);
   const detail = await admin('/api/tasks/t-io');
-  const run = detail.value.role_runs.find(item => item.run_id === 'run-io');
+  assert.ok(detail.value.role_runs.find(item => item.run_id === 'run-io'));
+  const steps = (await runSteps(admin, 't-io', 'run-io')).history_steps;
 
-  const bigCall = run.history_steps.find(item => item.kind === 'tool' && item.input_source === `task_history:${ids.bigArgsId}`);
+  const bigCall = steps.find(item => item.kind === 'tool' && item.input_source === `task_history:${ids.bigArgsId}`);
   assert.ok(bigCall, 'a tool call whose arguments exceed the detail limit keeps a step');
   assert.notEqual(bigCall.status, 'running');
   const callBody = await admin(`/api/tasks/t-io/source?ref=${encodeURIComponent(bigCall.input_source)}`);
   assert.equal(callBody.status, 200);
   assert.equal(callBody.value.source.data.arguments.blob.length, 70000);
 
-  const bigOutput = run.history_steps.find(item => item.kind === 'tool' && item.tool === 'read_big');
+  const bigOutput = steps.find(item => item.kind === 'tool' && item.tool === 'read_big');
   assert.ok(bigOutput, 'a tool call whose observation exceeds the detail limit keeps its step');
   assert.notEqual(bigOutput.status, 'running');
   assert.equal(bigOutput.output_source, `task_history:${ids.bigOutId}`);
@@ -183,13 +198,14 @@ test('#1207: a tool row over 64 KiB keeps its step and its readable input or out
 test('#1207: a masked call whose observation failed is an error, not a success', async t => {
   const { admin, ids } = await fixture(t);
   const detail = await admin('/api/tasks/t-io');
-  const run = detail.value.role_runs.find(item => item.run_id === 'run-io');
+  assert.ok(detail.value.role_runs.find(item => item.run_id === 'run-io'));
+  const steps = (await runSteps(admin, 't-io', 'run-io')).history_steps;
 
-  const failed = run.history_steps.find(item => item.kind === 'tool' && item.input_source === `task_history:${ids.bigErrId}`);
+  const failed = steps.find(item => item.kind === 'tool' && item.input_source === `task_history:${ids.bigErrId}`);
   assert.ok(failed, 'a call whose arguments exceed the detail limit keeps its step');
   assert.equal(failed.status, 'error', 'a failed observation is not reported as success just because the argument row was masked');
 
-  const kept = run.history_steps.find(item => item.kind === 'tool' && item.input_source === `task_history:${ids.bigArgsId}`);
+  const kept = steps.find(item => item.kind === 'tool' && item.input_source === `task_history:${ids.bigArgsId}`);
   assert.equal(kept.status, 'ok', 'a successful observation stays ok');
 });
 
@@ -298,4 +314,100 @@ test('#296: QA runs link acceptance by verification parent_run_id and keep multi
   assert.equal(tracedQa2.run_input.candidate.revision, 2);
   assert.equal(tracedQa2.run_input.candidate.artifacts[0].version, 'v2');
   assert.equal(tracedQa2.run_output.verdict.pass, true);
+});
+
+
+test('#296: per-run step loading keeps an older run complete past the retired 500-row task-wide limit and ships bounded model text previews', async t => {
+  const { admin, h } = await fixture(t);
+  const insHist = { run: async (task_id, type, data, created_at, run_id, actor) => ({ lastInsertRowid: Number((await h.store.pg.sql`INSERT INTO task_history (task_id, type, data, created_at, run_id, actor)
+    VALUES (${task_id}, ${type}, ${data}, ${created_at}, ${run_id}, ${actor}) RETURNING id`)[0].id) }) };
+  await seed(h.store, "INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,ended_at,status,context_snapshot,config_snapshot,role,harness) VALUES('run-old','t-io','execution',1,1,'2026-11-23T08:00:00Z','2026-11-23T08:05:00Z','succeeded','{}','{}','dev','pi')");
+  const fullModelText = 'OLD-VISIBLE-' + 'P'.repeat(1100) + '-END';
+  await seed(h.store,
+    `INSERT INTO model_requests(id,task_id,repository_id,request_id,model_id,model_name,requested_at,finished_at,http_status,state,request_snapshot,response_snapshot)
+     VALUES('mr-old','t-io','101','req-old','model-1','gpt-5.4','2026-11-23T08:01:00Z','2026-11-23T08:01:05Z',200,'received',?,?)`,
+    JSON.stringify({ model: 'gpt-5.4', input: [{ role: 'developer', content: 'old prompt' }, { role: 'user', content: 'old task' }] }),
+    JSON.stringify({ id: 'resp-old', model: 'gpt-5.4', content: fullModelText, thinking: 'SECRET', tool_calls: [], stop_reason: 'completed', usage: {} }),
+  );
+  await insHist.run('t-io', 'tool_started', JSON.stringify({ call_id: 'old-c', name: 'read_file', arguments: { path: 'src/old.ts' } }), '2026-11-23T08:01:02Z', 'run-old', 'agent');
+  await insHist.run('t-io', 'tool_observation', JSON.stringify({ call_id: 'old-c', observation: { data: { content: 'old file body' } } }), '2026-11-23T08:01:03Z', 'run-old', 'agent');
+  await insHist.run('t-io', 'model_request', JSON.stringify({ request_id: 'mr-old', state: 'received', http_status: 200,
+    request_source: 'model_requests:mr-old:request', response_source: 'model_requests:mr-old:response' }), '2026-11-23T08:01:05Z', 'run-old', 'framework');
+  await insHist.run('t-io', 'role_result', JSON.stringify({ role: 'dev', result: { summary: '较早一棒完成', findings: [] } }), '2026-11-23T08:05:00Z', 'run-old', 'role:dev');
+  // More than 500 later step rows in another run must not hide the older run's history.
+  await seed(h.store, "INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,ended_at,status,context_snapshot,config_snapshot,role,harness) VALUES('run-filler','t-io','execution',1,1,'2026-11-25T08:00:00Z','2026-11-25T08:05:00Z','succeeded','{}','{}','dev','pi')");
+  const fillerStarted = [], fillerObservations = [];
+  for (let i = 0; i < 260; i++) {
+    fillerStarted.push(['t-io', 'tool_started', JSON.stringify({ call_id: 'fc-' + i, name: 'read_file', arguments: { path: 'src/f' + i + '.ts' } }), '2026-11-25T08:01:00Z', 'run-filler', 'agent']);
+    fillerObservations.push(['t-io', 'tool_observation', JSON.stringify({ call_id: 'fc-' + i, observation: { data: { content: 'body ' + i } } }), '2026-11-25T08:01:01Z', 'run-filler', 'agent']);
+  }
+  for (const rows of [fillerStarted, fillerObservations]) {
+    await h.store.pg.sql`INSERT INTO task_history (task_id, type, data, created_at, run_id, actor)
+      SELECT * FROM unnest(${rows.map(r => r[0])}::text[], ${rows.map(r => r[1])}::text[], ${rows.map(r => r[2])}::text[], ${rows.map(r => r[3])}::timestamptz[], ${rows.map(r => r[4])}::text[], ${rows.map(r => r[5])}::text[])`;
+  }
+
+  const detail = await admin('/api/tasks/t-io');
+  assert.equal(detail.status, 200);
+  const oldBlock = detail.value.role_runs.find(item => item.run_id === 'run-old');
+  assert.ok(oldBlock, 'the older run is listed');
+  assert.equal(oldBlock.steps_loaded, false);
+  assert.deepEqual(oldBlock.history_steps, []);
+  const oldSteps = await runSteps(admin, 't-io', 'run-old');
+  assert.equal(oldSteps.run_id, 'run-old');
+  assert.ok(oldSteps.history_steps.length >= 3, 'older run steps load per run despite >500 later task rows');
+  const model = oldSteps.history_steps.find(step => step.kind === 'model' && step.input_source);
+  assert.ok(model, 'the older model request is present');
+  assert.equal(model.output_preview.length, 1000, 'model-visible text ships as a bounded preview');
+  assert.equal(model.output_preview_truncated, true);
+  assert.ok(model.output_preview.startsWith('OLD-VISIBLE-'));
+  assert.ok(!JSON.stringify(oldSteps).includes('SECRET'));
+  const full = await admin(`/api/tasks/t-io/source?ref=${encodeURIComponent(model.output_source)}`);
+  assert.equal(full.status, 200);
+  assert.equal(full.value.source.content, fullModelText, 'the full model text stays readable on demand');
+  const tool = oldSteps.history_steps.find(step => step.kind === 'tool' && step.tool === 'read_file');
+  assert.equal(tool.output.content, 'old file body');
+  assert.ok(oldSteps.history_steps.some(step => step.kind === 'role_result'));
+
+  // The newer run loads its own steps from the same per-run endpoint.
+  const fillerSteps = await runSteps(admin, 't-io', 'run-filler');
+  assert.ok(fillerSteps.history_steps.length >= 260);
+  assert.equal(fillerSteps.history_steps[0].arguments.path, 'src/f0.ts');
+  const missing = await admin('/api/tasks/t-io/runs/no-such-run/steps');
+  assert.equal(missing.status, 404);
+});
+
+test('#296: Manager reruns carry the worker result as wake reason while worker input keeps the delegation and steering phases stay grouped per run', async t => {
+  const { admin, h } = await fixture(t);
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,phase,created_at,updated_at) VALUES('t-wake','101','development.issue','running','#296 handoff','model','2026-11-26T08:00:00Z','2026-11-26T08:10:00Z')");
+  await seed(h.store, "UPDATE task_records SET revision=1, contract=? WHERE task_id='t-wake'",
+    JSON.stringify({ goal: '修复登录按钮', scope: ['src/'], criteria: ['按钮可用'], endpoint: 'reviewable_pull_request', source: {} }));
+  const insRun = (...vals) => seed(h.store, "INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,ended_at,status,context_snapshot,config_snapshot,role,assignment_id,harness) VALUES(?,?, 'execution',1,1,?,?,?,'{}','{}',?,?,?)", ...vals);
+  await insRun('mgr-1', 't-wake', '2026-11-26T08:00:05Z', '2026-11-26T08:00:20Z', 'succeeded', 'manager', null, 'pi');
+  await insRun('dev-1', 't-wake', '2026-11-26T08:00:25Z', '2026-11-26T08:04:00Z', 'succeeded', 'dev', 'asg-dev-1', 'pi');
+  await insRun('mgr-2', 't-wake', '2026-11-26T08:04:10Z', '2026-11-26T08:04:30Z', 'succeeded', 'manager', null, 'pi');
+  const insHist = { run: async (task_id, type, data, created_at, run_id, actor) => ({ lastInsertRowid: Number((await h.store.pg.sql`INSERT INTO task_history (task_id, type, data, created_at, run_id, actor)
+    VALUES (${task_id}, ${type}, ${data}, ${created_at}, ${run_id}, ${actor}) RETURNING id`)[0].id) }) };
+  await insHist.run('t-wake', 'role_handoff', JSON.stringify({ assignment_id: 'asg-dev-1', role: 'dev', purpose: '修复登录按钮并补测试', refs: ['task_history:1'] }), '2026-11-26T08:00:25Z', 'mgr-1', 'role:manager');
+  await insHist.run('t-wake', 'role_result', JSON.stringify({ role: 'dev', assignment_id: 'asg-dev-1', result: { summary: '已修复登录按钮并通过测试', findings: [] } }), '2026-11-26T08:04:00Z', 'dev-1', 'role:dev');
+  await insHist.run('t-wake', 'live_steering', JSON.stringify({ guidance_id: 'g-1', instruction: '补一条回归测试', actor: 'u-1', source: 'console' }), '2026-11-26T08:02:00Z', 'dev-1', 'u-1');
+  await insHist.run('t-wake', 'steering_delivered', JSON.stringify({ guidance_id: 'g-1', attempt: 1, role: 'dev', actor: 'role:dev', mode: 'tool_turn_boundary' }), '2026-11-26T08:02:10Z', 'dev-1', 'role:dev');
+  await insHist.run('t-wake', 'steering_absorbed', JSON.stringify({ guidance_id: 'g-1', summary: '先补回归测试再继续', role: 'dev', actor: 'role:dev', source: 'executing_role_reply' }), '2026-11-26T08:02:20Z', 'dev-1', 'role:dev');
+
+  const detail = await admin('/api/tasks/t-wake');
+  assert.equal(detail.status, 200);
+  const run = id => detail.value.role_runs.find(item => item.run_id === id);
+  const dev = run('dev-1');
+  assert.equal(dev.run_input.purpose, '修复登录按钮并补测试');
+  assert.deepEqual(dev.run_input.refs, ['task_history:1']);
+  assert.equal(run('mgr-1').run_input.wake_reason, undefined, 'the first manager turn has the task goal, not a wake reason');
+  const mgr2 = run('mgr-2');
+  assert.match(mgr2.run_input.wake_reason, /Developer 交回结果：已修复登录按钮并通过测试/);
+  assert.equal(mgr2.run_input.wake_source, 'dev');
+
+  const devSteps = await runSteps(admin, 't-wake', 'dev-1');
+  assert.equal(devSteps.steering.length, 1);
+  assert.equal(devSteps.steering[0].instruction, '补一条回归测试');
+  assert.equal(devSteps.steering[0].status, 'absorbed');
+  assert.deepEqual(devSteps.steering[0].phases.map(phase => phase.phase), ['submitted', 'delivered', 'absorbed']);
+  assert.equal(devSteps.steering[0].summary, '先补回归测试再继续');
 });

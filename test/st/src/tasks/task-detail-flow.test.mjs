@@ -136,10 +136,14 @@ test('role_flow groups parallel observers, ingests check_run/status via signed w
   assert.equal(role_flow.stages[4].nodes[0].name, '交付验收');
   assert.equal(role_flow.stages[4].nodes[0].state, 'pending');
 
-  // Role runs default_open: only r4 (currently running) is default_open=true!
-  assert.deepEqual(role_runs.map(r => [r.index_label, r.default_open]), [['1', false], ['2', false], ['3a', false], ['3b', false], ['4', true]]);
+  // #296 phase 2: every role run shows its readable input/output by default; the running run keeps live steps inline.
+  assert.deepEqual(role_runs.map(r => [r.index_label, r.default_open]), [['1', true], ['2', true], ['3a', true], ['3b', true], ['4', true]]);
+  assert.equal(role_runs[0].steps_loaded, true);
   assert.equal(role_runs[0].history_steps.length, 1);
   assert.equal(role_runs[0].history_steps[0].tool, 'delegate_role');
+  assert.equal(role_runs[1].steps_loaded, false);
+  assert.deepEqual(role_runs[1].history_steps, []);
+  assert.ok(role_runs[1].steps_summary.steps >= 1, 'completed runs still carry a step summary for the collapsed middle process');
 
   // List endpoint with flow=1, completed group, and search `q`
   const listCompleted = await admin('/api/tasks?repository_id=101&summary=1&flow=1&group=completed');
@@ -167,6 +171,11 @@ test('role_flow groups parallel observers, ingests check_run/status via signed w
   assert.equal(roDetail.value.can_manage, false);
   assert.equal(roDetail.value.role_runs[0].history_steps[0].body_omitted, true);
   assert.equal(roDetail.value.role_runs[0].history_steps[0].arguments, null);
+  const roSteps = await viewer('/api/tasks/t-952/runs/r1/steps');
+  assert.equal(roSteps.status, 200);
+  assert.equal(roSteps.value.history_steps[0].body_omitted, true, 'the per-run endpoint enforces the same private-run ACL');
+  assert.equal(roSteps.value.history_steps[0].arguments, null);
+  assert.deepEqual(roSteps.value.steering, []);
 });
 
 test('live task check sync reports full/partial failures without cooldown, omits events_unsubscribed without head_sha, and records retention counts', async t => {

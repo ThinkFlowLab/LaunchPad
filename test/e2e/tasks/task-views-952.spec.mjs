@@ -217,21 +217,17 @@ test('role view, task flow list view, and #/tasks/:id two-level collapsible deta
     await expect(detail.locator('#task-external-bar')).toContainText('lint ✓');
     await expect(page.locator('#task-error')).toBeEmpty();
 
-    // Level 1 Outer Folds: 1..3b historical roles collapsed by default; 4. Dev (v2) running role expanded by default!
+    // #296 phase 2: every role card shows readable input/output by default; the middle process is folded.
+    await detail.locator('#task-diagnostics-summary').click();
     const outerFolds = detail.locator('#role-runs-list > details.role-run-fold');
     await expect(outerFolds).toHaveCount(5);
-    expect(await outerFolds.nth(0).evaluate(el => el.open)).toBe(false);
-    expect(await outerFolds.nth(1).evaluate(el => el.open)).toBe(false);
-    expect(await outerFolds.nth(2).evaluate(el => el.open)).toBe(false);
-    expect(await outerFolds.nth(3).evaluate(el => el.open)).toBe(false);
-    expect(await outerFolds.nth(4).evaluate(el => el.open)).toBe(true);
-
-    // Level 2 Inner Folds inside active 4. Dev (v2): default collapsed to 1-line summary
-    const dev2Steps = outerFolds.nth(4).locator('details.step-fold');
-    await expect(dev2Steps).toHaveCount(2);
-    expect(await dev2Steps.nth(0).evaluate(el => el.open)).toBe(false);
-    expect(await dev2Steps.nth(1).evaluate(el => el.open)).toBe(false);
-    await expect(dev2Steps.nth(1).locator('summary')).toContainText('执行命令 npm run check');
+    for (let i = 0; i < 5; i++) expect(await outerFolds.nth(i).evaluate(el => el.open)).toBe(true);
+    for (let i = 0; i < 5; i++) await expect(outerFolds.nth(i).locator('.role-run-input')).toBeVisible();
+    const dev2Middle = outerFolds.nth(4).locator('details.role-middle-fold');
+    await expect(dev2Middle).toHaveCount(1);
+    expect(await dev2Middle.evaluate(el => el.open)).toBe(false);
+    await expect(dev2Middle.locator('summary')).toContainText('中间过程');
+    await expect(dev2Middle.locator('summary')).toContainText('2 步');
 
     // #49 S1 read-only progress panel: stages, readable action, planned/changed files and verification summary.
     const progress = detail.locator('#task-progress');
@@ -257,33 +253,36 @@ test('role view, task flow list view, and #/tasks/:id two-level collapsible deta
     await expect(trust.locator('[data-testid="delivery-summary-verification"]')).toContainText('npm run check');
     await expect(trust.locator('[data-testid="delivery-summary-risks"]')).toContainText('暂无已知风险与假设记录。');
 
-    // Click flow node `3a. Reviewer` in top diagram -> scrolls to and opens `3a. Reviewer` outer block!
+    // Click flow node `3a. Reviewer` in top diagram -> scrolls to and keeps `3a. Reviewer` visible!
     await detail.locator('#task-flow-bar [data-flow-run-id="run-rev-1"]').click();
     expect(await outerFolds.nth(2).evaluate(el => el.open)).toBe(true);
     await expect(outerFolds.nth(2)).toContainText('轮询刷新不应重置步骤折叠状态');
 
-    // Manually expand inner step 2 (`npm run check`) in `4. Dev (v2)`, then emit a new log + refresh -> verify BOTH outer & inner states survive polling!
-    await dev2Steps.nth(1).locator('summary').click();
-    expect(await dev2Steps.nth(1).evaluate(el => el.open)).toBe(true);
-    await expect(dev2Steps.nth(1)).toContainText('Runtime JavaScript syntax checks passed');
+    // Manually expand the middle process in `4. Dev (v2)`, then emit a new log + refresh -> verify the open state survives polling!
+    await dev2Middle.locator('summary').click();
+    expect(await dev2Middle.evaluate(el => el.open)).toBe(true);
+    await expect(dev2Middle).toContainText('Runtime JavaScript syntax checks passed');
 
     withRunTraceScope('t-952', 'run-dev-2', 'dev', async () => {
       await insertTaskLog(f.h.store, f.taskRow, JSON.stringify({ type: 'command', command: 'npm test', exit_code: 0, output: 'All tests green' }), '2026-11-16T08:09:00Z');
     });
     await detail.getByRole('button', { name: '刷新任务', exact: true }).click();
-    await expect(outerFolds.nth(4).locator('details.step-fold')).toHaveCount(3);
+    await expect(dev2Middle).toContainText('All tests green');
     await expect(progress.locator('[data-testid="task-progress-action"]')).toContainText('npm test');
     await expect(progress.locator('[data-testid="task-progress-verification"]')).toContainText('通过 2');
-    // Manual open states on `3a. Reviewer` (outer) and `npm run check` (inner) MUST remain open!
+    // Manual open state on `npm run check` / the middle process MUST remain open!
     expect(await outerFolds.nth(2).evaluate(el => el.open)).toBe(true);
-    expect(await outerFolds.nth(4).locator('details.step-fold').nth(1).evaluate(el => el.open)).toBe(true);
-    expect(await outerFolds.nth(4).locator('details.step-fold').nth(2).evaluate(el => el.open)).toBe(false);
+    expect(await outerFolds.nth(4).evaluate(el => el.open)).toBe(true);
+    expect(await dev2Middle.evaluate(el => el.open)).toBe(true);
+    await expect(dev2Middle.locator('summary')).toContainText('3 步');
 
     // Expand All / Collapse All buttons
     await page.locator('#task-expand-all').click();
     for (let i = 0; i < 5; i++) expect(await outerFolds.nth(i).evaluate(el => el.open)).toBe(true);
+    for (let i = 0; i < 5; i++) expect(await outerFolds.nth(i).locator('details.role-middle-fold').evaluate(el => el.open)).toBe(true);
     await page.locator('#task-collapse-all').click();
     for (let i = 0; i < 5; i++) expect(await outerFolds.nth(i).evaluate(el => el.open)).toBe(false);
+    for (let i = 0; i < 5; i++) expect(await outerFolds.nth(i).locator('details.role-middle-fold').evaluate(el => el.open)).toBe(false);
 
     // Operator top actions: Append Instruction -> Pause -> Retry
     await detail.getByRole('button', { name: '追加指令', exact: true }).click();

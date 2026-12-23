@@ -1,12 +1,12 @@
 import type { Store, Row } from '../storage/database.js';
-import type { Json } from '../core/security.js';
+import { fail, type Json } from '../core/security.js';
 import { roleKind } from './catalog.js';
 import { currentRoleConfiguration, entryEnabled, liveRoleConfiguration, type RoleConfiguration } from './definition.js';
 import { memoryAuthorize, type MemoryAccess } from '../memory/access.js';
 import { traceClean } from '../tasks/trace.js';
 import { oldRows } from '../tasks/repo/shape.js';
 import { historyBodyCharactersSql } from '../storage/history-bodies.js';
-import { historyData, unreadable } from '../storage/payloads.js';
+import { historyData, modelSnapshot, unreadable } from '../storage/payloads.js';
 import { gatekeeperChecklist } from '../tasks/acceptance.js';
 
 /** Attributes a due `queued` task under controller or direct executor-role dispatch. */
@@ -72,6 +72,271 @@ function clipText(value: unknown, max = 140): string | null {
   const clean = value.replace(/\s+/g, ' ').trim();
   if (!clean) return null;
   return clean.length > max ? clean.slice(0, max - 1) + '…' : clean;
+}
+
+const COMMAND_TOOL_NAMES = new Set(['run_command', 'bash', 'command', 'execute_command']);
+const MODEL_TEXT_PREVIEW_CHARS = 1000;
+
+function isCommandToolName(name: unknown): boolean {
+  return COMMAND_TOOL_NAMES.has(String(name ?? '').toLowerCase());
+}
+
+function textFromContent(value: any): string {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) {
+    return value.map(part => {
+      if (typeof part === 'string') return part;
+      if (!part || typeof part !== 'object') return '';
+      if (typeof part.text === 'string') return part.text;
+      if (part.type && ['thinking', 'reasoning', 'redacted_thinking'].includes(String(part.type))) return '';
+      if (typeof part.content === 'string') return part.content;
+      if (part.content !== undefined) return textFromContent(part.content);
+      return '';
+    }).filter(Boolean).join('\n');
+  }
+  if (value && typeof value === 'object') {
+    if (typeof value.text === 'string') return value.text;
+    if (typeof value.content === 'string') return value.content;
+    if (value.content !== undefined) return textFromContent(value.content);
+  }
+  return '';
+}
+
+function snapshotPayload(value: any): any {
+  if (value && typeof value === 'object' && value.schema_version === 1 && 'data' in value) return value.data;
+  return value;
+}
+
+/** Model-visible text of a stored response snapshot; reasoning/thinking fields are never included. */
+function visibleResponseText(value: any): string {
+  const data = snapshotPayload(value);
+  if (!data || typeof data !== 'object') return '';
+  if (Array.isArray(data.choices) && data.choices[0]) {
+    const choice = data.choices[0];
+    return textFromContent(choice.message?.content ?? choice.text ?? '');
+  }
+  if (typeof data.output_text === 'string' && !data.output) return data.output_text;
+  if (Array.isArray(data.output)) {
+    let text = '';
+    for (const item of data.output) {
+      if (!item || typeof item !== 'object' || item.type === 'reasoning') continue;
+      if (item.type === 'message') text += textFromContent(item.content);
+      else if (item.type === 'output_text' && typeof item.text === 'string') text += item.text;
+    }
+    return text || (typeof data.output_text === 'string' ? data.output_text : '');
+  }
+  if (Array.isArray(data.content)) {
+    return data.content.filter((b: any) => b && typeof b === 'object' && b.type === 'text' && typeof b.text === 'string')
+      .map((b: any) => b.text).join('');
+  }
+  if (typeof data.content === 'string') return data.content;
+  return '';
+}
+
+interface RunStepSummary {
+  steps: number;
+  tools: number;
+  commands: number;
+  has_error: boolean;
+}
+
+interface RunStepMeta {
+  summary: RunStepSummary;
+  prompt_source: string | null;
+}
+
+function emptyStepSummary(): RunStepSummary {
+  return { steps: 0, tools: 0, commands: 0, has_error: false };
+}
+
+function modelStateIsError(state: unknown): boolean {
+  return ['http_error', 'transport_error', 'invalid_response', 'guard_failed', 'interrupted'].includes(String(state ?? ''));
+}
+
+function summarizeHistorySteps(steps: any[]): RunStepSummary {
+  const summary = emptyStepSummary();
+  for (const step of steps) {
+    const kind = String(step?.kind ?? '');
+    if (kind === 'tool') {
+      summary.steps++;
+      if (isCommandToolName(step.tool)) summary.commands++;
+      else if (step.tool) summary.tools++;
+      if (step.status === 'error') summary.has_error = true;
+    } else if (kind === 'model') {
+      summary.steps++;
+      if (step.status === 'error') summary.has_error = true;
+    } else if (['role_result', 'nomination', 'acceptance'].includes(kind)) {
+      summary.steps++;
+      if (step.status === 'error') summary.has_error = true;
+    }
+  }
+  return summary;
+}
+
+async function modelRequestViews(store: Store, rows: Row[], allowPrivate: boolean): Promise<Map<string, { model: string | null; preview: string; truncated: boolean }>> {
+  const views = new Map<string, { model: string | null; preview: string; truncated: boolean }>();
+  const ids = [...new Set(rows.filter(row => row.type === 'model_request' && row.model_request_id).map(row => String(row.model_request_id)))];
+  if (!ids.length) return views;
+  const requests = await store.pg.sql`SELECT id,model_name,response_snapshot,response_ref FROM model_requests WHERE id=ANY(${ids})`;
+  for (const request of oldRows(requests)) {
+    const model = request.model_name ? String(request.model_name) : null;
+    let text = '';
+    if (allowPrivate) {
+      try {
+        const snapshot = await modelSnapshot(store, request, 'response');
+        if (snapshot) text = traceClean(visibleResponseText(JSON.parse(snapshot))).trim();
+      } catch { /* unreadable or uncaptured response: the full-text source reports it on demand */ }
+    }
+    const truncated = text.length > MODEL_TEXT_PREVIEW_CHARS;
+    views.set(String(request.id), { model, preview: truncated ? text.slice(0, MODEL_TEXT_PREVIEW_CHARS) : text, truncated });
+  }
+  return views;
+}
+
+async function loadRunStepMetadata(store: Store, taskId: string): Promise<Map<string, RunStepMeta>> {
+  const rows = oldRows(await store.pg.sql`SELECT id,run_id,type,created_at,
+      task_history_field(data,'name') AS tool_name,
+      task_history_field(data,'observation_error') AS observation_error,
+      task_history_field(data,'state') AS model_state,
+      task_history_field(data,'request_source') AS request_source,
+      task_history_field(data,'request_id') AS request_id,
+      CASE WHEN starts_with(data, '{"$historyBody":') THEN NULL ELSE task_history_json(data)->>'type' END AS event_type,
+      CASE WHEN starts_with(data, '{"$historyBody":') THEN NULL ELSE task_history_json(data)#>>'{data,name}' END AS event_name,
+      CASE WHEN starts_with(data, '{"$historyBody":') THEN NULL ELSE task_history_json(data)#>>'{data,status}' END AS event_status
+    FROM task_history WHERE task_id=${taskId} AND run_id IS NOT NULL
+      AND type IN ('tool_started','tool_observation','role_run_event','model_request','role_result','delivery_nominated','manager_direct_delivery','acceptance','acceptance_evaluated')
+    ORDER BY id ASC`);
+  const byRun = new Map<string, Row[]>();
+  for (const row of rows) {
+    const key = String(row.run_id);
+    const list = byRun.get(key) ?? [];
+    list.push(row);
+    byRun.set(key, list);
+  }
+  const meta = new Map<string, RunStepMeta>();
+  for (const [runId, runRows] of byRun) {
+    const summary = emptyStepSummary();
+    let promptSource: string | null = null;
+    const hasNativeTools = runRows.some(row => row.type === 'tool_started');
+    for (const row of runRows) {
+      if (row.type === 'tool_started') {
+        summary.steps++;
+        if (isCommandToolName(row.tool_name)) summary.commands++;
+        else summary.tools++;
+      } else if (row.type === 'tool_observation') {
+        if (String(row.observation_error ?? '') === 'true') summary.has_error = true;
+      } else if (row.type === 'model_request') {
+        summary.steps++;
+        if (modelStateIsError(row.model_state)) summary.has_error = true;
+        if (!promptSource) {
+          const source = typeof row.request_source === 'string' && row.request_source
+            ? row.request_source
+            : row.request_id ? `model_requests:${row.request_id}:request` : null;
+          if (source) promptSource = source;
+        }
+      } else if (row.type === 'role_run_event') {
+        const eventType = row.event_type === null || row.event_type === undefined ? null : String(row.event_type);
+        if (eventType === 'tool_call' && hasNativeTools) continue;
+        summary.steps++;
+        if (eventType === 'tool_call') {
+          if (isCommandToolName(row.event_name)) summary.commands++;
+          else if (row.event_name) summary.tools++;
+          if (String(row.event_status ?? '') === 'failed') summary.has_error = true;
+        }
+      } else if (['role_result', 'delivery_nominated', 'manager_direct_delivery', 'acceptance', 'acceptance_evaluated'].includes(String(row.type))) {
+        summary.steps++;
+      }
+    }
+    meta.set(runId, { summary, prompt_source: promptSource });
+  }
+  return meta;
+}
+
+async function loadRunStepRows(store: Store, taskId: string, runId: string): Promise<Row[]> {
+  const characters = () => store.pg.sql.unsafe('(' + historyBodyCharactersSql + ')');
+  return oldRows(await store.pg.sql`SELECT id,task_id,type,run_id,created_at,CASE WHEN ${characters()}<=65536 THEN data END AS data,
+      CASE WHEN ${characters()}>65536 THEN task_history_field(data,'call_id') END AS oversize_call_id,
+      CASE WHEN ${characters()}>65536 THEN task_history_field(data,'name') END AS oversize_name,
+      CASE WHEN ${characters()}>65536 THEN task_history_field(data,'observation_error')='true' END AS oversize_error,
+      CASE WHEN type='model_request' THEN task_history_field(data,'request_id') END AS model_request_id
+    FROM task_history WHERE task_id=${taskId} AND run_id=${runId}
+      AND type IN ('tool_started','tool_observation','role_run_event','model_request','role_result','delivery_nominated','manager_direct_delivery','acceptance','acceptance_evaluated')
+    ORDER BY id ASC`);
+}
+
+async function loadRunSteering(store: Store, taskId: string, run: Row): Promise<Json[]> {
+  const rows = oldRows(await store.pg.sql`SELECT id,type,data,run_id,created_at FROM task_history WHERE task_id=${taskId}
+    AND type IN ('live_steering','steering_delivered','steering_absorbed','steering_unacknowledged') ORDER BY id ASC`);
+  if (!rows.length) return [];
+  const runId = String(run.id);
+  const runRole = String(run.role ?? '');
+  const started = Date.parse(String(run.started_at ?? ''));
+  const ended = run.ended_at ? Date.parse(String(run.ended_at)) : Infinity;
+  const byId = new Map<string, any>();
+  const ensure = (id: string) => {
+    let item = byId.get(id);
+    if (!item) {
+      item = { guidance_id: id, instruction: '', actor: '', source: '', submitted_at: null, deliveries: [], absorbed: null, unacknowledged: null };
+      byId.set(id, item);
+    }
+    return item;
+  };
+  for (const row of rows) {
+    let data: any;
+    try { data = JSON.parse(String(row.data ?? '')); } catch { continue; }
+    const id = typeof data?.guidance_id === 'string' ? data.guidance_id : '';
+    if (!id) continue;
+    const item = ensure(id);
+    if (row.type === 'live_steering') {
+      if (typeof data.instruction === 'string') item.instruction = data.instruction;
+      if (typeof data.actor === 'string') item.actor = data.actor;
+      if (typeof data.source === 'string') item.source = data.source;
+      item.submitted_at = row.created_at ? String(row.created_at) : item.submitted_at;
+      item.submitted_run_id = row.run_id ? String(row.run_id) : null;
+    } else if (row.type === 'steering_delivered') {
+      item.deliveries.push({ attempt: Number(data.attempt) || 1, role: String(data.role ?? ''), mode: String(data.mode ?? ''),
+        run_id: row.run_id ? String(row.run_id) : null, at: row.created_at ? String(row.created_at) : null });
+    } else if (row.type === 'steering_absorbed') {
+      if (!item.absorbed) item.absorbed = { summary: String(data.summary ?? ''), role: String(data.role ?? ''),
+        run_id: row.run_id ? String(row.run_id) : null, at: row.created_at ? String(row.created_at) : null };
+    } else if (row.type === 'steering_unacknowledged') {
+      if (!item.unacknowledged) item.unacknowledged = { role: String(data.role ?? ''), attempts: Number(data.attempts) || 0,
+        run_id: row.run_id ? String(row.run_id) : null, at: row.created_at ? String(row.created_at) : null };
+    }
+  }
+  const out: Json[] = [];
+  for (const item of byId.values()) {
+    const deliveries = item.deliveries as any[];
+    const ownDeliveries = deliveries.filter(d => d.run_id === runId || (!d.run_id && d.role && d.role === runRole));
+    const absorbed = item.absorbed && (item.absorbed.run_id === runId || (!item.absorbed.run_id && item.absorbed.role === runRole)) ? item.absorbed : null;
+    const unacked = item.unacknowledged && (item.unacknowledged.run_id === runId || (!item.unacknowledged.run_id && item.unacknowledged.role === runRole)) ? item.unacknowledged : null;
+    const submittedAt = item.submitted_at ? Date.parse(String(item.submitted_at)) : NaN;
+    const pendingInWindow = !deliveries.length && !item.absorbed && !item.unacknowledged
+      && (item.submitted_run_id === runId || (!Number.isNaN(started) && !Number.isNaN(submittedAt) && submittedAt >= started - 500 && submittedAt <= ended + 500));
+    if (!ownDeliveries.length && !absorbed && !unacked && !pendingInWindow) continue;
+    const phases: any[] = [];
+    if (item.submitted_at) phases.push({ phase: 'submitted', at: item.submitted_at });
+    for (const delivery of ownDeliveries) {
+      phases.push({ phase: 'delivered', role: delivery.role || runRole || null, attempt: delivery.attempt, at: delivery.at });
+    }
+    if (absorbed) phases.push({ phase: 'absorbed', role: absorbed.role || runRole || null, at: absorbed.at, summary: absorbed.summary || null });
+    if (unacked) phases.push({ phase: 'unacknowledged', role: unacked.role || runRole || null, attempts: unacked.attempts, at: unacked.at });
+    const at = absorbed?.at ?? ownDeliveries.at(-1)?.at ?? item.submitted_at ?? null;
+    out.push({
+      guidance_id: item.guidance_id,
+      instruction: item.instruction,
+      actor: item.actor,
+      source: item.source,
+      status: absorbed ? 'absorbed' : unacked ? 'unacknowledged' : ownDeliveries.length ? 'delivered' : 'submitted',
+      role: absorbed?.role ?? ownDeliveries.at(-1)?.role ?? runRole ?? null,
+      summary: absorbed?.summary ?? null,
+      attempt: ownDeliveries.at(-1)?.attempt ?? null,
+      at,
+      phases,
+    });
+  }
+  out.sort((a: any, b: any) => (Date.parse(String(a.at ?? '')) || 0) - (Date.parse(String(b.at ?? '')) || 0));
+  return out;
 }
 
 const QA_DEFAULT_PASS_REASON = 'Lightweight gatekeeper QA passed.';
@@ -143,9 +408,11 @@ async function buildTaskFlow(
   origin: Row | null,
   logCounts: Map<string, number>,
   isDevRequest = false,
+  runStepMeta: Map<string, RunStepMeta> = new Map(),
 ): Promise<BuiltFlow> {
   const roleDefs = new Map(config.roles.map(r => [r.role_id, r]));
   const controllerRole = config.controller.role;
+  const controllerName = roleDefs.get(controllerRole)?.name || controllerRole;
   const activeWorkerRun = runs.find(r => r.status === 'running' && r.role !== controllerRole) ?? null;
 
   const resultByRun = new Map<string, any>();
@@ -212,6 +479,7 @@ async function buildTaskFlow(
   let devSeq = 0;
   const stages: { parallel: boolean; nodes: Record<string, any>[] }[] = [];
   const blocks: Record<string, any>[] = [];
+  const wakeSinceController: Record<string, any>[] = [];
 
   groups.forEach((group, groupIdx) => {
     const stageNum = groupIdx + 1;
@@ -332,6 +600,34 @@ async function buildTaskFlow(
         }
       }
 
+      let wakeForRun: { reason: string; source: string } | null = null;
+      if (kind === 'controller') {
+        const events = wakeSinceController.splice(0);
+        if (events.length) {
+          const parts = events.map(event => {
+            if (event.kind === 'evaluator') {
+              const verdictText = event.passed === false ? '未通过' : '通过';
+              return `独立 QA 验收${verdictText}：${event.summary || '未给出说明'}`;
+            }
+            return `${event.name || event.role} 交回结果：${event.summary || '未提供摘要'}${event.findingsCount ? `（${event.findingsCount} 项发现）` : ''}`;
+          });
+          wakeForRun = {
+            reason: clipText(parts.join('；'), 300) || '上一棒交回结果',
+            source: [...new Set(events.map(event => String(event.role || event.name || '')).filter(Boolean))].join('、'),
+          };
+        }
+      }
+      if (kind !== 'controller' && (resBody || acc)) {
+        wakeSinceController.push({
+          role,
+          name,
+          kind,
+          summary,
+          findingsCount: kind === 'evaluator' ? gaps.length : findings.length,
+          passed: evaluatorPassed,
+        });
+      }
+
       const startMs = Date.parse(String(run.started_at ?? ''));
       // When Manager is waiting on delegated child runs, show its planning lead-time up to the first child run rather than ticking alongside the worker.
       let endIso = run.ended_at ? String(run.ended_at) : null;
@@ -383,12 +679,16 @@ async function buildTaskFlow(
         reason_was_default: !evaluatorReason && typeof verdictSource.reason === 'string' && verdictSource.reason.trim() === QA_DEFAULT_PASS_REASON,
         method: typeof acc?.method === 'string' ? acc.method : null,
       } : null;
+      const stepMeta = runStepMeta.get(runId);
       const runInput = {
         role,
+        ...(handoff ? { dispatched_by: controllerName } : {}),
         purpose: clipText(handoff?.purpose, 300),
         refs: Array.isArray(handoff?.refs) ? handoff.refs.filter((ref: unknown) => typeof ref === 'string').slice(0, 20) : [],
         goal: contract && typeof contract.goal === 'string' ? clipText(contract.goal, 300) : clipText(task.summary, 300),
         ...(contract && Array.isArray(contract.criteria) ? { criteria: contract.criteria.slice(0, 10).map((item: unknown) => clipText(item, 200)).filter(Boolean) } : {}),
+        ...(wakeForRun ? { wake_reason: wakeForRun.reason, wake_source: wakeForRun.source } : {}),
+        ...(stepMeta?.prompt_source ? { prompt_source: stepMeta.prompt_source } : {}),
         ...(kind === 'evaluator' ? { candidate: evaluatorCandidate, checklist: gatekeeperChecklist } : {}),
       };
       const runOutput = {
@@ -423,8 +723,12 @@ async function buildTaskFlow(
         started_at: run.started_at,
         ended_at: run.ended_at ?? null,
         duration_ms: durationMs,
-        default_open: state === 'running',
+        default_open: true,
         log_count: logCounts.get(runId) ?? 0,
+        steps_summary: stepMeta?.summary ?? emptyStepSummary(),
+        steps_loaded: false,
+        prompt_source: stepMeta?.prompt_source ?? null,
+        raw_record: kind === 'evaluator' ? (acc ?? roleRes?.result ?? roleRes ?? null) : (roleRes?.result ?? roleRes ?? null),
       });
     });
 
@@ -615,6 +919,7 @@ async function buildHistoryStepsForRun(
   events: Row[],
   allowPrivate: boolean,
   _access?: MemoryAccess,
+  previews?: Map<string, { model: string | null; preview: string; truncated: boolean }>,
 ): Promise<Json[]> {
   const safe = (v: any) => traceClean(v);
   const steps: Json[] = [];
@@ -718,6 +1023,7 @@ async function buildHistoryStepsForRun(
         : requestId ? `model_requests:${requestId}:request` : null;
       const responseSource = typeof data.response_source === 'string' ? data.response_source
         : requestId ? `model_requests:${requestId}:response` : null;
+      const preview = allowPrivate ? previews?.get(requestId) : undefined;
       steps.push({
         id: `hist:${row.id}`,
         kind: 'model',
@@ -729,9 +1035,10 @@ async function buildHistoryStepsForRun(
         output_source: allowPrivate ? responseSource : null,
         input_omitted: true,
         output_omitted: true,
-        model: row.model_name ? String(row.model_name) : null,
+        model: row.model_name ? String(row.model_name) : (preview?.model ?? null),
         arguments: null,
         output: null,
+        ...(preview ? { output_preview: preview.preview, output_preview_truncated: preview.truncated } : {}),
         body_omitted: !allowPrivate,
       });
     } else if (row.type === 'role_run_event') {
@@ -812,6 +1119,34 @@ async function buildHistoryStepsForRun(
   return steps;
 }
 
+/** Builds one run's normalized execution steps, model-text previews and grouped steering records. */
+async function buildRunSteps(store: Store, repoId: string, run: Row, allowPrivate: boolean, access?: MemoryAccess): Promise<{ steps: Json[]; steering: Json[]; summary: RunStepSummary }> {
+  const taskId = String(run.task_id);
+  const runId = String(run.id);
+  const rows = await loadRunStepRows(store, taskId, runId);
+  const previews = await modelRequestViews(store, rows, allowPrivate);
+  const steps = await buildHistoryStepsForRun(store, repoId, runId, rows, allowPrivate, access, previews);
+  const steering = allowPrivate ? await loadRunSteering(store, taskId, run) : [];
+  return { steps, steering, summary: summarizeHistorySteps(steps) };
+}
+
+/** Per-run execution steps loaded on demand: no global recent-step limit applies across the task. */
+export async function taskRunSteps(store: Store, task: Record<string, any>, runId: string, access?: MemoryAccess): Promise<Json> {
+  const taskId = String(task.id);
+  const run = oldRows(await store.pg.sql`SELECT id,task_id,role,started_at,ended_at,status FROM task_runs WHERE id=${runId} AND task_id=${taskId}`)[0];
+  if (!run) return fail(404, 'task_run_not_found');
+  const allowPrivate = canReadPrivateRunEvents(access, String(task.repository_id));
+  const data = await buildRunSteps(store, String(task.repository_id), run as Row, allowPrivate, access);
+  return {
+    run_id: runId,
+    role: run.role ?? null,
+    steps_loaded: true,
+    history_steps: data.steps,
+    steering: data.steering,
+    steps_summary: data.summary,
+  };
+}
+
 /** Detailed role flow + per-role execution blocks (including non-`task_logs` harness steps) for `GET /api/tasks/:id/roles` & `GET /api/tasks/:id`. */
 export async function taskRoleTrace(store: Store, task: Record<string, any>, access?: MemoryAccess): Promise<{ role_flow: Json; role_runs: Json[] }> {
   const taskId = String(task.id);
@@ -828,26 +1163,6 @@ export async function taskRoleTrace(store: Store, task: Record<string, any>, acc
     FROM task_history WHERE task_id=${taskId}
     AND type IN ('role_result','role_handoff','delivery_nominated','manager_direct_delivery','manager_disposition','acceptance','acceptance_evaluated','candidate')
     ORDER BY id ASC`);
-  const characters = () => sql.unsafe('(' + historyBodyCharactersSql + ')');
-  const stepRows: Row[] = oldRows(await sql`SELECT id,task_id,type,run_id,created_at,CASE WHEN ${characters()}<=65536 THEN data END AS data,
-      CASE WHEN ${characters()}>65536 THEN task_history_field(data,'call_id') END AS oversize_call_id,
-      CASE WHEN ${characters()}>65536 THEN task_history_field(data,'name') END AS oversize_name,
-      CASE WHEN ${characters()}>65536 THEN task_history_field(data,'observation_error')='true' END AS oversize_error,
-      CASE WHEN type='model_request' THEN task_history_field(data,'request_id') END AS model_request_id
-    FROM task_history WHERE task_id=${taskId}
-    AND type IN ('tool_started','tool_observation','role_run_event','model_request')
-    ORDER BY id DESC LIMIT 500`);
-  stepRows.reverse();
-  // Model names come from the ledger rows the steps name.
-  const requestIds = [...new Set(stepRows.filter(row => row.model_request_id).map(row => String(row.model_request_id)))];
-  const modelNames = new Map<string, unknown>(requestIds.length
-    ? (await sql`SELECT id,model_name FROM model_requests WHERE id=ANY(${requestIds})`).map(row => [String(row.id), row.model_name])
-    : []);
-  for (const row of stepRows) {
-    if (row.type === 'model_request') row.model_name = row.model_request_id ? modelNames.get(String(row.model_request_id)) ?? null : null;
-    delete row.model_request_id;
-  }
-  const historyRows: Row[] = [...structural, ...stepRows].sort((a, b) => Number(a.id) - Number(b.id));
 
   const [origin = null] = await sql<Row[]>`SELECT task_id,source_kind,executor_role FROM task_origins WHERE task_id=${taskId}`;
 
@@ -858,29 +1173,31 @@ export async function taskRoleTrace(store: Store, task: Record<string, any>, acc
     }
   }
 
-  const { flow, blocks } = await buildTaskFlow(store, task, config, runs, snapshots, historyRows, origin, logCounts, (await developmentRequestIds(store, [task])).has(taskId));
+  const runStepMeta = await loadRunStepMetadata(store, taskId);
+  const { flow, blocks } = await buildTaskFlow(store, task, config, runs, snapshots, structural, origin, logCounts, (await developmentRequestIds(store, [task])).has(taskId), runStepMeta);
   const allowPrivate = canReadPrivateRunEvents(access, repoId);
-
-  const eventsByRun = new Map<string, Row[]>();
-  for (const row of historyRows) {
-    if (!row.run_id || row.type === 'candidate') continue;
-    const key = String(row.run_id);
-    const list = eventsByRun.get(key) ?? [];
-    list.push(row);
-    eventsByRun.set(key, list);
-  }
+  const runsById = new Map(runs.map(run => [String(run.id), run]));
 
   const safeFindings = (items: any[]) => traceClean(items);
   const role_runs: Json[] = [];
   for (const block of blocks) {
-    const runEvents = eventsByRun.get(String(block.run_id)) ?? [];
-    const historySteps = await buildHistoryStepsForRun(store, repoId, String(block.run_id), runEvents, allowPrivate, access);
+    const runId = String(block.run_id);
+    const run = runsById.get(runId);
+    // Completed runs load their steps per run on demand (GET /api/tasks/:id/runs/:runId/steps); the currently
+    // running run keeps its live steps in the detail payload so polling can append without extra requests.
+    let stepsData: { steps: Json[]; steering: Json[]; summary: RunStepSummary } | null = null;
+    if (run && run.status === 'running') stepsData = await buildRunSteps(store, repoId, run, allowPrivate, access);
+    const meta = runStepMeta.get(runId);
     role_runs.push({
       ...block,
       summary: block.summary ? traceClean(block.summary) : null,
       purpose: block.purpose ? traceClean(block.purpose) : null,
       findings: safeFindings(block.findings),
-      history_steps: historySteps,
+      history_steps: stepsData?.steps ?? [],
+      steering: stepsData?.steering ?? [],
+      steps_loaded: !!stepsData,
+      steps_summary: stepsData?.summary ?? meta?.summary ?? emptyStepSummary(),
+      prompt_source: meta?.prompt_source ?? null,
     });
   }
 

@@ -23,7 +23,7 @@ import { explainFailure } from '../agent/failures.js';
 import { rejectedArchiveState } from './delivery-audit.js';
 import { listBrowserEvidence } from '../browser/evidence.js';
 import { attachExternalLinks, externalLinkFacts } from '../tasks/external-links.js';
-import { taskRoleTrace } from '../roles/flow.js';
+import { taskRoleTrace, taskRunSteps } from '../roles/flow.js';
 import { readTaskProgress } from '../tasks/progress.js';
 import { readTaskDeliverySummary } from '../tasks/delivery-summary.js';
 import { taskEventSubscriptionsDetail } from '../tasks/event-subscriptions.js';
@@ -195,7 +195,7 @@ export async function queries(store: Store, user: Actor, url: URL): Promise<Json
   // The project-level run read model (#75): `/api/runs`, `/api/runs/:id` and `/api/runs/:id/events`.
   const runs = await runsApi(store, user, url);
   if (runs !== undefined) return runs;
-  const visibleTask = async (id: string) => (await sql`SELECT t.id FROM tasks t WHERE t.id = ${id} AND ${visible('t.repository_id')}`)[0];
+  const visibleTask = async (id: string) => (await sql`SELECT t.id,t.repository_id FROM tasks t WHERE t.id = ${id} AND ${visible('t.repository_id')}`)[0];
   const progress = /^\/api\/tasks\/([^/]+)\/progress$/.exec(path);
   if (progress) {
     const row = await visibleTask(progress[1]!);
@@ -212,6 +212,8 @@ export async function queries(store: Store, user: Actor, url: URL): Promise<Json
   }
   const relations=/^\/api\/tasks\/([^/]+)\/relations$/.exec(path);
   if(relations){const task=await visibleTask(relations[1]!);if(!task)fail(404,'task_not_found');const offset=Number(url.searchParams.get('offset')??0);if(!Number.isSafeInteger(offset)||offset<0)fail(400,'invalid_pagination');return await taskRelations(store,task!.id,offset);}
+  const runSteps=/^\/api\/tasks\/([^/]+)\/runs\/([^/]+)\/steps$/.exec(path);
+  if(runSteps){const row=await visibleTask(runSteps[1]!);if(!row)fail(404,'task_not_found');return await taskRunSteps(store,row!,decodeURIComponent(runSteps[2]!),user.context?{actor:user.context}:undefined) as any;}
   const trace=/^\/api\/tasks\/([^/]+)\/(events|runs|source|lineage)$/.exec(path);
   if(trace){const row=await visibleTask(trace[1]!);if(!row)fail(404,'task_not_found');return await taskTrace(store,trace[1]!,url,trace[2]!,user.context?{actor:user.context}:undefined) as any;}
   const task = /^\/api\/tasks\/([^/]+)(\/logs)?$/.exec(path);

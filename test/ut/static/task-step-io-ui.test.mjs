@@ -13,7 +13,7 @@ const flatten = (page, expression) => page.run(`(() => {
   return walk({ textContent: '', children: Array.isArray(nodes) ? nodes : [nodes] });
 })()`);
 const json = (page, expression) => JSON.parse(page.run(`JSON.stringify(${expression})`));
-const nodeText = node => [node.textContent, ...node.children.map(nodeText)].filter(Boolean).join('\n');
+const nodeText = node => [node.textContent, ...node.children.map(nodeText)].filter(Boolean).join('\\n');
 
 test('Pi Responses requests show only newly added entries for the next step and keep the full request expandable', () => {
   const page = consolePage();
@@ -302,109 +302,89 @@ test('QA default reason is not shown as the QA verdict, platform derived fields 
   assert.ok(!flatten(qaTimeline, `document.getElementById('role-runs-list')`).includes('Lightweight gatekeeper QA passed.'));
 });
 
-test('the role-run timeline hydrates incremental request steps, distinct captions and role input/output from real sources', async () => {
-  const firstRequest = {
-    model: 'gpt-5.4', input: [
-      { role: 'developer', content: [{ type: 'input_text', text: '你是开发。' }] },
-      { role: 'user', content: '请修复登录按钮。' },
-    ],
-  };
-  const secondRequest = {
-    model: 'gpt-5.4', input: [
-      ...firstRequest.input,
-      { type: 'function_call', call_id: 'call_1', name: 'read_file', arguments: '{"path":"src/login.ts"}' },
-      { type: 'function_call_output', call_id: 'call_1', output: 'first file body' },
-    ],
-  };
-  const firstResponse = { id: 'resp-1', model: 'gpt-5.4', content: '', thinking: 'HIDDEN', tool_calls: [{ id: 'call_1', name: 'read_file', arguments: '{"path":"src/login.ts"}' }], stop_reason: 'tool_use', usage: {} };
-  const secondResponse = { id: 'resp-2', model: 'gpt-5.4', content: '已完成修复。', thinking: '', tool_calls: [], stop_reason: 'completed', usage: {} };
+test('completed role runs show input/output by default and keep their execution record folded with a readable summary', async () => {
   const sources = {
-    'model_requests:r1:request': firstRequest,
-    'model_requests:r1:response': firstResponse,
-    'model_requests:r2:request': secondRequest,
-    'model_requests:r2:response': secondResponse,
+    'model_requests:r1:request': { input: [{ role: 'developer', content: '你是开发。' }, { role: 'user', content: '修复登录按钮' }] },
+    'model_requests:r1:response': { id: 'resp-1', model: 'gpt-5.4', content: '我先读取文件。完整输出补充。', thinking: 'HIDDEN', tool_calls: [], stop_reason: 'completed', usage: {} },
   };
   const page = loadConsole(['static/app.js', 'static/views.js'], (_method, path) => {
-    const marker = '/source?ref=';
-    const at = path.indexOf(marker);
-    if (at >= 0) {
-      const ref = decodeURIComponent(path.slice(at + marker.length));
+    if (path.includes('/source?ref=')) {
+      const ref = decodeURIComponent(path.slice(path.indexOf('/source?ref=') + '/source?ref='.length));
       return [200, { source: sources[ref] ?? { complete: false, missing_reason: 'not_captured_or_unavailable' } }];
     }
     return [200, {}];
   });
   page.run("scroller = node => node; taskMetricsCard = () => element('section','');");
+  const longResult = 'x'.repeat(700) + 'LONG-RESULT-END';
   const block = {
-    run_id: 'r-dev', index_label: '1', name: 'Dev', role: 'dev', kind: 'writer', state: 'succeeded', verdict_badge: '已交回候选',
-    summary: '已完成修复', findings: [], harness: 'pi', model: 'gpt-5.4', duration_ms: 1000, default_open: true,
+    run_id: 'r-dev', index_label: '1', name: 'Dev', role: 'dev', kind: 'writer', state: 'completed', verdict_badge: '已交回候选',
+    summary: '已完成修复', findings: [], harness: 'pi', model: 'gpt-5.4', duration_ms: 65000, default_open: false,
+    steps_loaded: true, steps_summary: { steps: 4, tools: 1, commands: 1, has_error: false },
     run_input: { role: 'dev', purpose: '修复登录按钮', refs: ['task_history:1'], goal: '修复登录按钮', criteria: ['按钮可用'] },
     run_output: {
-      summary: '已完成修复', findings: [{ description: '发现 A' }, '发现 B'],
+      summary: '已完成修复', findings: [{ description: '发现 A' }],
       candidate: { id: 'cand-1', revision: 2, artifacts: [{ kind: 'code', reference: 'candidate', version: 'tree' }] },
     },
+    prompt_source: 'model_requests:r1:request',
+    raw_record: { summary: '已完成修复' },
     history_steps: [
-      { id: 'h1', kind: 'model', tool: null, created_at: '2026-11-24T08:01:05Z', status: 'ok', input_source: 'model_requests:r1:request', output_source: 'model_requests:r1:response', model: 'gpt-5.4', arguments: null, output: null },
-      { id: 'h2', kind: 'model', tool: null, created_at: '2026-11-24T08:01:15Z', status: 'ok', input_source: 'model_requests:r2:request', output_source: 'model_requests:r2:response', model: 'gpt-5.4', arguments: null, output: null },
-      { id: 'h3', kind: 'role_result', tool: 'submit_role_result', created_at: '2026-11-24T08:01:20Z', status: 'ok', arguments: null, output: { summary: '已完成修复', findings: [{ description: '发现 A' }] } },
+      { id: 'm1', kind: 'model', tool: null, created_at: '2026-11-24T08:01:00Z', status: 'ok', input_source: 'model_requests:r1:request', output_source: 'model_requests:r1:response', model: 'gpt-5.4', output_preview: '我先读取文件。', output_preview_truncated: true },
+      { id: 't1', kind: 'tool', tool: 'read_file', created_at: '2026-11-24T08:01:02Z', status: 'ok', arguments: { path: 'src/login.ts' }, output: { content: 'file body' }, input_source: 'task_history:1', output_source: 'task_history:2' },
+      { id: 'm2', kind: 'model', tool: null, created_at: '2026-11-24T08:01:03Z', status: 'ok', input_source: 'model_requests:r2:request', output_source: 'model_requests:r2:response', model: 'gpt-5.4', output_preview: '已完成修复。', output_preview_truncated: false },
+      { id: 't2', kind: 'tool', tool: 'run_command', created_at: '2026-11-24T08:01:04Z', status: 'ok', arguments: { command: 'npm test' }, output: longResult, input_source: 'task_history:3', output_source: 'task_history:4' },
     ],
   };
   page.run(`globalThis.__runs = [${JSON.stringify(block)}]; renderRoleRunTimeline({ id: 't-render' }, [], __runs, document.getElementById('role-runs-list'));`);
-  await new Promise(resolve => setTimeout(resolve, 20));
   const container = page.$('role-runs-list');
   const outer = container.querySelector('details.role-run-fold');
   assert.ok(outer);
-  assert.equal(outer.open, true);
+  assert.equal(outer.open, true, 'completed runs are expanded by default so input/output are visible');
+  const io = outer.querySelector('.role-run-io');
+  assert.deepEqual([...io.children].map(child => child.className.split(' ').slice(-1)[0]), ['role-run-input', 'role-middle-fold', 'role-run-output']);
   const roleText = flatten(page, `document.getElementById('role-runs-list')`);
   for (const expected of ['本棒输入', '委派说明：修复登录按钮', '任务目标：修复登录按钮', '完整提示词', '本棒输出', '本棒结论：', '已完成修复', '发现 A', '候选：cand-1', '原始记录']) {
     assert.ok(roleText.includes(expected), expected);
   }
-  const steps = outer.querySelectorAll('details.step-fold');
-  assert.equal(steps.length, 3);
-  assert.match(steps[0].querySelector('.step-fold-caption').textContent, /模型请求 #1.*调用 read_file/);
-  assert.match(steps[1].querySelector('.step-fold-caption').textContent, /模型请求 #2.*已完成修复。/);
-  assert.equal(outer.querySelectorAll('details.step-raw-record').length, 1, 'one raw-record fold per role');
+  assert.equal(page.requests.filter(request => request.includes('/source?ref=')).length, 0, 'the initial view does not read sources');
 
-  // The first request does not repeat the full prompt inline; it points to 本棒输入 and keeps the request fold lazy.
-  steps[0].open = true;
-  steps[0].listeners.toggle[0]();
-  await new Promise(resolve => setTimeout(resolve, 20));
-  const firstInput = steps[0].querySelectorAll('.step-io-body')[0];
-  assert.match(nodeText(firstInput), /首轮完整提示词见本棒输入/);
-  assert.ok(!nodeText(firstInput).includes('你是开发。'));
-  assert.ok(!nodeText(firstInput).includes('请修复登录按钮。'));
-  const firstFullRequest = firstInput.querySelector('details.raw-request-fold');
-  assert.ok(firstFullRequest);
-  assert.ok(!firstFullRequest.open);
-  firstFullRequest.open = true;
-  firstFullRequest.listeners.toggle[0]();
-  assert.match(nodeText(firstFullRequest), /你是开发。/);
-  assert.match(nodeText(firstFullRequest), /请修复登录按钮。/);
+  const middle = outer.querySelector('details.role-middle-fold');
+  assert.ok(middle);
+  assert.equal(middle.open, false, '中间过程 is collapsed by default');
+  const middleSummary = nodeText(middle.querySelector('summary'));
+  assert.match(middleSummary, /中间过程/);
+  assert.match(middleSummary, /4 步/);
+  assert.match(middleSummary, /工具 1/);
+  assert.match(middleSummary, /命令 1/);
+  assert.match(middleSummary, /1m 5s/);
+  assert.match(middleSummary, /未出现错误/);
 
-  // Expand the second request: only the newly added tool call and returned result are direct entries.
-  steps[1].open = true;
-  steps[1].listeners.toggle[0]();
+  middle.open = true;
+  middle.listeners.toggle[0]();
+  assert.equal(page.requests.filter(request => request.includes('/source?ref=')).length, 0, 'expanding the middle process does not fetch each step source');
+  const middleText = nodeText(middle);
+  const atModel = middleText.indexOf('我先读取文件。');
+  const atCall = middleText.indexOf('read_file（读取文件）');
+  const atResult = middleText.indexOf('file body');
+  const atNextModel = middleText.indexOf('已完成修复。');
+  assert.ok(atModel >= 0 && atCall > atModel && atResult > atCall && atNextModel > atResult, middleText.slice(0, 400));
+  assert.match(middleText, /路径：src\/login\.ts/);
+  assert.match(middleText, /命令：npm test/);
+  assert.ok(!middleText.includes('"content": "file body"') && !middleText.includes('stop_reason'), 'only readable text is rendered');
+  const longFold = middle.querySelector('details.exec-result-fold');
+  assert.ok(longFold, 'long tool results are folded');
+  assert.equal(longFold.open, false);
+  assert.match(nodeText(longFold.querySelector('summary')), /查看结果全文/);
+  assert.ok(nodeText(longFold).includes('LONG-RESULT-END'));
+
+  const modelFold = middle.querySelector('details.exec-full-fold');
+  assert.ok(modelFold, 'model text keeps a full-text fold');
+  assert.equal(modelFold.open, false);
+  modelFold.open = true;
+  modelFold.listeners.toggle[0]();
   await new Promise(resolve => setTimeout(resolve, 20));
-  const inputBody = steps[1].querySelectorAll('.step-io-body')[0];
-  const direct = inputBody.querySelectorAll(':scope > .io-entry');
-  assert.equal(direct.length, 2);
-  assert.match(nodeText(direct[0]), /工具调用/);
-  assert.match(nodeText(direct[0]), /read_file（读取文件）/);
-  assert.match(nodeText(direct[0]), /src\/login\.ts/);
-  assert.match(nodeText(direct[1]), /工具返回/);
-  assert.match(nodeText(direct[1]), /first file body/);
-  assert.ok(nodeText(inputBody).includes('沿用前文，完整上下文见本棒输入。'));
-  const outputBody = steps[1].querySelectorAll('.step-io-body')[1];
-  assert.match(nodeText(outputBody), /已完成修复。/);
-  const fullRequest = inputBody.querySelector('details.raw-request-fold');
-  assert.ok(fullRequest);
-  assert.ok(!fullRequest.open);
-  assert.ok(!nodeText(fullRequest).includes('请修复登录按钮。'));
-  fullRequest.open = true;
-  fullRequest.listeners.toggle[0]();
-  assert.match(nodeText(fullRequest), /请修复登录按钮。/);
-  assert.equal(steps[2].querySelectorAll('details.step-raw-record').length, 0);
+  assert.match(nodeText(modelFold), /完整输出补充/);
+  assert.ok(!nodeText(modelFold).includes('HIDDEN'));
 });
-
 
 test('request captions include an ordinal so missing or identical responses stay distinguishable', () => {
   const page = consolePage();
@@ -421,172 +401,136 @@ test('request captions include an ordinal so missing or identical responses stay
   assert.match(missing2, /^模型请求 #2/);
 });
 
-test('role timeline polling keeps the source cache, reuses step folds and preserves loaded content', async () => {
-  const firstRequest = { model: 'gpt', input: [{ role: 'developer', content: '提示词' }, { role: 'user', content: '任务' }] };
-  const firstResponse = { id: 'r1', model: 'gpt', content: '第一次回复', thinking: '', tool_calls: [], stop_reason: 'completed', usage: {} };
-  const sources = {
-    'model_requests:r1:request': firstRequest,
-    'model_requests:r1:response': firstResponse,
-  };
+test('role timeline polling preserves open state and lazy-loads older run steps per run without step sources', async () => {
+  const sources = {};
+  const requested = [];
   const page = loadConsole(['static/app.js', 'static/views.js'], (_method, path) => {
-    const marker = '/source?ref=';
-    const at = path.indexOf(marker);
-    if (at >= 0) {
-      const ref = decodeURIComponent(path.slice(at + marker.length));
+    requested.push(path);
+    if (path === '/api/tasks/t-old/runs/run-old/steps') {
+      return [200, {
+        run_id: 'run-old', steps_loaded: true,
+        steps_summary: { steps: 2, tools: 1, commands: 0, has_error: false },
+        history_steps: [
+          { id: 'old-m1', kind: 'model', tool: null, created_at: '2026-11-24T07:59:00Z', status: 'ok', input_source: 'model_requests:old:request', output_source: 'model_requests:old:response', model: 'gpt', output_preview: '较早一棒的模型文字。', output_preview_truncated: false },
+          { id: 'old-t1', kind: 'tool', tool: 'read_file', created_at: '2026-11-24T07:59:02Z', status: 'ok', arguments: { path: 'src/old.ts' }, output: { content: 'old file body' }, input_source: 'task_history:1', output_source: 'task_history:2' },
+        ],
+        steering: [
+          { guidance_id: 'g1', instruction: '先补回归测试', actor: 'u-1', source: 'console', status: 'absorbed', summary: '调整摘要：先补测试', at: '2026-11-24T07:59:03Z',
+            phases: [{ phase: 'submitted', at: '2026-11-24T07:58:00Z' }, { phase: 'delivered', role: 'dev', attempt: 1, at: '2026-11-24T07:59:03Z' }, { phase: 'absorbed', role: 'dev', at: '2026-11-24T07:59:04Z', summary: '调整摘要：先补测试' }] },
+        ],
+      }];
+    }
+    if (path.includes('/source?ref=')) {
+      const ref = decodeURIComponent(path.slice(path.indexOf('/source?ref=') + '/source?ref='.length));
       return [200, { source: sources[ref] ?? { complete: false, missing_reason: 'not_captured_or_unavailable' } }];
     }
     return [200, {}];
   });
   page.run("scroller = node => node; taskMetricsCard = () => element('section','');");
+  const clientLogs = [
+    { id: 'l1', task_id: 't-old', created_at: '2026-11-24T07:58:00Z', content: JSON.stringify({ type: 'steering', phase: 'submitted', guidance_id: 'g1', instruction: '先补回归测试', actor: 'u-1', source: 'console' }) },
+    { id: 'l2', task_id: 't-old', created_at: '2026-11-24T07:59:04Z', content: JSON.stringify({ type: 'steering', phase: 'absorbed', guidance_id: 'g1', instruction: '先补回归测试', summary: '调整摘要：先补测试', actor: 'role:dev', source: 'executing_role_reply' }) },
+  ];
   const block = {
-    run_id: 'r-poll', index_label: '1', name: 'Dev', role: 'dev', kind: 'writer', state: 'running', verdict_badge: '正在执行',
-    summary: '处理中', findings: [], harness: 'pi', model: 'gpt', duration_ms: 1000, default_open: true,
-    run_input: { role: 'dev', purpose: '修复', refs: [], goal: '修复按钮' },
-    run_output: { summary: '处理中', findings: [] },
-    history_steps: [{ id: 'p1', kind: 'model', tool: null, created_at: '2026-11-24T08:01:05Z', status: 'ok', input_source: 'model_requests:r1:request', output_source: 'model_requests:r1:response', model: 'gpt', arguments: null, output: null }],
+    run_id: 'run-old', index_label: '1', name: 'Dev', role: 'dev', kind: 'writer', state: 'completed', verdict_badge: '已交回候选',
+    summary: '较早完成', findings: [], harness: 'pi', model: 'gpt', duration_ms: 120000,
+    run_input: { role: 'dev', purpose: '修复旧问题', refs: [], goal: '修复旧问题' },
+    run_output: { summary: '较早完成', findings: [] },
+    prompt_source: 'model_requests:old:request',
+    history_steps: [], steps_loaded: false,
+    steps_summary: { steps: 2, tools: 1, commands: 0, has_error: false },
   };
-  page.run(`globalThis.__runs = [${JSON.stringify(block)}]; renderRoleRunTimeline({ id: 't-poll' }, [], __runs, document.getElementById('role-runs-list'));`);
-  await new Promise(resolve => setTimeout(resolve, 20));
+  page.run(`globalThis.__runs = [${JSON.stringify(block)}]; renderRoleRunTimeline({ id: 't-old' }, ${JSON.stringify(clientLogs)}, __runs, document.getElementById('role-runs-list'));`);
+  await new Promise(resolve => setTimeout(resolve, 10));
   const outer = page.$('role-runs-list').querySelector('details.role-run-fold');
-  const stepList = outer.querySelector('.role-step-list');
-  assert.equal(stepList.tagName, 'OL');
-  assert.equal(stepList.children[0].tagName, 'LI');
-  assert.ok(stepList.children[0].classList.contains('role-step-item'));
-  const step = outer.querySelector('details.step-fold');
-  assert.equal(stepList.children[0].children[0], step);
-  step.open = true;
-  step.listeners.toggle[0]();
-  await new Promise(resolve => setTimeout(resolve, 20));
-  const loadedText = nodeText(step.querySelectorAll('.step-io-body')[1]);
-  assert.match(loadedText, /第一次回复/);
-  const sourceReads = page.requests.filter(request => request.includes('/source?ref=')).length;
-  assert.ok(sourceReads >= 2);
+  assert.equal(outer.open, true);
+  const roleText = flatten(page, `document.getElementById('role-runs-list')`);
+  for (const expected of ['本棒输入', '完整提示词', '本棒输出', '中间过程', '2 步', '工具 1']) assert.ok(roleText.includes(expected), expected);
+  assert.ok(!roleText.includes('较早一棒的模型文字。'), 'older run steps are not in the list payload');
+  const middle = outer.querySelector('details.role-middle-fold');
+  assert.equal(middle.open, false);
+  assert.equal(requested.filter(path => path.includes('/runs/run-old/steps')).length, 0);
 
-  const cmd = page.$('timeline-command');
-  assert.equal(cmd.parentElement, outer.querySelector('.role-run-body'));
-  const promptFold = outer.querySelector('details.role-run-prompt-fold');
-  assert.ok(promptFold);
-  promptFold.open = true;
-  promptFold.listeners.toggle[0]();
+  middle.open = true;
+  middle.listeners.toggle[0]();
   await new Promise(resolve => setTimeout(resolve, 20));
-  assert.match(nodeText(promptFold), /提示词/);
-  page.run(`globalThis.__outer = document.getElementById('role-runs-list').querySelector('details.role-run-fold');
-    globalThis.__body = __outer.querySelector('.role-run-body');
-    globalThis.__summary = __outer.querySelector('summary');
-    globalThis.__step = __outer.querySelector('details.step-fold');
-    globalThis.__firstWrapper = __step.parentElement;
-    globalThis.__stepSummary = __step.querySelector('summary');
-    globalThis.__stepSummary.focus();
-    globalThis.__inputBox = __outer.querySelector('.role-run-input');
-    globalThis.__promptFold = __inputBox.querySelector('details.role-run-prompt-fold');
-    globalThis.__promptBody = __promptFold.querySelector('.role-run-prompt-body');
-    globalThis.__cmd = document.getElementById('timeline-command');
-    globalThis.__replace = { body: 0, summary: 0 };
-    const originalBodyReplace = __body.replaceChildren.bind(__body);
-    __body.replaceChildren = (...nodes) => { __replace.body++; return originalBodyReplace(...nodes); };
-    const originalSummaryReplace = __summary.replaceWith.bind(__summary);
-    __summary.replaceWith = (...nodes) => { __replace.summary++; return originalSummaryReplace(...nodes); };
-    __body.scrollTop = 37;
-    __step.querySelector('.step-fold-body').scrollTop = 53;
-    __inputBox.scrollTop = 17;
-    __promptBody.scrollTop = 29;
-    __cmd.scrollTop = 71;
-    __runs[0].duration_ms = 4000;
-    renderRoleRunTimeline({ id: 't-poll' }, [], __runs, document.getElementById('role-runs-list'));`);
-  await new Promise(resolve => setTimeout(resolve, 20));
-  assert.deepEqual(json(page, '__replace'), { body: 0, summary: 0 }, 'a duration-only poll does not replace the body or summary');
-  assert.equal(page.run(`__outer.querySelector('summary') === __summary`), true);
-  assert.match(flatten(page, `__summary`), /4s/);
-  assert.equal(page.run(`__outer.querySelector('.role-run-body') === __body`), true);
-  assert.equal(page.run(`__body.scrollTop`), 37);
-  assert.equal(page.run(`__step.querySelector('.step-fold-body').scrollTop`), 53);
-  assert.equal(page.run(`__step === __outer.querySelector('details.step-fold')`), true);
-  assert.equal(page.run(`__cmd.parentElement === __body && __cmd.scrollTop === 71`), true, 'the live command panel stays in place');
-
-  page.run(`__runs[0].summary = '处理中（更新）';
-    __runs[0].run_output = { summary: '处理中（更新）', findings: [{ description: '新发现' }] };
-    renderRoleRunTimeline({ id: 't-poll' }, [], __runs, document.getElementById('role-runs-list'));`);
-  await new Promise(resolve => setTimeout(resolve, 20));
-  const again = page.$('role-runs-list').querySelector('details.role-run-fold');
-  const stepAgain = again.querySelector('details.step-fold');
-  assert.equal(page.run(`__step === document.getElementById('role-runs-list').querySelector('details.role-run-fold details.step-fold')`), true, 'the open step fold is reused');
-  assert.equal(page.run(`__replace.body`), 0, 'updating role IO replaces only the changed IO section, not the whole body');
-  assert.equal(page.run(`__replace.summary`), 0, 'summary text changes update in place');
-  assert.equal(page.run(`__outer.querySelector('summary') === __summary`), true);
-  assert.match(flatten(page, `__summary`), /处理中（更新）/);
-  assert.equal(page.run(`__outer.querySelector('.role-run-input') === __inputBox`), true, 'unchanged input section and open prompt fold stay in place');
-  assert.equal(page.run(`__inputBox.querySelector('details.role-run-prompt-fold') === __promptFold && __promptFold.open`), true);
-  assert.match(nodeText(page.run(`__promptFold`)), /提示词/);
-  assert.equal(page.run(`__inputBox.scrollTop === 17 && __promptBody.scrollTop === 29`), true);
-  assert.equal(stepAgain.open, true);
-  assert.match(nodeText(stepAgain.querySelectorAll('.step-io-body')[1]), /第一次回复/);
-  assert.match(flatten(page, `document.getElementById('role-runs-list')`), /新发现/);
-  assert.equal(page.run(`__cmd.parentElement === __body && __cmd.scrollTop === 71`), true);
-  assert.equal(page.requests.filter(request => request.includes('/source?ref=')).length, sourceReads, 'polling does not refetch cached sources');
-
-  // A new step and summary count change keep existing step/list nodes (and focus/scroll) in place.
-  page.run(`__runs[0].summary = '处理中（新增步骤）';
-    __runs[0].run_output = { summary: '处理中（新增步骤）', findings: [{ description: '新发现' }] };
-    __runs[0].history_steps.push({ id: 'p2', kind: 'model', tool: null, created_at: '2026-11-24T08:01:15Z', status: 'ok', input_source: 'model_requests:r2:request', output_source: 'model_requests:r2:response', model: 'gpt', arguments: null, output: null });
-    renderRoleRunTimeline({ id: 't-poll' }, [], __runs, document.getElementById('role-runs-list'));`);
-  await new Promise(resolve => setTimeout(resolve, 20));
-  assert.equal(page.run(`__outer.querySelector('summary') === __summary`), true);
-  assert.match(flatten(page, `__summary`), /2 步/);
-  assert.match(flatten(page, `__summary`), /处理中（新增步骤）/);
-  assert.equal(page.run(`__replace.summary`), 0);
-  const listAfter = page.$('role-runs-list').querySelector('.role-step-list');
-  assert.equal(listAfter.children.length, 2);
-  assert.equal(page.run(`__firstWrapper === document.getElementById('role-runs-list').querySelector('.role-step-list').children[0]`), true, 'the existing li wrapper stays in place');
-  assert.equal(page.run(`__step === __firstWrapper.children[0]`), true, 'the existing step details stays in place');
-  assert.equal(page.run(`document.getElementById('role-runs-list').querySelector('.role-step-list').children[1].children[0].dataset.stepKey`), 'p2');
-  assert.equal(page.run(`__stepSummary.ownerFocus`), true, 'focus on the existing step summary is retained');
-  assert.equal(page.run(`__step.querySelector('.step-fold-body').scrollTop === 53 && __body.scrollTop === 37`), true);
-  assert.equal(page.run(`__cmd.parentElement === __body && __cmd.scrollTop === 71`), true);
+  const fetched = page.$('role-runs-list').querySelector('details.role-middle-fold');
+  assert.equal(requested.filter(path => path.includes('/runs/run-old/steps')).length, 1, 'opening the middle process loads the run steps once');
+  assert.equal(fetched.open, true);
+  const text = nodeText(fetched);
+  for (const expected of ['较早一棒的模型文字。', 'read_file（读取文件）', 'src/old.ts', 'old file body', '用户消息', '运行中指导', '先补回归测试', '已投递', '已吸收', '调整摘要：先补测试']) {
+    assert.ok(text.includes(expected), expected);
+  }
+  assert.equal(requested.filter(path => path.includes('/source?ref=')).length, 0, 'required steps carry previews, results and steering without /source');
+  // A later poll with the same completed block reuses cached steps and preserves the open state.
+  page.run(`renderRoleRunTimeline({ id: 't-old' }, ${JSON.stringify(clientLogs)}, __runs, document.getElementById('role-runs-list'));`);
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(page.$('role-runs-list').querySelector('details.role-middle-fold').open, true);
+  assert.equal(requested.filter(path => path.includes('/runs/run-old/steps')).length, 1);
 });
 
-test('a later request with an unreadable previous source shows its own entries instead of the first-request note', async () => {
-  const secondRequest = {
-    model: 'gpt', input: [
-      { role: 'developer', content: '提示词' },
-      { role: 'user', content: '任务' },
-      { type: 'function_call', call_id: 'call_1', name: 'read_file', arguments: '{"path":"src/a.ts"}' },
-      { type: 'function_call_output', call_id: 'call_1', output: '新增工具结果' },
-    ],
+test('role inputs carry the manager wake reason while worker delegation and QA candidate/checklist stay readable', () => {
+  const page = consolePage();
+  const manager = {
+    run_id: 'mgr-2', index_label: '3', name: 'Manager', state: 'running', findings: [],
+    run_input: {
+      role: 'manager', purpose: null, refs: [], goal: '修复登录按钮',
+      wake_reason: 'dev 交回结果：已完成修复；独立 QA 验收退回：缺少回归测试', wake_source: 'dev、qa',
+    },
+    run_output: { summary: '处理中', findings: [] },
   };
-  const secondResponse = { id: 'r2', model: 'gpt', content: '完成', thinking: '', tool_calls: [], stop_reason: 'completed', usage: {} };
-  const sources = { 'model_requests:r1:request': { complete: false, missing_reason: 'not_captured_or_unavailable' }, 'model_requests:r2:request': secondRequest, 'model_requests:r2:response': secondResponse };
-  const page = loadConsole(['static/app.js', 'static/views.js'], (_method, path) => {
-    const marker = '/source?ref=';
-    const at = path.indexOf(marker);
-    if (at >= 0) {
-      const ref = decodeURIComponent(path.slice(at + marker.length));
-      return [200, { source: sources[ref] ?? { complete: false, missing_reason: 'not_captured_or_unavailable' } }];
-    }
-    return [200, {}];
-  });
-  page.run("scroller = node => node; taskMetricsCard = () => element('section','');");
+  const managerText = page.run(`(() => {
+    const node = buildRoleRunIoNodes({ id: 't' }, ${JSON.stringify(manager)}, [], async () => ({ complete: false, text: 'x' }));
+    const walk = n => typeof n === 'string' ? n : [n.textContent, ...n.children.map(walk)].filter(Boolean).join('\\n');
+    return walk(node);
+  })()`);
+  assert.match(managerText, /唤醒原因：dev 交回结果：已完成修复；独立 QA 验收退回：缺少回归测试/);
+
+  const worker = {
+    run_id: 'dev-1', index_label: '1', name: 'Dev', state: 'running', findings: [],
+    run_input: { role: 'dev', purpose: '修复登录按钮并补测试', refs: ['task_history:9'], goal: '修复登录按钮' },
+    run_output: { summary: '处理中', findings: [] },
+  };
+  const workerText = page.run(`(() => {
+    const node = buildRoleRunIoNodes({ id: 't' }, ${JSON.stringify(worker)}, [], async () => ({ complete: false, text: 'x' }));
+    const walk = n => typeof n === 'string' ? n : [n.textContent, ...n.children.map(walk)].filter(Boolean).join('\\n');
+    return walk(node);
+  })()`);
+  assert.match(workerText, /委派说明：修复登录按钮并补测试/);
+  assert.match(workerText, /参考记录：task_history:9/);
+
+  const qa = {
+    run_id: 'qa-1', index_label: '2', name: 'Independent QA', state: 'completed', findings: [],
+    run_input: { role: 'qa', purpose: null, refs: [], goal: '修复登录按钮', candidate: { id: 'cand-123', revision: 2, artifacts: [] }, checklist: ['1. Missing tests'] },
+    run_output: { summary: 'QA 判定通过，未给出说明', findings: [], verdict: { pass: true, outcome: 'pass', issues: [], reason: null, reason_was_default: true } },
+  };
+  const qaText = page.run(`(() => {
+    const node = buildRoleRunIoNodes({ id: 't' }, ${JSON.stringify(qa)}, [], async () => ({ complete: false, text: 'x' }));
+    const walk = n => typeof n === 'string' ? n : [n.textContent, ...n.children.map(walk)].filter(Boolean).join('\\n');
+    return walk(node);
+  })()`);
+  for (const expected of ['候选：cand-123 · 修订 2', '检查清单：', 'Missing tests', 'QA 判定通过，未给出说明']) assert.ok(qaText.includes(expected), expected);
+});
+
+test('execution errors mark the middle summary and expand a failed result automatically', () => {
+  const page = consolePage();
   const block = {
-    run_id: 'r-missing-prev', index_label: '1', name: 'Dev', role: 'dev', kind: 'writer', state: 'completed', verdict_badge: '已完成',
-    summary: '完成', findings: [], harness: 'pi', model: 'gpt', duration_ms: 1000, default_open: true,
-    run_input: { role: 'dev', purpose: null, refs: [], goal: '任务' }, run_output: { summary: '完成', findings: [] },
+    run_id: 'r-err', index_label: '1', name: 'Dev', state: 'failed', verdict_badge: '中断',
+    summary: null, findings: [], harness: 'pi', model: 'gpt', duration_ms: 13000,
+    run_input: { role: 'dev', purpose: null, refs: [], goal: '修复' },
+    run_output: { summary: null, findings: [] },
+    steps_loaded: true,
     history_steps: [
-      { id: 'm1', kind: 'model', tool: null, created_at: '2026-11-24T08:01:00Z', status: 'ok', input_source: 'model_requests:r1:request', output_source: 'model_requests:r1:response', model: 'gpt', arguments: null, output: null },
-      { id: 'm2', kind: 'model', tool: null, created_at: '2026-11-24T08:01:10Z', status: 'ok', input_source: 'model_requests:r2:request', output_source: 'model_requests:r2:response', model: 'gpt', arguments: null, output: null },
+      { id: 'bad', kind: 'tool', tool: 'run_command', created_at: '2026-11-24T08:01:00Z', status: 'error', arguments: { command: 'npm test' }, output: { error: 'boom', output: 'E'.repeat(700) }, input_source: 'task_history:1', output_source: 'task_history:2' },
     ],
   };
-  page.run(`globalThis.__runs = [${JSON.stringify(block)}]; renderRoleRunTimeline({ id: 't-missing-prev' }, [], __runs, document.getElementById('role-runs-list'));`);
-  await new Promise(resolve => setTimeout(resolve, 20));
-  const steps = page.$('role-runs-list').querySelectorAll('details.step-fold');
-  steps[1].open = true;
-  steps[1].listeners.toggle[0]();
-  await new Promise(resolve => setTimeout(resolve, 20));
-  const input = steps[1].querySelectorAll('.step-io-body')[0];
-  assert.match(nodeText(input), /上一条请求记录不可读/);
-  assert.ok(!nodeText(input).includes('首轮完整提示词见本棒输入'));
-  const direct = input.querySelectorAll(':scope > .io-entry');
-  assert.equal(direct.length, 4);
-  assert.match(nodeText(direct[2]), /read_file（读取文件）/);
-  assert.match(nodeText(direct[3]), /新增工具结果/);
+  page.run(`globalThis.__runs = [${JSON.stringify(block)}]; renderRoleRunTimeline({ id: 't-err' }, [], __runs, document.getElementById('role-runs-list'));`);
+  const middle = page.$('role-runs-list').querySelector('details.role-middle-fold');
+  assert.equal(middle.open, false);
+  assert.match(nodeText(middle.querySelector('summary')), /出现过错误/);
+  const failed = middle.querySelector('details.exec-result-fold');
+  assert.ok(failed);
+  assert.equal(failed.open, true, 'a failed step result opens automatically');
 });
 
 test('a running role gains 本棒输入 完整提示词 when its first model request arrives', async () => {
