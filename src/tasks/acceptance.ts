@@ -197,7 +197,7 @@ export async function deterministicCandidateIssues(store: Store, task: Row, work
   return [...new Set(issues)];
 }
 
-const gatekeeperChecklist = [
+export const gatekeeperChecklist = [
   '1. Missing tests: Did a code behavior change or bug fix unintentionally omit or skip regression tests?',
   '2. Obvious mistakes: Did the candidate modify the wrong target, leave obvious syntax/logic/debug errors, or fail to answer the requested goal?',
   '3. Data safety: Does the diff, review or report leak credentials, tokens or private internal paths/data?',

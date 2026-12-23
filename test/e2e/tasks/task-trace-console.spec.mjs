@@ -115,11 +115,30 @@ test.describe('task-step-io', () => {
     );
     await seed(h.store, "INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,ended_at,status,context_snapshot,config_snapshot,role,harness) VALUES('run-io','t-io','execution',1,1,'2026-11-24T08:00:05Z','2026-11-24T08:09:00Z','succeeded','{}','{}','dev','pi')",
     );
+    const baseInput = [
+      { role: 'developer', content: [{ type: 'input_text', text: '你是开发。' }] },
+      { role: 'user', content: '请修复登录按钮。' },
+    ];
+    const responsesRequest = input => JSON.stringify({ model: 'gpt-5.4', stream: true, input });
+    const summaryResponse = (id, content, toolCalls = []) => JSON.stringify({
+      id, model: 'gpt-5.4', content, thinking: 'SECRET_THINKING', tool_calls: toolCalls,
+      stop_reason: toolCalls.length ? 'tool_use' : 'completed', usage: { input_tokens: 10, output_tokens: 2, cached_input_tokens: null },
+    });
     await seed(h.store,
       `INSERT INTO model_requests(id,task_id,repository_id,request_id,model_id,model_name,requested_at,finished_at,http_status,state,request_snapshot,response_snapshot)
        VALUES('mr-1','t-io','101','req-1','model-1','gpt-5.4','2026-11-24T08:01:00Z','2026-11-24T08:01:05Z',200,'received',?,?)`,
-      JSON.stringify({ model: 'gpt-5.4', messages: [{ role: 'system', content: '你是开发。' }, { role: 'user', content: '请修复登录按钮。' }] }),
-      JSON.stringify({ choices: [{ message: { content: '已完成修复。' } }] }),
+      responsesRequest(baseInput),
+      summaryResponse('resp-1', '', [{ id: 'call_1', name: 'read_file', arguments: JSON.stringify({ path: 'src/login.ts' }) }]),
+    );
+    await seed(h.store,
+      `INSERT INTO model_requests(id,task_id,repository_id,request_id,model_id,model_name,requested_at,finished_at,http_status,state,request_snapshot,response_snapshot)
+       VALUES('mr-2','t-io','101','req-2','model-1','gpt-5.4','2026-11-24T08:01:10Z','2026-11-24T08:01:15Z',200,'received',?,?)`,
+      responsesRequest([
+        ...baseInput,
+        { type: 'function_call', call_id: 'call_1', name: 'read_file', arguments: JSON.stringify({ path: 'src/login.ts' }) },
+        { type: 'function_call_output', call_id: 'call_1', output: 'first file body' },
+      ]),
+      summaryResponse('resp-2', '已完成修复。'),
     );
     const insHist = { run: async (task_id, type, data, created_at, run_id, actor) => ({ lastInsertRowid: Number((await h.store.pg.sql`INSERT INTO task_history (task_id, type, data, created_at, run_id, actor)
       VALUES (${task_id}, ${type}, ${data}, ${created_at}, ${run_id}, ${actor}) RETURNING id`)[0].id) }) };
@@ -131,6 +150,10 @@ test.describe('task-step-io', () => {
       request_id: 'mr-1', state: 'received', http_status: 200,
       request_source: 'model_requests:mr-1:request', response_source: 'model_requests:mr-1:response',
     }), '2026-11-24T08:01:05Z', 'run-io', 'framework');
+    await insHist.run('t-io', 'model_request', JSON.stringify({
+      request_id: 'mr-2', state: 'received', http_status: 200,
+      request_source: 'model_requests:mr-2:request', response_source: 'model_requests:mr-2:response',
+    }), '2026-11-24T08:01:15Z', 'run-io', 'framework');
     // A request whose body was never captured: the expanded step must say why instead of calling JSON the full text.
     await seed(h.store,
       `INSERT INTO model_requests(id,task_id,repository_id,request_id,model_id,model_name,requested_at,finished_at,http_status,state,request_snapshot,response_snapshot)
@@ -174,17 +197,45 @@ test.describe('task-step-io', () => {
       await expect(runs).toHaveCount(1);
       await runs.locator('summary').first().click();
       const steps = runs.locator('details.step-fold');
-      await expect(steps).toHaveCount(6);
+      await expect(steps).toHaveCount(7);
       for (const step of await steps.all()) expect(await step.evaluate(el => el.open)).toBe(false);
 
+      // Request titles are distinguishable by the response's tool call or visible text.
+      const requests = steps.filter({ hasText: '模型请求' });
+      await expect(requests).toHaveCount(4);
+      await expect(requests.nth(0)).toContainText('调用 read_file');
+      await expect(requests.nth(1)).toContainText('已完成修复。');
+
       // The recorded request pair is one step whose expanded body separates the prompt from the answer.
-      const request = steps.filter({ hasText: '模型请求' }).first();
+      const request = requests.nth(0);
       await expect(request).not.toContainText('请修复登录按钮。');
       await request.locator('summary').click();
       await expect(request).toContainText('这一步的输入');
       await expect(request).toContainText('这一步的输出');
+      await expect(request).toContainText('系统提示');
       await expect(request).toContainText('请修复登录按钮。');
-      await expect(request).toContainText('已完成修复。');
+      await expect(request).toContainText('未输出文字，调用了 read_file');
+      await expect(request).toContainText('src/login.ts');
+      await expect(request).not.toContainText('SECRET_THINKING');
+      await expect(request).not.toContainText('stop_reason');
+
+      // The next request only shows the newly added tool call and its result; the full request stays expandable.
+      const secondRequest = requests.nth(1);
+      await secondRequest.locator('summary').click();
+      const secondInput = secondRequest.locator('.step-io-block').first();
+      await expect(secondInput).toContainText('沿用前文，完整上下文见本棒输入。');
+      const directEntries = secondInput.locator('.step-io-body > .io-entry');
+      await expect(directEntries).toHaveCount(2);
+      await expect(directEntries.nth(0)).toContainText('工具调用');
+      await expect(directEntries.nth(0)).toContainText('read_file（读取文件）');
+      await expect(directEntries.nth(0)).toContainText('src/login.ts');
+      await expect(directEntries.nth(1)).toContainText('工具返回');
+      await expect(directEntries.nth(1)).toContainText('first file body');
+      const fullRequest = secondInput.locator('details.raw-request-fold');
+      await expect(fullRequest).not.toHaveAttribute('open', '');
+      await fullRequest.locator('summary').click();
+      await expect(fullRequest).toContainText('请修复登录按钮。');
+      await expect(secondRequest).toContainText('已完成修复。');
 
       // A model message without a recorded request says so instead of showing an empty output.
       const message = steps.filter({ hasText: '模型消息' });
@@ -194,9 +245,7 @@ test.describe('task-step-io', () => {
       await expect(message).toContainText('LONG-END');
 
       // A request whose body was never captured says so; JSON that merely records the gap is not the full text.
-      const requests = steps.filter({ hasText: '模型请求' });
-      await expect(requests).toHaveCount(3);
-      const uncaptured = requests.nth(1);
+      const uncaptured = requests.nth(2);
       await uncaptured.locator('summary').click();
       await expect(uncaptured).toContainText('这一步的输入');
       // Wait for the on-demand read to land: either the note or the missing-reason line appears at that point.
@@ -206,7 +255,7 @@ test.describe('task-step-io', () => {
       await expect(uncaptured).toContainText('这一步没有留下全文记录');
 
       // A record kept up to the capture limit says so and still shows the preview it kept.
-      const previewed = requests.nth(2);
+      const previewed = requests.nth(3);
       await previewed.locator('summary').click();
       await expect(previewed.locator('.step-io-missing').first()).toBeVisible();
       await expect(previewed).toContainText('原始记录超过捕获上限');
@@ -214,7 +263,7 @@ test.describe('task-step-io', () => {
       await expect(previewed).not.toContainText('以上是留下的全文。');
 
       // Two read_file steps with the same title keep their own bodies.
-      const reads = steps.filter({ hasText: '读取文件' });
+      const reads = steps.filter({ hasText: '读取文件：src/login.ts' });
       await expect(reads).toHaveCount(2);
       await reads.nth(0).locator('summary').click();
       await expect(reads.nth(0)).toContainText('first file body');

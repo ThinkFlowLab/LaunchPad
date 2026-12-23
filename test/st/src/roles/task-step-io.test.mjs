@@ -12,11 +12,30 @@ async function fixture(t) {
   );
   await seed(h.store, "INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,ended_at,status,context_snapshot,config_snapshot,role,harness) VALUES('run-io','t-io','execution',1,1,'2026-11-24T08:00:05Z','2026-11-24T08:09:00Z','succeeded','{}','{}','dev','pi')",
   );
+  const baseInput = [
+    { role: 'developer', content: [{ type: 'input_text', text: '你是开发。' }] },
+    { role: 'user', content: '请修复登录按钮。' },
+  ];
+  const responsesRequest = (input) => JSON.stringify({ model: 'gpt-5.4', stream: true, input });
+  const summaryResponse = (id, content, toolCalls = []) => JSON.stringify({
+    id, model: 'gpt-5.4', content, thinking: '', tool_calls: toolCalls,
+    stop_reason: toolCalls.length ? 'tool_use' : 'completed', usage: { input_tokens: 1, output_tokens: 1, cached_input_tokens: null },
+  });
   await seed(h.store,
     `INSERT INTO model_requests(id,task_id,repository_id,request_id,model_id,model_name,requested_at,finished_at,http_status,state,request_snapshot,response_snapshot)
      VALUES('mr-1','t-io','101','req-1','model-1','gpt-5.4','2026-11-24T08:01:00Z','2026-11-24T08:01:05Z',200,'received',?,?)`,
-    JSON.stringify({ model: 'gpt-5.4', messages: [{ role: 'system', content: '你是开发。' }, { role: 'user', content: '请修复登录按钮。' }] }),
-    JSON.stringify({ choices: [{ message: { content: '已完成修复。' } }] }),
+    responsesRequest(baseInput),
+    summaryResponse('resp-1', '', [{ id: 'call_1', name: 'read_file', arguments: JSON.stringify({ path: 'src/login.ts' }) }]),
+  );
+  await seed(h.store,
+    `INSERT INTO model_requests(id,task_id,repository_id,request_id,model_id,model_name,requested_at,finished_at,http_status,state,request_snapshot,response_snapshot)
+     VALUES('mr-2','t-io','101','req-2','model-1','gpt-5.4','2026-11-24T08:01:10Z','2026-11-24T08:01:15Z',200,'received',?,?)`,
+    responsesRequest([
+      ...baseInput,
+      { type: 'function_call', call_id: 'call_1', name: 'read_file', arguments: JSON.stringify({ path: 'src/login.ts' }) },
+      { type: 'function_call_output', call_id: 'call_1', output: 'first file body' },
+    ]),
+    summaryResponse('resp-2', '已完成修复。'),
   );
   const insHist = { run: async (task_id, type, data, created_at, run_id, actor) => ({ lastInsertRowid: Number((await h.store.pg.sql`INSERT INTO task_history (task_id, type, data, created_at, run_id, actor)
     VALUES (${task_id}, ${type}, ${data}, ${created_at}, ${run_id}, ${actor}) RETURNING id`)[0].id) }) };
@@ -28,6 +47,10 @@ async function fixture(t) {
     request_id: 'mr-1', state: 'received', http_status: 200,
     request_source: 'model_requests:mr-1:request', response_source: 'model_requests:mr-1:response',
   }), '2026-11-24T08:01:05Z', 'run-io', 'framework');
+  await insHist.run('t-io', 'model_request', JSON.stringify({
+    request_id: 'mr-2', state: 'received', http_status: 200,
+    request_source: 'model_requests:mr-2:request', response_source: 'model_requests:mr-2:response',
+  }), '2026-11-24T08:01:15Z', 'run-io', 'framework');
   await insHist.run('t-io', 'role_run_event', JSON.stringify({ type: 'message', data: { text: longOutput } }), '2026-11-24T08:02:00Z', 'run-io', 'agent');
   // A receipt written the way recordExternalModelRequest writes it, plus one failure state and one unknown state.
   const insModel = { run: (...values) => seed(h.store,
@@ -35,8 +58,8 @@ async function fixture(t) {
      VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, ...values) };
   for (const [id, state] of [['mr-ex', 'external_received'], ['mr-exu', 'external_usage_unknown'], ['mr-http', 'http_error'], ['mr-odd', 'queued']]) {
     await insModel.run(id, 't-io', '101', 'req-' + id, 'model-1', 'gpt-5.4', '2026-11-24T08:03:00Z', '2026-11-24T08:03:05Z', 200, state,
-      JSON.stringify({ messages: [{ role: 'user', content: 'external ' + id }] }),
-      JSON.stringify({ choices: [{ message: { content: 'done ' + id } }] }));
+      responsesRequest([{ role: 'user', content: 'external ' + id }]),
+      summaryResponse('resp-' + id, 'done ' + id));
     await insHist.run('t-io', 'model_request', JSON.stringify({
       request_id: id, state, http_status: 200,
       request_source: `model_requests:${id}:request`, response_source: `model_requests:${id}:response`,
@@ -60,18 +83,32 @@ test('#1207: a recorded model request is its own step with separate input and ou
   const run = detail.value.role_runs.find(item => item.run_id === 'run-io');
   assert.ok(run, 'the run is listed');
 
-  const request = run.history_steps.find(step => step.kind === 'model' && step.input_source);
-  assert.ok(request, 'a model_request step is present');
+  const requests = run.history_steps.filter(step => step.kind === 'model' && step.input_source);
+  assert.ok(requests.length >= 2, 'adjacent model_request steps are present');
+  const [request, next] = requests;
   assert.equal(request.input_source, 'model_requests:mr-1:request');
   assert.equal(request.output_source, 'model_requests:mr-1:response');
   assert.equal(request.model, 'gpt-5.4');
+  assert.notEqual(request.input_source, next.input_source);
 
   const input = await admin('/api/tasks/t-io/source?ref=model_requests:mr-1:request');
   assert.equal(input.status, 200);
-  assert.equal(input.value.source.messages[1].content, '请修复登录按钮。');
+  assert.deepEqual(input.value.source.input.map(item => item.role), ['developer', 'user']);
+  assert.equal(input.value.source.input[1].content, '请修复登录按钮。');
   const output = await admin('/api/tasks/t-io/source?ref=model_requests:mr-1:response');
   assert.equal(output.status, 200);
-  assert.equal(output.value.source.choices[0].message.content, '已完成修复。');
+  assert.equal(output.value.source.content, '');
+  assert.equal(output.value.source.tool_calls[0].name, 'read_file');
+  // The next persisted request carries the tool call and its returned result, so the UI can show only the added entries.
+  const nextInput = await admin('/api/tasks/t-io/source?ref=model_requests:mr-2:request');
+  assert.equal(nextInput.status, 200);
+  const added = nextInput.value.source.input.slice(2);
+  assert.deepEqual(added.map(item => item.type), ['function_call', 'function_call_output']);
+  assert.equal(added[0].name, 'read_file');
+  assert.equal(added[1].output, 'first file body');
+  const nextOutput = await admin('/api/tasks/t-io/source?ref=model_requests:mr-2:response');
+  assert.equal(nextOutput.status, 200);
+  assert.equal(nextOutput.value.source.content, '已完成修复。');
 });
 
 test('#1207: model messages survive native tool rows and keep the whole text readable through their source', async t => {
@@ -153,4 +190,37 @@ test('#1207: a masked call whose observation failed is an error, not a success',
 
   const kept = run.history_steps.find(item => item.kind === 'tool' && item.input_source === `task_history:${ids.bigArgsId}`);
   assert.equal(kept.status, 'ok', 'a successful observation stays ok');
+});
+
+test('#296: a QA run exposes its candidate, checklist and verdict without turning the platform default reason into a QA conclusion', async t => {
+  const { admin, h } = await fixture(t);
+  await seed(h.store,
+    "UPDATE task_records SET contract=?, candidate=? WHERE task_id='t-io'",
+    JSON.stringify({ goal: '修复登录按钮', scope: ['src/'], criteria: ['按钮可点击'], endpoint: 'report', source: {} }),
+    JSON.stringify({ id: 'cand-12345678', revision: 1, created_at: '2026-11-24T08:00:00Z', claims: {}, artifacts: [{ kind: 'report', reference: 'report.md', version: 'v1' }], evidence: [] }),
+  );
+  const insHist = { run: async (task_id, type, data, created_at, run_id, actor) => ({ lastInsertRowid: Number((await h.store.pg.sql`INSERT INTO task_history (task_id, type, data, created_at, run_id, actor)
+    VALUES (${task_id}, ${type}, ${data}, ${created_at}, ${run_id}, ${actor}) RETURNING id`)[0].id) }) };
+  await seed(h.store, "INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,ended_at,status,context_snapshot,config_snapshot,role,harness) VALUES('run-qa','t-io','acceptance',1,1,'2026-11-24T08:05:00Z','2026-11-24T08:05:10Z','succeeded','{}','{}','qa','pi')");
+  const verdict = { pass: true, issues: [], outcome: 'pass', reason: 'Lightweight gatekeeper QA passed.', gaps: [], residuals: [], core_complete: true, required_evidence_complete: true, acceptable_risk: true };
+  await insHist.run('t-io', 'acceptance_evaluated', JSON.stringify({ evaluation_id: 'ev-1', candidate_id: 'cand-12345678', elapsed_ms: 10, verdict }), '2026-11-24T08:05:08Z', 'run-qa', 'framework');
+  await insHist.run('t-io', 'acceptance', JSON.stringify({ ...verdict, candidate_id: 'cand-12345678', revision: 1, followups: [], created_at: '2026-11-24T08:05:10Z' }), '2026-11-24T08:05:10Z', 'run-qa', 'framework');
+
+  const detail = await admin('/api/tasks/t-io');
+  assert.equal(detail.status, 200);
+  const qa = detail.value.role_runs.find(run => run.run_id === 'run-qa');
+  assert.ok(qa, 'the QA run is listed');
+  assert.equal(qa.summary, 'QA 判定通过，未给出说明');
+  assert.deepEqual(qa.run_input.checklist, [
+    '1. Missing tests: Did a code behavior change or bug fix unintentionally omit or skip regression tests?',
+    '2. Obvious mistakes: Did the candidate modify the wrong target, leave obvious syntax/logic/debug errors, or fail to answer the requested goal?',
+    '3. Data safety: Does the diff, review or report leak credentials, tokens or private internal paths/data?',
+    '4. UI visual evidence & severe breakage (when touching user-visible UI or attaching UI screenshots): Are before/after screenshots genuinely captured from full-application renders of real base and real head at matching viewports (not static HTML via renderToStaticMarkup/file://*.html/page.setContent, fake-CSS single-component harnesses, page.route/addStyleTag/flag-toggled fake before on post-fix builds, or reused stale PR screenshots; honest environment blockers requesting human real-device verification are acceptable), and are the raw images free of obvious severe layout breakage, overlap/occlusion, clipping, missing app chrome, or silently hidden/missing labels or controls?',
+  ]);
+  assert.equal(qa.run_input.candidate.id, 'cand-12345678');
+  assert.equal(qa.run_input.candidate.artifacts[0].kind, 'report');
+  assert.equal(qa.run_output.verdict.pass, true);
+  assert.equal(qa.run_output.verdict.reason, null);
+  assert.equal(qa.run_output.verdict.reason_was_default, true);
+  assert.deepEqual(qa.run_output.verdict.issues, []);
 });

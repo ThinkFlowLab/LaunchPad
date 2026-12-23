@@ -71,3 +71,16 @@ test('progress endpoint derives stages, files and verification from task events 
   await assert.rejects(() => queries(h.store, { id: 'viewer', role: 'project_admin', repositories: ['101'] }, new URL('http://local/api/tasks/missing/progress')),
     error => error.status === 404 && error.code === 'task_not_found');
 });
+
+test('#296: protocol tools such as submit_acceptance show a Chinese action in progress', async () => {
+  const { deriveTaskProgress } = await import('../../../../dist/tasks/progress.js');
+  const progress = deriveTaskProgress({
+    task: { id: 't-label', status: 'running', phase: 'model' },
+    logs: [],
+    history: [{ at: '2026-11-24T08:00:00Z', type: 'tool_started', data: { name: 'submit_acceptance', call_id: 'call-1', arguments: { pass: true, issues: [] } } }],
+    runs: [],
+    now: Date.parse('2026-11-24T08:00:01Z'),
+  });
+  assert.equal(progress.current_action?.text, '正在提交独立验收结论');
+  assert.ok(!progress.current_action?.text.includes('submit_acceptance'));
+});

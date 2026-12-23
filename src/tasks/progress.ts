@@ -30,7 +30,14 @@ const toolLabels: Record<string, string> = {
   read_task_record: '读取任务记录', read_task_history: '读取历史证据', set_task_priority: '调整任务优先级', relate_task: '关联相关任务',
   search_project_memory: '检索项目知识库', read_project_memory: '读取项目知识条目', download_artifact: '下载构建产物',
   subscribe_event: '注册事件订阅', list_event_subscriptions: '查询事件订阅', cancel_event_subscription: '取消事件订阅',
-  acceptance: '提交独立验收结论', report_development_milestone: '汇报开发里程碑', push_bot_branch: '推送分支',
+  acceptance: '提交独立验收结论', submit_acceptance: '提交独立验收结论', report_development_milestone: '汇报开发里程碑', push_bot_branch: '推送分支',
+  submit_report: '提交任务报告', submit_delivery: '提交交付结果', post_review: '发表 GitHub 检视', github_write: '写入 GitHub',
+  merge_pull_request: '合入 PR', rerun_failed_run: '重新运行失败的 CI', dispatch_workflow: '触发 GitHub Actions 工作流',
+  read_evidence: '读取证据', read_related_artifact: '读取关联交付物', read_tool_result: '读取工具结果',
+  submit_followup_plan: '提交后续跟进计划', submit_retry_decision: '提交重试决定', read_child_tasks: '读取子任务',
+  wait_for_children: '等待子任务结果', finish: '提交结果', finish_analysis: '提交分析结论', finish_observation: '提交观察结论',
+  finish_release_notes: '提交发布说明', finish_caretaking_evaluation: '提交维护评估', manage_task: '管理任务',
+  create_task: '创建任务', grant_writes: '调整任务写入权限', list_project_tasks: '列出项目任务', read_project_task: '读取项目任务',
   read: '读取文件', edit: '修改文件', write: '修改文件', bash: '运行命令', grep: '检索代码', find: '查找文件', ls: '查看目录',
 };
 const writeTools = new Set(['write_file', 'edit', 'write', 'apply_patch']);

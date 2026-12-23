@@ -7,6 +7,7 @@ import { traceClean } from '../tasks/trace.js';
 import { oldRows } from '../tasks/repo/shape.js';
 import { historyBodyCharactersSql } from '../storage/history-bodies.js';
 import { historyData, unreadable } from '../storage/payloads.js';
+import { gatekeeperChecklist } from '../tasks/acceptance.js';
 
 /** Attributes a due `queued` task under controller or direct executor-role dispatch. */
 export function attributeControllerQueuedRole(task: Row, config: RoleConfiguration, origin?: Row | null): string | null {
@@ -71,6 +72,33 @@ function clipText(value: unknown, max = 140): string | null {
   const clean = value.replace(/\s+/g, ' ').trim();
   if (!clean) return null;
   return clean.length > max ? clean.slice(0, max - 1) + '…' : clean;
+}
+
+const QA_DEFAULT_PASS_REASON = 'Lightweight gatekeeper QA passed.';
+
+function acceptanceVerdictOf(acc: any): any {
+  if (!acc || typeof acc !== 'object') return null;
+  if (acc.verdict && typeof acc.verdict === 'object') return acc.verdict;
+  if ('outcome' in acc || 'pass' in acc || 'issues' in acc || 'gaps' in acc) return acc;
+  return null;
+}
+
+function explicitVerdictReason(verdict: any): string | null {
+  const reason = typeof verdict?.reason === 'string' ? verdict.reason.trim() : '';
+  return reason && reason !== QA_DEFAULT_PASS_REASON ? reason : null;
+}
+
+function candidateSummary(value: any, fallbackId?: unknown) {
+  const id = value && typeof value.id === 'string' ? value.id : typeof fallbackId === 'string' ? fallbackId : null;
+  if (!id) return null;
+  const artifacts = Array.isArray(value?.artifacts)
+    ? value.artifacts.slice(0, 20).map((a: any) => ({
+      kind: typeof a?.kind === 'string' ? a.kind : null,
+      reference: typeof a?.reference === 'string' ? a.reference : null,
+      version: typeof a?.version === 'string' ? a.version : null,
+    }))
+    : [];
+  return { id, revision: Number.isSafeInteger(value?.revision) ? value.revision : null, artifacts };
 }
 
 interface BuiltFlow {
@@ -186,7 +214,11 @@ async function buildTaskFlow(
       const resBody = roleRes?.result ?? null;
       const findings = Array.isArray(resBody?.findings) ? resBody.findings : [];
       const acc = kind === 'evaluator' ? (acceptanceByRun.get(runId) ?? latestAcceptance) : null;
-      const gaps = Array.isArray(acc?.gaps) ? acc.gaps : [];
+      const verdictSource = kind === 'evaluator' ? acceptanceVerdictOf(acc) : null;
+      const gaps = Array.isArray(verdictSource?.gaps) ? verdictSource.gaps : Array.isArray(verdictSource?.issues) ? verdictSource.issues : [];
+      const evaluatorPassed = verdictSource
+        ? (typeof verdictSource.pass === 'boolean' ? verdictSource.pass : ['pass', 'pass_with_issues'].includes(String(verdictSource.outcome)))
+        : null;
 
       const isDelegatedController = role === controllerRole && run.status === 'running' && !!activeWorkerRun;
       const isLastRun = run === runs.at(-1);
@@ -213,7 +245,7 @@ async function buildTaskFlow(
           state = 'completed';
           badge = '✓';
           verdictBadge = '通过 · 0 问题';
-        } else if (kind === 'evaluator' && acc && ['fail', 'blocked'].includes(String(acc.outcome))) {
+        } else if (kind === 'evaluator' && verdictSource && evaluatorPassed === false) {
           state = 'returned';
           badge = gaps.length ? `↩ ${gaps.length}差距` : '↩ 未通过';
           verdictBadge = gaps.length ? `验收退回 · ${gaps.length} 项差距` : '验收未通过';
@@ -256,7 +288,12 @@ async function buildTaskFlow(
       } else if (kind === 'writer') {
         summary = clipText(resBody?.summary ?? resBody?.overview) ?? clipText(handoff?.purpose);
       } else if (kind === 'evaluator') {
-        summary = clipText(acc?.reason ?? acc?.summary);
+        const explicitReason = explicitVerdictReason(verdictSource);
+        if (verdictSource) {
+          summary = clipText(explicitReason) ?? (evaluatorPassed
+            ? 'QA 判定通过，未给出说明'
+            : clipText(gaps.join('；')) ?? (verdictSource.outcome ? `QA 判定：${verdictSource.outcome}` : 'QA 未通过'));
+        } else summary = null;
       } else if (kind === 'controller') {
         const disp = dispositionByRun.get(runId);
         const handoffs = handoffsByRun.get(runId) ?? [];
@@ -298,6 +335,39 @@ async function buildTaskFlow(
       };
       stageNodes.push(node);
 
+      const contract = task.structured?.contract && typeof task.structured.contract === 'object' ? task.structured.contract : null;
+      const taskCandidate = task.structured?.candidate ?? task.candidate ?? null;
+      const candidateMeta = candidateSummary(taskCandidate);
+      const evaluatorCandidate = kind === 'evaluator' ? candidateSummary(taskCandidate, acc?.candidate_id ?? verdictSource?.candidate_id) : null;
+      const writerRuns = runs.filter(r => (roleDefs.get(String(r.role))?.kind ?? roleKind(String(r.role))) === 'writer');
+      const writerCandidate = kind === 'writer' && (nominatedRuns.has(runId) || writerRuns.at(-1) === run) ? candidateMeta : null;
+      const evaluatorReason = explicitVerdictReason(verdictSource);
+      const verdict = kind === 'evaluator' && verdictSource ? {
+        pass: evaluatorPassed === true,
+        outcome: verdictSource.outcome ?? (evaluatorPassed ? 'pass' : 'return'),
+        issues: (Array.isArray(verdictSource.issues) ? verdictSource.issues : gaps).slice(0, 50),
+        reason: evaluatorReason,
+        reason_was_default: !evaluatorReason && typeof verdictSource.reason === 'string' && verdictSource.reason.trim() === QA_DEFAULT_PASS_REASON,
+        method: typeof acc?.method === 'string' ? acc.method : null,
+      } : null;
+      const runInput = {
+        role,
+        purpose: clipText(handoff?.purpose, 300),
+        refs: Array.isArray(handoff?.refs) ? handoff.refs.filter((ref: unknown) => typeof ref === 'string').slice(0, 20) : [],
+        goal: contract && typeof contract.goal === 'string' ? clipText(contract.goal, 300) : clipText(task.summary, 300),
+        ...(contract && Array.isArray(contract.criteria) ? { criteria: contract.criteria.slice(0, 10).map((item: unknown) => clipText(item, 200)).filter(Boolean) } : {}),
+        ...(kind === 'evaluator' ? { candidate: evaluatorCandidate, checklist: gatekeeperChecklist } : {}),
+      };
+      const runOutput = {
+        summary,
+        findings: (kind === 'evaluator' ? [] : findings).slice(0, 10),
+        ...(verdict ? { verdict } : {}),
+        ...(writerCandidate ? { candidate: writerCandidate } : {}),
+        ...(kind === 'controller' ? {
+          handoffs: (handoffsByRun.get(runId) ?? []).slice(0, 20).map((h: any) => ({ role: h.role ?? null, purpose: clipText(h.purpose, 200) })),
+          nominated: nominatedRuns.has(runId),
+        } : {}),
+      };
       blocks.push({
         run_id: runId,
         assignment_id: run.assignment_id ?? null,
@@ -312,7 +382,9 @@ async function buildTaskFlow(
         summary,
         purpose: clipText(handoff?.purpose, 300),
         findings_count: node.findings_count,
-        findings: kind === 'observer' ? findings.slice(0, 10) : kind === 'evaluator' ? gaps.slice(0, 10) : [],
+        findings: (kind === 'evaluator' ? gaps : findings).slice(0, 10),
+        run_input: runInput,
+        run_output: runOutput,
         harness: harness || null,
         model,
         started_at: run.started_at,
