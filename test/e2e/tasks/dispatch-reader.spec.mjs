@@ -17,6 +17,9 @@ async function prepared(page) {
     };
     for (let i = 0; i < 25; i++) await add('event-' + String(i).padStart(2, '0'));
     await add('created', { decision: 'create', type: 'review.published' }); await add('failed', { state: 'failed', decision: null });
+    await add('pending-old', { state: 'pending', decision: null });
+    await seed(h.store, "UPDATE dispatch_events SET created_at=? WHERE id='pending-old'", new Date(Date.now() - 15 * 60_000).toISOString());
+    await add('dispatching-now', { state: 'dispatching', decision: null });
     await page.goto(h.admin + '/#/projects/101/activity');
     await page.getByLabel('用户名', { exact: true }).fill('administrator'); await page.getByLabel('密码', { exact: true }).fill(password); await page.getByRole('button', { name: '登录', exact: true }).click();
     const reader = page.getByRole('region', { name: 'Manager 分派记录', exact: true }); await expect(reader.locator('[data-dispatch-event]')).toHaveCount(20);
@@ -28,6 +31,10 @@ const detail = page => page.getByRole('dialog', { name: '分派详情', exact: t
 test('dispatch filters and recorded detail remain usable at six widths, with a shareable event address', async ({ page }) => {
   const { h, reader } = await prepared(page), errors = []; page.on('pageerror', error => errors.push(error.message));
   try {
+    const queueSummary = reader.getByTestId('dispatch-queue-summary');
+    await expect(queueSummary).toBeVisible();
+    await expect(queueSummary).toContainText('等待处理 1 条 · 处理中 1 条');
+    await expect(queueSummary).toContainText('最老等待');
     await reader.getByRole('combobox', { name: '分派结果', exact: true }).selectOption('create');
     await reader.getByLabel('开始时间（含）', { exact: true }).fill('2026-11-11T00:00');
     await reader.getByLabel('结束时间（不含）', { exact: true }).fill('2026-11-10T00:00');
@@ -58,10 +65,10 @@ test('a newer arrival cannot duplicate an older cursor page; a failed read keeps
   const { h, add, reader } = await prepared(page);
   try {
     await add('new-arrival'); await reader.getByRole('button', { name: '更早的分派', exact: true }).click();
-    await expect(reader.locator('[data-dispatch-event]')).toHaveCount(27);
-    const ids = await reader.locator('[data-dispatch-event]').evaluateAll(nodes => nodes.map(el => el.dataset.dispatchEvent)); expect(new Set(ids).size).toBe(27); expect(ids).not.toContain('new-arrival');
+    await expect(reader.locator('[data-dispatch-event]')).toHaveCount(29);
+    const ids = await reader.locator('[data-dispatch-event]').evaluateAll(nodes => nodes.map(el => el.dataset.dispatchEvent)); expect(new Set(ids).size).toBe(29); expect(ids).not.toContain('new-arrival');
     await page.route('**/api/repositories/101/dispatch?*', route => route.fulfill({ status: 503, contentType: 'application/json', body: '{"error":"fixture_unavailable"}' }));
-    await reader.getByRole('button', { name: '重新读取分派', exact: true }).click(); await expect(reader).toContainText('保留上次读取的记录'); await expect(reader.locator('[data-dispatch-event]')).toHaveCount(27);
+    await reader.getByRole('button', { name: '重新读取分派', exact: true }).click(); await expect(reader).toContainText('保留上次读取的记录'); await expect(reader.locator('[data-dispatch-event]')).toHaveCount(29);
     await page.unroute('**/api/repositories/101/dispatch?*'); await reader.getByRole('button', { name: '重新读取分派', exact: true }).click();
     await expect(reader.locator('[data-dispatch-event="new-arrival"]')).toBeVisible();
     await page.route('**/api/repositories/101/dispatch?*', route => route.fulfill({ status: 503, contentType: 'application/json', body: '{"error":"fixture_unavailable"}' }));

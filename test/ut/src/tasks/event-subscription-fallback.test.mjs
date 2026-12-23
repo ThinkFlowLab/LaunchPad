@@ -377,4 +377,55 @@ test('extractWebhookSubscriptionFacts, factsToFallbackSignal, and extractDispatc
     { event: 'pull_request', action: 'edited', object_numbers: [7818] },
   );
   assert.equal(extractDispatchEventFallbackSignal({ facts: '{}' }), null);
+
+  // Ordinary GitHub dispatch events extract object_numbers, head_sha, and check metadata (#307).
+  const sha = 'b'.repeat(40);
+  assert.deepEqual(
+    extractDispatchEventFallbackSignals({
+      type: 'pull_request.synchronize',
+      source: 'github',
+      object_number: 42,
+      facts: JSON.stringify({
+        event: 'pull_request',
+        action: 'synchronize',
+        object: { number: 42, head: sha, base: 'main' },
+        push: { after: sha },
+      }),
+    }),
+    [{ event: 'pull_request', action: 'synchronize', object_numbers: [42], head_sha: sha }],
+  );
+  assert.deepEqual(
+    extractDispatchEventFallbackSignals({
+      type: 'pull_request.checks_failed',
+      source: 'github',
+      object_number: 42,
+      facts: JSON.stringify({
+        event: 'workflow_run',
+        action: 'completed',
+        pr_number: 42,
+        head_sha: sha,
+        check: { workflow_run_id: 777, workflow_name: 'CI', name: 'unit', conclusion: 'failure' },
+      }),
+    }),
+    [{
+      event: 'workflow_run',
+      action: 'completed',
+      object_numbers: [42],
+      run_id: 777,
+      workflow_candidates: ['ci', 'unit'],
+      head_sha: sha,
+      conclusion: 'failure',
+    }],
+  );
+
+  // Synthetic non-GitHub control-plane/review/schedule events never emit GitHub webhook fallback signals (#307).
+  for (const synthetic of [
+    { type: 'pull_request.patrol', source: 'control_plane', object_number: 42, facts: JSON.stringify({ event: 'bot_pr_patrol', action: 'patrol', pr_number: 42 }) },
+    { type: 'issue.linked_pull_request', source: 'review', object_number: 42, facts: JSON.stringify({ event: 'review_overlap' }) },
+    { type: 'review.published', source: 'review', object_number: 42, facts: JSON.stringify({ review_task: 't1', object: { number: 42 } }) },
+    { type: 'schedule.due', source: 'schedule', object_number: null, facts: JSON.stringify({ schedule_id: 's1' }) },
+    { type: 'release.manual', source: 'release', object_number: null, facts: JSON.stringify({ action: 'observe' }) },
+  ]) {
+    assert.deepEqual(extractDispatchEventFallbackSignals(synthetic), [], `synthetic ${synthetic.type} must emit no fallback signals`);
+  }
 });

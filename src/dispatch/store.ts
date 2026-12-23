@@ -241,10 +241,13 @@ export async function recordEvent(store: Store, input: EventInput, notifyAfterCo
   // An event that offers no allowed work is still kept when it continues a task of its object, read from PostgreSQL.
   const continues = !!input.merge && !offersWork(store, input, policy) && (await continuations(store, {
     repository_id: input.repositoryId,
+    type: input.type,
+    source: input.source,
+    facts: input.facts,
     object_type: input.object?.type ?? null,
     object_number: input.object?.number ?? null,
     merge: JSON.stringify(input.merge),
-  })).some(isObjectContinuation);
+  }, [])).some(isObjectContinuation);
   const id = await storeEvent(store, input, continues, policy);
   if (id) {
     if (notifyAfterCommit) {
@@ -287,12 +290,15 @@ async function storeEvent(store: Store, input: EventInput, continues: boolean, p
   const options = input.options;
   const isSubscriptionCheck = input.type === 'subscription.check';
   const nowMs = (subscriptionFallbackConfig().now ?? Date.now)();
-  const fallbackSignals = isSubscriptionCheck
-    ? extractDispatchEventFallbackSignals({ facts: input.facts, object_number: input.object?.number ?? null })
-    : null;
-  const hasSubscriptions = isSubscriptionCheck
-    ? (fallbackSignals !== null && fallbackSignals.length > 0 && (await activeRepositorySubscriptions(store, input.repositoryId, nowMs, fallbackSignals)).length > 0)
-    : (await activeRepositorySubscriptions(store, input.repositoryId, nowMs)).length > 0;
+  const fallbackSignals = extractDispatchEventFallbackSignals({
+    type: input.type,
+    source: input.source,
+    facts: input.facts,
+    object_type: input.object?.type ?? null,
+    object_number: input.object?.number ?? null,
+  });
+  const hasSubscriptions = fallbackSignals.length > 0
+    && (await activeRepositorySubscriptions(store, input.repositoryId, nowMs, fallbackSignals)).length > 0;
   if (!offersWork(store, input, policy) && !continues && !hasSubscriptions) {
     if (isSubscriptionCheck) return null;
     const reasons = options.map(option => optionCeilingRefusal(store, input.repositoryId, option.work, input.type, policy)?.reason).filter(Boolean);
@@ -424,65 +430,72 @@ function toContinueOption(task: Row, match: 'object' | 'subscription'): Continue
   };
 }
 
+async function matchingSubscriptionContinuations(
+  store: Store,
+  repo: string,
+  event: Record<string, any>,
+  nowMs: number,
+  precomputedSubscriptions?: Awaited<ReturnType<typeof activeRepositorySubscriptions>>,
+): Promise<ContinueOption[]> {
+  const matching = precomputedSubscriptions !== undefined
+    ? precomputedSubscriptions
+    : (() => {
+        const signals = extractDispatchEventFallbackSignals(event);
+        return signals.length ? activeRepositorySubscriptions(store, repo, nowMs, signals) : [];
+      })();
+  const resolved = await matching;
+  if (!resolved.length) return [];
+  const matchedTaskIds: string[] = [];
+  const subMetaByTask = new Map<string, { object_type: string | null; object_number: number | null }>();
+  for (const sub of resolved) {
+    if (!subMetaByTask.has(sub.task_id)) {
+      subMetaByTask.set(sub.task_id, {
+        object_type: sub.object?.type ?? null,
+        object_number: sub.object?.number ?? null,
+      });
+      matchedTaskIds.push(sub.task_id);
+      if (matchedTaskIds.length >= 10) break;
+    }
+  }
+  const taskRows = oldRows(await store.pg.sql`SELECT ${continuationColumns(store.pg.sql)} FROM tasks t
+    WHERE t.repository_id=${repo} AND t.id = ANY(${matchedTaskIds}::text[]) AND t.status = ANY(${activeStates}::text[])`) as Row[];
+  const byId = new Map(taskRows.map(row => [String(row.id), row]));
+  return matchedTaskIds
+    .map(id => byId.get(id))
+    .filter((row): row is Row => !!row)
+    .map(row => {
+      const meta = subMetaByTask.get(String(row.id));
+      return toContinueOption({ ...row, sub_object_type: meta?.object_type ?? null, sub_object_number: meta?.object_number ?? null }, 'subscription');
+    });
+}
+
 /**
- * Tasks the event may join (#770, #1122, #1331, #1409):
+ * Tasks the event may join (#770, #1122, #1331, #1409, #307):
  * - Same-object tasks (`match: 'object'`): active generic `task.request` and legacy tasks on the event's object
  *   (including active development linked across a root Issue and its bot PR), dormant open-PR development tasks
  *   (`pr_opened`/`completed`), and finished reviews. Standing rules and `unless_continued` match only these.
  * - Cross-object event subscription candidates (`match: 'subscription'`): active tasks in the repository holding
- *   `event_subscriptions`, exposed only so Object Manager can explicitly wake a matching waiting task via
- *   `continue_task` while inspecting `pending_subscriptions`.
+ *   non-timer, non-exact-key, within-budget fuzzy `event_subscriptions` matching this event's signal, exposed only so
+ *   Object Manager can explicitly wake a matching waiting task via `continue_task` while inspecting `pending_subscriptions`.
  */
-export async function continuations(store: Store, event: Record<string, any>): Promise<ContinueOption[]> {
+export async function continuations(
+  store: Store,
+  event: Record<string, any>,
+  precomputedSubscriptions?: Awaited<ReturnType<typeof activeRepositorySubscriptions>>,
+): Promise<ContinueOption[]> {
   const repo = String(event.repository_id);
   const nowMs = (subscriptionFallbackConfig().now ?? Date.now)();
+  const subscribedOptions = await matchingSubscriptionContinuations(store, repo, event, nowMs, precomputedSubscriptions);
   if (event.type === 'subscription.check') {
-    const signals = extractDispatchEventFallbackSignals(event);
-    if (!signals.length) return [];
-    const matching = await activeRepositorySubscriptions(store, repo, nowMs, signals);
-    if (!matching.length) return [];
-    const matchedTaskIds: string[] = [];
-    const subMetaByTask = new Map<string, { object_type: string | null; object_number: number | null }>();
-    for (const sub of matching) {
-      if (!subMetaByTask.has(sub.task_id)) {
-        subMetaByTask.set(sub.task_id, {
-          object_type: sub.object?.type ?? null,
-          object_number: sub.object?.number ?? null,
-        });
-        matchedTaskIds.push(sub.task_id);
-        if (matchedTaskIds.length >= 10) break;
-      }
-    }
-    const taskRows = oldRows(await store.pg.sql`SELECT ${continuationColumns(store.pg.sql)} FROM tasks t
-      WHERE t.repository_id=${repo} AND t.id = ANY(${matchedTaskIds}::text[]) AND t.status = ANY(${activeStates}::text[])`) as Row[];
-    const byId = new Map(taskRows.map(row => [String(row.id), row]));
-    return matchedTaskIds
-      .map(id => byId.get(id))
-      .filter((row): row is Row => !!row)
-      .map(row => {
-        const meta = subMetaByTask.get(String(row.id));
-        return toContinueOption({ ...row, sub_object_type: meta?.object_type ?? null, sub_object_number: meta?.object_number ?? null }, 'subscription');
-      });
+    return subscribedOptions;
   }
-  // Subscriptions are PostgreSQL's (design/postgresql W5): the tasks holding an active non-timer webhook subscription,
-  // with the object of the oldest, in the old row shape.
-  const subscribedTasks = oldRows(await store.pg.sql`SELECT t.id,t.kind,t.status,t.summary,t.created_at,t.object_number,t.input,
-      first.object_type AS sub_object_type, first.object_number AS sub_object_number
-    FROM tasks t
-    JOIN LATERAL (SELECT s.object_type, s.object_number, s.created_at FROM event_subscriptions s
-      WHERE s.task_id=t.id AND s.repository_id=${repo} AND s.state='active' AND s.timeout_at>${nowMs}
-        AND s.events <> '[]'
-      ORDER BY s.created_at, s.seq LIMIT 1) first ON true
-    WHERE t.repository_id=${repo} AND t.status = ANY(${activeStates}::text[])
-    ORDER BY first.created_at, t.created_at DESC, t.id DESC
-    LIMIT 10`) as Row[];
   const merge = dispatchPayloads(store, event).merge(true);
   const objectNumber = event.object_number ? Number(event.object_number) : 0;
   const objectType = event.object_type ? String(event.object_type) : (String(merge?.kinds?.[0] || '').endsWith('.pr') ? 'pr' : 'issue');
   const botPrOpen = objectType === 'pr' && objectNumber > 0 && await isBotPrOpen(store, repo, objectNumber);
 
   if ((!merge?.kinds?.length && !botPrOpen) || !objectNumber) {
-    return subscribedTasks.map(task => toContinueOption(task, 'subscription'));
+    return subscribedOptions;
   }
   const mergeKinds: string[] = Array.isArray(merge?.kinds) && merge.kinds.length ? merge.kinds : ['development.pr'];
   const preferDev = String(mergeKinds[0] || '').startsWith('development.') || botPrOpen;
@@ -561,10 +574,10 @@ export async function continuations(store: Store, event: Record<string, any>): P
   }
   const options = joinable.map(task => toContinueOption(task, 'object'));
   const joinableIds = new Set(options.map(option => option.task_id));
-  for (const subTask of subscribedTasks) {
-    if (!joinableIds.has(String(subTask.id))) {
-      joinableIds.add(String(subTask.id));
-      options.push(toContinueOption(subTask, 'subscription'));
+  for (const subOption of subscribedOptions) {
+    if (!joinableIds.has(subOption.task_id)) {
+      joinableIds.add(subOption.task_id);
+      options.push(subOption);
     }
   }
   return options;
@@ -573,11 +586,16 @@ export async function continuations(store: Store, event: Record<string, any>): P
 export async function dispatchContext(store: Store, event: Row, payloads = dispatchPayloads(store, event)): Promise<DispatchContext> {
   await payloads.load();
   const repositoryId = String(event.repository_id);
-  const [policy, roles, manager] = await Promise.all([
-    readPolicy(store, repositoryId), liveRoleConfiguration(store, repositoryId), readEffectiveManagerPrompt(store, repositoryId),
+  const nowMs = (subscriptionFallbackConfig().now ?? Date.now)();
+  const fallbackSignals = extractDispatchEventFallbackSignals(event);
+  const [policy, roles, manager, subscriptions] = await Promise.all([
+    readPolicy(store, repositoryId),
+    liveRoleConfiguration(store, repositoryId),
+    readEffectiveManagerPrompt(store, repositoryId),
+    fallbackSignals.length ? activeRepositorySubscriptions(store, repositoryId, nowMs, fallbackSignals) : Promise.resolve([]),
   ]);
   const configuration = { policy: policy ?? {}, roles, manager };
-  const joinable = await continuations(store, event), hasObjectContinuations = joinable.some(isObjectContinuation), options: CreateOption[] = [], unavailable: UnavailableWork[] = [];
+  const joinable = await continuations(store, event, subscriptions), hasObjectContinuations = joinable.some(isObjectContinuation), options: CreateOption[] = [], unavailable: UnavailableWork[] = [];
   const savedOptions = payloads.options();
   for (const saved of savedOptions) {
     // Pending events from earlier versions keep their selection id and use the new task path.
@@ -618,11 +636,6 @@ export async function dispatchContext(store: Store, event: Row, payloads = dispa
       })
     : [];
   const tKey = await threadKey(store, event);
-  const nowMs = (subscriptionFallbackConfig().now ?? Date.now)();
-  const fallbackSignals = isSubscriptionCheck ? extractDispatchEventFallbackSignals(event) : null;
-  const subscriptions = isSubscriptionCheck
-    ? (fallbackSignals?.length ? await activeRepositorySubscriptions(store, String(event.repository_id), nowMs, fallbackSignals) : [])
-    : await activeRepositorySubscriptions(store, String(event.repository_id), nowMs);
   const facts = isSubscriptionCheck ? JSON.parse(event.facts) : await refreshBotPrWakeFacts(store, event, JSON.parse(event.facts));
   const thread: DispatchThread = isSubscriptionCheck
     ? {

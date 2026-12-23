@@ -1,5 +1,6 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import { readConsoleScriptSync } from '../../../dist/console/modules.js';
 import { loadConsole } from '../../fixtures/console-page.mjs';
 
 // #799: a project administrator opens #/settings/storage, so the page has to name it 存储 and speak plainly: the
@@ -318,5 +319,119 @@ describe('storage-retention-labels', () => {
     assert.match(retText, /分派失败 3 条/);
     assert.match(retText, /Webhook 队列 40 条/);
     assert.match(retText, /Webhook 去重 80 条/);
+  });
+
+  test('#307 shell dispatch backlog banner renders for super_admin only, updates on recovery, and dispatchCard renders repository queue_summary', async () => {
+    const shellRequests = [];
+    let pollResponse = {
+      dispatch_backlog: {
+        alerting: false,
+        snapshot: { pending_count: 0, dispatching_count: 0, oldest_pending_age_ms: 0, top_repositories: [] },
+      },
+    };
+    const shellPage = loadConsole(['static/app.js', 'static/views.js'], (method, path) => {
+      shellRequests.push(`${method} ${path}`);
+      if (method === 'GET' && path === '/api/storage/dispatch-backlog') return [200, pollResponse];
+      throw new Error('Unexpected request: ' + method + ' ' + path);
+    });
+    shellPage.run(readConsoleScriptSync('static/shell.js').replace(/\ninitConsoleShell\(\);?\s*$/, '\n'));
+    shellPage.run(`$('dispatch-backlog-banner').hidden = true; $('workspace').hidden = false;`);
+
+    // 1. Super admin with alerting backlog sees low-noise top banner with count, age minutes, top repo, and #/settings/storage link.
+    shellPage.run(`
+      me = {
+        id: 'admin-1', role: 'super_admin', csrf_token: 'csrf',
+        dispatch_backlog: {
+          alerting: true,
+          snapshot: {
+            pending_count: 540,
+            dispatching_count: 3,
+            oldest_pending_age_ms: 14.2 * 60_000,
+            top_repositories: [{ repository_id: '101', repository_name: 'org/alpha', pending_count: 480 }],
+          },
+        },
+      };
+      syncDispatchBacklogWatch(true);
+    `);
+    const banner = shellPage.$('dispatch-backlog-banner');
+    assert.equal(banner.hidden, false);
+    const bannerText = textOf(banner);
+    assert.match(bannerText, /分派队列积压告警/);
+    assert.match(bannerText, /540 条/);
+    assert.match(bannerText, /14\.2 分钟/);
+    assert.match(bannerText, /org\/alpha 480 条/);
+    const storageLink = byTag(banner, 'a')[0];
+    assert.equal(storageLink.href, '#/settings/storage');
+    assert.equal(shellRequests.length, 0, 'initial sync uses me.dispatch_backlog without extra immediate request');
+
+    // 2. Polling /api/storage/dispatch-backlog on recovery clears and hides the banner automatically.
+    await shellPage.run('pollDispatchBacklog()');
+    assert.deepEqual(shellRequests, ['GET /api/storage/dispatch-backlog']);
+    assert.equal(banner.hidden, true);
+
+    // 3. Non-super-admin never sees the banner and never polls /api/storage/dispatch-backlog.
+    shellPage.run(`
+      me = {
+        id: 'member-1', role: 'project_admin', csrf_token: 'csrf',
+        dispatch_backlog: { alerting: true, snapshot: { pending_count: 999, oldest_pending_age_ms: 999999 } },
+      };
+      syncDispatchBacklogWatch(true);
+    `);
+    assert.equal(banner.hidden, true);
+    await shellPage.run('pollDispatchBacklog()');
+    assert.equal(shellRequests.length, 1, 'non-super-admin must never call /api/storage/dispatch-backlog');
+    shellPage.run('stopDispatchBacklogWatch()');
+
+    // 4. Single-project dispatchCard displays repository-scoped queue_summary (alert -> idle -> cleared on 403).
+    const nowIso = new Date(Date.now() - 18 * 60_000).toISOString();
+    let dispatchReply = [200, {
+      events: [],
+      has_more: false,
+      next_cursor: null,
+      queue_summary: { pending_count: 12, dispatching_count: 2, oldest_pending_at: nowIso },
+    }];
+    const mgrPage = loadConsole(['static/app.js', 'static/views.js', 'static/project.js', 'static/manager.js'], (method, path) => {
+      if (method === 'GET' && path.startsWith('/api/repositories/101/dispatch')) return dispatchReply;
+      throw new Error('Unexpected request: ' + method + ' ' + path);
+    });
+    mgrPage.run(`
+      Node.prototype.isConnected = true;
+      history.replaceState = () => {};
+      me = { id: 'admin-1', role: 'super_admin', csrf_token: 'csrf' };
+      current = { id: '101', section: 'activity' };
+      renderToken = 1;
+      location.hash = '#/projects/101/activity';
+      window.__dispatchSection = dispatchCard();
+    `);
+    const flush = () => new Promise(resolve => setImmediate(() => setImmediate(resolve)));
+    await flush();
+    const summaryEl = mgrPage.run(`window.__dispatchSection.querySelector('[data-testid=dispatch-queue-summary]')`);
+    assert.equal(summaryEl.hidden, false);
+    assert.equal(summaryEl.dataset.state, 'alert');
+    const summaryText = textOf(summaryEl);
+    assert.match(summaryText, /本仓分派存在积压/);
+    assert.match(summaryText, /等待处理 12 条 · 处理中 2 条/);
+    assert.match(summaryText, /最老等待 18 分钟/);
+
+    // Idle state updates cleanly on refresh.
+    dispatchReply = [200, {
+      events: [],
+      has_more: false,
+      next_cursor: null,
+      queue_summary: { pending_count: 0, dispatching_count: 0, oldest_pending_at: null },
+    }];
+    const refreshBtn = byTag(mgrPage.run('window.__dispatchSection'), 'button').find(b => b.textContent === '重新读取分派');
+    refreshBtn.click();
+    await flush();
+    assert.equal(summaryEl.hidden, false);
+    assert.equal(summaryEl.dataset.state, 'idle');
+    assert.match(textOf(summaryEl), /本仓分派队列空闲/);
+    assert.match(textOf(summaryEl), /等待处理 0 条 · 处理中 0 条/);
+
+    // 403 permission failure clears and hides queue_summary.
+    dispatchReply = [403, { error: 'forbidden' }];
+    refreshBtn.click();
+    await flush();
+    assert.equal(summaryEl.hidden, true);
   });
 });

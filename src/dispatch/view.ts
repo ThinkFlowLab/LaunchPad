@@ -41,11 +41,29 @@ export async function dispatchList(store: Store, repositoryId: string, params: U
     if (offset || !Array.isArray(value) || value.length !== 3 || typeof value[0] !== 'string' || !Number.isFinite(Date.parse(value[0])) || !Number.isSafeInteger(value[1]) || value[1] < 1 || value[2] !== scope) return fail(400, 'invalid_dispatch_cursor');
     where.push(sql`AND (created_at,seq)<(${value[0]},${value[1]})`);
   }
-  const rows = await sql`SELECT ${sql.unsafe(columns)},seq AS cursor_row FROM dispatch_events WHERE repository_id=${repositoryId} ${where.length ? where : sql``}
-    ORDER BY created_at DESC,seq DESC LIMIT ${limit + 1} OFFSET ${offset}`;
+  const [rows, [queueSummaryRow]] = await Promise.all([
+    sql`SELECT ${sql.unsafe(columns)},seq AS cursor_row FROM dispatch_events WHERE repository_id=${repositoryId} ${where.length ? where : sql``}
+      ORDER BY created_at DESC,seq DESC LIMIT ${limit + 1} OFFSET ${offset}`,
+    sql<{
+      pending_count: number;
+      dispatching_count: number;
+      oldest_pending_at: string | null;
+    }[]>`SELECT
+        count(*) FILTER (WHERE state = 'pending')::int AS pending_count,
+        count(*) FILTER (WHERE state = 'dispatching')::int AS dispatching_count,
+        min(created_at) FILTER (WHERE state = 'pending') AS oldest_pending_at
+      FROM dispatch_events
+      WHERE repository_id = ${repositoryId} AND state IN ('pending', 'dispatching')`,
+  ]);
   const page = rows.slice(0, limit), last = page.at(-1), hasMore = rows.length > limit;
+  const queue_summary = {
+    pending_count: Number(queueSummaryRow?.pending_count ?? 0),
+    dispatching_count: Number(queueSummaryRow?.dispatching_count ?? 0),
+    oldest_pending_at: queueSummaryRow?.oldest_pending_at ? String(queueSummaryRow.oldest_pending_at) : null,
+  };
   return { events: page.map(({ cursor_row, ...row }) => project(row)), has_more: hasMore, offset, limit,
-    next_cursor: hasMore && last ? Buffer.from(JSON.stringify([last.created_at, last.cursor_row, scope])).toString('base64url') : null };
+    next_cursor: hasMore && last ? Buffer.from(JSON.stringify([last.created_at, last.cursor_row, scope])).toString('base64url') : null,
+    queue_summary };
 }
 
 /** Deliberately excludes raw facts, candidate task inputs, credentials and the dispatch lease. */

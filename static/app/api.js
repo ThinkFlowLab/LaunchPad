@@ -12,6 +12,7 @@ function markSessionExpired() {
   banner.append(element('span', t('session.expired_banner')), button(t('session.sign_in_again'), () => signInAgain(), 'btn-primary'));
   $('main-content').prepend(banner); sessionBanner = banner;
   if (typeof renderCurrentUser === 'function') renderCurrentUser();
+  if (typeof stopDispatchBacklogWatch === 'function') stopDispatchBacklogWatch();
   if ($('console-account-role')) $('console-account-role').textContent = currentRoleText();
 }
 function clearSessionExpired() {

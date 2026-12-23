@@ -1266,10 +1266,14 @@ export function subscriptionMatchesFallback(
   return true;
 }
 
-function signalFromFactsRecord(record: Record<string, any>, fallbackObjectNumber?: unknown): SubscriptionFallbackSignal | null {
+function signalFromFactsRecord(
+  record: Record<string, any>,
+  fallbackObjectNumber?: unknown,
+  allowGenericEventField = true,
+): SubscriptionFallbackSignal | null {
   const rawEvent = typeof record?.webhook_event === 'string' && record.webhook_event.trim()
     ? record.webhook_event.trim()
-    : typeof record?.event === 'string' && record.event.trim()
+    : allowGenericEventField && typeof record?.event === 'string' && record.event.trim()
       ? record.event.trim()
       : null;
   if (!rawEvent) return null;
@@ -1284,14 +1288,27 @@ function signalFromFactsRecord(record: Record<string, any>, fallbackObjectNumber
     }
   }
   if (!nums.size) {
-    for (const candidate of [record?.pull_request?.number, record?.issue?.number, fallbackObjectNumber]) {
+    for (const candidate of [
+      record?.pull_request?.number,
+      record?.issue?.number,
+      record?.object?.number,
+      record?.pr_number,
+      fallbackObjectNumber,
+    ]) {
       const n = Number(candidate);
       if (Number.isSafeInteger(n) && n > 0) nums.add(n);
     }
   }
 
   const excerpt = record?.excerpt && typeof record.excerpt === 'object' ? record.excerpt : record;
-  const runIdRaw = record?.run_id ?? excerpt?.run_id ?? excerpt?.workflow_run?.id ?? excerpt?.workflow_job?.run_id ?? excerpt?.check_run?.id ?? null;
+  const runIdRaw = record?.run_id
+    ?? excerpt?.run_id
+    ?? excerpt?.workflow_run?.id
+    ?? excerpt?.workflow_job?.run_id
+    ?? excerpt?.check_run?.id
+    ?? excerpt?.check?.workflow_run_id
+    ?? excerpt?.check?.check_run_id
+    ?? null;
   const run_id = Number.isSafeInteger(Number(runIdRaw)) && Number(runIdRaw) > 0 ? Number(runIdRaw) : undefined;
 
   let workflow_candidates: string[] | undefined;
@@ -1311,6 +1328,8 @@ function signalFromFactsRecord(record: Record<string, any>, fallbackObjectNumber
       excerpt?.workflow_job?.name,
       excerpt?.check_run?.name,
       excerpt?.check_suite?.app,
+      excerpt?.check?.workflow_name,
+      excerpt?.check?.name,
     ].filter((v): v is string => typeof v === 'string' && !!v.trim()).map(v => v.trim().toLowerCase());
     if (derived.length) workflow_candidates = [...new Set(derived)];
   }
@@ -1331,7 +1350,8 @@ function signalFromFactsRecord(record: Record<string, any>, fallbackObjectNumber
   }
 
   const shaRaw = record?.head_sha ?? excerpt?.head_sha ?? excerpt?.workflow_run?.head_sha ?? excerpt?.workflow_job?.head_sha
-    ?? excerpt?.check_suite?.head_sha ?? excerpt?.check_run?.head_sha ?? excerpt?.pull_request?.head_sha ?? null;
+    ?? excerpt?.check_suite?.head_sha ?? excerpt?.check_run?.head_sha ?? excerpt?.pull_request?.head_sha
+    ?? excerpt?.object?.head ?? record?.push?.after ?? null;
   const head_sha = typeof shaRaw === 'string' && shaRaw.trim() ? shaRaw.trim().toLowerCase() : undefined;
 
   const branchRaw = record?.branch ?? excerpt?.branch ?? excerpt?.workflow_run?.head_branch ?? excerpt?.workflow_job?.head_branch
@@ -1339,10 +1359,10 @@ function signalFromFactsRecord(record: Record<string, any>, fallbackObjectNumber
   const branch = typeof branchRaw === 'string' && branchRaw.trim() ? branchRaw.trim().replace(/^refs\/heads\//, '').toLowerCase() : undefined;
 
   const conclusionRaw = record?.conclusion ?? excerpt?.conclusion ?? excerpt?.workflow_run?.conclusion ?? excerpt?.workflow_job?.conclusion
-    ?? excerpt?.check_suite?.conclusion ?? excerpt?.check_run?.conclusion ?? null;
+    ?? excerpt?.check_suite?.conclusion ?? excerpt?.check_run?.conclusion ?? excerpt?.check?.conclusion ?? null;
   const conclusion = typeof conclusionRaw === 'string' && conclusionRaw.trim() ? conclusionRaw.trim().toLowerCase() : undefined;
 
-  const mergedRaw = record?.merged ?? excerpt?.pull_request?.merged;
+  const mergedRaw = record?.merged ?? excerpt?.pull_request?.merged ?? excerpt?.object?.merged;
   const merged = typeof mergedRaw === 'boolean' ? mergedRaw : undefined;
 
   return {
@@ -1361,7 +1381,7 @@ function signalFromFactsRecord(record: Record<string, any>, fallbackObjectNumber
   };
 }
 
-/** Extracts the webhook signal stored on a single-event `subscription.check` dispatch event (or latest batch item). */
+/** Extracts the webhook signal stored on a dispatch event (single-event or latest coalesced batch item). */
 export function extractDispatchEventFallbackSignal(event: Record<string, any>): SubscriptionFallbackSignal | null {
   let facts: Record<string, any> = {};
   try {
@@ -1369,10 +1389,11 @@ export function extractDispatchEventFallbackSignal(event: Record<string, any>): 
   } catch {
     facts = {};
   }
-  return signalFromFactsRecord(facts, event.object_number);
+  const allowGenericEventField = !event?.source || String(event.source) === 'github' || event?.type === 'subscription.check';
+  return signalFromFactsRecord(facts, event.object_number, allowGenericEventField);
 }
 
-/** Extracts fallback signals for all coalesced candidates in `facts.batch` (falling back to single-event facts). */
+/** Extracts fallback signals for all coalesced candidates in `facts.batch`, or the single webhook signal of a dispatch event. */
 export function extractDispatchEventFallbackSignals(event: Record<string, any>): SubscriptionFallbackSignal[] {
   let facts: Record<string, any> = {};
   try {
@@ -1380,16 +1401,17 @@ export function extractDispatchEventFallbackSignals(event: Record<string, any>):
   } catch {
     facts = {};
   }
+  const allowGenericEventField = !event?.source || String(event.source) === 'github' || event?.type === 'subscription.check';
   if (Array.isArray(facts?.batch) && facts.batch.length > 0) {
     const out: SubscriptionFallbackSignal[] = [];
     for (const item of facts.batch) {
       if (!item || typeof item !== 'object') continue;
-      const sig = signalFromFactsRecord(item as Record<string, any>);
+      const sig = signalFromFactsRecord(item as Record<string, any>, undefined, allowGenericEventField);
       if (sig) out.push(sig);
     }
     if (out.length > 0) return out;
   }
-  const single = signalFromFactsRecord(facts, event.object_number);
+  const single = signalFromFactsRecord(facts, event.object_number, allowGenericEventField);
   return single ? [single] : [];
 }
 
@@ -1812,6 +1834,7 @@ export async function activeRepositorySubscriptions(
   const signals = filterSignal == null
     ? null
     : (Array.isArray(filterSignal) ? filterSignal : [filterSignal]);
+  if (signals !== null && !signals.length) return [];
   const rows = oldShape(await store.pg.sql`SELECT s.*, t.summary AS task_summary, t.status AS task_status, t.kind AS task_kind
     FROM event_subscriptions s JOIN tasks t ON t.id = s.task_id
     WHERE s.repository_id=${repositoryId} AND s.state='active' AND s.timeout_at>${now}

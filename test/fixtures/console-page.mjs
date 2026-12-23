@@ -100,7 +100,7 @@ export function loadConsole(files, respond) {
   const Option = function (text, value) { return Object.assign(new PageElement('option'), { textContent: text, value, disabled: false }); };
   const context = vm.createContext({ document, Node: PageElement, Option, fetch, location: { hash: '', pathname: '/' }, history: { pushState() {} }, addEventListener() {},
     matchMedia: media => ({ media, matches: false, addEventListener() {} }),
-    setInterval: () => 0, clearInterval() {}, setTimeout, clearTimeout, URL, URLSearchParams, AbortController, Blob, console });
+    setInterval: () => 0, clearInterval() {}, setTimeout, clearTimeout, queueMicrotask, URL, URLSearchParams, AbortController, Blob, console });
   context.window = context;
   context.navigator = { language: 'zh-CN' };
   context.localStorage = { getItem() { return null; }, setItem() {}, removeItem() {} };

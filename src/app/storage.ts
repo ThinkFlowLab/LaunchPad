@@ -334,6 +334,11 @@ export class StorageReport {
       if (method === 'GET') return this.reclaim.state();
       return fail(405, 'method_not_allowed');
     }
+    if (path === '/api/storage/dispatch-backlog') {
+      superAdmin(user);
+      if (method !== 'GET') return fail(405, 'method_not_allowed');
+      return { dispatch_backlog: this.dispatchBacklog?.status() ?? null };
+    }
     if (path === '/api/storage/retention') return this.retention(user, method, input);
     if (path === '/api/storage/scan-schedule') return this.scanSchedule(user, method, input);
     if (path !== '/api/storage' || method !== 'GET') return undefined;

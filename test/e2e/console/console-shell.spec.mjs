@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { harness, setup, account, repository, testPassword } from '../../fixtures/helpers.mjs';
+import { DispatchBacklogMonitor } from '../../../dist/dispatch/backlog.js';
 
 import { seed } from '../../fixtures/store.mjs';
 async function login(page,h,password,username='administrator',hash='#/projects') {
@@ -214,5 +215,68 @@ test('a personal assignment moves from the console to the selected local client 
     await expect(card.getByText('取消派单')).toHaveCount(0);
     await page.setViewportSize({ width: 390, height: 844 });
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  } finally { await h.stop(); }
+});
+
+test('super-admin sees global dispatch backlog banner across console routes until recovery; non-super-admin never sees it (#307)', async ({ page }) => {
+  await page.clock.install();
+  let monitor;
+  const h = await harness(undefined, undefined, store => {
+    monitor = new DispatchBacklogMonitor(store, { log: () => {} });
+    return { dispatchBacklog: monitor };
+  });
+  const errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  try {
+    const { admin, password } = await setup(h);
+    const acc = await account(admin);
+    await repository(admin, acc.id, '101');
+    const memberPassword = testPassword();
+    await admin('/api/users', 'POST', { username: 'member-backlog', password: memberPassword, repository_ids: ['101'] });
+
+    const agedAt = new Date(Date.now() - 16 * 60_000).toISOString();
+    await h.store.pg.sql`INSERT INTO dispatch_events(id,repository_id,event_key,type,source,summary,facts,options,thread_key,state,next_run_at,created_at)
+      SELECT 'e2e-backlog-' || n, '101', 'e2e-backlog-' || n, 'issue.updated', 'github', 'backlog', '{}', '[]', '101:issue:' || n, 'pending', 0, ${agedAt}
+      FROM generate_series(1, 5) n`;
+    await monitor.check();
+
+    // 1. Super admin sees the banner on workbench, navigates via its link to #/settings/storage, and keeps layout clean on desktop & mobile.
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await login(page, h, password, 'administrator', '#/workbench');
+    const banner = page.getByTestId('dispatch-backlog-banner');
+    await expect(banner).toBeVisible();
+    await expect(banner).toContainText('分派队列积压告警');
+    await expect(banner).toContainText('5 条');
+    await expect(banner).toContainText('fixture/project-101 5 条');
+    await banner.getByTestId('dispatch-backlog-storage-link').click();
+    await expect(page).toHaveURL(/#\/settings\/storage$/);
+    await expect(banner).toBeVisible();
+    for (const width of [390, 1440]) {
+      await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    }
+
+    // 2. Once backlog recovers, the 60s lightweight poll hides the banner automatically without reload.
+    await h.store.pg.sql`UPDATE dispatch_events SET state='decided', decided_at=${new Date().toISOString()} WHERE state='pending'`;
+    await monitor.check();
+    const pollResp = page.waitForResponse(r => new URL(r.url()).pathname === '/api/storage/dispatch-backlog' && r.status() === 200);
+    await page.clock.runFor(61_000);
+    await pollResp;
+    await expect(banner).toBeHidden();
+
+    // 3. Re-trigger backlog, sign out, and sign in as non-super-admin -> banner stays hidden and /api/storage/dispatch-backlog is never requested.
+    await h.store.pg.sql`UPDATE dispatch_events SET state='pending', decided_at=NULL WHERE id LIKE 'e2e-backlog-%'`;
+    await monitor.check();
+    let memberBacklogRequests = 0;
+    page.on('request', req => {
+      if (new URL(req.url()).pathname === '/api/storage/dispatch-backlog') memberBacklogRequests++;
+    });
+    await page.locator('#logout').click();
+    await expect(page.locator('#access')).toBeVisible();
+    await login(page, h, memberPassword, 'member-backlog', '#/workbench');
+    await expect(banner).toBeHidden();
+    await page.clock.runFor(65_000);
+    expect(memberBacklogRequests).toBe(0);
+    expect(errors).toEqual([]);
   } finally { await h.stop(); }
 });

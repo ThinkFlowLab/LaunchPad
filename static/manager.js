@@ -407,6 +407,18 @@ async function managerChanged() {
     if (held && held.editor.value === held.initial) { held.editor.value = manager.prompt.content; held.initial = manager.prompt.content; Object.assign(current.managerDraft, { value: manager.prompt.content, revision: manager.prompt.revision, dirty: false }); held.reader.refresh(); }
   } catch { /* The next visit reads it again. */ }
 }
+function dispatchWaitAge(iso) {
+  const started = Date.parse(iso);
+  if (!Number.isFinite(started)) return null;
+  const ageMs = Math.max(0, Date.now() - started);
+  const minutes = Math.round(ageMs / 60000);
+  if (minutes < 1) return { ageMs, text: '少于 1 分钟' };
+  if (minutes < 60) return { ageMs, text: `${minutes} 分钟` };
+  const hours = Math.floor(minutes / 60), restMinutes = minutes % 60;
+  if (hours < 24) return { ageMs, text: restMinutes ? `${hours} 小时 ${restMinutes} 分钟` : `${hours} 小时` };
+  const days = Math.floor(hours / 24), restHours = hours % 24;
+  return { ageMs, text: restHours ? `${days} 天 ${restHours} 小时` : `${days} 天` };
+}
 // This reader belongs to one mounted project page; a newer permission error invalidates every older response.
 function dispatchCard() {
   const target = current, token = renderToken, id = target.id, section = card('最近的分派');
@@ -414,6 +426,35 @@ function dispatchCard() {
   const live = () => current === target && renderToken === token && current.section === 'activity' && section.isConnected;
   const initial = new URLSearchParams(location.hash.split('?')[1] || ''), filters = {};
   for (const key of ['state', 'decision', 'type', 'from', 'until']) filters[key] = initial.get('dispatch_' + key) || '';
+  const queueSummary = element('div', '', 'dispatch-queue-summary');
+  queueSummary.dataset.testid = 'dispatch-queue-summary';
+  queueSummary.hidden = true;
+  const renderQueueSummary = summary => {
+    if (!summary || typeof summary !== 'object') {
+      queueSummary.hidden = true;
+      queueSummary.removeAttribute('data-state');
+      queueSummary.replaceChildren();
+      return;
+    }
+    const pending = Math.max(0, Number(summary.pending_count ?? 0) || 0);
+    const dispatching = Math.max(0, Number(summary.dispatching_count ?? 0) || 0);
+    const oldestAt = typeof summary.oldest_pending_at === 'string' && summary.oldest_pending_at ? summary.oldest_pending_at : null;
+    const waited = pending > 0 && oldestAt ? dispatchWaitAge(oldestAt) : null;
+    const alerting = pending > 500 || (waited ? waited.ageMs > 10 * 60_000 : false);
+    const active = pending > 0 || dispatching > 0;
+    const stateLabel = alerting ? '本仓分派存在积压' : active ? '本仓分派排队中' : '本仓分派队列空闲';
+    const tone = alerting ? 'warning' : active ? 'info' : '';
+    queueSummary.dataset.state = alerting ? 'alert' : active ? 'active' : 'idle';
+    const fmt = n => n.toLocaleString('zh-CN');
+    const summaryText = `等待处理 ${fmt(pending)} 条 · 处理中 ${fmt(dispatching)} 条`
+      + (waited ? ` · 最老等待 ${waited.text}` : '');
+    const nodes = [badge(stateLabel, tone), element('span', summaryText, 'dispatch-queue-summary-text')];
+    if (pending > 0 && oldestAt) {
+      nodes.push(element('span', `（最老事件创建于 ${timestamp(oldestAt) || oldestAt}）`, 'muted'));
+    }
+    queueSummary.replaceChildren(...nodes);
+    queueSummary.hidden = false;
+  };
   const form = element('form', '', 'dispatch-filters'), list = element('ol', '', 'manager-dispatch'), message = element('p', '', 'view-error');
   message.setAttribute('role', 'alert');
   const choose = (name, label, entries) => {
@@ -431,8 +472,9 @@ function dispatchCard() {
   const apply = element('button', '应用分派筛选'); apply.type = 'submit';
   const refresh = button('重新读取分派', () => void load(false)), more = button('更早的分派', () => void load(true)), count = note('尚未读取，分派状态未知。'); more.hidden = true;
   form.append(apply);
-  section.append(note('筛选事件收到的时间；时间按本机时区 ' + Intl.DateTimeFormat().resolvedOptions().timeZone + ' 输入。这里显示最终任务分派，工具操作需结合已保存理由核对。等待或读取失败时，最终决定仍未知。'), form, element('div', '', 'actions'), message, count, list, more);
-  form.nextElementSibling.append(refresh);
+  const actions = element('div', '', 'actions');
+  actions.append(refresh);
+  section.append(queueSummary, note('筛选事件收到的时间；时间按本机时区 ' + Intl.DateTimeFormat().resolvedOptions().timeZone + ' 输入。这里显示最终任务分派，工具操作需结合已保存理由核对。等待或读取失败时，最终决定仍未知。'), form, actions, message, count, list, more);
   const dialog = document.createElement('dialog'); dialog.className = 'dispatch-detail'; dialog.setAttribute('aria-label', '分派详情');
   const detailStatus = element('p', '', 'muted'); detailStatus.setAttribute('role', 'status');
   const detailMessage = element('p', '', 'view-error'), body = element('div', '', 'dispatch-detail-body'), footer = element('div', '', 'actions'); detailMessage.setAttribute('role', 'alert');
@@ -449,6 +491,7 @@ function dispatchCard() {
   const forbidden = err => {
     if (![401, 403].includes(err.status)) return false;
     revoked = true; request++; detailRequest++; loading = false; detailBusy = false; rows = []; detail = null; selected = null; detailStatus.textContent = ''; list.replaceChildren(); body.replaceChildren();
+    renderQueueSummary(null);
     if (dialog.open) dialog.close(); address(); more.hidden = true; count.textContent = '当前身份无法读取分派，已清空旧记录。'; controls(); return true;
   };
   const canRetry = event => event && event.error?.terminal!==true && event.error?.code!=='dispatch_cancelled' && (event.state === 'failed' || event.state === 'pending' && event.error && event.next_run_at > 0);
@@ -464,6 +507,7 @@ function dispatchCard() {
       if (!live() || own !== request) return;
       revoked = false; const seen = new Set(append ? rows.map(row => row.id) : []);
       rows = [...(append ? rows : []), ...page.events.filter(row => !seen.has(row.id))]; cursor = page.next_cursor; loaded = true;
+      if (page.queue_summary) renderQueueSummary(page.queue_summary);
       list.replaceChildren(...rows.map(row => dispatchEntry(row, event => openDetail(event.id))));
       count.textContent = rows.length ? `已读取 ${rows.length} 条分派，按事件收到时间倒序。` : '当前筛选没有分派记录。';
       more.hidden = !page.has_more; address();

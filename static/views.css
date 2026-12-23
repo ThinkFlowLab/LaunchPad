@@ -587,6 +587,11 @@ button.danger{background:#a02b31;border-color:#a02b31;color:#fff}
 .manager-dispatch-entry p{margin:0;overflow-wrap:anywhere}.manager-dispatch-head{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px}
 
 /* Manager history filters wrap into the same readable controls on narrow screens. */
+.dispatch-queue-summary{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2) var(--space-3);margin:0 0 var(--space-3);padding:var(--space-3) var(--space-4);border:1px solid var(--color-border);border-radius:var(--radius-3);background:var(--color-surface-alt);color:var(--color-text);font-size:var(--font-size-label);line-height:var(--line-height-body);min-width:0;overflow-wrap:anywhere}
+.dispatch-queue-summary[hidden]{display:none}
+.dispatch-queue-summary[data-state=alert]{border-color:var(--color-warning-border);background:var(--color-warning-bg)}
+.dispatch-queue-summary[data-state=active]{border-color:var(--color-info-border);background:var(--color-info-bg)}
+.dispatch-queue-summary-text{font-weight:550;min-width:0}
 .dispatch-filters{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr));gap:12px;align-items:end;margin:12px 0}
 .dispatch-filters label{display:grid;gap:5px;min-width:0}.dispatch-filters input,.dispatch-filters select{width:100%;min-width:0;box-sizing:border-box}
 .dispatch-reader>.actions{margin-bottom:10px}.dispatch-reader>ol{margin-bottom:12px}

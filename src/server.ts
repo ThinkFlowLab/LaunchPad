@@ -671,7 +671,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       respond(res, 201, uploaded);
       return;
     }
-    if (path === '/api/me/profile' || path === '/api/users' || path.startsWith('/api/users/')) res.setHeader('Cache-Control', 'private, no-store');
+    if (path === '/api/me/profile' || path === '/api/users' || path.startsWith('/api/users/') || path === '/api/storage/dispatch-backlog') res.setHeader('Cache-Control', 'private, no-store');
     const input: Json = mutation ? await readJsonInput(req, method, path) : {};
     if (path === '/api/setup' && method === 'POST') {
       fields(input, ['username', 'password']);
@@ -722,7 +722,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
         can_manage_feishu_apps: user.context ? await applicationConsole(store, user.context) : false,
         // The experimental eval task-bank console ships dark (#83): only super admins learn the flag
         // exists, so every other session's identity payload stays byte-identical with the flag off.
-        ...(user.role === 'super_admin' ? { eval_task_bank_ui: evalTaskBankUiEnabled(store), eval_skill_candidates_ui: evalSkillCandidatesUiEnabled(store), eval_skill_variants_pairing: evalSkillVariantsPairingEnabled(store), eval_skill_promotion: evalSkillPromotionEnabled(store), eval_pr_replay: evalPrReplayEnabled(store) } : {}),
+        ...(user.role === 'super_admin' ? { eval_task_bank_ui: evalTaskBankUiEnabled(store), eval_skill_candidates_ui: evalSkillCandidatesUiEnabled(store), eval_skill_variants_pairing: evalSkillVariantsPairingEnabled(store), eval_skill_promotion: evalSkillPromotionEnabled(store), eval_pr_replay: evalPrReplayEnabled(store), dispatch_backlog: dispatchBacklog.status() } : {}),
         github_verification: githubIdentity?.verification(user.id) ?? null,
       });
       return;

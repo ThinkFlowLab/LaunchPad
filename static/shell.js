@@ -3,6 +3,154 @@ const consoleMedia = matchMedia('(max-width:767px)');
 let consoleOwner = null, consoleRouteKey = null, accountMenuRoute = '';
 let consoleInboxProjectFilter = '', consoleInboxRepos = [], consoleInboxCount = 0;
 const consolePositions = new Map();
+const CONSOLE_DISPATCH_BACKLOG_POLL_MS = 60_000;
+let consoleDispatchBacklog = null, consoleDispatchBacklogOwner = null;
+let consoleDispatchBacklogTimer = null, consoleDispatchBacklogDelay = CONSOLE_DISPATCH_BACKLOG_POLL_MS;
+let consoleDispatchBacklogReading = false, consoleDispatchBacklogLastReadAt = 0;
+
+function syncConsoleBacklogHeight() {
+  const banner = $('dispatch-backlog-banner');
+  const height = banner && !banner.hidden && typeof banner.getBoundingClientRect === 'function'
+    ? Math.ceil(banner.getBoundingClientRect().height)
+    : 0;
+  document.documentElement.style?.setProperty?.('--console-backlog-height', height ? height + 'px' : '0px');
+  if (typeof managementChat !== 'undefined' && managementChat?.updateViewport) managementChat.updateViewport();
+}
+
+function renderDispatchBacklogBanner() {
+  const banner = $('dispatch-backlog-banner');
+  if (!banner) return;
+  const expired = typeof sessionExpired !== 'undefined' && sessionExpired;
+  const signedIn = !!me && !$('workspace').hidden && me.role === 'super_admin' && !expired;
+  const status = signedIn ? consoleDispatchBacklog : null;
+  if (!status?.alerting) {
+    banner.hidden = true;
+    banner.replaceChildren();
+    syncConsoleBacklogHeight();
+    return;
+  }
+  const snap = status.snapshot || {};
+  const pendingCount = Number.isFinite(Number(snap.pending_count))
+    ? Number(snap.pending_count).toLocaleString('zh-CN')
+    : '0';
+  const ageMin = (Math.max(0, Number(snap.oldest_pending_age_ms) || 0) / 60_000)
+    .toLocaleString('zh-CN', { maximumFractionDigits: 1 });
+  const topRepo = Array.isArray(snap.top_repositories) && snap.top_repositories.length ? snap.top_repositories[0] : null;
+  const topHint = topRepo
+    ? `（主要仓库：${topRepo.repository_name || topRepo.repository_id} ${Number(topRepo.pending_count || 0).toLocaleString('zh-CN')} 条）`
+    : '';
+  const main = element('div', '', 'dispatch-backlog-banner-main');
+  const icon = consoleIcon('alert');
+  icon.classList.add('dispatch-backlog-banner-icon');
+  const copy = element('span', '', 'dispatch-backlog-banner-copy');
+  copy.append(
+    element('strong', '分派队列积压告警'),
+    element('span', `当前待处理 ${pendingCount} 条，最老滞留 ${ageMin} 分钟${topHint}。`),
+  );
+  main.append(icon, copy);
+  const link = element('a', '查看存储与清理', 'button-link btn-secondary dispatch-backlog-banner-link');
+  link.href = '#/settings/storage';
+  link.dataset.testid = 'dispatch-backlog-storage-link';
+  banner.replaceChildren(main, link);
+  banner.hidden = false;
+  syncConsoleBacklogHeight();
+}
+
+function updateConsoleDispatchBacklog(status, ownerId = me?.id ?? null) {
+  const expired = typeof sessionExpired !== 'undefined' && sessionExpired;
+  if (!me || me.role !== 'super_admin' || expired || (ownerId != null && ownerId !== me.id)) {
+    consoleDispatchBacklog = null;
+    renderDispatchBacklogBanner();
+    return;
+  }
+  consoleDispatchBacklogOwner = me.id;
+  consoleDispatchBacklog = status && typeof status === 'object' ? status : null;
+  me.dispatch_backlog = consoleDispatchBacklog;
+  consoleDispatchBacklogLastReadAt = Date.now();
+  renderDispatchBacklogBanner();
+}
+
+function stopDispatchBacklogWatch() {
+  if (consoleDispatchBacklogTimer) {
+    clearTimeout(consoleDispatchBacklogTimer);
+    consoleDispatchBacklogTimer = null;
+  }
+  consoleDispatchBacklog = null;
+  consoleDispatchBacklogOwner = null;
+  consoleDispatchBacklogDelay = CONSOLE_DISPATCH_BACKLOG_POLL_MS;
+  consoleDispatchBacklogLastReadAt = 0;
+  renderDispatchBacklogBanner();
+}
+
+function scheduleDispatchBacklogPoll(delay = CONSOLE_DISPATCH_BACKLOG_POLL_MS) {
+  if (consoleDispatchBacklogTimer) {
+    clearTimeout(consoleDispatchBacklogTimer);
+    consoleDispatchBacklogTimer = null;
+  }
+  const expired = typeof sessionExpired !== 'undefined' && sessionExpired;
+  if (!me || me.role !== 'super_admin' || expired || document.hidden) return;
+  consoleDispatchBacklogTimer = setTimeout(() => {
+    consoleDispatchBacklogTimer = null;
+    void pollDispatchBacklog();
+  }, delay);
+}
+
+async function pollDispatchBacklog() {
+  const expired = typeof sessionExpired !== 'undefined' && sessionExpired;
+  if (!me || me.role !== 'super_admin' || expired || document.hidden || consoleDispatchBacklogReading) return;
+  const owner = me.id;
+  consoleDispatchBacklogReading = true;
+  try {
+    const res = await api('/api/storage/dispatch-backlog');
+    const stillExpired = typeof sessionExpired !== 'undefined' && sessionExpired;
+    if (!me || me.id !== owner || me.role !== 'super_admin' || stillExpired) return;
+    consoleDispatchBacklogDelay = CONSOLE_DISPATCH_BACKLOG_POLL_MS;
+    updateConsoleDispatchBacklog(res?.dispatch_backlog ?? null, owner);
+    scheduleDispatchBacklogPoll(CONSOLE_DISPATCH_BACKLOG_POLL_MS);
+  } catch (err) {
+    const stillExpired = typeof sessionExpired !== 'undefined' && sessionExpired;
+    if (!me || me.id !== owner || me.role !== 'super_admin' || stillExpired) return;
+    const next = typeof pollAfterError === 'function'
+      ? pollAfterError(err, consoleDispatchBacklogDelay === CONSOLE_DISPATCH_BACKLOG_POLL_MS ? 0 : consoleDispatchBacklogDelay)
+      : { terminal: [401, 403, 404].includes(err?.status), delay: CONSOLE_DISPATCH_BACKLOG_POLL_MS };
+    if (next.terminal) {
+      if (err?.status === 401 || err?.status === 403) stopDispatchBacklogWatch();
+      return;
+    }
+    consoleDispatchBacklogDelay = Math.min(300_000, Math.max(CONSOLE_DISPATCH_BACKLOG_POLL_MS, next.delay * 2));
+    scheduleDispatchBacklogPoll(consoleDispatchBacklogDelay);
+  } finally {
+    consoleDispatchBacklogReading = false;
+  }
+}
+
+function syncDispatchBacklogWatch(signedIn) {
+  const expired = typeof sessionExpired !== 'undefined' && sessionExpired;
+  if (!signedIn || me.role !== 'super_admin' || expired) {
+    stopDispatchBacklogWatch();
+    return;
+  }
+  if (consoleDispatchBacklogOwner !== me.id) {
+    if (consoleDispatchBacklogTimer) {
+      clearTimeout(consoleDispatchBacklogTimer);
+      consoleDispatchBacklogTimer = null;
+    }
+    consoleDispatchBacklogOwner = me.id;
+    consoleDispatchBacklog = me.dispatch_backlog ?? null;
+    consoleDispatchBacklogDelay = CONSOLE_DISPATCH_BACKLOG_POLL_MS;
+    consoleDispatchBacklogLastReadAt = me.dispatch_backlog !== undefined ? Date.now() : 0;
+    renderDispatchBacklogBanner();
+    scheduleDispatchBacklogPoll(CONSOLE_DISPATCH_BACKLOG_POLL_MS);
+    return;
+  }
+  if (me.dispatch_backlog !== undefined && consoleDispatchBacklog === null) {
+    consoleDispatchBacklog = me.dispatch_backlog;
+  }
+  renderDispatchBacklogBanner();
+  if (!consoleDispatchBacklogTimer && !consoleDispatchBacklogReading) {
+    scheduleDispatchBacklogPoll(consoleDispatchBacklogDelay);
+  }
+}
 
 function syncConsoleInboxBadge(total) {
   consoleInboxCount = Number.isFinite(Number(total)) && Number(total) > 0 ? Number(total) : 0;
@@ -272,6 +420,7 @@ function syncConsoleShell() {
     if (typeof resetPersonalApps === 'function') resetPersonalApps();
     consoleOwner = me?.id || null; consolePositions.clear(); consoleRouteKey = null;
     consoleInboxProjectFilter = ''; consoleInboxRepos = []; syncConsoleInboxBadge(0);
+    stopDispatchBacklogWatch();
     syncConsoleScope();
     closeScopePicker(false);
     $('console-secondary-nav').replaceChildren(); $('console-page').replaceChildren();
@@ -289,9 +438,11 @@ function syncConsoleShell() {
     const pageScope = $('page-scope');
     if (pageScope) { pageScope.textContent = ''; pageScope.hidden = true; }
     syncScopePicker();
+    syncDispatchBacklogWatch(false);
     syncConsoleHeaderHeight();
     return;
   }
+  syncDispatchBacklogWatch(true);
   // The menu names the same person the sidebar shows beside the sign-out button.
   $('console-account-login').textContent = userDisplayName(me);
   $('console-account-role').textContent = currentRoleText();
@@ -698,7 +849,22 @@ function initConsoleShell() {
   const sectionRegion = element('div', '', 'console-section-region'); sectionRegion.id = 'console-section-region'; sectionRegion.hidden = true;
   const mobileScope = element('div', '', 'console-mobile-scope'); mobileScope.id = 'console-mobile-scope'; mobileScope.hidden = true;
   mobileScope.append(scopePickerButton('console-mobile-project'));
-  $('main-content').prepend(mobileScope, platformHeader, sectionRegion, secondary);
+  const backlogBanner = element('div', '', 'dispatch-backlog-banner');
+  backlogBanner.id = 'dispatch-backlog-banner';
+  backlogBanner.dataset.testid = 'dispatch-backlog-banner';
+  backlogBanner.setAttribute('role', 'alert');
+  backlogBanner.hidden = true;
+  $('main-content').prepend(mobileScope, backlogBanner, platformHeader, sectionRegion, secondary);
+  new ResizeObserver(() => syncConsoleBacklogHeight()).observe(backlogBanner);
+  document.addEventListener('visibilitychange', () => {
+    const expired = typeof sessionExpired !== 'undefined' && sessionExpired;
+    if (document.hidden || !me || me.role !== 'super_admin' || expired) return;
+    if (Date.now() - consoleDispatchBacklogLastReadAt >= CONSOLE_DISPATCH_BACKLOG_POLL_MS) {
+      void pollDispatchBacklog();
+    } else if (!consoleDispatchBacklogTimer && !consoleDispatchBacklogReading) {
+      scheduleDispatchBacklogPoll(Math.max(1000, CONSOLE_DISPATCH_BACKLOG_POLL_MS - (Date.now() - consoleDispatchBacklogLastReadAt)));
+    }
+  });
   // The fixed assistant page and the board's filter scroller share the space the mobile range bar consumes.
   new ResizeObserver(() => {
     const height = mobileScope.getBoundingClientRect().height;

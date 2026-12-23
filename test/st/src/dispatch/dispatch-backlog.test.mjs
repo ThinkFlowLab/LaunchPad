@@ -8,6 +8,7 @@ import {
 import { StorageReport } from '../../../../dist/app/storage.js';
 import { safeShutdown } from '../../../../dist/maintenance/safe-shutdown.js';
 import { channelGet } from '../../../../dist/channels/repo.js';
+import { harness, setup, account, repository, testPassword } from '../../../fixtures/helpers.mjs';
 import { openStore, seed } from '../../../fixtures/store.mjs';
 import { auditAll } from '../../../fixtures/identity-copies.mjs';
 import { channelFixture, privateChat, until } from '../../../fixtures/channel-fixture.mjs';
@@ -169,4 +170,56 @@ test('DispatchBacklogMonitor delivers platform_alert via Feishu DM to active sup
   assert.equal(after.state, 'failed');
   assert.equal(after.last_error, 'principal_inactive');
   assert.equal(sentTo('oc_admin_dm').length, 1, 'deactivated super_admin must not receive queued platform alert');
+});
+
+test('GET /api/storage/dispatch-backlog and /api/auth/me expose lightweight backlog status to super_admin only (#307)', async t => {
+  const baseMs = Date.parse('2026-12-23T11:00:00.000Z');
+  let clock = baseMs;
+  let monitor;
+  const h = await harness(t, undefined, store => {
+    monitor = new DispatchBacklogMonitor(store, { now: () => clock, log: () => {} });
+    return { dispatchBacklog: monitor };
+  });
+  const { admin } = await setup(h);
+  const acc = await account(admin);
+  await repository(admin, acc.id, '101');
+  const password = testPassword();
+  await admin('/api/users', 'POST', { username: 'project-member', password, repository_ids: ['101'] });
+  const member = h.client();
+  await member('/api/auth/login', 'POST', { username: 'project-member', password });
+
+  // Unauthenticated and non-super-admin access to /api/storage/dispatch-backlog is rejected,
+  // and /api/auth/me omits dispatch_backlog for non-super-admin.
+  assert.equal((await h.client()('/api/storage/dispatch-backlog')).status, 401);
+  assert.equal((await member('/api/storage/dispatch-backlog')).status, 403);
+  assert.equal((await admin('/api/storage/dispatch-backlog', 'POST', {})).status, 405);
+  const memberMe = await member('/api/auth/me');
+  assert.equal(memberMe.status, 200);
+  assert.equal('dispatch_backlog' in memberMe.value, false);
+
+  // Initially not alerting.
+  const quiet = await admin('/api/storage/dispatch-backlog');
+  assert.equal(quiet.status, 200);
+  assert.equal(quiet.value.dispatch_backlog.alerting, false);
+  const adminMeQuiet = await admin('/api/auth/me');
+  assert.equal(adminMeQuiet.value.dispatch_backlog.alerting, false);
+
+  // Trigger backlog alert (> 10m pending age) -> reflected immediately in both lightweight endpoints without running /api/storage scan.
+  await insertPending(h.store, 3, { repo: '101', createdAt: new Date(baseMs - 15 * 60_000).toISOString(), prefix: 'light-alert' });
+  await monitor.check(baseMs);
+  const alerting = await admin('/api/storage/dispatch-backlog');
+  assert.equal(alerting.status, 200);
+  assert.equal(alerting.value.dispatch_backlog.alerting, true);
+  assert.equal(alerting.value.dispatch_backlog.snapshot.pending_count, 3);
+  assert.equal(alerting.value.dispatch_backlog.snapshot.top_repositories[0].repository_name, 'fixture/project-101');
+  const adminMeAlerting = await admin('/api/auth/me');
+  assert.equal(adminMeAlerting.value.dispatch_backlog.alerting, true);
+  assert.equal(adminMeAlerting.value.dispatch_backlog.snapshot.pending_count, 3);
+
+  // Recovery clears alerting in both endpoints.
+  await h.store.pg.sql`UPDATE dispatch_events SET state='decided', decided_at=${new Date(baseMs + 60_000).toISOString()} WHERE state='pending'`;
+  clock = baseMs + 60_000;
+  await monitor.check(clock);
+  assert.equal((await admin('/api/storage/dispatch-backlog')).value.dispatch_backlog.alerting, false);
+  assert.equal((await admin('/api/auth/me')).value.dispatch_backlog.alerting, false);
 });

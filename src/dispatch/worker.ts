@@ -121,6 +121,8 @@ export class Dispatcher {
       const defaultTarget = event.object_type && event.object_number
         ? { type: event.object_type === 'pr' ? 'pr' as const : 'issue' as const, number: Number(event.object_number) }
         : null;
+      // context.subscriptions is already signal-filtered to active, non-timer, non-exact-key, within-budget fuzzy
+      // subscriptions matching this event (#307), so unrelated/exact-key/exhausted subscriptions preserve standing-rule ignore.
       const hasSubscriptions = Boolean(context.subscriptions?.length);
       const staleSubscriptionCheck = event.type === 'subscription.check'
         && (!context.configuration?.policy?.enabled || !hasSubscriptions || !context.continuations.length);

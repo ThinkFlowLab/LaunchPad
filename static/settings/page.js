@@ -65,6 +65,9 @@ const settingsCards = {
   async storage(request, _id, retained, { personal = !isSuperAdminUser() } = {}) {
     const raw = await api('/api/storage'), size = storageSize, count = value => Number.isFinite(value) ? value.toLocaleString('zh-CN') : '未知';
     const view = personal ? { refreshed_at: raw.refreshed_at ?? null, manager_read_at: raw.manager_read_at ?? null, manager_error: raw.manager_error ?? null, scan_schedule: raw.scan_schedule ?? null, projects: raw.projects ?? [] } : raw;
+    if (!personal && typeof updateConsoleDispatchBacklog === 'function') {
+      updateConsoleDispatchBacklog(view.runtime?.dispatch_backlog ?? null);
+    }
     const expiry = state => !state ? '读不到' : `保留 ${state.window_days} 天；` + (state.last_pass ? `最近一次 ${timeText(state.last_pass.finished_at)} 删除 ${count(state.last_pass.files)} 个文件（${size(state.last_pass.bytes)}）` : '尚未运行')
       + (state.last_error ? `；最近一个错误：${state.last_error}` : '');
     const time = value => value ? timeText(value) : '—', row = (table, cells) => { const tr = document.createElement('tr'); for (const text of cells) tr.append(element('td', text)); table.body.append(tr); };

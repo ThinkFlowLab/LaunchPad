@@ -12,6 +12,7 @@ import { ProjectService } from '../../../../dist/projects/service.js';
 import { pruneDispatchThreads, pruneFiltered } from '../../../../dist/dispatch/store.js';
 import { pruneDecidedDispatchEvents, pruneLegacySubscriptionCheckThreads } from '../../../../dist/dispatch/retention.js';
 import { DispatchBacklogMonitor } from '../../../../dist/dispatch/backlog.js';
+import { dispatchList } from '../../../../dist/dispatch/view.js';
 import { pruneProcessedDeliveries } from '../../../../dist/app/webhook-processor.js';
 import { botPrWakeRevisionFacts } from '../../../../dist/review/bot-pr-wake.js';
 import { revisionFacts } from '../../../../dist/review/queue.js';
@@ -857,4 +858,15 @@ test('#301 claimDispatchEvent uses a single materialized active CTE + window fun
   const backlogPlan = await pgPlan(store, backlogSeen.find(s => /min\(created_at\) FILTER/.test(s)));
   assert.match(backlogPlan, /dispatch_events_thread_head/, backlogPlan);
   assert.doesNotMatch(backlogPlan, /Seq Scan on dispatch_events/, backlogPlan);
+
+  // Verify repository-scoped dispatchList queue_summary also hits dispatch_events_thread_head without Seq Scan (#307).
+  const { result: listRes, seen: listSeen } = await pgStatements(store, () => dispatchList(store, 'r1', new URLSearchParams('limit=20')));
+  assert.equal(listRes.queue_summary.pending_count, 4001);
+  assert.equal(listRes.queue_summary.dispatching_count, 0);
+  assert.equal(listRes.queue_summary.oldest_pending_at, nowAt);
+  const queueSummaryStmt = listSeen.find(s => /min\(created_at\) FILTER/.test(s));
+  assert.ok(queueSummaryStmt, 'dispatchList must execute queue_summary query');
+  const queueSummaryPlan = await pgPlan(store, queueSummaryStmt);
+  assert.match(queueSummaryPlan, /dispatch_events_thread_head/, queueSummaryPlan);
+  assert.doesNotMatch(queueSummaryPlan, /Seq Scan on dispatch_events/, queueSummaryPlan);
 });

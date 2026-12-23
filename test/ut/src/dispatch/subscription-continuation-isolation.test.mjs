@@ -70,16 +70,34 @@ async function createFixture(t) {
   return { store, now, seedTask, subscribe };
 }
 
-test('continuations distinguishes same-object tasks from cross-object subscription candidates and deduplicates multi-subscription tasks', async t => {
+test('continuations distinguishes same-object tasks from matching cross-object fuzzy subscription candidates and excludes unrelated/exact-key subscriptions', async t => {
   const { store, seedTask, subscribe } = await createFixture(t);
   const subTask = await seedTask('t-1314', {
     status: 'waiting_event',
     objectNumber: 1314,
     target: { type: 'pr', number: 1314, ref: SHA_1314 },
-    summary: 'PR #1314 waiting on CI',
+    summary: 'PR #1314 waiting on companion review and CI',
   });
+  await subscribe(subTask, { events: ['pull_request_review'], note: 'wait companion review' });
+  await subscribe(subTask, { events: ['*'], note: 'broad fuzzy watch' });
   await subscribe(subTask, { events: ['workflow_run'], workflow: 'ci.yml', note: 'wait ci' });
   await subscribe(subTask, { events: ['check_suite'], head_sha: SHA_1314.slice(0, 12), note: 'wait checks' });
+
+  // Unrelated / exact-key subscriptions on another task must NOT leak into pull_request_review continuations (#307).
+  const exactTask = await seedTask('t-exact-1315', {
+    status: 'waiting_event',
+    objectNumber: 1315,
+    target: { type: 'pr', number: 1315, ref: SHA_1314 },
+    summary: 'PR #1315 waiting on exact workflow run',
+  });
+  await subscribe(exactTask, { events: ['workflow_run'], run_id: 991315, workflow: 'gaia.yml', note: 'exact run id' });
+  const unrelatedTask = await seedTask('t-unrelated-1316', {
+    status: 'waiting_event',
+    objectNumber: 1316,
+    target: { type: 'pr', number: 1316, ref: SHA_1314 },
+    summary: 'PR #1316 waiting on workflow_run',
+  });
+  await subscribe(unrelatedTask, { events: ['workflow_run'], workflow: 'nightly.yml', note: 'wait nightly' });
 
   const review1445 = await seedTask('rev-1445', {
     status: 'succeeded',
@@ -107,6 +125,15 @@ test('continuations distinguishes same-object tasks from cross-object subscripti
       { task_id: 'rev-1445', match: 'object', object_type: 'pr', object_number: 1445 },
       { task_id: 't-1314', match: 'subscription', object_type: 'pr', object_number: 1314 },
     ],
+  );
+  const ctx1445 = await dispatchContext(store, ev1445);
+  assert.deepEqual(
+    ctx1445.subscriptions?.map(s => ({ task_id: s.task_id, events: s.events })),
+    [
+      { task_id: 't-1314', events: ['pull_request_review'] },
+      { task_id: 't-1314', events: ['*'] },
+    ],
+    'dispatchContext.subscriptions exposes only matching fuzzy subscriptions, excluding workflow_run/check_suite/exact-key rows',
   );
 
   // When an event arrives on PR #1314 itself, t-1314 is a same-object continuation (not duplicated as a subscription candidate).
@@ -149,7 +176,10 @@ test('continuations distinguishes same-object tasks from cross-object subscripti
   const evSubCheck = copyGet(store, "SELECT * FROM dispatch_events WHERE delivery_id='deliv-sub-900'");
   assert.deepEqual(
     (await continuations(store, evSubCheck)).map(c => ({ task_id: c.task_id, match: c.match })),
-    [{ task_id: 't-1314', match: 'subscription' }],
+    [
+      { task_id: 't-1314', match: 'subscription' },
+      { task_id: 't-unrelated-1316', match: 'subscription' },
+    ],
   );
 });
 
@@ -160,7 +190,7 @@ test('standing rules, option.unless_continued, and ruleDecider never match cross
     objectNumber: 1314,
     target: { type: 'pr', number: 1314, ref: SHA_1314 },
   });
-  await subscribe(subTask, { events: ['workflow_run'], note: 'waiting on CI for PR #1314' });
+  await subscribe(subTask, { events: ['*'], note: 'waiting on cross-object repository signal for PR #1314' });
 
   // 1) PR #1445 has only a succeeded review; pull_request.updated must NOT hit pull-request-update (continue_active).
   await seedTask('rev-1445', {
@@ -325,7 +355,7 @@ test('resolveSubscriptionsByManager ignores synthetic control-plane facts.event 
     summary: '内部巡检：PR #1500',
     facts: { event: 'bot_pr_patrol', action: 'patrol', pr_number: 1500 },
     object: { type: 'pr', number: 1500 },
-    options: [],
+    options: [{ id: 'development', work: 'development.pr', title: '复核并继续推进 bot PR #1500', spec: { type: 'generic', number: 1500, head: SHA_1314 } }],
   }), 1);
   const patrolEvent = copyGet(store, "SELECT * FROM dispatch_events WHERE event_key='bot-pr-patrol:1500:1'");
   assert.equal(await resolveSubscriptionsByManager(store, 't-multi-sub', patrolEvent, '巡检信号命中 PR 订阅'), true);
@@ -633,4 +663,55 @@ test('queueSubscriptionFallbackEvent coalesces concurrent webhooks into a single
   const prState = copyGet(store, "SELECT conflict_suppressed_head_sha, patrol_status FROM bot_pr_states WHERE repository_id='101' AND number=1445");
   assert.equal(prState?.conflict_suppressed_head_sha, SHA_1445);
   assert.equal(prState?.patrol_status, 'suppressed_dirty');
+});
+
+test('storeEvent, continuations, and dispatchContext isolate ordinary events from exact-key, over-budget, and mismatched subscriptions (#307)', async t => {
+  const { store, seedTask, subscribe } = await createFixture(t);
+  t.after(() => resetSubscriptionFallbackConfig());
+  configureSubscriptionFallback({ maxEvalsPerSubscription: 2 });
+
+  // Lower capability_ceiling to read so issue.opened passes event_filter but offers no allowed work in storeEvent (work_inactive).
+  await seed(store, "UPDATE policies SET capability_ceiling='read' WHERE repository_id='101'");
+
+  const exactTask = await seedTask('t-307-exact', { status: 'waiting_event', objectNumber: 301, target: { type: 'pr', number: 301, ref: SHA_1314 } });
+  await subscribe(exactTask, { events: ['workflow_run'], run_id: 90307, workflow: 'gaia.yml', note: 'exact workflow run' });
+  await subscribe(exactTask, { events: ['issues'], object_number: 501, action: 'opened', note: 'exact issue opened' });
+
+  const mismatchTask = await seedTask('t-307-mismatch', { status: 'waiting_event', objectNumber: 302, target: { type: 'pr', number: 302, ref: SHA_1314 } });
+  await subscribe(mismatchTask, { events: ['workflow_run'], workflow: 'ci.yml', note: 'unrelated workflow_run' });
+  await subscribe(mismatchTask, { events: ['issues'], object_number: 999, note: 'wrong issue number' });
+
+  const budgetTask = await seedTask('t-307-budget', { status: 'waiting_event', objectNumber: 303, target: { type: 'pr', number: 303, ref: SHA_1314 } });
+  const exhaustedSub = await subscribe(budgetTask, { events: ['issues'], note: 'exhausted budget fuzzy issue sub' });
+  await store.pg.sql`UPDATE event_subscriptions SET fallback_eval_count=2 WHERE id=${exhaustedSub.id}`;
+
+  // 1) Ordinary issue.opened #501 offers no allowed work and has only exact-key / mismatched / over-budget subscriptions ->
+  //    storeEvent MUST NOT bypass work_inactive!
+  const issue501 = { number: 501, state: 'open', title: 'Issue #501', body: 'Hello', user: { id: 5, login: 'alice' }, labels: [] };
+  assert.equal(await queueWebhook(store, '101', 'issues', { action: 'opened', issue: issue501, sender: { type: 'User', login: 'alice', id: 5 } }, 'deliv-307-501'), 0);
+  const filtered501 = copyGet(store, "SELECT state,result FROM dispatch_events WHERE delivery_id='deliv-307-501'");
+  assert.equal(filtered501?.state, 'filtered');
+  assert.equal(JSON.parse(filtered501.result).filtered, 'work_inactive');
+
+  // 2) Once a genuinely matching within-budget fuzzy subscription exists, storeEvent keeps the event even with no allowed work
+  //    and exposes ONLY that matching subscription.
+  const fuzzyTask = await seedTask('t-307-fuzzy', { status: 'waiting_event', objectNumber: 304, target: { type: 'pr', number: 304, ref: SHA_1314 } });
+  const fuzzySub = await subscribe(fuzzyTask, { events: ['issues'], note: 'fuzzy watch for matching issue opened' });
+  const issue503 = { number: 503, state: 'open', title: 'Issue #503', body: 'Hello', user: { id: 5, login: 'alice' }, labels: [] };
+  assert.equal(await queueWebhook(store, '101', 'issues', { action: 'opened', issue: issue503, sender: { type: 'User', login: 'alice', id: 5 } }, 'deliv-307-503'), 1);
+  const ev503 = copyGet(store, "SELECT * FROM dispatch_events WHERE delivery_id='deliv-307-503'");
+  assert.equal(ev503.state, 'pending');
+  const ctx503 = await dispatchContext(store, ev503);
+  assert.deepEqual(ctx503.continuations.map(c => [c.task_id, c.match]), [['t-307-fuzzy', 'subscription']]);
+  assert.deepEqual(ctx503.subscriptions?.map(s => s.subscription_id), [fuzzySub.id]);
+
+  // 3) For an ordinary PR event that DOES offer work, none of the exact-key/mismatched/over-budget or issues-only fuzzy subscriptions
+  //    may leak into continuations or dispatchContext.subscriptions.
+  await seed(store, "UPDATE policies SET capability_ceiling='develop' WHERE repository_id='101'");
+  const pr502 = { number: 502, state: 'open', draft: false, title: 'PR #502', head: { sha: SHA_1445, ref: 'feat/502' }, base: { ref: 'main' }, user: { id: 5, login: 'alice' } };
+  assert.equal(await queueWebhook(store, '101', 'pull_request', { action: 'opened', pull_request: pr502, sender: { type: 'User', login: 'alice', id: 5 } }, 'deliv-307-502'), 1);
+  const ev502 = copyGet(store, "SELECT * FROM dispatch_events WHERE delivery_id='deliv-307-502'");
+  const ctx502 = await dispatchContext(store, ev502);
+  assert.deepEqual(ctx502.continuations, []);
+  assert.equal(ctx502.subscriptions, undefined);
 });

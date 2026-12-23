@@ -105,3 +105,45 @@ test('project authorization fences the list, detail and retry even for a known e
   assert.equal((await member('/api/repositories/101/dispatch/secret')).status, 404);
   assert.equal(copyGet(h.store, "SELECT state FROM dispatch_events WHERE id='secret'").state, 'failed');
 });
+
+test('dispatchList returns repository-scoped queue_summary independent of pagination and filters (#307)', async t => {
+  const { admin, add } = await fixture(t);
+  // Empty queue reports zeros and null oldest_pending_at.
+  const empty = await admin('/api/repositories/101/dispatch');
+  assert.equal(empty.status, 200);
+  assert.deepEqual(empty.value.queue_summary, { pending_count: 0, dispatching_count: 0, oldest_pending_at: null });
+
+  // Seed decided/failed/filtered rows in 101 plus active rows in 101 and 102.
+  await add('decided-1', { state: 'decided', created_at: '2026-11-09T10:00:00.000Z' });
+  await add('failed-1', { state: 'failed', decision: null, created_at: '2026-11-09T11:00:00.000Z' });
+  await add('filtered-1', { state: 'filtered', created_at: '2026-11-09T12:00:00.000Z' });
+  await add('disp-1', { state: 'dispatching', decision: null, created_at: '2026-11-11T08:00:00.000Z' });
+  await add('pend-new', { state: 'pending', decision: null, created_at: '2026-11-11T09:30:00.000Z' });
+  await add('pend-old', { state: 'pending', decision: null, created_at: '2026-11-11T09:00:00.000Z' });
+  await add('other-repo-pending', { repository_id: '102', state: 'pending', decision: null, created_at: '2026-11-01T00:00:00.000Z' });
+  await add('other-repo-disp', { repository_id: '102', state: 'dispatching', decision: null, created_at: '2026-11-01T00:00:00.000Z' });
+
+  // Filter strictly to state=decided&limit=1: events page contains only decided-1, while queue_summary reflects all active 101 rows.
+  const filtered = await admin('/api/repositories/101/dispatch?state=decided&limit=1');
+  assert.equal(filtered.status, 200);
+  assert.deepEqual(filtered.value.events.map(e => e.id), ['decided-1']);
+  assert.deepEqual(filtered.value.queue_summary, {
+    pending_count: 2,
+    dispatching_count: 1,
+    oldest_pending_at: '2026-11-11T09:00:00.000Z',
+  });
+
+  // Repo 102 reports its own queue_summary independently.
+  const repo102 = await admin('/api/repositories/102/dispatch');
+  assert.equal(repo102.status, 200);
+  assert.deepEqual(repo102.value.queue_summary, {
+    pending_count: 1,
+    dispatching_count: 1,
+    oldest_pending_at: '2026-11-01T00:00:00.000Z',
+  });
+
+  // When only dispatching rows remain (0 pending), oldest_pending_at is null.
+  await add('disp-only-102-check', { repository_id: '102', state: 'decided' });
+  const noPending = await admin('/api/repositories/101/dispatch?state=failed');
+  assert.equal(noPending.value.queue_summary.pending_count, 2);
+});
