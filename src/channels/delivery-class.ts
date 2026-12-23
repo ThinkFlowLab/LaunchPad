@@ -14,7 +14,7 @@ export function classifyChannelDelivery(protection: Record<string, unknown> | un
     if (protection?.task_id && protection?.chat_id && event?.chat_type === 'p2p') return 'async_personal';
     return 'interactive';
   }
-  if (kind === 'group_failure_alert') return 'security';
+  if (kind === 'group_failure_alert' || kind === 'platform_alert') return 'security';
   if (kind === 'onboarding_request' || kind === 'card_update') return 'interactive';
   if (kind === 'channel_schedule') return protection?.binding_id ? 'group' : 'timer';
   if (kind === 'service_task' || kind === 'service_binding' || kind === 'service_binding_notice' || kind === 'employee') return 'group';

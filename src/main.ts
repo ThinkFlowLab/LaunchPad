@@ -26,6 +26,7 @@ import { GitHubLogin } from './identity/github-login.js';
 import { GitHubRefresh } from './identity/github-refresh.js';
 import { deploymentBoardOrigin, deploymentOrigin, loginCallbackPath } from './onboarding/public-url.js';
 import { StallMonitor } from './core/stalls.js';
+import { DispatchBacklogMonitor } from './dispatch/backlog.js';
 import { WorkspaceCleanup } from './projects/workspace-cleanup.js';
 import { StorageReport } from './app/storage.js';
 import { RetentionCleanup } from './storage/retention.js';
@@ -225,8 +226,9 @@ if (skillStoreRoot) {
   try { ensureServiceSkillScope(skillStoreRoot); }
   catch (error) { console.error('[skill-store] initializing service scope failed:', error); }
 }
+const dispatchBacklog = new DispatchBacklogMonitor(store);
 const storage = new StorageReport(store, manager, { git_cache: gitCache.root, public_boards: resolve(dirname(databasePath), 'public-boards'),
-  homes: process.env.BOT_ASSISTANT_HOMES || '/assistant-homes', tools: '/opt/agent-tools', project_tools: projectToolsRoot, ...(skillStoreRoot ? { skill_store: skillStoreRoot } : {}), machine: process.env.BOT_HOST_STORAGE_DIR }, retention, workspaces, stalls);
+  homes: process.env.BOT_ASSISTANT_HOMES || '/assistant-homes', tools: '/opt/agent-tools', project_tools: projectToolsRoot, ...(skillStoreRoot ? { skill_store: skillStoreRoot } : {}), machine: process.env.BOT_HOST_STORAGE_DIR }, retention, workspaces, stalls, dispatchBacklog);
 const agentTools = new AgentToolManager({
   volumeRoot: process.env.BOT_AGENT_TOOLS_DIR || DEFAULT_AGENT_TOOLS_ROOT,
   protectedVersions: cli => activeCliVersions(store, cli),
@@ -254,7 +256,7 @@ const agentToolsAuto = new AgentToolsAutoInstaller(agentTools, {
 });
 const { server, deliveryWeeklyReport } = createControlPlane({ store, staticDirectory: resolve(import.meta.dirname, '../static'),
   secureCookies: process.env.BOT_COOKIE_SECURE === 'true', publicOrigin, publicBoardOrigin, projects, engine, installations, external, onboarding, integrations, releases, boards, actionsScheduleGuard, prMetricsBackfill,
-  imageTag: process.env.BOT_IMAGE_TAG, githubUrl: process.env.BOT_GITHUB_API_URL, githubLogin, stalls, storage, agentTools, projectTools,
+  imageTag: process.env.BOT_IMAGE_TAG, githubUrl: process.env.BOT_GITHUB_API_URL, githubLogin, stalls, storage, dispatchBacklog, agentTools, projectTools,
   cluster: manager, syncOptions: { tokens: syncTokens },
   // The thresholds are configuration, not magic numbers: who operates the deployment sets what it tolerates (#771).
   notesReclaimer: reclaimer,
@@ -291,7 +293,7 @@ server.listen(8791, '0.0.0.0', () => {
     if (res.failed && !stopping && ++migrationAttempts < 10) setTimeout(() => { if (!stopping) void runLegacyMemoryMigration(); }, 30_000).unref();
   }).catch(error => console.error('[memory] legacy migration failed:', error));
   void runLegacyMemoryMigration();
-  storage.start();modelCatalog(store).start();retention.start();agentToolsAuto.start();projectTools.start();deliveryWeeklyReport.start();
+  storage.start();modelCatalog(store).start();retention.start();dispatchBacklog.start();agentToolsAuto.start();projectTools.start();deliveryWeeklyReport.start();
 });
 // Bound HTTP draining and shutdown below compose.yaml stop_grace_period (100s) so deployments never hit Docker SIGKILL.
 // A plain stop first pauses running work at its safe points (#1463) for at most stopPauseMs, then shuts down as before;
@@ -314,7 +316,7 @@ function shutdown(forceExit: ReturnType<typeof setTimeout>) {
   forceConnections.unref?.();
   server.close(async () => {
     clearTimeout(forceConnections);
-    const settled = await Promise.allSettled([modelGatewayServer?.close(), projectTools.stop(), agentToolsAuto.stop(), storage.stop(), githubRefresh.close(), modelCatalog(store).close(), installations.close(), engine.close(), external.forwarder.close(), releases.close(), boards.close(), actionsFailures.close(), actionsScheduleGuard.close(), deliveryWeeklyReport.close(), prMetricsBackfill.close(), approvalTightening.stop(), reviewPruning.stop(), pauseSaved, retention.stop(), store.trajectories.stopSweep()]);
+    const settled = await Promise.allSettled([modelGatewayServer?.close(), projectTools.stop(), agentToolsAuto.stop(), storage.stop(), githubRefresh.close(), modelCatalog(store).close(), installations.close(), engine.close(), external.forwarder.close(), releases.close(), boards.close(), actionsFailures.close(), actionsScheduleGuard.close(), deliveryWeeklyReport.close(), prMetricsBackfill.close(), approvalTightening.stop(), reviewPruning.stop(), pauseSaved, retention.stop(), dispatchBacklog.stop(), store.trajectories.stopSweep()]);
     for (const entry of settled) if (entry.status === 'rejected') console.error('[bot] shutdown step failed:', entry.reason);
     try { await store.closeAsync(); } catch (error) { console.error('[bot] store close failed:', error); }
     try { await database.close(); } catch (error) { console.error("[bot] database close failed:", error); }

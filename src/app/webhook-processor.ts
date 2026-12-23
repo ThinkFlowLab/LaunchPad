@@ -154,11 +154,34 @@ export async function readWebhookInbox(sql: Queryable, recordId: string): Promis
   return row ? inboxRow(row) : undefined;
 }
 
+export const WEBHOOK_INBOX_RETENTION_DAYS = 7;
+export const PROCESSED_DELIVERIES_RETENTION_DAYS = 14;
+
 /** Removes terminal webhook_inbox rows older than beforeMs in bounded batches using webhook_inbox_terminal. */
 export async function pruneWebhookInbox(store: Store, beforeMs: number, limit = 500): Promise<number> {
   const removed = await store.pg.sql`DELETE FROM webhook_inbox WHERE seq IN (
       SELECT seq FROM webhook_inbox WHERE state IN ('completed', 'failed') AND updated_at < ${beforeMs}
       ORDER BY updated_at, seq LIMIT ${limit})`;
+  return removed.count;
+}
+
+/** Removes webhook idempotency receipts older than `before` in bounded batches using processed_deliveries_created. */
+export async function pruneProcessedDeliveries(store: Store, before: Date | number, limit = 500): Promise<number> {
+  const cutoff = before instanceof Date ? before : new Date(before);
+  const removed = await store.pg.sql`DELETE FROM processed_deliveries p USING (
+      SELECT d.account_id, d.endpoint_id, d.delivery_id FROM processed_deliveries d
+      WHERE d.created_at < ${cutoff}
+        AND NOT EXISTS (
+          SELECT 1 FROM webhook_inbox w
+          WHERE w.account_id = d.account_id AND w.endpoint_id = d.endpoint_id AND w.delivery_id = d.delivery_id
+            AND w.state IN ('pending', 'processing')
+        )
+      ORDER BY d.created_at, d.account_id, d.endpoint_id, d.delivery_id
+      LIMIT ${limit}
+    ) old
+    WHERE p.account_id = old.account_id
+      AND p.endpoint_id = old.endpoint_id
+      AND p.delivery_id = old.delivery_id`;
   return removed.count;
 }
 

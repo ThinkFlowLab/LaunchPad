@@ -88,8 +88,15 @@ export class Dispatcher {
     await this.recovery;
     await resumeDispatchHandoffs(this.store);
     if (Date.now() - this.pruned > 3600000) {
-      this.pruned = Date.now();
-      await pruneFiltered(this.store);
+      let drained = true;
+      for (let batches = 0; batches < 20; batches++) {
+        if (this.closing || this.store.isClosed || safeShutdown.pausing) { drained = false; break; }
+        const removed = await pruneFiltered(this.store);
+        if (removed < 500) break;
+        if (batches === 19) { drained = false; break; }
+        await new Promise(resolve => setImmediate(resolve));
+      }
+      if (drained) this.pruned = Date.now();
     }
     while (!this.closing && !safeShutdown.pausing && this.running.size < this.concurrency) {
       const pendingNowMs = this.now?.() ?? subscriptionFallbackConfig().now?.();

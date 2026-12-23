@@ -96,6 +96,7 @@ import { Scheduler } from './schedules/worker.js';
 import { registerScheduledChecks } from './dispatch/schedule.js';
 import { migrateDailyReports } from './schedules/migration.js';
 import type { StallMonitor } from './core/stalls.js';
+import { DispatchBacklogMonitor } from './dispatch/backlog.js';
 import { loginBucket } from './core/client-address.js';
 import { invokesHostedMedia, serveHostedMedia } from './github/hosted-pr-media.js';
 import { AssistantComputerService, assistantComputersApi } from './service-roles/assistant-computers.js';
@@ -138,6 +139,9 @@ interface Options { store: Store; staticDirectory: string; secureCookies?: boole
   stalls?: StallMonitor;
   // The storage page's report; main.ts starts its background refresh, otherwise the first view refreshes it.
   storage?: StorageReport;
+  /** Periodically monitors dispatch_events pending backlog and sends deduplicated super-admin operational alerts. */
+  dispatchBacklog?: DispatchBacklogMonitor;
+  onDispatchBacklog?: (monitor: DispatchBacklogMonitor) => void;
   /** Orphaned notes volumes `/readyz` tolerates before it reports the deployment unhealthy (#771). */
   notesOrphanThreshold?: number;
   /** Age at which an unreclaimed notes volume fails readiness, and the warning tier below it, in milliseconds. */
@@ -320,7 +324,10 @@ export function createControlPlane(options: Options, security: { trustedProxies?
   });
   options.onWebhooks?.(webhooks);
   const removal = new ProjectRemoval(store, options.installations, options.projects, options.engine, 120_000, projectTools, consolidation, webhooks, options.boards);
-  const storage = options.storage ?? new StorageReport(store, options.projects?.manager, {}, undefined, undefined, options.stalls);
+  const dispatchBacklog = options.dispatchBacklog ?? new DispatchBacklogMonitor(store);
+  dispatchBacklog.setNotifier(payload => channels.notifyPlatformAlert(payload));
+  options.onDispatchBacklog?.(dispatchBacklog);
+  const storage = options.storage ?? new StorageReport(store, options.projects?.manager, {}, undefined, undefined, options.stalls, dispatchBacklog);
   const releases = options.releases || new ReleaseService(store, options.githubUrl);
   const loginAttempts = new Map<string, { n: number; until: number }>();
   const requestOrigin = (req: IncomingMessage) => `${options.secureCookies ? 'https' : 'http'}://${req.headers.host}`;

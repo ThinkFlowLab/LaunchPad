@@ -1431,6 +1431,72 @@ export class ChannelService {
       } catch (error) { if (!(error instanceof HttpError)) throw error; }
     }
   }
+  /**
+   * Sends a platform-wide operational alert or recovery notice to active super administrators who have bound a
+   * personal private chat on a platform-scope Feishu application. Never throws and never posts to group chats or
+   * org-scoped apps.
+   */
+  async notifyPlatformAlert(input: {
+    alertKey: string;
+    incidentId: string;
+    kind: 'alert' | 'recovered';
+    sequence?: number;
+    text: string;
+    consolePath?: string;
+  }): Promise<{ notified: number; skipped: number }> {
+    if (this.stopped) return { notified: 0, skipped: 0 };
+    const directory = this.store.directory;
+    const principals = directory.principals()
+      .filter(p => directory.activePerson(p.id) && directory.user(p.user_id!)?.role === 'super_admin')
+      .map(p => p.id);
+    if (!principals.length) return { notified: 0, skipped: 0 };
+    const link = this.options.origin ? '\n控制台：' + this.options.origin + (input.consolePath || '/#/settings/storage') : '';
+    const body = input.text + link;
+    let notified = 0, skipped = 0;
+    for (const principal of principals) {
+      let sentForPrincipal = false;
+      try {
+        const candidates = await channelAll(
+          this.store,
+          `SELECT c.id FROM channel_chats c JOIN channel_personal_owners o ON o.chat_id=c.id
+           WHERE o.principal_id=? AND c.chat_type='p2p' AND c.state='active'
+           ORDER BY c.created_at DESC`,
+          principal,
+        );
+        for (const row of candidates) {
+          try {
+            const chat = await this.employees.chat(String(row.id));
+            if (this.applicationTenants(chat).length > 0) continue;
+            await this.schedules.owner(chat, principal);
+            const key = `platform-alert:${input.alertKey}:${input.incidentId}:${input.kind}:${input.sequence ?? 1}:${chat.id}`;
+            await this.post(
+              chat,
+              body,
+              key,
+              `platform-alert:${input.alertKey}:${input.incidentId}`,
+              {
+                kind: 'platform_alert',
+                alert_key: input.alertKey,
+                incident_id: input.incidentId,
+                state: input.kind,
+                chat_id: chat.id,
+                principal_id: principal,
+              },
+            );
+            notified++;
+            sentForPrincipal = true;
+            break;
+          } catch (error) {
+            if (!(error instanceof HttpError)) throw error;
+          }
+        }
+      } catch (error) {
+        console.error('[channels] platform alert failed:', errorCode(error));
+      }
+      if (!sentForPrincipal) skipped++;
+    }
+    return { notified, skipped };
+  }
   chatBusy(chat: string): boolean { return this.business.has(chat); }
   /** Serializes turns, including timers; the active turn may absorb incoming messages before its final answer. */
   exclusive<T>(chat: string, work: () => Promise<T>): Promise<T> {
@@ -2015,7 +2081,7 @@ export class ChannelService {
       }
       return;
     }
-    if(['employee','personal_conversation','personal_task','service_binding','service_binding_notice','service_task','channel_schedule','channel_event_subscription','delivery_weekly_report','onboarding_request','group_failure_alert'].includes(protection?.kind)){
+    if(['employee','personal_conversation','personal_task','service_binding','service_binding_notice','service_task','channel_schedule','channel_event_subscription','delivery_weekly_report','onboarding_request','group_failure_alert','platform_alert'].includes(protection?.kind)){
       if(protection.task_id&&['employee','personal_conversation','service_task'].includes(protection.kind))await this.checkManaged(String(protection.task_id));
       const guard=()=>{this.source(event);if(this.stopped)fail(409,'channel_stopped');};
       const verify=async()=>{
@@ -2042,6 +2108,14 @@ export class ChannelService {
           if(!this.store.directory.activePerson(String(protection.principal_id)))fail(403,'principal_inactive');
           const currentBinding=await this.serviceBindings.get(String(protection.group_chat_id));
           if(!currentBinding||currentBinding.id!==protection.binding_id||currentBinding.owner_id!==protection.principal_id)fail(409,'conversation_source_changed');
+          return;
+        }
+        // Platform-wide operational alert: recheck personal chat ownership, platform-scope app, and active super_admin role.
+        if(protection.kind==='platform_alert'){
+          const dmChat=await this.employees.chat(String(protection.chat_id));await this.schedules.owner(dmChat,String(protection.principal_id));
+          if(this.applicationTenants(dmChat).length>0)fail(403,'channel_application_tenant_mismatch');
+          const recipient=this.store.directory.userOfPrincipal(String(protection.principal_id));
+          if(!(recipient?.role==='super_admin'&&recipient?.active))fail(403,'super_admin_required');
           return;
         }
         if(protection.kind==='channel_schedule'){await this.schedules.guardDelivery(protection);return;}
@@ -2089,7 +2163,7 @@ export class ChannelService {
       await verify();
       const remote=await this.sendParts(row,event,delivery,protection,guard,async(remote,part)=>{
         // Private timer/event-subscription results, operational alerts and private-chat task results are personal replies: they join no group's context.
-        if(protection.kind==='personal_task'||protection.kind==='onboarding_request'||protection.kind==='group_failure_alert'||(protection.kind==='channel_schedule'||protection.kind==='channel_event_subscription')&&!protection.binding_id)return;
+        if(protection.kind==='personal_task'||protection.kind==='onboarding_request'||protection.kind==='group_failure_alert'||protection.kind==='platform_alert'||(protection.kind==='channel_schedule'||protection.kind==='channel_event_subscription')&&!protection.binding_id)return;
         const chat=(await channelGet(this.store, 'SELECT * FROM channel_chats WHERE id=?',protection.chat_id))!;
         const content=part.message_type==='post'?String((part.content.zh_cn as any)?.content?.[0]?.[0]?.text??''):part.message_type==='image'?'[图片附件]':part.message_type==='file'?'[文件附件]':cardText(part.content);
         const replied=part.reply_to?(await channelGet(this.store, 'SELECT root_id,thread_id FROM channel_messages WHERE chat_id=? AND message_id=?',chat.id,part.reply_to)):undefined;

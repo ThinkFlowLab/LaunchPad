@@ -1,4 +1,15 @@
-import {pruneDispatchFailures, pruneDispatchThreads} from '../dispatch/store.js';
+import {
+  DISPATCH_DECIDED_RETENTION_DAYS,
+  DISPATCH_FAILURES_FALLBACK_DAYS,
+  DISPATCH_FILTERED_RETENTION_DAYS,
+  DISPATCH_SUBSCRIPTION_CHECK_RETENTION_DAYS,
+  DISPATCH_THREADS_FALLBACK_DAYS,
+  pruneDecidedDispatchEvents,
+  pruneDispatchFailures,
+  pruneDispatchThreads,
+  pruneFiltered,
+  pruneLegacySubscriptionCheckThreads,
+} from '../dispatch/retention.js';
 import { pruneConsolidationRuns } from '../memory/consolidation-storage.js';
 import { createHash } from 'node:crypto';
 import { setImmediate } from 'node:timers/promises';
@@ -19,7 +30,12 @@ import { pruneCaretakingRuns, sweepOrphanCaretakingFiles } from '../caretaking/s
 import { pruneUnusedSkillSets } from '../roles/skill-store.js';
 import { pruneSyncData } from '../sync/storage.js';
 import { removeDeliveryBody } from './webhook-bodies.js';
-import { pruneWebhookInbox } from '../app/webhook-processor.js';
+import {
+  PROCESSED_DELIVERIES_RETENTION_DAYS,
+  pruneProcessedDeliveries,
+  pruneWebhookInbox,
+  WEBHOOK_INBOX_RETENTION_DAYS,
+} from '../app/webhook-processor.js';
 import { retainDispatchDelivery } from './dispatch-payloads.js';
 import { oldRows } from '../tasks/repo/shape.js';
 import { expiringFiles, filesToRemove } from './repo/trajectories.js';
@@ -186,10 +202,74 @@ export class RetentionCleanup {
     const caretaking = await this.caretaking(settings.trajectory_days);
     const skillStore = await this.skillStore();
     const sync = await this.syncData();
-    const dispatchFailures={count:0,failed:0};
-    try{for(const id of await this.repositoryIds()){const days=trajectoryDays(settings,id);if(days===null)continue;const before=new Date(this.now()-days*day).toISOString();while(!this.stopped){const removed=await pruneDispatchFailures(this.store,id,before);dispatchFailures.count+=removed;if(removed<500)break;await setImmediate();}}}catch(error){dispatchFailures.failed=1;this.failure('dispatch_failures',error);}
-    const dispatchThreads={count:0,failed:0};
-    try{for(const id of await this.repositoryIds()){const days=trajectoryDays(settings,id);if(days===null)continue;const before=new Date(this.now()-days*day).toISOString();while(!this.stopped){const removed=await pruneDispatchThreads(this.store,id,before);dispatchThreads.count+=removed;if(removed<500)break;await setImmediate();}}}catch(error){dispatchThreads.failed=1;this.failure('dispatch_threads',error);}
+    const dispatchFailures = { count: 0, failed: 0 };
+    try {
+      for (const id of await this.repositoryIds()) {
+        const days = trajectoryDays(settings, id) ?? DISPATCH_FAILURES_FALLBACK_DAYS;
+        const before = new Date(this.now() - days * day).toISOString();
+        while (!this.stopped) {
+          const removed = await pruneDispatchFailures(this.store, id, before);
+          dispatchFailures.count += removed;
+          if (removed < 500) break;
+          await setImmediate();
+        }
+      }
+    } catch (error) { dispatchFailures.failed = 1; this.failure('dispatch_failures', error); }
+    const dispatchEvents = { count: 0, failed: 0 };
+    try {
+      for (const id of await this.repositoryIds()) {
+        const configured = trajectoryDays(settings, id);
+        const subCheckDays = configured !== null ? Math.min(DISPATCH_SUBSCRIPTION_CHECK_RETENTION_DAYS, configured) : DISPATCH_SUBSCRIPTION_CHECK_RETENTION_DAYS;
+        const decidedDays = configured !== null ? Math.min(DISPATCH_DECIDED_RETENTION_DAYS, configured) : DISPATCH_DECIDED_RETENTION_DAYS;
+        const subCheckBefore = new Date(this.now() - subCheckDays * day).toISOString();
+        const decidedBefore = new Date(this.now() - decidedDays * day).toISOString();
+        if (configured !== null && configured < DISPATCH_FILTERED_RETENTION_DAYS) {
+          while (!this.stopped) {
+            const removed = await pruneFiltered(this.store, this.now(), 500, { repositoryId: id, retentionMs: configured * day });
+            dispatchEvents.count += removed;
+            if (removed < 500) break;
+            await setImmediate();
+          }
+        }
+        while (!this.stopped) {
+          const removed = await pruneDecidedDispatchEvents(this.store, id, subCheckBefore, { subscriptionCheck: true, limit: 500 });
+          dispatchEvents.count += removed;
+          if (removed < 500) break;
+          await setImmediate();
+        }
+        while (!this.stopped) {
+          const removed = await pruneDecidedDispatchEvents(this.store, id, decidedBefore, { subscriptionCheck: false, limit: 500 });
+          dispatchEvents.count += removed;
+          if (removed < 500) break;
+          await setImmediate();
+        }
+      }
+      while (!this.stopped) {
+        const removed = await pruneFiltered(this.store, this.now(), 500);
+        dispatchEvents.count += removed;
+        if (removed < 500) break;
+        await setImmediate();
+      }
+    } catch (error) { dispatchEvents.failed = 1; this.failure('dispatch_events', error); }
+    const dispatchThreads = { count: 0, failed: 0 };
+    try {
+      for (const id of await this.repositoryIds()) {
+        const days = trajectoryDays(settings, id) ?? DISPATCH_THREADS_FALLBACK_DAYS;
+        const before = new Date(this.now() - days * day).toISOString();
+        while (!this.stopped) {
+          const removed = await pruneLegacySubscriptionCheckThreads(this.store, id);
+          dispatchThreads.count += removed;
+          if (removed < 500) break;
+          await setImmediate();
+        }
+        while (!this.stopped) {
+          const removed = await pruneDispatchThreads(this.store, id, before);
+          dispatchThreads.count += removed;
+          if (removed < 500) break;
+          await setImmediate();
+        }
+      }
+    } catch (error) { dispatchThreads.failed = 1; this.failure('dispatch_threads', error); }
     const commitChecks = { count: 0, failed: 0 };
     try {
       while (!this.stopped) {
@@ -238,7 +318,7 @@ export class RetentionCleanup {
     const projectNotes = await this.projectNotesHistory(settings);
     const webhookInbox = { count: 0, failed: 0 };
     try {
-      const inboxBefore = this.now() - 30 * day;
+      const inboxBefore = this.now() - WEBHOOK_INBOX_RETENTION_DAYS * day;
       while (!this.stopped) {
         const removed = await pruneWebhookInbox(this.store, inboxBefore, 500);
         webhookInbox.count += removed;
@@ -246,8 +326,18 @@ export class RetentionCleanup {
         await setImmediate();
       }
     } catch (error) { webhookInbox.failed = 1; this.failure('webhook_inbox', error); }
+    const processedDeliveries = { count: 0, failed: 0 };
+    try {
+      const processedBefore = this.now() - PROCESSED_DELIVERIES_RETENTION_DAYS * day;
+      while (!this.stopped) {
+        const removed = await pruneProcessedDeliveries(this.store, processedBefore, 500);
+        processedDeliveries.count += removed;
+        if (removed < 500) break;
+        await setImmediate();
+      }
+    } catch (error) { processedDeliveries.failed = 1; this.failure('processed_deliveries', error); }
     if (this.stopped) return {};
-    return await this.record({ started_at: started, finished_at: new Date(this.now()).toISOString(), trajectories, deliveries, evidence, channel_resources: channelResources, channel_cards: channelCards, feedback, caretaking, skill_store: skillStore, sync, commit_checks: commitChecks, event_subscriptions: eventSubscriptions, dispatch_failures:dispatchFailures, dispatch_threads:dispatchThreads, memory_consolidation_runs: memoryConsolidationRuns, project_notes: projectNotes, webhook_inbox: webhookInbox, manager_window: manager, last_error: this.lastError });
+    return await this.record({ started_at: started, finished_at: new Date(this.now()).toISOString(), trajectories, deliveries, evidence, channel_resources: channelResources, channel_cards: channelCards, feedback, caretaking, skill_store: skillStore, sync, commit_checks: commitChecks, event_subscriptions: eventSubscriptions, dispatch_events: dispatchEvents, dispatch_failures: dispatchFailures, dispatch_threads: dispatchThreads, memory_consolidation_runs: memoryConsolidationRuns, project_notes: projectNotes, webhook_inbox: webhookInbox, processed_deliveries: processedDeliveries, manager_window: manager, last_error: this.lastError });
   }
 
   private async projectNotesHistory(settings: RetentionSettings): Promise<Removed & { versions: number }> {

@@ -77,16 +77,18 @@ async function retentionCard(size, count, time, refresh) {
   });
   show(view.reclaim);
   if (view.reclaim?.status === 'running') void follow(view.reclaim).catch(problem);
-  section.append(note('按已保存天数清理过期正文、证据和工作区。运行中的任务、会话及为打开的 PR 保留的工作区继续受保护。'), action, outcome);
+  section.append(note('按已保存天数清理过期正文、证据和工作区。运行中的任务、会话及为打开的 PR 保留的工作区继续受保护。高频热表（分派事件、Webhook 入站队列、Webhook 去重回执、分派线程与失败证据）自带默认安全保留期，不受留空设置影响；历史审计与账本表仍按下方可选配置保留。'), action, outcome);
   settingsPanel.append(note('设置了天数的类别，每天在后台分批清理一次：只删正文，记录行、计费、审计和哈希保留，引用到已删正文的地方会显示「已过保留期删除」。留空表示不过期。'), form);
   section.append(settingsPanel);
   const history = element('div');
   function cleanupFacts(current) {
     const last = current.last_cleanup;
     const failedTotal = (last?.trajectories?.failed ?? 0) + (last?.deliveries?.failed ?? 0) + (last?.evidence?.failed ?? 0) + (last?.feedback?.failed ?? 0) + (last?.commit_checks?.failed ?? 0)
+      + (last?.event_subscriptions?.failed ?? 0) + (last?.dispatch_events?.failed ?? 0) + (last?.dispatch_failures?.failed ?? 0) + (last?.dispatch_threads?.failed ?? 0)
+      + (last?.webhook_inbox?.failed ?? 0) + (last?.processed_deliveries?.failed ?? 0)
       + (last?.memory_consolidation_runs?.failed ?? 0) + (last?.project_notes?.failed ?? 0);
     return facts([
-      ['最近一次清理', last?.finished_at ? `${time(last.finished_at)}：轨迹文件 ${count(last.trajectories?.count ?? 0)} 个（${size(last.trajectories?.bytes ?? 0)}），Webhook 正文 ${count(last.deliveries?.count ?? 0)} 条（${size(last.deliveries?.bytes ?? 0)}），浏览器证据 ${count(last.evidence?.count ?? 0)} 个目录（${size(last.evidence?.bytes ?? 0)}），角色意见箱 ${count(last.feedback?.count ?? 0)} 项（${size(last.feedback?.bytes ?? 0)}），提交检查记录 ${count(last.commit_checks?.count ?? 0)} 条，记忆整理记录 ${count(last.memory_consolidation_runs?.count ?? 0)} 条，项目知识历史 ${count(last.project_notes?.count ?? 0)} 条（${size(last.project_notes?.bytes ?? 0)}）`
+      ['最近一次清理', last?.finished_at ? `${time(last.finished_at)}：轨迹文件 ${count(last.trajectories?.count ?? 0)} 个（${size(last.trajectories?.bytes ?? 0)}），Webhook 正文 ${count(last.deliveries?.count ?? 0)} 条（${size(last.deliveries?.bytes ?? 0)}），浏览器证据 ${count(last.evidence?.count ?? 0)} 个目录（${size(last.evidence?.bytes ?? 0)}），角色意见箱 ${count(last.feedback?.count ?? 0)} 项（${size(last.feedback?.bytes ?? 0)}），分派事件 ${count(last.dispatch_events?.count ?? 0)} 条，分派线程 ${count(last.dispatch_threads?.count ?? 0)} 条，分派失败 ${count(last.dispatch_failures?.count ?? 0)} 条，Webhook 队列 ${count(last.webhook_inbox?.count ?? 0)} 条，Webhook 去重 ${count(last.processed_deliveries?.count ?? 0)} 条，提交检查记录 ${count(last.commit_checks?.count ?? 0)} 条，记忆整理记录 ${count(last.memory_consolidation_runs?.count ?? 0)} 条，项目知识历史 ${count(last.project_notes?.count ?? 0)} 条（${size(last.project_notes?.bytes ?? 0)}）`
         + (failedTotal ? `；${count(failedTotal)} 项没能清理，下次再试` : '')
         + (last.manager_window === null ? '；manager 没有应答，保留天数下次再同步' : '') + (last.last_error ? `；最近一个错误：${last.last_error}` : '') : '尚未运行'],
       ['会话记录', current.chats ? `${count(current.chats.configured)} / ${count(current.chats.chats)} 个会话设置了保留天数${current.chats.configured ? `（${current.chats.min_days}–${current.chats.max_days} 天）` : ''}；在「飞书会话」按会话设置` : '没有会话']]);

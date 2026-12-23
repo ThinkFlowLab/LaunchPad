@@ -78,7 +78,7 @@ test('a scan with more runnable objects than slots still claims no more than the
   assert.equal(copyGet(h.store, "SELECT count(*) n FROM dispatch_events WHERE state='pending'").n, 4);
   // While all concurrency slots are full, repeated tick() calls skip scanning dispatch_events for due events altogether.
   const { seen } = await pgStatements(h.store, () => dispatcher.tick());
-  assert.equal(seen.filter(statement => /SELECT id,thread_key,repository_id,object_type,object_number FROM dispatch_events/.test(statement)).length, 0,
+  assert.equal(seen.filter(statement => /FROM dispatch_events\b/.test(statement)).length, 0,
     'tick() exits before querying dispatch_events when concurrency is saturated');
 });
 
@@ -167,10 +167,40 @@ test('subscription.check backlog never starves core repository events while pres
     'same-PR core event must still wait behind its earlier subscription.check on the same thread/object',
   );
   // With both runnable core events already dispatching, the next claim must take the oldest subscription.check head
-  // (never same-pr-7817, which is still behind sub-pr-7817 on thread 801:pr:7817).
-  const nextClaim = await claimDispatchEvent(h.store);
+  // in a single candidate scan (never same-pr-7817, which is still behind sub-pr-7817 on thread 801:pr:7817).
+  const { result: nextClaim, seen: claimSql } = await pgStatements(h.store, () => claimDispatchEvent(h.store));
   assert.equal(nextClaim?.id, 'sub-burst-0');
+  assert.equal(claimSql.filter(s => /WITH active AS MATERIALIZED/.test(s)).length, 1, 'single scan even when only subscription.check is runnable');
   assert.equal(copyGet(h.store, "SELECT state FROM dispatch_events WHERE id='same-pr-7817'").state, 'pending');
+  // Passing an active head in `excluded` must still keep its later thread successor blocked.
+  await seed(
+    h.store,
+    `INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,thread_key,state,next_run_at,created_at)
+     VALUES('sub-burst-1-next','801','key-sub-burst-1-next','issue.updated','github',NULL,NULL,'after sub-burst-1','{}',?,'801:event:sub-1','pending',0,?)`,
+    offered, at(15),
+  );
+  const excludedClaim = await claimDispatchEvent(h.store, ['sub-burst-1']);
+  assert.notEqual(excludedClaim?.id, 'sub-burst-1-next', 'excluded head still blocks later event on same thread');
+});
+
+test('hourly Dispatcher filtered pruning drains bursts above the 500-row batch cap', async t => {
+  const { h, admin, a } = await projects(t);
+  await repository(admin, a.id, '901');
+  const expiredAt = new Date(Date.now() - 8 * 86_400_000).toISOString();
+  const freshAt = new Date(Date.now() - 2 * 86_400_000).toISOString();
+  await h.store.pg.sql`
+    INSERT INTO dispatch_events(id,repository_id,event_key,type,source,summary,facts,options,thread_key,state,created_at)
+    SELECT 'filt-old-' || n, '901', 'filt-old-' || n, 'issue.updated', 'github', 'old', '{}', '[]', '901:t:' || n, 'filtered', ${expiredAt}
+    FROM generate_series(1, 620) n
+    UNION ALL
+    SELECT 'filt-fresh-' || n, '901', 'filt-fresh-' || n, 'issue.updated', 'github', 'fresh', '{}', '[]', '901:f:' || n, 'filtered', ${freshAt}
+    FROM generate_series(1, 5) n
+  `;
+  const dispatcher = new Dispatcher(h.store, async () => ({ action: 'ignore', reason: 'noop' }));
+  await dispatcher.tick();
+  await dispatcher.close();
+  const [{ n }] = await h.store.pg.sql`SELECT count(*)::int AS n FROM dispatch_events WHERE repository_id='901' AND state='filtered'`;
+  assert.equal(n, 5, 'all 620 expired filtered events across multiple 500-row batches must drain while fresh filtered rows stay');
 });
 
 test('coalesced subscription.check uses <repo>:subcheck with NULL object_type/object_number so it never blocks same-PR core events (#300)', async t => {

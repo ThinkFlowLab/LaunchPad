@@ -322,3 +322,5 @@ export async function ingest(
     branchCleanup,
   };
 }
+
+export { PROCESSED_DELIVERIES_RETENTION_DAYS, pruneProcessedDeliveries } from './webhook-processor.js';

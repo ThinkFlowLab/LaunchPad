@@ -113,9 +113,22 @@ function storageRuntimeCard(runtime, count, time) {
     : lane.count > 0
       ? `${count(lane.count)} 次，累计 ${storageDuration(lane.total_ms)}（最大 ${storageDuration(lane.max_ms)}，P95 ${storageDuration(lane.p95_ms)}）`
       : '0 次';
+  const backlog = runtime?.dispatch_backlog ?? null;
+  const backlogRows = [];
+  if (backlog) {
+    const snap = backlog.snapshot;
+    const ageMin = snap ? (snap.oldest_pending_age_ms / 60_000).toLocaleString('zh-CN', { maximumFractionDigits: 1 }) : null;
+    const backlogText = !snap
+      ? '尚未采样'
+      : backlog.alerting
+        ? `告警中：待处理 ${count(snap.pending_count)} 条（常规 ${count(snap.pending_core)}，subscription.check ${count(snap.pending_subscription_check)}），最老滞留 ${ageMin} 分钟`
+        : `正常：待处理 ${count(snap.pending_count)} 条，处理中 ${count(snap.dispatching_count)} 条` + (snap.pending_count > 0 ? `（最老滞留 ${ageMin} 分钟）` : '');
+    backlogRows.push(['分派队列状态', backlogText]);
+  }
   section.append(facts([
     ['24h 事件循环阻塞', stallText],
     ['24h PostgreSQL 慢查询', laneText(slowSql?.totals)],
+    ...backlogRows,
   ]));
 
   const stallHours = new Map((stalls?.hours ?? []).map(item => [item.hour, item]));

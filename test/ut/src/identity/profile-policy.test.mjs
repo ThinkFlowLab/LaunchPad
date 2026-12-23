@@ -335,6 +335,7 @@ test('channel producers map to explicit delivery classes', () => {
     [{ kind: 'personal_conversation', task_id: 't1', chat_id: 'c1' }, { chat_type: 'group' }, 'interactive'],
     [{ kind: 'personal_conversation', task_id: 't1' }, { chat_type: 'p2p' }, 'interactive'],
     [{ kind: 'group_failure_alert' }, { chat_type: 'p2p' }, 'security'],
+    [{ kind: 'platform_alert' }, { chat_type: 'p2p' }, 'security'],
     [{ kind: 'onboarding_request' }, { chat_type: 'p2p' }, 'interactive'],
     [{ kind: 'card_update' }, { chat_type: 'p2p' }, 'interactive'],
     [{ kind: 'channel_schedule', binding_id: 'b1' }, { chat_type: 'group' }, 'group'],

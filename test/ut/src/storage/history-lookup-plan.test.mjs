@@ -10,6 +10,9 @@ import { deliveryViews } from '../../../../dist/review/delivery.js';
 import { pruneRejectedArchive, rejectedArchiveState, rejectedAudit } from '../../../../dist/app/delivery-audit.js';
 import { ProjectService } from '../../../../dist/projects/service.js';
 import { pruneDispatchThreads, pruneFiltered } from '../../../../dist/dispatch/store.js';
+import { pruneDecidedDispatchEvents, pruneLegacySubscriptionCheckThreads } from '../../../../dist/dispatch/retention.js';
+import { DispatchBacklogMonitor } from '../../../../dist/dispatch/backlog.js';
+import { pruneProcessedDeliveries } from '../../../../dist/app/webhook-processor.js';
 import { botPrWakeRevisionFacts } from '../../../../dist/review/bot-pr-wake.js';
 import { revisionFacts } from '../../../../dist/review/queue.js';
 import { roleBoard, roleCapacity } from '../../../../dist/roles/board.js';
@@ -753,4 +756,105 @@ test('the task list across projects and the project activity counts read 0027 in
   const { seen } = await pgStatements(store, () => projectActivity(store.pg.sql));
   const activityPlan = await pgPlan(store, seen[0]);
   assert.match(activityPlan, index('tasks_activity'), activityPlan);
+});
+
+// #301: under a 5,000-row pending backlog with stale ANALYZE statistics and hot-thread skew, claimDispatchEvent must
+// execute a single MATERIALIZED active CTE + window functions scan (O(N log N), <= 1 scan of dispatch_events) instead
+// of O(N^2) correlated NOT EXISTS nested-loop rescans, and hot-table retention/backlog queries must stay indexed.
+test('#301 claimDispatchEvent uses a single materialized active CTE + window functions at 5k pending scale with stale stats', async t => {
+  const { claimDispatchEvent } = await import('../../../../dist/dispatch/repo.js');
+  const store = await openStore(':memory:', Buffer.alloc(32, 3)); t.after(() => store.close());
+  const sql = store.pg.sql;
+
+  // Verify migration 0085 autovacuum reloptions on dispatch_events and webhook_inbox.
+  const relopts = Object.fromEntries((await sql`SELECT relname, reloptions FROM pg_class WHERE relname IN ('dispatch_events', 'webhook_inbox')`)
+    .map(r => [String(r.relname), Array.isArray(r.reloptions) ? r.reloptions : []]));
+  for (const table of ['dispatch_events', 'webhook_inbox']) {
+    for (const expected of [
+      'autovacuum_analyze_scale_factor=0',
+      'autovacuum_analyze_threshold=500',
+      'autovacuum_vacuum_scale_factor=0.02',
+      'autovacuum_vacuum_threshold=500',
+    ]) {
+      assert.ok(relopts[table].includes(expected), `${table} missing ${expected}: ${JSON.stringify(relopts[table])}`);
+    }
+  }
+
+  // Seed historical decided rows and ANALYZE so pg_statistic believes there are 0 active rows (stale stats).
+  const oldAt = '2026-11-01T00:00:00.000Z';
+  await sql`INSERT INTO dispatch_events (id,repository_id,event_key,type,source,summary,facts,options,state,thread_key,created_at,decided_at)
+    SELECT 'hist-'||n,'r1','hist-'||n,'subscription.check','github','','{}','[]','decided','r1:event:subscription.check:h'||n,${oldAt},${oldAt}
+    FROM generate_series(1, 15000) n`;
+  await sql`ANALYZE dispatch_events`;
+
+  // Now insert ~5,000 pending rows WITHOUT running ANALYZE (simulating sudden backlog spike with stale stats):
+  // - 1 hot thread with a delayed head + 1,500 queued successors
+  // - 2,500 subscription.check events across 500 threads (older seq than core events)
+  // - 1,000 core events across 200 threads/objects
+  const nowAt = '2026-12-23T00:00:00.000Z';
+  const futureMs = Date.now() + 3_600_000;
+  await sql`INSERT INTO dispatch_events (id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,state,thread_key,next_run_at,created_at)
+    VALUES ('hot-head','r1','hot-head','pull_request.updated','github','pr',999,'hot head','{}','[]','pending','r1:pr:999',${futureMs},${nowAt})`;
+  await sql`INSERT INTO dispatch_events (id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,state,thread_key,next_run_at,created_at)
+    SELECT 'hot-'||n,'r1','hot-'||n,'pull_request.updated','github','pr',999,'hot','{}','[]','pending','r1:pr:999',0,${nowAt}
+    FROM generate_series(1, 1500) n`;
+  await sql`INSERT INTO dispatch_events (id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,state,thread_key,next_run_at,created_at)
+    SELECT 'sub-'||n,'r1','sub-'||n,'subscription.check','github',NULL,NULL,'sub','{}','[]','pending','r1:sub:'||(n % 500),0,${nowAt}
+    FROM generate_series(1, 2500) n`;
+  await sql`INSERT INTO dispatch_events (id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,state,thread_key,next_run_at,created_at)
+    SELECT 'core-'||n,'r2','core-'||n,'issue.updated','github','issue',1 + (n % 200),'core','{}','[]','pending','r2:issue:'||(1 + (n % 200)),0,${nowAt}
+    FROM generate_series(1, 1000) n`;
+
+  const started = performance.now();
+  const { result: claimed, calls } = await pgStatements(store, () => claimDispatchEvent(store));
+  const elapsedMs = performance.now() - started;
+
+  assert.equal(claimed?.id, 'core-1', 'must claim the earliest due core head ahead of earlier subscription.check backlog and delayed hot thread');
+  const outerCalls = calls.filter(c => /WITH active AS MATERIALIZED/.test(c.statement));
+  assert.equal(outerCalls.length, 1, 'single candidate query per claimDispatchEvent call');
+  const [{ 'QUERY PLAN': [profile] }] = await sql.unsafe(
+    'EXPLAIN (ANALYZE, FORMAT JSON) ' + outerCalls[0].statement,
+    outerCalls[0].parameters,
+  );
+  const collectNodes = node => [node, ...(node.Plans ?? []).flatMap(collectNodes)];
+  const planNodes = collectNodes(profile.Plan);
+  assert.ok(planNodes.some(n => n['Node Type'] === 'WindowAgg'), 'must compute heads with WindowAgg');
+  assert.ok(planNodes.some(n => n['Node Type'] === 'CTE Scan' && n['CTE Name'] === 'active'), 'must scan materialized active CTE');
+  assert.ok(!planNodes.some(n => n['Node Type'] === 'Nested Loop'), `must never degrade to Nested Loop: ${JSON.stringify(planNodes.map(n => n['Node Type']))}`);
+  assert.ok(!planNodes.some(n => n['Node Type'] === 'Seq Scan' && n['Relation Name'] === 'dispatch_events'), 'must use partial index, never Seq Scan on dispatch_events');
+  const dispatchScans = planNodes.filter(n => n['Relation Name'] === 'dispatch_events' || n['Index Name'] === 'dispatch_events_thread_head');
+  assert.ok(dispatchScans.length >= 1, 'must touch dispatch_events via partial index');
+  for (const scan of dispatchScans) {
+    assert.ok((scan['Actual Loops'] ?? 1) <= 1, `expected single linear pass (Actual Loops <= 1), got ${JSON.stringify(scan)}`);
+  }
+  assert.ok(profile['Execution Time'] < 500, `5k pending claim query too slow: ${profile['Execution Time']} ms (total claim ${elapsedMs.toFixed(1)} ms)`);
+
+  // Verify hot-table retention and backlog probe queries all reach their dedicated indexes.
+  const cutoffIso = '2026-12-01T00:00:00.000Z';
+  const { seen: subPruneSeen } = await pgStatements(store, () => pruneDecidedDispatchEvents(store, 'r1', cutoffIso, { subscriptionCheck: true, limit: 10 }));
+  const subPrunePlan = await pgPlan(store, subPruneSeen.find(s => s.startsWith('DELETE FROM dispatch_events')));
+  assert.match(subPrunePlan, /dispatch_events_decided_sub_check/, subPrunePlan);
+  assert.doesNotMatch(subPrunePlan, /Seq Scan on dispatch_events/, subPrunePlan);
+
+  const { seen: otherPruneSeen } = await pgStatements(store, () => pruneDecidedDispatchEvents(store, 'r1', cutoffIso, { subscriptionCheck: false, limit: 10 }));
+  const otherPrunePlan = await pgPlan(store, otherPruneSeen.find(s => s.startsWith('DELETE FROM dispatch_events')));
+  assert.match(otherPrunePlan, /dispatch_events_decided_other/, otherPrunePlan);
+  assert.doesNotMatch(otherPrunePlan, /Seq Scan on dispatch_events/, otherPrunePlan);
+
+  const { seen: shellSeen } = await pgStatements(store, () => pruneLegacySubscriptionCheckThreads(store, 'r1', 10));
+  const shellPlan = await pgPlan(store, shellSeen.find(s => s.startsWith('DELETE FROM dispatch_threads')));
+  assert.match(shellPlan, /dispatch_threads_sub_check/, shellPlan);
+  assert.doesNotMatch(shellPlan, /Seq Scan on dispatch_threads/, shellPlan);
+
+  const { seen: pdSeen } = await pgStatements(store, () => pruneProcessedDeliveries(store, new Date(cutoffIso), 10));
+  const pdPlan = await pgPlan(store, pdSeen.find(s => s.startsWith('DELETE FROM processed_deliveries')));
+  assert.match(pdPlan, /processed_deliveries_created/, pdPlan);
+  assert.doesNotMatch(pdPlan, /Seq Scan on processed_deliveries/, pdPlan);
+  assert.doesNotMatch(pdPlan, /Seq Scan on webhook_inbox/, pdPlan);
+
+  const monitor = new DispatchBacklogMonitor(store, { log: () => {} });
+  const { seen: backlogSeen } = await pgStatements(store, () => monitor.check(Date.parse('2026-12-23T00:01:00.000Z')));
+  const backlogPlan = await pgPlan(store, backlogSeen.find(s => /min\(created_at\) FILTER/.test(s)));
+  assert.match(backlogPlan, /dispatch_events_thread_head/, backlogPlan);
+  assert.doesNotMatch(backlogPlan, /Seq Scan on dispatch_events/, backlogPlan);
 });

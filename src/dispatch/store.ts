@@ -826,10 +826,19 @@ export async function recordFiltered(store: Store, input: {
   });
 }
 
-export const filteredRetentionMs = 30 * 86400000;
-export async function pruneFiltered(store: Store, now = Date.now()): Promise<number> {
-  return (await store.pg.sql`DELETE FROM dispatch_events WHERE state='filtered' AND created_at<${new Date(now - filteredRetentionMs).toISOString()}`).count;
-}
+export {
+  DISPATCH_DECIDED_RETENTION_DAYS,
+  DISPATCH_FAILURES_FALLBACK_DAYS,
+  DISPATCH_FILTERED_RETENTION_DAYS,
+  DISPATCH_SUBSCRIPTION_CHECK_RETENTION_DAYS,
+  DISPATCH_THREADS_FALLBACK_DAYS,
+  filteredRetentionMs,
+  pruneDecidedDispatchEvents,
+  pruneDispatchFailures,
+  pruneDispatchThreads,
+  pruneFiltered,
+  pruneLegacySubscriptionCheckThreads,
+} from './retention.js';
 
 export { dispatchLeaseMs };
 export async function renewDispatchLease(store: Store, event: Row): Promise<boolean> {
@@ -1635,24 +1644,4 @@ export async function taskDispatch(store: Store, taskId: string) {
     created_at: row.created_at,
     decided_at: row.decided_at,
   }));
-}
-
-export async function pruneDispatchFailures(store: Store, repositoryId: string, before: string, limit = 500) {
-  const rows = await store.pg.sql`DELETE FROM dispatch_failures f USING (
-    SELECT f.event_id,f.attempt FROM dispatch_failures f JOIN dispatch_events e ON e.id=f.event_id
-    WHERE e.repository_id=${repositoryId} AND f.created_at<${before} ORDER BY f.created_at LIMIT ${limit}
-  ) old WHERE f.event_id=old.event_id AND f.attempt=old.attempt RETURNING f.event_id,f.attempt`;
-  return rows.length;
-}
-
-export async function pruneDispatchThreads(store: Store, repositoryId: string, before: string, limit = 500) {
-  const states = [...activeStates, 'waiting_pr_head'];
-  const rows = await store.pg.sql`DELETE FROM dispatch_threads WHERE updated_at<${before} AND thread_key IN (
-    SELECT dt.thread_key FROM dispatch_threads dt WHERE dt.repository_id=${repositoryId} AND dt.updated_at<${before}
-      AND NOT EXISTS (SELECT 1 FROM dispatch_events e WHERE e.thread_key=dt.thread_key AND e.state IN ('pending','dispatching'))
-      AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id=dt.active_task_id AND t.status=ANY(${states}))
-      AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.repository_id=dt.repository_id AND t.object_number=dt.object_number AND t.status=ANY(${states}))
-    ORDER BY dt.updated_at LIMIT ${limit}
-  ) RETURNING thread_key`;
-  return rows.length;
 }

@@ -373,3 +373,151 @@ test('feedback cleanup sweeps stale orphan files even when feedback_days is null
   assert.equal(existsSync(join(store.feedbackDir, freshEntry.payload_relpath)), true);
   assert.deepEqual(copyAll(store, 'SELECT id FROM feedback_entries').map(r => r.id), [freshEntry.id]);
 });
+
+test('#301 hot tables enforce safe default retention when trajectory_days is null while preserving active rows and historical ledgers', async t => {
+  const { store } = await fixture(t);
+  const nowMs = Date.parse('2026-12-23T12:00:00.000Z');
+  const agoIso = days => new Date(nowMs - days * day).toISOString();
+  const agoDate = days => new Date(nowMs - days * day);
+  const agoMs = days => nowMs - days * day;
+  const sql = store.pg.sql;
+
+  // 1. Tasks (active, dormant open bot PR, ended) + historical archive/ledger rows aged 60 days.
+  await task(store, 't-running', '101', 'running', agoIso(60));
+  await task(store, 't-dormant-open', '101', 'pr_opened', agoIso(60));
+  await task(store, 't-ended', '101', 'succeeded', agoIso(60));
+  await seed(store, "INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions) VALUES('101',42,'PR_42','9','101','bot/issue-42',?,'t-dormant-open',1)", 'a'.repeat(40));
+  await sql`INSERT INTO bot_pr_states(repository_id,number,state,updated_at) VALUES('101',42,'open',${agoIso(60)})`;
+  await sql`INSERT INTO task_history(task_id,type,data,created_at) VALUES('t-ended','note','{"keep":true}',${agoDate(60)})`;
+  await sql`INSERT INTO task_logs(id,task_id,repository_id,content,created_at) VALUES('log-hist','t-ended','101','{"type":"log"}',${agoDate(60)})`;
+  await sql`INSERT INTO task_tools(id,task_id,state,request) VALUES('tool-hist','t-ended','succeeded','{}')`;
+  await sql`INSERT INTO model_requests(id,repository_id,task_id,request_id,model_id,model_name,requested_at,finished_at,http_status,state)
+    VALUES('mr-hist','101','t-ended','mr-hist','m1','m1',${agoDate(60)},${agoDate(60)},200,'received')`;
+  await sql`INSERT INTO role_run_events(run_id,seq,task_id,lease_epoch,type,category,source_version,digest,history_ref,created_at)
+    VALUES('run-hist',1,'t-ended',1,'note','role','v1','sha','task_history:1',${agoDate(60)})`;
+  await sql`INSERT INTO deliveries(id,account_id,endpoint_id,repository_id,delivery_id,event,route,status,duplicate,received_at,http_status,request_headers,payload,body_complete,response)
+    VALUES('del-old-1','a',NULL,'101','d-old-1','issues','issue.opened','accepted',0,${agoDate(60)},200,'{}',${Buffer.from('{"ok":true}')},1,'{}'),
+          ('del-old-2','a',NULL,'101','d-old-2','issues','issue.opened','accepted',0,${agoDate(60)},200,'{}',${Buffer.from('{"ok":true}')},1,'{}'),
+          ('del-fresh','a',NULL,'101','d-fresh','issues','issue.opened','accepted',0,${agoDate(6)},200,'{}',${Buffer.from('{"ok":true}')},1,'{}'),
+          ('del-pend','a',NULL,'101','d-pend','issues','issue.opened','accepted',0,${agoDate(20)},200,'{}',${Buffer.from('{"ok":true}')},1,'{}'),
+          ('del-proc','a',NULL,'101','d-proc','issues','issue.opened','accepted',0,${agoDate(20)},200,'{}',${Buffer.from('{"ok":true}')},1,'{}')`;
+
+  // 2. dispatch_events across all retention buckets + active/protected guards.
+  const insertEv = (id, repo, type, state, ageDays, threadKey = `${repo}:ev:${id}`) =>
+    sql`INSERT INTO dispatch_events(id,repository_id,event_key,type,source,summary,facts,options,thread_key,state,created_at,decided_at)
+      VALUES(${id},${repo},${id},${type},'github',${id},'{}','[]',${threadKey},${state},${agoIso(ageDays)},${state === 'decided' || state === 'filtered' ? agoIso(ageDays) : null})`;
+  await insertEv('sub-decided-8d', '101', 'subscription.check', 'decided', 8);
+  await insertEv('sub-decided-6d', '101', 'subscription.check', 'decided', 6);
+  await insertEv('filtered-8d', '101', 'issue.opened', 'filtered', 8);
+  await insertEv('filtered-6d', '101', 'issue.opened', 'filtered', 6);
+  await insertEv('core-decided-31d', '101', 'issue.opened', 'decided', 31);
+  await insertEv('core-decided-29d', '101', 'issue.opened', 'decided', 29);
+  await insertEv('core-decided-40d-running', '101', 'issue.opened', 'decided', 40);
+  await insertEv('core-decided-40d-dormant', '101', 'pull_request.updated', 'decided', 40);
+  await insertEv('core-decided-40d-ended', '101', 'issue.opened', 'decided', 40);
+  await insertEv('pending-40d', '101', 'issue.opened', 'pending', 40, '101:event:subscription.check:live');
+  await insertEv('dispatching-40d', '101', 'issue.opened', 'dispatching', 40);
+  await insertEv('failed-40d', '101', 'issue.opened', 'failed', 40);
+  await sql`INSERT INTO task_events(task_id,event_id,relation,created_at) VALUES
+    ('t-running','core-decided-40d-running','continued',${agoIso(40)}),
+    ('t-dormant-open','core-decided-40d-dormant','continued',${agoIso(40)}),
+    ('t-ended','core-decided-40d-ended','created',${agoIso(40)})`;
+
+  // 3. dispatch_failures (default 30d fallback when trajectory_days = null; keep active event's latest evidence_ref).
+  await sql`UPDATE dispatch_events SET attempts = 2 WHERE id = 'pending-40d'`;
+  await sql`INSERT INTO dispatch_failures(event_id,attempt,created_at,error,next_run_at,report) VALUES
+    ('pending-40d',1,${agoIso(35)},'{"code":"err"}',0,0),
+    ('pending-40d',2,${agoIso(31)},'{"code":"err"}',0,0),
+    ('core-decided-31d',1,${agoIso(31)},'{"code":"err"}',0,0)`;
+
+  // 4. dispatch_threads (default 30d fallback + legacy subscription.check shell threads).
+  await sql`INSERT INTO dispatch_threads(thread_key,repository_id,object_type,object_number,messages,summary,active_task_id,updated_at) VALUES
+    ('101:issue:old-31d','101','issue',100,'[]','old',NULL,${agoIso(31)}),
+    ('101:issue:keep-29d','101','issue',101,'[]','keep',NULL,${agoIso(29)}),
+    ('101:event:subscription.check:legacy-shell','101','event',NULL,'[]','shell',NULL,${agoIso(1)}),
+    ('101:event:subscription.check:live','101','event',NULL,'[]','live',NULL,${agoIso(1)})`;
+
+  // 5. webhook_inbox (terminal 7d, active protected).
+  await sql`INSERT INTO webhook_inbox(delivery_record_id,queue_key,account_id,endpoint_id,repository_id,delivery_id,event,action,state,created_at,updated_at) VALUES
+    ('del-old-1','repo:101','a','ep','101','d-old-1','issues','opened','completed',${agoMs(8)},${agoMs(8)}),
+    ('del-old-2','repo:101','a','ep','101','d-old-2','issues','opened','failed',${agoMs(8)},${agoMs(8)}),
+    ('del-fresh','repo:101','a','ep','101','d-fresh','issues','opened','completed',${agoMs(6)},${agoMs(6)}),
+    ('del-pend','repo:101','a','ep','101','d-pend','issues','opened','pending',${agoMs(20)},${agoMs(20)}),
+    ('del-proc','repo:101','a','ep','101','d-proc','issues','opened','processing',${agoMs(20)},${agoMs(20)})`;
+
+  // 6. processed_deliveries (default 14d, protecting receipts still queued in webhook_inbox).
+  await sql`INSERT INTO processed_deliveries(account_id,endpoint_id,delivery_id,created_at) VALUES
+    ('a','ep','pd-15d',${agoDate(15)}),
+    ('a','ep','pd-13d',${agoDate(13)}),
+    ('a','ep','d-pend',${agoDate(20)}),
+    ('a','ep','d-proc',${agoDate(20)})`;
+
+  // Default retention settings have trajectory_days = null and webhook_payload_days = null.
+  assert.equal(retentionSettings(store).trajectory_days, null);
+  assert.equal(retentionSettings(store).webhook_payload_days, null);
+
+  const historicalTables = ['tasks', 'task_history', 'deliveries', 'task_logs', 'task_tools', 'model_requests', 'role_run_events'];
+  const historicalBefore = Object.fromEntries(await Promise.all(
+    historicalTables.map(async table => [table, Number((await sql.unsafe(`SELECT count(*)::int AS n FROM ${table}`))[0].n)]),
+  ));
+  assert.ok(historicalBefore.tasks >= 3 && historicalBefore.task_history >= 1 && historicalBefore.deliveries === 5);
+
+  const cleanup = new RetentionCleanup(store, undefined, { now: () => nowMs });
+  t.after(() => cleanup.stop());
+  const summary = await cleanup.run();
+
+  assert.deepEqual(summary.dispatch_events, { count: 4, failed: 0 });
+  assert.deepEqual(summary.dispatch_failures, { count: 2, failed: 0 });
+  assert.deepEqual(summary.dispatch_threads, { count: 2, failed: 0 });
+  assert.deepEqual(summary.webhook_inbox, { count: 2, failed: 0 });
+  assert.deepEqual(summary.processed_deliveries, { count: 1, failed: 0 });
+
+  const remainingEvents = (await sql`SELECT id FROM dispatch_events ORDER BY id`).map(r => r.id);
+  assert.deepEqual(remainingEvents, [
+    'core-decided-29d',
+    'core-decided-40d-dormant',
+    'core-decided-40d-running',
+    'dispatching-40d',
+    'failed-40d',
+    'filtered-6d',
+    'pending-40d',
+    'sub-decided-6d',
+  ]);
+  assert.deepEqual((await sql`SELECT event_id, attempt FROM dispatch_failures ORDER BY event_id, attempt`).map(r => [r.event_id, r.attempt]), [
+    ['pending-40d', 2],
+  ]);
+  assert.deepEqual((await sql`SELECT thread_key FROM dispatch_threads ORDER BY thread_key`).map(r => r.thread_key), [
+    '101:event:subscription.check:live',
+    '101:issue:keep-29d',
+  ]);
+  assert.deepEqual((await sql`SELECT delivery_record_id FROM webhook_inbox ORDER BY delivery_record_id`).map(r => r.delivery_record_id), [
+    'del-fresh',
+    'del-pend',
+    'del-proc',
+  ]);
+  assert.deepEqual((await sql`SELECT delivery_id FROM processed_deliveries ORDER BY delivery_id`).map(r => r.delivery_id), [
+    'd-pend',
+    'd-proc',
+    'pd-13d',
+  ]);
+
+  // Historical archive & ledger tables remain 100% untouched when trajectory_days / webhook_payload_days are null.
+  for (const table of historicalTables) {
+    const [{ n }] = await sql.unsafe(`SELECT count(*)::int AS n FROM ${table}`);
+    assert.equal(n, historicalBefore[table], `historical table ${table} must not be pruned by default hot-table retention`);
+  }
+
+  // Respect shorter per-project trajectory_days (< 7d) while capping longer overrides (> 30d) at hot-table defaults.
+  await insertEv('r101-sub-4d', '101', 'subscription.check', 'decided', 4);
+  await insertEv('r101-core-4d', '101', 'issue.opened', 'decided', 4);
+  await insertEv('r101-filt-4d', '101', 'issue.opened', 'filtered', 4);
+  await insertEv('r102-sub-8d', '102', 'subscription.check', 'decided', 8);
+  await insertEv('r102-core-31d', '102', 'issue.opened', 'decided', 31);
+  await saveRetention(store, 'admin', { trajectory_days_by_project: { 101: 3, 102: 90 } });
+  const second = await cleanup.run();
+  assert.equal(second.dispatch_events.failed, 0);
+  const leftIds = new Set((await sql`SELECT id FROM dispatch_events`).map(r => r.id));
+  for (const gone of ['r101-sub-4d', 'r101-core-4d', 'r101-filt-4d', 'sub-decided-6d', 'filtered-6d', 'core-decided-29d', 'r102-sub-8d', 'r102-core-31d']) {
+    assert.equal(leftIds.has(gone), false, `${gone} should have been pruned`);
+  }
+});

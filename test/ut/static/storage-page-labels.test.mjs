@@ -253,4 +253,70 @@ describe('storage-retention-labels', () => {
     assert.match(textOf(section), /每日 03:30（Asia\/Tokyo）/);
     assert.match(textOf(section), /已保存，控制面与 manager 将按新时间每日扫描一次/);
   });
+
+  test('#301 storage page renders dispatch backlog alert banner and runtime status for super admin only, plus hot-table cleanup counts', async () => {
+    const page = loadConsole(scripts, (method, path) => {
+      if (method === 'GET' && path === '/api/storage') return [200, {
+        refreshed_at: '2026-12-23T04:00:00.000Z',
+        alerts: [],
+        projects: [],
+        runtime: {
+          sampled_at: '2026-12-23T04:05:00.000Z',
+          stalls: null,
+          slow_sql: { window_hours: 24, threshold_ms: 100, totals: { count: 0, total_ms: 0, max_ms: 0, p95_ms: 0 }, hours: [], top_statements: [] },
+          dispatch_backlog: {
+            alerting: true,
+            reasons: ['pending_count', 'oldest_pending_age'],
+            started_at: '2026-12-23T03:50:00.000Z',
+            snapshot: {
+              pending_count: 612,
+              due_pending_count: 600,
+              pending_core: 112,
+              pending_subscription_check: 500,
+              dispatching_count: 4,
+              oldest_pending_age_ms: 14.5 * 60_000,
+              top_repositories: [{ repository_id: '101', repository_name: 'org/alpha', pending_count: 550 }],
+            },
+          },
+        },
+      }];
+      throw new Error('Unexpected request: ' + method + ' ' + path);
+    });
+    page.run("me = { role: 'super_admin', repositories: [], csrf_token: 'csrf' }; location.hash = '#/settings/storage';");
+    await page.run('renderSettings(renderVersion)');
+    const shown = textOf(page.$('settings-panel'));
+    assert.match(shown, /分派队列积压告警/);
+    assert.match(shown, /612 条/);
+    assert.match(shown, /org\/alpha（550 条）/);
+    assert.match(shown, /分派队列状态/);
+    assert.match(shown, /告警中：待处理 612 条/);
+
+    const retentionUi = loadConsole(['static/app.js', 'static/views/widgets.js', 'static/project/fields.js', 'static/costs.js', 'static/settings.js'],
+      (_m, path) => path === '/api/storage/retention' ? [200, {
+        ...retention(),
+        last_cleanup: {
+          finished_at: '2026-12-23T04:00:00.000Z',
+          trajectories: { count: 0, bytes: 0, failed: 0 },
+          deliveries: { count: 0, bytes: 0, failed: 0 },
+          evidence: { count: 0, bytes: 0, failed: 0 },
+          feedback: { count: 0, bytes: 0, failed: 0 },
+          dispatch_events: { count: 120, failed: 0 },
+          dispatch_threads: { count: 15, failed: 0 },
+          dispatch_failures: { count: 3, failed: 0 },
+          webhook_inbox: { count: 40, failed: 0 },
+          processed_deliveries: { count: 80, failed: 0 },
+          commit_checks: { count: 0, failed: 0 },
+          memory_consolidation_runs: { count: 0, failed: 0 },
+          project_notes: { count: 0, bytes: 0, failed: 0 },
+          manager_window: 2,
+        },
+      }] : [200, {}]);
+    const retSection = await retentionUi.run('retentionCard(String, String, String)');
+    const retText = textOf(retSection);
+    assert.match(retText, /分派事件 120 条/);
+    assert.match(retText, /分派线程 15 条/);
+    assert.match(retText, /分派失败 3 条/);
+    assert.match(retText, /Webhook 队列 40 条/);
+    assert.match(retText, /Webhook 去重 80 条/);
+  });
 });
