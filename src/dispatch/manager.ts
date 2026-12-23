@@ -5,7 +5,8 @@ import { insertTaskLog, taskInput } from '../storage/payloads.js';
 import { insertReviewUpdate } from '../storage/dispatch-payloads.js';
 import { runDispatchHarness } from './harness.js';
 import type { Manager } from '../projects/service.js';
-import { liveRoleConfiguration, resolveRoleBoundBundles, rolePrompt, type RoleDefinitionV2 } from '../roles/definition.js';
+import { liveRoleConfiguration, resolveRoleBoundBundles, type RoleDefinitionV2 } from '../roles/definition.js';
+import { systemInstructions } from '../roles/pool.js';
 import { composeRoleSkillFiles, extractRepositorySkillFiles, resolveSkillBundleFile, skillSummariesFromFiles } from '../roles/skill-defaults.js';
 import { materializeSkillSet, NATIVE_SKILL_HARNESSES, projectSkillMountReady, projectSkillScope, resolveSkillStoreRoot } from '../roles/skill-store.js';
 import { harnessAccess } from '../harness/access.js';
@@ -600,7 +601,7 @@ export async function managerDecision(store: Store, context: DispatchContext, gi
             config_revision: cfg.revision,
             role_revision: role.revision,
             system_prompt: effectiveSystemPrompt,
-            persona_prompt: role.persona_prompt,
+            persona_prompt: managerPrompt.content,
             permissions: live(),
             budget: role.budget_policy_ref as unknown as Record<string, unknown>,
             offered_tools: offered().map(t => t.function.name),
@@ -756,7 +757,9 @@ export async function managerDecision(store: Store, context: DispatchContext, gi
     return { decision, refused, basis };
   };
 
-  const system = rolePrompt(role);
+  // Object Manager event dispatch uses shared system boundaries + the project's dedicated Event dispatch prompt
+  // (`managerPrompt.content`), decoupled from the Manager role's in-task coordination `persona_prompt`.
+  const system = systemInstructions;
   const ceiling = await currentCeiling(store, repositoryId);
   const workerRoles = initialConfig.roles
     .filter(r => r.enabled && r.kind !== 'evaluator' && r.role_id !== 'manager')

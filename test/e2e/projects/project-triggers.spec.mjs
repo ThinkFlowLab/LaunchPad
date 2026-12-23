@@ -33,7 +33,7 @@ for (const role of ['super_admin', 'project_admin']) test(`${role} configures pr
     await expect(page.getByRole('navigation', { name: '项目设置类别' }).getByRole('link', { name: '基本与自动化', exact: true })).toHaveAttribute('aria-current', 'page');
     await expect(page.getByRole('heading', { name: '监听的事件来源', exact: true })).toBeVisible();
     expect(roleReads).toEqual([]); // Project listeners do not need to load any role definition.
-    await expect(page.getByLabel('Manager 提示词', { exact: true })).toHaveCount(0);
+    await expect(page.getByLabel('事件分派提示词', { exact: true })).toHaveCount(0);
     // Capability ceiling, auto-merge policy, and direct branch writes share one unified PATCH /policy form (#1555),
     // rendered as compact left-to-right segmented controls with escalating icons and hover work-mode tooltips.
     const ceilingLadder = page.locator('.project-ceiling-choices');
@@ -99,12 +99,12 @@ for (const role of ['super_admin', 'project_admin']) test(`${role} configures pr
     // Manager role settings and Manager prompt/standing rules are entered from AI 团队 → 角色池.
     await page.locator('#tabs').getByRole('link', { name: '角色池', exact: true }).click();
     await page.getByTestId('ai-pool-manager-link').click();
-    await expect(promptReading(page, 'Manager 提示词')).toBeVisible();
+    await expect(promptReading(page, '事件分派提示词')).toBeVisible();
     await expect(actions).toHaveCount(0); await expect(readOnly).toHaveCount(0); await expect(development).toHaveCount(0);
-    await (await promptEditor(page, 'Manager 提示词')).fill('Choose useful work within the project authority.');
-    await page.getByRole('button', { name: '保存 Manager 提示词', exact: true }).click();
-    await expect(page.getByText('已保存 Manager 提示词', { exact: true })).toBeVisible();
-    await screenshots(page, role, 'manager', page.getByRole('heading', { name: 'Manager 提示词', exact: true }));
+    await (await promptEditor(page, '事件分派提示词')).fill('Choose useful work within the project authority.');
+    await page.getByRole('button', { name: '保存事件分派提示词', exact: true }).click();
+    await expect(page.getByText('已保存事件分派提示词', { exact: true })).toBeVisible();
+    await screenshots(page, role, 'manager', page.getByRole('heading', { name: '事件分派提示词', exact: true }));
     await page.getByTestId('roles-tab-team').click();
     await page.getByTestId('role-list-manager').click();
     await page.getByLabel('职责', { exact: true }).fill('Coordinate the task.'); await consoleSave(page).click();

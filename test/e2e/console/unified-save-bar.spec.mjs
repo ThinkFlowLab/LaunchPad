@@ -158,7 +158,12 @@ test('Manager 角色页通过统一保存栏按角色设置模型，无双保存
     await page.setViewportSize({ width: 1440, height: 900 });
     await loginAs(page, h.admin + '/#/projects/101/roles/manager', 'administrator', password);
     await expect(page.getByTestId('manager-tab-callout')).toBeVisible();
-    await expect(page.getByRole('button', { name: '保存 Manager 提示词', exact: true })).toHaveCount(0);
+    await expect(page.getByTestId('manager-tab-shortcut')).toHaveText('前往事件分派与常设规则 →');
+    await expect(page.getByRole('heading', { name: '任务内编排提示词', exact: true })).toBeVisible();
+    const coordReading = page.getByRole('region', { name: '任务内编排提示词阅读视图', exact: true });
+    await expect(coordReading).toBeVisible();
+    await expect(coordReading).not.toContainText('Event dispatch');
+    await expect(page.getByRole('button', { name: '保存事件分派提示词', exact: true })).toHaveCount(0);
     await expect(page.locator('.task-model-editor')).toHaveCount(0);
     await page.getByLabel('manager 模型', { exact: true }).selectOption(other.id);
     await consoleSave(page).click();

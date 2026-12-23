@@ -7,7 +7,7 @@ import { groupSystemPrompt } from '../../../../dist/channels/service-prompt.js';
 import { openStore, seed } from '../../../fixtures/store.mjs';
 import { resolveRole } from '../../../../dist/roles/definition.js';
 import { actionsFailurePrompt } from '../../../../dist/actions/analysis.js';
-import { systemInstructions, rolePrompts, dispatchInstructions, acceptanceInstructions } from '../../../../dist/roles/pool.js';
+import { systemInstructions, rolePrompts, acceptanceInstructions } from '../../../../dist/roles/pool.js';
 import { pullRequestMediaSchema, commentMediaSchema } from '../../../../dist/github/pull-request-media.js';
 import { githubWriteTool, grantedGithubWriteTool, scopedGithubWriteTool, githubWriteInstructions } from '../../../../dist/github/write.js';
 import { managementSystemPrompt } from '../../../../dist/management/agent-prompt.js';
@@ -119,15 +119,17 @@ test('assignees follow a request or a rule from any instruction in every flow, a
 test('human-first duplicate PR convergence and Event Dispatch Manager task tools are reflected in prompts', () => {
   const flat = text => text.replace(/\s+/g, ' ');
   const prReviewPrompt = readFileSync(new URL('../../../../docs/prompts/pr-review.md', import.meta.url), 'utf8');
+  const dispatchManagerSrc = readFileSync(new URL('../../../../src/dispatch/manager.ts', import.meta.url), 'utf8');
   for (const [label, content] of [
     ['docs/prompts/manager-dispatch.md', managerDispatchPrompt],
-    ['pool.manager', rolePrompts.manager],
+    ['src/dispatch/manager.ts', dispatchManagerSrc],
   ]) {
     const normalized = flat(content);
     assert.match(normalized, /issue\.linked_pull_request/, `${label}: must document issue.linked_pull_request handling`);
     assert.match(normalized, /manage_task/, `${label}: must document Event Dispatch Manager manage_task tool`);
     assert.match(normalized, /PATCH \/pulls\/<bot_pr>/, `${label}: must instruct closing duplicate bot PR once verified no net-new changes remain`);
   }
+  assert.doesNotMatch(rolePrompts.manager, /## Event dispatch|issue\.linked_pull_request/, 'Task Manager role prompt must remain decoupled from Event dispatch rules');
   for (const [label, content] of [
     ['docs/prompts/pr-review.md', prReviewPrompt],
     ['pool.reviewer', rolePrompts.reviewer],
@@ -180,7 +182,6 @@ test('Manager, Dev, delivery tools, and continuation prompts consistently enforc
 
   // Every runtime surface across dispatch, dev, tools, and prompts must require Closes/Fixes (or Refs) and PATCH preservation.
   for (const [label, content] of [
-    ['pool.dispatchInstructions', dispatchInstructions],
     ['pool.dev', rolePrompts.dev],
     ['docs/prompts/issue-development.md', issueDevPrompt],
     ['docs/prompts/manager-dispatch.md', managerDispatchPrompt],

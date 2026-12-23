@@ -3,10 +3,11 @@
 // the candidate. Neither is a gate.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { openStore, seed } from '../../../fixtures/store.mjs';
 import { traceEvent } from '../../../../dist/tasks/trace.js';
 import { candidateParticipation, acceptanceParticipation } from '../../../../dist/roles/participation.js';
-import { rolePrompts, dispatchInstructions } from '../../../../dist/roles/pool.js';
+import { rolePrompts } from '../../../../dist/roles/pool.js';
 import { nominationSchema } from '../../../../dist/roles/catalog.js';
 
 async function fixture(t) {
@@ -62,9 +63,12 @@ test('built-in guidance sends code changes through the team with an independent 
   // Dynamic coordination stays: no fixed stage list is introduced.
   assert.ok(manager.includes('Dynamically coordinate without rigid stage gates.'));
   assert.ok(manager.includes('On round 2+ of a continuous PR task (`continuation.mode === "pull_request_development"`), delegate the original `dev` instance first'));
-  assert.ok(dispatchInstructions.includes("Every verified pull_request development task goes to the Task Manager's team: omit the role"));
-  assert.ok(dispatchInstructions.includes('On an open bot PR, prefer continue_task on its resumable task in work.continue'));
-  assert.ok(!dispatchInstructions.includes('dev for verified development'));
+  // Event dispatch rules live exclusively in docs/prompts/manager-dispatch.md, decoupled from rolePrompts.manager.
+  assert.ok(!manager.includes('## Event dispatch'), 'Task Manager role prompt must not duplicate ## Event dispatch');
+  const dispatchPrompt = readFileSync(new URL('../../../../docs/prompts/manager-dispatch.md', import.meta.url), 'utf8').replace(/\s+/g, ' ');
+  assert.ok(dispatchPrompt.includes("Every `pull_request` development task goes to the Task Manager's team: `create_task` without `role`"));
+  assert.ok(dispatchPrompt.includes('prioritize `continue_task` on its resumable task in `work.continue`'));
+  assert.ok(!dispatchPrompt.includes('dev for verified development'));
   assert.match(nominationSchema.properties.checks_note.description, /^Optional, not published\. When no independent reviewer \(or test, where behaviour changed\) inspected this code candidate, say why that is enough/);
   assert.deepEqual(nominationSchema.required, ['result_ref']);
 });

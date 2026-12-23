@@ -406,7 +406,7 @@ test.describe('retired-rules', () => {
       const record = page.locator('[data-overview-anchor="rule-import"]');
       await expect(record).toContainText('.bot/ 规则文件导入记录');
       await expect(record).toContainText('.bot/rules/pr-review.md'); await expect(record).toContainText('team-reviewed'); await expect(record).toContainText('packages');
-      await expect(page.getByLabel('Manager 提示词', { exact: true })).toHaveValue(/由 `\.bot\/rules\/pr-review\.md` 导入/);
+      await expect(page.getByLabel('事件分派提示词', { exact: true })).toHaveValue(/由 `\.bot\/rules\/pr-review\.md` 导入/);
       await expect(page.locator('#project-page')).not.toContainText('控制台覆盖');
       await page.locator('[data-rule-file=".agents/skills/ci/SKILL.md"]').getByRole('button', { name: '查看内容', exact: true }).click();
       await expect(page.locator('#project-detail .rule-card')).toContainText('Run the checks.');

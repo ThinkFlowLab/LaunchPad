@@ -368,20 +368,25 @@ function roleSettingsCard(role, state, redraw, access) {
   const idLine = note(rolePageText('roleId') + '：' + role.role_id); idLine.dataset.testid = 'role-id'; advanced.append(idLine);
   group('model-extra', '模型检查', advanced).append(roleModelResolution(role, state, access));
   group('skills', '技能').append(roleSkillPicker(role, state, redraw));
-  const prompts = group('prompts', rolePageText('prompts'));
+  const isManagerRole = role.role_id === 'manager';
+  const prompts = group('prompts', isManagerRole ? rolePageText('managerPrompts') : rolePageText('prompts'));
   const system = textarea('system_prompt', state.data.system_prompt, { rows: 6, readOnly: true }); system.setAttribute('aria-label', '系统提示词'); system.readOnly = true;
   prompts.append(field('系统提示词', system), note(rolePageText('systemNote')));
   // #1123: the role prompt opens in its reading view; the view a person picked stays while they are on this project,
   // through redraws, a discarded draft and a re-read configuration.
-  const personaField = roleText('角色提示词', role, 'persona_prompt', state, { multiline: true, rows: 18, maxLength: 32000 }), promptModes = current.rolePromptModes ??= {};
-  const persona = promptReader(personaField, personaField.querySelector('textarea'), { label: '角色提示词', mode: promptModes[role.role_id] || 'read',
+  const personaLabel = isManagerRole ? rolePageText('managerPromptLabel') : '角色提示词';
+  const personaField = roleText(personaLabel, role, 'persona_prompt', state, { multiline: true, rows: 18, maxLength: 32000 }), promptModes = current.rolePromptModes ??= {};
+  const persona = promptReader(personaField, personaField.querySelector('textarea'), { label: personaLabel, mode: promptModes[role.role_id] || 'read',
     onMode: mode => { promptModes[role.role_id] = mode; },
     assistant: typeof openManagementRequest === 'function' ? async () => {
       if (state.dirty && !await askConfirm({ title: '先离开未保存的角色配置？', body: ['管理助手读取的是已保存的角色配置，这里未保存的修改不会带过去。'], action: '打开管理助手' })) return;
-      await openManagementRequest(current.id, `我想调整角色「${roleConfigName(role)}」（${role.role_id}）提示词里的工作流程。请先读取这个角色当前的提示词，用 Mermaid 流程图画出现在的流程；我说明要改的地方后，再画出修改后的流程图并列出变更要点，等我确认后再保存。要调整的是：`);
+      const request = isManagerRole
+        ? '我想调整 Manager 角色「任务内编排提示词」里的团队协作流程（仅用于单个任务启动后，不包含外部事件分派）。请先读取 Manager 角色当前的任务内编排提示词，用 Mermaid 流程图画出现在的流程；我说明要改的地方后，再画出修改后的流程图并列出变更要点，等我确认后再保存。要调整的是：'
+        : `我想调整角色「${roleConfigName(role)}」（${role.role_id}）提示词里的工作流程。请先读取这个角色当前的提示词，用 Mermaid 流程图画出现在的流程；我说明要改的地方后，再画出修改后的流程图并列出变更要点，等我确认后再保存。要调整的是：`;
+      await openManagementRequest(current.id, request);
     } : null });
-  prompts.append(persona, note(rolePageText('promptNote')), button('恢复角色模板', async () => {
-    if (!await askConfirm({ title: '恢复角色模板？', body: ['当前角色提示词将替换为默认模板，保存后生效。'], action: '恢复模板' })) return;
+  prompts.append(persona, note(isManagerRole ? rolePageText('managerPromptNote') : rolePageText('promptNote')), button('恢复角色模板', async () => {
+    if (!await askConfirm({ title: '恢复角色模板？', body: [`当前${isManagerRole ? '任务内编排提示词' : '角色提示词'}将替换为默认模板，保存后生效。`], action: '恢复模板' })) return;
     role.persona_prompt = (Object.hasOwn(state.data.role_templates, role.role_id) ? state.data.role_templates[role.role_id] : state.data.role_templates.observer); markRoleDirty(state); redraw();
   }));
   group('permissions', '权限', advanced).append(rolePermissionEditor(role, state));

@@ -546,7 +546,7 @@ function aiRolePool(id, data, params, remember, { updatedAt = null, onRefresh = 
   bar.append(aiFilters('角色负载', groups.map(([key, name, rows]) => [key, name, rows.length]), group, groupParams));
 
   const actions = element('div', '', 'ai-pool-actions');
-  const manager = element('a', 'Manager 提示词与规则', 'button-link btn-secondary');
+  const manager = element('a', '事件分派与常设规则', 'button-link btn-secondary');
   manager.href = '#/projects/' + id + '/roles?tab=manager';
   manager.dataset.testid = 'ai-pool-manager-link';
   const library = element('a', '技能库', 'button-link btn-secondary');

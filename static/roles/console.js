@@ -41,7 +41,7 @@ function rolesConsole() {
     const role = state.draft.roles.find(role => role.role_id === current.item);
     const tabs = projectSubTabs('角色与工作流页签', [
       { key: 'team', label: '团队角色', href: `#/projects/${id}/roles`, testId: 'roles-tab-team' },
-      { key: 'manager', label: 'Manager 提示词与规则', href: `#/projects/${id}/roles?tab=manager`, testId: 'roles-tab-manager' },
+      { key: 'manager', label: '事件分派与常设规则', href: `#/projects/${id}/roles?tab=manager`, testId: 'roles-tab-manager' },
       { key: 'library', label: '技能', href: `#/projects/${id}/roles?tab=library`, testId: 'roles-tab-library' },
       ...(skillCandidates ? [{ key: 'skill-candidates', label: '技能候选（实验版）', href: `#/projects/${id}/roles?tab=skill-candidates`, testId: 'roles-tab-skill-candidates' }] : []),
       ...(evalBank ? [{ key: 'eval', label: '评测题库（实验性）', href: `#/projects/${id}/roles?tab=eval`, testId: 'roles-tab-eval' }] : []),
@@ -98,10 +98,10 @@ function rolesConsole() {
           callout.dataset.testid = 'manager-tab-callout';
           const copy = element('div', '', 'manager-tab-callout-copy');
           copy.append(
-            element('strong', 'Manager 分派提示词与常设规则'),
-            note('这里配置 Manager 角色的模型、后端、权限与预算；分派提示词与常设规则请在独立的「Manager 提示词与规则」页签维护，避免两套保存互相干扰。'),
+            element('strong', '事件分派流程与常设规则已独立维护'),
+            note('本页配置 Manager 角色的模型、后端、技能、权限、预算及「任务内编排提示词」（仅在任务启动后指导团队协作）；收到 GitHub 或定时事件后如何建任务、续接或自动开发，请在「事件分派与常设规则」页签维护，两者各管一段、互不重复。'),
           );
-          const linkBtn = element('a', '前往 Manager 提示词与规则 →', 'button-link quiet');
+          const linkBtn = element('a', '前往事件分派与常设规则 →', 'button-link quiet');
           linkBtn.href = `#/projects/${id}/roles?tab=manager`;
           linkBtn.dataset.testid = 'manager-tab-shortcut';
           callout.append(copy, linkBtn);

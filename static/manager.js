@@ -27,15 +27,15 @@ function managerSection(roles) {
   void refresh(); return [holder, message];
 }
 function managerCards(manager, roles, refresh, notice) {
-  const behavior = card('Manager 分派说明');
+  const behavior = card('事件分派说明');
   const links = element('div', '', 'actions');
   links.append(
     consoleLink(`#/projects/${current.id}/basic`, '基本与自动化设置', '配置权限上限、自动合并与监听事件来源'),
     consoleLink(`#/projects/${current.id}/activity`, '查看最近分派（运行状态）', '按事件筛选分派记录、查看理由或重试失败分派'),
-    consoleLink(`#/projects/${current.id}/roles/manager`, 'Manager 角色模型与权限', '调整 Manager 的模型、Agent 后端、技能与预算'),
+    consoleLink(`#/projects/${current.id}/roles/manager`, 'Manager 角色模型、权限与任务编排', '调整 Manager 的模型、Agent 后端、技能、权限、预算与任务内编排提示词'),
   );
   behavior.append(
-    note('每个 Issue 或独立 PR 维持单一持久 Manager 线程，按提示词与常设规则分派任务。修改提示词与常设规则不会扩大权限。'),
+    note('收到 GitHub Webhook 或定时事件时，Manager 按下方的「事件分派提示词」和「常设规则」决定直接回复、新建任务、续接任务或忽略。任务启动后的团队协作由 Manager 角色页的「任务内编排提示词」负责，两者各管一段、互不重复。修改提示词与常设规则不会扩大权限。'),
     links,
   );
   return [
@@ -50,30 +50,30 @@ function managerCards(manager, roles, refresh, notice) {
 }
 
 function managerPromptCard(manager, refresh) {
-  const section = card('Manager 提示词'), form = document.createElement('form'), message = element('p', '', 'view-error');
+  const section = card('事件分派提示词'), form = document.createElement('form'), message = element('p', '', 'view-error');
   section.dataset.overviewAnchor = 'manager-prompt'; form.className = 'project-form'; message.setAttribute('role', 'alert');
   const draft = current.managerDraft?.dirty ? current.managerDraft : { value: manager.prompt.content, revision: manager.prompt.revision, dirty: false };
   current.managerDraft = draft;
   const editor = textarea('prompt', draft.value, { rows: 24, spellcheck: false });
   editor.addEventListener('input', () => { draft.value = editor.value; draft.dirty = true; });
-  editor.setAttribute('aria-label', 'Manager 提示词');
-  section.append(note('这是 Manager 实际读取的完整分派提示词，流程图（```mermaid 代码块）也是它读取的内容。它决定新建任务、续接任务或不再分派；分派中可使用角色已授权的工具，修改提示词不会增加权限。'));
-  const reader = promptReader(field('完整提示词', editor), editor, { label: 'Manager 提示词', mode: draft.dirty ? 'edit' : current.managerPromptMode || 'read',
+  editor.setAttribute('aria-label', '事件分派提示词');
+  section.append(note('这是收到外部事件时 Manager 实际读取的完整分派提示词，流程图（```mermaid 代码块）也是它读取的内容。它只决定事件分派（直接回复、新建任务、续接任务或忽略）与自动开发依据（project_rule），不参与任务启动后的内部编排；修改提示词不会增加权限。'));
+  const reader = promptReader(field('完整提示词', editor), editor, { label: '事件分派提示词', mode: draft.dirty ? 'edit' : current.managerPromptMode || 'read',
     onMode: mode => { current.managerPromptMode = mode; },
     assistant: typeof openManagementRequest === 'function' ? async () => {
-      if (draft.dirty && !await askConfirm({ title: '先离开未保存的提示词？', body: ['管理助手读取的是已保存的 Manager 提示词，这里未保存的修改不会带过去。'], action: '打开管理助手' })) return;
-      await openManagementRequest(current.id, '我想调整 Manager 提示词里的协作流程。请先读取当前 Manager 提示词，用 Mermaid 流程图画出相关场景现在的流程；我说明要改的地方后，再画出修改后的流程图并列出变更要点，等我确认后再保存。要调整的是：');
+      if (draft.dirty && !await askConfirm({ title: '先离开未保存的提示词？', body: ['管理助手读取的是已保存的事件分派提示词，这里未保存的修改不会带过去。'], action: '打开管理助手' })) return;
+      await openManagementRequest(current.id, '我想调整事件分派提示词里的协作流程。请先读取当前事件分派提示词（Manager 提示词），用 Mermaid 流程图画出相关场景现在的流程；我说明要改的地方后，再画出修改后的流程图并列出变更要点，等我确认后再保存。要调整的是：');
     } : null });
   current.managerEditor = { editor, initial: manager.prompt.content, reader };
-  const submit = element('button', '保存 Manager 提示词'); submit.type = 'submit';
+  const submit = element('button', '保存事件分派提示词'); submit.type = 'submit';
   form.append(reader, message, submit);
   form.addEventListener('submit', async event => {
     event.preventDefault(); submit.disabled = true;
-    try { await api(`/api/repositories/${current.id}/manager`, 'PUT', { expected_revision: draft.revision, prompt: editor.value }); current.managerDraft = null; await refresh('已保存 Manager 提示词'); }
+    try { await api(`/api/repositories/${current.id}/manager`, 'PUT', { expected_revision: draft.revision, prompt: editor.value }); current.managerDraft = null; await refresh('已保存事件分派提示词'); }
     catch (err) { message.textContent = managerError(err); submit.disabled = false; }
   });
   form.append(button('重新读取已保存提示词', async () => {
-    if (draft.dirty && !await askConfirm({ title: '放弃未保存的 Manager 提示词？', body: ['将重新读取服务器上的完整提示词。'], action: '放弃并刷新' })) return;
+    if (draft.dirty && !await askConfirm({ title: '放弃未保存的事件分派提示词？', body: ['将重新读取服务器上的完整提示词。'], action: '放弃并刷新' })) return;
     current.managerDraft = null; await refresh();
   }));
   section.append(form); return section;
@@ -614,7 +614,7 @@ function repositorySkillsCard() {
   const draw = flash => {
     const skills = (current.rules?.files || []).filter(file => file.path.startsWith('.agents/skills/')), message = element('p', flash || '', flash ? 'view-success flash' : '');
     if (flash) message.setAttribute('role', 'status');
-    const nodes = [note('检视、开发等职责规则在各角色的提示词里维护，分派规则在上方 Manager 提示词维护；检视与开发标签在「项目设置 → 基本与自动化」修改。每个任务读取默认分支 .agents/skills/ 下的 skill（仅指导本仓库工作，不放宽权限）。'), ruleSync(), ...(flash ? [message] : [])];
+    const nodes = [note('检视、开发及任务内编排规则在各角色的提示词里维护，外部事件分派规则在上方「事件分派提示词」维护；检视与开发标签在「项目设置 → 基本与自动化」修改。每个任务读取默认分支 .agents/skills/ 下的 skill（仅指导本仓库工作，不放宽权限）。'), ruleSync(), ...(flash ? [message] : [])];
     if (current.rules?.retired_files?.length) nodes.push(retiredRulesNotice());
     if (!skills.length) nodes.push(note(!current.rules ? '暂时读不到仓库 skill。' : !current.rules.sha ? '尚未读取默认分支，还不知道有哪些 skill。' : '默认分支没有 .agents/skills/ 下的 skill。'));
     else {

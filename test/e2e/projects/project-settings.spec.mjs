@@ -305,7 +305,7 @@ test.describe('eval-task-bank-ui', () => {
       await expect(flagCard).toContainText('已关闭（默认关闭）');
       // No eval tab in the roles sub-navigation, and no eval bank content anywhere.
       const tabs = page.getByRole('navigation', { name: '角色与工作流页签' });
-      await expect(tabs.getByRole('link')).toHaveText(['团队角色', 'Manager 提示词与规则', '技能']);
+      await expect(tabs.getByRole('link')).toHaveText(['团队角色', '事件分派与常设规则', '技能']);
       await expect(page.getByTestId('admin-eval-bank')).toHaveCount(0);
       // A stale ?tab=eval address (or legacy admin?tab=eval) falls back safely instead of rendering eval content.
       await page.goto(f.h.admin + '/#/projects/101/admin?tab=eval');

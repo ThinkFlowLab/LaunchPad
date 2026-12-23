@@ -10,7 +10,8 @@ import { harness, setup, account, repository } from '../../../fixtures/helpers.m
 import { configureDispatch, Dispatcher } from '../../../../dist/dispatch/worker.js';
 import { queueWebhook, enqueue } from '../../../../dist/review/queue.js';
 import { taskPermissions } from '../../../../dist/tasks/configuration.js';
-import { liveRoleConfiguration, roleConfiguration, saveConfiguration } from '../../../../dist/roles/definition.js';
+import { liveRoleConfiguration, resolveRole, roleConfiguration, saveConfiguration } from '../../../../dist/roles/definition.js';
+import { readManagerPrompt, saveManager } from '../../../../dist/dispatch/settings.js';
 import { managerDecision } from '../../../../dist/dispatch/manager.js';
 import { recordEvent, checkDecision, dispatchContext, applyDecision } from '../../../../dist/dispatch/store.js';
 import { TaskRecords } from '../../../../dist/tasks/service.js';
@@ -28,20 +29,45 @@ async function drainScheduledPoll(dispatcher) {
   await dispatcher.idle();
 }
 
-test('event dispatch reads the editable Manager role and honors permission revocation before applying a decision', async t => {
+test('event dispatch decouples managerPrompt from Manager role persona_prompt and still honors live permission revocation', async t => {
   const f = await fixture(t), save = async values => saveConfiguration(f.h.store, '101', { expected_revision: (await liveRoleConfiguration(f.h.store, '101')).revision, enabled: true, roles: [{ role_id: 'manager', ...values }] }, 'fixture');
-  await save({ persona_prompt: 'My complete event and task coordination instructions.' });
+  await saveManager(f.h.store, '101', { expected_revision: (await readManagerPrompt(f.h.store, '101')).revision, prompt: 'My custom event dispatch instructions.' }, 'fixture');
+  await save({ persona_prompt: 'My task-only coordination instructions.' });
   f.state.decide = async () => {
     if (f.requests.length === 1) await save({ permissions: { delegation: 'deny' } });
     return { decision: 'create', option_ids: [JSON.parse(f.requests[0].messages[1].content).work.create[0].id], reason: '这条已被收回权限的决策不能落地' };
   };
   await queueWebhook(f.h.store, '101', 'issues', { action: 'opened', issue, sender: alice }, 'revoked-manager');
   await f.run();
-  assert.ok(f.requests[0].messages[0].content.includes('My complete event and task coordination instructions.'));
-  assert.ok(!f.requests[0].messages[0].content.includes('Coordinate only.'));
-  // #710: a replaced persona keeps the base rule, and the dispatch tools text limits writes on other people's objects.
-  assert.ok(f.requests[0].messages[0].content.includes('an explicit request from its author or a maintainer in its body or comments is valid'));
-  assert.ok(f.requests[0].messages[0].content.includes('For other metadata changes follow the authorized request and cite its source'));
+  const dispatchSystem = f.requests[0].messages[0].content;
+  // Event dispatch uses systemInstructions + managerPrompt only, without duplicating or leaking Manager's in-task persona_prompt.
+  assert.ok(dispatchSystem.includes('My custom event dispatch instructions.'));
+  assert.ok(!dispatchSystem.includes('My task-only coordination instructions.'), 'event dispatch must not inject Manager role persona_prompt');
+  assert.ok(!dispatchSystem.includes('delegate_role'), 'event dispatch must not inject in-task delegation rules');
+  // #710: shared systemInstructions base rule and dispatch tool rules stay intact even with custom dispatch prompt.
+  assert.ok(dispatchSystem.includes('an explicit request from its author or a maintainer in its body or comments is valid'));
+  assert.ok(dispatchSystem.includes('For other metadata changes follow the authorized request and cite its source'));
+
+  // Task Manager resolves its own in-task persona_prompt without leaking Event dispatch rules.
+  const taskManager = await resolveRole(f.h.store, '101', 'manager', 'task.request', { persist: false });
+  assert.ok(taskManager.system.includes('My task-only coordination instructions.'));
+  assert.ok(!taskManager.system.includes('My custom event dispatch instructions.'));
+  assert.ok(!taskManager.system.includes('## Event dispatch'));
+
+  // Legacy saved configs carrying the retired built-in Event dispatch prefix have that header stripped on load while keeping custom text.
+  const legacySaved = roleConfiguration(f.h.store, '101', {
+    schema: 2, revision: 3, enabled: true, controller: { role: 'manager', entries: { development: true, request: true, review: true, actions: true } }, skills: [],
+    roles: [{
+      ...(await liveRoleConfiguration(f.h.store, '101')).roles.find(r => r.role_id === 'manager'),
+      persona_prompt: 'Use the offered tools to determine the assignment: follow Event dispatch when dispatch tools are offered, and Task coordination when delegation tools are offered.\n\n## Event dispatch\nOld duplicated dispatch line.\n\n## Task coordination\nDynamically coordinate without rigid stage gates.\nCustom project coordination note.',
+    }],
+  });
+  const migratedPrompt = legacySaved.roles.find(r => r.role_id === 'manager').persona_prompt;
+  assert.ok(!migratedPrompt.includes('## Event dispatch'));
+  assert.ok(!migratedPrompt.includes('Old duplicated dispatch line.'));
+  assert.ok(migratedPrompt.includes('Dynamically coordinate without rigid stage gates.'));
+  assert.ok(migratedPrompt.includes('Custom project coordination note.'));
+
   assert.equal(events(f.h)[0].state, 'pending');
   assert.equal(JSON.parse(events(f.h)[0].error).code, 'task_delegation_forbidden');
   assert.equal(tasks(f.h).length, 0);

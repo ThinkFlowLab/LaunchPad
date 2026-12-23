@@ -31,22 +31,22 @@ test('the Manager edits its prompt and decisions, while project listeners own ev
     await page.getByLabel('用户名', { exact: true }).fill('administrator');
     await page.getByLabel('密码', { exact: true }).fill(password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
-    // An old workflows address opens Manager 提示词与规则 under AI 团队 → 角色池; there is no workflows or settings-bar entry (#1555).
+    // An old workflows address opens 事件分派与常设规则 under AI 团队 → 角色池; there is no workflows or settings-bar entry (#1555).
     await expect(page).toHaveURL(/#\/projects\/101\/roles\?tab=manager$/);
     await expect(page.locator('#console-sidebar [aria-current=page]')).toHaveText('角色池');
     await expect(page.getByRole('navigation', { name: '项目设置类别' })).toHaveCount(0);
     await expect(page.getByTestId('roles-back-to-pool')).toHaveAttribute('href', '#/projects/101/ai/roles');
-    const prompt=page.getByLabel('Manager 提示词',{exact:true});
+    const prompt=page.getByLabel('事件分派提示词',{exact:true});
     await expect(prompt).toHaveValue(/Every event/);
     await expect(page.getByText(/^章节与内置文本/)).toHaveCount(0);
     await expect(page.getByText('工作类型：开关、写入与设置',{exact:true})).toHaveCount(0);
     const plain='按项目目标安排任务。\n\n## 普通标题 `custom.heading`\n遇到重复请求时续接。';
-    await (await promptEditor(page,'Manager 提示词')).fill(plain);
+    await (await promptEditor(page,'事件分派提示词')).fill(plain);
     await page.getByTestId('roles-tab-team').click();
     await goRolePage(page, { role: 'Dev' });
     await page.getByTestId('roles-tab-manager').click();
     await expect(prompt).toHaveValue(plain);
-    await page.getByRole('button',{name:'保存 Manager 提示词',exact:true}).click();
+    await page.getByRole('button',{name:'保存事件分派提示词',exact:true}).click();
     await expect(prompt).toHaveValue(plain);await page.reload();await expect(prompt).toHaveValue(plain);
     expect((await admin('/api/repositories/101/manager')).value.manager.prompt.content).toBe(plain);
 
@@ -82,7 +82,7 @@ test('the Manager edits its prompt and decisions, while project listeners own ev
 
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto(h.admin + '/#/projects/101/roles?tab=manager');
-    await expect(promptReading(page, 'Manager 提示词')).toBeVisible();
+    await expect(promptReading(page, '事件分派提示词')).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)).toBe(true);
     expect(errors).toEqual([]);
   } finally { configureDispatch(ruleDecider); await h.stop(); }

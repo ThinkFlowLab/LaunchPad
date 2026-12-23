@@ -355,7 +355,7 @@ function roleSkillLibraryWorkspace(state, redraw, access) {
       panel.append(tbl.table, element('div', '', 'actions'));
       panel.lastChild.append(importAllBtn);
     } else {
-      panel.append(note('当前尚未缓存到 .agents/skills/ 目录。可先在「角色与工作流 → Manager 提示词与规则」刷新仓库缓存，或直接从基准分支实时导入。'));
+      panel.append(note('当前尚未缓存到 .agents/skills/ 目录。可先在「AI 团队 → 角色池 → 事件分派与常设规则」刷新仓库缓存，或直接从基准分支实时导入。'));
     }
 
     const liveBox = element('fieldset', '', 'role-skill');
