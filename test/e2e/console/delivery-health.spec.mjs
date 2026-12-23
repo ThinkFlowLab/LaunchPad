@@ -266,49 +266,111 @@ test('PR delivery health metrics render across #/projects snapshot, single-proje
 
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(`${boardOrigin}/boards/fixture/project-101/#overview`);
+    await expect(page.locator('#tabs a')).toHaveText(['总览', 'Issue', 'PR', 'CI']);
+
+    // #overview: efficiency headline + core health summary + 12-week speed/quality SVG chart + notes fold (no bulky full dump).
+    const overviewDelivery = page.getByTestId('public-board-overview-delivery');
+    await expect(overviewDelivery).toBeVisible();
+    await expect(overviewDelivery).toHaveAttribute('data-window', '7d');
+    await expect(page.getByTestId('public-board-delivery-headline')).toContainText('Ready → 合入耗时');
+    await expect(page.getByTestId('public-board-delivery-headline')).toContainText('CI 首次通过率');
     await expect(page.getByTestId('public-board-delivery-overview')).toBeVisible();
     await expect(page.getByTestId('public-board-delivery-overview')).toContainText('回滚 1 次');
+    await expect(page.getByTestId('public-board-overview-trend-svg')).toBeVisible();
+    await expect(page.getByTestId('public-board-observability-notes')).toContainText('observability-v1');
+    await expect(page.locator('#tab-overview [data-testid="public-board-observability-funnel"]')).toHaveCount(0);
+    await expect(page.locator('#tab-overview [data-testid="public-board-observability-dwell"]')).toHaveCount(0);
 
-    // #42 C/4a: single-repo overview renders the same sanitized observability projection as the public Dashboard.
-    const singleObs = page.getByTestId('public-board-delivery-observability');
-    await expect(singleObs).toBeVisible();
-    await expect(singleObs).toHaveAttribute('data-observability', 'present');
-    await expect(page.getByTestId('public-board-observability-meta')).toContainText('observability-v1');
+    // Global window switcher works on #overview and persists across #issues / #prs / #ci.
+    await page.locator('#tab-overview [data-testid="public-board-delivery-window-30d"]').click();
+    await expect(overviewDelivery).toHaveAttribute('data-window', '30d');
+    await page.locator('#tab-overview [data-testid="public-board-delivery-window-90d"]').click();
+    await expect(overviewDelivery).toHaveAttribute('data-window', '90d');
+    await page.locator('#tab-overview [data-testid="public-board-delivery-window-7d"]').click();
+    await expect(overviewDelivery).toHaveAttribute('data-window', '7d');
+    await page.locator('#tab-overview [data-testid="public-board-delivery-window-30d"]').click();
+    await expect(overviewDelivery).toHaveAttribute('data-window', '30d');
+
+    // Interactive legend toggle works on #overview 12-week SVG chart.
+    const ovP90Toggle = page.locator('#tab-overview [data-dv-series-chart="overview-speed-quality"][data-dv-series-key="merge_p90_hours"]');
+    await expect(ovP90Toggle).toHaveAttribute('aria-pressed', 'true');
+    await ovP90Toggle.click();
+    await expect(ovP90Toggle).toHaveAttribute('aria-pressed', 'false');
+    await ovP90Toggle.click();
+    await expect(ovP90Toggle).toHaveAttribute('aria-pressed', 'true');
+
+    // #issues: Issue response/cycle efficiency + 12-week Issue trend SVG (synced on 30d).
+    await page.locator('#tabs a[data-tab="issues"]').click();
+    const deliveryIssues = page.getByTestId('public-board-delivery-issues');
+    await expect(deliveryIssues).toBeVisible();
+    await expect(deliveryIssues).toHaveAttribute('data-window', '30d');
+    await expect(page.getByTestId('public-board-observability-issues')).toContainText('首次响应覆盖率');
+    await expect(page.getByTestId('public-board-issues-trend-svg')).toBeVisible();
+
+    // #prs: PR funnel + Human/Bot table + 4-stage proportional dwell bar + aging/conflicts + quality/AI + 6-dim PR trend SVG.
+    await page.locator('#tabs a[data-tab="prs"]').click();
+    const deliveryPrs = page.getByTestId('public-board-delivery-prs');
+    await expect(deliveryPrs).toBeVisible();
+    await expect(deliveryPrs).toHaveAttribute('data-window', '30d');
     await expect(page.getByTestId('public-board-observability-funnel')).toContainText('默认分支合入');
     await expect(page.getByTestId('public-board-observability-funnel')).toContainText('有效合入');
     await expect(page.getByTestId('public-board-observability-funnel')).toContainText('同批回滚');
     await expect(page.getByTestId('public-board-observability-funnel')).toContainText('人类');
     await expect(page.getByTestId('public-board-observability-funnel')).toContainText('Bot');
     await expect(page.getByTestId('public-board-observability-funnel-table')).toBeVisible();
-    await expect(page.getByTestId('public-board-observability-dwell')).toContainText('Draft → Ready');
-    await expect(page.getByTestId('public-board-observability-dwell')).toContainText('获批 → 合入');
+    await expect(page.getByTestId('public-board-dwell-bar')).toBeVisible();
+    await expect(page.getByTestId('public-board-dwell-stage-draft_to_ready')).toContainText('Draft → Ready');
+    await expect(page.getByTestId('public-board-dwell-stage-approval_to_merge')).toContainText('获批 → 合入');
     await expect(page.getByTestId('public-board-observability-aging')).toContainText('1 ~ 3 天');
     await expect(page.getByTestId('public-board-observability-conflicts')).toContainText('开放 PR 冲突率');
+    await expect(page.getByTestId('public-board-observability-conflicts')).toContainText('100.0%');
+    await expect(page.getByTestId('public-board-observability-quality')).toContainText('非作者正式批准占比（只报数）');
     await expect(page.getByTestId('public-board-observability-quality')).toContainText('审阅覆盖率');
-    await expect(page.getByTestId('public-board-observability-quality')).toContainText('AI 检视');
-    await expect(page.getByTestId('public-board-observability-issues')).toContainText('Issue 生命周期');
-    await expect(page.getByTestId('public-board-observability-ci-gate')).toContainText('CI 门禁');
-    await expect(page.getByTestId('public-board-observability-trend')).toContainText('周度趋势');
-    const singleObsText = await singleObs.innerText();
-    for (const secret of [
-      'feat: oauth login', 'Revert "feat', 'dev-alice', 'dev-bob', 'Fix cold start',
-      'src/app.ts', 'src/fast.ts', '.github/workflows/release.yml', 'ci: rotate release workflow',
+    await expect(page.getByTestId('public-board-observability-ai')).toContainText('AI 检视发现');
+    await expect(page.getByTestId('public-board-prs-delivery-trend')).toHaveAttribute('data-metric', 'merge_time');
+    await expect(page.getByTestId('public-board-prs-trend-svg')).toBeVisible();
+    await page.getByTestId('public-board-pr-trend-metric-ttfr').click();
+    await expect(page.getByTestId('public-board-prs-delivery-trend')).toHaveAttribute('data-metric', 'ttfr');
+    await page.getByTestId('public-board-pr-trend-metric-revert').click();
+    await expect(page.getByTestId('public-board-prs-delivery-trend')).toHaveAttribute('data-metric', 'revert');
+
+    // #ci: legacy Nightly/Main CI card (when no schema-v6 catalog) + PR Gate efficiency & 12-week CI gate trend SVG.
+    await page.locator('#tabs a[data-tab="ci"]').click();
+    await expect(page.getByTestId('public-board-delivery-ci')).toBeVisible();
+    await expect(page.getByTestId('public-board-delivery-ci')).toContainText('Nightly Core');
+    await expect(page.getByTestId('public-board-delivery-ci')).toContainText('连红 2 次');
+    const deliveryCiGate = page.getByTestId('public-board-delivery-ci-gate');
+    await expect(deliveryCiGate).toBeVisible();
+    await expect(deliveryCiGate).toHaveAttribute('data-window', '30d');
+    await expect(page.getByTestId('public-board-observability-ci-gate')).toContainText('PR 门禁效率');
+    await expect(page.getByTestId('public-board-ci-trend-svg')).toBeVisible();
+    await page.getByTestId('public-board-ci-trend-metric-duration').click();
+    await expect(page.getByTestId('public-board-ci-delivery-trend')).toHaveAttribute('data-metric', 'duration');
+
+    // Strict redaction audit across all 4 integrated delivery sections.
+    for (const [tab, testid] of [
+      ['overview', 'public-board-overview-delivery'],
+      ['issues', 'public-board-delivery-issues'],
+      ['prs', 'public-board-delivery-prs'],
+      ['ci', 'public-board-delivery-ci-gate'],
     ]) {
-      expect(singleObsText).not.toContain(secret);
+      await page.locator(`#tabs a[data-tab="${tab}"]`).click();
+      const text = await page.getByTestId(testid).innerText();
+      for (const secret of [
+        'feat: oauth login', 'Revert "feat', 'dev-alice', 'dev-bob', 'Fix cold start',
+        'src/app.ts', 'src/fast.ts', '.github/workflows/release.yml', 'ci: rotate release workflow',
+      ]) {
+        expect(text).not.toContain(secret);
+      }
     }
+
+    // 390px narrow mobile layout check across #overview and #prs: zero horizontal overflow and contained cards/tables.
     await page.setViewportSize({ width: 390, height: 844 });
-    await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-    await expect(singleObs).toBeVisible();
-    await expect.poll(() => page.evaluate(() => {
-      const root = document.querySelector('[data-testid="public-board-delivery-observability"]');
-      if (!root) return false;
-      const cards = [...root.querySelectorAll('.card')];
-      if (cards.length < 6) return false;
-      return cards.every((el) => {
-        const rect = el.getBoundingClientRect();
-        return rect.width > 0 && rect.height > 0 && rect.left >= -0.5 && rect.right <= innerWidth + 0.5;
-      });
-    })).toBe(true);
+    for (const tab of ['overview', 'issues', 'prs', 'ci']) {
+      await page.locator(`#tabs a[data-tab="${tab}"]`).click();
+      await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    }
+    await page.locator('#tabs a[data-tab="prs"]').click();
     await expect.poll(() => page.evaluate(() => {
       const wrap = document.querySelector('[data-testid="public-board-observability-funnel-table"]')?.closest('.table-wrap');
       if (!wrap) return false;
@@ -316,15 +378,6 @@ test('PR delivery health metrics render across #/projects snapshot, single-proje
       return rect.width > 0 && rect.left >= -0.5 && rect.right <= innerWidth + 0.5;
     })).toBe(true);
     await page.setViewportSize({ width: 1440, height: 900 });
-
-    await page.goto(`${boardOrigin}/boards/fixture/project-101/#prs`);
-    await expect(page.getByTestId('public-board-delivery-prs')).toBeVisible();
-    await expect(page.getByTestId('public-board-delivery-prs')).toContainText('非作者正式批准占比（只报数）');
-
-    await page.goto(`${boardOrigin}/boards/fixture/project-101/#ci`);
-    await expect(page.getByTestId('public-board-delivery-ci')).toBeVisible();
-    await expect(page.getByTestId('public-board-delivery-ci')).toContainText('Nightly Core');
-    await expect(page.getByTestId('public-board-delivery-ci')).toContainText('连红 2 次');
 
     await page.goto(`${boardOrigin}/dashboard/`);
     await expect(page.getByTestId('dashboard-delivery-health-snapshot')).toBeVisible();
@@ -402,7 +455,7 @@ test('PR delivery health metrics render across #/projects snapshot, single-proje
       });
     })).toBe(true);
 
-    // #42 C/4a fallback: legacy single-repo payload without observability keeps an explicit unknown container.
+    // Legacy single-repo payload without observability keeps an explicit unknown container on #overview.
     await page.route('**/boards/fixture/project-101/data/delivery-health.json', (route) => route.fulfill({
       status: 200,
       contentType: 'application/json',
@@ -411,18 +464,18 @@ test('PR delivery health metrics render across #/projects snapshot, single-proje
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(`${boardOrigin}/boards/fixture/project-101/#overview`);
     await expect(page.getByTestId('public-board-delivery-overview')).toBeVisible();
-    const obsMissing = page.getByTestId('public-board-delivery-observability');
+    const obsMissing = page.locator('#tab-overview [data-testid="public-board-delivery-observability"]');
     await expect(obsMissing).toHaveAttribute('data-observability', 'missing');
-    const obsEmpty = page.getByTestId('public-board-observability-empty');
+    const obsEmpty = page.locator('#tab-overview [data-testid="public-board-observability-empty"]');
     await expect(obsEmpty).toContainText('observability');
     await expect(obsEmpty).toContainText('不做 0 值填充');
     await expect(page.getByTestId('public-board-observability-funnel')).toHaveCount(0);
     await expect(page.getByTestId('public-board-observability-dwell')).toHaveCount(0);
-    await expect(page.getByTestId('public-board-observability-trend')).toHaveCount(0);
+    await expect(page.getByTestId('public-board-delivery-headline')).toHaveCount(0);
     await page.setViewportSize({ width: 390, height: 844 });
     await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     await expect.poll(() => page.evaluate(() => {
-      const el = document.querySelector('[data-testid="public-board-observability-empty"]');
+      const el = document.querySelector('#tab-overview [data-testid="public-board-observability-empty"]');
       if (!el) return false;
       const rect = el.getBoundingClientRect();
       return rect.width > 0 && rect.height > 0 && rect.left >= -0.5 && rect.right <= innerWidth + 0.5;

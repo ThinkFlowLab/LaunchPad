@@ -53,6 +53,7 @@
     { id: 'ci', label: 'CI' },
   ];
   const BUILTIN_TAB_MAP = Object.fromEntries(BUILTIN_TABS.map((t) => [t.id, t]));
+  const DELIVERY_WINDOWS = ['7d', '30d', '90d', '180d'];
   const VIEW_KEY = 'gsb.list.view', LINE_KEY = 'gsb.line';
   const loadViews = () => { try { return { issues: 'table', prs: 'table', ...JSON.parse(localStorage.getItem(VIEW_KEY) || '{}') }; } catch (e) { return { issues: 'table', prs: 'table' }; } };
   const loadLine = () => { try { return localStorage.getItem(LINE_KEY); } catch (e) { return null; } };
@@ -62,6 +63,14 @@
     manifest: null,
     delivery: null,
     deliveryLoadedAt: 0,
+    deliveryWindow: '7d',
+    deliveryCache: {},
+    deliveryLoading: false,
+    deliveryError: null,
+    deliveryReqSeq: 0,
+    deliveryPrMetric: 'merge_time',
+    deliveryCiMetric: 'pass_rate',
+    deliveryHidden: {},
     manifestLoaded: false,
     status: null,
     tab: 'overview',
@@ -256,158 +265,63 @@
     if (focusBucket != null) document.querySelector(`.age-key[data-age-tab="${tab}"][data-age-filter="${focusBucket}"]`)?.focus({ preventScroll: true });
     window.scrollTo({ left: scrollX, top: scrollY, behavior: 'instant' });
   }
-  // Single-repo observability reads the same sanitized projection as the public Dashboard
-  // (/dashboard/): only aggregate counts, ratios and window labels are rendered. Titles, logins,
-  // bodies, file paths and task ids never enter this block; missing observability stays unknown
-  // instead of rendering zeroes.
-  function renderDeliveryObservability(obs, trend) {
-    if (!obs || typeof obs !== 'object') {
-      return `<div data-testid="public-board-delivery-observability" data-observability="missing">
-        ${sectionHead('交付效能全链路观测', '旧快照兼容')}
-        <div class="card" data-testid="public-board-observability-empty">
-          <h3>交付效能全链路观测<span class="sub">缺失不回退为 0</span></h3>
-          <div class="empty">当前已发布快照未包含观测数据（observability），本区块保持未知、不做 0 值填充；待看板重新采集或旧快照升级后展示。</div>
-        </div>
-      </div>`;
+  const deliveryUrlFor = (win) => (win && win !== '7d' ? `./data/delivery-health.json?window=${encodeURIComponent(win)}` : './data/delivery-health.json');
+  function currentDelivery(win = STATE.deliveryWindow) {
+    const cached = STATE.deliveryCache[win]?.data;
+    if (cached) return { data: cached, loadedWindow: win };
+    const fallback = STATE.deliveryCache['7d']?.data || STATE.delivery || STATE.snap?.delivery_health || null;
+    return { data: fallback, loadedWindow: '7d' };
+  }
+  function deliveryViewOpts(loadedWindow) {
+    return {
+      window: STATE.deliveryWindow,
+      loadedWindow: loadedWindow || STATE.deliveryWindow,
+      loading: STATE.deliveryLoading,
+      error: STATE.deliveryError,
+      prTrendMetric: STATE.deliveryPrMetric,
+      ciTrendMetric: STATE.deliveryCiMetric,
+      hiddenSeries: STATE.deliveryHidden,
+      defaultBranch: STATE.snap?.repository?.default_branch || 'main',
+      enabledTabs: new Set(visibleTabs().map((t) => t.id)),
+    };
+  }
+  async function loadDeliveryWindow(rawWin, opts = {}) {
+    const win = DELIVERY_WINDOWS.includes(rawWin) ? rawWin : '7d';
+    const force = Boolean(opts.force);
+    STATE.deliveryWindow = win;
+    const cached = STATE.deliveryCache[win];
+    if (!force && cached && (Date.now() - cached.loadedAt) < POLL_INTERVAL_MS) {
+      STATE.deliveryError = null;
+      STATE.deliveryLoading = false;
+      renderTabs();
+      return;
     }
-    const win = obs.window || {};
-    const f = obs.funnel || {};
-    const wip = obs.wip || {};
-    const buckets = wip.aging_buckets || {};
-    const dwell = obs.dwell || {};
-    const ttfr = dwell.ttfr || {};
-    const conf = obs.conflicts || {};
-    const q = obs.quality_review || {};
-    const ai = obs.ai_review || {};
-    const roi = obs.ai_roi || {};
-    const iss = obs.issues || {};
-    const ci = obs.ci_gate || {};
-    const signed = (v) => (v == null ? '—' : Number(v) > 0 ? `+${n(v)}` : n(v));
-    const perK = (v) => (v == null ? '—' : `${Number(v).toFixed(1)}‰`);
-    const dwellPair = (summary = {}) => `P50 ${hours(summary.p50_hours)} / P90 ${hours(summary.p90_hours)}`;
-    const dwellTile = (label, summary = {}) => ({ label, value: `P50 ${hours(summary.p50_hours)}`, sub: `P90 ${hours(summary.p90_hours)} · 样本 ${n(summary.samples)}` });
-    const obsCard = (testid, title, sub, body) => `<div class="card" data-testid="${testid}"><h3>${esc(title)}${sub ? `<span class="sub">${esc(sub)}</span>` : ''}</h3>${body}</div>`;
-    const unavailable = (text) => `<div class="empty">${esc(text)}</div>`;
-    const cards = [];
-
-    const authorRows = [['人类', f.human || {}], ['Bot', f.bot || {}]].map(([label, kind]) => `<tr>
-      <td>${esc(label)}</td>
-      <td class="num">${n(kind.prs)}</td>
-      <td class="num">${n(kind.merged)}</td>
-      <td class="num">${n(kind.closed_unmerged)}</td>
-      <td class="num">${pct(kind.adoption_rate_pct)}</td>
-      <td class="num">${perK(kind.revert_rate_per_1k)}</td>
-      <td class="num">${pct(kind.multi_round_adoption_rate_pct)}</td>
-    </tr>`).join('');
-    cards.push(obsCard('public-board-observability-funnel', '交付漏斗', '窗口内 PR 新建、默认分支合入、关闭未合入与净积压变化，并拆分人类与 Bot 作者',
-      tiles([
-        { label: '新建 PR', value: n(f.opened), sub: `默认分支新建 ${n(f.opened_default)}` },
-        { label: '默认分支合入', value: n(f.merged_default), sub: `其他分支合入 ${n(f.merged_other)}` },
-        ...(f.throughput_30d ? [{
-          label: '有效合入（满 30 天）',
-          value: f.throughput_30d.samples ? `${n(f.throughput_30d.effective)} / ${n(f.throughput_30d.samples)}` : '暂无样本',
-          sub: `同批回滚率 ${perK(f.throughput_30d.revert_rate_per_1k)}`,
-        }] : []),
-        { label: '关闭未合入', value: n(f.closed_unmerged), sub: `关闭未合入率 ${pct(f.closed_unmerged_rate_pct)}` },
-        { label: '净积压变化', value: signed(f.net_backlog_change), sub: `开放 ${n(wip.open_total)}（草稿 ${n(wip.draft)} · 非草稿 ${n(wip.non_draft)}）` },
-      ]) + `<div class="table-wrap" style="margin-top:10px"><table data-testid="public-board-observability-funnel-table" style="min-width:520px">
-        <thead><tr><th>作者类型</th><th class="num">PR 数</th><th class="num">合入</th><th class="num">关闭未合入</th><th class="num">采纳率</th><th class="num">回退率</th><th class="num">多轮采纳率</th></tr></thead>
-        <tbody>${authorRows}</tbody>
-      </table></div>`));
-
-    cards.push(obsCard('public-board-observability-dwell', '生命周期停留', 'Draft → Ready → 首次有效反馈（TTFR）→ 正式批准 → 合入的分段耗时',
-      tiles([
-        dwellTile('Draft → Ready', dwell.draft_to_ready),
-        dwellTile('准备就绪 → 首次有效反馈（TTFR）', ttfr),
-        dwellTile('检视 → 正式批准', dwell.review_to_approval),
-        dwellTile('获批 → 合入', dwell.approval_to_merge),
-        { label: 'TTFR ≤ 30 分钟', value: pct(ttfr.within_30m_pct), sub: `样本 ${n(ttfr.samples)}` },
-        { label: 'TTFR ≤ 1 小时', value: pct(ttfr.within_1h_pct), sub: `样本 ${n(ttfr.samples)}` },
-        { label: '工作时段 TTFR', value: dwellPair(ttfr.working_hours), sub: `样本 ${n(ttfr.working_hours?.samples)}` },
-        { label: '非工作时段 TTFR', value: dwellPair(ttfr.non_working_hours), sub: `样本 ${n(ttfr.non_working_hours?.samples)}` },
-      ]) + `<p class="muted small" style="margin:8px 0 0">检视往返 P50 ${n(dwell.review_rounds?.p50)} 轮 / P95 ${n(dwell.review_rounds?.p95)} 轮（样本 ${n(dwell.review_rounds?.samples)}）· Changes requested 比率 ${pct(dwell.changes_requested_rate_pct)}（样本 ${n(dwell.changes_requested_samples)}）· Ready → 合入 ${dwellPair(dwell.ready_to_merge)}（样本 ${n(dwell.ready_to_merge?.samples)}）</p>`));
-
-    cards.push(obsCard('public-board-observability-aging', '开放 PR 老化与等待', '当前开放 PR 的老化分桶、等待对象与总量；不含 PR 标题或作者',
-      bars([
-        { label: '< 24 小时', value: buckets.lt_24h, valueText: n(buckets.lt_24h) },
-        { label: '1 ~ 3 天', value: buckets.d1_3, valueText: n(buckets.d1_3) },
-        { label: '3 ~ 7 天', value: buckets.d3_7, valueText: n(buckets.d3_7) },
-        { label: '> 7 天', value: buckets.gt_7d, valueText: n(buckets.gt_7d) },
-      ]) + `<div style="margin-top:10px">${tiles([
-        { label: '开放 PR', value: n(wip.open_total), sub: `草稿 ${n(wip.draft)} · 非草稿 ${n(wip.non_draft)}` },
-        { label: '等待检视', value: n(wip.waiting_review) },
-        { label: '等待作者', value: n(wip.waiting_author) },
-        { label: '等待 CI', value: n(wip.waiting_ci) },
-        { label: '存在冲突', value: n(wip.conflicted) },
-      ])}</div>`));
-
-    cards.push(obsCard('public-board-observability-conflicts', '冲突与解冲', '开放冲突率、合入前曾冲突占比与单 PR 解冲次数；热点文件仅展示数量',
-      tiles([
-        { label: '开放 PR 冲突率', value: pct(conf.open_conflict_ratio_pct), sub: `${n(conf.conflicted)}/${n(conf.open_non_draft)} 开放非草稿` },
-        { label: '合入前曾经冲突率', value: pct(conf.ever_conflicted_rate_pct), sub: `样本 ${n(conf.ever_conflicted_merged_samples)}` },
-        { label: '单 PR 解冲次数', value: `P50 ${n(conf.resolution_count?.p50)} / P90 ${n(conf.resolution_count?.p90)}`, sub: `样本 ${n(conf.resolution_count?.samples)}` },
-        { label: '冲突热点文件', value: conf.hotspots_available ? `${n(conf.hotspots_count)} 个` : '暂不可用', sub: '仅展示数量，不含文件路径' },
-      ])));
-
-    cards.push(obsCard('public-board-observability-quality', '审阅质量与 AI 投入', '默认分支合入 PR 的审阅覆盖、裸合、正式批准拆解、短期返工文件数与 AI 非工作时段占比',
-      tiles([
-        { label: '审阅覆盖率', value: pct(q.review_coverage_rate_pct), sub: `合入样本 ${n(q.merged_default_samples)}` },
-        { label: '零审阅裸合率', value: pct(q.bare_merge_rate_pct), sub: `裸合 ${n(q.bare_merge_count)} 个` },
-        { label: '非作者正式批准率', value: pct(q.formal_approved_rate_pct), sub: `人类 ${pct(q.human_approved_rate_pct)} · AI ${pct(q.ai_approved_rate_pct)}` },
-        { label: '短期返工文件', value: `${n(q.short_term_rework_files_count)} 个`, sub: '仅展示数量，不含路径' },
-        {
-          label: 'AI 检视',
-          value: ai.available ? `${n(ai.findings_total)} 条发现` : '暂不可用',
-          sub: ai.available
-            ? `必须修复 ${n(ai.must_fix_total)}（已解决 ${n(ai.must_fix_resolved_total)}）· 已解决 ${n(ai.resolved_total)} · 驳回 ${n(ai.dismissed_total)} · 修复率 ${pct(ai.resolution_rate_pct)} · 必须修复修复率 ${pct(ai.must_fix_resolution_rate_pct)} · 驳回率 ${pct(ai.dismissed_rate_pct)}`
-            : '暂未采集到 AI 检视发现数据',
-        },
-        { label: 'AI 非工作时段占比', value: pct(roi.non_working_share_pct), sub: `样本 ${n(roi.non_working_samples)}` },
-      ])));
-
-    cards.push(obsCard('public-board-observability-issues', 'Issue 生命周期', 'Issue 新建、关闭、积压、首次响应覆盖率、TTFR 与关闭周期',
-      iss.available
-        ? tiles([
-            { label: '新建 Issue', value: n(iss.opened) },
-            { label: '关闭 Issue', value: n(iss.closed) },
-            { label: '开放积压', value: n(iss.open_backlog), sub: `净变化 ${signed(iss.net_change)}` },
-            { label: '首次响应覆盖率', value: pct(iss.response_coverage_pct) },
-            dwellTile('Issue TTFR', iss.ttfr),
-            dwellTile('Issue 关闭周期', iss.close_cycle),
-            dwellTile('Issue Lead Time', iss.lead_time),
-            { label: '等待人工决策', value: `均值 ${hours(iss.waiting_human_avg_hours)}`, sub: `P90 ${hours(iss.waiting_human_p90_hours)}` },
-          ])
-          + `<p class="muted small" style="margin:8px 0 0">TTFR ≤ 30 分钟 ${pct(iss.ttfr?.within_30m_pct)} · ≤ 1 小时 ${pct(iss.ttfr?.within_1h_pct)} · 工作时段 ${dwellPair(iss.ttfr?.working_hours)} · 非工作时段 ${dwellPair(iss.ttfr?.non_working_hours)}</p>`
-        : unavailable('暂未采集到 Issue 生命周期观测数据。')));
-
-    cards.push(obsCard('public-board-observability-ci-gate', 'CI 门禁', '采集到的 PR 门禁 workflow_run 首次通过率、重跑浪费率与耗时',
-      ci.available
-        ? tiles([
-            { label: '首次通过率', value: pct(ci.first_pass_rate_pct), sub: `运行 ${n(ci.runs)} 次` },
-            { label: '重跑浪费率', value: pct(ci.rerun_waste_rate_pct) },
-            dwellTile('门禁耗时', ci.duration),
-            { label: '合并队列出队率', value: ci.queue_exit_available ? pct(ci.queue_exit_rate_pct) : '暂不可用', sub: ci.queue_exit_available ? '' : '需 Merge Queue 事件采集' },
-          ])
-        : unavailable('暂未采集到 PR 门禁 CI 运行数据。')));
-
-    const trendRows = Array.isArray(trend) ? trend.filter((p) => p && typeof p === 'object') : [];
-    if (trendRows.length) {
-      const trendBody = trendRows.map((p) => `<tr>
-        <td>${esc(String(p.week_start || '—').slice(0, 10))}</td>
-        <td class="num">${n(p.merged_count)}</td>
-        <td class="num">${hours(p.merge_p50_hours)}</td>
-        <td class="num">${perK(p.revert_rate_per_1k)}</td>
-        <td class="num">${pct(p.ci_first_pass_rate_pct)}</td>
-      </tr>`).join('');
-      cards.push(obsCard('public-board-observability-trend', '周度趋势', '近 12 周聚合序列（UTC 周起点，仅含汇总计数与比率）',
-        `<div class="table-wrap"><table style="min-width:520px"><thead><tr><th>周起点</th><th class="num">合入数</th><th class="num">合入 P50 耗时</th><th class="num">回退率</th><th class="num">CI 首次通过率</th></tr></thead><tbody>${trendBody}</tbody></table></div>`));
+    const seq = ++STATE.deliveryReqSeq;
+    STATE.deliveryLoading = true;
+    STATE.deliveryError = null;
+    renderTabs();
+    try {
+      const doc = await fetchJson(deliveryUrlFor(win), { cache: 'no-cache' });
+      if (seq !== STATE.deliveryReqSeq) return;
+      if (!doc || typeof doc !== 'object') throw new Error('交付指标返回格式无效');
+      const nowTs = Date.now();
+      STATE.deliveryCache[win] = { data: doc, loadedAt: nowTs };
+      if (win === '7d') {
+        STATE.delivery = doc;
+        STATE.deliveryLoadedAt = nowTs;
+      }
+      STATE.deliveryError = null;
+    } catch (err) {
+      if (seq !== STATE.deliveryReqSeq) return;
+      STATE.deliveryError = err?.name === 'AbortError'
+        ? `读取交付指标超时（${FETCH_TIMEOUT_MS / 1000} 秒）`
+        : `${err?.message || err}`;
+    } finally {
+      if (seq === STATE.deliveryReqSeq) {
+        STATE.deliveryLoading = false;
+        renderTabs();
+      }
     }
-
-    return `<div data-testid="public-board-delivery-observability" data-observability="present">
-      ${sectionHead('交付效能全链路观测', '仅含脱敏汇总计数与比率')}
-      <p class="muted small" data-testid="public-board-observability-meta" style="margin:0 0 10px">定义版本 ${esc(obs.definitions_version || '—')} · 窗口 ${esc(win.from || '—')} ~ ${esc(win.to || '—')}（${n(win.days)} 天）· 与公开 Dashboard 交付效能视图共用同一脱敏聚合源；不含 PR/Issue 标题、作者登录名、正文、文件路径或任务 ID。</p>
-      <div class="grid one">${cards.join('')}</div>
-    </div>`;
   }
   function renderOverview(snap) {
     const S = snap.sections;
@@ -458,7 +372,7 @@
     if (prs?.ci_states?.failure) items.push(['warn', `${prs.ci_states.failure} 个开放 PR 的检查失败：${prs.items.filter((p) => p.ci?.state === 'failure').map((p) => link(p.url, `#${p.number}`)).join(' ')}`, '#prs']);
     if (prs?.waiting_review_count) items.push(['warn', `${prs.waiting_review_count} 个 PR 超过 ${prs.review_sla_days} 天无人评审：${prs.items.filter((p) => p.waiting_review).map((p) => link(p.url, `#${p.number}`)).join(' ')}`, '#prs']);
     if (prs?.items?.some((p) => p.mergeable === 'CONFLICTING')) items.push(['warn', `存在冲突的 PR：${prs.items.filter((p) => p.mergeable === 'CONFLICTING').map((p) => link(p.url, `#${p.number}`)).join(' ')}`, '#prs']);
-    const dh = STATE.delivery || snap.delivery_health || null;
+    const { data: dh, loadedWindow: ovWin } = currentDelivery();
     if (dh?.breaches?.length) {
       dh.breaches.slice(0, 6).forEach((b) => {
         const href = b.code.startsWith('nightly_') || b.code === 'main_ci_red_exceeded' ? '#ci' : '#prs';
@@ -499,47 +413,9 @@
       { label: '开放 Issue', value: n(iss?.open_count), href: '#issues', sub: iss ? `7 天 +${n(iss.counts.opened_7d)} / −${n(iss.counts.closed_7d)} · 陈旧 ${n(iss.stale_count)}` : '—' },
       { label: '最新版本', value: rel ? esc(rel.tag) : '—', href: latestRelease?.url || releaseURL, sub: rel ? `${days(rel.age_days)}前${ops?.releases?.unreleased ? ` · 之后 ${n(ops.releases.unreleased.commits)} 个提交未发布` : ''}` : '尚无 release' },
     ]);
-    if (dh) {
-      const dhVel = dh.velocity || {};
-      const dhQual = dh.quality || {};
-      const dhGr = dh.guardrails || {};
-      const dhRel = dh.release || {};
-      const dhStatusTone = dh.health_status === 'breached' ? 'bad' : dh.health_status === 'attention' ? 'warn' : 'good';
-      const dhStatusLabel = dh.health_status === 'breached' ? '越线' : dh.health_status === 'attention' ? '关注' : '健康';
-      html += sectionHead('交付效能与质量健康', `默认分支 ${esc(dh.default_branch || snap.repository?.default_branch || 'main')} · ${badge(dhStatusLabel, dhStatusTone)}`);
-      html += `<div data-testid="public-board-delivery-overview">${tiles([
-        {
-          label: '7d 默认分支合入与速度',
-          value: n(dhVel.merged_7d_count ?? 0),
-          unit: 'PR',
-          href: '#prs',
-          tone: dhVel.breached ? 'bad' : '',
-          sub: `P50 ${hours(dhVel.merge_time_p50_hours)} · P90 ${hours(dhVel.merge_time_p90_hours)}（目标 ≤ ${n(dhVel.merge_p90_target_hours ?? 72)}h）`,
-        },
-        {
-          label: '合入后回滚率与回归修复',
-          value: `${Number(dhQual.reverts_7d_rate_per_1k ?? 0).toFixed(1)}‰`,
-          href: '#prs',
-          tone: dhQual.breached ? 'bad' : dhQual.attention ? 'warn' : 'good',
-          sub: `7d 回滚 ${n(dhQual.reverts_7d_count ?? 0)} 次 · 30d ${Number(dhQual.reverts_30d_rate_per_1k ?? 0).toFixed(1)}‰（${n(dhQual.reverts_30d_count ?? 0)} 次）· 修复 ${n(dhQual.fix_forward_30d_count ?? 0)} 次`,
-        },
-        {
-          label: '开放 PR 冲突占比 / 高风险滞留',
-          value: pct(dhGr.open_conflicts?.conflict_ratio_pct ?? 0),
-          href: '#prs',
-          tone: dhGr.open_conflicts?.breached || dhGr.high_risk_stale?.breached ? 'bad' : 'good',
-          sub: `冲突 ${n(dhGr.open_conflicts?.conflicted_count ?? 0)}/${n(dhGr.open_conflicts?.open_non_draft_count ?? 0)} · 高风险 >${n(dhGr.high_risk_stale?.sla_hours ?? 24)}h 滞留 ${n(dhGr.high_risk_stale?.count ?? 0)} 个`,
-        },
-        {
-          label: '主干 CI 红灯时长 / 发版节奏',
-          value: dhGr.main_ci?.status === 'broken' ? hours(dhGr.main_ci.red_duration_hours) : dhGr.main_ci?.status === 'healthy' ? '绿灯' : '—',
-          href: '#ci',
-          tone: dhGr.main_ci?.breached || dhRel.breached ? 'bad' : dhGr.main_ci?.status === 'broken' ? 'warn' : 'good',
-          sub: dhRel.cadence_days ? `发版周期 ${n(dhRel.cadence_days)} 天${dhRel.overdue_days > 0 ? ` · 延期 ${dhRel.overdue_days} 天` : ' · 按期'}` : `定时回归异常 ${n(dh.nightly?.breached_count ?? 0)} 条`,
-        },
-      ])}</div>`;
+    if (dh && window.GSBDeliveryView?.renderOverview) {
+      html += window.GSBDeliveryView.renderOverview(dh, deliveryViewOpts(ovWin));
     }
-    html += renderDeliveryObservability(dh?.observability || null, dh?.weekly_trend || []);
 
     const releaseRows = releases.slice(0, 3).map((release) => {
       const run = validation(release);
@@ -679,6 +555,10 @@
       { label: '零回复', value: n(d.no_response_count) },
       { label: '中位年龄', value: days(d.median_age_days), sub: `最老 ${days(d.oldest_age_days)}` },
     ]);
+    const { data: dhIss, loadedWindow: issWin } = currentDelivery();
+    if (dhIss && window.GSBDeliveryView?.renderIssues) {
+      html += window.GSBDeliveryView.renderIssues(dhIss, deliveryViewOpts(issWin));
+    }
     html += trendSection('issues');
     html += `<div class="grid">
       ${card('标签分布', bars(d.labels.map((l) => ({ label: l.name, labelHtml: `<span class="label-chip"><span class="sw" style="background:#${esc(l.color || '999')}"></span>${esc(l.name)}</span>`, value: l.count })), { emptyText: '开放 Issue 都没有标签' }) + (d.unused_labels.length ? `<div class="muted" style="margin-top:8px">仓库另有 ${d.unused_labels.length} 个标签未用于任何开放 Issue：${esc(d.unused_labels.join('、'))}</div>` : ''), { sub: '按开放 Issue 计数' })}
@@ -745,40 +625,9 @@
       { label: '合并时长中位（全部）', value: hours(d.median_time_to_merge_h), sub: `P90 ${hours(d.p90_time_to_merge_h)} · 含 bot 同步 PR` },
       { label: '合并时长中位（人工 PR）', value: hours(d.median_time_to_merge_h_human), sub: d.merged_human_count ? `样本 ${d.merged_human_count} 个非 bot PR` : '暂无非 bot PR 样本' },
     ]);
-    const dhPr = STATE.delivery || STATE.snap?.delivery_health || null;
-    if (dhPr) {
-      const vel = dhPr.velocity || {};
-      const gr = dhPr.guardrails || {};
-      const fa = dhPr.formal_approval || {};
-      const hr = gr.high_risk_stale || {};
-      const cf = gr.open_conflicts || {};
-      html += `<div class="card" data-testid="public-board-delivery-prs"><h3>默认分支 PR 交付效能与运行护栏<span class="sub">仅统计目标分支为 ${esc(dhPr.default_branch || 'main')} 的合入 PR</span></h3>`;
-      html += tiles([
-        {
-          label: '7d 合入耗时 P50 / P90',
-          value: hours(vel.merge_time_p50_hours),
-          tone: vel.breached ? 'bad' : 'good',
-          sub: `P90 ${hours(vel.merge_time_p90_hours)}（阈值 ${n(vel.merge_p90_target_hours ?? 72)}h）· 轮次 P95 ${vel.review_rounds_p95 != null ? vel.review_rounds_p95 : '—'} · 等审批 P50 ${hours(vel.wait_for_approval_p50_hours)}`,
-        },
-        {
-          label: '开放 PR 合并冲突占比',
-          value: pct(cf.conflict_ratio_pct ?? 0),
-          tone: cf.breached ? 'bad' : 'good',
-          sub: `冲突 ${n(cf.conflicted_count ?? 0)} / ${n(cf.open_non_draft_count ?? 0)} 开放非草稿（阈值 > ${n(cf.target_pct ?? 20)}%）${cf.pr_numbers?.length ? ` · ${cf.pr_numbers.slice(0, 5).map((num) => `#${num}`).join(' ')}` : ''}`,
-        },
-        {
-          label: `高风险敏感 PR 滞留 >${n(hr.sla_hours ?? 24)}h`,
-          value: n(hr.count ?? 0),
-          tone: hr.breached ? 'bad' : 'good',
-          sub: hr.pr_numbers?.length ? `滞留 PR：${hr.pr_numbers.slice(0, 5).map((num) => `#${num}`).join(' ')}` : '当前无高风险滞留积压',
-        },
-        {
-          label: '非作者正式批准占比（只报数）',
-          value: pct(fa.formal_approved_7d_rate_pct),
-          sub: `人类 ${pct(fa.human_approved_7d_rate_pct)} · AI ${pct(fa.ai_approved_7d_rate_pct)}（仅计正式 APPROVED，排除 COMMENTED/DISMISSED）`,
-        },
-      ]);
-      html += `</div>`;
+    const { data: dhPr, loadedWindow: prWin } = currentDelivery();
+    if (dhPr && window.GSBDeliveryView?.renderPrs) {
+      html += window.GSBDeliveryView.renderPrs(dhPr, deliveryViewOpts(prWin));
     }
     html += trendSection('prs');
     const DECISION = { APPROVED: ['已批准', 'good'], CHANGES_REQUESTED: ['需修改', 'bad'], REVIEW_REQUIRED: ['待评审', 'warn'], NONE: ['无评审', ''] };
@@ -1328,21 +1177,27 @@
     const line = currentLine(snap);
     const ciSec = lineSection(snap, 'ci');
     const suppressLegacyDeliveryCi = Array.isArray(ciSec?.data?.catalog) && ciSec.data.catalog.length > 0 && Boolean(window.GSBCiView);
+    const { data: dhCi, loadedWindow: ciWin } = currentDelivery();
     const deliveryCiHtml = suppressLegacyDeliveryCi
       ? ''
-      : renderDeliveryCiSummary(STATE.delivery || snap.delivery_health || null, line);
+      : renderDeliveryCiSummary(dhCi, line);
+    const deliveryCiGateHtml = (line.default && dhCi && window.GSBDeliveryView?.renderCi)
+      ? window.GSBDeliveryView.renderCi(dhCi, deliveryViewOpts(ciWin))
+      : '';
     try {
       if (Array.isArray(ciSec?.data?.catalog) && window.GSBCiView) {
         panel.innerHTML = lineBar(snap) + deliveryCiHtml + sectionState(ciSec, 'CI') + window.GSBCiView.render(ciSec, line, snap, {
           hashSection: STATE.tab === 'ci' ? STATE.hashSection : null,
           rerender: renderCiTab,
-        });
+        }) + deliveryCiGateHtml;
         restoreCalendarOffset();
         window.GSBCiView.drawCharts();
+        window.GSBDeliveryView?.bindCharts?.(panel);
       } else {
-        panel.innerHTML = lineBar(snap) + deliveryCiHtml + renderCI(ciSec, line) + renderScheduled(lineSection(snap, 'scheduled'));
+        panel.innerHTML = lineBar(snap) + deliveryCiHtml + renderCI(ciSec, line) + renderScheduled(lineSection(snap, 'scheduled')) + deliveryCiGateHtml;
         restoreCalendarOffset();
         drawScheduled();
+        window.GSBDeliveryView?.bindCharts?.(panel);
       }
     } catch (err) {
       console.error(err);
@@ -1383,6 +1238,7 @@
     drawTrends();
     drawScheduled();
     window.GSBCiView?.drawCharts?.();
+    window.GSBDeliveryView?.bindCharts?.(document);
   }
 
   function renderAll() { renderShell(); renderTabs(); }
@@ -1442,35 +1298,59 @@
 
       // 2. Custom static-site extension tabs render directly from manifest.json without fetching snapshot.json or delivery-health.json.
       if (!isExtensionTab(STATE.tab)) {
+        if (force) {
+          STATE.deliveryCache = {};
+          STATE.deliveryError = null;
+        }
         const desired = desiredSnapshotVersion(manifest);
         const needSnapshot = force || !STATE.snap || !desired || STATE.snapVersion !== desired;
         const needDelivery = force || !STATE.delivery || needSnapshot || (Date.now() - STATE.deliveryLoadedAt >= POLL_INTERVAL_MS);
+        const activeWin = STATE.deliveryWindow || '7d';
+        const activeWinCached = STATE.deliveryCache[activeWin];
+        const needActiveWin = activeWin !== '7d' && (force || !activeWinCached || (Date.now() - activeWinCached.loadedAt >= POLL_INTERVAL_MS));
 
         if (needSnapshot) {
           const snapUrl = snapshotUrlFor(manifest);
           const snapCache = !force && snapUrl.includes('?v=') ? 'default' : 'no-cache';
-          const [doc, delivery] = await Promise.all([
+          const [doc, delivery, activeWinDelivery] = await Promise.all([
             fetchJson(snapUrl, { cache: snapCache }),
             needDelivery ? fetchJson('./data/delivery-health.json', { cache: 'no-cache' }).catch(() => null) : Promise.resolve(undefined),
+            needActiveWin ? fetchJson(deliveryUrlFor(activeWin), { cache: 'no-cache' }).catch(() => null) : Promise.resolve(undefined),
           ]);
           if (!doc || typeof doc !== 'object' || !doc.sections) throw new Error('快照格式尚未更新，请稍后刷新');
           STATE.snap = doc;
           STATE.snapVersion = (typeof manifest?.snapshot_etag === 'string' && manifest.snapshot_etag.trim())
             ? manifest.snapshot_etag.trim()
             : (doc.generated_at || null);
+          const nowTs = Date.now();
           if (delivery !== undefined) {
-            STATE.delivery = delivery && typeof delivery === 'object' ? delivery : (doc.delivery_health || null);
-            STATE.deliveryLoadedAt = Date.now();
+            const resolved = delivery && typeof delivery === 'object' ? delivery : (doc.delivery_health || null);
+            STATE.delivery = resolved;
+            STATE.deliveryLoadedAt = nowTs;
+            if (resolved) STATE.deliveryCache['7d'] = { data: resolved, loadedAt: nowTs };
+          }
+          if (activeWinDelivery && typeof activeWinDelivery === 'object') {
+            STATE.deliveryCache[activeWin] = { data: activeWinDelivery, loadedAt: nowTs };
           }
           window.GSBLocalBoard?.setSnapshot(doc, manifest);
           window.GSBLocalBoard?.applySyncedToSnapshot?.(doc);
           shouldRenderTabs = true;
-        } else if (needDelivery) {
-          const delivery = await fetchJson('./data/delivery-health.json', { cache: 'no-cache' }).catch(() => null);
+        } else if (needDelivery || needActiveWin) {
+          const [delivery, activeWinDelivery] = await Promise.all([
+            needDelivery ? fetchJson('./data/delivery-health.json', { cache: 'no-cache' }).catch(() => null) : Promise.resolve(undefined),
+            needActiveWin ? fetchJson(deliveryUrlFor(activeWin), { cache: 'no-cache' }).catch(() => null) : Promise.resolve(undefined),
+          ]);
+          const nowTs = Date.now();
           if (delivery && typeof delivery === 'object') {
             STATE.delivery = delivery;
-            STATE.deliveryLoadedAt = Date.now();
+            STATE.deliveryLoadedAt = nowTs;
+            STATE.deliveryCache['7d'] = { data: delivery, loadedAt: nowTs };
             if (JSON.stringify(delivery) !== prevDeliverySig) shouldRenderTabs = true;
+          }
+          if (activeWinDelivery && typeof activeWinDelivery === 'object') {
+            const prevWinSig = activeWinCached?.data ? JSON.stringify(activeWinCached.data) : '';
+            STATE.deliveryCache[activeWin] = { data: activeWinDelivery, loadedAt: nowTs };
+            if (JSON.stringify(activeWinDelivery) !== prevWinSig) shouldRenderTabs = true;
           }
         }
       } else if (STATE.snap) {
@@ -1586,6 +1466,71 @@
     }
     const act = ev.target.closest('[data-action="refresh"]');
     if (act) { ev.preventDefault(); refresh(); return; }
+    const deliveryWinBtn = ev.target.closest('[data-delivery-window]');
+    if (deliveryWinBtn) {
+      void loadDeliveryWindow(deliveryWinBtn.dataset.deliveryWindow);
+      return;
+    }
+    const deliveryRetryBtn = ev.target.closest('[data-delivery-retry]');
+    if (deliveryRetryBtn) {
+      ev.preventDefault();
+      void loadDeliveryWindow(STATE.deliveryWindow, { force: true });
+      return;
+    }
+    const prMetricBtn = ev.target.closest('[data-delivery-pr-metric]');
+    if (prMetricBtn) {
+      const nextMetric = prMetricBtn.dataset.deliveryPrMetric;
+      if (nextMetric && STATE.snap) {
+        STATE.deliveryPrMetric = nextMetric;
+        const prsEl = $('#tab-prs');
+        if (prsEl) {
+          prsEl.innerHTML = renderPRs(STATE.snap.sections.prs);
+          mountBoard();
+          drawTrend('prs');
+          window.GSBDeliveryView?.bindCharts?.(prsEl);
+          prsEl.querySelector(`[data-delivery-pr-metric="${CSS.escape ? CSS.escape(nextMetric) : nextMetric}"]`)?.focus();
+        }
+      }
+      return;
+    }
+    const ciMetricBtn = ev.target.closest('[data-delivery-ci-metric]');
+    if (ciMetricBtn) {
+      const nextMetric = ciMetricBtn.dataset.deliveryCiMetric;
+      if (nextMetric && STATE.snap) {
+        STATE.deliveryCiMetric = nextMetric;
+        renderCiTab();
+        const ciEl = $('#tab-ci');
+        ciEl?.querySelector(`[data-delivery-ci-metric="${CSS.escape ? CSS.escape(nextMetric) : nextMetric}"]`)?.focus();
+      }
+      return;
+    }
+    const dvSeriesBtn = ev.target.closest('[data-dv-series-chart][data-dv-series-key]');
+    if (dvSeriesBtn && STATE.snap) {
+      const chartId = dvSeriesBtn.dataset.dvSeriesChart;
+      const seriesKey = dvSeriesBtn.dataset.dvSeriesKey;
+      if (chartId && seriesKey) {
+        if (!(STATE.deliveryHidden[chartId] instanceof Set)) STATE.deliveryHidden[chartId] = new Set();
+        const set = STATE.deliveryHidden[chartId];
+        if (set.has(seriesKey)) set.delete(seriesKey);
+        else set.add(seriesKey);
+        if (STATE.tab === 'overview') {
+          const el = $('#tab-overview');
+          if (el) { el.innerHTML = renderOverview(STATE.snap); window.GSBDeliveryView?.bindCharts?.(el); }
+        } else if (STATE.tab === 'issues') {
+          const el = $('#tab-issues');
+          if (el) { el.innerHTML = renderIssues(STATE.snap.sections.issues); mountBoard(); drawTrend('issues'); window.GSBDeliveryView?.bindCharts?.(el); }
+        } else if (STATE.tab === 'prs') {
+          const el = $('#tab-prs');
+          if (el) { el.innerHTML = renderPRs(STATE.snap.sections.prs); mountBoard(); drawTrend('prs'); window.GSBDeliveryView?.bindCharts?.(el); }
+        } else if (STATE.tab === 'ci') {
+          renderCiTab();
+        }
+        const escC = CSS.escape ? CSS.escape(chartId) : chartId;
+        const escK = CSS.escape ? CSS.escape(seriesKey) : seriesKey;
+        document.querySelector(`#tab-${STATE.tab} [data-dv-series-chart="${escC}"][data-dv-series-key="${escK}"]`)?.focus();
+      }
+      return;
+    }
   });
   document.addEventListener('input', (ev) => {
     const el = ev.target.closest('[data-filter]');
@@ -1680,6 +1625,7 @@
     drawTrends();
     drawScheduled();
     window.GSBCiView?.drawCharts?.();
+    window.GSBDeliveryView?.bindCharts?.(document);
   }
   window.addEventListener('hashchange', onLocationRouteChange);
   window.addEventListener('popstate', onLocationRouteChange);
@@ -1751,7 +1697,10 @@
     if (enabledSet.has('overview')) {
       const ovEl = $('#tab-overview');
       if (ovEl) {
-        try { ovEl.innerHTML = renderOverview(STATE.snap); } catch (err) { console.error(err); }
+        try {
+          ovEl.innerHTML = renderOverview(STATE.snap);
+          window.GSBDeliveryView?.bindCharts?.(ovEl);
+        } catch (err) { console.error(err); }
       }
     }
     if (enabledSet.has('issues') && STATE.views.issues !== 'board') {
@@ -1760,6 +1709,7 @@
         try {
           issEl.innerHTML = renderIssues(STATE.snap.sections.issues);
           drawTrend('issues');
+          window.GSBDeliveryView?.bindCharts?.(issEl);
         } catch (err) {
           console.error(err);
         }

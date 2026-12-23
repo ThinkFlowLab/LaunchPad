@@ -23,8 +23,10 @@ import { independentBoardOrigin, publishedRepositories } from './state.js';
 import {
   getRepositoryDeliverySnapshot,
   getRepositoryDeliveryTimeseries,
+  parseDeliveryWindow,
   sanitizeDeliverySnapshotForPublicBoard,
 } from '../pr-metrics/snapshot.js';
+import type { DeliveryWindow } from '../pr-metrics/types.js';
 
 const gzipAsync = promisify(gzip);
 
@@ -306,8 +308,9 @@ async function loadCachedDeliveryHealth(
   store: Store,
   repositoryId: string,
   boardRedactorForRepo: (store: Store, repositoryId: string) => Redactor,
+  window: DeliveryWindow = '7d',
 ): Promise<DeliveryHealthCacheEntry> {
-  const key = `${repositoryId}\0${configuredRedactorFingerprint(store)}\0${configuredRedactorFingerprint(store, repositoryId)}`;
+  const key = `${repositoryId}\0${window}\0${configuredRedactorFingerprint(store)}\0${configuredRedactorFingerprint(store, repositoryId)}`;
   let storeCache = deliveryHealthCache.get(store);
   if (!storeCache) {
     storeCache = new Map();
@@ -335,7 +338,7 @@ async function loadCachedDeliveryHealth(
 
   cacheStats.deliveryMisses++;
   const work = (async (): Promise<DeliveryHealthCacheEntry> => {
-    const snap = await getRepositoryDeliverySnapshot(store, repositoryId, { window: '7d' });
+    const snap = await getRepositoryDeliverySnapshot(store, repositoryId, { window });
     const trend = await getRepositoryDeliveryTimeseries(store, repositoryId, { window: '180d' });
     const sanitized = sanitizeDeliverySnapshotForPublicBoard(snap, trend);
     const redactor = boardRedactorForRepo(store, repositoryId);
@@ -596,7 +599,8 @@ export async function servePublishedBoard(
         if (asset === 'data/manifest.json') isManifestAsset = true;
         if (!repo.active_path) return fail(503, 'board_collecting');
         if (asset === 'data/delivery-health.json') {
-          const entry = await loadCachedDeliveryHealth(store, String(repo.repository_id), boardRedactorForRepo);
+          const window = parseDeliveryWindow(url.searchParams.get('window'), '7d');
+          const entry = await loadCachedDeliveryHealth(store, String(repo.repository_id), boardRedactorForRepo, window);
           const wantGzip = Boolean(entry.gzipBody && entry.gzipEtag && acceptsGzip(req.headers['accept-encoding']));
           const etag = wantGzip ? entry.gzipEtag! : entry.rawEtag;
           const varyHeaders: Record<string, string> = entry.gzipBody ? { Vary: 'Accept-Encoding' } : {};

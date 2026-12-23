@@ -586,17 +586,39 @@ test('public board serve negotiates precompressed .gz with zero-read 304, versio
   assert.equal(after304.metaMisses, before304.metaMisses, '304 must not trigger a cache miss or re-hash');
   assert.equal(after304.metaHits, before304.metaHits + 2, 'both gzip and plain 304 must hit metadata cache');
 
-  // 6. delivery-health.json caches in memory per store/repo/fingerprint and serves 304.
+  // 6. delivery-health.json caches in memory per store/repo/window/fingerprint, serves 304, and safely falls back invalid windows to 7d.
   const dhBefore = getPublicBoardServeCacheStats();
   const dh1 = await rawGet('/boards/octo/hello/data/delivery-health.json');
   assert.equal(dh1.status, 200);
   assert.equal(dh1.headers['cache-control'], 'no-cache');
   assert.ok(dh1.headers.etag);
+  const dh1Body = JSON.parse(dh1.body.toString('utf8'));
+  assert.equal(dh1Body.observability?.window?.days, 7);
   const dh2 = await rawGet('/boards/octo/hello/data/delivery-health.json', { 'If-None-Match': dh1.headers.etag });
   assert.equal(dh2.status, 304);
+  // Explicit 7d and invalid window params share the exact 7d cache entry (prevents arbitrary-range DoS).
+  const dhExplicit7d = await rawGet('/boards/octo/hello/data/delivery-health.json?window=7d');
+  assert.equal(dhExplicit7d.status, 200);
+  assert.equal(dhExplicit7d.headers.etag, dh1.headers.etag);
+  const dhInvalid = await rawGet('/boards/octo/hello/data/delivery-health.json?window=999d');
+  assert.equal(dhInvalid.status, 200);
+  assert.equal(dhInvalid.headers.etag, dh1.headers.etag);
+  // Distinct whitelisted windows (30d, 90d, 180d) compute and cache independently with zero sensitive fields.
+  for (const [winKey, expectedDays] of [['30d', 30], ['90d', 90], ['180d', 180]]) {
+    const winRes = await rawGet(`/boards/octo/hello/data/delivery-health.json?window=${winKey}`);
+    assert.equal(winRes.status, 200);
+    assert.ok(winRes.headers.etag);
+    const winJson = JSON.parse(winRes.body.toString('utf8'));
+    assert.equal(winJson.observability?.window?.days, expectedDays);
+    const serialized = JSON.stringify(winJson);
+    assert.ok(!serialized.includes('author_login'), `window ${winKey} must not leak author_login`);
+    assert.ok(!serialized.includes('task_id'), `window ${winKey} must not leak task_id`);
+    const win304 = await rawGet(`/boards/octo/hello/data/delivery-health.json?window=${winKey}`, { 'If-None-Match': winRes.headers.etag });
+    assert.equal(win304.status, 304);
+  }
   const dhAfter = getPublicBoardServeCacheStats();
-  assert.equal(dhAfter.deliveryMisses, dhBefore.deliveryMisses + 1);
-  assert.equal(dhAfter.deliveryHits, dhBefore.deliveryHits + 1);
+  assert.equal(dhAfter.deliveryMisses, dhBefore.deliveryMisses + 4, 'only the 4 whitelisted windows may miss cache');
+  assert.equal(dhAfter.deliveryHits, dhBefore.deliveryHits + 6, '304s, explicit 7d, and invalid window fallback must hit cache');
 
   // 7. Adding a new credential immediately breaks fingerprint match -> bypasses .gz sidecar & edge cache and redacts live!
   const modelId = 'z'.repeat(48);

@@ -209,9 +209,18 @@ test('unified public_board_extensions visual editor: migration cleanup, starter 
   assert.ok(builtinHtml.includes('data-launchpad-editor-embed="1"'), 'builtin preview must hide duplicate topbar');
   assert.ok(builtinHtml.includes('data-launchpad-board-picker="1"'), 'builtin preview must inject read-only picker');
   assert.equal((await fetch(new URL('./style.css', builtinSess.value.preview_url))).status, 200);
+  assert.equal((await fetch(new URL('./delivery-view.js', builtinSess.value.preview_url))).status, 200);
   const builtinSnap = await (await fetch(new URL('./data/snapshot.json', builtinSess.value.preview_url))).json();
   assert.equal(builtinSnap.overview.open_issues, 5);
-  assert.equal((await fetch(new URL('./data/delivery-health.json', builtinSess.value.preview_url))).status, 200);
+  const dh7Res = await fetch(new URL('./data/delivery-health.json', builtinSess.value.preview_url));
+  assert.equal(dh7Res.status, 200);
+  assert.equal((await dh7Res.json()).observability?.window?.days, 7);
+  const dh30Res = await fetch(new URL('./data/delivery-health.json?window=30d', builtinSess.value.preview_url));
+  assert.equal(dh30Res.status, 200);
+  assert.equal((await dh30Res.json()).observability?.window?.days, 30);
+  const dhBadRes = await fetch(new URL('./data/delivery-health.json?window=invalid', builtinSess.value.preview_url));
+  assert.equal(dhBadRes.status, 200);
+  assert.equal((await dhBadRes.json()).observability?.window?.days, 7);
   const builtinManifest = await (await fetch(new URL('./data/manifest.json', builtinSess.value.preview_url))).json();
   assert.deepEqual(builtinManifest.extensions, []);
 

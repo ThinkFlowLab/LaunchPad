@@ -457,7 +457,7 @@ test('GSBBoard direct-edit helpers safely update body dates, multi-assignees, mi
 test('single-repo static index.html keeps cache query versions aligned and clicking Issue opens drawer while ↗ jumps to GitHub', async () => {
   const html = readFileSync(resolve('public-board/single-repo/static/index.html'), 'utf8');
   const versions = [...html.matchAll(/\?v=([0-9.]+)/g)].map((m) => m[1]);
-  assert.equal(versions.length, 6);
+  assert.equal(versions.length, 7);
   assert.equal(new Set(versions).size, 1, `all static assets in index.html must share one cache version: ${versions.join(', ')}`);
 
   const appSrc = readFileSync(resolve('public-board/single-repo/static/app.js'), 'utf8');

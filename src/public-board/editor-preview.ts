@@ -7,6 +7,7 @@ import { publicContent, publicText } from '../core/redaction.js';
 import { fail, fields, object, type Json } from '../core/security.js';
 import { oldSql } from '../db/old-sql.js';
 import type { Row, Store } from '../storage/database.js';
+import { BUILTIN_BOARD_TABS, type BuiltinBoardTabId } from './config.js';
 import { getBoardExtensionRow } from './extensions.js';
 import {
   ACTIVE_WEB_CONTENT_EXTENSIONS,
@@ -17,14 +18,15 @@ import { independentBoardOrigin, publishedRepositories } from './state.js';
 import {
   getRepositoryDeliverySnapshot,
   getRepositoryDeliveryTimeseries,
+  parseDeliveryWindow,
   sanitizeDeliverySnapshotForPublicBoard,
 } from '../pr-metrics/snapshot.js';
 
 export type EditorPreviewSource = 'published' | 'dry_run' | 'builtin';
-export type EditorBuiltinTabId = 'overview' | 'issues' | 'prs' | 'ci';
+export type EditorBuiltinTabId = BuiltinBoardTabId;
 export type EditorPreviewMode = 'independent_origin' | 'sandbox_degraded';
 
-const BUILTIN_TAB_IDS = new Set<EditorBuiltinTabId>(['overview', 'issues', 'prs', 'ci']);
+const BUILTIN_TAB_IDS = new Set<EditorBuiltinTabId>(BUILTIN_BOARD_TABS);
 
 export interface EditorPreviewSession {
   token: string;
@@ -872,8 +874,9 @@ export async function serveEditorPreviewAsset(
   if (session.source === 'builtin') {
     const asset = cleanSub || 'index.html';
     if (asset === 'data/delivery-health.json') {
+      const window = parseDeliveryWindow(url.searchParams.get('window'), '7d');
       const [snapshot, weeklyTrend] = await Promise.all([
-        getRepositoryDeliverySnapshot(store, session.repositoryId, { window: '7d' }),
+        getRepositoryDeliverySnapshot(store, session.repositoryId, { window }),
         getRepositoryDeliveryTimeseries(store, session.repositoryId, { window: '180d' }),
       ]);
       const redactor = opts.boardRedactorForRepo(store, session.repositoryId);
