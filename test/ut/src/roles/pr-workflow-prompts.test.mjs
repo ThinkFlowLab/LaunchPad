@@ -362,8 +362,12 @@ test('thin prompt bases wire living project cognition, typed issue review routin
     assert.ok(Buffer.byteLength(raw, 'utf8') <= 16384, `${name} must remain <= 16384 bytes`);
   }
 
-  // issue-review.md routes by Issue type, references read_skill + 4 built-in skills, and keeps fallback guidance if unbound.
+  // issue-review.md routes by Issue type, locates cognition in LaunchPad Project Knowledge outside the repo,
+  // references read_skill + 4 built-in skills, and keeps fallback guidance if unbound.
   for (const pattern of [
+    /LaunchPad Project Knowledge/i,
+    /outside the Git repository/i,
+    /never search inside the repository code directory/i,
     /product-profile\.md.*feature-map\.md.*decisions-and-lessons\.md/,
     /ref:\s*<path>/,
     /Classify Issue type first/i,
@@ -380,9 +384,12 @@ test('thin prompt bases wire living project cognition, typed issue review routin
     assert.match(issueReview, pattern, `issue-review.md missing routing/fallback contract: ${pattern}`);
   }
 
-  // issue-development.md and pr-review.md carry user scenarios, 5-second cognitive-tax audit, and managed: -> ref: demotion.
+  // issue-development.md and pr-review.md carry LaunchPad Project Knowledge location, user scenarios,
+  // 5-second cognitive-tax audit, and managed: -> ref: demotion.
   for (const [label, text] of [['issue-development.md', issueDev], ['pr-review.md', prReview]]) {
     for (const pattern of [
+      /LaunchPad Project Knowledge/i,
+      /outside the Git repository/i,
       /product-profile\.md.*feature-map\.md.*decisions-and-lessons\.md/,
       /scenario-acceptance-and-refactor/,
       /project-cognition/,
@@ -392,6 +399,25 @@ test('thin prompt bases wire living project cognition, typed issue review routin
       assert.match(text, pattern, `${label} missing cognition/scenario contract: ${pattern}`);
     }
   }
+
+  // Management assistant with project-cognition bound routes LaunchPad Project Knowledge through management_query/management_command, never ../notes/ on disk.
+  const mgmtWithCognition = managementSystemPrompt({
+    ...consoleTurn,
+    skills: [{ slug: 'project-cognition' }],
+    nativeServiceSkills: false,
+  });
+  assert.match(mgmtWithCognition, /read project-cognition\/SKILL\.md via read_skill/);
+  assert.match(mgmtWithCognition, /LaunchPad Project Knowledge/);
+  assert.match(mgmtWithCognition, /management_query \(`search_knowledge`, `read_knowledge`, `knowledge_versions`\)/);
+  assert.match(mgmtWithCognition, /management_command \(`knowledge\.revise`\)/);
+  assert.match(mgmtWithCognition, /never search for `\.\.\/notes\/`/i);
+  const mgmtNativeCognition = managementSystemPrompt({
+    ...consoleTurn,
+    skills: [{ slug: 'project-cognition' }],
+    nativeServiceSkills: true,
+  });
+  assert.match(mgmtNativeCognition, /consult the natively loaded project-cognition skill/);
+  assert.doesNotMatch(managementPrompt, /project-cognition\/SKILL\.md/);
 });
 
 test('high-signal PR and Issue review prompts enforce must-fix threshold and ban 5-section boilerplate (#290)', () => {

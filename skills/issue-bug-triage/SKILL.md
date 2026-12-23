@@ -15,7 +15,7 @@ Use this skill when reviewing a bug report, runtime failure, regression, broken 
 ## 4-Step Technical Triage Workflow
 
 1. **Verify Intended Behavior Against Feature Map & Repo Truth**
-   - Inspect `../notes/feature-map.md` (following any `ref:` pointers into trusted in-repo docs), relevant tests, and code contracts to establish the expected behavior.
+   - Inspect `feature-map.md` in **LaunchPad Project Knowledge** (outside the Git repository — via the offered LaunchPad knowledge tools or, in a LaunchPad project computer, `/workspace/project-notes/` in shell commands or logical `../notes/` in workspace file tools; never search the repository code directory for it, and follow any `ref: <relative-repo-path>` pointers into trusted in-repo docs), plus relevant tests and code contracts to establish the expected behavior.
    - Respect node verification status:
      - A `confirmed` node establishes intended behavior — divergence is a confirmed defect.
      - An `unverified` node (legacy code-inferred note) is **not** proof that strange legacy behavior is intentional; verify against tests, docs, and domain logic so an old bug is never mistaken for a feature.

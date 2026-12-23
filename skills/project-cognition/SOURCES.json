@@ -8,5 +8,5 @@
     "docs/prompts/pr-review.md",
     "docs/prompts/memory-consolidation.md"
   ],
-  "adaptation": "Original built-in skill authored for LaunchPad's dynamic single-source living project cognition stored in ../notes/ (product-profile.md, feature-map.md, decisions-and-lessons.md) with ref:/managed: demotion and stale-entry cleanup."
+  "adaptation": "Original built-in skill authored for LaunchPad's dynamic single-source living project cognition stored in LaunchPad Project Knowledge outside the git repository (product-profile.md, feature-map.md, decisions-and-lessons.md) with ref:/managed: demotion and stale-entry cleanup."
 }

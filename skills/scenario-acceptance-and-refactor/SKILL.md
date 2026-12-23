@@ -15,9 +15,9 @@ Use when reviewing an Issue focused on architecture cleanup, dead-code removal, 
 
 Check four concrete technical dimensions:
 
-1. **Feature-Map & Contract Invariants**: Read `../notes/feature-map.md` (following `ref:` pointers into trusted in-repo docs) and existing tests to list user-visible behaviors, APIs, persisted schemas, and security boundaries that must remain unchanged.
+1. **Feature-Map & Contract Invariants**: Read `feature-map.md` in **LaunchPad Project Knowledge** (outside the Git repository — via the offered LaunchPad knowledge tools or, in a LaunchPad project computer, `/workspace/project-notes/` in shell commands or logical `../notes/` in workspace file tools; do not search inside the code directory for it, and follow `ref:` pointers into trusted in-repo docs) and existing tests to list user-visible behaviors, APIs, persisted schemas, and security boundaries that must remain unchanged.
 2. **Backward Compatibility & Migration Safety**: Inspect persisted data, saved configs, URLs/hashes, CLI flags, API fields, and rolling-upgrade paths; identify required shims or safe migration sequences.
-3. **Complete Stale-Cleanup Scope**: Enumerate every old code path, deprecated flag, doc section, prompt/skill reference, and `../notes/` entry that must be cleaned up together so the refactor does not leave two parallel mechanisms behind.
+3. **Complete Stale-Cleanup Scope**: Enumerate every old code path, deprecated flag, doc section, prompt/skill reference, and LaunchPad Project Knowledge entry that must be cleaned up together so the refactor does not leave two parallel mechanisms behind.
 4. **Equivalence & Regression Verification**: Specify existing suites proving behavioral equivalence plus targeted tests for migration or boundary cases.
 
 Conclude `ready_for_development` when invariants, compatibility, and cleanup scope are clear and bounded; use `human_decision_required` only if the refactor breaks public contracts, drops compatibility, or requires choosing between high-impact architectures (with background, options, recommendation, and pros/cons).
@@ -28,7 +28,7 @@ Use during feature/UX development, testing, UX inspection, and PR review to veri
 
 ### 1. Recover & Walk the Converged User Scenarios
 
-- Read the linked Issue, discussion thread, and Manager brief to recover the aligned **Target User + User Scenario + "Works Smoothly" Criteria** (plus relevant `../notes/feature-map.md` nodes and `decisions-and-lessons.md` lessons).
+- Read the linked Issue, discussion thread, and Manager brief to recover the aligned **Target User + User Scenario + "Works Smoothly" Criteria** (plus relevant `feature-map.md` nodes and `decisions-and-lessons.md` lessons from **LaunchPad Project Knowledge**, stored outside the Git repository at `/workspace/project-notes/` — or via the offered knowledge tools / workspace-tool logical path `../notes/`).
 - Walk the actual end-to-end scenario (via real tests, browser/CLI execution, or complete trace inspection when runtime is unavailable):
   - Does a real user complete the whole scenario cleanly without awkward workarounds?
   - Are empty states, error states, permission-denied states, and edge cases handled coherently?
@@ -46,12 +46,12 @@ Flag genuine scenario gaps, parallel mechanisms, or severe usability/cognitive-t
 
 ### 3. Adjacent Feature-Map Guardrails
 
-- Inspect neighboring capability nodes in `../notes/feature-map.md` (and `ref:` docs) that share routes, stores, permissions, or UI components. Confirm their core invariants still hold and are protected by tests.
+- Inspect neighboring capability nodes in `feature-map.md` from **LaunchPad Project Knowledge** (and any `ref:` in-repo docs) that share routes, stores, permissions, or UI components. Confirm their core invariants still hold and are protected by tests.
 
 ### 4. Documentation & Living Cognition Sync (Dynamic Single Source)
 
 - Verify in-repo docs (`docs/features/`, `docs/design/`, `docs/prompts/`, `README.md`, `.agents/skills/`) updated or removed stale paths, flags, routes, and renamed contracts.
-- When running with a repository checkout and `../notes/` access, apply `project-cognition` rules:
-  - If the change added authoritative in-repo docs covering a `managed:` entry in `../notes/`, demote that `managed:` block to `ref: <relative-repo-path>` + concise index/guardrails.
-  - If the change removed/renamed capabilities or doc paths, update or prune stale `../notes/` nodes and `ref:` pointers immediately (never append-only).
-  - Keep `../notes/` strictly outside git commits and free of ephemeral artifacts.
+- When running with a repository checkout and LaunchPad Project Knowledge access (via knowledge tools, `/workspace/project-notes/` in shell commands, or logical `../notes/` in workspace file tools), apply `project-cognition` rules:
+  - If the change added authoritative in-repo docs covering a `managed:` entry in LaunchPad Project Knowledge, demote that `managed:` block to `ref: <relative-repo-path>` + concise index/guardrails.
+  - If the change removed/renamed capabilities or doc paths, update or prune stale LaunchPad Project Knowledge nodes and `ref:` pointers immediately (never append-only).
+  - Keep LaunchPad Project Knowledge strictly outside git commits and free of ephemeral artifacts.

@@ -61,6 +61,15 @@ test('living project cognition, typed issue review, and scenario acceptance skil
 
   const cognition = readMd('project-cognition');
   for (const rule of [
+    /LaunchPad Project Knowledge/i,
+    /outside the Git repository/i,
+    /never inside the repository checkout directory/i,
+    /\/workspace\/project-notes\//,
+    /always use `\/workspace\/project-notes\/`/i,
+    /never `\.\.\/notes\/`.*worktree-bound/i,
+    /management_query.*search_knowledge.*read_knowledge/i,
+    /management_command.*knowledge\.revise/i,
+    /list_project_notes/,
     /product-profile\.md/,
     /feature-map\.md/,
     /decisions-and-lessons\.md/,
@@ -74,9 +83,13 @@ test('living project cognition, typed issue review, and scenario acceptance skil
     /demote|shrink.*`ref:/i,
     /prune stale entries|anti-append-only/i,
   ]) assert.match(cognition, rule, `project-cognition missing ${rule}`);
+  assert.doesNotMatch(cognition, /^Use `\.\.\/notes\/`/m, 'project-cognition must not open with bare relative path Use ../notes/');
 
   const featureReview = readMd('issue-feature-review');
   for (const rule of [
+    /LaunchPad Project Knowledge/i,
+    /outside the Git repository/i,
+    /Do \*\*not\*\* search the repository code directory/i,
     /5-Step User-Perspective Thinking Chain/i,
     /Non-Goals/i,
     /Requirement Provenance/i,
@@ -92,6 +105,8 @@ test('living project cognition, typed issue review, and scenario acceptance skil
 
   const bugTriage = readMd('issue-bug-triage');
   for (const rule of [
+    /LaunchPad Project Knowledge/i,
+    /never search the repository code directory/i,
     /Never.*subject a bug reporter to product-positioning/i,
     /feature-map\.md/,
     /confirmed/,
@@ -103,6 +118,8 @@ test('living project cognition, typed issue review, and scenario acceptance skil
 
   const acceptance = readMd('scenario-acceptance-and-refactor');
   for (const rule of [
+    /LaunchPad Project Knowledge/i,
+    /do not search inside the code directory/i,
     /Mode A: Refactoring & Tech-Debt Issue Review/i,
     /Backward Compatibility & Migration Safety/i,
     /Stale-Cleanup Scope/i,

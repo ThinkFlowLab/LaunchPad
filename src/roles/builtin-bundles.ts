@@ -107,7 +107,7 @@ const BUILTIN_SKILL_LABELS: Record<string, { name: string; description: string }
   },
   'project-cognition': {
     name: '项目活认知',
-    description: '在项目知识 ../notes/ 维护动态单源项目定位、能力级功能地图（confirmed/unverified）与取舍账本，仓内已有文档写 ref: 引用、缺失时写 managed: 并在补齐后自动退让清旧。',
+    description: '在 LaunchPad 项目知识库（独立于代码仓）维护动态单源项目定位、能力级功能地图（confirmed/unverified）与取舍账本，仓内已有文档写 ref: 引用、缺失时写 managed: 并在补齐后自动退让清旧。',
   },
   'issue-feature-review': {
     name: '特性与体验类 Issue 检视',

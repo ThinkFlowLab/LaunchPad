@@ -88,7 +88,7 @@
     {
       "id": "project-cognition",
       "name": "项目活认知",
-      "description": "维护动态单源项目活认知（定位原则、能力级功能地图与取舍账本），仓内已有文档以 ref: 引用、缺失时自维护并在补齐后退让清旧。",
+      "description": "在 LaunchPad 项目知识库（独立于代码仓）维护动态单源项目活认知（定位原则、能力级功能地图与取舍账本），仓内已有文档以 ref: 引用、缺失时自维护并在补齐后退让清旧。",
       "skills": [
         "project-cognition"
       ],
