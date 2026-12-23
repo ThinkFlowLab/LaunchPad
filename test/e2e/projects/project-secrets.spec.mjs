@@ -33,9 +33,11 @@ test('project secrets page manages environments, pending values, secret rotation
     await page.getByTestId('machine-tab-secrets').click();
     await expect(page).toHaveURL(/#\/projects\/101\/machine\?tab=secrets$/);
     await expect(page.getByRole('heading', { name: '环境与密钥', level: 2, exact: true })).toBeVisible();
-    // Legacy bookmark redirects cleanly to the in-page tab.
+    // The legacy URL is normalized before the project reload finishes. The old panel can still show the same empty state.
+    const previousPanel = await page.locator('.secrets-page').elementHandle();
     await page.goto(f.h.admin + '/#/projects/101/secrets');
     await expect(page).toHaveURL(/#\/projects\/101\/machine\?tab=secrets$/);
+    await expect.poll(() => previousPanel.evaluate(panel => panel.isConnected)).toBe(false);
     await expect(page.getByText('尚未配置环境与密钥')).toBeVisible();
 
     // 2. Create environment `staging` with 3 variables: filled secret, name-only pending secret, and plain variable.
