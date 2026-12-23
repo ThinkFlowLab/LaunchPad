@@ -188,6 +188,7 @@ export class ChannelService {
     });
     this.serviceBindings.onDisabled = chatId => { this.topicSummaries.cancelChat(chatId); };
     management.incomingHistory = id => this.turnMessages.history(id);
+    management.incomingRelease = id => this.turnMessages.release(id);
     // The sender's best known name, read with each verification of a message the turn takes in.
     const senderName = (chat: Row) => async (event: ChannelEvent) => {
       const person = { id: event.actor_id, tenant: event.actor_tenant };
@@ -2011,6 +2012,7 @@ export class ChannelService {
     const replyText=stagedCard?'':await this.personalReply(actor,message);
     const rawReplyTarget=replyTargetEvent?(JSON.parse(String(replyTargetEvent.data)).target as ResolvedReplyTarget|null):null;
     const replyTarget=rawReplyTarget?await revalidateReplyTarget(this.store,chat.id,rawReplyTarget):undefined;
+    if (m.state !== 'completed') await this.turnMessages.release(message.id);
     await channelTransaction(this.store, async () => {
       const prot={principal_id:actor.principal_id,authorization_revision:actor.authorization_revision,
         personal_chat:chat.id,context_revision:chat.context_revision,source_message:row.id,management_message:message.id,resource_fence:attachments.fence??''};

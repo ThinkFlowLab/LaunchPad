@@ -423,3 +423,155 @@ test('Feishu conversation replay page distinguishes render TypeError from real n
     assert.doesNotMatch(shown, /Failed to fetch/);
   }
 });
+
+test('stopping paused and queued management turns updates turn state, advances active stop target, and settles cleanly', async () => {
+  const at = '2026-12-23T07:00:00.000Z';
+  const conversation = { id: 'c-paused', scope: 'project:101', title: '暂停会话', created_at: at, last_activity_at: at };
+  const stateById = new Map([['m-paused', 'paused'], ['m-queued', 'queued']]);
+  const eventsLog = [
+    { sequence: 1, message_id: 'm-paused', type: 'running', data: {}, created_at: at },
+    { sequence: 2, message_id: 'm-paused', type: 'paused', data: {}, created_at: at },
+  ];
+  let nextSeq = 3;
+  const stoppedCalls = [];
+  let streamResolvers = [];
+  const pushStreamEvent = event => {
+    eventsLog.push(event);
+    for (const notify of streamResolvers.splice(0)) notify();
+  };
+
+  const makeMessages = () => [
+    { id: 'm-paused', state: stateById.get('m-paused'), input: { content: '第一条暂停中消息' }, created_at: at, updated_at: at },
+    { id: 'm-queued', state: stateById.get('m-queued'), input: { content: '第二条排队中消息' }, created_at: at, updated_at: at },
+  ];
+
+  const page = setupConversationConsole((method, path) => {
+    if (path === '/api/management/query') {
+      return [200, { projects: [{ id: '101', full_name: 'acme/alpha', enabled: true, configuration_gaps: [] }], pending_repositories: [] }];
+    }
+    if (path === '/api/management/conversations') return [200, { conversations: [conversation] }];
+    if (path === '/api/management/conversations/c-paused/events?limit=15') {
+      return [200, { conversation, messages: makeMessages(), events: [...eventsLog], has_older: false, oldest_cursor: null, latest_sequence: eventsLog.at(-1).sequence, title_pending: false }];
+    }
+    if (path.startsWith('/api/management/conversations/c-paused/events?after=')) {
+      const after = Number(new URL('http://local' + path).searchParams.get('after'));
+      const newer = eventsLog.filter(e => e.sequence > after);
+      return [200, { conversation, messages: makeMessages(), events: newer, next_after: newer.at(-1)?.sequence ?? after, has_more: false, title_pending: false }];
+    }
+    const stopMatch = /^\/api\/management\/conversations\/c-paused\/messages\/([^/]+)\/stop$/.exec(path);
+    if (method === 'POST' && stopMatch) {
+      const msgId = stopMatch[1];
+      stoppedCalls.push(msgId);
+      stateById.set(msgId, 'stopped');
+      pushStreamEvent({ sequence: nextSeq++, message_id: msgId, type: 'stopped', data: { notice: '已停止后续调用' }, created_at: at });
+      return [200, { id: msgId, state: 'stopped' }];
+    }
+    return [404, { error: 'not_found' }];
+  });
+
+  // Wire a lightweight NDJSON stream mock so we verify real-time stopped events across paused + queued turns.
+  page.run(`(install) => install(window)`)(win => {
+    win.document.removeEventListener = () => {};
+    win.TextDecoder = TextDecoder;
+    const origFetch = win.fetch;
+    win.fetch = async (url, init) => {
+      const path = String(url);
+      if (path.startsWith('/api/management/conversations/c-paused/events?stream=1')) {
+        let sentCursor = Number(new URL('http://local' + path).searchParams.get('after'));
+        return {
+          ok: true,
+          status: 200,
+          body: {
+            getReader() {
+              return {
+                async read() {
+                  while (true) {
+                    if (init?.signal?.aborted) throw Object.assign(new Error('Aborted'), { name: 'AbortError' });
+                    const pending = eventsLog.filter(e => e.sequence > sentCursor);
+                    if (pending.length) {
+                      sentCursor = pending.at(-1).sequence;
+                      const payload = pending.map(e => JSON.stringify(e)).join('\n') + '\n';
+                      return { done: false, value: new TextEncoder().encode(payload) };
+                    }
+                    const hasActive = [...stateById.values()].some(s => ['pending', 'running', 'paused', 'queued'].includes(s));
+                    if (!hasActive) return { done: true, value: undefined };
+                    await new Promise(resolve => { streamResolvers.push(resolve); });
+                  }
+                },
+                async cancel() {},
+              };
+            },
+          },
+        };
+      }
+      return origFetch(url, init);
+    };
+  });
+
+  page.run(`
+    var panel = Object.assign(document.createElement('section'), { isConnected: true });
+    var view = renderManagement(panel, '101');
+  `);
+  await page.run('view');
+  await waitUntil(page, `panel.querySelectorAll('.management-turn').length === 2`, 'both paused and queued turns rendered');
+
+  const initialBadges = JSON.parse(page.run(`JSON.stringify(panel.querySelectorAll('.management-turn-state').map(n => n.textContent))`));
+  assert.deepEqual(initialBadges, ['系统更新中，更新后自动继续', '系统更新中，更新后自动继续']);
+  assert.equal(page.run(`panel.querySelectorAll('.management-input .actions button')[1].hidden`), false, 'stop button visible while paused/queued');
+
+  // First click stops the paused turn; active advances immediately to the queued turn while stream stays open.
+  page.run(`panel.querySelectorAll('.management-input .actions button')[1].click()`);
+  await waitUntil(page, `panel.querySelectorAll('.management-turn-state')[0].textContent === '已停止'`, 'first paused turn stopped');
+  assert.deepEqual(stoppedCalls, ['m-paused']);
+  assert.equal(page.run(`panel.querySelectorAll('.management-turn-state')[0].dataset.state`), 'stopped');
+  assert.equal(page.run(`panel.querySelectorAll('.management-turn-state')[1].textContent`), '系统更新中，更新后自动继续');
+  assert.equal(page.run(`panel.querySelectorAll('.management-input .actions button')[1].hidden`), false, 'stop button remains visible for queued turn');
+
+  // Second click stops the remaining queued turn; once both stop, stream closes and UI returns to ready.
+  page.run(`panel.querySelectorAll('.management-input .actions button')[1].click()`);
+  await waitUntil(page, `panel.querySelector('.management-status').textContent.startsWith('就绪')`, 'conversation ready after both stopped');
+  assert.deepEqual(stoppedCalls, ['m-paused', 'm-queued']);
+  const finalBadges = JSON.parse(page.run(`JSON.stringify(panel.querySelectorAll('.management-turn-state').map(n => [n.textContent, n.dataset.state]))`));
+  assert.deepEqual(finalBadges, [['已停止', 'stopped'], ['已停止', 'stopped']]);
+  assert.equal(page.run(`panel.querySelectorAll('.management-input .actions button')[1].hidden`), true, 'stop button hides after all turns stop');
+  assert.equal(page.run(`panel.querySelector('.management-send').disabled`), false, 'send button re-enabled after stop');
+  const notices = JSON.parse(page.run(`JSON.stringify(panel.querySelectorAll('.management-run-notice').map(n => n.textContent))`));
+  assert.equal(notices.length, 2);
+  assert.ok(notices.every(text => text.includes('已停止后续处理')));
+
+  await (await page.run('view')).dispose();
+});
+
+test('an orphan paused turn settled to interrupted via management_resume_unclaimed renders as interrupted and clears active state', async () => {
+  const at = '2026-12-23T07:05:00.000Z';
+  const conversation = { id: 'c-orphan', scope: 'project:101', title: '孤儿暂停行', created_at: at, last_activity_at: at };
+  const messages = [{ id: 'm-orphan', state: 'interrupted', input: { content: '未知来源消息' }, created_at: at, updated_at: at }];
+  const events = [
+    { sequence: 1, message_id: 'm-orphan', type: 'paused', data: {}, created_at: at },
+    { sequence: 2, message_id: 'm-orphan', type: 'error', data: { error: 'management_resume_unclaimed' }, created_at: at },
+  ];
+  const page = setupConversationConsole((_method, path) => {
+    if (path === '/api/management/query') {
+      return [200, { projects: [{ id: '101', full_name: 'acme/alpha', enabled: true, configuration_gaps: [] }], pending_repositories: [] }];
+    }
+    if (path === '/api/management/conversations') return [200, { conversations: [conversation] }];
+    if (path === '/api/management/conversations/c-orphan/events?limit=15') {
+      return [200, { conversation, messages, events, has_older: false, oldest_cursor: null, latest_sequence: 2, title_pending: false }];
+    }
+    return [404, { error: 'not_found' }];
+  });
+
+  page.run(`
+    document.removeEventListener = () => {};
+    var panel = Object.assign(document.createElement('section'), { isConnected: true });
+    var view = renderManagement(panel, '101');
+  `);
+  await page.run('view');
+  await waitUntil(page, `panel.querySelector('.management-status').textContent.startsWith('就绪')`, 'orphan turn settled');
+  assert.equal(page.run(`panel.querySelector('.management-turn-state').textContent`), '运行中断');
+  assert.equal(page.run(`panel.querySelector('.management-turn-state').dataset.state`), 'interrupted');
+  assert.match(page.run(`panel.querySelector('.management-run-notice').textContent`), /management_resume_unclaimed/);
+  assert.equal(page.run(`panel.querySelectorAll('.management-input .actions button')[1].hidden`), true);
+  assert.equal(page.run(`panel.querySelector('.management-send').disabled`), false);
+  await (await page.run('view')).dispose();
+});

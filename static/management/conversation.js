@@ -745,6 +745,7 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
     if (row.type === 'running' || row.type === 'model_start') {
       currentTurn.state = 'running'; currentTurn.stage = data.turn > 0 ? '正在整理结果' : '正在分析请求';
       if (row.type === 'model_start') finishAnswer(currentTurn);
+      if (!historical && (!active || !unfinished(turns.get(active)?.state))) { active = row.message_id; updateBusy(); }
     } else if (row.type === 'tool_call' && data.native) {
       finishAnswer(currentTurn);
       currentTurn.stage = nativeStep(currentTurn, data, row.sequence, at).caption.textContent;
@@ -815,14 +816,25 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
       setStepState(step, currentTurn.state === 'stopped' ? 'interrupted' : 'failed');
       step.detail.append(element('p', '操作未完成：' + (data.error ?? '未知错误'), 'management-run-notice'));
     } else if (row.type === 'paused') { currentTurn.state = 'paused'; finishAnswer(currentTurn); }
-    else if (row.type === 'done') finishTurn(currentTurn, data.state ?? 'completed', row.created_at);
-    else if (row.type === 'error' || row.type === 'stopped') {
+    else if (row.type === 'done') {
+      finishTurn(currentTurn, data.state ?? 'completed', row.created_at);
+      if (!historical && active === row.message_id) {
+        const next = [...turns.entries()].find(([, item]) => unfinished(item.state));
+        if (next) { active = next[0]; updateBusy(); }
+      }
+    } else if (row.type === 'error' || row.type === 'stopped') {
       finishTurn(currentTurn, row.type === 'error' ? 'failed' : 'stopped', row.created_at);
       if (!currentTurn.notice) {
         currentTurn.notice = element('p', row.type === 'stopped' ? '已停止后续处理。已提交的操作仍保留结果，请在执行进展中核对。' : data.notice ? '这次处理未完成：' + data.notice : data.detail ? '这次处理未完成：' + data.detail + '（' + data.error + '）' : '这次处理未完成：' + data.error + '。可以检查管理助手的模型与权限配置后继续。', 'management-run-notice');
         replies.append(currentTurn.notice);
       }
-      if (!historical) onActivity(!!active, true);
+      if (!historical) {
+        if (active === row.message_id) {
+          const next = [...turns.entries()].find(([, item]) => unfinished(item.state));
+          if (next) { active = next[0]; updateBusy(); }
+        }
+        onActivity(!!active, true);
+      }
     }
     paintTurn(currentTurn);
   }

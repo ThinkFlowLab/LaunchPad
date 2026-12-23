@@ -836,3 +836,225 @@ test('topic_key conversations are idempotently created or resumed per principal 
   assert.equal(redacted.status, 201);
   assert.doesNotMatch(redacted.value.conversation.title, /ghp_1234567890/);
 });
+
+test('ManagementAgent.stop() terminates paused and queued turns, preserves pause semantics, and advances queued turns when not pausing', async t => {
+  const { safeShutdown } = await import('../../../../dist/maintenance/safe-shutdown.js');
+  t.after(() => safeShutdown.reset());
+  const { h, admin, requests, modelState } = await managementFixture(t);
+  let begun = false;
+  modelState.respond = async (body, res) => {
+    const calls = body.messages.filter(m => m.role === 'assistant').flatMap(m => m.tool_calls ?? []);
+    if (!calls.length && !begun) { begun = true; safeShutdown.begin({ waitMs: 60_000, by: 'test' }); }
+    const message = !calls.length
+      ? { role: 'assistant', content: null, tool_calls: [{ id: 'call-0', type: 'function', function: { name: 'management_query', arguments: JSON.stringify({ operation: 'get_task', target: task, arguments: {} }) } }] }
+      : { role: 'assistant', content: '已完成排查。' };
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ choices: [{ message }], usage: { prompt_tokens: 12, completion_tokens: 6 } }));
+  };
+  const stateOf = async (conversation, id) => (await admin('/api/management/conversations/' + conversation + '/events')).value.messages.find(m => m.id === id)?.state;
+  const untilState = async (conversation, id, expected) => {
+    for (let i = 0; i < 400; i++) {
+      if (await stateOf(conversation, id) === expected) return;
+      await new Promise(r => setTimeout(r, 20));
+    }
+    throw new Error(`message ${id} never reached ${expected}, got ${await stateOf(conversation, id)}`);
+  };
+
+  // 1. Pause a running turn and queue a second message in the same conversation, plus a queued message in another conversation.
+  const convA = (await admin('/api/management/conversations', 'POST', { scope: 'project:101' })).value.conversation.id;
+  const msgPaused = (await admin(`/api/management/conversations/${convA}/messages`, 'POST', { source_message: 'stop-paused-1', content: '看看任务' })).value;
+  await untilState(convA, msgPaused.id, 'paused');
+  const msgQueuedSame = (await admin(`/api/management/conversations/${convA}/messages`, 'POST', { source_message: 'stop-queued-same', content: '同会话排队消息' })).value;
+  assert.equal(msgQueuedSame.state, 'queued');
+
+  const convB = (await admin('/api/management/conversations', 'POST', { scope: 'project:101' })).value.conversation.id;
+  const msgQueuedOther = (await admin(`/api/management/conversations/${convB}/messages`, 'POST', { source_message: 'stop-queued-other', content: '另一会话排队消息' })).value;
+  assert.equal(msgQueuedOther.state, 'queued');
+
+  // 2. Stopping the paused turn succeeds, writes exactly one stopped event, is idempotent, and does NOT start the queued follow-up while pausing.
+  const stoppedPaused = await admin(`/api/management/conversations/${convA}/messages/${msgPaused.id}/stop`, 'POST', {});
+  assert.equal(stoppedPaused.status, 201, JSON.stringify(stoppedPaused.value));
+  assert.deepEqual(stoppedPaused.value, { id: msgPaused.id, state: 'stopped' });
+  const stoppedPausedAgain = await admin(`/api/management/conversations/${convA}/messages/${msgPaused.id}/stop`, 'POST', {});
+  assert.deepEqual(stoppedPausedAgain.value, { id: msgPaused.id, state: 'stopped' });
+  const pausedEvents = (await admin(`/api/management/conversations/${convA}/events`)).value.events.filter(e => e.message_id === msgPaused.id);
+  assert.equal(pausedEvents.filter(e => e.type === 'stopped').length, 1, 'stopped event recorded once');
+  assert.equal(await stateOf(convA, msgQueuedSame.id), 'queued', 'queued follow-up stays queued while safe shutdown is pausing');
+
+  // 3. Stopping the queued turn in convB transitions it to stopped, emits stopped event, and ends streaming immediately.
+  const stoppedQueued = await admin(`/api/management/conversations/${convB}/messages/${msgQueuedOther.id}/stop`, 'POST', {});
+  assert.equal(stoppedQueued.status, 201, JSON.stringify(stoppedQueued.value));
+  assert.deepEqual(stoppedQueued.value, { id: msgQueuedOther.id, state: 'stopped' });
+  const convBEvents = (await admin(`/api/management/conversations/${convB}/events`)).value.events.filter(e => e.message_id === msgQueuedOther.id);
+  assert.equal(convBEvents.filter(e => e.type === 'stopped').length, 1);
+  const streamStart = Date.now();
+  const streamB = await fetch(`${h.admin}/api/management/conversations/${convB}/events?stream=1`, { headers: { Cookie: admin.cookie() } });
+  assert.equal(streamB.status, 200);
+  await streamB.text();
+  assert.ok(Date.now() - streamStart < 3000, 'stream closes promptly once queued message is stopped');
+
+  // 4. Lifting safe shutdown resumes the remaining queued message in convA, while stopped messages stay stopped.
+  safeShutdown.cancel('test');
+  await untilState(convA, msgQueuedSame.id, 'completed');
+  assert.equal(await stateOf(convA, msgPaused.id), 'stopped');
+  assert.equal(await stateOf(convB, msgQueuedOther.id), 'stopped');
+
+  // 5. When NOT pausing, stopping a paused head message unblocks and advances a later queued message in the same conversation,
+  //    and invokes incomingRelease for non-active stopped messages.
+  const convC = (await admin('/api/management/conversations', 'POST', { scope: 'project:101' })).value.conversation.id;
+  const principalId = copyGet(h.store, "SELECT principal_id FROM management_conversations WHERE id=?", convC).principal_id;
+  const rev = copyGet(h.store, 'SELECT authorization_revision FROM principals WHERE id=?', principalId).authorization_revision;
+  const pausedHeadId = 'a1'.repeat(24), queuedTailId = 'b2'.repeat(24), queuedAfterRunningId = 'c3'.repeat(24);
+  const t1 = new Date(Date.now() - 2000).toISOString(), t2 = new Date(Date.now() - 1000).toISOString();
+  await h.store.pg.sql`INSERT INTO management_messages(id,conversation_id,source_message,input,state,authorization_revision,created_at,updated_at,origin_kind) VALUES
+    (${pausedHeadId},${convC},${'head-c'},${JSON.stringify({ source_message: 'head-c', content: '头部暂停消息' })},${'paused'},${rev},${t1},${t1},${'project_private'}),
+    (${queuedTailId},${convC},${'tail-c'},${JSON.stringify({ source_message: 'tail-c', content: '后续排队消息' })},${'queued'},${rev},${t2},${t2},${'project_private'})`;
+  modelState.respond = async (_body, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: '排队消息已接续完成。' } }], usage: { prompt_tokens: 10, completion_tokens: 5 } }));
+  };
+  const stopHead = await admin(`/api/management/conversations/${convC}/messages/${pausedHeadId}/stop`, 'POST', {});
+  assert.equal(stopHead.status, 201);
+  assert.equal(stopHead.value.state, 'stopped');
+  await untilState(convC, queuedTailId, 'completed');
+  assert.equal(await stateOf(convC, pausedHeadId), 'stopped');
+
+  // 6. Stopping a later queued message while an earlier turn is running does not disturb the running turn.
+  const convD = (await admin('/api/management/conversations', 'POST', { scope: 'project:101' })).value.conversation.id;
+  let releaseRunning;
+  modelState.gate = new Promise(resolve => { releaseRunning = resolve; });
+  const runningBefore = requests.length;
+  const runningMsg = (await admin(`/api/management/conversations/${convD}/messages`, 'POST', { source_message: 'running-head-d', content: '正在执行的消息' })).value;
+  for (let i = 0; i < 200 && requests.length === runningBefore; i++) await new Promise(r => setTimeout(r, 10));
+  const t3 = new Date().toISOString();
+  await h.store.pg.sql`INSERT INTO management_messages(id,conversation_id,source_message,input,state,authorization_revision,created_at,updated_at,origin_kind) VALUES
+    (${queuedAfterRunningId},${convD},${'tail-d'},${JSON.stringify({ source_message: 'tail-d', content: '后面的排队消息' })},${'queued'},${rev},${t3},${t3},${'project_private'})`;
+  const stopTail = await admin(`/api/management/conversations/${convD}/messages/${queuedAfterRunningId}/stop`, 'POST', {});
+  assert.equal(stopTail.status, 201);
+  assert.equal(stopTail.value.state, 'stopped');
+  releaseRunning();
+  modelState.gate = null;
+  await untilState(convD, runningMsg.id, 'completed');
+  assert.equal(await stateOf(convD, queuedAfterRunningId), 'stopped');
+});
+
+test('ManagementAgent.resumeWeb() compatibly resumes legacy_unknown web turns without profile injection, preserves channel rows, and settles unclaimed orphan rows to interrupted', async t => {
+  const { safeShutdown } = await import('../../../../dist/maintenance/safe-shutdown.js');
+  t.after(() => safeShutdown.reset());
+  const { h, member, requests, modelState } = await managementFixture(t);
+  const owner = await member('resume-owner', { repository_ids: ['101'] });
+
+  // Configure an explicit private user profile with English + concise + sensitive free-text values.
+  const savedProfile = await owner.client('/api/me/profile', 'PUT', {
+    revision: '0',
+    patch: {
+      language: 'en',
+      address: 'SecretProfileAlias',
+      background: 'SecretProfileBackground',
+      reporting: { detail: 'concise' },
+    },
+  });
+  assert.equal(savedProfile.status, 200, JSON.stringify(savedProfile.value));
+
+  modelState.respond = async (_body, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: '已恢复并完成。' } }], usage: { prompt_tokens: 12, completion_tokens: 6 } }));
+  };
+
+  const convLegacyPaused = (await owner.client('/api/management/conversations', 'POST', { scope: 'project:101' })).value.conversation.id;
+  const convLegacyQueued = (await owner.client('/api/management/conversations', 'POST', { scope: 'project:101' })).value.conversation.id;
+  const convTrustedWeb = (await owner.client('/api/management/conversations', 'POST', { scope: 'project:101' })).value.conversation.id;
+  const convChannels = (await owner.client('/api/management/conversations', 'POST', { scope: 'platform' })).value.conversation.id;
+  const convOrphanOnly = (await owner.client('/api/management/conversations', 'POST', { scope: 'project:101' })).value.conversation.id;
+  const convOrphanThenWeb = (await owner.client('/api/management/conversations', 'POST', { scope: 'project:101' })).value.conversation.id;
+
+  const principalId = copyGet(h.store, 'SELECT id FROM principals WHERE user_id=?', owner.id).id;
+  const rev = copyGet(h.store, 'SELECT authorization_revision FROM principals WHERE id=?', principalId).authorization_revision;
+  const base = Date.now() - 20_000;
+  const at = offset => new Date(base + offset * 1000).toISOString();
+
+  await h.store.pg.sql`INSERT INTO management_messages(id,conversation_id,source_message,input,state,authorization_revision,created_at,updated_at,origin_kind) VALUES
+    (${'m-legacy-web-paused'},${convLegacyPaused},${'legacy-web-paused-src'},${JSON.stringify({ source_message: 'legacy-web-paused-src', content: 'LEGACY_WEB_PAUSED_MARKER' })},${'paused'},${rev},${at(1)},${at(1)},${'legacy_unknown'}),
+    (${'m-legacy-web-queued'},${convLegacyQueued},${'legacy-web-queued-src'},${JSON.stringify({ source_message: 'legacy-web-queued-src', content: 'LEGACY_WEB_QUEUED_MARKER' })},${'queued'},${rev},${at(2)},${at(2)},${'legacy_unknown'}),
+    (${'m-trusted-project-queued'},${convTrustedWeb},${'trusted-project-src'},${JSON.stringify({ source_message: 'trusted-project-src', content: 'TRUSTED_PROJECT_MARKER' })},${'queued'},${rev},${at(3)},${at(3)},${'project_private'}),
+    (${'m-feishu-typed'},${convChannels},${'feishu:typed-1'},${JSON.stringify({ source_message: 'feishu:typed-1', content: 'feishu typed' })},${'paused'},${rev},${at(4)},${at(4)},${'feishu_private'}),
+    (${'m-timer-typed'},${convChannels},${'schedule:typed-1'},${JSON.stringify({ source_message: 'schedule:typed-1', content: 'timer typed' })},${'queued'},${rev},${at(5)},${at(5)},${'timer'}),
+    (${'m-sub-typed'},${convChannels},${'event_sub:typed-1'},${JSON.stringify({ source_message: 'event_sub:typed-1', content: 'sub typed' })},${'queued'},${rev},${at(6)},${at(6)},${'event_subscription'}),
+    (${'m-legacy-feishu'},${convChannels},${'feishu:legacy-1'},${JSON.stringify({ source_message: 'feishu:legacy-1', content: 'feishu legacy' })},${'paused'},${rev},${at(7)},${at(7)},${'legacy_unknown'}),
+    (${'m-legacy-timer'},${convChannels},${'schedule:legacy-1'},${JSON.stringify({ source_message: 'schedule:legacy-1', content: 'timer legacy' })},${'queued'},${rev},${at(8)},${at(8)},${'legacy_unknown'}),
+    (${'m-legacy-sub'},${convChannels},${'event_sub:legacy-1'},${JSON.stringify({ source_message: 'event_sub:legacy-1', content: 'sub legacy' })},${'queued'},${rev},${at(9)},${at(9)},${'legacy_unknown'}),
+    (${'m-orphan-only'},${convOrphanOnly},${'orphan-diag-1'},${JSON.stringify({ source_message: 'orphan-diag-1', content: 'ORPHAN_DIAG_MARKER' })},${'paused'},${rev},${at(10)},${at(10)},${'diagnostic'}),
+    (${'m-orphan-blocker'},${convOrphanThenWeb},${'orphan-own-1'},${JSON.stringify({ source_message: 'orphan-own-1', content: 'ORPHAN_OWN_MARKER' })},${'queued'},${rev},${at(11)},${at(11)},${'own_task'}),
+    (${'m-web-behind-orphan'},${convOrphanThenWeb},${'web-after-orphan'},${JSON.stringify({ source_message: 'web-after-orphan', content: 'WEB_BEHIND_ORPHAN_MARKER' })},${'queued'},${rev},${at(12)},${at(12)},${'project_private'})`;
+
+  // Trigger the live server's resumeWeb() via safeShutdown resume notification.
+  safeShutdown.begin({ waitMs: 60_000, by: 'test' });
+  safeShutdown.cancel('test');
+
+  const untilDbState = async (id, expected) => {
+    for (let i = 0; i < 400; i++) {
+      const row = (await h.store.pg.sql`SELECT state, origin_kind FROM management_messages WHERE id=${id}`)[0];
+      if (row?.state === expected) return row;
+      await new Promise(r => setTimeout(r, 20));
+    }
+    const current = (await h.store.pg.sql`SELECT state, origin_kind FROM management_messages WHERE id=${id}`)[0];
+    throw new Error(`message ${id} expected ${expected}, got ${current?.state}`);
+  };
+
+  // 1. Both legacy_unknown web console messages resume and complete while preserving origin_kind='legacy_unknown'.
+  const legacyPausedRow = await untilDbState('m-legacy-web-paused', 'completed');
+  const legacyQueuedRow = await untilDbState('m-legacy-web-queued', 'completed');
+  assert.equal(legacyPausedRow.origin_kind, 'legacy_unknown');
+  assert.equal(legacyQueuedRow.origin_kind, 'legacy_unknown');
+
+  // 2. Trusted project_private message and web message queued behind an orphan both resume and complete.
+  await untilDbState('m-trusted-project-queued', 'completed');
+  await untilDbState('m-web-behind-orphan', 'completed');
+
+  // 3. Unclaimed orphan rows are explicitly settled to interrupted with management_resume_unclaimed, and streamPoll stops reporting active.
+  await untilDbState('m-orphan-only', 'interrupted');
+  await untilDbState('m-orphan-blocker', 'interrupted');
+  for (const [convId, orphanId] of [[convOrphanOnly, 'm-orphan-only'], [convOrphanThenWeb, 'm-orphan-blocker']]) {
+    const events = (await owner.client(`/api/management/conversations/${convId}/events`)).value.events.filter(e => e.message_id === orphanId);
+    assert.ok(events.some(e => e.type === 'error' && e.data?.error === 'management_resume_unclaimed'), `expected management_resume_unclaimed for ${orphanId}`);
+  }
+  const orphanStreamStart = Date.now();
+  const orphanStream = await fetch(`${h.admin}/api/management/conversations/${convOrphanOnly}/events?stream=1`, { headers: { Cookie: owner.client.cookie() } });
+  assert.equal(orphanStream.status, 200);
+  await orphanStream.text();
+  assert.ok(Date.now() - orphanStreamStart < 3000, 'orphan conversation stream exits instead of polling forever');
+
+  // 4. Known async channel rows (both typed and legacy prefixes) remain untouched in paused/queued with zero error events.
+  for (const [id, expectedState] of [
+    ['m-feishu-typed', 'paused'],
+    ['m-timer-typed', 'queued'],
+    ['m-sub-typed', 'queued'],
+    ['m-legacy-feishu', 'paused'],
+    ['m-legacy-timer', 'queued'],
+    ['m-legacy-sub', 'queued'],
+  ]) {
+    const [row] = await h.store.pg.sql`SELECT state FROM management_messages WHERE id=${id}`;
+    assert.equal(row.state, expectedState, `channel message ${id} must remain ${expectedState}`);
+    const errs = await h.store.pg.sql`SELECT 1 FROM management_events WHERE message_id=${id} AND type='error'`;
+    assert.equal(errs.length, 0, `channel message ${id} must not receive an error event`);
+  }
+
+  // 5. Profile eligibility boundary: legacy_unknown resumed turns NEVER receive user profile presentation or private text,
+  //    whereas the server-recorded project_private turn DOES receive the configured English/concise profile.
+  const requestFor = marker => requests.find(req => JSON.stringify(req.messages).includes(marker));
+  const legacyPausedReq = requestFor('LEGACY_WEB_PAUSED_MARKER');
+  const legacyQueuedReq = requestFor('LEGACY_WEB_QUEUED_MARKER');
+  const trustedReq = requestFor('TRUSTED_PROJECT_MARKER');
+  assert.ok(legacyPausedReq && legacyQueuedReq && trustedReq, 'expected model requests for legacy and trusted turns');
+  for (const [label, req] of [['legacy_paused', legacyPausedReq], ['legacy_queued', legacyQueuedReq]]) {
+    const serialized = JSON.stringify(req.messages);
+    assert.match(req.messages[0].content, /Reply in Simplified Chinese \(zh-CN\)\./, `${label} must keep default zh-CN presentation`);
+    assert.doesNotMatch(req.messages[0].content, /Reply in English\./, `${label} must not inherit profile language`);
+    assert.equal(serialized.includes('SecretProfileAlias'), false, `${label} must not inject profile address`);
+    assert.equal(serialized.includes('SecretProfileBackground'), false, `${label} must not inject profile background`);
+    assert.equal(serialized.includes('private_presentation_context'), false, `${label} must not inject private_presentation_context`);
+  }
+  assert.match(trustedReq.messages[0].content, /Reply in English\./, 'project_private turn must still receive profile language');
+  assert.match(trustedReq.messages[0].content, /concise/, 'project_private turn must still receive profile detail');
+  assert.ok(JSON.stringify(trustedReq.messages).includes('SecretProfileAlias'), 'project_private turn must still inject private_presentation_context');
+});

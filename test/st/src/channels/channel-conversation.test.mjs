@@ -481,3 +481,47 @@ test('a timer message sent while paused is not kept: its turn starts and runs to
   assert.equal(copyGet(f.h.store, 'SELECT state FROM management_messages WHERE id=?', sent.id).state, 'completed');
   assert.equal(copyGet(f.h.store, "SELECT count(*) n FROM management_messages WHERE state IN ('paused','queued')").n, 0);
 });
+
+test('stopping a paused private-chat turn releases merged turn inputs instead of stranding them', async t => {
+  const { safeShutdown } = await import('../../../../dist/maintenance/safe-shutdown.js');
+  t.after(() => safeShutdown.reset());
+  const f = await channelFixture(t);
+  let releaseTool;
+  const toolGate = new Promise(resolve => { releaseTool = resolve; });
+  let step = 0;
+  f.modelState.respond = async (_body, res) => {
+    step++;
+    if (step === 1) {
+      safeShutdown.begin({ waitMs: 60_000, by: 'test' });
+      await toolGate;
+      return respond(res, 'management_query', { operation: 'get_task', target: { project_id: '101', task_id: 'blocked' }, arguments: {} });
+    }
+    return say(res, '已处理释放后的后续私聊消息。');
+  };
+
+  const first = await post(f.h, f.id, envelope('先查一下 blocked 任务'));
+  const firstInbox = first.value.operation_id;
+  await until(async () => step === 1 && (await managementOutcome(f.h, firstInbox))?.message === 'running');
+
+  // A follow-up arrives while the first turn is running and merges into its channel_turn_inputs.
+  const follow = await post(f.h, f.id, envelope('顺便再查一下状态'));
+  const followInbox = follow.value.operation_id;
+  await until(async () => (await channelGet(f.h.store, 'SELECT state FROM channel_inbox WHERE id=?', followInbox))?.state, s => s === 'merged');
+
+  // Let the first turn pause at its next model request (keeping the merged input while paused).
+  releaseTool();
+  await until(async () => managementOutcome(f.h, firstInbox), outcome => outcome?.message === 'paused');
+  assert.equal((await channelGet(f.h.store, 'SELECT state FROM channel_inbox WHERE id=?', followInbox)).state, 'merged');
+
+  // Stopping the paused turn transitions it to stopped and releases the merged follow-up back to queued.
+  const inboxRow = await channelGet(f.h.store, 'SELECT conversation_id, message_id FROM channel_inbox WHERE id=?', firstInbox);
+  const actor = resolvePrincipalActor(f.h.store, f.principal, null, undefined, 'web');
+  const stopped = await f.service.management.stop(actor, String(inboxRow.conversation_id), String(inboxRow.message_id));
+  assert.equal(stopped.state, 'stopped');
+  assert.equal((await channelGet(f.h.store, 'SELECT state FROM channel_inbox WHERE id=?', followInbox)).state, 'queued');
+
+  // Lifting safe shutdown lets the released follow-up run and complete on its own.
+  safeShutdown.cancel('test');
+  const followDone = await finished(f.h, followInbox);
+  assert.equal(followDone.state, 'completed', followDone.error);
+});

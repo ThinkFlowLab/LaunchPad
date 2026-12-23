@@ -112,6 +112,7 @@ export class ManagementAgent {
   profileEligible?:(actor:ActorContext,conversation:string,input:Json,originKind:string)=>boolean|Promise<boolean>;
   incomingMessages?:(actor:ActorContext,conversation:string,input:Json,id:string)=>TurnMessages|undefined|Promise<TurnMessages|undefined>;
   incomingHistory?:(message:string)=>Json[]|Promise<Json[]>;
+  incomingRelease?:(message:string)=>void|Promise<void>;
   mediaTurn?:(actor:ActorContext,conversation:string,input:Json,computers:MediaComputer|undefined,guard:()=>void,imageInput?:()=>boolean)=>MediaTurn|undefined|Promise<MediaTurn|undefined>;
   // Queues a progress message (#435) to the transport that started an interactive turn (a private chat) and returns its
   // outbox id; it throws when that source no longer allows sending. Console conversations only show it in their event
@@ -607,8 +608,13 @@ export class ManagementAgent {
     if(safeShutdown.pausing||this.store.isClosed)return;
     for(const row of await this.store.pg.sql`SELECT m.id,m.conversation_id,m.source_message,m.origin_kind,c.principal_id,c.tenant_id FROM management_messages m
       JOIN management_conversations c ON c.id=m.conversation_id AND c.deleted_at IS NULL WHERE m.state IN ('paused','queued') ORDER BY m.created_at,m.seq`){
-      // Only server-recorded web/project console origins resume as web; forged source prefixes or timers/chats never do.
-      if(!['web_private','project_private'].includes(String(row.origin_kind)))continue;
+      if(safeShutdown.pausing||this.store.isClosed)return;
+      const disposition=classifyManagementResumeOrigin(row.origin_kind,row.source_message);
+      if(disposition==='defer_channel')continue;
+      if(disposition==='unclaimed'){
+        await this.finish(String(row.id),'interrupted',['error',{error:'management_resume_unclaimed'}],['paused','queued']);
+        continue;
+      }
       try{await this.resume(resolvePrincipalActor(this.store,String(row.principal_id),String(row.tenant_id),undefined,'web'),String(row.conversation_id),String(row.id));}
       catch(error){await this.finish(String(row.id),'interrupted',['error',{error:(error as any)?.code??'management_resume_failed'}],['paused','queued']);}
     }
@@ -652,8 +658,17 @@ export class ManagementAgent {
     await this.conversation(actor,conversation);
     const sql=this.store.pg.sql;
     if(!(await sql`SELECT 1 FROM management_messages WHERE id=${message} AND conversation_id=${conversation}`).length)fail(404,'message_not_found');
-    if(await this.end(message,'stopped',['stopped',{notice:'已停止后续调用；已提交的命令保留确认记录，不撤销或重复执行。'}],['pending','running'])){
-      this.active.get(message)?.controller.abort();sshAccess.reconcile();secretAccess.reconcile();
+    if(await this.end(message,'stopped',['stopped',{notice:'已停止后续调用；已提交的命令保留确认记录，不撤销或重复执行。'}],['pending','running','paused','queued'])){
+      const active=this.active.get(message);
+      active?.controller.abort();
+      sshAccess.reconcile();secretAccess.reconcile();
+      if(!active){
+        if(this.incomingRelease)await Promise.resolve(this.incomingRelease(message)).catch(error=>console.error('[management] turn inputs release failed:',error));
+        if(!safeShutdown.pausing){
+          const hasWaiting=(await sql`SELECT 1 FROM management_messages WHERE conversation_id=${conversation} AND state IN ('paused','queued') LIMIT 1`).length>0;
+          if(hasWaiting)queueMicrotask(()=>void this.resumeWeb().catch(()=>{}));
+        }
+      }
     }return {id:message,state:(await sql`SELECT state FROM management_messages WHERE id=${message}`)[0]!.state};
   }
   private async run(base:ActorContext,actor:ActorContext,id:string,conversation:string,input:Json,signal:AbortSignal,timer=false,resumed=false,eventSubscription=false,eventScriptAssist?:(args:Json)=>Promise<Json>):Promise<void>{
@@ -1209,6 +1224,23 @@ export class ManagementAgent {
 export function messageSourceKind(source:unknown):'web_console'|'feishu_private_chat'|'timer'|'event_subscription'{
   const value=String(source??'');
   return value.startsWith('feishu:')?'feishu_private_chat':value.startsWith('schedule:')?'timer':value.startsWith('event_sub:')?'event_subscription':'web_console';
+}
+export type ManagementResumeDisposition = 'resume_web' | 'defer_channel' | 'unclaimed';
+/**
+ * Decides how `ManagementAgent.resumeWeb()` handles a paused/queued management message:
+ * - Server-recorded web/project origins (`web_private`/`project_private`) resume as web.
+ * - Pre-upgrade `legacy_unknown` rows with a web console source resume as web while keeping `origin_kind = 'legacy_unknown'`
+ *   so private user profile eligibility stays restricted to server-recorded origins.
+ * - Known async channel origins (`feishu_private`/`timer`/`event_subscription`, or `legacy_unknown` with `feishu:`/`schedule:`/`event_sub:` prefixes)
+ *   are left untouched for their own channel recovery path.
+ * - Any other orphan `origin_kind` is unclaimed and explicitly settled to `interrupted`.
+ */
+export function classifyManagementResumeOrigin(originKind:unknown,sourceMessage:unknown):ManagementResumeDisposition{
+  const origin=originKind==null?'legacy_unknown':String(originKind);
+  if(origin==='web_private'||origin==='project_private')return 'resume_web';
+  if(origin==='feishu_private'||origin==='timer'||origin==='event_subscription')return 'defer_channel';
+  if(origin==='legacy_unknown')return messageSourceKind(sourceMessage)==='web_console'?'resume_web':'defer_channel';
+  return 'unclaimed';
 }
 /**
  * Compacts streaming `text` deltas per message for paged history reads (#1489):
