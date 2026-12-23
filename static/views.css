@@ -1141,7 +1141,7 @@ button.danger{background:#a02b31;border-color:#a02b31;color:#fff}
   border-left: 3px solid var(--color-brand);
   font-size: var(--font-size-label);
 }
-".role-run-conclusion p { margin: 0; overflow-wrap: anywhere; }
+.role-run-conclusion p { margin: 0; overflow-wrap: anywhere; }
 .role-run-conclusion p + p { margin-top: 4px; }
 .role-run-findings { margin: 6px 0 0; padding-left: 18px; color: #78350f; }
 .role-run-io { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
