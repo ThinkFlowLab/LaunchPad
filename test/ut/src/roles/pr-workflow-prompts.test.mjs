@@ -17,6 +17,7 @@ import { pushBotBranchTool } from '../../../../dist/github/git-push.js';
 import { nominationSchema } from '../../../../dist/roles/catalog.js';
 import { developmentContinuationContext } from '../../../../dist/review/continuation.js';
 import { milestoneTool } from '../../../../dist/review/progress.js';
+import { workspaceProfile } from '../../../../dist/agent/profiles.js';
 
 const issueDevPrompt = readFileSync(new URL('../../../../docs/prompts/issue-development.md', import.meta.url), 'utf8');
 const managerDispatchPrompt = readFileSync(new URL('../../../../docs/prompts/manager-dispatch.md', import.meta.url), 'utf8');
@@ -391,4 +392,37 @@ test('thin prompt bases wire living project cognition, typed issue review routin
       assert.match(text, pattern, `${label} missing cognition/scenario contract: ${pattern}`);
     }
   }
+});
+
+test('high-signal PR and Issue review prompts enforce must-fix threshold and ban 5-section boilerplate (#290)', () => {
+  const flat = text => text.replace(/\s+/g, ' ');
+  const prReviewPrompt = readFileSync(new URL('../../../../docs/prompts/pr-review.md', import.meta.url), 'utf8');
+  const issueReviewPrompt = readFileSync(new URL('../../../../docs/prompts/issue-review.md', import.meta.url), 'utf8');
+  assert.ok(Buffer.byteLength(prReviewPrompt, 'utf8') <= 16384, 'pr-review.md must stay <= 16384 bytes');
+  assert.ok(Buffer.byteLength(issueReviewPrompt, 'utf8') <= 16384, 'issue-review.md must stay <= 16384 bytes');
+
+  for (const [label, content] of [
+    ['docs/prompts/pr-review.md', prReviewPrompt],
+    ['pool.reviewer', rolePrompts.reviewer],
+  ]) {
+    const normalized = flat(content);
+    assert.match(normalized, /must-fix/i, `${label}: must focus on must-fix defects`);
+    assert.match(normalized, /Do not report.*hardening gaps/i, `${label}: must reject defensive hardening-gap nits`);
+    assert.match(normalized, /suggestion.*low|low.*suggestion/i, `${label}: must forbid routine suggestion/low comments`);
+    assert.match(normalized, /2-4 direct sentences/i, `${label}: must require concise 2-4 sentence findings`);
+    assert.match(normalized, /Where \/ Problem \/ Conditions \/ Impact \/ Fix/i, `${label}: must explicitly ban the 5-section boilerplate`);
+    assert.doesNotMatch(content, /- \*\*Where:\*\*/i, `${label}: must not prescribe the old - **Where:** template`);
+    assert.match(normalized, /empty (?:`?findings`? )?list.*1-2/i, `${label}: must instruct brief 1-2 sentence clean PR pass`);
+  }
+  assert.doesNotMatch(flat(prReviewPrompt), /worth knowing, not worth another round/i);
+  assert.doesNotMatch(flat(prReviewPrompt), /`low`, `medium`, or `high`/i);
+  assert.doesNotMatch(flat(prReviewPrompt), /non-blocking \(`actionable: false`\) finding/i, 'blocking human-decision findings must not be contradicted as actionable: false');
+  assert.match(flat(prReviewPrompt), /human decision.*`actionable: true`/i);
+  for (const kind of ['review.pr', 'review.issue']) {
+    const profileSystem = flat(workspaceProfile(kind, {}).system);
+    assert.doesNotMatch(profileSystem, /severity \(low, medium, high\)/i, `workspaceProfile(${kind}) must not advertise low severity`);
+    assert.match(profileSystem, /medium or high; do not report low-severity nits/i, `workspaceProfile(${kind}) must align with medium/high threshold`);
+  }
+  assert.match(flat(issueReviewPrompt), /do not split minor observations into a pile of low-value `discussion` findings|rather than splitting every minor observation into separate low-value entries/i);
+  assert.match(flat(issueReviewPrompt), /single collapsible section without nested details/i);
 });

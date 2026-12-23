@@ -14,8 +14,8 @@
 | 文件 | 作用 |
 | --- | --- |
 | [`labels.md`](labels.md) | 分类标签选择规则（只选仓库已有标签、不建新标签、分类不等于授权） |
-| [`issue-review.md`](issue-review.md) | Issue 检视薄底座：读取 `../notes/` 项目活认知（遇 `ref:` 读仓内文档）、先判 Issue 类型（特性/缺陷/重构/简单问答）再按需加载内置 Skill（`issue-feature-review`、`issue-bug-triage`、`scenario-acceptance-and-refactor`、`project-cognition`，未绑定时按底座精简要点优雅降级）、认领判断与 `post_review`/`finish_review` 结论 |
-| [`pr-review.md`](pr-review.md) | PR 检视流程：串联 `../notes/` 项目活认知与关联 Issue 收敛的用户场景、按 `scenario-acceptance-and-refactor` 核查端到端体验/5 秒首屏自明（认知税）/相邻底线、一轮报全、UI 截图防伪与视觉缺陷复核、动态 `ref:` 退让清旧、复审收敛与 `COMMENT` 输出边界 |
+| [`issue-review.md`](issue-review.md) | Issue 检视薄底座：读取 `../notes/` 项目活认知（遇 `ref:` 读仓内文档）、先判 Issue 类型（特性/缺陷/重构/简单问答）再按需加载内置 Skill（`issue-feature-review`、`issue-bug-triage`、`scenario-acceptance-and-refactor`、`project-cognition`，未绑定时按底座精简要点优雅降级）、高信噪比精简要点与单层折叠依据、认领判断与 `post_review`/`finish_review` 结论 |
+| [`pr-review.md`](pr-review.md) | PR 检视流程：串联 `../notes/` 项目活认知与关联 Issue 收敛的用户场景、按 `scenario-acceptance-and-refactor` 核查端到端体验/5 秒首屏自明（认知税）/相邻底线、高信噪比 `must-fix` 门槛与 2–4 句简洁正文、UI 截图防伪与视觉缺陷复核、动态 `ref:` 退让清旧、复审收敛与 `COMMENT` 输出边界 |
 | [`issue-development.md`](issue-development.md) | Issue 开发资格、范围、里程碑回报、串联项目活认知与 Issue 用户场景（`scenario-acceptance-and-refactor` / `project-cognition` 动态退让清旧）、UI 视觉证据真实性红线与 PR 说明规范 |
 | [`release-observe.md`](release-observe.md) | 发版本 CI 观察提示词 |
 | [`manager-dispatch.md`](manager-dispatch.md) | 默认 Manager 分派提示词（按六大场景分章，每章含 Mermaid 流程图与边界准则，见[角色配置与规则](../features/roles-and-rules.md#3-manager-流程提示词与常设规则)） |

@@ -104,18 +104,21 @@ test('review publication masks only credential spans in both the summary and inl
   }
 });
 
-test('needs a person are named first and listed last; later reviews edit the first summary comment and resolve fixed threads', async t => {
+test('needs a person are named once at the top without a repeated closing list; later reviews edit the first summary comment and resolve fixed threads', async t => {
   const f = await fixture(t);
   // The first review: an inline finding and one a maintainer has to decide.
   await f.review('a', { summary: '检视了解析器改动，发现两个问题。', findings: [inlineFinding, decision] });
   assert.equal(f.state.comments.length, 1);
   const first = f.state.comments[0].body, [top] = first.split('\n\n');
-  assert.equal(top, '> [!IMPORTANT]\n> 需要人工处理 1 项：决定旧解析器是否保留为回退路径。汇总见文末。');
+  assert.equal(top, '> [!IMPORTANT]\n> 需要人工处理 1 项：决定旧解析器是否保留为回退路径。');
+  assert.ok(!first.includes('汇总见文末'), first);
+  assert.ok(!first.includes('### 需要人工处理'), first);
+  assert.ok(first.indexOf('检视了解析器改动，发现两个问题。') < first.indexOf('<details open>'), first);
   // Items that end in their own punctuation run together in the alert without it.
   assert.match(summaryComment({ language: 'zh', overview: 'o', discussion: [], coverage: 'c', resolved: [], human: [{ text: '确认比例。' }, { text: '确认叠加规则；' }] }),
-    /^> \[!IMPORTANT\]\n> 需要人工处理 2 项：确认比例；确认叠加规则。汇总见文末。/);
+    /^> \[!IMPORTANT\]\n> 需要人工处理 2 项：确认比例；确认叠加规则。\n\no/);
   assert.match(first, /\*\*\[需要人工处理\]\*\* Whether the old parser stays/);
-  assert.match(first, /### 需要人工处理（1 项）\n\n1\. 决定旧解析器是否保留为回退路径\n\n<!-- dept-bot:[a-f0-9]+ -->$/);
+  assert.match(first, /Coverage: all files\n\n<!-- dept-bot:[a-f0-9]+ -->$/);
   assert.ok(!first.includes('第 1 次检视'));
 
   // The author pushes a fix and replies; the second review edits the same comment, names whom it answers and resolves the thread.
@@ -170,7 +173,8 @@ test('a finding that is an earlier inline comment still applying is not posted a
   assert.ok(body.includes('待处理问题（1）'), body);
   assert.ok(body.includes('上轮遗留'), body);
   assert.ok(body.includes(`[决定边界是否包含 10](${earlier.html_url})`), body);
-  assert.ok(body.includes(`1. 决定边界是否包含 10（[行内意见](${earlier.html_url})）`), body);
+  assert.ok(body.includes(`需要人工处理 1 项：决定边界是否包含 10（[行内意见](${earlier.html_url})）。`), body);
+  assert.ok(!body.includes('### 需要人工处理'), body);
   assert.ok(!body.includes('Off by one'), 'the finding stays in its inline comment');
   // A comment that is not the bot's is posted as a new inline comment instead.
   f.state.reviewComments.push({ ...earlier, id: 700, user: { id: 5 } });
@@ -222,8 +226,8 @@ test('the summary comment speaks the review language; findings validate their ne
   assert.deepEqual([reviewLanguage('zh', 'x'), reviewLanguage('en', '中文'), reviewLanguage('auto', '修复已确认'), reviewLanguage('auto', 'Looks good')], ['zh', 'en', 'zh', 'en']);
   const body = summaryComment({ language: 'en', overview: 'Looks good.', discussion: [], coverage: 'Reviewed commit: x', resolved: [],
     human: [{ text: 'Decide whether the old parser stays', url: 'https://github.invalid/r/1' }, { text: 'Grant the App the workflows permission' }] });
-  assert.equal(body, '> [!IMPORTANT]\n> Needs a person (2): Decide whether the old parser stays; Grant the App the workflows permission. Summary at the end.\n\nLooks good.\n\nReviewed commit: x'
-    + '\n\n### Needs a person (2)\n\n1. Decide whether the old parser stays ([inline comment](https://github.invalid/r/1))\n2. Grant the App the workflows permission');
+  assert.equal(body, '> [!IMPORTANT]\n> Needs a person (2): Decide whether the old parser stays ([inline comment](https://github.invalid/r/1)); Grant the App the workflows permission.\n\nLooks good.\n\nReviewed commit: x');
+  assert.ok(!body.includes('Summary at the end') && !body.includes('### Needs a person'));
   // Nothing for a person: no alert and no closing list.
   assert.equal(summaryComment({ language: 'zh', overview: '没有问题。', discussion: [], coverage: 'c', resolved: [], human: [] }), '没有问题。\n\nc');
   const valid = { summary: 's', findings: [], requires_code_change: false, issue_requests_code: false, clarification_required: false, implementation_goal: '', request_quote: '' };
@@ -268,8 +272,13 @@ test('what a person must do keeps identifiers as written: underscores and code s
   ] }, new Map());
   assert.deepEqual(items.map(item => item.text), ['Decide whether total_value should skip SKUs missing from prices', 'Decide whether `low_stock` and `__init__.py` change',
     '[Needs a person] Decide on `max_revisions`', 'Confirm the release checklist']);
-  // The alert's short form closes a code span the length limit cuts, so the rest of the comment is not swallowed into it.
-  const body = summaryComment({ language: 'en', overview: 'o', discussion: [], coverage: 'c', resolved: [], human: [{ text: 'Decide ' + 'x'.repeat(100) + ' `a_very_long_identifier_name` now' }] });
+  // The alert keeps full behavior_changes lists even beyond 500 chars and still closes a code span cut on ordinary items.
+  const manyBehaviorFiles = Array.from({ length: 18 }, (_, i) => `.agents/skills/skill-${i}/SKILL.md`);
+  const behaviorHuman = humanItems('en', { findings: [], behavior_changes: manyBehaviorFiles }, new Map());
+  assert.ok(behaviorHuman[0].text.length > 500, 'fixture must exceed 500 chars');
+  const behaviorSummary = summaryComment({ language: 'en', overview: 'o', discussion: [], coverage: 'c', resolved: [], human: behaviorHuman });
+  for (const file of manyBehaviorFiles) assert.ok(behaviorSummary.includes(file), `behavior_changes file must not be truncated: ${file}`);
+  const body = summaryComment({ language: 'en', overview: 'o', discussion: [], coverage: 'c', resolved: [], human: [{ text: 'Decide ' + 'x'.repeat(490) + ' `a_very_long_identifier_name` now' }] });
   const alert = body.split('\n')[1];
   assert.equal((alert.match(/`/g) || []).length % 2, 0);
   assert.match(alert, /`…/);
@@ -328,7 +337,8 @@ test('inline review comment links map by exact finding marker id, not a prefix o
   const body = f.state.comments[0].body;
   assert.ok(body.includes(`\`high\` **[First issue](${firstComment.html_url})** · new this round`), body);
   assert.ok(body.includes(`\`medium\` **[Tenth issue](${tenthComment.html_url})** · new this round`), body);
-  assert.ok(body.includes(`1. Handle first issue ([inline comment](${firstComment.html_url}))`), body);
+  assert.ok(body.includes(`Needs a person (1): Handle first issue ([inline comment](${firstComment.html_url})).`), body);
+  assert.ok(!body.includes('### Needs a person'), body);
 });
 
 test('two findings referring to the same earlier inline comment count once in pending (#81)', async t => {
@@ -408,17 +418,22 @@ test('Issue summary replies show conclusion, brief, auto-development and human g
   assert.match(direct, /^\*\*自动开发状态\*\*：无需改代码/);
   assert.match(direct, /\*\*建议下一步\*\*：无需改代码。/);
   assert.match(direct, /<details>\n<summary><strong>已确认依据（1）<\/strong><\/summary>/);
+  assert.equal((direct.match(/<details/g) || []).length, 1, 'Issue confirmed basis uses a single <details> layer without nested details');
+  assert.ok(!direct.includes('<summary>详情</summary>'), direct);
   assert.ok(!direct.includes('待补充') && !direct.includes('<details open>'));
   const missing = summaryComment({ ...base, conclusion: 'needs_information', overview: '目前只能确认窄屏下可能遮挡按钮。', recommendation: '请补充窗口宽度后重新检视。',
     human: [{ text: '补充复现输入' }], humanDecision: { kind: 'missing_info', question: '出现遮挡时窗口宽度是多少像素？', missing_items: ['窗口宽度'] },
     pending: [{ id: 'f1', body: '请补充复现输入', requires_human_decision: true, human_action: '补充复现输入' }, { id: 'f2', title: '两列内容相互挤压', body: '已确认。' }] });
   assert.match(missing, /^\*\*自动开发状态\*\*：暂不可开发（需补充信息）/);
-  assert.match(missing, /> \[!IMPORTANT\]\n> 需要人工处理 1 项：补充复现输入/);
+  assert.match(missing, /> \[!IMPORTANT\]\n> 需要人工处理 1 项：补充复现输入。/);
+  assert.ok(!missing.includes('汇总见文末') && !missing.includes('### 需要人工处理'), missing);
   assert.ok(missing.includes('出现遮挡时窗口宽度是多少像素？'));
   assert.ok(missing.indexOf('出现遮挡时窗口宽度是多少像素？') < missing.indexOf('<details open>'), 'key question is visible without expanding');
   assert.ok(missing.indexOf('请补充窗口宽度后重新检视。') < missing.indexOf('<details open>'), 'next step is visible without expanding');
   assert.match(missing, /<details open>\n<summary><strong>待补充（2）<\/strong><\/summary>[\s\S]*窗口宽度[\s\S]*补充复现输入/);
   assert.match(missing, /<details>\n<summary><strong>已确认依据（1）<\/strong><\/summary>[\s\S]*两列内容相互挤压/);
+  assert.equal((missing.match(/<details/g) || []).length, 2, 'Issue missing and confirmed sections never nest inner <details>');
+  assert.ok(!missing.includes('<summary>详情</summary>'), missing);
   const deduped = summaryComment({ ...base, conclusion: 'needs_information', overview: '需要补充窗口宽度。', recommendation: '请补充窗口宽度。',
     human: [{ text: '补充窗口宽度' }], humanDecision: { kind: 'missing_info', question: '窗口宽度是多少？', missing_items: ['窗口宽度？'] },
     pending: [{ id: 'f1', title: '窗口宽度', body: '请补充出现遮挡时的窗口宽度。', requires_human_decision: true, human_action: '补充窗口宽度' }] });
@@ -460,6 +475,8 @@ test('Issue summary replies show conclusion, brief, auto-development and human g
   assert.ok(decision.includes('Pick option A or B.'));
   assert.match(decision, /Confirmed basis \(3\)/);
   assert.match(decision, /A\. Keep fallback \(Recommended\)/);
+  assert.equal((decision.match(/<details/g) || []).length, 1, 'Issue decision basis uses a single <details> layer');
+  assert.ok(!decision.includes('<summary>Details</summary>') && !decision.includes('### Needs a person') && !decision.includes('Summary at the end'), decision);
   const zhDecision = summaryComment({ ...base, conclusion: 'human_decision_required', overview: '旧解析器是否保留需要决定。', recommendation: '建议保留回退路径。',
     human: [{ text: '决定是否保留旧解析器' }], humanDecision: { kind: 'decision', question: '旧解析器是否保留为回退路径？',
       options: [{ id: 'A', title: '保留回退路径', pros: '兼容现有调用方', cons: '测试矩阵翻倍', recommended: true }, { id: 'B', title: '移除回退路径' }] } });

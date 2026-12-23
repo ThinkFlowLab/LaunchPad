@@ -237,7 +237,7 @@ export class Publisher {
     const count=await this.earlierReviews(objectNumber),conclusion=!pr&&typeof result.conclusion==='string'?result.conclusion:null;
     // A card already posted in the summary comment must not disappear on a transient read failure: fail the publication to retry instead.
     const progressCards=pr?await readPrProgressCards(this.store,String(this.task.repository_id),objectNumber):[];
-    const semanticSha=sha(JSON.stringify({language,kind:pr?'pr':'issue',conclusion,recommendation,humanDecision,overview:text.overview,discussion:text.discussion,coverage,human,resolved,pending,skipped,walkthrough,compliance,deliverySummary,progressCards,sha:result.reviewed_sha}));
+    const semanticSha=sha(JSON.stringify({layout:2,language,kind:pr?'pr':'issue',conclusion,recommendation,humanDecision,overview:text.overview,discussion:text.discussion,coverage,human,resolved,pending,skipped,walkthrough,compliance,deliverySummary,progressCards,sha:result.reviewed_sha}));
     const skipUnchanged=!inline.length&&!resolved.length&&!options.trigger?.actor;
     const body=summaryComment({language,kind:pr?'pr':'issue',conclusion,
       overview:text.overview,discussion:text.discussion,coverage,human,resolved,pending,skipped,humanDecision,recommendation,

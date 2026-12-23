@@ -135,11 +135,11 @@ test('existing review summary and Issue progress comments append the same delive
   assert.ok(zh.includes(plain.split('\n\n')[0]));
   assert.match(zh, /\*\*交付摘要\*\*/);
   assert.match(zh, /\*\*改动意图\*\*：实现交付摘要/);
-  assert.match(zh, /原有概览/);
+  assert.ok(zh.indexOf('原有概览') < zh.indexOf('**交付摘要**'));
   const en = summaryComment({ ...base, language: 'en', overview: 'Original overview', deliverySummary: summary.delivery_summary });
   assert.match(en, /\*\*Delivery summary\*\*/);
   assert.match(en, /\*\*Change intent\*\*: 实现交付摘要/);
-  assert.match(en, /Original overview/);
+  assert.ok(en.indexOf('Original overview') < en.indexOf('**Delivery summary**'));
 
   const row = { task_id: 't-comment', repository_id: '101', number: 49, language: 'zh', milestones: '{}', body_sha: null, comment_id: null, posting: 0, final: 0, pending: 0, failures: 0, next_at: 0, created_at: '2026-12-19T06:30:00Z', updated_at: '2026-12-19T06:30:00Z', label: null, label_on: 0, needs_human_label: null, needs_human_on: 0, settled_status: null, error: null, seq: 1 };
   const task = { id: 't-comment', status: 'completed', result: JSON.stringify({ summary: '完成', pr_number: 42, pr_url: 'https://github.com/o/r/pull/42' }), input: '{}' };

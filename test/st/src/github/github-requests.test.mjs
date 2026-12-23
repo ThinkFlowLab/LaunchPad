@@ -161,10 +161,13 @@ test('a medium/large PR review publishes a logical walkthrough and linked Issue 
   assert.equal(task.status, 'succeeded', task.error_code);
   assert.equal(f.comments.length, 1);
   const body = f.comments[0].body;
-  assert.ok(body.indexOf('**改动导读**') < body.indexOf('已完成检视。'));
+  assert.ok(body.indexOf('已完成检视。') < body.indexOf('Issue #5 需求对照（1 项疑似遗漏，1/2 已覆盖）'), body);
+  assert.ok(body.indexOf('Issue #5 需求对照（1 项疑似遗漏，1/2 已覆盖）') < body.indexOf('改动导读（2 层）'), body);
+  assert.match(body, /<details open>\n<summary><strong>Issue #5 需求对照（1 项疑似遗漏，1\/2 已覆盖）<\/strong><\/summary>/);
+  assert.match(body, /<details>\n<summary><strong>改动导读（2 层）<\/strong><\/summary>/);
   assert.ok(body.indexOf('**计费逻辑**') < body.indexOf('**模块接线**'));
   assert.match(body, /\*\*影响面\*\*：影响现有结账总额计算/);
-  assert.match(body, /\*\*Issue #5 需求对照\*\*/);
+  assert.ok(body.indexOf('疑似遗漏：补充选项文档') < body.indexOf('已覆盖：应用新折扣（a.js 的折扣计算）'), body);
   assert.match(body, /已覆盖：应用新折扣（a\.js 的折扣计算）/);
   assert.match(body, /疑似遗漏：补充选项文档/);
   const input = JSON.parse(task.input);

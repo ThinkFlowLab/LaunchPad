@@ -110,27 +110,57 @@ test('validateReviewDelivery requires compliance for loaded linked Issues', () =
   assert.equal(issueTarget.ok, false);
 });
 
-test('summaryComment renders walkthrough in model order and compliance before the overview', () => {
+test('summaryComment puts overview first, collapses walkthrough and fully covered compliance, and expands compliance with missing items', () => {
   const reordered = {
     layers: [walkthrough.layers[1], walkthrough.layers[0]],
     impact: walkthrough.impact,
   };
+  const allCoveredCompliance = [{
+    issue_number: 6,
+    requirements: [
+      { requirement: 'Keep API shape', status: 'covered', evidence: 'src/f1.js' },
+      { requirement: 'Update tests', status: 'covered', evidence: 'test/f1.test.mjs' },
+    ],
+  }];
   const body = summaryComment({
     language: 'zh', kind: 'pr', overview: '总体结论。', discussion: [], coverage: 'Coverage: 10 files', resolved: [], human: [],
-    walkthrough: reordered, compliance,
+    pending: [{ id: 'F1', title: '空指针异常', severity: 'high', actionable: true, status: 'new', url: 'https://github.invalid/pull/7#discussion_r1' }],
+    walkthrough: reordered, compliance: [...compliance, ...allCoveredCompliance],
   });
-  assert.ok(body.indexOf('**改动导读**') < body.indexOf('总体结论。'));
+  // First screen: overview -> pending -> expanded missing compliance -> collapsed walkthrough -> collapsed covered compliance.
+  assert.ok(body.indexOf('总体结论。') < body.indexOf('待处理问题（1）'), body);
+  assert.ok(body.indexOf('待处理问题（1）') < body.indexOf('Issue #5 需求对照（1 项疑似遗漏，1/2 已覆盖）'), body);
+  assert.ok(body.indexOf('Issue #5 需求对照（1 项疑似遗漏，1/2 已覆盖）') < body.indexOf('改动导读（2 层）'), body);
+  assert.ok(body.indexOf('改动导读（2 层）') < body.indexOf('Issue #6 需求对照（2/2 已覆盖）'), body);
+  assert.match(body, /<details open>\n<summary><strong>Issue #5 需求对照（1 项疑似遗漏，1\/2 已覆盖）<\/strong><\/summary>/);
+  assert.match(body, /<details>\n<summary><strong>改动导读（2 层）<\/strong><\/summary>/);
+  assert.match(body, /<details>\n<summary><strong>Issue #6 需求对照（2\/2 已覆盖）<\/strong><\/summary>/);
+  assert.ok(body.indexOf('疑似遗漏：Document the new option') < body.indexOf('已覆盖：Apply the new discount'), 'missing requirements surface first inside expanded compliance');
   assert.ok(body.indexOf('**HTTP surface**') < body.indexOf('**Domain logic**'));
   assert.match(body, /\*\*影响面\*\*：Changes checkout totals/);
-  assert.match(body, /\*\*Issue #5 需求对照\*\*/);
   assert.match(body, /已覆盖：Apply the new discount（pricing rule at src\/f0\.js）/);
   assert.match(body, /疑似遗漏：Document the new option/);
 
+  // Fully covered PR has no <details open> at all: overview sits directly on top with collapsed walkthrough & compliance.
+  const cleanCovered = summaryComment({
+    language: 'zh', kind: 'pr', overview: '未发现阻塞问题。', discussion: [], coverage: 'Coverage: 10 files', resolved: [], human: [],
+    walkthrough: reordered, compliance: allCoveredCompliance,
+  });
+  assert.ok(!cleanCovered.includes('<details open>'), cleanCovered);
+  assert.ok(cleanCovered.indexOf('未发现阻塞问题。') < cleanCovered.indexOf('<details>'), cleanCovered);
+  assert.match(cleanCovered, /<details>\n<summary><strong>改动导读（2 层）<\/strong><\/summary>/);
+  assert.match(cleanCovered, /<details>\n<summary><strong>Issue #6 需求对照（2\/2 已覆盖）<\/strong><\/summary>/);
+
   const en = summaryComment({
     language: 'en', kind: 'pr', overview: 'Overall.', discussion: [], coverage: 'Coverage: 10 files', resolved: [], human: [],
-    walkthrough, compliance,
+    walkthrough, compliance: [...compliance, ...allCoveredCompliance],
   });
-  assert.match(en, /\*\*Walkthrough\*\*/);
+  assert.ok(en.indexOf('Overall.') < en.indexOf('Issue #5 compliance (1 possibly missing, 1/2 covered)'), en);
+  assert.ok(en.indexOf('Issue #5 compliance (1 possibly missing, 1/2 covered)') < en.indexOf('Walkthrough (2 layers)'), en);
+  assert.ok(en.indexOf('Walkthrough (2 layers)') < en.indexOf('Issue #6 compliance (2/2 covered)'), en);
+  assert.match(en, /<details open>\n<summary><strong>Issue #5 compliance \(1 possibly missing, 1\/2 covered\)<\/strong><\/summary>/);
+  assert.match(en, /<details>\n<summary><strong>Walkthrough \(2 layers\)<\/strong><\/summary>/);
+  assert.match(en, /<details>\n<summary><strong>Issue #6 compliance \(2\/2 covered\)<\/strong><\/summary>/);
   assert.match(en, /\*\*Impact\*\*: Changes checkout totals/);
   assert.match(en, /Covered: Apply the new discount \(pricing rule at src\/f0\.js\)/);
   assert.match(en, /Possibly missing: Document the new option/);

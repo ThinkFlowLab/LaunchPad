@@ -100,7 +100,7 @@ test('non-PR results expose the same structure without review fields', async t =
 });
 
 
-test('review publication appends delivery_summary to the existing summary comment and keeps semantic idempotency', async t => {
+test('review publication omits task delivery_summary while preserving collapsed walkthrough/compliance and semantic idempotency', async t => {
   const head = 'b'.repeat(40);
   const state = { comments: [], labels: [], posts: 0, patches: 0, nextId: 100 };
   const server = createServer(async (req, res) => {
@@ -112,12 +112,18 @@ test('review publication appends delivery_summary to the existing summary commen
     if (path === '/repositories/101') return send({ id: 101, owner: { id: 10 }, full_name: 'fixture/project-101', default_branch: 'main' });
     if (path === '/repos/fixture/project-101/pulls/7') return send({ number: 7, state: 'open', draft: false, title: 'Parser fix', body: 'Fixes #49', head: { sha: head, ref: 'feat/parser' }, base: { ref: 'main' }, labels: state.labels.map(name => ({ name })) });
     if (path === '/repos/fixture/project-101/pulls/7/files') return send([{ filename: 'src/a.ts', additions: 2, deletions: 0, status: 'modified' }]);
+    if (path === '/repos/fixture/project-101/issues/8') return send({ number: 8, state: 'open', title: 'Parser bug', body: 'Details', labels: [] });
     if (path === '/repos/fixture/project-101/issues/7/comments' && req.method === 'POST') {
       state.posts += 1;
       const comment = { id: state.nextId++, body: body.body, user: { id: 999 }, html_url: `https://github.invalid/pull/7#issuecomment-${state.nextId}` };
       state.comments.push(comment); return send(comment, 201);
     }
+    if (path === '/repos/fixture/project-101/issues/8/comments' && req.method === 'POST') {
+      const comment = { id: state.nextId++, body: body.body, user: { id: 999 }, html_url: `https://github.invalid/issues/8#issuecomment-${state.nextId}` };
+      state.comments.push(comment); return send(comment, 201);
+    }
     if (path === '/repos/fixture/project-101/issues/7/comments' && req.method === 'GET') return send(state.comments);
+    if (path === '/repos/fixture/project-101/issues/8/comments' && req.method === 'GET') return send(state.comments);
     const patch = /^\/repos\/fixture\/project-101\/issues\/comments\/(\d+)$/.exec(path);
     if (patch && req.method === 'PATCH') {
       state.patches += 1;
@@ -128,6 +134,9 @@ test('review publication appends delivery_summary to the existing summary commen
     if (path === '/repos/fixture/project-101/issues/7/labels' && req.method === 'POST') {
       for (const name of body.labels || []) if (!state.labels.includes(name)) state.labels.push(name);
       return send(state.labels.map(name => ({ name })), 200);
+    }
+    if (path === '/repos/fixture/project-101/issues/8/labels' && req.method === 'POST') {
+      return send((body.labels || []).map(name => ({ name })), 200);
     }
     return send({ message: 'Not Found' }, 404);
   });
@@ -159,27 +168,54 @@ test('review publication appends delivery_summary to the existing summary commen
   const res1 = await publishReviewDelivery(h.store, task1, normalized, new Redactor(), async () => {}, () => {}, url);
   assert.equal(res1.ok, true);
   const first = state.comments[0].body;
-  assert.match(first, /\*\*改动导读\*\*/);
-  assert.match(first, /\*\*Issue #49 需求对照\*\*/);
-  assert.match(first, /\*\*交付摘要\*\*/);
-  assert.match(first, /\*\*改动意图\*\*：检视 PR #7 的摘要改动/);
-  assert.match(first, /\*\*过程里程碑\*\*：/);
-  assert.match(first, /人工指导/);
-  assert.match(first, /\*\*验证证据\*\*：通过 1/);
-  assert.match(first, /\*\*已知风险与假设\*\*：不新增迁移/);
+  // Overview sits on top; walkthrough and fully covered compliance stay collapsed; pure review omits delivery_summary.
+  assert.ok(first.indexOf('检视完成，无阻塞问题。') < first.indexOf('改动导读（1 层）'), first);
+  assert.match(first, /<details>\n<summary><strong>改动导读（1 层）<\/strong><\/summary>/);
+  assert.match(first, /<details>\n<summary><strong>Issue #49 需求对照（1\/1 已覆盖）<\/strong><\/summary>/);
+  assert.ok(!first.includes('<details open>'), first);
+  assert.doesNotMatch(first, /\*\*交付摘要\*\*|\*\*改动意图\*\*|\*\*过程里程碑\*\*|\*\*验证证据\*\*|\*\*已知风险与假设\*\*/);
 
-  // A delivery-summary change (new unknown) edits the same summary comment; identical content round 3 skips the PATCH.
+  // Task-internal unknowns no longer churn pure review comments: round 2 with identical review payload skips PATCH.
   await seed(h.store, "UPDATE tasks SET input=json_set(input,'$.round',2), result=? WHERE id='rev-s5'", JSON.stringify({ unknowns: ['需要人工确认'] }));
   const task2 = copyGet(h.store, "SELECT * FROM tasks WHERE id='rev-s5'");
   const res2 = await publishReviewDelivery(h.store, task2, normalized, new Redactor(), async () => {}, () => {}, url);
   assert.equal(res2.ok, true);
   assert.equal(state.posts, 1);
-  assert.equal(state.patches, 1);
-  assert.match(state.comments[0].body, /\*\*已知风险与假设\*\*：需要人工确认；不新增迁移/);
+  assert.equal(state.patches, 0);
+
+  // Changing the review summary itself edits the same comment in place; repeating that content skips PATCH.
   await seed(h.store, "UPDATE tasks SET input=json_set(input,'$.round',3) WHERE id='rev-s5'");
   const task3 = copyGet(h.store, "SELECT * FROM tasks WHERE id='rev-s5'");
-  const res3 = await publishReviewDelivery(h.store, task3, normalized, new Redactor(), async () => {}, () => {}, url);
+  const updatedNormalized = { ...normalized, summary: '复核完成，确认可合入。' };
+  const res3 = await publishReviewDelivery(h.store, task3, updatedNormalized, new Redactor(), async () => {}, () => {}, url);
   assert.equal(res3.ok, true);
   assert.equal(state.posts, 1);
   assert.equal(state.patches, 1);
+  assert.match(state.comments[0].body, /复核完成，确认可合入。/);
+  assert.doesNotMatch(state.comments[0].body, /\*\*交付摘要\*\*/);
+  await seed(h.store, "UPDATE tasks SET input=json_set(input,'$.round',4) WHERE id='rev-s5'");
+  const task4 = copyGet(h.store, "SELECT * FROM tasks WHERE id='rev-s5'");
+  const res4 = await publishReviewDelivery(h.store, task4, updatedNormalized, new Redactor(), async () => {}, () => {}, url);
+  assert.equal(res4.ok, true);
+  assert.equal(state.posts, 1);
+  assert.equal(state.patches, 1);
+
+  // Issue review publication also omits task delivery_summary while console API remains available.
+  await seed(h.store,
+    "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,head_sha,input,created_at,updated_at) VALUES('rev-issue-8','101','task.request','running','Review Issue #8',8,?,?,'2026-12-19T06:35:00Z','2026-12-19T06:35:00Z')",
+    head, JSON.stringify({ generic: true, intent: 'review', target: { type: 'issue', number: 8 }, round: 1 }));
+  await seed(h.store, "UPDATE task_records SET contract=? WHERE task_id='rev-issue-8'", JSON.stringify({ goal: '检视 Issue #8', criteria: ['给出结论'], constraints: ['只读'] }));
+  const issueTask = copyGet(h.store, "SELECT * FROM tasks WHERE id='rev-issue-8'");
+  await setGrant(h.store, issueTask, ['review'], 'role:manager', null);
+  const issueRes = await publishReviewDelivery(h.store, issueTask, {
+    target: { type: 'issue', number: 8 },
+    summary: '问题已复现，可直接修复。',
+    findings: [{ id: 'F1', format: 'discussion', title: '根因', body: '解析未转义。' }],
+    resolved_comments: [], labels: [], conclusion: 'ready_for_development', recommendation: '按根因修复。',
+  }, new Redactor(), async () => {}, () => {}, url);
+  assert.equal(issueRes.ok, true);
+  const issueComment = state.comments.at(-1).body;
+  assert.doesNotMatch(issueComment, /\*\*交付摘要\*\*|\*\*改动意图\*\*/);
+  assert.equal((issueComment.match(/<details/g) || []).length, 1);
+  assert.ok(!issueComment.includes('<summary>详情</summary>'));
 });

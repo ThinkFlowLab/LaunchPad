@@ -79,7 +79,10 @@ look it up yourself instead of taking a missing list as "nobody".
 
 ## Core Review Fields (All Types)
 
-Combine type-specific analysis from the loaded skill with these shared platform facts:
+Combine type-specific analysis from the loaded skill with these shared platform facts. Focus on the
+substantive points that materially affect decision-making and moving the Issue forward; omit checklist
+items that add nothing for this Issue, and do not split minor observations into a pile of low-value
+`discussion` findings:
 
 1. **Intent**: 1–2 sentences in your own words stating what the reporter wants (do not copy slogans).
 2. **Classification**: labels from `repository_labels` only (`labels.md`), returned in `labels`. Pass
@@ -160,10 +163,15 @@ blocked (e.g., ceiling below `issue`), report it in the summary or as a human ac
 
 ## Output
 
-Publish via `post_review` (or legacy `finish_review`). Keep `summary` short: lead with the conclusion,
-key insight/impact, and next step (with key questions visible before expanding collapsible sections).
-Put concrete points in `findings` as `discussion` findings, most important first, each with optional
-single-line `title` (<= 160 chars) and reliable `severity` (`low`/`medium`/`high`, never invented).
-Populate `human_decision` + `human_action` for `needs_information` and `human_decision_required` (plus
-`requires_human_decision: true`). Keep `recommendation` actionable, omit empty categories, and return
-`labels`, `remove_labels`, and `assignees` per rules above.
+Publish via `post_review` (or legacy `finish_review`). Keep `summary` short and high-signal: lead with
+the conclusion, key insight/impact, and next step. The control plane puts the auto-development status,
+prominent human notice, `summary`, key question, and next step at the top, expands missing information
+when needed, and places confirmed basis in a single collapsible section without nested details; key
+questions and next steps stay visible before expanding. Put only the substantive supporting basis
+(combine related confirmation, root cause, proposed change, and material risks/related work into 1–3
+compact `discussion` findings rather than splitting every minor observation into separate low-value
+entries), most important first, each with optional single-line `title` (<= 160 chars) and reliable
+`severity` (`medium` or `high` only when reliably supported; omit severity for routine basis notes and
+never invent one or pad `low` nits). Populate `human_decision` + `human_action` for `needs_information`
+and `human_decision_required` (plus `requires_human_decision: true`). Keep `recommendation` actionable,
+omit empty categories, and return `labels`, `remove_labels`, and `assignees` per rules above.

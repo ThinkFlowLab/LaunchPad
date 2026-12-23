@@ -359,6 +359,8 @@ test('Issue review replies lead with conclusion, brief and human guidance, with 
   assert.ok(body.indexOf('当前行为符合预期') < body.indexOf('<details>'), 'conclusion/brief precedes expandable details');
   assert.match(body, /\*\*建议下一步\*\*：按当前行为使用即可，无需改代码。/);
   assert.match(body, /<details>\n<summary><strong>已确认依据（1）<\/strong><\/summary>[\s\S]*当前实现按第一个等号切分/);
+  assert.equal((body.match(/<details/g) || []).length, 1, 'Issue review uses single-layer <details> without nested details');
+  assert.ok(!body.includes('<summary>详情</summary>') && !body.includes('**交付摘要**'), body);
   assert.ok(!body.includes('待补充'), 'a direct answer has no missing-info group');
   assert.equal(f.state.comments.length, 1);
 
@@ -382,6 +384,8 @@ test('Issue review replies lead with conclusion, brief and human guidance, with 
   assert.ok(body.indexOf('请补充窗口宽度后重新检视。') < body.indexOf('<details open>'), 'next step is visible without expanding');
   assert.match(body, /<details open>\n<summary><strong>待补充（1）<\/strong><\/summary>[\s\S]*窗口宽度[\s\S]*补充复现输入[\s\S]*请补充出现遮挡时的窗口宽度/);
   assert.match(body, /<details>\n<summary><strong>已确认依据（2）<\/strong><\/summary>[\s\S]*两列内容相互挤压[\s\S]*已确认窄屏下两列内容会相互挤压/);
+  assert.equal((body.match(/<details/g) || []).length, 2, 'Issue missing + confirmed use single-layer <details>');
+  assert.ok(!body.includes('<summary>详情</summary>') && !body.includes('### 需要人工处理') && !body.includes('汇总见文末') && !body.includes('**交付摘要**'), body);
   assert.equal(f.state.comments.length, 1, 'still edits the same summary comment');
   const patchesBefore = patches(f.state);
 
@@ -402,6 +406,8 @@ test('Issue review replies lead with conclusion, brief and human guidance, with 
   assert.ok(body.indexOf('旧解析器是否保留为回退路径？') < body.indexOf('<details>'), 'key decision is visible without expanding');
   assert.ok(body.indexOf('建议保留回退路径并补充兼容性测试。') < body.indexOf('<details>'), 'recommended next step is visible without expanding');
   assert.match(body, /<details>\n<summary><strong>已确认依据（3）<\/strong><\/summary>[\s\S]*旧解析器去留[\s\S]*A\. 保留回退路径（推荐）/);
+  assert.equal((body.match(/<details/g) || []).length, 1, 'Issue decision basis uses single-layer <details>');
+  assert.ok(!body.includes('<summary>详情</summary>') && !body.includes('### 需要人工处理') && !body.includes('汇总见文末') && !body.includes('**交付摘要**'), body);
   assert.equal(f.state.comments.length, 1, 'all Issue rounds keep one summary comment');
   assert.ok(patches(f.state) > patchesBefore, 'the latest round PATCHed the same summary comment');
 });

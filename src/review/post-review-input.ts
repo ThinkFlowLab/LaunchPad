@@ -109,7 +109,7 @@ export const postReviewTool = fn(
       type: 'object',
       additionalProperties: false,
       required: ['layers', 'impact'],
-      description: 'Required on pull requests with at least 10 changed files or 300 changed lines: a concise review walkthrough grouped by business/module logic (in logical order, not alphabetical file order), plus the impact of the change. The control plane renders it at the top of the summary comment.',
+      description: 'Required on pull requests with at least 10 changed files or 300 changed lines: a concise review walkthrough grouped by business/module logic (in logical order, not alphabetical file order), plus the impact of the change. The control plane renders it as a collapsed section in the summary comment.',
       properties: {
         layers: {
           type: 'array', minItems: 1, maxItems: 8,
@@ -128,7 +128,7 @@ export const postReviewTool = fn(
     compliance: {
       type: 'array',
       maxItems: 5,
-      description: 'Required when the pull request links one or more Issues with closing keywords (Fixes/Closes/Resolves #N): one entry per linked Issue, checking each core requirement from its linked_issues context against the changed code as covered or missing (with evidence when covered). The control plane renders this near the top of the summary comment.',
+      description: 'Required when the pull request links one or more Issues with closing keywords (Fixes/Closes/Resolves #N): one entry per linked Issue, checking each core requirement from its linked_issues context against the changed code as covered or missing (with evidence when covered). The control plane renders this in the summary comment (expanded when any requirement is missing, collapsed when all are covered).',
       items: {
         type: 'object', additionalProperties: false, required: ['issue_number', 'requirements'],
         properties: {

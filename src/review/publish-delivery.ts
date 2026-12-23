@@ -20,7 +20,6 @@ import { readRepository } from '../tasks/repo/reads.js';
 import { buildCodeReviewAnnotations, normalizeReviewCheckName, postCodeReviewCheckRun } from './check-run.js';
 import { reviewCheckGates } from '../tasks/grants.js';
 import { reviewEnrichmentProblem, walkthroughProblem } from './walkthrough.js';
-import { readTaskDeliverySummary } from '../tasks/delivery-summary.js';
 
 /**
  * Publishes a validated review delivery through `Publisher.review` (diff anchor verification, `review_summaries` in-place
@@ -152,9 +151,6 @@ export async function publishReviewDelivery(
       : Array.isArray(taskInput.reviewed_heads)
         ? taskInput.reviewed_heads
         : [];
-    // Task-only trust fields appended to the existing summary comment (#49 S5); derived read-only from task records and
-    // never allowed to block the review publication.
-    const deliverySummary = (await readTaskDeliverySummary(store, String(task.id)).catch(() => null))?.delivery_summary ?? null;
     const reviewPayload = {
       summary: renderedSummary,
       findings: renderedFindings,
@@ -171,7 +167,6 @@ export async function publishReviewDelivery(
       ...(normalized.skipped_files?.length ? { skipped_files: normalized.skipped_files } : {}),
       ...(normalized.walkthrough ? { walkthrough: normalized.walkthrough } : {}),
       ...(normalized.compliance?.length ? { compliance: normalized.compliance } : {}),
-      ...(deliverySummary ? { delivery_summary: deliverySummary } : {}),
     };
 
     const actionableFindingsCount = renderedFindings.filter((f: any) => f?.actionable === true).length;

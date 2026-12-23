@@ -56,10 +56,13 @@ export function promptedBy(reason: unknown): Prompted {
 }
 const words = {
   zh: { review: (n: number, at: string, sha: string) => `第 ${n} 次检视，更新于 ${at}，检视提交 ${sha}`, reply: (actor: string, url: string, what: Prompted) => what === 'label' ? `；回应 @${actor} 加的标签` : `；回应 @${actor} 的${link({ comment: '评论', edit: '修改', review: '检视', review_comment: '行内评论' }[what], url)}`,
-    alert: (n: number, items: string) => `需要人工处理 ${n} 项：${items}。汇总见文末。`, heading: (n: number) => `需要人工处理（${n} 项）`, inline: '行内意见', mark: '需要人工处理',
+    alert: (n: number, items: string) => `需要人工处理 ${n} 项：${items}。`, inline: '行内意见', mark: '需要人工处理',
     resolved: (n: number, items: string) => `已关闭 ${n} 条后续提交已修复的行内意见：${items}。`, open: (n: number, items: string) => `之前的行内意见仍未解决 ${n} 条：${items}。`, join: '；', list: '、',
     pending: (n: number) => `待处理问题（${n}）`, resolvedGroup: (n: number) => `自上次检视后已解决（${n}）`, skipped: (n: number) => `未检视文件（${n}）`,
-    walkthrough: '改动导读', impact: '影响面', compliance: (n: number) => `Issue #${n} 需求对照`, complianceCovered: '已覆盖', complianceMissing: '疑似遗漏',
+    walkthrough: (n: number) => `改动导读（${n} 层）`, impact: '影响面',
+    complianceCoveredSummary: (n: number, covered: number, total: number) => `Issue #${n} 需求对照（${covered}/${total} 已覆盖）`,
+    complianceMissingSummary: (n: number, missing: number, covered: number, total: number) => `Issue #${n} 需求对照（${missing} 项疑似遗漏，${covered}/${total} 已覆盖）`,
+    complianceCovered: '已覆盖', complianceMissing: '疑似遗漏',
     paren: (text: string) => `（${text}）`,
     confirmed: (n: number) => `已确认依据（${n}）`, missing: (n: number) => `待补充（${n}）`,
     new: '本轮新增', carried: '上轮遗留', detail: '详情', nextStep: '建议下一步', needsInfo: '需要补充信息', needsDecision: '需要人工决定',
@@ -73,10 +76,13 @@ const words = {
       no_code_change: '**自动开发状态**：无需改代码',
     } as Record<string, string> },
   en: { review: (n: number, at: string, sha: string) => `Review ${n}, updated ${at}, reviewed commit ${sha}`, reply: (actor: string, url: string, what: Prompted) => what === 'label' ? `; responding to the label @${actor} added` : `; responding to @${actor}'s ${link({ comment: 'comment', edit: 'edit', review: 'review', review_comment: 'inline comment' }[what], url)}`,
-    alert: (n: number, items: string) => `Needs a person (${n}): ${items}. Summary at the end.`, heading: (n: number) => `Needs a person (${n})`, inline: 'inline comment', mark: 'Needs a person',
+    alert: (n: number, items: string) => `Needs a person (${n}): ${items}.`, inline: 'inline comment', mark: 'Needs a person',
     resolved: (n: number, items: string) => `Resolved ${n} inline comment(s) fixed by later commits: ${items}.`, open: (n: number, items: string) => `Still open from earlier reviews (${n}): ${items}.`, join: '; ', list: ', ',
     pending: (n: number) => `Pending issues (${n})`, resolvedGroup: (n: number) => `Resolved since last review (${n})`, skipped: (n: number) => `Unreviewed files (${n})`,
-    walkthrough: 'Walkthrough', impact: 'Impact', compliance: (n: number) => `Issue #${n} compliance`, complianceCovered: 'Covered', complianceMissing: 'Possibly missing',
+    walkthrough: (n: number) => `Walkthrough (${n} ${n === 1 ? 'layer' : 'layers'})`, impact: 'Impact',
+    complianceCoveredSummary: (n: number, covered: number, total: number) => `Issue #${n} compliance (${covered}/${total} covered)`,
+    complianceMissingSummary: (n: number, missing: number, covered: number, total: number) => `Issue #${n} compliance (${missing} possibly missing, ${covered}/${total} covered)`,
+    complianceCovered: 'Covered', complianceMissing: 'Possibly missing',
     paren: (text: string) => ` (${text})`,
     confirmed: (n: number) => `Confirmed basis (${n})`, missing: (n: number) => `Needed information (${n})`,
     new: 'new this round', carried: 'still open from earlier review', detail: 'Details', nextStep: 'Next step', needsInfo: 'More information needed', needsDecision: 'Human decision required',
@@ -100,7 +106,7 @@ const line = (text: string, limit: number) => {
   const cut = value.slice(0, limit - 1);
   return cut + ((cut.match(/`/g) || []).length % 2 ? '`' : '') + '…';
 };
-export interface HumanItem { text: string, url?: string | null }
+export interface HumanItem { text: string, url?: string | null, full?: boolean }
 // An inline comment on GitHub, as the summary comment links to it.
 export interface Place { path: string, line: number | null, html_url: string }
 // What a person has to decide or do: the findings the model marked, the bot behavior files a PR changes, and a requirement
@@ -108,7 +114,7 @@ export interface Place { path: string, line: number | null, html_url: string }
 export function humanItems(language: 'zh' | 'en', result: any, inlineUrls: Map<string, string>): HumanItem[] {
   const items: HumanItem[] = result.findings.filter((f: any) => f.requires_human_decision === true)
     .map((f: any) => ({ text: line(String(f.human_action || '').trim() || f.body, 300), url: inlineUrls.get(f.id) || null }));
-  if (result.behavior_changes?.length) items.push({ text: words[language].behavior(result.behavior_changes) });
+  if (result.behavior_changes?.length) items.push({ text: words[language].behavior(result.behavior_changes), full: true });
   return items;
 }
 // A finding a person must handle says so where it stands, inline or in the summary comment.
@@ -160,6 +166,20 @@ const bullet = (
   if (detail) rows.push('', ...detailLines(w, detail));
   return rows;
 };
+// Single-layer list formatting for Issue missing/confirmed groups so readers never have to click nested <details>.
+const flatIssueItem = (
+  w: typeof words.zh | typeof words.en,
+  item: { title?: unknown; body?: unknown; url?: unknown; path?: unknown; line?: unknown; human_action?: unknown },
+): string[] => {
+  const title = issueTitle(item, w);
+  const url = typeof item.url === 'string' && item.url ? item.url : '';
+  const heading = url ? `**[${title}](${url})**` : `**${title}**`;
+  const body = String(item.body ?? '').trim();
+  const detail = body && body !== String(item.title ?? '').trim() && body !== title ? body : '';
+  if (!detail) return [`- ${heading}`];
+  if (!detail.includes('\n')) return [`- ${heading}${w.colon}${detail}`];
+  return [`- ${heading}`, ...detail.split('\n').map(row => row ? `  ${row}` : '')];
+};
 const sortPending = (items: PendingItem[]) => {
   const rank = (severity: unknown) => ({ high: 0, medium: 1, low: 2 } as Record<string, number>)[String(severity)] ?? 9;
   return items.map((item, index) => ({ item, index })).sort((a, b) =>
@@ -171,9 +191,8 @@ const groupDetails = (label: string, body: string, open = false) =>
   `<details${open ? ' open' : ''}>\n<summary><strong>${label}</strong></summary>\n\n${body}\n\n</details>`;
 const dedupeKey = (value: string) => value.replace(/[`*_#]/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
 
-// The summary comment (#7, #81): a readable conclusion first, then findings grouped by state in native GitHub <details>
-// sections whose summaries keep their counts. The old single-argument fields still render readably when structured data is
-// missing (older stored results, direct callers).
+// The summary comment (#7, #81, #290): core conclusion and blocking actions first, auxiliary details collapsed, no
+// repeated footer lists and no nested <details> inside Issue groups.
 export function summaryComment(o: {
   language: 'zh' | 'en', kind?: 'pr' | 'issue', review?: { count: number, at: string, sha: string, actor?: string | null, url?: string | null, what?: Prompted },
   conclusion?: string | null, recommendation?: string | null, overview: string, discussion: string[], coverage: string, human: HumanItem[],
@@ -188,25 +207,16 @@ export function summaryComment(o: {
   if (o.review && o.review.count > 1) parts.push(`*${w.review(o.review.count, o.review.at, o.review.sha.slice(0, 7))}${o.review.actor ? w.reply(o.review.actor, o.review.url || '', o.review.what || 'comment') : ''}*`);
   const conclusionLine = o.conclusion && Object.hasOwn(w.conclusions, o.conclusion) ? w.conclusions[o.conclusion] : '';
   if (conclusionLine) parts.push(conclusionLine);
-  // Items run together in one sentence there, so each loses its own closing punctuation.
-  const brief = (text: string) => line(text, 120).replace(/[。．.；;，,、:：\s]+$/u, '');
+  // Items run together in one sentence here (no duplicate footer list), so keep full human actions up to a generous cap
+  // and preserve complete behavior-change file lists (`full: true`) without mid-path truncation while stripping trailing punctuation.
+  const brief = (item: HumanItem) => line(item.text, item.full ? Math.max(item.text.length, 500) : 500).replace(/[。．.；;，,、:：\s]+$/u, '');
+  const inlineLink = (url: string) => o.language === 'zh' ? `（[${w.inline}](${url})）` : ` ([${w.inline}](${url}))`;
   const needsInfo = o.conclusion === 'needs_information' || decision?.kind === 'missing_info';
-  if (o.human.length) parts.push(`> [!IMPORTANT]\n> ${w.alert(o.human.length, o.human.map(item => brief(item.text)).join(w.join))}`);
+  if (o.human.length) parts.push(`> [!IMPORTANT]\n> ${w.alert(o.human.length, o.human.map(item => `${brief(item)}${item.url ? inlineLink(item.url) : ''}`).join(w.join))}`);
   else if (issue && decision?.question && (needsInfo || o.conclusion === 'human_decision_required' || decision.kind === 'decision' || decision.kind === 'confirmation' || decision.kind === 'escalation'))
     parts.push(`> [!IMPORTANT]\n> ${needsInfo ? w.needsInfo : w.needsDecision}${w.colon}${line(decision.question, 200)}`);
-  if (o.walkthrough?.layers?.length) {
-    const rows = o.walkthrough.layers.map(layer => {
-      const files = Array.isArray(layer.files) && layer.files.length ? w.paren(layer.files.map(file => `\`${file}\``).join(w.list)) : '';
-      return `- **${plainTitle(layer.title)}**${w.colon}${String(layer.summary || '').trim()}${files}`;
-    });
-    parts.push([`**${w.walkthrough}**`, ...rows, `**${w.impact}**${w.colon}${String(o.walkthrough.impact || '').trim()}`].join('\n'));
-  }
-  for (const entry of o.compliance || []) {
-    if (!entry?.requirements?.length) continue;
-    const rows = entry.requirements.map(req => `- ${req.status === 'missing' ? w.complianceMissing : w.complianceCovered}${w.colon}${String(req.requirement || '').trim()}${req.evidence ? w.paren(String(req.evidence).trim()) : ''}`);
-    parts.push([`**${w.compliance(Number(entry.issue_number))}**`, ...rows].join('\n'));
-  }
-  if (o.deliverySummary) parts.push(...renderDeliverySummaryMarkdown(o.deliverySummary, o.language));
+
+  // Core conclusion stays on the first screen, before pending issues and collapsed auxiliary sections.
   parts.push(o.overview);
   const questionVisible = issue && decision?.question && o.human.length && !o.human.some(item => dedupeKey(item.text).includes(dedupeKey(decision.question!)));
   if (questionVisible) parts.push(`**${needsInfo ? w.needsInfo : w.needsDecision}**${w.colon}${decision!.question}`);
@@ -243,7 +253,23 @@ export function summaryComment(o: {
     skipped.push({ path, reason });
   }
 
+  const missingComplianceBlocks: string[] = [];
+  const coveredComplianceBlocks: string[] = [];
   if (!issue) {
+    for (const entry of o.compliance || []) {
+      if (!entry?.requirements?.length) continue;
+      const missingReqs = entry.requirements.filter(req => req.status === 'missing');
+      const coveredReqs = entry.requirements.filter(req => req.status !== 'missing');
+      const ordered = missingReqs.length ? [...missingReqs, ...coveredReqs] : entry.requirements;
+      const rows = ordered.map(req => `- ${req.status === 'missing' ? w.complianceMissing : w.complianceCovered}${w.colon}${String(req.requirement || '').trim()}${req.evidence ? w.paren(String(req.evidence).trim()) : ''}`);
+      const issueNumber = Number(entry.issue_number);
+      const total = entry.requirements.length;
+      if (missingReqs.length) {
+        missingComplianceBlocks.push(groupDetails(w.complianceMissingSummary(issueNumber, missingReqs.length, coveredReqs.length, total), rows.join('\n'), true));
+      } else {
+        coveredComplianceBlocks.push(groupDetails(w.complianceCoveredSummary(issueNumber, coveredReqs.length, total), rows.join('\n'), false));
+      }
+    }
     if (uniquePending.length) {
       const rows = sortPending(uniquePending).flatMap(item => bullet(w, item, {
         showSeverity: true,
@@ -252,6 +278,16 @@ export function summaryComment(o: {
       }));
       parts.push(groupDetails(w.pending(uniquePending.length), rows.join('\n'), true));
     }
+    if (missingComplianceBlocks.length) parts.push(...missingComplianceBlocks);
+    if (o.walkthrough?.layers?.length) {
+      const rows = o.walkthrough.layers.map(layer => {
+        const files = Array.isArray(layer.files) && layer.files.length ? w.paren(layer.files.map(file => `\`${file}\``).join(w.list)) : '';
+        return `- **${plainTitle(layer.title)}**${w.colon}${String(layer.summary || '').trim()}${files}`;
+      });
+      const body = [...rows, '', `**${w.impact}**${w.colon}${String(o.walkthrough.impact || '').trim()}`].join('\n');
+      parts.push(groupDetails(w.walkthrough(o.walkthrough.layers.length), body, false));
+    }
+    if (coveredComplianceBlocks.length) parts.push(...coveredComplianceBlocks);
     if (resolved.length) {
       const rows = resolved.map(item => {
         const lineItem = { ...item, url: item.html_url, body: undefined };
@@ -292,17 +328,16 @@ export function summaryComment(o: {
         const firstItem = entry.items[0];
         if (!firstItem) return entry.text ? [`- ${entry.text}`] : [];
         const title = entry.items.map(item => plainTitle(item.title) || plainTitle(item.human_action)).find(Boolean) || entry.text || issueTitle(firstItem, w);
-        return bullet(w, { ...firstItem, title, body: missingDetails(entry, title) || firstItem.body }, { forceDetail: true });
+        return flatIssueItem(w, { ...firstItem, title, body: missingDetails(entry, title) || firstItem.body });
       });
       parts.push(groupDetails(w.missing(missingItems.length), rows.join('\n'), true));
     }
     if (confirmed.length) {
-      const rows = confirmed.flatMap(item => bullet(w, item, { forceDetail: true }));
+      const rows = confirmed.flatMap(item => flatIssueItem(w, item));
       parts.push(groupDetails(w.confirmed(confirmed.length), rows.join('\n')));
     }
   }
+  if (o.deliverySummary) parts.push(...renderDeliverySummaryMarkdown(o.deliverySummary, o.language));
   if (o.coverage) parts.push(o.coverage);
-  const inlineLink = (url: string) => o.language === 'zh' ? `（[${w.inline}](${url})）` : ` ([${w.inline}](${url}))`;
-  if (o.human.length) parts.push(`### ${w.heading(o.human.length)}\n\n` + o.human.map((item, index) => `${index + 1}. ${item.text}${item.url ? inlineLink(item.url) : ''}`).join('\n'));
   return parts.filter(Boolean).join('\n\n');
 }
