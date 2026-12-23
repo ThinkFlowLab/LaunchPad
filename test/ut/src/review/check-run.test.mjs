@@ -20,22 +20,34 @@ test('a review with no actionable findings and a passing scan is green', () => {
   const out = codeReviewCheckOutput({ headSha, source: 'review', totalFindings: 2, actionableFindings: 0, scan: scan('pass') });
   assert.equal(CODE_REVIEW_CHECK_NAME, 'launchpad/code-review');
   assert.equal(out.conclusion, 'success');
+  assert.equal(out.title, '检视通过：未发现问题');
+  assert.doesNotMatch(out.title, /阻塞/);
   assert.match(out.summary, /review_scan.*pass/);
-  assert.match(out.summary, /0 条阻塞缺陷/);
+  assert.match(out.summary, /语义检视：0 条待修复问题，共 2 条发现/);
+  assert.doesNotMatch(out.summary, /阻塞/);
 });
 
 test('actionable review findings, pre-scan issues, or explicit veto default to failure and allow action_required opt-in', () => {
   const finding = { rule: 'credential_pattern', severity: 'high', path: 'src/config.ts', message: 'token' };
   const actionable = codeReviewCheckOutput({ headSha, source: 'review', totalFindings: 1, actionableFindings: 1, scan: scan('pass') });
   assert.equal(actionable.conclusion, 'failure');
+  assert.equal(actionable.title, '发现问题');
+  assert.doesNotMatch(actionable.title, /阻塞/);
+  assert.match(actionable.summary, /语义检视：1 条待修复问题，共 1 条发现/);
+  assert.match(actionable.summary, /存在待修复问题：修复并重新检视后会自动更新本检查。/);
+  assert.doesNotMatch(actionable.summary, /阻塞/);
   const legacy = codeReviewCheckOutput({ headSha, source: 'review', totalFindings: 1, actionableFindings: 1, scan: scan('pass'), blockingConclusion: 'action_required' });
   assert.equal(legacy.conclusion, 'action_required');
+  assert.equal(legacy.title, '发现问题');
+  assert.doesNotMatch(legacy.title, /阻塞/);
   const scanned = codeReviewCheckOutput({ headSha, source: 'review', totalFindings: 0, actionableFindings: 0, scan: scan('issues', [finding]) });
   assert.equal(scanned.conclusion, 'failure');
+  assert.equal(scanned.title, '发现问题');
+  assert.doesNotMatch(scanned.title, /阻塞/);
   assert.match(scanned.summary, /credential_pattern src\/config\.ts/);
   const vetoed = codeReviewCheckOutput({ headSha, source: 'review', totalFindings: 0, actionableFindings: 0, scan: scan('pass'), verdict: 'veto' });
   assert.equal(vetoed.conclusion, 'failure');
-  assert.match(vetoed.title, /否决/);
+  assert.equal(vetoed.title, '检视未通过：已否决');
   assert.match(vetoed.summary, /已否决/);
   // verdict: 'pass' can never override actionable findings or deterministic pre-scan hits.
   assert.equal(codeReviewCheckOutput({ headSha, source: 'review', totalFindings: 1, actionableFindings: 1, scan: scan('pass'), verdict: 'pass' }).conclusion, 'failure');
@@ -68,6 +80,7 @@ test('reviewSummary excerpt and inline blocking annotations are redacted and cap
     { id: 'F1', format: 'inline', actionable: true, path: 'src/a.ts', start_line: 3, line: 5, title: '空指针', body: 'leak ghp_secret_value_999999' },
     { id: 'F2', format: 'inline', actionable: false, path: 'src/a.ts', line: 8, body: 'nit' },
     { id: 'F3', format: 'summary', actionable: true, path: 'src/b.ts', line: 1, body: 'summary only' },
+    { format: 'inline', actionable: true, path: 'src/noid.ts', line: 2, body: 'missing guard' },
     ...Array.from({ length: 60 }, (_, i) => ({ id: `X${i}`, format: 'inline', actionable: true, path: `src/f${i}.ts`, line: i + 1, body: `err ${i}` })),
   ];
   const annotations = buildCodeReviewAnnotations(findings, redactor);
@@ -80,6 +93,9 @@ test('reviewSummary excerpt and inline blocking annotations are redacted and cap
     title: '空指针',
     message: annotations[0].message,
   });
+  assert.equal(annotations[1].title, '待修复问题');
+  assert.equal(annotations[2].title, 'X0 待修复问题');
+  assert.ok(annotations.every(item => !/阻塞/.test(String(item.title ?? ''))));
   assert.doesNotMatch(annotations[0].message, /ghp_secret_value_999999/);
 });
 

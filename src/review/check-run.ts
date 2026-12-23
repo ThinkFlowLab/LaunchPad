@@ -139,7 +139,7 @@ export function buildCodeReviewAnnotations(
     const startLine = Number.isSafeInteger(rawStart) && rawStart >= 1 && rawStart <= line ? rawStart : line;
     const titleRaw = typeof finding.title === 'string' && finding.title.trim()
       ? finding.title.trim()
-      : (typeof finding.id === 'string' && finding.id.trim() ? `${finding.id.trim()} 阻塞缺陷` : '阻塞缺陷');
+      : (typeof finding.id === 'string' && finding.id.trim() ? `${finding.id.trim()} 待修复问题` : '待修复问题');
     const messageRaw = safeText(finding.body ?? titleRaw, redactor).trim();
     if (!messageRaw) continue;
     annotations.push({
@@ -179,7 +179,7 @@ export function codeReviewCheckOutput(input: CodeReviewCheckInput): CodeReviewCh
     lines.push('确定性安全扫描（推送门禁）：通过');
   } else {
     const verdictNote = vetoed ? '（已否决）' : '';
-    lines.push(`语义检视：${actionable} 条阻塞缺陷，共 ${total} 条发现${verdictNote}`);
+    lines.push(`语义检视：${actionable} 条待修复问题，共 ${total} 条发现${verdictNote}`);
     if (scan) {
       const counts = [
         typeof scan.changed_files === 'number' ? `变更 ${scan.changed_files} 个文件` : '',
@@ -203,7 +203,7 @@ export function codeReviewCheckOutput(input: CodeReviewCheckInput): CodeReviewCh
   if (vetoed && actionable === 0 && !scanIssues) {
     lines.push('', '检视结论为否决：请根据检视摘要修改并推送新提交后重新检视。');
   } else if (actionable > 0) {
-    lines.push('', '存在阻塞缺陷：修复并重新检视后会自动更新本检查。');
+    lines.push('', '存在待修复问题：修复并重新检视后会自动更新本检查。');
   }
   if (input.source === 'bot' && !qaPassed) lines.push('', '内部独立检视与 QA 未通过，本检查不会落绿。');
 
@@ -217,8 +217,8 @@ export function codeReviewCheckOutput(input: CodeReviewCheckInput): CodeReviewCh
       ? '内部检视或 QA 未通过'
       : vetoed && actionable === 0 && !scanIssues
         ? '检视未通过：已否决'
-        : '发现阻塞问题')
-    : (input.source === 'bot' ? '内部检视与 QA 已通过' : '检视通过：无阻塞缺陷');
+        : '发现问题')
+    : (input.source === 'bot' ? '内部检视与 QA 已通过' : '检视通过：未发现问题');
 
   const annotations = Array.isArray(input.annotations) ? input.annotations.slice(0, MAX_ANNOTATIONS) : [];
   return {

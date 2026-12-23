@@ -142,6 +142,8 @@ test('code-review check run supports in_progress -> failure/success in place, ne
   assert.equal(f.state.runs.length, 1);
   assert.equal(f.state.runs[0].status, 'completed');
   assert.equal(f.state.runs[0].conclusion, 'failure');
+  assert.equal(f.state.runs[0].output.title, '发现问题');
+  assert.doesNotMatch(f.state.runs[0].output.title, /阻塞/);
   assert.equal(f.state.runs[0].output.annotations.length, 1);
 
   // 3. Re-calling startCodeReviewCheckRun on an already-completed run must NOT attempt completed -> in_progress (422).
@@ -164,6 +166,8 @@ test('code-review check run supports in_progress -> failure/success in place, ne
   assert.equal(f.state.runs.length, 1, 're-review of the same commit updates the existing run');
   assert.equal(f.state.runs[0].id, first.id);
   assert.equal(f.state.runs[0].conclusion, 'success');
+  assert.equal(f.state.runs[0].output.title, '检视通过：未发现问题');
+  assert.doesNotMatch(f.state.runs[0].output.title, /阻塞/);
   assert.ok(f.state.requests.some(r => r === `PATCH /repos/fixture/project-101/check-runs/${first.id}`));
 
   // 5. A different head gets its own green run for the Bot PR's internal QA pass.
