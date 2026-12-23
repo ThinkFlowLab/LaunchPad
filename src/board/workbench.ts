@@ -16,6 +16,7 @@ import { derivePrRow, loadPrContextMaps } from './prs.js';
 import { clipDecisionText, synthesizeHumanDecision, type HumanDecisionCard } from './decision.js';
 import { getRepositoryDeliveryGuardrails } from '../pr-metrics/snapshot.js';
 import { DEFAULT_HIGH_RISK_SLA_HOURS } from '../pr-metrics/types.js';
+import { boardStatus } from '../public-board/state.js';
 import { oldRows } from '../tasks/repo/shape.js';
 import { safeJsonArray } from '../pr-metrics/storage.js';
 
@@ -1498,7 +1499,12 @@ export async function workbenchApi(store: Store, user: Actor, method: string, ur
       nowMs: Date.now(),
     };
     const raw = await queryRepoWorkbench(store, input);
-    return finalizeRepoWorkbench(raw);
+    const result = finalizeRepoWorkbench(raw);
+    if (!group) {
+      const board = await boardStatus(store, repoId);
+      result.public_board_url = board.state === 'published' && board.url ? board.url : null;
+    }
+    return result;
   }
 
   if (path === '/api/workbench') {

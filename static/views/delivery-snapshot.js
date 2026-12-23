@@ -5,6 +5,42 @@ let crossRepoDeliveryWindow = '7d';
 let crossRepoDeliveryOnlyBreached = false;
 let crossRepoDeliverySeq = 0;
 
+function publicBoardTabForMetric(key) {
+  if (key === 'ready_to_merge' || key === 'review_round_trip' || key === 'ai_review_dismissal') return 'prs';
+  if (key === 'ci_first_pass' || key === 'main_ci') return 'ci';
+  return 'overview';
+}
+
+function normalizePublicBoardUrl(rawUrl) {
+  const text = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+  if (!text) return null;
+  try {
+    const parsed = new URL(text);
+    if (!['https:', 'http:'].includes(parsed.protocol)) return null;
+    parsed.hash = '';
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
+function publicBoardTabUrl(boardUrl, tab = 'overview') {
+  const base = normalizePublicBoardUrl(boardUrl);
+  if (!base) return null;
+  const safeTab = ['overview', 'issues', 'prs', 'ci'].includes(tab) ? tab : 'overview';
+  return `${base}#${safeTab}`;
+}
+
+function deliveryEntryTarget(repositoryId, boardUrl, { tab = 'overview', fallback = 'board_settings' } = {}) {
+  const externalUrl = publicBoardTabUrl(boardUrl, tab);
+  if (externalUrl) return { href: externalUrl, external: true };
+  const id = encodeURIComponent(String(repositoryId ?? ''));
+  return {
+    href: fallback === 'overview' ? `#/projects/${id}/overview` : `#/projects/${id}/integrations?tab=board`,
+    external: false,
+  };
+}
+
 // Both the efficiency cards and the project dashboard download the authenticated
 // export for the displayed window. A replaced view must not start a late download.
 function deliveryExportControls(repositoryId, name, windowName, prefix, alive) {
@@ -201,7 +237,16 @@ async function renderCrossRepoDeliverySnapshot(requestVersion) {
 
       // 1. Project link
       const tdRepo = document.createElement('td');
-      const repoLink = consoleLink(`#/projects/${r.repository_id}/overview/delivery`, r.full_name, `查看 ${r.full_name} 交付指标`);
+      const repoTarget = deliveryEntryTarget(r.repository_id, r.public_board_url, { tab: 'overview', fallback: 'overview' });
+      const repoLink = consoleLink(
+        repoTarget.href,
+        r.full_name,
+        repoTarget.external ? `打开 ${r.full_name} 公开看板` : `查看 ${r.full_name} 项目总览`,
+      );
+      if (repoTarget.external) {
+        repoLink.target = '_blank';
+        repoLink.rel = 'noopener';
+      }
       tdRepo.append(repoLink, element('div', `默认分支 ${r.default_branch}`, 'cross-cell-sub'));
 
       // 2. Status

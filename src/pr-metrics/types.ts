@@ -721,6 +721,7 @@ export interface CrossRepoDeliveryRow {
   human_approved_rate_pct: number | null;
   ai_approved_rate_pct: number | null;
   backfill_status: BackfillJobStatus | 'not_started';
+  public_board_url: string | null;
   headline?: CrossRepoEfficiencyHeadline;
 }
 

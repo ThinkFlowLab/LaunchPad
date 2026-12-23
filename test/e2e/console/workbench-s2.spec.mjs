@@ -22,6 +22,7 @@ function snapshotFixture() {
     repositories: [{
       repository_id: 101,
       full_name: 'fixture/project-101',
+      public_board_url: 'https://boards.example.test/boards/fixture/project-101/',
       breaches: [],
       attention: [],
       headline: {
@@ -47,9 +48,10 @@ function snapshotFixture() {
   };
 }
 
-// #50 S2: the Efficiency page renders four health lamps per project, deep-links a lamp into the project delivery view
-// with the 30d window and metric key, keeps existing hash routes working, and stays overflow-free at 390px.
-test('#50 S2 效率看板健康灯可深链到项目交付指标，既有 hash 路由与 390px 布局保持可用', async ({ page }) => {
+// #50 S2: the Efficiency page renders four health lamps per project linking to published public-board tabs
+// (or board settings when unpublished), retires #/projects/:id/overview/delivery via redirect, keeps existing
+// hash routes working, and stays overflow-free at 390px.
+test('#50 S2 效率看板健康灯按公开看板状态直达对应页签或看板设置，旧交付路由平滑重定向且 390px 布局可用', async ({ page }) => {
   test.setTimeout(60000);
   const h = await harness();
   const errors = [];
@@ -57,37 +59,60 @@ test('#50 S2 效率看板健康灯可深链到项目交付指标，既有 hash �
   try {
     const { admin, password } = await setup(h), acc = await account(admin);
     await repository(admin, acc.id, '101');
+    await repository(admin, acc.id, '202');
     await page.setViewportSize({ width: 1440, height: 1000 });
     await signIn(page, h, password);
     await expect(page).toHaveURL(/#\/workbench$/);
 
+    const fixture = snapshotFixture();
+    fixture.repositories.push({
+      ...fixture.repositories[0],
+      repository_id: 202,
+      full_name: 'fixture/project-202',
+      public_board_url: null,
+    });
     await page.route('**/api/pr-metrics/cross-repo-snapshot*', route => route.fulfill({
-      status: 200, contentType: 'application/json', body: JSON.stringify(snapshotFixture()),
+      status: 200, contentType: 'application/json', body: JSON.stringify(fixture),
     }));
     await page.locator('.console-primary-nav').getByRole('link', { name: '效率', exact: true }).click();
     await expect(page).toHaveURL(/#\/efficiency$/);
     await expect(page.getByRole('heading', { name: '效率', exact: true })).toBeVisible();
     const efficiency = page.getByTestId('efficiency-page');
-    await expect(efficiency.getByTestId('efficiency-project-card')).toHaveCount(1);
+    await expect(efficiency.getByTestId('efficiency-project-card')).toHaveCount(2);
     await expect(efficiency).toContainText('对比窗口：近 30 天');
     await expect(efficiency).toContainText('已合 PR 12 / 基线 10');
-    await expect(efficiency.locator('.eff-lamp')).toHaveCount(4);
 
-    // A lamp carries project + metric key + 30d window and lands on the highlighted delivery metric.
-    const lamp = efficiency.locator('a.eff-lamp[data-metric-key="ci_first_pass"]');
-    await expect(lamp).toHaveAttribute('href', '#/projects/101/overview/delivery?window=30d&metric=ci_first_pass');
-    await lamp.click();
-    await expect(page).toHaveURL(/#\/projects\/101\/overview\/delivery\?window=30d&metric=ci_first_pass$/);
-    const focused = page.getByTestId('delivery-metric-ci_first_pass');
-    await expect(focused).toBeVisible();
-    await expect(focused).toHaveClass(/is-focused/);
-    await expect(focused).toContainText('已定位');
+    // Published repository lamps and card action link directly to matching public-board tabs in a new tab.
+    const card101 = efficiency.locator('[data-testid="efficiency-project-card"][data-project-id="101"]');
+    await expect(card101.locator('.eff-lamp')).toHaveCount(4);
+    await expect(card101.locator('a.eff-lamp[data-metric-key="ready_to_merge"]')).toHaveAttribute('href', 'https://boards.example.test/boards/fixture/project-101/#prs');
+    await expect(card101.locator('a.eff-lamp[data-metric-key="review_round_trip"]')).toHaveAttribute('href', 'https://boards.example.test/boards/fixture/project-101/#prs');
+    await expect(card101.locator('a.eff-lamp[data-metric-key="ai_review_dismissal"]')).toHaveAttribute('href', 'https://boards.example.test/boards/fixture/project-101/#prs');
+    const ciLamp101 = card101.locator('a.eff-lamp[data-metric-key="ci_first_pass"]');
+    await expect(ciLamp101).toHaveAttribute('href', 'https://boards.example.test/boards/fixture/project-101/#ci');
+    await expect(ciLamp101).toHaveAttribute('target', '_blank');
+    await expect(ciLamp101).toHaveAttribute('rel', 'noopener');
+    const boardLink101 = card101.getByTestId('efficiency-project-delivery-link');
+    await expect(boardLink101).toHaveText('公开看板 →');
+    await expect(boardLink101).toHaveAttribute('href', 'https://boards.example.test/boards/fixture/project-101/#overview');
+    await expect(boardLink101).toHaveAttribute('target', '_blank');
 
-    // Unknown metric keys fall back to the same delivery overview without a highlight instead of breaking the route.
+    // Unpublished repository falls back cleanly to project public-board settings.
+    const card202 = efficiency.locator('[data-testid="efficiency-project-card"][data-project-id="202"]');
+    const ciLamp202 = card202.locator('a.eff-lamp[data-metric-key="ci_first_pass"]');
+    await expect(ciLamp202).toHaveAttribute('href', '#/projects/202/integrations?tab=board');
+    const boardLink202 = card202.getByTestId('efficiency-project-delivery-link');
+    await expect(boardLink202).toHaveText('公开看板设置 →');
+    await expect(boardLink202).toHaveAttribute('href', '#/projects/202/integrations?tab=board');
+    await boardLink202.click();
+    await expect(page).toHaveURL(/#\/projects\/202\/integrations\?tab=board$/);
+
+    // Retired #/projects/:id/overview/delivery (with query params) smoothly redirects to #/projects/:id/overview.
     await page.goto(h.admin + '/#/projects/101/overview/delivery?window=30d&metric=missing_metric');
-    await expect(page.getByTestId('delivery-health-dashboard')).toBeVisible();
-    await expect(page.locator('.delivery-headline-card.is-focused')).toHaveCount(0);
-    await expect(page.getByTestId('delivery-metric-ci_first_pass')).toBeVisible();
+    await expect(page).toHaveURL(/#\/projects\/101\/overview$/);
+    await expect(page.getByTestId('project-collaboration-workbench')).toBeVisible();
+    await expect(page.locator('.workbench-tabs [data-workbench-view]')).toHaveCount(3);
+    await expect(page.getByTestId('project-delivery-metrics')).toHaveCount(0);
 
     // Existing hash routes stay reachable after the four-destination navigation change.
     await page.goto(h.admin + '/#/inbox');
@@ -98,7 +123,7 @@ test('#50 S2 效率看板健康灯可深链到项目交付指标，既有 hash �
     await expect(page).toHaveURL(/#\/projects\/101\/overview$/);
     await expect(page.getByRole('heading', { name: 'fixture/project-101', exact: true })).toBeVisible();
 
-    // Command palette: Ctrl+K opens, focus returns on Escape, and keyboard selection navigates.
+    // Command palette: Ctrl+K opens, keeps global 效率看板 without retired per-project delivery entries, and returns focus on Escape.
     const kbd = page.locator('.console-scope-kbd');
     await expect(kbd).toBeVisible();
     const trigger = page.locator('#locale-trigger');
@@ -109,6 +134,9 @@ test('#50 S2 效率看板健康灯可深链到项目交付指标，既有 hash �
     await expect(page.locator('#command-palette-input')).toBeFocused();
     await expect.poll(() => page.locator('.command-palette-group').evaluateAll(groups => groups.map(group => group.dataset.group)))
       .toEqual(['commands', 'projects', 'efficiency']);
+    await expect(palette.locator('.command-palette-group[data-group="efficiency"] .command-palette-option')).toHaveCount(1);
+    await expect(palette.locator('.command-palette-group[data-group="efficiency"]')).toContainText('全局效率看板');
+    await expect(palette.locator('.command-palette-group[data-group="efficiency"]')).not.toContainText('交付指标');
     await page.keyboard.press('Escape');
     await expect(palette).toBeHidden();
     await expect(trigger).toBeFocused();

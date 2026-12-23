@@ -177,6 +177,7 @@ test('PR metrics end-to-end: idempotent webhooks, REST RBAC, workbench/PR/careta
   assert.equal(crossAdmin.value.repositories.length, 2);
   assert.equal(crossAdmin.value.repositories[0].repository_id, '101'); // breached repo sorted first
   for (const row of crossAdmin.value.repositories) {
+    assert.equal(row.public_board_url, null);
     assert.ok(row.headline, `headline present for ${row.repository_id}`);
     assert.equal(row.headline.window.name, '7d');
     assert.equal(row.headline.metrics.length, 4);
@@ -212,6 +213,7 @@ test('PR metrics end-to-end: idempotent webhooks, REST RBAC, workbench/PR/careta
   // 4. Verify Workbench, PR Progress filters, and Caretaking overview fusion
   const wbRes = await admin('/api/repositories/101/workbench');
   assert.equal(wbRes.status, 200);
+  assert.equal(wbRes.value.public_board_url, null);
   assert.equal(wbRes.value.delivery_guardrails.main_ci.breached, true);
   assert.equal(wbRes.value.delivery_guardrails.high_risk_stale.count, 1);
 
@@ -226,6 +228,7 @@ test('PR metrics end-to-end: idempotent webhooks, REST RBAC, workbench/PR/careta
 
   const ctOverview = await admin('/api/repositories/101/overview');
   assert.equal(ctOverview.status, 200);
+  assert.equal(ctOverview.value.public_board_url, null);
   assert.equal(ctOverview.value.delivery_health.repository_id, '101');
   assert.equal(ctOverview.value.delivery_health.guardrails.main_ci.breached, true);
 
@@ -238,7 +241,8 @@ test('PR metrics end-to-end: idempotent webhooks, REST RBAC, workbench/PR/careta
   assert.equal(qSingle.status, 201);
   assert.equal(qSingle.value.project_id, '101');
   assert.equal(qSingle.value.quality.reverts_7d_count, 1);
-  assert.equal(qSingle.value.console_path, '#/projects/101/overview/delivery');
+  assert.equal(qSingle.value.public_board_url, null);
+  assert.equal(qSingle.value.console_path, '#/projects/101/integrations?tab=board');
   assert.ok(Array.isArray(qSingle.value.timeseries));
 
   const qCross = await admin('/api/management/query', 'POST', {
@@ -262,7 +266,8 @@ test('PR metrics end-to-end: idempotent webhooks, REST RBAC, workbench/PR/careta
   assert.equal(cmd.status, 201);
   assert.equal(cmd.value.state, 'succeeded');
   assert.equal(cmd.value.result.settings.merge_p90_target_hours, 36);
-  assert.equal(cmd.value.result.console_path, '#/projects/101/overview/delivery');
+  assert.equal(cmd.value.result.public_board_url, null);
+  assert.equal(cmd.value.result.console_path, '#/projects/101/integrations?tab=board');
 
   // 6. Verify Public Board live serving injects sanitized deliveryHealth on both single-repo & /dashboard/data/index.json
   const snapDir = mkdtempSync(join(tmpdir(), 'pb-delivery-snap-'));
@@ -310,6 +315,43 @@ test('PR metrics end-to-end: idempotent webhooks, REST RBAC, workbench/PR/careta
   assert.equal(singleJson.quality.reverts_7d_count, 1);
   assert.equal(singleJson.guardrails.main_ci.breached, true);
   assert.ok(!JSON.stringify(singleJson).includes('sec-dev'), 'single-repo board must not leak author login');
+
+  // Once published, cross-repo snapshot, workbench, overview and management paths expose the live public board URL.
+  const expectedBoardUrl = 'https://boards.example.test/boards/fixture/project-101/';
+  const crossPublished = await admin('/api/pr-metrics/cross-repo-snapshot?window=7d');
+  assert.equal(crossPublished.status, 200);
+  assert.equal(crossPublished.value.repositories.find(r => r.repository_id === '101')?.public_board_url, expectedBoardUrl);
+  assert.equal(crossPublished.value.repositories.find(r => r.repository_id === '102')?.public_board_url, null);
+
+  const wbPublished = await admin('/api/repositories/101/workbench');
+  assert.equal(wbPublished.status, 200);
+  assert.equal(wbPublished.value.public_board_url, expectedBoardUrl);
+
+  const ovPublished = await admin('/api/repositories/101/overview');
+  assert.equal(ovPublished.status, 200);
+  assert.equal(ovPublished.value.public_board_url, expectedBoardUrl);
+
+  const qSinglePublished = await admin('/api/management/query', 'POST', {
+    operation: 'get_pr_metrics',
+    target: { project_id: '101' },
+    arguments: { window: '7d' },
+  });
+  assert.equal(qSinglePublished.status, 201);
+  assert.equal(qSinglePublished.value.public_board_url, expectedBoardUrl);
+  assert.equal(qSinglePublished.value.console_path, expectedBoardUrl);
+
+  const cmdPublished = await admin('/api/management/commands', 'POST', {
+    operation: 'pr_metrics.settings.update',
+    target: { project_id: '101' },
+    arguments: { merge_p90_target_hours: 40 },
+    expected_revision: qSinglePublished.value.revision,
+    idempotency_key: 'idem-pr-metrics-2',
+    source_conversation: 'conv-1',
+    source_message: 'msg-2',
+  });
+  assert.equal(cmdPublished.status, 201);
+  assert.equal(cmdPublished.value.result.public_board_url, expectedBoardUrl);
+  assert.equal(cmdPublished.value.result.console_path, expectedBoardUrl);
 });
 
 test('PrMetricsBackfillWorker supports checkpointed cursor pagination, rate-limit pause/backoff, and resumable completion', async (t) => {

@@ -63,8 +63,8 @@ const sampleSnapshot = {
   sampled_at: '2026-12-19T04:00:00.000Z', window: '7d',
   totals: { repositories: 2, breached: 1, attention: 0, healthy: 1, merged_7d: 9, reverts_7d: 1, reverts_30d: 1, fix_forward_30d: 1, high_risk_stale_total: 1, open_non_draft_total: 5, conflicted_total: 1, main_ci_red_repos: 1, nightly_breached_repos: 0 },
   repositories: [
-    { repository_id: '101', full_name: 'acme/app', health_status: 'breached', breach_count: 2, attention_count: 0, breaches: [{ severity: 'breach', label: '默认分支 CI 持续红灯' }, { severity: 'breach', label: '高风险 PR 滞留超时' }], merged_7d: 4, reverts_7d_count: 1, high_risk_stale_count: 1, conflicted_count: 1, open_non_draft_count: 3, main_ci_status: 'broken', main_ci_red_hours: 3.5 , headline: sampleHeadline },
-    { repository_id: '202', full_name: 'acme/web', health_status: 'healthy', breach_count: 0, attention_count: 0, breaches: [], merged_7d: 5, reverts_7d_count: 0, high_risk_stale_count: 0, conflicted_count: 0, open_non_draft_count: 2, main_ci_status: 'healthy', main_ci_red_hours: 0 },
+    { repository_id: '101', full_name: 'acme/app', health_status: 'breached', breach_count: 2, attention_count: 0, breaches: [{ severity: 'breach', label: '默认分支 CI 持续红灯' }, { severity: 'breach', label: '高风险 PR 滞留超时' }], merged_7d: 4, reverts_7d_count: 1, high_risk_stale_count: 1, conflicted_count: 1, open_non_draft_count: 3, main_ci_status: 'broken', main_ci_red_hours: 3.5, public_board_url: 'https://boards.example.test/boards/acme/app/', headline: sampleHeadline },
+    { repository_id: '202', full_name: 'acme/web', health_status: 'healthy', breach_count: 0, attention_count: 0, breaches: [], merged_7d: 5, reverts_7d_count: 0, high_risk_stale_count: 0, conflicted_count: 0, open_non_draft_count: 2, main_ci_status: 'healthy', main_ci_red_hours: 0, public_board_url: null, headline: sampleHeadline },
   ],
 };
 
@@ -124,15 +124,26 @@ test('daily workbench renders three read-only sections from the existing APIs', 
   assert.equal(projectLink.href, '#/projects/101/overview');
   const projectAnchors = anchors(projects);
   assert.ok(projectAnchors.some(a => a.textContent === '查看全部项目 →' && a.href === '#/projects'));
-  const headline = byTestId(projects, 'workbench-headline');
-  assert.ok(headline, 'efficiency health lamps render on the project card');
-  const lamps = [];
-  walk(headline, node => { if (node.dataset?.metricKey) lamps.push(node); });
-  assert.deepEqual(lamps.map(l => [l.dataset.metricKey, l.dataset.status]), [
+  const headlines = [];
+  walk(projects, node => { if (node.dataset?.testid === 'workbench-headline') headlines.push(node); });
+  assert.equal(headlines.length, 2, 'efficiency health lamps render on both project cards');
+  const lamps101 = [];
+  walk(headlines[0], node => { if (node.dataset?.metricKey) lamps101.push(node); });
+  assert.deepEqual(lamps101.map(l => [l.dataset.metricKey, l.dataset.status]), [
     ['ready_to_merge', 'green'], ['review_round_trip', 'yellow'], ['ai_review_dismissal', 'red'], ['ci_first_pass', 'yellow'],
   ]);
-  assert.equal(lamps[0].href, '#/projects/101/overview/delivery?window=30d&metric=ready_to_merge');
-  assert.ok((lamps[0].attributes['aria-label'] || '').includes('Ready→合入耗时：绿灯'));
+  assert.equal(lamps101[0].href, 'https://boards.example.test/boards/acme/app/#prs');
+  assert.equal(lamps101[1].href, 'https://boards.example.test/boards/acme/app/#prs');
+  assert.equal(lamps101[2].href, 'https://boards.example.test/boards/acme/app/#prs');
+  assert.equal(lamps101[3].href, 'https://boards.example.test/boards/acme/app/#ci');
+  assert.equal(lamps101[0].target, '_blank');
+  assert.equal(lamps101[0].rel, 'noopener');
+  assert.ok((lamps101[0].attributes['aria-label'] || '').includes('Ready→合入耗时：绿灯'));
+
+  const lamps202 = [];
+  walk(headlines[1], node => { if (node.dataset?.metricKey) lamps202.push(node); });
+  assert.equal(lamps202[0].href, '#/projects/202/integrations?tab=board');
+  assert.equal(lamps202[0].target, undefined);
 
   assert.deepEqual(page.requests, [
     'GET /api/workbench?section=all&limit=50&offset=0',

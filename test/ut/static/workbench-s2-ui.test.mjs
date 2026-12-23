@@ -35,11 +35,11 @@ const headline = {
   ],
 };
 
-test('efficiency dashboard renders four health lamps per project and deep-links each lamp to the 30d delivery metric', async () => {
+test('efficiency dashboard renders four health lamps per project linking to public board tabs or board settings fallback', async () => {
   const snapshot = {
     repositories: [
-      { repository_id: '101', full_name: 'acme/app', headline },
-      { repository_id: '202', full_name: 'acme/web', headline: { ...headline, merged_current: 4, merged_baseline: 3, sufficient: false, metrics: headline.metrics.map(m => ({ ...m, status: 'gray', ratio: null })) } },
+      { repository_id: '101', full_name: 'acme/app', public_board_url: 'https://boards.example.test/boards/acme/app/', headline },
+      { repository_id: '202', full_name: 'acme/web', public_board_url: null, headline: { ...headline, merged_current: 4, merged_baseline: 3, sufficient: false, metrics: headline.metrics.map(m => ({ ...m, status: 'gray', ratio: null })) } },
     ],
   };
   const page = loadConsole(['static/app.js', 'static/views.js', 'static/workbench.js', 'static/efficiency.js'], (method, path) => {
@@ -61,10 +61,26 @@ test('efficiency dashboard renders four health lamps per project and deep-links 
   assert.ok(textOf(root).includes('数据不足：30 天已合 PR 需达到 10 个（当前 4，基线 3）'));
   const lamps = anchors(cards[0]).filter(a => a.dataset.metricKey);
   assert.deepEqual(lamps.map(a => a.dataset.metricKey), ['ready_to_merge', 'review_round_trip', 'ai_review_dismissal', 'ci_first_pass']);
-  assert.equal(lamps[0].href, '#/projects/101/overview/delivery?window=30d&metric=ready_to_merge');
+  assert.equal(lamps[0].href, 'https://boards.example.test/boards/acme/app/#prs');
+  assert.equal(lamps[1].href, 'https://boards.example.test/boards/acme/app/#prs');
+  assert.equal(lamps[2].href, 'https://boards.example.test/boards/acme/app/#prs');
+  assert.equal(lamps[3].href, 'https://boards.example.test/boards/acme/app/#ci');
+  assert.equal(lamps[0].target, '_blank');
+  assert.equal(lamps[0].rel, 'noopener');
   assert.equal(lamps[2].dataset.status, 'red');
-  const deliveryLink = anchors(cards[0]).find(a => a.dataset.testid === 'efficiency-project-delivery-link');
-  assert.equal(deliveryLink.href, '#/projects/101/overview/delivery?window=30d');
+  const boardLink = anchors(cards[0]).find(a => a.dataset.testid === 'efficiency-project-delivery-link');
+  assert.equal(boardLink.textContent, '公开看板 →');
+  assert.equal(boardLink.href, 'https://boards.example.test/boards/acme/app/#overview');
+  assert.equal(boardLink.target, '_blank');
+  assert.equal(boardLink.rel, 'noopener');
+
+  const lamps202 = anchors(cards[1]).filter(a => a.dataset.metricKey);
+  assert.equal(lamps202[0].href, '#/projects/202/integrations?tab=board');
+  assert.equal(lamps202[0].target, undefined);
+  const boardLink202 = anchors(cards[1]).find(a => a.dataset.testid === 'efficiency-project-delivery-link');
+  assert.equal(boardLink202.textContent, '公开看板设置 →');
+  assert.equal(boardLink202.href, '#/projects/202/integrations?tab=board');
+  assert.equal(boardLink202.target, undefined);
 });
 
 test('command palette groups follow the fixed order, cap each group at 5 and total at 20, and only search provided permission-scoped data', () => {
@@ -82,6 +98,7 @@ test('command palette groups follow the fixed order, cap each group at 5 and tot
       order: ordered.map(g => g.key),
       counts: ordered.map(g => g.items.length),
       total: ordered.reduce((n, g) => n + g.items.length, 0),
+      efficiencyItems: ordered.find(g => g.key === 'efficiency')?.items.map(i => [i.id, i.href]) || [],
       search: search.map(g => [g.key, g.items.map(i => i.title)]),
       unknown,
     };
@@ -89,6 +106,7 @@ test('command palette groups follow the fixed order, cap each group at 5 and tot
   assert.deepEqual(res.order, ['commands', 'projects', 'tasks', 'actions', 'efficiency']);
   assert.ok(res.counts.every(n => n <= 5), JSON.stringify(res.counts));
   assert.ok(res.total <= 20);
+  assert.deepEqual(res.efficiencyItems, [['efficiency:global', '#/efficiency']]);
   assert.deepEqual(res.search[0][0], 'projects');
   assert.ok(res.search.some(([, titles]) => titles.some(title => title.includes('repo-3'))));
   assert.deepEqual(res.unknown, []);
@@ -211,39 +229,24 @@ test('plain-language labels stay intact while the glossary technical details blo
   assert.ok(!readFileSync('static/shell.css', 'utf8').includes('.technical-details'));
 });
 
-test('efficiency deep-link query picks the 30d window and metric, falling back to the project delivery view for unknown values', () => {
-  const page = loadConsole(['static/app.js', 'static/views.js', 'static/overview.js'], () => [200, {}]);
-  page.run("location.hash = '#/projects/101/overview/delivery?window=30d&metric=ci_first_pass'");
-  assert.equal(page.run('deliveryInitialWindow()'), '30d');
-  assert.equal(page.run('deliveryFocusMetric()'), 'ci_first_pass');
-  page.run("location.hash = '#/projects/101/overview/delivery?window=30d&metric=unknown_metric'");
-  assert.equal(page.run('deliveryFocusMetric()'), null);
-  page.run("location.hash = '#/projects/101/overview/delivery?window=999d'");
-  assert.equal(page.run('deliveryInitialWindow()'), '7d');
-
-  const snap = {
-    observability: {
-      dwell: { ready_to_merge: { p50_hours: 6, p90_hours: 10, samples: 12 }, ttfr: { p50_hours: 3, samples: 12 }, review_to_approval: { p50_hours: 2 }, review_rounds: { p95: 2 } },
-      ai_review: { available: true, resolution_rate_pct: 75, dismissed_rate_pct: 25, must_fix_resolution_rate_pct: 80, findings_total: 8 },
-      ci_gate: { available: true, first_pass_rate_pct: 80, rerun_waste_rate_pct: 10, runs: 5 },
-    },
-  };
-  const focusedCard = page.run(`(() => {
-    const el = deliveryHeadlineSection(${JSON.stringify(snap)}, 'ci_first_pass');
-    const cards = el.querySelectorAll('.delivery-headline-card');
-    return {
-      count: cards.length,
-      keys: cards.map(c => c.dataset.metricKey),
-      focused: cards.filter(c => c.classList.contains('is-focused')).map(c => c.dataset.metricKey),
-      titles: cards.map(c => c.querySelector('.delivery-metric-title').textContent),
-      focusedText: cards.find(c => c.classList.contains('is-focused')).querySelectorAll('span').map(s => s.textContent).join(' '),
-    };
-  })()`);
-  assert.ok(focusedCard.focusedText.includes('已定位'));
-  assert.ok(focusedCard.titles.includes('CI 首次通过率'));
-  assert.equal(focusedCard.count, 4);
-  assert.deepEqual(focusedCard.keys, ['ready_to_merge', 'review_round_trip', 'ai_review_dismissal', 'ci_first_pass']);
-  assert.deepEqual(focusedCard.focused, ['ci_first_pass']);
+test('retired overview/delivery links with query params redirect smoothly to project overview', () => {
+  const page = loadConsole(['static/app.js', 'static/views.js', 'static/project.js', 'static/workspace.js'], () => [200, {}]);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(page.run("normalizeProjectHash('#/projects/101/overview/delivery?window=30d&metric=ci_first_pass')"))),
+    { hash: '#/projects/101/overview' },
+  );
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(page.run("normalizeProjectHash('#/projects/101/overview/delivery?window=30d&metric=unknown_metric')"))),
+    { hash: '#/projects/101/overview' },
+  );
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(page.run("normalizeProjectHash('#/projects/101/overview/ops')"))),
+    { hash: '#/projects/101/overview' },
+  );
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(page.run("parseWorkbenchRoute('delivery')"))),
+    { view: 'workbench', subview: null, group: 'all', offset: 0 },
+  );
 });
 
 test('efficiency dashboard exports JSON and CSV per project with the displayed window', async () => {

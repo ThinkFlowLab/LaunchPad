@@ -78,7 +78,7 @@ function createOverviewPublicBoard({ repositoryId, alive, onRevoke }) {
   editorLink.href = `#/projects/${encodeURIComponent(repositoryId)}/board-editor`;
   editorLink.dataset.testid = 'overview-board-open-editor';
   const settings = element('a', '', 'button-link btn-secondary');
-  settings.href = `#/projects/${encodeURIComponent(repositoryId)}/members?tab=board`;
+  settings.href = `#/projects/${encodeURIComponent(repositoryId)}/integrations?tab=board`;
   actionWrap.append(editorLink, settings);
   section.append(content);
 
@@ -119,7 +119,7 @@ function createCaretakingOverviewController({
   onRevoke,
   onLiveCapacity,
   onSummaryBadge,
-  onDeliveryBadge,
+  onPublicBoardUrl,
 }) {
   const state = {
     data: null,
@@ -178,8 +178,8 @@ function createCaretakingOverviewController({
         const score = data.latest_run?.overall_score;
         onSummaryBadge(typeof score === 'number' ? String(score) : '—');
       }
-      if (typeof onDeliveryBadge === 'function' && data.delivery_health?.health_status) {
-        onDeliveryBadge(data.delivery_health.health_status);
+      if (typeof onPublicBoardUrl === 'function') {
+        onPublicBoardUrl(data.public_board_url || null);
       }
       // Refresh expanded goal detail if open and goal still exists
       if (state.expandedGoalId && (data.goals || []).some(g => g.id === state.expandedGoalId)) {
@@ -526,17 +526,29 @@ function createCaretakingOverviewController({
       cardEl.append(fb);
     }
 
-    // Cross-reference strip pointing to the dedicated real-time Delivery Metrics tab
+    // Cross-reference strip pointing to the project's published public board (or board settings if unpublished)
     const crossStrip = element('div', '', 'overview-crosslink-strip');
     const dh = data.delivery_health;
     const dhNote = dh?.health_status === 'breached'
       ? `实时交付指标当前存在 ${Array.isArray(dh.breaches) ? dh.breaches.filter(b => b.severity === 'breach').length : 1} 项越线告警，并已同步作为 AI 评估客观输入。`
       : dh?.health_status === 'attention'
         ? '实时交付指标当前存在质量关注提醒，并已同步作为 AI 评估客观输入。'
-        : 'PR 交付速度、回滚率、定时回归与主干 CI 等实时客观指标已独立展示，并同步作为 AI 评估输入。';
+        : 'PR 交付速度、回滚率、定时回归与主干 CI 等实时客观指标已融合至项目公开看板，并同步作为 AI 评估输入。';
+    const boardTarget = typeof deliveryEntryTarget === 'function'
+      ? deliveryEntryTarget(repositoryId, data.public_board_url, { tab: 'overview', fallback: 'board_settings' })
+      : { href: `#/projects/${encodeURIComponent(repositoryId)}/integrations?tab=board`, external: false };
+    const boardAction = consoleLink(
+      boardTarget.href,
+      boardTarget.external ? '打开公开看板 →' : (perms.can_configure ? '配置公开看板 →' : '查看公开看板设置 →'),
+    );
+    if (boardTarget.external) {
+      boardAction.target = '_blank';
+      boardAction.rel = 'noopener';
+    }
+    boardAction.dataset.testid = 'overview-delivery-board-link';
     crossStrip.append(
       element('span', dhNote, 'overview-crosslink-text'),
-      consoleLink(`#/projects/${encodeURIComponent(repositoryId)}/overview/delivery`, '查看实时交付指标 →'),
+      boardAction,
     );
     cardEl.append(crossStrip);
 

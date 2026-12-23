@@ -31,7 +31,7 @@ function workspaceOverview() {
   const root = element('section', '', 'workspace-overview');
   const alive = () => root.isConnected && me?.id === owner && current?.id === id && current.section === 'overview' && location.hash === routeKey;
 
-  // Four primary tabs: 协作看板, Issue 与 PR, 交付指标, 项目体检 (角色并发视图已合并至 AI 团队 → 角色池).
+  // Three primary tabs: 协作看板, Issue 与 PR, 项目体检 (角色并发视图已合并至 AI 团队 → 角色池；交付指标已收口至公开看板与全局效率看板).
   const topBar = element('div', '', 'workbench-top');
   const viewTabs = element('nav', '', 'workbench-tabs');
   viewTabs.setAttribute('aria-label', '项目工作台视图');
@@ -55,14 +55,6 @@ function workspaceOverview() {
   objectsTab.append(element('span', 'Issue 与 PR'));
   if (viewMode === 'objects') objectsTab.setAttribute('aria-current', 'page');
 
-  const deliveryTab = element('a', '', 'workbench-tab');
-  deliveryTab.href = `#/projects/${id}/overview/delivery`;
-  deliveryTab.dataset.workbenchView = 'delivery';
-  const deliveryStatusBadge = element('span', '', 'workbench-tab-status');
-  deliveryStatusBadge.hidden = true;
-  deliveryTab.append(element('span', '交付指标'), deliveryStatusBadge);
-  if (viewMode === 'delivery') deliveryTab.setAttribute('aria-current', 'page');
-
   const healthTab = element('a', '', 'workbench-tab');
   healthTab.href = `#/projects/${id}/overview/health`;
   healthTab.dataset.workbenchView = 'health';
@@ -71,7 +63,7 @@ function workspaceOverview() {
   healthTab.append(element('span', '项目体检'), summaryScoreBadge);
   if (viewMode === 'health') healthTab.setAttribute('aria-current', 'page');
 
-  viewTabs.append(workbenchTab, objectsTab, deliveryTab, healthTab);
+  viewTabs.append(workbenchTab, objectsTab, healthTab);
 
   const rightBar = element('div', '', 'workbench-right-bar');
   const liveSummary = element('div', '', 'workbench-live-stats');
@@ -227,11 +219,6 @@ function workspaceOverview() {
   const workbenchSection = element('section', '', 'workbench-collab-section');
   workbenchSection.dataset.testid = 'project-collaboration-workbench';
   workbenchSection.hidden = viewMode !== 'workbench';
-
-  // Delivery Metrics Section (overview/delivery: real-time objective PR metrics & guardrails)
-  const deliverySection = element('section', '', 'workbench-delivery-section');
-  deliverySection.dataset.testid = 'project-delivery-metrics';
-  deliverySection.hidden = viewMode !== 'delivery';
 
   // Project Checkup (formerly AI Evaluation & Roadmap) Section (#1564, overview/health & legacy overview/summary)
   const summarySection = element('section', '', 'workbench-summary-section');
@@ -454,14 +441,16 @@ function workspaceOverview() {
   const footerLinkSpec = [
     ['角色池 →', `#/projects/${id}/ai/roles`],
     ['全部任务 →', `#/projects/${id}/overview/tasks`],
-    ['交付指标 →', `#/projects/${id}/overview/delivery`],
+    ['公开看板设置 →', `#/projects/${id}/integrations?tab=board`],
     ['角色与并发配置 →', `#/projects/${id}/roles`],
     ['待处理中心 →', consolePageAddress('inbox', id)],
     ['项目电脑状态 →', `#/projects/${id}/machine`],
   ];
+  let boardQuickLink = null;
   for (const [label, href] of footerLinkSpec) {
     const a = element('a', label, 'workbench-quick-link');
     a.href = href;
+    if (href === `#/projects/${id}/integrations?tab=board`) boardQuickLink = a;
     quickLinks.append(a);
   }
   footer.append(healthStatus, quickLinks);
@@ -469,7 +458,6 @@ function workspaceOverview() {
   root.append(
     ...(viewMode === 'objects' ? [objectsFlow] : []),
     ...(viewMode === 'workbench' ? [workbenchSection] : []),
-    ...(viewMode === 'delivery' ? [deliverySection] : []),
     ...(viewMode === 'health' ? [summarySection] : []),
     ...(viewMode === 'tasks' ? [taskSection] : []),
     ...(isIssuesView ? [issueSection] : []),
@@ -838,19 +826,19 @@ function workspaceOverview() {
     statSlots.textContent = `项目并发名额：${running} / ${slots}`;
   };
 
-  const applyDeliveryBadge = status => {
-    if (status === 'breached') {
-      deliveryStatusBadge.textContent = '越线';
-      deliveryStatusBadge.className = 'workbench-tab-status is-danger';
-      deliveryStatusBadge.hidden = false;
-    } else if (status === 'attention') {
-      deliveryStatusBadge.textContent = '关注';
-      deliveryStatusBadge.className = 'workbench-tab-status is-warning';
-      deliveryStatusBadge.hidden = false;
+  const applyPublicBoardLink = url => {
+    if (!boardQuickLink) return;
+    const target = typeof deliveryEntryTarget === 'function'
+      ? deliveryEntryTarget(id, url, { tab: 'overview', fallback: 'board_settings' })
+      : { href: `#/projects/${id}/integrations?tab=board`, external: false };
+    boardQuickLink.href = target.href;
+    boardQuickLink.textContent = target.external ? '公开看板 →' : '公开看板设置 →';
+    if (target.external) {
+      boardQuickLink.target = '_blank';
+      boardQuickLink.rel = 'noopener';
     } else {
-      deliveryStatusBadge.textContent = '';
-      deliveryStatusBadge.className = 'workbench-tab-status';
-      deliveryStatusBadge.hidden = true;
+      boardQuickLink.removeAttribute('target');
+      boardQuickLink.removeAttribute('rel');
     }
   };
 
@@ -870,27 +858,17 @@ function workspaceOverview() {
             workbenchPendingBadge.hidden = true;
           }
         },
-        onDeliveryBadge: applyDeliveryBadge,
+        onPublicBoardUrl: applyPublicBoardLink,
         onCanWriteTasks: writable => { newTaskBtn.hidden = !writable; },
       })
     : null;
 
-  const publicBoard = (viewMode === 'health' || viewMode === 'delivery')
+  const publicBoard = viewMode === 'health'
     ? createOverviewPublicBoard({ repositoryId: id, alive, onRevoke: revoke })
     : null;
   if (publicBoard) {
-    root.insertBefore(publicBoard.section, viewMode === 'delivery' ? deliverySection : summarySection);
+    root.insertBefore(publicBoard.section, summarySection);
   }
-
-  const deliveryCtrl = viewMode === 'delivery' && typeof createDeliveryMetricsTabController === 'function'
-    ? createDeliveryMetricsTabController({
-        repositoryId: id,
-        container: deliverySection,
-        alive,
-        onRevoke: revoke,
-        onDeliveryBadge: applyDeliveryBadge,
-      })
-    : null;
 
   const summaryCtrl = viewMode === 'health' && typeof createCaretakingOverviewController === 'function'
     ? createCaretakingOverviewController({
@@ -899,7 +877,7 @@ function workspaceOverview() {
         alive,
         onRevoke: revoke,
         onLiveCapacity: applyLiveCapacity,
-        onDeliveryBadge: applyDeliveryBadge,
+        onPublicBoardUrl: applyPublicBoardLink,
         onSummaryBadge: text => {
           if (text && text !== '—') {
             summaryScoreBadge.textContent = text;
@@ -925,13 +903,6 @@ function workspaceOverview() {
         } else {
           // 5s background poll in workbench mode strictly hits ONLY GET /api/repositories/:id/workbench/status.
           await workbenchCtrl.pollStatus();
-        }
-      } else if (viewMode === 'delivery' && deliveryCtrl) {
-        if (!initialLoaded || manual) {
-          initialLoaded = true;
-          await Promise.all([deliveryCtrl.loadFull(), publicBoard.load(), loadRoleBoard(), environment()]);
-        } else {
-          await loadRoleBoard();
         }
       } else if (viewMode === 'health' && summaryCtrl) {
         if (!initialLoaded || manual) {

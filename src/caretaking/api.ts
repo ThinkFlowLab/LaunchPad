@@ -27,6 +27,7 @@ import {
 } from './types.js';
 import { isFindingSnoozeActive } from './scoring.js';
 import { getRepositoryDeliverySnapshot, getRepositoryDeliveryTimeseries } from '../pr-metrics/snapshot.js';
+import { boardStatus } from '../public-board/state.js';
 import {
   createCaretakingGoal,
   deleteCaretakingGoal,
@@ -266,6 +267,7 @@ export async function buildRepositoryOverview(store: Store, repositoryId: string
     goal_counts: goalCounts,
     finding_states: findingRows.map(f => ({ ...f, snooze_active: isFindingSnoozeActive(f, nowMs) })),
     live: await buildLiveCapacitySummary(store, repositoryId),
+    public_board_url: await boardStatus(store, repositoryId).then(b => (b.state === 'published' && b.url ? b.url : null)),
     delivery_health: {
       ...await getRepositoryDeliverySnapshot(store, repositoryId, { window: '7d', nowMs }),
       weekly_trend: await getRepositoryDeliveryTimeseries(store, repositoryId, { window: '180d', nowMs }),

@@ -272,26 +272,31 @@ test.describe('project-subpage-loading', () => {
   });
 });
 
-test('delivery tab opens on the public board card with no custom dashboard panel, and the retired ops link falls back to it',async({page})=>{
+test('retired overview/delivery and overview/ops links redirect to 3-tab project overview while health keeps the public board card',async({page})=>{
   const {h,password}=await fixture(),errors=[];page.on('pageerror',e=>errors.push(e.message));
   try {
-    // A saved overview/ops link lands on the delivery tab instead of a not-found page.
+    // Saved overview/ops and overview/delivery links redirect cleanly to #/projects/101/overview instead of 404.
     await login(page,h,password,'administrator','#/projects/101/overview/ops');
+    await expect(page).toHaveURL(/#\/projects\/101\/overview$/);
     const tabs=page.locator('.workbench-tabs [data-workbench-view]');
-    await expect(tabs).toHaveCount(4);
+    await expect(tabs).toHaveCount(3);
+    await expect(page.locator('.workbench-tabs')).not.toContainText('交付指标');
     await expect(page.locator('.workbench-tabs')).not.toContainText('现网指标');
     await expect(page.locator('.workbench-tabs')).not.toContainText('角色视图');
-    await expect(page.locator('[data-workbench-view="delivery"]')).toHaveAttribute('aria-current','page');
-    await expect(page.getByTestId('project-delivery-metrics')).toBeVisible();
+    await expect(page.locator('[data-workbench-view="workbench"]')).toHaveAttribute('aria-current','page');
+    await expect(page.getByTestId('project-collaboration-workbench')).toBeVisible();
+    await expect(page.getByTestId('project-delivery-metrics')).toHaveCount(0);
 
-    // The tab bar is directly followed by the public board card, then the delivery metrics.
-    await page.locator('[data-workbench-view="delivery"]').click();
-    await expect(page).toHaveURL(/#\/projects\/101\/overview\/delivery$/);
+    await page.goto(`${h.admin}/#/projects/101/overview/delivery?window=30d&metric=ready_to_merge`);
+    await expect(page).toHaveURL(/#\/projects\/101\/overview$/);
+    await expect(page.getByTestId('project-collaboration-workbench')).toBeVisible();
+
+    // Project Checkup keeps the public board card directly above the caretaking overview section.
+    await page.locator('[data-workbench-view="health"]').click();
+    await expect(page).toHaveURL(/#\/projects\/101\/overview\/health$/);
     await expect(page.getByTestId('overview-board-open-editor')).toHaveText('可视化编辑公开看板');
-    await expect(page.locator('.workspace-overview > .workbench-top + .overview-public-board + [data-testid="project-delivery-metrics"]')).toHaveCount(1);
-    await expect(page.getByTestId('delivery-health-dashboard')).toBeVisible();
-    await expect(page.getByTestId('delivery-custom-dashboard')).toHaveCount(0);
-    await expect(page.getByRole('heading',{name:'交付指标看板',exact:true})).toHaveCount(0);
+    await expect(page.locator('.workspace-overview > .workbench-top + .overview-public-board + [data-testid="project-caretaking-overview"]')).toHaveCount(1);
+    await expect(page.getByTestId('project-delivery-metrics')).toHaveCount(0);
     expect(errors).toEqual([]);
   } finally { await h.stop(); }
 });

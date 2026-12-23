@@ -1,12 +1,11 @@
 // Project workbench (#952, #1215, #1222, #1564, Human-AI Collaboration Workbench):
-// Four primary tabs under #/projects/:id/overview:
+// Three primary tabs under #/projects/:id/overview:
 // 1. Default "协作看板" (Collaboration Workbench, overview): human decisions, PRs awaiting human review, live AI activity + steppers, recent outcomes + skip reasons, and collapsed system blockers.
 // 2. "Issue 与 PR" (Objects, overview/objects, overview/issues, overview/prs): per-Issue and per-PR lifecycle boards with expandable dispatch/task chains.
-// 3. "交付指标" (Delivery Metrics, overview/delivery): real-time objective PR delivery efficiency, quality stability, Nightly/release health, guardrails, formal approval observation, and weekly trend.
-// 4. "项目体检" (Project Checkup, formerly AI Evaluation & Roadmap, overview/health, legacy overview/summary): 6-dim native SVG health radar, trend, findings, public board link, and unified roadmap goals.
+// 3. "项目体检" (Project Checkup, formerly AI Evaluation & Roadmap, overview/health, legacy overview/summary): 6-dim native SVG health radar, trend, findings, public board link, and unified roadmap goals.
 // Role concurrency monitoring & inline skill management live in AI 团队 -> 角色池 (#/projects/:id/ai/roles).
 // Secondary drill-down route overview/tasks remains fully functional with return links to overview and role pool.
-// The retired overview/ops route falls back to the delivery tab so saved links keep working.
+// Retired overview/delivery and overview/ops links redirect to #/projects/:id/overview so saved links keep working.
 
 const workspaceTaskGroups = [
   ['all', '全部'],
@@ -76,9 +75,8 @@ const roleDutyLabels = {
 };
 
 function parseWorkbenchRoute(item) {
-  if (!item || item === 'workbench') return { view: 'workbench', subview: null, group: 'all', offset: 0 };
+  if (!item || item === 'workbench' || item === 'delivery' || item === 'ops') return { view: 'workbench', subview: null, group: 'all', offset: 0 };
   if (item === 'objects') return { view: 'objects', subview: 'issues', group: 'all', offset: 0 };
-  if (item === 'delivery' || item === 'ops') return { view: 'delivery', subview: null, group: 'all', offset: 0 };
   if (item === 'health' || item === 'summary') return { view: 'health', subview: null, group: 'all', offset: 0 };
   if (item === 'tasks') return { view: 'tasks', subview: null, group: 'all', offset: 0 };
   if (item === 'issues') return { view: 'objects', subview: 'issues', group: 'all', offset: 0 };

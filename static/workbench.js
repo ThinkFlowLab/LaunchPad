@@ -110,8 +110,12 @@ function efficiencyMetricAria(metric) {
     : '';
   return `${meta.label}：${status}${value}${baseline}`;
 }
-function efficiencyMetricHref(repositoryId, key, windowName = '30d') {
-  return `#/projects/${encodeURIComponent(String(repositoryId))}/overview/delivery?window=${encodeURIComponent(windowName)}&metric=${encodeURIComponent(key)}`;
+function efficiencyMetricTarget(row, key) {
+  const tab = typeof publicBoardTabForMetric === 'function' ? publicBoardTabForMetric(key) : 'overview';
+  if (typeof deliveryEntryTarget === 'function') {
+    return deliveryEntryTarget(row?.repository_id, row?.public_board_url, { tab, fallback: 'board_settings' });
+  }
+  return { href: `#/projects/${encodeURIComponent(String(row?.repository_id ?? ''))}/integrations?tab=board`, external: false };
 }
 function renderEfficiencyHeadline(row, { compact = false } = {}) {
   const headline = row && row.headline;
@@ -119,7 +123,6 @@ function renderEfficiencyHeadline(row, { compact = false } = {}) {
   const wrap = element('div', compact ? 'eff-headline eff-headline-compact' : 'eff-headline');
   wrap.dataset.testid = compact ? 'workbench-headline' : 'efficiency-headline';
   wrap.dataset.projectId = String(row?.repository_id || '');
-  const windowName = headline?.window?.name || '30d';
   if (!metrics.length) {
     wrap.append(element('span', '效率健康灯暂无数据', 'eff-empty'));
     return wrap;
@@ -133,7 +136,12 @@ function renderEfficiencyHeadline(row, { compact = false } = {}) {
   for (const metric of metrics) {
     const meta = EFFICIENCY_METRIC_META[metric.key] || { label: metric.key, short: metric.key, hint: '' };
     const link = element('a', '', `eff-lamp is-${metric.status || 'gray'}`);
-    link.href = efficiencyMetricHref(row.repository_id, metric.key, windowName);
+    const target = efficiencyMetricTarget(row, metric.key);
+    link.href = target.href;
+    if (target.external) {
+      link.target = '_blank';
+      link.rel = 'noopener';
+    }
     link.dataset.metricKey = metric.key;
     link.dataset.status = metric.status || 'gray';
     link.setAttribute('aria-label', efficiencyMetricAria(metric));
@@ -512,7 +520,7 @@ function createCollaborationWorkbenchController({
   onRevoke,
   onLiveCapacity,
   onPendingBadge,
-  onDeliveryBadge,
+  onPublicBoardUrl,
   onCanWriteTasks,
 }) {
   const wbState = {
@@ -556,11 +564,8 @@ function createCollaborationWorkbenchController({
         const pendingHuman = Number(data.counts?.decisions ?? 0) + Number(data.counts?.human_reviews ?? 0);
         onPendingBadge(pendingHuman);
       }
-      if (typeof onDeliveryBadge === 'function' && data.delivery_guardrails) {
-        const dg = data.delivery_guardrails;
-        const breached = Boolean(dg.main_ci?.breached || dg.high_risk_stale?.breached || dg.open_conflicts?.breached);
-        const attention = !breached && dg.main_ci?.status === 'broken';
-        onDeliveryBadge(breached ? 'breached' : attention ? 'attention' : 'healthy');
+      if (typeof onPublicBoardUrl === 'function') {
+        onPublicBoardUrl(data.public_board_url || null);
       }
       if (typeof onCanWriteTasks === 'function') {
         onCanWriteTasks(data.can_write_tasks !== false);
@@ -663,9 +668,13 @@ function createCollaborationWorkbenchController({
       const guardBar = element('div', '', 'wb-guardrail-strip');
       guardBar.dataset.testid = 'workbench-delivery-guardrails';
 
-      const makeGuardLink = (href, label, value, toneClass, testId) => {
+      const makeGuardLink = (href, label, value, toneClass, testId, external = false) => {
         const a = element('a', '', `wb-guard-pill${toneClass ? ' ' + toneClass : ''}`);
         a.href = href;
+        if (external) {
+          a.target = '_blank';
+          a.rel = 'noopener';
+        }
         a.dataset.testid = testId;
         a.append(element('span', label, 'wb-guard-label'), element('strong', value, 'wb-guard-value'));
         return a;
@@ -679,9 +688,15 @@ function createCollaborationWorkbenchController({
       const hrVal = hr.breached ? `${hr.count} 个滞留告警` : '0 个';
       const cfTone = cf.breached ? 'is-danger' : (cf.conflicted_count > 0 ? 'is-warning' : '');
       const cfVal = `${cf.conflict_ratio_pct ?? 0}% (${cf.conflicted_count ?? 0}/${cf.open_non_draft_count ?? 0})`;
+      const mainCiTarget = typeof deliveryEntryTarget === 'function'
+        ? deliveryEntryTarget(repositoryId, data.public_board_url, {
+            tab: typeof publicBoardTabForMetric === 'function' ? publicBoardTabForMetric('main_ci') : 'ci',
+            fallback: 'board_settings',
+          })
+        : { href: `#/projects/${encodeURIComponent(repositoryId)}/integrations?tab=board`, external: false };
 
       guardBar.append(
-        makeGuardLink(`#/projects/${repositoryId}/overview/delivery`, `默认分支 ${dg.default_branch || 'main'} CI`, ciVal, ciTone, 'wb-guard-main-ci'),
+        makeGuardLink(mainCiTarget.href, `默认分支 ${dg.default_branch || 'main'} CI`, ciVal, ciTone, 'wb-guard-main-ci', mainCiTarget.external),
         makeGuardLink(`#/projects/${repositoryId}/overview/prs?filter=high_risk_stale`, `高风险 PR 滞留 >${hr.sla_hours || 24}h`, hrVal, hrTone, 'wb-guard-high-risk'),
         makeGuardLink(`#/projects/${repositoryId}/overview/prs?filter=conflicted`, '开放 PR 冲突占比', cfVal, cfTone, 'wb-guard-conflicts'),
       );

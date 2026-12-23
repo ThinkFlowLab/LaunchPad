@@ -30,6 +30,7 @@ import { computeReleaseOverdueDays, evaluateNightlyHealthLive } from './nightly-
 import { computeDeliveryObservability } from './observability.js';
 import { buildEfficiencyHeadline } from './efficiency.js';
 import { round1, round2, windowToDays } from './math.js';
+import { boardStatuses } from '../public-board/state.js';
 
 export { percentile, windowToDays } from './math.js';
 export { getRepositoryDeliveryTimeseries } from './timeseries.js';
@@ -901,6 +902,7 @@ export async function getCrossRepoDeliverySnapshot(
       human_approved_rate_pct: snap.formal_approval.human_approved_7d_rate_pct,
       ai_approved_rate_pct: snap.formal_approval.ai_approved_7d_rate_pct,
       backfill_status: snap.backfill.status,
+      public_board_url: null,
       headline,
     };
 
@@ -920,6 +922,15 @@ export async function getCrossRepoDeliverySnapshot(
 
     if (!options.onlyBreached || row.health_status !== 'healthy') {
       rows.push(row);
+    }
+  }
+
+  // Attach published public-board URLs in a single read (zero external calls) after snapshots succeed.
+  if (rows.length > 0) {
+    const boardMap = await boardStatuses(store, rows.map(r => r.repository_id));
+    for (const row of rows) {
+      const board = boardMap.get(row.repository_id);
+      row.public_board_url = board?.state === 'published' && board.url ? board.url : null;
     }
   }
 
