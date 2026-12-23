@@ -27,10 +27,16 @@ import { currentRoleConfiguration, liveRoleConfiguration, type RoleConfiguration
 import { githubWriteTier } from '../roles/permissions.js';
 import {
   activeRepositorySubscriptions,
-  extractDispatchEventFallbackSignal,
+  buildSubscriptionFallbackBatchItem,
+  createSubscriptionFallbackFacts,
+  extractDispatchEventFallbackSignals,
   extractWebhookSubscriptionFacts,
+  factsToFallbackSignal,
+  formatSubscriptionFallbackSummary,
+  mergeSubscriptionFallbackBatch,
   resolveHandedOffSubscriptions,
   resolveSubscriptionsByManager,
+  subscriptionFallbackConfig,
 } from '../tasks/event-subscriptions.js';
 import { resolveWorkflowJobMetadata } from '../triggers/storage.js';
 import { assertManagedTask, assertTaskCaller, createManagedTask, eventTaskCaller } from '../tasks/management.js';
@@ -39,10 +45,26 @@ import { scheduledCheckCriteria } from '../tasks/schedule-write.js';
 import { actionsDevelopmentAllowed } from '../actions/safety.js';
 import { summarizeTaskTitle } from '../tasks/summary.js';
 import { insertTask, readTask, updateTask } from '../tasks/repo/tasks.js';
-import { appendDispatchThread, botPullRequestsOfIssue, readDispatchThread, rootIssueOfBotPr, threadKey, type DispatchThread } from './threads.js';
+import {
+  appendDispatchThread,
+  botPullRequestsOfIssue,
+  readDispatchThread,
+  rootIssueOfBotPr,
+  subscriptionCheckThreadKey,
+  threadKey,
+  type DispatchThread,
+} from './threads.js';
 import type { Queryable } from '../db/database.js';
 
-export { botPullRequestsOfIssue, readDispatchThread, rootIssueOfBotPr, threadKey, type DispatchThread, type ThreadTurn } from './threads.js';
+export {
+  botPullRequestsOfIssue,
+  readDispatchThread,
+  rootIssueOfBotPr,
+  subscriptionCheckThreadKey,
+  threadKey,
+  type DispatchThread,
+  type ThreadTurn,
+} from './threads.js';
 
 /** Same-project recovery facts for the next Manager call and existing event-detail query. */
 export async function dispatchRecovery(store: Store, repositoryId: string, eventId: string, beforeAttempt = Number.MAX_SAFE_INTEGER) {
@@ -132,6 +154,8 @@ export interface Decision {
   rule?: { id: string; revision: number } | null;
   seen?: string[];
   configuration_seen?: { manager: number; roles: number };
+  subcheck_evaluated?: boolean;
+  evaluated_subscription_ids?: string[];
 }
 
 export interface UnavailableWork { id: string; work: string; title: string; code: string; reason: string }
@@ -261,22 +285,28 @@ const offersWork = (store: Store, input: EventInput, policy: Row | undefined) =>
 // Returns the new event's id, or null if it was filtered or already recorded.
 async function storeEvent(store: Store, input: EventInput, continues: boolean, policy: Row | undefined): Promise<string | null> {
   const options = input.options;
-  const fallbackSignal = input.type === 'subscription.check'
-    ? extractDispatchEventFallbackSignal({ facts: input.facts, object_number: input.object?.number ?? null })
+  const isSubscriptionCheck = input.type === 'subscription.check';
+  const nowMs = (subscriptionFallbackConfig().now ?? Date.now)();
+  const fallbackSignals = isSubscriptionCheck
+    ? extractDispatchEventFallbackSignals({ facts: input.facts, object_number: input.object?.number ?? null })
     : null;
-  const hasSubscriptions = input.type === 'subscription.check'
-    ? (fallbackSignal !== null && (await activeRepositorySubscriptions(store, input.repositoryId, Date.now(), fallbackSignal)).length > 0)
-    : (await activeRepositorySubscriptions(store, input.repositoryId)).length > 0;
+  const hasSubscriptions = isSubscriptionCheck
+    ? (fallbackSignals !== null && fallbackSignals.length > 0 && (await activeRepositorySubscriptions(store, input.repositoryId, nowMs, fallbackSignals)).length > 0)
+    : (await activeRepositorySubscriptions(store, input.repositoryId, nowMs)).length > 0;
   if (!offersWork(store, input, policy) && !continues && !hasSubscriptions) {
+    if (isSubscriptionCheck) return null;
     const reasons = options.map(option => optionCeilingRefusal(store, input.repositoryId, option.work, input.type, policy)?.reason).filter(Boolean);
     await recordFiltered(store, { ...input, code: 'work_inactive', reason: reasons.length ? [...new Set(reasons)].join(' ') : '这个事件没有项目允许的工作，也没有可以续接的任务。' }, input.options);
     return null;
   }
-  const id = randomId(), now = new Date().toISOString();
+  const id = randomId(), now = new Date(nowMs).toISOString();
+  // subscription.check probes are strictly isolated from PR/Issue object locks and threads (#300).
+  const eventObjectType = isSubscriptionCheck ? null : (input.object?.type ?? null);
+  const eventObjectNumber = isSubscriptionCheck ? null : (input.object?.number ?? null);
   const computedThreadKey = await threadKey(store, {
     repository_id: input.repositoryId,
-    object_type: input.object?.type ?? null,
-    object_number: input.object?.number ?? null,
+    object_type: eventObjectType,
+    object_number: eventObjectNumber,
     source: input.source,
     type: input.type,
     event_key: input.key,
@@ -284,14 +314,14 @@ async function storeEvent(store: Store, input: EventInput, continues: boolean, p
     id,
   });
   return store.pg.transaction(async sql => {
-    await lockDispatchKeys(sql, { thread_key: computedThreadKey, repository_id: input.repositoryId, object_type: input.object?.type, object_number: input.object?.number });
+    await lockDispatchKeys(sql, { thread_key: computedThreadKey, repository_id: input.repositoryId, object_type: eventObjectType, object_number: eventObjectNumber });
     if ((await sql`SELECT 1 FROM dispatch_events WHERE event_key=${input.key}`).length) return null;
     // New events own their payload even after SQLite expires the delivery archive. Existing references remain readable.
     const stored = await storeDispatchPayloads(store, input.repositoryId, null, options, input.merge ?? null);
     const [event] = await sql`INSERT INTO dispatch_events
       (id,repository_id,event_key,type,source,object_type,object_number,delivery_id,summary,facts,options,merge,thread_key,created_at)
-      VALUES (${id},${input.repositoryId},${input.key},${input.type},${input.source},${input.object?.type ?? null},
-        ${input.object?.number ?? null},${input.delivery ?? null},${input.summary.slice(0, 300)},${JSON.stringify(input.facts)},
+      VALUES (${id},${input.repositoryId},${input.key},${input.type},${input.source},${eventObjectType},
+        ${eventObjectNumber},${input.delivery ?? null},${input.summary.slice(0, 300)},${JSON.stringify(input.facts)},
         ${stored.options},${stored.merge},${computedThreadKey},${now})
       ON CONFLICT (event_key) DO NOTHING RETURNING id`;
     if (!event) return null;
@@ -405,11 +435,11 @@ function toContinueOption(task: Row, match: 'object' | 'subscription'): Continue
  */
 export async function continuations(store: Store, event: Record<string, any>): Promise<ContinueOption[]> {
   const repo = String(event.repository_id);
-  const nowMs = Date.now();
+  const nowMs = (subscriptionFallbackConfig().now ?? Date.now)();
   if (event.type === 'subscription.check') {
-    const signal = extractDispatchEventFallbackSignal(event);
-    if (!signal) return [];
-    const matching = await activeRepositorySubscriptions(store, repo, nowMs, signal);
+    const signals = extractDispatchEventFallbackSignals(event);
+    if (!signals.length) return [];
+    const matching = await activeRepositorySubscriptions(store, repo, nowMs, signals);
     if (!matching.length) return [];
     const matchedTaskIds: string[] = [];
     const subMetaByTask = new Map<string, { object_type: string | null; object_number: number | null }>();
@@ -559,7 +589,8 @@ export async function dispatchContext(store: Store, event: Row, payloads = dispa
     if (refusal) unavailable.push({ id: option.id, work: option.work, title: option.title, ...refusal });
     else options.push(option);
   }
-  const relatedNumbers = event.object_number
+  const isSubscriptionCheck = event.type === 'subscription.check';
+  const relatedNumbers = !isSubscriptionCheck && event.object_number
     ? [
         ...new Set([
           Number(event.object_number),
@@ -587,14 +618,27 @@ export async function dispatchContext(store: Store, event: Row, payloads = dispa
       })
     : [];
   const tKey = await threadKey(store, event);
-  const fallbackSignal = event.type === 'subscription.check' ? extractDispatchEventFallbackSignal(event) : null;
-  const subscriptions = event.type === 'subscription.check'
-    ? (fallbackSignal ? await activeRepositorySubscriptions(store, String(event.repository_id), Date.now(), fallbackSignal) : [])
-    : await activeRepositorySubscriptions(store, String(event.repository_id));
-  const facts = await refreshBotPrWakeFacts(store, event, JSON.parse(event.facts));
+  const nowMs = (subscriptionFallbackConfig().now ?? Date.now)();
+  const fallbackSignals = isSubscriptionCheck ? extractDispatchEventFallbackSignals(event) : null;
+  const subscriptions = isSubscriptionCheck
+    ? (fallbackSignals?.length ? await activeRepositorySubscriptions(store, String(event.repository_id), nowMs, fallbackSignals) : [])
+    : await activeRepositorySubscriptions(store, String(event.repository_id), nowMs);
+  const facts = isSubscriptionCheck ? JSON.parse(event.facts) : await refreshBotPrWakeFacts(store, event, JSON.parse(event.facts));
+  const thread: DispatchThread = isSubscriptionCheck
+    ? {
+        thread_key: tKey,
+        repository_id: repositoryId,
+        object_type: 'subcheck',
+        object_number: null,
+        messages: [],
+        summary: null,
+        active_task_id: null,
+        updated_at: null,
+      }
+    : await readDispatchThread(store, tKey, repositoryId);
   return {
     event,
-    thread: await readDispatchThread(store, tKey, String(event.repository_id)),
+    thread,
     facts,
     configuration,
     options,
@@ -844,11 +888,20 @@ export async function checkDecision(store: Store, context: DispatchContext, valu
   if (decision === 'ignore' && ids.length) failDecision('dispatch_decision_invalid', 'ignore takes no option_ids.');
 
   if (decision === 'continue') {
-    const normalizedId = ids[0] ? (ids[0].startsWith('continue:') ? ids[0] : 'continue:' + ids[0]) : '';
-    if (ids.length !== 1 || !context.continuations.some(option => option.id === normalizedId)) {
+    const normalizedIds = ids.map((id: string) => (id.startsWith('continue:') ? id : 'continue:' + id));
+    if (new Set(normalizedIds).size !== normalizedIds.length) {
+      failDecision('dispatch_decision_invalid', 'option_ids repeat an option.');
+    }
+    const allowMultiSubscription = context.event.type === 'subscription.check';
+    if (
+      normalizedIds.length === 0
+      || (!allowMultiSubscription && normalizedIds.length !== 1)
+      || (allowMultiSubscription && normalizedIds.length > 10)
+      || normalizedIds.some((id: string) => !context.continuations.some(option => option.id === id))
+    ) {
       failDecision('dispatch_continuation_unavailable', 'continue needs an active or resumable task id from continuations.');
     }
-    return { decision: 'continue', option_ids: [normalizedId], reason: reason.slice(0, 1000), model: typeof value.model === 'string' ? value.model : null };
+    return { decision: 'continue', option_ids: normalizedIds, reason: reason.slice(0, 1000), model: typeof value.model === 'string' ? value.model : null };
   }
 
   if (decision === 'ignore') {
@@ -1392,12 +1445,14 @@ export async function applyDecision(store: Store, event: Row, decision: Decision
       }
 
       if (checked.decision === 'continue') {
-        const target = context.continuations.find(option => option.id === checked.option_ids[0])!;
-        continuedTarget = target;
-        await assertManagedTask(store, caller!, target.task_id, true);
-        await join(store, current, target.task_id, checked, payloads, after, target);
-        continued.push(target.task_id);
-        await linked(target.task_id, 'continued');
+        for (const optionId of checked.option_ids) {
+          const target = context.continuations.find(option => option.id === optionId)!;
+          continuedTarget = target;
+          await assertManagedTask(store, caller!, target.task_id, true);
+          await join(store, current, target.task_id, checked, payloads, after, target);
+          continued.push(target.task_id);
+          await linked(target.task_id, 'continued');
+        }
       }
 
       for (const option of options) {
@@ -1407,10 +1462,43 @@ export async function applyDecision(store: Store, event: Row, decision: Decision
         }
       }
 
-      const rule = decision.rule ?? checked.rule ?? null, onObject = continuedTarget?.match !== 'subscription';
-      const result = { created, continued, declined, manager_revision: decision.configuration_seen?.manager ?? context.configuration?.manager.revision ?? 0,
-        role_config_revision: decision.configuration_seen?.roles ?? context.configuration?.roles.revision ?? 0, ...(checked.role ? { role: checked.role } : {}), ...(checked.writes ? { writes: checked.writes } : {}) };
-      await appendDispatchThread(store, current, { ...checked, rule }, created, continued, now, onObject);
+      const isSubscriptionCheck = current.type === 'subscription.check';
+      const fallbackCfg = subscriptionFallbackConfig();
+      const subcheckEvaluated = isSubscriptionCheck && decision.subcheck_evaluated === true;
+      const subcheckNowMs = (fallbackCfg.now ?? Date.now)();
+      const evaluatedSubIds = subcheckEvaluated
+        ? [...new Set((decision.evaluated_subscription_ids ?? (context.subscriptions ?? []).map(s => s.subscription_id)).filter(Boolean))]
+        : [];
+      if (subcheckEvaluated && evaluatedSubIds.length > 0) {
+        await sql`UPDATE event_subscriptions
+          SET fallback_eval_count = fallback_eval_count + 1
+          WHERE id = ANY(${evaluatedSubIds}::text[])`;
+      }
+      if (subcheckEvaluated && fallbackCfg.cooldownMs > 0) {
+        // Enforce minimum per-repo cooldown on any pending batch queued while this evaluation was in flight.
+        await sql`UPDATE dispatch_events
+          SET next_run_at = GREATEST(next_run_at, ${subcheckNowMs + fallbackCfg.cooldownMs})
+          WHERE thread_key = ${current.thread_key}
+            AND type = 'subscription.check'
+            AND state = 'pending'`;
+      }
+
+      const rule = decision.rule ?? checked.rule ?? null, onObject = !isSubscriptionCheck && continuedTarget?.match !== 'subscription';
+      const result = {
+        created,
+        continued,
+        declined,
+        manager_revision: decision.configuration_seen?.manager ?? context.configuration?.manager.revision ?? 0,
+        role_config_revision: decision.configuration_seen?.roles ?? context.configuration?.roles.revision ?? 0,
+        ...(checked.role ? { role: checked.role } : {}),
+        ...(checked.writes ? { writes: checked.writes } : {}),
+        ...(subcheckEvaluated ? { subcheck_evaluated: true, subcheck_evaluated_at: subcheckNowMs, evaluated_subscriptions: evaluatedSubIds.length } : {}),
+      };
+      // subscription.check is isolated from PR/Issue object threads and dispatch_threads (#300): never write
+      // throwaway subcheck threads, never pollute real PR 14-turn memory, and never enqueue bot_pr_outcome.
+      if (!isSubscriptionCheck) {
+        await appendDispatchThread(store, current, { ...checked, rule }, created, continued, now, onObject);
+      }
       if (onObject && current.object_type === 'pr') after.push({ kind: 'bot_pr_outcome', event: {
         id: current.id, repository_id: current.repository_id, object_type: current.object_type, object_number: current.object_number,
         type: current.type, facts: current.facts,
@@ -1420,11 +1508,12 @@ export async function applyDecision(store: Store, event: Row, decision: Decision
       const fence = lease
         ? sql`state='dispatching' AND lease=${lease} AND lease_until>extract(epoch from clock_timestamp())*1000`
         : sql`state='pending'`;
+      const decidedAt = subcheckEvaluated ? new Date(subcheckNowMs).toISOString() : now;
       const finalized = await sql`UPDATE dispatch_events SET state='decided',decision=${checked.decision},reason=${checked.reason},
         brief=${checked.brief ? JSON.stringify(checked.brief) : null},result=${JSON.stringify(result)},
         model=${checked.model ?? decision.model ?? null},rule=${decision.rule ? JSON.stringify(decision.rule) : null},
         refusals=${refusals.length ? JSON.stringify(refusals.slice(-20)) : null},
-        decision_lease=${lease},lease=NULL,lease_owner=NULL,lease_until=NULL,error=NULL,decided_at=${now}
+        decision_lease=${lease},lease=NULL,lease_owner=NULL,lease_until=NULL,error=NULL,decided_at=${decidedAt}
         WHERE id=${current.id} AND ${fence} RETURNING id`;
       if (!finalized.length) throw new InvalidDecision('dispatch_lease_lost', 'The lease expired while applying the decision.');
       if (after.length) await store.pg.afterCommit(() => resumeDispatchHandoffs(store, `decision:${current.id}:`));
@@ -1442,37 +1531,91 @@ export async function queueSubscriptionFallbackEvent(
   event: string,
   payload: Json,
   deliveryRecordId: string,
+  now?: number,
 ): Promise<number> {
   const policy = await readPolicy(store, repositoryId);
   if (!policy?.enabled) return 0;
+  const cfg = subscriptionFallbackConfig();
+  const nowMs = now ?? (cfg.now ?? Date.now)();
   const resolvedJobMeta = event === 'workflow_job'
     ? await resolveWorkflowJobMetadata(store, repositoryId, payload)
     : undefined;
   const extracted = extractWebhookSubscriptionFacts(event, payload, resolvedJobMeta);
-  const p = payload as any;
-  const object = p?.pull_request?.number
-    ? { type: 'pr' as const, number: Number(p.pull_request.number) }
-    : p?.issue?.number
-      ? { type: (p.issue.pull_request ? 'pr' : 'issue') as 'pr' | 'issue', number: Number(p.issue.number) }
-      : extracted.object_numbers[0]
-        ? { type: 'pr' as const, number: extracted.object_numbers[0] }
-        : null;
-  return recordEvent(store, {
-    repositoryId,
-    key: `subscription.check:${deliveryRecordId}`,
-    type: 'subscription.check',
-    source: 'github',
-    summary: `订阅事件核对：${extracted.summary}`,
-    facts: {
-      webhook_event: extracted.event,
-      action: extracted.action,
-      route: extracted.route,
-      ...extracted.excerpt,
-    },
-    object,
-    delivery: deliveryRecordId,
-    options: [],
+  const signal = factsToFallbackSignal(extracted);
+  const batchItem = buildSubscriptionFallbackBatchItem(extracted, deliveryRecordId, payload, nowMs);
+  const subcheckThreadKey = subscriptionCheckThreadKey(repositoryId);
+
+  const outcome = await store.pg.transaction(async sql => {
+    await lockDispatchKeys(sql, { thread_key: subcheckThreadKey, repository_id: repositoryId, object_type: null, object_number: null });
+    const eligible = await activeRepositorySubscriptions(store, repositoryId, nowMs, [signal]);
+    if (!eligible.length) return { queued: 0 as const, id: null as string | null, nextRunAt: 0 };
+
+    const [existing] = await sql<Row[]>`SELECT id, facts, next_run_at, delivery_id
+      FROM dispatch_events
+      WHERE thread_key=${subcheckThreadKey} AND type='subscription.check' AND state='pending'
+      ORDER BY seq DESC LIMIT 1 FOR UPDATE`;
+    if (existing) {
+      let existingFacts: Record<string, any> = {};
+      try { existingFacts = JSON.parse(String(existing.facts || '{}')); } catch { existingFacts = {}; }
+      const existingBatch = Array.isArray(existingFacts.batch) ? existingFacts.batch : [];
+      if (
+        existing.delivery_id === deliveryRecordId
+        || existingBatch.some((entry: any) => entry?.delivery_id === deliveryRecordId)
+      ) {
+        return { queued: 0 as const, id: null as string | null, nextRunAt: Number(existing.next_run_at || 0) };
+      }
+      const mergedFacts = mergeSubscriptionFallbackBatch(existingFacts, batchItem, cfg.maxBatchSize, nowMs);
+      const mergedSummary = formatSubscriptionFallbackSummary(mergedFacts);
+      await sql`UPDATE dispatch_events
+        SET summary=${mergedSummary}, facts=${JSON.stringify(mergedFacts)}
+        WHERE id=${existing.id} AND state='pending'`;
+      return { queued: 1 as const, id: null as string | null, nextRunAt: Number(existing.next_run_at || 0) };
+    }
+
+    // Read the latest actually-evaluated subscription.check on this repository's subcheck thread to enforce cooldown.
+    let lastEvaluatedAt = 0;
+    if (cfg.cooldownMs > 0) {
+      const recentDecided = await sql<Row[]>`SELECT decided_at, model, result FROM dispatch_events
+        WHERE thread_key=${subcheckThreadKey} AND state='decided'
+        ORDER BY created_at DESC, seq DESC LIMIT 5`;
+      for (const row of recentDecided) {
+        let parsedResult: Record<string, any> | null = null;
+        try { parsedResult = row.result ? JSON.parse(String(row.result)) : null; } catch { parsedResult = null; }
+        const evaluated = parsedResult?.subcheck_evaluated === true || (parsedResult?.subcheck_evaluated !== false && row.model != null);
+        if (!evaluated) continue;
+        const explicitMs = Number(parsedResult?.subcheck_evaluated_at ?? 0);
+        const decidedMs = row.decided_at ? Date.parse(String(row.decided_at)) : NaN;
+        const ts = Number.isFinite(explicitMs) && explicitMs > 0 ? explicitMs : (Number.isFinite(decidedMs) ? decidedMs : 0);
+        if (ts > lastEvaluatedAt) lastEvaluatedAt = ts;
+        break;
+      }
+    }
+
+    const debounceAt = cfg.debounceMs > 0 ? nowMs + cfg.debounceMs : 0;
+    const cooldownAt = cfg.cooldownMs > 0 && lastEvaluatedAt > 0 ? lastEvaluatedAt + cfg.cooldownMs : 0;
+    const targetAt = Math.max(debounceAt, cooldownAt);
+    const nextRunAt = targetAt > nowMs ? targetAt : 0;
+
+    const initialFacts = createSubscriptionFallbackFacts(batchItem, nowMs);
+    const summary = formatSubscriptionFallbackSummary(initialFacts);
+    const id = randomId();
+    const createdAt = new Date(nowMs).toISOString();
+    const eventKey = `subscription.check:${deliveryRecordId}`;
+    const [inserted] = await sql`INSERT INTO dispatch_events
+      (id,repository_id,event_key,type,source,object_type,object_number,delivery_id,summary,facts,options,merge,thread_key,next_run_at,created_at)
+      VALUES (${id},${repositoryId},${eventKey},'subscription.check','github',NULL,NULL,${deliveryRecordId},
+        ${summary},${JSON.stringify(initialFacts)},'[]',NULL,${subcheckThreadKey},${nextRunAt},${createdAt})
+      ON CONFLICT (event_key) DO NOTHING RETURNING id`;
+    if (!inserted) return { queued: 0 as const, id: null as string | null, nextRunAt: 0 };
+    await store.notifications.notify('dispatch');
+    return { queued: 1 as const, id, nextRunAt };
   });
+
+  if (outcome.id) {
+    if (immediate && outcome.nextRunAt === 0) return stored(store, outcome.id);
+    queueMicrotask(() => wake?.());
+  }
+  return outcome.queued;
 }
 
 export async function taskDispatch(store: Store, taskId: string) {

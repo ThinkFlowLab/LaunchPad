@@ -21,6 +21,7 @@ import {
 import { readStandingRules, ruleDecision } from './rules.js';
 import { managerDecision } from './manager.js';
 import { safeShutdown } from '../maintenance/safe-shutdown.js';
+import { subscriptionFallbackConfig } from '../tasks/event-subscriptions.js';
 
 export type Decider = (store: Store, context: DispatchContext) => Promise<Decision>;
 const reportEvery = 3;
@@ -36,7 +37,7 @@ export class Dispatcher {
   private scheduled: ReturnType<typeof setImmediate> | undefined;
   private closing = false;
   private unpause: (() => void)[] = [];
-  constructor(readonly store: Store, readonly decide: Decider = managerDecision, readonly onApplied: () => void = () => {}, readonly concurrency = 4) {}
+  constructor(readonly store: Store, readonly decide: Decider = managerDecision, readonly onApplied: () => void = () => {}, readonly concurrency = 4, readonly now?: () => number) {}
   scheduleTick() {
     if (this.closing || this.store.isClosed || safeShutdown.pausing || this.scheduled) return;
     // Yield to timers and I/O between dispatch batches so draining a large synchronous backlog
@@ -91,7 +92,8 @@ export class Dispatcher {
       await pruneFiltered(this.store);
     }
     while (!this.closing && !safeShutdown.pausing && this.running.size < this.concurrency) {
-      const event = await claimDispatchEvent(this.store, [...this.running.keys()]);
+      const pendingNowMs = this.now?.() ?? subscriptionFallbackConfig().now?.();
+      const event = await claimDispatchEvent(this.store, [...this.running.keys()], pendingNowMs);
       if (!event) return;
       const work = this.run(event, String(event.lease))
         .catch(error => console.error('[dispatch] could not record failure:', error))
@@ -120,12 +122,19 @@ export class Dispatcher {
           await readStandingRules(this.store, String(event.repository_id)))
         : null;
       const ruled = hasSubscriptions && rawRuled?.decision === 'ignore' ? null : rawRuled;
+      const evaluatedSubcheck = event.type === 'subscription.check'
+        && !staleSubscriptionCheck
+        && !ruled
+        && (answering || context.options.length > 0 || context.continuations.length > 0);
+      const evaluatedSubscriptionIds = evaluatedSubcheck
+        ? (context.subscriptions ?? []).map(sub => sub.subscription_id)
+        : [];
       const decision: Decision = staleSubscriptionCheck
         ? {
             decision: 'ignore',
             option_ids: [],
             model: null,
-            reason: '当前仓库已无匹配该事件类型或对象的活跃事件订阅，无需调用 Manager 核对。',
+            reason: '当前仓库已无匹配该事件（或在兜底评估预算内）的活跃模糊事件订阅，无需调用 Manager 核对。',
           }
         : ruled ?? (answering || (context.options.length || context.continuations.length)
             ? await this.decide(this.store, context)
@@ -137,7 +146,12 @@ export class Dispatcher {
                   ? `没有可以新建的工作，也没有可续接的任务：${[...new Set(context.unavailable.map(work => work.reason))].join(' ')}`.slice(0, 1000)
                   : '没有可选的处理方式：相关工作已关闭，或可续接的任务已经结束。',
               });
-      const applied = await applyDecision(this.store, event, { ...decision, seen: context.continuations.map(option => option.id), configuration_seen: context.configuration && { manager: context.configuration.manager.revision, roles: context.configuration.roles.revision } }, lease);
+      const applied = await applyDecision(this.store, event, {
+        ...decision,
+        seen: context.continuations.map(option => option.id),
+        configuration_seen: context.configuration && { manager: context.configuration.manager.revision, roles: context.configuration.roles.revision },
+        ...(evaluatedSubcheck ? { subcheck_evaluated: true, evaluated_subscription_ids: evaluatedSubscriptionIds } : {}),
+      }, lease);
       if (applied.created.length || applied.continued.length) this.onApplied();
     } catch (error) {
       if (error instanceof InvalidDecision && error.code === 'dispatch_lease_lost') return;

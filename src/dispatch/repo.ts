@@ -32,13 +32,14 @@ const isHead = (sql: Queryable) => sql`
     WHERE p.repository_id=e.repository_id AND p.object_type=e.object_type AND p.object_number=e.object_number
     AND p.state IN ('pending','dispatching') AND p.seq<e.seq))`;
 
-const due = (sql: Queryable) => {
-  const now = sql`(extract(epoch FROM statement_timestamp())*1000)::bigint`;
+const due = (sql: Queryable, pendingNowMs?: number) => {
+  const pgNow = sql`(extract(epoch FROM statement_timestamp())*1000)::bigint`;
+  const pendingNow = pendingNowMs !== undefined ? sql`${pendingNowMs}` : pgNow;
   return sql`
-    ((e.state='pending' AND e.next_run_at<=${now}) OR (e.state='dispatching' AND e.lease_until<=${now}))`;
+    ((e.state='pending' AND e.next_run_at<=${pendingNow}) OR (e.state='dispatching' AND e.lease_until<=${pgNow}))`;
 };
 
-export async function claimDispatchEvent(store: Store, excluded: string[] = []): Promise<Row | undefined> {
+export async function claimDispatchEvent(store: Store, excluded: string[] = [], pendingNowMs?: number): Promise<Row | undefined> {
   const instance = engineInstance(store);
   await instance.start(store.pg);
   const sql = store.pg.sql;
@@ -48,11 +49,11 @@ export async function claimDispatchEvent(store: Store, excluded: string[] = []):
   const tryClaim = async (subscriptionCheck: boolean): Promise<Row | undefined> => {
     const typeFilter = subscriptionCheck ? sql`e.type='subscription.check'` : sql`e.type<>'subscription.check'`;
     const candidates = await sql<Row[]>`SELECT id,thread_key,repository_id,object_type,object_number FROM dispatch_events e
-      WHERE ${due(sql)} AND ${typeFilter} AND ${isHead(sql)} AND NOT (id=ANY(${excluded}::text[])) ORDER BY seq LIMIT 200`;
+      WHERE ${due(sql, pendingNowMs)} AND ${typeFilter} AND ${isHead(sql)} AND NOT (id=ANY(${excluded}::text[])) ORDER BY seq LIMIT 200`;
     for (const candidate of candidates) {
       const claimed = await store.pg.transaction(async tx => {
         if (!await lockDispatchKeys(tx, candidate, true)) return;
-        const [head] = await tx`SELECT id FROM dispatch_events e WHERE id=${candidate.id} AND ${due(tx)} AND ${isHead(tx)} FOR UPDATE SKIP LOCKED`;
+        const [head] = await tx`SELECT id FROM dispatch_events e WHERE id=${candidate.id} AND ${due(tx, pendingNowMs)} AND ${isHead(tx)} FOR UPDATE SKIP LOCKED`;
         if (!head) return;
         const [row] = await tx<Row[]>`UPDATE dispatch_events SET state='dispatching', lease=${randomId()}, lease_owner=${instance.id},
           lease_until=(extract(epoch FROM clock_timestamp())*1000)::bigint+${dispatchLeaseMs}, attempts=attempts+1

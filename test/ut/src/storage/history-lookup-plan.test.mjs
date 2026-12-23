@@ -658,10 +658,11 @@ test("a delivery's dispatch events are read through dispatch_events_delivery", a
     SELECT 'unrelated-'||n,'101','unrelated-'||n,'issue.updated','github','delivery-'||n,'','{}','[]','101:issue:1',${now}
     FROM generate_series(1,1000) n`;
   await pgSetup`ANALYZE dispatch_events`;
-  // A waiting task's subscription that this workflow run does not match, so the delivery goes to the fallback check.
+  // A waiting task's fuzzy subscription whose workflow matches e2e.yml while object_number misses empty pull_requests[],
+  // so the delivery goes to the coalesced fallback check.
   await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,created_at,updated_at) VALUES('task','101','task.request','waiting_event','Waiting',?,?)", now, now);
   await seed(store, `INSERT INTO event_subscriptions(id,repository_id,task_id,events,hints,timeout_at,created_at,updated_at)
-    VALUES('sub','101','task','["workflow_run"]','{"workflow":"elsewhere"}',?,?,?)`, Date.now() + 600_000, now, now);
+    VALUES('sub','101','task','["workflow_run"]','{"workflow":"e2e.yml","object_number":42}',?,?,?)`, Date.now() + 600_000, now, now);
   const raw = Buffer.from(JSON.stringify({ action: 'completed', repository: { id: 101, full_name: 'fixture/project-101', owner: { id: 10 } },
     workflow_run: { id: 8802, name: 'Nightly E2E', path: '.github/workflows/e2e.yml', status: 'completed', conclusion: 'failure', head_sha: 'a'.repeat(40), head_branch: 'main' } }));
   const signature = 'sha256=' + createHmac('sha256', 'secret').update(raw).digest('hex');

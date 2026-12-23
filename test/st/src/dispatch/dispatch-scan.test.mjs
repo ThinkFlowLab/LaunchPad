@@ -4,6 +4,8 @@ import assert from 'node:assert/strict';
 import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
 import { Dispatcher } from '../../../../dist/dispatch/worker.js';
 import { claimDispatchEvent } from '../../../../dist/dispatch/repo.js';
+import { queueSubscriptionFallbackEvent } from '../../../../dist/dispatch/store.js';
+import { configureSubscriptionFallback, executeTaskSubscriptionTool, resetSubscriptionFallbackConfig } from '../../../../dist/tasks/event-subscriptions.js';
 import { copyGet, copyAll } from '../../../fixtures/identity-copies.mjs';
 
 // The dispatcher claims due events from one bounded scan window. Events of one Issue are decided in order, so a backlog
@@ -169,4 +171,65 @@ test('subscription.check backlog never starves core repository events while pres
   const nextClaim = await claimDispatchEvent(h.store);
   assert.equal(nextClaim?.id, 'sub-burst-0');
   assert.equal(copyGet(h.store, "SELECT state FROM dispatch_events WHERE id='same-pr-7817'").state, 'pending');
+});
+
+test('coalesced subscription.check uses <repo>:subcheck with NULL object_type/object_number so it never blocks same-PR core events (#300)', async t => {
+  const { h, admin, a } = await projects(t);
+  t.after(() => {
+    resetSubscriptionFallbackConfig();
+    configureSubscriptionFallback({ debounceMs: 0, cooldownMs: 0 });
+  });
+  await repository(admin, a.id, '901');
+  await admin('/api/repositories/901/policy', 'PATCH', { review_enabled: true });
+
+  const now = Date.now();
+  configureSubscriptionFallback({ debounceMs: 30_000, cooldownMs: 30_000, maxBatchSize: 50, maxEvalsPerSubscription: 10, now: () => now });
+  const nowIso = new Date(now).toISOString();
+  await seed(
+    h.store,
+    "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,created_at,updated_at) VALUES('t-sub-901','901','task.request','waiting_event','Wait PR 7817',7817,?,?)",
+    nowIso,
+    nowIso,
+  );
+  const task = copyGet(h.store, "SELECT * FROM tasks WHERE id='t-sub-901'");
+  await executeTaskSubscriptionTool(h.store, task, 'subscribe_event', {
+    events: ['pull_request'],
+    object_number: 7817,
+    action: '*',
+    release_slot: false,
+    timeout_seconds: 1800,
+    note: 'fuzzy PR #7817 watcher',
+  });
+
+  // Queue a subscription.check referencing PR #7817 BEFORE the core pull_request.synchronize on PR #7817.
+  const queued = await queueSubscriptionFallbackEvent(
+    h.store,
+    '901',
+    'pull_request',
+    {
+      action: 'edited',
+      pull_request: { number: 7817, title: 'PR #7817', state: 'open', head: { sha: 'b'.repeat(40), ref: 'feat/7817' }, base: { ref: 'main' } },
+    },
+    'deliv-sub-901-1',
+    now,
+  );
+  assert.equal(queued, 1);
+
+  const [subEvent] = await h.store.pg.sql`SELECT id, thread_key, object_type, object_number, next_run_at FROM dispatch_events WHERE repository_id='901' AND type='subscription.check'`;
+  assert.equal(subEvent.thread_key, '901:subcheck');
+  assert.equal(subEvent.object_type, null);
+  assert.equal(subEvent.object_number, null);
+  assert.equal(Number(subEvent.next_run_at), now + 30_000);
+
+  // Now insert a later core event on the SAME PR #7817: it must be claimed immediately without being blocked by the earlier pending subscription.check!
+  await seed(
+    h.store,
+    `INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,thread_key,state,next_run_at,created_at)
+     VALUES('core-sync-7817','901','key-core-sync-7817','pull_request.synchronize','github','pr',7817,'sync 7817','{}',?,'901:pr:7817','pending',0,?)`,
+    offered,
+    new Date(now + 1000).toISOString(),
+  );
+  const claimed = await claimDispatchEvent(h.store, [], now + 1000);
+  assert.equal(claimed?.id, 'core-sync-7817', 'same-PR core event must never wait behind an earlier subscription.check');
+  assert.equal(copyGet(h.store, 'SELECT state FROM dispatch_events WHERE id=?', subEvent.id).state, 'pending');
 });

@@ -16,7 +16,7 @@ import { recordCheckWebhook } from '../tasks/external-links.js';
 import { recordPullRequestLinks } from '../board/pull-request-links.js';
 import { collectPrMetricsWebhook } from '../pr-metrics/collector.js';
 import { covers, projectCeiling } from '../projects/ceiling.js';
-import { matchWebhookSubscriptions, shouldFallbackWebhookToManager } from '../tasks/event-subscriptions.js';
+import { matchWebhookSubscriptions, shouldFallbackWebhookToManager, subscriptionFallbackConfig } from '../tasks/event-subscriptions.js';
 import { queueSubscriptionFallbackEvent } from '../dispatch/store.js';
 import { readDeliveryBody } from '../storage/webhook-bodies.js';
 import { readDelivery } from '../storage/repo/event-intake.js';
@@ -115,8 +115,9 @@ export async function processWebhookDelivery(
     scheduleGuardWake = (await scheduleGuardWebhook(store, ownerId, item.event, payload, nowMs)).wake;
     await recordWorkflowRunMetadata(store, ownerId, item.event, payload, nowMs);
     await collectPrMetricsWebhook(store, ownerId, item.event, payload, item.delivery_id, nowMs);
+    const subNow = subscriptionFallbackConfig().now?.() ?? (options.now ? nowMs : undefined);
     const subscriptionMatch = policy?.enabled
-      ? await matchWebhookSubscriptions(store, ownerId, item.event, payload, item.delivery_record_id)
+      ? await matchWebhookSubscriptions(store, ownerId, item.event, payload, item.delivery_record_id, subNow)
       : { matched: [], tasksWoken: [] };
     if (subscriptionMatch.matched.length) {
       Object.assign(tasks, {
@@ -157,11 +158,11 @@ export async function processWebhookDelivery(
     if (
       policy?.enabled
       && !subscriptionMatch.matched.length
-      && await shouldFallbackWebhookToManager(store, ownerId, item.event, payload)
+      && await shouldFallbackWebhookToManager(store, ownerId, item.event, payload, subNow)
       && !(await store.pg.sql`SELECT 1 FROM dispatch_events WHERE repository_id=${ownerId} AND delivery_id=${item.delivery_record_id}
         AND state='pending' LIMIT 1`).length
     ) {
-      const fallbackQueued = await queueSubscriptionFallbackEvent(store, ownerId, item.event, payload, item.delivery_record_id);
+      const fallbackQueued = await queueSubscriptionFallbackEvent(store, ownerId, item.event, payload, item.delivery_record_id, subNow);
       if (fallbackQueued) Object.assign(tasks, { subscription_fallback_queued: fallbackQueued });
     }
   }

@@ -95,7 +95,7 @@ launchpad 区分 **项目定时任务**、**飞书会话定时任务** 与 **事
 
 ### 5.1 让正在执行的任务等待
 
-等待 CI 或其他仓库事件时，Agent 可用 `subscribe_event` 登记事件类型（如 `workflow_run`、`pull_request`）、可选过滤提示（如运行编号、`object_number`）和 `timeout_seconds`。匹配事件直接唤醒任务；仅当仓库存在关注该事件类型且未与显式 `object_number` 冲突的活跃事件订阅时，未命中精确过滤的同类 Webhook 才会进入 Manager 兜底核对（绝不会把无关事件类型、其他 PR/Issue 或纯定时订阅路由给 Manager，过期失效的排队核对事件也会在消费前确定性忽略）。匹配事件或截止时间到达时任务带着 `note` 恢复，超时后需主动核实结果。等待期间释放执行槽，不调用模型。若分批登记时暂时保留槽位，任务提前提交结果会转入等待，直至监听触发、到期或撤销。
+等待 CI 或其他仓库事件时，Agent 可用 `subscribe_event` 登记事件类型（如 `workflow_run`、`pull_request`）、可选过滤提示（如运行编号 `run_id`、`workflow`、`object_number`、`action`）和 `timeout_seconds`。精确命中直接唤醒任务——包含 `run_id` 精确命中时即使 GitHub 对 Fork PR / 手动派发的 `workflow_run`/`workflow_job`/`check_run` 返回空 `pull_requests[]` 也不会被 `object_number` 误拒，且 `pull_request` 的 `action: "merged"` 直接确定性匹配合入关闭事件。声明精确唯一键（`run_id`，或 `pull_request`/`issues` 指定 `object_number` 与明确非通配 `action`）的订阅严格走确定性匹配与超时唤醒，不产生 Manager 兜底调用；其余模糊订阅在兜底准入前严格比对全部显式 `hints`（拒绝不匹配的 `workflow`/`head_sha`/`branch`/`job_name`/`trigger_event`/`created_after`/`conclusion`/`object_number`/`action`），并按仓库在独立 `<repo>:subcheck` 命名空间内以时间窗单槽聚合（默认 20 秒聚合窗、30 秒单仓冷却、去重并保留最新 50 条候选与溢出计数、单订阅默认最多 10 次兜底评估预算，预算耗尽后仍保留确定性匹配与超时唤醒），彻底脱离 PR/Issue 对象线程、不阻塞同 PR 核心事件也不污染对象 Manager 对话历史。匹配事件或截止时间到达时任务带着 `note` 恢复，超时后需主动核实结果。等待期间释放执行槽，不调用模型。若分批登记时暂时保留槽位，任务提前提交结果会转入等待，直至监听触发、到期或撤销。
 
 只需稍后复查时可传 `{"events":[],"note":"核对评测结果","timeout_seconds":3600}`。纯定时订阅仅在到点唤醒，绝不触发任何 Webhook 兜底核对。单次等待为 5 分钟至 7 天，同一任务一次只能设置一个定时，最多连续由 Agent 定时唤醒 3 次。人员手动安排唤醒仍使用原有时间范围。
 

@@ -7,6 +7,7 @@ import {
   applyDecision,
   continuations,
   dispatchContext,
+  queueSubscriptionFallbackEvent,
   readDispatchThread,
   recordEvent,
 } from '../../../../dist/dispatch/store.js';
@@ -17,7 +18,9 @@ import { setGrant } from '../../../../dist/tasks/grants.js';
 import { captureTaskConfiguration } from '../../../../dist/tasks/configuration.js';
 import {
   activeRepositorySubscriptions,
+  configureSubscriptionFallback,
   executeTaskSubscriptionTool,
+  resetSubscriptionFallbackConfig,
   resolveSubscriptionsByManager,
   shouldFallbackWebhookToManager,
   taskEventSubscriptionsDetail,
@@ -428,9 +431,40 @@ test('shouldFallbackWebhookToManager, activeRepositorySubscriptions, and subscri
   assert.equal(
     await shouldFallbackWebhookToManager(store, '101', 'workflow_run', {
       action: 'completed',
-      workflow_run: { id: 2001, name: 'Nightly', status: 'completed', conclusion: 'success' },
+      workflow_run: { id: 2001, name: 'Nightly', path: '.github/workflows/nightly.yml', status: 'completed', conclusion: 'success' },
     }),
     true,
+  );
+  // Strict hints filtering rejects a mismatched workflow name/path even on workflow_run.completed (#300).
+  assert.equal(
+    await shouldFallbackWebhookToManager(store, '101', 'workflow_run', {
+      action: 'completed',
+      workflow_run: { id: 2002, name: 'Lint', path: '.github/workflows/lint.yml', status: 'completed', conclusion: 'success' },
+    }),
+    false,
+  );
+
+  // Exact-key subscriptions (run_id, or pull_request/issues + object_number + non-wildcard action) never trigger fallback (#300).
+  const exactTask = await seedTask('t-exact', {
+    status: 'waiting_event',
+    objectNumber: 7825,
+    target: { type: 'pr', number: 7825, ref: SHA_1445 },
+  });
+  await subscribe(exactTask, { events: ['workflow_run'], run_id: 9999, workflow: 'exact.yml', note: 'exact run id' });
+  await subscribe(exactTask, { events: ['pull_request'], object_number: 7825, action: 'closed', note: 'exact PR close' });
+  assert.equal(
+    await shouldFallbackWebhookToManager(store, '101', 'workflow_run', {
+      action: 'completed',
+      workflow_run: { id: 8888, name: 'Exact', path: '.github/workflows/exact.yml', status: 'completed', conclusion: 'success' },
+    }),
+    false,
+  );
+  assert.equal(
+    await shouldFallbackWebhookToManager(store, '101', 'pull_request', {
+      action: 'edited',
+      pull_request: { number: 7825 },
+    }),
+    false,
   );
 
   // Unrelated event types (check_run, workflow_job, issues) and other PRs (#7818) do NOT fallback.
@@ -495,4 +529,108 @@ test('shouldFallbackWebhookToManager, activeRepositorySubscriptions, and subscri
   const checkRunCtx = await dispatchContext(store, subCheckUnrelatedType);
   assert.deepEqual(checkRunCtx.continuations, []);
   assert.equal(checkRunCtx.subscriptions, undefined);
+});
+
+test('queueSubscriptionFallbackEvent coalesces concurrent webhooks into a single <repo>:subcheck slot and applyDecision never writes dispatch_threads or bot_pr_outcome (#300)', async t => {
+  const { store, seedTask, subscribe } = await createFixture(t);
+  t.after(() => resetSubscriptionFallbackConfig());
+
+  const baseNow = Date.parse('2026-12-23T02:00:00.000Z');
+  let now = baseNow;
+  configureSubscriptionFallback({ debounceMs: 20_000, cooldownMs: 30_000, maxBatchSize: 50, maxEvalsPerSubscription: 5, now: () => now });
+
+  const task = await seedTask('t-coalesce', {
+    status: 'waiting_event',
+    objectNumber: 1445,
+    target: { type: 'pr', number: 1445, ref: SHA_1445 },
+    headSha: SHA_1445,
+    writes: ['pull_request'],
+  });
+  await subscribe(task, { events: ['workflow_run'], workflow: 'ci.yml', object_number: 1445, note: 'wait fuzzy ci' });
+  await seed(store, "INSERT INTO bot_pull_requests VALUES('101',1445,'pr-1445','999','101','bot/issue-1445',?,'t-coalesce',0)", SHA_1445);
+  await seed(store, `INSERT OR REPLACE INTO bot_pr_states(repository_id,number,state,draft,head_sha,conflict_suppressed_head_sha,patrol_status,updated_at)
+     VALUES('101',1445,'open',0,?,?,'suppressed_dirty','2026-12-23T01:00:00.000Z')`, SHA_1445, SHA_1445);
+
+  // Fire 8 concurrent webhooks (7 distinct runs + 1 duplicate of run 3) into the same coalescing window.
+  const runs = [1, 2, 3, 3, 4, 5, 6, 7];
+  const results = await Promise.all(
+    runs.map((runId, idx) =>
+      queueSubscriptionFallbackEvent(
+        store,
+        '101',
+        'workflow_run',
+        {
+          action: 'completed',
+          workflow_run: {
+            id: 5000 + runId,
+            name: 'CI',
+            path: '.github/workflows/ci.yml',
+            run_attempt: 1,
+            status: 'completed',
+            conclusion: 'success',
+            head_branch: 'main',
+            head_sha: SHA_1445,
+            pull_requests: [],
+          },
+        },
+        `deliv-conc-${idx}`,
+        now + idx * 100,
+      ),
+    ),
+  );
+  assert.ok(results.every(r => r === 1));
+
+  // Exactly 1 pending subscription.check row on isolated 101:subcheck with NULL object_type/object_number.
+  const subRows = await store.pg.sql`SELECT * FROM dispatch_events WHERE repository_id='101' AND type='subscription.check'`;
+  assert.equal(subRows.length, 1);
+  const slot = subRows[0];
+  assert.equal(slot.thread_key, '101:subcheck');
+  assert.equal(slot.object_type, null);
+  assert.equal(slot.object_number, null);
+  assert.equal(slot.state, 'pending');
+  assert.equal(Number(slot.next_run_at), baseNow + 20_000);
+  const facts = JSON.parse(String(slot.facts));
+  assert.equal(facts.coalesced, true);
+  assert.equal(facts.batch.length, 7);
+  assert.equal(facts.total_received, 8);
+  assert.equal(facts.deduped_count, 1);
+  assert.equal(facts.overflow_count, 0);
+
+  // Applying ignore to subscription.check must write ZERO dispatch_threads rows and ZERO bot_pr_outcome handoffs,
+  // and must increment fallback_eval_count on the evaluated subscription.
+  const ctx = await dispatchContext(store, slot);
+  assert.equal(ctx.thread.thread_key, '101:subcheck');
+  assert.deepEqual(ctx.thread.messages, []);
+  await applyDecision(store, slot, {
+    decision: 'ignore',
+    option_ids: [],
+    reason: '批次内运行均未命中该任务的订阅条件。',
+    model: 'fixture-manager',
+    seen: ctx.continuations.map(c => c.id),
+    subcheck_evaluated: true,
+    evaluated_subscription_ids: (ctx.subscriptions ?? []).map(s => s.subscription_id),
+  }, null);
+
+  assert.equal(Number((await store.pg.sql`SELECT count(*)::int AS n FROM dispatch_threads`)[0].n), 0);
+  assert.equal(Number((await store.pg.sql`SELECT count(*)::int AS n FROM dispatch_handoffs WHERE kind='bot_pr_outcome'`)[0].n), 0);
+  const [subAfter] = await taskEventSubscriptionsDetail(store, 't-coalesce');
+  assert.equal(subAfter.fallback_eval_count, 1);
+
+  // Even a legacy subscription.check row carrying object_type='pr', object_number=1445, thread_key='101:pr:1445'
+  // must NEVER write dispatch_threads or enqueue bot_pr_outcome on ignore!
+  const legacyAt = new Date(now).toISOString();
+  await seed(
+    store,
+    `INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,thread_key,state,next_run_at,created_at)
+     VALUES('legacy-sub-1445','101','subscription.check:legacy-1445','subscription.check','github','pr',1445,'legacy subcheck',?,'[]','101:pr:1445','pending',0,?)`,
+    JSON.stringify({ webhook_event: 'workflow_run', action: 'completed', object_numbers: [1445] }),
+    legacyAt,
+  );
+  const [legacyRow] = await store.pg.sql`SELECT * FROM dispatch_events WHERE id='legacy-sub-1445'`;
+  await applyDecision(store, legacyRow, { decision: 'ignore', option_ids: [], reason: '过期核对直接忽略', model: null }, null);
+  assert.equal(Number((await store.pg.sql`SELECT count(*)::int AS n FROM dispatch_threads`)[0].n), 0);
+  assert.equal(Number((await store.pg.sql`SELECT count(*)::int AS n FROM dispatch_handoffs WHERE kind='bot_pr_outcome'`)[0].n), 0);
+  const prState = copyGet(store, "SELECT conflict_suppressed_head_sha, patrol_status FROM bot_pr_states WHERE repository_id='101' AND number=1445");
+  assert.equal(prState?.conflict_suppressed_head_sha, SHA_1445);
+  assert.equal(prState?.patrol_status, 'suppressed_dirty');
 });

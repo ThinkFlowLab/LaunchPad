@@ -80,9 +80,15 @@ export async function botPullRequestsOfIssue(store: Store, repositoryId: string,
  * Every key starts with its repository id, so lookups of a thread's events filter by thread_key alone and reach the
  * dispatch_events_thread index (#1350).
  */
+/** Dedicated repository-scoped thread key for coalesced `subscription.check` probes, isolated from PR/Issue threads (#300). */
+export function subscriptionCheckThreadKey(repositoryId: string): string {
+  return `${repositoryId}:subcheck`;
+}
+
 export async function threadKey(store: Store, event: Record<string, any>): Promise<string> {
   if (typeof event.thread_key === 'string' && event.thread_key) return event.thread_key;
   const repo = String(event.repository_id);
+  if (event.type === 'subscription.check') return subscriptionCheckThreadKey(repo);
   const objectType = event.object_type ? String(event.object_type) : null;
   const objectNumber = event.object_number != null ? Number(event.object_number) : null;
   if (objectType === 'issue' && objectNumber) return `${repo}:issue:${objectNumber}`;

@@ -43,6 +43,7 @@ import { SyncTokenService } from './sync/index.js';
 import { safeShutdown } from './maintenance/safe-shutdown.js';
 import { configureGithubPacing, DEFAULT_GITHUB_PACING } from './github/pacer.js';
 import { configureReviewPacing, DEFAULT_REVIEW_PACING } from './review/pacing.js';
+import { configureSubscriptionFallback, DEFAULT_SUBSCRIPTION_FALLBACK } from './tasks/event-subscriptions.js';
 import { engineInstance } from './tasks/repo/claims.js';
 
 process.umask(0o077);
@@ -123,6 +124,13 @@ configureReviewPacing({
   reviewCooldownMs: count('BOT_REVIEW_COOLDOWN_MS', DEFAULT_REVIEW_PACING.reviewCooldownMs, 0),
   maxRoundsPerHour: count('BOT_REVIEW_MAX_ROUNDS_PER_HOUR', DEFAULT_REVIEW_PACING.maxRoundsPerHour, 0),
   burstCooldownMs: count('BOT_REVIEW_BURST_COOLDOWN_MS', DEFAULT_REVIEW_PACING.burstCooldownMs, 0),
+});
+// Single-slot coalescing, cooldown, and per-subscription evaluation budget for fuzzy subscription.check probes (#300).
+configureSubscriptionFallback({
+  debounceMs: count('BOT_SUBSCRIPTION_FALLBACK_DEBOUNCE_MS', DEFAULT_SUBSCRIPTION_FALLBACK.debounceMs, 0),
+  cooldownMs: count('BOT_SUBSCRIPTION_FALLBACK_COOLDOWN_MS', DEFAULT_SUBSCRIPTION_FALLBACK.cooldownMs, 0),
+  maxBatchSize: count('BOT_SUBSCRIPTION_FALLBACK_MAX_BATCH', DEFAULT_SUBSCRIPTION_FALLBACK.maxBatchSize, 1),
+  maxEvalsPerSubscription: count('BOT_SUBSCRIPTION_FALLBACK_MAX_EVALS', DEFAULT_SUBSCRIPTION_FALLBACK.maxEvalsPerSubscription, 0),
 });
 const publicBoardCooldownMs = (() => {
   try { return resolveBoardCooldownMs(); }
