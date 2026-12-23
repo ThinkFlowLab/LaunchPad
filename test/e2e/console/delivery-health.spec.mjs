@@ -221,7 +221,7 @@ test('PR delivery health metrics render across #/projects snapshot, single-proje
       repo: 'fixture/project-101',
       repo_url: 'https://github.com/fixture/project-101',
       repository: { name: 'fixture/project-101', default_branch: 'main' },
-      board: { columns: [] },
+      board: { columns: [], fields: [], rules: [] },
       releases: [],
       quality: { runs: [] },
       notices: [],
@@ -237,6 +237,7 @@ test('PR delivery health metrics render across #/projects snapshot, single-proje
       schema: 'launchpad.board-manifest/v1',
       repository: 'fixture/project-101',
       revision: 1,
+      snapshot_etag: 'snap-v1',
       builtin_tabs: [
         { id: 'overview', enabled: true },
         { id: 'issues', enabled: true },
@@ -288,8 +289,37 @@ test('PR delivery health metrics render across #/projects snapshot, single-proje
     await expect(overviewDelivery).toHaveAttribute('data-window', '90d');
     await page.locator('#tab-overview [data-testid="public-board-delivery-window-7d"]').click();
     await expect(overviewDelivery).toHaveAttribute('data-window', '7d');
+    await expect(page.getByTestId('public-board-overview-quality')).toContainText('近 7 天合入后质量稳定');
     await page.locator('#tab-overview [data-testid="public-board-delivery-window-30d"]').click();
     await expect(overviewDelivery).toHaveAttribute('data-window', '30d');
+    await expect(page.getByTestId('public-board-overview-quality')).toContainText('近 30 天合入后质量稳定');
+
+    // Background poll recovers and clears stale delivery error banner without requiring manual retry.
+    const pollPage = await page.context().newPage();
+    const pollErrors = [];
+    pollPage.on('pageerror', err => pollErrors.push(err.message));
+    try {
+      await pollPage.clock.install();
+      let fail90Once = true;
+      await pollPage.route('**/boards/fixture/project-101/data/delivery-health.json?window=90d', (route) => {
+        if (fail90Once) {
+          fail90Once = false;
+          return route.fulfill({ status: 500, contentType: 'text/plain', body: 'transient error' });
+        }
+        return route.continue();
+      });
+      await pollPage.goto(`${boardOrigin}/boards/fixture/project-101/#overview`);
+      await expect(pollPage.getByTestId('public-board-overview-delivery')).toBeVisible();
+      await pollPage.locator('#tab-overview [data-testid="public-board-delivery-window-90d"]').click();
+      await expect(pollPage.locator('#tab-overview [data-testid="public-board-delivery-error"]')).toBeVisible();
+      await pollPage.clock.runFor(61_000);
+      await expect(pollPage.locator('#tab-overview [data-testid="public-board-delivery-error"]')).toHaveCount(0);
+      await expect(pollPage.getByTestId('public-board-overview-delivery')).toHaveAttribute('data-window', '90d');
+      await expect(pollPage.getByTestId('public-board-overview-quality')).toContainText('近 90 天合入后质量稳定');
+      expect(pollErrors).toEqual([]);
+    } finally {
+      await pollPage.close();
+    }
 
     // Interactive legend toggle works on #overview 12-week SVG chart.
     const ovP90Toggle = page.locator('#tab-overview [data-dv-series-chart="overview-speed-quality"][data-dv-series-key="merge_p90_hours"]');

@@ -566,6 +566,46 @@
       ? `发版周期 ${n(rel.cadence_days)} 天${rel.overdue_days > 0 ? `·延期 ${n(rel.overdue_days)} 天` : '·按期'}`
       : (rel.last_release_tag ? `最近 ${esc(rel.last_release_tag)}` : '未设发版周期');
 
+    const baselineRevert = qual.baseline_revert_rate_per_1k ?? 0;
+    let qualityTile;
+    if (loadedKey === '30d') {
+      const rate30 = qual.reverts_30d_rate_per_1k ?? 0;
+      const rev30 = qual.reverts_30d_count ?? 0;
+      const breached30 = Boolean(qual.breached || (rev30 > 0 && baselineRevert > 0 && rate30 > baselineRevert * 2));
+      const warn30 = Boolean(rev30 > 0 || qual.attention);
+      qualityTile = {
+        label: '近 30 天合入后质量稳定',
+        value: perK(rate30),
+        href: prsHref,
+        tone: breached30 ? 'bad' : warn30 ? 'warn' : 'good',
+        testid: 'public-board-overview-quality',
+        sub: `30d 回滚 ${n(rev30)} 次 · 7d ${perK(qual.reverts_7d_rate_per_1k ?? 0)}（${n(qual.reverts_7d_count ?? 0)} 次）· 30d 修复 ${n(qual.fix_forward_30d_count ?? 0)} 次`,
+      };
+    } else if ((loadedKey === '90d' || loadedKey === '180d') && obs?.funnel?.human && obs?.funnel?.bot) {
+      const winMerged = (obs.funnel.human.merged ?? 0) + (obs.funnel.bot.merged ?? 0);
+      const winReverts = (obs.funnel.human.reverts ?? 0) + (obs.funnel.bot.reverts ?? 0);
+      const winRate = winMerged > 0 ? Math.round((winReverts / winMerged) * 100000) / 100 : null;
+      const breachedWin = Boolean(qual.breached || (winReverts > 0 && winRate != null && baselineRevert > 0 && winRate > baselineRevert * 2));
+      const warnWin = Boolean(winReverts > 0 || qual.attention);
+      qualityTile = {
+        label: `${winLabel}合入后质量稳定`,
+        value: winRate != null ? perK(winRate) : '—',
+        href: prsHref,
+        tone: winRate != null ? (breachedWin ? 'bad' : warnWin ? 'warn' : 'good') : (qual.breached ? 'bad' : qual.attention ? 'warn' : ''),
+        testid: 'public-board-overview-quality',
+        sub: `${winLabel}回滚 ${n(winReverts)}/${n(winMerged)} · 7d ${perK(qual.reverts_7d_rate_per_1k ?? 0)} · 30d ${perK(qual.reverts_30d_rate_per_1k ?? 0)} · 30d 修复 ${n(qual.fix_forward_30d_count ?? 0)} 次`,
+      };
+    } else {
+      qualityTile = {
+        label: '近 7 天合入后质量稳定',
+        value: perK(qual.reverts_7d_rate_per_1k ?? 0),
+        href: prsHref,
+        tone: qual.breached ? 'bad' : qual.attention ? 'warn' : 'good',
+        testid: 'public-board-overview-quality',
+        sub: `7d 回滚 ${n(qual.reverts_7d_count ?? 0)} 次 · 30d ${perK(qual.reverts_30d_rate_per_1k ?? 0)}（${n(qual.reverts_30d_count ?? 0)} 次）· 30d 修复 ${n(qual.fix_forward_30d_count ?? 0)} 次`,
+      };
+    }
+
     const healthHtml = `<div class="dv-block" data-testid="public-board-delivery-overview">
       ${tileGrid([
         {
@@ -576,13 +616,7 @@
           tone: vel.breached ? 'bad' : '',
           sub: `${cohortText} · 目标 P90 ≤ ${n(vel.merge_p90_target_hours ?? 72)}h`,
         },
-        {
-          label: '合入后质量稳定',
-          value: perK(qual.reverts_7d_rate_per_1k ?? 0),
-          href: prsHref,
-          tone: qual.breached ? 'bad' : qual.attention ? 'warn' : 'good',
-          sub: `7d 回滚 ${n(qual.reverts_7d_count ?? 0)} 次 · 30d ${perK(qual.reverts_30d_rate_per_1k ?? 0)}（${n(qual.reverts_30d_count ?? 0)} 次）· 修复 ${n(qual.fix_forward_30d_count ?? 0)} 次`,
-        },
+        qualityTile,
         {
           label: '开放 PR 冲突 / 高风险滞留',
           value: pct(gr.open_conflicts?.conflict_ratio_pct ?? 0),

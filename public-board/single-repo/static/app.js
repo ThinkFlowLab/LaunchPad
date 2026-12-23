@@ -1304,10 +1304,13 @@
         }
         const desired = desiredSnapshotVersion(manifest);
         const needSnapshot = force || !STATE.snap || !desired || STATE.snapVersion !== desired;
-        const needDelivery = force || !STATE.delivery || needSnapshot || (Date.now() - STATE.deliveryLoadedAt >= POLL_INTERVAL_MS);
         const activeWin = STATE.deliveryWindow || '7d';
         const activeWinCached = STATE.deliveryCache[activeWin];
-        const needActiveWin = activeWin !== '7d' && (force || !activeWinCached || (Date.now() - activeWinCached.loadedAt >= POLL_INTERVAL_MS));
+        const needDelivery = force || !STATE.delivery || needSnapshot
+          || (activeWin === '7d' && Boolean(STATE.deliveryError))
+          || (Date.now() - STATE.deliveryLoadedAt >= POLL_INTERVAL_MS);
+        const needActiveWin = activeWin !== '7d'
+          && (force || !activeWinCached || Boolean(STATE.deliveryError) || (Date.now() - activeWinCached.loadedAt >= POLL_INTERVAL_MS));
 
         if (needSnapshot) {
           const snapUrl = snapshotUrlFor(manifest);
@@ -1328,9 +1331,13 @@
             STATE.delivery = resolved;
             STATE.deliveryLoadedAt = nowTs;
             if (resolved) STATE.deliveryCache['7d'] = { data: resolved, loadedAt: nowTs };
+            if (delivery && typeof delivery === 'object' && STATE.deliveryWindow === '7d') {
+              STATE.deliveryError = null;
+            }
           }
           if (activeWinDelivery && typeof activeWinDelivery === 'object') {
             STATE.deliveryCache[activeWin] = { data: activeWinDelivery, loadedAt: nowTs };
+            if (STATE.deliveryWindow === activeWin) STATE.deliveryError = null;
           }
           window.GSBLocalBoard?.setSnapshot(doc, manifest);
           window.GSBLocalBoard?.applySyncedToSnapshot?.(doc);
@@ -1345,11 +1352,19 @@
             STATE.delivery = delivery;
             STATE.deliveryLoadedAt = nowTs;
             STATE.deliveryCache['7d'] = { data: delivery, loadedAt: nowTs };
+            if (STATE.deliveryWindow === '7d' && STATE.deliveryError) {
+              STATE.deliveryError = null;
+              shouldRenderTabs = true;
+            }
             if (JSON.stringify(delivery) !== prevDeliverySig) shouldRenderTabs = true;
           }
           if (activeWinDelivery && typeof activeWinDelivery === 'object') {
             const prevWinSig = activeWinCached?.data ? JSON.stringify(activeWinCached.data) : '';
             STATE.deliveryCache[activeWin] = { data: activeWinDelivery, loadedAt: nowTs };
+            if (STATE.deliveryWindow === activeWin && STATE.deliveryError) {
+              STATE.deliveryError = null;
+              shouldRenderTabs = true;
+            }
             if (JSON.stringify(activeWinDelivery) !== prevWinSig) shouldRenderTabs = true;
           }
         }

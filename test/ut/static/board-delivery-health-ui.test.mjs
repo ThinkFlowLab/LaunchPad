@@ -285,6 +285,14 @@ test('single-repo public board keeps 4 built-in tabs and delegates per-tab deliv
   assert.ok(appSrc.includes('GSBDeliveryView?.renderCi'));
   assert.ok(appSrc.includes('GSBDeliveryView?.bindCharts'));
   assert.ok(appSrc.includes('public-board-delivery-ci'));
+  assert.ok(
+    appSrc.includes("if (STATE.deliveryWindow === activeWin && STATE.deliveryError) {\n              STATE.deliveryError = null;\n              shouldRenderTabs = true;\n            }"),
+    'background poll clears stale deliveryError and re-renders on recovery',
+  );
+  assert.ok(
+    appSrc.includes("if (STATE.deliveryWindow === '7d' && STATE.deliveryError) {\n              STATE.deliveryError = null;\n              shouldRenderTabs = true;\n            }"),
+    'background 7d poll clears stale deliveryError and re-renders on recovery',
+  );
   assert.ok(!appSrc.includes('function renderDeliveryObservability'), 'legacy overview dump replaced by per-tab delivery-view.js');
   assert.ok(!htmlSrc.includes('data-tab="delivery"'), 'keeps existing 4 built-in tabs without a 5th tab');
   assert.ok(!htmlSrc.includes('id="tab-delivery"'), 'keeps existing 4 built-in tab panels');
@@ -328,7 +336,7 @@ test('GSBDeliveryView renders integrated views across all 4 tabs, interactive SV
     enabledTabs: new Set(['overview', 'issues', 'prs', 'ci']),
   };
 
-  // 1. Overview (#overview)
+  // 1. Overview (#overview) — quality tile aligns with selected window (7d / 30d / 90d / 180d).
   const ovHtml = api.renderOverview(dh, baseOpts);
   for (const marker of [
     'public-board-overview-delivery',
@@ -342,6 +350,8 @@ test('GSBDeliveryView renders integrated views across all 4 tabs, interactive SV
     'public-board-headline-ai_review_dismissal',
     'public-board-headline-ci_first_pass',
     'public-board-delivery-overview',
+    'public-board-overview-quality',
+    '近 30 天合入后质量稳定',
     'public-board-overview-delivery-trend',
     'public-board-overview-trend-svg',
     'public-board-observability-notes',
@@ -354,6 +364,37 @@ test('GSBDeliveryView renders integrated views across all 4 tabs, interactive SV
   assert.ok(!ovHtml.includes('public-board-observability-funnel'), 'overview must not dump full PR funnel table');
   assert.ok(!ovHtml.includes('public-board-observability-dwell'), 'overview must not dump full PR dwell funnel');
   assert.ok(!ovHtml.includes('#42'), 'overview must not render raw PR numbers');
+
+  // Verify overview quality tile tracks 7d / 30d / 90d rates and tones consistently.
+  const dhWindowDiff = sampleDeliveryHealth({
+    quality: {
+      merged_7d_default: 10,
+      merged_30d_default: 40,
+      reverts_7d_count: 0,
+      reverts_7d_rate_per_1k: 0,
+      reverts_30d_count: 1,
+      reverts_30d_rate_per_1k: 25.0,
+      baseline_revert_rate_per_1k: 10.0,
+      fix_forward_30d_count: 2,
+      incident_30d_count: 0,
+      attention: true,
+      breached: false,
+    },
+  });
+  const ov7 = api.renderOverview(dhWindowDiff, { ...baseOpts, window: '7d', loadedWindow: '7d' });
+  assert.ok(ov7.includes('近 7 天合入后质量稳定'));
+  assert.match(ov7, /class="tile warn" data-testid="public-board-overview-quality"[\s\S]*?0\.0‰/);
+  const ov30 = api.renderOverview(dhWindowDiff, { ...baseOpts, window: '30d', loadedWindow: '30d' });
+  assert.ok(ov30.includes('近 30 天合入后质量稳定'));
+  assert.match(ov30, /class="tile bad" data-testid="public-board-overview-quality"[\s\S]*?25\.0‰/);
+  const ov90 = api.renderOverview(dhWindowDiff, { ...baseOpts, window: '90d', loadedWindow: '90d' });
+  assert.ok(ov90.includes('近 90 天合入后质量稳定'));
+  assert.match(ov90, /class="tile bad" data-testid="public-board-overview-quality"[\s\S]*?25\.0‰/);
+  // Legacy snapshot without observability on 90d falls back explicitly to 7d label instead of mislabeling.
+  const dhLegacy90 = sampleDeliveryHealth({ quality: dhWindowDiff.quality });
+  delete dhLegacy90.observability;
+  const ovLegacy90 = api.renderOverview(dhLegacy90, { ...baseOpts, window: '90d', loadedWindow: '90d' });
+  assert.ok(ovLegacy90.includes('近 7 天合入后质量稳定'));
 
   // 2. Issue (#issues)
   const issHtml = api.renderIssues(dh, baseOpts);
