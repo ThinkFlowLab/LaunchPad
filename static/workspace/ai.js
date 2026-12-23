@@ -699,9 +699,19 @@ function projectAiPage() {
       this.conflict = false;
       this.redraw();
       try {
+        const nextRole = {
+          ...editableRole(this.draftRole),
+          skill_refs: roleSkillRefs(this.draftRole),
+          ...(this.draftRole.environment_profile_ref?.id ? { environment_profile_ref: { id: this.draftRole.environment_profile_ref.id } } : {}),
+          ...(this.draftRole.output_schema_ref?.id ? { output_schema_ref: { id: this.draftRole.output_schema_ref.id } } : {}),
+          ...(Array.isArray(this.draftRole.skill_bundle_refs) && this.draftRole.skill_bundle_refs.length
+            ? { skill_bundle_refs: this.draftRole.skill_bundle_refs.map(ref => ({ id: ref.id })) }
+            : {}),
+        };
         await api(`/api/repositories/${id}/roles`, 'PUT', {
           expected_revision: this.rolesData.configuration.revision,
-          roles: [{ role_id: roleId, skill_refs: roleSkillRefs(this.draftRole) }],
+          controller: { role: this.rolesData.configuration.controller?.role || 'manager' },
+          roles: [nextRole],
         });
         if (!live()) return;
         if (current?.id === id && current.rolesDraft && !current.rolesDraft.dirty) current.rolesDraft = null;

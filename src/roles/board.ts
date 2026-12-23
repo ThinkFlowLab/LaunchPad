@@ -298,11 +298,11 @@ export async function roleBoard(store: Store, repositoryId: string, url?: URL): 
       ? (role.skill_refs ?? []).map(ref => {
         const meta = skillMetaById.get(ref.skill_id);
         const builtin = !meta ? builtinSkillEntry(store, ref.skill_id) : undefined;
-        const slug = meta?.slug ?? ref.slug ?? ref.skill_id.split(':').at(-1) ?? ref.skill_id;
+        const slug = meta?.slug ?? builtin?.skill.slug ?? ref.slug ?? ref.skill_id.split(':').at(-1) ?? ref.skill_id;
         const origin = meta?.origin ?? (ref.skill_id.startsWith('builtin:') ? 'builtin' : ref.skill_id.startsWith('repository:') ? 'repository' : 'console');
-        const name = meta?.name ?? slug;
+        const name = meta?.name ?? builtin?.skill.name ?? slug;
         const version = Number(ref.version) || 1;
-        const latestVersion = Number(meta?.latest_version ?? builtin?.version ?? version);
+        const latestVersion = Number(meta?.latest_version ?? builtin?.version.version ?? builtin?.skill.latest_version ?? version);
         return {
           skill_id: ref.skill_id,
           slug,

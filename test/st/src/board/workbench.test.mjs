@@ -522,3 +522,23 @@ test('workbench decision scan does not silently truncate past 200 waiting decisi
   assert.equal(globalWb.value.decisions.length, 205);
   assert.ok(globalWb.value.decisions.some(d => d.task_id === 't-dec-205'));
 });
+
+test('role-board?recent=1 builtin skill fallback resolves numeric latest_version instead of NaN/null', async t => {
+  const { h, admin } = await fixture(t);
+  const store = h.store;
+  const before = (await admin('/api/repositories/101/role-board?recent=1')).value;
+  const beforeDev = before.roles.find(r => r.role === 'dev');
+  const targetSkill = beforeDev.skills.find(sk => sk.skill_id === 'builtin:test-driven-development') ?? beforeDev.skills[0];
+  assert.ok(targetSkill, 'dev role should expose at least one builtin skill');
+
+  // Remove only the DB metadata row after the in-memory builtin catalog is loaded, forcing the builtinSkillEntry fallback.
+  await store.pg.sql`DELETE FROM skills WHERE id=${targetSkill.skill_id}`;
+  const pool = (await admin('/api/repositories/101/role-board?recent=1')).value;
+  const devPool = pool.roles.find(r => r.role === 'dev');
+  const item = devPool.skills.find(sk => sk.skill_id === targetSkill.skill_id);
+  assert.ok(item, 'referenced builtin skill must still appear in role-board response');
+  assert.equal(typeof item.latest_version, 'number');
+  assert.ok(Number.isInteger(item.latest_version) && item.latest_version >= 1, `expected numeric latest_version, got ${item.latest_version}`);
+  assert.equal(item.slug, targetSkill.slug);
+  assert.equal(item.name, targetSkill.name);
+});

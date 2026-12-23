@@ -237,3 +237,69 @@ test('a read-only project grant exposes the pool without Bot or release controls
     }
   } finally { await h.stop(); }
 });
+
+test('inline skill save in Role Pool preserves customized role settings (disabled state, name, duty, model, budget)', async ({ page }) => {
+  test.setTimeout(60000);
+  const h = await harness(undefined, undefined, store => ({ engine: new TaskEngine(store, { call: async () => null }) })), errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  try {
+    const { admin, password } = await setup(h);
+    await repository(admin, (await account(admin)).id, '101');
+    const createdModel = await admin('/api/models', 'POST', {
+      repository_id: '101',
+      model_name: 'custom-ux-model',
+      api_url: 'https://model.invalid/v1',
+      api_key: testPassword(),
+    });
+    expect(createdModel.status).toBe(201);
+    const modelId = createdModel.value.model.id;
+
+    const before = (await admin('/api/repositories/101/roles')).value;
+    const uxRole = before.configuration.roles.find(r => r.role_id === 'ux');
+    const customized = await admin('/api/repositories/101/roles', 'PUT', {
+      expected_revision: before.configuration.revision,
+      controller: { role: 'manager' },
+      roles: [{
+        role_id: 'ux',
+        enabled: false,
+        name: '体验审计专员',
+        responsibility: '只在需要时人工开启的定制体验审计。',
+        persona_prompt: uxRole.persona_prompt + '\nCustom UX note.',
+        model_profile_ref: { model_id: modelId },
+        skill_refs: uxRole.skill_refs.map(ref => ({ skill_id: ref.skill_id, version: ref.version })),
+        harness_ref: { id: uxRole.harness_ref.id },
+        permissions: uxRole.permissions,
+        budget_policy_ref: { id: 'bounded', max_turns: 18, max_output_tokens: 4096 },
+      }],
+    });
+    expect(customized.status).toBe(200);
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(h.admin + '/#/projects/101/ai/roles?role=ux');
+    await page.getByLabel('用户名', { exact: true }).fill('administrator');
+    await page.getByLabel('密码', { exact: true }).fill(password);
+    await page.getByRole('button', { name: '登录', exact: true }).click();
+    await expect(page.locator('.ai-pane')).toContainText('体验审计专员');
+    await expect(page.locator('.ai-pane')).toContainText('已停用');
+
+    await page.getByTestId('ai-role-edit-skills').click();
+    const editor = page.getByTestId('ai-role-skill-editor');
+    await expect(editor).toBeVisible();
+    await editor.locator('input[data-skill-id="builtin:roadmap-decomposition"]').check();
+    await editor.getByTestId('ai-role-save-skills').click();
+    await expect(page.getByTestId('ai-role-skill-editor')).toHaveCount(0);
+    await expect(page.getByTestId('ai-role-skills-notice')).toContainText('已保存');
+    await expect(page.getByTestId('ai-role-skill-chips')).toContainText('roadmap-decomposition');
+
+    const after = (await admin('/api/repositories/101/roles')).value.configuration.roles.find(r => r.role_id === 'ux');
+    expect(after.enabled).toBe(false);
+    expect(after.name).toBe('体验审计专员');
+    expect(after.responsibility).toBe('只在需要时人工开启的定制体验审计。');
+    expect(after.persona_prompt).toContain('Custom UX note.');
+    expect(after.model_profile_ref?.model_id).toBe(modelId);
+    expect(after.budget_policy_ref.id).toBe('bounded');
+    expect(after.budget_policy_ref.max_turns).toBe(18);
+    expect(after.skill_refs.some(ref => ref.skill_id === 'builtin:roadmap-decomposition')).toBe(true);
+    expect(errors).toEqual([]);
+  } finally { await h.stop(); }
+});
