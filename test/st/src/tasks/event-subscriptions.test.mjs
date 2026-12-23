@@ -4,9 +4,9 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { createHash, generateKeyPairSync } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { acceptanceFixture } from '../../../fixtures/acceptance-fixture.mjs';
 import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
 import { authorizeKnowledgeTask } from '../../../fixtures/knowledge-fixture.mjs';
@@ -19,15 +19,14 @@ import { removeProjectRecords } from '../../../../dist/projects/removal.js';
 import { roleConfiguration, saveConfiguration, liveRoleConfiguration } from '../../../../dist/roles/definition.js';
 import { seed } from '../../../fixtures/store.mjs';
 import {
-  configureSubscriptionFallback,
   executeTaskSubscriptionTool,
   matchWebhookSubscriptions,
   pruneEventSubscriptions,
-  resetSubscriptionFallbackConfig,
   resumeExpiredEventSubscriptions,
+  taskEventSubscriptionContext,
   taskEventSubscriptionsDetail,
 } from '../../../../dist/tasks/event-subscriptions.js';
-import { queueSubscriptionFallbackEvent } from '../../../../dist/dispatch/store.js';
+import { closeEventFilterSandbox, parseTaskWaitFilterDiagnostic } from '../../../../dist/events/index.js';
 import { auditAll, copyAll, copyGet } from '../../../fixtures/identity-copies.mjs';
 
 // Exercise the real Manager dispatch loop for subscription fallback checks.
@@ -348,126 +347,103 @@ test('task registers subscribe_event, releases execution slot so another task ca
   assert.ok(stepTypes.includes('event_subscribed') && stepTypes.includes('event_woken'), `recent_steps must include event_subscribed & event_woken: ${JSON.stringify(stepTypes)}`);
 });
 
-test('when webhook misses filter hints on a repository with active subscriptions, Manager AI fallback queries subscriptions and continues the task (#1168)', async t => {
-  let managerQueriedSubscriptions = false;
+test('QuickJS filter_script wakes waiting task deterministically (webhook_script_matched) with zero Manager LLM calls and validates scripts before save (#1168, #309)', async t => {
+  t.after(() => closeEventFilterSandbox());
+  let managerCalls = 0;
   const f = await createSubscriptionFixture(t, async body => {
     const sys = body.messages[0]?.content || '';
-    const lastMsg = body.messages.at(-1);
-
-    // Manager dispatch turn
     if (sys.includes('# Project Manager prompt')) {
-      if (lastMsg.role === 'user') {
-        const payload = JSON.parse(lastMsg.content);
-        assert.equal(payload.pending_subscriptions?.length, 1);
-        assert.equal(payload.event.object, null);
-        assert.equal(payload.object_thread.thread_key, '101:subcheck');
-        assert.equal(payload.event.facts.coalesced, true);
-        assert.equal(payload.event.facts.batch?.length, 1);
-        const waitingTaskId = payload.pending_subscriptions[0].task_id;
-        return {
-          role: 'assistant',
-          content: null,
-          tool_calls: [{
-            id: 'mgr_list_subs',
-            type: 'function',
-            function: { name: 'list_event_subscriptions', arguments: JSON.stringify({ state: 'active', task_id: waitingTaskId }) },
-          }],
-        };
-      }
-      if (lastMsg.role === 'tool') {
-        const listed = JSON.parse(lastMsg.content);
-        managerQueriedSubscriptions = listed.subscriptions?.length === 1;
-        return {
-          role: 'assistant',
-          content: null,
-          tool_calls: [{
-            id: 'mgr_continue',
-            type: 'function',
-            function: {
-              name: 'continue_task',
-              arguments: JSON.stringify({
-                task_id: listed.subscriptions[0].task_id,
-                reason: 'Webhook workflow Nightly E2E corresponds to the task waiting on PR #42.',
-              }),
-            },
-          }],
-        };
-      }
+      managerCalls++;
+      return { role: 'assistant', content: null, tool_calls: [{ id: 'mgr_bad', type: 'function', function: { name: 'ignore_event', arguments: JSON.stringify({ reason: 'must not run' }) } }] };
     }
 
-    // Worker task turn
     const parsed = JSON.parse(body.messages.findLast(m => m.role === 'user').content);
     if (!parsed.event_subscriptions?.wakeups?.length) {
-      return {
-        role: 'assistant',
-        content: null,
-        tool_calls: [{
-          id: 'sub_imprecise',
-          type: 'function',
-          function: {
-            name: 'subscribe_event',
-            arguments: JSON.stringify({
-              events: ['workflow_run'],
-              workflow: 'e2e.yml',
-              object_number: 42,
-              note: 'Waiting for nightly E2E workflow for PR #42.',
-              timeout_seconds: 600,
-            }),
-          },
-        }],
-      };
+      return waitCall('sub_script', 'subscribe_event', {
+        events: ['workflow_run'],
+        workflow: 'e2e.yml',
+        filter_script: `
+          function filter(event, helpers) {
+            if (event.data.conclusion === 'failure' && helpers.glob(event.data.display_title || '', '*PR #42*')) {
+              return { decision: 'match', reason: 'Nightly E2E failure matched PR #42', tags: ['nightly', 'pr-42'] };
+            }
+            return { decision: 'ignore', reason: 'Different run' };
+          }
+        `,
+        note: 'Waiting for nightly E2E workflow failure for PR #42.',
+        timeout_seconds: 600,
+      });
     }
 
     const wakeup = parsed.event_subscriptions.wakeups.at(-1);
-    return {
-      role: 'assistant',
-      content: null,
-      tool_calls: [{
-        id: 'done_after_mgr',
-        type: 'function',
-        function: {
-          name: 'submit_report',
-          arguments: JSON.stringify({
-            summary: `Resumed via ${wakeup.wake_reason}`,
-            artifacts: [],
-            evidence: [{ source: 'manager', result: wakeup.summary }],
-          }),
-        },
-      }],
-    };
+    return waitCall('done_after_script', 'submit_report', {
+      summary: `Resumed via ${wakeup.wake_reason} tags=${(wakeup.script_tags || []).join(',')}`,
+      artifacts: [],
+      evidence: [{ source: 'script', result: wakeup.summary }],
+    });
   });
 
+  // Invalid filter_script (syntax error, missing filter function, oversized >16KiB) is rejected before persistence.
+  const dummyTask = { id: 't-validate', repository_id: '101', kind: 'task.request', status: 'running' };
+  const badSyntax = await executeTaskSubscriptionTool(f.h.store, dummyTask, 'subscribe_event', {
+    events: ['workflow_run'],
+    filter_script: 'function filter(event { return { decision: "match", reason: "oops" }; }',
+    timeout_seconds: 600,
+    release_slot: false,
+  });
+  assert.equal(badSyntax.error, 'invalid_filter_script');
+  assert.equal(badSyntax.error_code, 'syntax_error');
+
+  const missingFn = await executeTaskSubscriptionTool(f.h.store, dummyTask, 'subscribe_event', {
+    events: ['workflow_run'],
+    filter_script: 'const x = 1;',
+    timeout_seconds: 600,
+    release_slot: false,
+  });
+  assert.equal(missingFn.error, 'invalid_filter_script');
+  assert.equal(missingFn.error_code, 'missing_filter_function');
+
+  const tooBig = await executeTaskSubscriptionTool(f.h.store, dummyTask, 'subscribe_event', {
+    events: ['workflow_run'],
+    filter_script: `function filter() { return { decision: 'ignore', reason: '${'a'.repeat(17 * 1024)}' }; }`,
+    timeout_seconds: 600,
+    release_slot: false,
+  });
+  assert.equal(tooBig.error, 'invalid_filter_script');
+  assert.equal(tooBig.error_code, 'script_too_large');
+
   const taskId = await f.createTask({
-    request: 'Wait for nightly workflow with imprecise name hint',
+    request: 'Wait for nightly workflow matching dynamic display_title via filter_script',
     executor_role: 'test',
     contract: { goal: 'Verify nightly', scope: ['index.mjs'], criteria: ['Verify'], endpoint: 'report' },
   });
 
-  await f.waitFor(taskId, 'waiting_event');
+  await f.waitFor(taskId, 'waiting_event', true);
 
-  // Unrelated workflow_run (lint.yml) is strictly rejected by hints.workflow without queuing subscription.check (#300).
+  // 1) Unrelated workflow (lint.yml) rejected at Stage 1 fast path -> 0 dispatch_events, 0 LLM.
   const wrongWfRes = await f.sendWebhook('workflow_run', {
     action: 'completed',
     workflow_run: {
       id: 8801,
       name: 'Lint',
+      display_title: 'Lint for PR #42',
       path: '.github/workflows/lint.yml',
       status: 'completed',
-      conclusion: 'success',
+      conclusion: 'failure',
       head_sha: f.headSha,
       head_branch: 'main',
       pull_requests: [],
     },
   });
   assert.equal(wrongWfRes.subscriptions_matched, undefined);
-  assert.equal(wrongWfRes.subscription_fallback_queued, undefined);
 
-  // Matching workflow_run (e2e.yml) with empty pull_requests[] misses direct object_number check and enters coalesced Manager fallback.
-  const res = await f.sendWebhook('workflow_run', {
+  // 2) Same workflow (e2e.yml) for a different PR rejected by filter_script (ignore) -> 0 dispatch_events, 0 LLM.
+  const ignoredRes = await f.sendWebhook('workflow_run', {
     action: 'completed',
     workflow_run: {
       id: 8802,
       name: 'Nightly E2E',
+      display_title: 'Nightly E2E for PR #99',
       path: '.github/workflows/e2e.yml',
       status: 'completed',
       conclusion: 'failure',
@@ -476,18 +452,154 @@ test('when webhook misses filter hints on a repository with active subscriptions
       pull_requests: [],
     },
   });
-  assert.equal(res.subscriptions_matched, undefined);
-  assert.equal(res.subscription_fallback_queued, 1);
+  assert.equal(ignoredRes.subscriptions_matched, undefined);
+  assert.equal(copyGet(f.h.store, 'SELECT status FROM tasks WHERE id=?', taskId)?.status, 'waiting_event');
+
+  // 3) Matching workflow_run (e2e.yml + PR #42 in display_title, even with empty pull_requests[]) wakes deterministically via webhook_script_matched!
+  const matchedRes = await f.sendWebhook('workflow_run', {
+    action: 'completed',
+    workflow_run: {
+      id: 8803,
+      name: 'Nightly E2E',
+      display_title: 'Nightly E2E for PR #42',
+      path: '.github/workflows/e2e.yml',
+      status: 'completed',
+      conclusion: 'failure',
+      head_sha: f.headSha,
+      head_branch: 'main',
+      pull_requests: [],
+    },
+  });
+  assert.equal(matchedRes.subscriptions_matched, 1);
+  assert.equal(matchedRes.subscription_fallback_queued, undefined);
 
   await f.waitFor(taskId, 'completed');
-  assert.equal(managerQueriedSubscriptions, true);
+  assert.equal(managerCalls, 0, 'filter_script matching must use ZERO Manager LLM calls');
+  assert.equal(Number((await f.h.store.pg.sql`SELECT count(*)::int AS n FROM dispatch_events WHERE type='subscription.check'`)[0].n), 0);
   const result = JSON.parse(copyGet(f.h.store, 'SELECT result FROM tasks WHERE id=?', taskId).result);
-  assert.equal(result.summary, 'Resumed via manager_assigned');
-  const sub = (await taskEventSubscriptionsDetail(f.h.store, taskId))[0];
+  assert.equal(result.summary, 'Resumed via webhook_script_matched tags=nightly,pr-42');
+  const [sub] = await taskEventSubscriptionsDetail(f.h.store, taskId);
   assert.equal(sub.state, 'matched');
-  assert.equal(sub.wake_reason, 'manager_assigned');
-  assert.equal(sub.fallback_eval_count, 1);
-  assert.equal(Number((await f.h.store.pg.sql`SELECT count(*)::int AS n FROM dispatch_threads`)[0].n), 0);
+  assert.equal(sub.wake_reason, 'webhook_script_matched');
+  assert.equal(sub.last_filter_error, null);
+});
+
+test('filter_script error/unknown/timeout never invokes Manager LLM, records deduplicated sanitized last_filter_error, and surfaces diagnostics on timeout (#309)', async t => {
+  t.after(() => closeEventFilterSandbox());
+  let managerCalls = 0;
+  let seenTimeoutWakeup = null;
+  let seenTimeoutInstruction = '';
+  const f = await createSubscriptionFixture(t, async body => {
+    const sys = body.messages[0]?.content || '';
+    if (sys.includes('# Project Manager prompt')) {
+      managerCalls++;
+      return { role: 'assistant', content: null, tool_calls: [{ id: 'mgr_bad', type: 'function', function: { name: 'ignore_event', arguments: JSON.stringify({ reason: 'must not run' }) } }] };
+    }
+    const parsed = JSON.parse(body.messages.findLast(m => m.role === 'user').content);
+    if (!parsed.event_subscriptions?.wakeups?.length) {
+      return waitCall('sub_broken_script', 'subscribe_event', {
+        events: ['workflow_run'],
+        workflow: 'e2e.yml',
+        filter_script: `function filter(event) {\n  if (event.data.run_id === 9001) return { decision: 'unknown', reason: 'ambiguous run metadata' };\n  if (event.data.run_id === 9002) { while (true) {} }\n  throw new Error('bad path /home/secret/file.txt and test-model-key');\n}`,
+        note: 'Wait for e2e run with flaky script',
+        timeout_seconds: 120,
+      });
+    }
+    seenTimeoutWakeup = parsed.event_subscriptions.wakeups.at(-1);
+    seenTimeoutInstruction = parsed.event_subscriptions.instruction;
+    return waitCall('done_diag', 'submit_report', {
+      summary: `Timeout diagnostic received: ${seenTimeoutWakeup.filter_error?.error_code}`,
+      artifacts: [],
+      evidence: [{ source: 'diagnostic', result: seenTimeoutWakeup.summary }],
+    });
+  });
+
+  const taskId = await f.createTask({
+    request: 'Wait with faulty filter_script and inspect timeout diagnostic',
+    executor_role: 'test',
+    contract: { goal: 'Inspect diagnostic on timeout', scope: ['index.mjs'], criteria: ['Done'], endpoint: 'report' },
+  });
+  await f.waitFor(taskId, 'waiting_event', true);
+
+  // 1) Script returns unknown -> 0 dispatch_events, 0 Manager LLM, diagnostic stored.
+  await f.sendWebhook('workflow_run', {
+    action: 'completed',
+    workflow_run: { id: 9001, name: 'E2E', path: '.github/workflows/e2e.yml', status: 'completed', conclusion: 'success', head_sha: f.headSha, head_branch: 'main' },
+  });
+  let [sub] = await taskEventSubscriptionsDetail(f.h.store, taskId);
+  let diag = parseTaskWaitFilterDiagnostic(sub.last_filter_error);
+  assert.equal(diag?.decision, 'unknown');
+  assert.equal(diag?.error_code, 'unknown');
+  assert.match(diag?.reason ?? '', /ambiguous run metadata/);
+
+  // 2) Script infinite loop -> QuickJS 50ms hard timeout -> 0 dispatch_events, 0 Manager LLM, timeout diagnostic stored.
+  await f.sendWebhook('workflow_run', {
+    action: 'completed',
+    workflow_run: { id: 9002, name: 'E2E', path: '.github/workflows/e2e.yml', status: 'completed', conclusion: 'success', head_sha: f.headSha, head_branch: 'main' },
+  });
+  [sub] = await taskEventSubscriptionsDetail(f.h.store, taskId);
+  diag = parseTaskWaitFilterDiagnostic(sub.last_filter_error);
+  assert.equal(diag?.decision, 'error');
+  assert.equal(diag?.error_code, 'timeout');
+
+  // 3) Script runtime error leaking path & model key -> sanitized (path & secret redacted!), rate-limited on repeat.
+  const baseMs = Date.now();
+  const r1 = await matchWebhookSubscriptions(f.h.store, '101', 'workflow_run', {
+    action: 'completed',
+    workflow_run: { id: 9003, name: 'E2E', path: '.github/workflows/e2e.yml', status: 'completed', conclusion: 'failure', head_sha: f.headSha, head_branch: 'main' },
+  }, 'del-err-1', baseMs);
+  assert.equal(r1.diagnosticsRecorded, 1);
+
+  const r2 = await matchWebhookSubscriptions(f.h.store, '101', 'workflow_run', {
+    action: 'completed',
+    workflow_run: { id: 9004, name: 'E2E', path: '.github/workflows/e2e.yml', status: 'completed', conclusion: 'failure', head_sha: f.headSha, head_branch: 'main' },
+  }, 'del-err-2', baseMs + 5_000);
+  assert.equal(r2.diagnosticsRecorded, 0, 'identical error fingerprint within 60s rate-limit window must skip redundant DB write');
+
+  [sub] = await taskEventSubscriptionsDetail(f.h.store, taskId);
+  diag = parseTaskWaitFilterDiagnostic(sub.last_filter_error);
+  assert.equal(diag?.decision, 'error');
+  assert.equal(diag?.error_code, 'runtime_error');
+  assert.doesNotMatch(sub.last_filter_error, /\/home\/secret\/file\.txt/, 'local file paths must be scrubbed from last_filter_error');
+  assert.doesNotMatch(sub.last_filter_error, /test-model-key/, 'registered secrets must be redacted from last_filter_error');
+
+  // 4) Zero subscription.check rows and zero Manager LLM calls across all unknown/timeout/error deliveries.
+  assert.equal(Number((await f.h.store.pg.sql`SELECT count(*)::int AS n FROM dispatch_events WHERE type='subscription.check'`)[0].n), 0);
+  assert.equal(managerCalls, 0);
+
+  // 5) Prompt context compacts large filter_script to bounded preview metadata while list_event_subscriptions returns full source.
+  const largeComment = 'x'.repeat(10_000);
+  const largeScript = `// ${largeComment}\nfunction filter(event) { return { decision: 'ignore', reason: 'large' }; }`;
+  const taskRow = copyGet(f.h.store, 'SELECT * FROM tasks WHERE id=?', taskId);
+  const largeSubRes = await executeTaskSubscriptionTool(f.h.store, taskRow, 'subscribe_event', {
+    events: ['workflow_run'],
+    workflow: 'e2e.yml',
+    filter_script: largeScript,
+    note: 'Large script prompt compactness check',
+    timeout_seconds: 120,
+    release_slot: false,
+  });
+  assert.equal(largeSubRes.subscribed, true, JSON.stringify(largeSubRes));
+  const promptCtx = await taskEventSubscriptionContext(f.h.store, taskId);
+  const promptLarge = promptCtx.active.find(s => s.id === largeSubRes.subscription.id);
+  assert.ok(promptLarge, 'large script subscription should appear in prompt active list');
+  assert.equal('filter_script' in promptLarge, false, 'prompt context must omit full filter_script body');
+  assert.equal(promptLarge.has_filter_script, true);
+  assert.ok(promptLarge.filter_script_bytes > 10_000);
+  assert.ok(promptLarge.filter_script_preview.length <= 240);
+  const listed = await executeTaskSubscriptionTool(f.h.store, taskRow, 'list_event_subscriptions', { state: 'active' });
+  assert.equal(listed.subscriptions.find(s => s.id === largeSubRes.subscription.id)?.filter_script, largeScript);
+  // Cancel the extra active subscription before testing timeout wakeup of the faulty subscription.
+  await executeTaskSubscriptionTool(f.h.store, taskRow, 'cancel_event_subscription', { subscription_id: largeSubRes.subscription.id });
+
+  // 6) Timeout wakes the task with filter_error diagnostic attached for self-inspection.
+  const woken = await resumeExpiredEventSubscriptions(f.h.store, id => f.engine.active.has(id), sub.timeout_at + 1000);
+  assert.deepEqual(woken, [taskId]);
+  await f.waitFor(taskId, 'completed');
+  assert.equal(seenTimeoutWakeup?.wake_reason, 'timeout');
+  assert.equal(seenTimeoutWakeup?.filter_error?.error_code, 'runtime_error');
+  assert.match(seenTimeoutInstruction, /last_filter_error|filter_error/i);
+  assert.equal(managerCalls, 0);
 });
 
 test('expired timeout_at wakes waiting task with wake_reason="timeout" so agent inspects real GitHub state (#1168)', async t => {
@@ -717,7 +829,8 @@ test('an unfinished listener defers early delivery until the deadline (#196)', a
   assert.equal(calls, 3);
 });
 
-test('exact-key pull_request + object_number + action subscription and pure timers never queue subscription.check, wake deterministically on match, and stale queued checks ignore without LLM or dispatch_threads (#263, #300)', async t => {
+test('arbitrary broad event_subscriptions and pure timers produce zero dispatch_events and zero Manager LLM calls under webhook storm (#263, #300, #309)', async t => {
+  t.after(() => closeEventFilterSandbox());
   let managerCalls = 0;
   const f = await createSubscriptionFixture(t, async body => {
     const sys = body.messages[0]?.content || '';
@@ -760,7 +873,8 @@ test('exact-key pull_request + object_number + action subscription and pure time
     });
   });
 
-  // 1) Pure timer task alone: no webhook may ever queue subscription.check.
+  // 1) Seed a pure timer task, an exact-key PR task, plus multiple broad/fuzzy tasks holding wide subscriptions
+  //    (wildcard `*`, workflow_run with object_number mismatch, script returning ignore/unknown).
   const timerTask = await f.createTask({
     request: 'Pure timer task',
     executor_role: 'test',
@@ -768,19 +882,6 @@ test('exact-key pull_request + object_number + action subscription and pure time
   });
   await f.waitFor(timerTask, 'waiting_event', true);
 
-  for (const [ev, payload] of [
-    ['check_run', { action: 'completed', check_run: { id: 9101, name: 'unit', status: 'completed', conclusion: 'success', pull_requests: [{ number: 7817 }] } }],
-    ['workflow_job', { action: 'completed', workflow_job: { id: 9102, run_id: 9200, name: 'build', status: 'completed', conclusion: 'success' } }],
-    ['workflow_run', { action: 'completed', workflow_run: { id: 9200, name: 'CI', path: '.github/workflows/ci.yml', status: 'completed', conclusion: 'success', head_sha: f.headSha, head_branch: 'main', pull_requests: [] } }],
-    ['pull_request', { action: 'closed', pull_request: { number: 7817, state: 'closed', merged: true, title: 'PR #7817', head: { sha: f.headSha, ref: 'feat/7817' }, base: { ref: 'main' } } }],
-  ]) {
-    const res = await f.sendWebhook(ev, payload);
-    assert.equal(res.subscription_fallback_queued, undefined, `pure timer must not queue subscription.check for ${ev}`);
-  }
-  assert.equal(Number((await f.h.store.pg.sql`SELECT count(*) n FROM dispatch_events WHERE type='subscription.check'`)[0].n), 0);
-  assert.equal(managerCalls, 0);
-
-  // 2) Add an exact-key task watching PR #7817 (`events: ["pull_request"], hints: { object_number: 7817, action: "merged" }`).
   const prTask = await f.createTask({
     request: 'Watch PR #7817 close/merge',
     executor_role: 'test',
@@ -788,51 +889,62 @@ test('exact-key pull_request + object_number + action subscription and pure time
   });
   await f.waitFor(prTask, 'waiting_event', true);
 
-  // Unrelated event types, other PR numbers, and non-matching actions on PR #7817 must NOT queue subscription.check or invoke Manager.
+  const nowIso = new Date().toISOString();
+  await seed(
+    f.h.store,
+    `INSERT INTO tasks(id,repository_id,kind,status,summary,input,created_at,updated_at)
+     VALUES('t-broad-1','101','task.request','waiting_event','Broad watcher 1','{}',?,?),
+           ('t-broad-2','101','task.request','waiting_event','Broad watcher 2','{}',?,?)`,
+    nowIso, nowIso, nowIso, nowIso,
+  );
+  const broadTask1 = copyGet(f.h.store, "SELECT * FROM tasks WHERE id='t-broad-1'");
+  const broadTask2 = copyGet(f.h.store, "SELECT * FROM tasks WHERE id='t-broad-2'");
+  await executeTaskSubscriptionTool(f.h.store, broadTask1, 'subscribe_event', {
+    events: ['workflow_run'],
+    workflow: 'ci.yml',
+    object_number: 9999,
+    note: 'Fuzzy workflow_run missing object_number in empty pull_requests[]',
+    timeout_seconds: 1800,
+    release_slot: false,
+  });
+  await executeTaskSubscriptionTool(f.h.store, broadTask1, 'subscribe_event', {
+    events: ['*'],
+    filter_script: `function filter() { return { decision: 'ignore', reason: 'not matching' }; }`,
+    note: 'Broad wildcard script ignore',
+    timeout_seconds: 1800,
+    release_slot: false,
+  });
+  await executeTaskSubscriptionTool(f.h.store, broadTask2, 'subscribe_event', {
+    events: ['*'],
+    filter_script: `function filter() { return { decision: 'unknown', reason: 'uncertain' }; }`,
+    note: 'Broad wildcard script unknown',
+    timeout_seconds: 1800,
+    release_slot: false,
+  });
+
+  // 2) Fire a burst of webhooks across CI, PR, Issue, push, status, deployment_status.
+  //    ZERO subscription.check rows may be written into dispatch_events and ZERO Manager LLM calls may occur!
+  const beforeDispatchCount = Number((await f.h.store.pg.sql`SELECT count(*)::int AS n FROM dispatch_events`)[0].n);
   for (const [ev, payload] of [
     ['check_run', { action: 'completed', check_run: { id: 9301, name: 'lint', status: 'completed', conclusion: 'success', pull_requests: [{ number: 7817 }] } }],
+    ['check_suite', { action: 'completed', check_suite: { id: 9303, status: 'completed', conclusion: 'success', head_sha: f.headSha, head_branch: 'main', pull_requests: [] } }],
     ['workflow_job', { action: 'completed', workflow_job: { id: 9302, run_id: 9400, name: 'test', status: 'completed', conclusion: 'success' } }],
-    ['workflow_run', { action: 'completed', workflow_run: { id: 9400, name: 'CI', path: '.github/workflows/ci.yml', status: 'completed', conclusion: 'success', head_sha: f.headSha, head_branch: 'main', pull_requests: [{ number: 7817 }] } }],
-    ['issues', { action: 'closed', issue: { number: 7817, state: 'closed', title: 'Issue #7817' } }],
+    ['workflow_run', { action: 'completed', workflow_run: { id: 9400, name: 'CI', path: '.github/workflows/ci.yml', status: 'completed', conclusion: 'success', head_sha: f.headSha, head_branch: 'main', pull_requests: [] } }],
+    ['workflow_run', { action: 'completed', workflow_run: { id: 9401, name: 'CI', path: '.github/workflows/ci.yml', status: 'completed', conclusion: 'failure', head_sha: f.headSha, head_branch: 'main', pull_requests: [] } }],
+    ['status', { id: 9402, context: 'ci/ext', state: 'success', sha: f.headSha, branches: [{ name: 'main' }] }],
+    ['deployment_status', { deployment: { id: 9403, environment: 'staging', ref: 'refs/heads/main', sha: f.headSha }, deployment_status: { id: 9404, environment: 'staging', state: 'success' } }],
     ['pull_request', { action: 'closed', pull_request: { number: 7818, state: 'closed', merged: true, title: 'Other PR #7818', head: { sha: f.headSha, ref: 'feat/7818' }, base: { ref: 'main' } } }],
-    ['pull_request', { action: 'edited', pull_request: { number: 7817, state: 'open', title: 'PR #7817 edited', head: { sha: f.headSha, ref: 'feat/7817' }, base: { ref: 'main' } } }],
     ['pull_request', { action: 'closed', pull_request: { number: 7817, state: 'closed', merged: false, title: 'PR #7817 unmerged', head: { sha: f.headSha, ref: 'feat/7817' }, base: { ref: 'main' } } }],
   ]) {
     const res = await f.sendWebhook(ev, payload);
-    assert.equal(res.subscription_fallback_queued, undefined, `exact-key pull_request #7817 subscription must not queue subscription.check for ${ev}`);
+    assert.equal(res.subscription_fallback_queued, undefined, `must never queue subscription.check for ${ev}`);
   }
-  assert.equal(Number((await f.h.store.pg.sql`SELECT count(*) n FROM dispatch_events WHERE type='subscription.check'`)[0].n), 0);
+  const afterDispatchCount = Number((await f.h.store.pg.sql`SELECT count(*)::int AS n FROM dispatch_events`)[0].n);
+  assert.equal(afterDispatchCount, beforeDispatchCount, 'broad event_subscriptions must create ZERO dispatch_events rows under webhook storm');
+  assert.equal(Number((await f.h.store.pg.sql`SELECT count(*)::int AS n FROM dispatch_events WHERE type='subscription.check'`)[0].n), 0);
   assert.equal(managerCalls, 0);
 
-  // 3) Pre-existing stale/mismatched subscription.check rows must be deterministically ignored at worker time without LLM,
-  //    without writing dispatch_threads, and without enqueueing bot_pr_outcome.
-  const now = new Date().toISOString();
-  await seed(
-    f.h.store,
-    `INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,thread_key,state,error,next_run_at,created_at)
-     VALUES('stale-cr','101','subscription.check:stale-cr','subscription.check','github',NULL,NULL,'stale check_run',?,'[]','101:event:stale-cr','pending',?,0,?),
-           ('stale-pr','101','subscription.check:stale-pr','subscription.check','github','pr',7818,'stale other PR',?,'[]','101:pr:7818','pending',NULL,0,?)`,
-    JSON.stringify({ webhook_event: 'check_run', action: 'completed', object_numbers: [7817] }),
-    JSON.stringify({ code: 'dispatch_runtime_failure', detail: 'transient 503', attempts: 1 }),
-    now,
-    JSON.stringify({ webhook_event: 'pull_request', action: 'closed', object_numbers: [7818] }),
-    now,
-  );
-  await f.engine.dispatcher.tick();
-  await f.engine.dispatcher.idle();
-  const staleRows = await f.h.store.pg.sql`SELECT id,state,decision,model FROM dispatch_events WHERE id IN ('stale-cr','stale-pr') ORDER BY id`;
-  assert.deepEqual(
-    staleRows.map(r => ({ id: r.id, state: r.state, decision: r.decision, model: r.model })),
-    [
-      { id: 'stale-cr', state: 'decided', decision: 'ignore', model: null },
-      { id: 'stale-pr', state: 'decided', decision: 'ignore', model: null },
-    ],
-  );
-  assert.equal(managerCalls, 0, 'stale/mismatched subscription.check must never invoke Manager LLM');
-  assert.equal(Number((await f.h.store.pg.sql`SELECT count(*)::int AS n FROM dispatch_threads`)[0].n), 0);
-  assert.equal(Number((await f.h.store.pg.sql`SELECT count(*)::int AS n FROM dispatch_handoffs WHERE kind='bot_pr_outcome'`)[0].n), 0);
-
-  // 4) PR #7817 closed+merged matches deterministically via webhook_matched with ZERO Manager calls!
+  // 3) PR #7817 closed+merged still matches deterministically via webhook_matched with ZERO Manager calls!
   const matchedRes = await f.sendWebhook('pull_request', {
     action: 'closed',
     pull_request: { number: 7817, state: 'closed', merged: true, title: 'PR #7817', head: { sha: f.headSha, ref: 'feat/7817' }, base: { ref: 'main' } },
@@ -843,21 +955,6 @@ test('exact-key pull_request + object_number + action subscription and pure time
   assert.equal(managerCalls, 0);
   const prResult = JSON.parse(copyGet(f.h.store, 'SELECT result FROM tasks WHERE id=?', prTask).result);
   assert.equal(prResult.summary, 'Woken on PR #7817 via webhook_matched');
-
-  // 5) Once PR #7817 subscription is resolved, a late queued subscription.check for PR #7817 is deterministically ignored with 0 LLM calls.
-  await seed(
-    f.h.store,
-    `INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,thread_key,state,next_run_at,created_at)
-     VALUES('stale-after-done','101','subscription.check:after-done','subscription.check','github','pr',7817,'late PR #7817',?,'[]','101:pr:7817','pending',0,?)`,
-    JSON.stringify({ webhook_event: 'pull_request', action: 'closed', object_numbers: [7817] }),
-    now,
-  );
-  await f.engine.dispatcher.tick();
-  await f.engine.dispatcher.idle();
-  const [lateRow] = await f.h.store.pg.sql`SELECT state,decision,model FROM dispatch_events WHERE id='stale-after-done'`;
-  assert.deepEqual({ state: lateRow.state, decision: lateRow.decision, model: lateRow.model }, { state: 'decided', decision: 'ignore', model: null });
-  assert.equal(managerCalls, 0, 'late subscription.check after subscription ended must not call Manager LLM');
-  assert.equal(Number((await f.h.store.pg.sql`SELECT count(*)::int AS n FROM dispatch_threads`)[0].n), 0);
 });
 
 test('run_id + object_number subscription directly matches workflow_run with empty pull_requests[] and never triggers Manager fallback for other runs (#300)', async t => {
@@ -894,7 +991,6 @@ test('run_id + object_number subscription directly matches workflow_run with emp
   });
   await f.waitFor(taskId, 'waiting_event', true);
 
-  // Unrelated workflow_run on the same workflow (different run_id) must NOT generate subscription.check or call Manager!
   for (const runId of [7002, 7003, 7004]) {
     const otherRes = await f.sendWebhook('workflow_run', {
       action: 'completed',
@@ -915,7 +1011,6 @@ test('run_id + object_number subscription directly matches workflow_run with emp
   assert.equal(Number((await f.h.store.pg.sql`SELECT count(*)::int AS n FROM dispatch_events WHERE type='subscription.check'`)[0].n), 0);
   assert.equal(managerCalls, 0);
 
-  // Target workflow_run #7001 arrives with empty pull_requests[] (e.g. fork PR / dispatch run): matches directly!
   const hitRes = await f.sendWebhook('workflow_run', {
     action: 'completed',
     workflow_run: {
@@ -938,290 +1033,146 @@ test('run_id + object_number subscription directly matches workflow_run with emp
   assert.equal(result.summary, 'Direct run_id wakeup: webhook_matched run=7001');
 });
 
-test('fuzzy subscriptions coalesce into a single time-windowed batch, preserve tail events across overflow, wake multiple tasks in one Manager call, enforce cooldown and budget without filtered rows (#300)', async t => {
-  t.after(() => {
-    resetSubscriptionFallbackConfig();
-    configureSubscriptionFallback({ debounceMs: 0, cooldownMs: 0 });
-  });
+test('migration 0087 retires legacy non-terminal subscription.check rows smoothly and EXPLAIN ANALYZE confirms indexed event_subscriptions lookups (#309)', async t => {
+  const f = await createSubscriptionFixture(t, async () => ({ role: 'assistant', content: '{}' }));
+  const sql = f.h.store.pg.sql;
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
 
-  const baseNow = Date.now();
-  let fakeNow = baseNow;
-  configureSubscriptionFallback({
-    debounceMs: 20_000,
-    cooldownMs: 30_000,
-    maxBatchSize: 5,
-    maxEvalsPerSubscription: 2,
-    now: () => fakeNow,
-  });
-
-  const seenBatches = [];
-  let managerCalls = 0;
-  const f = await createSubscriptionFixture(t, async body => {
-    const sys = body.messages[0]?.content || '';
-    if (sys.includes('# Project Manager prompt')) {
-      managerCalls++;
-      const payload = JSON.parse(body.messages.at(-1).content);
-      assert.equal(payload.event.object, null);
-      assert.equal(payload.object_thread.thread_key, '101:subcheck');
-      seenBatches.push({
-        batch: payload.event.facts.batch,
-        overflow_count: payload.event.facts.overflow_count,
-        deduped_count: payload.event.facts.deduped_count,
-        total_received: payload.event.facts.total_received,
-        subs: payload.pending_subscriptions,
-      });
-
-      // First Manager call evaluates the coalesced batch containing both workflow_run and check_run candidates:
-      // wake both waiting tasks in one Manager decision via task_ids!
-      if (managerCalls === 1) {
-        const taskIds = payload.pending_subscriptions.map(s => s.task_id);
-        return {
-          role: 'assistant',
-          content: null,
-          tool_calls: [{
-            id: 'mgr_wake_both',
-            type: 'function',
-            function: {
-              name: 'continue_task',
-              arguments: JSON.stringify({
-                task_ids: taskIds,
-                reason: '聚合批次末尾事件命中两条等待订阅，一次唤醒对应任务。',
-              }),
-            },
-          }],
-        };
-      }
-      // Subsequent Manager calls (for budget/cooldown phase) return ignore_event.
-      return {
-        role: 'assistant',
-        content: null,
-        tool_calls: [{
-          id: `mgr_ignore_${managerCalls}`,
-          type: 'function',
-          function: {
-            name: 'ignore_event',
-            arguments: JSON.stringify({ reason: '批次中暂无目标运行，忽略本次核对。' }),
-          },
-        }],
-      };
-    }
-
-    const parsed = JSON.parse(body.messages.findLast(m => m.role === 'user').content);
-    const req = String(parsed.request || '');
-    if (!parsed.event_subscriptions?.wakeups?.length) {
-      if (req.includes('Fuzzy workflow watcher')) {
-        return waitCall('sub_fuzzy_wf', 'subscribe_event', {
-          events: ['workflow_run'],
-          workflow: 'ci.yml',
-          object_number: 42,
-          note: 'Wait for ci.yml on PR #42',
-          timeout_seconds: 1800,
-        });
-      }
-      if (req.includes('Fuzzy check watcher')) {
-        return waitCall('sub_fuzzy_cr', 'subscribe_event', {
-          events: ['check_run'],
-          branch: 'feat/x',
-          object_number: 55,
-          note: 'Wait for check_run on feat/x PR #55',
-          timeout_seconds: 1800,
-        });
-      }
-      return waitCall('sub_budget_watcher', 'subscribe_event', {
-        events: ['workflow_run'],
-        workflow: 'budget.yml',
-        object_number: 88,
-        note: 'Wait for budget.yml on PR #88',
-        timeout_seconds: 1800,
-      });
-    }
-
-    const wakeup = parsed.event_subscriptions.wakeups.at(-1);
-    return waitCall('done_fuzzy', 'submit_report', {
-      summary: `${req} woken via ${wakeup.wake_reason} event=${wakeup.event} run=${wakeup.payload_excerpt?.run_id ?? ''}`,
-      artifacts: [],
-      evidence: [{ source: 'wakeup', result: wakeup.summary }],
-    });
-  });
-
-  // Part 1: Coalescing + dedup + overflow keep-latest + multi-task wakeup in one Manager turn.
-  const wfTask = await f.createTask({
-    request: 'Fuzzy workflow watcher',
-    executor_role: 'test',
-    contract: { goal: 'Wait for ci.yml', scope: ['index.mjs'], criteria: ['Report'], endpoint: 'report' },
-  });
-  await f.waitFor(wfTask, 'waiting_event', true);
-
-  const crTask = await f.createTask({
-    request: 'Fuzzy check watcher',
-    executor_role: 'test',
-    contract: { goal: 'Wait for check_run', scope: ['index.mjs'], criteria: ['Report'], endpoint: 'report' },
-  });
-  await f.waitFor(crTask, 'waiting_event', true);
-
-  // Send 7 workflow_run webhooks (runs 1..6 + duplicate of run 2) and 1 tail check_run webhook inside the 20s window.
-  for (const runId of [1, 2, 2, 3, 4, 5, 6]) {
-    fakeNow += 1000;
-    const res = await f.sendWebhook('workflow_run', {
-      action: 'completed',
-      workflow_run: {
-        id: 6000 + runId,
-        name: 'CI',
-        path: '.github/workflows/ci.yml',
-        run_attempt: 1,
-        status: 'completed',
-        conclusion: 'success',
-        head_sha: f.headSha,
-        head_branch: 'main',
-        pull_requests: [],
-      },
-    });
-    assert.equal(res.subscription_fallback_queued, 1);
-  }
-  fakeNow += 1000;
-  const tailCrRes = await f.sendWebhook('check_run', {
-    action: 'completed',
-    check_run: {
-      id: 6999,
-      name: 'deep-check',
-      status: 'completed',
-      conclusion: 'success',
-      head_sha: f.headSha,
-      pull_requests: [],
-    },
-  });
-  assert.equal(tailCrRes.subscription_fallback_queued, 1);
-
-  // Only 1 pending subscription.check row exists, and it is NOT claimed before the 20s debounce window expires.
-  await f.engine.dispatcher.tick();
-  await f.engine.dispatcher.idle();
-  assert.equal(managerCalls, 0, 'coalescing window must hold pending slot until debounceMs elapses');
-  const pendingSlots = await f.h.store.pg.sql`SELECT * FROM dispatch_events WHERE type='subscription.check' AND state='pending'`;
-  assert.equal(pendingSlots.length, 1);
-  assert.equal(pendingSlots[0].thread_key, '101:subcheck');
-  assert.equal(pendingSlots[0].object_type, null);
-  assert.equal(pendingSlots[0].object_number, null);
-  const slotFacts = JSON.parse(String(pendingSlots[0].facts));
-  assert.equal(slotFacts.batch.length, 5);
-  assert.equal(slotFacts.overflow_count, 2);
-  assert.equal(slotFacts.deduped_count, 1);
-  assert.equal(slotFacts.total_received, 8);
-  assert.equal(slotFacts.batch.at(-1).webhook_event, 'check_run', 'tail event must be preserved after overflow eviction');
-  assert.equal(slotFacts.batch.at(-1).run_id, 6999);
-
-  // Advance virtual clock past the 20s window: one Manager call wakes BOTH tasks!
-  fakeNow = baseNow + 25_000;
-  await f.engine.dispatcher.tick();
-  await f.engine.dispatcher.idle();
-  await f.waitFor(wfTask, 'completed');
-  await f.waitFor(crTask, 'completed');
-  assert.equal(managerCalls, 1, 'entire coalesced burst must trigger only 1 Manager call');
-  assert.equal(seenBatches.length, 1);
-  assert.equal(seenBatches[0].batch.length, 5);
-  assert.equal(seenBatches[0].overflow_count, 2);
-  const wfRes = JSON.parse(copyGet(f.h.store, 'SELECT result FROM tasks WHERE id=?', wfTask).result);
-  const crRes = JSON.parse(copyGet(f.h.store, 'SELECT result FROM tasks WHERE id=?', crTask).result);
-  assert.match(wfRes.summary, /woken via manager_assigned event=workflow_run run=6006/);
-  assert.match(crRes.summary, /woken via manager_assigned event=check_run run=6999/);
-  assert.equal(Number((await f.h.store.pg.sql`SELECT count(*)::int AS n FROM dispatch_threads`)[0].n), 0);
-
-  // Part 2: Per-repo cooldown (30s) & per-subscription budget (maxEvalsPerSubscription=2) with zero filtered rows.
-  const budgetTask = await f.createTask({
-    request: 'Budget watcher',
-    executor_role: 'test',
-    contract: { goal: 'Test budget', scope: ['index.mjs'], criteria: ['Report'], endpoint: 'report' },
-  });
-  await f.waitFor(budgetTask, 'waiting_event', true);
-
-  // Eval #1: webhook arrives 5s after Manager call #1 (at baseNow + 30_000): cooldown requires >= baseNow + 25_000 + 30_000 = baseNow + 55_000!
-  fakeNow = baseNow + 30_000;
-  const b1 = await f.sendWebhook('workflow_run', {
-    action: 'completed',
-    workflow_run: { id: 8101, name: 'Budget', path: '.github/workflows/budget.yml', status: 'completed', conclusion: 'success', head_sha: f.headSha, head_branch: 'main', pull_requests: [] },
-  });
-  assert.equal(b1.subscription_fallback_queued, 1);
-  const [slot1] = await f.h.store.pg.sql`SELECT next_run_at FROM dispatch_events WHERE type='subscription.check' AND state='pending'`;
-  assert.equal(Number(slot1.next_run_at), baseNow + 55_000, 'per-repo cooldown (30s) must gate next_run_at beyond 20s debounce');
-
-  // Still held at baseNow + 54_000; runs at baseNow + 55_000 (eval #1 of budgetTask).
-  fakeNow = baseNow + 54_000;
-  await f.engine.dispatcher.tick();
-  await f.engine.dispatcher.idle();
-  assert.equal(managerCalls, 1);
-
-  fakeNow = baseNow + 55_000;
-  await f.engine.dispatcher.tick();
-  await f.engine.dispatcher.idle();
-  assert.equal(managerCalls, 2);
-  assert.equal((await taskEventSubscriptionsDetail(f.h.store, budgetTask))[0].fallback_eval_count, 1);
-
-  // Eval #2: arrives at baseNow + 90_000 (cooldown satisfied -> debounce 20s -> baseNow + 110_000).
-  fakeNow = baseNow + 90_000;
-  const b2 = await f.sendWebhook('workflow_run', {
-    action: 'completed',
-    workflow_run: { id: 8102, name: 'Budget', path: '.github/workflows/budget.yml', status: 'completed', conclusion: 'success', head_sha: f.headSha, head_branch: 'main', pull_requests: [] },
-  });
-  assert.equal(b2.subscription_fallback_queued, 1);
-  fakeNow = baseNow + 110_000;
-  await f.engine.dispatcher.tick();
-  await f.engine.dispatcher.idle();
-  assert.equal(managerCalls, 3);
-  assert.equal((await taskEventSubscriptionsDetail(f.h.store, budgetTask))[0].fallback_eval_count, 2);
-
-  // Budget exhausted (2/2): further fuzzy webhooks must NOT queue subscription.check AND must NOT write state='filtered' garbage rows!
-  fakeNow = baseNow + 200_000;
-  const b3 = await f.sendWebhook('workflow_run', {
-    action: 'completed',
-    workflow_run: { id: 8103, name: 'Budget', path: '.github/workflows/budget.yml', status: 'completed', conclusion: 'success', head_sha: f.headSha, head_branch: 'main', pull_requests: [] },
-  });
-  assert.equal(b3.subscription_fallback_queued, undefined);
-  assert.equal(await queueSubscriptionFallbackEvent(f.h.store, '101', 'workflow_run', {
-    action: 'completed',
-    workflow_run: { id: 8104, name: 'Budget', path: '.github/workflows/budget.yml', status: 'completed', conclusion: 'success', head_sha: f.headSha, head_branch: 'main', pull_requests: [] },
-  }, 'deliv-direct-budget-over', fakeNow), 0);
-  assert.equal(Number((await f.h.store.pg.sql`SELECT count(*)::int AS n FROM dispatch_events WHERE type='subscription.check' AND state IN ('pending','filtered')`)[0].n), 0);
-  assert.equal(Number((await f.h.store.pg.sql`SELECT count(*)::int AS n FROM dispatch_events WHERE state='filtered'`)[0].n), 0);
-  assert.equal(Number((await f.h.store.pg.sql`SELECT count(*)::int AS n FROM dispatch_threads`)[0].n), 0);
-
-  // Even after fallback budget is exhausted, deterministic webhook_matched STILL wakes the task cleanly!
-  const directAfterBudget = await f.sendWebhook('workflow_run', {
-    action: 'completed',
-    workflow_run: {
-      id: 8105,
-      name: 'Budget',
-      path: '.github/workflows/budget.yml',
-      status: 'completed',
-      conclusion: 'success',
-      head_sha: f.headSha,
-      head_branch: 'main',
-      pull_requests: [{ number: 88 }],
-    },
-  });
-  assert.equal(directAfterBudget.subscriptions_matched, 1);
-  await f.waitFor(budgetTask, 'completed');
-  assert.equal(managerCalls, 3);
-  const budgetRes = JSON.parse(copyGet(f.h.store, 'SELECT result FROM tasks WHERE id=?', budgetTask).result);
-  assert.match(budgetRes.summary, /woken via webhook_matched event=workflow_run run=8105/);
-
-  // Budget-exhausted subscription also still wakes cleanly via timeout when no directly matching webhook arrives.
-  const timeoutBudgetTask = await f.createTask({
-    request: 'Budget timeout watcher',
-    executor_role: 'test',
-    contract: { goal: 'Test timeout after budget', scope: ['index.mjs'], criteria: ['Report'], endpoint: 'report' },
-  });
-  await f.waitFor(timeoutBudgetTask, 'waiting_event', true);
-  await f.h.store.pg.sql`UPDATE event_subscriptions SET fallback_eval_count=2 WHERE task_id=${timeoutBudgetTask}`;
-  const exhaustedRes = await f.sendWebhook('workflow_run', {
-    action: 'completed',
-    workflow_run: { id: 8106, name: 'Budget', path: '.github/workflows/budget.yml', status: 'completed', conclusion: 'success', head_sha: f.headSha, head_branch: 'main', pull_requests: [] },
-  });
-  assert.equal(exhaustedRes.subscription_fallback_queued, undefined);
-  const [exhaustedSub] = await taskEventSubscriptionsDetail(f.h.store, timeoutBudgetTask);
-  assert.deepEqual(
-    await resumeExpiredEventSubscriptions(f.h.store, id => f.engine.active.has(id), exhaustedSub.timeout_at + 1000),
-    [timeoutBudgetTask],
+  // 1) Seed legacy non-terminal subscription.check rows (pending, dispatching, failed), a normal pending event,
+  //    and an active task subscription to verify upgrade safety.
+  await seed(
+    f.h.store,
+    `INSERT INTO tasks(id,repository_id,kind,status,summary,input,created_at,updated_at)
+     VALUES('t-mig-active','101','task.request','waiting_event','Active pre-upgrade wait','{}',?,?)`,
+    nowIso, nowIso,
   );
-  await f.waitFor(timeoutBudgetTask, 'completed');
-  const timeoutBudgetRes = JSON.parse(copyGet(f.h.store, 'SELECT result FROM tasks WHERE id=?', timeoutBudgetTask).result);
-  assert.match(timeoutBudgetRes.summary, /woken via timeout/);
+  await executeTaskSubscriptionTool(
+    f.h.store,
+    copyGet(f.h.store, "SELECT * FROM tasks WHERE id='t-mig-active'"),
+    'subscribe_event',
+    { events: ['workflow_run'], run_id: 7777, timeout_seconds: 1800, release_slot: false, note: 'pre-upgrade wait' },
+  );
+  await sql`
+    INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,thread_key,state,lease,lease_owner,lease_until,next_run_at,error,created_at)
+    VALUES
+      ('mig-sub-pending','101','subscription.check:mig-1','subscription.check','github',NULL,NULL,'legacy pending','{}','[]','101:subcheck','pending',NULL,NULL,NULL,${nowMs + 1000},NULL,${nowIso}),
+      ('mig-sub-dispatching','101','subscription.check:mig-2','subscription.check','github',NULL,NULL,'legacy dispatching','{}','[]','101:subcheck','dispatching','lease-1','owner-1',${nowMs + 60000},0,NULL,${nowIso}),
+      ('mig-sub-failed','101','subscription.check:mig-3','subscription.check','github',NULL,NULL,'legacy failed','{}','[]','101:subcheck','failed',NULL,NULL,NULL,0,'{"code":"err"}',${nowIso}),
+      ('mig-core-pending','101','issue.opened:mig-4','issue.opened','github','issue',99,'normal issue','{}','[]','101:issue:99','pending',NULL,NULL,NULL,0,NULL,${nowIso})
+  `;
+
+  // Re-run migration 0087 idempotently to verify transition.
+  const migrationSql = readFileSync(resolve('db/migrations/control/0087_task_wait_unified_matcher.sql'), 'utf8');
+  await sql.unsafe(migrationSql).simple();
+
+  const retired = await sql`SELECT id, state, decision, reason, result, lease, lease_owner, error, next_run_at, decided_at
+    FROM dispatch_events WHERE id IN ('mig-sub-pending','mig-sub-dispatching','mig-sub-failed') ORDER BY id`;
+  assert.equal(retired.length, 3);
+  for (const row of retired) {
+    assert.equal(row.state, 'filtered');
+    assert.equal(row.decision, 'ignore');
+    assert.equal(row.reason, 'subscription_fallback_retired');
+    assert.deepEqual(JSON.parse(String(row.result)), { filtered: 'subscription_fallback_retired' });
+    assert.equal(row.lease, null);
+    assert.equal(row.lease_owner, null);
+    assert.equal(row.error, null);
+    assert.equal(Number(row.next_run_at), 0);
+    assert.ok(row.decided_at);
+  }
+  const [coreRow] = await sql`SELECT state FROM dispatch_events WHERE id='mig-core-pending'`;
+  assert.equal(coreRow.state, 'pending', 'normal dispatch_events must remain untouched by migration 0087');
+
+  // Pre-upgrade active event_subscription still wakes deterministically via webhook!
+  const wakeRes = await matchWebhookSubscriptions(f.h.store, '101', 'workflow_run', {
+    action: 'completed',
+    workflow_run: { id: 7777, name: 'CI', path: '.github/workflows/ci.yml', status: 'completed', conclusion: 'success', head_sha: f.headSha, head_branch: 'main' },
+  }, 'del-post-mig', nowMs);
+  assert.deepEqual(wakeRes.tasksWoken, ['t-mig-active']);
+
+  // 2) EXPLAIN (ANALYZE, FORMAT JSON) index regression test at scale (3,000 rows across 50 repos).
+  const accountId = copyGet(f.h.store, "SELECT account_id FROM repositories WHERE id='101'").account_id;
+  await f.h.store.pg.transaction(async tx => {
+    await tx`
+      INSERT INTO repositories (id, full_name, owner_id, account_id)
+      SELECT ('repo-' || g), ('fixture/repo-' || g), '10', ${accountId}
+      FROM generate_series(1, 50) AS g
+      ON CONFLICT (id) DO NOTHING`;
+    await tx`
+      INSERT INTO tasks (id, repository_id, kind, status, summary, input, created_at, updated_at)
+      SELECT ('t-idx-' || g), ('repo-' || g), 'task.request', 'waiting_event', 'Idx task', '{}', ${nowIso}, ${nowIso}
+      FROM generate_series(1, 50) AS g
+      ON CONFLICT (id) DO NOTHING`;
+    await tx`
+      INSERT INTO event_subscriptions (id, repository_id, task_id, events, hints, note, state, timeout_at, created_at, updated_at)
+      SELECT
+        'sub-idx-' || g,
+        'repo-' || (((g - 1) % 50) + 1),
+        't-idx-' || (((g - 1) % 50) + 1),
+        CASE WHEN g % 4 = 0 THEN '[]' ELSE '["workflow_run"]' END,
+        '{}',
+        'seed',
+        CASE
+          WHEN g % 5 = 0 THEN 'matched'
+          WHEN g % 7 = 0 THEN 'cancelled'
+          ELSE 'active'
+        END,
+        CASE WHEN g % 13 = 0 THEN ${nowMs - 60_000}::bigint ELSE ${nowMs + 600_000}::bigint + g END,
+        ${new Date(nowMs)},
+        ${new Date(nowMs)}
+      FROM generate_series(1, 3000) AS g`;
+  });
+  await sql`ANALYZE event_subscriptions`;
+
+  const collectPlanNodes = (plan, out = []) => {
+    if (!plan || typeof plan !== 'object') return out;
+    if (typeof plan['Node Type'] === 'string') {
+      out.push({ type: plan['Node Type'], relation: plan['Relation Name'] ?? null, index: plan['Index Name'] ?? null });
+    }
+    if (Array.isArray(plan.Plans)) for (const child of plan.Plans) collectPlanNodes(child, out);
+    return out;
+  };
+  const explain = async (queryText, params) => {
+    const [row] = await sql.unsafe(`EXPLAIN (ANALYZE, FORMAT JSON) ${queryText}`, params);
+    const root = Array.isArray(row['QUERY PLAN']) ? row['QUERY PLAN'][0].Plan : JSON.parse(String(row['QUERY PLAN']))[0].Plan;
+    return collectPlanNodes(root);
+  };
+
+  // Webhook hot-path scan uses partial index `event_subscriptions_repo_webhook_active` with zero Seq Scan.
+  const webhookQuery = `SELECT * FROM event_subscriptions
+     WHERE repository_id = $1 AND state = 'active' AND timeout_at > $2 AND events <> '[]'
+     ORDER BY timeout_at, seq`;
+  const webhookNodes = await explain(webhookQuery, ['repo-1', nowMs]);
+  assert.equal(webhookNodes.some(n => n.type === 'Seq Scan'), false, `webhook lookup must not Seq Scan: ${JSON.stringify(webhookNodes)}`);
+  assert.ok(
+    webhookNodes.some(n => n.index === 'event_subscriptions_repo_webhook_active'),
+    `expected event_subscriptions_repo_webhook_active index, got: ${JSON.stringify(webhookNodes)}`,
+  );
+  // Also prove the index key order `(repository_id, timeout_at, seq)` directly satisfies `ORDER BY timeout_at, seq`
+  // without an extra Sort when PostgreSQL chooses an ordered Index Scan over a Bitmap Index Scan.
+  const orderedWebhookNodes = await f.h.store.pg.transaction(async tx => {
+    await tx.unsafe('SET LOCAL enable_bitmapscan = off');
+    const [row] = await tx.unsafe(`EXPLAIN (ANALYZE, FORMAT JSON) ${webhookQuery}`, ['repo-1', nowMs]);
+    const root = Array.isArray(row['QUERY PLAN']) ? row['QUERY PLAN'][0].Plan : JSON.parse(String(row['QUERY PLAN']))[0].Plan;
+    return collectPlanNodes(root);
+  });
+  assert.equal(orderedWebhookNodes.some(n => n.type === 'Seq Scan'), false, `ordered webhook lookup must not Seq Scan: ${JSON.stringify(orderedWebhookNodes)}`);
+  assert.equal(orderedWebhookNodes.some(n => n.type === 'Sort'), false, `ordered webhook lookup must not Sort: ${JSON.stringify(orderedWebhookNodes)}`);
+  assert.ok(
+    orderedWebhookNodes.some(n => n.index === 'event_subscriptions_repo_webhook_active'),
+    `expected ordered event_subscriptions_repo_webhook_active index, got: ${JSON.stringify(orderedWebhookNodes)}`,
+  );
+
+  // Timeout sweep uses partial index `event_subscriptions_due` with zero Seq Scan.
+  const dueNodes = await explain(
+    `SELECT * FROM event_subscriptions
+     WHERE state = 'active' AND timeout_at <= $1
+     ORDER BY timeout_at, seq LIMIT 100`,
+    [nowMs],
+  );
+  assert.equal(dueNodes.some(n => n.type === 'Seq Scan'), false, `timeout sweep must not Seq Scan: ${JSON.stringify(dueNodes)}`);
+  assert.ok(
+    dueNodes.some(n => n.index === 'event_subscriptions_due'),
+    `expected event_subscriptions_due index, got: ${JSON.stringify(dueNodes)}`,
+  );
 });

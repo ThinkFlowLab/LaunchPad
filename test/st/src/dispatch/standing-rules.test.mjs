@@ -10,7 +10,7 @@ import { builtinRules } from '../../../../dist/dispatch/rules.js';
 import { readDispatchThread } from '../../../../dist/dispatch/store.js';
 import { setGrant } from '../../../../dist/tasks/grants.js';
 import { captureTaskConfiguration } from '../../../../dist/tasks/configuration.js';
-import { configureSubscriptionFallback, executeTaskSubscriptionTool, resetSubscriptionFallbackConfig, taskEventSubscriptionsDetail } from '../../../../dist/tasks/event-subscriptions.js';
+import { executeTaskSubscriptionTool } from '../../../../dist/tasks/event-subscriptions.js';
 import { scriptedRoles, scriptedHarnesses } from '../../../fixtures/scripted-roles.mjs';
 
 import { seed, seedRoleHead } from '../../../fixtures/store.mjs';
@@ -187,11 +187,12 @@ test('standing rules never hijack PR/Issue events into another object\'s active 
   await captureTaskConfiguration(f.h.store, 'rev-1445');
 
   // 1) PR #1445 receives pull_request_review (pull_request.updated): built-in pull-request-update (continue_active)
-  //    must NOT hijack t-1314; the event reaches PR #1445's Object Manager with explicit match/object tags in work.continue.
+  //    must NOT hijack t-1314; the event reaches PR #1445's Object Manager with only same-object rev-1445 in work.continue
+  //    and zero pending_subscriptions leakage (#309).
   let managerSeenInput = null;
   f.state.message = body => {
     managerSeenInput = JSON.parse(body.messages[1].content);
-    return call('ignore_event', { reason: 'PR #1445 评论无需操作，且与 PR #1314 订阅无关' }, 'm-1445');
+    return call('ignore_event', { reason: 'PR #1445 评论无需操作' }, 'm-1445');
   };
   const pr1445 = { ...pull, number: 1445, title: 'PR #1445', head: { sha: sha1445, ref: 'feat/1445' } };
   await queueWebhook(f.h.store, '101', 'pull_request_review', {
@@ -209,10 +210,9 @@ test('standing rules never hijack PR/Issue events into another object\'s active 
     managerSeenInput.work.continue.map(c => ({ task_id: c.task_id, match: c.match, object_type: c.object_type, object_number: c.object_number })),
     [
       { task_id: 'rev-1445', match: 'object', object_type: 'pr', object_number: 1445 },
-      { task_id: 't-1314', match: 'subscription', object_type: 'pr', object_number: 1314 },
     ],
   );
-  assert.equal(managerSeenInput.pending_subscriptions?.length, 1);
+  assert.equal(managerSeenInput.pending_subscriptions, undefined);
   assert.equal(copyGet(f.h.store, "SELECT status FROM tasks WHERE id='t-1314'").status, 'waiting_event');
   assert.equal(copyGet(f.h.store, "SELECT count(*) AS n FROM review_updates WHERE task_id='t-1314'").n, 0);
 
@@ -247,8 +247,7 @@ test('standing rules never hijack PR/Issue events into another object\'s active 
   assert.equal(f.requests.length, 2);
   assert.equal(copyGet(f.h.store, "SELECT status FROM tasks WHERE id='t-1314'").status, 'waiting_event');
 
-  // 4) Positive path: an ignore standing rule still defers to Object Manager while active subscriptions exist,
-  //    and Object Manager can explicitly continue_task('t-1314') from pending_subscriptions without contaminating t-1314.
+  // 4) An ignore standing rule ALWAYS short-circuits with ZERO LLM calls even while broad wildcard event_subscriptions exist (#309).
   const mgr = await f.manager();
   const savedRules = await f.admin('/api/repositories/101/manager', 'PUT', {
     expected_revision: mgr.prompt.revision,
@@ -263,14 +262,7 @@ test('standing rules never hijack PR/Issue events into another object\'s active 
     events: { 'pull_request.labels': ['ci-ready'] },
   });
 
-  f.state.message = body => {
-    const payload = JSON.parse(body.messages[1].content);
-    const sub = payload.pending_subscriptions.find(s => s.task_id === 't-1314');
-    assert.ok(sub, 'Manager receives pending_subscriptions even when an ignore standing rule matched');
-    const cont = payload.work.continue.find(c => c.task_id === 't-1314');
-    assert.equal(cont?.match, 'subscription');
-    return call('continue_task', { task_id: 't-1314', reason: '标签信号命中 PR #1314 订阅，唤醒任务核查' }, 'm-wake-1314');
-  };
+  f.state.message = () => assert.fail('Manager model must NOT be invoked when standing rule ignores an event (#309)');
   const pr1448 = { ...pull, number: 1448, title: 'PR #1448', head: { sha: sha1448, ref: 'feat/1448' }, labels: [{ name: 'ci-ready' }] };
   await queueWebhook(f.h.store, '101', 'pull_request', {
     action: 'labeled',
@@ -280,28 +272,14 @@ test('standing rules never hijack PR/Issue events into another object\'s active 
   }, 'repro-1448-labeled');
   await f.run();
   ev = f.last();
-  assert.equal(ev.rule, null);
-  assert.equal(ev.decision, 'continue');
-  assert.equal(f.requests.length, 3);
-
-  const woken1314 = copyGet(f.h.store, "SELECT * FROM tasks WHERE id='t-1314'");
-  assert.equal(woken1314.status, 'queued');
-  assert.equal(woken1314.head_sha, sha1314);
-  const wokenInput = JSON.parse(woken1314.input);
-  assert.deepEqual(wokenInput.target, { type: 'pr', number: 1314, ref: sha1314 });
-  assert.equal(wokenInput.move_to_sha, undefined);
-  assert.equal(wokenInput.merged_updates, undefined);
-  assert.equal(wokenInput.event_wakeups?.length, 1);
-  assert.equal(wokenInput.event_wakeups[0].wake_reason, 'manager_assigned');
-  assert.equal((await taskEventSubscriptionsDetail(f.h.store, 't-1314'))[0].state, 'matched');
-  assert.equal(copyGet(f.h.store, "SELECT count(*) AS n FROM review_updates WHERE task_id='t-1314'").n, 0);
+  assert.deepEqual([ev.decision, ev.model, JSON.parse(ev.rule).id], ['ignore', null, 'ignore-labeled']);
+  assert.equal(f.requests.length, 2);
+  assert.equal(copyGet(f.h.store, "SELECT status FROM tasks WHERE id='t-1314'").status, 'waiting_event');
   assert.equal((await readDispatchThread(f.h.store, ev.thread_key, '101')).active_task_id, null);
 });
 
-test('exact-key, over-budget, and unrelated subscriptions keep standing-rule ignore at zero LLM calls (#307)', async t => {
+test('standing-rule ignore stays at zero LLM calls regardless of active event_subscriptions (#307, #309)', async t => {
   const f = await fixture(t);
-  t.after(() => resetSubscriptionFallbackConfig());
-  configureSubscriptionFallback({ maxEvalsPerSubscription: 2 });
 
   const mgr = await f.manager();
   const savedRules = await f.admin('/api/repositories/101/manager', 'PUT', {
@@ -335,73 +313,39 @@ test('exact-key, over-budget, and unrelated subscriptions keep standing-rule ign
     return copyGet(f.h.store, 'SELECT * FROM tasks WHERE id=?', id);
   };
 
-  // Seed: (1) exact-key workflow_run + run_id, (2) exact-key pull_request + object_number + action,
-  // (3) unrelated fuzzy workflow_run, (4) mismatched-object fuzzy pull_request, (5) over-budget fuzzy pull_request.
-  const exactTask = await seedSubTask('t-307-exact', 2001);
+  // Seed exact-key, broad wildcard, and pull_request.labeled active subscriptions.
+  const exactTask = await seedSubTask('t-309-exact', 2001);
   await executeTaskSubscriptionTool(f.h.store, exactTask, 'subscribe_event', {
     events: ['workflow_run'], run_id: 90001, workflow: 'gaia.yml', note: 'exact GAIA run', timeout_seconds: 1800, release_slot: false,
   });
-  await executeTaskSubscriptionTool(f.h.store, exactTask, 'subscribe_event', {
-    events: ['pull_request'], object_number: 2010, action: 'labeled', note: 'exact PR labeled', timeout_seconds: 1800, release_slot: false,
+  const broadTask = await seedSubTask('t-309-broad', 2002);
+  await executeTaskSubscriptionTool(f.h.store, broadTask, 'subscribe_event', {
+    events: ['pull_request'], action: 'labeled', note: 'wait for labeled PR', timeout_seconds: 1800, release_slot: false,
   });
-  const unrelatedTask = await seedSubTask('t-307-unrelated', 2002);
-  await executeTaskSubscriptionTool(f.h.store, unrelatedTask, 'subscribe_event', {
-    events: ['workflow_run'], workflow: 'nightly.yml', note: 'fuzzy workflow_run', timeout_seconds: 1800, release_slot: false,
+  await executeTaskSubscriptionTool(f.h.store, broadTask, 'subscribe_event', {
+    events: ['*'], note: 'wildcard subscription', timeout_seconds: 1800, release_slot: false,
   });
-  await executeTaskSubscriptionTool(f.h.store, unrelatedTask, 'subscribe_event', {
-    events: ['pull_request'], object_number: 9999, note: 'fuzzy other PR', timeout_seconds: 1800, release_slot: false,
-  });
-  const budgetTask = await seedSubTask('t-307-budget', 2003);
-  const exhausted = await executeTaskSubscriptionTool(f.h.store, budgetTask, 'subscribe_event', {
-    events: ['pull_request'], note: 'over-budget fuzzy PR', timeout_seconds: 1800, release_slot: false,
-  });
-  await f.h.store.pg.sql`UPDATE event_subscriptions SET fallback_eval_count=2 WHERE id=${exhausted.subscription.id}`;
 
-  // 1) Ordinary PR labeled & Issue opened hit standing-rule ignore with ZERO LLM calls!
-  f.state.message = () => assert.fail('Manager model must NOT be called when only exact-key/unrelated/over-budget subscriptions exist');
+  // Ordinary PR labeled & Issue opened ALWAYS hit standing-rule ignore with ZERO LLM calls!
+  f.state.message = () => assert.fail('Manager model must NOT be called when standing rule ignores an event (#309)');
   await queueWebhook(f.h.store, '101', 'pull_request', {
     action: 'labeled',
     label: { name: 'ci-ready' },
     pull_request: { ...pull, number: 2010, title: 'PR #2010', labels: [{ name: 'ci-ready' }] },
     sender: alice,
-  }, 'deliv-307-pr-ignore');
+  }, 'deliv-309-pr-ignore');
   await f.run();
   let ev = f.last();
   assert.deepEqual([ev.decision, ev.model, JSON.parse(ev.rule).id], ['ignore', null, 'ignore-pr-labeled']);
-  assert.equal(f.requests.length, 0, 'exact-key/unrelated/over-budget subscriptions must keep standing-rule ignore at 0 LLM calls');
+  assert.equal(f.requests.length, 0);
 
   await queueWebhook(f.h.store, '101', 'issues', {
     action: 'opened',
     issue: { ...issue, number: 2011, title: 'Ignored Issue #2011', labels: [{ name: 'auto-ignore' }] },
     sender: alice,
-  }, 'deliv-307-issue-ignore');
+  }, 'deliv-309-issue-ignore');
   await f.run();
   ev = f.last();
   assert.deepEqual([ev.decision, ev.model, JSON.parse(ev.rule).id], ['ignore', null, 'ignore-issue-opened']);
-  assert.equal(f.requests.length, 0, 'issue standing-rule ignore must stay at 0 LLM calls');
-
-  // 2) Adding a genuinely matching within-budget fuzzy pull_request subscription defers ignore to Manager
-  //    and exposes ONLY that matching subscription.
-  const fuzzyTask = await seedSubTask('t-307-fuzzy', 2004);
-  const matchingSub = await executeTaskSubscriptionTool(f.h.store, fuzzyTask, 'subscribe_event', {
-    events: ['pull_request'], action: 'labeled', note: 'fuzzy wait for ci-ready label', timeout_seconds: 1800, release_slot: false,
-  });
-  f.state.message = body => {
-    const payload = JSON.parse(body.messages[1].content);
-    assert.deepEqual(payload.pending_subscriptions.map(s => s.subscription_id), [matchingSub.subscription.id]);
-    assert.deepEqual(payload.work.continue.map(c => [c.task_id, c.match]), [['t-307-fuzzy', 'subscription']]);
-    return call('continue_task', { task_id: 't-307-fuzzy', reason: '模糊订阅命中标签事件，唤醒任务。' }, 'm-307-fuzzy');
-  };
-  await queueWebhook(f.h.store, '101', 'pull_request', {
-    action: 'labeled',
-    label: { name: 'ci-ready' },
-    pull_request: { ...pull, number: 2012, title: 'PR #2012', labels: [{ name: 'ci-ready' }] },
-    sender: alice,
-  }, 'deliv-307-pr-fuzzy-match');
-  await f.run();
-  ev = f.last();
-  assert.equal(ev.rule, null);
-  assert.equal(ev.decision, 'continue');
-  assert.equal(f.requests.length, 1);
-  assert.equal(copyGet(f.h.store, "SELECT status FROM tasks WHERE id='t-307-fuzzy'").status, 'queued');
+  assert.equal(f.requests.length, 0);
 });

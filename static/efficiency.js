@@ -1,5 +1,6 @@
-// #50 S2: global Efficiency dashboard. It reads the shared cross-repo delivery snapshot (now including the four
-// Owner-approved headline metrics and their health lamps) and deep-links every lamp into the project's delivery view.
+// #50 S2: global Efficiency dashboard. It reads the shared cross-repo delivery snapshot (including the four
+// Owner-approved headline metrics and their health lamps) and links each lamp/card into the project's published
+// public board tab (#prs/#ci/#overview), falling back to project public-board settings when unpublished.
 // No separate data endpoint, migration or model call is introduced here.
 async function renderEfficiencyPage(request) {
   const page = $('console-page');
@@ -70,8 +71,15 @@ async function renderEfficiencyPage(request) {
         const cardHead = element('div', '', 'eff-project-head');
         const name = element('a', row.full_name || `项目 ${row.repository_id}`, 'eff-project-link');
         name.href = `#/projects/${encodeURIComponent(String(row.repository_id))}/overview`;
-        const metricsLink = element('a', '交付指标 →', 'wb-section-link');
-        metricsLink.href = `#/projects/${encodeURIComponent(String(row.repository_id))}/overview/delivery?window=30d`;
+        const boardTarget = typeof deliveryEntryTarget === 'function'
+          ? deliveryEntryTarget(row.repository_id, row.public_board_url, { tab: 'overview', fallback: 'board_settings' })
+          : { href: `#/projects/${encodeURIComponent(String(row.repository_id))}/integrations?tab=board`, external: false };
+        const metricsLink = element('a', boardTarget.external ? '公开看板 →' : '公开看板设置 →', 'wb-section-link');
+        metricsLink.href = boardTarget.href;
+        if (boardTarget.external) {
+          metricsLink.target = '_blank';
+          metricsLink.rel = 'noopener';
+        }
         metricsLink.dataset.testid = 'efficiency-project-delivery-link';
         const actions = element('div', '', 'eff-project-actions');
         actions.append(metricsLink);

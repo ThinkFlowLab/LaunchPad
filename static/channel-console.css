@@ -106,6 +106,7 @@
 .channel-event-sub-card { display: grid; gap: var(--space-2); min-width: 0; overflow-wrap: anywhere; }
 .channel-event-sub-card > p { margin: 0; }
 .channel-event-warnings { display: grid; gap: var(--space-2); min-width: 0; }
+.channel-event-templates { display: flex; flex-wrap: wrap; gap: var(--space-2); min-width: 0; }
 .channel-event-sub-form { display: grid; gap: var(--space-4); min-width: 0; }
 .channel-event-picker { display: grid; gap: var(--space-2); margin: 0; padding: var(--space-4); border: 1px solid var(--color-border); border-radius: var(--radius-3); background: var(--color-surface-alt); min-width: 0; }
 .channel-event-picker > legend { font-weight: 600; font-size: var(--font-size-2); padding: 0 var(--space-2); }

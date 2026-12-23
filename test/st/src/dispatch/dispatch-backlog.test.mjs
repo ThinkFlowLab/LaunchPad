@@ -64,14 +64,13 @@ test('DispatchBacklogMonitor alerts on >10m age or >500 pending, deduplicates in
 
   // 3. Inside cooldown window: suppressed (no duplicate alert), while snapshot stays updated.
   clock += 5 * 60_000;
-  await insertPending(store, 20, { repo: '102', type: 'subscription.check', createdAt: new Date(clock).toISOString(), prefix: 'extra' });
+  await insertPending(store, 20, { repo: '102', type: 'pull_request.updated', createdAt: new Date(clock).toISOString(), prefix: 'extra' });
   const suppressed = await monitor.check();
   assert.equal(suppressed.action, 'suppressed');
   assert.equal(suppressed.status.alerting, true);
   assert.deepEqual(suppressed.status.reasons.sort(), ['oldest_pending_age', 'pending_count']);
   assert.equal(suppressed.status.snapshot.pending_count, 520);
-  assert.equal(suppressed.status.snapshot.pending_subscription_check, 20);
-  assert.equal(suppressed.status.snapshot.pending_core, 500);
+  assert.equal(suppressed.status.snapshot.due_pending_count, 520);
   assert.equal(events.length, 1, 'no duplicate notification inside cooldown');
 
   // 4. After cooldown elapses: emits reminder #2.

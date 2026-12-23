@@ -429,6 +429,7 @@ function resolveCanonicalWebhookMeta(input: {
     const runId = input.run_id;
     if (!run || !runId) return { eventType: null, dedupKey: null, eventKey: null, buildData: () => null };
     const attempt = posInt(run?.run_attempt) ?? 1;
+    const prs = extractPrRefs(run?.pull_requests);
     const dedupKey = `workflow_run:${runId}:${attempt}`;
     return {
       eventType: 'workflow_run.completed',
@@ -437,6 +438,7 @@ function resolveCanonicalWebhookMeta(input: {
       buildData: () => ({
         repository: repositoryFullName,
         event_type: 'workflow_run.completed',
+        workflow_id: posInt(run?.workflow_id ?? p?.workflow?.id),
         workflow_name: input.workflow_name,
         workflow_path: input.workflow_path,
         run_name: input.run_name,
@@ -447,6 +449,8 @@ function resolveCanonicalWebhookMeta(input: {
         run_attempt: attempt,
         branch: str(run?.head_branch, 160),
         head_sha: str(run?.head_sha, 64),
+        pr_number: prs[0]?.number ?? null,
+        pull_requests: prs,
         conclusion: input.conclusion,
         trigger_event: input.trigger_event,
         schedule_guard_fallback: Boolean(input.scheduleGuardFallback),
@@ -493,6 +497,7 @@ function resolveCanonicalWebhookMeta(input: {
         display_title: input.display_title,
         branch: str(job?.head_branch, 160),
         head_sha: str(job?.head_sha, 64),
+        pr_number: input.object_numbers[0] ?? null,
         conclusion: input.conclusion,
         trigger_event: input.trigger_event,
         schedule_guard_fallback: Boolean(input.scheduleGuardFallback),

@@ -95,15 +95,6 @@ function buildCommandPaletteGroups(raw = {}) {
       id: 'efficiency:global', title: '全局效率看板', subtitle: '所有项目的效率健康灯', href: '#/efficiency',
       keywords: 'efficiency dashboard 效率 看板 指标 健康灯',
     }),
-    ...repositories.map(repo => {
-      const id = String(repo.id ?? '');
-      const name = String(repo.full_name || repo.name || `项目 ${id}`);
-      return commandPaletteItem('efficiency', {
-        id: `efficiency:${id}`, title: `${name} 交付指标`, subtitle: '项目效率看板 · 交付指标',
-        href: `#/projects/${encodeURIComponent(id)}/overview/delivery?window=30d`,
-        keywords: `${name} ${id} efficiency delivery metrics 效率 交付 指标`,
-      });
-    }),
   ];
 
   return new Map([

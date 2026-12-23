@@ -693,6 +693,7 @@ export function readEventFeedRow(row: Record<string, unknown>): {
   project_id: string;
   event_type: ChannelEventType;
   dedup_key: string;
+  incident: string | null;
   payload: Json;
   created_at: number;
 } {
@@ -704,6 +705,7 @@ export function readEventFeedRow(row: Record<string, unknown>): {
     project_id: String(shape.project_id),
     event_type: String(shape.event_type) as ChannelEventType,
     dedup_key: String(shape.dedup_key),
+    incident: shape.incident != null && String(shape.incident).trim() ? String(shape.incident) : null,
     payload,
     created_at: Number(shape.created_at),
   };

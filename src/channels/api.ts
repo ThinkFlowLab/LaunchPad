@@ -65,7 +65,7 @@ export class ChannelApi {
     if (eventSubs && !eventSubs[2] && method === 'GET') return this.service.eventSubscriptions.list(actor, eventSubs[1]!);
     if (eventSubs && !eventSubs[2] && method === 'POST') return this.service.eventSubscriptions.create(actor, eventSubs[1]!, input);
     if (eventSubs && eventSubs[2] && method === 'POST') return this.service.eventSubscriptions.previewDryRun(actor, eventSubs[1]!, input);
-    const eventSub = /^\/api\/channels\/event-subscriptions\/([a-f0-9]{48})(\/history)?$/.exec(path);
+    const eventSub = /^\/api\/channels\/event-subscriptions\/([A-Za-z0-9._-]{1,64})(\/history)?$/.exec(path);
     if (eventSub && !eventSub[2] && method === 'PATCH') return this.service.eventSubscriptions.update(actor, eventSub[1]!, input);
     if (eventSub && !eventSub[2] && method === 'DELETE') return this.service.eventSubscriptions.remove(actor, eventSub[1]!, input);
     if (eventSub && eventSub[2] && method === 'GET') return this.service.eventSubscriptions.history(actor, eventSub[1]!, url.searchParams.get('limit') ?? 30);
@@ -489,6 +489,9 @@ export class ChannelApi {
             }
             await channelRun(store, "UPDATE channel_schedules SET state='paused',reason='connector_deleted',revision=revision+1,updated_at=? WHERE chat_id=? AND state='active'", now, chatId);
             await channelRun(store, "UPDATE channel_event_subscriptions SET state='paused',reason='connector_deleted',revision=revision+1,updated_at=? WHERE chat_id=? AND state='active'", now, chatId);
+            await store.pg.sql`UPDATE notification_outbox SET state='blocked', last_error='connector_deleted'
+              WHERE state IN ('pending','retry')
+                AND subscription_id IN (SELECT id FROM channel_event_subscriptions WHERE chat_id=${chatId})`;
             await channelRun(store, "UPDATE channel_event_deliveries SET state='suppressed',reason='connector_deleted',updated_at=? WHERE chat_id=? AND state='pending'", now, chatId);
             await channelRun(store, "UPDATE channel_sync_jobs SET state='paused',lease_token=NULL,lease_until=0,last_error='connector_deleted' WHERE chat_id=?", chatId);
             await clearChatTopicSummaries(store, chatId);

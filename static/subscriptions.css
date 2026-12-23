@@ -1,5 +1,13 @@
 .subscription-fields{border:0;padding:0;margin:0}
-.subscription-events{display:flex;gap:12px;flex-wrap:wrap}
-.subscription-events label{min-height:var(--control-min)}
+.subscription-events{display:flex;gap:4px 16px;flex-wrap:wrap}
+.schedule-drawer-body .subscription-events label:has(input[type=checkbox]):not([hidden]),.subscription-events label{display:inline-flex;flex-direction:row-reverse;align-items:center;gap:6px;min-height:var(--control-min);cursor:pointer;margin:0}
+.subscription-events input[type="checkbox"]{width:auto;margin:0;flex:0 0 auto}
+.subscription-editor-panel .schedule-actions a.button-link.quiet{border:0;background:none;color:var(--color-brand);padding:6px 8px;min-height:var(--control-desktop);text-decoration:none;display:inline-flex;align-items:center}
+.subscription-editor-panel .schedule-actions a.button-link.quiet:hover{background:var(--color-brand-weak)}
+.subscription-templates{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px}
+.subscription-mode-badge{margin-left:6px;white-space:nowrap}
+.subscription-more-events{margin:8px 0 12px}
+.subscription-script-input{width:100%;min-width:0;box-sizing:border-box;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:var(--font-size-1)}
+.subscription-dry-run{display:grid;gap:6px;padding:12px;border:1px solid var(--color-border);border-radius:var(--radius-card);background:var(--color-surface-alt)}
 .subscription-editor-content>.quiet{justify-self:start}
 .subscription-comparison{padding:16px;border:1px solid var(--color-border);border-radius:var(--radius-card);margin:16px 0}.subscription-diff{width:100%;table-layout:fixed}.subscription-diff th,.subscription-diff td{padding:8px;border-bottom:1px solid var(--color-border);vertical-align:top;overflow-wrap:anywhere}

@@ -121,7 +121,7 @@ function storageRuntimeCard(runtime, count, time) {
     const backlogText = !snap
       ? '尚未采样'
       : backlog.alerting
-        ? `告警中：待处理 ${count(snap.pending_count)} 条（常规 ${count(snap.pending_core)}，subscription.check ${count(snap.pending_subscription_check)}），最老滞留 ${ageMin} 分钟`
+        ? `告警中：待处理 ${count(snap.pending_count)} 条（已到期 ${count(snap.due_pending_count ?? 0)} 条），最老滞留 ${ageMin} 分钟`
         : `正常：待处理 ${count(snap.pending_count)} 条，处理中 ${count(snap.dispatching_count)} 条` + (snap.pending_count > 0 ? `（最老滞留 ${ageMin} 分钟）` : '');
     backlogRows.push(['分派队列状态', backlogText]);
   }

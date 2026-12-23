@@ -36,16 +36,103 @@ export async function appendPlatformEvent(
   return rows.length ? Number(rows[0]!.id) : null;
 }
 
+export interface AcquireFeedHorizonOptions {
+  /**
+   * When false (default for background polling ticks), returns `null` immediately if any writer
+   * currently holds the shared feed lock instead of queuing an exclusive lock waiter.
+   * When true (explicit `fanout()` / `fanOut()`), retries `pg_try_advisory_xact_lock` in short
+   * non-blocking slices until writers commit, preventing PostgreSQL FIFO lock-queue inversion
+   * where a waiting exclusive lock would otherwise block subsequent concurrent writers.
+   */
+  waitForWriters?: boolean;
+  /** Optional predicate to abort waiting cleanly during shutdown. */
+  isStopped?: () => boolean;
+  /** Maximum time to wait when `waitForWriters` is true (default 30s). */
+  maxWaitMs?: number;
+  /** Retry interval between non-blocking lock probes (default 15ms). */
+  retryIntervalMs?: number;
+}
+
 /**
- * Acquires the exclusive feed advisory lock in a short transaction to read the settled high-water `id`.
- * Because every writer holds the shared lock until commit, no uncommitted event with `id <= horizon` can appear later.
+ * Probes the exclusive feed advisory lock without entering PostgreSQL's blocking lock queue and reads
+ * the settled high-water `id`. Because writers hold the shared lock until commit, when the try-lock
+ * succeeds no uncommitted event with `id <= horizon` can appear later, and when writers are active
+ * returning immediately avoids queueing subsequent shared-lock writers behind an exclusive waiter.
  */
-export async function acquirePlatformEventFeedHorizon(store: Store): Promise<number> {
+export async function tryAcquirePlatformEventFeedHorizon(store: Store): Promise<number | null> {
   return store.pg.transaction(async sql => {
-    await sql`SELECT pg_advisory_xact_lock(hashtextextended(${PLATFORM_EVENT_FEED_LOCK_KEY}, 0))`;
+    const [lock] = await sql`SELECT pg_try_advisory_xact_lock(hashtextextended(${PLATFORM_EVENT_FEED_LOCK_KEY}, 0)) AS locked`;
+    if (!lock?.locked) return null;
     const [row] = await sql`SELECT coalesce(max(id), 0) AS max_id FROM channel_event_feed`;
     return Number(row?.max_id ?? 0);
   });
+}
+
+/**
+ * Atomically probes the exclusive feed advisory lock (non-blocking) and reads both a consumer's
+ * current cursor and the settled high-water `id` in one short transaction.
+ */
+export async function tryAcquirePlatformEventFeedWindow(
+  store: Store,
+  consumerId: string,
+): Promise<{ cursor: number; horizon: number } | null> {
+  return store.pg.transaction(async sql => {
+    const [lock] = await sql`SELECT pg_try_advisory_xact_lock(hashtextextended(${PLATFORM_EVENT_FEED_LOCK_KEY}, 0)) AS locked`;
+    if (!lock?.locked) return null;
+    const cursorRow = await readEventFeedCursor(sql, consumerId, { forUpdate: true });
+    const [maxRow] = await sql`SELECT coalesce(max(id), 0) AS max_id FROM channel_event_feed`;
+    return {
+      cursor: cursorRow.sequence,
+      horizon: Number(maxRow?.max_id ?? 0),
+    };
+  });
+}
+
+/**
+ * Acquires a settled high-water `id` on `channel_event_feed` using non-blocking `pg_try_advisory_xact_lock`
+ * probes so consumers never cause PostgreSQL FIFO lock-queue inversion against concurrent writers.
+ */
+export async function acquirePlatformEventFeedHorizon(
+  store: Store,
+  options: AcquireFeedHorizonOptions = {},
+): Promise<number | null> {
+  const wait = options.waitForWriters ?? true;
+  const retryMs = Math.max(5, options.retryIntervalMs ?? 15);
+  const deadline = Date.now() + Math.max(retryMs, options.maxWaitMs ?? 30_000);
+  for (;;) {
+    if (options.isStopped?.()) return null;
+    const horizon = await tryAcquirePlatformEventFeedHorizon(store);
+    if (horizon !== null) return horizon;
+    if (!wait || Date.now() >= deadline) return null;
+    await new Promise<void>(resolve => {
+      const timer = setTimeout(resolve, retryMs);
+      timer.unref();
+    });
+  }
+}
+
+/**
+ * Acquires `{ cursor, horizon }` for a single consumer using non-blocking `pg_try_advisory_xact_lock`
+ * probes so background polling never stalls concurrent feed writers.
+ */
+export async function acquirePlatformEventFeedWindow(
+  store: Store,
+  consumerId: string,
+  options: AcquireFeedHorizonOptions = {},
+): Promise<{ cursor: number; horizon: number } | null> {
+  const wait = options.waitForWriters ?? true;
+  const retryMs = Math.max(5, options.retryIntervalMs ?? 15);
+  const deadline = Date.now() + Math.max(retryMs, options.maxWaitMs ?? 30_000);
+  for (;;) {
+    if (options.isStopped?.()) return null;
+    const win = await tryAcquirePlatformEventFeedWindow(store, consumerId);
+    if (win !== null) return win;
+    if (!wait || Date.now() >= deadline) return null;
+    await new Promise<void>(resolve => {
+      const timer = setTimeout(resolve, retryMs);
+      timer.unref();
+    });
+  }
 }
 
 /** Reads a consumer's cursor from `event_feed_cursors`, optionally locking the row with `FOR UPDATE`. */

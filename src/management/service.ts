@@ -252,7 +252,14 @@ export class ManagementService {
       (SELECT json_build_array(e.generation,e.desired) FROM project_environments e WHERE e.repository_id=${id}) AS environment,
       (SELECT c.spec FROM computer_console_specs c WHERE c.repository_id=${id}) AS console_spec,
       (SELECT json_agg(json_build_array(s.id,s.revision) ORDER BY s.id) FROM schedules s WHERE s.project_id=${id}) AS schedules,
-      (SELECT json_agg(json_build_array(n.id,n.revision) ORDER BY n.id) FROM notification_subscriptions n WHERE n.project_id=${id}) AS subscriptions,
+      (SELECT json_agg(json_build_array(sub.id,sub.revision) ORDER BY sub.id) FROM (
+        SELECT c.id, c.revision FROM channel_event_subscriptions c WHERE c.project_ids @> ARRAY[${id}]::text[] AND c.state <> 'deleted'
+        UNION ALL
+        SELECT n.id, n.revision FROM notification_subscriptions n
+        WHERE n.project_id=${id}
+          AND NOT EXISTS (SELECT 1 FROM channel_event_subscriptions c WHERE c.id = n.id)
+          AND NOT EXISTS (SELECT 1 FROM notification_subscription_migrations m WHERE m.subscription_id = n.id)
+      ) sub) AS subscriptions,
       (SELECT coalesce(max(m.revision),0) FROM manager_revisions m WHERE m.repository_id=${id}) AS manager,
       (SELECT json_build_array(l.review_label,l.development_label,l.developing_label,l.needs_human_label) FROM project_labels l WHERE l.repository_id=${id}) AS labels,
       (SELECT h.config FROM role_config_heads h WHERE h.repository_id=${id}) AS roles,

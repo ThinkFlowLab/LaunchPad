@@ -69,23 +69,6 @@
   background: var(--color-brand-weak);
   color: var(--color-brand);
 }
-.workbench-tab-status {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 1px 6px;
-  border-radius: 999px;
-  font-size: var(--font-size-1);
-  font-weight: 600;
-}
-.workbench-tab-status.is-danger {
-  background: var(--color-danger-bg);
-  color: var(--color-danger);
-}
-.workbench-tab-status.is-warning {
-  background: var(--color-warning-bg);
-  color: var(--color-warning);
-}
 .workbench-right-bar {
   display: flex;
   align-items: center;
@@ -109,8 +92,8 @@
   color: var(--color-text-inverse, #fff);
 }
 
-/* Role View Table & Delivery Metrics Section */
-.workbench-role-section, .workbench-task-section, .workbench-issue-section, .workbench-pr-section, .workbench-delivery-section { min-width: 0; display: flex; flex-direction: column; gap: 12px; }
+/* Role View Table & Task / Object Sections */
+.workbench-role-section, .workbench-task-section, .workbench-issue-section, .workbench-pr-section { min-width: 0; display: flex; flex-direction: column; gap: 12px; }
 .workbench-role-head {
   display: flex;
   align-items: center;

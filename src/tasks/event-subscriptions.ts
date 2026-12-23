@@ -1,11 +1,25 @@
 import type { Store, Row } from '../storage/database.js';
 import { randomId, type Json } from '../core/security.js';
-import { clip, stop } from '../agent/common.js';
+import { stop } from '../agent/common.js';
 import { traceEvent } from './trace.js';
 import { insertTaskLog, storedInput, taskInput } from '../storage/payloads.js';
-import { matchesBranchPattern } from '../public-board/extension-triggers.js';
-import { resolveWorkflowJobMetadata, type ResolvedWorkflowJobMetadata } from '../triggers/storage.js';
-import type { NormalizedWebhookContext } from '../events/webhook-intake.js';
+import {
+  buildNormalizedWebhookContext,
+  createNormalizedWebhookContextFromPayload,
+  type NormalizedWebhookContext,
+} from '../events/webhook-intake.js';
+import {
+  buildNormalizedWebhookExcerpt,
+  formatTaskWaitFilterDiagnostic,
+  matchTaskWaitSubscriptions,
+  parseTaskWaitFilterDiagnostic,
+  summarizeNormalizedWebhook,
+  TASK_WAIT_SCRIPT_LIMITS,
+  type TaskWaitFilterDiagnostic,
+  type TaskWaitHints,
+} from '../events/matcher.js';
+import { validateFilterScript } from '../events/sandbox.js';
+import { EVENT_FILTER_LIMITS } from '../events/types.js';
 import { expr, updateTask } from './repo/tasks.js';
 import { oldRow } from './repo/shape.js';
 import { repositoryActor } from './repo/reads.js';
@@ -13,26 +27,16 @@ import { oldShape } from '../db/old-sql.js';
 import type { Queryable } from '../db/database.js';
 
 export type EventSubscriptionState = 'active' | 'matched' | 'timed_out' | 'cancelled';
-export type EventWakeReason = 'webhook_matched' | 'manager_assigned' | 'timeout' | 'operator_cancelled' | 'scheduled' | 'task_resumed';
+export type EventWakeReason =
+  | 'webhook_matched'
+  | 'webhook_script_matched'
+  | 'manager_assigned'
+  | 'timeout'
+  | 'operator_cancelled'
+  | 'scheduled'
+  | 'task_resumed';
 
-export interface EventSubscriptionHints {
-  run_id?: number;
-  workflow?: string;
-  job_name?: string;
-  trigger_event?: string;
-  created_after?: number;
-  head_sha?: string;
-  branch?: string;
-  object_number?: number;
-  action?: string;
-  conclusion?: string;
-  // A timer carries no event filter: `scheduled` marks it, and the two previous_* fields let a cancel put the task
-  // back exactly where the person found it (#39).
-  scheduled?: boolean;
-  previous_status?: string;
-  previous_error_code?: string | null;
-  [key: string]: unknown;
-}
+export type EventSubscriptionHints = TaskWaitHints;
 
 export interface EventSubscriptionView {
   id: string;
@@ -43,6 +47,8 @@ export interface EventSubscriptionView {
   object_number: number | null;
   events: string[];
   hints: EventSubscriptionHints;
+  filter_script: string | null;
+  last_filter_error: string | null;
   note: string;
   state: EventSubscriptionState;
   timeout_at: number;
@@ -50,7 +56,6 @@ export interface EventSubscriptionView {
   matched_delivery_id: string | null;
   matched_event: string | null;
   matched_summary: string | null;
-  fallback_eval_count: number;
   created_by: string;
   created_at: string;
   updated_at: string;
@@ -67,113 +72,6 @@ const notifyWake = () => {
 
 // The PostgreSQL trigger event_subscriptions_task_ended (db/migrations/control/0016) names the same statuses.
 export const terminalStatuses = ['succeeded', 'pr_opened', 'completed', 'cancelled', 'superseded', 'failed'];
-/** Active task statuses whose subscriptions can be matched and continued via Object Manager fallback. */
-export const subscriptionActiveTaskStatuses = [
-  'queued',
-  'retry_wait',
-  'waiting_coordination',
-  'waiting_event',
-  'waiting_configuration',
-  'waiting_environment',
-  'waiting_permission',
-  'waiting_publication',
-  'running',
-  'preparing',
-  'implementing',
-  'validating',
-  'publishing',
-  'result_ready',
-] as const;
-
-export interface SubscriptionFallbackSignal {
-  event: string;
-  action: string | null;
-  object_numbers: number[];
-  run_id?: number | null;
-  workflow_candidates?: string[];
-  job_name?: string | null;
-  trigger_event?: string | null;
-  created_at_ms?: number | null;
-  head_sha?: string | null;
-  branch?: string | null;
-  conclusion?: string | null;
-  merged?: boolean | null;
-}
-
-export interface SubscriptionFallbackConfig {
-  debounceMs: number;
-  cooldownMs: number;
-  maxBatchSize: number;
-  maxEvalsPerSubscription: number;
-  now?: () => number;
-}
-
-export const DEFAULT_SUBSCRIPTION_FALLBACK: Readonly<Omit<SubscriptionFallbackConfig, 'now'>> = Object.freeze({
-  debounceMs: 20_000,
-  cooldownMs: 30_000,
-  maxBatchSize: 50,
-  maxEvalsPerSubscription: 10,
-});
-
-let globalFallbackConfig: SubscriptionFallbackConfig = { ...DEFAULT_SUBSCRIPTION_FALLBACK };
-
-export function subscriptionFallbackConfig(): Readonly<SubscriptionFallbackConfig> {
-  return globalFallbackConfig;
-}
-
-export function configureSubscriptionFallback(patch: Partial<SubscriptionFallbackConfig>): void {
-  globalFallbackConfig = { ...globalFallbackConfig, ...patch };
-}
-
-export function resetSubscriptionFallbackConfig(): void {
-  globalFallbackConfig = { ...DEFAULT_SUBSCRIPTION_FALLBACK };
-}
-
-export interface SubscriptionFallbackBatchItem {
-  dedup_key: string;
-  delivery_id: string;
-  received_at: string;
-  webhook_event: string;
-  action: string | null;
-  route: string;
-  summary: string;
-  run_id?: number;
-  workflow_candidates?: string[];
-  job_name?: string;
-  trigger_event?: string;
-  created_at_ms?: number;
-  head_sha?: string;
-  branch?: string;
-  object_numbers?: number[];
-  conclusion?: string;
-  merged?: boolean;
-  excerpt: Record<string, unknown>;
-}
-
-export interface SubscriptionFallbackBatchFacts {
-  coalesced: true;
-  batch: SubscriptionFallbackBatchItem[];
-  batch_size: number;
-  total_received: number;
-  deduped_count: number;
-  overflow_count: number;
-  first_received_at: string;
-  last_received_at: string;
-  webhook_event: string;
-  action: string | null;
-  route: string;
-  run_id?: number;
-  workflow_candidates?: string[];
-  job_name?: string;
-  trigger_event?: string;
-  created_at_ms?: number;
-  head_sha?: string;
-  branch?: string;
-  object_numbers?: number[];
-  conclusion?: string;
-  merged?: boolean;
-  [key: string]: unknown;
-}
 
 const defaultTimeoutSeconds = 1800;
 const minTimeoutSeconds = 5;
@@ -181,9 +79,6 @@ const maxTimeoutSeconds = 7 * 86400;
 const minTimerSeconds = 300;
 const maxConsecutiveTimers = 3;
 const maxActivePerTask = 10;
-const completionDefaultEvents = new Set(['workflow_run', 'workflow_job', 'check_suite', 'check_run']);
-const exactObjectEvents = new Set(['pull_request', 'issues']);
-const conclusionEvents = new Set(['workflow_run', 'workflow_job', 'check_suite', 'check_run', 'deployment_status', 'status']);
 
 const fn = (name: string, description: string, properties: Record<string, unknown>, required: string[] = []) => ({
   type: 'function',
@@ -197,32 +92,37 @@ const fn = (name: string, description: string, properties: Record<string, unknow
 const hintProperties: Record<string, unknown> = {
   run_id: { type: 'integer', minimum: 1, description: 'Optional Actions workflow_run or check_run id (for example run_id from dispatch_workflow or workflow_run_id from github_write dispatch).' },
   workflow: { type: 'string', maxLength: 240, description: 'Optional workflow file name (e.g. bench.yml), path, name, or id.' },
-  job_name: { type: 'string', maxLength: 240, description: 'Optional workflow_job name when subscribing to workflow_job completions.' },
+  job_name: { type: 'string', maxLength: 240, description: 'Optional workflow_job name (supports * / ? wildcards) when subscribing to workflow_job completions.' },
   trigger_event: { type: 'string', maxLength: 80, description: 'Optional GitHub triggering event of workflow_run (e.g. "workflow_dispatch", "schedule", "push").' },
   created_after: { anyOf: [{ type: 'string', maxLength: 64 }, { type: 'integer', minimum: 1 }], description: 'Optional ISO-8601 timestamp or epoch ms (such as dispatched_at from dispatch_workflow) so only runs created on or after this timestamp match.' },
   head_sha: { type: 'string', maxLength: 64, description: 'Optional commit SHA or prefix.' },
   branch: { type: 'string', maxLength: 240, description: 'Optional branch name (without refs/heads/).' },
   object_number: { type: 'integer', minimum: 1, description: 'Optional Issue or PR number.' },
-  action: { type: 'string', maxLength: 80, description: 'Optional webhook action (defaults to "completed" for workflow_run/workflow_job/check_suite/check_run when omitted).' },
+  action: { type: 'string', maxLength: 80, description: 'Optional webhook action (defaults to "completed" for workflow_run/workflow_job/check_suite/check_run when omitted; pull_request action "merged" matches closed with merged=true).' },
   conclusion: { type: 'string', maxLength: 80, description: 'Optional expected conclusion (e.g. success, failure).' },
 };
 
 export const eventSubscriptionTools = [
   fn(
     'subscribe_event',
-    `Wait without polling. A matching webhook or timeout resumes this task. The Manager may route near matches. Use events:[] with only note and timeout_seconds for a one-shot timer (minimum ${minTimerSeconds}s, at most ${maxConsecutiveTimers} consecutive timer wakes). Active waits block final delivery until resolved or cancelled.`,
+    `Wait without polling. A matching webhook or timeout resumes this task deterministically (the platform never calls Manager AI to guess vague subscriptions). Use structured hints (run_id, workflow, job_name, head_sha, branch, object_number, action, conclusion) for exact matching, and optional filter_script (QuickJS WASM sandbox) for complex conditions. Use events:[] with only note and timeout_seconds for a one-shot timer (minimum ${minTimerSeconds}s, at most ${maxConsecutiveTimers} consecutive timer wakes). Active waits block final delivery until resolved or cancelled.`,
     {
       events: {
         type: 'array',
         minItems: 0,
         maxItems: 10,
         items: { type: 'string', maxLength: 80 },
-        description: 'Coarse GitHub webhook event types to watch, such as ["workflow_run"], ["check_suite", "check_run"], ["pull_request"], ["issue_comment"], ["issues"], ["push"], ["deployment_status"], or ["status"].',
+        description: 'Coarse GitHub webhook event types to watch, such as ["workflow_run"], ["workflow_job"], ["check_suite", "check_run"], ["pull_request"], ["issue_comment"], ["issues"], ["push"], ["deployment_status"], or ["status"].',
       },
       ...hintProperties,
       hints: {
         type: 'object',
-        description: 'Optional loose matching hints object (same optional keys as top-level: run_id, workflow, head_sha, branch, object_number, action, conclusion, or extra context keys).',
+        description: 'Optional structured matching hints object (same optional keys as top-level: run_id, workflow, job_name, trigger_event, created_after, head_sha, branch, object_number, action, conclusion, or extra context keys).',
+      },
+      filter_script: {
+        type: 'string',
+        maxLength: EVENT_FILTER_LIMITS.max_script_bytes,
+        description: `Optional deterministic JavaScript filter run inside an isolated QuickJS WASM sandbox (<= ${EVENT_FILTER_LIMITS.max_script_bytes} bytes, 16 MiB memory, ${TASK_WAIT_SCRIPT_LIMITS.timeout_ms}ms timeout, zero I/O) after coarse events/hints match. Must define \`function filter(event, helpers)\` returning \`{ decision: "match" | "ignore" | "unknown", reason: string }\`, where \`event\` is the Draft 2020-12 CanonicalEventEnvelope (\`event.event_type\`, \`event.actor\`, \`event.project\`, \`event.data\`). Use structured parameters for exact keys and filter_script for complex conditions (for example matching dynamic display_title or comment text). Unknown or error results never invoke Manager AI; diagnostics are recorded in last_filter_error and delivered on timeout.`,
       },
       note: {
         type: 'string',
@@ -244,7 +144,7 @@ export const eventSubscriptionTools = [
   ),
   fn(
     'list_event_subscriptions',
-    'List event subscriptions registered by this task (active and recent resolved) together with any received wakeup events.',
+    'List event subscriptions registered by this task (active and recent resolved) together with any received wakeup events and filter_script diagnostics.',
     {
       state: { type: 'string', enum: ['active', 'all'], description: 'Filter by active only or all subscriptions of this task (default all).' },
     },
@@ -262,17 +162,8 @@ export const eventSubscriptionTools = [
 
 export const eventSubscriptionToolNames = eventSubscriptionTools.map(t => t.function.name);
 
-export const managerEventSubscriptionTool = fn(
-  'list_event_subscriptions',
-  'Query event_subscriptions in this repository (active waiting task subscriptions by default, or recent resolved ones) to inspect what external GitHub events tasks are waiting for before deciding continue_task, create_task, or ignore_event.',
-  {
-    state: { type: 'string', enum: ['active', 'all'], description: 'Defaults to active.' },
-    task_id: { type: 'string', maxLength: 120, description: 'Optional task_id filter.' },
-  },
-);
-
 export const eventSubscriptionInstructions =
-  ' When waiting for an external GitHub event (such as an Actions workflow_run or check_suite to finish after workflow_dispatch or rerun, or a PR/comment update), never sleep or poll in a loop: call subscribe_event with the coarse event type(s), any known hints (run_id, workflow, head_sha, branch, object_number, note) and timeout_seconds to release the execution slot cleanly. If woken with wake_reason="timeout", use github_read and read_job_log to verify actual state on GitHub before deciding whether to subscribe again, retry, or finish.';
+  ' When waiting for an external GitHub event (such as an Actions workflow_run or check_suite to finish after workflow_dispatch or rerun, or a PR/comment update), never sleep or poll in a loop: call subscribe_event with the coarse event type(s), exact structured hints (run_id, workflow, job_name, head_sha, branch, object_number, action, conclusion) — or an optional QuickJS filter_script for complex matching rules — plus note and timeout_seconds to release the execution slot cleanly. The platform matches task waits deterministically without Manager AI guessing. If woken with wake_reason="timeout", inspect any last_filter_error diagnostic and use github_read and read_job_log to verify actual state on GitHub before deciding whether to adjust filters/subscribe again, retry, or finish.';
 
 // Subscriptions live in PostgreSQL (design/postgresql W5). A task that ends cancels the ones it still waits on through
 // the trigger event_subscriptions_task_ended, whichever writer ended it. Resolving a subscription and waking its task
@@ -292,10 +183,6 @@ function normalizeEventName(raw: unknown): string | null {
   return base === 'issue' ? 'issues' : base === 'pr' ? 'pull_request' : base;
 }
 
-function normalizeWebhookEvent(raw: string): string {
-  return normalizeEventName(raw) ?? raw.trim().toLowerCase();
-}
-
 function parseRow(row: Row): EventSubscriptionView {
   let events: string[] = [];
   let hints: EventSubscriptionHints = {};
@@ -310,6 +197,8 @@ function parseRow(row: Row): EventSubscriptionView {
     object_number: row.object_number != null ? Number(row.object_number) : null,
     events,
     hints,
+    filter_script: typeof row.filter_script === 'string' && row.filter_script.trim() ? row.filter_script : null,
+    last_filter_error: typeof row.last_filter_error === 'string' && row.last_filter_error.trim() ? row.last_filter_error : null,
     note: String(row.note ?? ''),
     state: String(row.state) as EventSubscriptionState,
     timeout_at: Number(row.timeout_at),
@@ -317,7 +206,6 @@ function parseRow(row: Row): EventSubscriptionView {
     matched_delivery_id: row.matched_delivery_id ? String(row.matched_delivery_id) : null,
     matched_event: row.matched_event ? String(row.matched_event) : null,
     matched_summary: row.matched_summary ? String(row.matched_summary) : null,
-    fallback_eval_count: Number(row.fallback_eval_count ?? 0),
     created_by: String(row.created_by ?? 'agent'),
     created_at: String(row.created_at),
     updated_at: String(row.updated_at),
@@ -343,7 +231,7 @@ function inferTaskObject(task: Row): { object_type: string | null; object_number
   return { object_type: targetType, object_number: number, thread_key };
 }
 
-function sanitizeHints(rawArgs: Record<string, unknown>): { hints: EventSubscriptionHints; implicitAction?: string } | { error: string; detail: string } {
+function sanitizeHints(rawArgs: Record<string, unknown>): { hints: EventSubscriptionHints } | { error: string; detail: string } {
   const merged: Record<string, unknown> = {};
   if (rawArgs.hints !== undefined) {
     if (!rawArgs.hints || typeof rawArgs.hints !== 'object' || Array.isArray(rawArgs.hints)) {
@@ -441,6 +329,22 @@ export async function taskEventSubscriptionsDetail(store: Store, taskId: string)
     ORDER BY CASE WHEN state='active' THEN 0 ELSE 1 END, created_at DESC, seq DESC LIMIT 30`);
 }
 
+function compactScriptPreview(script: string, maxChars = 240): string {
+  const collapsed = script.replace(/\s+/g, ' ').trim();
+  if (collapsed.length <= maxChars) return collapsed;
+  return `${collapsed.slice(0, maxChars - 1)}…`;
+}
+
+function summarizeSubscriptionForPrompt(sub: EventSubscriptionView): Record<string, unknown> {
+  const { filter_script, ...rest } = sub;
+  return {
+    ...rest,
+    has_filter_script: Boolean(filter_script),
+    filter_script_bytes: filter_script ? Buffer.byteLength(filter_script, 'utf8') : 0,
+    filter_script_preview: filter_script ? compactScriptPreview(filter_script, 240) : null,
+  };
+}
+
 export async function taskEventSubscriptionContext(store: Store, taskId: string): Promise<Record<string, unknown> | undefined> {
   const subs = await taskEventSubscriptionsDetail(store, taskId);
   const [taskRow] = await store.pg.sql`SELECT input FROM tasks WHERE id=${taskId}`;
@@ -455,18 +359,26 @@ export async function taskEventSubscriptionContext(store: Store, taskId: string)
   const latest = wakeups.at(-1);
   const timedOut = latest?.wake_reason === 'timeout';
   const scheduled = latest?.wake_reason === 'scheduled';
+  const managerAssigned = latest?.wake_reason === 'manager_assigned';
+  const hasFilterDiagnostic = Boolean(
+    latest?.filter_error
+    || subs.some(s => Boolean(s.last_filter_error)),
+  );
   return {
     instruction: scheduled && latest.hints?.agent_timer === true
       ? 'Your one-shot timer fired. Read the wakeup note and verify current state before continuing.'
       : scheduled
       ? 'A scheduled wakeup arranged by a person woke this task at the arranged time. Inspect the current state of the work (CI, pull request, discussion) before deciding how to continue; do not assume anything changed while it waited.'
+      : managerAssigned
+      ? 'A new dispatch event on this object resumed this waiting task (see wakeups and merged updates). Inspect the latest discussion or state before continuing.'
       : timedOut
       ? 'One or more event subscriptions timed out before a matching webhook arrived. Do not assume the external workflow or action succeeded or failed: use github_read and read_job_log to inspect the actual current state on GitHub, then decide whether to subscribe again, retry, or finish and report.'
+        + (hasFilterDiagnostic ? ' Also inspect filter_error / last_filter_error (and call list_event_subscriptions if you need the full filter_script source) to see why filter_script returned unknown or error, and fix the script or use structured hints if re-subscribing.' : '')
       : wakeups.length
         ? 'Subscribed repository event(s) woke this task (see wakeups). Inspect actual outcome, logs or artifacts as needed and continue the task.'
         : 'Current event subscriptions registered on this task.',
-    active: subs.filter(s => s.state === 'active'),
-    recent: subs.filter(s => s.state !== 'active').slice(0, 10),
+    active: subs.filter(s => s.state === 'active').map(summarizeSubscriptionForPrompt),
+    recent: subs.filter(s => s.state !== 'active').slice(0, 10).map(summarizeSubscriptionForPrompt),
     wakeups: wakeups.slice(-10),
   };
 }
@@ -476,9 +388,9 @@ export async function executeTaskSubscriptionTool(
   task: Row,
   name: string,
   rawArgs: unknown,
-  options: { actor?: string; log?: (entry: any) => void } = {},
+  options: { actor?: string; log?: (entry: any) => void; now?: number } = {},
 ): Promise<any> {
-  const args = rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? (rawArgs as Record<string, unknown>) : null;
+  const args = rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? { ...(rawArgs as Record<string, unknown>) } : null;
   if (!args) return { error: 'invalid_arguments' };
   const actor = options.actor ?? (task.active_role ? 'role:' + String(task.active_role) : 'agent');
 
@@ -509,7 +421,24 @@ export async function executeTaskSubscriptionTool(
 
   if (name !== 'subscribe_event') return { error: 'tool_not_allowed' };
 
-  const allowedKeys = new Set(['events', 'hints', 'note', 'timeout_seconds', 'release_slot', 'run_id', 'workflow', 'job_name', 'trigger_event', 'created_after', 'head_sha', 'branch', 'object_number', 'action', 'conclusion']);
+  const allowedKeys = new Set([
+    'events',
+    'hints',
+    'filter_script',
+    'note',
+    'timeout_seconds',
+    'release_slot',
+    'run_id',
+    'workflow',
+    'job_name',
+    'trigger_event',
+    'created_after',
+    'head_sha',
+    'branch',
+    'object_number',
+    'action',
+    'conclusion',
+  ]);
   if (Object.keys(args).some(k => !allowedKeys.has(k))) {
     return { error: 'invalid_arguments', detail: 'Unsupported field in subscribe_event.' };
   }
@@ -554,12 +483,34 @@ export async function executeTaskSubscriptionTool(
     Object.assign(hints, { scheduled: true, agent_timer: true, previous_status: 'paused' });
   }
 
-  const nowMs = (globalFallbackConfig.now ?? Date.now)();
+  let filterScript: string | null = null;
+  if (args.filter_script !== undefined && args.filter_script !== null) {
+    if (typeof args.filter_script !== 'string') {
+      return { error: 'invalid_arguments', detail: 'filter_script must be a string when provided.' };
+    }
+    if (args.filter_script.trim()) {
+      // Validate strictly inside isolated QuickJS WASM sandbox outside any DB transaction/lock.
+      const validation = await validateFilterScript(args.filter_script, { timeoutMs: TASK_WAIT_SCRIPT_LIMITS.timeout_ms });
+      if (!validation.valid) {
+        return {
+          error: 'invalid_filter_script',
+          error_code: validation.error_code ?? 'syntax_error',
+          detail: validation.reason ?? 'Filter script validation failed.',
+          line: validation.line ?? null,
+          column: validation.column ?? null,
+        };
+      }
+      filterScript = args.filter_script;
+    }
+  }
+
+  const nowMs = options.now ?? Date.now();
   const nowIso = new Date(nowMs).toISOString();
   const timeoutAt = nowMs + timeoutSeconds * 1000;
   const meta = inferTaskObject(task);
   const eventsJson = JSON.stringify(events);
   const hintsJson = JSON.stringify(hints);
+  const filterScriptKey = filterScript ?? '';
 
   // The task's row is locked first: two subscribe calls of one task count each other against the limit.
   const created: { error: string; detail: string } | { row: EventSubscriptionView; replayed: boolean; trace: Record<string, unknown> | null } = await store.pg.transaction(async sql => {
@@ -579,7 +530,7 @@ export async function executeTaskSubscriptionTool(
       }
     }
     const [duplicate] = views(await sql`SELECT * FROM event_subscriptions WHERE task_id=${String(task.id)} AND state='active'
-      AND events=${eventsJson} AND hints=${hintsJson} AND note=${note} ORDER BY seq LIMIT 1`);
+      AND events=${eventsJson} AND hints=${hintsJson} AND COALESCE(filter_script, '')=${filterScriptKey} AND note=${note} ORDER BY seq LIMIT 1`);
     if (duplicate) {
       await sql`UPDATE event_subscriptions SET timeout_at=${timeoutAt}, updated_at=${new Date(nowMs)} WHERE id=${duplicate.id}`;
       store.audit(actor, 'task.event_subscribed', duplicate.id, String(task.repository_id));
@@ -588,6 +539,7 @@ export async function executeTaskSubscriptionTool(
             subscription_id: duplicate.id,
             events,
             hints,
+            has_filter_script: Boolean(filterScript),
             note: note || null,
             timeout_at: new Date(timeoutAt).toISOString(),
             release_slot: releaseSlot,
@@ -602,14 +554,15 @@ export async function executeTaskSubscriptionTool(
     }
     const id = randomId();
     const [saved] = views(await sql`INSERT INTO event_subscriptions (
-        id, repository_id, task_id, thread_key, object_type, object_number, events, hints, note, state, timeout_at, created_by, created_at, updated_at
+        id, repository_id, task_id, thread_key, object_type, object_number, events, hints, filter_script, note, state, timeout_at, created_by, created_at, updated_at
       ) VALUES (${id}, ${String(task.repository_id)}, ${String(task.id)}, ${meta.thread_key}, ${meta.object_type}, ${meta.object_number},
-        ${eventsJson}, ${hintsJson}, ${note}, 'active', ${timeoutAt}, ${actor}, ${new Date(nowMs)}, ${new Date(nowMs)})
+        ${eventsJson}, ${hintsJson}, ${filterScript}, ${note}, 'active', ${timeoutAt}, ${actor}, ${new Date(nowMs)}, ${new Date(nowMs)})
       RETURNING *`);
     const trace = {
       subscription_id: id,
       events,
       hints,
+      has_filter_script: Boolean(filterScript),
       note: note || null,
       timeout_at: new Date(timeoutAt).toISOString(),
       release_slot: releaseSlot,
@@ -628,6 +581,7 @@ export async function executeTaskSubscriptionTool(
       subscription_id: created.row.id,
       events,
       hints,
+      has_filter_script: Boolean(filterScript),
       note: note || null,
       timeout_at: new Date(timeoutAt).toISOString(),
       release_slot: releaseSlot,
@@ -642,6 +596,7 @@ export async function executeTaskSubscriptionTool(
         subscription_id: created.row.id,
         events,
         hints,
+        has_filter_script: Boolean(filterScript),
         note: note || null,
         timeout_at: new Date(timeoutAt).toISOString(),
         release_slot: releaseSlot,
@@ -678,6 +633,7 @@ function formatSubscriptionWaitSummary(sub: EventSubscriptionView): string {
   if (sub.hints.object_number) hintParts.push(`#${sub.hints.object_number}`);
   if (sub.hints.action) hintParts.push(`action=${sub.hints.action}`);
   if (sub.hints.conclusion) hintParts.push(`conclusion=${sub.hints.conclusion}`);
+  if (sub.filter_script) hintParts.push('含筛选脚本');
   return `等待事件 ${sub.events.join(' / ')}${hintParts.length ? `（${hintParts.join('，')}）` : ''}${sub.note ? `：${sub.note.slice(0, 160)}` : ''}；超时唤醒时间 ${timeoutIso}。`;
 }
 
@@ -726,415 +682,6 @@ export async function cancelTaskEventSubscription(
   return out;
 }
 
-export interface ExtractedWebhookFacts {
-  event: string;
-  action: string | null;
-  route: string;
-  run_id: number | null;
-  workflow_candidates: string[];
-  job_name: string | null;
-  trigger_event: string | null;
-  created_at_ms: number | null;
-  head_sha: string | null;
-  branch: string | null;
-  object_numbers: number[];
-  conclusion: string | null;
-  merged: boolean | null;
-  summary: string;
-  excerpt: Record<string, unknown>;
-}
-
-function basenameOf(path: unknown): string | null {
-  if (typeof path !== 'string' || !path.trim()) return null;
-  const parts = path.trim().split('/');
-  return parts.at(-1) || null;
-}
-
-export function extractWebhookSubscriptionFactsFromContext(ctx: NormalizedWebhookContext): ExtractedWebhookFacts {
-  const p = ctx.payload as any;
-  const normalizedEvent = ctx.normalizedEvent;
-  const action = ctx.action;
-  const route = ctx.route;
-  const run_id = normalizedEvent === 'check_suite' ? null : ctx.run_id;
-  const workflow_candidates = [...ctx.workflow_candidates];
-  const head_sha = ctx.head_sha;
-  const branch = ctx.branch ? ctx.branch.toLowerCase() : null;
-  const object_numbers = [...ctx.object_numbers];
-  const conclusion = ctx.conclusion;
-  const merged = ctx.merged;
-  const job_name = ctx.job_name ? ctx.job_name.toLowerCase() : null;
-  const trigger_event = ctx.trigger_event;
-  const created_at_ms = ctx.created_at_ms;
-  const resolvedJobPath = normalizedEvent === 'workflow_job' ? ctx.workflow_path : null;
-  const resolvedJobWorkflowName = normalizedEvent === 'workflow_job' ? (ctx.resolvedJobMeta?.workflow_name ?? null) : null;
-
-  let summary = route;
-  if (normalizedEvent === 'workflow_run' && p?.workflow_run) {
-    summary = `workflow_run.${action ?? 'event'} ${p.workflow_run.name || p.workflow_run.path || '#' + p.workflow_run.id} (${p.workflow_run.conclusion || p.workflow_run.status || 'unknown'})`;
-  } else if (normalizedEvent === 'workflow_job' && p?.workflow_job) {
-    summary = `workflow_job.${action ?? 'event'} ${p.workflow_job.name || '#' + p.workflow_job.id} (${p.workflow_job.conclusion || p.workflow_job.status || 'unknown'})`;
-  } else if (normalizedEvent === 'check_suite' && p?.check_suite) {
-    summary = `check_suite.${action ?? 'event'} (${p.check_suite.conclusion || p.check_suite.status || 'unknown'}) on ${(head_sha || '').slice(0, 12)}`;
-  } else if (normalizedEvent === 'check_run' && p?.check_run) {
-    summary = `check_run.${action ?? 'event'} ${p.check_run.name || '#' + p.check_run.id} (${p.check_run.conclusion || p.check_run.status || 'unknown'})`;
-  } else if (p?.pull_request?.number) {
-    summary = `${route} PR #${p.pull_request.number}: ${String(p.pull_request.title || '').slice(0, 120)}`;
-  } else if (p?.issue?.number) {
-    summary = `${route} #${p.issue.number}: ${String(p.issue.title || '').slice(0, 120)}`;
-  }
-
-  const excerpt: Record<string, unknown> = {
-    event: normalizedEvent,
-    action,
-    ...(run_id ? { run_id } : {}),
-    ...(head_sha ? { head_sha } : {}),
-    ...(branch ? { branch } : {}),
-    ...(object_numbers.length ? { object_numbers } : {}),
-    ...(conclusion ? { conclusion } : {}),
-    ...(p?.sender?.login ? { sender: String(p.sender.login) } : {}),
-  };
-  if (p?.workflow_run) {
-    excerpt.workflow_run = {
-      id: p.workflow_run.id,
-      name: p.workflow_run.name ?? null,
-      path: p.workflow_run.path ?? null,
-      workflow_id: p.workflow_run.workflow_id ?? null,
-      run_number: p.workflow_run.run_number ?? null,
-      run_attempt: p.workflow_run.run_attempt ?? null,
-      event: p.workflow_run.event ?? null,
-      status: p.workflow_run.status ?? null,
-      conclusion: p.workflow_run.conclusion ?? null,
-      head_branch: p.workflow_run.head_branch ?? null,
-      head_sha: p.workflow_run.head_sha ?? null,
-      created_at: p.workflow_run.created_at ?? null,
-      html_url: p.workflow_run.html_url ?? null,
-    };
-  }
-  if (p?.workflow_job) {
-    excerpt.workflow_job = {
-      id: p.workflow_job.id,
-      run_id: p.workflow_job.run_id ?? null,
-      name: p.workflow_job.name ?? null,
-      workflow_name: p.workflow_job.workflow_name ?? resolvedJobWorkflowName ?? null,
-      ...(resolvedJobPath ? { workflow_path: resolvedJobPath } : {}),
-      ...(trigger_event ? { trigger_event } : {}),
-      status: p.workflow_job.status ?? null,
-      conclusion: p.workflow_job.conclusion ?? null,
-      head_branch: p.workflow_job.head_branch ?? null,
-      head_sha: p.workflow_job.head_sha ?? null,
-      started_at: p.workflow_job.started_at ?? null,
-      completed_at: p.workflow_job.completed_at ?? null,
-      html_url: p.workflow_job.html_url ?? null,
-    };
-  }
-  if (p?.check_suite) {
-    excerpt.check_suite = {
-      id: p.check_suite.id,
-      status: p.check_suite.status ?? null,
-      conclusion: p.check_suite.conclusion ?? null,
-      head_branch: p.check_suite.head_branch ?? null,
-      head_sha: p.check_suite.head_sha ?? null,
-      app: p.check_suite.app?.slug ?? p.check_suite.app?.name ?? null,
-    };
-  }
-  if (p?.check_run) {
-    excerpt.check_run = {
-      id: p.check_run.id,
-      name: p.check_run.name ?? null,
-      status: p.check_run.status ?? null,
-      conclusion: p.check_run.conclusion ?? null,
-      head_sha: p.check_run.head_sha ?? null,
-      html_url: p.check_run.html_url ?? null,
-    };
-  }
-  if (p?.comment) {
-    excerpt.comment = {
-      id: p.comment.id,
-      author: p.comment.user?.login ?? null,
-      html_url: p.comment.html_url ?? null,
-      body: clip(p.comment.body, 1500),
-    };
-  }
-  if (p?.review) {
-    excerpt.review = {
-      id: p.review.id,
-      state: p.review.state ?? null,
-      author: p.review.user?.login ?? null,
-      html_url: p.review.html_url ?? null,
-      body: clip(p.review.body, 1500),
-    };
-  }
-  if (p?.pull_request) {
-    excerpt.pull_request = {
-      number: p.pull_request.number,
-      state: p.pull_request.state ?? null,
-      merged: p.pull_request.merged ?? null,
-      draft: p.pull_request.draft ?? null,
-      title: String(p.pull_request.title ?? '').slice(0, 240),
-      head_sha: p.pull_request.head?.sha ?? null,
-      head_ref: p.pull_request.head?.ref ?? null,
-      base_ref: p.pull_request.base?.ref ?? null,
-      html_url: p.pull_request.html_url ?? null,
-    };
-  } else if (p?.issue) {
-    excerpt.issue = {
-      number: p.issue.number,
-      state: p.issue.state ?? null,
-      title: String(p.issue.title ?? '').slice(0, 240),
-      html_url: p.issue.html_url ?? null,
-    };
-  }
-
-  return {
-    event: normalizedEvent,
-    action,
-    route,
-    run_id,
-    workflow_candidates,
-    job_name,
-    trigger_event,
-    created_at_ms,
-    head_sha,
-    branch,
-    object_numbers,
-    conclusion,
-    merged,
-    summary: summary.slice(0, 300),
-    excerpt,
-  };
-}
-
-export function extractWebhookSubscriptionFacts(
-  event: string,
-  payload: Json,
-  resolvedJobMeta?: ResolvedWorkflowJobMetadata,
-): ExtractedWebhookFacts {
-  const p = payload as any;
-  const action = typeof p?.action === 'string' && p.action ? p.action.toLowerCase() : null;
-  const normalizedEvent = normalizeWebhookEvent(event);
-  const route = normalizedEvent + (action ? `.${action}` : '');
-
-  const runIdRaw = p?.workflow_run?.id ?? p?.workflow_job?.run_id ?? p?.check_run?.id ?? null;
-  const run_id = Number.isSafeInteger(Number(runIdRaw)) && Number(runIdRaw) > 0 ? Number(runIdRaw) : null;
-
-  const resolvedJobPath = normalizedEvent === 'workflow_job'
-    ? (resolvedJobMeta?.workflow_path ?? (typeof p?.workflow?.path === 'string' && p.workflow.path.trim() ? p.workflow.path.trim() : null))
-    : null;
-  const resolvedJobWorkflowName = normalizedEvent === 'workflow_job'
-    ? (resolvedJobMeta?.workflow_name ?? null)
-    : null;
-
-  const workflowCandidatesRaw = [
-    p?.workflow_run?.name,
-    p?.workflow_run?.path,
-    basenameOf(p?.workflow_run?.path),
-    p?.workflow_run?.workflow_id != null ? String(p.workflow_run.workflow_id) : null,
-    p?.workflow?.name,
-    p?.workflow?.path,
-    basenameOf(p?.workflow?.path),
-    p?.workflow?.id != null ? String(p.workflow.id) : null,
-    resolvedJobPath,
-    basenameOf(resolvedJobPath),
-    resolvedJobWorkflowName,
-    p?.workflow_job?.workflow_name,
-    p?.workflow_job?.name,
-    p?.check_run?.name,
-    p?.check_suite?.app?.slug,
-    p?.check_suite?.app?.name,
-  ];
-  const workflow_candidates = [...new Set(workflowCandidatesRaw.filter((v): v is string => typeof v === 'string' && !!v.trim()).map(v => v.trim().toLowerCase()))];
-
-  const shaRaw =
-    p?.workflow_run?.head_sha ??
-    p?.workflow_job?.head_sha ??
-    p?.check_suite?.head_sha ??
-    p?.check_run?.head_sha ??
-    p?.pull_request?.head?.sha ??
-    p?.deployment?.sha ??
-    p?.sha ??
-    (typeof p?.after === 'string' && !/^0+$/.test(p.after) ? p.after : null);
-  const head_sha = typeof shaRaw === 'string' && /^[a-f0-9]{7,40}$/i.test(shaRaw.trim()) ? shaRaw.trim().toLowerCase() : null;
-
-  const branchRaw =
-    p?.workflow_run?.head_branch ??
-    p?.workflow_job?.head_branch ??
-    p?.check_suite?.head_branch ??
-    p?.pull_request?.head?.ref ??
-    (typeof p?.ref === 'string' && p.ref.startsWith('refs/heads/') ? p.ref.slice(11) : null);
-  const branch = typeof branchRaw === 'string' && branchRaw.trim() ? branchRaw.trim().toLowerCase() : null;
-
-  const nums = new Set<number>();
-  for (const candidate of [
-    p?.issue?.number,
-    p?.pull_request?.number,
-    ...(normalizedEvent === 'workflow_job' && resolvedJobMeta?.pr_number ? [resolvedJobMeta.pr_number] : []),
-    ...(Array.isArray(p?.workflow_run?.pull_requests) ? p.workflow_run.pull_requests.map((pr: any) => pr?.number) : []),
-    ...(Array.isArray(p?.check_suite?.pull_requests) ? p.check_suite.pull_requests.map((pr: any) => pr?.number) : []),
-    ...(Array.isArray(p?.check_run?.pull_requests) ? p.check_run.pull_requests.map((pr: any) => pr?.number) : []),
-    ...(Array.isArray(p?.check_run?.check_suite?.pull_requests) ? p.check_run.check_suite.pull_requests.map((pr: any) => pr?.number) : []),
-  ]) {
-    if (Number.isSafeInteger(Number(candidate)) && Number(candidate) > 0) nums.add(Number(candidate));
-  }
-  const object_numbers = [...nums];
-
-  const conclusionRaw =
-    p?.workflow_run?.conclusion ??
-    p?.workflow_job?.conclusion ??
-    p?.check_suite?.conclusion ??
-    p?.check_run?.conclusion ??
-    p?.deployment_status?.state ??
-    p?.state ??
-    null;
-  const conclusion = typeof conclusionRaw === 'string' && conclusionRaw.trim() ? conclusionRaw.trim().toLowerCase() : null;
-  const merged = typeof p?.pull_request?.merged === 'boolean' ? p.pull_request.merged : null;
-
-  const job_name = typeof p?.workflow_job?.name === 'string' && p.workflow_job.name.trim()
-    ? p.workflow_job.name.trim().toLowerCase()
-    : null;
-  const triggerEventRaw = p?.workflow_run?.event ?? (normalizedEvent === 'workflow_job' ? resolvedJobMeta?.trigger_event : null) ?? null;
-  const trigger_event = typeof triggerEventRaw === 'string' && triggerEventRaw.trim()
-    ? triggerEventRaw.trim().toLowerCase()
-    : null;
-  const createdRaw = p?.workflow_run?.created_at ?? p?.workflow_job?.created_at ?? p?.workflow_job?.started_at ?? null;
-  const parsedCreatedMs = typeof createdRaw === 'string' ? Date.parse(createdRaw) : NaN;
-  const created_at_ms = Number.isFinite(parsedCreatedMs) ? parsedCreatedMs : null;
-
-  let summary = route;
-  if (normalizedEvent === 'workflow_run' && p?.workflow_run) {
-    summary = `workflow_run.${action ?? 'event'} ${p.workflow_run.name || p.workflow_run.path || '#' + p.workflow_run.id} (${p.workflow_run.conclusion || p.workflow_run.status || 'unknown'})`;
-  } else if (normalizedEvent === 'workflow_job' && p?.workflow_job) {
-    summary = `workflow_job.${action ?? 'event'} ${p.workflow_job.name || '#' + p.workflow_job.id} (${p.workflow_job.conclusion || p.workflow_job.status || 'unknown'})`;
-  } else if (normalizedEvent === 'check_suite' && p?.check_suite) {
-    summary = `check_suite.${action ?? 'event'} (${p.check_suite.conclusion || p.check_suite.status || 'unknown'}) on ${(head_sha || '').slice(0, 12)}`;
-  } else if (normalizedEvent === 'check_run' && p?.check_run) {
-    summary = `check_run.${action ?? 'event'} ${p.check_run.name || '#' + p.check_run.id} (${p.check_run.conclusion || p.check_run.status || 'unknown'})`;
-  } else if (p?.pull_request?.number) {
-    summary = `${route} PR #${p.pull_request.number}: ${String(p.pull_request.title || '').slice(0, 120)}`;
-  } else if (p?.issue?.number) {
-    summary = `${route} #${p.issue.number}: ${String(p.issue.title || '').slice(0, 120)}`;
-  }
-
-  const excerpt: Record<string, unknown> = {
-    event: normalizedEvent,
-    action,
-    ...(run_id ? { run_id } : {}),
-    ...(head_sha ? { head_sha } : {}),
-    ...(branch ? { branch } : {}),
-    ...(object_numbers.length ? { object_numbers } : {}),
-    ...(conclusion ? { conclusion } : {}),
-    ...(p?.sender?.login ? { sender: String(p.sender.login) } : {}),
-  };
-  if (p?.workflow_run) {
-    excerpt.workflow_run = {
-      id: p.workflow_run.id,
-      name: p.workflow_run.name ?? null,
-      path: p.workflow_run.path ?? null,
-      workflow_id: p.workflow_run.workflow_id ?? null,
-      run_number: p.workflow_run.run_number ?? null,
-      run_attempt: p.workflow_run.run_attempt ?? null,
-      event: p.workflow_run.event ?? null,
-      status: p.workflow_run.status ?? null,
-      conclusion: p.workflow_run.conclusion ?? null,
-      head_branch: p.workflow_run.head_branch ?? null,
-      head_sha: p.workflow_run.head_sha ?? null,
-      created_at: p.workflow_run.created_at ?? null,
-      html_url: p.workflow_run.html_url ?? null,
-    };
-  }
-  if (p?.workflow_job) {
-    excerpt.workflow_job = {
-      id: p.workflow_job.id,
-      run_id: p.workflow_job.run_id ?? null,
-      name: p.workflow_job.name ?? null,
-      workflow_name: p.workflow_job.workflow_name ?? resolvedJobWorkflowName ?? null,
-      ...(resolvedJobPath ? { workflow_path: resolvedJobPath } : {}),
-      ...(trigger_event ? { trigger_event } : {}),
-      status: p.workflow_job.status ?? null,
-      conclusion: p.workflow_job.conclusion ?? null,
-      head_branch: p.workflow_job.head_branch ?? null,
-      head_sha: p.workflow_job.head_sha ?? null,
-      started_at: p.workflow_job.started_at ?? null,
-      completed_at: p.workflow_job.completed_at ?? null,
-      html_url: p.workflow_job.html_url ?? null,
-    };
-  }
-  if (p?.check_suite) {
-    excerpt.check_suite = {
-      id: p.check_suite.id,
-      status: p.check_suite.status ?? null,
-      conclusion: p.check_suite.conclusion ?? null,
-      head_branch: p.check_suite.head_branch ?? null,
-      head_sha: p.check_suite.head_sha ?? null,
-      app: p.check_suite.app?.slug ?? p.check_suite.app?.name ?? null,
-    };
-  }
-  if (p?.check_run) {
-    excerpt.check_run = {
-      id: p.check_run.id,
-      name: p.check_run.name ?? null,
-      status: p.check_run.status ?? null,
-      conclusion: p.check_run.conclusion ?? null,
-      head_sha: p.check_run.head_sha ?? null,
-      html_url: p.check_run.html_url ?? null,
-    };
-  }
-  if (p?.comment) {
-    excerpt.comment = {
-      id: p.comment.id,
-      author: p.comment.user?.login ?? null,
-      html_url: p.comment.html_url ?? null,
-      body: clip(p.comment.body, 1500),
-    };
-  }
-  if (p?.review) {
-    excerpt.review = {
-      id: p.review.id,
-      state: p.review.state ?? null,
-      author: p.review.user?.login ?? null,
-      html_url: p.review.html_url ?? null,
-      body: clip(p.review.body, 1500),
-    };
-  }
-  if (p?.pull_request) {
-    excerpt.pull_request = {
-      number: p.pull_request.number,
-      state: p.pull_request.state ?? null,
-      merged: p.pull_request.merged ?? null,
-      draft: p.pull_request.draft ?? null,
-      title: String(p.pull_request.title ?? '').slice(0, 240),
-      head_sha: p.pull_request.head?.sha ?? null,
-      head_ref: p.pull_request.head?.ref ?? null,
-      base_ref: p.pull_request.base?.ref ?? null,
-      html_url: p.pull_request.html_url ?? null,
-    };
-  } else if (p?.issue) {
-    excerpt.issue = {
-      number: p.issue.number,
-      state: p.issue.state ?? null,
-      title: String(p.issue.title ?? '').slice(0, 240),
-      html_url: p.issue.html_url ?? null,
-    };
-  }
-
-  return {
-    event: normalizedEvent,
-    action,
-    route,
-    run_id,
-    workflow_candidates,
-    job_name,
-    trigger_event,
-    created_at_ms,
-    head_sha,
-    branch,
-    object_numbers,
-    conclusion,
-    merged,
-    summary: summary.slice(0, 300),
-    excerpt,
-  };
-}
-
 async function isBotCommentEcho(store: Store, repositoryId: string, event: string, payload: Json): Promise<boolean> {
   const p = payload as any;
   let body = '';
@@ -1166,616 +713,9 @@ async function isBotCommentEcho(store: Store, repositoryId: string, event: strin
   return false;
 }
 
-export function subscriptionDirectlyMatches(
-  sub: Pick<EventSubscriptionView, 'events' | 'hints'>,
-  facts: ExtractedWebhookFacts,
-  now = Date.now(),
-): boolean {
-  if (isScheduledWakeup(sub) || sub.events.length === 0) return false;
-  const eventMatched = sub.events.includes('*') || sub.events.includes(facts.event);
-  if (!eventMatched) return false;
-
-  const expectedAction = typeof sub.hints.action === 'string' && sub.hints.action.trim()
-    ? sub.hints.action.trim().toLowerCase()
-    : null;
-  if (expectedAction && expectedAction !== '*') {
-    if (expectedAction === 'merged' && facts.event === 'pull_request') {
-      if (!(facts.action === 'merged' || (facts.action === 'closed' && facts.merged === true))) return false;
-    } else if (facts.action !== expectedAction) {
-      return false;
-    }
-  } else if (!expectedAction && completionDefaultEvents.has(facts.event)) {
-    if (facts.action !== 'completed') return false;
-  }
-
-  if (sub.hints.run_id !== undefined && facts.run_id !== Number(sub.hints.run_id)) return false;
-
-  if (sub.hints.workflow !== undefined) {
-    const wanted = String(sub.hints.workflow).trim().toLowerCase();
-    const wantedBase = basenameOf(wanted) ?? wanted;
-    const matchedWorkflow = facts.workflow_candidates.some(candidate => candidate === wanted || candidate === wantedBase || basenameOf(candidate) === wantedBase);
-    if (!matchedWorkflow) return false;
-  }
-
-  if (sub.hints.job_name !== undefined) {
-    const wantedJob = String(sub.hints.job_name).trim().toLowerCase();
-    if (!facts.job_name || !matchesBranchPattern(facts.job_name, wantedJob)) return false;
-  }
-
-  if (sub.hints.trigger_event !== undefined) {
-    const wantedTrigger = String(sub.hints.trigger_event).trim().toLowerCase();
-    if (!facts.trigger_event || facts.trigger_event !== wantedTrigger) return false;
-  }
-
-  if (sub.hints.created_after !== undefined) {
-    const minMs = Number(sub.hints.created_after);
-    // Allow 15s clock skew between control plane dispatch timestamp and GitHub's run.created_at.
-    const observedMs = facts.created_at_ms ?? now;
-    if (Number.isFinite(minMs) && observedMs < minMs - 15_000) return false;
-  }
-
-  if (sub.hints.head_sha !== undefined) {
-    const wantedSha = String(sub.hints.head_sha).trim().toLowerCase();
-    if (!facts.head_sha || !facts.head_sha.startsWith(wantedSha)) return false;
-  }
-
-  if (sub.hints.branch !== undefined) {
-    const wantedBranch = String(sub.hints.branch).trim().replace(/^refs\/heads\//, '').toLowerCase();
-    if (facts.branch !== wantedBranch) return false;
-  }
-
-  if (sub.hints.object_number !== undefined) {
-    const wantedNumber = Number(sub.hints.object_number);
-    // When hints.run_id already matched facts.run_id exactly, GitHub may omit pull_requests[] on fork/dispatched
-    // workflow_run / workflow_job / check_run webhooks (facts.object_numbers = []); never reject an exact run_id hit
-    // solely for an empty object_numbers array, while still rejecting explicit conflicts with non-empty object_numbers.
-    const runIdMatched = sub.hints.run_id !== undefined && facts.run_id === Number(sub.hints.run_id);
-    if (facts.object_numbers.length > 0) {
-      if (!facts.object_numbers.includes(wantedNumber)) return false;
-    } else if (!runIdMatched) {
-      return false;
-    }
-  }
-
-  if (sub.hints.conclusion !== undefined) {
-    if (facts.conclusion !== String(sub.hints.conclusion).trim().toLowerCase()) return false;
-  }
-
-  return true;
-}
-
 /** A timer carries no event filter and marks itself, so one predicate separates it from a webhook subscription (#39). */
 export function isScheduledWakeup(sub: Pick<EventSubscriptionView, 'events' | 'hints'>): boolean {
   return sub.events.length === 0 && sub.hints.scheduled === true;
-}
-
-/**
- * Subscriptions that declare a deterministic unique key (`hints.run_id`, or `pull_request`/`issues` with
- * `hints.object_number` and an explicit non-wildcard `hints.action`) rely strictly on deterministic `webhook_matched`
- * and timeout wakeups, and never generate `subscription.check` Manager fallback events (#300).
- */
-export function isExactKeySubscription(sub: Pick<EventSubscriptionView, 'events' | 'hints'>): boolean {
-  if (isScheduledWakeup(sub) || sub.events.length === 0) return false;
-  const runId = sub.hints.run_id !== undefined ? Number(sub.hints.run_id) : NaN;
-  if (Number.isSafeInteger(runId) && runId > 0) return true;
-
-  const objectNumber = sub.hints.object_number !== undefined ? Number(sub.hints.object_number) : NaN;
-  const action = typeof sub.hints.action === 'string' ? sub.hints.action.trim().toLowerCase() : '';
-  if (
-    Number.isSafeInteger(objectNumber)
-    && objectNumber > 0
-    && action.length > 0
-    && action !== '*'
-    && sub.events.every(ev => exactObjectEvents.has(normalizeWebhookEvent(ev)))
-  ) {
-    return true;
-  }
-  return false;
-}
-
-/** Whether a subscription still has remaining Manager fallback evaluation budget. */
-export function subscriptionHasFallbackBudget(
-  sub: Pick<EventSubscriptionView, 'fallback_eval_count'>,
-  cfg: Pick<SubscriptionFallbackConfig, 'maxEvalsPerSubscription'> = globalFallbackConfig,
-): boolean {
-  if (cfg.maxEvalsPerSubscription <= 0) return true;
-  return Number(sub.fallback_eval_count ?? 0) < cfg.maxEvalsPerSubscription;
-}
-
-export function factsToFallbackSignal(facts: ExtractedWebhookFacts): SubscriptionFallbackSignal {
-  return {
-    event: facts.event,
-    action: facts.action,
-    object_numbers: facts.object_numbers,
-    ...(facts.run_id != null ? { run_id: facts.run_id } : {}),
-    ...(facts.workflow_candidates.length ? { workflow_candidates: facts.workflow_candidates } : {}),
-    ...(facts.job_name ? { job_name: facts.job_name } : {}),
-    ...(facts.trigger_event ? { trigger_event: facts.trigger_event } : {}),
-    ...(facts.created_at_ms != null ? { created_at_ms: facts.created_at_ms } : {}),
-    ...(facts.head_sha ? { head_sha: facts.head_sha } : {}),
-    ...(facts.branch ? { branch: facts.branch } : {}),
-    ...(facts.conclusion ? { conclusion: facts.conclusion } : {}),
-    ...(facts.merged !== null ? { merged: facts.merged } : {}),
-  };
-}
-
-/**
- * Strict Manager fallback eligibility check for one subscription against an incoming webhook signal (#263, #300):
- * - Excludes pure scheduled wakeups / empty-event timers and exact-key subscriptions.
- * - Requires the subscription to watch this webhook event type (`*` or exact normalized event).
- * - Evaluates `completionDefaultEvents` non-terminal action filtering per subscription (not across unrelated rows).
- * - Rejects every explicitly declared hint (`run_id`, `workflow`, `head_sha`, `branch`, `job_name`, `trigger_event`,
- *   `created_after`, `conclusion`, `object_number`, `action`) when the incoming webhook conflicts with it.
- */
-export function subscriptionMatchesFallback(
-  sub: Pick<EventSubscriptionView, 'events' | 'hints'>,
-  signal: SubscriptionFallbackSignal,
-): boolean {
-  if (isScheduledWakeup(sub) || sub.events.length === 0) return false;
-  if (isExactKeySubscription(sub)) return false;
-
-  const normalizedEvent = normalizeWebhookEvent(signal.event);
-  if (!sub.events.includes('*') && !sub.events.includes(normalizedEvent)) return false;
-
-  const action = typeof signal.action === 'string' && signal.action.trim()
-    ? signal.action.trim().toLowerCase()
-    : null;
-  const expectedAction = typeof sub.hints.action === 'string' && sub.hints.action.trim()
-    ? sub.hints.action.trim().toLowerCase()
-    : null;
-  if (completionDefaultEvents.has(normalizedEvent) && action !== 'completed') {
-    const wantsNonTerminal = expectedAction === '*' || (expectedAction !== null && expectedAction === action);
-    if (!wantsNonTerminal) return false;
-  }
-  if (expectedAction && expectedAction !== '*' && action !== null) {
-    if (expectedAction === 'merged' && normalizedEvent === 'pull_request') {
-      if (!(action === 'merged' || (action === 'closed' && signal.merged !== false))) return false;
-    } else if (action !== expectedAction) {
-      return false;
-    }
-  }
-
-  if (sub.hints.run_id !== undefined) {
-    const wantedRunId = Number(sub.hints.run_id);
-    if (signal.run_id != null && signal.run_id !== wantedRunId) return false;
-  }
-
-  if (sub.hints.workflow !== undefined) {
-    if (!completionDefaultEvents.has(normalizedEvent)) return false;
-    const candidates = Array.isArray(signal.workflow_candidates)
-      ? signal.workflow_candidates.filter((v): v is string => typeof v === 'string' && !!v.trim()).map(v => v.trim().toLowerCase())
-      : [];
-    if (candidates.length > 0) {
-      const wanted = String(sub.hints.workflow).trim().toLowerCase();
-      const wantedBase = basenameOf(wanted) ?? wanted;
-      const matchedWorkflow = candidates.some(
-        candidate => candidate === wanted || candidate === wantedBase || basenameOf(candidate) === wantedBase,
-      );
-      if (!matchedWorkflow) return false;
-    }
-  }
-
-  if (sub.hints.job_name !== undefined) {
-    if (normalizedEvent !== 'workflow_job') return false;
-    const wantedJob = String(sub.hints.job_name).trim().toLowerCase();
-    const observedJob = typeof signal.job_name === 'string' && signal.job_name.trim()
-      ? signal.job_name.trim().toLowerCase()
-      : null;
-    if (observedJob !== null && !matchesBranchPattern(observedJob, wantedJob)) return false;
-  }
-
-  if (sub.hints.trigger_event !== undefined) {
-    if (normalizedEvent !== 'workflow_run' && normalizedEvent !== 'workflow_job') return false;
-    const wantedTrigger = String(sub.hints.trigger_event).trim().toLowerCase();
-    const observedTrigger = typeof signal.trigger_event === 'string' && signal.trigger_event.trim()
-      ? signal.trigger_event.trim().toLowerCase()
-      : null;
-    if (observedTrigger !== null && observedTrigger !== wantedTrigger) return false;
-  }
-
-  if (sub.hints.created_after !== undefined) {
-    const minMs = Number(sub.hints.created_after);
-    const observedMs = signal.created_at_ms;
-    if (Number.isFinite(minMs) && observedMs != null && Number.isFinite(observedMs) && observedMs < minMs - 15_000) {
-      return false;
-    }
-  }
-
-  if (sub.hints.head_sha !== undefined) {
-    const wantedSha = String(sub.hints.head_sha).trim().toLowerCase();
-    const observedSha = typeof signal.head_sha === 'string' && signal.head_sha.trim()
-      ? signal.head_sha.trim().toLowerCase()
-      : null;
-    if (observedSha !== null && !observedSha.startsWith(wantedSha)) return false;
-  }
-
-  if (sub.hints.branch !== undefined) {
-    const wantedBranch = String(sub.hints.branch).trim().replace(/^refs\/heads\//, '').toLowerCase();
-    const observedBranch = typeof signal.branch === 'string' && signal.branch.trim()
-      ? signal.branch.trim().replace(/^refs\/heads\//, '').toLowerCase()
-      : null;
-    if (observedBranch !== null && observedBranch !== wantedBranch) return false;
-  }
-
-  if (sub.hints.conclusion !== undefined) {
-    if (!conclusionEvents.has(normalizedEvent)) return false;
-    const wantedConclusion = String(sub.hints.conclusion).trim().toLowerCase();
-    const observedConclusion = typeof signal.conclusion === 'string' && signal.conclusion.trim()
-      ? signal.conclusion.trim().toLowerCase()
-      : null;
-    if (observedConclusion !== null && observedConclusion !== wantedConclusion) return false;
-  }
-
-  if (sub.hints.object_number !== undefined) {
-    const wantedNumber = Number(sub.hints.object_number);
-    if (
-      Number.isSafeInteger(wantedNumber)
-      && wantedNumber > 0
-      && signal.object_numbers.length > 0
-      && !signal.object_numbers.includes(wantedNumber)
-    ) {
-      return false;
-    }
-  }
-
-  return true;
-}
-
-function signalFromFactsRecord(
-  record: Record<string, any>,
-  fallbackObjectNumber?: unknown,
-  allowGenericEventField = true,
-): SubscriptionFallbackSignal | null {
-  const rawEvent = typeof record?.webhook_event === 'string' && record.webhook_event.trim()
-    ? record.webhook_event.trim()
-    : allowGenericEventField && typeof record?.event === 'string' && record.event.trim()
-      ? record.event.trim()
-      : null;
-  if (!rawEvent) return null;
-  const action = typeof record?.action === 'string' && record.action.trim()
-    ? record.action.trim().toLowerCase()
-    : null;
-  const nums = new Set<number>();
-  if (Array.isArray(record?.object_numbers)) {
-    for (const candidate of record.object_numbers) {
-      const n = Number(candidate);
-      if (Number.isSafeInteger(n) && n > 0) nums.add(n);
-    }
-  }
-  if (!nums.size) {
-    for (const candidate of [
-      record?.pull_request?.number,
-      record?.issue?.number,
-      record?.object?.number,
-      record?.pr_number,
-      fallbackObjectNumber,
-    ]) {
-      const n = Number(candidate);
-      if (Number.isSafeInteger(n) && n > 0) nums.add(n);
-    }
-  }
-
-  const excerpt = record?.excerpt && typeof record.excerpt === 'object' ? record.excerpt : record;
-  const runIdRaw = record?.run_id
-    ?? excerpt?.run_id
-    ?? excerpt?.workflow_run?.id
-    ?? excerpt?.workflow_job?.run_id
-    ?? excerpt?.check_run?.id
-    ?? excerpt?.check?.workflow_run_id
-    ?? excerpt?.check?.check_run_id
-    ?? null;
-  const run_id = Number.isSafeInteger(Number(runIdRaw)) && Number(runIdRaw) > 0 ? Number(runIdRaw) : undefined;
-
-  let workflow_candidates: string[] | undefined;
-  if (Array.isArray(record?.workflow_candidates) && record.workflow_candidates.length) {
-    workflow_candidates = [...new Set(record.workflow_candidates
-      .filter((v: unknown): v is string => typeof v === 'string' && !!v.trim())
-      .map((v: string) => v.trim().toLowerCase()))];
-  } else {
-    const derived = [
-      excerpt?.workflow_run?.name,
-      excerpt?.workflow_run?.path,
-      basenameOf(excerpt?.workflow_run?.path),
-      excerpt?.workflow_run?.workflow_id != null ? String(excerpt.workflow_run.workflow_id) : null,
-      excerpt?.workflow_job?.workflow_path,
-      basenameOf(excerpt?.workflow_job?.workflow_path),
-      excerpt?.workflow_job?.workflow_name,
-      excerpt?.workflow_job?.name,
-      excerpt?.check_run?.name,
-      excerpt?.check_suite?.app,
-      excerpt?.check?.workflow_name,
-      excerpt?.check?.name,
-    ].filter((v): v is string => typeof v === 'string' && !!v.trim()).map(v => v.trim().toLowerCase());
-    if (derived.length) workflow_candidates = [...new Set(derived)];
-  }
-
-  const jobNameRaw = record?.job_name ?? excerpt?.workflow_job?.name ?? null;
-  const job_name = typeof jobNameRaw === 'string' && jobNameRaw.trim() ? jobNameRaw.trim().toLowerCase() : undefined;
-
-  const triggerRaw = record?.trigger_event ?? excerpt?.workflow_run?.event ?? excerpt?.workflow_job?.trigger_event ?? null;
-  const trigger_event = typeof triggerRaw === 'string' && triggerRaw.trim() ? triggerRaw.trim().toLowerCase() : undefined;
-
-  let created_at_ms: number | undefined;
-  if (typeof record?.created_at_ms === 'number' && Number.isFinite(record.created_at_ms)) {
-    created_at_ms = record.created_at_ms;
-  } else {
-    const rawCreated = excerpt?.workflow_run?.created_at ?? excerpt?.workflow_job?.started_at ?? null;
-    const parsed = typeof rawCreated === 'string' ? Date.parse(rawCreated) : NaN;
-    if (Number.isFinite(parsed)) created_at_ms = parsed;
-  }
-
-  const shaRaw = record?.head_sha ?? excerpt?.head_sha ?? excerpt?.workflow_run?.head_sha ?? excerpt?.workflow_job?.head_sha
-    ?? excerpt?.check_suite?.head_sha ?? excerpt?.check_run?.head_sha ?? excerpt?.pull_request?.head_sha
-    ?? excerpt?.object?.head ?? record?.push?.after ?? null;
-  const head_sha = typeof shaRaw === 'string' && shaRaw.trim() ? shaRaw.trim().toLowerCase() : undefined;
-
-  const branchRaw = record?.branch ?? excerpt?.branch ?? excerpt?.workflow_run?.head_branch ?? excerpt?.workflow_job?.head_branch
-    ?? excerpt?.check_suite?.head_branch ?? excerpt?.pull_request?.head_ref ?? null;
-  const branch = typeof branchRaw === 'string' && branchRaw.trim() ? branchRaw.trim().replace(/^refs\/heads\//, '').toLowerCase() : undefined;
-
-  const conclusionRaw = record?.conclusion ?? excerpt?.conclusion ?? excerpt?.workflow_run?.conclusion ?? excerpt?.workflow_job?.conclusion
-    ?? excerpt?.check_suite?.conclusion ?? excerpt?.check_run?.conclusion ?? excerpt?.check?.conclusion ?? null;
-  const conclusion = typeof conclusionRaw === 'string' && conclusionRaw.trim() ? conclusionRaw.trim().toLowerCase() : undefined;
-
-  const mergedRaw = record?.merged ?? excerpt?.pull_request?.merged ?? excerpt?.object?.merged;
-  const merged = typeof mergedRaw === 'boolean' ? mergedRaw : undefined;
-
-  return {
-    event: normalizeWebhookEvent(rawEvent),
-    action,
-    object_numbers: [...nums],
-    ...(run_id !== undefined ? { run_id } : {}),
-    ...(workflow_candidates?.length ? { workflow_candidates } : {}),
-    ...(job_name !== undefined ? { job_name } : {}),
-    ...(trigger_event !== undefined ? { trigger_event } : {}),
-    ...(created_at_ms !== undefined ? { created_at_ms } : {}),
-    ...(head_sha !== undefined ? { head_sha } : {}),
-    ...(branch !== undefined ? { branch } : {}),
-    ...(conclusion !== undefined ? { conclusion } : {}),
-    ...(merged !== undefined ? { merged } : {}),
-  };
-}
-
-/** Extracts the webhook signal stored on a dispatch event (single-event or latest coalesced batch item). */
-export function extractDispatchEventFallbackSignal(event: Record<string, any>): SubscriptionFallbackSignal | null {
-  let facts: Record<string, any> = {};
-  try {
-    facts = typeof event.facts === 'string' ? JSON.parse(event.facts || '{}') : (event.facts ?? {});
-  } catch {
-    facts = {};
-  }
-  const allowGenericEventField = !event?.source || String(event.source) === 'github' || event?.type === 'subscription.check';
-  return signalFromFactsRecord(facts, event.object_number, allowGenericEventField);
-}
-
-/** Extracts fallback signals for all coalesced candidates in `facts.batch`, or the single webhook signal of a dispatch event. */
-export function extractDispatchEventFallbackSignals(event: Record<string, any>): SubscriptionFallbackSignal[] {
-  let facts: Record<string, any> = {};
-  try {
-    facts = typeof event.facts === 'string' ? JSON.parse(event.facts || '{}') : (event.facts ?? {});
-  } catch {
-    facts = {};
-  }
-  const allowGenericEventField = !event?.source || String(event.source) === 'github' || event?.type === 'subscription.check';
-  if (Array.isArray(facts?.batch) && facts.batch.length > 0) {
-    const out: SubscriptionFallbackSignal[] = [];
-    for (const item of facts.batch) {
-      if (!item || typeof item !== 'object') continue;
-      const sig = signalFromFactsRecord(item as Record<string, any>, undefined, allowGenericEventField);
-      if (sig) out.push(sig);
-    }
-    if (out.length > 0) return out;
-  }
-  const single = signalFromFactsRecord(facts, event.object_number, allowGenericEventField);
-  return single ? [single] : [];
-}
-
-function compactBatchExcerpt(excerpt: Record<string, unknown>): Record<string, unknown> {
-  const out: Record<string, unknown> = { ...excerpt };
-  if (out.comment && typeof out.comment === 'object') {
-    const c = out.comment as Record<string, unknown>;
-    out.comment = { ...c, ...(typeof c.body === 'string' ? { body: clip(c.body, 500) } : {}) };
-  }
-  if (out.review && typeof out.review === 'object') {
-    const r = out.review as Record<string, unknown>;
-    out.review = { ...r, ...(typeof r.body === 'string' ? { body: clip(r.body, 500) } : {}) };
-  }
-  return out;
-}
-
-function batchDedupKey(facts: ExtractedWebhookFacts, payload: Json, deliveryRecordId: string): string {
-  const p = payload as any;
-  const act = facts.action ?? '';
-  if (facts.event === 'workflow_run') {
-    return `workflow_run:${act}:${p?.workflow_run?.id ?? facts.run_id ?? deliveryRecordId}:${p?.workflow_run?.run_attempt ?? 1}:${facts.conclusion ?? ''}`;
-  }
-  if (facts.event === 'workflow_job') {
-    return `workflow_job:${act}:${p?.workflow_job?.id ?? deliveryRecordId}:${p?.workflow_job?.run_id ?? facts.run_id ?? ''}:${facts.conclusion ?? ''}`;
-  }
-  if (facts.event === 'check_run') {
-    return `check_run:${act}:${p?.check_run?.id ?? facts.run_id ?? deliveryRecordId}:${facts.conclusion ?? ''}`;
-  }
-  if (facts.event === 'check_suite') {
-    return `check_suite:${act}:${p?.check_suite?.id ?? deliveryRecordId}:${facts.head_sha ?? ''}:${facts.conclusion ?? ''}`;
-  }
-  if (facts.event === 'pull_request') {
-    return `pull_request:${act}:${p?.pull_request?.number ?? facts.object_numbers[0] ?? deliveryRecordId}:${facts.head_sha ?? ''}:${facts.merged ?? ''}`;
-  }
-  if (facts.event === 'issues') {
-    return `issues:${act}:${p?.issue?.number ?? facts.object_numbers[0] ?? deliveryRecordId}`;
-  }
-  if (facts.event === 'issue_comment' || facts.event === 'pull_request_review_comment') {
-    return `${facts.event}:${act}:${p?.comment?.id ?? deliveryRecordId}`;
-  }
-  if (facts.event === 'pull_request_review') {
-    return `pull_request_review:${act}:${p?.review?.id ?? deliveryRecordId}`;
-  }
-  if (facts.event === 'push') {
-    return `push:${facts.branch ?? ''}:${facts.head_sha ?? deliveryRecordId}`;
-  }
-  if (facts.event === 'status') {
-    return `status:${typeof p?.context === 'string' ? p.context : ''}:${facts.head_sha ?? ''}:${facts.conclusion ?? ''}`;
-  }
-  if (facts.event === 'deployment_status') {
-    return `deployment_status:${p?.deployment?.id ?? deliveryRecordId}:${facts.conclusion ?? ''}`;
-  }
-  return `${facts.event}:${act}:${facts.run_id ?? ''}:${facts.object_numbers.join(',')}:${facts.head_sha ?? ''}:${facts.branch ?? ''}:${facts.conclusion ?? ''}:${facts.summary}`;
-}
-
-export function buildSubscriptionFallbackBatchItem(
-  facts: ExtractedWebhookFacts,
-  deliveryRecordId: string,
-  payload: Json,
-  now = Date.now(),
-): SubscriptionFallbackBatchItem {
-  return {
-    dedup_key: batchDedupKey(facts, payload, deliveryRecordId),
-    delivery_id: deliveryRecordId,
-    received_at: new Date(now).toISOString(),
-    webhook_event: facts.event,
-    action: facts.action,
-    route: facts.route,
-    summary: facts.summary,
-    ...(facts.run_id != null ? { run_id: facts.run_id } : {}),
-    ...(facts.workflow_candidates.length ? { workflow_candidates: facts.workflow_candidates } : {}),
-    ...(facts.job_name ? { job_name: facts.job_name } : {}),
-    ...(facts.trigger_event ? { trigger_event: facts.trigger_event } : {}),
-    ...(facts.created_at_ms != null ? { created_at_ms: facts.created_at_ms } : {}),
-    ...(facts.head_sha ? { head_sha: facts.head_sha } : {}),
-    ...(facts.branch ? { branch: facts.branch } : {}),
-    ...(facts.object_numbers.length ? { object_numbers: facts.object_numbers } : {}),
-    ...(facts.conclusion ? { conclusion: facts.conclusion } : {}),
-    ...(facts.merged !== null ? { merged: facts.merged } : {}),
-    excerpt: compactBatchExcerpt(facts.excerpt),
-  };
-}
-
-function buildTopLevelBatchFacts(
-  batch: SubscriptionFallbackBatchItem[],
-  meta: { total_received: number; deduped_count: number; overflow_count: number; first_received_at: string; last_received_at: string },
-): SubscriptionFallbackBatchFacts {
-  const latest = batch.at(-1)!;
-  return {
-    coalesced: true,
-    batch,
-    batch_size: batch.length,
-    total_received: meta.total_received,
-    deduped_count: meta.deduped_count,
-    overflow_count: meta.overflow_count,
-    first_received_at: meta.first_received_at,
-    last_received_at: meta.last_received_at,
-    webhook_event: latest.webhook_event,
-    action: latest.action,
-    route: latest.route,
-    ...(latest.run_id != null ? { run_id: latest.run_id } : {}),
-    ...(latest.workflow_candidates?.length ? { workflow_candidates: latest.workflow_candidates } : {}),
-    ...(latest.job_name ? { job_name: latest.job_name } : {}),
-    ...(latest.trigger_event ? { trigger_event: latest.trigger_event } : {}),
-    ...(latest.created_at_ms != null ? { created_at_ms: latest.created_at_ms } : {}),
-    ...(latest.head_sha ? { head_sha: latest.head_sha } : {}),
-    ...(latest.branch ? { branch: latest.branch } : {}),
-    ...(latest.object_numbers?.length ? { object_numbers: latest.object_numbers } : {}),
-    ...(latest.conclusion ? { conclusion: latest.conclusion } : {}),
-    ...(latest.merged !== undefined ? { merged: latest.merged } : {}),
-    ...latest.excerpt,
-  };
-}
-
-export function createSubscriptionFallbackFacts(
-  item: SubscriptionFallbackBatchItem,
-  now = Date.now(),
-): SubscriptionFallbackBatchFacts {
-  const ts = item.received_at || new Date(now).toISOString();
-  return buildTopLevelBatchFacts([item], {
-    total_received: 1,
-    deduped_count: 0,
-    overflow_count: 0,
-    first_received_at: ts,
-    last_received_at: ts,
-  });
-}
-
-export function mergeSubscriptionFallbackBatch(
-  existingFacts: Record<string, any> | null | undefined,
-  item: SubscriptionFallbackBatchItem,
-  maxBatchSize = globalFallbackConfig.maxBatchSize,
-  now = Date.now(),
-): SubscriptionFallbackBatchFacts {
-  const cap = Math.max(1, Math.floor(maxBatchSize || DEFAULT_SUBSCRIPTION_FALLBACK.maxBatchSize));
-  const nowIso = item.received_at || new Date(now).toISOString();
-  let batch: SubscriptionFallbackBatchItem[] = [];
-  let totalReceived = 0;
-  let dedupedCount = 0;
-  let overflowCount = 0;
-  let firstReceivedAt = nowIso;
-
-  if (existingFacts && Array.isArray(existingFacts.batch) && existingFacts.batch.length > 0) {
-    batch = existingFacts.batch.filter((entry: unknown): entry is SubscriptionFallbackBatchItem => !!entry && typeof entry === 'object');
-    totalReceived = Number.isFinite(Number(existingFacts.total_received)) ? Number(existingFacts.total_received) : batch.length;
-    dedupedCount = Number.isFinite(Number(existingFacts.deduped_count)) ? Number(existingFacts.deduped_count) : 0;
-    overflowCount = Number.isFinite(Number(existingFacts.overflow_count)) ? Number(existingFacts.overflow_count) : 0;
-    if (typeof existingFacts.first_received_at === 'string' && existingFacts.first_received_at) {
-      firstReceivedAt = existingFacts.first_received_at;
-    }
-  } else if (existingFacts && typeof existingFacts.webhook_event === 'string' && existingFacts.webhook_event) {
-    const legacySig = signalFromFactsRecord(existingFacts);
-    if (legacySig) {
-      batch = [{
-        dedup_key: `legacy:${legacySig.event}:${legacySig.action ?? ''}:${legacySig.run_id ?? ''}:${legacySig.object_numbers.join(',')}`,
-        delivery_id: String(existingFacts.delivery_id ?? 'legacy'),
-        received_at: nowIso,
-        webhook_event: legacySig.event,
-        action: legacySig.action,
-        route: String(existingFacts.route ?? (legacySig.event + (legacySig.action ? '.' + legacySig.action : ''))),
-        summary: String(existingFacts.summary ?? existingFacts.route ?? legacySig.event),
-        ...(legacySig.run_id != null ? { run_id: legacySig.run_id } : {}),
-        ...(legacySig.workflow_candidates?.length ? { workflow_candidates: legacySig.workflow_candidates } : {}),
-        ...(legacySig.job_name ? { job_name: legacySig.job_name } : {}),
-        ...(legacySig.trigger_event ? { trigger_event: legacySig.trigger_event } : {}),
-        ...(legacySig.created_at_ms != null ? { created_at_ms: legacySig.created_at_ms } : {}),
-        ...(legacySig.head_sha ? { head_sha: legacySig.head_sha } : {}),
-        ...(legacySig.branch ? { branch: legacySig.branch } : {}),
-        ...(legacySig.object_numbers.length ? { object_numbers: legacySig.object_numbers } : {}),
-        ...(legacySig.conclusion ? { conclusion: legacySig.conclusion } : {}),
-        ...(typeof legacySig.merged === 'boolean' ? { merged: legacySig.merged } : {}),
-        excerpt: existingFacts,
-      }];
-      totalReceived = 1;
-    }
-  }
-
-  const dupIdx = batch.findIndex(entry => entry.dedup_key === item.dedup_key);
-  if (dupIdx >= 0) {
-    batch = [...batch.slice(0, dupIdx), ...batch.slice(dupIdx + 1), item];
-    dedupedCount += 1;
-  } else {
-    batch = [...batch, item];
-  }
-  totalReceived += 1;
-
-  if (batch.length > cap) {
-    const evicted = batch.length - cap;
-    batch = batch.slice(-cap);
-    overflowCount += evicted;
-  }
-
-  return buildTopLevelBatchFacts(batch, {
-    total_received: totalReceived,
-    deduped_count: dedupedCount,
-    overflow_count: overflowCount,
-    first_received_at: firstReceivedAt,
-    last_received_at: nowIso,
-  });
-}
-
-export function formatSubscriptionFallbackSummary(facts: SubscriptionFallbackBatchFacts): string {
-  const latest = facts.batch.at(-1);
-  const latestSummary = latest?.summary ?? facts.route;
-  if (facts.total_received <= 1) {
-    return `订阅事件核对：${latestSummary}`.slice(0, 300);
-  }
-  const overflow = facts.overflow_count > 0 ? `，溢出 ${facts.overflow_count} 条` : '';
-  return `订阅事件核对（聚合 ${facts.batch.length} 条${overflow}，共 ${facts.total_received} 次投递）：最新 ${latestSummary}`.slice(0, 300);
 }
 
 /**
@@ -1821,6 +761,9 @@ function wakeTaskFromSubscription(
     note: string | null;
     hints: EventSubscriptionHints;
     payload_excerpt: Record<string, unknown> | null;
+    script_reason?: string | null;
+    script_tags?: string[];
+    filter_error?: TaskWaitFilterDiagnostic | null;
   },
   onlyWaiting = false,
 ): Promise<boolean> {
@@ -1858,11 +801,13 @@ function wakeTaskFromSubscription(
             ? `定时唤醒到点，任务恢复执行：${wakeup.summary}`
             : wakeup.wake_reason === 'timeout'
             ? `事件订阅已达超时时间，自动唤醒任务核对最新状态：${wakeup.summary}`
-            : wakeup.wake_reason === 'manager_assigned'
-              ? `Manager 将仓库事件关联到该订阅并唤醒任务：${wakeup.summary}`
-              : wakeup.wake_reason === 'operator_cancelled'
-                ? wakeup.summary
-                : `命中订阅事件，自动唤醒任务继续执行：${wakeup.summary}`,
+            : wakeup.wake_reason === 'webhook_script_matched'
+              ? `筛选脚本命中订阅事件，自动唤醒任务继续执行：${wakeup.summary}`
+              : wakeup.wake_reason === 'manager_assigned'
+                ? `Manager 将仓库事件关联到该订阅并唤醒任务：${wakeup.summary}`
+                : wakeup.wake_reason === 'operator_cancelled'
+                  ? wakeup.summary
+                  : `命中订阅事件，自动唤醒任务继续执行：${wakeup.summary}`,
       }),
     );
 
@@ -1890,293 +835,133 @@ function wakeTaskFromSubscription(
   });
 }
 
+export interface MatchWebhookSubscriptionsOptions {
+  normalized?: NormalizedWebhookContext | null;
+  scriptTimeoutMs?: number;
+  maxScriptsPerWebhook?: number;
+  maxTotalScriptMs?: number;
+  diagnosticRateLimitMs?: number;
+}
+
 export async function matchWebhookSubscriptions(
   store: Store,
   repositoryId: string,
   event: string,
   payload: Json,
   deliveryRecordId: string,
-  now = (globalFallbackConfig.now ?? Date.now)(),
-  options: { normalized?: NormalizedWebhookContext | null } = {},
-): Promise<{ matched: string[]; tasksWoken: string[] }> {
+  now = Date.now(),
+  options: MatchWebhookSubscriptionsOptions = {},
+): Promise<{ matched: string[]; tasksWoken: string[]; scriptMatched: string[]; diagnosticsRecorded: number }> {
   if (await isBotCommentEcho(store, repositoryId, event, payload)) {
-    return { matched: [], tasksWoken: [] };
+    return { matched: [], tasksWoken: [], scriptMatched: [], diagnosticsRecorded: 0 };
   }
-  const activeRows = views(await store.pg.sql`SELECT * FROM event_subscriptions WHERE repository_id=${repositoryId} AND state='active'
-    AND timeout_at>${now} AND events <> '[]' ORDER BY created_at, seq`);
-  if (!activeRows.length) return { matched: [], tasksWoken: [] };
+  // Uses partial index `event_subscriptions_repo_webhook_active (repository_id, timeout_at, seq) WHERE state = 'active' AND events <> '[]'`.
+  const activeRows = views(await store.pg.sql`SELECT * FROM event_subscriptions
+    WHERE repository_id=${repositoryId} AND state='active' AND timeout_at>${now} AND events <> '[]'
+    ORDER BY timeout_at, seq`);
+  if (!activeRows.length) return { matched: [], tasksWoken: [], scriptMatched: [], diagnosticsRecorded: 0 };
 
-  const facts = options.normalized
-    ? extractWebhookSubscriptionFactsFromContext(options.normalized)
-    : extractWebhookSubscriptionFacts(
-        event,
-        payload,
-        event === 'workflow_job' ? await resolveWorkflowJobMetadata(store, repositoryId, payload) : undefined,
-      );
+  const ctx = options.normalized
+    ?? (event === 'workflow_job'
+      ? await buildNormalizedWebhookContext(store, {
+          repositoryId,
+          event,
+          payload,
+          deliveryRecordId,
+          nowMs: now,
+          enrich: true,
+        })
+      : createNormalizedWebhookContextFromPayload({
+          repositoryId,
+          event,
+          payload,
+          deliveryRecordId,
+          nowMs: now,
+        }));
+
+  // Two-stage deterministic evaluation runs strictly OUTSIDE any PostgreSQL transaction or row lock.
+  const outcomes = await matchTaskWaitSubscriptions(activeRows, ctx, {
+    store,
+    nowMs: now,
+    scriptTimeoutMs: options.scriptTimeoutMs,
+    maxScriptsPerWebhook: options.maxScriptsPerWebhook,
+    maxTotalScriptMs: options.maxTotalScriptMs,
+    diagnosticRateLimitMs: options.diagnosticRateLimitMs,
+  });
+
+  const subById = new Map(activeRows.map(sub => [sub.id, sub]));
   const matched: string[] = [];
+  const scriptMatched: string[] = [];
   const tasksWoken = new Set<string>();
+  const diagnosticUpdates: Array<{ id: string; serialized: string }> = [];
+  let diagnosticsRecorded = 0;
+
+  const hasAnyMatch = outcomes.some(o => o.outcome === 'match');
+  const summary = hasAnyMatch ? summarizeNormalizedWebhook(ctx) : '';
+  const excerpt = hasAnyMatch ? buildNormalizedWebhookExcerpt(ctx) : null;
   const nowIso = new Date(now).toISOString();
 
-  for (const sub of activeRows) {
-    if (!subscriptionDirectlyMatches(sub, facts, now)) continue;
-    const outcome = await store.pg.transaction(async sql => {
-      const [task] = await sql`SELECT id,status FROM tasks WHERE id=${sub.task_id} AND repository_id=${repositoryId} FOR UPDATE`;
-      if (!task || terminalStatuses.includes(String(task.status))) {
-        await sql`UPDATE event_subscriptions SET state='cancelled', wake_reason='task_inactive', updated_at=${new Date(now)}, resolved_at=${new Date(now)}
+  for (const result of outcomes) {
+    const sub = subById.get(result.subscription_id);
+    if (!sub) continue;
+
+    if (result.outcome === 'match') {
+      const wakeSummary = result.wake_reason === 'webhook_script_matched' && result.script_reason
+        ? `${summary}（筛选脚本：${result.script_reason}）`.slice(0, 300)
+        : summary;
+      const woke = await store.pg.transaction(async sql => {
+        const [task] = await sql`SELECT id,status FROM tasks WHERE id=${sub.task_id} AND repository_id=${repositoryId} FOR UPDATE`;
+        if (!task || terminalStatuses.includes(String(task.status))) {
+          await sql`UPDATE event_subscriptions SET state='cancelled', wake_reason='task_inactive', updated_at=${new Date(now)}, resolved_at=${new Date(now)}
+            WHERE id=${sub.id} AND state='active'`;
+          return null;
+        }
+        const changed = await sql`UPDATE event_subscriptions
+          SET state='matched', wake_reason=${result.wake_reason}, matched_delivery_id=${deliveryRecordId}, matched_event=${ctx.route},
+            matched_summary=${wakeSummary}, updated_at=${new Date(now)}, resolved_at=${new Date(now)}
           WHERE id=${sub.id} AND state='active'`;
-        return null;
-      }
-      const changed = await sql`UPDATE event_subscriptions
-        SET state='matched', wake_reason='webhook_matched', matched_delivery_id=${deliveryRecordId}, matched_event=${facts.route},
-          matched_summary=${facts.summary}, updated_at=${new Date(now)}, resolved_at=${new Date(now)}
-        WHERE id=${sub.id} AND state='active'`;
-      if (!changed.count) return null;
-      return wakeTaskFromSubscription(store, sub.task_id, {
-        subscription_id: sub.id,
-        wake_reason: 'webhook_matched',
-        woken_at: nowIso,
-        delivery_id: deliveryRecordId,
-        event: facts.event,
-        action: facts.action,
-        summary: facts.summary,
-        note: sub.note || null,
-        hints: sub.hints,
-        payload_excerpt: facts.excerpt,
+        if (!changed.count) return null;
+        return wakeTaskFromSubscription(store, sub.task_id, {
+          subscription_id: sub.id,
+          wake_reason: result.wake_reason,
+          woken_at: nowIso,
+          delivery_id: deliveryRecordId,
+          event: ctx.normalizedEvent,
+          action: ctx.action,
+          summary: wakeSummary,
+          note: sub.note || null,
+          hints: sub.hints,
+          payload_excerpt: excerpt,
+          ...(result.wake_reason === 'webhook_script_matched'
+            ? {
+                ...(result.script_reason ? { script_reason: result.script_reason } : {}),
+                ...(result.script_tags.length ? { script_tags: result.script_tags } : {}),
+              }
+            : {}),
+        });
       });
-    });
-    if (outcome === null) continue;
-    matched.push(sub.id);
-    if (outcome) tasksWoken.add(sub.task_id);
+      if (woke === null) continue;
+      matched.push(sub.id);
+      if (result.wake_reason === 'webhook_script_matched') scriptMatched.push(sub.id);
+      if (woke) tasksWoken.add(sub.task_id);
+      continue;
+    }
+
+    if ((result.outcome === 'unknown' || result.outcome === 'error') && result.should_persist_diagnostic) {
+      diagnosticUpdates.push({ id: sub.id, serialized: result.serialized_diagnostic });
+    }
+  }
+
+  if (diagnosticUpdates.length > 0) {
+    const updated = await store.pg.sql`UPDATE event_subscriptions AS s
+      SET last_filter_error = v.err, updated_at = ${new Date(now)}
+      FROM unnest(${diagnosticUpdates.map(u => u.id)}::text[], ${diagnosticUpdates.map(u => u.serialized)}::text[]) AS v(id, err)
+      WHERE s.id = v.id AND s.state = 'active'`;
+    diagnosticsRecorded = Number(updated.count ?? 0);
   }
 
   if (tasksWoken.size) notifyWake();
-  return { matched, tasksWoken: [...tasksWoken] };
-}
-
-export async function shouldFallbackWebhookToManager(
-  store: Store,
-  repositoryId: string,
-  event: string,
-  payload: Json,
-  now = (globalFallbackConfig.now ?? Date.now)(),
-  options: { normalized?: NormalizedWebhookContext | null } = {},
-): Promise<boolean> {
-  const cfg = globalFallbackConfig;
-  const activeRows = views(await store.pg.sql`SELECT s.* FROM event_subscriptions s
-    JOIN tasks t ON t.id = s.task_id
-    WHERE s.repository_id=${repositoryId} AND s.state='active' AND s.timeout_at>${now}
-      AND s.events <> '[]'
-      AND t.status = ANY(${[...subscriptionActiveTaskStatuses]}::text[])`)
-    .filter(sub => !isScheduledWakeup(sub) && sub.events.length > 0 && !isExactKeySubscription(sub) && subscriptionHasFallbackBudget(sub, cfg));
-  if (!activeRows.length) return false;
-
-  const normalizedEvent = options.normalized?.normalizedEvent ?? normalizeWebhookEvent(event);
-  if (!activeRows.some(sub => sub.events.includes('*') || sub.events.includes(normalizedEvent))) {
-    return false;
-  }
-  if (await isBotCommentEcho(store, repositoryId, event, payload)) return false;
-
-  const facts = options.normalized
-    ? extractWebhookSubscriptionFactsFromContext(options.normalized)
-    : extractWebhookSubscriptionFacts(
-        event,
-        payload,
-        normalizedEvent === 'workflow_job' ? await resolveWorkflowJobMetadata(store, repositoryId, payload) : undefined,
-      );
-  const signal = factsToFallbackSignal(facts);
-  return activeRows.some(sub => subscriptionMatchesFallback(sub, signal));
-}
-
-export async function activeRepositorySubscriptions(
-  store: Store,
-  repositoryId: string,
-  now = (globalFallbackConfig.now ?? Date.now)(),
-  filterSignal?: SubscriptionFallbackSignal | SubscriptionFallbackSignal[] | null,
-) {
-  const cfg = globalFallbackConfig;
-  const signals = filterSignal == null
-    ? null
-    : (Array.isArray(filterSignal) ? filterSignal : [filterSignal]);
-  if (signals !== null && !signals.length) return [];
-  const rows = oldShape(await store.pg.sql`SELECT s.*, t.summary AS task_summary, t.status AS task_status, t.kind AS task_kind
-    FROM event_subscriptions s JOIN tasks t ON t.id = s.task_id
-    WHERE s.repository_id=${repositoryId} AND s.state='active' AND s.timeout_at>${now}
-      AND s.events <> '[]'
-      AND t.status = ANY(${[...subscriptionActiveTaskStatuses]}::text[])
-    ORDER BY s.created_at, s.seq`) as Row[];
-  const out = [];
-  for (const row of rows) {
-    const parsed = parseRow(row);
-    if (isScheduledWakeup(parsed) || parsed.events.length === 0) continue;
-    if (signals !== null) {
-      if (isExactKeySubscription(parsed) || !subscriptionHasFallbackBudget(parsed, cfg)) continue;
-      if (!signals.length || !signals.some(sig => subscriptionMatchesFallback(parsed, sig))) continue;
-    }
-    out.push({
-      subscription_id: parsed.id,
-      task_id: parsed.task_id,
-      task_kind: String(row.task_kind),
-      task_status: String(row.task_status),
-      task_summary: String(row.task_summary).slice(0, 200),
-      object: parsed.object_number ? { type: parsed.object_type, number: parsed.object_number } : null,
-      events: parsed.events,
-      hints: parsed.hints,
-      note: parsed.note || null,
-      fallback_eval_count: parsed.fallback_eval_count,
-      timeout_at: new Date(parsed.timeout_at).toISOString(),
-      created_at: parsed.created_at,
-    });
-    if (out.length >= 30) break;
-  }
-  return out;
-}
-
-export async function listRepositorySubscriptionsForManager(store: Store, repositoryId: string, rawArgs: unknown): Promise<Json> {
-  const args = rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? (rawArgs as Record<string, unknown>) : {};
-  if (Object.keys(args).some(k => !['state', 'task_id'].includes(k))) return { error: 'invalid_arguments' };
-  const stateFilter = args.state === 'all' ? 'all' : 'active';
-  const taskId = typeof args.task_id === 'string' && args.task_id.trim() ? args.task_id.trim() : null;
-
-  const sql = store.pg.sql;
-  const rows = oldShape(await sql`SELECT s.*, t.summary AS task_summary, t.status AS task_status, t.kind AS task_kind
-    FROM event_subscriptions s JOIN tasks t ON t.id = s.task_id
-    WHERE s.repository_id=${repositoryId}
-      ${stateFilter === 'active' ? sql`AND s.state='active' AND s.timeout_at>${(globalFallbackConfig.now ?? Date.now)()}` : sql``}
-      ${taskId ? sql`AND s.task_id=${taskId}` : sql``}
-    ORDER BY CASE WHEN s.state='active' THEN 0 ELSE 1 END, s.created_at DESC, s.seq DESC
-    LIMIT 50`) as Row[];
-  return {
-    subscriptions: rows.map(row => {
-      const parsed = parseRow(row);
-      return {
-        subscription_id: parsed.id,
-        task_id: parsed.task_id,
-        task_kind: String(row.task_kind),
-        task_status: String(row.task_status),
-        task_summary: String(row.task_summary).slice(0, 200),
-        state: parsed.state,
-        events: parsed.events,
-        hints: parsed.hints,
-        note: parsed.note || null,
-        fallback_eval_count: parsed.fallback_eval_count,
-        timeout_at: new Date(parsed.timeout_at).toISOString(),
-        wake_reason: parsed.wake_reason,
-        matched_event: parsed.matched_event,
-        created_at: parsed.created_at,
-        resolved_at: parsed.resolved_at,
-      };
-    }),
-  };
-}
-
-/**
- * The Manager continues a task with a dispatch event: the task's active subscriptions matching the event (else its
- * oldest one) resolve and wake it, in the caller's transaction when it has one (the dispatch decision's).
- */
-export async function resolveSubscriptionsByManager(store: Store, taskId: string, dispatchEvent: Row, reason: string): Promise<boolean> {
-  const now = new Date(), nowIso = now.toISOString();
-  let eventFacts: Record<string, unknown> = {};
-  try { eventFacts = JSON.parse(String(dispatchEvent.facts || '{}')); } catch { eventFacts = {}; }
-  const batchItems: SubscriptionFallbackBatchItem[] = Array.isArray((eventFacts as any)?.batch)
-    ? ((eventFacts as any).batch as unknown[]).filter((item): item is SubscriptionFallbackBatchItem => !!item && typeof item === 'object')
-    : [];
-  const outcome = await store.pg.transaction(async sql => {
-    const [task] = await sql`SELECT status FROM tasks WHERE id=${taskId} FOR UPDATE`;
-    if (!task) return { resolved: false, woke: false };
-    const active = views(await sql`SELECT * FROM event_subscriptions WHERE task_id=${taskId} AND state='active' ORDER BY created_at, seq FOR UPDATE`);
-
-    if (active.length) {
-      const normalizedFamily = (raw: unknown): string | null => {
-        if (typeof raw !== 'string') return null;
-        const head = raw.trim().split('.')[0] ?? '';
-        return normalizeEventName(head);
-      };
-      const matchedItemBySub = new Map<string, SubscriptionFallbackBatchItem>();
-      let matching: EventSubscriptionView[] = [];
-      if (batchItems.length > 0) {
-        // For coalesced subscription.check batches, match each active subscription against the newest satisfying batch
-        // item (preferring strict fallback match, then coarse event-family match) so each task receives its own item.
-        const newestFirst = [...batchItems].reverse();
-        for (const sub of active) {
-          if (isScheduledWakeup(sub) || sub.events.length === 0) continue;
-          const strictItem = newestFirst.find(item => {
-            const sig = signalFromFactsRecord(item as Record<string, any>);
-            return sig !== null && subscriptionMatchesFallback(sub, sig);
-          });
-          const familyItem = strictItem ?? newestFirst.find(item => {
-            const fam = normalizedFamily(item.webhook_event);
-            return fam !== null && (sub.events.includes('*') || sub.events.includes(fam));
-          });
-          if (familyItem) {
-            matching.push(sub);
-            matchedItemBySub.set(sub.id, familyItem);
-          }
-        }
-      } else {
-        // Prefer subscriptions whose event type matches the real webhook event (or the dispatch event family for synthetic
-        // control-plane events like `pull_request.patrol` whose `facts.event` is `'bot_pr_patrol'`), else resolve the oldest active subscription.
-        const eventCandidates = [
-          normalizedFamily((eventFacts as any)?.webhook_event),
-          dispatchEvent.source === 'github' ? normalizedFamily((eventFacts as any)?.event) : null,
-          normalizedFamily(dispatchEvent.type),
-        ].filter((value, index, list): value is string => !!value && list.indexOf(value) === index);
-        for (const candidate of eventCandidates) {
-          matching = active.filter(s => s.events.includes('*') || s.events.includes(candidate));
-          if (matching.length) break;
-        }
-      }
-      const nonTimers = active.filter(s => !isScheduledWakeup(s) && s.events.length > 0);
-      const targets = matching.length ? matching : nonTimers.length ? [nonTimers[0]!] : [active[0]!];
-      for (const sub of targets) {
-        const item = matchedItemBySub.get(sub.id) ?? batchItems.at(-1) ?? null;
-        const matchedDeliveryId = item?.delivery_id ?? (dispatchEvent.delivery_id ? String(dispatchEvent.delivery_id) : null);
-        const matchedEvent = item?.route ?? String(dispatchEvent.type);
-        const matchedSummary = (item?.summary ?? String(dispatchEvent.summary)).slice(0, 300);
-        const wakeAction = item ? item.action : (typeof (eventFacts as any)?.action === 'string' ? String((eventFacts as any).action) : null);
-        const wakeEvent = item?.webhook_event ?? String(dispatchEvent.type);
-        const wakeExcerpt = item?.excerpt ?? eventFacts;
-        await sql`UPDATE event_subscriptions
-          SET state='matched', wake_reason='manager_assigned', matched_delivery_id=${matchedDeliveryId},
-            matched_event=${matchedEvent}, matched_summary=${matchedSummary},
-            updated_at=${now}, resolved_at=${now}
-          WHERE id=${sub.id} AND state='active'`;
-        await wakeTaskFromSubscription(store, taskId, {
-          subscription_id: sub.id,
-          wake_reason: 'manager_assigned',
-          woken_at: nowIso,
-          delivery_id: matchedDeliveryId,
-          event: wakeEvent,
-          action: wakeAction,
-          summary: `${matchedSummary}（Manager：${reason.slice(0, 200)}）`,
-          note: sub.note || null,
-          hints: sub.hints,
-          payload_excerpt: wakeExcerpt,
-        });
-      }
-      const [fresh] = await sql`SELECT status FROM tasks WHERE id=${taskId}`;
-      return { resolved: true, woke: fresh?.status === 'queued' };
-    }
-
-    if (task.status === 'waiting_event') {
-      const woke = await wakeTaskFromSubscription(store, taskId, {
-        subscription_id: 'manager:' + String(dispatchEvent.id),
-        wake_reason: 'manager_assigned',
-        woken_at: nowIso,
-        delivery_id: dispatchEvent.delivery_id ? String(dispatchEvent.delivery_id) : null,
-        event: String(dispatchEvent.type),
-        action: null,
-        summary: `${String(dispatchEvent.summary)}（Manager：${reason.slice(0, 200)}）`,
-        note: null,
-        hints: {},
-        payload_excerpt: eventFacts,
-      }, true);
-      return { resolved: woke, woke };
-    }
-    return { resolved: false, woke: false };
-  });
-  // The engine looks for the queued task once the transaction that queued it committed.
-  if (outcome.woke) await store.pg.afterCommit(notifyWake);
-  return outcome.resolved;
+  return { matched, tasksWoken: [...tasksWoken], scriptMatched, diagnosticsRecorded };
 }
 
 /** Resolves the subscriptions a dispatch decision of the SQLite version handed off (`subscriptions` handoffs). */
@@ -2204,21 +989,28 @@ export async function resumeExpiredEventSubscriptions(store: Store, active: (tas
           WHERE id=${sub.id} AND state='active'`;
         return false;
       }
-      // The task already resumed for another reason (webhook, Manager, a manual resume): cancel the timer instead of
-      // recording a wakeup that did not happen.
+      // The task already resumed for another reason (webhook, manual resume, same-object continuation): cancel the timer
+      // instead of recording a wakeup that did not happen.
       if (scheduled && String(task.status) !== 'waiting_event') {
         await sql`UPDATE event_subscriptions SET state='cancelled', wake_reason='task_resumed', updated_at=${new Date(now)}, resolved_at=${new Date(now)}
           WHERE id=${sub.id} AND state='active'`;
         return false;
       }
+      const filterError = scheduled ? null : parseTaskWaitFilterDiagnostic(sub.last_filter_error);
+      const matchedSummary = scheduled
+        ? '定时唤醒到点'
+        : filterError
+          ? `等待 ${sub.events.join('/')} 超时；最近脚本诊断：${formatTaskWaitFilterDiagnostic(filterError)}`.slice(0, 300)
+          : `等待 ${sub.events.join('/')} 超时`;
       // A timer is not a fallback for a missing event: it is the reason the task waited, so it wakes with its own
       // reason and summary instead of reporting an event that never arrived (#39).
       const changed = await sql`UPDATE event_subscriptions
         SET state='timed_out', wake_reason=${scheduled ? 'scheduled' : 'timeout'},
-          matched_summary=${scheduled ? '定时唤醒到点' : `等待 ${sub.events.join('/')} 超时`},
+          matched_summary=${matchedSummary},
           updated_at=${new Date(now)}, resolved_at=${new Date(now)}
         WHERE id=${sub.id} AND state='active'`;
       if (!changed.count) return false;
+      const baseSummary = formatSubscriptionWaitSummary(sub);
       return wakeTaskFromSubscription(store, sub.task_id, {
         subscription_id: sub.id,
         wake_reason: scheduled ? 'scheduled' : 'timeout',
@@ -2226,10 +1018,13 @@ export async function resumeExpiredEventSubscriptions(store: Store, active: (tas
         delivery_id: null,
         event: sub.events[0] ?? null,
         action: null,
-        summary: formatSubscriptionWaitSummary(sub),
+        summary: filterError
+          ? `${baseSummary} 最近筛选脚本诊断：${formatTaskWaitFilterDiagnostic(filterError)}`
+          : baseSummary,
         note: sub.note || null,
         hints: sub.hints,
         payload_excerpt: null,
+        ...(filterError ? { filter_error: filterError } : {}),
       });
     });
     if (woke) woken.push(sub.task_id);

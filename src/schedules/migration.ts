@@ -3,6 +3,8 @@ import { digest, fail, HttpError, type Json } from '../core/security.js';
 import type { ScheduleService } from './service.js';
 import type { Queryable } from '../db/database.js';
 import { channelGet } from '../channels/repo.js';
+import { CHANNEL_EVENT_LIMITS, CHANNEL_EVENT_TYPE_SET } from '../channels/event-catalog.js';
+import { notificationSubscriptionConsumerId } from '../events/feed.js';
 
 /** The plan state a retired daily report keeps: it stays readable, but no longer runs, resumes or saves (#1027). */
 const stopped = (migrated: boolean) => migrated ? 'migrated_to_chat_schedule' : 'daily_report_retired';
@@ -101,4 +103,201 @@ async function migrateOne(service: ScheduleService, id: string): Promise<Row | n
     outcome = 'failed'; reason = error.code;
   }
   return store.pg.transaction(sql => record(sql, service, id, outcome, reason, chat ?? null, created ?? null, { timer, notes }));
+}
+
+/**
+ * #310 (Phase 3): idempotently migrates legacy `notification_subscriptions` rows into the unified
+ * `channel_event_subscriptions` table (`delivery_mode = 'direct_template'`), preserving each row's exact `id`,
+ * `revision`, `state`, `reason`, `destination_id`, quiet/aggregate timing, and `event_feed_cursors` position
+ * so existing `notification_outbox` rows, `parent_id` recovery links, and `unknown` manual retries remain 100%
+ * intact with zero lost subscriptions and zero duplicate deliveries.
+ *
+ * Mirrors #1027 `migrateDailyReports`: each legacy row gets one report entry in `notification_subscription_migrations`,
+ * runs at startup without repeating itself, exempts migrated rows from the 30-per-chat creation limit, and isolates
+ * single-row faults so one corrupt record never blocks migrating the rest or starting the control plane.
+ */
+export async function migrateNotificationSubscriptions(service: ScheduleService): Promise<Row[]> {
+  const { store } = service;
+  const report: Row[] = [];
+  const candidates = await store.pg.sql`SELECT id FROM notification_subscriptions ns
+    WHERE NOT EXISTS (SELECT 1 FROM notification_subscription_migrations m WHERE m.subscription_id = ns.id)
+    ORDER BY created_at ASC, id ASC`;
+  for (const { id } of candidates) {
+    let row: Row | null = null;
+    try {
+      row = await migrateOneNotificationSubscription(service, String(id));
+    } catch (error) {
+      try {
+        row = await store.pg.transaction(sql =>
+          recordNotificationMigration(sql, service, String(id), 'failed', 'migration_step_failed', null, null, {
+            error: error instanceof Error ? error.message.slice(0, 500) : String(error),
+          }),
+        );
+      } catch (again) {
+        console.error(`[schedules] notification subscription ${id}: migration could not be recorded:`, again);
+      }
+    }
+    if (row) report.push(row);
+  }
+  return report;
+}
+
+async function recordNotificationMigration(
+  sql: Queryable,
+  service: ScheduleService,
+  id: string,
+  outcome: 'migrated' | 'failed' | 'skipped',
+  reason: string | null,
+  chat: Row | null,
+  unifiedId: string | null,
+  extra: Json = {},
+): Promise<Row | null> {
+  const [legacy] = await sql`SELECT * FROM notification_subscriptions WHERE id=${id} FOR UPDATE`;
+  if (!legacy || (await sql`SELECT 1 FROM notification_subscription_migrations WHERE subscription_id=${id}`).length) return null;
+  const now = service.clock();
+  let spec: Json = {};
+  try { spec = JSON.parse(String(legacy.spec)); } catch { /* malformed spec still gets a report row */ }
+  const detail = {
+    ...extra,
+    source_revision: Number(legacy.revision ?? 1),
+    source_reason: legacy.reason ?? null,
+    principal_id: legacy.principal_id,
+    event_cursor: Number(legacy.event_cursor ?? 0),
+  };
+  const [row] = await sql`INSERT INTO notification_subscription_migrations
+      (subscription_id, project_id, subscription_name, source_state, destination_id, chat_id, chat_type,
+       unified_subscription_id, outcome, reason, detail, created_at)
+    VALUES (
+      ${id},
+      ${String(legacy.project_id)},
+      ${String(spec.name ?? id).slice(0, 100)},
+      ${String(legacy.state)},
+      ${typeof spec.destination_id === 'string' ? spec.destination_id : null},
+      ${chat?.id ? String(chat.id) : null},
+      ${chat?.chat_type ? String(chat.chat_type) : null},
+      ${unifiedId},
+      ${outcome},
+      ${reason},
+      ${JSON.stringify(detail)},
+      ${now}
+    )
+    ON CONFLICT (subscription_id) DO NOTHING
+    RETURNING *`;
+  if (!row) return null;
+  await service.audit(
+    sql,
+    { ...legacy, actor_id: legacy.principal_id },
+    'migration.notification_subscription.' + outcome,
+    null,
+    'migration:310',
+    { unified_subscription_id: unifiedId, chat_id: chat?.id ?? null, reason },
+  );
+  return row;
+}
+
+async function migrateOneNotificationSubscription(service: ScheduleService, id: string): Promise<Row | null> {
+  const { store } = service;
+  const [legacy] = await store.pg.sql`SELECT * FROM notification_subscriptions WHERE id=${id}`;
+  if (!legacy || (await store.pg.sql`SELECT 1 FROM notification_subscription_migrations WHERE subscription_id=${id}`).length) {
+    return null;
+  }
+
+  const spec = JSON.parse(String(legacy.spec)) as Json;
+  if (legacy.state === 'deleted') {
+    return store.pg.transaction(sql =>
+      recordNotificationMigration(sql, service, id, 'skipped', 'subscription_deleted', null, null),
+    );
+  }
+
+  let chat: Row | undefined;
+  let ownerId: string | null = null;
+  let failureReason: string | null = null;
+  const destinationId = typeof spec.destination_id === 'string' ? spec.destination_id : '';
+  try {
+    const registration = destinationId ? await channelGet(store, 'SELECT * FROM channel_outbox WHERE id=?', destinationId) : undefined;
+    if (!registration) fail(404, 'schedule_destination_unavailable');
+    const payload = store.secrets.open(registration!.payload, 'channel-outbox:' + registration!.id);
+    const protection = (payload.protection ?? {}) as Json;
+    const event = (payload.event ?? {}) as Json;
+    chat = (await channelGet(store, 'SELECT * FROM channel_chats WHERE id=?', String(protection.chat_id ?? '')))
+      ?? (await channelGet(
+        store,
+        'SELECT * FROM channel_chats WHERE app_id=? AND installation_tenant=? AND chat_id=?',
+        String(event.app_id ?? ''),
+        String(event.installation_tenant ?? ''),
+        String(event.chat_id ?? ''),
+      ));
+    if (!chat) fail(404, 'channel_chat_not_found');
+    if (chat!.chat_type === 'p2p') {
+      ownerId = String(protection.principal_id ?? legacy.principal_id);
+    }
+  } catch (error) {
+    if (!(error instanceof HttpError)) throw error;
+    failureReason = error.code;
+  }
+
+  if (failureReason || !chat) {
+    return store.pg.transaction(sql =>
+      recordNotificationMigration(sql, service, id, 'failed', failureReason ?? 'channel_chat_not_found', null, null),
+    );
+  }
+
+  const projects = Array.isArray(spec.projects) && spec.projects.length
+    ? [...new Set(spec.projects.map(String))]
+    : [String(legacy.project_id)];
+  const rawEvents = Array.isArray(spec.events) ? spec.events.map(String) : [];
+  const events = [...new Set(rawEvents.filter(e => CHANNEL_EVENT_TYPE_SET.has(e)))];
+  const state = legacy.state === 'active' && events.length > 0 ? 'active' : 'paused';
+  const reason = state === 'active' ? null : (legacy.reason ? String(legacy.reason) : (events.length === 0 ? 'no_supported_events' : 'user_paused'));
+  const timezone = typeof spec.timezone === 'string' && spec.timezone.trim() ? spec.timezone.trim().slice(0, 64) : 'Asia/Shanghai';
+  const aggregateMs = Number.isSafeInteger(Number(spec.aggregate_ms))
+    ? Math.max(0, Math.min(Number(spec.aggregate_ms), CHANNEL_EVENT_LIMITS.max_aggregate_ms_direct))
+    : 0;
+  const quietStart = typeof spec.quiet_start === 'string' && spec.quiet_start.trim() ? spec.quiet_start.trim() : null;
+  const quietEnd = typeof spec.quiet_end === 'string' && spec.quiet_end.trim() ? spec.quiet_end.trim() : null;
+  const sealedPrompt = store.secrets.seal({ prompt: '' }, 'channel-event-sub:' + id);
+  const name = String(spec.name ?? id).trim().slice(0, CHANNEL_EVENT_LIMITS.max_name_length) || id;
+  const revision = Math.max(1, Number(legacy.revision ?? 1));
+  const createdAt = Number(legacy.created_at ?? service.clock());
+  const updatedAt = Number(legacy.updated_at ?? createdAt);
+  const kind = chat.chat_type === 'p2p' ? 'personal' : 'group';
+  const cursorSeq = Math.max(0, Number(legacy.event_cursor ?? 0));
+
+  const reportRow = await store.pg.transaction(async sql => {
+    const [lockedLegacy] = await sql`SELECT * FROM notification_subscriptions WHERE id=${id} FOR UPDATE`;
+    if (!lockedLegacy || (await sql`SELECT 1 FROM notification_subscription_migrations WHERE subscription_id=${id}`).length) {
+      return null;
+    }
+    await sql`INSERT INTO channel_event_subscriptions
+        (id, chat_id, kind, owner_id, created_by, name, delivery_mode, destination_id, prompt, filter_script,
+         projects, events, filters, has_semantic_filter, timezone, aggregate_ms, cooldown_ms,
+         quiet_start, quiet_end, quiet_policy, max_triggers_per_day, max_script_error_escalations_per_day,
+         write_policy, state, reason, revision, conversation_id, last_triggered_at, created_at, updated_at)
+      VALUES (
+        ${id}, ${String(chat!.id)}, ${kind}, ${ownerId}, ${String(legacy.principal_id)},
+        ${name}, 'direct_template', ${destinationId}, ${sealedPrompt}, ${null},
+        ${JSON.stringify(projects)}, ${JSON.stringify(events)}, '{}', 0,
+        ${timezone}, ${aggregateMs}, 0,
+        ${quietStart}, ${quietEnd}, 'defer', ${CHANNEL_EVENT_LIMITS.default_triggers_per_day_direct},
+        ${CHANNEL_EVENT_LIMITS.default_script_error_escalations_per_day},
+        'read_only', ${state}, ${reason}, ${revision}, ${null}, ${null}, ${createdAt}, ${updatedAt}
+      )
+      ON CONFLICT (id) DO NOTHING`;
+
+    // Preserve the subscription's exact unified feed cursor so zero events are missed or re-sent.
+    await sql`INSERT INTO event_feed_cursors (consumer_id, sequence, updated_at)
+      VALUES (${notificationSubscriptionConsumerId(id)}, ${cursorSeq}, ${service.clock()})
+      ON CONFLICT (consumer_id) DO NOTHING`;
+
+    return recordNotificationMigration(sql, service, id, 'migrated', null, chat!, id, {
+      events,
+      projects,
+      delivery_mode: 'direct_template',
+    });
+  });
+
+  if (reportRow) {
+    store.audit(String(legacy.principal_id), 'channel.event_subscription.migrated', id, String(chat.id));
+  }
+  return reportRow;
 }

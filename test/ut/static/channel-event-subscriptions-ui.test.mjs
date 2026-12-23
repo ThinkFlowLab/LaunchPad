@@ -463,3 +463,108 @@ test('channel event subscriptions UI hides form for read-only platform admin and
   const patchReq = requests.find(r => r.method === 'PATCH' && r.path === '/api/channels/event-subscriptions/sub-ro');
   assert.deepEqual(patchReq.body, { expected_revision: 4, enabled: false });
 });
+
+test('channel event subscriptions UI supports direct_template dual mode, quick templates, and notification_outbox history', async () => {
+  const requests = [];
+  const createdAt = Date.UTC(2026, 11, 23, 8, 0, 0);
+  const page = loadConsole(['static/app.js', 'static/views.js', 'static/project.js', 'static/channels.js'], (method, path, body) => {
+    requests.push({ method, path, body });
+    if (method === 'GET' && path === '/api/channels/chats/chat-dual/event-subscriptions') {
+      return [200, {
+        can_manage: true,
+        available_projects: [{ id: '101', full_name: 'acme/app' }],
+        event_catalog: [
+          ...CATALOG,
+          { type: 'task.failed', category: 'platform', label: '任务失败', alert: true },
+          { type: 'ci.failed', category: 'platform', label: 'CI 失败', alert: true },
+          { type: 'ci.recovered', category: 'platform', label: 'CI 恢复', alert: true },
+        ],
+        subscriptions: [{
+          id: 'sub-direct-1',
+          chat_id: 'chat-dual',
+          kind: 'personal',
+          delivery_mode: 'direct_template',
+          name: 'CI 故障直发',
+          prompt: '',
+          filter_script: null,
+          has_filter_script: false,
+          projects: [{ id: '101', full_name: 'acme/app' }],
+          project_ids: ['101'],
+          project_names: ['acme/app'],
+          events: ['task.failed', 'ci.failed', 'ci.recovered'],
+          filters: {},
+          timezone: 'Asia/Shanghai',
+          aggregate_ms: 60_000,
+          cooldown_ms: 0,
+          quiet_start: '23:00',
+          quiet_end: '08:00',
+          quiet_policy: 'defer',
+          max_triggers_per_day: 100,
+          max_script_error_escalations_per_day: 5,
+          write_policy: 'read_only',
+          state: 'active',
+          reason: null,
+          revision: 1,
+          deliveries: [],
+          can_manage: true,
+        }],
+      }];
+    }
+    if (method === 'GET' && path === '/api/channels/event-subscriptions/sub-direct-1/history?limit=30') {
+      return [200, {
+        subscription_id: 'sub-direct-1',
+        name: 'CI 故障直发',
+        delivery_mode: 'direct_template',
+        state: 'active',
+        deliveries: [{
+          id: 'msg_1',
+          repository: 'acme/app',
+          event_type: 'ci.recovered',
+          dedup_key: 'sub:sub-direct-1:1:ci:workflow_run:77:recovery',
+          incident: 'ci:workflow_run:77',
+          parent_id: 'msg_0',
+          state: 'unknown',
+          reason: 'notification_timeout',
+          error: 'notification_timeout',
+          profile_deferred_until: createdAt + 3600_000,
+          policy_deferred_until: 0,
+          title: 'ci:workflow_run:77',
+          html_url: 'https://github.com/acme/app/actions/runs/77',
+          created_at: createdAt,
+        }],
+      }];
+    }
+    if (method === 'POST' && path === '/api/channels/chats/chat-dual/event-subscriptions') {
+      return [201, { subscription: { id: 'sub-new', ...body } }];
+    }
+    return [200, {}];
+  });
+
+  const box = await page.run("channelEventSubscriptions('chat-dual')");
+  const card = findAll(box, n => n.tagName === 'ARTICLE')[0];
+  const cardText = textOf(card);
+  assert.match(cardText, /直发通知 · 0 AI 成本/);
+  assert.doesNotMatch(cardText, /只读唤醒/);
+  assert.doesNotMatch(cardText, /处理提示词：/);
+
+  // History drawer renders outbox states, incident/parent_id linkage, and quiet-hours deferral.
+  findAll(card, n => n.tagName === 'BUTTON' && n.textContent === '投递记录')[0].click();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  const drawerText = textOf(findAll(card, n => n.dataset?.testid === 'event-subscription-history')[0]);
+  assert.match(drawerText, /结果未知（需核对）/);
+  assert.match(drawerText, /关联：ci:workflow_run:77/);
+  assert.match(drawerText, /恢复关联原通知 msg_0/);
+  assert.match(drawerText, /个人免打扰顺延至/);
+
+  // Quick template switches form to direct_template, hides prompt, and submits delivery_mode='direct_template'.
+  const form = findAll(box, n => n.tagName === 'FORM')[0];
+  const tmplBtn = findAll(form, n => n.tagName === 'BUTTON' && n.textContent === '套用：CI/任务失败直发告警')[0];
+  tmplBtn.click();
+  const modeSelect = findAll(form, n => n.dataset?.testid === 'event-sub-delivery-mode')[0];
+  assert.equal(modeSelect.value, 'direct_template');
+  await form.listeners.submit[0]({ preventDefault() {} });
+  const postReq = requests.find(r => r.method === 'POST' && r.path === '/api/channels/chats/chat-dual/event-subscriptions');
+  assert.equal(postReq.body.delivery_mode, 'direct_template');
+  assert.equal(postReq.body.prompt, '');
+  assert.deepEqual(postReq.body.events, ['task.failed', 'ci.failed', 'ci.recovered']);
+});

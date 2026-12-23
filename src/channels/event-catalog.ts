@@ -1,5 +1,9 @@
 import type { Json } from '../core/security.js';
-import { EVENT_FILTER_LIMITS } from '../events/types.js';
+import { EVENT_FILTER_LIMITS, PLATFORM_ALERT_EVENT_TYPES } from '../events/types.js';
+
+export const DELIVERY_MODES = ['direct_template', 'assistant_readonly'] as const;
+export type DeliveryMode = (typeof DELIVERY_MODES)[number];
+export const DELIVERY_MODE_SET: ReadonlySet<string> = new Set(DELIVERY_MODES);
 
 export const GITHUB_CHANNEL_EVENT_TYPES = [
   'issue.opened',
@@ -16,11 +20,14 @@ export const GITHUB_CHANNEL_EVENT_TYPES = [
   'release.published',
 ] as const;
 
+export const PLATFORM_ALERT_CHANNEL_EVENT_TYPES = PLATFORM_ALERT_EVENT_TYPES;
+
 export const PLATFORM_CHANNEL_EVENT_TYPES = [
   'task.needs_human',
   'task.completed',
   'review.published',
   'board_data.uploaded',
+  ...PLATFORM_ALERT_EVENT_TYPES,
 ] as const;
 
 export const CHANNEL_EVENT_TYPES = [
@@ -101,10 +108,13 @@ export const CHANNEL_EVENT_LIMITS = {
   max_projects_per_subscription: 50,
   max_events_per_subscription: CHANNEL_EVENT_TYPES.length,
   max_aggregate_ms: 3_600_000,
+  max_aggregate_ms_direct: 86_400_000,
   max_cooldown_ms: 86_400_000,
   min_triggers_per_day: 1,
   max_triggers_per_day: 100,
+  max_triggers_per_day_direct: 500,
   default_triggers_per_day: 20,
+  default_triggers_per_day_direct: 100,
   min_script_error_escalations_per_day: EVENT_FILTER_LIMITS.min_error_escalations_per_day,
   max_script_error_escalations_per_day: EVENT_FILTER_LIMITS.max_error_escalations_per_day,
   default_script_error_escalations_per_day: EVENT_FILTER_LIMITS.default_error_escalations_per_day,
@@ -148,6 +158,7 @@ export type QuietPolicy = 'defer' | 'drop';
 
 export interface ChannelEventSubscriptionSpec {
   name: string;
+  delivery_mode: DeliveryMode;
   prompt: string;
   filter_script: string | null;
   projects: string[];
@@ -181,7 +192,7 @@ export interface ChannelNormalizedEvent {
   payload: Json;
 }
 
-export const CHANNEL_EVENT_METADATA: Readonly<Record<ChannelEventType, { category: 'github' | 'platform'; label: string }>> = {
+export const CHANNEL_EVENT_METADATA: Readonly<Record<ChannelEventType, { category: 'github' | 'platform'; label: string; alert?: boolean }>> = {
   'issue.opened': { category: 'github', label: 'Issue 新建' },
   'issue.labeled': { category: 'github', label: 'Issue 打标签' },
   'issue.closed': { category: 'github', label: 'Issue 关闭' },
@@ -198,6 +209,12 @@ export const CHANNEL_EVENT_METADATA: Readonly<Record<ChannelEventType, { categor
   'task.completed': { category: 'platform', label: '平台任务完成' },
   'review.published': { category: 'platform', label: 'AI 检视已发布' },
   'board_data.uploaded': { category: 'platform', label: '看板数据已上传' },
+  'task.failed': { category: 'platform', label: '任务失败', alert: true },
+  'ci.failed': { category: 'platform', label: 'CI 失败', alert: true },
+  'ci.recovered': { category: 'platform', label: 'CI 恢复', alert: true },
+  'approval.tightened': { category: 'platform', label: '审批门禁收紧', alert: true },
+  'review.pruning.suggested': { category: 'platform', label: '检视规则裁剪建议', alert: true },
+  'review.hotspot.concurrency': { category: 'platform', label: '热点目录并发预警', alert: true },
 };
 
 export const FILTER_PROPERTIES_SCHEMA: Json = {
@@ -234,19 +251,21 @@ function buildSubscriptionTool(forManagementAssistant: boolean) {
     function: {
       name: conversationSubscriptionName,
       description:
-        'Event subscriptions for Feishu chats (react to GitHub and LaunchPad platform events by waking this chat\'s assistant in strict read-only mode to analyze, report with Markdown or a Feishu card, or stay_silent—never deterministic direct templates and never write actions during subscription turns). '
+        'Unified Feishu event subscriptions supporting two delivery_mode options across all 22 GitHub and LaunchPad platform/alert events: '
+        + '(1) "direct_template" (deterministic zero-LLM Chinese template notifications via notification_outbox with personal profile quiet-hours dual clocks, incident aggregation, ci.failed->ci.recovered parent_id linking, unknown-delivery manual retry, optional Stage 1 filters, and optional QuickJS filter_script; prompt is optional/omitted). '
+        + '(2) "assistant_readonly" (default; wakes this chat\'s assistant in strict read-only mode to analyze, report with Markdown or a Feishu card, or stay_silent; prompt is required; never write actions during subscription turns). '
         + (forManagementAssistant
           ? 'In a Feishu private chat, omit group_id to manage this private chat\'s personal subscriptions (strictly limited to your readable repositories); call action "groups" to list bound Feishu groups you may manage and your active personal chats, and pass group_id (or chat_id from Web console) to manage a specific chat\'s subscriptions. '
           : 'Manages this bound group\'s own event subscriptions; subscribed projects are strictly restricted to this group\'s bound scope (list_projects). ')
-        + 'Always specify explicit projects (repository full_name owner/repo, never wildcard) and explicit events from the catalog. '
+        + 'Always specify explicit projects (repository full_name owner/repo, never wildcard) and explicit events from the 22-event catalog. '
         + 'Use filters for basic deterministic narrowing first, and optionally add a pure JavaScript filter_script (QuickJS WASM sandbox, <= 16 KiB, zero I/O) defining `function filter(event, helpers)` returning `{ decision: "ignore" | "match" | "unknown" | "error", reason: string, tags?: string[] }`. '
         + 'Call action "describe_schema" first before authoring or editing filter_script so you use exact Event JSON Schema fields and helpers rather than guessing; then call preview_dry_run to verify four-state outcomes over the last 7 days of recorded events with zero LLM cost. '
         + 'Actions: '
         + (forManagementAssistant ? 'groups (list manageable groups & personal chats), ' : '')
-        + 'describe_schema {events?}, list, preview_dry_run {projects, events, filters?, filter_script?, aggregate_ms?, quiet_start?, quiet_end?, quiet_policy?, timezone?}, '
-        + 'create {name, prompt, filter_script?, projects, events, filters?, timezone?, aggregate_ms?, cooldown_ms?, quiet_start?, quiet_end?, quiet_policy?, max_triggers_per_day?, max_script_error_escalations_per_day?, enabled?}, '
+        + 'describe_schema {events?}, list, preview_dry_run {delivery_mode?, projects, events, filters?, filter_script?, aggregate_ms?, quiet_start?, quiet_end?, quiet_policy?, timezone?}, '
+        + 'create {name, delivery_mode?, prompt?, filter_script?, projects, events, filters?, timezone?, aggregate_ms?, cooldown_ms?, quiet_start?, quiet_end?, quiet_policy?, max_triggers_per_day?, max_script_error_escalations_per_day?, enabled?}, '
         + 'update {id, plus only changed fields}, pause {id}, resume {id}, delete {id}, history {id, limit?}. '
-        + 'Write prompt as clear handling instructions for the read-only assistant callback (what to summarize, links to include, and when to call stay_silent).',
+        + 'For assistant_readonly, write prompt as clear handling instructions for the read-only assistant callback (what to summarize, links to include, and when to call stay_silent).',
       parameters: {
         type: 'object',
         properties: {
@@ -259,7 +278,16 @@ function buildSubscriptionTool(forManagementAssistant: boolean) {
             : {}),
           id: { type: 'string', maxLength: 64, description: 'Subscription ID for update/pause/resume/delete/history.' },
           name: { type: 'string', maxLength: CHANNEL_EVENT_LIMITS.max_name_length },
-          prompt: { type: 'string', maxLength: CHANNEL_EVENT_LIMITS.max_prompt_length },
+          delivery_mode: {
+            type: 'string',
+            enum: [...DELIVERY_MODES],
+            description: '"direct_template" for zero-LLM deterministic template notifications (supports personal quiet hours, incident recovery linking, and unknown manual retry), or "assistant_readonly" (default) for read-only assistant analysis & reporting.',
+          },
+          prompt: {
+            type: 'string',
+            maxLength: CHANNEL_EVENT_LIMITS.max_prompt_length,
+            description: 'Required for delivery_mode="assistant_readonly"; omitted or empty for delivery_mode="direct_template".',
+          },
           filter_script: {
             anyOf: [
               {
@@ -289,17 +317,17 @@ function buildSubscriptionTool(forManagementAssistant: boolean) {
             additionalProperties: false,
           },
           timezone: { type: 'string', maxLength: 64 },
-          aggregate_ms: { type: 'integer', minimum: 0, maximum: CHANNEL_EVENT_LIMITS.max_aggregate_ms },
+          aggregate_ms: { type: 'integer', minimum: 0, maximum: CHANNEL_EVENT_LIMITS.max_aggregate_ms_direct },
           cooldown_ms: { type: 'integer', minimum: 0, maximum: CHANNEL_EVENT_LIMITS.max_cooldown_ms },
           quiet_start: { anyOf: [{ type: 'string', pattern: '^([01]\\d|2[0-3]):[0-5]\\d$' }, { type: 'null' }] },
           quiet_end: { anyOf: [{ type: 'string', pattern: '^([01]\\d|2[0-3]):[0-5]\\d$' }, { type: 'null' }] },
           quiet_policy: { type: 'string', enum: ['defer', 'drop'] },
-          max_triggers_per_day: { type: 'integer', minimum: CHANNEL_EVENT_LIMITS.min_triggers_per_day, maximum: CHANNEL_EVENT_LIMITS.max_triggers_per_day },
+          max_triggers_per_day: { type: 'integer', minimum: CHANNEL_EVENT_LIMITS.min_triggers_per_day, maximum: CHANNEL_EVENT_LIMITS.max_triggers_per_day_direct },
           max_script_error_escalations_per_day: {
             type: 'integer',
             minimum: CHANNEL_EVENT_LIMITS.min_script_error_escalations_per_day,
             maximum: CHANNEL_EVENT_LIMITS.max_script_error_escalations_per_day,
-            description: 'Daily cap on waking the assistant for distinct filter_script errors before circuit-breaking (default 5).',
+            description: 'Daily cap on waking the assistant (or failing open in direct_template) for distinct filter_script errors before circuit-breaking (default 5).',
           },
           enabled: { type: 'boolean' },
           limit: { type: 'integer', minimum: 1, maximum: 100 },

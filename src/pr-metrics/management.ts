@@ -9,6 +9,16 @@ import {
   getRepositoryDeliveryTimeseries,
   parseDeliveryWindow,
 } from './snapshot.js';
+import { boardStatus } from '../public-board/state.js';
+
+async function resolveDeliveryTarget(store: Store, projectId: string): Promise<{ console_path: string; public_board_url: string | null }> {
+  const board = await boardStatus(store, projectId);
+  const publicBoardUrl = board.state === 'published' && board.url ? board.url : null;
+  return {
+    console_path: publicBoardUrl ?? `#/projects/${projectId}/integrations?tab=board`,
+    public_board_url: publicBoardUrl,
+  };
+}
 
 export const PR_METRICS_MANAGEMENT_QUERIES = [
   'get_pr_metrics',
@@ -42,13 +52,14 @@ export async function runPrMetricsManagementQuery(
     const window = parseDeliveryWindow(typeof args.window === 'string' ? args.window : undefined, '7d');
     const snapshot = await getRepositoryDeliverySnapshot(store, targetProjectId, { window });
     const includeTimeseries = args.include_timeseries === true;
+    const target = await resolveDeliveryTarget(store, targetProjectId);
     return {
       ...snapshot,
       ...(includeTimeseries ? { timeseries: await getRepositoryDeliveryTimeseries(store, targetProjectId, { window: '180d' }) } : {}),
       project_id: targetProjectId,
       project_name: String(repo.full_name),
       revision: projectRevision ?? null,
-      console_path: `#/projects/${targetProjectId}/overview/delivery`,
+      ...target,
     } as unknown as Json;
   }
 
@@ -85,6 +96,7 @@ export async function executePrMetricsManagementCommand(
 
   const patch = validateDeliverySettingsPatch(args);
   const updated = await updateDeliveryMetricsSettings(store, projectId, patch);
+  const target = await resolveDeliveryTarget(store, projectId);
   return {
     ok: true,
     project_id: projectId,
@@ -92,6 +104,6 @@ export async function executePrMetricsManagementCommand(
     settings: updated.health,
     nightly_workflows: updated.nightly_workflows,
     snapshot: await getRepositoryDeliverySnapshot(store, projectId, { window: '7d' }),
-    console_path: `#/projects/${projectId}/overview/delivery`,
+    ...target,
   } as unknown as Json;
 }

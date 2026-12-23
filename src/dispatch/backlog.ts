@@ -19,8 +19,6 @@ export interface DispatchBacklogSnapshot {
   checked_at: string;
   pending_count: number;
   due_pending_count: number;
-  pending_subscription_check: number;
-  pending_core: number;
   dispatching_count: number;
   oldest_pending_at: string | null;
   oldest_pending_age_ms: number;
@@ -92,7 +90,7 @@ function formatAlertText(
   const lines = [
     header,
     `触发条件：${describeReasons(reasons, pendingThreshold, ageThresholdMs)}`,
-    `当前队列：待处理 ${snapshot.pending_count} 条（已到期 ${snapshot.due_pending_count} 条；常规事件 ${snapshot.pending_core} 条，subscription.check ${snapshot.pending_subscription_check} 条），处理中 ${snapshot.dispatching_count} 条`,
+    `当前队列：待处理 ${snapshot.pending_count} 条（已到期 ${snapshot.due_pending_count} 条），处理中 ${snapshot.dispatching_count} 条`,
     snapshot.oldest_pending_at
       ? `最老待处理事件滞留：${formatMinutes(snapshot.oldest_pending_age_ms)} 分钟（创建于 ${snapshot.oldest_pending_at}）`
       : '最老待处理事件滞留：0.0 分钟',
@@ -224,20 +222,17 @@ export class DispatchBacklogMonitor {
     const [summary] = await this.store.pg.sql<{
       pending_count: number;
       due_pending_count: number;
-      pending_subscription_check: number;
       dispatching_count: number;
       oldest_pending_at: string | null;
     }[]>`SELECT
         count(*) FILTER (WHERE state = 'pending')::int AS pending_count,
         count(*) FILTER (WHERE state = 'pending' AND next_run_at <= ${nowMs})::int AS due_pending_count,
-        count(*) FILTER (WHERE state = 'pending' AND type = 'subscription.check')::int AS pending_subscription_check,
         count(*) FILTER (WHERE state = 'dispatching')::int AS dispatching_count,
         min(created_at) FILTER (WHERE state = 'pending') AS oldest_pending_at
       FROM dispatch_events
       WHERE state IN ('pending', 'dispatching')`;
     const pendingCount = Number(summary?.pending_count ?? 0);
     const duePendingCount = Number(summary?.due_pending_count ?? 0);
-    const pendingSubCheck = Number(summary?.pending_subscription_check ?? 0);
     const dispatchingCount = Number(summary?.dispatching_count ?? 0);
     const oldestPendingAt = summary?.oldest_pending_at ? String(summary.oldest_pending_at) : null;
     const oldestPendingMs = oldestPendingAt ? Date.parse(oldestPendingAt) : NaN;
@@ -275,8 +270,6 @@ export class DispatchBacklogMonitor {
       checked_at: nowIso,
       pending_count: pendingCount,
       due_pending_count: duePendingCount,
-      pending_subscription_check: pendingSubCheck,
-      pending_core: Math.max(0, pendingCount - pendingSubCheck),
       dispatching_count: dispatchingCount,
       oldest_pending_at: oldestPendingAt,
       oldest_pending_age_ms: oldestPendingAgeMs,
@@ -294,7 +287,7 @@ export class DispatchBacklogMonitor {
       this.alertCount = 1;
       this.log(
         'warn',
-        `[dispatch-backlog] alert (${this.incidentId}): reasons=${reasons.join(',')} pending=${pendingCount} (due=${duePendingCount}, core=${snapshot.pending_core}, sub_check=${pendingSubCheck}) dispatching=${dispatchingCount} oldest_age_min=${formatMinutes(oldestPendingAgeMs)}`,
+        `[dispatch-backlog] alert (${this.incidentId}): reasons=${reasons.join(',')} pending=${pendingCount} (due=${duePendingCount}) dispatching=${dispatchingCount} oldest_age_min=${formatMinutes(oldestPendingAgeMs)}`,
       );
       try { this.store.audit('system', 'dispatch.backlog.alert', `${this.incidentId}:${reasons.join(',')}`); } catch {}
       await this.emit({
@@ -315,7 +308,7 @@ export class DispatchBacklogMonitor {
         this.alertCount += 1;
         this.log(
           'warn',
-          `[dispatch-backlog] reminder #${this.alertCount} (${this.incidentId}): reasons=${reasons.join(',')} pending=${pendingCount} (due=${duePendingCount}, core=${snapshot.pending_core}, sub_check=${pendingSubCheck}) dispatching=${dispatchingCount} oldest_age_min=${formatMinutes(oldestPendingAgeMs)}`,
+          `[dispatch-backlog] reminder #${this.alertCount} (${this.incidentId}): reasons=${reasons.join(',')} pending=${pendingCount} (due=${duePendingCount}) dispatching=${dispatchingCount} oldest_age_min=${formatMinutes(oldestPendingAgeMs)}`,
         );
         try { this.store.audit('system', 'dispatch.backlog.alert', `${this.incidentId}:reminder-${this.alertCount}`); } catch {}
         await this.emit({

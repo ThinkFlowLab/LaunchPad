@@ -85,6 +85,9 @@ function normalizeProjectHash(hash = location.hash) {
   const [, id, section, item] = match;
   if (!section) return null;
   const params = new URLSearchParams(query);
+  if (section === 'overview' && (item === 'delivery' || item === 'ops')) {
+    return { hash: `#/projects/${id}/overview` };
+  }
   if (section === 'notes') return { hash: `#/projects/${id}/knowledge` + (query ? '?' + query : '') };
   if (section === 'triggers') return { hash: `#/projects/${id}/basic`, focus: 'project-events' };
   if (section === 'secrets') return { hash: `#/projects/${id}/machine?tab=secrets` };

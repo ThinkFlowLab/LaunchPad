@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { openStore, seed } from '../../../fixtures/store.mjs';
 import { TaskCommands } from '../../../../dist/tasks/commands.js';
-import { resumeExpiredEventSubscriptions, resolveSubscriptionsByManager, taskEventSubscriptionsDetail } from '../../../../dist/tasks/event-subscriptions.js';
+import { matchWebhookSubscriptions, resumeExpiredEventSubscriptions, taskEventSubscriptionsDetail } from '../../../../dist/tasks/event-subscriptions.js';
 
 // The wakeup reuses the event-subscription wake path: a timer is a subscription with no event filter. These tests pin
 // the two things a person relies on — the task only resumes at the arranged time, and cancelling puts it back where it
@@ -142,12 +142,18 @@ test('a webhook that resumes the task withdraws the pending timer instead of lea
   await post(f, '/api/tasks/t1/wakeup', { in_seconds: 3600 });
   await addWebhookSubscription(f, 'sub-pr', ['pull_request']);
 
-  const woke = await resolveSubscriptionsByManager(f.s, 't1', {
-    id: 'd1', type: 'pull_request.review_submitted', source: 'github',
-    facts: JSON.stringify({ event: 'pull_request' }), summary: 'PR 收到评审', delivery_id: null,
-  }, '评审已到达，提前继续');
+  const res = await matchWebhookSubscriptions(
+    f.s,
+    'r',
+    'pull_request',
+    {
+      action: 'synchronize',
+      pull_request: { number: 42, title: 'PR #42', state: 'open', head: { sha: 'a'.repeat(40), ref: 'feat/42' }, base: { ref: 'main' } },
+    },
+    'd1',
+  );
 
-  assert.equal(woke, true);
+  assert.deepEqual(res.tasksWoken, ['t1']);
   assert.equal((await row(f.s, 't1')).status, 'queued', 'the webhook resumes the task now');
   const [timer] = await wakeups(f, 't1');
   assert.equal(timer.state, 'cancelled');

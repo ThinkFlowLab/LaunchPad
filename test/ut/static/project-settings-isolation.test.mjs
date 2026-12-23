@@ -32,6 +32,9 @@ test('normalizeProjectHash redirects all retired project settings routes (includ
   };
 
   assert.deepEqual(norm('#/projects/101/notes'), { hash: '#/projects/101/knowledge' });
+  assert.deepEqual(norm('#/projects/101/overview/delivery'), { hash: '#/projects/101/overview' });
+  assert.deepEqual(norm('#/projects/101/overview/delivery?window=30d&metric=ci_first_pass'), { hash: '#/projects/101/overview' });
+  assert.deepEqual(norm('#/projects/101/overview/ops'), { hash: '#/projects/101/overview' });
   assert.deepEqual(norm('#/projects/101/triggers'), { hash: '#/projects/101/basic', focus: 'project-events' });
   assert.deepEqual(norm('#/projects/101/secrets'), { hash: '#/projects/101/machine?tab=secrets' });
   assert.deepEqual(norm('#/projects/101/board'), { hash: '#/projects/101/integrations?tab=board' });

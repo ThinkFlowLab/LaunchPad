@@ -65,11 +65,12 @@ test('#572 #1027 可用模板创建项目定时任务和失败时通知，没有
     await expect(page.getByRole('checkbox', { name: 'CI 恢复', exact: true })).not.toBeChecked();
     await page.getByRole('button', { name: '保存事件订阅', exact: true }).click();
     await expect(page.getByText('事件订阅已保存', { exact: true })).toBeVisible();
-    const [sub] = await f.h.store.pg.sql`SELECT spec FROM notification_subscriptions`;
-    const subSpec = typeof sub.spec === 'string' ? JSON.parse(sub.spec) : sub.spec;
-    expect(subSpec.name).toBe('失败时通知');
-    expect(subSpec.events).toEqual(expect.arrayContaining(['task.failed', 'ci.failed']));
-    expect(subSpec.events).not.toContain('ci.recovered');
+    const [sub] = await f.h.store.pg.sql`SELECT name, delivery_mode, events FROM channel_event_subscriptions`;
+    const subEvents = typeof sub.events === 'string' ? JSON.parse(sub.events) : sub.events;
+    expect(sub.name).toBe('失败时通知');
+    expect(sub.delivery_mode).toBe('direct_template');
+    expect(subEvents).toEqual(expect.arrayContaining(['task.failed', 'ci.failed']));
+    expect(subEvents).not.toContain('ci.recovered');
 
     await scheduleButton(page,'定时任务').click();
     await scheduleButton(page,'新建计划').click();

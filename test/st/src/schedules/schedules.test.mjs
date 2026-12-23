@@ -821,7 +821,8 @@ test('subscription preview uses the same quiet-hour parser across a DST fold and
   f.advance(Date.parse('2026-11-01T05:55:00Z') - f.now());
   const spec = { name:'静默窗口',destination_id:f.destination,events:['task.failed'],projects:['101'],aggregate_ms:600000,timezone:'America/New_York',quiet_start:'01:00',quiet_end:'02:00',enabled:true };
   const counts = async () => ({
-    ...Object.fromEntries(['notification_subscriptions','notification_outbox','schedule_occurrences','schedule_audit','management_commands'].map(table=>[table,copyGet(f.h.store, `SELECT count(*) n FROM ${table}`).n])),
+    ...Object.fromEntries(['notification_outbox','schedule_occurrences','schedule_audit','management_commands'].map(table=>[table,copyGet(f.h.store, `SELECT count(*) n FROM ${table}`).n])),
+    channel_event_subscriptions: Number((await f.h.store.pg.sql`SELECT count(*) AS n FROM channel_event_subscriptions`)[0].n),
     channel_event_feed: Number((await f.h.store.pg.sql`SELECT count(*) AS n FROM channel_event_feed`)[0].n),
   });
   const before = await counts(), preview = await query(f,'preview_subscription',{subscription:spec});
@@ -848,7 +849,7 @@ test('subscription preview preserves save validation, project authority and owne
   assert.equal((await denied.client('/api/management/query','POST',{operation:'preview_subscription',target,arguments:{subscription:spec}})).status,403);
   await seed(f.h.store, "UPDATE channel_outbox SET state='blocked' WHERE id=?",f.destination);
   const invalid = await f.admin('/api/management/query','POST',{operation:'preview_subscription',target,arguments:{subscription:spec}});
-  assert.equal(invalid.status,403); assert.equal(copyGet(f.h.store, 'SELECT count(*) n FROM notification_subscriptions').n,1);
+  assert.equal(invalid.status,403); assert.equal(Number((await f.h.store.pg.sql`SELECT count(*) AS n FROM channel_event_subscriptions`)[0].n),1);
   assert.equal(copyGet(f.h.store, 'SELECT count(*) n FROM notification_outbox').n,0);
 });
 
@@ -858,7 +859,7 @@ test('subscription preview authorizes a chosen private chat without registering 
   const registered = async () => (await channelGet(f.h.store, "SELECT count(*) n FROM channel_outbox WHERE state='registered'")).n;
   const before = (await registered()), preview = await query(f,'preview_subscription',{subscription:spec});
   assert.equal(preview.destination.id,spec.destination_id); assert.equal(preview.destination.type,'p2p'); assert.equal(preview.destination.chat_id,chat.chat_id);
-  assert.equal((await registered()),before); assert.equal(copyGet(f.h.store, 'SELECT count(*) n FROM notification_subscriptions').n,0);
+  assert.equal((await registered()),before); assert.equal(Number((await f.h.store.pg.sql`SELECT count(*) AS n FROM channel_event_subscriptions`)[0].n),0);
   const saved = await command(f,'notification.register',{subscription:spec}); assert.equal(saved.value.state,'succeeded');
   const subscription = saved.value.result.subscription; assert.ok(!subscription.spec.destination_id.startsWith('chat:')); assert.equal((await registered()),before+1);
   await query(f,'preview_subscription',{subscription:{...spec,destination_id:subscription.spec.destination_id}}); assert.equal((await registered()),before+1);
@@ -874,7 +875,7 @@ test('subscription group previews stop after binding revocation and create no de
   const before = (await registered()), preview = await query(f,'preview_subscription',{subscription:spec}); assert.equal(preview.destination.type,'group'); assert.equal((await registered()),before);
   await seed(f.h.store, 'UPDATE channel_service_bindings SET enabled=0,revision=revision+1 WHERE chat_id=?',chat.id);
   const denied = await f.admin('/api/management/query','POST',{operation:'preview_subscription',target,arguments:{subscription:spec}});
-  assert.equal(denied.status,403); assert.equal(denied.value.error,'schedule_destination_unavailable'); assert.equal((await registered()),before); assert.equal(copyGet(f.h.store, 'SELECT count(*) n FROM notification_subscriptions').n,0);
+  assert.equal(denied.status,403); assert.equal(denied.value.error,'schedule_destination_unavailable'); assert.equal((await registered()),before); assert.equal(Number((await f.h.store.pg.sql`SELECT count(*) AS n FROM channel_event_subscriptions`)[0].n),0);
 });
 
 test('scheduled check contract criteria name Issue writes for file_issues true, false, and unset (#905)', async t => {

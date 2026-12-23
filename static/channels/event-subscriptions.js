@@ -11,6 +11,12 @@ const eventDeliveryStates = {
   silent: ['助手判定静默', ''],
   suppressed: ['已抑制', 'warning'],
   failed: ['处理失败', 'danger'],
+  sending: ['发送中', 'info'],
+  sent: ['已发送', 'success'],
+  retry: ['待重试', 'warning'],
+  unknown: ['结果未知（需核对）', 'warning'],
+  dead: ['重试耗尽', 'danger'],
+  blocked: ['已阻断', 'warning'],
 };
 const eventSubFallbackCatalog = [
   { type: 'issue.opened', category: 'github', label: 'Issue 新建' },
@@ -29,12 +35,19 @@ const eventSubFallbackCatalog = [
   { type: 'task.completed', category: 'platform', label: '平台任务完成' },
   { type: 'review.published', category: 'platform', label: 'AI 检视已发布' },
   { type: 'board_data.uploaded', category: 'platform', label: '看板数据已上传' },
+  { type: 'task.failed', category: 'platform', label: '任务失败', alert: true },
+  { type: 'ci.failed', category: 'platform', label: 'CI 失败', alert: true },
+  { type: 'ci.recovered', category: 'platform', label: 'CI 恢复', alert: true },
+  { type: 'approval.tightened', category: 'platform', label: '审批门禁收紧', alert: true },
+  { type: 'review.pruning.suggested', category: 'platform', label: '检视规则裁剪建议', alert: true },
+  { type: 'review.hotspot.concurrency', category: 'platform', label: '热点目录并发预警', alert: true },
 ];
 const eventSubErrors = {
   channel_event_subscription_forbidden: '只有私聊的本人，或能管理该群聊助手的人可以管理这里的事件订阅。',
   channel_event_subscription_not_found: '找不到这条事件订阅，请刷新本页后重试。',
   channel_event_subscription_revision_conflict: '事件订阅已被其他操作修改，请刷新本页后重试。',
   channel_event_subscription_limit_exceeded: '当前会话的事件订阅数量已达上限（30 条），请先清理不再需要的订阅。',
+  channel_event_delivery_mode_invalid: '投递模式仅支持直发通知（direct_template）或助手分析汇报（assistant_readonly）。',
   channel_event_projects_required: '请至少显式勾选一个可访问的项目（不支持通配符）。',
   channel_event_project_invalid: '所选项目格式无效，请重新勾选。',
   channel_event_project_wildcard_forbidden: '不支持通配符订阅，请显式选择具体项目。',
@@ -59,6 +72,9 @@ const eventSubErrors = {
   subscription_inactive: '订阅已暂停',
   subscription_updated: '订阅条件已变更，旧待处理事件已失效',
   subscription_deleted: '订阅已删除',
+  subscription_revoked_or_changed: '订阅已变更或停用，旧待发通知已阻断',
+  notification_timeout: '发送超时，送达结果未知（已停止自动重发）',
+  notification_result_unknown: '发送结果未知（已停止自动重发，请核对后在项目发送记录人工补发）',
   authority_revoked: '项目权限或会话授权已变化，订阅已自动暂停',
   connector_deleted: '飞书应用连接已删除',
   user_paused: '已手动暂停',
@@ -230,7 +246,7 @@ async function channelEventSubscriptions(chatId) {
 
   const load = async () => {
     box.replaceChildren(
-      note('订阅 GitHub 与 LaunchPad 平台事件：先经基础结构化粗筛，可选运行独立 QuickJS WASM 筛选脚本（四态 ignore/match/unknown/error，零 LLM 成本拦截噪声），命中或未知/报错后统一在强制只读模式下唤醒本会话助手分析汇报或保持静默。'),
+      note('统一飞书事件订阅（支持 22 种 GitHub 与平台事件，与项目「飞书通知」共用单一数据源）：可选择「直发通知 · 0 AI 成本」（固定中文模板、支持免打扰双时钟、同故障聚合与恢复关联及未知态人工补发）或「助手分析汇报」（严格只读模式唤醒本会话助手整理汇报或静默）；两种模式均支持 Stage 1 过滤、QuickJS WASM 筛选脚本与近 7 天零 LLM 成本试跑。'),
     );
     let data;
     try {
@@ -258,11 +274,17 @@ async function channelEventSubscriptions(chatId) {
       row.setAttribute('aria-label', '事件订阅 ' + s.name);
       row.dataset.subscriptionId = s.id;
 
+      const isDirect = s.delivery_mode === 'direct_template';
       const titleRow = element('div', '', 'feishu-row-title');
       titleRow.append(
         element('strong', `${eventSubStates[s.state] || s.state} · ${s.name}`),
         element('span', eventSubStates[s.state] || s.state, 'feishu-binding-badge ' + (s.state === 'active' ? 'feishu-binding-badge-success' : 'feishu-binding-badge-muted')),
-        element('span', '只读唤醒', 'feishu-binding-badge feishu-binding-badge-info'),
+        ...(isDirect
+          ? [element('span', '直发通知 · 0 AI 成本', 'feishu-binding-badge feishu-binding-badge-success')]
+          : [
+              element('span', '助手分析汇报', 'feishu-binding-badge feishu-binding-badge-info'),
+              element('span', '只读唤醒', 'feishu-binding-badge feishu-binding-badge-info'),
+            ]),
       );
       if (s.has_filter_script || s.filter_script) {
         titleRow.append(element('span', '筛选脚本', 'feishu-binding-badge feishu-binding-badge-warning'));
@@ -297,7 +319,9 @@ async function channelEventSubscriptions(chatId) {
       if (s.reason) guardrailParts.push('原因：' + eventSubError(s.reason));
       row.append(note(guardrailParts.join(' · ')));
 
-      row.append(element('p', '处理提示词：' + s.prompt));
+      if (!isDirect && s.prompt) {
+        row.append(element('p', '处理提示词：' + s.prompt));
+      }
       if (s.filter_script) {
         row.append(note(`筛选脚本：已配置（${eventSubUtf8Bytes(s.filter_script)} B / ${EVENT_SUB_SCRIPT_MAX_BYTES} B）`));
       }
@@ -346,6 +370,13 @@ async function channelEventSubscriptions(chatId) {
               titleLine.append(item.html_url ? channelLink(item.html_url, String(titleText)) : element('span', String(titleText)));
               entry.append(titleLine);
             }
+            if (item.incident) {
+              const incParts = [`关联：${item.incident}`];
+              if (item.parent_id) incParts.push(`恢复关联原通知 ${item.parent_id}`);
+              if (item.profile_deferred_until > 0) incParts.push(`个人免打扰顺延至 ${scheduleTime(item.profile_deferred_until, s.timezone)}`);
+              if (item.policy_deferred_until > 0) incParts.push(`订阅静默顺延至 ${scheduleTime(item.policy_deferred_until, s.timezone)}`);
+              entry.append(note(incParts.join(' · ')));
+            }
             if (item.script_reason) {
               const lineHint = item.script_error_line != null ? `（第 ${item.script_error_line} 行）` : '';
               const codeHint = item.script_error_code ? ` [${item.script_error_code}]` : '';
@@ -386,6 +417,9 @@ async function channelEventSubscriptions(chatId) {
         await loadHistory();
       }, 'quiet');
       actions.append(historyBtn);
+      if (Array.isArray(s.project_ids) && s.project_ids.length === 1) {
+        actions.append(channelLink(`#/projects/${s.project_ids[0]}/schedules`, '项目视图', 'button-link quiet'));
+      }
 
       if (s.can_manage) {
         actions.append(
@@ -428,6 +462,16 @@ async function channelEventSubscriptions(chatId) {
     form.setAttribute('data-testid', 'channel-event-subscription-form');
     const title = element('strong', '新建事件订阅');
     title.setAttribute('data-testid', 'event-subscription-form-title');
+
+    const quickTemplates = element('div', '', 'channel-event-templates');
+    quickTemplates.setAttribute('data-testid', 'event-sub-templates');
+    form.append(quickTemplates);
+
+    const deliveryMode = channelSelect(form, '投递模式', 'event_sub_delivery_mode_' + chatId, [
+      ['assistant_readonly', '助手分析汇报（强制只读唤醒）'],
+      ['direct_template', '直发通知 · 0 AI 成本（固定模板直发、支持免打扰双时钟与恢复串联）'],
+    ], 'assistant_readonly');
+    deliveryMode.setAttribute('data-testid', 'event-sub-delivery-mode');
 
     const name = channelField(form, '订阅名称', 'event_sub_name_' + chatId);
     name.maxLength = 100;
@@ -480,7 +524,8 @@ async function channelEventSubscriptions(chatId) {
     prompt.rows = 4;
     prompt.maxLength = 8000;
     prompt.placeholder = '例如：汇总失败根因、关联 Issue/PR 链接；若仅为已知临时抖动且无需人工介入，请调用 stay_silent。';
-    form.append(field('助手处理提示词（强制只读唤醒）', prompt));
+    const promptWrap = field('助手处理提示词（强制只读唤醒）', prompt);
+    form.append(promptWrap);
 
     const scriptSection = element('div', '', 'channel-event-script-box');
     scriptSection.setAttribute('data-testid', 'event-sub-script-section');
@@ -785,7 +830,48 @@ async function channelEventSubscriptions(chatId) {
       return filters;
     };
 
+    const syncDeliveryModeUi = (resetDefaults = false) => {
+      const isDirect = deliveryMode.value === 'direct_template';
+      promptWrap.hidden = isDirect;
+      aggregateSec.max = isDirect ? '86400' : '3600';
+      maxTriggers.max = isDirect ? '500' : '100';
+      if (resetDefaults) {
+        if (isDirect && maxTriggers.value === '20') maxTriggers.value = '100';
+        if (!isDirect && maxTriggers.value === '100') maxTriggers.value = '20';
+      }
+    };
+    deliveryMode.addEventListener('change', () => syncDeliveryModeUi(true));
+    syncDeliveryModeUi(false);
+
+    quickTemplates.append(
+      button('套用：CI/任务失败直发告警', () => {
+        deliveryMode.value = 'direct_template';
+        name.value = 'CI/任务失败直发告警';
+        prompt.value = '';
+        const wanted = new Set(['task.failed', 'ci.failed', 'ci.recovered']);
+        for (const e of eventChecks) e.input.checked = wanted.has(e.type);
+        if (projectChecks.length && !selectedProjects().length) projectChecks[0].input.checked = true;
+        aggregateSec.value = '60';
+        maxTriggers.value = '100';
+        syncDeliveryModeUi(false);
+        if (schemaDetails.open) void renderEventSchemas();
+      }, 'quiet'),
+      button('套用：关键 PR/CI 助手汇报', () => {
+        deliveryMode.value = 'assistant_readonly';
+        name.value = '关键 PR/CI 助手汇报';
+        prompt.value = '汇总关键工作流失败根因、重要 PR 合入或待人工处理任务链接；无须介入时调用 stay_silent。';
+        const wanted = new Set(['workflow_run.completed', 'pull_request.merged', 'task.needs_human']);
+        for (const e of eventChecks) e.input.checked = wanted.has(e.type);
+        if (projectChecks.length && !selectedProjects().length) projectChecks[0].input.checked = true;
+        aggregateSec.value = '120';
+        maxTriggers.value = '20';
+        syncDeliveryModeUi(false);
+        if (schemaDetails.open) void renderEventSchemas();
+      }, 'quiet'),
+    );
+
     const buildTimingAndBudgets = () => {
+      const isDirect = deliveryMode.value === 'direct_template';
       const aggRaw = aggregateSec.value.trim();
       const coolRaw = cooldownSec.value.trim();
       const qs = quietStart.value.trim();
@@ -797,16 +883,18 @@ async function channelEventSubscriptions(chatId) {
         quiet_start: qs || null,
         quiet_end: qe || null,
         quiet_policy: quietPolicy.value || 'defer',
-        max_triggers_per_day: Number(maxTriggers.value || 20),
+        max_triggers_per_day: Number(maxTriggers.value || (isDirect ? 100 : 20)),
         max_script_error_escalations_per_day: Number(maxScriptErrors.value || 5),
       };
     };
 
     const buildSpec = () => {
+      const mode = deliveryMode.value === 'direct_template' ? 'direct_template' : 'assistant_readonly';
       const fs = String(filterScript.value || '').trim();
       return {
         name: String(name.value || '').trim(),
-        prompt: String(prompt.value || '').trim(),
+        delivery_mode: mode,
+        ...(mode === 'assistant_readonly' ? { prompt: String(prompt.value || '').trim() } : { prompt: '' }),
         filter_script: fs ? String(filterScript.value) : null,
         projects: selectedProjects(),
         events: selectedEvents(),
@@ -820,6 +908,7 @@ async function channelEventSubscriptions(chatId) {
       editing = null;
       title.textContent = '新建事件订阅';
       cancelBtn.hidden = true;
+      deliveryMode.value = 'assistant_readonly';
       name.value = '';
       prompt.value = '';
       filterScript.value = '';
@@ -839,6 +928,7 @@ async function channelEventSubscriptions(chatId) {
       quietEnd.value = '';
       quietPolicy.value = 'defer';
       enabledWrap.querySelector('input').checked = true;
+      syncDeliveryModeUi(false);
       status.textContent = '';
       previewBox.hidden = true;
       previewBox.replaceChildren();
@@ -848,6 +938,7 @@ async function channelEventSubscriptions(chatId) {
       editing = s;
       title.textContent = '编辑事件订阅「' + s.name + '」';
       cancelBtn.hidden = false;
+      deliveryMode.value = s.delivery_mode === 'direct_template' ? 'direct_template' : 'assistant_readonly';
       name.value = s.name || '';
       prompt.value = s.prompt || '';
       filterScript.value = s.filter_script || '';
@@ -884,14 +975,15 @@ async function channelEventSubscriptions(chatId) {
       zone.value = s.timezone || 'Asia/Shanghai';
       aggregateSec.value = String(Math.round(Number(s.aggregate_ms || 0) / 1000));
       cooldownSec.value = String(Math.round(Number(s.cooldown_ms || 0) / 1000));
-      maxTriggers.value = String(s.max_triggers_per_day ?? 20);
+      maxTriggers.value = String(s.max_triggers_per_day ?? (s.delivery_mode === 'direct_template' ? 100 : 20));
       quietStart.value = s.quiet_start || '';
       quietEnd.value = s.quiet_end || '';
       quietPolicy.value = s.quiet_policy === 'drop' ? 'drop' : 'defer';
-      if (s.aggregate_ms || s.cooldown_ms || s.quiet_start || s.max_triggers_per_day !== 20 || (s.timezone && s.timezone !== 'Asia/Shanghai')) {
+      if (s.aggregate_ms || s.cooldown_ms || s.quiet_start || (s.delivery_mode !== 'direct_template' && s.max_triggers_per_day !== 20) || (s.timezone && s.timezone !== 'Asia/Shanghai')) {
         guardrailDetails.open = true;
       }
       enabledWrap.querySelector('input').checked = s.state !== 'paused';
+      syncDeliveryModeUi(false);
       if (schemaDetails.open) void renderEventSchemas();
       status.textContent = '';
       previewBox.hidden = true;
@@ -911,6 +1003,7 @@ async function channelEventSubscriptions(chatId) {
       try {
         const fs = String(filterScript.value || '').trim();
         const result = await api('/api/channels/chats/' + chatId + '/event-subscriptions/preview', 'POST', {
+          delivery_mode: deliveryMode.value === 'direct_template' ? 'direct_template' : 'assistant_readonly',
           projects,
           events,
           filters: buildFilters(),
@@ -978,6 +1071,13 @@ async function channelEventSubscriptions(chatId) {
               const titleLine = element('div', '', 'channel-event-history-title');
               titleLine.append(item.html_url ? channelLink(item.html_url, String(titleText)) : element('span', String(titleText)));
               entry.append(titleLine);
+            }
+            if (item.incident) {
+              const incParts = [`关联：${item.incident}`];
+              if (item.parent_id) incParts.push(`恢复关联原通知 ${item.parent_id}`);
+              if (item.profile_deferred_until > 0) incParts.push(`个人免打扰顺延至 ${scheduleTime(item.profile_deferred_until, s.timezone)}`);
+              if (item.policy_deferred_until > 0) incParts.push(`订阅静默顺延至 ${scheduleTime(item.policy_deferred_until, s.timezone)}`);
+              entry.append(note(incParts.join(' · ')));
             }
             if (item.script_reason) {
               const lineHint = item.script_error_line != null ? `（第 ${item.script_error_line} 行）` : '';

@@ -17,23 +17,25 @@ function loadFn(src, names) {
   return ctx.__exports;
 }
 
-test('parseWorkbenchRoute maps 4 primary tabs, preserves legacy overview subroutes, and drops retired overview/roles redirect', () => {
+test('parseWorkbenchRoute maps 3 primary tabs, redirects retired overview/delivery and overview/ops, and preserves legacy subroutes', () => {
   const { parseWorkbenchRoute, roleCapacityMeta } = loadFn(workspaceSrc, ['parseWorkbenchRoute', 'roleCapacityMeta']);
   const { normalizeProjectHash } = loadFn(projectSrc, ['normalizeProjectHash']);
 
   const parse = item => structuredClone(parseWorkbenchRoute(item));
 
-  // Default & 4 primary tabs (Role Pool lives directly at AI 团队 -> 角色池)
+  // Default & 3 primary tabs (Role Pool lives in AI 团队 -> 角色池; delivery metrics live on public board & #/efficiency)
   assert.deepEqual(parse(''), { view: 'workbench', subview: null, group: 'all', offset: 0 });
   assert.deepEqual(parse(undefined), { view: 'workbench', subview: null, group: 'all', offset: 0 });
   assert.deepEqual(parse('workbench'), { view: 'workbench', subview: null, group: 'all', offset: 0 });
   assert.equal(parse('roles'), null);
   assert.deepEqual(parse('objects'), { view: 'objects', subview: 'issues', group: 'all', offset: 0 });
-  assert.deepEqual(parse('delivery'), { view: 'delivery', subview: null, group: 'all', offset: 0 });
+  assert.deepEqual(parse('delivery'), { view: 'workbench', subview: null, group: 'all', offset: 0 });
   assert.deepEqual(parse('health'), { view: 'health', subview: null, group: 'all', offset: 0 });
 
-  // Legacy overview/roles redirect is removed (no compatibility shim kept).
+  // Legacy overview/roles redirect is removed; retired overview/delivery and overview/ops redirect to project overview.
   assert.equal(normalizeProjectHash('#/projects/101/overview/roles'), null);
+  assert.deepEqual(structuredClone(normalizeProjectHash('#/projects/101/overview/delivery?window=30d&metric=ci_first_pass')), { hash: '#/projects/101/overview' });
+  assert.deepEqual(structuredClone(normalizeProjectHash('#/projects/101/overview/ops')), { hash: '#/projects/101/overview' });
 
   // Shared role capacity formatter used by Role Pool split view
   assert.equal(roleCapacityMeta({ enabled: false, limit: 1, running: [], ready: [] }, 3).text, '已停用');
@@ -44,7 +46,7 @@ test('parseWorkbenchRoute maps 4 primary tabs, preserves legacy overview subrout
 
   // Legacy route compatibility
   assert.deepEqual(parse('summary'), { view: 'health', subview: null, group: 'all', offset: 0 });
-  assert.deepEqual(parse('ops'), { view: 'delivery', subview: null, group: 'all', offset: 0 });
+  assert.deepEqual(parse('ops'), { view: 'workbench', subview: null, group: 'all', offset: 0 });
   assert.deepEqual(parse('issues'), { view: 'objects', subview: 'issues', group: 'all', offset: 0 });
   assert.deepEqual(parse('issues.needs_human.20'), { view: 'objects', subview: 'issues', group: 'needs_human', offset: 20 });
   assert.deepEqual(parse('prs'), { view: 'objects', subview: 'prs', group: 'all', offset: 0 });

@@ -272,8 +272,6 @@ describe('storage-retention-labels', () => {
             snapshot: {
               pending_count: 612,
               due_pending_count: 600,
-              pending_core: 112,
-              pending_subscription_check: 500,
               dispatching_count: 4,
               oldest_pending_age_ms: 14.5 * 60_000,
               top_repositories: [{ repository_id: '101', repository_name: 'org/alpha', pending_count: 550 }],

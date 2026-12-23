@@ -381,7 +381,8 @@ const subscriptionStates = {
 };
 const subscriptionWakeLabels = {
   webhook_matched: 'Webhook 直接命中',
-  manager_assigned: 'Manager 兜底关联',
+  webhook_script_matched: '筛选脚本确定性命中',
+  manager_assigned: 'Manager 历史关联',
   timeout: '到达超时时间自动唤醒',
   scheduled: '定时唤醒到点',
   task_resumed: '任务已提前恢复，定时取消',
@@ -408,6 +409,18 @@ function formatSubscriptionHints(hints) {
     parts.push(`${key}=${String(val)}`);
   }
   return parts.length ? parts.join(' · ') : null;
+}
+function formatSubscriptionFilterError(raw) {
+  if (!raw || typeof raw !== 'string') return null;
+  try {
+    const diag = JSON.parse(raw);
+    if (diag && typeof diag === 'object' && diag.decision) {
+      const parts = [diag.decision === 'error' ? '脚本错误' : '返回 unknown', diag.error_code || null, diag.line ? `第 ${diag.line} 行` : null].filter(Boolean);
+      const countText = diag.occurrences > 1 ? `（累计 ${diag.occurrences} 次）` : '';
+      return `${parts.join(' · ')}：${diag.reason || ''}${countText}`;
+    }
+  } catch {}
+  return raw.slice(0, 200);
 }
 function taskSubscriptionsCard(task, subscriptions, canManage) {
   const section = card('事件订阅');
@@ -436,9 +449,12 @@ function taskSubscriptionsCard(task, subscriptions, canManage) {
     const wakeText = sub.wake_reason
       ? (own(subscriptionWakeLabels, sub.wake_reason) || sub.wake_reason) + (sub.matched_event ? `（${sub.matched_event}）` : '')
       : null;
+    const filterErrorText = formatSubscriptionFilterError(sub.last_filter_error);
     item.append(
       facts([
-        ['匹配线索', timer ? '到点自动继续，不等待仓库事件' : (hintText || '未限定过滤字段（按仓库事件或 Manager 兜底）')],
+        ['匹配线索', timer ? '到点自动继续，不等待仓库事件' : (hintText || (sub.filter_script ? '通过 QuickJS 筛选脚本确定性匹配' : '按所选仓库事件匹配'))],
+        ['筛选脚本', sub.filter_script ? `已配置（${sub.filter_script.length} 字符，QuickJS 沙箱）` : null],
+        ['最近脚本诊断', filterErrorText],
         ['备注说明', sub.note || null],
         [timer ? '唤醒时间' : '超时唤醒', timeoutIso ? timestamp(timeoutIso) : null],
         ['处理结果', wakeText],

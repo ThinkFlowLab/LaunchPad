@@ -16,8 +16,7 @@ import { recordCheckWebhook } from '../tasks/external-links.js';
 import { recordPullRequestLinks } from '../board/pull-request-links.js';
 import { collectPrMetricsWebhook } from '../pr-metrics/collector.js';
 import { covers, projectCeiling } from '../projects/ceiling.js';
-import { matchWebhookSubscriptions, shouldFallbackWebhookToManager, subscriptionFallbackConfig } from '../tasks/event-subscriptions.js';
-import { queueSubscriptionFallbackEvent } from '../dispatch/store.js';
+import { matchWebhookSubscriptions } from '../tasks/event-subscriptions.js';
 import { readDeliveryBody } from '../storage/webhook-bodies.js';
 import { readDelivery } from '../storage/repo/event-intake.js';
 import type { Queryable } from '../db/database.js';
@@ -135,10 +134,10 @@ export async function processWebhookDelivery(
       enrich: Boolean(policy?.enabled),
     });
 
-    const subNow = subscriptionFallbackConfig().now?.() ?? (options.now ? nowMs : undefined);
+    const subNow = options.now ? nowMs : undefined;
     const subscriptionMatch = policy?.enabled
       ? await matchWebhookSubscriptions(store, ownerId, item.event, payload, item.delivery_record_id, subNow, { normalized })
-      : { matched: [], tasksWoken: [] };
+      : { matched: [], tasksWoken: [], scriptMatched: [], diagnosticsRecorded: 0 };
     if (subscriptionMatch.matched.length) {
       Object.assign(tasks, {
         subscriptions_matched: subscriptionMatch.matched.length,
@@ -176,16 +175,6 @@ export async function processWebhookDelivery(
           ...(delegateMatch.cancelledRunIds.length ? { personal_delegates_cancelled: delegateMatch.cancelledRunIds.length } : {}),
         });
       }
-    }
-    if (
-      policy?.enabled
-      && !subscriptionMatch.matched.length
-      && await shouldFallbackWebhookToManager(store, ownerId, item.event, payload, subNow, { normalized })
-      && !(await store.pg.sql`SELECT 1 FROM dispatch_events WHERE repository_id=${ownerId} AND delivery_id=${item.delivery_record_id}
-        AND state='pending' LIMIT 1`).length
-    ) {
-      const fallbackQueued = await queueSubscriptionFallbackEvent(store, ownerId, item.event, payload, item.delivery_record_id, subNow, { normalized });
-      if (fallbackQueued) Object.assign(tasks, { subscription_fallback_queued: fallbackQueued });
     }
   }
   if (unclaimed(await inboxState(store.pg.sql))) return notProcessed;

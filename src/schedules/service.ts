@@ -18,6 +18,20 @@ import { traceEvent } from '../tasks/trace.js';
 import { updateTask } from '../tasks/repo/tasks.js';
 import { insertTaskLog } from '../storage/payloads.js';
 import { channelAll, channelGet } from '../channels/repo.js';
+import {
+  CHANNEL_EVENT_LIMITS,
+  CHANNEL_EVENT_METADATA,
+  CHANNEL_EVENT_TYPES,
+  type DeliveryMode,
+} from '../channels/event-catalog.js';
+import {
+  matchStage1,
+  normalizeOptionalFilterScript,
+  validateDeliveryMode,
+  validateFilters,
+  validateSubscriptionTimingAndBudgets,
+} from '../channels/event-filter.js';
+import { validateFilterScript } from '../events/sandbox.js';
 import { advanceEventFeedCursor, deleteEventFeedCursor, notificationSubscriptionConsumerId } from '../events/feed.js';
 
 // Actively running, queued, or engine-managed wait states that legitimately block a new scheduled occurrence as overlap.
@@ -39,13 +53,19 @@ export class ScheduleService {
   readonly handlers = new Map<string, TriggerHandler>();
   constructor(readonly store: Store, readonly management: ManagementService, readonly channels: ChannelService, readonly clock: () => number = Date.now) {
     for (const operation of Object.keys(schedulingCommands)) management.register(operation, {
-      execute: async (actor, command, key) => { await this.prepareIdentities(actor, command, key); await this.registerChosen(actor, command, key); return this.command(actor, command, key); },
+      execute: async (actor, command, key) => {
+        await this.prepareIdentities(actor, command, key);
+        await this.prepareSubscriptionScript(command);
+        await this.registerChosen(actor, command, key);
+        return this.command(actor, command, key);
+      },
       reconcile: async (actor, command, key) => {
         const [row] = await store.pg.sql`SELECT result FROM schedule_operations WHERE effect_key=${key} AND project_id=${command.target.project_id ?? null}`;
         // These effects are entirely local: absence of a committed effect receipt proves no write
         // committed. Re-entering the idempotent transaction is safe after checking its revision.
         if (row) return JSON.parse(row.result);
         await this.prepareIdentities(actor, command, key);
+        await this.prepareSubscriptionScript(command);
         await this.registerChosen(actor, command, key);
         return this.command(actor, command, key);
       },
@@ -98,6 +118,121 @@ export class ScheduleService {
       profileRecipientId = user && user.active ? String(user.id) : null;
     }
     return { row, event, profileRecipientId };
+  }
+  /**
+   * Resolves a direct-template destination directly from `channel_chats` (`chat:<chatId>`) for unified subscriptions
+   * created from conversation view or covering multiple projects without a single-project `channel_outbox` registration.
+   */
+  async resolveChatDestination(
+    chatId: string,
+    project: string,
+    ownerPrincipalId?: string | null,
+  ): Promise<{ row: Row; event: ChannelEvent; profileRecipientId: string | null }> {
+    const chat = await channelGet(this.store, "SELECT * FROM channel_chats WHERE id=? AND state='active'", chatId);
+    if (!chat) return fail(403, 'schedule_destination_unavailable');
+    const c = await this.channels.connectorNow(chat.connector_id);
+    this.channels.assertApplicationProject(chat, project);
+    const tenant = this.store.directory.project(project)?.tenant_id;
+    if (!tenant) return fail(403, 'schedule_destination_project_mismatch');
+    const base = {
+      provider: 'feishu' as const,
+      connector_id: String(c.id),
+      connector_revision: Number(c.revision ?? 0),
+      app_id: String(chat.app_id),
+      installation_tenant: String(chat.installation_tenant),
+      chat_id: String(chat.chat_id),
+      chat_type: String(chat.chat_type) as 'p2p' | 'group',
+      message_id: '',
+      event_id: '',
+      thread_id: '',
+      created_at: this.clock(),
+      kind: 'message' as const,
+      content: '',
+    };
+    if (chat.chat_type === 'group') {
+      const event: ChannelEvent = { ...base, actor_id: '', actor_tenant: '' };
+      await this.channels.groupDestination(event, project);
+      return { row: chat, event, profileRecipientId: null };
+    }
+    const owner = ownerPrincipalId
+      ? await channelGet(this.store, 'SELECT * FROM channel_personal_owners WHERE chat_id=? AND principal_id=?', chat.id, ownerPrincipalId)
+      : await channelGet(this.store, 'SELECT * FROM channel_personal_owners WHERE chat_id=?', chat.id);
+    if (!owner) return fail(403, 'schedule_destination_binding_revoked');
+    const recipient = resolvePrincipalActor(this.store, String(owner.principal_id), tenant, project, 'service');
+    authorize(recipient, 'tasks.read', { project_id: project });
+    const connectorKey = `${chat.connector_id}:${chat.app_id}`;
+    if (!this.store.directory.identities(recipient.principal_id).some(i =>
+      i.provider === 'feishu' && i.connector === connectorKey && i.external_tenant === owner.actor_tenant
+      && i.external_actor === owner.actor_id && i.status === 'active')) {
+      return fail(403, 'schedule_destination_binding_revoked');
+    }
+    const user = this.store.directory.userOfPrincipal(recipient.principal_id);
+    const profileRecipientId = user && user.active ? String(user.id) : null;
+    const event: ChannelEvent = { ...base, actor_id: String(owner.actor_id), actor_tenant: String(owner.actor_tenant) };
+    return { row: chat, event, profileRecipientId };
+  }
+  /** Resolves either a registered `channel_outbox` destination or a direct `chat:<id>` destination. */
+  async resolveDeliveryDestination(
+    destinationId: string,
+    project: string,
+    fallbackOwnerId?: string | null,
+  ): Promise<{ row: Row; event: ChannelEvent; profileRecipientId: string | null }> {
+    if (destinationId.startsWith('chat:')) {
+      return this.resolveChatDestination(destinationId.slice(5), project, fallbackOwnerId);
+    }
+    return this.destination(destinationId, project);
+  }
+  /** Resolves the underlying `channel_chats` row for either a registered `channel_outbox.id` or `chat:<id>`. */
+  async destinationChat(destinationId: string): Promise<Row> {
+    if (destinationId.startsWith('chat:')) {
+      const chat = await channelGet(this.store, 'SELECT * FROM channel_chats WHERE id=?', destinationId.slice(5));
+      if (!chat) return fail(403, 'schedule_destination_unavailable');
+      return chat;
+    }
+    const row = await channelGet(this.store, "SELECT * FROM channel_outbox WHERE id=? AND state='registered'", destinationId);
+    if (!row) return fail(403, 'schedule_destination_unavailable');
+    const payload = this.store.secrets.open(row.payload, 'channel-outbox:' + row.id);
+    const protection = (payload.protection ?? {}) as Json;
+    const event = (payload.event ?? {}) as Json;
+    const chat = (await channelGet(this.store, 'SELECT * FROM channel_chats WHERE id=?', String(protection.chat_id ?? '')))
+      ?? (await channelGet(
+        this.store,
+        'SELECT * FROM channel_chats WHERE app_id=? AND installation_tenant=? AND chat_id=?',
+        String(event.app_id ?? ''),
+        String(event.installation_tenant ?? ''),
+        String(event.chat_id ?? ''),
+      ));
+    if (!chat) return fail(403, 'schedule_destination_unavailable');
+    return chat;
+  }
+  /** Reads a subscription row from unified `channel_event_subscriptions` first, falling back to legacy `notification_subscriptions`. */
+  async findSubscriptionForDelivery(sql: Queryable, subscriptionId: string | null | undefined): Promise<Row | null> {
+    if (!subscriptionId) return null;
+    const [unified] = await sql`SELECT * FROM channel_event_subscriptions WHERE id=${subscriptionId}`;
+    if (unified) return unified;
+    const [legacy] = await sql`SELECT * FROM notification_subscriptions WHERE id=${subscriptionId}`;
+    return legacy ?? null;
+  }
+  /** Extracts quiet-hours policy (`timezone`, `quiet_start`, `quiet_end`) uniformly from unified or legacy subscription rows. */
+  extractQuietPolicy(subscription: Row | null | undefined): { timezone: string; quiet_start?: string; quiet_end?: string } | null {
+    if (!subscription) return null;
+    if ('delivery_mode' in subscription) {
+      return {
+        timezone: String(subscription.timezone || 'Asia/Shanghai'),
+        ...(subscription.quiet_start ? { quiet_start: String(subscription.quiet_start) } : {}),
+        ...(subscription.quiet_end ? { quiet_end: String(subscription.quiet_end) } : {}),
+      };
+    }
+    try {
+      const spec = JSON.parse(String(subscription.spec ?? '{}')) as SubscriptionSpec;
+      return {
+        timezone: String(spec.timezone || 'Asia/Shanghai'),
+        ...(spec.quiet_start ? { quiet_start: spec.quiet_start } : {}),
+        ...(spec.quiet_end ? { quiet_end: spec.quiet_end } : {}),
+      };
+    } catch {
+      return null;
+    }
   }
   private grants(actor: ActorContext, plan: Plan, project: string, existing?: Row): Row {
     const required = this.required(plan.workflow);
@@ -258,6 +393,23 @@ export class ScheduleService {
     if (!id.startsWith('chat:')) return id;
     if (!register) { if (!(await this.chatDestinations(actor, project)).some(d => d.id === id)) fail(403, 'schedule_destination_unavailable'); return id; }
     return await this.channels.registeredDestination(actor, id.slice(5), { project_id: project });
+  }
+  /** Validates any optional `filter_script` in QuickJS WASM sandbox strictly outside the DB command transaction. */
+  private async prepareSubscriptionScript(command: ManagementCommand): Promise<void> {
+    if (!['notification.register', 'subscription.update'].includes(command.operation)) return;
+    const sub = (command.arguments as Json | undefined)?.subscription as Json | undefined;
+    if (!sub || typeof sub !== 'object') return;
+    const normalized = normalizeOptionalFilterScript(sub.filter_script);
+    if (!normalized) return;
+    const checked = await validateFilterScript(normalized);
+    if (!checked.valid) {
+      fail(400, 'channel_event_filter_script_invalid', 'filter_script', {
+        detail: checked.reason,
+        error_code: checked.error_code,
+        line: checked.line ?? null,
+        column: checked.column ?? null,
+      });
+    }
   }
   /** A subscription's chosen chat is registered before its command's transaction (the registration is a chat outbox row);
    * `chosen` checks it again in the transaction and finds it by its key. A command that fails after leaves it unused. */
@@ -457,61 +609,271 @@ export class ScheduleService {
       } else if (operation === 'notification.retry') {
         const [row] = await sql`SELECT * FROM notification_outbox WHERE id=${args.id ?? null} AND project_id=${project} FOR UPDATE`;
         if (!row || !['dead', 'unknown'].includes(row.state)) fail(409, 'notification_not_retryable');
+        const sub = await this.findSubscriptionForDelivery(sql, row!.subscription_id);
         if (row!.schedule_id) this.owned(actor, await this.schedule(sql, project, row!.schedule_id));
-        else if ((await sql`SELECT principal_id FROM notification_subscriptions WHERE id=${row!.subscription_id}`)[0]?.principal_id !== actor.principal_id) fail(403, 'subscription_owner_required');
+        else if (!sub || !(await this.canManageSubscriptionRow(actor, sub))) fail(403, 'subscription_owner_required');
         if (row!.state === 'unknown' && args.acknowledge_unknown !== true) fail(409, 'notification_duplicate_risk_acknowledgement_required');
         const scopes = await budgetScopes(sql, { ...row!, schedule_id: row!.schedule_id ?? row!.subscription_id }, await this.notificationPlan(sql, row!));
         if (row!.manual_retries >= Math.min(...scopes.map(s => s.limits.manual_retries))) fail(409, 'notification_manual_retry_budget_exhausted');
-        await this.deliveryGuard(row!, (await sql`SELECT * FROM notification_subscriptions WHERE id=${row!.subscription_id ?? null}`)[0] ?? null);
+        await this.deliveryGuard(row!, sub);
         await sql`UPDATE notification_outbox SET state='retry',manual_retries=manual_retries+1,next_attempt=${this.clock()},last_error='manual_retry' WHERE id=${row!.id}`;
         await this.audit(sql, { ...row!, revision: 0 }, operation, actor, key, { possible_duplicate: row!.state === 'unknown' }); result = { id: row!.id, state: 'retry', sent: false };
       } else result = await this.subscriptionCommand(sql, actor, project, operation, args, key);
       await sql`INSERT INTO schedule_operations VALUES(${key},${project},${JSON.stringify(result)})`; return result;
     });
   }
+  private async canManageSubscriptionRow(actor: ActorContext, row: Row): Promise<boolean> {
+    if (row.state === 'deleted') return false;
+    if ('delivery_mode' in row) {
+      if (row.kind === 'personal') return String(row.owner_id ?? row.created_by) === actor.principal_id;
+      if (String(row.created_by) === actor.principal_id) return true;
+      return this.channels.eventSubscriptions.canManageChat(actor, String(row.chat_id));
+    }
+    return String(row.principal_id) === actor.principal_id;
+  }
   private async validateSubscription(actor: ActorContext, project: string, input: unknown, register = true) {
     validate(subscriptionSchema, input); const spec = input as SubscriptionSpec;
     // Each project has an independent authorization and subscription cursor.
     if (spec.projects.length !== 1 || spec.projects[0] !== project) fail(400, 'subscription_project_scope_required');
+    const deliveryMode: DeliveryMode = validateDeliveryMode(spec.delivery_mode, 'direct_template');
     localParts(this.clock(), spec.timezone);
     if (!!spec.quiet_start !== !!spec.quiet_end || [spec.quiet_start, spec.quiet_end].some(v => v !== undefined && !/^([01]\d|2[0-3]):[0-5]\d$/.test(v)) || spec.quiet_start && spec.quiet_start === spec.quiet_end) fail(400, 'invalid_subscription_quiet_hours');
+    const filters = validateFilters(spec.filters);
+    const filterScript = normalizeOptionalFilterScript(spec.filter_script);
+    const timing = validateSubscriptionTimingAndBudgets(spec as unknown as Json, this.clock(), deliveryMode);
+    const rawPrompt = typeof spec.prompt === 'string' ? spec.prompt.trim() : '';
+    let prompt = '';
+    if (deliveryMode === 'assistant_readonly') {
+      if (!rawPrompt) fail(400, 'invalid_field', 'prompt');
+      prompt = rawPrompt.slice(0, CHANNEL_EVENT_LIMITS.max_prompt_length);
+    } else if (rawPrompt) {
+      prompt = rawPrompt.slice(0, CHANNEL_EVENT_LIMITS.max_prompt_length);
+    }
     const previewChat = !register && spec.destination_id.startsWith('chat:');
     spec.destination_id = await this.chosen(actor, project, spec.destination_id, register);
     // Chosen chats are authorized above; a read-only preview must not materialize a registration.
-    const event = previewChat ? await this.channels.employees.chat(spec.destination_id.slice(5)) : (await this.destination(spec.destination_id, project)).event;
-    return { spec, destination: { id: spec.destination_id, type: event.chat_type, chat_id: event.chat_id } };
+    const chat = previewChat ? await this.channels.employees.chat(spec.destination_id.slice(5)) : await this.destinationChat(spec.destination_id);
+    const event = previewChat ? chat : (await this.destination(spec.destination_id, project)).event;
+    const normalizedSpec: SubscriptionSpec = {
+      ...spec,
+      delivery_mode: deliveryMode,
+      prompt,
+      filters,
+      filter_script: filterScript,
+      aggregate_ms: timing.aggregate_ms,
+      cooldown_ms: timing.cooldown_ms,
+      quiet_policy: timing.quiet_policy,
+      max_triggers_per_day: timing.max_triggers_per_day,
+      max_script_error_escalations_per_day: timing.max_script_error_escalations_per_day,
+    };
+    return {
+      spec: normalizedSpec,
+      chat,
+      destination: { id: spec.destination_id, type: event.chat_type, chat_id: event.chat_id },
+    };
   }
   private async subscriptionCommand(sql: Queryable, actor: ActorContext, project: string, operation: string, args: any, key: string): Promise<Json> {
-    const [old] = args.id ? await sql`SELECT * FROM notification_subscriptions WHERE id=${args.id} AND project_id=${project} FOR UPDATE` : [];
+    const [oldUnified] = args.id
+      ? await sql`SELECT * FROM channel_event_subscriptions WHERE id=${args.id} AND project_ids @> ARRAY[${project}]::text[] FOR UPDATE`
+      : [];
+    const [oldLegacy] = args.id && !oldUnified
+      ? await sql`SELECT * FROM notification_subscriptions WHERE id=${args.id} AND project_id=${project} FOR UPDATE`
+      : [];
+    const old = oldUnified ?? oldLegacy;
     if (args.id && !old) fail(404, 'subscription_not_found');
-    if (old && (old.principal_id !== actor.principal_id || old.revision !== args.revision || old.state === 'deleted')) fail(409, 'subscription_revision_conflict');
-    if (operation === 'notification.register' || operation === 'subscription.update') {
-      const { spec } = await this.validateSubscription(actor, project, args.subscription); const id = old?.id ?? randomId(), now = this.clock();
-      if (old) await sql`UPDATE notification_subscriptions SET spec=${JSON.stringify(spec)},revision=revision+1,state=${spec.enabled ? 'active' : 'paused'},reason=NULL,updated_at=${now} WHERE id=${id}`;
-      else {
-        const [maxRow] = await sql`SELECT coalesce(max(id), 0) AS n FROM channel_event_feed`;
-        const initialCursor = Number(maxRow?.n ?? 0);
-        await sql`INSERT INTO notification_subscriptions(id,tenant_id,project_id,principal_id,spec,revision,state,reason,event_cursor,created_at,updated_at)
-          VALUES(${id},${this.store.directory.project(project)!.tenant_id},${project},${actor.principal_id},${JSON.stringify(spec)},1,${spec.enabled ? 'active' : 'paused'},NULL,
-            ${initialCursor},${now},${now})`;
-        await advanceEventFeedCursor(sql, notificationSubscriptionConsumerId(id), initialCursor, now);
-      }
-      const [row] = await sql`SELECT * FROM notification_subscriptions WHERE id=${id}`;
-      if (old) await sql`UPDATE notification_outbox SET state='blocked',last_error='subscription_revoked_or_changed' WHERE subscription_id=${id} AND state IN ('pending','retry')`;
-      await this.audit(sql, { ...row!, actor_id: actor.principal_id }, operation, actor, key);
-      return { subscription: this.subscriptionView(row!) };
+    if (old && (!(await this.canManageSubscriptionRow(actor, old)) || Number(old.revision) !== args.revision || old.state === 'deleted')) {
+      fail(409, 'subscription_revision_conflict');
     }
+
+    // Legacy unmigrated row fallback (Slice 3A rollback/rolling-upgrade safety).
+    if (oldLegacy && !oldUnified) {
+      if (operation === 'subscription.update') {
+        const { spec } = await this.validateSubscription(actor, project, args.subscription);
+        const now = this.clock();
+        await sql`UPDATE notification_subscriptions SET spec=${JSON.stringify(spec)},revision=revision+1,state=${spec.enabled ? 'active' : 'paused'},reason=NULL,updated_at=${now} WHERE id=${oldLegacy.id}`;
+        const [row] = await sql`SELECT * FROM notification_subscriptions WHERE id=${oldLegacy.id}`;
+        await sql`UPDATE notification_outbox SET state='blocked',last_error='subscription_revoked_or_changed' WHERE subscription_id=${oldLegacy.id} AND state IN ('pending','retry')`;
+        await this.audit(sql, { ...row!, actor_id: actor.principal_id }, operation, actor, key);
+        return { subscription: this.subscriptionView(row!) };
+      }
+      const state = operation === 'subscription.delete' ? 'deleted' : operation === 'subscription.resume' ? 'active' : 'paused';
+      const spec = JSON.parse(String(oldLegacy.spec));
+      if (state === 'active') await this.destination(spec.destination_id, project);
+      spec.enabled = state === 'active';
+      await sql`UPDATE notification_subscriptions SET state=${state},spec=${JSON.stringify(spec)},reason=${state === 'active' ? null : 'user_' + state},revision=revision+1,updated_at=${this.clock()} WHERE id=${oldLegacy.id}`;
+      if (state === 'deleted') await deleteEventFeedCursor(sql, notificationSubscriptionConsumerId(String(oldLegacy.id)));
+      await sql`UPDATE notification_outbox SET state='blocked',last_error='subscription_revoked_or_changed' WHERE subscription_id=${oldLegacy.id} AND state IN ('pending','retry')`;
+      await this.audit(sql, { ...oldLegacy, actor_id: actor.principal_id }, operation, actor, key);
+      return { subscription: this.subscriptionView((await sql`SELECT * FROM notification_subscriptions WHERE id=${oldLegacy.id}`)[0]!) };
+    }
+
+    // Unified single-source-of-truth writes into `channel_event_subscriptions`.
+    if (operation === 'notification.register' || operation === 'subscription.update') {
+      const { spec, chat } = await this.validateSubscription(actor, project, args.subscription);
+      const id = oldUnified ? String(oldUnified.id) : randomId();
+      const now = this.clock();
+      const deliveryMode: DeliveryMode = spec.delivery_mode ?? 'direct_template';
+      const sealedPrompt = this.store.secrets.seal({ prompt: spec.prompt ?? '' }, 'channel-event-sub:' + id);
+      const kind = chat.chat_type === 'p2p' ? 'personal' : 'group';
+      const ownerId = kind === 'personal' ? actor.principal_id : null;
+
+      if (oldUnified) {
+        const prevMode: DeliveryMode = oldUnified.delivery_mode === 'direct_template' ? 'direct_template' : 'assistant_readonly';
+        const modeChanged = prevMode !== deliveryMode;
+        const scriptChanged = (spec.filter_script ?? null) !== (oldUnified.filter_script ?? null);
+        await sql`UPDATE channel_event_subscriptions
+          SET chat_id=${String(chat.id)}, kind=${kind}, owner_id=${ownerId}, name=${spec.name},
+              delivery_mode=${deliveryMode}, destination_id=${spec.destination_id}, prompt=${sealedPrompt},
+              filter_script=${spec.filter_script ?? null}, projects=${JSON.stringify(spec.projects)},
+              events=${JSON.stringify(spec.events)}, filters=${JSON.stringify(spec.filters ?? {})},
+              timezone=${spec.timezone}, aggregate_ms=${spec.aggregate_ms}, cooldown_ms=${spec.cooldown_ms ?? 0},
+              quiet_start=${spec.quiet_start ?? null}, quiet_end=${spec.quiet_end ?? null},
+              quiet_policy=${spec.quiet_policy ?? 'defer'}, max_triggers_per_day=${spec.max_triggers_per_day ?? CHANNEL_EVENT_LIMITS.default_triggers_per_day_direct},
+              max_script_error_escalations_per_day=${spec.max_script_error_escalations_per_day ?? CHANNEL_EVENT_LIMITS.default_script_error_escalations_per_day},
+              revision=revision+1, state=${spec.enabled ? 'active' : 'paused'}, reason=${spec.enabled ? null : 'user_paused'}, updated_at=${now}
+          WHERE id=${id}`;
+        await sql`UPDATE notification_outbox SET state='blocked',last_error='subscription_revoked_or_changed'
+          WHERE subscription_id=${id} AND state IN ('pending','retry')`;
+        if (deliveryMode === 'direct_template' && modeChanged) {
+          const [maxRow] = await sql`SELECT coalesce(max(id), 0) AS n FROM channel_event_feed`;
+          await advanceEventFeedCursor(sql, notificationSubscriptionConsumerId(id), Number(maxRow?.n ?? 0), now);
+          await sql`UPDATE channel_event_deliveries SET state='suppressed', reason='subscription_updated', engine_owner=NULL, updated_at=${now}
+            WHERE subscription_id=${id} AND state='pending'`;
+        } else if (deliveryMode === 'assistant_readonly' && modeChanged) {
+          await deleteEventFeedCursor(sql, notificationSubscriptionConsumerId(id));
+        } else if (deliveryMode === 'assistant_readonly') {
+          const pending = await sql`SELECT id, project_id, event_type, event_payload FROM channel_event_deliveries WHERE subscription_id=${id} AND state='pending' FOR UPDATE`;
+          const nextRev = Number(oldUnified.revision) + 1;
+          for (const item of pending) {
+            let payload: Json = {};
+            try { payload = JSON.parse(String(item.event_payload || '{}')) as Json; } catch {}
+            const stillOk = matchStage1({ projects: spec.projects, events: spec.events, filters: spec.filters ?? {} }, {
+              project_id: String(item.project_id), event_type: String(item.event_type), payload,
+            });
+            if (!stillOk) {
+              await sql`UPDATE channel_event_deliveries SET state='suppressed', reason='subscription_updated', engine_owner=NULL, updated_at=${now} WHERE id=${String(item.id)}`;
+            } else if (scriptChanged) {
+              await sql`UPDATE channel_event_deliveries SET subscription_revision=${nextRev}, script_digest=NULL, updated_at=${now} WHERE id=${String(item.id)}`;
+            } else {
+              await sql`UPDATE channel_event_deliveries SET subscription_revision=${nextRev}, updated_at=${now} WHERE id=${String(item.id)}`;
+            }
+          }
+        }
+        await sql`UPDATE channel_event_script_proposals SET status='expired' WHERE subscription_id=${id} AND status='pending'`;
+      } else {
+        await sql`INSERT INTO channel_event_subscriptions
+          (id, chat_id, kind, owner_id, created_by, name, delivery_mode, destination_id, prompt, filter_script,
+           projects, events, filters, has_semantic_filter, timezone, aggregate_ms, cooldown_ms,
+           quiet_start, quiet_end, quiet_policy, max_triggers_per_day, max_script_error_escalations_per_day,
+           write_policy, state, reason, revision, conversation_id, last_triggered_at, created_at, updated_at)
+          VALUES (
+            ${id}, ${String(chat.id)}, ${kind}, ${ownerId}, ${actor.principal_id},
+            ${spec.name}, ${deliveryMode}, ${spec.destination_id}, ${sealedPrompt}, ${spec.filter_script ?? null},
+            ${JSON.stringify(spec.projects)}, ${JSON.stringify(spec.events)}, ${JSON.stringify(spec.filters ?? {})}, 0,
+            ${spec.timezone}, ${spec.aggregate_ms}, ${spec.cooldown_ms ?? 0},
+            ${spec.quiet_start ?? null}, ${spec.quiet_end ?? null}, ${spec.quiet_policy ?? 'defer'},
+            ${spec.max_triggers_per_day ?? CHANNEL_EVENT_LIMITS.default_triggers_per_day_direct},
+            ${spec.max_script_error_escalations_per_day ?? CHANNEL_EVENT_LIMITS.default_script_error_escalations_per_day},
+            'read_only', ${spec.enabled ? 'active' : 'paused'}, ${spec.enabled ? null : 'user_paused'}, 1,
+            ${null}, ${null}, ${now}, ${now}
+          )`;
+        if (deliveryMode === 'direct_template') {
+          const [maxRow] = await sql`SELECT coalesce(max(id), 0) AS n FROM channel_event_feed`;
+          await advanceEventFeedCursor(sql, notificationSubscriptionConsumerId(id), Number(maxRow?.n ?? 0), now);
+        }
+      }
+      const [row] = await sql`SELECT * FROM channel_event_subscriptions WHERE id=${id}`;
+      await this.audit(sql, { ...row!, project_id: project, actor_id: actor.principal_id }, operation, actor, key);
+      return { subscription: await this.unifiedSubscriptionView(row!, project, actor) };
+    }
+
     const state = operation === 'subscription.delete' ? 'deleted' : operation === 'subscription.resume' ? 'active' : 'paused';
-    const spec = JSON.parse(old!.spec); if (state === 'active') await this.destination(spec.destination_id, project);
-    spec.enabled = state === 'active';
-    await sql`UPDATE notification_subscriptions SET state=${state},spec=${JSON.stringify(spec)},reason=${state === 'active' ? null : 'user_' + state},revision=revision+1,updated_at=${this.clock()}
-      WHERE id=${old!.id}`;
-    if (state === 'deleted') await deleteEventFeedCursor(sql, notificationSubscriptionConsumerId(String(old!.id)));
-    await sql`UPDATE notification_outbox SET state='blocked',last_error='subscription_revoked_or_changed' WHERE subscription_id=${old!.id} AND state IN ('pending','retry')`;
-    await this.audit(sql, { ...old!, actor_id: actor.principal_id }, operation, actor, key);
-    return { subscription: this.subscriptionView((await sql`SELECT * FROM notification_subscriptions WHERE id=${old!.id}`)[0]!) };
+    const now = this.clock();
+    if (state === 'active') {
+      const destId = oldUnified!.destination_id ? String(oldUnified!.destination_id) : ('chat:' + String(oldUnified!.chat_id));
+      await this.resolveDeliveryDestination(destId, project, oldUnified!.owner_id ? String(oldUnified!.owner_id) : String(oldUnified!.created_by));
+    }
+    await sql`UPDATE channel_event_subscriptions
+      SET state=${state}, reason=${state === 'active' ? null : (state === 'deleted' ? null : 'user_' + state)},
+          revision=revision+1, updated_at=${now}
+      WHERE id=${String(oldUnified!.id)}`;
+    if (state === 'deleted') {
+      await deleteEventFeedCursor(sql, notificationSubscriptionConsumerId(String(oldUnified!.id)));
+      await sql`UPDATE channel_event_deliveries SET state='suppressed', reason='subscription_deleted', updated_at=${now}
+        WHERE subscription_id=${String(oldUnified!.id)} AND state='pending'`;
+    }
+    await sql`UPDATE notification_outbox SET state='blocked',last_error='subscription_revoked_or_changed'
+      WHERE subscription_id=${String(oldUnified!.id)} AND state IN ('pending','retry')`;
+    await sql`UPDATE channel_event_script_proposals SET status='expired' WHERE subscription_id=${String(oldUnified!.id)} AND status='pending'`;
+    await this.audit(sql, { ...oldUnified!, project_id: project, actor_id: actor.principal_id }, operation, actor, key);
+    const [updated] = await sql`SELECT * FROM channel_event_subscriptions WHERE id=${String(oldUnified!.id)}`;
+    return { subscription: await this.unifiedSubscriptionView(updated!, project, actor) };
   }
-  subscriptionView(row: Row): Json { return { ...row, spec: JSON.parse(row.spec), unsubscribe: { operation: 'subscription.delete', arguments: { id: row.id, revision: row.revision } } }; }
+  subscriptionView(row: Row): Json {
+    const spec = JSON.parse(String(row.spec));
+    return {
+      ...row,
+      delivery_mode: spec.delivery_mode ?? 'direct_template',
+      spec: { delivery_mode: 'direct_template', ...spec },
+      unsubscribe: { operation: 'subscription.delete', arguments: { id: row.id, revision: row.revision } },
+    };
+  }
+  async unifiedSubscriptionView(row: Row, project: string, actor?: ActorContext): Promise<Json> {
+    const parsed = this.channels.eventSubscriptions.parseSpec(row);
+    const chat = await channelGet(this.store, 'SELECT id, chat_id, chat_type FROM channel_chats WHERE id=?', String(row.chat_id));
+    const chatName = await this.chatName(String(row.chat_id));
+    const destinationId = row.destination_id ? String(row.destination_id) : ('chat:' + String(row.chat_id));
+    const editable = actor ? await this.canManageSubscriptionRow(actor, row) : false;
+    const projectEntries = parsed.projects.map(id => {
+      const repo = this.store.directory.project(id);
+      return { id, full_name: repo ? String(repo.full_name) : id };
+    });
+    const spec: SubscriptionSpec = {
+      name: parsed.name,
+      destination_id: destinationId,
+      delivery_mode: parsed.delivery_mode,
+      prompt: parsed.prompt,
+      filter_script: parsed.filter_script,
+      filters: parsed.filters,
+      events: parsed.events,
+      projects: parsed.projects,
+      aggregate_ms: parsed.aggregate_ms,
+      cooldown_ms: parsed.cooldown_ms,
+      timezone: parsed.timezone,
+      ...(parsed.quiet_start ? { quiet_start: parsed.quiet_start } : {}),
+      ...(parsed.quiet_end ? { quiet_end: parsed.quiet_end } : {}),
+      quiet_policy: parsed.quiet_policy,
+      max_triggers_per_day: parsed.max_triggers_per_day,
+      max_script_error_escalations_per_day: parsed.max_script_error_escalations_per_day,
+      enabled: row.state === 'active',
+    };
+    return {
+      id: row.id,
+      project_id: project,
+      principal_id: row.owner_id ?? row.created_by,
+      chat_id: row.chat_id,
+      feishu_chat_id: chat?.chat_id ?? null,
+      chat_type: chat?.chat_type ?? (row.kind === 'personal' ? 'p2p' : 'group'),
+      chat_name: chatName,
+      kind: row.kind,
+      delivery_mode: parsed.delivery_mode,
+      destination_id: destinationId,
+      has_filter_script: Boolean(parsed.filter_script),
+      projects: projectEntries,
+      project_ids: parsed.projects,
+      multi_project: parsed.projects.length > 1,
+      conversation_url: `#/conversations/${row.chat_id}?section=subscriptions`,
+      spec,
+      revision: Number(row.revision),
+      state: row.state,
+      reason: row.reason ?? null,
+      last_triggered_at: row.last_triggered_at != null ? Number(row.last_triggered_at) : null,
+      created_at: Number(row.created_at),
+      updated_at: Number(row.updated_at),
+      editable,
+      unsubscribe: { operation: 'subscription.delete', arguments: { id: row.id, revision: Number(row.revision) } },
+    };
+  }
   async view(sql: Queryable, row: Row): Promise<Json> {
     const plan = JSON.parse(row.spec) as Plan;
     return { ...row, next_at: row.state === 'active' ? row.next_at : null, spec: plan, grant_snapshot: JSON.parse(row.grant_snapshot), parsed: { timezone: plan.timezone, recurrence: plan.cron ?? `每 ${plan.interval_ms} 毫秒`,
@@ -542,20 +904,84 @@ export class ScheduleService {
     }
     if (operation === 'preview_subscription') {
       const { spec, destination } = await this.validateSubscription(actor, project, args.subscription, false), now = this.clock();
+      if (spec.filter_script) {
+        const checked = await validateFilterScript(spec.filter_script);
+        if (!checked.valid) {
+          fail(400, 'channel_event_filter_script_invalid', 'filter_script', {
+            detail: checked.reason,
+            error_code: checked.error_code,
+            line: checked.line ?? null,
+            column: checked.column ?? null,
+          });
+        }
+      }
       const aggregationEnds = now + spec.aggregate_ms;
+      const dryRun = args.include_dry_run === true
+        ? await this.channels.eventSubscriptions.runDryRunForResolvedProjects(
+            [project],
+            spec as unknown as Json,
+            spec.delivery_mode ?? 'direct_template',
+          )
+        : undefined;
       // This is a hypothetical single event at the server's current time, not a saved trigger or delivery.
-      return { revision, subscription: spec, preview_at: now, event_received_at: now, aggregation_ends_at: aggregationEnds,
-        first_send_at: spec.enabled ? quietUntil(spec, aggregationEnds) : null, timezone: spec.timezone,
-        destination, hypothetical: true };
+      return {
+        revision,
+        subscription: spec,
+        preview_at: now,
+        event_received_at: now,
+        aggregation_ends_at: aggregationEnds,
+        first_send_at: spec.enabled ? quietUntil(spec, aggregationEnds) : null,
+        timezone: spec.timezone,
+        destination,
+        hypothetical: true,
+        ...(dryRun ? { dry_run: dryRun } : {}),
+      };
     }
-    if (operation === 'list_schedules' || operation === 'list_subscriptions') {
-      const table = operation === 'list_schedules' ? 'schedules' : 'notification_subscriptions';
-      const exact = operation === 'list_subscriptions' && args.id;
-      const rows = [...await sql`SELECT * FROM ${sql(table)} WHERE project_id=${project} ${exact ? sql`AND id=${args.id}` : sql``} ORDER BY created_at DESC,id LIMIT ${limit + 1} OFFSET ${offset}`];
+    if (operation === 'list_schedules') {
+      const rows = [...await sql`SELECT * FROM schedules WHERE project_id=${project} ORDER BY created_at DESC,id LIMIT ${limit + 1} OFFSET ${offset}`];
       const more = rows.length > limit; rows.splice(limit);
       const items: Json[] = [];
-      for (const r of rows) items.push(operation === 'list_schedules' ? await this.view(sql, r) : { ...this.subscriptionView(r), editable: r.principal_id === actor.principal_id && r.state !== 'deleted' });
-      return { revision, [operation === 'list_schedules' ? 'schedules' : 'subscriptions']: items, next_offset: more ? offset + limit : null };
+      for (const r of rows) items.push(await this.view(sql, r));
+      return { revision, schedules: items, next_offset: more ? offset + limit : null };
+    }
+    if (operation === 'list_subscriptions') {
+      const exactId = typeof args.id === 'string' && args.id ? args.id : null;
+      const eventCatalog = CHANNEL_EVENT_TYPES.map(type => ({ type, ...CHANNEL_EVENT_METADATA[type] }));
+      if (exactId) {
+        const [u] = await sql`SELECT * FROM channel_event_subscriptions WHERE id=${exactId} AND project_ids @> ARRAY[${project}]::text[]`;
+        if (u) {
+          return { revision, event_catalog: eventCatalog, subscriptions: [await this.unifiedSubscriptionView(u, project, actor)], next_offset: null };
+        }
+        const [legacy] = await sql`SELECT * FROM notification_subscriptions WHERE id=${exactId} AND project_id=${project}`;
+        return {
+          revision,
+          event_catalog: eventCatalog,
+          subscriptions: legacy ? [{ ...this.subscriptionView(legacy), editable: legacy.principal_id === actor.principal_id && legacy.state !== 'deleted' }] : [],
+          next_offset: null,
+        };
+      }
+      const unifiedRows = [...await sql`SELECT * FROM channel_event_subscriptions
+        WHERE project_ids @> ARRAY[${project}]::text[] AND state <> 'deleted'
+        ORDER BY created_at DESC, id ASC`];
+      const legacyRows = [...await sql`SELECT * FROM notification_subscriptions n
+        WHERE n.project_id=${project} AND n.state <> 'deleted'
+          AND NOT EXISTS (SELECT 1 FROM channel_event_subscriptions c WHERE c.id = n.id)
+          AND NOT EXISTS (SELECT 1 FROM notification_subscription_migrations m WHERE m.subscription_id = n.id)
+        ORDER BY n.created_at DESC, n.id ASC`];
+      const combined: Array<{ kind: 'unified' | 'legacy'; row: Row; created_at: number; id: string }> = [
+        ...unifiedRows.map(row => ({ kind: 'unified' as const, row, created_at: Number(row.created_at), id: String(row.id) })),
+        ...legacyRows.map(row => ({ kind: 'legacy' as const, row, created_at: Number(row.created_at), id: String(row.id) })),
+      ].sort((a, b) => b.created_at - a.created_at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+      const slice = combined.slice(offset, offset + limit + 1);
+      const more = slice.length > limit;
+      if (more) slice.splice(limit);
+      const items: Json[] = [];
+      for (const entry of slice) {
+        items.push(entry.kind === 'unified'
+          ? await this.unifiedSubscriptionView(entry.row, project, actor)
+          : { ...this.subscriptionView(entry.row), editable: entry.row.principal_id === actor.principal_id && entry.row.state !== 'deleted' });
+      }
+      return { revision, event_catalog: eventCatalog, subscriptions: items, next_offset: more ? offset + limit : null };
     }
     if (operation === 'list_schedule_destinations') {
       const destinations: Json[] = [];
@@ -600,16 +1026,30 @@ export class ScheduleService {
     // Use the occurrence snapshot, not a plan edited after this notification was produced.
     const [occurrence] = row.occurrence_id ? await sql`SELECT * FROM schedule_occurrences WHERE id=${row.occurrence_id} AND project_id=${project}` : [];
     const plan = occurrence ? JSON.parse(occurrence.snapshot).plan as Plan : undefined;
-    const [subscription] = row.subscription_id ? await sql`SELECT * FROM notification_subscriptions WHERE id=${row.subscription_id} AND project_id=${project}` : [];
-    const spec = subscription && subscription.revision === row.subscription_revision ? JSON.parse(subscription.spec) as SubscriptionSpec : undefined;
+    const subscription = await this.findSubscriptionForDelivery(sql, row.subscription_id);
+    let originName: string | null = null;
+    let originTimezone: string | null = null;
+    if (subscription && Number(subscription.revision) === Number(row.subscription_revision)) {
+      if ('delivery_mode' in subscription) {
+        originName = String(subscription.name ?? '');
+        originTimezone = String(subscription.timezone ?? 'Asia/Shanghai');
+      } else {
+        const spec = JSON.parse(String(subscription.spec)) as SubscriptionSpec;
+        originName = spec.name ?? null;
+        originTimezone = spec.timezone ?? null;
+      }
+    }
     let destination: Json;
     try {
-      const current = await this.destination(row.destination_id, project);
+      const fallbackOwner = subscription && 'delivery_mode' in subscription
+        ? (subscription.owner_id ? String(subscription.owner_id) : String(subscription.created_by))
+        : (row.actor_id ? String(row.actor_id) : null);
+      const current = await this.resolveDeliveryDestination(String(row.destination_id), project, fallbackOwner);
       destination = { valid: true, type: current.event.chat_type, chat_id: current.event.chat_id };
     } catch (error) { destination = { valid: false, reason: error instanceof HttpError ? error.code : 'destination_unavailable' }; }
     return { origin: plan && occurrence ? { name: plan.name, timezone: plan.timezone, revision: occurrence.revision,
       logical_at: occurrence.logical_at, run_id: occurrence.run_id, state: occurrence.state, reason: occurrence.reason } :
-      { name: spec?.name ?? null, timezone: spec?.timezone ?? null, revision: row.subscription_revision }, destination };
+      { name: originName, timezone: originTimezone, revision: row.subscription_revision }, destination };
   }
 
   /**
@@ -623,7 +1063,37 @@ export class ScheduleService {
     // A plan's own notification came only from a daily report (#1027): one still queued from before is never sent.
     if (row.schedule_id) return fail(403, 'schedule_notifications_retired');
     const sub = subscription !== undefined ? subscription
-      : (await this.store.pg.sql`SELECT * FROM notification_subscriptions WHERE id=${row.subscription_id ?? null}`)[0] ?? null;
+      : await this.findSubscriptionForDelivery(this.store.pg.sql, row.subscription_id);
+    if (!sub) return fail(403, 'subscription_revoked_or_changed');
+    if ('delivery_mode' in sub) {
+      if (sub.state !== 'active' || sub.delivery_mode !== 'direct_template' || Number(sub.revision) !== Number(row.subscription_revision)) {
+        return fail(403, 'subscription_revoked_or_changed');
+      }
+      const projects = Array.isArray(sub.project_ids)
+        ? sub.project_ids.map(String)
+        : (JSON.parse(String(sub.projects || '[]')) as string[]).map(String);
+      if (!projects.includes(String(row.project_id))) return fail(403, 'subscription_revoked_or_changed');
+      const fallbackOwner = sub.owner_id ? String(sub.owner_id) : String(sub.created_by);
+      await this.resolveDeliveryDestination(String(row.destination_id), String(row.project_id), fallbackOwner);
+      const tenant = this.store.directory.project(String(row.project_id))?.tenant_id ?? String(row.tenant_id);
+      if (sub.kind === 'personal') {
+        const actor = resolvePrincipalActor(this.store, fallbackOwner, tenant, String(row.project_id), 'service');
+        authorize(actor, 'tasks.read', { project_id: String(row.project_id) });
+        return actor;
+      }
+      // Group direct_template subscriptions follow the group binding (verified above); resolve binding service principal or creator.
+      const binding = await this.channels.serviceBindings.active(String(sub.chat_id));
+      const actorPrincipal = binding?.principal_id ? String(binding.principal_id) : String(sub.created_by);
+      try {
+        const principalRecord = this.store.directory.principal(actorPrincipal);
+        if (principalRecord?.kind === 'service') return resolveServiceActor(this.store, actorPrincipal);
+        return resolvePrincipalActor(this.store, actorPrincipal, tenant, String(row.project_id), 'service');
+      } catch {
+        const actor = resolvePrincipalActor(this.store, String(sub.created_by), tenant, String(row.project_id), 'service');
+        authorize(actor, 'tasks.read', { project_id: String(row.project_id) });
+        return actor;
+      }
+    }
     const actor = this.subscriptionActor(row, sub);
     await this.destination(row.destination_id, row.project_id);
     return actor;
