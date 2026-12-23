@@ -83,7 +83,12 @@ test('a process whose listening connection dropped reads again once it listens a
   await a.db.sql`INSERT INTO settings (key, value) VALUES ('tasks.concurrency', '7'::jsonb)`;
   await new Promise(resolve => setTimeout(resolve, 100));
   assert.equal(b.settings.get('tasks.concurrency'), undefined);
-  await a.db.sql`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = 'settings-1' AND pid <> pg_backend_pid()`;
+  // The listener and the pool that reloads the snapshot share an application name. Drop only the listener.
+  const listeners = await a.db.sql`SELECT pid FROM pg_stat_activity
+    WHERE datname = current_database() AND application_name = 'settings-1' AND query ILIKE 'listen %'`;
+  assert.equal(listeners.length, 1);
+  const [drop] = await a.db.sql`SELECT pg_terminate_backend(${listeners[0].pid}) AS terminated`;
+  assert.equal(drop.terminated, true);
   await eventually(() => b.settings.get('tasks.concurrency'), 7);
 });
 
