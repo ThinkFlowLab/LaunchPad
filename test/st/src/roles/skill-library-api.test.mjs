@@ -69,11 +69,11 @@ test('project skill library REST API enforces roles.edit, project isolation, >1 
     capabilities: ['tasks.read', 'knowledge.read'],
   })).status, 201);
 
-  // GET lists 8 built-in skills by default and rejects invalid query params cleanly
+  // GET lists 12 built-in skills by default and rejects invalid query params cleanly
   const initialList = await projectAdmin.client('/api/repositories/101/skills');
   assert.equal(initialList.status, 200);
   assert.equal(initialList.value.can_edit, true);
-  assert.equal(initialList.value.skills.filter(s => s.origin === 'builtin').length, 8);
+  assert.equal(initialList.value.skills.filter(s => s.origin === 'builtin').length, 12);
   assert.equal((await projectAdmin.client('/api/repositories/101/skills?limit=0')).status, 400);
   assert.equal((await projectAdmin.client('/api/repositories/101/skills?include_builtin=maybe')).status, 400);
 
@@ -187,7 +187,7 @@ test('management assistant queries and commands manage the skill library and sup
   // list_skills query shows built-ins and discoverable trusted repository sources
   const listBefore = await query(admin, 'list_skills', project);
   assert.equal(listBefore.status, 201);
-  assert.equal(listBefore.value.skills.filter(s => s.origin === 'builtin').length, 8);
+  assert.equal(listBefore.value.skills.filter(s => s.origin === 'builtin').length, 12);
   assert.equal(listBefore.value.repository_sources.commit, sha);
   assert.equal(listBefore.value.repository_sources.skills[0].slug, 'pr-checklist');
 

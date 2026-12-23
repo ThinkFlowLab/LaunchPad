@@ -84,6 +84,53 @@
         "management-assistant",
         "group-assistant"
       ]
+    },
+    {
+      "id": "project-cognition",
+      "name": "项目活认知",
+      "description": "维护动态单源项目活认知（定位原则、能力级功能地图与取舍账本），仓内已有文档以 ref: 引用、缺失时自维护并在补齐后退让清旧。",
+      "skills": [
+        "project-cognition"
+      ],
+      "default_roles": [
+        "manager",
+        "dev",
+        "reviewer",
+        "test",
+        "ux"
+      ],
+      "service_roles": [
+        "management-assistant"
+      ]
+    },
+    {
+      "id": "issue-review",
+      "name": "Issue 分类型检视",
+      "description": "按特性/体验改进与缺陷/回归自动分流：特性类走用户视角 5 步思考链与认知税把关，缺陷类高效复现定位根因，互不干扰。",
+      "skills": [
+        "issue-feature-review",
+        "issue-bug-triage"
+      ],
+      "default_roles": [
+        "reviewer",
+        "manager"
+      ],
+      "service_roles": []
+    },
+    {
+      "id": "scenario-acceptance",
+      "name": "场景验收与重构守卫",
+      "description": "面向重构/技术债的不变量与清旧检查，以及特性开发与 PR 检视的用户场景走查、5 秒首屏自明（认知税）与文档清旧核验。",
+      "skills": [
+        "scenario-acceptance-and-refactor"
+      ],
+      "default_roles": [
+        "reviewer",
+        "dev",
+        "test",
+        "ux"
+      ],
+      "service_roles": []
     }
   ]
 }

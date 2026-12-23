@@ -1,0 +1,12 @@
+{
+  "repository": "https://github.com/ThinkFlowLab/LaunchPad",
+  "revision": "18d028482e1bf6f64bae45870c3b215885eba091",
+  "license": "Apache-2.0",
+  "references": [
+    "docs/prompts/issue-review.md",
+    "docs/prompts/issue-development.md",
+    "docs/prompts/pr-review.md",
+    "docs/prompts/memory-consolidation.md"
+  ],
+  "adaptation": "Original built-in skill authored for LaunchPad's dynamic single-source living project cognition stored in ../notes/ (product-profile.md, feature-map.md, decisions-and-lessons.md) with ref:/managed: demotion and stale-entry cleanup."
+}

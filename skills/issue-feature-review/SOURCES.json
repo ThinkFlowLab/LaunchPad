@@ -1,0 +1,10 @@
+{
+  "repository": "https://github.com/ThinkFlowLab/LaunchPad",
+  "revision": "18d028482e1bf6f64bae45870c3b215885eba091",
+  "license": "Apache-2.0",
+  "references": [
+    "docs/prompts/issue-review.md",
+    "skills/project-cognition/SKILL.md"
+  ],
+  "adaptation": "Original built-in skill authored for LaunchPad's user-perspective 5-step feature and UX Issue review workflow with cognitive-tax audit and anti-questionnaire posture."
+}

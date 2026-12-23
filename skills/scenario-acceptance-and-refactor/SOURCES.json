@@ -1,0 +1,12 @@
+{
+  "repository": "https://github.com/ThinkFlowLab/LaunchPad",
+  "revision": "18d028482e1bf6f64bae45870c3b215885eba091",
+  "license": "Apache-2.0",
+  "references": [
+    "docs/prompts/issue-review.md",
+    "docs/prompts/issue-development.md",
+    "docs/prompts/pr-review.md",
+    "skills/project-cognition/SKILL.md"
+  ],
+  "adaptation": "Original built-in skill authored for LaunchPad's refactoring/tech-debt Issue review and end-to-end user-scenario acceptance, 5-second cognitive-tax audit, and living cognition sync."
+}

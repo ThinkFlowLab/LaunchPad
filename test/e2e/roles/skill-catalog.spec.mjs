@@ -61,6 +61,8 @@ test('Skill Library CRUD/import, legacy ?view=skills redirect, direct role skill
     await expect(page).toHaveURL(/tab=library$/);
     await expect(lib).toContainText('test-driven-development');
     await expect(lib).toContainText('roadmap-decomposition');
+    await expect(lib).toContainText('project-cognition');
+    await expect(lib).toContainText('issue-feature-review');
 
     // 2. Skill Library (?view=library): create console skill v1, edit to v2, switch back to v1, import from repo cache.
     await page.getByTestId('create-console-skill-btn').click();
@@ -101,8 +103,12 @@ test('Skill Library CRUD/import, legacy ?view=skills redirect, direct role skill
     await expect(roleSkills.locator('select[data-skill-version-select="builtin:test-driven-development"]')).toHaveValue('2');
     await expect(roleSkills.locator('input[data-skill-id="builtin:layered-ci-gates"]')).toBeChecked();
 
-    // Quick-select preset ("规划与拆分") ticks roadmap-decomposition in one click.
-    await page.getByTestId('role-skill-presets').locator('button[data-skill-preset="planning"]').click();
+    // Quick-select preset ("规划与拆分") ticks roadmap-decomposition in one click, and new cognition/review presets are visible.
+    const presetBar = page.getByTestId('role-skill-presets');
+    await expect(presetBar.locator('button[data-skill-preset="project-cognition"]')).toBeVisible();
+    await expect(presetBar.locator('button[data-skill-preset="issue-review"]')).toBeVisible();
+    await expect(presetBar.locator('button[data-skill-preset="scenario-acceptance"]')).toBeVisible();
+    await presetBar.locator('button[data-skill-preset="planning"]').click();
     await expect(roleSkills.locator('input[data-skill-id="builtin:roadmap-decomposition"]')).toBeChecked();
 
     // Directly tick our console skill `release-notes` and pin version 1.
@@ -149,11 +155,12 @@ test('Skill Library CRUD/import, legacy ?view=skills redirect, direct role skill
     await expect(mgmtSkills.locator('input[data-skill-id="public-board-customization"]')).toBeChecked();
     await expect(mgmtSkills.locator('input[data-skill-id="public-board-design"]')).toBeChecked();
     await expect(mgmtSkills.locator('input[data-skill-id="merge-digest"]')).toBeChecked();
+    await expect(mgmtSkills.locator('input[data-skill-id="project-cognition"]')).toBeChecked();
     await mgmtSkills.locator('input[data-skill-id="feishu-cards"]').uncheck();
     await page.getByRole('button', { name: '保存', exact: true }).click();
     await expect(page.locator('main')).toContainText('已保存');
     const srAfter = (await admin('/api/service-roles')).value;
-    expect(srAfter.service_roles[0].skill_ids).toEqual(['layered-ci-gates', 'public-board-customization', 'public-board-design', 'merge-digest']);
+    expect(srAfter.service_roles[0].skill_ids).toEqual(['layered-ci-gates', 'public-board-customization', 'public-board-design', 'merge-digest', 'project-cognition']);
 
     // Mobile 390px overflow check on management assistant skills.
     await page.setViewportSize({ width: 390, height: 844 });

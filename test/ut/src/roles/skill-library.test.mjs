@@ -56,7 +56,20 @@ test('startup built-in skill sync registers all built-in skills, dedups unchange
   const store = await setupStore(t);
   const listed = (await listSkills(store, '101', { origin: 'builtin' }));
   const slugs = listed.skills.map(s => s.slug).sort();
-  assert.deepEqual(slugs, ['feishu-cards', 'layered-ci-gates', 'merge-digest', 'public-board-customization', 'public-board-design', 'roadmap-decomposition', 'systematic-debugging', 'test-driven-development']);
+  assert.deepEqual(slugs, [
+    'feishu-cards',
+    'issue-bug-triage',
+    'issue-feature-review',
+    'layered-ci-gates',
+    'merge-digest',
+    'project-cognition',
+    'public-board-customization',
+    'public-board-design',
+    'roadmap-decomposition',
+    'scenario-acceptance-and-refactor',
+    'systematic-debugging',
+    'test-driven-development',
+  ]);
   for (const skill of listed.skills) {
     assert.equal(skill.id, builtinSkillId(skill.slug));
     assert.equal(skill.latest_version, 1);
@@ -75,7 +88,7 @@ test('startup built-in skill sync registers all built-in skills, dedups unchange
   const repeat = await syncBuiltinSkills(store, { strict: true });
   assert.equal(repeat.created, 0);
   assert.equal(repeat.updated, 0);
-  assert.equal(repeat.unchanged, 8);
+  assert.equal(repeat.unchanged, 12);
 
   // Override directory updates one built-in skill and adds a new one; v1 remains immutable.
   const overrideDir = mkdtempSync(join(tmpdir(), 'bot-builtin-sync-'));
@@ -414,6 +427,6 @@ test('library-backed role bundles enforce conflict detection, cross-project isol
   await removeProjectRecords(store, '101');
   assert.equal(copyGet(store, "SELECT count(*) n FROM skills WHERE repository_id='101'").n, 0);
   assert.equal(copyGet(store, "SELECT count(*) n FROM skill_versions WHERE skill_id=?", custom.skill.id).n, 0);
-  assert.equal(copyGet(store, "SELECT count(*) n FROM skills WHERE scope_kind='builtin'").n, 8);
+  assert.equal(copyGet(store, "SELECT count(*) n FROM skills WHERE scope_kind='builtin'").n, 12);
   assert.equal(copyGet(store, "SELECT count(*) n FROM skills WHERE repository_id='102'").n, 1);
 });

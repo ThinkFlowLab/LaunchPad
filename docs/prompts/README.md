@@ -14,16 +14,16 @@
 | 文件 | 作用 |
 | --- | --- |
 | [`labels.md`](labels.md) | 分类标签选择规则（只选仓库已有标签、不建新标签、分类不等于授权） |
-| [`issue-review.md`](issue-review.md) | Issue 检视流程、根因分析、认领判断与 `finish_review` 结论 |
-| [`pr-review.md`](pr-review.md) | PR 检视流程、一轮报全、UI 截图防伪与视觉缺陷复核、复审收敛与 `COMMENT` 输出边界 |
-| [`issue-development.md`](issue-development.md) | Issue 开发资格、范围、里程碑回报、UI 视觉证据真实性红线与 PR 说明规范 |
+| [`issue-review.md`](issue-review.md) | Issue 检视薄底座：读取 `../notes/` 项目活认知（遇 `ref:` 读仓内文档）、先判 Issue 类型（特性/缺陷/重构/简单问答）再按需加载内置 Skill（`issue-feature-review`、`issue-bug-triage`、`scenario-acceptance-and-refactor`、`project-cognition`，未绑定时按底座精简要点优雅降级）、认领判断与 `post_review`/`finish_review` 结论 |
+| [`pr-review.md`](pr-review.md) | PR 检视流程：串联 `../notes/` 项目活认知与关联 Issue 收敛的用户场景、按 `scenario-acceptance-and-refactor` 核查端到端体验/5 秒首屏自明（认知税）/相邻底线、一轮报全、UI 截图防伪与视觉缺陷复核、动态 `ref:` 退让清旧、复审收敛与 `COMMENT` 输出边界 |
+| [`issue-development.md`](issue-development.md) | Issue 开发资格、范围、里程碑回报、串联项目活认知与 Issue 用户场景（`scenario-acceptance-and-refactor` / `project-cognition` 动态退让清旧）、UI 视觉证据真实性红线与 PR 说明规范 |
 | [`release-observe.md`](release-observe.md) | 发版本 CI 观察提示词 |
 | [`manager-dispatch.md`](manager-dispatch.md) | 默认 Manager 分派提示词（按六大场景分章，每章含 Mermaid 流程图与边界准则，见[角色配置与规则](../features/roles-and-rules.md#3-manager-流程提示词与常设规则)） |
 | [`manager-flows.md`](manager-flows.md) | 管理助手讲解与修改协作流程指引（先展示修改前后对比流程图，确认后再通过 `manager.update` 写回） |
 | [`actions-failures.md`](actions-failures.md) | Actions 失败运行排查、查重与提报指引 |
 | [`late-schedules.md`](late-schedules.md) | 定时 workflow 长期延迟时的优化推荐及 `workflow_dispatch` 改造示例，以及周期性 workflow 的并发建议（按分支分组、`cancel-in-progress: false`、不加 `queue: max`；见[定时任务](../features/schedules-and-notifications.md#2-项目定时任务)） |
 | [`onboarding.md`](onboarding.md) | 管理助手仓库接入指引（只读分析 → 仓库画像与提问 → 启动/申请启动 → 应用配置） |
-| [`memory-consolidation.md`](memory-consolidation.md) | 全平台夜间自动记忆整理提示词（自由深读全量历史、多分支并存不误删、去重纠偏与允许删除、维护 `INDEX.md`、零外部副作用） |
+| [`memory-consolidation.md`](memory-consolidation.md) | 全平台夜间自动记忆整理提示词（自由深读全量历史、无默认分支 git checkout 边界、多分支并存不误删、沉淀 `decisions-and-lessons.md` 与清理过时 `managed:` 节点、去重纠偏与允许删除、维护 `INDEX.md`、零外部副作用） |
 | [`caretaking-evaluate.md`](caretaking-evaluate.md) | 仓库概览与日常看护只读评估提示词（6 维 L1–L5 健康评分、强证据不足项与稳定指纹、活跃目标进度与关联 Issue/PR 归集、严格只读可信基准分支） |
 
 ## 覆盖与边界

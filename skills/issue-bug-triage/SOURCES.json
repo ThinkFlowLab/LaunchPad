@@ -1,0 +1,10 @@
+{
+  "repository": "https://github.com/ThinkFlowLab/LaunchPad",
+  "revision": "18d028482e1bf6f64bae45870c3b215885eba091",
+  "license": "Apache-2.0",
+  "references": [
+    "docs/prompts/issue-review.md",
+    "skills/systematic-debugging/SKILL.md"
+  ],
+  "adaptation": "Original built-in skill authored for LaunchPad's technical bug, outage, and regression Issue triage workflow."
+}

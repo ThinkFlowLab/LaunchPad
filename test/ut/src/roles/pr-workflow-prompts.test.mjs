@@ -344,3 +344,51 @@ test('UI visual evidence authenticity red lines, independent visual review, and 
     assert.match(flat(resolved.system), /renderToStaticMarkup.*page\.setContent/i, `resolveRole(${roleId}).system must carry UI screenshot integrity rules`);
   }
 });
+
+test('thin prompt bases wire living project cognition, typed issue review routing, graceful skill fallback, and scenario acceptance within 16 KiB budgets (#287)', () => {
+  const flat = text => text.replace(/\s+/g, ' ');
+  const issueReviewRaw = readFileSync(new URL('../../../../docs/prompts/issue-review.md', import.meta.url), 'utf8');
+  const prReviewRaw = readFileSync(new URL('../../../../docs/prompts/pr-review.md', import.meta.url), 'utf8');
+  const issueReview = flat(issueReviewRaw);
+  const issueDev = flat(issueDevPrompt);
+  const prReview = flat(prReviewRaw);
+
+  for (const [name, raw] of [
+    ['issue-review.md', issueReviewRaw],
+    ['issue-development.md', issueDevPrompt],
+    ['pr-review.md', prReviewRaw],
+  ]) {
+    assert.ok(Buffer.byteLength(raw, 'utf8') <= 16384, `${name} must remain <= 16384 bytes`);
+  }
+
+  // issue-review.md routes by Issue type, references read_skill + 4 built-in skills, and keeps fallback guidance if unbound.
+  for (const pattern of [
+    /product-profile\.md.*feature-map\.md.*decisions-and-lessons\.md/,
+    /ref:\s*<path>/,
+    /Classify Issue type first/i,
+    /read_skill/,
+    /if a skill is not bound/i,
+    /issue-feature-review/,
+    /issue-bug-triage/,
+    /scenario-acceptance-and-refactor/,
+    /project-cognition/,
+    /Simple question \/ trivial typo/i,
+    /never dump a blank questionnaire/i,
+    /never run product questionnaires on bugs/i,
+  ]) {
+    assert.match(issueReview, pattern, `issue-review.md missing routing/fallback contract: ${pattern}`);
+  }
+
+  // issue-development.md and pr-review.md carry user scenarios, 5-second cognitive-tax audit, and managed: -> ref: demotion.
+  for (const [label, text] of [['issue-development.md', issueDev], ['pr-review.md', prReview]]) {
+    for (const pattern of [
+      /product-profile\.md.*feature-map\.md.*decisions-and-lessons\.md/,
+      /scenario-acceptance-and-refactor/,
+      /project-cognition/,
+      /5-second/i,
+      /managed:.*ref:/i,
+    ]) {
+      assert.match(text, pattern, `${label} missing cognition/scenario contract: ${pattern}`);
+    }
+  }
+});

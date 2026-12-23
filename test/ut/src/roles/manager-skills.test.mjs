@@ -43,10 +43,11 @@ const bindManagerWithPlanning = async (s, bundle) => saveConfiguration(s, 'r', {
 test('default projects directly bind built-in skill_refs per role without writing previews or changing prompts (#1359, #1555)', async t => {
   const s = await fixture(t), before = (await liveRoleConfiguration(s, 'r'));
   assert.deepEqual(before.skills, []);
-  assert.deepEqual(before.roles.find(r => r.role_id === 'manager').skill_refs.map(r => r.slug), ['roadmap-decomposition', 'layered-ci-gates']);
-  assert.deepEqual(before.roles.find(r => r.role_id === 'dev').skill_refs.map(r => r.slug), ['layered-ci-gates', 'test-driven-development', 'systematic-debugging']);
-  assert.deepEqual(before.roles.find(r => r.role_id === 'reviewer').skill_refs.map(r => r.slug), ['layered-ci-gates']);
-  assert.deepEqual(before.roles.find(r => r.role_id === 'test').skill_refs.map(r => r.slug), ['test-driven-development', 'systematic-debugging']);
+  assert.deepEqual(before.roles.find(r => r.role_id === 'manager').skill_refs.map(r => r.slug), ['roadmap-decomposition', 'layered-ci-gates', 'project-cognition', 'issue-feature-review', 'issue-bug-triage']);
+  assert.deepEqual(before.roles.find(r => r.role_id === 'dev').skill_refs.map(r => r.slug), ['layered-ci-gates', 'test-driven-development', 'systematic-debugging', 'project-cognition', 'scenario-acceptance-and-refactor']);
+  assert.deepEqual(before.roles.find(r => r.role_id === 'reviewer').skill_refs.map(r => r.slug), ['layered-ci-gates', 'project-cognition', 'issue-feature-review', 'issue-bug-triage', 'scenario-acceptance-and-refactor']);
+  assert.deepEqual(before.roles.find(r => r.role_id === 'test').skill_refs.map(r => r.slug), ['test-driven-development', 'systematic-debugging', 'project-cognition', 'scenario-acceptance-and-refactor']);
+  assert.deepEqual(before.roles.find(r => r.role_id === 'ux').skill_refs.map(r => r.slug), ['project-cognition', 'scenario-acceptance-and-refactor']);
   assert.deepEqual(before.roles.find(r => r.role_id === 'qa').skill_refs, []);
 
   const preview = await resolve(s, { persist: false });
@@ -65,7 +66,7 @@ test('default projects directly bind built-in skill_refs per role without writin
   const saved = await saveConfiguration(s, 'r', { expected_revision: 0, roles: [{ role_id: 'manager', harness_ref: { id: 'pi' } }] }, 'fixture');
   const stored = copyGet(s, "SELECT config AS value FROM role_config_heads WHERE repository_id='r'").value;
   assert.deepEqual(saved.skills, []);
-  assert.deepEqual(saved.roles.find(r => r.role_id === 'manager').skill_refs.map(r => r.slug), ['roadmap-decomposition', 'layered-ci-gates']);
+  assert.deepEqual(saved.roles.find(r => r.role_id === 'manager').skill_refs.map(r => r.slug), ['roadmap-decomposition', 'layered-ci-gates', 'project-cognition', 'issue-feature-review', 'issue-bug-triage']);
   const current = await resolve(s);
   assert.ok(current.snapshot.skills);
   assert.equal(copyGet(s, "SELECT config AS value FROM role_config_heads WHERE repository_id='r'").value, stored);

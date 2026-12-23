@@ -272,6 +272,12 @@ test('memory consolidation prompt and tool schemas enforce strong external verif
     /UNVERIFIED/i,
     /staged in memory/i,
     /finish_consolidation/,
+    /do \*\*not\*\* have a default-branch git checkout by design/i,
+    /decisions-and-lessons\.md/,
+    /managed:/,
+    /ref:\s*<path>/,
+    /product-profile\.md.*feature-map\.md.*decisions-and-lessons\.md/,
+    /INDEX\.md/,
   ]) {
     assert.match(prompt, required, `memory-consolidation.md missing contract: ${required}`);
   }

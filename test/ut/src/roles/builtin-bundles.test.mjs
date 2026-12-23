@@ -48,23 +48,83 @@ async function baseStore(t) {
 
 const adminActor = { id: 'admin', role: 'super_admin', repositoryIds: ['r'] };
 
-test('skills/bundles.json declares built-in quick-select presets and exact default direct skill bindings (#1359, #1541, #1555)', () => {
+test('skills/bundles.json declares built-in quick-select presets and exact default direct skill bindings (#1359, #1541, #1555, #287)', () => {
   const bundles = loadBuiltinBundles();
-  assert.deepEqual(bundles.map(b => b.id), ['planning', 'ci-gates', 'dev-practices', 'feishu-cards', 'public-board', 'merge-digest']);
-  assert.deepEqual(projectBuiltinSkillPresets().map(p => p.id), ['planning', 'ci-gates', 'dev-practices']);
-  assert.deepEqual(defaultProjectRoleBundleIds('manager'), ['planning', 'ci-gates']);
-  assert.deepEqual(defaultProjectRoleSkillSlugs('manager'), ['roadmap-decomposition', 'layered-ci-gates']);
-  assert.deepEqual(defaultProjectRoleSkillSlugs('dev'), ['layered-ci-gates', 'test-driven-development', 'systematic-debugging']);
-  assert.deepEqual(defaultProjectRoleSkillSlugs('reviewer'), ['layered-ci-gates']);
-  assert.deepEqual(defaultProjectRoleSkillSlugs('test'), ['test-driven-development', 'systematic-debugging']);
-  assert.deepEqual(defaultProjectRoleSkillSlugs('ux'), []);
+  assert.deepEqual(bundles.map(b => b.id), [
+    'planning',
+    'ci-gates',
+    'dev-practices',
+    'feishu-cards',
+    'public-board',
+    'merge-digest',
+    'project-cognition',
+    'issue-review',
+    'scenario-acceptance',
+  ]);
+  assert.deepEqual(projectBuiltinSkillPresets().map(p => p.id), [
+    'planning',
+    'ci-gates',
+    'dev-practices',
+    'project-cognition',
+    'issue-review',
+    'scenario-acceptance',
+  ]);
+  assert.deepEqual(defaultProjectRoleBundleIds('manager'), ['planning', 'ci-gates', 'project-cognition', 'issue-review']);
+  assert.deepEqual(defaultProjectRoleSkillSlugs('manager'), [
+    'roadmap-decomposition',
+    'layered-ci-gates',
+    'project-cognition',
+    'issue-feature-review',
+    'issue-bug-triage',
+  ]);
+  assert.deepEqual(defaultProjectRoleSkillSlugs('dev'), [
+    'layered-ci-gates',
+    'test-driven-development',
+    'systematic-debugging',
+    'project-cognition',
+    'scenario-acceptance-and-refactor',
+  ]);
+  assert.deepEqual(defaultProjectRoleSkillSlugs('reviewer'), [
+    'layered-ci-gates',
+    'project-cognition',
+    'issue-feature-review',
+    'issue-bug-triage',
+    'scenario-acceptance-and-refactor',
+  ]);
+  assert.deepEqual(defaultProjectRoleSkillSlugs('test'), [
+    'test-driven-development',
+    'systematic-debugging',
+    'project-cognition',
+    'scenario-acceptance-and-refactor',
+  ]);
+  assert.deepEqual(defaultProjectRoleSkillSlugs('ux'), [
+    'project-cognition',
+    'scenario-acceptance-and-refactor',
+  ]);
   assert.deepEqual(defaultProjectRoleSkillSlugs('qa'), []);
-  assert.deepEqual(defaultServiceRoleBundleIds(managementAssistant), ['ci-gates', 'feishu-cards', 'public-board', 'merge-digest']);
-  assert.deepEqual(defaultServiceRoleSkillSlugs(managementAssistant), ['layered-ci-gates', 'feishu-cards', 'public-board-customization', 'public-board-design', 'merge-digest']);
+  assert.deepEqual(defaultServiceRoleBundleIds(managementAssistant), [
+    'ci-gates',
+    'feishu-cards',
+    'public-board',
+    'merge-digest',
+    'project-cognition',
+  ]);
+  assert.deepEqual(defaultServiceRoleSkillSlugs(managementAssistant), [
+    'layered-ci-gates',
+    'feishu-cards',
+    'public-board-customization',
+    'public-board-design',
+    'merge-digest',
+    'project-cognition',
+  ]);
   assert.deepEqual(defaultServiceRoleSkillSlugs(groupAssistant), ['feishu-cards', 'merge-digest']);
   assert.deepEqual(serviceBuiltinSkills().find(s => s.id === 'feishu-cards').channels, ['feishu']);
   assert.equal(serviceBuiltinSkills().find(s => s.id === 'public-board-customization').name, '公开看板定制');
   assert.equal(serviceBuiltinSkills().find(s => s.id === 'public-board-design').name, '好看板设计与响应式布局');
+  assert.equal(serviceBuiltinSkills().find(s => s.id === 'project-cognition').name, '项目活认知');
+  assert.equal(serviceBuiltinSkills().find(s => s.id === 'issue-feature-review').name, '特性与体验类 Issue 检视');
+  assert.equal(serviceBuiltinSkills().find(s => s.id === 'issue-bug-triage').name, '缺陷与回归类 Issue 排查');
+  assert.equal(serviceBuiltinSkills().find(s => s.id === 'scenario-acceptance-and-refactor').name, '场景验收与重构守卫');
 });
 
 test('direct role skill_refs work, enforce deletion protection, and reject conflicting slug versions with 400 skill_version_conflict (#1555)', async t => {
@@ -203,12 +263,12 @@ test('service roles configure direct skill_ids, accept legacy skill_bundle_ids, 
 
 
   const webDefault = resolveServiceRoleSkills(s, null, managementAssistant, 'web');
-  assert.deepEqual(webDefault.skillIds, ['layered-ci-gates', 'public-board-customization', 'public-board-design', 'merge-digest']);
-  assert.deepEqual(webDefault.skills.map(sk => sk.slug), ['layered-ci-gates', 'public-board-customization', 'public-board-design', 'merge-digest']);
+  assert.deepEqual(webDefault.skillIds, ['layered-ci-gates', 'public-board-customization', 'public-board-design', 'merge-digest', 'project-cognition']);
+  assert.deepEqual(webDefault.skills.map(sk => sk.slug), ['layered-ci-gates', 'public-board-customization', 'public-board-design', 'merge-digest', 'project-cognition']);
 
   const feishuDefault = resolveServiceRoleSkills(s, null, managementAssistant, 'feishu');
-  assert.deepEqual(feishuDefault.skillIds, ['layered-ci-gates', 'feishu-cards', 'public-board-customization', 'public-board-design', 'merge-digest']);
-  assert.deepEqual(feishuDefault.skills.map(sk => sk.slug), ['layered-ci-gates', 'feishu-cards', 'public-board-customization', 'public-board-design', 'merge-digest']);
+  assert.deepEqual(feishuDefault.skillIds, ['layered-ci-gates', 'feishu-cards', 'public-board-customization', 'public-board-design', 'merge-digest', 'project-cognition']);
+  assert.deepEqual(feishuDefault.skills.map(sk => sk.slug), ['layered-ci-gates', 'feishu-cards', 'public-board-customization', 'public-board-design', 'merge-digest', 'project-cognition']);
   for (const skills of [webDefault, feishuDefault]) {
     assert.equal(readSkill({ path: 'references/pr-flow.md' }, skills).path, 'layered-ci-gates/references/pr-flow.md');
   }
@@ -239,7 +299,7 @@ test('service roles configure direct skill_ids, accept legacy skill_bundle_ids, 
 
   const restored = await updateServiceRole(s, 'admin', managementAssistant, { expected_revision: viaLegacy.revision, skill_ids: null });
   assert.equal(restored.skill_ids, null);
-  assert.deepEqual(restored.effective_skill_ids, ['layered-ci-gates', 'feishu-cards', 'public-board-customization', 'public-board-design', 'merge-digest']);
+  assert.deepEqual(restored.effective_skill_ids, ['layered-ci-gates', 'feishu-cards', 'public-board-customization', 'public-board-design', 'merge-digest', 'project-cognition']);
 });
 
 test('legacy repository-assistant binding keeps default feishu-cards and conflicting inline bundle paths are rejected (#1359, #1555)', async t => {

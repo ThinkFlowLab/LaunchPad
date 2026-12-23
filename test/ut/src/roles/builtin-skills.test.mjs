@@ -55,3 +55,61 @@ test('the CI gate skill states the rules its users rely on', () => {
   assert.deepEqual(builtinSkillFiles('layered-ci-gates').map(f => f.path).filter(p => p.startsWith('references/')),
     ['references/catalog.md', 'references/example-sciencediscovery.md', 'references/github-setup.md', 'references/layers.md', 'references/pr-flow.md', 'references/report.md', 'references/stacks.md']);
 });
+
+test('living project cognition, typed issue review, and scenario acceptance skills state their core contracts', () => {
+  const readMd = id => builtinSkillFiles(id).find(f => f.path === 'SKILL.md').content;
+
+  const cognition = readMd('project-cognition');
+  for (const rule of [
+    /product-profile\.md/,
+    /feature-map\.md/,
+    /decisions-and-lessons\.md/,
+    /20–60 capability-level nodes/,
+    /confirmed/,
+    /unverified/,
+    /ref:\s*<relative-repo-path>/,
+    /managed:/,
+    /\[inferred\]/,
+    /Never copy-paste full prose/i,
+    /demote|shrink.*`ref:/i,
+    /prune stale entries|anti-append-only/i,
+  ]) assert.match(cognition, rule, `project-cognition missing ${rule}`);
+
+  const featureReview = readMd('issue-feature-review');
+  for (const rule of [
+    /5-Step User-Perspective Thinking Chain/i,
+    /Non-Goals/i,
+    /Requirement Provenance/i,
+    /parallel mechanisms/i,
+    /works smoothly/i,
+    /Cognitive-Tax Audit/i,
+    /NEVER dump a blank questionnaire/i,
+    /1–3 focused decision questions/i,
+    /human_decision_required/,
+    /needs_information/,
+    /Do \*\*not\*\* rush to `ready_for_development`/i,
+  ]) assert.match(featureReview, rule, `issue-feature-review missing ${rule}`);
+
+  const bugTriage = readMd('issue-bug-triage');
+  for (const rule of [
+    /Never.*subject a bug reporter to product-positioning/i,
+    /feature-map\.md/,
+    /confirmed/,
+    /unverified/,
+    /mktemp -d/,
+    /path:line/,
+    /ready_for_development/,
+  ]) assert.match(bugTriage, rule, `issue-bug-triage missing ${rule}`);
+
+  const acceptance = readMd('scenario-acceptance-and-refactor');
+  for (const rule of [
+    /Mode A: Refactoring & Tech-Debt Issue Review/i,
+    /Backward Compatibility & Migration Safety/i,
+    /Stale-Cleanup Scope/i,
+    /Mode B: End-to-End Scenario Acceptance/i,
+    /5-second/i,
+    /cognitive tax/i,
+    /Adjacent Feature-Map Guardrails/i,
+    /demote that `managed:` block to `ref:/i,
+  ]) assert.match(acceptance, rule, `scenario-acceptance-and-refactor missing ${rule}`);
+});

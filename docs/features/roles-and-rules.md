@@ -82,12 +82,17 @@ launchpad 把单个仓库的行为集中收敛在控制台的项目配置里（�
   - **平台权限**：`delegation`（委派角色）、`project_tasks`（同项目其他任务只读查询 `list_project_tasks`/`read_project_task`，读写还可修改任务、声明依赖等待 `wait_for_tasks`、调整优先级与关联任务）、`project_memory`（项目共享知识读/写）。
   - **GitHub 权限**：一个「GitHub 写入」档位（`github_write`：只读 / 可评论 / 可提 Issue / 可开 PR / 可合并，与能力上限同一条阶梯），加各资源读取 `github_issues`、`github_pull_requests`、`github_actions`、`github_contents`、`github_checks`、`github_statuses`（无/只读）。内置 Manager 为「可合并」，其余内置角色为「只读」（它们的交付走任务写入授权）。升级前保存的逐资源读写不改写，按能写的内容推算档位（Contents 写为「可合并」，Pull Request 写为「可开 PR」，Issue 或 Actions 写为「可提 Issue」）；在编辑器里选一档保存后，各资源只保留读取。
   - **内置基础能力**：使用虚拟电脑（文件与命令）是所有工作角色的内置能力，不单独设权限开关。全平台角色与助手（含全部 5 种后端 `pi`/`claude_code`/`codex`/`icode`/`workswarm`、项目工作角色、对象 Manager 分派、角色对话、个人管理助手、飞书群聊助手与夜间自动记忆整理）同时默认获得只写工具 `submit_feedback`（append-only），用于反馈真实、可复现的平台问题（Skill、工具、提示词、流程或环境）；该工具不扩大任何业务或 GitHub 权限，也不向任何角色暴露读取、检索、修改或删除意见箱的能力，并受全局意见箱开关与单次运行提交上限约束（在「系统设置 → 角色意见箱」配置）。部署带有网页读取服务时，项目工作角色、Manager 分派和角色对话还默认获得 `web_read`，用来读取公开网页正文，但只在本次运行的项目电脑开了外网出口时提供；关掉外网出口的项目看不到这个工具。它不替代任何已有能力：外部 CLI 自带的 WebFetch/WebSearch 和项目电脑里的浏览器照常可用。
-- **内置 Skill 与角色默认绑定（`skills/bundles.json`）**：平台内置五个 Skill，并按角色提供默认直接绑定与一键勾选推荐组合（`skills/bundles.json` 仅作为轻量推荐预设，不再要求用户维护中间「技能包」）：
+- **内置 Skill 与角色默认绑定（`skills/bundles.json`）**：平台内置多组正交 Skill，并按角色提供默认直接绑定与一键勾选推荐组合（`skills/bundles.json` 仅作为轻量推荐预设，不再要求用户维护中间「技能包」；仓库可通过可信基准分支 `.agents/skills/<slug>/SKILL.md` 同名覆写默认内置版本）：
   - `roadmap-decomposition`（规划与拆分）：默认绑定给 `Manager`；
   - `layered-ci-gates`（CI 门禁规范）：默认绑定给 `Manager`、`Developer`、`Reviewer` 与全局管理助手。咨询 CI 改进方案时，角色会按仓库的层级名称、测试成本和权限比较随 PR 运行、维护者打标、合并队列验证和队列加按需预检，说明检视、飞书提醒和合入后回归的衔接。可参考[选型指引](../../skills/layered-ci-gates/references/pr-flow.md)，由维护者选择方案。咨询不会修改工作流、仓库设置或个人授权。
   - `test-driven-development`、`systematic-debugging`（开发与排障实践）：默认绑定给 `Developer`、`Tester`；
-  - `feishu-cards`（飞书互动卡片，仅飞书渠道生效）：默认绑定给全局管理助手（Web 控制台自动过滤）与飞书群聊助手。
-  - **版本演进策略**：使用默认配置（`follows_default`）的项目自动跟随最新内置 Skill 版本；已保存自定义配置的项目锁定原版本，当镜像带来新版内置 Skill 时，角色概览与角色编辑页给出「有新版本」提示并支持一键升级，绝不静默覆盖。
+  - `project-cognition`（项目活认知）：默认绑定给 `Manager`、`Developer`、`Reviewer`、`Tester`、`UX reviewer` 与全局管理助手，定义 `../notes/` 下三类动态单源活认知（`product-profile.md` 定位原则、`feature-map.md` 能力级功能地图含 `confirmed|unverified` 状态防把旧 Bug 当功能、`decisions-and-lessons.md` 带日期与 Issue/PR 溯源的取舍与踩坑账本），仓内已有文档时仅写 `ref: <相对路径>` + 简短索引/底线而不抄全文，仓内缺失时维护 `managed:`（初次推断标 `[inferred]`），后续补齐文档时自动退让为 `ref:` 并清理过时节点；
+  - `issue-feature-review`、`issue-bug-triage`（Issue 分类型检视）：默认绑定给 `Reviewer`、`Manager`。前者面向特性/体验改进/新配置类 Issue，执行先做功课、5 步用户视角思考链（定位与历史、需求来源、功能地图复用拦截平行机制、用户场景与好用标准、认知税审查）与 1–3 个聚焦拍板问题（绝不甩空白问卷，未确认新用户概念/配置默认不抢跑 `ready_for_development`）；后者面向缺陷/故障/回归类 Issue，核对功能地图预期行为、复现隔离并给出 `path:line` 根因链与最小修复方案，零产品盘问打扰；
+  - `scenario-acceptance-and-refactor`（场景验收与重构守卫）：默认绑定给 `Reviewer`、`Developer`、`Tester`、`UX reviewer`。覆盖重构/技术债 Issue 的不变量、向后兼容与清旧范围核查，以及特性开发、测试与 PR 检视沿 Issue 用户场景走查体验、5 秒首屏自明（认知税）审查、相邻节点底线与活认知退让清旧同步；
+  - `feishu-cards`（飞书互动卡片，仅飞书渠道生效）：默认绑定给全局管理助手（Web 控制台自动过滤）与飞书群聊助手；
+  - `public-board-customization`、`public-board-design`（公开看板定制）与 `merge-digest`（待合入 PR 汇总与交互合入）：面向服务角色（分别默认绑定给管理助手与管理/群聊助手）。
+  - **独立 QA 保持轻闸门**：`Independent QA` 默认不绑定上述重型 Skill，继续保持 1–3 回合轻量闸门定位。
+  - **版本演进与优雅降级策略**：使用默认配置（`follows_default`）的新/默认项目自动跟随最新内置 Skill 与默认绑定；已保存自定义配置的项目锁定原 `skill_refs`（不强制篡改），可通过角色编辑器的「一键勾选推荐技能」预设按需绑定，且当镜像带来新版内置 Skill 时在角色概览与角色编辑页提示一键升级；内置提示词底座同时提供精简要点降级指引，缺失绑定时也能正常运行。
 
 ## 5. 仓库 Skill（`.agents/skills/`）与独立技能库
 

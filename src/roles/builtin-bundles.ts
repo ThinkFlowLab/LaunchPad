@@ -105,6 +105,22 @@ const BUILTIN_SKILL_LABELS: Record<string, { name: string; description: string }
     name: '好看板设计与响应式布局',
     description: '面向自定义公开看板标签（public_board_extensions）的 5 条内容信息设计原则、零假数据规范、原生 AI 刷新配置、data-board-block 响应式 HTML/CSS 范式及 390/768/1024/1440px 多端布局规范。',
   },
+  'project-cognition': {
+    name: '项目活认知',
+    description: '在项目知识 ../notes/ 维护动态单源项目定位、能力级功能地图（confirmed/unverified）与取舍账本，仓内已有文档写 ref: 引用、缺失时写 managed: 并在补齐后自动退让清旧。',
+  },
+  'issue-feature-review': {
+    name: '特性与体验类 Issue 检视',
+    description: '面向特性/体验改进/新配置类 Issue 的用户视角 5 步思考链（定位与历史、需求来源、功能地图复用、用户场景与好用标准、认知税审查），先做功课给判断、不甩空白问卷。',
+  },
+  'issue-bug-triage': {
+    name: '缺陷与回归类 Issue 排查',
+    description: '面向 Bug/故障/回归类 Issue 的高效技术分诊：核对功能地图预期行为、复现隔离、path:line 根因链与最小修复和回归测试方案，零产品盘问打扰。',
+  },
+  'scenario-acceptance-and-refactor': {
+    name: '场景验收与重构守卫',
+    description: '覆盖重构/技术债 Issue 的不变量、兼容性与清旧范围核查，以及特性开发、测试与 PR 检视的用户场景走查、5 秒首屏自明（认知税）与活认知清旧同步。',
+  },
 };
 
 export interface ResolvedBuiltinBundle {
@@ -206,7 +222,7 @@ export function loadBuiltinBundles(root?: string | URL): BuiltinBundleSpec[] {
   return bundles;
 }
 
-/** Built-in bundles offered to project roles (`planning`, `ci-gates`, `dev-practices`). Excludes channel-scoped and service-role-only bundles. */
+/** Built-in bundles offered to project roles (e.g. `planning`, `ci-gates`, `dev-practices`, `project-cognition`, `issue-review`, `scenario-acceptance`). Excludes channel-scoped and service-role-only bundles. */
 export function projectBuiltinBundles(root?: string | URL): BuiltinBundleSpec[] {
   return loadBuiltinBundles(root).filter(b => !b.channels?.length && (b.default_roles.length > 0 || !b.service_roles.length));
 }
