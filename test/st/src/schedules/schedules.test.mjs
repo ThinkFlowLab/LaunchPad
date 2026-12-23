@@ -63,8 +63,11 @@ async function fixture(t, timeOfDay) {
       aggregate_ms: 0, timezone: 'UTC', enabled: true, ...override } }, client);
     assert.equal(r.value.state, 'succeeded', JSON.stringify(r.value)); return r.value.result.subscription;
   };
-  f.failure = async (incident = randomId()) => await seed(f.h.store, "INSERT INTO schedule_events(event_key,project_id,type,incident,payload,created_at) VALUES(?,'101','task.failed',?,?,?)",
-    'fixture:' + incident, 'task:' + incident, JSON.stringify({ task_id: incident, status: 'failed' }), f.now());
+  f.failure = async (incident = randomId()) => {
+    const key = 'fixture:' + incident;
+    await f.h.store.pg.sql`INSERT INTO channel_event_feed(event_key,project_id,event_type,dedup_key,incident,payload,created_at)
+      VALUES(${key},'101','task.failed',${key},${'task:' + incident},${JSON.stringify({ task_id: incident, status: 'failed' })},${f.now()})`;
+  };
   return f;
 }
 async function otherWorker(f, t, transport) {
@@ -135,7 +138,7 @@ test('a project scheduled task names no Feishu destination, runs only a register
   assert.equal(copyGet(f.h.store, 'SELECT count(*) n FROM schedule_business_runs').n, 1);
   // The plan's run leaves its results in the project: no notification, no chat message, no model call.
   assert.equal(copyGet(f.h.store, 'SELECT count(*) n FROM notification_outbox').n, 0);
-  assert.equal(copyGet(f.h.store, "SELECT count(*) n FROM schedule_events WHERE type='project.daily'").n, 0);
+  assert.equal(Number((await f.h.store.pg.sql`SELECT count(*) AS n FROM channel_event_feed WHERE event_type='project.daily'`)[0].n), 0);
   assert.equal(f.requests.length, modelRequests);
 });
 test('restart recovers an expired lease and two workers/replayed ticks create one occurrence and one business run', async t => {
@@ -382,14 +385,14 @@ test('transaction rollback cannot separate a handler\'s dispatch from its busine
   const f = await fixture(t); let dispatched = 0;
   // The handler's write joins the occurrence's transaction (PostgreSQL), as the Manager check's dispatch event does.
   f.worker.service.register('custom.rollback', { capability: 'tasks.read', dispatch: async (trigger, _actor, guard) => {
-    guard(); dispatched++; await f.h.store.pg.sql`INSERT INTO schedule_events(event_key,project_id,type,incident,payload,created_at)
-      VALUES(${'rollback:' + trigger.run_id},'101','task.failed','rollback','{}',${f.now()})`;
+    guard(); dispatched++; await f.h.store.pg.sql`INSERT INTO channel_event_feed(event_key,project_id,event_type,dedup_key,incident,payload,created_at)
+      VALUES(${'rollback:' + trigger.run_id},'101','task.failed',${'rollback:' + trigger.run_id},'rollback','{}',${f.now()})`;
     return { run_id: trigger.run_id, state: 'succeeded' };
   } });
   await f.create(f.plan({ workflow: 'custom.rollback' })); f.advance(60000); await f.worker.produce(); const claim = await f.worker.claimOccurrence();
   const allowRuns = await pgFault(f.h.store, 'fixture_reject_run', 'INSERT ON schedule_business_runs', 'fixture abort');
   await f.worker.dispatch(claim); assert.equal(dispatched, 1);
-  assert.equal(copyGet(f.h.store, 'SELECT count(*) n FROM schedule_business_runs').n, 0); assert.equal(copyGet(f.h.store, "SELECT count(*) n FROM schedule_events WHERE incident='rollback'").n, 0);
+  assert.equal(copyGet(f.h.store, 'SELECT count(*) n FROM schedule_business_runs').n, 0); assert.equal(Number((await f.h.store.pg.sql`SELECT count(*) AS n FROM channel_event_feed WHERE incident='rollback'`)[0].n), 0);
   await allowRuns();
   // A plan saved by an older version for a workflow nothing handles now cannot run: the next tick pauses it with the reason.
   const s = await f.create(), stored = copyGet(f.h.store, 'SELECT * FROM schedules WHERE id=?', s.id);
@@ -405,7 +408,10 @@ test('subscription aggregates a failure incident, links recovery, respects quiet
   const saved = await command(f, 'notification.register', { subscription: spec }); assert.equal(saved.value.state, 'succeeded', JSON.stringify(saved)); const sub = saved.value.result.subscription;
   await seed(f.h.store, "UPDATE tasks SET status='failed' WHERE id='blocked'"); await f.worker.fanout();
   assert.equal(copyGet(f.h.store, 'SELECT count(*) n FROM notification_outbox').n, 1);
-  for (const [key, type] of [['ci1', 'ci.failed'], ['ci2', 'ci.failed'], ['ci3', 'ci.recovered']]) await seed(f.h.store, 'INSERT INTO schedule_events(event_key,project_id,type,incident,payload,created_at) VALUES(?,\'101\',?,\'ci:workflow_run:77\',?,?)', key, type, JSON.stringify({ run_id: 77 }), f.now());
+  for (const [key, type] of [['ci1', 'ci.failed'], ['ci2', 'ci.failed'], ['ci3', 'ci.recovered']]) {
+    await f.h.store.pg.sql`INSERT INTO channel_event_feed(event_key,project_id,event_type,dedup_key,incident,payload,created_at)
+      VALUES(${key},'101',${type},${key},'ci:workflow_run:77',${JSON.stringify({ run_id: 77 })},${f.now()})`;
+  }
   await f.worker.fanout(); const notifications = copyAll(f.h.store, 'SELECT * FROM notification_outbox ORDER BY created_at,id'); assert.equal(notifications.length, 3);
   const recovery = notifications.find(n => JSON.parse(n.payload).events[0].type === 'ci.recovered'); assert.ok(recovery.parent_id);
   const incident = notifications.find(n => JSON.parse(n.payload).events[0].type === 'ci.failed'); assert.equal(JSON.parse(incident.payload).events.length, 2);
@@ -706,14 +712,14 @@ test('signed CI mutations atomically publish supported events, and approval and 
   const f = await fixture(t);
   const repo = { id: 101, full_name: 'agent-test-zone/admin-fixture-101', owner: { id: 10 } }, run = { id: 4321, run_attempt: 1, status: 'completed', conclusion: 'failure' };
   const send = async (id, conclusion) => f.h.hook(f.a.path, f.a.secret, id, { action: 'completed', repository: repo, workflow_run: { ...run, conclusion } }, { 'X-GitHub-Event': 'workflow_run' });
-  assert.equal((await send('ci-success-first', 'success')).status, 200); assert.equal(copyGet(f.h.store, 'SELECT count(*) n FROM schedule_events').n, 0);
+  assert.equal((await send('ci-success-first', 'success')).status, 200); assert.equal(Number((await f.h.store.pg.sql`SELECT count(*) AS n FROM channel_event_feed WHERE event_type LIKE 'ci.%'`)[0].n), 0);
   assert.equal((await send('ci-fail', 'failure')).status, 200); assert.equal((await send('ci-fail', 'failure')).value.duplicate, true);
   assert.equal((await send('ci-recovery', 'success')).status, 200);
-  assert.deepEqual(copyAll(f.h.store, 'SELECT type FROM schedule_events ORDER BY sequence').map(r => r.type), ['ci.failed', 'ci.recovered']);
+  assert.deepEqual((await f.h.store.pg.sql`SELECT event_type FROM channel_event_feed WHERE event_type LIKE 'ci.%' ORDER BY id`).map(r => String(r.event_type)), ['ci.failed', 'ci.recovered']);
   // A policy left by an older version holds nothing back, and no approval.waiting event exists any more.
   await seed(f.h.store, "INSERT INTO management_policies(tenant_id,approval_operations) VALUES('github.com:10','[\"schedule.register\"]')");
   const saved = await command(f, 'schedule.register', { plan: f.plan() }); assert.equal(saved.value.state, 'succeeded', JSON.stringify(saved.value));
-  assert.equal(copyGet(f.h.store, "SELECT count(*) n FROM schedule_events WHERE type='approval.waiting'").n, 0);
+  assert.equal(Number((await f.h.store.pg.sql`SELECT count(*) AS n FROM channel_event_feed WHERE event_type='approval.waiting'`)[0].n), 0);
   assert.equal(copyGet(f.h.store, "SELECT count(*) n FROM sqlite_master WHERE type='trigger' AND name='schedule_approval_event'").n, 0);
   // Subscriptions saved by an older version drop the event; one left with nothing to watch pauses with a reason.
   const legacy = (id, events) => seed(f.h.store, `INSERT INTO notification_subscriptions(id,tenant_id,project_id,principal_id,spec,revision,state,reason,event_cursor,created_at,updated_at)
@@ -814,14 +820,17 @@ test('subscription preview uses the same quiet-hour parser across a DST fold and
   const f = await fixture(t);
   f.advance(Date.parse('2026-11-01T05:55:00Z') - f.now());
   const spec = { name:'静默窗口',destination_id:f.destination,events:['task.failed'],projects:['101'],aggregate_ms:600000,timezone:'America/New_York',quiet_start:'01:00',quiet_end:'02:00',enabled:true };
-  const counts = () => Object.fromEntries(['notification_subscriptions','notification_outbox','schedule_occurrences','schedule_events','schedule_audit','management_commands'].map(table=>[table,copyGet(f.h.store, `SELECT count(*) n FROM ${table}`).n]));
-  const before = counts(), preview = await query(f,'preview_subscription',{subscription:spec});
+  const counts = async () => ({
+    ...Object.fromEntries(['notification_subscriptions','notification_outbox','schedule_occurrences','schedule_audit','management_commands'].map(table=>[table,copyGet(f.h.store, `SELECT count(*) n FROM ${table}`).n])),
+    channel_event_feed: Number((await f.h.store.pg.sql`SELECT count(*) AS n FROM channel_event_feed`)[0].n),
+  });
+  const before = await counts(), preview = await query(f,'preview_subscription',{subscription:spec});
   assert.equal(preview.hypothetical,true); assert.equal(preview.event_received_at,f.now());
   assert.equal(preview.aggregation_ends_at,Date.parse('2026-11-01T06:05:00Z'));
   assert.equal(preview.first_send_at,Date.parse('2026-11-01T07:00:00Z'));
   assert.equal(preview.destination.type,'p2p'); assert.equal(preview.subscription.projects[0],'101');
   assert.equal((await query(f,'preview_subscription',{subscription:{...spec,enabled:false}})).first_send_at,null);
-  assert.deepEqual(counts(),before);
+  assert.deepEqual(await counts(),before);
 });
 test('subscription preview preserves save validation, project authority and owner-only edit information', async t => {
   const f = await fixture(t), spec = {name:'本人订阅',destination_id:f.destination,events:['ci.failed','ci.recovered'],projects:['101'],aggregate_ms:300000,timezone:'Asia/Shanghai',enabled:true};

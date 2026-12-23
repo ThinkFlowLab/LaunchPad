@@ -2406,7 +2406,7 @@ export class ChannelService {
         EXISTS(SELECT 1 FROM channel_outbox WHERE state IN ('queued','retry','sending') AND GREATEST(next_attempt, profile_deferred_until)<=$1) AS outbox,
         EXISTS(SELECT 1 FROM channel_reactions WHERE state IN ('pending','adding','active','removing') AND next_attempt<=$1) AS reactions,
         coalesce((SELECT max(id) FROM channel_task_results)>(SELECT sequence FROM channel_result_cursor WHERE id=1), false) AS results,
-        (coalesce((SELECT max(id) FROM channel_event_feed)>(SELECT sequence FROM channel_event_cursor WHERE id=1), false)
+        (coalesce((SELECT max(id) FROM channel_event_feed)>coalesce((SELECT sequence FROM event_feed_cursors WHERE consumer_id='channel_event_subscriptions'), 0), false)
           OR EXISTS(SELECT 1 FROM channel_event_task_queue WHERE state='pending' AND next_attempt<=$1)
           OR EXISTS(SELECT 1 FROM channel_event_deliveries WHERE state='pending' AND deliver_after<=$1)) AS event_subs,
         ${checkSources ? sourcesFingerprint : 'NULL::text'} AS sources`, [now] as never) as unknown as { inbox: Row[] | string; outbox: boolean; reactions: boolean; results: boolean; event_subs: boolean; sources: string | null }[];

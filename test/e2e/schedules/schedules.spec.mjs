@@ -142,7 +142,7 @@ test('a group destination of an event subscription stops at preview and before d
     await page.getByLabel('订阅目的地', { exact: true }).selectOption(groupDestination); await page.getByLabel('订阅名称', { exact: true }).fill('群里的失败通知');
     await page.getByRole('button', { name: '保存事件订阅', exact: true }).click(); await expect(editor.getByText('事件订阅已保存', { exact: true })).toBeVisible();
     expect(JSON.parse(copyGet(f.h.store, 'SELECT spec FROM notification_subscriptions').spec).destination_id).toBe(groupDestination);
-    await seed(f.h.store, "INSERT INTO schedule_events(event_key,project_id,type,incident,payload,created_at) VALUES('browser-group-failure','101','task.failed','task:browser-group-failure',?,?)", JSON.stringify({ task_id: 'browser-group-failure', status: 'failed' }), f.now());
+    await f.h.store.pg.sql`INSERT INTO channel_event_feed(event_key,project_id,event_type,dedup_key,incident,payload,created_at) VALUES('browser-group-failure','101','task.failed','browser-group-failure','task:browser-group-failure',${JSON.stringify({ task_id: 'browser-group-failure', status: 'failed' })},${f.now()})`;
     await f.worker.fanout(); expect(copyGet(f.h.store, 'SELECT state FROM notification_outbox').state).toBe('pending');
     const binding = (await channelGet(f.h.store, 'SELECT revision FROM channel_service_bindings'));
     expect((await f.admin('/api/channels/chats/' + chat.id + '/service-binding', 'PUT', { scope: { kind: 'repositories', repositories: ['102'] }, enabled: true, expected_revision: binding.revision })).status).toBe(200);

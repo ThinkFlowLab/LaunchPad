@@ -18,6 +18,7 @@ import { traceEvent } from '../tasks/trace.js';
 import { updateTask } from '../tasks/repo/tasks.js';
 import { insertTaskLog } from '../storage/payloads.js';
 import { channelAll, channelGet } from '../channels/repo.js';
+import { advanceEventFeedCursor, deleteEventFeedCursor, notificationSubscriptionConsumerId } from '../events/feed.js';
 
 // Actively running, queued, or engine-managed wait states that legitimately block a new scheduled occurrence as overlap.
 // Parked/stalled states waiting on human intervention (waiting_permission, waiting_configuration, waiting_environment,
@@ -487,9 +488,14 @@ export class ScheduleService {
     if (operation === 'notification.register' || operation === 'subscription.update') {
       const { spec } = await this.validateSubscription(actor, project, args.subscription); const id = old?.id ?? randomId(), now = this.clock();
       if (old) await sql`UPDATE notification_subscriptions SET spec=${JSON.stringify(spec)},revision=revision+1,state=${spec.enabled ? 'active' : 'paused'},reason=NULL,updated_at=${now} WHERE id=${id}`;
-      else await sql`INSERT INTO notification_subscriptions(id,tenant_id,project_id,principal_id,spec,revision,state,reason,event_cursor,created_at,updated_at)
-        VALUES(${id},${this.store.directory.project(project)!.tenant_id},${project},${actor.principal_id},${JSON.stringify(spec)},1,${spec.enabled ? 'active' : 'paused'},NULL,
-          (SELECT coalesce(max(sequence),0) FROM schedule_events),${now},${now})`;
+      else {
+        const [maxRow] = await sql`SELECT coalesce(max(id), 0) AS n FROM channel_event_feed`;
+        const initialCursor = Number(maxRow?.n ?? 0);
+        await sql`INSERT INTO notification_subscriptions(id,tenant_id,project_id,principal_id,spec,revision,state,reason,event_cursor,created_at,updated_at)
+          VALUES(${id},${this.store.directory.project(project)!.tenant_id},${project},${actor.principal_id},${JSON.stringify(spec)},1,${spec.enabled ? 'active' : 'paused'},NULL,
+            ${initialCursor},${now},${now})`;
+        await advanceEventFeedCursor(sql, notificationSubscriptionConsumerId(id), initialCursor, now);
+      }
       const [row] = await sql`SELECT * FROM notification_subscriptions WHERE id=${id}`;
       if (old) await sql`UPDATE notification_outbox SET state='blocked',last_error='subscription_revoked_or_changed' WHERE subscription_id=${id} AND state IN ('pending','retry')`;
       await this.audit(sql, { ...row!, actor_id: actor.principal_id }, operation, actor, key);
@@ -500,6 +506,7 @@ export class ScheduleService {
     spec.enabled = state === 'active';
     await sql`UPDATE notification_subscriptions SET state=${state},spec=${JSON.stringify(spec)},reason=${state === 'active' ? null : 'user_' + state},revision=revision+1,updated_at=${this.clock()}
       WHERE id=${old!.id}`;
+    if (state === 'deleted') await deleteEventFeedCursor(sql, notificationSubscriptionConsumerId(String(old!.id)));
     await sql`UPDATE notification_outbox SET state='blocked',last_error='subscription_revoked_or_changed' WHERE subscription_id=${old!.id} AND state IN ('pending','retry')`;
     await this.audit(sql, { ...old!, actor_id: actor.principal_id }, operation, actor, key);
     return { subscription: this.subscriptionView((await sql`SELECT * FROM notification_subscriptions WHERE id=${old!.id}`)[0]!) };

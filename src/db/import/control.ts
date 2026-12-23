@@ -47,7 +47,6 @@ const projections: ImportStep = {
       await sql`ALTER TABLE task_write_grants DISABLE TRIGGER board_grants_insert`;
       await sql`ALTER TABLE deliveries DISABLE TRIGGER board_deliveries_insert`;
     }
-    if (hasSourceTable(source, 'schedule_events')) await sql`ALTER TABLE deliveries DISABLE TRIGGER schedule_ci_event`;
   },
 };
 const resumeProjections: ImportStep = {
@@ -59,7 +58,6 @@ const resumeProjections: ImportStep = {
       await sql`ALTER TABLE task_write_grants ENABLE TRIGGER board_grants_insert`;
       await sql`ALTER TABLE deliveries ENABLE TRIGGER board_deliveries_insert`;
     }
-    if (hasSourceTable(source, 'schedule_events')) await sql`ALTER TABLE deliveries ENABLE TRIGGER schedule_ci_event`;
   },
 };
 

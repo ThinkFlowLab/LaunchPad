@@ -115,6 +115,7 @@ async function releaseRepository(store: Store, id: string, audit?: () => void): 
       await sql`DELETE FROM ${sql(table)} WHERE (scope='project' AND scope_id=${id}) OR (scope='schedule' AND (scope_id IN (SELECT id FROM schedules WHERE project_id=${id})
         OR scope_id IN (SELECT id FROM notification_subscriptions WHERE project_id=${id})))`;
     await sql`DELETE FROM schedule_occurrences WHERE project_id=${id}`;
+    await sql`DELETE FROM event_feed_cursors WHERE consumer_id IN (SELECT 'notification_subscriptions:' || id FROM notification_subscriptions WHERE project_id=${id})`;
     for (const table of ['notification_outbox', 'schedules', 'notification_subscriptions', 'schedule_events', 'schedule_operations', 'schedule_audit', 'schedule_migrations'] as const)
       await sql`DELETE FROM ${sql(table)} WHERE project_id=${id}`;
     await sql`DELETE FROM channel_event_deliveries WHERE project_id=${id}`;

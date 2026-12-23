@@ -16,7 +16,7 @@ export const channelTables = ['channel_credentials', 'channel_connectors', 'chan
   'channel_user_names', 'channel_chat_rosters', 'channel_interactive_cards', 'channel_service_bindings', 'channel_service_turns',
   'channel_service_events', 'channel_service_tasks', 'channel_service_turn_messages', 'channel_turn_inputs', 'channel_schedules',
   'channel_schedule_runs', 'channel_task_results', 'channel_result_cursor',
-  'channel_event_feed', 'channel_event_cursor', 'channel_event_task_queue', 'channel_event_subscriptions', 'channel_event_deliveries', 'channel_event_script_proposals'];
+  'channel_event_feed', 'channel_event_cursor', 'event_feed_cursors', 'channel_event_task_queue', 'channel_event_subscriptions', 'channel_event_deliveries', 'channel_event_script_proposals'];
 const known = new Set(channelTables);
 
 const writeTarget = /^\s*(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|UPDATE|DELETE\s+FROM)\s+([A-Za-z_]+)/i;

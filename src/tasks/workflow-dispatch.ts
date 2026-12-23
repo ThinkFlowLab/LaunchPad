@@ -8,7 +8,7 @@ import { registeredRedactor } from '../core/redaction.js';
 import { GitHub } from '../github/client.js';
 import { resolveBotIdentity } from '../github/identity.js';
 import { matchesBranchPattern, matchesWorkflowPattern } from '../public-board/extension-triggers.js';
-import { resolveWorkflowJobMetadata } from '../triggers/storage.js';
+import { resolveWorkflowJobMetadata, type ResolvedWorkflowJobMetadata } from '../triggers/storage.js';
 import { taskInput } from '../storage/payloads.js';
 import { WORKFLOW_DISPATCH_LIMITS, type TaskWorkflowDispatchPolicy } from '../triggers/types.js';
 import { effectiveWrites, heldWriteRefusal, waitForPermission, waitsForPermission } from './grants.js';
@@ -257,6 +257,7 @@ export async function matchBotDispatchedWebhook(
   event: string,
   payload: Json,
   nowMs = Date.now(),
+  options: { resolvedJobMeta?: ResolvedWorkflowJobMetadata | null } = {},
 ): Promise<BotDispatchMatch | null> {
   if (event !== 'workflow_run' && event !== 'workflow_job') return null;
   const db = oldSql(store.pg);
@@ -306,7 +307,7 @@ export async function matchBotDispatchedWebhook(
   }
 
   const resolvedJobMeta = event === 'workflow_job'
-    ? await resolveWorkflowJobMetadata(store, repositoryId, payload)
+    ? (options.resolvedJobMeta !== undefined ? options.resolvedJobMeta : await resolveWorkflowJobMetadata(store, repositoryId, payload))
     : null;
   // For workflow_job with known trigger_event from cached workflow_run metadata, skip non-workflow_dispatch runs.
   if (event === 'workflow_job' && resolvedJobMeta?.trigger_event && resolvedJobMeta.trigger_event !== 'workflow_dispatch') {

@@ -122,7 +122,7 @@ test('approval tightening S2: shadow inspection, promotion gate, override, alert
   const auditActions = (await h.store.pg.sql`SELECT action, resource_id FROM audit WHERE repository_id='201' ORDER BY action`).map(row => String(row.action));
   assert.ok(auditActions.includes('approval.tightening.tightened'));
   assert.equal(auditActions.filter(action => action === 'approval.escape_candidate.queued').length, 2);
-  const events = await h.store.pg.sql`SELECT type, project_id, incident, payload FROM schedule_events WHERE project_id='201' AND type='approval.tightened'`;
+  const events = await h.store.pg.sql`SELECT event_type AS type, project_id, incident, payload FROM channel_event_feed WHERE project_id='201' AND event_type='approval.tightened'`;
   assert.equal(events.length, 1);
   const payload = JSON.parse(String(events[0].payload));
   assert.equal(payload.risk_type_id, 'routine');

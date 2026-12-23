@@ -3,11 +3,13 @@ import assert from 'node:assert/strict';
 import {
   buildCanonicalEventEnvelope,
   buildEventEnvelopeSchema,
+  createNormalizedWebhookContextFromPayload,
   describeEventSchemas,
   detectScriptDataDependencies,
   fromChannelEventItem,
   fromPersonalDelegateEvent,
   fromProjectTriggerFacts,
+  PLATFORM_ALERT_EVENT_TYPES,
   PLATFORM_EVENT_SCHEMA_REGISTRY,
   PLATFORM_EVENT_TYPES,
   resolveCanonicalEventType,
@@ -17,16 +19,24 @@ import { Redactor } from '../../../../dist/agent/common.js';
 import { CHANNEL_EVENT_TYPES } from '../../../../dist/channels/event-catalog.js';
 import { EVENT_TRIGGER_TYPES } from '../../../../dist/triggers/types.js';
 import { ALLOWED_TRIGGER_EVENTS } from '../../../../dist/personal-delegates/guardrails.js';
+import { eventTypes as scheduleAlertEventTypes } from '../../../../dist/schedules/types.js';
 
-test('single-source Event JSON Schema registry covers every channel, trigger, and personal-delegate event', () => {
+test('single-source Event JSON Schema registry covers every channel, alert, trigger, board-extension, task-wait, and personal-delegate event', () => {
   for (const type of CHANNEL_EVENT_TYPES) {
     assert.ok(resolveCanonicalEventType(type), `channel event ${type} must exist in schema registry`);
   }
+  for (const type of scheduleAlertEventTypes) {
+    assert.ok(resolveCanonicalEventType(type), `alert event ${type} must exist in schema registry`);
+  }
+  assert.deepEqual([...scheduleAlertEventTypes], [...PLATFORM_ALERT_EVENT_TYPES], 'schedule alert types must share single source of truth with PLATFORM_ALERT_EVENT_TYPES');
   for (const type of EVENT_TRIGGER_TYPES) {
     assert.ok(resolveCanonicalEventType(type), `project trigger event ${type} must resolve in schema registry`);
   }
   for (const type of ALLOWED_TRIGGER_EVENTS) {
     assert.ok(resolveCanonicalEventType(type), `personal delegate event ${type} must exist in schema registry`);
+  }
+  for (const type of ['push', 'check_suite.completed', 'status', 'deployment_status']) {
+    assert.ok(resolveCanonicalEventType(type), `GitHub task-wait/board event ${type} must exist in schema registry`);
   }
 
   for (const type of PLATFORM_EVENT_TYPES) {
@@ -40,10 +50,18 @@ test('single-source Event JSON Schema registry covers every channel, trigger, an
 
   const channelDesc = describeEventSchemas({ surface: 'channel_subscription' });
   assert.equal(channelDesc.events.length, CHANNEL_EVENT_TYPES.length);
+  const alertDesc = describeEventSchemas({ surface: 'notification_subscription' });
+  assert.equal(alertDesc.events.length, PLATFORM_ALERT_EVENT_TYPES.length);
   const triggerDesc = describeEventSchemas({ surface: 'project_trigger' });
   assert.equal(triggerDesc.events.length, 3);
   const delegateDesc = describeEventSchemas({ surface: 'personal_delegate' });
   assert.equal(delegateDesc.events.length, ALLOWED_TRIGGER_EVENTS.length);
+  const boardDesc = describeEventSchemas({ surface: 'public_board_extension' });
+  assert.deepEqual(boardDesc.events.map(e => e.event_type).sort(), ['push', 'release.published', 'workflow_run.completed']);
+  const waitDesc = describeEventSchemas({ surface: 'task_wait' });
+  for (const requiredWaitType of ['push', 'check_suite.completed', 'check_run.completed', 'status', 'deployment_status', 'workflow_run.completed', 'workflow_job.completed']) {
+    assert.ok(waitDesc.events.some(e => e.event_type === requiredWaitType), `task_wait surface must include ${requiredWaitType}`);
+  }
 });
 
 test('drift-prevention: channel_event_feed items, project trigger facts, and personal delegate snapshots strictly conform to Event JSON Schema', () => {
@@ -277,4 +295,207 @@ test('buildCanonicalEventEnvelope redacts registered secrets and enforces the 12
   assert.ok(Buffer.byteLength(encoded, 'utf8') <= 128 * 1024, 'envelope must stay <= 128 KiB');
   assert.ok(!encoded.includes('ghp_super_secret_token_999999999999'), 'registered secret must be redacted');
   assert.equal(env.raw, undefined, 'oversized raw payload must be dropped before shrinking structured data');
+});
+
+test('drift-prevention: NormalizedWebhookContext.toCanonicalEnvelope and all 6 alert event payloads conform strictly to Draft 2020-12 schemas', () => {
+  const now = Date.parse('2026-12-23T08:00:00Z');
+  const webhookCases = [
+    {
+      event: 'issues',
+      payload: {
+        action: 'opened',
+        sender: { login: 'alice' },
+        issue: { number: 12, title: 'Bug', body: 'Details', state: 'open', labels: [{ name: 'bug' }], user: { login: 'alice' }, assignees: [{ login: 'bob' }], html_url: 'https://github.com/acme/app/issues/12', created_at: '2026-12-23T08:00:00Z' },
+      },
+      expectedType: 'issue.opened',
+    },
+    {
+      event: 'issue_comment',
+      payload: {
+        action: 'created',
+        sender: { login: 'carol' },
+        issue: { number: 12, title: 'Bug', labels: [], user: { login: 'alice' }, assignees: [], html_url: 'https://github.com/acme/app/issues/12' },
+        comment: { id: 901, body: 'Confirmed', user: { login: 'carol' }, html_url: 'https://github.com/acme/app/issues/12#issuecomment-901', created_at: '2026-12-23T08:00:00Z' },
+      },
+      expectedType: 'issue.commented',
+    },
+    {
+      event: 'pull_request',
+      payload: {
+        action: 'closed',
+        sender: { login: 'bob' },
+        pull_request: {
+          number: 42, title: 'Merge fix', body: 'Fixes #12', draft: false, state: 'closed', merged: true,
+          merged_by: { login: 'bob' }, merge_commit_sha: '1111111111111111111111111111111111111111',
+          labels: [{ name: 'fix' }], user: { login: 'alice' }, assignees: [],
+          base: { ref: 'main' }, head: { ref: 'fix/12', sha: '0123456789abcdef0123456789abcdef01234567' },
+          html_url: 'https://github.com/acme/app/pull/42', created_at: '2026-12-23T07:00:00Z',
+        },
+      },
+      expectedType: 'pull_request.merged',
+    },
+    {
+      event: 'workflow_run',
+      payload: {
+        action: 'completed',
+        sender: { login: 'github-actions[bot]' },
+        workflow: { name: 'CI', path: '.github/workflows/ci.yml' },
+        workflow_run: {
+          id: 55001, name: 'CI', display_title: 'CI #12', run_number: 12, run_attempt: 1, status: 'completed',
+          conclusion: 'failure', event: 'push', head_branch: 'main', head_sha: '0123456789abcdef0123456789abcdef01234567',
+          html_url: 'https://github.com/acme/app/actions/runs/55001', created_at: '2026-12-23T07:50:00Z', updated_at: '2026-12-23T08:00:00Z',
+        },
+      },
+      expectedType: 'workflow_run.completed',
+    },
+    {
+      event: 'workflow_job',
+      payload: {
+        action: 'completed',
+        sender: { login: 'github-actions[bot]' },
+        workflow_job: {
+          id: 88001, run_id: 55001, name: 'unit', workflow_name: 'CI', status: 'completed', conclusion: 'failure',
+          head_branch: 'main', head_sha: '0123456789abcdef0123456789abcdef01234567', runner_name: 'arm64-1',
+          html_url: 'https://github.com/acme/app/actions/runs/55001/job/88001', started_at: '2026-12-23T07:55:00Z', completed_at: '2026-12-23T08:00:00Z',
+        },
+      },
+      expectedType: 'workflow_job.completed',
+    },
+    {
+      event: 'release',
+      payload: {
+        action: 'published',
+        sender: { login: 'alice' },
+        release: { id: 301, tag_name: 'v1.0.0', name: 'v1.0.0', body: 'Notes', prerelease: false, draft: false, target_commitish: 'main', author: { login: 'alice' }, html_url: 'https://github.com/acme/app/releases/tag/v1.0.0', published_at: '2026-12-23T08:00:00Z' },
+      },
+      expectedType: 'release.published',
+    },
+    {
+      event: 'push',
+      payload: {
+        ref: 'refs/heads/main',
+        before: '1111111111111111111111111111111111111111',
+        after: '0123456789abcdef0123456789abcdef01234567',
+        created: false,
+        deleted: false,
+        forced: false,
+        compare: 'https://github.com/acme/app/compare/1111111...0123456',
+        pusher: { name: 'alice' },
+        sender: { login: 'alice' },
+        commits: [{ added: ['src/new.ts'], modified: ['README.md'], removed: [] }],
+      },
+      expectedType: 'push',
+    },
+    {
+      event: 'check_run',
+      payload: {
+        action: 'completed',
+        sender: { login: 'github-actions[bot]' },
+        check_run: {
+          id: 7701, name: 'unit', status: 'completed', conclusion: 'success',
+          head_sha: '0123456789abcdef0123456789abcdef01234567',
+          check_suite: { head_branch: 'main' },
+          pull_requests: [{ number: 42, head: { sha: '0123456789abcdef0123456789abcdef01234567' }, base: { ref: 'main' } }],
+          html_url: 'https://github.com/acme/app/runs/7701', started_at: '2026-12-23T07:55:00Z', completed_at: '2026-12-23T08:00:00Z',
+        },
+      },
+      expectedType: 'check_run.completed',
+    },
+    {
+      event: 'check_suite',
+      payload: {
+        action: 'completed',
+        sender: { login: 'github-actions[bot]' },
+        check_suite: {
+          id: 7702, status: 'completed', conclusion: 'failure', head_branch: 'main',
+          head_sha: '0123456789abcdef0123456789abcdef01234567', app: { slug: 'github-actions', name: 'GitHub Actions' },
+          pull_requests: [{ number: 42 }], html_url: 'https://github.com/acme/app/commit/0123456',
+          created_at: '2026-12-23T07:55:00Z', updated_at: '2026-12-23T08:00:00Z',
+        },
+      },
+      expectedType: 'check_suite.completed',
+    },
+    {
+      event: 'status',
+      payload: {
+        id: 8801, context: 'ci/unit', state: 'success', description: 'Passed',
+        sha: '0123456789abcdef0123456789abcdef01234567', branches: [{ name: 'main' }],
+        target_url: 'https://ci.example/8801', sender: { login: 'ci-bot' },
+        created_at: '2026-12-23T08:00:00Z', updated_at: '2026-12-23T08:00:00Z',
+      },
+      expectedType: 'status',
+    },
+    {
+      event: 'deployment_status',
+      payload: {
+        sender: { login: 'deploy-bot' },
+        deployment: { id: 6600, environment: 'staging', ref: 'refs/heads/main', sha: '0123456789abcdef0123456789abcdef01234567' },
+        deployment_status: { id: 6601, environment: 'staging', state: 'success', description: 'Deployed', target_url: 'https://deploy.example/6601', environment_url: 'https://staging.example', created_at: '2026-12-23T08:00:00Z', updated_at: '2026-12-23T08:00:00Z' },
+      },
+      expectedType: 'deployment_status',
+    },
+  ];
+
+  for (const tc of webhookCases) {
+    const ctx = createNormalizedWebhookContextFromPayload({
+      repositoryId: '101',
+      repositoryFullName: 'acme/app',
+      event: tc.event,
+      payload: tc.payload,
+      deliveryId: 'd-1',
+      deliveryRecordId: 'del-1',
+      nowMs: now,
+    });
+    assert.equal(ctx.canonicalEventType, tc.expectedType, `canonicalEventType mismatch for ${tc.event}`);
+    const env = ctx.toCanonicalEnvelope();
+    assert.ok(env, `expected envelope for ${tc.event}`);
+    const check = validateEventEnvelope(env);
+    assert.equal(check.valid, true, `NormalizedWebhookContext envelope for ${tc.event} failed: ${check.errors.join('; ')}`);
+  }
+
+  const alertItems = [
+    { event_type: 'task.failed', dedup_key: 'task:t1:1', payload: { task_id: 't1', status: 'failed', error: 'timeout', attempt: 1 } },
+    { event_type: 'ci.failed', dedup_key: 'ci:d1', payload: { source_event: 'workflow_run', run_id: 55001, conclusion: 'failure', delivery_id: 'd1', incident: 'ci:workflow_run:55001', branch: 'main' } },
+    { event_type: 'ci.recovered', dedup_key: 'ci:d2', payload: { source_event: 'workflow_run', run_id: 55001, conclusion: 'success', delivery_id: 'd2', incident: 'ci:workflow_run:55001', branch: 'main' } },
+    {
+      event_type: 'approval.tightened',
+      dedup_key: 'approval:101:1',
+      payload: {
+        repository_id: '101', risk_type_id: 'routine', mode: 'shadow', action: 'tightened',
+        reasons: ['escape_rate_above_threshold'],
+        window: { merged: 10, escapes: 2, rate: 0.2 }, baseline: { merged: 20, escapes: 0, rate: 0 },
+        threshold_rate: 0.05, nightly_consecutive_failures: 0,
+        overlay: { min_required_approvals: 1, required_signals: ['ai_review_clean'], manual_merge: false },
+      },
+    },
+    {
+      event_type: 'review.pruning.suggested',
+      dedup_key: 'review.pruning:101:r1:zero_adoption:2026-12-23',
+      payload: {
+        repository_id: '101', rule_id: 'r1', category: 'logic', suggestion: 'zero_adoption',
+        reasons: ['zero_adoption'], exposures: 25, adopted: 0, dismissed: 12,
+        adoption_rate: 0, dismissal_rate: 0.48, window_days: 90, min_exposures: 20,
+      },
+    },
+    {
+      event_type: 'review.hotspot.concurrency',
+      dedup_key: 'review.hotspot:101:src/events:2026-12-23',
+      payload: {
+        repository_id: '101', directory: 'src/events', hits: 4, concurrent_open_prs: 3,
+        threshold: 3, open_pr_numbers: [1, 2, 3], window_days: 30,
+      },
+    },
+  ];
+  for (const item of alertItems) {
+    const env = fromChannelEventItem({
+      project_id: '101',
+      repository: 'acme/app',
+      event_type: item.event_type,
+      dedup_key: item.dedup_key,
+      created_at: now,
+      payload: item.payload,
+    });
+    const check = validateEventEnvelope(env);
+    assert.equal(check.valid, true, `alert event ${item.event_type} failed schema validation: ${check.errors.join('; ')}`);
+  }
 });

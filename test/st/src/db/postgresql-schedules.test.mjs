@@ -42,8 +42,11 @@ async function fixture(t) {
     const r = await command(f, 'notification.register', { subscription: subscription(f) }); assert.equal(r.value.state, 'succeeded', JSON.stringify(r.value));
     return r.value.result.subscription;
   };
-  f.failure = () => seed(f.h.store, "INSERT INTO schedule_events(event_key,project_id,type,incident,payload,created_at) VALUES(?,'101','task.failed',?,'{}',?)",
-    'race:' + randomId(), 'task:' + randomId(), f.now());
+  f.failure = () => {
+    const key = 'race:' + randomId();
+    return f.h.store.pg.sql`INSERT INTO channel_event_feed(event_key,project_id,event_type,dedup_key,incident,payload,created_at)
+      VALUES(${key},'101','task.failed',${key},${'task:' + randomId()},'{}',${f.now()})`;
+  };
   f.count = async (table, where = f.h.store.pg.sql``) => Number((await f.h.store.pg.sql`SELECT count(*) AS n FROM ${f.h.store.pg.sql(table)} ${where}`)[0].n);
   return f;
 }
@@ -144,6 +147,10 @@ test('fan-out waits for an event still being written, so the cursor never passes
   await release(); await fanning;
   const incidents = (await f.h.store.pg.sql`SELECT incident FROM notification_outbox ORDER BY incident`).map(row => row.incident);
   assert.deepEqual(incidents, ['task:t-fast', 'task:t-slow']);
-  const [{ cursor, last }] = await f.h.store.pg.sql`SELECT (SELECT event_cursor FROM notification_subscriptions) AS cursor, (SELECT max(sequence) FROM schedule_events) AS last`;
-  assert.equal(cursor, last);
+  const [{ cursor, feedCursor, lastTaskFailed }] = await f.h.store.pg.sql`SELECT
+    (SELECT event_cursor FROM notification_subscriptions) AS cursor,
+    (SELECT sequence FROM event_feed_cursors WHERE consumer_id = 'notification_subscriptions:' || (SELECT id FROM notification_subscriptions LIMIT 1)) AS "feedCursor",
+    (SELECT max(id) FROM channel_event_feed WHERE event_type = 'task.failed') AS "lastTaskFailed"`;
+  assert.ok(Number(cursor) >= Number(lastTaskFailed));
+  assert.equal(Number(feedCursor), Number(cursor));
 });

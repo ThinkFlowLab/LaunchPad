@@ -71,7 +71,7 @@ launchpad 区分 **项目定时任务**、**飞书会话定时任务** 与 **事
 
 事件通知订阅面向实时告警，在项目「定时与通知 → 飞书通知」配置（新建订阅时提供「失败时通知」常用模板）：
 
-- **支持事件**：`task.failed`（任务失败）、`ci.failed`（CI 失败）、`ci.recovered`（CI 恢复，仅针对此前曾失败的运行）、`approval.tightened`（审批策略影子收紧触发）、`review.pruning.suggested`（检视规则低收益/高噪声修剪建议）与 `review.hotspot.concurrency`（热点目录并发预警）。单个订阅最多选择 5 个事件类型，可从这 6 个类型中任选。
+- **支持事件**：`task.failed`（任务失败）、`ci.failed`（CI 失败）、`ci.recovered`（CI 恢复，仅针对此前曾失败的运行）、`approval.tightened`（审批策略影子收紧触发）、`review.pruning.suggested`（检视规则低收益/高噪声修剪建议）与 `review.hotspot.concurrency`（热点目录并发预警）。单个订阅最多选择 5 个事件类型，可从这 6 个类型中任选；上述 6 类平台告警事件及常用 GitHub 事件（含 `push`、`check_suite.completed`、`status`、`deployment_status`）均已纳入平台统一 Event JSON Schema 目录（`GET /api/events/schemas`），并与飞书会话事件订阅共用单一平台事件流与 14 天滚动留存。
 - **飞书目的地**：直接在编辑器中选择本人已绑定且可读本项目的私聊，或本人有权管理且范围覆盖本项目的飞书群；保存时自动登记，每次发送前都会重新核验绑定与项目权限。`list_schedule_destinations` 为每个目的地返回 `chat_id` 和 `name`（群名，或私聊对象的飞书名字；还没读到时为 `null`），管理助手按名称称呼会话，原样展示 `chat_id`，不当作密钥遮盖。
 - **聚合、静默时段与预览**：支持配置聚合窗口（合并短时间内的同类事件）、IANA 时区与静默时段（静默期告警顺延发送），并提供「假设此刻收到事件」的预计发送时间预览。
 - **发送记录与人工补发**：页面独立展示触发记录、通知发送明细与审计；网络波动会自动退避重试，结果不确定的项标记为 `unknown` 供人工核对后再决定是否显式补发。

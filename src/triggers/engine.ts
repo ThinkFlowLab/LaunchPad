@@ -26,6 +26,7 @@ import {
   recordAndEvaluateScriptErrorEscalation,
   resolveCanonicalEventType,
   type EventFilterResult,
+  type NormalizedWebhookContext,
 } from '../events/index.js';
 import {
   recordWorkflowRunMetadata,
@@ -650,10 +651,11 @@ function matchWebhookTrigger(
   payload: Json,
   scheduleGuardFallback: ScheduleGuardFallbackMatch | null = null,
   resolvedJobMeta: ResolvedWorkflowJobMetadata | null = null,
+  normalized: NormalizedWebhookContext | null = null,
 ): { dedupKey: string; facts: Record<string, unknown> } | null {
   if (spec.event !== event) return null;
   const p = payload as any;
-  const action = typeof p?.action === 'string' ? p.action.toLowerCase() : '';
+  const action = normalized ? (normalized.action ?? '') : (typeof p?.action === 'string' ? p.action.toLowerCase() : '');
   const wantedAction = spec.filters.action || 'completed';
   if (action !== wantedAction) return null;
 
@@ -661,11 +663,11 @@ function matchWebhookTrigger(
     const run = p?.workflow_run;
     if (!run || typeof run !== 'object') return null;
     const wf = p?.workflow && typeof p.workflow === 'object' ? p.workflow : null;
-    const wfName = String(wf?.name || run.name || '');
-    const wfPath = String(wf?.path || run.path || '');
-    const branch = String(run.head_branch || '');
-    const conclusion = typeof run.conclusion === 'string' ? run.conclusion.toLowerCase() : '';
-    const triggerEvent = typeof run.event === 'string' ? run.event.toLowerCase() : '';
+    const wfName = normalized ? (normalized.workflow_name ?? '') : String(wf?.name || run.name || '');
+    const wfPath = normalized ? (normalized.workflow_path ?? '') : String(wf?.path || run.path || '');
+    const branch = normalized ? (normalized.branch ?? '') : String(run.head_branch || '');
+    const conclusion = normalized ? (normalized.conclusion ?? '') : (typeof run.conclusion === 'string' ? run.conclusion.toLowerCase() : '');
+    const triggerEvent = normalized ? (normalized.trigger_event ?? '') : (typeof run.event === 'string' ? run.event.toLowerCase() : '');
 
     if (spec.filters.workflow && !matchesWorkflowPattern(wfName, wfPath, spec.filters.workflow)) return null;
     if (spec.filters.branch && !matchesBranchPattern(branch, spec.filters.branch)) return null;
@@ -680,7 +682,7 @@ function matchWebhookTrigger(
       if (!eventMatched && !fallbackMatchesSchedule) return null;
     }
 
-    const runId = Number(run.id);
+    const runId = normalized?.run_id ?? Number(run.id);
     if (!Number.isSafeInteger(runId) || runId < 1) return null;
     const attempt = Number.isSafeInteger(Number(run.run_attempt)) && Number(run.run_attempt) >= 1 ? Number(run.run_attempt) : 1;
     const pullRequests = Array.isArray(run.pull_requests)
@@ -702,16 +704,16 @@ function matchWebhookTrigger(
         workflow: wfName || wfPath || null,
         workflow_name: wfName || null,
         workflow_path: wfPath || null,
-        display_title: typeof run.display_title === 'string' && run.display_title.trim()
+        display_title: normalized?.display_title ?? (typeof run.display_title === 'string' && run.display_title.trim()
           ? run.display_title.trim()
-          : (wfName || wfPath || null),
-        run_name: typeof run.name === 'string' && run.name.trim() ? run.name.trim() : (wfName || null),
+          : (wfName || wfPath || null)),
+        run_name: normalized?.run_name ?? (typeof run.name === 'string' && run.name.trim() ? run.name.trim() : (wfName || null)),
         workflow_id: run.workflow_id ?? wf?.id ?? null,
         run_id: runId,
         run_number: run.run_number ?? null,
         run_attempt: attempt,
         branch: branch || null,
-        head_sha: typeof run.head_sha === 'string' ? run.head_sha : null,
+        head_sha: normalized?.head_sha ?? (typeof run.head_sha === 'string' ? run.head_sha : null),
         pr_number: prNumber,
         ...(pullRequests.length ? { pull_requests: pullRequests } : {}),
         conclusion: conclusion || null,
@@ -726,7 +728,7 @@ function matchWebhookTrigger(
         html_url: typeof run.html_url === 'string' ? run.html_url : null,
         created_at: typeof run.created_at === 'string' ? run.created_at : null,
         updated_at: typeof run.updated_at === 'string' ? run.updated_at : null,
-        actor: run.triggering_actor?.login ?? run.actor?.login ?? p?.sender?.login ?? null,
+        actor: normalized?.actor ?? (run.triggering_actor?.login ?? run.actor?.login ?? p?.sender?.login ?? null),
       },
     };
   }
@@ -734,20 +736,21 @@ function matchWebhookTrigger(
   if (event === 'workflow_job') {
     const job = p?.workflow_job;
     if (!job || typeof job !== 'object') return null;
-    const wfName = String(job.workflow_name || p?.workflow?.name || resolvedJobMeta?.workflow_name || '');
-    const wfPath = String(p?.workflow?.path || resolvedJobMeta?.workflow_path || '');
-    const jobName = String(job.name || '');
-    const branch = String(job.head_branch || '');
-    const conclusion = typeof job.conclusion === 'string' ? job.conclusion.toLowerCase() : '';
+    const wfName = normalized ? (normalized.workflow_name ?? '') : String(job.workflow_name || p?.workflow?.name || resolvedJobMeta?.workflow_name || '');
+    const wfPath = normalized ? (normalized.workflow_path ?? '') : String(p?.workflow?.path || resolvedJobMeta?.workflow_path || '');
+    const jobName = normalized ? (normalized.job_name ?? '') : String(job.name || '');
+    const branch = normalized ? (normalized.branch ?? '') : String(job.head_branch || '');
+    const conclusion = normalized ? (normalized.conclusion ?? '') : (typeof job.conclusion === 'string' ? job.conclusion.toLowerCase() : '');
 
     if (spec.filters.workflow && !matchesWorkflowPattern(wfName, wfPath, spec.filters.workflow)) return null;
     if (spec.filters.job_name && !matchesBranchPattern(jobName.toLowerCase(), spec.filters.job_name.toLowerCase())) return null;
     if (spec.filters.branch && !matchesBranchPattern(branch, spec.filters.branch)) return null;
     if (spec.filters.conclusions?.length && (!conclusion || !spec.filters.conclusions.includes(conclusion))) return null;
 
-    const jobId = Number(job.id);
+    const jobId = normalized?.job_id ?? Number(job.id);
     if (!Number.isSafeInteger(jobId) || jobId < 1) return null;
-    const runId = Number.isSafeInteger(Number(job.run_id)) && Number(job.run_id) > 0 ? Number(job.run_id) : null;
+    const runId = normalized?.run_id ?? (Number.isSafeInteger(Number(job.run_id)) && Number(job.run_id) > 0 ? Number(job.run_id) : null);
+    const triggerEvent = normalized?.trigger_event ?? resolvedJobMeta?.trigger_event ?? null;
     return {
       dedupKey: `workflow_job:${jobId}`,
       facts: {
@@ -759,10 +762,10 @@ function matchWebhookTrigger(
         job_name: jobName || null,
         run_id: runId,
         branch: branch || null,
-        head_sha: typeof job.head_sha === 'string' ? job.head_sha : null,
+        head_sha: normalized?.head_sha ?? (typeof job.head_sha === 'string' ? job.head_sha : null),
         pr_number: resolvedJobMeta?.pr_number ?? null,
         conclusion: conclusion || null,
-        ...(resolvedJobMeta?.trigger_event ? { trigger_event: resolvedJobMeta.trigger_event } : {}),
+        ...(triggerEvent ? { trigger_event: triggerEvent } : {}),
         ...(scheduleGuardFallback
           ? {
               schedule_guard_fallback: true,
@@ -798,12 +801,13 @@ export async function evaluateWebhookEventTriggers(
   event: string,
   payload: Json,
   deliveryId: string | null,
-  options: { now?: number } = {},
+  options: { now?: number; normalized?: NormalizedWebhookContext | null } = {},
 ): Promise<EvaluateTriggersResult> {
   const result: EvaluateTriggersResult = { matched: 0, createdTaskIds: [], skipped: [] };
   if (event !== 'workflow_run' && event !== 'workflow_job') return result;
   const nowMs = options.now ?? Date.now();
-  if (event === 'workflow_run') {
+  const normalized = options.normalized ?? null;
+  if (event === 'workflow_run' && !normalized) {
     await recordWorkflowRunMetadata(store, repositoryId, event, payload, nowMs);
   }
 
@@ -812,22 +816,25 @@ export async function evaluateWebhookEventTriggers(
 
   const payloadObj = payload as any;
   const webhookRunIdRaw = event === 'workflow_run' ? payloadObj?.workflow_run?.id : payloadObj?.workflow_job?.run_id;
-  const webhookRunId = Number.isSafeInteger(Number(webhookRunIdRaw)) && Number(webhookRunIdRaw) > 0
+  const webhookRunId = normalized?.run_id ?? (Number.isSafeInteger(Number(webhookRunIdRaw)) && Number(webhookRunIdRaw) > 0
     ? Number(webhookRunIdRaw)
-    : null;
-  const scheduleGuardFallback = await findScheduleGuardFallbackByRunId(store, repositoryId, webhookRunId);
+    : null);
+  const scheduleGuardFallback = normalized?.enriched
+    ? normalized.scheduleGuardFallback
+    : await findScheduleGuardFallbackByRunId(store, repositoryId, webhookRunId);
   const resolvedJobMeta = event === 'workflow_job'
-    ? await resolveWorkflowJobMetadata(store, repositoryId, payload)
+    ? (normalized?.enriched ? normalized.resolvedJobMeta : await resolveWorkflowJobMetadata(store, repositoryId, payload))
     : null;
 
   // Resolve bot-dispatched status once per webhook delivery (and backfill run_id if correlated).
   let botMatch: Promise<BotDispatchMatch> | null = null;
   const getBotMatch = (): Promise<BotDispatchMatch> => {
     if (scheduleGuardFallback) return Promise.resolve(null);
-    botMatch ??= matchBotDispatchedWebhook(store, repositoryId, event, payload, nowMs);
+    if (normalized?.botDispatchResolved) return Promise.resolve(normalized.botDispatch);
+    botMatch ??= matchBotDispatchedWebhook(store, repositoryId, event, payload, nowMs, { resolvedJobMeta });
     return botMatch;
   };
-  const match = (spec: EventTriggerSpec) => matchWebhookTrigger(spec, event, payload, scheduleGuardFallback, resolvedJobMeta);
+  const match = (spec: EventTriggerSpec) => matchWebhookTrigger(spec, event, payload, scheduleGuardFallback, resolvedJobMeta, normalized);
 
   // Each trigger fires in its own transaction (a delivery's webhook processing has none around this).
   for (const { row, spec } of rows) {

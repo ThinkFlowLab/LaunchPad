@@ -1,4 +1,5 @@
 import type { Row, Store } from '../../storage/database.js';
+import { appendPlatformEvent } from '../../events/feed.js';
 import {
   DEFAULT_HOTSPOT_SETTINGS,
   parseJsonValue,
@@ -133,11 +134,14 @@ export async function emitScheduleEvent(store: Store, input: {
   payload: Record<string, unknown>;
   createdAt: number;
 }): Promise<boolean> {
-  await store.pg.sql`SELECT pg_advisory_xact_lock_shared(hashtextextended('schedule_events', 0))`;
-  const rows = await store.pg.sql`
-    INSERT INTO schedule_events(event_key, project_id, type, incident, payload, created_at)
-    VALUES(${input.eventKey}, ${input.projectId}, ${input.type}, ${input.incident}, ${JSON.stringify(input.payload)}, ${input.createdAt})
-    ON CONFLICT (event_key) DO NOTHING
-    RETURNING sequence`;
-  return rows.length > 0;
+  const inserted = await appendPlatformEvent(store.pg.sql, {
+    event_key: input.eventKey,
+    project_id: input.projectId,
+    event_type: input.type,
+    dedup_key: input.eventKey,
+    incident: input.incident,
+    payload: JSON.stringify(input.payload),
+    created_at: input.createdAt,
+  });
+  return inserted !== null;
 }

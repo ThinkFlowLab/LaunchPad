@@ -24,6 +24,12 @@ import type { Queryable } from '../db/database.js';
 import { readAccount, readRepository } from '../tasks/repo/reads.js';
 import { readPolicy } from '../projects/repo/configuration.js';
 import { evaluatePersonalDelegatesForWebhook } from '../personal-delegates/matcher.js';
+import {
+  buildNormalizedWebhookContext,
+  createNormalizedWebhookContextFromPayload,
+  recordCiFeedEventFromWebhook,
+  type NormalizedWebhookContext,
+} from '../events/webhook-intake.js';
 import type { WebhookInboxRow } from './webhook-processor.js';
 
 export interface BranchCleanupTarget {
@@ -108,6 +114,7 @@ export async function processWebhookDelivery(
   const taskOwner = await project();
   const tasks: Json = {};
   let scheduleGuardWake = false;
+  let normalized: NormalizedWebhookContext | null = null;
   if (taskOwner) {
     const ownerId = String(taskOwner.id), policy = await readPolicy(store, ownerId);
     await actionsWebhook(store, ownerId, item.event, payload);
@@ -115,9 +122,22 @@ export async function processWebhookDelivery(
     scheduleGuardWake = (await scheduleGuardWebhook(store, ownerId, item.event, payload, nowMs)).wake;
     await recordWorkflowRunMetadata(store, ownerId, item.event, payload, nowMs);
     await collectPrMetricsWebhook(store, ownerId, item.event, payload, item.delivery_id, nowMs);
+
+    // Single-pass webhook normalization & DB enrichment before fanning out to downstream consumers.
+    normalized = await buildNormalizedWebhookContext(store, {
+      repositoryId: ownerId,
+      repositoryFullName: String(taskOwner.full_name ?? (payload.repository as Json | undefined)?.full_name ?? ownerId),
+      event: item.event,
+      payload,
+      deliveryId: item.delivery_id,
+      deliveryRecordId: item.delivery_record_id,
+      nowMs,
+      enrich: Boolean(policy?.enabled),
+    });
+
     const subNow = subscriptionFallbackConfig().now?.() ?? (options.now ? nowMs : undefined);
     const subscriptionMatch = policy?.enabled
-      ? await matchWebhookSubscriptions(store, ownerId, item.event, payload, item.delivery_record_id, subNow)
+      ? await matchWebhookSubscriptions(store, ownerId, item.event, payload, item.delivery_record_id, subNow, { normalized })
       : { matched: [], tasksWoken: [] };
     if (subscriptionMatch.matched.length) {
       Object.assign(tasks, {
@@ -128,7 +148,7 @@ export async function processWebhookDelivery(
     tasks.tasks_created = await queueWebhook(store, ownerId, item.event, payload, item.delivery_record_id, currentPullRequest,
       { botWakePreflight, githubUrl: options.githubUrl, now: nowMs });
     const eventTriggerMatch = policy?.enabled
-      ? await evaluateWebhookEventTriggers(store, ownerId, item.event, payload, item.delivery_record_id, { now: nowMs })
+      ? await evaluateWebhookEventTriggers(store, ownerId, item.event, payload, item.delivery_record_id, { now: nowMs, normalized })
       : { matched: 0, createdTaskIds: [], skipped: [] };
     if (eventTriggerMatch.matched > 0) {
       tasks.tasks_created = Number(tasks.tasks_created || 0) + eventTriggerMatch.createdTaskIds.length;
@@ -141,10 +161,12 @@ export async function processWebhookDelivery(
       await ingestWebhookChannelEvent(store, ownerId, item.event, payload, item.delivery_id, {
         now: nowMs,
         githubUrl: options.githubUrl,
+        normalized,
       });
       const delegateMatch = await evaluatePersonalDelegatesForWebhook(store, taskOwner, item.event, payload, item.delivery_id, {
         githubUrl: options.githubUrl,
         now: nowMs,
+        normalized,
         onCancelRun: runId => options.personalDelegates?.cancelRun(runId),
         onEnqueued: () => options.personalDelegates?.wake(),
       });
@@ -158,11 +180,11 @@ export async function processWebhookDelivery(
     if (
       policy?.enabled
       && !subscriptionMatch.matched.length
-      && await shouldFallbackWebhookToManager(store, ownerId, item.event, payload, subNow)
+      && await shouldFallbackWebhookToManager(store, ownerId, item.event, payload, subNow, { normalized })
       && !(await store.pg.sql`SELECT 1 FROM dispatch_events WHERE repository_id=${ownerId} AND delivery_id=${item.delivery_record_id}
         AND state='pending' LIMIT 1`).length
     ) {
-      const fallbackQueued = await queueSubscriptionFallbackEvent(store, ownerId, item.event, payload, item.delivery_record_id, subNow);
+      const fallbackQueued = await queueSubscriptionFallbackEvent(store, ownerId, item.event, payload, item.delivery_record_id, subNow, { normalized });
       if (fallbackQueued) Object.assign(tasks, { subscription_fallback_queued: fallbackQueued });
     }
   }
@@ -170,8 +192,17 @@ export async function processWebhookDelivery(
   // The public board's queue and the commit checks are written before the delivery's own transaction: a later attempt of
   // a delivery whose transaction below failed queues and upserts them again harmlessly.
   const freshOwner = await project();
+  const boardNormalized = normalized ?? createNormalizedWebhookContextFromPayload({
+    repositoryId: repoId || String((payload.repository as Json | undefined)?.id ?? ''),
+    repositoryFullName: String(freshOwner?.full_name ?? (payload.repository as Json | undefined)?.full_name ?? repoId),
+    event: item.event,
+    payload,
+    deliveryId: item.delivery_id,
+    deliveryRecordId: item.delivery_record_id,
+    nowMs,
+  });
   await boardWebhook(store, item.account_id, item.event, payload, {}, wasPrivate);
-  await boardExtensionWebhook(store, item.account_id, item.event, payload, { now: nowMs });
+  await boardExtensionWebhook(store, item.account_id, item.event, payload, { now: nowMs, normalized: boardNormalized });
   if (freshOwner) await recordCheckWebhook(store, String(freshOwner.id), item.event, payload);
   if (freshOwner) await recordPullRequestLinks(store, String(freshOwner.id), payload, nowMs);
   return store.pg.transaction(async sql => {
@@ -187,6 +218,18 @@ export async function processWebhookDelivery(
     let branchCleanup: BranchCleanupTarget | null = null;
     if (freshOwner) {
       const ownerId = String(freshOwner.id);
+      const ciCtx = normalized && normalized.repositoryId === ownerId
+        ? normalized
+        : createNormalizedWebhookContextFromPayload({
+            repositoryId: ownerId,
+            repositoryFullName: String(freshOwner.full_name ?? (payload.repository as Json | undefined)?.full_name ?? ownerId),
+            event: item.event,
+            payload,
+            deliveryId: item.delivery_id,
+            deliveryRecordId: item.delivery_record_id,
+            nowMs,
+          });
+      await recordCiFeedEventFromWebhook(sql, store, ciCtx);
       if (['issues', 'pull_request'].includes(item.event)) {
         await sql`DELETE FROM external_events WHERE received_at<=${new Date(nowMs - 86_400_000)}`;
         // Cross-endpoint redeliveries must not restart the first delivery's 24-hour window.

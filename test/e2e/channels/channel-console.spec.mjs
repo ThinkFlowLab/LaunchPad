@@ -564,6 +564,7 @@ test('Feishu conversation event subscriptions support deep link, Event JSON Sche
       }),
       now - 900_000,
     );
+    await f.h.store.pg.sql`UPDATE event_feed_cursors SET sequence = COALESCE((SELECT MAX(id) FROM channel_event_feed), 0) WHERE consumer_id = 'channel_event_subscriptions'`;
     await f.h.store.pg.sql`UPDATE channel_event_cursor SET sequence = COALESCE((SELECT MAX(id) FROM channel_event_feed), 0) WHERE id = 1`;
 
     await page.setViewportSize({ width: 1440, height: 1000 });

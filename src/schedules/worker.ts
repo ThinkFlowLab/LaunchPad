@@ -12,6 +12,12 @@ import { decideDeferredDelivery, profileUnavailableBackoff, type DeliveryPolicyD
 import { nextAllowedTime } from '../identity/profile/quiet-hours.js';
 import type { ControlledTrigger, Plan, SubscriptionSpec } from './types.js';
 import { channelGet } from '../channels/repo.js';
+import {
+  acquirePlatformEventFeedHorizon,
+  advanceEventFeedCursor,
+  notificationSubscriptionConsumerId,
+  readEventFeedCursor,
+} from '../events/feed.js';
 
 export interface NotificationTransport {
   send(row: Row, guard: () => Promise<void>): Promise<string>;
@@ -218,13 +224,9 @@ export class Scheduler {
   async fanout(): Promise<void> {
     const now = this.service.clock();
     // Sequences are taken before their events commit, so a later one can be visible while an earlier one is not yet. The
-    // horizon waits for the writers still adding events (they hold the feed lock shared, 0021), then reads in a new
-    // statement: every sequence up to it is settled, and the cursors never pass one still to come.
-    const horizon = await this.store.pg.transaction(async sql => {
-      await sql`SELECT pg_advisory_xact_lock(hashtextextended('schedule_events', 0))`;
-      const [row] = await sql`SELECT coalesce(max(sequence), 0) AS n FROM schedule_events`;
-      return Number(row!.n);
-    });
+    // horizon waits for writers still adding events to the unified platform feed (they hold the shared feed lock), then
+    // reads in a new statement: every id up to horizon is settled, and consumer cursors never pass one still to come.
+    const horizon = await acquirePlatformEventFeedHorizon(this.store);
     for (const sub of await this.store.pg.sql`SELECT id FROM notification_subscriptions WHERE state='active'`) await this.store.pg.transaction(async sql => {
       const [current] = await sql`SELECT * FROM notification_subscriptions WHERE id=${sub.id} AND state='active' FOR UPDATE SKIP LOCKED`; if (!current) return;
       const spec = JSON.parse(current.spec) as SubscriptionSpec;
@@ -239,32 +241,52 @@ export class Scheduler {
         return;
       }
       const deliveryClass = destination.event.chat_type === 'group' ? 'group' : destination.profileRecipientId ? 'async_personal' : 'interactive';
-      let cursor = current.event_cursor;
-      for (const event of await sql`SELECT * FROM schedule_events WHERE project_id=${current.project_id} AND sequence>${current.event_cursor} AND sequence<=${horizon} ORDER BY sequence LIMIT 500`) {
-        if (spec.events.includes(event.type)) {
-          const [original] = await sql`SELECT * FROM notification_outbox WHERE subscription_id=${current.id} AND incident=${event.incident} ORDER BY created_at,id LIMIT 1`;
-          // Ignore a success without a failure in this subscription; it is not a recovery notification.
-          if (event.type !== 'ci.recovered' || original) {
-            const key = `sub:${current.id}:${current.revision}:${event.incident}:${spec.aggregate_ms ? Math.floor(event.created_at / Math.max(1, spec.aggregate_ms)) : 'incident'}:${event.type === 'ci.recovered' ? 'recovery' : 'failure'}`;
-            const [pending] = await sql`SELECT * FROM notification_outbox WHERE logical_key=${key}`;
-            const previous = pending ? JSON.parse(pending.payload) : { events: [], text: '' };
-            const events = [...previous.events, { sequence: event.sequence, type: event.type, evidence: JSON.parse(event.payload), at: event.created_at }];
-            const repo = await repositoryName(sql, current.project_id);
-            const payload = { events, text: `${repo} · ${event.type}\n关联：${event.incident}\n聚合观测 ${events.length} 条；${spec.timezone}\n来源：${events.map(e => this.eventUrl(repo, current.project_id, e)).join('\n')}\n解除订阅：${(this.service.channels.options.origin ?? '') + '/#/management'}（订阅 ${current.id}）` };
-            if (pending && ['pending', 'retry'].includes(pending.state)) await sql`UPDATE notification_outbox SET payload=${JSON.stringify(payload)} WHERE id=${pending.id}`;
-            else if (!pending) {
-              const baseAt = Math.max(now, event.created_at + spec.aggregate_ms), policyUntil = quietUntil(spec, baseAt);
-              await this.enqueue(sql, { tenant_id: current.tenant_id, project_id: current.project_id, destination_id: spec.destination_id, subscription_id: current.id,
-                subscription_revision: current.revision, actor_id: current.principal_id, authorization: JSON.stringify(authorization),
-                logical_key: key, incident: event.incident, parent_id: original?.id, payload,
-                next_attempt: baseAt, delivery_class: deliveryClass, profile_recipient_id: deliveryClass === 'async_personal' ? destination.profileRecipientId : null,
-                policy_deferred_until: policyUntil > baseAt ? policyUntil : 0 });
+      const consumerId = notificationSubscriptionConsumerId(String(current.id));
+      const savedCursor = await readEventFeedCursor(sql, consumerId, { forUpdate: true });
+      const initialCursor = savedCursor.found ? savedCursor.sequence : Number(current.event_cursor ?? 0);
+      let cursor = initialCursor;
+      let batches = 0;
+      while (cursor < horizon && batches < 20) {
+        batches++;
+        const rows = await sql`SELECT id, event_key, project_id, event_type, incident, payload, created_at
+          FROM channel_event_feed
+          WHERE project_id=${current.project_id} AND id>${cursor} AND id<=${horizon}
+          ORDER BY id ASC LIMIT 500`;
+        for (const event of rows) {
+          const eventType = String(event.event_type);
+          const eventId = Number(event.id);
+          const createdAt = Number(event.created_at);
+          if (spec.events.includes(eventType)) {
+            const incident = String(event.incident ?? event.event_key);
+            const [original] = await sql`SELECT * FROM notification_outbox WHERE subscription_id=${current.id} AND incident=${incident} ORDER BY created_at,id LIMIT 1`;
+            // Ignore a success without a failure in this subscription; it is not a recovery notification.
+            if (eventType !== 'ci.recovered' || original) {
+              const key = `sub:${current.id}:${current.revision}:${incident}:${spec.aggregate_ms ? Math.floor(createdAt / Math.max(1, spec.aggregate_ms)) : 'incident'}:${eventType === 'ci.recovered' ? 'recovery' : 'failure'}`;
+              const [pending] = await sql`SELECT * FROM notification_outbox WHERE logical_key=${key}`;
+              const previous = pending ? JSON.parse(pending.payload) : { events: [], text: '' };
+              const events = [...previous.events, { sequence: eventId, type: eventType, evidence: JSON.parse(String(event.payload)), at: createdAt }];
+              const repo = await repositoryName(sql, current.project_id);
+              const payload = { events, text: `${repo} · ${eventType}\n关联：${incident}\n聚合观测 ${events.length} 条；${spec.timezone}\n来源：${events.map(e => this.eventUrl(repo, current.project_id, e)).join('\n')}\n解除订阅：${(this.service.channels.options.origin ?? '') + '/#/management'}（订阅 ${current.id}）` };
+              if (pending && ['pending', 'retry'].includes(pending.state)) await sql`UPDATE notification_outbox SET payload=${JSON.stringify(payload)} WHERE id=${pending.id}`;
+              else if (!pending) {
+                const baseAt = Math.max(now, createdAt + spec.aggregate_ms), policyUntil = quietUntil(spec, baseAt);
+                await this.enqueue(sql, { tenant_id: current.tenant_id, project_id: current.project_id, destination_id: spec.destination_id, subscription_id: current.id,
+                  subscription_revision: current.revision, actor_id: current.principal_id, authorization: JSON.stringify(authorization),
+                  logical_key: key, incident, parent_id: original?.id, payload,
+                  next_attempt: baseAt, delivery_class: deliveryClass, profile_recipient_id: deliveryClass === 'async_personal' ? destination.profileRecipientId : null,
+                  policy_deferred_until: policyUntil > baseAt ? policyUntil : 0 });
+              }
             }
           }
+          cursor = eventId;
         }
-        cursor = event.sequence;
+        if (rows.length < 500) {
+          cursor = horizon;
+          break;
+        }
       }
-      if (cursor !== current.event_cursor) {
+      if (!savedCursor.found || cursor !== initialCursor || cursor !== Number(current.event_cursor ?? 0)) {
+        await advanceEventFeedCursor(sql, consumerId, cursor, now);
         await sql`UPDATE notification_subscriptions SET event_cursor=${cursor} WHERE id=${current.id}`;
       }
     });

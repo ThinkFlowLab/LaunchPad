@@ -5,6 +5,7 @@ import { traceEvent } from './trace.js';
 import { insertTaskLog, storedInput, taskInput } from '../storage/payloads.js';
 import { matchesBranchPattern } from '../public-board/extension-triggers.js';
 import { resolveWorkflowJobMetadata, type ResolvedWorkflowJobMetadata } from '../triggers/storage.js';
+import type { NormalizedWebhookContext } from '../events/webhook-intake.js';
 import { expr, updateTask } from './repo/tasks.js';
 import { oldRow } from './repo/shape.js';
 import { repositoryActor } from './repo/reads.js';
@@ -747,6 +748,160 @@ function basenameOf(path: unknown): string | null {
   if (typeof path !== 'string' || !path.trim()) return null;
   const parts = path.trim().split('/');
   return parts.at(-1) || null;
+}
+
+export function extractWebhookSubscriptionFactsFromContext(ctx: NormalizedWebhookContext): ExtractedWebhookFacts {
+  const p = ctx.payload as any;
+  const normalizedEvent = ctx.normalizedEvent;
+  const action = ctx.action;
+  const route = ctx.route;
+  const run_id = normalizedEvent === 'check_suite' ? null : ctx.run_id;
+  const workflow_candidates = [...ctx.workflow_candidates];
+  const head_sha = ctx.head_sha;
+  const branch = ctx.branch ? ctx.branch.toLowerCase() : null;
+  const object_numbers = [...ctx.object_numbers];
+  const conclusion = ctx.conclusion;
+  const merged = ctx.merged;
+  const job_name = ctx.job_name ? ctx.job_name.toLowerCase() : null;
+  const trigger_event = ctx.trigger_event;
+  const created_at_ms = ctx.created_at_ms;
+  const resolvedJobPath = normalizedEvent === 'workflow_job' ? ctx.workflow_path : null;
+  const resolvedJobWorkflowName = normalizedEvent === 'workflow_job' ? (ctx.resolvedJobMeta?.workflow_name ?? null) : null;
+
+  let summary = route;
+  if (normalizedEvent === 'workflow_run' && p?.workflow_run) {
+    summary = `workflow_run.${action ?? 'event'} ${p.workflow_run.name || p.workflow_run.path || '#' + p.workflow_run.id} (${p.workflow_run.conclusion || p.workflow_run.status || 'unknown'})`;
+  } else if (normalizedEvent === 'workflow_job' && p?.workflow_job) {
+    summary = `workflow_job.${action ?? 'event'} ${p.workflow_job.name || '#' + p.workflow_job.id} (${p.workflow_job.conclusion || p.workflow_job.status || 'unknown'})`;
+  } else if (normalizedEvent === 'check_suite' && p?.check_suite) {
+    summary = `check_suite.${action ?? 'event'} (${p.check_suite.conclusion || p.check_suite.status || 'unknown'}) on ${(head_sha || '').slice(0, 12)}`;
+  } else if (normalizedEvent === 'check_run' && p?.check_run) {
+    summary = `check_run.${action ?? 'event'} ${p.check_run.name || '#' + p.check_run.id} (${p.check_run.conclusion || p.check_run.status || 'unknown'})`;
+  } else if (p?.pull_request?.number) {
+    summary = `${route} PR #${p.pull_request.number}: ${String(p.pull_request.title || '').slice(0, 120)}`;
+  } else if (p?.issue?.number) {
+    summary = `${route} #${p.issue.number}: ${String(p.issue.title || '').slice(0, 120)}`;
+  }
+
+  const excerpt: Record<string, unknown> = {
+    event: normalizedEvent,
+    action,
+    ...(run_id ? { run_id } : {}),
+    ...(head_sha ? { head_sha } : {}),
+    ...(branch ? { branch } : {}),
+    ...(object_numbers.length ? { object_numbers } : {}),
+    ...(conclusion ? { conclusion } : {}),
+    ...(p?.sender?.login ? { sender: String(p.sender.login) } : {}),
+  };
+  if (p?.workflow_run) {
+    excerpt.workflow_run = {
+      id: p.workflow_run.id,
+      name: p.workflow_run.name ?? null,
+      path: p.workflow_run.path ?? null,
+      workflow_id: p.workflow_run.workflow_id ?? null,
+      run_number: p.workflow_run.run_number ?? null,
+      run_attempt: p.workflow_run.run_attempt ?? null,
+      event: p.workflow_run.event ?? null,
+      status: p.workflow_run.status ?? null,
+      conclusion: p.workflow_run.conclusion ?? null,
+      head_branch: p.workflow_run.head_branch ?? null,
+      head_sha: p.workflow_run.head_sha ?? null,
+      created_at: p.workflow_run.created_at ?? null,
+      html_url: p.workflow_run.html_url ?? null,
+    };
+  }
+  if (p?.workflow_job) {
+    excerpt.workflow_job = {
+      id: p.workflow_job.id,
+      run_id: p.workflow_job.run_id ?? null,
+      name: p.workflow_job.name ?? null,
+      workflow_name: p.workflow_job.workflow_name ?? resolvedJobWorkflowName ?? null,
+      ...(resolvedJobPath ? { workflow_path: resolvedJobPath } : {}),
+      ...(trigger_event ? { trigger_event } : {}),
+      status: p.workflow_job.status ?? null,
+      conclusion: p.workflow_job.conclusion ?? null,
+      head_branch: p.workflow_job.head_branch ?? null,
+      head_sha: p.workflow_job.head_sha ?? null,
+      started_at: p.workflow_job.started_at ?? null,
+      completed_at: p.workflow_job.completed_at ?? null,
+      html_url: p.workflow_job.html_url ?? null,
+    };
+  }
+  if (p?.check_suite) {
+    excerpt.check_suite = {
+      id: p.check_suite.id,
+      status: p.check_suite.status ?? null,
+      conclusion: p.check_suite.conclusion ?? null,
+      head_branch: p.check_suite.head_branch ?? null,
+      head_sha: p.check_suite.head_sha ?? null,
+      app: p.check_suite.app?.slug ?? p.check_suite.app?.name ?? null,
+    };
+  }
+  if (p?.check_run) {
+    excerpt.check_run = {
+      id: p.check_run.id,
+      name: p.check_run.name ?? null,
+      status: p.check_run.status ?? null,
+      conclusion: p.check_run.conclusion ?? null,
+      head_sha: p.check_run.head_sha ?? null,
+      html_url: p.check_run.html_url ?? null,
+    };
+  }
+  if (p?.comment) {
+    excerpt.comment = {
+      id: p.comment.id,
+      author: p.comment.user?.login ?? null,
+      html_url: p.comment.html_url ?? null,
+      body: clip(p.comment.body, 1500),
+    };
+  }
+  if (p?.review) {
+    excerpt.review = {
+      id: p.review.id,
+      state: p.review.state ?? null,
+      author: p.review.user?.login ?? null,
+      html_url: p.review.html_url ?? null,
+      body: clip(p.review.body, 1500),
+    };
+  }
+  if (p?.pull_request) {
+    excerpt.pull_request = {
+      number: p.pull_request.number,
+      state: p.pull_request.state ?? null,
+      merged: p.pull_request.merged ?? null,
+      draft: p.pull_request.draft ?? null,
+      title: String(p.pull_request.title ?? '').slice(0, 240),
+      head_sha: p.pull_request.head?.sha ?? null,
+      head_ref: p.pull_request.head?.ref ?? null,
+      base_ref: p.pull_request.base?.ref ?? null,
+      html_url: p.pull_request.html_url ?? null,
+    };
+  } else if (p?.issue) {
+    excerpt.issue = {
+      number: p.issue.number,
+      state: p.issue.state ?? null,
+      title: String(p.issue.title ?? '').slice(0, 240),
+      html_url: p.issue.html_url ?? null,
+    };
+  }
+
+  return {
+    event: normalizedEvent,
+    action,
+    route,
+    run_id,
+    workflow_candidates,
+    job_name,
+    trigger_event,
+    created_at_ms,
+    head_sha,
+    branch,
+    object_numbers,
+    conclusion,
+    merged,
+    summary: summary.slice(0, 300),
+    excerpt,
+  };
 }
 
 export function extractWebhookSubscriptionFacts(
@@ -1720,6 +1875,7 @@ export async function matchWebhookSubscriptions(
   payload: Json,
   deliveryRecordId: string,
   now = (globalFallbackConfig.now ?? Date.now)(),
+  options: { normalized?: NormalizedWebhookContext | null } = {},
 ): Promise<{ matched: string[]; tasksWoken: string[] }> {
   if (await isBotCommentEcho(store, repositoryId, event, payload)) {
     return { matched: [], tasksWoken: [] };
@@ -1728,10 +1884,13 @@ export async function matchWebhookSubscriptions(
     AND timeout_at>${now} AND events <> '[]' ORDER BY created_at, seq`);
   if (!activeRows.length) return { matched: [], tasksWoken: [] };
 
-  const resolvedJobMeta = event === 'workflow_job'
-    ? await resolveWorkflowJobMetadata(store, repositoryId, payload)
-    : undefined;
-  const facts = extractWebhookSubscriptionFacts(event, payload, resolvedJobMeta);
+  const facts = options.normalized
+    ? extractWebhookSubscriptionFactsFromContext(options.normalized)
+    : extractWebhookSubscriptionFacts(
+        event,
+        payload,
+        event === 'workflow_job' ? await resolveWorkflowJobMetadata(store, repositoryId, payload) : undefined,
+      );
   const matched: string[] = [];
   const tasksWoken = new Set<string>();
   const nowIso = new Date(now).toISOString();
@@ -1778,6 +1937,7 @@ export async function shouldFallbackWebhookToManager(
   event: string,
   payload: Json,
   now = (globalFallbackConfig.now ?? Date.now)(),
+  options: { normalized?: NormalizedWebhookContext | null } = {},
 ): Promise<boolean> {
   const cfg = globalFallbackConfig;
   const activeRows = views(await store.pg.sql`SELECT s.* FROM event_subscriptions s
@@ -1788,16 +1948,19 @@ export async function shouldFallbackWebhookToManager(
     .filter(sub => !isScheduledWakeup(sub) && sub.events.length > 0 && !isExactKeySubscription(sub) && subscriptionHasFallbackBudget(sub, cfg));
   if (!activeRows.length) return false;
 
-  const normalizedEvent = normalizeWebhookEvent(event);
+  const normalizedEvent = options.normalized?.normalizedEvent ?? normalizeWebhookEvent(event);
   if (!activeRows.some(sub => sub.events.includes('*') || sub.events.includes(normalizedEvent))) {
     return false;
   }
   if (await isBotCommentEcho(store, repositoryId, event, payload)) return false;
 
-  const resolvedJobMeta = normalizedEvent === 'workflow_job'
-    ? await resolveWorkflowJobMetadata(store, repositoryId, payload)
-    : undefined;
-  const facts = extractWebhookSubscriptionFacts(event, payload, resolvedJobMeta);
+  const facts = options.normalized
+    ? extractWebhookSubscriptionFactsFromContext(options.normalized)
+    : extractWebhookSubscriptionFacts(
+        event,
+        payload,
+        normalizedEvent === 'workflow_job' ? await resolveWorkflowJobMetadata(store, repositoryId, payload) : undefined,
+      );
   const signal = factsToFallbackSignal(facts);
   return activeRows.some(sub => subscriptionMatchesFallback(sub, signal));
 }

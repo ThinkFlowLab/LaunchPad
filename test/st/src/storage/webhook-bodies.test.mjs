@@ -101,16 +101,21 @@ test('large bodies still reach the board and the CI events, which read the summa
   const run = conclusion => ({ action: 'completed', repository: { id: 101 }, workflow_run: { id: 77, status: 'completed', conclusion, name: 'CI', logs: pad } });
   assert.equal((await hook('ci-failed', 'workflow_run', run('failure'))).status, 200);
   assert.equal((await hook('ci-recovered', 'workflow_run', run('success'))).status, 200);
-  assert.deepEqual(copyAll(h.store, "SELECT type,incident FROM schedule_events WHERE project_id='101' AND type LIKE 'ci.%' ORDER BY created_at,type").map(row => ({ ...row })),
-    [{ type: 'ci.failed', incident: 'ci:workflow_run:77' }, { type: 'ci.recovered', incident: 'ci:workflow_run:77' }]);
+  assert.deepEqual(
+    (await h.store.pg.sql`SELECT event_type AS type, incident FROM channel_event_feed WHERE project_id='101' AND event_type LIKE 'ci.%' ORDER BY created_at, event_type`).map(row => ({ type: String(row.type), incident: String(row.incident) })),
+    [{ type: 'ci.failed', incident: 'ci:workflow_run:77' }, { type: 'ci.recovered', incident: 'ci:workflow_run:77' }],
+  );
   assert.equal(copyGet(h.store, "SELECT count(*) n FROM deliveries WHERE delivery_id LIKE 'ci-%' AND payload_ref IS NOT NULL").n, 2);
 });
 
-test('the PostgreSQL CI trigger reads the bounded payload summary', async t => {
+test('legacy schedule_ci_event and schedule_task_event triggers are replaced by unified application/feed triggers', async t => {
   const store = await openStore(':memory:', Buffer.alloc(32, 5));
   t.after(() => store.closeAsync());
-  const [trigger] = await store.pg.sql`SELECT pg_get_functiondef('schedule_ci_delivery'::regproc) AS body`;
-  assert.match(trigger.body, /payload_summary/);
+  const legacy = await store.pg.sql`SELECT tgname FROM pg_trigger WHERE tgname IN ('schedule_ci_event', 'schedule_task_event') AND NOT tgisinternal`;
+  assert.equal(legacy.length, 0, 'legacy schedule_ci_event and schedule_task_event triggers must be dropped');
+  const [merged] = await store.pg.sql`SELECT pg_get_functiondef('channel_event_enqueue_task'::regproc) AS body`;
+  assert.match(merged.body, /channel_event_feed/);
+  assert.match(merged.body, /task\.failed/);
 });
 
 test('deleting a project removes its webhook body files', async t => {

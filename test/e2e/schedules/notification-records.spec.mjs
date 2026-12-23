@@ -17,7 +17,7 @@ async function environment() {
   };
   // Notifications come from event subscriptions only (#1027): one failed task, delivered to the private chat.
   await f.command('notification.register',{subscription:{name:'失败事件通知',destination_id:f.destination,events:['task.failed'],projects:['101'],aggregate_ms:0,timezone:'Asia/Shanghai',enabled:true}});
-  await seed(f.h.store, "INSERT INTO schedule_events(event_key,project_id,type,incident,payload,created_at) VALUES('browser-failure','101','task.failed','task:browser-failure',?,?)",JSON.stringify({task_id:'browser-failure',status:'failed'}),now);
+  await f.h.store.pg.sql`INSERT INTO channel_event_feed(event_key,project_id,event_type,dedup_key,incident,payload,created_at) VALUES('browser-failure','101','task.failed','browser-failure','task:browser-failure',${JSON.stringify({task_id:'browser-failure',status:'failed'})},${now})`;
   await worker.fanout(); await worker.tick();
   f.delivery=(await f.query('list_notification_deliveries')).records[0];
   return f;

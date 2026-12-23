@@ -31,6 +31,7 @@ import {
   createSubscriptionFallbackFacts,
   extractDispatchEventFallbackSignals,
   extractWebhookSubscriptionFacts,
+  extractWebhookSubscriptionFactsFromContext,
   factsToFallbackSignal,
   formatSubscriptionFallbackSummary,
   mergeSubscriptionFallbackBatch,
@@ -38,6 +39,7 @@ import {
   resolveSubscriptionsByManager,
   subscriptionFallbackConfig,
 } from '../tasks/event-subscriptions.js';
+import type { NormalizedWebhookContext } from '../events/webhook-intake.js';
 import { resolveWorkflowJobMetadata } from '../triggers/storage.js';
 import { assertManagedTask, assertTaskCaller, createManagedTask, eventTaskCaller } from '../tasks/management.js';
 import { ownIssue, recordBasis, type Basis } from './basis.js';
@@ -1541,15 +1543,19 @@ export async function queueSubscriptionFallbackEvent(
   payload: Json,
   deliveryRecordId: string,
   now?: number,
+  options: { normalized?: NormalizedWebhookContext | null } = {},
 ): Promise<number> {
   const policy = await readPolicy(store, repositoryId);
   if (!policy?.enabled) return 0;
   const cfg = subscriptionFallbackConfig();
   const nowMs = now ?? (cfg.now ?? Date.now)();
-  const resolvedJobMeta = event === 'workflow_job'
-    ? await resolveWorkflowJobMetadata(store, repositoryId, payload)
-    : undefined;
-  const extracted = extractWebhookSubscriptionFacts(event, payload, resolvedJobMeta);
+  const extracted = options.normalized
+    ? extractWebhookSubscriptionFactsFromContext(options.normalized)
+    : extractWebhookSubscriptionFacts(
+        event,
+        payload,
+        event === 'workflow_job' ? await resolveWorkflowJobMetadata(store, repositoryId, payload) : undefined,
+      );
   const signal = factsToFallbackSignal(extracted);
   const batchItem = buildSubscriptionFallbackBatchItem(extracted, deliveryRecordId, payload, nowMs);
   const subcheckThreadKey = subscriptionCheckThreadKey(repositoryId);

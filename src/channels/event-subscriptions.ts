@@ -1,6 +1,8 @@
 import { TaskError } from '../agent/common.js';
 import { digest, fail, fields, HttpError, randomId, text, type Json } from '../core/security.js';
 import {
+  advanceEventFeedCursor,
+  CHANNEL_SUBSCRIPTIONS_CONSUMER_ID,
   computeScriptDigest,
   computeScriptErrorFingerprint,
   describeEventSchemas,
@@ -8,6 +10,8 @@ import {
   dryRunFilterScript,
   evaluateFilterScript,
   fromChannelEventItem,
+  PLATFORM_EVENT_FEED_LOCK_KEY,
+  readEventFeedCursor,
   recordAndEvaluateScriptErrorEscalation,
   validateFilterScript,
   type EventFilterDecision,
@@ -1393,17 +1397,18 @@ export class ChannelEventSubscriptions {
 
   /**
    * Drains pending task event queue rows and fans out new `channel_event_feed` entries through Stage 1
-   * + optional QuickJS WASM `filter_script` into `channel_event_deliveries`, advancing `channel_event_cursor` atomically.
+   * + optional QuickJS WASM `filter_script` into `channel_event_deliveries`, advancing the shared
+   * `event_feed_cursors` consumer row (`channel_event_subscriptions`) atomically.
    */
   async fanOut(): Promise<number> {
     if (this.stopped) return 0;
     await processPendingTaskChannelEvents(this.store, { origin: this.host.options.origin, nowMs: this.clock() });
 
     const window = await this.store.pg.transaction(async sql => {
-      await sql`SELECT pg_advisory_xact_lock(hashtextextended('channel_event_feed', 0))`;
-      const [cursorRow] = await sql`SELECT sequence FROM channel_event_cursor WHERE id=1 FOR UPDATE`;
+      await sql`SELECT pg_advisory_xact_lock(hashtextextended(${PLATFORM_EVENT_FEED_LOCK_KEY}, 0))`;
+      const cursorRow = await readEventFeedCursor(sql, CHANNEL_SUBSCRIPTIONS_CONSUMER_ID, { forUpdate: true });
       const [maxRow] = await sql`SELECT coalesce(max(id), 0) AS max_id FROM channel_event_feed`;
-      const cursor = Number(cursorRow?.sequence ?? 0);
+      const cursor = cursorRow.sequence;
       const horizon = Number(maxRow?.max_id ?? 0);
       return { cursor, horizon };
     });
@@ -1420,7 +1425,10 @@ export class ChannelEventSubscriptions {
         ORDER BY id ASC
         LIMIT 100`;
       if (!feedBatch.length) {
-        await this.store.pg.sql`UPDATE channel_event_cursor SET sequence = GREATEST(sequence, ${window.horizon}) WHERE id = 1`;
+        await this.store.pg.transaction(async sql => {
+          await advanceEventFeedCursor(sql, CHANNEL_SUBSCRIPTIONS_CONSUMER_ID, window.horizon, now);
+          await sql`UPDATE channel_event_cursor SET sequence = GREATEST(sequence, ${window.horizon}) WHERE id = 1`;
+        });
         break;
       }
 
@@ -1452,8 +1460,8 @@ export class ChannelEventSubscriptions {
       }
 
       await this.store.pg.transaction(async sql => {
-        const [cur] = await sql`SELECT sequence FROM channel_event_cursor WHERE id=1 FOR UPDATE`;
-        if (Number(cur?.sequence ?? 0) >= lastId) return;
+        const cur = await readEventFeedCursor(sql, CHANNEL_SUBSCRIPTIONS_CONSUMER_ID, { forUpdate: true });
+        if (cur.sequence >= lastId) return;
 
         for (const { sub, ev, outcome } of prepared) {
           const deliveryId = randomId();
@@ -1473,6 +1481,7 @@ export class ChannelEventSubscriptions {
             RETURNING id`;
           if (inserted.length) enqueued++;
         }
+        await advanceEventFeedCursor(sql, CHANNEL_SUBSCRIPTIONS_CONSUMER_ID, lastId, now);
         await sql`UPDATE channel_event_cursor SET sequence = GREATEST(sequence, ${lastId}) WHERE id = 1`;
       });
 

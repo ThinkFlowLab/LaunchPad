@@ -1,4 +1,6 @@
 import type { Store } from '../storage/database.js';
+import { matchGlob, matchPathGlob } from '../events/envelope.js';
+import type { NormalizedWebhookContext } from '../events/webhook-intake.js';
 import {
   computeNextScheduledAt,
   listBoardExtensions,
@@ -23,88 +25,28 @@ export interface ClaimedExtensionTrigger {
 }
 
 /**
- * Matches a git branch name against an exact name or simple `*` wildcard pattern (e.g. `release/*`)
- * using iterative two-pointer glob matching (linear-time, immune to regex backtracking / ReDoS).
+ * Matches a git branch name against an exact name or wildcard pattern (e.g. `release/*`)
+ * delegating to the shared linear-time glob matcher in `src/events/envelope.ts`.
  */
 export function matchesBranchPattern(branch: string, pattern: string): boolean {
   const b = branch.trim();
   const p = pattern.trim();
   if (!b || !p) return false;
-  if (!p.includes('*')) return b === p;
-  let bi = 0;
-  let pi = 0;
-  let starIdx = -1;
-  let matchIdx = 0;
-  while (bi < b.length) {
-    if (pi < p.length && p[pi] === '*') {
-      starIdx = pi;
-      matchIdx = bi;
-      pi++;
-    } else if (pi < p.length && p[pi] === b[bi]) {
-      pi++;
-      bi++;
-    } else if (starIdx !== -1) {
-      pi = starIdx + 1;
-      matchIdx++;
-      bi = matchIdx;
-    } else {
-      return false;
-    }
-  }
-  while (pi < p.length && p[pi] === '*') pi++;
-  return pi === p.length;
+  if (!p.includes('*') && !p.includes('?')) return b === p;
+  return matchGlob(b, p, false);
 }
 
 /**
  * Matches a repository file path against a glob pattern supporting `*` (within a path segment)
- * and `**` (across path segments), using dynamic programming / linear-bounded matching (zero regex backtracking).
+ * and `**` (across path segments), delegating to the shared linear-bounded glob matcher in
+ * `src/events/envelope.ts` while preserving directory-prefix matching for literal path rules.
  */
 export function matchesPathPattern(filePath: string, pattern: string): boolean {
   const f = filePath.replace(/^\/+/, '').trim();
   const p = pattern.replace(/^\/+/, '').trim();
   if (!f || !p) return false;
-  if (!p.includes('*')) return f === p || f.startsWith(`${p.replace(/\/+$/, '')}/`);
-
-  const fSegs = f.split('/').filter(Boolean);
-  const pSegs = p.split('/').filter(Boolean);
-  const matchSeg = (seg: string, pat: string): boolean => {
-    if (!pat.includes('*')) return seg === pat;
-    let si = 0, pi = 0, star = -1, match = 0;
-    while (si < seg.length) {
-      if (pi < pat.length && pat[pi] === '*') {
-        star = pi++;
-        match = si;
-      } else if (pi < pat.length && pat[pi] === seg[si]) {
-        pi++;
-        si++;
-      } else if (star !== -1) {
-        pi = star + 1;
-        si = ++match;
-      } else {
-        return false;
-      }
-    }
-    while (pi < pat.length && pat[pi] === '*') pi++;
-    return pi === pat.length;
-  };
-
-  let fi = 0, pi = 0, starPi = -1, starFi = 0;
-  while (fi < fSegs.length) {
-    if (pi < pSegs.length && pSegs[pi] === '**') {
-      starPi = pi++;
-      starFi = fi;
-    } else if (pi < pSegs.length && matchSeg(fSegs[fi]!, pSegs[pi]!)) {
-      fi++;
-      pi++;
-    } else if (starPi !== -1) {
-      pi = starPi + 1;
-      fi = ++starFi;
-    } else {
-      return false;
-    }
-  }
-  while (pi < pSegs.length && pSegs[pi] === '**') pi++;
-  return pi === pSegs.length;
+  if (!p.includes('*') && !p.includes('?')) return f === p || f.startsWith(`${p.replace(/\/+$/, '')}/`);
+  return matchPathGlob(f, p);
 }
 
 function collectPushChangedFiles(payload: Record<string, any>): string[] {
@@ -143,9 +85,10 @@ export function matchExtensionWebhookRule(
   rule: BoardExtensionWebhookRule,
   event: string,
   payload: Record<string, any>,
+  normalized?: NormalizedWebhookContext | null,
 ): ExtensionWebhookMatch | null {
   if (rule.event !== event) return null;
-  const action = typeof payload.action === 'string' ? payload.action : '';
+  const action = normalized ? (normalized.action ?? '') : (typeof payload.action === 'string' ? payload.action : '');
 
   if (event === 'workflow_run') {
     const wantedAction = rule.action || 'completed';
@@ -153,16 +96,16 @@ export function matchExtensionWebhookRule(
     const run = payload.workflow_run && typeof payload.workflow_run === 'object' ? payload.workflow_run : null;
     if (!run) return null;
     const wf = payload.workflow && typeof payload.workflow === 'object' ? payload.workflow : null;
-    const wfName = String(wf?.name || run.name || '');
-    const wfPath = String(wf?.path || run.path || '');
-    const branch = String(run.head_branch || '');
-    const conclusion = typeof run.conclusion === 'string' ? run.conclusion.toLowerCase() : '';
+    const wfName = normalized ? (normalized.workflow_name ?? '') : String(wf?.name || run.name || '');
+    const wfPath = normalized ? (normalized.workflow_path ?? '') : String(wf?.path || run.path || '');
+    const branch = normalized ? (normalized.branch ?? '') : String(run.head_branch || '');
+    const conclusion = normalized ? (normalized.conclusion ?? '') : (typeof run.conclusion === 'string' ? run.conclusion.toLowerCase() : '');
 
     if (rule.workflow && !matchesWorkflowPattern(wfName, wfPath, rule.workflow)) return null;
     if (rule.branch && !matchesBranchPattern(branch, rule.branch)) return null;
     if (rule.conclusions?.length && (!conclusion || !rule.conclusions.includes(conclusion))) return null;
 
-    const runId = run.id != null ? String(run.id) : '';
+    const runId = normalized?.run_id != null ? String(normalized.run_id) : (run.id != null ? String(run.id) : '');
     return {
       matched: true,
       ref: runId ? `workflow_run:${runId}` : 'workflow_run',
@@ -170,12 +113,12 @@ export function matchExtensionWebhookRule(
         kind: 'webhook',
         event: 'workflow_run',
         action: action || null,
-        run_id: run.id ?? null,
+        run_id: normalized?.run_id ?? run.id ?? null,
         workflow: wfName || wfPath || null,
         workflow_path: wfPath || null,
         branch: branch || null,
         conclusion: conclusion || null,
-        sha: typeof run.head_sha === 'string' ? run.head_sha : null,
+        sha: normalized?.head_sha ?? (typeof run.head_sha === 'string' ? run.head_sha : null),
       },
     };
   }
@@ -184,7 +127,7 @@ export function matchExtensionWebhookRule(
     if (rule.action && action !== rule.action) return null;
     const rel = payload.release && typeof payload.release === 'object' ? payload.release : null;
     if (!rel) return null;
-    const branch = String(rel.target_commitish || '');
+    const branch = normalized ? (normalized.branch ?? '') : String(rel.target_commitish || '');
     if (rule.branch && !matchesBranchPattern(branch, rule.branch)) return null;
     const tag = typeof rel.tag_name === 'string' ? rel.tag_name : '';
     return {
@@ -204,14 +147,14 @@ export function matchExtensionWebhookRule(
     if (payload.deleted === true) return null;
     const ref = typeof payload.ref === 'string' ? payload.ref : '';
     if (!ref.startsWith('refs/heads/')) return null;
-    const branch = ref.slice('refs/heads/'.length);
+    const branch = normalized?.branch ?? ref.slice('refs/heads/'.length);
     if (rule.branch && !matchesBranchPattern(branch, rule.branch)) return null;
-    const changedFiles = collectPushChangedFiles(payload);
+    const changedFiles = normalized ? normalized.changed_files : collectPushChangedFiles(payload);
     if (rule.paths?.length) {
       const hitPath = changedFiles.some(file => rule.paths!.some(pat => matchesPathPattern(file, pat)));
       if (!hitPath) return null;
     }
-    const sha = typeof payload.after === 'string' ? payload.after : '';
+    const sha = normalized?.head_sha ?? (typeof payload.after === 'string' ? payload.after : '');
     return {
       matched: true,
       ref: sha ? `push:${sha.slice(0, 12)}` : `push:${branch}`,
@@ -220,7 +163,7 @@ export function matchExtensionWebhookRule(
         event: 'push',
         branch,
         sha: sha || null,
-        ...(changedFiles.length ? { changed_files: changedFiles.slice(0, 100) } : {}),
+        ...(changedFiles.length ? { changed_files: [...changedFiles.slice(0, 100)] } : {}),
       },
     };
   }
@@ -238,7 +181,7 @@ export async function boardExtensionWebhook(
   accountId: string,
   event: string,
   payload: Record<string, any>,
-  options: { now?: number } = {},
+  options: { now?: number; normalized?: NormalizedWebhookContext | null } = {},
 ): Promise<string[]> {
   if (!independentBoardOrigin(store)) return [];
   const repo = payload.repository;
@@ -261,7 +204,7 @@ export async function boardExtensionWebhook(
     if (!ext.enabled || !ext.triggers.webhooks.length) continue;
     let hit: ExtensionWebhookMatch | null = null;
     for (const rule of ext.triggers.webhooks) {
-      hit = matchExtensionWebhookRule(rule, event, payload);
+      hit = matchExtensionWebhookRule(rule, event, payload, options.normalized);
       if (hit) break;
     }
     if (!hit) continue;

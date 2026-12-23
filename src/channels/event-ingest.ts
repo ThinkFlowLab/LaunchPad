@@ -1,9 +1,10 @@
-import { findScheduleGuardFallbackByRunId } from '../actions/schedule-guard-storage.js';
 import { Redactor } from '../agent/common.js';
 import { configuredRedactor, publicContent, publicText } from '../core/redaction.js';
 import { digest, type Json } from '../core/security.js';
 import { pruneScriptErrorBuckets } from '../events/escalation.js';
+import { appendPlatformEvent } from '../events/feed.js';
 import { detectScriptDataDependencies } from '../events/schemas.js';
+import { buildNormalizedWebhookContext, type NormalizedWebhookContext } from '../events/webhook-intake.js';
 import { GitHub, revokeInstallationToken } from '../github/client.js';
 import type { Row, Store } from '../storage/database.js';
 import { taskInput } from '../storage/payloads.js';
@@ -11,9 +12,7 @@ import { readAccount, readRepository } from '../tasks/repo/reads.js';
 import { oldRow } from '../tasks/repo/shape.js';
 import { readTask } from '../tasks/repo/tasks.js';
 import { formatTaskTitle } from '../tasks/summary.js';
-import { matchBotDispatchedWebhook } from '../tasks/workflow-dispatch.js';
-import { resolveWorkflowJobMetadata } from '../triggers/storage.js';
-import { CHANNEL_EVENT_LIMITS, type ChannelEventType, type ChannelNormalizedEvent } from './event-catalog.js';
+import { CHANNEL_EVENT_LIMITS, GITHUB_CHANNEL_EVENT_TYPES, type ChannelEventType, type ChannelNormalizedEvent } from './event-catalog.js';
 import { notifyChannelWork } from './repo.js';
 import { extractTaskDeliveryLinks, extractTaskSummaryText } from './task-results.js';
 
@@ -52,52 +51,8 @@ function parseJsonObject(raw: unknown): Record<string, unknown> | null {
   }
 }
 
-function labelNames(raw: unknown): string[] {
-  if (!Array.isArray(raw)) return [];
-  const out: string[] = [];
-  for (const item of raw) {
-    const name = typeof item === 'string' ? item.trim() : typeof item?.name === 'string' ? item.name.trim() : '';
-    if (name) out.push(name.slice(0, 120));
-    if (out.length >= 30) break;
-  }
-  return out;
-}
-
-function loginNames(raw: unknown): string[] {
-  if (!Array.isArray(raw)) return [];
-  const out: string[] = [];
-  for (const item of raw) {
-    const login = typeof item === 'string' ? item.trim() : typeof item?.login === 'string' ? item.login.trim() : '';
-    if (login) out.push(login.slice(0, 120));
-    if (out.length >= 30) break;
-  }
-  return out;
-}
-
 const MAX_PR_CHANGED_FILES = 300;
 const MAX_PR_FILE_PAGES = 3;
-
-function extractPayloadChangedFiles(pr: any): string[] {
-  if (!Array.isArray(pr?.files)) return [];
-  const seen = new Set<string>();
-  const out: string[] = [];
-  const push = (raw: unknown) => {
-    const name = typeof raw === 'string' ? raw.trim().slice(0, 260) : '';
-    if (!name || seen.has(name) || out.length >= MAX_PR_CHANGED_FILES) return;
-    seen.add(name);
-    out.push(name);
-  };
-  for (const f of pr.files) {
-    if (typeof f === 'string') {
-      push(f);
-    } else if (f && typeof f === 'object') {
-      push(f.filename);
-      push(f.previous_filename);
-    }
-    if (out.length >= MAX_PR_CHANGED_FILES) break;
-  }
-  return out;
-}
 
 function compactPayload(store: Store, payload: Json): string {
   const redactor = configuredRedactor(store);
@@ -128,20 +83,30 @@ function compactPayload(store: Store, payload: Json): string {
   });
 }
 
+const GITHUB_CHANNEL_EVENT_TYPE_SET: ReadonlySet<string> = new Set(GITHUB_CHANNEL_EVENT_TYPES);
+const PR_FILES_EVENT_TYPES: ReadonlySet<string> = new Set([
+  'pull_request.opened',
+  'pull_request.ready_for_review',
+  'pull_request.merged',
+  'pull_request.closed',
+  'pull_request.review_submitted',
+]);
+
 /**
  * Atomically records a normalized channel event into `channel_event_feed` under the shared advisory lock so the
  * fan-out cursor never skips an uncommitted row. Idempotent on `event_key`.
  */
-export async function recordChannelEvent(store: Store, event: ChannelNormalizedEvent): Promise<number | null> {
+export async function recordChannelEvent(store: Store, event: ChannelNormalizedEvent & { incident?: string | null }): Promise<number | null> {
   const encoded = compactPayload(store, event.payload);
-  const inserted = await store.pg.transaction(async sql => {
-    await sql`SELECT pg_advisory_xact_lock_shared(hashtextextended('channel_event_feed', 0))`;
-    const rows = await sql`INSERT INTO channel_event_feed (event_key, project_id, event_type, dedup_key, payload, created_at)
-      VALUES (${event.event_key}, ${event.project_id}, ${event.event_type}, ${event.dedup_key}, ${encoded}, ${event.created_at})
-      ON CONFLICT (event_key) DO NOTHING
-      RETURNING id`;
-    return rows.length ? Number(rows[0]!.id) : null;
-  });
+  const inserted = await store.pg.transaction(sql => appendPlatformEvent(sql, {
+    event_key: event.event_key,
+    project_id: event.project_id,
+    event_type: event.event_type,
+    dedup_key: event.dedup_key,
+    incident: event.incident ?? null,
+    payload: encoded,
+    created_at: event.created_at,
+  }));
   if (inserted !== null) {
     await notifyChannelWork(store);
   }
@@ -209,7 +174,8 @@ async function fetchPrChangedFilesIfNeeded(
 }
 
 /**
- * Normalizes and records accepted GitHub webhook events into `channel_event_feed`.
+ * Normalizes and records accepted GitHub webhook events into `channel_event_feed`, reusing the
+ * single-pass `NormalizedWebhookContext` when provided by `processWebhookDelivery`.
  * Never throws to callers so webhook delivery is never blocked by subscription ingestion.
  */
 export async function ingestWebhookChannelEvent(
@@ -218,320 +184,54 @@ export async function ingestWebhookChannelEvent(
   event: string,
   payload: Json,
   deliveryId: string | null,
-  options: { now?: number; githubUrl?: string } = {},
+  options: { now?: number; githubUrl?: string; normalized?: NormalizedWebhookContext | null } = {},
 ): Promise<number | null> {
   try {
     const nowMs = options.now ?? Date.now();
-    const repo = store.directory.project(repositoryId) ?? (await readRepository(store, repositoryId));
-    const repoFullName = String(repo?.full_name ?? (payload.repository as Json | undefined)?.full_name ?? repositoryId);
-    const p = payload as any;
-    const action = typeof p?.action === 'string' ? p.action.toLowerCase() : '';
-    const senderLogin = str(p?.sender?.login, 120);
-
-    if (event === 'issues' && ['opened', 'labeled', 'closed'].includes(action)) {
-      const issue = p?.issue;
-      const num = posInt(issue?.number);
-      if (!num) return null;
-      const eventType = `issue.${action}` as ChannelEventType;
-      const addedLabel = action === 'labeled' ? str(p?.label?.name, 120) : null;
-      const suffix = action === 'opened'
-        ? 'opened'
-        : action === 'labeled'
-          ? `labeled:${(addedLabel ?? '').toLowerCase()}:${deliveryId || String(issue?.updated_at || nowMs)}`
-          : `closed:${deliveryId || String(issue?.updated_at || nowMs)}`;
-      const dedupKey = `issue:${num}:${suffix}`;
-      return await recordChannelEvent(store, {
-        event_key: `gh:${eventType}:${repositoryId}:${dedupKey}`,
-        project_id: repositoryId,
-        repository: repoFullName,
-        event_type: eventType,
-        dedup_key: dedupKey,
-        created_at: nowMs,
-        payload: {
-          repository: repoFullName,
-          event_type: eventType,
-          issue_number: num,
-          title: str(issue?.title, 300),
-          body_excerpt: str(issue?.body, 1200),
-          state: str(issue?.state, 32),
-          ...(action === 'closed' ? { state_reason: str(issue?.state_reason, 64) } : {}),
-          labels: labelNames(issue?.labels),
-          ...(addedLabel ? { added_label: addedLabel } : {}),
-          author: str(issue?.user?.login, 120),
-          assignees: loginNames(issue?.assignees),
-          actor: senderLogin ?? str(issue?.user?.login, 120),
-          html_url: str(issue?.html_url, 500),
-          created_at: str(issue?.created_at, 64),
-        },
+    let ctx = options.normalized ?? null;
+    if (!ctx) {
+      const repo = store.directory.project(repositoryId) ?? (await readRepository(store, repositoryId));
+      const repoFullName = String(repo?.full_name ?? (payload.repository as Json | undefined)?.full_name ?? repositoryId);
+      ctx = await buildNormalizedWebhookContext(store, {
+        repositoryId,
+        repositoryFullName: repoFullName,
+        event,
+        payload,
+        deliveryId,
+        nowMs,
+        enrich: true,
       });
     }
 
-    if (event === 'issue_comment' && action === 'created') {
-      const issue = p?.issue;
-      const comment = p?.comment;
-      const num = posInt(issue?.number);
-      const commentId = posInt(comment?.id);
-      if (!num || !commentId) return null;
-      const dedupKey = `issue_comment:${commentId}`;
-      return await recordChannelEvent(store, {
-        event_key: `gh:issue.commented:${repositoryId}:${commentId}`,
-        project_id: repositoryId,
-        repository: repoFullName,
-        event_type: 'issue.commented',
-        dedup_key: dedupKey,
-        created_at: nowMs,
-        payload: {
-          repository: repoFullName,
-          event_type: 'issue.commented',
-          issue_number: num,
-          is_pull_request: Boolean(issue?.pull_request),
-          title: str(issue?.title, 300),
-          comment_id: commentId,
-          comment_body_excerpt: str(comment?.body, 1200),
-          labels: labelNames(issue?.labels),
-          author: str(comment?.user?.login, 120),
-          issue_author: str(issue?.user?.login, 120),
-          assignees: loginNames(issue?.assignees),
-          actor: senderLogin ?? str(comment?.user?.login, 120),
-          html_url: str(comment?.html_url ?? issue?.html_url, 500),
-          issue_url: str(issue?.html_url, 500),
-          created_at: str(comment?.created_at, 64),
-        },
-      });
+    const eventType = ctx.canonicalEventType;
+    if (!eventType || !GITHUB_CHANNEL_EVENT_TYPE_SET.has(eventType) || !ctx.canonicalDedupKey || !ctx.canonicalEventKey) {
+      return null;
     }
 
-    if (event === 'pull_request' && ['opened', 'ready_for_review', 'closed'].includes(action)) {
-      const pr = p?.pull_request;
-      const num = posInt(pr?.number);
-      if (!num) return null;
-      const isMerged = action === 'closed' && (
-        pr?.merged === true
-        || (typeof pr?.merged_at === 'string' && Number.isFinite(Date.parse(pr.merged_at)))
-      );
-      const eventType: ChannelEventType = action === 'opened'
-        ? 'pull_request.opened'
-        : action === 'ready_for_review'
-          ? 'pull_request.ready_for_review'
-          : isMerged
-            ? 'pull_request.merged'
-            : 'pull_request.closed';
-      const headSha = str(pr?.head?.sha, 64);
-      const dedupKey = eventType === 'pull_request.opened'
-        ? `pr:${num}:opened`
-        : eventType === 'pull_request.merged'
-          ? `pr:${num}:merged`
-          : eventType === 'pull_request.ready_for_review'
-            ? `pr:${num}:ready_for_review:${headSha || deliveryId || nowMs}`
-            : `pr:${num}:closed:${deliveryId || String(pr?.updated_at || nowMs)}`;
-      let changedFiles = extractPayloadChangedFiles(pr);
-      if (!changedFiles.length) {
-        changedFiles = await fetchPrChangedFilesIfNeeded(store, repositoryId, eventType, num, options.githubUrl);
+    let extraChangedFiles: string[] | undefined;
+    if (PR_FILES_EVENT_TYPES.has(eventType) && !ctx.changed_files.length) {
+      const prNumber = ctx.object_numbers[0];
+      if (prNumber) {
+        const fetched = await fetchPrChangedFilesIfNeeded(store, repositoryId, eventType as ChannelEventType, prNumber, options.githubUrl);
+        if (fetched.length) extraChangedFiles = fetched;
       }
-      return await recordChannelEvent(store, {
-        event_key: `gh:${eventType}:${repositoryId}:${dedupKey}`,
-        project_id: repositoryId,
-        repository: repoFullName,
-        event_type: eventType,
-        dedup_key: dedupKey,
-        created_at: nowMs,
-        payload: {
-          repository: repoFullName,
-          event_type: eventType,
-          pr_number: num,
-          title: str(pr?.title, 300),
-          body_excerpt: str(pr?.body, 1200),
-          draft: Boolean(pr?.draft),
-          state: str(pr?.state, 32),
-          merged: isMerged,
-          ...(isMerged ? { merged_by: str(pr?.merged_by?.login, 120), merge_commit_sha: str(pr?.merge_commit_sha, 64) } : {}),
-          labels: labelNames(pr?.labels),
-          author: str(pr?.user?.login, 120),
-          assignees: loginNames(pr?.assignees),
-          base_branch: str(pr?.base?.ref, 160),
-          head_branch: str(pr?.head?.ref, 160),
-          branch: str(pr?.head?.ref, 160),
-          head_sha: headSha,
-          ...(changedFiles.length ? { changed_files: changedFiles } : {}),
-          actor: senderLogin ?? str(pr?.user?.login, 120),
-          html_url: str(pr?.html_url, 500),
-          created_at: str(pr?.created_at, 64),
-        },
-      });
     }
 
-    if (event === 'pull_request_review' && action === 'submitted') {
-      const pr = p?.pull_request;
-      const review = p?.review;
-      const num = posInt(pr?.number);
-      const reviewId = posInt(review?.id);
-      if (!num || !reviewId) return null;
-      const reviewState = str(review?.state, 40)?.toLowerCase() ?? null;
-      const dedupKey = `pr_review:${reviewId}`;
-      let changedFiles = extractPayloadChangedFiles(pr);
-      if (!changedFiles.length) {
-        changedFiles = await fetchPrChangedFilesIfNeeded(store, repositoryId, 'pull_request.review_submitted', num, options.githubUrl);
-      }
-      return await recordChannelEvent(store, {
-        event_key: `gh:pull_request.review_submitted:${repositoryId}:${reviewId}`,
-        project_id: repositoryId,
-        repository: repoFullName,
-        event_type: 'pull_request.review_submitted',
-        dedup_key: dedupKey,
-        created_at: nowMs,
-        payload: {
-          repository: repoFullName,
-          event_type: 'pull_request.review_submitted',
-          pr_number: num,
-          title: str(pr?.title, 300),
-          review_id: reviewId,
-          review_state: reviewState,
-          review_conclusion: reviewState,
-          review_body_excerpt: str(review?.body, 1200),
-          labels: labelNames(pr?.labels),
-          author: str(review?.user?.login, 120),
-          pr_author: str(pr?.user?.login, 120),
-          assignees: loginNames(pr?.assignees),
-          base_branch: str(pr?.base?.ref, 160),
-          head_branch: str(pr?.head?.ref, 160),
-          branch: str(pr?.head?.ref, 160),
-          ...(changedFiles.length ? { changed_files: changedFiles } : {}),
-          actor: senderLogin ?? str(review?.user?.login, 120),
-          html_url: str(review?.html_url ?? pr?.html_url, 500),
-          pr_url: str(pr?.html_url, 500),
-          submitted_at: str(review?.submitted_at, 64),
-        },
-      });
-    }
+    const envelope = ctx.toCanonicalEnvelope({
+      store,
+      overrideData: extraChangedFiles ? { changed_files: extraChangedFiles } : undefined,
+    });
+    if (!envelope) return null;
 
-    if (event === 'workflow_run' && action === 'completed') {
-      const run = p?.workflow_run;
-      const runId = posInt(run?.id);
-      if (!runId) return null;
-      const attempt = posInt(run?.run_attempt) ?? 1;
-      const wf = p?.workflow && typeof p.workflow === 'object' ? p.workflow : null;
-      const workflowName = str(wf?.name ?? run?.name, 200);
-      const workflowPath = str(wf?.path ?? run?.path, 260);
-      const runName = str(run?.name ?? wf?.name, 260);
-      const displayTitle = str(run?.display_title ?? run?.name ?? wf?.name, 260);
-      const conclusion = str(run?.conclusion, 40)?.toLowerCase() ?? null;
-      const triggerEvent = str(run?.event, 80)?.toLowerCase() ?? null;
-      const fallback = await findScheduleGuardFallbackByRunId(store, repositoryId, runId);
-      const botDispatch = fallback ? null : await matchBotDispatchedWebhook(store, repositoryId, 'workflow_run', payload, nowMs);
-      const dedupKey = `workflow_run:${runId}:${attempt}`;
-      return await recordChannelEvent(store, {
-        event_key: `gh:workflow_run.completed:${repositoryId}:${runId}:${attempt}`,
-        project_id: repositoryId,
-        repository: repoFullName,
-        event_type: 'workflow_run.completed',
-        dedup_key: dedupKey,
-        created_at: nowMs,
-        payload: {
-          repository: repoFullName,
-          event_type: 'workflow_run.completed',
-          workflow_name: workflowName,
-          workflow_path: workflowPath,
-          run_name: runName,
-          workflow_run_name: displayTitle ?? runName,
-          display_title: displayTitle,
-          run_id: runId,
-          run_number: posInt(run?.run_number),
-          run_attempt: attempt,
-          branch: str(run?.head_branch, 160),
-          head_sha: str(run?.head_sha, 64),
-          conclusion,
-          trigger_event: triggerEvent,
-          schedule_guard_fallback: Boolean(fallback),
-          ...(fallback ? { schedule_guard_cycle_key: fallback.cycle_key, schedule_guard_dispatch_id: fallback.dispatch_id } : {}),
-          bot_dispatched: Boolean(botDispatch),
-          ...(botDispatch ? { bot_dispatch_source: botDispatch.matched_by, bot_dispatch_task_id: botDispatch.task_id } : {}),
-          actor: str(run?.triggering_actor?.login ?? run?.actor?.login, 120) ?? senderLogin,
-          html_url: str(run?.html_url, 500),
-          created_at: str(run?.created_at, 64),
-          updated_at: str(run?.updated_at, 64),
-        },
-      });
-    }
-
-    if (event === 'workflow_job' && action === 'completed') {
-      const job = p?.workflow_job;
-      const jobId = posInt(job?.id);
-      if (!jobId) return null;
-      const runId = posInt(job?.run_id);
-      const resolved = await resolveWorkflowJobMetadata(store, repositoryId, payload);
-      const fallback = await findScheduleGuardFallbackByRunId(store, repositoryId, runId);
-      const botDispatch = fallback ? null : await matchBotDispatchedWebhook(store, repositoryId, 'workflow_job', payload, nowMs);
-      const workflowName = str(job?.workflow_name ?? p?.workflow?.name ?? resolved.workflow_name, 200);
-      const workflowPath = str(p?.workflow?.path ?? resolved.workflow_path, 260);
-      const displayTitle = str(resolved.display_title ?? workflowName, 260);
-      const dedupKey = `workflow_job:${jobId}`;
-      return await recordChannelEvent(store, {
-        event_key: `gh:workflow_job.completed:${repositoryId}:${jobId}`,
-        project_id: repositoryId,
-        repository: repoFullName,
-        event_type: 'workflow_job.completed',
-        dedup_key: dedupKey,
-        created_at: nowMs,
-        payload: {
-          repository: repoFullName,
-          event_type: 'workflow_job.completed',
-          job_id: jobId,
-          job_name: str(job?.name, 200),
-          run_id: runId,
-          workflow_name: workflowName,
-          workflow_path: workflowPath,
-          run_name: displayTitle ?? workflowName,
-          workflow_run_name: displayTitle ?? workflowName,
-          display_title: displayTitle,
-          branch: str(job?.head_branch, 160),
-          head_sha: str(job?.head_sha, 64),
-          conclusion: str(job?.conclusion, 40)?.toLowerCase() ?? null,
-          trigger_event: resolved.trigger_event,
-          schedule_guard_fallback: Boolean(fallback),
-          ...(fallback ? { schedule_guard_cycle_key: fallback.cycle_key, schedule_guard_dispatch_id: fallback.dispatch_id } : {}),
-          bot_dispatched: Boolean(botDispatch),
-          ...(botDispatch ? { bot_dispatch_source: botDispatch.matched_by, bot_dispatch_task_id: botDispatch.task_id } : {}),
-          runner_name: str(job?.runner_name, 120),
-          actor: senderLogin,
-          html_url: str(job?.html_url, 500),
-          started_at: str(job?.started_at, 64),
-          completed_at: str(job?.completed_at, 64),
-        },
-      });
-    }
-
-    if (event === 'release' && action === 'published') {
-      const release = p?.release;
-      const releaseId = posInt(release?.id);
-      const tagName = str(release?.tag_name, 160);
-      if (!releaseId && !tagName) return null;
-      const dedupKey = releaseId ? `release:${releaseId}` : `release:${tagName}`;
-      return await recordChannelEvent(store, {
-        event_key: `gh:release.published:${repositoryId}:${dedupKey}`,
-        project_id: repositoryId,
-        repository: repoFullName,
-        event_type: 'release.published',
-        dedup_key: dedupKey,
-        created_at: nowMs,
-        payload: {
-          repository: repoFullName,
-          event_type: 'release.published',
-          release_id: releaseId,
-          tag_name: tagName,
-          title: str(release?.name, 300) ?? tagName,
-          body_excerpt: str(release?.body, 1200),
-          prerelease: Boolean(release?.prerelease),
-          draft: Boolean(release?.draft),
-          target_commitish: str(release?.target_commitish, 160),
-          branch: str(release?.target_commitish, 160),
-          author: str(release?.author?.login, 120),
-          actor: senderLogin ?? str(release?.author?.login, 120),
-          html_url: str(release?.html_url, 500),
-          published_at: str(release?.published_at, 64),
-        },
-      });
-    }
-
-    return null;
+    return await recordChannelEvent(store, {
+      event_key: ctx.canonicalEventKey,
+      project_id: repositoryId,
+      repository: ctx.repositoryFullName,
+      event_type: eventType as ChannelEventType,
+      dedup_key: ctx.canonicalDedupKey,
+      created_at: ctx.nowMs,
+      payload: envelope.data,
+    });
   } catch (error) {
     console.error('[channel-events] webhook ingest failed:', error instanceof Error ? error.message : String(error));
     return null;

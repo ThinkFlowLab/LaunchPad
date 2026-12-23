@@ -24,6 +24,7 @@ import {
   fromPersonalDelegateEvent,
   recordAndEvaluateScriptErrorEscalation,
   type EventFilterResult,
+  type NormalizedWebhookContext,
 } from '../events/index.js';
 import {
   sendPersonalDelegateFeishuDm,
@@ -307,7 +308,17 @@ async function resolvePullRequestNumbersFromWebhook(
   event: string,
   payload: Json,
   githubUrl?: string,
+  normalized?: NormalizedWebhookContext | null,
 ): Promise<number[]> {
+  if (normalized) {
+    if (event === 'pull_request' || (event === 'issue_comment' && Boolean((payload.issue as Json | undefined)?.pull_request))) {
+      if (normalized.object_numbers.length) return [...normalized.object_numbers];
+    } else if (event === 'pull_request_review') {
+      if (normalized.object_numbers.length) return [...normalized.object_numbers];
+    } else if (event === 'check_run' && normalized.object_numbers.length) {
+      return [...normalized.object_numbers];
+    }
+  }
   const directNumber = Number((payload.pull_request as Json | undefined)?.number);
   if (Number.isSafeInteger(directNumber) && directNumber >= 1) {
     return [directNumber];
@@ -327,7 +338,7 @@ async function resolvePullRequestNumbersFromWebhook(
       .map((p: any) => Number(p?.number))
       .filter((n: number) => Number.isSafeInteger(n) && n >= 1);
     if (fromPayload.length) return [...new Set(fromPayload)];
-    const headSha = typeof checkRun?.head_sha === 'string' ? checkRun.head_sha.trim() : '';
+    const headSha = normalized?.head_sha ?? (typeof checkRun?.head_sha === 'string' ? checkRun.head_sha.trim() : '');
     if (headSha) {
       const discovered = await withReadOnlyRepoGitHub(store, repository, githubUrl, async github => {
         const list = await github.request('GET', github.path(`/commits/${encodeURIComponent(headSha)}/pulls`)).catch(() => []);
@@ -499,7 +510,11 @@ export async function evaluateDelegateTriggerConditions(
   return { matched: true };
 }
 
-function extractPersonalDelegateWebhookExtra(event: string, payload: Json): {
+function extractPersonalDelegateWebhookExtra(
+  event: string,
+  payload: Json,
+  normalized?: NormalizedWebhookContext | null,
+): {
   actor: string | null;
   added_label?: string | null;
   check_name?: string | null;
@@ -513,8 +528,9 @@ function extractPersonalDelegateWebhookExtra(event: string, payload: Json): {
   comment_url?: string | null;
 } {
   const sender = payload.sender as Json | undefined;
-  const senderLogin = typeof sender?.login === 'string' && sender.login.trim() ? sender.login.trim() : null;
-  if (event === 'pull_request' && payload.action === 'labeled') {
+  const senderLogin = normalized?.actor ?? (typeof sender?.login === 'string' && sender.login.trim() ? sender.login.trim() : null);
+  const action = normalized?.action ?? (typeof payload.action === 'string' ? payload.action : '');
+  if (event === 'pull_request' && action === 'labeled') {
     const labelName = typeof (payload.label as Json | undefined)?.name === 'string'
       ? String((payload.label as Json).name).trim()
       : null;
@@ -525,7 +541,7 @@ function extractPersonalDelegateWebhookExtra(event: string, payload: Json): {
     return {
       actor: senderLogin,
       check_name: typeof checkRun?.name === 'string' ? checkRun.name.trim() : null,
-      check_conclusion: typeof checkRun?.conclusion === 'string' ? checkRun.conclusion.trim() : null,
+      check_conclusion: normalized?.conclusion ?? (typeof checkRun?.conclusion === 'string' ? checkRun.conclusion.trim() : null),
     };
   }
   if (event === 'pull_request_review') {
@@ -567,6 +583,7 @@ export async function evaluatePersonalDelegatesForWebhook(
     githubUrl?: string;
     now?: number;
     consoleOrigin?: string | null;
+    normalized?: NormalizedWebhookContext | null;
     sendFeishuCard?: PersonalFeishuCardSender;
     onCancelRun?: (runId: string) => void;
     onEnqueued?: () => void;
@@ -575,14 +592,15 @@ export async function evaluatePersonalDelegatesForWebhook(
 ): Promise<WebhookDelegateMatchResult> {
   const repositoryId = String(repository.id);
   const cancelledRunIds: string[] = [];
+  const normalized = options.normalized ?? null;
 
   if (event === 'pull_request') {
-    const action = typeof payload?.action === 'string' ? payload.action : '';
+    const action = normalized?.action ?? (typeof payload?.action === 'string' ? payload.action : '');
     const pr = payload.pull_request as Json | undefined;
-    const prNum = Number(pr?.number);
+    const prNum = normalized?.object_numbers[0] ?? Number(pr?.number);
     if (Number.isSafeInteger(prNum) && prNum >= 1) {
       if (action === 'synchronize') {
-        const newHead = typeof (pr?.head as Json | undefined)?.sha === 'string' ? String((pr!.head as Json).sha) : null;
+        const newHead = normalized?.head_sha ?? (typeof (pr?.head as Json | undefined)?.sha === 'string' ? String((pr!.head as Json).sha) : null);
         cancelledRunIds.push(...await cancelSupersededDelegateRuns(store, repositoryId, prNum, 'superseded_head_sha', {
           keepHeadSha: newHead,
           onCancel: options.onCancelRun,
@@ -616,7 +634,7 @@ export async function evaluatePersonalDelegatesForWebhook(
   }
 
   const delegates = candidateRows.map(r => mapDelegateRow(r as Record<string, unknown>));
-  const prNumbers = await resolvePullRequestNumbersFromWebhook(store, repository, event, payload, options.githubUrl);
+  const prNumbers = await resolvePullRequestNumbersFromWebhook(store, repository, event, payload, options.githubUrl, normalized);
   if (!prNumbers.length) {
     return { matched: 0, queuedRunIds: [], cancelledRunIds, skipped: [] };
   }
@@ -647,7 +665,7 @@ export async function evaluatePersonalDelegatesForWebhook(
   const skipped: Array<{ delegate_id: string; pr_number: number; reason: string }> = [];
   let matched = 0;
   const nowMs = options.now ?? Date.now();
-  const webhookExtra = extractPersonalDelegateWebhookExtra(event, payload);
+  const webhookExtra = extractPersonalDelegateWebhookExtra(event, payload, normalized);
 
   // For PR comment rebuttals, evaluate all locally decidable gates (owner identity, self-comment loop guard,
   // and `@owner` mention) BEFORE fetching the live PR snapshot so unmatched PR chatter spends zero GitHub API quota.

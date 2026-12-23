@@ -315,6 +315,8 @@ test('project removal deletes scheduling children and project accounting while r
       await seed(store, "INSERT INTO schedule_business_runs VALUES(?,?,'report.daily','report','queued','{}',0)", 'run-' + id, 'occurrence-' + id);
       await seed(store, `INSERT INTO notification_subscriptions(id,tenant_id,project_id,principal_id,spec,revision,state,event_cursor,created_at,updated_at)
         VALUES(?,'github.com:10',?,'owner','{}',1,'active',0,0,0)`, 'subscription-' + id, id);
+      await store.pg.sql`INSERT INTO event_feed_cursors(consumer_id,sequence,updated_at)
+        VALUES(${'notification_subscriptions:subscription-' + id}, 5, 0) ON CONFLICT (consumer_id) DO NOTHING`;
       for (const state of ['pending', 'retry']) {
         const message = state + '-' + id;
         await seed(store, `INSERT INTO notification_outbox(id,tenant_id,project_id,destination_id,schedule_id,occurrence_id,subscription_id,actor_id,authorization,logical_key,incident,payload,state,next_attempt,created_at)
@@ -344,6 +346,8 @@ test('project removal deletes scheduling children and project accounting while r
     assert.deepEqual(copyAll(store, `SELECT * FROM ${table} WHERE project_id='202'`), otherRows[index], table);
   }
   assert.equal(copyGet(store, "SELECT count(*) n FROM schedule_business_runs WHERE id='run-101'").n, 0);
+  assert.equal((await store.pg.sql`SELECT 1 FROM event_feed_cursors WHERE consumer_id='notification_subscriptions:subscription-101'`).length, 0);
+  assert.equal((await store.pg.sql`SELECT 1 FROM event_feed_cursors WHERE consumer_id='notification_subscriptions:subscription-202'`).length, 1);
   assert.equal(copyGet(store, "SELECT count(*) n FROM notification_attempts WHERE outbox_id IN ('pending-101','retry-101')").n, 0);
   assert.equal(copyGet(store, "SELECT count(*) n FROM schedule_business_runs WHERE id='run-202'").n, 1);
   assert.equal(copyGet(store, "SELECT count(*) n FROM notification_attempts WHERE outbox_id IN ('pending-202','retry-202')").n, 2);

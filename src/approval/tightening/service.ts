@@ -17,6 +17,7 @@ import {
   buildOutcomeEvalPrompt,
   type OutcomeMiningCandidate,
 } from '../../eval/outcome-miner.js';
+import { appendPlatformEvent } from '../../events/feed.js';
 import { GitHub, revokeInstallationToken } from '../../github/client.js';
 import { Redactor } from '../../agent/common.js';
 import {
@@ -231,10 +232,16 @@ async function emitAlertEvent(sql: Store['pg']['sql'], input: {
     nightly_consecutive_failures: input.trigger.nightly_consecutive_failures,
     overlay: input.overlay,
   });
-  await sql`SELECT pg_advisory_xact_lock_shared(hashtextextended('schedule_events', 0))`;
-  await sql`INSERT INTO schedule_events(event_key, project_id, type, incident, payload, created_at)
-    VALUES(${`approval:${input.repositoryId}:${input.eventId}`}, ${input.repositoryId}, 'approval.tightened', ${incident}, ${payload}, ${input.nowMs})
-    ON CONFLICT (event_key) DO NOTHING`;
+  const eventKey = `approval:${input.repositoryId}:${input.eventId}`;
+  await appendPlatformEvent(sql, {
+    event_key: eventKey,
+    project_id: input.repositoryId,
+    event_type: 'approval.tightened',
+    dedup_key: eventKey,
+    incident,
+    payload,
+    created_at: input.nowMs,
+  });
 }
 
 async function postTrackedComment(store: Store, repositoryId: string, issueNumber: number, body: string, apiUrl?: string): Promise<void> {

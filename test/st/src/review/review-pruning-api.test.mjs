@@ -103,7 +103,7 @@ test('review rule pruning S3: telemetry, 90d suggestions, 180d retention/cluster
   assert.deepEqual(before.value.suggestions.map(item => item.rule_id).sort(), ['review.logic', 'review.security']);
   assert.equal(before.value.clusters.length, 0);
   assert.equal(before.value.hotspots.length, 1);
-  assert.equal(Number((await db.get('SELECT count(*) AS n FROM schedule_events WHERE project_id=?', '301')).n), 0);
+  assert.equal(Number((await db.get("SELECT count(*) AS n FROM channel_event_feed WHERE project_id=? AND event_type IN ('review.pruning.suggested','review.hotspot.concurrency')", '301')).n), 0);
 
   const inspected = await pAdmin('/api/repositories/301/review-pruning/inspect', 'POST', {});
   assert.equal(inspected.status, 201);
@@ -136,7 +136,7 @@ test('review rule pruning S3: telemetry, 90d suggestions, 180d retention/cluster
   assert.equal(inspected.value.hotspots[0].concurrent_open_prs, 4);
   assert.equal(inspected.value.hotspots[0].alert, true);
   assert.equal(inspected.value.alerts_emitted, 3);
-  const events = await h.store.pg.sql`SELECT type, payload FROM schedule_events WHERE project_id='301' ORDER BY type`;
+  const events = await h.store.pg.sql`SELECT event_type AS type, payload FROM channel_event_feed WHERE project_id='301' AND event_type IN ('review.pruning.suggested','review.hotspot.concurrency') ORDER BY event_type`;
   assert.deepEqual(events.map(row => String(row.type)), ['review.hotspot.concurrency', 'review.pruning.suggested', 'review.pruning.suggested']);
   assert.match(JSON.parse(String(events[0].payload)).directory, /^src\/hot$/);
   assert.equal(Number((await db.get('SELECT count(*) AS n FROM model_requests')).n), modelRequestsBefore);
@@ -163,7 +163,7 @@ test('review rule pruning S3: telemetry, 90d suggestions, 180d retention/cluster
   const repeat = await pAdmin('/api/repositories/301/review-pruning/inspect', 'POST', {});
   assert.equal(repeat.status, 201);
   assert.equal(repeat.value.alerts_emitted, 0);
-  assert.equal(Number((await db.get('SELECT count(*) AS n FROM schedule_events WHERE project_id=?', '301')).n), 3);
+  assert.equal(Number((await db.get("SELECT count(*) AS n FROM channel_event_feed WHERE project_id=? AND event_type IN ('review.pruning.suggested','review.hotspot.concurrency')", '301')).n), 3);
 
   // Cluster confirm/dismiss require a reason and audit; resolutions cannot be changed twice.
   const apiCompatCluster = inspected.value.clusters.find(item => item.rule_id === 'review.api-compat');
@@ -203,5 +203,5 @@ test('review rule pruning S3: telemetry, 90d suggestions, 180d retention/cluster
   // The daily worker runs the same idempotent inspection for every repository.
   const worker = new ReviewPruningWorker(h.store, { now: () => new Date(nowMs) });
   await worker.tick();
-  assert.equal(Number((await db.get('SELECT count(*) AS n FROM schedule_events WHERE project_id=?', '301')).n), 3);
+  assert.equal(Number((await db.get("SELECT count(*) AS n FROM channel_event_feed WHERE project_id=? AND event_type IN ('review.pruning.suggested','review.hotspot.concurrency')", '301')).n), 3);
 });

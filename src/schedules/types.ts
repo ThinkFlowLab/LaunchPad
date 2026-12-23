@@ -1,8 +1,10 @@
 import type { ActorContext } from '../identity/authorization.js';
 import type { Json } from '../core/security.js';
+import { PLATFORM_ALERT_EVENT_TYPES } from '../events/types.js';
 
 // project.daily left with the daily report plans (#1027): a scheduled summary in Feishu is a timer on that chat now.
-export const eventTypes = ['task.failed', 'ci.failed', 'ci.recovered', 'approval.tightened', 'review.pruning.suggested', 'review.hotspot.concurrency'] as const;
+// Single source of truth lives in `src/events/types.ts` (`PLATFORM_ALERT_EVENT_TYPES`).
+export const eventTypes = PLATFORM_ALERT_EVENT_TYPES;
 export interface Limits {
   concurrency: number; runtime_ms: number; runs: number; model_calls: number; cost_micros: number;
   retries: number; manual_retries: number; notifications_per_minute: number;
