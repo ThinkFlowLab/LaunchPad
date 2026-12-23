@@ -1,5 +1,10 @@
 import { obj, str } from '../management/catalog-base.js';
-import { eventTypes } from './types.js';
+import {
+  CHANNEL_EVENT_LIMITS,
+  CHANNEL_EVENT_TYPES,
+  DELIVERY_MODES,
+  FILTER_PROPERTIES_SCHEMA,
+} from '../channels/event-catalog.js';
 
 const integer = { type: 'integer', minimum: 0 }, bool = { type: 'boolean' };
 export const limitsSchema = obj({ concurrency: { ...integer, minimum: 1, maximum: 100 }, runtime_ms: { ...integer, minimum: 1, maximum: 3600000 },
@@ -9,9 +14,38 @@ export const planSchema = obj({ name: str, kind: { type: 'string', enum: ['perso
   workflow: str, parameters: { type: 'object' }, timezone: str, cron: { ...str, maxLength: 100 }, interval_ms: { ...integer, minimum: 60000, maximum: 31536000000 },
   start_at: integer, end_at: integer, enabled: bool, misfire: { type: 'string', enum: ['skip', 'once'] }, grace_ms: { ...integer, maximum: 86400000 },
   limits: limitsSchema }, ['name', 'kind', 'actor_id', 'owner_id', 'maintainer_id', 'workflow', 'parameters', 'timezone', 'start_at', 'enabled', 'misfire', 'grace_ms', 'limits']);
-export const subscriptionSchema = obj({ name: str, destination_id: str, events: { type: 'array', minItems: 1, maxItems: 5, items: { type: 'string', enum: eventTypes } },
-  projects: { type: 'array', minItems: 1, maxItems: 100, items: str }, aggregate_ms: { ...integer, maximum: 86400000 }, timezone: str,
-  quiet_start: str, quiet_end: str, enabled: bool }, ['name', 'destination_id', 'events', 'projects', 'aggregate_ms', 'timezone', 'enabled']);
+export const subscriptionSchema = obj({
+  name: str,
+  destination_id: str,
+  delivery_mode: { type: 'string', enum: [...DELIVERY_MODES] },
+  prompt: { type: 'string', maxLength: CHANNEL_EVENT_LIMITS.max_prompt_length },
+  filter_script: {
+    anyOf: [
+      { type: 'string', maxLength: CHANNEL_EVENT_LIMITS.max_filter_script_bytes },
+      { type: 'null' },
+    ],
+  },
+  filters: {
+    type: 'object',
+    properties: FILTER_PROPERTIES_SCHEMA,
+    additionalProperties: false,
+  },
+  events: { type: 'array', minItems: 1, maxItems: CHANNEL_EVENT_TYPES.length, items: { type: 'string', enum: [...CHANNEL_EVENT_TYPES] } },
+  projects: { type: 'array', minItems: 1, maxItems: 100, items: str },
+  aggregate_ms: { ...integer, maximum: CHANNEL_EVENT_LIMITS.max_aggregate_ms_direct },
+  cooldown_ms: { ...integer, maximum: CHANNEL_EVENT_LIMITS.max_cooldown_ms },
+  timezone: str,
+  quiet_start: str,
+  quiet_end: str,
+  quiet_policy: { type: 'string', enum: ['defer', 'drop'] },
+  max_triggers_per_day: { ...integer, minimum: CHANNEL_EVENT_LIMITS.min_triggers_per_day, maximum: CHANNEL_EVENT_LIMITS.max_triggers_per_day_direct },
+  max_script_error_escalations_per_day: {
+    ...integer,
+    minimum: CHANNEL_EVENT_LIMITS.min_script_error_escalations_per_day,
+    maximum: CHANNEL_EVENT_LIMITS.max_script_error_escalations_per_day,
+  },
+  enabled: bool,
+}, ['name', 'destination_id', 'events', 'projects', 'aggregate_ms', 'timezone', 'enabled']);
 export const schedulingCommands = {
   'schedule.register': { capability: 'schedules.manage', arguments: obj({ plan: planSchema }, ['plan']), description: '保存持久化个人或项目服务计划，返回解析时区及下次触发。注意：默认分支 on.schedule 工作流延迟兜底已由内置「定时 Actions 延迟兜底触发」（get_actions_schedule_guard / actions_schedule_guard.update）默认托管，勿重复注册定时触发 workflow 计划。' },
   'schedule.update': { capability: 'schedules.manage', arguments: obj({ id: str, revision: integer, plan: planSchema }, ['id', 'revision', 'plan']), description: '按版本修改计划；已有实例保留原始快照。' },

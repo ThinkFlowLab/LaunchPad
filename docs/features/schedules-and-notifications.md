@@ -19,7 +19,7 @@ launchpad 区分 **项目定时任务**、**飞书会话定时任务** 与 **事
 | --- | --- | --- | --- | --- |
 | **项目定时任务** | 项目的「定时与通知」页 | 项目 Manager / 项目角色团队 | 留在项目任务记录与 GitHub（如提 Issue、巡检报告），**不发到飞书** | 每天 09:00 巡检 Nightly 指标并提 Issue；每日 02:00 仓库概览看护 |
 | **飞书会话定时任务** | 「飞书会话」详情页的「定时任务」折叠面板（从「飞书绑定」直达 `#/conversations/<chat-id>?section=schedules`，或直接对话管理） | 私聊管理助手 / 本群群聊助手 | 直接一次性回复完整最终结果到该私聊或该群（无中途进度播报；无异常时可保持沉默） | 每天早 8 点在群里发项目日报；定期检查 CI，仅失败时提醒 |
-| **飞书会话事件订阅** | 「飞书会话」详情页的「事件订阅」折叠面板（从「飞书绑定」直达 `#/conversations/<chat-id>?section=subscriptions`），或通过 `conversation_subscriptions` 对话管理（群内 `@bot`、飞书私聊或 Web 管理助手） | 私聊管理助手 / 本群群聊助手（**严格只读模式**） | 命中 GitHub 或平台事件后聚合/去重唤醒对应会话助手整理汇报、发交互卡片或调用 `stay_silent` 静默（不做固定模板直发） | 某 CI 工作流失败且 bot 提报待人工处理 Issue 时立刻发群汇报；关注指定仓库主题/路径 PR 与检视进展 |
+| **统一飞书事件订阅** | 双视角指向同一数据源：项目「定时与通知 → 飞书通知」（`#/projects/<id>/schedules`）与「飞书会话 → 事件订阅」（`#/conversations/<chat-id>?section=subscriptions`），或经 `conversation_subscriptions` 对话管理（群内 `@bot`、飞书私聊或 Web 管理助手） | **双模式可选**：① `direct_template`（直发通知 · 0 AI 成本，固定中文模板直发）；② `assistant_readonly`（助手分析汇报，私聊/群聊助手**严格只读模式**） | 覆盖全部 22 种 GitHub 与平台事件，共享粗筛、QuickJS 筛选脚本、7 天试跑、聚合/静默/配额与实时权限重验；任一视角新建/编辑在另一视角即时同步 | 任务或 CI 失败零成本直发告警并自动串联恢复；或关键 CI/PR 变更唤醒只读助手整理汇报/静默 |
 
 ## 2. 项目定时任务
 
@@ -50,31 +50,35 @@ launchpad 区分 **项目定时任务**、**飞书会话定时任务** 与 **事
 - **静默汇报**：在提示词中写明「没有异常就不发消息」时，助手检测到无内容可报会调用 `stay_silent` 记为「无需通知」，不打扰会话。
 - **运行边界**：严格在私聊主人当前权限或群绑定权限范围内执行；解绑或群停用时自动暂停。
 
-### 3.1 飞书会话事件订阅（事件驱动唤醒助手）
+### 3.1 统一飞书事件订阅（直发通知 / 助手分析双模式）
 
-与按时间驱动的会话定时任务对称，每个已绑定的飞书私聊和已启用的飞书群支持挂载多条 **飞书会话事件订阅（`channel_event_subscriptions`）**（每会话最多 30 条），所有命中事件均交由对应群聊助手或私聊管理助手处理（不提供固定模板直发模式）：
+项目「飞书通知」与飞书会话「事件订阅」已统一为同一套 **飞书事件订阅（`channel_event_subscriptions`）** 模型与单一数据源（每会话最多 30 条，启动平滑迁移的存量记录豁免上限不丢弃），按 `delivery_mode` 提供两种投递模式，覆盖全量 **22 种统一事件**：
 
-- **支持事件目录（16 种）**：
-  - **GitHub 事件**：`issue.opened`、`issue.labeled`、`issue.closed`、`issue.commented`、`pull_request.opened`、`pull_request.ready_for_review`、`pull_request.merged`、`pull_request.closed`、`pull_request.review_submitted`、`workflow_run.completed`（携带动态 `run_name` / `display_title`、`schedule_guard_fallback` 与 `bot_dispatched`）、`workflow_job.completed`、`release.published`；
-  - **LaunchPad 平台事件**：`task.needs_human`（任务停在待人工处理状态、产出 `human_decision` 或 `actions.run_failed` / `event_trigger` 排查提报待人工处理的 Issue，透出根因摘要、动态 `workflow_run_name` 与已建 Issue/PR 链接）、`task.completed`、`review.published`、`board_data.uploaded`。
-- **基础粗筛 + 可执行筛选脚本（QuickJS WASM）+ 护栏**：
+- **两种投递模式**：
+  - **`direct_template`（直发通知 · 0 AI 成本）**：命中后零 LLM 调用、以确定性中文模板经 `notification_outbox` 直发飞书，完整保留个人画像免打扰双时钟（`profile_deferred_until` + `policy_deferred_until`）、同 `incident` 聚合与 `parent_id` 故障恢复关联（如 `ci.failed` → `ci.recovered`）、网络异常未知态 `unknown` 停发与人工显式幂等补发，并扩展支持全部 22 种事件、结构化粗筛、QuickJS `filter_script` 与近 7 天零 LLM 成本试跑；
+  - **`assistant_readonly`（助手分析汇报）**：命中后经聚合、静默、冷却与日配额护栏唤醒对应群聊助手或私聊管理助手整理汇报、发送交互卡片或调用 `stay_silent` 静默；运行回合硬锁 `write_policy = "read_only"`，并支持 `unknown`/`error` 升级后由助手发起带飞书确认按钮的筛选脚本修复提案。
+- **支持事件目录（全量 22 种，两种模式共用）**：
+  - **GitHub 事件（12 种）**：`issue.opened`、`issue.labeled`、`issue.closed`、`issue.commented`、`pull_request.opened`、`pull_request.ready_for_review`、`pull_request.merged`、`pull_request.closed`、`pull_request.review_submitted`、`workflow_run.completed`（携带动态 `run_name` / `display_title`、`schedule_guard_fallback` 与 `bot_dispatched`）、`workflow_job.completed`、`release.published`；
+  - **LaunchPad 平台业务事件（4 种）**：`task.needs_human`（任务停在待人工处理状态、产出 `human_decision` 或 `actions.run_failed` / `event_trigger` 排查提报待人工处理的 Issue，透出根因摘要、动态 `workflow_run_name` 与已建 Issue/PR 链接）、`task.completed`、`review.published`、`board_data.uploaded`；
+  - **LaunchPad 平台告警事件（6 种）**：`task.failed`（任务失败）、`ci.failed`（CI 失败）、`ci.recovered`（CI 恢复，仅针对此前曾失败的运行）、`approval.tightened`（审批策略影子收紧触发）、`review.pruning.suggested`（检视规则低收益/高噪声修剪建议）、`review.hotspot.concurrency`（热点目录并发预警）。
+- **基础粗筛 + 可执行筛选脚本（QuickJS WASM）+ 护栏（两种模式共用）**：
   - **基础结构化粗筛（零 LLM 成本）**：每条订阅必须声明明确的 `projects`（拒绝空列表或通配符）与 `events`，支持按 `workflow`（支持 `*`/`?` 通配符）、动态 `workflow_run_name` 通配符（如 `L3 UI E2E*`）、`job_name`、`branch`、`base_branch`、`conclusions`、`trigger_events`（`schedule` 等效匹配定时 Actions 兜底运行）、`exclude_bot_dispatched`、`labels_any`/`labels_none`、`authors`、`assignees`、`path_patterns`、`keywords_any`、`exclude_actors`、`task_outcomes`、`task_sources`、`review_conclusions`、`board_sources` 与 `rule_ids` 组合过滤；
-  - **可选可执行筛选脚本（`filter_script`，纯 JavaScript ES2020+ / QuickJS WASM 沙箱）**：支持编写 `function filter(event, helpers)` 返回四态结果 `{ decision: 'ignore' | 'match' | 'unknown' | 'error', reason, tags? }`（脚本文本 ≤ 16 KiB、单事件 ≤ 128 KiB、16 MiB 内存、512 KiB 栈深、50–100 ms 指令级硬中断、零文件/网络/env/定时 I/O，内置 `helpers.glob`/`pathGlob`/`anyPathMatch`/`hasLabel`/`includesAny` 等纯计算函数，并基于统一单一事实源 Event JSON Schema 编写与静态检测按需依赖如 PR `changed_files`）。`ignore` 直接拦截记账（`filtered_script`，0 LLM 成本）；`match` 进入护栏放行；`unknown` 与 `error` 携事件全文、当前脚本、诊断理由/报错行号与对应事件 JSON Schema 交给助手，既不漏处理本次事件，也允许助手通过近 7 天试跑验证脚本补丁并发送飞书交互确认卡片（「应用更新后的筛选脚本」受控按钮，点击时严格校验点击者本人的真实管理权限与版本一致性后落库，防止 Prompt Injection 自动改写脚本）。脚本异常同时受同错指纹折叠与每日错误升级上限熔断保护（`max_script_error_escalations_per_day`，默认 5 次/天，超限停止自动唤醒并通知维护人）；原 Stage 2 语义精筛（`match_prompt`）已下线；
-  - **聚合/静默/配额护栏与 7 天试跑**：支持 `(subscription_id, project_id, dedup_key)` 幂等去重、聚合窗口（`aggregate_ms` 合并短窗内多条事件为一次唤醒，只扣 1 次配额）、静默时段（`quiet_start`/`quiet_end` + IANA 时区，支持 `defer` 顺延汇总或 `drop` 丢弃）、冷却时间（`cooldown_ms`）、每日触发配额（`max_triggers_per_day`，默认 20）以及零 LLM 成本的近 7 天历史事件四态 `preview_dry_run`（扫描最新 500 条事件，回显四态分布、逐条理由与报错行号）。
-- **管理入口、权限边界与抗 Prompt Injection 红线**：
-  - 控制台入口：在「飞书会话」（`#/conversations/<chat-id>`）展开「事件订阅」面板，或从「个人设置 → 我的飞书」（`#/identity/feishu`）对应个人私聊或已启用群条目点击「事件订阅」直达（`#/conversations/<chat-id>?section=subscriptions` 自动展开），支持显式勾选项目与 16 种事件类型、配置基础结构化过滤条件与可选 QuickJS 筛选脚本（含 16 KiB 实时字节计数、按所选事件类型一键插入四态模板以及联动刷新的「所选事件 JSON Schema 与 helpers 参考」查看器，可查看通用信封、`event.data` 类型字段、按需依赖、示例事件与一键复制 Draft 2020-12 完整 Schema）、配置聚合/冷却/静默时段与每日配额、点击「试跑近 7 天事件」零 LLM 成本预览四态统计卡（命中/忽略/未知交助手/报错）与逐条判定依据/标签/报错行号、暂停/恢复/编辑/二次确认删除以及展开「投递记录」抽屉查看最近 30 条事件四态徽标、标签与报错行号（超级管理员对他人私聊仅提供只读查看与「停用（管理员）」应急停用）；
-  - 群聊订阅：群绑定有效时，群内成员可直接 `@bot` 通过 `conversation_subscriptions` 管理本群订阅，范围严格锁定在本群绑定 `scope` 内的项目；私聊与 Web 管理助手也可通过 `conversation_subscriptions`（`action: "groups"` + `group_id`）代管本人有权管理的群订阅；
-  - 私聊订阅：严格归属本人（`channel_personal_owners`），仅允许订阅本人当前可读项目（组织专属飞书应用同步受组织范围隔离）；
-  - **严格只读唤醒回合（`write_policy = "read_only"`）**：外部 Issue/PR/CI 日志均为不可信数据，订阅唤醒的群聊/私聊助手回合硬锁只读——仅提供只读查询、只读分析、飞书卡片与 `stay_silent`，禁止直接调用 `github_write`、改配置、建/改任务、执行助手电脑命令或访问 SSH/项目密钥；投递前实时重验权限，失权/解绑/移出范围自动暂停订阅（`authority_revoked`）；不可恢复故障不降级直发模板，群订阅按既有运维告警机制私聊通知群维护人。
+  - **可选可执行筛选脚本（`filter_script`，纯 JavaScript ES2020+ / QuickJS WASM 沙箱）**：支持编写 `function filter(event, helpers)` 返回四态结果 `{ decision: 'ignore' | 'match' | 'unknown' | 'error', reason, tags? }`（脚本文本 ≤ 16 KiB、单事件 ≤ 128 KiB、16 MiB 内存、512 KiB 栈深、50–100 ms 指令级硬中断、零文件/网络/env/定时 I/O，内置 `helpers.glob`/`pathGlob`/`anyPathMatch`/`hasLabel`/`includesAny` 等纯计算函数，并基于统一单一事实源 Event JSON Schema 编写与静态检测按需依赖如 PR `changed_files`）。`ignore` 直接拦截（0 LLM 成本）；`match` 进入对应模式的护栏放行；在 `assistant_readonly` 模式下，`unknown` 与 `error` 会携事件全文、当前脚本、诊断理由/报错行号与对应事件 JSON Schema 交给助手，允许助手通过近 7 天试跑验证脚本补丁并发送飞书交互确认卡片（「应用更新后的筛选脚本」受控按钮，点击时严格校验点击者本人的真实管理权限与版本一致性后落库）；脚本异常在两种模式下均受同错指纹折叠与每日错误升级上限熔断保护（`max_script_error_escalations_per_day`，默认 5 次/天，超限停止自动升级并通知维护人）；
+  - **聚合/静默/配额护栏与 7 天试跑**：支持幂等去重、聚合窗口（`aggregate_ms`，直发模式上限 24 小时、助手模式上限 1 小时）、静默时段（`quiet_start`/`quiet_end` + IANA 时区，支持 `defer` 顺延汇总或 `drop` 丢弃）、冷却时间（`cooldown_ms`）、每日触发配额（`max_triggers_per_day`，直发默认 100 / 上限 500，助手默认 20 / 上限 200）以及零 LLM 成本的近 7 天历史事件四态 `preview_dry_run`（扫描最新 500 条事件，回显四态分布、逐条理由与报错行号）。
+- **双视角管理入口、权限边界与抗 Prompt Injection 红线**：
+  - **会话视角**：在「飞书会话」（`#/conversations/<chat-id>`）展开「事件订阅」面板，或从「个人设置 → 我的飞书」（`#/identity/feishu`）对应个人私聊或已启用群条目点击「事件订阅」直达（`#/conversations/<chat-id>?section=subscriptions` 自动展开），统一列出挂载在该会话上的直发通知与助手分析订阅，支持一键套用「CI/任务失败直发告警」或「关键 PR/CI 助手汇报」模板、显式勾选项目与 22 种事件类型、配置基础粗筛与可选 QuickJS 筛选脚本（含 16 KiB 实时字节计数、四态模板与联动刷新「所选事件 JSON Schema 与 helpers 参考」）、近 7 天四态试跑、暂停/恢复/编辑/删除、跨项目直达链接以及展开「投递记录」抽屉（直发模式展示 `notification_outbox` 状态/`incident`/`parent_id`/静默顺延，助手模式展示四态徽标、标签与报错行号；超级管理员对他人私聊仅提供只读查看与「停用（管理员）」应急停用）；
+  - **项目视角**：在项目「定时与通知 → 飞书通知」（`#/projects/<id>/schedules`）查看并管理所有包含本项目的统一飞书事件订阅（与会话视角实时同步），行内清晰展示投递模式徽标（「直发通知 · 0 AI 成本」/「助手分析汇报」）、脚本徽标、跨项目标注与「会话视图」跳转链接，新建时提供「失败时通知」（直发模式）与「关键变更助手汇报」（助手模式）常用模板，支持展开全量 22 种事件、可选 `filter_script`、发送时刻预测与近 7 天零 LLM 成本试跑；
+  - **对话管理**：群聊助手、私聊管理助手与 Web 管理助手统一通过 `conversation_subscriptions` 管理两种模式（群内 `@bot` 仅限本群绑定 `scope` 内的项目；私聊与 Web 管理助手可通过 `action: "groups"` + `group_id` 代管本人有权管理的群订阅；私聊订阅严格归属本人并受组织专属应用范围隔离）；
+  - **严格只读唤醒回合（`write_policy = "read_only"`）**：外部 Issue/PR/CI 日志均为不可信数据，`assistant_readonly` 唤醒的群聊/私聊助手回合硬锁只读——仅提供只读查询、只读分析、飞书卡片与 `stay_silent`，禁止调用 `conversation_subscriptions`、`github_write`、改配置、建/改任务、执行助手电脑命令或访问 SSH/项目密钥；投递前两种模式均实时重验权限，失权/解绑/移出范围自动暂停订阅（`authority_revoked`）。
 
-## 4. 事件通知订阅（发往飞书）
+## 4. 项目视角：飞书通知、目的地与补发（`direct_template`）
 
-事件通知订阅面向实时告警，在项目「定时与通知 → 飞书通知」配置（新建订阅时提供「失败时通知」常用模板）：
+在项目「定时与通知 → 飞书通知」（`#/projects/<id>/schedules`）中，可按项目维度统一管理指向本项目的全部飞书事件订阅（与上方第 3.1 节及飞书会话「事件订阅」面板为同一份数据，任一侧修改即时同步）：
 
-- **支持事件**：`task.failed`（任务失败）、`ci.failed`（CI 失败）、`ci.recovered`（CI 恢复，仅针对此前曾失败的运行）、`approval.tightened`（审批策略影子收紧触发）、`review.pruning.suggested`（检视规则低收益/高噪声修剪建议）与 `review.hotspot.concurrency`（热点目录并发预警）。单个订阅最多选择 5 个事件类型，可从这 6 个类型中任选；上述 6 类平台告警事件及常用 GitHub 事件（含 `push`、`check_suite.completed`、`status`、`deployment_status`）均已纳入平台统一 Event JSON Schema 目录（`GET /api/events/schemas`），并与飞书会话事件订阅共用单一平台事件流与 14 天滚动留存。
-- **飞书目的地**：直接在编辑器中选择本人已绑定且可读本项目的私聊，或本人有权管理且范围覆盖本项目的飞书群；保存时自动登记，每次发送前都会重新核验绑定与项目权限。`list_schedule_destinations` 为每个目的地返回 `chat_id` 和 `name`（群名，或私聊对象的飞书名字；还没读到时为 `null`），管理助手按名称称呼会话，原样展示 `chat_id`，不当作密钥遮盖。
-- **聚合、静默时段与预览**：支持配置聚合窗口（合并短时间内的同类事件）、IANA 时区与静默时段（静默期告警顺延发送），并提供「假设此刻收到事件」的预计发送时间预览。
-- **发送记录与人工补发**：页面独立展示触发记录、通知发送明细与审计；网络波动会自动退避重试，结果不确定的项标记为 `unknown` 供人工核对后再决定是否显式补发。
+- **快捷模板与全量事件**：默认提供「使用失败时通知模板」（`direct_template` 零 AI 成本直发，勾选 `task.failed`、`ci.failed`、`ci.recovered`）与「使用关键变更助手汇报模板」（`assistant_readonly` 只读助手分析）；编辑器顶部默认展示核心告警事件，并可展开勾选全部 22 种 GitHub 与平台事件、配置可选 QuickJS `filter_script` 与近 7 天试跑。
+- **飞书目的地**：直接在编辑器中选择本人已绑定且可读本项目的私聊，或本人有权管理且范围覆盖本项目的飞书群；保存时自动关联目标会话与目的地，每次发送前都会重新核验绑定与项目权限。`list_schedule_destinations` 为每个目的地返回 `chat_id` 和 `name`（群名，或私聊对象的飞书名字；还没读到时为 `null`），管理助手按名称称呼会话，原样展示 `chat_id`，不当作密钥遮盖。
+- **聚合、静默时段与预测**：支持配置聚合窗口（合并短时间内的同 `incident` 事件并自动通过 `parent_id` 串联故障恢复通知）、IANA 时区、静默时段与策略（`defer` 顺延或 `drop` 丢弃），并提供「假设此刻收到事件」的预计发送时间预览与近 7 天历史事件零 LLM 成本试跑。
+- **发送记录与人工补发**：页面独立展示触发记录、通知发送明细与审计；直发模式在网络波动时自动退避重试，结果不确定的项标记为 `unknown` 停止自动重发，供人工核对后再决定是否沿用原幂等键显式补发；存量旧版通知订阅在升级启动时自动无损迁移为 `direct_template` 模式，保留原有 ID、版本、游标与历史记录。
 
 ## 5. 项目事件触发 AI 任务（CI/Workflow 与看板数据事件）
 

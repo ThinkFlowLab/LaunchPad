@@ -15,9 +15,20 @@ import { channelGet } from '../channels/repo.js';
 import {
   acquirePlatformEventFeedHorizon,
   advanceEventFeedCursor,
+  computeScriptDigest,
+  computeScriptErrorFingerprint,
+  evaluateFilterScript,
+  fromChannelEventItem,
   notificationSubscriptionConsumerId,
   readEventFeedCursor,
-} from '../events/feed.js';
+  recordAndEvaluateScriptErrorEscalation,
+  type EventFilterDecision,
+  type EventFilterResult,
+} from '../events/index.js';
+import { localDayKey, matchStage1 } from '../channels/event-filter.js';
+import { processPendingTaskChannelEvents, readEventFeedRow } from '../channels/event-ingest.js';
+import type { ChannelEventSubscriptionSpec } from '../channels/event-catalog.js';
+import { renderDirectTemplatePayload, type DirectTemplateEventEntry } from './direct-template.js';
 
 export interface NotificationTransport {
   send(row: Row, guard: () => Promise<void>): Promise<string>;
@@ -51,12 +62,15 @@ export class Scheduler {
     }[]>`SELECT
       EXISTS(SELECT 1 FROM schedule_business_runs WHERE state NOT IN ${this.store.pg.sql.unsafe(terminalRunStates)}) AS active_runs,
       EXISTS(SELECT 1 FROM schedules WHERE state='active') AS active_schedules,
-      EXISTS(SELECT 1 FROM notification_subscriptions WHERE state='active') AS active_subs,
+      (EXISTS(SELECT 1 FROM channel_event_subscriptions WHERE state='active' AND delivery_mode='direct_template')
+        OR EXISTS(SELECT 1 FROM notification_subscriptions n WHERE n.state='active'
+          AND NOT EXISTS(SELECT 1 FROM channel_event_subscriptions c WHERE c.id=n.id)
+          AND NOT EXISTS(SELECT 1 FROM notification_subscription_migrations m WHERE m.subscription_id=n.id))) AS active_subs,
       EXISTS(SELECT 1 FROM schedule_occurrences WHERE (state IN ('pending','retry') AND next_attempt<=${now}) OR (state='running' AND lease_until<=${now})) AS due_occ,
       EXISTS(SELECT 1 FROM notification_outbox WHERE (state IN ('pending','retry') AND GREATEST(next_attempt, profile_deferred_until, policy_deferred_until)<=${now}) OR (state='sending' AND lease_until<=${now})) AS due_notif`;
     const activeRuns = !!probe?.active_runs, activeSchedules = !!probe?.active_schedules, activeSubs = !!probe?.active_subs;
     if (activeRuns || activeSchedules) await this.produce(activeRuns, activeSchedules);
-    if (activeSubs) await this.fanout();
+    if (activeSubs) await this.fanout({ waitForWriters: false });
     let dispatched = false;
     if (probe?.due_occ || activeSchedules) {
       for (let i = 0; i < 20 && !this.stopped; i++) { const claim = await this.claimOccurrence(); if (!claim) break; dispatched = true; await this.dispatch(claim); }
@@ -220,82 +234,423 @@ export class Scheduler {
       ${input.profile_recipient_id ?? null},0,${input.policy_deferred_until ?? 0},${input.delivery_class ?? 'legacy_unknown'}) ON CONFLICT DO NOTHING`;
     return id;
   }
-  /** Each active subscription in its own transaction, its row locked: two control planes never fan one out together. */
-  async fanout(): Promise<void> {
+  /**
+   * Fans out unified `channel_event_feed` events for active `direct_template` subscriptions (0 LLM, QuickJS
+   * `filter_script` strictly outside PostgreSQL row locks) plus any unmigrated legacy `notification_subscriptions`.
+   * Uses non-blocking `pg_try_advisory_xact_lock` horizon acquisition so concurrent writers are never stalled.
+   */
+  async fanout(options: { waitForWriters?: boolean } = {}): Promise<void> {
+    if (this.stopped) return;
     const now = this.service.clock();
-    // Sequences are taken before their events commit, so a later one can be visible while an earlier one is not yet. The
-    // horizon waits for writers still adding events to the unified platform feed (they hold the shared feed lock), then
-    // reads in a new statement: every id up to horizon is settled, and consumer cursors never pass one still to come.
-    const horizon = await acquirePlatformEventFeedHorizon(this.store);
-    for (const sub of await this.store.pg.sql`SELECT id FROM notification_subscriptions WHERE state='active'`) await this.store.pg.transaction(async sql => {
-      const [current] = await sql`SELECT * FROM notification_subscriptions WHERE id=${sub.id} AND state='active' FOR UPDATE SKIP LOCKED`; if (!current) return;
-      const spec = JSON.parse(current.spec) as SubscriptionSpec;
-      let authorization: Json, destination: { event: { connector_id: string; chat_type: string }; profileRecipientId: string | null };
-      try {
-        await this.service.executionScope(current.project_id, sql); destination = await this.service.destination(spec.destination_id, current.project_id);
-        const actor = resolvePrincipalActor(this.store, current.principal_id, current.tenant_id, current.project_id, 'service');
-        authorize(actor, 'schedules.manage', { project_id: current.project_id }); authorize(actor, 'tasks.read', { project_id: current.project_id });
-        authorization = { initiator: current.principal_id, actor_id: actor.principal_id, authorization_revision: actor.authorization_revision, subscription_revision: current.revision };
-      } catch (error) {
-        await sql`UPDATE notification_subscriptions SET state='paused',reason=${reasonOf(error)},revision=revision+1 WHERE id=${current.id}`;
-        return;
-      }
-      const deliveryClass = destination.event.chat_type === 'group' ? 'group' : destination.profileRecipientId ? 'async_personal' : 'interactive';
-      const consumerId = notificationSubscriptionConsumerId(String(current.id));
-      const savedCursor = await readEventFeedCursor(sql, consumerId, { forUpdate: true });
-      const initialCursor = savedCursor.found ? savedCursor.sequence : Number(current.event_cursor ?? 0);
-      let cursor = initialCursor;
-      let batches = 0;
-      while (cursor < horizon && batches < 20) {
-        batches++;
-        const rows = await sql`SELECT id, event_key, project_id, event_type, incident, payload, created_at
-          FROM channel_event_feed
-          WHERE project_id=${current.project_id} AND id>${cursor} AND id<=${horizon}
-          ORDER BY id ASC LIMIT 500`;
-        for (const event of rows) {
-          const eventType = String(event.event_type);
-          const eventId = Number(event.id);
-          const createdAt = Number(event.created_at);
-          if (spec.events.includes(eventType)) {
-            const incident = String(event.incident ?? event.event_key);
-            const [original] = await sql`SELECT * FROM notification_outbox WHERE subscription_id=${current.id} AND incident=${incident} ORDER BY created_at,id LIMIT 1`;
-            // Ignore a success without a failure in this subscription; it is not a recovery notification.
-            if (eventType !== 'ci.recovered' || original) {
-              const key = `sub:${current.id}:${current.revision}:${incident}:${spec.aggregate_ms ? Math.floor(createdAt / Math.max(1, spec.aggregate_ms)) : 'incident'}:${eventType === 'ci.recovered' ? 'recovery' : 'failure'}`;
-              const [pending] = await sql`SELECT * FROM notification_outbox WHERE logical_key=${key}`;
-              const previous = pending ? JSON.parse(pending.payload) : { events: [], text: '' };
-              const events = [...previous.events, { sequence: eventId, type: eventType, evidence: JSON.parse(String(event.payload)), at: createdAt }];
-              const repo = await repositoryName(sql, current.project_id);
-              const payload = { events, text: `${repo} · ${eventType}\n关联：${incident}\n聚合观测 ${events.length} 条；${spec.timezone}\n来源：${events.map(e => this.eventUrl(repo, current.project_id, e)).join('\n')}\n解除订阅：${(this.service.channels.options.origin ?? '') + '/#/management'}（订阅 ${current.id}）` };
-              if (pending && ['pending', 'retry'].includes(pending.state)) await sql`UPDATE notification_outbox SET payload=${JSON.stringify(payload)} WHERE id=${pending.id}`;
-              else if (!pending) {
-                const baseAt = Math.max(now, createdAt + spec.aggregate_ms), policyUntil = quietUntil(spec, baseAt);
-                await this.enqueue(sql, { tenant_id: current.tenant_id, project_id: current.project_id, destination_id: spec.destination_id, subscription_id: current.id,
-                  subscription_revision: current.revision, actor_id: current.principal_id, authorization: JSON.stringify(authorization),
-                  logical_key: key, incident, parent_id: original?.id, payload,
-                  next_attempt: baseAt, delivery_class: deliveryClass, profile_recipient_id: deliveryClass === 'async_personal' ? destination.profileRecipientId : null,
-                  policy_deferred_until: policyUntil > baseAt ? policyUntil : 0 });
+
+    // Enrich any queued task events if a direct_template subscription listens for task.needs_human / task.completed.
+    const unifiedActive = await this.store.pg.sql`SELECT * FROM channel_event_subscriptions
+      WHERE state='active' AND delivery_mode='direct_template' ORDER BY created_at ASC, id ASC`;
+    if (unifiedActive.some(sub => {
+      const ev = String(sub.events ?? '');
+      return ev.includes('task.needs_human') || ev.includes('task.completed');
+    })) {
+      await processPendingTaskChannelEvents(this.store, { origin: this.service.channels.options.origin, nowMs: now });
+    }
+
+    const horizon = await acquirePlatformEventFeedHorizon(this.store, {
+      waitForWriters: options.waitForWriters ?? true,
+      isStopped: () => this.stopped,
+    });
+    if (horizon === null) return;
+
+    // 1. Unified `channel_event_subscriptions` (`delivery_mode = 'direct_template'`).
+    for (const sub of unifiedActive) {
+      if (this.stopped) return;
+      await this.fanoutUnifiedDirectSubscription(sub, horizon, now);
+    }
+
+    // 2. Legacy unmigrated `notification_subscriptions` fallback (Slice 3A rollback / rolling-upgrade safety).
+    const legacyActive = await this.store.pg.sql`SELECT id FROM notification_subscriptions n
+      WHERE n.state='active'
+        AND NOT EXISTS (SELECT 1 FROM channel_event_subscriptions c WHERE c.id = n.id)
+        AND NOT EXISTS (SELECT 1 FROM notification_subscription_migrations m WHERE m.subscription_id = n.id)`;
+    for (const sub of legacyActive) {
+      if (this.stopped) return;
+      await this.store.pg.transaction(async sql => {
+        const [current] = await sql`SELECT * FROM notification_subscriptions WHERE id=${sub.id} AND state='active' FOR UPDATE SKIP LOCKED`;
+        if (!current) return;
+        let spec: SubscriptionSpec;
+        let authorization: Json, destination: { event: { connector_id: string; chat_type: string }; profileRecipientId: string | null };
+        try {
+          spec = JSON.parse(String(current.spec)) as SubscriptionSpec;
+          if (!spec || typeof spec !== 'object' || !Array.isArray(spec.events)) fail(400, 'invalid_subscription_spec');
+          await this.service.executionScope(current.project_id, sql);
+          destination = await this.service.destination(spec.destination_id, current.project_id);
+          const actor = resolvePrincipalActor(this.store, current.principal_id, current.tenant_id, current.project_id, 'service');
+          authorize(actor, 'schedules.manage', { project_id: current.project_id });
+          authorize(actor, 'tasks.read', { project_id: current.project_id });
+          authorization = { initiator: current.principal_id, actor_id: actor.principal_id, authorization_revision: actor.authorization_revision, subscription_revision: current.revision };
+        } catch (error) {
+          await sql`UPDATE notification_subscriptions SET state='paused',reason=${reasonOf(error)},revision=revision+1 WHERE id=${current.id}`;
+          return;
+        }
+        const deliveryClass = destination.event.chat_type === 'group' ? 'group' : destination.profileRecipientId ? 'async_personal' : 'interactive';
+        const consumerId = notificationSubscriptionConsumerId(String(current.id));
+        const savedCursor = await readEventFeedCursor(sql, consumerId, { forUpdate: true });
+        const initialCursor = savedCursor.found ? savedCursor.sequence : Number(current.event_cursor ?? 0);
+        let cursor = initialCursor;
+        let batches = 0;
+        while (cursor < horizon && batches < 20) {
+          batches++;
+          const rows = await sql`SELECT id, event_key, project_id, event_type, incident, payload, created_at
+            FROM channel_event_feed
+            WHERE project_id=${current.project_id} AND id>${cursor} AND id<=${horizon}
+            ORDER BY id ASC LIMIT 500`;
+          for (const event of rows) {
+            const eventType = String(event.event_type);
+            const eventId = Number(event.id);
+            const createdAt = Number(event.created_at);
+            if (spec.events.includes(eventType)) {
+              const incident = String(event.incident ?? event.event_key);
+              const [original] = await sql`SELECT * FROM notification_outbox WHERE subscription_id=${current.id} AND incident=${incident} ORDER BY created_at,id LIMIT 1`;
+              if (eventType !== 'ci.recovered' || original) {
+                const key = `sub:${current.id}:${current.revision}:${incident}:${spec.aggregate_ms ? Math.floor(createdAt / Math.max(1, spec.aggregate_ms)) : 'incident'}:${eventType === 'ci.recovered' ? 'recovery' : 'failure'}`;
+                const [pending] = await sql`SELECT * FROM notification_outbox WHERE logical_key=${key}`;
+                const previous = pending ? JSON.parse(pending.payload) : { events: [], text: '' };
+                const events = [...previous.events, { sequence: eventId, type: eventType, evidence: JSON.parse(String(event.payload)), at: createdAt }];
+                const repo = await repositoryName(sql, current.project_id);
+                const payload = renderDirectTemplatePayload({
+                  repo,
+                  projectId: String(current.project_id),
+                  subscriptionId: String(current.id),
+                  subscriptionName: spec.name,
+                  eventType,
+                  incident,
+                  timezone: spec.timezone,
+                  origin: this.service.channels.options.origin ?? '',
+                  events,
+                });
+                if (pending && ['pending', 'retry'].includes(pending.state)) await sql`UPDATE notification_outbox SET payload=${JSON.stringify(payload)} WHERE id=${pending.id}`;
+                else if (!pending) {
+                  const baseAt = Math.max(now, createdAt + spec.aggregate_ms), policyUntil = quietUntil(spec, baseAt);
+                  await this.enqueue(sql, { tenant_id: current.tenant_id, project_id: current.project_id, destination_id: spec.destination_id, subscription_id: current.id,
+                    subscription_revision: current.revision, actor_id: current.principal_id, authorization: JSON.stringify(authorization),
+                    logical_key: key, incident, parent_id: original?.id, payload,
+                    next_attempt: baseAt, delivery_class: deliveryClass, profile_recipient_id: deliveryClass === 'async_personal' ? destination.profileRecipientId : null,
+                    policy_deferred_until: policyUntil > baseAt ? policyUntil : 0 });
+                }
               }
             }
+            cursor = eventId;
           }
-          cursor = eventId;
+          if (rows.length < 500) {
+            cursor = horizon;
+            break;
+          }
         }
-        if (rows.length < 500) {
-          cursor = horizon;
-          break;
+        if (!savedCursor.found || cursor !== initialCursor || cursor !== Number(current.event_cursor ?? 0)) {
+          await advanceEventFeedCursor(sql, consumerId, cursor, now);
+          await sql`UPDATE notification_subscriptions SET event_cursor=${cursor} WHERE id=${current.id}`;
         }
-      }
-      if (!savedCursor.found || cursor !== initialCursor || cursor !== Number(current.event_cursor ?? 0)) {
-        await advanceEventFeedCursor(sql, consumerId, cursor, now);
-        await sql`UPDATE notification_subscriptions SET event_cursor=${cursor} WHERE id=${current.id}`;
-      }
-    });
+      });
+    }
   }
-  private eventUrl(repo: string, project: string, event: any): string {
-    const p = event.evidence, origin = this.service.channels.options.origin ?? '';
-    if (p.task_id) return origin + '/#/projects/' + project + '/activity?task=' + p.task_id;
-    if (p.command_id) return origin + '/api/management/commands/' + p.command_id;
-    return 'https://github.com/' + repo + '/actions' + (p.run_id ? '/runs/' + p.run_id : '');
+
+  private async fanoutUnifiedDirectSubscription(sub: Row, horizon: number, now: number): Promise<void> {
+    const subId = String(sub.id);
+    const spec: ChannelEventSubscriptionSpec = this.service.channels.eventSubscriptions.parseSpec(sub);
+    if (!spec.projects.length || !spec.events.length) {
+      await this.store.pg.sql`UPDATE channel_event_subscriptions SET state='paused', reason='authority_revoked', revision=revision+1, updated_at=${now}
+        WHERE id=${subId} AND state='active' AND revision=${Number(sub.revision)}`;
+      return;
+    }
+
+    const consumerId = notificationSubscriptionConsumerId(subId);
+    const initialSaved = await readEventFeedCursor(this.store.pg.sql, consumerId);
+    let cursor = initialSaved.sequence;
+    const destinationId = sub.destination_id ? String(sub.destination_id) : ('chat:' + String(sub.chat_id));
+    const fallbackOwner = sub.owner_id ? String(sub.owner_id) : String(sub.created_by);
+
+    // Helper verifying live project execution scope + chat/destination authority inside the commit transaction.
+    const resolveAuthorizedProjects = async (sql: Queryable) => {
+      const scopes = await this.service.executionScopes(spec.projects, sql);
+      const authorized = new Map<string, {
+        tenantId: string;
+        deliveryClass: string;
+        profileRecipientId: string | null;
+        authorization: Json;
+      }>();
+      let lastDenial = 'authority_revoked';
+      for (const projectId of spec.projects) {
+        const denied = scopes.get(projectId);
+        if (denied) { lastDenial = denied; continue; }
+        const projectInfo = this.store.directory.project(projectId);
+        if (!projectInfo) { lastDenial = 'schedule_destination_project_mismatch'; continue; }
+        try {
+          const dest = await this.service.resolveDeliveryDestination(destinationId, projectId, fallbackOwner);
+          let actorId = fallbackOwner;
+          let authRev = 0;
+          if (sub.kind === 'personal') {
+            const actor = resolvePrincipalActor(this.store, fallbackOwner, projectInfo.tenant_id, projectId, 'service');
+            authorize(actor, 'tasks.read', { project_id: projectId });
+            actorId = actor.principal_id;
+            authRev = actor.authorization_revision;
+          } else {
+            const binding = await this.service.channels.serviceBindings.active(String(sub.chat_id));
+            actorId = binding?.principal_id ? String(binding.principal_id) : String(sub.created_by);
+            authRev = Number(binding?.revision ?? 0);
+          }
+          const deliveryClass = dest.event.chat_type === 'group'
+            ? 'group'
+            : dest.profileRecipientId ? 'async_personal' : 'interactive';
+          authorized.set(projectId, {
+            tenantId: String(projectInfo.tenant_id),
+            deliveryClass,
+            profileRecipientId: deliveryClass === 'async_personal' ? dest.profileRecipientId : null,
+            authorization: {
+              initiator: String(sub.created_by),
+              actor_id: actorId,
+              authorization_revision: authRev,
+              subscription_revision: Number(sub.revision),
+            },
+          });
+        } catch (error) {
+          lastDenial = reasonOf(error);
+        }
+      }
+      return { authorized, lastDenial };
+    };
+
+    // Even when no new events arrived, verify live authority so revoked subscriptions pause promptly.
+    if (cursor >= horizon) {
+      await this.store.pg.transaction(async sql => {
+        const [current] = await sql`SELECT * FROM channel_event_subscriptions
+          WHERE id=${subId} AND state='active' AND delivery_mode='direct_template' FOR UPDATE SKIP LOCKED`;
+        if (!current || Number(current.revision) !== Number(sub.revision)) return;
+        const { authorized, lastDenial } = await resolveAuthorizedProjects(sql);
+        if (authorized.size === 0) {
+          await sql`UPDATE channel_event_subscriptions SET state='paused', reason=${lastDenial}, revision=revision+1, updated_at=${now} WHERE id=${subId}`;
+        } else if (!initialSaved.found) {
+          await advanceEventFeedCursor(sql, consumerId, horizon, now);
+        }
+      });
+      return;
+    }
+
+    let batches = 0;
+    while (cursor < horizon && batches < 20 && !this.stopped) {
+      batches++;
+      const rows = spec.projects.length === 1
+        ? await this.store.pg.sql`SELECT id, event_key, project_id, event_type, dedup_key, incident, payload, created_at
+            FROM channel_event_feed
+            WHERE project_id = ${spec.projects[0]!} AND id > ${cursor} AND id <= ${horizon}
+            ORDER BY id ASC LIMIT 500`
+        : await this.store.pg.sql`SELECT id, event_key, project_id, event_type, dedup_key, incident, payload, created_at
+            FROM channel_event_feed
+            WHERE project_id = ANY(${spec.projects}::text[]) AND id > ${cursor} AND id <= ${horizon}
+            ORDER BY id ASC LIMIT 500`;
+
+      type PreparedEvent = {
+        eventId: number;
+        eventKey: string;
+        projectId: string;
+        eventType: string;
+        incident: string;
+        createdAt: number;
+        payload: Json;
+        scriptDecision: EventFilterDecision | null;
+        scriptReason: string | null;
+        scriptTags: string[];
+        scriptErrorCode: string | null;
+        scriptErrorLine: number | null;
+      };
+      const prepared: PreparedEvent[] = [];
+      const circuitAlerts: Array<{ day: number; res: EventFilterResult }> = [];
+      const scriptDigest = spec.filter_script ? computeScriptDigest(spec.filter_script) : null;
+
+      // Evaluate Stage 1 filters + QuickJS WASM `filter_script` strictly OUTSIDE any PostgreSQL lock/transaction.
+      for (const raw of rows) {
+        const parsed = readEventFeedRow(raw);
+        if (!matchStage1(spec, parsed)) continue;
+
+        let scriptDecision: EventFilterDecision | null = null;
+        let scriptReason: string | null = null;
+        let scriptTags: string[] = [];
+        let scriptErrorCode: string | null = null;
+        let scriptErrorLine: number | null = null;
+
+        if (spec.filter_script) {
+          const envelope = fromChannelEventItem(parsed, this.store);
+          const res = await evaluateFilterScript(spec.filter_script, envelope);
+          if (res.decision === 'ignore') continue;
+          scriptDecision = res.decision;
+          scriptReason = res.reason;
+          scriptTags = res.tags;
+          if (res.decision === 'error') {
+            scriptErrorCode = res.error_code ?? 'runtime_error';
+            scriptErrorLine = res.line ?? null;
+            const errorDay = localDayKey(now, spec.timezone);
+            const fingerprint = res.fingerprint ?? computeScriptErrorFingerprint({
+              script_digest: scriptDigest!,
+              error_code: scriptErrorCode,
+              line: scriptErrorLine,
+              reason: res.reason,
+            });
+            const escalation = await recordAndEvaluateScriptErrorEscalation(this.store, {
+              scope_kind: 'channel_subscription',
+              scope_id: subId,
+              day: errorDay,
+              fingerprint,
+              error_code: scriptErrorCode,
+              error_line: scriptErrorLine,
+              sample_reason: res.reason,
+              max_escalations_per_day: spec.max_script_error_escalations_per_day,
+              now_ms: now,
+            });
+            if (escalation.action === 'fold') continue;
+            if (escalation.action === 'circuit_open') {
+              if (escalation.first_trip) circuitAlerts.push({ day: errorDay, res });
+              continue;
+            }
+          }
+        }
+
+        prepared.push({
+          eventId: parsed.id,
+          eventKey: String(raw.event_key),
+          projectId: parsed.project_id,
+          eventType: parsed.event_type,
+          incident: parsed.incident ?? parsed.dedup_key ?? String(raw.event_key),
+          createdAt: parsed.created_at,
+          payload: parsed.payload,
+          scriptDecision,
+          scriptReason,
+          scriptTags,
+          scriptErrorCode,
+          scriptErrorLine,
+        });
+      }
+
+      const nextCursor = rows.length < 500 ? horizon : Number(rows.at(-1)!.id);
+      let stopSub = false;
+
+      await this.store.pg.transaction(async sql => {
+        const [current] = await sql`SELECT * FROM channel_event_subscriptions
+          WHERE id=${subId} AND state='active' AND delivery_mode='direct_template' FOR UPDATE SKIP LOCKED`;
+        if (!current || Number(current.revision) !== Number(sub.revision)) {
+          stopSub = true;
+          return;
+        }
+        const { authorized, lastDenial } = await resolveAuthorizedProjects(sql);
+        if (authorized.size === 0) {
+          await sql`UPDATE channel_event_subscriptions SET state='paused', reason=${lastDenial}, revision=revision+1, updated_at=${now} WHERE id=${subId}`;
+          stopSub = true;
+          return;
+        }
+
+        const lockedCursor = await readEventFeedCursor(sql, consumerId, { forUpdate: true });
+        if (lockedCursor.found && lockedCursor.sequence >= nextCursor) {
+          cursor = lockedCursor.sequence;
+          return;
+        }
+
+        const today = localDayKey(now, spec.timezone);
+        const recentOutboxRows = await sql`SELECT created_at FROM notification_outbox
+          WHERE subscription_id=${subId} AND created_at >= ${now - 86_400_000} AND state <> 'blocked'`;
+        let todayCount = recentOutboxRows.filter(r => localDayKey(Number(r.created_at), spec.timezone) === today).length;
+        let lastTriggeredAt = current.last_triggered_at != null ? Number(current.last_triggered_at) : null;
+        let enqueuedAny = false;
+        const quietPolicyArg = {
+          timezone: spec.timezone,
+          ...(spec.quiet_start ? { quiet_start: spec.quiet_start } : {}),
+          ...(spec.quiet_end ? { quiet_end: spec.quiet_end } : {}),
+        };
+
+        for (const ev of prepared) {
+          if (lockedCursor.found && ev.eventId <= lockedCursor.sequence) continue;
+          const auth = authorized.get(ev.projectId);
+          if (!auth) continue;
+
+          const [original] = await sql`SELECT * FROM notification_outbox
+            WHERE subscription_id=${subId} AND incident=${ev.incident} ORDER BY created_at, id LIMIT 1`;
+          // Ignore a recovery without a prior failure in this subscription.
+          if (ev.eventType === 'ci.recovered' && !original) continue;
+
+          const baseAt = Math.max(now, ev.createdAt + spec.aggregate_ms);
+          const policyUntil = quietUntil(quietPolicyArg, baseAt);
+          if (policyUntil > baseAt && spec.quiet_policy === 'drop') continue;
+
+          const key = `sub:${subId}:${current.revision}:${ev.incident}:${spec.aggregate_ms ? Math.floor(ev.createdAt / Math.max(1, spec.aggregate_ms)) : 'incident'}:${ev.eventType === 'ci.recovered' ? 'recovery' : 'failure'}`;
+          const [pending] = await sql`SELECT * FROM notification_outbox WHERE logical_key=${key}`;
+          const previous = pending ? JSON.parse(String(pending.payload)) : { events: [], text: '' };
+          const entry: DirectTemplateEventEntry = {
+            sequence: ev.eventId,
+            type: ev.eventType,
+            evidence: ev.payload,
+            at: ev.createdAt,
+            ...(ev.scriptDecision ? { script_decision: ev.scriptDecision } : {}),
+            ...(ev.scriptReason ? { script_reason: ev.scriptReason } : {}),
+            ...(ev.scriptTags.length ? { script_tags: ev.scriptTags } : {}),
+            ...(ev.scriptErrorCode ? { script_error_code: ev.scriptErrorCode } : {}),
+            ...(ev.scriptErrorLine != null ? { script_error_line: ev.scriptErrorLine } : {}),
+          };
+          const events: DirectTemplateEventEntry[] = [...(previous.events ?? []), entry];
+          const repo = await repositoryName(sql, ev.projectId);
+          const payload = renderDirectTemplatePayload({
+            repo,
+            projectId: ev.projectId,
+            subscriptionId: subId,
+            subscriptionName: spec.name,
+            chatId: String(current.chat_id),
+            eventType: ev.eventType,
+            incident: ev.incident,
+            timezone: spec.timezone,
+            origin: this.service.channels.options.origin ?? '',
+            events,
+          });
+
+          if (pending && ['pending', 'retry'].includes(String(pending.state))) {
+            await sql`UPDATE notification_outbox SET payload=${JSON.stringify(payload)} WHERE id=${String(pending.id)}`;
+          } else if (!pending) {
+            if (spec.cooldown_ms > 0 && lastTriggeredAt !== null && lastTriggeredAt > 0 && now - lastTriggeredAt < spec.cooldown_ms) {
+              continue;
+            }
+            if (todayCount >= spec.max_triggers_per_day) {
+              continue;
+            }
+            await this.enqueue(sql, {
+              tenant_id: auth.tenantId,
+              project_id: ev.projectId,
+              destination_id: destinationId,
+              subscription_id: subId,
+              subscription_revision: Number(current.revision),
+              actor_id: fallbackOwner,
+              authorization: JSON.stringify(auth.authorization),
+              logical_key: key,
+              incident: ev.incident,
+              parent_id: original?.id ?? null,
+              payload,
+              next_attempt: baseAt,
+              delivery_class: auth.deliveryClass,
+              profile_recipient_id: auth.profileRecipientId,
+              policy_deferred_until: policyUntil > baseAt ? policyUntil : 0,
+            });
+            lastTriggeredAt = now;
+            todayCount++;
+            enqueuedAny = true;
+          }
+        }
+
+        if (enqueuedAny) {
+          await sql`UPDATE channel_event_subscriptions SET last_triggered_at=${now}, updated_at=${now} WHERE id=${subId}`;
+        }
+        await advanceEventFeedCursor(sql, consumerId, nextCursor, now);
+      });
+
+      for (const alert of circuitAlerts) {
+        await this.service.channels.eventSubscriptions.notifyScriptCircuitOpen(sub, spec, alert.day, alert.res);
+      }
+
+      if (stopSub) break;
+      cursor = nextCursor;
+      if (rows.length < 500) break;
+    }
   }
   /**
    * Claims the next due notification with a lease, skipping rows another sender is claiming (SKIP LOCKED). The
@@ -312,11 +667,14 @@ export class Scheduler {
       for (const row of await sql`SELECT * FROM notification_outbox WHERE state IN ('pending','retry')
           AND GREATEST(next_attempt, profile_deferred_until, policy_deferred_until)<=${now}
           ORDER BY GREATEST(next_attempt, profile_deferred_until, policy_deferred_until),id LIMIT 100 FOR UPDATE SKIP LOCKED`) {
-        const [subscription] = row.subscription_id ? await sql`SELECT * FROM notification_subscriptions WHERE id=${row.subscription_id}` : [];
+        const subscription = await this.service.findSubscriptionForDelivery(sql, row.subscription_id);
         let authorization: Json;
-        try { const actor = await this.service.deliveryGuard(row, subscription ?? null); authorization = { actor_id: actor.principal_id, authorization_revision: actor.authorization_revision, initiator: JSON.parse(row.authorization).initiator }; }
+        try { const actor = await this.service.deliveryGuard(row, subscription); authorization = { actor_id: actor.principal_id, authorization_revision: actor.authorization_revision, initiator: JSON.parse(row.authorization).initiator }; }
         catch (error) { await sql`UPDATE notification_outbox SET state='blocked',last_error=${reasonOf(error)} WHERE id=${row.id}`; continue; }
-        const destination = await this.service.destination(row.destination_id, row.project_id);
+        const fallbackOwner = subscription && 'delivery_mode' in subscription
+          ? (subscription.owner_id ? String(subscription.owner_id) : String(subscription.created_by))
+          : (row.actor_id ? String(row.actor_id) : null);
+        const destination = await this.service.resolveDeliveryDestination(String(row.destination_id), String(row.project_id), fallbackOwner);
         // Existing rows default to legacy_unknown; classify once from trusted destination metadata, never from body text.
         if (row.delivery_class === 'legacy_unknown') {
           const derived = destination.event.chat_type === 'group' ? 'group' : destination.profileRecipientId ? 'async_personal' : 'interactive';
@@ -324,7 +682,7 @@ export class Scheduler {
           row.profile_recipient_id = derived === 'async_personal' ? destination.profileRecipientId : null;
           await sql`UPDATE notification_outbox SET delivery_class=${derived}, profile_recipient_id=${row.profile_recipient_id ?? null} WHERE id=${row.id}`;
         }
-        const subscriptionSpec = subscription ? JSON.parse(subscription.spec) as SubscriptionSpec : null;
+        const subscriptionSpec = this.service.extractQuietPolicy(subscription);
         if (row.delivery_class === 'async_personal' && row.profile_recipient_id) {
           // Personal quiet hours and subscription quiet hours keep separate clocks; both are checked before any slot is taken.
           const decision = await decideDeferredDelivery(this.store, String(row.profile_recipient_id), now, subscriptionSpec, sql, 'notification');
@@ -380,16 +738,16 @@ export class Scheduler {
     let state = 'sent', reason: string | null = null, remote: string | null = null, next = this.service.clock();
     try {
       // A subscription change that committed after the claim stops the notification here, whichever control plane made it.
-      const [subscription] = row.subscription_id ? await this.store.pg.sql`SELECT * FROM notification_subscriptions WHERE id=${row.subscription_id}` : [];
+      const subscription = await this.service.findSubscriptionForDelivery(this.store.pg.sql, row.subscription_id);
       if (!(await this.store.pg.sql`SELECT 1 FROM notification_outbox WHERE id=${row.id} AND lease=${row.lease} AND state='sending'`).length) fail(403, 'notification_lease_lost');
       // Quiet hours may have started (or a profile read may fail) after the claim; release the lease and slot before the
       // first remote request, without recording a fake network attempt or consuming retry budget.
       if (row.delivery_class === 'async_personal' && row.profile_recipient_id) {
-        const spec = subscription ? JSON.parse(subscription.spec) as SubscriptionSpec : null;
+        const spec = this.service.extractQuietPolicy(subscription);
         const decision = await decideDeferredDelivery(this.store, String(row.profile_recipient_id), this.service.clock(), spec, this.store.pg.sql, 'notification');
-        if (decision.kind !== 'allowed') { await this.releaseDeferred(row, decision, subscription ?? null); return; }
+        if (decision.kind !== 'allowed') { await this.releaseDeferred(row, decision, subscription); return; }
       }
-      await this.service.deliveryGuard(row, subscription ?? null);
+      await this.service.deliveryGuard(row, subscription);
       if (this.stopped || timedOut || this.service.clock() >= row.lease_until) fail(403, 'notification_lease_lost');
       let timeout: ReturnType<typeof setTimeout> | undefined;
       try {
@@ -403,8 +761,10 @@ export class Scheduler {
         state = 'retry'; next += Math.min(3600000, 1000 * 2 ** Math.min(row.attempts, 12));
         if (reason === 'channel_rate_limited') {
           next = Math.max(next, this.service.clock() + (error instanceof ChannelRateLimitError ? error.retryAfterMs : 1000));
-          const registration = await channelGet(this.store, 'SELECT connector_id FROM channel_outbox WHERE id=?', row.destination_id);
-          if (registration) await this.store.pg.sql`INSERT INTO notification_channel_limits VALUES(${registration.connector_id},${next})
+          const connectorRow = String(row.destination_id).startsWith('chat:')
+            ? await channelGet(this.store, 'SELECT connector_id FROM channel_chats WHERE id=?', String(row.destination_id).slice(5))
+            : await channelGet(this.store, 'SELECT connector_id FROM channel_outbox WHERE id=?', row.destination_id);
+          if (connectorRow) await this.store.pg.sql`INSERT INTO notification_channel_limits VALUES(${connectorRow.connector_id},${next})
             ON CONFLICT(connector_id) DO UPDATE SET next_at=greatest(notification_channel_limits.next_at,excluded.next_at)`;
         }
       } else if (error instanceof HttpError && error.status < 500) state = 'blocked';
@@ -450,7 +810,12 @@ export class Scheduler {
     });
   }
   private async sendChannel(row: Row, guard: () => Promise<void>): Promise<string> {
-    const { event } = await this.service.destination(row.destination_id, row.project_id), c = await this.service.channels.connectorNow(event.connector_id);
+    const subscription = await this.service.findSubscriptionForDelivery(this.store.pg.sql, row.subscription_id);
+    const fallbackOwner = subscription && 'delivery_mode' in subscription
+      ? (subscription.owner_id ? String(subscription.owner_id) : String(subscription.created_by))
+      : (row.actor_id ? String(row.actor_id) : null);
+    const { event } = await this.service.resolveDeliveryDestination(String(row.destination_id), String(row.project_id), fallbackOwner);
+    const c = await this.service.channels.connectorNow(event.connector_id);
     const payload = JSON.parse(row.payload), [parent] = row.parent_id ? await this.store.pg.sql`SELECT remote_message_id FROM notification_outbox WHERE id=${row.parent_id}` : [];
     const content = { elements: [{ tag: 'div', text: { tag: 'plain_text', content: String(payload.text).slice(0, 12000) + (parent?.remote_message_id ? '\n原通知：' + parent.remote_message_id : '') } }] };
     return (await this.service.channels.adapter(c, guard)).send({ receive_id: event.chat_type === 'p2p' ? event.actor_id : event.chat_id, receive_id_type: event.chat_type === 'p2p' ? 'open_id' : 'chat_id', content }, row.id);

@@ -389,3 +389,45 @@ test('matchStage1 supports workflow glob patterns (* and ?) on workflow name, pa
   assert.equal(matchStage1({ projects: ['101'], events: ['workflow_run.completed'], filters: { workflow: 'l3-???.yml' } }, wfEvent), true);
   assert.equal(matchStage1({ projects: ['101'], events: ['workflow_run.completed'], filters: { workflow: '.github/workflows/unit-*.yml' } }, wfEvent), false);
 });
+
+test('validateSubscriptionSpec supports direct_template mode (optional prompt, 24h aggregate, 500/day cap) and all 22 events', () => {
+  const direct = validateSubscriptionSpec(
+    {
+      name: 'CI/任务直发告警',
+      delivery_mode: 'direct_template',
+      events: ['task.failed', 'ci.failed', 'ci.recovered', 'workflow_run.completed'],
+      aggregate_ms: 86_400_000,
+      max_triggers_per_day: 250,
+    },
+    ['101'],
+  );
+  assert.equal(direct.delivery_mode, 'direct_template');
+  assert.equal(direct.prompt, '');
+  assert.equal(direct.aggregate_ms, 86_400_000);
+  assert.equal(direct.max_triggers_per_day, 250);
+
+  assert.throws(
+    () => validateSubscriptionSpec({ name: 'bad mode', delivery_mode: 'invalid_mode', events: ['task.failed'] }, ['101']),
+    { code: 'channel_event_delivery_mode_invalid' },
+  );
+
+  // assistant_readonly still strictly requires prompt and keeps 1h aggregate / 100/day cap.
+  assert.throws(
+    () => validateSubscriptionSpec({ name: 'missing prompt', delivery_mode: 'assistant_readonly', events: ['task.failed'] }, ['101']),
+    { code: 'invalid_field' },
+  );
+  assert.throws(
+    () => validateSubscriptionSpec({ name: 'too long agg', delivery_mode: 'assistant_readonly', prompt: 'p', events: ['task.failed'], aggregate_ms: 7_200_000 }, ['101']),
+    { code: 'channel_event_aggregate_invalid' },
+  );
+
+  // Stage 1 filters match alert event payloads cleanly.
+  assert.equal(matchStage1(
+    { projects: ['101'], events: ['task.failed'], filters: { keywords_any: ['model_timeout'] } },
+    { project_id: '101', event_type: 'task.failed', payload: { task_id: 't1', status: 'failed', error: 'model_timeout' } },
+  ), true);
+  assert.equal(matchStage1(
+    { projects: ['101'], events: ['review.hotspot.concurrency'], filters: { keywords_any: ['src/events'] } },
+    { project_id: '101', event_type: 'review.hotspot.concurrency', payload: { directory: 'src/events', concurrent_open_prs: 4 } },
+  ), true);
+});

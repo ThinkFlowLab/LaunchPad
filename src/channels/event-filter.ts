@@ -13,9 +13,11 @@ import {
   CHANNEL_EVENT_TASK_SOURCES,
   CHANNEL_EVENT_TRIGGER_EVENTS,
   CHANNEL_EVENT_TYPE_SET,
+  DELIVERY_MODE_SET,
   type ChannelEventFilters,
   type ChannelEventSubscriptionSpec,
   type ChannelEventType,
+  type DeliveryMode,
   type QuietPolicy,
 } from './event-catalog.js';
 
@@ -207,9 +209,18 @@ export function validateQuietWindow(
   return { quiet_start: qs, quiet_end: qe, quiet_policy: policyRaw };
 }
 
+export function validateDeliveryMode(raw: unknown, fallback: DeliveryMode = 'assistant_readonly'): DeliveryMode {
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  if (typeof raw !== 'string') return fail(400, 'channel_event_delivery_mode_invalid', 'delivery_mode');
+  const trimmed = raw.trim();
+  if (!DELIVERY_MODE_SET.has(trimmed)) return fail(400, 'channel_event_delivery_mode_invalid', 'delivery_mode');
+  return trimmed as DeliveryMode;
+}
+
 export function validateSubscriptionTimingAndBudgets(
   input: Json,
   nowMs: number,
+  deliveryMode: DeliveryMode = 'assistant_readonly',
 ): Pick<
   ChannelEventSubscriptionSpec,
   'timezone' | 'aggregate_ms' | 'cooldown_ms' | 'quiet_start' | 'quiet_end' | 'quiet_policy' | 'max_triggers_per_day' | 'max_script_error_escalations_per_day'
@@ -219,8 +230,11 @@ export function validateSubscriptionTimingAndBudgets(
     : text(input.timezone, 64);
   localParts(nowMs, timezone);
 
+  const maxAggregate = deliveryMode === 'direct_template'
+    ? CHANNEL_EVENT_LIMITS.max_aggregate_ms_direct
+    : CHANNEL_EVENT_LIMITS.max_aggregate_ms;
   const aggregateMs = input.aggregate_ms === undefined || input.aggregate_ms === null ? 0 : Number(input.aggregate_ms);
-  if (!Number.isSafeInteger(aggregateMs) || aggregateMs < 0 || aggregateMs > CHANNEL_EVENT_LIMITS.max_aggregate_ms) {
+  if (!Number.isSafeInteger(aggregateMs) || aggregateMs < 0 || aggregateMs > maxAggregate) {
     fail(400, 'channel_event_aggregate_invalid', 'aggregate_ms');
   }
 
@@ -229,10 +243,16 @@ export function validateSubscriptionTimingAndBudgets(
     fail(400, 'channel_event_cooldown_invalid', 'cooldown_ms');
   }
 
+  const defaultTriggers = deliveryMode === 'direct_template'
+    ? CHANNEL_EVENT_LIMITS.default_triggers_per_day_direct
+    : CHANNEL_EVENT_LIMITS.default_triggers_per_day;
+  const maxTriggersCap = deliveryMode === 'direct_template'
+    ? CHANNEL_EVENT_LIMITS.max_triggers_per_day_direct
+    : CHANNEL_EVENT_LIMITS.max_triggers_per_day;
   const maxTriggers = input.max_triggers_per_day === undefined || input.max_triggers_per_day === null
-    ? CHANNEL_EVENT_LIMITS.default_triggers_per_day
+    ? defaultTriggers
     : Number(input.max_triggers_per_day);
-  if (!Number.isSafeInteger(maxTriggers) || maxTriggers < CHANNEL_EVENT_LIMITS.min_triggers_per_day || maxTriggers > CHANNEL_EVENT_LIMITS.max_triggers_per_day) {
+  if (!Number.isSafeInteger(maxTriggers) || maxTriggers < CHANNEL_EVENT_LIMITS.min_triggers_per_day || maxTriggers > maxTriggersCap) {
     fail(400, 'channel_event_quota_invalid', 'max_triggers_per_day');
   }
 
@@ -261,20 +281,27 @@ export function validateSubscriptionTimingAndBudgets(
 export function validateSubscriptionSpec(
   input: Json,
   resolvedProjectIds: string[],
-  options: { nowMs?: number } = {},
+  options: { nowMs?: number; defaultDeliveryMode?: DeliveryMode } = {},
 ): ChannelEventSubscriptionSpec {
   const nowMs = options.nowMs ?? Date.now();
+  const deliveryMode = validateDeliveryMode(input.delivery_mode, options.defaultDeliveryMode ?? 'assistant_readonly');
   const name = text(input.name, CHANNEL_EVENT_LIMITS.max_name_length);
-  const prompt = text(input.prompt, CHANNEL_EVENT_LIMITS.max_prompt_length);
+  let prompt = '';
+  if (deliveryMode === 'assistant_readonly') {
+    prompt = text(input.prompt, CHANNEL_EVENT_LIMITS.max_prompt_length);
+  } else if (input.prompt !== undefined && input.prompt !== null && String(input.prompt).trim() !== '') {
+    prompt = text(input.prompt, CHANNEL_EVENT_LIMITS.max_prompt_length);
+  }
   const filterScript = normalizeOptionalFilterScript(input.filter_script);
   if (!resolvedProjectIds.length || resolvedProjectIds.length > CHANNEL_EVENT_LIMITS.max_projects_per_subscription) {
     fail(400, 'channel_event_projects_required', 'projects');
   }
   const events = validateEvents(input.events);
   const filters = validateFilters(input.filters);
-  const timing = validateSubscriptionTimingAndBudgets(input, nowMs);
+  const timing = validateSubscriptionTimingAndBudgets(input, nowMs, deliveryMode);
   return {
     name,
+    delivery_mode: deliveryMode,
     prompt,
     filter_script: filterScript,
     projects: [...new Set(resolvedProjectIds)],
@@ -448,6 +475,12 @@ export function matchStage1(
       nonEmptyString(p.display_title),
       nonEmptyString(p.run_name),
       nonEmptyString(p.tag_name),
+      nonEmptyString(p.error),
+      nonEmptyString(p.error_code),
+      nonEmptyString(p.directory),
+      nonEmptyString(p.rule_id),
+      nonEmptyString(p.risk_type_id),
+      nonEmptyString(p.incident),
       ...stringList(p.paths),
     ]
       .filter(Boolean)
@@ -458,7 +491,7 @@ export function matchStage1(
 
   if (f.task_outcomes?.length) {
     const outcome = nonEmptyString(p.task_outcome).toLowerCase();
-    const status = nonEmptyString(p.task_status).toLowerCase();
+    const status = (nonEmptyString(p.task_status) || nonEmptyString(p.status)).toLowerCase();
     const matched = f.task_outcomes.some(wanted => {
       if (wanted === outcome || wanted === status) return true;
       if (wanted === 'needs_human') {

@@ -113,14 +113,15 @@ async function releaseRepository(store: Store, id: string, audit?: () => void): 
     await sql`DELETE FROM schedule_business_runs WHERE occurrence_id IN (SELECT id FROM schedule_occurrences WHERE project_id=${id})`;
     for (const table of ['schedule_usage', 'schedule_notification_slots', 'schedule_budgets'] as const)
       await sql`DELETE FROM ${sql(table)} WHERE (scope='project' AND scope_id=${id}) OR (scope='schedule' AND (scope_id IN (SELECT id FROM schedules WHERE project_id=${id})
-        OR scope_id IN (SELECT id FROM notification_subscriptions WHERE project_id=${id})))`;
+        OR scope_id IN (SELECT id FROM notification_subscriptions WHERE project_id=${id})
+        OR scope_id IN (SELECT id FROM channel_event_subscriptions WHERE project_ids = ARRAY[${id}]::text[])))`;
     await sql`DELETE FROM schedule_occurrences WHERE project_id=${id}`;
     await sql`DELETE FROM event_feed_cursors WHERE consumer_id IN (SELECT 'notification_subscriptions:' || id FROM notification_subscriptions WHERE project_id=${id})`;
-    for (const table of ['notification_outbox', 'schedules', 'notification_subscriptions', 'schedule_events', 'schedule_operations', 'schedule_audit', 'schedule_migrations'] as const)
+    for (const table of ['notification_outbox', 'schedules', 'notification_subscriptions', 'schedule_events', 'schedule_operations', 'schedule_audit', 'schedule_migrations', 'notification_subscription_migrations'] as const)
       await sql`DELETE FROM ${sql(table)} WHERE project_id=${id}`;
     await sql`DELETE FROM channel_event_deliveries WHERE project_id=${id}`;
     await sql`DELETE FROM channel_event_feed WHERE project_id=${id}`;
-    const eventSubs = await sql`SELECT id, projects, state FROM channel_event_subscriptions WHERE state <> 'deleted'`;
+    const eventSubs = await sql`SELECT id, projects, state, delivery_mode FROM channel_event_subscriptions WHERE project_ids @> ARRAY[${id}]::text[] AND state <> 'deleted'`;
     const nowMs = Date.now();
     for (const sub of eventSubs) {
       let projects: string[] = [];
@@ -131,6 +132,9 @@ async function releaseRepository(store: Store, id: string, audit?: () => void): 
         await sql`UPDATE channel_event_subscriptions
           SET projects='[]', state='paused', reason='project_deleted', revision=revision+1, updated_at=${nowMs}
           WHERE id=${String(sub.id)}`;
+        if (sub.delivery_mode === 'direct_template') {
+          await sql`DELETE FROM event_feed_cursors WHERE consumer_id=${'notification_subscriptions:' + String(sub.id)}`;
+        }
       } else {
         await sql`UPDATE channel_event_subscriptions
           SET projects=${JSON.stringify(remaining)}, revision=revision+1, updated_at=${nowMs}

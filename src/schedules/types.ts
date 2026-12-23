@@ -1,6 +1,7 @@
 import type { ActorContext } from '../identity/authorization.js';
 import type { Json } from '../core/security.js';
 import { PLATFORM_ALERT_EVENT_TYPES } from '../events/types.js';
+import type { ChannelEventFilters, DeliveryMode, QuietPolicy } from '../channels/event-catalog.js';
 
 // project.daily left with the daily report plans (#1027): a scheduled summary in Feishu is a timer on that chat now.
 // Single source of truth lives in `src/events/types.ts` (`PLATFORM_ALERT_EVENT_TYPES`).
@@ -17,8 +18,23 @@ export interface Plan {
   limits: Limits;
 }
 export interface SubscriptionSpec {
-  name: string; destination_id: string; events: string[]; projects: string[]; aggregate_ms: number;
-  timezone: string; quiet_start?: string; quiet_end?: string; enabled: boolean;
+  name: string;
+  destination_id: string;
+  delivery_mode?: DeliveryMode;
+  prompt?: string;
+  filter_script?: string | null;
+  filters?: ChannelEventFilters;
+  events: string[];
+  projects: string[];
+  aggregate_ms: number;
+  cooldown_ms?: number;
+  timezone: string;
+  quiet_start?: string;
+  quiet_end?: string;
+  quiet_policy?: QuietPolicy;
+  max_triggers_per_day?: number;
+  max_script_error_escalations_per_day?: number;
+  enabled: boolean;
 }
 export interface ControlledTrigger {
   schedule_id?: string; occurrence_id: string; run_id: string; project_id: string; tenant_id: string; workflow: string;

@@ -110,10 +110,10 @@ test('a subscription change still in its transaction keeps the claim off its que
   const f = await fixture(t), sub = await f.subscribe(); await f.failure(); await f.worker.fanout();
   let sends = 0;
   const worker = await otherPlane(f, t, { send: async (_row, guard) => { guard(); sends++; return 'om'; } });
-  // As subscriptionCommand changes it: the subscription first, then its queued notifications.
+  // As subscriptionCommand changes it: the unified subscription first, then its queued notifications.
   const release = await hold(f, async sql => {
-    await sql`SELECT id FROM notification_subscriptions WHERE id=${sub.id} FOR UPDATE`;
-    await sql`UPDATE notification_subscriptions SET revision=revision+1,state='paused' WHERE id=${sub.id}`;
+    await sql`SELECT id FROM channel_event_subscriptions WHERE id=${sub.id} FOR UPDATE`;
+    await sql`UPDATE channel_event_subscriptions SET revision=revision+1,state='paused' WHERE id=${sub.id}`;
     await sql`UPDATE notification_outbox SET state='blocked',last_error='subscription_revoked_or_changed' WHERE subscription_id=${sub.id} AND state IN ('pending','retry')`;
   });
   assert.equal(await worker.claimNotification(), null);
@@ -136,21 +136,27 @@ test('a subscription change that commits after the claim stops the send on the o
   assert.deepEqual({ ...(await f.h.store.pg.sql`SELECT state, last_error FROM notification_outbox`)[0] }, { state: 'blocked', last_error: 'subscription_revoked_or_changed' });
 });
 
-test('fan-out waits for an event still being written, so the cursor never passes it', async t => {
-  const f = await fixture(t); await f.subscribe();
+test('fan-out waits for an event still being written, so the cursor never passes it, and background polling never causes lock-queue inversion', async t => {
+  const f = await fixture(t), sub = await f.subscribe();
   for (const id of ['t-slow', 't-fast']) await seed(f.h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES(?,'101','task.request','running',?)", id, id);
-  // The slow task's failure takes the earlier sequence and commits last.
+  // The slow task's failure takes the earlier sequence and holds the shared feed lock until release().
   const release = await hold(f, sql => sql`UPDATE tasks SET status='failed' WHERE id='t-slow'`);
+  // Trigger background non-blocking fan-out probes from both consumers right between t-slow and t-fast:
+  // previously a blocking exclusive advisory lock queued t-fast behind the poller, creating a 60s deadlock.
+  await Promise.all([
+    f.service.eventSubscriptions.fanOut({ waitForWriters: false }),
+    f.worker.fanout({ waitForWriters: false }),
+  ]);
+  // t-fast must acquire the shared lock and commit immediately without waiting on any poller.
   await f.h.store.pg.sql`UPDATE tasks SET status='failed' WHERE id='t-fast'`;
+  // Explicit fanout() retries non-blockingly until t-slow commits, so its cursor never passes t-slow.
   const fanning = f.worker.fanout();
   await new Promise(resolve => setTimeout(resolve, 100));
   await release(); await fanning;
   const incidents = (await f.h.store.pg.sql`SELECT incident FROM notification_outbox ORDER BY incident`).map(row => row.incident);
   assert.deepEqual(incidents, ['task:t-fast', 'task:t-slow']);
-  const [{ cursor, feedCursor, lastTaskFailed }] = await f.h.store.pg.sql`SELECT
-    (SELECT event_cursor FROM notification_subscriptions) AS cursor,
-    (SELECT sequence FROM event_feed_cursors WHERE consumer_id = 'notification_subscriptions:' || (SELECT id FROM notification_subscriptions LIMIT 1)) AS "feedCursor",
+  const [{ feedCursor, lastTaskFailed }] = await f.h.store.pg.sql`SELECT
+    (SELECT sequence FROM event_feed_cursors WHERE consumer_id = ${'notification_subscriptions:' + sub.id}) AS "feedCursor",
     (SELECT max(id) FROM channel_event_feed WHERE event_type = 'task.failed') AS "lastTaskFailed"`;
-  assert.ok(Number(cursor) >= Number(lastTaskFailed));
-  assert.equal(Number(feedCursor), Number(cursor));
+  assert.ok(Number(feedCursor) >= Number(lastTaskFailed));
 });

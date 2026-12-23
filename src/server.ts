@@ -94,7 +94,7 @@ import { applicationConsole } from './channels/applications.js';
 import { ScheduleService } from './schedules/service.js';
 import { Scheduler } from './schedules/worker.js';
 import { registerScheduledChecks } from './dispatch/schedule.js';
-import { migrateDailyReports } from './schedules/migration.js';
+import { migrateDailyReports, migrateNotificationSubscriptions } from './schedules/migration.js';
 import type { StallMonitor } from './core/stalls.js';
 import { DispatchBacklogMonitor } from './dispatch/backlog.js';
 import { loginBucket } from './core/client-address.js';
@@ -1002,6 +1002,9 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       if (closing) return;
       for (const row of await migrateDailyReports(schedules)) console.log(`[schedules] daily report plan ${row.schedule_id} (project ${row.project_id}): ${row.outcome}`
         + (row.channel_schedule_id ? ` to ${row.chat_type} timer ${row.channel_schedule_id}` : '') + (row.reason ? ` (${row.reason})` : ''));
+      if (closing) return;
+      for (const row of await migrateNotificationSubscriptions(schedules)) console.log(`[schedules] notification subscription ${row.subscription_id} (project ${row.project_id}): ${row.outcome}`
+        + (row.chat_id ? ` to ${row.chat_type} chat ${row.chat_id}` : '') + (row.reason ? ` (${row.reason})` : ''));
     })().catch(error => console.error('[channels] start failed:', error));
     void assistants.warnIfRequired().catch(() => {});
     assistants.start();

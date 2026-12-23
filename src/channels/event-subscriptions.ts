@@ -1,16 +1,18 @@
 import { TaskError } from '../agent/common.js';
 import { digest, fail, fields, HttpError, randomId, text, type Json } from '../core/security.js';
 import {
+  acquirePlatformEventFeedWindow,
   advanceEventFeedCursor,
   CHANNEL_SUBSCRIPTIONS_CONSUMER_ID,
   computeScriptDigest,
   computeScriptErrorFingerprint,
+  deleteEventFeedCursor,
   describeEventSchemas,
   detectScriptDataDependencies,
   dryRunFilterScript,
   evaluateFilterScript,
   fromChannelEventItem,
-  PLATFORM_EVENT_FEED_LOCK_KEY,
+  notificationSubscriptionConsumerId,
   readEventFeedCursor,
   recordAndEvaluateScriptErrorEscalation,
   validateFilterScript,
@@ -33,6 +35,7 @@ import {
   type ChannelEventFilters,
   type ChannelEventSubscriptionSpec,
   type ChannelEventType,
+  type DeliveryMode,
   type QuietPolicy,
 } from './event-catalog.js';
 import {
@@ -41,6 +44,7 @@ import {
   localDayKey,
   matchStage1,
   normalizeOptionalFilterScript,
+  validateDeliveryMode,
   validateEvents,
   validateFilters,
   validateProjectSelectors,
@@ -67,6 +71,7 @@ export interface ChannelEventSubscriptionOptions {
 
 const MUTABLE_FIELDS = [
   'name',
+  'delivery_mode',
   'prompt',
   'filter_script',
   'projects',
@@ -167,6 +172,18 @@ export class ChannelEventSubscriptions {
   /** Public authorization guard used by controlled Feishu card confirmation callbacks. */
   async assertCanManageChat(actor: ActorContext, chat: Row): Promise<void> {
     await this.manage(actor, chat);
+  }
+
+  /** Non-throwing management check used by project-view projection and ScheduleService compatibility layer. */
+  async canManageChat(actor: ActorContext, chatId: string): Promise<boolean> {
+    try {
+      const chat = await this.host.employees.chat(chatId);
+      await this.manage(actor, chat);
+      return true;
+    } catch (error) {
+      if (error instanceof HttpError) return false;
+      throw error;
+    }
   }
 
   private platform(actor: ActorContext): boolean {
@@ -275,11 +292,13 @@ export class ChannelEventSubscriptions {
 
   // --- Serialization & Views -----------------------------------------------------------------------------------------
   private openPrompt(row: Row): string {
+    if (!row.prompt) return '';
     const opened = this.store.secrets.open(row.prompt, 'channel-event-sub:' + row.id) as Json;
     return String(opened.prompt ?? '');
   }
 
-  private parseSpec(row: Row): ChannelEventSubscriptionSpec {
+  parseSpec(row: Row): ChannelEventSubscriptionSpec {
+    const deliveryMode: DeliveryMode = row.delivery_mode === 'direct_template' ? 'direct_template' : 'assistant_readonly';
     const prompt = this.openPrompt(row);
     const projects = JSON.parse(String(row.projects || '[]')) as string[];
     const events = JSON.parse(String(row.events || '[]')) as ChannelEventType[];
@@ -287,8 +306,12 @@ export class ChannelEventSubscriptions {
     const filterScript = typeof row.filter_script === 'string' && row.filter_script.trim()
       ? row.filter_script
       : null;
+    const defaultTriggers = deliveryMode === 'direct_template'
+      ? CHANNEL_EVENT_LIMITS.default_triggers_per_day_direct
+      : CHANNEL_EVENT_LIMITS.default_triggers_per_day;
     return {
       name: String(row.name),
+      delivery_mode: deliveryMode,
       prompt,
       filter_script: filterScript,
       projects,
@@ -300,11 +323,63 @@ export class ChannelEventSubscriptions {
       quiet_start: row.quiet_start ? String(row.quiet_start) : null,
       quiet_end: row.quiet_end ? String(row.quiet_end) : null,
       quiet_policy: (row.quiet_policy === 'drop' ? 'drop' : 'defer') as QuietPolicy,
-      max_triggers_per_day: Number(row.max_triggers_per_day ?? CHANNEL_EVENT_LIMITS.default_triggers_per_day),
+      max_triggers_per_day: Number(row.max_triggers_per_day ?? defaultTriggers),
       max_script_error_escalations_per_day: Number(
         row.max_script_error_escalations_per_day ?? CHANNEL_EVENT_LIMITS.default_script_error_escalations_per_day,
       ),
       write_policy: 'read_only',
+    };
+  }
+
+  private renderOutboxDelivery(row: Row): Json {
+    let payload: Json = {};
+    try { payload = JSON.parse(String(row.payload || '{}')) as Json; } catch {}
+    const events = Array.isArray(payload.events) ? (payload.events as Json[]) : [];
+    const latestEv = events.at(-1) as Json | undefined;
+    const evidence = (latestEv?.evidence && typeof latestEv.evidence === 'object' ? latestEv.evidence : {}) as Json;
+    const repo = this.store.directory.project(String(row.project_id));
+    const state = String(row.state ?? 'pending');
+    const lastError = row.last_error ? String(row.last_error) : null;
+    const deliverAfter = Math.max(
+      Number(row.next_attempt ?? 0),
+      Number(row.profile_deferred_until ?? 0),
+      Number(row.policy_deferred_until ?? 0),
+    );
+    return {
+      id: row.id,
+      subscription_id: row.subscription_id,
+      project_id: row.project_id,
+      repository: String(evidence.repository ?? repo?.full_name ?? row.project_id),
+      event_type: String(latestEv?.type ?? 'notification'),
+      dedup_key: row.logical_key,
+      incident: row.incident ?? null,
+      parent_id: row.parent_id ?? null,
+      state,
+      batch_id: null,
+      reason: lastError,
+      error: ['dead', 'unknown', 'blocked', 'failed'].includes(state) ? lastError : null,
+      script_decision: latestEv?.script_decision ?? null,
+      script_reason: latestEv?.script_reason ?? null,
+      script_tags: parseJsonArrayStrings(latestEv?.script_tags),
+      script_error_code: latestEv?.script_error_code ?? null,
+      script_error_line: latestEv?.script_error_line != null ? Number(latestEv.script_error_line) : null,
+      script_error_fingerprint: null,
+      deliver_after: deliverAfter,
+      profile_deferred_until: Number(row.profile_deferred_until ?? 0),
+      policy_deferred_until: Number(row.policy_deferred_until ?? 0),
+      delivery_class: row.delivery_class ?? 'legacy_unknown',
+      attempts: Number(row.attempts ?? 0),
+      manual_retries: Number(row.manual_retries ?? 0),
+      turn_id: null,
+      message_id: row.remote_message_id ?? null,
+      outbox_id: row.id,
+      remote_message_id: row.remote_message_id ?? null,
+      can_retry: state === 'dead' || state === 'unknown',
+      title: evidence.title ?? evidence.display_title ?? evidence.workflow_run_name ?? evidence.tag_name ?? row.incident ?? null,
+      html_url: evidence.html_url ?? evidence.console_url ?? null,
+      created_at: Number(row.created_at),
+      sent_at: row.sent_at != null ? Number(row.sent_at) : null,
+      updated_at: Number(row.sent_at ?? row.created_at),
     };
   }
 
@@ -341,7 +416,7 @@ export class ChannelEventSubscriptions {
     };
   }
 
-  private render(row: Row, deliveries: Row[], manageable: boolean): Json {
+  private render(row: Row, deliveries: Json[], manageable: boolean): Json {
     const spec = this.parseSpec(row);
     const projectEntries = spec.projects.map(id => {
       const repo = this.store.directory.project(id);
@@ -351,6 +426,8 @@ export class ChannelEventSubscriptions {
       id: row.id,
       chat_id: row.chat_id,
       kind: row.kind,
+      delivery_mode: spec.delivery_mode,
+      destination_id: row.destination_id ?? null,
       name: spec.name,
       prompt: spec.prompt,
       filter_script: spec.filter_script,
@@ -374,7 +451,7 @@ export class ChannelEventSubscriptions {
       reason: row.reason ?? null,
       revision: Number(row.revision),
       last_triggered_at: row.last_triggered_at != null ? Number(row.last_triggered_at) : null,
-      deliveries: deliveries.map(d => this.renderDelivery(d)),
+      deliveries,
       can_manage: manageable,
       created_at: Number(row.created_at),
       updated_at: Number(row.updated_at),
@@ -386,9 +463,10 @@ export class ChannelEventSubscriptions {
   }
 
   private async views(rows: Row[], manageable = true): Promise<Json[]> {
-    const recent = new Map<string, Row[]>();
-    if (rows.length) {
-      const ids = rows.map(row => String(row.id));
+    const recent = new Map<string, Json[]>();
+    const assistantIds = rows.filter(r => r.delivery_mode !== 'direct_template').map(r => String(r.id));
+    const directIds = rows.filter(r => r.delivery_mode === 'direct_template').map(r => String(r.id));
+    if (assistantIds.length) {
       for (const delivery of await channelAll(
         this.store,
         `SELECT * FROM (
@@ -396,10 +474,21 @@ export class ChannelEventSubscriptions {
            FROM channel_event_deliveries d
            WHERE subscription_id = ANY(?::text[])
          ) ranked WHERE n <= 8 ORDER BY subscription_id, n`,
-        ids,
+        assistantIds,
       )) {
         const key = String(delivery.subscription_id);
-        recent.set(key, [...(recent.get(key) ?? []), delivery]);
+        recent.set(key, [...(recent.get(key) ?? []), this.renderDelivery(delivery)]);
+      }
+    }
+    if (directIds.length) {
+      for (const outbox of await this.store.pg.sql`
+        SELECT * FROM (
+          SELECT o.*, row_number() OVER (PARTITION BY subscription_id ORDER BY created_at DESC, id DESC) AS n
+          FROM notification_outbox o
+          WHERE subscription_id = ANY(${directIds}::text[])
+        ) ranked WHERE n <= 8 ORDER BY subscription_id, n`) {
+        const key = String(outbox.subscription_id);
+        recent.set(key, [...(recent.get(key) ?? []), this.renderOutboxDelivery(outbox)]);
       }
     }
     return rows.map(row => this.render(row, recent.get(String(row.id)) ?? [], manageable));
@@ -487,37 +576,22 @@ export class ChannelEventSubscriptions {
     const enabled = input.enabled !== false;
     const id = randomId();
     const sealed = this.store.secrets.seal({ prompt: spec.prompt }, 'channel-event-sub:' + id);
-    await channelRun(
-      this.store,
-      `INSERT INTO channel_event_subscriptions
-        (id, chat_id, kind, owner_id, created_by, name, prompt, filter_script, projects, events, filters, has_semantic_filter,
+    await this.store.pg.transaction(async sql => {
+      await sql`INSERT INTO channel_event_subscriptions
+        (id, chat_id, kind, owner_id, created_by, name, delivery_mode, destination_id, prompt, filter_script, projects, events, filters, has_semantic_filter,
          timezone, aggregate_ms, cooldown_ms, quiet_start, quiet_end, quiet_policy, max_triggers_per_day,
          max_script_error_escalations_per_day, write_policy, state, reason, revision, conversation_id, last_triggered_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, 'read_only', ?, ?, 1, NULL, NULL, ?, ?)`,
-      id,
-      chat.id,
-      chat.chat_type === 'p2p' ? 'personal' : 'group',
-      chat.chat_type === 'p2p' ? by : null,
-      by,
-      spec.name,
-      sealed,
-      spec.filter_script,
-      JSON.stringify(spec.projects),
-      JSON.stringify(spec.events),
-      JSON.stringify(spec.filters),
-      spec.timezone,
-      spec.aggregate_ms,
-      spec.cooldown_ms,
-      spec.quiet_start,
-      spec.quiet_end,
-      spec.quiet_policy,
-      spec.max_triggers_per_day,
-      spec.max_script_error_escalations_per_day,
-      enabled ? 'active' : 'paused',
-      enabled ? null : 'user_paused',
-      now,
-      now,
-    );
+       VALUES (${id}, ${chat.id}, ${chat.chat_type === 'p2p' ? 'personal' : 'group'}, ${chat.chat_type === 'p2p' ? by : null}, ${by},
+         ${spec.name}, ${spec.delivery_mode}, ${null}, ${sealed}, ${spec.filter_script},
+         ${JSON.stringify(spec.projects)}, ${JSON.stringify(spec.events)}, ${JSON.stringify(spec.filters)}, 0,
+         ${spec.timezone}, ${spec.aggregate_ms}, ${spec.cooldown_ms}, ${spec.quiet_start}, ${spec.quiet_end}, ${spec.quiet_policy},
+         ${spec.max_triggers_per_day}, ${spec.max_script_error_escalations_per_day}, 'read_only',
+         ${enabled ? 'active' : 'paused'}, ${enabled ? null : 'user_paused'}, 1, ${null}, ${null}, ${now}, ${now})`;
+      if (spec.delivery_mode === 'direct_template') {
+        const [maxRow] = await sql`SELECT coalesce(max(id), 0) AS n FROM channel_event_feed`;
+        await advanceEventFeedCursor(sql, notificationSubscriptionConsumerId(id), Number(maxRow?.n ?? 0), now);
+      }
+    });
     this.store.audit(by, 'channel.event_subscription.created', id, chat.id);
     return this.subscription(id);
   }
@@ -567,6 +641,7 @@ export class ChannelEventSubscriptions {
         : await this.resolveProjects(chat, caller, current.projects);
       const merged: Json = {
         name: input.name !== undefined ? input.name : current.name,
+        delivery_mode: input.delivery_mode !== undefined ? input.delivery_mode : current.delivery_mode,
         prompt: input.prompt !== undefined ? input.prompt : current.prompt,
         filter_script: input.filter_script !== undefined ? input.filter_script : current.filter_script,
         events: input.events !== undefined ? input.events : current.events,
@@ -577,12 +652,14 @@ export class ChannelEventSubscriptions {
         quiet_start: input.quiet_start !== undefined ? input.quiet_start : current.quiet_start,
         quiet_end: input.quiet_end !== undefined ? input.quiet_end : current.quiet_end,
         quiet_policy: input.quiet_policy !== undefined ? input.quiet_policy : current.quiet_policy,
-        max_triggers_per_day: input.max_triggers_per_day !== undefined ? input.max_triggers_per_day : current.max_triggers_per_day,
+        max_triggers_per_day: input.max_triggers_per_day !== undefined
+          ? input.max_triggers_per_day
+          : (input.delivery_mode !== undefined && input.delivery_mode !== current.delivery_mode ? undefined : current.max_triggers_per_day),
         max_script_error_escalations_per_day: input.max_script_error_escalations_per_day !== undefined
           ? input.max_script_error_escalations_per_day
           : current.max_script_error_escalations_per_day,
       };
-      nextSpec = validateSubscriptionSpec(merged, resolvedProjects, { nowMs: now });
+      nextSpec = validateSubscriptionSpec(merged, resolvedProjects, { nowMs: now, defaultDeliveryMode: current.delivery_mode });
       if (input.filter_script !== undefined) {
         await this.assertValidFilterScript(nextSpec.filter_script);
       }
@@ -595,21 +672,27 @@ export class ChannelEventSubscriptions {
       ? this.store.secrets.seal({ prompt: nextSpec.prompt }, 'channel-event-sub:' + old.id)
       : old.prompt;
     const scriptChanged = nextSpec.filter_script !== current.filter_script;
+    const modeChanged = nextSpec.delivery_mode !== current.delivery_mode;
 
     const updatedRow = await channelTransaction(this.store, async () => {
       const locked = await channelGet(this.store, "SELECT * FROM channel_event_subscriptions WHERE id=? AND state<>'deleted' FOR UPDATE", old.id);
       if (!locked || Number(locked.revision) !== Number(old.revision)) {
         return fail(409, 'channel_event_subscription_revision_conflict');
       }
+      const nextDestinationId = nextSpec.delivery_mode === 'direct_template'
+        ? (nextSpec.projects.length === 1 && current.projects.length === 1 && nextSpec.projects[0] === current.projects[0] ? (locked.destination_id ?? null) : null)
+        : null;
       const result = await channelRun(
         this.store,
         `UPDATE channel_event_subscriptions
-         SET name=?, prompt=?, filter_script=?, projects=?, events=?, filters=?, has_semantic_filter=0,
+         SET name=?, delivery_mode=?, destination_id=?, prompt=?, filter_script=?, projects=?, events=?, filters=?, has_semantic_filter=0,
              timezone=?, aggregate_ms=?, cooldown_ms=?, quiet_start=?, quiet_end=?, quiet_policy=?,
              max_triggers_per_day=?, max_script_error_escalations_per_day=?, state=?, reason=?, revision=revision+1, updated_at=?
          WHERE id=? AND revision=? AND state<>'deleted'
          RETURNING *`,
         nextSpec.name,
+        nextSpec.delivery_mode,
+        nextDestinationId,
         sealed,
         nextSpec.filter_script,
         JSON.stringify(nextSpec.projects),
@@ -631,47 +714,65 @@ export class ChannelEventSubscriptions {
       );
       if (!result.changes) return fail(409, 'channel_event_subscription_revision_conflict');
       const nextRow = result.rows[0]!;
+      const sql = this.store.pg.sql;
+      if (current.delivery_mode === 'direct_template' || nextSpec.delivery_mode === 'direct_template') {
+        await sql`UPDATE notification_outbox
+          SET state='blocked', last_error='subscription_revoked_or_changed'
+          WHERE subscription_id=${String(old.id)} AND state IN ('pending', 'retry')`;
+        if (nextSpec.delivery_mode === 'direct_template' && modeChanged) {
+          const [maxRow] = await sql`SELECT coalesce(max(id), 0) AS n FROM channel_event_feed`;
+          await advanceEventFeedCursor(sql, notificationSubscriptionConsumerId(String(old.id)), Number(maxRow?.n ?? 0), now);
+        } else if (nextSpec.delivery_mode === 'assistant_readonly' && modeChanged) {
+          await deleteEventFeedCursor(sql, notificationSubscriptionConsumerId(String(old.id)));
+        }
+      }
       if (hasSpecChange) {
-        const pendingRows = await channelAll(
-          this.store,
-          "SELECT id, project_id, event_type, event_payload FROM channel_event_deliveries WHERE subscription_id=? AND state='pending' FOR UPDATE",
-          old.id,
-        );
-        const suppressIds: string[] = [];
-        const keepIds: string[] = [];
-        for (const item of pendingRows) {
-          let payload: Json = {};
-          try { payload = JSON.parse(String(item.event_payload || '{}')) as Json; } catch {}
-          const stillMatches = matchStage1(nextSpec, {
-            project_id: String(item.project_id),
-            event_type: String(item.event_type) as ChannelEventType,
-            payload,
-          });
-          if (!stillMatches) suppressIds.push(String(item.id));
-          else keepIds.push(String(item.id));
-        }
-        const nextRev = Number(nextRow.revision);
-        if (suppressIds.length) {
-          await this.store.pg.sql`UPDATE channel_event_deliveries
+        if (nextSpec.delivery_mode === 'direct_template') {
+          await sql`UPDATE channel_event_deliveries
             SET state='suppressed', reason='subscription_updated', engine_owner=NULL, updated_at=${now}
-            WHERE id = ANY(${suppressIds}::text[]) AND state='pending'`;
-        }
-        if (keepIds.length) {
-          if (scriptChanged) {
-            await this.store.pg.sql`UPDATE channel_event_deliveries
-              SET subscription_revision=${nextRev},
-                  script_digest=NULL,
-                  updated_at=${now}
-              WHERE id = ANY(${keepIds}::text[]) AND state='pending'`;
-          } else {
-            await this.store.pg.sql`UPDATE channel_event_deliveries
-              SET subscription_revision=${nextRev},
-                  updated_at=${now}
-              WHERE id = ANY(${keepIds}::text[]) AND state='pending'`;
+            WHERE subscription_id=${String(old.id)} AND state='pending'`;
+        } else {
+          const pendingRows = await channelAll(
+            this.store,
+            "SELECT id, project_id, event_type, event_payload FROM channel_event_deliveries WHERE subscription_id=? AND state='pending' FOR UPDATE",
+            old.id,
+          );
+          const suppressIds: string[] = [];
+          const keepIds: string[] = [];
+          for (const item of pendingRows) {
+            let payload: Json = {};
+            try { payload = JSON.parse(String(item.event_payload || '{}')) as Json; } catch {}
+            const stillMatches = matchStage1(nextSpec, {
+              project_id: String(item.project_id),
+              event_type: String(item.event_type) as ChannelEventType,
+              payload,
+            });
+            if (!stillMatches) suppressIds.push(String(item.id));
+            else keepIds.push(String(item.id));
+          }
+          const nextRev = Number(nextRow.revision);
+          if (suppressIds.length) {
+            await sql`UPDATE channel_event_deliveries
+              SET state='suppressed', reason='subscription_updated', engine_owner=NULL, updated_at=${now}
+              WHERE id = ANY(${suppressIds}::text[]) AND state='pending'`;
+          }
+          if (keepIds.length) {
+            if (scriptChanged) {
+              await sql`UPDATE channel_event_deliveries
+                SET subscription_revision=${nextRev},
+                    script_digest=NULL,
+                    updated_at=${now}
+                WHERE id = ANY(${keepIds}::text[]) AND state='pending'`;
+            } else {
+              await sql`UPDATE channel_event_deliveries
+                SET subscription_revision=${nextRev},
+                    updated_at=${now}
+                WHERE id = ANY(${keepIds}::text[]) AND state='pending'`;
+            }
           }
         }
         // Expire any pending card proposals tied to the superseded revision.
-        await this.store.pg.sql`UPDATE channel_event_script_proposals
+        await sql`UPDATE channel_event_script_proposals
           SET status='expired'
           WHERE subscription_id=${String(old.id)} AND status='pending'`;
       }
@@ -693,21 +794,23 @@ export class ChannelEventSubscriptions {
 
   private async drop(old: Row, by: string): Promise<void> {
     const now = this.clock();
-    const res = await channelRun(
-      this.store,
-      "UPDATE channel_event_subscriptions SET state='deleted', reason=NULL, revision=revision+1, updated_at=? WHERE id=? AND revision=? AND state<>'deleted'",
-      now,
-      old.id,
-      old.revision,
-    );
-    if (!res.changes) fail(409, 'channel_event_subscription_revision_conflict');
-    await channelRun(
-      this.store,
-      "UPDATE channel_event_deliveries SET state='suppressed', reason='subscription_deleted', updated_at=? WHERE subscription_id=? AND state='pending'",
-      now,
-      old.id,
-    );
-    await this.store.pg.sql`UPDATE channel_event_script_proposals SET status='expired' WHERE subscription_id=${String(old.id)} AND status='pending'`;
+    await this.store.pg.transaction(async sql => {
+      const updated = await sql`UPDATE channel_event_subscriptions
+        SET state='deleted', reason=NULL, revision=revision+1, updated_at=${now}
+        WHERE id=${String(old.id)} AND revision=${Number(old.revision)} AND state<>'deleted'
+        RETURNING id`;
+      if (!updated.length) fail(409, 'channel_event_subscription_revision_conflict');
+      await sql`UPDATE channel_event_deliveries
+        SET state='suppressed', reason='subscription_deleted', updated_at=${now}
+        WHERE subscription_id=${String(old.id)} AND state='pending'`;
+      await sql`UPDATE notification_outbox
+        SET state='blocked', last_error='subscription_revoked_or_changed'
+        WHERE subscription_id=${String(old.id)} AND state IN ('pending', 'retry')`;
+      await deleteEventFeedCursor(sql, notificationSubscriptionConsumerId(String(old.id)));
+      await sql`UPDATE channel_event_script_proposals
+        SET status='expired'
+        WHERE subscription_id=${String(old.id)} AND status='pending'`;
+    });
     this.store.audit(by, 'channel.event_subscription.deleted', old.id, old.chat_id);
   }
 
@@ -721,6 +824,20 @@ export class ChannelEventSubscriptions {
   private async readHistory(sub: Row, limitRaw: unknown = 30): Promise<Json> {
     const limit = limitRaw === undefined || limitRaw === null ? 30 : Number(limitRaw);
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) fail(400, 'invalid_pagination');
+    const deliveryMode: DeliveryMode = sub.delivery_mode === 'direct_template' ? 'direct_template' : 'assistant_readonly';
+    if (deliveryMode === 'direct_template') {
+      const outboxRows = await this.store.pg.sql`SELECT * FROM notification_outbox
+        WHERE subscription_id=${String(sub.id)}
+        ORDER BY created_at DESC, id DESC
+        LIMIT ${limit}`;
+      return {
+        subscription_id: sub.id,
+        name: sub.name,
+        delivery_mode: deliveryMode,
+        state: sub.state,
+        deliveries: outboxRows.map(r => this.renderOutboxDelivery(r)),
+      };
+    }
     const rows = await channelAll(
       this.store,
       'SELECT * FROM channel_event_deliveries WHERE subscription_id=? ORDER BY created_at DESC, seq DESC LIMIT ?',
@@ -730,6 +847,7 @@ export class ChannelEventSubscriptions {
     return {
       subscription_id: sub.id,
       name: sub.name,
+      delivery_mode: deliveryMode,
       state: sub.state,
       deliveries: rows.map(r => this.renderDelivery(r)),
     };
@@ -742,6 +860,7 @@ export class ChannelEventSubscriptions {
     input: Json,
   ): Promise<Json> {
     fields(input, [
+      'delivery_mode',
       'projects',
       'events',
       'filters',
@@ -804,7 +923,7 @@ export class ChannelEventSubscriptions {
   ): Promise<{ scanned: number; truncated: boolean; matched: Array<ReturnType<typeof readEventFeedRow>> }> {
     const since = now - CHANNEL_EVENT_LIMITS.dry_run_window_ms;
     const scanLimit = CHANNEL_EVENT_LIMITS.dry_run_scan_limit;
-    const rawFeedRows = await this.store.pg.sql`SELECT id, project_id, event_type, dedup_key, payload, created_at
+    const rawFeedRows = await this.store.pg.sql`SELECT id, project_id, event_type, dedup_key, incident, payload, created_at
       FROM channel_event_feed
       WHERE project_id = ANY(${projectIds}::text[])
         AND event_type = ANY(${events}::text[])
@@ -860,16 +979,17 @@ export class ChannelEventSubscriptions {
     };
   }
 
-  private async executeDryRun(
-    chat: Row,
-    caller: { actor: ActorContext } | { binding: Row },
+  /** Reusable read-only 7-day dry-run runner shared by conversation API, conversational tool, and project-view preview. */
+  async runDryRunForResolvedProjects(
+    projectIds: string[],
     input: Json,
+    defaultDeliveryMode: DeliveryMode = 'assistant_readonly',
   ): Promise<Json> {
     const now = this.clock();
-    const projectIds = await this.resolveProjects(chat, caller, input.projects);
+    const deliveryMode = validateDeliveryMode(input.delivery_mode, defaultDeliveryMode);
     const events = validateEvents(input.events);
     const filters = validateFilters(input.filters);
-    const timing = validateSubscriptionTimingAndBudgets(input, now);
+    const timing = validateSubscriptionTimingAndBudgets(input, now, deliveryMode);
     const filterScript = normalizeOptionalFilterScript(input.filter_script);
 
     const { scanned, truncated, matched } = await this.loadRecentFeedMatched(projectIds, events, filters, now);
@@ -964,6 +1084,7 @@ export class ChannelEventSubscriptions {
 
     return {
       window_days: 7,
+      delivery_mode: deliveryMode,
       scanned_events: scanned,
       truncated,
       stage1_matched: matched.length,
@@ -973,6 +1094,15 @@ export class ChannelEventSubscriptions {
       sample_matches: sampleMatches,
       ...(warnings.length ? { warnings } : {}),
     };
+  }
+
+  private async executeDryRun(
+    chat: Row,
+    caller: { actor: ActorContext } | { binding: Row },
+    input: Json,
+  ): Promise<Json> {
+    const projectIds = await this.resolveProjects(chat, caller, input.projects);
+    return this.runDryRunForResolvedProjects(projectIds, input);
   }
 
   /**
@@ -1203,7 +1333,7 @@ export class ChannelEventSubscriptions {
   }
 
   // --- Event Feed Fan-out & Delivery Pipeline ------------------------------------------------------------------------
-  private async notifyScriptCircuitOpen(
+  async notifyScriptCircuitOpen(
     sub: Row,
     spec: ChannelEventSubscriptionSpec,
     day: number,
@@ -1397,29 +1527,25 @@ export class ChannelEventSubscriptions {
 
   /**
    * Drains pending task event queue rows and fans out new `channel_event_feed` entries through Stage 1
-   * + optional QuickJS WASM `filter_script` into `channel_event_deliveries`, advancing the shared
-   * `event_feed_cursors` consumer row (`channel_event_subscriptions`) atomically.
+   * + optional QuickJS WASM `filter_script` into `channel_event_deliveries` for `assistant_readonly`
+   * subscriptions, advancing the shared `event_feed_cursors` consumer row (`channel_event_subscriptions`) atomically.
    */
-  async fanOut(): Promise<number> {
+  async fanOut(options: { waitForWriters?: boolean } = {}): Promise<number> {
     if (this.stopped) return 0;
     await processPendingTaskChannelEvents(this.store, { origin: this.host.options.origin, nowMs: this.clock() });
 
-    const window = await this.store.pg.transaction(async sql => {
-      await sql`SELECT pg_advisory_xact_lock(hashtextextended(${PLATFORM_EVENT_FEED_LOCK_KEY}, 0))`;
-      const cursorRow = await readEventFeedCursor(sql, CHANNEL_SUBSCRIPTIONS_CONSUMER_ID, { forUpdate: true });
-      const [maxRow] = await sql`SELECT coalesce(max(id), 0) AS max_id FROM channel_event_feed`;
-      const cursor = cursorRow.sequence;
-      const horizon = Number(maxRow?.max_id ?? 0);
-      return { cursor, horizon };
+    const window = await acquirePlatformEventFeedWindow(this.store, CHANNEL_SUBSCRIPTIONS_CONSUMER_ID, {
+      waitForWriters: options.waitForWriters ?? true,
+      isStopped: () => this.stopped,
     });
-    if (window.horizon <= window.cursor) return 0;
+    if (!window || window.horizon <= window.cursor) return 0;
 
     let cursor = window.cursor;
     let enqueued = 0;
     const now = this.clock();
 
     while (cursor < window.horizon && !this.stopped) {
-      const feedBatch = await this.store.pg.sql`SELECT id, project_id, event_type, dedup_key, payload, created_at
+      const feedBatch = await this.store.pg.sql`SELECT id, project_id, event_type, dedup_key, incident, payload, created_at
         FROM channel_event_feed
         WHERE id > ${cursor} AND id <= ${window.horizon}
         ORDER BY id ASC
@@ -1432,7 +1558,10 @@ export class ChannelEventSubscriptions {
         break;
       }
 
-      const activeSubs = await channelAll(this.store, "SELECT * FROM channel_event_subscriptions WHERE state='active' ORDER BY created_at, seq");
+      const activeSubs = await channelAll(
+        this.store,
+        "SELECT * FROM channel_event_subscriptions WHERE state='active' AND delivery_mode='assistant_readonly' ORDER BY created_at, seq",
+      );
       const parsedSubs = activeSubs.map(row => ({ row, spec: this.parseSpec(row) }));
       const parsedEvents = feedBatch.map(r => readEventFeedRow(r));
       const lastId = parsedEvents.at(-1)!.id;
@@ -1561,7 +1690,7 @@ export class ChannelEventSubscriptions {
 
   private async runTick(): Promise<void> {
     if (this.stopped) return;
-    await this.fanOut();
+    await this.fanOut({ waitForWriters: false });
     if (this.stopped || safeShutdown.pausing) return;
 
     const now = this.clock();
@@ -1597,7 +1726,7 @@ export class ChannelEventSubscriptions {
         await engineInstance(this.store).start(this.store.pg);
         const claimed = await channelTransaction(this.store, async () => {
           const sub = await channelGet(this.store, 'SELECT * FROM channel_event_subscriptions WHERE id=? FOR UPDATE', subId);
-          if (!sub || sub.state !== 'active') {
+          if (!sub || sub.state !== 'active' || sub.delivery_mode === 'direct_template') {
             await channelRun(
               this.store,
               "UPDATE channel_event_deliveries SET state='suppressed', reason='subscription_inactive', updated_at=? WHERE subscription_id=? AND state='pending' AND deliver_after<=?",
