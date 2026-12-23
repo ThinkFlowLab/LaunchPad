@@ -4,7 +4,7 @@ import { readTask } from '../tasks/repo/tasks.js';
 import { oldRow } from '../tasks/repo/shape.js';
 import type { IncomingHttpHeaders } from 'node:http';
 import type { Store, Row } from '../storage/database.js';
-import { assertCurrent, authorize, confineActor, confinedTenant, effectiveRepositories, resolvePrincipalActor, restrictActor, revision, type ActorContext } from '../identity/authorization.js';
+import { assertCurrent, authorize, confineActor, confinedTenants, effectiveRepositories, multiTenantScope, resolvePrincipalActor, restrictActor, revision, type ActorContext } from '../identity/authorization.js';
 import { digest, fail, fields, HttpError, object, randomId, text, type Json } from '../core/security.js';
 import { ManagementAgent } from '../management/agent.js';
 import type { RequestNotice } from '../management/onboarding-requests.js';
@@ -16,7 +16,7 @@ import { managementAssistant } from '../service-roles/roles.js';
 import { classifyChannelDelivery } from './delivery-class.js';
 import { decideDeferredDelivery, profileUnavailableBackoff } from '../identity/profile/delivery.js';
 import { ChannelBindings, externalSubject, normalizeBindingCode } from './binding.js';
-import { tenantName } from './applications.js';
+import { applicationOrganizationsView, applicationTenants } from './applications.js';
 import { FeishuAdapter, type ChannelFetch } from './feishu.js';
 import type { ChannelDelivery, ChannelEvent, StoredMessage } from './types.js';
 import { ChannelLedger, clearConnectorTopicSummaries } from './ledger.js';
@@ -626,6 +626,7 @@ export class ChannelService {
       channelAll(this.store, "SELECT provider,app_id,installation_tenant,chat_id FROM channel_chats WHERE state<>'active'"),
       seen === undefined ? undefined : loadChannelCredentials(this.store)]);
     this.connectors = new Map(connectors.map(c => [String(c.id), c]));
+    for (const c of connectors) this.serviceBindings.syncConnector(c);
     this.inactiveChats = new Set(inactive.map(row => chatKey(row)));
     this.sourcesSeen = fingerprint;
   }
@@ -643,7 +644,7 @@ export class ChannelService {
     const found = (await channelGet(this.store, `SELECT c.*,(SELECT h.state FROM channel_chats h WHERE h.provider=? AND h.app_id=? AND h.installation_tenant=? AND h.chat_id=? LIMIT 1) AS chat_state
       FROM (SELECT 1) one LEFT JOIN channel_connectors c ON c.id=?`, chat?.provider ?? null, chat?.app_id ?? null, chat?.installation_tenant ?? null, chat?.chat_id ?? null, connector))!;
     const { chat_state: state, ...row } = found;
-    if (row.id) this.connectors.set(connector, row as Row); else this.connectors.delete(connector);
+    if (row.id) { this.connectors.set(connector, row as Row); this.serviceBindings.syncConnector(row as Row); } else this.connectors.delete(connector);
     if (chat?.chat_id) { if (state && state !== 'active') this.inactiveChats.add(chatKey(chat)); else this.inactiveChats.delete(chatKey(chat)); }
   }
   /** `connector`, after reading the connection again. */
@@ -827,8 +828,9 @@ export class ChannelService {
     const c = await this.sourceNow(e);
     // The connection supplies only a verified identity; projects are chosen per request by the management assistant.
     const actor = await this.bindings.identities.resolveExternalActor(this.bindings.credential(e), null, undefined, () => { this.source(e); });
-    // An organization's app carries its users' authority only inside that organization (#424).
-    return c.owner_tenant ? confineActor(actor, c.owner_tenant) : actor;
+    // An organization or multi-organization app carries its users' authority only inside its allowlisted organizations (#424, #293).
+    const tenants = applicationTenants(c);
+    return tenants.length ? confineActor(actor, tenants) : actor;
   }
   /**
    * Feishu turns decide on the stored grants, as console writes do (#708). Before a private-chat turn, a group turn or a chat
@@ -862,18 +864,32 @@ export class ChannelService {
   }
   /** A private chat's owner, with the authority the chat's app lets them use (see actor), for work without a live message. */
   personalActor(principal: string, chat: Row, channel: ActorContext['channel']): ActorContext {
-    const actor = resolvePrincipalActor(this.store, principal, null, undefined, channel), owner = this.applicationTenant(chat);
-    return owner ? confineActor(actor, owner) : actor;
+    const actor = resolvePrincipalActor(this.store, principal, null, undefined, channel), tenants = this.applicationTenants(chat);
+    return tenants.length ? confineActor(actor, tenants) : actor;
   }
-  /** The organization a chat's app belongs to, or '' for a platform-wide app. */
-  applicationTenant(chat: Row): string { return String(this.connectors.get(String(chat.connector_id))?.owner_tenant ?? ''); }
-  /** An organization's app carries only that organization's projects, to a private chat as to a group (#424). */
+  /** The GitHub organizations a chat's app is limited to (sorted), or [] for a platform-wide app. */
+  applicationTenants(chat: Row): string[] {
+    const connector = (chat.connector && typeof chat.connector === 'object' ? chat.connector as Row : undefined)
+      ?? this.connectors.get(String(chat.connector_id));
+    return applicationTenants(connector);
+  }
+  /** Single-organization convenience accessor (returns '' for platform-wide or multi-org apps). */
+  applicationTenant(chat: Row): string {
+    const tenants = this.applicationTenants(chat);
+    return tenants.length === 1 ? tenants[0]! : '';
+  }
+  /** A restricted app carries only its allowlisted organizations' projects, to a private chat as to a group (#424, #293). */
   assertApplicationProject(chat: Row, project: string): void {
-    const owner = this.applicationTenant(chat);
-    if (owner && this.store.directory.project(project)?.tenant_id !== owner) fail(403, 'channel_application_scope_forbidden');
+    const tenants = this.applicationTenants(chat);
+    const projectTenant = this.store.directory.project(project)?.tenant_id;
+    if (tenants.length && (!projectTenant || !tenants.includes(projectTenant))) fail(403, 'channel_application_scope_forbidden');
   }
-  /** The management conversation scope of a private chat: the whole platform, or the app's organization for a confined actor. */
-  personalScope(actor: ActorContext): string { const tenant = confinedTenant(actor); return tenant ? 'tenant:' + tenant : 'platform'; }
+  /** The management conversation scope of a private chat: platform, tenant:<id>, or tenants:<digest> for multi-org confinement. */
+  personalScope(actor: ActorContext): string {
+    const tenants = confinedTenants(actor);
+    if (!tenants || !tenants.length) return 'platform';
+    return tenants.length === 1 ? 'tenant:' + tenants[0]! : multiTenantScope(tenants);
+  }
   /** The bound user's personal management session in a private chat. */
   private async session(actor: ActorContext, e: ChannelEvent): Promise<Row> {
     const keys = [e.connector_id, e.installation_tenant, e.actor_tenant, e.actor_id, e.chat_id, '', '', actor.principal_id];
@@ -1204,10 +1220,20 @@ export class ChannelService {
     const c = this.connectors.get(e.connector_id) ?? await this.connectorNow(e.connector_id);
     const appName = String(c.app_name || '').trim() || '当前飞书机器人';
     const enterprise = String(c.tenant_name || '').trim();
-    const orgName = c.owner_tenant ? tenantName(this.store, String(c.owner_tenant)) : null;
-    const scopeLine = orgName
-      ? `仅限组织 ${orgName} 内权限（超级管理员经此机器人也会剥离平台权限，仅使用你在该组织内的有效授权）`
-      : '全平台（按你在控制台实际获准的项目权限生效，绑定本身不会增加项目权限）';
+    const orgNames = applicationOrganizationsView(this.store, c).map(o => o.name);
+    const orgLabel = orgNames.join('、');
+    const isMultiOrg = orgNames.length > 1;
+    const scopeLine = !orgNames.length
+      ? '全平台（按你在控制台实际获准的项目权限生效，绑定本身不会增加项目权限）'
+      : isMultiOrg
+        ? `仅限指定组织（${orgLabel}）内权限（超级管理员经此机器人也会剥离平台权限，仅使用你在这些组织内的有效授权）`
+        : `仅限组织 ${orgLabel} 内权限（超级管理员经此机器人也会剥离平台权限，仅使用你在该组织内的有效授权）`;
+    const scopeTag = !orgNames.length ? '全平台' : orgNames.length === 1 ? `仅限组织 ${orgLabel}` : orgNames.length === 2 ? `仅限 ${orgLabel}` : `仅限 ${orgNames.length} 个指定组织`;
+    const scopeMarkdown = !orgNames.length
+      ? '全平台（按控制台实际获准的项目权限生效）'
+      : isMultiOrg
+        ? `仅限指定组织（**${this.cardSafeText(orgLabel)}**）内权限（超级管理员经此机器人也会剥离平台权限）`
+        : `仅限 **${this.cardSafeText(orgLabel)}** 组织内权限（超级管理员经此机器人也会剥离平台权限）`;
     const bindUrl = this.bindConsoleUrl(String(c.id));
     const intro = options?.intro ? `${options.intro}\n\n` : '';
     const plainLines = [
@@ -1228,7 +1254,7 @@ export class ChannelService {
         title: { tag: 'plain_text', content: '绑定飞书个人身份' },
         subtitle: { tag: 'plain_text', content: enterprise ? `${appName} · ${enterprise}` : appName },
         template: 'blue',
-        text_tag_list: [{ tag: 'text_tag', text: { tag: 'plain_text', content: orgName ? `仅限组织 ${orgName}` : '全平台' }, color: orgName ? 'orange' : 'blue' }],
+        text_tag_list: [{ tag: 'text_tag', text: { tag: 'plain_text', content: scopeTag }, color: orgNames.length ? 'orange' : 'blue' }],
       },
       body: {
         elements: [
@@ -1237,7 +1263,7 @@ export class ChannelService {
             content: [
               ...(options?.intro ? [this.cardSafeText(options.intro)] : []),
               `**机器人**：${this.cardSafeText(appName)}${enterprise ? `（${this.cardSafeText(enterprise)}）` : ''}`,
-              `**权限范围**：${orgName ? `仅限 **${this.cardSafeText(orgName)}** 组织内权限（超级管理员经此机器人也会剥离平台权限）` : '全平台（按控制台实际获准的项目权限生效）'}`,
+              `**权限范围**：${scopeMarkdown}`,
               '1. 点击下方按钮前往控制台（已自动锁定当前机器人），获取一次性 **8 位绑定码**（5 分钟有效）。\n2. 回到本私聊直接发送该 8 位绑定码（例如 `K7M9-P2XR`）即可完成绑定。',
             ].join('\n\n'),
           },
@@ -1262,21 +1288,29 @@ export class ChannelService {
     const c = this.connectors.get(e.connector_id) ?? await this.connectorNow(e.connector_id);
     const appName = String(c.app_name || '').trim() || '当前飞书机器人';
     const enterprise = String(c.tenant_name || '').trim();
-    const orgName = c.owner_tenant ? tenantName(this.store, String(c.owner_tenant)) : null;
+    const tenants = applicationTenants(c);
+    const orgNames = applicationOrganizationsView(this.store, c).map(o => o.name);
+    const orgLabel = orgNames.join('、');
+    const isMultiOrg = orgNames.length > 1;
     const accountName = await this.accountDisplayName(result.principal_id);
-    const scopeLine = orgName
-      ? `仅限 **${this.cardSafeText(orgName)}** 组织内权限（超级管理员经此机器人也会剥离平台权限）`
-      : '全平台（按你在控制台实际获准的项目权限生效，绑定本身不增加项目权限）';
+    const scopeLine = !orgNames.length
+      ? '全平台（按你在控制台实际获准的项目权限生效，绑定本身不增加项目权限）'
+      : isMultiOrg
+        ? `仅限指定组织（**${this.cardSafeText(orgLabel)}**）内权限（超级管理员经此机器人也会剥离平台权限）`
+        : `仅限 **${this.cardSafeText(orgLabel)}** 组织内权限（超级管理员经此机器人也会剥离平台权限）`;
+    const scopeTag = !orgNames.length ? '全平台' : orgNames.length === 1 ? `仅限组织 ${orgLabel}` : orgNames.length === 2 ? `仅限 ${orgLabel}` : `仅限 ${orgNames.length} 个指定组织`;
     let orgWarning = '';
-    if (c.owner_tenant) {
+    if (tenants.length) {
       const proof = await githubProof(this.store, result.principal_id);
       if (proof?.state === 'reauthorize') {
-        orgWarning = '\n\n⚠️ 你的 GitHub 授权已失效或需重新登录，请先在控制台用 GitHub 重新登录，否则无法核验该组织的仓库权限。';
+        orgWarning = '\n\n⚠️ 你的 GitHub 授权已失效或需重新登录，请先在控制台用 GitHub 重新登录，否则无法核验所选组织的仓库权限。';
       } else {
         let count = 0;
-        try { count = effectiveRepositories(this.store, confineActor(resolvePrincipalActor(this.store, result.principal_id, null, undefined, 'im'), String(c.owner_tenant))).length; }
+        try { count = effectiveRepositories(this.store, confineActor(resolvePrincipalActor(this.store, result.principal_id, null, undefined, 'im'), tenants)).length; }
         catch { count = 0; }
-        if (!count) orgWarning = `\n\n⚠️ 当前账户在组织 **${this.cardSafeText(orgName!)}** 尚无可访问的项目；如需通过此机器人管理项目，请联系组织管理员授权或改用其他机器人。`;
+        if (!count) orgWarning = isMultiOrg
+          ? `\n\n⚠️ 当前账户在指定组织（**${this.cardSafeText(orgLabel)}**）尚无可访问的项目；如需通过此机器人管理项目，请联系组织管理员授权或改用其他机器人。`
+          : `\n\n⚠️ 当前账户在组织 **${this.cardSafeText(orgLabel)}** 尚无可访问的项目；如需通过此机器人管理项目，请联系组织管理员授权或改用其他机器人。`;
       }
     }
     const manageUrl = this.options.origin ? `${this.options.origin.replace(/\/+$/, '')}/#/identity/feishu` : '';
@@ -1285,7 +1319,12 @@ export class ChannelService {
       `**机器人**：${this.cardSafeText(appName)}${enterprise ? `（${this.cardSafeText(enterprise)}）` : ''}\n**权限范围**：${scopeLine}${orgWarning}`,
       '现在可以直接发送消息使用管理助手。如非本人操作，请立即点击下方「解除绑定」按钮或直接发送「解绑」。',
     ].join('\n\n');
-    const fallbackText = `双端身份绑定成功。\n平台账户：${accountName}\n机器人：${appName}${enterprise ? `（${enterprise}）` : ''}\n权限范围：${orgName ? `仅限组织 ${orgName} 内权限（超管也会剥离平台权限）` : '全平台（按控制台实际获准的项目权限生效，绑定本身不增加项目权限）'}${orgWarning.replace(/\*\*/g, '')}\n如非本人操作，请立即发送「解绑」。`;
+    const fallbackScope = !orgNames.length
+      ? '全平台（按控制台实际获准的项目权限生效，绑定本身不增加项目权限）'
+      : isMultiOrg
+        ? `仅限指定组织（${orgLabel}）内权限（超管也会剥离平台权限）`
+        : `仅限组织 ${orgLabel} 内权限（超管也会剥离平台权限）`;
+    const fallbackText = `双端身份绑定成功。\n平台账户：${accountName}\n机器人：${appName}${enterprise ? `（${enterprise}）` : ''}\n权限范围：${fallbackScope}${orgWarning.replace(/\*\*/g, '')}\n如非本人操作，请立即发送「解绑」。`;
     const actionColumns: Json[] = [{
       tag: 'column', width: 'auto',
       elements: [{
@@ -1315,7 +1354,7 @@ export class ChannelService {
         title: { tag: 'plain_text', content: '双端身份绑定成功' },
         subtitle: { tag: 'plain_text', content: enterprise ? `${appName} · ${enterprise}` : appName },
         template: 'green',
-        text_tag_list: [{ tag: 'text_tag', text: { tag: 'plain_text', content: orgName ? `仅限组织 ${orgName}` : '全平台' }, color: orgName ? 'orange' : 'green' }],
+        text_tag_list: [{ tag: 'text_tag', text: { tag: 'plain_text', content: scopeTag }, color: orgNames.length ? 'orange' : 'green' }],
       },
       body: {
         elements: [
@@ -1382,10 +1421,10 @@ export class ChannelService {
       : about.state === 'approved' ? '/#/projects/' + about.repository_id + '/management' : '/#/management') : '';
     for (const principal of principals) for (const row of (await channelAll(this.store, "SELECT c.id FROM channel_chats c JOIN channel_personal_owners o ON o.chat_id=c.id WHERE o.principal_id=? AND c.chat_type='p2p'", principal))) {
       try {
-        const chat = await this.employees.chat(String(row.id)), application = this.applicationTenant(chat);
-        if (application && application !== about.tenant) continue;
+        const chat = await this.employees.chat(String(row.id)), tenants = this.applicationTenants(chat);
+        if (tenants.length && !tenants.includes(about.tenant)) continue;
         await this.schedules.owner(chat, principal);
-        const decide = about.audience !== 'super_admin' ? '' : application ? '\n在控制台「待处理」的启动申请里同意或拒绝。'
+        const decide = about.audience !== 'super_admin' ? '' : tenants.length ? '\n在控制台「待处理」的启动申请里同意或拒绝。'
           : '\n直接回复「同意」即可启动，拒绝请回复「拒绝」并写明原因；也可以在控制台「待处理」里处理。';
         const text = notice + decide + link;
         await this.post(chat, text, `onboarding-request:${about.request_id}:${about.state}:${chat.id}`, `onboarding-request:${about.request_id}`, { kind: 'onboarding_request', ...about, chat_id: chat.id, principal_id: principal });
@@ -1539,8 +1578,9 @@ export class ChannelService {
       if (principal) {
         const accountName = await this.accountDisplayName(principal);
         const c = this.connectors.get(e.connector_id) ?? await this.connectorNow(e.connector_id);
-        const orgName = c.owner_tenant ? tenantName(this.store, String(c.owner_tenant)) : null;
-        await reply(`此飞书身份已绑定到平台账户 ${accountName}（${orgName ? `仅限组织 ${orgName} 内权限` : '全平台权限范围'}）。发送「绑定」或「重新绑定 <8位码>」可重新绑定，发送「解绑」可解除关联。`, this.options.origin ? `${this.options.origin.replace(/\/+$/, '')}/#/identity/feishu` : undefined, '查看绑定状态');
+        const orgNames = applicationOrganizationsView(this.store, c).map(o => o.name);
+        const scopeDesc = !orgNames.length ? '全平台权限范围' : orgNames.length === 1 ? `仅限组织 ${orgNames[0]} 内权限` : `仅限指定组织（${orgNames.join('、')}）内权限`;
+        await reply(`此飞书身份已绑定到平台账户 ${accountName}（${scopeDesc}）。发送「绑定」或「重新绑定 <8位码>」可重新绑定，发送「解绑」可解除关联。`, this.options.origin ? `${this.options.origin.replace(/\/+$/, '')}/#/identity/feishu` : undefined, '查看绑定状态');
       } else {
         await this.queueBindingPrompt(e, row.id + ':reply', row.id, { intro: '当前飞书账号尚未绑定平台账户。' });
       }
@@ -1588,7 +1628,7 @@ export class ChannelService {
   }
   private async personalMessage(row:Row,e:ChannelEvent,chat:Row,content:string):Promise<void>{
     let actor=await this.actor(e);
-    const confined=Boolean(confinedTenant(actor));
+    const confined=Boolean(confinedTenants(actor));
     // A lapsed GitHub proof is checked first (#846). The check runs in the background and the message waits in the inbox, so a
     // slow GitHub never holds up other chats; the next tick takes the message again with the grants the check left.
     const renewal=await this.startRenewal([actor.principal_id],{confined});
@@ -1603,9 +1643,9 @@ export class ChannelService {
       actor=await this.actor(e);
     }
     await this.employees.personalOwner(chat.id,e,actor);
-    // Through an organization's app a person without any project there has nothing to manage; one whose GitHub authorization
-    // GitHub no longer accepts is told to sign in again instead.
-    if(confinedTenant(actor)&&!this.management.service.projects(actor).length)
+    // Through a restricted app a person without any project in its allowlisted organizations has nothing to manage;
+    // one whose GitHub authorization GitHub no longer accepts is told to sign in again instead.
+    if(confinedTenants(actor)&&!this.management.service.projects(actor).length)
       fail(403,(await githubProof(this.store,actor.principal_id))?.state==='reauthorize'?'github_reauthorization_required':'channel_application_tenant_forbidden');
     const revision=chat.context_revision;
     // Authorization calls this guard synchronously: it sees a stop. The person's hold on the chat and the chat's context
@@ -1667,7 +1707,21 @@ export class ChannelService {
     // The group runs on its grantors' authority: lapsed GitHub proofs are checked before it is read (#846).
     await this.renewal(this.serviceBindings.grants(binding).map(g=>String(g.grantor_id)));
     // The binding may have changed while the check ran: decide on the current one, as the turn itself would.
-    const reach=this.serviceBindings.reach(await this.serviceBindings.assertUsable(binding));
+    let currentBinding: Row;
+    try { currentBinding = await this.serviceBindings.assertUsable(binding); }
+    catch (error) {
+      if (e.addressed && error instanceof HttpError && error.code === 'channel_service_scope_outside_organization') {
+        const reach = this.serviceBindings.reach(binding);
+        const notice = reach.paused.length
+          ? await pausedGroupNotice(this.store, reach.paused)
+          : managementFailure('channel_service_scope_outside_organization');
+        await this.queue(e, card(notice), row.id + ':paused', row.id);
+        await channelRun(this.store, "UPDATE channel_inbox SET state='completed' WHERE id=?", row.id);
+        return;
+      }
+      throw error;
+    }
+    const reach = this.serviceBindings.reach(currentBinding);
     if(e.addressed&&!reach.projects.length&&reach.paused.length){
       // Nothing in scope is usable: say who has to act instead of answering as if the group had no repositories.
       await this.queue(e,card(await pausedGroupNotice(this.store,reach.paused)),row.id+':paused',row.id);
@@ -1725,8 +1779,9 @@ export class ChannelService {
     const ownerId=String(binding.owner_id??'');
     if(!ownerId)return null;
     if(!this.store.directory.activePerson(ownerId))return null;
-    const groupAppTenant=this.applicationTenant(chat);
+    const groupAppTenants=this.applicationTenants(chat);
     const grantTenants=[...new Set(this.serviceBindings.grants(binding).map(g=>String(g.tenant_id??'')).filter(Boolean))];
+    const targetTenants=grantTenants.length>0?grantTenants:groupAppTenants;
     const candidates=await channelAll(this.store,
       `SELECT c.id FROM channel_chats c JOIN channel_personal_owners o ON o.chat_id=c.id
        WHERE o.principal_id=? AND c.chat_type='p2p' AND c.state='active'
@@ -1737,9 +1792,9 @@ export class ChannelService {
     for(const candidate of candidates){
       try{
         const dmChat=await this.employees.chat(String(candidate.id));
-        const dmAppTenant=this.applicationTenant(dmChat);
-        if(dmAppTenant){
-          const matchesTenant=groupAppTenant?dmAppTenant===groupAppTenant:grantTenants.length>0&&grantTenants.every(t=>t===dmAppTenant);
+        const dmAppTenants=this.applicationTenants(dmChat);
+        if(dmAppTenants.length){
+          const matchesTenant=targetTenants.length>0&&targetTenants.every(t=>dmAppTenants.includes(t));
           if(!matchesTenant)continue;
         }
         await this.schedules.owner(dmChat,ownerId);
@@ -1977,7 +2032,7 @@ export class ChannelService {
         // notice for super administrators only while the recipient still is one.
         if(protection.kind==='onboarding_request'){
           const chat=await this.employees.chat(String(protection.chat_id));await this.schedules.owner(chat,String(protection.principal_id));
-          const application=this.applicationTenant(chat);if(application&&application!==protection.tenant)fail(403,'channel_application_tenant_mismatch');
+          const tenants=this.applicationTenants(chat);if(tenants.length&&!tenants.includes(String(protection.tenant)))fail(403,'channel_application_tenant_mismatch');
           if(protection.audience==='super_admin'&&!(this.store.directory.userOfPrincipal(String(protection.principal_id))?.role==='super_admin'&&this.store.directory.userOfPrincipal(String(protection.principal_id))?.active))fail(403,'super_admin_required');
           return;
         }
@@ -2328,6 +2383,13 @@ export class ChannelService {
               } else if (['binding_code_invalid', 'binding_expired', 'binding_replayed', 'binding_superseded', 'binding_session_changed'].includes(code)) {
                 const bindUrl = this.bindConsoleUrl(e.connector_id);
                 await this.queue(e, card(managementFailure(code), bindUrl || undefined, undefined, '前往控制台获取绑定码'), row.id + ':error', row.id);
+              } else if (code === 'channel_application_tenant_forbidden') {
+                const c = this.connectors.get(e.connector_id);
+                const orgNames = applicationOrganizationsView(this.store, c).map(o => o.name);
+                const text = orgNames.length > 1
+                  ? `这个飞书机器人仅限指定组织（${orgNames.join('、')}）使用，经它只能使用你在这些组织内的权限，而你在这些组织中还没有可访问的项目。请改用其他机器人，或请组织管理员为你授权。`
+                  : managementFailure(code);
+                await this.queue(e, card(text, this.url()), row.id + ':error', row.id);
               } else {
                 await this.queue(e, card(managementFailure(code), this.url()), row.id + ':error', row.id);
               }
@@ -2838,10 +2900,12 @@ export class ChannelService {
     if(chat)await channelRun(this.store, 'INSERT OR IGNORE INTO channel_personal_tasks(task_id,chat_id,principal_id,source_message,command_id,created_at) VALUES(?,?,?,?,?,?)',task,chat.id,command.principal_id,source.id,command.id,Date.now());
   }
   /** A private-chat task's result goes out only while its creator still owns the chat through an active Feishu binding and may
-   * still read the repository. Checked when the result is queued and again before every send. */
+   * still read the repository within the chat's current app organization allowlist. Checked when queued and before every send. */
   private async personalTaskAllowed(target:{chat_id:string;principal_id:string;source_message:string;project_id:string}):Promise<void>{
     await this.employees.guardPersonal(target.chat_id,target.principal_id,target.source_message,false);
-    authorize(resolvePrincipalActor(this.store,target.principal_id,null,target.project_id,'im'),'tasks.read',{project_id:target.project_id});
+    const chat=await this.employees.chat(target.chat_id);
+    this.assertApplicationProject(chat,target.project_id);
+    authorize(this.personalActor(target.principal_id,chat,'im'),'tasks.read',{project_id:target.project_id});
   }
   /** The card of a private-chat task's result, while the task is finished; undefined for other results. */
   private async personalTaskCard(event:Row):Promise<Json|undefined>{

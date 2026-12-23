@@ -5,7 +5,7 @@ import { superAdmin, type Actor } from '../app/auth.js';
 import { historyData, logContent, unreadable } from '../storage/payloads.js';
 import { oldRow, oldRows } from '../tasks/repo/shape.js';
 import type { Store, Row } from '../storage/database.js';
-import { assertCurrent, authorize, confinedTenant, effectiveRepositories, listEffectiveScopes, resolvePrincipalActor, type ActorContext } from '../identity/authorization.js';
+import { assertCurrent, authorize, confinedTenants, effectiveRepositories, listEffectiveScopes, resolvePrincipalActor, type ActorContext } from '../identity/authorization.js';
 import { pendingRepositories as administeredRepositories } from '../identity/github-status.js';
 import type { DirectoryProject } from '../identity/directory.js';
 import { digest, fail, HttpError, randomId, type Json } from '../core/security.js';
@@ -151,7 +151,7 @@ export class ManagementService {
     assertCurrent(actor);
     const person=this.store.directory.userOfPrincipal(actor.principal_id),row=person?.active?person:undefined;
     // Adapters can use a service principal, but cannot synthesize the legacy super-admin role; a confined actor never holds it.
-    return { id:actor.principal_id,username:row?.username??'service',role:row?.role==='super_admin'&&!confinedTenant(actor)?'super_admin':'project_admin',csrf:'',context:actor,repositories:this.projects(actor) };
+    return { id:actor.principal_id,username:row?.username??'service',role:row?.role==='super_admin'&&!confinedTenants(actor)?'super_admin':'project_admin',csrf:'',context:actor,repositories:this.projects(actor) };
   }
   projects(actor: ActorContext): string[] {
     assertCurrent(actor);
@@ -198,13 +198,16 @@ export class ManagementService {
       return [...seen.values()].sort((a, b) => a.full_name.localeCompare(b.full_name) || a.id.localeCompare(b.id));
     }
     if (!actor.capabilities.includes('*') && !actor.capabilities.includes('config.write')) return [];
-    const administered = (await administeredRepositories(this.store, actor.principal_id, actor.tenant_id, false))
+    const confined = confinedTenants(actor);
+    const tenantFilter = actor.tenant_id ?? confined;
+    const administered = (await administeredRepositories(this.store, actor.principal_id, tenantFilter, false))
       .filter(repo => !actor.project_id || actor.project_id === repo.id);
     if (!administered.length) return [];
     // Each one's installation as findInstalledRepository picks it, for all of them in one read.
     const installed = await this.installedRepositories(administered.map(repo => repo.id));
     return administered.flatMap(repo => {
-      const found = installed.find(row => row.id === repo.id || row.full_name === repo.id);
+      const found = installed.find(row => (row.id === repo.id || row.full_name === repo.id)
+        && (!confined || confined.includes('github.com:' + String(row.owner_id))));
       return found ? [{ id: repo.id, full_name: String(found.full_name), owner_id: String(found.owner_id), account_id: String(found.account_id), self_start: repo.self_start }] : [];
     });
   }
@@ -361,7 +364,7 @@ export class ManagementService {
     if(!capability)fail(400,'invalid_management_arguments');
     if(platformComputerOperations.has(operation)){
       if(target.project_id!=='platform'||target.task_id)fail(400,'invalid_management_target');
-      if(actor.project_id||confinedTenant(actor))fail(403,'forbidden');
+      if(actor.project_id||confinedTenants(actor))fail(403,'forbidden');
       superAdmin(this.user(actor));
       if(!this.computer)fail(503,'manager_not_configured');
       return;
@@ -445,7 +448,10 @@ export class ManagementService {
       if(!this.schedulingQuery)fail(409,'scheduling_not_registered');
       return this.schedulingQuery!(actor,operation,target.project_id,args);
     }
-    if(operation==='get_capabilities')return {queries:queryNames,commands:Object.entries(commands).map(([operation,c])=>({operation,...c,available:!['knowledge.revise',...Object.keys(schedulingCommands)].includes(operation)||this.extensions.has(operation)})),scopes:listEffectiveScopes(this.store,actor.principal_id).filter(s=>s.state==='active'&&(!confinedTenant(actor)||s.scope!=='platform')&&(!actor.tenant_id||!s.tenant_id||s.tenant_id===actor.tenant_id)&&(!actor.project_id||s.scope!=='project'||s.project_id===actor.project_id))};
+    if(operation==='get_capabilities'){
+      const confined=confinedTenants(actor);
+      return {queries:queryNames,commands:Object.entries(commands).map(([operation,c])=>({operation,...c,available:!['knowledge.revise',...Object.keys(schedulingCommands)].includes(operation)||this.extensions.has(operation)})),scopes:listEffectiveScopes(this.store,actor.principal_id).filter(s=>s.state==='active'&&(!confined||s.scope!=='platform'&&s.tenant_id!==null&&confined.includes(s.tenant_id))&&(!actor.tenant_id||!s.tenant_id||s.tenant_id===actor.tenant_id)&&(!actor.project_id||s.scope!=='project'||s.project_id===actor.project_id))};
+    }
     if(operation==='list_projects'){
       // scope for each project on the page: its checks, then the page's rows with their policies in one statement, read with
       // the bot identities (and the pending repositories on the first page of all projects); then the installations' denials.
@@ -565,7 +571,7 @@ export class ManagementService {
     if(operation==='get_computer_defaults'){
       if(!this.computer)fail(503,'manager_not_configured');
       const view=await this.computer!.call('GET','/v1/defaults');
-      const isSuper=this.user(actor).role==='super_admin'&&!actor.project_id&&!confinedTenant(actor);
+      const isSuper=this.user(actor).role==='super_admin'&&!actor.project_id&&!confinedTenants(actor);
       if(isSuper)return traceClean({...view,revision:await this.platformRevision()});
       const envView=view?.environment&&typeof view.environment==='object'?view.environment:{};
       return traceClean({defaults:view?.defaults??null,
@@ -584,7 +590,7 @@ export class ManagementService {
       return traceClean({project_id:target.project_id,revision:await this.revision({project_id:target.project_id}),environment:safeLive,...(projectTools?{project_tools:projectTools}:{}),url:'#/projects/'+target.project_id+'/machine'});
     }
     if(operation==='list_precompiled_images'){
-      if(actor.project_id||confinedTenant(actor))fail(403,'forbidden');
+      if(actor.project_id||confinedTenants(actor))fail(403,'forbidden');
       superAdmin(this.user(actor));
       if(!this.computer)fail(503,'manager_not_configured');
       return traceClean(await this.computer!.call('GET','/v1/precompiled-images'));

@@ -470,7 +470,7 @@ export class ChannelSchedules {
   }
   /** The owner's management assistant in a conversation of this timer, under the owner's current authority only. */
   private async personal(row: Row, chat: Row, run: string, prompt: string, guard: () => void, check: () => Promise<void>): Promise<void> {
-    const confined = Boolean(this.host.applicationTenant(chat));
+    const confined = this.host.applicationTenants(chat).length > 0;
     // A lapsed GitHub proof of the owner is checked before their authority is read (#846).
     await this.host.renewal([row.owner_id], { confined });
     const owner = await this.owner(chat, row.owner_id);
@@ -480,9 +480,10 @@ export class ChannelSchedules {
       await this.host.syncPrincipalFromCache(owner.principal_id);
       actor = restrictActor(this.host.personalActor(owner.principal_id, chat, 'api'), guard);
     }
+    const expectedScope = this.host.personalScope(actor);
     let conversation = row.conversation_id as string | null;
-    if (!conversation || !(await this.store.pg.sql`SELECT 1 FROM management_conversations WHERE id=${conversation} AND principal_id=${actor.principal_id} AND deleted_at IS NULL`).length) {
-      conversation = String(((await management.create(actor, { scope: this.host.personalScope(actor) })).conversation as Json).id);
+    if (!conversation || !(await this.store.pg.sql`SELECT 1 FROM management_conversations WHERE id=${conversation} AND principal_id=${actor.principal_id} AND scope=${expectedScope} AND deleted_at IS NULL`).length) {
+      conversation = String(((await management.create(actor, { scope: expectedScope })).conversation as Json).id);
       await channelRun(this.store, 'UPDATE channel_schedules SET conversation_id=? WHERE id=?', conversation, row.id);
     }
     const sent = await management.send(actor, conversation, { content: this.frame(row, prompt), source_message: 'schedule:' + run }, { timer: true, origin: 'timer' });

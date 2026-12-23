@@ -36,6 +36,7 @@ import {
   type ConsolidationMutationTracker,
 } from './consolidation-staging.js';
 import { channelAll, channelGet } from '../channels/repo.js';
+import { applicationAllowsTenant } from '../channels/applications.js';
 
 export type { AssistantHomeAccessor, ConsolidationMutationTracker };
 
@@ -992,16 +993,17 @@ export async function listBoundPersonalPrivateChats(store: Store, principalId: s
     .filter(e => e.provider === 'feishu' && e.status === 'active' && (e.expires_at === null || e.expires_at > now))
     .map(e => JSON.stringify([e.connector, e.external_tenant, e.external_actor])));
   return (await channelAll(store,
-    `SELECT h.*, c.app_name, c.tenant_name, c.id || ':' || c.app_id AS owner_connector, po.actor_tenant AS owner_tenant, po.actor_id AS owner_actor
+    `SELECT h.*, c.app_name, c.tenant_name, c.owner_tenant AS c_owner_tenant, c.owner_tenants AS c_owner_tenants,
+            c.id || ':' || c.app_id AS owner_connector, po.actor_tenant AS owner_actor_tenant, po.actor_id AS owner_actor
      FROM channel_personal_owners po
      JOIN channel_chats h ON h.id = po.chat_id
      JOIN channel_connectors c ON c.id = h.connector_id
      WHERE po.principal_id = ? AND h.chat_type = 'p2p' AND h.state = 'active' AND c.enabled = 1
-       AND (? = '' OR c.owner_tenant = '' OR c.owner_tenant = ?)
      ORDER BY h.last_received_at DESC, h.id`,
-    principalId, tenant, tenant,
-  )).filter(row => bound.has(JSON.stringify([row.owner_connector, row.owner_tenant, row.owner_actor])))
-    .map(({ owner_connector: _connector, owner_tenant: _tenant, owner_actor: _actor, ...row }) => row);
+    principalId,
+  )).filter(row => (!tenant || applicationAllowsTenant({ owner_tenant: row.c_owner_tenant, owner_tenants: row.c_owner_tenants }, tenant))
+      && bound.has(JSON.stringify([row.owner_connector, row.owner_actor_tenant, row.owner_actor])))
+    .map(({ owner_connector: _connector, owner_actor_tenant: _tenant, owner_actor: _actor, c_owner_tenant: _cot, c_owner_tenants: _cots, ...row }) => row);
 }
 
 export function createPersonalConsolidationExecutor(deps: PersonalConsolidationToolDeps) {

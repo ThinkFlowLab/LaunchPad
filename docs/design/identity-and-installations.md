@@ -67,7 +67,7 @@ flowchart LR
 
 ## 4. 统一授权与授权版本（`ActorContext`）
 
-- **`ActorContext` 契约**：`resolveActor` 仅在可信服务端构造，包含 `principal_id`、`tenant_id`、`project_id?`、`channel`、`capabilities`（`tasks.read/write/manage_own`、`roles.edit`、`knowledge.read/write/review`、`schedules.manage`、`config.write`、`release.manage`、`grants.manage`）与 `authorization_revision`。客户端 JSON、IM 文本或模型参数不可伪造 Actor。
+- **`ActorContext` 契约与多组织收敛**：`resolveActor` 仅在可信服务端构造，包含 `principal_id`、`tenant_id`、`project_id?`、`channel`、`capabilities`（`tasks.read/write/manage_own`、`roles.edit`、`knowledge.read/write/review`、`schedules.manage`、`config.write`、`release.manage`、`grants.manage`）与 `authorization_revision`。客户端 JSON、IM 文本或模型参数不可伪造 Actor。受限于单组织或多组织白名单的入口（如组织/多组织飞书应用）统一经 `confineActor(actor, tenants)` 收敛：`Trust.confined` 保存排序去重后的允许 `tenant_id` 数组（空数组 fail-closed），始终剥离 `platform` 级特权，仅保留 `scope !== 'platform' && tenant_id !== null && allowed.includes(tenant_id)` 的有效授权；单组织时 `actor.tenant_id` 固定为该组织，多组织时 `actor.tenant_id` 为 `null` 并由 `confinedTenants(actor)` 暴露完整白名单，子调用经 `resolvePrincipalActor(..., confined)`、`authorize`、`holds` 与 `effectiveRepositories` 均无法突破白名单（越界返回 `403 tenant_forbidden`）。
 - **两类委派与防固化**：
   - 超级管理员显式委派（`policy: independent`）独立持久；
   - 项目管理员项目内委派（`policy: project_delegation`）动态依赖授予人自身有效权限，检测授予链防循环互授，授予人失权时受授权限自动暂停。

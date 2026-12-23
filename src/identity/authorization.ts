@@ -23,9 +23,9 @@ export interface EffectiveScope {
   reason?: ScopeReason;
 }
 // Object identity is the trust boundary. Deserializing an ActorContext never creates an authenticated actor.
-// `confined` names the only tenant whose grants count (see confineActor); every actor derived from a confined one inherits it.
+// `confined` names the only tenants (sorted, non-empty) whose grants count (see confineActor); every actor derived from a confined one inherits it.
 interface Trust {
-  store: Store; session?: string; guard?: () => void; parent?: ActorContext; allowedCapabilities?: string[]; confined?: string;
+  store: Store; session?: string; guard?: () => void; parent?: ActorContext; allowedCapabilities?: string[]; confined?: readonly string[];
   /** Present on console actors: one resolved from a browser session, and actors narrowed or confined from it. */
   reliance?: Reliance;
 }
@@ -47,23 +47,41 @@ export function narrowActor(actor: ActorContext, capabilities: string[]): ActorC
   issued.set(narrowed, { store: trust.store, parent: actor, allowedCapabilities: allowed, ...(trust.confined ? { confined: trust.confined } : {}), ...derivedReliance(trust) }); return narrowed;
 }
 /**
- * Authority that arrives through an organization's own Feishu app (#424) stays inside that organization: only the
- * principal's grants in that tenant count, never a platform grant and never another tenant. The tenant's Feishu
- * administrators can take over its member accounts, so nothing beyond the tenant may be reachable through its app.
+ * Authority that arrives through an organization-scoped or multi-organization Feishu app (#424, #293) stays inside those
+ * organizations: only the principal's grants in the allowlisted tenants count, never a platform grant and never another
+ * tenant. The app's Feishu administrators can take over its member accounts, so nothing outside the allowlist may be
+ * reachable through that app.
  */
-export function confineActor(actor: ActorContext, tenant: string): ActorContext {
+export function confineActor(actor: ActorContext, tenants: string | readonly string[]): ActorContext {
   assertCurrent(actor);
   const trust = issued.get(actor)!;
-  if (actor.tenant_id && actor.tenant_id !== tenant || trust.confined && trust.confined !== tenant) return fail(403, 'tenant_forbidden');
-  if (actor.project_id && trust.store.directory.project(actor.project_id)?.tenant_id !== tenant) return fail(403, 'tenant_forbidden');
-  const capabilities = confinedScopes(listEffectiveScopes(trust.store, actor.principal_id), tenant).filter(g => g.state === 'active').flatMap(g => g.capabilities)
+  const requested = [...new Set((typeof tenants === 'string' ? [tenants] : tenants).map(t => t.trim()).filter(Boolean))].sort();
+  if (!requested.length) return fail(403, 'tenant_forbidden');
+  if (actor.tenant_id && !requested.includes(actor.tenant_id)) return fail(403, 'tenant_forbidden');
+  if (trust.confined && requested.some(t => !trust.confined!.includes(t))) return fail(403, 'tenant_forbidden');
+  if (actor.project_id) {
+    const projectTenant = trust.store.directory.project(actor.project_id)?.tenant_id;
+    if (!projectTenant || !requested.includes(projectTenant)) return fail(403, 'tenant_forbidden');
+  }
+  const effective = Object.freeze(actor.tenant_id ? [actor.tenant_id] : requested);
+  const capabilities = confinedScopes(listEffectiveScopes(trust.store, actor.principal_id), effective).filter(g => g.state === 'active').flatMap(g => g.capabilities)
     .filter(c => !trust.allowedCapabilities || trust.allowedCapabilities.includes(c));
-  const confined = Object.freeze({ ...actor, tenant_id: tenant, capabilities: Object.freeze([...new Set(capabilities)]) as unknown as string[] });
-  issued.set(confined, { store: trust.store, parent: actor, allowedCapabilities: trust.allowedCapabilities, confined: tenant, ...derivedReliance(trust) }); return confined;
+  const confined = Object.freeze({ ...actor, tenant_id: effective.length === 1 ? effective[0]! : null, capabilities: Object.freeze([...new Set(capabilities)]) as unknown as string[] });
+  issued.set(confined, { store: trust.store, parent: actor, allowedCapabilities: trust.allowedCapabilities, confined: effective, ...derivedReliance(trust) }); return confined;
 }
-/** The tenant an actor is confined to, or null when its principal's whole authority applies. */
-export function confinedTenant(actor: ActorContext): string | null { return issued.get(actor)?.confined ?? null; }
-const confinedScopes = (scopes: EffectiveScope[], tenant?: string) => tenant ? scopes.filter(g => g.scope !== 'platform' && g.tenant_id === tenant) : scopes;
+/** The sorted non-empty tenant list an actor is confined to, or null when its principal's whole authority applies. */
+export function confinedTenants(actor: ActorContext): readonly string[] | null { return issued.get(actor)?.confined ?? null; }
+/** The single tenant an actor is confined to, or null when unconfined or confined to multiple tenants. */
+export function confinedTenant(actor: ActorContext): string | null {
+  const tenants = issued.get(actor)?.confined;
+  return tenants && tenants.length === 1 ? tenants[0]! : null;
+}
+/** Canonical management conversation scope key for a multi-tenant confined actor. */
+export function multiTenantScope(tenants: readonly string[]): string {
+  return 'tenants:' + digest(JSON.stringify([...new Set(tenants.map(t => t.trim()).filter(Boolean))].sort()));
+}
+const confinedScopes = (scopes: EffectiveScope[], confined?: readonly string[]) =>
+  confined ? scopes.filter(g => g.scope !== 'platform' && g.tenant_id !== null && confined.includes(g.tenant_id)) : scopes;
 // Trusted adapters attach a live credential/connector fence; narrowing scope preserves it.
 export function restrictActor(actor: ActorContext, guard: () => void): ActorContext {
   const trust = issued.get(actor); if (!trust) return fail(403, 'untrusted_actor');
@@ -246,6 +264,7 @@ function permit(actor: ActorContext, capability: string, resource: { tenant_id?:
     tenant = row.tenant_id;
   }
   if (actor.tenant_id && tenant !== actor.tenant_id) fail(403, 'tenant_forbidden');
+  if (confined && tenant && !confined.includes(tenant)) fail(403, 'tenant_forbidden');
   if (!matchingGrants(store.directory, confinedScopes(listEffectiveScopes(store, actor.principal_id), confined), capability, tenant ?? null, project).length) fail(403, 'capability_forbidden');
 }
 /** Whether the actor holds a capability over a whole tenant or over at least one of its projects, reading its grants once. */
@@ -257,7 +276,7 @@ export function holdsInTenant(actor: ActorContext, capability: string, tenant: s
 }
 function holds(actor: ActorContext, capability: string, tenant: string): boolean {
   const { store, confined, allowedCapabilities } = issued.get(actor)!;
-  if (allowedCapabilities && !allowedCapabilities.includes(capability) || actor.tenant_id && actor.tenant_id !== tenant) return false;
+  if (allowedCapabilities && !allowedCapabilities.includes(capability) || actor.tenant_id && actor.tenant_id !== tenant || confined && !confined.includes(tenant)) return false;
   const scopes = confinedScopes(listEffectiveScopes(store, actor.principal_id), confined);
   if (matchingGrants(store.directory, scopes, capability, tenant).length) return true;
   return store.directory.projects().some(p => p.tenant_id === tenant && (!actor.project_id || actor.project_id === p.id) &&
@@ -370,16 +389,20 @@ export function resolveServiceActor(store: Store, principal: string): ActorConte
 export function resolvePrincipalActor(store: Store, principal: string, tenant: string | null, project?: string, channel: ActorContext['channel'] = 'api', parent?: ActorContext): ActorContext {
   if (parent) { assertCurrent(parent); if (parent.principal_id !== principal) fail(403, 'principal_mismatch'); }
   if (!revision(store, principal)) return fail(403, 'principal_inactive');
-  // A scope chosen under a confined parent can only narrow inside its tenant.
+  // A scope chosen under a confined parent can only narrow inside its allowlisted tenants.
   const confined = parent ? issued.get(parent)?.confined : undefined;
-  if (confined) { if (tenant && tenant !== confined) return fail(403, 'tenant_forbidden'); tenant = confined; }
+  if (confined) {
+    if (tenant && !confined.includes(tenant)) return fail(403, 'tenant_forbidden');
+    if (!tenant && confined.length === 1) tenant = confined[0]!;
+  }
   if (project) {
     const target = store.directory.project(project);
-    if (!target?.tenant_id || tenant && tenant !== target.tenant_id) return fail(403, 'tenant_forbidden');
+    if (!target?.tenant_id || tenant && tenant !== target.tenant_id || confined && !confined.includes(target.tenant_id)) return fail(403, 'tenant_forbidden');
     tenant = target.tenant_id;
   }
-  const scopes = confinedScopes(listEffectiveScopes(store, principal), confined).filter(g => g.state === 'active' && (!tenant || !g.tenant_id || g.tenant_id === tenant));
+  const nextConfined = confined ? (tenant ? Object.freeze([tenant]) : confined) : undefined;
+  const scopes = confinedScopes(listEffectiveScopes(store, principal), nextConfined).filter(g => g.state === 'active' && (!tenant || !g.tenant_id || g.tenant_id === tenant));
   const actor: ActorContext = { principal_id: principal, tenant_id: tenant, ...(project ? { project_id: project } : {}), channel,
     capabilities: [...new Set(scopes.flatMap(s => s.capabilities))], authorization_revision: revision(store, principal), request_id: randomId() };
-  issued.set(actor, { store, parent, ...(confined ? { confined } : {}) }); return Object.freeze(actor);
+  issued.set(actor, { store, parent, ...(nextConfined ? { confined: nextConfined } : {}) }); return Object.freeze(actor);
 }

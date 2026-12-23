@@ -4,7 +4,7 @@ import { ExternalBindings, revokeIdentity, type ExternalSubject, type VerifiedEx
 import { assertCurrent, resolveActor, type ActorContext } from '../identity/authorization.js';
 import { digest, fail, HttpError, randomId, type Json } from '../core/security.js';
 import type { ChannelEvent } from './types.js';
-import { applicationVisible } from './applications.js';
+import { applicationTenants, applicationVisible } from './applications.js';
 import { channelGet, channelRun, channelTransaction } from './repo.js';
 
 /** Unambiguous Base32 alphabet (32 chars: excludes 0/O/1/I) giving 40 bits of entropy for 8-char codes. */
@@ -187,13 +187,14 @@ export class ChannelBindings {
       // Report binding_wrong_connector only for an active, unconsumed request on another enabled connector.
       // Never disclose a private organization's name or organization-scoped bot name.
       if (!row.consumed_at && !row.superseded_at && Number(row.expires_at) > now && row.principal_id && row.session_ref && !row.binding_ref && !row.confirmation_hash) {
-        const target = await channelGet(this.store, 'SELECT id,app_id,installation_tenant,app_name,owner_tenant,enabled,revision FROM channel_connectors WHERE id=?', row.connector_id);
+        const target = await channelGet(this.store, 'SELECT id,app_id,installation_tenant,app_name,owner_tenant,owner_tenants,enabled,revision FROM channel_connectors WHERE id=?', row.connector_id);
         const targetIssued = this.store.secrets.open(row.subject, 'channel-bind:' + row.challenge_hash);
         if (target?.enabled === 1 && target.app_id === targetIssued.app_id && target.installation_tenant === targetIssued.installation_tenant
           && (!targetIssued.connector_revision || Number(target.revision) === Number(targetIssued.connector_revision))) {
+          const targetTenants = applicationTenants(target);
           const detail: Json = {
             current_connector_id: e.connector_id,
-            ...(!target.owner_tenant && target.app_name ? { target_app_name: String(target.app_name) } : {}),
+            ...(!targetTenants.length && target.app_name ? { target_app_name: String(target.app_name) } : {}),
           };
           return fail(403, 'binding_wrong_connector', undefined, detail);
         }

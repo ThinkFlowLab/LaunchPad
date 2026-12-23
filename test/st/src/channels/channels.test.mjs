@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { identityFixture } from '../../../fixtures/identity-fixture.mjs';
 import { createSession } from '../../../../dist/identity/users.js';
-import { resolveActor, authorize, invalidate, narrowActor, resolvePrincipalActor } from '../../../../dist/identity/authorization.js';
+import { resolveActor, authorize, confinedTenants, invalidate, multiTenantScope, narrowActor, resolvePrincipalActor } from '../../../../dist/identity/authorization.js';
 import { ChannelConnections } from '../../../../dist/channels/connections.js';
 import { ChannelHistoryError } from '../../../../dist/channels/feishu.js';
 import { channelFixture, transport, connector, envelope, post, until, finished, bindFixture, inGroup, cardEvent, cardToken, digest, credentials, scriptedModel, managementOutcome, privateChat, boundGroup, registerDestination, repositoryAssistant } from '../../../fixtures/channel-fixture.mjs';
@@ -17,7 +17,7 @@ const ask = (project = '101', task = 'blocked') => `看看 ${project}/${task} �
 const noProjects = '当前账户没有可访问的项目';
 // A GitHub user whose check found no permission is told what GitHub's latest check said (#846).
 const noGitHubPermission = 'GitHub 的最新核验显示，你在已接入的仓库上没有可用的权限';
-import { managerSection } from '../../../fixtures/helpers.mjs';
+import { managerSection, repository } from '../../../fixtures/helpers.mjs';
 import { seed } from '../../../fixtures/store.mjs';
 import { copyGet, auditAll, copyAll } from '../../../fixtures/identity-copies.mjs';
 import { channelAll, channelGet } from '../../../../dist/channels/repo.js';
@@ -627,4 +627,88 @@ test('a history page with one bad item time is a permanent history error, and an
   const page = await adapter.history({ container_type: 'chat', container_id: 'oc_x', start_time: 0, end_time: 1 });
   assert.equal(page.items[0].created_at, 1700000000000);
   assert.equal(page.items[0].updated_at, 1700000000000);
+});
+
+test('multi-organization Feishu app confines actor across allowlisted organizations, strips platform authority, and rotates private chat sessions on scope updates (#293)', async t => {
+  const f = await channelFixture(t), { h, id, admin, a, service } = f;
+  await seed(h.store, "UPDATE repositories SET full_name='second-fixture/admin-fixture-201',owner_id='20' WHERE id='201'");
+  await seed(h.store, "UPDATE installed_repositories SET full_name='second-fixture/admin-fixture-201',owner_id='20',owner_login='second-fixture' WHERE repository_id='201'");
+  await repository(admin, a.id, '301');
+  await seed(h.store, "UPDATE repositories SET full_name='third-fixture/admin-fixture-301',owner_id='30' WHERE id='301'");
+  await seed(h.store, "UPDATE installed_repositories SET full_name='third-fixture/admin-fixture-301',owner_id='30',owner_login='third-fixture' WHERE repository_id='301'");
+  const now = new Date().toISOString();
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,error_code,created_at,updated_at) VALUES('third','301','task.request','waiting_environment','prepare','Third org task','environment_not_ready',?,?)", now, now);
+
+  // Super admin narrows the connector in-place to a 2-organization allowlist [10, 20].
+  const toMulti = await admin('/api/channels/connectors/' + id, 'PATCH', {
+    owner_tenants: ['github.com:20', 'github.com:10'], expected_revision: 1,
+  });
+  assert.equal(toMulti.status, 200, JSON.stringify(toMulti.value));
+
+  const member = await f.member('multi-scope-im', { repository_ids: ['101', '201', '301'] });
+  await bindFixture(h, id, member.id, 'ou_multi_scope');
+  scriptedModel(f, [readNamed, '已读取任务事实。']);
+  const send = (project, task, actor = 'ou_multi_scope', chat = 'oc_multi_scope') =>
+    post(h, id, envelope(ask(project, task), { sender: { sender_id: { open_id: actor } }, message: { chat_id: chat } }));
+
+  // Allowed organizations 10 & 20 succeed; excluded organization 30 is blocked with tenant_forbidden.
+  for (const [project, task] of [['101', 'blocked'], ['201', 'foreign']]) {
+    const r = await send(project, task);
+    assert.equal((await finished(h, r.value.operation_id)).state, 'completed');
+    assert.equal((await managementOutcome(h, r.value.operation_id)).error, null);
+  }
+  const blocked30 = await send('301', 'third');
+  await finished(h, blocked30.value.operation_id);
+  assert.deepEqual((await refusal(h, blocked30)), ['completed', 'tenant_forbidden']);
+
+  const expectedMultiScope = multiTenantScope(['github.com:10', 'github.com:20']);
+  const convMulti = await channelGet(h.store, 'SELECT c.* FROM channel_sessions s JOIN management_conversations c ON c.id=s.conversation_id WHERE s.principal_id=?', member.id);
+  assert.equal(convMulti.scope, expectedMultiScope);
+  assert.equal(convMulti.tenant_id, expectedMultiScope);
+
+  // Direct ActorContext confinement checks.
+  const actor = await service.actor(service.adapter(service.connector(id)).normalize(envelope(ask(), { sender: { sender_id: { open_id: 'ou_multi_scope' } } })));
+  assert.equal(actor.tenant_id, null);
+  assert.deepEqual(confinedTenants(actor), ['github.com:10', 'github.com:20']);
+  authorize(actor, 'tasks.read', { project_id: '101' });
+  authorize(actor, 'tasks.read', { project_id: '201' });
+  assert.throws(() => authorize(actor, 'tasks.read', { project_id: '301' }), /tenant_forbidden/);
+  assert.throws(() => resolvePrincipalActor(h.store, member.id, 'github.com:30', undefined, 'im', actor), /tenant_forbidden/);
+  const narrowedTo20 = resolvePrincipalActor(h.store, member.id, 'github.com:20', undefined, 'im', actor);
+  assert.equal(narrowedTo20.tenant_id, 'github.com:20');
+  authorize(narrowedTo20, 'tasks.read', { project_id: '201' });
+
+  // Super admin through a multi-org app still has platform authority stripped.
+  const platform = await service.actor(service.adapter(service.connector(id)).normalize(envelope(ask())));
+  assert.deepEqual(confinedTenants(platform), ['github.com:10', 'github.com:20']);
+  assert.throws(() => authorize(platform, 'platform.manage'), /capability_forbidden/);
+  assert.throws(() => authorize(platform, 'tasks.read', { project_id: '101' }), /capability_forbidden/);
+  assert.equal(service.management.service.user(platform).role, 'project_admin');
+
+  // Schedule destinations: private chat offered for org 10 and org 20, rejected for org 30.
+  const chat = await channelGet(h.store, "SELECT * FROM channel_chats WHERE chat_id='oc_multi_scope'");
+  const offered = async project => (await member.client('/api/management/query', 'POST', { operation: 'list_schedule_destinations', target: { project_id: project }, arguments: {} })).value.destinations.map(d => d.id);
+  assert.ok((await offered('101')).includes('chat:' + chat.id));
+  assert.ok((await offered('201')).includes('chat:' + chat.id));
+  assert.ok(!(await offered('301')).includes('chat:' + chat.id));
+  await assert.rejects(registerDestination(member.client, chat, '301'), { code: 'channel_application_scope_forbidden' });
+
+  // In-place expand to platform-wide: revision bumps, DM automatically rotates to a new 'platform' conversation, org 30 becomes accessible.
+  assert.equal((await admin('/api/channels/connectors/' + id, 'PATCH', { owner_tenants: [], expected_revision: 2 })).status, 200);
+  const nowAllowed30 = await send('301', 'third');
+  assert.equal((await finished(h, nowAllowed30.value.operation_id)).state, 'completed');
+  assert.equal((await managementOutcome(h, nowAllowed30.value.operation_id)).error, null);
+  const convPlatform = await channelGet(h.store, 'SELECT c.* FROM channel_sessions s JOIN management_conversations c ON c.id=s.conversation_id WHERE s.principal_id=?', member.id);
+  assert.equal(convPlatform.scope, 'platform');
+  assert.notEqual(convPlatform.id, convMulti.id);
+
+  // In-place shrink to single org [10]: DM rotates to a new 'tenant:github.com:10' conversation, org 20 and 30 immediately refused.
+  assert.equal((await admin('/api/channels/connectors/' + id, 'PATCH', { owner_tenants: ['github.com:10'], expected_revision: 3 })).status, 200);
+  const denied20 = await send('201', 'foreign');
+  await finished(h, denied20.value.operation_id);
+  assert.deepEqual((await refusal(h, denied20)), ['completed', 'tenant_forbidden']);
+  const convSingle = await channelGet(h.store, 'SELECT c.* FROM channel_sessions s JOIN management_conversations c ON c.id=s.conversation_id WHERE s.principal_id=?', member.id);
+  assert.equal(convSingle.scope, 'tenant:github.com:10');
+  assert.notEqual(convSingle.id, convPlatform.id);
+  assert.ok(!(await offered('201')).includes('chat:' + chat.id));
 });

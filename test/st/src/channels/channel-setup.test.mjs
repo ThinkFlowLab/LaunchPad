@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { channelFixture, connector, credentials, until, envelope, post, finished, bindFixture, privateChat, registerDestination } from '../../../fixtures/channel-fixture.mjs';
-import { harness, setup } from '../../../fixtures/helpers.mjs';
+import { harness, repository, setup } from '../../../fixtures/helpers.mjs';
 import { readFileSync } from 'node:fs';
 import { FEISHU_SCOPES, feishuScopes } from '../../../../dist/channels/feishu.js';
 
@@ -102,7 +102,7 @@ test('platform-wide apps are managed only by platform administrators; their publ
   assert.equal((await org.client('/api/channels/feishu/probe', 'POST', { app_id: 'cli_fixture', app_secret: credentials.app_secret })).status, 201);
   const personal = (await org.client('/api/channels/bindings')).value;
   assert.deepEqual(personal.applications, [{ id, app_id: 'cli_fixture' }, { id: other, app_id: 'cli_other' }].map(a => ({ ...a, app_name: '', tenant_name: '', organization: null,
-    has_org_projects: true, chat_url: 'https://applink.feishu.cn/client/bot/open?appId=' + a.app_id })));
+    organizations: [], has_org_projects: true, chat_url: 'https://applink.feishu.cn/client/bot/open?appId=' + a.app_id })));
   assert.equal(personal.can_manage_applications, true);
   assert.doesNotMatch(JSON.stringify(personal), /credential_ref|actor_tenants|installation_tenant|fixture-feishu|tenant_id|owner_tenant/);
   // Someone who can add no app anywhere has no app console at all, yet still discovers platform-wide apps.
@@ -175,9 +175,14 @@ test('organization apps: organization and repository admins add them on a long c
     const changed = await client('/api/channels/connectors/' + id, 'PATCH', { enabled: !(await row()).enabled, expected_revision: revision });
     assert.equal(changed.status, 200, JSON.stringify(changed.value)); revision = changed.value.revision;
   }
-  // Owner, App ID and installation are fixed; an organization admin cannot switch the app to HTTP.
-  for (const input of [{ app_id: 'cli_moved' }, { installation_tenant: 'other-tenant' }, { owner_tenant: null }, { owner_tenant: 'github.com:20' }])
+  // App ID and installation are fixed for everyone; non-super-admins cannot change owner scope or switch to HTTP (#424, #293).
+  for (const input of [{ app_id: 'cli_moved' }, { installation_tenant: 'other-tenant' }])
     assert.equal((await admin('/api/channels/connectors/' + id, 'PATCH', { ...input, expected_revision: revision })).value.error, 'channel_application_immutable');
+  for (const input of [{ owner_tenant: null }, { owner_tenant: 'github.com:20' }, { owner_tenants: [] }, { owner_tenants: ['github.com:10', 'github.com:20'] }]) {
+    const refused = await orgAdmin.client('/api/channels/connectors/' + id, 'PATCH', { ...input, expected_revision: revision });
+    assert.equal(refused.status, 403);
+    assert.equal(refused.value.error, 'channel_application_forbidden');
+  }
   assert.equal((await orgAdmin.client('/api/channels/connectors/' + id, 'PATCH', { transport: 'http', credentials, expected_revision: revision })).value.error, 'channel_transport_forbidden');
   assert.equal((await row()).transport, 'websocket');
   // The creator manages the app only while they could still add one in the organization.
@@ -623,4 +628,122 @@ test('deleting a Feishu connector checks management authority and revision, revo
   assert.equal(orgApp.status, 201);
   assert.equal((await foreignAdmin.client('/api/channels/connectors/' + orgApp.value.connector_id, 'DELETE', { expected_revision: 1 })).value.error, 'channel_application_forbidden');
   assert.equal((await orgAdmin.client('/api/channels/connectors/' + orgApp.value.connector_id, 'DELETE', { expected_revision: 1 })).status, 200);
+});
+
+test('super administrator creates and updates Feishu app scope in-place across single-org, multi-org allowlist and platform-wide while keeping non-super-admin boundaries (#293)', async t => {
+  const f = await channelFixture(t), { admin, h, a, member, service, wire } = f;
+  // Seed distinct display names for org 20 and add org 30 so multi-org allowlists can be verified cleanly.
+  await seed(h.store, "UPDATE repositories SET full_name='second-fixture/admin-fixture-201',owner_id='20' WHERE id='201'");
+  await seed(h.store, "UPDATE installed_repositories SET full_name='second-fixture/admin-fixture-201',owner_id='20',owner_login='second-fixture' WHERE repository_id='201'");
+  await repository(admin, a.id, '301');
+  await seed(h.store, "UPDATE repositories SET full_name='third-fixture/admin-fixture-301',owner_id='30' WHERE id='301'");
+  await seed(h.store, "UPDATE installed_repositories SET full_name='third-fixture/admin-fixture-301',owner_id='30',owner_login='third-fixture' WHERE repository_id='301'");
+
+  const org10Admin = await member('scope293-org10', { organization_ids: ['10'] });
+  const org20Admin = await member('scope293-org20', { organization_ids: ['20'] });
+  const dualOrgAdmin = await member('scope293-dual', { organization_ids: ['10', '20'] });
+  const org30Admin = await member('scope293-org30', { organization_ids: ['30'] });
+  const plain = await member('scope293-plain', {});
+
+  const baseSocket = { application_type: 'enterprise', transport: 'websocket', enabled: true, credentials: { app_secret: credentials.app_secret }, expected_revision: 0 };
+  // Non-super-admins cannot create multi-org or platform-wide apps.
+  assert.equal((await dualOrgAdmin.client('/api/channels/connectors', 'POST', { ...baseSocket, app_id: 'cli_dual_denied', owner_tenants: ['github.com:10', 'github.com:20'] })).value.error, 'channel_application_forbidden');
+  assert.equal((await org10Admin.client('/api/channels/connectors', 'POST', { ...baseSocket, app_id: 'cli_plat_denied', owner_tenants: [] })).value.error, 'channel_application_forbidden');
+  // Super-admin validation: conflicting single + multi inputs or non-existent organization.
+  assert.equal((await admin('/api/channels/connectors', 'POST', { ...baseSocket, app_id: 'cli_conflict', owner_tenant: 'github.com:10', owner_tenants: ['github.com:20'] })).value.error, 'invalid_field');
+  assert.equal((await admin('/api/channels/connectors', 'POST', { ...baseSocket, app_id: 'cli_missing_org', owner_tenants: ['github.com:10', 'github.com:999'] })).value.error, 'organization_not_found');
+
+  // Super admin creates a multi-org allowlist app (deduped & canonically sorted).
+  const created = await admin('/api/channels/connectors', 'POST', {
+    ...baseSocket, app_id: 'cli_multi_293', owner_tenants: ['github.com:20', 'github.com:10', 'github.com:20'],
+  });
+  assert.equal(created.status, 201, JSON.stringify(created.value));
+  const multiId = created.value.connector_id;
+  const rowOf = id => channelGet(h.store, 'SELECT * FROM channel_connectors WHERE id=?', id);
+  const multiRow = await rowOf(multiId);
+  assert.equal(multiRow.owner_tenants, '["github.com:10","github.com:20"]');
+  assert.equal(multiRow.owner_tenant, 'github.com:10');
+
+  // Visibility: org 10, org 20, dual and super admin see it; org 30 and plain do not.
+  const visibleIds = async client => (await client('/api/channels/bindings')).value.applications.map(app => app.app_id);
+  for (const client of [org10Admin.client, org20Admin.client, dualOrgAdmin.client, admin]) {
+    assert.ok((await visibleIds(client)).includes('cli_multi_293'));
+  }
+  for (const client of [org30Admin.client, plain.client]) {
+    assert.ok(!(await visibleIds(client)).includes('cli_multi_293'));
+  }
+  const bindingApp = (await org20Admin.client('/api/channels/bindings')).value.applications.find(app => app.id === multiId);
+  assert.equal(bindingApp.organization, 'agent-test-zone、second-fixture');
+  assert.deepEqual(bindingApp.organizations, ['agent-test-zone', 'second-fixture']);
+  assert.equal(bindingApp.has_org_projects, true);
+
+  // Management boundary: multi-org allowlist app is managed ONLY by super admin (not even an admin of both orgs).
+  for (const client of [org10Admin.client, org20Admin.client, dualOrgAdmin.client]) {
+    assert.ok(!(await client('/api/channels/connectors')).value.connectors.some(c => c.id === multiId));
+    assert.equal((await client('/api/channels/connectors/' + multiId, 'PATCH', { enabled: false, expected_revision: 1 })).value.error, 'channel_application_forbidden');
+    assert.equal((await client('/api/channels/connectors/' + multiId, 'DELETE', { expected_revision: 1 })).value.error, 'channel_application_forbidden');
+  }
+  const adminList = (await admin('/api/channels/connectors')).value.connectors.find(c => c.id === multiId);
+  assert.equal(adminList.owner, null);
+  assert.deepEqual(adminList.owner_tenants, ['github.com:10', 'github.com:20']);
+  assert.deepEqual(adminList.owners, [{ id: 'github.com:10', name: 'agent-test-zone' }, { id: 'github.com:20', name: 'second-fixture' }]);
+  assert.equal(adminList.organization_name, 'agent-test-zone、second-fixture');
+
+  // Wrong-connector privacy boundary: multi-org app name is NOT disclosed when its code is sent to another bot.
+  const issuedMulti = (await org10Admin.client('/api/channels/bindings/issue', 'POST', { connector_id: multiId })).value;
+  const wrongSent = await post(h, f.id, envelope(issuedMulti.code, { sender: { sender_id: { open_id: 'ou_wrong_multi' } }, message: { chat_id: 'oc_wrong_multi' } }));
+  assert.equal((await finished(h, wrongSent.value.operation_id)).error, 'binding_wrong_connector');
+  const wrongNotice = await until(() => wire.sent.find(s => s.receive_id === 'oc_wrong_multi'));
+  assert.ok(!JSON.stringify(wrongNotice.content).includes('cli_multi_293'));
+
+  // Org 10 admin creates a single-org app; super admin adjusts it in-place across single -> multi -> platform -> single.
+  const orgCreated = await org10Admin.client('/api/channels/connectors', 'POST', {
+    ...baseSocket, app_id: 'cli_inplace_293', owner_tenant: 'github.com:10',
+  });
+  assert.equal(orgCreated.status, 201);
+  const inplaceId = orgCreated.value.connector_id;
+  assert.equal((await rowOf(inplaceId)).owner_tenants, '["github.com:10"]');
+
+  // 1) single-org (10) -> multi-org (10, 20): revision increments, audit logged, org10Admin loses manage access, org20 gains visibility.
+  const toMulti = await admin('/api/channels/connectors/' + inplaceId, 'PATCH', {
+    owner_tenants: ['github.com:20', 'github.com:10'], expected_revision: 1,
+  });
+  assert.equal(toMulti.status, 200, JSON.stringify(toMulti.value));
+  assert.equal(toMulti.value.revision, 2);
+  assert.equal((await rowOf(inplaceId)).owner_tenants, '["github.com:10","github.com:20"]');
+  assert.equal((await rowOf(inplaceId)).owner_tenant, 'github.com:10');
+  assert.ok(await auditGet(h.store, "SELECT * FROM audit WHERE action='channel.connector.scope_updated' AND resource_id LIKE ?", inplaceId + ':%'));
+  assert.equal((await org10Admin.client('/api/channels/connectors/' + inplaceId, 'PATCH', { enabled: false, expected_revision: 2 })).value.error, 'channel_application_forbidden');
+  assert.ok((await visibleIds(org20Admin.client)).includes('cli_inplace_293'));
+  assert.ok(!(await visibleIds(plain.client)).includes('cli_inplace_293'));
+
+  // 2) multi-org (10, 20) -> platform-wide ([]): plain user gains visibility, owner_tenant cleared.
+  const toPlatform = await admin('/api/channels/connectors/' + inplaceId, 'PATCH', {
+    owner_tenants: [], expected_revision: 2,
+  });
+  assert.equal(toPlatform.status, 200);
+  assert.equal(toPlatform.value.revision, 3);
+  assert.equal((await rowOf(inplaceId)).owner_tenants, '[]');
+  assert.equal((await rowOf(inplaceId)).owner_tenant, '');
+  assert.ok((await visibleIds(plain.client)).includes('cli_inplace_293'));
+
+  // 3) platform-wide -> single-org (10) via legacy owner_tenant param: plain & org20 lose visibility, org10Admin regains manage access.
+  const backToSingle = await admin('/api/channels/connectors/' + inplaceId, 'PATCH', {
+    owner_tenant: 'github.com:10', expected_revision: 3,
+  });
+  assert.equal(backToSingle.status, 200);
+  assert.equal(backToSingle.value.revision, 4);
+  assert.equal((await rowOf(inplaceId)).owner_tenants, '["github.com:10"]');
+  assert.equal((await rowOf(inplaceId)).owner_tenant, 'github.com:10');
+  assert.ok(!(await visibleIds(plain.client)).includes('cli_inplace_293'));
+  assert.ok(!(await visibleIds(org20Admin.client)).includes('cli_inplace_293'));
+  assert.equal((await org10Admin.client('/api/channels/connectors/' + inplaceId, 'PATCH', { enabled: false, expected_revision: 4 })).status, 200);
+  assert.equal((await org10Admin.client('/api/channels/connectors/' + inplaceId, 'PATCH', { owner_tenants: [], expected_revision: 5 })).value.error, 'channel_application_forbidden');
+  assert.equal((await admin('/api/channels/connectors/' + inplaceId, 'PATCH', { owner_tenants: ['github.com:999'], expected_revision: 5 })).value.error, 'organization_not_found');
+
+  // Legacy backfill verification across restart: clear owner_tenants while keeping owner_tenant.
+  await seed(h.store, "UPDATE channel_connectors SET owner_tenants='[]' WHERE id=?", inplaceId);
+  await h.stop(); await h.start();
+  assert.equal((await rowOf(inplaceId)).owner_tenant, 'github.com:10');
+  assert.ok(!(await visibleIds(plain.client)).includes('cli_inplace_293'));
 });

@@ -83,6 +83,9 @@ export class ScheduleService {
     let profileRecipientId: string | null = null;
     if (event.chat_type === 'group') await this.channels.groupDestination(event, project);
     else {
+      const chat = await channelGet(this.store, 'SELECT * FROM channel_chats WHERE provider=? AND app_id=? AND installation_tenant=? AND chat_id=?', event.provider, event.app_id, event.installation_tenant, event.chat_id);
+      if (!chat) return fail(403, 'schedule_destination_unavailable');
+      this.channels.assertApplicationProject(chat, project);
       // A recipient's present read access is separate from a service schedule's execution rights.
       const recipient = resolvePrincipalActor(this.store, String(protection.principal_id), tenant, project, 'service');
       authorize(recipient, 'tasks.read', { project_id: project });

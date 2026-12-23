@@ -4,7 +4,7 @@ import {ProgressBudget,type ServiceProgress} from '../harness/service-progress.j
 import { ResultSession, assistantResultOwner, resultScope, readToolResult } from '../agent/tool-results.js';
 import { configuredRedactor, publicContent, publicText, registeredRedactor } from '../core/redaction.js';
 import type { Store, Row } from '../storage/database.js';
-import { assertCurrent, authorize, confinedTenant, resolvePrincipalActor, type ActorContext } from '../identity/authorization.js';
+import { assertCurrent, authorize, confinedTenants, multiTenantScope, resolvePrincipalActor, type ActorContext } from '../identity/authorization.js';
 import { digest, fail, HttpError, randomId, type Json } from '../core/security.js';
 import { runAgent } from '../agent/runtime.js';
 import { requestModel, type AgentModel } from '../agent/gateway.js';
@@ -147,7 +147,7 @@ export class ManagementAgent {
    */
   private async scoped(actor:ActorContext,scope:string):Promise<ActorContext>{
     const scoped=this.scopedNow(actor,scope);
-    if(scope.startsWith('tenant:')&&!this.service.projects(scoped).length&&!(await this.service.pendingRepositories(scoped)).length)fail(403,'scope_forbidden');
+    if((scope.startsWith('tenant:')||scope.startsWith('tenants:'))&&!this.service.projects(scoped).length&&!(await this.service.pendingRepositories(scoped)).length)fail(403,'scope_forbidden');
     return scoped;
   }
   private scopedNow(actor:ActorContext,scope:string):ActorContext{
@@ -166,9 +166,16 @@ export class ManagementAgent {
       }
       return actor;
     }
+    if(scope.startsWith('tenants:')){
+      const confined=confinedTenants(actor);
+      if(!confined||confined.length<2||actor.project_id||actor.tenant_id)return fail(403,'scope_forbidden');
+      if(scope!==multiTenantScope(confined))return fail(403,'scope_forbidden');
+      return actor;
+    }
     const project=scope.startsWith('project:')?scope.slice(8):undefined;
     const tenant=project?this.store.directory.project(project)?.tenant_id:scope.startsWith('tenant:')?scope.slice(7):null;
-    if(!tenant||actor.tenant_id&&actor.tenant_id!==tenant||actor.project_id&&actor.project_id!==project)return fail(403,'scope_forbidden');
+    const confined=confinedTenants(actor);
+    if(!tenant||actor.tenant_id&&actor.tenant_id!==tenant||confined&&!confined.includes(tenant)||actor.project_id&&actor.project_id!==project)return fail(403,'scope_forbidden');
     const scoped=resolvePrincipalActor(this.store,actor.principal_id,tenant,project,actor.channel,actor);
     if(project&&!this.service.projects(scoped).length)fail(403,'scope_forbidden');return scoped;
   }
@@ -233,8 +240,9 @@ export class ManagementAgent {
           }
         }
         const id=randomId(),createdAt=now();
+        const tenantKey=scope.startsWith('tenants:')?scope:(scoped.tenant_id??'');
         const inserted=await sql`INSERT INTO management_conversations(id,principal_id,tenant_id,scope,topic_key,created_at,title,title_revision)
-          VALUES(${id},${actor.principal_id},${scoped.tenant_id??''},${scope},${topicKey},${createdAt},${cleanTitle},${cleanTitle?rev:null})
+          VALUES(${id},${actor.principal_id},${tenantKey},${scope},${topicKey},${createdAt},${cleanTitle},${cleanTitle?rev:null})
           ON CONFLICT (principal_id,scope,topic_key) WHERE topic_key IS NOT NULL AND deleted_at IS NULL DO NOTHING RETURNING id`;
         if(inserted.length)return {conversation:(await conversationView(sql,id,rev))!,created:true};
         if(attempt)return fail(409,'conversation_conflict');
@@ -744,7 +752,7 @@ export class ManagementAgent {
       ||hasProjectCapability('tasks.write');
     const computerOffered=!!this.service.assistants?.available()&&canUseComputer();
     const unconfinedSuperAdmin=():boolean=>{
-      if(row?.scope!=='platform'||actor.project_id||actor.tenant_id||confinedTenant(actor))return false;
+      if(row?.scope!=='platform'||actor.project_id||actor.tenant_id||confinedTenants(actor))return false;
       if(this.service.user(actor).role!=='super_admin')return false;
       try{authorize(actor,'platform.manage');return true;}catch(error){if(error instanceof HttpError&&error.status===403)return false;throw error;}
     };

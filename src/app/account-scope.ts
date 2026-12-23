@@ -3,7 +3,7 @@ import type { Actor } from './auth.js';
 import { fail, HttpError, type Json } from '../core/security.js';
 import {
   assertCurrent,
-  confinedTenant,
+  confinedTenants,
   holdsInTenant,
   listEffectiveScopes,
   type ActorContext,
@@ -106,8 +106,8 @@ export async function principalHasOrgAdminAuthority(
   const tenant = tenantId(ownerId);
   if (context) {
     try { assertCurrent(context); } catch { return false; }
-    const confined = confinedTenant(context);
-    if (confined && confined !== tenant) return false;
+    const confined = confinedTenants(context);
+    if (confined && !confined.includes(tenant)) return false;
     if (context.tenant_id && context.tenant_id !== tenant) return false;
     try {
       if (holdsInTenant(context, 'config.write', tenant)) return true;
@@ -155,8 +155,8 @@ export async function requireTrustedOrgAppAccess(
   const tenant = tenantId(ownerId);
   if (user.context) {
     assertCurrent(user.context);
-    const confined = confinedTenant(user.context);
-    if (confined && confined !== tenant) fail(403, 'tenant_forbidden');
+    const confined = confinedTenants(user.context);
+    if (confined && !confined.includes(tenant)) fail(403, 'tenant_forbidden');
     if (user.context.tenant_id && user.context.tenant_id !== tenant) fail(403, 'tenant_forbidden');
   }
   const isTrusted = !!await trustedOrganization(store, ownerId);
@@ -178,8 +178,10 @@ async function manageableOwners(store: Store, user: Actor, first = false): Promi
     const ownerId = String(row.owner_id);
     if (user.role !== 'super_admin') {
       if (!user.context || !await principalHasOrgAdminAuthority(store, user.context.principal_id, ownerId, user.context)) continue;
-    } else if (user.context?.tenant_id && user.context.tenant_id !== tenantId(ownerId)) {
-      continue;
+    } else {
+      const confined = user.context ? confinedTenants(user.context) : null;
+      if (confined && !confined.includes(tenantId(ownerId))) continue;
+      if (user.context?.tenant_id && user.context.tenant_id !== tenantId(ownerId)) continue;
     }
     result.push(row as Row);
     if (first) break;
@@ -206,8 +208,8 @@ export async function manageableTrustedOrganizations(store: Store, user: Actor):
 /** Fast check for whether the signed-in actor may access the Organization GitHub App console: stops at the first one. */
 export async function canManageAnyOrgGithubApp(store: Store, user: Actor): Promise<boolean> {
   if (user.role === 'super_admin') {
-    // A super administrator acting in one organization's context (an org-confined Feishu app) manages only its Apps.
-    if (user.context?.tenant_id) return (await manageableOwners(store, user, true)).length > 0;
+    // A super administrator acting in a confined organization context (org/multi-org Feishu app) manages only its Apps.
+    if (user.context && (user.context.tenant_id || confinedTenants(user.context))) return (await manageableOwners(store, user, true)).length > 0;
     return (await store.pg.sql`SELECT 1 FROM trusted_organizations LIMIT 1`).length > 0;
   }
   // Without an actor context nothing is manageable, so a session of one reads nothing.

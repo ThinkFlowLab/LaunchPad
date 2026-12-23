@@ -74,7 +74,7 @@ export class ChannelConsole {
     }))).filter((chat): chat is Row => chat !== null);
     let connector: Json | null = null;
     if (connectorId) {
-      const row = (await channelGet(store, 'SELECT id,app_id,app_name,tenant_name,owner_tenant,created_by FROM channel_connectors WHERE id=?', connectorId));
+      const row = (await channelGet(store, 'SELECT id,app_id,app_name,tenant_name,owner_tenant,owner_tenants,created_by FROM channel_connectors WHERE id=?', connectorId));
       if (row && (chats.length > 0 || canManageApplication(actor, row))) {
         connector = { id: row.id, app_name: row.app_name || '', tenant_name: row.tenant_name || '' };
       }

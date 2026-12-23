@@ -6,10 +6,12 @@ import { raiseRevisions } from '../identity/records.js';
 import { fail, fields, HttpError, randomId, text, type Json } from '../core/security.js';
 import { ChannelService } from './service.js';
 import { FEISHU_SCOPES, FeishuAdapter } from './feishu.js';
-import { applicationConsole, applicationOrganizations, applicationVisible, canAddApplication, canManageApplication, platformManager, tenantName } from './applications.js';
+import { applicationConsole, applicationOrganizationLabel, applicationOrganizations, applicationOrganizationsView, applicationTenants, applicationVisible, canAddApplication, canManageApplication, normalizeOwnerTenants, platformManager } from './applications.js';
 import { ChannelConsole } from './console.js';
 import { clearChatTopicSummaries } from './ledger.js';
 import { deleteConsolidationScope } from '../memory/consolidation-storage.js';
+import { sshAccess } from '../projects/ssh-access.js';
+import { secretAccess } from '../projects/secret-access.js';
 import { channelAll, channelGet, channelRun, channelSourcesChanged, channelTransaction, lockChannelKey } from './repo.js';
 
 const applicationForbidden = () => fail(403, 'channel_application_forbidden');
@@ -243,13 +245,13 @@ export class ChannelApi {
     }
     if (path === '/api/channels/bindings' && method === 'GET') {
       // The connections are few: one query, matched to each identity by its `<connector>:<app_id>` key.
-      const connections = new Map((await channelAll(store, 'SELECT id,app_id,app_name,tenant_name,owner_tenant,enabled,installation_tenant FROM channel_connectors'))
+      const connections = new Map((await channelAll(store, 'SELECT id,app_id,app_name,tenant_name,owner_tenant,owner_tenants,enabled,installation_tenant FROM channel_connectors'))
         .map(({ id, app_id, ...c }) => [id + ':' + app_id, c]));
       const proof = await githubProof(store, actor.principal_id);
-      const hasOrgProjects = (tenant: string): boolean => {
-        if (!tenant) return true;
+      const hasOrgProjects = (tenants: readonly string[]): boolean => {
+        if (!tenants.length) return true;
         try {
-          const confined = confineActor(resolvePrincipalActor(store, actor.principal_id, null, undefined, 'web'), tenant);
+          const confined = confineActor(resolvePrincipalActor(store, actor.principal_id, null, undefined, 'web'), tenants);
           return effectiveRepositories(store, confined).length > 0;
         } catch { return false; }
       };
@@ -257,16 +259,22 @@ export class ChannelApi {
       bindings: store.directory.identities(actor.principal_id).filter(e => e.provider === 'feishu').sort((a, b) => a.id < b.id ? -1 : 1).map(e => {
         const c = connections.get(e.connector);
         const canRead = e.status === 'active' && (e.expires_at === null || e.expires_at > Date.now()) && e.host === 'open.feishu.cn' && c?.enabled === 1 && e.external_tenant === c.installation_tenant;
+        const orgNames = applicationOrganizationsView(store, c).map(o => o.name);
         return { id: e.id, provider: e.provider, connector: e.connector, external_tenant: e.external_tenant, external_actor: e.external_actor, display_name: e.display_name,
           status: e.status, verified_at: e.verified_at, expires_at: e.expires_at, app_name: c?.app_name ?? null, tenant_name: c?.tenant_name ?? null,
-          connection_enabled: c?.enabled ?? null, can_read_name: canRead ? 1 : 0, organization_name: c?.owner_tenant ? tenantName(store, c.owner_tenant) : '' };
+          connection_enabled: c?.enabled ?? null, can_read_name: canRead ? 1 : 0, organization_name: orgNames.join('、'), organizations: orgNames };
       }),
-      // Public identifiers let users bind before receiving any project grants; an organization's app only to its members (#424).
-      applications: (await channelAll(store, 'SELECT id,app_id,app_name,tenant_name,owner_tenant FROM channel_connectors WHERE enabled=1 ORDER BY created_at,id'))
-        .filter(c => applicationVisible(store, actor.principal_id, c)).map(({ owner_tenant, ...c }) => ({ ...c,
-          organization: owner_tenant ? tenantName(store, owner_tenant) : null,
-          has_org_projects: owner_tenant ? hasOrgProjects(String(owner_tenant)) : true,
-          chat_url: 'https://applink.feishu.cn/client/bot/open?appId=' + encodeURIComponent(c.app_id) })),
+      // Public identifiers let users bind before receiving any project grants; restricted apps only to allowlisted-org members (#424, #293).
+      applications: (await channelAll(store, 'SELECT id,app_id,app_name,tenant_name,owner_tenant,owner_tenants FROM channel_connectors WHERE enabled=1 ORDER BY created_at,id'))
+        .filter(c => applicationVisible(store, actor.principal_id, c)).map(({ owner_tenant: _ot, owner_tenants: _ots, ...c }) => {
+          const tenants = applicationTenants({ owner_tenant: _ot, owner_tenants: _ots });
+          const orgNames = applicationOrganizationsView(store, { owner_tenant: _ot, owner_tenants: _ots }).map(o => o.name);
+          return { ...c,
+            organization: orgNames.length ? orgNames.join('、') : null,
+            organizations: orgNames,
+            has_org_projects: tenants.length ? hasOrgProjects(tenants) : true,
+            chat_url: 'https://applink.feishu.cn/client/bot/open?appId=' + encodeURIComponent(c.app_id) };
+        }),
       github_proof_state: proof?.state ?? null,
       can_manage_applications: await applicationConsole(store, actor),
     };
@@ -278,29 +286,65 @@ export class ChannelApi {
       const count = async (sql: string) => new Map((await channelAll(store, sql)).map(row => [String(row.connector_id), Number(row.n)]));
       const queued = await count("SELECT connector_id,count(*) n FROM channel_inbox WHERE state IN ('queued','submitted') GROUP BY connector_id");
       const failed = await count("SELECT connector_id,count(*) n FROM channel_outbox WHERE state='failed' GROUP BY connector_id");
-      return { connectors: await Promise.all(rows.map(async c => ({ ...c, capabilities: (await this.service.adapter(c)).capabilities,
-        owner: c.owner_tenant ? { id: c.owner_tenant, name: tenantName(store, c.owner_tenant) } : null,
-        creator: c.created_by ? store.directory.user(String(c.created_by))?.username ?? null : null,
-        callback_path: '/hooks/feishu/' + c.id, health: { enabled: !!c.enabled, connection_state: c.connection_state, last_received_at: c.last_received_at, last_error: c.last_error,
-          queued: queued.get(String(c.id)) ?? 0, failed: failed.get(String(c.id)) ?? 0 } }))) };
+      return { connectors: await Promise.all(rows.map(async c => {
+        const tenants = applicationTenants(c);
+        const owners = applicationOrganizationsView(store, c);
+        return { ...c, capabilities: (await this.service.adapter(c)).capabilities,
+          owner: owners.length === 1 ? owners[0]! : null,
+          owners,
+          owner_tenants: tenants,
+          organization_name: applicationOrganizationLabel(store, c),
+          creator: c.created_by ? store.directory.user(String(c.created_by))?.username ?? null : null,
+          callback_path: '/hooks/feishu/' + c.id, health: { enabled: !!c.enabled, connection_state: c.connection_state, last_received_at: c.last_received_at, last_error: c.last_error,
+            queued: queued.get(String(c.id)) ?? 0, failed: failed.get(String(c.id)) ?? 0 } };
+      })) };
     }
     const match = /^\/api\/channels\/connectors\/([a-f0-9]{48})(?:\/(outbox|events))?$/.exec(path);
     if (path === '/api/channels/connectors' && method === 'POST' || match && !match[2] && method === 'PATCH') {
       // Accept the retired actor_tenants field from older clients without applying an enterprise restriction.
-      fields(input, ['app_id', 'installation_tenant', 'actor_tenants', 'bot_open_id', 'application_type', 'transport', 'enabled', 'credentials', 'expected_revision', 'owner_tenant']);
+      fields(input, ['app_id', 'installation_tenant', 'actor_tenants', 'bot_open_id', 'application_type', 'transport', 'enabled', 'credentials', 'expected_revision', 'owner_tenant', 'owner_tenants']);
       const current = match ? (await channelGet(store, 'SELECT * FROM channel_connectors WHERE id=?', match[1]!)) : undefined;
       if (match && !current) return fail(404, 'channel_connector_not_found');
-      // The owner (null: platform-wide), App ID and installation are fixed at creation, so the identities and chats bound
-      // through an app always belong to the same app and organization (#424).
-      const owner = current ? String(current.owner_tenant) : input.owner_tenant == null ? '' : text(input.owner_tenant, 200);
-      if (current) for (const [key, value] of [['owner_tenant', owner || null], ['app_id', current.app_id], ['installation_tenant', current.installation_tenant]] as const)
-        if (input[key] !== undefined && input[key] !== value) fail(400, 'channel_application_immutable', key);
-      if (!current && owner && !store.directory.tenant(owner)) fail(404, 'organization_not_found', 'owner_tenant');
+      const parseOwnerTenants = (value: unknown): string[] => {
+        if (!Array.isArray(value) || value.length > 100) return fail(400, 'invalid_field', 'owner_tenants');
+        return normalizeOwnerTenants(value.map(item => text(item, 200)));
+      };
+      const fromSingle = input.owner_tenant === undefined ? undefined
+        : input.owner_tenant === null || input.owner_tenant === '' ? [] : [text(input.owner_tenant, 200)];
+      const fromMulti = input.owner_tenants === undefined ? undefined : parseOwnerTenants(input.owner_tenants);
+      if (fromSingle !== undefined && fromMulti !== undefined && JSON.stringify(fromSingle) !== JSON.stringify(fromMulti)) {
+        fail(400, 'invalid_field', 'owner_tenants');
+      }
+      const requestedTenants = fromMulti ?? fromSingle;
+      const scopeField = fromMulti !== undefined ? 'owner_tenants' : 'owner_tenant';
+      const currentTenants = current ? applicationTenants(current) : [];
+      const nextTenants = requestedTenants ?? currentTenants;
+      const scopeChanged = Boolean(current && JSON.stringify(nextTenants) !== JSON.stringify(currentTenants));
       const permitted = async () => {
         const saved = current && (await channelGet(store, 'SELECT * FROM channel_connectors WHERE id=?', current.id));
-        if (!(saved ? canManageApplication(actor, saved) : !current && (owner ? canAddApplication(actor, owner) : platformManager(actor)))) applicationForbidden();
+        if (saved) {
+          if (!canManageApplication(actor, saved)) applicationForbidden();
+          if (scopeChanged && !platformManager(actor)) fail(403, 'channel_application_forbidden', scopeField);
+          return;
+        }
+        if (current) applicationForbidden();
+        if (nextTenants.length === 1) {
+          if (!platformManager(actor) && !canAddApplication(actor, nextTenants[0]!)) applicationForbidden();
+        } else if (!platformManager(actor)) {
+          applicationForbidden();
+        }
       };
       await permitted();
+      // App ID and installation remain immutable after creation for everyone; scope may be adjusted in-place only by super_admin (#293).
+      if (current) for (const [key, value] of [['app_id', current.app_id], ['installation_tenant', current.installation_tenant]] as const)
+        if (input[key] !== undefined && input[key] !== value) fail(400, 'channel_application_immutable', key);
+      if (!current || scopeChanged) {
+        for (const tenantId of nextTenants) {
+          if (!store.directory.tenant(tenantId)) fail(404, 'organization_not_found', scopeField);
+        }
+      }
+      const owner = nextTenants[0] ?? '';
+      const ownerTenantsJson = JSON.stringify(nextTenants);
       const expected = current?.revision ?? 0;
       if (input.expected_revision !== expected) fail(409, 'channel_revision_conflict');
       const get = (key: string) => input[key] ?? current?.[key];
@@ -366,13 +410,13 @@ export class ChannelApi {
         }
         if (!credential) fail(400, 'channel_credentials_required');
         if (current) {
-          if (!(await channelRun(store, 'UPDATE channel_connectors SET app_id=?,installation_tenant=?,bot_open_id=?,application_type=?,transport=?,credential_ref=?,enabled=?,revision=revision+1 WHERE id=? AND revision=?',
-            app, installation, bot, String(type), String(transport), credential, Number(enabled), id, expected)).changes) fail(409, 'channel_revision_conflict');
+          if (!(await channelRun(store, 'UPDATE channel_connectors SET app_id=?,installation_tenant=?,bot_open_id=?,application_type=?,transport=?,credential_ref=?,enabled=?,owner_tenant=?,owner_tenants=?,revision=revision+1 WHERE id=? AND revision=?',
+            app, installation, bot, String(type), String(transport), credential, Number(enabled), owner, ownerTenantsJson, id, expected)).changes) fail(409, 'channel_revision_conflict');
           if (current.credential_ref !== credential) await channelRun(store, 'DELETE FROM channel_credentials WHERE id=?', current.credential_ref);
         } else {
           const now = Date.now();
-          await channelRun(store, 'INSERT INTO channel_connectors(id,provider,app_id,installation_tenant,bot_open_id,application_type,transport,credential_ref,enabled,revision,created_at,owner_tenant,created_by) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
-            id, 'feishu', app, installation, bot, String(type), String(transport), credential, Number(enabled), 1, now, owner, actor.principal_id);
+          await channelRun(store, 'INSERT INTO channel_connectors(id,provider,app_id,installation_tenant,bot_open_id,application_type,transport,credential_ref,enabled,revision,created_at,owner_tenant,owner_tenants,created_by) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            id, 'feishu', app, installation, bot, String(type), String(transport), credential, Number(enabled), 1, now, owner, ownerTenantsJson, actor.principal_id);
           // Reconnecting the same app/installation revives chats paused by a prior connector deletion
           // without reviving chats archived or removed by Feishu events.
           for (const chat of await channelAll(store, "SELECT id FROM channel_chats WHERE provider='feishu' AND app_id=? AND installation_tenant=? AND state='connector_deleted'", app, installation)) {
@@ -383,10 +427,17 @@ export class ChannelApi {
         await channelRun(store, 'UPDATE channel_connectors SET app_name=?,tenant_name=?,app_name_source=? WHERE id=?', appName, tenantName, appNameSource, id);
         await channelSourcesChanged(store);
         store.audit(actor.principal_id, 'channel.connector.updated', id);
+        if (scopeChanged) {
+          store.audit(actor.principal_id, 'channel.connector.scope_updated', `${id}: ${currentTenants.join(',') || 'platform'} -> ${nextTenants.join(',') || 'platform'}`);
+        }
         const receipt = { operation_id: operation, state: 'succeeded', connector_id: id, revision: expected + 1 };
         await channelRun(store, 'INSERT INTO channel_control_operations(id,project_id,receipt) VALUES(?,NULL,?)', operation, JSON.stringify(receipt));
         return receipt;
       });
+      if (scopeChanged) {
+        sshAccess.reconcile();
+        secretAccess.reconcile();
+      }
       if (current && !enabled) {
         for (const row of (await channelAll(store, 'SELECT id FROM channel_chats WHERE connector_id=?', id))) {
           this.service.topicSummaries.cancelChat(String(row.id));

@@ -331,7 +331,8 @@ export class MemoryConsolidationService {
           WHERE kind='person' AND subject=ANY(${humans}::text[])
         UNION SELECT principal_id, tenant_id FROM management_conversations
           WHERE principal_id=ANY(${humans}::text[]) AND deleted_at IS NULL AND scope NOT LIKE 'onboarding:%'`) {
-        seen.get(String(row.principal_id))?.add(String(row.tenant ?? ''));
+        const tenant = String(row.tenant ?? '');
+        if (!tenant.startsWith('tenants:')) seen.get(String(row.principal_id))?.add(tenant);
       }
       for (const principalId of humans) {
         for (const tenant of seen.get(principalId)!) {

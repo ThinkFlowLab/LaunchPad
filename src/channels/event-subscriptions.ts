@@ -13,7 +13,7 @@ import {
   type EventFilterDecision,
   type EventFilterResult,
 } from '../events/index.js';
-import { assertCurrent, authorize, restrictActor, revision, type ActorContext } from '../identity/authorization.js';
+import { assertCurrent, authorize, confinedTenants, restrictActor, revision, type ActorContext } from '../identity/authorization.js';
 import { safeShutdown } from '../maintenance/safe-shutdown.js';
 import { lastEvent, readMessage } from '../management/repo.js';
 import { sameRepositoryName } from '../management/repository-name.js';
@@ -200,15 +200,21 @@ export class ChannelEventSubscriptions {
   async personalChats(actor: ActorContext): Promise<Row[]> {
     const rows = await channelAll(
       this.store,
-      `SELECT c.* FROM channel_personal_owners o
+      `SELECT c.*, n.owner_tenant AS _c_owner_tenant, n.owner_tenants AS _c_owner_tenants FROM channel_personal_owners o
        JOIN channel_chats c ON c.id=o.chat_id
        JOIN channel_connectors n ON n.id=c.connector_id
        WHERE o.principal_id=? AND c.chat_type='p2p' AND c.state='active' AND n.enabled=1
        ORDER BY c.last_received_at DESC, c.id ASC`,
       actor.principal_id,
     );
+    const confined = confinedTenants(actor);
     const active: Row[] = [];
-    for (const chat of rows) {
+    for (const raw of rows) {
+      const { _c_owner_tenant, _c_owner_tenants, ...chat } = raw;
+      if (confined) {
+        const chatTenants = this.host.applicationTenants({ ...chat, connector: { owner_tenant: _c_owner_tenant, owner_tenants: _c_owner_tenants } });
+        if (!chatTenants.length || chatTenants.some(t => !confined.includes(t))) continue;
+      }
       try { await this.owner(chat, actor.principal_id); active.push(chat); }
       catch (error) { if (!(error instanceof HttpError)) throw error; }
     }
@@ -1953,7 +1959,7 @@ export class ChannelEventSubscriptions {
     syncGuard: () => void,
     check: () => Promise<void>,
   ): Promise<void> {
-    const confined = Boolean(this.host.applicationTenant(chat));
+    const confined = this.host.applicationTenants(chat).length > 0;
     await this.host.renewal([String(sub.owner_id)], { confined });
     const owner = await this.owner(chat, String(sub.owner_id));
     let actor = restrictActor(this.host.personalActor(owner.principal_id, chat, 'api'), syncGuard);
@@ -1975,25 +1981,27 @@ export class ChannelEventSubscriptions {
     }
     const leaderId = await this.suppressRevokedAndPromoteLeader(runState, authorized, revokedIds);
 
+    const expectedScope = this.host.personalScope(actor);
     let conversation: string | null = null;
     const activeSession = await channelGet(
       this.store,
       `SELECT s.conversation_id FROM channel_sessions s
        JOIN management_conversations m ON m.id=s.conversation_id AND m.deleted_at IS NULL
-       WHERE s.connector_id=? AND s.chat_id=? AND s.project_id='' AND s.principal_id=?
+       WHERE s.connector_id=? AND s.chat_id=? AND s.project_id='' AND s.principal_id=? AND m.scope=?
        ORDER BY s.last_message_at DESC LIMIT 1`,
       chat.connector_id,
       chat.chat_id,
       actor.principal_id,
+      expectedScope,
     );
     if (activeSession?.conversation_id) {
       conversation = String(activeSession.conversation_id);
     } else if (sub.conversation_id) {
-      const exists = await this.store.pg.sql`SELECT 1 FROM management_conversations WHERE id=${String(sub.conversation_id)} AND principal_id=${actor.principal_id} AND deleted_at IS NULL`;
+      const exists = await this.store.pg.sql`SELECT 1 FROM management_conversations WHERE id=${String(sub.conversation_id)} AND principal_id=${actor.principal_id} AND scope=${expectedScope} AND deleted_at IS NULL`;
       if (exists.length) conversation = String(sub.conversation_id);
     }
     if (!conversation) {
-      conversation = String(((await management.create(actor, { scope: this.host.personalScope(actor) })).conversation as Json).id);
+      conversation = String(((await management.create(actor, { scope: expectedScope })).conversation as Json).id);
       await channelRun(this.store, 'UPDATE channel_event_subscriptions SET conversation_id=? WHERE id=?', conversation, sub.id);
     }
 

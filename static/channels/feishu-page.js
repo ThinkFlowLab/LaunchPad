@@ -2,17 +2,38 @@
 // plus a dedicated group binding configuration route (#/identity/feishu/groups/new and #/identity/feishu/groups/<chat-id>).
 // Chat schedules and event subscriptions live inside Feishu Conversations (#/conversations/<chat-id>?section=schedules|subscriptions). Each group binding
 // configures its own repository scope, permissions, model, prompt and harness directly (#1249).
+function feishuAppOrganizations(app) {
+  if (Array.isArray(app?.organizations) && app.organizations.length) return app.organizations;
+  return app?.organization ? [app.organization] : [];
+}
+function feishuAppScopeBadge(app) {
+  const orgs = feishuAppOrganizations(app);
+  if (!orgs.length) return '全平台';
+  return orgs.length === 1 ? `仅限组织 ${orgs[0]}` : `仅限指定组织（${orgs.join('、')}）`;
+}
+function feishuAppScopeMeta(app) {
+  const orgs = feishuAppOrganizations(app);
+  if (!orgs.length) return '全平台应用';
+  return orgs.length === 1 ? `组织 ${orgs[0]} 的应用` : `指定组织（${orgs.join('、')}）的应用`;
+}
 function buildOrgBindingNotices(app, githubProofState) {
-  if (!app?.organization) return [];
+  const orgs = feishuAppOrganizations(app);
+  if (!orgs.length) return [];
+  const label = orgs.join('、');
+  const multi = orgs.length > 1;
   const items = [
-    note(`仅限 ${app.organization} 组织内权限（超级管理员经此机器人也会剥离平台权限，仅使用你在该组织内的有效授权）。`),
+    note(multi
+      ? `仅限指定组织（${label}）内权限（超级管理员经此机器人也会剥离平台权限，仅使用你在这些组织内的有效授权）。`
+      : `仅限 ${label} 组织内权限（超级管理员经此机器人也会剥离平台权限，仅使用你在该组织内的有效授权）。`),
   ];
   if (githubProofState === 'reauthorize') {
     const warn = element('p', '你的 GitHub 授权已失效或需重新登录：请先在「身份与权限」使用 GitHub 重新登录，否则通过此组织机器人发消息时无法核验仓库权限。', 'feishu-binding-warning');
     warn.setAttribute('role', 'status');
     items.push(warn);
   } else if (app.has_org_projects === false) {
-    const warn = element('p', `当前登录账户在组织 ${app.organization} 尚无可访问的项目：完成绑定后暂无法通过此机器人管理项目，需先获得该组织的项目授权或改用其他机器人。`, 'feishu-binding-warning');
+    const warn = element('p', multi
+      ? `当前登录账户在指定组织（${label}）尚无可访问的项目：完成绑定后暂无法通过此机器人管理项目，需先获得这些组织的项目授权或改用其他机器人。`
+      : `当前登录账户在组织 ${label} 尚无可访问的项目：完成绑定后暂无法通过此机器人管理项目，需先获得该组织的项目授权或改用其他机器人。`, 'feishu-binding-warning');
     warn.setAttribute('role', 'status');
     items.push(warn);
   }
@@ -204,17 +225,18 @@ async function renderFeishuBindingsPage(panel, current) {
       const row = element('article', '', 'channel-binding feishu-app-card' + (isLocked ? ' feishu-app-card-locked' : ''));
       row.dataset.bindingConnector = a.id;
 
+      const hasOrgs = feishuAppOrganizations(a).length > 0;
       const titleWrap = element('div', '', 'feishu-row-title');
       titleWrap.append(
         element('strong', a.app_name || '机器人名称暂未获取'),
-        element('span', a.organization ? `仅限组织 ${a.organization}` : '全平台',
-          'feishu-binding-badge' + (a.organization ? ' feishu-binding-badge-info' : '')),
+        element('span', feishuAppScopeBadge(a),
+          'feishu-binding-badge' + (hasOrgs ? ' feishu-binding-badge-info' : '')),
         element('span', bound ? '已绑定' : '未绑定',
           'feishu-binding-badge ' + (bound ? 'feishu-binding-badge-success' : 'feishu-binding-badge-muted')),
       );
       if (isLocked) titleWrap.append(element('span', '当前锁定', 'feishu-binding-badge feishu-binding-badge-info'));
 
-      const meta = note(`${a.tenant_name || '企业名称暂未获取'} · ${a.organization ? '组织 ' + a.organization + ' 的应用' : '全平台应用'}`);
+      const meta = note(`${a.tenant_name || '企业名称暂未获取'} · ${feishuAppScopeMeta(a)}`);
       const slot = element('div', '', 'channel-binding-slot');
       slot.setAttribute('aria-live', 'polite');
 
@@ -422,10 +444,11 @@ async function renderFeishuGroupEditorView(panel, current, targetChatId, preload
     const appLabel = bindingApp.app_name || '当前飞书机器人';
     const enterprise = bindingApp.tenant_name || '企业名称暂未获取';
     const titleWrap = element('div', '', 'feishu-row-title');
+    const hasOrgs = feishuAppOrganizations(bindingApp).length > 0;
     titleWrap.append(
       element('h2', '先完成个人飞书绑定，再继续配置此群'),
-      element('span', bindingApp.organization ? `仅限组织 ${bindingApp.organization}` : '全平台',
-        'feishu-binding-badge' + (bindingApp.organization ? ' feishu-binding-badge-info' : '')),
+      element('span', feishuAppScopeBadge(bindingApp),
+        'feishu-binding-badge' + (hasOrgs ? ' feishu-binding-badge-info' : '')),
     );
     const actions = element('div', '', 'actions');
     const chatLink = channelLink(bindingApp.chat_url, '打开机器人私聊', 'button-link');
@@ -591,7 +614,7 @@ const employeeErrors = { channel_employee_revalidation_required: '群成员正�
   channel_service_scope_paused: '配置人在全部所选仓库的权限都已变化，助手暂停。', channel_service_binding_disabled: '群聊助手已停用。',
   schedule_destination_binding_required: '这个群没有启用的群聊助手绑定。',
   channel_service_binding_forbidden: '只有这个群聊助手的负责人、其项目范围所属组织的管理员或超级管理员可以修改、停用、转交它或停止它的回答。', channel_service_scope_invalid: '请至少选择一个仓库，或选择一个组织。',
-  channel_service_scope_outside_organization: '这个群使用的是组织的飞书应用，只能选择该组织的仓库或整个组织。',
+  channel_service_scope_outside_organization: '这个群使用的飞书应用仅限指定组织范围，所选仓库或组织超出了该应用允许的组织白名单，请调整群范围或联系超级管理员调整应用范围。',
   channel_service_owner_ineligible: '新负责人需要对当前全部项目范围有配置权限，且账户处于启用状态。',
   channel_service_level_invalid: '请选择一个权限档位。', channel_service_level_conflict: '权限档位和逐项设置只能二选一，请刷新本页后重新保存。',
   channel_service_permission_invalid: '逐项设置里有无效的选项，请刷新本页后重新选择。',

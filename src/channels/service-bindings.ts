@@ -1,6 +1,6 @@
 import type { Store, Row } from '../storage/database.js';
 import type { Queryable } from '../db/database.js';
-import { assertCurrent, authorize, changeAuthority, confineActor, effectiveRepositories, holdsInTenant, listEffectiveProjectAccess, narrowActor, resolvePrincipalActor, restrictActor, revision, type ActorContext } from '../identity/authorization.js';
+import { assertCurrent, authorize, changeAuthority, confineActor, confinedTenants, effectiveRepositories, holdsInTenant, listEffectiveProjectAccess, narrowActor, resolvePrincipalActor, restrictActor, revision, type ActorContext } from '../identity/authorization.js';
 import { githubProof } from '../identity/github.js';
 import type { DirectoryGrant } from '../identity/directory.js';
 import { digest, fail, fields, HttpError, object, randomId, text, type Json } from '../core/security.js';
@@ -14,7 +14,7 @@ import { commands } from '../management/catalog.js';
 import { BOARD_MANAGEMENT_COMMAND_SET, BOARD_MANAGEMENT_QUERY_SET } from '../public-board/management.js';
 import type { ChannelEmployees } from './employees.js';
 import type { ChannelEvent } from './types.js';
-import { applicationVisible, tenantName } from './applications.js';
+import { applicationOrganizationsView, applicationTenants, applicationVisible, tenantName } from './applications.js';
 import { chatProfile } from './profiles.js';
 import { clearChatTopicSummaries } from './ledger.js';
 import { deleteConsolidationScope } from '../memory/consolidation-storage.js';
@@ -282,10 +282,43 @@ export class ChannelServiceBindings {
    * so the group actor's recheck compares against it; every read below refreshes it.
    */
   private readonly seen = new Map<string, Row | null>();
+  /** The chat connector's latest allowlisted organizations and connector id, refreshed on get/assertUsable/view/fence and connector updates. */
+  private readonly appTenants = new Map<string, string[]>();
+  private readonly chatConnectors = new Map<string, string>();
   constructor(readonly store: Store, readonly employees: ChannelEmployees) {}
+  /** Updates cached allowlists for chats belonging to a connector after `channel_sources` refreshes. */
+  syncConnector(connector: Row): void {
+    const id = String(connector.id ?? '');
+    if (!id) return;
+    const tenants = applicationTenants(connector);
+    let changed = false;
+    for (const [chatId, connectorId] of this.chatConnectors) {
+      if (connectorId !== id) continue;
+      const prev = this.appTenants.get(chatId);
+      if (!prev || JSON.stringify(prev) !== JSON.stringify(tenants)) changed = true;
+      this.appTenants.set(chatId, tenants);
+    }
+    if (changed) sshAccess.reconcile();
+  }
+  private allowedApplicationTenants(chatId: string): string[] {
+    return this.appTenants.get(chatId) ?? [];
+  }
   async get(chat: string): Promise<Row | undefined> {
-    const row = await channelGet(this.store, 'SELECT * FROM channel_service_bindings WHERE chat_id=?', chat);
-    this.seen.set(chat, row ?? null);
+    const raw = await channelGet(this.store, `SELECT b.*, h.connector_id AS _app_connector_id, c.owner_tenant AS _app_owner_tenant, c.owner_tenants AS _app_owner_tenants
+      FROM channel_service_bindings b
+      LEFT JOIN channel_chats h ON h.id=b.chat_id
+      LEFT JOIN channel_connectors c ON c.id=h.connector_id
+      WHERE b.chat_id=?`, chat);
+    if (!raw) {
+      this.seen.set(chat, null);
+      this.appTenants.delete(chat);
+      this.chatConnectors.delete(chat);
+      return undefined;
+    }
+    const { _app_connector_id, _app_owner_tenant, _app_owner_tenants, ...row } = raw;
+    if (_app_connector_id) this.chatConnectors.set(chat, String(_app_connector_id));
+    this.appTenants.set(chat, applicationTenants({ owner_tenant: _app_owner_tenant, owner_tenants: _app_owner_tenants }));
+    this.seen.set(chat, row);
     return row;
   }
   async active(chat: string): Promise<Row | undefined> { const row = await this.get(chat); return row?.enabled ? row : undefined; }
@@ -296,10 +329,16 @@ export class ChannelServiceBindings {
   }
   /** What the group may do: its binding's level. Every change of it is a new binding revision. */
   permissions(binding: Row): RolePermissions { return bindingPermissions(binding); }
-  /** The binding is still the chat's current, enabled binding. Untouched pre-#1249 bindings also respect any disabled legacy role until resaved. */
+  /** The binding is still the chat's current, enabled binding, and at least one grant stays inside its Feishu app's allowed organizations. */
   async assertUsable(binding: Row): Promise<Row> {
     const current = this.usable(binding, await this.get(binding.chat_id));
-    await this.employees.chat(current.chat_id);
+    const chat = await this.employees.chat(current.chat_id);
+    const allowed = applicationTenants(chat.connector);
+    this.appTenants.set(String(current.chat_id), allowed);
+    const grants = this.grants(current);
+    if (allowed.length > 0 && grants.length > 0 && grants.every(g => !g.tenant_id || !allowed.includes(g.tenant_id))) {
+      fail(403, 'channel_service_scope_outside_organization');
+    }
     return current;
   }
   /**
@@ -314,6 +353,11 @@ export class ChannelServiceBindings {
       if (!role?.enabled) return fail(403, 'service_role_unavailable');
       if (role.id === managementAssistant) return fail(403, 'service_role_not_bindable');
     }
+    const allowed = this.allowedApplicationTenants(String(current.chat_id));
+    const grants = this.grants(current);
+    if (allowed.length > 0 && grants.length > 0 && grants.every(g => !g.tenant_id || !allowed.includes(g.tenant_id))) {
+      return fail(403, 'channel_service_scope_outside_organization');
+    }
     return current;
   }
   /** Execution checks the legacy role against its authoritative row before using the binding. */
@@ -325,19 +369,30 @@ export class ChannelServiceBindings {
     if(roleId===managementAssistant)fail(403,'service_role_not_bindable');
   }
   /** Changes whenever what the group may see changes: chat sources, binding (its level, model, prompt or harness included),
-   * or any grantor's authority. Untouched pre-#1249 bindings keep their legacy service_role_id slot so upgrading preserves
-   * their exact authorization fence, chat summaries, assistant computers, own tasks and private memory without disruption. */
+   * any grantor's authority, or grants excluded after the Feishu app's organization allowlist was narrowed (#293).
+   * Expanding the app allowlist never alters existing fences. */
   async fence(chat: string): Promise<string> {
     const binding = await this.get(chat);
     const role = binding ? (binding.service_role_id === groupAssistant ? { id: groupAssistant, enabled: 1 } : serviceRole(this.store, binding.service_role_id)) : undefined;
-    return digest(JSON.stringify({ context: (await channelGet(this.store, 'SELECT context_revision FROM channel_chats WHERE id=?', chat))?.context_revision,
+    const meta = await channelGet(this.store, `SELECT h.context_revision, c.owner_tenant, c.owner_tenants
+      FROM channel_chats h LEFT JOIN channel_connectors c ON c.id=h.connector_id WHERE h.id=?`, chat);
+    const allowed = meta ? applicationTenants(meta) : [];
+    if (binding) this.appTenants.set(chat, allowed);
+    const grants = binding ? this.grants(binding) : [];
+    const blockedGrants = allowed.length > 0
+      ? grants.filter(g => !g.tenant_id || !allowed.includes(g.tenant_id)).map(g => g.id)
+      : [];
+    return digest(JSON.stringify({ context: meta?.context_revision,
       binding: binding ? [binding.id, binding.revision, binding.enabled, revision(this.store, binding.principal_id)] : null,
       role: role ? [role.id, role.enabled, fencePermissions(binding!)] : null,
-      grants: binding ? this.grants(binding).map(g => [g.id, revision(this.store, String(g.grantor_id))]) : [] }));
+      grants: grants.map(g => [g.id, revision(this.store, String(g.grantor_id))]),
+      ...(blockedGrants.length ? { blocked_grants: blockedGrants } : {}) }));
   }
-  /** Projects inside the binding's grants, split by whether each grantor still holds config.write and the capability there. */
-  reach(binding: Row, capabilities = ['tasks.read']): { projects: Reachable[]; paused: (Reachable & { grantor_id: string })[] } {
-    const grantors = new Map<string, ActorContext | null>(), projects: Reachable[] = [], paused: (Reachable & { grantor_id: string })[] = [], seen = new Set<string>();
+  /** Projects inside the binding's grants, split by whether they stay inside the Feishu app's allowed organizations and
+   * whether each grantor still holds config.write and the capability there. */
+  reach(binding: Row, capabilities = ['tasks.read']): { projects: Reachable[]; paused: (Reachable & { grantor_id: string; reason?: 'grantor' | 'application_scope' })[]; outside_application: Reachable[] } {
+    const grantors = new Map<string, ActorContext | null>(), projects: Reachable[] = [], paused: (Reachable & { grantor_id: string; reason?: 'grantor' | 'application_scope' })[] = [], outside_application: Reachable[] = [], seen = new Set<string>();
+    const allowedTenants = this.allowedApplicationTenants(String(binding.chat_id));
     const grantor = (id: string) => {
       if (!grantors.has(id)) { try { grantors.set(id, resolvePrincipalActor(this.store, id, null, undefined, 'service')); } catch (error) { if (!terminal(error)) throw error; grantors.set(id, null); } }
       return grantors.get(id)!;
@@ -347,12 +402,19 @@ export class ChannelServiceBindings {
       const candidates = this.store.directory.projects().filter(p => p.tenant_id === g.tenant_id && (g.scope === 'tenant' || p.id === g.project_id));
       for (const p of candidates) {
         if (seen.has(p.id)) continue; seen.add(p.id);
-        const actor = grantor(String(g.grantor_id)), project = { id: p.id, full_name: p.full_name, private: p.private, enabled: p.enabled };
+        const project = { id: p.id, full_name: p.full_name, private: p.private, enabled: p.enabled };
+        // Fail-closed: if the Feishu app's organization allowlist was shrunk to exclude this project's tenant, block it immediately.
+        if (allowedTenants.length > 0 && (!p.tenant_id || !allowedTenants.includes(p.tenant_id))) {
+          outside_application.push(project);
+          paused.push({ ...project, grantor_id: String(g.grantor_id), reason: 'application_scope' });
+          continue;
+        }
+        const actor = grantor(String(g.grantor_id));
         // A paused project names the grantor whose authority no longer covers it, for the group's explanation (#846).
         if (actor && allows(actor, p.id, capabilities)) projects.push(project); else paused.push({ ...project, grantor_id: String(g.grantor_id) });
       }
     }
-    return { projects, paused };
+    return { projects, paused, outside_application };
   }
   /** Verified key-only SSH hosts currently authorized for this group binding: requires enabled + ssh_enabled + explicit allowlist + live grantor config.write reach. */
   sshTargets(binding: Row, reachableProjects?: Reachable[]): ResolvedAssistantSshTarget[] {
@@ -373,9 +435,11 @@ export class ChannelServiceBindings {
     const wanted = repository.trim().toLowerCase();
     return this.reach(binding, capabilities).projects.find(p => p.full_name.toLowerCase() === wanted || p.id === repository.trim()) ?? null;
   }
-  /** One project's check without listing the whole scope: its covering grant, and that grantor's current authority there. */
+  /** One project's check without listing the whole scope: connector allowlist, covering grant, and grantor's current authority. */
   reachable(binding: Row, project: string, capabilities: string[]): boolean {
     const tenant = this.store.directory.project(project)?.tenant_id;
+    const allowedTenants = this.allowedApplicationTenants(String(binding.chat_id));
+    if (allowedTenants.length > 0 && (!tenant || !allowedTenants.includes(tenant))) return false;
     const grants = tenant ? this.grants(binding).filter(g => g.tenant_id === tenant) : [];
     const covering = grants.find(g => g.scope === 'project' && g.project_id === project) ?? grants.find(g => g.scope === 'tenant');
     if (!covering) return false;
@@ -465,8 +529,16 @@ export class ChannelServiceBindings {
     const tenants = [...new Set(this.grants(binding).map(g => g.tenant_id as string))];
     return tenants.length > 0 && tenants.every(tenant => permitted(() => authorize(actor, 'config.write', { tenant_id: tenant })));
   }
+  /** A confined actor (from an org/multi-org Feishu private chat) may only act on bindings whose scope stays inside its allowlist. */
+  private withinConfinement(actor: ActorContext, binding: Row): boolean {
+    const confined = confinedTenants(actor);
+    if (!confined) return true;
+    const grants = this.grants(binding);
+    return grants.length > 0 && grants.every(g => g.tenant_id !== null && confined.includes(g.tenant_id));
+  }
   /** Who may change or disable a binding: its owner or someone who governs it. Admins of other repositories may not (#424). */
   private manageable(actor: ActorContext, binding: Row): boolean {
+    if (!this.withinConfinement(actor, binding)) return false;
     return binding.owner_id === actor.principal_id || this.governs(actor, binding);
   }
   /** Whether the actor may manage a group's current binding (owner or governor, #424), for example to stop its running answer. */
@@ -543,9 +615,10 @@ export class ChannelServiceBindings {
   }
   private async scopeInput(actor: ActorContext, value: unknown, chat: Row): Promise<{ kind: string; rows: { tenant_id: string; project_id: string | null }[] }> {
     const scope = object(value);
-    // A group reached through an organization's app stays inside that organization: the app's owner reads every message (#424).
-    const application = String((await channelGet(this.store, 'SELECT owner_tenant FROM channel_connectors WHERE id=?', chat.connector_id))?.owner_tenant ?? '');
-    const inside = (tenant: string) => { if (application && tenant !== application) fail(403, 'channel_service_scope_outside_organization', 'scope'); };
+    // A group reached through an organization/multi-organization app stays inside those organizations (#424, #293).
+    const connectorRow = await channelGet(this.store, 'SELECT owner_tenant,owner_tenants FROM channel_connectors WHERE id=?', chat.connector_id);
+    const allowedTenants = applicationTenants(connectorRow);
+    const inside = (tenant: string) => { if (allowedTenants.length > 0 && !allowedTenants.includes(tenant)) fail(403, 'channel_service_scope_outside_organization', 'scope'); };
     if (scope.kind === 'organization') {
       fields(scope, ['kind', 'organization']);
       const tenant = this.store.directory.tenant(text(scope.organization, 200));
@@ -807,27 +880,41 @@ export class ChannelServiceBindings {
   }
   async view(binding: Row): Promise<Json> {
     const grants = this.grants(binding);
+    const organization = grants.find(g => g.scope === 'tenant');
+    const chat = await channelGet(this.store, 'SELECT h.chat_id,h.connector_id,c.app_name,c.owner_tenant,c.owner_tenants FROM channel_chats h LEFT JOIN channel_connectors c ON c.id=h.connector_id WHERE h.id=?', binding.chat_id);
+    const appTenants = chat ? applicationTenants(chat) : [];
+    if (chat?.connector_id) this.chatConnectors.set(String(binding.chat_id), String(chat.connector_id));
+    this.appTenants.set(String(binding.chat_id), appTenants);
     let state = binding.enabled ? 'active' : 'disabled', error: string | null = null;
     if (binding.enabled) try { await this.assertUsable(binding); } catch (e) { if (!terminal(e)) throw e; state = 'paused'; error = (e as HttpError).code; }
     const permissions = this.permissions(binding), tier = githubWriteTier(permissions, 'assistant');
-    const reach = binding.enabled ? this.reach(binding) : { projects: [], paused: [] };
-    if (state === 'active' && !reach.projects.length) { state = 'paused'; error = 'channel_service_scope_paused'; }
+    const reach = binding.enabled ? this.reach(binding) : { projects: [], paused: [], outside_application: [] };
+    const outsideNames = reach.outside_application.map(p => p.full_name);
+    if (!outsideNames.length && binding.enabled && appTenants.length > 0) {
+      for (const g of grants) {
+        if (g.scope === 'tenant' && g.tenant_id && !appTenants.includes(g.tenant_id)) {
+          outsideNames.push(`组织 ${tenantName(this.store, String(g.tenant_id))}`);
+        }
+      }
+    }
+    if (state === 'active' && !reach.projects.length) { state = 'paused'; error = outsideNames.length ? 'channel_service_scope_outside_organization' : 'channel_service_scope_paused'; }
     const ceilings = await projectCeilings(this.store, reach.projects.map(p => String(p.id)));
     const modelRow = binding.model_id ? modelCatalog(this.store).model(String(binding.model_id)) : undefined;
     // A model no longer authorized to a project in scope stops the group's answers until someone changes the model or scope.
     const gaps = binding.enabled && binding.model_id ? modelGaps(this.store, binding.model_id, scopeProjects(this.store, binding.principal_id)).map(p => p.full_name) : [];
     if (state === 'active' && gaps.length) { state = 'paused'; error = 'channel_service_model_unavailable'; }
-    const organization = grants.find(g => g.scope === 'tenant'), chat = (await channelGet(this.store, 'SELECT h.chat_id,c.app_name,c.owner_tenant FROM channel_chats h LEFT JOIN channel_connectors c ON c.id=h.connector_id WHERE h.id=?', binding.chat_id));
     const username = (principal: string) => this.store.directory.user(principal)?.username ?? null;
     const storedSshIds = parseStoredSshTargetIds(binding.ssh_target_ids);
-    const sshReach = binding.enabled ? this.reach(binding, ['config.write']) : { projects: [], paused: [] };
+    const sshReach = binding.enabled ? this.reach(binding, ['config.write']) : { projects: [], paused: [], outside_application: [] };
     const activeSshTargets = binding.enabled && binding.ssh_enabled ? this.sshTargets(binding, sshReach.projects) : [];
     const checkScopeIds = binding.enabled ? sshReach.projects.map(p => p.id) : scopeProjects(this.store, binding.principal_id);
     const validStoredSshIds = storedSshIds.length && checkScopeIds.length
       ? new Set(resolveAssistantSshTargets(this.store, { projectIds: checkScopeIds, includeAllGlobal: false, allowIds: storedSshIds }).map(entry => String(entry.row.id)))
       : new Set<string>();
     const sshUnavailableCount = storedSshIds.filter(id => !validStoredSshIds.has(id)).length;
-    return { id: binding.id, chat_id: binding.chat_id, chat: { id: binding.chat_id, chat_id: chat?.chat_id ?? null, organization: chat?.owner_tenant || null, ...await chatProfile(this.store, binding.chat_id) },
+    const profile = await chatProfile(this.store, binding.chat_id);
+    return { id: binding.id, chat_id: binding.chat_id, chat: { ...profile, id: binding.chat_id, chat_id: chat?.chat_id ?? null,
+      organization: appTenants.length === 1 ? appTenants[0]! : null, organizations: appTenants },
       model_id: binding.model_id ?? null,
       model: modelRow ? { id: modelRow.id, provider_name: modelRow.provider_name ?? null, model_name: modelRow.model_name, api_url: modelRow.api_url, key_configured: !!modelRow.api_key, project_id: modelRow.repository_id ?? null } : null,
       prompt: String(binding.prompt ?? ''),
@@ -852,7 +939,8 @@ export class ChannelServiceBindings {
       participation: binding.participation, enabled: !!binding.enabled, revision: binding.revision, migrated: binding.migrated_from === 'channel_employee',
       owner: username(binding.owner_id), configured_by: username(binding.configured_by),
       state, error, reachable: reach.projects.map(p => p.full_name), reachable_projects: reach.projects.map(p => ({ id: p.id, full_name: p.full_name,
-        github_write: groupRepositoryTier(permissions, ceilings.get(String(p.id))!) })), paused: reach.paused.map(p => p.full_name), created_at: binding.created_at, updated_at: binding.updated_at };
+        github_write: groupRepositoryTier(permissions, ceilings.get(String(p.id))!) })), paused: reach.paused.map(p => p.full_name),
+      outside_application: outsideNames, created_at: binding.created_at, updated_at: binding.updated_at };
   }
   async list(actor: ActorContext): Promise<Json> {
     assertCurrent(actor);
@@ -952,10 +1040,10 @@ export class ChannelServiceBindings {
       if (single) return single;
       rows = await channelAll(this.store, 'SELECT id FROM channel_chats WHERE id=?', only);
     } else {
-      const connectors = (await channelAll(this.store, "SELECT id,owner_tenant,app_id FROM channel_connectors WHERE provider='feishu' AND enabled=1"))
-        .filter(c => bound.has(c.id + ':' + c.app_id)).map(c => ({ id: c.id, owner_tenant: c.owner_tenant }));
+      const connectors = (await channelAll(this.store, "SELECT id,owner_tenant,owner_tenants,app_id FROM channel_connectors WHERE provider='feishu' AND enabled=1"))
+        .filter(c => bound.has(c.id + ':' + c.app_id)).map(c => ({ id: c.id, tenants: applicationTenants(c) }));
       if (!connectors.length) return { chats: [], errors: [], status: 'binding_required', next_after: null };
-      const eligible = connectors.filter(c => c.owner_tenant ? tenants.includes(c.owner_tenant) : tenants.length > 0);
+      const eligible = connectors.filter(c => c.tenants.length > 0 ? c.tenants.some(t => tenants.includes(t)) : tenants.length > 0);
       if (!eligible.length) return { chats: [], errors: [], status: 'scope_required', next_after: null };
       rows = await channelAll(this.store, `SELECT h.id FROM channel_chats h JOIN channel_connectors c ON c.id=h.connector_id
       WHERE h.id>? AND h.connector_id =ANY(?::text[]) AND h.chat_type='group' AND h.state='active'
@@ -1007,8 +1095,11 @@ export class ChannelServiceBindings {
           if (error.code !== 'channel_employee_member_required') errors.add(error.code);
           continue;
         }
-        chats.push({ id: chat.id, chat_id: chat.chat_id, organization: chat.connector.owner_tenant || null,
-          ...await chatProfile(this.store, chat.id), display_name: name, can_refresh_name: false });
+        const appTenants = applicationTenants(chat.connector);
+        const profile = await chatProfile(this.store, chat.id);
+        chats.push({ ...profile, id: chat.id, chat_id: chat.chat_id,
+          organization: appTenants.length === 1 ? appTenants[0]! : null, organizations: appTenants,
+          display_name: name, can_refresh_name: false });
       }
       const next = only === undefined && rows.length > page.length ? this.store.secrets.seal({ after: page.at(-1)!.id }, cursorPurpose) : null;
       return { chats, errors: [...errors], status: 'checked', next_after: next };
@@ -1025,15 +1116,17 @@ export class ChannelServiceBindings {
     if (chat.chat_type !== 'group') fail(400, 'channel_service_binding_group_required');
     if (chat.state !== 'active') fail(409, 'channel_employee_source_inactive');
     if (await this.get(id)) fail(409, 'channel_service_binding_exists');
-    const connector = await channelGet(this.store, 'SELECT id,app_id,app_name,tenant_name,owner_tenant,enabled FROM channel_connectors WHERE id=? AND enabled=1', chat.connector_id) ?? fail(409, 'channel_employee_source_inactive');
+    const connector = await channelGet(this.store, 'SELECT id,app_id,app_name,tenant_name,owner_tenant,owner_tenants,enabled FROM channel_connectors WHERE id=? AND enabled=1', chat.connector_id) ?? fail(409, 'channel_employee_source_inactive');
+    const appTenants = applicationTenants(connector);
+    const appOrgNames = applicationOrganizationsView(this.store, connector).map(o => o.name);
     const isBound = bound.has(`${connector.id}:${connector.app_id}`);
     if (!isBound) {
       if (!applicationVisible(this.store, actor.principal_id, connector)) fail(403, 'external_binding_required');
       const proof = await githubProof(this.store, actor.principal_id);
       let hasOrgProjects = true;
-      if (connector.owner_tenant) {
+      if (appTenants.length > 0) {
         try {
-          const confined = confineActor(resolvePrincipalActor(this.store, actor.principal_id, null, undefined, 'web'), String(connector.owner_tenant));
+          const confined = confineActor(resolvePrincipalActor(this.store, actor.principal_id, null, undefined, 'web'), appTenants);
           hasOrgProjects = effectiveRepositories(this.store, confined).length > 0;
         } catch { hasOrgProjects = false; }
       }
@@ -1044,14 +1137,15 @@ export class ChannelServiceBindings {
           app_id: String(connector.app_id),
           app_name: String(connector.app_name || ''),
           tenant_name: String(connector.tenant_name || ''),
-          organization: connector.owner_tenant ? tenantName(this.store, String(connector.owner_tenant)) : null,
+          organization: appOrgNames.length ? appOrgNames.join('、') : null,
+          organizations: appOrgNames,
           has_org_projects: hasOrgProjects,
           github_proof_state: proof?.state ?? null,
           chat_url: 'https://applink.feishu.cn/client/bot/open?appId=' + encodeURIComponent(String(connector.app_id)),
         },
       };
     }
-    const hasScope = connector.owner_tenant ? tenants.includes(String(connector.owner_tenant)) : tenants.length > 0;
+    const hasScope = appTenants.length > 0 ? appTenants.some(t => tenants.includes(t)) : tenants.length > 0;
     if (!hasScope) fail(403, 'capability_forbidden');
     return null;
   }

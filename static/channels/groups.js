@@ -141,6 +141,10 @@ function buildGroupBindingEditor(data, { targetChatId = null, onClose = () => { 
   chat.addEventListener('change', showProfile);
 
   // Repository / Organization scope controls
+  const outsideAppWarning = element('p', '', 'endpoint-warning');
+  outsideAppWarning.dataset.testid = 'group-scope-outside-app-warning';
+  outsideAppWarning.hidden = true;
+  form.append(outsideAppWarning);
   const scope = element('fieldset', '', 'role-choices'); scope.append(element('legend', '仓库与组织权限范围'));
   const kind = name => { const control = document.createElement('input'); control.type = 'radio'; control.name = 'binding_scope'; control.value = name; return control; };
   const repositoriesKind = kind('repositories'), organizationKind = kind('organization');
@@ -165,7 +169,7 @@ function buildGroupBindingEditor(data, { targetChatId = null, onClose = () => { 
   const updateRepoCounter = () => {
     const allowed = [...boxes.values()].filter(control => control.closest('label').dataset.orgHidden !== '1');
     const checked = allowed.filter(control => control.checked);
-    repoCounter.textContent = allowed.length ? `已勾选 ${checked.length} / ${allowed.length} 个你有配置权限的仓库` : '当前群所属组织下暂无可配置仓库';
+    repoCounter.textContent = allowed.length ? `已勾选 ${checked.length} / ${allowed.length} 个你有配置权限的仓库` : '当前群所属应用允许的组织下暂无可配置仓库';
     updateModelOptions();
     updateSshTargets();
   };
@@ -642,18 +646,30 @@ function buildGroupBindingEditor(data, { targetChatId = null, onClose = () => { 
   const fill = () => {
     // A browser's select starts on its first option; the fallback keeps the same view when a test DOM has no value.
     const selectedId = chat.value || chats.keys().next().value;
-    const current = data.bindings.find(b => b.chat_id === selectedId), selected = profiles.get(selectedId), organizationOnly = selected?.organization || null;
+    const current = data.bindings.find(b => b.chat_id === selectedId), selected = profiles.get(selectedId);
+    const allowedOrgs = Array.isArray(selected?.organizations) && selected.organizations.length
+      ? selected.organizations
+      : (selected?.organization ? [selected.organization] : []);
+    const isOrgRestricted = allowedOrgs.length > 0;
     expected = current?.revision || 0;
     editorTitle.textContent = current ? `配置群聊助手 · ${channelChatName(current.chat)}`
       : selected?.display_name ? `创建群绑定 · ${selected.display_name}` : '创建群绑定';
+    if (current?.outside_application?.length) {
+      outsideAppWarning.textContent = `注意：本群原绑定的 ${current.outside_application.join('、')} 已超出当前飞书应用允许的组织范围${selected?.organization_name ? `（${selected.organization_name}）` : ''}，已实时阻断/暂停。请在下方调整仓库或组织范围后重新保存。`;
+      outsideAppWarning.hidden = false;
+    } else {
+      outsideAppWarning.textContent = '';
+      outsideAppWarning.hidden = true;
+    }
     for (const [id, control] of boxes) {
-      const hidden = !!organizationOnly && projectOrganization.get(id) !== organizationOnly;
+      const hidden = isOrgRestricted && !allowedOrgs.includes(projectOrganization.get(id));
       control.closest('label').dataset.orgHidden = hidden ? '1' : '0';
       if (hidden) control.checked = false;
     }
-    for (const option of organization.options) option.disabled = !!organizationOnly && option.value !== organizationOnly;
-    if (organizationOnly && [...organization.options].some(o => o.value === organizationOnly)) organization.value = organizationOnly;
-    organizationKind.disabled = !data.organizations.some(o => !organizationOnly || o.id === organizationOnly);
+    for (const option of organization.options) option.disabled = isOrgRestricted && !allowedOrgs.includes(option.value);
+    const firstAllowedOrg = [...organization.options].find(o => !o.disabled);
+    if (isOrgRestricted && firstAllowedOrg && !allowedOrgs.includes(organization.value)) organization.value = firstAllowedOrg.value;
+    organizationKind.disabled = !data.organizations.some(o => !isOrgRestricted || allowedOrgs.includes(o.id));
     const locked = !!current && !current.can_manage;
     sshLocked = locked;
     ownership.textContent = locked ? `这个群的助手由 ${current.owner || '原负责人'} 负责；只有负责人、所属组织的管理员和超级管理员可以修改。` : current?.owner ? '负责人：' + current.owner : '';
@@ -685,9 +701,13 @@ function buildGroupBindingEditor(data, { targetChatId = null, onClose = () => { 
       ? '当前跟随默认群聊技能；调整勾选后保存为本群自定义。'
       : '当前使用本群自定义技能配置。';
     const org = current?.enabled && current.scope.organization;
-    organizationKind.checked = !!org && !organizationKind.disabled; repositoriesKind.checked = !organizationKind.checked;
-    if (org) organization.value = org.id;
-    for (const [id, control] of boxes) control.checked = !!current?.enabled && current.scope.repositories.some(r => r.id === id);
+    const orgStillAllowed = !!org && (!isOrgRestricted || allowedOrgs.includes(org.id));
+    organizationKind.checked = orgStillAllowed && !organizationKind.disabled; repositoriesKind.checked = !organizationKind.checked;
+    if (orgStillAllowed) organization.value = org.id;
+    for (const [id, control] of boxes) {
+      const hidden = control.closest('label').dataset.orgHidden === '1';
+      control.checked = !hidden && !!current?.enabled && current.scope.repositories.some(r => r.id === id);
+    }
     refreshCopySources();
     showProfile(); applyRepoVisibility(); showScope();
     updateModelOptions({ autoSelectDefault: !current });
@@ -775,6 +795,8 @@ function buildGroupBindingsList(data) {
     const profileDetails = element('details', '', 'feishu-chat-profile-fold');
     profileDetails.append(element('summary', '群与应用信息'), channelProfileDetails(b.chat, () => { groupName.textContent = channelChatName(b.chat); }));
 
+    const outsideApp = Array.isArray(b.outside_application) ? b.outside_application : [];
+    const grantorPaused = (b.paused || []).filter(name => !outsideApp.includes(name));
     info.append(
       titleWrap,
       note('项目范围：' + scopeText + (b.scope.organization && b.enabled ? `（可达 ${b.reachable.length} 个仓库）` : '')),
@@ -784,7 +806,8 @@ function buildGroupBindingsList(data) {
       ...(b.usage?.requests && typeof serviceUsageText === 'function' ? [note('累计用量：' + serviceUsageText(b.usage))] : []),
       note(ownerLine),
       profileDetails,
-      ...(b.paused.length ? [note('暂停的仓库（配置人权限已变化）：' + b.paused.join('、'))] : []),
+      ...(outsideApp.length ? [element('p', '超出飞书应用允许组织范围（已阻断/暂停，请点击「配置群聊助手」调整范围）：' + outsideApp.join('、'), 'feishu-binding-warning')] : []),
+      ...(grantorPaused.length ? [note('暂停的仓库（配置人权限已变化）：' + grantorPaused.join('、'))] : []),
       ...(b.model_gaps?.length ? [note('所选模型没有授权给：' + b.model_gaps.join('、') + '。本群暂停回答，请点击「配置群聊助手」换一个对范围内每个项目都可用的模型或调整范围。')] : []),
       ...(b.migrated ? [note('由旧群员工自动迁移。')] : []),
       ...(b.error ? [note(employeeError(b.error))] : []),

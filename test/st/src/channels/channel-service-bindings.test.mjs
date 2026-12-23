@@ -1517,3 +1517,65 @@ test('a group turn paused for an update continues as the same turn and answers o
   assert.deepEqual((await channelAll(f.h.store, 'SELECT id,state FROM channel_service_turns')).map(r => [r.id, r.state]), [[turn.id, 'completed']], 'the same turn continued');
   assert.equal(f.wire.sent.filter(s => JSON.stringify(s.content).includes('admin-fixture-102')).length, 1, 'answered once');
 });
+
+test('expanding Feishu app scope preserves group bindings losslessly; shrinking enforces fail-closed blocking across runtime, destinations and configure (#293)', async t => {
+  const f = await fixture(t), { h, admin, a, chat, service } = f;
+  await repository(admin, a.id, '301');
+  await seedTable(h.store, "UPDATE repositories SET full_name='third-fixture/admin-fixture-301',owner_id='30' WHERE id='301'");
+  await seedTable(h.store, "UPDATE installed_repositories SET full_name='third-fixture/admin-fixture-301',owner_id='30',owner_login='third-fixture' WHERE repository_id='301'");
+
+  // Start with a single-org app [10] and bind group to repo 101 + create a group schedule.
+  assert.equal((await admin('/api/channels/connectors/' + f.id, 'PATCH', { owner_tenants: ['github.com:10'], expected_revision: 1 })).status, 200);
+  const initialBound = await f.bind({ scope: { kind: 'repositories', repositories: ['101'] } });
+  assert.equal(initialBound.status, 200, JSON.stringify(initialBound.value));
+  const timer = await admin('/api/channels/chats/' + chat.id + '/schedules', 'POST', {
+    name: '扩缩范围保留巡检', prompt: '汇总仓库状态', timezone: 'Asia/Shanghai', cron: '0 9 * * *', enabled: true,
+  });
+  assert.equal(timer.status, 201, JSON.stringify(timer.value));
+  const fenceBeforeExpand = await service.serviceBindings.fence(chat.id);
+
+  // 1) Lossless expansion: [10] -> [10, 20] keeps fence identical, preserves binding & schedule, and unlocks repo 201 (while still rejecting 301).
+  assert.equal((await admin('/api/channels/connectors/' + f.id, 'PATCH', { owner_tenants: ['github.com:10', 'github.com:20'], expected_revision: 2 })).status, 200);
+  assert.equal(await service.serviceBindings.fence(chat.id), fenceBeforeExpand, 'expanding app scope must not invalidate existing group fences');
+  assert.equal((await channelGet(h.store, 'SELECT state FROM channel_schedules WHERE id=?', timer.value.schedule.id)).state, 'active');
+  assert.equal((await f.bind({ scope: { kind: 'repositories', repositories: ['101', '301'] }, expected_revision: 1 })).value.error, 'channel_service_scope_outside_organization');
+  const widened = await f.bind({ scope: { kind: 'repositories', repositories: ['101', '201'] }, expected_revision: 1 });
+  assert.equal(widened.status, 200, JSON.stringify(widened.value));
+  assert.deepEqual(widened.value.reachable, [repo(101), repo(201)]);
+  assert.deepEqual(widened.value.chat.organizations, ['github.com:10', 'github.com:20']);
+  const fenceWide = await service.serviceBindings.fence(chat.id);
+
+  // 2) Partial shrink: [10, 20] -> [10] changes fence immediately, blocks repo 201 fail-closed while keeping repo 101 reachable, and surfaces outside_application.
+  assert.equal((await admin('/api/channels/connectors/' + f.id, 'PATCH', { owner_tenants: ['github.com:10'], expected_revision: 3 })).status, 200);
+  assert.notEqual(await service.serviceBindings.fence(chat.id), fenceWide, 'shrinking app scope must invalidate group fence immediately');
+  const bindingAfterPartial = await service.serviceBindings.get(chat.id);
+  const partialReach = service.serviceBindings.reach(bindingAfterPartial);
+  assert.deepEqual(partialReach.projects.map(p => p.id), ['101']);
+  assert.deepEqual(partialReach.outside_application.map(p => p.id), ['201']);
+  assert.equal(service.serviceBindings.reachable(bindingAfterPartial, '101', ['tasks.read']), true);
+  assert.equal(service.serviceBindings.reachable(bindingAfterPartial, '201', ['tasks.read']), false);
+  const groupEvent = service.adapter(service.connector(f.id)).normalize(groupMessage('check destination'));
+  await service.groupDestination(groupEvent, '101');
+  await assert.rejects(service.groupDestination(groupEvent, '201'), { code: 'channel_service_scope_paused' });
+  const listedPartial = (await admin('/api/channels/service-bindings')).value.bindings.find(b => b.chat_id === chat.id);
+  assert.equal(listedPartial.state, 'active');
+  assert.deepEqual(listedPartial.reachable, [repo(101)]);
+  assert.deepEqual(listedPartial.outside_application, [repo(201)]);
+  assert.equal((await f.bind({ scope: { kind: 'repositories', repositories: ['101', '201'] }, expected_revision: 2 })).value.error, 'channel_service_scope_outside_organization');
+
+  // 3) Full shrink: shrink to [30] so ALL bound repos [101, 201] fall outside the app allowlist -> assertUsable fails closed, group shows paused & direct @ receives clear notice without model calls.
+  assert.equal((await admin('/api/channels/connectors/' + f.id, 'PATCH', { owner_tenants: ['github.com:30'], expected_revision: 4 })).status, 200);
+  const bindingAfterFull = await service.serviceBindings.get(chat.id);
+  await assert.rejects(service.serviceBindings.assertUsable(bindingAfterFull), { code: 'channel_service_scope_outside_organization' });
+  const listedFull = (await admin('/api/channels/service-bindings')).value.bindings.find(b => b.chat_id === chat.id);
+  assert.equal(listedFull.state, 'paused');
+  assert.equal(listedFull.error, 'channel_service_scope_outside_organization');
+  assert.deepEqual(listedFull.reachable, []);
+  assert.deepEqual(listedFull.outside_application, [repo(101), repo(201)]);
+  const requestsBefore = f.requests.length;
+  const blockedMention = await done(f, await post(h, f.id, groupMessage('帮我查一下 101 仓库的 PR')));
+  assert.equal(blockedMention.state, 'completed');
+  assert.equal(f.requests.length, requestsBefore, 'a shrunk-out group must not invoke the model');
+  const notice = await until(() => f.wire.sent.find(s => JSON.stringify(s.content).includes('飞书应用允许的组织范围')));
+  assert.ok(notice);
+});

@@ -4,7 +4,14 @@ const feishuWizardSteps = ['应用与凭据', '订阅事件与发布', '完成�
 const feishuBase = () => '#/settings/feishu';
 const feishuWizardAddress = (id = 'new', step = 0) => id === 'new' ? `${feishuBase()}/new/${step}` : `${feishuBase()}/${id}/setup/${step}`;
 const feishuDetailAddress = id => `${feishuBase()}/${id}`;
-const feishuOwner = c => c.owner ? `组织 ${c.owner.name} 的应用${c.creator ? ' · 创建人 ' + c.creator : ''}` : '全平台共用';
+const feishuOwnersList = c => Array.isArray(c.owners) && c.owners.length ? c.owners : (c.owner ? [c.owner] : []);
+const feishuOwnerTenants = c => Array.isArray(c.owner_tenants) ? [...c.owner_tenants] : feishuOwnersList(c).map(o => o.id);
+const feishuOwner = c => {
+  const owners = feishuOwnersList(c);
+  if (!owners.length) return '全平台共用';
+  if (owners.length === 1) return `组织 ${owners[0].name} 的应用${c.creator ? ' · 创建人 ' + c.creator : ''}`;
+  return `指定组织（${owners.map(o => o.name).join('、')}）的应用${c.creator ? ' · 创建人 ' + c.creator : ''}`;
+};
 const feishuTransportText = c => c.application_type === 'saas' ? 'SaaS / 商店应用 · HTTP 回调' : c.transport === 'http' ? '企业自建 · HTTP 回调' : '企业自建 · SDK 长连接';
 
 function feishuBadge(text, variant = '') {
@@ -38,8 +45,118 @@ function readFeishuDraft() {
 function writeFeishuDraft(draft) {
   try {
     if (!draft) sessionStorage.removeItem(feishuDraftKey());
-    else sessionStorage.setItem(feishuDraftKey(), JSON.stringify({ owner: draft.owner, application_type: draft.application_type, transport: draft.transport }));
+    else sessionStorage.setItem(feishuDraftKey(), JSON.stringify({
+      owner: draft.owner,
+      owner_mode: draft.owner_mode,
+      owner_tenants: Array.isArray(draft.owner_tenants) ? draft.owner_tenants : [],
+      application_type: draft.application_type,
+      transport: draft.transport,
+    }));
   } catch {}
+}
+
+/**
+ * Super-admin scope picker supporting platform-wide (`[]`) or multi-organization allowlist (`string[]`).
+ * Reused in both the creation wizard and the in-place detail editor.
+ */
+function buildSuperAdminFeishuScopeControl(form, organizations, { initialTenants = [], existingTenants = null, onChange = () => {} } = {}) {
+  const catalog = new Map();
+  for (const o of organizations || []) catalog.set(o.id, o.name);
+  const orgList = [...catalog].map(([id, name]) => ({ id, name }));
+  const initial = [...new Set(initialTenants.filter(Boolean))].sort();
+  const baseline = existingTenants === null ? null : [...new Set(existingTenants.filter(Boolean))].sort();
+
+  const modeOptions = [['', '全平台共用（所有用户可见）']];
+  if (orgList.length) modeOptions.push(['orgs', '指定组织（可多选白名单）']);
+  const initialMode = initial.length && orgList.length ? 'orgs' : '';
+  const modeSelect = channelSelect(form, '应用所属', 'owner_scope_mode', modeOptions, initialMode);
+
+  const picker = element('fieldset', '', 'role-choices feishu-org-scope-picker');
+  picker.dataset.testid = 'feishu-org-scope-picker';
+  picker.append(element('legend', '允许使用的组织白名单'));
+  const counter = note('');
+  const toolbar = element('div', '', 'actions');
+  const grid = element('div', '', 'role-choices feishu-repo-grid');
+  grid.setAttribute('aria-label', '选择允许使用此飞书应用的组织');
+  const boxes = new Map();
+  for (const org of orgList) {
+    const wrap = checkbox('owner_tenants:' + org.id, initial.includes(org.id), org.name);
+    const ctrl = wrap.querySelector('input');
+    ctrl.dataset.ownerTenant = org.id;
+    boxes.set(org.id, ctrl);
+    grid.append(wrap);
+  }
+  if (orgList.length > 1) {
+    toolbar.append(
+      button('全选组织', () => { for (const ctrl of boxes.values()) ctrl.checked = true; sync(); }, 'quiet'),
+      button('清空勾选', () => { for (const ctrl of boxes.values()) ctrl.checked = false; sync(); }, 'quiet'),
+    );
+  }
+  if (toolbar.childElementCount) picker.append(toolbar);
+  picker.append(counter, grid);
+  form.append(picker);
+
+  const impact = element('p', '', 'endpoint-warning');
+  impact.setAttribute('role', 'status');
+  impact.dataset.testid = 'feishu-scope-impact';
+  impact.hidden = true;
+  form.append(impact);
+
+  const selectedTenants = () => modeSelect.value === 'orgs'
+    ? [...boxes].filter(([, ctrl]) => ctrl.checked).map(([id]) => id).sort()
+    : [];
+  let baselineTenants = baseline;
+  const nameOf = id => catalog.get(id) || id;
+
+  const sync = () => {
+    const isOrgs = modeSelect.value === 'orgs';
+    picker.hidden = !isOrgs;
+    const chosen = selectedTenants();
+    if (isOrgs) {
+      if (!chosen.length) counter.textContent = '请至少勾选一个组织，或将上方「应用所属」切换为「全平台共用」。';
+      else if (chosen.length === 1) counter.textContent = `已勾选 1 / ${orgList.length} 个组织（单组织应用由该组织管理员、创建人与超级管理员管理）。`;
+      else counter.textContent = `已勾选 ${chosen.length} / ${orgList.length} 个组织（多组织白名单应用仅超级管理员可管理）。`;
+    }
+    if (baselineTenants !== null) {
+      const same = JSON.stringify(chosen) === JSON.stringify(baselineTenants);
+      const invalidEmpty = isOrgs && !chosen.length;
+      if (same || invalidEmpty) {
+        impact.hidden = true;
+        impact.textContent = '';
+      } else {
+        const shrinkingFromPlatform = baselineTenants.length === 0 && chosen.length > 0;
+        const removed = baselineTenants.length > 0 && chosen.length > 0
+          ? baselineTenants.filter(id => !chosen.includes(id))
+          : [];
+        if (shrinkingFromPlatform) {
+          impact.className = 'endpoint-warning';
+          impact.textContent = '影响提示：将范围从「全平台共用」缩小为指定组织白名单后，白名单外的组织将无法继续使用此应用；已有群绑定中超出新范围的仓库会实时阻断或标为暂停，私聊会话将按新范围自动重建。';
+          impact.hidden = false;
+        } else if (removed.length) {
+          impact.className = 'endpoint-warning';
+          impact.textContent = `影响提示：移出组织（${removed.map(nameOf).join('、')}）属于缩小范围。移出后，这些组织的成员将不再看到此应用，已有群绑定中属于被移出组织的仓库会实时阻断或标为暂停，私聊会话将按新范围自动重建。`;
+          impact.hidden = false;
+        } else {
+          impact.className = 'muted';
+          impact.textContent = '影响提示：扩大范围不会中断现有群绑定、群定时任务、事件订阅、历史聊天记录或个人飞书绑定；保存后维护人即可在群配置页追加新范围的仓库或组织。';
+          impact.hidden = false;
+        }
+      }
+    }
+    onChange({ mode: modeSelect.value, tenants: chosen });
+  };
+
+  modeSelect.addEventListener('change', sync);
+  for (const ctrl of boxes.values()) ctrl.addEventListener('change', sync);
+  sync();
+
+  return {
+    modeSelect,
+    selectedTenants,
+    isInvalid: () => modeSelect.value === 'orgs' && selectedTenants().length === 0,
+    setBaseline: next => { baselineTenants = [...new Set(next.filter(Boolean))].sort(); sync(); },
+    ownersFor: tenants => tenants.map(id => ({ id, name: nameOf(id) })),
+  };
 }
 
 function feishuError(err) {
@@ -57,9 +174,9 @@ function feishuError(err) {
     channel_revision_conflict: '连接已被其他操作更新。请刷新本页、核对当前配置后重新保存。',
     channel_installation_conflict: '这个应用在该安装租户下已登记，请返回连接列表继续配置。',
     channel_connector_not_found: '该飞书应用连接不存在，或已被删除。',
-    channel_application_forbidden: '你没有权限管理这个飞书应用，或不能为所选组织新增应用。组织的应用由创建人、组织管理员和超级管理员管理。',
+    channel_application_forbidden: '你没有权限管理这个飞书应用，或不能修改其所属组织范围。单组织应用由创建人、组织管理员和超级管理员管理；全平台和多组织白名单应用仅超级管理员可管理。',
     channel_transport_forbidden: '组织的应用只能使用企业自建应用和 SDK 长连接；HTTP 回调和商店应用只能由超级管理员配置。',
-    channel_application_immutable: '应用创建后，App ID、安装企业和所属组织都不能修改。需要换用其他应用时，请新增一个连接。',
+    channel_application_immutable: '应用创建后，App ID 和安装企业不能修改；非超级管理员也不能修改所属组织。',
     organization_not_found: '所选组织不存在，请刷新本页后重新选择。' };
   return Object.entries(reasons).find(([code]) => err.message.includes(code))?.[1] || readErrorText(err);
 }
@@ -177,7 +294,7 @@ function renderFeishuList(panel, data, request) {
   setupLinks.append(channelLink('#/identity/feishu', '管理个人与群绑定', 'button-link quiet'));
   if (data.platform) setupLinks.append(channelLink('#/settings/assistant', '配置管理助手', 'button-link quiet'));
   overview.append(note(data.platform
-    ? '超级管理员可以连接全平台共用的应用，也可以为某个组织连接应用。组织管理员和组织内仓库的管理员同样在此页为本组织连接企业自建应用。每位用户在「个人设置 → 我的飞书」中绑定本人身份或配置飞书群的仓库与权限。'
+    ? '超级管理员可以连接全平台共用的应用，也可以为单个或多个指定组织配置白名单应用，并可在应用详情页原地调整范围。组织管理员和组织内仓库的管理员同样在此页为本组织连接企业自建应用。每位用户在「个人设置 → 我的飞书」中绑定本人身份或配置飞书群的仓库与权限。'
     : '你可以为下列组织连接企业自建的飞书应用（SDK 长连接）。组织的应用只有该组织内有授权的人能看到和绑定；它所在的群只能选择本组织的仓库，经它绑定的飞书身份也只能使用本组织内的权限。应用由创建人、组织管理员和超级管理员管理。'),
   ...(data.platform || data.organizations.length ? [] : [note('你当前不能为任何组织新增应用，只能管理下方已有的应用。')]),
   setupLinks);
@@ -320,8 +437,20 @@ async function renderFeishuDetail(panel, data, c, request, { openGuide = false, 
   configCard.id = 'feishu-credentials';
   const form = element('form', '', 'project-form'), formMessage = element('p', '', 'view-error');
   formMessage.setAttribute('role', 'alert');
-  form.append(facts([['应用所属', feishuOwner(c)], ...(c.application_type === 'saas' ? [['安装租户 tenant_key', c.installation_tenant]] : [])]),
-    note('所属组织、App ID 和安装企业创建后不可修改；凭据保存后不回显，留空即保留原值。'));
+  let scopeControl = null;
+  if (data.platform) {
+    const scopeOrgs = [...data.organizations];
+    for (const o of feishuOwnersList(c)) if (!scopeOrgs.some(item => item.id === o.id)) scopeOrgs.push(o);
+    scopeControl = buildSuperAdminFeishuScopeControl(form, scopeOrgs, {
+      initialTenants: feishuOwnerTenants(c),
+      existingTenants: feishuOwnerTenants(c),
+    });
+    if (c.application_type === 'saas') form.append(facts([['安装租户 tenant_key', c.installation_tenant]]));
+    form.append(note('App ID 和安装企业创建后不可修改；超级管理员可在此原地调整应用所属范围；凭据保存后不回显，留空即保留原值。'));
+  } else {
+    form.append(facts([['应用所属', feishuOwner(c)], ...(c.application_type === 'saas' ? [['安装租户 tenant_key', c.installation_tenant]] : [])]),
+      note('所属组织、App ID 和安装企业创建后不可修改；凭据保存后不回显，留空即保留原值。'));
+  }
   const appInput = channelField(form, 'App ID', 'app_id', c.app_id); appInput.readOnly = true; appInput.required = true;
   let appTypeSelect = null, transportSelect = null;
   if (data.platform) {
@@ -370,12 +499,18 @@ async function renderFeishuDetail(panel, data, c, request, { openGuide = false, 
   if (transportSelect) transportSelect.addEventListener('change', syncEditMode);
   syncEditMode();
   form.addEventListener('submit', async event => {
-    event.preventDefault(); saveBtn.disabled = true; formMessage.textContent = ''; formMessage.className = 'view-error';
+    event.preventDefault(); formMessage.textContent = ''; formMessage.className = 'view-error';
+    if (scopeControl?.isInvalid()) {
+      formMessage.textContent = '请至少勾选一个组织，或将「应用所属」切换为「全平台共用」。';
+      return;
+    }
+    saveBtn.disabled = true;
     const credentials = Object.fromEntries([
       ['app_secret', secret.value.trim()],
       ['verification_token', currentTransport() === 'http' ? verification.value.trim() : ''],
       ['encrypt_key', currentTransport() === 'http' ? encryption.value.trim() : ''],
     ].filter(([, value]) => value));
+    const nextTenants = scopeControl ? scopeControl.selectedTenants() : undefined;
     try {
       const result = await api('/api/channels/connectors/' + c.id, 'PATCH', {
         app_id: c.app_id,
@@ -383,9 +518,17 @@ async function renderFeishuDetail(panel, data, c, request, { openGuide = false, 
         transport: currentTransport(),
         enabled: enabledBox.checked,
         expected_revision: c.revision,
+        ...(nextTenants !== undefined ? { owner_tenants: nextTenants } : {}),
         ...(Object.keys(credentials).length ? { credentials } : {}),
       });
       c.revision = result.revision; c.enabled = enabledBox.checked; c.application_type = currentType(); c.transport = currentTransport();
+      if (scopeControl && nextTenants !== undefined) {
+        c.owner_tenants = nextTenants;
+        c.owners = scopeControl.ownersFor(nextTenants);
+        c.owner = c.owners.length === 1 ? c.owners[0] : null;
+        c.owner_tenant = nextTenants[0] || '';
+        scopeControl.setBaseline(nextTenants);
+      }
       secret.value = ''; verification.value = ''; encryption.value = '';
       formMessage.className = 'view-success'; formMessage.textContent = '连接配置已保存。';
       toggleBtn.textContent = c.enabled ? '停用连接' : '启用连接';
@@ -474,9 +617,19 @@ async function renderFeishuWizard(panel, data, id, step, request) {
     const form = element('form', '', 'project-form'), message = element('p', '', 'view-error');
     message.setAttribute('role', 'alert');
 
-    const owners = [...(data.platform ? [['', '全平台共用（所有用户可见）']] : []), ...data.organizations.map(o => ['org:' + o.id, '组织 ' + o.name])];
-    const defaultOwner = owners.some(([value]) => value === savedDraft.owner) ? savedDraft.owner : owners[0]?.[0];
-    const owner = channelSelect(form, '应用所属', 'owner_tenant', owners, defaultOwner);
+    let superScope = null, orgOwnerSelect = null;
+    if (data.platform) {
+      const draftTenants = Array.isArray(savedDraft.owner_tenants)
+        ? savedDraft.owner_tenants
+        : (typeof savedDraft.owner === 'string' && savedDraft.owner.startsWith('org:') ? [savedDraft.owner.slice(4)] : []);
+      superScope = buildSuperAdminFeishuScopeControl(form, data.organizations, {
+        initialTenants: savedDraft.owner_mode === 'orgs' || draftTenants.length ? draftTenants : [],
+      });
+    } else {
+      const owners = data.organizations.map(o => ['org:' + o.id, '组织 ' + o.name]);
+      const defaultOwner = owners.some(([value]) => value === savedDraft.owner) ? savedDraft.owner : owners[0]?.[0];
+      orgOwnerSelect = channelSelect(form, '应用所属', 'owner_tenant', owners, defaultOwner);
+    }
     const application = channelSelect(form, '应用类型', 'application_type', [['enterprise', '企业自建'], ['saas', 'SaaS / 商店应用']], initialType);
     const transport = channelSelect(form, '事件接收方式', 'transport', [['websocket', '企业自建 SDK 长连接（无需公网事件地址）'], ['http', 'HTTP 事件回调']], initialTransport);
     if (!data.platform) {
@@ -485,7 +638,9 @@ async function renderFeishuWizard(panel, data, id, step, request) {
       form.append(note('组织的应用只能是企业自建应用，并通过 SDK 长连接接收事件；HTTP 回调和商店应用只能由超级管理员配置。'));
     }
     form.append(
-      note('组织的应用只有该组织内有授权的人能看到和绑定；它所在的群只能选择本组织的仓库，经它绑定的飞书身份也只能使用本组织内的权限。所属组织、App ID 和安装企业保存后不可修改。'),
+      note(data.platform
+        ? '指定组织的应用只有白名单组织内有授权的人能看到和绑定；群绑定只能选允许组织内的仓库，私聊身份也会剥离平台权限并限定在允许组织内。超级管理员可在保存后于应用详情页原地调整组织范围；App ID 和安装企业保存后不可修改。'
+        : '组织的应用只有该组织内有授权的人能看到和绑定；它所在的群只能选择本组织的仓库，经它绑定的飞书身份也只能使用本组织内的权限。所属组织、App ID 和安装企业保存后不可修改。'),
       note('应用连接不授予用户项目权限，也不限制操作者所属飞书企业；外部成员也需完成个人绑定并获得相应项目权限。'),
     );
 
@@ -546,7 +701,13 @@ async function renderFeishuWizard(panel, data, id, step, request) {
       transport.options[0].disabled = application.value === 'saas';
       if (application.value === 'saas') transport.value = 'http';
       if (!data.platform) transport.options[1].disabled = true;
-      writeFeishuDraft({ owner: owner.value, application_type: application.value, transport: transport.value });
+      writeFeishuDraft({
+        owner: orgOwnerSelect ? orgOwnerSelect.value : '',
+        owner_mode: superScope ? superScope.modeSelect.value : '',
+        owner_tenants: superScope ? superScope.selectedTenants() : [],
+        application_type: application.value,
+        transport: transport.value,
+      });
       permissions.replaceChildren(channelCopy('完整权限 JSON', feishuScopeJSON(data.feishu_scopes, application.value)));
       const isEnterprise = application.value === 'enterprise';
       const isHttp = transport.value === 'http';
@@ -563,13 +724,22 @@ async function renderFeishuWizard(panel, data, id, step, request) {
         ? '机器人身份由系统在保存时自动读取，无需填写 open_id。请先启用机器人能力并发布初始版本。'
         : '机器人身份无需填写。先保存连接、配置 HTTP 回调并接收应用票据，再在下一步检查并自动同步。';
     };
-    owner.addEventListener('change', sync);
+    if (orgOwnerSelect) orgOwnerSelect.addEventListener('change', sync);
+    if (superScope) {
+      superScope.modeSelect.addEventListener('change', sync);
+      form.querySelectorAll('input[data-owner-tenant]').forEach(ctrl => ctrl.addEventListener('change', sync));
+    }
     application.addEventListener('change', sync);
     transport.addEventListener('change', sync);
     sync();
 
     form.addEventListener('submit', async event => {
-      event.preventDefault(); saveBtn.disabled = true; message.textContent = ''; message.className = 'view-error';
+      event.preventDefault(); message.textContent = ''; message.className = 'view-error';
+      if (superScope?.isInvalid()) {
+        message.textContent = '请至少勾选一个组织，或将「应用所属」切换为「全平台共用」。';
+        return;
+      }
+      saveBtn.disabled = true;
       const isEnterprise = application.value === 'enterprise', isHttp = transport.value === 'http';
       const credentials = Object.fromEntries([
         ['app_secret', secret.value.trim()],
@@ -577,10 +747,13 @@ async function renderFeishuWizard(panel, data, id, step, request) {
         ['encrypt_key', isHttp ? encryption.value.trim() : ''],
       ].filter(([, value]) => value));
       try {
+        const scopePayload = superScope
+          ? { owner_tenants: superScope.selectedTenants() }
+          : { owner_tenant: orgOwnerSelect?.value ? orgOwnerSelect.value.slice(4) : null };
         const result = await api('/api/channels/connectors', 'POST', {
           app_id: app.value.trim(),
           ...(!isEnterprise ? { installation_tenant: installation.value.trim() } : {}),
-          owner_tenant: owner.value ? owner.value.slice(4) : null,
+          ...scopePayload,
           application_type: application.value,
           transport: transport.value,
           enabled: enabled.checked,

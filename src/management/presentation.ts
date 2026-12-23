@@ -58,6 +58,7 @@ function managementFailureZh(code:string):string {
   if(code==='onboarding_request_closed')return '这份启动申请已经有人处理过，或者已经失效（仓库移出了安装、项目已经启动或组织已受信任），请在控制台「待处理」查看。';
   if(code==='onboarding_apply_running')return '这个仓库正在应用另一份接入方案，请等它结束后再同意。';
   if(code==='channel_application_tenant_forbidden')return'这个飞书机器人属于一个 GitHub 组织，经它只能使用你在该组织内的权限，而你在该组织还没有可访问的项目。请改用其他机器人，或请组织管理员为你授权。';
+  if(code==='channel_service_scope_outside_organization')return '当前群聊绑定的仓库或组织超出了此飞书应用允许的组织范围，请在控制台「个人设置 → 我的飞书」调整群范围，或联系超级管理员调整飞书应用的组织范围。';
   if(code==='channel_event_project_out_of_scope')return '所选仓库不在当前会话允许订阅的项目范围内，请确认仓库名或当前权限后重试。';
   if(code==='channel_event_project_wildcard_forbidden')return '事件订阅必须指定明确的项目列表，不支持通配符或全平台订阅。';
   if(code==='channel_event_filter_script_invalid')return '筛选脚本语法无效、未定义 function filter(event, helpers) 或超出 16 KiB 限制，请检查后重试。';
@@ -94,6 +95,7 @@ function managementFailureEn(code:string):string {
   if(code==='onboarding_request_closed')return 'This start request was already decided or expired (the repository left the installation, the project started, or the organization became trusted). Check Console → Pending.';
   if(code==='onboarding_apply_running')return 'Another onboarding plan is being applied to this repository. Wait for it to finish before approving.';
   if(code==='channel_application_tenant_forbidden')return 'This Feishu bot belongs to a GitHub organization, so through it you only use your permissions in that organization, and you have no accessible projects there yet. Use another bot, or ask an organization administrator to grant access.';
+  if(code==='channel_service_scope_outside_organization')return 'The repositories or organization configured for this group are outside the organizations allowed by this Feishu app. Update the group scope in Console → Personal settings → My Feishu, or ask a super administrator to adjust the app organization scope.';
   if(/binding|principal_inactive/.test(code))return 'Your current Feishu identity is not actively bound. Send "bind" or re-authenticate in the private chat.';
   if(/forbidden|scope|required.*permission/.test(code))return 'Your current account or session does not have permission to access this object or perform this action. Check your identity and permissions.';
   if(/revision_conflict/.test(code))return 'The object was updated by another operation. Refresh, confirm, then change it again.';
@@ -178,17 +180,27 @@ export async function noProjectsReply(store:Store,principal:string,language:'zh-
  * Why a group's repositories are paused (#846): per grantor whose authority no longer covers them, who they are and what has
  * to happen, so that the group is not left with an assistant that silently sees nothing.
  */
-export async function pausedGroupNotice(store:Store,paused:{full_name:string;grantor_id:string}[]):Promise<string> {
+export async function pausedGroupNotice(store:Store,paused:{full_name:string;grantor_id:string;reason?:'grantor'|'application_scope'}[]):Promise<string> {
+  const outsideApp=paused.filter(p=>p.reason==='application_scope').map(p=>p.full_name);
   const byGrantor=new Map<string,string[]>();
-  for(const project of paused)byGrantor.set(project.grantor_id,[...byGrantor.get(project.grantor_id)??[],project.full_name]);
-  return (await Promise.all([...byGrantor].map(async([grantor,repositories])=>{
+  for(const project of paused){
+    if(project.reason==='application_scope')continue;
+    byGrantor.set(project.grantor_id,[...byGrantor.get(project.grantor_id)??[],project.full_name]);
+  }
+  const lines:string[]=[];
+  if(outsideApp.length){
+    const list=outsideApp.slice(0,3).join('、')+(outsideApp.length>3?` 等 ${outsideApp.length} 个仓库`:'');
+    lines.push(`${list} 暂停使用：这些仓库不在当前飞书应用允许的组织范围内。请维护人在控制台「个人设置 → 我的飞书」调整本群的仓库范围，或联系超级管理员调整飞书应用的组织范围。`);
+  }
+  for(const [grantor,repositories] of byGrantor){
     const proof=await githubProof(store,grantor),name=proof?.login||store.directory.user(grantor)?.username||'本群的授权人';
     const list=repositories.slice(0,3).join('、')+(repositories.length>3?` 等 ${repositories.length} 个仓库`:'');
     if(!store.directory.activePerson(grantor))
-      return `${list} 暂停使用：本群的授权人 ${name} 的账号已停用。请项目管理员在控制台「个人设置 → 我的飞书」重新配置本群。`;
-    if(proof?.state==='reauthorize')return `${list} 暂停使用：本群的授权人 ${name} 的 GitHub 授权已失效。请 ${name} 登录控制台并用 GitHub 重新登录，本群随后自动恢复。`;
-    if(proof?.state==='pending')return `${list} 暂停使用：暂时无法在 GitHub 上核验本群授权人 ${name} 的权限，平台会自动重试；持续出现时，请 ${name} 登录控制台查看「身份与权限」。`;
-    return `${list} 暂停使用：本群的授权人 ${name} 在这些仓库上已没有配置权限。请有权限的项目管理员在控制台「个人设置 → 我的飞书」重新配置本群。`;
-  }))).join('\n');
+      lines.push(`${list} 暂停使用：本群的授权人 ${name} 的账号已停用。请项目管理员在控制台「个人设置 → 我的飞书」重新配置本群。`);
+    else if(proof?.state==='reauthorize')lines.push(`${list} 暂停使用：本群的授权人 ${name} 的 GitHub 授权已失效。请 ${name} 登录控制台并用 GitHub 重新登录，本群随后自动恢复。`);
+    else if(proof?.state==='pending')lines.push(`${list} 暂停使用：暂时无法在 GitHub 上核验本群授权人 ${name} 的权限，平台会自动重试；持续出现时，请 ${name} 登录控制台查看「身份与权限」。`);
+    else lines.push(`${list} 暂停使用：本群的授权人 ${name} 在这些仓库上已没有配置权限。请有权限的项目管理员在控制台「个人设置 → 我的飞书」重新配置本群。`);
+  }
+  return lines.join('\n');
 }
 export const managementStates:Record<string,string>={pending:'等待处理',running:'处理中',completed:'处理完成',succeeded:'已执行',failed:'未完成',unknown:'执行结果待确认，请先对账，勿重复提交',rejected:'审批已拒绝',interrupted:'服务重启中断，请检查已有确认记录',stopped:'已停止后续调用',executing:'正在执行'};

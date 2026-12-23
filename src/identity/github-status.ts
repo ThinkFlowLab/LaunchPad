@@ -41,9 +41,10 @@ export function githubAppInstallUrl(store: Store): string | null {
 
 // The principal's active administration grants (a collaborator's derived grant, #847, does not make a repository theirs to
 // start) with the installation each one covers and the project it is limited to ('' for none).
-function adminInstallations(store: Store, principal: string, tenantId?: string | null): { ref: string; project: string }[] {
+function adminInstallations(store: Store, principal: string, tenantFilter?: string | readonly string[] | null): { ref: string; project: string }[] {
+  const allowed = typeof tenantFilter === 'string' ? [tenantFilter] : tenantFilter;
   return listEffectiveScopes(store, principal).filter(g => g.source === 'github_derived' && g.state === 'active'
-    && (g.role === 'project_admin' || g.role === 'org_admin') && (!tenantId || g.tenant_id === tenantId))
+    && (g.role === 'project_admin' || g.role === 'org_admin') && (!allowed || g.tenant_id !== null && allowed.includes(g.tenant_id)))
     .map(grant => store.directory.grant(grant.grant_id)).filter(row => !!row?.installation_ref)
     .map(row => ({ ref: row!.installation_ref!, project: row!.project_id ?? '' }));
 }
@@ -51,11 +52,11 @@ function adminInstallations(store: Store, principal: string, tenantId?: string |
 /**
  * Installed repositories this principal already administers, but that a platform administrator has not started, with the
  * accounts a self-started repository can use: two reads for any number of grants (the repositories, then their candidate
- * accounts), plus the candidates' own. When a tenant is selected, only grants of that tenant are considered, matching the
- * project list.
+ * accounts), plus the candidates' own. When one or more tenants are selected, only grants of those tenants are considered,
+ * matching the project list.
  */
-export async function pendingRepositories(store: Store, principal: string, tenantId?: string | null, withAccounts = true): Promise<PendingRepository[]> {
-  const grants = adminInstallations(store, principal, tenantId);
+export async function pendingRepositories(store: Store, principal: string, tenantFilter?: string | readonly string[] | null, withAccounts = true): Promise<PendingRepository[]> {
+  const grants = adminInstallations(store, principal, tenantFilter);
   if (!grants.length) return [];
   const repos = await store.pg.sql`SELECT DISTINCT ON (r.repository_id) r.repository_id AS id, r.full_name, r.owner_id,
       EXISTS (SELECT 1 FROM trusted_organizations o WHERE o.owner_id = r.owner_id) AS self_start

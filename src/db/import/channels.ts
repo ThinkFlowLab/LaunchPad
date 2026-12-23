@@ -21,7 +21,7 @@ const rowsPerBatch = 500, bytesPerBatch = 16 << 20;
 /** The PostgreSQL columns (migration 0018); a column an older file lacks takes its default. */
 const columns: Record<string, string> = {
   channel_credentials: 'id sealed',
-  channel_connectors: 'id provider app_id installation_tenant bot_open_id application_type transport credential_ref enabled revision last_received_at last_error created_at connection_state app_name tenant_name app_name_source owner_tenant created_by',
+  channel_connectors: 'id provider app_id installation_tenant bot_open_id application_type transport credential_ref enabled revision last_received_at last_error created_at connection_state app_name tenant_name app_name_source owner_tenant owner_tenants created_by',
   channel_inbox: 'id connector_id event_id dedup_key payload state error conversation_id message_id created_at context_revision chat_ref',
   channel_reactions: 'source_event state reaction_id attempts next_attempt last_error',
   channel_sessions: 'id connector_id installation_tenant actor_tenant actor_id chat_id thread_id project_id principal_id conversation_id last_message_at context_revision connector_revision',
@@ -92,7 +92,13 @@ export const channelsImport: ImportStep = {
 
     const tables: [table: string, key: string[], convert: Convert, copy?: boolean][] = [
       ['channel_credentials', ['id'], row => row],
-      ['channel_connectors', ['id'], row => row],
+      ['channel_connectors', ['id'], row => {
+        if (row.owner_tenants === undefined) {
+          const owner = typeof row.owner_tenant === 'string' ? row.owner_tenant.trim() : '';
+          row.owner_tenants = owner ? JSON.stringify([owner]) : '[]';
+        }
+        return row;
+      }],
       ['channel_inbox', ['id'], row => {
         // An event whose check the stopped process was running is inspected in the console, never submitted again.
         if (row.state === 'running') { row.state = 'failed'; row.error = 'interrupted_check_operation'; }

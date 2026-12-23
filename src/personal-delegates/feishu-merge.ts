@@ -4,6 +4,7 @@ import { Redactor } from '../agent/common.js';
 import { GitHub, revokeInstallationToken } from '../github/client.js';
 import { readAccount, readRepository } from '../tasks/repo/reads.js';
 import { verifiedOrigin } from '../onboarding/public-url.js';
+import { applicationAllowsTenant } from '../channels/applications.js';
 import {
   resolvePersonalIdentityByFeishu,
   resolvePersonalIdentityByPrincipal,
@@ -593,6 +594,10 @@ export async function handlePersonalMergeCardCallback(
 
   const repository = await readRepository(store, ticket.repository_id);
   if (!repository) return toast('warning', '目标仓库已不存在');
+  const projectTenant = store.directory.project(ticket.repository_id)?.tenant_id;
+  if (!applicationAllowsTenant(connector, projectTenant)) {
+    return toast('error', '目标仓库不在当前飞书应用允许的组织范围内，无法通过此机器人执行合入');
+  }
   const fullName = String(repository.full_name);
   const accountId = String(repository.account_id);
 

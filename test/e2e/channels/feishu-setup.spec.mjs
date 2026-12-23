@@ -2,7 +2,7 @@ import { test, expect } from '@playwright/test';
 import { rmSync } from 'node:fs';
 import { managementFixture } from '../../fixtures/management-fixture.mjs';
 import { identityFixture } from '../../fixtures/identity-fixture.mjs';
-import { transport, connector, envelope, post, finished, credentials, bindFixture, until, channelFixture, privateChat } from '../../fixtures/channel-fixture.mjs';
+import { transport, connector, envelope, inGroup, post, finished, credentials, bindFixture, until, channelFixture, privateChat } from '../../fixtures/channel-fixture.mjs';
 import { harness, setup } from '../../fixtures/helpers.mjs';
 import { FEISHU_SCOPES } from '../../../dist/channels/feishu.js';
 
@@ -616,5 +616,114 @@ test('a local account completes Feishu ?bind= deep-link binding without GitHub l
     // A repository admin may add apps for their own organization (#424), but never sees the platform-wide app's configuration.
     const own = await page.evaluate(async () => (await fetch('/api/channels/setup')).json());
     expect([own.platform, own.connectors]).toEqual([false, []]); expect(errors).toEqual([]);
+  } finally { await f.close(); rmSync(f.h.directory, { recursive: true, force: true }); }
+});
+
+test('super administrator creates multi-org allowlist Feishu app, adjusts scope in-place with shrink warnings, and group editor enforces shrunk app scope (#293)', async ({ page }) => {
+  test.setTimeout(90000);
+  let service;
+  const wire = transport(), f = await managementFixture(null, { channels: { origin: 'https://console.example.test', fetch: wire.fetch, longConnections: false }, onChannels: s => { service = s; } });
+  const errors = []; page.on('pageerror', e => errors.push(e.message));
+  try {
+    await seed(f.h.store, "UPDATE repositories SET full_name='second-fixture/admin-fixture-201',owner_id='20' WHERE id='201'");
+    await seed(f.h.store, "UPDATE installed_repositories SET full_name='second-fixture/admin-fixture-201',owner_id='20',owner_login='second-fixture' WHERE repository_id='201'");
+    const org10Admin = await f.member('e2e-org10-293', { organization_ids: ['10'] });
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(f.h.admin + '/#/settings/feishu/new/0');
+    await login(page, f.h, f.password);
+
+    // Super admin selects multi-organization allowlist mode and picks both organizations.
+    const scopeMode = page.getByLabel('应用所属', { exact: true });
+    await expect(scopeMode.locator('option')).toHaveText(['全平台共用（所有用户可见）', '指定组织（可多选白名单）']);
+    await scopeMode.selectOption('orgs');
+    const picker = page.getByTestId('feishu-org-scope-picker');
+    await expect(picker).toBeVisible();
+    await picker.getByLabel('agent-test-zone', { exact: true }).check();
+    await picker.getByLabel('second-fixture', { exact: true }).check();
+    await expect(picker).toContainText('已勾选 2 / 2 个组织');
+    await page.getByLabel('App ID', { exact: true }).fill('cli_multi_e2e');
+    await page.getByLabel('App Secret', { exact: true }).fill(credentials.app_secret);
+    await page.getByRole('button', { name: '保存连接并继续', exact: true }).click();
+    await expect(page).toHaveURL(/#\/settings\/feishu\/[a-f0-9]{48}\/setup\/1$/);
+    const c = await channelGet(f.h.store, "SELECT * FROM channel_connectors WHERE app_id='cli_multi_e2e'");
+    expect(c.owner_tenants).toBe('["github.com:10","github.com:20"]');
+
+    // List view displays multi-org summary.
+    await page.getByRole('link', { name: '返回连接列表', exact: true }).click();
+    const listRow = page.getByRole('group', { name: 'cli_multi_e2e', exact: true });
+    await expect(listRow).toContainText('指定组织（agent-test-zone、second-fixture）的应用');
+
+    // Open detail page: super admin sees pre-checked multi-org scope, shrink warning when removing an org, and can save in-place.
+    await listRow.getByRole('link', { name: '管理', exact: true }).click();
+    await expect(page).toHaveURL(new RegExp('/#/settings/feishu/' + c.id + '$'));
+    const detailPicker = page.getByTestId('feishu-org-scope-picker');
+    await expect(detailPicker.getByLabel('agent-test-zone', { exact: true })).toBeChecked();
+    await expect(detailPicker.getByLabel('second-fixture', { exact: true })).toBeChecked();
+
+    // Unchecking second-fixture shows a live shrink impact warning before saving.
+    await detailPicker.getByLabel('second-fixture', { exact: true }).uncheck();
+    const impact = page.getByTestId('feishu-scope-impact');
+    await expect(impact).toBeVisible();
+    await expect(impact).toContainText('移出组织（second-fixture）属于缩小范围');
+    await page.setViewportSize({ width: 390, height: 844 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    await page.setViewportSize({ width: 1440, height: 900 });
+
+    // Switch back to platform-wide -> expand impact note -> save in-place.
+    await page.getByLabel('应用所属', { exact: true }).selectOption('');
+    await expect(impact).toContainText('扩大范围不会中断现有群绑定');
+    await page.getByRole('button', { name: '保存配置', exact: true }).click();
+    await expect(page.getByRole('alert')).toContainText('连接配置已保存');
+    expect((await channelGet(f.h.store, 'SELECT owner_tenants,owner_tenant FROM channel_connectors WHERE id=?', c.id)).owner_tenants).toBe('[]');
+
+    // Bind admin + group covering repos 101 (org 10) and 201 (org 20), then switch app to multi-org [10, 20] and verify personal binding UI.
+    const adminPrincipal = (await f.admin('/api/auth/me')).value.id;
+    await bindFixture(f.h, c.id, adminPrincipal, 'ou_alice', 'actor-tenant', 'cli_multi_e2e');
+    const groupEvent = envelope('group init', {
+      header: { app_id: 'cli_multi_e2e' },
+      sender: { sender_id: { open_id: 'ou_alice' } },
+      message: { chat_id: 'oc_multi_group_293', chat_type: 'group', mentions: [] },
+    });
+    await service.receiveLongConnection(c.id, groupEvent);
+    const groupChat = await channelGet(f.h.store, "SELECT * FROM channel_chats WHERE connector_id=? AND chat_id='oc_multi_group_293'", c.id);
+    const groupBind = await f.admin('/api/channels/chats/' + groupChat.id + '/service-binding', 'PUT', {
+      scope: { kind: 'repositories', repositories: ['101', '201'] }, enabled: true, expected_revision: 0,
+    });
+    expect(groupBind.status).toBe(200);
+
+    // Switch app scope to multi-org [10, 20] and inspect personal binding page badges & notices.
+    const toMulti = await f.admin('/api/channels/connectors/' + c.id, 'PATCH', { owner_tenants: ['github.com:10', 'github.com:20'], expected_revision: 2 });
+    expect(toMulti.status).toBe(200);
+    await page.goto(f.h.admin + '/#/identity/feishu?create=personal');
+    const card = page.locator(`[data-binding-connector="${c.id}"]`);
+    await expect(card).toContainText('仅限指定组织（agent-test-zone、second-fixture）');
+    await expect(card).toContainText('仅限指定组织（agent-test-zone、second-fixture）内权限（超级管理员经此机器人也会剥离平台权限');
+
+    // Shrink app scope in-place to [10] only -> group list & group edit page warn that 201 is outside app scope and hide org 20 repos.
+    const toSingle = await f.admin('/api/channels/connectors/' + c.id, 'PATCH', { owner_tenants: ['github.com:10'], expected_revision: 3 });
+    expect(toSingle.status).toBe(200);
+    await page.goto(f.h.admin + '/#/identity/feishu');
+    await expect(page.locator('#feishu-group-bindings')).toContainText('超出飞书应用允许组织范围（已阻断/暂停，请点击「配置群聊助手」调整范围）：second-fixture/admin-fixture-201');
+    await page.goto(f.h.admin + '/#/identity/feishu/groups/' + groupChat.id);
+    const groupWarning = page.getByTestId('group-scope-outside-app-warning');
+    await expect(groupWarning).toBeVisible();
+    await expect(groupWarning).toContainText('second-fixture/admin-fixture-201');
+    await expect(page.locator('input[name="binding_repository:201"]')).toBeHidden();
+    await expect(page.locator('input[name="binding_repository:101"]')).toBeVisible();
+    await page.setViewportSize({ width: 390, height: 844 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+
+    // Switch app back to multi-org [10, 20]: non-super-admin cannot see or manage it in #/settings/feishu.
+    await f.admin('/api/channels/connectors/' + c.id, 'PATCH', { owner_tenants: ['github.com:10', 'github.com:20'], expected_revision: 4 });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.evaluate(() => api('/api/auth/logout', 'POST', {}));
+    await page.reload();
+    await login(page, f.h, org10Admin.password, 'e2e-org10-293');
+    await page.goto(f.h.admin + '/#/settings/feishu');
+    await expect(page.getByRole('group', { name: 'cli_multi_e2e', exact: true })).toHaveCount(0);
+    await page.goto(f.h.admin + '/#/settings/feishu/' + c.id);
+    await expect(page.getByText('连接不存在，或你没有权限管理它。', { exact: true })).toBeVisible();
+    expect(errors).toEqual([]);
   } finally { await f.close(); rmSync(f.h.directory, { recursive: true, force: true }); }
 });
