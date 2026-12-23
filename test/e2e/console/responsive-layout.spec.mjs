@@ -29,10 +29,26 @@ async function login(page, h, password) {
   await page.goto(h.admin + '/');
   await page.getByLabel('用户名', { exact: true }).fill('administrator');
   await page.getByLabel('密码', { exact: true }).fill(password);
-  await page.getByRole('button', { name: '登录', exact: true }).click();
-  // The phone header appears before the root redirects. A route change closes any menu opened on the old page.
-  await expect(page).toHaveURL(h.admin + '/#/workbench');
+  // The phone header is visible before the redirect, which closes menus opened on the root route.
   const account = page.locator('#console-account');
+  const accounts = '**/api/accounts';
+  const release = Promise.withResolvers();
+  await page.route(accounts, async route => {
+    await release.promise;
+    await route.continue();
+  }, { times: 1 });
+  try {
+    await Promise.all([
+      page.waitForRequest(accounts),
+      page.getByRole('button', { name: '登录', exact: true }).click(),
+    ]);
+    await expect(account).toBeVisible();
+    await expect(page).toHaveURL(h.admin + '/');
+  } finally {
+    release.resolve();
+  }
+  await expect(page).toHaveURL(h.admin + '/#/workbench');
+  await expect.poll(() => page.evaluate(() => announcedPage)).toBe('page:workbench');
   await expect(account).toBeVisible();
   await account.click();
   const menu = page.locator('#console-account-menu');
