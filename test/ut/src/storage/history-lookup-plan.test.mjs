@@ -149,7 +149,7 @@ test("one task's logs are read through its task index, never by scanning task_lo
   assert.ok(byTask.some(sql => /ORDER BY seq (ASC|DESC) LIMIT/.test(sql)), 'the log page reads by task');
   for (const sql of byTask) {
     const plan = await pgPlan(store, sql);
-    assert.match(plan, /(Index Scan( Backward)?|Bitmap Index Scan) (using|on) task_logs_(task|run)\b/, `${sql}\n${plan}`);
+    assert.match(plan, /(Index (?:Only )?Scan(?: Backward)?|Bitmap Index Scan) (using|on) task_logs_(task|run)\b/, `${sql}\n${plan}`);
     assert.doesNotMatch(plan, /Seq Scan on task_logs/, `${sql}\n${plan}`);
   }
 });
