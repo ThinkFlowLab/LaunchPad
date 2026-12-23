@@ -283,7 +283,7 @@ async function evaluateCandidate(store: Store, task: Row, workspace: Workspace, 
     const preflightIssues = await deterministicCandidateIssues(store, task, verification, candidate, redactor);
     if (preflightIssues.length) {
       const verdict = validateVerdict({ pass: false, issues: preflightIssues });
-      await records.history(task.id, 'acceptance_evaluated', { evaluation_id: evaluationId, candidate_id: candidate.id, elapsed_ms: Date.now() - start, verdict, method: 'deterministic_preflight' }, verificationRun?.id);
+      await records.history(task.id, 'acceptance_evaluated', { evaluation_id: evaluationId, candidate_id: candidate.id, revision: record.revision, elapsed_ms: Date.now() - start, verdict, method: 'deterministic_preflight' }, verificationRun?.id);
       verificationOutcome = verdict.outcome;
       return verdict;
     }
@@ -368,7 +368,7 @@ async function evaluateCandidate(store: Store, task: Row, workspace: Workspace, 
       undefined,
       { prepare: roleBackendWorkspace(verification) },
     );
-    await records.history(task.id, 'acceptance_evaluated', { evaluation_id: evaluationId, candidate_id: candidate.id, elapsed_ms: Date.now() - start, verdict }, verificationRun?.id);
+    await records.history(task.id, 'acceptance_evaluated', { evaluation_id: evaluationId, candidate_id: candidate.id, revision: record.revision, elapsed_ms: Date.now() - start, verdict }, verificationRun?.id);
     verificationOutcome = verdict.outcome;
     return verdict;
   } catch (error) {

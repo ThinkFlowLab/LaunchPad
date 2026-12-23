@@ -200,10 +200,12 @@ test.describe('task-step-io', () => {
       await expect(steps).toHaveCount(7);
       for (const step of await steps.all()) expect(await step.evaluate(el => el.open)).toBe(false);
 
-      // Request titles are distinguishable by the response's tool call or visible text.
+      // Request titles include their ordinal and are distinguishable even when responses look alike.
       const requests = steps.filter({ hasText: '模型请求' });
       await expect(requests).toHaveCount(4);
+      await expect(requests.nth(0)).toContainText('模型请求 #1');
       await expect(requests.nth(0)).toContainText('调用 read_file');
+      await expect(requests.nth(1)).toContainText('模型请求 #2');
       await expect(requests.nth(1)).toContainText('已完成修复。');
 
       // The recorded request pair is one step whose expanded body separates the prompt from the answer.
@@ -212,8 +214,15 @@ test.describe('task-step-io', () => {
       await request.locator('summary').click();
       await expect(request).toContainText('这一步的输入');
       await expect(request).toContainText('这一步的输出');
-      await expect(request).toContainText('系统提示');
-      await expect(request).toContainText('请修复登录按钮。');
+      // The first request points at 本棒输入 instead of repeating the full prompt inline.
+      await expect(request).toContainText('首轮完整提示词见本棒输入');
+      await expect(request).not.toContainText('系统提示');
+      await expect(request).not.toContainText('请修复登录按钮。');
+      const firstFullRequest = request.locator('.step-io-block').first().locator('details.raw-request-fold');
+      await expect(firstFullRequest).not.toHaveAttribute('open', '');
+      await firstFullRequest.locator('summary').click();
+      await expect(firstFullRequest).toContainText('系统提示');
+      await expect(firstFullRequest).toContainText('请修复登录按钮。');
       await expect(request).toContainText('未输出文字，调用了 read_file');
       await expect(request).toContainText('src/login.ts');
       await expect(request).not.toContainText('SECRET_THINKING');
@@ -233,6 +242,7 @@ test.describe('task-step-io', () => {
       await expect(directEntries.nth(1)).toContainText('first file body');
       const fullRequest = secondInput.locator('details.raw-request-fold');
       await expect(fullRequest).not.toHaveAttribute('open', '');
+      await expect(fullRequest).not.toContainText('请修复登录按钮。');
       await fullRequest.locator('summary').click();
       await expect(fullRequest).toContainText('请修复登录按钮。');
       await expect(secondRequest).toContainText('已完成修复。');

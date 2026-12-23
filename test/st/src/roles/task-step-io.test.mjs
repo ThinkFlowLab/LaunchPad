@@ -192,35 +192,98 @@ test('#1207: a masked call whose observation failed is an error, not a success',
   assert.equal(kept.status, 'ok', 'a successful observation stays ok');
 });
 
-test('#296: a QA run exposes its candidate, checklist and verdict without turning the platform default reason into a QA conclusion', async t => {
+test('#296: QA runs link acceptance by verification parent_run_id and keep multi-round candidates, verdicts and writer candidates separate', async t => {
   const { admin, h } = await fixture(t);
-  await seed(h.store,
-    "UPDATE task_records SET contract=?, candidate=? WHERE task_id='t-io'",
-    JSON.stringify({ goal: '修复登录按钮', scope: ['src/'], criteria: ['按钮可点击'], endpoint: 'report', source: {} }),
-    JSON.stringify({ id: 'cand-12345678', revision: 1, created_at: '2026-11-24T08:00:00Z', claims: {}, artifacts: [{ kind: 'report', reference: 'report.md', version: 'v1' }], evidence: [] }),
-  );
+  const contract = { goal: '修复登录按钮', scope: ['src/'], criteria: ['按钮可点击'], endpoint: 'report', source: {} };
+  const candidateA = { id: 'cand-A', revision: 1, created_at: '2026-11-24T08:00:00Z', claims: {}, artifacts: [{ kind: 'code', reference: 'candidate', version: 'v1' }], evidence: [] };
+  const candidateB = { id: 'cand-B', revision: 2, created_at: '2026-11-24T08:09:30Z', claims: {}, artifacts: [{ kind: 'code', reference: 'candidate', version: 'v2' }], evidence: [] };
+  await seed(h.store, "UPDATE task_records SET revision=1, contract=?, candidate=? WHERE task_id='t-io'", JSON.stringify(contract), JSON.stringify(candidateA));
+  await seed(h.store, "UPDATE task_runs SET candidate_id='cand-A' WHERE id='run-io'");
+  await seed(h.store, "INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,ended_at,status,context_snapshot,config_snapshot,role,harness,candidate_id) VALUES('run-dev-b','t-io','execution',1,2,'2026-11-24T08:09:00Z','2026-11-24T08:09:05Z','succeeded','{}','{}','dev','pi','cand-B')");
+
   const insHist = { run: async (task_id, type, data, created_at, run_id, actor) => ({ lastInsertRowid: Number((await h.store.pg.sql`INSERT INTO task_history (task_id, type, data, created_at, run_id, actor)
     VALUES (${task_id}, ${type}, ${data}, ${created_at}, ${run_id}, ${actor}) RETURNING id`)[0].id) }) };
-  await seed(h.store, "INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,ended_at,status,context_snapshot,config_snapshot,role,harness) VALUES('run-qa','t-io','acceptance',1,1,'2026-11-24T08:05:00Z','2026-11-24T08:05:10Z','succeeded','{}','{}','qa','pi')");
-  const verdict = { pass: true, issues: [], outcome: 'pass', reason: 'Lightweight gatekeeper QA passed.', gaps: [], residuals: [], core_complete: true, required_evidence_complete: true, acceptable_risk: true };
-  await insHist.run('t-io', 'acceptance_evaluated', JSON.stringify({ evaluation_id: 'ev-1', candidate_id: 'cand-12345678', elapsed_ms: 10, verdict }), '2026-11-24T08:05:08Z', 'run-qa', 'framework');
-  await insHist.run('t-io', 'acceptance', JSON.stringify({ ...verdict, candidate_id: 'cand-12345678', revision: 1, followups: [], created_at: '2026-11-24T08:05:10Z' }), '2026-11-24T08:05:10Z', 'run-qa', 'framework');
+  const at = second => new Date(Date.UTC(2026, 10, 24, 8, 10, second)).toISOString();
+  const verdict1 = { outcome: 'return', pass: false, reason: '缺少回归测试', gaps: ['缺少回归测试'], issues: ['缺少回归测试'], residuals: [], core_complete: false, required_evidence_complete: false, acceptable_risk: true };
+  const verdict2 = { outcome: 'pass', pass: true, reason: 'Lightweight gatekeeper QA passed.', gaps: [], issues: [], residuals: [], core_complete: true, required_evidence_complete: true, acceptable_risk: true };
+
+  const addQaRound = async ({ n, candidateId, revision, verdict, withAcceptance = true, withRoleResult = true }) => {
+    const verifyId = `run-verify-${n}`, qaId = `run-qa-${n}`;
+    await seed(h.store,
+      "INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,ended_at,status,context_snapshot,config_snapshot,role,candidate_id) VALUES(?,?, 'verification',1,?,?,?, 'succeeded','{}','{}',NULL,?)",
+      verifyId, 't-io', revision, at(n * 10), at(n * 10 + 1), candidateId);
+    await seed(h.store,
+      "INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,ended_at,status,context_snapshot,config_snapshot,role,harness,parent_run_id,candidate_id) VALUES(?,?, 'acceptance',1,?,?,?, 'succeeded','{}','{}','qa','pi',?,?)",
+      qaId, 't-io', revision, at(n * 10 + 2), at(n * 10 + 6), verifyId, candidateId);
+    if (withRoleResult) await insHist.run('t-io', 'role_result', JSON.stringify({ instance_id: 'inst-qa', role: 'qa', assignment_id: null, result: verdict }), at(n * 10 + 5), qaId, 'role:qa');
+    if (withAcceptance) {
+      await insHist.run('t-io', 'acceptance_evaluated', JSON.stringify({ evaluation_id: `ev-${n}`, candidate_id: candidateId, revision, elapsed_ms: 10, verdict, method: 'gatekeeper' }), at(n * 10 + 5), verifyId, 'framework');
+      await insHist.run('t-io', 'acceptance', JSON.stringify({ ...verdict, candidate_id: candidateId, revision, followups: [], created_at: at(n * 10 + 6) }), at(n * 10 + 6), verifyId, 'framework');
+    }
+  };
+
+  await addQaRound({ n: 1, candidateId: 'cand-A', revision: 1, verdict: verdict1 });
+  await addQaRound({ n: 2, candidateId: 'cand-B', revision: 2, verdict: verdict2 });
+  // Round 3 has a QA execution run but no acceptance row: it must not fall back to round 2's latest acceptance.
+  await addQaRound({ n: 3, candidateId: 'cand-C', revision: 2, verdict: verdict2, withAcceptance: false, withRoleResult: false });
+  await seed(h.store, "UPDATE task_records SET revision=2, contract=?, candidate=? WHERE task_id='t-io'", JSON.stringify(contract), JSON.stringify(candidateB));
 
   const detail = await admin('/api/tasks/t-io');
   assert.equal(detail.status, 200);
-  const qa = detail.value.role_runs.find(run => run.run_id === 'run-qa');
-  assert.ok(qa, 'the QA run is listed');
-  assert.equal(qa.summary, 'QA 判定通过，未给出说明');
-  assert.deepEqual(qa.run_input.checklist, [
+  const run = id => detail.value.role_runs.find(item => item.run_id === id);
+
+  const qa1 = run('run-qa-1');
+  assert.ok(qa1, 'round 1 QA run is listed');
+  assert.equal(qa1.summary, '缺少回归测试');
+  assert.equal(qa1.run_input.candidate.id, 'cand-A');
+  assert.equal(qa1.run_input.candidate.revision, 1);
+  assert.deepEqual(qa1.run_input.candidate.artifacts, [], 'current candidate artifacts are not attached to an earlier QA candidate');
+  assert.equal(qa1.run_output.verdict.pass, false);
+  assert.deepEqual(qa1.run_output.verdict.issues, ['缺少回归测试']);
+  assert.equal(qa1.run_output.verdict.reason, '缺少回归测试');
+  assert.deepEqual(qa1.run_input.checklist, [
     '1. Missing tests: Did a code behavior change or bug fix unintentionally omit or skip regression tests?',
     '2. Obvious mistakes: Did the candidate modify the wrong target, leave obvious syntax/logic/debug errors, or fail to answer the requested goal?',
     '3. Data safety: Does the diff, review or report leak credentials, tokens or private internal paths/data?',
     '4. UI visual evidence & severe breakage (when touching user-visible UI or attaching UI screenshots): Are before/after screenshots genuinely captured from full-application renders of real base and real head at matching viewports (not static HTML via renderToStaticMarkup/file://*.html/page.setContent, fake-CSS single-component harnesses, page.route/addStyleTag/flag-toggled fake before on post-fix builds, or reused stale PR screenshots; honest environment blockers requesting human real-device verification are acceptable), and are the raw images free of obvious severe layout breakage, overlap/occlusion, clipping, missing app chrome, or silently hidden/missing labels or controls?',
   ]);
-  assert.equal(qa.run_input.candidate.id, 'cand-12345678');
-  assert.equal(qa.run_input.candidate.artifacts[0].kind, 'report');
-  assert.equal(qa.run_output.verdict.pass, true);
-  assert.equal(qa.run_output.verdict.reason, null);
-  assert.equal(qa.run_output.verdict.reason_was_default, true);
-  assert.deepEqual(qa.run_output.verdict.issues, []);
+
+  const qa2 = run('run-qa-2');
+  assert.ok(qa2, 'round 2 QA run is listed');
+  assert.equal(qa2.summary, 'QA 判定通过，未给出说明');
+  assert.equal(qa2.run_input.candidate.id, 'cand-B');
+  assert.equal(qa2.run_input.candidate.revision, 2);
+  assert.equal(qa2.run_input.candidate.artifacts[0].kind, 'code');
+  assert.equal(qa2.run_input.candidate.artifacts[0].version, 'v2');
+  assert.equal(qa2.run_output.verdict.pass, true);
+  assert.equal(qa2.run_output.verdict.reason, null);
+  assert.equal(qa2.run_output.verdict.reason_was_default, true);
+  assert.deepEqual(qa2.run_output.verdict.issues, []);
+
+  const qa3 = run('run-qa-3');
+  assert.ok(qa3, 'round 3 QA run is listed');
+  assert.equal(qa3.summary, null, 'no fallback to the latest acceptance from another QA run');
+  assert.equal(qa3.run_output.verdict, null);
+  assert.equal(qa3.run_input.candidate.id, 'cand-C');
+  assert.equal(qa3.run_input.candidate.revision, 2);
+  assert.deepEqual(qa3.run_input.candidate.artifacts, [], 'unrelated candidate artifacts are not attached');
+
+  // A writer run only carries the candidate it actually produced; the earlier dev run stays without the new candidate.
+  assert.equal(run('run-io').run_output.candidate, undefined);
+  const writerB = run('run-dev-b');
+  assert.equal(writerB.run_output.candidate.id, 'cand-B');
+  assert.equal(writerB.run_output.candidate.revision, 2);
+  assert.equal(writerB.run_output.candidate.artifacts[0].version, 'v2');
+
+  // `/api/tasks/:id/roles?trace=1` loads task summary and task_records contract/candidate for complete run_input.
+  const rolesTrace = await admin('/api/tasks/t-io/roles?trace=1');
+  assert.equal(rolesTrace.status, 200);
+  const tracedQa2 = rolesTrace.value.role_runs.find(item => item.run_id === 'run-qa-2');
+  assert.ok(tracedQa2, 'trace includes the QA run');
+  assert.equal(tracedQa2.run_input.goal, '修复登录按钮');
+  assert.deepEqual(tracedQa2.run_input.criteria, ['按钮可点击']);
+  assert.equal(tracedQa2.run_input.candidate.id, 'cand-B');
+  assert.equal(tracedQa2.run_input.candidate.revision, 2);
+  assert.equal(tracedQa2.run_input.candidate.artifacts[0].version, 'v2');
+  assert.equal(tracedQa2.run_output.verdict.pass, true);
 });

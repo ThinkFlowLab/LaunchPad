@@ -78,8 +78,8 @@ const QA_DEFAULT_PASS_REASON = 'Lightweight gatekeeper QA passed.';
 
 function acceptanceVerdictOf(acc: any): any {
   if (!acc || typeof acc !== 'object') return null;
-  if (acc.verdict && typeof acc.verdict === 'object') return acc.verdict;
   if ('outcome' in acc || 'pass' in acc || 'issues' in acc || 'gaps' in acc) return acc;
+  if (acc.verdict && typeof acc.verdict === 'object') return acc.verdict;
   return null;
 }
 
@@ -88,17 +88,21 @@ function explicitVerdictReason(verdict: any): string | null {
   return reason && reason !== QA_DEFAULT_PASS_REASON ? reason : null;
 }
 
-function candidateSummary(value: any, fallbackId?: unknown) {
-  const id = value && typeof value.id === 'string' ? value.id : typeof fallbackId === 'string' ? fallbackId : null;
-  if (!id) return null;
-  const artifacts = Array.isArray(value?.artifacts)
+function candidateSummary(value: any, idValue: unknown, revisionValue?: unknown) {
+  if (typeof idValue !== 'string' || !idValue) return null;
+  const currentId = value && typeof value.id === 'string' ? value.id : null;
+  const currentRevision = Number.isSafeInteger(value?.revision) ? value.revision : null;
+  const revision = Number.isSafeInteger(revisionValue) ? revisionValue
+    : currentId === idValue ? currentRevision : null;
+  const matchesCurrent = currentId === idValue && (revisionValue === undefined || revisionValue === null || currentRevision === revisionValue);
+  const artifacts = matchesCurrent && Array.isArray(value?.artifacts)
     ? value.artifacts.slice(0, 20).map((a: any) => ({
       kind: typeof a?.kind === 'string' ? a.kind : null,
       reference: typeof a?.reference === 'string' ? a.reference : null,
       version: typeof a?.version === 'string' ? a.version : null,
     }))
     : [];
-  return { id, revision: Number.isSafeInteger(value?.revision) ? value.revision : null, artifacts };
+  return { id: idValue, revision, artifacts };
 }
 
 interface BuiltFlow {
@@ -152,6 +156,11 @@ async function buildTaskFlow(
   const dispositionByRun = new Map<string, any>();
   const acceptanceByRun = new Map<string, any>();
   let latestAcceptance: any = null;
+  const runsById = new Map(runs.map(run => [String(run.id), run]));
+  const childRunByParent = new Map<string, Row>();
+  for (const run of runs) {
+    if (run.parent_run_id && !childRunByParent.has(String(run.parent_run_id))) childRunByParent.set(String(run.parent_run_id), run);
+  }
 
   for (const row of historyRows) {
     const data = parseJson(row.data);
@@ -173,7 +182,14 @@ async function buildTaskFlow(
       dispositionByRun.set(runId, data);
     } else if (row.type === 'acceptance' || row.type === 'acceptance_evaluated') {
       latestAcceptance = data;
-      if (runId) acceptanceByRun.set(runId, data);
+      if (runId) {
+        // Real QA evaluations write acceptance rows on the verification run, with the QA execution run as its child.
+        const target = runsById.get(runId) ?? childRunByParent.get(runId);
+        if (target && String(target.role) === 'qa') {
+          const previous = acceptanceByRun.get(String(target.id));
+          acceptanceByRun.set(String(target.id), previous && typeof previous === 'object' ? { ...previous, ...data } : data);
+        }
+      }
     }
   }
 
@@ -213,8 +229,8 @@ async function buildTaskFlow(
       const handoff = run.assignment_id ? handoffByAssignment.get(String(run.assignment_id)) : null;
       const resBody = roleRes?.result ?? null;
       const findings = Array.isArray(resBody?.findings) ? resBody.findings : [];
-      const acc = kind === 'evaluator' ? (acceptanceByRun.get(runId) ?? latestAcceptance) : null;
-      const verdictSource = kind === 'evaluator' ? acceptanceVerdictOf(acc) : null;
+      const acc = kind === 'evaluator' ? (acceptanceByRun.get(runId) ?? null) : null;
+      const verdictSource = kind === 'evaluator' ? (acceptanceVerdictOf(acc) ?? acceptanceVerdictOf(resBody)) : null;
       const gaps = Array.isArray(verdictSource?.gaps) ? verdictSource.gaps : Array.isArray(verdictSource?.issues) ? verdictSource.issues : [];
       const evaluatorPassed = verdictSource
         ? (typeof verdictSource.pass === 'boolean' ? verdictSource.pass : ['pass', 'pass_with_issues'].includes(String(verdictSource.outcome)))
@@ -249,6 +265,10 @@ async function buildTaskFlow(
           state = 'returned';
           badge = gaps.length ? `↩ ${gaps.length}差距` : '↩ 未通过';
           verdictBadge = gaps.length ? `验收退回 · ${gaps.length} 项差距` : '验收未通过';
+        } else if (kind === 'evaluator' && !verdictSource) {
+          state = 'completed';
+          badge = '✓';
+          verdictBadge = '未记录验收结论';
         } else if (kind === 'evaluator') {
           state = 'completed';
           badge = '✓';
@@ -337,10 +357,15 @@ async function buildTaskFlow(
 
       const contract = task.structured?.contract && typeof task.structured.contract === 'object' ? task.structured.contract : null;
       const taskCandidate = task.structured?.candidate ?? task.candidate ?? null;
-      const candidateMeta = candidateSummary(taskCandidate);
-      const evaluatorCandidate = kind === 'evaluator' ? candidateSummary(taskCandidate, acc?.candidate_id ?? verdictSource?.candidate_id) : null;
-      const writerRuns = runs.filter(r => (roleDefs.get(String(r.role))?.kind ?? roleKind(String(r.role))) === 'writer');
-      const writerCandidate = kind === 'writer' && (nominatedRuns.has(runId) || writerRuns.at(-1) === run) ? candidateMeta : null;
+      const currentCandidateId = taskCandidate && typeof taskCandidate.id === 'string' ? taskCandidate.id : null;
+      const evaluatorCandidateId = typeof acc?.candidate_id === 'string' ? acc.candidate_id
+        : typeof run.candidate_id === 'string' ? run.candidate_id : null;
+      const evaluatorCandidateRevision = Number.isSafeInteger(acc?.revision) ? acc.revision
+        : Number.isSafeInteger(Number(run.revision)) ? Number(run.revision) : undefined;
+      const evaluatorCandidate = kind === 'evaluator' ? candidateSummary(taskCandidate, evaluatorCandidateId, evaluatorCandidateRevision) : null;
+      const writerCandidate = kind === 'writer' && currentCandidateId && String(run.candidate_id ?? '') === currentCandidateId
+        ? candidateSummary(taskCandidate, currentCandidateId, Number.isSafeInteger(taskCandidate?.revision) ? taskCandidate.revision : undefined)
+        : null;
       const evaluatorReason = explicitVerdictReason(verdictSource);
       const verdict = kind === 'evaluator' && verdictSource ? {
         pass: evaluatorPassed === true,
@@ -361,7 +386,7 @@ async function buildTaskFlow(
       const runOutput = {
         summary,
         findings: (kind === 'evaluator' ? [] : findings).slice(0, 10),
-        ...(verdict ? { verdict } : {}),
+        ...(kind === 'evaluator' ? { verdict } : verdict ? { verdict } : {}),
         ...(writerCandidate ? { candidate: writerCandidate } : {}),
         ...(kind === 'controller' ? {
           handoffs: (handoffsByRun.get(runId) ?? []).slice(0, 20).map((h: any) => ({ role: h.role ?? null, purpose: clipText(h.purpose, 200) })),
@@ -489,7 +514,7 @@ async function buildTaskFlow(
  * version from its assignment.
  */
 async function roleRuns(store: Store, ids: string[]): Promise<Row[]> {
-  return oldRows(await store.pg.sql`SELECT r.id,r.task_id,r.kind,r.status,r.started_at,r.ended_at,r.stop_reason,r.role,r.assignment_id,r.role_snapshot,r.harness,a.candidate_version
+  return oldRows(await store.pg.sql`SELECT r.id,r.task_id,r.kind,r.status,r.started_at,r.ended_at,r.stop_reason,r.role,r.assignment_id,r.role_snapshot,r.harness,r.revision,r.parent_run_id,r.candidate_id,a.candidate_version
     FROM task_runs r LEFT JOIN role_assignments a ON a.id=r.assignment_id
     WHERE r.task_id=ANY(${ids}) AND r.role IS NOT NULL AND r.stop_reason IS DISTINCT FROM 'role_capacity' ORDER BY r.seq`);
 }

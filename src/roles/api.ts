@@ -8,6 +8,7 @@ import {fields,fail,type Json} from '../core/security.js';
 import {TaskError} from '../agent/common.js';
 import {auditTask,traceEvent} from '../tasks/trace.js';
 import {oldRows} from '../tasks/repo/shape.js';
+import {resolvedTaskCandidate} from '../storage/payloads.js';
 import {rolePool,systemInstructions,roleTemplate,requiredRoles} from './pool.js';
 import {capabilityNames} from './protocol.js';
 import {catalog} from './catalog.js';
@@ -119,7 +120,7 @@ export async function roleApi(s:Store,user:Actor,method:string,url:URL,input:Jso
    return {instance_id:instance.id,pending:true,config_revision:current.revision};
   });
  }
- const task=/^\/api\/tasks\/([^/]+)\/roles$/.exec(url.pathname);if(task&&method==='GET'){const [taskRow]=oldRows(await s.pg.sql`SELECT id,repository_id,kind,status,phase,error_code,result FROM tasks WHERE id=${task[1]!} AND ${pgScope(s.pg.sql,user,'repository_id')}`);if(!taskRow)fail(404,'task_not_found');const after=Number(url.searchParams.get('after')??0),limit=Number(url.searchParams.get('limit')??50);if(!Number.isSafeInteger(after)||after<0||!Number.isSafeInteger(limit)||limit<1||limit>100)fail(400,'invalid_pagination');
+ const task=/^\/api\/tasks\/([^/]+)\/roles$/.exec(url.pathname);if(task&&method==='GET'){const [taskRow]=oldRows(await s.pg.sql`SELECT t.id,t.repository_id,t.kind,t.status,t.phase,t.error_code,t.result,t.summary,tr.contract,tr.candidate,tr.revision AS record_revision FROM tasks t LEFT JOIN task_records tr ON tr.task_id=t.id WHERE t.id=${task[1]!} AND ${pgScope(s.pg.sql,user,'repository_id')}`);if(!taskRow)fail(404,'task_not_found');const after=Number(url.searchParams.get('after')??0),limit=Number(url.searchParams.get('limit')??50);if(!Number.isSafeInteger(after)||after<0||!Number.isSafeInteger(limit)||limit<1||limit>100)fail(400,'invalid_pagination');
   const assignments=oldRows(await s.pg.sql`SELECT seq AS sequence,id,task_id,instance_id,revision,candidate_version,status,input_ref,result_ref
     FROM role_assignments WHERE task_id=${task[1]!} AND seq>${after} ORDER BY seq LIMIT ${limit+1}`),more=assignments.length>limit;assignments.splice(limit);
   const instances=oldRows(await s.pg.sql`SELECT id,role,definition,harness,harness_state,sequence,updated_at,snapshot_id,config_revision,role_revision,pending_revision
@@ -131,7 +132,11 @@ export async function roleApi(s:Store,user:Actor,method:string,url:URL,input:Jso
   const saved=new Map((await s.pg.sql`SELECT id,snapshot FROM role_snapshots WHERE id=ANY(${ids})`).map(r=>[String(r.id),String(r.snapshot)]));
   const snapshots=Object.fromEntries(ids.map(id=>[id,JSON.parse(saved.get(String(id))??'null')]));
   const includeTrace = after === 0 && url.searchParams.get('trace') === '1';
-  const trace = includeTrace ? await taskRoleTrace(s,{...taskRow!,result:taskRow!.result?JSON.parse(String(taskRow!.result)):null},user.context?{actor:user.context}:undefined) : {};
+  // The role trace needs the task summary and the recorded contract/candidate to build each run's readable input.
+  const structured = { contract: taskRow!.contract ? JSON.parse(String(taskRow!.contract)) : null,
+    candidate: taskRow!.candidate ? resolvedTaskCandidate(s, JSON.parse(String(taskRow!.candidate))) : null,
+    revision: Number(taskRow!.record_revision ?? 0) };
+  const trace = includeTrace ? await taskRoleTrace(s,{...taskRow!,result:taskRow!.result?JSON.parse(String(taskRow!.result)):null,structured},user.context?{actor:user.context}:undefined) : {};
   return {instances,assignments,runs,snapshots,...trace,next_after:more?assignments.at(-1)!.sequence:null};}
 }
 export async function roleProbeApi(s:Store,user:Actor,method:string,url:URL,input:Json):Promise<Json|undefined>{
