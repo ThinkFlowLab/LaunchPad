@@ -43,6 +43,7 @@
 ## 2. 管理 API 通用契约（`src/server.ts`、`src/app/`）
 
 - **单一业务端口**：容器端口 `8791` 统一按路径分派管理 API、静态页、OAuth/App 回调、GitHub/飞书 Webhook、外部执行端（`/external/*`）、公开看板（`/dashboard/`、`/boards/`）、静态 `bot-ssh-relay` 二进制下载（`/relay/download/<platform>`、`/relay/checksums.txt`）与探针（`/healthz`、`/readyz`）。
+- **请求体读取**：`src/app/request-body.ts` 按方法和路径选择管理 API 的 JSON 字节上限并解析对象。Webhook 只复用原始字节读取，截断标记由调用方处理。路由层在通用 JSON 解析前处理管理会话删除、图片附件和项目工具上传。
 - **认证与防跨站**：
   - 登录/初始化签发 `HttpOnly; SameSite=Strict` 会话 Cookie 并返回 `csrf_token`；所有写接口强制校验 `X-CSRF-Token`、`Content-Type: application/json` 与合法 `Origin`。
   - 所有接口严格拒绝未知字段，失败仅返回稳定错误码不泄漏内部异常；敏感字段在 API 输出层统一按键名闭集递归脱敏。

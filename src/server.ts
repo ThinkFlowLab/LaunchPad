@@ -19,6 +19,7 @@ import { actor, publicActor, repository, sessionToken, superAdmin } from './app/
 import { createSession, createUser, endSessions, usersChanged } from './identity/users.js';
 import { sendBrowserEvidence } from './browser/evidence.js';
 import { management } from './app/management.js';
+import { readBody, readJsonInput } from './app/request-body.js';
 import { profileApi } from './identity/profile/api.js';
 import { accountSwitchApi } from './app/account-switch.js';
 import { orgGithubAppsApi } from './app/org-github-apps.js';
@@ -162,15 +163,6 @@ interface Options { store: Store; staticDirectory: string; secureCookies?: boole
   /** Optional configuration for the isolated personal delegates execution engine. */
   personalDelegates?: PersonalDelegateEngineOptions & { automatic?: boolean };
   onPersonalDelegates?: (engine: PersonalDelegateEngine) => void; }
-async function body(req: IncomingMessage, limit: number): Promise<{ bytes: Buffer; complete: boolean }> {
-  const chunks: Buffer[] = []; let size = 0, complete = true;
-  for await (const chunk of req) {
-    const bytes = Buffer.from(chunk), remaining = limit - size;
-    if (bytes.length > remaining) complete = false;
-    if (remaining > 0) { chunks.push(bytes.subarray(0, remaining)); size += Math.min(bytes.length, remaining); }
-  }
-  return { bytes: Buffer.concat(chunks), complete };
-}
 function respond(res: ServerResponse, status: number, value: Json): void {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(value));
 }
@@ -433,7 +425,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     }
     const feishu = /^\/hooks\/feishu\/([a-f0-9]{48})$/.exec(path);
     if (req.method === 'POST' && feishu) {
-      const raw = await body(req, 2 * 1024 * 1024); if (!raw.complete) fail(413, 'payload_too_large');
+      const raw = await readBody(req, 2 * 1024 * 1024); if (!raw.complete) fail(413, 'payload_too_large');
       respond(res, 200, await channels.receiveHTTP(feishu[1]!, req.headers, raw.bytes)); return;
     }
     if(req.method==='GET'&&path==='/external/events'){
@@ -448,7 +440,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     }
     if(req.method==='POST'&&['/external/token','/external/revoke'].includes(path)){
       if(!req.headers['content-type']?.startsWith('application/json'))fail(415,'json_required');
-      const input=await body(req,16384);if(!input.complete)fail(413,'payload_too_large');
+      const input=await readBody(req,16384);if(!input.complete)fail(413,'payload_too_large');
       let value:Json;try{value=object(JSON.parse(input.bytes.toString('utf8')));}catch{return fail(400,'invalid_json');}
       respond(res,200,await external.publicApi(path,value,String(req.headers.authorization||'')));return;
     }
@@ -457,7 +449,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     if (await relayBinaries.handlePublicHttp(req, res, url)) return;
     const match = /^\/hooks\/github\/([a-f0-9]{48})\/([a-f0-9]{48})$/.exec(path);
     if (method === 'POST' && match) {
-      const input = await body(req, options.maxBodyBytes ?? 2 * 1024 * 1024);
+      const input = await readBody(req, options.maxBodyBytes ?? 2 * 1024 * 1024);
       const result = await acceptWebhook(store, match[1]!, match[2]!, req.headers, input.bytes, input.complete);
       respond(res, result.status, result.response);
       // Downstream processing (external GitHub preflight, task/dispatch fan-out, forwards, board queue, branch cleanup)
@@ -673,30 +665,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       return;
     }
     if (path === '/api/me/profile' || path === '/api/users' || path.startsWith('/api/users/')) res.setHeader('Cache-Control', 'private, no-store');
-    let input: Json = {};
-    if (mutation) {
-      const profileRoute = path === '/api/me/profile';
-      if (!req.headers['content-type']?.startsWith('application/json') && !(profileRoute && method === 'DELETE')) fail(415, 'json_required');
-      // Notes and the Manager prompt are written as administrators write them, without a size limit of their own.
-      // Skill library writes accept up to 8 MiB raw files (~12 MiB JSON with base64 asset encoding).
-      const noteWrite = (['PUT','POST'].includes(method) && /^\/api\/repositories\/[^/]+\/knowledge-files(?:\/[^/]+)?$/.test(path)) || method === 'PUT' && (/^\/api\/repositories\/[^/]+\/notes\/[^/]+$/.test(path) || /^\/api\/repositories\/[^/]+\/manager$/.test(path));
-      const skillWrite = (method === 'POST' && (/^\/api\/repositories\/[^/]+\/skills$/.test(path) || path === '/api/me/skills'))
-        || (method === 'PUT' && (/^\/api\/repositories\/[^/]+\/skills\/[^/]+$/.test(path) || /^\/api\/me\/skills\/[^/]+$/.test(path)));
-      const boardDataWrite = method === 'PUT' && /^\/api\/repositories\/[^/]+\/board\/data$/.test(path);
-      const boardExtensionWrite = (method === 'PUT' && /^\/api\/repositories\/[^/]+\/board\/scripts$/.test(path))
-        || (method === 'POST' && /^\/api\/repositories\/[^/]+\/board\/extensions$/.test(path))
-        || (method === 'PUT' && /^\/api\/repositories\/[^/]+\/board\/extensions\/[^/]+$/.test(path))
-        || (method === 'POST' && /^\/api\/repositories\/[^/]+\/board\/extensions\/[^/]+\/runs$/.test(path))
-        || (method === 'POST' && path === '/api/management/commands');
-      const secretWrite = /^\/api\/repositories\/[^/]+\/secrets(?:\/.*)?$/.test(path);
-      const raw = await body(req, profileRoute ? 16 * 1024 : noteWrite ? Infinity : boardDataWrite ? 16 * 1024 * 1024 : (skillWrite || boardExtensionWrite) ? 12 * 1024 * 1024 : secretWrite ? 8 * 1024 * 1024 : 1024 * 1024);
-      if (!raw.complete) fail(413, profileRoute ? 'profile_payload_too_large' : 'payload_too_large');
-      if (profileRoute && method === 'DELETE' && raw.bytes.length === 0) input = {};
-      else {
-        try { input = object(JSON.parse(raw.bytes.toString('utf8'))); }
-        catch (error) { if (error instanceof HttpError) throw error; fail(400, 'invalid_json'); }
-      }
-    }
+    const input: Json = mutation ? await readJsonInput(req, method, path) : {};
     if (path === '/api/setup' && method === 'POST') {
       fields(input, ['username', 'password']);
       const username = text(input.username, 100), encoded = await hashPassword(password(input.password)), id = randomId();
