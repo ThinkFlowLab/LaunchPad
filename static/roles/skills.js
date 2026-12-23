@@ -262,7 +262,7 @@ function roleSkillPicker(role, state, redraw) {
 
   const links = element('div', '', 'actions');
   links.append(
-    consoleLink(`#/projects/${current.id}/roles?view=library`, '管理技能库', '浏览内置 Skill、导入仓库 Skill 或新建控制台 Skill'),
+    consoleLink(`#/projects/${current.id}/roles?tab=library`, '管理技能库', '浏览内置 Skill、导入仓库 Skill 或新建控制台 Skill'),
   );
   wrap.append(group, roleEffectiveSkillsPreview(role, state), links);
   return wrap;
@@ -367,6 +367,7 @@ function roleSettingsCard(role, state, redraw, access) {
   advanced.append(element('summary', rolePageText('advanced')));
   const idLine = note(rolePageText('roleId') + '：' + role.role_id); idLine.dataset.testid = 'role-id'; advanced.append(idLine);
   group('model-extra', '模型检查', advanced).append(roleModelResolution(role, state, access));
+  group('skills', '技能').append(roleSkillPicker(role, state, redraw));
   const prompts = group('prompts', rolePageText('prompts'));
   const system = textarea('system_prompt', state.data.system_prompt, { rows: 6, readOnly: true }); system.setAttribute('aria-label', '系统提示词'); system.readOnly = true;
   prompts.append(field('系统提示词', system), note(rolePageText('systemNote')));
@@ -383,7 +384,6 @@ function roleSettingsCard(role, state, redraw, access) {
     if (!await askConfirm({ title: '恢复角色模板？', body: ['当前角色提示词将替换为默认模板，保存后生效。'], action: '恢复模板' })) return;
     role.persona_prompt = (Object.hasOwn(state.data.role_templates, role.role_id) ? state.data.role_templates[role.role_id] : state.data.role_templates.observer); markRoleDirty(state); redraw();
   }));
-  group('skills', '技能', advanced).append(roleSkillPicker(role, state, redraw));
   group('permissions', '权限', advanced).append(rolePermissionEditor(role, state));
   const budget = group('budget', '预算', advanced);
   const isCustomBudget = role.budget_policy_ref.id !== 'entry-default';

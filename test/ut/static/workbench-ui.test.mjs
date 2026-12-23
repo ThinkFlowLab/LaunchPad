@@ -17,13 +17,13 @@ function loadFn(src, names) {
   return ctx.__exports;
 }
 
-test('parseWorkbenchRoute maps 4 primary tabs, preserves legacy overview subroutes, and redirects overview/roles to ai/roles', () => {
+test('parseWorkbenchRoute maps 4 primary tabs, preserves legacy overview subroutes, and drops retired overview/roles redirect', () => {
   const { parseWorkbenchRoute, roleCapacityMeta } = loadFn(workspaceSrc, ['parseWorkbenchRoute', 'roleCapacityMeta']);
   const { normalizeProjectHash } = loadFn(projectSrc, ['normalizeProjectHash']);
 
   const parse = item => structuredClone(parseWorkbenchRoute(item));
 
-  // Default & 4 primary tabs (Role View merged into AI 团队 -> 角色池)
+  // Default & 4 primary tabs (Role Pool lives directly at AI 团队 -> 角色池)
   assert.deepEqual(parse(''), { view: 'workbench', subview: null, group: 'all', offset: 0 });
   assert.deepEqual(parse(undefined), { view: 'workbench', subview: null, group: 'all', offset: 0 });
   assert.deepEqual(parse('workbench'), { view: 'workbench', subview: null, group: 'all', offset: 0 });
@@ -32,11 +32,10 @@ test('parseWorkbenchRoute maps 4 primary tabs, preserves legacy overview subrout
   assert.deepEqual(parse('delivery'), { view: 'delivery', subview: null, group: 'all', offset: 0 });
   assert.deepEqual(parse('health'), { view: 'health', subview: null, group: 'all', offset: 0 });
 
-  // Legacy overview/roles redirects cleanly into AI 团队 -> 角色池 concurrency board
-  assert.deepEqual(structuredClone(normalizeProjectHash('#/projects/101/overview/roles')), { hash: '#/projects/101/ai/roles?view=board' });
-  assert.deepEqual(structuredClone(normalizeProjectHash('#/projects/101/overview/roles?group=running')), { hash: '#/projects/101/ai/roles?group=running&view=board' });
+  // Legacy overview/roles redirect is removed (no compatibility shim kept).
+  assert.equal(normalizeProjectHash('#/projects/101/overview/roles'), null);
 
-  // Shared role capacity formatter used by both Role Pool split and concurrency board
+  // Shared role capacity formatter used by Role Pool split view
   assert.equal(roleCapacityMeta({ enabled: false, limit: 1, running: [], ready: [] }, 3).text, '已停用');
   assert.equal(roleCapacityMeta({ enabled: true, limit: 1, running: [{ delegated_active: false }], ready: [{}] }, 3).text, '满载 1/1 · 排队 1');
   assert.equal(roleCapacityMeta({ enabled: true, limit: null, running: [], ready: [] }, 4).text, '空闲 0/4');

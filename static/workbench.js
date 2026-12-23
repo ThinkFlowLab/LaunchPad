@@ -768,8 +768,8 @@ function createCollaborationWorkbenchController({
     if ((counts.queued ?? 0) > 0) {
       runTitleGroup.append(badge(`排队 ${counts.queued} 项`, 'warning'));
     }
-    const rolesDrillLink = element('a', '角色并发详情 →', 'wb-section-link');
-    rolesDrillLink.href = `#/projects/${repositoryId}/ai/roles?view=board`;
+    const rolesDrillLink = element('a', '角色池 →', 'wb-section-link');
+    rolesDrillLink.href = `#/projects/${repositoryId}/ai/roles`;
     runHead.append(runTitleGroup, rolesDrillLink);
     runSec.append(runHead);
 

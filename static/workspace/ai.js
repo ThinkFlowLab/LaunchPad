@@ -82,7 +82,7 @@ function aiFilters(label, options, current, params) {
 }
 
 // The selection belongs to the current view. Mount only one detail pane at a time.
-function aiSplit(label, items, selected, renderRow, renderDetail, onSelect) {
+function aiSplit(label, items, selected, renderRow, renderDetail, onSelect, { onBeforeSelect = null } = {}) {
   const split = element('div', '', 'ai-split');
   const list = element('div', '', 'ai-choices');
   list.setAttribute('role', 'group');
@@ -95,7 +95,10 @@ function aiSplit(label, items, selected, renderRow, renderDetail, onSelect) {
     if (clicked) onSelect(item);
   };
   items.forEach((item, index) => {
-    const row = button('', () => select(index, true), 'quiet ai-choice');
+    const row = button('', async () => {
+      if (onBeforeSelect && !(await onBeforeSelect(item))) return;
+      select(index, true);
+    }, 'quiet ai-choice');
     renderRow(row, item);
     list.append(row);
   });
@@ -278,7 +281,123 @@ async function aiHistoryPage(id, params, start) {
   return [form, list, aiPager(params, start, data.summary.all)];
 }
 
-function aiRoleDetail(id, role, board) {
+function aiRoleSkillHasSlugConflict(draftRole, skillLibrary) {
+  const byId = new Map((skillLibrary?.skills || []).map(skill => [skill.id, skill]));
+  const seen = new Map();
+  for (const ref of roleSkillRefs(draftRole)) {
+    const slug = skillIdToSlug(ref.skill_id, byId);
+    const prior = seen.get(slug);
+    if (prior && (prior.skill_id !== ref.skill_id || Number(prior.version) !== Number(ref.version))) return slug;
+    if (!prior) seen.set(slug, ref);
+  }
+  return null;
+}
+
+function aiRoleSkillsSection(id, role, board, skillEditor) {
+  const sec = element('section', '', 'ai-role-skills');
+  sec.dataset.testid = 'ai-role-skills-section';
+  const editingThis = skillEditor?.roleId === role.role;
+  const line = element('div', '', 'ai-bar ai-section-title');
+  const actions = element('div', '', 'ai-section-links');
+  if (board.can_edit && skillEditor) {
+    const editBtn = button(editingThis ? '收起编辑' : '编辑技能', () => {
+      if (editingThis) void skillEditor.cancel();
+      else void skillEditor.open(role);
+    }, 'quiet');
+    editBtn.dataset.testid = 'ai-role-edit-skills';
+    actions.append(editBtn);
+  }
+  actions.append(consoleLink(`#/projects/${id}/roles?tab=library`, '技能库'));
+  line.append(element('h3', '绑定技能'), actions);
+  sec.append(line);
+
+  if (skillEditor?.notice && skillEditor.notice.roleId === role.role) {
+    const flash = element('p', skillEditor.notice.text, 'view-success ai-role-skills-notice');
+    flash.setAttribute('role', 'status');
+    flash.dataset.testid = 'ai-role-skills-notice';
+    sec.append(flash);
+  }
+
+  if (editingThis) {
+    const editorBox = element('div', '', 'ai-role-skill-editor');
+    editorBox.dataset.testid = 'ai-role-skill-editor';
+    if (skillEditor.loading) {
+      const loading = note('正在读取项目技能库与角色配置…');
+      loading.setAttribute('role', 'status');
+      editorBox.append(loading);
+    } else if (skillEditor.loadError) {
+      const err = element('p', skillEditor.loadError, 'view-error');
+      err.setAttribute('role', 'alert');
+      const retryRow = element('div', '', 'actions ai-role-skill-editor-actions');
+      retryRow.append(
+        button('重试读取', () => void skillEditor.open(role, { forceReload: true })),
+        button('取消', () => void skillEditor.cancel({ skipConfirm: true }), 'quiet'),
+      );
+      editorBox.append(err, retryRow);
+    } else if (skillEditor.draftRole && skillEditor.pickerState) {
+      const pickerWrap = roleSkillPicker(skillEditor.draftRole, skillEditor.pickerState, () => skillEditor.redraw());
+      // Remove duplicate library link inside inline picker since section header already links to 技能库.
+      const extraActions = pickerWrap.querySelector(':scope > .actions');
+      if (extraActions) extraActions.remove();
+      editorBox.append(pickerWrap);
+
+      if (skillEditor.saveError) {
+        const err = element('p', skillEditor.saveError, 'view-error');
+        err.setAttribute('role', 'alert');
+        editorBox.append(err);
+      }
+
+      const conflictSlug = aiRoleSkillHasSlugConflict(skillEditor.draftRole, skillEditor.pickerState.skillLibrary);
+      const saveRow = element('div', '', 'actions ai-role-skill-editor-actions');
+      const saveBtn = button(skillEditor.saving ? '正在保存…' : '保存技能', () => void skillEditor.save(), 'btn-primary');
+      saveBtn.dataset.testid = 'ai-role-save-skills';
+      saveBtn.disabled = !!skillEditor.saving || !skillEditor.pickerState.dirty || Boolean(conflictSlug);
+      const cancelBtn = button('取消', () => void skillEditor.cancel(), 'quiet');
+      cancelBtn.dataset.testid = 'ai-role-cancel-skills';
+      cancelBtn.disabled = !!skillEditor.saving;
+      saveRow.append(saveBtn, cancelBtn);
+      if (skillEditor.conflict) {
+        const reloadBtn = button('重新读取最新配置', () => void skillEditor.open(role, { forceReload: true }), 'quiet');
+        reloadBtn.dataset.testid = 'ai-role-reload-skills';
+        saveRow.append(reloadBtn);
+      }
+      editorBox.append(saveRow);
+    }
+    sec.append(editorBox);
+    return sec;
+  }
+
+  const bound = Array.isArray(role.skills) ? role.skills : [];
+  if (bound.length) {
+    const chips = element('ul', '', 'ai-role-skill-chips');
+    chips.dataset.testid = 'ai-role-skill-chips';
+    for (const skill of bound) {
+      const li = element('li', '', 'ai-role-skill-chip');
+      li.dataset.skillId = skill.skill_id;
+      li.dataset.skillSlug = skill.slug;
+      const originLabel = (typeof skillOriginLabels === 'object' && skillOriginLabels[skill.origin]) || skill.origin;
+      const originTone = (typeof skillOriginTones === 'object' && skillOriginTones[skill.origin]) || '';
+      li.append(element('strong', skill.name || skill.slug));
+      if (skill.name && skill.name !== skill.slug) li.append(element('span', skill.slug, 'muted ai-role-skill-slug'));
+      li.append(badge(originLabel, originTone), element('span', `v${skill.version}`, 'muted ai-role-skill-ver'));
+      if (skill.has_upgrade) li.append(badge(`可升级 v${skill.latest_version}`, 'warning'));
+      chips.append(li);
+    }
+    sec.append(chips);
+  } else {
+    sec.append(element('p', role.role === 'qa'
+      ? '当前未绑定 Skill（独立 QA 默认保持轻量闸门，不自动叠加仓库 .agents/skills/）。'
+      : '当前未显式勾选 Skill。', 'muted ai-role-skills-empty'));
+  }
+
+  if (role.role !== 'qa' && Array.isArray(board.repository_skills) && board.repository_skills.length) {
+    const repoList = board.repository_skills.map(slug => `.agents/skills/${slug}`).join('、');
+    sec.append(element('p', `运行时自动叠加可信基准分支仓库 Skill：${repoList}（同名以显式勾选优先）。`, 'muted ai-role-repo-skills-note'));
+  }
+  return sec;
+}
+
+function aiRoleDetail(id, role, board, skillEditor = null) {
   const base = '#/projects/' + id;
   const projectConcurrency = board.project?.task_concurrency ?? null;
   const unsupportedQueue = Array.isArray(board.unsupported) && board.unsupported.includes('role_queue');
@@ -319,7 +438,12 @@ function aiRoleDetail(id, role, board) {
     pair.append(element('dt', key), element('dd', value));
     config.append(pair);
   }
-  box.append(head, element('p', roleConfigDuty(role.role, role.responsibility) || '尚未填写职责'), config);
+  box.append(
+    head,
+    element('p', roleConfigDuty(role.role, role.responsibility) || '尚未填写职责'),
+    config,
+    aiRoleSkillsSection(id, role, board, skillEditor),
+  );
 
   const heading = (caption, links) => {
     const line = element('div', '', 'ai-bar ai-section-title');
@@ -362,13 +486,12 @@ function aiRoleDetail(id, role, board) {
   return box;
 }
 
-function aiRolePool(id, data, params, remember, { updatedAt = null, onRefresh = null, onSelectView = null, onInspectRole = null } = {}) {
+function aiRolePool(id, data, params, remember, { updatedAt = null, onRefresh = null, skillEditor = null } = {}) {
   const active = role => (role.running || []).some(run => !run.delegated_active);
   const queued = role => (role.ready || []).length > 0;
   const allRoles = data.roles || [];
   const enabledRoles = allRoles.filter(r => r.enabled);
   const projectConcurrency = data.project?.task_concurrency ?? null;
-  const unsupportedQueue = Array.isArray(data.unsupported) && data.unsupported.includes('role_queue');
   const activeRoleCount = enabledRoles.filter(active).length;
   const queuedTaskCount = data.project?.queued_tasks ?? 0;
   const capacityWaitingCount = data.project?.capacity_waiting_tasks ?? 0;
@@ -376,7 +499,7 @@ function aiRolePool(id, data, params, remember, { updatedAt = null, onRefresh = 
   const runningSlots = data.project?.running_tasks ?? 0;
   const maxSlots = projectConcurrency ?? '—';
 
-  // Live project concurrency & queue status summary (merged from 项目总览 → 角色视图).
+  // Live project concurrency & queue status summary.
   const summaryStrip = element('div', '', 'ai-pool-summary');
   const summaryMain = element('div', '', 'ai-pool-summary-main');
   const liveStats = element('div', '', 'workbench-live-stats');
@@ -416,33 +539,20 @@ function aiRolePool(id, data, params, remember, { updatedAt = null, onRefresh = 
     ['idle', '空闲', allRoles.filter(role => role.enabled && !active(role) && !queued(role))],
   ];
   const [group, , roles] = groups.find(([key]) => key === params.get('group')) || groups[0];
-  const viewMode = params.get('view') === 'board' ? 'board' : 'pool';
 
   const bar = element('div', '', 'ai-bar');
-  // A new load group starts with its own default Bot while keeping the active view mode.
   const groupParams = new URLSearchParams(params);
   groupParams.delete('role');
   bar.append(aiFilters('角色负载', groups.map(([key, name, rows]) => [key, name, rows.length]), group, groupParams));
 
   const actions = element('div', '', 'ai-pool-actions');
-  const viewSwitch = element('div', '', 'ai-pool-view-switch');
-  viewSwitch.setAttribute('role', 'group');
-  viewSwitch.setAttribute('aria-label', '角色池视图切换');
-  for (const [mode, label, testId] of [['pool', '分栏详情', 'ai-pool-view-pool'], ['board', '并发总览', 'ai-pool-view-board']]) {
-    const btn = button(label, () => onSelectView?.(mode), 'quiet');
-    btn.dataset.poolView = mode;
-    btn.dataset.testid = testId;
-    btn.setAttribute('aria-pressed', String(viewMode === mode));
-    if (viewMode === mode) btn.classList.add('is-active');
-    viewSwitch.append(btn);
-  }
   const manager = element('a', 'Manager 提示词与规则', 'button-link btn-secondary');
   manager.href = '#/projects/' + id + '/roles?tab=manager';
   manager.dataset.testid = 'ai-pool-manager-link';
   const library = element('a', '技能库', 'button-link btn-secondary');
   library.href = '#/projects/' + id + '/roles?tab=library';
   library.dataset.testid = 'ai-pool-library-link';
-  actions.append(viewSwitch, manager, library);
+  actions.append(manager, library);
   if (data.can_edit) {
     const add = element('a', '新增 Bot', 'button-link btn-primary');
     add.href = '#/projects/' + id + '/roles?new=1';
@@ -452,33 +562,10 @@ function aiRolePool(id, data, params, remember, { updatedAt = null, onRefresh = 
   bar.append(actions);
 
   const footer = element('div', '', 'ai-bar ai-pool-footer');
-  const disabledHiddenCount = viewMode === 'board' ? roles.filter(r => !r.enabled).length : 0;
-  footer.append(element('p', disabledHiddenCount > 0
-    ? `角色配置与技能绑定仅对本项目生效；并发总览已隐藏 ${disabledHiddenCount} 个已停用角色，可在「分栏详情」查看。`
-    : '角色配置与技能绑定仅对本项目生效。', 'muted'));
+  footer.append(element('p', '角色配置与技能绑定仅对本项目生效。', 'muted'));
   const overview = consoleLink('#/projects/' + id + '/roles', '全部角色与后端状态');
   overview.dataset.testid = 'ai-pool-all-roles';
   footer.append(overview);
-
-  if (viewMode === 'board') {
-    const visibleRoles = roles.filter(r => r.enabled);
-    if (!visibleRoles.length) {
-      return [summaryStrip, bar, consoleState('暂无符合条件的启用角色', '可以切换其他负载状态或切回「分栏详情」查看。'), footer];
-    }
-    const roleTable = element('div', '', 'role-board-table');
-    roleTable.dataset.testid = 'project-role-board';
-    const roleHead = element('div', '', 'role-board-head');
-    roleHead.append(
-      element('span', '角色与执行后端'),
-      element('span', '状态 / 容量'),
-      element('span', '正在执行'),
-      element('span', '排队队列'),
-    );
-    const roleRows = element('div', '', 'role-board-rows');
-    roleRows.append(...visibleRoles.map(r => renderRoleBoardRow(r, unsupportedQueue, projectConcurrency, { onInspectRole })));
-    roleTable.append(roleHead, roleRows);
-    return [summaryStrip, bar, roleTable, footer];
-  }
 
   if (!roles.length) return [summaryStrip, bar, consoleState('暂无符合条件的 Bot', '可以切换其他负载状态查看。'), footer];
   const selected = roles.find(r => r.role === params.get('role')) || roles.find(active) || roles[0];
@@ -486,7 +573,8 @@ function aiRolePool(id, data, params, remember, { updatedAt = null, onRefresh = 
     const cap = roleCapacityMeta(role, projectConcurrency);
     const status = element('span', '', 'ai-load');
     status.append(aiStatus(cap.text, cap.tone));
-    const caption = aiCaption(role.name || role.role, (roleDutyLabels[role.kind] || role.role) + ' · ' + roleBackendModelText(role));
+    const skillSummary = Number.isFinite(role.skill_count) ? ` · ${role.skill_count} 项技能` : '';
+    const caption = aiCaption(role.name || role.role, (roleDutyLabels[role.kind] || role.role) + ' · ' + roleBackendModelText(role) + skillSummary);
     const livePreview = cap.activeRuns.length > 0
       ? `${roleTaskRefLabel(cap.activeRuns[0])} ${clipText(cap.activeRuns[0].summary || (kindLabels[cap.activeRuns[0].kind] || cap.activeRuns[0].kind), 26)}`
       : cap.delegatedRuns.length > 0
@@ -497,7 +585,9 @@ function aiRolePool(id, data, params, remember, { updatedAt = null, onRefresh = 
     if (livePreview) caption.append(element('small', livePreview, 'ai-choice-live'));
     row.dataset.role = role.role;
     row.append(aiAvatar(role.role, role.name), caption, status);
-  }, role => aiRoleDetail(id, role, data), role => remember('role', role.role));
+  }, role => aiRoleDetail(id, role, data, skillEditor), role => remember('role', role.role), {
+    onBeforeSelect: skillEditor ? nextRole => skillEditor.beforeRoleSwitch(nextRole) : null,
+  });
   split.classList.add('ai-pool');
   return [summaryStrip, bar, split, footer];
 }
@@ -512,6 +602,132 @@ function projectAiPage() {
   const live = () => token === renderToken && owner === me && hash === location.hash && section.isConnected;
   const expanded = { initialized: false, id: null };
   const cards = new Map();
+  let skillLoadSeq = 0;
+  const skillEditor = {
+    roleId: null,
+    loading: false,
+    saving: false,
+    conflict: false,
+    loadError: '',
+    saveError: '',
+    rolesData: null,
+    skillLibrary: null,
+    draftRole: null,
+    pickerState: null,
+    notice: null,
+    redraw() {
+      if (!live() || !lastBoard) return;
+      renderPool(lastBoard, { force: true });
+    },
+    async open(role, { forceReload = false } = {}) {
+      if (!live()) return;
+      if (this.roleId && this.roleId !== role.role && this.pickerState?.dirty && !forceReload) {
+        const ok = await askConfirm({ title: '放弃未保存的技能修改？', body: ['切换编辑角色将放弃当前未保存的技能更改。'], action: '放弃并切换' });
+        if (!ok || !live()) return;
+      }
+      const seq = ++skillLoadSeq;
+      remember('role', role.role);
+      this.roleId = role.role;
+      this.loading = true;
+      this.saving = false;
+      this.conflict = false;
+      this.loadError = '';
+      this.saveError = '';
+      this.notice = null;
+      this.draftRole = null;
+      this.pickerState = null;
+      this.redraw();
+      try {
+        const [rolesData, skillLibrary] = await Promise.all([
+          api(`/api/repositories/${id}/roles`),
+          api(`/api/repositories/${id}/skills?limit=100`),
+        ]);
+        if (!live() || seq !== skillLoadSeq || this.roleId !== role.role) return;
+        const found = (rolesData?.configuration?.roles || []).find(entry => entry.role_id === role.role);
+        if (!found) {
+          this.loading = false;
+          this.loadError = '未找到该角色配置，请刷新后重试。';
+          this.redraw();
+          return;
+        }
+        const draftRole = structuredClone(found);
+        this.rolesData = rolesData;
+        this.skillLibrary = skillLibrary;
+        this.draftRole = draftRole;
+        this.pickerState = {
+          data: rolesData,
+          skillLibrary,
+          dirty: false,
+        };
+        this.loading = false;
+        this.redraw();
+      } catch (err) {
+        if (!live() || seq !== skillLoadSeq || this.roleId !== role.role) return;
+        this.loading = false;
+        this.loadError = readErrorText(err);
+        this.redraw();
+      }
+    },
+    async cancel({ skipConfirm = false } = {}) {
+      if (!live()) return true;
+      if (!skipConfirm && this.pickerState?.dirty) {
+        const ok = await askConfirm({ title: '放弃未保存的技能修改？', body: ['关闭编辑器将丢弃本次未保存的技能勾选。'], action: '放弃更改' });
+        if (!ok || !live()) return false;
+      }
+      skillLoadSeq++;
+      this.roleId = null;
+      this.loading = false;
+      this.saving = false;
+      this.conflict = false;
+      this.loadError = '';
+      this.saveError = '';
+      this.draftRole = null;
+      this.pickerState = null;
+      if (lastBoard) renderPool(lastBoard, { force: true });
+      return true;
+    },
+    async beforeRoleSwitch(nextRole) {
+      if (!this.roleId || this.roleId === nextRole.role) return true;
+      return this.cancel();
+    },
+    async save() {
+      if (!live() || !this.draftRole || !this.rolesData || this.saving) return;
+      const roleId = this.roleId;
+      const roleName = this.draftRole.name || roleId;
+      this.saving = true;
+      this.saveError = '';
+      this.conflict = false;
+      this.redraw();
+      try {
+        await api(`/api/repositories/${id}/roles`, 'PUT', {
+          expected_revision: this.rolesData.configuration.revision,
+          roles: [{ role_id: roleId, skill_refs: roleSkillRefs(this.draftRole) }],
+        });
+        if (!live()) return;
+        if (current?.id === id && current.rolesDraft && !current.rolesDraft.dirty) current.rolesDraft = null;
+        this.roleId = null;
+        this.loading = false;
+        this.saving = false;
+        this.draftRole = null;
+        this.pickerState = null;
+        this.notice = { roleId, text: `已保存「${roleName}」的技能绑定，新任务将使用最新配置。` };
+        await load({ manual: true });
+      } catch (err) {
+        if (!live()) return;
+        this.saving = false;
+        if (err.code === 'role_configuration_conflict') {
+          this.conflict = true;
+          this.saveError = '角色配置已被别人修改，请重新读取最新配置后再保存。';
+        } else if (err.code === 'skill_version_conflict') {
+          const slug = err.detail?.slug ? `（Skill：${err.detail.slug}）` : '';
+          this.saveError = `同一角色勾选了同名 Skill 的不同版本或来源${slug}，请只保留一个后再保存。`;
+        } else {
+          this.saveError = readErrorText(err);
+        }
+        this.redraw();
+      }
+    },
+  };
   const remember = (key, value) => {
     if (!live()) return;
     if (value) params.set(key, value); else params.delete(key);
@@ -522,19 +738,25 @@ function projectAiPage() {
   const restoreFocus = focus => {
     if (!focus || focus.isConnected) return;
     const task = focus.dataset.attentionTask, toggle = focus.dataset.aiToggle;
-    const roleKey = focus.dataset.role, viewKey = focus.dataset.poolView, inspectKey = focus.dataset.roleInspect;
+    const roleKey = focus.dataset.role;
+    const skillCheck = focus.dataset.skillId ? `[data-skill-id="${CSS.escape(focus.dataset.skillId)}"]` : '';
+    const testId = focus.dataset.testid;
     const target = task ? section.querySelector('[data-attention-task="' + CSS.escape(task) + '"]')
       : toggle ? section.querySelector('[data-ai-toggle="' + CSS.escape(toggle) + '"]')
       : roleKey ? section.querySelector('[data-role="' + CSS.escape(roleKey) + '"]')
-      : viewKey ? section.querySelector('[data-pool-view="' + CSS.escape(viewKey) + '"]')
-      : inspectKey ? (section.querySelector('[data-role-inspect="' + CSS.escape(inspectKey) + '"]') || section.querySelector('[data-role="' + CSS.escape(inspectKey) + '"]'))
+      : skillCheck ? section.querySelector('.ai-role-skill-editor input' + skillCheck)
+      : testId ? section.querySelector('[data-testid="' + CSS.escape(testId) + '"]')
       : focus.dataset.poolRefresh !== undefined ? section.querySelector('[data-pool-refresh]')
       : Array.from(section.querySelectorAll('a')).find(a => a.href === focus.href);
     target?.focus({ preventScroll: true });
   };
   const renderPool = (data, { force = false } = {}) => {
-    const viewKey = params.get('view') === 'board' ? 'board' : 'pool';
-    const nextSig = JSON.stringify([data, viewKey, params.get('group') || 'all']);
+    // Pause background DOM replacement while inline skill editor is open so unsaved selections are never lost.
+    if (!force && skillEditor.roleId) {
+      refreshWorkbenchTimes(section);
+      return;
+    }
+    const nextSig = JSON.stringify([data, params.get('group') || 'all', skillEditor.roleId, skillEditor.notice?.text || '']);
     if (!force && lastBoardSig === nextSig && section.querySelector('.ai-pool-summary') && !section.querySelector('.workspace-role-status.view-error')) {
       refreshWorkbenchTimes(section);
       return;
@@ -544,15 +766,7 @@ function projectAiPage() {
     const nodes = aiRolePool(id, data, params, remember, {
       updatedAt: lastBoardAt,
       onRefresh: () => void load({ manual: true }),
-      onSelectView: mode => {
-        remember('view', mode === 'board' ? 'board' : null);
-        if (lastBoard) renderPool(lastBoard, { force: true });
-      },
-      onInspectRole: roleId => {
-        remember('role', roleId);
-        remember('view', null);
-        if (lastBoard) renderPool(lastBoard, { force: true });
-      },
+      skillEditor,
     });
     section.replaceChildren(...nodes);
     restoreFocus(focus);

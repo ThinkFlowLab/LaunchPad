@@ -122,32 +122,31 @@ test('role view, task flow list view, and #/tasks/:id two-level collapsible deta
 
   try {
     await page.setViewportSize({ width: 1440, height: 920 });
-    await page.goto(f.h.admin + '/#/projects/101/overview/roles');
+    await page.goto(f.h.admin + '/#/projects/101/ai/roles');
     await page.getByLabel('用户名', { exact: true }).fill('administrator');
     await page.getByLabel('密码', { exact: true }).fill(f.password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
 
-    // 1. Legacy overview/roles redirects cleanly to AI 团队 -> 角色池 (concurrency board)
-    await expect(page).toHaveURL(/#\/projects\/101\/ai\/roles\?view=board$/);
+    // 1. AI 团队 -> 角色池 (single split view with live concurrency & inline skills)
+    await expect(page).toHaveURL(/#\/projects\/101\/ai\/roles$/);
     await expect(page.locator('#console-sidebar [aria-current=page]')).toHaveText('角色池');
-    await expect(page.getByTestId('ai-pool-view-board')).toHaveAttribute('aria-pressed', 'true');
-    const roleBoard = page.getByTestId('project-role-board');
-    await expect(roleBoard).toBeVisible();
-    // No inline configuration forms mixed into the concurrency board
-    expect(await roleBoard.locator('select, textarea, input').count()).toBe(0);
+    await expect(page.getByTestId('ai-pool-view-board')).toHaveCount(0);
+    await expect(page.locator('.ai-pool')).toBeVisible();
 
-    const devRow = page.locator('[data-role-row="dev"]');
+    const devRow = page.locator('[data-role="dev"]');
     await expect(devRow).toContainText('gpt-5.4');
     await expect(devRow).toContainText('满载 1/1 · 排队 1');
     await expect(devRow).toContainText('#952');
-    await expect(devRow).toContainText('#944');
-    await expect(devRow).toContainText('等并发名额');
+    const detailPane = page.locator('.ai-pane');
+    await expect(detailPane).toContainText('#952');
+    await expect(detailPane).toContainText('#944');
+    await expect(detailPane).toContainText('等并发名额');
 
     // #1090: a role without its own limit but idle still shows the shared project concurrency as the denominator.
-    const testRow = page.locator('[data-role-row="test"]');
+    const testRow = page.locator('[data-role="test"]');
     await expect(testRow).toContainText('空闲 0/3');
     // A role with its own limit keeps that limit instead of the project concurrency.
-    const reviewerRow = page.locator('[data-role-row="reviewer"]');
+    const reviewerRow = page.locator('[data-role="reviewer"]');
     await expect(reviewerRow).toContainText('空闲 0/2');
 
     // Changing the project concurrency must repaint the role rows, not only the top bar.
@@ -161,9 +160,11 @@ test('role view, task flow list view, and #/tasks/:id two-level collapsible deta
     expect((await f.admin('/api/repositories/101/policy', 'PATCH', { task_concurrency: 1 })).status).toBe(200);
 
     // Manager delegated active task to Dev, so Manager is not double-counted as actively executing #952, while showing queued #940
-    const mgrRow = page.locator('[data-role-row="manager"]');
+    const mgrRow = page.locator('[data-role="manager"]');
     await expect(mgrRow).toContainText('已委派子角色推进中');
-    await expect(mgrRow).toContainText('#940');
+    await mgrRow.click();
+    await expect(detailPane).toContainText('已委派子角色推进中');
+    await expect(detailPane).toContainText('#940');
     await expect(page.locator('.workbench-live-stats')).toContainText('排队中：1 项（另 1 项等并发名额）');
 
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
@@ -323,9 +324,7 @@ test('role view, task flow list view, and #/tasks/:id two-level collapsible deta
     await page.locator('.wb-drill-bar').getByRole('link', { name: '角色池 →', exact: true }).click();
     await expect(page).toHaveURL(/#\/projects\/101\/ai\/roles$/);
     await expect(page.locator('[data-role="dev"]')).toContainText('gpt-5.4');
-    await page.getByTestId('ai-pool-view-board').click();
-    await expect(page.locator('[data-role-row="dev"]')).toContainText('gpt-5.4');
-    await expect(page.getByTestId('ai-pool-view-board')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.getByTestId('ai-pool-view-board')).toHaveCount(0);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 
     // 4. Read-only viewer perspective (`tasks.read` only): hides `+ 新建任务` and task mutation controls
@@ -334,9 +333,10 @@ test('role view, task flow list view, and #/tasks/:id two-level collapsible deta
     await page.getByLabel('用户名', { exact: true }).fill('ro-viewer');
     await page.getByLabel('密码', { exact: true }).fill(f.viewerPassword);
     await page.getByRole('button', { name: '登录', exact: true }).click();
-    await page.goto(f.h.admin + '/#/projects/101/overview/roles');
-    await expect(page.getByTestId('project-role-board')).toBeVisible();
+    await page.goto(f.h.admin + '/#/projects/101/ai/roles');
+    await expect(page.locator('.ai-pool')).toBeVisible();
     await expect(page.locator('.workbench-new-task')).toBeHidden();
+    await expect(page.getByTestId('ai-role-edit-skills')).toHaveCount(0);
     await page.setViewportSize({ width: 390, height: 844 });
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     await page.setViewportSize({ width: 1440, height: 920 });

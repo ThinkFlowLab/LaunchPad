@@ -4,7 +4,7 @@
 // 2. "Issue 与 PR" (Objects, overview/objects, overview/issues, overview/prs): per-Issue and per-PR lifecycle boards with expandable dispatch/task chains.
 // 3. "交付指标" (Delivery Metrics, overview/delivery): real-time objective PR delivery efficiency, quality stability, Nightly/release health, guardrails, formal approval observation, and weekly trend.
 // 4. "项目体检" (Project Checkup, formerly AI Evaluation & Roadmap, overview/health, legacy overview/summary): 6-dim native SVG health radar, trend, findings, public board link, and unified roadmap goals.
-// Role concurrency monitoring has been merged into AI 团队 -> 角色池 (#/projects/:id/ai/roles); legacy overview/roles redirects there in normalizeProjectHash.
+// Role concurrency monitoring & inline skill management live in AI 团队 -> 角色池 (#/projects/:id/ai/roles).
 // Secondary drill-down route overview/tasks remains fully functional with return links to overview and role pool.
 // The retired overview/ops route falls back to the delivery tab so saved links keep working.
 

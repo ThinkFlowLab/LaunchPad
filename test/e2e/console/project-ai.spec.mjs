@@ -122,18 +122,30 @@ test('desktop project AI views link scoped decisions, live tasks, filtered histo
     await expect(body.locator('.workspace-role-status')).toContainText('共启用 6 个项目角色');
     await expect(body.locator('.ai-pane')).toContainText('项目列表');
     await expect(body.locator('.ai-properties')).toContainText('并发容量');
+    // Duplicate concurrency board view toggle is removed; only the single split view remains.
+    await expect(body.getByTestId('ai-pool-view-board')).toHaveCount(0);
+    await expect(body.getByTestId('project-role-board')).toHaveCount(0);
+    // Bound skills are visible directly in Role Pool detail pane and editable inline without leaving the page.
+    const skillsSection = body.getByTestId('ai-role-skills-section');
+    await expect(skillsSection).toBeVisible();
+    await expect(skillsSection.getByTestId('ai-role-skill-chips')).toContainText('test-driven-development');
     await checkDesktopWidths(page, 'roles');
-    // Switch to merged Concurrency Board view inside Role Pool and drill back into a role profile.
-    await body.getByTestId('ai-pool-view-board').click();
-    await expect(page).toHaveURL(/ai\/roles\?view=board$/);
-    await expect(body.getByTestId('project-role-board')).toBeVisible();
-    await expect(body.locator('[data-role-row="dev"]')).toContainText('项目列表');
-    await checkDesktopWidths(page, 'roles');
-    await body.locator('[data-role-inspect="manager"]').click();
+    await skillsSection.getByTestId('ai-role-edit-skills').click();
+    const inlineEditor = body.getByTestId('ai-role-skill-editor');
+    await expect(inlineEditor).toBeVisible();
+    await inlineEditor.locator('input[data-skill-id="builtin:roadmap-decomposition"]').check();
+    await inlineEditor.getByTestId('ai-role-save-skills').click();
+    await expect(body.getByTestId('ai-role-skill-editor')).toHaveCount(0);
+    await expect(body.getByTestId('ai-role-skills-notice')).toContainText('已保存');
+    await expect(body.getByTestId('ai-role-skill-chips')).toContainText('roadmap-decomposition');
+    await body.locator('[data-role="manager"]').click();
     await expect(page).toHaveURL(/ai\/roles\?role=manager$/);
     await expect(body.locator('.ai-pane')).toContainText('汇总本周合并记录');
+    await expect(body.getByTestId('ai-role-skill-chips')).toContainText('project-cognition');
     await page.reload();
     await expect(body.locator('[data-role=manager]')).toHaveAttribute('aria-pressed', 'true');
+    await body.locator('[data-role="dev"]').click();
+    await expect(body.getByTestId('ai-role-skill-chips')).toContainText('roadmap-decomposition');
     await body.locator('.ai-tabs').getByText('执行中 1').click();
     await expect(page).toHaveURL(/ai\/roles\?group=running$/);
     await expect(body.locator('[data-role=dev]')).toHaveAttribute('aria-pressed', 'true');
@@ -192,7 +204,10 @@ test('a read-only project grant exposes the pool without Bot or release controls
     await page.getByLabel('密码', { exact: true }).fill(password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
     await expect(page.locator('.ai-pool')).toContainText('Manager');
+    await expect(page.getByTestId('ai-role-skills-section')).toBeVisible();
+    await expect(page.getByTestId('ai-role-skill-chips')).toContainText('roadmap-decomposition');
     // Mutating Bot controls stay hidden without roles.edit, while read-only browsing links remain reachable.
+    await expect(page.getByTestId('ai-role-edit-skills')).toHaveCount(0);
     await expect(page.getByRole('link', { name: '新增 Bot', exact: true })).toHaveCount(0);
     await expect(page.getByRole('link', { name: '配置 Bot', exact: true })).toHaveCount(0);
     await expect(page.locator('.ai-page a[href="#/projects/101/roles?new=1"]')).toHaveCount(0);

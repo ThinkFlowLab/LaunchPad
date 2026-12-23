@@ -88,7 +88,11 @@ function rolesConsole() {
       if (current.item && !role) {
         fields.append(note('这个角色已不存在，请在团队角色列表中选择角色。'));
       } else if (role) {
-        roleDraftStatus = note(roleVersionText(state)); roleDraftStatus.dataset.roleVersion = ''; fields.append(roleDraftStatus);
+        if (state.data.can_edit === false) {
+          roleDraftStatus = note(roleVersionText(state));
+          roleDraftStatus.dataset.roleVersion = '';
+          fields.append(roleDraftStatus);
+        }
         if (role.role_id === 'manager') {
           const callout = element('div', '', 'manager-tab-callout');
           callout.dataset.testid = 'manager-tab-callout';
@@ -148,7 +152,7 @@ function rolesConsole() {
       if (state.dirty && !await askConfirm({ title: '放弃未保存的更改？', body: ['将丢弃这次修改，并重新读取已保存的配置。'], action: '放弃更改' })) return;
       if (!live()) return; target.rolesDraft = null; await read();
     };
-    const dirtyText = state.data.configured === false ? rolePageText('defaultDirty') : '有未保存的更改。保存后新任务会用新配置，正在运行的任务不受影响。';
+    const dirtyText = state.data.configured === false ? rolePageText('defaultDirty') : roleVersionText(state);
     const actions = consoleSaveBar({
       status: state.busy ? '正在读取或保存…' : state.dirty ? dirtyText : roleVersionText(state),
       dirty: !!state.dirty,
@@ -162,6 +166,10 @@ function rolesConsole() {
     });
     actions.classList.add('role-save');
     state.saveBar = actions;
+    if (activeTab === 'team' && role && state.data.can_edit !== false && !state.rolesError) {
+      roleDraftStatus = actions.statusEl;
+      actions.statusEl.dataset.roleVersion = '';
+    }
     if (activeTab === 'team' && state.data.can_edit === false && !state.rolesError) {
       for (const control of fields.querySelectorAll('button, input, select, textarea')) control.disabled = true;
     } else if ((activeTab === 'team' && !state.rolesError) || state.dirty || state.conflict) holder.append(actions);

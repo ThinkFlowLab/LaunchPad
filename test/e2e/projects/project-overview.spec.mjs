@@ -41,14 +41,12 @@ test('project defaults to collaboration workbench and switches cleanly to health
     await expect(page.locator('[data-workbench-view="health"]')).toHaveAttribute('aria-current','page');
     await expect(page.getByTestId('project-caretaking-overview')).toBeVisible();
 
-    // Switch to AI 团队 -> 角色池 (merged Role View) via footer quick link, toggle concurrency board, then open Task View
+    // Switch to AI 团队 -> 角色池 via footer quick link, verify split pool view, then open Task View
     await page.locator('.workbench-quick-links').getByRole('link',{name:'角色池 →',exact:true}).click();
     await expect(page).toHaveURL(/ai\/roles$/);
     await expect(page.locator('#console-sidebar [aria-current=page]')).toHaveText('角色池');
     await expect(page.locator('[data-role="manager"]')).toContainText('排队 12');
-    await page.getByTestId('ai-pool-view-board').click();
-    await expect(page.getByTestId('project-role-board')).toBeVisible();
-    await expect(page.locator('[data-role-row="manager"]')).toContainText('排队 12');
+    await expect(page.getByTestId('ai-pool-view-board')).toHaveCount(0);
 
     // Switch to Task View via Role Pool summary bar link
     await page.locator('[data-workbench-view="tasks"]').click();

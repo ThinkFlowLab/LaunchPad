@@ -242,11 +242,11 @@ test('human-AI collaboration workbench renders 4 sections + collapsed blockers, 
     }).toBe('queued');
     await expect(decSec.locator('[data-task-id="t-wb-help"]')).toHaveCount(0);
 
-    // 4. Drill-down from "AI 正在干什么" to AI 团队 -> 角色池 (concurrency board) & overview tab switching (Issue 与 PR, 交付指标, 项目体检)
-    await wb.getByRole('link', { name: '角色并发详情 →', exact: true }).click();
-    await expect(page).toHaveURL(/#\/projects\/101\/ai\/roles\?view=board$/);
+    // 4. Drill-down from "AI 正在干什么" to AI 团队 -> 角色池 & overview tab switching (Issue 与 PR, 交付指标, 项目体检)
+    await wb.getByRole('link', { name: '角色池 →', exact: true }).click();
+    await expect(page).toHaveURL(/#\/projects\/101\/ai\/roles$/);
     await expect(page.locator('#console-sidebar [aria-current=page]')).toHaveText('角色池');
-    await expect(page.getByTestId('project-role-board')).toBeVisible();
+    await expect(page.locator('.ai-pool')).toBeVisible();
 
     await page.goto(h.admin + '/#/projects/101/overview');
     await page.locator('[data-workbench-view="objects"]').click();

@@ -122,63 +122,6 @@ function renderRoleQueuedChip(item, idx) {
   return chip;
 }
 
-function renderRoleBoardRow(role, unsupportedQueue, projectConcurrency, { onInspectRole = null } = {}) {
-  const row = element('div', '', 'role-board-row');
-  row.dataset.roleRow = role.role;
-
-  // 1. Role identity + backend/model
-  const idCell = element('div', '', 'role-cell role-cell-identity');
-  const titleLine = element('div', '', 'role-title-line');
-  const dot = element('span', '', `role-dot role-dot-${role.kind || 'worker'}`);
-  dot.setAttribute('aria-hidden', 'true');
-  const nameNode = element('strong', role.name || role.role, 'role-name-text');
-  if (typeof onInspectRole === 'function') {
-    const inspectBtn = button('', () => onInspectRole(role.role), 'btn-text role-name-btn');
-    inspectBtn.dataset.roleInspect = role.role;
-    inspectBtn.append(nameNode);
-    titleLine.append(dot, inspectBtn);
-  } else {
-    titleLine.append(dot, nameNode);
-  }
-  if (roleDutyLabels[role.kind]) titleLine.append(element('span', roleDutyLabels[role.kind], 'role-duty-tag'));
-  idCell.append(titleLine, element('p', roleBackendModelText(role), 'muted role-backend-line'));
-
-  // 2. Capacity & status badge
-  const cap = roleCapacityMeta(role, projectConcurrency);
-  const { activeRuns, delegatedRuns, readyList } = cap;
-  const capCell = element('div', '', 'role-cell role-cell-capacity');
-  capCell.append(badge(cap.text, cap.tone));
-
-  // 3. Running tasks
-  const runCell = element('div', '', 'role-cell role-cell-running');
-  runCell.append(element('span', '正在执行', 'role-mobile-label'));
-  if (activeRuns.length > 0) {
-    const list = element('div', '', 'role-chip-list');
-    for (const run of activeRuns) list.append(renderRoleRunningChip(run));
-    runCell.append(list);
-  } else if (delegatedRuns.length > 0) {
-    runCell.append(element('span', `已委派子角色推进中（${delegatedRuns.length} 项）`, 'muted role-idle-note'));
-  } else {
-    runCell.append(element('span', '当前空闲', 'muted role-idle-note'));
-  }
-
-  // 4. Queued tasks
-  const queueCell = element('div', '', 'role-cell role-cell-queue');
-  queueCell.append(element('span', '排队队列', 'role-mobile-label'));
-  if (readyList.length > 0) {
-    const list = element('div', '', 'role-chip-list');
-    readyList.forEach((item, idx) => list.append(renderRoleQueuedChip(item, idx)));
-    queueCell.append(list);
-  } else if (unsupportedQueue) {
-    queueCell.append(element('span', '多候选阶段策略，调度时确定归属', 'muted role-idle-note'));
-  } else {
-    queueCell.append(element('span', '无排队任务', 'muted role-idle-note'));
-  }
-
-  row.append(idCell, capCell, runCell, queueCell);
-  return row;
-}
-
 function renderWorkbenchTaskRow(row) {
   const item = element('article', '', 'workbench-task-row');
   item.dataset.taskId = row.id;

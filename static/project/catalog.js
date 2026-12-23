@@ -86,11 +86,6 @@ function normalizeProjectHash(hash = location.hash) {
   if (!section) return null;
   const params = new URLSearchParams(query);
   if (section === 'notes') return { hash: `#/projects/${id}/knowledge` + (query ? '?' + query : '') };
-  if (section === 'overview' && item === 'roles') {
-    const next = new URLSearchParams(query);
-    if (!next.has('view')) next.set('view', 'board');
-    return { hash: `#/projects/${id}/ai/roles?` + next.toString() };
-  }
   if (section === 'triggers') return { hash: `#/projects/${id}/basic`, focus: 'project-events' };
   if (section === 'secrets') return { hash: `#/projects/${id}/machine?tab=secrets` };
   if (section === 'board') return { hash: `#/projects/${id}/integrations?tab=board` };

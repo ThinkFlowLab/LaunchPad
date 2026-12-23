@@ -14,12 +14,12 @@ async function login(page, url, password) {
 }
 
 async function checkOverview(page) {
-  await expect(page).toHaveURL(/#\/projects\/101\/ai\/roles\?view=board$/);
-  const board = page.getByTestId('project-role-board');
-  await expect(board.locator('[data-role-row]')).toHaveCount(storedNames.length);
-  for (const name of storedNames) await expect(board.getByText(name, { exact: true })).toBeVisible();
-  await expect(board.locator('[data-role-row="coordinator"]')).toHaveCount(0);
-  await expect(board.locator('[data-role-row="manager"]')).toContainText('空闲');
+  await expect(page).toHaveURL(/#\/projects\/101\/ai\/roles$/);
+  const pool = page.locator('.ai-choices');
+  await expect(pool.locator('[data-role]')).toHaveCount(storedNames.length);
+  for (const name of storedNames) await expect(pool.getByText(name, { exact: true })).toBeVisible();
+  await expect(pool.locator('[data-role="coordinator"]')).toHaveCount(0);
+  await expect(pool.locator('[data-role="manager"]')).toContainText('空闲');
   await expect(page.locator('.workspace-role-status')).toContainText('共启用 6 个项目角色');
 }
 
@@ -30,7 +30,7 @@ test('中文界面在总览、角色列表和表单保留名称原文，内置�
     const { admin, password } = await setup(h), a = await account(admin);
     await repository(admin, a.id, '101');
     await page.setViewportSize({ width: 1440, height: 900 });
-    await login(page, h.admin + '/#/projects/101/overview/roles', password);
+    await login(page, h.admin + '/#/projects/101/ai/roles', password);
     await checkOverview(page);
     await page.getByTestId('ai-pool-all-roles').click();
     await openRoleAdvanced(page);
@@ -72,7 +72,7 @@ test('英文界面在总览、角色列表和表单保留相同名称，内置�
     await repository(admin, a.id, '101');
     await page.addInitScript(() => { globalThis.__consoleLocale = 'en'; document.documentElement.lang = 'en'; });
     await page.setViewportSize({ width: 1440, height: 900 });
-    await login(page, h.admin + '/#/projects/101/overview/roles', password);
+    await login(page, h.admin + '/#/projects/101/ai/roles', password);
     await checkOverview(page);
     await page.getByTestId('ai-pool-all-roles').click();
     await openRoleAdvanced(page);
@@ -106,7 +106,7 @@ test('英文界面在总览、角色列表和表单保留相同名称，内置�
 });
 
 
-test('已保存的历史简称、中文和自定义角色名原样显示，关闭的角色从总览移除', async ({ page }) => {
+test('已保存的历史简称、中文和自定义角色名原样显示，停用角色在角色池标为已停用', async ({ page }) => {
   const h = await harness(undefined, undefined, store => ({ engine: new TaskEngine(store, { call: async () => null }) }));
   try {
     const { admin, password } = await setup(h), a = await account(admin);
@@ -129,10 +129,10 @@ test('已保存的历史简称、中文和自定义角色名原样显示，关�
     await page.getByTestId('role-list-link').click();
     for (const name of [renamed, 'Dev', '开发']) await expect(roleTable.getByRole('link', { name, exact: true })).toBeVisible();
     await expect(page.getByText(/是必需角色，其余角色都可以删除/)).toContainText(renamed);
-    await page.goto(h.admin + '/#/projects/101/overview/roles');
-    const board = page.getByTestId('project-role-board');
+    await page.goto(h.admin + '/#/projects/101/ai/roles');
+    const pool = page.locator('.ai-choices');
     await expect(page.locator('.workspace-role-status')).toContainText('共启用 6 个项目角色');
-    for (const name of [renamed, 'Dev', '开发']) await expect(board.getByText(name, { exact: true })).toBeVisible();
-    await expect(board.locator('[data-role-row="test"]')).toHaveCount(0);
+    for (const name of [renamed, 'Dev', '开发']) await expect(pool.getByText(name, { exact: true })).toBeVisible();
+    await expect(pool.locator('[data-role="test"]')).toContainText('已停用');
   } finally { await h.stop(); }
 });

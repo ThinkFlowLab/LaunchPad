@@ -472,8 +472,16 @@ test('project AI views scope decisions, page work across groups and filter histo
   assert.equal((await member(history.replace('101', '202'))).status, 403);
   const pool = (await admin('/api/repositories/101/role-board?recent=1')).value;
   assert.equal(pool.can_edit, true);
+  assert.equal(pool.follows_default, true);
+  assert.equal(typeof pool.config_revision, 'number');
+  assert.ok(Array.isArray(pool.repository_skills));
+  const devPool = pool.roles.find(r => r.role === 'dev');
+  const qaPool = pool.roles.find(r => r.role === 'qa');
+  assert.equal(devPool.skills.length, devPool.skill_count);
+  assert.ok(devPool.skills.some(sk => sk.slug === 'test-driven-development' && sk.origin === 'builtin' && sk.version >= 1));
+  assert.deepEqual(qaPool.skills, []);
   // Equal creation times use descending task id. Two runs of 'ok' must not take both slots.
-  assert.deepEqual(pool.roles.find(r => r.role === 'dev').recent.map(t => [t.id, t.status]),
+  assert.deepEqual(devPool.recent.map(t => [t.id, t.status]),
     [['ok', 'completed'], ['gone', 'superseded']]);
   assert.deepEqual(pool.roles.find(r => r.role === 'manager').recent, []);
   await admin('/api/project-admin-assignments', 'PUT', { user_id: user.id, repository_ids: [] });

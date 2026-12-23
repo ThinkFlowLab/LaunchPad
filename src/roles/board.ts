@@ -1,5 +1,5 @@
 import { readPolicy } from '../projects/repo/configuration.js';
-import { projectLabels } from '../rules/service.js';
+import { projectLabels, trustedCachedRuleFiles } from '../rules/service.js';
 import { roleKind } from './catalog.js';
 import { projectCeiling } from '../projects/ceiling.js';
 import { createHash } from 'node:crypto';
@@ -7,6 +7,7 @@ import { pullRequestQaGate, reviewCheckGates } from '../tasks/grants.js';
 import type { Store, Row } from '../storage/database.js';
 import { fail, type Json } from '../core/security.js';
 import { liveRoleConfiguration, type RoleConfiguration } from './definition.js';
+import { builtinSkillEntry } from './skill-library.js';
 import { harnesses } from './harness.js';
 import { concurrencyBounds, defaultConcurrency } from '../app/settings.js';
 import { reviewWaitSatisfied } from '../tasks/priority.js';
@@ -107,30 +108,57 @@ export async function roleBoard(store: Store, repositoryId: string, url?: URL): 
   const [config, policy] = await Promise.all([liveRoleConfiguration(store, repositoryId), readPolicy(store, repositoryId)]);
   const pool = url?.searchParams.get('recent') === '1';
   const recent = new Map<string, { id: string; summary: string; status: string }[]>();
+  const skillMetaById = new Map<string, { id: string; slug: string; name: string; origin: string; latest_version: number }>();
+  let repositorySkills: string[] = [];
   if (pool) {
     const sql = store.pg.sql;
+    const referencedSkillIds = [...new Set(config.roles.flatMap(r => (r.skill_refs ?? []).map(ref => ref.skill_id)))];
     // Rank distinct tasks across the project once, even for roles with no runs. Fetch summaries only for the winners.
-    const rows = await sql`WITH ranked AS (
-      SELECT r.role, t.id, t.created_at,
-        row_number() OVER (PARTITION BY r.role ORDER BY t.created_at DESC, t.id DESC) AS position
-      FROM tasks t JOIN task_runs r ON r.task_id=t.id
-      WHERE t.repository_id=${repositoryId} AND ${statusIn(sql, 't.status', historyStatuses)}
-        AND r.role=ANY(${config.roles.map(r => r.role_id)}::text[])
-      GROUP BY r.role, t.created_at, t.id
-    )
-    SELECT ranked.role, ranked.id, detail.summary, detail.status
-    FROM ranked
-    -- Keep the final lookup bounded to one primary key per selected task, even with skewed role counts.
-    CROSS JOIN LATERAL (
-      SELECT summary, status FROM tasks WHERE id=ranked.id LIMIT 1
-    ) detail
-    WHERE ranked.position <= 2
-    ORDER BY ranked.role, ranked.created_at DESC, ranked.id DESC`;
+    const [rows, skillRows, trustedRules] = await Promise.all([
+      sql`WITH ranked AS (
+        SELECT r.role, t.id, t.created_at,
+          row_number() OVER (PARTITION BY r.role ORDER BY t.created_at DESC, t.id DESC) AS position
+        FROM tasks t JOIN task_runs r ON r.task_id=t.id
+        WHERE t.repository_id=${repositoryId} AND ${statusIn(sql, 't.status', historyStatuses)}
+          AND r.role=ANY(${config.roles.map(r => r.role_id)}::text[])
+        GROUP BY r.role, t.created_at, t.id
+      )
+      SELECT ranked.role, ranked.id, detail.summary, detail.status
+      FROM ranked
+      -- Keep the final lookup bounded to one primary key per selected task, even with skewed role counts.
+      CROSS JOIN LATERAL (
+        SELECT summary, status FROM tasks WHERE id=ranked.id LIMIT 1
+      ) detail
+      WHERE ranked.position <= 2
+      ORDER BY ranked.role, ranked.created_at DESC, ranked.id DESC`,
+      referencedSkillIds.length
+        ? sql`SELECT id, slug, name, origin, latest_version FROM skills
+            WHERE id = ANY(${referencedSkillIds}::text[])
+              AND (scope_kind = 'builtin' OR (scope_kind = 'project' AND repository_id = ${repositoryId}))`
+        : Promise.resolve([]),
+      trustedCachedRuleFiles(store, repositoryId),
+    ]);
     for (const row of rows) {
       const items = recent.get(row.role) ?? [];
       items.push({ id: row.id, summary: row.summary, status: row.status });
       recent.set(row.role, items);
     }
+    for (const row of skillRows) {
+      skillMetaById.set(String(row.id), {
+        id: String(row.id),
+        slug: String(row.slug),
+        name: String(row.name || row.slug),
+        origin: String(row.origin),
+        latest_version: Number(row.latest_version) || 1,
+      });
+    }
+    repositorySkills = trustedRules
+      ? [...new Set(
+        Object.keys(trustedRules.files)
+          .map(path => /^\.agents\/skills\/([^/]+)\/SKILL\.md$/.exec(path)?.[1])
+          .filter((slug): slug is string => Boolean(slug)),
+      )].sort()
+      : [];
   }
   const limits = roleConcurrency(store, repositoryId, policy, config);
   const now = Date.now();
@@ -266,9 +294,30 @@ export async function roleBoard(store: Store, repositoryId: string, url?: URL): 
     if (combined.length > limit) truncated = true;
     const limitValue = limits[role.role_id] ?? null;
 
+    const poolSkills = pool
+      ? (role.skill_refs ?? []).map(ref => {
+        const meta = skillMetaById.get(ref.skill_id);
+        const builtin = !meta ? builtinSkillEntry(store, ref.skill_id) : undefined;
+        const slug = meta?.slug ?? ref.slug ?? ref.skill_id.split(':').at(-1) ?? ref.skill_id;
+        const origin = meta?.origin ?? (ref.skill_id.startsWith('builtin:') ? 'builtin' : ref.skill_id.startsWith('repository:') ? 'repository' : 'console');
+        const name = meta?.name ?? slug;
+        const version = Number(ref.version) || 1;
+        const latestVersion = Number(meta?.latest_version ?? builtin?.version ?? version);
+        return {
+          skill_id: ref.skill_id,
+          slug,
+          name,
+          origin,
+          version,
+          latest_version: latestVersion,
+          has_upgrade: !config.follows_default && origin === 'builtin' && latestVersion > version,
+        };
+      })
+      : undefined;
+
     return {
       role: role.role_id,
-      ...(pool ? { recent: recent.get(role.role_id) ?? [], skill_count: role.skill_refs?.length ?? 0 } : {}),
+      ...(pool ? { recent: recent.get(role.role_id) ?? [], skill_count: role.skill_refs?.length ?? 0, skills: poolSkills } : {}),
       name: role.name,
       responsibility: role.responsibility,
       kind: role.kind,
@@ -292,6 +341,7 @@ export async function roleBoard(store: Store, repositoryId: string, url?: URL): 
     version,
     updated_at: config.updated_at ?? null,
     enforced,
+    ...(pool ? { config_revision: config.revision, follows_default: !!config.follows_default, repository_skills: repositorySkills } : {}),
     project: {
       task_concurrency: policy?.task_concurrency == null ? defaultConcurrency(store) : Number(policy.task_concurrency),
       task_concurrency_default: defaultConcurrency(store),

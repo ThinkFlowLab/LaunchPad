@@ -131,13 +131,15 @@ test.describe('role-list-form', () => {
       await expect(page.getByTestId('role-form')).toBeVisible();
       await expect(page.getByRole('heading', { name: '基本信息', exact: true })).toBeVisible();
       await expect(page.getByRole('heading', { name: 'Agent 与模型', exact: true })).toBeVisible();
+      await expect(page.getByRole('heading', { name: '技能', exact: true })).toBeVisible();
+      await expect(page.getByRole('group', { name: 'dev 技能', exact: true })).toBeVisible();
       await expect(page.getByRole('heading', { name: '提示词', exact: true })).toBeVisible();
       await expect(page.getByLabel('dev Agent 后端', { exact: true })).toBeVisible();
       await expect(promptReading(page, '角色提示词')).toBeVisible();
       const advanced = page.getByTestId('role-form-advanced');
       await expect(advanced).toBeVisible();
       expect(await advanced.evaluate(el => el.open)).toBe(false);
-      await expect(page.getByRole('group', { name: 'dev 技能', exact: true })).toBeHidden();
+      await expect(page.getByTestId('role-id')).toBeHidden();
       await expect(page.getByRole('navigation', { name: '角色设置分区' })).toHaveCount(0);
       const crumb = page.getByTestId('role-list-link');
       await expect(crumb).toHaveText('← 团队角色');
