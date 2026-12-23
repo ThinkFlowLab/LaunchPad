@@ -34,7 +34,15 @@ function roleEventField(value: any, key: string): Field {
   const data = value && typeof value === 'object' && value.data && typeof value.data === 'object' && !Array.isArray(value.data) ? value.data : {};
   if (key === 'event_harness_event') return typeof data.harness_event === 'string' ? data.harness_event : null;
   if (key === 'event_name') return typeof data.name === 'string' ? data.name : typeof data.title === 'string' ? data.title : null;
+  if (key === 'event_call_id') return typeof data.call_id === 'string' ? data.call_id : typeof data.callId === 'string' ? data.callId : typeof data.toolCallId === 'string' ? data.toolCallId : null;
   if (key === 'event_status') return typeof data.status === 'string' ? data.status : null;
+  if (key === 'event_is_error') {
+    const result = data.result && typeof data.result === 'object' ? data.result : null;
+    return data.isError === true || data.is_error === true || data.failed === true || data.status === 'failed' || data.status === 'error'
+      || !!(result && (result.isError === true || result.is_error === true || result.failed === true
+        || (result.error !== undefined && result.error !== null && result.error !== false && result.error !== '')))
+      ? true : null;
+  }
   if (key === 'event_has_text') return typeof data.text === 'string' && data.text.trim() ? true : null;
   return null;
 }
@@ -73,7 +81,7 @@ export async function storeHistoryBody(store: Store, repository: string, type: s
   const keys = type === 'candidate' ? ['id', 'candidate_id', 'revision']
     : type === 'tool_observation' ? ['name', 'call_id', 'observation_error', 'candidate_id', 'revision']
     : type === 'acceptance_evidence' ? ['name', 'evaluation_id', 'candidate_id', 'revision']
-    : type === 'role_run_event' ? ['candidate_id', 'revision', 'type', 'event_harness_event', 'event_name', 'event_status', 'event_has_text']
+    : type === 'role_run_event' ? ['candidate_id', 'revision', 'type', 'event_harness_event', 'event_name', 'event_call_id', 'event_status', 'event_is_error', 'event_has_text']
     : ['candidate_id', 'revision'];
   const fields = Object.fromEntries(keys.map(key => [key, key.startsWith('event_') ? roleEventField(value, key) : field(value, key)]).filter(([, item]) => item !== null));
   const characters = raw.length - (raw.match(/[\uDC00-\uDFFF]/g)?.length ?? 0);

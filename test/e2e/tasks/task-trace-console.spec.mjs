@@ -296,6 +296,38 @@ test.describe('task-step-io', () => {
       expect(errors).toEqual([]);
     } finally { await f.close(); }
   });
+
+  test('a lazy step response arriving after a refresh still fills the same completed run', async ({ page }) => {
+    const f = await fixture();
+    let release = () => {};
+    const gate = new Promise(resolve => { release = resolve; });
+    try {
+      await login(page, f);
+      await page.goto(f.h.admin + '/#/tasks/t-io');
+      await page.locator('#task-diagnostics-summary').click();
+      await page.route('**/api/tasks/t-io/runs/run-dev/steps', async route => {
+        const response = await route.fetch();
+        await gate;
+        await route.fulfill({ response });
+      });
+      const dev = page.locator('#role-runs-list > details.role-run-fold').nth(1);
+      const middle = dev.locator('details.role-middle-fold');
+      await middle.locator(':scope > summary').click();
+      await expect(middle).toContainText('正在读取本棒中间过程');
+      // A refresh advances the task read version while the per-run steps request is still in flight.
+      await page.getByRole('button', { name: '刷新任务', exact: true }).click();
+      release();
+      const refreshedMiddle = page.locator('#role-runs-list > details.role-run-fold').nth(1).locator('details.role-middle-fold');
+      await expect(refreshedMiddle).toContainText('已完成修复并补充测试。');
+      await expect(refreshedMiddle).not.toContainText('展开后读取本棒中间过程');
+    } finally {
+      release();
+      await page.unrouteAll({ behavior: 'wait' });
+      await f.close();
+    }
+  });
+
+
 });
 
 test.describe('event-subscriptions', () => {

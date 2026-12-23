@@ -795,10 +795,16 @@ test('polling keeps nested result and full-text folds open and restores middle s
   fullFold.open = true;
   fullFold.listeners.toggle[0]();
   resultFold.open = true;
-  const body = middle.querySelector('.role-middle-body');
-  body.scrollTop = 137;
   await new Promise(resolve => setTimeout(resolve, 10));
   assert.match(nodeText(fullFold), /FULL-MODEL-TEXT/);
+  // The real page scroll container is an ancestor of the middle body (in the browser it is the document scroller), never
+  // the non-scrollable `.role-middle-body` itself. Simulate the browser clamping that scroller while the list is replaced.
+  page.run(`globalThis.__scrollRoot = document.getElementById('role-runs-list').parentElement;
+    __scrollRoot.scrollHeight = 4000; __scrollRoot.clientHeight = 600; __scrollRoot.scrollTop = 137;
+    document.scrollingElement = __scrollRoot; window.scrollY = 240;
+    globalThis.__middleBody = document.getElementById('role-runs-list').querySelector('details.role-middle-fold .role-middle-body');
+    const originalReplace = __middleBody.replaceChildren.bind(__middleBody);
+    __middleBody.replaceChildren = (...nodes) => { __scrollRoot.scrollTop = 0; window.scrollY = 0; return originalReplace(...nodes); };`);
   page.run(`__runs[0].history_steps.push({ id: 'fold-new', kind: 'tool', tool: 'read_file', created_at: '2026-11-24T08:01:02Z', status: 'ok', arguments: { path: 'src/b.ts' }, output: { content: 'new body' }, input_source: 'task_history:3', output_source: 'task_history:4' });
     __runs[0].steps_summary = { steps: 3, tools: 2, commands: 0, has_error: false };
     renderRoleRunTimeline({ id: 't-live-fold' }, [], __runs, document.getElementById('role-runs-list'));`);
@@ -809,7 +815,8 @@ test('polling keeps nested result and full-text folds open and restores middle s
   const restoredResult = middle.querySelector('details.exec-result-fold');
   assert.equal(restoredFull.open, true, 'an opened full-text fold stays open after a new step rebuilds the entry list');
   assert.equal(restoredResult.open, true, 'an opened long-result fold stays open after polling');
-  assert.equal(middle.querySelector('.role-middle-body').scrollTop, 137, 'the middle body scroll position is restored');
+  assert.equal(page.run('__scrollRoot.scrollTop'), 137, 'the actual page scroll container position is restored');
+  assert.equal(page.run('window.scrollY'), 240, 'the window scroll position is restored');
   assert.match(nodeText(middle), /src\/b\.ts/);
 });
 
@@ -849,4 +856,177 @@ test('a stale lazy step response cannot repaint another task after navigation', 
   assert.ok(text.includes('Dev B'));
   assert.ok(!text.includes('TASK_A_STALE'), 'the stale task A steps must not repaint the task B list');
   assert.equal(page.run('openTaskId'), 't-b');
+});
+
+
+test('Pi native tool steps show arguments, readable results and failures, including log-only start/completion pairs', () => {
+  const page = consolePage();
+  const historyBlock = {
+    run_id: 'run-pi-history', index_label: '1', name: 'Dev', state: 'completed', findings: [], summary: '完成',
+    run_input: { role: 'dev', purpose: null, refs: [], goal: '修复' }, run_output: { summary: '完成', findings: [] },
+    steps_loaded: true, steps_summary: { steps: 2, tools: 1, commands: 1, has_error: true },
+    history_steps: [
+      { id: 'pi-read', kind: 'tool', tool: 'read', call_id: 'pi-read-1', created_at: '2026-11-24T08:01:01Z', status: 'ok', arguments: { path: 'src/pi.ts' }, output: { content: [{ type: 'text', text: 'PI-NATIVE-BODY' }] }, input_source: 'task_history:1', output_source: 'task_history:2' },
+      { id: 'pi-cmd', kind: 'tool', tool: 'bash', call_id: 'pi-cmd-2', created_at: '2026-11-24T08:01:02Z', status: 'error', arguments: { command: 'npm test' }, output: { content: [{ type: 'text', text: 'PI-NATIVE-FAIL' }] }, input_source: 'task_history:3', output_source: 'task_history:4' },
+    ],
+  };
+  page.run(`globalThis.__piRuns = [${JSON.stringify(historyBlock)}]; renderRoleRunTimeline({ id: 't-pi-ui' }, [], __piRuns, document.getElementById('role-runs-list'));`);
+  let middle = page.$('role-runs-list').querySelector('details.role-middle-fold');
+  middle.open = true;
+  middle.listeners.toggle[0]();
+  const text = nodeText(middle);
+  for (const expected of ['src/pi.ts', 'PI-NATIVE-BODY', 'npm test', 'PI-NATIVE-FAIL', '失败']) assert.ok(text.includes(expected), expected);
+  assert.ok(!text.includes('"content"'), 'Pi content arrays render as readable text, not raw JSON');
+  assert.ok(nodeText(middle.querySelector(':scope > summary')).includes('2 步'));
+  assert.ok(nodeText(middle.querySelector(':scope > summary')).includes('工具 1'));
+  assert.ok(nodeText(middle.querySelector(':scope > summary')).includes('命令 1'));
+
+  const logBlock = {
+    run_id: 'run-pi-log', index_label: '1', name: 'Dev', state: 'completed', findings: [], summary: '完成',
+    run_input: { role: 'dev', purpose: null, refs: [], goal: '修复' }, run_output: { summary: '完成', findings: [] },
+    steps_loaded: true, history_steps: [], steps_summary: { steps: 0, tools: 0, commands: 0, has_error: false },
+  };
+  const logs = [
+    { id: 'log-pi-start', task_id: 't-pi-ui', created_at: '2026-11-24T08:02:00Z', content: JSON.stringify({ type: 'tool', phase: 'started', name: 'read', call_id: 'log-pi-1', arguments: { path: 'src/log-pi.ts' } }) },
+    { id: 'log-pi-end', task_id: 't-pi-ui', created_at: '2026-11-24T08:02:01Z', content: JSON.stringify({ type: 'tool', phase: 'completed', name: 'read', call_id: 'log-pi-1', result: { content: [{ type: 'text', text: 'LOG-PI-BODY' }] }, isError: true }) },
+  ];
+  page.run(`globalThis.__piLogRuns = [${JSON.stringify(logBlock)}]; renderRoleRunTimeline({ id: 't-pi-ui' }, ${JSON.stringify(logs)}, __piLogRuns, document.getElementById('role-runs-list'));`);
+  middle = page.$('role-runs-list').querySelector('details.role-middle-fold');
+  middle.open = true;
+  middle.listeners.toggle[0]();
+  const logText = nodeText(middle);
+  for (const expected of ['src/log-pi.ts', 'LOG-PI-BODY', '失败']) assert.ok(logText.includes(expected), expected);
+  assert.equal(middle.querySelectorAll('.exec-tool').length, 1, 'started/completed logs with the same call_id merge into one entry');
+});
+
+test('history steps keep log-only tool steps while deduplicating overlapping calls', () => {
+  const page = consolePage();
+  const logOnlyBlock = {
+    run_id: 'run-log-only', index_label: '1', name: 'Dev', state: 'completed', findings: [], summary: '完成',
+    run_input: { role: 'dev', purpose: null, refs: [], goal: '修复' }, run_output: { summary: '完成', findings: [] },
+    steps_loaded: true, steps_summary: { steps: 1, tools: 0, commands: 0, has_error: false },
+    history_steps: [
+      { id: 'model-only', kind: 'model', created_at: '2026-11-24T08:00:00Z', status: 'ok', arguments: null, output: 'HISTORY-MODEL-TEXT', output_source: null },
+    ],
+  };
+  const logOnlyLogs = [
+    { id: 'log-only-tool', task_id: 't-log-only', created_at: '2026-11-24T08:00:05Z', content: JSON.stringify({ type: 'tool', name: 'read_file', arguments: { path: 'src/log-only.ts' }, result: { content: 'LOG-ONLY-BODY' } }) },
+  ];
+  page.run(`globalThis.__logOnlyRuns = [${JSON.stringify(logOnlyBlock)}]; renderRoleRunTimeline({ id: 't-log-only' }, ${JSON.stringify(logOnlyLogs)}, __logOnlyRuns, document.getElementById('role-runs-list'));`);
+  let middle = page.$('role-runs-list').querySelector('details.role-middle-fold');
+  middle.open = true;
+  middle.listeners.toggle[0]();
+  let text = nodeText(middle);
+  for (const expected of ['HISTORY-MODEL-TEXT', 'src/log-only.ts', 'LOG-ONLY-BODY']) assert.ok(text.includes(expected), expected);
+  assert.ok(nodeText(middle.querySelector(':scope > summary')).includes('2 步'));
+  assert.ok(nodeText(middle.querySelector(':scope > summary')).includes('工具 1'));
+
+  const mixedBlock = {
+    run_id: 'run-mixed', index_label: '1', name: 'Dev', state: 'completed', findings: [], summary: '完成',
+    run_input: { role: 'dev', purpose: null, refs: [], goal: '修复' }, run_output: { summary: '完成', findings: [] },
+    steps_loaded: true, steps_summary: { steps: 2, tools: 1, commands: 0, has_error: false },
+    history_steps: [
+      { id: 'mixed-model', kind: 'model', created_at: '2026-11-24T08:00:00Z', status: 'ok', output: 'MIXED-MODEL', output_source: null },
+      { id: 'mixed-shared', kind: 'tool', tool: 'read_file', created_at: '2026-11-24T08:00:05Z', status: 'ok', arguments: { path: 'src/shared.ts' }, output: { content: 'SHARED-BODY' }, input_source: 'task_history:1', output_source: 'task_history:2' },
+    ],
+  };
+  const mixedLogs = [
+    { id: 'mixed-dup', task_id: 't-mixed', created_at: '2026-11-24T08:00:06Z', content: JSON.stringify({ type: 'tool', name: 'read_file', arguments: { path: 'src/shared.ts' }, result: { content: 'SHARED-BODY' } }) },
+    { id: 'mixed-extra', task_id: 't-mixed', created_at: '2026-11-24T08:00:07Z', content: JSON.stringify({ type: 'tool', name: 'read_file', arguments: { path: 'src/extra.ts' }, result: { content: 'EXTRA-BODY' } }) },
+  ];
+  page.run(`globalThis.__mixedRuns = [${JSON.stringify(mixedBlock)}]; renderRoleRunTimeline({ id: 't-mixed' }, ${JSON.stringify(mixedLogs)}, __mixedRuns, document.getElementById('role-runs-list'));`);
+  middle = page.$('role-runs-list').querySelector('details.role-middle-fold');
+  middle.open = true;
+  middle.listeners.toggle[0]();
+  text = nodeText(middle);
+  assert.ok(text.includes('MIXED-MODEL'));
+  assert.equal(text.split('src/shared.ts').length - 1, 1, 'the overlapping task_log tool is not duplicated');
+  for (const expected of ['src/extra.ts', 'EXTRA-BODY']) assert.ok(text.includes(expected), expected);
+  assert.ok(nodeText(middle.querySelector(':scope > summary')).includes('3 步'));
+  assert.ok(nodeText(middle.querySelector(':scope > summary')).includes('工具 2'));
+});
+
+test('log-only and history protocol tools render readable results and failures instead of raw JSON', () => {
+  const page = consolePage();
+  const logBlock = {
+    run_id: 'run-proto-log', index_label: '1', name: 'Dev', state: 'completed', findings: [], summary: '完成',
+    run_input: { role: 'dev', purpose: null, refs: [], goal: '修复' }, run_output: { summary: '完成', findings: [] },
+    steps_loaded: true, history_steps: [], steps_summary: { steps: 0, tools: 0, commands: 0, has_error: false },
+  };
+  const logs = [
+    { id: 'proto-ok', task_id: 't-proto-ui', created_at: '2026-11-24T08:01:00Z', content: JSON.stringify({ type: 'tool', name: 'submit_role_result', arguments: { summary: 'LOG-PROTOCOL-SUMMARY' }, result: { ok: true, summary: 'LOG-PROTOCOL-SUMMARY', findings: [], candidate_id: 'cand-9' } }) },
+    { id: 'proto-fail', task_id: 't-proto-ui', created_at: '2026-11-24T08:01:01Z', content: JSON.stringify({ type: 'tool', name: 'submit_role_result', arguments: { summary: 'bad' }, result: { error: 'invalid_submission', code: 'invalid_submission', message: '缺少 summary 字段', instruction: '补充 summary 后重试' } }) },
+  ];
+  page.run(`globalThis.__protoLogRuns = [${JSON.stringify(logBlock)}]; renderRoleRunTimeline({ id: 't-proto-ui' }, ${JSON.stringify(logs)}, __protoLogRuns, document.getElementById('role-runs-list'));`);
+  let middle = page.$('role-runs-list').querySelector('details.role-middle-fold');
+  middle.open = true;
+  middle.listeners.toggle[0]();
+  let text = nodeText(middle);
+  for (const expected of ['LOG-PROTOCOL-SUMMARY', '候选：cand-9', '失败', '缺少 summary 字段', '处理建议：补充 summary 后重试']) assert.ok(text.includes(expected), expected);
+  assert.ok(!text.includes('操作已完成，返回中没有可读摘要'));
+  const resultBoxes = middle.querySelectorAll('.exec-tool-result');
+  assert.equal(resultBoxes.length, 2);
+  assert.ok(!nodeText(resultBoxes[0]).includes('"candidate_id"'), 'readable protocol output does not dump raw JSON into the result body');
+  assert.ok(!nodeText(resultBoxes[1]).includes('"instruction"'));
+  const rawFolds = middle.querySelectorAll('details.step-raw-record');
+  assert.equal(rawFolds.length, 2);
+  assert.ok(rawFolds.every(fold => fold.open === false));
+  assert.ok(nodeText(rawFolds[0]).includes('"candidate_id"'), 'the raw record fold keeps the full JSON');
+  assert.ok(nodeText(rawFolds[1]).includes('"invalid_submission"'));
+
+  const historyBlock = {
+    run_id: 'run-proto-history', index_label: '1', name: 'Dev', state: 'completed', findings: [], summary: '完成',
+    run_input: { role: 'dev', purpose: null, refs: [], goal: '修复' }, run_output: { summary: '完成', findings: [] },
+    steps_loaded: true,
+    history_steps: [
+      { id: 'proto-hist-fail', kind: 'tool', tool: 'submit_role_result', created_at: '2026-11-24T08:02:00Z', status: 'error', arguments: { summary: 'bad' }, output: { error: 'stale_candidate', code: 'stale_candidate', message: '候选已更新', instruction: '读取最新候选后重试' }, input_source: 'task_history:1', output_source: 'task_history:2' },
+    ],
+  };
+  page.run(`globalThis.__protoHistRuns = [${JSON.stringify(historyBlock)}]; renderRoleRunTimeline({ id: 't-proto-ui' }, [], __protoHistRuns, document.getElementById('role-runs-list'));`);
+  middle = page.$('role-runs-list').querySelector('details.role-middle-fold');
+  middle.open = true;
+  middle.listeners.toggle[0]();
+  text = nodeText(middle);
+  for (const expected of ['失败', 'stale_candidate', '候选已更新', '处理建议：读取最新候选后重试']) assert.ok(text.includes(expected), expected);
+  assert.ok(!text.includes('操作已完成，返回中没有可读摘要'));
+  const historyRaw = middle.querySelector('details.step-raw-record');
+  assert.ok(historyRaw && historyRaw.open === false && nodeText(historyRaw).includes('"stale_candidate"'));
+});
+
+test('lazy step response still repaints the same terminal task after a poll advances the read version', async () => {
+  let release;
+  const pending = new Promise(resolve => { release = () => resolve([200, {
+    run_id: 'run-term', steps_loaded: true,
+    steps_summary: { steps: 1, tools: 1, commands: 0, has_error: false },
+    history_steps: [{ id: 'term-step', kind: 'tool', tool: 'read_file', created_at: '2026-11-24T08:01:00Z', status: 'ok', arguments: { path: 'src/terminal.ts' }, output: { content: 'TERMINAL-STEP-BODY' }, input_source: 'task_history:1', output_source: 'task_history:2' }],
+  }]); });
+  let stepRequests = 0;
+  const page = loadConsole(['static/app.js', 'static/views.js'], (_method, path) => {
+    if (path === '/api/tasks/t-term/runs/run-term/steps') { stepRequests++; return pending; }
+    return [200, {}];
+  });
+  page.run("scroller = node => node; taskMetricsCard = () => element('section',''); openTaskId = 't-term'; taskReadVersion = 1;");
+  const original = {
+    run_id: 'run-term', index_label: '1', name: 'Dev', state: 'completed', findings: [], summary: '完成',
+    run_input: { role: 'dev', purpose: null, refs: [], goal: '终态任务' }, run_output: { summary: '完成', findings: [] },
+    steps_loaded: false, history_steps: [], steps_summary: { steps: 1, tools: 1, commands: 0, has_error: false },
+  };
+  page.run(`globalThis.__termRuns = [${JSON.stringify(original)}]; renderRoleRunTimeline({ id: 't-term' }, [], __termRuns, document.getElementById('role-runs-list'));`);
+  let middle = page.$('role-runs-list').querySelector('details.role-middle-fold');
+  middle.open = true;
+  middle.listeners.toggle[0]();
+  await new Promise(resolve => setTimeout(resolve, 5));
+  // A poll finished while the lazy steps request was in flight: new task/run objects and a newer read version are live.
+  const polled = { ...original };
+  page.run(`globalThis.__termRuns[0] = ${JSON.stringify(polled)};
+    taskLogState = { id: 't-term', logs: [], roleRuns: __termRuns, task: { id: 't-term', status: 'completed' } };
+    taskReadVersion = 2;`);
+  release();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  middle = page.$('role-runs-list').querySelector('details.role-middle-fold');
+  const text = nodeText(middle);
+  assert.ok(text.includes('src/terminal.ts') && text.includes('TERMINAL-STEP-BODY'), 'the same-task lazy response must not be discarded as stale');
+  assert.ok(!text.includes('展开后读取本棒中间过程'), 'the terminal task is not left on the unloaded placeholder');
+  assert.equal(page.run('__termRuns[0].steps_loaded'), true);
+  assert.equal(stepRequests, 1, 'the cached per-run steps are used once');
 });

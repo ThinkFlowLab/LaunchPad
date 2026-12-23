@@ -766,6 +766,29 @@ function protocolOutputNodes(item) {
   const nodes = [];
   const addBodyNodes = value => {
     if (!value || typeof value !== 'object') return;
+    const errorValue = value.error;
+    const hasError = errorValue !== undefined && errorValue !== null && errorValue !== false && errorValue !== '';
+    const errorObj = hasError && typeof errorValue === 'object' && !Array.isArray(errorValue) ? errorValue : null;
+    const explicitCode = typeof value.code === 'string' && value.code.trim() ? value.code.trim() : null;
+    const explicitMessage = typeof value.message === 'string' && value.message.trim() ? value.message.trim() : null;
+    const errorCode = explicitCode || (errorObj && typeof errorObj.code === 'string' && errorObj.code.trim() ? errorObj.code.trim() : null);
+    const errorMessage = explicitMessage || (errorObj && typeof errorObj.message === 'string' && errorObj.message.trim() ? errorObj.message.trim() : null);
+    const instruction = typeof value.instruction === 'string' && value.instruction.trim() ? value.instruction.trim()
+      : typeof value.hint === 'string' && value.hint.trim() ? value.hint.trim() : null;
+    if (hasError || explicitCode || explicitMessage) {
+      const errorText = hasError
+        ? (typeof errorValue === 'string' ? errorValue : errorObj
+          ? (typeof errorObj.message === 'string' && errorObj.message.trim() ? errorObj.message.trim()
+            : typeof errorObj.code === 'string' && errorObj.code.trim() ? errorObj.code.trim()
+            : typeof errorObj.error === 'string' && errorObj.error.trim() ? errorObj.error.trim()
+            : jsonPreview(errorObj))
+          : String(errorValue))
+        : (errorMessage || errorCode);
+      if (errorText) nodes.push(element('p', '失败：' + errorText, 'say exec-error-text'));
+      if (errorCode && errorCode !== errorText) nodes.push(element('p', '错误码：' + errorCode, 'muted'));
+      if (errorMessage && errorMessage !== errorText) nodes.push(element('p', '说明：' + errorMessage, 'say'));
+      if (instruction) nodes.push(element('p', '处理建议：' + instruction, 'say'));
+    }
     if (typeof value.summary === 'string' && value.summary.trim()) nodes.push(element('p', '摘要：' + displayRoleSummary(value.summary), 'say'));
     if (typeof value.overview === 'string' && value.overview.trim() && value.overview !== value.summary) nodes.push(element('p', '概述：' + displayRoleSummary(value.overview), 'say'));
     if (typeof value.reason === 'string' && value.reason.trim() && value.reason.trim() !== QA_DEFAULT_PASS_REASON && value.reason !== value.summary) nodes.push(element('p', '说明：' + value.reason, 'say'));
@@ -788,8 +811,20 @@ function protocolOutputNodes(item) {
       const list = element('ul', '', 'io-issues');
       for (const result of value.results) {
         if (result && typeof result === 'object') {
-          const text = result.error ? '失败：' + result.error
-            : [typeof result.summary === 'string' ? result.summary : null, typeof result.result_ref === 'string' ? '结果记录：' + result.result_ref : null].filter(Boolean).join(' · ') || '已完成';
+          let text;
+          if (result.error !== undefined && result.error !== null && result.error !== false && result.error !== '') {
+            const err = typeof result.error === 'string' ? result.error
+              : typeof result.error.message === 'string' ? result.error.message
+              : typeof result.error.code === 'string' ? result.error.code : jsonPreview(result.error);
+            text = '失败：' + err;
+            const code = typeof result.code === 'string' ? result.code : typeof result.error.code === 'string' ? result.error.code : null;
+            const message = typeof result.message === 'string' ? result.message : typeof result.error.message === 'string' ? result.error.message : null;
+            if (code && code !== err) text += ' · 错误码：' + code;
+            if (message && message !== err) text += ' · ' + message;
+            if (typeof result.instruction === 'string' && result.instruction.trim()) text += ' · 处理建议：' + result.instruction.trim();
+          } else {
+            text = [typeof result.summary === 'string' ? result.summary : null, typeof result.result_ref === 'string' ? '结果记录：' + result.result_ref : null].filter(Boolean).join(' · ') || '已完成';
+          }
           list.append(element('li', text));
         } else list.append(element('li', String(result)));
       }
@@ -1543,11 +1578,24 @@ function steeringEntryNode(item) {
 function toolOutputText(output) {
   if (output === undefined || output === null) return '';
   if (typeof output === 'string') return output;
+  if (Array.isArray(output)) {
+    const text = output.map(part => typeof part === 'string' ? part
+      : part && typeof part === 'object' ? (typeof part.text === 'string' ? part.text : typeof part.content === 'string' ? part.content : '') : '').filter(Boolean).join('\n');
+    return text || jsonPreview(output);
+  }
   if (typeof output === 'object') {
     if (typeof output.content === 'string') return output.content;
+    if (Array.isArray(output.content)) {
+      const text = toolOutputText(output.content);
+      if (text && text !== jsonPreview(output.content)) return text;
+    }
     if (typeof output.output === 'string') return output.output;
     if (typeof output.text === 'string') return output.text;
     if (typeof output.error === 'string') return output.error;
+    if (output.error && typeof output.error === 'object') {
+      const message = typeof output.error.message === 'string' ? output.error.message : typeof output.error.code === 'string' ? output.error.code : null;
+      if (message) return message;
+    }
     return jsonPreview(output);
   }
   return String(output);
@@ -1779,24 +1827,40 @@ function logStepEntry(log, index, readSource) {
   if (value?.type === 'command' || value?.type === 'tool' || value?.type === 'tool_start') {
     const isCommand = value.type === 'command';
     const isTool = value.type === 'tool';
-    const name = isCommand ? 'run_command' : (value.name || (value.type === 'tool_start' ? 'tool' : 'tool'));
+    const name = isCommand ? 'run_command' : (value.name || 'tool');
     const args = isTool ? (value.arguments || {}) : isCommand ? { command: value.command || '' } : { path: value.path || value.command || '' };
+    const protocolTool = !isCommand && PROTOCOL_TOOL_NAMES.has(String(name));
     let resultText = '';
+    let resultNodes = null;
+    let rawRecord = null;
     let status = 'ok';
     if (isCommand) {
       resultText = value.output ?? '';
-      status = value.exit_code !== undefined && value.exit_code !== null && Number(value.exit_code) !== 0 ? 'error' : 'ok';
-    } else if (isTool) {
-      const result = value.result;
-      status = result && typeof result === 'object' && result.error ? 'error' : (result?.timed_out ? 'error' : 'ok');
-      resultText = toolOutputText(result ?? '');
-      if (!resultText && result && typeof result === 'object' && PROTOCOL_TOOL_NAMES.has(String(name))) resultText = protocolOutputNodes({ tool: name, output: result }).map(node => node.textContent || '').filter(Boolean).join(' · ') || '操作已完成。';
-      if (!resultText && result && typeof result === 'object') resultText = jsonPreview(result);
+      const failed = value.isError === true || value.is_error === true || value.failed === true
+        || value.status === 'failed' || value.status === 'error';
+      status = failed || (value.exit_code !== undefined && value.exit_code !== null && Number(value.exit_code) !== 0) ? 'error' : 'ok';
     } else {
-      status = 'running';
+      const result = value.result;
+      const resultObject = result && typeof result === 'object' ? result : null;
+      const failed = value.isError === true || value.is_error === true || value.failed === true
+        || value.status === 'failed' || value.status === 'error'
+        || !!(resultObject && ((resultObject.error !== undefined && resultObject.error !== null && resultObject.error !== false)
+          || resultObject.isError === true || resultObject.failed === true || resultObject.is_error === true));
+      if (isTool) {
+        status = failed ? 'error' : (value.phase === 'started' && !('result' in value) && result === undefined ? 'running' : 'ok');
+      } else {
+        status = failed ? 'error' : 'running';
+      }
+      if (isTool && protocolTool && result !== undefined && result !== null) {
+        resultNodes = protocolOutputNodes({ tool: name, output: result });
+        rawRecord = rawRecordFold({ arguments: args, result }, foldKey + ':raw');
+      } else if (isTool) {
+        resultText = toolOutputText(result ?? '');
+        if (!resultText && result && typeof result === 'object') resultText = jsonPreview(result);
+      }
     }
-    const node = buildToolEntryNode({ name, args, resultText, status, source: null, readSource, foldKey });
-    return { node, at, order: index, kind: 'tool', toolName: name, status, countable: true };
+    const node = buildToolEntryNode({ name, args, resultText, resultNodes, rawRecord, status, source: null, readSource, foldKey });
+    return { node, at, order: index, kind: protocolTool ? 'protocol' : 'tool', toolName: name, status, countable: true };
   }
   const spec = summarizeLogStep(log, index);
   const isFault = value?.type === 'fault';
@@ -1856,10 +1920,27 @@ function captureMiddleViewState(middle) {
     const key = details.dataset?.foldKey;
     if (key) open.set(key, !!details.open);
   }
+  const scrolls = [];
+  const seen = new Set();
+  const remember = node => {
+    if (!node || seen.has(node)) return;
+    seen.add(node);
+    const top = Number(node.scrollTop) || 0;
+    const left = Number(node.scrollLeft) || 0;
+    if (top || left) scrolls.push({ node, top, left });
+  };
+  for (let current = body; current; current = current.parentElement) remember(current);
+  if (typeof document !== 'undefined') {
+    remember(document.scrollingElement);
+    remember(document.documentElement);
+    remember(document.body);
+  }
+  const win = typeof window !== 'undefined' ? window : null;
   return {
     open,
-    scrollTop: Number(body.scrollTop) || 0,
-    scrollLeft: Number(body.scrollLeft) || 0,
+    scrolls,
+    windowX: win && Number.isFinite(win.scrollX) ? win.scrollX : win && Number.isFinite(win.pageXOffset) ? win.pageXOffset : null,
+    windowY: win && Number.isFinite(win.scrollY) ? win.scrollY : win && Number.isFinite(win.pageYOffset) ? win.pageYOffset : null,
   };
 }
 
@@ -1875,10 +1956,26 @@ function restoreMiddleViewState(middle, state) {
       if (shouldOpen && typeof details._activate === 'function') details._activate();
     }
   }
-  try {
-    body.scrollTop = state.scrollTop;
-    body.scrollLeft = state.scrollLeft;
-  } catch { /* non-scrollable stand-in */ }
+  for (const { node, top, left } of state.scrolls || []) {
+    try {
+      node.scrollTop = top;
+      node.scrollLeft = left;
+    } catch { /* non-scrollable stand-in */ }
+  }
+  if (state.windowX !== null || state.windowY !== null) {
+    const win = typeof window !== 'undefined' ? window : null;
+    if (!win) return;
+    const x = state.windowX ?? (Number(win.scrollX ?? win.pageXOffset) || 0);
+    const y = state.windowY ?? (Number(win.scrollY ?? win.pageYOffset) || 0);
+    if (typeof win.scrollTo === 'function') {
+      try { win.scrollTo(x, y); } catch { /* stand-in window */ }
+    } else {
+      try {
+        if (state.windowX !== null) win.scrollX = state.windowX;
+        if (state.windowY !== null) win.scrollY = state.windowY;
+      } catch { /* read-only stand-in */ }
+    }
+  }
 }
 
 function replaceMiddleBody(middle, nodes) {
@@ -1888,6 +1985,102 @@ function replaceMiddleBody(middle, nodes) {
   restoreMiddleViewState(middle, state);
 }
 
+const ROLE_STEP_LOG_TYPES = new Set(['tool', 'command', 'model', 'tool_start']);
+function parseRoleLogContent(log) {
+  try { return JSON.parse(log.content); } catch { return null; }
+}
+function isRoleStepLogValue(value) {
+  return !!value && ROLE_STEP_LOG_TYPES.has(value.type);
+}
+function prepareRoleViewLogs(filteredLogs) {
+  const out = [];
+  const byCall = new Map();
+  for (const log of filteredLogs) {
+    const value = parseRoleLogContent(log);
+    const callId = value && typeof value === 'object' ? (value.call_id ?? value.callId ?? value.toolCallId ?? null) : null;
+    if (value && (value.type === 'tool' || value.type === 'tool_start') && callId !== null && callId !== undefined && String(callId)) {
+      const key = String(callId);
+      const existing = byCall.get(key);
+      if (existing) {
+        const prev = existing.value;
+        const completed = value.phase === 'completed' || value.result !== undefined || value.error !== undefined || value.isError === true || value.is_error === true || value.failed === true;
+        const pick = completed ? value : prev;
+        const args = prev.arguments !== undefined ? prev.arguments : value.arguments !== undefined ? value.arguments : (prev.input !== undefined ? prev.input : value.input);
+        const merged = {
+          type: 'tool',
+          name: prev.name || value.name || 'tool',
+          call_id: key,
+          ...(args !== undefined ? { arguments: args } : {}),
+          ...(pick.phase ? { phase: pick.phase } : {}),
+          ...(completed ? { phase: 'completed' } : {}),
+          ...(value.result !== undefined ? { result: value.result } : prev.result !== undefined ? { result: prev.result } : {}),
+          ...((prev.isError === true || value.isError === true) ? { isError: true } : {}),
+          ...((prev.is_error === true || value.is_error === true) ? { is_error: true } : {}),
+          ...((prev.failed === true || value.failed === true) ? { failed: true } : {}),
+          ...(Number.isFinite(value.duration_ms ?? prev.duration_ms) ? { duration_ms: value.duration_ms ?? prev.duration_ms } : {}),
+        };
+        existing.value = merged;
+        existing.log = { ...existing.log, content: JSON.stringify(merged), created_at: value.created_at || existing.log.created_at };
+        continue;
+      }
+      const item = { log: { ...log }, value };
+      byCall.set(key, item);
+      out.push(item);
+      continue;
+    }
+    out.push({ log, value });
+  }
+  return out;
+}
+function roleLogToolInfo(value) {
+  const isCommand = value?.type === 'command';
+  const name = isCommand ? 'run_command' : String(value?.name || (value?.type === 'tool_start' ? 'tool' : 'tool'));
+  const args = isCommand ? { command: value.command || '' }
+    : value?.arguments && typeof value.arguments === 'object' ? value.arguments
+    : value?.input && typeof value.input === 'object' ? value.input
+    : { path: value?.path || '', ...(value?.command ? { command: value.command } : {}) };
+  const callId = value?.call_id ?? value?.callId ?? value?.toolCallId ?? null;
+  return { isCommand, name, args, callId: callId !== null && callId !== undefined && String(callId) ? String(callId) : null };
+}
+function roleLogMatchesHistoryTool(value, log, historyToolSteps) {
+  if (!historyToolSteps.length) return false;
+  const { isCommand, name, args, callId } = roleLogToolInfo(value);
+  const logCommand = typeof args.command === 'string' && args.command ? args.command.trim() : null;
+  const logPath = typeof args.path === 'string' && args.path ? args.path.trim() : null;
+  const logTime = log.created_at || '';
+  return historyToolSteps.some(step => {
+    const tool = String(step.tool || '');
+    if (!tool) return false;
+    if (callId && step.call_id && String(step.call_id) === callId) return true;
+    const sameName = tool === name
+      || (COMMAND_LOG_TOOLS.has(tool) && (COMMAND_LOG_TOOLS.has(name) || isCommand));
+    if (!sameName) return false;
+    const hArgs = step.arguments && typeof step.arguments === 'object' ? step.arguments : {};
+    const hCommand = typeof hArgs.command === 'string' && hArgs.command ? hArgs.command.trim() : null;
+    if (logCommand && hCommand) return logCommand === hCommand;
+    const hPath = typeof hArgs.path === 'string' && hArgs.path ? hArgs.path.trim() : null;
+    if (logPath && hPath) return logPath === hPath;
+    const lt = Date.parse(logTime), ht = Date.parse(step.created_at || '');
+    if (!Number.isNaN(lt) && !Number.isNaN(ht)) return Math.abs(lt - ht) <= (callId ? 15000 : 5000);
+    return !logCommand && !logPath && !hCommand && !hPath;
+  });
+}
+function roleLogMatchesHistoryModel(value, log, historyModelSteps, hasRequestSteps) {
+  if (hasRequestSteps) return true;
+  const text = String(value?.content || '').replace(/\s+/g, ' ').trim();
+  if (!text) return false;
+  const lt = Date.parse(log.created_at || '');
+  return historyModelSteps.some(step => {
+    const hText = String(step.output_preview ?? (typeof step.output === 'string' ? step.output : '')).replace(/\s+/g, ' ').trim();
+    if (!hText) return false;
+    const textMatch = text === hText || text.includes(hText) || hText.includes(text);
+    if (!textMatch) return false;
+    const ht = Date.parse(step.created_at || '');
+    if (Number.isNaN(lt) || Number.isNaN(ht)) return true;
+    return Math.abs(lt - ht) <= 15000;
+  });
+}
+
 function renderRoleRunTimeline(task, logs, roleRuns, container) {
   const cmdBox = $('timeline-command');
   const foldState = ensureTaskFoldState(task.id);
@@ -1895,10 +2088,8 @@ function renderRoleRunTimeline(task, logs, roleRuns, container) {
   const readSource = createSourceReader(task);
   const cache = runStepsCacheFor(task);
   const originTaskId = String(task?.id ?? '');
-  const originReadVersion = typeof taskReadVersion === 'undefined' ? null : taskReadVersion;
   const renderStillCurrent = () => {
     if (typeof openTaskId !== 'undefined' && openTaskId !== null && String(openTaskId) !== originTaskId) return false;
-    if (originReadVersion !== null && typeof taskReadVersion !== 'undefined' && taskReadVersion !== originReadVersion) return false;
     const currentList = typeof $ === 'function' ? $('role-runs-list') : null;
     if (currentList && currentList !== container) return false;
     return true;
@@ -1933,8 +2124,12 @@ function renderRoleRunTimeline(task, logs, roleRuns, container) {
     const backendSummary = cachedData?.steps_summary || block.steps_summary || null;
 
     const requestSteps = historySteps.filter(step => step.kind === 'model' && step.input_source);
+    const historyToolSteps = historySteps.filter(step => step.kind === 'tool');
+    const historyModelSteps = historySteps.filter(step => step.kind === 'model');
+    const hasHistoryRequestSteps = requestSteps.length > 0;
     const entries = [];
     let order = 0;
+    let addedLogStep = false;
     const addHistory = step => {
       const entry = historyStepEntry(step, order++, readSource);
       if (entry) entries.push(entry);
@@ -1943,16 +2138,26 @@ function renderRoleRunTimeline(task, logs, roleRuns, container) {
       const entry = logStepEntry(log, order++, readSource);
       if (entry) entries.push(entry);
     };
-    const isStepLog = log => {
-      try { const v = JSON.parse(log.content); return ['tool', 'command', 'model', 'tool_start'].includes(v?.type); } catch { return false; }
-    };
+    const logItems = prepareRoleViewLogs(filteredLogs);
     if (historySteps.length > 0) {
-      // Per-run steps are the authoritative execution record. rich task_logs (bounded by /logs' page size) may be
-      // incomplete or duplicate the same calls; keep only non-step operational logs alongside the normalized steps.
+      // Per-run history steps are normalized and complete for harnesses that record them, but task_logs can still
+      // contain real tool/command steps from an older or partially recorded run. Deduplicate by overlap instead of
+      // discarding all step logs.
       for (const step of historySteps) addHistory(step);
-      for (const log of filteredLogs) if (!isStepLog(log)) addLog(log);
+      for (const item of logItems) {
+        const value = item.value;
+        if (isRoleStepLogValue(value)) {
+          if (value.type === 'model') {
+            if (!roleLogMatchesHistoryModel(value, item.log, historyModelSteps, hasHistoryRequestSteps)) addLog(item.log);
+          } else {
+            if (!roleLogMatchesHistoryTool(value, item.log, historyToolSteps)) { addLog(item.log); addedLogStep = true; }
+          }
+        } else {
+          addLog(item.log);
+        }
+      }
     } else {
-      for (const log of filteredLogs) addLog(log);
+      for (const item of logItems) addLog(item.log);
     }
     const steering = steeringEntriesForRun(block, runLogs, steeringSource);
     for (const item of steering) {
@@ -1966,7 +2171,7 @@ function renderRoleRunTimeline(task, logs, roleRuns, container) {
       return a.order - b.order;
     });
     const computedSummary = summarizeExecutionEntries(entries);
-    const summary = stepsLoaded && historySteps.length > 0 && backendSummary
+    const summary = stepsLoaded && historySteps.length > 0 && backendSummary && !addedLogStep
       ? backendSummary
       : (stepsLoaded ? computedSummary : mergeStepSummaries(backendSummary, computedSummary));
     const totalSteps = Number(summary?.steps) || 0;
@@ -2039,11 +2244,16 @@ function renderRoleRunTimeline(task, logs, roleRuns, container) {
         Promise.resolve(fetchRunSteps(task, runId, cache)).then(data => {
           middle._loading = false;
           if (!renderStillCurrent()) return;
-          block.history_steps = Array.isArray(data.history_steps) ? data.history_steps : [];
-          block.steering = Array.isArray(data.steering) ? data.steering : [];
-          block.steps_loaded = true;
-          if (data.steps_summary) block.steps_summary = data.steps_summary;
-          renderRoleRunTimeline(task, logs, roleRuns, container);
+          const liveState = typeof taskLogState !== 'undefined' && taskLogState && String(taskLogState.id ?? taskLogState.task?.id ?? '') === originTaskId ? taskLogState : null;
+          const latestTask = liveState?.task || task;
+          const latestLogs = Array.isArray(liveState?.logs) ? liveState.logs : logs;
+          const latestRuns = Array.isArray(liveState?.roleRuns) && liveState.roleRuns.length ? liveState.roleRuns : roleRuns;
+          const targetBlock = latestRuns.find(item => item.run_id === runId) || block;
+          targetBlock.history_steps = Array.isArray(data.history_steps) ? data.history_steps : [];
+          targetBlock.steering = Array.isArray(data.steering) ? data.steering : [];
+          targetBlock.steps_loaded = true;
+          if (data.steps_summary) targetBlock.steps_summary = data.steps_summary;
+          renderRoleRunTimeline(latestTask, latestLogs, latestRuns, container);
         }).catch(err => {
           middle._loading = false;
           if (!renderStillCurrent()) return;

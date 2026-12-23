@@ -268,13 +268,24 @@ test('role view, task flow list view, and #/tasks/:id two-level collapsible deta
     await longResultFold.locator('summary').click();
     await expect(longResultFold).toHaveAttribute('open', '');
 
+    // Reading position on the real page scroller must survive an automatic poll that rebuilds the open middle body.
+    const scrollBefore = await page.evaluate(() => {
+      const max = Math.max(0, document.scrollingElement.scrollHeight - innerHeight);
+      const y = Math.min(420, max);
+      if (y > 0) window.scrollTo(0, y);
+      return { y: window.scrollY, max };
+    });
+    expect(scrollBefore.max).toBeGreaterThan(0);
+    expect(scrollBefore.y).toBeGreaterThan(0);
     withRunTraceScope('t-952', 'run-dev-2', 'dev', async () => {
       await insertTaskLog(f.h.store, f.taskRow, JSON.stringify({ type: 'command', command: 'npm test', exit_code: 0, output: 'All tests green' }), '2026-11-16T08:09:00Z');
     });
-    await detail.getByRole('button', { name: '刷新任务', exact: true }).click();
-    await expect(dev2Middle).toContainText('All tests green');
+    // t-952 is running, so its 2s poll replaces the middle body without any click scrolling the page back to the top.
+    await expect(dev2Middle).toContainText('All tests green', { timeout: 10000 });
     await expect(progress.locator('[data-testid="task-progress-action"]')).toContainText('npm test');
     await expect(progress.locator('[data-testid="task-progress-verification"]')).toContainText('通过 2');
+    expect(Math.abs((await page.evaluate(() => window.scrollY)) - scrollBefore.y)).toBeLessThanOrEqual(1);
+    expect(Math.abs((await page.evaluate(() => document.scrollingElement.scrollTop)) - scrollBefore.y)).toBeLessThanOrEqual(1);
     // Manual open state on `npm run check` / the middle process MUST remain open!
     expect(await outerFolds.nth(2).evaluate(el => el.open)).toBe(true);
     expect(await outerFolds.nth(4).evaluate(el => el.open)).toBe(true);

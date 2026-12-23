@@ -501,3 +501,73 @@ test('#296: a role_run_event over 64 KiB stays a readable source-backed step and
   assert.equal(full.status, 200);
   assert.equal(full.value.source.data.data.text, hugeText);
 });
+
+test('#296: Pi native started/completed bullet events merge arguments, result and failure into one tool step', async t => {
+  const { admin, h } = await fixture(t);
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,phase,created_at,updated_at) VALUES('t-pi','101','development.issue','completed','#296 Pi native tool events','done','2026-11-29T08:00:00Z','2026-11-29T08:10:00Z')");
+  await seed(h.store, "INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,ended_at,status,context_snapshot,config_snapshot,role,harness) VALUES('run-pi-native','t-pi','execution',1,1,'2026-11-29T08:00:05Z','2026-11-29T08:05:00Z','succeeded','{}','{}','dev','pi')");
+  const insertEvent = async (data, at) => {
+    const [row] = await h.store.pg.sql`INSERT INTO task_history (task_id,type,data,created_at,run_id,actor)
+      VALUES ('t-pi','role_run_event',${JSON.stringify(data)},${at},'run-pi-native','harness') RETURNING id`;
+    return Number(row.id);
+  };
+  // These rows reproduce appendRunEvent() for runner/pi-entry.mjs: a started event carries `arguments`; a completed
+  // event carries `result`/`isError`, and the two are linked by `call_id`.
+  const readStart = await insertEvent({ type: 'tool_call', data: { harness_event: 'tool', phase: 'started', name: 'read', call_id: 'pi-read-1', arguments: { path: 'src/pi.ts' } } }, '2026-11-29T08:01:00Z');
+  const readEnd = await insertEvent({ type: 'tool_result', data: { harness_event: 'tool', phase: 'completed', name: 'read', call_id: 'pi-read-1', result: { content: [{ type: 'text', text: 'PI-FILE-BODY' }] }, isError: false, duration_ms: 12 } }, '2026-11-29T08:01:01Z');
+  const cmdStart = await insertEvent({ type: 'tool_call', data: { harness_event: 'tool', phase: 'started', name: 'bash', call_id: 'pi-cmd-2', arguments: { command: 'npm test' } } }, '2026-11-29T08:02:00Z');
+  const cmdEnd = await insertEvent({ type: 'tool_result', data: { harness_event: 'tool', phase: 'completed', name: 'bash', call_id: 'pi-cmd-2', result: { content: [{ type: 'text', text: 'PI-FAIL-BODY' }] }, isError: true, duration_ms: 25 } }, '2026-11-29T08:02:01Z');
+
+  const detail = await admin('/api/tasks/t-pi');
+  assert.equal(detail.status, 200);
+  const block = detail.value.role_runs.find(item => item.run_id === 'run-pi-native');
+  assert.deepEqual(block.steps_summary, { steps: 2, tools: 1, commands: 1, has_error: true }, 'collapsed summary merges start/completion pairs');
+  const loaded = await runSteps(admin, 't-pi', 'run-pi-native');
+  assert.deepEqual(loaded.steps_summary, block.steps_summary, 'expanded and collapsed summaries agree');
+  assert.equal(loaded.history_steps.length, 2, 'start and completion events are one step, never two');
+  const read = loaded.history_steps.find(step => step.tool === 'read');
+  assert.ok(read);
+  assert.equal(read.call_id, 'pi-read-1');
+  assert.equal(read.status, 'ok');
+  assert.equal(read.arguments.path, 'src/pi.ts');
+  assert.equal(read.output.content[0].text, 'PI-FILE-BODY');
+  assert.equal(read.input_source, `task_history:${readStart}`);
+  assert.equal(read.output_source, `task_history:${readEnd}`, 'input and output point to their own event rows');
+  const cmd = loaded.history_steps.find(step => step.tool === 'bash');
+  assert.ok(cmd);
+  assert.equal(cmd.status, 'error');
+  assert.equal(cmd.arguments.command, 'npm test');
+  assert.equal(cmd.output.content[0].text, 'PI-FAIL-BODY');
+  assert.equal(cmd.input_source, `task_history:${cmdStart}`);
+  assert.equal(cmd.output_source, `task_history:${cmdEnd}`);
+});
+
+test('#296: legacy role_run_event blob headers without classifier fields still agree with per-run steps', async t => {
+  const { admin, h } = await fixture(t);
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,phase,created_at,updated_at) VALUES('t-legacy','101','development.issue','completed','#296 legacy header','done','2026-11-30T08:00:00Z','2026-11-30T08:10:00Z')");
+  await seed(h.store, "INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,ended_at,status,context_snapshot,config_snapshot,role,harness) VALUES('run-legacy','t-legacy','execution',1,1,'2026-11-30T08:00:05Z','2026-11-30T08:05:00Z','succeeded','{}','{}','dev','pi')");
+  const legacyText = 'LEGACY-HEADER-' + 'L'.repeat(3000) + '-END';
+  const ref = await traceEvent(h.store, 't-legacy', 'role_run_event', { type: 'message', data: { text: legacyText } }, 'run-legacy', 'harness', [], new Date('2026-11-30T08:01:00Z'));
+  const id = Number(ref.slice('task_history:'.length));
+  const [stored] = await h.store.pg.sql`SELECT data FROM task_history WHERE id=${id}`;
+  const header = JSON.parse(stored.data);
+  assert.ok(header.fields.type === 'message' && header.fields.event_has_text, 'new blob headers carry classification fields');
+  // Simulate a header written before event type/name/error fields were stored, while keeping the referenced body.
+  const oldFields = {};
+  if (header.fields.candidate_id !== undefined) oldFields.candidate_id = header.fields.candidate_id;
+  if (header.fields.revision !== undefined) oldFields.revision = header.fields.revision;
+  header.fields = oldFields;
+  await h.store.pg.sql`UPDATE task_history SET data=${JSON.stringify(header)} WHERE id=${id}`;
+
+  const detail = await admin('/api/tasks/t-legacy');
+  assert.equal(detail.status, 200);
+  const block = detail.value.role_runs.find(item => item.run_id === 'run-legacy');
+  assert.deepEqual(block.steps_summary, { steps: 1, tools: 0, commands: 0, has_error: false }, 'old blob header still counts its one step');
+  const loaded = await runSteps(admin, 't-legacy', 'run-legacy');
+  assert.deepEqual(loaded.steps_summary, block.steps_summary, 'collapsed and expanded summaries stay identical for old headers');
+  assert.equal(loaded.history_steps.length, 1);
+  const step = loaded.history_steps[0];
+  assert.equal(step.kind, 'model');
+  assert.equal(step.status, 'ok');
+  assert.ok(String(step.output ?? step.output_preview).startsWith('LEGACY-HEADER-'));
+});
