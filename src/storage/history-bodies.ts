@@ -31,6 +31,19 @@ function field(value: any, key: string): Field {
 
 export const ROLE_EVENT_TEXT_PREVIEW_CHARS = 1000;
 
+/** Stable, bounded identity of visible model text, ignoring whitespace differences between block joins. */
+export function modelTextIdentity(text: string): string {
+  const value = String(text ?? '').replace(/\s+/g, '');
+  let fnv = 0x811c9dc5, djb = 5381;
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    fnv ^= code;
+    fnv = Math.imul(fnv, 0x01000193) >>> 0;
+    djb = (Math.imul(djb, 33) + code) >>> 0;
+  }
+  return `${fnv.toString(16).padStart(8, '0')}${djb.toString(16).padStart(8, '0')}:${value.length}`;
+}
+
 /** Shared failure classifier for role_run_event payloads (result/output/rawOutput objects and top-level flags). */
 export function roleEventResultFailure(data: any): boolean {
   if (!data || typeof data !== 'object') return false;
@@ -51,12 +64,13 @@ function roleEventField(value: any, key: string): Field {
   if (key === 'event_name') return typeof data.name === 'string' ? data.name : typeof data.title === 'string' ? data.title : null;
   if (key === 'event_call_id') return typeof data.call_id === 'string' ? data.call_id : typeof data.callId === 'string' ? data.callId : typeof data.toolCallId === 'string' ? data.toolCallId : null;
   if (key === 'event_status') return typeof data.status === 'string' ? data.status : null;
-  if (key === 'event_is_error') return roleEventResultFailure(data) ? true : null;
+  if (key === 'event_is_error') return roleEventResultFailure(data);
   if (key === 'event_has_text') return typeof data.text === 'string' && data.text.trim() ? true : null;
   if (key === 'event_text_preview') {
     const text = typeof data.text === 'string' ? data.text : '';
     return text.trim() ? text.slice(0, ROLE_EVENT_TEXT_PREVIEW_CHARS) : null;
   }
+  if (key === 'event_text_hash') return typeof data.text === 'string' && data.text ? modelTextIdentity(data.text) : null;
   return null;
 }
 
@@ -94,7 +108,7 @@ export async function storeHistoryBody(store: Store, repository: string, type: s
   const keys = type === 'candidate' ? ['id', 'candidate_id', 'revision']
     : type === 'tool_observation' ? ['name', 'call_id', 'observation_error', 'candidate_id', 'revision']
     : type === 'acceptance_evidence' ? ['name', 'evaluation_id', 'candidate_id', 'revision']
-    : type === 'role_run_event' ? ['candidate_id', 'revision', 'type', 'event_harness_event', 'event_name', 'event_call_id', 'event_status', 'event_is_error', 'event_has_text', 'event_text_preview']
+    : type === 'role_run_event' ? ['candidate_id', 'revision', 'type', 'event_harness_event', 'event_name', 'event_call_id', 'event_status', 'event_is_error', 'event_has_text', 'event_text_preview', 'event_text_hash']
     : ['candidate_id', 'revision'];
   const fields = Object.fromEntries(keys.map(key => [key, key.startsWith('event_') ? roleEventField(value, key) : field(value, key)]).filter(([, item]) => item !== null));
   const characters = raw.length - (raw.match(/[\uDC00-\uDFFF]/g)?.length ?? 0);

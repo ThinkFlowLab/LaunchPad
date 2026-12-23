@@ -5,7 +5,7 @@ import { currentRoleConfiguration, entryEnabled, liveRoleConfiguration, type Rol
 import { memoryAuthorize, type MemoryAccess } from '../memory/access.js';
 import { traceClean } from '../tasks/trace.js';
 import { oldRows } from '../tasks/repo/shape.js';
-import { historyBodyCharactersSql, roleEventResultFailure, ROLE_EVENT_TEXT_PREVIEW_CHARS } from '../storage/history-bodies.js';
+import { historyBodyCharactersSql, roleEventResultFailure, ROLE_EVENT_TEXT_PREVIEW_CHARS, modelTextIdentity } from '../storage/history-bodies.js';
 import { historyData, modelSnapshot, unreadable } from '../storage/payloads.js';
 import { gatekeeperChecklist } from '../tasks/acceptance.js';
 
@@ -209,6 +209,7 @@ interface CompactHistoryStep {
   model_request?: boolean;
   request_id?: string | null;
   output_preview?: string | null;
+  output_text_hash?: string | null;
 }
 
 interface RunStepMeta {
@@ -257,10 +258,19 @@ async function loadRunStepMetadata(store: Store, taskId: string, onlyRunId?: str
         AND task_history_field(data,'type')='message'
         AND task_history_field(data,'event_has_text') IS NOT NULL
         AND task_history_field(data,'event_text_preview') IS NULL THEN true ELSE false END AS missing_text_preview,
+      CASE WHEN type='role_run_event' AND ${header}
+        AND task_history_field(data,'type')='message'
+        AND task_history_field(data,'event_has_text') IS NOT NULL
+        AND task_history_field(data,'event_text_hash') IS NULL THEN true ELSE false END AS missing_text_hash,
+      CASE WHEN type='role_run_event' AND ${header}
+        AND task_history_field(data,'type') IN ('tool_call','tool_result')
+        AND task_history_field(data,'event_is_error') IS NULL THEN true ELSE false END AS missing_failure_field,
       CASE WHEN type='role_run_event' AND ${header} AND (
         task_history_field(data,'type') IS NULL
         OR (task_history_field(data,'type')='message' AND task_history_field(data,'event_has_text') IS NOT NULL
-          AND task_history_field(data,'event_text_preview') IS NULL AND ${characters()}<=65536)
+          AND (task_history_field(data,'event_text_preview') IS NULL OR task_history_field(data,'event_text_hash') IS NULL)
+          AND ${characters()}<=65536)
+        OR (task_history_field(data,'type') IN ('tool_call','tool_result') AND task_history_field(data,'event_is_error') IS NULL)
       ) THEN data END AS legacy_data,
       CASE WHEN type='tool_started' THEN task_history_field(data,'name') END AS tool_name,
       CASE WHEN type='tool_started' THEN task_history_field(data,'call_id') END AS tool_call_id,
@@ -311,6 +321,13 @@ async function loadRunStepMetadata(store: Store, taskId: string, onlyRunId?: str
                THEN left(task_history_json(data)#>>'{data,text}', ${ROLE_EVENT_TEXT_PREVIEW_CHARS}) END
       END AS event_text_preview,
       CASE WHEN type='role_run_event' THEN
+        CASE WHEN ${header} THEN task_history_field(data,'event_text_hash') END
+      END AS event_text_hash,
+      CASE WHEN type='role_run_event' AND NOT ${header} AND ${characters()}<=65536 AND task_history_json(data) IS NOT NULL
+        AND task_history_json(data)->>'type'='message'
+        THEN task_history_json(data)#>>'{data,text}'
+      END AS event_text_full,
+      CASE WHEN type='role_run_event' THEN
         CASE WHEN ${header} THEN NULL
              WHEN task_history_json(data) IS NOT NULL THEN task_history_json(data)#>>'{data,phase}' END
       END AS event_phase,
@@ -359,7 +376,8 @@ async function loadRunStepMetadata(store: Store, taskId: string, onlyRunId?: str
     const eventToolOpenByName = new Map<string, CompactHistoryStep[]>();
     // Legacy headers (and older new-style message headers without a stored preview) need their blob body decoded.
     // Decode them in bounded parallel batches instead of one sequential await per row on the detail poll path.
-    const decodeRows = runRows.filter(row => isTrueFlag(row.legacy_header) || isTrueFlag(row.missing_text_preview));
+    const decodeRows = runRows.filter(row => isTrueFlag(row.legacy_header) || isTrueFlag(row.missing_text_preview)
+      || isTrueFlag(row.missing_text_hash) || isTrueFlag(row.missing_failure_field));
     const decodedBodies = new Map<string, any>();
     const decodeBatch = 8;
     for (let index = 0; index < decodeRows.length; index += decodeBatch) {
@@ -412,6 +430,9 @@ async function loadRunStepMetadata(store: Store, taskId: string, onlyRunId?: str
       let command = row.event_command;
       let path = row.event_path;
       let textPreview = row.event_text_preview != null && String(row.event_text_preview) ? String(row.event_text_preview) : null;
+      let textHash = row.event_text_hash != null && String(row.event_text_hash) ? String(row.event_text_hash) : null;
+      if (!textHash && typeof row.event_text_full === 'string' && row.event_text_full) textHash = modelTextIdentity(row.event_text_full);
+      if (!textPreview && typeof row.event_text_full === 'string' && row.event_text_full) textPreview = boundedPreview(row.event_text_full);
       let legacyHeader = isTrueFlag(row.legacy_header);
       const bodyCharacters = Number(row.body_characters) || 0;
       if (legacyHeader) {
@@ -430,15 +451,22 @@ async function loadRunStepMetadata(store: Store, taskId: string, onlyRunId?: str
         phase = String(evData.phase ?? '');
         hasText = typeof evData.text === 'string' && evData.text.trim().length > 0;
         textPreview = hasText ? boundedPreview(evData.text) : null;
+        textHash = hasText ? modelTextIdentity(evData.text) : null;
         const rawArgs = evData.arguments !== undefined ? evData.arguments
           : evData.input !== undefined ? evData.input : evData.rawInput;
         const argsObj = rawArgs && typeof rawArgs === 'object' ? rawArgs : {};
         command = typeof argsObj.command === 'string' ? argsObj.command : (typeof evData.command === 'string' ? evData.command : null);
         path = typeof argsObj.path === 'string' ? argsObj.path : (typeof evData.path === 'string' ? evData.path : null);
-      } else if (!textPreview && isTrueFlag(row.missing_text_preview)) {
+      } else {
         const body = decodedBodies.get(String(row.id));
         const evData = body?.data && typeof body.data === 'object' ? body.data : null;
-        if (typeof evData?.text === 'string' && evData.text.trim()) textPreview = boundedPreview(evData.text);
+        if (evData && (isTrueFlag(row.missing_text_preview) || isTrueFlag(row.missing_text_hash))) {
+          if (typeof evData.text === 'string' && evData.text.trim()) {
+            if (!textPreview) textPreview = boundedPreview(evData.text);
+            if (!textHash) textHash = modelTextIdentity(evData.text);
+          }
+        }
+        if (evData && isTrueFlag(row.missing_failure_field)) failed = roleEventResultFailure(evData);
       }
 
       const isToolEvent = evHarness === 'tool' && (evType === 'tool_call' || evType === 'tool_result');
@@ -485,7 +513,7 @@ async function loadRunStepMetadata(store: Store, taskId: string, onlyRunId?: str
         if (bodyCharacters > 65536) {
           steps.push({ kind: 'event', tool: null, arguments: null, created_at: row.created_at, status: 'ok' });
         } else if (evType === 'message' && hasText) {
-          steps.push({ kind: 'model', tool: null, call_id: null, arguments: null, created_at: row.created_at, status: 'ok', output_preview: textPreview });
+          steps.push({ kind: 'model', tool: null, call_id: null, arguments: null, created_at: row.created_at, status: 'ok', output_preview: textPreview, output_text_hash: textHash });
         }
         continue;
       }
@@ -498,7 +526,7 @@ async function loadRunStepMetadata(store: Store, taskId: string, onlyRunId?: str
         continue;
       }
       if (evType === 'message' && hasText) {
-        steps.push({ kind: 'model', tool: null, call_id: null, arguments: null, created_at: row.created_at, status: 'ok', output_preview: textPreview });
+        steps.push({ kind: 'model', tool: null, call_id: null, arguments: null, created_at: row.created_at, status: 'ok', output_preview: textPreview, output_text_hash: textHash });
       }
     }
 
@@ -558,7 +586,15 @@ async function loadRunStepRows(store: Store, taskId: string, runId: string): Pro
     ORDER BY id ASC`);
 }
 
-async function loadRunStepLogs(store: Store, taskId: string): Promise<Row[]> {
+async function loadRunStepLogs(store: Store, taskId: string, afterSeq?: number): Promise<Row[]> {
+  if (afterSeq !== undefined) {
+    return oldRows(await store.pg.sql`SELECT id,run_id,created_at,content,
+        CASE WHEN content_ref IS NOT NULL THEN 1 ELSE 0 END AS content_truncated
+      FROM task_logs
+      WHERE task_id=${taskId} AND seq>${afterSeq}
+        AND task_history_json(content)->>'type' IN ('tool','command','model','tool_start')
+      ORDER BY seq ASC`);
+  }
   return oldRows(await store.pg.sql`SELECT id,run_id,created_at,content,
       CASE WHEN content_ref IS NOT NULL THEN 1 ELSE 0 END AS content_truncated
     FROM task_logs
@@ -608,23 +644,71 @@ async function loadAssignedStepLogs(store: Store, taskId: string, runs: Row[]): 
 
 interface TaskDetailStepCache {
   version: string;
+  historyMaxId: number;
+  logMaxSeq: number;
   meta: Map<string, RunStepMeta>;
   logs: Row[];
+  metaRows: number;
+  metaBytes: number;
+  rows: number;
+  bytes: number;
 }
 
 const taskDetailStepCaches = new WeakMap<Store, Map<string, TaskDetailStepCache>>();
 const TASK_DETAIL_STEP_CACHE_LIMIT = 32;
+const TASK_DETAIL_STEP_CACHE_MAX_ROWS = 5000;
+const TASK_DETAIL_STEP_CACHE_MAX_BYTES = 8 * 1024 * 1024;
+
+function metaSize(meta: Map<string, RunStepMeta>): { rows: number; bytes: number } {
+  let rows = 0, bytes = 0;
+  for (const item of meta.values()) {
+    rows += item.steps.length;
+    bytes += 160;
+    for (const step of item.steps) {
+      bytes += 192 + (typeof step.output_preview === 'string' ? step.output_preview.length * 2 : 0);
+    }
+  }
+  return { rows, bytes: bytes + 64 };
+}
+
+function logSize(row: Row): { rows: number; bytes: number } {
+  return { rows: 1, bytes: 256 + (typeof row.content === 'string' ? row.content.length * 2 : 0) };
+}
+
+function trimTaskDetailCache(byTask: Map<string, TaskDetailStepCache>, keepTaskId: string): void {
+  const kept = byTask.get(keepTaskId);
+  if (kept && (kept.rows > TASK_DETAIL_STEP_CACHE_MAX_ROWS || kept.bytes > TASK_DETAIL_STEP_CACHE_MAX_BYTES)) {
+    byTask.delete(keepTaskId);
+    return;
+  }
+  while (byTask.size > TASK_DETAIL_STEP_CACHE_LIMIT) {
+    const oldest = byTask.keys().next().value;
+    if (oldest === undefined) break;
+    byTask.delete(oldest);
+  }
+  while (byTask.size > 1) {
+    let rows = 0, bytes = 0;
+    for (const entry of byTask.values()) { rows += entry.rows; bytes += entry.bytes; }
+    if (rows <= TASK_DETAIL_STEP_CACHE_MAX_ROWS && bytes <= TASK_DETAIL_STEP_CACHE_MAX_BYTES) return;
+    const oldest = byTask.keys().next().value;
+    if (oldest === undefined) break;
+    byTask.delete(oldest);
+  }
+}
 
 /**
- * Bounded, versioned cache for the detail poll path: task_history additions change max(id), task_logs additions change
- * max(seq). A repeated 2 s poll of an unchanged task reuses the compact metadata and parsed step-log rows without
- * reopening legacy blobs or rescanning all logs; any new history/log row invalidates the entry.
+ * Bounded, incrementally maintained cache for the detail poll path. Unchanged polls reuse everything; a new
+ * task_logs row appends only rows after the cached max(seq), and new task_history rows reload only the affected run's
+ * compact metadata (so earlier runs keep their decoded legacy headers). Cache entries are bounded by task count,
+ * total rows and approximate bytes.
  */
 async function loadTaskDetailStepData(store: Store, taskId: string): Promise<TaskDetailStepCache> {
   const [versionRow] = oldRows(await store.pg.sql`SELECT
-    (SELECT coalesce(max(id), 0) FROM task_history WHERE task_id=${taskId})::text
-    || ':' || (SELECT coalesce(max(seq), 0) FROM task_logs WHERE task_id=${taskId})::text AS version`);
-  const version = String(versionRow?.version ?? '');
+    (SELECT coalesce(max(id), 0) FROM task_history WHERE task_id=${taskId})::text AS history_max,
+    (SELECT coalesce(max(seq), 0) FROM task_logs WHERE task_id=${taskId})::text AS log_max`);
+  const historyMaxId = Number(versionRow?.history_max) || 0;
+  const logMaxSeq = Number(versionRow?.log_max) || 0;
+  const version = `${historyMaxId}:${logMaxSeq}`;
   let byTask = taskDetailStepCaches.get(store);
   if (!byTask) {
     byTask = new Map();
@@ -636,15 +720,68 @@ async function loadTaskDetailStepData(store: Store, taskId: string): Promise<Tas
     byTask.set(taskId, cached);
     return cached;
   }
-  const [meta, logs] = await Promise.all([loadRunStepMetadata(store, taskId), loadRunStepLogs(store, taskId)]);
-  const entry: TaskDetailStepCache = { version, meta, logs };
+  let entry: TaskDetailStepCache;
+  const canUpdate = !!cached && historyMaxId >= cached.historyMaxId && logMaxSeq >= cached.logMaxSeq;
+  if (canUpdate && cached) {
+    const newLogs = logMaxSeq > cached.logMaxSeq ? await loadRunStepLogs(store, taskId, cached.logMaxSeq) : [];
+    let nextMeta = cached.meta;
+    let metaRows = cached.metaRows;
+    let metaBytes = cached.metaBytes;
+    if (historyMaxId > cached.historyMaxId) {
+      const affectedRows = oldRows(await store.pg.sql`SELECT DISTINCT run_id FROM task_history
+        WHERE task_id=${taskId} AND id>${cached.historyMaxId} AND run_id IS NOT NULL
+          AND type IN ('tool_started','tool_observation','role_run_event','model_request','role_result','delivery_nominated','manager_direct_delivery','acceptance','acceptance_evaluated')
+        ORDER BY run_id ASC`);
+      const affected = affectedRows.map(row => String(row.run_id));
+      if (affected.length) {
+        if (affected.length > 4) {
+          nextMeta = await loadRunStepMetadata(store, taskId);
+        } else {
+          nextMeta = new Map(cached.meta);
+          for (const runId of affected) {
+            const partial = await loadRunStepMetadata(store, taskId, runId);
+            const updated = partial.get(runId);
+            if (updated) nextMeta.set(runId, updated);
+            else nextMeta.delete(runId);
+          }
+        }
+        const size = metaSize(nextMeta);
+        metaRows = size.rows;
+        metaBytes = size.bytes;
+      }
+    }
+    let rowCount = nextMeta === cached.meta ? cached.metaRows : metaRows;
+    let byteCount = nextMeta === cached.meta ? cached.metaBytes : metaBytes;
+    let logRows = cached.logs.length;
+    let logBytes = cached.bytes - cached.metaBytes;
+    for (const row of newLogs) {
+      const size = logSize(row);
+      logRows += size.rows;
+      logBytes += size.bytes;
+    }
+    entry = {
+      version, historyMaxId, logMaxSeq, meta: nextMeta, logs: newLogs.length ? cached.logs.concat(newLogs) : cached.logs,
+      metaRows: rowCount, metaBytes: byteCount,
+      rows: rowCount + logRows, bytes: byteCount + logBytes,
+    };
+  } else {
+    const [meta, logs] = await Promise.all([loadRunStepMetadata(store, taskId), loadRunStepLogs(store, taskId)]);
+    const metaStats = metaSize(meta);
+    let logRows = 0, logBytes = 0;
+    for (const row of logs) {
+      const size = logSize(row);
+      logRows += size.rows;
+      logBytes += size.bytes;
+    }
+    entry = {
+      version, historyMaxId, logMaxSeq, meta, logs,
+      metaRows: metaStats.rows, metaBytes: metaStats.bytes,
+      rows: metaStats.rows + logRows, bytes: metaStats.bytes + logBytes,
+    };
+  }
   byTask.delete(taskId);
   byTask.set(taskId, entry);
-  while (byTask.size > TASK_DETAIL_STEP_CACHE_LIMIT) {
-    const oldest = byTask.keys().next().value;
-    if (oldest === undefined) break;
-    byTask.delete(oldest);
-  }
+  trimTaskDetailCache(byTask, taskId);
   return entry;
 }
 
@@ -662,6 +799,7 @@ interface MergeLogStep {
   truncated: boolean;
   textMissing: boolean;
   argsMissing: boolean;
+  textHash?: string | null;
 }
 
 function prepareLogStepsForMerge(logRows: Row[]): MergeLogStep[] {
@@ -687,11 +825,14 @@ function prepareLogStepsForMerge(logRows: Row[]): MergeLogStep[] {
     }
     if (value.type === 'model') {
       const truncated = isTrueFlag(row.content_truncated);
-      const content = typeof value.content === 'string' ? value.content : '';
+      const hasContent = typeof value.content === 'string';
+      const content = hasContent ? value.content : '';
+      const headerHash = typeof value.model_text_hash === 'string' && value.model_text_hash ? value.model_text_hash : null;
+      const textHash = headerHash ?? (hasContent && content ? modelTextIdentity(content) : null);
       out.push({
         type: 'model', name: '', callId: null, atMs, args: null, command: null, path: null,
         content, failed: false, isCommand: false, truncated,
-        textMissing: truncated && typeof value.content !== 'string' && content === '', argsMissing: false,
+        textMissing: !hasContent, argsMissing: false, textHash,
       });
       continue;
     }
@@ -786,11 +927,13 @@ function mergeLogStepsIntoSummary(historySteps: any[], logRows: Row[]): RunStepS
     }
     return false;
   };
-  const modelTextsMatch = (text: string, hText: string) => {
-    if (text === hText || text.includes(hText) || hText.includes(text)) return true;
+  const modelTextsMatch = (text: string, hText: string, allowSubstring: boolean) => {
+    if (text === hText) return true;
+    if (allowSubstring && (text.includes(hText) || hText.includes(text))) return true;
     const compactText = text.replace(/\s+/g, ''), compactHistory = hText.replace(/\s+/g, '');
-    return !!compactText && !!compactHistory
-      && (compactText === compactHistory || compactText.includes(compactHistory) || compactHistory.includes(compactText));
+    if (!compactText || !compactHistory) return false;
+    if (compactText === compactHistory) return true;
+    return allowSubstring && (compactText.includes(compactHistory) || compactHistory.includes(compactText));
   };
   const matchModel = (entry: MergeLogStep) => {
     const text = normalize(entry.content);
@@ -803,8 +946,16 @@ function mergeLogStepsIntoSummary(historySteps: any[], logRows: Row[]): RunStepS
       const step = candidate.step;
       const hText = normalize(step.output_preview ?? (typeof step.output === 'string' ? step.output : ''));
       const timeDelta = timeDeltaFor(step);
+      const stepHash = typeof step.output_text_hash === 'string' && step.output_text_hash ? step.output_text_hash : null;
+      if (stepHash && entry.textHash) {
+        if (stepHash !== entry.textHash) return false;
+        if (timeDelta !== null && timeDelta > 60000) return false;
+        candidate.matched = true;
+        return true;
+      }
       if (text && hText) {
-        if (!modelTextsMatch(text, hText)) return false;
+        const allowSubstring = text.length < ROLE_EVENT_TEXT_PREVIEW_CHARS && hText.length < ROLE_EVENT_TEXT_PREVIEW_CHARS;
+        if (!modelTextsMatch(text, hText, allowSubstring)) return false;
         if (timeDelta !== null && timeDelta > 60000) return false;
       } else if (!text && hText) {
         // A task_logs row over 2 KiB keeps only a payload header in SQL; its model text is in content_ref and is not
@@ -812,8 +963,12 @@ function mergeLogStepsIntoSummary(historySteps: any[], logRows: Row[]): RunStepS
         // counted twice. A genuinely short, empty model log still has textMissing=false and does not match.
         if (!entry.textMissing) return false;
         if (timeDelta !== null && timeDelta > 60000) return false;
+      } else if (text && !hText) {
+        const previewMissing = step.body_omitted === true || step.input_missing === true
+          || (step.output_preview == null && step.output == null);
+        if (!previewMissing) return false;
+        if (timeDelta !== null && timeDelta > 60000) return false;
       } else if (!hText) {
-        if (text) return false;
         if (timeDelta !== null && timeDelta > 60000) return false;
       } else return false;
       candidate.matched = true;
@@ -1885,7 +2040,8 @@ async function buildHistoryStepsForRun(
           steps.push(step);
         }
       } else if (evType === 'message' && typeof evData.text === 'string' && evData.text.trim()) {
-        const text = String(safe(evData.text));
+        const rawText = String(evData.text);
+        const text = String(safe(rawText));
         // The visible text is a preview; the row keeps the whole message and is read on demand when it was cut.
         const truncated = text.length > 6000;
         steps.push({
@@ -1900,6 +2056,7 @@ async function buildHistoryStepsForRun(
           output: allowPrivate ? text.slice(0, 6000) : null,
           output_truncated: allowPrivate && truncated,
           output_source: allowPrivate && truncated ? `task_history:${row.id}` : null,
+          output_text_hash: modelTextIdentity(rawText),
           body_omitted: !allowPrivate,
         });
       }

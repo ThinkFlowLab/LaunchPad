@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { loadConsole } from '../../fixtures/console-page.mjs';
+import { modelTextIdentity } from '../../../dist/storage/history-bodies.js';
 
 const consolePage = () => {
   const page = loadConsole(['static/app.js', 'static/views.js'], () => [200, {}]);
@@ -1423,4 +1424,84 @@ test('history message model logs stay distinct while model_request logs dedupe b
   assert.ok(request.before.includes('1 步'), request.before);
   assert.ok(request.after.includes('1 步'), request.after);
   assert.equal(request.middle.querySelectorAll('.exec-model').length, 1, 'multi-block model_request dedupes the joined task_log model entry');
+});
+test('read-only hidden previews, truncated model logs, and long shared-prefix messages stay consistent between collapsed and expanded views', async () => {
+  const prefix = 'P'.repeat(1200);
+  const longA = `${prefix}A`;
+  const longB = `${longA}-EXTRA`;
+  const history = (id, extra) => ({
+    id, kind: 'model', tool: null, created_at: '2026-11-24T08:01:00Z', status: 'ok',
+    input_missing: true, arguments: null, output_source: null, ...extra,
+  });
+  const stepsByRun = {
+    'run-readonly-msg': {
+      run_id: 'run-readonly-msg', steps_loaded: true,
+      steps_summary: { steps: 1, tools: 0, commands: 0, has_error: false },
+      history_steps: [history('hidden-msg', { output: null, body_omitted: true, input_source: null })],
+    },
+    'run-truncated-log': {
+      run_id: 'run-truncated-log', steps_loaded: true,
+      steps_summary: { steps: 1, tools: 0, commands: 0, has_error: false },
+      history_steps: [history('full-msg', { output: 'FULL-MODEL-TEXT', body_omitted: false })],
+    },
+    'run-long-hash': {
+      run_id: 'run-long-hash', steps_loaded: true,
+      steps_summary: { steps: 2, tools: 0, commands: 0, has_error: false },
+      history_steps: [history('long-hash-msg', { output: longA, output_text_hash: modelTextIdentity(longA), body_omitted: false })],
+    },
+    'run-long-nohash': {
+      run_id: 'run-long-nohash', steps_loaded: true,
+      steps_summary: { steps: 2, tools: 0, commands: 0, has_error: false },
+      history_steps: [history('long-nohash-msg', { output: longA, body_omitted: false })],
+    },
+    'run-long-same': {
+      run_id: 'run-long-same', steps_loaded: true,
+      steps_summary: { steps: 1, tools: 0, commands: 0, has_error: false },
+      history_steps: [history('long-same-msg', { output: longA, output_text_hash: modelTextIdentity(longA), body_omitted: false })],
+    },
+  };
+  const logsByRun = {
+    'run-readonly-msg': [{ id: 'log-readonly-msg', run_id: 'run-readonly-msg', created_at: '2026-11-24T08:01:05Z', content: JSON.stringify({ type: 'model', content: 'PUBLIC MESSAGE TEXT' }) }],
+    'run-truncated-log': [{ id: 'log-truncated', run_id: 'run-truncated-log', created_at: '2026-11-24T08:01:05Z', content: JSON.stringify({ type: 'model', truncated: true }) }],
+    'run-long-hash': [{ id: 'log-long-hash', run_id: 'run-long-hash', created_at: '2026-11-24T08:01:10Z', content: JSON.stringify({ type: 'model', content: longB }) }],
+    'run-long-nohash': [{ id: 'log-long-nohash', run_id: 'run-long-nohash', created_at: '2026-11-24T08:01:10Z', content: JSON.stringify({ type: 'model', content: longB }) }],
+    'run-long-same': [{ id: 'log-long-same', run_id: 'run-long-same', created_at: '2026-11-24T08:01:10Z', content: JSON.stringify({ type: 'model', content: longA }) }],
+  };
+  const page = loadConsole(['static/app.js', 'static/views.js'], (_method, path) => {
+    const match = /^\/api\/tasks\/t-model-edge\/runs\/([^/]+)\/steps$/.exec(path);
+    if (match && stepsByRun[match[1]]) return [200, stepsByRun[match[1]]];
+    return [200, {}];
+  });
+  page.run("scroller = node => node; taskMetricsCard = () => element('section','');");
+  const baseBlock = {
+    index_label: '1', name: 'Dev', role: 'dev', state: 'completed', verdict_badge: '已完成',
+    summary: '完成', findings: [], harness: 'pi', model: 'gpt', duration_ms: 3000,
+    run_input: { role: 'dev', purpose: null, refs: [], goal: '模型匹配' }, run_output: { summary: '完成', findings: [] },
+  };
+  const renderRun = async (runId, stepsCount) => {
+    const block = { ...baseBlock, run_id: runId, steps_loaded: false, history_steps: [], steps_summary: { steps: stepsCount, tools: 0, commands: 0, has_error: false } };
+    const logs = logsByRun[runId].map(item => ({ ...item, task_id: 't-model-edge' }));
+    page.run(`globalThis.__edgeRuns = [${JSON.stringify(block)}]; renderRoleRunTimeline({ id: 't-model-edge' }, ${JSON.stringify(logs)}, __edgeRuns, document.getElementById('role-runs-list'));`);
+    let middle = page.$('role-runs-list').querySelector('details.role-middle-fold');
+    const before = nodeText(middle.querySelector('summary'));
+    middle.open = true;
+    middle.listeners.toggle[0]();
+    await new Promise(resolve => setTimeout(resolve, 25));
+    middle = page.$('role-runs-list').querySelector('details.role-middle-fold');
+    return { middle, before, after: nodeText(middle.querySelector('summary')) };
+  };
+
+  for (const [runId, stepsCount] of [['run-readonly-msg', 1], ['run-truncated-log', 1], ['run-long-same', 1]]) {
+    const result = await renderRun(runId, stepsCount);
+    assert.ok(result.before.includes(`${stepsCount} 步`), `${runId}: ${result.before}`);
+    assert.ok(result.after.includes(`${stepsCount} 步`), `${runId}: ${result.after}`);
+    assert.equal(result.middle.querySelectorAll('.exec-model').length, 1, `${runId} consumes the duplicate model log one-to-one`);
+  }
+  for (const runId of ['run-long-hash', 'run-long-nohash']) {
+    const result = await renderRun(runId, 2);
+    assert.ok(result.before.includes('2 步'), `${runId}: ${result.before}`);
+    assert.ok(result.after.includes('2 步'), `${runId}: ${result.after}`);
+    assert.equal(result.middle.querySelectorAll('.exec-model').length, 2, `${runId} keeps distinct shared-prefix messages in the expanded timeline`);
+    assert.ok(nodeText(result.middle).includes('-EXTRA'), `${runId} renders the distinct log message`);
+  }
 });

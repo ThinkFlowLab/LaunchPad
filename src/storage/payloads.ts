@@ -4,7 +4,7 @@ import { payloadHeader, TrajectoryError, type TrajectoryScope } from './trajecto
 import { currentRunTrace, traceSnapshot } from '../tasks/trace.js';
 import { randomId } from '../core/security.js';
 import { resolvedTaskCandidate, taskCandidateBlobs } from './task-payload-blobs.js';
-import { historyBody } from './history-bodies.js';
+import { historyBody, modelTextIdentity } from './history-bodies.js';
 
 export {
   blobValue,
@@ -215,7 +215,13 @@ export async function insertTaskLog(store: Store, task: Row, content: string, cr
   const repository = task.repository_id ?? (await store.pg.sql`SELECT repository_id FROM tasks WHERE id = ${String(task.id)}`)[0]?.repository_id;
   const ref = scope && data && !('$text' in (data as object)) ? store.trajectories.append(scope, 'log', id, data) : null;
   if (ref) await store.trajectories.indexed(ref);
+  let header: Record<string, unknown> | null = null;
+  if (ref) {
+    header = payloadHeader(data, ['detail']) as Record<string, unknown>;
+    const model = data && typeof data === 'object' && (data as any).type === 'model' ? data as any : null;
+    if (model && typeof model.content === 'string' && model.content) header.model_text_hash = modelTextIdentity(model.content);
+  }
   await store.pg.sql`INSERT INTO task_logs (id, task_id, repository_id, content, created_at, content_ref, run_id, role)
-    VALUES (${id}, ${String(task.id)}, ${String(repository)}, ${ref ? JSON.stringify(payloadHeader(data, ['detail'])) : content}, ${createdAt}, ${ref}, ${runId}, ${role})`;
+    VALUES (${id}, ${String(task.id)}, ${String(repository)}, ${header ? JSON.stringify(header) : content}, ${createdAt}, ${ref}, ${runId}, ${role})`;
   return id;
 }

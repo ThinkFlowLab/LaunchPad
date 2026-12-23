@@ -2102,6 +2102,18 @@ function roleLogMatchesHistoryToolStep(value, log, step) {
   if (!Number.isNaN(lt) && !Number.isNaN(ht)) return Math.abs(lt - ht) <= (callId ? 15000 : 5000);
   return !logCommand && !logPath && !hCommand && !hPath;
 }
+function modelTextIdentity(text) {
+  // Must stay identical to modelTextIdentity() in src/storage/history-bodies.ts.
+  const value = String(text ?? '').replace(/\s+/g, '');
+  let fnv = 0x811c9dc5, djb = 5381;
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    fnv ^= code;
+    fnv = Math.imul(fnv, 0x01000193) >>> 0;
+    djb = (Math.imul(djb, 33) + code) >>> 0;
+  }
+  return `${fnv.toString(16).padStart(8, '0')}${djb.toString(16).padStart(8, '0')}:${value.length}`;
+}
 function roleLogMatchesHistoryModelStep(value, log, step) {
   const lt = Date.parse(log.created_at || ''), ht = Date.parse(step?.created_at || '');
   const timeDelta = Number.isNaN(lt) || Number.isNaN(ht) ? null : Math.abs(lt - ht);
@@ -2110,20 +2122,38 @@ function roleLogMatchesHistoryModelStep(value, log, step) {
   // history preview (newline), so comparing text here would keep a duplicate model entry. Hidden/omitted previews use
   // the same time rule for read-only viewers.
   if (isHistoryModelRequestStep(step)) return timeDelta === null || timeDelta <= 60000;
-  const text = String(value?.content || '').replace(/\s+/g, ' ').trim();
-  const hText = String(step?.output_preview ?? (typeof step?.output === 'string' ? step.output : '')).replace(/\s+/g, ' ').trim();
+  const hasContent = typeof value?.content === 'string';
+  const rawContent = hasContent ? value.content : '';
+  const logHash = hasContent && rawContent ? modelTextIdentity(rawContent) : null;
+  const stepHash = typeof step?.output_text_hash === 'string' && step.output_text_hash ? step.output_text_hash : null;
+  const text = rawContent.replace(/\s+/g, ' ').trim();
+  const hRaw = String(step?.output_preview ?? (typeof step?.output === 'string' ? step.output : ''));
+  const hText = hRaw.replace(/\s+/g, ' ').trim();
+  const previewMissing = !hText && (step?.body_omitted === true || step?.input_missing === true
+    || (step?.output_preview == null && step?.output == null));
+  if (stepHash && logHash) return stepHash === logHash && (timeDelta === null || timeDelta <= 60000);
+  if (stepHash && !logHash) {
+    if (!hasContent) return timeDelta === null || timeDelta <= 60000;
+    return false;
+  }
+  if (!hasContent) return timeDelta === null || timeDelta <= 60000;
   if (text && hText) {
-    const textMatch = text === hText || text.includes(hText) || hText.includes(text);
-    if (!textMatch) {
+    // Never merge based on a truncated prefix without a shared full-text identity.
+    const allowSubstring = text.length < 1000 && hText.length < 1000
+      && step?.output_truncated !== true && step?.output_preview_truncated !== true;
+    let match = text === hText || (allowSubstring && (text.includes(hText) || hText.includes(text)));
+    if (!match) {
       const compactText = text.replace(/\s+/g, ''), compactHistory = hText.replace(/\s+/g, '');
-      const compactMatch = !!compactText && !!compactHistory
-        && (compactText === compactHistory || compactText.includes(compactHistory) || compactHistory.includes(compactText));
-      if (!compactMatch) return false;
+      match = !!compactText && !!compactHistory
+        && (compactText === compactHistory
+          || (allowSubstring && (compactText.includes(compactHistory) || compactHistory.includes(compactText))));
     }
+    if (!match) return false;
     return timeDelta === null || timeDelta <= 60000;
   }
-  if (!text && !hText) return timeDelta === null || timeDelta <= 60000;
-  return false;
+  if (!text && hText) return false;
+  if (text && !hText) return previewMissing && (timeDelta === null || timeDelta <= 60000);
+  return timeDelta === null || timeDelta <= 60000;
 }
 
 function renderRoleRunTimeline(task, logs, roleRuns, container) {
