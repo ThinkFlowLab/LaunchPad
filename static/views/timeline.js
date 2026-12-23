@@ -2197,6 +2197,11 @@ function renderRoleRunTimeline(task, logs, roleRuns, container) {
     const historySteps = cachedData ? (Array.isArray(cachedData.history_steps) ? cachedData.history_steps : []) : inlineSteps;
     const steeringSource = cachedData ? (Array.isArray(cachedData.steering) ? cachedData.steering : []) : (Array.isArray(block.steering) ? block.steering : []);
     const backendSummary = cachedData?.steps_summary || block.steps_summary || null;
+    const matchedSource = cachedData && Array.isArray(cachedData.matched_log_ids)
+      ? cachedData.matched_log_ids
+      : (Array.isArray(block.matched_log_ids) ? block.matched_log_ids : null);
+    const backendMatchedLogIds = matchedSource ? new Set(matchedSource.map(String)) : null;
+    const useBackendMatches = stepsLoaded && backendMatchedLogIds !== null;
 
     const requestSteps = historySteps.filter(isHistoryModelRequestStep);
     const historyToolCandidates = historySteps.filter(step => step.kind === 'tool').map(step => ({ step, matched: false }));
@@ -2232,15 +2237,19 @@ function renderRoleRunTimeline(task, logs, roleRuns, container) {
       if (entry) entries.push(entry);
     };
     const logItems = prepareRoleViewLogs(filteredLogs);
-    if (historySteps.length > 0) {
-      // Per-run history steps are normalized and complete for harnesses that record them, but task_logs can still
-      // contain real tool/command/model steps from an older or partially recorded run. Match one-to-one by call id,
-      // tool/arguments/time or model text/time so only genuinely uncovered log steps remain.
+    if (historySteps.length > 0 || useBackendMatches) {
+      // Prefer the backend's matched_log_ids (computed by the same merge used for steps_summary) when complete history
+      // steps are present; old responses without the field keep the legacy one-to-one matching fallback below.
       for (const step of historySteps) addHistory(step);
       for (const item of logItems) {
         const value = item.value;
         if (isRoleStepLogValue(value)) {
-          if (value.type === 'model') {
+          if (useBackendMatches) {
+            const logId = item.log?.id;
+            if (logId !== undefined && logId !== null && backendMatchedLogIds.has(String(logId))) continue;
+            addLog(item.log);
+            addedLogStep = true;
+          } else if (value.type === 'model') {
             if (!matchHistoryModelLog(value, item.log)) { addLog(item.log); addedLogStep = true; }
           } else {
             if (!matchHistoryToolLog(value, item.log)) { addLog(item.log); addedLogStep = true; }
@@ -2264,9 +2273,11 @@ function renderRoleRunTimeline(task, logs, roleRuns, container) {
       return a.order - b.order;
     });
     const computedSummary = summarizeExecutionEntries(entries);
-    const summary = stepsLoaded && historySteps.length > 0 && backendSummary && !addedLogStep
+    const summary = useBackendMatches && backendSummary
       ? backendSummary
-      : (stepsLoaded ? computedSummary : mergeStepSummaries(backendSummary, computedSummary));
+      : (stepsLoaded && historySteps.length > 0 && backendSummary && !addedLogStep
+        ? backendSummary
+        : (stepsLoaded ? computedSummary : mergeStepSummaries(backendSummary, computedSummary)));
     const totalSteps = Number(summary?.steps) || 0;
     const modelMeta = [block.harness ? harnessName(block.harness) : null, block.model || null].filter(Boolean).join(' · ');
     const durText = typeof formatDurationMs === 'function' && block.duration_ms != null ? formatDurationMs(block.duration_ms) : '';
@@ -2346,6 +2357,8 @@ function renderRoleRunTimeline(task, logs, roleRuns, container) {
           targetBlock.steering = Array.isArray(data.steering) ? data.steering : [];
           targetBlock.steps_loaded = true;
           if (data.steps_summary) targetBlock.steps_summary = data.steps_summary;
+          if (Array.isArray(data.matched_log_ids)) targetBlock.matched_log_ids = data.matched_log_ids;
+          else delete targetBlock.matched_log_ids;
           renderRoleRunTimeline(latestTask, latestLogs, latestRuns, container);
         }).catch(err => {
           middle._loading = false;

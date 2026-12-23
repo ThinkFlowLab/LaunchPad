@@ -1234,3 +1234,80 @@ test('#296: oversized pre-classifier blob headers recover rawOutput failures in 
   assert.equal(full.status, 200);
   assert.equal(full.value.source.data.data.rawOutput.error, 'boom-oversize');
 });
+test('#296: backend matched_log_ids keep read-only hidden model steps and public logs consistent', async t => {
+  const { admin, h } = await fixture(t);
+  const taskId = 't-acl-matched';
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,phase,created_at,updated_at) VALUES(?,'101','development.issue','running','read-only matched ids','work','2026-12-17T08:00:00Z','2026-12-17T08:10:00Z')", taskId);
+  for (const [id, role, status, started, ended] of [
+    ['run-hidden-distinct', 'dev', 'succeeded', '2026-12-17T08:00:05Z', '2026-12-17T08:00:30Z'],
+    ['run-hidden-same', 'dev', 'succeeded', '2026-12-17T08:01:05Z', '2026-12-17T08:01:30Z'],
+    ['run-hidden-live', 'dev', 'running', '2026-12-17T08:02:05Z', null],
+  ]) {
+    await seed(h.store, "INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,ended_at,status,context_snapshot,config_snapshot,role,harness) VALUES(?,?,'execution',1,1,?,?,?,'{}','{}',?,'pi')", id, taskId, started, ended, status, role);
+  }
+  const hiddenDistinct = `HIDDEN-SECRET-DISTINCT-${'X'.repeat(20)}`;
+  const hiddenSame = `HIDDEN-SECRET-SAME-${'Y'.repeat(20)}`;
+  const hiddenLive = `HIDDEN-SECRET-LIVE-${'Z'.repeat(20)}`;
+  const events = [
+    ['run-hidden-distinct', hiddenDistinct, '2026-12-17T08:00:10Z'],
+    ['run-hidden-same', hiddenSame, '2026-12-17T08:01:10Z'],
+    ['run-hidden-live', hiddenLive, '2026-12-17T08:02:10Z'],
+  ];
+  for (const [runId, text, at] of events) {
+    await h.store.pg.sql`INSERT INTO task_history(task_id,type,data,created_at,run_id,actor)
+      VALUES(${taskId},'role_run_event',${JSON.stringify({ type: 'message', data: { text } })},${at},${runId},'harness')`;
+  }
+  const taskRow = copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', taskId);
+  const logs = [
+    ['log-hidden-distinct', 'run-hidden-distinct', 'PUBLIC-DISTINCT-MODEL-LOG', '2026-12-17T08:00:20Z'],
+    ['log-hidden-same', 'run-hidden-same', hiddenSame, '2026-12-17T08:01:20Z'],
+    ['log-hidden-live', 'run-hidden-live', 'PUBLIC-LIVE-DISTINCT-LOG', '2026-12-17T08:02:20Z'],
+  ];
+  for (const [id, runId, content, at] of logs) {
+    await withRunTraceScope(taskId, runId, 'dev', () => insertTaskLog(h.store, taskRow, JSON.stringify({ type: 'model', content }), at, id));
+  }
+  const pw = testPassword();
+  const created = await admin('/api/users', 'POST', { username: 'ro-acl-matched', password: pw, repository_ids: ['101'] });
+  const principal = copyGet(h.store, 'SELECT id FROM principals WHERE user_id=?', created.value.user.id);
+  await seed(h.store, "UPDATE scoped_grants SET role='viewer',policy='explicit',capabilities=? WHERE principal_id=?", JSON.stringify(['tasks.read']), principal.id);
+  const viewer = h.client();
+  assert.equal((await viewer('/api/auth/login', 'POST', { username: 'ro-acl-matched', password: pw })).status, 200);
+
+  const detail = await viewer(`/api/tasks/${taskId}`);
+  assert.equal(detail.status, 200);
+  const blocks = new Map(detail.value.role_runs.map(block => [block.run_id, block]));
+  const distinctSummary = { steps: 2, tools: 0, commands: 0, has_error: false };
+  const sameSummary = { steps: 1, tools: 0, commands: 0, has_error: false };
+  assert.deepEqual(blocks.get('run-hidden-distinct').steps_summary, distinctSummary);
+  assert.deepEqual(blocks.get('run-hidden-distinct').matched_log_ids, []);
+  assert.deepEqual(blocks.get('run-hidden-same').steps_summary, sameSummary);
+  assert.deepEqual(blocks.get('run-hidden-same').matched_log_ids, ['log-hidden-same']);
+  assert.equal(blocks.get('run-hidden-live').steps_loaded, true);
+  assert.deepEqual(blocks.get('run-hidden-live').steps_summary, distinctSummary);
+  assert.deepEqual(blocks.get('run-hidden-live').matched_log_ids, []);
+
+  for (const [runId, summary, matched, privateText] of [
+    ['run-hidden-distinct', distinctSummary, [], hiddenDistinct],
+    ['run-hidden-same', sameSummary, ['log-hidden-same'], hiddenSame],
+  ]) {
+    const steps = await viewer(`/api/tasks/${taskId}/runs/${runId}/steps`);
+    assert.equal(steps.status, 200);
+    assert.deepEqual(steps.value.steps_summary, summary, `${runId} summary counts history and distinct logs`);
+    assert.deepEqual(steps.value.matched_log_ids, matched, `${runId} reports matched log ids from the same merge`);
+    const step = steps.value.history_steps.find(item => item.kind === 'model');
+    assert.ok(step);
+    assert.equal(step.body_omitted, true);
+    assert.equal(step.output, null);
+    assert.equal(step.output_source, null);
+    assert.ok(step.input_source == null, 'hidden message step carries no input source');
+    assert.equal(step.source_ref, null);
+    assert.equal(step.output_preview, undefined);
+    assert.equal('output_text_hash' in step, false);
+    const serialized = JSON.stringify(steps.value);
+    assert.equal(serialized.includes('output_text_hash'), false);
+    assert.equal(serialized.includes(privateText), false);
+  }
+  const liveDetail = JSON.stringify(detail.value.role_runs.find(b => b.run_id === 'run-hidden-live'));
+  assert.equal(liveDetail.includes('output_text_hash'), false);
+  assert.equal(liveDetail.includes(hiddenLive), false);
+});

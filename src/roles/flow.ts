@@ -828,6 +828,7 @@ interface MergeLogStep {
   textMissing: boolean;
   argsMissing: boolean;
   textHash?: string | null;
+  rowIds: string[];
 }
 
 function prepareLogStepsForMerge(logRows: Row[]): MergeLogStep[] {
@@ -848,6 +849,7 @@ function prepareLogStepsForMerge(logRows: Row[]): MergeLogStep[] {
       out.push({
         type: 'tool', name: 'run_command', callId: commandCallId, atMs, args: { command }, command, path: null,
         content: '', failed, isCommand: true, truncated, textMissing: false, argsMissing: truncated && !command,
+        rowIds: [String(row.id)],
       });
       continue;
     }
@@ -860,7 +862,7 @@ function prepareLogStepsForMerge(logRows: Row[]): MergeLogStep[] {
       out.push({
         type: 'model', name: '', callId: null, atMs, args: null, command: null, path: null,
         content, failed: false, isCommand: false, truncated,
-        textMissing: !hasContent, argsMissing: false, textHash,
+        textMissing: !hasContent, argsMissing: false, textHash, rowIds: [String(row.id)],
       });
       continue;
     }
@@ -878,11 +880,12 @@ function prepareLogStepsForMerge(logRows: Row[]): MergeLogStep[] {
     const path = typeof argsObj.path === 'string' ? argsObj.path : (typeof value.path === 'string' ? value.path : null);
     const parsed: MergeLogStep = {
       type: 'tool', name: String(value.name || 'tool'), callId, atMs, args, command, path, content: '', failed, isCommand: false,
-      truncated, textMissing: false, argsMissing: truncated && !command && !path,
+      truncated, textMissing: false, argsMissing: truncated && !command && !path, rowIds: [String(row.id)],
     };
     if (callId) {
       const existing = byCall.get(callId);
       if (existing) {
+        existing.rowIds.push(String(row.id));
         existing.name = existing.name || parsed.name;
         if (existing.args === undefined && parsed.args !== undefined) existing.args = parsed.args;
         if (!existing.command && parsed.command) existing.command = parsed.command;
@@ -909,10 +912,14 @@ function isHistoryModelRequestStep(step: any): boolean {
 }
 
 /** Combines normalized history steps with only the task_log step rows not already covered by them. */
-function mergeLogStepsIntoSummary(historySteps: any[], logRows: Row[]): RunStepSummary {
+function mergeLogStepsIntoSummary(historySteps: any[], logRows: Row[]): { summary: RunStepSummary; matchedLogIds: string[] } {
   const summary = summarizeHistorySteps(historySteps);
   const logs = prepareLogStepsForMerge(logRows);
-  if (!logs.length) return summary;
+  if (!logs.length) return { summary, matchedLogIds: [] };
+  const matchedLogIds = new Set<string>();
+  const markMatched = (entry: MergeLogStep) => {
+    for (const id of entry.rowIds) matchedLogIds.add(String(id));
+  };
   const toolCandidates = historySteps.filter(step => step?.kind === 'tool').map(step => ({ step, matched: false }));
   const modelCandidates = historySteps.filter(step => step?.kind === 'model').map(step => ({ step, matched: false, request: isHistoryModelRequestStep(step) }));
   const normalize = (v: unknown) => String(v ?? '').replace(/\s+/g, ' ').trim();
@@ -1020,16 +1027,20 @@ function mergeLogStepsIntoSummary(historySteps: any[], logRows: Row[]): RunStepS
   };
   for (const entry of logs) {
     if (entry.type === 'model') {
-      if (!matchModel(entry)) summary.steps++;
+      if (matchModel(entry)) markMatched(entry);
+      else summary.steps++;
       continue;
     }
-    if (matchTool(entry)) continue;
+    if (matchTool(entry)) {
+      markMatched(entry);
+      continue;
+    }
     summary.steps++;
     if (entry.isCommand || isCommandToolName(entry.name)) summary.commands++;
     else if (entry.name) summary.tools++;
     if (entry.failed) summary.has_error = true;
   }
-  return summary;
+  return { summary, matchedLogIds: [...matchedLogIds] };
 }
 
 async function loadRunSteering(store: Store, taskId: string, run: Row): Promise<Json[]> {
@@ -2156,9 +2167,8 @@ export async function taskRunSteps(store: Store, task: Record<string, any>, runI
   const runsForLogs = allRuns.some(item => String(item.id) === runId) ? allRuns : [...allRuns, run as Row];
   const logRows = (await loadAssignedStepLogs(store, taskId, runsForLogs)).get(runId) ?? [];
   const meta = (await loadRunStepMetadata(store, taskId, runId)).get(runId);
-  const summary = logRows.length
-    ? mergeLogStepsIntoSummary((meta?.steps ?? []) as any[], logRows)
-    : (meta?.summary ?? data.summary);
+  const merged = logRows.length ? mergeLogStepsIntoSummary((meta?.steps ?? []) as any[], logRows) : null;
+  const summary = merged?.summary ?? (meta?.summary ?? data.summary);
   return {
     run_id: runId,
     role: run.role ?? null,
@@ -2166,6 +2176,7 @@ export async function taskRunSteps(store: Store, task: Record<string, any>, runI
     history_steps: data.steps,
     steering: data.steering,
     steps_summary: summary,
+    matched_log_ids: merged?.matchedLogIds ?? [],
   };
 }
 
@@ -2214,9 +2225,12 @@ export async function taskRoleTrace(store: Store, task: Record<string, any>, acc
     const meta = runStepMeta.get(runId);
     const logRows = logRowsByRun.get(runId) ?? [];
     let summary = meta?.summary ?? stepsData?.summary ?? emptyStepSummary();
+    let matchedLogIds: string[] = [];
     if (logRows.length) {
       const historySteps = meta?.steps ?? stepsData?.steps ?? [];
-      summary = mergeLogStepsIntoSummary(historySteps as any[], logRows);
+      const merged = mergeLogStepsIntoSummary(historySteps as any[], logRows);
+      summary = merged.summary;
+      matchedLogIds = merged.matchedLogIds;
     }
     role_runs.push({
       ...block,
@@ -2227,6 +2241,7 @@ export async function taskRoleTrace(store: Store, task: Record<string, any>, acc
       steering: stepsData?.steering ?? [],
       steps_loaded: !!stepsData,
       steps_summary: summary,
+      matched_log_ids: matchedLogIds,
       prompt_source: meta?.prompt_source ?? null,
     });
   }

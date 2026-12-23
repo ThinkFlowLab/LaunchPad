@@ -1505,3 +1505,73 @@ test('read-only hidden previews, truncated model logs, and long shared-prefix me
     assert.ok(nodeText(result.middle).includes('-EXTRA'), `${runId} renders the distinct log message`);
   }
 });
+test('backend matched_log_ids keep read-only hidden model history and public logs consistent', async () => {
+  const hidden = {
+    id: 'hidden-model', kind: 'model', tool: null, created_at: '2026-11-24T08:01:00Z', status: 'ok',
+    input_missing: true, body_omitted: true, arguments: null, output: null, output_source: null, input_source: null, source_ref: null,
+  };
+  const stepsByRun = {
+    'run-hidden-distinct': {
+      run_id: 'run-hidden-distinct', steps_loaded: true, matched_log_ids: [],
+      steps_summary: { steps: 2, tools: 0, commands: 0, has_error: false },
+      history_steps: [hidden],
+    },
+    'run-hidden-same': {
+      run_id: 'run-hidden-same', steps_loaded: true, matched_log_ids: ['log-hidden-same'],
+      steps_summary: { steps: 1, tools: 0, commands: 0, has_error: false },
+      history_steps: [hidden],
+    },
+  };
+  const logsByRun = {
+    'run-hidden-distinct': [{ id: 'log-hidden-distinct', run_id: 'run-hidden-distinct', created_at: '2026-11-24T08:01:10Z', content: JSON.stringify({ type: 'model', content: 'PUBLIC-DISTINCT-MODEL-LOG' }) }],
+    'run-hidden-same': [{ id: 'log-hidden-same', run_id: 'run-hidden-same', created_at: '2026-11-24T08:01:10Z', content: JSON.stringify({ type: 'model', content: 'PUBLIC-SAME-MODEL-LOG' }) }],
+  };
+  const page = loadConsole(['static/app.js', 'static/views.js'], (_method, path) => {
+    const match = /^\/api\/tasks\/t-hidden-match\/runs\/([^/]+)\/steps$/.exec(path);
+    if (match && stepsByRun[match[1]]) return [200, stepsByRun[match[1]]];
+    return [200, {}];
+  });
+  page.run("scroller = node => node; taskMetricsCard = () => element('section','');");
+  const baseBlock = {
+    index_label: '1', name: 'Dev', role: 'dev', state: 'completed', verdict_badge: '已完成',
+    summary: '完成', findings: [], harness: 'pi', model: 'gpt', duration_ms: 3000,
+    run_input: { role: 'dev', purpose: null, refs: [], goal: '隐藏预览' }, run_output: { summary: '完成', findings: [] },
+  };
+  const renderRun = async (runId, stepsCount) => {
+    const block = { ...baseBlock, run_id: runId, steps_loaded: false, history_steps: [], steps_summary: { steps: stepsCount, tools: 0, commands: 0, has_error: false } };
+    const logs = logsByRun[runId].map(item => ({ ...item, task_id: 't-hidden-match' }));
+    page.run(`globalThis.__hiddenMatchRuns = [${JSON.stringify(block)}]; renderRoleRunTimeline({ id: 't-hidden-match' }, ${JSON.stringify(logs)}, __hiddenMatchRuns, document.getElementById('role-runs-list'));`);
+    let middle = page.$('role-runs-list').querySelector('details.role-middle-fold');
+    const before = nodeText(middle.querySelector('summary'));
+    middle.open = true;
+    middle.listeners.toggle[0]();
+    await new Promise(resolve => setTimeout(resolve, 25));
+    middle = page.$('role-runs-list').querySelector('details.role-middle-fold');
+    return { middle, before, after: nodeText(middle.querySelector('summary')) };
+  };
+
+  const distinct = await renderRun('run-hidden-distinct', 2);
+  assert.ok(distinct.before.includes('2 步'), distinct.before);
+  assert.ok(distinct.after.includes('2 步'), distinct.after);
+  assert.equal(distinct.middle.querySelectorAll('.exec-model').length, 2, 'hidden history placeholder and unmatched public log both render');
+  assert.ok(nodeText(distinct.middle).includes('PUBLIC-DISTINCT-MODEL-LOG'));
+  assert.ok(nodeText(distinct.middle).includes('当前授权看不到这条原始记录。'));
+
+  const same = await renderRun('run-hidden-same', 1);
+  assert.ok(same.before.includes('1 步'), same.before);
+  assert.ok(same.after.includes('1 步'), same.after);
+  assert.equal(same.middle.querySelectorAll('.exec-model').length, 1, 'backend-marked matching log is not rendered twice');
+  assert.equal(nodeText(same.middle).includes('PUBLIC-SAME-MODEL-LOG'), false);
+
+  // Running detail inline block uses the same backend matched_log_ids field.
+  const liveBlock = {
+    ...baseBlock, run_id: 'run-hidden-live', state: 'running', steps_loaded: true, matched_log_ids: [],
+    steps_summary: { steps: 2, tools: 0, commands: 0, has_error: false }, history_steps: [hidden],
+  };
+  const liveLogs = [{ id: 'log-hidden-live', task_id: 't-hidden-match', run_id: 'run-hidden-live', created_at: '2026-11-24T08:01:10Z', content: JSON.stringify({ type: 'model', content: 'PUBLIC-LIVE-MODEL-LOG' }) }];
+  page.run(`globalThis.__hiddenLiveRuns = [${JSON.stringify(liveBlock)}]; renderRoleRunTimeline({ id: 't-hidden-match' }, ${JSON.stringify(liveLogs)}, __hiddenLiveRuns, document.getElementById('role-runs-list'));`);
+  const liveMiddle = page.$('role-runs-list').querySelector('details.role-middle-fold');
+  assert.ok(nodeText(liveMiddle.querySelector('summary')).includes('2 步'));
+  assert.equal(liveMiddle.querySelectorAll('.exec-model').length, 2);
+  assert.ok(nodeText(liveMiddle).includes('PUBLIC-LIVE-MODEL-LOG'));
+});
