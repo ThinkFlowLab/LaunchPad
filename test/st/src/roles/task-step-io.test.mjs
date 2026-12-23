@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
+import { harness, setup, account, repository, testPassword } from '../../../fixtures/helpers.mjs';
 import { TaskEngine } from '../../../../dist/agent/engine.js';
 
 import { seed, pgStatements } from '../../../fixtures/store.mjs';
@@ -1082,4 +1082,155 @@ test('#296: 1200-char shared-prefix distinct messages stay two model steps in de
     const loaded = await runSteps(admin, 't-shared-prefix', runId);
     assert.deepEqual(loaded.steps_summary, block.steps_summary, `${runId} loaded summary agrees`);
   }
+});
+test('#296: detail cache log snapshot race never duplicates rows across polls', async t => {
+  const { admin, h } = await fixture(t);
+  for (const id of ['t-race-cold', 't-race-inc']) {
+    await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,phase,created_at,updated_at) VALUES(?,'101','development.issue','completed','race snapshot','done','2026-12-14T08:00:00Z','2026-12-14T08:10:00Z')", id);
+    await seed(h.store, "INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,ended_at,status,context_snapshot,config_snapshot,role,harness) VALUES(?,?,'execution',1,1,'2026-12-14T08:00:05Z','2026-12-14T08:05:00Z','succeeded','{}','{}','dev','pi')", `run-${id}`, id);
+  }
+  await h.store.pg.sql`INSERT INTO task_logs(id,task_id,repository_id,run_id,content,created_at)
+    VALUES('log-race-inc-1','t-race-inc','101','run-t-race-inc',${JSON.stringify({ type: 'command', command: 'echo first', exit_code: 0 })},'2026-12-14T08:01:00Z')`;
+  const originalSql = h.store.pg.sql;
+  let armed = null;
+  const proxy = new Proxy(originalSql, {
+    apply(target, thisArg, args) {
+      const result = Reflect.apply(target, target, args);
+      if (armed && Array.isArray(args[0]) && args[0].join('').includes('AS history_max')) {
+        const run = armed;
+        armed = null;
+        return (async () => { const value = await result; await run(originalSql); return value; })();
+      }
+      return result;
+    },
+    get(target, prop) {
+      const value = Reflect.get(target, prop, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+  Object.defineProperty(h.store.pg, 'sql', { configurable: true, get: () => proxy });
+  try {
+    let coldInjected = false;
+    armed = async sql => {
+      await sql`INSERT INTO task_logs(id,task_id,repository_id,run_id,content,created_at)
+        VALUES('log-race-cold','t-race-cold','101','run-t-race-cold',${JSON.stringify({ type: 'command', command: 'echo cold', exit_code: 0 })},'2026-12-14T08:01:00Z')`;
+      coldInjected = true;
+    };
+    const coldFirst = await admin('/api/tasks/t-race-cold');
+    assert.equal(coldFirst.status, 200);
+    assert.equal(coldInjected, true, 'the row was inserted after the cold version snapshot');
+    assert.deepEqual(coldFirst.value.role_runs[0].steps_summary, { steps: 1, tools: 0, commands: 1, has_error: false },
+      'the cold response includes the raced row once and advances its cursor');
+    for (let i = 0; i < 3; i++) {
+      const response = await admin('/api/tasks/t-race-cold');
+      assert.equal(response.status, 200);
+      assert.deepEqual(response.value.role_runs[0].steps_summary, { steps: 1, tools: 0, commands: 1, has_error: false },
+        `cold race row stays counted once on poll ${i + 1}`);
+    }
+
+    const incFirst = await admin('/api/tasks/t-race-inc');
+    assert.equal(incFirst.status, 200);
+    assert.deepEqual(incFirst.value.role_runs[0].steps_summary, { steps: 1, tools: 0, commands: 1, has_error: false });
+    await originalSql`INSERT INTO task_logs(id,task_id,repository_id,run_id,content,created_at)
+      VALUES('log-race-inc-2','t-race-inc','101','run-t-race-inc',${JSON.stringify({ type: 'command', command: 'echo second', exit_code: 0 })},'2026-12-14T08:01:10Z')`;
+    let incInjected = false;
+    armed = async sql => {
+      await sql`INSERT INTO task_logs(id,task_id,repository_id,run_id,content,created_at)
+        VALUES('log-race-inc-3','t-race-inc','101','run-t-race-inc',${JSON.stringify({ type: 'command', command: 'echo third', exit_code: 0 })},'2026-12-14T08:01:20Z')`;
+      incInjected = true;
+    };
+    const incSecond = await admin('/api/tasks/t-race-inc');
+    assert.equal(incSecond.status, 200);
+    assert.equal(incInjected, true, 'the third row was inserted after the incremental version snapshot');
+    assert.deepEqual(incSecond.value.role_runs[0].steps_summary, { steps: 3, tools: 0, commands: 3, has_error: false },
+      'incremental load includes the raced row once and advances its cursor');
+    const incThird = await admin('/api/tasks/t-race-inc');
+    assert.equal(incThird.status, 200);
+    assert.deepEqual(incThird.value.role_runs[0].steps_summary, { steps: 3, tools: 0, commands: 3, has_error: false },
+      'the raced row is not appended again on the next poll');
+    const incFourth = await admin('/api/tasks/t-race-inc');
+    assert.equal(incFourth.status, 200);
+    assert.deepEqual(incFourth.value.role_runs[0].steps_summary, { steps: 3, tools: 0, commands: 3, has_error: false });
+  } finally {
+    delete h.store.pg.sql;
+  }
+});
+
+test('#296: read-only run steps omit model text identity while summaries stay consistent', async t => {
+  const { admin, h } = await fixture(t);
+  const taskId = 't-acl-hash', runId = 'run-acl-hash';
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,phase,created_at,updated_at) VALUES(?,'101','development.issue','completed','read-only identity','done','2026-12-15T08:00:00Z','2026-12-15T08:10:00Z')", taskId);
+  await seed(h.store, "INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,ended_at,status,context_snapshot,config_snapshot,role,harness) VALUES(?,?,'execution',1,1,'2026-12-15T08:00:05Z','2026-12-15T08:05:00Z','succeeded','{}','{}','dev','pi')", runId, taskId);
+  const secretText = `SECRET-MODEL-MESSAGE-${'S'.repeat(40)}`;
+  await h.store.pg.sql`INSERT INTO task_history(task_id,type,data,created_at,run_id,actor)
+    VALUES(${taskId},'role_run_event',${JSON.stringify({ type: 'message', data: { text: secretText } })},'2026-12-15T08:01:00Z',${runId},'harness')`;
+  const taskRow = copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', taskId);
+  await withRunTraceScope(taskId, runId, 'dev', () => insertTaskLog(
+    h.store, taskRow, JSON.stringify({ type: 'model', content: secretText }), '2026-12-15T08:01:05Z', 'log-acl-model',
+  ));
+  const pw = testPassword();
+  const created = await admin('/api/users', 'POST', { username: 'ro-acl-hash', password: pw, repository_ids: ['101'] });
+  const principal = copyGet(h.store, 'SELECT id FROM principals WHERE user_id=?', created.value.user.id);
+  await seed(h.store, "UPDATE scoped_grants SET role='viewer',policy='explicit',capabilities=? WHERE principal_id=?", JSON.stringify(['tasks.read']), principal.id);
+  const viewer = h.client();
+  const login = await viewer('/api/auth/login', 'POST', { username: 'ro-acl-hash', password: pw });
+  assert.equal(login.status, 200);
+  const expected = { steps: 1, tools: 0, commands: 0, has_error: false };
+  const viewerDetail = await viewer(`/api/tasks/${taskId}`);
+  assert.equal(viewerDetail.status, 200);
+  assert.deepEqual(viewerDetail.value.role_runs[0].steps_summary, expected);
+  const viewerSteps = await viewer(`/api/tasks/${taskId}/runs/${runId}/steps`);
+  assert.equal(viewerSteps.status, 200);
+  assert.deepEqual(viewerSteps.value.steps_summary, expected);
+  const step = viewerSteps.value.history_steps.find(item => item.kind === 'model');
+  assert.ok(step);
+  assert.equal(step.body_omitted, true);
+  assert.equal(step.output, null);
+  assert.equal(step.output_preview, undefined);
+  assert.equal(step.output_text_hash, undefined);
+  assert.equal('output_text_hash' in step, false);
+  assert.equal(step.output_source, null);
+  assert.equal(step.source_ref, null);
+  const serialized = JSON.stringify(viewerSteps.value);
+  assert.equal(serialized.includes('output_text_hash'), false, 'read-only response exposes no text identity');
+  assert.equal(serialized.includes(secretText), false, 'read-only response exposes no private text');
+  const adminSteps = await runSteps(admin, taskId, runId);
+  assert.deepEqual(adminSteps.steps_summary, expected);
+  const adminStep = adminSteps.history_steps.find(item => item.kind === 'model');
+  assert.equal(adminStep.output, secretText);
+  assert.equal(typeof adminStep.output_text_hash, 'string', 'authorized responses keep the text identity for summary matching');
+});
+
+test('#296: oversized pre-classifier blob headers recover rawOutput failures in detail and expanded steps', async t => {
+  const { admin, h } = await fixture(t);
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,phase,created_at,updated_at) VALUES('t-oversize-legacy-raw','101','development.issue','completed','#296 oversize legacy failure','done','2026-12-16T08:00:00Z','2026-12-16T08:10:00Z')");
+  await seed(h.store, "INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,ended_at,status,context_snapshot,config_snapshot,role,harness) VALUES('run-oversize-legacy-raw','t-oversize-legacy-raw','execution',1,1,'2026-12-16T08:00:05Z','2026-12-16T08:05:00Z','succeeded','{}','{}','dev','pi')");
+  const ref = await traceEvent(h.store, 't-oversize-legacy-raw', 'role_run_event', {
+    type: 'tool_call',
+    data: { harness_event: 'tool', name: 'bash', call_id: 'legacy-oversize-raw-1', rawOutput: { error: 'boom-oversize', detail: 'D'.repeat(70000) } },
+  }, 'run-oversize-legacy-raw', 'harness', [], new Date('2026-12-16T08:01:00Z'));
+  const id = Number(ref.slice('task_history:'.length));
+  const [stored] = await h.store.pg.sql`SELECT data FROM task_history WHERE id=${id}`;
+  assert.ok(String(stored.data).startsWith('{"$historyBody":'), 'the oversized event uses a blob header');
+  const header = JSON.parse(stored.data);
+  delete header.fields.event_is_error;
+  await h.store.pg.sql`UPDATE task_history SET data=${JSON.stringify(header)} WHERE id=${id}`;
+
+  const expected = { steps: 1, tools: 0, commands: 1, has_error: true };
+  const detail = await admin('/api/tasks/t-oversize-legacy-raw');
+  assert.equal(detail.status, 200);
+  const block = detail.value.role_runs.find(item => item.run_id === 'run-oversize-legacy-raw');
+  assert.deepEqual(block.steps_summary, expected);
+  const loaded = await runSteps(admin, 't-oversize-legacy-raw', 'run-oversize-legacy-raw');
+  assert.deepEqual(loaded.steps_summary, expected, 'detail and loaded summaries agree on oversized legacy rawOutput failure');
+  assert.equal(loaded.history_steps.length, 1);
+  const step = loaded.history_steps[0];
+  assert.equal(step.kind, 'tool');
+  assert.equal(step.status, 'error');
+  assert.equal(step.oversize, true);
+  assert.equal(step.output, null);
+  assert.equal(step.source_ref, ref);
+  const full = await admin(`/api/tasks/t-oversize-legacy-raw/source?ref=${encodeURIComponent(ref)}`);
+  assert.equal(full.status, 200);
+  assert.equal(full.value.source.data.data.rawOutput.error, 'boom-oversize');
 });

@@ -553,12 +553,14 @@ async function loadRunStepRows(store: Store, taskId: string, runId: string): Pro
     OR task_history_json(data)#>>'{data,${key},is_error}'='true'
     OR task_history_json(data)#>>'{data,${key},failed}'='true'))`;
   const failures = store.pg.sql.unsafe(`(${failureFor('result')} OR ${failureFor('output')} OR ${failureFor('rawOutput')})`);
+  const legacyClassification = store.pg.sql.unsafe(`task_history_field(data,'type') IS NULL
+    OR (task_history_field(data,'type') IN ('tool_call','tool_result') AND task_history_field(data,'event_is_error') IS NULL)`);
   return oldRows(await store.pg.sql`SELECT id,task_id,type,run_id,created_at,
       CASE WHEN ${characters()}<=65536
-        OR (type='role_run_event' AND starts_with(data,'{"$historyBody":') AND task_history_field(data,'type') IS NULL)
+        OR (type='role_run_event' AND starts_with(data,'{"$historyBody":') AND (${legacyClassification}))
         THEN data END AS data,
       CASE WHEN ${characters()}>65536 AND type='role_run_event'
-        AND starts_with(data,'{"$historyBody":') AND task_history_field(data,'type') IS NULL THEN true ELSE false END AS oversize_legacy,
+        AND starts_with(data,'{"$historyBody":') AND (${legacyClassification}) THEN true ELSE false END AS oversize_legacy,
       CASE WHEN ${characters()}>65536 THEN task_history_field(data,'transport') END AS oversize_transport,
       CASE WHEN ${characters()}>65536 THEN coalesce(task_history_field(data,'call_id'), task_history_field(data,'event_call_id'),
         CASE WHEN task_history_json(data) IS NOT NULL THEN coalesce(task_history_json(data)#>>'{data,call_id}',task_history_json(data)#>>'{data,callId}',task_history_json(data)#>>'{data,toolCallId}') END) END AS oversize_call_id,
@@ -588,21 +590,20 @@ async function loadRunStepRows(store: Store, taskId: string, runId: string): Pro
 
 async function loadRunStepLogs(store: Store, taskId: string, afterSeq?: number): Promise<Row[]> {
   if (afterSeq !== undefined) {
-    return oldRows(await store.pg.sql`SELECT id,run_id,created_at,content,
+    return oldRows(await store.pg.sql`SELECT id,seq,run_id,created_at,content,
         CASE WHEN content_ref IS NOT NULL THEN 1 ELSE 0 END AS content_truncated
       FROM task_logs
       WHERE task_id=${taskId} AND seq>${afterSeq}
         AND task_history_json(content)->>'type' IN ('tool','command','model','tool_start')
       ORDER BY seq ASC`);
   }
-  return oldRows(await store.pg.sql`SELECT id,run_id,created_at,content,
+  return oldRows(await store.pg.sql`SELECT id,seq,run_id,created_at,content,
       CASE WHEN content_ref IS NOT NULL THEN 1 ELSE 0 END AS content_truncated
     FROM task_logs
     WHERE task_id=${taskId}
       AND task_history_json(content)->>'type' IN ('tool','command','model','tool_start')
     ORDER BY seq ASC`);
 }
-
 function timeMs(value: unknown): number {
   if (value instanceof Date) return value.getTime();
   return Date.parse(String(value ?? ''));
@@ -723,7 +724,29 @@ async function loadTaskDetailStepData(store: Store, taskId: string): Promise<Tas
   let entry: TaskDetailStepCache;
   const canUpdate = !!cached && historyMaxId >= cached.historyMaxId && logMaxSeq >= cached.logMaxSeq;
   if (canUpdate && cached) {
-    const newLogs = logMaxSeq > cached.logMaxSeq ? await loadRunStepLogs(store, taskId, cached.logMaxSeq) : [];
+    const loadedLogs = logMaxSeq > cached.logMaxSeq ? await loadRunStepLogs(store, taskId, cached.logMaxSeq) : [];
+    let loadedMaxSeq = 0;
+    for (const row of loadedLogs) {
+      const seq = Number(row.seq);
+      if (Number.isFinite(seq) && seq > loadedMaxSeq) loadedMaxSeq = seq;
+    }
+    // A row may commit between the version snapshot and the log query. Pin the cursor to the rows actually loaded
+    // (and the snapshot) so the next poll never reloads them; seq/id dedupe is an extra guard.
+    const effectiveLogMaxSeq = Math.max(logMaxSeq, cached.logMaxSeq, loadedMaxSeq);
+    const seenSeqs = new Set<string>(), seenIds = new Set<string>();
+    for (const row of cached.logs) {
+      if (row.seq !== undefined && row.seq !== null) seenSeqs.add(String(row.seq));
+      if (row.id !== undefined && row.id !== null) seenIds.add(String(row.id));
+    }
+    const newLogs: Row[] = [];
+    for (const row of loadedLogs) {
+      const seqKey = row.seq !== undefined && row.seq !== null ? String(row.seq) : null;
+      const idKey = row.id !== undefined && row.id !== null ? String(row.id) : null;
+      if ((seqKey && seenSeqs.has(seqKey)) || (idKey && seenIds.has(idKey))) continue;
+      if (seqKey) seenSeqs.add(seqKey);
+      if (idKey) seenIds.add(idKey);
+      newLogs.push(row);
+    }
     let nextMeta = cached.meta;
     let metaRows = cached.metaRows;
     let metaBytes = cached.metaBytes;
@@ -760,21 +783,26 @@ async function loadTaskDetailStepData(store: Store, taskId: string): Promise<Tas
       logBytes += size.bytes;
     }
     entry = {
-      version, historyMaxId, logMaxSeq, meta: nextMeta, logs: newLogs.length ? cached.logs.concat(newLogs) : cached.logs,
+      version: `${historyMaxId}:${effectiveLogMaxSeq}`, historyMaxId, logMaxSeq: effectiveLogMaxSeq,
+      meta: nextMeta, logs: newLogs.length ? cached.logs.concat(newLogs) : cached.logs,
       metaRows: rowCount, metaBytes: byteCount,
       rows: rowCount + logRows, bytes: byteCount + logBytes,
     };
   } else {
     const [meta, logs] = await Promise.all([loadRunStepMetadata(store, taskId), loadRunStepLogs(store, taskId)]);
     const metaStats = metaSize(meta);
-    let logRows = 0, logBytes = 0;
+    let logRows = 0, logBytes = 0, loadedMaxSeq = 0;
     for (const row of logs) {
       const size = logSize(row);
       logRows += size.rows;
       logBytes += size.bytes;
+      const seq = Number(row.seq);
+      if (Number.isFinite(seq) && seq > loadedMaxSeq) loadedMaxSeq = seq;
     }
+    const effectiveLogMaxSeq = Math.max(logMaxSeq, loadedMaxSeq);
     entry = {
-      version, historyMaxId, logMaxSeq, meta, logs,
+      version: `${historyMaxId}:${effectiveLogMaxSeq}`, historyMaxId, logMaxSeq: effectiveLogMaxSeq,
+      meta, logs,
       metaRows: metaStats.rows, metaBytes: metaStats.bytes,
       rows: metaStats.rows + logRows, bytes: metaStats.bytes + logBytes,
     };
@@ -2056,7 +2084,7 @@ async function buildHistoryStepsForRun(
           output: allowPrivate ? text.slice(0, 6000) : null,
           output_truncated: allowPrivate && truncated,
           output_source: allowPrivate && truncated ? `task_history:${row.id}` : null,
-          output_text_hash: modelTextIdentity(rawText),
+          ...(allowPrivate ? { output_text_hash: modelTextIdentity(rawText) } : {}),
           body_omitted: !allowPrivate,
         });
       }
