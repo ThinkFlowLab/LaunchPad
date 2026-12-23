@@ -165,7 +165,7 @@ function summarizeHistorySteps(steps: any[]): RunStepSummary {
     } else if (kind === 'model') {
       summary.steps++;
       if (step.status === 'error') summary.has_error = true;
-    } else if (['role_result', 'nomination', 'acceptance'].includes(kind)) {
+    } else if (['role_result', 'nomination', 'acceptance', 'event'].includes(kind)) {
       summary.steps++;
       if (step.status === 'error') summary.has_error = true;
     }
@@ -177,8 +177,9 @@ async function modelRequestViews(store: Store, rows: Row[], allowPrivate: boolea
   const views = new Map<string, { model: string | null; preview: string; truncated: boolean }>();
   const ids = [...new Set(rows.filter(row => row.type === 'model_request' && row.model_request_id).map(row => String(row.model_request_id)))];
   if (!ids.length) return views;
-  const requests = await store.pg.sql`SELECT id,model_name,response_snapshot,response_ref FROM model_requests WHERE id=ANY(${ids})`;
-  for (const request of oldRows(requests)) {
+  const requests = oldRows(await store.pg.sql`SELECT id,model_name,response_snapshot,response_ref FROM model_requests WHERE id=ANY(${ids})`);
+  // Snapshot files are independent: read them together instead of one request after another.
+  await Promise.all(requests.map(async request => {
     const model = request.model_name ? String(request.model_name) : null;
     let text = '';
     if (allowPrivate) {
@@ -189,65 +190,90 @@ async function modelRequestViews(store: Store, rows: Row[], allowPrivate: boolea
     }
     const truncated = text.length > MODEL_TEXT_PREVIEW_CHARS;
     views.set(String(request.id), { model, preview: truncated ? text.slice(0, MODEL_TEXT_PREVIEW_CHARS) : text, truncated });
-  }
+  }));
   return views;
 }
 
 async function loadRunStepMetadata(store: Store, taskId: string): Promise<Map<string, RunStepMeta>> {
-  const rows = oldRows(await store.pg.sql`SELECT id,run_id,type,created_at,
-      task_history_field(data,'name') AS tool_name,
-      task_history_field(data,'observation_error') AS observation_error,
-      task_history_field(data,'state') AS model_state,
-      task_history_field(data,'request_source') AS request_source,
-      task_history_field(data,'request_id') AS request_id,
-      CASE WHEN starts_with(data, '{"$historyBody":') THEN NULL ELSE task_history_json(data)->>'type' END AS event_type,
-      CASE WHEN starts_with(data, '{"$historyBody":') THEN NULL ELSE task_history_json(data)#>>'{data,name}' END AS event_name,
-      CASE WHEN starts_with(data, '{"$historyBody":') THEN NULL ELSE task_history_json(data)#>>'{data,status}' END AS event_status
-    FROM task_history WHERE task_id=${taskId} AND run_id IS NOT NULL
-      AND type IN ('tool_started','tool_observation','role_run_event','model_request','role_result','delivery_nominated','manager_direct_delivery','acceptance','acceptance_evaluated')
-    ORDER BY id ASC`);
-  const byRun = new Map<string, Row[]>();
-  for (const row of rows) {
-    const key = String(row.run_id);
-    const list = byRun.get(key) ?? [];
-    list.push(row);
-    byRun.set(key, list);
-  }
+  const characters = () => store.pg.sql.unsafe('(' + historyBodyCharactersSql + ')');
+  // The summary is computed from the same normalized step rules as buildHistoryStepsForRun: lifecycle events such as
+  // run_started/tool_result/ended are not steps, native tool rows suppress duplicate harness tool_call events, and the
+  // header of a blob-stored role_run_event keeps the fields needed to classify it without opening the body.
+  const rows = oldRows(await store.pg.sql`WITH rows AS (
+      SELECT id,run_id,type,
+        ${characters()} AS body_characters,
+        CASE WHEN type='tool_started' THEN task_history_field(data,'name') END AS tool_name,
+        CASE WHEN type='tool_observation' THEN task_history_field(data,'observation_error') END AS observation_error,
+        CASE WHEN type='model_request' THEN task_history_field(data,'state') END AS model_state,
+        CASE WHEN type='model_request' THEN task_history_field(data,'request_source') END AS request_source,
+        CASE WHEN type='model_request' THEN task_history_field(data,'request_id') END AS request_id,
+        CASE WHEN type='model_request' OR type='role_run_event' THEN task_history_field(data,'type') END AS event_type,
+        CASE WHEN type='role_run_event' THEN
+          CASE WHEN starts_with(data,'{"$historyBody":') THEN task_history_field(data,'event_harness_event')
+               WHEN task_history_json(data) IS NOT NULL THEN task_history_json(data)#>>'{data,harness_event}' END
+        END AS event_harness_event,
+        CASE WHEN type='role_run_event' THEN
+          CASE WHEN starts_with(data,'{"$historyBody":') THEN task_history_field(data,'event_name')
+               WHEN task_history_json(data) IS NOT NULL THEN coalesce(task_history_json(data)#>>'{data,name}',task_history_json(data)#>>'{data,title}') END
+        END AS event_name,
+        CASE WHEN type='role_run_event' THEN
+          CASE WHEN starts_with(data,'{"$historyBody":') THEN task_history_field(data,'event_status')
+               WHEN task_history_json(data) IS NOT NULL THEN task_history_json(data)#>>'{data,status}' END
+        END AS event_status,
+        CASE WHEN type='role_run_event' THEN
+          CASE WHEN starts_with(data,'{"$historyBody":') THEN task_history_field(data,'event_has_text') IS NOT NULL
+               WHEN task_history_json(data) IS NOT NULL THEN length(btrim(coalesce(task_history_json(data)#>>'{data,text}','')))>0
+               ELSE false END
+        END AS event_has_text,
+        CASE WHEN type='tool_started' AND ${characters()}<=65536 AND task_history_json(data) IS NOT NULL THEN true ELSE false END AS native_tool,
+        CASE WHEN starts_with(data,'{"$historyBody":') THEN true ELSE task_history_json(data) IS NOT NULL END AS valid_json,
+        CASE WHEN type='model_request' THEN coalesce(nullif(task_history_field(data,'request_source'),''),
+          CASE WHEN task_history_field(data,'request_id') IS NOT NULL THEN 'model_requests:'||task_history_field(data,'request_id')||':request' END) END AS prompt_source
+      FROM task_history WHERE task_id=${taskId} AND run_id IS NOT NULL
+        AND type IN ('tool_started','tool_observation','role_run_event','model_request','role_result','delivery_nominated','manager_direct_delivery','acceptance','acceptance_evaluated')
+    ), flags AS (
+      SELECT run_id,bool_or(native_tool) AS has_native_tools FROM rows GROUP BY run_id
+    )
+    SELECT r.run_id,
+      count(*) FILTER (WHERE r.type='tool_started')::int AS tool_steps,
+      count(*) FILTER (WHERE r.type='tool_started' AND lower(coalesce(r.tool_name,'')) IN ('run_command','bash','command','execute_command'))::int AS command_steps,
+      bool_or(r.type='tool_observation' AND coalesce(r.observation_error,'')='true') AS observation_error,
+      count(*) FILTER (WHERE r.type='model_request')::int AS model_steps,
+      bool_or(r.type='model_request' AND coalesce(r.model_state,'') IN ('http_error','transport_error','invalid_response','guard_failed','interrupted')) AS model_error,
+      count(*) FILTER (WHERE r.type IN ('role_result','delivery_nominated','manager_direct_delivery','acceptance','acceptance_evaluated'))::int AS protocol_steps,
+      count(*) FILTER (WHERE r.type='role_run_event' AND (
+        r.body_characters>65536
+        OR (r.body_characters<=65536 AND NOT r.valid_json)
+        OR (r.body_characters<=65536 AND r.event_type='message' AND r.event_has_text)
+        OR (r.body_characters<=65536 AND r.event_type='tool_call' AND r.event_harness_event='tool' AND NOT f.has_native_tools)
+      ))::int AS role_event_steps,
+      count(*) FILTER (WHERE r.type='role_run_event' AND r.body_characters<=65536 AND r.valid_json AND r.event_type='tool_call'
+        AND r.event_harness_event='tool' AND NOT f.has_native_tools)::int AS role_event_tool_steps,
+      count(*) FILTER (WHERE r.type='role_run_event' AND r.body_characters<=65536 AND r.valid_json AND r.event_type='tool_call'
+        AND r.event_harness_event='tool' AND NOT f.has_native_tools
+        AND lower(coalesce(r.event_name,'')) IN ('run_command','bash','command','execute_command'))::int AS role_event_command_steps,
+      bool_or(r.type='role_run_event' AND r.body_characters<=65536 AND r.event_type='tool_call'
+        AND r.event_harness_event='tool' AND NOT f.has_native_tools AND r.event_status='failed') AS role_event_error,
+      (array_agg(r.prompt_source ORDER BY r.id) FILTER (WHERE r.type='model_request' AND r.prompt_source IS NOT NULL))[1] AS prompt_source
+    FROM rows r JOIN flags f USING (run_id)
+    GROUP BY r.run_id`);
   const meta = new Map<string, RunStepMeta>();
-  for (const [runId, runRows] of byRun) {
-    const summary = emptyStepSummary();
-    let promptSource: string | null = null;
-    const hasNativeTools = runRows.some(row => row.type === 'tool_started');
-    for (const row of runRows) {
-      if (row.type === 'tool_started') {
-        summary.steps++;
-        if (isCommandToolName(row.tool_name)) summary.commands++;
-        else summary.tools++;
-      } else if (row.type === 'tool_observation') {
-        if (String(row.observation_error ?? '') === 'true') summary.has_error = true;
-      } else if (row.type === 'model_request') {
-        summary.steps++;
-        if (modelStateIsError(row.model_state)) summary.has_error = true;
-        if (!promptSource) {
-          const source = typeof row.request_source === 'string' && row.request_source
-            ? row.request_source
-            : row.request_id ? `model_requests:${row.request_id}:request` : null;
-          if (source) promptSource = source;
-        }
-      } else if (row.type === 'role_run_event') {
-        const eventType = row.event_type === null || row.event_type === undefined ? null : String(row.event_type);
-        if (eventType === 'tool_call' && hasNativeTools) continue;
-        summary.steps++;
-        if (eventType === 'tool_call') {
-          if (isCommandToolName(row.event_name)) summary.commands++;
-          else if (row.event_name) summary.tools++;
-          if (String(row.event_status ?? '') === 'failed') summary.has_error = true;
-        }
-      } else if (['role_result', 'delivery_nominated', 'manager_direct_delivery', 'acceptance', 'acceptance_evaluated'].includes(String(row.type))) {
-        summary.steps++;
-      }
-    }
-    meta.set(runId, { summary, prompt_source: promptSource });
+  for (const row of rows) {
+    const toolSteps = Number(row.tool_steps) || 0;
+    const commandSteps = Number(row.command_steps) || 0;
+    const roleEventSteps = Number(row.role_event_steps) || 0;
+    const roleEventCommands = Number(row.role_event_command_steps) || 0;
+    const roleEventTools = Number(row.role_event_tool_steps) || 0;
+    const tools = (toolSteps - commandSteps) + (roleEventTools - roleEventCommands);
+    meta.set(String(row.run_id), {
+      summary: {
+        steps: toolSteps + roleEventSteps + (Number(row.model_steps) || 0) + (Number(row.protocol_steps) || 0),
+        tools: Math.max(0, tools),
+        commands: commandSteps + roleEventCommands,
+        has_error: Boolean(row.observation_error || row.model_error || row.role_event_error),
+      },
+      prompt_source: typeof row.prompt_source === 'string' && row.prompt_source ? row.prompt_source : null,
+    });
   }
   return meta;
 }
@@ -965,9 +991,9 @@ async function buildHistoryStepsForRun(
           tool: row.oversize_name ? String(row.oversize_name) : 'tool',
           created_at: row.created_at,
           status: !obs ? 'unknown' : obsError ? 'error' : 'ok',
-          source_ref: obs ? `task_history:${obs.row.id}` : `task_history:${row.id}`,
-          input_source: `task_history:${row.id}`,
-          output_source: obs ? `task_history:${obs.row.id}` : null,
+          source_ref: allowPrivate ? (obs ? `task_history:${obs.row.id}` : `task_history:${row.id}`) : null,
+          input_source: allowPrivate ? `task_history:${row.id}` : null,
+          output_source: allowPrivate && obs ? `task_history:${obs.row.id}` : null,
           arguments: null,
           output: allowPrivate && obsPayload !== null ? safe(obsPayload) : null,
           input_omitted: true,
@@ -975,14 +1001,16 @@ async function buildHistoryStepsForRun(
           oversize: true,
           body_omitted: !allowPrivate,
         });
-      } else if (row.type === 'role_run_event' || row.type === 'model_request') {
+      } else {
+        // Any other step row whose body exceeds the detail limit keeps a placeholder that reads the original through
+        // its source on demand; when the viewer cannot read the run, it carries the omission reason instead.
         steps.push({
           id: `hist:${row.id}`,
           kind: 'event',
           tool: null,
           created_at: row.created_at,
           status: 'ok',
-          source_ref: `task_history:${row.id}`,
+          source_ref: allowPrivate ? `task_history:${row.id}` : null,
           arguments: null,
           output: null,
           body_omitted: true,
@@ -1005,9 +1033,9 @@ async function buildHistoryStepsForRun(
         tool: name,
         created_at: row.created_at,
         status: !obs ? 'running' : isError ? 'error' : 'ok',
-        source_ref: obs ? `task_history:${obs.row.id}` : `task_history:${row.id}`,
-        input_source: `task_history:${row.id}`,
-        output_source: obs ? `task_history:${obs.row.id}` : null,
+        source_ref: allowPrivate ? (obs ? `task_history:${obs.row.id}` : `task_history:${row.id}`) : null,
+        input_source: allowPrivate ? `task_history:${row.id}` : null,
+        output_source: allowPrivate && obs ? `task_history:${obs.row.id}` : null,
         arguments: allowPrivate ? safe(data.arguments ?? {}) : null,
         output: allowPrivate && obsPayload !== null ? safe(obsPayload) : null,
         output_omitted: obsOversize,
@@ -1030,7 +1058,7 @@ async function buildHistoryStepsForRun(
         tool: null,
         created_at: row.created_at,
         status: modelRequestStepStatus(state),
-        source_ref: `task_history:${row.id}`,
+        source_ref: allowPrivate ? `task_history:${row.id}` : null,
         input_source: allowPrivate ? requestSource : null,
         output_source: allowPrivate ? responseSource : null,
         input_omitted: true,
@@ -1052,9 +1080,9 @@ async function buildHistoryStepsForRun(
           tool: String(evData.name ?? evData.title ?? 'tool'),
           created_at: row.created_at,
           status: evData.status === 'failed' ? 'error' : 'ok',
-          source_ref: `task_history:${row.id}`,
-          input_source: `task_history:${row.id}`,
-          output_source: `task_history:${row.id}`,
+          source_ref: allowPrivate ? `task_history:${row.id}` : null,
+          input_source: allowPrivate ? `task_history:${row.id}` : null,
+          output_source: allowPrivate ? `task_history:${row.id}` : null,
           arguments: allowPrivate && evData.input !== undefined ? safe(evData.input) : null,
           output: allowPrivate && evData.output !== undefined ? safe(evData.output) : null,
           body_omitted: !allowPrivate,
@@ -1069,7 +1097,7 @@ async function buildHistoryStepsForRun(
           tool: null,
           created_at: row.created_at,
           status: 'ok',
-          source_ref: `task_history:${row.id}`,
+          source_ref: allowPrivate ? `task_history:${row.id}` : null,
           input_missing: true,
           arguments: null,
           output: allowPrivate ? text.slice(0, 6000) : null,

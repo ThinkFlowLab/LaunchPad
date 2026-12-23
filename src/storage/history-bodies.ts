@@ -29,6 +29,16 @@ function field(value: any, key: string): Field {
   return item === undefined ? null : JSON.stringify(item);
 }
 
+/** Filterable fields of a stored role_run_event header; the event body itself remains in the blob. */
+function roleEventField(value: any, key: string): Field {
+  const data = value && typeof value === 'object' && value.data && typeof value.data === 'object' && !Array.isArray(value.data) ? value.data : {};
+  if (key === 'event_harness_event') return typeof data.harness_event === 'string' ? data.harness_event : null;
+  if (key === 'event_name') return typeof data.name === 'string' ? data.name : typeof data.title === 'string' ? data.title : null;
+  if (key === 'event_status') return typeof data.status === 'string' ? data.status : null;
+  if (key === 'event_has_text') return typeof data.text === 'string' && data.text.trim() ? true : null;
+  return null;
+}
+
 /** A filterable field of a timeline body, inline or a header's; it never reads a referenced body (task_history_field in SQL). */
 export function historyBodyField(raw: unknown, key: unknown): string | number | null {
   if (typeof raw !== 'string' || typeof key !== 'string') return null;
@@ -63,8 +73,9 @@ export async function storeHistoryBody(store: Store, repository: string, type: s
   const keys = type === 'candidate' ? ['id', 'candidate_id', 'revision']
     : type === 'tool_observation' ? ['name', 'call_id', 'observation_error', 'candidate_id', 'revision']
     : type === 'acceptance_evidence' ? ['name', 'evaluation_id', 'candidate_id', 'revision']
+    : type === 'role_run_event' ? ['candidate_id', 'revision', 'type', 'event_harness_event', 'event_name', 'event_status', 'event_has_text']
     : ['candidate_id', 'revision'];
-  const fields = Object.fromEntries(keys.map(key => [key, field(value, key)]).filter(([, item]) => item !== null));
+  const fields = Object.fromEntries(keys.map(key => [key, key.startsWith('event_') ? roleEventField(value, key) : field(value, key)]).filter(([, item]) => item !== null));
   const characters = raw.length - (raw.match(/[\uDC00-\uDFFF]/g)?.length ?? 0);
   const refs = type === 'candidate' && characters <= 65536 ? taskCandidateBlobs(value) : null;
   const size: HistorySize = { characters };

@@ -4,6 +4,8 @@ import { harness, setup, account, repository } from '../../../fixtures/helpers.m
 import { TaskEngine } from '../../../../dist/agent/engine.js';
 
 import { seed } from '../../../fixtures/store.mjs';
+import { traceEvent } from '../../../../dist/tasks/trace.js';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 const longOutput = 'A'.repeat(6990) + 'LONG-END';
 
 async function runSteps(admin, taskId, runId) {
@@ -182,6 +184,9 @@ test('#1207: a tool row over 64 KiB keeps its step and its readable input or out
   const bigCall = steps.find(item => item.kind === 'tool' && item.input_source === `task_history:${ids.bigArgsId}`);
   assert.ok(bigCall, 'a tool call whose arguments exceed the detail limit keeps a step');
   assert.notEqual(bigCall.status, 'running');
+  assert.equal(bigCall.arguments, null);
+  assert.equal(bigCall.input_omitted, true);
+  assert.equal(bigCall.oversize, true);
   const callBody = await admin(`/api/tasks/t-io/source?ref=${encodeURIComponent(bigCall.input_source)}`);
   assert.equal(callBody.status, 200);
   assert.equal(callBody.value.source.data.arguments.blob.length, 70000);
@@ -190,6 +195,9 @@ test('#1207: a tool row over 64 KiB keeps its step and its readable input or out
   assert.ok(bigOutput, 'a tool call whose observation exceeds the detail limit keeps its step');
   assert.notEqual(bigOutput.status, 'running');
   assert.equal(bigOutput.output_source, `task_history:${ids.bigOutId}`);
+  assert.equal(bigOutput.output, null);
+  assert.equal(bigOutput.output_omitted, true);
+  assert.equal(bigOutput.oversize, true);
   const outputBody = await admin(`/api/tasks/t-io/source?ref=${encodeURIComponent(bigOutput.output_source)}`);
   assert.equal(outputBody.status, 200);
   assert.equal(outputBody.value.source.data.observation.data.content.length, 70000);
@@ -410,4 +418,86 @@ test('#296: Manager reruns carry the worker result as wake reason while worker i
   assert.equal(devSteps.steering[0].status, 'absorbed');
   assert.deepEqual(devSteps.steering[0].phases.map(phase => phase.phase), ['submitted', 'delivered', 'absorbed']);
   assert.equal(devSteps.steering[0].summary, '先补回归测试再继续');
+});
+
+
+test('#296: collapsed step summaries match normalized per-run steps for lifecycle events, stored event headers, native dedupe and protocol results', async t => {
+  const { admin, h } = await fixture(t);
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,phase,created_at,updated_at) VALUES('t-summary','101','development.issue','completed','#296 summary parity','done','2026-11-27T08:00:00Z','2026-11-27T08:10:00Z')");
+  const insRun = (...vals) => seed(h.store, "INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,ended_at,status,context_snapshot,config_snapshot,role,harness) VALUES(?,?,'execution',1,1,?,?,?,'{}','{}',?,'pi')", ...vals);
+  await insRun('run-events', 't-summary', '2026-11-27T08:00:01Z', '2026-11-27T08:01:00Z', 'succeeded', 'dev');
+  await insRun('run-native', 't-summary', '2026-11-27T08:01:01Z', '2026-11-27T08:02:00Z', 'succeeded', 'dev');
+  await insRun('run-protocol', 't-summary', '2026-11-27T08:02:01Z', '2026-11-27T08:03:00Z', 'succeeded', 'qa');
+  const insHist = { run: async (task_id, type, data, created_at, run_id, actor) => ({ lastInsertRowid: Number((await h.store.pg.sql`INSERT INTO task_history (task_id, type, data, created_at, run_id, actor)
+    VALUES (${task_id}, ${type}, ${data}, ${created_at}, ${run_id}, ${actor}) RETURNING id`)[0].id) }) };
+  const event = (runId, type, data, at) => insHist.run('t-summary', 'role_run_event', JSON.stringify(data), at, runId, 'harness');
+  // Only message and harness tool_call events are execution steps; lifecycle and tool_result rows are not.
+  await event('run-events', 'role_run_event', { type: 'run_started', data: { assignment_id: 'a1' } }, '2026-11-27T08:00:01Z');
+  await event('run-events', 'role_run_event', { type: 'tool_call', data: { harness_event: 'tool', name: 'read_file', input: { path: 'src/a.ts' }, status: 'ok' } }, '2026-11-27T08:00:02Z');
+  await event('run-events', 'role_run_event', { type: 'tool_result', data: { harness_event: 'tool', name: 'read_file', phase: 'completed' } }, '2026-11-27T08:00:03Z');
+  await event('run-events', 'role_run_event', { type: 'message', data: { text: 'hello from events' } }, '2026-11-27T08:00:04Z');
+  await event('run-events', 'role_run_event', { type: 'ended', data: { status: 'completed' } }, '2026-11-27T08:00:05Z');
+  // A blob-stored role_run_event keeps its classification in the header so metadata counts the same message step.
+  const largeText = 'LARGE-VISIBLE-' + 'M'.repeat(3000) + '-END';
+  const largeRef = await traceEvent(h.store, 't-summary', 'role_run_event', { type: 'message', data: { text: largeText } }, 'run-events', 'harness', [], new Date('2026-11-27T08:00:06Z'));
+  const storedHeader = copyGet(h.store, "SELECT data FROM task_history WHERE id=CAST(substr(?,14) AS bigint)", largeRef);
+  assert.ok(storedHeader.data.startsWith('{"$historyBody":'), 'the large event body is stored through its header');
+  const header = JSON.parse(storedHeader.data);
+  assert.equal(header.fields.type, 'message');
+  assert.equal(header.fields.event_has_text, true);
+  await insHist.run('t-summary', 'role_result', JSON.stringify({ role: 'dev', result: { summary: 'events done', findings: [] } }), '2026-11-27T08:00:07Z', 'run-events', 'role:dev');
+
+  // Native tool rows are authoritative; a harness tool_call event for the same run must not double-count.
+  await insHist.run('t-summary', 'tool_started', JSON.stringify({ call_id: 'n1', name: 'read_file', arguments: { path: 'src/n.ts' } }), '2026-11-27T08:01:02Z', 'run-native', 'agent');
+  await insHist.run('t-summary', 'tool_observation', JSON.stringify({ call_id: 'n1', observation: { data: { content: 'native body' } } }), '2026-11-27T08:01:03Z', 'run-native', 'agent');
+  await insHist.run('t-summary', 'tool_started', JSON.stringify({ call_id: 'n2', name: 'run_command', arguments: { command: 'npm test' } }), '2026-11-27T08:01:04Z', 'run-native', 'agent');
+  await insHist.run('t-summary', 'tool_observation', JSON.stringify({ call_id: 'n2', observation: { data: { error: 'boom' } } }), '2026-11-27T08:01:05Z', 'run-native', 'agent');
+  await event('run-native', 'role_run_event', { type: 'tool_call', data: { harness_event: 'tool', name: 'read_file', input: { path: 'src/dup.ts' }, status: 'ok' } }, '2026-11-27T08:01:06Z');
+  await insHist.run('t-summary', 'model_request', JSON.stringify({ request_id: 'm-http', state: 'http_error', http_status: 500,
+    request_source: 'model_requests:m-http:request', response_source: 'model_requests:m-http:response' }), '2026-11-27T08:01:07Z', 'run-native', 'framework');
+  await insHist.run('t-summary', 'role_result', JSON.stringify({ role: 'dev', result: { summary: 'native done', findings: [] } }), '2026-11-27T08:01:08Z', 'run-native', 'role:dev');
+
+  await insHist.run('t-summary', 'role_result', JSON.stringify({ role: 'qa', result: { summary: '通过', findings: [] } }), '2026-11-27T08:02:02Z', 'run-protocol', 'role:qa');
+  await insHist.run('t-summary', 'acceptance_evaluated', JSON.stringify({ outcome: 'pass', verdict: { pass: true } }), '2026-11-27T08:02:03Z', 'run-protocol', 'framework');
+  await insHist.run('t-summary', 'acceptance', JSON.stringify({ outcome: 'pass', pass: true }), '2026-11-27T08:02:04Z', 'run-protocol', 'framework');
+
+  const detail = await admin('/api/tasks/t-summary');
+  assert.equal(detail.status, 200);
+  const expected = {
+    'run-events': { steps: 4, tools: 1, commands: 0, has_error: false },
+    'run-native': { steps: 4, tools: 1, commands: 1, has_error: true },
+    'run-protocol': { steps: 3, tools: 0, commands: 0, has_error: false },
+  };
+  for (const [runId, summary] of Object.entries(expected)) {
+    const block = detail.value.role_runs.find(item => item.run_id === runId);
+    assert.ok(block, runId);
+    assert.deepEqual(block.steps_summary, summary, `${runId} collapsed summary counts only normalized steps`);
+    assert.equal(block.steps_loaded, false);
+    const loaded = await runSteps(admin, 't-summary', runId);
+    assert.equal(loaded.steps_summary.steps, summary.steps, `${runId} loaded steps match`);
+    assert.deepEqual(block.steps_summary, loaded.steps_summary, `${runId} collapsed and expanded summaries are identical`);
+  }
+});
+
+test('#296: a role_run_event over 64 KiB stays a readable source-backed step and counts once in summaries', async t => {
+  const { admin, h } = await fixture(t);
+  await seed(h.store, "INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,ended_at,status,context_snapshot,config_snapshot,role,harness) VALUES('run-huge-event','t-io','execution',1,1,'2026-11-28T08:00:00Z','2026-11-28T08:05:00Z','succeeded','{}','{}','dev','pi')");
+  const hugeText = 'HUGE-EVENT-START-' + 'Q'.repeat(70000) + '-HUGE-EVENT-END';
+  const ref = await traceEvent(h.store, 't-io', 'role_run_event', { type: 'message', data: { text: hugeText } }, 'run-huge-event', 'harness', [], new Date('2026-11-28T08:01:00Z'));
+  const detail = await admin('/api/tasks/t-io');
+  const block = detail.value.role_runs.find(item => item.run_id === 'run-huge-event');
+  assert.deepEqual(block.steps_summary, { steps: 1, tools: 0, commands: 0, has_error: false });
+  const loaded = await runSteps(admin, 't-io', 'run-huge-event');
+  assert.deepEqual(loaded.steps_summary, block.steps_summary);
+  assert.equal(loaded.history_steps.length, 1);
+  const step = loaded.history_steps[0];
+  assert.equal(step.kind, 'event');
+  assert.equal(step.body_omitted, true);
+  assert.equal(step.oversize, true);
+  assert.equal(step.source_ref, ref);
+  assert.equal(step.arguments, null);
+  assert.equal(step.output, null);
+  const full = await admin(`/api/tasks/t-io/source?ref=${encodeURIComponent(ref)}`);
+  assert.equal(full.status, 200);
+  assert.equal(full.value.source.data.data.text, hugeText);
 });

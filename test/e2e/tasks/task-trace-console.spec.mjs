@@ -147,7 +147,7 @@ test.describe('task-step-io', () => {
       request_source: 'model_requests:mr-mgr:request', response_source: 'model_requests:mr-mgr:response' }), '2026-11-24T08:00:50Z', 'run-mgr', 'framework');
     await insHist.run('t-io', 'role_handoff', JSON.stringify({ assignment_id: 'asg-dev', role: 'dev', purpose: '修复登录按钮并补充回归测试', refs: [] }), '2026-11-24T08:00:55Z', 'run-mgr', 'role:manager');
     await insHist.run('t-io', 'tool_started', JSON.stringify({ call_id: 'mgr-c1', name: 'delegate_role', arguments: { role: 'dev', purpose: '修复登录按钮并补充回归测试' } }), '2026-11-24T08:00:55Z', 'run-mgr', 'agent');
-    await insHist.run('t-io', 'tool_observation', JSON.stringify({ call_id: 'mgr-c1', observation: { data: { result_ref: 'task_history:99' } } }), '2026-11-24T08:00:56Z', 'run-mgr', 'agent');
+    await insHist.run('t-io', 'tool_observation', JSON.stringify({ call_id: 'mgr-c1', observation: { data: { result_ref: 'task_history:99', summary: '已委派 dev 修复登录按钮并补充回归测试', findings: [] } } }), '2026-11-24T08:00:56Z', 'run-mgr', 'agent');
 
     // Dev run: real Responses request/response pairs and tool rows.
     await insModelRequest('mr-1', 'run-dev', responsesRequest(baseInput),
@@ -226,6 +226,13 @@ test.describe('task-step-io', () => {
       await manager.locator('details.role-middle-fold summary').click();
       await expect(manager.locator('details.role-middle-fold')).toContainText('我会委派 dev 修复登录按钮。');
       await expect(manager.locator('details.role-middle-fold')).toContainText('delegate_role（委派角色执行）');
+      const managerResult = manager.locator('details.role-middle-fold .exec-tool-result');
+      await expect(managerResult).toContainText('结果记录：task_history:99');
+      await expect(managerResult).toContainText('摘要：已委派 dev 修复登录按钮并补充回归测试');
+      await expect(managerResult).not.toContainText('"result_ref"');
+      const managerRaw = manager.locator('details.role-middle-fold details.step-raw-record');
+      await expect(managerRaw).toHaveCount(1);
+      await expect(managerRaw).not.toHaveAttribute('open', '');
 
       // Dev: delegation input, candidate output, interleaved model text/tool call/result, folded long result and steering.
       const dev = runs.nth(1);
@@ -243,6 +250,9 @@ test.describe('task-step-io', () => {
       await expect(devMiddle).toContainText('已吸收');
       await expect(devMiddle).toContainText('先补回归测试再继续');
       await expect(devMiddle).not.toContainText('SECRET_THINKING');
+      await expect(devMiddle).not.toContainText('模型未输出文字。');
+      await expect(devMiddle.locator('.exec-model-empty')).toHaveCount(1);
+      await expect(devMiddle.locator('.exec-model-empty')).toContainText('本回合未输出可见文字。');
       const resultFold = devMiddle.locator('details.exec-result-fold').filter({ hasText: '查看结果全文' }).first();
       await expect(resultFold).not.toHaveAttribute('open', '');
       await resultFold.locator('summary').click();
@@ -258,6 +268,16 @@ test.describe('task-step-io', () => {
       await expect(qa.locator('.role-run-output')).toContainText('QA 判定通过，未给出说明');
       await expect(qa).not.toContainText('Lightweight gatekeeper QA passed.');
       await expect(qa.locator('.role-run-output')).toContainText('原始记录');
+      const qaMiddle = qa.locator('details.role-middle-fold');
+      const qaSummaryBefore = await qaMiddle.locator(':scope > summary').innerText();
+      await expect(qaMiddle.locator(':scope > summary')).toContainText('3 步');
+      await expect(qaMiddle.locator(':scope > summary')).toContainText('工具 0');
+      await qaMiddle.locator(':scope > summary').click();
+      await expect(qaMiddle).toContainText('已核对候选与检查清单。');
+      expect(await qaMiddle.locator(':scope > summary').innerText()).toBe(qaSummaryBefore, 'expanding QA middle process keeps the exact same summary');
+      const qaResult = qaMiddle.locator('.exec-tool-result').first();
+      await expect(qaResult).toContainText('QA 判定：通过');
+      await expect(qaResult).not.toContainText('"outcome"');
 
       // Full prompt remains available on demand once from the input card.
       const promptFold = dev.locator('details.role-run-prompt-fold');

@@ -2008,6 +2008,8 @@ fieldset:disabled .automation-ladder-step:not(:first-child):not(.is-current):hov
 .exec-entry pre { max-height: 360px; overflow: auto; }
 .exec-tool-result { margin-top: 6px; min-width: 0; overflow-wrap: anywhere; }
 .exec-empty-text, .exec-empty-result { color: var(--color-text-muted); }
+.exec-permission { color: #b45309; }
+.exec-entry.exec-model-empty { border-left-color: #cbd5e1; padding: 6px 10px; }
 .exec-note { font-size: var(--font-size-1); }
 .exec-full-fold, .exec-result-fold { margin-top: 6px; min-width: 0; }
 .exec-full-fold > summary, .exec-result-fold > summary {

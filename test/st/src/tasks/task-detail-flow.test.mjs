@@ -95,6 +95,14 @@ test('role_flow groups parallel observers, ingests check_run/status via signed w
 
   const insHist = { run: async (task_id, type, data, created_at, run_id, actor) => ({ lastInsertRowid: Number((await h.store.pg.sql`INSERT INTO task_history (task_id, type, data, created_at, run_id, actor)
     VALUES (${task_id}, ${type}, ${data}, ${created_at}, ${run_id}, ${actor}) RETURNING id`)[0].id) }) };
+  await seed(h.store,
+    `INSERT INTO model_requests(id,task_id,repository_id,request_id,model_id,model_name,requested_at,finished_at,http_status,state,request_snapshot,response_snapshot,run_id)
+     VALUES('mr-ro','t-952','101','req-ro','model-1','gpt-5.4','2026-11-16T08:01:30Z','2026-11-16T08:01:35Z',200,'received',?,?,?)`,
+    JSON.stringify({ model: 'gpt-5.4', input: [{ role: 'user', content: 'SECRET_PROMPT' }] }),
+    JSON.stringify({ id: 'resp-ro', model: 'gpt-5.4', content: 'SECRET_RESPONSE', thinking: 'SECRET_THINKING', tool_calls: [], stop_reason: 'completed', usage: {} }),
+    'r2');
+  await insHist.run('t-952', 'model_request', JSON.stringify({ request_id: 'mr-ro', state: 'received', http_status: 200,
+    request_source: 'model_requests:mr-ro:request', response_source: 'model_requests:mr-ro:response' }), '2026-11-16T08:01:35Z', 'r2', 'framework');
   await insHist.run('t-952', 'role_result', JSON.stringify({ role: 'dev', assignment_id: 'a-dev-1', result: { summary: '初版完成' } }), '2026-11-16T08:03:00Z', 'r2', 'role:dev');
   await insHist.run('t-952', 'role_result', JSON.stringify({ role: 'reviewer', assignment_id: 'a-rev-1', result: { summary: '发现折叠状态重置问题', findings: [{ description: '轮询未保留内层展开态', evidence: ['static/views/timeline.js:120'] }], inspected_scope: ['static/'], unknowns: [] } }), '2026-11-16T08:04:30Z', 'r3a', 'role:reviewer');
   await insHist.run('t-952', 'role_result', JSON.stringify({ role: 'test', assignment_id: 'a-tst-1', result: { summary: '单测通过', findings: [], inspected_scope: ['test/'], unknowns: [] } }), '2026-11-16T08:04:45Z', 'r3b', 'role:test');
@@ -171,11 +179,33 @@ test('role_flow groups parallel observers, ingests check_run/status via signed w
   assert.equal(roDetail.value.can_manage, false);
   assert.equal(roDetail.value.role_runs[0].history_steps[0].body_omitted, true);
   assert.equal(roDetail.value.role_runs[0].history_steps[0].arguments, null);
+  assert.equal(roDetail.value.role_runs[0].history_steps[0].input_source, null);
+  assert.equal(roDetail.value.role_runs[0].history_steps[0].output_source, null);
   const roSteps = await viewer('/api/tasks/t-952/runs/r1/steps');
   assert.equal(roSteps.status, 200);
   assert.equal(roSteps.value.history_steps[0].body_omitted, true, 'the per-run endpoint enforces the same private-run ACL');
   assert.equal(roSteps.value.history_steps[0].arguments, null);
+  assert.equal(roSteps.value.history_steps[0].input_source, null);
+  assert.equal(roSteps.value.history_steps[0].output_source, null);
   assert.deepEqual(roSteps.value.steering, []);
+  // A completed run's unauthorized model step carries no preview or source and never leaks the private response.
+  const roModelSteps = await viewer('/api/tasks/t-952/runs/r2/steps');
+  assert.equal(roModelSteps.status, 200);
+  const roModel = roModelSteps.value.history_steps.find(step => step.kind === 'model');
+  assert.ok(roModel, 'the completed run exposes its normalized model step');
+  assert.equal(roModel.body_omitted, true);
+  assert.equal(roModel.output_source, null);
+  assert.equal(roModel.input_source, null);
+  assert.equal(roModel.source_ref, null);
+  assert.equal(roModel.output_preview, undefined);
+  assert.ok(!JSON.stringify(roModelSteps.value).includes('SECRET_'), 'the viewer never receives private prompt, response or thinking text');
+  const adminModelSteps = await admin('/api/tasks/t-952/runs/r2/steps');
+  assert.equal(adminModelSteps.status, 200);
+  const adminModel = adminModelSteps.value.history_steps.find(step => step.kind === 'model');
+  assert.equal(adminModel.output_preview, 'SECRET_RESPONSE');
+  assert.equal(adminModel.output_preview_truncated, false);
+  assert.ok(!JSON.stringify(adminModelSteps.value).includes('SECRET_PROMPT'));
+  assert.ok(!JSON.stringify(adminModelSteps.value).includes('SECRET_THINKING'));
 });
 
 test('live task check sync reports full/partial failures without cooldown, omits events_unsubscribed without head_sha, and records retention counts', async t => {

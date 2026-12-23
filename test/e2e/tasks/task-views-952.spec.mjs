@@ -91,7 +91,7 @@ async function build952Fixture() {
   });
   withRunTraceScope('t-952', 'run-dev-2', 'dev', async () => {
     await insertTaskLog(h.store, taskRow, JSON.stringify({ type: 'tool', name: 'read_file', arguments: { path: 'static/views/timeline.js' }, result: { content: 'function renderRoleRunTimeline() {}', bytes: 35 } }), '2026-11-16T08:07:00Z');
-    await insertTaskLog(h.store, taskRow, JSON.stringify({ type: 'command', command: 'npm run check', exit_code: 0, output: 'Runtime JavaScript syntax checks passed' }), '2026-11-16T08:08:00Z');
+    await insertTaskLog(h.store, taskRow, JSON.stringify({ type: 'command', command: 'npm run check', exit_code: 0, output: 'Runtime JavaScript syntax checks passed ' + 'x'.repeat(700) + ' CHECK-END' }), '2026-11-16T08:08:00Z');
   });
 
   // 2. #283 `role_capacity` waiting task for Dev
@@ -226,8 +226,8 @@ test('role view, task flow list view, and #/tasks/:id two-level collapsible deta
     const dev2Middle = outerFolds.nth(4).locator('details.role-middle-fold');
     await expect(dev2Middle).toHaveCount(1);
     expect(await dev2Middle.evaluate(el => el.open)).toBe(false);
-    await expect(dev2Middle.locator('summary')).toContainText('中间过程');
-    await expect(dev2Middle.locator('summary')).toContainText('2 步');
+    await expect(dev2Middle.locator(':scope > summary')).toContainText('中间过程');
+    await expect(dev2Middle.locator(':scope > summary')).toContainText('2 步');
 
     // #49 S1 read-only progress panel: stages, readable action, planned/changed files and verification summary.
     const progress = detail.locator('#task-progress');
@@ -259,9 +259,14 @@ test('role view, task flow list view, and #/tasks/:id two-level collapsible deta
     await expect(outerFolds.nth(2)).toContainText('轮询刷新不应重置步骤折叠状态');
 
     // Manually expand the middle process in `4. Dev (v2)`, then emit a new log + refresh -> verify the open state survives polling!
-    await dev2Middle.locator('summary').click();
+    await dev2Middle.locator(':scope > summary').click();
     expect(await dev2Middle.evaluate(el => el.open)).toBe(true);
     await expect(dev2Middle).toContainText('Runtime JavaScript syntax checks passed');
+    const longResultFold = dev2Middle.locator('details.exec-result-fold').filter({ hasText: 'CHECK-END' });
+    await expect(longResultFold).toHaveCount(1);
+    await expect(longResultFold).not.toHaveAttribute('open', '');
+    await longResultFold.locator('summary').click();
+    await expect(longResultFold).toHaveAttribute('open', '');
 
     withRunTraceScope('t-952', 'run-dev-2', 'dev', async () => {
       await insertTaskLog(f.h.store, f.taskRow, JSON.stringify({ type: 'command', command: 'npm test', exit_code: 0, output: 'All tests green' }), '2026-11-16T08:09:00Z');
@@ -274,7 +279,9 @@ test('role view, task flow list view, and #/tasks/:id two-level collapsible deta
     expect(await outerFolds.nth(2).evaluate(el => el.open)).toBe(true);
     expect(await outerFolds.nth(4).evaluate(el => el.open)).toBe(true);
     expect(await dev2Middle.evaluate(el => el.open)).toBe(true);
-    await expect(dev2Middle.locator('summary')).toContainText('3 步');
+    await expect(dev2Middle.locator(':scope > summary')).toContainText('3 步');
+    // A long result fold the reader opened before polling stays open after new steps rebuild the middle body.
+    await expect(dev2Middle.locator('details.exec-result-fold').filter({ hasText: 'CHECK-END' })).toHaveAttribute('open', '');
 
     // Expand All / Collapse All buttons
     await page.locator('#task-expand-all').click();

@@ -726,7 +726,14 @@ function qaVerdictNodes(verdict) {
   if (issues.length) {
     nodes.push(element('p', `问题（${issues.length} 项）：`, 'muted'));
     const list = element('ul', '', 'io-issues role-run-findings');
-    for (const issue of issues) list.append(element('li', typeof issue === 'string' ? issue : JSON.stringify(issue)));
+    for (const issue of issues) {
+      if (typeof issue === 'string') list.append(element('li', issue));
+      else if (issue && typeof issue === 'object') {
+        const text = issue.description || issue.summary || issue.reason || issue.message || '未给出具体问题说明';
+        const evidence = Array.isArray(issue.evidence) && issue.evidence.length ? '（依据：' + issue.evidence.slice(0, 3).join('、') + '）' : '';
+        list.append(element('li', String(text) + evidence));
+      } else list.append(element('li', String(issue)));
+    }
     nodes.push(list);
   } else if (!pass) {
     nodes.push(element('p', '未给出具体问题。', 'muted'));
@@ -734,8 +741,10 @@ function qaVerdictNodes(verdict) {
   return nodes;
 }
 
-function rawRecordFold(data) {
+function rawRecordFold(data, foldKey = null) {
   const details = element('details', '', 'raw-record step-raw-record');
+  if (foldKey) details.dataset.foldKey = foldKey;
+  details.open = false;
   details.append(element('summary', '原始记录'));
   details.append(element('pre', jsonPreview(sanitizeRecordForDisplay(data)), 'output'));
   return details;
@@ -745,38 +754,61 @@ function protocolOutputNodes(item) {
   const data = item.output;
   const isAcceptance = item.tool === 'submit_acceptance' || item.kind === 'acceptance' || item.tool === 'acceptance';
   const nested = data && typeof data === 'object' && data.result && typeof data.result === 'object' ? data.result : null;
-  const verdict = acceptanceVerdictOf(data) ?? (nested ? acceptanceVerdictOf(nested) : null);
+  const submission = data && typeof data === 'object' && data.submission && typeof data.submission === 'object' ? data.submission : null;
+  const verdict = acceptanceVerdictOf(data) ?? (nested ? acceptanceVerdictOf(nested) : null) ?? (submission ? acceptanceVerdictOf(submission) : null);
   if (isAcceptance || (item.kind === 'role_result' && verdict && !Array.isArray(data?.findings))) {
     if (verdict) return qaVerdictNodes(verdict);
     if (data && typeof data === 'object' && data.submitted) return [element('p', '已提交验收结论。', 'say')];
   }
-  const body = data && typeof data === 'object' && data.result && typeof data.result === 'object' ? data.result : data;
+  const body = data && typeof data === 'object'
+    ? (data.result && typeof data.result === 'object' ? data.result : submission ?? data)
+    : data;
   const nodes = [];
-  if (typeof body === 'string' && body.trim()) nodes.push(element('pre', body, 'output'));
-  else if (body && typeof body === 'object') {
-    if (typeof body.summary === 'string' && body.summary.trim()) nodes.push(element('p', '摘要：' + displayRoleSummary(body.summary), 'say'));
-    if (typeof body.overview === 'string' && body.overview.trim() && body.overview !== body.summary) nodes.push(element('p', '概述：' + displayRoleSummary(body.overview), 'say'));
-    const findings = Array.isArray(body.findings) ? body.findings : Array.isArray(body.issues) ? body.issues : [];
+  const addBodyNodes = value => {
+    if (!value || typeof value !== 'object') return;
+    if (typeof value.summary === 'string' && value.summary.trim()) nodes.push(element('p', '摘要：' + displayRoleSummary(value.summary), 'say'));
+    if (typeof value.overview === 'string' && value.overview.trim() && value.overview !== value.summary) nodes.push(element('p', '概述：' + displayRoleSummary(value.overview), 'say'));
+    if (typeof value.reason === 'string' && value.reason.trim() && value.reason.trim() !== QA_DEFAULT_PASS_REASON && value.reason !== value.summary) nodes.push(element('p', '说明：' + value.reason, 'say'));
+    if (typeof value.purpose === 'string' && value.purpose.trim()) nodes.push(element('p', '委派说明：' + value.purpose, 'say'));
+    const findings = Array.isArray(value.findings) ? value.findings : Array.isArray(value.issues) ? value.issues : [];
     if (findings.length) {
       nodes.push(element('p', `发现（${findings.length} 项）：`, 'muted'));
       const list = element('ul', '', 'io-issues');
       for (const finding of findings) {
         if (typeof finding === 'string') list.append(element('li', finding));
         else if (finding && typeof finding === 'object') {
-          const description = finding.description || finding.summary || finding.reason || JSON.stringify(finding);
+          const description = finding.description || finding.summary || finding.reason || finding.message || '未给出具体说明';
           const evidence = Array.isArray(finding.evidence) && finding.evidence.length ? '（依据：' + finding.evidence.slice(0, 3).join('、') + '）' : '';
           list.append(element('li', String(description) + evidence));
         } else list.append(element('li', String(finding)));
       }
       nodes.push(list);
     }
-    if (typeof body.result_ref === 'string') nodes.push(element('p', '结果记录：' + body.result_ref, 'muted'));
-    if (typeof body.candidate_id === 'string') nodes.push(element('p', '候选：' + body.candidate_id, 'muted'));
-  }
+    if (Array.isArray(value.results)) {
+      const list = element('ul', '', 'io-issues');
+      for (const result of value.results) {
+        if (result && typeof result === 'object') {
+          const text = result.error ? '失败：' + result.error
+            : [typeof result.summary === 'string' ? result.summary : null, typeof result.result_ref === 'string' ? '结果记录：' + result.result_ref : null].filter(Boolean).join(' · ') || '已完成';
+          list.append(element('li', text));
+        } else list.append(element('li', String(result)));
+      }
+      nodes.push(list);
+    }
+    if (typeof value.result_ref === 'string') nodes.push(element('p', '结果记录：' + value.result_ref, 'muted'));
+    if (typeof value.candidate_id === 'string') nodes.push(element('p', '候选：' + value.candidate_id, 'muted'));
+    if (typeof value.assignment_id === 'string') nodes.push(element('p', '任务分派：' + value.assignment_id, 'muted'));
+    if (typeof value.pushed_branch === 'string') nodes.push(element('p', '已推送分支：' + value.pushed_branch + (typeof value.pushed_sha === 'string' ? ' @ ' + value.pushed_sha.slice(0, 12) : ''), 'muted'));
+    if (typeof value.written_pr_number === 'number') nodes.push(element('p', '已创建 PR：#' + value.written_pr_number + (typeof value.written_pr_url === 'string' ? ' · ' + value.written_pr_url : ''), 'muted'));
+    if (value.reused === true) nodes.push(element('p', '复用了先前的执行结果。', 'muted'));
+    if (Array.isArray(value.artifacts) && value.artifacts.length) nodes.push(element('p', `产物：${value.artifacts.length} 项`, 'muted'));
+  };
+  if (typeof body === 'string' && body.trim()) nodes.push(element('pre', body, 'output'));
+  else addBodyNodes(body);
   if (!nodes.length) {
     if (data && typeof data === 'object' && data.submitted) nodes.push(element('p', '已提交。', 'say'));
     else if (data === null || data === undefined) nodes.push(element('p', '没有返回内容。', 'muted'));
-    else nodes.push(element('pre', jsonPreview(sanitizeRecordForDisplay(data)), 'output'));
+    else nodes.push(element('p', '操作已完成，返回中没有可读摘要；完整返回见原始记录。', 'muted'));
   }
   return nodes;
 }
@@ -1521,10 +1553,11 @@ function toolOutputText(output) {
   return String(output);
 }
 
-function buildResultNodes({ text, status, source, readSource, omitted = false, truncated = false }) {
+function buildResultNodes({ text, status, source, readSource, omitted = false, truncated = false, bodyOmitted = false, foldKey = null }) {
   const value = typeof text === 'string' ? text : '';
-  if (!value && (omitted || source)) {
+  if (!value && source) {
     const details = element('details', '', 'exec-result-fold');
+    if (foldKey) details.dataset.foldKey = foldKey + ':result';
     details.open = status === 'error';
     details.append(element('summary', status === 'error' ? '查看失败结果全文' : '查看结果全文'));
     const slot = element('div', '', 'exec-result-body');
@@ -1538,15 +1571,19 @@ function buildResultNodes({ text, status, source, readSource, omitted = false, t
         slot.replaceChildren(element('pre', result.text, 'output'));
       }).catch(err => { slot.replaceChildren(element('p', '无法读取结果全文：' + readErrorText(err), 'muted')); });
     };
+    details._activate = load;
     details.addEventListener('toggle', () => { if (details.open) load(); });
     details.append(slot);
     if (details.open) load();
     return [details];
   }
+  if (!value && bodyOmitted) return [element('p', '当前授权看不到这条原始记录。', 'muted exec-permission')];
+  if (!value && omitted) return [element('p', '结果正文未随步骤下发，且没有可读取的原文记录。', 'muted exec-empty-result')];
   if (!value) return [element('p', '没有返回内容。', 'muted exec-empty-result')];
   const long = value.length > 600 || value.split('\n').length > 8;
   if (long || truncated) {
     const details = element('details', '', 'exec-result-fold');
+    if (foldKey) details.dataset.foldKey = foldKey + ':result';
     details.open = status === 'error';
     details.append(element('summary', `查看结果全文（${value.length} 字符）`));
     details.append(element('pre', value, 'output'));
@@ -1555,18 +1592,29 @@ function buildResultNodes({ text, status, source, readSource, omitted = false, t
   return [element('pre', value, 'output exec-result')];
 }
 
-function buildModelEntryNode({ text, truncated, source, readSource, status, modelName }) {
+function buildModelEntryNode({ text, truncated, source, readSource, status, modelName, bodyOmitted = false, foldKey = null }) {
   const article = element('article', '', 'exec-entry exec-model' + (status === 'error' ? ' exec-error' : ''));
+  const value = typeof text === 'string' ? text : '';
+  if (bodyOmitted && !value.trim() && !source) {
+    article.append(element('p', '当前授权看不到这条原始记录。', 'muted exec-permission'));
+    return article;
+  }
+  if (!value.trim()) {
+    const hint = status === 'error' ? '本回合模型调用失败，未输出可见文字。' : '本回合未输出可见文字。';
+    article.classList.add('exec-model-empty');
+    article.append(element('p', hint, 'muted exec-empty-text'));
+    return article;
+  }
   const head = element('div', '', 'exec-entry-head');
   head.append(element('span', '模型可见文字', 'exec-entry-kind'));
   if (modelName) head.append(element('span', modelName, 'exec-entry-meta'));
+  if (status === 'error') head.append(badge('失败', 'danger'));
   article.append(head);
-  const value = typeof text === 'string' ? text : '';
-  if (value.trim()) article.append(element('div', value, 'say exec-text'));
-  else article.append(element('p', '模型未输出文字。', 'muted exec-empty-text'));
+  article.append(element('div', value, 'say exec-text'));
   if (truncated) article.append(element('p', '预览已截断，可展开查看完整文字。', 'muted exec-note'));
   if (source) {
     const details = element('details', '', 'exec-full-fold');
+    if (foldKey) details.dataset.foldKey = foldKey + ':full';
     details.open = false;
     details.append(element('summary', source.startsWith('model_requests:') ? '查看完整输出' : '查看完整文字'));
     const slot = element('div', '', 'exec-full-body');
@@ -1580,6 +1628,7 @@ function buildModelEntryNode({ text, truncated, source, readSource, status, mode
         slot.replaceChildren(...(source.startsWith('model_requests:') ? renderResponseNodes(result.data) : [element('pre', result.text, 'output')]));
       }).catch(err => { slot.replaceChildren(element('p', '无法读取完整文字：' + readErrorText(err), 'muted')); });
     };
+    details._activate = load;
     details.addEventListener('toggle', () => { if (details.open) load(); });
     details.append(slot);
     if (details.open) load();
@@ -1588,7 +1637,8 @@ function buildModelEntryNode({ text, truncated, source, readSource, status, mode
   return article;
 }
 
-function buildToolEntryNode({ name, args, hint, resultText, status, source, readSource, resultNodes = null, omitted = false }) {
+function buildToolEntryNode({ name, args, hint, resultText, status, source, readSource, resultNodes = null, omitted = false,
+  bodyOmitted = false, argsSource = null, argsOmitted = false, argsPermissionDenied = false, foldKey = null, rawRecord = null }) {
   const article = element('article', '', 'exec-entry exec-tool' + (status === 'error' ? ' exec-error' : ''));
   const call = element('div', '', 'exec-tool-call');
   call.append(element('span', '工具调用', 'exec-entry-kind'));
@@ -1598,42 +1648,82 @@ function buildToolEntryNode({ name, args, hint, resultText, status, source, read
   const argText = hint !== undefined ? hint : (argsValue && typeof argsValue === 'object' && !Array.isArray(argsValue)
     ? toolArgsHint(argsValue) : (typeof argsValue === 'string' ? clipText(argsValue, 100) : ''));
   if (argText) call.append(element('span', argText, 'exec-tool-args'));
+  else if (argsPermissionDenied) call.append(element('span', '调用参数：当前授权看不到这条原始记录。', 'muted exec-permission'));
   if (status === 'error') call.append(badge('失败', 'danger'));
   article.append(call);
+  if (argsSource && argsOmitted && !argText && !argsPermissionDenied) {
+    const details = element('details', '', 'exec-result-fold exec-args-fold');
+    if (foldKey) details.dataset.foldKey = foldKey + ':args';
+    details.open = false;
+    details.append(element('summary', '查看完整调用参数'));
+    const slot = element('div', '', 'exec-result-body');
+    slot.append(element('p', '展开后读取完整参数…', 'muted'));
+    let loaded = false;
+    const load = () => {
+      if (loaded) return;
+      loaded = true;
+      readSource(argsSource).then(result => {
+        if (!result.complete) { slot.replaceChildren(...unreadableBody(result, 'step-io-missing')); return; }
+        slot.replaceChildren(element('pre', result.text, 'output'));
+      }).catch(err => { slot.replaceChildren(element('p', '无法读取完整参数：' + readErrorText(err), 'muted')); });
+    };
+    details._activate = load;
+    details.addEventListener('toggle', () => { if (details.open) load(); });
+    details.append(slot);
+    if (details.open) load();
+    article.append(details);
+  }
   const resultBox = element('div', '', 'exec-tool-result');
   if (resultNodes && resultNodes.length) resultBox.append(...resultNodes);
-  else resultBox.append(...buildResultNodes({ text: resultText, status, source, readSource, omitted }));
+  else resultBox.append(...buildResultNodes({ text: resultText, status, source, readSource, omitted, bodyOmitted, foldKey }));
   article.append(resultBox);
+  if (rawRecord) article.append(rawRecord);
   return article;
 }
 
 function historyStepEntry(item, index, readSource) {
   const at = item.created_at || null;
   const status = item.status || 'ok';
+  const foldKey = item.id ? String(item.id) : 'hist:' + index;
   if (item.kind === 'model') {
     const hasPreview = item.output_preview !== undefined && item.output_preview !== null;
     const text = hasPreview ? String(item.output_preview) : (typeof item.output === 'string' ? item.output : '');
     const truncated = !!(item.output_preview_truncated ?? item.output_truncated);
     const source = item.output_source || null;
-    const node = buildModelEntryNode({ text, truncated, source, readSource, status, modelName: item.model || null });
-    return { node, at, order: index, kind: 'model', status };
+    const node = buildModelEntryNode({
+      text, truncated, source, readSource, status, modelName: item.model || null,
+      bodyOmitted: !!item.body_omitted, foldKey,
+    });
+    return { node, at, order: index, kind: 'model', status, countable: true };
   }
   if (['role_result', 'nomination', 'acceptance'].includes(item.kind)) {
     let resultNodes = [];
     try { resultNodes = summarizeHistoryStep(item, index).io?.output?.nodes || []; } catch { resultNodes = []; }
     if (!resultNodes.length) resultNodes = protocolOutputNodes(item);
     const node = buildToolEntryNode({ name: item.tool, args: item.arguments, resultNodes, status, readSource });
-    return { node, at, order: index, kind: 'tool', toolName: item.tool, status };
+    return { node, at, order: index, kind: 'protocol', toolName: item.tool, status, countable: true };
   }
   if (item.kind === 'tool') {
     const name = item.tool || 'tool';
+    const isProtocolTool = PROTOCOL_TOOL_NAMES.has(String(name));
+    if (isProtocolTool && !item.oversize && !item.input_omitted && !item.output_omitted && !item.body_omitted) {
+      const resultNodes = protocolOutputNodes(item);
+      const raw = rawRecordFold({ arguments: item.arguments ?? null, result: item.output ?? null }, foldKey + ':raw');
+      const node = buildToolEntryNode({ name, args: item.arguments, status, readSource, resultNodes, foldKey, rawRecord: raw });
+      return { node, at, order: index, kind: 'protocol', toolName: name, status, countable: true };
+    }
     const resultText = item.output !== undefined && item.output !== null ? toolOutputText(item.output) : '';
+    const inputSource = item.input_source || null;
+    const argsPermissionDenied = !!(item.body_omitted && item.arguments == null && !inputSource);
+    const argsOmitted = !!(item.input_omitted || (item.arguments == null && inputSource));
+    const resultPermissionDenied = !!(item.body_omitted && !resultText && !item.output_source);
     const omitted = !!(item.output_omitted || (item.output === null && item.output_source));
     const node = buildToolEntryNode({
       name, args: item.arguments, hint: undefined, resultText, status,
-      source: item.output_source || null, readSource, omitted,
+      source: item.output_source || null, readSource, omitted, bodyOmitted: resultPermissionDenied,
+      argsSource: argsPermissionDenied ? null : inputSource, argsOmitted, argsPermissionDenied, foldKey,
     });
-    return { node, at, order: index, kind: 'tool', toolName: name, status };
+    return { node, at, order: index, kind: 'tool', toolName: name, status, countable: true };
   }
   let spec;
   try { spec = summarizeHistoryStep(item, index); } catch { spec = { caption: item.kind || '步骤', bodyNodes: [], badgeNode: null }; }
@@ -1643,23 +1733,48 @@ function historyStepEntry(item, index, readSource) {
   if (spec.badgeNode) head.append(spec.badgeNode);
   node.append(head);
   for (const child of spec.bodyNodes || []) node.append(child);
-  return { node, at, order: index, kind: 'log', status };
+  if (item.body_omitted && item.source_ref) {
+    const details = element('details', '', 'exec-result-fold exec-source-fold');
+    details.dataset.foldKey = foldKey + ':source';
+    details.open = false;
+    details.append(element('summary', '查看原始记录'));
+    const slot = element('div', '', 'exec-result-body');
+    slot.append(element('p', '展开后读取原始记录…', 'muted'));
+    let loaded = false;
+    const load = () => {
+      if (loaded) return;
+      loaded = true;
+      readSource(item.source_ref).then(result => {
+        if (!result.complete) { slot.replaceChildren(...unreadableBody(result, 'step-io-missing')); return; }
+        slot.replaceChildren(element('pre', result.text, 'output'));
+      }).catch(err => { slot.replaceChildren(element('p', '无法读取原始记录：' + readErrorText(err), 'muted')); });
+    };
+    details._activate = load;
+    details.addEventListener('toggle', () => { if (details.open) load(); });
+    details.append(slot);
+    if (details.open) load();
+    node.append(details);
+  } else if (item.body_omitted) {
+    node.append(element('p', '当前授权看不到这条原始记录。', 'muted exec-permission'));
+  }
+  return { node, at, order: index, kind: 'event', status, countable: true };
 }
 
 function logStepEntry(log, index, readSource) {
   let value; try { value = JSON.parse(log.content); } catch { value = null; }
   if (value?.type === 'steering') return null;
   const at = log.created_at || null;
+  const foldKey = log.id ? 'log:' + String(log.id) : 'logidx:' + index;
   if (value?.type === 'model') {
     const text = typeof value.content === 'string' ? value.content : '';
-    const node = buildModelEntryNode({ text, truncated: false, source: null, readSource, status: 'ok', modelName: null });
+    const node = buildModelEntryNode({ text, truncated: false, source: null, readSource, status: 'ok', modelName: null, foldKey });
     const calls = Array.isArray(value.tool_calls) ? value.tool_calls : [];
     if (calls.length) {
       const list = element('div', '', 'calls');
       for (const call of calls) list.append(element('span', toolCaption(call), 'call'));
       node.append(list);
     }
-    return { node, at, order: index, kind: 'model', status: 'ok' };
+    return { node, at, order: index, kind: 'model', status: 'ok', countable: true };
   }
   if (value?.type === 'command' || value?.type === 'tool' || value?.type === 'tool_start') {
     const isCommand = value.type === 'command';
@@ -1675,12 +1790,13 @@ function logStepEntry(log, index, readSource) {
       const result = value.result;
       status = result && typeof result === 'object' && result.error ? 'error' : (result?.timed_out ? 'error' : 'ok');
       resultText = toolOutputText(result ?? '');
+      if (!resultText && result && typeof result === 'object' && PROTOCOL_TOOL_NAMES.has(String(name))) resultText = protocolOutputNodes({ tool: name, output: result }).map(node => node.textContent || '').filter(Boolean).join(' · ') || '操作已完成。';
       if (!resultText && result && typeof result === 'object') resultText = jsonPreview(result);
     } else {
       status = 'running';
     }
-    const node = buildToolEntryNode({ name, args, resultText, status, source: null, readSource });
-    return { node, at, order: index, kind: 'tool', toolName: name, status };
+    const node = buildToolEntryNode({ name, args, resultText, status, source: null, readSource, foldKey });
+    return { node, at, order: index, kind: 'tool', toolName: name, status, countable: true };
   }
   const spec = summarizeLogStep(log, index);
   const isFault = value?.type === 'fault';
@@ -1693,13 +1809,13 @@ function logStepEntry(log, index, readSource) {
   if (!spec.bodyNodes?.length && spec.io?.output?.nodes?.length) {
     for (const child of spec.io.output.nodes) node.append(child);
   }
-  return { node, at, order: index, kind: 'log', status: isFault ? 'error' : 'ok' };
+  return { node, at, order: index, kind: 'log', status: isFault ? 'error' : 'ok', countable: false };
 }
 
 function summarizeExecutionEntries(entries) {
   const summary = { steps: 0, tools: 0, commands: 0, has_error: false };
   for (const entry of entries) {
-    if (entry.kind === 'steering') continue;
+    if (entry.kind === 'steering' || entry.countable === false) continue;
     summary.steps++;
     if (entry.kind === 'tool') {
       const name = String(entry.toolName || '');
@@ -1733,12 +1849,60 @@ function middleSummaryText(summary, durText) {
   return parts.join(' · ');
 }
 
+function captureMiddleViewState(middle) {
+  const body = middle._body;
+  const open = new Map();
+  for (const details of body.querySelectorAll?.('details') || []) {
+    const key = details.dataset?.foldKey;
+    if (key) open.set(key, !!details.open);
+  }
+  return {
+    open,
+    scrollTop: Number(body.scrollTop) || 0,
+    scrollLeft: Number(body.scrollLeft) || 0,
+  };
+}
+
+function restoreMiddleViewState(middle, state) {
+  if (!state) return;
+  const body = middle._body;
+  for (const details of body.querySelectorAll?.('details') || []) {
+    const key = details.dataset?.foldKey;
+    if (!key || !state.open.has(key)) continue;
+    const shouldOpen = !!state.open.get(key);
+    if (!!details.open !== shouldOpen) {
+      details.open = shouldOpen;
+      if (shouldOpen && typeof details._activate === 'function') details._activate();
+    }
+  }
+  try {
+    body.scrollTop = state.scrollTop;
+    body.scrollLeft = state.scrollLeft;
+  } catch { /* non-scrollable stand-in */ }
+}
+
+function replaceMiddleBody(middle, nodes) {
+  const state = captureMiddleViewState(middle);
+  if (nodes.length) middle._body.replaceChildren(...nodes);
+  else middle._body.replaceChildren(element('p', '该角色本棒没有中间步骤记录。', 'muted role-middle-placeholder'));
+  restoreMiddleViewState(middle, state);
+}
+
 function renderRoleRunTimeline(task, logs, roleRuns, container) {
   const cmdBox = $('timeline-command');
   const foldState = ensureTaskFoldState(task.id);
   const logsByRun = assignLogsToRuns(logs, roleRuns);
   const readSource = createSourceReader(task);
   const cache = runStepsCacheFor(task);
+  const originTaskId = String(task?.id ?? '');
+  const originReadVersion = typeof taskReadVersion === 'undefined' ? null : taskReadVersion;
+  const renderStillCurrent = () => {
+    if (typeof openTaskId !== 'undefined' && openTaskId !== null && String(openTaskId) !== originTaskId) return false;
+    if (originReadVersion !== null && typeof taskReadVersion !== 'undefined' && taskReadVersion !== originReadVersion) return false;
+    const currentList = typeof $ === 'function' ? $('role-runs-list') : null;
+    if (currentList && currentList !== container) return false;
+    return true;
+  };
   const existingNodes = new Map([...container.children].filter(el => el.dataset?.runId).map(el => [el.dataset.runId, el]));
   const nextChildren = [];
   let activeBody = null;
@@ -1768,9 +1932,6 @@ function renderRoleRunTimeline(task, logs, roleRuns, container) {
     const steeringSource = cachedData ? (Array.isArray(cachedData.steering) ? cachedData.steering : []) : (Array.isArray(block.steering) ? block.steering : []);
     const backendSummary = cachedData?.steps_summary || block.steps_summary || null;
 
-    const hasRichLogs = filteredLogs.some(l => {
-      try { const v = JSON.parse(l.content); return ['tool', 'command', 'model'].includes(v?.type); } catch { return false; }
-    });
     const requestSteps = historySteps.filter(step => step.kind === 'model' && step.input_source);
     const entries = [];
     let order = 0;
@@ -1782,18 +1943,15 @@ function renderRoleRunTimeline(task, logs, roleRuns, container) {
       const entry = logStepEntry(log, order++, readSource);
       if (entry) entries.push(entry);
     };
-    if (hasRichLogs) {
-      filteredLogs.forEach(log => {
-        if (requestSteps.length) {
-          let value; try { value = JSON.parse(log.content); } catch {}
-          if (value?.type === 'model') return;
-        }
-        addLog(log);
-      });
-      for (const step of requestSteps) addHistory(step);
-      for (const step of historySteps.filter(s => ['role_result', 'nomination', 'acceptance'].includes(s.kind))) addHistory(step);
-    } else {
+    const isStepLog = log => {
+      try { const v = JSON.parse(log.content); return ['tool', 'command', 'model', 'tool_start'].includes(v?.type); } catch { return false; }
+    };
+    if (historySteps.length > 0) {
+      // Per-run steps are the authoritative execution record. rich task_logs (bounded by /logs' page size) may be
+      // incomplete or duplicate the same calls; keep only non-step operational logs alongside the normalized steps.
       for (const step of historySteps) addHistory(step);
+      for (const log of filteredLogs) if (!isStepLog(log)) addLog(log);
+    } else {
       for (const log of filteredLogs) addLog(log);
     }
     const steering = steeringEntriesForRun(block, runLogs, steeringSource);
@@ -1808,7 +1966,9 @@ function renderRoleRunTimeline(task, logs, roleRuns, container) {
       return a.order - b.order;
     });
     const computedSummary = summarizeExecutionEntries(entries);
-    const summary = stepsLoaded ? computedSummary : mergeStepSummaries(backendSummary, computedSummary);
+    const summary = stepsLoaded && historySteps.length > 0 && backendSummary
+      ? backendSummary
+      : (stepsLoaded ? computedSummary : mergeStepSummaries(backendSummary, computedSummary));
     const totalSteps = Number(summary?.steps) || 0;
     const modelMeta = [block.harness ? harnessName(block.harness) : null, block.model || null].filter(Boolean).join(' · ');
     const durText = typeof formatDurationMs === 'function' && block.duration_ms != null ? formatDurationMs(block.duration_ms) : '';
@@ -1878,6 +2038,7 @@ function renderRoleRunTimeline(task, logs, roleRuns, container) {
         middle._body.replaceChildren(element('p', '正在读取本棒中间过程…', 'muted role-middle-placeholder'));
         Promise.resolve(fetchRunSteps(task, runId, cache)).then(data => {
           middle._loading = false;
+          if (!renderStillCurrent()) return;
           block.history_steps = Array.isArray(data.history_steps) ? data.history_steps : [];
           block.steering = Array.isArray(data.steering) ? data.steering : [];
           block.steps_loaded = true;
@@ -1885,6 +2046,7 @@ function renderRoleRunTimeline(task, logs, roleRuns, container) {
           renderRoleRunTimeline(task, logs, roleRuns, container);
         }).catch(err => {
           middle._loading = false;
+          if (!renderStillCurrent()) return;
           middle._body.replaceChildren(element('p', '无法读取本棒中间过程：' + readErrorText(err), 'muted role-middle-error'));
           const retry = button('重试读取', () => {
             middle._body.replaceChildren(element('p', '展开后读取本棒中间过程…', 'muted role-middle-placeholder'));
@@ -1895,8 +2057,10 @@ function renderRoleRunTimeline(task, logs, roleRuns, container) {
       };
       const partialSig = 'partial:' + JSON.stringify(entries.map(entry => [entry.kind, entry.at, entry.status, entry.node?.textContent]));
       if (middle._bodySig !== partialSig) {
-        if (entries.length) middle._body.replaceChildren(...entries.map(entry => entry.node));
-        else middle._body.replaceChildren(element('p', '展开后读取本棒中间过程…', 'muted role-middle-placeholder'));
+        if (entries.length) replaceMiddleBody(middle, entries.map(entry => entry.node));
+        else {
+          middle._body.replaceChildren(element('p', '展开后读取本棒中间过程…', 'muted role-middle-placeholder'));
+        }
         middle._bodySig = partialSig;
       }
     } else {
@@ -1905,8 +2069,7 @@ function renderRoleRunTimeline(task, logs, roleRuns, container) {
         entries.map(entry => [entry.kind, entry.at, entry.status, entry.node?.textContent, entry.node?.children?.length || 0]),
       ]);
       if (middle._bodySig !== bodySig) {
-        if (entries.length) middle._body.replaceChildren(...entries.map(entry => entry.node));
-        else middle._body.replaceChildren(element('p', '该角色本棒没有中间步骤记录。', 'muted role-middle-placeholder'));
+        replaceMiddleBody(middle, entries.map(entry => entry.node));
         middle._bodySig = bodySig;
       }
     }
