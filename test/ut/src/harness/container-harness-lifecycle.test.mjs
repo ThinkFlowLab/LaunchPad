@@ -1083,3 +1083,28 @@ for await (const line of createInterface({ input: process.stdin })) {
   const codexUpstream = seenRequests.find(r => r.path.endsWith('/responses'));
   assert.equal(codexUpstream?.body?.max_output_tokens, 65536, 'Codex gateway forwards max_output_tokens=65536 without clamping');
 });
+
+test('task tool dispatch forwards the harness tool-call id beside the generated mailbox request id', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'harness-dispatch-call-id-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dispatch = createToolDispatch(root, { pollMs: 10, timeoutMs: 1000 });
+  let observed = null;
+  const responder = (async () => {
+    const reqDir = join(root, 'tool-requests');
+    for (let i = 0; i < 200 && !observed; i++) {
+      if (existsSync(reqDir)) {
+        const file = readdirSync(reqDir).find(name => name.endsWith('.json'));
+        if (file) observed = JSON.parse(readFileSync(join(reqDir, file), 'utf8'));
+      }
+      if (!observed) await delay(5);
+    }
+    mkdirSync(join(root, 'tool-replies'), { recursive: true });
+    writeFileSync(join(root, 'tool-replies', `${observed.id}.json`), JSON.stringify({ ok: true }));
+  })();
+  const result = await dispatch('delegate_role', { role: 'dev' }, { callId: 'pi-call-42' });
+  await responder;
+  assert.deepEqual(result, { ok: true });
+  assert.match(observed.id, /^[a-f0-9]{48}$/);
+  assert.equal(observed.call_id, 'pi-call-42');
+  assert.notEqual(observed.id, observed.call_id);
+});

@@ -628,3 +628,93 @@ test('#296: >64 KiB Pi native tool completions merge with their call and keep fa
   assert.equal(source.status, 200);
   assert.ok(JSON.stringify(source.value).includes('HUGE-PI-RESULT-'));
 });
+
+test('#296: legacy >64 KiB role_run_event headers recover tool classification, merge and failure status', async t => {
+  const { admin, h } = await fixture(t);
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,phase,created_at,updated_at) VALUES('t-legacy-huge','101','development.issue','completed','#296 legacy oversized tool event','done','2026-11-30T09:00:00Z','2026-11-30T09:10:00Z')");
+  await seed(h.store, "INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,ended_at,status,context_snapshot,config_snapshot,role,harness) VALUES('run-legacy-huge','t-legacy-huge','execution',1,1,'2026-11-30T09:00:05Z','2026-11-30T09:05:00Z','succeeded','{}','{}','dev','pi')");
+  const stripFields = async ref => {
+    const id = Number(ref.slice('task_history:'.length));
+    const [stored] = await h.store.pg.sql`SELECT data FROM task_history WHERE id=${id}`;
+    const header = JSON.parse(stored.data);
+    const oldFields = {};
+    if (header.fields?.candidate_id !== undefined) oldFields.candidate_id = header.fields.candidate_id;
+    if (header.fields?.revision !== undefined) oldFields.revision = header.fields.revision;
+    header.fields = oldFields;
+    await h.store.pg.sql`UPDATE task_history SET data=${JSON.stringify(header)} WHERE id=${id}`;
+    return id;
+  };
+  const startRef = await traceEvent(h.store, 't-legacy-huge', 'role_run_event', {
+    type: 'tool_call', data: { harness_event: 'tool', phase: 'started', name: 'bash', call_id: 'legacy-huge', arguments: { command: 'npm test' } },
+  }, 'run-legacy-huge', 'harness', [], new Date('2026-11-30T09:01:00Z'));
+  const startId = await stripFields(startRef);
+  const hugeText = 'LEGACY-HUGE-' + 'Z'.repeat(70000) + '-END';
+  const endRef = await traceEvent(h.store, 't-legacy-huge', 'role_run_event', {
+    type: 'tool_result', data: { harness_event: 'tool', phase: 'completed', name: 'bash', call_id: 'legacy-huge', result: { content: [{ type: 'text', text: hugeText }] }, isError: true },
+  }, 'run-legacy-huge', 'harness', [], new Date('2026-11-30T09:01:01Z'));
+  const endId = await stripFields(endRef);
+
+  const detail = await admin('/api/tasks/t-legacy-huge');
+  assert.equal(detail.status, 200);
+  const block = detail.value.role_runs.find(item => item.run_id === 'run-legacy-huge');
+  assert.deepEqual(block.steps_summary, { steps: 1, tools: 0, commands: 1, has_error: true }, 'legacy oversized completion merges its start and keeps the error flag');
+  const loaded = await runSteps(admin, 't-legacy-huge', 'run-legacy-huge');
+  assert.deepEqual(loaded.steps_summary, block.steps_summary, 'collapsed and expanded summaries agree for legacy oversized events');
+  assert.equal(loaded.history_steps.length, 1, 'legacy start and oversized completion are one tool step');
+  const step = loaded.history_steps[0];
+  assert.equal(step.kind, 'tool');
+  assert.equal(step.tool, 'bash');
+  assert.equal(step.status, 'error');
+  assert.equal(step.arguments.command, 'npm test');
+  assert.equal(step.output, null);
+  assert.equal(step.output_omitted, true);
+  assert.equal(step.oversize, true);
+  assert.equal(step.input_source, `task_history:${startId}`);
+  assert.equal(step.output_source, `task_history:${endId}`);
+  const source = await admin(`/api/tasks/t-legacy-huge/source?ref=${encodeURIComponent(endRef)}`);
+  assert.equal(source.status, 200);
+  assert.ok(JSON.stringify(source.value).includes('LEGACY-HUGE-'));
+});
+
+test('#296: task detail summaries merge same-category log-only steps and old control transport ids', async t => {
+  const { admin, h } = await fixture(t);
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,phase,created_at,updated_at) VALUES('t-mix','101','development.issue','completed','#296 mixed step summaries','done','2026-12-02T08:00:00Z','2026-12-02T08:10:00Z')");
+  for (const [id, role] of [['run-mix-cmd', 'dev'], ['run-mix-tool', 'dev'], ['run-mix-control', 'manager']]) {
+    await seed(h.store, "INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,ended_at,status,context_snapshot,config_snapshot,role,harness) VALUES(?,'t-mix','execution',1,1,'2026-12-02T08:00:05Z','2026-12-02T08:05:00Z','succeeded','{}','{}',?,'pi')", id, role);
+  }
+  const insHistory = async (runId, type, data, at) => {
+    await h.store.pg.sql`INSERT INTO task_history (task_id,type,data,created_at,run_id,actor)
+      VALUES ('t-mix',${type},${JSON.stringify(data)},${at},${runId},'harness')`;
+  };
+  const insLog = async (id, runId, content, at) => {
+    await h.store.pg.sql`INSERT INTO task_logs(id,task_id,repository_id,run_id,content,created_at)
+      VALUES (${id},'t-mix','101',${runId},${JSON.stringify(content)},${at})`;
+  };
+
+  // command A in history + command B only in task_logs: both count in the same command category.
+  await insHistory('run-mix-cmd', 'tool_started', { name: 'run_command', call_id: 'hist-cmd', arguments: { command: 'npm test' } }, '2026-12-02T08:01:00Z');
+  await insHistory('run-mix-cmd', 'tool_observation', { call_id: 'hist-cmd', observation: { data: { content: 'tests passed' } } }, '2026-12-02T08:01:01Z');
+  await insLog('log-cmd', 'run-mix-cmd', { type: 'command', command: 'npm run lint', output: 'lint ok', exit_code: 0 }, '2026-12-02T08:01:30Z');
+
+  // tool A in history + a distinct tool B only in task_logs: both count in the same tool category.
+  await insHistory('run-mix-tool', 'tool_started', { name: 'read_file', call_id: 'hist-tool', arguments: { path: 'src/a.ts' } }, '2026-12-02T08:02:00Z');
+  await insHistory('run-mix-tool', 'tool_observation', { call_id: 'hist-tool', observation: { data: { content: 'A' } } }, '2026-12-02T08:02:01Z');
+  await insLog('log-tool', 'run-mix-tool', { type: 'tool', name: 'read_file', call_id: 'log-tool', arguments: { path: 'src/b.ts' }, result: { content: 'B' } }, '2026-12-02T08:02:30Z');
+
+  // Pi control-plane tool: history kept the mailbox request id while task_logs used the Pi SDK call id.
+  await insHistory('run-mix-control', 'tool_started', { name: 'delegate_role', call_id: 'a'.repeat(48), transport: 'mailbox', arguments: { role: 'dev', reason: 'implement' } }, '2026-12-02T08:03:00Z');
+  await insHistory('run-mix-control', 'tool_observation', { call_id: 'a'.repeat(48), observation: { data: { content: 'delegated' } } }, '2026-12-02T08:03:01Z');
+  await insLog('log-control', 'run-mix-control', { type: 'tool', name: 'delegate_role', call_id: 'pi-control-1', arguments: { role: 'dev', reason: 'implement' }, result: { content: 'delegated' } }, '2026-12-02T08:03:02Z');
+
+  const detail = await admin('/api/tasks/t-mix');
+  assert.equal(detail.status, 200);
+  const blocks = new Map(detail.value.role_runs.map(block => [block.run_id, block]));
+  assert.deepEqual(blocks.get('run-mix-cmd').steps_summary, { steps: 2, tools: 0, commands: 2, has_error: false }, 'command+command summary includes both log-only and history steps');
+  assert.deepEqual(blocks.get('run-mix-tool').steps_summary, { steps: 2, tools: 2, commands: 0, has_error: false }, 'tool+tool summary includes both log-only and history steps');
+  assert.deepEqual(blocks.get('run-mix-control').steps_summary, { steps: 1, tools: 1, commands: 0, has_error: false }, 'one Pi control call is one step across transport ids');
+  for (const runId of ['run-mix-cmd', 'run-mix-tool', 'run-mix-control']) {
+    const loaded = await runSteps(admin, 't-mix', runId);
+    assert.deepEqual(loaded.steps_summary, blocks.get(runId).steps_summary, `${runId} expanded and collapsed summaries agree`);
+    assert.equal(loaded.history_steps.length, 1, `${runId} keeps its one normalized history step`);
+  }
+});

@@ -108,14 +108,14 @@ async function workspace(request,signal){
     return runnerWorkspace(request);
   }
 }
-async function controlTool(name,args,signal){
-  const reply=await dispatchTool(name,args,{kind:'control',signal,cancelledError:'control_tool_cancelled'});
+async function controlTool(name,args,signal,callId){
+  const reply=await dispatchTool(name,args,{kind:'control',signal,cancelledError:'control_tool_cancelled',...(callId?{callId}:{})});
   return reply&&typeof reply==='object'&&'result' in reply?reply:{result:reply};
 }
 // Publication can include a long-running policy command. Wait for the control plane instead of
 // ending the session or imposing a request deadline.
-function createPullRequest(args,signal){
-  return dispatchTool('create_pull_request',args,{kind:'pull_request',signal,cancelledError:'pull_request_cancelled'});
+function createPullRequest(args,signal,callId){
+  return dispatchTool('create_pull_request',args,{kind:'pull_request',signal,cancelledError:'pull_request_cancelled',...(callId?{callId}:{})});
 }
 // The control plane answers only between turns, after all tool results have entered history. The start of a review also
 // says how its session began, so the control plane can tell it what an earlier round left only when it is not in it.
@@ -170,17 +170,17 @@ try{
       const denied=controlTools.has(name)&&!agent?null:toolCapabilityError(cfg,name,args);
       if(denied) result={error:denied};
       // The control plane decides the result; only its explicit finish ends this session with the validated submission.
-      else if(controlTools.has(name)&&!agent){const reply=await controlTool(name,args,signal);const extracted=Array.isArray(reply.images)?extractToolContentBlocks(reply):extractToolContentBlocks(reply.result);result=extracted.observation;toolImages=extracted.images;if(reply.finish===true){finished=result;submitted=true;}}
-      else if(['github_read','github_search','read_job_log','download_artifact','fetch_github_media','read_task_history','record_progress','search_project_memory','read_project_memory','remember_project_memory'].includes(name)||Object.hasOwn(platformWrites,name)&&!agent){const reply=await repositoryTool(name,args,signal);const extracted=extractToolContentBlocks(reply);result=extracted.observation;toolImages=extracted.images;}
+      else if(controlTools.has(name)&&!agent){const reply=await controlTool(name,args,signal,id);const extracted=Array.isArray(reply.images)?extractToolContentBlocks(reply):extractToolContentBlocks(reply.result);result=extracted.observation;toolImages=extracted.images;if(reply.finish===true){finished=result;submitted=true;}}
+      else if(['github_read','github_search','read_job_log','download_artifact','fetch_github_media','read_task_history','record_progress','search_project_memory','read_project_memory','remember_project_memory'].includes(name)||Object.hasOwn(platformWrites,name)&&!agent){const reply=await repositoryTool(name,args,signal,id);const extracted=extractToolContentBlocks(reply);result=extracted.observation;toolImages=extracted.images;}
       else if(finishTools.has(name)&&!agent){finished=args;result={finished:true};}
       else if(name==='create_pull_request'&&!agent){
-        result=await createPullRequest(args,signal);
+        result=await createPullRequest(args,signal,id);
         // Development ends with its pull request; other workflows publish one and carry on to their own finish.
         if(config.finish_on_pull_request!==false&&(result.pr||result.status==='no_changes')){finished={...args,...result};setTimeout(()=>void session.abort(),10);}
       }
       // A sub-agent is a new session built from its own configuration; it never sees this conversation.
       else if(name==='start_agent'&&!agent)result=await runSubagent({config:cfg,args,id:'agent-'+randomBytes(6).toString('hex'),createSession,writeEvent});
-      else if(name==='read_tool_result')result=await repositoryTool(name,args,signal);
+      else if(name==='read_tool_result')result=await repositoryTool(name,args,signal,id);
       else if(name==='read_file')result=await workspace({type:'workspace_read',workspace_id:cfg.workspace_id,path:args.path},signal);
       else if(name==='write_file'){
         const noteRel=extractProjectNoteRelativePath(args.path);
@@ -433,7 +433,7 @@ try{
     const answered=new Set(messages.slice(last+1).filter(m=>m.role==='toolResult').map(m=>m.toolCallId));
     const pending=call?call.content.filter(block=>block.type==='toolCall'&&controlTools.has(block.name)&&!answered.has(block.id)):[];
     for(const block of pending){
-      const reply=await controlTool(block.name,block.arguments??{});
+      const reply=await controlTool(block.name,block.arguments??{},undefined,block.id);
       const extracted=Array.isArray(reply.images)?extractToolContentBlocks(reply):extractToolContentBlocks(reply.result);
       if(reply.finish===true)finished=extracted.observation;
       await writeEvent({type:'tool',name:block.name,call_id:block.id,arguments:block.arguments,result:extracted.observation,resumed:true});

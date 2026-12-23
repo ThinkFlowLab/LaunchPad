@@ -1063,7 +1063,7 @@ test('lazy step response still repaints the same terminal task after a poll adva
 });
 
 
-test('model logs added in history mode are counted, hidden-preview requests dedupe one-to-one, and call ids must match strictly', () => {
+test('model logs added in history mode are counted, hidden-preview requests dedupe one-to-one, and only control tools allow transport-id fallback', () => {
   const page = consolePage();
   // (a) history has a role_result step + an unmatched model log: summary counts both steps.
   const baseBlock = {
@@ -1136,6 +1136,44 @@ test('model logs added in history mode are counted, hidden-preview requests dedu
   middle.listeners.toggle[0]();
   assert.equal(middle.querySelectorAll('.exec-tool').length, 2, 'one duplicated log remains after the history step is consumed');
   assert.ok(nodeText(middle.querySelector('summary')).includes('2 步'));
+
+  // (e) Control-plane tools still match one-to-one when an older transport recorded distinct mailbox and Pi ids.
+  const controlBlock = {
+    ...baseBlock,
+    run_id: 'run-control-fallback',
+    steps_summary: { steps: 1, tools: 1, commands: 0, has_error: false },
+    history_steps: [
+      { id: 'hist-control', kind: 'tool', tool: 'delegate_role', call_id: 'a'.repeat(48), transport: 'mailbox', created_at: '2026-11-24T08:00:05Z', status: 'ok', arguments: { role: 'dev', reason: 'implement' }, output: { ok: true }, input_source: 'task_history:1', output_source: 'task_history:2' },
+    ],
+  };
+  const controlLogs = [
+    { id: 'log-control', task_id: 't-call-ids', run_id: 'run-control-fallback', created_at: '2026-11-24T08:00:06Z', content: JSON.stringify({ type: 'tool', name: 'delegate_role', call_id: 'pi-control-1', arguments: { role: 'dev', reason: 'implement' }, result: { ok: true } }) },
+  ];
+  page.run(`globalThis.__controlRuns = [${JSON.stringify(controlBlock)}]; renderRoleRunTimeline({ id: 't-call-ids' }, ${JSON.stringify(controlLogs)}, __controlRuns, document.getElementById('role-runs-list'));`);
+  middle = page.$('role-runs-list').querySelector('details.role-middle-fold');
+  middle.open = true;
+  middle.listeners.toggle[0]();
+  assert.equal(middle.querySelectorAll('.exec-tool').length, 1, 'one control-plane call is one step across mailbox/Pi ids');
+  assert.ok(nodeText(middle.querySelector('summary')).includes('1 步'));
+  assert.ok(nodeText(middle.querySelector('summary')).includes('工具 1'));
+
+  // (f) With the transport fix, history and task_logs share the same Pi call id and match directly even if time drifts.
+  const sharedBlock = {
+    ...controlBlock,
+    run_id: 'run-control-shared',
+    history_steps: [
+      { ...controlBlock.history_steps[0], call_id: 'pi-control-2', created_at: '2026-11-24T08:00:05Z' },
+    ],
+  };
+  const sharedLogs = [
+    { id: 'log-shared', task_id: 't-call-ids', run_id: 'run-control-shared', created_at: '2026-11-24T08:05:00Z', content: JSON.stringify({ type: 'tool', name: 'delegate_role', call_id: 'pi-control-2', arguments: { role: 'reviewer' }, result: { ok: true } }) },
+  ];
+  page.run(`globalThis.__sharedRuns = [${JSON.stringify(sharedBlock)}]; renderRoleRunTimeline({ id: 't-call-ids' }, ${JSON.stringify(sharedLogs)}, __sharedRuns, document.getElementById('role-runs-list'));`);
+  middle = page.$('role-runs-list').querySelector('details.role-middle-fold');
+  middle.open = true;
+  middle.listeners.toggle[0]();
+  assert.equal(middle.querySelectorAll('.exec-tool').length, 1, 'equal Pi call ids match directly');
+  assert.ok(nodeText(middle.querySelector('summary')).includes('1 步'));
 });
 
 test('collapsed and expanded summaries both include log-only tool/command/model steps', async () => {
@@ -1231,4 +1269,62 @@ test('collapsed and expanded summaries both include log-only tool/command/model 
   middle = page.$('role-runs-list').querySelector('details.role-middle-fold');
   assert.equal(nodeText(middle.querySelector('summary')), toolBefore, 'tool log count stays identical after expanding');
   assert.ok(nodeText(middle).includes('WRITTEN'));
+});
+
+
+test('same-category mixed history and log steps keep one merged summary when collapsed and expanded', async () => {
+  const stepsByRun = {
+    'run-command-command': {
+      run_id: 'run-command-command', steps_loaded: true,
+      steps_summary: { steps: 2, tools: 0, commands: 2, has_error: false },
+      history_steps: [
+        { id: 'cmd-history', kind: 'tool', tool: 'run_command', call_id: 'hist-cmd-1', created_at: '2026-11-24T08:00:40Z', status: 'ok', arguments: { command: 'npm test' }, output: { content: 'tests passed' }, input_source: 'task_history:1', output_source: 'task_history:2' },
+      ],
+    },
+    'run-tool-tool': {
+      run_id: 'run-tool-tool', steps_loaded: true,
+      steps_summary: { steps: 2, tools: 2, commands: 0, has_error: false },
+      history_steps: [
+        { id: 'tool-history', kind: 'tool', tool: 'read_file', call_id: 'hist-tool-1', created_at: '2026-11-24T08:00:40Z', status: 'ok', arguments: { path: 'src/a.ts' }, output: { content: 'A' }, input_source: 'task_history:1', output_source: 'task_history:2' },
+      ],
+    },
+  };
+  const page = loadConsole(['static/app.js', 'static/views.js'], (_method, path) => {
+    const match = /^\/api\/tasks\/t-same-category\/runs\/([^/]+)\/steps$/.exec(path);
+    if (match && stepsByRun[match[1]]) return [200, stepsByRun[match[1]]];
+    return [200, {}];
+  });
+  page.run("scroller = node => node; taskMetricsCard = () => element('section','');");
+  const render = async (runId, summary, logs) => {
+    const block = {
+      run_id: runId, index_label: '1', name: 'Dev', role: 'dev', state: 'completed', verdict_badge: '已完成',
+      summary: '完成', findings: [], harness: 'pi', model: 'gpt', duration_ms: 3000,
+      run_input: { role: 'dev', purpose: null, refs: [], goal: '同类摘要' }, run_output: { summary: '完成', findings: [] },
+      steps_loaded: false, history_steps: [], steps_summary: summary,
+    };
+    page.run(`globalThis.__sameCategoryRuns = [${JSON.stringify(block)}]; renderRoleRunTimeline({ id: 't-same-category' }, ${JSON.stringify(logs)}, __sameCategoryRuns, document.getElementById('role-runs-list'));`);
+    let middle = page.$('role-runs-list').querySelector('details.role-middle-fold');
+    const before = nodeText(middle.querySelector('summary'));
+    middle.open = true;
+    middle.listeners.toggle[0]();
+    await new Promise(resolve => setTimeout(resolve, 25));
+    middle = page.$('role-runs-list').querySelector('details.role-middle-fold');
+    const after = nodeText(middle.querySelector('summary'));
+    return { middle, before, after };
+  };
+  const commandLog = [{ id: 'log-cmd-2', task_id: 't-same-category', run_id: 'run-command-command', created_at: '2026-11-24T08:00:50Z', content: JSON.stringify({ type: 'command', command: 'npm run lint', output: 'lint ok', exit_code: 0 }) }];
+  const commands = await render('run-command-command', { steps: 2, tools: 0, commands: 2, has_error: false }, commandLog);
+  assert.ok(commands.before.includes('2 步'), commands.before);
+  assert.ok(commands.before.includes('命令 2'), commands.before);
+  assert.equal(commands.after, commands.before, 'command+command collapsed and expanded summaries match');
+  assert.ok(nodeText(commands.middle).includes('npm test'));
+  assert.ok(nodeText(commands.middle).includes('npm run lint'));
+
+  const toolLog = [{ id: 'log-tool-2', task_id: 't-same-category', run_id: 'run-tool-tool', created_at: '2026-11-24T08:00:50Z', content: JSON.stringify({ type: 'tool', name: 'read_file', call_id: 'log-tool-2', arguments: { path: 'src/b.ts' }, result: { content: 'B' } }) }];
+  const tools = await render('run-tool-tool', { steps: 2, tools: 2, commands: 0, has_error: false }, toolLog);
+  assert.ok(tools.before.includes('2 步'), tools.before);
+  assert.ok(tools.before.includes('工具 2'), tools.before);
+  assert.equal(tools.after, tools.before, 'tool+tool collapsed and expanded summaries match');
+  assert.ok(nodeText(tools.middle).includes('src/a.ts'));
+  assert.ok(nodeText(tools.middle).includes('src/b.ts'));
 });

@@ -1920,6 +1920,15 @@ function mergeStepSummaries(a, b) {
 }
 
 const COMMAND_LOG_TOOLS = new Set(['run_command', 'bash', 'command', 'execute_command']);
+const CONTROL_PLANE_TOOL_NAMES = new Set([
+  'submit_acceptance', 'acceptance', 'submit_role_result', 'submit_delivery', 'nominate_delivery', 'finish_coordination',
+  'delegate_role', 'delegate_roles', 'plan_task', 'submit_report', 'post_review', 'create_pull_request', 'finish_review',
+  'push_bot_branch', 'merge_pull_request', 'submit_followup_plan', 'submit_retry_decision', 'read_task_record',
+  'read_task_history', 'read_evidence', 'read_related_artifact', 'read_tool_result', 'manage_task', 'create_task',
+  'grant_writes', 'subscribe_event', 'cancel_event_subscription', 'github_read', 'github_search', 'read_job_log',
+  'download_artifact', 'fetch_github_media', 'record_progress', 'search_project_memory', 'read_project_memory',
+  'remember_project_memory', 'submit_feedback', 'acceptance_review',
+]);
 
 function middleSummaryText(summary, durText) {
   const parts = [`${Number(summary?.steps) || 0} 步`, `工具 ${Number(summary?.tools) || 0}`, `命令 ${Number(summary?.commands) || 0}`];
@@ -2068,9 +2077,13 @@ function roleLogMatchesHistoryToolStep(value, log, step) {
   const { isCommand, name, args, callId } = roleLogToolInfo(value);
   const rawStepCallId = step.call_id ?? step.callId ?? null;
   const stepCallId = rawStepCallId !== null && rawStepCallId !== undefined && String(rawStepCallId) ? String(rawStepCallId) : null;
-  // Two real call ids are definitive: equal ids are the same call, unequal ids are different calls even when the tool
-  // and path/command match. Only fall back to name/arguments/time when at least one side has no call id.
-  if (callId && stepCallId) return callId === stepCallId;
+  // Equal call ids are always the same call. Unequal ids normally mean different calls, except for control-plane
+  // tools whose mailbox request id (history) and harness tool-call id (task_logs) came from older separate transports;
+  // those fall through to the one-to-one tool/arguments/time match below.
+  if (callId && stepCallId) {
+    if (callId === stepCallId) return true;
+    if (!(step.transport === 'mailbox' || CONTROL_PLANE_TOOL_NAMES.has(tool))) return false;
+  }
   const sameName = tool === name
     || (COMMAND_LOG_TOOLS.has(tool) && (COMMAND_LOG_TOOLS.has(name) || isCommand));
   if (!sameName) return false;

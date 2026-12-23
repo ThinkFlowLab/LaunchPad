@@ -137,6 +137,17 @@ test('transport-agnostic task tool dispatcher runs non-submission tools in paral
   tokenState = 'run_token_revoked';
   await assert.rejects(handleMailboxToolRequest(fresh, spec.redactor, { id: '6'.repeat(48), name: 'inspect_a', arguments: {}, token: fresh.token }, async () => ({})), { code: 'run_token_revoked' });
 
+  // Mailbox requests may carry the harness tool-call id separately; invalid ids are refused and valid ids reach history.
+  tokenState = 'ok';
+  await assert.rejects(handleMailboxToolRequest(fresh, spec.redactor, { id: '8'.repeat(48), call_id: 'bad id', name: 'inspect_a', arguments: {}, token: fresh.token }, async () => ({})), { code: 'model_request_invalid' });
+  const traced = createTaskToolDispatcher({ ...spec, execute: async () => ({ inspected: true }) });
+  await traced.call(traced.token, { id: '9'.repeat(48), call_id: 'pi-control-7', name: 'inspect_a', arguments: {}, transport: 'mailbox' });
+  const startedTrace = JSON.parse(copyGet(f.s, "SELECT data FROM task_history WHERE type='tool_started' ORDER BY id DESC LIMIT 1").data);
+  const observedTrace = JSON.parse(copyGet(f.s, "SELECT data FROM task_history WHERE type='tool_observation' ORDER BY id DESC LIMIT 1").data);
+  assert.equal(startedTrace.call_id, 'pi-control-7');
+  assert.equal(observedTrace.call_id, 'pi-control-7');
+  await traced.close();
+
   // Disabling the repository policy refuses tool calls immediately with repository_policy_disabled.
   tokenState = 'ok';
   await seed(f.s, "UPDATE policies SET enabled=0 WHERE repository_id='r'");

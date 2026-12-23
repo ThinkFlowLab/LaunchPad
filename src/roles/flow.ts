@@ -75,6 +75,15 @@ function clipText(value: unknown, max = 140): string | null {
 }
 
 const COMMAND_TOOL_NAMES = new Set(['run_command', 'bash', 'command', 'execute_command']);
+const CONTROL_PLANE_TOOL_NAMES = new Set([
+  'submit_acceptance', 'acceptance', 'submit_role_result', 'submit_delivery', 'nominate_delivery', 'finish_coordination',
+  'delegate_role', 'delegate_roles', 'plan_task', 'submit_report', 'post_review', 'create_pull_request', 'finish_review',
+  'push_bot_branch', 'merge_pull_request', 'submit_followup_plan', 'submit_retry_decision', 'read_task_record',
+  'read_task_history', 'read_evidence', 'read_related_artifact', 'read_tool_result', 'manage_task', 'create_task',
+  'grant_writes', 'subscribe_event', 'cancel_event_subscription', 'github_read', 'github_search', 'read_job_log',
+  'download_artifact', 'fetch_github_media', 'record_progress', 'search_project_memory', 'read_project_memory',
+  'remember_project_memory', 'submit_feedback', 'acceptance_review',
+]);
 const MODEL_TEXT_PREVIEW_CHARS = 1000;
 
 function isCommandToolName(name: unknown): boolean {
@@ -332,7 +341,13 @@ async function loadRunStepMetadata(store: Store, taskId: string): Promise<Map<st
 
 async function loadRunStepRows(store: Store, taskId: string, runId: string): Promise<Row[]> {
   const characters = () => store.pg.sql.unsafe('(' + historyBodyCharactersSql + ')');
-  return oldRows(await store.pg.sql`SELECT id,task_id,type,run_id,created_at,CASE WHEN ${characters()}<=65536 THEN data END AS data,
+  return oldRows(await store.pg.sql`SELECT id,task_id,type,run_id,created_at,
+      CASE WHEN ${characters()}<=65536
+        OR (type='role_run_event' AND starts_with(data,'{"$historyBody":') AND task_history_field(data,'type') IS NULL)
+        THEN data END AS data,
+      CASE WHEN ${characters()}>65536 AND type='role_run_event'
+        AND starts_with(data,'{"$historyBody":') AND task_history_field(data,'type') IS NULL THEN true ELSE false END AS oversize_legacy,
+      CASE WHEN ${characters()}>65536 THEN task_history_field(data,'transport') END AS oversize_transport,
       CASE WHEN ${characters()}>65536 THEN coalesce(task_history_field(data,'call_id'), task_history_field(data,'event_call_id'),
         CASE WHEN task_history_json(data) IS NOT NULL THEN coalesce(task_history_json(data)#>>'{data,call_id}',task_history_json(data)#>>'{data,callId}',task_history_json(data)#>>'{data,toolCallId}') END) END AS oversize_call_id,
       CASE WHEN ${characters()}>65536 THEN coalesce(task_history_field(data,'name'), task_history_field(data,'event_name'),
@@ -361,6 +376,179 @@ async function loadRunStepRows(store: Store, taskId: string, runId: string): Pro
     FROM task_history WHERE task_id=${taskId} AND run_id=${runId}
       AND type IN ('tool_started','tool_observation','role_run_event','model_request','role_result','delivery_nominated','manager_direct_delivery','acceptance','acceptance_evaluated')
     ORDER BY id ASC`);
+}
+
+async function loadRunStepLogs(store: Store, taskId: string, runId?: string): Promise<Row[]> {
+  return oldRows(await store.pg.sql`SELECT id,run_id,created_at,content FROM task_logs
+    WHERE task_id=${taskId} AND run_id IS NOT NULL
+      AND task_history_json(content)->>'type' IN ('tool','command','model','tool_start')
+      ${runId ? store.pg.sql`AND run_id=${runId}` : store.pg.sql``}
+    ORDER BY seq ASC`);
+}
+
+interface MergeLogStep {
+  type: 'tool' | 'model';
+  name: string;
+  callId: string | null;
+  atMs: number;
+  args: any;
+  command: string | null;
+  path: string | null;
+  content: string;
+  failed: boolean;
+  isCommand: boolean;
+}
+
+function timeMs(value: unknown): number {
+  if (value instanceof Date) return value.getTime();
+  return Date.parse(String(value ?? ''));
+}
+
+function prepareLogStepsForMerge(logRows: Row[]): MergeLogStep[] {
+  const out: MergeLogStep[] = [];
+  const byCall = new Map<string, MergeLogStep>();
+  for (const row of logRows) {
+    const value = parseJson(row.content);
+    if (!value || !['tool', 'command', 'model', 'tool_start'].includes(String(value.type))) continue;
+    const atMs = timeMs(row.created_at);
+    if (value.type === 'command') {
+      const failed = value.isError === true || value.is_error === true || value.failed === true
+        || value.status === 'failed' || value.status === 'error'
+        || (value.exit_code !== undefined && value.exit_code !== null && Number(value.exit_code) !== 0);
+      const command = String(value.command ?? '');
+      const rawCommandCallId = value.call_id ?? value.callId ?? value.toolCallId ?? null;
+      const commandCallId = rawCommandCallId !== null && rawCommandCallId !== undefined && String(rawCommandCallId) ? String(rawCommandCallId) : null;
+      out.push({ type: 'tool', name: 'run_command', callId: commandCallId, atMs, args: { command }, command, path: null, content: '', failed, isCommand: true });
+      continue;
+    }
+    if (value.type === 'model') {
+      out.push({ type: 'model', name: '', callId: null, atMs, args: null, command: null, path: null,
+        content: typeof value.content === 'string' ? value.content : '', failed: false, isCommand: false });
+      continue;
+    }
+    const rawCallId = value.call_id ?? value.callId ?? value.toolCallId ?? null;
+    const callId = rawCallId !== null && rawCallId !== undefined && String(rawCallId) ? String(rawCallId) : null;
+    const resultObj = value.result && typeof value.result === 'object' ? value.result : null;
+    const failed = value.isError === true || value.is_error === true || value.failed === true
+      || value.status === 'failed' || value.status === 'error'
+      || !!(resultObj && ((resultObj.error !== undefined && resultObj.error !== null && resultObj.error !== false)
+        || resultObj.isError === true || resultObj.failed === true || resultObj.is_error === true));
+    const args = value.arguments !== undefined ? value.arguments : value.input;
+    const argsObj = args && typeof args === 'object' ? args : {};
+    const command = typeof argsObj.command === 'string' ? argsObj.command : (typeof value.command === 'string' ? value.command : null);
+    const path = typeof argsObj.path === 'string' ? argsObj.path : (typeof value.path === 'string' ? value.path : null);
+    const parsed: MergeLogStep = {
+      type: 'tool', name: String(value.name || 'tool'), callId, atMs, args, command, path, content: '', failed, isCommand: false,
+    };
+    if (callId) {
+      const existing = byCall.get(callId);
+      if (existing) {
+        existing.name = existing.name || parsed.name;
+        if (existing.args === undefined && parsed.args !== undefined) existing.args = parsed.args;
+        if (!existing.command && parsed.command) existing.command = parsed.command;
+        if (!existing.path && parsed.path) existing.path = parsed.path;
+        if (value.phase === 'completed' || value.result !== undefined || failed) existing.atMs = atMs || existing.atMs;
+        existing.failed = existing.failed || failed;
+        continue;
+      }
+      byCall.set(callId, parsed);
+    }
+    out.push(parsed);
+  }
+  return out;
+}
+
+function isHistoryModelRequestStep(step: any): boolean {
+  return step?.kind === 'model' && step.input_missing !== true
+    && (!!step.input_source || !!step.output_source || step.input_omitted === true || step.output_omitted === true
+      || step.body_omitted === true || !!step.model);
+}
+
+/** Combines normalized history steps with only the task_log step rows not already covered by them. */
+function mergeLogStepsIntoSummary(historySteps: any[], logRows: Row[]): RunStepSummary {
+  const summary = summarizeHistorySteps(historySteps);
+  const logs = prepareLogStepsForMerge(logRows);
+  if (!logs.length) return summary;
+  const toolCandidates = historySteps.filter(step => step?.kind === 'tool').map(step => ({ step, matched: false }));
+  const modelCandidates = historySteps.filter(step => step?.kind === 'model').map(step => ({ step, matched: false, request: isHistoryModelRequestStep(step) }));
+  const normalize = (v: unknown) => String(v ?? '').replace(/\s+/g, ' ').trim();
+  const matchTool = (entry: MergeLogStep) => {
+    const logName = entry.isCommand ? 'run_command' : (entry.name || 'tool');
+    const logCommand = entry.isCommand ? (entry.command || '').trim() : (entry.command || '').trim() || null;
+    const logPath = entry.path || null;
+    for (const candidate of toolCandidates) {
+      if (candidate.matched) continue;
+      const step = candidate.step;
+      const tool = String(step.tool || '');
+      if (!tool) continue;
+      const rawStepCallId = step.call_id ?? step.callId ?? null;
+      const stepCallId = rawStepCallId !== null && rawStepCallId !== undefined && String(rawStepCallId) ? String(rawStepCallId) : null;
+      if (entry.callId && stepCallId) {
+        if (entry.callId === stepCallId) { candidate.matched = true; return true; }
+        if (!(step.transport === 'mailbox' || CONTROL_PLANE_TOOL_NAMES.has(tool))) continue;
+      }
+      const sameName = tool === logName || (isCommandToolName(tool) && (isCommandToolName(logName) || entry.isCommand));
+      if (!sameName) continue;
+      const hArgs = step.arguments && typeof step.arguments === 'object' ? step.arguments : {};
+      const hCommand = typeof hArgs.command === 'string' && hArgs.command ? hArgs.command.trim() : null;
+      if (logCommand && hCommand) {
+        if (logCommand === hCommand) { candidate.matched = true; return true; }
+        continue;
+      }
+      const hPath = typeof hArgs.path === 'string' && hArgs.path ? hArgs.path.trim() : null;
+      if (logPath && hPath) {
+        if (logPath.trim() === hPath) { candidate.matched = true; return true; }
+        continue;
+      }
+      const ht = timeMs(step.created_at);
+      if (!Number.isNaN(entry.atMs) && !Number.isNaN(ht)) {
+        if (Math.abs(entry.atMs - ht) <= (entry.callId ? 15000 : 5000)) { candidate.matched = true; return true; }
+        continue;
+      }
+      if (!logCommand && !logPath && !hCommand && !hPath) { candidate.matched = true; return true; }
+    }
+    return false;
+  };
+  const matchModel = (entry: MergeLogStep) => {
+    const text = normalize(entry.content);
+    const tryMatch = (candidate: { step: any; matched: boolean }) => {
+      if (candidate.matched) return false;
+      const step = candidate.step;
+      const hText = normalize(step.output_preview ?? (typeof step.output === 'string' ? step.output : ''));
+      const ht = timeMs(step.created_at);
+      const timeDelta = Number.isNaN(entry.atMs) || Number.isNaN(ht) ? null : Math.abs(entry.atMs - ht);
+      if (text && hText) {
+        const textMatch = text === hText || text.includes(hText) || hText.includes(text);
+        if (!textMatch) return false;
+        if (timeDelta !== null && timeDelta > 60000) return false;
+      } else if (!hText) {
+        if (timeDelta !== null && timeDelta > 60000) return false;
+      } else return false;
+      candidate.matched = true;
+      return true;
+    };
+    for (const candidate of modelCandidates) {
+      if (!candidate.request) continue;
+      if (tryMatch(candidate)) return true;
+    }
+    for (const candidate of modelCandidates) {
+      if (candidate.request) continue;
+      if (tryMatch(candidate)) return true;
+    }
+    return false;
+  };
+  for (const entry of logs) {
+    if (entry.type === 'model') {
+      if (!matchModel(entry)) summary.steps++;
+      continue;
+    }
+    if (matchTool(entry)) continue;
+    summary.steps++;
+    if (entry.isCommand || isCommandToolName(entry.name)) summary.commands++;
+    else if (entry.name) summary.tools++;
+    if (entry.failed) summary.has_error = true;
+  }
+  return summary;
 }
 
 async function loadRunSteering(store: Store, taskId: string, run: Row): Promise<Json[]> {
@@ -1065,6 +1253,98 @@ async function buildHistoryStepsForRun(
   for (const row of events) {
     if (row.type === 'tool_observation') continue;
     const data = await read(row);
+    if ((row as any).oversize_legacy) {
+      // Legacy blob headers (before role_run_event header fields existed) cannot be classified in SQL. Decode only
+      // those legacy rows here, merge oversized native tool events like current ones, and keep their bodies behind
+      // on-demand sources instead of shipping them in the response.
+      const evType = data?.type ? String(data.type) : '';
+      const evData = data?.data && typeof data.data === 'object' ? data.data : {};
+      if (evData.harness_event === 'tool' && (evType === 'tool_call' || evType === 'tool_result')) {
+        const rawCallId = evData.call_id ?? evData.callId ?? evData.toolCallId ?? null;
+        const callId = rawCallId !== null && rawCallId !== undefined && String(rawCallId) ? String(rawCallId) : null;
+        if (isNativeDuplicate(callId)) continue;
+        const name = String(evData.name ?? evData.title ?? 'tool');
+        const resultObject = evData.result && typeof evData.result === 'object' ? evData.result : null;
+        const failed = evData.isError === true || evData.is_error === true || evData.failed === true
+          || evData.status === 'failed' || evData.status === 'error'
+          || !!(resultObject && (resultObject.error !== undefined && resultObject.error !== null && resultObject.error !== false
+            || resultObject.isError === true || resultObject.failed === true || resultObject.is_error === true));
+        const isCompletion = evType === 'tool_result' || String(evData.phase ?? '') === 'completed';
+        const openForName = eventToolOpenByName.get(name) ?? [];
+        let existing: any = null;
+        if (callId && eventToolSteps.has(callId)) existing = eventToolSteps.get(callId);
+        else if (callId) existing = openForName.find(step => !step.call_id) ?? null;
+        else existing = openForName.find(step => !step.call_id) ?? null;
+        if (isCompletion) {
+          if (existing) {
+            existing.output = null;
+            existing.output_omitted = true;
+            existing.oversize = true;
+            if (allowPrivate) existing.output_source = `task_history:${row.id}`;
+            if (failed) existing.status = 'error';
+            else if (existing.status === 'running' || existing.status === 'unknown') existing.status = 'ok';
+            if (allowPrivate) existing.source_ref = existing.input_source || existing.output_source || `task_history:${row.id}`;
+            const index = openForName.indexOf(existing);
+            if (index !== -1) openForName.splice(index, 1);
+            eventToolOpenByName.set(name, openForName);
+          } else {
+            const step: any = {
+              id: `hist:${row.id}`,
+              kind: 'tool',
+              tool: name,
+              call_id: callId,
+              created_at: row.created_at,
+              status: failed ? 'error' : 'ok',
+              source_ref: allowPrivate ? `task_history:${row.id}` : null,
+              input_source: null,
+              output_source: allowPrivate ? `task_history:${row.id}` : null,
+              arguments: null,
+              output: null,
+              output_omitted: true,
+              oversize: true,
+              body_omitted: !allowPrivate,
+            };
+            if (callId) eventToolSteps.set(callId, step);
+            steps.push(step);
+          }
+        } else {
+          const step: any = {
+            id: `hist:${row.id}`,
+            kind: 'tool',
+            tool: name,
+            call_id: callId,
+            created_at: row.created_at,
+            status: failed ? 'error' : 'running',
+            source_ref: allowPrivate ? `task_history:${row.id}` : null,
+            input_source: allowPrivate ? `task_history:${row.id}` : null,
+            output_source: null,
+            arguments: null,
+            output: null,
+            input_omitted: true,
+            oversize: true,
+            body_omitted: !allowPrivate,
+          };
+          if (callId) eventToolSteps.set(callId, step);
+          openForName.push(step);
+          eventToolOpenByName.set(name, openForName);
+          steps.push(step);
+        }
+      } else {
+        steps.push({
+          id: `hist:${row.id}`,
+          kind: 'event',
+          tool: null,
+          created_at: row.created_at,
+          status: 'ok',
+          source_ref: allowPrivate ? `task_history:${row.id}` : null,
+          arguments: null,
+          output: null,
+          body_omitted: true,
+          oversize: true,
+        });
+      }
+      continue;
+    }
     if (!data) {
       // A body over 64 KiB is not shipped with the task detail: keep a placeholder step that reads it on demand.
       const callId = row.oversize_call_id ? String(row.oversize_call_id) : '';
@@ -1082,6 +1362,7 @@ async function buildHistoryStepsForRun(
           kind: 'tool',
           tool: row.oversize_name ? String(row.oversize_name) : 'tool',
           call_id: callId || null,
+          transport: row.oversize_transport ? String(row.oversize_transport) : null,
           created_at: row.created_at,
           status: !obs ? 'unknown' : obsError ? 'error' : 'ok',
           source_ref: allowPrivate ? (obs ? `task_history:${obs.row.id}` : `task_history:${row.id}`) : null,
@@ -1195,6 +1476,7 @@ async function buildHistoryStepsForRun(
         kind: 'tool',
         tool: name,
         call_id: callId,
+        transport: typeof data.transport === 'string' ? data.transport : null,
         created_at: row.created_at,
         status: !obs ? 'running' : isError ? 'error' : 'ok',
         source_ref: allowPrivate ? (obs ? `task_history:${obs.row.id}` : `task_history:${row.id}`) : null,
@@ -1372,13 +1654,18 @@ async function buildHistoryStepsForRun(
   return steps;
 }
 
-/** Builds one run's normalized execution steps, model-text previews and grouped steering records. */
-async function buildRunSteps(store: Store, repoId: string, run: Row, allowPrivate: boolean, access?: MemoryAccess): Promise<{ steps: Json[]; steering: Json[]; summary: RunStepSummary }> {
+async function buildHistoryStepsOnly(store: Store, repoId: string, run: Row, allowPrivate: boolean, access?: MemoryAccess): Promise<Json[]> {
   const taskId = String(run.task_id);
   const runId = String(run.id);
   const rows = await loadRunStepRows(store, taskId, runId);
   const previews = await modelRequestViews(store, rows, allowPrivate);
-  const steps = await buildHistoryStepsForRun(store, repoId, runId, rows, allowPrivate, access, previews);
+  return buildHistoryStepsForRun(store, repoId, runId, rows, allowPrivate, access, previews);
+}
+
+/** Builds one run's normalized execution steps, model-text previews and grouped steering records. */
+async function buildRunSteps(store: Store, repoId: string, run: Row, allowPrivate: boolean, access?: MemoryAccess): Promise<{ steps: Json[]; steering: Json[]; summary: RunStepSummary }> {
+  const taskId = String(run.task_id);
+  const steps = await buildHistoryStepsOnly(store, repoId, run, allowPrivate, access);
   const steering = allowPrivate ? await loadRunSteering(store, taskId, run) : [];
   return { steps, steering, summary: summarizeHistorySteps(steps) };
 }
@@ -1390,13 +1677,15 @@ export async function taskRunSteps(store: Store, task: Record<string, any>, runI
   if (!run) return fail(404, 'task_run_not_found');
   const allowPrivate = canReadPrivateRunEvents(access, String(task.repository_id));
   const data = await buildRunSteps(store, String(task.repository_id), run as Row, allowPrivate, access);
+  const logRows = await loadRunStepLogs(store, taskId, runId);
+  const summary = logRows.length ? mergeLogStepsIntoSummary(data.steps as any[], logRows) : data.summary;
   return {
     run_id: runId,
     role: run.role ?? null,
     steps_loaded: true,
     history_steps: data.steps,
     steering: data.steering,
-    steps_summary: data.summary,
+    steps_summary: summary,
   };
 }
 
@@ -1430,6 +1719,14 @@ export async function taskRoleTrace(store: Store, task: Record<string, any>, acc
   const { flow, blocks } = await buildTaskFlow(store, task, config, runs, snapshots, structural, origin, logCounts, (await developmentRequestIds(store, [task])).has(taskId), runStepMeta);
   const allowPrivate = canReadPrivateRunEvents(access, repoId);
   const runsById = new Map(runs.map(run => [String(run.id), run]));
+  const logRowsByRun = new Map<string, Row[]>();
+  for (const row of await loadRunStepLogs(store, taskId)) {
+    const key = String(row.run_id ?? '');
+    if (!key) continue;
+    const list = logRowsByRun.get(key) ?? [];
+    list.push(row);
+    logRowsByRun.set(key, list);
+  }
 
   const safeFindings = (items: any[]) => traceClean(items);
   const role_runs: Json[] = [];
@@ -1441,6 +1738,12 @@ export async function taskRoleTrace(store: Store, task: Record<string, any>, acc
     let stepsData: { steps: Json[]; steering: Json[]; summary: RunStepSummary } | null = null;
     if (run && run.status === 'running') stepsData = await buildRunSteps(store, repoId, run, allowPrivate, access);
     const meta = runStepMeta.get(runId);
+    const logRows = logRowsByRun.get(runId) ?? [];
+    let summary = stepsData?.summary ?? meta?.summary ?? emptyStepSummary();
+    if (logRows.length && run) {
+      const historySteps = stepsData ? stepsData.steps : await buildHistoryStepsOnly(store, repoId, run, allowPrivate, access);
+      summary = mergeLogStepsIntoSummary(historySteps as any[], logRows);
+    }
     role_runs.push({
       ...block,
       summary: block.summary ? traceClean(block.summary) : null,
@@ -1449,7 +1752,7 @@ export async function taskRoleTrace(store: Store, task: Record<string, any>, acc
       history_steps: stepsData?.steps ?? [],
       steering: stepsData?.steering ?? [],
       steps_loaded: !!stepsData,
-      steps_summary: stepsData?.summary ?? meta?.summary ?? emptyStepSummary(),
+      steps_summary: summary,
       prompt_source: meta?.prompt_source ?? null,
     });
   }

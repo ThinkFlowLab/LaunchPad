@@ -31,12 +31,18 @@ export function createToolDispatch(dir, options = {}) {
 
     const id = randomBytes(24).toString('hex');
     const reqBase = `${requestsDir}/${id}`, replyBase = `${repliesDir}/${id}`;
+    // The mailbox request id stays the generated 48-hex correlation id. When the harness has a model/tool-call id
+    // (Pi passes its SDK toolCallId), forward it separately so control-plane history rows share the task_log call_id
+    // without weakening the request-id validation.
+    const rawCallId = callOptions.callId;
+    const callId = typeof rawCallId === 'string' && /^[!-~]{1,128}$/.test(rawCallId) ? rawCallId : null;
     const payload = {
       id,
       name,
       arguments: args ?? {},
       ...(kind ? { kind } : {}),
-      ...(token ? { token } : {})
+      ...(token ? { token } : {}),
+      ...(callId ? { call_id: callId } : {})
     };
     try {
       await writeFile(reqBase + '.tmp', JSON.stringify(payload), { mode: 0o600 });

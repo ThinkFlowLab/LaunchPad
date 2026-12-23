@@ -92,7 +92,7 @@ export interface PiSession<T> {
   /** Binds the task's worktree when a file tool or command of the session finds none (#769): the choice made, or the system's. */
   ensureWorkspace?: () => Promise<{ error?: string; message?: string } & Record<string, unknown>>;
   /** Control-plane tools named in config.control_tools. The runner waits for them without a deadline. */
-  control?: (name: string, args: any, meta?: { id: string; token?: unknown }) => Promise<{ result: any; finish?: boolean; images?: ToolImageBlock[] }>;
+  control?: (name: string, args: any, meta?: { id: string; call_id?: string; token?: unknown }) => Promise<{ result: any; finish?: boolean; images?: ToolImageBlock[] }>;
   /** The session ended: turn the runner's final state, and a publication answered during it, into the run result. */
   complete: (state: any, publication: any) => T | Promise<T>;
   /** Reattach to the session already living in this workspace (native resume) instead of starting one. */
@@ -643,6 +643,7 @@ export function piAdapter<T>(session: PiSession<T>) {
 
         for (const toolRequest of state.tool_requests ?? []) {
           const id = String(toolRequest?.id ?? ''), name = String(toolRequest?.name ?? ''), args = toolRequest?.arguments, kind = toolRequest?.kind;
+          const toolCallId = typeof toolRequest?.call_id === 'string' && /^[!-~]{1,128}$/.test(toolRequest.call_id) ? toolRequest.call_id : undefined;
           startBackground('tool:' + id, async () => {
             if (!/^[a-f0-9]{48}$/.test(id)) {
               if (kind === 'pull_request' || (name === 'create_pull_request' && !(config.control_tools || []).includes(name)))
@@ -670,7 +671,7 @@ export function piAdapter<T>(session: PiSession<T>) {
             }
             if (kind === 'control' || (config.control_tools || []).includes(name)) {
               const allowed = session.control && session.offered(name) && (config.control_tools || []).includes(name) && (!finalizing || finishingNames.has(name));
-              const reply = allowed ? await abortable(session.control!(name, args, { id, token: toolRequest?.token })) : { result: { error: 'tool_not_allowed' } };
+              const reply = allowed ? await abortable(session.control!(name, args, { id, ...(toolCallId ? { call_id: toolCallId } : {}), token: toolRequest?.token })) : { result: { error: 'tool_not_allowed' } };
               const hasImages = Array.isArray(reply.images) && reply.images.length > 0;
               const payload = hasImages
                 ? {

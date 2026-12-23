@@ -11,6 +11,8 @@ import { RUNNER_TRANSFER_CHUNK_BYTES } from '../../runner/command-policy.mjs';
 
 export interface TaskToolCallInput {
   id: string;
+  /** Original harness tool-call id when the transport generated a separate mailbox request id. */
+  call_id?: string;
   name: string;
   arguments: Record<string, any>;
   transport: 'http' | 'mailbox';
@@ -75,6 +77,8 @@ export function createTaskToolDispatcher<T>(spec: AgentSpec<T>, options: TaskToo
 
   const call = (presented: unknown, input: TaskToolCallInput) => {
     const name = String(input.name ?? ''), finishCall = isFinishTool(name);
+    const historyCallId = typeof input.call_id === 'string' && /^[!-~]{1,128}$/.test(input.call_id)
+      ? input.call_id : String(input.id);
     return track((async () => {
       if (!active) throw new TaskError('harness_run_closed', 'cancelled');
       try { checkToken(presented); }
@@ -119,7 +123,7 @@ export function createTaskToolDispatcher<T>(spec: AgentSpec<T>, options: TaskToo
           if (!options.skipScreen) spec.screen?.(name, args);
           const started = await traceEvent(spec.store, String(spec.task.id), 'tool_started', {
             name,
-            call_id: String(input.id),
+            call_id: historyCallId,
             arguments: spec.redactor.clean(args),
             transport: input.transport === 'http' ? 'mcp' : 'mailbox'
           }, spec.task.trace_run_id, 'harness');
@@ -140,7 +144,7 @@ export function createTaskToolDispatcher<T>(spec: AgentSpec<T>, options: TaskToo
             observation = feedback;
           }
           const clean = spec.redactor.clean(observation ?? null);
-          await traceEvent(spec.store, String(spec.task.id), 'tool_observation', { name, call_id: String(input.id), observation: clean }, spec.task.trace_run_id, 'tool', [started]);
+          await traceEvent(spec.store, String(spec.task.id), 'tool_observation', { name, call_id: historyCallId, observation: clean }, spec.task.trace_run_id, 'tool', [started]);
           return { observation: clean, isError: !!(clean && typeof clean === 'object' && 'error' in clean && clean.error), submitted: didSubmit };
         } finally {
           submissionInFlight = null;
@@ -152,7 +156,7 @@ export function createTaskToolDispatcher<T>(spec: AgentSpec<T>, options: TaskToo
         if (!options.skipScreen) spec.screen?.(name, args);
         const started = await traceEvent(spec.store, String(spec.task.id), 'tool_started', {
           name,
-          call_id: String(input.id),
+          call_id: historyCallId,
           arguments: spec.redactor.clean(args),
           transport: input.transport === 'http' ? 'mcp' : 'mailbox'
         }, spec.task.trace_run_id, 'harness');
@@ -169,7 +173,7 @@ export function createTaskToolDispatcher<T>(spec: AgentSpec<T>, options: TaskToo
         }
         const clean = await boundedResult(spec.redactor.clean(observation ?? null),batchBytes,value=>spec.resultSession?.preserve(value,name));
         const images = spec.takeToolImages ? spec.takeToolImages(name, clean) : [];
-        await traceEvent(spec.store, String(spec.task.id), 'tool_observation', { name, call_id: String(input.id), observation: clean, ...(images.length ? { image_count: images.length } : {}) }, spec.task.trace_run_id, 'tool', [started]);
+        await traceEvent(spec.store, String(spec.task.id), 'tool_observation', { name, call_id: historyCallId, observation: clean, ...(images.length ? { image_count: images.length } : {}) }, spec.task.trace_run_id, 'tool', [started]);
         return { observation: clean, isError: !!(clean && typeof clean === 'object' && 'error' in clean && clean.error), submitted: false, ...(images.length ? { images } : {}) };
       })();
       nonFinishInFlight.add(work);
@@ -241,8 +245,10 @@ export async function handleMailboxToolRequest<T>(
   sendChunk: (chunk: { type: 'workspace_agent_tool'; request_id: string; base64: string; offset: number; final: boolean }) => Promise<{ error?: string; detail?: string }>
 ): Promise<{ delivered: boolean; observation: any; submitted: boolean }> {
   if (typeof request?.id !== 'string' || !/^[a-f0-9]{48}$/.test(request.id)) stop('model_request_invalid');
+  const rawCallId = (request as any)?.call_id;
+  if (rawCallId !== undefined && (typeof rawCallId !== 'string' || !/^[!-~]{1,128}$/.test(rawCallId))) stop('model_request_invalid');
   try {
-    const out = await dispatcher.call(request.token, { id: request.id, name: String(request.name ?? ''), arguments: request.arguments ?? {}, transport: 'mailbox' });
+    const out = await dispatcher.call(request.token, { id: request.id, ...(rawCallId ? { call_id: rawCallId } : {}), name: String(request.name ?? ''), arguments: request.arguments ?? {}, transport: 'mailbox' });
     const cleanedObservation = redactor.clean(out.observation);
     const wireReply = out.images?.length
       ? {
