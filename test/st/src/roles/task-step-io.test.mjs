@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
 import { TaskEngine } from '../../../../dist/agent/engine.js';
 
-import { seed } from '../../../fixtures/store.mjs';
-import { traceEvent } from '../../../../dist/tasks/trace.js';
+import { seed, pgStatements } from '../../../fixtures/store.mjs';
+import { traceEvent, withRunTraceScope } from '../../../../dist/tasks/trace.js';
+import { insertTaskLog } from '../../../../dist/storage/payloads.js';
 import { copyGet } from '../../../fixtures/identity-copies.mjs';
 const longOutput = 'A'.repeat(6990) + 'LONG-END';
 
@@ -717,4 +718,94 @@ test('#296: task detail summaries merge same-category log-only steps and old con
     assert.deepEqual(loaded.steps_summary, blocks.get(runId).steps_summary, `${runId} expanded and collapsed summaries agree`);
     assert.equal(loaded.history_steps.length, 1, `${runId} keeps its one normalized history step`);
   }
+});
+
+
+test('#296: >2 KiB task_logs behind content_ref still match compact history steps for both detail and loaded summaries', async t => {
+  const { admin, h } = await fixture(t);
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,phase,created_at,updated_at) VALUES('t-large-log','101','development.issue','completed','#296 large task logs','done','2026-12-03T08:00:00Z','2026-12-03T08:10:00Z')");
+  await seed(h.store, "INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,ended_at,status,context_snapshot,config_snapshot,role,harness) VALUES('run-large-log','t-large-log','execution',1,1,'2026-12-03T08:00:05Z','2026-12-03T08:05:00Z','succeeded','{}','{}','dev','pi')");
+  const largeText = 'LARGE-MODEL-' + 'A'.repeat(3000) + '-END';
+  await traceEvent(h.store, 't-large-log', 'role_run_event', { type: 'message', data: { text: largeText } }, 'run-large-log', 'harness', [], new Date('2026-12-03T08:01:00Z'));
+  const taskRow = copyGet(h.store, "SELECT * FROM tasks WHERE id='t-large-log'");
+  await withRunTraceScope('t-large-log', 'run-large-log', 'dev', () => insertTaskLog(
+    h.store, taskRow, JSON.stringify({ type: 'model', content: largeText }), '2026-12-03T08:01:00Z', 'log-large-model',
+  ));
+  const [modelRow] = await h.store.pg.sql`SELECT content, content_ref FROM task_logs WHERE id='log-large-model'`;
+  assert.ok(modelRow.content_ref, 'the large model log is stored behind content_ref');
+  assert.ok(!String(modelRow.content).includes('LARGE-MODEL-'), 'the SQL header drops the long model text');
+
+  const longPath = 'src/' + 'p'.repeat(300) + '.ts';
+  await h.store.pg.sql`INSERT INTO task_history(task_id,type,data,created_at,run_id,actor) VALUES
+    ('t-large-log','tool_started',${JSON.stringify({ name: 'read_file', call_id: 'hist-big-path', transport: 'mailbox', arguments: { path: longPath } })},'2026-12-03T08:02:00Z','run-large-log','harness'),
+    ('t-large-log','tool_observation',${JSON.stringify({ call_id: 'hist-big-path', observation: { data: { content: 'ok' } } })},'2026-12-03T08:02:01Z','run-large-log','harness')`;
+  await withRunTraceScope('t-large-log', 'run-large-log', 'dev', () => insertTaskLog(
+    h.store, taskRow, JSON.stringify({ type: 'tool', name: 'read_file', call_id: 'pi-big-path', arguments: { path: longPath }, result: { content: 'R'.repeat(3000) } }),
+    '2026-12-03T08:02:02Z', 'log-large-tool',
+  ));
+  const [toolRow] = await h.store.pg.sql`SELECT content, content_ref FROM task_logs WHERE id='log-large-tool'`;
+  assert.ok(toolRow.content_ref);
+  assert.ok(!String(toolRow.content).includes(longPath), 'the SQL header drops the long tool path');
+
+  const expected = { steps: 2, tools: 1, commands: 0, has_error: false };
+  const detail = await admin('/api/tasks/t-large-log');
+  assert.equal(detail.status, 200);
+  const block = detail.value.role_runs.find(item => item.run_id === 'run-large-log');
+  assert.deepEqual(block.steps_summary, expected, 'large model/tool logs do not inflate the detail summary');
+  const loaded = await runSteps(admin, 't-large-log', 'run-large-log');
+  assert.deepEqual(loaded.steps_summary, block.steps_summary, 'loaded summary matches the detail summary');
+  assert.equal(loaded.history_steps.length, 2);
+});
+
+test('#296: legacy task_logs with NULL run_id follow the same run-time attribution in detail and loaded summaries', async t => {
+  const { admin, h } = await fixture(t);
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,phase,created_at,updated_at) VALUES('t-null-run','101','development.issue','completed','#296 legacy null run log','done','2026-12-04T08:00:00Z','2026-12-04T08:10:00Z')");
+  await seed(h.store, "INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,ended_at,status,context_snapshot,config_snapshot,role,harness) VALUES('run-null','t-null-run','execution',1,1,'2026-12-04T08:00:05Z','2026-12-04T08:05:00Z','succeeded','{}','{}','dev','pi')");
+  await h.store.pg.sql`INSERT INTO task_history(task_id,type,data,created_at,run_id,actor) VALUES
+    ('t-null-run','tool_started',${JSON.stringify({ name: 'run_command', call_id: 'hist-null-cmd', arguments: { command: 'npm test' } })},'2026-12-04T08:01:00Z','run-null','harness'),
+    ('t-null-run','tool_observation',${JSON.stringify({ call_id: 'hist-null-cmd', observation: { data: { content: 'tests passed' } } })},'2026-12-04T08:01:01Z','run-null','harness')`;
+  const taskRow = copyGet(h.store, "SELECT * FROM tasks WHERE id='t-null-run'");
+  await insertTaskLog(h.store, taskRow, JSON.stringify({ type: 'command', command: 'npm run lint', output: 'lint ok', exit_code: 0 }), '2026-12-04T08:01:30Z', 'log-null-run');
+  const [legacyRow] = await h.store.pg.sql`SELECT run_id FROM task_logs WHERE id='log-null-run'`;
+  assert.equal(legacyRow.run_id, null, 'the legacy task log has no run_id');
+
+  const expected = { steps: 2, tools: 0, commands: 2, has_error: false };
+  const detail = await admin('/api/tasks/t-null-run');
+  assert.equal(detail.status, 200);
+  const block = detail.value.role_runs.find(item => item.run_id === 'run-null');
+  assert.deepEqual(block.steps_summary, expected, 'detail summary includes a legacy NULL-run_id log assigned by run time span');
+  const loaded = await runSteps(admin, 't-null-run', 'run-null');
+  assert.deepEqual(loaded.steps_summary, block.steps_summary, 'loaded summary uses the same attribution');
+});
+
+test('#296: task detail builds compact summaries for many completed runs without per-run history queries or model snapshots', async t => {
+  const { admin, h } = await fixture(t);
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,phase,created_at,updated_at) VALUES('t-perf','101','development.issue','completed','#296 detail summary budget','done','2026-12-05T08:00:00Z','2026-12-05T08:20:00Z')");
+  for (let i = 0; i < 8; i++) {
+    const runId = `run-perf-${i}`;
+    const started = `2026-12-05T08:0${i}:05Z`;
+    const ended = `2026-12-05T08:0${i}:50Z`;
+    const at = `2026-12-05T08:0${i}:20Z`;
+    const logAt = `2026-12-05T08:0${i}:25Z`;
+    await seed(h.store, "INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,ended_at,status,context_snapshot,config_snapshot,role,harness) VALUES(?,'t-perf','execution',1,1,?,?,?,'{}','{}','dev','pi')", runId, started, ended, 'succeeded');
+    await h.store.pg.sql`INSERT INTO task_history(task_id,type,data,created_at,run_id,actor) VALUES
+      ('t-perf','model_request',${JSON.stringify({ request_id: `req-perf-${i}`, state: 'received', http_status: 200, request_source: `model_requests:req-perf-${i}:request`, response_source: `model_requests:req-perf-${i}:response` })},${at},${runId},'framework')`;
+    await h.store.pg.sql`INSERT INTO task_logs(id,task_id,repository_id,run_id,content,created_at) VALUES
+      (${`log-perf-${i}`},'t-perf','101',${runId},${JSON.stringify({ type: 'model', content: `MODEL-TEXT-${i}` })},${logAt})`;
+  }
+  const { result: detail, seen } = await pgStatements(h.store, () => admin('/api/tasks/t-perf'));
+  assert.equal(detail.status, 200);
+  for (let i = 0; i < 8; i++) {
+    const block = detail.value.role_runs.find(item => item.run_id === `run-perf-${i}`);
+    assert.ok(block, `run-perf-${i}`);
+    assert.deepEqual(block.steps_summary, { steps: 1, tools: 0, commands: 0, has_error: false }, `run-perf-${i} summary keeps one model step`);
+    assert.equal(block.steps_loaded, false);
+  }
+  const modelSnapshotQueries = seen.filter(statement => /response_snapshot\s*,\s*response_ref\s+FROM\s+model_requests/i.test(statement));
+  assert.equal(modelSnapshotQueries.length, 0, 'detail summary never reads model response snapshots for completed runs');
+  assert.ok(seen.filter(statement => /\bFROM\s+model_requests\b/i.test(statement)).length <= 1, 'only the task-level metrics aggregate may touch model_requests');
+  const perRunHistoryQueries = seen.filter(statement => /FROM\s+task_history\s+WHERE\s+task_id=\$\d+\s+AND\s+run_id=\$\d+/i.test(statement));
+  assert.equal(perRunHistoryQueries.length, 0, 'detail summary does not run per-run task_history queries');
+  const historyQueries = seen.filter(statement => /\bFROM\s+task_history\b/i.test(statement));
+  assert.ok(historyQueries.length <= 9, `detail summary keeps history queries constant, saw ${historyQueries.length}`);
 });

@@ -1328,3 +1328,43 @@ test('same-category mixed history and log steps keep one merged summary when col
   assert.ok(nodeText(tools.middle).includes('src/a.ts'));
   assert.ok(nodeText(tools.middle).includes('src/b.ts'));
 });
+
+test('legacy task logs with NULL run_id use run-time attribution so collapsed and expanded summaries stay equal', async () => {
+  const stepsByRun = {
+    'run-legacy-null': {
+      run_id: 'run-legacy-null', steps_loaded: true,
+      steps_summary: { steps: 2, tools: 0, commands: 2, has_error: false },
+      history_steps: [
+        { id: 'legacy-hist-cmd', kind: 'tool', tool: 'run_command', call_id: 'legacy-hist-1', created_at: '2026-11-24T08:01:00Z', status: 'ok', arguments: { command: 'npm test' }, output: { content: 'tests passed' }, input_source: 'task_history:1', output_source: 'task_history:2' },
+      ],
+    },
+  };
+  const page = loadConsole(['static/app.js', 'static/views.js'], (_method, path) => {
+    const match = /^\/api\/tasks\/t-legacy-null\/runs\/([^/]+)\/steps$/.exec(path);
+    if (match && stepsByRun[match[1]]) return [200, stepsByRun[match[1]]];
+    return [200, {}];
+  });
+  page.run("scroller = node => node; taskMetricsCard = () => element('section','');");
+  const block = {
+    run_id: 'run-legacy-null', index_label: '1', name: 'Dev', role: 'dev', state: 'completed', verdict_badge: '已完成',
+    started_at: '2026-11-24T08:00:00Z', ended_at: '2026-11-24T08:05:00Z',
+    summary: '完成', findings: [], harness: 'pi', model: 'gpt', duration_ms: 3000,
+    run_input: { role: 'dev', purpose: null, refs: [], goal: 'legacy 日志摘要' }, run_output: { summary: '完成', findings: [] },
+    steps_loaded: false, history_steps: [], steps_summary: { steps: 2, tools: 0, commands: 2, has_error: false },
+  };
+  const logs = [
+    { id: 'legacy-null-cmd', task_id: 't-legacy-null', run_id: null, created_at: '2026-11-24T08:01:30Z', content: JSON.stringify({ type: 'command', command: 'npm run lint', output: 'lint ok', exit_code: 0 }) },
+  ];
+  page.run(`globalThis.__legacyNullRuns = [${JSON.stringify(block)}]; renderRoleRunTimeline({ id: 't-legacy-null' }, ${JSON.stringify(logs)}, __legacyNullRuns, document.getElementById('role-runs-list'));`);
+  let middle = page.$('role-runs-list').querySelector('details.role-middle-fold');
+  const before = nodeText(middle.querySelector('summary'));
+  assert.ok(before.includes('2 步'), before);
+  assert.ok(before.includes('命令 2'), before);
+  middle.open = true;
+  middle.listeners.toggle[0]();
+  await new Promise(resolve => setTimeout(resolve, 25));
+  middle = page.$('role-runs-list').querySelector('details.role-middle-fold');
+  assert.equal(nodeText(middle.querySelector('summary')), before, 'legacy NULL-run_id log is counted identically before and after expanding');
+  assert.ok(nodeText(middle).includes('npm test'));
+  assert.ok(nodeText(middle).includes('npm run lint'));
+});

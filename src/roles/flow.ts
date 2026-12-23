@@ -149,11 +149,6 @@ interface RunStepSummary {
   has_error: boolean;
 }
 
-interface RunStepMeta {
-  summary: RunStepSummary;
-  prompt_source: string | null;
-}
-
 function emptyStepSummary(): RunStepSummary {
   return { steps: 0, tools: 0, commands: 0, has_error: false };
 }
@@ -203,138 +198,285 @@ async function modelRequestViews(store: Store, rows: Row[], allowPrivate: boolea
   return views;
 }
 
-async function loadRunStepMetadata(store: Store, taskId: string): Promise<Map<string, RunStepMeta>> {
+interface CompactHistoryStep {
+  kind: 'tool' | 'model' | 'event';
+  tool?: string | null;
+  call_id?: string | null;
+  transport?: string | null;
+  arguments?: { command?: string; path?: string } | null;
+  created_at?: unknown;
+  status?: string;
+}
+
+interface RunStepMeta {
+  summary: RunStepSummary;
+  prompt_source: string | null;
+  steps: CompactHistoryStep[];
+}
+
+function isTrueFlag(value: unknown): boolean {
+  return value === true || value === 1 || value === '1' || value === 'true' || value === 't';
+}
+
+function compactArgs(command: unknown, path: unknown): { command?: string; path?: string } | null {
+  const args: { command?: string; path?: string } = {};
+  if (typeof command === 'string' && command) args.command = command;
+  if (typeof path === 'string' && path) args.path = path;
+  return Object.keys(args).length ? args : null;
+}
+
+/**
+ * Compact, per-run history step descriptors for the detail summary and task_logs dedupe. This is one grouped metadata
+ * query over task_history: it reads only small classifier fields (never bodies over 64 KiB), opens legacy blob headers
+ * only when their old format has no classifier fields, and never reads model response snapshots. Expanded /steps still
+ * builds full history steps with previews on demand.
+ */
+async function loadRunStepMetadata(store: Store, taskId: string, onlyRunId?: string): Promise<Map<string, RunStepMeta>> {
   const characters = () => store.pg.sql.unsafe('(' + historyBodyCharactersSql + ')');
-  // The summary is computed from the same normalized step rules as buildHistoryStepsForRun: lifecycle events such as
-  // run_started/tool_result/ended are not steps, native tool rows suppress duplicate harness tool events with the same
-  // call id, Pi native start/completion pairs merge into one step, and a blob header keeps the fields needed to
-  // classify a role_run_event without opening its body. Older blob headers without those fields still count one step.
-  const rows = oldRows(await store.pg.sql`WITH rows AS (
-      SELECT id,run_id,type,
-        ${characters()} AS body_characters,
-        CASE WHEN type='tool_started' THEN task_history_field(data,'name') END AS tool_name,
-        CASE WHEN type='tool_started' THEN task_history_field(data,'call_id') END AS tool_call_id,
-        CASE WHEN type='tool_observation' THEN task_history_field(data,'observation_error') END AS observation_error,
-        CASE WHEN type='model_request' THEN task_history_field(data,'state') END AS model_state,
-        CASE WHEN type='model_request' THEN task_history_field(data,'request_source') END AS request_source,
-        CASE WHEN type='model_request' THEN task_history_field(data,'request_id') END AS request_id,
-        CASE WHEN type='model_request' OR type='role_run_event' THEN task_history_field(data,'type') END AS event_type,
-        CASE WHEN type='role_run_event' THEN
-          CASE WHEN starts_with(data,'{"$historyBody":') THEN task_history_field(data,'event_harness_event')
-               WHEN task_history_json(data) IS NOT NULL THEN task_history_json(data)#>>'{data,harness_event}' END
-        END AS event_harness_event,
-        CASE WHEN type='role_run_event' THEN
-          CASE WHEN starts_with(data,'{"$historyBody":') THEN task_history_field(data,'event_name')
-               WHEN task_history_json(data) IS NOT NULL THEN coalesce(task_history_json(data)#>>'{data,name}',task_history_json(data)#>>'{data,title}') END
-        END AS event_name,
-        CASE WHEN type='role_run_event' THEN
-          CASE WHEN starts_with(data,'{"$historyBody":') THEN task_history_field(data,'event_call_id')
-               WHEN task_history_json(data) IS NOT NULL THEN coalesce(task_history_json(data)#>>'{data,call_id}',task_history_json(data)#>>'{data,callId}',task_history_json(data)#>>'{data,toolCallId}') END
-        END AS event_call_id,
-        CASE WHEN type='role_run_event' THEN
-          CASE WHEN starts_with(data,'{"$historyBody":') THEN coalesce(task_history_field(data,'event_is_error'),'false')
-               WHEN task_history_json(data) IS NOT NULL THEN CASE WHEN task_history_json(data)#>>'{data,isError}'='true'
-                 OR task_history_json(data)#>>'{data,is_error}'='true' OR task_history_json(data)#>>'{data,failed}'='true'
-                 OR task_history_json(data)#>>'{data,status}' IN ('failed','error')
-                 OR (jsonb_typeof(task_history_json(data)#>'{data,result}')='object' AND (
-                   coalesce(task_history_json(data)#>>'{data,result,error}','') NOT IN ('','false','null')
-                   OR task_history_json(data)#>>'{data,result,isError}'='true'
-                   OR task_history_json(data)#>>'{data,result,is_error}'='true'
-                   OR task_history_json(data)#>>'{data,result,failed}'='true'))
-                 THEN 'true' ELSE 'false' END
-               ELSE 'false' END
-        END AS event_is_error,
-        CASE WHEN type='role_run_event' THEN
-          CASE WHEN starts_with(data,'{"$historyBody":') THEN task_history_field(data,'event_status')
-               WHEN task_history_json(data) IS NOT NULL THEN task_history_json(data)#>>'{data,status}' END
-        END AS event_status,
-        CASE WHEN type='role_run_event' THEN
-          CASE WHEN starts_with(data,'{"$historyBody":') THEN task_history_field(data,'event_has_text') IS NOT NULL
-               WHEN task_history_json(data) IS NOT NULL THEN length(btrim(coalesce(task_history_json(data)#>>'{data,text}','')))>0
-               ELSE false END
-        END AS event_has_text,
-        CASE WHEN type='role_run_event' AND starts_with(data,'{"$historyBody":') AND task_history_field(data,'type') IS NULL THEN true ELSE false END AS legacy_event_header,
-        CASE WHEN type='tool_started' AND ${characters()}<=65536 AND task_history_json(data) IS NOT NULL THEN true ELSE false END AS native_tool,
-        CASE WHEN starts_with(data,'{"$historyBody":') THEN true ELSE task_history_json(data) IS NOT NULL END AS valid_json,
-        CASE WHEN type='model_request' THEN coalesce(nullif(task_history_field(data,'request_source'),''),
-          CASE WHEN task_history_field(data,'request_id') IS NOT NULL THEN 'model_requests:'||task_history_field(data,'request_id')||':request' END) END AS prompt_source
-      FROM task_history WHERE task_id=${taskId} AND run_id IS NOT NULL
-        AND type IN ('tool_started','tool_observation','role_run_event','model_request','role_result','delivery_nominated','manager_direct_delivery','acceptance','acceptance_evaluated')
-    ), flags AS (
-      SELECT run_id,bool_or(native_tool) AS has_native_tools FROM rows GROUP BY run_id
-    ), native_calls AS (
-      SELECT DISTINCT run_id,tool_call_id FROM rows WHERE type='tool_started' AND tool_call_id IS NOT NULL
-    ), classified AS (
-      SELECT r.*,
-        (r.valid_json AND r.event_type='tool_call' AND r.event_harness_event='tool'
-          AND NOT EXISTS (SELECT 1 FROM native_calls n WHERE n.run_id=r.run_id AND n.tool_call_id=r.event_call_id)
-          AND (r.event_call_id IS NOT NULL OR NOT f.has_native_tools)) AS role_tool_start,
-        (r.valid_json AND r.event_type='tool_result' AND r.event_harness_event='tool'
-          AND NOT EXISTS (SELECT 1 FROM native_calls n WHERE n.run_id=r.run_id AND n.tool_call_id=r.event_call_id)
-          AND (r.event_call_id IS NOT NULL OR NOT f.has_native_tools)) AS role_tool_completion,
-        (r.type='role_run_event' AND NOT (
-          r.valid_json AND r.event_harness_event='tool' AND r.event_type IN ('tool_call','tool_result')
-        ) AND (
-          r.body_characters>65536
-          OR (r.body_characters<=65536 AND NOT r.valid_json)
-          OR r.legacy_event_header
-          OR (r.body_characters<=65536 AND r.valid_json AND r.event_type='message' AND r.event_has_text)
-        )) AS role_other_event
-      FROM rows r JOIN flags f USING (run_id)
-    ), scored AS (
-      SELECT c.*,
-        (c.role_tool_completion AND c.event_call_id IS NOT NULL AND NOT EXISTS (
-          SELECT 1 FROM classified s WHERE s.run_id=c.run_id AND s.role_tool_start AND s.event_call_id=c.event_call_id
-        )) AS role_tool_orphan
-      FROM classified c
-    )
-    SELECT s.run_id,
-      count(*) FILTER (WHERE s.type='tool_started')::int AS tool_steps,
-      count(*) FILTER (WHERE s.type='tool_started' AND lower(coalesce(s.tool_name,'')) IN ('run_command','bash','command','execute_command'))::int AS command_steps,
-      bool_or(s.type='tool_observation' AND coalesce(s.observation_error,'')='true') AS observation_error,
-      count(*) FILTER (WHERE s.type='model_request')::int AS model_steps,
-      bool_or(s.type='model_request' AND coalesce(s.model_state,'') IN ('http_error','transport_error','invalid_response','guard_failed','interrupted')) AS model_error,
-      count(*) FILTER (WHERE s.type IN ('role_result','delivery_nominated','manager_direct_delivery','acceptance','acceptance_evaluated'))::int AS protocol_steps,
-      count(*) FILTER (WHERE s.type='role_run_event' AND (s.role_other_event OR s.role_tool_start OR s.role_tool_orphan))::int AS role_event_steps,
-      count(*) FILTER (WHERE s.type='role_run_event' AND (s.role_tool_start OR s.role_tool_orphan))::int AS role_event_tool_steps,
-      count(*) FILTER (WHERE s.type='role_run_event' AND (s.role_tool_start OR s.role_tool_orphan)
-        AND lower(coalesce(s.event_name,'')) IN ('run_command','bash','command','execute_command'))::int AS role_event_command_steps,
-      bool_or(s.type='role_run_event' AND (s.role_tool_start OR s.role_tool_completion) AND s.event_is_error='true') AS role_event_error,
-      (array_agg(s.prompt_source ORDER BY s.id) FILTER (WHERE s.type='model_request' AND s.prompt_source IS NOT NULL))[1] AS prompt_source
-    FROM scored s
-    GROUP BY s.run_id`);
-  const meta = new Map<string, RunStepMeta>();
+  const header = store.pg.sql.unsafe("starts_with(data,'{\"$historyBody\":')");
+  const legacy = store.pg.sql.unsafe("(type='role_run_event' AND starts_with(data,'{\"$historyBody\":') AND task_history_field(data,'type') IS NULL)");
+  const runFilter = onlyRunId ? store.pg.sql`AND run_id=${onlyRunId}` : store.pg.sql``;
+  const rows = oldRows(await store.pg.sql`SELECT id,run_id,type,created_at,
+      ${characters()} AS body_characters,
+      ${legacy} AS legacy_header,
+      CASE WHEN ${legacy} THEN data END AS legacy_data,
+      CASE WHEN type='tool_started' THEN task_history_field(data,'name') END AS tool_name,
+      CASE WHEN type='tool_started' THEN task_history_field(data,'call_id') END AS tool_call_id,
+      CASE WHEN type='tool_started' THEN task_history_field(data,'transport') END AS tool_transport,
+      CASE WHEN type='tool_started' AND ${characters()}<=65536 AND task_history_json(data) IS NOT NULL
+        THEN task_history_json(data)#>>'{arguments,command}' END AS tool_command,
+      CASE WHEN type='tool_started' AND ${characters()}<=65536 AND task_history_json(data) IS NOT NULL
+        THEN task_history_json(data)#>>'{arguments,path}' END AS tool_path,
+      CASE WHEN type='tool_observation' THEN task_history_field(data,'call_id') END AS observation_call_id,
+      CASE WHEN type='tool_observation' THEN task_history_field(data,'observation_error') END AS observation_error,
+      CASE WHEN type='model_request' THEN task_history_field(data,'state') END AS model_state,
+      CASE WHEN type='model_request' THEN task_history_field(data,'request_source') END AS request_source,
+      CASE WHEN type='model_request' THEN task_history_field(data,'request_id') END AS request_id,
+      CASE WHEN type='model_request' OR type='role_run_event' THEN task_history_field(data,'type') END AS event_type,
+      CASE WHEN type='role_run_event' THEN
+        CASE WHEN ${header} THEN task_history_field(data,'event_harness_event')
+             WHEN task_history_json(data) IS NOT NULL THEN task_history_json(data)#>>'{data,harness_event}' END
+      END AS event_harness_event,
+      CASE WHEN type='role_run_event' THEN
+        CASE WHEN ${header} THEN task_history_field(data,'event_name')
+             WHEN task_history_json(data) IS NOT NULL THEN coalesce(task_history_json(data)#>>'{data,name}',task_history_json(data)#>>'{data,title}') END
+      END AS event_name,
+      CASE WHEN type='role_run_event' THEN
+        CASE WHEN ${header} THEN task_history_field(data,'event_call_id')
+             WHEN task_history_json(data) IS NOT NULL THEN coalesce(task_history_json(data)#>>'{data,call_id}',task_history_json(data)#>>'{data,callId}',task_history_json(data)#>>'{data,toolCallId}') END
+      END AS event_call_id,
+      CASE WHEN type='role_run_event' THEN
+        CASE WHEN ${header} THEN coalesce(task_history_field(data,'event_is_error'),'false')
+             WHEN task_history_json(data) IS NOT NULL THEN CASE WHEN task_history_json(data)#>>'{data,isError}'='true'
+               OR task_history_json(data)#>>'{data,is_error}'='true' OR task_history_json(data)#>>'{data,failed}'='true'
+               OR task_history_json(data)#>>'{data,status}' IN ('failed','error')
+               OR (jsonb_typeof(task_history_json(data)#>'{data,result}')='object' AND (
+                 coalesce(task_history_json(data)#>>'{data,result,error}','') NOT IN ('','false','null')
+                 OR task_history_json(data)#>>'{data,result,isError}'='true'
+                 OR task_history_json(data)#>>'{data,result,is_error}'='true'
+                 OR task_history_json(data)#>>'{data,result,failed}'='true'))
+               THEN 'true' ELSE 'false' END
+             ELSE 'false' END
+      END AS event_is_error,
+      CASE WHEN type='role_run_event' THEN
+        CASE WHEN ${header} THEN task_history_field(data,'event_status')
+             WHEN task_history_json(data) IS NOT NULL THEN task_history_json(data)#>>'{data,status}' END
+      END AS event_status,
+      CASE WHEN type='role_run_event' THEN
+        CASE WHEN ${header} THEN task_history_field(data,'event_has_text') IS NOT NULL
+             WHEN task_history_json(data) IS NOT NULL THEN length(btrim(coalesce(task_history_json(data)#>>'{data,text}','')))>0
+             ELSE false END
+      END AS event_has_text,
+      CASE WHEN type='role_run_event' THEN
+        CASE WHEN ${header} THEN NULL
+             WHEN task_history_json(data) IS NOT NULL THEN task_history_json(data)#>>'{data,phase}' END
+      END AS event_phase,
+      CASE WHEN type='role_run_event' AND NOT ${header} AND ${characters()}<=65536 AND task_history_json(data) IS NOT NULL THEN
+        coalesce(task_history_json(data)#>>'{data,arguments,command}', task_history_json(data)#>>'{data,input,command}',
+          task_history_json(data)#>>'{data,rawInput,command}', task_history_json(data)#>>'{data,command}')
+      END AS event_command,
+      CASE WHEN type='role_run_event' AND NOT ${header} AND ${characters()}<=65536 AND task_history_json(data) IS NOT NULL THEN
+        coalesce(task_history_json(data)#>>'{data,arguments,path}', task_history_json(data)#>>'{data,input,path}',
+          task_history_json(data)#>>'{data,rawInput,path}', task_history_json(data)#>>'{data,path}')
+      END AS event_path,
+      CASE WHEN ${header} THEN true ELSE task_history_json(data) IS NOT NULL END AS valid_json
+    FROM task_history WHERE task_id=${taskId} AND run_id IS NOT NULL ${runFilter}
+      AND type IN ('tool_started','tool_observation','role_run_event','model_request','role_result','delivery_nominated','manager_direct_delivery','acceptance','acceptance_evaluated')
+    ORDER BY id ASC`);
+
+  const byRun = new Map<string, Row[]>();
   for (const row of rows) {
-    const toolSteps = Number(row.tool_steps) || 0;
-    const commandSteps = Number(row.command_steps) || 0;
-    const roleEventSteps = Number(row.role_event_steps) || 0;
-    const roleEventCommands = Number(row.role_event_command_steps) || 0;
-    const roleEventTools = Number(row.role_event_tool_steps) || 0;
-    const tools = (toolSteps - commandSteps) + (roleEventTools - roleEventCommands);
-    meta.set(String(row.run_id), {
-      summary: {
-        steps: toolSteps + roleEventSteps + (Number(row.model_steps) || 0) + (Number(row.protocol_steps) || 0),
-        tools: Math.max(0, tools),
-        commands: commandSteps + roleEventCommands,
-        has_error: Boolean(row.observation_error || row.model_error || row.role_event_error),
-      },
-      prompt_source: typeof row.prompt_source === 'string' && row.prompt_source ? row.prompt_source : null,
-    });
+    const runId = String(row.run_id ?? '');
+    if (!runId) continue;
+    const list = byRun.get(runId) ?? [];
+    list.push(row);
+    byRun.set(runId, list);
   }
-  // Blob rows written before role_run_event headers carried classifier fields cannot be classified in SQL. Recompute
-  // those rare runs with the same normalized step builder as /steps so the collapsed summary cannot drift from the
-  // expanded list (including tool/command counts and error state).
-  const legacyRuns = oldRows(await store.pg.sql`SELECT DISTINCT run_id FROM task_history
-    WHERE task_id=${taskId} AND run_id IS NOT NULL AND type='role_run_event'
-      AND starts_with(data,'{"$historyBody":') AND task_history_field(data,'type') IS NULL`);
-  for (const row of legacyRuns) {
-    const runId = String(row.run_id);
-    const runRows = await loadRunStepRows(store, taskId, runId);
-    const steps = await buildHistoryStepsForRun(store, '', runId, runRows, true, undefined, new Map());
-    meta.set(runId, {
-      summary: summarizeHistorySteps(steps),
-      prompt_source: meta.get(runId)?.prompt_source ?? null,
-    });
+  const meta = new Map<string, RunStepMeta>();
+  for (const [runId, runRows] of byRun) {
+    const steps: CompactHistoryStep[] = [];
+    const obsError = new Map<string, boolean>();
+    let anyObservationError = false;
+    for (const row of runRows) {
+      if (row.type !== 'tool_observation') continue;
+      const callId = row.observation_call_id != null && String(row.observation_call_id) ? String(row.observation_call_id) : null;
+      const error = isTrueFlag(row.observation_error);
+      if (error) anyObservationError = true;
+      if (callId) obsError.set(callId, error);
+    }
+    const toolStartRows = runRows.filter(row => row.type === 'tool_started');
+    const hasNativeTools = toolStartRows.some(row => Number(row.body_characters) <= 65536 && isTrueFlag(row.valid_json));
+    const nativeCallIds = new Set<string>();
+    for (const row of toolStartRows) {
+      const callId = row.tool_call_id != null && String(row.tool_call_id) ? String(row.tool_call_id) : '';
+      if (callId) nativeCallIds.add(callId);
+    }
+    const isNativeDuplicate = (callId: string | null) => callId ? nativeCallIds.has(callId) : hasNativeTools;
+    const eventToolSteps = new Map<string, CompactHistoryStep>();
+    const eventToolOpenByName = new Map<string, CompactHistoryStep[]>();
+
+    for (const row of runRows) {
+      const type = String(row.type ?? '');
+      if (type === 'tool_observation') continue;
+      if (type === 'tool_started') {
+        const bodyCharacters = Number(row.body_characters) || 0;
+        const rawCallId = row.tool_call_id != null && String(row.tool_call_id) ? String(row.tool_call_id) : '';
+        const callId = rawCallId || (bodyCharacters <= 65536 ? String(row.id) : '');
+        const tool = String(row.tool_name || 'tool');
+        const error = !!(callId && obsError.get(callId));
+        steps.push({
+          kind: 'tool', tool, call_id: callId || null,
+          transport: row.tool_transport != null && String(row.tool_transport) ? String(row.tool_transport) : null,
+          arguments: compactArgs(row.tool_command, row.tool_path), created_at: row.created_at,
+          status: error ? 'error' : 'ok',
+        });
+        continue;
+      }
+      if (type === 'model_request') {
+        steps.push({ kind: 'model', tool: null, call_id: null, arguments: null, created_at: row.created_at,
+          status: modelRequestStepStatus(String(row.model_state ?? '')) });
+        continue;
+      }
+      if (type === 'role_result' || type === 'delivery_nominated' || type === 'manager_direct_delivery'
+        || type === 'acceptance' || type === 'acceptance_evaluated') {
+        steps.push({ kind: 'event', tool: null, arguments: null, created_at: row.created_at, status: 'ok' });
+        continue;
+      }
+      if (type !== 'role_run_event') continue;
+
+      let evType = row.event_type != null ? String(row.event_type) : '';
+      let evHarness = row.event_harness_event != null ? String(row.event_harness_event) : '';
+      let evName = row.event_name != null ? String(row.event_name) : '';
+      let callId = row.event_call_id != null && String(row.event_call_id) ? String(row.event_call_id) : null;
+      let failed = isTrueFlag(row.event_is_error);
+      let phase = row.event_phase != null ? String(row.event_phase) : '';
+      let hasText = isTrueFlag(row.event_has_text);
+      let command = row.event_command;
+      let path = row.event_path;
+      let legacyHeader = isTrueFlag(row.legacy_header);
+      const bodyCharacters = Number(row.body_characters) || 0;
+      if (legacyHeader) {
+        let body: any = null;
+        try {
+          const raw = await historyData(store, { ...row, data: row.legacy_data });
+          body = parseJson(raw);
+        } catch { body = null; }
+        if (!body) {
+          steps.push({ kind: 'event', tool: null, arguments: null, created_at: row.created_at, status: 'ok' });
+          continue;
+        }
+        evType = body.type != null ? String(body.type) : '';
+        const evData = body.data && typeof body.data === 'object' ? body.data : {};
+        evHarness = typeof evData.harness_event === 'string' ? evData.harness_event : '';
+        evName = String(evData.name ?? evData.title ?? '');
+        const rawLegacyCall = evData.call_id ?? evData.callId ?? evData.toolCallId ?? null;
+        callId = rawLegacyCall != null && String(rawLegacyCall) ? String(rawLegacyCall) : null;
+        const resultObject = evData.result && typeof evData.result === 'object' ? evData.result : null;
+        failed = evData.isError === true || evData.is_error === true || evData.failed === true
+          || evData.status === 'failed' || evData.status === 'error'
+          || !!(resultObject && (resultObject.error !== undefined && resultObject.error !== null && resultObject.error !== false
+            || resultObject.isError === true || resultObject.failed === true || resultObject.is_error === true));
+        phase = String(evData.phase ?? '');
+        hasText = typeof evData.text === 'string' && evData.text.trim().length > 0;
+        const rawArgs = evData.arguments !== undefined ? evData.arguments
+          : evData.input !== undefined ? evData.input : evData.rawInput;
+        const argsObj = rawArgs && typeof rawArgs === 'object' ? rawArgs : {};
+        command = typeof argsObj.command === 'string' ? argsObj.command : (typeof evData.command === 'string' ? evData.command : null);
+        path = typeof argsObj.path === 'string' ? argsObj.path : (typeof evData.path === 'string' ? evData.path : null);
+      }
+
+      const isToolEvent = evHarness === 'tool' && (evType === 'tool_call' || evType === 'tool_result');
+      if (isToolEvent) {
+        if (isNativeDuplicate(callId)) continue;
+        const name = evName || 'tool';
+        const isCompletion = evType === 'tool_result' || phase === 'completed';
+        const openForName = eventToolOpenByName.get(name) ?? [];
+        let existing: CompactHistoryStep | null = null;
+        if (callId && eventToolSteps.has(callId)) existing = eventToolSteps.get(callId)!;
+        else existing = openForName.find(step => !step.call_id) ?? null;
+        if (isCompletion) {
+          if (existing) {
+            if (!existing.arguments) existing.arguments = compactArgs(command, path);
+            if (failed) existing.status = 'error';
+            else if (existing.status === 'running' || existing.status === 'unknown') existing.status = 'ok';
+            const index = openForName.indexOf(existing);
+            if (index !== -1) openForName.splice(index, 1);
+            eventToolOpenByName.set(name, openForName);
+          } else {
+            const step: CompactHistoryStep = {
+              kind: 'tool', tool: name, call_id: callId, transport: null,
+              arguments: compactArgs(command, path), created_at: row.created_at,
+              status: failed ? 'error' : 'ok',
+            };
+            if (callId) eventToolSteps.set(callId, step);
+            steps.push(step);
+          }
+        } else {
+          const step: CompactHistoryStep = {
+            kind: 'tool', tool: name, call_id: callId, transport: null,
+            arguments: compactArgs(command, path), created_at: row.created_at,
+            status: failed ? 'error' : 'running',
+          };
+          if (callId) eventToolSteps.set(callId, step);
+          openForName.push(step);
+          eventToolOpenByName.set(name, openForName);
+          steps.push(step);
+        }
+        continue;
+      }
+
+      if (legacyHeader) {
+        if (bodyCharacters > 65536) {
+          steps.push({ kind: 'event', tool: null, arguments: null, created_at: row.created_at, status: 'ok' });
+        } else if (evType === 'message' && hasText) {
+          steps.push({ kind: 'model', tool: null, call_id: null, arguments: null, created_at: row.created_at, status: 'ok' });
+        }
+        continue;
+      }
+      if (!isTrueFlag(row.valid_json)) {
+        steps.push({ kind: 'event', tool: null, arguments: null, created_at: row.created_at, status: 'ok' });
+        continue;
+      }
+      if (bodyCharacters > 65536) {
+        steps.push({ kind: 'event', tool: null, arguments: null, created_at: row.created_at, status: 'ok' });
+        continue;
+      }
+      if (evType === 'message' && hasText) {
+        steps.push({ kind: 'model', tool: null, call_id: null, arguments: null, created_at: row.created_at, status: 'ok' });
+      }
+    }
+
+    let promptSource: string | null = null;
+    for (const row of runRows) {
+      if (row.type !== 'model_request') continue;
+      const requestSource = row.request_source != null && String(row.request_source) ? String(row.request_source) : null;
+      const requestId = row.request_id != null && String(row.request_id) ? String(row.request_id) : null;
+      const source = requestSource || (requestId ? `model_requests:${requestId}:request` : null);
+      if (source) { promptSource = source; break; }
+    }
+    const summary = summarizeHistorySteps(steps as any[]);
+    if (anyObservationError) summary.has_error = true;
+    meta.set(runId, { summary, prompt_source: promptSource, steps });
   }
   return meta;
 }
@@ -378,12 +520,52 @@ async function loadRunStepRows(store: Store, taskId: string, runId: string): Pro
     ORDER BY id ASC`);
 }
 
-async function loadRunStepLogs(store: Store, taskId: string, runId?: string): Promise<Row[]> {
-  return oldRows(await store.pg.sql`SELECT id,run_id,created_at,content FROM task_logs
-    WHERE task_id=${taskId} AND run_id IS NOT NULL
+async function loadRunStepLogs(store: Store, taskId: string): Promise<Row[]> {
+  return oldRows(await store.pg.sql`SELECT id,run_id,created_at,content,
+      CASE WHEN content_ref IS NOT NULL THEN 1 ELSE 0 END AS content_truncated
+    FROM task_logs
+    WHERE task_id=${taskId}
       AND task_history_json(content)->>'type' IN ('tool','command','model','tool_start')
-      ${runId ? store.pg.sql`AND run_id=${runId}` : store.pg.sql``}
     ORDER BY seq ASC`);
+}
+
+function timeMs(value: unknown): number {
+  if (value instanceof Date) return value.getTime();
+  return Date.parse(String(value ?? ''));
+}
+
+/** Attribute legacy task_logs with NULL/unknown run_id exactly as the console timeline does (run time span). */
+function assignStepLogsToRuns(logs: Row[], runs: Row[]): Map<string, Row[]> {
+  const byRun = new Map<string, Row[]>(runs.map(run => [String(run.id), []]));
+  const spans = runs.map(run => ({
+    id: String(run.id),
+    role: run.role,
+    start: timeMs(run.started_at) || 0,
+    end: run.ended_at ? (timeMs(run.ended_at) || Infinity) : Infinity,
+  }));
+  for (const log of logs) {
+    const logRunId = log.run_id != null ? String(log.run_id) : '';
+    if (logRunId && byRun.has(logRunId)) {
+      byRun.get(logRunId)!.push(log);
+      continue;
+    }
+    const at = timeMs(log.created_at);
+    let chosen: string | null = null;
+    if (!Number.isNaN(at) && spans.length) {
+      const matching = spans.filter(span => at >= span.start - 500 && at <= span.end + 500);
+      chosen = (matching.find(span => span.role !== 'manager') || matching.at(-1))?.id || null;
+      if (!chosen) chosen = at < spans[0]!.start ? spans[0]!.id : spans.at(-1)!.id;
+    } else if (spans.length) {
+      chosen = spans.at(-1)!.id;
+    }
+    if (chosen && byRun.has(chosen)) byRun.get(chosen)!.push(log);
+  }
+  return byRun;
+}
+
+async function loadAssignedStepLogs(store: Store, taskId: string, runs: Row[]): Promise<Map<string, Row[]>> {
+  const logs = await loadRunStepLogs(store, taskId);
+  return assignStepLogsToRuns(logs, runs);
 }
 
 interface MergeLogStep {
@@ -397,11 +579,9 @@ interface MergeLogStep {
   content: string;
   failed: boolean;
   isCommand: boolean;
-}
-
-function timeMs(value: unknown): number {
-  if (value instanceof Date) return value.getTime();
-  return Date.parse(String(value ?? ''));
+  truncated: boolean;
+  textMissing: boolean;
+  argsMissing: boolean;
 }
 
 function prepareLogStepsForMerge(logRows: Row[]): MergeLogStep[] {
@@ -415,15 +595,24 @@ function prepareLogStepsForMerge(logRows: Row[]): MergeLogStep[] {
       const failed = value.isError === true || value.is_error === true || value.failed === true
         || value.status === 'failed' || value.status === 'error'
         || (value.exit_code !== undefined && value.exit_code !== null && Number(value.exit_code) !== 0);
-      const command = String(value.command ?? '');
+      const truncated = isTrueFlag(row.content_truncated);
+      const command = typeof value.command === 'string' ? value.command : '';
       const rawCommandCallId = value.call_id ?? value.callId ?? value.toolCallId ?? null;
       const commandCallId = rawCommandCallId !== null && rawCommandCallId !== undefined && String(rawCommandCallId) ? String(rawCommandCallId) : null;
-      out.push({ type: 'tool', name: 'run_command', callId: commandCallId, atMs, args: { command }, command, path: null, content: '', failed, isCommand: true });
+      out.push({
+        type: 'tool', name: 'run_command', callId: commandCallId, atMs, args: { command }, command, path: null,
+        content: '', failed, isCommand: true, truncated, textMissing: false, argsMissing: truncated && !command,
+      });
       continue;
     }
     if (value.type === 'model') {
-      out.push({ type: 'model', name: '', callId: null, atMs, args: null, command: null, path: null,
-        content: typeof value.content === 'string' ? value.content : '', failed: false, isCommand: false });
+      const truncated = isTrueFlag(row.content_truncated);
+      const content = typeof value.content === 'string' ? value.content : '';
+      out.push({
+        type: 'model', name: '', callId: null, atMs, args: null, command: null, path: null,
+        content, failed: false, isCommand: false, truncated,
+        textMissing: truncated && typeof value.content !== 'string' && content === '', argsMissing: false,
+      });
       continue;
     }
     const rawCallId = value.call_id ?? value.callId ?? value.toolCallId ?? null;
@@ -433,12 +622,14 @@ function prepareLogStepsForMerge(logRows: Row[]): MergeLogStep[] {
       || value.status === 'failed' || value.status === 'error'
       || !!(resultObj && ((resultObj.error !== undefined && resultObj.error !== null && resultObj.error !== false)
         || resultObj.isError === true || resultObj.failed === true || resultObj.is_error === true));
+    const truncated = isTrueFlag(row.content_truncated);
     const args = value.arguments !== undefined ? value.arguments : value.input;
     const argsObj = args && typeof args === 'object' ? args : {};
     const command = typeof argsObj.command === 'string' ? argsObj.command : (typeof value.command === 'string' ? value.command : null);
     const path = typeof argsObj.path === 'string' ? argsObj.path : (typeof value.path === 'string' ? value.path : null);
     const parsed: MergeLogStep = {
       type: 'tool', name: String(value.name || 'tool'), callId, atMs, args, command, path, content: '', failed, isCommand: false,
+      truncated, textMissing: false, argsMissing: truncated && !command && !path,
     };
     if (callId) {
       const existing = byCall.get(callId);
@@ -502,7 +693,9 @@ function mergeLogStepsIntoSummary(historySteps: any[], logRows: Row[]): RunStepS
       }
       const ht = timeMs(step.created_at);
       if (!Number.isNaN(entry.atMs) && !Number.isNaN(ht)) {
-        if (Math.abs(entry.atMs - ht) <= (entry.callId ? 15000 : 5000)) { candidate.matched = true; return true; }
+        const argsUnavailable = entry.argsMissing || entry.truncated || !logCommand && !logPath || !hCommand && !hPath;
+        const limit = argsUnavailable ? 60000 : (entry.callId ? 15000 : 5000);
+        if (Math.abs(entry.atMs - ht) <= limit) { candidate.matched = true; return true; }
         continue;
       }
       if (!logCommand && !logPath && !hCommand && !hPath) { candidate.matched = true; return true; }
@@ -520,6 +713,12 @@ function mergeLogStepsIntoSummary(historySteps: any[], logRows: Row[]): RunStepS
       if (text && hText) {
         const textMatch = text === hText || text.includes(hText) || hText.includes(text);
         if (!textMatch) return false;
+        if (timeDelta !== null && timeDelta > 60000) return false;
+      } else if (!text && hText) {
+        // A task_logs row over 2 KiB keeps only a payload header in SQL; its model text is in content_ref and is not
+        // read on the detail/summary path. Fall back to a one-to-one time match so the duplicate model step is not
+        // counted twice. A genuinely short, empty model log still has textMissing=false and does not match.
+        if (!entry.textMissing) return false;
         if (timeDelta !== null && timeDelta > 60000) return false;
       } else if (!hText) {
         if (timeDelta !== null && timeDelta > 60000) return false;
@@ -1677,8 +1876,13 @@ export async function taskRunSteps(store: Store, task: Record<string, any>, runI
   if (!run) return fail(404, 'task_run_not_found');
   const allowPrivate = canReadPrivateRunEvents(access, String(task.repository_id));
   const data = await buildRunSteps(store, String(task.repository_id), run as Row, allowPrivate, access);
-  const logRows = await loadRunStepLogs(store, taskId, runId);
-  const summary = logRows.length ? mergeLogStepsIntoSummary(data.steps as any[], logRows) : data.summary;
+  const allRuns = await roleRuns(store, [taskId]);
+  const runsForLogs = allRuns.some(item => String(item.id) === runId) ? allRuns : [...allRuns, run as Row];
+  const logRows = (await loadAssignedStepLogs(store, taskId, runsForLogs)).get(runId) ?? [];
+  const meta = (await loadRunStepMetadata(store, taskId, runId)).get(runId);
+  const summary = logRows.length
+    ? mergeLogStepsIntoSummary((meta?.steps ?? []) as any[], logRows)
+    : (meta?.summary ?? data.summary);
   return {
     run_id: runId,
     role: run.role ?? null,
@@ -1719,14 +1923,7 @@ export async function taskRoleTrace(store: Store, task: Record<string, any>, acc
   const { flow, blocks } = await buildTaskFlow(store, task, config, runs, snapshots, structural, origin, logCounts, (await developmentRequestIds(store, [task])).has(taskId), runStepMeta);
   const allowPrivate = canReadPrivateRunEvents(access, repoId);
   const runsById = new Map(runs.map(run => [String(run.id), run]));
-  const logRowsByRun = new Map<string, Row[]>();
-  for (const row of await loadRunStepLogs(store, taskId)) {
-    const key = String(row.run_id ?? '');
-    if (!key) continue;
-    const list = logRowsByRun.get(key) ?? [];
-    list.push(row);
-    logRowsByRun.set(key, list);
-  }
+  const logRowsByRun = runs.length ? await loadAssignedStepLogs(store, taskId, runs) : new Map<string, Row[]>();
 
   const safeFindings = (items: any[]) => traceClean(items);
   const role_runs: Json[] = [];
@@ -1739,9 +1936,9 @@ export async function taskRoleTrace(store: Store, task: Record<string, any>, acc
     if (run && run.status === 'running') stepsData = await buildRunSteps(store, repoId, run, allowPrivate, access);
     const meta = runStepMeta.get(runId);
     const logRows = logRowsByRun.get(runId) ?? [];
-    let summary = stepsData?.summary ?? meta?.summary ?? emptyStepSummary();
-    if (logRows.length && run) {
-      const historySteps = stepsData ? stepsData.steps : await buildHistoryStepsOnly(store, repoId, run, allowPrivate, access);
+    let summary = meta?.summary ?? stepsData?.summary ?? emptyStepSummary();
+    if (logRows.length) {
+      const historySteps = meta?.steps ?? stepsData?.steps ?? [];
       summary = mergeLogStepsIntoSummary(historySteps as any[], logRows);
     }
     role_runs.push({
