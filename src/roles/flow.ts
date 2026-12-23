@@ -5,7 +5,7 @@ import { currentRoleConfiguration, entryEnabled, liveRoleConfiguration, type Rol
 import { memoryAuthorize, type MemoryAccess } from '../memory/access.js';
 import { traceClean } from '../tasks/trace.js';
 import { oldRows } from '../tasks/repo/shape.js';
-import { historyBodyCharactersSql } from '../storage/history-bodies.js';
+import { historyBodyCharactersSql, roleEventResultFailure, ROLE_EVENT_TEXT_PREVIEW_CHARS } from '../storage/history-bodies.js';
 import { historyData, modelSnapshot, unreadable } from '../storage/payloads.js';
 import { gatekeeperChecklist } from '../tasks/acceptance.js';
 
@@ -206,6 +206,9 @@ interface CompactHistoryStep {
   arguments?: { command?: string; path?: string } | null;
   created_at?: unknown;
   status?: string;
+  model_request?: boolean;
+  request_id?: string | null;
+  output_preview?: string | null;
 }
 
 interface RunStepMeta {
@@ -225,6 +228,10 @@ function compactArgs(command: unknown, path: unknown): { command?: string; path?
   return Object.keys(args).length ? args : null;
 }
 
+function boundedPreview(text: unknown): string | null {
+  return typeof text === 'string' && text ? text.slice(0, ROLE_EVENT_TEXT_PREVIEW_CHARS) : null;
+}
+
 /**
  * Compact, per-run history step descriptors for the detail summary and task_logs dedupe. This is one grouped metadata
  * query over task_history: it reads only small classifier fields (never bodies over 64 KiB), opens legacy blob headers
@@ -235,11 +242,26 @@ async function loadRunStepMetadata(store: Store, taskId: string, onlyRunId?: str
   const characters = () => store.pg.sql.unsafe('(' + historyBodyCharactersSql + ')');
   const header = store.pg.sql.unsafe("starts_with(data,'{\"$historyBody\":')");
   const legacy = store.pg.sql.unsafe("(type='role_run_event' AND starts_with(data,'{\"$historyBody\":') AND task_history_field(data,'type') IS NULL)");
+  const failureFor = (key: string) => `(jsonb_typeof(task_history_json(data)#>'{data,${key}}')='object' AND (
+    coalesce(task_history_json(data)#>>'{data,${key},error}','') NOT IN ('','false','null')
+    OR task_history_json(data)#>>'{data,${key},isError}'='true'
+    OR task_history_json(data)#>>'{data,${key},is_error}'='true'
+    OR task_history_json(data)#>>'{data,${key},failed}'='true'))`;
+  const failures = store.pg.sql.unsafe(`(${failureFor('result')} OR ${failureFor('output')} OR ${failureFor('rawOutput')})`);
   const runFilter = onlyRunId ? store.pg.sql`AND run_id=${onlyRunId}` : store.pg.sql``;
   const rows = oldRows(await store.pg.sql`SELECT id,run_id,type,created_at,
       ${characters()} AS body_characters,
       ${legacy} AS legacy_header,
-      CASE WHEN ${legacy} THEN data END AS legacy_data,
+      CASE WHEN ${header} THEN 1 ELSE 0 END AS is_header,
+      CASE WHEN type='role_run_event' AND ${header}
+        AND task_history_field(data,'type')='message'
+        AND task_history_field(data,'event_has_text') IS NOT NULL
+        AND task_history_field(data,'event_text_preview') IS NULL THEN true ELSE false END AS missing_text_preview,
+      CASE WHEN type='role_run_event' AND ${header} AND (
+        task_history_field(data,'type') IS NULL
+        OR (task_history_field(data,'type')='message' AND task_history_field(data,'event_has_text') IS NOT NULL
+          AND task_history_field(data,'event_text_preview') IS NULL AND ${characters()}<=65536)
+      ) THEN data END AS legacy_data,
       CASE WHEN type='tool_started' THEN task_history_field(data,'name') END AS tool_name,
       CASE WHEN type='tool_started' THEN task_history_field(data,'call_id') END AS tool_call_id,
       CASE WHEN type='tool_started' THEN task_history_field(data,'transport') END AS tool_transport,
@@ -270,11 +292,7 @@ async function loadRunStepMetadata(store: Store, taskId: string, onlyRunId?: str
              WHEN task_history_json(data) IS NOT NULL THEN CASE WHEN task_history_json(data)#>>'{data,isError}'='true'
                OR task_history_json(data)#>>'{data,is_error}'='true' OR task_history_json(data)#>>'{data,failed}'='true'
                OR task_history_json(data)#>>'{data,status}' IN ('failed','error')
-               OR (jsonb_typeof(task_history_json(data)#>'{data,result}')='object' AND (
-                 coalesce(task_history_json(data)#>>'{data,result,error}','') NOT IN ('','false','null')
-                 OR task_history_json(data)#>>'{data,result,isError}'='true'
-                 OR task_history_json(data)#>>'{data,result,is_error}'='true'
-                 OR task_history_json(data)#>>'{data,result,failed}'='true'))
+               OR ${failures}
                THEN 'true' ELSE 'false' END
              ELSE 'false' END
       END AS event_is_error,
@@ -287,6 +305,11 @@ async function loadRunStepMetadata(store: Store, taskId: string, onlyRunId?: str
              WHEN task_history_json(data) IS NOT NULL THEN length(btrim(coalesce(task_history_json(data)#>>'{data,text}','')))>0
              ELSE false END
       END AS event_has_text,
+      CASE WHEN type='role_run_event' THEN
+        CASE WHEN ${header} THEN task_history_field(data,'event_text_preview')
+             WHEN ${characters()}<=65536 AND task_history_json(data) IS NOT NULL
+               THEN left(task_history_json(data)#>>'{data,text}', ${ROLE_EVENT_TEXT_PREVIEW_CHARS}) END
+      END AS event_text_preview,
       CASE WHEN type='role_run_event' THEN
         CASE WHEN ${header} THEN NULL
              WHEN task_history_json(data) IS NOT NULL THEN task_history_json(data)#>>'{data,phase}' END
@@ -334,6 +357,18 @@ async function loadRunStepMetadata(store: Store, taskId: string, onlyRunId?: str
     const isNativeDuplicate = (callId: string | null) => callId ? nativeCallIds.has(callId) : hasNativeTools;
     const eventToolSteps = new Map<string, CompactHistoryStep>();
     const eventToolOpenByName = new Map<string, CompactHistoryStep[]>();
+    // Legacy headers (and older new-style message headers without a stored preview) need their blob body decoded.
+    // Decode them in bounded parallel batches instead of one sequential await per row on the detail poll path.
+    const decodeRows = runRows.filter(row => isTrueFlag(row.legacy_header) || isTrueFlag(row.missing_text_preview));
+    const decodedBodies = new Map<string, any>();
+    const decodeBatch = 8;
+    for (let index = 0; index < decodeRows.length; index += decodeBatch) {
+      await Promise.all(decodeRows.slice(index, index + decodeBatch).map(async row => {
+        let body: any = null;
+        try { body = parseJson(await historyData(store, { ...row, data: row.legacy_data })); } catch { body = null; }
+        decodedBodies.set(String(row.id), body);
+      }));
+    }
 
     for (const row of runRows) {
       const type = String(row.type ?? '');
@@ -353,8 +388,11 @@ async function loadRunStepMetadata(store: Store, taskId: string, onlyRunId?: str
         continue;
       }
       if (type === 'model_request') {
-        steps.push({ kind: 'model', tool: null, call_id: null, arguments: null, created_at: row.created_at,
-          status: modelRequestStepStatus(String(row.model_state ?? '')) });
+        steps.push({
+          kind: 'model', tool: null, call_id: null, arguments: null, created_at: row.created_at,
+          status: modelRequestStepStatus(String(row.model_state ?? '')),
+          model_request: true, request_id: row.request_id != null ? String(row.request_id) : null, output_preview: null,
+        });
         continue;
       }
       if (type === 'role_result' || type === 'delivery_nominated' || type === 'manager_direct_delivery'
@@ -373,14 +411,11 @@ async function loadRunStepMetadata(store: Store, taskId: string, onlyRunId?: str
       let hasText = isTrueFlag(row.event_has_text);
       let command = row.event_command;
       let path = row.event_path;
+      let textPreview = row.event_text_preview != null && String(row.event_text_preview) ? String(row.event_text_preview) : null;
       let legacyHeader = isTrueFlag(row.legacy_header);
       const bodyCharacters = Number(row.body_characters) || 0;
       if (legacyHeader) {
-        let body: any = null;
-        try {
-          const raw = await historyData(store, { ...row, data: row.legacy_data });
-          body = parseJson(raw);
-        } catch { body = null; }
+        const body = decodedBodies.get(String(row.id));
         if (!body) {
           steps.push({ kind: 'event', tool: null, arguments: null, created_at: row.created_at, status: 'ok' });
           continue;
@@ -391,18 +426,19 @@ async function loadRunStepMetadata(store: Store, taskId: string, onlyRunId?: str
         evName = String(evData.name ?? evData.title ?? '');
         const rawLegacyCall = evData.call_id ?? evData.callId ?? evData.toolCallId ?? null;
         callId = rawLegacyCall != null && String(rawLegacyCall) ? String(rawLegacyCall) : null;
-        const resultObject = evData.result && typeof evData.result === 'object' ? evData.result : null;
-        failed = evData.isError === true || evData.is_error === true || evData.failed === true
-          || evData.status === 'failed' || evData.status === 'error'
-          || !!(resultObject && (resultObject.error !== undefined && resultObject.error !== null && resultObject.error !== false
-            || resultObject.isError === true || resultObject.failed === true || resultObject.is_error === true));
+        failed = roleEventResultFailure(evData);
         phase = String(evData.phase ?? '');
         hasText = typeof evData.text === 'string' && evData.text.trim().length > 0;
+        textPreview = hasText ? boundedPreview(evData.text) : null;
         const rawArgs = evData.arguments !== undefined ? evData.arguments
           : evData.input !== undefined ? evData.input : evData.rawInput;
         const argsObj = rawArgs && typeof rawArgs === 'object' ? rawArgs : {};
         command = typeof argsObj.command === 'string' ? argsObj.command : (typeof evData.command === 'string' ? evData.command : null);
         path = typeof argsObj.path === 'string' ? argsObj.path : (typeof evData.path === 'string' ? evData.path : null);
+      } else if (!textPreview && isTrueFlag(row.missing_text_preview)) {
+        const body = decodedBodies.get(String(row.id));
+        const evData = body?.data && typeof body.data === 'object' ? body.data : null;
+        if (typeof evData?.text === 'string' && evData.text.trim()) textPreview = boundedPreview(evData.text);
       }
 
       const isToolEvent = evHarness === 'tool' && (evType === 'tool_call' || evType === 'tool_result');
@@ -449,7 +485,7 @@ async function loadRunStepMetadata(store: Store, taskId: string, onlyRunId?: str
         if (bodyCharacters > 65536) {
           steps.push({ kind: 'event', tool: null, arguments: null, created_at: row.created_at, status: 'ok' });
         } else if (evType === 'message' && hasText) {
-          steps.push({ kind: 'model', tool: null, call_id: null, arguments: null, created_at: row.created_at, status: 'ok' });
+          steps.push({ kind: 'model', tool: null, call_id: null, arguments: null, created_at: row.created_at, status: 'ok', output_preview: textPreview });
         }
         continue;
       }
@@ -462,7 +498,7 @@ async function loadRunStepMetadata(store: Store, taskId: string, onlyRunId?: str
         continue;
       }
       if (evType === 'message' && hasText) {
-        steps.push({ kind: 'model', tool: null, call_id: null, arguments: null, created_at: row.created_at, status: 'ok' });
+        steps.push({ kind: 'model', tool: null, call_id: null, arguments: null, created_at: row.created_at, status: 'ok', output_preview: textPreview });
       }
     }
 
@@ -483,6 +519,12 @@ async function loadRunStepMetadata(store: Store, taskId: string, onlyRunId?: str
 
 async function loadRunStepRows(store: Store, taskId: string, runId: string): Promise<Row[]> {
   const characters = () => store.pg.sql.unsafe('(' + historyBodyCharactersSql + ')');
+  const failureFor = (key: string) => `(jsonb_typeof(task_history_json(data)#>'{data,${key}}')='object' AND (
+    coalesce(task_history_json(data)#>>'{data,${key},error}','') NOT IN ('','false','null')
+    OR task_history_json(data)#>>'{data,${key},isError}'='true'
+    OR task_history_json(data)#>>'{data,${key},is_error}'='true'
+    OR task_history_json(data)#>>'{data,${key},failed}'='true'))`;
+  const failures = store.pg.sql.unsafe(`(${failureFor('result')} OR ${failureFor('output')} OR ${failureFor('rawOutput')})`);
   return oldRows(await store.pg.sql`SELECT id,task_id,type,run_id,created_at,
       CASE WHEN ${characters()}<=65536
         OR (type='role_run_event' AND starts_with(data,'{"$historyBody":') AND task_history_field(data,'type') IS NULL)
@@ -501,11 +543,7 @@ async function loadRunStepRows(store: Store, taskId: string, runId: string): Pro
           OR (task_history_json(data) IS NOT NULL AND (
             task_history_json(data)#>>'{data,isError}'='true' OR task_history_json(data)#>>'{data,is_error}'='true'
             OR task_history_json(data)#>>'{data,failed}'='true' OR task_history_json(data)#>>'{data,status}' IN ('failed','error')
-            OR (jsonb_typeof(task_history_json(data)#>'{data,result}')='object' AND (
-              coalesce(task_history_json(data)#>>'{data,result,error}','') NOT IN ('','false','null')
-              OR task_history_json(data)#>>'{data,result,isError}'='true'
-              OR task_history_json(data)#>>'{data,result,is_error}'='true'
-              OR task_history_json(data)#>>'{data,result,failed}'='true'))
+            OR ${failures}
           ))
         ELSE task_history_field(data,'observation_error')='true' END
       END AS oversize_error,
@@ -566,6 +604,48 @@ function assignStepLogsToRuns(logs: Row[], runs: Row[]): Map<string, Row[]> {
 async function loadAssignedStepLogs(store: Store, taskId: string, runs: Row[]): Promise<Map<string, Row[]>> {
   const logs = await loadRunStepLogs(store, taskId);
   return assignStepLogsToRuns(logs, runs);
+}
+
+interface TaskDetailStepCache {
+  version: string;
+  meta: Map<string, RunStepMeta>;
+  logs: Row[];
+}
+
+const taskDetailStepCaches = new WeakMap<Store, Map<string, TaskDetailStepCache>>();
+const TASK_DETAIL_STEP_CACHE_LIMIT = 32;
+
+/**
+ * Bounded, versioned cache for the detail poll path: task_history additions change max(id), task_logs additions change
+ * max(seq). A repeated 2 s poll of an unchanged task reuses the compact metadata and parsed step-log rows without
+ * reopening legacy blobs or rescanning all logs; any new history/log row invalidates the entry.
+ */
+async function loadTaskDetailStepData(store: Store, taskId: string): Promise<TaskDetailStepCache> {
+  const [versionRow] = oldRows(await store.pg.sql`SELECT
+    (SELECT coalesce(max(id), 0) FROM task_history WHERE task_id=${taskId})::text
+    || ':' || (SELECT coalesce(max(seq), 0) FROM task_logs WHERE task_id=${taskId})::text AS version`);
+  const version = String(versionRow?.version ?? '');
+  let byTask = taskDetailStepCaches.get(store);
+  if (!byTask) {
+    byTask = new Map();
+    taskDetailStepCaches.set(store, byTask);
+  }
+  const cached = byTask.get(taskId);
+  if (cached && cached.version === version) {
+    byTask.delete(taskId);
+    byTask.set(taskId, cached);
+    return cached;
+  }
+  const [meta, logs] = await Promise.all([loadRunStepMetadata(store, taskId), loadRunStepLogs(store, taskId)]);
+  const entry: TaskDetailStepCache = { version, meta, logs };
+  byTask.delete(taskId);
+  byTask.set(taskId, entry);
+  while (byTask.size > TASK_DETAIL_STEP_CACHE_LIMIT) {
+    const oldest = byTask.keys().next().value;
+    if (oldest === undefined) break;
+    byTask.delete(oldest);
+  }
+  return entry;
 }
 
 interface MergeLogStep {
@@ -650,9 +730,13 @@ function prepareLogStepsForMerge(logRows: Row[]): MergeLogStep[] {
 }
 
 function isHistoryModelRequestStep(step: any): boolean {
-  return step?.kind === 'model' && step.input_missing !== true
-    && (!!step.input_source || !!step.output_source || step.input_omitted === true || step.output_omitted === true
-      || step.body_omitted === true || !!step.model);
+  if (step?.kind !== 'model') return false;
+  if (step.model_request === true) return true;
+  if (step.input_missing === true) return false;
+  return !!(String(step.input_source ?? '').startsWith('model_requests:')
+    || String(step.output_source ?? '').startsWith('model_requests:')
+    || step.input_omitted === true || step.output_omitted === true
+    || step.body_omitted === true || !!step.model);
 }
 
 /** Combines normalized history steps with only the task_log step rows not already covered by them. */
@@ -702,17 +786,25 @@ function mergeLogStepsIntoSummary(historySteps: any[], logRows: Row[]): RunStepS
     }
     return false;
   };
+  const modelTextsMatch = (text: string, hText: string) => {
+    if (text === hText || text.includes(hText) || hText.includes(text)) return true;
+    const compactText = text.replace(/\s+/g, ''), compactHistory = hText.replace(/\s+/g, '');
+    return !!compactText && !!compactHistory
+      && (compactText === compactHistory || compactText.includes(compactHistory) || compactHistory.includes(compactText));
+  };
   const matchModel = (entry: MergeLogStep) => {
     const text = normalize(entry.content);
-    const tryMatch = (candidate: { step: any; matched: boolean }) => {
+    const timeDeltaFor = (step: any) => {
+      const ht = timeMs(step.created_at);
+      return Number.isNaN(entry.atMs) || Number.isNaN(ht) ? null : Math.abs(entry.atMs - ht);
+    };
+    const tryMessage = (candidate: { step: any; matched: boolean }) => {
       if (candidate.matched) return false;
       const step = candidate.step;
       const hText = normalize(step.output_preview ?? (typeof step.output === 'string' ? step.output : ''));
-      const ht = timeMs(step.created_at);
-      const timeDelta = Number.isNaN(entry.atMs) || Number.isNaN(ht) ? null : Math.abs(entry.atMs - ht);
+      const timeDelta = timeDeltaFor(step);
       if (text && hText) {
-        const textMatch = text === hText || text.includes(hText) || hText.includes(text);
-        if (!textMatch) return false;
+        if (!modelTextsMatch(text, hText)) return false;
         if (timeDelta !== null && timeDelta > 60000) return false;
       } else if (!text && hText) {
         // A task_logs row over 2 KiB keeps only a payload header in SQL; its model text is in content_ref and is not
@@ -721,18 +813,25 @@ function mergeLogStepsIntoSummary(historySteps: any[], logRows: Row[]): RunStepS
         if (!entry.textMissing) return false;
         if (timeDelta !== null && timeDelta > 60000) return false;
       } else if (!hText) {
+        if (text) return false;
         if (timeDelta !== null && timeDelta > 60000) return false;
       } else return false;
       candidate.matched = true;
       return true;
     };
+    // A model_request step is matched one-to-one by request time. Its response preview may join multiple text blocks
+    // differently from the compact task_log (e.g. newline vs concatenated), and reading snapshots on the detail path is
+    // forbidden; the frontend applies the same time rule for request steps.
     for (const candidate of modelCandidates) {
-      if (!candidate.request) continue;
-      if (tryMatch(candidate)) return true;
+      if (candidate.matched || !candidate.request) continue;
+      const timeDelta = timeDeltaFor(candidate.step);
+      if (timeDelta !== null && timeDelta > 60000) continue;
+      candidate.matched = true;
+      return true;
     }
     for (const candidate of modelCandidates) {
       if (candidate.request) continue;
-      if (tryMatch(candidate)) return true;
+      if (tryMessage(candidate)) return true;
     }
     return false;
   };
@@ -1463,11 +1562,7 @@ async function buildHistoryStepsForRun(
         const callId = rawCallId !== null && rawCallId !== undefined && String(rawCallId) ? String(rawCallId) : null;
         if (isNativeDuplicate(callId)) continue;
         const name = String(evData.name ?? evData.title ?? 'tool');
-        const resultObject = evData.result && typeof evData.result === 'object' ? evData.result : null;
-        const failed = evData.isError === true || evData.is_error === true || evData.failed === true
-          || evData.status === 'failed' || evData.status === 'error'
-          || !!(resultObject && (resultObject.error !== undefined && resultObject.error !== null && resultObject.error !== false
-            || resultObject.isError === true || resultObject.failed === true || resultObject.is_error === true));
+        const failed = roleEventResultFailure(evData);
         const isCompletion = evType === 'tool_result' || String(evData.phase ?? '') === 'completed';
         const openForName = eventToolOpenByName.get(name) ?? [];
         let existing: any = null;
@@ -1726,11 +1821,7 @@ async function buildHistoryStepsForRun(
         const argsValue = evData.arguments !== undefined ? evData.arguments : evData.input !== undefined ? evData.input : evData.rawInput;
         const resultPresent = evData.result !== undefined || evData.output !== undefined || evData.rawOutput !== undefined;
         const resultValue = evData.result !== undefined ? evData.result : evData.output !== undefined ? evData.output : evData.rawOutput;
-        const resultObject = resultValue && typeof resultValue === 'object' ? resultValue : null;
-        const failed = evData.isError === true || evData.is_error === true || evData.failed === true
-          || evData.status === 'failed' || evData.status === 'error'
-          || !!(resultObject && (resultObject.error !== undefined && resultObject.error !== null && resultObject.error !== false
-            || resultObject.isError === true || resultObject.failed === true || resultObject.is_error === true));
+        const failed = roleEventResultFailure(evData);
         const isCompletion = evType === 'tool_result' || String(evData.phase ?? '') === 'completed';
         const openForName = eventToolOpenByName.get(name) ?? [];
         let existing: any = null;
@@ -1919,11 +2010,12 @@ export async function taskRoleTrace(store: Store, task: Record<string, any>, acc
     }
   }
 
-  const runStepMeta = await loadRunStepMetadata(store, taskId);
+  const stepData = await loadTaskDetailStepData(store, taskId);
+  const runStepMeta = stepData.meta;
   const { flow, blocks } = await buildTaskFlow(store, task, config, runs, snapshots, structural, origin, logCounts, (await developmentRequestIds(store, [task])).has(taskId), runStepMeta);
   const allowPrivate = canReadPrivateRunEvents(access, repoId);
   const runsById = new Map(runs.map(run => [String(run.id), run]));
-  const logRowsByRun = runs.length ? await loadAssignedStepLogs(store, taskId, runs) : new Map<string, Row[]>();
+  const logRowsByRun = runs.length ? assignStepLogsToRuns(stepData.logs, runs) : new Map<string, Row[]>();
 
   const safeFindings = (items: any[]) => traceClean(items);
   const role_runs: Json[] = [];

@@ -29,6 +29,21 @@ function field(value: any, key: string): Field {
   return item === undefined ? null : JSON.stringify(item);
 }
 
+export const ROLE_EVENT_TEXT_PREVIEW_CHARS = 1000;
+
+/** Shared failure classifier for role_run_event payloads (result/output/rawOutput objects and top-level flags). */
+export function roleEventResultFailure(data: any): boolean {
+  if (!data || typeof data !== 'object') return false;
+  if (data.isError === true || data.is_error === true || data.failed === true || data.status === 'failed' || data.status === 'error') return true;
+  for (const key of ['result', 'output', 'rawOutput']) {
+    const item = data[key];
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    if (item.error !== undefined && item.error !== null && item.error !== false && item.error !== '') return true;
+    if (item.isError === true || item.is_error === true || item.failed === true) return true;
+  }
+  return false;
+}
+
 /** Filterable fields of a stored role_run_event header; the event body itself remains in the blob. */
 function roleEventField(value: any, key: string): Field {
   const data = value && typeof value === 'object' && value.data && typeof value.data === 'object' && !Array.isArray(value.data) ? value.data : {};
@@ -36,14 +51,12 @@ function roleEventField(value: any, key: string): Field {
   if (key === 'event_name') return typeof data.name === 'string' ? data.name : typeof data.title === 'string' ? data.title : null;
   if (key === 'event_call_id') return typeof data.call_id === 'string' ? data.call_id : typeof data.callId === 'string' ? data.callId : typeof data.toolCallId === 'string' ? data.toolCallId : null;
   if (key === 'event_status') return typeof data.status === 'string' ? data.status : null;
-  if (key === 'event_is_error') {
-    const result = data.result && typeof data.result === 'object' ? data.result : null;
-    return data.isError === true || data.is_error === true || data.failed === true || data.status === 'failed' || data.status === 'error'
-      || !!(result && (result.isError === true || result.is_error === true || result.failed === true
-        || (result.error !== undefined && result.error !== null && result.error !== false && result.error !== '')))
-      ? true : null;
-  }
+  if (key === 'event_is_error') return roleEventResultFailure(data) ? true : null;
   if (key === 'event_has_text') return typeof data.text === 'string' && data.text.trim() ? true : null;
+  if (key === 'event_text_preview') {
+    const text = typeof data.text === 'string' ? data.text : '';
+    return text.trim() ? text.slice(0, ROLE_EVENT_TEXT_PREVIEW_CHARS) : null;
+  }
   return null;
 }
 
@@ -81,7 +94,7 @@ export async function storeHistoryBody(store: Store, repository: string, type: s
   const keys = type === 'candidate' ? ['id', 'candidate_id', 'revision']
     : type === 'tool_observation' ? ['name', 'call_id', 'observation_error', 'candidate_id', 'revision']
     : type === 'acceptance_evidence' ? ['name', 'evaluation_id', 'candidate_id', 'revision']
-    : type === 'role_run_event' ? ['candidate_id', 'revision', 'type', 'event_harness_event', 'event_name', 'event_call_id', 'event_status', 'event_is_error', 'event_has_text']
+    : type === 'role_run_event' ? ['candidate_id', 'revision', 'type', 'event_harness_event', 'event_name', 'event_call_id', 'event_status', 'event_is_error', 'event_has_text', 'event_text_preview']
     : ['candidate_id', 'revision'];
   const fields = Object.fromEntries(keys.map(key => [key, key.startsWith('event_') ? roleEventField(value, key) : field(value, key)]).filter(([, item]) => item !== null));
   const characters = raw.length - (raw.match(/[\uDC00-\uDFFF]/g)?.length ?? 0);

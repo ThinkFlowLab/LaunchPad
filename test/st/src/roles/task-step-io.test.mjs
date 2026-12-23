@@ -809,3 +809,119 @@ test('#296: task detail builds compact summaries for many completed runs without
   const historyQueries = seen.filter(statement => /\bFROM\s+task_history\b/i.test(statement));
   assert.ok(historyQueries.length <= 9, `detail summary keeps history queries constant, saw ${historyQueries.length}`);
 });
+
+test('#296: compact model matching keeps distinct message logs and matches model_request by request time', async t => {
+  const { admin, h } = await fixture(t);
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,phase,created_at,updated_at) VALUES('t-distinct-model','101','development.issue','completed','#296 distinct model logs','done','2026-12-06T08:00:00Z','2026-12-06T08:10:00Z')");
+  for (const [id, role] of [['run-distinct-message', 'dev'], ['run-request-model', 'dev'], ['run-distinct-blob', 'dev'], ['run-distinct-old-preview', 'dev']]) {
+    await seed(h.store, "INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,ended_at,status,context_snapshot,config_snapshot,role,harness) VALUES(?,'t-distinct-model','execution',1,1,'2026-12-06T08:00:05Z','2026-12-06T08:05:00Z','succeeded','{}','{}',?,'pi')", id, role);
+  }
+  await h.store.pg.sql`INSERT INTO task_history(task_id,type,data,created_at,run_id,actor) VALUES
+    ('t-distinct-model','role_run_event',${JSON.stringify({ type: 'message', data: { text: 'HISTORY-A' } })},'2026-12-06T08:01:00Z','run-distinct-message','harness'),
+    ('t-distinct-model','model_request',${JSON.stringify({ request_id: 'req-request-model', state: 'received', http_status: 200, request_source: 'model_requests:req-request-model:request', response_source: 'model_requests:req-request-model:response' })},'2026-12-06T08:01:00Z','run-request-model','framework')`;
+  await h.store.pg.sql`INSERT INTO task_logs(id,task_id,repository_id,run_id,content,created_at) VALUES
+    ('log-distinct-model','t-distinct-model','101','run-distinct-message',${JSON.stringify({ type: 'model', content: 'DISTINCT-LOG-B' })},'2026-12-06T08:01:10Z'),
+    ('log-request-model','t-distinct-model','101','run-request-model',${JSON.stringify({ type: 'model', content: 'FIRSTBLOCKSECONDBLOCK' })},'2026-12-06T08:01:10Z')`;
+
+  const blobRef = await traceEvent(h.store, 't-distinct-model', 'role_run_event', { type: 'message', data: { text: 'HISTORY-BLOB-' + 'H'.repeat(3000) } }, 'run-distinct-blob', 'harness', [], new Date('2026-12-06T08:03:00Z'));
+  const blobId = Number(blobRef.slice('task_history:'.length));
+  const [blobStored] = await h.store.pg.sql`SELECT data FROM task_history WHERE id=${blobId}`;
+  const blobHeader = JSON.parse(blobStored.data);
+  assert.ok(String(blobHeader.fields.event_text_preview ?? '').startsWith('HISTORY-BLOB-'), 'blob role event headers keep a bounded text preview');
+  const oldRef = await traceEvent(h.store, 't-distinct-model', 'role_run_event', { type: 'message', data: { text: 'HISTORY-OLD-' + 'O'.repeat(3000) } }, 'run-distinct-old-preview', 'harness', [], new Date('2026-12-06T08:04:00Z'));
+  const oldId = Number(oldRef.slice('task_history:'.length));
+  const [oldStored] = await h.store.pg.sql`SELECT data FROM task_history WHERE id=${oldId}`;
+  const oldHeader = JSON.parse(oldStored.data);
+  delete oldHeader.fields.event_text_preview;
+  await h.store.pg.sql`UPDATE task_history SET data=${JSON.stringify(oldHeader)} WHERE id=${oldId}`;
+  await h.store.pg.sql`INSERT INTO task_logs(id,task_id,repository_id,run_id,content,created_at) VALUES
+    ('log-distinct-blob','t-distinct-model','101','run-distinct-blob',${JSON.stringify({ type: 'model', content: 'DISTINCT-BLOB-LOG' })},'2026-12-06T08:03:10Z'),
+    ('log-distinct-old-preview','t-distinct-model','101','run-distinct-old-preview',${JSON.stringify({ type: 'model', content: 'DISTINCT-OLD-LOG' })},'2026-12-06T08:04:10Z')`;
+
+  const detail = await admin('/api/tasks/t-distinct-model');
+  assert.equal(detail.status, 200);
+  const byRun = new Map(detail.value.role_runs.map(block => [block.run_id, block]));
+  assert.deepEqual(byRun.get('run-distinct-message').steps_summary, { steps: 2, tools: 0, commands: 0, has_error: false }, 'distinct log-only model step must not be hidden behind message HISTORY-A');
+  const messageSteps = await runSteps(admin, 't-distinct-model', 'run-distinct-message');
+  assert.deepEqual(messageSteps.steps_summary, byRun.get('run-distinct-message').steps_summary, 'loaded summary keeps both distinct model steps');
+  for (const runId of ['run-distinct-blob', 'run-distinct-old-preview']) {
+    assert.deepEqual(byRun.get(runId).steps_summary, { steps: 2, tools: 0, commands: 0, has_error: false }, `${runId} keeps both distinct model steps`);
+    const loaded = await runSteps(admin, 't-distinct-model', runId);
+    assert.deepEqual(loaded.steps_summary, byRun.get(runId).steps_summary, `${runId} loaded summary agrees`);
+  }
+  assert.deepEqual(byRun.get('run-request-model').steps_summary, { steps: 1, tools: 0, commands: 0, has_error: false }, 'model_request and its public model log are one step by request time');
+  const requestSteps = await runSteps(admin, 't-distinct-model', 'run-request-model');
+  assert.deepEqual(requestSteps.steps_summary, byRun.get('run-request-model').steps_summary, 'loaded model_request summary matches detail');
+});
+
+test('#296: role_run_event rawOutput failures keep has_error and expanded error status aligned', async t => {
+  const { admin, h } = await fixture(t);
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,phase,created_at,updated_at) VALUES('t-raw-output','101','development.issue','completed','#296 rawOutput failure','done','2026-12-07T08:00:00Z','2026-12-07T08:10:00Z')");
+  for (const id of ['run-raw-blob', 'run-raw-inline']) {
+    await seed(h.store, "INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,ended_at,status,context_snapshot,config_snapshot,role,harness) VALUES(?,'t-raw-output','execution',1,1,'2026-12-07T08:00:05Z','2026-12-07T08:05:00Z','succeeded','{}','{}','dev','pi')", id);
+  }
+  const ref = await traceEvent(h.store, 't-raw-output', 'role_run_event', {
+    type: 'tool_call',
+    data: { harness_event: 'tool', name: 'bash', call_id: 'raw-blob-1', rawOutput: { error: 'boom', detail: 'D'.repeat(2500) } },
+  }, 'run-raw-blob', 'harness', [], new Date('2026-12-07T08:01:00Z'));
+  const id = Number(ref.slice('task_history:'.length));
+  const [stored] = await h.store.pg.sql`SELECT data FROM task_history WHERE id=${id}`;
+  assert.ok(String(stored.data).startsWith('{"$historyBody":'), 'the large rawOutput event uses a blob header');
+  const header = JSON.parse(stored.data);
+  assert.equal(header.fields.event_is_error, true, 'role event header records rawOutput failures');
+  await h.store.pg.sql`INSERT INTO task_history(task_id,type,data,created_at,run_id,actor) VALUES
+    ('t-raw-output','role_run_event',${JSON.stringify({ type: 'tool_call', data: { harness_event: 'tool', name: 'bash', call_id: 'raw-inline-2', rawOutput: { error: 'boom-inline' } } })},'2026-12-07T08:02:00Z','run-raw-inline','harness')`;
+
+  const detail = await admin('/api/tasks/t-raw-output');
+  assert.equal(detail.status, 200);
+  for (const runId of ['run-raw-blob', 'run-raw-inline']) {
+    const block = detail.value.role_runs.find(item => item.run_id === runId);
+    assert.deepEqual(block.steps_summary, { steps: 1, tools: 0, commands: 1, has_error: true }, `${runId} summary reports rawOutput failure`);
+    const loaded = await runSteps(admin, 't-raw-output', runId);
+    assert.deepEqual(loaded.steps_summary, block.steps_summary, `${runId} loaded summary agrees`);
+    assert.equal(loaded.history_steps.length, 1);
+    assert.equal(loaded.history_steps[0].status, 'error', `${runId} expanded step is marked error`);
+  }
+});
+
+test('#296: repeated task detail polls reuse legacy header decoding and log scanning until new rows arrive', async t => {
+  const { admin, h } = await fixture(t);
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,phase,created_at,updated_at) VALUES('t-poll-cache','101','development.issue','completed','#296 detail poll cache','done','2026-12-08T08:00:00Z','2026-12-08T08:10:00Z')");
+  await seed(h.store, "INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,ended_at,status,context_snapshot,config_snapshot,role,harness) VALUES('run-poll-cache','t-poll-cache','execution',1,1,'2026-12-08T08:00:05Z','2026-12-08T08:05:00Z','succeeded','{}','{}','dev','pi')");
+  const legacyText = 'POLL-LEGACY-' + 'L'.repeat(3000) + '-END';
+  const ref = await traceEvent(h.store, 't-poll-cache', 'role_run_event', { type: 'message', data: { text: legacyText } }, 'run-poll-cache', 'harness', [], new Date('2026-12-08T08:01:00Z'));
+  const id = Number(ref.slice('task_history:'.length));
+  const [stored] = await h.store.pg.sql`SELECT data FROM task_history WHERE id=${id}`;
+  const header = JSON.parse(stored.data);
+  header.fields = {};
+  await h.store.pg.sql`UPDATE task_history SET data=${JSON.stringify(header)} WHERE id=${id}`;
+
+  const trajectories = h.store.trajectories;
+  const originalGetBlob = trajectories.getBlob;
+  let blobReads = 0;
+  trajectories.getBlob = function (...args) { blobReads++; return originalGetBlob.apply(this, args); };
+  try {
+    const firstWait = await pgStatements(h.store, () => admin('/api/tasks/t-poll-cache'));
+    assert.equal(firstWait.result.status, 200);
+    const firstBlock = firstWait.result.value.role_runs.find(item => item.run_id === 'run-poll-cache');
+    assert.deepEqual(firstBlock.steps_summary, { steps: 1, tools: 0, commands: 0, has_error: false });
+    const firstReads = blobReads;
+    assert.ok(firstReads >= 1, 'the first poll decodes the legacy blob header');
+
+    const secondWait = await pgStatements(h.store, () => admin('/api/tasks/t-poll-cache'));
+    assert.equal(secondWait.result.status, 200);
+    assert.equal(blobReads, firstReads, 'unchanged poll reuses the cached legacy decode');
+    assert.ok(!secondWait.seen.some(statement => /body_characters|legacy_header/.test(statement)), 'unchanged poll skips the metadata scan');
+    assert.ok(!secondWait.seen.some(statement => /task_history_json\(content\)->>'type' IN/i.test(statement)), 'unchanged poll skips the full task_logs step scan');
+
+    await h.store.pg.sql`INSERT INTO task_logs(id,task_id,repository_id,run_id,content,created_at) VALUES
+      ('log-poll-new','t-poll-cache','101','run-poll-cache',${JSON.stringify({ type: 'command', command: 'npm run lint', exit_code: 0 })},'2026-12-08T08:01:30Z')`;
+    const thirdWait = await pgStatements(h.store, () => admin('/api/tasks/t-poll-cache'));
+    assert.equal(thirdWait.result.status, 200);
+    const thirdBlock = thirdWait.result.value.role_runs.find(item => item.run_id === 'run-poll-cache');
+    assert.deepEqual(thirdBlock.steps_summary, { steps: 2, tools: 0, commands: 1, has_error: false }, 'new log sequence invalidates the cached summary');
+    assert.ok(thirdWait.seen.some(statement => /body_characters|legacy_header/.test(statement)), 'new rows refresh the metadata scan');
+  } finally {
+    trajectories.getBlob = originalGetBlob;
+  }
+});

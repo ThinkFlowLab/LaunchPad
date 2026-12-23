@@ -1368,3 +1368,59 @@ test('legacy task logs with NULL run_id use run-time attribution so collapsed an
   assert.ok(nodeText(middle).includes('npm test'));
   assert.ok(nodeText(middle).includes('npm run lint'));
 });
+
+test('history message model logs stay distinct while model_request logs dedupe by request time', async () => {
+  const stepsByRun = {
+    'run-distinct-ui': {
+      run_id: 'run-distinct-ui', steps_loaded: true,
+      steps_summary: { steps: 2, tools: 0, commands: 0, has_error: false },
+      history_steps: [
+        { id: 'hist-msg', kind: 'model', tool: null, created_at: '2026-11-24T08:01:00Z', status: 'ok', input_missing: true, arguments: null, output: 'HISTORY-A', output_source: null },
+      ],
+    },
+    'run-request-ui': {
+      run_id: 'run-request-ui', steps_loaded: true,
+      steps_summary: { steps: 1, tools: 0, commands: 0, has_error: false },
+      history_steps: [
+        { id: 'hist-req', kind: 'model', tool: null, created_at: '2026-11-24T08:01:00Z', status: 'ok', input_source: 'model_requests:r:request', output_source: 'model_requests:r:response', model: 'gpt', output_preview: 'FIRST BLOCK\nSECOND BLOCK', output_preview_truncated: false, arguments: null, output: null },
+      ],
+    },
+  };
+  const page = loadConsole(['static/app.js', 'static/views.js'], (_method, path) => {
+    const match = /^\/api\/tasks\/t-model-match\/runs\/([^/]+)\/steps$/.exec(path);
+    if (match && stepsByRun[match[1]]) return [200, stepsByRun[match[1]]];
+    return [200, {}];
+  });
+  page.run("scroller = node => node; taskMetricsCard = () => element('section','');");
+  const baseBlock = {
+    index_label: '1', name: 'Dev', role: 'dev', state: 'completed', verdict_badge: '已完成',
+    summary: '完成', findings: [], harness: 'pi', model: 'gpt', duration_ms: 3000,
+    run_input: { role: 'dev', purpose: null, refs: [], goal: '模型匹配' }, run_output: { summary: '完成', findings: [] },
+  };
+  const renderRun = async (block, logs) => {
+    page.run(`globalThis.__matchRuns = [${JSON.stringify(block)}]; renderRoleRunTimeline({ id: 't-model-match' }, ${JSON.stringify(logs)}, __matchRuns, document.getElementById('role-runs-list'));`);
+    let middle = page.$('role-runs-list').querySelector('details.role-middle-fold');
+    const before = nodeText(middle.querySelector('summary'));
+    middle.open = true;
+    middle.listeners.toggle[0]();
+    await new Promise(resolve => setTimeout(resolve, 25));
+    middle = page.$('role-runs-list').querySelector('details.role-middle-fold');
+    return { middle, before, after: nodeText(middle.querySelector('summary')) };
+  };
+
+  const distinctBlock = { ...baseBlock, run_id: 'run-distinct-ui', steps_loaded: false, history_steps: [], steps_summary: { steps: 2, tools: 0, commands: 0, has_error: false } };
+  const distinctLogs = [{ id: 'distinct-log', task_id: 't-model-match', run_id: 'run-distinct-ui', created_at: '2026-11-24T08:01:10Z', content: JSON.stringify({ type: 'model', content: 'DISTINCT-LOG-B' }) }];
+  const distinct = await renderRun(distinctBlock, distinctLogs);
+  assert.ok(distinct.before.includes('2 步'), distinct.before);
+  assert.ok(distinct.after.includes('2 步'), distinct.after);
+  assert.equal(distinct.middle.querySelectorAll('.exec-model').length, 2, 'a distinct log-only model entry stays in the expanded timeline');
+  assert.ok(nodeText(distinct.middle).includes('HISTORY-A'));
+  assert.ok(nodeText(distinct.middle).includes('DISTINCT-LOG-B'));
+
+  const requestBlock = { ...baseBlock, run_id: 'run-request-ui', steps_loaded: false, history_steps: [], steps_summary: { steps: 1, tools: 0, commands: 0, has_error: false } };
+  const requestLogs = [{ id: 'request-log', task_id: 't-model-match', run_id: 'run-request-ui', created_at: '2026-11-24T08:01:10Z', content: JSON.stringify({ type: 'model', content: 'FIRSTBLOCKSECONDBLOCK' }) }];
+  const request = await renderRun(requestBlock, requestLogs);
+  assert.ok(request.before.includes('1 步'), request.before);
+  assert.ok(request.after.includes('1 步'), request.after);
+  assert.equal(request.middle.querySelectorAll('.exec-model').length, 1, 'multi-block model_request dedupes the joined task_log model entry');
+});

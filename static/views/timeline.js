@@ -2067,9 +2067,13 @@ function roleLogToolInfo(value) {
   return { isCommand, name, args, callId: callId !== null && callId !== undefined && String(callId) ? String(callId) : null };
 }
 function isHistoryModelRequestStep(step) {
-  return step?.kind === 'model' && step.input_missing !== true
-    && (!!step.input_source || !!step.output_source || step.input_omitted === true || step.output_omitted === true
-      || step.body_omitted === true || !!step.model);
+  if (step?.kind !== 'model') return false;
+  if (step.model_request === true) return true;
+  if (step.input_missing === true) return false;
+  return !!(String(step.input_source ?? '').startsWith('model_requests:')
+    || String(step.output_source ?? '').startsWith('model_requests:')
+    || step.input_omitted === true || step.output_omitted === true
+    || step.body_omitted === true || !!step.model);
 }
 function roleLogMatchesHistoryToolStep(value, log, step) {
   const tool = String(step?.tool || '');
@@ -2099,20 +2103,26 @@ function roleLogMatchesHistoryToolStep(value, log, step) {
   return !logCommand && !logPath && !hCommand && !hPath;
 }
 function roleLogMatchesHistoryModelStep(value, log, step) {
-  const text = String(value?.content || '').replace(/\s+/g, ' ').trim();
-  const hText = String(step?.output_preview ?? (typeof step?.output === 'string' ? step.output : '')).replace(/\s+/g, ' ').trim();
   const lt = Date.parse(log.created_at || ''), ht = Date.parse(step?.created_at || '');
   const timeDelta = Number.isNaN(lt) || Number.isNaN(ht) ? null : Math.abs(lt - ht);
+  // A model_request step is matched one-to-one by request time, the same rule the backend summary uses without
+  // reading response snapshots. Multiple text blocks may be joined differently in task_logs (no separator) and the
+  // history preview (newline), so comparing text here would keep a duplicate model entry. Hidden/omitted previews use
+  // the same time rule for read-only viewers.
+  if (isHistoryModelRequestStep(step)) return timeDelta === null || timeDelta <= 60000;
+  const text = String(value?.content || '').replace(/\s+/g, ' ').trim();
+  const hText = String(step?.output_preview ?? (typeof step?.output === 'string' ? step.output : '')).replace(/\s+/g, ' ').trim();
   if (text && hText) {
     const textMatch = text === hText || text.includes(hText) || hText.includes(text);
-    if (!textMatch) return false;
+    if (!textMatch) {
+      const compactText = text.replace(/\s+/g, ''), compactHistory = hText.replace(/\s+/g, '');
+      const compactMatch = !!compactText && !!compactHistory
+        && (compactText === compactHistory || compactText.includes(compactHistory) || compactHistory.includes(compactText));
+      if (!compactMatch) return false;
+    }
     return timeDelta === null || timeDelta <= 60000;
   }
-  if (!hText) {
-    // A hidden/omitted preview has no text to compare; match the public model log to the history step by time so a
-    // read-only viewer does not get both a permission placeholder and the same request as a second model entry.
-    return timeDelta === null || timeDelta <= 60000;
-  }
+  if (!text && !hText) return timeDelta === null || timeDelta <= 60000;
   return false;
 }
 
