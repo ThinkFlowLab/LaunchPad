@@ -120,7 +120,7 @@ function efficiencyMetricTarget(row, key) {
 function renderEfficiencyHeadline(row, { compact = false } = {}) {
   const headline = row && row.headline;
   const metrics = Array.isArray(headline?.metrics) ? headline.metrics : [];
-  const wrap = element('div', compact ? 'eff-headline eff-headline-compact' : 'eff-headline');
+  const wrap = element('div', '', compact ? 'eff-headline eff-headline-compact' : 'eff-headline');
   wrap.dataset.testid = compact ? 'workbench-headline' : 'efficiency-headline';
   wrap.dataset.projectId = String(row?.repository_id || '');
   if (!metrics.length) {

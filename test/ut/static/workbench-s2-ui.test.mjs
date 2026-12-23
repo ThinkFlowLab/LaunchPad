@@ -58,6 +58,12 @@ test('efficiency dashboard renders four health lamps per project linking to publ
   const cards = [];
   walk(root, node => { if (node.dataset?.testid === 'efficiency-project-card') cards.push(node); });
   assert.equal(cards.length, 2);
+  for (const card of cards) {
+    const headlineWrap = byTestId(card, 'efficiency-headline');
+    assert.ok(headlineWrap, 'efficiency health lamps render in a headline container');
+    assert.equal(headlineWrap.className, 'eff-headline');
+    assert.equal(headlineWrap.textContent, '');
+  }
   assert.ok(textOf(root).includes('数据不足：30 天已合 PR 需达到 10 个（当前 4，基线 3）'));
   const lamps = anchors(cards[0]).filter(a => a.dataset.metricKey);
   assert.deepEqual(lamps.map(a => a.dataset.metricKey), ['ready_to_merge', 'review_round_trip', 'ai_review_dismissal', 'ci_first_pass']);

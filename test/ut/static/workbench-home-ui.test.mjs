@@ -127,6 +127,10 @@ test('daily workbench renders three read-only sections from the existing APIs', 
   const headlines = [];
   walk(projects, node => { if (node.dataset?.testid === 'workbench-headline') headlines.push(node); });
   assert.equal(headlines.length, 2, 'efficiency health lamps render on both project cards');
+  for (const headline of headlines) {
+    assert.equal(headline.className, 'eff-headline eff-headline-compact');
+    assert.equal(headline.textContent, '');
+  }
   const lamps101 = [];
   walk(headlines[0], node => { if (node.dataset?.metricKey) lamps101.push(node); });
   assert.deepEqual(lamps101.map(l => [l.dataset.metricKey, l.dataset.status]), [
