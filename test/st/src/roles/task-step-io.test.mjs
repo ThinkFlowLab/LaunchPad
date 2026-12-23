@@ -571,3 +571,60 @@ test('#296: legacy role_run_event blob headers without classifier fields still a
   assert.equal(step.status, 'ok');
   assert.ok(String(step.output ?? step.output_preview).startsWith('LEGACY-HEADER-'));
 });
+
+test('#296: >64 KiB Pi native tool completions merge with their call and keep failure status and summaries', async t => {
+  const { admin, h } = await fixture(t);
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,phase,created_at,updated_at) VALUES('t-pi-huge','101','development.issue','completed','#296 Pi oversized tool events','done','2026-12-01T08:00:00Z','2026-12-01T08:10:00Z')");
+  await seed(h.store, "INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,ended_at,status,context_snapshot,config_snapshot,role,harness) VALUES('run-pi-huge','t-pi-huge','execution',1,1,'2026-12-01T08:00:05Z','2026-12-01T08:05:00Z','succeeded','{}','{}','dev','pi')");
+  const insRow = async data => {
+    const [row] = await h.store.pg.sql`INSERT INTO task_history (task_id,type,data,created_at,run_id,actor)
+      VALUES ('t-pi-huge','role_run_event',${JSON.stringify(data)},'2026-12-01T08:01:00Z','run-pi-huge','harness') RETURNING id`;
+    return Number(row.id);
+  };
+  const hugeText = 'HUGE-PI-RESULT-' + 'X'.repeat(70000) + '-END';
+  const hugeArgs = 'HUGE-PI-ARGS-' + 'Y'.repeat(70000) + '-END';
+
+  const okStart = await insRow({ type: 'tool_call', data: { harness_event: 'tool', phase: 'started', name: 'read', call_id: 'huge-ok', arguments: { path: 'big.txt' } } });
+  const okEndRef = await traceEvent(h.store, 't-pi-huge', 'role_run_event', { type: 'tool_result', data: { harness_event: 'tool', phase: 'completed', name: 'read', call_id: 'huge-ok', result: { content: [{ type: 'text', text: hugeText }] }, isError: false } }, 'run-pi-huge', 'harness', [], new Date('2026-12-01T08:01:10Z'));
+  const failStart = await insRow({ type: 'tool_call', data: { harness_event: 'tool', phase: 'started', name: 'bash', call_id: 'huge-fail', arguments: { command: 'npm test' } } });
+  const failEndRef = await traceEvent(h.store, 't-pi-huge', 'role_run_event', { type: 'tool_result', data: { harness_event: 'tool', phase: 'completed', name: 'bash', call_id: 'huge-fail', result: { content: [{ type: 'text', text: hugeText }] }, isError: true } }, 'run-pi-huge', 'harness', [], new Date('2026-12-01T08:01:20Z'));
+  const argStartRef = await traceEvent(h.store, 't-pi-huge', 'role_run_event', { type: 'tool_call', data: { harness_event: 'tool', phase: 'started', name: 'write', call_id: 'huge-args', arguments: { path: 'big-out.txt', content: hugeArgs } } }, 'run-pi-huge', 'harness', [], new Date('2026-12-01T08:01:30Z'));
+  const argEnd = await insRow({ type: 'tool_result', data: { harness_event: 'tool', phase: 'completed', name: 'write', call_id: 'huge-args', result: { content: [{ type: 'text', text: 'WRITE-OK' }] }, isError: false } });
+  const idOf = ref => Number(ref.slice('task_history:'.length));
+
+  const detail = await admin('/api/tasks/t-pi-huge');
+  assert.equal(detail.status, 200);
+  const block = detail.value.role_runs.find(item => item.run_id === 'run-pi-huge');
+  assert.deepEqual(block.steps_summary, { steps: 3, tools: 2, commands: 1, has_error: true }, 'oversized completions still merge and report failure');
+  const loaded = await runSteps(admin, 't-pi-huge', 'run-pi-huge');
+  assert.deepEqual(loaded.steps_summary, block.steps_summary, 'collapsed and expanded summaries agree for oversized events');
+  assert.equal(loaded.history_steps.length, 3, 'each native call is one merged step, never a second generic event');
+  const byTool = new Map(loaded.history_steps.map(step => [step.tool, step]));
+  const read = byTool.get('read');
+  assert.ok(read);
+  assert.equal(read.status, 'ok');
+  assert.equal(read.arguments.path, 'big.txt');
+  assert.equal(read.output, null);
+  assert.equal(read.output_omitted, true);
+  assert.equal(read.oversize, true);
+  assert.equal(read.input_source, `task_history:${okStart}`);
+  assert.equal(read.output_source, okEndRef, 'the oversized completion stays readable through its own source');
+  const bash = byTool.get('bash');
+  assert.ok(bash);
+  assert.equal(bash.status, 'error', 'an oversized isError completion marks the merged step failed');
+  assert.equal(bash.arguments.command, 'npm test');
+  assert.equal(bash.output_omitted, true);
+  assert.equal(bash.input_source, `task_history:${failStart}`);
+  assert.equal(bash.output_source, failEndRef);
+  const write = byTool.get('write');
+  assert.ok(write);
+  assert.equal(write.status, 'ok');
+  assert.equal(write.arguments, null);
+  assert.equal(write.input_omitted, true);
+  assert.equal(write.input_source, argStartRef, 'oversized arguments remain readable through their own source');
+  assert.equal(write.output.content[0].text, 'WRITE-OK');
+  assert.equal(write.output_source, `task_history:${argEnd}`);
+  const source = await admin(`/api/tasks/t-pi-huge/source?ref=${encodeURIComponent(okEndRef)}`);
+  assert.equal(source.status, 200);
+  assert.ok(JSON.stringify(source.value).includes('HUGE-PI-RESULT-'));
+});

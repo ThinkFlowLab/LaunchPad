@@ -714,6 +714,37 @@ test('oversized tool arguments and role event bodies keep on-demand source folds
   assert.ok(resultFold, 'a folded result or event source exists');
 });
 
+test('oversized Pi native merged tool steps keep args/result source folds without becoming a generic event', () => {
+  const page = consolePage();
+  const block = {
+    run_id: 'run-pi-huge-ui', index_label: '1', name: 'Dev', state: 'completed', findings: [], summary: '完成',
+    run_input: { role: 'dev', purpose: null, refs: [], goal: '读取大文件' }, run_output: { summary: '完成', findings: [] },
+    steps_loaded: true, steps_summary: { steps: 2, tools: 1, commands: 1, has_error: true },
+    history_steps: [
+      { id: 'huge-ok', kind: 'tool', tool: 'read', call_id: 'huge-ok', created_at: '2026-11-24T08:01:01Z', status: 'ok', arguments: { path: 'big.txt' }, output: null, output_omitted: true, oversize: true, input_source: 'task_history:1', output_source: 'task_history:2' },
+      { id: 'huge-fail', kind: 'tool', tool: 'bash', call_id: 'huge-fail', created_at: '2026-11-24T08:01:02Z', status: 'error', arguments: { command: 'npm test' }, output: null, output_omitted: true, oversize: true, input_source: 'task_history:3', output_source: 'task_history:4' },
+    ],
+  };
+  page.run(`globalThis.__hugeRuns = [${JSON.stringify(block)}]; renderRoleRunTimeline({ id: 't-pi-huge-ui' }, [], __hugeRuns, document.getElementById('role-runs-list'));`);
+  const middle = page.$('role-runs-list').querySelector('details.role-middle-fold');
+  middle.open = true;
+  middle.listeners.toggle[0]();
+  const text = nodeText(middle);
+  assert.equal(middle.querySelectorAll('.exec-tool').length, 2, 'merged oversized completions do not add generic event entries');
+  assert.ok(text.includes('big.txt'));
+  assert.ok(text.includes('npm test'));
+  assert.ok(text.includes('失败'));
+  assert.equal(middle.querySelectorAll('details.exec-result-fold').length, 2, 'oversized results keep on-demand source folds');
+  assert.ok(nodeText(middle.querySelector('summary')).includes('2 步'));
+  assert.ok(nodeText(middle.querySelector('summary')).includes('工具 1'));
+  assert.ok(nodeText(middle.querySelector('summary')).includes('命令 1'));
+  assert.ok(nodeText(middle.querySelector('summary')).includes('出现过错误'));
+  const resultSource = page.run(`stepSourceText('task_history:4', { schema_version: 1, data: { type: 'tool_result', data: { result: { content: [{ type: 'text', text: 'HUGE-PI-RESULT' }] } } } })`);
+  assert.equal(resultSource, 'HUGE-PI-RESULT', 'the oversized completion source unfolds to readable Pi result text');
+  const argsSource = page.run(`stepSourceText('task_history:3', { schema_version: 1, data: { type: 'tool_call', data: { arguments: { command: 'npm test' } } } })`);
+  assert.match(argsSource, /"command": "npm test"/);
+});
+
 test('protocol tool results render readable text while raw JSON stays in the raw-record fold', () => {
   const page = consolePage();
   const steps = [
@@ -1029,4 +1060,175 @@ test('lazy step response still repaints the same terminal task after a poll adva
   assert.ok(!text.includes('展开后读取本棒中间过程'), 'the terminal task is not left on the unloaded placeholder');
   assert.equal(page.run('__termRuns[0].steps_loaded'), true);
   assert.equal(stepRequests, 1, 'the cached per-run steps are used once');
+});
+
+
+test('model logs added in history mode are counted, hidden-preview requests dedupe one-to-one, and call ids must match strictly', () => {
+  const page = consolePage();
+  // (a) history has a role_result step + an unmatched model log: summary counts both steps.
+  const baseBlock = {
+    run_id: 'run-model-log', index_label: '1', name: 'Dev', state: 'completed', findings: [], summary: '完成',
+    run_input: { role: 'dev', purpose: null, refs: [], goal: '修复' }, run_output: { summary: '完成', findings: [] },
+    steps_loaded: true, steps_summary: { steps: 1, tools: 0, commands: 0, has_error: false },
+    history_steps: [
+      { id: 'rr', kind: 'role_result', tool: 'submit_role_result', created_at: '2026-11-24T08:01:00Z', status: 'ok', arguments: null, output: { summary: 'done', findings: [] }, source_ref: 'task_history:1' },
+    ],
+  };
+  const modelLog = [{ id: 'm-log', task_id: 't-model-log', run_id: 'run-model-log', created_at: '2026-11-24T08:00:30Z', content: JSON.stringify({ type: 'model', content: 'MODEL-ONLY-IN-LOG' }) }];
+  page.run(`globalThis.__modelLogRuns = [${JSON.stringify(baseBlock)}]; renderRoleRunTimeline({ id: 't-model-log' }, ${JSON.stringify(modelLog)}, __modelLogRuns, document.getElementById('role-runs-list'));`);
+  let middle = page.$('role-runs-list').querySelector('details.role-middle-fold');
+  middle.open = true;
+  middle.listeners.toggle[0]();
+  assert.ok(nodeText(middle).includes('MODEL-ONLY-IN-LOG'));
+  assert.ok(nodeText(middle.querySelector('summary')).includes('2 步'));
+  assert.ok(nodeText(middle.querySelector('summary')).includes('工具 0'));
+
+  // (b) read-only viewer history request (hidden preview) + public model log are one request, not two entries.
+  const viewerBlock = {
+    ...baseBlock,
+    run_id: 'run-viewer-model',
+    steps_summary: { steps: 1, tools: 0, commands: 0, has_error: false },
+    history_steps: [
+      { id: 'hidden-model', kind: 'model', created_at: '2026-11-24T08:01:00Z', status: 'ok', body_omitted: true, input_source: null, output_source: null, source_ref: null, model: 'gpt-5.4', output: null },
+    ],
+  };
+  const viewerLogs = [{ id: 'view-log', task_id: 't-viewer', run_id: 'run-viewer-model', created_at: '2026-11-24T08:01:05Z', content: JSON.stringify({ type: 'model', content: 'PUBLIC MODEL TEXT' }) }];
+  page.run(`globalThis.__viewerRuns = [${JSON.stringify(viewerBlock)}]; renderRoleRunTimeline({ id: 't-viewer' }, ${JSON.stringify(viewerLogs)}, __viewerRuns, document.getElementById('role-runs-list'));`);
+  middle = page.$('role-runs-list').querySelector('details.role-middle-fold');
+  middle.open = true;
+  middle.listeners.toggle[0]();
+  const viewerText = nodeText(middle);
+  assert.equal(viewerText.includes('当前授权看不到这条原始记录。'), true);
+  assert.equal(viewerText.includes('PUBLIC MODEL TEXT'), false, 'the same request is not shown twice');
+  assert.equal(middle.querySelectorAll('.exec-model').length, 1);
+  assert.ok(nodeText(middle.querySelector('summary')).includes('1 步'));
+
+  // (c) mismatched explicit call ids are different calls even with identical tool/path; the extra log is kept.
+  const distinctBlock = {
+    ...baseBlock,
+    run_id: 'run-call-ids',
+    steps_summary: { steps: 1, tools: 1, commands: 0, has_error: false },
+    history_steps: [
+      { id: 'hist-a', kind: 'tool', tool: 'read_file', call_id: 'call-a', created_at: '2026-11-24T08:00:05Z', status: 'ok', arguments: { path: 'src/same.ts' }, output: { content: 'A' }, input_source: 'task_history:1', output_source: 'task_history:2' },
+    ],
+  };
+  const distinctLogs = [
+    { id: 'log-b', task_id: 't-call-ids', run_id: 'run-call-ids', created_at: '2026-11-24T08:00:06Z', content: JSON.stringify({ type: 'tool', name: 'read_file', call_id: 'call-b', arguments: { path: 'src/same.ts' }, result: { content: 'B' } }) },
+  ];
+  page.run(`globalThis.__callIdRuns = [${JSON.stringify(distinctBlock)}]; renderRoleRunTimeline({ id: 't-call-ids' }, ${JSON.stringify(distinctLogs)}, __callIdRuns, document.getElementById('role-runs-list'));`);
+  middle = page.$('role-runs-list').querySelector('details.role-middle-fold');
+  middle.open = true;
+  middle.listeners.toggle[0]();
+  const distinctText = nodeText(middle);
+  assert.ok(distinctText.includes('B'), 'the log-only call with a different call_id must be retained');
+  assert.equal(distinctText.split('src/same.ts').length - 1, 2);
+  assert.ok(nodeText(middle.querySelector('summary')).includes('2 步'));
+  assert.ok(nodeText(middle.querySelector('summary')).includes('工具 2'));
+
+  // (d) legacy logs without call ids consume history steps one-to-one instead of one history step swallowing both.
+  const noIdLogs = [
+    { id: 'legacy-1', task_id: 't-call-ids', run_id: 'run-call-ids', created_at: '2026-11-24T08:00:05Z', content: JSON.stringify({ type: 'tool', name: 'read_file', arguments: { path: 'src/same.ts' }, result: { content: 'A' } }) },
+    { id: 'legacy-2', task_id: 't-call-ids', run_id: 'run-call-ids', created_at: '2026-11-24T08:00:05Z', content: JSON.stringify({ type: 'tool', name: 'read_file', arguments: { path: 'src/same.ts' }, result: { content: 'A' } }) },
+  ];
+  page.run(`globalThis.__legacyRuns = [${JSON.stringify(distinctBlock)}]; renderRoleRunTimeline({ id: 't-call-ids' }, ${JSON.stringify(noIdLogs)}, __legacyRuns, document.getElementById('role-runs-list'));`);
+  middle = page.$('role-runs-list').querySelector('details.role-middle-fold');
+  middle.open = true;
+  middle.listeners.toggle[0]();
+  assert.equal(middle.querySelectorAll('.exec-tool').length, 2, 'one duplicated log remains after the history step is consumed');
+  assert.ok(nodeText(middle.querySelector('summary')).includes('2 步'));
+});
+
+test('collapsed and expanded summaries both include log-only tool/command/model steps', async () => {
+  const stepsByRun = {
+    'run-mixed-summary': {
+      run_id: 'run-mixed-summary', steps_loaded: true,
+      steps_summary: { steps: 2, tools: 1, commands: 0, has_error: false },
+      history_steps: [
+        { id: 'm1', kind: 'model', created_at: '2026-11-24T08:00:50Z', status: 'ok', input_source: 'model_requests:r:request', output_source: 'model_requests:r:response', model: 'gpt-5.4', output_preview: '读取文件。', output_preview_truncated: false, arguments: null, output: null },
+        { id: 't1', kind: 'tool', tool: 'read_file', created_at: '2026-11-24T08:00:55Z', status: 'ok', arguments: { path: 'src/a.ts' }, output: { content: 'body' }, input_source: 'task_history:1', output_source: 'task_history:2' },
+      ],
+    },
+    'run-mixed-tool-model': {
+      run_id: 'run-mixed-tool-model', steps_loaded: true,
+      steps_summary: { steps: 1, tools: 1, commands: 0, has_error: false },
+      history_steps: [
+        { id: 't-only', kind: 'tool', tool: 'read_file', created_at: '2026-11-24T08:00:55Z', status: 'ok', arguments: { path: 'src/a.ts' }, output: { content: 'body' }, input_source: 'task_history:1', output_source: 'task_history:2' },
+      ],
+    },
+    'run-mixed-model-tool': {
+      run_id: 'run-mixed-model-tool', steps_loaded: true,
+      steps_summary: { steps: 1, tools: 0, commands: 0, has_error: false },
+      history_steps: [
+        { id: 'm-only', kind: 'model', created_at: '2026-11-24T08:00:50Z', status: 'ok', input_source: 'model_requests:r:request', output_source: 'model_requests:r:response', model: 'gpt-5.4', output_preview: '读取文件。', output_preview_truncated: false, arguments: null, output: null },
+      ],
+    },
+  };
+  const page = loadConsole(['static/app.js', 'static/views.js'], (_method, path) => {
+    const match = /^\/api\/tasks\/t-mixed-summary\/runs\/([^/]+)\/steps$/.exec(path);
+    if (match && stepsByRun[match[1]]) return [200, stepsByRun[match[1]]];
+    return [200, {}];
+  });
+  page.run("scroller = node => node; taskMetricsCard = () => element('section','');");
+  const logs = [
+    { id: 'c-log', task_id: 't-mixed-summary', run_id: 'run-mixed-summary', created_at: '2026-11-24T08:00:58Z', content: JSON.stringify({ type: 'command', command: 'npm test', output: 'ok', exit_code: 0 }) },
+  ];
+  const block = {
+    run_id: 'run-mixed-summary', index_label: '1', name: 'Dev', role: 'dev', state: 'completed', verdict_badge: '已完成',
+    summary: '完成', findings: [], harness: 'pi', model: 'gpt', duration_ms: 3000,
+    run_input: { role: 'dev', purpose: null, refs: [], goal: '混合摘要' }, run_output: { summary: '完成', findings: [] },
+    steps_loaded: false, history_steps: [], steps_summary: { steps: 2, tools: 1, commands: 0, has_error: false },
+  };
+  page.run(`globalThis.__mixedSummaryRuns = [${JSON.stringify(block)}]; renderRoleRunTimeline({ id: 't-mixed-summary' }, ${JSON.stringify(logs)}, __mixedSummaryRuns, document.getElementById('role-runs-list'));`);
+  let middle = page.$('role-runs-list').querySelector('details.role-middle-fold');
+  const before = nodeText(middle.querySelector('summary'));
+  assert.ok(before.includes('3 步'), before);
+  assert.ok(before.includes('工具 1'), before);
+  assert.ok(before.includes('命令 1'), before);
+  middle.open = true;
+  middle.listeners.toggle[0]();
+  await new Promise(resolve => setTimeout(resolve, 25));
+  middle = page.$('role-runs-list').querySelector('details.role-middle-fold');
+  assert.equal(nodeText(middle.querySelector('summary')), before, 'collapsed and expanded summaries use the same merged counts');
+  const text = nodeText(middle);
+  for (const expected of ['npm test', 'read_file', '读取文件。']) assert.ok(text.includes(expected), expected);
+
+  // History tool only + log-only model: the added model log is counted in both collapsed and expanded summaries.
+  const toolOnlyBlock = {
+    ...block,
+    run_id: 'run-mixed-tool-model',
+    steps_summary: { steps: 1, tools: 1, commands: 0, has_error: false },
+  };
+  const modelLog = [{ id: 'm-log', task_id: 't-mixed-summary', run_id: 'run-mixed-tool-model', created_at: '2026-11-24T08:00:30Z', content: JSON.stringify({ type: 'model', content: 'MODEL-ONLY-IN-LOG' }) }];
+  page.run(`globalThis.__toolModelRuns = [${JSON.stringify(toolOnlyBlock)}];
+    renderRoleRunTimeline({ id: 't-mixed-summary' }, ${JSON.stringify(modelLog)}, __toolModelRuns, document.getElementById('role-runs-list'));`);
+  middle = page.$('role-runs-list').querySelector('details.role-middle-fold');
+  const modelBefore = nodeText(middle.querySelector('summary'));
+  assert.ok(modelBefore.includes('2 步'), modelBefore);
+  assert.ok(modelBefore.includes('工具 1'), modelBefore);
+  middle.open = true;
+  middle.listeners.toggle[0]();
+  await new Promise(resolve => setTimeout(resolve, 25));
+  middle = page.$('role-runs-list').querySelector('details.role-middle-fold');
+  assert.equal(nodeText(middle.querySelector('summary')), modelBefore, 'model log count stays identical after expanding');
+  assert.ok(nodeText(middle).includes('MODEL-ONLY-IN-LOG'));
+
+  // History model only + log-only tool: the added tool log is counted in both collapsed and expanded summaries.
+  const modelOnlyBlock = {
+    ...block,
+    run_id: 'run-mixed-model-tool',
+    steps_summary: { steps: 1, tools: 0, commands: 0, has_error: false },
+  };
+  const toolLog = [{ id: 't-log', task_id: 't-mixed-summary', run_id: 'run-mixed-model-tool', created_at: '2026-11-24T08:00:58Z', content: JSON.stringify({ type: 'tool', name: 'write_file', arguments: { path: 'src/b.ts' }, result: { content: 'WRITTEN' } }) }];
+  page.run(`globalThis.__modelToolRuns = [${JSON.stringify(modelOnlyBlock)}];
+    renderRoleRunTimeline({ id: 't-mixed-summary' }, ${JSON.stringify(toolLog)}, __modelToolRuns, document.getElementById('role-runs-list'));`);
+  middle = page.$('role-runs-list').querySelector('details.role-middle-fold');
+  const toolBefore = nodeText(middle.querySelector('summary'));
+  assert.ok(toolBefore.includes('2 步'), toolBefore);
+  assert.ok(toolBefore.includes('工具 1'), toolBefore);
+  middle.open = true;
+  middle.listeners.toggle[0]();
+  await new Promise(resolve => setTimeout(resolve, 25));
+  middle = page.$('role-runs-list').querySelector('details.role-middle-fold');
+  assert.equal(nodeText(middle.querySelector('summary')), toolBefore, 'tool log count stays identical after expanding');
+  assert.ok(nodeText(middle).includes('WRITTEN'));
 });

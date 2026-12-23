@@ -257,13 +257,15 @@ async function loadRunStepMetadata(store: Store, taskId: string): Promise<Map<st
       SELECT DISTINCT run_id,tool_call_id FROM rows WHERE type='tool_started' AND tool_call_id IS NOT NULL
     ), classified AS (
       SELECT r.*,
-        (r.body_characters<=65536 AND r.valid_json AND r.event_type='tool_call' AND r.event_harness_event='tool'
+        (r.valid_json AND r.event_type='tool_call' AND r.event_harness_event='tool'
           AND NOT EXISTS (SELECT 1 FROM native_calls n WHERE n.run_id=r.run_id AND n.tool_call_id=r.event_call_id)
           AND (r.event_call_id IS NOT NULL OR NOT f.has_native_tools)) AS role_tool_start,
-        (r.body_characters<=65536 AND r.valid_json AND r.event_type='tool_result' AND r.event_harness_event='tool'
+        (r.valid_json AND r.event_type='tool_result' AND r.event_harness_event='tool'
           AND NOT EXISTS (SELECT 1 FROM native_calls n WHERE n.run_id=r.run_id AND n.tool_call_id=r.event_call_id)
           AND (r.event_call_id IS NOT NULL OR NOT f.has_native_tools)) AS role_tool_completion,
-        (r.type='role_run_event' AND (
+        (r.type='role_run_event' AND NOT (
+          r.valid_json AND r.event_harness_event='tool' AND r.event_type IN ('tool_call','tool_result')
+        ) AND (
           r.body_characters>65536
           OR (r.body_characters<=65536 AND NOT r.valid_json)
           OR r.legacy_event_header
@@ -331,9 +333,30 @@ async function loadRunStepMetadata(store: Store, taskId: string): Promise<Map<st
 async function loadRunStepRows(store: Store, taskId: string, runId: string): Promise<Row[]> {
   const characters = () => store.pg.sql.unsafe('(' + historyBodyCharactersSql + ')');
   return oldRows(await store.pg.sql`SELECT id,task_id,type,run_id,created_at,CASE WHEN ${characters()}<=65536 THEN data END AS data,
-      CASE WHEN ${characters()}>65536 THEN task_history_field(data,'call_id') END AS oversize_call_id,
-      CASE WHEN ${characters()}>65536 THEN task_history_field(data,'name') END AS oversize_name,
-      CASE WHEN ${characters()}>65536 THEN task_history_field(data,'observation_error')='true' END AS oversize_error,
+      CASE WHEN ${characters()}>65536 THEN coalesce(task_history_field(data,'call_id'), task_history_field(data,'event_call_id'),
+        CASE WHEN task_history_json(data) IS NOT NULL THEN coalesce(task_history_json(data)#>>'{data,call_id}',task_history_json(data)#>>'{data,callId}',task_history_json(data)#>>'{data,toolCallId}') END) END AS oversize_call_id,
+      CASE WHEN ${characters()}>65536 THEN coalesce(task_history_field(data,'name'), task_history_field(data,'event_name'),
+        CASE WHEN task_history_json(data) IS NOT NULL THEN coalesce(task_history_json(data)#>>'{data,name}',task_history_json(data)#>>'{data,title}') END) END AS oversize_name,
+      CASE WHEN ${characters()}>65536 THEN
+        CASE WHEN type='role_run_event' THEN
+          coalesce(task_history_field(data,'event_is_error'),'false')='true'
+          OR task_history_field(data,'event_status') IN ('failed','error')
+          OR (task_history_json(data) IS NOT NULL AND (
+            task_history_json(data)#>>'{data,isError}'='true' OR task_history_json(data)#>>'{data,is_error}'='true'
+            OR task_history_json(data)#>>'{data,failed}'='true' OR task_history_json(data)#>>'{data,status}' IN ('failed','error')
+            OR (jsonb_typeof(task_history_json(data)#>'{data,result}')='object' AND (
+              coalesce(task_history_json(data)#>>'{data,result,error}','') NOT IN ('','false','null')
+              OR task_history_json(data)#>>'{data,result,isError}'='true'
+              OR task_history_json(data)#>>'{data,result,is_error}'='true'
+              OR task_history_json(data)#>>'{data,result,failed}'='true'))
+          ))
+        ELSE task_history_field(data,'observation_error')='true' END
+      END AS oversize_error,
+      CASE WHEN ${characters()}>65536 AND type='role_run_event' THEN task_history_field(data,'type') END AS oversize_event_type,
+      CASE WHEN ${characters()}>65536 AND type='role_run_event' THEN
+        coalesce(task_history_field(data,'event_harness_event'),
+          CASE WHEN task_history_json(data) IS NOT NULL THEN task_history_json(data)#>>'{data,harness_event}' END)
+      END AS oversize_harness_event,
       CASE WHEN type='model_request' THEN task_history_field(data,'request_id') END AS model_request_id
     FROM task_history WHERE task_id=${taskId} AND run_id=${runId}
       AND type IN ('tool_started','tool_observation','role_run_event','model_request','role_result','delivery_nominated','manager_direct_delivery','acceptance','acceptance_evaluated')
@@ -1071,6 +1094,76 @@ async function buildHistoryStepsForRun(
           oversize: true,
           body_omitted: !allowPrivate,
         });
+      } else if (row.type === 'role_run_event'
+        && (row.oversize_event_type === 'tool_call' || row.oversize_event_type === 'tool_result')
+        && row.oversize_harness_event === 'tool') {
+        // Pi/Codex native tool events can exceed the detail limit too. Their blob header still carries call_id, name,
+        // type and failure state, so merge them with the matching started step just like small events and keep a
+        // source-backed fold for the oversized arguments or result.
+        const evType = String(row.oversize_event_type);
+        const callId = row.oversize_call_id ? String(row.oversize_call_id) : null;
+        if (isNativeDuplicate(callId)) continue;
+        const name = String(row.oversize_name || 'tool');
+        const failed = row.oversize_error === true || row.oversize_error === 'true' || Number(row.oversize_error) === 1;
+        const openForName = eventToolOpenByName.get(name) ?? [];
+        let existing: any = null;
+        if (callId && eventToolSteps.has(callId)) existing = eventToolSteps.get(callId);
+        else if (callId) existing = openForName.find(step => !step.call_id) ?? null;
+        else existing = openForName.find(step => !step.call_id) ?? null;
+        if (evType === 'tool_result') {
+          if (existing) {
+            existing.output = null;
+            existing.output_omitted = true;
+            existing.oversize = true;
+            if (allowPrivate) existing.output_source = `task_history:${row.id}`;
+            if (failed) existing.status = 'error';
+            else if (existing.status === 'running' || existing.status === 'unknown') existing.status = 'ok';
+            if (allowPrivate) existing.source_ref = existing.input_source || existing.output_source || `task_history:${row.id}`;
+            const index = openForName.indexOf(existing);
+            if (index !== -1) openForName.splice(index, 1);
+            eventToolOpenByName.set(name, openForName);
+          } else {
+            const step: any = {
+              id: `hist:${row.id}`,
+              kind: 'tool',
+              tool: name,
+              call_id: callId,
+              created_at: row.created_at,
+              status: failed ? 'error' : 'ok',
+              source_ref: allowPrivate ? `task_history:${row.id}` : null,
+              input_source: null,
+              output_source: allowPrivate ? `task_history:${row.id}` : null,
+              arguments: null,
+              output: null,
+              output_omitted: true,
+              oversize: true,
+              body_omitted: !allowPrivate,
+            };
+            if (callId) eventToolSteps.set(callId, step);
+            steps.push(step);
+          }
+        } else {
+          const step: any = {
+            id: `hist:${row.id}`,
+            kind: 'tool',
+            tool: name,
+            call_id: callId,
+            created_at: row.created_at,
+            status: failed ? 'error' : 'running',
+            source_ref: allowPrivate ? `task_history:${row.id}` : null,
+            input_source: allowPrivate ? `task_history:${row.id}` : null,
+            output_source: null,
+            arguments: null,
+            output: null,
+            input_omitted: true,
+            oversize: true,
+            body_omitted: !allowPrivate,
+          };
+          if (callId) eventToolSteps.set(callId, step);
+          openForName.push(step);
+          eventToolOpenByName.set(name, openForName);
+          steps.push(step);
+        }
       } else {
         // Any other step row whose body exceeds the detail limit keeps a placeholder that reads the original through
         // its source on demand; when the viewer cannot read the run, it carries the omission reason instead.

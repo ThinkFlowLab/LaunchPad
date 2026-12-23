@@ -1017,6 +1017,13 @@ function stepSourceText(ref, value) {
   if (payload && typeof payload.content === 'string' && payload.content) return payload.content;
   if (payload && typeof payload.output === 'string' && payload.output) return payload.output;
   if (payload && payload.observation && payload.observation.data && typeof payload.observation.data.content === 'string') return payload.observation.data.content;
+  if (payload && payload.result !== undefined && payload.result !== null) {
+    const text = toolOutputText(payload.result);
+    if (text) return text;
+  }
+  if (payload && payload.arguments !== undefined && payload.arguments !== null) {
+    return typeof payload.arguments === 'string' ? payload.arguments : JSON.stringify(payload.arguments, null, 2);
+  }
   return JSON.stringify(data, null, 2);
 }
 
@@ -1894,12 +1901,20 @@ function summarizeExecutionEntries(entries) {
 function mergeStepSummaries(a, b) {
   if (!a) return b;
   if (!b) return a;
-  const steps = Math.max(Number(a.steps) || 0, Number(b.steps) || 0);
-  const useA = (Number(a.steps) || 0) >= (Number(b.steps) || 0);
+  const parts = summary => {
+    const steps = Math.max(0, Number(summary.steps) || 0);
+    const tools = Math.max(0, Number(summary.tools) || 0);
+    const commands = Math.max(0, Number(summary.commands) || 0);
+    return { steps, tools, commands, other: Math.max(0, steps - tools - commands) };
+  };
+  const left = parts(a), right = parts(b);
+  const tools = Math.max(left.tools, right.tools);
+  const commands = Math.max(left.commands, right.commands);
+  const other = Math.max(left.other, right.other);
   return {
-    steps,
-    tools: Number(useA ? a.tools : b.tools) || 0,
-    commands: Number(useA ? a.commands : b.commands) || 0,
+    steps: tools + commands + other,
+    tools,
+    commands,
     has_error: Boolean(a.has_error || b.has_error),
   };
 }
@@ -2042,43 +2057,50 @@ function roleLogToolInfo(value) {
   const callId = value?.call_id ?? value?.callId ?? value?.toolCallId ?? null;
   return { isCommand, name, args, callId: callId !== null && callId !== undefined && String(callId) ? String(callId) : null };
 }
-function roleLogMatchesHistoryTool(value, log, historyToolSteps) {
-  if (!historyToolSteps.length) return false;
+function isHistoryModelRequestStep(step) {
+  return step?.kind === 'model' && step.input_missing !== true
+    && (!!step.input_source || !!step.output_source || step.input_omitted === true || step.output_omitted === true
+      || step.body_omitted === true || !!step.model);
+}
+function roleLogMatchesHistoryToolStep(value, log, step) {
+  const tool = String(step?.tool || '');
+  if (!tool) return false;
   const { isCommand, name, args, callId } = roleLogToolInfo(value);
+  const rawStepCallId = step.call_id ?? step.callId ?? null;
+  const stepCallId = rawStepCallId !== null && rawStepCallId !== undefined && String(rawStepCallId) ? String(rawStepCallId) : null;
+  // Two real call ids are definitive: equal ids are the same call, unequal ids are different calls even when the tool
+  // and path/command match. Only fall back to name/arguments/time when at least one side has no call id.
+  if (callId && stepCallId) return callId === stepCallId;
+  const sameName = tool === name
+    || (COMMAND_LOG_TOOLS.has(tool) && (COMMAND_LOG_TOOLS.has(name) || isCommand));
+  if (!sameName) return false;
+  const hArgs = step.arguments && typeof step.arguments === 'object' ? step.arguments : {};
   const logCommand = typeof args.command === 'string' && args.command ? args.command.trim() : null;
   const logPath = typeof args.path === 'string' && args.path ? args.path.trim() : null;
-  const logTime = log.created_at || '';
-  return historyToolSteps.some(step => {
-    const tool = String(step.tool || '');
-    if (!tool) return false;
-    if (callId && step.call_id && String(step.call_id) === callId) return true;
-    const sameName = tool === name
-      || (COMMAND_LOG_TOOLS.has(tool) && (COMMAND_LOG_TOOLS.has(name) || isCommand));
-    if (!sameName) return false;
-    const hArgs = step.arguments && typeof step.arguments === 'object' ? step.arguments : {};
-    const hCommand = typeof hArgs.command === 'string' && hArgs.command ? hArgs.command.trim() : null;
-    if (logCommand && hCommand) return logCommand === hCommand;
-    const hPath = typeof hArgs.path === 'string' && hArgs.path ? hArgs.path.trim() : null;
-    if (logPath && hPath) return logPath === hPath;
-    const lt = Date.parse(logTime), ht = Date.parse(step.created_at || '');
-    if (!Number.isNaN(lt) && !Number.isNaN(ht)) return Math.abs(lt - ht) <= (callId ? 15000 : 5000);
-    return !logCommand && !logPath && !hCommand && !hPath;
-  });
+  const hCommand = typeof hArgs.command === 'string' && hArgs.command ? hArgs.command.trim() : null;
+  if (logCommand && hCommand) return logCommand === hCommand;
+  const hPath = typeof hArgs.path === 'string' && hArgs.path ? hArgs.path.trim() : null;
+  if (logPath && hPath) return logPath === hPath;
+  const lt = Date.parse(log.created_at || ''), ht = Date.parse(step.created_at || '');
+  if (!Number.isNaN(lt) && !Number.isNaN(ht)) return Math.abs(lt - ht) <= (callId ? 15000 : 5000);
+  return !logCommand && !logPath && !hCommand && !hPath;
 }
-function roleLogMatchesHistoryModel(value, log, historyModelSteps, hasRequestSteps) {
-  if (hasRequestSteps) return true;
+function roleLogMatchesHistoryModelStep(value, log, step) {
   const text = String(value?.content || '').replace(/\s+/g, ' ').trim();
-  if (!text) return false;
-  const lt = Date.parse(log.created_at || '');
-  return historyModelSteps.some(step => {
-    const hText = String(step.output_preview ?? (typeof step.output === 'string' ? step.output : '')).replace(/\s+/g, ' ').trim();
-    if (!hText) return false;
+  const hText = String(step?.output_preview ?? (typeof step?.output === 'string' ? step.output : '')).replace(/\s+/g, ' ').trim();
+  const lt = Date.parse(log.created_at || ''), ht = Date.parse(step?.created_at || '');
+  const timeDelta = Number.isNaN(lt) || Number.isNaN(ht) ? null : Math.abs(lt - ht);
+  if (text && hText) {
     const textMatch = text === hText || text.includes(hText) || hText.includes(text);
     if (!textMatch) return false;
-    const ht = Date.parse(step.created_at || '');
-    if (Number.isNaN(lt) || Number.isNaN(ht)) return true;
-    return Math.abs(lt - ht) <= 15000;
-  });
+    return timeDelta === null || timeDelta <= 60000;
+  }
+  if (!hText) {
+    // A hidden/omitted preview has no text to compare; match the public model log to the history step by time so a
+    // read-only viewer does not get both a permission placeholder and the same request as a second model entry.
+    return timeDelta === null || timeDelta <= 60000;
+  }
+  return false;
 }
 
 function renderRoleRunTimeline(task, logs, roleRuns, container) {
@@ -2123,10 +2145,28 @@ function renderRoleRunTimeline(task, logs, roleRuns, container) {
     const steeringSource = cachedData ? (Array.isArray(cachedData.steering) ? cachedData.steering : []) : (Array.isArray(block.steering) ? block.steering : []);
     const backendSummary = cachedData?.steps_summary || block.steps_summary || null;
 
-    const requestSteps = historySteps.filter(step => step.kind === 'model' && step.input_source);
-    const historyToolSteps = historySteps.filter(step => step.kind === 'tool');
-    const historyModelSteps = historySteps.filter(step => step.kind === 'model');
-    const hasHistoryRequestSteps = requestSteps.length > 0;
+    const requestSteps = historySteps.filter(isHistoryModelRequestStep);
+    const historyToolCandidates = historySteps.filter(step => step.kind === 'tool').map(step => ({ step, matched: false }));
+    const historyModelCandidates = historySteps.filter(step => step.kind === 'model')
+      .map(step => ({ step, matched: false, request: isHistoryModelRequestStep(step) }));
+    const matchHistoryToolLog = (value, log) => {
+      for (const candidate of historyToolCandidates) {
+        if (candidate.matched) continue;
+        if (roleLogMatchesHistoryToolStep(value, log, candidate.step)) { candidate.matched = true; return true; }
+      }
+      return false;
+    };
+    const matchHistoryModelLog = (value, log) => {
+      for (const candidate of historyModelCandidates) {
+        if (candidate.matched || !candidate.request) continue;
+        if (roleLogMatchesHistoryModelStep(value, log, candidate.step)) { candidate.matched = true; return true; }
+      }
+      for (const candidate of historyModelCandidates) {
+        if (candidate.matched || candidate.request) continue;
+        if (roleLogMatchesHistoryModelStep(value, log, candidate.step)) { candidate.matched = true; return true; }
+      }
+      return false;
+    };
     const entries = [];
     let order = 0;
     let addedLogStep = false;
@@ -2141,16 +2181,16 @@ function renderRoleRunTimeline(task, logs, roleRuns, container) {
     const logItems = prepareRoleViewLogs(filteredLogs);
     if (historySteps.length > 0) {
       // Per-run history steps are normalized and complete for harnesses that record them, but task_logs can still
-      // contain real tool/command steps from an older or partially recorded run. Deduplicate by overlap instead of
-      // discarding all step logs.
+      // contain real tool/command/model steps from an older or partially recorded run. Match one-to-one by call id,
+      // tool/arguments/time or model text/time so only genuinely uncovered log steps remain.
       for (const step of historySteps) addHistory(step);
       for (const item of logItems) {
         const value = item.value;
         if (isRoleStepLogValue(value)) {
           if (value.type === 'model') {
-            if (!roleLogMatchesHistoryModel(value, item.log, historyModelSteps, hasHistoryRequestSteps)) addLog(item.log);
+            if (!matchHistoryModelLog(value, item.log)) { addLog(item.log); addedLogStep = true; }
           } else {
-            if (!roleLogMatchesHistoryTool(value, item.log, historyToolSteps)) { addLog(item.log); addedLogStep = true; }
+            if (!matchHistoryToolLog(value, item.log)) { addLog(item.log); addedLogStep = true; }
           }
         } else {
           addLog(item.log);
