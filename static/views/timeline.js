@@ -1199,8 +1199,7 @@ function bindModelRequestLoaders(spec, readSource) {
   };
 }
 
-function buildRoleRunIoNodes(task, block, stepSpecs, readSource, promptState = {}) {
-  const wrapper = element('div', '', 'role-run-io');
+function buildRoleRunInputBox(task, block, stepSpecs, readSource, promptState = {}) {
   const inputBox = element('section', '', 'role-run-io-block role-run-input');
   inputBox.append(element('h4', '本棒输入', 'role-run-io-title'));
   const input = block.run_input && typeof block.run_input === 'object' ? block.run_input : {};
@@ -1250,8 +1249,10 @@ function buildRoleRunIoNodes(task, block, stepSpecs, readSource, promptState = {
     addInput(fold);
   }
   if (!inputFields) addInput(element('p', '未记录本棒输入说明。', 'muted'));
-  wrapper.append(inputBox);
+  return inputBox;
+}
 
+function buildRoleRunOutputBox(block, stepSpecs) {
   const outputBox = element('section', '', 'role-run-io-block role-run-output');
   outputBox.append(element('h4', '本棒输出', 'role-run-io-title'));
   const output = block.run_output && typeof block.run_output === 'object' ? block.run_output : {};
@@ -1293,27 +1294,87 @@ function buildRoleRunIoNodes(task, block, stepSpecs, readSource, promptState = {
   const rawOutputs = stepSpecs.filter(spec => spec.roleResultKind && spec.rawData !== undefined && spec.rawData !== null);
   if (rawOutputs.length) addOutput(rawRecordFold(rawOutputs.at(-1).rawData));
   if (!outputFields) addOutput(element('p', '未记录本棒输出。', 'muted'));
-  wrapper.append(outputBox);
+  return outputBox;
+}
+
+function buildRoleRunIoNodes(task, block, stepSpecs, readSource, promptState = {}) {
+  const wrapper = element('div', '', 'role-run-io');
+  const inputBox = buildRoleRunInputBox(task, block, stepSpecs, readSource, promptState);
+  const outputBox = buildRoleRunOutputBox(block, stepSpecs);
+  wrapper.append(inputBox, outputBox);
+  wrapper._inputBox = inputBox;
+  wrapper._outputBox = outputBox;
   return wrapper;
 }
 
 function buildRoleRunSummaryNode(block, modelMeta, totalSteps, durText) {
   const summary = element('summary', '', 'role-run-summary');
   const left = element('div', '', 'role-run-title-row');
-  left.append(
-    element('strong', `${block.index_label}. ${block.name}`, 'role-run-name'),
-    badge(block.verdict_badge, roleVerdictTone(block.state)),
-  );
-  if (block.summary) left.append(element('span', displayRoleSummary(block.summary), 'role-run-brief'));
+  const nameNode = element('strong', `${block.index_label}. ${block.name}`, 'role-run-name');
+  const badgeNode = badge(block.verdict_badge, roleVerdictTone(block.state));
+  const briefNode = element('span', block.summary ? displayRoleSummary(block.summary) : '', 'role-run-brief');
+  briefNode.hidden = !block.summary;
+  left.append(nameNode, badgeNode, briefNode);
   const right = element('div', '', 'role-run-meta');
-  if (modelMeta) right.append(element('span', modelMeta, 'role-run-model'));
-  right.append(element('span', `${totalSteps} 步`, 'role-run-count'));
-  const durationNode = durText ? element('span', durText, 'role-run-duration') : null;
-  if (durationNode) right.append(durationNode);
+  const modelNode = element('span', modelMeta || '', 'role-run-model');
+  modelNode.hidden = !modelMeta;
+  const countNode = element('span', `${totalSteps} 步`, 'role-run-count');
+  const durationNode = element('span', durText || '', 'role-run-duration');
+  durationNode.hidden = !durText;
+  right.append(modelNode, countNode, durationNode);
   summary.append(left, right);
-  summary._metaNode = right;
-  summary._durationNode = durationNode;
-  return summary;
+  return { summary, nameNode, badgeNode, briefNode, modelNode, countNode, durationNode };
+}
+
+function updateRoleRunSummary(outer, block, modelMeta, totalSteps, durText) {
+  let parts = outer._summaryParts;
+  if (!parts) {
+    parts = buildRoleRunSummaryNode(block, modelMeta, totalSteps, durText);
+    const oldSummary = outer.querySelector?.('summary');
+    if (oldSummary) oldSummary.replaceWith(parts.summary); else outer.replaceChildren(parts.summary, outer._body);
+    outer._summaryParts = parts;
+    return;
+  }
+  const nameText = `${block.index_label}. ${block.name}`;
+  if (parts.nameNode.textContent !== nameText) parts.nameNode.textContent = nameText;
+  if (parts.badgeNode.textContent !== block.verdict_badge) parts.badgeNode.textContent = block.verdict_badge;
+  const tone = roleVerdictTone(block.state);
+  const badgeClass = 'status' + (tone ? ' status-' + tone : '');
+  if (parts.badgeNode.className !== badgeClass) parts.badgeNode.className = badgeClass;
+  const brief = block.summary ? displayRoleSummary(block.summary) : '';
+  if (parts.briefNode.textContent !== brief) parts.briefNode.textContent = brief;
+  parts.briefNode.hidden = !brief;
+  const model = modelMeta || '';
+  if (parts.modelNode.textContent !== model) parts.modelNode.textContent = model;
+  parts.modelNode.hidden = !model;
+  const count = `${totalSteps} 步`;
+  if (parts.countNode.textContent !== count) parts.countNode.textContent = count;
+  const duration = durText || '';
+  if (parts.durationNode.textContent !== duration) parts.durationNode.textContent = duration;
+  parts.durationNode.hidden = !duration;
+}
+
+function insertBeforeNode(parent, node, anchor) {
+  if (typeof parent.insertBefore === 'function') { parent.insertBefore(node, anchor || null); return; }
+  // Fallback for the lightweight DOM stand-in used by static unit tests.
+  if (node.parentElement) node.remove();
+  if (anchor) {
+    const index = parent.children.indexOf(anchor);
+    parent.children.splice(index, 0, node);
+    node.parentElement = parent;
+  } else {
+    parent.append(node);
+  }
+}
+
+function syncChildrenInOrder(parent, desired) {
+  for (const child of [...parent.children]) if (!desired.includes(child)) child.remove();
+  for (let index = 0; index < desired.length; index++) {
+    const node = desired[index];
+    if (parent.children[index] === node) continue;
+    if (node.parentElement && typeof parent.insertBefore !== 'function') node.remove();
+    insertBeforeNode(parent, node, parent.children[index] || null);
+  }
 }
 
 function renderRoleRunTimeline(task, logs, roleRuns, container) {
@@ -1404,12 +1465,12 @@ function renderRoleRunTimeline(task, logs, roleRuns, container) {
     const totalSteps = stepSpecs.length;
     const modelMeta = [block.harness ? harnessName(block.harness) : null, block.model || null].filter(Boolean).join(' · ');
     const durText = typeof formatDurationMs === 'function' && block.duration_ms != null ? formatDurationMs(block.duration_ms) : '';
-    const headerSig = JSON.stringify([block.state, block.verdict_badge, block.summary, modelMeta, totalSteps]);
     const rawOutputs = stepSpecs.filter(spec => spec.roleResultKind && spec.rawData !== undefined && spec.rawData !== null);
     // The input section and 完整提示词 fold appear only once the first model request is recorded, so they belong to its signature.
     const firstModelInputSource = stepSpecs.find(spec => spec.modelRequest && spec.inputSource)?.inputSource || null;
-    const ioSig = JSON.stringify([block.purpose || null, block.run_input || null, block.run_output || null, firstModelInputSource,
-      rawOutputs.map(spec => [spec.key, spec.rawData])]);
+    const inputSig = JSON.stringify([block.purpose || null, block.run_input || null, firstModelInputSource]);
+    const outputSig = JSON.stringify([block.run_output || null, block.summary || null,
+      Array.isArray(block.run_output?.findings) ? null : block.findings || null, rawOutputs.map(spec => [spec.key, spec.rawData])]);
 
     let outer = existingNodes.get(runId);
     const hasFault = stepSpecs.some(s => s.defaultOpen);
@@ -1445,30 +1506,29 @@ function renderRoleRunTimeline(task, logs, roleRuns, container) {
       if (!outer._body) outer._body = outer.querySelector?.('.role-run-body') || outer.children[1];
     }
 
-    if (outer.dataset.signature !== headerSig) {
-      outer.dataset.signature = headerSig;
-      const summaryNode = buildRoleRunSummaryNode(block, modelMeta, totalSteps, durText);
-      const oldSummary = outer.querySelector?.('summary');
-      if (oldSummary) oldSummary.replaceWith(summaryNode); else outer.replaceChildren(summaryNode, outer._body);
-      outer._metaNode = summaryNode._metaNode;
-      outer._durationNode = summaryNode._durationNode;
-    } else if (outer._durationNode) {
-      if (durText) {
-        if (outer._durationNode.textContent !== durText) outer._durationNode.textContent = durText;
-      } else {
-        outer._durationNode.remove();
-        outer._durationNode = null;
-      }
-    } else if (durText && outer._metaNode) {
-      outer._durationNode = element('span', durText, 'role-run-duration');
-      outer._metaNode.append(outer._durationNode);
-    }
+    updateRoleRunSummary(outer, block, modelMeta, totalSteps, durText);
 
-    if (outer._ioSig !== ioSig) {
-      const previousIo = outer._io;
+    if (!outer._io) {
       outer._io = buildRoleRunIoNodes(task, block, stepSpecs, readSource, outer._ioState);
-      outer._ioSig = ioSig;
-      if (previousIo && previousIo.parentElement === outer._body) previousIo.replaceWith(outer._io);
+      outer._ioInputSig = inputSig;
+      outer._ioOutputSig = outputSig;
+    } else {
+      if (outer._ioInputSig !== inputSig) {
+        const nextInput = buildRoleRunInputBox(task, block, stepSpecs, readSource, outer._ioState);
+        const currentInput = outer._io._inputBox;
+        if (currentInput && currentInput.parentElement === outer._io) currentInput.replaceWith(nextInput);
+        else outer._io.append(nextInput);
+        outer._io._inputBox = nextInput;
+        outer._ioInputSig = inputSig;
+      }
+      if (outer._ioOutputSig !== outputSig) {
+        const nextOutput = buildRoleRunOutputBox(block, stepSpecs);
+        const currentOutput = outer._io._outputBox;
+        if (currentOutput && currentOutput.parentElement === outer._io) currentOutput.replaceWith(nextOutput);
+        else outer._io.append(nextOutput);
+        outer._io._outputBox = nextOutput;
+        outer._ioOutputSig = outputSig;
+      }
     }
 
     // Reuse unchanged step folds so polling keeps open/loaded steps and does not rebuild the list.
@@ -1499,9 +1559,7 @@ function renderRoleRunTimeline(task, logs, roleRuns, container) {
       orderedSteps.push(wrapper);
     }
     outer._stepNodes = nextStepNodes;
-    if (outer._stepList.children.length !== orderedSteps.length || orderedSteps.some((node, idx) => outer._stepList.children[idx] !== node)) {
-      outer._stepList.replaceChildren(...orderedSteps);
-    }
+    syncChildrenInOrder(outer._stepList, orderedSteps);
 
     const body = outer._body;
     const hasSteps = stepSpecs.length > 0;
@@ -1570,14 +1628,7 @@ function renderRoleRunTimeline(task, logs, roleRuns, container) {
     nextChildren.push(outer);
   }
 
-  if (typeof container.insertBefore === 'function') {
-    nextChildren.forEach((node, idx) => {
-      if (container.children[idx] !== node) container.insertBefore(node, container.children[idx] || null);
-    });
-    [...container.children].filter(node => !nextChildren.includes(node)).forEach(node => node.remove());
-  } else {
-    container.replaceChildren(...nextChildren);
-  }
+  syncChildrenInOrder(container, nextChildren);
 
   if (cmdBox) {
     const targetParent = activeBody || $('task-layout');

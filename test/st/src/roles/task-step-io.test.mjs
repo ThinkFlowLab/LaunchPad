@@ -1,12 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
+import { TaskEngine } from '../../../../dist/agent/engine.js';
 
 import { seed } from '../../../fixtures/store.mjs';
 const longOutput = 'A'.repeat(6990) + 'LONG-END';
 
 async function fixture(t) {
-  const h = await harness(t), { admin } = await setup(h), a = await account(admin);
+  const h = await harness(t, undefined, store => ({ engine: new TaskEngine(store, { call: async () => null }) })), { admin } = await setup(h), a = await account(admin);
   await repository(admin, a.id, '101');
   await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,phase,created_at,updated_at) VALUES('t-io','101','development.issue','running','#1207 step input and output','model','2026-11-24T08:00:00Z','2026-11-24T08:10:00Z')",
   );

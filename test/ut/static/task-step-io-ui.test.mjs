@@ -464,10 +464,22 @@ test('role timeline polling keeps the source cache, reuses step folds and preser
 
   const cmd = page.$('timeline-command');
   assert.equal(cmd.parentElement, outer.querySelector('.role-run-body'));
+  const promptFold = outer.querySelector('details.role-run-prompt-fold');
+  assert.ok(promptFold);
+  promptFold.open = true;
+  promptFold.listeners.toggle[0]();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.match(nodeText(promptFold), /提示词/);
   page.run(`globalThis.__outer = document.getElementById('role-runs-list').querySelector('details.role-run-fold');
     globalThis.__body = __outer.querySelector('.role-run-body');
     globalThis.__summary = __outer.querySelector('summary');
     globalThis.__step = __outer.querySelector('details.step-fold');
+    globalThis.__firstWrapper = __step.parentElement;
+    globalThis.__stepSummary = __step.querySelector('summary');
+    globalThis.__stepSummary.focus();
+    globalThis.__inputBox = __outer.querySelector('.role-run-input');
+    globalThis.__promptFold = __inputBox.querySelector('details.role-run-prompt-fold');
+    globalThis.__promptBody = __promptFold.querySelector('.role-run-prompt-body');
     globalThis.__cmd = document.getElementById('timeline-command');
     globalThis.__replace = { body: 0, summary: 0 };
     const originalBodyReplace = __body.replaceChildren.bind(__body);
@@ -476,6 +488,8 @@ test('role timeline polling keeps the source cache, reuses step folds and preser
     __summary.replaceWith = (...nodes) => { __replace.summary++; return originalSummaryReplace(...nodes); };
     __body.scrollTop = 37;
     __step.querySelector('.step-fold-body').scrollTop = 53;
+    __inputBox.scrollTop = 17;
+    __promptBody.scrollTop = 29;
     __cmd.scrollTop = 71;
     __runs[0].duration_ms = 4000;
     renderRoleRunTimeline({ id: 't-poll' }, [], __runs, document.getElementById('role-runs-list'));`);
@@ -496,13 +510,38 @@ test('role timeline polling keeps the source cache, reuses step folds and preser
   const again = page.$('role-runs-list').querySelector('details.role-run-fold');
   const stepAgain = again.querySelector('details.step-fold');
   assert.equal(page.run(`__step === document.getElementById('role-runs-list').querySelector('details.role-run-fold details.step-fold')`), true, 'the open step fold is reused');
-  assert.equal(page.run(`__replace.body`), 0, 'updating role IO replaces only the IO node, not the whole body');
-  assert.equal(page.run(`__replace.summary`), 1, 'a structural summary change replaces only the summary');
+  assert.equal(page.run(`__replace.body`), 0, 'updating role IO replaces only the changed IO section, not the whole body');
+  assert.equal(page.run(`__replace.summary`), 0, 'summary text changes update in place');
+  assert.equal(page.run(`__outer.querySelector('summary') === __summary`), true);
+  assert.match(flatten(page, `__summary`), /处理中（更新）/);
+  assert.equal(page.run(`__outer.querySelector('.role-run-input') === __inputBox`), true, 'unchanged input section and open prompt fold stay in place');
+  assert.equal(page.run(`__inputBox.querySelector('details.role-run-prompt-fold') === __promptFold && __promptFold.open`), true);
+  assert.match(nodeText(page.run(`__promptFold`)), /提示词/);
+  assert.equal(page.run(`__inputBox.scrollTop === 17 && __promptBody.scrollTop === 29`), true);
   assert.equal(stepAgain.open, true);
   assert.match(nodeText(stepAgain.querySelectorAll('.step-io-body')[1]), /第一次回复/);
   assert.match(flatten(page, `document.getElementById('role-runs-list')`), /新发现/);
   assert.equal(page.run(`__cmd.parentElement === __body && __cmd.scrollTop === 71`), true);
   assert.equal(page.requests.filter(request => request.includes('/source?ref=')).length, sourceReads, 'polling does not refetch cached sources');
+
+  // A new step and summary count change keep existing step/list nodes (and focus/scroll) in place.
+  page.run(`__runs[0].summary = '处理中（新增步骤）';
+    __runs[0].run_output = { summary: '处理中（新增步骤）', findings: [{ description: '新发现' }] };
+    __runs[0].history_steps.push({ id: 'p2', kind: 'model', tool: null, created_at: '2026-11-24T08:01:15Z', status: 'ok', input_source: 'model_requests:r2:request', output_source: 'model_requests:r2:response', model: 'gpt', arguments: null, output: null });
+    renderRoleRunTimeline({ id: 't-poll' }, [], __runs, document.getElementById('role-runs-list'));`);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(page.run(`__outer.querySelector('summary') === __summary`), true);
+  assert.match(flatten(page, `__summary`), /2 步/);
+  assert.match(flatten(page, `__summary`), /处理中（新增步骤）/);
+  assert.equal(page.run(`__replace.summary`), 0);
+  const listAfter = page.$('role-runs-list').querySelector('.role-step-list');
+  assert.equal(listAfter.children.length, 2);
+  assert.equal(page.run(`__firstWrapper === document.getElementById('role-runs-list').querySelector('.role-step-list').children[0]`), true, 'the existing li wrapper stays in place');
+  assert.equal(page.run(`__step === __firstWrapper.children[0]`), true, 'the existing step details stays in place');
+  assert.equal(page.run(`document.getElementById('role-runs-list').querySelector('.role-step-list').children[1].children[0].dataset.stepKey`), 'p2');
+  assert.equal(page.run(`__stepSummary.ownerFocus`), true, 'focus on the existing step summary is retained');
+  assert.equal(page.run(`__step.querySelector('.step-fold-body').scrollTop === 53 && __body.scrollTop === 37`), true);
+  assert.equal(page.run(`__cmd.parentElement === __body && __cmd.scrollTop === 71`), true);
 });
 
 test('a later request with an unreadable previous source shows its own entries instead of the first-request note', async () => {
