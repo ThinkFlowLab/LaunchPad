@@ -30,17 +30,15 @@ async function login(page, h, password) {
   await page.getByLabel('用户名', { exact: true }).fill('administrator');
   await page.getByLabel('密码', { exact: true }).fill(password);
   await page.getByRole('button', { name: '登录', exact: true }).click();
-  // After #481, 390 puts 退出登录 in the account menu; wider screens keep the inline button.
+  // The phone header appears before the root redirects. A route change closes any menu opened on the old page.
+  await expect(page).toHaveURL(h.admin + '/#/workbench');
   const account = page.locator('#console-account');
-  await expect(account.or(page.getByRole('button', { name: '退出登录', exact: true })).first()).toBeVisible();
-  if (await account.isVisible()) {
-    // F7: the phone's sign-out really sits in the account menu, and the menu closes again.
-    await account.click();
-    const menu = page.locator('#console-account-menu');
-    await expect(menu.getByRole('button', { name: '退出登录', exact: true })).toBeVisible();
-    await page.keyboard.press('Escape');
-    await expect(menu).toBeHidden();
-  }
+  await expect(account).toBeVisible();
+  await account.click();
+  const menu = page.locator('#console-account-menu');
+  await expect(menu.getByRole('button', { name: '退出登录', exact: true })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(menu).toBeHidden();
 }
 
 async function metrics(page, name) {
