@@ -155,6 +155,7 @@ async function buildTaskFlow(
   const nominatedRuns = new Set<string>();
   const dispositionByRun = new Map<string, any>();
   const acceptanceByRun = new Map<string, any>();
+  const candidateProducerRun = new Map<string, string>();
   let latestAcceptance: any = null;
   const runsById = new Map(runs.map(run => [String(run.id), run]));
   const childRunByParent = new Map<string, Row>();
@@ -164,9 +165,12 @@ async function buildTaskFlow(
 
   for (const row of historyRows) {
     const data = parseJson(row.data);
-    if (!data) continue;
+    if (!data && row.type !== 'candidate') continue;
     const runId = row.run_id ? String(row.run_id) : null;
-    if (row.type === 'role_result') {
+    if (row.type === 'candidate') {
+      const candidateId = typeof row.candidate_id === 'string' ? row.candidate_id : typeof data?.id === 'string' ? data.id : null;
+      if (candidateId && runId) candidateProducerRun.set(candidateId, runId);
+    } else if (row.type === 'role_result') {
       if (runId) resultByRun.set(runId, data);
       if (data.assignment_id) resultByAssignment.set(String(data.assignment_id), data);
     } else if (row.type === 'role_handoff') {
@@ -363,7 +367,11 @@ async function buildTaskFlow(
       const evaluatorCandidateRevision = Number.isSafeInteger(acc?.revision) ? acc.revision
         : Number.isSafeInteger(Number(run.revision)) ? Number(run.revision) : undefined;
       const evaluatorCandidate = kind === 'evaluator' ? candidateSummary(taskCandidate, evaluatorCandidateId, evaluatorCandidateRevision) : null;
-      const writerCandidate = kind === 'writer' && currentCandidateId && String(run.candidate_id ?? '') === currentCandidateId
+      // A new writer run starts with the previous candidate already on task_records; only the run named by the
+      // candidate history row produced the current candidate (and it must have completed its role result).
+      const producerRunId = currentCandidateId ? candidateProducerRun.get(currentCandidateId) ?? null : null;
+      const writerCandidate = kind === 'writer' && currentCandidateId && producerRunId === runId
+        && (run.status === 'succeeded' || resultByRun.has(runId))
         ? candidateSummary(taskCandidate, currentCandidateId, Number.isSafeInteger(taskCandidate?.revision) ? taskCandidate.revision : undefined)
         : null;
       const evaluatorReason = explicitVerdictReason(verdictSource);
@@ -546,9 +554,10 @@ export async function attachTaskRoleFlows<T extends Record<string, any>>(store: 
   const snapshots = await roleSnapshots(store, [...snapshotIds]);
 
   const historyByTask = new Map<string, Row[]>();
-  for (const row of oldRows(await store.pg.sql`SELECT id,task_id,type,run_id,created_at,CASE WHEN length(data)<=32768 THEN data END AS data
+  for (const row of oldRows(await store.pg.sql`SELECT id,task_id,type,run_id,created_at,CASE WHEN length(data)<=32768 THEN data END AS data,
+      CASE WHEN type='candidate' THEN task_history_field(data,'id') END AS candidate_id
     FROM task_history WHERE task_id=ANY(${ids})
-    AND type IN ('role_result','role_handoff','delivery_nominated','manager_direct_delivery','manager_disposition','acceptance','acceptance_evaluated')
+    AND type IN ('role_result','role_handoff','delivery_nominated','manager_direct_delivery','manager_disposition','acceptance','acceptance_evaluated','candidate')
     ORDER BY id ASC`)) {
     const list = historyByTask.get(String(row.task_id)) ?? [];
     list.push(row);
@@ -814,9 +823,10 @@ export async function taskRoleTrace(store: Store, task: Record<string, any>, acc
 
   const snapshots = await roleSnapshots(store, [...new Set(runs.map(r => r.role_snapshot).filter(Boolean).map(String))]);
 
-  const structural = oldRows(await sql`SELECT id,task_id,type,run_id,created_at,CASE WHEN length(data)<=65536 THEN data END AS data
+  const structural = oldRows(await sql`SELECT id,task_id,type,run_id,created_at,CASE WHEN length(data)<=65536 THEN data END AS data,
+      CASE WHEN type='candidate' THEN task_history_field(data,'id') END AS candidate_id
     FROM task_history WHERE task_id=${taskId}
-    AND type IN ('role_result','role_handoff','delivery_nominated','manager_direct_delivery','manager_disposition','acceptance','acceptance_evaluated')
+    AND type IN ('role_result','role_handoff','delivery_nominated','manager_direct_delivery','manager_disposition','acceptance','acceptance_evaluated','candidate')
     ORDER BY id ASC`);
   const characters = () => sql.unsafe('(' + historyBodyCharactersSql + ')');
   const stepRows: Row[] = oldRows(await sql`SELECT id,task_id,type,run_id,created_at,CASE WHEN ${characters()}<=65536 THEN data END AS data,
@@ -853,7 +863,7 @@ export async function taskRoleTrace(store: Store, task: Record<string, any>, acc
 
   const eventsByRun = new Map<string, Row[]>();
   for (const row of historyRows) {
-    if (!row.run_id) continue;
+    if (!row.run_id || row.type === 'candidate') continue;
     const key = String(row.run_id);
     const list = eventsByRun.get(key) ?? [];
     list.push(row);

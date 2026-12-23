@@ -8,7 +8,6 @@ import {fields,fail,type Json} from '../core/security.js';
 import {TaskError} from '../agent/common.js';
 import {auditTask,traceEvent} from '../tasks/trace.js';
 import {oldRows} from '../tasks/repo/shape.js';
-import {resolvedTaskCandidate} from '../storage/payloads.js';
 import {rolePool,systemInstructions,roleTemplate,requiredRoles} from './pool.js';
 import {capabilityNames} from './protocol.js';
 import {catalog} from './catalog.js';
@@ -23,6 +22,11 @@ import { selectedModel, servesProject } from '../agent/model.js';
 // A resolve error names the configuration field before "：" in its detail; the API returns it as field.
 const resolveError=(error:unknown):never=>{if(error instanceof TaskError)fail(409,error.code,/^(roles\.[^：]+)：/.exec(error.detail??'')?.[1]);throw error;};
 const host=(url:string)=>{try{return new URL(url).host;}catch{return null;}};
+const parseJsonSafe=(raw:unknown):any=>{if(typeof raw!=='string'||!raw)return null;try{return JSON.parse(raw);}catch{return null;}};
+// Only the metadata the role trace shows; reading the task-record candidate must never expand file/body blobs on polling.
+const lightCandidate=(raw:unknown)=>{const c=parseJsonSafe(raw);if(!c||typeof c!=='object'||typeof c.id!=='string'||!c.id)return null;
+ return {id:c.id,revision:Number.isSafeInteger(c.revision)?c.revision:(Number.isFinite(Number(c.revision))?Number(c.revision):null),
+  artifacts:Array.isArray(c.artifacts)?c.artifacts.map((a:any)=>({kind:typeof a?.kind==='string'?a.kind:null,reference:typeof a?.reference==='string'?a.reference:null,version:typeof a?.version==='string'?a.version:null})):[]};};
 /** Every entry to role configuration (console, API, management agent) is this one service with the same project grant. */
 export async function roleApi(s:Store,user:Actor,method:string,url:URL,input:Json,cliConfig?:CliConfigSnapshot|null):Promise<Json|undefined>{
  const config=/^\/api\/repositories\/([^/]+)\/roles(?:\/(resolve))?$/.exec(url.pathname);
@@ -120,7 +124,7 @@ export async function roleApi(s:Store,user:Actor,method:string,url:URL,input:Jso
    return {instance_id:instance.id,pending:true,config_revision:current.revision};
   });
  }
- const task=/^\/api\/tasks\/([^/]+)\/roles$/.exec(url.pathname);if(task&&method==='GET'){const [taskRow]=oldRows(await s.pg.sql`SELECT t.id,t.repository_id,t.kind,t.status,t.phase,t.error_code,t.result,t.summary,tr.contract,tr.candidate,tr.revision AS record_revision FROM tasks t LEFT JOIN task_records tr ON tr.task_id=t.id WHERE t.id=${task[1]!} AND ${pgScope(s.pg.sql,user,'repository_id')}`);if(!taskRow)fail(404,'task_not_found');const after=Number(url.searchParams.get('after')??0),limit=Number(url.searchParams.get('limit')??50);if(!Number.isSafeInteger(after)||after<0||!Number.isSafeInteger(limit)||limit<1||limit>100)fail(400,'invalid_pagination');
+ const task=/^\/api\/tasks\/([^/]+)\/roles$/.exec(url.pathname);if(task&&method==='GET'){const [taskRow]=oldRows(await s.pg.sql`SELECT id,repository_id,kind,status,phase,error_code,result,summary FROM tasks WHERE id=${task[1]!} AND ${pgScope(s.pg.sql,user,'repository_id')}`);if(!taskRow)fail(404,'task_not_found');const after=Number(url.searchParams.get('after')??0),limit=Number(url.searchParams.get('limit')??50);if(!Number.isSafeInteger(after)||after<0||!Number.isSafeInteger(limit)||limit<1||limit>100)fail(400,'invalid_pagination');
   const assignments=oldRows(await s.pg.sql`SELECT seq AS sequence,id,task_id,instance_id,revision,candidate_version,status,input_ref,result_ref
     FROM role_assignments WHERE task_id=${task[1]!} AND seq>${after} ORDER BY seq LIMIT ${limit+1}`),more=assignments.length>limit;assignments.splice(limit);
   const instances=oldRows(await s.pg.sql`SELECT id,role,definition,harness,harness_state,sequence,updated_at,snapshot_id,config_revision,role_revision,pending_revision
@@ -132,11 +136,15 @@ export async function roleApi(s:Store,user:Actor,method:string,url:URL,input:Jso
   const saved=new Map((await s.pg.sql`SELECT id,snapshot FROM role_snapshots WHERE id=ANY(${ids})`).map(r=>[String(r.id),String(r.snapshot)]));
   const snapshots=Object.fromEntries(ids.map(id=>[id,JSON.parse(saved.get(String(id))??'null')]));
   const includeTrace = after === 0 && url.searchParams.get('trace') === '1';
-  // The role trace needs the task summary and the recorded contract/candidate to build each run's readable input.
-  const structured = { contract: taskRow!.contract ? JSON.parse(String(taskRow!.contract)) : null,
-    candidate: taskRow!.candidate ? resolvedTaskCandidate(s, JSON.parse(String(taskRow!.candidate))) : null,
-    revision: Number(taskRow!.record_revision ?? 0) };
-  const trace = includeTrace ? await taskRoleTrace(s,{...taskRow!,result:taskRow!.result?JSON.parse(String(taskRow!.result)):null,structured},user.context?{actor:user.context}:undefined) : {};
+  let trace: Record<string, unknown> = {};
+  if (includeTrace) {
+    // Read the heavy contract/candidate only for trace; keep polling free of task_records JSON/blob expansion.
+    const [record] = oldRows(await s.pg.sql`SELECT contract,candidate,revision FROM task_records WHERE task_id=${task[1]!}`);
+    const structured = { contract: parseJsonSafe(record?.contract ? String(record.contract) : null),
+      candidate: lightCandidate(record?.candidate),
+      revision: Number(record?.revision ?? 0) };
+    trace = await taskRoleTrace(s,{...taskRow!,result:taskRow!.result?parseJsonSafe(String(taskRow!.result)):null,structured},user.context?{actor:user.context}:undefined);
+  }
   return {instances,assignments,runs,snapshots,...trace,next_after:more?assignments.at(-1)!.sequence:null};}
 }
 export async function roleProbeApi(s:Store,user:Actor,method:string,url:URL,input:Json):Promise<Json|undefined>{

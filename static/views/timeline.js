@@ -553,12 +553,16 @@ function diffRequestEntries(previousEntries, currentEntries) {
   return { entries: additions, inherited: true, changed: true };
 }
 
-function summarizeModelRequest(data, previousData) {
+function summarizeModelRequest(data, previousData, options = {}) {
   const current = normalizeModelRequest(data);
   if (current.format === 'unknown') return { format: 'unknown', unknown: true, entries: [], inherited: false, changed: false, total: 0 };
-  // The first request of a run is already summarized as the role's input: keep its prompt out of the step body and
-  // expose it once in 本棒输入, while the complete request stays available in its own fold.
-  if (previousData === undefined || previousData === null) return { format: current.format, unknown: false, initial: true, entries: [], inherited: false, changed: false, total: current.entries.length };
+  if (previousData === undefined || previousData === null) {
+    // A previous request exists but its source could not be read: never claim this is the first request or hide additions.
+    if (options.previousUnavailable) return { format: current.format, unknown: false, initial: false, previousUnavailable: true, entries: current.entries, inherited: false, changed: false, total: current.entries.length };
+    // The first request of a run is already summarized as the role's input: keep its prompt out of the step body and
+    // expose it once in 本棒输入, while the complete request stays available in its own fold.
+    return { format: current.format, unknown: false, initial: true, entries: [], inherited: false, changed: false, total: current.entries.length };
+  }
   const previous = normalizeModelRequest(previousData);
   if (previous.format === 'unknown' || previous.format !== current.format) {
     return { format: current.format, unknown: false, entries: current.entries, inherited: false, changed: true, total: current.entries.length };
@@ -830,6 +834,9 @@ function renderRequestSummaryNodes(summary, fullData, options = {}) {
   const nodes = [];
   if (summary.initial) {
     nodes.push(element('p', '首轮完整提示词见本棒输入；需要时可在下方展开完整请求。', 'muted step-io-note'));
+  } else if (summary.previousUnavailable) {
+    nodes.push(element('p', '上一条请求记录不可读，以下直接列出本次请求条目；需要时可在下方展开完整请求。', 'muted step-io-note'));
+    for (const entry of summary.entries) nodes.push(requestEntryNode(entry));
   } else {
     if (summary.inherited) nodes.push(element('p', '沿用前文，完整上下文见本棒输入。', 'muted step-io-note'));
     if (!summary.entries.length) {
@@ -1167,11 +1174,13 @@ function bindModelRequestLoaders(spec, readSource) {
       const result = await readSource(spec.inputSource);
       if (!result.complete) return unreadableBody(result, 'step-io-missing');
       let previous = null;
+      let previousUnavailable = false;
       if (spec.previousInputSource) {
         const prev = await readSource(spec.previousInputSource).catch(() => null);
         if (prev?.complete) previous = prev.data;
+        else previousUnavailable = true;
       }
-      return renderRequestSummaryNodes(summarizeModelRequest(result.data, previous), result.data);
+      return renderRequestSummaryNodes(summarizeModelRequest(result.data, previous, { previousUnavailable }), result.data);
     },
   };
   spec.io.output = {
@@ -1299,8 +1308,11 @@ function buildRoleRunSummaryNode(block, modelMeta, totalSteps, durText) {
   const right = element('div', '', 'role-run-meta');
   if (modelMeta) right.append(element('span', modelMeta, 'role-run-model'));
   right.append(element('span', `${totalSteps} 步`, 'role-run-count'));
-  if (durText) right.append(element('span', durText, 'role-run-duration'));
+  const durationNode = durText ? element('span', durText, 'role-run-duration') : null;
+  if (durationNode) right.append(durationNode);
   summary.append(left, right);
+  summary._metaNode = right;
+  summary._durationNode = durationNode;
   return summary;
 }
 
@@ -1392,9 +1404,11 @@ function renderRoleRunTimeline(task, logs, roleRuns, container) {
     const totalSteps = stepSpecs.length;
     const modelMeta = [block.harness ? harnessName(block.harness) : null, block.model || null].filter(Boolean).join(' · ');
     const durText = typeof formatDurationMs === 'function' && block.duration_ms != null ? formatDurationMs(block.duration_ms) : '';
-    const headerSig = JSON.stringify([block.state, block.verdict_badge, block.summary, modelMeta, totalSteps, durText]);
+    const headerSig = JSON.stringify([block.state, block.verdict_badge, block.summary, modelMeta, totalSteps]);
     const rawOutputs = stepSpecs.filter(spec => spec.roleResultKind && spec.rawData !== undefined && spec.rawData !== null);
-    const ioSig = JSON.stringify([block.purpose || null, block.run_input || null, block.run_output || null,
+    // The input section and 完整提示词 fold appear only once the first model request is recorded, so they belong to its signature.
+    const firstModelInputSource = stepSpecs.find(spec => spec.modelRequest && spec.inputSource)?.inputSource || null;
+    const ioSig = JSON.stringify([block.purpose || null, block.run_input || null, block.run_output || null, firstModelInputSource,
       rawOutputs.map(spec => [spec.key, spec.rawData])]);
 
     let outer = existingNodes.get(runId);
@@ -1436,11 +1450,25 @@ function renderRoleRunTimeline(task, logs, roleRuns, container) {
       const summaryNode = buildRoleRunSummaryNode(block, modelMeta, totalSteps, durText);
       const oldSummary = outer.querySelector?.('summary');
       if (oldSummary) oldSummary.replaceWith(summaryNode); else outer.replaceChildren(summaryNode, outer._body);
+      outer._metaNode = summaryNode._metaNode;
+      outer._durationNode = summaryNode._durationNode;
+    } else if (outer._durationNode) {
+      if (durText) {
+        if (outer._durationNode.textContent !== durText) outer._durationNode.textContent = durText;
+      } else {
+        outer._durationNode.remove();
+        outer._durationNode = null;
+      }
+    } else if (durText && outer._metaNode) {
+      outer._durationNode = element('span', durText, 'role-run-duration');
+      outer._metaNode.append(outer._durationNode);
     }
 
     if (outer._ioSig !== ioSig) {
+      const previousIo = outer._io;
       outer._io = buildRoleRunIoNodes(task, block, stepSpecs, readSource, outer._ioState);
       outer._ioSig = ioSig;
+      if (previousIo && previousIo.parentElement === outer._body) previousIo.replaceWith(outer._io);
     }
 
     // Reuse unchanged step folds so polling keeps open/loaded steps and does not rebuild the list.
@@ -1452,8 +1480,11 @@ function renderRoleRunTimeline(task, logs, roleRuns, container) {
         spec.rawData ?? null, spec.sourceStamp ?? null, (spec.bodyNodes || []).some(node => node.classList?.contains('step-raw-record'))]);
       const previous = outer._stepNodes.get(spec.key);
       let details = previous && previous.sig === stepSig ? previous.details : null;
+      let wrapper = details ? previous.wrapper : null;
       if (!details) {
         details = createInnerStepFold(task, spec, foldState, { readSource });
+        wrapper = element('li', '', 'role-step-item');
+        wrapper.append(details);
         const cachedCaption = outer._captionCache.get(spec.key);
         if (cachedCaption) {
           spec.caption = cachedCaption;
@@ -1462,42 +1493,60 @@ function renderRoleRunTimeline(task, logs, roleRuns, container) {
         }
       }
       const numberNode = details.querySelector?.('.step-fold-num');
-      if (numberNode) numberNode.textContent = `${spec.index}.`;
-      nextStepNodes.set(spec.key, { details, sig: stepSig });
-      orderedSteps.push(details);
+      const numberText = `${spec.index}.`;
+      if (numberNode && numberNode.textContent !== numberText) numberNode.textContent = numberText;
+      nextStepNodes.set(spec.key, { details, wrapper, sig: stepSig });
+      orderedSteps.push(wrapper);
     }
     outer._stepNodes = nextStepNodes;
     if (outer._stepList.children.length !== orderedSteps.length || orderedSteps.some((node, idx) => outer._stepList.children[idx] !== node)) {
       outer._stepList.replaceChildren(...orderedSteps);
     }
 
-    if (stepSpecs.length) {
+    const body = outer._body;
+    const hasSteps = stepSpecs.length > 0;
+    if (hasSteps) {
       if (!outer._toolbar) {
         outer._toolbar = element('div', '', 'role-step-toolbar');
         outer._toolbarCount = element('span', '', 'muted');
         outer._toolbar.append(
           outer._toolbarCount,
           button('展开本棒步骤', () => {
-            for (const el of outer._body.querySelectorAll('details.step-fold')) {
+            for (const el of body.querySelectorAll('details.step-fold')) {
               el.open = true;
               if (el.dataset.stepKey) foldState.inner.set(el.dataset.stepKey, true);
               if (typeof el._activate === 'function') el._activate();
             }
           }, 'quiet btn-xs'),
           button('折叠本棒步骤', () => {
-            for (const el of outer._body.querySelectorAll('details.step-fold')) {
+            for (const el of body.querySelectorAll('details.step-fold')) {
               el.open = false;
               if (el.dataset.stepKey) foldState.inner.set(el.dataset.stepKey, false);
             }
           }, 'quiet btn-xs'),
         );
       }
-      outer._toolbarCount.textContent = `执行步骤（共 ${totalSteps} 步，点击单步展开输入与输出）`;
-      outer._body.replaceChildren(outer._io, outer._toolbar, outer._stepList);
+      const countText = `执行步骤（共 ${totalSteps} 步，点击单步展开输入与输出）`;
+      if (outer._toolbarCount.textContent !== countText) outer._toolbarCount.textContent = countText;
     } else {
-      outer._emptySteps = outer._emptySteps || element('p', block.state === 'running' ? '该角色已启动，正在等待首个步骤确认记录…' : '该角色本棒未产生额外步骤明细。', 'muted role-empty-steps');
-      outer._emptySteps.textContent = block.state === 'running' ? '该角色已启动，正在等待首个步骤确认记录…' : '该角色本棒未产生额外步骤明细。';
-      outer._body.replaceChildren(outer._io, outer._emptySteps);
+      outer._emptySteps = outer._emptySteps || element('p', '', 'muted role-empty-steps');
+      const emptyText = block.state === 'running' ? '该角色已启动，正在等待首个步骤确认记录…' : '该角色本棒未产生额外步骤明细。';
+      if (outer._emptySteps.textContent !== emptyText) outer._emptySteps.textContent = emptyText;
+    }
+    if (!outer._bodyMode) {
+      body.append(outer._io);
+      if (hasSteps) body.append(outer._toolbar, outer._stepList);
+      else body.append(outer._emptySteps);
+      outer._bodyMode = hasSteps ? 'steps' : 'empty';
+    } else if (outer._bodyMode === 'empty' && hasSteps) {
+      if (outer._emptySteps.parentElement === body) outer._emptySteps.replaceWith(outer._toolbar, outer._stepList);
+      else { outer._emptySteps.remove(); body.append(outer._toolbar, outer._stepList); }
+      outer._bodyMode = 'steps';
+    } else if (outer._bodyMode === 'steps' && !hasSteps) {
+      if (outer._toolbar.parentElement === body) outer._toolbar.replaceWith(outer._emptySteps);
+      else body.append(outer._emptySteps);
+      outer._stepList.remove();
+      outer._bodyMode = 'empty';
     }
 
     for (const spec of stepSpecs) if (spec.modelRequest) spec.captionCache = outer._captionCache;

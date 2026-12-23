@@ -1201,6 +1201,7 @@ button.danger{background:#a02b31;border-color:#a02b31;color:#fff}
 }
 
 /* Level 2: Inner Per-Step Fold */
+.role-step-item { list-style: none; margin: 0; padding: 0; min-width: 0; }
 .step-fold.step {
   padding: 0;
   border: 1px solid #e2e8f0;

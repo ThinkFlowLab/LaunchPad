@@ -81,6 +81,17 @@ test('Pi Responses requests show only newly added entries for the next step and 
   assert.ok(!firstRendered.includes('SYSTEM PROMPT SHOULD NOT REPEAT'));
   assert.ok(!firstRendered.includes('TASK INPUT'));
   assert.match(firstRendered, /完整请求/);
+
+  // When a previous request exists but cannot be read, do not mislabel this as the first request or hide its additions.
+  const missingPrevious = json(page, `summarizeModelRequest(${JSON.stringify(second)}, null, { previousUnavailable: true })`);
+  assert.equal(missingPrevious.initial, false);
+  assert.equal(missingPrevious.previousUnavailable, true);
+  assert.deepEqual(missingPrevious.entries.map(entry => entry.kind), ['system', 'user', 'tool_call', 'tool_result', 'user']);
+  const missingPreviousText = flatten(page, `renderRequestSummaryNodes(${JSON.stringify(missingPrevious)}, ${JSON.stringify(second)})`);
+  assert.match(missingPreviousText, /上一条请求记录不可读/);
+  assert.match(missingPreviousText, /工具调用/);
+  assert.match(missingPreviousText, /first file body/);
+  assert.ok(!missingPreviousText.includes('首轮完整提示词见本棒输入'));
 });
 
 test('Chat Completions requests normalize tool_calls and tool results for the incremental view', () => {
@@ -437,7 +448,12 @@ test('role timeline polling keeps the source cache, reuses step folds and preser
   page.run(`globalThis.__runs = [${JSON.stringify(block)}]; renderRoleRunTimeline({ id: 't-poll' }, [], __runs, document.getElementById('role-runs-list'));`);
   await new Promise(resolve => setTimeout(resolve, 20));
   const outer = page.$('role-runs-list').querySelector('details.role-run-fold');
+  const stepList = outer.querySelector('.role-step-list');
+  assert.equal(stepList.tagName, 'OL');
+  assert.equal(stepList.children[0].tagName, 'LI');
+  assert.ok(stepList.children[0].classList.contains('role-step-item'));
   const step = outer.querySelector('details.step-fold');
+  assert.equal(stepList.children[0].children[0], step);
   step.open = true;
   step.listeners.toggle[0]();
   await new Promise(resolve => setTimeout(resolve, 20));
@@ -446,17 +462,139 @@ test('role timeline polling keeps the source cache, reuses step folds and preser
   const sourceReads = page.requests.filter(request => request.includes('/source?ref=')).length;
   assert.ok(sourceReads >= 2);
 
-  page.run(`globalThis.__step = ${`document.getElementById('role-runs-list').querySelector('details.role-run-fold details.step-fold')`};
+  const cmd = page.$('timeline-command');
+  assert.equal(cmd.parentElement, outer.querySelector('.role-run-body'));
+  page.run(`globalThis.__outer = document.getElementById('role-runs-list').querySelector('details.role-run-fold');
+    globalThis.__body = __outer.querySelector('.role-run-body');
+    globalThis.__summary = __outer.querySelector('summary');
+    globalThis.__step = __outer.querySelector('details.step-fold');
+    globalThis.__cmd = document.getElementById('timeline-command');
+    globalThis.__replace = { body: 0, summary: 0 };
+    const originalBodyReplace = __body.replaceChildren.bind(__body);
+    __body.replaceChildren = (...nodes) => { __replace.body++; return originalBodyReplace(...nodes); };
+    const originalSummaryReplace = __summary.replaceWith.bind(__summary);
+    __summary.replaceWith = (...nodes) => { __replace.summary++; return originalSummaryReplace(...nodes); };
+    __body.scrollTop = 37;
+    __step.querySelector('.step-fold-body').scrollTop = 53;
+    __cmd.scrollTop = 71;
     __runs[0].duration_ms = 4000;
-    __runs[0].summary = '处理中（更新）';
+    renderRoleRunTimeline({ id: 't-poll' }, [], __runs, document.getElementById('role-runs-list'));`);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(json(page, '__replace'), { body: 0, summary: 0 }, 'a duration-only poll does not replace the body or summary');
+  assert.equal(page.run(`__outer.querySelector('summary') === __summary`), true);
+  assert.match(flatten(page, `__summary`), /4s/);
+  assert.equal(page.run(`__outer.querySelector('.role-run-body') === __body`), true);
+  assert.equal(page.run(`__body.scrollTop`), 37);
+  assert.equal(page.run(`__step.querySelector('.step-fold-body').scrollTop`), 53);
+  assert.equal(page.run(`__step === __outer.querySelector('details.step-fold')`), true);
+  assert.equal(page.run(`__cmd.parentElement === __body && __cmd.scrollTop === 71`), true, 'the live command panel stays in place');
+
+  page.run(`__runs[0].summary = '处理中（更新）';
     __runs[0].run_output = { summary: '处理中（更新）', findings: [{ description: '新发现' }] };
     renderRoleRunTimeline({ id: 't-poll' }, [], __runs, document.getElementById('role-runs-list'));`);
   await new Promise(resolve => setTimeout(resolve, 20));
   const again = page.$('role-runs-list').querySelector('details.role-run-fold');
   const stepAgain = again.querySelector('details.step-fold');
   assert.equal(page.run(`__step === document.getElementById('role-runs-list').querySelector('details.role-run-fold details.step-fold')`), true, 'the open step fold is reused');
+  assert.equal(page.run(`__replace.body`), 0, 'updating role IO replaces only the IO node, not the whole body');
+  assert.equal(page.run(`__replace.summary`), 1, 'a structural summary change replaces only the summary');
   assert.equal(stepAgain.open, true);
   assert.match(nodeText(stepAgain.querySelectorAll('.step-io-body')[1]), /第一次回复/);
   assert.match(flatten(page, `document.getElementById('role-runs-list')`), /新发现/);
+  assert.equal(page.run(`__cmd.parentElement === __body && __cmd.scrollTop === 71`), true);
   assert.equal(page.requests.filter(request => request.includes('/source?ref=')).length, sourceReads, 'polling does not refetch cached sources');
+});
+
+test('a later request with an unreadable previous source shows its own entries instead of the first-request note', async () => {
+  const secondRequest = {
+    model: 'gpt', input: [
+      { role: 'developer', content: '提示词' },
+      { role: 'user', content: '任务' },
+      { type: 'function_call', call_id: 'call_1', name: 'read_file', arguments: '{"path":"src/a.ts"}' },
+      { type: 'function_call_output', call_id: 'call_1', output: '新增工具结果' },
+    ],
+  };
+  const secondResponse = { id: 'r2', model: 'gpt', content: '完成', thinking: '', tool_calls: [], stop_reason: 'completed', usage: {} };
+  const sources = { 'model_requests:r1:request': { complete: false, missing_reason: 'not_captured_or_unavailable' }, 'model_requests:r2:request': secondRequest, 'model_requests:r2:response': secondResponse };
+  const page = loadConsole(['static/app.js', 'static/views.js'], (_method, path) => {
+    const marker = '/source?ref=';
+    const at = path.indexOf(marker);
+    if (at >= 0) {
+      const ref = decodeURIComponent(path.slice(at + marker.length));
+      return [200, { source: sources[ref] ?? { complete: false, missing_reason: 'not_captured_or_unavailable' } }];
+    }
+    return [200, {}];
+  });
+  page.run("scroller = node => node; taskMetricsCard = () => element('section','');");
+  const block = {
+    run_id: 'r-missing-prev', index_label: '1', name: 'Dev', role: 'dev', kind: 'writer', state: 'completed', verdict_badge: '已完成',
+    summary: '完成', findings: [], harness: 'pi', model: 'gpt', duration_ms: 1000, default_open: true,
+    run_input: { role: 'dev', purpose: null, refs: [], goal: '任务' }, run_output: { summary: '完成', findings: [] },
+    history_steps: [
+      { id: 'm1', kind: 'model', tool: null, created_at: '2026-11-24T08:01:00Z', status: 'ok', input_source: 'model_requests:r1:request', output_source: 'model_requests:r1:response', model: 'gpt', arguments: null, output: null },
+      { id: 'm2', kind: 'model', tool: null, created_at: '2026-11-24T08:01:10Z', status: 'ok', input_source: 'model_requests:r2:request', output_source: 'model_requests:r2:response', model: 'gpt', arguments: null, output: null },
+    ],
+  };
+  page.run(`globalThis.__runs = [${JSON.stringify(block)}]; renderRoleRunTimeline({ id: 't-missing-prev' }, [], __runs, document.getElementById('role-runs-list'));`);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  const steps = page.$('role-runs-list').querySelectorAll('details.step-fold');
+  steps[1].open = true;
+  steps[1].listeners.toggle[0]();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  const input = steps[1].querySelectorAll('.step-io-body')[0];
+  assert.match(nodeText(input), /上一条请求记录不可读/);
+  assert.ok(!nodeText(input).includes('首轮完整提示词见本棒输入'));
+  const direct = input.querySelectorAll(':scope > .io-entry');
+  assert.equal(direct.length, 4);
+  assert.match(nodeText(direct[2]), /read_file（读取文件）/);
+  assert.match(nodeText(direct[3]), /新增工具结果/);
+});
+
+test('a running role gains 本棒输入 完整提示词 when its first model request arrives', async () => {
+  const request = { model: 'gpt', input: [{ role: 'developer', content: '系统提示词' }, { role: 'user', content: '任务' }] };
+  const page = loadConsole(['static/app.js', 'static/views.js'], (_method, path) => {
+    if (path.includes('/source?ref=')) {
+      const ref = decodeURIComponent(path.slice(path.indexOf('/source?ref=') + '/source?ref='.length));
+      return [200, { source: ref === 'model_requests:first:request' ? request : { complete: false, missing_reason: 'not_captured_or_unavailable' } }];
+    }
+    return [200, {}];
+  });
+  page.run("scroller = node => node; taskMetricsCard = () => element('section','');");
+  const block = {
+    run_id: 'r-first', index_label: '1', name: 'Dev', role: 'dev', kind: 'writer', state: 'running', verdict_badge: '正在执行',
+    summary: '处理中', findings: [], harness: 'pi', model: 'gpt', duration_ms: 500, default_open: true,
+    run_input: { role: 'dev', purpose: null, refs: [], goal: '任务' }, run_output: { summary: '处理中', findings: [] },
+    history_steps: [],
+  };
+  page.run(`globalThis.__runs = [${JSON.stringify(block)}]; renderRoleRunTimeline({ id: 't-first-late' }, [], __runs, document.getElementById('role-runs-list'));`);
+  await new Promise(resolve => setTimeout(resolve, 10));
+  let outer = page.$('role-runs-list').querySelector('details.role-run-fold');
+  assert.equal(outer.querySelector('details.role-run-prompt-fold'), null);
+  page.run(`__runs[0].history_steps = [{ id: 'first', kind: 'model', tool: null, created_at: '2026-11-24T08:01:00Z', status: 'ok', input_source: 'model_requests:first:request', output_source: 'model_requests:first:response', model: 'gpt', arguments: null, output: null }];
+    renderRoleRunTimeline({ id: 't-first-late' }, [], __runs, document.getElementById('role-runs-list'));`);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  outer = page.$('role-runs-list').querySelector('details.role-run-fold');
+  const promptFold = outer.querySelector('details.role-run-prompt-fold');
+  assert.ok(promptFold, 'the first model request adds the 本棒输入 prompt fold');
+  promptFold.open = true;
+  promptFold.listeners.toggle[0]();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.match(nodeText(promptFold), /系统提示词/);
+});
+
+test('writer output only shows a candidate when the run output carries one', () => {
+  const page = consolePage();
+  const base = { run_id: 'd1', name: 'Dev', state: 'failed', findings: [], run_input: { role: 'dev', purpose: null, refs: [], goal: '修复' }, run_output: { summary: null, findings: [] } };
+  const failed = page.run(`(() => {
+    const node = buildRoleRunIoNodes({ id: 't' }, ${JSON.stringify(base)}, [], async () => ({ complete: false, text: 'x' }));
+    const walk = n => typeof n === 'string' ? n : [n.textContent, ...n.children.map(walk)].filter(Boolean).join('\\n');
+    return walk(node);
+  })()`);
+  assert.ok(!failed.includes('候选：'));
+  const produced = page.run(`(() => {
+    const node = buildRoleRunIoNodes({ id: 't' }, ${JSON.stringify({ ...base, state: 'completed', run_output: { summary: '完成', findings: [], candidate: { id: 'cand-new', revision: 2, artifacts: [] } } })}, [], async () => ({ complete: false, text: 'x' }));
+    const walk = n => typeof n === 'string' ? n : [n.textContent, ...n.children.map(walk)].filter(Boolean).join('\\n');
+    return walk(node);
+  })()`);
+  assert.match(produced, /候选：cand-new · 修订 2/);
 });

@@ -196,10 +196,13 @@ test('#296: QA runs link acceptance by verification parent_run_id and keep multi
   const { admin, h } = await fixture(t);
   const contract = { goal: '修复登录按钮', scope: ['src/'], criteria: ['按钮可点击'], endpoint: 'report', source: {} };
   const candidateA = { id: 'cand-A', revision: 1, created_at: '2026-11-24T08:00:00Z', claims: {}, artifacts: [{ kind: 'code', reference: 'candidate', version: 'v1' }], evidence: [] };
-  const candidateB = { id: 'cand-B', revision: 2, created_at: '2026-11-24T08:09:30Z', claims: {}, artifacts: [{ kind: 'code', reference: 'candidate', version: 'v2' }], evidence: [] };
+  const candidateB = { id: 'cand-B', revision: 2, created_at: '2026-11-24T08:09:30Z', claims: {}, artifacts: [{ kind: 'code', reference: 'candidate', version: 'v2', content: { files: { $blob: 'f'.repeat(64), bytes: 64 } } }], evidence: [] };
   await seed(h.store, "UPDATE task_records SET revision=1, contract=?, candidate=? WHERE task_id='t-io'", JSON.stringify(contract), JSON.stringify(candidateA));
   await seed(h.store, "UPDATE task_runs SET candidate_id='cand-A' WHERE id='run-io'");
   await seed(h.store, "INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,ended_at,status,context_snapshot,config_snapshot,role,harness,candidate_id) VALUES('run-dev-b','t-io','execution',1,2,'2026-11-24T08:09:00Z','2026-11-24T08:09:05Z','succeeded','{}','{}','dev','pi','cand-B')");
+  // New writer runs start with the existing candidate already on task_records; they must not inherit its output.
+  await seed(h.store, "INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,ended_at,status,context_snapshot,config_snapshot,role,harness,candidate_id) VALUES('run-dev-running','t-io','execution',1,2,'2026-11-24T08:12:00Z',NULL,'running','{}','{}','dev','pi','cand-B')");
+  await seed(h.store, "INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,ended_at,status,context_snapshot,config_snapshot,role,harness,candidate_id) VALUES('run-dev-failed','t-io','execution',1,2,'2026-11-24T08:12:10Z','2026-11-24T08:12:15Z','fault','{}','{}','dev','pi','cand-B')");
 
   const insHist = { run: async (task_id, type, data, created_at, run_id, actor) => ({ lastInsertRowid: Number((await h.store.pg.sql`INSERT INTO task_history (task_id, type, data, created_at, run_id, actor)
     VALUES (${task_id}, ${type}, ${data}, ${created_at}, ${run_id}, ${actor}) RETURNING id`)[0].id) }) };
@@ -226,6 +229,7 @@ test('#296: QA runs link acceptance by verification parent_run_id and keep multi
   await addQaRound({ n: 2, candidateId: 'cand-B', revision: 2, verdict: verdict2 });
   // Round 3 has a QA execution run but no acceptance row: it must not fall back to round 2's latest acceptance.
   await addQaRound({ n: 3, candidateId: 'cand-C', revision: 2, verdict: verdict2, withAcceptance: false, withRoleResult: false });
+  await insHist.run('t-io', 'candidate', JSON.stringify(candidateB), '2026-11-24T08:09:05Z', 'run-dev-b', 'executor');
   await seed(h.store, "UPDATE task_records SET revision=2, contract=?, candidate=? WHERE task_id='t-io'", JSON.stringify(contract), JSON.stringify(candidateB));
 
   const detail = await admin('/api/tasks/t-io');
@@ -268,12 +272,19 @@ test('#296: QA runs link acceptance by verification parent_run_id and keep multi
   assert.equal(qa3.run_input.candidate.revision, 2);
   assert.deepEqual(qa3.run_input.candidate.artifacts, [], 'unrelated candidate artifacts are not attached');
 
-  // A writer run only carries the candidate it actually produced; the earlier dev run stays without the new candidate.
+  // A writer run only carries the candidate it actually produced; earlier, new running and failed dev runs stay without it.
   assert.equal(run('run-io').run_output.candidate, undefined);
+  assert.equal(run('run-dev-running').run_output.candidate, undefined, 'a running run that started with the existing candidate did not produce it');
+  assert.equal(run('run-dev-failed').run_output.candidate, undefined, 'a failed run that started with the existing candidate did not produce it');
   const writerB = run('run-dev-b');
   assert.equal(writerB.run_output.candidate.id, 'cand-B');
   assert.equal(writerB.run_output.candidate.revision, 2);
   assert.equal(writerB.run_output.candidate.artifacts[0].version, 'v2');
+
+  // Polling `/roles` without trace must not read or expand the candidate blob (missing blob here would throw if expanded).
+  const rolesPoll = await admin('/api/tasks/t-io/roles');
+  assert.equal(rolesPoll.status, 200);
+  assert.equal(rolesPoll.value.role_runs, undefined);
 
   // `/api/tasks/:id/roles?trace=1` loads task summary and task_records contract/candidate for complete run_input.
   const rolesTrace = await admin('/api/tasks/t-io/roles?trace=1');
