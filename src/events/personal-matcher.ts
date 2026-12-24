@@ -5,8 +5,12 @@ import { fail, fields, type Json } from '../core/security.js';
 import { GitHub, revokeInstallationToken } from '../github/client.js';
 import {
   CODEOWNERS_CANDIDATE_PATHS,
+  matchCodeownersForPaths,
+  parseCodeowners,
   readGitHubTeamMembers,
+  syncGitHubTeamMembersOnDemand,
   type CachedTeamMember,
+  type CodeownerTarget,
 } from '../identity/codeowners.js';
 import {
   resolveCodeownersForPullRequest,
@@ -296,6 +300,29 @@ function extractPrNumberFromEvent(event: PersonalEventInput): number | null {
   return null;
 }
 
+/**
+ * Extracts a trusted PR base-branch hint from normalized event data when available:
+ * checks top-level `data.base_branch` first, then matching `data.pull_requests[*].base_ref`
+ * (present on `check_run.completed`, `workflow_run.completed`, `check_suite.completed`, etc.).
+ */
+function extractPrBaseBranchHint(data: Json, prNumber: number): string {
+  const direct = nonEmptyString(data.base_branch);
+  if (direct) return direct;
+  if (Array.isArray(data.pull_requests)) {
+    let fallback = '';
+    for (const item of data.pull_requests) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const obj = item as Record<string, unknown>;
+      const ref = nonEmptyString(obj.base_ref);
+      if (!ref) continue;
+      if (posInt(obj.number) === prNumber) return ref;
+      if (!fallback) fallback = ref;
+    }
+    if (fallback) return fallback;
+  }
+  return '';
+}
+
 async function fetchPrFilesAndTrustedCodeowners(
   store: Store,
   repository: Row,
@@ -325,12 +352,24 @@ async function fetchPrFilesAndTrustedCodeowners(
   const account = await readAccount(store, String(repository.account_id));
   const isApp = account?.type === 'github_app';
   const needFiles = existingChangedFiles.length === 0;
-  const perms: Record<string, string> = needFiles
+  const needPrBase = !baseRefHint;
+  const perms: Record<string, string> = (needFiles || needPrBase)
     ? { pull_requests: 'read', contents: 'read', metadata: 'read' }
     : { contents: 'read', metadata: 'read' };
 
   try {
     await github.connect(false, isApp ? perms : undefined, undefined, false);
+
+    // Security & correctness: when the webhook payload omitted base_branch (e.g. issue_comment on a PR or
+    // workflow_job/check_run without pull_requests[].base_ref), resolve the PR's actual trusted base.ref from
+    // GitHub rather than silently evaluating CODEOWNERS against the repository default branch.
+    let trustedBaseRef = baseRefHint;
+    if (!trustedBaseRef) {
+      const prObj = await github.request('GET', github.path(`/pulls/${prNumber}`)).catch(() => null);
+      const prBaseRef = nonEmptyString(prObj?.base?.ref);
+      if (prBaseRef) trustedBaseRef = prBaseRef;
+    }
+
     let changedFiles: string[] = [...existingChangedFiles];
     if (needFiles) {
       const seen = new Set<string>();
@@ -356,11 +395,11 @@ async function fetchPrFilesAndTrustedCodeowners(
       return { changedFiles: [], codeownersText: null };
     }
 
-    // Security boundary: ALWAYS read CODEOWNERS from the trusted base branch, never the PR head branch.
-    const trustedBaseRef = baseRefHint
-      || (typeof repository.default_branch === 'string' && repository.default_branch.trim() ? repository.default_branch.trim() : '')
-      || github.defaultBranch
-      || 'main';
+    // Security boundary: ALWAYS read CODEOWNERS from the PR's actual trusted base branch (never the PR head branch,
+    // and never silently substituting repository.default_branch when the PR base branch could not be resolved).
+    if (!trustedBaseRef) {
+      return { changedFiles, codeownersText: null };
+    }
     let codeownersText: string | null = null;
     for (const candidatePath of CODEOWNERS_CANDIDATE_PATHS) {
       const resp = await github
@@ -442,8 +481,16 @@ export function createPersonalEventMatchContext(
     if (missing.length > 0) {
       const repo = await getRepository();
       const orgId = repo?.owner_id ? String(repo.owner_id) : '';
-      if (orgId) {
-        const loaded = await readGitHubTeamMembers(store, orgId, missing);
+      if (repo && orgId) {
+        let loaded = await readGitHubTeamMembers(store, orgId, missing);
+        const uncached = missing.filter(slug => (loaded.get(slug)?.length ?? 0) === 0);
+        if (uncached.length > 0) {
+          const synced = await syncGitHubTeamMembersOnDemand(store, repo, uncached, { githubUrl: options.githubUrl });
+          for (const slug of uncached) {
+            const members = synced.get(slug);
+            if (members && members.length > 0) loaded.set(slug, members);
+          }
+        }
         for (const slug of missing) {
           fetchedTeamSlugs.add(slug);
           teamCache.set(slug, loaded.get(slug) ?? []);
@@ -470,7 +517,7 @@ export function createPersonalEventMatchContext(
         const repo = await getRepository();
         if (!repo) return { changedFiles: [], resolved: null };
         const existingFiles = stringArrayValues(event.payload.changed_files);
-        const baseRefHint = nonEmptyString(event.payload.base_branch);
+        const baseRefHint = extractPrBaseBranchHint(event.payload, prNumber);
 
         if (options.codeownersResolver?.resolveCodeowners) {
           try {
@@ -502,6 +549,15 @@ export function createPersonalEventMatchContext(
           return { changedFiles: effectiveFiles, resolved: null };
         }
         try {
+          // Lazily warm `github_team_members` cache for any same-org CODEOWNERS team rules matched by this PR.
+          const repoOrg = await getRepoOrgLower();
+          const matchedOwners = matchCodeownersForPaths(parseCodeowners(codeownersText), effectiveFiles).owners;
+          const teamSlugs = matchedOwners
+            .filter((o): o is Extract<CodeownerTarget, { kind: 'team' }> => o.kind === 'team' && (!repoOrg || o.org === repoOrg))
+            .map(o => o.team_slug);
+          if (teamSlugs.length > 0) {
+            await getTeamMembers(teamSlugs);
+          }
           const resolved = await resolveCodeownersForPullRequest(store, String(repo.id), codeownersText, effectiveFiles);
           return { changedFiles: effectiveFiles, resolved };
         } catch {

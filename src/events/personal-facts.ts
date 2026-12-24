@@ -235,8 +235,9 @@ export function stripMarkdownCodeAndUrls(raw: string): string {
   text = stripInlineCodeSpans(text);
   // Remove Markdown link destination URLs (`[label](https://...)` -> `[label] `), keeping visible label text intact.
   text = text.replace(/\]\(\s*(?:https?:\/\/|mailto:)[^)\s]+(?:\s+"[^"]*")?\s*\)/gi, '] ');
-  // Remove standalone URLs and mailto links (`https://medium.com/@user`, `mailto:a@b.com`).
-  text = text.replace(/(?:https?:\/\/|mailto:)[^\s<>()[\]"']+/gi, ' ');
+  // Remove standalone URLs and mailto links (`https://medium.com/@user`, `mailto:a@b.com`) without swallowing
+  // trailing sentence punctuation and adjacent mentions such as `https://example.com/pr/1，@alice` or `https://example.com/x,@alice`.
+  text = text.replace(/(?:https?:\/\/|mailto:)[^\s<>()[\]"'，。；：！？、（）【】《》“”‘’,;!]+/gi, ' ');
   return text;
 }
 

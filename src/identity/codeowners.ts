@@ -1,5 +1,8 @@
-import type { Store } from '../storage/database.js';
+import { Redactor } from '../agent/common.js';
+import { GitHub, revokeInstallationToken } from '../github/client.js';
+import type { Row, Store } from '../storage/database.js';
 import { numericId } from '../installations/archive.js';
+import { readAccount } from '../tasks/repo/reads.js';
 
 export const CODEOWNERS_CANDIDATE_PATHS = ['.github/CODEOWNERS', 'CODEOWNERS', 'docs/CODEOWNERS'] as const;
 
@@ -318,9 +321,158 @@ export async function invalidateGitHubTeamMembers(
   const cleanOrg = numericId(orgId);
   if (!cleanOrg) return;
   const slug = typeof teamSlug === 'string' && teamSlug.trim() ? teamSlug.trim().toLowerCase() : null;
+  clearTeamSyncBackoff(store, cleanOrg, slug);
   if (slug) {
     await store.pg.sql`DELETE FROM github_team_members WHERE org_id = ${cleanOrg} AND team_slug = ${slug}`;
   } else {
     await store.pg.sql`DELETE FROM github_team_members WHERE org_id = ${cleanOrg}`;
   }
+}
+
+const TEAM_SYNC_BACKOFF_MS = 5 * 60_000;
+const MAX_TEAM_MEMBER_PAGES = 3;
+const teamSyncBackoffByStore = new WeakMap<Store, Map<string, number>>();
+
+function getStoreTeamBackoff(store: Store): Map<string, number> {
+  let map = teamSyncBackoffByStore.get(store);
+  if (!map) {
+    map = new Map<string, number>();
+    teamSyncBackoffByStore.set(store, map);
+  }
+  return map;
+}
+
+function clearTeamSyncBackoff(store: Store, orgId: string, teamSlug: string | null): void {
+  const map = teamSyncBackoffByStore.get(store);
+  if (!map) return;
+  if (teamSlug) {
+    map.delete(`${orgId}:${teamSlug}`);
+    return;
+  }
+  const prefix = `${orgId}:`;
+  for (const key of map.keys()) {
+    if (key.startsWith(prefix)) map.delete(key);
+  }
+}
+
+function parseJsonPermissions(raw: unknown): Record<string, string> | null {
+  if (!raw) return null;
+  if (typeof raw === 'object' && !Array.isArray(raw)) return raw as Record<string, string>;
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, string> : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/**
+ * Lazily populates `github_team_members` for uncached team slugs under a repository's organization.
+ * - Zero API calls when all requested slugs are already cached or in short per-store negative backoff.
+ * - For GitHub Apps, checks whether the active installation grants `members` permission before minting a short-lived
+ *   read-only token (never requests elevated permissions and revokes the token immediately on exit).
+ * - Persists non-empty results into `github_team_members` so subsequent reads stay purely local until invalidated.
+ */
+export async function syncGitHubTeamMembersOnDemand(
+  store: Store,
+  repository: Row,
+  teamSlugs: readonly string[],
+  options: { githubUrl?: string; nowMs?: number } = {},
+): Promise<Map<string, CachedTeamMember[]>> {
+  const orgId = numericId(repository.owner_id);
+  const fullName = typeof repository.full_name === 'string' ? repository.full_name.trim() : '';
+  const orgLogin = fullName.includes('/') ? fullName.split('/')[0]!.trim() : '';
+  const cleanSlugs = [...new Set(teamSlugs.map(s => String(s || '').trim().toLowerCase()).filter(Boolean))];
+  if (!orgId || !orgLogin || !cleanSlugs.length) {
+    return new Map();
+  }
+
+  const nowMs = options.nowMs ?? Date.now();
+  const backoff = getStoreTeamBackoff(store);
+  const existing = await readGitHubTeamMembers(store, orgId, cleanSlugs);
+  const missing = cleanSlugs.filter(slug => {
+    if ((existing.get(slug)?.length ?? 0) > 0) return false;
+    const until = backoff.get(`${orgId}:${slug}`) ?? 0;
+    return nowMs >= until;
+  });
+  if (!missing.length) return existing;
+
+  const account = await readAccount(store, String(repository.account_id));
+  if (!account) return existing;
+  const isApp = account.type === 'github_app';
+
+  let installationRef = `account:${String(account.id)}`;
+  if (isApp) {
+    const instRows = await store.pg.sql`
+      SELECT g.ref, g.permissions
+      FROM github_installations g
+      JOIN installation_repositories ir ON ir.installation_ref = g.ref AND ir.present
+      WHERE ir.repository_id = ${String(repository.id)} AND g.status = 'active'
+      LIMIT 1
+    `;
+    if (instRows.length > 0) {
+      installationRef = String(instRows[0]!.ref);
+      const granted = parseJsonPermissions(instRows[0]!.permissions);
+      // Fail-closed with zero GitHub API calls when cached installation permissions explicitly omit `members`.
+      if (granted && !granted.members) {
+        for (const slug of missing) backoff.set(`${orgId}:${slug}`, nowMs + TEAM_SYNC_BACKOFF_MS);
+        return existing;
+      }
+    }
+  }
+
+  const github = new GitHub(store, repository, new Redactor(), async () => {}, options.githubUrl);
+  github.purpose = 'github_team_members_sync';
+  try {
+    await github.connect(
+      false,
+      isApp ? { members: 'read' } : undefined,
+      undefined,
+      false,
+    );
+
+    for (const slug of missing) {
+      const members: Array<{ github_user_id: string; github_login: string }> = [];
+      let failed = false;
+      for (let page = 1; page <= MAX_TEAM_MEMBER_PAGES; page++) {
+        const res = await github
+          .request(
+            'GET',
+            `/orgs/${encodeURIComponent(orgLogin)}/teams/${encodeURIComponent(slug)}/members?per_page=100&page=${page}`,
+          )
+          .catch(() => null);
+        if (!Array.isArray(res)) {
+          failed = true;
+          break;
+        }
+        for (const item of res) {
+          const uid = numericId(item?.id);
+          const login = typeof item?.login === 'string' ? item.login.trim() : '';
+          if (uid && login) members.push({ github_user_id: uid, github_login: login });
+        }
+        if (res.length < 100) break;
+      }
+
+      if (!failed && members.length > 0) {
+        await upsertGitHubTeamMembers(store, installationRef, orgId, slug, members);
+        backoff.delete(`${orgId}:${slug}`);
+      } else {
+        backoff.set(`${orgId}:${slug}`, nowMs + TEAM_SYNC_BACKOFF_MS);
+      }
+    }
+  } catch {
+    for (const slug of missing) {
+      backoff.set(`${orgId}:${slug}`, nowMs + TEAM_SYNC_BACKOFF_MS);
+    }
+    return existing;
+  } finally {
+    if (github.token && isApp) {
+      await revokeInstallationToken(options.githubUrl || 'https://api.github.com', github.token).catch(() => false);
+    }
+  }
+
+  return readGitHubTeamMembers(store, orgId, cleanSlugs);
 }

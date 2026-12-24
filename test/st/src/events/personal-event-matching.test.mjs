@@ -12,7 +12,7 @@ import {
 import { CHANNEL_EVENT_TYPES } from '../../../../dist/channels/event-catalog.js';
 import { ingestWebhookChannelEvent, readEventFeedRow } from '../../../../dist/channels/event-ingest.js';
 import { createUser, usersChanged } from '../../../../dist/identity/users.js';
-import { upsertGitHubTeamMembers } from '../../../../dist/identity/codeowners.js';
+import { invalidateGitHubTeamMembers, readGitHubTeamMembers, upsertGitHubTeamMembers } from '../../../../dist/identity/codeowners.js';
 import { channelFixture, privateChat } from '../../../fixtures/channel-fixture.mjs';
 import { openStore, seed } from '../../../fixtures/store.mjs';
 
@@ -764,4 +764,345 @@ test('codeowner_me lazily fetches PR files and trusted base CODEOWNERS at most o
   assert.equal(byId['bob-co-overridden'].matched, false);
   assert.equal(byId['carol-co-team'].matched, true);
   assert.deepEqual(byId['carol-co-team'].match_reasons, ['codeowner_me']);
+});
+
+test('codeowner_me resolves non-default PR base branch (pull_requests[].base_ref and lazy GET /pulls/{n}) and fails closed when unavailable', async t => {
+  const store = await openStore(':memory:', Buffer.alloc(32, 11));
+  t.after(() => store.close());
+
+  const requests = [];
+  const mainCodeowners = '* @bob\n';
+  const releaseCodeowners = '/src/release/ @alice\n';
+
+  const server = createServer((req, res) => {
+    const url = new URL(req.url, 'http://gh.local');
+    requests.push({ path: url.pathname, ref: url.searchParams.get('ref') });
+    if (url.pathname === '/repositories/502') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ id: 502, full_name: 'acme/widget', default_branch: 'main', owner: { id: 5000 } }));
+      return;
+    }
+    if (url.pathname === '/repos/acme/widget/pulls/78/files' || url.pathname === '/repos/acme/widget/pulls/79/files' || url.pathname === '/repos/acme/widget/pulls/80/files') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify([{ filename: 'src/release/cut.ts' }]));
+      return;
+    }
+    if (url.pathname === '/repos/acme/widget/pulls/79') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ number: 79, base: { ref: 'release/2.0' }, head: { ref: 'untrusted-pr-head' } }));
+      return;
+    }
+    if (url.pathname === '/repos/acme/widget/pulls/80') {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ message: 'Not Found' }));
+      return;
+    }
+    if (url.pathname === '/repos/acme/widget/contents/.github/CODEOWNERS') {
+      const ref = url.searchParams.get('ref');
+      const doc = ref === 'release/2.0' ? releaseCodeowners : mainCodeowners;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ encoding: 'base64', content: Buffer.from(doc, 'utf8').toString('base64') }));
+      return;
+    }
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ message: 'Not Found' }));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const githubUrl = `http://127.0.0.1:${server.address().port}`;
+
+  await seed(
+    store,
+    "INSERT INTO accounts(id,name,type,credentials,created_at) VALUES('acc-pat','PAT','bot_account',?,'2026-12-24T00:00:00Z')",
+    store.secrets.seal({ token: 'ghp_test_token_1234567890' }, 'account:acc-pat'),
+  );
+  await seed(store, "INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES('502','acme/widget','5000','acc-pat')");
+  await createUser(store.pg.sql, { id: 'p-alice', username: 'alice', passwordHash: '!x', role: 'project_admin' });
+  await createUser(store.pg.sql, { id: 'p-bob', username: 'bob', passwordHash: '!x', role: 'project_admin' });
+  await store.pg.sql`INSERT INTO external_identities(id,principal_id,provider,host,connector,external_tenant,external_actor,display_name,status,verified_at,credentials) VALUES
+    ('id-gh-alice','p-alice','github','github.com','','','10001','alice','active',now(),'sealed'),
+    ('id-gh-bob','p-bob','github','github.com','','','10002','bob','active',now(),'sealed')`;
+  await usersChanged(store);
+  await store.changes.changed('external_identities');
+
+  // 1. check_run.completed omits top-level base_branch but carries pull_requests[0].base_ref='release/2.0':
+  //    must read CODEOWNERS from 'release/2.0' without extra GET /pulls/78 and NEVER fall back to 'main'.
+  const checkRunEvent = {
+    project_id: '502',
+    repository: 'acme/widget',
+    event_type: 'check_run.completed',
+    dedup_key: 'check_run:9901',
+    created_at: Date.parse('2026-12-24T09:00:00Z'),
+    payload: {
+      repository: 'acme/widget',
+      event_type: 'check_run.completed',
+      check_run_id: 9901,
+      pr_number: 78,
+      pull_requests: [{ number: 78, base_ref: 'release/2.0', head_sha: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' }],
+      conclusion: 'failure',
+      actor: 'github-actions[bot]',
+    },
+  };
+  const checkRes = await matchPersonalEventRules(
+    store,
+    [
+      { id: 'alice', target: 'p-alice', rule: { personal_filters: { codeowner_me: true } } },
+      { id: 'bob', target: 'p-bob', rule: { personal_filters: { codeowner_me: true } } },
+    ],
+    checkRunEvent,
+    { githubUrl },
+  );
+  const checkById = Object.fromEntries(checkRes.results.map(r => [r.id, r.result]));
+  assert.equal(checkById.alice.matched, true);
+  assert.equal(checkById.bob.matched, false);
+  assert.equal(requests.some(r => r.path === '/repos/acme/widget/pulls/78'), false);
+  assert.deepEqual(
+    requests.filter(r => r.path.endsWith('/CODEOWNERS')).map(r => r.ref),
+    ['release/2.0'],
+  );
+
+  // 2. issue.commented on a PR carries neither base_branch nor pull_requests:
+  //    must lazily call GET /pulls/79 to resolve base.ref='release/2.0', never reading 'main'.
+  requests.length = 0;
+  const prCommentEvent = {
+    project_id: '502',
+    repository: 'acme/widget',
+    event_type: 'issue.commented',
+    dedup_key: 'issue_comment:9902',
+    created_at: Date.parse('2026-12-24T09:05:00Z'),
+    payload: {
+      repository: 'acme/widget',
+      event_type: 'issue.commented',
+      issue_number: 79,
+      pr_number: 79,
+      is_pull_request: true,
+      comment_id: 9902,
+      comment_body_excerpt: 'PTAL',
+      labels: [],
+      assignees: [],
+      actor: 'carol',
+      actor_user_id: '10003',
+    },
+  };
+  const commentRes = await matchPersonalEventRules(
+    store,
+    [
+      { id: 'alice', target: 'p-alice', rule: { personal_filters: { codeowner_me: true } } },
+      { id: 'bob', target: 'p-bob', rule: { personal_filters: { codeowner_me: true } } },
+    ],
+    prCommentEvent,
+    { githubUrl },
+  );
+  const commentById = Object.fromEntries(commentRes.results.map(r => [r.id, r.result]));
+  assert.equal(commentById.alice.matched, true);
+  assert.equal(commentById.bob.matched, false);
+  assert.equal(requests.filter(r => r.path === '/repos/acme/widget/pulls/79').length, 1);
+  assert.deepEqual(
+    requests.filter(r => r.path.endsWith('/CODEOWNERS')).map(r => r.ref),
+    ['release/2.0'],
+  );
+
+  // 3. When GET /pulls/80 fails and base branch is unknown, fail closed without reading default branch 'main'.
+  requests.length = 0;
+  const missingPrComment = {
+    ...prCommentEvent,
+    dedup_key: 'issue_comment:9903',
+    payload: { ...prCommentEvent.payload, issue_number: 80, pr_number: 80, comment_id: 9903 },
+  };
+  const missingRes = await evaluatePersonalEventMatch(
+    store,
+    'p-bob',
+    { personal_filters: { codeowner_me: true } },
+    missingPrComment,
+    { githubUrl },
+  );
+  assert.equal(missingRes.matched, false);
+  assert.equal(requests.filter(r => r.path.endsWith('/CODEOWNERS')).length, 0, 'must fail closed instead of reading default branch CODEOWNERS');
+});
+
+test('on-demand GitHub team member sync populates github_team_members lazily, caches across events, refreshes after invalidation, and skips Apps without members permission', async t => {
+  const store = await openStore(':memory:', Buffer.alloc(32, 12));
+  t.after(() => store.close());
+
+  let teamMembersList = [{ id: 10001, login: 'alice' }];
+  const requests = [];
+  const server = createServer((req, res) => {
+    const url = new URL(req.url, 'http://gh.local');
+    requests.push(url.pathname);
+    if (url.pathname === '/repositories/503') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ id: 503, full_name: 'acme/widget', default_branch: 'main', owner: { id: 5000 } }));
+      return;
+    }
+    if (url.pathname === '/orgs/acme/teams/oncall-team/members') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(teamMembersList));
+      return;
+    }
+    if (url.pathname === '/repos/acme/widget/pulls/81/files') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify([{ filename: 'src/ops/runbook.ts' }]));
+      return;
+    }
+    if (url.pathname === '/repos/acme/widget/contents/.github/CODEOWNERS') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        encoding: 'base64',
+        content: Buffer.from('/src/ops/ @acme/oncall-team\n', 'utf8').toString('base64'),
+      }));
+      return;
+    }
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ message: 'Not Found' }));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const githubUrl = `http://127.0.0.1:${server.address().port}`;
+
+  await seed(
+    store,
+    "INSERT INTO accounts(id,name,type,credentials,created_at) VALUES('acc-pat','PAT','bot_account',?,'2026-12-24T00:00:00Z')",
+    store.secrets.seal({ token: 'ghp_test_token_1234567890' }, 'account:acc-pat'),
+  );
+  await seed(
+    store,
+    "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('acc-app-nomem','App No Members','github_app','2001',?,'2026-12-24T00:00:00Z')",
+    store.secrets.seal({ private_key: 'unused' }, 'account:acc-app-nomem'),
+  );
+  await seed(store, "INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES('503','acme/widget','5000','acc-pat')");
+  await seed(store, "INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES('504','no-mem-org/widget','6000','acc-app-nomem')");
+  await seed(
+    store,
+    `INSERT INTO github_installations
+      (ref,github_host,app_id,installation_id,account_id,target_id,target_type,target_login,repository_selection,permissions,events,status,completeness,scope_pending,updated_at)
+     VALUES ('github.com:2001:901','github.com','2001','901','acc-app-nomem','6000','Organization','no-mem-org','selected','{"contents":"read","pull_requests":"read"}','[]','active','complete',0,'2026-12-24T00:00:00Z')`,
+  );
+  await seed(
+    store,
+    `INSERT INTO installation_repositories(installation_ref,repository_id,full_name,owner_id,owner_login,private,present,last_success_at)
+     VALUES ('github.com:2001:901','504','no-mem-org/widget','6000','no-mem-org',0,1,'2026-12-24T00:00:00Z')`,
+  );
+
+  await createUser(store.pg.sql, { id: 'p-alice', username: 'alice', passwordHash: '!x', role: 'project_admin' });
+  await createUser(store.pg.sql, { id: 'p-bob', username: 'bob', passwordHash: '!x', role: 'project_admin' });
+  await store.pg.sql`INSERT INTO external_identities(id,principal_id,provider,host,connector,external_tenant,external_actor,display_name,status,verified_at,credentials) VALUES
+    ('id-gh-alice','p-alice','github','github.com','','','10001','alice','active',now(),'sealed'),
+    ('id-gh-bob','p-bob','github','github.com','','','10002','bob','active',now(),'sealed')`;
+  await usersChanged(store);
+  await store.changes.changed('external_identities');
+
+  // Verify github_team_members starts completely empty!
+  assert.equal((await readGitHubTeamMembers(store, '5000', ['oncall-team'])).size, 0);
+
+  // 1. Cold start: team mention triggers one on-demand sync and persists into github_team_members.
+  const mentionEv = {
+    project_id: '503',
+    repository: 'acme/widget',
+    event_type: 'issue.commented',
+    dedup_key: 'issue_comment:1001',
+    created_at: Date.parse('2026-12-24T09:10:00Z'),
+    payload: {
+      repository: 'acme/widget',
+      event_type: 'issue.commented',
+      issue_number: 1,
+      is_pull_request: false,
+      comment_id: 1001,
+      labels: [],
+      assignees: [],
+      mentions: [],
+      team_mentions: ['acme/oncall-team'],
+      actor: 'dave',
+      actor_user_id: '10004',
+    },
+  };
+  const firstHit = await evaluatePersonalEventMatch(
+    store,
+    'p-alice',
+    { personal_filters: { mentions_me: true } },
+    mentionEv,
+    { githubUrl },
+  );
+  assert.equal(firstHit.matched, true);
+  assert.deepEqual(firstHit.match_reasons, ['mentions_me']);
+  assert.equal(requests.filter(p => p === '/orgs/acme/teams/oncall-team/members').length, 1);
+
+  // 2. Subsequent review_requested AND codeowner_me events hit the persisted DB cache with ZERO extra team API calls!
+  const prCoEv = {
+    project_id: '503',
+    repository: 'acme/widget',
+    event_type: 'pull_request.review_requested',
+    dedup_key: 'pr:81:review_requested:team:oncall-team:d1',
+    created_at: Date.parse('2026-12-24T09:15:00Z'),
+    payload: {
+      repository: 'acme/widget',
+      event_type: 'pull_request.review_requested',
+      pr_number: 81,
+      title: 'Update ops runbook',
+      draft: false,
+      labels: [],
+      requested_reviewers: [],
+      requested_teams: ['oncall-team'],
+      requested_team: 'oncall-team',
+      base_branch: 'main',
+      actor: 'dave',
+      actor_user_id: '10004',
+    },
+  };
+  const secondHit = await evaluatePersonalEventMatch(
+    store,
+    'p-alice',
+    { personal_filters: { review_requested_for_me: true, codeowner_me: true } },
+    prCoEv,
+    { githubUrl },
+  );
+  assert.equal(secondHit.matched, true);
+  assert.deepEqual(secondHit.match_reasons, ['review_requested_for_me', 'codeowner_me']);
+  assert.equal(requests.filter(p => p === '/orgs/acme/teams/oncall-team/members').length, 1, 'persisted cache must avoid redundant team API calls');
+
+  // 3. After team membership webhook invalidation, updated team members are fetched lazily on next match.
+  teamMembersList = [{ id: 10002, login: 'bob' }];
+  await invalidateGitHubTeamMembers(store, '5000', 'oncall-team');
+  const bobAfterInvalidation = await evaluatePersonalEventMatch(
+    store,
+    'p-bob',
+    { personal_filters: { mentions_me: true } },
+    mentionEv,
+    { githubUrl },
+  );
+  assert.equal(bobAfterInvalidation.matched, true);
+  assert.equal(requests.filter(p => p === '/orgs/acme/teams/oncall-team/members').length, 2);
+
+  // 4. GitHub App without `members` permission short-circuits with ZERO GitHub API calls and fails closed.
+  const beforeNoMem = requests.length;
+  const noMemEv = {
+    project_id: '504',
+    repository: 'no-mem-org/widget',
+    event_type: 'issue.commented',
+    dedup_key: 'issue_comment:2001',
+    created_at: Date.parse('2026-12-24T09:20:00Z'),
+    payload: {
+      repository: 'no-mem-org/widget',
+      event_type: 'issue.commented',
+      issue_number: 2,
+      is_pull_request: false,
+      comment_id: 2001,
+      labels: [],
+      assignees: [],
+      mentions: [],
+      team_mentions: ['no-mem-org/platform'],
+      actor: 'dave',
+      actor_user_id: '10004',
+    },
+  };
+  const noMemRes = await evaluatePersonalEventMatch(
+    store,
+    'p-alice',
+    { personal_filters: { mentions_me: true } },
+    noMemEv,
+    { githubUrl },
+  );
+  assert.equal(noMemRes.matched, false);
+  assert.equal(requests.length, beforeNoMem, 'GitHub App without members permission must not make any GitHub API call');
 });

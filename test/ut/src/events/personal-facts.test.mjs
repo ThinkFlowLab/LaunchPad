@@ -57,6 +57,16 @@ test('extractGitHubMentions does not split @org/team into a user mention and han
   assert.deepEqual(res.team_mentions, ['acme/backend']);
 });
 
+test('extractGitHubMentions preserves mentions immediately following a standalone URL and punctuation', () => {
+  const res = extractGitHubMentions([
+    '请看 https://example.com/pr/1，@alice 帮忙确认',
+    'see https://example.com/x,@bob; https://example.com/y;@carol',
+    'https://medium.com/@ghost/post，@dave 和 @acme/sec-team！',
+  ]);
+  assert.deepEqual(res.mentions, ['alice', 'bob', 'carol', 'dave']);
+  assert.deepEqual(res.team_mentions, ['acme/sec-team']);
+});
+
 test('extractGitHubUserRefs and extractGitHubTeamSlugs normalize IDs, deduplicate, and upgrade null IDs', () => {
   assert.equal(extractGitHubUserId(1001), '1001');
   assert.equal(extractGitHubUserId(' 2002 '), '2002');
