@@ -15,6 +15,7 @@ import {
   type AgentToolCategory,
 } from './catalog.js';
 import type { AgentApiService } from './service.js';
+import { assertNoQueryToken, type PersonalEventBroker } from './events-broker.js';
 
 const DEFAULT_MAX_BODY = 1024 * 1024;
 const LARGE_MAX_BODY = 16 * 1024 * 1024;
@@ -24,6 +25,7 @@ const DEFAULT_MCP_PROTOCOL_VERSION = '2025-03-26';
 export interface AgentHttpHandlerOptions {
   store: Store;
   service: AgentApiService;
+  broker?: PersonalEventBroker;
   resolveOrigin: (req: IncomingMessage) => string;
   version?: string;
 }
@@ -203,6 +205,7 @@ async function handleMcpRequest(
       instructions:
         'Use whoami or projects_list first to discover accessible projects and token scopes. '
         + 'Every project-scoped tool accepts either a numeric repository ID or "owner/repo". '
+        + 'For personal event subscriptions and the 48h notification inbox (under the `read` scope), use events_subscription_dry_run before events_subscription_save, consume via events_inbox / events_ack (or WebSocket /api/agent/v1/events/ws and SSE /api/agent/v1/events/stream with Authorization: Bearer header only). '
         + 'For public board static-site tabs, run board_extension_run with mode="dry_run" before mode="publish".',
     });
     return;
@@ -254,8 +257,8 @@ async function handleMcpRequest(
 }
 
 /**
- * Matches curated REST alias routes under `/api/agent/v1/projects/...` and maps them directly
- * onto the canonical tool name + arguments so both REST and MCP share one execution path.
+ * Matches curated REST alias routes under `/api/agent/v1/events/...` and `/api/agent/v1/projects/...`
+ * and maps them directly onto the canonical tool name + arguments so both REST and MCP share one execution path.
  */
 async function matchRestAlias(
   req: IncomingMessage,
@@ -264,6 +267,71 @@ async function matchRestAlias(
 ): Promise<{ tool: string; args: Json; createdStatus?: number } | null> {
   const path = url.pathname;
   const maxBody = needsLargeBody(path) ? LARGE_MAX_BODY : DEFAULT_MAX_BODY;
+
+  // ---- Personal Agent Event Subscriptions & 48h Notification Center ----
+  if (path === '/api/agent/v1/events/subscriptions') {
+    if (method === 'GET') {
+      const enabledOnly = parseBoolParam(url, 'enabled_only');
+      return {
+        tool: 'events_subscriptions_list',
+        args: { ...(enabledOnly !== undefined ? { enabled_only: enabledOnly } : {}) },
+      };
+    }
+    if (method === 'POST') {
+      const body = await readJsonBody(req, maxBody, false);
+      return { tool: 'events_subscription_save', args: body, createdStatus: 201 };
+    }
+    fail(405, 'method_not_allowed');
+  }
+
+  if (path === '/api/agent/v1/events/subscriptions/dry-run') {
+    if (method !== 'POST') fail(405, 'method_not_allowed');
+    const body = await readJsonBody(req, maxBody, false);
+    return { tool: 'events_subscription_dry_run', args: body };
+  }
+
+  const eventSubMatch = /^\/api\/agent\/v1\/events\/subscriptions\/([^/]+)$/.exec(path);
+  if (eventSubMatch) {
+    const id = decodeSegment(eventSubMatch[1]!, 'id');
+    if (method === 'PATCH') {
+      const body = await readJsonBody(req, maxBody, false);
+      return { tool: 'events_subscription_save', args: { ...body, id } };
+    }
+    if (method === 'DELETE') {
+      return { tool: 'events_subscription_delete', args: { id } };
+    }
+    fail(405, 'method_not_allowed');
+  }
+
+  if (path === '/api/agent/v1/events/inbox') {
+    if (method !== 'GET') fail(405, 'method_not_allowed');
+    const consumerId = url.searchParams.get('consumer_id') || undefined;
+    const afterSeq = parseIntParam(url, 'after_seq');
+    const sinceRaw = url.searchParams.get('since');
+    const since = sinceRaw !== null && sinceRaw !== ''
+      ? (/^\d+$/.test(sinceRaw) ? Number(sinceRaw) : sinceRaw)
+      : undefined;
+    const project = url.searchParams.get('project') || undefined;
+    const subscriptionId = url.searchParams.get('subscription_id') || undefined;
+    const limit = parseIntParam(url, 'limit');
+    return {
+      tool: 'events_inbox',
+      args: {
+        ...(consumerId ? { consumer_id: consumerId } : {}),
+        ...(afterSeq !== undefined ? { after_seq: afterSeq } : {}),
+        ...(since !== undefined ? { since } : {}),
+        ...(project ? { project } : {}),
+        ...(subscriptionId ? { subscription_id: subscriptionId } : {}),
+        ...(limit !== undefined ? { limit } : {}),
+      },
+    };
+  }
+
+  if (path === '/api/agent/v1/events/ack') {
+    if (method !== 'POST') fail(405, 'method_not_allowed');
+    const body = await readJsonBody(req, maxBody, false);
+    return { tool: 'events_ack', args: body };
+  }
 
   if (path === '/api/agent/v1/projects') {
     if (method !== 'GET') fail(405, 'method_not_allowed');
@@ -688,7 +756,7 @@ async function matchRestAlias(
  * grants access to internal console `/api/*` endpoints.
  */
 export function createAgentApiHttpHandler(options: AgentHttpHandlerOptions) {
-  const { store, service, resolveOrigin } = options;
+  const { store, service, broker, resolveOrigin } = options;
   const version = options.version || '1.0.0';
 
   return async function handleAgentApiHttp(
@@ -706,6 +774,7 @@ export function createAgentApiHttpHandler(options: AgentHttpHandlerOptions) {
     // Public unauthenticated discovery document at GET /api/agent/v1
     if (path === '/api/agent/v1' && method === 'GET') {
       const origin = resolveOrigin(req).replace(/\/+$/, '');
+      const wsOrigin = origin ? origin.replace(/^http(?=:\/\/|s:\/\/)/i, 'ws') : '';
       sendJson(res, 200, {
         api_version: 'v1',
         name: 'launchpad-agent-api',
@@ -720,6 +789,12 @@ export function createAgentApiHttpHandler(options: AgentHttpHandlerOptions) {
           tools: `${origin}/api/agent/v1/tools`,
           tool_call: `${origin}/api/agent/v1/tools/{name}`,
           mcp: `${origin}/api/agent/v1/mcp`,
+          events_subscriptions: `${origin}/api/agent/v1/events/subscriptions`,
+          events_subscriptions_dry_run: `${origin}/api/agent/v1/events/subscriptions/dry-run`,
+          events_inbox: `${origin}/api/agent/v1/events/inbox`,
+          events_ack: `${origin}/api/agent/v1/events/ack`,
+          events_ws: `${wsOrigin}/api/agent/v1/events/ws`,
+          events_stream: `${origin}/api/agent/v1/events/stream`,
           bootstrap_doc: `${origin}/docs/agent-bootstrap.md`,
           docs: `${origin}/docs/agent-api.md`,
           skill_manifest: `${origin}/docs/agent-skill/manifest.json`,
@@ -734,6 +809,26 @@ export function createAgentApiHttpHandler(options: AgentHttpHandlerOptions) {
       return true;
     }
 
+    // Real-time stream routes strictly reject tokens passed in URL query strings before auth.
+    if (path === '/api/agent/v1/events/ws' || path === '/api/agent/v1/events/stream') {
+      try {
+        assertNoQueryToken(url);
+      } catch (error) {
+        const err = formatErrorPayload(error);
+        sendJson(res, err.status, err.body);
+        return true;
+      }
+      if (path === '/api/agent/v1/events/ws') {
+        sendJson(
+          res,
+          426,
+          { ok: false, error: 'websocket_upgrade_required' },
+          { Upgrade: 'websocket', Connection: 'Upgrade' },
+        );
+        return true;
+      }
+    }
+
     let auth: AuthenticatedAgentToken;
     try {
       auth = await authenticateAgentToken(store, req.headers.authorization);
@@ -746,6 +841,12 @@ export function createAgentApiHttpHandler(options: AgentHttpHandlerOptions) {
     }
 
     try {
+      if (path === '/api/agent/v1/events/stream') {
+        if (!broker) return fail(503, 'agent_event_stream_unavailable');
+        await broker.handleSse(req, res, url, auth);
+        return true;
+      }
+
       if (path === '/api/agent/v1/mcp') {
         await handleMcpRequest(req, res, auth, service, version);
         return true;
@@ -885,9 +986,11 @@ export function renderAgentBootstrapMarkdown(origin: string): string {
     '- Every project-scoped tool accepts `project` as either a numeric repository ID or `"owner/repo"`.',
     `- Ergonomic REST aliases also exist under \`${prefix}/api/agent/v1/projects/<project>/...\` (URL-encode \`/\` as \`%2F\` in path segments).`,
     '',
-    '## 3. Alternative Transports (Same Tool Catalog & Permissions)',
+    '## 3. Alternative Transports & Real-Time Event Push (Same Token & Permissions)',
     '',
     `- **MCP Streamable HTTP**: \`POST ${prefix}/api/agent/v1/mcp\` with \`Authorization: Bearer <token>\` (stateless JSON-RPC 2.0: \`initialize\`, \`notifications/initialized\`, \`ping\`, \`tools/list\`, \`tools/call\`).`,
+    `- **Personal Event Subscriptions & 48h Inbox** (\`read\` scope; self-service personal rules only, never writes project config or GitHub): manage subscriptions via \`GET/POST ${prefix}/api/agent/v1/events/subscriptions\`, \`PATCH/DELETE .../subscriptions/:id\`, \`POST .../subscriptions/dry-run\`; pull & ACK 48h backlog via \`GET ${prefix}/api/agent/v1/events/inbox\` and \`POST ${prefix}/api/agent/v1/events/ack\` (also exposed as MCP tools \`events_*\`).`,
+    `- **Real-Time Push (Bearer header only; URL query tokens forbidden)**: WebSocket \`GET ${prefix}/api/agent/v1/events/ws?consumer_id=&after_seq=&subscription_id=\` (full-duplex \`hello\`/\`event\`/\`ack\`/\`ping\`/\`pong\`/\`closing\`) and SSE \`GET ${prefix}/api/agent/v1/events/stream\` (supports \`Last-Event-ID\` and 25s \`: keepalive\`).`,
     `- **Optional Local Skill & Zero-Dependency CLI**: fetch \`${prefix}/docs/agent-skill/manifest.json\` for exact file URLs and install command, or run \`${prefix}/docs/agent-skill/scripts/launchpad.py\` directly with Python 3.`,
     '',
     '## 4. On-Demand Documentation URLs (Unauthenticated `GET`)',

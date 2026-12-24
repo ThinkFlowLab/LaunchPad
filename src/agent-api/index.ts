@@ -4,6 +4,7 @@ export {
   AGENT_TOKEN_LIMITS,
   agentTokensConsoleApi,
   authenticateAgentToken,
+  buildLiveAgentTokenActor,
   createAgentToken,
   extractBearerToken,
   listAgentTokens,
@@ -22,6 +23,34 @@ export {
   type AgentToolDefinition,
 } from './catalog.js';
 export { AgentApiService, type ToolCallOptions } from './service.js';
+export {
+  AGENT_EVENT_INBOX_NOTIFY_CHANNEL,
+  AGENT_EVENT_LIMITS,
+  PersonalAgentEventsService,
+  formatInboxRow,
+  liveAllowedEventRepositories,
+  parseAgentEventSince,
+  pruneExpiredAgentEventInbox,
+  resolveAgentEventConsumerKey,
+  resolveAgentEventProject,
+  trimPrincipalInboxOverflow,
+  type AgentEventAckResult,
+  type AgentEventInboxItem,
+  type AgentEventInboxQueryResult,
+  type AgentEventProjectScope,
+  type AgentEventStreamInitState,
+  type AgentEventSubscriptionView,
+  type AgentEventsServiceOptions,
+} from './events-service.js';
+export {
+  PersonalAgentEventConsumer,
+  type PersonalAgentEventConsumerOptions,
+} from './events-consumer.js';
+export {
+  PersonalEventBroker,
+  assertNoQueryToken,
+  type PersonalEventBrokerOptions,
+} from './events-broker.js';
 export {
   AGENT_SKILL_FILES,
   createAgentApiHttpHandler,

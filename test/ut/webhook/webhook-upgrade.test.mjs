@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { once } from 'node:events';
-import { createWebhookProxy } from '../../../webhook/main.mjs';
+import { ALLOWED_UPGRADE_ROUTES, createWebhookProxy } from '../../../webhook/main.mjs';
 import { connectWs, upgradeHttpToWs } from '../../../runner/wire-protocol.mjs';
 
 async function listenServer(server) {
@@ -233,4 +233,90 @@ test('webhook proxy immediately aborts upstream GET when client disconnects befo
   const okRes = await rawHttpRequest(proxyPort, 'GET', '/ok');
   assert.equal(okRes.status, 200);
   assert.deepEqual(JSON.parse(okRes.body), { ok: true });
+});
+
+test('webhook proxy allowlists /api/agent/v1/events/ws WebSocket upgrades and streams text/event-stream SSE responses', async t => {
+  assert.equal(ALLOWED_UPGRADE_ROUTES['/api/agent/v1/events/ws'], 'websocket');
+
+  const upstream = http.createServer((req, res) => {
+    const url = new URL(req.url || '/', 'http://localhost');
+    if (url.pathname === '/api/agent/v1/events/stream') {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-store',
+        'X-Accel-Buffering': 'no',
+      });
+      res.write('event: hello\ndata: {"ok":true}\n\n');
+      res.write('id: 1\nevent: message\ndata: {"seq":1}\n\n');
+      res.end();
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  upstream.on('upgrade', (req, socket, head) => {
+    const url = new URL(req.url || '/', 'http://localhost');
+    if (url.pathname !== '/api/agent/v1/events/ws') {
+      socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+      return;
+    }
+    if (req.headers.authorization !== 'Bearer bpat_test') {
+      socket.end('HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{"error":"invalid_agent_token"}');
+      return;
+    }
+    const ws = upgradeHttpToWs(req, socket, head);
+    if (!ws) return;
+    ws.sendJson({ type: 'hello', consumer_id: url.searchParams.get('consumer_id') });
+    ws.on('text', raw => {
+      const msg = JSON.parse(raw);
+      if (msg.type === 'ping') ws.sendJson({ type: 'pong', ts: msg.ts });
+    });
+  });
+  const upstreamPort = await listenServer(upstream);
+  t.after(() => new Promise(resolve => { upstream.close(resolve); upstream.closeAllConnections?.(); }));
+
+  const { proxy, closeUpgrades } = createWebhookProxy({ upstreamHost: '127.0.0.1', upstreamPort });
+  const proxyPort = await listenServer(proxy);
+  t.after(() => new Promise(resolve => { closeUpgrades(); proxy.close(resolve); proxy.closeAllConnections?.(); }));
+
+  // 1. Unauthorized /api/agent/v1/events/ws upgrade propagates 401 cleanly.
+  const denied = await rawHttpRequest(proxyPort, 'GET', '/api/agent/v1/events/ws', {
+    Connection: 'Upgrade',
+    Upgrade: 'websocket',
+    'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==',
+    'Sec-WebSocket-Version': '13',
+  });
+  assert.equal(denied.upgraded, false);
+  assert.equal(denied.status, 401);
+  assert.equal(JSON.parse(denied.body).error, 'invalid_agent_token');
+
+  // 2. Authorized /api/agent/v1/events/ws upgrade exchanges JSON frames over WebSocket.
+  const ws = await connectWs({
+    baseUrl: `http://127.0.0.1:${proxyPort}`,
+    path: '/api/agent/v1/events/ws?consumer_id=edge-check',
+    token: 'bpat_test',
+  });
+  ws.on('error', () => {});
+  const hello = JSON.parse(await new Promise((resolve, reject) => {
+    ws.once('text', resolve);
+    ws.once('error', reject);
+  }));
+  assert.deepEqual(hello, { type: 'hello', consumer_id: 'edge-check' });
+  const pong = JSON.parse(await new Promise((resolve, reject) => {
+    ws.once('text', resolve);
+    ws.once('error', reject);
+    ws.sendJson({ type: 'ping', ts: 99 });
+  }));
+  assert.deepEqual(pong, { type: 'pong', ts: 99 });
+  ws.close(1000, 'done');
+
+  // 3. SSE text/event-stream passes through transparently.
+  const sseRes = await rawHttpRequest(proxyPort, 'GET', '/api/agent/v1/events/stream', {
+    Authorization: 'Bearer bpat_test',
+    Accept: 'text/event-stream',
+  });
+  assert.equal(sseRes.status, 200);
+  assert.match(sseRes.headers['content-type'] || '', /text\/event-stream/);
+  assert.match(sseRes.body, /event: hello/);
+  assert.match(sseRes.body, /id: 1/);
 });

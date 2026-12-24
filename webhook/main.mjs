@@ -2,10 +2,11 @@ import http from 'node:http';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-// Strict allowlist of upgrade paths permitted from the public edge gateway to the control plane (#1443).
+// Strict allowlist of upgrade paths permitted from the public edge gateway to the control plane (#1443, #340).
 export const ALLOWED_UPGRADE_ROUTES = Object.freeze({
   '/cluster/nodes/ws': 'websocket',
   '/cluster/nodes/ssh-tunnel': 'bot-ssh-tunnel',
+  '/api/agent/v1/events/ws': 'websocket',
 });
 
 function hasConnectionUpgrade(header) {
@@ -82,6 +83,12 @@ export function createWebhookProxy({ upstreamHost = 'bot', upstreamPort = 8791, 
             res.destroy();
           }
         });
+        const contentType = String(response.headers['content-type'] || '').toLowerCase();
+        if (contentType.startsWith('text/event-stream')) {
+          upstream.setTimeout(0);
+          req.setTimeout?.(0);
+          res.setTimeout?.(0);
+        }
         res.writeHead(response.statusCode, response.headers);
         response.pipe(res);
       },

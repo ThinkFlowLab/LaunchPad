@@ -11,7 +11,7 @@ All tools below are available through:
 
 | Scope | Granted Capabilities | Intended Use |
 | --- | --- | --- |
-| `read` | `tasks.read`, `knowledge.read`, `audit.read` | Read projects, config, tasks/logs, knowledge, skills, overview/goals, computer status, schedules, usage, audit. |
+| `read` | `tasks.read`, `knowledge.read`, `audit.read` | Read projects, config, tasks/logs, knowledge, skills, overview/goals, computer status, schedules, usage, audit. **Personal events self-service exception**: also permits managing your own personal Agent event subscriptions (`events_subscription_save`/`delete`, marked `read_only: false`), 48h inbox consumption/ACK (`events_ack`, marked `read_only: false`), and WebSocket/SSE push strictly within your readable projects (never mutates project config or GitHub). |
 | `tasks` | `tasks.write`, `tasks.manage_own` | Create/control governed tasks and manage overview goals, findings, and caretaking evaluations. |
 | `knowledge` | `knowledge.write` | Create/update/delete/restore versioned project knowledge files. |
 | `board` | `config.write` (human admin only) | Read/update public board settings, manage board scripts & data (`$BOARD_SCRIPTS_DIR` / `$BOARD_DATA_DIR`), configure GitHub Actions OIDC upload rules and AI task board-data write rules, and configure/dry-run/publish/delete custom static-site tabs. |
@@ -120,14 +120,32 @@ Explicitly **excluded** from Agent API (even for `super_admin` tokens):
 | `usage_get` | `read` | Read | `GET /api/agent/v1/projects/:project/usage` | Read aggregated model requests, tokens, and costs. |
 | `audit_list` | `read` | Read | `GET /api/agent/v1/projects/:project/audit` | Read recent management command audit receipts. |
 
+### 8. Personal Agent Event Subscriptions, 48h Inbox & Real-Time Streams
+
+All tools below require only the `read` scope. Mutating operations (`events_subscription_save`, `events_subscription_delete`, `events_ack`) explicitly declare `read_only: false` (`readOnlyHint: false` in MCP) as a self-service personal exception scoped strictly to the caller's own subscriptions/cursors and live readable projects.
+
+| Tool / Stream | Scope | Mode | REST / Stream Endpoint | Purpose |
+| --- | --- | --- | --- | --- |
+| `events_subscriptions_list` | `read` | Read | `GET /api/agent/v1/events/subscriptions` | List your personal Agent event subscriptions visible to this token, limits, and 33 available event types. |
+| `events_subscription_save` | `read` | Write (`read_only: false`) | `POST /api/agent/v1/events/subscriptions` / `PATCH /api/agent/v1/events/subscriptions/:id` | Create (omit `id`) or update (pass `id` + `expected_revision`) a personal subscription (`project_scope: "all_accessible" \| "selected"`, optional `target_token_id`, `personal_filters`, `filters`, optional QuickJS `filter_script`). |
+| `events_subscription_delete` | `read` | Delete (`read_only: false`) | `DELETE /api/agent/v1/events/subscriptions/:id` | Delete your personal Agent event subscription and its associated inbox items. |
+| `events_subscription_dry_run` | `read` | Read | `POST /api/agent/v1/events/subscriptions/dry-run` | Zero-LLM dry-run of candidate or saved rules against recent recorded events (up to 7 days). |
+| `events_inbox` | `read` | Read | `GET /api/agent/v1/events/inbox` | Fetch 48h inbox items (`consumer_id`, `after_seq`, `since`, `project`, `subscription_id`, `limit`); resumes from `last_acked_seq` when `after_seq` is omitted and reports `expired_gap`. |
+| `events_ack` | `read` | Write (`read_only: false`) | `POST /api/agent/v1/events/ack` | Monotonically advance `token:<token_id>` or `consumer:<consumer_id>` cursor within visible inbox watermark. |
+| *(WebSocket stream)* | `read` | Stream | `GET /api/agent/v1/events/ws` | Full-duplex RFC 6455 push (`hello`, `event`, `ack`/`ack_ok`, `ping`/`pong`, `error`, `closing`). Bearer header only (query tokens forbidden). |
+| *(SSE stream)* | `read` | Stream | `GET /api/agent/v1/events/stream` | Server-Sent Events stream (`Last-Event-ID`, `after_seq`, `consumer_id`, `subscription_id`, `project`, 25s `: keepalive`). Bearer header only. |
+
 ## Standard Error Codes
 
 | HTTP | `error` | Meaning & Recovery |
 | --- | --- | --- |
 | `400` | `invalid_management_arguments` / `unexpected_management_field` | Input failed closed JSON Schema validation; fetch `GET /api/agent/v1/tools/<name>` to verify required fields. |
+| `400` | `query_token_forbidden` | A token was passed in URL query parameters on `/events/ws` or `/events/stream`; always send `Authorization: Bearer <token>`. |
+| `400` | `agent_event_ack_out_of_range` | Submitted `seq` exceeds the highest visible sequence (`detail.max_ackable_seq`) for this principal and token. |
 | `401` | `agent_token_required` / `invalid_agent_token` | Missing, malformed, expired, or revoked `bpat_...` Bearer token, or owner account disabled. |
 | `403` | `token_scope_forbidden` | Token lacks the tool's required scope (`detail.required_scope`). Create a token with that scope. |
 | `403` | `token_project_forbidden` | Token is pinned to specific `project_ids` that exclude the requested project. |
 | `403` | `capability_forbidden` | Token owner currently lacks the underlying GitHub/delegated permission on that project. |
-| `404` | `agent_tool_not_found` / `repository_not_found` / `task_not_found` | Unknown tool name, inaccessible project, or missing resource. |
-| `409` | `management_revision_conflict` | Stale `expected_revision`; inspect `detail.current_revision`, re-read current state, and retry. |
+| `404` | `agent_tool_not_found` / `repository_not_found` / `task_not_found` / `agent_event_subscription_not_found` | Unknown tool name, inaccessible project, or missing resource. |
+| `409` | `management_revision_conflict` / `agent_event_subscription_revision_conflict` | Stale `expected_revision`; inspect `detail.current_revision`, re-read current state, and retry. |
+| `429` | `agent_event_connection_limit_reached` | Exceeded per-user concurrent WS + SSE stream limit (5 connections). |

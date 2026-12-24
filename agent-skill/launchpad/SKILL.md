@@ -1,6 +1,6 @@
 ---
 name: launchpad
-description: Operate a Launchpad (agent-CI-Infra/bot) instance using a Personal Agent API Token via MCP Streamable HTTP, standard Web API, or the bundled zero-dependency CLI helper. Use when inspecting projects/tasks/knowledge/overview goals, creating governed tasks, configuring project settings/skills/schedules, adding project secret placeholders, or customizing and publishing public-board static-site tabs.
+description: Operate a Launchpad (agent-CI-Infra/bot) instance using a Personal Agent API Token via MCP Streamable HTTP, standard Web API, WebSocket/SSE real-time personal event streams, or the bundled zero-dependency CLI helper. Use when inspecting projects/tasks/knowledge/overview goals, subscribing to and consuming personal GitHub/platform events (48h inbox + live push), creating governed tasks, configuring project settings/skills/schedules, adding project secret placeholders, or customizing and publishing public-board static-site tabs.
 ---
 
 # Launchpad Agent API Skill
@@ -34,6 +34,8 @@ All three transports expose the **exact same curated tools, schemas, and permiss
    - Tool catalog: `GET ${LAUNCHPAD_URL}/api/agent/v1/tools` (add `?category=board` or `?all=1`)
    - Tool schema: `GET ${LAUNCHPAD_URL}/api/agent/v1/tools/<tool_name>`
    - Invoke any tool: `POST ${LAUNCHPAD_URL}/api/agent/v1/tools/<tool_name>` with JSON arguments (optional `Idempotency-Key` header)
+   - Personal Event Subscriptions & 48h Inbox (`read` scope): `/api/agent/v1/events/subscriptions`, `/api/agent/v1/events/subscriptions/dry-run`, `/api/agent/v1/events/inbox`, `/api/agent/v1/events/ack`
+   - Real-Time Push (Bearer header ONLY; never pass tokens in URL query strings): WebSocket `GET ${LAUNCHPAD_URL}/api/agent/v1/events/ws` and SSE `GET ${LAUNCHPAD_URL}/api/agent/v1/events/stream`
    - Ergonomic REST aliases also exist under `/api/agent/v1/projects/:project/...` (see `references/tools.md`).
 3. **Bundled Zero-Dependency Python CLI (`scripts/launchpad.py`)**:
    ```sh
@@ -41,6 +43,7 @@ All three transports expose the **exact same curated tools, schemas, and permiss
    python3 scripts/launchpad.py tools
    python3 scripts/launchpad.py schema board_extension_save
    python3 scripts/launchpad.py call projects_list '{"limit": 20}'
+   python3 scripts/launchpad.py events-stream --consumer-id laptop-reviewer
    python3 scripts/launchpad.py board-upload owner/repo ./local-board-bundle
    ```
 
@@ -60,6 +63,10 @@ All three transports expose the **exact same curated tools, schemas, and permiss
 5. **Project secrets (`secrets_list` / `secrets_add`)**:
    - `secrets_list` returns metadata only (names, `filled` / `pending` status, descriptions) — never secret values.
    - `secrets_add` only adds new environments or new variables (pass `"value": null, "is_secret": true` to create placeholders for a human to fill in the console). It never overwrites existing filled values.
+6. **Personal Agent Event Subscriptions & 48h Inbox (`read` scope)**:
+   - Self-service subscription CRUD (`events_subscription_save`, `events_subscription_delete`) and cursor acknowledgement (`events_ack`) are marked `read_only: false` and allowed under the `read` scope as a personal self-service exception (they never write project config or GitHub).
+   - LaunchPad only matches and relays sanitized events; any GitHub review/comment/decision writeback is performed locally by your own Agent.
+   - Always test rules with `events_subscription_dry_run` before saving, send Bearer tokens exclusively in the `Authorization` header (never in query parameters), and advance your cursor with `events_ack` (or WS `{"type":"ack","seq":...}`) after processing events. Check `expired_gap: true` to detect events aged beyond the 48-hour inbox retention window.
 
 ## 4. Reference Guides
 

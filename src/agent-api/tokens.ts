@@ -28,12 +28,19 @@ export interface AgentApiScopeInfo {
  * Platform-level capabilities (`platform.manage`, `grants.manage`) are deliberately never mapped here,
  * even when the token owner is a super administrator, keeping external agent blast radius bounded to
  * governed project operations.
+ *
+ * Self-service personal-events exception on `read`:
+ * - Personal Agent event subscription CRUD (`events_subscription_save`, `events_subscription_delete`) and
+ *   consumer cursor acknowledgement (`events_ack`) are intentionally grouped under `read` (marked
+ *   `read_only: false` in `AGENT_TOOL_CATALOG`) because they only manage the caller's own personal delivery
+ *   subscriptions and inbox cursor scoped to readable projects, and never mutate project configuration,
+ *   tasks, knowledge, or GitHub state.
  */
 export const AGENT_API_SCOPE_CATALOG: readonly AgentApiScopeInfo[] = [
   {
     id: 'read',
     capabilities: ['tasks.read', 'knowledge.read', 'audit.read'],
-    summary: 'Read projects, effective configs, tasks/logs, knowledge, skills, overview goals/findings, project computer status, schedules, usage, and audit history.',
+    summary: 'Read projects, effective configs, tasks/logs, knowledge, skills, overview goals/findings, project computer status, schedules, usage, and audit history; also includes self-service personal Agent event subscriptions, 48h inbox/ACK, and WebSocket/SSE push (personal-only, never writes project config or GitHub).',
   },
   {
     id: 'tasks',
@@ -331,6 +338,35 @@ export async function revokeAgentToken(
  *   and `grants.manage` are never included, even for `super_admin` owners).
  * - Attaches a live revocation/expiry guard so mid-flight revocations abort immediately.
  */
+/**
+ * Rebuilds a live, capability-attenuated `ActorContext` for an already-authenticated Agent API token
+ * after the principal's `authorization_revision` advances (e.g. a grant change on one project while the
+ * principal remains active), preserving the exact same scope attenuation and live revocation/expiry guard.
+ */
+export function buildLiveAgentTokenActor(
+  store: Store,
+  record: AgentTokenRecord,
+  clock: () => number = Date.now,
+): ActorContext {
+  const allowedCapabilities = new Set<string>();
+  for (const scope of record.scopes) {
+    for (const cap of SCOPE_MAP.get(scope)?.capabilities ?? []) {
+      allowedCapabilities.add(cap);
+    }
+  }
+  if (record.scopes.length > 0) {
+    allowedCapabilities.add('tasks.read');
+  }
+  const baseActor = resolvePrincipalActor(store, record.principal_id, null, undefined, 'api');
+  const narrowed = narrowActor(baseActor, [...allowedCapabilities]);
+  const expiresAt = Date.parse(record.expires_at);
+  const revoked = revokedIds(store);
+  idsOf(authenticatedTokens, store).add(record.id);
+  return restrictActor(narrowed, () => {
+    if (revoked.has(record.id) || clock() >= expiresAt) fail(401, 'invalid_agent_token');
+  });
+}
+
 export async function authenticateAgentToken(store: Store, authorization: string | undefined): Promise<AuthenticatedAgentToken> {
   const rawToken = extractBearerToken(authorization);
   if (!rawToken) return fail(401, 'agent_token_required');
@@ -353,31 +389,12 @@ export async function authenticateAgentToken(store: Store, authorization: string
   if (!owner?.active || !principal?.active || principal.kind !== 'human') return fail(401, 'invalid_agent_token');
 
   const record = toRecord(row, now);
-  const allowedCapabilities = new Set<string>();
-  for (const scope of record.scopes) {
-    for (const cap of SCOPE_MAP.get(scope)?.capabilities ?? []) {
-      allowedCapabilities.add(cap);
-    }
-  }
-  // Write-only tokens still need project lookup visibility inside ManagementService.scope(); read tools
-  // separately enforce `record.scopes.includes('read')`, so this never unlocks read-only tools.
-  if (record.scopes.length > 0) {
-    allowedCapabilities.add('tasks.read');
-  }
-
-  let baseActor: ActorContext;
+  let guarded: ActorContext;
   try {
-    baseActor = resolvePrincipalActor(store, record.principal_id, null, undefined, 'api');
+    guarded = buildLiveAgentTokenActor(store, record);
   } catch {
     return fail(401, 'invalid_agent_token');
   }
-  const narrowed = narrowActor(baseActor, [...allowedCapabilities]);
-  // Every authorization of the request checks, without a query, that the token was neither revoked nor has expired since.
-  const expiresAt = Number(row.expires_at), revoked = revokedIds(store);
-  idsOf(authenticatedTokens, store).add(record.id);
-  const guarded = restrictActor(narrowed, () => {
-    if (revoked.has(record.id) || Date.now() >= expiresAt) fail(401, 'invalid_agent_token');
-  });
 
   const lastUsed = row.last_used_at === null || row.last_used_at === undefined ? 0 : Number(row.last_used_at);
   if (now - lastUsed >= LAST_USED_TOUCH_INTERVAL_MS) {

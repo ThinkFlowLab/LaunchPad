@@ -171,3 +171,35 @@ python3 scripts/launchpad.py call secrets_add '{
   ]
 }'
 ```
+
+## 5. Personal Agent Event Subscriptions, 48h Inbox & Real-Time Streams (`read` scope)
+
+Receive near-real-time GitHub `@me`, review requests, assignments, `CODEOWNERS` hits, and platform alerts on your local Agent without polling GitHub API (LaunchPad relays sanitized events only; your local Agent handles any GitHub actions itself):
+
+1. **Dry-run your rule against recent recorded events (zero LLM cost)**:
+   ```sh
+   python3 scripts/launchpad.py call events_subscription_dry_run '{
+     "project_scope": "all_accessible",
+     "events": ["pull_request.review_requested", "issue.commented", "pull_request_review_comment.created"],
+     "personal_filters": { "mentions_me": true, "review_requested_for_me": true, "codeowner_me": true, "exclude_self": true }
+   }'
+   ```
+2. **Create a personal subscription**:
+   ```sh
+   python3 scripts/launchpad.py call events_subscription_save '{
+     "name": "Local Codeowner Watcher",
+     "project_scope": "all_accessible",
+     "events": ["pull_request.review_requested", "issue.commented", "pull_request_review_comment.created"],
+     "personal_filters": { "mentions_me": true, "review_requested_for_me": true, "codeowner_me": true, "exclude_self": true }
+   }'
+   ```
+3. **Stream live events via SSE (or connect via WebSocket `/api/agent/v1/events/ws` with `Authorization: Bearer $LAUNCHPAD_TOKEN`)**:
+   ```sh
+   python3 scripts/launchpad.py events-stream --consumer-id laptop-reviewer
+   ```
+4. **Pull 48-hour catch-up inbox and monotonically acknowledge your consumer cursor**:
+   ```sh
+   python3 scripts/launchpad.py call events_inbox '{"consumer_id":"laptop-reviewer","limit":50}'
+   python3 scripts/launchpad.py call events_ack '{"consumer_id":"laptop-reviewer","seq":121}'
+   ```
+   *(If `expired_gap: true` is returned, one or more events in your visibility scope aged beyond the 48-hour retention window or 5,000-item per-user cap before your cursor reached them; perform a full reconciliation and acknowledge `next_seq`.)*

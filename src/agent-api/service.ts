@@ -14,16 +14,24 @@ import {
   type AgentToolDefinition,
 } from './catalog.js';
 import type { AuthenticatedAgentToken } from './tokens.js';
+import { PersonalAgentEventsService } from './events-service.js';
 
 export interface ToolCallOptions {
   idempotencyKey?: string;
 }
 
 export class AgentApiService {
+  readonly personalEvents: PersonalAgentEventsService;
+
   constructor(
     readonly store: Store,
     readonly management: ManagementService,
-  ) {}
+    personalEvents?: PersonalAgentEventsService,
+  ) {
+    this.personalEvents = personalEvents ?? new PersonalAgentEventsService(store, {
+      githubUrl: management.githubUrl,
+    });
+  }
 
   permittedTools(auth: AuthenticatedAgentToken, category?: AgentToolCategory): AgentToolDefinition[] {
     const scopeSet = new Set(auth.token.scopes);
@@ -818,6 +826,24 @@ export class AgentApiService {
           { expectedRevision: typeof args.expected_revision === 'string' ? args.expected_revision : undefined, idempotencyKey },
         );
       }
+
+      case 'events_subscriptions_list':
+        return this.personalEvents.listSubscriptions(auth, args);
+
+      case 'events_subscription_save':
+        return this.personalEvents.saveSubscription(auth, args);
+
+      case 'events_subscription_delete':
+        return this.personalEvents.deleteSubscription(auth, args);
+
+      case 'events_subscription_dry_run':
+        return this.personalEvents.dryRunSubscription(auth, args);
+
+      case 'events_inbox':
+        return (await this.personalEvents.readInbox(auth, args)) as unknown as Json;
+
+      case 'events_ack':
+        return (await this.personalEvents.ackCursor(auth, args)) as unknown as Json;
 
       case 'usage_get': {
         const offset = typeof args.offset === 'number' ? args.offset : 0;

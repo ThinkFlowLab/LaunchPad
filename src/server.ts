@@ -80,9 +80,15 @@ import { ManagementService } from './management/service.js';
 import { ManagementApi } from './management/api.js';
 import {
   AgentApiService,
+  PersonalAgentEventConsumer,
+  PersonalAgentEventsService,
+  PersonalEventBroker,
   agentTokensConsoleApi,
   createAgentApiHttpHandler,
   handleAgentSkillDocs,
+  type AgentEventsServiceOptions,
+  type PersonalAgentEventConsumerOptions,
+  type PersonalEventBrokerOptions,
 } from './agent-api/index.js';
 import { TaskCommands } from './tasks/commands.js';
 import { ConfigurationPR } from './management/configuration-pr.js';
@@ -166,7 +172,10 @@ interface Options { store: Store; staticDirectory: string; secureCookies?: boole
   onWebhooks?: (processor: WebhookProcessor) => void;
   /** Optional configuration for the isolated personal delegates execution engine. */
   personalDelegates?: PersonalDelegateEngineOptions & { automatic?: boolean };
-  onPersonalDelegates?: (engine: PersonalDelegateEngine) => void; }
+  onPersonalDelegates?: (engine: PersonalDelegateEngine) => void;
+  /** Optional configuration for Personal Agent event subscriptions, consumer, and real-time WS/SSE broker (#340). */
+  agentEvents?: AgentEventsServiceOptions & PersonalAgentEventConsumerOptions & PersonalEventBrokerOptions & { automatic?: boolean };
+  onAgentEvents?: (runtime: { service: PersonalAgentEventsService; consumer: PersonalAgentEventConsumer; broker: PersonalEventBroker }) => void; }
 function respond(res: ServerResponse, status: number, value: Json): void {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(value));
 }
@@ -333,10 +342,21 @@ export function createControlPlane(options: Options, security: { trustedProxies?
   const requestOrigin = (req: IncomingMessage) => `${options.secureCookies ? 'https' : 'http'}://${req.headers.host}`;
   const deploymentOrigin = (req: IncomingMessage) => options.publicOrigin || requestOrigin(req);
   const agentApiOrigin = (req: IncomingMessage) => githubLogin.entry || githubLogin.savedOrigin || deploymentOrigin(req);
-  const agentApiService = new AgentApiService(store, sharedManagement);
+  const agentEventsService = new PersonalAgentEventsService(store, {
+    githubUrl: options.githubUrl,
+    ...options.agentEvents,
+  });
+  const agentEventsConsumer = new PersonalAgentEventConsumer(store, {
+    githubUrl: options.githubUrl,
+    ...options.agentEvents,
+  });
+  const agentEventsBroker = new PersonalEventBroker(store, agentEventsService, options.agentEvents);
+  options.onAgentEvents?.({ service: agentEventsService, consumer: agentEventsConsumer, broker: agentEventsBroker });
+  const agentApiService = new AgentApiService(store, sharedManagement, agentEventsService);
   const handleAgentApi = createAgentApiHttpHandler({
     store,
     service: agentApiService,
+    broker: agentEventsBroker,
     resolveOrigin: agentApiOrigin,
     version: options.imageTag || 'dev',
   });
@@ -365,7 +385,10 @@ export function createControlPlane(options: Options, security: { trustedProxies?
   const initialized = () => store.directory.users().some(u => u.role === 'super_admin');
   // Errors contain stable codes only: never echo a request, credential, SQL statement or stack.
   const wrap = (fn: (req: IncomingMessage, res: ServerResponse) => Promise<void>) => async (req: IncomingMessage, res: ServerResponse) => {
-    const done = options.stalls?.request(req.method || 'GET', req.url?.includes('/pr-media') ? '/pr-media' : req.url);
+    const reqPath = (req.url || '/').split('?')[0];
+    const done = reqPath === '/api/agent/v1/events/stream'
+      ? undefined
+      : options.stalls?.request(req.method || 'GET', req.url?.includes('/pr-media') ? '/pr-media' : req.url);
     if (done) res.on('close', done);
     res.setHeader('Cache-Control', 'no-store'); res.setHeader('X-Content-Type-Options', 'nosniff');
     const consoleBoardOrigin = independentBoardOrigin(store);
@@ -573,7 +596,10 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     }
     if (!path.startsWith('/api/')) return fail(404, 'not_found');
     if (path === '/api/agent/v1' || path.startsWith('/api/agent/v1/')) {
-      if (method === 'POST' && (path === '/api/agent/v1/mcp' || path === '/api/agent/v1/tools/board_extension_run' || /\/board\/extensions\/[^/]+\/runs$/.test(path))) {
+      if (path === '/api/agent/v1/events/stream') {
+        req.setTimeout(0);
+        res.setTimeout(0);
+      } else if (method === 'POST' && (path === '/api/agent/v1/mcp' || path === '/api/agent/v1/tools/board_extension_run' || /\/board\/extensions\/[^/]+\/runs$/.test(path))) {
         res.setTimeout(960_000);
       }
       if (await handleAgentApi(req, res, url)) return;
@@ -1002,6 +1028,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       socket.destroy();
       return;
     }
+    if (agentEventsBroker.handleUpgrade(req, socket, head)) return;
     if (!cluster.hub.handleUpgrade(req, socket, head)) socket.destroy();
   });
   let connectionTimer: ReturnType<typeof setInterval>;
@@ -1028,6 +1055,8 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     if (options.consolidation?.automatic !== false) consolidation.start();
     if (options.webhooks?.automatic !== false) void webhooks.start().catch(error => console.error('[webhook-inbox] start failed:', error));
     if (options.personalDelegates?.automatic !== false) void personalDelegates.start().catch(error => console.error('[personal-delegates] start failed:', error));
+    agentEventsBroker.start();
+    if (options.agentEvents?.automatic !== false) agentEventsConsumer.start();
     if (options.channels?.longConnections !== false) {
       const reconcileConnections = () => { void channelConnections.reconcile().catch(error => console.error("[channels] connection reconcile failed:", error)); };
       reconcileConnections();
@@ -1044,15 +1073,16 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     channels.close();
     channelConnections.close();
     githubLogin.identity?.close();
-    drained = Promise.allSettled([cluster.close(), webhooks.close(), personalDelegates.close(), channelsStarted.then(() => channels.drain()),
+    drained = Promise.allSettled([cluster.close(), webhooks.close(), personalDelegates.close(), agentEventsConsumer.close(), agentEventsBroker.close('maintenance'), channelsStarted.then(() => channels.drain()),
       assistants.close(), projectTools.stop(), scheduler.close(), consolidation.stop(), managementApi.agent.close(), githubLogin.identity?.drain()]);
   });
   const close=server.close.bind(server);
-  // Close active cluster WebSocket/poll streams before net.Server.close(), because http.Server.closeAllConnections()
+  // Close active cluster/agent WebSocket and SSE streams before net.Server.close(), because http.Server.closeAllConnections()
   // does not close upgraded sockets; and wait for every background consumer before invoking the caller's callback.
   server.close=((callback?: (error?:Error)=>void)=>{
     void cluster.hub.close();
+    agentEventsBroker.closeAll('maintenance');
     return close(error=>{void drained.then(()=>callback?.(error));});
   }) as typeof server.close;
-  return { server, sync, cluster, webhooks, personalDelegates, deliveryWeeklyReport };
+  return { server, sync, cluster, webhooks, personalDelegates, agentEvents: { service: agentEventsService, consumer: agentEventsConsumer, broker: agentEventsBroker }, deliveryWeeklyReport };
 }

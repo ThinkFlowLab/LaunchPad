@@ -15,16 +15,24 @@
 - `src/agent-api/personal-jobs.ts` 管理个人派单。`personal_agent_jobs` 按主体、项目和令牌隔离，不写共享任务表，不触发项目调度器或群聊通知。请求和最新进度使用派单 ID 绑定的密文保存，写入前检测凭据。审计只记录操作和标识。
   - 仅本人 Web 会话可创建或取消。Agent 通过 `tasks` 作用域读取和更新指定给当前令牌的派单。两侧均复核当前项目读写权限。写入时锁定有效令牌，校验所属主体、项目范围和到期时间。删除令牌后外键置空，原记录仅供本人查看或取消。
   - 状态按 `queued → running → completed / failed` 流转，两种活动状态均可由本人取消。写入按行加锁，`expected_revision` 必须与当前版本相等，避免并发领取和过期回写。每人每项目最多 20 个活动派单。PR 编号只表示客户端自报的引用，不登记 Bot 分支归属，不授予任何发布权限。
+- `src/agent-api/events-service.ts`、`src/agent-api/events-consumer.ts`、`src/agent-api/events-broker.ts`（`db/migrations/control/0090_personal_agent_events.sql`）：
+  - **独立数据模型（与 `src/external/` 与 `src/personal-delegates/` 完全隔离）**：
+    - `agent_event_subscriptions`：归属 `principal_id`，支持 `project_scope`（`all_accessible` / `selected`）、可选 `target_token_id`（外键 `ON DELETE CASCADE`，令牌删除时自动停配且永不向其他令牌扩权）、33 种个人事件、`personal_filters`、结构化 `filters`、QuickJS `filter_script`、`created_feed_id` 防历史回放基线与乐观锁 `revision`；每用户上限 30 条（事务内锁主体行防并发突破）。
+    - `agent_event_inbox`：48 小时通知中心（`seq BIGSERIAL`、唯一约束 `(principal_id, subscription_id, event_key)`、`payload_json` 经 `configuredRedactor` 脱敏、`expires_at = created_at + 48h`），单用户保留上限 5000 条。
+    - `agent_event_inbox_watermarks`：按 `(principal_id, subscription_id, target_token_key, repository_id)` 原子记录过期清理与超限裁剪的最大 `max_pruned_seq` 与 `max_pruned_created_at`，与未清理超期行共同计算精准的 `expired_gap` 与单调 `ack` 上界，彻底杜绝跨主体、跨令牌或跨项目误报与游标越界。
+    - `agent_event_cursors`：主键 `(principal_id, consumer_key)`，默认 `token:<token_id>`，传入 `consumer_id` 时规范化为 `consumer:<consumer_id>`，通过 `GREATEST` 保证单调推进。
+  - **后台消费者（`PersonalAgentEventConsumer`）**：监听 `channel_event_feed` 语句级 `AFTER INSERT` 触发器发送的 PG `NOTIFY channel_event_feed`（辅以定时兜底轮询），经 `acquirePlatformEventFeedWindow` 非阻塞推进独立游标 `event_feed_cursors('agent_event_subscriptions')`；复用 `src/events/personal-matcher.ts`（`matchPersonalEventRules` 单事件共享懒加载上下文），写收件箱前实时重验主体活跃、仓库权限与目标令牌状态，提交事务内发送 PG `NOTIFY agent_event_inbox`，并定期清理超期条目与超限溢出。
+  - **实时推送 Broker（`PersonalEventBroker`）**：复用 `runner/wire-protocol.mjs` 的零依赖 RFC 6455 实现承载 `GET /api/agent/v1/events/ws`（`webhook/main.mjs` 的 `ALLOWED_UPGRADE_ROUTES` 放行），同时承载 `GET /api/agent/v1/events/stream` SSE（25s `: keepalive`、支持 `Last-Event-ID`、`webhook/main.mjs` 对 `text/event-stream` 禁用空闲超时）。严禁 URL query 传令牌（返回 `400 query_token_forbidden`）；单用户合并限流 5 条长连接与慢消费背压断连；通过单飞串行 `pump()` 实现积压补发到实时推送无缝衔接；监听 PG `agent_token_revoked`、`identity` 与 `safeShutdown.onPause`，令牌撤销/过期或账号停用立即断连，每批推送前实时复核仓库权限与 `token.project_ids`，安全停机时发送 `closing` 并优雅关闭。
 - `src/agent-api/http.ts`：
   - `createAgentApiHttpHandler`：挂载于 `src/server.ts` 控制台会话鉴权之前，仅处理 `/api/agent/v1` 及 `/api/agent/v1/*`：
-    - `GET /api/agent/v1`：免鉴权发现端点。
-    - `GET /api/agent/v1/whoami`、`GET /api/agent/v1/tools`、`GET /api/agent/v1/tools/:name`、`POST /api/agent/v1/tools/:name` 与常用 REST 别名（`/api/agent/v1/projects/:project/...`）。
+    - `GET /api/agent/v1`：免鉴权发现端点（包含个人事件 REST/WS/SSE 端点清单）。
+    - `GET /api/agent/v1/whoami`、`GET /api/agent/v1/tools`、`GET /api/agent/v1/tools/:name`、`POST /api/agent/v1/tools/:name`、项目 REST 别名（`/api/agent/v1/projects/:project/...`）及个人事件路由（`/api/agent/v1/events/subscriptions*`、`/inbox`、`/ack`、`/stream`，`/ws` 经 `server.on('upgrade')` 接管）。
     - `POST /api/agent/v1/mcp`：无状态 MCP Streamable HTTP JSON-RPC 2.0 端点，直接复用 `AgentApiService` 与 `AGENT_TOOL_CATALOG`。
   - `handleAgentSkillDocs`：对外提供动态按当前实例入口渲染的 `/docs/agent-bootstrap.md`（单入口 URL 引导文档，列出全部免鉴权文档与 Web API / MCP 接入步骤）、`/docs/agent-api.md` 与 `/docs/agent-skill/*`（含动态带入当前部署公开入口的 `manifest.json`）。
 
 ## 2. 关键安全不变量
 
 1. **认证面隔离**：Agent Bearer Token 只在 `/api/agent/v1/*` 生效，绝不被控制台 `/api/*` 接受；反之 `/api/identity/tokens` 只接受 `channel === 'web'` 的浏览器会话，杜绝令牌自我签发或提权。
-2. **权限永不放大**：`narrowActor` 叠加 `resolvePrincipalActor` 的实时 `listEffectiveScopes`，任何时候令牌的有效权限都是「用户当前实时授权 ∩ 令牌勾选作用域 ∩ 令牌项目白名单 ∩ 精选工具白名单」的交集。
+2. **权限永不放大**：`narrowActor` 叠加 `resolvePrincipalActor` 的实时 `listEffectiveScopes`，任何时候令牌的有效权限都是「用户当前实时授权 ∩ 令牌勾选作用域 ∩ 令牌项目白名单 ∩ 精选工具白名单」的交集。`read` 作用域对个人事件订阅自助写与游标确认的例外严格限定在本人个人订阅与个人游标表，显式标记 `read_only: false`，且写收件箱、WS/SSE 推送与 Inbox 拉取三处全链路实时复核仓库授权与 `token.project_ids`。
 3. **凭据防泄漏**：`bpat_` 格式已同步加入 `runner/credential-redaction.mjs` 与 `src/public-board/security-scan.ts`；项目密钥接口仅暴露元数据列表与只增不改的 `secrets_add`。
 4. **内外 Skill 隔离**：仓库根目录 `skills/` 专供 bot 内部角色技能库使用；面向外部用户 Agent 安装的 Skill 资产独立存放在 `agent-skill/launchpad/`，随控制面镜像打包并通过 `/docs/agent-skill/*` 分发。

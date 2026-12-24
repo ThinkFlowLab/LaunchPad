@@ -20,7 +20,7 @@
 | 定时与通知 | [定时任务与事件通知订阅](schedules-and-notifications.md) | 项目定时任务（含准点触发 workflow）、飞书会话定时任务、任务/CI 失败与恢复事件通知订阅。 |
 | 模型与成本 | [模型连接与用量成本](models-and-costs.md) | 供应商统一管理与探测、项目默认 + 按角色覆写两层模型选择、计费单价与用量成本统计。 |
 | 外部执行端 | [外部执行端](external-executors.md) | 个人电脑公钥签名与 GitHub Actions OIDC 兑换受限 Bot 令牌、Webhook 签名转发与事件轮询。 |
-| 外部 Agent API | [外部 Agent API 与可安装 Skill](agent-api-and-skills.md) | 用户自助个人 Agent 令牌（`bpat_...`）、受控精选工具集、MCP Streamable HTTP + 标准 Web API 双协议与可分发 Skill 包。 |
+| 外部 Agent API | [外部 Agent API 与可安装 Skill](agent-api-and-skills.md) | 用户自助个人 Agent 令牌（`bpat_...`）、受控精选工具集、MCP Streamable HTTP + 标准 Web API 双协议、个人 Agent 事件订阅/48h 通知中心/WebSocket & SSE 实时推送与可分发 Skill 包。 |
 | 评测与 RSI | [评测任务银行与 RSI](evaluation-and-rsi.md) | 平台超管维护的固定评测题、train/validation/test 三切分、私有期望结果、期望检查（checks）写法、超管显式发起的评测运行与报告，以及后续技能晋升。 |
 | 部署与运维 | [部署、升级与运维](deployment-and-operations.md) | Docker Compose 快速部署、源码构建、版本发布与生产自动部署、端口环境变量、备份恢复、存储回收与故障排查。 |
 

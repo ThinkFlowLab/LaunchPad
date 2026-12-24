@@ -3,6 +3,7 @@ import type { Store } from '../storage/database.js';
 
 export const PLATFORM_EVENT_FEED_LOCK_KEY = 'channel_event_feed';
 export const CHANNEL_SUBSCRIPTIONS_CONSUMER_ID = 'channel_event_subscriptions';
+export const AGENT_EVENT_SUBSCRIPTIONS_CONSUMER_ID = 'agent_event_subscriptions';
 
 export function notificationSubscriptionConsumerId(subscriptionId: string): string {
   return `notification_subscriptions:${subscriptionId}`;

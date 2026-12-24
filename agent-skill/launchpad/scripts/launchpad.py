@@ -8,6 +8,7 @@ Examples:
   python3 launchpad.py tools --category board
   python3 launchpad.py schema task_create
   python3 launchpad.py call projects_list '{"limit": 20}'
+  python3 launchpad.py events-stream --consumer-id laptop-reviewer
   python3 launchpad.py board-upload owner/repo ./local-bundle --prefix ''
 """
 import argparse
@@ -116,6 +117,67 @@ def cmd_call(args):
     print(json.dumps(data, ensure_ascii=False, indent=2))
 
 
+def cmd_events_stream(args):
+    base, token = _env_config()
+    params = {}
+    if args.consumer_id:
+        params["consumer_id"] = args.consumer_id
+    if args.after_seq is not None:
+        params["after_seq"] = str(args.after_seq)
+    if args.subscription_id:
+        params["subscription_id"] = args.subscription_id
+    if args.project:
+        params["project"] = args.project
+    qs = f"?{urllib.parse.urlencode(params)}" if params else ""
+    url = f"{base}/api/agent/v1/events/stream{qs}"
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "text/event-stream",
+        "User-Agent": "launchpad-agent-skill/1.0",
+    }
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=None) as resp:
+            event_name = "message"
+            event_id = None
+            data_lines = []
+            for raw_line in resp:
+                line = raw_line.decode("utf-8", "replace").rstrip("\r\n")
+                if not line:
+                    if data_lines:
+                        raw_data = "\n".join(data_lines)
+                        try:
+                            parsed = json.loads(raw_data)
+                        except Exception:
+                            parsed = raw_data
+                        frame = {"event": event_name, "data": parsed}
+                        if event_id is not None:
+                            frame["id"] = event_id
+                        print(json.dumps(frame, ensure_ascii=False), flush=True)
+                    event_name = "message"
+                    event_id = None
+                    data_lines = []
+                    continue
+                if line.startswith(":"):
+                    continue
+                if line.startswith("event:"):
+                    event_name = line[6:].strip()
+                elif line.startswith("id:"):
+                    event_id = line[3:].strip()
+                elif line.startswith("data:"):
+                    data_lines.append(line[5:].lstrip(" "))
+    except KeyboardInterrupt:
+        return
+    except urllib.error.HTTPError as err:
+        raw = err.read().decode("utf-8", "replace")
+        try:
+            payload = json.loads(raw)
+        except Exception:
+            payload = {"ok": False, "error": f"http_{err.code}", "body": raw[:500]}
+        print(json.dumps(payload, ensure_ascii=False, indent=2), file=sys.stderr)
+        raise SystemExit(1)
+
+
 def cmd_board_upload(args):
     root = Path(args.local_dir).resolve()
     if not root.is_dir():
@@ -164,7 +226,7 @@ def main():
     p_who.set_defaults(func=cmd_whoami)
 
     p_tools = sub.add_parser("tools", help="List available Agent API tools")
-    p_tools.add_argument("--category", help="Filter by category (identity, projects, tasks, board, knowledge, overview, config, schedules, observability)")
+    p_tools.add_argument("--category", help="Filter by category (identity, projects, tasks, board, knowledge, overview, config, schedules, events, observability)")
     p_tools.add_argument("--all", action="store_true", help="Include tools outside this token's scopes")
     p_tools.add_argument("--json", action="store_true", help="Print full JSON response")
     p_tools.set_defaults(func=cmd_tools)
@@ -179,6 +241,13 @@ def main():
     p_call.add_argument("--idempotency-key", help="Optional Idempotency-Key header")
     p_call.add_argument("--timeout", type=int, default=180, help="HTTP timeout in seconds (default 180)")
     p_call.set_defaults(func=cmd_call)
+
+    p_stream = sub.add_parser("events-stream", help="Stream personal Agent events over SSE (NDJSON output)")
+    p_stream.add_argument("--consumer-id", help="Optional logical consumer ID (isolates cursor as consumer:<id>)")
+    p_stream.add_argument("--after-seq", type=int, help="Optional starting sequence number")
+    p_stream.add_argument("--subscription-id", help="Optional personal subscription ID filter")
+    p_stream.add_argument("--project", help="Optional project ID or owner/repo filter")
+    p_stream.set_defaults(func=cmd_events_stream)
 
     p_up = sub.add_parser("board-upload", help="Upload a local directory into $BOARD_SCRIPTS_DIR")
     p_up.add_argument("project", help="Project ID or owner/repo")

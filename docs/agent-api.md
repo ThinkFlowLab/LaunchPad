@@ -22,7 +22,7 @@ Launchpad 提供面向外部 AI Agent（Claude Code、Codex、Cursor、Antigravi
 
 | 作用域 | 说明 | 映射底层能力 |
 | --- | --- | --- |
-| `read` | 只读查询：项目列表与生效配置、任务/运行/日志、知识搜索与读取、Skill 列表、仓库概览/目标、项目电脑状态、定时列表、用量与审计 | `tasks.read`、`knowledge.read`、`audit.read` |
+| `read` | 只读查询 + **个人事件自助例外**：项目列表与生效配置、任务/运行/日志、知识搜索与读取、Skill 列表、仓库概览/目标、项目电脑状态、定时列表、用量与审计；另含本人个人 Agent 事件订阅自助管理、48 小时通知中心拉取/游标确认（ACK）与 WebSocket/SSE 实时推送（写操作在工具目录中显式标注 `read_only: false`，仅限本人可读项目范围，绝不改动项目配置或 GitHub） | `tasks.read`、`knowledge.read`、`audit.read` |
 | `tasks` | 创建与控制任务（暂停/取消/重试/改优先级/补充指令/改合同/关联），管理仓库概览目标、不足项状态与触发只读看护评估 | `tasks.write`、`tasks.manage_own` |
 | `knowledge` | 按精确版本创建、更新、删除或恢复项目知识文件（自动脱敏已登记凭据） | `knowledge.write` |
 | `board` | 查看与修改公开看板配置、读写/删除 `$BOARD_SCRIPTS_DIR` 脚本与 `$BOARD_DATA_DIR` 数据、管理 GitHub Actions OIDC 上传规则与 AI 任务看板数据写入规则、配置与试跑（`dry_run`）/发布（`publish`）/删除自定义静态站标签页 | `config.write`（仅限人类管理员本人） |
@@ -165,6 +165,15 @@ python3 ~/.agents/skills/launchpad/scripts/launchpad.py tools
 | `POST /api/agent/v1/projects/:project/event-triggers/:id/:action` | `event_trigger_control` | `config` |
 | `GET /api/agent/v1/projects/:project/usage` | `usage_get` | `read` |
 | `GET /api/agent/v1/projects/:project/audit` | `audit_list` | `read` |
+| `GET /api/agent/v1/events/subscriptions` | `events_subscriptions_list` | `read`（只读） |
+| `POST /api/agent/v1/events/subscriptions` | `events_subscription_save` | `read`（个人自助写，`read_only: false`） |
+| `PATCH /api/agent/v1/events/subscriptions/:id` | `events_subscription_save` | `read`（个人自助写，`read_only: false`） |
+| `DELETE /api/agent/v1/events/subscriptions/:id` | `events_subscription_delete` | `read`（个人自助删，`read_only: false`） |
+| `POST /api/agent/v1/events/subscriptions/dry-run` | `events_subscription_dry_run` | `read`（只读，零 LLM） |
+| `GET /api/agent/v1/events/inbox` | `events_inbox` | `read`（只读，48h 通知中心） |
+| `POST /api/agent/v1/events/ack` | `events_ack` | `read`（个人游标写，`read_only: false`） |
+| `GET /api/agent/v1/events/ws` | —（WebSocket 实时推送） | `read`（仅 Bearer Header） |
+| `GET /api/agent/v1/events/stream` | —（SSE 实时推送） | `read`（仅 Bearer Header） |
 
 > 其余精细化工具（如 `manager_update`、`skill_save`、`skill_import`、`skill_delete`、`environment_get`、`environment_configure`、`environment_lifecycle`、`overview_goal_*`、`overview_finding_state`、`overview_evaluate_now`、`schedule_control`）统一通过 `POST /api/agent/v1/tools/:name` 或 MCP `tools/call` 调用。
 
@@ -237,6 +246,81 @@ curl -fsS -X POST "$LAUNCHPAD_URL/api/agent/v1/projects/owner%2Frepo/board/exten
 
 仅处理本人明确指定的派单。核对 `full_name`、`issue_number` 与 `request`，领取成功后再执行。每次使用最新返回的 `revision`，遇到 409 请停止并重读状态。失败时用 `fail` 和 `summary` 说明原因。进度和结果摘要最多 2000 字符，更新会覆盖上次摘要。只有 `complete` 可附带已有 PR 编号，它不会触发发布或接管。不得回写密钥、令牌或私密日志。
 
+### 5.5 个人 Agent 事件订阅、48 小时通知中心与 WebSocket/SSE 实时推送
+
+面向本地个人 Agent（例如 Codeowner / Maintainer 在本机运行自主检视或决策脚本），LaunchPad 提供基于统一事件流的**低延迟事件订阅与中转**，免去本地 Agent 轮询 GitHub API：
+
+- **职责与安全边界**：
+  - 全部个人事件端点与 MCP 工具统一归入 **`read` 作用域**（自助管理写操作 `events_subscription_save`、`events_subscription_delete` 与游标推进 `events_ack` 在工具目录中显式标注 `read_only: false` / MCP `readOnlyHint: false`，属于 `read` 作用域的个人自助例外：仅影响本人个人订阅与个人消费游标，严格收敛于本人实时可读项目与 `token.project_ids`，绝不改动任何项目配置、任务或 GitHub 状态）。
+  - **LaunchPad 不参与 GitHub 回写**：本地个人 Agent 收到事件后的检视、评论、决策等操作完全由本地 Agent 自行完成。
+  - **与外部执行端（`/external/*`）严格隔离**：独立数据表与路由，不与项目级外部执行端/Webhook 转发混用。
+  - **实时权限重验**：写入 48 小时通知中心、WebSocket/SSE 推送前以及 `/events/inbox` 拉取时均实时校验用户账号活跃状态、仓库访问权限、令牌未撤销/未过期及 `token.project_ids`。
+
+#### 订阅管理与零 LLM 试跑
+
+- `project_scope` 支持 `'all_accessible'`（自动覆盖本人当前有权限的全部项目，权限变动实时收敛）或 `'selected'`（显式指定 `project_ids`，支持数字 ID 或 `"owner/repo"`）。
+- 可选 `target_token_id`：`null`（默认，本人全部含 `read` 作用域令牌均可见/可消费）、`"self"`（绑定当前令牌）或本人另一有效 `read` 令牌 ID；指定后仅该令牌可见/可消费，且该令牌撤销时自动级联停止匹配。
+- `events` 支持全部 33 种个人订阅事件（含 `pull_request_review_comment.created`、`pull_request.review_requested`、`pull_request.synchronize`、`pull_request.assigned`、`issue.assigned`、`check_run.completed` 及平台告警事件等）。
+- `personal_filters` 复用共享个人匹配内核：`mentions_me`、`review_requested_for_me`、`assigned_to_me`、`codeowner_me`、`authored_by_me`（多选为 OR 关系，所有命中原因写入 `match_reasons`）及 `exclude_self`（默认 `true`）；与结构化 `filters` 及可选 QuickJS WASM `filter_script` 为 AND 关系。
+- 配额：单用户上限 30 条订阅；修改订阅需带乐观锁 `expected_revision`（冲突返回 `409 agent_event_subscription_revision_conflict`）。
+
+```sh
+# 1. 基于最近 7 天事件零 LLM 试跑规则
+curl -fsS -X POST "$LAUNCHPAD_URL/api/agent/v1/events/subscriptions/dry-run" \
+  -H "Authorization: Bearer $LAUNCHPAD_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "project_scope": "all_accessible",
+    "events": ["pull_request.review_requested", "issue.commented", "pull_request_review_comment.created"],
+    "personal_filters": { "mentions_me": true, "review_requested_for_me": true, "exclude_self": true }
+  }'
+
+# 2. 创建个人订阅（覆盖本人有权限的全部项目）
+curl -fsS -X POST "$LAUNCHPAD_URL/api/agent/v1/events/subscriptions" \
+  -H "Authorization: Bearer $LAUNCHPAD_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "待我检视与 @我 提醒",
+    "project_scope": "all_accessible",
+    "events": ["pull_request.review_requested", "issue.commented", "pull_request_review_comment.created"],
+    "personal_filters": { "mentions_me": true, "review_requested_for_me": true, "exclude_self": true }
+  }'
+```
+
+#### 48 小时通知中心补拉与游标隔离
+
+- 命中事件经平台凭据脱敏后落入 48 小时留存的通知中心（单用户最多保留最新 5000 条，超期或超限自动清理）。
+- **消费游标隔离**：默认按当前令牌隔离（`token:<token_id>`）；传入可选 `consumer_id` 时按 `consumer:<consumer_id>` 隔离（支持同一令牌多脚本独立消费，或轮换令牌后沿用同一 `consumer_id` 无缝续接）。
+- `GET /api/agent/v1/events/inbox` 支持 `consumer_id`、`after_seq`、`since`、`project`、`subscription_id`、`limit`（1–200，默认 50）。省略 `after_seq` 时自动从当前 `consumer_key` 上次 `last_acked_seq` 继续返回；若该消费视角下存在早于当前游标之后已过期或被裁剪的事件，返回 `expired_gap: true`（严格按主体、令牌、仓库与订阅范围隔离，绝不跨主体或跨令牌误报）。
+- `POST /api/agent/v1/events/ack` 提交 `{ "consumer_id"?: "...", "seq": 121 }` 单调推进游标（重复或更小 `seq` 幂等不回退；超出当前令牌可见高水位的越界 `seq` 返回 `400 agent_event_ack_out_of_range`）。
+
+```sh
+# 补拉未消费事件并确认水位线
+curl -fsS "$LAUNCHPAD_URL/api/agent/v1/events/inbox?consumer_id=laptop-reviewer&limit=50" \
+  -H "Authorization: Bearer $LAUNCHPAD_TOKEN"
+
+curl -fsS -X POST "$LAUNCHPAD_URL/api/agent/v1/events/ack" \
+  -H "Authorization: Bearer $LAUNCHPAD_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"consumer_id":"laptop-reviewer","seq":121}'
+```
+
+#### WebSocket（全双工首选）与 SSE（单向轻量流）实时推送
+
+- **严格 Bearer Header 认证**：`/api/agent/v1/events/ws` 与 `/api/agent/v1/events/stream` **仅接受 `Authorization: Bearer bpat_...` 请求头，严禁在 URL query 参数中传递令牌**（携带 `token`/`access_token`/`auth` 等参数或 `bpat_` 值直接返回 `400 query_token_forbidden`）。
+- **并发与背压保护**：单用户同时最多保持 5 条长连接（WS + SSE 合计，超限返回 `429 agent_event_connection_limit_reached`）；慢消费缓冲超限时主动断连（客户端携带最新 `after_seq` 重连补拉）；令牌撤销/过期（WS `4401`）或账号停用（WS `4403`）时立即断开；控制面安全停机时下发 `closing` 通知并优雅关闭。
+- **WebSocket**（`GET /api/agent/v1/events/ws?consumer_id=<可选>&after_seq=<可选>&subscription_id=<可选>&project=<可选>`）：
+  - 服务端 → 客户端：`{"type":"hello","consumer_key":"...","cursor_seq":120,"last_acked_seq":120,"latest_seq":125,"retention_hours":48,"expired_gap":false}`、`{"type":"event","seq":121,"event":{...}}`（自动先按序补发积压事件再无缝切入实时推送）、`{"type":"ack_ok","seq":121,"consumer_key":"...","advanced":true}`、`{"type":"pong","ts":...}`、`{"type":"error","code":"..."}`、`{"type":"closing","reason":"maintenance"}`。
+  - 客户端 → 服务端：`{"type":"ack","seq":121}`、`{"type":"ping","ts":...}`。
+- **SSE**（`GET /api/agent/v1/events/stream`，支持 `Last-Event-ID` 请求头或 `?after_seq=` / `?consumer_id=` / `?subscription_id=` / `?project=`）：
+  - 首帧输出 `event: hello`，随后每条事件输出 `id: <seq>\nevent: message\ndata: <json>\n\n`，每 25 秒输出 `: keepalive\n\n` 心跳穿透网关与 Tunnel 超时。
+
+```sh
+# 使用 curl 或内置 Skill CLI 订阅 SSE 实时事件流
+curl -fsSN "$LAUNCHPAD_URL/api/agent/v1/events/stream?consumer_id=laptop-reviewer" \
+  -H "Authorization: Bearer $LAUNCHPAD_TOKEN"
+```
+
 ## 6. 并发控制、幂等与错误码
 
 - **统一响应包络**：
@@ -247,7 +331,10 @@ curl -fsS -X POST "$LAUNCHPAD_URL/api/agent/v1/projects/owner%2Frepo/board/exten
   - `403 token_scope_forbidden`：令牌未勾选该工具所需作用域（`detail.required_scope`）。
   - `403 token_project_forbidden`：令牌已限定项目范围，不包含目标项目。
   - `403 capability_forbidden`：令牌持有者当前在该项目上不具备对应底层权限。
-  - `409 management_revision_conflict`：提交的 `expected_revision` 已过期（`detail.current_revision` 给出最新修订号），需重读后重试。
+  - `400 query_token_forbidden`：在 `/events/ws` 或 `/events/stream` 的 URL 查询参数中传入了令牌；必须改为 `Authorization: Bearer <token>` 请求头。
+  - `400 agent_event_ack_out_of_range`：`events_ack` 提交的 `seq` 超出当前令牌可见收件箱高水位（`detail.max_ackable_seq`）。
+  - `409 management_revision_conflict` / `agent_event_subscription_revision_conflict`：提交的 `expected_revision` 已过期（`detail.current_revision` 给出最新修订号），需重读后重试。
+  - `429 agent_event_connection_limit_reached`：当前用户并发 WebSocket/SSE 长连接数达到上限（5 条）。
   - `413 payload_too_large`：超出请求体上限（普通调用 1 MiB，`board_script_save` / `board_data_save` / `skill_save` / `knowledge_revise` / `mcp` 为 16 MiB）。
 
 ---

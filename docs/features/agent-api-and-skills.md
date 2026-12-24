@@ -27,10 +27,20 @@
    - `GET /api/agent/v1`（免鉴权发现文档）、`GET /api/agent/v1/whoami`、`GET /api/agent/v1/tools`、`GET /api/agent/v1/tools/:name`
    - `POST /api/agent/v1/tools/:name`（统一工具调用，支持 `Idempotency-Key`）
    - 常用资源的标准 REST 别名（`/api/agent/v1/projects/:project/config|tasks|board|knowledge|overview|secrets|skills|schedules|usage|audit`）
+   - 个人 Agent 事件订阅、48 小时通知中心与实时推送（`/api/agent/v1/events/subscriptions`、`/:id`、`/dry-run`、`/inbox`、`/ack`、WebSocket `/api/agent/v1/events/ws` 与 SSE `/api/agent/v1/events/stream`）
 3. **可安装 Agent Skill 包**：部署实例在 `/docs/agent-skill/` 提供 `manifest.json`、`SKILL.md`、`references/tools.md`、`references/workflows.md` 与零依赖 Python CLI `scripts/launchpad.py`。
 
-## 3. 安全与权限边界
+## 3. 个人 Agent 事件订阅与 48 小时通知中心
 
-- **实时权限收敛**：令牌绝不突破持有者当前有效权限；持有者账号停用、GitHub 授权失效或令牌被撤销/过期后立即生效。
+面向本地个人 Agent 提供 Webhook 驱动的低延迟事件中转（无需新增 Web 配置页面，直接由本地 Agent 通过 REST 或 MCP 自助配置）：
+
+- **统一并入 `read` 作用域**：个人订阅管理（`events_subscriptions_list`、`events_subscription_save`、`events_subscription_delete`、`events_subscription_dry_run`）、通知中心补拉与游标确认（`events_inbox`、`events_ack`）以及 WebSocket/SSE 推送全部归入 `read` 作用域；其中自助写操作显式标注 `read_only: false`，仅限本人个人订阅与个人游标，绝不写入项目配置或 GitHub。
+- **灵活项目范围与共享个人匹配**：支持 `all_accessible`（随本人实时项目权限自动收敛）或 `selected`（显式项目列表），可选 `target_token_id` 绑定单个令牌，覆盖 33 种 GitHub 与平台事件，支持 `mentions_me`、`review_requested_for_me`、`assigned_to_me`、`codeowner_me`、`authored_by_me`、`exclude_self`、结构化 `filters` 与 QuickJS 沙箱 `filter_script` 及零 LLM 试跑。
+- **48 小时留存与双模消费**：命中事件经脱敏落入 48 小时通知中心（单用户上限 5000 条），支持按 `token:<token_id>` 默认隔离或按 `consumer:<consumer_id>` 自定义隔离游标；支持 WebSocket（全双工 `hello`/`event`/`ack`/`ping`/`pong`/`closing`）与 SSE（`Last-Event-ID` + 25 秒 `: keepalive`）自动补发积压再无缝切入实时推送，游标落后于 48 小时留存或裁剪水位时精准返回 `expired_gap: true`。
+- **边界隔离**：LaunchPad 仅中转脱敏事件，不代本地 Agent 回写 GitHub；与项目级外部执行端（`src/external/`）完全解耦。
+
+## 4. 安全与权限边界
+
+- **实时权限收敛**：令牌绝不突破持有者当前有效权限；持有者账号停用、GitHub 授权失效或令牌被撤销/过期后立即生效，活跃 WebSocket/SSE 长连接立即断开，通知中心不再返回无权仓库事件；实时推送端点严格拒绝 URL query 携带明文令牌。
 - **隔离内部接口**：`bpat_...` Bearer 令牌只可用于 `/api/agent/v1/*`，无法调用控制台内部 `/api/*`（包括签发/撤销令牌、修改登录/身份绑定、读取密钥明文、管理全局供应商凭据或删除仓库），即便是超级管理员签发的令牌也不会获得 `platform.manage` 或 `grants.manage`。
 - **自动脱敏与扫描**：`bpat_` 前缀已纳入平台凭据脱敏与公开看板安全扫描规则，阻止令牌写入任务日志、知识文档或公开看板产物。

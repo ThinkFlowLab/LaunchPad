@@ -5,6 +5,10 @@ import { CARETAKING_GOAL_KINDS, CARETAKING_GOAL_STATUSES } from '../caretaking/t
 import { BOARD_EXTENSION_LIMITS } from '../public-board/extensions.js';
 import { BOARD_SCRIPTS_LIMITS } from '../public-board/scripts.js';
 import { BOARD_DATA_LIMITS } from '../public-board/data.js';
+import { FILTER_PROPERTIES_SCHEMA } from '../channels/event-catalog.js';
+import { PERSONAL_SUBSCRIPTION_EVENT_TYPES } from '../events/types.js';
+import { PERSONAL_EVENT_FILTERS_SCHEMA } from '../events/personal-matcher.js';
+import { AGENT_EVENT_LIMITS } from './events-service.js';
 
 export type AgentToolCategory =
   | 'identity'
@@ -15,6 +19,7 @@ export type AgentToolCategory =
   | 'overview'
   | 'config'
   | 'schedules'
+  | 'events'
   | 'observability';
 
 export interface AgentToolDefinition {
@@ -1046,6 +1051,175 @@ export const AGENT_TOOL_CATALOG: readonly AgentToolDefinition[] = [
       idempotency_key: optionalIdempotencyKey,
     }, ['project', 'action', 'id']),
     rest: { method: 'POST', path: '/api/agent/v1/projects/:project/event-triggers/:id/:action' },
+  },
+
+  // ---- Personal Agent Event Subscriptions & 48h Notification Center ----
+  // Note on `read` scope exception: personal event subscription CRUD (`events_subscription_save`,
+  // `events_subscription_delete`) and consumer cursor ACK (`events_ack`) are marked `read_only: false`
+  // (they mutate the caller's own personal subscription rules / consumer cursor) while intentionally
+  // permitted under the `read` scope because they stay strictly scoped to the caller's own readable
+  // projects and never mutate project configuration, tasks, knowledge, or GitHub state.
+  {
+    name: 'events_subscriptions_list',
+    title: 'List Personal Agent Event Subscriptions',
+    category: 'events',
+    scope: 'read',
+    read_only: true,
+    destructive: false,
+    idempotent: true,
+    description: 'List your personal Agent event subscriptions visible to this token, along with quota limits, available 33 event types, and GitHub identity binding status.',
+    input_schema: schema({
+      enabled_only: { type: 'boolean', description: 'When true, return only enabled subscriptions.' },
+    }),
+    rest: { method: 'GET', path: '/api/agent/v1/events/subscriptions' },
+  },
+  {
+    name: 'events_subscription_save',
+    title: 'Create or Update Personal Agent Event Subscription',
+    category: 'events',
+    scope: 'read',
+    read_only: false,
+    destructive: false,
+    idempotent: false,
+    description: 'Self-service write permitted under the `read` scope (mutates ONLY your own personal Agent event subscription, never project config or GitHub). Omit `id` to create; pass `id` and `expected_revision` to partially update. Supports `project_scope: "all_accessible"` or `"selected"` (`project_ids` accepts numeric IDs or "owner/repo"), optional `target_token_id` ("self", token ID, or null), `personal_filters`, structured `filters`, and optional QuickJS `filter_script`.',
+    input_schema: schema({
+      id: { type: 'string', minLength: 1, maxLength: 120, description: 'Existing subscription ID for partial update; omit to create.' },
+      expected_revision: { type: 'integer', minimum: 1, description: 'Required optimistic-concurrency revision integer when updating an existing subscription.' },
+      name: { type: 'string', minLength: 1, maxLength: AGENT_EVENT_LIMITS.max_name_length, description: 'Human-readable subscription name (required on create).' },
+      enabled: { type: 'boolean', description: 'Whether the subscription actively matches incoming events (defaults to true on create).' },
+      project_scope: { type: 'string', enum: ['all_accessible', 'selected'], description: '"all_accessible" dynamically covers all projects you have live access to; "selected" matches only explicit project_ids.' },
+      project_ids: {
+        type: 'array',
+        minItems: 0,
+        maxItems: AGENT_EVENT_LIMITS.max_projects_per_subscription,
+        items: { type: 'string', minLength: 1, maxLength: 200 },
+        description: 'Explicit repository IDs or "owner/repo" selectors when project_scope="selected" (must be empty or omitted for "all_accessible").',
+      },
+      target_token_id: {
+        anyOf: [
+          { type: 'string', minLength: 1, maxLength: 120 },
+          { type: 'null' },
+        ],
+        description: 'Optional token pin: null (default, visible to all your read tokens), "self" (pin to current token), or one of your active read token IDs.',
+      },
+      events: {
+        type: 'array',
+        minItems: 1,
+        maxItems: AGENT_EVENT_LIMITS.max_events_per_subscription,
+        items: { type: 'string', enum: [...PERSONAL_SUBSCRIPTION_EVENT_TYPES] },
+        description: 'Canonical GitHub or platform event types to subscribe to (required on create).',
+      },
+      personal_filters: PERSONAL_EVENT_FILTERS_SCHEMA,
+      filters: {
+        type: 'object',
+        properties: FILTER_PROPERTIES_SCHEMA,
+        additionalProperties: false,
+        description: 'Optional structured event filters (AND with personal_filters).',
+      },
+      filter_script: {
+        anyOf: [
+          { type: 'string', maxLength: AGENT_EVENT_LIMITS.max_filter_script_bytes },
+          { type: 'null' },
+        ],
+        description: 'Optional ES2020 QuickJS WASM script defining `function filter(event, helpers)` (<= 16 KiB, zero I/O, AND with filters).',
+      },
+    }),
+    rest: { method: 'POST', path: '/api/agent/v1/events/subscriptions' },
+  },
+  {
+    name: 'events_subscription_delete',
+    title: 'Delete Personal Agent Event Subscription',
+    category: 'events',
+    scope: 'read',
+    read_only: false,
+    destructive: true,
+    idempotent: true,
+    description: 'Self-service write permitted under the `read` scope (deletes ONLY your own personal Agent event subscription and its associated inbox rows, never project config).',
+    input_schema: schema({
+      id: { type: 'string', minLength: 1, maxLength: 120, description: 'Subscription ID to delete.' },
+    }, ['id']),
+    rest: { method: 'DELETE', path: '/api/agent/v1/events/subscriptions/:id' },
+  },
+  {
+    name: 'events_subscription_dry_run',
+    title: 'Dry-Run Personal Event Subscription Rules',
+    category: 'events',
+    scope: 'read',
+    read_only: true,
+    destructive: false,
+    idempotent: true,
+    description: 'Evaluate candidate or existing personal event subscription rules (personal_filters, filters, and optional QuickJS filter_script) against recent recorded events with zero LLM cost.',
+    input_schema: schema({
+      subscription_id: { type: 'string', minLength: 1, maxLength: 120, description: 'Optional existing subscription ID to load defaults from before applying overrides.' },
+      project_scope: { type: 'string', enum: ['all_accessible', 'selected'] },
+      project_ids: {
+        type: 'array',
+        minItems: 0,
+        maxItems: AGENT_EVENT_LIMITS.max_projects_per_subscription,
+        items: { type: 'string', minLength: 1, maxLength: 200 },
+      },
+      events: {
+        type: 'array',
+        minItems: 1,
+        maxItems: AGENT_EVENT_LIMITS.max_events_per_subscription,
+        items: { type: 'string', enum: [...PERSONAL_SUBSCRIPTION_EVENT_TYPES] },
+      },
+      personal_filters: PERSONAL_EVENT_FILTERS_SCHEMA,
+      filters: {
+        type: 'object',
+        properties: FILTER_PROPERTIES_SCHEMA,
+        additionalProperties: false,
+      },
+      filter_script: {
+        anyOf: [
+          { type: 'string', maxLength: AGENT_EVENT_LIMITS.max_filter_script_bytes },
+          { type: 'null' },
+        ],
+      },
+      window_hours: { type: 'integer', minimum: 1, maximum: AGENT_EVENT_LIMITS.dry_run_max_window_hours, description: 'Lookback window in hours (1..168, defaults to 168).' },
+      limit: { type: 'integer', minimum: 1, maximum: AGENT_EVENT_LIMITS.dry_run_max_limit, description: 'Maximum sample matches to return (1..50, defaults to 20).' },
+    }),
+    rest: { method: 'POST', path: '/api/agent/v1/events/subscriptions/dry-run' },
+  },
+  {
+    name: 'events_inbox',
+    title: 'Fetch 48h Personal Agent Event Inbox',
+    category: 'events',
+    scope: 'read',
+    read_only: true,
+    destructive: false,
+    idempotent: true,
+    description: 'Fetch incremental matched events from your 48-hour personal notification inbox. When `after_seq` is omitted, resumes automatically from the consumer cursor (`token:<token_id>` or `consumer:<consumer_id>`). Returns `items`, `next_seq`, `latest_seq`, `has_more`, `retention_hours` (48), and `expired_gap`.',
+    input_schema: schema({
+      consumer_id: { type: 'string', minLength: 1, maxLength: AGENT_EVENT_LIMITS.max_consumer_id_length, description: 'Optional logical consumer ID (isolates cursor as `consumer:<consumer_id>`; defaults to `token:<token_id>`).' },
+      after_seq: { type: 'integer', minimum: 0, description: 'Return events strictly after this sequence number (omit to resume from stored last_acked_seq).' },
+      since: {
+        anyOf: [
+          { type: 'string', minLength: 1, maxLength: 64 },
+          { type: 'integer', minimum: 0 },
+        ],
+        description: 'Optional ISO-8601 timestamp or epoch ms lower bound on inbox item creation time.',
+      },
+      project: projectParam,
+      subscription_id: { type: 'string', minLength: 1, maxLength: 120, description: 'Optional personal subscription ID filter.' },
+      limit: { type: 'integer', minimum: 1, maximum: AGENT_EVENT_LIMITS.max_inbox_limit, description: 'Maximum items per page (1..200, defaults to 50).' },
+    }),
+    rest: { method: 'GET', path: '/api/agent/v1/events/inbox' },
+  },
+  {
+    name: 'events_ack',
+    title: 'Acknowledge Personal Event Consumer Cursor',
+    category: 'events',
+    scope: 'read',
+    read_only: false,
+    destructive: false,
+    idempotent: true,
+    description: 'Self-service write permitted under the `read` scope (monotonically advances ONLY your own consumer cursor `token:<token_id>` or `consumer:<consumer_id>` within your visible inbox watermark).',
+    input_schema: schema({
+      consumer_id: { type: 'string', minLength: 1, maxLength: AGENT_EVENT_LIMITS.max_consumer_id_length, description: 'Optional consumer ID matching your inbox/stream consumer.' },
+      seq: { type: 'integer', minimum: 0, description: 'Highest processed event sequence number to acknowledge (monotonic; out-of-range sequences are rejected).' },
+    }, ['seq']),
+    rest: { method: 'POST', path: '/api/agent/v1/events/ack' },
   },
 
   // ---- Observability (Usage & Audit) ----

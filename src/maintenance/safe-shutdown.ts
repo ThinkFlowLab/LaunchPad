@@ -79,6 +79,7 @@ export class SafeShutdown {
   private readFailing = false;
   private readonly providers = new Map<string, () => WorkItem[]>();
   private readonly cuts = new Set<() => void>();
+  private readonly pauseListeners = new Set<() => void>();
   private readonly listeners = new Set<() => void>();
   private readonly waiters = new Set<(state: PauseState) => void>();
   private cutAt = 0;
@@ -140,6 +141,8 @@ export class SafeShutdown {
    * that response from reaching the agent and pauses the run, or does nothing when the run is inside a tool call.
    */
   onLimit(cut: () => void) { this.cuts.add(cut); if (this.cutAt) queueMicrotask(cut); return () => { this.cuts.delete(cut); }; }
+  /** Called as soon as a safe-shutdown pause begins, so long-lived real-time streams can close gracefully. */
+  onPause(listener: () => void) { this.pauseListeners.add(listener); if (this.pausing) queueMicrotask(listener); return () => { this.pauseListeners.delete(listener); }; }
   /** Called when admission opens again (a lifted pause), so the engine and the channels pick queued work up at once. */
   onResume(listener: () => void) { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; }
   /** A run that paused at its boundary, for the report. */
@@ -156,6 +159,7 @@ export class SafeShutdown {
     this.cutAt = 0;
     this.status = { id: input.id ?? randomId(), state: 'pausing', by: input.by, requested_at: now, deadline: now + waitMs, finished_at: null, paused: [], working: [], pid: process.pid, updated_at: now };
     this.log(`pausing for maintenance (by ${input.by}, limit ${Math.round(waitMs / 1000)} s)`);
+    for (const listener of this.pauseListeners) try { listener(); } catch {}
     if (!this.activeTimer) {
       this.activeTimer = setInterval(() => {
         if (!this.pausing) { clearInterval(this.activeTimer); this.activeTimer = undefined; return; }
@@ -258,7 +262,7 @@ export class SafeShutdown {
   }
   private log(line: string) { (this.options.log ?? (text => console.log('[safe-shutdown] ' + text)))(line); }
   /** Tests start from a clean state; production has one process-wide instance. */
-  reset() { void this.close(); this.db = null; this.status = null; this.handled = null; this.written = ''; this.cutAt = 0; this.readFailing = false; this.providers.clear(); this.cuts.clear(); this.listeners.clear(); this.settle('ended'); }
+  reset() { void this.close(); this.db = null; this.status = null; this.handled = null; this.written = ''; this.cutAt = 0; this.readFailing = false; this.providers.clear(); this.cuts.clear(); this.pauseListeners.clear(); this.listeners.clear(); this.settle('ended'); }
 }
 
 /** The control plane's one safe shutdown: the engine, the gateway hold and the channels read the same pause. */

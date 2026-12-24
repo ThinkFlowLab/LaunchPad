@@ -147,8 +147,15 @@ export class WsConnection extends EventEmitter {
       }
     });
     if (initialData && initialData.length) {
-      queueMicrotask(() => {
-        if (!this.closed) this._onData(initialData);
+      // Pause socket until initialData is dispatched on the next macrotask so both synchronous
+      // upgradeHttpToWs() callers and async `await connectWs()` callers can attach listeners
+      // before server-initiated frames (e.g. `hello`) fire, without later chunks overtaking head.
+      socket.pause?.();
+      setImmediate(() => {
+        if (!this.closed) {
+          this._onData(initialData);
+          socket.resume?.();
+        }
       });
     }
   }
