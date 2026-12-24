@@ -632,7 +632,7 @@ export class ChannelService {
    * - `'admin'`: `#/settings/feishu/conversations/<id>` (super-admin global debug fallback)
    * - `'none'`: no reachable conversation view for this actor
    */
-  async conversationLinkTarget(actor: ActorContext, chatId: string, options: { verify?: boolean } = {}): Promise<'daily' | 'admin' | 'none'> {
+  async conversationLinkTarget(actor: ActorContext, chatId: string): Promise<'daily' | 'admin' | 'none'> {
     const isPlatform = platformManager(actor);
     const chat = await channelGet(this.store,
       `SELECT h.*, c.enabled AS connection_enabled, c.owner_tenant, c.owner_tenants,
@@ -660,18 +660,8 @@ export class ChannelService {
     }
     if (chat.chat_type === 'group') {
       if (activeVisible && this.employees.hasGroupBindingIdentity(chat, actor.principal_id)) {
-        if (options.verify) {
-          try {
-            await this.employees.verifyForVisibility(String(chat.id), { backoffMs: AUDIENCE_FAILURE_BACKOFF_MS });
-            await this.employees.assertGroupBindingMember(chat, actor.principal_id);
-            return 'daily';
-          } catch {
-            return isPlatform ? 'admin' : 'none';
-          }
-        }
-        const membership = await this.employees.cachedGroupMembership(chat, actor.principal_id);
+        const membership = await this.employees.resolveGroupMembership(chat, actor.principal_id, { backoffMs: AUDIENCE_FAILURE_BACKOFF_MS });
         if (membership === 'member') return 'daily';
-        if (membership === 'unknown') return isPlatform ? 'admin' : 'daily';
       }
       return isPlatform ? 'admin' : 'none';
     }
@@ -1834,7 +1824,7 @@ export class ChannelService {
       let conversationAccess:'daily'|'admin'|'none'='none';
       try{
         const ownerActor=resolvePrincipalActor(this.store,target.ownerId,null,undefined,'service');
-        conversationAccess=await this.conversationLinkTarget(ownerActor,String(chat.id),{verify:true});
+        conversationAccess=await this.conversationLinkTarget(ownerActor,String(chat.id));
       }catch{
         conversationAccess='none';
       }

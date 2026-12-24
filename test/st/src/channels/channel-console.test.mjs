@@ -620,6 +620,16 @@ test('group visibility fails closed on missing scope/bot removal, deduplicates c
   assert.equal((await post(f.h, f.id, addedEvent)).status, 200);
   assert.ok((await f.admin('/api/channels/conversations')).value.conversations.some(c => c.id === group.id));
 
+  // Non-super-admin bound manager: sees daily link while in group, and immediately loses it (null) once deleted_v1 invalidates the snapshot.
+  const memberManager = await f.member('group-member-manager', { repository_ids: ['101'] });
+  await bindFixture(f.h, f.id, memberManager.id, 'ou_bob');
+  assert.equal((await memberManager.client('/api/channels/service-bindings')).value.bindings.find(b => b.chat_id === group.id).conversation_url, `#/conversations/${group.id}`);
+  f.wire.state.members = f.wire.state.members.filter(m => m.member_id !== 'ou_bob');
+  const bobLeft = envelope('', { header: { event_type: 'im.chat.member.user.deleted_v1' } });
+  bobLeft.event = { chat_id: group.chat_id, users: [{ user_id: { open_id: 'ou_bob' } }] };
+  assert.equal((await post(f.h, f.id, bobLeft)).status, 200);
+  assert.equal((await memberManager.client('/api/channels/service-bindings')).value.bindings.find(b => b.chat_id === group.id).conversation_url, null, 'removed non-super-admin manager gets null instead of a 403 daily link even when cache was invalidated');
+
   // Super_admin removed from Feishu group disappears from regular /api/channels/conversations immediately, while remaining in /api/channels/admin/conversations.
   const bindingsWhileMember = (await f.admin('/api/channels/service-bindings')).value.bindings.find(b => b.chat_id === group.id);
   assert.equal(bindingsWhileMember.conversation_url, `#/conversations/${group.id}`);

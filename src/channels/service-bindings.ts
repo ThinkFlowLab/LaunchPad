@@ -12,7 +12,7 @@ import { githubWriteTierOptions } from '../roles/catalog.js';
 import { isCeiling, lowestTier, projectCeilings, type Ceiling, type WriteTier } from '../projects/ceiling.js';
 import { commands } from '../management/catalog.js';
 import { BOARD_MANAGEMENT_COMMAND_SET, BOARD_MANAGEMENT_QUERY_SET } from '../public-board/management.js';
-import type { ChannelEmployees } from './employees.js';
+import { AUDIENCE_FAILURE_BACKOFF_MS, type ChannelEmployees } from './employees.js';
 import type { ChannelEvent } from './types.js';
 import { applicationOrganizationsView, applicationTenants, applicationVisible, tenantName } from './applications.js';
 import { chatProfile } from './profiles.js';
@@ -1020,24 +1020,29 @@ export class ChannelServiceBindings {
        WHERE h.id=ANY(?::text[])`,
       chatIds,
     ) : []).map(row => [String(row.id), row]));
-    const conversationUrl = async (chatId: string): Promise<string | null> => {
-      const chat = chatById.get(chatId);
-      const activeVisible = !!chat && chat.state === 'active'
-        && Number(chat.connection_enabled) === 1
-        && chat.c_provider === chat.provider
-        && chat.c_app_id === chat.app_id
-        && chat.c_installation_tenant === chat.installation_tenant
-        && applicationVisible(this.store, actor.principal_id, chat);
-      if (activeVisible && this.employees.hasGroupBindingIdentity(chat, actor.principal_id)) {
-        const membership = await this.employees.cachedGroupMembership(chat, actor.principal_id);
-        if (membership === 'member') return '#/conversations/' + chatId;
-        if (membership === 'unknown') return platform ? '#/settings/feishu/conversations/' + chatId : '#/conversations/' + chatId;
+    const conversationUrlByChat = new Map<string, string | null>();
+    let cursor = 0;
+    const resolveWorker = async () => {
+      while (cursor < chatIds.length) {
+        const chatId = chatIds[cursor++]!;
+        const chat = chatById.get(chatId);
+        const activeVisible = !!chat && chat.state === 'active'
+          && Number(chat.connection_enabled) === 1
+          && chat.c_provider === chat.provider
+          && chat.c_app_id === chat.app_id
+          && chat.c_installation_tenant === chat.installation_tenant
+          && applicationVisible(this.store, actor.principal_id, chat);
+        if (activeVisible && this.employees.hasGroupBindingIdentity(chat, actor.principal_id)) {
+          const membership = await this.employees.resolveGroupMembership(chat, actor.principal_id, { backoffMs: AUDIENCE_FAILURE_BACKOFF_MS });
+          if (membership === 'member') { conversationUrlByChat.set(chatId, '#/conversations/' + chatId); continue; }
+        }
+        conversationUrlByChat.set(chatId, platform ? '#/settings/feishu/conversations/' + chatId : null);
       }
-      return platform ? '#/settings/feishu/conversations/' + chatId : null;
     };
+    await Promise.all(Array.from({ length: Math.min(candidateBatchSize, chatIds.length) }, resolveWorker));
     return { bindings: await Promise.all(bindings.map(async b => {
       const governs = this.governs(actor, b), canView = platform || !!this.viewable(actor, b), view = await this.view(b);
-      const url = await conversationUrl(String(b.chat_id));
+      const url = conversationUrlByChat.get(String(b.chat_id)) ?? (platform ? '#/settings/feishu/conversations/' + b.chat_id : null);
       return { ...view, chat: { ...(view.chat as Json), ...(!canView ? { can_refresh_name: false } : {}) },
         can_manage: governs || b.owner_id === actor.principal_id, can_view: canView,
         conversation_url: url,

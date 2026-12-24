@@ -79,6 +79,22 @@ export class ChannelEmployees {
     const members = this.store.secrets.open(row.members, 'channel-audience:' + chat.id).members as { id: string; tenant: string }[];
     return identities.some(i => members.some(m => m.id === i.external_actor && m.tenant === i.external_tenant)) ? 'member' : 'non_member';
   }
+  /**
+   * Resolves whether `principal` is currently a verified Feishu member of `chat`.
+   * Uses the cached fresh snapshot first (zero network); when uncached, expired or invalidated,
+   * refreshes via `verifyForVisibility` (single-flight + optional failure backoff) and fails closed to `'non_member'`.
+   */
+  async resolveGroupMembership(chat: Row, principal: string, options: { backoffMs?: number } = {}): Promise<'member' | 'non_member'> {
+    const cached = await this.cachedGroupMembership(chat, principal);
+    if (cached !== 'unknown') return cached;
+    try {
+      await this.verifyForVisibility(String(chat.id), options);
+      await this.assertGroupBindingMember(chat, principal);
+      return 'member';
+    } catch {
+      return 'non_member';
+    }
+  }
   private async maintainer(grant: Row, chat: Row): Promise<Row> {
     const actor = resolvePrincipalActor(this.store, grant.maintainer_id, null, grant.project_id, 'service');
     authorize(actor, 'config.write', { project_id: grant.project_id });
