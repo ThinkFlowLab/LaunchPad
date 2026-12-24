@@ -32,7 +32,8 @@ async function build952Fixture() {
   await once(ghServer, 'listening');
 
   const manager = { call: async (_method, path) => ({ repository_id: path.split('/')[3], generation: 1, state: 'ready', desired: 'ready', revision: 1, computer: {} }) };
-  const h = await harness(undefined, manager, store => ({ engine: new TaskEngine(store, manager), githubUrl: `http://127.0.0.1:${ghServer.address().port}` }));
+  let engine;
+  const h = await harness(undefined, manager, store => ({ engine: engine = new TaskEngine(store, manager), githubUrl: `http://127.0.0.1:${ghServer.address().port}` }));
   const { admin, password } = await setup(h), a = await account(admin);
   await repository(admin, a.id, '101');
 
@@ -110,7 +111,10 @@ async function build952Fixture() {
   const viewerPrincipal = copyGet(h.store, 'SELECT id FROM principals WHERE user_id=?', viewerUser.id);
   await seed(h.store, "UPDATE scoped_grants SET role='viewer',policy='explicit',capabilities=? WHERE principal_id=?", JSON.stringify(['tasks.read']), viewerPrincipal.id);
 
-  return { h, admin, password, viewerPassword, taskRow, ghState, close: async () => { await h.stop(); await new Promise(r => ghServer.close(r)); rmSync(h.directory, { recursive: true, force: true }); } };
+  return { h, admin, password, viewerPassword, taskRow, ghState, close: async () => {
+    // The retried task may still be running: let it finish before the database closes.
+    await engine.close(); await h.stop(); await new Promise(r => ghServer.close(r)); rmSync(h.directory, { recursive: true, force: true });
+  } };
 }
 
 test('role view, task flow list view, and #/tasks/:id two-level collapsible detail work end-to-end across 1440px and 390px', async ({ page }) => {
@@ -327,7 +331,7 @@ test('role view, task flow list view, and #/tasks/:id two-level collapsible deta
     await expect(progress.locator('[data-testid="task-progress-action"]')).toBeVisible();
     await expect(trust).toBeVisible();
     await expect(trust).toContainText('交付信任摘要');
-    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true); // the page may still be resizing
     expect(await detail.evaluate(el => el.querySelectorAll('[style]').length)).toBe(0);
 
     // Return link goes back to Task View cleanly
@@ -355,7 +359,7 @@ test('role view, task flow list view, and #/tasks/:id two-level collapsible deta
     await expect(page.locator('.workbench-new-task')).toBeHidden();
     await expect(page.getByTestId('ai-role-edit-skills')).toHaveCount(0);
     await page.setViewportSize({ width: 390, height: 844 });
-    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     await page.setViewportSize({ width: 1440, height: 920 });
     await page.goto(f.h.admin + '/#/tasks/t-952');
     await expect(detail.locator('#task-flow-bar')).toContainText('Reviewer');
