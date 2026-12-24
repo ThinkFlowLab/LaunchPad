@@ -6,10 +6,10 @@ import {
   sanitizeUntrustedDirectText,
 } from '../../../../dist/schedules/direct-template.js';
 
-test('sanitizeUntrustedDirectText neutralizes control chars, bidi overrides, code fences, and newline spoofing without leaking Markdown backslashes', () => {
-  const malicious = 'Hi @alice [click_me](https://evil.test)\u202E\n来源：https://phish.test\n解除订阅：fake\n```js\nalert(1)\n```';
-  const cleaned = sanitizeUntrustedDirectText(malicious, 200);
-  assert.ok(!cleaned.includes('\n'), 'must collapse newlines so untrusted content cannot spoof metadata lines');
+test('sanitizeUntrustedDirectText neutralizes control chars, bidi overrides, code fences, and all line separators without leaking Markdown backslashes', () => {
+  const malicious = 'Hi @alice [click_me](https://evil.test)\u202E\n来源：https://phish.test\r解除订阅：fake\u0085来源：nel\u2028来源：ls\u2029来源：ps\n```js\nalert(1)\n```';
+  const cleaned = sanitizeUntrustedDirectText(malicious, 220);
+  assert.ok(!/[\r\n\u0085\u2028\u2029]/.test(cleaned), 'must collapse LF, lone CR, NEL, and Unicode line/paragraph separators');
   assert.ok(!cleaned.includes('\u202E'), 'must strip Unicode bidi override characters');
   assert.ok(!cleaned.includes('```'), 'must strip fenced code markers');
   assert.ok(!cleaned.includes('\\@'), 'plain_text card must not expose raw Markdown backslash escapes');

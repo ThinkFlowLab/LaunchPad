@@ -1010,16 +1010,26 @@ export class ChannelEventSubscriptions {
             "SELECT id, project_id, event_type, event_payload FROM channel_event_deliveries WHERE subscription_id=? AND state='pending' FOR UPDATE",
             old.id,
           );
+          const accessibleForPending = nextSpec.project_scope === 'all_accessible' && old.kind === 'personal' && old.owner_id
+            ? new Set(this.resolveAccessibleProjectIds(chat, String(old.owner_id), 'service'))
+            : null;
           const suppressIds: string[] = [];
           const keepIds: string[] = [];
           for (const item of pendingRows) {
             let payload: Json = {};
             try { payload = JSON.parse(String(item.event_payload || '{}')) as Json; } catch {}
-            const stillMatches = matchStage1(nextSpec, {
-              project_id: String(item.project_id),
-              event_type: String(item.event_type) as ChannelEventType,
-              payload,
-            });
+            const pid = String(item.project_id);
+            const stillMatches = nextSpec.project_scope === 'all_accessible'
+              ? Boolean(accessibleForPending?.has(pid)) && matchStage1({ ...nextSpec, projects: [pid] }, {
+                  project_id: pid,
+                  event_type: String(item.event_type) as ChannelEventType,
+                  payload,
+                })
+              : matchStage1(nextSpec, {
+                  project_id: pid,
+                  event_type: String(item.event_type) as ChannelEventType,
+                  payload,
+                });
             if (!stillMatches) suppressIds.push(String(item.id));
             else keepIds.push(String(item.id));
           }
@@ -1967,6 +1977,60 @@ export class ChannelEventSubscriptions {
     };
   }
 
+  private async resolveAllAccessibleAuthority(
+    sub: Row,
+    cache: Map<string, { accessible: Set<string>; authorityRevoked: boolean }>,
+  ): Promise<{ accessible: Set<string>; authorityRevoked: boolean }> {
+    const key = `${sub.chat_id}:${sub.owner_id ?? ''}`;
+    const cached = cache.get(key);
+    if (cached) return cached;
+    const accessible = new Set<string>();
+    if (sub.kind !== 'personal' || !sub.owner_id) {
+      const res = { accessible, authorityRevoked: true };
+      cache.set(key, res);
+      return res;
+    }
+    try {
+      const chat = await this.host.employees.chat(String(sub.chat_id));
+      if (chat.chat_type !== 'p2p') {
+        const res = { accessible, authorityRevoked: true };
+        cache.set(key, res);
+        return res;
+      }
+      await this.owner(chat, String(sub.owner_id));
+      for (const pid of this.resolveAccessibleProjectIds(chat, String(sub.owner_id), 'service')) {
+        accessible.add(pid);
+      }
+      const res = { accessible, authorityRevoked: false };
+      cache.set(key, res);
+      return res;
+    } catch (error) {
+      if (error instanceof HttpError || isWithdrawnAuthority(error)) {
+        const res = { accessible, authorityRevoked: true };
+        cache.set(key, res);
+        return res;
+      }
+      throw error;
+    }
+  }
+
+  private async pauseAllAccessibleAuthorityRevoked(sub: Row, now: number): Promise<void> {
+    await channelTransaction(this.store, async () => {
+      const updated = await channelRun(
+        this.store,
+        "UPDATE channel_event_subscriptions SET state='paused', reason='authority_revoked', revision=revision+1, updated_at=? WHERE id=? AND revision=? AND state='active'",
+        now,
+        sub.id,
+        sub.revision,
+      );
+      if (updated.changes) {
+        await this.store.pg.sql`UPDATE channel_event_deliveries
+          SET state='suppressed', reason='authority_revoked', engine_owner=NULL, updated_at=${now}
+          WHERE subscription_id=${String(sub.id)} AND state='pending'`;
+      }
+    });
+  }
+
   /**
    * Drains pending task event queue rows and fans out new `channel_event_feed` entries through Stage 1
    * + optional QuickJS WASM `filter_script` into `channel_event_deliveries` for `assistant_readonly`
@@ -1976,15 +2040,33 @@ export class ChannelEventSubscriptions {
     if (this.stopped) return 0;
     await processPendingTaskChannelEvents(this.store, { origin: this.host.options.origin, nowMs: this.clock() });
 
+    const now = this.clock();
     const window = await acquirePlatformEventFeedWindow(this.store, CHANNEL_SUBSCRIPTIONS_CONSUMER_ID, {
       waitForWriters: options.waitForWriters ?? true,
       isStopped: () => this.stopped,
     });
-    if (!window || window.horizon <= window.cursor) return 0;
+    if (!window) return 0;
+    if (window.horizon <= window.cursor) {
+      // Even when no new feed events arrived, auto-pause idle `all_accessible` assistant subscriptions
+      // whose private chat or Feishu binding authority was revoked.
+      const idleAllAccessible = await channelAll(
+        this.store,
+        "SELECT * FROM channel_event_subscriptions WHERE project_scope='all_accessible' AND state='active' AND delivery_mode='assistant_readonly'",
+      );
+      if (idleAllAccessible.length) {
+        const cache = new Map<string, { accessible: Set<string>; authorityRevoked: boolean }>();
+        for (const sub of idleAllAccessible) {
+          const auth = await this.resolveAllAccessibleAuthority(sub, cache);
+          if (auth.authorityRevoked) {
+            await this.pauseAllAccessibleAuthorityRevoked(sub, now);
+          }
+        }
+      }
+      return 0;
+    }
 
     let cursor = window.cursor;
     let enqueued = 0;
-    const now = this.clock();
 
     while (cursor < window.horizon && !this.stopped) {
       const feedBatch = await this.store.pg.sql`SELECT id, project_id, event_type, dedup_key, incident, payload, created_at
@@ -2008,29 +2090,18 @@ export class ChannelEventSubscriptions {
       const parsedEvents = feedBatch.map(r => readEventFeedRow(r));
       const lastId = parsedEvents.at(-1)!.id;
 
-      // Pre-resolve live accessible projects for any `all_accessible` personal subscriptions once per batch.
-      const accessibleCache = new Map<string, Set<string>>();
-      const resolveAccessibleForSub = async (sub: Row): Promise<Set<string>> => {
-        const key = `${sub.chat_id}:${sub.owner_id ?? ''}`;
-        const cached = accessibleCache.get(key);
-        if (cached) return cached;
-        const set = new Set<string>();
-        if (sub.kind === 'personal' && sub.owner_id) {
-          try {
-            const chat = await this.host.employees.chat(String(sub.chat_id));
-            if (chat.chat_type === 'p2p') {
-              await this.owner(chat, String(sub.owner_id));
-              for (const pid of this.resolveAccessibleProjectIds(chat, String(sub.owner_id), 'service')) {
-                set.add(pid);
-              }
-            }
-          } catch {
-            // Inactive chat or revoked Feishu binding -> matches nothing.
-          }
+      // Pre-resolve live accessible projects for all `all_accessible` personal subscriptions once per batch,
+      // auto-pausing any whose private chat or Feishu binding authority was revoked.
+      const accessibleCache = new Map<string, { accessible: Set<string>; authorityRevoked: boolean }>();
+      const revokedSubIds = new Set<string>();
+      for (const { row: sub, spec } of parsedSubs) {
+        if (spec.project_scope !== 'all_accessible') continue;
+        const auth = await this.resolveAllAccessibleAuthority(sub, accessibleCache);
+        if (auth.authorityRevoked) {
+          revokedSubIds.add(String(sub.id));
+          await this.pauseAllAccessibleAuthorityRevoked(sub, now);
         }
-        accessibleCache.set(key, set);
-        return set;
-      };
+      }
 
       // Evaluate Stage 1 + personal_filters + QuickJS filter_script outside the cursor lock transaction.
       type PreparedDelivery = {
@@ -2044,11 +2115,12 @@ export class ChannelEventSubscriptions {
       for (const ev of parsedEvents) {
         let sharedPersonalCtx: PersonalEventMatchContext | null = null;
         for (const { row: sub, spec } of parsedSubs) {
+          if (revokedSubIds.has(String(sub.id))) continue;
           if (!spec.events.includes(ev.event_type as ChannelEventType)) continue;
           if (spec.project_scope === 'all_accessible') {
             if (sub.kind !== 'personal' || !sub.owner_id) continue;
-            const accessible = await resolveAccessibleForSub(sub);
-            if (!accessible.has(ev.project_id)) continue;
+            const auth = await this.resolveAllAccessibleAuthority(sub, accessibleCache);
+            if (auth.authorityRevoked || !auth.accessible.has(ev.project_id)) continue;
           } else if (!spec.projects.includes(ev.project_id)) {
             continue;
           }

@@ -50,7 +50,7 @@ export function sanitizeUntrustedDirectText(value: unknown, maxLen = 220): strin
     .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, ' ')
     .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '')
     .replace(/```+|~~~+/g, ' ')
-    .replace(/\r?\n+/g, ' ')
+    .replace(/[\r\n\u0085\u2028\u2029]+/g, ' ')
     .replace(/\s{2,}/g, ' ')
     .trim();
   if (!cleaned) return '';

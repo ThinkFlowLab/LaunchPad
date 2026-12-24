@@ -384,7 +384,18 @@ test('p2p all_accessible + personal_filters (assistant_readonly): persists match
   await f.service.eventSubscriptions.fanOut();
   const [deliveryRow] = await f.h.store.pg.sql`SELECT state, match_reasons FROM channel_event_deliveries WHERE subscription_id=${sub.id}`;
   assert.ok(deliveryRow);
+  assert.equal(deliveryRow.state, 'pending');
   assert.deepEqual(JSON.parse(String(deliveryRow.match_reasons)), ['mentions_me']);
+
+  // Editing an `all_accessible` assistant_readonly subscription (without changing personal criteria) must preserve
+  // still-matching pending deliveries instead of dropping them via empty `projects: []`.
+  const edited = await f.admin(`/api/channels/event-subscriptions/${sub.id}`, 'PATCH', {
+    expected_revision: sub.revision,
+    name: '全仓 @我 助手整理（已改名）',
+  });
+  assert.equal(edited.status, 200, JSON.stringify(edited.value));
+  const [afterEditDelivery] = await f.h.store.pg.sql`SELECT state FROM channel_event_deliveries WHERE subscription_id=${sub.id}`;
+  assert.equal(afterEditDelivery.state, 'pending', 'editing all_accessible assistant subscription must keep valid pending delivery');
 
   await f.service.eventSubscriptions.tick();
   await until(async () => {
@@ -396,6 +407,17 @@ test('p2p all_accessible + personal_filters (assistant_readonly): persists match
   assert.match(capturedPrompt, /"@你"/);
   assert.ok(!capturedTools.includes('conversation_subscriptions'), 'read-only callback must not expose conversation_subscriptions');
   assert.ok(!capturedTools.includes('github_write'), 'read-only callback must not expose github_write');
+
+  // Revoking the private-chat Feishu binding must auto-pause even an idle `assistant_readonly` `all_accessible` subscription.
+  await seed(
+    f.h.store,
+    "UPDATE external_identities SET status='revoked' WHERE principal_id=? AND provider='feishu'",
+    f.principal,
+  );
+  await f.service.eventSubscriptions.fanOut();
+  const [pausedAfterRevoke] = await f.h.store.pg.sql`SELECT state, reason FROM channel_event_subscriptions WHERE id=${sub.id}`;
+  assert.equal(pausedAfterRevoke.state, 'paused', 'revoked Feishu binding must pause idle assistant_readonly all_accessible subscription');
+  assert.equal(pausedAfterRevoke.reason, 'authority_revoked');
 });
 
 test('strict boundaries: group rejects all_accessible & personal_filters, unbound GitHub rejected with guidance, restricted-org tenant isolation, and live grant/revocation', async t => {
