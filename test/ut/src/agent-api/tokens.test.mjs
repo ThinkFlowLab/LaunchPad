@@ -17,6 +17,7 @@ import {
   createAgentToken,
   listAgentTokens,
   revokeAgentToken,
+  updateAgentToken,
 } from '../../../../dist/agent-api/tokens.js';
 import { publicText } from '../../../../runner/credential-redaction.mjs';
 import { scanPublicBoardText } from '../../../../dist/public-board/security-scan.js';
@@ -223,4 +224,140 @@ test('A revocation not heard while the listening connection was down stops the t
     await new Promise(resolve => setTimeout(resolve, 20));
   }
   assert.throws(() => assertCurrent(auth.actor), { status: 401, code: 'invalid_agent_token' });
+});
+
+test('Agent tokens support updating name, scopes, project_ids, and extending expiry with live invalidation and cap enforcement', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'agent-tokens-update-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = await fixtureStore(join(dir, 'control.sqlite'), randomBytes(32));
+  t.after(() => store.closeAsync());
+
+  await seedProject(store, '401', 'owner/one');
+  await seedProject(store, '402', 'owner/two');
+  const { id: adminId, user: admin } = await setupUser(store, { username: 'alice', role: 'super_admin' });
+  const { user: other } = await setupUser(store, { username: 'bob', role: 'project_admin' });
+
+  const { token, record } = await createAgentToken(store, admin, {
+    name: 'Initial Read',
+    scopes: ['read'],
+    project_ids: ['401'],
+    expires_in_days: 10,
+  });
+  const initialExpMs = Date.parse(record.expires_at);
+
+  // Stale authenticated actor sees authorization_changed immediately once permissions/projects/expiry update.
+  const authBefore = await authenticateAgentToken(store, `Bearer ${token}`);
+  assertCurrent(authBefore.actor);
+
+  // Update name, expand scopes + projects, and extend by 30 days (10 + 30 = 40 days from creation).
+  const updated = await updateAgentToken(store, admin, record.id, {
+    name: 'Expanded Agent',
+    scopes: ['read', 'tasks', 'config'],
+    project_ids: ['401', '402'],
+    extend_days: 30,
+  });
+  assert.equal(updated.ok, true);
+  assert.equal(updated.record.name, 'Expanded Agent');
+  assert.deepEqual(updated.record.scopes, ['read', 'tasks', 'config']);
+  assert.deepEqual(updated.record.project_ids, ['401', '402']);
+  const extendedExpMs = Date.parse(updated.record.expires_at);
+  assert.ok(extendedExpMs >= initialExpMs + 29 * 24 * 3600_000, 'extend_days adds onto existing expires_at');
+  assert.throws(() => assertCurrent(authBefore.actor), { status: 409, code: 'authorization_changed' });
+
+  // Fresh authentication immediately reflects the expanded scopes and projects.
+  const authExpanded = await authenticateAgentToken(store, `Bearer ${token}`);
+  authorize(authExpanded.actor, 'tasks.write', { project_id: '402' });
+  authorize(authExpanded.actor, 'config.write', { project_id: '401' });
+
+  // Switch project_ids back to null (all authorized projects) and narrow scopes back to ['read'].
+  const narrowed = await updateAgentToken(store, admin, record.id, {
+    scopes: ['read'],
+    project_ids: null,
+  });
+  assert.deepEqual(narrowed.record.scopes, ['read']);
+  assert.equal(narrowed.record.project_ids, null);
+  assert.throws(() => assertCurrent(authExpanded.actor), { status: 409, code: 'authorization_changed' });
+
+  const authNarrowed = await authenticateAgentToken(store, `Bearer ${token}`);
+  authorize(authNarrowed.actor, 'tasks.read', { project_id: '402' });
+  assert.throws(() => authorize(authNarrowed.actor, 'tasks.write', { project_id: '401' }), { code: 'capability_forbidden' });
+
+  // Cross-process SQL update fires PG agent_token_updated trigger and invalidates cached in-flight actor.
+  await store.pg.sql`UPDATE agent_api_tokens SET scopes = ${JSON.stringify(['tasks'])} WHERE id = ${record.id}`;
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    try { assertCurrent(authNarrowed.actor); } catch (error) { assert.equal(error.code, 'authorization_changed'); break; }
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.throws(() => assertCurrent(authNarrowed.actor), { status: 409, code: 'authorization_changed' });
+
+  // Validation checks: empty body, null/empty scopes, conflicting TTL fields, exceeding 365d limit, unauthorized repo, cross-user.
+  await assert.rejects(updateAgentToken(store, admin, record.id, {}), { status: 400, code: 'invalid_field' });
+  await assert.rejects(updateAgentToken(store, admin, record.id, { scopes: [] }), { status: 400, code: 'invalid_token_scopes' });
+  await assert.rejects(updateAgentToken(store, admin, record.id, { scopes: null }), { status: 400, code: 'invalid_token_scopes' });
+  await assert.rejects(updateAgentToken(store, admin, record.id, { extend_days: 10, expires_in_days: 30 }), { status: 400, code: 'invalid_expires_in_days' });
+  await assert.rejects(updateAgentToken(store, admin, record.id, { extend_days: 365 }), { status: 400, code: 'agent_token_expiry_exceeds_limit' });
+  await assert.rejects(updateAgentToken(store, other, record.id, { extend_days: 7 }), { status: 404, code: 'agent_token_not_found' });
+
+  // expires_in_days resets expiry to 365 days from now cleanly.
+  const toppedUp = await updateAgentToken(store, admin, record.id, { expires_in_days: 365 });
+  assert.ok(Date.parse(toppedUp.record.expires_at) > Date.now() + 364 * 24 * 3600_000);
+
+  // Expired token reactivation via extend_days works when under active cap, and is blocked when at cap.
+  const { token: expToken, record: expRec } = await createAgentToken(store, admin, { name: 'Expired One', scopes: ['read'], expires_in_days: 1 });
+  await seed(store, 'UPDATE agent_api_tokens SET expires_at=? WHERE id=?', Date.now() - 5000, expRec.id);
+  await assert.rejects(authenticateAgentToken(store, `Bearer ${expToken}`), { status: 401, code: 'invalid_agent_token' });
+
+  // Fill remaining active slots up to max_active_per_user (already have 1 active: `record`).
+  const activeCountNow = Number(copyGet(store, 'SELECT count(*) AS n FROM agent_api_tokens WHERE user_id=? AND expires_at>?', adminId, Date.now()).n);
+  for (let i = activeCountNow; i < AGENT_TOKEN_LIMITS.max_active_per_user; i++) {
+    await createAgentToken(store, admin, { name: `Filler ${i}`, scopes: ['read'] });
+  }
+  await assert.rejects(updateAgentToken(store, admin, expRec.id, { extend_days: 7 }), {
+    status: 409,
+    code: 'agent_token_limit_reached',
+  });
+
+  // Deleting one active token allows reactivating the expired token via extend_days.
+  await revokeAgentToken(store, admin, record.id);
+  const reactivated = await updateAgentToken(store, admin, expRec.id, { extend_days: 14 });
+  assert.equal(reactivated.record.status, 'active');
+  assert.ok(Date.parse(reactivated.record.expires_at) >= Date.now() + 13 * 24 * 3600_000);
+  const authReactivated = await authenticateAgentToken(store, `Bearer ${expToken}`);
+  assert.equal(authReactivated.token.id, expRec.id);
+
+  // An update missed while the LISTEN connection was down is detected once listening resumes without racing revocations.
+  await store.pg.transaction(async sql => {
+    await sql`ALTER TABLE agent_api_tokens DISABLE TRIGGER agent_api_tokens_updated`;
+    await sql`UPDATE agent_api_tokens SET scopes = ${JSON.stringify(['tasks'])} WHERE id = ${expRec.id}`;
+    await sql`ALTER TABLE agent_api_tokens ENABLE TRIGGER agent_api_tokens_updated`;
+  });
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assertCurrent(authReactivated.actor);
+  await store.pg.sql`SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+    WHERE datname = current_database() AND query ILIKE 'listen%' AND pid <> pg_backend_pid()`;
+  const relistenDeadline = Date.now() + 5000;
+  while (Date.now() < relistenDeadline) {
+    try { assertCurrent(authReactivated.actor); } catch (error) { assert.equal(error.code, 'authorization_changed'); break; }
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.throws(() => assertCurrent(authReactivated.actor), { status: 409, code: 'authorization_changed' });
+
+  // Regression: a fresh authentication observing a missed update before LISTEN reconnect must NOT mask the update
+  // for older in-flight actors; older actors are invalidated immediately while the fresh actor remains valid across reconnect.
+  const authBeforeMask = await authenticateAgentToken(store, `Bearer ${expToken}`);
+  assertCurrent(authBeforeMask.actor);
+  await store.pg.transaction(async sql => {
+    await sql`ALTER TABLE agent_api_tokens DISABLE TRIGGER agent_api_tokens_updated`;
+    await sql`UPDATE agent_api_tokens SET scopes = ${JSON.stringify(['read'])} WHERE id = ${expRec.id}`;
+    await sql`ALTER TABLE agent_api_tokens ENABLE TRIGGER agent_api_tokens_updated`;
+  });
+  const authFreshAfterMissed = await authenticateAgentToken(store, `Bearer ${expToken}`);
+  assertCurrent(authFreshAfterMissed.actor);
+  assert.throws(() => assertCurrent(authBeforeMask.actor), { status: 409, code: 'authorization_changed' });
+  await store.pg.sql`SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+    WHERE datname = current_database() AND query ILIKE 'listen%' AND pid <> pg_backend_pid()`;
+  await new Promise(resolve => setTimeout(resolve, 250));
+  assert.throws(() => assertCurrent(authBeforeMask.actor), { status: 409, code: 'authorization_changed' });
+  assertCurrent(authFreshAfterMissed.actor);
 });

@@ -5,15 +5,17 @@ import { fail, HttpError, type Json } from '../core/security.js';
 import { assertCurrent } from '../identity/authorization.js';
 import { directoryChannel } from '../identity/directory.js';
 import { safeShutdown } from '../maintenance/safe-shutdown.js';
-import type { Store } from '../storage/database.js';
+import type { Store, Row } from '../storage/database.js';
 import {
   AGENT_EVENT_INBOX_NOTIFY_CHANNEL,
   AGENT_EVENT_LIMITS,
   PersonalAgentEventsService,
 } from './events-service.js';
 import {
+  AGENT_TOKEN_UPDATED_CHANNEL,
   authenticateAgentToken,
   buildLiveAgentTokenActor,
+  toAgentTokenRecord,
   type AuthenticatedAgentToken,
 } from './tokens.js';
 
@@ -144,6 +146,7 @@ export class PersonalEventBroker {
   private stopped = false;
   private unlistenInbox: (() => Promise<void>) | undefined;
   private unlistenRevoked: (() => Promise<void>) | undefined;
+  private unlistenUpdated: (() => Promise<void>) | undefined;
   private unlistenIdentity: (() => Promise<void>) | undefined;
   private unfollowPause: (() => void) | undefined;
 
@@ -201,6 +204,21 @@ export class PersonalEventBroker {
     });
 
     void this.store.notifications.listen(
+      AGENT_TOKEN_UPDATED_CHANNEL,
+      tokenId => {
+        void this.onTokenUpdated(tokenId).catch(() => {});
+      },
+      () => {
+        void this.recheckAllConnections().catch(() => {});
+      },
+    ).then(unlisten => {
+      if (this.stopped) void unlisten().catch(() => {});
+      else this.unlistenUpdated = unlisten;
+    }).catch(error => {
+      console.error('[agent-events] broker listen agent_token_updated failed:', error instanceof Error ? error.message : String(error));
+    });
+
+    void this.store.notifications.listen(
       directoryChannel,
       () => {
         void this.onIdentityChanged().catch(() => {});
@@ -246,6 +264,77 @@ export class PersonalEventBroker {
     }
   }
 
+  private async onTokenUpdated(tokenId: string): Promise<void> {
+    if (this.stopped || this.store.isClosed) return;
+    const group = this.byToken.get(tokenId);
+    if (!group?.size) return;
+    const [row] = await this.store.pg.sql`
+      SELECT *
+      FROM agent_api_tokens
+      WHERE id = ${tokenId} AND revoked_at IS NULL`;
+    for (const conn of [...group]) {
+      if (conn.closed) continue;
+      const refreshed = this.applyLiveTokenRow(conn, row);
+      if (refreshed && !conn.closed) {
+        this.schedulePump(conn);
+      }
+    }
+  }
+
+  private rescheduleExpiryTimer(conn: BaseStreamConnection): void {
+    if (conn.expiryTimer) {
+      clearTimeout(conn.expiryTimer);
+      conn.expiryTimer = undefined;
+    }
+    const remainingMs = conn.tokenExpiresAtMs - this.clock();
+    if (remainingMs <= 0) {
+      if (!conn.closed) conn.closeWithAuthError(4401, 'agent_token_expired');
+      return;
+    }
+    if (remainingMs <= 24 * 3600_000) {
+      conn.expiryTimer = setTimeout(() => {
+        if (!conn.closed) conn.closeWithAuthError(4401, 'agent_token_expired');
+      }, remainingMs);
+      conn.expiryTimer.unref?.();
+    }
+  }
+
+  private applyLiveTokenRow(conn: BaseStreamConnection, row: Row | undefined): AuthenticatedAgentToken | null {
+    if (conn.closed) return null;
+    if (!row) {
+      conn.closeWithAuthError(4401, 'agent_token_revoked');
+      return null;
+    }
+    const nowMs = this.clock();
+    const record = toAgentTokenRecord(row, nowMs);
+    const expiresAtMs = Date.parse(record.expires_at);
+    if (expiresAtMs <= nowMs) {
+      conn.closeWithAuthError(4401, 'agent_token_expired');
+      return null;
+    }
+    if (!record.scopes.includes('read')) {
+      conn.closeWithAuthError(4403, 'token_scope_forbidden');
+      return null;
+    }
+    if (conn.projectId && record.project_ids && !record.project_ids.includes(conn.projectId)) {
+      conn.closeWithAuthError(4403, 'token_project_forbidden');
+      return null;
+    }
+    if (!this.store.directory.activePerson(conn.principalId)) {
+      conn.closeWithAuthError(4403, 'principal_inactive');
+      return null;
+    }
+    const liveAuth = this.rebuildTokenActor({ ...conn.auth, token: record });
+    if (!liveAuth) {
+      conn.closeWithAuthError(4403, 'principal_inactive');
+      return null;
+    }
+    conn.auth = liveAuth;
+    conn.tokenExpiresAtMs = expiresAtMs;
+    this.rescheduleExpiryTimer(conn);
+    return liveAuth;
+  }
+
   private async onIdentityChanged(): Promise<void> {
     if (!this.connections.size || this.stopped || this.store.isClosed) return;
     // Wait for IdentityDirectory to ingest the committed identity change before checking live status.
@@ -264,20 +353,13 @@ export class PersonalEventBroker {
     const tokenIds = [...this.byToken.keys()];
     if (!tokenIds.length) return;
     const rows = await this.store.pg.sql`
-      SELECT id, expires_at
+      SELECT *
       FROM agent_api_tokens
       WHERE id = ANY(${tokenIds}::text[]) AND revoked_at IS NULL`;
-    const active = new Map(rows.map(r => [String(r.id), Number(r.expires_at)]));
-    const nowMs = this.clock();
+    const byId = new Map(rows.map(r => [String(r.id), r]));
     for (const conn of [...this.connections]) {
-      const exp = active.get(conn.tokenId);
-      if (exp === undefined) {
-        conn.closeWithAuthError(4401, 'agent_token_revoked');
-      } else if (exp <= nowMs) {
-        conn.closeWithAuthError(4401, 'agent_token_expired');
-      } else {
-        this.verifyConnectionAuthOrClose(conn);
-      }
+      if (conn.closed) continue;
+      this.applyLiveTokenRow(conn, byId.get(conn.tokenId));
     }
   }
 
@@ -325,13 +407,7 @@ export class PersonalEventBroker {
     if (tokGroup) tokGroup.add(conn);
     else this.byToken.set(conn.tokenId, new Set([conn]));
 
-    const remainingMs = conn.tokenExpiresAtMs - this.clock();
-    if (remainingMs > 0 && remainingMs <= 24 * 3600_000) {
-      conn.expiryTimer = setTimeout(() => {
-        if (!conn.closed) conn.closeWithAuthError(4401, 'agent_token_expired');
-      }, remainingMs);
-      conn.expiryTimer.unref?.();
-    }
+    this.rescheduleExpiryTimer(conn);
     return true;
   }
 
@@ -444,21 +520,11 @@ export class PersonalEventBroker {
         return null;
       }
       if (error instanceof HttpError && error.status === 409 && error.code === 'authorization_changed') {
-        // Re-verify token row in PostgreSQL and re-resolve live attenuated actor.
+        // Re-verify token row (scopes, project_ids, expires_at) in PostgreSQL and re-resolve live attenuated actor.
         const [tok] = await this.store.pg.sql`
-          SELECT id, expires_at FROM agent_api_tokens
+          SELECT * FROM agent_api_tokens
           WHERE id = ${conn.tokenId} AND revoked_at IS NULL`;
-        if (!tok || Number(tok.expires_at) <= this.clock()) {
-          conn.closeWithAuthError(4401, 'agent_token_revoked');
-          return null;
-        }
-        const liveAuth = this.rebuildTokenActor(conn.auth);
-        if (!liveAuth) {
-          conn.closeWithAuthError(4403, 'principal_inactive');
-          return null;
-        }
-        conn.auth = liveAuth;
-        return liveAuth;
+        return this.applyLiveTokenRow(conn, tok);
       }
       conn.closeWithAuthError(4403, error instanceof HttpError ? error.code : 'unauthorized');
       return null;
@@ -866,9 +932,10 @@ export class PersonalEventBroker {
     this.closeAll(reason);
     this.unfollowPause?.();
     this.unfollowPause = undefined;
-    const unlisteners = [this.unlistenInbox, this.unlistenRevoked, this.unlistenIdentity];
+    const unlisteners = [this.unlistenInbox, this.unlistenRevoked, this.unlistenUpdated, this.unlistenIdentity];
     this.unlistenInbox = undefined;
     this.unlistenRevoked = undefined;
+    this.unlistenUpdated = undefined;
     this.unlistenIdentity = undefined;
     await Promise.allSettled(unlisteners.map(fn => fn?.()));
   }

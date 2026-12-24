@@ -13,7 +13,7 @@ const scripts = [
 
 const textOf = node => [node.textContent, ...node.children.flatMap(textOf)].join(' ');
 
-test('#/identity/agent-tokens streamlines token creation without scope pickers, supports repeatable reveal/select into one-click prompt, and places manual docs last', async () => {
+test('#/identity/agent-tokens displays repositories and scopes when creating and viewing tokens, and supports inline permission edits and renewal', async () => {
   const token1Secret = 'bpat_111122223333.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
   const token2Secret = 'bpat_444455556666.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
   const token3Secret = 'bpat_aaaabbbbcccc.0123456789abcdef0123456789abcdef0123456789abcdef';
@@ -28,7 +28,7 @@ test('#/identity/agent-tokens streamlines token creation without scope pickers, 
       token_prefix: 'bpat_111122223333',
       scopes: ['read', 'tasks', 'knowledge', 'board', 'config'],
       project_ids: null,
-      expires_at: '2027-01-01T00:00:00.000Z',
+      expires_at: new Date(Date.now() + 20 * 24 * 3600_000).toISOString(),
       last_used_at: null,
       revoked_at: null,
       created_at: '2026-12-05T00:00:00.000Z',
@@ -39,18 +39,19 @@ test('#/identity/agent-tokens streamlines token creation without scope pickers, 
       id: 'tok2',
       name: 'Secondary Cursor',
       token_prefix: 'bpat_444455556666',
-      scopes: ['read', 'tasks', 'knowledge', 'board', 'config'],
-      project_ids: null,
-      expires_at: '2027-01-02T00:00:00.000Z',
+      scopes: ['read'],
+      project_ids: ['101'],
+      expires_at: new Date(Date.now() - 2 * 24 * 3600_000).toISOString(),
       last_used_at: null,
       revoked_at: null,
       created_at: '2026-12-04T00:00:00.000Z',
-      status: 'active',
+      status: 'expired',
       viewable: true,
     },
   ];
 
   let lastPostBody = null;
+  let lastPatch = null;
   const page = loadConsole(scripts, (method, path, body) => {
     if (method === 'GET' && path === '/api/identity/tokens') {
       return [200, {
@@ -62,7 +63,10 @@ test('#/identity/agent-tokens streamlines token creation without scope pickers, 
           { id: 'board', summary: 'Board access' },
           { id: 'config', summary: 'Config access' },
         ],
-        projects: [{ id: '101', full_name: 'owner/alpha' }],
+        projects: [
+          { id: '101', full_name: 'owner/alpha' },
+          { id: '102', full_name: 'owner/beta' },
+        ],
         endpoints: {
           base_url: 'https://bot.example.test/api/agent/v1',
           mcp_url: 'https://bot.example.test/api/agent/v1/mcp',
@@ -89,9 +93,9 @@ test('#/identity/agent-tokens streamlines token creation without scope pickers, 
         id: 'tok3',
         name: body.name,
         token_prefix: 'bpat_aaaabbbbcccc',
-        scopes: ['read', 'tasks', 'knowledge', 'board', 'config'],
-        project_ids: null,
-        expires_at: '2027-01-05T00:00:00.000Z',
+        scopes: body.scopes || ['read', 'tasks', 'knowledge', 'board', 'config'],
+        project_ids: body.project_ids ?? null,
+        expires_at: new Date(Date.now() + (body.expires_in_days || 30) * 24 * 3600_000).toISOString(),
         last_used_at: null,
         revoked_at: null,
         created_at: '2026-12-05T01:00:00.000Z',
@@ -101,6 +105,24 @@ test('#/identity/agent-tokens streamlines token creation without scope pickers, 
       tokens.unshift(rec);
       secretsById.set('tok3', token3Secret);
       return [201, { token: token3Secret, record: rec }];
+    }
+    const patchMatch = /^\/api\/identity\/tokens\/([^/]+)$/.exec(path);
+    if (method === 'PATCH' && patchMatch) {
+      const id = patchMatch[1];
+      lastPatch = { id, body };
+      const tok = tokens.find(t => t.id === id);
+      if (body.name !== undefined) tok.name = body.name;
+      if (body.scopes !== undefined) tok.scopes = body.scopes;
+      if (body.project_ids !== undefined) tok.project_ids = body.project_ids;
+      if (body.extend_days !== undefined) {
+        const base = Math.max(Date.parse(tok.expires_at), Date.now());
+        tok.expires_at = new Date(base + body.extend_days * 24 * 3600_000).toISOString();
+        tok.status = 'active';
+      } else if (body.expires_in_days !== undefined) {
+        tok.expires_at = new Date(Date.now() + body.expires_in_days * 24 * 3600_000).toISOString();
+        tok.status = 'active';
+      }
+      return [200, { ok: true, record: tok }];
     }
     const delMatch = /^\/api\/identity\/tokens\/([^/]+)$/.exec(path);
     if (method === 'DELETE' && delMatch) {
@@ -121,58 +143,117 @@ test('#/identity/agent-tokens streamlines token creation without scope pickers, 
 
   await page.run('renderIdentity()');
   const layout = page.$('identity-panel').querySelector('.agent-tokens-layout');
-  // 1. Order: tokens list + create -> one-click copy prompt -> manual setup docs last
+  // 1. Order: tokens list + create -> one-click copy prompt -> personal jobs -> manual setup docs last
   assert.equal(layout.children.length, 4);
   assert.equal(layout.children[0].dataset.testid, 'agent-tokens-manage-card');
   assert.equal(layout.children[1].dataset.testid, 'agent-paste-prompt-card');
   assert.equal(layout.children[2].dataset.testid, 'personal-jobs');
   assert.equal(layout.children[3].dataset.testid, 'agent-manual-guide-card');
 
-  // 2. No scope or project checkboxes in create form
-  const formCheckboxes = page.run(`$('identity-panel').querySelector('.agent-token-form').querySelectorAll('input').filter(i => i.type === 'checkbox').length`);
-  assert.equal(formCheckboxes, 0);
+  // 2. Create form displays all 5 scopes (all checked by default) and lists accessible repositories
+  const createScopeCheckboxes = page.run(`$('identity-panel').querySelector('[data-testid=agent-token-create-scopes]').querySelectorAll('input').filter(i => i.type === 'checkbox')`);
+  assert.equal(createScopeCheckboxes.length, 5);
+  assert.ok(createScopeCheckboxes.every(cb => cb.checked === true));
+  const createRepoPreview = textOf(page.run(`$('identity-panel').querySelector('[data-testid=agent-token-create-projects]')`));
+  assert.match(createRepoPreview, /owner\/alpha/);
+  assert.match(createRepoPreview, /owner\/beta/);
 
-  // 3. Auto-selects the first active viewable token (tok1) and populates the one-click prompt
+  // 3. Existing token rows display both scopes and repositories (for full-access AND narrowed tokens)
+  const tok1RowText = textOf(page.run(`$('identity-panel').querySelectorAll('.agent-token-row').find(r => r.dataset.tokenId === 'tok1')`));
+  assert.match(tok1RowText, /全部 5 项/);
+  assert.match(tok1RowText, /只读与个人事件 \(read\)/);
+  assert.match(tok1RowText, /全部已授权（2 个）/);
+  assert.match(tok1RowText, /owner\/alpha/);
+  assert.match(tok1RowText, /owner\/beta/);
+
+  const tok2RowText = textOf(page.run(`$('identity-panel').querySelectorAll('.agent-token-row').find(r => r.dataset.tokenId === 'tok2')`));
+  assert.match(tok2RowText, /1 \/ 5 项/);
+  assert.match(tok2RowText, /仅指定（1 个）/);
+  assert.match(tok2RowText, /owner\/alpha/);
+  assert.match(tok2RowText, /已过期/);
+
+  // 4. Auto-selects the first active viewable token (tok1) and populates the one-click prompt
   assert.ok(page.requests.includes('GET /api/identity/tokens/tok1/secret'));
   const initialPrompt = page.run(`$('identity-panel').querySelector('.agent-prompt-preview').textContent`);
   assert.ok(initialPrompt.includes(token1Secret), 'prompt auto-fills first active viewable token');
   assert.match(initialPrompt, /https:\/\/bot\.example\.test\/docs\/agent-bootstrap\.md/);
   assert.match(initialPrompt, /https:\/\/bot\.example\.test\/api\/agent\/v1\/whoami/);
 
-  // 4. Repeatable inline view/hide on existing token
+  // 5. Repeatable inline view/hide on existing token
   page.run(`$('identity-panel').querySelectorAll('.agent-token-row').find(r => r.dataset.tokenId === 'tok1').querySelectorAll('button').find(b => b.dataset.tokenAction === 'toggle').click()`);
   await new Promise(resolve => setTimeout(resolve, 20));
   assert.equal(page.run(`$('identity-panel').querySelector('.agent-token-secret-inline').textContent`), token1Secret);
   page.run(`$('identity-panel').querySelectorAll('.agent-token-row').find(r => r.dataset.tokenId === 'tok1').querySelectorAll('button').find(b => b.dataset.tokenAction === 'toggle').click()`);
   assert.equal(page.run(`$('identity-panel').querySelector('.agent-token-secret-inline')`), null);
 
-  // 5. Clicking another existing token (tok2) fetches its secret and swaps it into the one-click prompt
-  page.run(`$('identity-panel').querySelectorAll('.agent-token-row').find(r => r.dataset.tokenId === 'tok2').querySelectorAll('button').find(b => b.dataset.tokenAction === 'select').click()`);
+  // 6. Creating a narrowed token (read-only + selected repo owner/beta) sends scopes & project_ids
+  await page.run(`(async () => {
+    const form = $('identity-panel').querySelector('.agent-token-form');
+    form.querySelector('input').value = 'Read-Only Beta Watcher';
+    form.querySelector('[data-testid=agent-token-create-scopes] button[data-scope-preset=read]').click();
+    const selRadio = form.querySelector('[data-testid=agent-token-create-projects]').querySelectorAll('input').find(i => i.value === 'selected');
+    selRadio.checked = true;
+    selRadio.listeners.change[0]();
+    const betaCb = form.querySelector('[data-testid=agent-token-create-projects] [data-project-option=102] input');
+    betaCb.checked = true;
+    betaCb.listeners.change[0]();
+    await form.listeners.submit[0]({ preventDefault() {} });
+  })()`);
   await new Promise(resolve => setTimeout(resolve, 20));
-  assert.ok(page.requests.includes('GET /api/identity/tokens/tok2/secret'));
-  const tok2Prompt = page.run(`$('identity-panel').querySelector('.agent-prompt-preview').textContent`);
-  assert.ok(tok2Prompt.includes(token2Secret), 'selecting existing token fills its secret into prompt');
+  assert.equal(lastPostBody.name, 'Read-Only Beta Watcher');
+  assert.deepEqual(lastPostBody.scopes, ['read']);
+  assert.deepEqual(lastPostBody.project_ids, ['102']);
+  const tok3Prompt = page.run(`$('identity-panel').querySelector('.agent-prompt-preview').textContent`);
+  assert.ok(tok3Prompt.includes(token3Secret), 'newly created token fills prompt automatically');
+  assert.match(tok3Prompt, /授权范围：read；项目范围：owner\/beta/);
+  assert.equal(page.run(`$('identity-panel').querySelector('.agent-token-secret-inline').textContent`), token3Secret);
+
+  // 7. Editing tok3 inline: add `tasks` scope, switch to all authorized projects, and extend by 30 days
+  page.run(`$('identity-panel').querySelectorAll('.agent-token-row').find(r => r.dataset.tokenId === 'tok3').querySelectorAll('button').find(b => b.dataset.tokenAction === 'edit').click()`);
+  await page.run(`(async () => {
+    const editForm = $('identity-panel').querySelector('[data-testid=agent-token-edit-form]');
+    const tasksCb = editForm.querySelector('[data-testid=agent-token-edit-scopes] [data-scope-option=tasks] input');
+    tasksCb.checked = true;
+    tasksCb.listeners.change[0]();
+    const projField = editForm.querySelector('[data-testid=agent-token-edit-projects]');
+    for (const r of projField.querySelectorAll('input').filter(i => i.type === 'radio')) r.checked = r.value === 'all';
+    projField.querySelectorAll('input').find(i => i.value === 'all').listeners.change[0]();
+    const renewField = editForm.querySelector('[data-testid=agent-token-edit-renewal]');
+    for (const r of renewField.querySelectorAll('input').filter(i => i.type === 'radio')) r.checked = r.value === 'extend:30';
+    renewField.querySelectorAll('input').find(i => i.value === 'extend:30').listeners.change[0]();
+    await editForm.listeners.submit[0]({ preventDefault() {} });
+  })()`);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(lastPatch.id, 'tok3');
+  assert.deepEqual(lastPatch.body, {
+    scopes: ['read', 'tasks'],
+    project_ids: null,
+    extend_days: 30,
+  });
+  const tok3AfterEditPrompt = page.run(`$('identity-panel').querySelector('.agent-prompt-preview').textContent`);
+  assert.match(tok3AfterEditPrompt, /授权范围：read, tasks；项目范围：全部已授权项目/);
+
+  // 8. Extending an expired token (tok2) reactivates it via PATCH
+  page.run(`$('identity-panel').querySelectorAll('.agent-token-row').find(r => r.dataset.tokenId === 'tok2').querySelectorAll('button').find(b => b.dataset.tokenAction === 'edit').click()`);
+  await page.run(`(async () => {
+    const editForm = $('identity-panel').querySelector('[data-testid=agent-token-edit-form]');
+    const renewField = editForm.querySelector('[data-testid=agent-token-edit-renewal]');
+    for (const r of renewField.querySelectorAll('input').filter(i => i.type === 'radio')) r.checked = r.value === 'extend:7';
+    renewField.querySelectorAll('input').find(i => i.value === 'extend:7').listeners.change[0]();
+    await editForm.listeners.submit[0]({ preventDefault() {} });
+  })()`);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(lastPatch.id, 'tok2');
+  assert.deepEqual(lastPatch.body, { extend_days: 7 });
+  const tok2ReactivatedText = textOf(page.run(`$('identity-panel').querySelectorAll('.agent-token-row').find(r => r.dataset.tokenId === 'tok2')`));
+  assert.match(tok2ReactivatedText, /有效/);
 
   // Switch Chinese -> English -> Chinese
   page.run(`$('identity-panel').querySelectorAll('.agent-prompt-lang button').find(b => b.dataset.promptLang === 'en').click()`);
   const enPrompt = page.run(`$('identity-panel').querySelector('.agent-prompt-preview').textContent`);
   assert.match(enPrompt, /Please connect to and operate my Launchpad instance at https:\/\/bot\.example\.test/);
-  assert.ok(enPrompt.includes(token2Secret));
+  assert.ok(enPrompt.includes(token3Secret));
   page.run(`$('identity-panel').querySelectorAll('.agent-prompt-lang button').find(b => b.dataset.promptLang === 'zh').click()`);
-
-  // 6. Creating a new token omits scopes/project_ids, reveals inline, and fills into the prompt
-  await page.run(`(async () => {
-    const form = $('identity-panel').querySelector('.agent-token-form');
-    form.querySelector('input').value = 'My Local Agent';
-    await form.listeners.submit[0]({ preventDefault() {} });
-  })()`);
-  await new Promise(resolve => setTimeout(resolve, 20));
-  assert.equal(lastPostBody.name, 'My Local Agent');
-  assert.equal(lastPostBody.scopes, undefined);
-  assert.equal(lastPostBody.project_ids, undefined);
-  const tok3Prompt = page.run(`$('identity-panel').querySelector('.agent-prompt-preview').textContent`);
-  assert.ok(tok3Prompt.includes(token3Secret), 'newly created token fills prompt automatically');
-  assert.equal(page.run(`$('identity-panel').querySelector('.agent-token-secret-inline').textContent`), token3Secret);
 
   // Unchecking include-token strips plaintext token to placeholder
   page.run(`(() => {
@@ -184,14 +265,14 @@ test('#/identity/agent-tokens streamlines token creation without scope pickers, 
   assert.ok(!redactedPrompt.includes(token3Secret));
   assert.match(redactedPrompt, /<请替换为你的 bpat_\.\.\. 个人令牌>/);
 
-  // 7. Manual docs section at bottom keeps doc links & snippets
+  // 9. Manual docs section at bottom keeps doc links & snippets
   const manualText = textOf(layout.children[3]);
   assert.match(manualText, /手动接入与文档说明/);
   assert.match(manualText, /看板 OIDC 上传发现 JSON/);
   assert.match(manualText, /https:\/\/bot\.example\.test\/api\/agent\/v1\/mcp/);
   assert.match(manualText, /docs\/agent-skill\/SKILL\.md/);
 
-  // 8. Deleting tok3 removes it completely from the list and falls back cleanly to tok1
+  // 10. Deleting tok3 removes it completely from the list and falls back cleanly to tok1
   page.run(`$('identity-panel').querySelectorAll('.agent-token-row').find(r => r.dataset.tokenId === 'tok3').querySelectorAll('button').find(b => b.dataset.tokenAction === 'delete').click()`);
   await new Promise(resolve => setTimeout(resolve, 20));
   assert.ok(page.requests.includes('DELETE /api/identity/tokens/tok3'));

@@ -318,6 +318,54 @@ test('Agent API supports Personal Token CRUD, Standard Web API, MCP Streamable H
   assert.equal(cliCall.ok, true);
   assert.ok(cliCall.result.files.some(f => f.path === 'builders/hello.py'));
 
+  // 6c. Console web session can update an existing token's permissions, project allowlist, and expiry via PATCH
+  const beforeUpdateExp = Date.parse(createdRead.value.record.expires_at);
+  const crossUserPatch = await other(`/api/identity/tokens/${createdRead.value.record.id}`, 'PATCH', {
+    scopes: ['read', 'tasks'],
+  });
+  assert.equal(crossUserPatch.status, 404);
+  const agentPatchBlocked = await agentFetch(h.admin, `/api/identity/tokens/${createdRead.value.record.id}`, fullToken, {
+    method: 'PATCH',
+    body: { scopes: ['read', 'tasks'] },
+  });
+  assert.equal(agentPatchBlocked.status, 401);
+
+  const patchExpand = await admin(`/api/identity/tokens/${createdRead.value.record.id}`, 'PATCH', {
+    name: 'Read & Board Both',
+    scopes: ['read', 'board'],
+    project_ids: [repoA.id, repoB.id],
+    extend_days: 30,
+  });
+  assert.equal(patchExpand.status, 200);
+  assert.equal(patchExpand.headers.get('cache-control'), 'no-store');
+  assert.equal(patchExpand.value.record.name, 'Read & Board Both');
+  assert.deepEqual(patchExpand.value.record.scopes, ['read', 'board']);
+  assert.deepEqual(patchExpand.value.record.project_ids, [repoA.id, repoB.id]);
+  assert.ok(Date.parse(patchExpand.value.record.expires_at) >= beforeUpdateExp + 29 * 24 * 3600_000);
+
+  // Expanded token immediately accesses repoB and board tools without changing secret
+  const whoAfterExpand = await agentFetch(h.admin, '/api/agent/v1/whoami', readToken);
+  assert.equal(whoAfterExpand.status, 200);
+  assert.deepEqual(whoAfterExpand.json.token.scopes, ['read', 'board']);
+  assert.deepEqual(whoAfterExpand.json.projects.map(p => p.id).sort(), [repoA.id, repoB.id]);
+  const cfgBetaAllowed = await agentFetch(h.admin, `/api/agent/v1/projects/${encodeURIComponent(repoB.full_name)}/config`, readToken);
+  assert.equal(cfgBetaAllowed.status, 200);
+  const boardAllowed = await agentFetch(h.admin, `/api/agent/v1/projects/${repoA.id}/board/scripts`, readToken);
+  assert.equal(boardAllowed.status, 200);
+
+  // Narrowing back immediately blocks repoB and board tools again
+  const patchNarrow = await admin(`/api/identity/tokens/${createdRead.value.record.id}`, 'PATCH', {
+    scopes: ['read'],
+    project_ids: [repoA.id],
+  });
+  assert.equal(patchNarrow.status, 200);
+  const cfgBetaDeniedAgain = await agentFetch(h.admin, `/api/agent/v1/projects/${encodeURIComponent(repoB.full_name)}/config`, readToken);
+  assert.equal(cfgBetaDeniedAgain.status, 403);
+  assert.equal(cfgBetaDeniedAgain.json.error, 'token_project_forbidden');
+  const boardDeniedAgain = await agentFetch(h.admin, `/api/agent/v1/projects/${repoA.id}/board/scripts`, readToken);
+  assert.equal(boardDeniedAgain.status, 403);
+  assert.equal(boardDeniedAgain.json.error, 'token_scope_forbidden');
+
   // 7. Deletion/revocation in console hard-deletes the token row, removes it from list, and immediately terminates access
   const revokeRes = await admin(`/api/identity/tokens/${createdFull.value.record.id}`, 'DELETE', {});
   assert.equal(revokeRes.status, 200);

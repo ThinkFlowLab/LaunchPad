@@ -7,6 +7,52 @@ const AGENT_TOKEN_STATUS_COPY = {
 
 const ALL_AGENT_SCOPE_IDS = ['read', 'tasks', 'knowledge', 'board', 'config'];
 
+const AGENT_SCOPE_COPY = {
+  read: {
+    short: '只读与个人事件',
+    label: '只读与个人事件（read）',
+    desc: '查看项目、配置、任务与日志、知识库、Skill、概览、定时、用量和审计；并可自助管理本人个人 Agent 事件订阅、48h 通知中心与 WS/SSE 实时推送',
+  },
+  tasks: {
+    short: '任务与派单',
+    label: '任务与派单（tasks）',
+    desc: '创建与控制受控任务、管理仓库概览目标与看护评估，以及领取和回写个人派单',
+  },
+  knowledge: {
+    short: '项目知识',
+    label: '项目知识（knowledge）',
+    desc: '按版本创建、更新、删除或恢复项目知识文档（自动脱敏已登记凭据）',
+  },
+  board: {
+    short: '公开看板',
+    label: '公开看板（board）',
+    desc: '配置公开看板、读写看板脚本与数据、管理 OIDC 上传规则，以及试跑/发布自定义静态站标签页',
+  },
+  config: {
+    short: '项目配置与凭据占位',
+    label: '项目配置与凭据占位（config）',
+    desc: '更新项目策略、Manager、Skill、项目电脑、定时与事件触发规则，查看或仅新增凭据占位（永不读出或覆写已有密钥）',
+  },
+};
+
+const AGENT_TOKEN_DAY_MS = 24 * 3600_000;
+const AGENT_TOKEN_MAX_DAYS = 365;
+const AGENT_TOKEN_REPO_PREVIEW_LIMIT = 8;
+
+function agentTokenErrorMessage(err) {
+  const code = err?.code || err?.error || '';
+  const mapped = {
+    invalid_token_scopes: '请至少选择一项有效权限。',
+    invalid_project_ids: '所选仓库范围无效，请重新选择。',
+    repository_forbidden: '所选仓库包含当前账号无权访问的仓库，请刷新后重试。',
+    invalid_expires_in_days: '有效期或延期天数必须在 1–365 天之间。',
+    agent_token_expiry_exceeds_limit: '延期后的到期时间不能超过距今 365 天，可直接选择「延至 365 天」。',
+    agent_token_limit_reached: '有效令牌数量已达上限（20 个），请先删除不再使用的令牌。',
+    agent_token_not_found: '令牌不存在或已被删除，请刷新页面。',
+  }[code];
+  return mapped || readErrorText(err);
+}
+
 function agentTokenCopyText(text, trigger, onFailure) {
   const original = trigger.textContent;
   const finish = label => {
@@ -56,6 +102,14 @@ function agentTokenTime(value) {
   return timestamp(value) || String(value);
 }
 
+function agentTokenRemainingText(expiresAt, status) {
+  const ms = Date.parse(expiresAt || '');
+  const now = Date.now();
+  if (status === 'expired' || !Number.isFinite(ms) || ms <= now) return '已过期';
+  const days = Math.max(1, Math.ceil((ms - now) / AGENT_TOKEN_DAY_MS));
+  return `剩余约 ${days} 天`;
+}
+
 function agentApiOrigin(endpoints) {
   const raw = endpoints?.base_url || endpoints?.bootstrap_url || endpoints?.docs_url || '';
   const match = /^(https?:\/\/[^/]+)/i.exec(String(raw));
@@ -70,9 +124,19 @@ function agentAbsoluteUrl(raw, fallbackPath, origin) {
   return origin ? `${origin}${path}` : path;
 }
 
+function orderedAgentScopes(scopes) {
+  const set = new Set(Array.isArray(scopes) ? scopes : []);
+  return ALL_AGENT_SCOPE_IDS.filter(id => set.has(id));
+}
+
 function hasAllDefaultAgentScopes(record) {
   const scopes = Array.isArray(record?.scopes) ? record.scopes : [];
   return ALL_AGENT_SCOPE_IDS.every(id => scopes.includes(id));
+}
+
+function agentScopeChipText(scopeId) {
+  const copy = AGENT_SCOPE_COPY[scopeId];
+  return copy ? `${copy.short} (${scopeId})` : String(scopeId);
 }
 
 function buildAgentPastePrompt(endpoints, options = {}) {
@@ -178,9 +242,291 @@ function defaultAgentTokenName() {
   return `Agent 令牌 ${y}-${m}-${d}`;
 }
 
+function appendAgentRepoChips(target, repoEntries, expanded, onToggleExpand) {
+  if (!repoEntries.length) {
+    target.append(element('span', '暂无已授权仓库', 'muted'));
+    return target;
+  }
+  const visible = expanded ? repoEntries : repoEntries.slice(0, AGENT_TOKEN_REPO_PREVIEW_LIMIT);
+  for (const item of visible) {
+    const cls = item.stale ? 'agent-token-chip agent-token-chip-warn' : 'agent-token-chip';
+    target.append(element('span', item.label, cls));
+  }
+  if (repoEntries.length > AGENT_TOKEN_REPO_PREVIEW_LIMIT) {
+    const rest = repoEntries.length - AGENT_TOKEN_REPO_PREVIEW_LIMIT;
+    const moreBtn = element('button', expanded ? '收起' : `展开其余 ${rest} 个`, 'btn-text agent-token-inline-btn');
+    moreBtn.type = 'button';
+    moreBtn.addEventListener('click', event => {
+      event?.stopPropagation?.();
+      onToggleExpand();
+    });
+    target.append(moreBtn);
+  }
+  return target;
+}
+
+function createScopeSelector({ initialScopes, testId, onChange }) {
+  const selected = new Set(orderedAgentScopes(initialScopes));
+  const section = element('div', '', 'agent-token-picker-section');
+  if (testId) section.dataset.testid = testId;
+
+  const head = element('div', '', 'agent-token-picker-head');
+  const titleEl = element('span', '', 'agent-token-picker-title');
+  const tools = element('div', '', 'agent-token-picker-tools');
+  const selectAllBtn = element('button', '全选', 'btn-text agent-token-inline-btn');
+  selectAllBtn.type = 'button';
+  selectAllBtn.dataset.scopePreset = 'all';
+  const readOnlyBtn = element('button', '仅只读（含事件订阅）', 'btn-text agent-token-inline-btn');
+  readOnlyBtn.type = 'button';
+  readOnlyBtn.dataset.scopePreset = 'read';
+  tools.append(selectAllBtn, readOnlyBtn);
+  head.append(titleEl, tools);
+
+  const grid = element('div', '', 'agent-token-scope-grid');
+  const entries = new Map();
+
+  const syncUi = () => {
+    titleEl.textContent = `权限范围（已选 ${selected.size} / ${ALL_AGENT_SCOPE_IDS.length}）`;
+    for (const [id, { labelEl, checkbox }] of entries) {
+      const checked = selected.has(id);
+      checkbox.checked = checked;
+      labelEl.classList.toggle('is-checked', checked);
+    }
+  };
+
+  for (const scopeId of ALL_AGENT_SCOPE_IDS) {
+    const info = AGENT_SCOPE_COPY[scopeId];
+    const labelEl = element('label', '', 'agent-token-scope-option');
+    labelEl.dataset.scopeOption = scopeId;
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.name = 'scopes';
+    checkbox.value = scopeId;
+    checkbox.checked = selected.has(scopeId);
+    checkbox.addEventListener('change', () => {
+      if (checkbox.checked) selected.add(scopeId);
+      else selected.delete(scopeId);
+      syncUi();
+      onChange?.(orderedAgentScopes([...selected]));
+    });
+    const copy = element('div', '', 'agent-token-scope-copy');
+    copy.append(element('strong', info.label), element('span', info.desc));
+    labelEl.append(checkbox, copy);
+    grid.append(labelEl);
+    entries.set(scopeId, { labelEl, checkbox });
+  }
+
+  selectAllBtn.addEventListener('click', () => {
+    for (const id of ALL_AGENT_SCOPE_IDS) selected.add(id);
+    syncUi();
+    onChange?.(orderedAgentScopes([...selected]));
+  });
+  readOnlyBtn.addEventListener('click', () => {
+    selected.clear();
+    selected.add('read');
+    syncUi();
+    onChange?.(orderedAgentScopes([...selected]));
+  });
+
+  syncUi();
+  section.append(head, grid);
+  return {
+    element: section,
+    getScopes: () => orderedAgentScopes([...selected]),
+    setScopes: next => {
+      selected.clear();
+      for (const id of orderedAgentScopes(next)) selected.add(id);
+      syncUi();
+    },
+  };
+}
+
+function createProjectSelector({ projects, initialProjectIds, namePrefix, testId, onChange }) {
+  const validProjectIds = new Set(projects.map(p => String(p.id)));
+  const rawInitial = Array.isArray(initialProjectIds) && initialProjectIds.length
+    ? initialProjectIds.map(id => String(id))
+    : null;
+  let mode = rawInitial ? 'selected' : 'all';
+  const selectedIds = new Set(rawInitial ? rawInitial.filter(id => validProjectIds.has(id)) : []);
+  const staleIds = rawInitial ? rawInitial.filter(id => !validProjectIds.has(id)) : [];
+  let previewExpanded = false;
+  let filterQuery = '';
+
+  const section = element('div', '', 'agent-token-picker-section');
+  if (testId) section.dataset.testid = testId;
+
+  const contentHost = element('div', '', 'agent-token-picker-section');
+  const notify = () => {
+    onChange?.({ mode, projectIds: mode === 'all' ? null : [...selectedIds].sort() });
+  };
+
+  const renderContent = () => {
+    if (mode === 'all') {
+      const box = element('div', '', 'agent-token-repo-preview');
+      box.dataset.testid = `${testId || namePrefix}-all-preview`;
+      const lead = projects.length
+        ? `当前覆盖 ${projects.length} 个已授权仓库（后续新授权仓库自动纳入）：`
+        : '当前账号暂无已授权仓库，获得授权后将自动生效。';
+      box.append(element('span', lead));
+      if (projects.length) {
+        appendAgentRepoChips(
+          box,
+          projects.map(p => ({ label: p.full_name, stale: false })),
+          previewExpanded,
+          () => { previewExpanded = !previewExpanded; renderContent(); },
+        );
+      }
+      contentHost.replaceChildren(box);
+      return;
+    }
+
+    const box = element('div', '', 'agent-token-repo-picker');
+    box.dataset.testid = `${testId || namePrefix}-selected-picker`;
+    const head = element('div', '', 'agent-token-picker-head');
+    const countEl = element('span', `已选 ${selectedIds.size} / ${projects.length} 个仓库`, 'agent-token-picker-title');
+    const tools = element('div', '', 'agent-token-picker-tools');
+    const allBtn = element('button', '全选', 'btn-text agent-token-inline-btn');
+    allBtn.type = 'button';
+    allBtn.disabled = !projects.length;
+    const clearBtn = element('button', '清空', 'btn-text agent-token-inline-btn');
+    clearBtn.type = 'button';
+    clearBtn.disabled = !projects.length;
+    tools.append(allBtn, clearBtn);
+    head.append(countEl, tools);
+    box.append(head);
+
+    if (staleIds.length) {
+      box.append(
+        element(
+          'p',
+          `注意：该令牌原包含 ${staleIds.length} 个当前无权访问的仓库（${staleIds.map(id => `#${id}`).join('、')}），调整仓库范围并保存后将自动移除。`,
+          'agent-token-warn-note',
+        ),
+      );
+    }
+
+    if (!projects.length) {
+      box.append(element('p', '当前账号暂无可指定的已授权仓库，请改选「全部已授权仓库」。', 'muted'));
+      contentHost.replaceChildren(box);
+      return;
+    }
+
+    const grid = element('div', '', 'agent-token-repo-grid');
+    const renderGrid = () => {
+      const q = filterQuery.trim().toLowerCase();
+      const filtered = q ? projects.filter(p => String(p.full_name).toLowerCase().includes(q)) : projects;
+      const items = [];
+      for (const repo of filtered) {
+        const repoId = String(repo.id);
+        const opt = element('label', '', 'agent-token-repo-option');
+        opt.dataset.projectOption = repoId;
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.name = 'project_ids';
+        cb.value = repoId;
+        cb.checked = selectedIds.has(repoId);
+        opt.classList.toggle('is-checked', cb.checked);
+        cb.addEventListener('change', () => {
+          if (cb.checked) selectedIds.add(repoId);
+          else selectedIds.delete(repoId);
+          opt.classList.toggle('is-checked', cb.checked);
+          countEl.textContent = `已选 ${selectedIds.size} / ${projects.length} 个仓库`;
+          notify();
+        });
+        opt.append(cb, element('span', repo.full_name));
+        items.push(opt);
+      }
+      if (!items.length) {
+        items.push(element('p', '没有匹配的仓库。', 'muted'));
+      }
+      grid.replaceChildren(...items);
+    };
+
+    if (projects.length > 8) {
+      const search = document.createElement('input');
+      search.type = 'search';
+      search.className = 'agent-token-repo-search';
+      search.placeholder = '按仓库名筛选…';
+      search.value = filterQuery;
+      search.addEventListener('input', () => {
+        filterQuery = search.value;
+        renderGrid();
+      });
+      box.append(search);
+    }
+
+    allBtn.addEventListener('click', () => {
+      for (const repo of projects) selectedIds.add(String(repo.id));
+      countEl.textContent = `已选 ${selectedIds.size} / ${projects.length} 个仓库`;
+      renderGrid();
+      notify();
+    });
+    clearBtn.addEventListener('click', () => {
+      selectedIds.clear();
+      countEl.textContent = `已选 ${selectedIds.size} / ${projects.length} 个仓库`;
+      renderGrid();
+      notify();
+    });
+
+    renderGrid();
+    box.append(grid);
+    contentHost.replaceChildren(box);
+  };
+
+  const modeField = segmentedField(
+    '仓库范围',
+    [
+      ['all', `全部已授权仓库（${projects.length}）`, '覆盖当前账号全部已授权仓库，权限变动自动同步'],
+      ['selected', '仅指定仓库', '仅允许该令牌访问下方勾选的仓库'],
+    ],
+    {
+      name: `${namePrefix}_project_mode`,
+      value: mode,
+      onChange: nextMode => {
+        mode = nextMode === 'selected' ? 'selected' : 'all';
+        renderContent();
+        notify();
+      },
+    },
+  );
+
+  renderContent();
+  section.append(modeField, contentHost);
+  return {
+    element: section,
+    getValue: () => ({ mode, projectIds: mode === 'all' ? null : [...selectedIds].sort() }),
+    resetToAll: () => {
+      mode = 'all';
+      selectedIds.clear();
+      filterQuery = '';
+      modeField.value = 'all';
+      renderContent();
+    },
+  };
+}
+
+function buildTokenRenewalPreview(tok, renewalValue) {
+  const nowMs = Date.now();
+  const curExpMs = Date.parse(tok.expires_at || '');
+  const baseMs = Math.max(Number.isFinite(curExpMs) ? curExpMs : nowMs, nowMs);
+  const currentLine = `当前到期：${agentTokenTime(tok.expires_at)}（${agentTokenRemainingText(tok.expires_at, tok.status)}）`;
+  if (!renewalValue || renewalValue === 'none') return currentLine;
+  let nextMs = curExpMs;
+  if (renewalValue.startsWith('extend:')) {
+    const days = Number(renewalValue.slice(7));
+    if (Number.isFinite(days) && days > 0) nextMs = baseMs + days * AGENT_TOKEN_DAY_MS;
+  } else if (renewalValue.startsWith('reset:')) {
+    const days = Number(renewalValue.slice(6));
+    if (Number.isFinite(days) && days > 0) nextMs = nowMs + days * AGENT_TOKEN_DAY_MS;
+  }
+  const suffix = tok.status === 'expired' ? '（保存后重新生效）' : '';
+  return `${currentLine} → 延期后到期：${agentTokenTime(new Date(nextMs).toISOString())}${suffix}`;
+}
+
 async function renderAgentTokensPage(panel, current) {
   let stateData;
   let selectedTokenId = null;
+  let editingTokenId = null;
   let loadingSecretId = null;
   let promptLang = typeof currentLocale === 'function' && currentLocale() === 'en' ? 'en' : 'zh';
   let includeTokenInPrompt = true;
@@ -188,6 +534,7 @@ async function renderAgentTokensPage(panel, current) {
   let actionError = '';
   const secretCache = new Map();
   const revealedTokenIds = new Set();
+  const expandedRepoRows = new Set();
   const draft = { project: '', token: '', issue: '', request: '' };
 
   panel.replaceChildren(consoleState('正在载入 Agent API 与 Skill 配置…', '读取个人令牌与接入地址。', { tone: 'loading' }));
@@ -218,7 +565,7 @@ async function renderAgentTokensPage(panel, current) {
     await loadData();
   } catch (err) {
     if (current()) {
-      panel.replaceChildren(consoleState('无法载入 Agent API 令牌', readErrorText(err), {
+      panel.replaceChildren(consoleState('无法载入 Agent API 令牌', agentTokenErrorMessage(err), {
         tone: 'error',
         retry: () => renderAgentTokensPage(panel, current),
       }));
@@ -244,6 +591,10 @@ async function renderAgentTokensPage(panel, current) {
     const projects = Array.isArray(data.projects) ? data.projects : [];
     const endpoints = data.endpoints || {};
     const projectNames = new Map(projects.map(p => [String(p.id), p.full_name]));
+
+    if (editingTokenId && !tokens.some(t => t.id === editingTokenId)) {
+      editingTokenId = null;
+    }
 
     const selectedRecord = tokens.find(t => t.id === selectedTokenId && t.status === 'active' && t.viewable !== false) || null;
     if (!selectedRecord && selectedTokenId) selectedTokenId = null;
@@ -276,7 +627,7 @@ async function renderAgentTokensPage(panel, current) {
       } catch (err) {
         if (!current()) return;
         loadingSecretId = null;
-        actionError = readErrorText(err);
+        actionError = agentTokenErrorMessage(err);
       }
       if (current()) paint();
     };
@@ -284,7 +635,7 @@ async function renderAgentTokensPage(panel, current) {
     const layout = element('div', '', 'agent-tokens-layout');
 
     // =========================================================================
-    // Section 1: Existing Tokens List + Streamlined New Token Creation
+    // Section 1: Create Token (with visible Scopes & Repositories) + Token List
     // =========================================================================
     const activeCount = tokens.filter(t => t.status === 'active').length;
     const tokensCard = card(`我的 Agent 令牌（${activeCount} 个有效）`);
@@ -292,7 +643,7 @@ async function renderAgentTokensPage(panel, current) {
     tokensCard.append(
       element(
         'p',
-        '新建令牌默认拥有当前账号的全部 Agent API 权限并覆盖全部已授权项目（实时受控于你的有效授权，不开放账号/全局运维及密钥明文接口）。已签发令牌可随时查看、复制、直接删除，点选任意有效令牌即可自动填入下方一键复制提示词。',
+        '创建令牌时可查看并按需收窄权限与仓库范围（默认勾选全部受控 Agent API 权限并覆盖全部已授权仓库，实时受控于你的有效授权，绝不开放账号/全局运维及密钥明文接口）。已创建的令牌支持随时查看仓库与权限、在线修改权限与仓库范围、延期或删除。',
         'muted agent-tokens-lead',
       ),
     );
@@ -308,10 +659,12 @@ async function renderAgentTokensPage(panel, current) {
     errEl.hidden = !actionError;
     tokensCard.append(errEl);
 
-    // Inline 1-row quick creation form (no scope/project checkboxes)
+    // Token creation form with Name, TTL, Permissions (scopes), and Repositories (project_ids)
     const form = document.createElement('form');
-    form.className = 'agent-token-create-bar agent-token-form';
+    form.className = 'agent-token-create-panel agent-token-form';
     form.dataset.testid = 'agent-token-create-form';
+
+    const createTop = element('div', '', 'agent-token-create-bar');
 
     const nameField = element('label', '', 'agent-token-field');
     nameField.append(element('span', '新建令牌名称（选填）'));
@@ -321,23 +674,61 @@ async function renderAgentTokensPage(panel, current) {
     nameInput.placeholder = '留空自动命名，如：本机 Claude Code';
     nameField.append(nameInput);
 
-    const ttlSelect = segmentedField('有效期', [[7, '7 天'], [30, '30 天（推荐）'], [90, '90 天'], [365, '365 天']], { name: 'expires_in_days', value: '30' });
+    const ttlSelect = segmentedField(
+      '有效期',
+      [[7, '7 天'], [30, '30 天（推荐）'], [90, '90 天'], [365, '365 天']],
+      { name: 'expires_in_days', value: '30' },
+    );
 
     const submitBtn = element('button', '新建令牌', 'btn-primary agent-token-create-submit');
     submitBtn.type = 'submit';
+    createTop.append(nameField, ttlSelect, submitBtn);
 
-    form.append(nameField, ttlSelect, submitBtn);
+    const createScopes = createScopeSelector({
+      initialScopes: ALL_AGENT_SCOPE_IDS,
+      testId: 'agent-token-create-scopes',
+    });
+    const createProjects = createProjectSelector({
+      projects,
+      initialProjectIds: null,
+      namePrefix: 'create',
+      testId: 'agent-token-create-projects',
+    });
+
+    const createErrEl = element('p', '', 'view-error');
+    createErrEl.setAttribute('role', 'alert');
+    createErrEl.hidden = true;
+
+    form.append(createTop, createScopes.element, createProjects.element, createErrEl);
     form.addEventListener('submit', async e => {
       e.preventDefault();
       if (submitBtn.disabled) return;
-      submitBtn.disabled = true;
+      createErrEl.hidden = true;
+      createErrEl.textContent = '';
       actionError = '';
       statusNotice = '';
+
+      const chosenScopes = createScopes.getScopes();
+      if (!chosenScopes.length) {
+        createErrEl.textContent = '请至少选择一项权限范围。';
+        createErrEl.hidden = false;
+        return;
+      }
+      const { mode: projectMode, projectIds: chosenProjectIds } = createProjects.getValue();
+      if (projectMode === 'selected' && (!chosenProjectIds || !chosenProjectIds.length)) {
+        createErrEl.textContent = '选择「仅指定仓库」时请至少勾选一个仓库。';
+        createErrEl.hidden = false;
+        return;
+      }
+
+      submitBtn.disabled = true;
       const tokenName = nameInput.value.trim() || defaultAgentTokenName();
       try {
         const created = await api('/api/identity/tokens', 'POST', {
           name: tokenName,
           expires_in_days: Number(ttlSelect.value) || 30,
+          scopes: chosenScopes,
+          project_ids: projectMode === 'selected' ? chosenProjectIds : null,
         });
         if (!current()) return;
         if (created?.record?.id && typeof created.token === 'string') {
@@ -351,41 +742,43 @@ async function renderAgentTokensPage(panel, current) {
         if (current()) paint();
       } catch (err) {
         if (!current()) return;
-        actionError = readErrorText(err);
+        createErrEl.textContent = agentTokenErrorMessage(err);
+        createErrEl.hidden = false;
         submitBtn.disabled = false;
-        paint();
       }
     });
     tokensCard.append(form);
 
     // Existing tokens list
     if (!tokens.length) {
-      tokensCard.append(element('p', '你还没有签发任何个人令牌。点击上方「新建令牌」即可一键生成并自动填入下方提示词。', 'muted'));
+      tokensCard.append(element('p', '你还没有签发任何个人令牌。点击上方「新建令牌」即可生成并自动填入下方提示词。', 'muted'));
     } else {
       const list = element('div', '', 'agent-token-list');
       for (const tok of tokens) {
         const isActive = tok.status === 'active';
         const isViewable = isActive && tok.viewable !== false;
         const isSelected = isViewable && selectedTokenId === tok.id;
+        const isEditing = editingTokenId === tok.id;
         const isRevealed = isViewable && revealedTokenIds.has(tok.id);
         const cachedSecret = secretCache.get(tok.id) || null;
 
         const rowClasses = ['row', 'agent-token-row'];
-        if (isViewable) rowClasses.push('is-selectable');
+        if (isViewable && !isEditing) rowClasses.push('is-selectable');
         if (isSelected) rowClasses.push('is-selected');
+        if (isEditing) rowClasses.push('is-editing');
         if (!isActive) rowClasses.push('is-inactive');
 
         const row = element('article', '', rowClasses.join(' '));
         row.dataset.tokenId = tok.id;
         row.dataset.selected = isSelected ? 'true' : 'false';
 
+        const rowTop = element('div', '', 'agent-token-row-top');
         const head = element('div', '', 'agent-token-row-head');
         const [statusLabel, statusClass] = AGENT_TOKEN_STATUS_COPY[tok.status] || [tok.status, 'status-neutral'];
         const badge = element('span', statusLabel, `status ${statusClass}`);
         head.append(element('strong', tok.name), badge);
         if (isSelected) {
-          const picked = element('span', '已填入下方提示词', 'status status-info');
-          head.append(picked);
+          head.append(element('span', '已填入下方提示词', 'status status-info'));
         } else if (isActive && !isViewable) {
           head.append(element('span', '旧版未存明文', 'status status-warning'));
         }
@@ -394,8 +787,7 @@ async function renderAgentTokensPage(panel, current) {
         body.append(head);
 
         if (isRevealed && cachedSecret) {
-          const secretEl = element('code', cachedSecret, 'agent-token-secret-inline');
-          body.append(secretEl);
+          body.append(element('code', cachedSecret, 'agent-token-secret-inline'));
         } else {
           const maskedRow = element('div', '', 'agent-token-row-head');
           maskedRow.append(element('code', `${tok.token_prefix}.••••••••`, 'agent-token-prefix'));
@@ -405,26 +797,77 @@ async function renderAgentTokensPage(panel, current) {
           body.append(maskedRow);
         }
 
+        // Always display structured Permissions and Repositories on every token
+        const details = element('div', '', 'agent-token-details');
+
+        const scopeList = orderedAgentScopes(tok.scopes);
+        const scopeRow = element('div', '', 'agent-token-detail-row');
+        scopeRow.dataset.testid = 'agent-token-row-scopes';
+        scopeRow.append(element('span', '权限', 'agent-token-detail-label'));
+        const scopeChips = element('div', '', 'agent-token-chips');
+        scopeChips.append(
+          element(
+            'span',
+            hasAllDefaultAgentScopes(tok) ? `全部 ${ALL_AGENT_SCOPE_IDS.length} 项` : `${scopeList.length} / ${ALL_AGENT_SCOPE_IDS.length} 项`,
+            'agent-token-chip agent-token-chip-summary',
+          ),
+        );
+        for (const s of scopeList) {
+          scopeChips.append(element('span', agentScopeChipText(s), 'agent-token-chip agent-token-chip-scope'));
+        }
+        scopeRow.append(scopeChips);
+
+        const hasPinnedProjects = Array.isArray(tok.project_ids) && tok.project_ids.length > 0;
+        const repoRow = element('div', '', 'agent-token-detail-row');
+        repoRow.dataset.testid = 'agent-token-row-projects';
+        repoRow.append(element('span', '仓库', 'agent-token-detail-label'));
+        const repoWrap = element('div', '', 'agent-token-chips');
+        if (hasPinnedProjects) {
+          repoWrap.append(
+            element('span', `仅指定（${tok.project_ids.length} 个）`, 'agent-token-chip agent-token-chip-summary'),
+          );
+          const entries = tok.project_ids.map(id => {
+            const key = String(id);
+            const name = projectNames.get(key);
+            return name ? { label: name, stale: false } : { label: `#${key}（无权访问）`, stale: true };
+          });
+          appendAgentRepoChips(repoWrap, entries, expandedRepoRows.has(tok.id), () => {
+            if (expandedRepoRows.has(tok.id)) expandedRepoRows.delete(tok.id);
+            else expandedRepoRows.add(tok.id);
+            paint();
+          });
+        } else {
+          repoWrap.append(
+            element('span', `全部已授权（${projects.length} 个）`, 'agent-token-chip agent-token-chip-summary'),
+          );
+          appendAgentRepoChips(
+            repoWrap,
+            projects.map(p => ({ label: p.full_name, stale: false })),
+            expandedRepoRows.has(tok.id),
+            () => {
+              if (expandedRepoRows.has(tok.id)) expandedRepoRows.delete(tok.id);
+              else expandedRepoRows.add(tok.id);
+              paint();
+            },
+          );
+        }
+        repoRow.append(repoWrap);
+
+        details.append(scopeRow, repoRow);
+        body.append(details);
+
         const metaParts = [
-          `到期：${agentTokenTime(tok.expires_at)}`,
+          `到期：${agentTokenTime(tok.expires_at)}（${agentTokenRemainingText(tok.expires_at, tok.status)}）`,
           `最近使用：${agentTokenTime(tok.last_used_at)}`,
         ];
-        if (!hasAllDefaultAgentScopes(tok) || (Array.isArray(tok.project_ids) && tok.project_ids.length)) {
-          const projSummary = Array.isArray(tok.project_ids) && tok.project_ids.length
-            ? tok.project_ids.map(id => projectNames.get(String(id)) || `#${id}`).join('、')
-            : '全部已授权项目';
-          metaParts.push(`范围：${(tok.scopes || []).join(', ')} · ${projSummary}`);
-        } else {
-          metaParts.push('权限：全部 Agent API 权限 · 全部已授权项目');
-        }
         body.append(element('p', metaParts.join(' ｜ '), 'agent-token-row-meta'));
 
-        if (isViewable) {
+        if (isViewable && !isEditing) {
           body.addEventListener('click', () => {
             if (selectedTokenId !== tok.id) void selectTokenForPrompt(tok);
           });
         }
-        row.append(body);
+        rowTop.append(body);
 
         const actions = element('div', '', 'agent-token-row-actions');
         if (isActive && isViewable) {
@@ -455,7 +898,7 @@ async function renderAgentTokensPage(panel, current) {
               revealedTokenIds.add(tok.id);
             } catch (err) {
               if (!current()) return;
-              actionError = readErrorText(err);
+              actionError = agentTokenErrorMessage(err);
             }
             if (current()) paint();
           });
@@ -484,13 +927,24 @@ async function renderAgentTokensPage(panel, current) {
               }
             } catch (err) {
               if (!current()) return;
-              actionError = readErrorText(err);
+              actionError = agentTokenErrorMessage(err);
               paint();
             }
           });
 
           actions.append(pickBtn, toggleBtn, copyBtn);
         }
+
+        const editBtn = element('button', isEditing ? '收起编辑' : '修改权限 / 延期', 'btn-secondary');
+        editBtn.type = 'button';
+        editBtn.dataset.tokenAction = 'edit';
+        editBtn.addEventListener('click', event => {
+          event?.stopPropagation?.();
+          actionError = '';
+          editingTokenId = isEditing ? null : tok.id;
+          paint();
+        });
+        actions.append(editBtn);
 
         const deleteBtn = element('button', '删除', 'btn-danger');
         deleteBtn.type = 'button';
@@ -506,6 +960,7 @@ async function renderAgentTokensPage(panel, current) {
             if (!current()) return;
             secretCache.delete(tok.id);
             revealedTokenIds.delete(tok.id);
+            if (editingTokenId === tok.id) editingTokenId = null;
             await loadData();
             if (!current()) return;
             if (selectedTokenId === tok.id) {
@@ -518,12 +973,185 @@ async function renderAgentTokensPage(panel, current) {
             if (current()) paint();
           } catch (err) {
             if (!current()) return;
-            actionError = readErrorText(err);
+            actionError = agentTokenErrorMessage(err);
             paint();
           }
         });
         actions.append(deleteBtn);
-        row.append(actions);
+        rowTop.append(actions);
+        row.append(rowTop);
+
+        if (isEditing) {
+          const editForm = document.createElement('form');
+          editForm.className = 'agent-token-edit-panel';
+          editForm.dataset.testid = 'agent-token-edit-form';
+          editForm.addEventListener('click', event => event?.stopPropagation?.());
+
+          const editHead = element('div', '', 'agent-token-edit-head');
+          editHead.append(
+            element('strong', `修改令牌「${tok.name}」`),
+            element('p', '修改权限、仓库范围或延期后立即生效（含已连接的 WebSocket / SSE 推送），令牌密钥本身保持不变。'),
+          );
+
+          const editNameField = element('label', '', 'agent-token-field');
+          editNameField.append(element('span', '令牌名称'));
+          const editNameInput = document.createElement('input');
+          editNameInput.name = 'name';
+          editNameInput.maxLength = 80;
+          editNameInput.required = true;
+          editNameInput.value = tok.name;
+          editNameField.append(editNameInput);
+
+          const editScopes = createScopeSelector({
+            initialScopes: tok.scopes,
+            testId: 'agent-token-edit-scopes',
+          });
+
+          let projectDirty = false;
+          const editProjects = createProjectSelector({
+            projects,
+            initialProjectIds: tok.project_ids,
+            namePrefix: `edit_${tok.id}`,
+            testId: 'agent-token-edit-projects',
+            onChange: () => { projectDirty = true; },
+          });
+
+          const nowMs = Date.now();
+          const curExpMs = Date.parse(tok.expires_at || '');
+          const baseMs = Math.max(Number.isFinite(curExpMs) ? curExpMs : nowMs, nowMs);
+          const maxExpMs = nowMs + AGENT_TOKEN_MAX_DAYS * AGENT_TOKEN_DAY_MS;
+          const exceedsMax = days => baseMs + days * AGENT_TOKEN_DAY_MS > maxExpMs;
+
+          const previewEl = element('p', buildTokenRenewalPreview(tok, 'none'), 'agent-token-renewal-preview');
+          previewEl.dataset.testid = 'agent-token-renewal-preview';
+
+          let renewalVal = 'none';
+          const renewalSelect = segmentedField(
+            '有效期延期',
+            [
+              ['none', '不延期', '保持当前到期时间不变'],
+              ['extend:7', '+7 天', exceedsMax(7) ? '已接近 365 天上限，可直接选「延至 365 天」' : '在当前到期时间（已过期则从今天）基础上延长 7 天', exceedsMax(7)],
+              ['extend:30', '+30 天', exceedsMax(30) ? '已接近 365 天上限，可直接选「延至 365 天」' : '在当前到期时间（已过期则从今天）基础上延长 30 天', exceedsMax(30)],
+              ['extend:90', '+90 天', exceedsMax(90) ? '已接近 365 天上限，可直接选「延至 365 天」' : '在当前到期时间（已过期则从今天）基础上延长 90 天', exceedsMax(90)],
+              ['reset:365', '延至 365 天', '从今天起重新计算 365 天（最长有效期）'],
+            ],
+            {
+              name: `edit_renewal_${tok.id}`,
+              value: 'none',
+              testId: 'agent-token-edit-renewal',
+              onChange: nextVal => {
+                renewalVal = nextVal || 'none';
+                previewEl.textContent = buildTokenRenewalPreview(tok, renewalVal);
+              },
+            },
+          );
+
+          const editErrEl = element('p', '', 'view-error');
+          editErrEl.setAttribute('role', 'alert');
+          editErrEl.hidden = true;
+
+          const editActions = element('div', '', 'agent-token-edit-actions');
+          const saveBtn = element('button', '保存修改', 'btn-primary');
+          saveBtn.type = 'submit';
+          saveBtn.dataset.tokenAction = 'save-edit';
+          const cancelBtn = element('button', '取消', 'btn-secondary');
+          cancelBtn.type = 'button';
+          cancelBtn.dataset.tokenAction = 'cancel-edit';
+          cancelBtn.addEventListener('click', () => {
+            editingTokenId = null;
+            paint();
+          });
+          editActions.append(saveBtn, cancelBtn);
+
+          editForm.append(
+            editHead,
+            editNameField,
+            editScopes.element,
+            editProjects.element,
+            renewalSelect,
+            previewEl,
+            editErrEl,
+            editActions,
+          );
+
+          editForm.addEventListener('submit', async e => {
+            e.preventDefault();
+            if (saveBtn.disabled) return;
+            editErrEl.hidden = true;
+            editErrEl.textContent = '';
+
+            const nextName = editNameInput.value.trim();
+            if (!nextName) {
+              editErrEl.textContent = '令牌名称不能为空。';
+              editErrEl.hidden = false;
+              return;
+            }
+            const nextScopes = editScopes.getScopes();
+            if (!nextScopes.length) {
+              editErrEl.textContent = '请至少选择一项权限范围。';
+              editErrEl.hidden = false;
+              return;
+            }
+            const { mode: nextProjectMode, projectIds: nextProjectIds } = editProjects.getValue();
+            if (projectDirty && nextProjectMode === 'selected' && (!nextProjectIds || !nextProjectIds.length)) {
+              editErrEl.textContent = '选择「仅指定仓库」时请至少勾选一个仓库。';
+              editErrEl.hidden = false;
+              return;
+            }
+
+            const payload = {};
+            if (nextName !== tok.name) payload.name = nextName;
+            const prevScopes = orderedAgentScopes(tok.scopes);
+            if (JSON.stringify(nextScopes) !== JSON.stringify(prevScopes)) {
+              payload.scopes = nextScopes;
+            }
+            if (projectDirty) {
+              const prevProjectIds = Array.isArray(tok.project_ids) && tok.project_ids.length
+                ? [...tok.project_ids].map(String).sort()
+                : null;
+              const targetProjectIds = nextProjectMode === 'selected' ? nextProjectIds : null;
+              if (JSON.stringify(targetProjectIds) !== JSON.stringify(prevProjectIds)) {
+                payload.project_ids = targetProjectIds;
+              }
+            }
+            const chosenRenewal = renewalVal || renewalSelect.value || 'none';
+            if (chosenRenewal.startsWith('extend:')) {
+              payload.extend_days = Number(chosenRenewal.slice(7));
+            } else if (chosenRenewal.startsWith('reset:')) {
+              payload.expires_in_days = Number(chosenRenewal.slice(6));
+            }
+
+            if (!Object.keys(payload).length) {
+              editErrEl.textContent = '未检测到修改内容。';
+              editErrEl.hidden = false;
+              return;
+            }
+
+            saveBtn.disabled = true;
+            try {
+              const updated = await api('/api/identity/tokens/' + encodeURIComponent(tok.id), 'PATCH', payload);
+              if (!current()) return;
+              editingTokenId = null;
+              await loadData();
+              if (!current()) return;
+              if (!selectedTokenId && updated?.record?.status === 'active' && updated?.record?.viewable !== false) {
+                selectedTokenId = tok.id;
+                try { await ensureTokenSecret(tok.id); } catch { loadingSecretId = null; }
+              }
+              const updatedName = updated?.record?.name || nextName;
+              statusNotice = `已更新令牌「${updatedName}」。`;
+              if (current()) paint();
+            } catch (err) {
+              if (!current()) return;
+              editErrEl.textContent = agentTokenErrorMessage(err);
+              editErrEl.hidden = false;
+              saveBtn.disabled = false;
+            }
+          });
+
+          row.append(editForm);
+        }
+
         list.append(row);
       }
       tokensCard.append(list);
@@ -697,6 +1325,7 @@ function personalJobsCard(projects, tokens, draft, current) {
   let generation = 0, timer;
   const renderJob = job => {
     const row = element('article', '', 'agent-token-row');
+    const rowTop = element('div', '', 'agent-token-row-top');
     const body = element('div', '', 'agent-token-row-body');
     const client = tokens.find(t => t.id === job.token_id && t.status === 'active');
     body.append(element('strong', labels[job.state] + (job.issue_number ? ' · Issue #' + job.issue_number : '')),
@@ -704,8 +1333,11 @@ function personalJobsCard(projects, tokens, draft, current) {
     if (job.summary) body.append(element('div', job.summary, 'agent-token-feedback personal-job-text'));
     const pr = job.pr_number ? ' · Agent 报告 PR #' + job.pr_number : '';
     body.append(element('div', (client?.name || '令牌已失效') + pr + ' · ' + agentTokenTime(job.updated_at), 'muted'));
-    row.append(body);
-    if (!open(job)) return row;
+    rowTop.append(body);
+    if (!open(job)) {
+      row.append(rowTop);
+      return row;
+    }
     const actions = element('div', '', 'agent-token-row-actions');
     if (client && job.state === 'queued') {
       const copy = element('button', '复制接单指令', 'btn-secondary');
@@ -726,7 +1358,8 @@ function personalJobsCard(projects, tokens, draft, current) {
       }
     });
     actions.append(cancel);
-    row.append(actions);
+    rowTop.append(actions);
+    row.append(rowTop);
     return row;
   };
   async function reload() {

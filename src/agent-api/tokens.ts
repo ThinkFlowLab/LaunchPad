@@ -101,11 +101,15 @@ export interface AuthenticatedAgentToken {
 }
 
 // Tokens live in PostgreSQL (db/migrations/control/0033_automation_eval_tokens.sql) and go with their user. Revoking one
-// deletes its row, which announces the id on this channel: a request the token already authorized stops at its next
-// authorization in every process that heard it (authenticateAgentToken listens before it reads a token).
+// deletes its row, which announces the id on `agent_token_revoked`; updating scopes/project_ids/expires_at announces the
+// id on `agent_token_updated`. Every process that heard it stops or refreshes active authorizations immediately
+// (authenticateAgentToken listens before it reads a token).
 const revokedChannel = 'agent_token_revoked';
+export const AGENT_TOKEN_UPDATED_CHANNEL = 'agent_token_updated';
 const revokedTokens = new WeakMap<Store, Set<string>>();
 const authenticatedTokens = new WeakMap<Store, Set<string>>();
+const tokenVersions = new WeakMap<Store, Map<string, number>>();
+const tokenFingerprints = new WeakMap<Store, Map<string, string>>();
 const listening = new WeakMap<Store, Promise<void>>();
 
 function idsOf(sets: WeakMap<Store, Set<string>>, store: Store): Set<string> {
@@ -113,20 +117,40 @@ function idsOf(sets: WeakMap<Store, Set<string>>, store: Store): Set<string> {
   if (!ids) sets.set(store, ids = new Set());
   return ids;
 }
+function versionsOf(store: Store): Map<string, number> {
+  let versions = tokenVersions.get(store);
+  if (!versions) tokenVersions.set(store, versions = new Map());
+  return versions;
+}
+function fingerprintsOf(store: Store): Map<string, string> {
+  let map = tokenFingerprints.get(store);
+  if (!map) tokenFingerprints.set(store, map = new Map());
+  return map;
+}
+function tokenFingerprint(scopes: readonly AgentApiScope[], projectIds: readonly string[] | null, expiresAtMs: number): string {
+  return `${scopes.join(',')}|${projectIds ? projectIds.join(',') : '*'}|${expiresAtMs}`;
+}
+function bumpTokenVersion(store: Store, id: string): void {
+  const versions = versionsOf(store);
+  versions.set(id, (versions.get(id) ?? 0) + 1);
+}
 /** Ids of the tokens revoked since this process began listening; a token id is never reused. */
 const revokedIds = (store: Store) => idsOf(revokedTokens, store);
 
 /**
- * Listens for revocations once per store; a failed attempt is retried by the next request. A revocation committed while
- * the listening connection was down is not heard: each time it listens again, the tokens this process authenticated and
- * whose rows are gone count as revoked.
+ * Listens for revocations and live scope/project/expiry updates once per store; a failed attempt is retried by the
+ * next request. A revocation or update committed while the listening connection was down is not heard: each time it
+ * listens again, `recheckAuthenticated` inspects PostgreSQL for both deleted rows and changed scopes/projects/expiry.
  */
 async function followRevocations(store: Store): Promise<void> {
   let ready = listening.get(store);
   if (!ready) {
-    ready = store.notifications.listen(revokedChannel, id => { revokedIds(store).add(id); }, () => {
-      recheckAuthenticated(store).catch(error => console.error('[agent-api] rechecking revoked tokens failed:', error));
-    }).then(() => {}, error => { listening.delete(store); throw error; });
+    ready = Promise.all([
+      store.notifications.listen(revokedChannel, id => { revokedIds(store).add(id); }, () => {
+        recheckAuthenticated(store).catch(error => console.error('[agent-api] rechecking authenticated tokens failed:', error));
+      }),
+      store.notifications.listen(AGENT_TOKEN_UPDATED_CHANNEL, id => { bumpTokenVersion(store, id); }),
+    ]).then(() => {}, error => { listening.delete(store); throw error; });
     listening.set(store, ready);
   }
   await ready;
@@ -134,10 +158,29 @@ async function followRevocations(store: Store): Promise<void> {
 
 async function recheckAuthenticated(store: Store): Promise<void> {
   const authenticated = idsOf(authenticatedTokens, store), revoked = revokedIds(store);
+  const fingerprints = fingerprintsOf(store);
   const ids = [...authenticated].filter(id => !revoked.has(id));
   if (!ids.length) return;
-  const present = new Set((await store.pg.sql`SELECT id FROM agent_api_tokens WHERE id = ANY(${ids}::text[]) AND revoked_at IS NULL`).map(row => String(row.id)));
-  for (const id of ids) if (!present.has(id)) { revoked.add(id); authenticated.delete(id); }
+  const rows = await store.pg.sql`
+    SELECT id, principal_id, user_id, name, token_prefix, scopes, project_ids, expires_at, last_used_at, revoked_at, created_at
+    FROM agent_api_tokens
+    WHERE id = ANY(${ids}::text[]) AND revoked_at IS NULL`;
+  const present = new Map(rows.map(row => [String(row.id), toAgentTokenRecord(row)]));
+  for (const id of ids) {
+    const rec = present.get(id);
+    if (!rec) {
+      revoked.add(id);
+      authenticated.delete(id);
+      fingerprints.delete(id);
+      continue;
+    }
+    const nextFp = tokenFingerprint(rec.scopes, rec.project_ids, Date.parse(rec.expires_at));
+    const prevFp = fingerprints.get(id);
+    if (prevFp !== undefined && prevFp !== nextFp) {
+      bumpTokenVersion(store, id);
+    }
+    fingerprints.set(id, nextFp);
+  }
 }
 
 function parseScopes(raw: unknown): AgentApiScope[] {
@@ -169,16 +212,20 @@ function parseProjectIds(store: Store, user: Actor, raw: unknown): string[] | nu
   return [...unique].sort();
 }
 
-function parseExpiresDays(raw: unknown): number {
-  if (raw === undefined || raw === null) return AGENT_TOKEN_LIMITS.default_expires_days;
+function parseStrictDays(raw: unknown, field: 'expires_in_days' | 'extend_days'): number {
   if (typeof raw !== 'number' || !Number.isSafeInteger(raw)
     || raw < AGENT_TOKEN_LIMITS.min_expires_days || raw > AGENT_TOKEN_LIMITS.max_expires_days) {
-    return fail(400, 'invalid_expires_in_days', 'expires_in_days');
+    return fail(400, 'invalid_expires_in_days', field);
   }
   return raw;
 }
 
-function toRecord(row: Row, now = Date.now()): AgentTokenRecord {
+function parseExpiresDays(raw: unknown): number {
+  if (raw === undefined || raw === null) return AGENT_TOKEN_LIMITS.default_expires_days;
+  return parseStrictDays(raw, 'expires_in_days');
+}
+
+export function toAgentTokenRecord(row: Row, now = Date.now()): AgentTokenRecord {
   const scopes = (JSON.parse(String(row.scopes || '[]')) as string[]).filter((s): s is AgentApiScope => SCOPE_MAP.has(s as AgentApiScope));
   const projectIds = row.project_ids ? (JSON.parse(String(row.project_ids)) as string[]) : null;
   const expiresAt = Number(row.expires_at);
@@ -265,7 +312,119 @@ export async function createAgentToken(
     store.audit(user.id, 'agent_token.created', id, projectIds?.length === 1 ? projectIds[0]! : null);
     return inserted!;
   });
-  return { token: rawToken, record: toRecord(row, now) };
+  return { token: rawToken, record: toAgentTokenRecord(row, now) };
+}
+
+export async function updateAgentToken(
+  store: Store,
+  user: Actor,
+  tokenId: string,
+  input: Json,
+): Promise<{ ok: true; record: AgentTokenRecord }> {
+  const context = user.context;
+  if (!context) return fail(401, 'login_required');
+  assertCurrent(context);
+  if (context.channel !== 'web') return fail(403, 'web_session_required');
+
+  fields(input, ['name', 'scopes', 'project_ids', 'expires_in_days', 'extend_days']);
+  const hasName = input.name !== undefined;
+  const hasScopes = input.scopes !== undefined;
+  const hasProjectIds = input.project_ids !== undefined;
+  const hasExpiresInDays = input.expires_in_days !== undefined;
+  const hasExtendDays = input.extend_days !== undefined;
+  if (!hasName && !hasScopes && !hasProjectIds && !hasExpiresInDays && !hasExtendDays) {
+    return fail(400, 'invalid_field');
+  }
+  if (hasExpiresInDays && hasExtendDays) {
+    return fail(400, 'invalid_expires_in_days', 'expires_in_days');
+  }
+
+  const nextName = hasName ? text(input.name, AGENT_TOKEN_LIMITS.max_name_length) : undefined;
+  const nextScopes = hasScopes
+    ? (input.scopes === null ? fail(400, 'invalid_token_scopes', 'scopes') : parseScopes(input.scopes))
+    : undefined;
+  const nextProjectIds = hasProjectIds ? parseProjectIds(store, user, input.project_ids) : undefined;
+  const expiresInDays = hasExpiresInDays ? parseStrictDays(input.expires_in_days, 'expires_in_days') : undefined;
+  const extendDays = hasExtendDays ? parseStrictDays(input.extend_days, 'extend_days') : undefined;
+
+  let now = Date.now();
+  const row = await store.pg.transaction(async () => {
+    const statements = oldSql(store.pg);
+    // Serialize with concurrent creates/extensions on the same user row so reactivating an expired token
+    // can never bypass the per-user active token limit.
+    if (!await statements.get('SELECT 1 FROM users WHERE id=? FOR NO KEY UPDATE', user.id)) return fail(401, 'login_required');
+    const existing = await statements.get(
+      'SELECT * FROM agent_api_tokens WHERE id=? AND user_id=? AND revoked_at IS NULL FOR UPDATE',
+      tokenId,
+      user.id,
+    );
+    if (!existing) return fail(404, 'agent_token_not_found');
+
+    assertCurrent(context);
+    if (nextProjectIds && nextProjectIds.length) {
+      const accessible = new Set(effectiveRepositories(store, context));
+      for (const pid of nextProjectIds) {
+        if (!accessible.has(pid)) return fail(403, 'repository_forbidden', 'project_ids');
+      }
+    }
+
+    now = Date.now();
+    const currentExpiresAt = Number(existing.expires_at);
+    const wasExpired = currentExpiresAt <= now;
+    const maxExpiresAt = now + AGENT_TOKEN_LIMITS.max_expires_days * 24 * 3600_000;
+    let nextExpiresAt = currentExpiresAt;
+    if (expiresInDays !== undefined) {
+      nextExpiresAt = now + expiresInDays * 24 * 3600_000;
+    } else if (extendDays !== undefined) {
+      const base = Math.max(currentExpiresAt, now);
+      const candidate = base + extendDays * 24 * 3600_000;
+      if (candidate > maxExpiresAt) {
+        fail(400, 'agent_token_expiry_exceeds_limit', 'extend_days', {
+          max_expires_days: AGENT_TOKEN_LIMITS.max_expires_days,
+        });
+      }
+      nextExpiresAt = candidate;
+    }
+
+    if (wasExpired && nextExpiresAt > now) {
+      const activeCount = Number((await statements.get(
+        'SELECT count(*) AS n FROM agent_api_tokens WHERE user_id=? AND revoked_at IS NULL AND expires_at>?',
+        user.id,
+        now,
+      ))?.n ?? 0);
+      if (activeCount >= AGENT_TOKEN_LIMITS.max_active_per_user) {
+        fail(409, 'agent_token_limit_reached');
+      }
+    }
+
+    const finalName = nextName ?? String(existing.name);
+    const prevScopesJson = String(existing.scopes);
+    const finalScopesJson = nextScopes ? JSON.stringify(nextScopes) : prevScopesJson;
+    const prevProjectIdsJson = existing.project_ids === null || existing.project_ids === undefined ? null : String(existing.project_ids);
+    const finalProjectIdsJson = hasProjectIds
+      ? (nextProjectIds ? JSON.stringify(nextProjectIds) : null)
+      : prevProjectIdsJson;
+    const finalProjectIdsList = finalProjectIdsJson ? (JSON.parse(finalProjectIdsJson) as string[]) : null;
+
+    const updated = await statements.get(
+      `UPDATE agent_api_tokens
+       SET name=?, scopes=?, project_ids=?, expires_at=?
+       WHERE id=? AND user_id=? AND revoked_at IS NULL
+       RETURNING *`,
+      finalName,
+      finalScopesJson,
+      finalProjectIdsJson,
+      nextExpiresAt,
+      tokenId,
+      user.id,
+    );
+    store.audit(user.id, 'agent_token.updated', tokenId, finalProjectIdsList?.length === 1 ? finalProjectIdsList[0]! : null);
+    if (finalScopesJson !== prevScopesJson || finalProjectIdsJson !== prevProjectIdsJson || nextExpiresAt !== currentExpiresAt) {
+      await store.pg.afterCommit(() => bumpTokenVersion(store, tokenId));
+    }
+    return updated!;
+  });
+  return { ok: true, record: toAgentTokenRecord(row, now) };
 }
 
 export async function listAgentTokens(store: Store, user: Actor): Promise<AgentTokenRecord[]> {
@@ -274,7 +433,7 @@ export async function listAgentTokens(store: Store, user: Actor): Promise<AgentT
   assertCurrent(context);
   const now = Date.now();
   return (await oldSql(store.pg).all('SELECT * FROM agent_api_tokens WHERE user_id=? AND revoked_at IS NULL ORDER BY created_at DESC, id DESC', user.id))
-    .map(row => toRecord(row, now));
+    .map(row => toAgentTokenRecord(row, now));
 }
 
 export async function readAgentTokenSecret(
@@ -298,7 +457,7 @@ export async function readAgentTokenSecret(
   }
   const rawToken = typeof unsealed.token === 'string' ? unsealed.token : '';
   if (!AGENT_TOKEN_RE.test(rawToken)) return fail(404, 'agent_token_secret_unavailable');
-  return { ok: true, token: rawToken, record: toRecord(row) };
+  return { ok: true, token: rawToken, record: toAgentTokenRecord(row) };
 }
 
 export async function revokeAgentToken(
@@ -320,7 +479,7 @@ export async function revokeAgentToken(
     return deleted;
   });
   const record: AgentTokenRecord = {
-    ...toRecord(row, now),
+    ...toAgentTokenRecord(row, now),
     status: 'revoked',
     revoked_at: new Date(now).toISOString(),
     viewable: false,
@@ -361,9 +520,21 @@ export function buildLiveAgentTokenActor(
   const narrowed = narrowActor(baseActor, [...allowedCapabilities]);
   const expiresAt = Date.parse(record.expires_at);
   const revoked = revokedIds(store);
+  const versions = versionsOf(store);
+  const fingerprints = fingerprintsOf(store);
+  const actorFp = tokenFingerprint(record.scopes, record.project_ids, expiresAt);
+  const prevFp = fingerprints.get(record.id);
+  if (prevFp !== undefined && prevFp !== actorFp) {
+    bumpTokenVersion(store, record.id);
+  }
+  fingerprints.set(record.id, actorFp);
+  const version = versions.get(record.id) ?? 0;
   idsOf(authenticatedTokens, store).add(record.id);
   return restrictActor(narrowed, () => {
     if (revoked.has(record.id) || clock() >= expiresAt) fail(401, 'invalid_agent_token');
+    if ((versions.get(record.id) ?? 0) !== version || fingerprints.get(record.id) !== actorFp) {
+      fail(409, 'authorization_changed');
+    }
   });
 }
 
@@ -388,7 +559,7 @@ export async function authenticateAgentToken(store: Store, authorization: string
   const principal = store.directory.principal(String(row.principal_id));
   if (!owner?.active || !principal?.active || principal.kind !== 'human') return fail(401, 'invalid_agent_token');
 
-  const record = toRecord(row, now);
+  const record = toAgentTokenRecord(row, now);
   let guarded: ActorContext;
   try {
     guarded = buildLiveAgentTokenActor(store, record);
@@ -422,6 +593,7 @@ export async function authenticateAgentToken(store: Store, authorization: string
  * - `GET /api/identity/tokens`
  * - `POST /api/identity/tokens`
  * - `GET /api/identity/tokens/:id/secret`
+ * - `PATCH /api/identity/tokens/:id`
  * - `DELETE /api/identity/tokens/:id`
  */
 export async function agentTokensConsoleApi(
@@ -488,6 +660,14 @@ export async function agentTokensConsoleApi(
   }
   const match = /^\/api\/identity\/tokens\/([a-f0-9]+)$/.exec(path);
   if (match) {
+    if (method === 'PATCH') {
+      const updated = await updateAgentToken(store, user, match[1]!, body);
+      return {
+        status: 200,
+        body: updated as unknown as Json,
+        headers: { 'Cache-Control': 'no-store' },
+      };
+    }
     if (method === 'DELETE') {
       fields(body, []);
       const revoked = await revokeAgentToken(store, user, match[1]!);

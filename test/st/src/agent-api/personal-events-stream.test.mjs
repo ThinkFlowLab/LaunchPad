@@ -696,7 +696,66 @@ test('Personal Agent events end-to-end: REST + MCP CRUD/dry-run, Webhook -> Inbo
   assert.equal((await openSse(proxyBase, '/api/agent/v1/events/stream', readTok2.token)).status, 503);
   safeShutdown.cancel('test');
 
-  // 14. REST DELETE removes the subscription cleanly
+  // 14. Live token permission updates via PATCH immediately narrow project push and terminate streams when `read` is removed
+  const dynTok = (await admin('/api/identity/tokens', 'POST', {
+    name: 'Dynamic Stream Token',
+    scopes: ['read', 'tasks'],
+    project_ids: [repoA.id, repoB.id],
+    expires_in_days: 7,
+  })).value;
+  const dynSub = await agentFetch(h.admin, '/api/agent/v1/events/subscriptions', dynTok.token, {
+    method: 'POST',
+    body: {
+      name: 'Dynamic All Accessible',
+      project_scope: 'all_accessible',
+      target_token_id: 'self',
+      events: ['issue.commented'],
+      personal_filters: { mentions_me: true, exclude_self: true },
+    },
+  });
+  assert.equal(dynSub.status, 201);
+  const dynWs = await connectWs({
+    baseUrl: proxyBase,
+    path: `/api/agent/v1/events/ws?subscription_id=${dynSub.json.result.subscription.id}`,
+    token: dynTok.token,
+  });
+  t.after(() => dynWs.destroy());
+  const dynWsReader = createWsReader(dynWs);
+  assert.equal((await dynWsReader.next()).type, 'hello');
+
+  // Narrow project_ids to repoA only via PATCH: repoB event MUST NOT be pushed, repoA event MUST arrive.
+  assert.equal((await admin(`/api/identity/tokens/${dynTok.record.id}`, 'PATCH', {
+    project_ids: [repoA.id],
+    extend_days: 30,
+  })).status, 200);
+  await new Promise(resolve => setTimeout(resolve, 60));
+
+  for (const [delId, repoObj, num] of [['dyn-repo-b-1', repoObjB, 21], ['dyn-repo-a-1', repoObjA, 22]]) {
+    assert.equal(
+      (await h.hook(acc.path, acc.secret, delId, {
+        action: 'created',
+        repository: repoObj,
+        sender: { id: 10002, login: 'bob' },
+        issue: { number: num, title: `Dyn ${num}`, state: 'open', user: { id: 10002, login: 'bob' }, html_url: `https://github.com/${repoObj.full_name}/issues/${num}` },
+        comment: { id: 9200 + num, body: 'Ping @alice check dynamic scope', user: { id: 10002, login: 'bob' }, html_url: `https://github.com/${repoObj.full_name}/issues/${num}#issuecomment-1` },
+      }, { 'X-GitHub-Event': 'issue_comment' })).status,
+      200,
+    );
+  }
+  const dynEv = await dynWsReader.next();
+  assert.equal(dynEv.type, 'event');
+  assert.equal(dynEv.event.repository_id, repoA.id, 'live WS must drop narrowed-out repoB after token PATCH');
+
+  // Removing `read` scope via PATCH immediately closes the active WS stream with 4403 token_scope_forbidden!
+  assert.equal((await admin(`/api/identity/tokens/${dynTok.record.id}`, 'PATCH', {
+    scopes: ['tasks'],
+  })).status, 200);
+  const scopeLostFrame = await dynWsReader.next();
+  assert.equal(scopeLostFrame.type, 'error');
+  assert.equal(scopeLostFrame.code, 'token_scope_forbidden');
+  assert.equal((await dynWsReader.closed).code, 4403);
+
+  // 15. REST DELETE removes the subscription cleanly
   const delRes = await agentFetch(h.admin, `/api/agent/v1/events/subscriptions/${subId}`, readTok2.token, { method: 'DELETE' });
   assert.equal(delRes.status, 200);
   assert.equal(delRes.json.result.deleted, true);

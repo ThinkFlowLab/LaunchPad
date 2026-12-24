@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { harness, setup, account, repository, testPassword } from '../../fixtures/helpers.mjs';
 import { DispatchBacklogMonitor } from '../../../dist/dispatch/backlog.js';
+import { segments, choose } from '../helpers/segments.mjs';
 
 import { seed } from '../../fixtures/store.mjs';
 async function login(page,h,password,username='administrator',hash='#/projects') {
@@ -215,6 +216,69 @@ test('a personal assignment moves from the console to the selected local client 
     await expect(card.getByText('Migration checked on a fresh instance')).toBeVisible({ timeout: 12000 });
     await expect(card.getByText(/Agent 报告 PR #108/)).toBeVisible();
     await expect(card.getByText('取消派单')).toHaveCount(0);
+    await page.setViewportSize({ width: 390, height: 844 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  } finally { await h.stop(); }
+});
+
+test('personal agent tokens show repositories and scopes on creation and listing, and support editing permissions and renewal', async ({ page }) => {
+  const h = await harness();
+  try {
+    const { admin, password } = await setup(h);
+    const acc = await account(admin);
+    const repoA = await repository(admin, acc.id, '101');
+    const repoB = await repository(admin, acc.id, '102');
+
+    await login(page, h, password, 'administrator', '#/identity/agent-tokens');
+    const createForm = page.getByTestId('agent-token-create-form');
+    await expect(createForm).toBeVisible();
+
+    // Create form displays all 5 permissions and lists authorized repositories in default "all" mode.
+    await expect(page.getByTestId('agent-token-create-scopes')).toContainText('只读与个人事件（read）');
+    await expect(page.getByTestId('agent-token-create-projects')).toContainText(repoA.full_name);
+    await expect(page.getByTestId('agent-token-create-projects')).toContainText(repoB.full_name);
+
+    // Create a narrowed read-only token scoped to repoA only.
+    await createForm.getByLabel('新建令牌名称（选填）').fill('Event Watcher');
+    await choose(segments(createForm, '有效期'), '7');
+    await page.getByTestId('agent-token-create-scopes').getByRole('button', { name: '仅只读（含事件订阅）' }).click();
+    await choose(segments(page.getByTestId('agent-token-create-projects'), '仓库范围'), 'selected');
+    await page.getByTestId('agent-token-create-projects').locator(`[data-project-option="${repoA.id}"] input`).check();
+    await createForm.getByRole('button', { name: '新建令牌', exact: true }).click();
+
+    const row = page.locator('.agent-token-row').first();
+    await expect(row).toContainText('Event Watcher');
+    await expect(row.getByTestId('agent-token-row-scopes')).toContainText('1 / 5 项');
+    await expect(row.getByTestId('agent-token-row-scopes')).toContainText('只读与个人事件 (read)');
+    await expect(row.getByTestId('agent-token-row-projects')).toContainText('仅指定（1 个）');
+    await expect(row.getByTestId('agent-token-row-projects')).toContainText(repoA.full_name);
+    await expect(row.getByTestId('agent-token-row-projects')).not.toContainText(repoB.full_name);
+    await expect(row).toContainText('剩余约 7 天');
+
+    // Edit token inline: add `tasks` scope, switch to all authorized repos, and extend by 30 days.
+    await row.getByRole('button', { name: '修改权限 / 延期', exact: true }).click();
+    const editForm = row.getByTestId('agent-token-edit-form');
+    await expect(editForm).toBeVisible();
+    const topBox = await row.locator('.agent-token-row-top').boundingBox();
+    const editBox = await editForm.boundingBox();
+    expect(editBox.y).toBeGreaterThanOrEqual(topBox.y + topBox.height - 1);
+    expect(editBox.width).toBeGreaterThan(topBox.width * 0.85);
+    await editForm.getByTestId('agent-token-edit-scopes').locator('[data-scope-option="tasks"] input').check();
+    await choose(segments(editForm.getByTestId('agent-token-edit-projects'), '仓库范围'), 'all');
+    await choose(segments(editForm, '有效期延期'), 'extend:30');
+    await expect(editForm.getByTestId('agent-token-renewal-preview')).toContainText('延期后到期');
+    await editForm.getByRole('button', { name: '保存修改', exact: true }).click();
+
+    await expect(editForm).toHaveCount(0);
+    await expect(row.getByTestId('agent-token-row-scopes')).toContainText('2 / 5 项');
+    await expect(row.getByTestId('agent-token-row-scopes')).toContainText('任务与派单 (tasks)');
+    await expect(row.getByTestId('agent-token-row-projects')).toContainText('全部已授权（2 个）');
+    await expect(row.getByTestId('agent-token-row-projects')).toContainText(repoB.full_name);
+    await expect(row).toContainText(/剩余约 3[67] 天/);
+    await expect(page.getByTestId('agent-paste-prompt-text')).toContainText('授权范围：read, tasks；项目范围：全部已授权项目');
+
+    // Mobile viewport has zero horizontal overflow with both token cards and inline editor open.
+    await row.getByRole('button', { name: '修改权限 / 延期', exact: true }).click();
     await page.setViewportSize({ width: 390, height: 844 });
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   } finally { await h.stop(); }
