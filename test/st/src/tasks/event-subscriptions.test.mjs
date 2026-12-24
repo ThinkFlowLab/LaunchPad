@@ -17,7 +17,7 @@ import { TaskCommands } from '../../../../dist/tasks/commands.js';
 import { TaskRecords } from '../../../../dist/tasks/service.js';
 import { removeProjectRecords } from '../../../../dist/projects/removal.js';
 import { roleConfiguration, saveConfiguration, liveRoleConfiguration } from '../../../../dist/roles/definition.js';
-import { seed } from '../../../fixtures/store.mjs';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import {
   executeTaskSubscriptionTool,
   matchWebhookSubscriptions,
@@ -1061,25 +1061,30 @@ test('run_id + object_number subscription directly matches workflow_run with emp
 });
 
 test('migration 0087 retires legacy non-terminal subscription.check rows smoothly and EXPLAIN ANALYZE confirms indexed event_subscriptions lookups (#309)', async t => {
-  const f = await createSubscriptionFixture(t, async () => ({ role: 'assistant', content: '{}' }));
-  const sql = f.h.store.pg.sql;
+  // This migration owns the dispatch rows and queued tasks. No live worker should claim the synthetic data.
+  const store = await openStore(':memory:', Buffer.alloc(32, 1));
+  t.after(() => store.closeAsync());
+  const sql = store.pg.sql;
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
+
+  await sql`INSERT INTO accounts(id,name,type,credentials,created_at) VALUES('a1','Fixture','bot_account','{}',${nowIso})`;
+  await sql`INSERT INTO repositories(id,account_id,full_name,owner_id) VALUES('101','a1','fixture/project-101','10')`;
 
   // 1) Seed legacy non-terminal subscription.check rows (pending, dispatching, failed), a normal pending event,
   //    and an active task subscription to verify upgrade safety.
   // Recovery may run at any time. Never publish a waiting task without its active subscription.
-  await f.h.store.pg.transaction(async tx => {
+  await store.pg.transaction(async tx => {
     const [task] = await tx`
       INSERT INTO tasks(id,repository_id,kind,status,summary,input,created_at,updated_at)
       VALUES('t-mig-active','101','task.request','waiting_event','Active pre-upgrade wait','{}',${nowIso},${nowIso})
       RETURNING *`;
-    const wait = await executeTaskSubscriptionTool(f.h.store, task, 'subscribe_event', {
+    const wait = await executeTaskSubscriptionTool(store, task, 'subscribe_event', {
       events: ['workflow_run'], run_id: 7777, timeout_seconds: 1800, release_slot: false, note: 'pre-upgrade wait',
     });
     assert.equal(wait.subscribed, true);
   });
-  assert.deepEqual(await resumeExpiredEventSubscriptions(f.h.store, () => false, nowMs), []);
+  assert.deepEqual(await resumeExpiredEventSubscriptions(store, () => false, nowMs), []);
   await sql`
     INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,thread_key,state,lease,lease_owner,lease_until,next_run_at,error,created_at)
     VALUES
@@ -1111,18 +1116,17 @@ test('migration 0087 retires legacy non-terminal subscription.check rows smoothl
   assert.equal(coreRow.state, 'pending', 'normal dispatch_events must remain untouched by migration 0087');
 
   // Pre-upgrade active event_subscription still wakes deterministically via webhook!
-  const wakeRes = await matchWebhookSubscriptions(f.h.store, '101', 'workflow_run', {
+  const wakeRes = await matchWebhookSubscriptions(store, '101', 'workflow_run', {
     action: 'completed',
-    workflow_run: { id: 7777, name: 'CI', path: '.github/workflows/ci.yml', status: 'completed', conclusion: 'success', head_sha: f.headSha, head_branch: 'main' },
+    workflow_run: { id: 7777, name: 'CI', path: '.github/workflows/ci.yml', status: 'completed', conclusion: 'success', head_sha: 'a'.repeat(40), head_branch: 'main' },
   }, 'del-post-mig', nowMs);
   assert.deepEqual(wakeRes.tasksWoken, ['t-mig-active']);
 
   // 2) EXPLAIN (ANALYZE, FORMAT JSON) index regression test at scale (3,000 rows across 50 repos).
-  const accountId = copyGet(f.h.store, "SELECT account_id FROM repositories WHERE id='101'").account_id;
-  await f.h.store.pg.transaction(async tx => {
+  await store.pg.transaction(async tx => {
     await tx`
       INSERT INTO repositories (id, full_name, owner_id, account_id)
-      SELECT ('repo-' || g), ('fixture/repo-' || g), '10', ${accountId}
+      SELECT ('repo-' || g), ('fixture/repo-' || g), '10', 'a1'
       FROM generate_series(1, 50) AS g
       ON CONFLICT (id) DO NOTHING`;
     await tx`
@@ -1177,7 +1181,7 @@ test('migration 0087 retires legacy non-terminal subscription.check rows smoothl
   );
   // Also prove the index key order `(repository_id, timeout_at, seq)` directly satisfies `ORDER BY timeout_at, seq`
   // without an extra Sort when PostgreSQL chooses an ordered Index Scan over a Bitmap Index Scan.
-  const orderedWebhookNodes = await f.h.store.pg.transaction(async tx => {
+  const orderedWebhookNodes = await store.pg.transaction(async tx => {
     await tx.unsafe('SET LOCAL enable_bitmapscan = off');
     const [row] = await tx.unsafe(`EXPLAIN (ANALYZE, FORMAT JSON) ${webhookQuery}`, ['repo-1', nowMs]);
     const root = Array.isArray(row['QUERY PLAN']) ? row['QUERY PLAN'][0].Plan : JSON.parse(String(row['QUERY PLAN']))[0].Plan;
