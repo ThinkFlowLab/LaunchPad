@@ -10,7 +10,7 @@ import {
   HEX40,
   MAX_BLOB_SCAN_BYTES,
   MAX_TEXT_SCAN_BYTES,
-  dirtyPathPattern,
+  isDirtyPath,
   ZERO40,
   checkedGit,
   hasCommit,
@@ -569,7 +569,7 @@ export async function pushBranchFromWorkspace(params: PushBranchParams): Promise
             continue;
           }
           if (isWorkflowPath(p)) workflowSet.add(p);
-          if (entry.status !== 'D' && p === entry.path && dirtyPathPattern.test(p)) dirtySet.add(p);
+          if (entry.status !== 'D' && p === entry.path && isDirtyPath(p)) dirtySet.add(p);
         }
         if (collectBlobs && entry.status !== 'D' && entry.newSha && entry.newSha !== ZERO40 && entry.newMode !== '160000' && HEX40.test(entry.newSha)) {
           let set = blobPaths.get(entry.newSha);

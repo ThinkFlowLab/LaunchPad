@@ -301,19 +301,39 @@ test('push_bot_branch enforces force_with_lease, stale lease, dirty tree, branch
   assert.ok(secretRefused.issues.some(i => i.includes('Registered secret')), JSON.stringify(secretRefused.issues));
   await runCmd(`git reset --hard ${amendedSha}`);
 
-  // 7. Dirty file (.env.local) refused
+  // 7. Dirty files (.env.local, .env.example.bak, .env.docker.example/secret) refused;
+  // multi-segment .env template files allowed when clean, but still blocked on leaked secrets/keys
   await runCmd("printf 'FOO=bar\\n' > .env.local && git add -f .env.local && git commit -m 'dirty env'");
   const dirtyEnv = await push();
   assert.equal(dirtyEnv.error, 'push_preflight_failed');
   assert.ok(dirtyEnv.issues.some(i => i.includes('.env.local')));
   await runCmd(`git reset --hard ${amendedSha}`);
 
+  await runCmd("printf 'FOO=bar\\n' > .env.example.bak && mkdir -p .env.docker.example && printf 'SECRET=1\\n' > .env.docker.example/secret && git add -f .env.example.bak .env.docker.example/secret && git commit -m 'dirty env variants'");
+  const dirtyEnvVariants = await push();
+  assert.equal(dirtyEnvVariants.error, 'push_preflight_failed');
+  assert.ok(dirtyEnvVariants.issues.some(i => i.includes('.env.example.bak')), JSON.stringify(dirtyEnvVariants.issues));
+  assert.ok(dirtyEnvVariants.issues.some(i => i.includes('.env.docker.example/secret')), JSON.stringify(dirtyEnvVariants.issues));
+  await runCmd(`git reset --hard ${amendedSha}`);
+
+  await runCmd(`printf 'TOKEN=%s%s\\n' '${secretHalfA}' '${secretHalfB}' > .env.docker.example && git add -f .env.docker.example && git commit -m 'secret in env template'`);
+  const leakyTemplate = await push();
+  assert.equal(leakyTemplate.error, 'push_preflight_failed');
+  assert.equal(leakyTemplate.issues.some(i => i.includes('Forbidden or dirty file')), false, JSON.stringify(leakyTemplate.issues));
+  assert.ok(leakyTemplate.issues.some(i => i.includes('Registered secret') && i.includes('.env.docker.example')), JSON.stringify(leakyTemplate.issues));
+  await runCmd(`git reset --hard ${amendedSha}`);
+
+  await runCmd("printf 'PORT=8080\\n' > .env.docker.example && mkdir -p deploy && printf 'APP_ENV=prod\\n' > deploy/.env.prod.template && git add -f .env.docker.example deploy/.env.prod.template && git commit -m 'chore: add env templates'");
+  const allowedTemplates = await push();
+  assert.equal(allowedTemplates.ok, true, JSON.stringify(allowedTemplates));
+  const afterTemplatesSha = allowedTemplates.remote_sha;
+
   // 8. Private key block refused in non-test file, allowed in test fixture file
   await runCmd("printf -- '-----BEGIN RSA PRIVATE KEY-----\\nfake\\n-----END RSA PRIVATE KEY-----\\n' > src_key.txt && git add src_key.txt && git commit -m 'key in src'");
   const keyRefused = await push();
   assert.equal(keyRefused.error, 'push_preflight_failed');
   assert.ok(keyRefused.issues.some(i => i.includes('Private key block')));
-  await runCmd(`git reset --hard ${amendedSha}`);
+  await runCmd(`git reset --hard ${afterTemplatesSha}`);
 
   await runCmd("mkdir -p test && printf -- '-----BEGIN RSA PRIVATE KEY-----\\nfake\\n-----END RSA PRIVATE KEY-----\\n' > test/key.test.mjs && git add test/key.test.mjs && git commit -m 'test fixture key'");
   const fixtureAllowed = await push();

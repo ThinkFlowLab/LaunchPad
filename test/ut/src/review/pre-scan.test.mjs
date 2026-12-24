@@ -109,20 +109,86 @@ test('high-confidence credential shapes are reported for source files but not te
   ]);
 });
 
-test('dirty paths are flagged, while allowed template env files are not', async t => {
+test('dirty paths are flagged, while allowed single- and multi-segment template env files are not', async t => {
   const repo = gitRepo(t, { 'src/app.ts': 'ok\n' });
   const head = repo.commit({
     '.env': 'DEBUG=1\n',
+    '.env.local': 'DEBUG=1\n',
+    '.env.docker': 'DEBUG=1\n',
+    '.env.example.bak': 'DEBUG=1\n',
+    '.env.example.local': 'DEBUG=1\n',
+    '.env..example': 'DEBUG=1\n',
+    'config/.env.docker.example/secret': 'DEBUG=1\n',
     '.env.example': 'DEBUG=1\n',
+    '.env.sample': 'DEBUG=1\n',
+    '.env.template': 'DEBUG=1\n',
+    '.env.docker.example': 'POSTGRES_HOST=db\n',
+    '.env.local.example': 'DEBUG=1\n',
+    'deploy/.env.prod.template': 'APP_ENV=prod\n',
+    'apps/desktop/.env.ci.sample': 'CI=true\n',
     'node_modules/pkg/index.js': 'module.exports = 1;\n',
   });
   const result = await scan(repo, repo.base, head);
   assert.equal(result.status, 'issues');
   assert.deepEqual(result.findings.map(f => [f.rule, f.path]), [
     ['dirty_path', '.env'],
+    ['dirty_path', '.env..example'],
+    ['dirty_path', '.env.docker'],
+    ['dirty_path', '.env.example.bak'],
+    ['dirty_path', '.env.example.local'],
+    ['dirty_path', '.env.local'],
+    ['dirty_path', 'config/.env.docker.example/secret'],
     ['dirty_path', 'node_modules/pkg/index.js'],
   ]);
   assert.deepEqual(result.skipped_files, []);
+
+  // Also test top-level `.env.docker.example/secret` directory bypass in an isolated repo.
+  const dirBypassRepo = gitRepo(t, { 'src/app.ts': 'ok\n' });
+  const dirBypassHead = dirBypassRepo.commit({ '.env.docker.example/secret': 'SECRET=1\n' });
+  const dirBypassResult = await scan(dirBypassRepo, dirBypassRepo.base, dirBypassHead);
+  assert.equal(dirBypassResult.status, 'issues');
+  assert.deepEqual(dirBypassResult.findings.map(f => [f.rule, f.path]), [
+    ['dirty_path', '.env.docker.example/secret'],
+  ]);
+});
+
+test('clean multi-segment .env template files pass pre-scan, while real secrets/keys/conflicts inside them are still blocked', async t => {
+  const secret = 'registered-env-template-secret-value';
+  const token = 'ghp_' + 'd'.repeat(36);
+  const key = '-----BEGIN RSA PRIVATE KEY-----\nMIIBOgIBAAJBAK\n-----END RSA PRIVATE KEY-----\n';
+  const repo = gitRepo(t, { 'src/app.ts': 'ok\n' });
+  const cleanHead = repo.commit({
+    '.env.docker.example': 'DATABASE_URL=postgres://user:changeme@db:5432/app\n',
+    'deploy/.env.prod.template': 'API_BASE_URL=https://example.invalid\n',
+    'apps/desktop/.env.ci.sample': 'NODE_ENV=test\n',
+  });
+  const cleanResult = await scan(repo, repo.base, cleanHead, { needles: [Buffer.from(secret)] });
+  assert.equal(cleanResult.status, 'pass');
+  assert.deepEqual(cleanResult.findings, []);
+  assert.equal(cleanResult.scanned_files, 3);
+
+  const leakyHead = repo.commit({
+    '.env.docker.example': `API_SECRET=${secret}\nGITHUB_TOKEN=${token}\n`,
+    'deploy/.env.prod.template': `${key}<<<<<<< HEAD\nA=1\n=======\nA=2\n>>>>>>> feature\n`,
+  });
+  const leakyResult = await scan(repo, cleanHead, leakyHead, { needles: [Buffer.from(secret)] });
+  assert.equal(leakyResult.status, 'issues');
+  assert.equal(leakyResult.findings.some(f => f.rule === 'dirty_path'), false);
+  assert.deepEqual(leakyResult.findings.map(f => [f.rule, f.path]), [
+    ['registered_credential', '.env.docker.example'],
+    ['conflict_marker', 'deploy/.env.prod.template'],
+    ['private_key', 'deploy/.env.prod.template'],
+  ]);
+
+  // Also verify credential_pattern triggers on an allowed template when no registered needle aborts streaming early.
+  const patternHead = repo.commit({
+    '.env.local.example': `GITHUB_TOKEN=${token}\n`,
+  });
+  const patternResult = await scan(repo, leakyHead, patternHead, { needles: [Buffer.from(secret)] });
+  assert.equal(patternResult.status, 'issues');
+  assert.deepEqual(patternResult.findings.map(f => [f.rule, f.pattern, f.path]), [
+    ['credential_pattern', 'github_token', '.env.local.example'],
+  ]);
 });
 
 test('unresolved conflict markers are flagged and deleted files are not scanned', async t => {

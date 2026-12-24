@@ -5,7 +5,7 @@ import {
   HEX40,
   MAX_BLOB_SCAN_BYTES,
   MAX_TEXT_SCAN_BYTES,
-  dirtyPathPattern,
+  isDirtyPath,
   inspectBlobSizes,
   parseRawDiffZ,
   runGit,
@@ -167,7 +167,7 @@ export async function scanPullRequestChanges(options: {
     }
     if (!safe || entry.status === 'D') continue;
     const entryPath = displayPath(entry.path);
-    if (dirtyPathPattern.test(entry.path)) {
+    if (isDirtyPath(entry.path)) {
       findings.push({
         rule: 'dirty_path',
         severity: 'high',

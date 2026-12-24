@@ -526,6 +526,59 @@ test('isTestFixturePath and deterministicCandidateIssues relax privateKeyBlock o
   assert.equal(checkWorkspaceHeadDrift(baseSha, driftedSha).drifted, true);
   assert.equal(checkWorkspaceHeadDrift(baseSha, driftedSha, { conflictResolved: true }).drifted, false);
   assert.equal(checkWorkspaceHeadDrift(baseSha, driftedSha, { rebased: true }).drifted, false);
+
+  // 4. Multi-segment .env template files pass dirty-path check but still undergo full content scanning;
+  // non-template .env variants and .env* directories remain strictly blocked.
+  const cleanTemplatesCandidate = {
+    claims: {},
+    artifacts: [{
+      kind: 'code',
+      content: {
+        base_branch: 'main',
+        base_sha: baseSha,
+        expected_head_sha: baseSha,
+        head_sha: baseSha,
+        snapshot_files: [],
+        files: [
+          { path: '.env.docker.example', sha: '4'.repeat(40), base64: Buffer.from('PORT=8080\n').toString('base64') },
+          { path: 'deploy/.env.prod.template', sha: '5'.repeat(40), base64: Buffer.from('APP_ENV=prod\n').toString('base64') },
+          { path: 'apps/desktop/.env.ci.sample', sha: '6'.repeat(40), base64: Buffer.from('CI=1\n').toString('base64') },
+        ],
+      },
+    }],
+  };
+  assert.deepEqual(await deterministicCandidateIssues(store, { id: 't1' }, {}, cleanTemplatesCandidate, redactor), []);
+
+  const badEnvCandidate = {
+    claims: {},
+    artifacts: [{
+      kind: 'code',
+      content: {
+        base_branch: 'main',
+        base_sha: baseSha,
+        expected_head_sha: baseSha,
+        head_sha: baseSha,
+        snapshot_files: [],
+        files: [
+          { path: '.env.docker', sha: '7'.repeat(40), base64: Buffer.from('PORT=8080\n').toString('base64') },
+          { path: '.env.example.bak', sha: '8'.repeat(40), base64: Buffer.from('PORT=8080\n').toString('base64') },
+          { path: '.env..example', sha: '9'.repeat(40), base64: Buffer.from('PORT=8080\n').toString('base64') },
+          { path: '.env.docker.example/secret', sha: 'a'.repeat(40), base64: Buffer.from('PORT=8080\n').toString('base64') },
+          { path: '.env.docker.example', sha: 'b'.repeat(40), base64: Buffer.from(`TOKEN=${realSecret}\n`).toString('base64') },
+          { path: 'deploy/.env.prod.template', sha: 'c'.repeat(40), base64: Buffer.from(`${fakePem}<<<<<<< HEAD\nA=1\n=======\nA=2\n>>>>>>> main\n`).toString('base64') },
+        ],
+      },
+    }],
+  };
+  const envIssues = await deterministicCandidateIssues(store, { id: 't1' }, {}, badEnvCandidate, redactor);
+  for (const dirtyPath of ['.env.docker', '.env.example.bak', '.env..example', '.env.docker.example/secret']) {
+    assert.ok(envIssues.some(i => i.includes(`Forbidden or dirty file staged in candidate: ${dirtyPath}`)), `${dirtyPath}: ${JSON.stringify(envIssues)}`);
+  }
+  assert.equal(envIssues.some(i => i.includes('Forbidden or dirty file staged in candidate: .env.docker.example ')), false, JSON.stringify(envIssues));
+  assert.equal(envIssues.some(i => i.includes('Forbidden or dirty file staged in candidate: deploy/.env.prod.template ')), false, JSON.stringify(envIssues));
+  assert.ok(envIssues.some(i => i.includes('Registered secret/credential leaked in .env.docker.example')), JSON.stringify(envIssues));
+  assert.ok(envIssues.some(i => i.includes('Private key block found in deploy/.env.prod.template')), JSON.stringify(envIssues));
+  assert.ok(envIssues.some(i => i.includes('Unresolved Git merge conflict markers found in deploy/.env.prod.template')), JSON.stringify(envIssues));
 });
 
 test('runner workspace_finalize reports actual head_sha and detects git checkout drift', async t => {

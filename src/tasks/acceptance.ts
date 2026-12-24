@@ -14,6 +14,7 @@ import { Workspace } from '../agent/workspace.js';
 import { Redactor, stop } from '../agent/common.js';
 import { TaskRecords, validateVerdict, type Verdict } from './service.js';
 import { randomId } from '../core/security.js';
+import { isDirtyPath } from '../github/git-push.js';
 
 export { acceptanceInstructions as acceptanceSystem } from '../roles/pool.js';
 import { acceptanceInstructions as acceptanceSystem } from '../roles/pool.js';
@@ -108,7 +109,6 @@ export async function skipQa(store: Store, task: Row, candidate: any, method = '
   return verdict;
 }
 
-const dirtyPathPattern = /(?:^|\/)(?:\.env(?:\.(?!example$|sample$|template$)[^/]+)?|\.DS_Store|node_modules|id_(?:rsa|ed25519)|[^/]+\.(?:pem|key))(?:\/|$)/i;
 const binaryPathPattern = /\.(?:zip|tar|gz|tgz|bz2|xz|7z|rar|png|jpe?g|gif|webp|ico|bmp|tiff?|pdf|woff2?|ttf|otf|eot|mp3|mp4|mov|avi|wav|ogg|wasm|so|dylib|dll|exe|bin|class|jar|pyc|pyo|sqlite3?|db|har|hap|hsp)$/i;
 const preflightMaxBytes = 262144;
 const conflictMarker = (text: string) => /^(?:<<<<<<< |>>>>>>> )/m.test(text) && /^=======\r?$/m.test(text);
@@ -116,7 +116,7 @@ const privateKeyBlock = /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/;
 
 /**
  * Whether a repository-relative path is a test/spec file eligible to hold synthetic private key fixtures.
- * Only exempts the generic `privateKeyBlock` text heuristic; `dirtyPathPattern` and `redactor.contains` stay strict.
+ * Only exempts the generic `privateKeyBlock` text heuristic; `isDirtyPath` and `redactor.contains` stay strict.
  */
 export function isTestFixturePath(filePath: string): boolean {
   const normalized = filePath.replace(/\\/g, '/').replace(/^\/+/, '');
@@ -163,7 +163,7 @@ export async function deterministicCandidateIssues(store: Store, task: Row, work
       const changed = (Array.isArray(content.files) ? content.files : []).filter((f: any) => f?.path && baseline.get(String(f.path)) !== f.sha);
       for (const file of changed) {
         const filePath = String(file.path);
-        if (dirtyPathPattern.test(filePath)) {
+        if (isDirtyPath(filePath)) {
           issues.push(`Forbidden or dirty file staged in candidate: ${filePath} (remove .env, private keys, .DS_Store, or node_modules).`);
           continue;
         }

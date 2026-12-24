@@ -7,8 +7,35 @@ export const HEX40 = /^[a-f0-9]{40}$/i;
 export const ZERO40 = '0'.repeat(40);
 export const MAX_BLOB_SCAN_BYTES = 100 * 1024 * 1024; // Matches GitHub's 100 MiB single-file limit
 export const MAX_TEXT_SCAN_BYTES = 2 * 1024 * 1024;
-// Forbidden/dirty repository paths shared by the push gate and the review pre-scan.
-export const dirtyPathPattern = /(?:^|\/)(?:\.env(?:\.(?!example$|sample$|template$)[^/]+)?|\.DS_Store|node_modules|id_(?:rsa|ed25519)|[^/]+\.(?:pem|key))(?:\/|$)/i;
+const DIRTY_SEGMENT_PATTERN = /^(?:\.DS_Store|node_modules|id_(?:rsa|ed25519)|.+\.(?:pem|key))$/i;
+const ENV_SEGMENT_PATTERN = /^\.env(?:\.|$)/i;
+const ALLOWED_ENV_TEMPLATE_PATTERN = /^\.env(?:\.[a-z0-9_-]+)*\.(?:example|sample|template)$/i;
+
+/**
+ * Single authoritative dirty/forbidden repository path predicate shared by the review pre-scan,
+ * the controlled `push_bot_branch` gate, and deterministic candidate acceptance preflight.
+ *
+ * Evaluated per path segment (fail-closed):
+ * - Any segment matching `.DS_Store`, `node_modules`, `id_rsa`, `id_ed25519`, `*.pem`, or `*.key` is dirty.
+ * - Any directory segment matching `.env` or `.env.*` is dirty (e.g. `.env.docker.example/secret`).
+ * - A filename segment matching `.env` or `.env.*` is exempt ONLY when it strictly matches
+ *   `ALLOWED_ENV_TEMPLATE_PATTERN`; exempt template files still undergo full content scanning.
+ */
+export function isDirtyPath(filePath: string): boolean {
+  if (typeof filePath !== 'string' || !filePath) return false;
+  const normalized = filePath.replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!normalized) return false;
+  const segments = normalized.split('/');
+  const lastIndex = segments.length - 1;
+  for (let i = 0; i < segments.length; i++) {
+    const segment = segments[i]!;
+    if (DIRTY_SEGMENT_PATTERN.test(segment)) return true;
+    if (ENV_SEGMENT_PATTERN.test(segment)) {
+      if (i < lastIndex || !ALLOWED_ENV_TEMPLATE_PATTERN.test(segment)) return true;
+    }
+  }
+  return false;
+}
 
 export const pushBotBranchTool = {
   type: 'function',
