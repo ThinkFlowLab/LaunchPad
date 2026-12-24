@@ -305,7 +305,13 @@ test('Agent tokens support updating name, scopes, project_ids, and extending exp
 
   // Expired token reactivation via extend_days works when under active cap, and is blocked when at cap.
   const { token: expToken, record: expRec } = await createAgentToken(store, admin, { name: 'Expired One', scopes: ['read'], expires_in_days: 1 });
-  await seed(store, 'UPDATE agent_api_tokens SET expires_at=? WHERE id=?', Date.now() - 5000, expRec.id);
+  // Expiring this token is setup, not part of the missed-update scenario below: suppress its notification so it cannot
+  // arrive after authReactivated authenticates and bump the token version a second time.
+  await store.pg.transaction(async sql => {
+    await sql`ALTER TABLE agent_api_tokens DISABLE TRIGGER agent_api_tokens_updated`;
+    await sql`UPDATE agent_api_tokens SET expires_at = ${Date.now() - 5000} WHERE id = ${expRec.id}`;
+    await sql`ALTER TABLE agent_api_tokens ENABLE TRIGGER agent_api_tokens_updated`;
+  });
   await assert.rejects(authenticateAgentToken(store, `Bearer ${expToken}`), { status: 401, code: 'invalid_agent_token' });
 
   // Fill remaining active slots up to max_active_per_user (already have 1 active: `record`).
@@ -320,7 +326,14 @@ test('Agent tokens support updating name, scopes, project_ids, and extending exp
 
   // Deleting one active token allows reactivating the expired token via extend_days.
   await revokeAgentToken(store, admin, record.id);
-  const reactivated = await updateAgentToken(store, admin, expRec.id, { extend_days: 14 });
+  // Suppress the reactivation notification likewise: it is a legitimate setup update whose delayed delivery must not
+  // invalidate the fresh actor before the deliberate trigger-disabled update below.
+  const reactivated = await store.pg.transaction(async sql => {
+    await sql`ALTER TABLE agent_api_tokens DISABLE TRIGGER agent_api_tokens_updated`;
+    const result = await updateAgentToken(store, admin, expRec.id, { extend_days: 14 });
+    await sql`ALTER TABLE agent_api_tokens ENABLE TRIGGER agent_api_tokens_updated`;
+    return result;
+  });
   assert.equal(reactivated.record.status, 'active');
   assert.ok(Date.parse(reactivated.record.expires_at) >= Date.now() + 13 * 24 * 3600_000);
   const authReactivated = await authenticateAgentToken(store, `Bearer ${expToken}`);
