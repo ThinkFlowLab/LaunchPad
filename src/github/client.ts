@@ -13,11 +13,63 @@ export { revokeInstallationToken };
 
 type SnapshotTree = {tree:any[],directory_fallback:boolean};
 const treeCache=new WeakMap<object,Map<string,Promise<SnapshotTree>>>();
-function errorDetail(message:unknown,redactor:Redactor,token:string,status:number):string{
-  let detail=typeof message==='string'?message:`GitHub HTTP ${status}`;
-  if(token)detail=detail.replaceAll(token,'[REDACTED]');
-  return redactor.text(detail)
-    .replace(/\s+/g,' ').trim().slice(0,320)||`GitHub HTTP ${status}`;
+const MAX_ERROR_DETAIL_LENGTH = 320;
+const MAX_ERROR_BASE_WITH_ITEMS_LENGTH = 160;
+const MAX_ERROR_ITEMS = 8;
+
+function formatGithubErrorItem(item: unknown): string {
+  if (typeof item === 'string') return item.trim();
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return '';
+  const entry = item as Record<string, unknown>;
+  const fieldText = (key: string) => (typeof entry[key] === 'string' ? entry[key].trim() : '');
+  const resource = fieldText('resource');
+  const field = fieldText('field');
+  const code = fieldText('code');
+  const message = fieldText('message');
+  const target = [resource, field].filter(Boolean).join('.');
+  const reason = message
+    ? (code && code !== 'custom' && !message.toLowerCase().includes(code.toLowerCase()) ? `${message} (${code})` : message)
+    : code;
+  if (target && reason) return `${target}: ${reason}`;
+  return reason || target;
+}
+
+export function errorDetail(error: unknown, redactor: Redactor, token: string, status: number): string {
+  const clean = (raw: string): string => {
+    const withoutToken = token ? raw.replaceAll(token, '[REDACTED]') : raw;
+    return redactor.text(withoutToken).replace(/\s+/g, ' ').trim();
+  };
+  const payload = error && typeof error === 'object' && !Array.isArray(error) ? (error as Record<string, unknown>) : null;
+  const rawMessage = typeof error === 'string' ? error : typeof payload?.message === 'string' ? payload.message : '';
+  const base = rawMessage ? clean(rawMessage) : '';
+  const items: string[] = [];
+  if (Array.isArray(payload?.errors)) {
+    const seen = new Set<string>();
+    for (const rawItem of payload.errors) {
+      const formatted = formatGithubErrorItem(rawItem);
+      if (!formatted) continue;
+      const cleaned = clean(formatted);
+      if (!cleaned || cleaned === base || seen.has(cleaned)) continue;
+      seen.add(cleaned);
+      items.push(cleaned);
+      if (items.length >= MAX_ERROR_ITEMS) break;
+    }
+  }
+  let detail: string;
+  if (base && items.length) {
+    const clippedBase = base.length > MAX_ERROR_BASE_WITH_ITEMS_LENGTH
+      ? `${base.slice(0, MAX_ERROR_BASE_WITH_ITEMS_LENGTH - 1).trimEnd()}…`
+      : base;
+    detail = `${clippedBase} (${items.join('; ')})`;
+  } else {
+    detail = base || items.join('; ');
+  }
+  if (!detail) return `GitHub HTTP ${status}`;
+  detail = clean(detail);
+  if (!detail) return `GitHub HTTP ${status}`;
+  return detail.length > MAX_ERROR_DETAIL_LENGTH
+    ? `${detail.slice(0, MAX_ERROR_DETAIL_LENGTH - 1).trimEnd()}…`
+    : detail;
 }
 // Rule preflight and workspace preparation share the same complete listing for an immutable tree.
 export function repositoryTree(github:Pick<GitHub,'request'|'path'>,sha:string):Promise<SnapshotTree>{
@@ -224,13 +276,13 @@ export class GitHub {
     }
     if (response.status === 404 && allow404) return null;
     if (!response.ok) {
-      const error=await errorBody(response),detail=errorDetail(error?.message,this.redactor,token,response.status);
+      const error=await errorBody(response),detail=errorDetail(error,this.redactor,token,response.status);
       // Ref reads report an empty repository as 409; writes and other conflicts must still fail.
       if(response.status===409&&allowEmptyRepository&&['Git Repository is empty.','Git Repository is empty'].includes(error?.message))return null;
       if(snapshotBlob&&[403,413,422].includes(response.status)){
         // Do not mistake denied permissions or rate limiting for a file-size exclusion.
         if(error?.errors?.some?.((e:any)=>e.code==='too_large')||/\b(?:blob|file)\b.*\btoo large\b/i.test(error?.message||''))
-          return {skipped:true,status:response.status,size:error?.size,message:error?.message?detail:'Blob too large for GitHub API'};
+          return {skipped:true,status:response.status,size:error?.size,message:error?.message?errorDetail(error.message,this.redactor,token,response.status):'Blob too large for GitHub API'};
       }
       const retryAfter=response.headers.get('retry-after'),limited=[403,429].includes(response.status)&&
         (retryAfter!==null||response.headers.get('x-ratelimit-remaining')==='0'||/rate[\s_-]*limit|abuse[\s_-]*(?:detection|detected)/i.test(String(error?.message||'')+' '+String(error?.documentation_url||'')));

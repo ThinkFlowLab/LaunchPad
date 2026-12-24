@@ -22,9 +22,11 @@ export { writesForScope as earlierWrites } from './write-repo.js';
  * An agent names a repository-relative REST route (`POST /issues/12/comments`) and its JSON body, plus a key. Each route has
  * a tier of the write ladder (#1540, see ceiling.ts): the project's capability ceiling and the caller's own tier (its role,
  * its group's binding, the management assistant) must both reach it, checked before anything is sent and again right before
- * sending. The control plane then maps the route to the GitHub resource GitHub's fine-grained permissions use for it (Issues,
- * Pull requests, Contents, Actions), mints a token with exactly that permission for this one call, sends the request,
- * revokes the token and returns the useful part of GitHub's answer. The agent never holds a token that can write.
+ * sending. The control plane then maps the route to the minimal fine-grained GitHub permissions it needs (Issues, Pull
+ * requests, Contents, Actions—with read/write levels per resource, e.g. contents: read for POST /pulls and retargeting
+ * PATCH /pulls/{n} on private repositories, contents: write for update-branch and merge, never Workflows), mints a token
+ * with exactly those permissions for this one call, verifies the minted scope before sending, revokes the token and returns
+ * the useful part of GitHub's answer. The agent never holds a token that can write.
  *
  * - Assistants and groups never open or retarget pull requests, update their branches, dismiss reviews or write branches
  *   directly (projectOnly routes): code changes reach a repository only through a project task. Merging stays theirs on a
@@ -47,6 +49,8 @@ export { writesForScope as earlierWrites } from './write-repo.js';
  */
 
 export type WriteResource = 'issues' | 'pull_requests' | 'contents' | 'actions';
+export type WritePermissionLevel = 'read' | 'write';
+export type WritePermissions = Partial<Record<WriteResource, WritePermissionLevel>>;
 /** The kind of write a route is (new Issues, replies, labels), for callers that decide some routes on their own. */
 export type WriteOperation = 'create' | 'reply' | 'labels';
 export const writeMethods = ['POST', 'PATCH', 'PUT', 'DELETE'] as const;
@@ -94,7 +98,8 @@ export interface WriteContext {
 // projectOnly: never offered to assistants and groups, whose code changes go through project tasks.
 // direct: a direct branch write, which also needs the project's "allow direct branch writes".
 type RouteTier = WriteTier | ((body: Record<string, unknown>) => WriteTier);
-interface Route { methods: string[]; pattern: RegExp; resource: WriteResource | 'shared' | 'comment'; tier: RouteTier; operation?: WriteOperation; human?: 'text' | 'review'; base64?: 'always' | 'encoding'; dispatch?: boolean; merge?: boolean; move?: 'contents' | 'ref' | 'merges'; projectOnly?: boolean | ((body: Record<string, unknown>) => boolean); direct?: boolean }
+type RouteTokenPermissions = WritePermissions | ((body: Record<string, unknown>) => WritePermissions);
+interface Route { methods: string[]; pattern: RegExp; resource: WriteResource | 'shared' | 'comment'; tier: RouteTier; operation?: WriteOperation; human?: 'text' | 'review'; base64?: 'always' | 'encoding'; dispatch?: boolean; merge?: boolean; move?: 'contents' | 'ref' | 'merges'; projectOnly?: boolean | ((body: Record<string, unknown>) => boolean); direct?: boolean; tokenPermissions?: RouteTokenPermissions }
 const n = '([1-9]\\d{0,9})', segment = '[^/]+';
 const route = (methods: string, path: string, resource: Route['resource'], tier: RouteTier, extra: Partial<Route> = {}): Route =>
   ({ methods: methods.split('|'), pattern: new RegExp('^' + path + '$'), resource, tier, ...extra });
@@ -115,9 +120,11 @@ const routes: Route[] = [
   route('PUT|DELETE', `/issues/${n}/lock`, 'shared', 'issue'),
   route('POST', '/labels', 'issues', 'issue'), route('PATCH|DELETE', `/labels/${segment}`, 'issues', 'issue'),
   route('POST', '/milestones', 'issues', 'issue'), route('PATCH|DELETE', `/milestones/${n}`, 'issues', 'issue'),
-  // Pull requests.
-  route('POST', '/pulls', 'pull_requests', 'develop', { operation: 'create', human: 'text', projectOnly: true }),
-  route('PATCH', `/pulls/${n}`, 'pull_requests', body => retargets(body) ? 'develop' : 'issue', { human: 'text', projectOnly: retargets }),
+  // Pull requests. Private repositories require contents: read to validate head/base refs on POST /pulls (without it GitHub
+  // returns 422 "not all refs are readable"); retargeting PATCH /pulls/{n} with base takes the same minimal contents: read,
+  // while updating a PR branch merges base into head and requires contents: write.
+  route('POST', '/pulls', 'pull_requests', 'develop', { operation: 'create', human: 'text', projectOnly: true, tokenPermissions: { pull_requests: 'write', contents: 'read' } }),
+  route('PATCH', `/pulls/${n}`, 'pull_requests', body => retargets(body) ? 'develop' : 'issue', { human: 'text', projectOnly: retargets, tokenPermissions: body => retargets(body) ? { pull_requests: 'write', contents: 'read' } : { pull_requests: 'write' } }),
   route('POST', `/pulls/${n}/reviews`, 'pull_requests', 'comment', { operation: 'reply', human: 'review' }),
   route('PUT', `/pulls/${n}/reviews/${n}`, 'pull_requests', 'comment', { operation: 'reply', human: 'text' }),
   route('POST', `/pulls/${n}/reviews/${n}/events`, 'pull_requests', 'comment', { operation: 'reply', human: 'text' }),
@@ -127,13 +134,13 @@ const routes: Route[] = [
   route('PATCH', `/pulls/comments/${n}`, 'pull_requests', 'comment', { operation: 'reply', human: 'text' }),
   route('DELETE', `/pulls/comments/${n}`, 'pull_requests', 'comment', { operation: 'reply' }),
   route('POST|DELETE', `/pulls/${n}/requested_reviewers`, 'pull_requests', 'issue'),
-  route('PUT', `/pulls/${n}/update-branch`, 'pull_requests', 'develop', { projectOnly: true }),
+  route('PUT', `/pulls/${n}/update-branch`, 'pull_requests', 'develop', { projectOnly: true, tokenPermissions: { pull_requests: 'write', contents: 'write' } }),
   // Contents: files, Git objects and refs, merges. Merging a pull request is a Contents write on GitHub; its token also
   // takes Pull requests write, which its merge queue needs (#1170).
   route('PUT', '/contents/.+', 'contents', 'merge', { base64: 'always', move: 'contents', ...branchWrite }), route('DELETE', '/contents/.+', 'contents', 'merge', { move: 'contents', ...branchWrite }),
   route('POST', '/git/blobs', 'contents', 'merge', { base64: 'encoding', ...branchWrite }), route('POST', '/git/(?:trees|commits|tags|refs)', 'contents', 'merge', branchWrite),
   route('PATCH|DELETE', '/git/refs/.+', 'contents', 'merge', { move: 'ref', ...branchWrite }),
-  route('PUT', `/pulls/${n}/merge`, 'contents', 'merge', { merge: true }), route('POST', '/merges', 'contents', 'merge', { move: 'merges', ...branchWrite }),
+  route('PUT', `/pulls/${n}/merge`, 'contents', 'merge', { merge: true, tokenPermissions: { contents: 'write', pull_requests: 'write' } }), route('POST', '/merges', 'contents', 'merge', { move: 'merges', ...branchWrite }),
   // Actions: start a workflow by its file name or id (#1072), or rerun/cancel workflow runs and jobs (#1168). A rerun
   // repeats what already ran; starting or cancelling one changes what runs.
   route('POST', `/actions/workflows/${segment}/dispatches`, 'actions', 'develop', { dispatch: true }),
@@ -149,6 +156,33 @@ const bodyOf = (body: unknown): Record<string, unknown> => body && typeof body =
 export const routeTier = (entry: Route, body: unknown): WriteTier => typeof entry.tier === 'function' ? entry.tier(bodyOf(body)) : entry.tier;
 /** Whether a write is one assistants and groups are never offered. */
 export const projectOnlyRoute = (entry: Route, body: unknown): boolean => typeof entry.projectOnly === 'function' ? entry.projectOnly(bodyOf(body)) : !!entry.projectOnly;
+/** The minimal GitHub installation token permissions a route needs (excluding implicit metadata: 'read'). */
+export const routeTokenPermissions = (entry: Route, body: unknown, resolvedResource?: WriteResource): WritePermissions => {
+  if (entry.tokenPermissions) {
+    return typeof entry.tokenPermissions === 'function' ? entry.tokenPermissions(bodyOf(body)) : { ...entry.tokenPermissions };
+  }
+  const resource = resolvedResource ?? (entry.resource === 'shared' || entry.resource === 'comment' ? undefined : entry.resource);
+  return resource ? { [resource]: 'write' } : {};
+};
+/** Verifies GitHub minted an installation token matching the requested permissions exactly (allowing metadata: 'read'). */
+export function writeTokenScopeValid(granted: Record<string, string>, wanted: WritePermissions): boolean {
+  const expected = Object.entries(wanted).filter(
+    (entry): entry is [WriteResource, WritePermissionLevel] => entry[1] === 'read' || entry[1] === 'write',
+  );
+  if (!expected.length) return false;
+  const expectedMap = new Map<string, WritePermissionLevel>(expected);
+  for (const [name, level] of Object.entries(granted)) {
+    if (name === 'metadata') {
+      if (level !== 'read') return false;
+      continue;
+    }
+    if (expectedMap.get(name) !== level) return false;
+  }
+  for (const [name, level] of expectedMap) {
+    if (granted[name] !== level) return false;
+  }
+  return true;
+}
 
 const fn = (name: string, description: string, properties: any, required: string[]) => ({ type: 'function', function: { name, description, parameters: { type: 'object', properties, required, additionalProperties: false } } });
 const taskMediaGuidance = 'By default, attach workspace screenshots or recordings via platform-hosted media: pass the top-level media array parameter (sibling to body, never body.media) with repository-relative paths and reference them in body.body with ![Screenshot](workspace:path) or [Recording](workspace:path), for example {"method":"POST","path":"/issues/12/comments","key":"...","body":{"body":"![Screenshot](workspace:.tmp/shot.png)"},"media":[".tmp/shot.png"]}. If a maintainer explicitly requests storing media elsewhere (such as inside the repository or another location), follow their request; if reviewers disagree, weigh repository conventions and explain clearly.';
@@ -462,8 +496,6 @@ export async function githubWrite(context: WriteContext, args: unknown): Promise
   if (!permitted.length) return belowTier();
   const directRefusal = await directlyRefused();
   if (directRefusal) return directRefusal;
-  // A merge's token also takes Pull requests write (#1170): GitHub's merge queue is a pull request operation.
-  const writing: WriteResource[] = entry.merge ? ['contents', 'pull_requests'] : [];
   const policyRefusal = (policy: AutoMergePolicy, own: boolean, number: number, reason: string) => refuse('auto_merge_not_allowed',
     `This project's auto-merge policy is ${policy}${policy === 'non_bot_only' ? ` and #${number} is the bot's own pull request` : ''}, so merging it needs a maintainer's explicit request for it. ${reason} Nothing was sent.`,
     { policy, bot_pull_request: own });
@@ -556,11 +588,14 @@ export async function githubWrite(context: WriteContext, args: unknown): Promise
         moving = { branch, request: checked.source };
       } else if (branch === reader.defaultBranch) moving = { branch, request: null };
     }
-    // Exactly the needed resources: GitHub refuses the token for anything else.
-    const wanted = writing.length ? writing : [resource];
-    const github = await client(Object.fromEntries(wanted.map(name => [name, 'write'])));
-    if (github.expiresAt && Object.entries(github.permissions).some(([name, level]) => name !== 'metadata' && !(wanted as string[]).includes(name) || (wanted as string[]).includes(name) && level !== 'write'))
-      return await refuse('github_write_token_scope_invalid', 'GitHub returned a token with other permissions than the one write requested; nothing was sent.');
+    // Exactly the needed resources and levels: GitHub refuses the token for anything else.
+    const wanted = routeTokenPermissions(entry, input.body, resource);
+    const requestedPermissions = Object.fromEntries(
+      Object.entries(wanted).filter((item): item is [WriteResource, WritePermissionLevel] => item[1] === 'read' || item[1] === 'write'),
+    );
+    const github = await client(requestedPermissions);
+    if ((github.isAppInstallation || github.expiresAt) && !writeTokenScopeValid(github.permissions, wanted))
+      return await refuse('github_write_token_scope_invalid', 'GitHub returned a token with other permissions than requested for this write; nothing was sent.');
     let collectedMedia: StoredMedia[] | undefined;
     if (mediaPlan?.paths.length) {
       try { collectedMedia = await context.collectMedia!(mediaPlan.paths); }

@@ -70,6 +70,15 @@ test('GitHub server errors name the request, status and GitHub request ID',async
       detail:'GitHub 请求 GET /repos/octo/repo/issues/12/comments 返回 HTTP 502'},
     {method:'POST',status:422,body:{message:'Validation Failed'},headers:{'X-GitHub-Request-Id':id},code:'github_http_422',state:'failed',
       detail:'GitHub 请求 POST /repos/octo/repo/issues/12/comments 返回 HTTP 422：Validation Failed'},
+    {method:'POST',status:422,body:{message:'Validation Failed',errors:[{resource:'PullRequest',field:'head',code:'invalid'},{resource:'PullRequest',code:'custom',message:'not all refs are readable'}]},
+      headers:{'X-GitHub-Request-Id':id},code:'github_http_422',state:'failed',
+      detail:'GitHub 请求 POST /repos/octo/repo/issues/12/comments 返回 HTTP 422：Validation Failed (PullRequest.head: invalid; PullRequest: not all refs are readable)'},
+    {method:'POST',status:422,body:{message:'Validation Failed',errors:['A pull request already exists for octo:bot/issue-1.']},
+      headers:{'X-GitHub-Request-Id':id},code:'github_http_422',state:'failed',
+      detail:'GitHub 请求 POST /repos/octo/repo/issues/12/comments 返回 HTTP 422：Validation Failed (A pull request already exists for octo:bot/issue-1.)'},
+    {method:'POST',status:422,body:{message:'Validation Failed',errors:[{resource:'PullRequest',code:'custom',message:'leaked ghs_fixture secret'}]},
+      headers:{'X-GitHub-Request-Id':id},code:'github_http_422',state:'failed',
+      detail:'GitHub 请求 POST /repos/octo/repo/issues/12/comments 返回 HTTP 422：Validation Failed (PullRequest: leaked [REDACTED] secret)'},
   ];
   for(const item of cases){reply=item;await assert.rejects(github.request(item.method,github.path('/issues/12/comments'),item.method==='POST'?{body:'x'}:undefined),error=>{
     assert.deepEqual([error.code,error.state,error.detail],[item.code,item.state||'retry_wait',item.detail]);return true;

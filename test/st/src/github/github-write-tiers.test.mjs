@@ -2,8 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
+import { generateKeyPairSync, randomBytes } from 'node:crypto';
 import { openStore, seed } from '../../../fixtures/store.mjs';
-import { Redactor } from '../../../../dist/agent/common.js';
+import { blobSha, Redactor, sha } from '../../../../dist/agent/common.js';
 import { githubWrite, writeRoute, routeTier, projectOnlyRoute } from '../../../../dist/github/write.js';
 import { ceilingLevels } from '../../../../dist/projects/ceiling.js';
 import { sourceRefusal } from '../../../../dist/tasks/grants.js';
@@ -202,4 +203,151 @@ test('a source must reach each task write\'s tier, pull requests included (repla
     assert.deepEqual([refused.code, refused.needed, refused.tier], ['task_external_write_forbidden', needed, below(needed)], write);
     assert.match(refused.message, new RegExp(`需要「`), write);
   }
+});
+
+async function appTokenFixture(t, options = {}) {
+  const store = await openStore(':memory:', Buffer.alloc(32, 11)); t.after(() => store.close());
+  const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','github_app','123',?,'now')", store.secrets.seal({ private_key: privateKey }, 'account:a'));
+  await seed(store, "INSERT INTO repositories VALUES('r','fixture/r','10','a')");
+  await seed(store, "INSERT INTO policies(repository_id,enabled,capability_ceiling,auto_merge_policy,direct_branch_writes) VALUES('r',1,'merge','allow_all',1)");
+  const installationPermissions = options.installationPermissions ?? { contents: 'write', pull_requests: 'write', issues: 'write', actions: 'write', workflows: 'write', metadata: 'read' };
+  let tokenOverride = options.tokenOverride ?? null;
+  let postPullsHandler = options.postPullsHandler ?? null;
+  const minted = [], revoked = [], writes = [];
+  const server = createServer(async (req, res) => {
+    let raw = ''; for await (const chunk of req) raw += chunk;
+    const path = new URL(req.url, 'http://fixture').pathname;
+    const body = raw ? JSON.parse(raw) : null;
+    const send = (value, status = 200) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(value)); };
+    if (path === '/repos/fixture/r/installation') return send({ id: 55, account: { id: 10 }, permissions: installationPermissions });
+    if (path === '/app/installations/55/access_tokens' && req.method === 'POST') {
+      const requested = body?.permissions ?? {};
+      const granted = tokenOverride ? tokenOverride(requested) : { ...requested };
+      const token = 'ghs_' + randomBytes(12).toString('hex');
+      minted.push({ requested, granted, token });
+      return send({ token, expires_at: new Date(Date.now() + 3600_000).toISOString(), permissions: granted }, 201);
+    }
+    if (path === '/installation/token' && req.method === 'DELETE') {
+      revoked.push(String(req.headers.authorization || '').replace(/^Bearer\s+/i, ''));
+      res.writeHead(204); return res.end();
+    }
+    if (path === '/app') return send({ slug: 'fixture-bot' });
+    if (path === '/users/fixture-bot%5Bbot%5D') return send({ id: 901, login: 'fixture-bot[bot]' });
+    if (path === '/repositories/r') return send({ id: 'r', owner: { id: '10' }, full_name: 'fixture/r', default_branch: 'main' });
+    if (req.method === 'GET' && path === '/repos/fixture/r/pulls/7') return send({ number: 7, node_id: 'PR_7', html_url: 'https://github.com/fixture/r/pull/7', state: 'open', user: { id: 501, login: 'maintainer', type: 'User' }, head: { sha: 'a'.repeat(40) }, base: { ref: 'main' } });
+    if (req.method === 'GET' && path === '/repos/fixture/r/pulls/7/files') return send([{ filename: 'src/a.ts', status: 'modified' }]);
+    if (req.method === 'GET' && path === '/repos/fixture/r/rules/branches/main') return send([]);
+    if (req.method === 'GET' && path === '/repos/fixture/r/branches/main') return send({ name: 'main', protected: false });
+    if (req.method !== 'GET' && path.startsWith('/repos/fixture/r/')) {
+      writes.push({ method: req.method, path, body });
+      if (req.method === 'POST' && path === '/repos/fixture/r/pulls' && postPullsHandler) {
+        return postPullsHandler(body, send);
+      }
+      if (req.method === 'PUT' && path === '/repos/fixture/r/pulls/7/update-branch') return send({ message: 'Updating pull request branch.' }, 202);
+      if (req.method === 'PUT' && path === '/repos/fixture/r/pulls/7/merge') return send({ sha: 'b'.repeat(40), merged: true, message: 'Merged' }, 200);
+      return send({ id: 1, number: 7, html_url: 'https://github.com/fixture/r/pull/7', body: body?.body }, req.method === 'POST' ? 201 : 200);
+    }
+    return send({ message: 'Not Found' }, 404);
+  });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
+  const repository = copyGet(store, "SELECT * FROM repositories WHERE id='r'");
+  let calls = 0;
+  const write = (args, extra = {}) => githubWrite({
+    store,
+    repository,
+    redactor: new Redactor(),
+    guard: async () => {},
+    apiUrl: 'http://127.0.0.1:' + server.address().port,
+    scope: 'app-token:' + (++calls),
+    actor: manager,
+    tier: () => 'merge',
+    ...extra,
+  }, { key: 'k', ...args });
+  return {
+    store,
+    write,
+    minted,
+    revoked,
+    writes,
+    setTokenOverride: fn => { tokenOverride = fn; },
+    setPostPullsHandler: fn => { postPullsHandler = fn; },
+  };
+}
+
+test('github_write mints minimal per-route read/write GitHub App tokens across PR routes and works with hosted media', async t => {
+  const f = await appTokenFixture(t);
+  await f.store.settings.set('onboarding.public', { origin: 'https://files.example.test' });
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aAZkAAAAASUVORK5CYII=', 'base64');
+
+  const matrix = [
+    ['POST', '/pulls', { title: 'Private PR', head: 'bot/issue-330', base: 'main', body: 'Fixes #330' }, { pull_requests: 'write', contents: 'read', metadata: 'read' }],
+    ['PATCH', '/pulls/7', { title: 'Retitled', body: 'Updated body' }, { pull_requests: 'write', metadata: 'read' }],
+    ['PATCH', '/pulls/7', { base: 'release' }, { pull_requests: 'write', contents: 'read', metadata: 'read' }],
+    ['PUT', '/pulls/7/update-branch', {}, { pull_requests: 'write', contents: 'write', metadata: 'read' }],
+    ['PUT', '/pulls/7/merge', { merge_method: 'rebase' }, { contents: 'write', pull_requests: 'write', metadata: 'read' }],
+    ['POST', '/issues', { title: 'New issue', body: 'desc' }, { issues: 'write', metadata: 'read' }],
+    ['POST', '/pulls/7/reviews', { event: 'COMMENT', body: 'looks good' }, { pull_requests: 'write', metadata: 'read' }],
+    ['POST', '/git/refs', { ref: 'refs/heads/feature', sha: 'a'.repeat(40) }, { contents: 'write', metadata: 'read' }],
+    ['POST', '/actions/runs/99/rerun', undefined, { actions: 'write', metadata: 'read' }],
+  ];
+
+  for (const [method, path, body, expectedPermissions] of matrix) {
+    const before = f.minted.length;
+    const result = await f.write({ method, path, ...(body === undefined ? {} : { body }) });
+    assert.equal(result.error, undefined, `${method} ${path}: ${JSON.stringify(result)}`);
+    const writeMint = f.minted.slice(before).at(-1);
+    assert.deepEqual(writeMint.requested, expectedPermissions, `${method} ${path}`);
+    assert.equal(Object.hasOwn(writeMint.requested, 'workflows'), false, `${method} ${path} must never ask for workflows`);
+  }
+
+  // POST /pulls with hosted media succeeds using the narrow { pull_requests: 'write', contents: 'read' } token.
+  const mediaBefore = f.minted.length;
+  const mediaPr = await f.write(
+    { method: 'POST', path: '/pulls', body: { title: 'PR with shot', head: 'bot/shot', base: 'main', body: '![Shot](workspace:.tmp/shot.png)' }, media: ['.tmp/shot.png'] },
+    {
+      collectMedia: async paths => {
+        assert.deepEqual(paths, ['.tmp/shot.png']);
+        return [{ source: '.tmp/shot.png', path: `${sha(png)}.png`, blob: blobSha(png), content: await f.store.trajectories.putBlob(png.toString('base64'), 'r') }];
+      },
+    },
+  );
+  assert.equal(mediaPr.error, undefined, JSON.stringify(mediaPr));
+  assert.deepEqual(f.minted.slice(mediaBefore).at(-1).requested, { pull_requests: 'write', contents: 'read', metadata: 'read' });
+  assert.match(f.writes.at(-1).body.body, /https:\/\/files\.example\.test\/pr-media\/[a-f0-9]{64}/);
+  assert.equal(f.revoked.length, f.minted.length, 'every minted installation token must be revoked');
+});
+
+test('github_write rejects mismatched, escalated, downgraded, missing or extra minted token scopes before sending', async t => {
+  const f = await appTokenFixture(t);
+  const badCases = [
+    ['escalated contents:write on POST /pulls', { method: 'POST', path: '/pulls', body: { title: 'PR', head: 'bot/x', base: 'main' } }, () => ({ pull_requests: 'write', contents: 'write', metadata: 'read' })],
+    ['downgraded pull_requests:read on POST /pulls', { method: 'POST', path: '/pulls', body: { title: 'PR', head: 'bot/x', base: 'main' } }, () => ({ pull_requests: 'read', contents: 'read', metadata: 'read' })],
+    ['missing contents on POST /pulls', { method: 'POST', path: '/pulls', body: { title: 'PR', head: 'bot/x', base: 'main' } }, () => ({ pull_requests: 'write', metadata: 'read' })],
+    ['downgraded contents:read on update-branch', { method: 'PUT', path: '/pulls/7/update-branch', body: {} }, () => ({ pull_requests: 'write', contents: 'read', metadata: 'read' })],
+    ['extra contents:read on title-only PATCH /pulls/7', { method: 'PATCH', path: '/pulls/7', body: { title: 'Only title' } }, () => ({ pull_requests: 'write', contents: 'read', metadata: 'read' })],
+    ['extra workflows:write on POST /pulls', { method: 'POST', path: '/pulls', body: { title: 'PR', head: 'bot/x', base: 'main' } }, () => ({ pull_requests: 'write', contents: 'read', workflows: 'write', metadata: 'read' })],
+    ['escalated metadata:write on POST /pulls', { method: 'POST', path: '/pulls', body: { title: 'PR', head: 'bot/x', base: 'main' } }, () => ({ pull_requests: 'write', contents: 'read', metadata: 'write' })],
+  ];
+
+  for (const [label, args, override] of badCases) {
+    f.setTokenOverride(override);
+    const writesBefore = f.writes.length;
+    const result = await f.write(args);
+    assert.equal(result.error, 'github_write_token_scope_invalid', label);
+    assert.equal(f.writes.length, writesBefore, `${label}: nothing may be sent with an invalid token`);
+  }
+  assert.equal(f.revoked.length, f.minted.length, 'rejected tokens must still be revoked');
+});
+
+test('github_write surfaces GitHub 422 errors[] details to the caller', async t => {
+  const f = await appTokenFixture(t);
+  f.setPostPullsHandler((_body, send) => send({
+    message: 'Validation Failed',
+    errors: [{ resource: 'PullRequest', code: 'custom', message: 'not all refs are readable' }],
+  }, 422));
+  const result = await f.write({ method: 'POST', path: '/pulls', body: { title: 'PR', head: 'bot/x', base: 'main' } });
+  assert.equal(result.error, 'github_http_422');
+  assert.match(result.detail, /Validation Failed \(PullRequest: not all refs are readable\)/);
 });
