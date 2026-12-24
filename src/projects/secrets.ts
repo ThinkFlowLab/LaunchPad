@@ -98,8 +98,9 @@ export function projectSecretsConsolePath(repositoryId: string): string {
 }
 
 // The environments and variables live in PostgreSQL (design/postgresql W9a) and every write goes there (`writeSecrets`).
-// The readers below, the task's secret resolution and the credential redactor read their SQLite copies synchronously
-// (src/storage/repo/project-configuration-sqlite.ts), which follow each write before its transaction returns.
+// The readers below and the task's secret resolution read them in PostgreSQL snapshots (`readSecrets`); the credential
+// redactor reads the in-memory credential view (`src/core/credential-view.ts`), which follows each write before its
+// transaction returns.
 
 export function validateSecretEnvironmentName(value: unknown, field = 'name'): string {
   if (typeof value !== 'string') return fail(400, 'invalid_secret_env_name', field);

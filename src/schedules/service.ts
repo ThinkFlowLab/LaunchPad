@@ -426,7 +426,7 @@ export class ScheduleService {
   }
   /**
    * A registration whose plan says actor_id "auto" for a project without a service identity creates it first, as the
-   * console's schedule panel does (#851), in PostgreSQL before the registration's SQLite transaction. A registration that
+   * console's schedule panel does (#851), in its own PostgreSQL transaction before the registration transaction. A registration that
    * then fails leaves the identity for the next one.
    */
   private async prepareIdentities(actor: ActorContext, command: ManagementCommand, key: string): Promise<void> {

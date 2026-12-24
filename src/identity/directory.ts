@@ -300,8 +300,8 @@ export class IdentityDirectory implements IdentityView {
   get revision(): number { this.refreshes.check(); return this.loads; }
 
   /**
-   * Runs `fn` (synchronous: a preview inside an SQLite transaction that is rolled back) with the rows `rehearse` adds
-   * visible to authorization, as if they had been written; they are gone once `fn` returns.
+   * Runs `fn` (synchronous: a preview over a copy of the in-memory directory) with the rows `rehearse` adds visible to
+   * authorization, as if they had been written; they are gone once `fn` returns.
    */
   rehearsing<T>(fn: () => T): T {
     const previous = this.rehearsal;

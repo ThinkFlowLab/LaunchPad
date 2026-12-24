@@ -295,7 +295,7 @@ async function storeEvent(store: Store, input: EventInput, continues: boolean, p
   return store.pg.transaction(async sql => {
     await lockDispatchKeys(sql, { thread_key: computedThreadKey, repository_id: input.repositoryId, object_type: eventObjectType, object_number: eventObjectNumber });
     if ((await sql`SELECT 1 FROM dispatch_events WHERE event_key=${input.key}`).length) return null;
-    // New events own their payload even after SQLite expires the delivery archive. Existing references remain readable.
+    // New events own their payload even after retention expires the delivery archive. Existing references remain readable.
     const stored = await storeDispatchPayloads(store, input.repositoryId, null, options, input.merge ?? null);
     const [event] = await sql`INSERT INTO dispatch_events
       (id,repository_id,event_key,type,source,object_type,object_number,delivery_id,summary,facts,options,merge,thread_key,created_at)

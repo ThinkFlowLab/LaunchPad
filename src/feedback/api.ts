@@ -35,7 +35,7 @@ function parseNonNegativeInt(raw: string | null, fallback: number, max: number):
 
 /**
  * Super-admin-only HTTP API for the platform Feedback Box.
- * Every endpoint enforces `superAdmin(user)` before touching SQLite or payload files.
+ * Every endpoint enforces `superAdmin(user)` before touching PostgreSQL or payload files.
  */
 export async function feedbackApi(
   store: Store,

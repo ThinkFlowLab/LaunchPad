@@ -30,7 +30,7 @@ function probeProtocol(store: Store, body: Json, model: { id?: string; api_url: 
   return { interface_type: protocol.interface_type, auth_header };
 }
 
-// The copy's columns of a model, in its old SQLite shape.
+// A model's columns, in its old SQLite shape.
 const modelColumns = (sql: Queryable) => sql`m.id, m.repository_id, m.provider_name, m.api_url, m.model_name, m.api_key, m.version, m.updated_at, m.restricted`;
 /** The console's view of each model; their catalog overrides and manual prices in two reads for the whole list. */
 async function publicModels(store: Store, rows: readonly Row[]): Promise<Json[]> {
@@ -117,7 +117,7 @@ function modelNames(value: unknown, required = false): string[] {
   return names;
 }
 // A model added to a provider takes the provider's interface; auth_header has no form and follows the model it copies.
-// Models are written in PostgreSQL (src/models/repo.ts); a response shows the SQLite copy, which follows once the write commits.
+// Models are written in PostgreSQL (src/models/repo.ts); a response reads them back in their old SQLite row shape, and the catalog view follows once the write commits.
 async function createModel(store: Store, repo: string | null, endpoint: string, key: string, name: string, provider: string | null,
   protocol: { interface_type: ModelInterfaceType | null; auth_header?: string | null }): Promise<string> {
   const sql = store.pg.sql, id = randomId();

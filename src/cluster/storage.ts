@@ -1079,7 +1079,7 @@ export class ClusterStore {
     }
 
     // claimQueuedTask takes the project's lock in PostgreSQL and checks the binding while holding it. Counting the claims
-    // (in PostgreSQL) and marking the binding as rebinding (in SQLite) under the same lock lets no claim slip in between.
+    // (in PostgreSQL) and marking the binding as rebinding (in PostgreSQL) under the same lock lets no claim slip in between.
     return this.store.pg.transaction(async sql => {
       await sql`SELECT pg_advisory_xact_lock(hashtextextended(${'project:' + repositoryId},0))`;
       const runningTasks = Number((await sql`SELECT count(*)::int AS n FROM task_claims WHERE repository_id=${repositoryId}`)[0]!.n);

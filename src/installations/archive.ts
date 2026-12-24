@@ -67,7 +67,7 @@ export function isInstallationControlEvent(event: string): boolean {
 
 /**
  * Archives a signed installation event of a GitHub App account and applies what it revokes, in one PostgreSQL
- * transaction, before the delivery's own SQLite transaction; no network work occurs here. A delivery is archived once
+ * transaction, before the delivery's own transaction; no network work occurs here. A delivery is archived once
  * per App, whichever of its accounts received it: 'duplicate' when it was before, 'ignored' when it is not one to archive.
  */
 export async function archiveInstallationEvent(store: Store, accountId: string, endpointId: string, deliveryId: string,

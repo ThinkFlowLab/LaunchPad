@@ -61,8 +61,8 @@ export const publicTaskSelect = (sql: Queryable, all = false) => sql`${all ? sql
   jsonb_build_array(t.input#>'{target,type}',t.input#>'{target,number}',t.input#>'{target,ref}')::text AS target_meta`;
 
 /**
- * The detail of each task's newest fault log of the code it reports, by task id. Logs live in PostgreSQL, so the SQLite
- * reads of the task list and detail leave `error_detail` out and the caller adds it with this.
+ * The detail of each task's newest fault log of the code it reports, by task id. Logs live in PostgreSQL, so the task
+ * list and detail reads leave `error_detail` out and the caller adds it with this.
  */
 export async function faultDetails(store: Store, tasks: readonly Record<string, any>[]): Promise<Map<string, string>> {
   const faulted = tasks.filter(task => task.error_code);

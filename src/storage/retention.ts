@@ -124,7 +124,7 @@ const skippedLimit = 10_000;
 /**
  * The daily cleanup: shortly after start, then once a day. It pushes the manager window when the manager reports
  * another, expires trajectory files and webhook payloads past their windows, and records what it removed and freed
- * in settings.retention_cleanup. SQLite cleanup yields between transactions so requests and shutdown can proceed.
+ * in settings.retention_cleanup. Cleanup yields between transactions so requests and shutdown can proceed.
  * One file or row that cannot be handled is counted with its error
  * and left for a later pass; it never stops the rest. stop() waits for a pass in progress, which ends at its next step.
  * The task workspace rules apply in the hourly workspace sweep.
@@ -435,7 +435,7 @@ export class RetentionCleanup {
       try { st = statSync(dir); } catch (error) { removed.failed++; this.failure(`browser-evidence ${name}`, error); continue; }
       if (!st.isDirectory()) continue;
       processed++;
-      // From PostgreSQL rather than the SQLite copy, which may not have a task created a moment ago: its directory is no orphan.
+      // From PostgreSQL rather than the retired SQLite copy, which could miss a task created a moment ago: its directory is no orphan.
       const row = oldRows(await this.store.pg.sql`SELECT id,repository_id,status,updated_at FROM tasks WHERE id=${name}`)[0] as { id: string; repository_id: string; status: string; updated_at: string } | undefined;
       let drop = !row;
       if (row && ended.includes(row.status)) {
@@ -563,7 +563,7 @@ export class RetentionCleanup {
   // file (#1403) loses the file once the row no longer points to it, after the transaction committed. A delivery an
   // external executor has not been sent yet, or the inbox has not processed yet, keeps its body until then: its id is
   // kept (deliveries_skipped) and looked at again at the start of each pass. The rows are PostgreSQL's (W5); where the
-  // cleanup stands stays in the SQLite settings, written after each batch committed.
+  // cleanup stands stays in settings, written after each batch committed.
   private async deliveries(days: number | null): Promise<Removed> {
     const removed: Removed = { count: 0, bytes: 0, failed: 0 };
     if (days === null) return removed;

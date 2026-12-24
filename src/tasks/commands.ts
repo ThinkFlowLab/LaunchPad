@@ -395,7 +395,7 @@ export class TaskCommands {
       // The source's ceiling, now that the origin exists: a PR also needs an executor that can change code.
       if(writes.includes('pull_request')){const refusal=await pullRequestRefusal(this.store,created);if(refusal)fail(403,refusal.code,'writes',{write:'pull_request',...refusal});}
       await assertGrantable(this.store,repositoryId,writes.filter(write=>write!=='pull_request'),await sourceTiers(this.store,created));
-      // Audited last: the audit is an SQLite row, written at once, and the checks above may still roll the task back.
+      // Audited last: the audit is a PostgreSQL row, written at once, and the checks above may still roll the task back.
       await auditTask(this.store,user.id,'task.create',id,repositoryId);
       });await this.hooks.tick?.();return {id};
     }

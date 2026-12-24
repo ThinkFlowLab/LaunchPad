@@ -123,7 +123,7 @@ export class ChannelService {
   readonly cards: ChannelInteractiveCards;
   private readonly business = new Map<string,Promise<void>>();
   private readonly taskResultRuns = new Map<number,Promise<void>>();
-  // Timeline rows of result deliveries, appended in PostgreSQL one after another once the SQLite change they report
+  // Timeline rows of result deliveries, appended in PostgreSQL one after another once the channel change they report
   // committed; tick() and each callback run wait for them.
   private resultHistoryWrites: Promise<void> = Promise.resolve();
   // The outcome of each task's latest managed-execution check (assertManagedExecution reads its origins in PostgreSQL):

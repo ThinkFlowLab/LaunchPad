@@ -363,7 +363,7 @@ export function removeFeedbackFile(store: Store, id: string): { removed: boolean
 
 /**
  * Sweeps unreferenced `.json.gz` payload files and stale `.tmp` files older than graceMs (default 1 hour).
- * Never removes files referenced by an existing SQLite index row or younger than graceMs.
+ * Never removes files referenced by an existing PostgreSQL index row or younger than graceMs.
  */
 export async function sweepOrphanFeedbackFiles(
   store: Store,
@@ -429,7 +429,7 @@ export async function sweepOrphanFeedbackFiles(
 }
 
 /**
- * Deletes expired feedback entries older than `beforeIso` (both SQLite index row and `.json.gz` file).
+ * Deletes expired feedback entries older than `beforeIso` (both PostgreSQL index row and `.json.gz` file).
  */
 export async function pruneExpiredFeedback(
   store: Store,

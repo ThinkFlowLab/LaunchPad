@@ -118,8 +118,8 @@ export async function continueDevelopmentTask(
   merge?: any,
   reason?: string,
 ): Promise<boolean> {
-  // The task's rows change in PostgreSQL; the SQLite rows of the round (development candidates, the worktree binding)
-  // change right after that commits.
+  // The task's rows and the round's rows (development candidates, the worktree binding) change in PostgreSQL; the
+  // development-round handoff resumes the worktree after that commit.
   return store.pg.transaction(async sql => {
     const [locked] = await sql`SELECT t.* FROM tasks t
        WHERE t.id=${taskId} AND t.kind='task.request' AND t.status IN ('pr_opened','completed')

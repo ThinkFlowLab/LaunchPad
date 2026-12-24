@@ -124,7 +124,7 @@ export function parsePersonalScopeId(scopeId: string): { principalId: string; te
 }
 
 // The runs and per-scope state live in PostgreSQL (db/migrations/control/0020_project_operations.sql); the global settings
-// stay in SQLite's `settings` (key memory_consolidation). At most one run of a scope is running and one nightly run exists
+// stay in PostgreSQL's `settings` table (key memory_consolidation). At most one run of a scope is running and one nightly run exists
 // per scope and logical day: partial unique indexes, so two control planes starting the same run get one row.
 
 const constraint = (error: unknown) => (error as { code?: unknown; constraint_name?: unknown })?.code === '23505'

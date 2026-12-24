@@ -49,7 +49,7 @@ const evolved=async(s:Store,task:any,head:string,merged:any,actor:Actor)=>{
   if(!(await sql`SELECT id FROM task_history WHERE task_id=${String(task.id)} AND type='repository_evolved' AND task_history_field(data,'head_sha')=${head} AND task_history_field(data,'merge_sha')=${String(merged.sha)}`).length)await traceEvent(s,task.id,'repository_evolved',{pr:merged.pr_number,head_sha:head,merge_sha:merged.sha,authorized_by:actor.id},null,'framework');
   await sql`UPDATE task_merge_requests SET state='merged',error=NULL,updated_at=now() WHERE task_id=${String(task.id)}`;
  });
- // The bot pull request's state is SQLite's; it follows once the merge is recorded.
+ // The bot pull request's state is in PostgreSQL; it follows once the merge is recorded.
  if(Number.isSafeInteger(Number(merged.pr_number))&&Number(merged.pr_number)>=1){
   await syncBotPullRequestState(s,String(task.repository_id),{number:Number(merged.pr_number),state:'closed',merged:true,head:{sha:head}});
  }

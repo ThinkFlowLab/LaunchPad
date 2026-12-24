@@ -1,7 +1,7 @@
 // The project configuration tables that moved to PostgreSQL without a SQLite copy (design/postgresql W9a), as their SQLite
 // tables had them, for tests written against those tables: copyGet/copyAll read them and `seed` writes them through TEMP
-// tables (identity-copies.mjs). Times come back as ISO text. The labels, console specs, secrets and rule sources keep real
-// copies (src/storage/repo/project-configuration-sqlite.ts), which `seed` writes as any mirrored table.
+// tables (identity-copies.mjs). Times come back as ISO text. The labels, console specs, secrets and rule sources also have
+// no SQLite copy; `seed` writes them as any mirrored table.
 import { oldShape as mirrorRows } from '../../../dist/db/old-sql.js';
 
 const copy = (table, columns, order) => ({

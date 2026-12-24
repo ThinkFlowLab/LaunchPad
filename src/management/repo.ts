@@ -57,7 +57,7 @@ export async function setMessageState(store: Store, id: string, state: string, f
   return rows.length > 0;
 }
 
-/** The newest event of `type` of each message, as SQLite rows (`data` JSON text). */
+/** The newest event of `type` of each message, as old SQLite rows (`data` JSON text). */
 export async function lastEvents(store: Store, messageIds: string[], type: string): Promise<Map<string, Row>> {
   if (!messageIds.length) return new Map();
   const rows = await store.pg.sql`SELECT DISTINCT ON (message_id) sequence, message_id, type, data, created_at FROM management_events
@@ -67,7 +67,7 @@ export async function lastEvents(store: Store, messageIds: string[], type: strin
 export async function lastEvent(store: Store, messageId: string, type: string): Promise<Row | undefined> {
   return (await lastEvents(store, [messageId], type)).get(messageId);
 }
-/** A message's events in order, as SQLite rows. */
+/** A message's events in order, as old SQLite rows. */
 export async function messageEvents(store: Store, messageId: string, options: { type?: string; limit?: number } = {}): Promise<Row[]> {
   const sql = store.pg.sql;
   return oldRows(await sql`SELECT sequence, message_id, type, data, created_at FROM management_events WHERE message_id=${messageId}

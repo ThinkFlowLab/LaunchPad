@@ -28,7 +28,7 @@ export const PERMISSIONS_FRESH_MS = 10 * 60_000;
 const granted = (value: unknown): Json | null => value && typeof value === 'object' && !Array.isArray(value) ? value as Json : null;
 // What the account was granted against what the bot needs; null while the grant has not been read. An App compares the
 // installation's permissions with appPermissions. A bot account works through its own role, so anything below write is short.
-// `value` is the grant, or its JSON text as the SQLite copy holds it.
+// `value` is the grant, or its JSON text as an old SQLite column held it.
 export function permissionGap(accountType: string, value: string | Json | null): PermissionGap | null {
   let grant: unknown; try { grant = typeof value === 'string' ? JSON.parse(value) : value; } catch { return null; }
   if (!grant || typeof grant !== 'object') return null;
@@ -63,7 +63,7 @@ async function upsert(store: Store, sql: TransactionSql, accountId: string, rows
 
 /**
  * The repositories a bot account sees, from an installation event (a GitHub App's own events are archived instead, see
- * archiveInstallationEvent). Applied in PostgreSQL before the delivery's SQLite transaction; returns whether a full sync
+ * archiveInstallationEvent). Applied in PostgreSQL before the delivery's own transaction; returns whether a full sync
  * should follow.
  */
 export async function recordInstallationEvent(store: Store, accountId: string, event: string, payload: Json): Promise<boolean> {

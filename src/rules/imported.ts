@@ -36,8 +36,8 @@ export interface ImportReport { files: string[]; sections: string[]; labels: Imp
 const terminal = ['succeeded', 'pr_opened', 'completed', 'cancelled', 'superseded'];
 
 /**
- * The import of every project. Its SQLite part is done when it returns; the promise is the update of the tasks under way,
- * whose execution configurations live in PostgreSQL.
+ * Imports every project's .bot/ rules once, in PostgreSQL. Its work is done when it returns; tasks already under way keep
+ * the rule texts they started with through their execution configurations, which also live in PostgreSQL.
  */
 export async function importBotRules(store: Store): Promise<void> {
   if (store.settings.get('rules.bot_imported') !== undefined) return;

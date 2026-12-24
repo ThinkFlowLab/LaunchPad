@@ -62,8 +62,8 @@ export interface EvalTaskDetail extends EvalTaskSummary {
 }
 
 /**
- * The SQLite part of evaluation: the bank lives in PostgreSQL, the run tables (src/eval/run-storage.ts) and the
- * crash-recovery sweep of orphaned `running` rows stay in the SQLite file for now.
+ * Evaluation data lives in PostgreSQL: the bank in `eval_sets`/`eval_tasks`, the run tables in
+ * src/eval/run-storage.ts, and the crash-recovery sweep of orphaned `running` rows in `failInterruptedEvalRuns`.
  */
 export function parseEvalSplit(value: unknown): EvalSplit {
   if (typeof value !== 'string' || !(EVAL_SPLITS as readonly string[]).includes(value)) fail(400, 'eval_invalid_split', 'split');

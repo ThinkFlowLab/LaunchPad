@@ -4,7 +4,7 @@
 
 ## 1. 持久化调度模型（`src/schedules/`）
 
-调度系统由 PostgreSQL 事务、唯一逻辑触发键与租约共同保障幂等性与崩溃恢复。计划、Occurrence、业务运行、订阅、事件、通知 Outbox 与预算计量都以 PostgreSQL 为准；SQLite 只保留同步读者仍需要的 `schedules` 整表副本（接入计划同步查找项目的计划）；定时 tick、发送前的目的地复核、看护接口与任务列表都读 PostgreSQL（W11c、W11f）。启动时 SQLite 旧表若有 PostgreSQL 缺少的行则拒绝启动，否则删除。
+调度系统由 PostgreSQL 事务、唯一逻辑触发键与租约共同保障幂等性与崩溃恢复。计划、Occurrence、业务运行、订阅、事件、通知 Outbox 与预算计量都以 PostgreSQL 为准，没有 SQLite 副本；定时 tick、发送前的目的地复核、看护接口与任务列表都读 PostgreSQL（W11c、W11f）。
 
 - **统一时间解析（`nextTime`）**：预览接口与后台 Worker 共用同一计算器，支持标准五段 Cron 与固定周期、IANA 时区和有效期 `[start_at, end_at)`；夏令时跳过不存在的本地时刻、重复时刻仅取首次 UTC 映射。
 - **Occurrence 幂等与租约**：

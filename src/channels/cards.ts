@@ -1655,8 +1655,8 @@ export class ChannelInteractiveCards {
   }): Promise<{ id: string; rendered: Json; summary: string }> {
     const id = randomId(), now = input.now ?? Date.now();
     const { card, summary } = renderFeishuCard(input.spec, input.state, id, { footerNote: input.footer_note, consoleUrl: input.console_url });
-    // Write and fdatasync the immutable sealed spec file before committing the lightweight SQLite row so DB rows
-    // never point to missing files and subsequent state updates never rewrite large specs inside SQLite/WAL.
+    // Write and fdatasync the immutable sealed spec file before committing the lightweight PostgreSQL row so DB rows
+    // never point to missing files and subsequent state updates never rewrite large specs inside PostgreSQL.
     writeEncryptedCardSpec(this.store, id, {
       spec: input.spec as unknown as Json,
       ...(input.footer_note !== undefined ? { footer_note: input.footer_note } : {}),

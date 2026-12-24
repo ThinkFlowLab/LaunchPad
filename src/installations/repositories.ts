@@ -4,7 +4,7 @@ import type { Store } from '../storage/database.js';
 // outside a listing: a reported visibility, and a project's removal.
 
 /**
- * Records the visibility GitHub reported for a repository on every account that sees it, before the caller's SQLite
+ * Records the visibility GitHub reported for a repository on every account that sees it, before the caller's
  * transaction. Returns each account's row as it was, so the caller can tell a repository that just became public.
  */
 export async function setRepositoryPrivacy(store: Store, repositoryId: string, isPrivate: boolean): Promise<{ account_id: string; private: boolean }[]> {

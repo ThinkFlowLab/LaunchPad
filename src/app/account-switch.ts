@@ -237,7 +237,7 @@ const projectCount = async (store: Store, accountId: string): Promise<number> =>
 
 async function hasActiveTasks(store: Store, repositoryId: string, runtime?: AccountSwitchRuntime): Promise<boolean> {
   if ((runtime?.engine?.working(repositoryId)?.length ?? 0) > 0) return true;
-  // PostgreSQL rather than the SQLite copy, which follows a claim only once it committed and was copied.
+  // PostgreSQL rather than the retired SQLite copy, which followed a claim only once it committed and was copied.
   const sql = store.pg.sql;
   return (await sql`SELECT 1 FROM task_claims WHERE repository_id=${repositoryId}
     UNION ALL SELECT 1 FROM tasks WHERE repository_id=${repositoryId} AND ${sql.unsafe(taskGroupSQL.active)} LIMIT 1`).length > 0;
@@ -315,7 +315,7 @@ async function migratePublicBoardRows(store: Store, sql: Queryable, repositoryId
 /**
  * Moves projects to `toId` in one PostgreSQL transaction with their audit (each names both accounts) and `after`'s.
  * `choose` runs while the projects and the target account are locked, so a concurrent switch or account deletion cannot
- * slip in between the checks and the move; it reads the installation listing (still in SQLite) and running tasks as they
+ * slip in between the checks and the move; it reads the installation listing in PostgreSQL and running tasks as they
  * are at that moment. It returns the projects to move, or throws to move none.
  */
 async function moveProjects(store: Store, userId: string, select: { ids: string[] } | { accountId: string }, toId: string,

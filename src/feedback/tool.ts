@@ -369,7 +369,7 @@ export async function executeSubmitFeedback(ctx: SubmitFeedbackContext, rawArgs:
       ? sanitizeFeedbackText(store, sanitizedPayload.feedback.target_ref, redactor)
       : null;
 
-    // 7. Write plaintext .json.gz atomically (0o600 tmp -> fdatasync -> rename) BEFORE SQLite index commit.
+    // 7. Write plaintext .json.gz atomically (0o600 tmp -> fdatasync -> rename) BEFORE the PostgreSQL index commit.
     const written = writeFeedbackPayload(store, id, sanitizedPayload, redactor.values);
 
     // 8. Commit the index row. Clean up the file if the commit fails (e.g. concurrent idempotency race or ENOSPC). The

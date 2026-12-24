@@ -96,7 +96,7 @@ export interface ListedRepository { repository_id: string; installation_id: stri
  * page succeeded to produce. Runs in the caller's PostgreSQL transaction (a savepoint of it), or in its own.
  */
 export async function commitInstallationProjection(store: Store, account: Row, installations: Json[], repos: ListedRepository[], now: string): Promise<void> {
-  // A caller may pass the rows as SQLite keeps them, with 0/1 for private.
+  // A caller may pass the rows as an old SQLite row kept them, with 0/1 for private.
   repos = repos.map(r => ({ ...r, private: Boolean(r.private) }));
   // An organization's own App projects only the installations and repositories of that organization.
   const scopeOwnerId = account.scope_owner_id ? String(account.scope_owner_id) : null;

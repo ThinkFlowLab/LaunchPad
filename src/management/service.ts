@@ -862,7 +862,7 @@ export class ManagementService {
         if(action==='create'&&result.id)await this.taskCreated?.(row,String(result.id));
         await this.finish(id,'succeeded',result,await this.revisionOf(target));
       }else if(command.operation==='roles.update'){
-        // The roles API reads task state in PostgreSQL, so it runs outside the command's SQLite transaction and saves the
+        // The roles API reads task state in PostgreSQL, so it runs outside the command's PostgreSQL transaction and saves the
         // roles in its own; the roles' own expected revision still guards that save.
         await this.check(actor,command);
         await this.expectCurrent(command,checked);

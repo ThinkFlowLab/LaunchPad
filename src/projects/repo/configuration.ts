@@ -36,7 +36,7 @@ export const configurationTables = [
 // The configuration tables have no copy since every reader reads PostgreSQL (W11e2, W12d).
 export const policyCopyColumns = policyColumns.filter(column => !['test_command', 'max_revisions', 'automation', 'task_models', 'review_instructions'].includes(column));
 
-/** The SQLite tables of the role configuration and the skill library, children before parents. */
+/** The retired role configuration and skill library tables, children before parents. */
 export const retiredRoleTables = ['role_config_heads', 'role_config_revisions', 'role_snapshots', 'skill_bundle_revisions', 'skill_versions', 'skills'];
 
 /** Project configuration writes always acquire this lock before locking a policy or a dependent row. */

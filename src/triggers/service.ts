@@ -784,7 +784,7 @@ export async function saveEventTrigger(
       ? rawSpec.actor_id.trim()
       : 'auto';
   if (!existing && actorId === 'auto') {
-    // Created in PostgreSQL before the trigger's SQLite row, as a schedule registration does: a save that fails
+    // Created in its own PostgreSQL transaction before the trigger row, as a schedule registration does: a save that fails
     // afterwards leaves the identity for the next one.
     actorId = projectServicePrincipal(store, projectId)
       ?? await createProjectServicePrincipal(store, actor, projectId, '项目事件触发器');

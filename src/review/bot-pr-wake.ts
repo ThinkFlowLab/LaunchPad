@@ -1674,8 +1674,8 @@ function scheduleMergeableRecheck(
           const comments = isPullRequestConflicted(pr, pushedBranch ? 'push' : 'pull_request', '')
             ? await github.pages(github.path(`/issues/${prNumber}/comments`)).catch(() => [])
             : [];
-          // The PR's state is saved and checked in one SQLite transaction; the event (whose facts read the task timeline in
-          // PostgreSQL) is built and written after it.
+          // The PR's state is saved and checked in one PostgreSQL transaction; the event (whose facts read the task timeline
+          // in PostgreSQL) is built and written after it.
           const conflicted = await store.pg.transaction(async () => {
             if (!await syncBotPullRequestState(store, repoId, pr)) return null;
             if (pr.state !== 'open' || pr.draft === true) return null;

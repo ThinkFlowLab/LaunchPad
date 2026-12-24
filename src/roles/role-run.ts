@@ -16,7 +16,7 @@ import { guardChanged } from '../tasks/guard-state.js';
  *   role_run_leases   the current lease of each assignment scope: which run holds it under which epoch
  *   role_run_tokens   short-lived capability tokens (only their hash) bound to tenant, project, task, run and epoch
  *   role_run_events   sequence index of the normalized event stream; event bodies live in task_history
- * All three live in PostgreSQL (db/migrations/control/0007_tasks.sql) with task_runs; task_runs keeps a SQLite copy.
+ * All three live in PostgreSQL (db/migrations/control/0007_tasks.sql) with task_runs; none has a SQLite copy.
  */
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 /** Sets columns of a run (`task_runs` in PostgreSQL). */

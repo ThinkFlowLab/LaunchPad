@@ -766,7 +766,7 @@ export function dispatchScope(repositoryId: string, eventId: string, attempt: nu
 }
 
 /**
- * The small fields of a payload that stay in its SQLite column once the body is in a file: top-level numbers,
+ * The small fields of a payload that stay in its database column once the body is in a file: top-level numbers,
  * booleans, null and strings of at most 256 characters, and (one level down) the same of nested objects, so existing
  * queries on type, code, state, workspace_id, error or tree_sha keep working. `clipped` names strings kept up to 8000
  * characters (head and tail beyond that) instead of dropped: a log's detail is its reason, read by the task list.

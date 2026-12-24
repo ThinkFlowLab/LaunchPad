@@ -56,7 +56,7 @@ flowchart TD
 - 入队时冻结线程键和原始对象键，按同一顺序获得 PostgreSQL 事务级咨询锁后分配 `seq`。认领以两个键各自最早的未完成事件为准，退避中的队头仍挡住后续事件。模型调用在事务外执行，续租、失败和提交决定都核验事件租约。
 - 事件决定、任务变更、任务来源、任务事件关联、评审更新和线程追加在同一 PostgreSQL 事务提交。评审更新拿到任务行锁后才分配编号，更新游标最多推进到本次读到的最后一条。已提交的决定可按原令牌重放结果。
 - 分派、检视、任务、Actions 与发版模块的读取都走 PostgreSQL（W11d），不再读 SQLite 副本。决定写入的读取在写入事务里执行：`applyDecision` 先取项目配置锁、线程与对象咨询锁并锁住事件行，再读上下文、续接选项与拒绝条件。热点读取按批合并：分派上下文的相关任务、PR 重叠检查的根 Issue、bot PR 唤醒事实的轮次与评论、Actions 扫描的仓库与客户端凭据各一次查询，不按 PR 或任务逐条往返。按对象读任务先经 `tasks_object` 取出再排序，避免通用计划带 `LIMIT` 时沿 `tasks_repo_created` 扫完整个项目；巡检读线程内已决事件用 `dispatch_events_thread`（迁移 0025）。
-- 定时任务在 SQLite 的发生项事务中登记待发送事件，后台按发生项键转送，收到 PostgreSQL 提交确认后删除待发送记录。SQLite 公共看板等读取兼容副本。发布、订阅等钩子以 PostgreSQL 待处理记录（`dispatch_handoffs`）交接，钩子的目标更新与标记完成在同一 PostgreSQL 事务提交，没有钩子接手的记录直接标记完成。
+- 定时任务在 PostgreSQL 的 Occurrence 事务中登记到期分派事件，与 Occurrence 同事务写入；公共看板等读取直接查 PostgreSQL，没有 SQLite 副本。发布、订阅等钩子以 PostgreSQL 待处理记录（`dispatch_handoffs`）交接，钩子的目标更新与标记完成在同一 PostgreSQL 事务提交，没有钩子接手的记录直接标记完成。
 
 ## 2. 通用任务引擎、队列与恢复（`src/tasks/`）
 

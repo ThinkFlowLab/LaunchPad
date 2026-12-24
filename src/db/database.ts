@@ -219,7 +219,7 @@ export class Database {
   }
 
   /**
-   * `afterCommit` for work gathered over a transaction, such as the SQLite copies of every row it wrote: the first call
+   * `afterCommit` for work gathered over a transaction, such as refreshing the in-memory views of every row it wrote: the first call
    * registers one hook, and later calls with the same `key` add to its batch while that hook is still due, so the whole
    * commit's work runs at once, in the first call's place. A savepoint that rolls back drops a hook it registered; what
    * it added to an outer hook's batch stays, so the work must be harmless for rows that did not change after all.
