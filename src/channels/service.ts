@@ -16,6 +16,10 @@ import { managementAssistant } from '../service-roles/roles.js';
 import { classifyChannelDelivery } from './delivery-class.js';
 import { decideDeferredDelivery, profileUnavailableBackoff } from '../identity/profile/delivery.js';
 import { ChannelBindings, externalSubject, normalizeBindingCode } from './binding.js';
+import {
+  bindingPromptCard, bindingSuccessCard, unlinkedReceiptCard, wrongConnectorCard,
+  type BindingCard, type BindingWarning,
+} from './binding-cards.js';
 import { applicationOrganizationsView, applicationTenants } from './applications.js';
 import { FeishuAdapter, type ChannelFetch } from './feishu.js';
 import type { ChannelDelivery, ChannelEvent, StoredMessage } from './types.js';
@@ -47,6 +51,12 @@ import { isPaused, safeShutdown } from '../maintenance/safe-shutdown.js';
 import { buildServiceTaskCallbackRequest, formatTaskResultCardText, isNonRetryableAssistantError, MAX_SERVICE_TASK_CALLBACK_ATTEMPTS, type ServiceTaskSourceRef } from './task-results.js';
 import { credentialView } from '../core/credential-view.js';
 import { channelAll, channelCredentialRows, channelGet, channelRun, channelSourcesChanged, channelTransaction, loadChannelCredentials, onChannelSources, onChannelSyncWork, onChannelWork } from './repo.js';
+
+function bindingApp(c: Row) {
+  const appName = String(c.app_name || '').trim() || '当前飞书机器人';
+  const enterprise = String(c.tenant_name || '').trim();
+  return { appName, enterprise };
+}
 
 const errorCode = (error: unknown) => error instanceof HttpError || error instanceof TaskError ? error.code : 'channel_processing_failed';
 const privateMessageText = (content: string) => content.length > 14000 ? content.slice(0, 14000)
@@ -1129,27 +1139,9 @@ export class ChannelService {
     void this.tick();
     return toast('success', `已发起：${outcome.label}`);
   }
-  private buildUnlinkedReceiptCard(c: Row): Json {
-    const appName = String(c.app_name || '').trim() || '当前飞书机器人';
-    const enterprise = String(c.tenant_name || '').trim();
-    const bindUrl = this.bindConsoleUrl(String(c.id));
-    const elements: Json[] = [
-      { tag: 'markdown', content: '当前飞书账号已解除与平台账户的绑定；后续消息和旧卡片将重新检查当前身份。' },
-      ...(bindUrl ? [{
-        tag: 'column_set', flex_mode: 'flow', horizontal_spacing: 'small',
-        columns: [{ tag: 'column', width: 'auto', elements: [{ tag: 'button', type: 'default', size: 'small', text: { tag: 'plain_text', content: '重新绑定' }, behaviors: [{ type: 'open_url', default_url: bindUrl }] }] }],
-      }] : []),
-    ];
-    return {
-      schema: '2.0',
-      config: { width_mode: 'default', update_multi: true, enable_forward: false },
-      header: { title: { tag: 'plain_text', content: '已解除飞书绑定' }, ...(enterprise ? { subtitle: { tag: 'plain_text', content: `${appName} · ${enterprise}` } } : {}), template: 'grey' },
-      body: { elements },
-    };
-  }
   private async handleBindingUnlinkCardAction(c: Row, event: ChannelEvent, identityId: string): Promise<Json> {
     const toast = (type: 'info' | 'success' | 'warning' | 'error', content: string) => ({ toast: { type, content } });
-    const unlinkedCard = this.buildUnlinkedReceiptCard(c);
+    const unlinkedCard = unlinkedReceiptCard({ ...bindingApp(c), bindUrl: this.bindConsoleUrl(String(c.id)) });
     const p2pEvent: ChannelEvent = {
       ...event,
       connector_id: String(c.id),
@@ -1207,9 +1199,6 @@ export class ChannelService {
     if (!this.options.origin) return '';
     return `${this.options.origin.replace(/\/+$/, '')}/#/identity/feishu?bind=${encodeURIComponent(connectorId)}`;
   }
-  private cardSafeText(value: string): string {
-    return value.replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  }
   private async accountDisplayName(principalId: string): Promise<string> {
     const proof = await githubProof(this.store, principalId);
     if (proof?.login) return '@' + proof.login;
@@ -1217,191 +1206,48 @@ export class ChannelService {
     if (user?.username && !user.username.startsWith('github:')) return user.username;
     return '当前平台账户';
   }
+  private queueBindingCard(e: ChannelEvent, key: string, source: string, { payload, fallbackText }: BindingCard): Promise<string> {
+    if (!payload) return this.queue(e, card(fallbackText), key, source);
+    return this.queue(e, payload, key, source, undefined, false, false, undefined, [], undefined, { rich_card: true, card_fallback: fallbackText });
+  }
   private async queueBindingPrompt(e: ChannelEvent, key: string, source: string, options?: { intro?: string }): Promise<string> {
     const c = this.connectors.get(e.connector_id) ?? await this.connectorNow(e.connector_id);
-    const appName = String(c.app_name || '').trim() || '当前飞书机器人';
-    const enterprise = String(c.tenant_name || '').trim();
-    const orgNames = applicationOrganizationsView(this.store, c).map(o => o.name);
-    const orgLabel = orgNames.join('、');
-    const isMultiOrg = orgNames.length > 1;
-    const scopeLine = !orgNames.length
-      ? '全平台（按你在控制台实际获准的项目权限生效，绑定本身不会增加项目权限）'
-      : isMultiOrg
-        ? `仅限指定组织（${orgLabel}）内权限（超级管理员经此机器人也会剥离平台权限，仅使用你在这些组织内的有效授权）`
-        : `仅限组织 ${orgLabel} 内权限（超级管理员经此机器人也会剥离平台权限，仅使用你在该组织内的有效授权）`;
-    const scopeTag = !orgNames.length ? '全平台' : orgNames.length === 1 ? `仅限组织 ${orgLabel}` : orgNames.length === 2 ? `仅限 ${orgLabel}` : `仅限 ${orgNames.length} 个指定组织`;
-    const scopeMarkdown = !orgNames.length
-      ? '全平台（按控制台实际获准的项目权限生效）'
-      : isMultiOrg
-        ? `仅限指定组织（**${this.cardSafeText(orgLabel)}**）内权限（超级管理员经此机器人也会剥离平台权限）`
-        : `仅限 **${this.cardSafeText(orgLabel)}** 组织内权限（超级管理员经此机器人也会剥离平台权限）`;
-    const bindUrl = this.bindConsoleUrl(String(c.id));
-    const intro = options?.intro ? `${options.intro}\n\n` : '';
-    const plainLines = [
-      `${intro}请先绑定飞书个人身份：`,
-      `机器人：${appName}${enterprise ? `（${enterprise}）` : ''}`,
-      `权限范围：${scopeLine}`,
-      bindUrl
-        ? `1. 打开控制台绑定页（已自动锁定当前机器人），获取一次性 8 位绑定码（5 分钟有效）：\n${bindUrl}\n2. 回到本私聊直接发送该 8 位绑定码（例如 K7M9-P2XR）即可完成绑定。`
-        : '1. 登录控制台，进入「个人设置 → 我的飞书 → 创建个人绑定」，选择当前机器人生成一次性 8 位绑定码（5 分钟有效）。\n2. 回到本私聊直接发送该 8 位绑定码（例如 K7M9-P2XR）即可完成绑定。',
-      '支持本地账户与 GitHub 登录；绑定仅证明身份归属，不会增加项目权限。',
-    ];
-    const fallbackText = plainLines.join('\n\n');
-    if (!bindUrl) return this.queue(e, card(fallbackText), key, source);
-    const cardPayload: Json = {
-      schema: '2.0',
-      config: { width_mode: 'default', update_multi: true, enable_forward: false },
-      header: {
-        title: { tag: 'plain_text', content: '绑定飞书个人身份' },
-        subtitle: { tag: 'plain_text', content: enterprise ? `${appName} · ${enterprise}` : appName },
-        template: 'blue',
-        text_tag_list: [{ tag: 'text_tag', text: { tag: 'plain_text', content: scopeTag }, color: orgNames.length ? 'orange' : 'blue' }],
-      },
-      body: {
-        elements: [
-          {
-            tag: 'markdown',
-            content: [
-              ...(options?.intro ? [this.cardSafeText(options.intro)] : []),
-              `**机器人**：${this.cardSafeText(appName)}${enterprise ? `（${this.cardSafeText(enterprise)}）` : ''}`,
-              `**权限范围**：${scopeMarkdown}`,
-              '1. 点击下方按钮前往控制台（已自动锁定当前机器人），获取一次性 **8 位绑定码**（5 分钟有效）。\n2. 回到本私聊直接发送该 8 位绑定码（例如 `K7M9-P2XR`）即可完成绑定。',
-            ].join('\n\n'),
-          },
-          {
-            tag: 'column_set', flex_mode: 'flow', horizontal_spacing: 'small',
-            columns: [{
-              tag: 'column', width: 'auto',
-              elements: [{
-                tag: 'button', type: 'primary', size: 'medium',
-                text: { tag: 'plain_text', content: '前往控制台获取绑定码' },
-                behaviors: [{ type: 'open_url', default_url: bindUrl }],
-              }],
-            }],
-          },
-          { tag: 'markdown', content: '支持本地账户与 GitHub 登录；绑定仅证明身份归属，不增加项目权限。', text_size: 'notation' },
-        ],
-      },
-    };
-    return this.queue(e, cardPayload, key, source, undefined, false, false, undefined, [], undefined, { rich_card: true, card_fallback: fallbackText });
+    return this.queueBindingCard(e, key, source, bindingPromptCard({
+      ...bindingApp(c),
+      orgNames: applicationOrganizationsView(this.store, c).map(o => o.name),
+      bindUrl: this.bindConsoleUrl(String(c.id)),
+      intro: options?.intro,
+    }));
   }
   private async queueBindingSuccessCard(e: ChannelEvent, result: { identity_id: string; principal_id: string }, key: string, source: string): Promise<string> {
     const c = this.connectors.get(e.connector_id) ?? await this.connectorNow(e.connector_id);
-    const appName = String(c.app_name || '').trim() || '当前飞书机器人';
-    const enterprise = String(c.tenant_name || '').trim();
+    const app = bindingApp(c);
     const tenants = applicationTenants(c);
     const orgNames = applicationOrganizationsView(this.store, c).map(o => o.name);
-    const orgLabel = orgNames.join('、');
-    const isMultiOrg = orgNames.length > 1;
     const accountName = await this.accountDisplayName(result.principal_id);
-    const scopeLine = !orgNames.length
-      ? '全平台（按你在控制台实际获准的项目权限生效，绑定本身不增加项目权限）'
-      : isMultiOrg
-        ? `仅限指定组织（**${this.cardSafeText(orgLabel)}**）内权限（超级管理员经此机器人也会剥离平台权限）`
-        : `仅限 **${this.cardSafeText(orgLabel)}** 组织内权限（超级管理员经此机器人也会剥离平台权限）`;
-    const scopeTag = !orgNames.length ? '全平台' : orgNames.length === 1 ? `仅限组织 ${orgLabel}` : orgNames.length === 2 ? `仅限 ${orgLabel}` : `仅限 ${orgNames.length} 个指定组织`;
-    let orgWarning = '';
+    let warning: BindingWarning | undefined;
     if (tenants.length) {
       const proof = await githubProof(this.store, result.principal_id);
       if (proof?.state === 'reauthorize') {
-        orgWarning = '\n\n⚠️ 你的 GitHub 授权已失效或需重新登录，请先在控制台用 GitHub 重新登录，否则无法核验所选组织的仓库权限。';
+        warning = 'reauthorize';
       } else {
         let count = 0;
         try { count = effectiveRepositories(this.store, confineActor(resolvePrincipalActor(this.store, result.principal_id, null, undefined, 'im'), tenants)).length; }
         catch { count = 0; }
-        if (!count) orgWarning = isMultiOrg
-          ? `\n\n⚠️ 当前账户在指定组织（**${this.cardSafeText(orgLabel)}**）尚无可访问的项目；如需通过此机器人管理项目，请联系组织管理员授权或改用其他机器人。`
-          : `\n\n⚠️ 当前账户在组织 **${this.cardSafeText(orgLabel)}** 尚无可访问的项目；如需通过此机器人管理项目，请联系组织管理员授权或改用其他机器人。`;
+        if (!count) warning = 'no_projects';
       }
     }
     const manageUrl = this.options.origin ? `${this.options.origin.replace(/\/+$/, '')}/#/identity/feishu` : '';
-    const bodyMd = [
-      `已将当前飞书账号绑定到平台账户 **${this.cardSafeText(accountName)}**。`,
-      `**机器人**：${this.cardSafeText(appName)}${enterprise ? `（${this.cardSafeText(enterprise)}）` : ''}\n**权限范围**：${scopeLine}${orgWarning}`,
-      '现在可以直接发送消息使用管理助手。如非本人操作，请立即点击下方「解除绑定」按钮或直接发送「解绑」。',
-    ].join('\n\n');
-    const fallbackScope = !orgNames.length
-      ? '全平台（按控制台实际获准的项目权限生效，绑定本身不增加项目权限）'
-      : isMultiOrg
-        ? `仅限指定组织（${orgLabel}）内权限（超管也会剥离平台权限）`
-        : `仅限组织 ${orgLabel} 内权限（超管也会剥离平台权限）`;
-    const fallbackText = `双端身份绑定成功。\n平台账户：${accountName}\n机器人：${appName}${enterprise ? `（${enterprise}）` : ''}\n权限范围：${fallbackScope}${orgWarning.replace(/\*\*/g, '')}\n如非本人操作，请立即发送「解绑」。`;
-    const actionColumns: Json[] = [{
-      tag: 'column', width: 'auto',
-      elements: [{
-        tag: 'button', type: 'danger', size: 'small',
-        text: { tag: 'plain_text', content: '如非本人，立即解绑' },
-        confirm: {
-          title: { tag: 'plain_text', content: '确认解除飞书绑定' },
-          text: { tag: 'plain_text', content: `解除后，当前飞书账号将不再关联到平台账户 ${accountName}，私聊管理助手与本私聊定时任务将立即停止。` },
-        },
-        behaviors: [{ type: 'callback', value: { card: 'binding:' + result.identity_id, act: 'unlink' } }],
-      }],
-    }];
-    if (manageUrl) {
-      actionColumns.push({
-        tag: 'column', width: 'auto',
-        elements: [{
-          tag: 'button', type: 'default', size: 'small',
-          text: { tag: 'plain_text', content: '查看绑定状态' },
-          behaviors: [{ type: 'open_url', default_url: manageUrl }],
-        }],
-      });
-    }
-    const cardPayload: Json = {
-      schema: '2.0',
-      config: { width_mode: 'default', update_multi: true, enable_forward: false },
-      header: {
-        title: { tag: 'plain_text', content: '双端身份绑定成功' },
-        subtitle: { tag: 'plain_text', content: enterprise ? `${appName} · ${enterprise}` : appName },
-        template: 'green',
-        text_tag_list: [{ tag: 'text_tag', text: { tag: 'plain_text', content: scopeTag }, color: orgNames.length ? 'orange' : 'green' }],
-      },
-      body: {
-        elements: [
-          { tag: 'markdown', content: bodyMd },
-          { tag: 'column_set', flex_mode: 'flow', horizontal_spacing: 'small', columns: actionColumns },
-        ],
-      },
-    };
-    return this.queue(e, cardPayload, key, source, undefined, false, false, undefined, [], undefined, { rich_card: true, card_fallback: fallbackText });
+    return this.queueBindingCard(e, key, source, bindingSuccessCard({
+      ...app, orgNames, accountName, identityId: result.identity_id, manageUrl, warning,
+    }));
   }
   private async queueWrongConnectorCard(e: ChannelEvent, detail: Json | undefined, key: string, source: string): Promise<string> {
     const c = this.connectors.get(e.connector_id) ?? await this.connectorNow(e.connector_id);
     const currentAppName = String(c.app_name || '').trim() || '当前机器人';
     const targetAppName = typeof detail?.target_app_name === 'string' && detail.target_app_name.trim() ? detail.target_app_name.trim() : '';
     const bindUrl = this.bindConsoleUrl(String(c.id));
-    const lead = targetAppName
-      ? `这条绑定码不是为当前机器人生成的（它属于全平台机器人「${targetAppName}」）。`
-      : '这条绑定码不是为当前机器人生成的。';
-    const plainText = `${lead}\n\n原绑定码未被消费：请切换回目标机器人的私聊发送，或为当前机器人（${currentAppName}）重新生成 8 位绑定码。${bindUrl ? `\n${bindUrl}` : '\n请前往控制台「个人设置 → 我的飞书 → 创建个人绑定」选择当前机器人重新生成。'}`;
-    if (!bindUrl) return this.queue(e, card(plainText), key, source);
-    const cardPayload: Json = {
-      schema: '2.0',
-      config: { width_mode: 'default', update_multi: true, enable_forward: false },
-      header: {
-        title: { tag: 'plain_text', content: '绑定码与当前机器人不匹配' },
-        subtitle: { tag: 'plain_text', content: currentAppName },
-        template: 'orange',
-      },
-      body: {
-        elements: [
-          { tag: 'markdown', content: `${this.cardSafeText(lead)}\n\n原绑定码未被消费：请切换回目标机器人的私聊发送，或点击下方按钮直接为当前机器人（**${this.cardSafeText(currentAppName)}**）生成新的 8 位绑定码。` },
-          {
-            tag: 'column_set', flex_mode: 'flow', horizontal_spacing: 'small',
-            columns: [{
-              tag: 'column', width: 'auto',
-              elements: [{
-                tag: 'button', type: 'primary', size: 'medium',
-                text: { tag: 'plain_text', content: '为当前机器人生成绑定码' },
-                behaviors: [{ type: 'open_url', default_url: bindUrl }],
-              }],
-            }],
-          },
-        ],
-      },
-    };
-    return this.queue(e, cardPayload, key, source, undefined, false, false, undefined, [], undefined, { rich_card: true, card_fallback: plainText });
+    return this.queueBindingCard(e, key, source, wrongConnectorCard({ currentAppName, targetAppName, bindUrl }));
   }
   private async markMessageSensitive(e: ChannelEvent): Promise<void> {
     if (!e.message_id || !e.chat_id) return;
