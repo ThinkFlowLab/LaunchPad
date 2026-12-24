@@ -889,16 +889,26 @@ test('arbitrary broad event_subscriptions and pure timers produce zero dispatch_
   });
   await f.waitFor(prTask, 'waiting_event', true);
 
-  const nowIso = new Date().toISOString();
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  // Seed the broad tasks as queued with a future next_run_at so no waiting_event task ever exists without an active
+  // subscription. Seeding waiting_event here let the engine's stranded safety net wake them during a background tick,
+  // making the shared model stub register an extra PR #7817 subscription (#346).
+  const futureRunAt = nowMs + 24 * 60 * 60 * 1000;
   await seed(
     f.h.store,
-    `INSERT INTO tasks(id,repository_id,kind,status,summary,input,created_at,updated_at)
-     VALUES('t-broad-1','101','task.request','waiting_event','Broad watcher 1','{}',?,?),
-           ('t-broad-2','101','task.request','waiting_event','Broad watcher 2','{}',?,?)`,
-    nowIso, nowIso, nowIso, nowIso,
+    `INSERT INTO tasks(id,repository_id,kind,status,summary,input,created_at,updated_at,next_run_at)
+     VALUES('t-broad-1','101','task.request','queued','Broad watcher 1','{}',?,?,?),
+           ('t-broad-2','101','task.request','queued','Broad watcher 2','{}',?,?,?)`,
+    nowIso, nowIso, futureRunAt, nowIso, nowIso, futureRunAt,
   );
   const broadTask1 = copyGet(f.h.store, "SELECT * FROM tasks WHERE id='t-broad-1'");
   const broadTask2 = copyGet(f.h.store, "SELECT * FROM tasks WHERE id='t-broad-2'");
+  // Deterministic regression for #346: an engine tick before any broad subscription exists must not wake these tasks.
+  // With the old waiting_event seed the stranded safety net requeued and ran one here, creating an extra PR #7817
+  // subscription that made the final match count 2 instead of 1.
+  await f.engine.tick();
+  await Promise.all(f.engine.working('101'));
   await executeTaskSubscriptionTool(f.h.store, broadTask1, 'subscribe_event', {
     events: ['workflow_run'],
     workflow: 'ci.yml',
@@ -921,6 +931,11 @@ test('arbitrary broad event_subscriptions and pure timers produce zero dispatch_
     timeout_seconds: 1800,
     release_slot: false,
   });
+  // Only after all broad subscriptions exist do the tasks park in waiting_event.
+  await seed(
+    f.h.store,
+    "UPDATE tasks SET status='waiting_event', next_run_at=0 WHERE id IN ('t-broad-1','t-broad-2')",
+  );
 
   // 2) Fire a burst of webhooks across CI, PR, Issue, push, status, deployment_status.
   //    ZERO subscription.check rows may be written into dispatch_events and ZERO Manager LLM calls may occur!
@@ -949,7 +964,13 @@ test('arbitrary broad event_subscriptions and pure timers produce zero dispatch_
     action: 'closed',
     pull_request: { number: 7817, state: 'closed', merged: true, title: 'PR #7817', head: { sha: f.headSha, ref: 'feat/7817' }, base: { ref: 'main' } },
   });
-  assert.equal(matchedRes.subscriptions_matched, 1);
+  const matchedSubs = await f.h.store.pg.sql`SELECT id, task_id, events FROM event_subscriptions
+    WHERE repository_id='101' AND state='matched' ORDER BY seq`;
+  assert.equal(
+    matchedRes.subscriptions_matched,
+    1,
+    `matched subscriptions: ${JSON.stringify(matchedSubs.map(s => ({ id: s.id, task_id: s.task_id, events: s.events })))}`,
+  );
   assert.equal(matchedRes.subscription_fallback_queued, undefined);
   await f.waitFor(prTask, 'completed');
   assert.equal(managerCalls, 0);
