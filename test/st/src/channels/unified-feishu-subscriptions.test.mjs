@@ -269,6 +269,12 @@ test('direct_template preserves 0077 personal quiet-hours dual clocks and pauses
   assert.equal(created.status, 201, JSON.stringify(created.value));
   const sub = created.value.subscription;
 
+  // Stop only the background eventSubscriptions poller so it cannot contend for the channel_event_feed advisory lock
+  // with the deterministic worker fanout/tick below (a busy lock makes worker.tick() skip authority revocation).
+  // Keep ChannelService open: personal direct_template delivery guard still needs channel employees.
+  f.service.eventSubscriptions.close();
+  await f.service.eventSubscriptions.drain();
+
   await f.h.store.pg.sql`INSERT INTO channel_event_feed(event_key, project_id, event_type, dedup_key, incident, payload, created_at)
     VALUES('quiet-task-1', '101', 'task.failed', 'quiet-task-1', 'task:quiet-1', '{"task_id":"quiet-1","status":"failed"}', ${now})`;
   await worker.fanout();
