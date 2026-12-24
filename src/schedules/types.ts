@@ -1,7 +1,8 @@
 import type { ActorContext } from '../identity/authorization.js';
 import type { Json } from '../core/security.js';
 import { PLATFORM_ALERT_EVENT_TYPES } from '../events/types.js';
-import type { ChannelEventFilters, DeliveryMode, QuietPolicy } from '../channels/event-catalog.js';
+import type { PersonalEventFilters } from '../events/personal-filters.js';
+import type { ChannelEventFilters, DeliveryMode, ProjectScope, QuietPolicy } from '../channels/event-catalog.js';
 
 // project.daily left with the daily report plans (#1027): a scheduled summary in Feishu is a timer on that chat now.
 // Single source of truth lives in `src/events/types.ts` (`PLATFORM_ALERT_EVENT_TYPES`).
@@ -21,9 +22,11 @@ export interface SubscriptionSpec {
   name: string;
   destination_id: string;
   delivery_mode?: DeliveryMode;
+  project_scope?: ProjectScope;
   prompt?: string;
   filter_script?: string | null;
   filters?: ChannelEventFilters;
+  personal_filters?: PersonalEventFilters;
   events: string[];
   projects: string[];
   aggregate_ms: number;

@@ -6,20 +6,32 @@ import {
   CHANNEL_SUBSCRIPTIONS_CONSUMER_ID,
   computeScriptDigest,
   computeScriptErrorFingerprint,
+  createPersonalEventMatchContext,
   deleteEventFeedCursor,
   describeEventSchemas,
   detectScriptDataDependencies,
   dryRunFilterScript,
   evaluateFilterScript,
+  evaluatePersonalEventMatch,
   fromChannelEventItem,
+  hasAnyPersonalFilterKey,
+  hasPositivePersonalFilters,
+  isPersonalMatcherActive,
   notificationSubscriptionConsumerId,
   readEventFeedCursor,
   recordAndEvaluateScriptErrorEscalation,
+  requiresCodeownersResolution,
   validateFilterScript,
+  validatePersonalEventFilters,
   type EventFilterDecision,
   type EventFilterResult,
+  type PersonalCodeownersResolver,
+  type PersonalEventFilters,
+  type PersonalEventMatchContext,
+  type PersonalMatchReason,
 } from '../events/index.js';
 import { assertCurrent, authorize, confinedTenants, restrictActor, revision, type ActorContext } from '../identity/authorization.js';
+import { resolvePersonalIdentityByPrincipal } from '../identity/personal-identity.js';
 import { safeShutdown } from '../maintenance/safe-shutdown.js';
 import { lastEvent, readMessage } from '../management/repo.js';
 import { sameRepositoryName } from '../management/repository-name.js';
@@ -36,17 +48,20 @@ import {
   type ChannelEventSubscriptionSpec,
   type ChannelEventType,
   type DeliveryMode,
+  type ProjectScope,
   type QuietPolicy,
 } from './event-catalog.js';
 import {
   buildEventCallbackPrompt,
   computeDeliverAfter,
   localDayKey,
+  matchEventFilters,
   matchStage1,
   normalizeOptionalFilterScript,
   validateDeliveryMode,
   validateEvents,
   validateFilters,
+  validateProjectScope,
   validateProjectSelectors,
   validateSubscriptionSpec,
   validateSubscriptionTimingAndBudgets,
@@ -67,6 +82,7 @@ const isWithdrawnAuthority = (error: unknown): boolean =>
 
 export interface ChannelEventSubscriptionOptions {
   scriptTimeoutMs?: number;
+  codeownersResolver?: PersonalCodeownersResolver;
 }
 
 const MUTABLE_FIELDS = [
@@ -74,9 +90,11 @@ const MUTABLE_FIELDS = [
   'delivery_mode',
   'prompt',
   'filter_script',
+  'project_scope',
   'projects',
   'events',
   'filters',
+  'personal_filters',
   'timezone',
   'aggregate_ms',
   'cooldown_ms',
@@ -87,6 +105,13 @@ const MUTABLE_FIELDS = [
   'max_script_error_escalations_per_day',
   'enabled',
 ] as const;
+
+const ZERO_API_DRY_RUN_CODEOWNERS_RESOLVER: PersonalCodeownersResolver = {
+  resolveCodeowners: async ({ existingChangedFiles }) => ({
+    changedFiles: [...existingChangedFiles],
+    resolved: null,
+  }),
+};
 
 function parseJsonArrayStrings(raw: unknown): string[] {
   if (!raw) return [];
@@ -100,6 +125,20 @@ function parseJsonArrayStrings(raw: unknown): string[] {
   }
 }
 
+function parseStoredPersonalFilters(raw: unknown): PersonalEventFilters {
+  if (!raw) return {};
+  let obj: unknown = raw;
+  if (typeof raw === 'string') {
+    try { obj = JSON.parse(raw); } catch { return {}; }
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return {};
+  try {
+    return validatePersonalEventFilters(obj);
+  } catch {
+    return {};
+  }
+}
+
 export class ChannelEventSubscriptions {
   private readonly running = new Map<string, Promise<void>>();
   private readonly runningChats = new Set<string>();
@@ -108,6 +147,7 @@ export class ChannelEventSubscriptions {
   private stopped = false;
   private lastPruneAt = 0;
   private readonly scriptTimeoutMs?: number;
+  readonly codeownersResolver?: PersonalCodeownersResolver;
 
   constructor(
     readonly store: Store,
@@ -116,6 +156,7 @@ export class ChannelEventSubscriptions {
     options: ChannelEventSubscriptionOptions = {},
   ) {
     this.scriptTimeoutMs = options.scriptTimeoutMs;
+    this.codeownersResolver = options.codeownersResolver;
   }
 
   /** At start-up: mark any in-flight deliveries owned by dead engine instances as failed without blind replay,
@@ -254,8 +295,7 @@ export class ChannelEventSubscriptions {
   ): Promise<Array<{ id: string; full_name: string }>> {
     if (chat.chat_type === 'p2p') {
       if (!('actor' in caller)) return fail(403, 'channel_event_subscription_forbidden');
-      const scopedActor = this.host.personalActor(caller.actor.principal_id, chat, caller.actor.channel);
-      const ids = this.host.management.service.projects(scopedActor);
+      const ids = this.resolveAccessibleProjectIds(chat, caller.actor.principal_id, caller.actor.channel);
       const out: Array<{ id: string; full_name: string }> = [];
       for (const id of ids) {
         const p = this.store.directory.project(id);
@@ -270,6 +310,91 @@ export class ChannelEventSubscriptions {
     await this.host.serviceBindings.assertUsable(binding);
     const reach = this.host.serviceBindings.reach(binding);
     return reach.projects.map(p => ({ id: String(p.id), full_name: String(p.full_name) }));
+  }
+
+  /**
+   * Resolves all project IDs a private-chat owner can currently access within this Feishu app connector's
+   * allowed tenant scope (`personalActor` ∩ `assertApplicationProject`).
+   */
+  resolveAccessibleProjectIds(
+    chat: Row,
+    principalId: string,
+    channel: ActorContext['channel'] = 'service',
+  ): string[] {
+    if (chat.chat_type !== 'p2p') return [];
+    const scopedActor = this.host.personalActor(principalId, chat, channel);
+    const ids = this.host.management.service.projects(scopedActor);
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const rawId of ids) {
+      const id = String(rawId);
+      if (seen.has(id)) continue;
+      try {
+        this.host.assertApplicationProject(chat, id);
+        seen.add(id);
+        out.push(id);
+      } catch {
+        // Strictly confine to Feishu app's allowlisted tenants.
+      }
+    }
+    return out;
+  }
+
+  /** Checks whether an `all_accessible` personal subscription currently reaches `projectId`. */
+  async canAccessAllAccessibleProject(row: Row, projectId: string): Promise<boolean> {
+    if (row.kind !== 'personal' || row.project_scope !== 'all_accessible' || !row.owner_id) return false;
+    try {
+      const chat = await this.host.employees.chat(String(row.chat_id));
+      if (chat.chat_type !== 'p2p') return false;
+      await this.owner(chat, String(row.owner_id));
+      this.host.assertApplicationProject(chat, projectId);
+      return this.resolveAccessibleProjectIds(chat, String(row.owner_id), 'api').includes(projectId);
+    } catch {
+      return false;
+    }
+  }
+
+  /** Resolves whether a LaunchPad principal currently has an active bound GitHub identity. */
+  resolveGitHubIdentitySummary(principalId: string): { bound: boolean; login: string | null } {
+    const profile = resolvePersonalIdentityByPrincipal(this.store, principalId);
+    const gh = profile?.github;
+    if (!gh || (!gh.github_user_id && !gh.login)) {
+      return { bound: false, login: null };
+    }
+    return { bound: true, login: gh.login || null };
+  }
+
+  private assertPersonalCapabilitiesAllowed(
+    chat: Row,
+    projectScope: ProjectScope,
+    personalFilters: PersonalEventFilters,
+  ): void {
+    if (chat.chat_type === 'p2p') return;
+    if (projectScope === 'all_accessible') {
+      fail(403, 'channel_event_personal_scope_p2p_only', 'project_scope', {
+        detail: '仅飞书私聊个人订阅支持「我有权限的全部项目」（all_accessible），群聊订阅必须显式指定本群绑定范围内的项目。',
+      });
+    }
+    if (hasAnyPersonalFilterKey(personalFilters)) {
+      fail(403, 'channel_event_personal_filters_p2p_only', 'personal_filters', {
+        detail: '个人事件筛选条件（personal_filters）仅支持飞书私聊个人订阅，群聊订阅不支持。',
+      });
+    }
+  }
+
+  private assertGitHubIdentityBoundIfRequired(
+    principalId: string,
+    personalFilters: PersonalEventFilters,
+  ): void {
+    if (!hasPositivePersonalFilters(personalFilters)) return;
+    const gh = this.resolveGitHubIdentitySummary(principalId);
+    if (gh.bound) return;
+    const base = this.host.options.origin ? this.host.options.origin.replace(/\/+$/, '') : '';
+    const bindUrl = base ? `${base}/#/identity` : '/#/identity';
+    fail(400, 'github_identity_required', 'personal_filters', {
+      detail: `启用个人 GitHub 事件筛选（如 @我、请求我检视、指派给我、CODEOWNERS 或我创建的 PR/Issue）前，请先在「账号与权限」（${bindUrl}）完成 GitHub 身份绑定。`,
+      bind_url: bindUrl,
+    });
   }
 
   /** Resolves explicit project names/IDs strictly inside the chat's current authorized scope. */
@@ -295,6 +420,35 @@ export class ChannelEventSubscriptions {
     return resolved;
   }
 
+  private async resolveProjectScopeAndIds(
+    chat: Row,
+    caller: { actor: ActorContext } | { binding: Row },
+    rawScope: unknown,
+    rawProjects: unknown,
+    fallbackScope: ProjectScope = 'selected',
+  ): Promise<{ projectScope: ProjectScope; resolvedProjectIds: string[] }> {
+    const projectScope = validateProjectScope(rawScope, fallbackScope);
+    if (projectScope === 'all_accessible') {
+      if (chat.chat_type !== 'p2p') {
+        fail(403, 'channel_event_personal_scope_p2p_only', 'project_scope', {
+          detail: '仅飞书私聊个人订阅支持「我有权限的全部项目」（all_accessible），群聊订阅必须显式指定本群绑定范围内的项目。',
+        });
+      }
+      if (rawProjects !== undefined && rawProjects !== null) {
+        if (!Array.isArray(rawProjects)) {
+          fail(400, 'channel_event_project_invalid', 'projects');
+        } else if (rawProjects.length > 0) {
+          fail(400, 'channel_event_project_scope_conflict', 'projects', {
+            detail: '当 project_scope 为 all_accessible 时无需指定 projects，请省略或传空数组。',
+          });
+        }
+      }
+      return { projectScope: 'all_accessible', resolvedProjectIds: [] };
+    }
+    const resolvedProjectIds = await this.resolveProjects(chat, caller, rawProjects);
+    return { projectScope: 'selected', resolvedProjectIds };
+  }
+
   // --- Serialization & Views -----------------------------------------------------------------------------------------
   private openPrompt(row: Row): string {
     if (!row.prompt) return '';
@@ -304,10 +458,16 @@ export class ChannelEventSubscriptions {
 
   parseSpec(row: Row): ChannelEventSubscriptionSpec {
     const deliveryMode: DeliveryMode = row.delivery_mode === 'direct_template' ? 'direct_template' : 'assistant_readonly';
+    const projectScope: ProjectScope = row.kind === 'personal' && row.project_scope === 'all_accessible'
+      ? 'all_accessible'
+      : 'selected';
     const prompt = this.openPrompt(row);
-    const projects = JSON.parse(String(row.projects || '[]')) as string[];
+    const projects = projectScope === 'all_accessible'
+      ? []
+      : (JSON.parse(String(row.projects || '[]')) as string[]);
     const events = JSON.parse(String(row.events || '[]')) as ChannelEventType[];
     const filters = JSON.parse(String(row.filters || '{}')) as ChannelEventFilters;
+    const personalFilters = row.kind === 'personal' ? parseStoredPersonalFilters(row.personal_filters) : {};
     const filterScript = typeof row.filter_script === 'string' && row.filter_script.trim()
       ? row.filter_script
       : null;
@@ -319,9 +479,11 @@ export class ChannelEventSubscriptions {
       delivery_mode: deliveryMode,
       prompt,
       filter_script: filterScript,
+      project_scope: projectScope,
       projects,
       events,
       filters,
+      personal_filters: personalFilters,
       timezone: String(row.timezone || 'Asia/Shanghai'),
       aggregate_ms: Number(row.aggregate_ms ?? 0),
       cooldown_ms: Number(row.cooldown_ms ?? 0),
@@ -363,6 +525,7 @@ export class ChannelEventSubscriptions {
       batch_id: null,
       reason: lastError,
       error: ['dead', 'unknown', 'blocked', 'failed'].includes(state) ? lastError : null,
+      match_reasons: parseJsonArrayStrings(latestEv?.match_reasons),
       script_decision: latestEv?.script_decision ?? null,
       script_reason: latestEv?.script_reason ?? null,
       script_tags: parseJsonArrayStrings(latestEv?.script_tags),
@@ -403,6 +566,7 @@ export class ChannelEventSubscriptions {
       batch_id: row.batch_id ?? null,
       reason: row.reason ?? null,
       error: row.error ?? null,
+      match_reasons: parseJsonArrayStrings(row.match_reasons),
       script_decision: row.script_decision ?? null,
       script_reason: row.script_reason ?? null,
       script_tags: parseJsonArrayStrings(row.script_tags),
@@ -438,11 +602,13 @@ export class ChannelEventSubscriptions {
       filter_script: spec.filter_script,
       has_filter_script: Boolean(spec.filter_script),
       script_dependencies: spec.filter_script ? detectScriptDataDependencies(spec.filter_script) : [],
+      project_scope: spec.project_scope,
       projects: projectEntries,
       project_ids: spec.projects,
       project_names: projectEntries.map(p => p.full_name),
       events: spec.events,
       filters: spec.filters,
+      personal_filters: spec.personal_filters,
       timezone: spec.timezone,
       aggregate_ms: spec.aggregate_ms,
       cooldown_ms: spec.cooldown_ms,
@@ -549,7 +715,12 @@ export class ChannelEventSubscriptions {
     const availableProjects = manageable
       ? await this.allowedProjects(chat, { actor }).catch(() => [])
       : [];
+    const githubIdentity = chat.chat_type === 'p2p'
+      ? this.resolveGitHubIdentitySummary(actor.principal_id)
+      : undefined;
     return {
+      chat_type: String(chat.chat_type),
+      ...(githubIdentity ? { github_identity: githubIdentity } : {}),
       can_manage: manageable,
       available_projects: availableProjects,
       event_catalog: CHANNEL_EVENT_TYPES.map(type => ({ type, ...CHANNEL_EVENT_METADATA[type] })),
@@ -580,7 +751,16 @@ export class ChannelEventSubscriptions {
     const availableProjects = manageable && activeChat
       ? await this.allowedProjects(activeChat, { actor }).catch(() => [])
       : [];
+    let githubIdentity: { bound: boolean; login: string | null } | undefined;
+    if (chat.chat_type === 'p2p') {
+      const ownerRow = await channelGet(this.store, 'SELECT principal_id FROM channel_personal_owners WHERE chat_id=?', chat.id);
+      githubIdentity = ownerRow?.principal_id
+        ? this.resolveGitHubIdentitySummary(String(ownerRow.principal_id))
+        : { bound: false, login: null };
+    }
     return {
+      chat_type: String(chat.chat_type),
+      ...(githubIdentity ? { github_identity: githubIdentity } : {}),
       can_manage: manageable,
       available_projects: availableProjects,
       event_catalog: CHANNEL_EVENT_TYPES.map(type => ({ type, ...CHANNEL_EVENT_METADATA[type] })),
@@ -592,9 +772,27 @@ export class ChannelEventSubscriptions {
     fields(input, [...MUTABLE_FIELDS]);
     const chat = await this.host.employees.chat(chatId);
     await this.manage(actor, chat);
-    const projectIds = await this.resolveProjects(chat, { actor }, input.projects);
-    const saved = await this.insert(chat, actor.principal_id, input, projectIds);
-    const warnings = await this.webhookWarnings(projectIds, validateEvents(input.events));
+    const personalFilters = validatePersonalEventFilters(input.personal_filters);
+    const { projectScope, resolvedProjectIds } = await this.resolveProjectScopeAndIds(
+      chat,
+      { actor },
+      input.project_scope,
+      input.projects,
+    );
+    this.assertPersonalCapabilitiesAllowed(chat, projectScope, personalFilters);
+    if (chat.chat_type === 'p2p') {
+      this.assertGitHubIdentityBoundIfRequired(actor.principal_id, personalFilters);
+    }
+    const saved = await this.insert(
+      chat,
+      actor.principal_id,
+      { ...input, project_scope: projectScope, personal_filters: personalFilters },
+      resolvedProjectIds,
+    );
+    const warnProjectIds = projectScope === 'all_accessible'
+      ? (await this.allowedProjects(chat, { actor })).slice(0, 20).map(p => p.id)
+      : resolvedProjectIds;
+    const warnings = await this.webhookWarnings(warnProjectIds, validateEvents(input.events));
     return { subscription: await this.view(saved), ...(warnings.length ? { warnings } : {}) };
   }
 
@@ -607,6 +805,10 @@ export class ChannelEventSubscriptions {
     }
     const now = this.clock();
     const spec = validateSubscriptionSpec(input, resolvedProjectIds, { nowMs: now });
+    this.assertPersonalCapabilitiesAllowed(chat, spec.project_scope, spec.personal_filters);
+    if (chat.chat_type === 'p2p') {
+      this.assertGitHubIdentityBoundIfRequired(by, spec.personal_filters);
+    }
     await this.assertValidFilterScript(spec.filter_script);
 
     const enabled = input.enabled !== false;
@@ -614,12 +816,14 @@ export class ChannelEventSubscriptions {
     const sealed = this.store.secrets.seal({ prompt: spec.prompt }, 'channel-event-sub:' + id);
     await this.store.pg.transaction(async sql => {
       await sql`INSERT INTO channel_event_subscriptions
-        (id, chat_id, kind, owner_id, created_by, name, delivery_mode, destination_id, prompt, filter_script, projects, events, filters, has_semantic_filter,
+        (id, chat_id, kind, owner_id, created_by, name, delivery_mode, destination_id, prompt, filter_script,
+         project_scope, projects, events, filters, personal_filters, has_semantic_filter,
          timezone, aggregate_ms, cooldown_ms, quiet_start, quiet_end, quiet_policy, max_triggers_per_day,
          max_script_error_escalations_per_day, write_policy, state, reason, revision, conversation_id, last_triggered_at, created_at, updated_at)
        VALUES (${id}, ${chat.id}, ${chat.chat_type === 'p2p' ? 'personal' : 'group'}, ${chat.chat_type === 'p2p' ? by : null}, ${by},
          ${spec.name}, ${spec.delivery_mode}, ${null}, ${sealed}, ${spec.filter_script},
-         ${JSON.stringify(spec.projects)}, ${JSON.stringify(spec.events)}, ${JSON.stringify(spec.filters)}, 0,
+         ${spec.project_scope}, ${JSON.stringify(spec.projects)}, ${JSON.stringify(spec.events)}, ${JSON.stringify(spec.filters)},
+         ${JSON.stringify(spec.personal_filters)}::text::jsonb, 0,
          ${spec.timezone}, ${spec.aggregate_ms}, ${spec.cooldown_ms}, ${spec.quiet_start}, ${spec.quiet_end}, ${spec.quiet_policy},
          ${spec.max_triggers_per_day}, ${spec.max_script_error_escalations_per_day}, 'read_only',
          ${enabled ? 'active' : 'paused'}, ${enabled ? null : 'user_paused'}, 1, ${null}, ${null}, ${now}, ${now})`;
@@ -641,7 +845,10 @@ export class ChannelEventSubscriptions {
     if (!(pauseOnly && this.platform(actor))) await this.manage(actor, chat);
     const updated = await this.change(old, chat, { actor }, actor.principal_id, input);
     const spec = this.parseSpec(updated);
-    const warnings = await this.webhookWarnings(spec.projects, spec.events);
+    const warnProjectIds = spec.project_scope === 'all_accessible'
+      ? (await this.allowedProjects(chat, { actor })).slice(0, 20).map(p => p.id)
+      : spec.projects;
+    const warnings = await this.webhookWarnings(warnProjectIds, spec.events);
     return { subscription: await this.view(updated), ...(warnings.length ? { warnings } : {}) };
   }
 
@@ -672,16 +879,33 @@ export class ChannelEventSubscriptions {
     const current = this.parseSpec(old);
     let nextSpec = current;
     if (hasSpecChange) {
-      const resolvedProjects = input.projects !== undefined
-        ? await this.resolveProjects(chat, caller, input.projects)
-        : await this.resolveProjects(chat, caller, current.projects);
+      const nextPersonalFilters = input.personal_filters !== undefined
+        ? validatePersonalEventFilters(input.personal_filters)
+        : current.personal_filters;
+      const nextRawScope = input.project_scope !== undefined ? input.project_scope : current.project_scope;
+      const nextRawProjects = input.projects !== undefined
+        ? input.projects
+        : (nextRawScope === 'all_accessible' ? undefined : current.projects);
+      const { projectScope: nextProjectScope, resolvedProjectIds: resolvedProjects } = await this.resolveProjectScopeAndIds(
+        chat,
+        caller,
+        nextRawScope,
+        nextRawProjects,
+        current.project_scope,
+      );
+      this.assertPersonalCapabilitiesAllowed(chat, nextProjectScope, nextPersonalFilters);
+      if (chat.chat_type === 'p2p') {
+        this.assertGitHubIdentityBoundIfRequired(String(old.owner_id ?? by), nextPersonalFilters);
+      }
       const merged: Json = {
         name: input.name !== undefined ? input.name : current.name,
         delivery_mode: input.delivery_mode !== undefined ? input.delivery_mode : current.delivery_mode,
         prompt: input.prompt !== undefined ? input.prompt : current.prompt,
         filter_script: input.filter_script !== undefined ? input.filter_script : current.filter_script,
+        project_scope: nextProjectScope,
         events: input.events !== undefined ? input.events : current.events,
         filters: input.filters !== undefined ? input.filters : current.filters,
+        personal_filters: nextPersonalFilters,
         timezone: input.timezone !== undefined ? input.timezone : current.timezone,
         aggregate_ms: input.aggregate_ms !== undefined ? input.aggregate_ms : current.aggregate_ms,
         cooldown_ms: input.cooldown_ms !== undefined ? input.cooldown_ms : current.cooldown_ms,
@@ -695,12 +919,21 @@ export class ChannelEventSubscriptions {
           ? input.max_script_error_escalations_per_day
           : current.max_script_error_escalations_per_day,
       };
-      nextSpec = validateSubscriptionSpec(merged, resolvedProjects, { nowMs: now, defaultDeliveryMode: current.delivery_mode });
+      nextSpec = validateSubscriptionSpec(merged, resolvedProjects, {
+        nowMs: now,
+        defaultDeliveryMode: current.delivery_mode,
+        defaultProjectScope: current.project_scope,
+      });
       if (input.filter_script !== undefined) {
         await this.assertValidFilterScript(nextSpec.filter_script);
       }
     } else if (input.enabled === true) {
-      await this.resolveProjects(chat, caller, current.projects);
+      if (current.project_scope === 'selected') {
+        await this.resolveProjects(chat, caller, current.projects);
+      }
+      if (chat.chat_type === 'p2p') {
+        this.assertGitHubIdentityBoundIfRequired(String(old.owner_id ?? by), current.personal_filters);
+      }
     }
 
     const enabled = input.enabled === undefined ? old.state === 'active' : input.enabled === true;
@@ -709,19 +942,21 @@ export class ChannelEventSubscriptions {
       : old.prompt;
     const scriptChanged = nextSpec.filter_script !== current.filter_script;
     const modeChanged = nextSpec.delivery_mode !== current.delivery_mode;
+    const personalCriteriaChanged = nextSpec.project_scope !== current.project_scope
+      || JSON.stringify(nextSpec.personal_filters) !== JSON.stringify(current.personal_filters);
 
     const updatedRow = await channelTransaction(this.store, async () => {
       const locked = await channelGet(this.store, "SELECT * FROM channel_event_subscriptions WHERE id=? AND state<>'deleted' FOR UPDATE", old.id);
       if (!locked || Number(locked.revision) !== Number(old.revision)) {
         return fail(409, 'channel_event_subscription_revision_conflict');
       }
-      const nextDestinationId = nextSpec.delivery_mode === 'direct_template'
+      const nextDestinationId = nextSpec.delivery_mode === 'direct_template' && nextSpec.project_scope === 'selected'
         ? (nextSpec.projects.length === 1 && current.projects.length === 1 && nextSpec.projects[0] === current.projects[0] ? (locked.destination_id ?? null) : null)
         : null;
       const result = await channelRun(
         this.store,
         `UPDATE channel_event_subscriptions
-         SET name=?, delivery_mode=?, destination_id=?, prompt=?, filter_script=?, projects=?, events=?, filters=?, has_semantic_filter=0,
+         SET name=?, delivery_mode=?, destination_id=?, prompt=?, filter_script=?, project_scope=?, projects=?, events=?, filters=?, personal_filters=?::text::jsonb, has_semantic_filter=0,
              timezone=?, aggregate_ms=?, cooldown_ms=?, quiet_start=?, quiet_end=?, quiet_policy=?,
              max_triggers_per_day=?, max_script_error_escalations_per_day=?, state=?, reason=?, revision=revision+1, updated_at=?
          WHERE id=? AND revision=? AND state<>'deleted'
@@ -731,9 +966,11 @@ export class ChannelEventSubscriptions {
         nextDestinationId,
         sealed,
         nextSpec.filter_script,
+        nextSpec.project_scope,
         JSON.stringify(nextSpec.projects),
         JSON.stringify(nextSpec.events),
         JSON.stringify(nextSpec.filters),
+        JSON.stringify(nextSpec.personal_filters),
         nextSpec.timezone,
         nextSpec.aggregate_ms,
         nextSpec.cooldown_ms,
@@ -763,7 +1000,7 @@ export class ChannelEventSubscriptions {
         }
       }
       if (hasSpecChange) {
-        if (nextSpec.delivery_mode === 'direct_template') {
+        if (nextSpec.delivery_mode === 'direct_template' || personalCriteriaChanged) {
           await sql`UPDATE channel_event_deliveries
             SET state='suppressed', reason='subscription_updated', engine_owner=NULL, updated_at=${now}
             WHERE subscription_id=${String(old.id)} AND state='pending'`;
@@ -889,7 +1126,7 @@ export class ChannelEventSubscriptions {
     };
   }
 
-  /** Dry-run preview against up to 7 days of recorded `channel_event_feed` history (Stage 1 + QuickJS WASM four-state script, 0 LLM cost). */
+  /** Dry-run preview against up to 7 days of recorded `channel_event_feed` history (Stage 1 + personal_filters + QuickJS WASM four-state script, 0 LLM cost). */
   async previewDryRun(
     actor: ActorContext,
     chatId: string,
@@ -897,9 +1134,11 @@ export class ChannelEventSubscriptions {
   ): Promise<Json> {
     fields(input, [
       'delivery_mode',
+      'project_scope',
       'projects',
       'events',
       'filters',
+      'personal_filters',
       'filter_script',
       'timezone',
       'aggregate_ms',
@@ -956,7 +1195,19 @@ export class ChannelEventSubscriptions {
     events: ChannelEventType[],
     filters: ChannelEventFilters,
     now: number,
-  ): Promise<{ scanned: number; truncated: boolean; matched: Array<ReturnType<typeof readEventFeedRow>> }> {
+    personal?: {
+      principalId: string;
+      personalFilters: PersonalEventFilters;
+    } | null,
+  ): Promise<{
+    scanned: number;
+    truncated: boolean;
+    matched: Array<ReturnType<typeof readEventFeedRow> & { match_reasons?: PersonalMatchReason[] }>;
+    warnings: Json[];
+  }> {
+    if (!projectIds.length) {
+      return { scanned: 0, truncated: false, matched: [], warnings: [] };
+    }
     const since = now - CHANNEL_EVENT_LIMITS.dry_run_window_ms;
     const scanLimit = CHANNEL_EVENT_LIMITS.dry_run_scan_limit;
     const rawFeedRows = await this.store.pg.sql`SELECT id, project_id, event_type, dedup_key, incident, payload, created_at
@@ -968,15 +1219,75 @@ export class ChannelEventSubscriptions {
       LIMIT ${scanLimit + 1}`;
     const truncated = rawFeedRows.length > scanLimit;
     const feedRows = (truncated ? rawFeedRows.slice(0, scanLimit) : rawFeedRows).reverse();
+    const warnings: Json[] = [];
 
-    const matched: Array<ReturnType<typeof readEventFeedRow>> = [];
+    const usePersonal = Boolean(personal && isPersonalMatcherActive(personal.personalFilters));
+    const matched: Array<ReturnType<typeof readEventFeedRow> & { match_reasons?: PersonalMatchReason[] }> = [];
+    let missingReviewRequestFields = false;
+    let sawPrForCodeowners = false;
+
     for (const row of feedRows) {
       const parsed = readEventFeedRow(row);
-      if (matchStage1({ projects: projectIds, events, filters }, parsed)) {
+      if (usePersonal && personal) {
+        if (
+          personal.personalFilters.review_requested_for_me
+          && parsed.event_type.startsWith('pull_request.')
+          && !Array.isArray(parsed.payload.requested_reviewers)
+          && !parsed.payload.requested_reviewer
+          && !Array.isArray(parsed.payload.requested_teams)
+          && !parsed.payload.requested_team
+        ) {
+          missingReviewRequestFields = true;
+        }
+        if (requiresCodeownersResolution(personal.personalFilters) && parsed.event_type.startsWith('pull_request.')) {
+          sawPrForCodeowners = true;
+        }
+        const res = await evaluatePersonalEventMatch(
+          this.store,
+          personal.principalId,
+          {
+            events,
+            filters,
+            personal_filters: personal.personalFilters,
+            filter_script: null,
+          },
+          {
+            project_id: parsed.project_id,
+            repository: typeof parsed.payload.repository === 'string' ? parsed.payload.repository : null,
+            event_type: parsed.event_type,
+            dedup_key: parsed.dedup_key,
+            created_at: parsed.created_at,
+            payload: parsed.payload,
+          },
+          {
+            // Strictly zero GitHub API calls during dry-run previews.
+            codeownersResolver: ZERO_API_DRY_RUN_CODEOWNERS_RESOLVER,
+          },
+        );
+        if (res.matched) {
+          matched.push({ ...parsed, match_reasons: res.match_reasons });
+        }
+      } else if (matchStage1({ projects: projectIds, events, filters }, parsed)) {
         matched.push(parsed);
       }
     }
-    return { scanned: feedRows.length, truncated, matched };
+
+    if (usePersonal && personal && requiresCodeownersResolution(personal.personalFilters)) {
+      warnings.push({
+        code: 'codeowner_preview_skipped_zero_api',
+        message: sawPrForCodeowners
+          ? '试跑模式不调用 GitHub API 拉取历史 PR 改动文件与 CODEOWNERS；保存订阅后，新到达的 PR 事件将按需基于基准分支 CODEOWNERS 实时匹配。'
+          : '试跑模式不调用 GitHub API 解析 CODEOWNERS；保存订阅后，新到达的 PR 事件将按需基于基准分支 CODEOWNERS 实时匹配。',
+      });
+    }
+    if (missingReviewRequestFields) {
+      warnings.push({
+        code: 'personal_fields_missing_in_history',
+        message: '部分历史 PR 事件记录早于个人关联字段扩展，缺少 requested_reviewers 快照；保存订阅后新到达的事件将包含完整字段。',
+      });
+    }
+
+    return { scanned: feedRows.length, truncated, matched, warnings };
   }
 
   /** Used by read-only callback `event_filter_script_assist` to produce a before/after 7-day dry-run comparison. */
@@ -986,7 +1297,15 @@ export class ChannelEventSubscriptions {
   ): Promise<ScriptDryRunDiffSummary> {
     const spec = this.parseSpec(sub);
     const now = this.clock();
-    const { scanned, matched } = await this.loadRecentFeedMatched(spec.projects, spec.events, spec.filters, now);
+    const projectIds = spec.project_scope === 'all_accessible' && sub.kind === 'personal' && sub.owner_id
+      ? await this.host.employees.chat(String(sub.chat_id))
+          .then(chat => this.resolveAccessibleProjectIds(chat, String(sub.owner_id), 'service'))
+          .catch(() => [])
+      : spec.projects;
+    const personal = sub.kind === 'personal' && sub.owner_id && isPersonalMatcherActive(spec.personal_filters)
+      ? { principalId: String(sub.owner_id), personalFilters: spec.personal_filters }
+      : null;
+    const { scanned, matched } = await this.loadRecentFeedMatched(projectIds, spec.events, spec.filters, now, personal);
     const envelopes = matched.map(ev => fromChannelEventItem(ev, this.store));
 
     const evaluateCounts = async (script: string) => {
@@ -1020,16 +1339,36 @@ export class ChannelEventSubscriptions {
     projectIds: string[],
     input: Json,
     defaultDeliveryMode: DeliveryMode = 'assistant_readonly',
+    options: {
+      projectScope?: ProjectScope;
+      personal?: { principalId: string; personalFilters: PersonalEventFilters } | null;
+    } = {},
   ): Promise<Json> {
     const now = this.clock();
     const deliveryMode = validateDeliveryMode(input.delivery_mode, defaultDeliveryMode);
+    const projectScope = options.projectScope ?? validateProjectScope(input.project_scope, 'selected');
     const events = validateEvents(input.events);
     const filters = validateFilters(input.filters);
     const timing = validateSubscriptionTimingAndBudgets(input, now, deliveryMode);
     const filterScript = normalizeOptionalFilterScript(input.filter_script);
 
-    const { scanned, truncated, matched } = await this.loadRecentFeedMatched(projectIds, events, filters, now);
-    const warnings = await this.webhookWarnings(projectIds, events);
+    const { scanned, truncated, matched, warnings: feedWarnings } = await this.loadRecentFeedMatched(
+      projectIds,
+      events,
+      filters,
+      now,
+      options.personal ?? null,
+    );
+    const warnings = [
+      ...feedWarnings,
+      ...(await this.webhookWarnings(projectIds.slice(0, 20), events)),
+    ];
+    if (projectScope === 'all_accessible' && projectIds.length === 0) {
+      warnings.push({
+        code: 'no_accessible_projects',
+        message: '当前飞书应用范围内暂无你有权访问的项目。',
+      });
+    }
 
     let scriptSummary: Json | null = null;
     const scriptByIndex = new Map<number, {
@@ -1105,6 +1444,7 @@ export class ChannelEventSubscriptions {
         title: m.payload.title ?? m.payload.display_title ?? m.payload.workflow_run_name ?? m.payload.tag_name ?? null,
         html_url: m.payload.html_url ?? m.payload.console_url ?? null,
         created_at: m.created_at,
+        ...(m.match_reasons?.length ? { match_reasons: m.match_reasons } : {}),
         ...(scriptRes
           ? {
               script_decision: scriptRes.decision,
@@ -1121,6 +1461,11 @@ export class ChannelEventSubscriptions {
     return {
       window_days: 7,
       delivery_mode: deliveryMode,
+      project_scope: projectScope,
+      ...(projectScope === 'all_accessible' ? { resolved_project_count: projectIds.length } : {}),
+      ...(options.personal && isPersonalMatcherActive(options.personal.personalFilters)
+        ? { personal_filters: options.personal.personalFilters }
+        : {}),
       scanned_events: scanned,
       truncated,
       stage1_matched: matched.length,
@@ -1137,8 +1482,27 @@ export class ChannelEventSubscriptions {
     caller: { actor: ActorContext } | { binding: Row },
     input: Json,
   ): Promise<Json> {
-    const projectIds = await this.resolveProjects(chat, caller, input.projects);
-    return this.runDryRunForResolvedProjects(projectIds, input);
+    const personalFilters = validatePersonalEventFilters(input.personal_filters);
+    const { projectScope, resolvedProjectIds } = await this.resolveProjectScopeAndIds(
+      chat,
+      caller,
+      input.project_scope,
+      input.projects,
+    );
+    this.assertPersonalCapabilitiesAllowed(chat, projectScope, personalFilters);
+    if (chat.chat_type === 'p2p' && 'actor' in caller) {
+      this.assertGitHubIdentityBoundIfRequired(caller.actor.principal_id, personalFilters);
+    }
+    const effectiveProjectIds = projectScope === 'all_accessible'
+      ? (await this.allowedProjects(chat, caller)).map(p => p.id)
+      : resolvedProjectIds;
+    const personal = chat.chat_type === 'p2p' && 'actor' in caller && isPersonalMatcherActive(personalFilters)
+      ? { principalId: caller.actor.principal_id, personalFilters }
+      : null;
+    return this.runDryRunForResolvedProjects(effectiveProjectIds, input, 'assistant_readonly', {
+      projectScope,
+      personal,
+    });
   }
 
   /**
@@ -1172,7 +1536,13 @@ export class ChannelEventSubscriptions {
         await this.assertValidFilterScript(candidate);
         const diff = await this.compareScriptDryRunForSubscription(liveSub, candidate);
         const now = this.clock();
-        const { matched } = await this.loadRecentFeedMatched(liveSpec.projects, liveSpec.events, liveSpec.filters, now);
+        const projectIds = liveSpec.project_scope === 'all_accessible' && liveSub.kind === 'personal' && liveSub.owner_id
+          ? this.resolveAccessibleProjectIds(chat, String(liveSub.owner_id), 'service')
+          : liveSpec.projects;
+        const personal = liveSub.kind === 'personal' && liveSub.owner_id && isPersonalMatcherActive(liveSpec.personal_filters)
+          ? { principalId: String(liveSub.owner_id), personalFilters: liveSpec.personal_filters }
+          : null;
+        const { matched } = await this.loadRecentFeedMatched(projectIds, liveSpec.events, liveSpec.filters, now, personal);
         const envelopes = matched.map(ev => fromChannelEventItem(ev, this.store));
         const afterRun = await dryRunFilterScript(candidate, envelopes, { timeoutMs: this.scriptTimeoutMs });
         return {
@@ -1262,6 +1632,7 @@ export class ChannelEventSubscriptions {
       const allIds = [...groups, ...personal].map(c => String(c.id));
       const profiles = await chatProfiles(this.store, allIds);
       return {
+        github_identity: this.resolveGitHubIdentitySummary(caller.actor.principal_id),
         groups: groups.map(c => ({
           group_id: c.id,
           chat_id: c.id,
@@ -1336,7 +1707,9 @@ export class ChannelEventSubscriptions {
       );
       return {
         chat_id: targetChat.id,
+        chat_type: String(targetChat.chat_type),
         kind: targetChat.chat_type === 'p2p' ? 'personal' : 'group',
+        ...(targetChat.chat_type === 'p2p' ? { github_identity: this.resolveGitHubIdentitySummary(authorId) } : {}),
         subscriptions: await this.views(rows),
       };
     }
@@ -1344,9 +1717,27 @@ export class ChannelEventSubscriptions {
       return this.executeDryRun(targetChat, scopeCaller, spec);
     }
     if (action === 'create') {
-      const projectIds = await this.resolveProjects(targetChat, scopeCaller, spec.projects);
-      const saved = await this.insert(targetChat, authorId, { timezone: 'Asia/Shanghai', ...spec }, projectIds);
-      const warnings = await this.webhookWarnings(projectIds, validateEvents(spec.events));
+      const personalFilters = validatePersonalEventFilters(spec.personal_filters);
+      const { projectScope, resolvedProjectIds } = await this.resolveProjectScopeAndIds(
+        targetChat,
+        scopeCaller,
+        spec.project_scope,
+        spec.projects,
+      );
+      this.assertPersonalCapabilitiesAllowed(targetChat, projectScope, personalFilters);
+      if (targetChat.chat_type === 'p2p') {
+        this.assertGitHubIdentityBoundIfRequired(authorId, personalFilters);
+      }
+      const saved = await this.insert(
+        targetChat,
+        authorId,
+        { timezone: 'Asia/Shanghai', ...spec, project_scope: projectScope, personal_filters: personalFilters },
+        resolvedProjectIds,
+      );
+      const warnProjectIds = projectScope === 'all_accessible'
+        ? (await this.allowedProjects(targetChat, scopeCaller)).slice(0, 20).map(p => p.id)
+        : resolvedProjectIds;
+      const warnings = await this.webhookWarnings(warnProjectIds, validateEvents(spec.events));
       return { subscription: await this.view(saved), ...(warnings.length ? { warnings } : {}) };
     }
     if (!['update', 'pause', 'resume', 'delete', 'history'].includes(action)) {
@@ -1364,7 +1755,10 @@ export class ChannelEventSubscriptions {
     }
     const updated = await this.change(old, targetChat, scopeCaller, authorId, spec);
     const parsed = this.parseSpec(updated);
-    const warnings = await this.webhookWarnings(parsed.projects, parsed.events);
+    const warnProjectIds = parsed.project_scope === 'all_accessible'
+      ? (await this.allowedProjects(targetChat, scopeCaller)).slice(0, 20).map(p => p.id)
+      : parsed.projects;
+    const warnings = await this.webhookWarnings(warnProjectIds, parsed.events);
     return { subscription: await this.view(updated), ...(warnings.length ? { warnings } : {}) };
   }
 
@@ -1422,11 +1816,16 @@ export class ChannelEventSubscriptions {
     spec: ChannelEventSubscriptionSpec,
     ev: { project_id: string; event_type: string; dedup_key: string; created_at: number; payload: Json },
     now: number,
+    options: {
+      preEvaluatedScript?: EventFilterResult | null;
+      matchReasons?: PersonalMatchReason[];
+    } = {},
   ): Promise<{
     state: 'pending' | 'filtered_script' | 'suppressed';
     reason: string | null;
     deliverAfter: number;
     day: number;
+    matchReasons: PersonalMatchReason[];
     scriptDecision: EventFilterDecision | null;
     scriptReason: string | null;
     scriptTags: string[] | null;
@@ -1439,6 +1838,7 @@ export class ChannelEventSubscriptions {
     const plan = computeDeliverAfter(spec, now);
     const deliverAfter = plan.action === 'drop' ? now : plan.deliverAfter;
     const day = localDayKey(deliverAfter, spec.timezone);
+    const matchReasons = options.matchReasons ?? [];
 
     if (!spec.filter_script) {
       return {
@@ -1446,6 +1846,7 @@ export class ChannelEventSubscriptions {
         reason: plan.action === 'drop' ? plan.reason : null,
         deliverAfter,
         day,
+        matchReasons,
         scriptDecision: null,
         scriptReason: null,
         scriptTags: null,
@@ -1457,8 +1858,8 @@ export class ChannelEventSubscriptions {
     }
 
     const scriptDigest = computeScriptDigest(spec.filter_script);
-    const envelope = fromChannelEventItem(ev, this.store);
-    const res = await evaluateFilterScript(spec.filter_script, envelope, { timeoutMs: this.scriptTimeoutMs });
+    const res = options.preEvaluatedScript
+      ?? await evaluateFilterScript(spec.filter_script, fromChannelEventItem(ev, this.store), { timeoutMs: this.scriptTimeoutMs });
 
     if (res.decision === 'ignore') {
       return {
@@ -1466,6 +1867,7 @@ export class ChannelEventSubscriptions {
         reason: res.reason,
         deliverAfter: now,
         day: localDayKey(now, spec.timezone),
+        matchReasons,
         scriptDecision: 'ignore',
         scriptReason: res.reason,
         scriptTags: res.tags,
@@ -1482,6 +1884,7 @@ export class ChannelEventSubscriptions {
         reason: plan.action === 'drop' ? plan.reason : (res.decision === 'unknown' ? `script_unknown:${res.reason}`.slice(0, 180) : null),
         deliverAfter,
         day,
+        matchReasons,
         scriptDecision: res.decision,
         scriptReason: res.reason,
         scriptTags: res.tags,
@@ -1518,6 +1921,7 @@ export class ChannelEventSubscriptions {
         reason: 'script_error_folded',
         deliverAfter: now,
         day: errorDay,
+        matchReasons,
         scriptDecision: 'error',
         scriptReason: res.reason,
         scriptTags: res.tags,
@@ -1534,6 +1938,7 @@ export class ChannelEventSubscriptions {
         reason: 'script_error_circuit_open',
         deliverAfter: now,
         day: errorDay,
+        matchReasons,
         scriptDecision: 'error',
         scriptReason: res.reason,
         scriptTags: res.tags,
@@ -1551,6 +1956,7 @@ export class ChannelEventSubscriptions {
       reason: plan.action === 'drop' ? plan.reason : `script_error:${res.error_code ?? 'runtime_error'}`.slice(0, 180),
       deliverAfter,
       day,
+      matchReasons,
       scriptDecision: 'error',
       scriptReason: res.reason,
       scriptTags: res.tags,
@@ -1602,7 +2008,31 @@ export class ChannelEventSubscriptions {
       const parsedEvents = feedBatch.map(r => readEventFeedRow(r));
       const lastId = parsedEvents.at(-1)!.id;
 
-      // Evaluate Stage 1 + QuickJS filter_script outside the cursor lock transaction so sandbox work never stalls locks.
+      // Pre-resolve live accessible projects for any `all_accessible` personal subscriptions once per batch.
+      const accessibleCache = new Map<string, Set<string>>();
+      const resolveAccessibleForSub = async (sub: Row): Promise<Set<string>> => {
+        const key = `${sub.chat_id}:${sub.owner_id ?? ''}`;
+        const cached = accessibleCache.get(key);
+        if (cached) return cached;
+        const set = new Set<string>();
+        if (sub.kind === 'personal' && sub.owner_id) {
+          try {
+            const chat = await this.host.employees.chat(String(sub.chat_id));
+            if (chat.chat_type === 'p2p') {
+              await this.owner(chat, String(sub.owner_id));
+              for (const pid of this.resolveAccessibleProjectIds(chat, String(sub.owner_id), 'service')) {
+                set.add(pid);
+              }
+            }
+          } catch {
+            // Inactive chat or revoked Feishu binding -> matches nothing.
+          }
+        }
+        accessibleCache.set(key, set);
+        return set;
+      };
+
+      // Evaluate Stage 1 + personal_filters + QuickJS filter_script outside the cursor lock transaction.
       type PreparedDelivery = {
         sub: Row;
         ev: ReturnType<typeof readEventFeedRow>;
@@ -1612,15 +2042,71 @@ export class ChannelEventSubscriptions {
       const circuitAlerts: Array<{ sub: Row; spec: ChannelEventSubscriptionSpec; day: number; res: EventFilterResult }> = [];
 
       for (const ev of parsedEvents) {
+        let sharedPersonalCtx: PersonalEventMatchContext | null = null;
         for (const { row: sub, spec } of parsedSubs) {
-          if (!matchStage1(spec, ev)) continue;
-          // Skip pre-existing dedup keys before spending sandbox/error-bucket accounting.
+          if (!spec.events.includes(ev.event_type as ChannelEventType)) continue;
+          if (spec.project_scope === 'all_accessible') {
+            if (sub.kind !== 'personal' || !sub.owner_id) continue;
+            const accessible = await resolveAccessibleForSub(sub);
+            if (!accessible.has(ev.project_id)) continue;
+          } else if (!spec.projects.includes(ev.project_id)) {
+            continue;
+          }
+
+          // Skip pre-existing dedup keys before spending personal-matcher / CODEOWNERS / sandbox accounting.
           const existing = await this.store.pg.sql`SELECT 1 FROM channel_event_deliveries
             WHERE subscription_id=${String(sub.id)} AND project_id=${ev.project_id} AND dedup_key=${ev.dedup_key} LIMIT 1`;
           if (existing.length) continue;
-          const outcome = await this.evaluateSubscriptionScriptForEvent(sub, spec, ev, now);
-          prepared.push({ sub, ev, outcome });
-          if (outcome.circuitAlert) circuitAlerts.push(outcome.circuitAlert);
+
+          if (sub.kind === 'personal' && sub.owner_id && isPersonalMatcherActive(spec.personal_filters)) {
+            if (!sharedPersonalCtx) {
+              sharedPersonalCtx = createPersonalEventMatchContext(
+                this.store,
+                {
+                  project_id: ev.project_id,
+                  repository: typeof ev.payload.repository === 'string' ? ev.payload.repository : null,
+                  event_type: ev.event_type,
+                  dedup_key: ev.dedup_key,
+                  created_at: ev.created_at,
+                  payload: ev.payload,
+                },
+                {
+                  githubUrl: this.host.options.githubUrl,
+                  codeownersResolver: this.codeownersResolver,
+                },
+              );
+            }
+            const personalRes = await evaluatePersonalEventMatch(
+              this.store,
+              String(sub.owner_id),
+              {
+                events: spec.events,
+                filters: spec.filters,
+                personal_filters: spec.personal_filters,
+                filter_script: spec.filter_script,
+              },
+              sharedPersonalCtx.event,
+              {
+                context: sharedPersonalCtx,
+                githubUrl: this.host.options.githubUrl,
+                scriptTimeoutMs: this.scriptTimeoutMs,
+                scriptNonMatchPolicy: 'escalate',
+                codeownersResolver: this.codeownersResolver,
+              },
+            );
+            if (!personalRes.matched && personalRes.stage !== 'script') continue;
+            const outcome = await this.evaluateSubscriptionScriptForEvent(sub, spec, ev, now, {
+              preEvaluatedScript: personalRes.script_result ?? null,
+              matchReasons: personalRes.match_reasons,
+            });
+            prepared.push({ sub, ev, outcome });
+            if (outcome.circuitAlert) circuitAlerts.push(outcome.circuitAlert);
+          } else {
+            if (!matchEventFilters(spec.filters, ev)) continue;
+            const outcome = await this.evaluateSubscriptionScriptForEvent(sub, spec, ev, now);
+            prepared.push({ sub, ev, outcome });
+            if (outcome.circuitAlert) circuitAlerts.push(outcome.circuitAlert);
+          }
         }
       }
 
@@ -1633,12 +2119,13 @@ export class ChannelEventSubscriptions {
           const inserted = await sql`INSERT INTO channel_event_deliveries
             (id, subscription_id, chat_id, event_id, project_id, event_type, dedup_key, event_payload,
              state, batch_id, reason, error, subscription_revision, deliver_after, attempts, day,
-             message_id, turn_id, outbox_id, engine_owner,
+             message_id, turn_id, outbox_id, engine_owner, match_reasons,
              script_decision, script_reason, script_tags, script_error_code, script_error_line, script_error_fingerprint, script_digest,
              created_at, updated_at)
             VALUES (${deliveryId}, ${String(sub.id)}, ${String(sub.chat_id)}, ${ev.id}, ${ev.project_id},
               ${ev.event_type}, ${ev.dedup_key}, ${JSON.stringify(ev.payload)}, ${outcome.state}, NULL, ${outcome.reason},
               NULL, ${Number(sub.revision)}, ${outcome.deliverAfter}, 0, ${outcome.day}, NULL, NULL, NULL, NULL,
+              ${outcome.matchReasons.length ? JSON.stringify(outcome.matchReasons) : null},
               ${outcome.scriptDecision}, ${outcome.scriptReason}, ${outcome.scriptTags ? JSON.stringify(outcome.scriptTags) : null},
               ${outcome.scriptErrorCode}, ${outcome.scriptErrorLine}, ${outcome.scriptErrorFingerprint}, ${outcome.scriptDigest},
               ${now}, ${now})
@@ -1850,7 +2337,8 @@ export class ChannelEventSubscriptions {
             if (Number(item.subscription_revision) !== currentRev) {
               let payload: Json = {};
               try { payload = JSON.parse(String(item.event_payload || '{}')) as Json; } catch {}
-              if (!matchStage1(spec, { project_id: String(item.project_id), event_type: String(item.event_type) as ChannelEventType, payload })) {
+              const projectOk = spec.project_scope === 'all_accessible' || spec.projects.includes(String(item.project_id));
+              if (!projectOk || !spec.events.includes(String(item.event_type) as ChannelEventType) || !matchEventFilters(spec.filters, { event_type: String(item.event_type), payload })) {
                 staleIds.push(String(item.id));
                 continue;
               }
@@ -2093,7 +2581,8 @@ export class ChannelEventSubscriptions {
     batch: Row[],
     allowedProjectIds: Set<string>,
   ): { authorized: Row[]; revokedIds: string[]; allSubProjectsRevoked: boolean } {
-    const allSubProjectsRevoked = spec.projects.every(id => !allowedProjectIds.has(id));
+    const allSubProjectsRevoked = spec.project_scope === 'selected'
+      && spec.projects.every(id => !allowedProjectIds.has(id));
     const authorized: Row[] = [];
     const revokedIds: string[] = [];
     for (const item of batch) {
@@ -2108,12 +2597,14 @@ export class ChannelEventSubscriptions {
       let payload: Json = {};
       try { payload = JSON.parse(String(item.event_payload || '{}')) as Json; } catch {}
       const repo = this.store.directory.project(String(item.project_id));
+      const matchReasons = parseJsonArrayStrings(item.match_reasons) as PersonalMatchReason[];
       return {
         event_type: String(item.event_type),
         repository: String(payload.repository ?? repo?.full_name ?? item.project_id),
         dedup_key: String(item.dedup_key),
         created_at: Number(item.created_at),
         payload,
+        ...(matchReasons.length ? { match_reasons: matchReasons } : {}),
         script_decision: (item.script_decision ?? null) as EventFilterDecision | null,
         script_reason: item.script_reason ? String(item.script_reason) : null,
         script_tags: parseJsonArrayStrings(item.script_tags),
@@ -2144,7 +2635,12 @@ export class ChannelEventSubscriptions {
       actor = restrictActor(this.host.personalActor(owner.principal_id, chat, 'api'), syncGuard);
     }
 
-    const allowedSet = new Set(management.service.projects(actor));
+    const allowedSet = new Set(
+      management.service.projects(actor).filter(pid => {
+        try { this.host.assertApplicationProject(chat, String(pid)); return true; }
+        catch { return false; }
+      }),
+    );
     const { authorized, revokedIds, allSubProjectsRevoked } = this.filterAuthorizedBatch(spec, batch, allowedSet);
     if (allSubProjectsRevoked) {
       fail(403, 'authority_revoked');

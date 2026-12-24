@@ -1,24 +1,23 @@
 import type { Json } from '../core/security.js';
-import { EVENT_FILTER_LIMITS, PLATFORM_ALERT_EVENT_TYPES } from '../events/types.js';
+import {
+  PERSONAL_EVENT_FILTERS_SCHEMA,
+  type PersonalEventFilters,
+} from '../events/personal-filters.js';
+import {
+  EVENT_FILTER_LIMITS,
+  GITHUB_FEED_EVENT_TYPES,
+  PLATFORM_ALERT_EVENT_TYPES,
+} from '../events/types.js';
 
 export const DELIVERY_MODES = ['direct_template', 'assistant_readonly'] as const;
 export type DeliveryMode = (typeof DELIVERY_MODES)[number];
 export const DELIVERY_MODE_SET: ReadonlySet<string> = new Set(DELIVERY_MODES);
 
-export const GITHUB_CHANNEL_EVENT_TYPES = [
-  'issue.opened',
-  'issue.labeled',
-  'issue.closed',
-  'issue.commented',
-  'pull_request.opened',
-  'pull_request.ready_for_review',
-  'pull_request.merged',
-  'pull_request.closed',
-  'pull_request.review_submitted',
-  'workflow_run.completed',
-  'workflow_job.completed',
-  'release.published',
-] as const;
+export const PROJECT_SCOPES = ['selected', 'all_accessible'] as const;
+export type ProjectScope = (typeof PROJECT_SCOPES)[number];
+export const PROJECT_SCOPE_SET: ReadonlySet<string> = new Set(PROJECT_SCOPES);
+
+export const GITHUB_CHANNEL_EVENT_TYPES = GITHUB_FEED_EVENT_TYPES;
 
 export const PLATFORM_ALERT_CHANNEL_EVENT_TYPES = PLATFORM_ALERT_EVENT_TYPES;
 
@@ -37,6 +36,15 @@ export const CHANNEL_EVENT_TYPES = [
 
 export type ChannelEventType = typeof CHANNEL_EVENT_TYPES[number];
 export const CHANNEL_EVENT_TYPE_SET: ReadonlySet<string> = new Set(CHANNEL_EVENT_TYPES);
+
+/**
+ * Compatibility aliases mapping GitHub/personal-delegate event names to canonical `channel_event_feed`
+ * channel event types so callers never trigger missing-match or duplicate deliveries for the same comment/review.
+ */
+export const CHANNEL_EVENT_TYPE_ALIASES: Readonly<Record<string, ChannelEventType>> = {
+  'issue_comment.created': 'issue.commented',
+  'pull_request_review.submitted': 'pull_request.review_submitted',
+};
 
 export const CHANNEL_EVENT_CONCLUSIONS = [
   'failure',
@@ -161,9 +169,11 @@ export interface ChannelEventSubscriptionSpec {
   delivery_mode: DeliveryMode;
   prompt: string;
   filter_script: string | null;
+  project_scope: ProjectScope;
   projects: string[];
   events: ChannelEventType[];
   filters: ChannelEventFilters;
+  personal_filters: PersonalEventFilters;
   timezone: string;
   aggregate_ms: number;
   cooldown_ms: number;
@@ -197,13 +207,24 @@ export const CHANNEL_EVENT_METADATA: Readonly<Record<ChannelEventType, { categor
   'issue.labeled': { category: 'github', label: 'Issue 打标签' },
   'issue.closed': { category: 'github', label: 'Issue 关闭' },
   'issue.commented': { category: 'github', label: 'Issue/PR 评论' },
+  'issue.assigned': { category: 'github', label: 'Issue 指派' },
+  'issue.edited': { category: 'github', label: 'Issue 编辑' },
+  'issue.reopened': { category: 'github', label: 'Issue 重新打开' },
   'pull_request.opened': { category: 'github', label: 'PR 新建' },
   'pull_request.ready_for_review': { category: 'github', label: 'PR 转为待检视' },
   'pull_request.merged': { category: 'github', label: 'PR 已合入' },
   'pull_request.closed': { category: 'github', label: 'PR 未合入关闭' },
   'pull_request.review_submitted': { category: 'github', label: 'PR 检视提交' },
+  'pull_request_review_comment.created': { category: 'github', label: 'PR 行内评审评论' },
+  'pull_request.synchronize': { category: 'github', label: 'PR 推送新提交' },
+  'pull_request.review_requested': { category: 'github', label: 'PR 请求检视' },
+  'pull_request.labeled': { category: 'github', label: 'PR 打标签' },
+  'pull_request.assigned': { category: 'github', label: 'PR 指派' },
+  'pull_request.edited': { category: 'github', label: 'PR 编辑' },
+  'pull_request.reopened': { category: 'github', label: 'PR 重新打开' },
   'workflow_run.completed': { category: 'github', label: 'Actions 工作流完成' },
   'workflow_job.completed': { category: 'github', label: 'Actions 作业完成' },
+  'check_run.completed': { category: 'github', label: 'PR 检查完成' },
   'release.published': { category: 'github', label: 'Release 发布' },
   'task.needs_human': { category: 'platform', label: '平台任务需人工处理' },
   'task.completed': { category: 'platform', label: '平台任务完成' },
@@ -251,19 +272,23 @@ function buildSubscriptionTool(forManagementAssistant: boolean) {
     function: {
       name: conversationSubscriptionName,
       description:
-        'Unified Feishu event subscriptions supporting two delivery_mode options across all 22 GitHub and LaunchPad platform/alert events: '
-        + '(1) "direct_template" (deterministic zero-LLM Chinese template notifications via notification_outbox with personal profile quiet-hours dual clocks, incident aggregation, ci.failed->ci.recovered parent_id linking, unknown-delivery manual retry, optional Stage 1 filters, and optional QuickJS filter_script; prompt is optional/omitted). '
-        + '(2) "assistant_readonly" (default; wakes this chat\'s assistant in strict read-only mode to analyze, report with Markdown or a Feishu card, or stay_silent; prompt is required; never write actions during subscription turns). '
+        `Unified Feishu event subscriptions supporting two delivery_mode options across all ${CHANNEL_EVENT_TYPES.length} GitHub and LaunchPad platform/alert events: `
+        + '(1) "direct_template" (deterministic zero-LLM Chinese template notifications via notification_outbox with personal hit tags like @你/请求你检视/指派给你/命中 CODEOWNERS, personal profile quiet-hours dual clocks, incident aggregation, ci.failed->ci.recovered parent_id linking, unknown-delivery manual retry, optional Stage 1 filters, personal_filters on private chats, and optional QuickJS filter_script; prompt is optional/omitted — recommended default for personal @me / review-request / assignment reminders). '
+        + '(2) "assistant_readonly" (default when omitted; wakes this chat\'s assistant in strict read-only mode to analyze, report with Markdown or a Feishu card, or stay_silent; prompt is required; never write actions during subscription turns). '
         + (forManagementAssistant
-          ? 'In a Feishu private chat, omit group_id to manage this private chat\'s personal subscriptions (strictly limited to your readable repositories); call action "groups" to list bound Feishu groups you may manage and your active personal chats, and pass group_id (or chat_id from Web console) to manage a specific chat\'s subscriptions. '
-          : 'Manages this bound group\'s own event subscriptions; subscribed projects are strictly restricted to this group\'s bound scope (list_projects). ')
-        + 'Always specify explicit projects (repository full_name owner/repo, never wildcard) and explicit events from the 22-event catalog. '
-        + 'Use filters for basic deterministic narrowing first, and optionally add a pure JavaScript filter_script (QuickJS WASM sandbox, <= 16 KiB, zero I/O) defining `function filter(event, helpers)` returning `{ decision: "ignore" | "match" | "unknown" | "error", reason: string, tags?: string[] }`. '
-        + 'Call action "describe_schema" first before authoring or editing filter_script so you use exact Event JSON Schema fields and helpers rather than guessing; then call preview_dry_run to verify four-state outcomes over the last 7 days of recorded events with zero LLM cost. '
+          ? 'In a Feishu private chat, omit group_id to manage this private chat\'s personal subscriptions; call action "groups" to list bound Feishu groups you may manage, your active personal chats, and your GitHub identity binding status, and pass group_id (or chat_id from Web console) to manage a specific chat\'s subscriptions. '
+            + 'For private chats (p2p) ONLY: set project_scope="all_accessible" (omitting projects or passing []) to dynamically cover all repositories you currently have access to within this Feishu app connector\'s allowed tenant scope (updates automatically on permission changes), or project_scope="selected" (default) with explicit projects; and optionally set personal_filters ({mentions_me, review_requested_for_me, assigned_to_me, codeowner_me, authored_by_me, exclude_self?}) to match events personally relevant to your bound GitHub account (positive conditions combine with OR; exclude_self defaults to true; requires a bound GitHub identity when any positive condition is enabled — if missing, guide the user to bind GitHub at #/identity first). Group chats strictly forbid project_scope="all_accessible" and personal_filters and require explicit projects in the group\'s bound scope. '
+          : 'Manages this bound group\'s own event subscriptions; subscribed projects are strictly restricted to this group\'s bound scope (list_projects). Always specify explicit projects (repository full_name owner/repo, never wildcard). ')
+        + `Always specify explicit events from the ${CHANNEL_EVENT_TYPES.length}-event catalog (including issue.opened/labeled/closed/commented/assigned/edited/reopened, pull_request.opened/ready_for_review/merged/closed/review_submitted/synchronize/review_requested/labeled/assigned/edited/reopened, pull_request_review_comment.created, workflow_run.completed, workflow_job.completed, check_run.completed, release.published, and platform/alert events). `
+        + 'Use filters (and personal_filters for private chats) for deterministic narrowing first, and optionally add a pure JavaScript filter_script (QuickJS WASM sandbox, <= 16 KiB, zero I/O) defining `function filter(event, helpers)` returning `{ decision: "ignore" | "match" | "unknown" | "error", reason: string, tags?: string[] }`. '
+        + 'Call action "describe_schema" first before authoring or editing filter_script so you use exact Event JSON Schema fields and helpers rather than guessing; then call preview_dry_run to verify matches over the last 7 days of recorded events with zero LLM cost. '
         + 'Actions: '
-        + (forManagementAssistant ? 'groups (list manageable groups & personal chats), ' : '')
-        + 'describe_schema {events?}, list, preview_dry_run {delivery_mode?, projects, events, filters?, filter_script?, aggregate_ms?, quiet_start?, quiet_end?, quiet_policy?, timezone?}, '
-        + 'create {name, delivery_mode?, prompt?, filter_script?, projects, events, filters?, timezone?, aggregate_ms?, cooldown_ms?, quiet_start?, quiet_end?, quiet_policy?, max_triggers_per_day?, max_script_error_escalations_per_day?, enabled?}, '
+        + (forManagementAssistant ? 'groups (list manageable groups, personal chats & GitHub binding status), ' : '')
+        + (forManagementAssistant
+          ? 'describe_schema {events?}, list, preview_dry_run {delivery_mode?, project_scope?, projects?, events, filters?, personal_filters?, filter_script?, aggregate_ms?, quiet_start?, quiet_end?, quiet_policy?, timezone?}, '
+            + 'create {name, delivery_mode?, prompt?, filter_script?, project_scope?, projects?, events, filters?, personal_filters?, timezone?, aggregate_ms?, cooldown_ms?, quiet_start?, quiet_end?, quiet_policy?, max_triggers_per_day?, max_script_error_escalations_per_day?, enabled?}, '
+          : 'describe_schema {events?}, list, preview_dry_run {delivery_mode?, projects, events, filters?, filter_script?, aggregate_ms?, quiet_start?, quiet_end?, quiet_policy?, timezone?}, '
+            + 'create {name, delivery_mode?, prompt?, filter_script?, projects, events, filters?, timezone?, aggregate_ms?, cooldown_ms?, quiet_start?, quiet_end?, quiet_policy?, max_triggers_per_day?, max_script_error_escalations_per_day?, enabled?}, ')
         + 'update {id, plus only changed fields}, pause {id}, resume {id}, delete {id}, history {id, limit?}. '
         + 'For assistant_readonly, write prompt as clear handling instructions for the read-only assistant callback (what to summarize, links to include, and when to call stay_silent).',
       parameters: {
@@ -281,7 +306,7 @@ function buildSubscriptionTool(forManagementAssistant: boolean) {
           delivery_mode: {
             type: 'string',
             enum: [...DELIVERY_MODES],
-            description: '"direct_template" for zero-LLM deterministic template notifications (supports personal quiet hours, incident recovery linking, and unknown manual retry), or "assistant_readonly" (default) for read-only assistant analysis & reporting.',
+            description: '"direct_template" for zero-LLM deterministic Chinese template notifications (recommended default for personal @me/review/assignee alerts; supports personal quiet hours, incident recovery linking, and unknown manual retry), or "assistant_readonly" (default when omitted) for read-only assistant analysis & reporting.',
           },
           prompt: {
             type: 'string',
@@ -298,12 +323,23 @@ function buildSubscriptionTool(forManagementAssistant: boolean) {
               { type: 'null' },
             ],
           },
+          ...(forManagementAssistant
+            ? {
+                project_scope: {
+                  type: 'string',
+                  enum: [...PROJECT_SCOPES],
+                  description: 'Private chat (p2p) only: "selected" (default, explicit projects array required) or "all_accessible" (dynamically matches all repositories you currently have access to within this Feishu app connector\'s allowed tenant scope; omit projects or pass []). Group chats only allow "selected".',
+                },
+              }
+            : {}),
           projects: {
             type: 'array',
-            minItems: 1,
+            minItems: forManagementAssistant ? 0 : 1,
             maxItems: CHANNEL_EVENT_LIMITS.max_projects_per_subscription,
             items: { type: 'string', maxLength: 200 },
-            description: 'Explicit repository full names (owner/name) or project IDs in scope. Wildcards are forbidden.',
+            description: forManagementAssistant
+              ? 'Explicit repository full names (owner/name) or project IDs in scope. Required (>= 1 item) when project_scope="selected" or for any group chat; omit or pass [] when project_scope="all_accessible" in a private chat. Wildcards are forbidden.'
+              : 'Explicit repository full names (owner/name) or project IDs in scope. Wildcards are forbidden.',
           },
           events: {
             type: 'array',
@@ -316,6 +352,14 @@ function buildSubscriptionTool(forManagementAssistant: boolean) {
             properties: FILTER_PROPERTIES_SCHEMA,
             additionalProperties: false,
           },
+          ...(forManagementAssistant
+            ? {
+                personal_filters: {
+                  ...PERSONAL_EVENT_FILTERS_SCHEMA,
+                  description: 'Private chat (p2p) only: personal GitHub semantic filters matching your bound GitHub identity (positive conditions combine with OR; exclude_self defaults to true when any positive condition is enabled). Group chats strictly forbid personal_filters.',
+                },
+              }
+            : {}),
           timezone: { type: 'string', maxLength: 64 },
           aggregate_ms: { type: 'integer', minimum: 0, maximum: CHANNEL_EVENT_LIMITS.max_aggregate_ms_direct },
           cooldown_ms: { type: 'integer', minimum: 0, maximum: CHANNEL_EVENT_LIMITS.max_cooldown_ms },

@@ -130,3 +130,48 @@ test('dual-view projection keeps project Feishu notifications and conversation e
    expect(errors).toEqual([]);
  } finally { await close(f); }
 });
+
+test('personal DM all_accessible + personal_filters quick template saves cleanly and projects read-only into project view', async ({ page }) => {
+ const f = await environment();
+ const errors = [];
+ page.on('pageerror', e => errors.push(e.message));
+ try {
+   await seed(
+     f.h.store,
+     `INSERT INTO external_identities(id,principal_id,provider,host,connector,external_tenant,external_actor,display_name,status,verified_at)
+      VALUES(?,?,'github','github.com','github_oauth','','1001','admin-gh','active',?)`,
+     crypto.randomUUID(),
+     f.principal,
+     Date.now(),
+   );
+   await login(page, f);
+   await page.goto(`${f.h.admin}/#/conversations/${f.chat.id}?section=subscriptions`);
+   const convPanel = page.locator('.channel-event-subscriptions-details');
+   const convForm = convPanel.getByTestId('channel-event-subscription-form');
+   await expect(convForm).toBeVisible();
+   await expect(convForm.getByTestId('event-sub-project-scope')).toBeVisible();
+   await expect(convForm.getByTestId('event-sub-personal-filters')).toContainText('@admin-gh');
+
+   await convForm.getByRole('button', { name: '套用：全仓 GitHub @我与待检视直发提醒', exact: true }).click();
+   await expect(convForm.getByTestId('event-sub-project-scope')).toHaveValue('all_accessible');
+   await expect(convForm.getByTestId('event-sub-projects')).toBeHidden();
+   await convForm.getByTestId('event-sub-submit-btn').click();
+
+   const dmCard = convPanel.getByRole('article', { name: '事件订阅 全仓 GitHub @我与待检视提醒' });
+   await expect(dmCard).toBeVisible();
+   await expect(dmCard).toContainText('全部有权限项目');
+   await expect(dmCard).toContainText('个人匹配：@我 · 请求我检视 · 排除本人操作');
+
+   // Verify dual-view projection in Project View (#/projects/101/schedules) shows badge and opens read-only.
+   await page.goto(f.h.admin + '/#/projects/101/schedules');
+   await scheduleButton(page, '飞书通知').click();
+   const projRow = editor(page).getByRole('article', { name: '全仓 GitHub @我与待检视提醒', exact: true });
+   await expect(projRow).toBeVisible();
+   await expect(projRow).toContainText('全部有权限项目');
+   await expect(projRow).toContainText('个人筛选：@我 / 请求我检视');
+   await projRow.getByRole('button', { name: '查看订阅', exact: true }).click();
+   await expect(editor(page)).toContainText('只读：全部有权限项目订阅请在对应飞书会话视图中编辑');
+   await expect(page.getByRole('button', { name: '保存事件订阅', exact: true })).toBeDisabled();
+   expect(errors).toEqual([]);
+ } finally { await close(f); }
+});

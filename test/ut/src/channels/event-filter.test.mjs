@@ -7,7 +7,9 @@ import {
   matchGlob,
   matchPathGlob,
   matchStage1,
+  validateEvents,
   validateFilters,
+  validateProjectScope,
   validateProjectSelectors,
   validateSubscriptionSpec,
 } from '../../../../dist/channels/event-filter.js';
@@ -390,7 +392,7 @@ test('matchStage1 supports workflow glob patterns (* and ?) on workflow name, pa
   assert.equal(matchStage1({ projects: ['101'], events: ['workflow_run.completed'], filters: { workflow: '.github/workflows/unit-*.yml' } }, wfEvent), false);
 });
 
-test('validateSubscriptionSpec supports direct_template mode (optional prompt, 24h aggregate, 500/day cap) and all 22 events', () => {
+test('validateSubscriptionSpec supports direct_template mode (optional prompt, 24h aggregate, 500/day cap) and all 33 events', () => {
   const direct = validateSubscriptionSpec(
     {
       name: 'CI/任务直发告警',
@@ -430,4 +432,64 @@ test('validateSubscriptionSpec supports direct_template mode (optional prompt, 2
     { projects: ['101'], events: ['review.hotspot.concurrency'], filters: { keywords_any: ['src/events'] } },
     { project_id: '101', event_type: 'review.hotspot.concurrency', payload: { directory: 'src/events', concurrent_open_prs: 4 } },
   ), true);
+});
+
+test('validateEvents normalizes legacy GitHub aliases without duplicates and validateSubscriptionSpec supports all_accessible + personal_filters', () => {
+  assert.deepEqual(
+    validateEvents([
+      'issue_comment.created',
+      'issue.commented',
+      'pull_request_review.submitted',
+      'pull_request.review_submitted',
+      'pull_request_review_comment.created',
+      'pull_request.review_requested',
+      'issue.assigned',
+      'check_run.completed',
+    ]),
+    [
+      'issue.commented',
+      'pull_request.review_submitted',
+      'pull_request_review_comment.created',
+      'pull_request.review_requested',
+      'issue.assigned',
+      'check_run.completed',
+    ],
+  );
+
+  assert.equal(validateProjectScope(undefined), 'selected');
+  assert.equal(validateProjectScope('all_accessible'), 'all_accessible');
+  assert.throws(() => validateProjectScope('wildcard'), { code: 'channel_event_project_scope_invalid' });
+
+  const personalSpec = validateSubscriptionSpec(
+    {
+      name: '全仓 @我 提醒',
+      delivery_mode: 'direct_template',
+      project_scope: 'all_accessible',
+      events: ['issue_comment.created', 'pull_request_review_comment.created', 'pull_request.review_requested'],
+      personal_filters: { mentions_me: true, review_requested_for_me: true },
+    },
+    [],
+  );
+  assert.equal(personalSpec.project_scope, 'all_accessible');
+  assert.deepEqual(personalSpec.projects, []);
+  assert.deepEqual(personalSpec.events, ['issue.commented', 'pull_request_review_comment.created', 'pull_request.review_requested']);
+  assert.deepEqual(personalSpec.personal_filters, { mentions_me: true, review_requested_for_me: true });
+
+  const cbPrompt = buildEventCallbackPrompt({
+    subscriptionName: '全仓 @我 助手',
+    subscriptionPrompt: '整理被 @ 的要点',
+    timezone: 'Asia/Shanghai',
+    nowMs: Date.parse('2026-12-24T08:00:00Z'),
+    events: [{
+      event_type: 'pull_request_review_comment.created',
+      repository: 'org/repo',
+      dedup_key: 'pr_review_comment:9101',
+      created_at: Date.parse('2026-12-24T07:59:00Z'),
+      match_reasons: ['mentions_me', 'codeowner_me'],
+      payload: { pr_number: 42, title: 'Fix auth', path: 'src/auth.ts', line: 12, comment_body_excerpt: '@alice check this' },
+    }],
+  });
+  const parsed = JSON.parse(cbPrompt.slice(cbPrompt.indexOf('{')));
+  assert.deepEqual(parsed.untrusted_event_data[0].match_reasons, ['mentions_me', 'codeowner_me']);
+  assert.deepEqual(parsed.untrusted_event_data[0].match_reason_labels, ['@你', '命中 CODEOWNERS']);
 });

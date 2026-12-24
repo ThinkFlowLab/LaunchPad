@@ -25,14 +25,36 @@ function renderSubscriptionEditor(host, { project, destinations, read, command, 
     'issue.labeled': 'Issue 打标签',
     'issue.closed': 'Issue 关闭',
     'issue.commented': 'Issue/PR 评论',
+    'issue.assigned': 'Issue 指派',
+    'issue.edited': 'Issue 编辑',
+    'issue.reopened': 'Issue 重新打开',
     'pull_request.opened': 'PR 新建',
     'pull_request.ready_for_review': 'PR 转为待检视',
     'pull_request.merged': 'PR 已合入',
     'pull_request.closed': 'PR 未合入关闭',
     'pull_request.review_submitted': 'PR 检视提交',
+    'pull_request_review_comment.created': 'PR 行内评审评论',
+    'pull_request.synchronize': 'PR 推送新提交',
+    'pull_request.review_requested': 'PR 请求检视',
+    'pull_request.labeled': 'PR 打标签',
+    'pull_request.assigned': 'PR 指派',
+    'pull_request.edited': 'PR 编辑',
+    'pull_request.reopened': 'PR 重新打开',
     'workflow_run.completed': 'Actions 工作流完成',
     'workflow_job.completed': 'Actions 作业完成',
+    'check_run.completed': 'PR 检查完成',
     'release.published': 'Release 发布',
+  };
+  const personalFilterSummary = pf => {
+    const f = pf && typeof pf === 'object' ? pf : {};
+    const parts = [];
+    if (f.mentions_me) parts.push('@我');
+    if (f.review_requested_for_me) parts.push('请求我检视');
+    if (f.assigned_to_me) parts.push('指派给我');
+    if (f.codeowner_me) parts.push('命中 CODEOWNERS');
+    if (f.authored_by_me) parts.push('我创建的 PR/Issue');
+    if (parts.length && f.exclude_self === false) parts.push('含本人操作');
+    return parts.join(' / ');
   };
   const labels = { ...coreAlertLabels, ...extraEventLabels };
   const modeLabel = mode => mode === 'assistant_readonly' ? '助手分析汇报' : '直发通知 · 0 AI 成本';
@@ -172,7 +194,7 @@ function renderSubscriptionEditor(host, { project, destinations, read, command, 
     checks[key] = input;
     moreEventsGrid.append(field(`${label}（${key}）`, input));
   }
-  moreEventsFold.append(element('summary', '更多事件类型（全量 22 种）'), moreEventsGrid);
+  moreEventsFold.append(element('summary', '更多事件类型（全量 33 种）'), moreEventsGrid);
 
   // #886: a bare `div` maps to generic, where an author name is prohibited; the name needs a role that accepts it.
   const preview = element('div', '', 'subscription-preview');
@@ -350,6 +372,9 @@ function renderSubscriptionEditor(host, { project, destinations, read, command, 
       out.filter_script = null;
     }
     if (preserved.filters && Object.keys(preserved.filters).length) out.filters = preserved.filters;
+    if (preserved.personal_filters && Object.keys(preserved.personal_filters).length) {
+      out.personal_filters = preserved.personal_filters;
+    }
     if (preserved.cooldown_ms) out.cooldown_ms = preserved.cooldown_ms;
     if (preserved.max_triggers_per_day) out.max_triggers_per_day = preserved.max_triggers_per_day;
     if (preserved.max_script_error_escalations_per_day) {
@@ -431,7 +456,7 @@ function renderSubscriptionEditor(host, { project, destinations, read, command, 
 
   form.onsubmit = event => {
     event.preventDefault();
-    if (!live() || !ready || loading || busy() || model.conflict || (selected && (!selected.editable || selected.multi_project))) return;
+    if (!live() || !ready || loading || busy() || model.conflict || (selected && (!selected.editable || selected.multi_project || selected.project_scope === 'all_accessible'))) return;
     const spec = capture();
     if (!spec.events.length) { errorBox.textContent = '至少选择一种事件。'; return; }
     if (spec.delivery_mode === 'assistant_readonly' && !String(spec.prompt || '').trim()) {
@@ -453,7 +478,7 @@ function renderSubscriptionEditor(host, { project, destinations, read, command, 
   function openEditor() {
     model.open = true;
     templatesWrap.hidden = !!model.selected;
-    show(!model.selected ? '新建订阅' : (selected?.editable && !selected?.multi_project) ? '编辑订阅' : '查看订阅');
+    show(!model.selected ? '新建订阅' : (selected?.editable && !selected?.multi_project && selected?.project_scope !== 'all_accessible') ? '编辑订阅' : '查看订阅');
   }
 
   async function select(row) {
@@ -500,7 +525,8 @@ function renderSubscriptionEditor(host, { project, destinations, read, command, 
     rowActions.length = 0;
     for (const row of rows) {
       const buttons = element('div', '');
-      const canEditHere = row.editable && !row.multi_project;
+      const isAllAccessible = row.project_scope === 'all_accessible' || row.all_accessible === true;
+      const canEditHere = row.editable && !row.multi_project && !isAllAccessible;
       const choose = button(canEditHere ? '编辑' : '查看', () => select(row));
       choose.setAttribute('aria-label', canEditHere ? '编辑订阅' : '查看订阅');
       choose.dataset.subscriptionSelect = '1';
@@ -541,8 +567,14 @@ function renderSubscriptionEditor(host, { project, destinations, read, command, 
       if (row.has_filter_script || row.spec.filter_script) {
         title.append(element('span', '筛选脚本', 'status status-warning subscription-mode-badge'));
       }
-      if (row.multi_project) {
+      if (isAllAccessible) {
+        title.append(element('span', '全部有权限项目', 'status status-info subscription-mode-badge'));
+      } else if (row.multi_project) {
         title.append(note(`多项目（${row.project_ids.length} 个）`));
+      }
+      const pfText = personalFilterSummary(row.personal_filters || row.spec?.personal_filters);
+      if (pfText) {
+        title.append(note('个人筛选：' + pfText));
       }
       if (!row.editable) title.append(note('只读'));
       if (row.reason) title.append(note(row.reason));
@@ -618,7 +650,8 @@ function renderSubscriptionEditor(host, { project, destinations, read, command, 
 
   function update() {
     if (!live()) return;
-    const readonly = !!model.selected && (!selected || !selected.editable || !!selected.multi_project);
+    const isAllAccessible = selected?.project_scope === 'all_accessible' || selected?.all_accessible === true;
+    const readonly = !!model.selected && (!selected || !selected.editable || !!selected.multi_project || isAllAccessible);
     fields.disabled = !ready || busy() || readonly;
     save.disabled = !ready || loading || busy() || readonly || !!model.conflict;
     previewButton.disabled = !ready || loading || busy() || readonly;
@@ -633,11 +666,13 @@ function renderSubscriptionEditor(host, { project, destinations, read, command, 
     const roleHint = readonly
       ? (selected?.state === 'deleted'
         ? '只读：订阅已解除'
-        : selected?.multi_project
-          ? '只读：多项目订阅请在对应飞书会话视图中编辑项目范围'
-          : selected
-            ? '只读：这条订阅由其他身份创建'
-            : '只读：当前订阅记录不可用')
+        : isAllAccessible
+          ? '只读：全部有权限项目订阅请在对应飞书会话视图中编辑'
+          : selected?.multi_project
+            ? '只读：多项目订阅请在对应飞书会话视图中编辑项目范围'
+            : selected
+              ? '只读：这条订阅由其他身份创建'
+              : '只读：当前订阅记录不可用')
       : model.selected
         ? '编辑我的订阅'
         : '新建我的订阅';

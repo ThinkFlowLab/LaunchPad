@@ -1,9 +1,11 @@
 import { obj, str } from '../management/catalog-base.js';
+import { PERSONAL_EVENT_FILTERS_SCHEMA } from '../events/personal-filters.js';
 import {
   CHANNEL_EVENT_LIMITS,
   CHANNEL_EVENT_TYPES,
   DELIVERY_MODES,
   FILTER_PROPERTIES_SCHEMA,
+  PROJECT_SCOPES,
 } from '../channels/event-catalog.js';
 
 const integer = { type: 'integer', minimum: 0 }, bool = { type: 'boolean' };
@@ -18,6 +20,7 @@ export const subscriptionSchema = obj({
   name: str,
   destination_id: str,
   delivery_mode: { type: 'string', enum: [...DELIVERY_MODES] },
+  project_scope: { type: 'string', enum: [...PROJECT_SCOPES] },
   prompt: { type: 'string', maxLength: CHANNEL_EVENT_LIMITS.max_prompt_length },
   filter_script: {
     anyOf: [
@@ -30,6 +33,7 @@ export const subscriptionSchema = obj({
     properties: FILTER_PROPERTIES_SCHEMA,
     additionalProperties: false,
   },
+  personal_filters: PERSONAL_EVENT_FILTERS_SCHEMA,
   events: { type: 'array', minItems: 1, maxItems: CHANNEL_EVENT_TYPES.length, items: { type: 'string', enum: [...CHANNEL_EVENT_TYPES] } },
   projects: { type: 'array', minItems: 1, maxItems: 100, items: str },
   aggregate_ms: { ...integer, maximum: CHANNEL_EVENT_LIMITS.max_aggregate_ms_direct },

@@ -568,3 +568,154 @@ test('channel event subscriptions UI supports direct_template dual mode, quick t
   assert.equal(postReq.body.prompt, '');
   assert.deepEqual(postReq.body.events, ['task.failed', 'ci.failed', 'ci.recovered']);
 });
+
+test('channel event subscriptions UI exposes all_accessible & personal_filters only for p2p chats, renders GitHub binding hint, and keeps group chats scoped', async () => {
+  const requests = [];
+  const createdAt = Date.UTC(2026, 11, 24, 8, 0, 0);
+  const fullCatalog = [
+    ...CATALOG,
+    { type: 'issue.edited', category: 'github', label: 'Issue 编辑' },
+    { type: 'issue.commented', category: 'github', label: 'Issue/PR 评论' },
+    { type: 'pull_request.opened', category: 'github', label: 'PR 新建' },
+    { type: 'pull_request.edited', category: 'github', label: 'PR 编辑' },
+    { type: 'pull_request.review_requested', category: 'github', label: 'PR 请求检视' },
+    { type: 'pull_request.review_submitted', category: 'github', label: 'PR 检视提交' },
+    { type: 'pull_request_review_comment.created', category: 'github', label: 'PR 行内评审评论' },
+  ];
+
+  const page = loadConsole(['static/app.js', 'static/views.js', 'static/project.js', 'static/channels.js'], (method, path, body) => {
+    requests.push({ method, path, body });
+    if (method === 'GET' && path === '/api/channels/chats/chat-p2p/event-subscriptions') {
+      return [200, {
+        chat_type: 'p2p',
+        github_identity: { bound: false, login: null },
+        can_manage: true,
+        available_projects: [{ id: '101', full_name: 'acme/app' }],
+        event_catalog: fullCatalog,
+        subscriptions: [{
+          id: 'sub-p2p-1',
+          chat_id: 'chat-p2p',
+          kind: 'personal',
+          delivery_mode: 'direct_template',
+          project_scope: 'all_accessible',
+          name: '全仓 @我 提醒',
+          prompt: '',
+          filter_script: null,
+          has_filter_script: false,
+          projects: [],
+          project_ids: [],
+          project_names: [],
+          events: ['issue.commented', 'pull_request_review_comment.created'],
+          filters: {},
+          personal_filters: { mentions_me: true, review_requested_for_me: true, exclude_self: true },
+          timezone: 'Asia/Shanghai',
+          aggregate_ms: 0,
+          cooldown_ms: 0,
+          quiet_start: null,
+          quiet_end: null,
+          quiet_policy: 'defer',
+          max_triggers_per_day: 100,
+          max_script_error_escalations_per_day: 5,
+          write_policy: 'read_only',
+          state: 'active',
+          reason: null,
+          revision: 1,
+          deliveries: [],
+          can_manage: true,
+        }],
+      }];
+    }
+    if (method === 'GET' && path === '/api/channels/chats/chat-grp/event-subscriptions') {
+      return [200, {
+        chat_type: 'group',
+        can_manage: true,
+        available_projects: [{ id: '101', full_name: 'acme/app' }],
+        event_catalog: fullCatalog,
+        subscriptions: [],
+      }];
+    }
+    if (method === 'POST' && path === '/api/channels/chats/chat-p2p/event-subscriptions/preview') {
+      return [201, {
+        window_days: 7,
+        delivery_mode: 'direct_template',
+        project_scope: 'all_accessible',
+        resolved_project_count: 1,
+        scanned_events: 5,
+        truncated: false,
+        stage1_matched: 1,
+        quiet_dropped: 0,
+        estimated_triggers: 1,
+        sample_matches: [{
+          event_type: 'pull_request_review_comment.created',
+          project_id: '101',
+          repository: 'acme/app',
+          dedup_key: 'pr_review_comment:9101',
+          title: 'PR #42 fix',
+          html_url: 'https://github.com/acme/app/pull/42#discussion_r9101',
+          created_at: createdAt,
+          match_reasons: ['mentions_me'],
+        }],
+      }];
+    }
+    if (method === 'POST' && path === '/api/channels/chats/chat-p2p/event-subscriptions') {
+      return [201, { subscription: { id: 'sub-p2p-new', ...body } }];
+    }
+    return [200, {}];
+  });
+
+  // 1. Private chat exposes project_scope, personal_filters, unbound GitHub hint, quick template, and match_reasons preview pills.
+  const p2pBox = await page.run("channelEventSubscriptions('chat-p2p')");
+  const cardText = textOf(findAll(p2pBox, n => n.tagName === 'ARTICLE')[0]);
+  assert.match(cardText, /全部有权限项目/);
+  assert.match(cardText, /我有权限的全部项目/);
+  assert.match(cardText, /个人匹配：@我 · 请求我检视 · 排除本人操作/);
+
+  const p2pForm = findAll(p2pBox, n => n.tagName === 'FORM')[0];
+  assert.equal(findAll(p2pForm, n => n.dataset?.testid === 'event-sub-project-scope').length, 1);
+  const pfSection = findAll(p2pForm, n => n.dataset?.testid === 'event-sub-personal-filters')[0];
+  assert.ok(pfSection);
+  assert.match(textOf(pfSection), /尚未绑定 GitHub 身份/);
+
+  const personalTmplBtn = findAll(p2pForm, n => n.tagName === 'BUTTON' && n.textContent === '套用：全仓 GitHub @我与待检视直发提醒')[0];
+  assert.ok(personalTmplBtn);
+  personalTmplBtn.click();
+  assert.equal(findAll(p2pForm, n => n.dataset?.testid === 'event-sub-project-scope')[0].value, 'all_accessible');
+  assert.equal(findAll(p2pForm, n => n.dataset?.testid === 'event-sub-projects')[0].hidden, true);
+
+  // Preview succeeds with project_scope='all_accessible' and empty projects=[] and renders match_reasons pill.
+  findAll(p2pForm, n => n.dataset?.testid === 'event-sub-preview-btn')[0].click();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  const p2pPreviewReq = requests.find(r => r.path === '/api/channels/chats/chat-p2p/event-subscriptions/preview');
+  assert.equal(p2pPreviewReq.body.project_scope, 'all_accessible');
+  assert.deepEqual(p2pPreviewReq.body.projects, []);
+  assert.deepEqual(p2pPreviewReq.body.personal_filters, {
+    mentions_me: true,
+    review_requested_for_me: true,
+    exclude_self: true,
+  });
+  const previewText = textOf(findAll(p2pForm, n => n.dataset?.testid === 'event-subscription-preview')[0]);
+  assert.match(previewText, /@你/);
+
+  await p2pForm.listeners.submit[0]({ preventDefault() {} });
+  const p2pPostReq = requests.find(r => r.method === 'POST' && r.path === '/api/channels/chats/chat-p2p/event-subscriptions');
+  assert.equal(p2pPostReq.body.project_scope, 'all_accessible');
+  assert.deepEqual(p2pPostReq.body.projects, []);
+  assert.equal(p2pPostReq.body.delivery_mode, 'direct_template');
+  assert.deepEqual(p2pPostReq.body.personal_filters, {
+    mentions_me: true,
+    review_requested_for_me: true,
+    exclude_self: true,
+  });
+
+  // Error mappings for new personal errors work cleanly.
+  assert.match(page.run("eventSubError('github_identity_required')"), /GitHub 身份绑定/);
+  assert.match(page.run("eventSubError('channel_event_personal_scope_p2p_only')"), /仅飞书私聊/);
+  assert.match(page.run("eventSubError('channel_event_personal_filters_p2p_only')"), /仅支持飞书私聊/);
+
+  // 2. Group chat strictly omits project_scope, personal_filters, and the personal quick template.
+  const grpBox = await page.run("channelEventSubscriptions('chat-grp')");
+  const grpForm = findAll(grpBox, n => n.tagName === 'FORM')[0];
+  assert.equal(findAll(grpForm, n => n.dataset?.testid === 'event-sub-project-scope').length, 0);
+  assert.equal(findAll(grpForm, n => n.dataset?.testid === 'event-sub-personal-filters').length, 0);
+  assert.equal(findAll(grpForm, n => n.tagName === 'BUTTON' && n.textContent.includes('@我')).length, 0);
+});

@@ -41,7 +41,7 @@ async function mgmtCommand(client, project, operation, args = {}) {
   });
 }
 
-test('direct_template supports all 22 events, QuickJS filter_script (0 LLM), 7-day dry-run, incident/parent_id, and unknown manual retry', async t => {
+test('direct_template supports all 33 events, QuickJS filter_script (0 LLM), 7-day dry-run, incident/parent_id, and unknown manual retry', async t => {
   let now = Date.parse('2026-12-23T08:00:00Z');
   let worker;
   const f = await channelFixture(t, {

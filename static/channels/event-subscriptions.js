@@ -23,13 +23,24 @@ const eventSubFallbackCatalog = [
   { type: 'issue.labeled', category: 'github', label: 'Issue 打标签' },
   { type: 'issue.closed', category: 'github', label: 'Issue 关闭' },
   { type: 'issue.commented', category: 'github', label: 'Issue/PR 评论' },
+  { type: 'issue.assigned', category: 'github', label: 'Issue 指派' },
+  { type: 'issue.edited', category: 'github', label: 'Issue 编辑' },
+  { type: 'issue.reopened', category: 'github', label: 'Issue 重新打开' },
   { type: 'pull_request.opened', category: 'github', label: 'PR 新建' },
   { type: 'pull_request.ready_for_review', category: 'github', label: 'PR 转为待检视' },
   { type: 'pull_request.merged', category: 'github', label: 'PR 已合入' },
   { type: 'pull_request.closed', category: 'github', label: 'PR 未合入关闭' },
   { type: 'pull_request.review_submitted', category: 'github', label: 'PR 检视提交' },
+  { type: 'pull_request_review_comment.created', category: 'github', label: 'PR 行内评审评论' },
+  { type: 'pull_request.synchronize', category: 'github', label: 'PR 推送新提交' },
+  { type: 'pull_request.review_requested', category: 'github', label: 'PR 请求检视' },
+  { type: 'pull_request.labeled', category: 'github', label: 'PR 打标签' },
+  { type: 'pull_request.assigned', category: 'github', label: 'PR 指派' },
+  { type: 'pull_request.edited', category: 'github', label: 'PR 编辑' },
+  { type: 'pull_request.reopened', category: 'github', label: 'PR 重新打开' },
   { type: 'workflow_run.completed', category: 'github', label: 'Actions 工作流完成' },
   { type: 'workflow_job.completed', category: 'github', label: 'Actions 作业完成' },
+  { type: 'check_run.completed', category: 'github', label: 'PR 检查完成' },
   { type: 'release.published', category: 'github', label: 'Release 发布' },
   { type: 'task.needs_human', category: 'platform', label: '平台任务需人工处理' },
   { type: 'task.completed', category: 'platform', label: '平台任务完成' },
@@ -42,12 +53,32 @@ const eventSubFallbackCatalog = [
   { type: 'review.pruning.suggested', category: 'platform', label: '检视规则裁剪建议', alert: true },
   { type: 'review.hotspot.concurrency', category: 'platform', label: '热点目录并发预警', alert: true },
 ];
+const eventSubPersonalReasonLabels = {
+  mentions_me: '@你',
+  review_requested_for_me: '请求你检视',
+  assigned_to_me: '指派给你',
+  codeowner_me: '命中 CODEOWNERS',
+  authored_by_me: '你创建的 PR/Issue',
+};
+const eventSubPersonalFilterDefs = [
+  ['mentions_me', '提及 @我（含所在团队 @org/team）'],
+  ['review_requested_for_me', '请求我或所在团队检视 PR'],
+  ['assigned_to_me', '指派给我（Issue / PR）'],
+  ['codeowner_me', '命中我负责的 CODEOWNERS（基准分支按需解析）'],
+  ['authored_by_me', '我创建的 Issue / PR 动态'],
+];
 const eventSubErrors = {
   channel_event_subscription_forbidden: '只有私聊的本人，或能管理该群聊助手的人可以管理这里的事件订阅。',
   channel_event_subscription_not_found: '找不到这条事件订阅，请刷新本页后重试。',
   channel_event_subscription_revision_conflict: '事件订阅已被其他操作修改，请刷新本页后重试。',
   channel_event_subscription_limit_exceeded: '当前会话的事件订阅数量已达上限（30 条），请先清理不再需要的订阅。',
   channel_event_delivery_mode_invalid: '投递模式仅支持直发通知（direct_template）或助手分析汇报（assistant_readonly）。',
+  channel_event_project_scope_invalid: '项目范围仅支持指定项目（selected）或我有权限的全部项目（all_accessible）。',
+  channel_event_project_scope_conflict: '选择「我有权限的全部项目」时无需勾选具体项目。',
+  channel_event_personal_scope_p2p_only: '仅飞书私聊个人订阅支持「我有权限的全部项目」，群聊订阅必须显式指定本群绑定范围内的项目。',
+  channel_event_personal_filters_p2p_only: '个人事件筛选条件（@我、请求检视、指派给我、CODEOWNERS 等）仅支持飞书私聊个人订阅。',
+  personal_event_filter_invalid: '个人事件筛选条件格式无效，请检查后重试。',
+  github_identity_required: '启用个人 GitHub 事件筛选前，请先在「账号与权限」（#/identity）完成 GitHub 身份绑定。',
   channel_event_projects_required: '请至少显式勾选一个可访问的项目（不支持通配符）。',
   channel_event_project_invalid: '所选项目格式无效，请重新勾选。',
   channel_event_project_wildcard_forbidden: '不支持通配符订阅，请显式选择具体项目。',
@@ -105,6 +136,29 @@ function eventSubDuration(ms) {
   if (value === 0) return '即时（0 秒）';
   if (value % 60000 === 0) return `${value / 60000} 分钟`;
   return `${Math.round(value / 1000)} 秒`;
+}
+function eventSubPersonalFilterSummary(pf) {
+  const f = pf && typeof pf === 'object' ? pf : {};
+  const parts = [];
+  if (f.mentions_me) parts.push('@我');
+  if (f.review_requested_for_me) parts.push('请求我检视');
+  if (f.assigned_to_me) parts.push('指派给我');
+  if (f.codeowner_me) parts.push('命中 CODEOWNERS');
+  if (f.authored_by_me) parts.push('我创建的 PR/Issue');
+  if (parts.length) {
+    parts.push(f.exclude_self === false ? '包含本人操作' : '排除本人操作');
+  } else if (f.exclude_self === true) {
+    parts.push('仅排除本人操作');
+  }
+  return parts.join(' · ');
+}
+function eventSubMatchReasonPills(reasons) {
+  if (!Array.isArray(reasons) || !reasons.length) return null;
+  const wrap = element('span', '', 'channel-event-tags');
+  for (const r of reasons) {
+    wrap.append(element('span', eventSubPersonalReasonLabels[r] || String(r), 'feishu-binding-badge feishu-binding-badge-info'));
+  }
+  return wrap;
 }
 function eventSubFilterSummary(filters) {
   const f = filters && typeof filters === 'object' ? filters : {};
@@ -246,7 +300,7 @@ async function channelEventSubscriptions(chatId, options = {}) {
 
   const load = async () => {
     box.replaceChildren(
-      note('统一飞书事件订阅（支持 22 种 GitHub 与平台事件，与项目「飞书通知」共用单一数据源）：可选择「直发通知 · 0 AI 成本」（固定中文模板、支持免打扰双时钟、同故障聚合与恢复关联及未知态人工补发）或「助手分析汇报」（严格只读模式唤醒本会话助手整理汇报或静默）；两种模式均支持 Stage 1 过滤、QuickJS WASM 筛选脚本与近 7 天零 LLM 成本试跑。'),
+      note('统一飞书事件订阅（支持 33 种 GitHub 与平台事件，与项目「飞书通知」共用单一数据源）：可选择「直发通知 · 0 AI 成本」（固定中文模板、支持免打扰双时钟、同故障聚合与恢复关联及未知态人工补发）或「助手分析汇报」（严格只读模式唤醒本会话助手整理汇报或静默）；私聊个人订阅还支持「我有权限的全部项目」与 GitHub 个人关联筛选（@我、请求检视、指派、CODEOWNERS 等），两种模式均支持 Stage 1 过滤、QuickJS WASM 筛选脚本与近 7 天零 LLM 成本试跑。'),
     );
     let data;
     try {
@@ -260,6 +314,8 @@ async function channelEventSubscriptions(chatId, options = {}) {
     const eventLabelMap = new Map(catalog.map(item => [item.type, item.label || item.type]));
     const availableProjects = Array.isArray(data.available_projects) ? data.available_projects : [];
     const subscriptions = Array.isArray(data.subscriptions) ? data.subscriptions : [];
+    const isPersonalChat = data.chat_type === 'p2p' || subscriptions.some(s => s.kind === 'personal');
+    const githubIdentity = data.github_identity && typeof data.github_identity === 'object' ? data.github_identity : null;
 
     if (savedWarnings.length) {
       box.append(eventSubWarningList(savedWarnings, 'event-subscription-save-warnings'));
@@ -286,6 +342,9 @@ async function channelEventSubscriptions(chatId, options = {}) {
               element('span', '只读唤醒', 'feishu-binding-badge feishu-binding-badge-info'),
             ]),
       );
+      if (s.project_scope === 'all_accessible') {
+        titleRow.append(element('span', '全部有权限项目', 'feishu-binding-badge feishu-binding-badge-info'));
+      }
       if (s.has_filter_script || s.filter_script) {
         titleRow.append(element('span', '筛选脚本', 'feishu-binding-badge feishu-binding-badge-warning'));
       }
@@ -294,11 +353,16 @@ async function channelEventSubscriptions(chatId, options = {}) {
       }
       row.append(titleRow);
 
-      const projectsText = Array.isArray(s.project_names) && s.project_names.length
-        ? s.project_names.join('、')
-        : Array.isArray(s.project_ids) ? s.project_ids.join('、') : '未指定';
+      const projectsText = s.project_scope === 'all_accessible'
+        ? '我有权限的全部项目（按实时权限与当前飞书应用租户范围自动收敛）'
+        : Array.isArray(s.project_names) && s.project_names.length
+          ? s.project_names.join('、')
+          : Array.isArray(s.project_ids) ? s.project_ids.join('、') : '未指定';
       const eventsText = (Array.isArray(s.events) ? s.events : []).map(ev => eventLabelMap.get(ev) || ev).join('、');
       row.append(note('项目：' + projectsText), note('事件：' + eventsText));
+
+      const personalText = eventSubPersonalFilterSummary(s.personal_filters);
+      if (personalText) row.append(note('个人匹配：' + personalText));
 
       const filterText = eventSubFilterSummary(s.filters);
       if (filterText) row.append(note('Stage 1 过滤：' + filterText));
@@ -359,6 +423,8 @@ async function channelEventSubscriptions(chatId, options = {}) {
               element('strong', eventLabelMap.get(item.event_type) || item.event_type),
               element('span', `${item.repository || item.project_id} · ${scheduleTime(item.created_at, s.timezone)}`, 'muted'),
             );
+            const reasonPills = eventSubMatchReasonPills(item.match_reasons);
+            if (reasonPills) head.append(reasonPills);
             const decisionBadge = eventSubDecisionBadge(item.script_decision);
             if (decisionBadge) head.append(decisionBadge);
             const tagPills = eventSubTagPills(item.script_tags);
@@ -477,6 +543,15 @@ async function channelEventSubscriptions(chatId, options = {}) {
     name.maxLength = 100;
     name.placeholder = '例如：L3 UI E2E 失败告警';
 
+    let projectScopeSelect = null;
+    if (isPersonalChat) {
+      projectScopeSelect = channelSelect(form, '项目范围（仅私聊个人订阅支持全仓模式）', 'event_sub_project_scope_' + chatId, [
+        ['selected', '指定项目（显式勾选）'],
+        ['all_accessible', '我有权限的全部项目（受当前飞书应用租户范围限制，实时随权限生效）'],
+      ], 'selected');
+      projectScopeSelect.setAttribute('data-testid', 'event-sub-project-scope');
+    }
+
     // Explicit project picker (never wildcard).
     const projectBox = element('fieldset', '', 'channel-event-picker');
     projectBox.setAttribute('data-testid', 'event-sub-projects');
@@ -496,6 +571,34 @@ async function channelEventSubscriptions(chatId, options = {}) {
       projectBox.append(projectGrid);
     }
     form.append(projectBox);
+
+    // Personal semantic filters (p2p private chats ONLY).
+    const personalChecks = {};
+    let personalExcludeSelfInput = null;
+    if (isPersonalChat) {
+      const personalBox = element('fieldset', '', 'channel-event-picker');
+      personalBox.setAttribute('data-testid', 'event-sub-personal-filters');
+      personalBox.append(element('legend', '个人 GitHub 关联筛选（可选，仅私聊；多项为“或”关系）'));
+      if (githubIdentity && !githubIdentity.bound) {
+        const hint = element('p', '尚未绑定 GitHub 身份：启用下方个人匹配条件前，请先前往 ', 'feishu-binding-warning');
+        hint.append(channelLink('#/identity', '账号与权限（#/identity）'), ' 完成绑定。');
+        personalBox.append(hint);
+      } else if (githubIdentity?.login) {
+        personalBox.append(note(`当前绑定 GitHub 账号：@${githubIdentity.login}`));
+      }
+      const pGrid = element('div', '', 'channel-event-check-grid');
+      for (const [key, label] of eventSubPersonalFilterDefs) {
+        const wrap = checkbox(`event_sub_personal_${key}_${chatId}`, false, label);
+        const inp = wrap.querySelector('input');
+        inp.value = key;
+        personalChecks[key] = inp;
+        pGrid.append(wrap);
+      }
+      const exSelfWrap = checkbox(`event_sub_personal_exclude_self_${chatId}`, true, '排除本人自己触发的操作（默认开启）');
+      personalExcludeSelfInput = exSelfWrap.querySelector('input');
+      personalBox.append(pGrid, exSelfWrap);
+      form.append(personalBox);
+    }
 
     // Event type picker split into GitHub & LaunchPad Platform categories.
     const eventBox = element('fieldset', '', 'channel-event-picker');
@@ -800,8 +903,36 @@ async function channelEventSubscriptions(chatId, options = {}) {
 
     let editing = null;
 
-    const selectedProjects = () => projectChecks.filter(p => p.input.checked).map(p => p.id);
+    const selectedProjectScope = () => (projectScopeSelect && projectScopeSelect.value === 'all_accessible' ? 'all_accessible' : 'selected');
+    const selectedProjects = () => (selectedProjectScope() === 'all_accessible' ? [] : projectChecks.filter(p => p.input.checked).map(p => p.id));
     const selectedEvents = () => eventChecks.filter(e => e.input.checked).map(e => e.type);
+
+    const buildPersonalFilters = () => {
+      if (!isPersonalChat) return undefined;
+      const pf = {};
+      let hasPositive = false;
+      for (const [key] of eventSubPersonalFilterDefs) {
+        if (personalChecks[key]?.checked) {
+          pf[key] = true;
+          hasPositive = true;
+        }
+      }
+      if (hasPositive && personalExcludeSelfInput) {
+        pf.exclude_self = !!personalExcludeSelfInput.checked;
+      }
+      return pf;
+    };
+
+    const syncProjectScopeUi = () => {
+      if (!projectScopeSelect) return;
+      const allAcc = projectScopeSelect.value === 'all_accessible';
+      projectBox.hidden = allAcc;
+      projectBox.disabled = allAcc;
+    };
+    if (projectScopeSelect) {
+      projectScopeSelect.addEventListener('change', syncProjectScopeUi);
+      syncProjectScopeUi();
+    }
 
     const buildFilters = () => {
       const filters = {};
@@ -843,28 +974,68 @@ async function channelEventSubscriptions(chatId, options = {}) {
     deliveryMode.addEventListener('change', () => syncDeliveryModeUi(true));
     syncDeliveryModeUi(false);
 
+    if (isPersonalChat) {
+      quickTemplates.append(
+        button('套用：全仓 GitHub @我与待检视直发提醒', () => {
+          deliveryMode.value = 'direct_template';
+          if (projectScopeSelect) projectScopeSelect.value = 'all_accessible';
+          name.value = '全仓 GitHub @我与待检视提醒';
+          prompt.value = '';
+          const wanted = new Set([
+            'issue.opened',
+            'issue.edited',
+            'issue.commented',
+            'pull_request.opened',
+            'pull_request.edited',
+            'pull_request.review_requested',
+            'pull_request.review_submitted',
+            'pull_request_review_comment.created',
+          ]);
+          for (const e of eventChecks) e.input.checked = wanted.has(e.type);
+          for (const [key] of eventSubPersonalFilterDefs) {
+            if (personalChecks[key]) personalChecks[key].checked = key === 'mentions_me' || key === 'review_requested_for_me';
+          }
+          if (personalExcludeSelfInput) personalExcludeSelfInput.checked = true;
+          aggregateSec.value = '0';
+          maxTriggers.value = '100';
+          syncProjectScopeUi();
+          syncDeliveryModeUi(false);
+          if (schemaDetails.open) void renderEventSchemas();
+        }, 'quiet'),
+      );
+    }
     quickTemplates.append(
       button('套用：CI/任务失败直发告警', () => {
         deliveryMode.value = 'direct_template';
+        if (projectScopeSelect) projectScopeSelect.value = 'selected';
         name.value = 'CI/任务失败直发告警';
         prompt.value = '';
         const wanted = new Set(['task.failed', 'ci.failed', 'ci.recovered']);
         for (const e of eventChecks) e.input.checked = wanted.has(e.type);
         if (projectChecks.length && !selectedProjects().length) projectChecks[0].input.checked = true;
+        for (const [key] of eventSubPersonalFilterDefs) {
+          if (personalChecks[key]) personalChecks[key].checked = false;
+        }
         aggregateSec.value = '60';
         maxTriggers.value = '100';
+        syncProjectScopeUi();
         syncDeliveryModeUi(false);
         if (schemaDetails.open) void renderEventSchemas();
       }, 'quiet'),
       button('套用：关键 PR/CI 助手汇报', () => {
         deliveryMode.value = 'assistant_readonly';
+        if (projectScopeSelect) projectScopeSelect.value = 'selected';
         name.value = '关键 PR/CI 助手汇报';
         prompt.value = '汇总关键工作流失败根因、重要 PR 合入或待人工处理任务链接；无须介入时调用 stay_silent。';
         const wanted = new Set(['workflow_run.completed', 'pull_request.merged', 'task.needs_human']);
         for (const e of eventChecks) e.input.checked = wanted.has(e.type);
         if (projectChecks.length && !selectedProjects().length) projectChecks[0].input.checked = true;
+        for (const [key] of eventSubPersonalFilterDefs) {
+          if (personalChecks[key]) personalChecks[key].checked = false;
+        }
         aggregateSec.value = '120';
         maxTriggers.value = '20';
+        syncProjectScopeUi();
         syncDeliveryModeUi(false);
         if (schemaDetails.open) void renderEventSchemas();
       }, 'quiet'),
@@ -890,15 +1061,19 @@ async function channelEventSubscriptions(chatId, options = {}) {
 
     const buildSpec = () => {
       const mode = deliveryMode.value === 'direct_template' ? 'direct_template' : 'assistant_readonly';
+      const scope = selectedProjectScope();
       const fs = String(filterScript.value || '').trim();
+      const pf = buildPersonalFilters();
       return {
         name: String(name.value || '').trim(),
         delivery_mode: mode,
         ...(mode === 'assistant_readonly' ? { prompt: String(prompt.value || '').trim() } : { prompt: '' }),
         filter_script: fs ? String(filterScript.value) : null,
+        ...(isPersonalChat ? { project_scope: scope } : {}),
         projects: selectedProjects(),
         events: selectedEvents(),
         filters: buildFilters(),
+        ...(isPersonalChat ? { personal_filters: pf || {} } : {}),
         ...buildTimingAndBudgets(),
         enabled: enabledWrap.querySelector('input').checked,
       };
@@ -909,6 +1084,7 @@ async function channelEventSubscriptions(chatId, options = {}) {
       title.textContent = '新建事件订阅';
       cancelBtn.hidden = true;
       deliveryMode.value = 'assistant_readonly';
+      if (projectScopeSelect) projectScopeSelect.value = 'selected';
       name.value = '';
       prompt.value = '';
       filterScript.value = '';
@@ -916,6 +1092,10 @@ async function channelEventSubscriptions(chatId, options = {}) {
       maxScriptErrors.value = '5';
       for (const p of projectChecks) p.input.checked = availableProjects.length === 1;
       for (const e of eventChecks) e.input.checked = false;
+      for (const [key] of eventSubPersonalFilterDefs) {
+        if (personalChecks[key]) personalChecks[key].checked = false;
+      }
+      if (personalExcludeSelfInput) personalExcludeSelfInput.checked = true;
       for (const ctrl of [fWorkflow, fRunName, fJobName, fBranch, fBaseBranch, fConclusions, fTriggerEvents, fTaskSources,
         fTaskOutcomes, fLabelsAny, fLabelsNone, fAuthors, fAssignees, fPaths, fKeywords, fExcludeActors, fReviewConclusions,
         fBoardSources, fRuleIds]) ctrl.value = '';
@@ -928,6 +1108,7 @@ async function channelEventSubscriptions(chatId, options = {}) {
       quietEnd.value = '';
       quietPolicy.value = 'defer';
       enabledWrap.querySelector('input').checked = true;
+      syncProjectScopeUi();
       syncDeliveryModeUi(false);
       status.textContent = '';
       previewBox.hidden = true;
@@ -939,6 +1120,9 @@ async function channelEventSubscriptions(chatId, options = {}) {
       title.textContent = '编辑事件订阅「' + s.name + '」';
       cancelBtn.hidden = false;
       deliveryMode.value = s.delivery_mode === 'direct_template' ? 'direct_template' : 'assistant_readonly';
+      if (projectScopeSelect) {
+        projectScopeSelect.value = s.project_scope === 'all_accessible' ? 'all_accessible' : 'selected';
+      }
       name.value = s.name || '';
       prompt.value = s.prompt || '';
       filterScript.value = s.filter_script || '';
@@ -948,6 +1132,11 @@ async function channelEventSubscriptions(chatId, options = {}) {
       for (const p of projectChecks) p.input.checked = selectedSet.has(p.id);
       const eventSet = new Set(Array.isArray(s.events) ? s.events : []);
       for (const e of eventChecks) e.input.checked = eventSet.has(e.type);
+      const pf = s.personal_filters && typeof s.personal_filters === 'object' ? s.personal_filters : {};
+      for (const [key] of eventSubPersonalFilterDefs) {
+        if (personalChecks[key]) personalChecks[key].checked = !!pf[key];
+      }
+      if (personalExcludeSelfInput) personalExcludeSelfInput.checked = pf.exclude_self !== false;
       const f = s.filters || {};
       const join = arr => Array.isArray(arr) ? arr.join(', ') : '';
       fWorkflow.value = f.workflow || '';
@@ -983,6 +1172,7 @@ async function channelEventSubscriptions(chatId, options = {}) {
         guardrailDetails.open = true;
       }
       enabledWrap.querySelector('input').checked = s.state !== 'paused';
+      syncProjectScopeUi();
       syncDeliveryModeUi(false);
       if (schemaDetails.open) void renderEventSchemas();
       status.textContent = '';
@@ -993,20 +1183,24 @@ async function channelEventSubscriptions(chatId, options = {}) {
 
     const previewBtn = button('试跑近 7 天事件', async () => {
       status.textContent = '';
+      const scope = selectedProjectScope();
       const projects = selectedProjects();
       const events = selectedEvents();
-      if (!projects.length) { status.textContent = eventSubErrors.channel_event_projects_required; return; }
+      if (scope === 'selected' && !projects.length) { status.textContent = eventSubErrors.channel_event_projects_required; return; }
       if (!events.length) { status.textContent = eventSubErrors.channel_event_types_required; return; }
       previewBtn.disabled = true;
       previewBox.hidden = false;
       previewBox.replaceChildren(note('正在试跑近 7 天历史事件…'));
       try {
         const fs = String(filterScript.value || '').trim();
+        const pf = buildPersonalFilters();
         const result = await api('/api/channels/chats/' + chatId + '/event-subscriptions/preview', 'POST', {
           delivery_mode: deliveryMode.value === 'direct_template' ? 'direct_template' : 'assistant_readonly',
+          ...(isPersonalChat ? { project_scope: scope } : {}),
           projects,
           events,
           filters: buildFilters(),
+          ...(isPersonalChat ? { personal_filters: pf || {} } : {}),
           filter_script: fs ? String(filterScript.value) : null,
           ...buildTimingAndBudgets(),
         });
@@ -1061,6 +1255,8 @@ async function channelEventSubscriptions(chatId, options = {}) {
               element('strong', eventLabelMap.get(item.event_type) || item.event_type),
               element('span', `${item.repository || item.project_id} · ${scheduleTime(item.created_at, tz)}`, 'muted'),
             );
+            const reasonPills = eventSubMatchReasonPills(item.match_reasons);
+            if (reasonPills) head.append(reasonPills);
             const decisionBadge = eventSubDecisionBadge(item.script_decision);
             if (decisionBadge) head.append(decisionBadge);
             const tagPills = eventSubTagPills(item.script_tags);
@@ -1075,8 +1271,8 @@ async function channelEventSubscriptions(chatId, options = {}) {
             if (item.incident) {
               const incParts = [`关联：${item.incident}`];
               if (item.parent_id) incParts.push(`恢复关联原通知 ${item.parent_id}`);
-              if (item.profile_deferred_until > 0) incParts.push(`个人免打扰顺延至 ${scheduleTime(item.profile_deferred_until, s.timezone)}`);
-              if (item.policy_deferred_until > 0) incParts.push(`订阅静默顺延至 ${scheduleTime(item.policy_deferred_until, s.timezone)}`);
+              if (item.profile_deferred_until > 0) incParts.push(`个人免打扰顺延至 ${scheduleTime(item.profile_deferred_until, tz)}`);
+              if (item.policy_deferred_until > 0) incParts.push(`订阅静默顺延至 ${scheduleTime(item.policy_deferred_until, tz)}`);
               entry.append(note(incParts.join(' · ')));
             }
             if (item.script_reason) {
@@ -1115,7 +1311,10 @@ async function channelEventSubscriptions(chatId, options = {}) {
       event.preventDefault();
       status.textContent = '';
       const body = buildSpec();
-      if (!body.projects.length) { status.textContent = eventSubErrors.channel_event_projects_required; return; }
+      if ((body.project_scope || 'selected') === 'selected' && !body.projects.length) {
+        status.textContent = eventSubErrors.channel_event_projects_required;
+        return;
+      }
       if (!body.events.length) { status.textContent = eventSubErrors.channel_event_types_required; return; }
       saveBtn.disabled = true;
       try {

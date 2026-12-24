@@ -1,5 +1,10 @@
 import { fail, fields, text, type Json } from '../core/security.js';
 import { matchGlob, matchPathGlob } from '../events/envelope.js';
+import {
+  PERSONAL_MATCH_REASON_LABELS,
+  validatePersonalEventFilters,
+  type PersonalMatchReason,
+} from '../events/personal-filters.js';
 import { describeEventSchemas } from '../events/schemas.js';
 import type { EventFilterDecision } from '../events/types.js';
 import { matchesBranchPattern, matchesWorkflowPattern } from '../public-board/extension-triggers.js';
@@ -12,12 +17,15 @@ import {
   CHANNEL_EVENT_TASK_OUTCOMES,
   CHANNEL_EVENT_TASK_SOURCES,
   CHANNEL_EVENT_TRIGGER_EVENTS,
+  CHANNEL_EVENT_TYPE_ALIASES,
   CHANNEL_EVENT_TYPE_SET,
   DELIVERY_MODE_SET,
+  PROJECT_SCOPE_SET,
   type ChannelEventFilters,
   type ChannelEventSubscriptionSpec,
   type ChannelEventType,
   type DeliveryMode,
+  type ProjectScope,
   type QuietPolicy,
 } from './event-catalog.js';
 
@@ -151,6 +159,12 @@ export function validateFilters(raw: unknown): ChannelEventFilters {
   return filters;
 }
 
+export function normalizeChannelEventType(raw: string): ChannelEventType | null {
+  const trimmed = raw.trim();
+  if (CHANNEL_EVENT_TYPE_SET.has(trimmed)) return trimmed as ChannelEventType;
+  return CHANNEL_EVENT_TYPE_ALIASES[trimmed] ?? null;
+}
+
 export function validateEvents(raw: unknown): ChannelEventType[] {
   if (!Array.isArray(raw) || raw.length === 0 || raw.length > CHANNEL_EVENT_LIMITS.max_events_per_subscription) {
     return fail(400, 'channel_event_types_required', 'events');
@@ -158,16 +172,27 @@ export function validateEvents(raw: unknown): ChannelEventType[] {
   const seen = new Set<string>();
   const out: ChannelEventType[] = [];
   for (const item of raw) {
-    if (typeof item !== 'string' || !CHANNEL_EVENT_TYPE_SET.has(item.trim())) {
+    if (typeof item !== 'string') {
       return fail(400, 'channel_event_type_invalid', 'events');
     }
-    const event = item.trim() as ChannelEventType;
+    const event = normalizeChannelEventType(item);
+    if (!event) {
+      return fail(400, 'channel_event_type_invalid', 'events');
+    }
     if (!seen.has(event)) {
       seen.add(event);
       out.push(event);
     }
   }
   return out;
+}
+
+export function validateProjectScope(raw: unknown, fallback: ProjectScope = 'selected'): ProjectScope {
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  if (typeof raw !== 'string') return fail(400, 'channel_event_project_scope_invalid', 'project_scope');
+  const trimmed = raw.trim();
+  if (!PROJECT_SCOPE_SET.has(trimmed)) return fail(400, 'channel_event_project_scope_invalid', 'project_scope');
+  return trimmed as ProjectScope;
 }
 
 export function validateProjectSelectors(raw: unknown): string[] {
@@ -281,10 +306,11 @@ export function validateSubscriptionTimingAndBudgets(
 export function validateSubscriptionSpec(
   input: Json,
   resolvedProjectIds: string[],
-  options: { nowMs?: number; defaultDeliveryMode?: DeliveryMode } = {},
+  options: { nowMs?: number; defaultDeliveryMode?: DeliveryMode; defaultProjectScope?: ProjectScope } = {},
 ): ChannelEventSubscriptionSpec {
   const nowMs = options.nowMs ?? Date.now();
   const deliveryMode = validateDeliveryMode(input.delivery_mode, options.defaultDeliveryMode ?? 'assistant_readonly');
+  const projectScope = validateProjectScope(input.project_scope, options.defaultProjectScope ?? 'selected');
   const name = text(input.name, CHANNEL_EVENT_LIMITS.max_name_length);
   let prompt = '';
   if (deliveryMode === 'assistant_readonly') {
@@ -293,20 +319,25 @@ export function validateSubscriptionSpec(
     prompt = text(input.prompt, CHANNEL_EVENT_LIMITS.max_prompt_length);
   }
   const filterScript = normalizeOptionalFilterScript(input.filter_script);
-  if (!resolvedProjectIds.length || resolvedProjectIds.length > CHANNEL_EVENT_LIMITS.max_projects_per_subscription) {
-    fail(400, 'channel_event_projects_required', 'projects');
+  if (projectScope === 'selected') {
+    if (!resolvedProjectIds.length || resolvedProjectIds.length > CHANNEL_EVENT_LIMITS.max_projects_per_subscription) {
+      fail(400, 'channel_event_projects_required', 'projects');
+    }
   }
   const events = validateEvents(input.events);
   const filters = validateFilters(input.filters);
+  const personalFilters = validatePersonalEventFilters(input.personal_filters);
   const timing = validateSubscriptionTimingAndBudgets(input, nowMs, deliveryMode);
   return {
     name,
     delivery_mode: deliveryMode,
     prompt,
     filter_script: filterScript,
-    projects: [...new Set(resolvedProjectIds)],
+    project_scope: projectScope,
+    projects: projectScope === 'all_accessible' ? [] : [...new Set(resolvedProjectIds)],
     events,
     filters,
+    personal_filters: personalFilters,
     ...timing,
     write_policy: 'read_only',
   };
@@ -569,6 +600,7 @@ export interface EventCallbackItemInput {
   dedup_key: string;
   created_at: number;
   payload: Json;
+  match_reasons?: PersonalMatchReason[];
   script_decision?: EventFilterDecision | null;
   script_reason?: string | null;
   script_tags?: string[];
@@ -650,6 +682,12 @@ export function buildEventCallbackPrompt(input: {
     repository: item.repository,
     dedup_key: item.dedup_key,
     occurred_at: new Date(item.created_at).toISOString(),
+    ...(item.match_reasons?.length
+      ? {
+          match_reasons: item.match_reasons,
+          match_reason_labels: item.match_reasons.map(r => PERSONAL_MATCH_REASON_LABELS[r] ?? r),
+        }
+      : {}),
     ...(item.script_decision
       ? {
           script_result: {

@@ -26,11 +26,18 @@ import {
 } from '../channels/event-catalog.js';
 import {
   matchStage1,
+  normalizeChannelEventType,
   normalizeOptionalFilterScript,
   validateDeliveryMode,
   validateFilters,
   validateSubscriptionTimingAndBudgets,
 } from '../channels/event-filter.js';
+import {
+  hasAnyPersonalFilterKey,
+  hasPositivePersonalFilters,
+  isPersonalMatcherActive,
+  validatePersonalEventFilters,
+} from '../events/personal-filters.js';
 import { validateFilterScript } from '../events/sandbox.js';
 import { advanceEventFeedCursor, deleteEventFeedCursor, notificationSubscriptionConsumerId } from '../events/feed.js';
 
@@ -632,13 +639,21 @@ export class ScheduleService {
     return String(row.principal_id) === actor.principal_id;
   }
   private async validateSubscription(actor: ActorContext, project: string, input: unknown, register = true) {
-    validate(subscriptionSchema, input); const spec = input as SubscriptionSpec;
+    const normalizedInput = input && typeof input === 'object' && !Array.isArray(input) && Array.isArray((input as Json).events)
+      ? {
+          ...(input as Json),
+          events: [...new Set(((input as Json).events as unknown[]).map(e => typeof e === 'string' ? (normalizeChannelEventType(e) ?? e) : e))],
+        }
+      : input;
+    validate(subscriptionSchema, normalizedInput); const spec = normalizedInput as SubscriptionSpec;
+    if (spec.project_scope === 'all_accessible') fail(400, 'subscription_project_scope_required');
     // Each project has an independent authorization and subscription cursor.
     if (spec.projects.length !== 1 || spec.projects[0] !== project) fail(400, 'subscription_project_scope_required');
     const deliveryMode: DeliveryMode = validateDeliveryMode(spec.delivery_mode, 'direct_template');
     localParts(this.clock(), spec.timezone);
     if (!!spec.quiet_start !== !!spec.quiet_end || [spec.quiet_start, spec.quiet_end].some(v => v !== undefined && !/^([01]\d|2[0-3]):[0-5]\d$/.test(v)) || spec.quiet_start && spec.quiet_start === spec.quiet_end) fail(400, 'invalid_subscription_quiet_hours');
     const filters = validateFilters(spec.filters);
+    const personalFilters = validatePersonalEventFilters(spec.personal_filters);
     const filterScript = normalizeOptionalFilterScript(spec.filter_script);
     const timing = validateSubscriptionTimingAndBudgets(spec as unknown as Json, this.clock(), deliveryMode);
     const rawPrompt = typeof spec.prompt === 'string' ? spec.prompt.trim() : '';
@@ -653,12 +668,21 @@ export class ScheduleService {
     spec.destination_id = await this.chosen(actor, project, spec.destination_id, register);
     // Chosen chats are authorized above; a read-only preview must not materialize a registration.
     const chat = previewChat ? await this.channels.employees.chat(spec.destination_id.slice(5)) : await this.destinationChat(spec.destination_id);
+    if (chat.chat_type !== 'p2p' && hasAnyPersonalFilterKey(personalFilters)) {
+      fail(403, 'channel_event_personal_filters_p2p_only', 'personal_filters');
+    }
+    if (chat.chat_type === 'p2p' && hasPositivePersonalFilters(personalFilters)) {
+      const gh = this.channels.eventSubscriptions.resolveGitHubIdentitySummary(actor.principal_id);
+      if (!gh.bound) fail(400, 'github_identity_required', 'personal_filters');
+    }
     const event = previewChat ? chat : (await this.destination(spec.destination_id, project)).event;
     const normalizedSpec: SubscriptionSpec = {
       ...spec,
       delivery_mode: deliveryMode,
+      project_scope: 'selected',
       prompt,
       filters,
+      personal_filters: personalFilters,
       filter_script: filterScript,
       aggregate_ms: timing.aggregate_ms,
       cooldown_ms: timing.cooldown_ms,
@@ -673,9 +697,16 @@ export class ScheduleService {
     };
   }
   private async subscriptionCommand(sql: Queryable, actor: ActorContext, project: string, operation: string, args: any, key: string): Promise<Json> {
-    const [oldUnified] = args.id
+    let [oldUnified] = args.id
       ? await sql`SELECT * FROM channel_event_subscriptions WHERE id=${args.id} AND project_ids @> ARRAY[${project}]::text[] FOR UPDATE`
       : [];
+    if (args.id && !oldUnified) {
+      const [allAcc] = await sql`SELECT * FROM channel_event_subscriptions
+        WHERE id=${args.id} AND project_scope='all_accessible' AND kind='personal' AND owner_id=${actor.principal_id} FOR UPDATE`;
+      if (allAcc && await this.channels.eventSubscriptions.canAccessAllAccessibleProject(allAcc, project)) {
+        oldUnified = allAcc;
+      }
+    }
     const [oldLegacy] = args.id && !oldUnified
       ? await sql`SELECT * FROM notification_subscriptions WHERE id=${args.id} AND project_id=${project} FOR UPDATE`
       : [];
@@ -683,6 +714,9 @@ export class ScheduleService {
     if (args.id && !old) fail(404, 'subscription_not_found');
     if (old && (!(await this.canManageSubscriptionRow(actor, old)) || Number(old.revision) !== args.revision || old.state === 'deleted')) {
       fail(409, 'subscription_revision_conflict');
+    }
+    if (oldUnified && oldUnified.project_scope === 'all_accessible' && operation === 'subscription.update') {
+      fail(400, 'subscription_project_scope_required');
     }
 
     // Legacy unmigrated row fallback (Slice 3A rollback/rolling-upgrade safety).
@@ -721,11 +755,17 @@ export class ScheduleService {
         const prevMode: DeliveryMode = oldUnified.delivery_mode === 'direct_template' ? 'direct_template' : 'assistant_readonly';
         const modeChanged = prevMode !== deliveryMode;
         const scriptChanged = (spec.filter_script ?? null) !== (oldUnified.filter_script ?? null);
+        const nextPersonalFilters = kind === 'personal'
+          ? (args.subscription?.personal_filters !== undefined
+              ? (spec.personal_filters ?? {})
+              : this.channels.eventSubscriptions.parseSpec(oldUnified).personal_filters)
+          : {};
         await sql`UPDATE channel_event_subscriptions
           SET chat_id=${String(chat.id)}, kind=${kind}, owner_id=${ownerId}, name=${spec.name},
               delivery_mode=${deliveryMode}, destination_id=${spec.destination_id}, prompt=${sealedPrompt},
-              filter_script=${spec.filter_script ?? null}, projects=${JSON.stringify(spec.projects)},
+              filter_script=${spec.filter_script ?? null}, project_scope='selected', projects=${JSON.stringify(spec.projects)},
               events=${JSON.stringify(spec.events)}, filters=${JSON.stringify(spec.filters ?? {})},
+              personal_filters=${JSON.stringify(nextPersonalFilters)}::text::jsonb,
               timezone=${spec.timezone}, aggregate_ms=${spec.aggregate_ms}, cooldown_ms=${spec.cooldown_ms ?? 0},
               quiet_start=${spec.quiet_start ?? null}, quiet_end=${spec.quiet_end ?? null},
               quiet_policy=${spec.quiet_policy ?? 'defer'}, max_triggers_per_day=${spec.max_triggers_per_day ?? CHANNEL_EVENT_LIMITS.default_triggers_per_day_direct},
@@ -761,15 +801,17 @@ export class ScheduleService {
         }
         await sql`UPDATE channel_event_script_proposals SET status='expired' WHERE subscription_id=${id} AND status='pending'`;
       } else {
+        const initialPersonalFilters = kind === 'personal' ? (spec.personal_filters ?? {}) : {};
         await sql`INSERT INTO channel_event_subscriptions
           (id, chat_id, kind, owner_id, created_by, name, delivery_mode, destination_id, prompt, filter_script,
-           projects, events, filters, has_semantic_filter, timezone, aggregate_ms, cooldown_ms,
+           project_scope, projects, events, filters, personal_filters, has_semantic_filter, timezone, aggregate_ms, cooldown_ms,
            quiet_start, quiet_end, quiet_policy, max_triggers_per_day, max_script_error_escalations_per_day,
            write_policy, state, reason, revision, conversation_id, last_triggered_at, created_at, updated_at)
           VALUES (
             ${id}, ${String(chat.id)}, ${kind}, ${ownerId}, ${actor.principal_id},
             ${spec.name}, ${deliveryMode}, ${spec.destination_id}, ${sealedPrompt}, ${spec.filter_script ?? null},
-            ${JSON.stringify(spec.projects)}, ${JSON.stringify(spec.events)}, ${JSON.stringify(spec.filters ?? {})}, 0,
+            'selected', ${JSON.stringify(spec.projects)}, ${JSON.stringify(spec.events)}, ${JSON.stringify(spec.filters ?? {})},
+            ${JSON.stringify(initialPersonalFilters)}::text::jsonb, 0,
             ${spec.timezone}, ${spec.aggregate_ms}, ${spec.cooldown_ms ?? 0},
             ${spec.quiet_start ?? null}, ${spec.quiet_end ?? null}, ${spec.quiet_policy ?? 'defer'},
             ${spec.max_triggers_per_day ?? CHANNEL_EVENT_LIMITS.default_triggers_per_day_direct},
@@ -792,6 +834,15 @@ export class ScheduleService {
     if (state === 'active') {
       const destId = oldUnified!.destination_id ? String(oldUnified!.destination_id) : ('chat:' + String(oldUnified!.chat_id));
       await this.resolveDeliveryDestination(destId, project, oldUnified!.owner_id ? String(oldUnified!.owner_id) : String(oldUnified!.created_by));
+      if (oldUnified!.kind === 'personal') {
+        const parsedOld = this.channels.eventSubscriptions.parseSpec(oldUnified!);
+        if (hasPositivePersonalFilters(parsedOld.personal_filters)) {
+          const ownerId = String(oldUnified!.owner_id ?? oldUnified!.created_by);
+          if (!this.channels.eventSubscriptions.resolveGitHubIdentitySummary(ownerId).bound) {
+            fail(400, 'github_identity_required', 'personal_filters');
+          }
+        }
+      }
     }
     await sql`UPDATE channel_event_subscriptions
       SET state=${state}, reason=${state === 'active' ? null : (state === 'deleted' ? null : 'user_' + state)},
@@ -832,9 +883,11 @@ export class ScheduleService {
       name: parsed.name,
       destination_id: destinationId,
       delivery_mode: parsed.delivery_mode,
+      project_scope: parsed.project_scope,
       prompt: parsed.prompt,
       filter_script: parsed.filter_script,
       filters: parsed.filters,
+      personal_filters: parsed.personal_filters,
       events: parsed.events,
       projects: parsed.projects,
       aggregate_ms: parsed.aggregate_ms,
@@ -863,11 +916,14 @@ export class ScheduleService {
       chat_name: chatName,
       kind: row.kind,
       delivery_mode: parsed.delivery_mode,
+      project_scope: parsed.project_scope,
+      personal_filters: parsed.personal_filters,
       destination_id: destinationId,
       has_filter_script: Boolean(parsed.filter_script),
       projects: projectEntries,
       project_ids: parsed.projects,
       multi_project: parsed.projects.length > 1,
+      all_accessible: parsed.project_scope === 'all_accessible',
       conversation_url: conversationUrl,
       spec,
       revision: Number(row.revision),
@@ -909,7 +965,7 @@ export class ScheduleService {
         ...(auto ? { service_identity: creates ? { id: null, created_on_register: true } : { id: plan.actor_id, created_on_register: false } } : {}) };
     }
     if (operation === 'preview_subscription') {
-      const { spec, destination } = await this.validateSubscription(actor, project, args.subscription, false), now = this.clock();
+      const { spec, chat, destination } = await this.validateSubscription(actor, project, args.subscription, false), now = this.clock();
       if (spec.filter_script) {
         const checked = await validateFilterScript(spec.filter_script);
         if (!checked.valid) {
@@ -927,6 +983,12 @@ export class ScheduleService {
             [project],
             spec as unknown as Json,
             spec.delivery_mode ?? 'direct_template',
+            {
+              projectScope: 'selected',
+              personal: chat.chat_type === 'p2p' && isPersonalMatcherActive(spec.personal_filters)
+                ? { principalId: actor.principal_id, personalFilters: spec.personal_filters ?? {} }
+                : null,
+            },
           )
         : undefined;
       // This is a hypothetical single event at the server's current time, not a saved trigger or delivery.
@@ -958,6 +1020,11 @@ export class ScheduleService {
         if (u) {
           return { revision, event_catalog: eventCatalog, subscriptions: [await this.unifiedSubscriptionView(u, project, actor)], next_offset: null };
         }
+        const [allAcc] = await sql`SELECT * FROM channel_event_subscriptions
+          WHERE id=${exactId} AND project_scope='all_accessible' AND kind='personal' AND owner_id=${actor.principal_id}`;
+        if (allAcc && await this.channels.eventSubscriptions.canAccessAllAccessibleProject(allAcc, project)) {
+          return { revision, event_catalog: eventCatalog, subscriptions: [await this.unifiedSubscriptionView(allAcc, project, actor)], next_offset: null };
+        }
         const [legacy] = await sql`SELECT * FROM notification_subscriptions WHERE id=${exactId} AND project_id=${project}`;
         return {
           revision,
@@ -969,6 +1036,14 @@ export class ScheduleService {
       const unifiedRows = [...await sql`SELECT * FROM channel_event_subscriptions
         WHERE project_ids @> ARRAY[${project}]::text[] AND state <> 'deleted'
         ORDER BY created_at DESC, id ASC`];
+      const allAccessibleCandidates = [...await sql`SELECT * FROM channel_event_subscriptions
+        WHERE owner_id=${actor.principal_id} AND project_scope='all_accessible' AND state <> 'deleted'
+        ORDER BY created_at DESC, id ASC`];
+      for (const candidate of allAccessibleCandidates) {
+        if (await this.channels.eventSubscriptions.canAccessAllAccessibleProject(candidate, project)) {
+          unifiedRows.push(candidate);
+        }
+      }
       const legacyRows = [...await sql`SELECT * FROM notification_subscriptions n
         WHERE n.project_id=${project} AND n.state <> 'deleted'
           AND NOT EXISTS (SELECT 1 FROM channel_event_subscriptions c WHERE c.id = n.id)
@@ -1075,15 +1150,20 @@ export class ScheduleService {
       if (sub.state !== 'active' || sub.delivery_mode !== 'direct_template' || Number(sub.revision) !== Number(row.subscription_revision)) {
         return fail(403, 'subscription_revoked_or_changed');
       }
-      const projects = Array.isArray(sub.project_ids)
-        ? sub.project_ids.map(String)
-        : (JSON.parse(String(sub.projects || '[]')) as string[]).map(String);
-      if (!projects.includes(String(row.project_id))) return fail(403, 'subscription_revoked_or_changed');
+      const isAllAccessible = sub.kind === 'personal' && sub.project_scope === 'all_accessible';
+      if (!isAllAccessible) {
+        const projects = Array.isArray(sub.project_ids)
+          ? sub.project_ids.map(String)
+          : (JSON.parse(String(sub.projects || '[]')) as string[]).map(String);
+        if (!projects.includes(String(row.project_id))) return fail(403, 'subscription_revoked_or_changed');
+      }
       const fallbackOwner = sub.owner_id ? String(sub.owner_id) : String(sub.created_by);
       await this.resolveDeliveryDestination(String(row.destination_id), String(row.project_id), fallbackOwner);
       const tenant = this.store.directory.project(String(row.project_id))?.tenant_id ?? String(row.tenant_id);
       if (sub.kind === 'personal') {
-        const actor = resolvePrincipalActor(this.store, fallbackOwner, tenant, String(row.project_id), 'service');
+        const chat = await this.channels.employees.chat(String(sub.chat_id));
+        const actor = this.channels.personalActor(fallbackOwner, chat, 'service');
+        this.channels.assertApplicationProject(chat, String(row.project_id));
         authorize(actor, 'tasks.read', { project_id: String(row.project_id) });
         return actor;
       }

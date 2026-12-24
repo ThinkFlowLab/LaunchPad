@@ -18,16 +18,19 @@ import {
   computeScriptDigest,
   computeScriptErrorFingerprint,
   evaluateFilterScript,
+  evaluatePersonalEventMatch,
   fromChannelEventItem,
+  isPersonalMatcherActive,
   notificationSubscriptionConsumerId,
   readEventFeedCursor,
   recordAndEvaluateScriptErrorEscalation,
   type EventFilterDecision,
   type EventFilterResult,
+  type PersonalMatchReason,
 } from '../events/index.js';
-import { localDayKey, matchStage1 } from '../channels/event-filter.js';
+import { localDayKey, matchEventFilters } from '../channels/event-filter.js';
 import { processPendingTaskChannelEvents, readEventFeedRow } from '../channels/event-ingest.js';
-import type { ChannelEventSubscriptionSpec } from '../channels/event-catalog.js';
+import type { ChannelEventSubscriptionSpec, ChannelEventType } from '../channels/event-catalog.js';
 import { renderDirectTemplatePayload, type DirectTemplateEventEntry } from './direct-template.js';
 
 export interface NotificationTransport {
@@ -355,7 +358,8 @@ export class Scheduler {
   private async fanoutUnifiedDirectSubscription(sub: Row, horizon: number, now: number): Promise<void> {
     const subId = String(sub.id);
     const spec: ChannelEventSubscriptionSpec = this.service.channels.eventSubscriptions.parseSpec(sub);
-    if (!spec.projects.length || !spec.events.length) {
+    const isAllAccessible = sub.kind === 'personal' && spec.project_scope === 'all_accessible';
+    if ((!isAllAccessible && !spec.projects.length) || !spec.events.length) {
       await this.store.pg.sql`UPDATE channel_event_subscriptions SET state='paused', reason='authority_revoked', revision=revision+1, updated_at=${now}
         WHERE id=${subId} AND state='active' AND revision=${Number(sub.revision)}`;
       return;
@@ -364,12 +368,37 @@ export class Scheduler {
     const consumerId = notificationSubscriptionConsumerId(subId);
     const initialSaved = await readEventFeedCursor(this.store.pg.sql, consumerId);
     let cursor = initialSaved.sequence;
-    const destinationId = sub.destination_id ? String(sub.destination_id) : ('chat:' + String(sub.chat_id));
+    const destinationId = isAllAccessible
+      ? ('chat:' + String(sub.chat_id))
+      : (sub.destination_id ? String(sub.destination_id) : ('chat:' + String(sub.chat_id)));
     const fallbackOwner = sub.owner_id ? String(sub.owner_id) : String(sub.created_by);
 
+    // For `all_accessible` personal subscriptions, verify the private chat + owner Feishu binding is still live
+    // and dynamically resolve all accessible projects inside this Feishu app connector's allowed tenant scope.
+    const resolveAllAccessibleChatAndProjects = async (): Promise<{ chat: Row; projectIds: string[] }> => {
+      const chat = await this.service.channels.employees.chat(String(sub.chat_id));
+      if (chat.chat_type !== 'p2p') fail(403, 'channel_event_personal_scope_p2p_only');
+      await this.service.channels.schedules.owner(chat, fallbackOwner);
+      const projectIds = this.service.channels.eventSubscriptions.resolveAccessibleProjectIds(chat, fallbackOwner, 'service');
+      return { chat, projectIds };
+    };
+
+    let candidateProjects: string[] = spec.projects;
+    if (isAllAccessible) {
+      try {
+        const resolved = await resolveAllAccessibleChatAndProjects();
+        candidateProjects = resolved.projectIds;
+      } catch (error) {
+        const denial = reasonOf(error);
+        await this.store.pg.sql`UPDATE channel_event_subscriptions SET state='paused', reason=${denial}, revision=revision+1, updated_at=${now}
+          WHERE id=${subId} AND state='active' AND revision=${Number(sub.revision)}`;
+        return;
+      }
+    }
+
     // Helper verifying live project execution scope + chat/destination authority inside the commit transaction.
-    const resolveAuthorizedProjects = async (sql: Queryable) => {
-      const scopes = await this.service.executionScopes(spec.projects, sql);
+    const resolveAuthorizedProjects = async (sql: Queryable, projectsToCheck: readonly string[]) => {
+      const scopes = await this.service.executionScopes(projectsToCheck, sql);
       const authorized = new Map<string, {
         tenantId: string;
         deliveryClass: string;
@@ -377,7 +406,7 @@ export class Scheduler {
         authorization: Json;
       }>();
       let lastDenial = 'authority_revoked';
-      for (const projectId of spec.projects) {
+      for (const projectId of projectsToCheck) {
         const denied = scopes.get(projectId);
         if (denied) { lastDenial = denied; continue; }
         const projectInfo = this.store.directory.project(projectId);
@@ -417,13 +446,26 @@ export class Scheduler {
       return { authorized, lastDenial };
     };
 
-    // Even when no new events arrived, verify live authority so revoked subscriptions pause promptly.
-    if (cursor >= horizon) {
+    // Even when no new events arrived (or an `all_accessible` owner currently has 0 accessible repos), verify
+    // live authority so revoked chats/subscriptions pause promptly and cursors advance without replaying stale history.
+    if (cursor >= horizon || (isAllAccessible && candidateProjects.length === 0)) {
       await this.store.pg.transaction(async sql => {
         const [current] = await sql`SELECT * FROM channel_event_subscriptions
           WHERE id=${subId} AND state='active' AND delivery_mode='direct_template' FOR UPDATE SKIP LOCKED`;
         if (!current || Number(current.revision) !== Number(sub.revision)) return;
-        const { authorized, lastDenial } = await resolveAuthorizedProjects(sql);
+        if (isAllAccessible) {
+          try {
+            await resolveAllAccessibleChatAndProjects();
+          } catch (error) {
+            await sql`UPDATE channel_event_subscriptions SET state='paused', reason=${reasonOf(error)}, revision=revision+1, updated_at=${now} WHERE id=${subId}`;
+            return;
+          }
+          if (!initialSaved.found || cursor < horizon) {
+            await advanceEventFeedCursor(sql, consumerId, horizon, now);
+          }
+          return;
+        }
+        const { authorized, lastDenial } = await resolveAuthorizedProjects(sql, candidateProjects);
         if (authorized.size === 0) {
           await sql`UPDATE channel_event_subscriptions SET state='paused', reason=${lastDenial}, revision=revision+1, updated_at=${now} WHERE id=${subId}`;
         } else if (!initialSaved.found) {
@@ -433,17 +475,18 @@ export class Scheduler {
       return;
     }
 
+    const usePersonalMatcher = sub.kind === 'personal' && isPersonalMatcherActive(spec.personal_filters);
     let batches = 0;
     while (cursor < horizon && batches < 20 && !this.stopped) {
       batches++;
-      const rows = spec.projects.length === 1
+      const rows = candidateProjects.length === 1
         ? await this.store.pg.sql`SELECT id, event_key, project_id, event_type, dedup_key, incident, payload, created_at
             FROM channel_event_feed
-            WHERE project_id = ${spec.projects[0]!} AND id > ${cursor} AND id <= ${horizon}
+            WHERE project_id = ${candidateProjects[0]!} AND id > ${cursor} AND id <= ${horizon}
             ORDER BY id ASC LIMIT 500`
         : await this.store.pg.sql`SELECT id, event_key, project_id, event_type, dedup_key, incident, payload, created_at
             FROM channel_event_feed
-            WHERE project_id = ANY(${spec.projects}::text[]) AND id > ${cursor} AND id <= ${horizon}
+            WHERE project_id = ANY(${candidateProjects}::text[]) AND id > ${cursor} AND id <= ${horizon}
             ORDER BY id ASC LIMIT 500`;
 
       type PreparedEvent = {
@@ -454,6 +497,7 @@ export class Scheduler {
         incident: string;
         createdAt: number;
         payload: Json;
+        matchReasons: PersonalMatchReason[];
         scriptDecision: EventFilterDecision | null;
         scriptReason: string | null;
         scriptTags: string[];
@@ -464,10 +508,49 @@ export class Scheduler {
       const circuitAlerts: Array<{ day: number; res: EventFilterResult }> = [];
       const scriptDigest = spec.filter_script ? computeScriptDigest(spec.filter_script) : null;
 
-      // Evaluate Stage 1 filters + QuickJS WASM `filter_script` strictly OUTSIDE any PostgreSQL lock/transaction.
+      // Evaluate Stage 1 filters + personal_filters + QuickJS WASM `filter_script` strictly OUTSIDE any PostgreSQL lock/transaction.
       for (const raw of rows) {
         const parsed = readEventFeedRow(raw);
-        if (!matchStage1(spec, parsed)) continue;
+        if (!spec.events.includes(parsed.event_type as ChannelEventType)) continue;
+
+        let matchReasons: PersonalMatchReason[] = [];
+        let scriptRes: EventFilterResult | null = null;
+
+        if (usePersonalMatcher) {
+          const personalRes = await evaluatePersonalEventMatch(
+            this.store,
+            fallbackOwner,
+            {
+              events: spec.events,
+              filters: spec.filters,
+              personal_filters: spec.personal_filters,
+              filter_script: spec.filter_script,
+            },
+            {
+              project_id: parsed.project_id,
+              repository: typeof parsed.payload.repository === 'string' ? parsed.payload.repository : null,
+              event_type: parsed.event_type,
+              dedup_key: parsed.dedup_key,
+              created_at: parsed.created_at,
+              payload: parsed.payload,
+            },
+            {
+              githubUrl: this.service.channels.options.githubUrl,
+              codeownersResolver: this.service.channels.eventSubscriptions.codeownersResolver,
+              scriptNonMatchPolicy: 'escalate',
+            },
+          );
+          if (!personalRes.matched) continue;
+          matchReasons = personalRes.match_reasons;
+          scriptRes = personalRes.script_result ?? null;
+        } else {
+          if (!matchEventFilters(spec.filters, parsed)) continue;
+          if (spec.filter_script) {
+            const envelope = fromChannelEventItem(parsed, this.store);
+            scriptRes = await evaluateFilterScript(spec.filter_script, envelope);
+            if (scriptRes.decision === 'ignore') continue;
+          }
+        }
 
         let scriptDecision: EventFilterDecision | null = null;
         let scriptReason: string | null = null;
@@ -475,22 +558,19 @@ export class Scheduler {
         let scriptErrorCode: string | null = null;
         let scriptErrorLine: number | null = null;
 
-        if (spec.filter_script) {
-          const envelope = fromChannelEventItem(parsed, this.store);
-          const res = await evaluateFilterScript(spec.filter_script, envelope);
-          if (res.decision === 'ignore') continue;
-          scriptDecision = res.decision;
-          scriptReason = res.reason;
-          scriptTags = res.tags;
-          if (res.decision === 'error') {
-            scriptErrorCode = res.error_code ?? 'runtime_error';
-            scriptErrorLine = res.line ?? null;
+        if (scriptRes) {
+          scriptDecision = scriptRes.decision;
+          scriptReason = scriptRes.reason;
+          scriptTags = scriptRes.tags;
+          if (scriptRes.decision === 'error') {
+            scriptErrorCode = scriptRes.error_code ?? 'runtime_error';
+            scriptErrorLine = scriptRes.line ?? null;
             const errorDay = localDayKey(now, spec.timezone);
-            const fingerprint = res.fingerprint ?? computeScriptErrorFingerprint({
+            const fingerprint = scriptRes.fingerprint ?? computeScriptErrorFingerprint({
               script_digest: scriptDigest!,
               error_code: scriptErrorCode,
               line: scriptErrorLine,
-              reason: res.reason,
+              reason: scriptRes.reason,
             });
             const escalation = await recordAndEvaluateScriptErrorEscalation(this.store, {
               scope_kind: 'channel_subscription',
@@ -499,13 +579,13 @@ export class Scheduler {
               fingerprint,
               error_code: scriptErrorCode,
               error_line: scriptErrorLine,
-              sample_reason: res.reason,
+              sample_reason: scriptRes.reason,
               max_escalations_per_day: spec.max_script_error_escalations_per_day,
               now_ms: now,
             });
             if (escalation.action === 'fold') continue;
             if (escalation.action === 'circuit_open') {
-              if (escalation.first_trip) circuitAlerts.push({ day: errorDay, res });
+              if (escalation.first_trip) circuitAlerts.push({ day: errorDay, res: scriptRes });
               continue;
             }
           }
@@ -519,6 +599,7 @@ export class Scheduler {
           incident: parsed.incident ?? parsed.dedup_key ?? String(raw.event_key),
           createdAt: parsed.created_at,
           payload: parsed.payload,
+          matchReasons,
           scriptDecision,
           scriptReason,
           scriptTags,
@@ -537,8 +618,18 @@ export class Scheduler {
           stopSub = true;
           return;
         }
-        const { authorized, lastDenial } = await resolveAuthorizedProjects(sql);
-        if (authorized.size === 0) {
+        let projectsToAuthorize: readonly string[] = candidateProjects;
+        if (isAllAccessible) {
+          try {
+            projectsToAuthorize = (await resolveAllAccessibleChatAndProjects()).projectIds;
+          } catch (error) {
+            await sql`UPDATE channel_event_subscriptions SET state='paused', reason=${reasonOf(error)}, revision=revision+1, updated_at=${now} WHERE id=${subId}`;
+            stopSub = true;
+            return;
+          }
+        }
+        const { authorized, lastDenial } = await resolveAuthorizedProjects(sql, projectsToAuthorize);
+        if (!isAllAccessible && authorized.size === 0) {
           await sql`UPDATE channel_event_subscriptions SET state='paused', reason=${lastDenial}, revision=revision+1, updated_at=${now} WHERE id=${subId}`;
           stopSub = true;
           return;
@@ -584,6 +675,7 @@ export class Scheduler {
             type: ev.eventType,
             evidence: ev.payload,
             at: ev.createdAt,
+            ...(ev.matchReasons.length ? { match_reasons: ev.matchReasons } : {}),
             ...(ev.scriptDecision ? { script_decision: ev.scriptDecision } : {}),
             ...(ev.scriptReason ? { script_reason: ev.scriptReason } : {}),
             ...(ev.scriptTags.length ? { script_tags: ev.scriptTags } : {}),

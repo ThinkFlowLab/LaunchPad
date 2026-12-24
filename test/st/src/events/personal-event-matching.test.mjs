@@ -28,11 +28,11 @@ test('unified event feed ingests all 11 newly added GitHub events with schema co
   await seed(f.h.store, "UPDATE policies SET enabled=1 WHERE repository_id='101'");
   const dm = await privateChat(f);
 
-  // Verify /api/events/schemas preserves the 22 channel_subscription events while exposing all 33 personal_subscription events.
+  // Verify /api/events/schemas exposes the unified 33 events across both channel_subscription and personal_subscription surfaces.
   const channelSchemas = await f.admin('/api/events/schemas?surface=channel_subscription');
   assert.equal(channelSchemas.status, 200);
   assert.equal(channelSchemas.value.events.length, CHANNEL_EVENT_TYPES.length);
-  assert.equal(channelSchemas.value.events.length, 22);
+  assert.equal(channelSchemas.value.events.length, 33);
 
   const personalSchemas = await f.admin('/api/events/schemas?surface=personal_subscription');
   assert.equal(personalSchemas.status, 200);

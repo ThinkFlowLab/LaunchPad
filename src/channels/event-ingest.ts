@@ -7,12 +7,14 @@ import { detectScriptDataDependencies } from '../events/schemas.js';
 import { GITHUB_FEED_EVENT_TYPE_SET, type PlatformEventType } from '../events/types.js';
 import { buildNormalizedWebhookContext, type NormalizedWebhookContext } from '../events/webhook-intake.js';
 import { GitHub, revokeInstallationToken } from '../github/client.js';
+import { authorize, confineActor, resolvePrincipalActor } from '../identity/authorization.js';
 import type { Row, Store } from '../storage/database.js';
 import { taskInput } from '../storage/payloads.js';
 import { readAccount, readRepository } from '../tasks/repo/reads.js';
 import { oldRow } from '../tasks/repo/shape.js';
 import { readTask } from '../tasks/repo/tasks.js';
 import { formatTaskTitle } from '../tasks/summary.js';
+import { applicationTenants } from './applications.js';
 import { CHANNEL_EVENT_LIMITS, type ChannelNormalizedEvent } from './event-catalog.js';
 import { notifyChannelWork } from './repo.js';
 import { extractTaskDeliveryLinks, extractTaskSummaryText } from './task-results.js';
@@ -126,18 +128,38 @@ export async function recordChannelEvent(store: Store, event: FeedNormalizedEven
 }
 
 async function needsPrPathFetch(store: Store, projectId: string, eventType: PlatformEventType): Promise<boolean> {
-  const rows = await store.pg.sql`SELECT filters, filter_script, projects, events FROM channel_event_subscriptions WHERE state='active'`;
+  const rows = await store.pg.sql`SELECT s.kind, s.owner_id, s.project_scope, s.filters, s.filter_script, s.projects, s.events,
+      c.owner_tenant, c.owner_tenants
+    FROM channel_event_subscriptions s
+    LEFT JOIN channel_chats h ON h.id = s.chat_id
+    LEFT JOIN channel_connectors c ON c.id = h.connector_id
+    WHERE s.state='active'`;
   for (const row of rows) {
     try {
-      const projects = JSON.parse(String(row.projects)) as string[];
-      if (!Array.isArray(projects) || !projects.includes(projectId)) continue;
       const events = JSON.parse(String(row.events)) as string[];
       if (!Array.isArray(events) || !events.includes(eventType)) continue;
       const filters = JSON.parse(String(row.filters)) as Record<string, unknown>;
-      if (Array.isArray(filters?.path_patterns) && filters.path_patterns.length > 0) return true;
-      if (typeof row.filter_script === 'string' && detectScriptDataDependencies(row.filter_script).includes('pr.changed_files')) {
-        return true;
+      const wantsFiles = (Array.isArray(filters?.path_patterns) && filters.path_patterns.length > 0)
+        || (typeof row.filter_script === 'string' && detectScriptDataDependencies(row.filter_script).includes('pr.changed_files'));
+      if (!wantsFiles) continue;
+      if (row.project_scope === 'all_accessible') {
+        if (row.kind !== 'personal' || !row.owner_id) continue;
+        const proj = store.directory.project(projectId);
+        if (!proj) continue;
+        const tenants = applicationTenants({ owner_tenant: row.owner_tenant, owner_tenants: row.owner_tenants });
+        if (tenants.length > 0 && !tenants.includes(String(proj.tenant_id))) continue;
+        try {
+          const base = resolvePrincipalActor(store, String(row.owner_id), null, undefined, 'service');
+          const scoped = tenants.length ? confineActor(base, tenants) : base;
+          authorize(scoped, 'tasks.read', { project_id: projectId });
+          return true;
+        } catch {
+          continue;
+        }
       }
+      const projects = JSON.parse(String(row.projects)) as string[];
+      if (!Array.isArray(projects) || !projects.includes(projectId)) continue;
+      return true;
     } catch {
       continue;
     }
