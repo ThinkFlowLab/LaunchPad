@@ -10,14 +10,15 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const root = fileURLToPath(new URL('../../../', import.meta.url)), runner = join(root, 'test/framework/test-sets.mjs');
 const isWindows = process.platform === 'win32';
 
+// Import specifiers must be file URLs: a plain join() path is parsed as a URL on Windows (drive letter = scheme).
 const fixtureFile = `import { test } from 'node:test';
-import { emptyRepositoryFixture } from ${JSON.stringify(join(root, 'test/fixtures/empty-repository-helpers.mjs'))};
-import { createRealGitHubFixture } from ${JSON.stringify(join(root, 'test/fixtures/controlled-git-push-pr-fixture.mjs'))};
+import { emptyRepositoryFixture } from ${JSON.stringify(pathToFileURL(join(root, 'test/fixtures/empty-repository-helpers.mjs')).href)};
+import { createRealGitHubFixture } from ${JSON.stringify(pathToFileURL(join(root, 'test/fixtures/controlled-git-push-pr-fixture.mjs')).href)};
 test('emptyRepositoryFixture fails and releases its server when the database is unreachable', async t => { await emptyRepositoryFixture(t); });
 test('createRealGitHubFixture fails and releases its server when the database is unreachable', async t => { await createRealGitHubFixture(t); });
 `;
