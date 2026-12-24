@@ -430,7 +430,7 @@ export interface PersonalEventMatchContext {
   readonly prNumber: number | null;
   getRepository(): Promise<Row | null>;
   getRepoOrgLower(): Promise<string>;
-  getTeamMembers(slugs: readonly string[]): Promise<Map<string, CachedTeamMember[]>>;
+  getTeamMembers(slugs: readonly string[], options?: { allowNetworkSync?: boolean }): Promise<Map<string, CachedTeamMember[]>>;
   getLazyCodeowners(): Promise<{ changedFiles: string[]; resolved: ResolvedPrCodeowners | null }>;
   getEnvelope(extraChangedFiles?: readonly string[]): CanonicalEventEnvelope;
   /** Number of lazy CODEOWNERS resolutions actually triggered on this context (useful for observability & tests). */
@@ -445,7 +445,8 @@ export function createPersonalEventMatchContext(
   const prNumber = extractPrNumberFromEvent(event);
   let repoPromise: Promise<Row | null> | null = null;
   const teamCache = new Map<string, CachedTeamMember[]>();
-  const fetchedTeamSlugs = new Set<string>();
+  const fetchedLocalTeamSlugs = new Set<string>();
+  const syncedNetworkTeamSlugs = new Set<string>();
   let codeownersPromise: Promise<{ changedFiles: string[]; resolved: ResolvedPrCodeowners | null }> | null = null;
   let codeownersCount = 0;
   let cachedBaseEnvelope: CanonicalEventEnvelope | null = null;
@@ -475,33 +476,51 @@ export function createPersonalEventMatchContext(
     return rawFullName.split('/')[0]!.trim().toLowerCase();
   };
 
-  const getTeamMembers = async (rawSlugs: readonly string[]): Promise<Map<string, CachedTeamMember[]>> => {
+  const getTeamMembers = async (
+    rawSlugs: readonly string[],
+    opts: { allowNetworkSync?: boolean } = {},
+  ): Promise<Map<string, CachedTeamMember[]>> => {
+    const allowNetworkSync = opts.allowNetworkSync === true;
     const cleanSlugs = [...new Set(rawSlugs.map(s => s.trim().toLowerCase()).filter(Boolean))];
-    const missing = cleanSlugs.filter(s => !fetchedTeamSlugs.has(s));
-    if (missing.length > 0) {
+    const missingLocal = cleanSlugs.filter(s => !fetchedLocalTeamSlugs.has(s));
+    if (missingLocal.length > 0) {
       const repo = await getRepository();
       const orgId = repo?.owner_id ? String(repo.owner_id) : '';
-      if (repo && orgId) {
-        let loaded = await readGitHubTeamMembers(store, orgId, missing);
-        const uncached = missing.filter(slug => (loaded.get(slug)?.length ?? 0) === 0);
-        if (uncached.length > 0) {
-          const synced = await syncGitHubTeamMembersOnDemand(store, repo, uncached, { githubUrl: options.githubUrl });
-          for (const slug of uncached) {
-            const members = synced.get(slug);
-            if (members && members.length > 0) loaded.set(slug, members);
-          }
-        }
-        for (const slug of missing) {
-          fetchedTeamSlugs.add(slug);
+      if (orgId) {
+        const loaded = await readGitHubTeamMembers(store, orgId, missingLocal);
+        for (const slug of missingLocal) {
+          fetchedLocalTeamSlugs.add(slug);
           teamCache.set(slug, loaded.get(slug) ?? []);
         }
       } else {
-        for (const slug of missing) {
-          fetchedTeamSlugs.add(slug);
+        for (const slug of missingLocal) {
+          fetchedLocalTeamSlugs.add(slug);
           teamCache.set(slug, []);
         }
       }
     }
+
+    // Strictly zero GitHub API calls unless caller explicitly opted in (codeowner_me lazy path only).
+    if (allowNetworkSync) {
+      const uncached = cleanSlugs.filter(
+        slug => (teamCache.get(slug)?.length ?? 0) === 0 && !syncedNetworkTeamSlugs.has(slug),
+      );
+      if (uncached.length > 0) {
+        const repo = await getRepository();
+        const orgId = repo?.owner_id ? String(repo.owner_id) : '';
+        if (repo && orgId) {
+          const synced = await syncGitHubTeamMembersOnDemand(store, repo, uncached, { githubUrl: options.githubUrl });
+          for (const slug of uncached) {
+            syncedNetworkTeamSlugs.add(slug);
+            const members = synced.get(slug);
+            if (members && members.length > 0) teamCache.set(slug, members);
+          }
+        } else {
+          for (const slug of uncached) syncedNetworkTeamSlugs.add(slug);
+        }
+      }
+    }
+
     const out = new Map<string, CachedTeamMember[]>();
     for (const slug of cleanSlugs) {
       out.set(slug, teamCache.get(slug) ?? []);
@@ -556,7 +575,7 @@ export function createPersonalEventMatchContext(
             .filter((o): o is Extract<CodeownerTarget, { kind: 'team' }> => o.kind === 'team' && (!repoOrg || o.org === repoOrg))
             .map(o => o.team_slug);
           if (teamSlugs.length > 0) {
-            await getTeamMembers(teamSlugs);
+            await getTeamMembers(teamSlugs, { allowNetworkSync: true });
           }
           const resolved = await resolveCodeownersForPullRequest(store, String(repo.id), codeownersText, effectiveFiles);
           return { changedFiles: effectiveFiles, resolved };

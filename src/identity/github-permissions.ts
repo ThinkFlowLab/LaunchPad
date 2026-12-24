@@ -438,7 +438,11 @@ export class GitHubPermissions {
         | { kind: 'not_modified'; etag: string | null }
         | { kind: 'updated'; owners: { id: string; login: string }[]; etag: string | null; uncertain: string | null }
         | { kind: 'error'; code: string; transient: boolean };
+      type TeamsOutcome =
+        | { kind: 'skipped' }
+        | { kind: 'updated'; teams: Array<{ slug: string; members: { id: string; login: string }[] }> };
       let ownersOutcome: OwnersOutcome = { kind: 'skipped' };
+      let teamsOutcome: TeamsOutcome = { kind: 'skipped' };
       let rateLimitedAbort = false;
 
       if (needOwners) {
@@ -468,6 +472,63 @@ export class GitHubPermissions {
             const code = failureCode(error), transient = isTransientGitHubError(code);
             ownersOutcome = { kind: 'error', code: transient ? code : 'membership:' + code, transient };
             if (code === 'github_rate_limited') rateLimitedAbort = true;
+          }
+          if (!rateLimitedAbort) {
+            try {
+              const orgLogin = String(target.login);
+              const teamsPage = await this.readPages(token, instBucket, `/orgs/${encodeURIComponent(orgLogin)}/teams`, null, true);
+              if (teamsPage.status === 'ok') {
+                const slugs = [...new Set(
+                  teamsPage.items
+                    .map(item => typeof item?.slug === 'string' ? item.slug.trim().toLowerCase() : '')
+                    .filter(Boolean),
+                )].slice(0, 100);
+                const syncedTeams: Array<{ slug: string; members: { id: string; login: string }[] }> = [];
+                let teamsAborted = false;
+                let teamCursor = 0;
+                const teamConcurrency = Math.min(4, Math.max(1, slugs.length));
+                const teamWorker = async () => {
+                  while (!teamsAborted && teamCursor < slugs.length) {
+                    const slug = slugs[teamCursor++]!;
+                    try {
+                      const mPage = await this.readPages(
+                        token,
+                        instBucket,
+                        `/orgs/${encodeURIComponent(orgLogin)}/teams/${encodeURIComponent(slug)}/members`,
+                        null,
+                        true,
+                      );
+                      if (mPage.status !== 'ok') continue;
+                      const members: { id: string; login: string }[] = [];
+                      const seen = new Set<string>();
+                      for (const m of mPage.items) {
+                        const id = numericId(m?.id);
+                        const login = typeof m?.login === 'string' ? m.login.trim() : '';
+                        if (id && login && !seen.has(id)) {
+                          seen.add(id);
+                          members.push({ id, login });
+                        }
+                      }
+                      syncedTeams.push({ slug, members });
+                    } catch (err) {
+                      const errCode = failureCode(err);
+                      if (errCode === 'github_rate_limited') {
+                        rateLimitedAbort = true;
+                        teamsAborted = true;
+                      }
+                      // Best-effort team cache sync: ignore per-team errors so member/owner sync never fails.
+                    }
+                  }
+                };
+                await Promise.all(Array.from({ length: teamConcurrency }, teamWorker));
+                if (!teamsAborted) {
+                  teamsOutcome = { kind: 'updated', teams: syncedTeams };
+                }
+              }
+            } catch (err) {
+              if (failureCode(err) === 'github_rate_limited') rateLimitedAbort = true;
+              // Best-effort team cache sync: leave existing cache untouched on error.
+            }
           }
         }
       }
@@ -807,6 +868,25 @@ export class GitHubPermissions {
         const nextInstDirty = prevInst ? (Number(prevInst.dirty) === instDirtyBefore ? 0 : Number(prevInst.dirty)) : 0;
         const rateLimitError = rateLimitedAbort ? 'github_rate_limited' : null;
         const rateLimitRetry = rateLimitedAbort ? new Date(now + retryDelayMs(0)) : null;
+
+        if (teamsOutcome.kind === 'updated') {
+          await sql`DELETE FROM github_team_members WHERE installation_ref = ${ref} AND org_id = ${targetId}`;
+          const teamRows = teamsOutcome.teams.flatMap(t =>
+            t.members.map(m => ({
+              installation_ref: ref,
+              org_id: targetId,
+              team_slug: t.slug,
+              github_user_id: m.id,
+              github_login: m.login,
+              synced_at: committedAt,
+            })),
+          );
+          if (teamRows.length) {
+            await sql`INSERT INTO github_team_members ${sql(teamRows)}
+              ON CONFLICT (installation_ref, org_id, team_slug, github_user_id)
+              DO UPDATE SET github_login = excluded.github_login, synced_at = excluded.synced_at`;
+          }
+        }
 
         if (ownersOutcome.kind === 'updated') {
           await sql`DELETE FROM github_installation_owners WHERE installation_ref = ${ref}`;

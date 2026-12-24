@@ -13,6 +13,8 @@ import { CHANNEL_EVENT_TYPES } from '../../../../dist/channels/event-catalog.js'
 import { ingestWebhookChannelEvent, readEventFeedRow } from '../../../../dist/channels/event-ingest.js';
 import { createUser, usersChanged } from '../../../../dist/identity/users.js';
 import { invalidateGitHubTeamMembers, readGitHubTeamMembers, upsertGitHubTeamMembers } from '../../../../dist/identity/codeowners.js';
+import { GitHubPermissions } from '../../../../dist/identity/github-permissions.js';
+import { generateKeyPairSync } from 'node:crypto';
 import { channelFixture, privateChat } from '../../../fixtures/channel-fixture.mjs';
 import { openStore, seed } from '../../../fixtures/store.mjs';
 
@@ -921,7 +923,7 @@ test('codeowner_me resolves non-default PR base branch (pull_requests[].base_ref
   assert.equal(requests.filter(r => r.path.endsWith('/CODEOWNERS')).length, 0, 'must fail closed instead of reading default branch CODEOWNERS');
 });
 
-test('on-demand GitHub team member sync populates github_team_members lazily, caches across events, refreshes after invalidation, and skips Apps without members permission', async t => {
+test('team matching stays zero-API without codeowner_me, GitHubPermissions populates github_team_members in background, and codeowner_me lazily backfills uncached teams', async t => {
   const store = await openStore(':memory:', Buffer.alloc(32, 12));
   t.after(() => store.close());
 
@@ -935,7 +937,56 @@ test('on-demand GitHub team member sync populates github_team_members lazily, ca
       res.end(JSON.stringify({ id: 503, full_name: 'acme/widget', default_branch: 'main', owner: { id: 5000 } }));
       return;
     }
+    if (url.pathname === '/app/installations/900') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        id: 900,
+        app_id: 2000,
+        repository_selection: 'selected',
+        permissions: { metadata: 'read', members: 'read' },
+        account: { id: 5000, login: 'acme', type: 'Organization' },
+      }));
+      return;
+    }
+    if (url.pathname === '/app/installations/900/access_tokens') {
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ token: 'ghs_sync_token', expires_at: new Date(Date.now() + 3600_000).toISOString() }));
+      return;
+    }
+    if (url.pathname === '/installation/token' && req.method === 'DELETE') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    if (url.pathname === '/installation/repositories') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        total_count: 1,
+        repositories: [{ id: 503, full_name: 'acme/widget', private: false, owner: { id: 5000 } }],
+      }));
+      return;
+    }
+    if (url.pathname === '/orgs/acme/members') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify([{ id: 10001, login: 'alice' }]));
+      return;
+    }
+    if (url.pathname === '/repos/acme/widget/collaborators') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify([{ id: 10001, login: 'alice', role_name: 'admin' }]));
+      return;
+    }
+    if (url.pathname === '/orgs/acme/teams') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify([{ slug: 'oncall-team', name: 'Oncall Team' }]));
+      return;
+    }
     if (url.pathname === '/orgs/acme/teams/oncall-team/members') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(teamMembersList));
+      return;
+    }
+    if (url.pathname === '/orgs/acme/teams/sec-codeowners/members') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(teamMembersList));
       return;
@@ -949,7 +1000,7 @@ test('on-demand GitHub team member sync populates github_team_members lazily, ca
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
         encoding: 'base64',
-        content: Buffer.from('/src/ops/ @acme/oncall-team\n', 'utf8').toString('base64'),
+        content: Buffer.from('/src/ops/ @acme/sec-codeowners\n', 'utf8').toString('base64'),
       }));
       return;
     }
@@ -961,6 +1012,12 @@ test('on-demand GitHub team member sync populates github_team_members lazily, ca
   t.after(() => server.close());
   const githubUrl = `http://127.0.0.1:${server.address().port}`;
 
+  const { privateKey } = generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    privateKeyEncoding: { type: 'pkcs1', format: 'pem' },
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+  });
+
   await seed(
     store,
     "INSERT INTO accounts(id,name,type,credentials,created_at) VALUES('acc-pat','PAT','bot_account',?,'2026-12-24T00:00:00Z')",
@@ -968,21 +1025,30 @@ test('on-demand GitHub team member sync populates github_team_members lazily, ca
   );
   await seed(
     store,
+    "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('acc-app-mem','App With Members','github_app','2000',?,'2026-12-24T00:00:00Z')",
+    store.secrets.seal({ private_key: privateKey }, 'account:acc-app-mem'),
+  );
+  await seed(
+    store,
     "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('acc-app-nomem','App No Members','github_app','2001',?,'2026-12-24T00:00:00Z')",
-    store.secrets.seal({ private_key: 'unused' }, 'account:acc-app-nomem'),
+    store.secrets.seal({ private_key: privateKey }, 'account:acc-app-nomem'),
   );
   await seed(store, "INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES('503','acme/widget','5000','acc-pat')");
   await seed(store, "INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES('504','no-mem-org/widget','6000','acc-app-nomem')");
   await seed(
     store,
     `INSERT INTO github_installations
-      (ref,github_host,app_id,installation_id,account_id,target_id,target_type,target_login,repository_selection,permissions,events,status,completeness,scope_pending,updated_at)
-     VALUES ('github.com:2001:901','github.com','2001','901','acc-app-nomem','6000','Organization','no-mem-org','selected','{"contents":"read","pull_requests":"read"}','[]','active','complete',0,'2026-12-24T00:00:00Z')`,
+      (ref,github_host,app_id,installation_id,account_id,target_id,target_type,target_login,repository_selection,permissions,events,status,completeness,scope_pending,revision,updated_at)
+     VALUES
+      ('github.com:2000:900','github.com','2000','900','acc-app-mem','5000','Organization','acme','selected','{"metadata":"read","members":"read"}','[]','active','complete',0,1,'2026-12-24T00:00:00Z'),
+      ('github.com:2001:901','github.com','2001','901','acc-app-nomem','6000','Organization','no-mem-org','selected','{"contents":"read","pull_requests":"read"}','[]','active','complete',0,1,'2026-12-24T00:00:00Z')`,
   );
   await seed(
     store,
     `INSERT INTO installation_repositories(installation_ref,repository_id,full_name,owner_id,owner_login,private,present,last_success_at)
-     VALUES ('github.com:2001:901','504','no-mem-org/widget','6000','no-mem-org',0,1,'2026-12-24T00:00:00Z')`,
+     VALUES
+      ('github.com:2000:900','503','acme/widget','5000','acme',0,1,'2026-12-24T00:00:00Z'),
+      ('github.com:2001:901','504','no-mem-org/widget','6000','no-mem-org',0,1,'2026-12-24T00:00:00Z')`,
   );
 
   await createUser(store.pg.sql, { id: 'p-alice', username: 'alice', passwordHash: '!x', role: 'project_admin' });
@@ -996,7 +1062,7 @@ test('on-demand GitHub team member sync populates github_team_members lazily, ca
   // Verify github_team_members starts completely empty!
   assert.equal((await readGitHubTeamMembers(store, '5000', ['oncall-team'])).size, 0);
 
-  // 1. Cold start: team mention triggers one on-demand sync and persists into github_team_members.
+  // 1. ZERO GitHub API calls when codeowner_me is NOT enabled, even when team_mentions or requested_teams reference uncached teams!
   const mentionEv = {
     project_id: '503',
     repository: 'acme/widget',
@@ -1017,24 +1083,12 @@ test('on-demand GitHub team member sync populates github_team_members lazily, ca
       actor_user_id: '10004',
     },
   };
-  const firstHit = await evaluatePersonalEventMatch(
-    store,
-    'p-alice',
-    { personal_filters: { mentions_me: true } },
-    mentionEv,
-    { githubUrl },
-  );
-  assert.equal(firstHit.matched, true);
-  assert.deepEqual(firstHit.match_reasons, ['mentions_me']);
-  assert.equal(requests.filter(p => p === '/orgs/acme/teams/oncall-team/members').length, 1);
-
-  // 2. Subsequent review_requested AND codeowner_me events hit the persisted DB cache with ZERO extra team API calls!
-  const prCoEv = {
+  const teamReqEv = {
     project_id: '503',
     repository: 'acme/widget',
     event_type: 'pull_request.review_requested',
     dedup_key: 'pr:81:review_requested:team:oncall-team:d1',
-    created_at: Date.parse('2026-12-24T09:15:00Z'),
+    created_at: Date.parse('2026-12-24T09:12:00Z'),
     payload: {
       repository: 'acme/widget',
       event_type: 'pull_request.review_requested',
@@ -1050,48 +1104,103 @@ test('on-demand GitHub team member sync populates github_team_members lazily, ca
       actor_user_id: '10004',
     },
   };
-  const secondHit = await evaluatePersonalEventMatch(
+
+  const coldMention = await evaluatePersonalEventMatch(
     store,
     'p-alice',
-    { personal_filters: { review_requested_for_me: true, codeowner_me: true } },
-    prCoEv,
-    { githubUrl },
-  );
-  assert.equal(secondHit.matched, true);
-  assert.deepEqual(secondHit.match_reasons, ['review_requested_for_me', 'codeowner_me']);
-  assert.equal(requests.filter(p => p === '/orgs/acme/teams/oncall-team/members').length, 1, 'persisted cache must avoid redundant team API calls');
-
-  // 3. After team membership webhook invalidation, updated team members are fetched lazily on next match.
-  teamMembersList = [{ id: 10002, login: 'bob' }];
-  await invalidateGitHubTeamMembers(store, '5000', 'oncall-team');
-  const bobAfterInvalidation = await evaluatePersonalEventMatch(
-    store,
-    'p-bob',
     { personal_filters: { mentions_me: true } },
     mentionEv,
     { githubUrl },
   );
-  assert.equal(bobAfterInvalidation.matched, true);
-  assert.equal(requests.filter(p => p === '/orgs/acme/teams/oncall-team/members').length, 2);
+  const coldTeamReq = await evaluatePersonalEventMatch(
+    store,
+    'p-alice',
+    { personal_filters: { review_requested_for_me: true } },
+    teamReqEv,
+    { githubUrl },
+  );
+  assert.equal(coldMention.matched, false);
+  assert.equal(coldTeamReq.matched, false);
+  assert.equal(requests.length, 0, `expected ZERO GitHub API calls when codeowner_me is disabled, got ${JSON.stringify(requests)}`);
 
-  // 4. GitHub App without `members` permission short-circuits with ZERO GitHub API calls and fails closed.
+  // 2. Background GitHubPermissions installation sync populates github_team_members outside event matching!
+  const [instRow] = await store.pg.sql`SELECT * FROM github_installations WHERE ref='github.com:2000:900'`;
+  await new GitHubPermissions(store, githubUrl).syncInstallation(instRow, { checkAll: true, bypassBackoff: true });
+  assert.equal(requests.filter(p => p === '/orgs/acme/teams').length, 1);
+  assert.equal(requests.filter(p => p === '/orgs/acme/teams/oncall-team/members').length, 1);
+
+  // Now mentions_me and review_requested_for_me hit the populated local cache with ZERO additional GitHub API calls!
+  const beforeLocalHits = requests.length;
+  const warmMention = await evaluatePersonalEventMatch(
+    store,
+    'p-alice',
+    { personal_filters: { mentions_me: true } },
+    mentionEv,
+    { githubUrl },
+  );
+  const warmTeamReq = await evaluatePersonalEventMatch(
+    store,
+    'p-alice',
+    { personal_filters: { review_requested_for_me: true } },
+    teamReqEv,
+    { githubUrl },
+  );
+  assert.equal(warmMention.matched, true);
+  assert.deepEqual(warmMention.match_reasons, ['mentions_me']);
+  assert.equal(warmTeamReq.matched, true);
+  assert.deepEqual(warmTeamReq.match_reasons, ['review_requested_for_me']);
+  assert.equal(requests.length, beforeLocalHits, 'warm team matching must make zero GitHub API calls');
+
+  // 3. codeowner_me lazily backfills an uncached CODEOWNERS team (`sec-codeowners`), persists it, and refreshes after invalidation.
+  const coHit = await evaluatePersonalEventMatch(
+    store,
+    'p-alice',
+    { personal_filters: { codeowner_me: true } },
+    teamReqEv,
+    { githubUrl },
+  );
+  assert.equal(coHit.matched, true);
+  assert.deepEqual(coHit.match_reasons, ['codeowner_me']);
+  assert.equal(requests.filter(p => p === '/orgs/acme/teams/sec-codeowners/members').length, 1);
+
+  // Second evaluation hits persisted cache (no second /teams/sec-codeowners/members call).
+  const coSecond = await evaluatePersonalEventMatch(
+    store,
+    'p-alice',
+    { personal_filters: { codeowner_me: true } },
+    teamReqEv,
+    { githubUrl },
+  );
+  assert.equal(coSecond.matched, true);
+  assert.equal(requests.filter(p => p === '/orgs/acme/teams/sec-codeowners/members').length, 1);
+
+  // After invalidation + updated membership, codeowner_me lazily fetches updated team members.
+  teamMembersList = [{ id: 10002, login: 'bob' }];
+  await invalidateGitHubTeamMembers(store, '5000', 'sec-codeowners');
+  const bobAfterInvalidation = await evaluatePersonalEventMatch(
+    store,
+    'p-bob',
+    { personal_filters: { codeowner_me: true } },
+    teamReqEv,
+    { githubUrl },
+  );
+  assert.equal(bobAfterInvalidation.matched, true);
+  assert.equal(requests.filter(p => p === '/orgs/acme/teams/sec-codeowners/members').length, 2);
+
+  // 4. GitHub App without `members` permission makes zero team API calls on codeowner_me team sync and fails closed.
   const beforeNoMem = requests.length;
   const noMemEv = {
     project_id: '504',
     repository: 'no-mem-org/widget',
-    event_type: 'issue.commented',
-    dedup_key: 'issue_comment:2001',
+    event_type: 'pull_request.synchronize',
+    dedup_key: 'pr:99:synchronize:abc',
     created_at: Date.parse('2026-12-24T09:20:00Z'),
     payload: {
       repository: 'no-mem-org/widget',
-      event_type: 'issue.commented',
-      issue_number: 2,
-      is_pull_request: false,
-      comment_id: 2001,
-      labels: [],
-      assignees: [],
-      mentions: [],
-      team_mentions: ['no-mem-org/platform'],
+      event_type: 'pull_request.synchronize',
+      pr_number: 99,
+      base_branch: 'main',
+      changed_files: ['src/ops/runbook.ts'],
       actor: 'dave',
       actor_user_id: '10004',
     },
@@ -1099,10 +1208,15 @@ test('on-demand GitHub team member sync populates github_team_members lazily, ca
   const noMemRes = await evaluatePersonalEventMatch(
     store,
     'p-alice',
-    { personal_filters: { mentions_me: true } },
+    { personal_filters: { codeowner_me: true } },
     noMemEv,
-    { githubUrl },
+    {
+      githubUrl,
+      codeownersResolver: {
+        fetchCodeownersText: async () => '/src/ops/ @no-mem-org/platform\n',
+      },
+    },
   );
   assert.equal(noMemRes.matched, false);
-  assert.equal(requests.length, beforeNoMem, 'GitHub App without members permission must not make any GitHub API call');
+  assert.equal(requests.length, beforeNoMem, 'GitHub App without members permission must not make any team API call');
 });
