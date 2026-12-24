@@ -9,6 +9,8 @@ import {
   fromChannelEventItem,
   fromPersonalDelegateEvent,
   fromProjectTriggerFacts,
+  GITHUB_FEED_EVENT_TYPES,
+  PERSONAL_SUBSCRIPTION_EVENT_TYPES,
   PLATFORM_ALERT_EVENT_TYPES,
   PLATFORM_EVENT_SCHEMA_REGISTRY,
   PLATFORM_EVENT_TYPES,
@@ -50,6 +52,12 @@ test('single-source Event JSON Schema registry covers every channel, alert, trig
 
   const channelDesc = describeEventSchemas({ surface: 'channel_subscription' });
   assert.equal(channelDesc.events.length, CHANNEL_EVENT_TYPES.length);
+  const personalDesc = describeEventSchemas({ surface: 'personal_subscription' });
+  assert.equal(personalDesc.events.length, PERSONAL_SUBSCRIPTION_EVENT_TYPES.length);
+  assert.equal(GITHUB_FEED_EVENT_TYPES.length, 23);
+  for (const type of PERSONAL_SUBSCRIPTION_EVENT_TYPES) {
+    assert.ok(personalDesc.events.some(e => e.event_type === type), `personal_subscription surface must include ${type}`);
+  }
   const alertDesc = describeEventSchemas({ surface: 'notification_subscription' });
   assert.equal(alertDesc.events.length, PLATFORM_ALERT_EVENT_TYPES.length);
   const triggerDesc = describeEventSchemas({ surface: 'project_trigger' });
@@ -304,20 +312,211 @@ test('drift-prevention: NormalizedWebhookContext.toCanonicalEnvelope and all 6 a
       event: 'issues',
       payload: {
         action: 'opened',
-        sender: { login: 'alice' },
-        issue: { number: 12, title: 'Bug', body: 'Details', state: 'open', labels: [{ name: 'bug' }], user: { login: 'alice' }, assignees: [{ login: 'bob' }], html_url: 'https://github.com/acme/app/issues/12', created_at: '2026-12-23T08:00:00Z' },
+        sender: { id: 1001, login: 'alice' },
+        issue: {
+          number: 12,
+          title: 'Bug for @bob',
+          body: 'Details cc @acme/core-team, not alice@example.com or `@charlie`',
+          state: 'open',
+          labels: [{ name: 'bug' }],
+          user: { id: 1001, login: 'alice' },
+          assignees: [{ id: 1002, login: 'bob' }],
+          html_url: 'https://github.com/acme/app/issues/12',
+          created_at: '2026-12-23T08:00:00Z',
+        },
       },
       expectedType: 'issue.opened',
+    },
+    {
+      event: 'issues',
+      payload: {
+        action: 'assigned',
+        sender: { id: 1001, login: 'alice' },
+        assignee: { id: 1002, login: 'bob' },
+        issue: {
+          number: 12,
+          title: 'Bug',
+          body: 'Details',
+          state: 'open',
+          labels: [{ name: 'bug' }],
+          user: { id: 1001, login: 'alice' },
+          assignees: [{ id: 1002, login: 'bob' }],
+          html_url: 'https://github.com/acme/app/issues/12',
+          created_at: '2026-12-23T08:00:00Z',
+          updated_at: '2026-12-23T08:01:00Z',
+        },
+      },
+      expectedType: 'issue.assigned',
+    },
+    {
+      event: 'issues',
+      payload: {
+        action: 'edited',
+        sender: { id: 1001, login: 'alice' },
+        changes: { body: { from: 'old' } },
+        issue: {
+          number: 12,
+          title: 'Bug',
+          body: 'Updated body mentioning @carol',
+          state: 'open',
+          labels: [],
+          user: { id: 1001, login: 'alice' },
+          assignees: [],
+          html_url: 'https://github.com/acme/app/issues/12',
+          created_at: '2026-12-23T08:00:00Z',
+          updated_at: '2026-12-23T08:02:00Z',
+        },
+      },
+      expectedType: 'issue.edited',
+    },
+    {
+      event: 'issues',
+      payload: {
+        action: 'reopened',
+        sender: { id: 1003, login: 'carol' },
+        issue: {
+          number: 12,
+          title: 'Bug',
+          body: 'Still reproducible',
+          state: 'open',
+          labels: [],
+          user: { id: 1001, login: 'alice' },
+          assignees: [],
+          html_url: 'https://github.com/acme/app/issues/12',
+          created_at: '2026-12-23T08:00:00Z',
+          updated_at: '2026-12-23T08:03:00Z',
+        },
+      },
+      expectedType: 'issue.reopened',
     },
     {
       event: 'issue_comment',
       payload: {
         action: 'created',
-        sender: { login: 'carol' },
-        issue: { number: 12, title: 'Bug', labels: [], user: { login: 'alice' }, assignees: [], html_url: 'https://github.com/acme/app/issues/12' },
-        comment: { id: 901, body: 'Confirmed', user: { login: 'carol' }, html_url: 'https://github.com/acme/app/issues/12#issuecomment-901', created_at: '2026-12-23T08:00:00Z' },
+        sender: { id: 1003, login: 'carol' },
+        issue: { number: 12, title: 'Bug', labels: [], user: { id: 1001, login: 'alice' }, assignees: [], html_url: 'https://github.com/acme/app/issues/12' },
+        comment: { id: 901, body: 'Confirmed @alice', user: { id: 1003, login: 'carol' }, html_url: 'https://github.com/acme/app/issues/12#issuecomment-901', created_at: '2026-12-23T08:00:00Z' },
       },
       expectedType: 'issue.commented',
+    },
+    {
+      event: 'pull_request',
+      payload: {
+        action: 'review_requested',
+        sender: { id: 1001, login: 'alice' },
+        requested_reviewer: { id: 1002, login: 'bob' },
+        pull_request: {
+          number: 42, title: 'Merge fix', body: 'Fixes #12', draft: false, state: 'open',
+          labels: [{ name: 'fix' }], user: { id: 1001, login: 'alice' }, assignees: [],
+          requested_reviewers: [{ id: 1002, login: 'bob' }],
+          requested_teams: [{ slug: 'core-reviewers' }],
+          base: { ref: 'main' }, head: { ref: 'fix/12', sha: '0123456789abcdef0123456789abcdef01234567' },
+          html_url: 'https://github.com/acme/app/pull/42', created_at: '2026-12-23T07:00:00Z',
+        },
+      },
+      expectedType: 'pull_request.review_requested',
+    },
+    {
+      event: 'pull_request',
+      payload: {
+        action: 'synchronize',
+        sender: { id: 1001, login: 'alice' },
+        pull_request: {
+          number: 42, title: 'Merge fix', body: 'Fixes #12', draft: false, state: 'open',
+          labels: [], user: { id: 1001, login: 'alice' }, assignees: [],
+          requested_reviewers: [{ id: 1002, login: 'bob' }], requested_teams: [],
+          base: { ref: 'main' }, head: { ref: 'fix/12', sha: '1111111111111111111111111111111111111111' },
+          html_url: 'https://github.com/acme/app/pull/42', created_at: '2026-12-23T07:00:00Z',
+        },
+      },
+      expectedType: 'pull_request.synchronize',
+    },
+    {
+      event: 'pull_request',
+      payload: {
+        action: 'labeled',
+        sender: { id: 1002, login: 'bob' },
+        label: { name: 'urgent' },
+        pull_request: {
+          number: 42, title: 'Merge fix', body: 'Fixes #12', draft: false, state: 'open',
+          labels: [{ name: 'urgent' }], user: { id: 1001, login: 'alice' }, assignees: [],
+          base: { ref: 'main' }, head: { ref: 'fix/12', sha: '0123456789abcdef0123456789abcdef01234567' },
+          html_url: 'https://github.com/acme/app/pull/42', created_at: '2026-12-23T07:00:00Z',
+        },
+      },
+      expectedType: 'pull_request.labeled',
+    },
+    {
+      event: 'pull_request',
+      payload: {
+        action: 'assigned',
+        sender: { id: 1001, login: 'alice' },
+        assignee: { id: 1002, login: 'bob' },
+        pull_request: {
+          number: 42, title: 'Merge fix', body: 'Fixes #12', draft: false, state: 'open',
+          labels: [], user: { id: 1001, login: 'alice' }, assignees: [{ id: 1002, login: 'bob' }],
+          base: { ref: 'main' }, head: { ref: 'fix/12', sha: '0123456789abcdef0123456789abcdef01234567' },
+          html_url: 'https://github.com/acme/app/pull/42', created_at: '2026-12-23T07:00:00Z',
+        },
+      },
+      expectedType: 'pull_request.assigned',
+    },
+    {
+      event: 'pull_request',
+      payload: {
+        action: 'edited',
+        sender: { id: 1001, login: 'alice' },
+        changes: { title: { from: 'Old' }, body: { from: 'Old body' } },
+        pull_request: {
+          number: 42, title: 'Merge fix', body: 'Ping @carol', draft: false, state: 'open',
+          labels: [], user: { id: 1001, login: 'alice' }, assignees: [],
+          base: { ref: 'main' }, head: { ref: 'fix/12', sha: '0123456789abcdef0123456789abcdef01234567' },
+          html_url: 'https://github.com/acme/app/pull/42', created_at: '2026-12-23T07:00:00Z',
+        },
+      },
+      expectedType: 'pull_request.edited',
+    },
+    {
+      event: 'pull_request',
+      payload: {
+        action: 'reopened',
+        sender: { id: 1001, login: 'alice' },
+        pull_request: {
+          number: 42, title: 'Merge fix', body: 'Reopened', draft: false, state: 'open',
+          labels: [], user: { id: 1001, login: 'alice' }, assignees: [],
+          base: { ref: 'main' }, head: { ref: 'fix/12', sha: '0123456789abcdef0123456789abcdef01234567' },
+          html_url: 'https://github.com/acme/app/pull/42', created_at: '2026-12-23T07:00:00Z',
+        },
+      },
+      expectedType: 'pull_request.reopened',
+    },
+    {
+      event: 'pull_request_review_comment',
+      payload: {
+        action: 'created',
+        sender: { id: 1002, login: 'bob' },
+        pull_request: {
+          number: 42, title: 'Merge fix', draft: false, state: 'open',
+          labels: [{ name: 'fix' }], user: { id: 1001, login: 'alice' }, assignees: [],
+          requested_reviewers: [{ id: 1002, login: 'bob' }], requested_teams: [],
+          base: { ref: 'main' }, head: { ref: 'fix/12', sha: '0123456789abcdef0123456789abcdef01234567' },
+          html_url: 'https://github.com/acme/app/pull/42',
+        },
+        comment: {
+          id: 9101,
+          path: 'src/auth/oauth.ts',
+          line: 42,
+          original_line: 40,
+          side: 'RIGHT',
+          commit_id: '0123456789abcdef0123456789abcdef01234567',
+          in_reply_to_id: null,
+          body: '@alice Please handle empty nonce here.',
+          user: { id: 1002, login: 'bob' },
+          html_url: 'https://github.com/acme/app/pull/42#discussion_r9101',
+          created_at: '2026-12-23T08:05:00Z',
+        },
+      },
+      expectedType: 'pull_request_review_comment.created',
     },
     {
       event: 'pull_request',

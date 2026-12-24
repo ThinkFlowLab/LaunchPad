@@ -35,6 +35,7 @@ export const EVENT_FILTER_LIMITS = {
 
 export const EVENT_SURFACES = [
   'channel_subscription',
+  'personal_subscription',
   'project_trigger',
   'personal_delegate',
   'notification_subscription',
@@ -62,8 +63,8 @@ export const PLATFORM_ALERT_EVENT_TYPES = [
 export type PlatformAlertEventType = (typeof PLATFORM_ALERT_EVENT_TYPES)[number];
 export const PLATFORM_ALERT_EVENT_TYPE_SET: ReadonlySet<string> = new Set(PLATFORM_ALERT_EVENT_TYPES);
 
-export const PLATFORM_EVENT_TYPES = [
-  // Feishu channel subscriptions & GitHub events
+export const GITHUB_FEED_EVENT_TYPES = [
+  // Core Feishu channel subscription GitHub events (12)
   'issue.opened',
   'issue.labeled',
   'issue.closed',
@@ -73,6 +74,57 @@ export const PLATFORM_EVENT_TYPES = [
   'pull_request.merged',
   'pull_request.closed',
   'pull_request.review_submitted',
+  'workflow_run.completed',
+  'workflow_job.completed',
+  'release.published',
+  // Extended GitHub events ingested into channel_event_feed for personal subscriptions & real-time push (11)
+  'pull_request_review_comment.created',
+  'pull_request.synchronize',
+  'pull_request.review_requested',
+  'pull_request.labeled',
+  'pull_request.assigned',
+  'pull_request.edited',
+  'pull_request.reopened',
+  'issue.assigned',
+  'issue.edited',
+  'issue.reopened',
+  'check_run.completed',
+] as const;
+
+export type GitHubFeedEventType = (typeof GITHUB_FEED_EVENT_TYPES)[number];
+export const GITHUB_FEED_EVENT_TYPE_SET: ReadonlySet<string> = new Set(GITHUB_FEED_EVENT_TYPES);
+
+export const PERSONAL_SUBSCRIPTION_EVENT_TYPES = [
+  ...GITHUB_FEED_EVENT_TYPES,
+  // LaunchPad platform events
+  'task.needs_human',
+  'task.completed',
+  'review.published',
+  'board_data.uploaded',
+  // LaunchPad platform alert events
+  ...PLATFORM_ALERT_EVENT_TYPES,
+] as const;
+
+export type PersonalSubscriptionEventType = (typeof PERSONAL_SUBSCRIPTION_EVENT_TYPES)[number];
+export const PERSONAL_SUBSCRIPTION_EVENT_TYPE_SET: ReadonlySet<string> = new Set(PERSONAL_SUBSCRIPTION_EVENT_TYPES);
+
+export const PLATFORM_EVENT_TYPES = [
+  // Feishu channel subscriptions & GitHub events
+  'issue.opened',
+  'issue.labeled',
+  'issue.closed',
+  'issue.commented',
+  'issue.assigned',
+  'issue.edited',
+  'issue.reopened',
+  'pull_request.opened',
+  'pull_request.ready_for_review',
+  'pull_request.merged',
+  'pull_request.closed',
+  'pull_request.review_submitted',
+  'pull_request_review_comment.created',
+  'pull_request.assigned',
+  'pull_request.edited',
   'workflow_run.completed',
   'workflow_job.completed',
   'release.published',

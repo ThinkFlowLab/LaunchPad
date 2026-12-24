@@ -123,6 +123,18 @@ function shrinkDataForCap(data: Json, excerptLimit: number, listLimit: number): 
   if (Array.isArray(out.issues) && out.issues.length > listLimit) {
     out.issues = out.issues.slice(0, listLimit);
   }
+  if (Array.isArray(out.mentions) && out.mentions.length > listLimit) {
+    out.mentions = out.mentions.slice(0, listLimit);
+  }
+  if (Array.isArray(out.team_mentions) && out.team_mentions.length > listLimit) {
+    out.team_mentions = out.team_mentions.slice(0, listLimit);
+  }
+  if (Array.isArray(out.requested_reviewers) && out.requested_reviewers.length > listLimit) {
+    out.requested_reviewers = out.requested_reviewers.slice(0, listLimit);
+  }
+  if (Array.isArray(out.assignees_detail) && out.assignees_detail.length > listLimit) {
+    out.assignees_detail = out.assignees_detail.slice(0, listLimit);
+  }
   return out;
 }
 
@@ -379,7 +391,9 @@ export function fromPersonalDelegateEvent(input: {
     state: s.state,
     labels: s.labels.slice(0, 30),
     author: s.authorLogin || null,
+    author_user_id: s.authorUserId ?? null,
     pr_author: s.authorLogin || null,
+    pr_author_user_id: s.authorUserId ?? null,
     base_branch: s.baseRef || null,
     head_sha: s.headSha || null,
     changed_files: s.changedFiles.slice(0, 300),

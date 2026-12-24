@@ -4,6 +4,7 @@ import { digest, type Json } from '../core/security.js';
 import { pruneScriptErrorBuckets } from '../events/escalation.js';
 import { appendPlatformEvent } from '../events/feed.js';
 import { detectScriptDataDependencies } from '../events/schemas.js';
+import { GITHUB_FEED_EVENT_TYPE_SET, type PlatformEventType } from '../events/types.js';
 import { buildNormalizedWebhookContext, type NormalizedWebhookContext } from '../events/webhook-intake.js';
 import { GitHub, revokeInstallationToken } from '../github/client.js';
 import type { Row, Store } from '../storage/database.js';
@@ -12,7 +13,7 @@ import { readAccount, readRepository } from '../tasks/repo/reads.js';
 import { oldRow } from '../tasks/repo/shape.js';
 import { readTask } from '../tasks/repo/tasks.js';
 import { formatTaskTitle } from '../tasks/summary.js';
-import { CHANNEL_EVENT_LIMITS, GITHUB_CHANNEL_EVENT_TYPES, type ChannelEventType, type ChannelNormalizedEvent } from './event-catalog.js';
+import { CHANNEL_EVENT_LIMITS, type ChannelNormalizedEvent } from './event-catalog.js';
 import { notifyChannelWork } from './repo.js';
 import { extractTaskDeliveryLinks, extractTaskSummaryText } from './task-results.js';
 
@@ -83,20 +84,31 @@ function compactPayload(store: Store, payload: Json): string {
   });
 }
 
-const GITHUB_CHANNEL_EVENT_TYPE_SET: ReadonlySet<string> = new Set(GITHUB_CHANNEL_EVENT_TYPES);
 const PR_FILES_EVENT_TYPES: ReadonlySet<string> = new Set([
   'pull_request.opened',
   'pull_request.ready_for_review',
   'pull_request.merged',
   'pull_request.closed',
   'pull_request.review_submitted',
+  'pull_request_review_comment.created',
+  'pull_request.synchronize',
+  'pull_request.review_requested',
+  'pull_request.labeled',
+  'pull_request.assigned',
+  'pull_request.edited',
+  'pull_request.reopened',
 ]);
 
+export type FeedNormalizedEvent = Omit<ChannelNormalizedEvent, 'event_type'> & {
+  event_type: PlatformEventType;
+  incident?: string | null;
+};
+
 /**
- * Atomically records a normalized channel event into `channel_event_feed` under the shared advisory lock so the
+ * Atomically records a normalized platform/GitHub event into `channel_event_feed` under the shared advisory lock so the
  * fan-out cursor never skips an uncommitted row. Idempotent on `event_key`.
  */
-export async function recordChannelEvent(store: Store, event: ChannelNormalizedEvent & { incident?: string | null }): Promise<number | null> {
+export async function recordChannelEvent(store: Store, event: FeedNormalizedEvent): Promise<number | null> {
   const encoded = compactPayload(store, event.payload);
   const inserted = await store.pg.transaction(sql => appendPlatformEvent(sql, {
     event_key: event.event_key,
@@ -113,7 +125,7 @@ export async function recordChannelEvent(store: Store, event: ChannelNormalizedE
   return inserted;
 }
 
-async function needsPrPathFetch(store: Store, projectId: string, eventType: ChannelEventType): Promise<boolean> {
+async function needsPrPathFetch(store: Store, projectId: string, eventType: PlatformEventType): Promise<boolean> {
   const rows = await store.pg.sql`SELECT filters, filter_script, projects, events FROM channel_event_subscriptions WHERE state='active'`;
   for (const row of rows) {
     try {
@@ -136,7 +148,7 @@ async function needsPrPathFetch(store: Store, projectId: string, eventType: Chan
 async function fetchPrChangedFilesIfNeeded(
   store: Store,
   repositoryId: string,
-  eventType: ChannelEventType,
+  eventType: PlatformEventType,
   prNumber: number,
   githubUrl?: string,
 ): Promise<string[]> {
@@ -204,7 +216,7 @@ export async function ingestWebhookChannelEvent(
     }
 
     const eventType = ctx.canonicalEventType;
-    if (!eventType || !GITHUB_CHANNEL_EVENT_TYPE_SET.has(eventType) || !ctx.canonicalDedupKey || !ctx.canonicalEventKey) {
+    if (!eventType || !GITHUB_FEED_EVENT_TYPE_SET.has(eventType) || !ctx.canonicalDedupKey || !ctx.canonicalEventKey) {
       return null;
     }
 
@@ -212,7 +224,7 @@ export async function ingestWebhookChannelEvent(
     if (PR_FILES_EVENT_TYPES.has(eventType) && !ctx.changed_files.length) {
       const prNumber = ctx.object_numbers[0];
       if (prNumber) {
-        const fetched = await fetchPrChangedFilesIfNeeded(store, repositoryId, eventType as ChannelEventType, prNumber, options.githubUrl);
+        const fetched = await fetchPrChangedFilesIfNeeded(store, repositoryId, eventType, prNumber, options.githubUrl);
         if (fetched.length) extraChangedFiles = fetched;
       }
     }
@@ -227,7 +239,7 @@ export async function ingestWebhookChannelEvent(
       event_key: ctx.canonicalEventKey,
       project_id: repositoryId,
       repository: ctx.repositoryFullName,
-      event_type: eventType as ChannelEventType,
+      event_type: eventType,
       dedup_key: ctx.canonicalDedupKey,
       created_at: ctx.nowMs,
       payload: envelope.data,
@@ -691,7 +703,7 @@ export async function pruneChannelEventHistory(store: Store, nowMs = Date.now())
 export function readEventFeedRow(row: Record<string, unknown>): {
   id: number;
   project_id: string;
-  event_type: ChannelEventType;
+  event_type: PlatformEventType;
   dedup_key: string;
   incident: string | null;
   payload: Json;
@@ -703,7 +715,7 @@ export function readEventFeedRow(row: Record<string, unknown>): {
   return {
     id: Number(shape.id),
     project_id: String(shape.project_id),
-    event_type: String(shape.event_type) as ChannelEventType,
+    event_type: String(shape.event_type) as PlatformEventType,
     dedup_key: String(shape.dedup_key),
     incident: shape.incident != null && String(shape.incident).trim() ? String(shape.incident) : null,
     payload,

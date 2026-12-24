@@ -349,17 +349,16 @@ function nonEmptyString(value: unknown): string {
 }
 
 /**
- * Deterministic Stage 1 filter evaluation (zero LLM calls).
- * Returns true only when the event satisfies project, event_type, and all configured structured filters.
+ * Evaluates structured `ChannelEventFilters` against a normalized event payload (zero LLM calls).
+ * Shared by both channel subscriptions (`matchStage1`) and the personal event matcher kernel.
  */
-export function matchStage1(
-  spec: { projects: readonly string[]; events: readonly string[]; filters: ChannelEventFilters },
-  event: { project_id: string; event_type: string; payload: Json },
+export function matchEventFilters(
+  filters: ChannelEventFilters | null | undefined,
+  event: { event_type: string; payload: Json },
+  options: { skipPathPatterns?: boolean } = {},
 ): boolean {
-  if (!spec.projects.includes(event.project_id)) return false;
-  if (!spec.events.includes(event.event_type)) return false;
-
-  const f = spec.filters;
+  if (!filters) return true;
+  const f = filters;
   const p = event.payload;
 
   if (f.exclude_actors?.length) {
@@ -457,8 +456,9 @@ export function matchStage1(
     if (!eventAssignees.some(a => wanted.has(a))) return false;
   }
 
-  if (f.path_patterns?.length) {
-    const paths = [...stringList(p.changed_files), ...stringList(p.paths)];
+  if (!options.skipPathPatterns && f.path_patterns?.length) {
+    const singlePath = nonEmptyString(p.path);
+    const paths = [...stringList(p.changed_files), ...stringList(p.paths), ...(singlePath ? [singlePath] : [])];
     if (!paths.length || !paths.some(path => f.path_patterns!.some(pat => matchPathGlob(path, pat)))) {
       return false;
     }
@@ -529,6 +529,19 @@ export function matchStage1(
   }
 
   return true;
+}
+
+/**
+ * Deterministic Stage 1 filter evaluation (zero LLM calls).
+ * Returns true only when the event satisfies project, event_type, and all configured structured filters.
+ */
+export function matchStage1(
+  spec: { projects: readonly string[]; events: readonly string[]; filters: ChannelEventFilters },
+  event: { project_id: string; event_type: string; payload: Json },
+): boolean {
+  if (!spec.projects.includes(event.project_id)) return false;
+  if (!spec.events.includes(event.event_type)) return false;
+  return matchEventFilters(spec.filters, event);
 }
 
 const EXCERPT_FIELDS = ['body_excerpt', 'comment_body_excerpt', 'review_body_excerpt', 'root_cause_summary', 'summary_excerpt'] as const;

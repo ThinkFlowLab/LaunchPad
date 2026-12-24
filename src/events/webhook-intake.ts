@@ -7,6 +7,14 @@ import { matchBotDispatchedWebhook, type BotDispatchMatch } from '../tasks/workf
 import { resolveWorkflowJobMetadata, type ResolvedWorkflowJobMetadata } from '../triggers/storage.js';
 import { buildCanonicalEventEnvelope } from './envelope.js';
 import { appendPlatformEvent } from './feed.js';
+import {
+  extractGitHubMentions,
+  extractGitHubTeamSlug,
+  extractGitHubTeamSlugs,
+  extractGitHubUserId,
+  extractGitHubUserRef,
+  extractGitHubUserRefs,
+} from './personal-facts.js';
 import type { CanonicalEventEnvelope, PlatformEventType } from './types.js';
 
 const CI_ALERT_SOURCE_EVENTS = new Set(['workflow_run', 'check_run', 'check_suite']);
@@ -62,6 +70,7 @@ export interface NormalizedWebhookContext {
   readonly conclusion: string | null;
   readonly merged: boolean | null;
   readonly actor: string | null;
+  readonly actor_user_id: string | null;
   readonly changed_files: readonly string[];
 
   // Single-pass DB enrichments (resolved at most once per webhook delivery)
@@ -143,6 +152,39 @@ function loginNames(raw: unknown): string[] {
     if (out.length >= 30) break;
   }
   return out;
+}
+
+function changedFieldNames(raw: unknown): string[] {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return [];
+  return Object.keys(raw as Record<string, unknown>)
+    .map(k => k.trim().slice(0, 80))
+    .filter(Boolean)
+    .slice(0, 20);
+}
+
+function resolveActorAndUserId(event: string, p: any): { actor: string | null; actor_user_id: string | null } {
+  const candidates: unknown[] = [
+    event === 'workflow_run' ? p?.workflow_run?.triggering_actor : null,
+    event === 'workflow_run' ? p?.workflow_run?.actor : null,
+    p?.sender,
+    event === 'issue_comment' || event === 'pull_request_review_comment' ? p?.comment?.user : null,
+    event === 'pull_request_review' ? p?.review?.user : null,
+    event === 'pull_request' ? p?.pull_request?.user : null,
+    event === 'issues' ? p?.issue?.user : null,
+    event === 'release' ? p?.release?.author : null,
+    event === 'deployment_status' ? p?.deployment_status?.creator : null,
+  ];
+  for (const candidate of candidates) {
+    if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) continue;
+    const login = str((candidate as any).login, 120);
+    if (login) {
+      return {
+        actor: login,
+        actor_user_id: extractGitHubUserId((candidate as any).id),
+      };
+    }
+  }
+  return { actor: null, actor_user_id: null };
 }
 
 function extractInlineChangedFiles(event: string, p: any): string[] {
@@ -247,6 +289,7 @@ function resolveCanonicalWebhookMeta(input: {
   nowMs: number;
   p: any;
   actor: string | null;
+  actor_user_id: string | null;
   merged: boolean | null;
   run_id: number | null;
   job_id: number | null;
@@ -272,38 +315,58 @@ function resolveCanonicalWebhookMeta(input: {
 } {
   const { repositoryId, repositoryFullName, event, action, deliveryId, nowMs, p } = input;
 
-  if (event === 'issues' && action && ['opened', 'labeled', 'closed'].includes(action)) {
+  if (event === 'issues' && action && ['opened', 'labeled', 'closed', 'assigned', 'edited', 'reopened'].includes(action)) {
     const issue = p?.issue;
     const num = posInt(issue?.number);
     if (!num) return { eventType: null, dedupKey: null, eventKey: null, buildData: () => null };
     const eventType = `issue.${action}` as PlatformEventType;
     const addedLabel = action === 'labeled' ? str(p?.label?.name, 120) : null;
+    const assignedUser = action === 'assigned' ? extractGitHubUserRef(p?.assignee) : null;
+    const assigneesDetail = extractGitHubUserRefs(issue?.assignees, action === 'assigned' ? p?.assignee : undefined);
+    const assignees = assigneesDetail.map(u => u.login);
+    const changedFields = action === 'edited' ? changedFieldNames(p?.changes) : [];
     const suffix = action === 'opened'
       ? 'opened'
       : action === 'labeled'
         ? `labeled:${(addedLabel ?? '').toLowerCase()}:${deliveryId || String(issue?.updated_at || nowMs)}`
-        : `closed:${deliveryId || String(issue?.updated_at || nowMs)}`;
+        : action === 'assigned'
+          ? `assigned:${(assignedUser?.id ?? assignedUser?.login.toLowerCase() ?? 'any')}:${deliveryId || String(issue?.updated_at || nowMs)}`
+          : `${action}:${deliveryId || String(issue?.updated_at || nowMs)}`;
     const dedupKey = `issue:${num}:${suffix}`;
     return {
       eventType,
       dedupKey,
       eventKey: `gh:${eventType}:${repositoryId}:${dedupKey}`,
-      buildData: () => ({
-        repository: repositoryFullName,
-        event_type: eventType,
-        issue_number: num,
-        title: str(issue?.title, 300),
-        body_excerpt: str(issue?.body, 1200),
-        state: str(issue?.state, 32),
-        ...(action === 'closed' ? { state_reason: str(issue?.state_reason, 64) } : {}),
-        labels: labelNames(issue?.labels),
-        ...(addedLabel ? { added_label: addedLabel } : {}),
-        author: str(issue?.user?.login, 120),
-        assignees: loginNames(issue?.assignees),
-        actor: input.actor ?? str(issue?.user?.login, 120),
-        html_url: str(issue?.html_url, 500),
-        created_at: str(issue?.created_at, 64),
-      }),
+      buildData: () => {
+        const extracted = extractGitHubMentions([issue?.title, issue?.body]);
+        const issueAuthor = str(issue?.user?.login, 120);
+        const issueAuthorUserId = extractGitHubUserId(issue?.user?.id);
+        return {
+          repository: repositoryFullName,
+          event_type: eventType,
+          issue_number: num,
+          title: str(issue?.title, 300),
+          body_excerpt: str(issue?.body, 1200),
+          state: str(issue?.state, 32),
+          ...(action === 'closed' ? { state_reason: str(issue?.state_reason, 64) } : {}),
+          labels: labelNames(issue?.labels),
+          ...(addedLabel ? { added_label: addedLabel } : {}),
+          ...(changedFields.length ? { changed_fields: changedFields } : {}),
+          author: issueAuthor,
+          author_user_id: issueAuthorUserId,
+          issue_author: issueAuthor,
+          issue_author_user_id: issueAuthorUserId,
+          assignees,
+          assignees_detail: assigneesDetail,
+          ...(action === 'assigned' ? { assigned_user: assignedUser } : {}),
+          mentions: extracted.mentions,
+          team_mentions: extracted.team_mentions,
+          actor: input.actor ?? issueAuthor,
+          actor_user_id: input.actor_user_id ?? (input.actor ? null : issueAuthorUserId),
+          html_url: str(issue?.html_url, 500),
+          created_at: str(issue?.created_at, 64),
+        };
+      },
     };
   }
 
@@ -318,27 +381,44 @@ function resolveCanonicalWebhookMeta(input: {
       eventType: 'issue.commented',
       dedupKey,
       eventKey: `gh:issue.commented:${repositoryId}:${commentId}`,
-      buildData: () => ({
-        repository: repositoryFullName,
-        event_type: 'issue.commented',
-        issue_number: num,
-        is_pull_request: Boolean(issue?.pull_request),
-        title: str(issue?.title, 300),
-        comment_id: commentId,
-        comment_body_excerpt: str(comment?.body, 1200),
-        labels: labelNames(issue?.labels),
-        author: str(comment?.user?.login, 120),
-        issue_author: str(issue?.user?.login, 120),
-        assignees: loginNames(issue?.assignees),
-        actor: input.actor ?? str(comment?.user?.login, 120),
-        html_url: str(comment?.html_url ?? issue?.html_url, 500),
-        issue_url: str(issue?.html_url, 500),
-        created_at: str(comment?.created_at, 64),
-      }),
+      buildData: () => {
+        const extracted = extractGitHubMentions([comment?.body]);
+        const isPr = Boolean(issue?.pull_request);
+        const commentAuthor = str(comment?.user?.login, 120);
+        const commentAuthorUserId = extractGitHubUserId(comment?.user?.id);
+        const issueAuthor = str(issue?.user?.login, 120);
+        const issueAuthorUserId = extractGitHubUserId(issue?.user?.id);
+        const assigneesDetail = extractGitHubUserRefs(issue?.assignees);
+        return {
+          repository: repositoryFullName,
+          event_type: 'issue.commented',
+          issue_number: num,
+          ...(isPr ? { pr_number: num } : {}),
+          is_pull_request: isPr,
+          title: str(issue?.title, 300),
+          comment_id: commentId,
+          comment_body_excerpt: str(comment?.body, 1200),
+          labels: labelNames(issue?.labels),
+          author: commentAuthor,
+          author_user_id: commentAuthorUserId,
+          issue_author: issueAuthor,
+          issue_author_user_id: issueAuthorUserId,
+          ...(isPr ? { pr_author: issueAuthor, pr_author_user_id: issueAuthorUserId } : {}),
+          assignees: loginNames(issue?.assignees),
+          assignees_detail: assigneesDetail,
+          mentions: extracted.mentions,
+          team_mentions: extracted.team_mentions,
+          actor: input.actor ?? commentAuthor,
+          actor_user_id: input.actor_user_id ?? (input.actor ? null : commentAuthorUserId),
+          html_url: str(comment?.html_url ?? issue?.html_url, 500),
+          issue_url: str(issue?.html_url, 500),
+          created_at: str(comment?.created_at, 64),
+        };
+      },
     };
   }
 
-  if (event === 'pull_request' && action && ['opened', 'ready_for_review', 'closed', 'review_requested', 'labeled', 'synchronize', 'reopened'].includes(action)) {
+  if (event === 'pull_request' && action && ['opened', 'ready_for_review', 'closed', 'review_requested', 'labeled', 'assigned', 'edited', 'synchronize', 'reopened'].includes(action)) {
     const pr = p?.pull_request;
     const num = posInt(pr?.number);
     if (!num) return { eventType: null, dedupKey: null, eventKey: null, buildData: () => null };
@@ -348,42 +428,80 @@ function resolveCanonicalWebhookMeta(input: {
       : (`pull_request.${action}` as PlatformEventType);
     const headSha = str(pr?.head?.sha, 64);
     const addedLabel = action === 'labeled' ? str(p?.label?.name, 120) : null;
+    const assignedUser = action === 'assigned' ? extractGitHubUserRef(p?.assignee) : null;
+    const assigneesDetail = extractGitHubUserRefs(pr?.assignees, action === 'assigned' ? p?.assignee : undefined);
+    const assignees = assigneesDetail.map(u => u.login);
+    const requestedReviewer = action === 'review_requested' ? extractGitHubUserRef(p?.requested_reviewer) : null;
+    const requestedTeam = action === 'review_requested' ? extractGitHubTeamSlug(p?.requested_team) : null;
+    const requestedReviewers = extractGitHubUserRefs(
+      pr?.requested_reviewers,
+      action === 'review_requested' ? p?.requested_reviewer : undefined,
+    );
+    const requestedTeams = extractGitHubTeamSlugs(
+      pr?.requested_teams,
+      action === 'review_requested' ? p?.requested_team : undefined,
+    );
+    const changedFields = action === 'edited' ? changedFieldNames(p?.changes) : [];
     const dedupKey = eventType === 'pull_request.opened'
       ? `pr:${num}:opened`
       : eventType === 'pull_request.merged'
         ? `pr:${num}:merged`
         : eventType === 'pull_request.ready_for_review'
           ? `pr:${num}:ready_for_review:${headSha || deliveryId || nowMs}`
-          : eventType === 'pull_request.closed'
-            ? `pr:${num}:closed:${deliveryId || String(pr?.updated_at || nowMs)}`
-            : `pr:${num}:${action}:${headSha || deliveryId || nowMs}`;
+          : eventType === 'pull_request.synchronize'
+            ? `pr:${num}:synchronize:${headSha || deliveryId || nowMs}`
+            : eventType === 'pull_request.review_requested'
+              ? `pr:${num}:review_requested:${requestedReviewer ? `user:${requestedReviewer.id ?? requestedReviewer.login.toLowerCase()}` : requestedTeam ? `team:${requestedTeam}` : (headSha || 'any')}:${deliveryId || String(pr?.updated_at || nowMs)}`
+              : eventType === 'pull_request.labeled'
+                ? `pr:${num}:labeled:${(addedLabel ?? '').toLowerCase()}:${deliveryId || String(pr?.updated_at || nowMs)}`
+                : eventType === 'pull_request.assigned'
+                  ? `pr:${num}:assigned:${(assignedUser?.id ?? assignedUser?.login.toLowerCase() ?? 'any')}:${deliveryId || String(pr?.updated_at || nowMs)}`
+                  : `pr:${num}:${action}:${deliveryId || String(pr?.updated_at || nowMs)}`;
     return {
       eventType,
       dedupKey,
       eventKey: `gh:${eventType}:${repositoryId}:${dedupKey}`,
-      buildData: () => ({
-        repository: repositoryFullName,
-        event_type: eventType,
-        pr_number: num,
-        title: str(pr?.title, 300),
-        body_excerpt: str(pr?.body, 1200),
-        draft: Boolean(pr?.draft),
-        state: str(pr?.state, 32),
-        merged: isMerged,
-        ...(isMerged ? { merged_by: str(pr?.merged_by?.login, 120), merge_commit_sha: str(pr?.merge_commit_sha, 64) } : {}),
-        labels: labelNames(pr?.labels),
-        ...(addedLabel ? { added_label: addedLabel } : {}),
-        author: str(pr?.user?.login, 120),
-        assignees: loginNames(pr?.assignees),
-        base_branch: str(pr?.base?.ref, 160),
-        head_branch: str(pr?.head?.ref, 160),
-        branch: str(pr?.head?.ref, 160),
-        head_sha: headSha,
-        ...(input.changed_files.length ? { changed_files: [...input.changed_files] } : {}),
-        actor: input.actor ?? str(pr?.user?.login, 120),
-        html_url: str(pr?.html_url, 500),
-        created_at: str(pr?.created_at, 64),
-      }),
+      buildData: () => {
+        const extracted = extractGitHubMentions([pr?.title, pr?.body]);
+        const prAuthor = str(pr?.user?.login, 120);
+        const prAuthorUserId = extractGitHubUserId(pr?.user?.id);
+        return {
+          repository: repositoryFullName,
+          event_type: eventType,
+          pr_number: num,
+          title: str(pr?.title, 300),
+          body_excerpt: str(pr?.body, 1200),
+          draft: Boolean(pr?.draft),
+          state: str(pr?.state, 32),
+          merged: isMerged,
+          ...(isMerged ? { merged_by: str(pr?.merged_by?.login, 120), merge_commit_sha: str(pr?.merge_commit_sha, 64) } : {}),
+          labels: labelNames(pr?.labels),
+          ...(addedLabel ? { added_label: addedLabel } : {}),
+          ...(changedFields.length ? { changed_fields: changedFields } : {}),
+          author: prAuthor,
+          author_user_id: prAuthorUserId,
+          pr_author: prAuthor,
+          pr_author_user_id: prAuthorUserId,
+          assignees,
+          assignees_detail: assigneesDetail,
+          ...(action === 'assigned' ? { assigned_user: assignedUser } : {}),
+          requested_reviewers: requestedReviewers,
+          requested_teams: requestedTeams,
+          ...(requestedReviewer ? { requested_reviewer: requestedReviewer } : {}),
+          ...(requestedTeam ? { requested_team: requestedTeam } : {}),
+          mentions: extracted.mentions,
+          team_mentions: extracted.team_mentions,
+          base_branch: str(pr?.base?.ref, 160),
+          head_branch: str(pr?.head?.ref, 160),
+          branch: str(pr?.head?.ref, 160),
+          head_sha: headSha,
+          ...(input.changed_files.length ? { changed_files: [...input.changed_files] } : {}),
+          actor: input.actor ?? prAuthor,
+          actor_user_id: input.actor_user_id ?? (input.actor ? null : prAuthorUserId),
+          html_url: str(pr?.html_url, 500),
+          created_at: str(pr?.created_at, 64),
+        };
+      },
     };
   }
 
@@ -399,28 +517,99 @@ function resolveCanonicalWebhookMeta(input: {
       eventType: 'pull_request.review_submitted',
       dedupKey,
       eventKey: `gh:pull_request.review_submitted:${repositoryId}:${reviewId}`,
-      buildData: () => ({
-        repository: repositoryFullName,
-        event_type: 'pull_request.review_submitted',
-        pr_number: num,
-        title: str(pr?.title, 300),
-        review_id: reviewId,
-        review_state: reviewState,
-        review_conclusion: reviewState,
-        review_body_excerpt: str(review?.body, 1200),
-        labels: labelNames(pr?.labels),
-        author: str(review?.user?.login, 120),
-        pr_author: str(pr?.user?.login, 120),
-        assignees: loginNames(pr?.assignees),
-        base_branch: str(pr?.base?.ref, 160),
-        head_branch: str(pr?.head?.ref, 160),
-        branch: str(pr?.head?.ref, 160),
-        ...(input.changed_files.length ? { changed_files: [...input.changed_files] } : {}),
-        actor: input.actor ?? str(review?.user?.login, 120),
-        html_url: str(review?.html_url ?? pr?.html_url, 500),
-        pr_url: str(pr?.html_url, 500),
-        submitted_at: str(review?.submitted_at, 64),
-      }),
+      buildData: () => {
+        const extracted = extractGitHubMentions([review?.body]);
+        const reviewAuthor = str(review?.user?.login, 120);
+        const reviewAuthorUserId = extractGitHubUserId(review?.user?.id);
+        const prAuthor = str(pr?.user?.login, 120);
+        const prAuthorUserId = extractGitHubUserId(pr?.user?.id);
+        return {
+          repository: repositoryFullName,
+          event_type: 'pull_request.review_submitted',
+          pr_number: num,
+          title: str(pr?.title, 300),
+          review_id: reviewId,
+          review_state: reviewState,
+          review_conclusion: reviewState,
+          review_body_excerpt: str(review?.body, 1200),
+          labels: labelNames(pr?.labels),
+          author: reviewAuthor,
+          author_user_id: reviewAuthorUserId,
+          pr_author: prAuthor,
+          pr_author_user_id: prAuthorUserId,
+          assignees: loginNames(pr?.assignees),
+          assignees_detail: extractGitHubUserRefs(pr?.assignees),
+          requested_reviewers: extractGitHubUserRefs(pr?.requested_reviewers),
+          requested_teams: extractGitHubTeamSlugs(pr?.requested_teams),
+          mentions: extracted.mentions,
+          team_mentions: extracted.team_mentions,
+          base_branch: str(pr?.base?.ref, 160),
+          head_branch: str(pr?.head?.ref, 160),
+          branch: str(pr?.head?.ref, 160),
+          ...(input.changed_files.length ? { changed_files: [...input.changed_files] } : {}),
+          actor: input.actor ?? reviewAuthor,
+          actor_user_id: input.actor_user_id ?? (input.actor ? null : reviewAuthorUserId),
+          html_url: str(review?.html_url ?? pr?.html_url, 500),
+          pr_url: str(pr?.html_url, 500),
+          submitted_at: str(review?.submitted_at, 64),
+        };
+      },
+    };
+  }
+
+  if (event === 'pull_request_review_comment' && action === 'created') {
+    const pr = p?.pull_request;
+    const comment = p?.comment;
+    const num = posInt(pr?.number);
+    const commentId = posInt(comment?.id);
+    if (!num || !commentId) return { eventType: null, dedupKey: null, eventKey: null, buildData: () => null };
+    const dedupKey = `pr_review_comment:${commentId}`;
+    return {
+      eventType: 'pull_request_review_comment.created',
+      dedupKey,
+      eventKey: `gh:pull_request_review_comment.created:${repositoryId}:${commentId}`,
+      buildData: () => {
+        const extracted = extractGitHubMentions([comment?.body]);
+        const commentAuthor = str(comment?.user?.login, 120);
+        const commentAuthorUserId = extractGitHubUserId(comment?.user?.id);
+        const prAuthor = str(pr?.user?.login, 120);
+        const prAuthorUserId = extractGitHubUserId(pr?.user?.id);
+        return {
+          repository: repositoryFullName,
+          event_type: 'pull_request_review_comment.created',
+          pr_number: num,
+          title: str(pr?.title, 300),
+          comment_id: commentId,
+          path: str(comment?.path, 260),
+          line: posInt(comment?.line),
+          original_line: posInt(comment?.original_line),
+          side: str(comment?.side, 16),
+          commit_id: str(comment?.commit_id, 64),
+          in_reply_to_id: posInt(comment?.in_reply_to_id),
+          comment_body_excerpt: str(comment?.body, 1200),
+          labels: labelNames(pr?.labels),
+          author: commentAuthor,
+          author_user_id: commentAuthorUserId,
+          pr_author: prAuthor,
+          pr_author_user_id: prAuthorUserId,
+          assignees: loginNames(pr?.assignees),
+          assignees_detail: extractGitHubUserRefs(pr?.assignees),
+          requested_reviewers: extractGitHubUserRefs(pr?.requested_reviewers),
+          requested_teams: extractGitHubTeamSlugs(pr?.requested_teams),
+          mentions: extracted.mentions,
+          team_mentions: extracted.team_mentions,
+          base_branch: str(pr?.base?.ref, 160),
+          head_branch: str(pr?.head?.ref, 160),
+          branch: str(pr?.head?.ref, 160),
+          head_sha: str(pr?.head?.sha ?? comment?.commit_id, 64),
+          ...(input.changed_files.length ? { changed_files: [...input.changed_files] } : {}),
+          actor: input.actor ?? commentAuthor,
+          actor_user_id: input.actor_user_id ?? (input.actor ? null : commentAuthorUserId),
+          html_url: str(comment?.html_url ?? pr?.html_url, 500),
+          pr_url: str(pr?.html_url, 500),
+          created_at: str(comment?.created_at, 64),
+        };
+      },
     };
   }
 
@@ -468,6 +657,7 @@ function resolveCanonicalWebhookMeta(input: {
             }
           : {}),
         actor: input.actor,
+        actor_user_id: input.actor_user_id,
         html_url: str(run?.html_url, 500),
         created_at: str(run?.created_at, 64),
         updated_at: str(run?.updated_at, 64),
@@ -516,6 +706,7 @@ function resolveCanonicalWebhookMeta(input: {
           : {}),
         runner_name: str(job?.runner_name, 120),
         actor: input.actor,
+        actor_user_id: input.actor_user_id,
         html_url: str(job?.html_url, 500),
         started_at: str(job?.started_at, 64),
         completed_at: str(job?.completed_at, 64),
@@ -545,7 +736,9 @@ function resolveCanonicalWebhookMeta(input: {
         target_commitish: str(release?.target_commitish, 160),
         branch: str(release?.target_commitish, 160),
         author: str(release?.author?.login, 120),
+        author_user_id: extractGitHubUserId(release?.author?.id),
         actor: input.actor ?? str(release?.author?.login, 120),
+        actor_user_id: input.actor_user_id ?? (input.actor ? null : extractGitHubUserId(release?.author?.id)),
         html_url: str(release?.html_url, 500),
         published_at: str(release?.published_at, 64),
       }),
@@ -579,6 +772,7 @@ function resolveCanonicalWebhookMeta(input: {
         changed_files: [...input.changed_files],
         pusher: str(p?.pusher?.name ?? p?.pusher?.login, 120),
         actor: input.actor ?? str(p?.pusher?.name, 120),
+        actor_user_id: input.actor_user_id,
         compare_url: compareUrl,
         html_url: compareUrl,
       }),
@@ -609,6 +803,7 @@ function resolveCanonicalWebhookMeta(input: {
         branch: str(checkRun.check_suite?.head_branch, 160),
         head_sha: str(checkRun.head_sha, 64),
         actor: input.actor,
+        actor_user_id: input.actor_user_id,
         html_url: str(checkRun.html_url, 500),
         started_at: str(checkRun.started_at, 64),
         completed_at: str(checkRun.completed_at, 64),
@@ -641,6 +836,7 @@ function resolveCanonicalWebhookMeta(input: {
         pr_number: prs[0]?.number ?? null,
         pull_requests: prs,
         actor: input.actor,
+        actor_user_id: input.actor_user_id,
         html_url: str(suite.html_url, 500),
         created_at: str(suite.created_at, 64),
         updated_at: str(suite.updated_at, 64),
@@ -680,6 +876,7 @@ function resolveCanonicalWebhookMeta(input: {
         target_url: str(p?.target_url, 500),
         html_url: str(p?.target_url, 500),
         actor: input.actor,
+        actor_user_id: input.actor_user_id,
         created_at: str(p?.created_at, 64),
         updated_at: str(p?.updated_at, 64),
       }),
@@ -719,6 +916,7 @@ function resolveCanonicalWebhookMeta(input: {
         environment_url: str(ds?.environment_url, 500),
         html_url: str(ds?.target_url ?? ds?.environment_url, 500),
         actor: input.actor ?? str(ds?.creator?.login, 120),
+        actor_user_id: input.actor_user_id ?? (input.actor ? null : extractGitHubUserId(ds?.creator?.id)),
         created_at: str(ds?.created_at, 64),
         updated_at: str(ds?.updated_at, 64),
       }),
@@ -808,6 +1006,7 @@ function buildContextCore(
     p?.check_suite?.head_sha ??
     p?.check_run?.head_sha ??
     p?.pull_request?.head?.sha ??
+    p?.comment?.commit_id ??
     p?.deployment?.sha ??
     p?.sha ??
     (typeof p?.after === 'string' && !/^0+$/.test(p.after) ? p.after : null);
@@ -875,16 +1074,7 @@ function buildContextCore(
   const parsedCreatedMs = typeof createdRaw === 'string' ? Date.parse(createdRaw) : NaN;
   const created_at_ms = Number.isFinite(parsedCreatedMs) ? parsedCreatedMs : null;
 
-  const actor =
-    (event === 'workflow_run' ? str(p?.workflow_run?.triggering_actor?.login ?? p?.workflow_run?.actor?.login, 120) : null)
-    ?? str(p?.sender?.login, 120)
-    ?? (event === 'issue_comment' ? str(p?.comment?.user?.login, 120) : null)
-    ?? (event === 'pull_request_review' ? str(p?.review?.user?.login, 120) : null)
-    ?? (event === 'pull_request' ? str(p?.pull_request?.user?.login, 120) : null)
-    ?? (event === 'issues' ? str(p?.issue?.user?.login, 120) : null)
-    ?? (event === 'release' ? str(p?.release?.author?.login, 120) : null)
-    ?? (event === 'deployment_status' ? str(p?.deployment_status?.creator?.login, 120) : null)
-    ?? null;
+  const { actor, actor_user_id } = resolveActorAndUserId(event, p);
 
   const changed_files = Object.freeze(extractInlineChangedFiles(event, p));
 
@@ -905,6 +1095,7 @@ function buildContextCore(
     nowMs,
     p,
     actor,
+    actor_user_id,
     merged,
     run_id,
     job_id,
@@ -954,6 +1145,7 @@ function buildContextCore(
     conclusion,
     merged,
     actor,
+    actor_user_id,
     changed_files,
     enriched: enrichment.enriched,
     resolvedJobMeta,

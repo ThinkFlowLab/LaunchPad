@@ -1384,7 +1384,7 @@ export class ChannelEventSubscriptions {
   private async evaluateSubscriptionScriptForEvent(
     sub: Row,
     spec: ChannelEventSubscriptionSpec,
-    ev: { project_id: string; event_type: ChannelEventType; dedup_key: string; created_at: number; payload: Json },
+    ev: { project_id: string; event_type: string; dedup_key: string; created_at: number; payload: Json },
     now: number,
   ): Promise<{
     state: 'pending' | 'filtered_script' | 'suppressed';
