@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { loadConsole } from '../../fixtures/console-page.mjs';
+import { readConsoleScriptSync } from '../../../dist/console/modules.js';
 
 const scripts = [
   'static/app.js',
@@ -196,4 +197,82 @@ test('#/identity/agent-tokens streamlines token creation without scope pickers, 
   assert.ok(page.requests.includes('DELETE /api/identity/tokens/tok3'));
   assert.equal(page.run(`$('identity-panel').querySelectorAll('.agent-token-row').some(r => r.dataset.tokenId === 'tok3')`), false);
   assert.doesNotMatch(textOf(page.$('identity-panel')), /已撤销/);
+});
+
+test('Agent API & Skill stays permanently pinned in the desktop sidebar footer across all scopes, roles, and locales, and highlights exclusively on #/identity/agent-tokens', () => {
+  const page = loadConsole(['static/app.js', 'static/views.js', 'static/project.js', 'static/settings.js'], () => [200, {}]);
+  page.run(`
+    class ResizeObserver { observe() {} }
+    this.ResizeObserver = ResizeObserver;
+    var initScopePicker = () => {};
+    var scopePickerButton = id => Object.assign(element('button', '', 'console-scope-trigger'), { id });
+    var syncProjectAiCounts = () => {};
+    const htmlRoot = $('tabs').parentElement;
+    htmlRoot.append(document.body);
+    const header = document.createElement('header');
+    const brand = element('div', 'launchpad', 'brand');
+    brand.cloneNode = () => element('div', 'launchpad', 'brand');
+    header.append(brand);
+    const skip = element('a', 'skip', 'skip-link');
+    document.body.append(header, skip);
+  `);
+  page.run(readConsoleScriptSync('static/shell.js'));
+
+  const readPinned = () => JSON.parse(page.run(`JSON.stringify(
+    [...document.querySelectorAll('.console-settings-nav a')].map(a => ({
+      key: a.dataset.consoleNav,
+      caption: (a.querySelector('span')?.textContent || a.textContent || '').trim(),
+      href: a.href,
+      current: a.getAttribute('aria-current'),
+    }))
+  )`));
+
+  const readActiveNavKeys = () => JSON.parse(page.run(`JSON.stringify(
+    [...document.querySelectorAll('#console-sidebar [data-console-nav][aria-current=page]')].map(a => a.dataset.consoleNav)
+  )`));
+
+  for (const role of ['super_admin', 'project_admin', 'member']) {
+    page.run(`me = { id: 'u-${role}', role: '${role}', username: '${role}', csrf_token: 'csrf' };`);
+    for (const [scopeLabel, repoExpr, routeHash, routeTab, expectedActive] of [
+      ['all-projects overview', 'null', '#/projects', 'projects', ['projects']],
+      ['all-projects agent-tokens', 'null', '#/identity/agent-tokens', 'identity', ['agent-tokens']],
+      ['all-projects personal settings', 'null', '#/identity', 'identity', ['preferences']],
+      ['single-project overview', "{ id: '101', full_name: 'owner/alpha' }", '#/projects/101/overview', 'project', ['overview']],
+      ['single-project retained agent-tokens', "{ id: '101', full_name: 'owner/alpha' }", '#/identity/agent-tokens', 'identity', ['agent-tokens']],
+      ['single-project retained personal settings', "{ id: '101', full_name: 'owner/alpha' }", '#/identity', 'identity', ['preferences']],
+    ]) {
+      page.run(`
+        location.hash = ${JSON.stringify(routeHash)};
+        tab = ${JSON.stringify(routeTab)};
+        syncConsoleNavigation(${repoExpr});
+      `);
+      const pinned = readPinned();
+      assert.deepEqual(
+        pinned.map(({ key, caption, href }) => ({ key, caption, href })),
+        [
+          { key: 'agent-tokens', caption: 'Agent API 与 Skill', href: '#/identity/agent-tokens' },
+          { key: 'preferences', caption: '个人设置', href: '#/identity' },
+          { key: 'settings', caption: '系统设置', href: '#/settings/access' },
+        ],
+        `${role} / ${scopeLabel} keeps Agent API 与 Skill permanently pinned above 个人设置 and 系统设置`,
+      );
+      assert.deepEqual(readActiveNavKeys(), expectedActive, `${role} / ${scopeLabel} highlights exact nav entry`);
+    }
+  }
+
+  // English locale updates pinned labels in single-project scope without dropping the shortcut.
+  page.run(`
+    applyLocale('en', { persist: false, notify: false });
+    location.hash = '#/identity/agent-tokens';
+    tab = 'identity';
+    syncConsoleNavigation({ id: '101', full_name: 'owner/alpha' });
+  `);
+  assert.deepEqual(
+    readPinned().map(({ key, caption, current }) => ({ key, caption, current })),
+    [
+      { key: 'agent-tokens', caption: 'Agent API & Skill', current: 'page' },
+      { key: 'preferences', caption: 'Personal settings', current: null },
+      { key: 'settings', caption: 'System settings', current: null },
+    ],
+  );
 });

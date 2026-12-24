@@ -26,8 +26,9 @@ for(const role of ['super','member']) test(`${role}: sidebar, phone destinations
         await expect(page.locator('.console-primary-nav a')).toHaveText([...entries.map(([,name])=>name),'飞书会话']);
         if(scope==='101') await expect(page.locator('#console-sidebar .ai-toggle')).toHaveText('AI 团队');
         expect(await page.locator('.console-primary-nav a').evaluateAll(nodes=>nodes.map(n=>n.getAttribute('href')))).toEqual([...entries.map(([key])=>scope==='all'?'#/'+key:'#/projects/101/'+key),'#/conversations']);
-        // 个人设置 is pinned directly above 系统设置 in every scope, and only there (not repeated in the account card).
-        await expect(page.locator('.console-settings-nav a')).toHaveText(scope==='all'?['Agent API 与 Skill','个人设置','系统设置']:['个人设置','系统设置']);
+        // High-frequency shortcut Agent API 与 Skill stays permanently pinned above 个人设置 and 系统设置 in every scope.
+        await expect(page.locator('.console-settings-nav a')).toHaveText(['Agent API 与 Skill','个人设置','系统设置']);
+        await expect(page.locator('#console-sidebar [data-console-nav=agent-tokens]')).toHaveCount(1);
         await expect(page.locator('#console-sidebar [data-console-nav=preferences]')).toHaveCount(1);
         await expect(page.locator('#tabs [aria-current=page]')).toHaveText(scope==='all'?'项目':'项目总览');
         expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1)).toBe(true);
@@ -58,8 +59,26 @@ for(const role of ['super','member']) test(`${role}: sidebar, phone destinations
     await page.getByRole('link',{name:'项目全部待办',exact:true}).click();await expect(page).toHaveURL(/#\/projects\/101\/inbox$/);await expect(page.locator('.console-inbox')).toBeVisible();
     await page.locator('#tabs').getByRole('link',{name:'项目设置',exact:true}).click();await expect(page.getByRole('button',{name:'刷新项目设置',exact:true})).toBeVisible();
     await page.locator('#console-secondary-nav').getByRole('link',{name:'模型',exact:true}).click();await expect(page.locator('#tabs [aria-current=page]')).toHaveText('项目设置');
-    await page.setViewportSize({width:1440,height:600});const primary=page.locator('.console-primary-nav'),pinned=page.locator('.console-settings-nav'),pinnedPrefs=pinned.getByRole('link',{name:'个人设置',exact:true});
-    if(role==='super') {expect(await primary.evaluate(n=>n.scrollHeight>n.clientHeight)).toBe(true);await primary.evaluate(n=>n.scrollTop=n.scrollHeight);await hit(pinned.getByRole('link',{name:'系统设置',exact:true}));await expect(pinnedPrefs).toBeInViewport({ratio:1});await pinnedPrefs.click();await expect(page.getByRole('heading',{name:'身份与权限',exact:true})).toBeVisible();await expect(page.locator('.console-primary-nav a')).toHaveText([...project.map(([,name])=>name),'飞书会话']);}
+    await page.setViewportSize({width:1440,height:600});const primary=page.locator('.console-primary-nav'),pinned=page.locator('.console-settings-nav'),pinnedAgent=pinned.getByRole('link',{name:'Agent API 与 Skill',exact:true}),pinnedPrefs=pinned.getByRole('link',{name:'个人设置',exact:true});
+    expect(await primary.evaluate(n=>n.scrollHeight>n.clientHeight)).toBe(true);
+    await primary.evaluate(n=>n.scrollTop=n.scrollHeight);
+    await hit(pinnedAgent);await hit(pinnedPrefs);await hit(pinned.getByRole('link',{name:'系统设置',exact:true}));
+    await expect(pinnedAgent).toBeInViewport({ratio:1});await expect(pinnedPrefs).toBeInViewport({ratio:1});
+    // Clicking the permanently pinned Agent API 与 Skill from single-project scope highlights agent-tokens exclusively without clashing with 个人设置.
+    await pinnedAgent.click();
+    await expect(page).toHaveURL(/#\/identity\/agent-tokens$/);
+    await expect(page.getByRole('heading',{name:'Agent API 与 Skill',exact:true})).toBeVisible();
+    await expect(page.locator('#console-project')).toHaveAttribute('data-project-id','101');
+    await expect(pinnedAgent).toHaveAttribute('aria-current','page');
+    await expect(pinnedPrefs).not.toHaveAttribute('aria-current','page');
+    await expect(page.locator('#console-sidebar [aria-current=page]')).toHaveCount(1);
+    await expect(page.locator('.console-primary-nav a')).toHaveText([...project.map(([,name])=>name),'飞书会话']);
+    expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1)).toBe(true);
+    await page.setViewportSize({width:390,height:844});
+    expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1)).toBe(true);
+    await page.setViewportSize({width:1440,height:600});
+    if(role==='super') {await pinnedPrefs.click();await expect(page.getByRole('heading',{name:'身份与权限',exact:true})).toBeVisible();await expect(pinnedPrefs).toHaveAttribute('aria-current','page');await expect(pinnedAgent).not.toHaveAttribute('aria-current','page');await expect(page.locator('.console-primary-nav a')).toHaveText([...project.map(([,name])=>name),'飞书会话']);}
+    await page.locator('#tabs').getByRole('link',{name:'项目总览',exact:true}).click();await expect(page).toHaveURL(/#\/projects\/101\/overview$/);
     for(const width of [1440,390]) {
       await page.setViewportSize({width,height:width===1440?1000:844});
       for(const [key,caption] of [['release','发版本'],['knowledge','项目知识'],['activity','运行状态']]) {
@@ -76,10 +95,10 @@ for(const role of ['super','member']) test(`${role}: sidebar, phone destinations
     await selectLocale(page, 'English');
     await expect(page.locator('#console-sidebar .ai-toggle')).toHaveText('AI team');
     await expect(page.locator('.console-primary-nav a')).toHaveText(['Project overview','My decisions','In progress','History','Bot roles','Management assistant','Releases','Project knowledge','Usage & costs','Project settings','Feishu conversations']);
-    await expect(page.locator('.console-settings-nav')).toHaveAccessibleName('Settings and administration');await expect(page.locator('.console-settings-nav a')).toHaveText(['Personal settings','System settings']);
+    await expect(page.locator('.console-settings-nav')).toHaveAccessibleName('Settings and administration');await expect(page.locator('.console-settings-nav a')).toHaveText(['Agent API & Skill','Personal settings','System settings']);
     await selectLocale(page, '中文');
     await expect(page.locator('.console-primary-nav a').first()).toHaveText('项目总览');
-    await expect(page.locator('.console-settings-nav')).toHaveAccessibleName('设置与管理');await expect(page.locator('.console-settings-nav a')).toHaveText(['个人设置','系统设置']);
+    await expect(page.locator('.console-settings-nav')).toHaveAccessibleName('设置与管理');await expect(page.locator('.console-settings-nav a')).toHaveText(['Agent API 与 Skill','个人设置','系统设置']);
     expect(errors).toEqual([]);
   }finally{await h.stop();}
 });

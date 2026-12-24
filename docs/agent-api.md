@@ -4,7 +4,7 @@ Launchpad 提供面向外部 AI Agent（Claude Code、Codex、Cursor、Antigravi
 
 - **不是全量裸露内部控制台 API**：只开放整理后的语义化工具集，围绕项目日常协作（查询项目/任务/知识/概览、创建与控制任务、定制并发布公开看板、维护知识与 Skill、登记密钥占位、管理定时计划），并显式排除账号/会话/自签 Token、读取或覆写密钥明文、删除仓库及平台级敏感运维接口。
 - **双协议同源**：同一套工具目录、JSON Schema 与权限边界，同时支持 **MCP Streamable HTTP（`/api/agent/v1/mcp`）** 和 **标准 Web API（`/api/agent/v1/*`）**。
-- **用户自助令牌（Personal Agent API Token）**：任意已登录用户点击控制台顶部右侧「**Agent API**」或左侧导航栏底部「**Agent API 与 Skill**」（`#/identity/agent-tokens`）即可一键新建，默认继承当前账号的全部 Agent API 权限与已授权项目，控制面采用 AES-256-GCM 密封存储，允许本人随时反复查看、复制或点选填入接入提示词，也支持随时一键撤销。
+- **用户自助令牌（Personal Agent API Token）**：任意已登录用户点击桌面左侧导航栏底部常驻入口「**Agent API 与 Skill**」（全部项目与单项目视图均始终可见；移动端位于右上角 `⋯` 账号菜单内，或经「个人设置 → Agent API 与令牌」进入，`#/identity/agent-tokens`）即可一键新建，默认继承当前账号的全部 Agent API 权限与已授权项目，控制面采用 AES-256-GCM 密封存储，允许本人随时反复查看、复制或点选填入接入提示词，也支持随时一键撤销。
 - **一段话直连任意 Agent（免本地安装）**：页面中部提供「**一键复制给 Agent（粘贴即可工作）**」（支持中文 / English），新建令牌或点选上方任意已有有效令牌即可自动填入对应 `bpat_...` 令牌；粘贴给任意具备网页/HTTP 能力的 Agent 后，Agent 会直接通过免鉴权 URL `/docs/agent-bootstrap.md`（以及 `/docs/agent-api.md`、`/docs/agent-skill/references/tools.md`、`/api/agent/v1`）自行获取文档并开始工作。
 - **配套可安装 Agent Skill**：也可从当前实例下载安装标准 Skill 包（`/docs/agent-skill/SKILL.md` 及配套参考文档、零依赖 Python CLI）。
 
@@ -12,7 +12,7 @@ Launchpad 提供面向外部 AI Agent（Claude Code、Codex、Cursor、Antigravi
 
 ## 1. 创建与管理个人 Agent API 令牌
 
-1. 登录 Launchpad 控制台，点击顶部右侧 **Agent API** 快捷入口或左侧导航栏底部 **Agent API 与 Skill**（`#/identity/agent-tokens`，移动端位于右上角 `⋯` 账号菜单内）。
+1. 登录 Launchpad 控制台，点击桌面左侧导航栏底部常驻入口 **Agent API 与 Skill**（全部项目与单项目视图均始终可见；`#/identity/agent-tokens`，移动端位于右上角 `⋯` 账号菜单内，也可经「个人设置 → Agent API 与令牌」进入）。
 2. 在页面顶部 **「我的 Agent 令牌」** 中直接点击 **新建令牌**（名称选填、留空自动命名，默认 30 天有效期，可选 7/30/90/365 天）。
    - 新建令牌**默认授予全部受控 Agent API 作用域（`read`、`tasks`、`knowledge`、`board`、`config`）并覆盖你当前全部已授权项目**，实时受控于你的有效授权，无需逐项勾选权限。
    - 若通过管理 API 调用，仍支持按需传入显式 `scopes` 或 `project_ids` 进一步收窄范围。

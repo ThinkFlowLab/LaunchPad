@@ -276,7 +276,9 @@ function taskOriginCaption(origin) {
 const personalTabs = ['identity', 'preferences'];
 const personalPage = () => personalTabs.includes(tab);
 // Real links expose their scope before activation. Reconcile in place so async page reads do not discard keyboard focus.
-// The desktop project rail keeps personal credentials in personal settings.
+// High-frequency shortcut invariant: "Agent API & Skill" (#/identity/agent-tokens) must stay permanently pinned in the
+// desktop sidebar footer (above Personal settings and System settings) across every scope (all-projects and
+// single-project) and every signed-in role. Never hide or remove it when revising project navigation.
 function syncConsoleNavigation(repo) {
   const project = projectRoute(), id = repo ? String(repo.id) : null;
   const entries = id ? projectWorkSections() : [['workbench', t('nav.workbench')], ['projects', t('nav.projects')], ['management', t('nav.assistant')], ['efficiency', t('nav.efficiency')]];
@@ -288,7 +290,7 @@ function syncConsoleNavigation(repo) {
       : project?.section === 'ai' ? project.item
       : null
   );
-  const active = tab === 'task' ? null : aiView ? 'ai-' + aiView : project ? (isProjectSettingsSection(project.section) ? 'basic' : project.section) : isAgentTokensPage && !desktopProject ? 'agent-tokens' : personalPage() ? 'preferences' : tab;
+  const active = tab === 'task' ? null : aiView ? 'ai-' + aiView : project ? (isProjectSettingsSection(project.section) ? 'basic' : project.section) : isAgentTokensPage ? 'agent-tokens' : personalPage() ? 'preferences' : tab;
   const primary = document.querySelector('.console-primary-nav'), settings = document.querySelector('.console-settings-nav');
   const work = desktopProject ? entries
     .filter(([key]) => key !== 'activity' && (key !== 'release' || (current?.id === id && current.canRelease)))
@@ -299,10 +301,11 @@ function syncConsoleNavigation(repo) {
     // its address stays the platform one even while the rail shows a project's work sections.
     { key: 'conversations', caption: t('nav.conversations'), href: '#/conversations' }];
   const showSystemSettings = typeof hasAccessibleSystemSettings === 'function' ? hasAccessibleSystemSettings() : !!me;
-  // Personal settings sits in every scope directly above System settings, so it reads as a first-class entry
-  // rather than a button in the account card.
+  // Agent API & Skill is permanently pinned above Personal settings and System settings in every scope (all-projects
+  // and single-project) for every signed-in role; Personal settings sits directly above System settings as a first-class
+  // entry rather than a button in the account card.
   const pinned = [
-    ...(!desktopProject ? [{ key: 'agent-tokens', caption: t('nav.agent_tokens'), href: '#/identity/agent-tokens' }] : []),
+    { key: 'agent-tokens', caption: t('nav.agent_tokens'), href: '#/identity/agent-tokens' },
     { key: 'preferences', caption: t('nav.preferences'), href: '#/identity' },
     ...(showSystemSettings ? [{ key: 'settings', caption: t('nav.settings'), href: '#/settings/access' }] : []),
   ];
