@@ -467,9 +467,9 @@ async function channelEventSubscriptions(chatId, options = {}) {
     quickTemplates.setAttribute('data-testid', 'event-sub-templates');
     form.append(quickTemplates);
 
-    const deliveryMode = channelSelect(form, '投递模式', 'event_sub_delivery_mode_' + chatId, [
-      ['assistant_readonly', '助手分析汇报（强制只读唤醒）'],
-      ['direct_template', '直发通知 · 0 AI 成本（固定模板直发、支持免打扰双时钟与恢复串联）'],
+    const deliveryMode = channelSegments(form, '投递模式', 'event_sub_delivery_mode_' + chatId, [
+      ['assistant_readonly', '助手分析汇报', '强制只读唤醒会话助手。'],
+      ['direct_template', '直发通知 · 0 AI 成本', '固定模板直发，支持免打扰双时钟与恢复串联。'],
     ], 'assistant_readonly');
     deliveryMode.setAttribute('data-testid', 'event-sub-delivery-mode');
 
@@ -779,7 +779,7 @@ async function channelEventSubscriptions(chatId, options = {}) {
     quietStart.placeholder = '23:00';
     const quietEnd = channelField(guardrailGrid, '静默结束（HH:MM，可选）', 'event_sub_quiet_end_' + chatId, '');
     quietEnd.placeholder = '08:00';
-    const quietPolicy = channelSelect(guardrailGrid, '静默时段策略', 'event_sub_quiet_policy_' + chatId, [
+    const quietPolicy = channelSegments(guardrailGrid, '静默时段策略', 'event_sub_quiet_policy_' + chatId, [
       ['defer', '延后到静默结束汇总'],
       ['drop', '静默期内直接丢弃'],
     ], 'defer');

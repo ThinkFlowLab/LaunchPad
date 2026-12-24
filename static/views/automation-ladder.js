@@ -1,4 +1,5 @@
 // Progressive left-to-right segmented control for automation, capability, and permission ladders.
+// `segmentedField` at the end is the plain form of it for ordinary settings.
 // Built on native <input type="radio"> groups so form.elements[name].value, keyboard arrow navigation,
 // fieldset:disabled inheritance, and exact accessible labels stay native while providing crisp escalating
 // SVG icons, Apple-style joined segments, hover/focus work-mode tooltips, and a quiet active-mode caption.
@@ -342,7 +343,14 @@ function automationLadder({
       const titleLabel = element('label', '', 'automation-ladder-title');
       titleLabel.setAttribute('for', inputId);
       titleLabel.append(radio, element('span', opt.title));
-      card.append(ladderSvgIcon(opt.icon), titleLabel);
+      if (opt.icon !== null) card.append(ladderSvgIcon(opt.icon));
+      card.append(titleLabel);
+      step.append(card);
+      controls.set(opt.value, radio);
+      steps.push(step);
+      fragment.push(step);
+      // A plain option whose title says everything has nothing for a tooltip to add.
+      if (!progressive && !opt.detail) return;
 
       const tip = element('div', '', 'automation-ladder-tip');
       tip.id = tipId;
@@ -350,7 +358,7 @@ function automationLadder({
       const tipHead = element('div', '', 'automation-ladder-tip-head');
       // Standalone segments (such as a leading "inherit") are not tiers, so they do not shift the tier numbers.
       const tier = items.slice(0, idx).filter(item => !item.standalone).length + 1;
-      if (!opt.standalone) tipHead.append(element('span', `第 ${tier} 档`, 'automation-ladder-tip-step'));
+      if (progressive && !opt.standalone) tipHead.append(element('span', `第 ${tier} 档`, 'automation-ladder-tip-step'));
       tipHead.append(element('strong', opt.title));
       if (opt.modeTag) tipHead.append(element('span', opt.modeTag, 'automation-ladder-tip-mode'));
       const tipBody = element('p', opt.detail || opt.title, 'automation-ladder-tip-body');
@@ -358,10 +366,7 @@ function automationLadder({
       tipDisabled.hidden = !radio.disabled;
       tip.append(tipHead, tipBody, tipDisabled);
 
-      step.append(card, tip);
-      controls.set(opt.value, radio);
-      steps.push(step);
-      fragment.push(step);
+      step.append(tip);
     });
     track.replaceChildren(...fragment);
     sync();
@@ -390,3 +395,24 @@ function automationLadder({
   });
   return root;
 }
+
+// A setting with a few fixed choices: the same control without icons and tiers, used where a <select> would hide a short
+// list. Like a select it has `value`, fires `change` and submits under `name`. Choices are [value, title, detail]; the
+// detail of the chosen one is shown under the control. Lists that come from data, and long ones, stay a <select>.
+function segmentedField(label, choices, { name = '', ariaLabel = '', testId = '', className = '', ...ladder } = {}) {
+  const root = automationLadder({
+    // Radios without a name of their own would not exclude each other.
+    name: name || `segmented_${automationLadderSeq + 1}`,
+    legend: label,
+    ariaLabel: ariaLabel === label ? '' : ariaLabel,
+    options: segmentedOptions(choices),
+    className: ['segmented-field', className].filter(Boolean).join(' '),
+    compact: true,
+    progressive: false,
+    disabledTipText: '这个选项现在不能选。',
+    ...ladder,
+  });
+  if (testId) root.dataset.testid = testId;
+  return root;
+}
+const segmentedOptions = choices => choices.map(([value, title, detail = '', disabled = false]) => ({ value: String(value), title, detail, disabled, icon: null }));

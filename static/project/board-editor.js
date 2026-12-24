@@ -1134,8 +1134,11 @@ function boardEditorSection() {
             trForm.className = 'board-step-card';
             trForm.append(element('strong', '+ 新建事件触发 AI 刷新任务（writes: ["board_data"]）'));
             const tName = input('trig_name', `${ext.title} 事件刷新`, { maxLength: 100, required: true });
-            const tEv = document.createElement('select');
-            [['workflow_run', 'workflow_run（Actions 工作流完成后）'], ['workflow_job', 'workflow_job（Actions 作业完成后）'], ['board_data.uploaded', 'board_data.uploaded（OIDC 数据上传后）']].forEach(([v, l]) => tEv.add(new Option(l, v)));
+            const tEv = segmentedField('事件来源', [
+              ['workflow_run', '工作流完成', 'workflow_run：Actions 工作流完成后触发。'],
+              ['workflow_job', '作业完成', 'workflow_job：Actions 作业完成后触发。'],
+              ['board_data.uploaded', '数据上传', 'board_data.uploaded：OIDC 数据上传后触发。'],
+            ], { name: 'trig_event' });
             const tFilter = input('trig_filter', '', { placeholder: '工作流路径（如 .github/workflows/ci.yml）或数据前缀（如 ci-metrics）' });
             const tRuleSel = document.createElement('select');
             boundRules.forEach(r => tRuleSel.add(new Option(`${r.name} (${r.path_prefix}/)`, r.id)));
@@ -1145,7 +1148,7 @@ function boardEditorSection() {
             tBtn.type = 'submit';
             tBtn.dataset.testid = 'board-ai-refresh-create-trigger';
             const tg = element('div', '', 'board-inspector-grid');
-            tg.append(field('触发器名称', tName), field('事件来源', tEv), field('过滤条件（工作流或目录前缀）', tFilter), field('绑定写入规则', tRuleSel));
+            tg.append(field('触发器名称', tName), tEv, field('过滤条件（工作流或目录前缀）', tFilter), field('绑定写入规则', tRuleSel));
             trForm.append(tg, field('AI 分析指令', tInstr), tErr, tBtn);
             trForm.addEventListener('submit', async ev => {
               ev.preventDefault();

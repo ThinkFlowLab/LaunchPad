@@ -115,7 +115,7 @@ test('a PR review stays within its GitHub request budget, and a second one skips
   assert.equal(f.checkRuns.length, 1);
   assert.equal(f.checkRuns[0].name, 'launchpad/code-review');
   assert.equal(f.checkRuns[0].head_sha, head);
-  assert.equal(f.checkRuns[0].conclusion, 'failure');
+  assert.equal(f.checkRuns[0].conclusion, 'action_required');
   assert.equal(f.checkRuns[0].output.annotations?.length, 1);
   assert.equal(f.checkRuns[0].output.annotations[0].path, 'a.js');
   assert.match(f.checkRuns[0].output.summary, /review_scan.*unavailable.*git_cache_unavailable/);

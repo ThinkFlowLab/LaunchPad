@@ -263,7 +263,7 @@ test('flag on: importing from task history posts the selected set and reports th
   assert.match(textOf(importCard), /任务 ID不能为空/);
   assert.equal(postCalls.length, before);
   fieldByName(importCard, 'eval-import-task-id').value = ' t-42 ';
-  fieldByName(importCard, 'eval-import-split').value = 'validation';
+  importCard.querySelectorAll('[data-ladder]').find(node => node.dataset.ladder === 'eval-import-split').value = 'validation';
   buttonByLabel(importCard, '导入这道任务').click();
   await settle();
   assert.deepEqual(postCalls, [{ set_id: 'set-1', split: 'validation', task_id: 't-42', tags: [] }]);

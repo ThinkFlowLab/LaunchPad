@@ -10,6 +10,7 @@ import { copyGet } from '../../fixtures/identity-copies.mjs';
 
 import { seed } from '../../fixtures/store.mjs';
 import { channelGet } from '../../../dist/channels/repo.js';
+import { choose, expectChosen, segments } from '../helpers/segments.mjs';
 async function environment({ privateDestination = false } = {}) {
   let now = Date.now(), worker;
   const f = await channelFixture(undefined, { schedules: { automatic: false, clock: () => now }, onSchedules: s => { worker = s; } });
@@ -163,7 +164,7 @@ test('an administrator previews and saves a maintainer handover after the projec
     await seed(f.h.store, "INSERT INTO principals(id,kind,project_id,tenant_id,maintenance) VALUES(?,'service','101','github.com:10','project maintainers')", service);
     await seed(f.h.store, `INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,grantor_id,policy,evidence,verified_at)
       VALUES(?,?,'github.com:10','101','project','service',?,'explicit_delegation',?,'schedule','fixture approval',?)`, randomId(), service, capabilities, f.principal, Date.now());
-    await login(page, f); await scheduleButton(page, '新建计划').click(); await openScheduleIdentity(page); await page.getByLabel('执行身份类型', { exact: true }).selectOption('project');
+    await login(page, f); await scheduleButton(page, '新建计划').click(); await openScheduleIdentity(page); await choose(segments(page, '执行身份类型'), 'project');
     await page.getByLabel('项目服务身份', { exact: true }).selectOption(service); await page.getByLabel('项目维护人', { exact: true }).selectOption(f.principal);
     await page.getByRole('button', { name: '保存计划', exact: true }).click();
     await expect.poll(async () => (await f.h.store.pg.sql`SELECT count(*)::int n FROM schedules`)[0].n).toBe(1); const original = (await read(f, 'list_schedules')).schedules[0];
@@ -220,7 +221,7 @@ test('schedule tabs, compact lists and the keyboard-accessible editor fit six wi
    const dialog=page.getByRole('dialog',{name:'新建计划'});
    await expect(dialog).toBeVisible();
    await expect(scheduleButton(dialog,'预览触发时间')).toBeInViewport();
-   await expect(dialog.getByLabel('执行身份类型',{exact:true})).toBeHidden();
+   await expect(segments(dialog, '执行身份类型')).toBeHidden();
    expect(await dialog.locator('.schedule-drawer-body').evaluate(el=>el.scrollWidth<=el.clientWidth+1)).toBe(true);
    await page.keyboard.press('Escape');
    await expect(scheduleButton(page,'新建计划')).toBeFocused();
@@ -290,7 +291,7 @@ test('running a saved plan preserves an unrelated unsaved edit in its form',asyn
 test('common time presets and instructions persist; a stored plan of a workflow nothing handles is listed but cannot be edited or saved',async({page})=>{
  const f=await environment();
  try{
-  await login(page,f); await scheduleButton(page, '新建计划').click();await page.getByRole('textbox',{name:'要做什么',exact:true}).fill('Inspect blocked work without changing its scope');await page.getByLabel('常用触发时间',{exact:true}).selectOption('0 18 * * *');
+  await login(page,f); await scheduleButton(page, '新建计划').click();await page.getByRole('textbox',{name:'要做什么',exact:true}).fill('Inspect blocked work without changing its scope');await choose(segments(page, '常用触发时间'), '0 18 * * *');
   await page.getByRole('button',{name:'保存计划',exact:true}).click();await expect.poll(async () => (await f.h.store.pg.sql`select count(*)::int n from schedules`)[0].n).toBe(1);let plan=(await read(f,'list_schedules')).schedules[0];expect(plan.spec.workflow).toBe('manager.check');expect(plan.spec.cron).toBe('0 18 * * *');expect(plan.spec.parameters.instruction).toBe('Inspect blocked work without changing its scope');expect(plan.spec.parameters.file_issues).toBeUndefined();expect(copyGet(f.h.store, 'select count(*) n from schedule_occurrences').n).toBe(0);
   await editPlan(page, plan.id);await expect(page.getByRole('textbox',{name:'要做什么',exact:true})).toHaveValue(plan.spec.parameters.instruction);
   // #1027: only the project scheduled task can be saved; a release plan is refused on the server.
@@ -470,37 +471,37 @@ test('#744: a hand-edited Cron or a 重复方式 switch keeps 常用触发时间
   try {
     await page.setViewportSize({ width: 1440, height: 1100 });
     await login(page, f); await scheduleButton(page, '新建计划').click();
-    const preset = page.getByLabel('常用触发时间', { exact: true });
+    const preset = segments(page, '常用触发时间');
     const fold = page.getByTestId('schedule-time-rules');
     const cron = page.getByLabel('Cron 表达式', { exact: true });
-    const recurrence = page.getByLabel('重复方式', { exact: true });
-    await expect(preset).toHaveValue('0 9 * * *');
+    const recurrence = segments(page, '重复方式');
+    await expectChosen(preset, '0 9 * * *');
     await expect(fold).not.toHaveAttribute('open', '');
 
     await openScheduleTimeRules(page);
     // A Cron the presets do not know must stop claiming a preset.
     await cron.fill('30 10 * * *');
-    await expect(preset).toHaveValue('custom');
+    await expectChosen(preset, 'custom');
     await expect(fold).toHaveAttribute('open', '');
 
     // A hand-typed Cron that does match a preset must show that preset.
     await cron.fill('0 18 * * *');
-    await expect(preset).toHaveValue('0 18 * * *');
+    await expectChosen(preset, '0 18 * * *');
 
     // Leaving Cron and coming back recomputes from the Cron still in the form.
-    await recurrence.selectOption('interval');
-    await expect(preset).toHaveValue('custom');
-    await recurrence.selectOption('cron');
-    await expect(preset).toHaveValue('0 18 * * *');
+    await choose(recurrence, 'interval');
+    await expectChosen(preset, 'custom');
+    await choose(recurrence, 'cron');
+    await expectChosen(preset, '0 18 * * *');
 
     // Picking a preset collapses the advanced fold, and an edit that no longer
     // matches re-expands it: the fold never disagrees with the summary.
-    await preset.selectOption('0 9 * * *');
+    await choose(preset, '0 9 * * *');
     await expect(cron).toHaveValue('0 9 * * *');
     await expect(fold).not.toHaveAttribute('open', '');
     await openScheduleTimeRules(page);
     await cron.fill('15 6 * * *');
-    await expect(preset).toHaveValue('custom');
+    await expectChosen(preset, 'custom');
     await expect(fold).toHaveAttribute('open', '');
 
     // The payload is unchanged: what the operator sees saved is the Cron shown.
@@ -513,7 +514,7 @@ test('#744: a hand-edited Cron or a 重复方式 switch keeps 常用触发时间
     // Loading the saved plan keeps the summary and the fold consistent: custom
     // Cron opens the advanced rules and shows 自定义.
     await editPlan(page, plan.id);
-    await expect(preset).toHaveValue('custom');
+    await expectChosen(preset, 'custom');
     await expect(fold).toHaveAttribute('open', '');
     await expect(cron).toHaveValue('15 6 * * *');
   } finally { await f.close(); }

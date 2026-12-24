@@ -4,6 +4,7 @@ import { harness, setup, account, repository, testPassword } from '../../fixture
 import { TaskEngine } from '../../../dist/agent/engine.js';
 import { goRolePage, openRoleFormAdvanced } from '../helpers/open-role-advanced.mjs';
 import { consoleSave, compareWithServer, confirmDiscard } from '../helpers/console-save.mjs';
+import { choose, expectChosen, segments } from '../helpers/segments.mjs';
 async function prepared(page) {
   const h = await harness(undefined, undefined, store => ({ engine: new TaskEngine(store, { call: async () => null }) }));
   try {
@@ -28,8 +29,8 @@ test('role sections keep one editable draft, version and save operation reachabl
     await openRoleFormAdvanced(page);
     for (const width of [320, 390, 768, 1024, 1440, 1920]) {
       await page.setViewportSize({ width, height: 950 });
-      await page.getByLabel('预算方式', { exact: true }).scrollIntoViewIfNeeded();
-      await page.getByLabel('预算方式', { exact: true }).selectOption('custom');
+      await segments(page, '预算方式').scrollIntoViewIfNeeded();
+      await choose(segments(page, '预算方式'), 'custom');
       await page.getByLabel('单次运行最多模型轮数', { exact: true }).fill('12');
       await draftPrompt(page).scrollIntoViewIfNeeded();
       await expect(draftPrompt(page)).toHaveValue('Keep the reproduction and evidence.');
@@ -60,7 +61,7 @@ test('a role conflict merges independent changes and requires a deliberate choic
     await page.getByLabel('处理 roles › dev › persona_prompt', { exact: true }).selectOption('draft'); await apply.click(); await expect(page.getByRole('alert').filter({ hasText: '角色配置已被别人修改' })).toHaveCount(0);
     await expect(page.getByLabel('显示名称', { exact: true })).toHaveValue('Server name'); await expect(draftPrompt(page)).toHaveValue('My new prompt');
     await openRoleFormAdvanced(page);
-    await expect(page.getByLabel('dev 项目任务与协作权限', { exact: true })).toHaveValue('write');
+    await expectChosen(segments(page, 'dev 项目任务与协作权限'), 'write');
     await consoleSave(page).click(); await expect(page.locator('.flash')).toBeVisible();
     const saved = (await admin('/api/repositories/101/roles')).value.configuration;
     expect(saved.revision).toBe(revision + 2); expect(saved.roles.find(row => row.role_id === 'dev')).toMatchObject({ name: 'Server name', persona_prompt: 'My new prompt', permissions: { project_tasks: 'write' } });

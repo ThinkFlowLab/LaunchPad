@@ -339,7 +339,7 @@ function roleSettingsCard(role, state, redraw, access) {
     ...(runtimeBox ? [runtimeBox] : []),
   );
   if (backendInfo?.supported_model_sources?.some(isRoleLocalConfigSource)) {
-    agent.append(field('模型来源', roleModelSourcePicker(role, state, redraw)));
+    agent.append(roleModelSourcePicker(role, state, redraw));
     if (isRoleLocalConfigSource(role.harness_ref?.model_source)) {
       const localCfg = backendInfo.runtime_status?.subscription;
       const filesText = (localCfg?.config_files || []).join('、');
@@ -392,14 +392,14 @@ function roleSettingsCard(role, state, redraw, access) {
   group('permissions', '权限', advanced).append(rolePermissionEditor(role, state));
   const budget = group('budget', '预算', advanced);
   const isCustomBudget = role.budget_policy_ref.id !== 'entry-default';
-  budget.append(field('预算方式', roleSelect('预算方式', isCustomBudget ? 'custom' : 'entry-default', [['entry-default', '沿用默认限制'], ['custom', '自定义限制']], mode => {
+  budget.append(roleSegments('预算方式', '预算方式', isCustomBudget ? 'custom' : 'entry-default', [['entry-default', '沿用默认限制'], ['custom', '自定义限制']], mode => {
     const old = role.budget_policy_ref;
     role.budget_policy_ref = mode === 'entry-default'
       ? { id: 'entry-default' }
       : { id: 'bounded', max_turns: old.max_turns || 32, max_output_tokens: old.max_output_tokens || 4096 };
     markRoleDirty(state);
     redraw();
-  })));
+  }));
   budget.append(note('留空项沿用任务与模型默认上限；自定义上限仅对当前角色生效。'));
   if (isCustomBudget) {
     for (const [key, title, min, max] of budgetFields) {

@@ -6,6 +6,7 @@ import {externalFixture} from '../../fixtures/external-helpers.mjs';
 import {testPassword} from '../../fixtures/helpers.mjs';
 import { copyAll, copyGet } from '../../fixtures/identity-copies.mjs';
 import { seed } from '../../fixtures/store.mjs';
+import { choose, expectChosen, segments } from '../helpers/segments.mjs';
 
 async function login(page,h,username='administrator',password=h.password){
   await page.goto(h.adminBase);await page.getByLabel('用户名',{exact:true}).fill(username);
@@ -258,7 +259,7 @@ test('项目内登记与更换公钥、创建和编辑 Webhook，只展示当前
     await panel.getByRole('button',{name:'新增客户端',exact:true}).click();const modal=page.locator('#external-fields');
     await modal.locator('.external-key-help summary').click();await expect(modal).toContainText('openssl pkey -in bot-client.pem -pubout -out bot-client.pub.pem');
     await page.getByLabel('RSA 公钥（PEM）',{exact:true}).fill(foreign.publicKey);await visibleButton(page,page.locator('#external-form').getByRole('button',{name:'保存',exact:true}));await noOverflow(page);
-    await modal.locator('select[name=auth_type]').selectOption('github_actions_oidc');
+    await choose(modal.locator('[data-ladder="auth_type"]'), 'github_actions_oidc');
     await expect(modal.locator('.external-key-help')).toBeHidden();await expect(page.getByLabel('RSA 公钥（PEM）',{exact:true})).toBeHidden();await expect(page.getByLabel('Audience',{exact:true})).toBeVisible();
     await page.getByRole('button',{name:'取消',exact:true}).click();await expect(page.getByRole('dialog',{name:'新增客户端'})).not.toBeVisible();
     await page.goto(h.adminBase+'/#/projects/202/external');await expect(panel).toContainText('repository_forbidden');await expect(panel).not.toContainText('Foreign client');
@@ -317,28 +318,28 @@ test('每个客户端单独配置令牌权限：新建只读与 Actions 读写�
     const key=generateKeyPairSync('rsa',{modulusLength:2048}).publicKey.export({type:'spki',format:'pem'});
     await context.grantPermissions(['clipboard-read','clipboard-write'],{origin:h.adminBase});
     await page.setViewportSize({width:1440,height:900});await login(page,h);await project(page,h);
-    const panel=page.locator('#project-page'),form=page.locator('#external-fields'),permission=name=>form.getByRole('combobox',{name,exact:true});
+    const panel=page.locator('#project-page'),form=page.locator('#external-fields'),permission=name=>segments(form,name);
     const row=name=>panel.locator('.row',{hasText:name}),stored=name=>JSON.parse(copyGet(h.store, 'SELECT permissions FROM external_clients WHERE name=?',name).permissions);
     // A new client starts from the old fixed set; this one is narrowed to reads.
     await panel.getByRole('button',{name:'新增客户端',exact:true}).click();
-    await expect(permission('Contents（代码）')).toHaveValue('read');await expect(permission('Issues')).toHaveValue('write');await expect(permission('Actions')).toHaveValue('none');
+    await expectChosen(permission('Contents（代码）'),'read');await expectChosen(permission('Issues'),'write');await expectChosen(permission('Actions'),'none');
     await page.getByLabel('客户端名称',{exact:true}).fill('Read-only analyzer');await page.getByLabel('RSA 公钥（PEM）',{exact:true}).fill(key);
-    await permission('Issues').selectOption('read');await permission('Pull requests').selectOption('read');await noOverflow(page);await save(page);
+    await choose(permission('Issues'),'read');await choose(permission('Pull requests'),'read');await noOverflow(page);await save(page);
     await expect(row('Read-only analyzer')).toContainText('令牌权限：contents: read、issues: read、pull_requests: read');
     expect(stored('Read-only analyzer')).toEqual({contents:'read',issues:'read',pull_requests:'read'});
     // On a phone: Actions write, which the fixture installation lacks; Contents write stays refused below the develop ceiling.
     await page.setViewportSize({width:390,height:844});await panel.getByRole('button',{name:'新增客户端',exact:true}).click();
     await page.getByLabel('客户端名称',{exact:true}).fill('Actions runner');await page.getByLabel('RSA 公钥（PEM）',{exact:true}).fill(key);
-    await permission('Actions').selectOption('write');await permission('Contents（代码）').selectOption('write');
+    await choose(permission('Actions'),'write');await choose(permission('Contents（代码）'),'write');
     await visibleButton(page,page.locator('#external-form').getByRole('button',{name:'保存',exact:true}));await noOverflow(page);await save(page);
     await expect(page.locator('#external-error')).toContainText('可开 PR');expect(copyGet(h.store, "SELECT count(*) n FROM external_clients WHERE name='Actions runner'").n).toBe(0);
-    await permission('Contents（代码）').selectOption('read');await save(page);
+    await choose(permission('Contents（代码）'),'read');await save(page);
     const runner=row('Actions runner');await expect(runner).toContainText('令牌权限：contents: read、issues: write、pull_requests: write、actions: write');
     await expect(runner.locator('.external-permission-warning')).toContainText('GitHub App 安装缺少 actions: write（当前无）');await noOverflow(page);
     // Editing replaces the set, bumps the version and says that tokens already issued keep theirs.
     await runner.getByRole('button',{name:'编辑权限',exact:true}).click();const editor=page.getByRole('dialog',{name:'编辑令牌权限'});
-    await expect(editor).toContainText('已签发的令牌在撤销或到期（最长 1 小时）之前保持原权限');await expect(permission('Actions')).toHaveValue('write');
-    await permission('Issues').selectOption('none');await permission('Checks').selectOption('read');await visibleButton(page,page.locator('#external-form').getByRole('button',{name:'保存',exact:true}));await save(page);
+    await expect(editor).toContainText('已签发的令牌在撤销或到期（最长 1 小时）之前保持原权限');await expectChosen(permission('Actions'),'write');
+    await choose(permission('Issues'),'none');await choose(permission('Checks'),'read');await visibleButton(page,page.locator('#external-form').getByRole('button',{name:'保存',exact:true}));await save(page);
     await expect(editor).not.toBeVisible();await expect(runner).toContainText('令牌权限：contents: read、pull_requests: write、actions: write、checks: read');
     expect(stored('Actions runner')).toEqual({contents:'read',pull_requests:'write',actions:'write',checks:'read'});expect(copyGet(h.store, "SELECT version FROM external_clients WHERE name='Actions runner'").version).toBe(2);
     await noOverflow(page);

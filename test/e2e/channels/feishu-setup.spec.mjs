@@ -9,6 +9,7 @@ import { FEISHU_SCOPES } from '../../../dist/channels/feishu.js';
 import { seed } from '../../fixtures/store.mjs';
 import { copyGet } from '../../fixtures/identity-copies.mjs';
 import { channelGet } from '../../../dist/channels/repo.js';
+import { choose, expectChosen, segments } from '../helpers/segments.mjs';
 async function login(page, h, password, username = 'administrator') {
   await page.getByLabel('用户名', { exact: true }).fill(username); await page.getByLabel('密码', { exact: true }).fill(password);
   await page.getByRole('button', { name: '登录', exact: true }).click();
@@ -87,21 +88,21 @@ test('global administrator connects an app through the 3-step wizard, manages it
     await expect(page.getByRole('navigation', { name: '飞书连接步骤' })).toBeVisible();
     await expect(page.getByRole('navigation', { name: '飞书连接步骤' }).getByRole('button')).toHaveCount(3);
     // Step 1 combines owner, type, transport, full scope JSON and credentials.
-    await expect(page.getByLabel('应用所属', { exact: true })).toHaveValue('');
-    await expect(page.getByLabel('应用所属', { exact: true }).locator('option')).toHaveText(['全平台共用（所有用户可见）']);
-    await page.getByRole('combobox', { name: '应用类型', exact: true }).selectOption('saas');
-    await expect(page.getByLabel('事件接收方式')).toHaveValue('http');
+    await expectChosen(segments(page, '应用所属'), '');
+    await expect(segments(page, '应用所属').locator('.automation-ladder-title')).toHaveText(['全平台共用']);
+    await choose(segments(page, '应用类型'), 'saas');
+    await expectChosen(segments(page, '事件接收方式'), 'http');
     const scopes = JSON.parse(await page.getByLabel('完整权限 JSON').inputValue());
     expect(scopes.scopes.tenant).toEqual(['im:message.p2p_msg:readonly', 'im:message.group_at_msg:readonly', 'im:message:send_as_bot', 'im:resource', 'im:message.reactions:write_only', 'cardkit:card:write',
       'im:message.group_msg', 'im:message:readonly', 'im:chat:read', 'im:chat.members:bot_access', 'im:chat.members:read', 'contact:contact.base:readonly', 'contact:user.base:readonly']);
     expect(scopes.scopes.tenant).not.toContain('admin:app.info:readonly');
     expect(scopes.scopes.user).toEqual([]);
-    await page.getByRole('combobox', { name: '应用类型', exact: true }).selectOption('enterprise');
-    await page.getByLabel('事件接收方式', { exact: true }).selectOption('http');
+    await choose(segments(page, '应用类型'), 'enterprise');
+    await choose(segments(page, '事件接收方式'), 'http');
     // Non-secret wizard choices survive a browser reload.
     await page.reload();
-    await expect(page.getByRole('combobox', { name: '应用类型', exact: true })).toHaveValue('enterprise');
-    await expect(page.getByLabel('事件接收方式', { exact: true })).toHaveValue('http');
+    await expectChosen(segments(page, '应用类型'), 'enterprise');
+    await expectChosen(segments(page, '事件接收方式'), 'http');
     const enterpriseScopes = JSON.parse(await page.getByLabel('完整权限 JSON').inputValue());
     expect(enterpriseScopes.scopes.tenant).toEqual(FEISHU_SCOPES.map(s => s.scope));
     expect(enterpriseScopes.scopes.tenant).toContain('im:message.group_msg.include_bot:read');
@@ -287,7 +288,7 @@ test('store apps save without manual bot identity and synchronize it after recei
   const f = { h, ...await setup(h) };
   try {
     await page.goto(h.admin + '/#/settings/feishu/new/0'); await login(page, h, f.password);
-    await page.getByRole('combobox', { name: '应用类型', exact: true }).selectOption('saas');
+    await choose(segments(page, '应用类型'), 'saas');
     await expect(page.getByLabel('机器人 open_id')).toHaveCount(0);
     await page.getByLabel('App ID', { exact: true }).fill('cli_store_wizard');
     await page.getByLabel('App Secret', { exact: true }).fill(credentials.app_secret);
@@ -445,10 +446,10 @@ test('a repository admin connects an app for their organization from the identit
     await page.getByRole('link', { name: '新增飞书应用连接' }).click();
     await expect(page).toHaveURL(/#\/settings\/feishu\/new\/0$/);
     // Only an enterprise app on a long connection: HTTP callbacks and store apps stay with super administrators.
-    await expect(page.getByLabel('应用类型', { exact: true })).toHaveValue('enterprise');
-    await expect(page.getByLabel('事件接收方式', { exact: true })).toHaveValue('websocket');
-    await expect(page.getByLabel('应用类型', { exact: true }).locator('option[value="saas"]')).toHaveJSProperty('disabled', true);
-    await expect(page.getByLabel('事件接收方式', { exact: true }).locator('option[value="http"]')).toHaveJSProperty('disabled', true);
+    await expectChosen(segments(page, '应用类型'), 'enterprise');
+    await expectChosen(segments(page, '事件接收方式'), 'websocket');
+    await expect(segments(page, '应用类型').locator('input[value="saas"]')).toBeDisabled();
+    await expect(segments(page, '事件接收方式').locator('input[value="http"]')).toBeDisabled();
     await expect(page.getByText('组织的应用只能是企业自建应用', { exact: false })).toBeVisible();
     await expect(page.getByLabel('应用所属', { exact: true }).locator('option')).toHaveText(['组织 agent-test-zone']);
     await page.getByLabel('App ID', { exact: true }).fill('cli_org_wizard'); await page.getByLabel('App Secret', { exact: true }).fill(credentials.app_secret);
@@ -634,9 +635,9 @@ test('super administrator creates multi-org allowlist Feishu app, adjusts scope 
     await login(page, f.h, f.password);
 
     // Super admin selects multi-organization allowlist mode and picks both organizations.
-    const scopeMode = page.getByLabel('应用所属', { exact: true });
-    await expect(scopeMode.locator('option')).toHaveText(['全平台共用（所有用户可见）', '指定组织（可多选白名单）']);
-    await scopeMode.selectOption('orgs');
+    const scopeMode = segments(page, '应用所属');
+    await expect(scopeMode.locator('.automation-ladder-title')).toHaveText(['全平台共用', '指定组织']);
+    await choose(scopeMode, 'orgs');
     const picker = page.getByTestId('feishu-org-scope-picker');
     await expect(picker).toBeVisible();
     await picker.getByLabel('agent-test-zone', { exact: true }).check();
@@ -671,7 +672,7 @@ test('super administrator creates multi-org allowlist Feishu app, adjusts scope 
     await page.setViewportSize({ width: 1440, height: 900 });
 
     // Switch back to platform-wide -> expand impact note -> save in-place.
-    await page.getByLabel('应用所属', { exact: true }).selectOption('');
+    await choose(segments(page, '应用所属'), '');
     await expect(impact).toContainText('扩大范围不会中断现有群绑定');
     await page.getByRole('button', { name: '保存配置', exact: true }).click();
     await expect(page.getByRole('alert')).toContainText('连接配置已保存');

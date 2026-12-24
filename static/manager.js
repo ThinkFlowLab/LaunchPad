@@ -232,10 +232,7 @@ function standingRulesCard(manager, rolesData, refresh) {
         eventSelect.value = rule.event || 'issue.opened';
         eventSelect.addEventListener('change', () => { rule.event = eventSelect.value; syncJsonFromList(); toggleWrap.querySelector('.standing-rule-summary').textContent = standingRuleSummaryText(rule); });
 
-        const actionSelect = document.createElement('select');
-        actionSelect.name = `rule_action_${index}`;
-        for (const [val, label] of Object.entries(ruleActionNames)) actionSelect.add(new Option(label, val));
-        actionSelect.value = rule.action || 'create';
+        const actionSelect = segmentedField('分派动作', Object.entries(ruleActionNames), { name: `rule_action_${index}`, value: rule.action || 'create', className: 'segmented-wide' });
 
         const createsBox = element('div', '', 'standing-rule-creates');
         const writesRow = element('div', '', 'standing-rule-writes');
@@ -306,7 +303,7 @@ function standingRulesCard(manager, rolesData, refresh) {
         grid.append(
           field('规则 ID', idInput),
           field('触发事件', eventSelect),
-          field('分派动作', actionSelect),
+          actionSelect,
           field('包含任一标签（可选）', labelsAny),
           field('排除以下标签（可选）', labelsNone),
         );

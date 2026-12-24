@@ -12,6 +12,7 @@ import { workswarmLaunch, workswarmRelease } from '../../../runner/acp-products.
 import { consoleSave, confirmDiscard } from '../helpers/console-save.mjs';
 import { registerRoleHarness, harnesses } from '../../../dist/roles/harness.js';
 import { seed, seedRoleHead } from '../../fixtures/store.mjs';
+import { choose, expectChosen, segments } from '../helpers/segments.mjs';
 
 const test = base.extend({
   toolsDir: async ({}, use) => {
@@ -208,9 +209,9 @@ async function checkCurrentBackends({ page, readerPage, h, admin, responsesModel
   await checkBackendChoice(page, 'reviewer');
   await page.getByRole('combobox', { name: 'reviewer Agent 后端', exact: true }).selectOption('codex');
   await expect(page.getByTestId('backend-runtime-status')).toBeVisible();
-  const reviewerModelSource = page.getByRole('combobox', { name: 'reviewer 模型来源', exact: true });
-  await expect(reviewerModelSource).toHaveValue('gateway');
-  await reviewerModelSource.selectOption('local_config');
+  const reviewerModelSource = segments(page, 'reviewer 模型来源');
+  await expectChosen(reviewerModelSource, 'gateway');
+  await choose(reviewerModelSource, 'local_config');
   await expect(page.getByTestId('local-config-notice')).toBeVisible();
   await expect(page.getByTestId('local-config-notice')).toContainText('模型由项目电脑内的配置决定');
   await expect(page.getByRole('combobox', { name: 'reviewer 模型', exact: true })).toBeDisabled();
@@ -238,10 +239,10 @@ async function checkCurrentBackends({ page, readerPage, h, admin, responsesModel
   };
   const savedSub = await saveReviewer();
   expect(savedSub.configuration.roles.find(r => r.role_id === 'reviewer').harness_ref).toMatchObject({ id: 'codex', model_source: 'local_config' });
-  await expect(reviewerModelSource).toHaveValue('local_config');
+  await expectChosen(reviewerModelSource, 'local_config');
   await expect(page.getByTestId('local-config-notice')).toBeVisible();
   // Switch model_source from local_config back to gateway and verify explicit persistence (#705 M6 / #1260).
-  await page.getByRole('combobox', { name: 'reviewer 模型来源', exact: true }).selectOption('gateway');
+  await choose(segments(page, 'reviewer 模型来源'), 'gateway');
   await expect(page.getByTestId('local-config-notice')).toHaveCount(0);
   await page.getByRole('combobox', { name: 'reviewer 模型', exact: true }).selectOption(responsesModel.value.model.id);
   const saved = await saveReviewer();
@@ -251,7 +252,7 @@ async function checkCurrentBackends({ page, readerPage, h, admin, responsesModel
   expect(saved.configuration.roles.find(r => r.role_id === 'dev').harness_ref.id).toBe('claude_code');
   expect(saved.configuration.roles.find(r => r.role_id === 'qa').harness_ref.id).toBe('pi');
   await expect(page.getByRole('combobox', { name: 'reviewer Agent 后端', exact: true })).toHaveValue('codex');
-  await expect(reviewerModelSource).toHaveValue('gateway');
+  await expectChosen(reviewerModelSource, 'gateway');
   await expect(page.getByTestId('local-config-notice')).toHaveCount(0);
   await expect(page.getByTestId('backend-runtime-status')).toContainText('连通性未探测');
   await expect(page.getByTestId('probe-role-model')).toBeVisible();

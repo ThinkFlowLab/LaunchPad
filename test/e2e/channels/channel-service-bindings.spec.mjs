@@ -9,6 +9,7 @@ import { copyGet, copyAll } from '../../fixtures/identity-copies.mjs';
 
 import { seed } from '../../fixtures/store.mjs';
 import { channelAll, channelGet } from '../../../dist/channels/repo.js';
+import { choose, expectChosen, segments } from '../helpers/segments.mjs';
 for (const width of [1440, 390]) test(`maintainer binds a group to the repository assistant over chosen repositories, chooses its permission level, manages schedules inside Feishu conversations and disables it at ${width}px (protocol fixtures)`, async ({ page }) => {
   const wire = transport(), errors = [], h = await harness(undefined, undefined, store => ({
     engine: new TaskEngine(store, { call: async () => null }), channels: { origin: 'https://console.example.test', fetch: wire.fetch, longConnections: false }
@@ -41,11 +42,11 @@ for (const width of [1440, 390]) test(`maintainer binds a group to the repositor
     await expect(tasks.getByLabel('不可访问', { exact: true })).toBeChecked();
     await expect(tasks.getByRole('radio')).toHaveCount(4);
     await expect(platform).toBeVisible();
-    await expect(platform.getByLabel('项目共享知识', { exact: true })).toHaveValue('read');
-    await expect(platform.getByLabel('项目设置与角色配置', { exact: true })).toHaveValue('none');
-    await expect(platform.getByLabel('项目定时与通知', { exact: true })).toHaveValue('none');
-    await expect(platform.getByLabel('使用虚拟电脑', { exact: true })).toHaveCount(0);
-    await expect(platform.getByLabel('使用任务浏览器', { exact: true })).toHaveCount(0);
+    await expectChosen(segments(platform, '项目共享知识'), 'read');
+    await expectChosen(segments(platform, '项目设置与角色配置'), 'none');
+    await expectChosen(segments(platform, '项目定时与通知'), 'none');
+    await expect(segments(platform, '使用虚拟电脑')).toHaveCount(0);
+    await expect(segments(platform, '使用任务浏览器')).toHaveCount(0);
     await expect(platform).toContainText('不影响本群定时任务');
     // #1555: group assistant binds built-in service skills directly (default: feishu-cards, no bundle jargon).
     const groupSkills = page.getByTestId('group-skills');
@@ -59,7 +60,7 @@ for (const width of [1440, 390]) test(`maintainer binds a group to the repositor
     await expect(webSearch).toContainText('搜索词和网址会发到外部');
     await expect(webSearch.getByTestId('group-web-search-unavailable')).toHaveCount(0);
     await expect(page.locator('#feishu-group-editor')).toContainText('包括没有平台账号的人和其他企业的外部成员');
-    await expect(github.getByLabel('Contents', { exact: true })).toBeHidden();
+    await expect(segments(github, 'Contents')).toBeHidden();
     await expect(page.getByText(/群内所有成员都能看到助手读取的所选仓库内容/)).toBeVisible();
     await page.getByRole('checkbox', { name: 'fixture/project-101', exact: true }).check(); await page.getByRole('checkbox', { name: 'fixture/project-102', exact: true }).check();
     // #1540: both projects are at issue, so no tier above it can be chosen, nor the preset that needs one.
@@ -88,7 +89,7 @@ for (const width of [1440, 390]) test(`maintainer binds a group to the repositor
     await page.getByRole('button', { name: '可提 Issue', exact: true }).click();
     await expect(github.getByLabel('可提 Issue', { exact: true })).toBeChecked();
     await expect(tasks.getByLabel('不可访问', { exact: true })).toBeChecked();
-    await expect(platform.getByLabel('项目共享知识', { exact: true })).toHaveValue('read');
+    await expectChosen(segments(platform, '项目共享知识'), 'read');
     await github.evaluate(node => { node.scrollIntoView({ block: 'start' }); scrollBy(0, -100); });
     await platform.evaluate(node => { node.scrollIntoView({ block: 'start' }); scrollBy(0, -100); });
     await page.getByRole('button', { name: '保存群聊助手', exact: true }).click();
@@ -114,8 +115,8 @@ for (const width of [1440, 390]) test(`maintainer binds a group to the repositor
     await github.getByLabel('可合并', { exact: true }).check();
     await tasks.getByLabel('完全可读写', { exact: true }).check();
     await github.getByText('逐项设置 GitHub 读取', { exact: true }).click();
-    await github.getByLabel('Contents', { exact: true }).selectOption('none');
-    await platform.getByLabel('项目共享知识', { exact: true }).selectOption('write');
+    await choose(segments(github, 'Contents'), 'none');
+    await choose(segments(platform, '项目共享知识'), 'write');
     await webSearch.getByLabel('允许本群聊助手联网搜索和读取网页', { exact: true }).uncheck();
     await groupSkills.locator('input[data-skill-id="layered-ci-gates"]').check();
     await github.evaluate(node => { node.scrollIntoView({ block: 'start' }); scrollBy(0, -100); });
@@ -129,8 +130,8 @@ for (const width of [1440, 390]) test(`maintainer binds a group to the repositor
     expect(JSON.parse((await channelGet(h.store, 'SELECT permissions FROM channel_service_bindings')).permissions)).toMatchObject({ github_write: 'merge', project_tasks: 'write', github_contents: 'none', project_memory: 'write' });
     await binding.getByRole('link', { name: '配置群聊助手', exact: true }).click();
     await expect(tasks.getByLabel('完全可读写', { exact: true })).toBeChecked();
-    await expect(github.getByLabel('可合并', { exact: true })).toBeChecked(); await expect(github.getByLabel('Contents', { exact: true })).toHaveValue('none');
-    await expect(platform.getByLabel('项目共享知识', { exact: true })).toHaveValue('write');
+    await expect(github.getByLabel('可合并', { exact: true })).toBeChecked(); await expectChosen(segments(github, 'Contents'), 'none');
+    await expectChosen(segments(platform, '项目共享知识'), 'write');
     await expect(webSearch.getByLabel('允许本群聊助手联网搜索和读取网页', { exact: true })).not.toBeChecked();
     await page.locator('#feishu-group-editor').getByRole('link', { name: '← 返回飞书绑定', exact: true }).click();
     await expect(page).toHaveURL(/#\/identity\/feishu$/);
@@ -169,7 +170,7 @@ for (const width of [1440, 390]) test(`maintainer binds a group to the repositor
     // One-shot (run_at) schedule: create via datetime-local in the chosen timezone, show completed state, and reactivate via edit.
     await schedulesPanel.getByLabel('定时任务名称', { exact: true }).fill('发版后一次复查');
     await schedulesPanel.getByLabel('任务提示词', { exact: true }).fill('检查本群仓库发版后的构建与告警状态，无异常简短汇报。');
-    await schedulesPanel.getByLabel('触发方式', { exact: true }).selectOption('once');
+    await choose(segments(schedulesPanel, '触发方式'), 'once');
     await schedulesPanel.getByLabel('触发时间（按上方时区）', { exact: true }).fill('2027-06-15T14:30');
     await schedulesPanel.getByRole('button', { name: '预览触发时间', exact: true }).click();
     await expect(schedulesPanel.getByRole('status')).toHaveText('接下来：2027-06-15 14:30:00');
@@ -189,7 +190,7 @@ for (const width of [1440, 390]) test(`maintainer binds a group to the repositor
     await expect(completedOneshot.getByRole('button', { name: '暂停', exact: true })).toHaveCount(0);
     await expect(completedOneshot.getByRole('button', { name: '恢复', exact: true })).toHaveCount(0);
     await completedOneshot.getByRole('button', { name: '编辑', exact: true }).click();
-    await expect(schedulesPanel.getByLabel('触发方式', { exact: true })).toHaveValue('once');
+    await expectChosen(segments(schedulesPanel, '触发方式'), 'once');
     await expect(schedulesPanel.getByLabel('保存后立即生效', { exact: true })).toBeChecked();
     await schedulesPanel.getByLabel('触发时间（按上方时区）', { exact: true }).fill('2027-06-16T09:00');
     await schedulesPanel.getByRole('button', { name: '保存定时任务', exact: true }).click();

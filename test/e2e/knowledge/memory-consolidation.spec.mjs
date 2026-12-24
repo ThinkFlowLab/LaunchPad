@@ -7,6 +7,7 @@ import { managerFixture } from '../../fixtures/project-manager-fixture.mjs';
 
 import { seed } from '../../fixtures/store.mjs';
 import { copyGet } from '../../fixtures/identity-copies.mjs';
+import { choose } from '../helpers/segments.mjs';
 async function seedBoundGroup(store, adminUserId, repoId, modelId) {
   const connId = '1'.repeat(48), credId = '2'.repeat(48), chatId = '3'.repeat(48);
   const bindingId = '4'.repeat(48), bindPrincipal = 'p-e2e-group';
@@ -124,7 +125,7 @@ test('global settings, project knowledge consolidation & restore, and group/pers
     await page.getByRole('button', { name: '整理设置与记录', exact: true }).click();
     await expect(page.locator('.mc-knowledge-drawer')).toBeVisible();
     // Save per-project consolidation settings and verify the inline confirmation remains visible after redraw
-    await page.locator('.mc-knowledge-drawer select[name="enabled_override"]').selectOption('on');
+    await choose(page.locator('.mc-knowledge-drawer [data-ladder="enabled_override"]'), 'on');
     await page.locator('.mc-knowledge-drawer').getByRole('button', { name: '保存整理设置', exact: true }).click();
     await expect(page.locator('.mc-knowledge-drawer').getByRole('status')).toHaveText('记忆整理设置已保存。');
     await expect(page.locator('.mc-knowledge-drawer').getByRole('status')).toBeVisible();

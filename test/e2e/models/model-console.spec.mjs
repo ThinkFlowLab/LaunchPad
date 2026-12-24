@@ -7,6 +7,7 @@ import { rmSync } from 'node:fs';
 import { modelCatalog } from '../../../dist/models/catalog.js';
 import { TaskEngine } from '../../../dist/agent/engine.js';
 import { consoleSave } from '../helpers/console-save.mjs';
+import { choose, segments } from '../helpers/segments.mjs';
 
 test('provider search, draft tests, pricing and conflict comparison share real state on desktop and mobile',async({page})=>{
   const calls=[],server=createServer(async(req,res)=>{
@@ -66,7 +67,7 @@ test.describe('model-catalog', () => {
       const row=page.locator('.model-entry').filter({hasText:'deepseek-flash'});
       await expect(row).toContainText('deepseek/deepseek-flash');await expect(row).toContainText('最大输出 393216');await expect(row).toContainText('目录 USD 参考价');await expect(row).toContainText('不支持图像输入');
       await row.getByRole('button',{name:'能力与目录',exact:true}).click();let dialog=page.locator('#model-capabilities');
-      await dialog.getByLabel('最大输出（token）',{exact:true}).fill('12000');await dialog.getByLabel('推理能力',{exact:true}).selectOption('false');await dialog.getByLabel('图像输入',{exact:true}).selectOption('true');
+      await dialog.getByLabel('最大输出（token）',{exact:true}).fill('12000');await choose(segments(dialog, '推理能力'), 'false');await choose(segments(dialog, '图像输入'), 'true');
       await dialog.getByRole('button',{name:'保存能力与目录',exact:true}).click();await expect(dialog).toHaveCount(0);await expect(row).toContainText('最大输出 12000');await expect(row).toContainText('非推理模型');await expect(row).toContainText('支持图像输入');
       await row.getByRole('button',{name:'计费单价',exact:true}).click();dialog=page.locator('#model-pricing');
       await expect(dialog.getByLabel('输入单价 / 百万 token',{exact:true})).toHaveValue('');await dialog.getByLabel('输入单价 / 百万 token',{exact:true}).fill('2');
@@ -75,14 +76,14 @@ test.describe('model-catalog', () => {
       await expect(row).toContainText('输入 2 · 输出 0.6 · 缓存 0.003');
       await row.getByRole('button',{name:'计费单价',exact:true}).click();await page.locator('#model-pricing').getByRole('button',{name:'清除单价',exact:true}).click();await expect(row).toContainText('输入 0.15');
       await row.getByRole('button',{name:'能力与目录',exact:true}).click();dialog=page.locator('#model-capabilities');
-      await dialog.getByLabel('目录匹配',{exact:true}).selectOption('manual');await dialog.getByLabel('搜索目录',{exact:true}).fill('deepseek-flash');await expect(dialog.getByLabel('目录条目',{exact:true})).toContainText('deepseek/deepseek-flash');
-      await dialog.getByLabel('目录条目',{exact:true}).selectOption('deepseek/deepseek-flash');await dialog.getByLabel('最大输出（token）',{exact:true}).fill('');await dialog.getByLabel('推理能力',{exact:true}).selectOption('');await dialog.getByLabel('图像输入',{exact:true}).selectOption('');
+      await choose(segments(dialog, '目录匹配'), 'manual');await dialog.getByLabel('搜索目录',{exact:true}).fill('deepseek-flash');await expect(dialog.getByLabel('目录条目',{exact:true})).toContainText('deepseek/deepseek-flash');
+      await dialog.getByLabel('目录条目',{exact:true}).selectOption('deepseek/deepseek-flash');await dialog.getByLabel('最大输出（token）',{exact:true}).fill('');await choose(segments(dialog, '推理能力'), '');await choose(segments(dialog, '图像输入'), '');
       await dialog.getByRole('button',{name:'保存能力与目录',exact:true}).click();await expect(row).toContainText('最大输出 393216');await expect(row).toContainText('不支持图像输入');
       await row.getByRole('button',{name:'能力与目录',exact:true}).click();dialog=page.locator('#model-capabilities');
       await page.setViewportSize({width:1440,height:900});
       await page.setViewportSize({width:390,height:844});expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
-      await dialog.getByLabel('目录匹配',{exact:true}).selectOption('disabled');await dialog.getByRole('button',{name:'保存能力与目录',exact:true}).click();await expect(row).toContainText('最大输出 32768');await expect(row).toContainText('未定价');await expect(row).toContainText('图像输入（默认允许）');
-      await row.getByRole('button',{name:'能力与目录',exact:true}).click();await page.locator('#model-capabilities').getByLabel('目录匹配',{exact:true}).selectOption('auto');await page.locator('#model-capabilities').getByRole('button',{name:'保存能力与目录',exact:true}).click();
+      await choose(segments(dialog, '目录匹配'), 'disabled');await dialog.getByRole('button',{name:'保存能力与目录',exact:true}).click();await expect(row).toContainText('最大输出 32768');await expect(row).toContainText('未定价');await expect(row).toContainText('图像输入（默认允许）');
+      await row.getByRole('button',{name:'能力与目录',exact:true}).click();await choose(segments(page.locator('#model-capabilities'), '目录匹配'), 'auto');await page.locator('#model-capabilities').getByRole('button',{name:'保存能力与目录',exact:true}).click();
       // The save redraws the page with a new catalog panel that reads the status once; refreshing before that read landed
       // would race it (the click would also land on the panel being replaced).
       await expect(row).toContainText('最大输出 393216');await expect(page.locator('.model-catalog-status')).toContainText('1 个模型');
@@ -186,7 +187,7 @@ test.describe('models-by-provider', () => {
     // follows the host until typed, and Responses changes the addresses the form shows and probes.
     const providerName=dialog.getByLabel('名称',{exact:true});await dialog.getByLabel('接口 URL',{exact:true}).fill(origin+'/v1');await expect(providerName).toHaveValue(new URL(origin).host);
     await expect(dialog.locator('.provider-protocol-hint')).toContainText('自动推断：Chat Completions（默认）');
-    await dialog.getByRole('combobox',{name:'接口协议',exact:true}).selectOption('openai-responses');await expect(dialog.locator('.provider-protocol-hint')).toHaveText('全部模型使用 Responses（手动），之后加入的模型也使用它。');
+    await choose(segments(dialog, '接口协议'), 'openai-responses');await expect(dialog.locator('.provider-protocol-hint')).toHaveText('全部模型使用 Responses（手动），之后加入的模型也使用它。');
     await dialog.getByText('查看实际请求地址',{exact:true}).click();await expect(dialog.locator('.endpoint-preview')).toContainText(origin+'/v1/responses');
     await providerName.fill('shared');await dialog.getByLabel('API Key',{exact:true}).fill(sharedKey);await dialog.getByRole('button',{name:'获取模型列表',exact:true}).click();await dialog.getByRole('button',{name:'beta',exact:true}).click();await dialog.getByRole('button',{name:'gamma',exact:true}).click();
     expect(requests.at(-1).url).toBe('/v1/models');

@@ -70,17 +70,10 @@ function renderSubscriptionEditor(host, { project, destinations, read, command, 
   name.required = true;
   name.setAttribute('aria-label', '订阅名称');
 
-  const deliveryMode = document.createElement('select');
-  deliveryMode.setAttribute('aria-label', '投递模式');
-  deliveryMode.dataset.testid = 'subscription-delivery-mode';
-  for (const [value, caption] of [
-    ['direct_template', '直发通知 · 0 AI 成本（固定模板直发、支持免打扰与故障恢复串联）'],
-    ['assistant_readonly', '助手分析汇报（强制只读唤醒会话助手分析整理或静默）'],
-  ]) {
-    const opt = element('option', caption);
-    opt.value = value;
-    deliveryMode.append(opt);
-  }
+  const deliveryMode = segmentedField('投递模式', [
+    ['direct_template', '直发通知 · 0 AI 成本', '固定模板直发，支持免打扰与故障恢复串联。'],
+    ['assistant_readonly', '助手分析汇报', '强制只读唤醒会话助手，由它分析整理或静默。'],
+  ], { name: 'subscription_delivery_mode', testId: 'subscription-delivery-mode' });
 
   const prompt = document.createElement('textarea');
   prompt.rows = 3;
@@ -108,13 +101,7 @@ function renderSubscriptionEditor(host, { project, destinations, read, command, 
   end.type = 'time';
   end.setAttribute('aria-label', '静默结束');
 
-  const quietPolicy = document.createElement('select');
-  quietPolicy.setAttribute('aria-label', '静默时段策略');
-  for (const [value, caption] of [['defer', '延后到静默结束发送'], ['drop', '静默期内直接丢弃']]) {
-    const opt = element('option', caption);
-    opt.value = value;
-    quietPolicy.append(opt);
-  }
+  const quietPolicy = segmentedField('静默时段策略', [['defer', '延后到静默结束发送'], ['drop', '静默期内直接丢弃']], { name: 'subscription_quiet_policy' });
 
   const filterScript = document.createElement('textarea');
   filterScript.rows = 5;
@@ -189,13 +176,13 @@ function renderSubscriptionEditor(host, { project, destinations, read, command, 
     field('订阅时区（IANA）', zone),
     field('静默开始', start),
     field('静默结束', end),
-    field('静默时段策略', quietPolicy),
+    quietPolicy,
     field('筛选脚本（可选，QuickJS WASM）', filterScript),
   );
 
   fields.append(
     field('订阅名称', name),
-    field('投递模式', deliveryMode),
+    deliveryMode,
     promptField,
     eventFields,
     moreEventsFold,

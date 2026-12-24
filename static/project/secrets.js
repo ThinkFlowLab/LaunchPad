@@ -168,13 +168,8 @@ function secretsSection() {
         nameInp.setAttribute('aria-label', `第 ${idx + 1} 行变量名`);
         nameInp.addEventListener('input', () => { row.name = nameInp.value; });
 
-        const kindSelect = document.createElement('select');
-        kindSelect.name = `draft_kind_${idx}`;
-        kindSelect.setAttribute('aria-label', `第 ${idx + 1} 行变量类型`);
-        const optSecret = document.createElement('option'); optSecret.value = 'secret'; optSecret.textContent = '密钥（加密）';
-        const optPlain = document.createElement('option'); optPlain.value = 'plain'; optPlain.textContent = '普通变量';
-        kindSelect.append(optSecret, optPlain);
-        kindSelect.value = row.is_secret ? 'secret' : 'plain';
+        const kindSelect = segmentedField('类型', [['secret', '密钥（加密）'], ['plain', '普通变量']],
+          { name: `draft_kind_${idx}`, ariaLabel: `第 ${idx + 1} 行变量类型`, value: row.is_secret ? 'secret' : 'plain' });
 
         const valGroup = secretValueInputGroup({
           name: `draft_value_${idx}`,
@@ -202,7 +197,7 @@ function secretsSection() {
 
         rowEl.append(
           field('变量名', nameInp),
-          field('类型', kindSelect),
+          kindSelect,
           field('值（可留空）', valGroup.wrap),
           field('说明', descInp),
           removeBtn,
@@ -375,13 +370,9 @@ function secretsSection() {
 
     const nameInput = input('var_name', isEdit ? existingVar.name : '', { placeholder: '例如 API_KEY、DEPLOY_URL' });
 
-    const kindSelect = document.createElement('select');
-    kindSelect.name = 'var_kind';
-    const optSecret = document.createElement('option'); optSecret.value = 'secret'; optSecret.textContent = '密钥（加密保存，永不回显）';
-    const optPlain = document.createElement('option'); optPlain.value = 'plain'; optPlain.textContent = '普通变量（明文展示）';
-    kindSelect.append(optSecret, optPlain);
     let currentIsSecret = isEdit ? existingVar.is_secret === true : true;
-    kindSelect.value = currentIsSecret ? 'secret' : 'plain';
+    const kindSelect = segmentedField('类型', [['secret', '密钥', '加密保存，永不回显。'], ['plain', '普通变量', '明文展示。']],
+      { name: 'var_kind', value: currentIsSecret ? 'secret' : 'plain' });
 
     const wasFilledSecret = isEdit && existingVar.is_secret === true && existingVar.has_value === true;
     const valGroup = secretValueInputGroup({
@@ -443,7 +434,7 @@ function secretsSection() {
 
     form.append(
       field('变量名', nameInput),
-      field('类型', kindSelect),
+      kindSelect,
       field('变量值', valGroup.wrap),
       transitionNotice,
       clearBox.wrap,

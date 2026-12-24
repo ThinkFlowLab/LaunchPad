@@ -7,6 +7,12 @@ function roleSelect(name, value, choices, change) {
   if (!Array.from(select.querySelectorAll('option')).some(option => option.value === String(value ?? ''))) select.add(new Option(`当前选项不可用：${value}`, value));
   select.value = value ?? ''; select.addEventListener('change', () => change(select.value)); return select;
 }
+// The same for a few fixed choices, given as [value, title, detail, disabled] and all visible at once. `name` stays the
+// accessible name, as in roleSelect; a saved value that is no longer offered stays chosen and says so.
+function roleSegments(label, name, value, choices, change) {
+  const current = String(value ?? ''), listed = choices.some(([id]) => id === current);
+  return segmentedField(label, listed ? choices : [...choices, [current, `当前选项不可用：${value}`]], { name, ariaLabel: name, value: current, onChange: change });
+}
 // The list states which revision is in force and whether the draft has moved away from it; every control that
 // dirties the draft refreshes that line, so "saved" and "edited but not saved" are never confused.
 let roleDraftStatus = null;
@@ -109,9 +115,9 @@ function roleBackendPicker(role, state, redraw) {
 }
 function roleModelSourcePicker(role, state, redraw) {
   const currentSource = isRoleLocalConfigSource(role.harness_ref?.model_source) ? 'local_config' : 'gateway';
-  return roleSelect(role.role_id + ' 模型来源', currentSource, [
-    ['gateway', '平台模型（统一透传网关）'],
-    ['local_config', '项目电脑内自行配置（不注入模型配置）'],
+  return roleSegments('模型来源', role.role_id + ' 模型来源', currentSource, [
+    ['gateway', '平台模型', '经平台统一透传网关调用。'],
+    ['local_config', '项目电脑内自行配置', '用项目电脑里的配置，平台不注入模型配置。'],
   ], source => {
     role.harness_ref = { id: role.harness_ref.id, model_source: source === 'local_config' ? 'local_config' : 'gateway' };
     if (source === 'local_config') role.model_profile_ref = null;
@@ -323,11 +329,11 @@ function githubWriteRow(permissions, change, prefix, fixed, tier, options) {
 }
 function permissionRow(permissions, item, change, prefix, fixed) {
   const choices = item.modes.map(mode => [mode, permissionModeLabels[mode]]);
-  if (permissions[item.id] === 'custom') choices.unshift(['custom', permissionModeLabels.custom, true]);
-  if (permissions[item.id] === 'write' && !item.modes.includes('write')) choices.push(['write', legacyGithubWriteLabel, true]);
-  const control = roleSelect(prefix + item.name + (prefix ? '权限' : ''), permissions[item.id], choices, value => { permissions[item.id] = value; change(); });
+  if (permissions[item.id] === 'custom') choices.unshift(['custom', permissionModeLabels.custom, '', true]);
+  if (permissions[item.id] === 'write' && !item.modes.includes('write')) choices.push(['write', legacyGithubWriteLabel, '', true]);
+  const control = roleSegments(item.name, prefix + item.name + (prefix ? '权限' : ''), permissions[item.id], choices, value => { permissions[item.id] = value; change(); });
   control.disabled = fixed || item.supported === false;
-  const row = element('div', '', 'role-permission-row'); row.append(field(item.name, control), note(item.detail));
+  const row = element('div', '', 'role-permission-row'); row.append(control, note(item.detail));
   if (item.supported === false) row.append(note('当前没有通用角色执行工具；仅在已有专用入口提供。'));
   if (permissions[item.id] === 'custom') {
     const detail = item.id === 'computer' ? `文件：${permissionModeLabels[permissions.legacy_repository]}；命令：${permissionModeLabels[permissions.legacy_commands]}`

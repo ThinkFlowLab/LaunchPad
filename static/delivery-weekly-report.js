@@ -156,17 +156,9 @@ function renderDeliveryWeeklyReport(panel, ctx) {
       targetField.append(note('请先在「飞书渠道与服务绑定」中把已启用的群绑定到本项目，并确认群助手可读取本项目。'));
     }
 
-    const weekdaySel = document.createElement('select');
-    weekdaySel.setAttribute('aria-label', '发送星期');
-    weekdaySel.setAttribute('data-testid', 'delivery-weekly-report-weekday');
-    weekdaySel.disabled = locked;
-    for (const [value, label] of dwrWeekdays) {
-      const option = document.createElement('option');
-      option.value = String(value);
-      option.textContent = label;
-      if (value === (settings.weekday || 1)) option.selected = true;
-      weekdaySel.append(option);
-    }
+    const weekdaySel = segmentedField('发送星期', dwrWeekdays, {
+      name: 'weekly_report_weekday', value: String(settings.weekday || 1), testId: 'delivery-weekly-report-weekday', className: 'dwr-weekday', disabled: locked,
+    });
 
     const sendTimeIn = document.createElement('input');
     sendTimeIn.type = 'text';
@@ -185,7 +177,7 @@ function renderDeliveryWeeklyReport(panel, ctx) {
     timezoneIn.disabled = locked;
 
     const scheduleGrid = element('div', '', 'dwr-grid');
-    scheduleGrid.append(field('发送星期', weekdaySel), field('发送时间（HH:MM，24 小时制）', sendTimeIn), field('时区（IANA）', timezoneIn));
+    scheduleGrid.append(weekdaySel, field('发送时间（HH:MM，24 小时制）', sendTimeIn), field('时区（IANA）', timezoneIn));
 
     const formErr = element('p', '', 'error');
     formErr.setAttribute('role', 'alert');

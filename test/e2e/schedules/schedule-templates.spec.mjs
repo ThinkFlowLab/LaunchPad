@@ -2,6 +2,7 @@ import { test, expect } from '@playwright/test';
 import { channelFixture, privateChat, registerDestination } from '../../fixtures/channel-fixture.mjs';
 import { editPlan, scheduleButton, openScheduleTimeRules, openScheduleIdentity, openSubscriptionAdvanced } from '../helpers/open-schedule-folds.mjs';
 import { copyGet } from '../../fixtures/identity-copies.mjs';
+import { choose, expectChosen, segments } from '../helpers/segments.mjs';
 
 async function environment() {
   let now = Date.now();
@@ -36,15 +37,15 @@ test('#572 #1027 可用模板创建项目定时任务和失败时通知，没有
     await expect(page.getByRole('button', { name: '保存计划', exact: true })).toBeVisible();
     await expect(page.getByLabel('Cron 表达式', { exact: true })).toBeHidden();
     await expect(page.getByLabel('计划时区', { exact: true })).toBeHidden();
-    await expect(page.getByLabel('执行身份类型', { exact: true })).toBeHidden();
+    await expect(segments(page, '执行身份类型')).toBeHidden();
     await expect(page.getByLabel('有效期开始', { exact: true })).toBeHidden();
     await openScheduleTimeRules(page);
     await openScheduleIdentity(page);
     await page.getByRole('button', { name: '使用项目定时任务模板', exact: true }).click();
     await expect(page.getByLabel('计划名称', { exact: true })).toHaveValue('项目定时任务');
-    await expect(page.getByLabel('常用触发时间', { exact: true })).toHaveValue('0 9 * * *');
+    await expectChosen(segments(page, '常用触发时间'), '0 9 * * *');
     await page.getByRole('textbox', { name: '要做什么', exact: true }).fill('每天检查 Nightly 的结果，指标变差就分析并提 Issue。');
-    await page.getByLabel('常用触发时间', { exact: true }).selectOption('0 18 * * *');
+    await choose(segments(page, '常用触发时间'), '0 18 * * *');
     await page.getByRole('button', { name: '保存计划', exact: true }).click();
     await expect.poll(async () => (await f.h.store.pg.sql`SELECT count(*)::int n FROM schedules`)[0].n).toBe(1);
     const plan = copyGet(f.h.store, 'SELECT id, state, spec FROM schedules');
@@ -116,12 +117,12 @@ test('#905 可用模板创建项目定时任务，并在桌面与窄屏上看到
     await expect(page.getByRole('button', { name: '使用项目定时任务模板', exact: true })).toBeVisible();
     await page.getByRole('button', { name: '使用项目定时任务模板', exact: true }).click();
     await expect(page.getByLabel('计划名称', { exact: true })).toHaveValue('项目定时任务');
-    await expect(page.getByLabel('常用触发时间', { exact: true })).toHaveValue('0 9 * * *');
+    await expectChosen(segments(page, '常用触发时间'), '0 9 * * *');
     await expect(page.getByRole('textbox', { name: '要做什么', exact: true })).toBeVisible();
-    await expect(page.getByRole('combobox', { name: '创建 Issue 的权限', exact: true })).toBeVisible();
-    await expect(page.getByRole('combobox', { name: '创建 Issue 的权限', exact: true })).toHaveValue('inherit');
+    await expect(segments(page, '创建 Issue 的权限')).toBeVisible();
+    await expectChosen(segments(page, '创建 Issue 的权限'), 'inherit');
     await page.getByRole('textbox', { name: '要做什么', exact: true }).fill('每周检查未关闭的过期 Issue，只报告发现。');
-    await page.getByRole('combobox', { name: '创建 Issue 的权限', exact: true }).selectOption('allow');
+    await choose(segments(page, '创建 Issue 的权限'), 'allow');
     await page.getByRole('button', { name: '保存计划', exact: true }).click();
     await expect.poll(async () => (await f.h.store.pg.sql`SELECT count(*)::int n FROM schedules`)[0].n).toBe(1);
     const plan = copyGet(f.h.store, 'SELECT id, spec FROM schedules');
@@ -136,7 +137,7 @@ test('#905 可用模板创建项目定时任务，并在桌面与窄屏上看到
 
     await page.setViewportSize({ width: 390, height: 844 });
     await editPlan(page, plan.id);
-    await expect(page.getByRole('combobox', { name: '创建 Issue 的权限', exact: true })).toHaveValue('allow');
+    await expectChosen(segments(page, '创建 Issue 的权限'), 'allow');
     await page.evaluate(() => window.scrollTo(0, 0));
     await expect(page.getByTestId('schedule-templates')).toBeHidden();
     await expect(page.getByRole('button', { name: '使用项目定时任务模板', exact: true })).toBeHidden();
@@ -155,32 +156,32 @@ test('#905 未设置的 file_issues 原样保存，允许与拒绝可以往返',
     await page.setViewportSize({ width: 1440, height: 1100 });
     await login(page, f);
     await page.getByRole('button', { name: '使用项目定时任务模板', exact: true }).click();
-    await expect(page.getByRole('combobox', { name: '创建 Issue 的权限', exact: true })).toHaveValue('inherit');
+    await expectChosen(segments(page, '创建 Issue 的权限'), 'inherit');
     await page.getByRole('textbox', { name: '要做什么', exact: true }).fill('检查未关闭的 Issue，权限跟随角色。');
     await page.getByRole('button', { name: '保存计划', exact: true }).click();
     await expect.poll(async () => (await f.h.store.pg.sql`SELECT count(*)::int n FROM schedules`)[0].n).toBe(1);
     expect(savedSpec().parameters.file_issues).toBeUndefined();
     const planId = copyGet(f.h.store, 'SELECT id FROM schedules').id;
     await editPlan(page, planId);
-    await expect(page.getByRole('combobox', { name: '创建 Issue 的权限', exact: true })).toHaveValue('inherit');
+    await expectChosen(segments(page, '创建 Issue 的权限'), 'inherit');
     await page.getByRole('button', { name: '保存计划', exact: true }).click();
     await expect.poll(async () => (await f.h.store.pg.sql`SELECT revision FROM schedules`)[0].revision).toBe(2);
     expect(savedSpec().parameters.file_issues).toBeUndefined();
 
     await editPlan(page, planId);
-    await page.getByRole('combobox', { name: '创建 Issue 的权限', exact: true }).selectOption('allow');
+    await choose(segments(page, '创建 Issue 的权限'), 'allow');
     await page.getByRole('button', { name: '保存计划', exact: true }).click();
     await expect.poll(() => savedSpec().parameters.file_issues).toBe(true);
 
     await editPlan(page, planId);
-    await expect(page.getByRole('combobox', { name: '创建 Issue 的权限', exact: true })).toHaveValue('allow');
-    await page.getByRole('combobox', { name: '创建 Issue 的权限', exact: true }).selectOption('deny');
+    await expectChosen(segments(page, '创建 Issue 的权限'), 'allow');
+    await choose(segments(page, '创建 Issue 的权限'), 'deny');
     await page.getByRole('button', { name: '保存计划', exact: true }).click();
     await expect.poll(() => savedSpec().parameters.file_issues).toBe(false);
 
     await editPlan(page, planId);
-    await expect(page.getByRole('combobox', { name: '创建 Issue 的权限', exact: true })).toHaveValue('deny');
-    await page.getByRole('combobox', { name: '创建 Issue 的权限', exact: true }).selectOption('allow');
+    await expectChosen(segments(page, '创建 Issue 的权限'), 'deny');
+    await choose(segments(page, '创建 Issue 的权限'), 'allow');
     await page.getByRole('button', { name: '保存计划', exact: true }).click();
     await expect.poll(() => savedSpec().parameters.file_issues).toBe(true);
   } finally { await f.close(); }

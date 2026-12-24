@@ -267,12 +267,11 @@ function renderConsolidationSection({
       const form = element('form', '', 'project-form');
       const grid = element('div', '', 'mc-form-grid');
 
-      const enabledSelect = document.createElement('select');
-      enabledSelect.name = 'enabled_override';
-      enabledSelect.add(new Option(`跟随全局（当前：${g.enabled ? '开启' : '关闭'}）`, 'inherit'));
-      enabledSelect.add(new Option('开启（覆盖全局）', 'on'));
-      enabledSelect.add(new Option('关闭（覆盖全局）', 'off'));
-      enabledSelect.value = override === null ? 'inherit' : override ? 'on' : 'off';
+      const enabledSelect = segmentedField('本范围开关', [
+        ['inherit', `跟随全局（${g.enabled ? '开启' : '关闭'}）`],
+        ['on', '开启', '覆盖全局设置。'],
+        ['off', '关闭', '覆盖全局设置。'],
+      ], { name: 'enabled_override', value: override === null ? 'inherit' : override ? 'on' : 'off' });
 
       const modelSelect = document.createElement('select');
       modelSelect.name = 'model_id';
@@ -287,7 +286,7 @@ function renderConsolidationSection({
       modelSelect.value = data.state?.model_id || '';
 
       grid.append(
-        field('本范围开关', enabledSelect),
+        enabledSelect,
         field('专用整理模型（可选）', modelSelect),
       );
       const saveBtn = element('button', '保存整理设置', 'btn-secondary');

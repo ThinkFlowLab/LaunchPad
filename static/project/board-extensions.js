@@ -766,18 +766,10 @@ function projectBoardStaticTabsSection(ctx) {
     const sortInput = input('ext_sort_order', state.sort_order, { type: 'number', min: 0, max: 10000, step: 1 });
     sortInput.addEventListener('input', () => { state.sort_order = Number(sortInput.value); });
 
-    const routingSelect = document.createElement('select');
-    routingSelect.name = 'ext_routing_mode';
-    for (const [val, text] of [
-      ['static', '静态多页（目录默认 index.html，缺失返回 404.html）'],
-      ['spa', 'SPA 回退（无扩展名路径回退根 index.html）'],
-    ]) {
-      const opt = document.createElement('option');
-      opt.value = val;
-      opt.textContent = text;
-      routingSelect.append(opt);
-    }
-    routingSelect.value = state.routing_mode;
+    const routingSelect = segmentedField('静态站路由模式', [
+      ['static', '静态多页', '目录默认 index.html，缺失返回 404.html。'],
+      ['spa', 'SPA 回退', '无扩展名路径回退根 index.html。'],
+    ], { name: 'ext_routing_mode', value: state.routing_mode });
     routingSelect.addEventListener('change', () => { state.routing_mode = routingSelect.value; });
 
     const enabledWrap = checkbox('ext_enabled', state.enabled, '启用该静态标签（允许触发发布并在公开看板顶部展示）');
@@ -804,7 +796,7 @@ function projectBoardStaticTabsSection(ctx) {
     metaGrid.append(
       field('Slug 标识符', slugInput),
       field('页签标题', titleInput),
-      field('静态站路由模式', routingSelect),
+      routingSelect,
       field('排序权重（越小越靠前）', sortInput),
     );
 
@@ -852,14 +844,7 @@ function projectBoardStaticTabsSection(ctx) {
       } else {
         state.webhooks.forEach((rule, idx) => {
           const row = element('div', '', 'board-ext-webhook-row');
-          const evSel = document.createElement('select');
-          for (const evName of ['workflow_run', 'push', 'release']) {
-            const opt = document.createElement('option');
-            opt.value = evName;
-            opt.textContent = evName;
-            evSel.append(opt);
-          }
-          evSel.value = rule.event;
+          const evSel = segmentedField('事件', ['workflow_run', 'push', 'release'].map(name => [name, name]), { name: `wh_event_${idx}`, value: rule.event, className: 'board-ext-webhook-event' });
           evSel.addEventListener('change', () => {
             rule.event = evSel.value;
             renderWebhooks();
@@ -877,7 +862,7 @@ function projectBoardStaticTabsSection(ctx) {
             const pathsInp = input(`wh_paths_${idx}`, rule.paths, { placeholder: '变更路径 glob（逗号分隔，如 docs/**, web/**）' });
             pathsInp.addEventListener('input', () => { rule.paths = pathsInp.value; });
             row.append(
-              field('事件', evSel),
+              evSel,
               field('分支', brInp),
               field('变更路径过滤（可选）', pathsInp),
               element('div', '', 'board-ext-webhook-spacer'),
@@ -887,7 +872,7 @@ function projectBoardStaticTabsSection(ctx) {
             const actInp = input(`wh_act_${idx}`, rule.action, { placeholder: '动作（默认 published）' });
             actInp.addEventListener('input', () => { rule.action = actInp.value; });
             row.append(
-              field('事件', evSel),
+              evSel,
               field('动作', actInp),
               field('分支', brInp),
               element('div', '', 'board-ext-webhook-spacer'),
@@ -899,7 +884,7 @@ function projectBoardStaticTabsSection(ctx) {
             const concInp = input(`wh_conc_${idx}`, rule.conclusions, { placeholder: '结论（可选，如 success,failure）' });
             concInp.addEventListener('input', () => { rule.conclusions = concInp.value; });
             row.append(
-              field('事件', evSel),
+              evSel,
               field('Workflow', wfInp),
               field('分支', brInp),
               field('结论过滤', concInp),

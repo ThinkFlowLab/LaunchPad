@@ -3,6 +3,7 @@ import { nextFrames } from '../helpers/settle.mjs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { publicBoardFixture } from '../../fixtures/public-board-fixtures.mjs';
+import { choose } from '../helpers/segments.mjs';
 
 test.use({ locale: 'zh-CN' });
 
@@ -46,7 +47,7 @@ test('console manages project board scripts and custom static-site tabs end-to-e
     await expect(editor).toBeVisible();
     await editor.locator('input[name="ext_slug"]').fill('docs');
     await editor.locator('input[name="ext_title"]').fill('项目文档');
-    await editor.locator('select[name="ext_routing_mode"]').selectOption('spa');
+    await choose(editor.locator('[data-ladder="ext_routing_mode"]'), 'spa');
     await editor.locator('input[name="ext_command"]').fill('bash "$BOARD_SCRIPTS_DIR/scripts/build.sh"');
     await editor.locator('input[name="ext_output_dir"]').fill('dist');
     await editor.locator('input[name="ext_cron"]').fill('30 2 * * *');

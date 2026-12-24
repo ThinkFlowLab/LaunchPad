@@ -32,7 +32,7 @@ function projectPermissionsPolicyForm(save, editable) {
   const target = current, policy = target.policy;
   const savedCeiling = projectCeilingOf(policy);
   const savedQa = policy.delivery_gates?.pull_request_qa !== false;
-  const savedReviewBlocking = policy.delivery_gates?.review_check_blocking_conclusion === 'action_required' ? 'action_required' : 'failure';
+  const savedReviewBlocking = policy.delivery_gates?.review_check_blocking_conclusion === 'failure' ? 'failure' : 'action_required';
   const savedReviewFailClosed = policy.delivery_gates?.review_check_fail_closed !== false;
   const savedReviewReqChanges = policy.delivery_gates?.review_request_changes_on_veto === true;
   const savedAutoMerge = policy.auto_merge_policy || 'disallow';
@@ -48,18 +48,10 @@ function projectPermissionsPolicyForm(save, editable) {
   });
   const qaGate = checkbox('pull_request_qa', savedQa, '普通任务开 PR 前需要独立 QA 通过');
 
-  const reviewBlockingSelect = element('select');
-  reviewBlockingSelect.name = 'review_check_blocking_conclusion';
-  reviewBlockingSelect.setAttribute('aria-label', 'PR 检视阻塞时 Check Run 结论');
-  reviewBlockingSelect.dataset.testid = 'policy-review-check-blocking-conclusion';
-  for (const [value, label] of [
-    ['failure', '红灯失败 failure（默认，可作为分支保护必需检查拦合入）'],
-    ['action_required', '需处理 action_required（橙色感叹号）'],
-  ]) {
-    const option = element('option', label); option.value = value; option.selected = value === savedReviewBlocking; reviewBlockingSelect.append(option);
-  }
-  const reviewBlockingField = element('label', 'PR 检视阻塞时 Check Run 结论');
-  reviewBlockingField.append(reviewBlockingSelect);
+  const reviewBlockingField = segmentedField('PR 检视阻塞时 Check Run 结论', [
+    ['action_required', '需处理（橙色感叹号）', '默认。Check Run 结论为 action_required；设为分支保护必需检查时会拦住合入。'],
+    ['failure', '失败（红叉）', 'Check Run 结论为 failure；设为分支保护必需检查时会拦住合入。'],
+  ], { name: 'review_check_blocking_conclusion', value: savedReviewBlocking, testId: 'policy-review-check-blocking-conclusion' });
   const reviewFailClosed = checkbox('review_check_fail_closed', savedReviewFailClosed, 'PR 检视未发布结果即异常终止时按 fail-closed 标为红灯');
   const reviewReqChanges = checkbox('review_request_changes_on_veto', savedReviewReqChanges, 'PR 检视阻塞时允许以 bot 身份提交 REQUEST_CHANGES（复审通过自动 dismiss）');
 
@@ -72,16 +64,10 @@ function projectPermissionsPolicyForm(save, editable) {
   });
 
   const directWrites = checkbox('direct_branch_writes', savedDirectWrites, '允许直接写分支');
-  const learningModeSelect = element('select');
-  learningModeSelect.name = 'review_learning_mode';
-  learningModeSelect.setAttribute('aria-label', 'PR 检视经验生效方式');
-  for (const [value, label] of [
-    ['confirm', '需维护者确认后生效（默认）'],
-    ['direct', '维护者显式指令直写为生效'],
-  ]) {
-    const option = element('option', label); option.value = value; option.selected = value === savedLearningMode; learningModeSelect.append(option);
-  }
-  const learningModeField = element('label', 'PR 检视经验（Learnings）生效方式'); learningModeField.append(learningModeSelect);
+  const learningModeField = segmentedField('PR 检视经验（Learnings）生效方式', [
+    ['confirm', '确认后生效', '默认。经验先存为待确认，在项目知识页由维护者确认后生效。'],
+    ['direct', '指令直接生效', '维护者「记住 / 以后不要」等显式指令直接生效，其他纠正仍需确认。'],
+  ], { name: 'review_learning_mode', ariaLabel: 'PR 检视经验生效方式', value: savedLearningMode });
   const mergeCapHint = note('');
   mergeCapHint.dataset.testid = 'policy-merge-cap-hint';
   const syncMergeHint = level => {
@@ -100,17 +86,17 @@ function projectPermissionsPolicyForm(save, editable) {
     reviewBlockingField,
     reviewFailClosed,
     reviewReqChanges,
-    note('通用 PR 检视会回写 launchpad/code-review Check Run（开始时标为进行中、阻塞时标为红灯或需处理、附行内告警）；开启 REQUEST_CHANGES 仅对阻塞结论生效，复审无阻塞时自动撤销旧阻塞状态，永不经 post_review 发送 APPROVE。'),
+    note('通用 PR 检视会回写 launchpad/code-review Check Run（开始时标为进行中、阻塞时标为上面所选的结论、附行内告警）；开启 REQUEST_CHANGES 仅对阻塞结论生效，复审无阻塞时自动撤销旧阻塞状态，永不经 post_review 发送 APPROVE。'),
     autoMergeGroup,
     directWrites,
     note('允许直接写分支仅对「可合并」档项目角色生效（飞书群和助手始终只通过任务改代码）；写默认分支仍受自动合并策略约束。'),
     learningModeField,
-    note('PR 检视中，维护者的纠正回复可沉淀为项目检视经验并注入后续检视。默认先存为待确认，在项目知识页确认后生效；直写模式仅对维护者「记住 / 以后不要」等显式指令直接生效，非指令纠正仍需确认。凭据、.github/workflows/ 与权限策略边界永不沉淀。'),
+    note('PR 检视中，维护者的纠正回复可沉淀为项目检视经验并注入后续检视。凭据、.github/workflows/ 与权限策略边界永不沉淀。'),
     mergeCapHint,
   ], async form => {
     const nextCeiling = form.elements.capability_ceiling.value;
     const nextQa = form.elements.pull_request_qa.checked;
-    const nextReviewBlocking = form.elements.review_check_blocking_conclusion.value === 'action_required' ? 'action_required' : 'failure';
+    const nextReviewBlocking = form.elements.review_check_blocking_conclusion.value === 'failure' ? 'failure' : 'action_required';
     const nextReviewFailClosed = form.elements.review_check_fail_closed.checked;
     const nextReviewReqChanges = form.elements.review_request_changes_on_veto.checked;
     const nextAutoMerge = form.elements.auto_merge_policy.value;

@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { harness, setup, account, repository } from '../../fixtures/helpers.mjs';
 import { RuleService } from '../../../dist/rules/service.js';
+import { choose, expectChosen } from '../helpers/segments.mjs';
 
 function makeTarGz(entries) {
   const blocks = [];
@@ -123,8 +124,8 @@ test('project tools volume streaming upload, merge archive, pending badge, rollb
       mimeType: 'application/gzip',
       buffer: archive,
     });
-    await expect(page.getByTestId('project-tools-kind')).toHaveValue('archive');
-    await page.getByTestId('project-tools-mode').selectOption('merge');
+    await expectChosen(page.getByTestId('project-tools-kind'), 'archive');
+    await choose(page.getByTestId('project-tools-mode'), 'merge');
     await page.getByTestId('project-tools-upload-submit').click();
 
     await expect(toolsCard).toContainText('当前版本 rev-2');

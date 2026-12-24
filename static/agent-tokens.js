@@ -321,21 +321,12 @@ async function renderAgentTokensPage(panel, current) {
     nameInput.placeholder = '留空自动命名，如：本机 Claude Code';
     nameField.append(nameInput);
 
-    const ttlField = element('label', '', 'agent-token-field');
-    ttlField.append(element('span', '有效期'));
-    const ttlSelect = document.createElement('select');
-    ttlSelect.name = 'expires_in_days';
-    for (const [days, label] of [[7, '7 天'], [30, '30 天（推荐）'], [90, '90 天'], [365, '365 天']]) {
-      const opt = new Option(label, String(days));
-      if (days === 30) opt.selected = true;
-      ttlSelect.add(opt);
-    }
-    ttlField.append(ttlSelect);
+    const ttlSelect = segmentedField('有效期', [[7, '7 天'], [30, '30 天（推荐）'], [90, '90 天'], [365, '365 天']], { name: 'expires_in_days', value: '30' });
 
     const submitBtn = element('button', '新建令牌', 'btn-primary agent-token-create-submit');
     submitBtn.type = 'submit';
 
-    form.append(nameField, ttlField, submitBtn);
+    form.append(nameField, ttlSelect, submitBtn);
     form.addEventListener('submit', async e => {
       e.preventDefault();
       if (submitBtn.disabled) return;

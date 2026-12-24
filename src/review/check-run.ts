@@ -170,7 +170,7 @@ export function codeReviewCheckOutput(input: CodeReviewCheckInput): CodeReviewCh
   const qaPassed = qaOutcome === 'pass' || qaOutcome === 'pass_with_issues';
   const vetoed = input.verdict === 'veto';
   const blocking = vetoed || actionable > 0 || scanIssues || (input.source === 'bot' && !qaPassed);
-  const blockingConclusion: ReviewCheckBlockingConclusion = input.blockingConclusion === 'action_required' ? 'action_required' : 'failure';
+  const blockingConclusion: ReviewCheckBlockingConclusion = input.blockingConclusion === 'failure' ? 'failure' : 'action_required';
   const head = String(input.headSha || '').toLowerCase();
   const lines: string[] = [`提交：\`${head || 'unknown'}\``];
 

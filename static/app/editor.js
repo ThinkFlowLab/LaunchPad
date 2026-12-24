@@ -8,15 +8,14 @@ function openEditor(kind) {
   $('editor-title').textContent = editorTitles[kind]; $('editor-fields').replaceChildren(); $('editor-error').textContent = '';
   for (const [name, title, kind] of forms[editorKind]) {
     if (kind === 'grants') { $('editor-fields').append(grantField(null)); continue; }
-    const label = element('label', title), choices = typeof kind === 'function' ? kind() : kind;
-    const input = document.createElement(Array.isArray(choices) ? 'select' : kind === 'textarea' ? 'textarea' : 'input'); input.name = name;
-    if (Array.isArray(choices)) choices.forEach(([value, caption]) => input.add(new Option(caption, value)));
-    else if (kind === 'password') { input.type = 'password'; input.autocomplete = 'new-password'; }
+    if (Array.isArray(kind)) { $('editor-fields').append(segmentedField(title, kind, { name })); continue; }
+    const label = element('label', title), input = document.createElement(kind === 'textarea' ? 'textarea' : 'input'); input.name = name;
+    if (kind === 'password') { input.type = 'password'; input.autocomplete = 'new-password'; }
     if (name === 'password') input.minLength = 12;
     label.append(input); $('editor-fields').append(label);
   }
   // A super administrator sees every project and holds no grants, so the choice is only offered for project administrators.
-  if (editorKind === 'users') { const role = $('editor-form').elements.role, field = $('editor-fields').querySelector('[data-grants]'); role.addEventListener('change', () => { field.hidden = role.value === 'super_admin'; }); }
+  if (editorKind === 'users') { const role = $('editor-fields').querySelector('[data-ladder=role]'), field = $('editor-fields').querySelector('[data-grants]'); role.addEventListener('change', () => { field.hidden = role.value === 'super_admin'; }); }
   $('editor').showModal();
 }
 // Installed repositories grouped by owner. A group's first option grants the whole organization, which also covers repositories

@@ -43,13 +43,10 @@ function bindingGroupItemsEditor(permissions, items, group) {
   for (const item of items.filter(item => item.group === group && item.id !== 'project_tasks')) {
     const choices = item.modes.map(mode => [mode, groupPermissionModeLabels[mode] || mode]);
     if (permissions[item.id] === 'custom') choices.unshift(['custom', groupPermissionModeLabels.custom]);
-    const select = document.createElement('select');
-    select.setAttribute('aria-label', item.name);
-    for (const [value, caption] of choices) select.add(new Option(caption, value));
-    select.value = permissions[item.id] ?? item.modes[0];
-    select.addEventListener('change', () => { permissions[item.id] = select.value; });
+    const control = segmentedField(item.name, choices, { name: 'binding_item_' + item.id, value: permissions[item.id] ?? item.modes[0],
+      onChange: value => { permissions[item.id] = value; } });
     const row = element('div', '', 'role-permission-row');
-    row.append(field(item.name, select), note(item.detail));
+    row.append(control, note(item.detail));
     wrap.append(row);
   }
   return wrap;

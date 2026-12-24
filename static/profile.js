@@ -235,10 +235,13 @@
     }
     function fieldRow(labelText, control, helpText, explicitFlag, resetField) {
       const row = element('div', '', 'profile-field');
-      const label = element('label', labelText);
-      const controlId = 'profile-' + Math.random().toString(36).slice(2);
-      control.id = controlId; label.htmlFor = controlId;
-      row.append(label);
+      // A segmented control brings its own caption; every other control gets a label tied to it.
+      if (!control.dataset.ladder) {
+        const label = element('label', labelText);
+        const controlId = 'profile-' + Math.random().toString(36).slice(2);
+        control.id = controlId; label.htmlFor = controlId;
+        row.append(label);
+      }
       control.dataset.explicit = explicitFlag ? 'true' : 'false';
       row.append(control);
       const meta = element('div', '', 'profile-field-meta');
@@ -272,11 +275,8 @@
     }
 
     // Language
-    const language = element('select', '');
-    language.dataset.testid = 'profile-language';
-    for (const [value, key] of [['zh-CN', 'profile.language.zh'], ['en', 'profile.language.en']]) {
-      const option = element('option', t(key)); option.value = value; if (state.draft.language === value) option.selected = true; language.append(option);
-    }
+    const language = segmentedField(t('profile.language'), [['zh-CN', t('profile.language.zh')], ['en', t('profile.language.en')]],
+      { name: 'profile_language', value: state.draft.language, testId: 'profile-language' });
     language.addEventListener('change', () => { state.draft.language = language.value; markExplicit('language'); profileRedraw(); });
     form.append(fieldRow(t('profile.language'), language, t('profile.language_help'), state.draft.explicit.language, 'language'));
 
@@ -296,10 +296,8 @@
     form.append(fieldRow(t('profile.background'), background, t('profile.background_help'), state.draft.explicit.background, 'background'));
 
     // Reporting detail
-    const detail = element('select', ''); detail.dataset.testid = 'profile-detail';
-    for (const [value, key] of [['concise', 'profile.detail.concise'], ['standard', 'profile.detail.standard'], ['thorough', 'profile.detail.thorough']]) {
-      const option = element('option', t(key)); option.value = value; if (state.draft.detail === value) option.selected = true; detail.append(option);
-    }
+    const detail = segmentedField(t('profile.detail_label'), ['concise', 'standard', 'thorough'].map(value => [value, t('profile.detail.' + value)]),
+      { name: 'profile_detail', value: state.draft.detail, testId: 'profile-detail' });
     detail.addEventListener('change', () => { state.draft.detail = detail.value; markExplicit('detail'); profileRedraw(); });
     form.append(fieldRow(t('profile.detail_label'), detail, t('profile.detail_help'), state.draft.explicit.detail, 'detail'));
 

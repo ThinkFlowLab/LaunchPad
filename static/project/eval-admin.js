@@ -46,6 +46,7 @@ function evalBankErrorText(err) {
 
 const EVAL_BANK_SPLITS = ['train', 'validation', 'test'];
 const EVAL_BANK_SPLIT_LABELS = { train: 'train（定位问题）', validation: 'validation（晋升判定）', test: 'test（最终复核）' };
+const evalBankSplitChoices = EVAL_BANK_SPLITS.map(value => [value, EVAL_BANK_SPLIT_LABELS[value]]);
 const EVAL_BANK_SOURCE_LABELS = { manual: '手工录入', task_history: '任务历史', failure: '失败记录', outcome: '历史故障挖掘', outcome_escape: '线上逃逸回流' };
 const EVAL_BANK_STATUS_LABELS = { active: '活跃', retired: '已退役' };
 
@@ -493,14 +494,7 @@ function evalBankTasksCard(set) {
     problems.setAttribute('role', 'alert');
     const feedback = element('p', '', 'muted');
     feedback.setAttribute('role', 'status');
-    const splitSelect = element('select', '');
-    splitSelect.name = 'eval-task-new-split';
-    for (const value of EVAL_BANK_SPLITS) {
-      const option = element('option', EVAL_BANK_SPLIT_LABELS[value] || value);
-      option.value = value;
-      splitSelect.append(option);
-    }
-    splitSelect.value = EVAL_BANK_SPLITS[0];
+    const splitSelect = segmentedField('切分（创建后不可改）', evalBankSplitChoices, { name: 'eval-task-new-split' });
     const titleInput = input('eval-task-new-title', '', { maxlength: 200, autocomplete: 'off' });
     const promptInput = textarea('eval-task-new-prompt', '', { rows: 6 });
     const contextInput = textarea('eval-task-new-context', '{}', { rows: 4 });
@@ -539,7 +533,7 @@ function evalBankTasksCard(set) {
     form.dataset.testid = 'admin-eval-task-create';
     form.hidden = true;
     form.append(
-      field('切分（创建后不可改）', splitSelect),
+      splitSelect,
       field('标题（必填，不超过 200 字符）', titleInput),
       field('题面（必填，不超过 60000 字符）', promptInput),
       field('context（可选 JSON 对象）', contextInput),
@@ -571,14 +565,7 @@ function evalBankImportCard(repositoryId, set) {
   const feedback = element('p', '', 'muted');
   feedback.setAttribute('role', 'status');
   const taskIdInput = input('eval-import-task-id', '', { autocomplete: 'off' });
-  const splitSelect = element('select', '');
-  splitSelect.name = 'eval-import-split';
-  for (const value of EVAL_BANK_SPLITS) {
-    const option = element('option', EVAL_BANK_SPLIT_LABELS[value] || value);
-    option.value = value;
-    splitSelect.append(option);
-  }
-  splitSelect.value = EVAL_BANK_SPLITS[0];
+  const splitSelect = segmentedField('切分（创建后不可改）', evalBankSplitChoices, { name: 'eval-import-split' });
   const titleInput = input('eval-import-title', '', { maxlength: 200, autocomplete: 'off' });
   const promptInput = textarea('eval-import-prompt', '', { rows: 3 });
   const tagsInput = input('eval-import-tags', '', { autocomplete: 'off' });
@@ -615,7 +602,7 @@ function evalBankImportCard(repositoryId, set) {
   form.append(
     facts([['目标题集', set.name]]),
     field('任务 ID（必填）', taskIdInput),
-    field('切分（创建后不可改）', splitSelect),
+    splitSelect,
     field('标题（可选，默认用任务摘要）', titleInput),
     field('题面覆盖（可选，默认用任务目标或摘要）', promptInput),
     field('标签（可选，逗号分隔）', tagsInput),

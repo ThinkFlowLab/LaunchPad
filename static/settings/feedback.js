@@ -843,12 +843,7 @@ async function renderFeedbackDetail(request, id) {
   triageCard.dataset.testid = 'feedback-triage-card';
 
   const triageForm = element('form', '', 'fb-triage-form');
-  const statusSelect = document.createElement('select');
-  statusSelect.name = 'status';
-  for (const key of ['open', 'triaged', 'resolved', 'dismissed']) {
-    statusSelect.add(new Option(feedbackStatusLabels[key], key));
-  }
-  statusSelect.value = entry.status;
+  const statusSelect = segmentedField('处理状态', ['open', 'triaged', 'resolved', 'dismissed'].map(key => [key, feedbackStatusLabels[key]]), { name: 'status', value: entry.status });
 
   const noteArea = document.createElement('textarea');
   noteArea.name = 'triage_note';
@@ -866,7 +861,7 @@ async function renderFeedbackDetail(request, id) {
   saveTriageBtn.dataset.testid = 'feedback-triage-save';
 
   triageForm.append(
-    field('处理状态', statusSelect),
+    statusSelect,
     field('分诊备注', noteArea),
     triageMeta,
     triageStatus,

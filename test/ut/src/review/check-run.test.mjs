@@ -27,31 +27,31 @@ test('a review with no actionable findings and a passing scan is green', () => {
   assert.doesNotMatch(out.summary, /阻塞/);
 });
 
-test('actionable review findings, pre-scan issues, or explicit veto default to failure and allow action_required opt-in', () => {
+test('actionable review findings, pre-scan issues, or explicit veto default to action_required and allow failure opt-in', () => {
   const finding = { rule: 'credential_pattern', severity: 'high', path: 'src/config.ts', message: 'token' };
   const actionable = codeReviewCheckOutput({ headSha, source: 'review', totalFindings: 1, actionableFindings: 1, scan: scan('pass') });
-  assert.equal(actionable.conclusion, 'failure');
+  assert.equal(actionable.conclusion, 'action_required');
   assert.equal(actionable.title, '发现问题');
   assert.doesNotMatch(actionable.title, /阻塞/);
   assert.match(actionable.summary, /语义检视：1 条待修复问题，共 1 条发现/);
   assert.match(actionable.summary, /存在待修复问题：修复并重新检视后会自动更新本检查。/);
   assert.doesNotMatch(actionable.summary, /阻塞/);
-  const legacy = codeReviewCheckOutput({ headSha, source: 'review', totalFindings: 1, actionableFindings: 1, scan: scan('pass'), blockingConclusion: 'action_required' });
-  assert.equal(legacy.conclusion, 'action_required');
-  assert.equal(legacy.title, '发现问题');
-  assert.doesNotMatch(legacy.title, /阻塞/);
+  const red = codeReviewCheckOutput({ headSha, source: 'review', totalFindings: 1, actionableFindings: 1, scan: scan('pass'), blockingConclusion: 'failure' });
+  assert.equal(red.conclusion, 'failure');
+  assert.equal(red.title, '发现问题');
+  assert.doesNotMatch(red.title, /阻塞/);
   const scanned = codeReviewCheckOutput({ headSha, source: 'review', totalFindings: 0, actionableFindings: 0, scan: scan('issues', [finding]) });
-  assert.equal(scanned.conclusion, 'failure');
+  assert.equal(scanned.conclusion, 'action_required');
   assert.equal(scanned.title, '发现问题');
   assert.doesNotMatch(scanned.title, /阻塞/);
   assert.match(scanned.summary, /credential_pattern src\/config\.ts/);
   const vetoed = codeReviewCheckOutput({ headSha, source: 'review', totalFindings: 0, actionableFindings: 0, scan: scan('pass'), verdict: 'veto' });
-  assert.equal(vetoed.conclusion, 'failure');
+  assert.equal(vetoed.conclusion, 'action_required');
   assert.equal(vetoed.title, '检视未通过：已否决');
   assert.match(vetoed.summary, /已否决/);
   // verdict: 'pass' can never override actionable findings or deterministic pre-scan hits.
-  assert.equal(codeReviewCheckOutput({ headSha, source: 'review', totalFindings: 1, actionableFindings: 1, scan: scan('pass'), verdict: 'pass' }).conclusion, 'failure');
-  assert.equal(codeReviewCheckOutput({ headSha, source: 'review', totalFindings: 0, actionableFindings: 0, scan: scan('issues', [finding]), verdict: 'pass' }).conclusion, 'failure');
+  assert.equal(codeReviewCheckOutput({ headSha, source: 'review', totalFindings: 1, actionableFindings: 1, scan: scan('pass'), verdict: 'pass' }).conclusion, 'action_required');
+  assert.equal(codeReviewCheckOutput({ headSha, source: 'review', totalFindings: 0, actionableFindings: 0, scan: scan('issues', [finding]), verdict: 'pass' }).conclusion, 'action_required');
 });
 
 test('an unavailable pre-scan is reported but does not block the check by itself', () => {
@@ -109,7 +109,7 @@ test('normalizeReviewCheckName enforces launchpad/* namespace', () => {
 test('a Bot PR check run is green only after internal QA passes', () => {
   assert.equal(codeReviewCheckOutput({ headSha, source: 'bot', qaOutcome: 'pass' }).conclusion, 'success');
   assert.equal(codeReviewCheckOutput({ headSha, source: 'bot', qaOutcome: 'pass_with_issues' }).conclusion, 'success');
-  assert.equal(codeReviewCheckOutput({ headSha, source: 'bot', qaOutcome: 'fail' }).conclusion, 'failure');
-  assert.equal(codeReviewCheckOutput({ headSha, source: 'bot', qaOutcome: null }).conclusion, 'failure');
-  assert.equal(codeReviewCheckOutput({ headSha, source: 'bot', qaOutcome: 'fail', blockingConclusion: 'action_required' }).conclusion, 'action_required');
+  assert.equal(codeReviewCheckOutput({ headSha, source: 'bot', qaOutcome: 'fail' }).conclusion, 'action_required');
+  assert.equal(codeReviewCheckOutput({ headSha, source: 'bot', qaOutcome: null }).conclusion, 'action_required');
+  assert.equal(codeReviewCheckOutput({ headSha, source: 'bot', qaOutcome: 'fail', blockingConclusion: 'failure' }).conclusion, 'failure');
 });

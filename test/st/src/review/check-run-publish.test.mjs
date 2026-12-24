@@ -126,7 +126,7 @@ test('code-review check run supports in_progress -> failure/success in place, ne
   assert.equal(f.state.runs[0].status, 'in_progress');
   assert.equal(f.state.runs[0].external_id, 'launchpad/code-review:' + head);
 
-  // 2. Publish blocking review reuses existingCheckRunId -> default conclusion 'failure' + inline annotations.
+  // 2. Publish blocking review reuses existingCheckRunId -> default conclusion 'action_required' + inline annotations.
   const first = await postCodeReviewCheckRun(f.github, {
     headSha: head,
     source: 'review',
@@ -138,10 +138,10 @@ test('code-review check run supports in_progress -> failure/success in place, ne
   });
   assert.equal(first.updated, true);
   assert.equal(first.id, started.id);
-  assert.equal(first.conclusion, 'failure');
+  assert.equal(first.conclusion, 'action_required');
   assert.equal(f.state.runs.length, 1);
   assert.equal(f.state.runs[0].status, 'completed');
-  assert.equal(f.state.runs[0].conclusion, 'failure');
+  assert.equal(f.state.runs[0].conclusion, 'action_required');
   assert.equal(f.state.runs[0].output.title, '发现问题');
   assert.doesNotMatch(f.state.runs[0].output.title, /阻塞/);
   assert.equal(f.state.runs[0].output.annotations.length, 1);
@@ -238,7 +238,7 @@ test('publishReviewDelivery enforces review_request_changes_on_veto policy and a
     return copyGet(f.h.store, 'SELECT * FROM tasks WHERE id=?', id);
   };
 
-  // 1. Default policy (review_request_changes_on_veto: false): REQUEST_CHANGES is downgraded to COMMENT, check run is still failure.
+  // 1. Default policy (review_request_changes_on_veto: false): REQUEST_CHANGES is downgraded to COMMENT, check run still blocks.
   const t1 = await makeTask('t-rev-1');
   const out1 = await publishReviewDelivery(f.h.store, t1, {
     target: { type: 'pr', number: 7 },
@@ -255,15 +255,15 @@ test('publishReviewDelivery enforces review_request_changes_on_veto policy and a
   }, new Redactor(), async () => {}, () => {}, f.apiUrl);
   assert.equal(out1.ok, true);
   assert.equal(f.state.runs.length, 1);
-  assert.equal(f.state.runs[0].conclusion, 'failure');
+  assert.equal(f.state.runs[0].conclusion, 'action_required');
   assert.equal(f.state.reviews.length, 0, '0-inline veto does not post REQUEST_CHANGES when policy disables it');
 
-  // 2. Enable review_request_changes_on_veto + verify audit & action_required opt-in validation.
-  await setDeliveryGates(f.h.store, '101', { review_request_changes_on_veto: true, review_check_blocking_conclusion: 'action_required' }, 'operator');
+  // 2. Enable review_request_changes_on_veto + verify audit & failure opt-in.
+  await setDeliveryGates(f.h.store, '101', { review_request_changes_on_veto: true, review_check_blocking_conclusion: 'failure' }, 'operator');
   await f.h.store.auditWritten();
   const audits = await f.h.store.pg.sql`SELECT resource_id FROM audit WHERE action='policy.delivery_gates' AND repository_id='101'`;
   assert.ok(audits.some(a => String(a.resource_id).includes('review_request_changes_on_veto: false -> true')));
-  assert.ok(audits.some(a => String(a.resource_id).includes('review_check_blocking_conclusion: failure -> action_required')));
+  assert.ok(audits.some(a => String(a.resource_id).includes('review_check_blocking_conclusion: action_required -> failure')));
 
   const t2 = await makeTask('t-rev-2');
   const out2 = await publishReviewDelivery(f.h.store, t2, {
@@ -280,7 +280,7 @@ test('publishReviewDelivery enforces review_request_changes_on_veto policy and a
     overlapping_work: [],
   }, new Redactor(), async () => {}, () => {}, f.apiUrl);
   assert.equal(out2.ok, true);
-  assert.equal(f.state.runs[0].conclusion, 'action_required');
+  assert.equal(f.state.runs[0].conclusion, 'failure');
   assert.equal(f.state.reviews.length, 1);
   assert.equal(f.state.reviews[0].event, 'REQUEST_CHANGES');
   assert.equal(f.state.reviews[0].state, 'CHANGES_REQUESTED');
@@ -337,7 +337,7 @@ test('publishReviewDelivery degrades an unanchorable suggested replacement into 
   assert.equal(out.summary_comment_id, f.state.comments[0].id);
   // The check run is still blocking (one actionable finding) but carries no annotation for the unverified position.
   assert.equal(f.state.runs.length, 1);
-  assert.equal(f.state.runs[0].conclusion, 'failure');
+  assert.equal(f.state.runs[0].conclusion, 'action_required');
   assert.equal((f.state.runs[0].output.annotations || []).length, 0);
 });
 

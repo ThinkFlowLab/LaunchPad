@@ -23,6 +23,8 @@ function settingsForm(title, nodes, save, { editable = true, caption = '保存',
       const control = form.elements[name]; if (!control) continue;
       if (control.type === 'checkbox') control.checked = value; else control.value = value;
     }
+    // Restoring a radio group fires no change event, so its segmented control redraws the chosen segment here.
+    for (const ladder of form.querySelectorAll('[data-ladder]')) ladder.sync?.();
     const update = () => { draftNotice.textContent = Object.keys(draft).length ? '有未保存的更改' : ''; };
     form.addEventListener('input', event => {
       const control = event.target; if (!control.name) return;

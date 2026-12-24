@@ -656,17 +656,15 @@ function projectToolsCard(canConfigure) {
       fileInput.name = 'tool_file';
       fileInput.dataset.testid = 'project-tools-file';
 
-      const modeSelect = document.createElement('select');
-      modeSelect.name = 'tool_mode';
-      modeSelect.dataset.testid = 'project-tools-mode';
-      modeSelect.add(new Option('增量合并（保留未改动文件，覆盖同名文件）', 'merge'));
-      modeSelect.add(new Option('整卷替换（清空旧文件并发布新快照）', 'replace'));
+      const modeSelect = segmentedField('发布模式', [
+        ['merge', '增量合并', '保留未改动的文件，覆盖同名文件。'],
+        ['replace', '整卷替换', '清空旧文件，发布新快照。'],
+      ], { name: 'tool_mode', testId: 'project-tools-mode' });
 
-      const kindSelect = document.createElement('select');
-      kindSelect.name = 'tool_kind';
-      kindSelect.dataset.testid = 'project-tools-kind';
-      kindSelect.add(new Option('单文件上传', 'file'));
-      kindSelect.add(new Option('压缩包安全解压（.tar.gz / .tgz / .zip）', 'archive'));
+      const kindSelect = segmentedField('处理方式', [
+        ['file', '单文件上传'],
+        ['archive', '压缩包解压', '安全解压 .tar.gz / .tgz / .zip。'],
+      ], { name: 'tool_kind', testId: 'project-tools-kind' });
 
       const targetPathInput = input('tool_target_path', '', {
         placeholder: '例如 bin/my-cli（留空默认使用原文件名）',
@@ -733,7 +731,7 @@ function projectToolsCard(canConfigure) {
       }
 
       const grid = element('div', '', 'field-grid');
-      grid.append(field('选择文件或压缩包（流式直传，支持大包）', fileInput), field('发布模式', modeSelect), field('处理方式', kindSelect), targetPathWrap);
+      grid.append(field('选择文件或压缩包（流式直传，支持大包）', fileInput), modeSelect, kindSelect, targetPathWrap);
       formEl.append(element('h4', '上传与发布'), grid, execWrap, field('变更说明（可选）', noteInput), note('上传过程自动阻止路径穿越、符号链接逃逸、敏感凭据文件（如 .env / *.pem / *.key / id_rsa）与已登记密钥明文。'), actionsRow);
 
       formEl.addEventListener('submit', async event => {
@@ -927,12 +925,12 @@ function cliConfigCard(canConfigure) {
 
   const fileDefs = {
     claude_code: [
-      ['settings.json', '.claude/settings.json（模型与基础配置）'],
-      ['.credentials.json', '.claude/.credentials.json（认证凭据）'],
+      ['settings.json', '.claude/settings.json', '模型与基础配置。'],
+      ['.credentials.json', '.claude/.credentials.json', '认证凭据。'],
     ],
     codex: [
-      ['config.toml', '.codex/config.toml（模型与提供方配置）'],
-      ['auth.json', '.codex/auth.json（认证凭据）'],
+      ['config.toml', '.codex/config.toml', '模型与提供方配置。'],
+      ['auth.json', '.codex/auth.json', '认证凭据。'],
     ],
   };
 
@@ -998,14 +996,9 @@ function cliConfigCard(canConfigure) {
   };
 
   if (canConfigure) {
-    const cliSelect = document.createElement('select'); cliSelect.name = 'cli_config_cli';
-    for (const [val, label] of [['claude_code', 'Claude Code'], ['codex', 'Codex']]) cliSelect.add(new Option(label, val));
-    const fileSelect = document.createElement('select'); fileSelect.name = 'cli_config_file';
-    const syncFiles = () => {
-      fileSelect.replaceChildren();
-      for (const [val, label] of fileDefs[cliSelect.value] || []) fileSelect.add(new Option(label, val));
-    };
-    cliSelect.addEventListener('change', syncFiles); syncFiles();
+    const cliSelect = segmentedField('CLI', [['claude_code', 'Claude Code'], ['codex', 'Codex']], { name: 'cli_config_cli' });
+    const fileSelect = segmentedField('目标文件', fileDefs[cliSelect.value], { name: 'cli_config_file' });
+    cliSelect.addEventListener('change', () => fileSelect.setOptions(segmentedOptions(fileDefs[cliSelect.value])));
     const contentBox = textarea('cli_config_content', '', {
       rows: 6,
       spellcheck: false,
@@ -1035,7 +1028,7 @@ function cliConfigCard(canConfigure) {
       }
     });
     const editor = element('div', '', 'cli-config-editor');
-    editor.append(field('CLI', cliSelect), field('目标文件', fileSelect), field('文件内容（只写不回显）', contentBox), writeBtn);
+    editor.append(cliSelect, fileSelect, field('文件内容（只写不回显）', contentBox), writeBtn);
     setEditorAvailability = available => { writeBtn.disabled = !available; contentBox.disabled = !available; };
     setEditorAvailability(false);
     section.append(editor);

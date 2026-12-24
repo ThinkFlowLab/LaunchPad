@@ -99,6 +99,10 @@ function channelSelect(form, caption, name, values, value) {
   if (value !== undefined) control.value = value;
   form.append(field(caption, control)); return control;
 }
+// The same for a few fixed choices: [value, title, detail].
+function channelSegments(form, caption, name, choices, value) {
+  const control = segmentedField(caption, choices, { name, value }); form.append(control); return control;
+}
 async function channelDiagnostics(c, panel) {
   const [{ operations }, { deliveries }] = await Promise.all([api('/api/channels/connectors/' + c.id + '/events'), api('/api/channels/connectors/' + c.id + '/outbox')]);
   const view = typeof settingsCard === 'function' ? settingsCard('连接健康与收发记录') : card('连接健康与收发记录');

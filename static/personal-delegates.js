@@ -897,23 +897,16 @@ async function renderPersonalDelegatesPage(panel, current) {
     nameInput.value = existing?.name || '';
     nameField.append(nameInput);
 
-    const modeField = element('label', '', 'pd-field');
-    modeField.append(element('span', '运行模式'));
-    const modeSelect = element('select');
-    for (const [val, txt] of [['shadow', 'Shadow（试跑，只私聊不写 GitHub）'], ['active', 'Active（满足五重护栏后代签执行）']]) {
-      const o = element('option', txt); o.value = val; modeSelect.append(o);
-    }
-    modeSelect.value = existing?.mode || 'shadow';
-    modeField.append(modeSelect);
+    const modeSelect = segmentedField('运行模式', [
+      ['shadow', 'Shadow', '试跑：只私聊，不写 GitHub。'],
+      ['active', 'Active', '满足五重护栏后代签执行。'],
+    ], { name: 'pd_mode', value: existing?.mode || 'shadow' });
 
-    const notifyField = element('label', '', 'pd-field');
-    notifyField.append(element('span', '飞书私聊通知'));
-    const notifySelect = element('select');
-    for (const [val, txt] of [['escalations_only', '仅试跑 / 转人工 / 缺授权提醒'], ['always', '每次执行都发回执'], ['silent', '静默（不发私聊）']]) {
-      const o = element('option', txt); o.value = val; notifySelect.append(o);
-    }
-    notifySelect.value = existing?.notify_mode || 'escalations_only';
-    notifyField.append(notifySelect);
+    const notifySelect = segmentedField('飞书私聊通知', [
+      ['escalations_only', '仅需要关注时', '试跑、转人工或缺授权时提醒。'],
+      ['always', '每次执行', '每次执行都发回执。'],
+      ['silent', '静默', '不发私聊。'],
+    ], { name: 'pd_notify_mode', value: existing?.notify_mode || 'escalations_only' });
 
     const modelField = element('label', '', 'pd-field');
     modelField.append(element('span', '模型覆写（可选）'));
@@ -947,7 +940,7 @@ async function renderPersonalDelegatesPage(panel, current) {
     maxLinesInput.value = existing?.max_changed_lines != null ? String(existing.max_changed_lines) : '';
     maxLinesField.append(maxLinesInput);
 
-    basicGrid.append(nameField, modeField, notifyField, modelField, quotaField, maxLinesField);
+    basicGrid.append(nameField, modeSelect, notifySelect, modelField, quotaField, maxLinesField);
 
     const enabledLabel = element('label', '', 'pd-check-item');
     const enabledCheck = element('input');

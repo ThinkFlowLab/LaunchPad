@@ -73,7 +73,7 @@ async function channelSchedules(chatId, options = {}) {
       prompt.placeholder = '例如：汇总我可读的所有项目中过去 24 小时失败的任务和 CI，按项目分条列出；如果都没有异常，简短告知一切正常。';
       form.append(field('任务提示词', prompt));
       const zone = channelField(form, '时区', 'schedule_zone_' + chatId, 'Asia/Shanghai');
-      const kind = channelSelect(form, '触发方式', 'schedule_kind_' + chatId, [['cron', 'Cron 表达式'], ['interval', '固定间隔'], ['once', '一次性定时']]);
+      const kind = channelSegments(form, '触发方式', 'schedule_kind_' + chatId, [['cron', 'Cron 表达式'], ['interval', '固定间隔'], ['once', '一次性定时']]);
       const cron = channelField(form, 'Cron 表达式（分 时 日 月 周）', 'schedule_cron_' + chatId, '0 9 * * *');
       const minutes = channelField(form, '间隔分钟数', 'schedule_minutes_' + chatId, '60', 'number'); minutes.min = '5';
       const runAt = channelField(form, '触发时间（按上方时区）', 'schedule_run_at_' + chatId, '', 'datetime-local');

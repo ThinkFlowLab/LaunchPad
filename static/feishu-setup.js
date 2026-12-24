@@ -12,6 +12,8 @@ const feishuOwner = c => {
   if (owners.length === 1) return `组织 ${owners[0].name} 的应用${c.creator ? ' · 创建人 ' + c.creator : ''}`;
   return `指定组织（${owners.map(o => o.name).join('、')}）的应用${c.creator ? ' · 创建人 ' + c.creator : ''}`;
 };
+const feishuApplicationTypes = [['enterprise', '企业自建'], ['saas', 'SaaS / 商店应用']];
+const feishuTransports = [['websocket', 'SDK 长连接', '仅企业自建应用，无需公网事件地址。'], ['http', 'HTTP 事件回调', '需要公网 HTTPS 地址。']];
 const feishuTransportText = c => c.application_type === 'saas' ? 'SaaS / 商店应用 · HTTP 回调' : c.transport === 'http' ? '企业自建 · HTTP 回调' : '企业自建 · SDK 长连接';
 
 function feishuBadge(text, variant = '') {
@@ -66,10 +68,10 @@ function buildSuperAdminFeishuScopeControl(form, organizations, { initialTenants
   const initial = [...new Set(initialTenants.filter(Boolean))].sort();
   const baseline = existingTenants === null ? null : [...new Set(existingTenants.filter(Boolean))].sort();
 
-  const modeOptions = [['', '全平台共用（所有用户可见）']];
-  if (orgList.length) modeOptions.push(['orgs', '指定组织（可多选白名单）']);
+  const modeOptions = [['', '全平台共用', '所有用户可见。']];
+  if (orgList.length) modeOptions.push(['orgs', '指定组织', '可多选的组织白名单。']);
   const initialMode = initial.length && orgList.length ? 'orgs' : '';
-  const modeSelect = channelSelect(form, '应用所属', 'owner_scope_mode', modeOptions, initialMode);
+  const modeSelect = channelSegments(form, '应用所属', 'owner_scope_mode', modeOptions, initialMode);
 
   const picker = element('fieldset', '', 'role-choices feishu-org-scope-picker');
   picker.dataset.testid = 'feishu-org-scope-picker';
@@ -454,8 +456,8 @@ async function renderFeishuDetail(panel, data, c, request, { openGuide = false, 
   const appInput = channelField(form, 'App ID', 'app_id', c.app_id); appInput.readOnly = true; appInput.required = true;
   let appTypeSelect = null, transportSelect = null;
   if (data.platform) {
-    appTypeSelect = channelSelect(form, '应用类型', 'application_type', [['enterprise', '企业自建'], ['saas', 'SaaS / 商店应用']], c.application_type);
-    transportSelect = channelSelect(form, '事件接收方式', 'transport', [['websocket', '企业自建 SDK 长连接（无需公网事件地址）'], ['http', 'HTTP 事件回调']], c.transport);
+    appTypeSelect = channelSegments(form, '应用类型', 'application_type', feishuApplicationTypes, c.application_type);
+    transportSelect = channelSegments(form, '事件接收方式', 'transport', feishuTransports, c.transport);
   }
   const secret = channelField(form, 'App Secret（留空保留）', 'app_secret', '', 'password');
   const httpFields = element('div', '', 'project-form');
@@ -467,8 +469,9 @@ async function renderFeishuDetail(panel, data, c, request, { openGuide = false, 
   const currentTransport = () => transportSelect ? transportSelect.value : c.transport;
   const syncEditMode = () => {
     if (appTypeSelect && transportSelect) {
-      transportSelect.options[0].disabled = appTypeSelect.value === 'saas';
+      transportSelect.controls.get('websocket').disabled = appTypeSelect.value === 'saas';
       if (appTypeSelect.value === 'saas') transportSelect.value = 'http';
+      transportSelect.sync();
     }
     const isHttp = currentTransport() === 'http';
     httpFields.hidden = !isHttp;
@@ -630,11 +633,11 @@ async function renderFeishuWizard(panel, data, id, step, request) {
       const defaultOwner = owners.some(([value]) => value === savedDraft.owner) ? savedDraft.owner : owners[0]?.[0];
       orgOwnerSelect = channelSelect(form, '应用所属', 'owner_tenant', owners, defaultOwner);
     }
-    const application = channelSelect(form, '应用类型', 'application_type', [['enterprise', '企业自建'], ['saas', 'SaaS / 商店应用']], initialType);
-    const transport = channelSelect(form, '事件接收方式', 'transport', [['websocket', '企业自建 SDK 长连接（无需公网事件地址）'], ['http', 'HTTP 事件回调']], initialTransport);
+    const application = channelSegments(form, '应用类型', 'application_type', feishuApplicationTypes, initialType);
+    const transport = channelSegments(form, '事件接收方式', 'transport', feishuTransports, initialTransport);
     if (!data.platform) {
       application.value = 'enterprise'; transport.value = 'websocket';
-      application.options[1].disabled = true; transport.options[1].disabled = true;
+      application.controls.get('saas').disabled = true; application.sync();
       form.append(note('组织的应用只能是企业自建应用，并通过 SDK 长连接接收事件；HTTP 回调和商店应用只能由超级管理员配置。'));
     }
     form.append(
@@ -698,9 +701,10 @@ async function renderFeishuWizard(panel, data, id, step, request) {
     form.append(message, saveBtn);
 
     const sync = () => {
-      transport.options[0].disabled = application.value === 'saas';
+      transport.controls.get('websocket').disabled = application.value === 'saas';
+      transport.controls.get('http').disabled = !data.platform;
       if (application.value === 'saas') transport.value = 'http';
-      if (!data.platform) transport.options[1].disabled = true;
+      transport.sync();
       writeFeishuDraft({
         owner: orgOwnerSelect ? orgOwnerSelect.value : '',
         owner_mode: superScope ? superScope.modeSelect.value : '',

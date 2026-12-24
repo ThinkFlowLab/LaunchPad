@@ -24,7 +24,7 @@ function modelFields(repositoryId) {
       return [...listOutcome(value).slice(0, 1), note('可以在「从上游列表选用」中选择，也可以在「模型名」里直接填写列表外的名字。')];
     }, missing([[url, '接口 URL'], [key, 'API Key']])),
     probeButton('测试模型', result, () => api('/api/models/test', 'POST', { ...target(), model_name: name.value.trim() }), testOutcome, missing([[url, '接口 URL'], [key, 'API Key'], [name, '模型名']])));
-  return [field('供应商名称', provider), field('接口 URL', url), note(modelUrlRule), field('接口协议', protocol), protocolHint, preview, field('API Key', key), field('模型名', name), pick, actions, result];
+  return [field('供应商名称', provider), field('接口 URL', url), note(modelUrlRule), protocol, protocolHint, preview, field('API Key', key), field('模型名', name), pick, actions, result];
 }
 
 // #1078: this row is a live region, and a reader announces any child-node change inside it — including the same words

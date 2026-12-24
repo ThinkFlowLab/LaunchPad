@@ -1461,7 +1461,7 @@ button.danger{background:#a02b31;border-color:#a02b31;color:#fff}
 .secret-inline-editor{padding:var(--space-4);border:1px solid var(--color-border);border-radius:var(--radius-2);background:var(--color-surface-alt)}
 .secret-inline-editor h4{margin:0;font-size:var(--font-size-2)}
 .secret-draft-rows{display:grid;gap:var(--space-3);min-width:0}
-.secret-draft-row{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,.8fr) minmax(0,1.3fr) minmax(0,1fr) auto;gap:var(--space-2);align-items:end;padding:var(--space-3);border:1px solid var(--color-border);border-radius:var(--radius-2);background:var(--color-surface-alt);min-width:0}
+.secret-draft-row{display:grid;grid-template-columns:minmax(0,1.1fr) auto minmax(0,1.3fr) minmax(0,1fr) auto;gap:var(--space-2);align-items:end;padding:var(--space-3);border:1px solid var(--color-border);border-radius:var(--radius-2);background:var(--color-surface-alt);min-width:0}
 .secret-draft-row .field{margin:0;min-width:0}
 .secret-value-input-group{display:flex;align-items:stretch;gap:var(--space-2);min-width:0;width:100%}
 .secret-value-input-group input{flex:1 1 auto;min-width:0}
@@ -1804,6 +1804,14 @@ fieldset:disabled .automation-ladder-step:not(:first-child):not(.is-current):hov
 .automation-ladder-tip-disabled[hidden]{display:none}
 .automation-ladder-summary{margin:0;font-size:var(--font-size-1);line-height:1.5;color:var(--color-text-muted);overflow-wrap:anywhere;max-width:100%}
 .automation-ladder-summary[hidden]{display:none}
+/* Ordinary settings (segmentedField): labelled like the inputs beside it, and long titles wrap inside their segment. */
+fieldset.segmented-field.automation-ladder{display:flex;gap:5px;margin:0;border:0;padding:0}
+fieldset.segmented-field.automation-ladder[hidden]{display:none}
+.segmented-field>.automation-ladder-legend{margin:0 0 5px;font-weight:inherit;color:var(--color-text-muted)}
+.segmented-field .automation-ladder-title{white-space:normal;overflow-wrap:normal;text-align:center}
+/* A narrow segment wraps between words and keeps room for its longest one. */
+.segmented-field :is(.automation-ladder-step,.automation-ladder-card){min-width:min-content}
+.segmented-wide,.dwr-weekday,.board-ext-webhook-event{grid-column:1/-1}
 /* Compact variant for modals, role permissions, trusted org cards, and approval drawers. */
 :where(.automation-ladder-compact) .automation-ladder-card{min-height:28px;padding:4px 10px;gap:5px}
 :where(.automation-ladder-compact) .automation-ladder-icon{width:15px;height:15px}

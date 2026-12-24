@@ -590,27 +590,13 @@ function renderEventTriggerEditor(panel, ctx) {
       concIn.max = '10';
       concIn.value = String(editing.concurrency);
 
-      const overlapSel = document.createElement('select');
-      for (const [val, text] of [['skip', '跳过重叠事件（skip）'], ['queue', '继续入队排队（queue）']]) {
-        const opt = document.createElement('option');
-        opt.value = val;
-        opt.textContent = text;
-        overlapSel.append(opt);
-      }
-      overlapSel.value = editing.overlap_policy;
+      const overlapSel = segmentedField('并发重叠策略', [['skip', '跳过重叠事件（skip）'], ['queue', '继续入队排队（queue）']],
+        { name: 'trigger_overlap_policy', value: editing.overlap_policy });
 
-      const targetModeSel = document.createElement('select');
-      targetModeSel.setAttribute('aria-label', '任务目标模式');
-      for (const [val, text] of [
-        ['branch', '按分支检出（默认）'],
-        ['pull_request', '透传关联 PR（用于 CI 完成后触发 PR 检视）'],
-      ]) {
-        const opt = document.createElement('option');
-        opt.value = val;
-        opt.textContent = text;
-        targetModeSel.append(opt);
-      }
-      targetModeSel.value = editing.target_mode;
+      const targetModeSel = segmentedField('任务目标模式', [
+        ['branch', '按分支检出', '默认。检出触发分支或下方填写的分支。'],
+        ['pull_request', '透传关联 PR', '用于 CI 完成后触发 PR 检视。'],
+      ], { name: 'trigger_target_mode', value: editing.target_mode });
 
       const targetBranchIn = document.createElement('input');
       targetBranchIn.value = editing.target_branch;
@@ -683,7 +669,7 @@ function renderEventTriggerEditor(panel, ctx) {
       eventPreflightWarn.setAttribute('data-testid', 'event-trigger-form-webhook-warning');
       eventPreflightWarn.hidden = true;
 
-      const targetModeRow = wrap('任务目标模式', targetModeSel);
+      const targetModeRow = targetModeSel;
       const targetBranchRow = wrap('任务检出分支', targetBranchIn);
 
       const syncVisibility = () => {
@@ -783,7 +769,7 @@ function renderEventTriggerEditor(panel, ctx) {
           wrap('冷却时间（毫秒）', cooldownIn),
           wrap('每日最多触发次数', budgetIn),
           wrap('单规则最大并发任务数', concIn),
-          wrap('并发重叠策略', overlapSel)),
+          overlapSel),
         targetModeRow,
         targetBranchRow,
         wrap('AI 分析任务指令', instIn),

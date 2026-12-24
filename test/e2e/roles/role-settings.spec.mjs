@@ -7,6 +7,7 @@ import { openRoleAdvanced, goRolePage, openRoleFormAdvanced } from '../helpers/o
 import { consoleSave, compareWithServer, confirmDiscard, consoleSaveStatus } from '../helpers/console-save.mjs';
 import { rmSync } from 'node:fs';
 import { RuleService } from '../../../dist/rules/service.js';
+import { choose, expectChosen, segments } from '../helpers/segments.mjs';
 
 test('角色概览和详情通过表单保存模型、提示词、预算、技能和阶段，保留草稿并拒绝过期保存', async ({ page }) => {
   test.setTimeout(90000);
@@ -45,9 +46,9 @@ test('角色概览和详情通过表单保存模型、提示词、预算、技�
     await expect(page.getByLabel('输出结果', { exact: true })).toHaveCount(0);
     await expect(page.getByLabel('模型 API', { exact: true })).toHaveCount(0);
     await expect(page.getByLabel('模型支持工具调用', { exact: true })).toHaveCount(0);
-    await page.getByLabel('dev 项目任务与协作权限', { exact: true }).selectOption('write');
-    await page.getByLabel('dev 指派其他角色权限', { exact: true }).selectOption('deny');
-    await page.getByLabel('预算方式', { exact: true }).selectOption('custom');
+    await choose(segments(page, 'dev 项目任务与协作权限'), 'write');
+    await choose(segments(page, 'dev 指派其他角色权限'), 'deny');
+    await choose(segments(page, '预算方式'), 'custom');
     await expect(page.getByText('留空项沿用任务与模型默认上限', { exact: false })).toBeVisible();
     await page.getByLabel('单次运行最多模型轮数', { exact: true }).fill('200');
     await page.getByLabel('单次输出最多 token', { exact: true }).fill('32768');
@@ -66,12 +67,12 @@ test('角色概览和详情通过表单保存模型、提示词、预算、技�
     expect(dev.capability_policy_ref).toBeUndefined();
     expect(dev.budget_policy_ref).toMatchObject({ id: 'bounded', max_turns: 200, max_output_tokens: 32768 });
     await openRoleFormAdvanced(page);
-    await expect(page.getByLabel('预算方式', { exact: true })).toHaveValue('custom');
+    await expectChosen(segments(page, '预算方式'), 'custom');
     await expect(page.locator('input[name=max_cost]')).toHaveCount(0);
     await expect(page.getByText('任务累计金额上限（留空不设置）', { exact: true })).toHaveCount(0);
     for (const width of [1440, 390]) {
       await page.setViewportSize({ width, height: 1000 });
-      await page.getByLabel('预算方式', { exact: true }).scrollIntoViewIfNeeded();
+      await segments(page, '预算方式').scrollIntoViewIfNeeded();
       await expect(page.getByLabel('单次运行最多模型轮数', { exact: true })).toHaveValue('200');
       await expect(page.getByLabel('单次输出最多 token', { exact: true })).toHaveValue('32768');
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
@@ -103,8 +104,8 @@ test('角色概览和详情通过表单保存模型、提示词、预算、技�
     await expect(page.getByRole('alert').filter({ hasText: '角色配置已被别人修改' })).toBeVisible();
     await expect(page.getByLabel('职责', { exact: true })).toHaveValue('保留这份未保存的职责。');
     await page.setViewportSize({ width: 390, height: 844 });
-    await expect(page.getByLabel('dev 项目任务与协作权限', { exact: true })).toHaveValue('write');
-    await expect(page.getByLabel('dev 指派其他角色权限', { exact: true })).toHaveValue('deny');
+    await expectChosen(segments(page, 'dev 项目任务与协作权限'), 'write');
+    await expectChosen(segments(page, 'dev 指派其他角色权限'), 'deny');
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     await goRolePage(page);
     await expect(page.getByRole('table', { name: '角色解析结果' })).toBeVisible();
@@ -128,7 +129,7 @@ test('新增角色、删除内置角色并重载，只有 Manager 和 QA 两个�
     await (await promptEditor(page, '角色提示词')).fill('检查输入边界并记录证据。');
     await openRoleFormAdvanced(page);
     await page.getByLabel('security Agent 后端', { exact: true }).selectOption('icode');
-    await page.getByLabel('security 项目任务与协作权限', { exact: true }).selectOption('read');
+    await choose(segments(page, 'security 项目任务与协作权限'), 'read');
     await consoleSave(page).click();
     // The first save leaves the defaults (#1068).
     await expect(page.locator('.flash')).toHaveText('角色配置已保存为自定义配置，不再跟随内置默认。新任务使用新配置；收回权限会阻止后续调用');
@@ -151,7 +152,7 @@ test('新增角色、删除内置角色并重载，只有 Manager 和 QA 两个�
     await page.getByTestId('role-list-security').click();
     await expect(page.getByLabel('角色提示词', { exact: true })).toHaveValue('检查输入边界并记录证据。');
     await openRoleFormAdvanced(page);
-    await expect(page.getByLabel('security 项目任务与协作权限', { exact: true })).toHaveValue('read');
+    await expectChosen(segments(page, 'security 项目任务与协作权限'), 'read');
     await page.getByRole('button', { name: '删除这个角色', exact: true }).click();
     await page.getByRole('dialog').getByRole('button', { name: '删除角色', exact: true }).click();
     await consoleSave(page).click();
@@ -178,8 +179,8 @@ test('旧权限明确显示原动作，保存其他字段保留授权，选择�
     await expect(page.getByTestId('role-form')).toBeVisible();
     await openRoleFormAdvanced(page);
     await expect(page.getByLabel('dev 使用虚拟电脑权限',{exact:true})).toHaveCount(0);
-    const issues=page.getByLabel('dev Issue权限',{exact:true});
-    await expect(issues).toHaveValue('custom');
+    const issues=segments(page,'dev Issue权限');
+    await expectChosen(issues,'custom');
     await expect(page.locator('.role-permissions')).toContainText('旧配置保留的能力：创建');
     const [unchanged]=await h.store.pg.sql`SELECT config FROM role_config_heads WHERE repository_id='101'`;
     expect(unchanged.config).toBe(raw);
@@ -191,7 +192,7 @@ test('旧权限明确显示原动作，保存其他字段保留授权，选择�
     // Revision 2 can be readable while the save response is still replacing the form.
     await expect(consoleSaveStatus(page)).toHaveText('已保存');
     await openRoleFormAdvanced(page);
-    await issues.selectOption('read');
+    await choose(issues,'read');
     await consoleSave(page).click();
     await expect.poll(async()=>(await admin('/api/repositories/101/roles')).value.configuration.revision).toBe(3);
     saved=(await admin('/api/repositories/101/roles')).value.configuration.roles.find(r=>r.role_id==='dev').permissions;
@@ -212,7 +213,7 @@ test('GitHub 写入是一个档位：Manager 默认可合并，其他内置角�
     await expect(tier.getByLabel('可合并', { exact: true })).toBeChecked();
     await expect(tier.locator('.automation-ladder-title')).toHaveText(['只读', '可评论', '可提 Issue', '可开 PR', '可合并']);
     for (const label of ['Issue', 'Pull Request', 'Contents', 'Actions'])
-      await expect(page.getByLabel('manager ' + label + '权限', { exact: true })).toHaveValue('write');
+      await expectChosen(segments(page, 'manager ' + label + '权限'), 'write');
     await expect(box).toContainText('这个角色的档位是按旧的逐项读写推算的');
     await expect(box).toContainText('查看工作流运行、job、日志并下载构建产物到任务工作区。');
     await expect(box).toContainText('默认仅 Manager 可写');
@@ -264,7 +265,7 @@ test('GitHub 写入是一个档位：Manager 默认可合并，其他内置角�
     await openRoleFormAdvanced(page);
     await expect(page.getByRole('group', { name: 'dev GitHub 写入', exact: true }).getByLabel('只读', { exact: true })).toBeChecked();
     for (const label of ['Issue', 'Pull Request', 'Contents', 'Actions', 'Checks', 'Commit Status'])
-      await expect(page.getByLabel('dev ' + label + '权限', { exact: true })).toHaveValue('read');
+      await expectChosen(segments(page, 'dev ' + label + '权限'), 'read');
   } finally { await h.stop(); }
 });
 

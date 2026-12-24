@@ -199,7 +199,7 @@ test('event triggers UI supports pull_request target_mode, review write, and ski
     nodes.find(e => e.tagName === 'BUTTON' && e.textContent === '编辑').click();
     const formNodes = all(host);
     const form = formNodes.find(e => e.tagName === 'FORM');
-    const modeSel = formNodes.find(e => e.tagName === 'SELECT' && e.getAttribute('aria-label') === '任务目标模式');
+    const modeSel = formNodes.find(e => e.dataset?.ladder === 'trigger_target_mode');
     const modeValue = modeSel.value;
     form.onsubmit({ preventDefault() {} });
     return { modeValue, savedCommand };

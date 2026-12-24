@@ -1,4 +1,5 @@
 import { expect } from '@playwright/test';
+import { segments } from './segments.mjs';
 
 async function openFold(page, testid) {
   const fold = page.getByTestId(testid);
@@ -14,7 +15,7 @@ export async function openScheduleTimeRules(page) {
 
 export async function openScheduleIdentity(page) {
   await openFold(page, 'schedule-identity-fold');
-  await expect(page.getByLabel('执行身份类型', { exact: true })).toBeVisible();
+  await expect(segments(page, '执行身份类型')).toBeVisible();
 }
 
 export async function openScheduleAdvanced(page) {

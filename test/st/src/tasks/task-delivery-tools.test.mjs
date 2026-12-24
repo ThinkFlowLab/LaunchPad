@@ -440,7 +440,7 @@ test('the QA gate before a PR is on by default, shown with the policy, decoupled
   assert.equal(await pullRequestQaRequired(s, 'r'), true);
   assert.deepEqual((await policyView(s, copyGet(s, "SELECT * FROM policies WHERE repository_id='r'"), 'r')).delivery_gates, {
     pull_request_qa: true,
-    review_check_blocking_conclusion: 'failure',
+    review_check_blocking_conclusion: 'action_required',
     review_check_fail_closed: true,
     review_request_changes_on_veto: false,
   });
@@ -452,12 +452,18 @@ test('the QA gate before a PR is on by default, shown with the policy, decoupled
   assert.equal(await pullRequestQaRequired(s, 'r'), true);
   assert.deepEqual((await policyView(s, copyGet(s, "SELECT * FROM policies WHERE repository_id='r'"), 'r')).delivery_gates, {
     pull_request_qa: true,
-    review_check_blocking_conclusion: 'failure',
+    review_check_blocking_conclusion: 'action_required',
     review_check_fail_closed: true,
     review_request_changes_on_veto: false,
   });
   await setDeliveryGates(s, 'r', { pull_request_qa: false }, 'operator');
   assert.equal(await pullRequestQaRequired(s, 'r'), false);
+  // Saving another gate does not write the default conclusion down, and an explicitly saved red X survives such a save.
+  assert.equal('review_check_blocking_conclusion' in JSON.parse(String(copyGet(s, "SELECT delivery_gates FROM policies WHERE repository_id='r'").delivery_gates)), false);
+  await setDeliveryGates(s, 'r', { review_check_blocking_conclusion: 'failure' }, 'operator');
+  await setDeliveryGates(s, 'r', { review_check_fail_closed: true }, 'operator');
+  assert.equal((await policyView(s, copyGet(s, "SELECT * FROM policies WHERE repository_id='r'"), 'r')).delivery_gates.review_check_blocking_conclusion, 'failure');
+  await setDeliveryGates(s, 'r', { review_check_blocking_conclusion: 'action_required' }, 'operator');
   assert.equal('plan_first_mode' in JSON.parse(String(copyGet(s, "SELECT delivery_gates FROM policies WHERE repository_id='r'").delivery_gates)), false);
   // Decoupled from retired policies.test_command: turning the gate off takes effect immediately without requiring any test_command.
   assert.equal(await pullRequestQaRequired(s, 'r'), false);
@@ -467,7 +473,7 @@ test('the QA gate before a PR is on by default, shown with the policy, decoupled
   assert.equal(view.test_command, undefined);
   assert.deepEqual(view.delivery_gates, {
     pull_request_qa: false,
-    review_check_blocking_conclusion: 'failure',
+    review_check_blocking_conclusion: 'action_required',
     review_check_fail_closed: true,
     review_request_changes_on_veto: false,
   });

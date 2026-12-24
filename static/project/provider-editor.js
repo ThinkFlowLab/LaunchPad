@@ -55,7 +55,7 @@ function providerEditor(group, repositoryId, after) {
   filter.addEventListener('keydown',event=>{if(event.key==='Enter'&&!event.isComposing){event.preventDefault();draw();}});
   manual.addEventListener('keydown',event=>{if(event.key==='Enter'&&!event.isComposing){event.preventDefault();addManual.click();}});
   const manualRow=element('div','','actions provider-manual');manualRow.append(field('手动模型名',manual),addManual);
-  fields.append(field('名称',name),field('接口 URL',url),field('接口协议',protocol),protocolHint,field(editing?'API Key（留空保持不变）':'API Key',key),
+  fields.append(field('名称',name),field('接口 URL',url),protocol,protocolHint,field(editing?'API Key（留空保持不变）':'API Key',key),
     note(editing?`修改 URL 或填写新 Key 将应用于本供应商的 ${group.length} 个模型。留空则保留各模型现有 Key，页面不会回显。`:'填写连接信息，获取模型列表或手动添加至少一个模型后保存。Key 加密保存，不会回显。'),endpointDetail);
   if(editing)fields.append(element('h3','已配置模型'),note([...existing].join('、')),note(group.some(model=>model.key_configured)?'Key 已保存；如需更换，在上方填写新 Key。':'Key 已撤销；填写新 Key 后才能调用模型。'));
   fields.append(element('h3',editing?'添加模型':'选择模型'),fetchModels,result,filter,choices,manualRow,selectedLabel,picked);
@@ -157,7 +157,5 @@ function watchEndpoint(url, preview, changed = () => {}, chosen = () => 'auto', 
 }
 // The interface of a provider form: "auto" or one manual interface.
 function interfaceSelect(value = 'auto') {
-  const select = document.createElement('select'); select.name = 'interface_type';
-  for (const [id, caption] of [['auto', '自动（按模型推断）'], ...Object.entries(interfaceNames)]) select.add(new Option(caption, id));
-  select.value = value; return select;
+  return segmentedField('接口协议', [['auto', '自动推断'], ...Object.entries(interfaceNames)], { name: 'interface_type', value });
 }

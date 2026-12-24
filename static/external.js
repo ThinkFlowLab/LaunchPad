@@ -33,7 +33,7 @@ function externalPermissionWarnings(client){
 const externalIssuedTokens='已签发的令牌在撤销或到期（最长 1 小时）之前保持原权限；需要立即生效时，请让执行端撤销旧令牌。';
 function externalPermissionFields(permissions=externalDefaultPermissions){
   const group=element('fieldset','','external-permissions');group.append(element('legend','GitHub 令牌权限'));
-  for(const [key,caption] of externalPermissionResources)group.append(externalField('permission_'+key,caption,['read','write'].includes(permissions?.[key])?permissions[key]:'none',externalPermissionLevels));
+  for(const [key,caption] of externalPermissionResources)group.append(segmentedField(caption,externalPermissionLevels,{name:'permission_'+key,value:['read','write'].includes(permissions?.[key])?permissions[key]:'none'}));
   group.append(element('p','上限为 GitHub App 安装授予的权限：安装缺少的权限会在客户端上标出，兑换时被拒绝。Contents 读写可以推送代码，需要项目权限上限至少为「可开 PR」。metadata: read 总会附带。','muted'));
   return group;
 }
@@ -199,12 +199,12 @@ $('external-form').onsubmit=async event=>{
 function editor(title,help,fields,save){externalEditorVersion++;$('external-title').textContent=title;$('external-help').textContent=help;$('external-fields').replaceChildren(...fields);$('external-error').textContent='';$('external-form').querySelector('[type=submit]').disabled=false;saveExternal=save;externalDialog.showModal();}
 function addClient(repositoryId){
   if(!repositoryId){error(new Error('请先登记有权使用的 GitHub App 仓库'));return;}
-  const name=externalField('name','客户端名称'),type=externalField('auth_type','身份认证','private_key_jwt',[['private_key_jwt','个人电脑 / 公钥签名'],['github_actions_oidc','GitHub Actions OIDC']]),permissions=externalPermissionFields();
+  const name=externalField('name','客户端名称'),type=segmentedField('身份认证',[['private_key_jwt','个人电脑 / 公钥签名'],['github_actions_oidc','GitHub Actions OIDC']],{name:'auth_type'}),permissions=externalPermissionFields();
   const key=publicKeyField(),keyHelp=externalKeyHelp();
   const trust=element('fieldset','');trust.hidden=true;trust.append(element('legend','受信任工作流'));
   const entries=[['audience','Audience'],['subject','Subject'],['repository','工作流仓库 owner/repo'],['repository_id','工作流仓库 ID'],['owner_id','工作流组织 ID'],['workflow_ref','Workflow ref'],['ref','分支 ref']];
   for(const [key,caption]of entries){const field=externalField('trust_'+key,caption,key==='ref'?'refs/heads/main':'');field.querySelector('input').disabled=true;trust.append(field);}
-  type.querySelector('select').onchange=event=>{trust.hidden=event.target.value!=='github_actions_oidc';trust.querySelectorAll('input').forEach(input=>input.disabled=trust.hidden);key.hidden=!trust.hidden;keyHelp.hidden=key.hidden;key.querySelector('textarea').disabled=key.hidden;$('external-help').textContent=trust.hidden?'在个人电脑生成密钥，只登记 RSA 公钥，私钥留在本机。授权限定为单仓库。':'GitHub Actions OIDC 使用受信任工作流身份，不登记个人电脑公钥。';};
+  type.onchange=()=>{trust.hidden=type.value!=='github_actions_oidc';trust.querySelectorAll('input').forEach(input=>input.disabled=trust.hidden);key.hidden=!trust.hidden;keyHelp.hidden=key.hidden;key.querySelector('textarea').disabled=key.hidden;$('external-help').textContent=trust.hidden?'在个人电脑生成密钥，只登记 RSA 公钥，私钥留在本机。授权限定为单仓库。':'GitHub Actions OIDC 使用受信任工作流身份，不登记个人电脑公钥。';};
   editor('新增客户端','在个人电脑生成密钥，只登记 RSA 公钥，私钥留在本机。授权限定为单仓库。',[name,type,keyHelp,key,trust,permissions],data=>{
     const body={name:data.name,auth_type:data.auth_type,permissions:externalPermissionValue(data)};if(data.auth_type==='github_actions_oidc')body.trust=Object.fromEntries(entries.map(([key])=>[key,data['trust_'+key]]));else body.public_key=publicKeyValue(data.public_key);return externalProjectApi(repositoryId,'/clients','POST',body);
   });

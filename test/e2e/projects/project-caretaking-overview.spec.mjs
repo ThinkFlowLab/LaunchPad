@@ -10,6 +10,7 @@ import {
   saveCaretakingSettings,
 } from '../../../dist/caretaking/index.js';
 import { copyGet } from '../../fixtures/identity-copies.mjs';
+import { expectChosen, segments } from '../helpers/segments.mjs';
 
 async function seedOverviewFixture(store, repoId) {
   const { goal: milestone } = await createCaretakingGoal(store, repoId, 'user:1', {
@@ -399,7 +400,7 @@ test('repository overview renders 6-dim SVG radar with unknown axis, supports go
     await page.getByRole('button', { name:'新建计划', exact:true }).click();
     await expect(page.getByTestId('schedule-templates')).toBeVisible();
     await page.getByRole('button', { name: '使用仓库概览看护模板', exact: true }).click();
-    await expect(page.getByLabel('执行模式', { exact: true })).toHaveValue('overview_caretaking');
+    await expectChosen(segments(page, '执行模式'), 'overview_caretaking');
     await expect(page.getByLabel('Cron（分 时 日 月 周）', { exact: true }).or(page.getByLabel('Cron 表达式', { exact: true }))).toHaveValue('0 2 * * *');
 
     // 7b. Brand-new repository (settings.revision === 0) can save target scores from UI without 400

@@ -23,9 +23,7 @@ function modelCapabilitiesEditor(model, after) {
   modal.id = 'model-capabilities'; title.id = 'model-capabilities-title'; modal.setAttribute('aria-labelledby', title.id);
   const effective = model.capabilities, match = effective?.catalog, manual = model.capabilities_override || {}, message = element('p', '', 'view-error');
   message.setAttribute('role', 'alert');
-  const mode = document.createElement('select'); mode.name = 'catalog_mode'; mode.setAttribute('aria-label','目录匹配');
-  for (const [value, text] of [['auto','自动匹配'],['manual','手动指定条目'],['disabled','取消目录匹配']]) mode.add(new Option(text,value));
-  mode.value = match?.mode || 'auto';
+  const mode = segmentedField('目录匹配', [['auto','自动匹配'],['manual','手动指定条目'],['disabled','取消匹配']], { name: 'catalog_mode', value: match?.mode || 'auto' });
   const search = input('catalog_search', '', { type:'search', placeholder:'按 provider/model 搜索目录' }), choices = document.createElement('select'); choices.name = 'catalog_ref'; choices.setAttribute('aria-label','目录条目');
   const currentRef = match?.selected_ref || match?.entry?.ref;
   if (currentRef) choices.add(new Option(currentRef,currentRef));
@@ -45,19 +43,16 @@ function modelCapabilitiesEditor(model, after) {
   const sync = () => { pick.hidden = searchField.hidden = results.hidden = mode.value !== 'manual'; choices.required = mode.value === 'manual'; };
   mode.addEventListener('change', () => {sync(); if(mode.value === 'manual') void query();});
   search.addEventListener('input', () => void query()); sync();
-  form.append(title, note(`当前：${match?.entry?.ref || ({ambiguous:'多个候选，请手动选择',disabled:'已取消匹配',unavailable:'目录不可用',missing:'指定条目已不存在'}[match?.state] || '未匹配')} · ${match?.fetched_at ? timeText(match.fetched_at) : '无快照'}`), field('目录匹配',mode), searchField,pick,results,
+  form.append(title, note(`当前：${match?.entry?.ref || ({ambiguous:'多个候选，请手动选择',disabled:'已取消匹配',unavailable:'目录不可用',missing:'指定条目已不存在'}[match?.state] || '未匹配')} · ${match?.fetched_at ? timeText(match.fetched_at) : '无快照'}`), mode, searchField,pick,results,
     note('留空的能力值继承目录；没有匹配时使用 128000 上下文、32768 最大输出、默认允许尝试图像输入（已知推理模型家族默认识别为推理模型，其余默认非推理模型）。保存只影响新请求，不改写历史。'));
   for (const [name, caption] of [['context_window','上下文窗口（token）'],['max_output_tokens','最大输出（token）']]) {
     const value = input(name, manual[name] ?? '', {type:'number',min:1,max:name === 'context_window'?32000000:16000000,step:1,placeholder:String(effective?.[name] ?? '')}); form.append(field(caption,value));
   }
-  const reasoning = document.createElement('select'); reasoning.name = 'reasoning'; reasoning.setAttribute('aria-label','推理能力');
-  for (const [value,text] of [['','继承目录 / 默认'],['true','推理模型'],['false','非推理模型']]) reasoning.add(new Option(text,value));
-  reasoning.value = typeof manual.reasoning === 'boolean' ? String(manual.reasoning) : '';
-  const imageInput = document.createElement('select'); imageInput.name = 'image_input'; imageInput.setAttribute('aria-label','图像输入');
-  for (const [value,text] of [['','继承目录 / 默认（未匹配时默认允许）'],['true','支持图像输入'],['false','不支持图像输入']]) imageInput.add(new Option(text,value));
-  imageInput.value = typeof manual.image_input === 'boolean' ? String(manual.image_input) : '';
+  const override = value => typeof value === 'boolean' ? String(value) : '';
+  const reasoning = segmentedField('推理能力', [['','继承目录 / 默认'],['true','推理模型'],['false','非推理模型']], { name: 'reasoning', value: override(manual.reasoning) });
+  const imageInput = segmentedField('图像输入', [['','继承目录 / 默认','目录没有匹配时默认允许。'],['true','支持'],['false','不支持']], { name: 'image_input', value: override(manual.image_input) });
   const actions = element('div','','actions'), save = element('button','保存能力与目录'); save.type = 'submit'; actions.append(button('取消',()=>modal.close()),save);
-  form.append(field('推理能力',reasoning),field('图像输入',imageInput),message,actions);
+  form.append(reasoning,imageInput,message,actions);
   const actor = me, address = location.hash, live = () => me === actor && location.hash === address && modal.isConnected;
   form.addEventListener('submit',async event => {event.preventDefault(); if(!live())return;save.disabled=true;
     const data = Object.fromEntries(new FormData(form)), capabilities = {};

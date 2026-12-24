@@ -3,6 +3,7 @@ import { harness, setup, account, repository, testPassword } from '../../fixture
 import { TaskEngine } from '../../../dist/agent/engine.js';
 import { goRolePage, openRoleFormAdvanced, openRoleAdvanced } from '../helpers/open-role-advanced.mjs';
 import { consoleSave, compareWithServer, confirmDiscard } from '../helpers/console-save.mjs';
+import { choose, segments } from '../helpers/segments.mjs';
 
 
 // #229 slice 1: the AI-team list carries the role facts and distinguishes saved configuration from the shared draft.
@@ -41,7 +42,7 @@ test('AI 团队列表如实区分推荐配置、各类未保存草稿与已生�
     await openRoleFormAdvanced(page);
     await page.getByTestId('role-skills').locator('input[data-skill-id="console:101:review-kit"]').check(); await dirty(); await discard();
     await openRoleFormAdvanced(page);
-    await page.getByLabel('dev 项目任务与协作权限', { exact: true }).selectOption(dev.permissions.project_tasks === 'write' ? 'read' : 'write'); await dirty(); await discard();
+    await choose(segments(page, 'dev 项目任务与协作权限'), dev.permissions.project_tasks === 'write' ? 'read' : 'write'); await dirty(); await discard();
     await goRolePage(page);
     const row = table.locator('tr[data-role=dev]');
     await expect(page.getByLabel('开启角色协调', { exact: true })).toHaveCount(0);

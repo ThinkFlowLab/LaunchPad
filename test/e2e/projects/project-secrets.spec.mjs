@@ -2,6 +2,7 @@ import { test, expect } from '@playwright/test';
 import { identityFixture } from '../../fixtures/identity-fixture.mjs';
 import { createSession } from '../../../dist/identity/users.js';
 import { copyGet } from '../../fixtures/identity-copies.mjs';
+import { choose, expectChosen, segments } from '../helpers/segments.mjs';
 
 async function login(page, f, path, username = 'administrator', password = f.password) {
   await page.goto(f.h.admin + path);
@@ -48,20 +49,20 @@ test('project secrets page manages environments, pending values, secret rotation
 
     // Row 1: filled secret DEPLOY_TOKEN
     await createForm.locator('input[name="draft_name_0"]').fill('DEPLOY_TOKEN');
-    await createForm.locator('select[name="draft_kind_0"]').selectOption('secret');
+    await choose(createForm.locator('[data-ladder="draft_kind_0"]'), 'secret');
     await createForm.locator('input[name="draft_value_0"]').fill(secretInitial);
     await createForm.locator('input[name="draft_desc_0"]').fill('部署令牌');
 
     // Row 2: pending name-only secret STRIPE_SECRET_KEY (leave value empty!)
     await createForm.getByRole('button', { name: '添加变量行', exact: true }).click();
     await createForm.locator('input[name="draft_name_1"]').fill('STRIPE_SECRET_KEY');
-    await createForm.locator('select[name="draft_kind_1"]').selectOption('secret');
+    await choose(createForm.locator('[data-ladder="draft_kind_1"]'), 'secret');
     await createForm.locator('input[name="draft_desc_1"]').fill('请由运维补填');
 
     // Row 3: plain variable BASE_URL
     await createForm.getByRole('button', { name: '添加变量行', exact: true }).click();
     await createForm.locator('input[name="draft_name_2"]').fill('BASE_URL');
-    await createForm.locator('select[name="draft_kind_2"]').selectOption('plain');
+    await choose(createForm.locator('[data-ladder="draft_kind_2"]'), 'plain');
     await createForm.locator('input[name="draft_value_2"]').fill('https://staging.example.com');
 
     await createForm.getByRole('button', { name: '创建环境', exact: true }).click();
@@ -103,7 +104,9 @@ test('project secrets page manages environments, pending values, secret rotation
     // 5. Secret -> plain transition blocks saving without a new value or clear_value (never leaks old secret).
     await deployRow.getByRole('button', { name: /编辑/ }).click();
     const transForm = envCard.locator('.secret-inline-editor form');
-    await transForm.locator('select[name="var_kind"]').selectOption('plain');
+    await choose(segments(transForm, '类型'), 'plain');
+    // The only caption belongs to the control: clicking it keeps the choice.
+    await transForm.getByText('类型', { exact: true }).click(); await expectChosen(segments(transForm, '类型'), 'plain');
     await expect(transForm.locator('.secret-transition-notice')).toContainText('不会回显旧密文');
     await transForm.getByRole('button', { name: '保存修改', exact: true }).click();
     await expect(transForm.getByRole('alert')).toContainText('不会回显旧密文');

@@ -168,3 +168,58 @@ test('automationLadder standalone legacy option does not falsely mark progressiv
     ['项目管理员', 'adminShield', 4, '项目管理员'],
   ]);
 });
+
+test('segmentedField shows fixed choices as plain text segments and stands in for a select in a form', () => {
+  const page = loadConsole(SCRIPTS, () => [200, {}]);
+  const res = JSON.parse(JSON.stringify(page.run(`(() => {
+    const changes = [];
+    const field = segmentedField('投递模式', [
+      ['immediate', '立即', '每条事件单独投递。'],
+      ['digest', '合并', '攒到摘要时间一起投递。'],
+      ['off', '停用', '', true],
+    ], { name: 'delivery_mode', value: 'digest', testId: 'delivery-mode', onChange: value => changes.push(value) });
+    const steps = field.querySelectorAll('.automation-ladder-step');
+    const summary = () => field.querySelector('[data-ladder-summary]').textContent;
+    const first = {
+      legend: field.querySelector('legend').textContent,
+      testId: field.dataset.testid,
+      ladder: field.dataset.ladder,
+      names: [...field.controls.values()].map(radio => radio.name),
+      titles: steps.map(step => step.querySelector('.automation-ladder-title span').textContent),
+      icons: field.querySelectorAll('svg.automation-ladder-icon').length,
+      passed: steps.filter(step => step.classList.contains('is-passed')).length,
+      disabled: steps.map(step => step.classList.contains('is-disabled')),
+      value: field.value,
+      summary: summary(),
+      text: field.textContent,
+    };
+    // Picking another segment reports it once and changes the note.
+    const immediate = field.controls.get('immediate');
+    for (const radio of field.controls.values()) radio.checked = radio === immediate;
+    for (const fn of immediate.listeners.change || []) fn({ target: immediate });
+    const picked = { value: field.value, summary: summary() };
+    // A restored draft sets the radios directly; sync() then redraws the control.
+    for (const [value, radio] of field.controls) radio.checked = value === 'digest';
+    field.sync();
+    const restored = { value: field.value, summary: summary(), current: steps.map(step => step.classList.contains('is-current')) };
+    // Two unnamed fields keep separate radio groups.
+    const [one, two] = [segmentedField('甲', [['a', 'A']]), segmentedField('乙', [['a', 'A']])];
+    return { first, picked, restored, changes, separate: one.controls.get('a').name !== two.controls.get('a').name };
+  })()`)));
+
+  assert.equal(res.first.legend, '投递模式');
+  assert.equal(res.first.testId, 'delivery-mode');
+  assert.equal(res.first.ladder, 'delivery_mode');
+  assert.deepEqual(res.first.names, ['delivery_mode', 'delivery_mode', 'delivery_mode']);
+  assert.deepEqual(res.first.titles, ['立即', '合并', '停用']);
+  assert.equal(res.first.icons, 0);
+  assert.equal(res.first.passed, 0, 'plain choices have no tiers to pass');
+  assert.doesNotMatch(res.first.text, /第 \d+ 档/);
+  assert.deepEqual(res.first.disabled, [false, false, true]);
+  assert.equal(res.first.value, 'digest');
+  assert.equal(res.first.summary, '攒到摘要时间一起投递。');
+  assert.deepEqual(res.picked, { value: 'immediate', summary: '每条事件单独投递。' });
+  assert.deepEqual(res.restored, { value: 'digest', summary: '攒到摘要时间一起投递。', current: [false, true, false] });
+  assert.deepEqual(res.changes, ['immediate']);
+  assert.equal(res.separate, true);
+});

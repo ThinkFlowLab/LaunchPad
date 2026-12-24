@@ -5,6 +5,7 @@ import { harness, setup, account, repository, testPassword } from '../../fixture
 
 import { seed } from '../../fixtures/store.mjs';
 import { copyGet } from '../../fixtures/identity-copies.mjs';
+import { choose } from '../helpers/segments.mjs';
 // #237: the tenant member list carried principal, source, project and state only, while the same page already asked
 // "最近核验 / 授权有效期" for the person's own grants and the API had always returned grantor_id, expires_at and
 // verified_at. The organization block must answer the same questions: who granted it, when it was verified, when it
@@ -112,8 +113,8 @@ test.describe('admin-grants', () => {
       expect(await picker.evaluate(select => [...select.querySelectorAll('optgroup')].map(group => [group.label, ...[...group.children].map(option => option.textContent)]))).toEqual([
         ['fixture', '整个组织 fixture（含以后启用的仓库）', 'fixture/project-101', 'fixture/project-102（未启动）'], ['other', '整个组织 other（含以后启用的仓库）', 'other/app（未启动）']]);
       // A super administrator sees every project, so the choice is not offered.
-      await editor.locator('select[name=role]').selectOption('super_admin'); await expect(picker).toBeHidden();
-      await editor.locator('select[name=role]').selectOption('project_admin');
+      await choose(editor.locator('[data-ladder="role"]'), 'super_admin'); await expect(picker).toBeHidden();
+      await choose(editor.locator('[data-ladder="role"]'), 'project_admin');
       await editor.getByLabel('用户名', { exact: true }).fill('member'); await editor.getByLabel('初始密码（至少 12 位）', { exact: true }).fill(testPassword());
       await picker.selectOption(['organization:10', 'repository:201']); await page.getByRole('button', { name: '保存', exact: true }).click();
       const row = page.locator('#settings-panel .users-table tbody tr', { hasText: 'member' });

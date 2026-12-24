@@ -238,6 +238,8 @@ async function renderSchedules(panel, project) {
     for (const [value, caption] of options) { const o = element('option', caption); o.value = value; input.append(o); }
     return input;
   };
+  // The same for a few fixed choices, with its own caption.
+  const segments = (label, name, choices) => { const node = segmentedField(label, choices, { name }); node.dataset.scheduleField = label; return node; };
   const input = (label, value, type = 'text') => { const node = document.createElement('input'); node.type = type; node.value = value; node.setAttribute('aria-label', label); node.dataset.scheduleField = label; return node; };
   // #1027: the one kind of project plan is the project scheduled task (manager.check). Its results stay in the project; a
   // scheduled summary in Feishu is a timer on that chat, run by the chat's own assistant.
@@ -259,15 +261,15 @@ async function renderSchedules(panel, project) {
   summary.setAttribute('aria-label', '项目定时任务列表');
   plansPane.append(summary);
   const form = document.createElement('form');
-  const name = input('计划名称', '项目定时任务'), kind = select('执行身份类型', [['personal', '个人计划'], ['project', '项目服务计划']]);
+  const name = input('计划名称', '项目定时任务'), kind = segments('执行身份类型', 'schedule_kind', [['personal', '个人计划'], ['project', '项目服务计划']]);
   const actor = select('项目服务身份', (destinations.services ?? []).map(s => [s.id, s.maintenance + ' · ' + s.id.slice(0, 8)]));
   const maintainer = select('项目维护人', (destinations.maintainers ?? [{ id: me.id, name: userDisplayName(me) }]).map(s => [s.id, s.name]));
-  const zone = input('计划时区', 'Asia/Shanghai'), recurrence = select('重复方式', [['cron', 'Cron（本地时间）'], ['interval', '固定周期']]);
+  const zone = input('计划时区', 'Asia/Shanghai'), recurrence = segments('重复方式', 'schedule_recurrence', [['cron', 'Cron（本地时间）'], ['interval', '固定周期']]);
   const cron = input('Cron 表达式', '0 9 * * *'), interval = input('固定周期分钟', '1440', 'number');
-  const presets=[['0 2 * * *','每天 02:00'],['0 9 * * *','每天 09:00'],['0 18 * * *','每天 18:00'],['0 9 * * 1','每周一 09:00'],['custom','自定义 Cron / 固定周期']];
-  const preset=select('常用触发时间',presets),timeRules=element('details','','fold schedule-time-rules');
+  const presets=[['0 2 * * *','每天 02:00'],['0 9 * * *','每天 09:00'],['0 18 * * *','每天 18:00'],['0 9 * * 1','每周一 09:00'],['custom','自定义','在下方填写 Cron 或固定周期。']];
+  const preset=segments('常用触发时间','schedule_preset',presets),timeRules=element('details','','fold schedule-time-rules');
   timeRules.dataset.testid='schedule-time-rules';
-  timeRules.append(element('summary','高级时间规则（Cron / 固定周期）'),field('重复方式',recurrence),field('Cron（分 时 日 月 周）',cron),field('固定周期分钟',interval));
+  timeRules.append(element('summary','高级时间规则（Cron / 固定周期）'),recurrence,field('Cron（分 时 日 月 周）',cron),field('固定周期分钟',interval));
   // #744: the summary and the advanced fold follow every edit of the time fields, not only the load,
   // the first screen and the template. A hand-typed Cron that matches a preset shows that preset; one
   // that does not shows 自定义 and keeps the advanced rules open. `collapsePreset` is only passed by
@@ -280,18 +282,18 @@ async function renderSchedules(panel, project) {
   };
 
   const start = input('有效期开始', new Date().toISOString(), 'text'), end = input('有效期结束（可留空）', '', 'text');
-  const checkMode = select('执行模式', [['default', '常规项目定时任务'], ['overview_caretaking', '仓库概览与日常看护评估']]);
-  const checkModeField = field('执行模式', checkMode);
+  const checkMode = segments('执行模式', 'schedule_mode', [['default', '常规项目定时任务'], ['overview_caretaking', '仓库概览与日常看护评估']]);
+  const checkModeField = checkMode;
   const caretakingHint = note('只读评估仓库健康度和目标进展，可在项目总览查看快照。不会改代码或自动发 Issue。');
   checkModeField.append(caretakingHint);
   const instruction=document.createElement('textarea');instruction.rows=3;instruction.setAttribute('aria-label','要做什么');instruction.dataset.scheduleField='要做什么';
   instruction.placeholder='例如：检查 Nightly 的结果，指标变差就分析原因并提 Issue。';
   const instructionField=field('要做什么',instruction);
-  const fileIssues=select('创建 Issue 的权限',[['inherit','跟随角色（未设置）'],['allow','允许创建或回复 Issue'],['deny','拒绝创建或回复 Issue']]);
-  const fileIssuesField=field('创建 Issue 的权限',fileIssues);
+  const fileIssues=segments('创建 Issue 的权限','schedule_file_issues',[['inherit','跟随角色（未设置）'],['allow','允许创建或回复'],['deny','拒绝创建或回复']]);
+  const fileIssuesField=fileIssues;
   fileIssuesField.append(note('允许或拒绝会覆盖角色设置，仍受项目权限上限约束。'));
-  const misfire = select('遗漏策略', [['skip', '跳过遗漏'], ['once', '宽限期内只补一次']]), grace = input('宽限期分钟', '1', 'number');
-  timeRules.append(field('计划时区（IANA）',zone),field('有效期开始（ISO 时间）',start),field('有效期结束（可留空）',end),field('遗漏策略',misfire),field('宽限期分钟',grace));
+  const misfire = segments('遗漏策略', 'schedule_misfire', [['skip', '跳过遗漏'], ['once', '宽限期内只补一次']]), grace = input('宽限期分钟', '1', 'number');
+  timeRules.append(field('计划时区（IANA）',zone),field('有效期开始（ISO 时间）',start),field('有效期结束（可留空）',end),misfire,field('宽限期分钟',grace));
   const limits = {};
   const budgetBox = element('details', ''); budgetBox.append(element('summary', '运行限制'));
   for (const [key, label, value] of [['concurrency', '计划并发', 1], ['runtime_ms', '最长运行毫秒', 60000], ['runs', '每天运行次数', 100], ['model_calls', '每天模型调用次数', 0], ['cost_micros', '每天费用上限（微单位）', 0], ['retries', '最大自动重试', 3], ['manual_retries', '人工补发次数上限', 1], ['notifications_per_minute', '每分钟通知数', 10]]) {
@@ -428,7 +430,7 @@ async function renderSchedules(panel, project) {
   }
   const identityFold = element('details','','fold schedule-identity-fold');
   identityFold.dataset.testid='schedule-identity-fold';
-  identityFold.append(element('summary','高级身份选项'),field('执行身份类型',kind),field('项目服务身份',actor));
+  identityFold.append(element('summary','高级身份选项'),kind,field('项目服务身份',actor));
   // #851: the project's administrators create its service identity here; project plans (Manager checks) run as it.
   if (destinations.can_manage_project && !(destinations.services ?? []).length) {
     const create = button('创建项目服务身份', async () => {
@@ -442,7 +444,7 @@ async function renderSchedules(panel, project) {
   }
   identityFold.append(field('项目维护人',maintainer));
   form.append(field('计划名称',name),checkModeField,instructionField,fileIssuesField,
-    field('常用触发时间',preset),timeRules,identityFold,budgetBox);
+    preset,timeRules,identityFold,budgetBox);
   const previewAction = button('预览触发时间', async () => {
       const plan=spec(), signature=JSON.stringify(plan), index=++activePreview, id=original?.id;
       parsed.textContent='正在按服务端算法读取未来触发时间…';

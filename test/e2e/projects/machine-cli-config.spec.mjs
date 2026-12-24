@@ -6,6 +6,7 @@ import { managerFixture } from '../../fixtures/project-manager-fixture.mjs';
 
 import { seed } from '../../fixtures/store.mjs';
 import { copyGet } from '../../fixtures/identity-copies.mjs';
+import { choose } from '../helpers/segments.mjs';
 async function createFixture() {
   const cleanup = [];
   const manager = await managerFixture({ after: action => cleanup.push(action) });
@@ -68,14 +69,14 @@ test('CLI local model config card renders status, validates JSON, writes write-o
     await expect(card.locator('tr[data-cli="codex"][data-file="auth.json"]')).toContainText('未配置');
     await expect(card.getByRole('button', { name: '删除', exact: true })).toHaveCount(0);
 
-    const cliSelect = card.locator('select[name="cli_config_cli"]');
-    const fileSelect = card.locator('select[name="cli_config_file"]');
+    const cliSelect = card.locator('[data-ladder="cli_config_cli"]');
+    const fileSelect = card.locator('[data-ladder="cli_config_file"]');
     const contentBox = card.locator('textarea[name="cli_config_content"]');
     const writeBtn = card.getByRole('button', { name: '写入配置文件', exact: true });
 
     // Invalid JSON returns invalid_cli_config_json, keeps draft in textarea, and leaves status unchanged.
-    await cliSelect.selectOption('claude_code');
-    await fileSelect.selectOption('settings.json');
+    await choose(cliSelect, 'claude_code');
+    await choose(fileSelect, 'settings.json');
     await contentBox.fill('{ not valid json');
     await writeBtn.click();
     await expect(card.locator('[role="status"]')).toContainText('invalid_cli_config_json');
@@ -97,8 +98,8 @@ test('CLI local model config card renders status, validates JSON, writes write-o
     await expect(card).not.toContainText(claudeSecret);
 
     // Also write Codex config.toml so both CLIs have present/absent rows.
-    await cliSelect.selectOption('codex');
-    await fileSelect.selectOption('config.toml');
+    await choose(cliSelect, 'codex');
+    await choose(fileSelect, 'config.toml');
     const codexToml = 'model = "gpt-5.4"\n';
     await contentBox.fill(codexToml);
     await writeBtn.click();

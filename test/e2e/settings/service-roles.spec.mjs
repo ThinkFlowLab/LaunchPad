@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { harness, setup } from '../../fixtures/helpers.mjs';
 import { copyGet } from '../../fixtures/identity-copies.mjs';
+import { segments } from '../helpers/segments.mjs';
 
 test('全局设置的管理助手页查看和修改管理助手，旧服务角色路由兼容跳转，陈旧版本不覆盖 (#1249)', async ({ page }) => {
   const h = await harness(), errors = []; page.on('pageerror', e => errors.push(e.message));
@@ -17,9 +18,9 @@ test('全局设置的管理助手页查看和修改管理助手，旧服务角�
     const cardOf = name => panel.locator('section').filter({ has: page.getByRole('heading', { name, exact: true }) });
     const assistant = cardOf('管理助手');
     await expect(assistant).toContainText('全部能力已允许'); await expect(assistant).toContainText('还没有模型请求');
-    await expect(assistant.getByLabel('使用虚拟电脑', { exact: true })).toHaveCount(0);
-    await expect(assistant.getByLabel('使用任务浏览器', { exact: true })).toHaveCount(0);
-    await expect(assistant.getByLabel('指派其他角色', { exact: true })).toBeDisabled();
+    await expect(segments(assistant, '使用虚拟电脑')).toHaveCount(0);
+    await expect(segments(assistant, '使用任务浏览器')).toHaveCount(0);
+    await expect(segments(assistant, '指派其他角色').getByLabel('允许', { exact: true })).toBeDisabled();
     // Group assistant templates and creation form are retired from Global Settings (#1249).
     await expect(panel.getByRole('heading', { name: '仓库问答助手', exact: true })).toHaveCount(0);
     await expect(panel.getByRole('heading', { name: '新建服务角色', exact: true })).toHaveCount(0);

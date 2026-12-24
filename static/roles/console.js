@@ -171,7 +171,8 @@ function rolesConsole() {
       actions.statusEl.dataset.roleVersion = '';
     }
     if (activeTab === 'team' && state.data.can_edit === false && !state.rolesError) {
-      for (const control of fields.querySelectorAll('button, input, select, textarea')) control.disabled = true;
+      // A segmented control is disabled as a whole: that also takes away its hover, which single radios would keep.
+      for (const control of fields.querySelectorAll('button, input:not(.automation-ladder-input), select, textarea, [data-ladder]')) control.disabled = true;
     } else if ((activeTab === 'team' && !state.rolesError) || state.dirty || state.conflict) holder.append(actions);
 
     if (activeTab === 'team' && comparison) holder.append(comparison);

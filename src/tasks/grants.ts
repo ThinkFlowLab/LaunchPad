@@ -257,9 +257,9 @@ export function reviewCheckGates(policy: Row | undefined): ReviewCheckGates {
     const parsed = JSON.parse(String(policy?.delivery_gates ?? '{}'));
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) saved = parsed as Record<string, unknown>;
   } catch { /* defaults */ }
-  const blockingConclusion: ReviewCheckBlockingConclusion = saved.review_check_blocking_conclusion === 'action_required'
-    ? 'action_required'
-    : 'failure';
+  const blockingConclusion: ReviewCheckBlockingConclusion = saved.review_check_blocking_conclusion === 'failure'
+    ? 'failure'
+    : 'action_required';
   return {
     blocking_conclusion: blockingConclusion,
     fail_closed: saved.review_check_fail_closed !== false,

@@ -5,6 +5,7 @@ import { executeSubmitFeedback } from '../../../dist/feedback/tool.js';
 import { defaultPermissions } from '../../../dist/roles/permissions.js';
 
 import { seed } from '../../fixtures/store.mjs';
+import { choose } from '../helpers/segments.mjs';
 const checkContrast = async (page, rootSelector) => page.evaluate(sel => {
   const parseRgb = str => {
     const m = /^rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([0-9.]+))?\)/.exec(str || '');
@@ -243,7 +244,7 @@ test('super-admin feedback box full lifecycle, XSS sanitization, snapshot, triag
     // Triage status open -> triaged and verify badge decrements from 2 -> 1
     await page.setViewportSize({ width: 1440, height: 900 });
     const triageCard = page.getByTestId('feedback-triage-card');
-    await triageCard.locator('select[name="status"]').selectOption('triaged');
+    await choose(triageCard.locator('[data-ladder="status"]'), 'triaged');
     await triageCard.locator('textarea[name="triage_note"]').fill('Verified and scheduled for next sprint.');
     await page.getByTestId('feedback-triage-save').click();
     await expect(triageCard).toContainText('分诊结果已保存。');

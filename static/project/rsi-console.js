@@ -6,10 +6,10 @@
 // Replay runs exist only while `eval.pr_replay` is on (checked both here and server-side).
 
 const RSI_REPLAY_TARGETS = [
-  ['ai_review', 'AI 检视（ai_review）'],
-  ['security_scan_deterministic', '确定性安全扫描（security_scan_deterministic，不需要模型）'],
-  ['security_scan_ai', 'AI 安全扫描（security_scan_ai）'],
-  ['risk_classifier', '风险分类器（risk_classifier）'],
+  ['ai_review', 'AI 检视', 'ai_review'],
+  ['security_scan_deterministic', '确定性安全扫描', 'security_scan_deterministic，不需要模型。'],
+  ['security_scan_ai', 'AI 安全扫描', 'security_scan_ai'],
+  ['risk_classifier', '风险分类器', 'risk_classifier'],
 ];
 const RSI_PAIR_STATUS_LABELS = { pending: '等待中', running: '运行中', completed: '已完成', cancelled: '已取消', failed: '失败' };
 const RSI_CANDIDATE_STATUS = { draft: '草稿', evaluating: '评测中', promoted: '已晋升', rejected: '已拒绝' };
@@ -304,12 +304,8 @@ function rsiReplayView(repositoryId) {
   const form = element('div', '', 'rsi-replay-form');
   const setSelect = element('select', ''); setSelect.name = 'rsi-replay-set'; setSelect.dataset.testid = 'rsi-replay-set';
   setSelect.append(rsiOption('', '正在读取题集…'));
-  const targetSelect = element('select', ''); targetSelect.name = 'rsi-replay-target'; targetSelect.dataset.testid = 'rsi-replay-target';
-  for (const [value, label] of RSI_REPLAY_TARGETS) targetSelect.append(rsiOption(value, label));
-  targetSelect.value = 'ai_review';
-  const splitSelect = element('select', ''); splitSelect.name = 'rsi-replay-split'; splitSelect.dataset.testid = 'rsi-replay-split';
-  for (const [value, label] of [['', '不限制（全部切分）'], ['train', 'train'], ['validation', 'validation'], ['test', 'test']]) splitSelect.append(rsiOption(value, label));
-  splitSelect.value = '';
+  const targetSelect = segmentedField('回放目标', RSI_REPLAY_TARGETS, { name: 'rsi-replay-target', testId: 'rsi-replay-target', className: 'segmented-wide' });
+  const splitSelect = segmentedField('切分', [['', '不限制'], ['train', 'train'], ['validation', 'validation'], ['test', 'test']], { name: 'rsi-replay-split', testId: 'rsi-replay-split' });
   const modelInput = input('rsi-replay-model', '');
   modelInput.placeholder = '可选：模型 ID（确定性目标不需要）'; modelInput.dataset.testid = 'rsi-replay-model';
   const createBtn = button('创建回放运行', () => void createRun(), 'btn-primary');
@@ -319,7 +315,7 @@ function rsiReplayView(repositoryId) {
   const reportBox = element('div', ''); reportBox.dataset.testid = 'rsi-replay-report';
   const runsBox = element('div', ''); runsBox.dataset.testid = 'rsi-replay-list';
   form.append(
-    field('题集', setSelect), field('回放目标', targetSelect), field('切分', splitSelect), field('模型', modelInput),
+    field('题集', setSelect), targetSelect, splitSelect, field('模型', modelInput),
   );
   const actions = element('div', '', 'actions'); actions.append(createBtn);
   listCard.append(note('回放运行使用既有的历史 PR 差异重放评测；运行、结果与报告只对超级管理员可见。'), form, actions, feedback, errLine, runsBox, reportBox);
@@ -464,9 +460,7 @@ function rsiPairwiseView(repositoryId) {
   setSelect.append(rsiOption('', '正在读取题集…'));
   const modelInput = input('rsi-pairwise-model', '');
   modelInput.placeholder = '可选：模型 ID（留空用项目默认模型）'; modelInput.dataset.testid = 'rsi-pairwise-model';
-  const splitSelect = element('select', ''); splitSelect.name = 'rsi-pairwise-split'; splitSelect.dataset.testid = 'rsi-pairwise-split';
-  for (const [value, label] of [['', '默认（按题集切分）'], ['train', 'train'], ['validation', 'validation'], ['test', 'test']]) splitSelect.append(rsiOption(value, label));
-  splitSelect.value = '';
+  const splitSelect = segmentedField('切分', [['', '默认（按题集）'], ['train', 'train'], ['validation', 'validation'], ['test', 'test']], { name: 'rsi-pairwise-split', testId: 'rsi-pairwise-split' });
   const evaluateBtn = button('发起配对评估', () => void startEval(), 'btn-primary');
   evaluateBtn.dataset.testid = 'rsi-pairwise-evaluate';
   const feedback = rsiStatus('', 'muted'); feedback.hidden = true;
@@ -476,7 +470,7 @@ function rsiPairwiseView(repositoryId) {
   const cardHost = card('配对对比');
   cardHost.dataset.testid = 'rsi-pairwise-card';
   const controls = element('div', '');
-  controls.append(field('目标技能', skillSelect), field('候选', candidateSelect), field('评测题集', setSelect), field('切分', splitSelect), field('模型', modelInput));
+  controls.append(field('目标技能', skillSelect), field('候选', candidateSelect), field('评测题集', setSelect), splitSelect, field('模型', modelInput));
   const actions = element('div', '', 'actions'); actions.append(evaluateBtn);
   cardHost.append(note('配对评估在同一题集上分别运行基线技能与候选技能，按任务成对记录但不合并；这里只显示非敏感汇总与逐题状态，不渲染模型原始输出。'), controls, actions, feedback, errLine, evalsBox, reportBox);
   host.append(cardHost);

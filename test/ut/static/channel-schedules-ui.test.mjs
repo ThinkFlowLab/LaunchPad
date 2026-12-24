@@ -66,7 +66,7 @@ test('channel schedules UI renders one-shot schedules, completed state, error co
   const editButton = findAll(articles[1], n => n.tagName === 'BUTTON' && n.textContent === '编辑')[0];
   editButton.click();
   const form = findAll(box, n => n.tagName === 'FORM')[0];
-  const kind = findAll(form, n => n.tagName === 'SELECT')[0];
+  const kind = findAll(form, n => n.dataset?.ladder === 'schedule_kind_chat-1')[0];
   const runAtInput = findAll(form, n => n.tagName === 'INPUT' && n.type === 'datetime-local')[0];
   const enabledInput = findAll(form, n => n.tagName === 'INPUT' && n.type === 'checkbox')[0];
   assert.equal(kind.value, 'once');
