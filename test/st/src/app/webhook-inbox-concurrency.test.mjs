@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { harness, setup, account } from '../../../fixtures/helpers.mjs';
+import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
 import { storeDatabaseUrl } from '../../../fixtures/store.mjs';
 import { Database } from '../../../../dist/db/database.js';
 import { WebhookProcessor, claimWebhookHead, enqueueWebhookInbox, processWebhookDelivery, readWebhookInbox, webhookQueueKey } from '../../../../dist/app/webhook-processor.js';
@@ -33,6 +33,7 @@ test('the same delivery received twice at once is accepted once and processed on
   const h = await harness(t, undefined, { webhooks: { automatic: false } });
   const { admin } = await setup(h);
   const a = await account(admin);
+  await repository(admin, a.id, '101');
   const payload = { repository: { id: 101 }, action: 'opened', issue: { number: 1 } };
   const [first, second] = await Promise.all([h.hookAsync(a.path, a.secret, 'twice', payload), h.hookAsync(a.path, a.secret, 'twice', payload)]);
   assert.deepEqual([first.status, second.status], [200, 200]);
@@ -40,6 +41,8 @@ test('the same delivery received twice at once is accepted once and processed on
   const [counts] = await h.store.pg.sql`SELECT (SELECT count(*)::int FROM processed_deliveries WHERE delivery_id = 'twice') AS receipts,
     (SELECT count(*)::int FROM webhook_inbox WHERE delivery_id = 'twice') AS queued, (SELECT count(*)::int FROM deliveries WHERE delivery_id = 'twice') AS archived`;
   assert.deepEqual({ ...counts }, { receipts: 1, queued: 1, archived: 2 });
+  const [queuedRow] = await h.store.pg.sql`SELECT queue_key FROM webhook_inbox WHERE delivery_id = 'twice'`;
+  assert.equal(queuedRow.queue_key, webhookQueueKey('101', a.id, 'issues'));
 });
 
 test('two consumers on one queue claim its head one at a time in order; another queue goes on meanwhile', async t => {

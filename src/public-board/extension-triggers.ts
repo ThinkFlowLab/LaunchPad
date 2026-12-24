@@ -184,8 +184,9 @@ export async function boardExtensionWebhook(
   options: { now?: number; normalized?: NormalizedWebhookContext | null } = {},
 ): Promise<string[]> {
   if (!independentBoardOrigin(store)) return [];
+  if (event !== 'workflow_run' && event !== 'release' && event !== 'push') return [];
   const repo = payload.repository;
-  if (!repo || event === 'ping') return [];
+  if (!repo) return [];
   const repositoryId = String(repo.id || '');
   if (!repositoryId) return [];
   // Every delivery comes here: the repository's tabs (an index read) first, its publication only when one listens.

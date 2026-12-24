@@ -7,12 +7,13 @@ import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
 import { channelFixture, envelope, post as postFeishu } from '../../../fixtures/channel-fixture.mjs';
-import { openStore, pgPlan, seed } from '../../../fixtures/store.mjs';
+import { openStore, pgPlan, pgStatements, seed } from '../../../fixtures/store.mjs';
 import { removeProjectRecords } from '../../../../dist/projects/removal.js';
 import { RetentionCleanup } from '../../../../dist/storage/retention.js';
 import { safeShutdown } from '../../../../dist/maintenance/safe-shutdown.js';
 import { ChannelTurnMessages } from '../../../../dist/channels/turn-messages.js';
-import { classifyProcessingError } from '../../../../dist/app/webhook-processor.js';
+import { classifyProcessingError, WebhookProcessor, webhookQueueKey } from '../../../../dist/app/webhook-processor.js';
+import { executeTaskSubscriptionTool } from '../../../../dist/tasks/event-subscriptions.js';
 import { DeliveryBodyError } from '../../../../dist/storage/webhook-bodies.js';
 import { dispatchPayloads } from '../../../../dist/storage/dispatch-payloads.js';
 import { TaskError } from '../../../../dist/agent/common.js';
@@ -662,4 +663,329 @@ test('#1402 per-repository FIFO head-of-line wait prevents later deliveries from
 
   const completionOrder = (await h.store.pg.sql`SELECT delivery_record_id FROM fifo_completion_log ORDER BY id`).map(r => r.delivery_record_id);
   assert.deepEqual(completionOrder, [deliveryC.value.record_id, deliveryA.value.record_id, deliveryB.value.record_id]);
+});
+
+test('#364 interactive lane bypasses CI backlog and legacy repo queue, respects priority order and reserved slot', async t => {
+  const h = await harness(t, undefined, { webhooks: { automatic: false, concurrency: 1 } });
+  const { admin } = await setup(h);
+  const a = await account(admin);
+  await repository(admin, a.id, '101');
+  await admin('/api/repositories/101/policy', 'PATCH', { review_enabled: true });
+
+  await h.store.pg.sql.unsafe(`
+    CREATE TABLE lane_completion_log(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, delivery_record_id text NOT NULL, queue_key text NOT NULL);
+    CREATE FUNCTION log_lane_complete() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN INSERT INTO lane_completion_log(delivery_record_id, queue_key) VALUES (NEW.delivery_record_id, NEW.queue_key); RETURN NULL; END $$;
+    CREATE TRIGGER log_lane_complete AFTER UPDATE OF state ON webhook_inbox FOR EACH ROW WHEN (NEW.state = 'completed')
+      EXECUTE FUNCTION log_lane_complete();
+  `);
+
+  const sha = 'a'.repeat(40);
+  // 1. Seed a legacy pre-upgrade bare `repo:101` row (earliest seq) simulating existing CI backlog before upgrade.
+  const legacyId = 'legacy-ci-row-1';
+  const legacyPayload = JSON.stringify({
+    action: 'completed',
+    repository: { id: 101, full_name: 'fixture/project-101' },
+    check_run: { id: 1, name: 'legacy-job', head_sha: sha, status: 'completed', conclusion: 'success' },
+  });
+  await h.store.pg.sql`INSERT INTO deliveries (id, account_id, endpoint_id, repository_id, delivery_id, event, route, status, duplicate, received_at, http_status,
+    request_headers, payload, body_complete, response) VALUES (${legacyId}, ${a.id}, ${a.endpoints[0].id}, '101', 'legacy-1', 'check_run', 'check_run.completed',
+    'accepted', 0, now(), 200, '{}', ${Buffer.from(legacyPayload)}, 1, '{"ok":true,"queued":true}')`;
+  await h.store.pg.sql`INSERT INTO webhook_inbox (delivery_record_id, queue_key, account_id, endpoint_id, repository_id, delivery_id, event, action, state, created_at, updated_at)
+    VALUES (${legacyId}, 'repo:101', ${a.id}, ${a.endpoints[0].id}, '101', 'legacy-1', 'check_run', 'completed', 'pending', ${Date.now() - 60_000}, ${Date.now() - 60_000})`;
+
+  // 2. Enqueue new CI events (`repo:101:ci`), then a default-lane event (`repo:101:default`), then an interactive
+  //    `issue_comment.created` (`repo:101:interactive`) LAST so it has the highest seq.
+  const ci1 = await h.hookAsync(a.path, a.secret, 'ci-storm-1', {
+    action: 'completed',
+    repository: { id: 101, full_name: 'fixture/project-101' },
+    check_run: { id: 10, name: 'ci-1', head_sha: sha, status: 'completed', conclusion: 'success' },
+  }, { 'X-GitHub-Event': 'check_run' });
+  const ci2 = await h.hookAsync(a.path, a.secret, 'ci-storm-2', {
+    action: 'completed',
+    repository: { id: 101, full_name: 'fixture/project-101' },
+    check_run: { id: 11, name: 'ci-2', head_sha: sha, status: 'completed', conclusion: 'success' },
+  }, { 'X-GitHub-Event': 'check_run' });
+  const defPush = await h.hookAsync(a.path, a.secret, 'default-push-1', {
+    ref: 'refs/heads/main',
+    after: sha,
+    repository: { id: 101, full_name: 'fixture/project-101' },
+    commits: [],
+  }, { 'X-GitHub-Event': 'push' });
+  const comment = await h.hookAsync(a.path, a.secret, 'human-comment-1', {
+    action: 'created',
+    repository: { id: 101, full_name: 'fixture/project-101' },
+    sender: { id: 50, login: 'alice', type: 'User' },
+    issue: { number: 42, title: 'Urgent bug', state: 'open', user: { id: 50, login: 'alice', type: 'User' } },
+    comment: { id: 4201, body: '@bob please take a look', user: { id: 50, login: 'alice', type: 'User' }, html_url: 'https://github.com/fixture/project-101/issues/42#issuecomment-4201' },
+  }, { 'X-GitHub-Event': 'issue_comment' });
+
+  assert.equal(copyGet(h.store, 'SELECT queue_key FROM webhook_inbox WHERE delivery_record_id=?', ci1.value.record_id).queue_key, webhookQueueKey('101', a.id, 'check_run'));
+  assert.equal(copyGet(h.store, 'SELECT queue_key FROM webhook_inbox WHERE delivery_record_id=?', defPush.value.record_id).queue_key, webhookQueueKey('101', a.id, 'push'));
+  assert.equal(copyGet(h.store, 'SELECT queue_key FROM webhook_inbox WHERE delivery_record_id=?', comment.value.record_id).queue_key, webhookQueueKey('101', a.id, 'issue_comment'));
+
+  // With concurrency=1, the first tick MUST claim interactive ahead of default, ci, and legacy despite higher seq!
+  await h.webhooks.tick();
+  const commentSettled = await h.webhooks.waitFor(comment.value.record_id);
+  assert.equal(commentSettled.state, 'completed');
+  const [feedRow] = await h.store.pg.sql`SELECT event_type, dedup_key FROM channel_event_feed WHERE event_type='issue.commented' AND dedup_key='issue_comment:4201'`;
+  assert.ok(feedRow, 'interactive issue_comment must reach channel_event_feed immediately');
+
+  // Drain remaining items and verify exact priority order: interactive -> default -> ci (FIFO) -> legacy!
+  await h.webhooks.drain();
+  const order = (await h.store.pg.sql`SELECT delivery_record_id, queue_key FROM lane_completion_log ORDER BY id`).map(r => [r.delivery_record_id, r.queue_key]);
+  assert.deepEqual(order, [
+    [comment.value.record_id, 'repo:101:interactive'],
+    [defPush.value.record_id, 'repo:101:default'],
+    [ci1.value.record_id, 'repo:101:ci'],
+    [ci2.value.record_id, 'repo:101:ci'],
+    [legacyId, 'repo:101'],
+  ]);
+
+  // Verify low-priority slot reservation with concurrency=2: 2 ready CI repos only occupy 1 slot so interactive gets the 2nd slot.
+  await repository(admin, a.id, '202');
+  const slowProcessor = new WebhookProcessor(h.store, { concurrency: 2 });
+  t.after(() => slowProcessor.close());
+  const c101 = await h.hookAsync(a.path, a.secret, 'slot-ci-101', {
+    action: 'completed',
+    repository: { id: 101, full_name: 'fixture/project-101' },
+    check_run: { id: 201, name: 'slot-a', head_sha: sha, status: 'completed', conclusion: 'success' },
+  }, { 'X-GitHub-Event': 'check_run' });
+  const c202 = await h.hookAsync(a.path, a.secret, 'slot-ci-202', {
+    action: 'completed',
+    repository: { id: 202, full_name: 'fixture/project-202' },
+    check_run: { id: 202, name: 'slot-b', head_sha: sha, status: 'completed', conclusion: 'success' },
+  }, { 'X-GitHub-Event': 'check_run' });
+  assert.equal(c101.value.queued, true);
+  assert.equal(c202.value.queued, true);
+  const startedOnlyLow = await slowProcessor.tick();
+  assert.equal(startedOnlyLow, 1, 'with concurrency=2, low-priority CI lanes must leave 1 slot reserved for high-priority lanes');
+  await slowProcessor.drain();
+
+  // With 1 interactive + 2 CI lanes ready simultaneously and concurrency=2, tick() claims 1 interactive + 1 CI = 2!
+  await h.hookAsync(a.path, a.secret, 'slot-mix-ci-101', {
+    action: 'completed',
+    repository: { id: 101, full_name: 'fixture/project-101' },
+    check_run: { id: 203, name: 'slot-c', head_sha: sha, status: 'completed', conclusion: 'success' },
+  }, { 'X-GitHub-Event': 'check_run' });
+  await h.hookAsync(a.path, a.secret, 'slot-mix-ci-202', {
+    action: 'completed',
+    repository: { id: 202, full_name: 'fixture/project-202' },
+    check_run: { id: 204, name: 'slot-d', head_sha: sha, status: 'completed', conclusion: 'success' },
+  }, { 'X-GitHub-Event': 'check_run' });
+  await h.hookAsync(a.path, a.secret, 'slot-mix-int-101', {
+    action: 'opened',
+    repository: { id: 101, full_name: 'fixture/project-101' },
+    sender: { id: 50, login: 'alice', type: 'User' },
+    issue: { number: 78, title: 'Uses reserved fast-lane slot', state: 'open', user: { id: 50, login: 'alice', type: 'User' } },
+  }, { 'X-GitHub-Event': 'issues' });
+  const startedMixed = await slowProcessor.tick();
+  assert.equal(startedMixed, 2, 'high-priority interactive lane must use the reserved slot alongside 1 low-priority CI lane');
+  await slowProcessor.drain();
+
+  // Verify same-repo CI backoff NEVER blocks interactive lane on the same repository.
+  const blockedCi = await h.hookAsync(a.path, a.secret, 'ci-backoff-101', {
+    action: 'completed',
+    repository: { id: 101, full_name: 'fixture/project-101' },
+    check_run: { id: 301, name: 'stuck', head_sha: sha, status: 'completed', conclusion: 'success' },
+  }, { 'X-GitHub-Event': 'check_run' });
+  const farFuture = Date.now() + 3_600_000;
+  await seed(h.store, 'UPDATE webhook_inbox SET next_attempt_at=? WHERE delivery_record_id=?', farFuture, blockedCi.value.record_id);
+  const urgentIssue = await h.hookAsync(a.path, a.secret, 'urgent-issue-101', {
+    action: 'opened',
+    repository: { id: 101, full_name: 'fixture/project-101' },
+    sender: { id: 50, login: 'alice', type: 'User' },
+    issue: { number: 77, title: 'Not blocked by CI backoff', state: 'open', user: { id: 50, login: 'alice', type: 'User' } },
+  }, { 'X-GitHub-Event': 'issues' });
+  await h.webhooks.drain();
+  assert.equal(copyGet(h.store, 'SELECT state FROM webhook_inbox WHERE delivery_record_id=?', urgentIssue.value.record_id).state, 'completed');
+  assert.equal(copyGet(h.store, 'SELECT state FROM webhook_inbox WHERE delivery_record_id=?', blockedCi.value.record_id).state, 'pending');
+});
+
+test('#364 zero-consumer webhooks skip webhook_inbox while preserving deliveries, dedup, public boards, and dynamic subscribers', async t => {
+  const h = await harness(t, undefined, { webhooks: { automatic: false } });
+  const { admin } = await setup(h);
+  const a = await account(admin);
+  await repository(admin, a.id, '101');
+  await repository(admin, a.id, '202');
+  await admin('/api/repositories/202/policy', 'PATCH', { enabled: false });
+
+  // 1. Registered enabled repo (101): intermediate workflow_job, check_suite.requested, ping, and unconsumed events skip inbox.
+  const skippedRegistered = [
+    ['wf-job-queued', 'workflow_job', { action: 'queued', repository: { id: 101 }, workflow_job: { id: 1, run_id: 10, status: 'queued' } }],
+    ['wf-job-progress', 'workflow_job', { action: 'in_progress', repository: { id: 101 }, workflow_job: { id: 1, run_id: 10, status: 'in_progress' } }],
+    ['cs-requested', 'check_suite', { action: 'requested', repository: { id: 101 }, check_suite: { id: 2, status: 'queued' } }],
+    ['reg-ping', 'ping', { repository: { id: 101 }, zen: 'ok' }],
+    ['reg-create', 'create', { repository: { id: 101 }, ref_type: 'branch', ref: 'tmp' }],
+  ];
+  for (const [deliveryId, event, body] of skippedRegistered) {
+    const res = await h.hookAsync(a.path, a.secret, deliveryId, body, { 'X-GitHub-Event': event });
+    assert.equal(res.status, 200, deliveryId);
+    assert.equal(res.value.queued, false, `${deliveryId} should not enqueue into webhook_inbox`);
+    assert.equal(copyGet(h.store, 'SELECT count(*) n FROM webhook_inbox WHERE delivery_id=?', deliveryId).n, 0);
+    assert.equal(copyGet(h.store, 'SELECT count(*) n FROM deliveries WHERE delivery_id=?', deliveryId).n, 1);
+    assert.equal(copyGet(h.store, 'SELECT count(*) n FROM processed_deliveries WHERE delivery_id=?', deliveryId).n, 1);
+  }
+  // Redelivering a skipped delivery still deduplicates via processed_deliveries!
+  const redelivered = await h.hookAsync(a.path, a.secret, 'wf-job-queued', skippedRegistered[0][2], { 'X-GitHub-Event': 'workflow_job' });
+  assert.equal(redelivered.status, 200);
+  assert.equal(redelivered.value.duplicate, true);
+  assert.equal(redelivered.value.queued, false);
+
+  // Completed workflow_job & check_suite and check_run on enabled repo 101 MUST still enqueue into repo:101:ci.
+  for (const [deliveryId, event, body] of [
+    ['wf-job-done', 'workflow_job', { action: 'completed', repository: { id: 101 }, workflow_job: { id: 1, run_id: 10, status: 'completed', conclusion: 'success' } }],
+    ['cs-done', 'check_suite', { action: 'completed', repository: { id: 101 }, check_suite: { id: 2, status: 'completed', conclusion: 'success' } }],
+    ['cr-created', 'check_run', { action: 'created', repository: { id: 101 }, check_run: { id: 3, name: 'unit', head_sha: 'b'.repeat(40), status: 'queued' } }],
+  ]) {
+    const res = await h.hookAsync(a.path, a.secret, deliveryId, body, { 'X-GitHub-Event': event });
+    assert.equal(res.status, 200, deliveryId);
+    assert.equal(res.value.queued, true, `${deliveryId} must enqueue`);
+    assert.equal(copyGet(h.store, 'SELECT queue_key FROM webhook_inbox WHERE delivery_id=?', deliveryId).queue_key, 'repo:101:ci');
+  }
+
+  // Disabled registered repo (202): workflow_job.completed skips inbox with project_disabled outcome.
+  const disabledWfJob = await h.hookAsync(a.path, a.secret, 'wf-job-disabled-202', {
+    action: 'completed',
+    repository: { id: 202 },
+    workflow_job: { id: 5, run_id: 50, status: 'completed', conclusion: 'success' },
+  }, { 'X-GitHub-Event': 'workflow_job' });
+  assert.equal(disabledWfJob.status, 200);
+  assert.equal(disabledWfJob.value.queued, false);
+  assert.equal(disabledWfJob.value.review_outcome, 'project_disabled');
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM webhook_inbox WHERE delivery_id=?', 'wf-job-disabled-202').n, 0);
+
+  // 2. When a dynamic subscriber (`event_subscriptions`) is active on repo 101, even intermediate `workflow_job.in_progress` enqueues!
+  const nowIso = new Date().toISOString();
+  await seed(
+    h.store,
+    `INSERT INTO tasks(id, repository_id, kind, status, summary, input, created_at, updated_at)
+     VALUES('t-sub-364', '101', 'task.request', 'waiting_event', 'Wait for job progress', '{}', ?, ?)`,
+    nowIso,
+    nowIso,
+  );
+  const sub = await executeTaskSubscriptionTool(
+    h.store,
+    { id: 't-sub-364', repository_id: '101', status: 'waiting_event', kind: 'task.request' },
+    'subscribe_event',
+    { events: ['workflow_job'], hints: { action: 'in_progress' }, timeout_seconds: 3600, release_slot: false, note: 'Watch in_progress' },
+  );
+  assert.equal(sub.subscribed, true);
+  const dynamicWfJob = await h.hookAsync(a.path, a.secret, 'wf-job-dynamic-sub', {
+    action: 'in_progress',
+    repository: { id: 101 },
+    workflow_job: { id: 9, run_id: 90, name: 'build', status: 'in_progress' },
+  }, { 'X-GitHub-Event': 'workflow_job' });
+  assert.equal(dynamicWfJob.value.queued, true, 'active task wait subscription must keep intermediate workflow_job queued');
+
+  // 3. Unregistered repositories (`repository_id IS NULL`):
+  // (a) Unknown/uninstalled repo 999 never enqueues into `account:<id>`.
+  const unknownRes = await h.hookAsync(a.path, a.secret, 'uninstalled-999', {
+    action: 'completed',
+    repository: { id: 999, full_name: 'ext/uninstalled', private: false },
+    check_run: { id: 99, name: 'ci', head_sha: 'c'.repeat(40), status: 'completed' },
+  }, { 'X-GitHub-Event': 'check_run' });
+  assert.equal(unknownRes.status, 200);
+  assert.equal(unknownRes.value.queued, false);
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM webhook_inbox WHERE delivery_id=?', 'uninstalled-999').n, 0);
+
+  // (b) Installed unregistered public repo 777 without independentBoardOrigin skips CI & issue webhooks,
+  //     unless repository visibility flips private -> public!
+  await seed(
+    h.store,
+    `INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,owner_login,private,installed,synced_at)
+     VALUES(?,?,?,?,?,1,1,?)`,
+    a.id, '777', 'fixture/unregistered-777', '10', 'fixture', new Date().toISOString(),
+  );
+  const privNoise = await h.hookAsync(a.path, a.secret, 'unreg-777-priv-ci', {
+    action: 'completed',
+    repository: { id: 777, full_name: 'fixture/unregistered-777', private: true },
+    check_run: { id: 701, name: 'ci', head_sha: 'c'.repeat(40), status: 'completed' },
+  }, { 'X-GitHub-Event': 'check_run' });
+  assert.equal(privNoise.value.queued, false);
+
+  const flipPublic = await h.hookAsync(a.path, a.secret, 'unreg-777-flip-pub', {
+    action: 'completed',
+    repository: { id: 777, full_name: 'fixture/unregistered-777', private: false },
+    check_run: { id: 702, name: 'ci', head_sha: 'c'.repeat(40), status: 'completed' },
+  }, { 'X-GitHub-Event': 'check_run' });
+  assert.equal(flipPublic.value.queued, true, 'private -> public transition on installed unregistered repo must still enqueue');
+  await h.webhooks.drain();
+  assert.equal(copyGet(h.store, "SELECT private FROM installed_repositories WHERE repository_id='777'").private, 0);
+
+  // (c) With independentBoardOrigin configured on public installed repo 777:
+  //     CI noise (check_run/workflow_job/check_suite/status/workflow_run.requested) skips inbox,
+  //     while board-consumed events (workflow_run.completed, issues) enqueue into account:<id>:<lane>.
+  await h.store.settings.set('onboarding.public', { origin: 'https://console.example.test' });
+  await h.store.settings.set('public_board.origin', { origin: 'https://boards.example.test', checked_at: new Date().toISOString() });
+  for (const [deliveryId, event, body] of [
+    ['unreg-777-cr', 'check_run', { action: 'completed', repository: { id: 777, private: false } }],
+    ['unreg-777-wj', 'workflow_job', { action: 'completed', repository: { id: 777, private: false } }],
+    ['unreg-777-cs', 'check_suite', { action: 'completed', repository: { id: 777, private: false } }],
+    ['unreg-777-wr-req', 'workflow_run', { action: 'requested', repository: { id: 777, private: false } }],
+  ]) {
+    const r = await h.hookAsync(a.path, a.secret, deliveryId, body, { 'X-GitHub-Event': event });
+    assert.equal(r.value.queued, false, `${deliveryId} noise must not enqueue for unregistered board repo`);
+  }
+  const boardIssue = await h.hookAsync(a.path, a.secret, 'unreg-777-issue', {
+    action: 'opened',
+    repository: { id: 777, full_name: 'fixture/unregistered-777', private: false },
+    issue: { number: 1 },
+  }, { 'X-GitHub-Event': 'issues' });
+  assert.equal(boardIssue.value.queued, true);
+  assert.equal(copyGet(h.store, 'SELECT queue_key FROM webhook_inbox WHERE delivery_record_id=?', boardIssue.value.record_id).queue_key, `account:${a.id}:interactive`);
+  const boardWfDone = await h.hookAsync(a.path, a.secret, 'unreg-777-wf-done', {
+    action: 'completed',
+    repository: { id: 777, full_name: 'fixture/unregistered-777', private: false },
+    workflow_run: { id: 88, status: 'completed', conclusion: 'success' },
+  }, { 'X-GitHub-Event': 'workflow_run' });
+  assert.equal(boardWfDone.value.queued, true);
+  assert.equal(copyGet(h.store, 'SELECT queue_key FROM webhook_inbox WHERE delivery_record_id=?', boardWfDone.value.record_id).queue_key, `account:${a.id}:ci`);
+});
+
+test('#364 findReadyHeads recursive loose index scan stays indexed and O(K log N) under a 5k CI backlog', async t => {
+  const store = await openStore(':memory:', randomBytes(32));
+  t.after(() => store.close());
+  const sql = store.pg.sql;
+  const now = Date.now();
+
+  await store.pg.transaction(async tx => {
+    await tx`INSERT INTO deliveries (id, account_id, endpoint_id, repository_id, delivery_id, event, route, status, duplicate, received_at, http_status,
+        request_headers, payload, body_complete, response)
+      SELECT 'ci-bulk-' || g, 'acc-1', 'ep-1', NULL, 'ci-bulk-' || g, 'check_run', 'check_run.completed', 'accepted', 0, now(), 200, '{}', '{}'::bytea, 1, '{}'
+      FROM generate_series(1, 5000) AS g`;
+    await tx`INSERT INTO webhook_inbox (delivery_record_id, queue_key, account_id, endpoint_id, repository_id, delivery_id, event, action, state, next_attempt_at, created_at, updated_at)
+      SELECT 'ci-bulk-' || g, 'repo:101:ci', 'acc-1', 'ep-1', '101', 'ci-bulk-' || g, 'check_run', 'completed', 'pending', ${now + 3_600_000}::bigint, ${now}::bigint + g, ${now}::bigint + g
+      FROM generate_series(1, 5000) AS g`;
+    await tx`INSERT INTO deliveries (id, account_id, endpoint_id, repository_id, delivery_id, event, route, status, duplicate, received_at, http_status,
+        request_headers, payload, body_complete, response)
+      VALUES ('interactive-1', 'acc-1', 'ep-1', NULL, 'interactive-1', 'issue_comment', 'issue_comment.created', 'accepted', 0, now(), 200, '{}', '{}'::bytea, 1, '{}')`;
+    await tx`INSERT INTO webhook_inbox (delivery_record_id, queue_key, account_id, endpoint_id, repository_id, delivery_id, event, action, state, next_attempt_at, created_at, updated_at)
+      VALUES ('interactive-1', 'repo:101:interactive', 'acc-1', 'ep-1', '101', 'interactive-1', 'issue_comment', 'created', 'pending', ${now + 3_600_000}::bigint, ${now + 99999}, ${now + 99999})`;
+  });
+  await sql`ANALYZE webhook_inbox`;
+
+  const processor = new WebhookProcessor(store, { now: () => now });
+  t.after(() => processor.close());
+  const { calls } = await pgStatements(store, () => processor.tick(now));
+  const headQuery = calls.find(c => /WITH RECURSIVE heads AS/.test(c.statement));
+  assert.ok(headQuery, `expected recursive loose index scan query, saw: ${calls.map(c => c.statement).join('\n')}`);
+  const rows = await sql.unsafe(headQuery.statement, headQuery.parameters);
+  assert.deepEqual(
+    rows.map(r => [r.delivery_record_id, r.queue_key]),
+    [
+      ['ci-bulk-1', 'repo:101:ci'],
+      ['interactive-1', 'repo:101:interactive'],
+    ],
+  );
+  const [{ 'QUERY PLAN': [profile] }] = await sql.unsafe(`EXPLAIN (ANALYZE, FORMAT JSON) ${headQuery.statement}`, headQuery.parameters);
+  const collectNodes = node => [node, ...(node.Plans ?? []).flatMap(collectNodes)];
+  const nodes = collectNodes(profile.Plan);
+  assert.equal(nodes.some(n => n['Node Type'] === 'Seq Scan' && n['Relation Name'] === 'webhook_inbox'), false, JSON.stringify(nodes));
+  assert.ok(nodes.some(n => n['Index Name'] === 'webhook_inbox_queue_open'), JSON.stringify(nodes));
+  const totalIndexRows = nodes
+    .filter(n => n['Index Name'] === 'webhook_inbox_queue_open')
+    .reduce((sum, n) => sum + Number(n['Actual Rows'] ?? 0) * Number(n['Actual Loops'] ?? 1), 0);
+  assert.ok(totalIndexRows <= 10, `expected loose index scan to read <= 10 rows across 2 queues, read ${totalIndexRows}`);
+  assert.ok(profile['Execution Time'] < 200, `loose index scan too slow: ${profile['Execution Time']} ms`);
 });

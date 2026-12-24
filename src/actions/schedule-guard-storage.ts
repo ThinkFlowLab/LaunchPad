@@ -996,10 +996,23 @@ export async function scheduleGuardWebhook(
   payload: Json,
   nowMs = Date.now(),
 ): Promise<{ wake: boolean }> {
+  if (event !== 'push' && event !== 'workflow_run') return { wake: false };
+  const p = payload as any;
+  if (event === 'workflow_run') {
+    const run = p?.workflow_run;
+    const runId = Number(run?.id);
+    const headBranch = typeof run?.head_branch === 'string' ? run.head_branch.trim() : '';
+    const triggerEvent = typeof run?.event === 'string' ? run.event.toLowerCase() : '';
+    if (!Number.isSafeInteger(runId) || runId < 1 || !headBranch || (triggerEvent !== 'schedule' && triggerEvent !== 'workflow_dispatch')) {
+      return { wake: false };
+    }
+  } else if (typeof p?.ref !== 'string' || !p.ref.startsWith('refs/heads/') || !pushTouchesWorkflows(p)) {
+    return { wake: false };
+  }
+
   const policy = await readPolicy(store, repositoryId);
   if (!policy?.enabled) return { wake: false };
 
-  const p = payload as any;
   const db = oldSql(store.pg);
   const state = await db.get('SELECT default_branch FROM actions_schedule_guard_state WHERE repository_id=?', repositoryId);
   const payloadDefaultBranch = typeof p?.repository?.default_branch === 'string' && p.repository.default_branch.trim()

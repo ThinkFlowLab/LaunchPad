@@ -484,6 +484,26 @@ export async function queueWebhook(
   currentPullRequest?: Json,
   processing?: { botWakePreflight?: BotWakePreflight; githubUrl?: string; now?: number },
 ): Promise<number> {
+  if (
+    event !== 'issues'
+    && event !== 'issue_comment'
+    && event !== 'pull_request'
+    && event !== 'pull_request_review'
+    && event !== 'pull_request_review_comment'
+    && event !== 'pull_request_review_thread'
+    && event !== 'push'
+    && event !== 'status'
+    && event !== 'workflow_run'
+    && event !== 'check_suite'
+    && event !== 'check_run'
+  ) {
+    return 0;
+  }
+  if (event === 'workflow_run' || event === 'check_suite' || event === 'check_run') {
+    const rawAction = typeof payload.action === 'string' ? payload.action : '';
+    const checkStatus = String((payload as any)?.[event]?.status || '');
+    if (rawAction ? rawAction !== 'completed' : checkStatus !== 'completed') return 0;
+  }
   const policy = await readPolicy(store, repositoryId);
   if (policy?.enabled) {
     const learningEvent = await processReviewLearningEvent(store, repositoryId, event, payload, currentPullRequest, policy);

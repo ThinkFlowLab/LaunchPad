@@ -58,8 +58,53 @@ export interface WebhookWaitResult {
   response: Json | null;
 }
 
-export function webhookQueueKey(repositoryId: string | null | undefined, accountId: string): string {
-  return repositoryId ? `repo:${repositoryId}` : `account:${accountId}`;
+export type WebhookLane = 'interactive' | 'default' | 'ci';
+
+const INTERACTIVE_WEBHOOK_EVENTS = new Set([
+  'issues',
+  'issue_comment',
+  'pull_request',
+  'pull_request_review',
+  'pull_request_review_comment',
+  'pull_request_review_thread',
+]);
+
+const CI_WEBHOOK_EVENTS = new Set([
+  'check_run',
+  'workflow_job',
+  'workflow_run',
+  'check_suite',
+  'status',
+]);
+
+export function webhookLane(event?: string | null): WebhookLane {
+  const normalized = String(event ?? '').trim().toLowerCase();
+  if (INTERACTIVE_WEBHOOK_EVENTS.has(normalized)) return 'interactive';
+  if (CI_WEBHOOK_EVENTS.has(normalized)) return 'ci';
+  return 'default';
+}
+
+export function webhookQueueKey(repositoryId: string | null | undefined, accountId: string, event?: string | null): string {
+  const base = repositoryId ? `repo:${repositoryId}` : `account:${accountId}`;
+  return `${base}:${webhookLane(event)}`;
+}
+
+/**
+ * Scheduling priority for a queue key (lower number = higher priority):
+ * 0 = interactive (`*:interactive`) — human Issues, PRs, comments and reviews
+ * 1 = default (`*:default`) — push, release, label, repository metadata/visibility
+ * 2 = ci (`*:ci`) — high-frequency CI / check status events
+ * 3 = legacy un-laned keys (`repo:<id>`, `account:<id>`) left in webhook_inbox before upgrade
+ */
+export function webhookQueuePriority(queueKey: string): number {
+  if (queueKey.endsWith(':interactive')) return 0;
+  if (queueKey.endsWith(':default')) return 1;
+  if (queueKey.endsWith(':ci')) return 2;
+  return 3;
+}
+
+export function isLowPriorityWebhookQueue(queueKey: string): boolean {
+  return webhookQueuePriority(queueKey) >= 2;
 }
 
 /**
@@ -67,7 +112,10 @@ export function webhookQueueKey(repositoryId: string | null | undefined, account
  * PostgreSQL (design/postgresql W5). Inbound HTTP acceptance commits only validation, deduplication, fail-closed
  * revocations and an inbox row here, keeping external GitHub preflight and downstream fan-out off the request path.
  *
- * Each queue (a repository, or an account for a delivery of no known repository) is strictly FIFO: only its head (the
+ * Each repository (or account for an unregistered repository with public-board work) is split into independent lanes
+ * (`:interactive`, `:default`, `:ci`) so high-frequency CI bursts cannot head-of-line block human interactive events.
+ * Legacy un-laned keys (`repo:<id>` / `account:<id>`) remain drainable at lowest priority so new interactive traffic
+ * bypasses pre-upgrade backlogs immediately. Within each queue_key, processing is strictly FIFO: only its head (the
  * lowest seq still pending or processing) is claimed, one at a time, under the queue's transaction-level advisory lock.
  * Appending takes the same lock before the row gets its seq, so seq order is commit order and a claimer never passes a
  * row still being committed. A claim is a lease: its token fences the outcome, and a head whose lease expired (its
@@ -75,6 +123,8 @@ export function webhookQueueKey(repositoryId: string | null | undefined, account
  */
 const inboxColumns = `seq, delivery_record_id, queue_key, account_id, endpoint_id, repository_id, delivery_id, event, action, state, attempts,
   next_attempt_at, last_error, lease, lease_until, created_at, updated_at`;
+const prefixedInboxColumns = `w.seq, w.delivery_record_id, w.queue_key, w.account_id, w.endpoint_id, w.repository_id, w.delivery_id, w.event, w.action, w.state, w.attempts,
+  w.next_attempt_at, w.last_error, w.lease, w.lease_until, w.created_at, w.updated_at`;
 const defaultLeaseMs = 15 * 60_000;
 
 // The name of a queue's advisory lock, hashed to its key by hashtextextended(name, 0).
@@ -117,7 +167,7 @@ export async function enqueueWebhookInbox(
   },
 ): Promise<WebhookInboxRow> {
   const now = entry.now ?? Date.now();
-  const queueKey = webhookQueueKey(entry.repositoryId, entry.accountId);
+  const queueKey = webhookQueueKey(entry.repositoryId, entry.accountId, entry.event);
   return store.pg.transaction(async sql => {
     await sql`SELECT pg_advisory_xact_lock(hashtextextended(${queueLock(queueKey)}, 0))`;
     const [row] = await sql`INSERT INTO webhook_inbox (delivery_record_id, queue_key, account_id, endpoint_id, repository_id, delivery_id,
@@ -483,13 +533,29 @@ export class WebhookProcessor {
    * The head (lowest seq still pending or processing) of each queue that is due: pending with its retry time come, or
    * processing under an expired lease. Queues this process works on are left out.
    *
-   * Strict per-repository FIFO head-of-line wait: when an earlier delivery for repository R is waiting in retry
-   * backoff (next_attempt_at > now), later deliveries for R are never claimed ahead of it, while other repositories
-   * continue making progress without starvation.
+   * Uses a recursive loose index scan over `webhook_inbox_queue_open (queue_key, seq) WHERE state IN ('pending', 'processing')`
+   * so finding the head of each distinct active queue takes O(K log N) instead of scanning all N queued rows when a CI
+   * lane builds up a large backlog.
+   *
+   * Strict per-queue FIFO head-of-line wait: when an earlier delivery in queue Q is waiting in retry backoff
+   * (next_attempt_at > now), later deliveries in Q are never claimed ahead of it, while other lanes and repositories
+   * continue making progress without starvation. Ready heads are prioritized interactive -> default -> ci -> legacy.
    */
   private async findReadyHeads(now: number): Promise<WebhookInboxRow[]> {
-    const heads = (await this.store.pg.sql`SELECT DISTINCT ON (queue_key) ${this.store.pg.sql.unsafe(inboxColumns)} FROM webhook_inbox
-      WHERE state IN ('pending', 'processing') ORDER BY queue_key, seq`).map(inboxRow);
+    const heads = (await this.store.pg.sql`WITH RECURSIVE heads AS (
+        (SELECT ${this.store.pg.sql.unsafe(inboxColumns)} FROM webhook_inbox
+         WHERE state IN ('pending', 'processing')
+         ORDER BY queue_key, seq LIMIT 1)
+        UNION ALL
+        SELECT next_head.*
+        FROM heads h
+        CROSS JOIN LATERAL (
+          SELECT ${this.store.pg.sql.unsafe(prefixedInboxColumns)} FROM webhook_inbox w
+          WHERE w.state IN ('pending', 'processing') AND w.queue_key > h.queue_key
+          ORDER BY w.queue_key, w.seq LIMIT 1
+        ) next_head
+      )
+      SELECT * FROM heads`).map(inboxRow);
     const ready: WebhookInboxRow[] = [];
     let soonestDeferred = Infinity;
     for (const head of heads) {
@@ -506,7 +572,12 @@ export class WebhookProcessor {
         this.retryTimer.unref?.();
       }
     }
-    ready.sort((a, b) => (a.next_attempt_at - b.next_attempt_at) || (a.seq - b.seq));
+    ready.sort(
+      (a, b) =>
+        (webhookQueuePriority(a.queue_key) - webhookQueuePriority(b.queue_key))
+        || (a.next_attempt_at - b.next_attempt_at)
+        || (a.seq - b.seq),
+    );
     return ready;
   }
 
@@ -533,17 +604,27 @@ export class WebhookProcessor {
   private async claimReadyHeads(nowOverride?: number): Promise<number> {
     const freeSlots = this.concurrency - this.activeItems.size;
     if (freeSlots <= 0) return 0;
+    // Reserve at least 1 slot for high-priority (`:interactive` / `:default`) lanes when concurrency >= 2 so slow
+    // CI or legacy backlog deliveries can never starve human interactive events.
+    const maxLowPrioritySlots = this.concurrency > 1 ? this.concurrency - 1 : 1;
+    let activeLowPriority = 0;
+    for (const { item } of this.activeItems.values()) {
+      if (isLowPriorityWebhookQueue(item.queue_key)) activeLowPriority++;
+    }
     const now = nowOverride ?? this.now();
     let started = 0;
     for (const candidate of await this.findReadyHeads(now)) {
       if (started >= freeSlots || this.stopped || safeShutdown.pausing) break;
       const lock = candidate.queue_key;
       if (this.activeRepos.has(lock)) continue;
+      const lowPriority = isLowPriorityWebhookQueue(lock);
+      if (lowPriority && activeLowPriority >= maxLowPrioritySlots) continue;
       const claimed = await claimWebhookHead(this.store, lock, now, this.leaseMs);
       if (!claimed) continue;
       this.activeRepos.add(lock);
       const promise = this.runItem(claimed, lock);
       this.activeItems.set(claimed.delivery_record_id, { item: claimed, promise });
+      if (lowPriority) activeLowPriority++;
       started++;
     }
     return started;

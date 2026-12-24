@@ -185,6 +185,8 @@ export async function markBotPrsForReconcile(store: Store, repositoryId: string,
     if (payload.issue?.pull_request) addNumber(payload.issue.number);
   } else if (event === 'check_run' || event === 'check_suite' || event === 'workflow_run') {
     const check = payload[event];
+    const action = typeof payload.action === 'string' ? payload.action : '';
+    if (action ? action !== 'completed' : String(check?.status || '') !== 'completed') return 0;
     const sha = normSha(check?.head_sha ?? check?.check_suite?.head_sha);
     if (sha) shas.add(sha);
     addLinked(check?.pull_requests);
@@ -1128,6 +1130,18 @@ export interface BotWakePreflight {
 
 export async function botWakePreflightPlan(store: Store, repositoryId: string, event: string, payload: Json): Promise<BotWakePreflightPlan | null> {
   if (!repositoryId || !payload || typeof payload !== 'object') return null;
+  if (
+    event !== 'workflow_run'
+    && event !== 'check_suite'
+    && event !== 'check_run'
+    && event !== 'push'
+    && event !== 'pull_request'
+  ) {
+    return null;
+  }
+  if (event === 'workflow_run' || event === 'check_suite' || event === 'check_run') {
+    if (!parseFailedCheckDelivery(repositoryId, '', event, payload)) return null;
+  }
   const policy = await readPolicy(store, repositoryId);
   if (!policy?.enabled || !covers(projectCeiling(store, repositoryId, policy), 'comment')) return null;
   const repoFullName = (await repositoryNames(store, repositoryId)).fullName;
@@ -2525,8 +2539,28 @@ export async function botPrWakeEvents(
   preflight?: BotWakePreflight,
 ): Promise<EventInput[]> {
   if (!repositoryId || !payload || typeof payload !== 'object') return [];
+  if (
+    event !== 'workflow_run'
+    && event !== 'check_suite'
+    && event !== 'check_run'
+    && event !== 'push'
+    && event !== 'pull_request'
+    && event !== 'pull_request_review'
+    && event !== 'pull_request_review_comment'
+    && event !== 'pull_request_review_thread'
+    && event !== 'issue_comment'
+    && event !== 'status'
+  ) {
+    return [];
+  }
   const p = payload as any;
   const action = String(p.action || '');
+  if (
+    (event === 'workflow_run' || event === 'check_suite' || event === 'check_run')
+    && (action ? action !== 'completed' : String(p[event]?.status || '') !== 'completed')
+  ) {
+    return [];
+  }
   const actor = String(p.sender?.login || '');
   const names = await repositoryNames(store, repositoryId);
   const repoFullName = names.fullName;

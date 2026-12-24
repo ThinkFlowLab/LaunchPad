@@ -1062,6 +1062,17 @@ export async function collectPrMetricsWebhook(
   deliveryId: string,
   nowMs = Date.now(),
 ): Promise<void> {
+  const action = typeof payload?.action === 'string' ? payload.action : '';
+  const handled =
+    event === 'pull_request'
+    || (event === 'pull_request_review' && (action === 'submitted' || action === 'dismissed'))
+    || (event === 'workflow_run' && action === 'completed')
+    || (event === 'check_suite' && action === 'completed')
+    || (event === 'release' && (action === 'published' || action === 'released'))
+    || (event === 'issues' && ['opened', 'edited', 'closed', 'reopened', 'labeled', 'unlabeled'].includes(action))
+    || (event === 'issue_comment' && action === 'created')
+    || (event === 'deployment_status' && String((payload.deployment_status as Record<string, unknown> | undefined)?.state || '').toLowerCase() === 'success');
+  if (!handled) return;
   try {
     await writeMetrics(store, repositoryId, async () => {
       const nowIso = new Date(nowMs).toISOString();

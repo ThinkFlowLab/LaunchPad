@@ -311,20 +311,21 @@ export async function boardVisibility(store: Store, accountId: string, event: st
   const [installed] = await store.pg.sql`SELECT private FROM installed_repositories
     WHERE account_id=${accountId} AND repository_id=${String(repo.id || '')} AND installed`;
   if (!installed) return undefined;
-  await setRepositoryPrivacy(store, String(repo.id), repo.private);
-  return Boolean(installed.private);
+  const wasPrivate = Boolean(installed.private);
+  if (wasPrivate !== repo.private) await setRepositoryPrivacy(store, String(repo.id), repo.private);
+  return wasPrivate;
 }
 /** Called for a verified delivery, including for installed but inactive repositories; a retried delivery queues again harmlessly. */
 export async function boardWebhook(store: Store, accountId: string, event: string, payload: Record<string, any>, options: QueueBoardOptions = {}, wasPrivate?: boolean): Promise<void> {
   const repo = payload.repository;
   if (!repo || event === 'ping') return;
+  const becamePublic = typeof repo.private === 'boolean' && wasPrivate === true && !repo.private;
+  const scopes = classifyBoardWebhook(event, payload) ?? (becamePublic ? ['all'] : null);
+  if (!scopes || !independentBoardOrigin(store)) return;
   const [installed] = await store.pg.sql`SELECT repository_id FROM installed_repositories
     WHERE account_id=${accountId} AND repository_id=${String(repo.id || '')} AND installed`;
   if (!installed) return;
-  const becamePublic = typeof repo.private === 'boolean' && wasPrivate === true && !repo.private;
-  const scopes = classifyBoardWebhook(event, payload) ?? (becamePublic ? ['all'] : null);
-  if (!scopes) return;
-  if (independentBoardOrigin(store) && (await publishedRepositories(store, String(installed.repository_id))).some(row => row.account_id === accountId && row.repository_id === installed.repository_id)) {
+  if ((await publishedRepositories(store, String(installed.repository_id))).some(row => row.account_id === accountId && row.repository_id === installed.repository_id)) {
     await queueBoard(store, accountId, String(installed.repository_id), { ...options, scopes });
   }
 }

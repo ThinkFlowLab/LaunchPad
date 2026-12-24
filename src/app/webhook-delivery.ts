@@ -80,9 +80,11 @@ export async function processWebhookDelivery(
 
   let currentPullRequest: Json | undefined;
   let botWakePreflight: BotWakePreflight | undefined;
+  let didPreflight = false;
   if (owner) {
     // A PR conversation comment (a mention or an update, created or edited) is reviewed at the PR's current head, which the comment does not carry.
     if (await pullRequestNeeded(store, repoId, item.event, payload)) {
+      didPreflight = true;
       const github = new GitHub(store, owner, new Redactor(), async () => {}, options.githubUrl);
       await github.connect(false, { pull_requests: 'read' }, undefined, false);
       try {
@@ -95,6 +97,7 @@ export async function processWebhookDelivery(
     }
     const wakePlan = await botWakePreflightPlan(store, repoId, item.event, payload);
     if (wakePlan) {
+      didPreflight = true;
       botWakePreflight = await collectBotWakePreflight(store, owner, wakePlan, options.githubUrl, item.delivery_id);
     }
   }
@@ -110,7 +113,7 @@ export async function processWebhookDelivery(
   if (unclaimed(await inboxState(store.pg.sql))) return notProcessed;
   // The tasks the delivery wakes or creates live in PostgreSQL and commit before the delivery's own transaction. A retry
   // after a failure in between finds them again by their unique and event keys.
-  const taskOwner = await project();
+  const taskOwner = didPreflight ? await project() : owner;
   const tasks: Json = {};
   let scheduleGuardWake = false;
   let normalized: NormalizedWebhookContext | null = null;
@@ -241,7 +244,7 @@ export async function processWebhookDelivery(
               : 'not_trigger',
       });
       Object.assign(response, tasks);
-      Object.assign(response, { forwards_created: await enqueueForwards(store, ownerId, item.event, payload, item.delivery_record_id) });
+      Object.assign(response, { forwards_created: policy?.enabled ? await enqueueForwards(store, ownerId, item.event, payload, item.delivery_record_id) : 0 });
       if (item.event === 'pull_request' && item.action === 'closed') {
         const closedPr = payload.pull_request as any;
         const prNumber = Number(closedPr?.number);

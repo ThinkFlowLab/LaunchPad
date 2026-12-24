@@ -1,6 +1,7 @@
 import { lockProjectConfiguration, writePolicy } from '../projects/repo/configuration.js';
 import type { IncomingHttpHeaders } from 'node:http';
 import { type Store } from '../storage/database.js';
+import type { TransactionSql } from '../db/database.js';
 import { randomId, verifySignature, type Json } from '../core/security.js';
 import { recordInstallationEvent } from '../installations/sync.js';
 import { archiveInstallationEvent, isInstallationControlEvent, numericId } from '../installations/archive.js';
@@ -13,6 +14,7 @@ import { shouldRevokeGithubLoginOnAppWebhook } from '../identity/github-login.js
 import { invalidateGitHubTeamMembers } from '../identity/codeowners.js';
 import { revokePersonalDelegationsOnAppWebhook } from '../personal-delegates/auth.js';
 import { markInstallationMemberCacheDirty, markRepositoryMemberCacheDirty } from '../identity/storage.js';
+import { classifyBoardWebhook, independentBoardOrigin } from '../public-board/state.js';
 import { pruneRejectedArchive, rejectionHeaders, rejectionSummary } from './delivery-audit.js';
 import { deliverySummary, inlineDeliveryBytes, removeDeliveryBody, writeDeliveryBody, type StoredBody } from '../storage/webhook-bodies.js';
 import {
@@ -21,6 +23,135 @@ import {
   type BranchCleanupTarget,
   type WebhookInboxRow,
 } from './webhook-processor.js';
+
+/** Events that have built-in downstream consumers on a registered repository regardless of action. */
+const ALWAYS_CONSUMED_REGISTERED_EVENTS = new Set([
+  'issues',
+  'issue_comment',
+  'pull_request',
+  'pull_request_review',
+  'pull_request_review_comment',
+  'pull_request_review_thread',
+  'push',
+  'release',
+  'workflow_run',
+  'check_run',
+  'status',
+  'deployment_status',
+  'label',
+  'repository',
+  'public',
+  'star',
+  'watch',
+  'fork',
+]);
+
+/**
+ * Pure classification of whether a webhook delivery has a built-in downstream consumer on a registered repository:
+ * - `'always'`: built-in consumers run unconditionally (or independently of `policy.enabled`).
+ * - `'when_enabled'`: built-in consumers run only when `policy.enabled` is true (`workflow_job.completed`).
+ * - `'dynamic_only'`: no built-in consumer acts (e.g. intermediate `workflow_job.queued`/`in_progress`,
+ *   `check_suite.requested`/`rerequested`, `ping`, or unconsumed GitHub events); only enqueue if visibility changed
+ *   or an active task wait subscription / enabled external forwarder exists on the repository.
+ */
+export function classifyRegisteredWebhookConsumption(
+  event: string,
+  action: string,
+  payload: Json,
+): 'always' | 'when_enabled' | 'dynamic_only' {
+  if (ALWAYS_CONSUMED_REGISTERED_EVENTS.has(event)) return 'always';
+  if (event === 'check_suite') {
+    const suite = payload.check_suite as Json | undefined;
+    if (action === 'completed' || (!action && suite?.status === 'completed')) return 'always';
+    return 'dynamic_only';
+  }
+  if (event === 'workflow_job') {
+    return action === 'completed' ? 'when_enabled' : 'dynamic_only';
+  }
+  return 'dynamic_only';
+}
+
+async function shouldEnqueueWebhook(
+  store: Store,
+  sql: TransactionSql,
+  input: {
+    accountId: string;
+    projectId: string | null;
+    repoId: string;
+    event: string;
+    action: string;
+    payload: Json;
+    nowMs: number;
+  },
+): Promise<{ queue: boolean; policyDisabled: boolean }> {
+  const { accountId, projectId, repoId, event, action, payload, nowMs } = input;
+  const candidate = payload.repository;
+  const candidatePrivate = candidate && typeof candidate === 'object' && typeof (candidate as Json).private === 'boolean'
+    ? Boolean((candidate as Json).private)
+    : null;
+
+  if (projectId) {
+    const mode = classifyRegisteredWebhookConsumption(event, action, payload);
+    if (mode === 'always') return { queue: true, policyDisabled: false };
+
+    const [policy] = await sql`SELECT enabled FROM policies WHERE repository_id=${projectId}`;
+    const enabled = Boolean(policy?.enabled);
+    if (mode === 'when_enabled' && enabled) return { queue: true, policyDisabled: false };
+
+    // A repository privacy transition (e.g. private -> public) must still reach boardVisibility/boardWebhook.
+    if (event !== 'ping' && candidatePrivate !== null) {
+      const [installed] = await sql`SELECT private FROM installed_repositories
+        WHERE account_id=${accountId} AND repository_id=${projectId} AND installed`;
+      if (installed && Boolean(installed.private) !== candidatePrivate) {
+        return { queue: true, policyDisabled: false };
+      }
+    }
+
+    if (!enabled) return { queue: false, policyDisabled: Boolean(policy && !policy.enabled) };
+
+    const [dynamic] = await sql`SELECT (
+      EXISTS (
+        SELECT 1 FROM event_subscriptions
+        WHERE repository_id=${projectId} AND state='active' AND timeout_at>${nowMs} AND events <> '[]'
+      )
+      OR EXISTS (
+        SELECT 1 FROM external_subscriptions s
+        JOIN external_clients c ON c.id=s.client_id
+        WHERE s.repository_id=${projectId} AND s.enabled=1 AND c.enabled=1
+      )
+    ) AS needed`;
+    return { queue: Boolean(dynamic?.needed), policyDisabled: false };
+  }
+
+  // Unregistered repository (`repository_id IS NULL`): Phase B runs only boardVisibility, boardWebhook and
+  // boardExtensionWebhook, all of which require an active `installed_repositories` row for this account.
+  if (!repoId || event === 'ping') return { queue: false, policyDisabled: false };
+  const [installed] = await sql`SELECT i.private, s.enabled_explicit, s.enabled
+    FROM installed_repositories i
+    LEFT JOIN public_board_settings s ON s.repository_id = i.repository_id
+    WHERE i.account_id=${accountId} AND i.repository_id=${repoId} AND i.installed`;
+  if (!installed) return { queue: false, policyDisabled: false };
+
+  if (candidatePrivate !== null && Boolean(installed.private) !== candidatePrivate) {
+    return { queue: true, policyDisabled: false };
+  }
+  if (!independentBoardOrigin(store)) return { queue: false, policyDisabled: false };
+
+  const explicit = Number(installed.enabled_explicit ?? 0) === 1;
+  const boardEligible = explicit ? Number(installed.enabled ?? 0) === 1 : !Boolean(installed.private);
+  if (!boardEligible) return { queue: false, policyDisabled: false };
+
+  if (classifyBoardWebhook(event, payload) !== null) {
+    return { queue: true, policyDisabled: false };
+  }
+  // `boardExtensionWebhook` only consumes `workflow_run`, `release`, `push`; `release`, `push` and
+  // `workflow_run.completed` already matched `classifyBoardWebhook` above.
+  if (event === 'workflow_run') {
+    const [ext] = await sql`SELECT 1 FROM public_board_extensions WHERE repository_id=${repoId} AND enabled=1 LIMIT 1`;
+    if (ext) return { queue: true, policyDisabled: false };
+  }
+  return { queue: false, policyDisabled: false };
+}
 
 /**
  * Fail-closed security revocations, before HTTP 200 and without external network calls: a revoked App authorization ends
@@ -229,9 +360,28 @@ export async function acceptWebhook(
         body = staged.get(projectId ?? '') ?? await writeDeliveryBody(store, projectId, id, bytes);
         staged.set(projectId ?? '', body);
       }
-      const shouldQueue = accepted && !duplicate && !appControl && !!payload && (!!owner || (!!repoId && event !== 'ping'));
+      const enqueueDecision = accepted && !duplicate && !appControl && !!payload
+        ? await shouldEnqueueWebhook(store, sql, {
+          accountId,
+          projectId,
+          repoId,
+          event,
+          action,
+          payload,
+          nowMs: Date.now(),
+        })
+        : { queue: false, policyDisabled: false };
+      const shouldQueue = enqueueDecision.queue;
       const response: Json = accepted
-        ? { ok: true, record_id: id, duplicate, accepted: true, queued: shouldQueue, tasks_created: 0 }
+        ? {
+          ok: true,
+          record_id: id,
+          duplicate,
+          accepted: true,
+          queued: shouldQueue,
+          tasks_created: 0,
+          ...(projectId && !duplicate && !shouldQueue && enqueueDecision.policyDisabled ? { review_outcome: 'project_disabled' } : {}),
+        }
         : { ok: false, error: outcome, record_id: id };
 
       // A refused request is archived as a bounded digest; only an accepted one keeps its body for replay and audit.
