@@ -17,6 +17,7 @@ import { commands as catalogCommands } from '../../../../dist/management/catalog
 import { batchBytes } from '../../../../dist/agent/tool-context.js';
 import { seed } from '../../../fixtures/store.mjs';
 import { copyGet, auditAll, copyAll } from '../../../fixtures/identity-copies.mjs';
+import { TaskError } from '../../../../dist/agent/common.js';
 const project={project_id:'101'},workflow={...project,workflow_id:'review.issue'},task={...project,task_id:'blocked'};
 const service=h=>new ManagementService(h.store,new RuleService(h.store),new TaskCommands(h.store));
 
@@ -1057,4 +1058,61 @@ test('ManagementAgent.resumeWeb() compatibly resumes legacy_unknown web turns wi
   assert.match(trustedReq.messages[0].content, /Reply in English\./, 'project_private turn must still receive profile language');
   assert.match(trustedReq.messages[0].content, /concise/, 'project_private turn must still receive profile detail');
   assert.ok(JSON.stringify(trustedReq.messages).includes('SecretProfileAlias'), 'project_private turn must still inject private_presentation_context');
+});
+
+test('management turns preserve assistant_computer_disk_full detail and log redacted diagnostics for unexpected errors', async t => {
+  let injectMode = 'disk_full';
+  const rawToken = 'ghp_1234567890abcdef1234567890abcdef1234';
+  let capturedManagement = null;
+  const { admin } = await managementFixture(t, {
+    onChannels: service => {
+      capturedManagement = service.management;
+      const assistants = service.management.service.assistants;
+      const origTurn = assistants.turn.bind(assistants);
+      assistants.turn = options => {
+        const computer = origTurn(options);
+        computer.sessionWorkspace = async () => {
+          if (injectMode === 'disk_full') {
+            throw new TaskError('assistant_computer_disk_full', 'failed', `宿主机数据盘剩余空间低于安全预留，已拒绝创建助手电脑以保护控制面与持久化数据。（${rawToken}）`);
+          }
+          if (injectMode === 'unexpected') {
+            throw new Error(`unexpected storage crash with secret ${rawToken}`);
+          }
+          return { manager: undefined, async release() {}, async call() { throw new Error('computer_not_configured'); } };
+        };
+        return computer;
+      };
+    },
+  });
+  assert.ok(capturedManagement);
+  const convId = (await admin('/api/management/conversations', 'POST', { scope: 'project:101' })).value.conversation.id;
+
+  // 1. TaskError('assistant_computer_disk_full') records exact code + redacted detail instead of management_agent_failed.
+  const first = (await admin(`/api/management/conversations/${convId}/messages`, 'POST', { source_message: 'disk-full-1', content: '查一下当前状态' })).value;
+  const firstResult = await settled(admin, convId, first.id);
+  assert.equal(firstResult.messages.find(m => m.id === first.id).state, 'failed');
+  const firstError = firstResult.events.find(e => e.message_id === first.id && e.type === 'error');
+  assert.equal(firstError.data.error, 'assistant_computer_disk_full');
+  assert.match(firstError.data.detail, /宿主机数据盘剩余空间低于安全预留.*\[REDACTED\]/);
+  assert.equal(firstError.data.detail.includes(rawToken), false);
+
+  // 2. Unexpected non-HttpError / non-TaskError falls back to management_agent_failed and logs one redacted diagnostic line.
+  injectMode = 'unexpected';
+  const logged = [];
+  const origConsoleError = console.error;
+  console.error = (...args) => logged.push(args);
+  t.after(() => { console.error = origConsoleError; });
+  const second = (await admin(`/api/management/conversations/${convId}/messages`, 'POST', { source_message: 'unexpected-1', content: 'PRIVATE_USER_PROMPT_NEVER_LOGGED' })).value;
+  const secondResult = await settled(admin, convId, second.id);
+  assert.equal(secondResult.messages.find(m => m.id === second.id).state, 'failed');
+  const secondError = secondResult.events.find(e => e.message_id === second.id && e.type === 'error');
+  assert.equal(secondError.data.error, 'management_agent_failed');
+  const diag = logged.find(entry => entry[0] === '[management] unexpected turn error:');
+  assert.ok(diag, 'expected redacted console.error diagnostic for unexpected error');
+  assert.equal(diag[1].conversation_id, convId);
+  assert.equal(diag[1].message_id, second.id);
+  assert.equal(diag[1].name, 'Error');
+  assert.match(diag[1].message, /unexpected storage crash with secret \[REDACTED\]/);
+  assert.equal(JSON.stringify(diag).includes(rawToken), false);
+  assert.equal(JSON.stringify(diag).includes('PRIVATE_USER_PROMPT_NEVER_LOGGED'), false);
 });

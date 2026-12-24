@@ -139,6 +139,24 @@ const stepDuration = event => {
   if (event.duration_ms === null || event.duration_ms === undefined) return ' · 耗时未记录';
   return event.duration_ms < 1 ? ' · 耗时不足 1 毫秒' : event.duration_ms < 1000 ? ` · 耗时 ${event.duration_ms} 毫秒` : ` · 耗时 ${(event.duration_ms / 1000).toFixed(1)} 秒`;
 };
+const normalizeChannelNotice = value => String(value || '').replace(/\s+/g, ' ').trim();
+const channelStepSummary = event => {
+  const parts = [channelTime(event.created_at), channelStepLabels[event.type] || event.type];
+  if (event.name) parts.push(channelToolLabels[event.name] || event.name);
+  if (event.type === 'model_retry' && Number.isSafeInteger(event.retry) && Number.isSafeInteger(event.retries)) {
+    parts.push(`第 ${event.retry}/${event.retries} 次`);
+  }
+  const code = typeof event.error === 'string' ? event.error.trim() : '';
+  const detail = normalizeChannelNotice(event.detail);
+  if (code || detail) {
+    const mapped = code ? normalizeChannelNotice(employeeError(code)) : '';
+    const reason = detail || (mapped && mapped !== code ? mapped : '');
+    if (reason && code) parts.push(`${reason}（${code}）`);
+    else if (reason) parts.push(reason);
+    else parts.push(code);
+  }
+  return parts.join(' · ') + stepDuration(event);
+};
 const channelChatStateLabel = state => ({ removed: '已移出', archived: '已归档', connector_deleted: '应用已删除' })[state] || '';
 
 async function renderChannelConsole(request) {
@@ -515,8 +533,29 @@ async function renderChannelConversationWorkspace({ target, request, admin = fal
         else if (value.state === 'stopped') row.append(note('已在控制台停止，不再发送最终回答；已发出的进展消息保留。'));
         else if (value.silent) row.append(note('本轮保持安静，未发送回答' + (value.silent_reason ? '：' + value.silent_reason : '。')));
         else if (value.state === 'completed') row.append(note('本轮没有生成可展示的回答。'));
-        if (value.error) row.append(note(employeeError(value.error)));
-        if (value.error_detail) row.append(note('原因：' + value.error_detail));
+        if (value.error || value.error_detail) {
+          const replyNorm = normalizeChannelNotice(value.reply);
+          const code = typeof value.error === 'string' ? value.error.trim() : '';
+          const detail = normalizeChannelNotice(value.error_detail);
+          const mapped = code ? normalizeChannelNotice(employeeError(code)) : '';
+          const hasMapped = Boolean(mapped && mapped !== code);
+          const mappedRepeatsReply = Boolean(hasMapped && replyNorm && (replyNorm === mapped || replyNorm.includes(mapped) || mapped.includes(replyNorm)));
+          const detailRepeatsReply = Boolean(detail && replyNorm && (replyNorm === detail || replyNorm.includes(detail)));
+          if (code) {
+            if (conversationMode === 'management' && (mappedRepeatsReply || detailRepeatsReply)) {
+              row.append(note(`错误码：${code}`));
+            } else if (hasMapped) {
+              row.append(note(`${mapped}（错误码：${code}）`));
+            } else if (conversationMode === 'management') {
+              row.append(note(`错误码：${code}`));
+            } else {
+              row.append(note(code));
+            }
+          }
+          if (detail && !detailRepeatsReply && (!hasMapped || detail !== mapped)) {
+            row.append(note('原因：' + value.error_detail));
+          }
+        }
         history.append(row);
       }
     }
@@ -537,7 +576,7 @@ async function renderChannelConversationWorkspace({ target, request, admin = fal
       if (!after) box.replaceChildren();
       for (const event of Array.isArray(result.events) ? result.events : []) {
         if (!event || typeof event !== 'object') continue;
-        box.append(element('p', `${channelTime(event.created_at)} · ${channelStepLabels[event.type] || event.type}${event.name ? ' · ' + (channelToolLabels[event.name] || event.name) : ''}${stepDuration(event)}`, 'channel-step'));
+        box.append(element('p', channelStepSummary(event), 'channel-step'));
       }
       if (result.coverage === 'legacy_steps_unavailable') box.append(note('这轮执行发生在步骤记录启用前，没有可补写的执行步骤。'));
       if (result.has_more) { const next = button('更多执行步骤', async () => { next.remove(); await readSteps(turn, box, result.next_after); }, 'quiet'); box.append(next); }

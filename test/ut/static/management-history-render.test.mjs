@@ -575,3 +575,156 @@ test('an orphan paused turn settled to interrupted via management_resume_unclaim
   assert.equal(page.run(`panel.querySelector('.management-send').disabled`), false);
   await (await page.run('view')).dispose();
 });
+
+test('Feishu conversation replay renders private turn error/detail without duplicating reply and shows error reasons in execution steps', async () => {
+  const chatId = 'b'.repeat(48);
+  const now = Date.parse('2026-12-24T12:00:00.000Z');
+  const diskReply = '宿主机数据盘剩余空间低于安全预留，已拒绝创建或写入助手电脑；请管理员在控制台「系统设置 → 存储与清理」查看占用并清理磁盘后重试。';
+  const diskDetail = '宿主机数据盘剩余空间低于安全预留，已拒绝创建助手电脑以保护控制面与持久化数据。';
+  const cfgNotice = '管理助手尚未配置模型，请超级管理员在控制台「系统设置 → 平台助手与记忆」中为它选择共享模型。';
+  const page = loadConsole([
+    'static/app.js',
+    'static/views.js',
+    'static/project.js',
+    'static/channels.js',
+    'static/channel-console.js',
+  ], (_method, path) => {
+    if (path.startsWith('/api/channels/conversations')) {
+      return [200, { conversations: [], total: 0, counts: { group: 0, private: 1 }, next_offset: null }];
+    }
+    if (path.startsWith(`/api/channels/chats/${chatId}/timeline`)) {
+      return [200, {
+        chat: { id: chatId, chat_id: 'oc_dm_err', type: 'p2p', display_name: '测试私聊', app_name: '研发助手', tenant_name: '示例企业', state: 'active', revision: 1, can_manage: true, can_sync: true },
+        messages: [],
+        conversation: {
+          mode: 'management',
+          can_continue: true,
+          next_offset: null,
+          usage: { requests: 0 },
+          turns: [
+            {
+              id: 'turn-disk-full',
+              source_message: 'feishu:in-1',
+              created_at: now,
+              state: 'failed',
+              state_label: '未完成',
+              role_id: '管理助手',
+              reply: diskReply,
+              error: 'assistant_computer_disk_full',
+              error_detail: diskDetail,
+              delivery: { state: 'sent', error: null },
+              messages: [],
+              incoming_messages: [],
+            },
+            {
+              id: 'turn-dup-notice',
+              source_message: 'feishu:in-2',
+              created_at: now + 1000,
+              state: 'failed',
+              state_label: '未完成',
+              role_id: '管理助手',
+              reply: cfgNotice,
+              error: 'service_role_model_not_configured',
+              error_detail: cfgNotice,
+              delivery: { state: 'sent', error: null },
+              messages: [],
+              incoming_messages: [],
+            },
+          ],
+        },
+        gaps: [],
+        sync_state: 'idle',
+        read_at: now + 2000,
+      }];
+    }
+    if (path.startsWith(`/api/channels/chats/${chatId}/turns/turn-disk-full`)) {
+      return [200, {
+        events: [
+          { sequence: 1, type: 'running', name: '', created_at: now },
+          { sequence: 2, type: 'model_retry', name: '', retry: 1, retries: 5, error: 'model_unavailable', created_at: now + 50 },
+          { sequence: 3, type: 'tool_error', name: 'management_command', error: 'capability_forbidden', created_at: now + 80 },
+          { sequence: 4, type: 'error', name: '', error: 'assistant_computer_disk_full', detail: diskDetail, created_at: now + 140 },
+        ],
+        has_more: false,
+        next_after: 4,
+        coverage: 'recorded_steps',
+      }];
+    }
+    if (path.startsWith(`/api/channels/chats/${chatId}/tasks`)) {
+      return [200, { tasks: [], own_tasks: [], next_offset: null }];
+    }
+    return [200, {}];
+  });
+
+  page.run(`
+    try { Object.defineProperty(Node.prototype, 'isConnected', { configurable: true, get() { return true; } }); } catch {}
+    me = { id: 'u1', role: 'super_admin', csrf_token: 'csrf' };
+    renderVersion = 1;
+    var consoleMedia = { matches: false };
+    location.hash = '#/conversations/${chatId}';
+  `);
+
+  // Verify exact-match precedence in employeeError (assistant_computer_disk_full must not match disk_full).
+  assert.match(page.run(`employeeError('assistant_computer_disk_full')`), /已拒绝创建或写入助手电脑/);
+  assert.match(page.run(`employeeError('disk_full')`), /宿主机或工作卷数据盘剩余空间低于安全预留/);
+  assert.match(page.run(`employeeError('assistant_computer_unavailable')`), /助手电脑暂不可用/);
+
+  await page.run(`renderChannelConsole(1)`);
+  const runs = page.$('console-page').querySelectorAll('.channel-run');
+  assert.equal(runs.length, 2);
+
+  // Turn 1: disk_full shows reply once, error code, and root-cause detail without duplicating the reply guidance sentence.
+  const firstRunText = textOf(runs[0]);
+  assert.equal(firstRunText.split(diskReply).length - 1, 1, 'reply text must not be duplicated');
+  assert.match(firstRunText, /错误码：assistant_computer_disk_full/);
+  assert.match(firstRunText, /原因：宿主机数据盘剩余空间低于安全预留，已拒绝创建助手电脑以保护控制面与持久化数据。/);
+
+  // Turn 2: error_detail identical to reply is deduplicated cleanly while preserving the error code.
+  const secondRunText = textOf(runs[1]);
+  assert.equal(secondRunText.split(cfgNotice).length - 1, 1, 'identical notice must not be repeated below reply');
+  assert.match(secondRunText, /错误码：service_role_model_not_configured/);
+  assert.doesNotMatch(secondRunText, /原因：/);
+
+  // Expanding execution steps displays detailed error, tool_error, and model_retry descriptions.
+  page.run(`
+    const details = document.getElementById('console-page').querySelectorAll('.channel-run')[0].querySelector('details');
+    details.open = true;
+    for (const listener of details.listeners.toggle || []) listener({ type: 'toggle', target: details });
+  `);
+  await waitUntil(page, `document.getElementById('console-page').querySelectorAll('.channel-step').length === 4`, 'channel steps rendered');
+  const steps = JSON.parse(page.run(`JSON.stringify(document.getElementById('console-page').querySelectorAll('.channel-step').map(n => n.textContent))`));
+  assert.match(steps[0], /开始执行$/);
+  assert.match(steps[1], /模型请求失败，等待后重试 · 第 1\/5 次 · model_unavailable/);
+  assert.match(steps[2], /工具调用失败 · 执行管理操作 · .*config\.write.*（capability_forbidden）/);
+  assert.match(steps[3], /本轮失败 · 宿主机数据盘剩余空间低于安全预留，已拒绝创建助手电脑以保护控制面与持久化数据。（assistant_computer_disk_full）/);
+});
+
+test('web management assistant renders readable Chinese guidance for assistant_computer_unavailable and assistant_computer_disk_full', async () => {
+  const at = '2026-12-24T12:10:00.000Z';
+  const conversation = { id: 'c-comp', scope: 'project:101', title: '助手电脑报错', created_at: at, last_activity_at: at };
+  const messages = [
+    { id: 'm1', state: 'failed', input: { content: '第一轮：不可用' }, created_at: at, updated_at: at },
+    { id: 'm2', state: 'failed', input: { content: '第二轮：磁盘满' }, created_at: at, updated_at: at },
+  ];
+  const events = [
+    { sequence: 1, message_id: 'm1', type: 'error', data: { error: 'assistant_computer_unavailable' }, created_at: at },
+    { sequence: 2, message_id: 'm2', type: 'error', data: { error: 'assistant_computer_disk_full', detail: '宿主机数据盘剩余空间低于安全预留，已拒绝创建助手电脑以保护控制面与持久化数据。' }, created_at: at },
+  ];
+  const page = setupConversationConsole((_method, path) => {
+    if (path === '/api/management/query') return [200, { projects: [{ id: '101', full_name: 'acme/alpha', enabled: true, configuration_gaps: [] }], pending_repositories: [] }];
+    if (path === '/api/management/conversations') return [200, { conversations: [conversation] }];
+    if (path === '/api/management/conversations/c-comp/events?limit=15') return [200, { conversation, messages, events, has_older: false, oldest_cursor: null, latest_sequence: 2, title_pending: false }];
+    return [404, { error: 'not_found' }];
+  });
+  page.run(`
+    document.removeEventListener = () => {};
+    var panel = Object.assign(document.createElement('section'), { isConnected: true });
+    var view = renderManagement(panel, '101');
+  `);
+  await page.run('view');
+  await waitUntil(page, `panel.querySelector('.management-status').textContent.startsWith('就绪')`, 'computer error conversation ready');
+  const notices = JSON.parse(page.run(`JSON.stringify(panel.querySelectorAll('.management-run-notice').map(n => n.textContent))`));
+  assert.match(notices[0], /助手电脑暂不可用.*系统设置 → 存储与清理.*（assistant_computer_unavailable）/);
+  assert.match(notices[1], /宿主机数据盘剩余空间低于安全预留，已拒绝创建助手电脑以保护控制面与持久化数据。（assistant_computer_disk_full）/);
+  await (await page.run('view')).dispose();
+});

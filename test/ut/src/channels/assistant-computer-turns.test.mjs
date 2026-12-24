@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { openStore, seed } from '../../../fixtures/store.mjs';
-import { Redactor } from '../../../../dist/agent/common.js';
+import { Redactor, TaskError } from '../../../../dist/agent/common.js';
+import { HttpError } from '../../../../dist/core/security.js';
 import { AssistantComputerService, assistantComputerTools, assistantSessionCwd, computerInstructions, ownerId } from '../../../../dist/service-roles/assistant-computers.js';
 import { assistantCommentMediaSchema } from '../../../../dist/github/pull-request-media.js';
 import { checkoutRepositoryTool } from '../../../../dist/service-roles/checkout.js';
@@ -679,4 +680,92 @@ test('runner executor isolates command cwd safely and scoped reap kills only the
     encoding: 'utf8',
     timeout: 30_000,
   });
+});
+
+test('sessionWorkspace turns disk_full refusals on acquire and execute into TaskError(assistant_computer_disk_full) while execute() keeps returning model tool observations', async t => {
+  const f = await fixture(t);
+  const originalCall = f.manager.call.bind(f.manager);
+
+  // 1. disk_full during container acquisition: sessionWorkspace rejects with TaskError + Chinese detail,
+  //    while model tool execute() still catches Refusal and returns a structured observation.
+  let failAcquire = true;
+  let releaseAcquireGate = null;
+  let acquireGate = null;
+  f.manager.call = async (method, path, ...rest) => {
+    if (failAcquire && method === 'PUT' && path.startsWith('/v1/assistant-computers/')) {
+      if (acquireGate) await acquireGate;
+      throw new HttpError(507, 'disk_full');
+    }
+    return originalCall(method, path, ...rest);
+  };
+
+  const runtimeTurn = f.turn('disk-full-acquire');
+  await assert.rejects(
+    runtimeTurn.sessionWorkspace({ id: 'msg-disk-1', conversation_id: 'conv-1', attempt: 1 }, 'a'.repeat(48), new Redactor([]), () => {}),
+    error => error instanceof TaskError
+      && error.code === 'assistant_computer_disk_full'
+      && error.state === 'failed'
+      && /宿主机数据盘剩余空间低于安全预留/.test(error.detail || ''),
+  );
+  await runtimeTurn.close();
+
+  const toolTurn = f.turn('disk-full-tool');
+  const toolResult = await toolTurn.execute('run_command', { command: 'true' });
+  assert.equal(toolResult.error, 'assistant_computer_disk_full');
+  assert.match(toolResult.detail, /宿主机数据盘剩余空间低于安全预留/);
+  await toolTurn.close();
+
+  // Sharing an in-flight warm() acquisition preserves both semantics simultaneously:
+  // execute() receives tool observation while sessionWorkspace() receives TaskError.
+  acquireGate = new Promise(resolve => { releaseAcquireGate = resolve; });
+  const sharedToolTurn = f.turn('disk-full-warm-tool');
+  sharedToolTurn.warm();
+  const pendingTool = sharedToolTurn.execute('run_command', { command: 'true' });
+  const sharedRuntimeTurn = f.turn('disk-full-warm-runtime');
+  sharedRuntimeTurn.warm();
+  const pendingWorkspace = sharedRuntimeTurn.sessionWorkspace({ id: 'msg-disk-2', conversation_id: 'conv-1', attempt: 1 }, 'b'.repeat(48), new Redactor([]), () => {});
+  releaseAcquireGate();
+  acquireGate = null;
+  const sharedToolResult = await pendingTool;
+  assert.equal(sharedToolResult.error, 'assistant_computer_disk_full');
+  await assert.rejects(
+    pendingWorkspace,
+    error => error instanceof TaskError && error.code === 'assistant_computer_disk_full' && /宿主机数据盘剩余空间低于安全预留/.test(error.detail || ''),
+  );
+  await sharedToolTurn.close();
+  await sharedRuntimeTurn.close();
+
+  // 2. disk_full during workspace_init or later deliver() inside sessionWorkspace() also throws TaskError(assistant_computer_disk_full)
+  //    instead of being swallowed as execution_interrupted or runner_operation_failed.
+  failAcquire = false;
+  let failExecuteMode = 'http';
+  f.manager.call = async (method, path, body, ...rest) => {
+    if (method === 'POST' && path.endsWith('/execute')) {
+      if (failExecuteMode === 'http') throw new HttpError(507, 'disk_full');
+      if (failExecuteMode === 'deliver' && body?.request?.type === 'workspace_harness_poll') throw new HttpError(507, 'disk_full');
+      if (failExecuteMode === 'runner_body' && body?.request?.type === 'workspace_harness_poll') return { ok: false, error: 'disk_full', detail: '0 MiB free' };
+    }
+    return originalCall(method, path, body, ...rest);
+  };
+
+  const initDiskFullTurn = f.turn('disk-full-init');
+  await assert.rejects(
+    initDiskFullTurn.sessionWorkspace({ id: 'msg-disk-3', conversation_id: 'conv-1', attempt: 1 }, 'c'.repeat(48), new Redactor([]), () => {}),
+    error => error instanceof TaskError && error.code === 'assistant_computer_disk_full' && /宿主机数据盘剩余空间低于安全预留/.test(error.detail || ''),
+  );
+  await initDiskFullTurn.close();
+
+  failExecuteMode = 'deliver';
+  const deliverDiskFullTurn = f.turn('disk-full-deliver');
+  const space = await deliverDiskFullTurn.sessionWorkspace({ id: 'msg-disk-4', conversation_id: 'conv-1', attempt: 1 }, 'd'.repeat(48), new Redactor([]), () => {});
+  await assert.rejects(
+    space.deliver({ type: 'workspace_harness_poll' }),
+    error => error instanceof TaskError && error.code === 'assistant_computer_disk_full' && /宿主机数据盘剩余空间低于安全预留/.test(error.detail || ''),
+  );
+  failExecuteMode = 'runner_body';
+  await assert.rejects(
+    space.deliver({ type: 'workspace_harness_poll' }),
+    error => error instanceof TaskError && error.code === 'assistant_computer_disk_full' && /0 MiB free/.test(error.detail || ''),
+  );
+  await deliverDiskFullTurn.close();
 });

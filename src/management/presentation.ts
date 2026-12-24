@@ -49,6 +49,9 @@ function managementFailureZh(code:string):string {
   if(code==='channel_image_model_limit'||code==='channel_image_format_unsupported'||code==='channel_binary_requires_computer')return '此附件需要通过已授权项目的电脑工具处理，当前模型不能直接查看。';
   if(code==='service_role_model_not_configured')return '管理助手尚未配置模型，请超级管理员在控制台「系统设置 → 平台助手与记忆」中为它选择共享模型。';
   if(/^service_role_/.test(code))return '管理助手当前不可用，请超级管理员在「系统设置 → 平台助手与记忆」中检查配置。';
+  if(code==='assistant_computer_disk_full')return '宿主机数据盘剩余空间低于安全预留，已拒绝创建或写入助手电脑；请管理员在控制台「系统设置 → 存储与清理」查看占用并清理磁盘后重试。';
+  if(code==='disk_full')return '宿主机或工作卷数据盘剩余空间低于安全预留，本次执行已停止以保护持久化数据；请管理员在控制台「系统设置 → 存储与清理」查看占用并清理磁盘后重试。';
+  if(code==='assistant_computer_unavailable')return '助手电脑暂不可用（服务异常、容器创建失败或暂无可用计算节点），请管理员在控制台「系统设置 → 平台助手与记忆 → 助手电脑」或「系统设置 → 存储与清理」检查状态后重试。';
   if(modelFault.test(code))return '管理助手的模型配置或服务暂不可用，请在控制台检查模型设置后重试。';
   if(outputFault.test(code))return '管理助手的模型返回了无法处理的结果，本次未完成；请重试，持续出现时请在控制台查看执行记录。';
   if(contextFault.test(code))return '本次请求需要的上下文超过模型请求上限，请缩小范围（例如指定项目或时间段）后重试。';
@@ -87,6 +90,9 @@ function managementFailureEn(code:string):string {
   if(code==='channel_image_model_limit'||code==='channel_image_format_unsupported'||code==='channel_binary_requires_computer')return 'This attachment needs computer tools of an authorized project; the current model cannot view it directly.';
   if(code==='service_role_model_not_configured')return 'The management assistant has no model configured. Ask a super administrator to choose a shared model in Console → System settings → Platform assistant and memory.';
   if(/^service_role_/.test(code))return 'The management assistant is currently unavailable. Ask a super administrator to check its configuration in Console → System settings → Platform assistant and memory.';
+  if(code==='assistant_computer_disk_full')return 'Host data disk free space is below the safety reserve, so creating or writing to the assistant computer was refused. Ask an administrator to inspect usage and free space in Console → System settings → Storage and cleanup, then retry.';
+  if(code==='disk_full')return 'Host or volume disk free space is below the safety reserve, so this request stopped to protect persistent data. Ask an administrator to inspect usage and free space in Console → System settings → Storage and cleanup, then retry.';
+  if(code==='assistant_computer_unavailable')return 'The assistant computer is currently unavailable (service error, container creation failed, or no eligible compute node). Ask an administrator to check Console → System settings → Platform assistant and memory → Assistant computers or Storage and cleanup, then retry.';
   if(modelFault.test(code))return 'The management assistant model configuration or service is unavailable. Check the model settings in the console and retry.';
   if(outputFault.test(code))return 'The management assistant model returned output that could not be processed; the request did not complete. Retry, and check execution records in the console if it keeps happening.';
   if(contextFault.test(code))return 'This request needs more context than the model request limit allows. Narrow the scope (for example a specific project or time range) and retry.';
@@ -127,6 +133,10 @@ function maintainerFailureSummary(code:string,category:ServiceFailureCategory):s
     return '本群聊助手的配置已失效，请在控制台检查并重新保存群配置。';
   if(code==='channel_resource_permission_required')
     return '飞书应用缺少图片与文件权限，请在控制台飞书连接设置中补齐权限并发布生效。';
+  if(code==='assistant_computer_disk_full'||code==='disk_full')
+    return '宿主机数据盘剩余空间低于安全预留，已拒绝创建或写入助手电脑，请在控制台「系统设置 → 存储与清理」查看并清理磁盘。';
+  if(code==='assistant_computer_unavailable')
+    return '助手电脑暂不可用（服务异常、容器创建失败或暂无可用计算节点），请在控制台「系统设置 → 平台助手与记忆 → 助手电脑」与「系统设置 → 存储与清理」检查状态。';
   if(category==='model_auth')return '模型服务拒绝认证或访问，请检查模型 API Key 与权限。';
   if(category==='model_config')return '模型配置不可用或已变更，请在控制台检查模型与群配置。';
   if(category==='model_service')return '模型服务返回异常或暂时不可用，请检查模型名称、接口地址与上游服务状态。';

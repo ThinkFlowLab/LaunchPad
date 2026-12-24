@@ -626,5 +626,16 @@ const employeeErrors = { channel_employee_revalidation_required: '群成员正�
   channel_service_ssh_target_unverified: '仅支持勾选已通过连接验证的密钥认证 SSH 主机，请先在 SSH 远程主机页完成验证。',
   shared_model_required: '绑定整个组织时只能选择部署共享模型。',
   model_not_found: '所选模型已不存在，请刷新本页重新选择。',
-  service_role_model_not_configured: '管理助手尚未配置模型，请超级管理员在「系统设置 → 平台助手与记忆」中选择。' };
-const employeeError = value => Object.entries(employeeErrors).find(([key]) => String(value).includes(key))?.[1] || String(value);
+  service_role_model_not_configured: '管理助手尚未配置模型，请超级管理员在「系统设置 → 平台助手与记忆」中选择。',
+  assistant_computer_disk_full: '宿主机数据盘剩余空间低于安全预留，已拒绝创建或写入助手电脑；请管理员在控制台「系统设置 → 存储与清理」查看占用并清理磁盘后重试。',
+  disk_full: '宿主机或工作卷数据盘剩余空间低于安全预留，本次执行已停止以保护持久化数据；请管理员在控制台「系统设置 → 存储与清理」查看占用并清理磁盘后重试。',
+  assistant_computer_unavailable: '助手电脑暂不可用（服务异常、容器创建失败或暂无可用计算节点），请管理员在控制台「系统设置 → 平台助手与记忆 → 助手电脑」或「系统设置 → 存储与清理」检查状态后重试。',
+  computer_not_configured: '当前部署尚未配置助手电脑，请联系超级管理员检查 manager 与助手电脑配置。',
+  conversation_workspace_unavailable: '助手电脑会话工作区初始化失败，请管理员检查助手电脑与容器服务状态后重试。',
+  management_agent_failed: '管理助手执行发生未预期异常，请管理员查看服务端日志与执行步骤。',
+  conversation_failed: '群聊助手执行发生异常，请查看执行步骤或服务端日志。' };
+const employeeError = value => {
+  const text = String(value);
+  if (Object.hasOwn(employeeErrors, text)) return employeeErrors[text];
+  return Object.entries(employeeErrors).find(([key]) => text.includes(key))?.[1] || text;
+};

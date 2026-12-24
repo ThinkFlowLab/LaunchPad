@@ -7,6 +7,7 @@ import { loadConsole } from '../../../fixtures/console-page.mjs';
 import { seed } from '../../../fixtures/store.mjs';
 import { copyGet } from '../../../fixtures/identity-copies.mjs';
 import { channelGet } from '../../../../dist/channels/repo.js';
+import { TaskError } from '../../../../dist/agent/common.js';
 test('group names migrate, fill existing views and refresh without changing chat or assistant revisions', async t => {
   const f = await channelFixture(t), chat = await boundGroup(f), path = `/api/channels/chats/${chat.id}/name`;
   await seed(f.h.store, "UPDATE channel_connectors SET tenant_name='Fixture enterprise' WHERE id=?", f.id);
@@ -645,6 +646,93 @@ test('group visibility fails closed on missing scope/bot removal, deduplicates c
   assert.equal((await f.admin(`/api/channels/admin/conversations/${group.id}/timeline`)).status, 200);
   const bindingsAfterLeave = (await f.admin('/api/channels/service-bindings')).value.bindings.find(b => b.chat_id === group.id);
   assert.equal(bindingsAfterLeave.conversation_url, `#/settings/feishu/conversations/${group.id}`, 'super_admin outside the group routes to global debug page');
+});
+
+test('Feishu private conversation console exposes redacted failure details on turns and error/tool_error/model_retry steps without leaking payloads', async t => {
+  const secretToken = 'sk-proj-secret1234567890abcdef';
+  let injectDiskFull = false;
+  const f = await channelFixture(t);
+  const assistants = f.service.management.service.assistants;
+  const origTurn = assistants.turn.bind(assistants);
+  assistants.turn = options => {
+    const computer = origTurn(options);
+    const origSessionWorkspace = computer.sessionWorkspace.bind(computer);
+    computer.sessionWorkspace = async (...args) => {
+      if (injectDiskFull) {
+        throw new TaskError('assistant_computer_disk_full', 'failed', `宿主机数据盘剩余空间低于安全预留，已拒绝创建助手电脑以保护控制面与持久化数据。（${secretToken}）`);
+      }
+      return origSessionWorkspace(...args);
+    };
+    return computer;
+  };
+
+  // 1. Real private DM turn failing with assistant_computer_disk_full:
+  //    Feishu reply gets actionable Chinese copy, timeline/conversation expose error + redacted error_detail, and steps expose error + detail.
+  injectDiskFull = true;
+  const dmReceipt = await post(f.h, f.id, envelope('帮我查下今天构建失败原因'));
+  assert.equal((await finished(f.h, dmReceipt.value.operation_id)).state, 'failed');
+  await until(() => f.wire.sent.some(item => JSON.stringify(item.content).includes('系统设置 → 存储与清理')));
+  const sentDmText = f.wire.sent.map(item => JSON.stringify(item.content)).join('\n');
+  assert.match(sentDmText, /宿主机数据盘剩余空间低于安全预留/);
+  assert.equal(sentDmText.includes(secretToken), false);
+
+  const dmChat = await channelGet(f.h.store, "SELECT * FROM channel_chats WHERE chat_type='p2p'");
+  const timeline = (await f.admin(`/api/channels/chats/${dmChat.id}/timeline`)).value;
+  const dmTurn = timeline.conversation.turns[0];
+  assert.equal(dmTurn.state, 'failed');
+  assert.equal(dmTurn.error, 'assistant_computer_disk_full');
+  assert.match(dmTurn.error_detail, /宿主机数据盘剩余空间低于安全预留.*\[REDACTED\]/);
+  assert.equal(dmTurn.error_detail.includes(secretToken), false);
+  assert.match(dmTurn.reply, /系统设置 → 存储与清理/);
+  const convView = (await f.admin(`/api/channels/chats/${dmChat.id}/conversation`)).value;
+  assert.equal(convView.turns[0].error, 'assistant_computer_disk_full');
+  assert.equal(convView.turns[0].error_detail, dmTurn.error_detail);
+
+  // Seed tool_call / tool_error / model_retry rows on the same management message to verify projection preserves safe metadata and omits payloads.
+  await f.h.store.pg.sql`INSERT INTO management_events(message_id,type,data,created_at) VALUES
+    (${dmTurn.id}, 'tool_call', ${JSON.stringify({ name: 'management_command', call_id: 'c1', arguments: { secret_arg: 'DO_NOT_LEAK_ARGS' } })}, now()),
+    (${dmTurn.id}, 'tool_error', ${JSON.stringify({ name: 'management_command', call_id: 'c1', error: 'capability_forbidden', detail: `权限不足（${secretToken}）`, result: 'DO_NOT_LEAK_RESULT' })}, now()),
+    (${dmTurn.id}, 'model_retry', ${JSON.stringify({ retry: 2, retries: 5, error: 'model_unavailable', delay_ms: 500, detail: `上游超时（${secretToken}）` })}, now())`;
+
+  const steps = (await f.admin(`/api/channels/chats/${dmChat.id}/turns/${dmTurn.id}`)).value;
+  const serializedSteps = JSON.stringify(steps);
+  assert.equal(serializedSteps.includes('DO_NOT_LEAK_ARGS'), false);
+  assert.equal(serializedSteps.includes('DO_NOT_LEAK_RESULT'), false);
+  assert.equal(serializedSteps.includes(secretToken), false);
+
+  const errorStep = steps.events.find(e => e.type === 'error');
+  assert.equal(errorStep.error, 'assistant_computer_disk_full');
+  assert.match(errorStep.detail, /宿主机数据盘剩余空间低于安全预留.*\[REDACTED\]/);
+
+  const toolErrStep = steps.events.find(e => e.type === 'tool_error');
+  assert.equal(toolErrStep.name, 'management_command');
+  assert.equal(toolErrStep.error, 'capability_forbidden');
+  assert.match(toolErrStep.detail, /权限不足（\[REDACTED\]）/);
+  assert.equal(toolErrStep.arguments, undefined);
+  assert.equal(toolErrStep.result, undefined);
+
+  const retryStep = steps.events.find(e => e.type === 'model_retry');
+  assert.equal(retryStep.retry, 2);
+  assert.equal(retryStep.retries, 5);
+  assert.equal(retryStep.error, 'model_unavailable');
+  assert.match(retryStep.detail, /上游超时（\[REDACTED\]）/);
+
+  // 2. Group chat failed turn also attaches redacted error + detail onto its error step in turns/:turnId.
+  injectDiskFull = false;
+  await repositoryAssistant(f);
+  const group = await boundGroup(f);
+  injectDiskFull = true;
+  const grpReceipt = await post(f.h, f.id, inGroup('群里查下状态', 'ou_bob'));
+  assert.equal((await finished(f.h, grpReceipt.value.operation_id)).state, 'failed');
+  const grpTimeline = (await f.admin(`/api/channels/chats/${group.id}/timeline`)).value;
+  const grpTurn = grpTimeline.conversation.turns[0];
+  assert.equal(grpTurn.error, 'assistant_computer_disk_full');
+  assert.match(grpTurn.error_detail, /宿主机数据盘剩余空间低于安全预留.*\[REDACTED\]/);
+  const grpSteps = (await f.admin(`/api/channels/chats/${group.id}/turns/${grpTurn.id}`)).value;
+  const grpErrStep = grpSteps.events.find(e => e.type === 'error');
+  assert.equal(grpErrStep.error, 'assistant_computer_disk_full');
+  assert.match(grpErrStep.detail, /宿主机数据盘剩余空间低于安全预留.*\[REDACTED\]/);
+  assert.equal(JSON.stringify(grpSteps).includes(secretToken), false);
 });
 
 

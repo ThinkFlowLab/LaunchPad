@@ -160,6 +160,7 @@ export class Workspace {
       operations.delete(id);operations.set(id,input.request);
       try{response=await this.manager.call('POST',`/v1/projects/${this.task.repository_id}/execute`,(ssh||secrets)?{...input,...(ssh?{ssh}:{}),...(secrets?{secrets}:{})}:input,wait);}
       catch(error){
+        if(error instanceof TaskError)throw error;
         const code=error instanceof HttpError?error.code:null,what=`${request.type}${request.path?' '+request.path:''}`;
         if(code==='runner_request_too_large'){
           const extra=error instanceof HttpError&&error.detail&&typeof error.detail==='object'&&!Array.isArray(error.detail)?error.detail as Record<string,any>:null;
@@ -228,6 +229,7 @@ export class Workspace {
       response=await this.manager.call('POST',`/v1/projects/${this.task.repository_id}/execute`,{operation_id:randomId(),generation:this.task.generation,
         request:{...request,workspace_id:this.task.workspace_id},...(ssh?{ssh}:{}),...(secrets?{secrets}:{})},90000);
     } catch (error) {
+      if (error instanceof TaskError) throw error;
       if (error instanceof HttpError && error.code === 'disk_full') stop('disk_full','waiting_environment',`manager 的数据盘空间不足，调用未完成：${request.type}`);
       // No answer came back (ManagerClient's timeout, a dropped connection, a body it could not read): named apart from a
       // runner's refusal, so a caller that only reads can ask again (#1460).

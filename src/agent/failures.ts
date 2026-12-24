@@ -26,7 +26,7 @@ const causes: Record<FailureCause,{label:string,codes:string[]}> = {
     'claude_not_configured','claude_configuration_invalid','claude_restricted_gateway_required','claude_platform_unsupported','claude_binary_unavailable','claude_state_directory_invalid','claude_version_unsupported',
     'claude_protocol_incompatible','claude_gateway_scope_unverified','claude_gateway_protocol_invalid','claude_timeout','claude_stream_interrupted','claude_stream_truncated','claude_process_exit','claude_result_missing','claude_capability_mismatch',
     // #671: the data disk of the control plane or the manager is full; a repeated call whose stored result was removed.
-    'disk_full','operation_result_expired',
+    'disk_full','assistant_computer_disk_full','assistant_computer_unavailable','operation_result_expired',
     // #705/#1260: read-only /opt/agent-tools volume availability, compatibility, archive integrity and isolated installer.
     'agent_tools_volume_missing','cli_not_installed','cli_version_incompatible','platform_arch_unsupported','agent_tool_invalid','agent_tool_hash_mismatch','agent_tool_archive_invalid','agent_tool_isolated_installer_required','agent_tool_version_unverified'] },
   repository: { label:'仓库内容或规则', codes:['repository_has_no_commit','credential_in_repository','unsafe_repository_path','repository_path_conflict',

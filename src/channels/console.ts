@@ -2,6 +2,7 @@ import {oldRows} from '../tasks/repo/shape.js';
 import type { ActorContext } from '../identity/authorization.js';
 import { assertCurrent, authorize } from '../identity/authorization.js';
 import { fail, HttpError, type Json } from '../core/security.js';
+import { configuredRedactor, publicText } from '../core/redaction.js';
 import { traceClean } from '../tasks/trace.js';
 import type { Row, Store } from '../storage/database.js';
 import type { ChannelEvent } from './types.js';
@@ -17,6 +18,25 @@ import { channelAll, channelRun, channelTransaction } from './repo.js';
 import { channelGet } from './repo.js';
 
 const LIST_VERIFY_CONCURRENCY = 4;
+
+const parseEventData = (raw: unknown): Record<string, unknown> => {
+  try {
+    const parsed = JSON.parse(String(raw ?? '{}'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
+  } catch {
+    return {};
+  }
+};
+const sanitizeErrorCode = (value: unknown): string | undefined => {
+  if (typeof value !== 'string') return undefined;
+  const code = value.trim();
+  return code ? code.slice(0, 120) : undefined;
+};
+const sanitizeStepText = (store: Store, value: unknown): string | undefined => {
+  if (typeof value !== 'string') return undefined;
+  const cleaned = publicText(value, configuredRedactor(store)).replace(/\s+/g, ' ').trim();
+  return cleaned ? cleaned.slice(0, 600) : undefined;
+};
 
 const pageOffset = (value: unknown): number => {
   const offset = Number(value ?? 0);
@@ -232,9 +252,12 @@ export class ChannelConsole {
       chat.provider, chat.app_id, chat.installation_tenant, chat.installation_tenant, chat.chat_id,
       ...connectors, chat.id)).map(row => row.id);
   }
-  private async personalReply(message: Row): Promise<string> {
+  private async personalProjection(message: Row): Promise<{ reply: string; error: string | null; error_detail?: string }> {
     const store = this.service.store;
     const reply = await lastEvent(store, String(message.id), 'reply'), error = await lastEvent(store, String(message.id), 'error');
+    const errorData = error ? parseEventData(error.data) : null;
+    const errorCode = errorData ? sanitizeErrorCode(errorData.error) ?? null : null;
+    const errorDetail = errorData ? (sanitizeStepText(store, errorData.detail) ?? sanitizeStepText(store, errorData.notice)) : undefined;
     const operations = oldRows(await store.pg.sql`SELECT * FROM management_commands WHERE source_conversation=${String(message.conversation_id)}
       AND source_message=${String(message.source_message)} ORDER BY created_at,id COLLATE "C"`) as Row[];
     const taskIds = operations.map(op => JSON.parse(op.target).task_id).filter(id => typeof id === 'string');
@@ -246,7 +269,8 @@ export class ChannelConsole {
       return `${project}${task ? ' · ' + task.summary : ''}：${commands[op.operation]?.description ?? op.operation}\n${managementStates[op.state] ?? op.state}${result.error ? '；' + managementFailure(String(result.error)) : ''}`;
     });
     const answer = reply && !operations.some(op => op.state !== 'succeeded') ? JSON.parse(String(reply.data)).text : '';
-    return [...receipts, answer, error ? managementFailure(JSON.parse(String(error.data)).error) : ''].filter(Boolean).join('\n\n') || managementStates[message.state] || '请求已记录，请在控制台查看进展。';
+    const text = [...receipts, answer, errorCode ? managementFailure(errorCode) : ''].filter(Boolean).join('\n\n') || managementStates[message.state] || '请求已记录，请在控制台查看进展。';
+    return { reply: text, error: errorCode, ...(errorDetail ? { error_detail: errorDetail } : {}) };
   }
   async conversation(actor: ActorContext, id: string, offset = 0, options: { admin?: boolean } = {}): Promise<Json> {
     return this.view(actor, await this.chat(actor, id, options), pageOffset(offset), options);
@@ -274,8 +298,10 @@ export class ChannelConsole {
     const fullBinding = !!binding && (Boolean(options.admin) || manageable || (options.canHistory ?? await this.canAuthorizeHistory(actor, String(chat.id))));
     const name = await this.service.members.namer(chat), senderName = (event: ChannelEvent) => name({ id: event.actor_id, tenant: event.actor_tenant });
     // A personal turn's progress messages and reply are its events, in PostgreSQL.
-    const said = new Map(mode === 'management' ? await Promise.all(turns.slice(0, 50).map(async turn =>
-      [String(turn.id), { messages: await this.service.management.stageMessages(String(turn.id)), reply: await this.personalReply(turn) }] as const)) : []);
+    const said = new Map(mode === 'management' ? await Promise.all(turns.slice(0, 50).map(async turn => {
+      const [messages, outcome] = await Promise.all([this.service.management.stageMessages(String(turn.id)), this.personalProjection(turn)]);
+      return [String(turn.id), { messages, ...outcome }] as const;
+    })) : []);
     const owner = mode === 'management' ? (await channelGet(store, 'SELECT principal_id FROM channel_personal_owners WHERE chat_id=?', chat.id))?.principal_id ?? '' : '';
     const current = mode === 'management' ? (await channelGet(store, "SELECT conversation_id FROM channel_sessions WHERE connector_id=? AND chat_id=? AND project_id='' AND principal_id=?", chat.connector_id, chat.chat_id,
       owner)) : undefined;
@@ -283,9 +309,16 @@ export class ChannelConsole {
       ...(mode === 'management' ? { management_conversation_id: current?.conversation_id ?? null,
         can_continue: !!(await channelGet(store, 'SELECT 1 FROM channel_personal_owners WHERE chat_id=? AND principal_id=?', chat.id, actor.principal_id)) }
         : binding ? { binding: fullBinding ? await this.service.serviceBindings.view(binding) : this.service.serviceBindings.summaryView(binding), can_manage: manageable } : {}),
-      turns: await Promise.all(turns.slice(0, 50).map(async turn => mode === 'management' ? { id: turn.id, source_message: turn.source_message, created_at: turn.created_at,
-        state: managementStates[turn.state] ?? turn.state, request: JSON.parse(turn.input).content, messages: said.get(String(turn.id))!.messages,
-        incoming_messages: await this.service.turnMessages.list(turn.id, senderName), reply: said.get(String(turn.id))!.reply, role_id: '管理助手' }
+      turns: await Promise.all(turns.slice(0, 50).map(async turn => mode === 'management' ? (async () => {
+        const entry = said.get(String(turn.id))!;
+        return {
+          id: turn.id, source_message: turn.source_message, created_at: turn.created_at,
+          state: managementStates[turn.state] ?? turn.state, request: JSON.parse(turn.input).content, messages: entry.messages,
+          incoming_messages: await this.service.turnMessages.list(turn.id, senderName),
+          error: entry.error, ...(entry.error_detail ? { error_detail: entry.error_detail } : {}),
+          reply: entry.reply, role_id: '管理助手',
+        };
+      })()
         : binding ? { id: turn.id, source_message: turn.source_message, state: turn.state, error: turn.error, ...(turn.error_detail ? { error_detail: turn.error_detail } : {}), created_at: turn.created_at, updated_at: turn.updated_at,
           role_id: turn.service_role_id === groupAssistant ? '群聊助手' : roles.get(turn.service_role_id) ?? '群聊助手', can_stop: manageable && turn.state === 'running',
           messages: (await this.service.serviceSessions.messages(turn.id)).map(m => ({ sequence: m.sequence, text: m.text, created_at: m.created_at })),
@@ -399,9 +432,13 @@ export class ChannelConsole {
         (SELECT MIN(r.ended_at) FROM channel_service_events r WHERE r.turn_id=e.turn_id AND r.call_id=e.call_id
           AND r.ended_at IS NOT NULL AND r.sequence>e.sequence) AS finished_at
         FROM channel_service_events e WHERE e.turn_id=? AND e.sequence>? ORDER BY e.sequence LIMIT 101`, turnId, after));
+      const turnError = sanitizeErrorCode(turn.error);
+      const turnDetail = sanitizeStepText(store, turn.error_detail);
       const events = rows.slice(0, 100).map(row => ({ sequence: row.sequence, type: row.type, name: row.name, created_at: row.created_at,
         ...(row.call_id ? { call_id: row.call_id } : {}),
-        ...(row.type === 'tool_call' ? { duration_ms: row.started_at !== null && row.finished_at !== null ? Number(row.finished_at) - Number(row.started_at) : null } : {}) }));
+        ...(row.type === 'tool_call' ? { duration_ms: row.started_at !== null && row.finished_at !== null ? Number(row.finished_at) - Number(row.started_at) : null } : {}),
+        ...(row.type === 'error' && turnError ? { error: turnError } : {}),
+        ...(row.type === 'error' && turnDetail ? { detail: turnDetail } : {}) }));
       return { events, has_more: rows.length > 100, next_after: events.at(-1)?.sequence ?? after,
         coverage: rows.length || after ? 'recorded_steps' : 'legacy_steps_unavailable' };
     }
@@ -409,11 +446,30 @@ export class ChannelConsole {
     if (!sessions.length) return { events: [], has_more: false, coverage: 'legacy_steps_unavailable' };
     const [message] = await store.pg.sql`SELECT id FROM management_messages WHERE id=${turnId} AND conversation_id=ANY(${sessions}::text[])`;
     if (!message) return fail(404, 'channel_turn_not_found');
-    // Publish step names and outcomes, never the management tool's payload or provisional model text.
+    // Publish step names and safe failure metadata, never tool arguments, result bodies or model reasoning.
     const rows = oldRows(await store.pg.sql`SELECT sequence,type,data,created_at FROM management_events WHERE message_id=${turnId} AND sequence>${after}
-      AND type IN ('running','model_start','model_request','tool_call','tool_result','tool_error','done','error','stopped') ORDER BY sequence LIMIT 101`);
-    return { events: rows.slice(0, 100).map(row => ({ sequence: row.sequence, type: row.type, name: String(JSON.parse(String(row.data)).name ?? ''), created_at: Date.parse(String(row.created_at)) })),
-      has_more: rows.length > 100, next_after: rows.slice(0, 100).at(-1)?.sequence ?? after, coverage: 'recorded_steps' };
+      AND type IN ('running','model_start','model_request','model_retry','tool_call','tool_result','tool_error','done','error','stopped') ORDER BY sequence LIMIT 101`);
+    const page = rows.slice(0, 100).map(row => {
+      const data = parseEventData(row.data);
+      const step: Json = {
+        sequence: row.sequence,
+        type: row.type,
+        name: typeof data.name === 'string' ? data.name : '',
+        created_at: Date.parse(String(row.created_at)),
+      };
+      if (row.type === 'error' || row.type === 'tool_error' || row.type === 'model_retry') {
+        const error = sanitizeErrorCode(data.error);
+        const detail = sanitizeStepText(store, data.detail) ?? sanitizeStepText(store, data.notice);
+        if (error) step.error = error;
+        if (detail) step.detail = detail;
+        if (row.type === 'model_retry') {
+          if (Number.isSafeInteger(data.retry)) step.retry = data.retry;
+          if (Number.isSafeInteger(data.retries)) step.retries = data.retries;
+        }
+      }
+      return step;
+    });
+    return { events: page, has_more: rows.length > 100, next_after: page.at(-1)?.sequence ?? after, coverage: 'recorded_steps' };
   }
   async tasks(actor: ActorContext, id: string, offset: number, options: { admin?: boolean } = {}): Promise<Json> {
     const chat = await this.chat(actor, id, options); pageOffset(offset);

@@ -10,6 +10,7 @@ import { writeFileSync, rmSync } from 'node:fs';
 import { seed } from '../../fixtures/store.mjs';
 import { channelGet, channelRun } from '../../../dist/channels/repo.js';
 import { copyGet } from '../../fixtures/identity-copies.mjs';
+import { TaskError } from '../../../dist/agent/common.js';
 test('an edited supplemental message has a Chinese status in the conversation at desktop and phone widths', async ({page}) => {
   const f=await channelFixture(),errors=[];let release,executing=false,calls=0;
   page.on('pageerror',error=>errors.push(error.message));
@@ -792,6 +793,53 @@ test('Feishu conversation event subscriptions support deep link, Event JSON Sche
     await expect(panel.getByRole('article', { name: '事件订阅 L3 UI E2E 监控（已更新）' })).toHaveCount(0);
     await expect(panel).toContainText('还没有事件订阅');
     expect((await channelGet(f.h.store, 'SELECT state FROM channel_event_subscriptions WHERE id=?', saved.id)).state).toBe('deleted');
+    expect(errors).toEqual([]);
+  } finally {
+    await f.close();
+  }
+});
+
+test('Feishu private chat console shows failure code and detail on turn card and execution steps without duplicating reply', async ({ page }) => {
+  const f = await channelFixture();
+  const assistants = f.service.management.service.assistants;
+  const origTurn = assistants.turn.bind(assistants);
+  assistants.turn = options => {
+    const computer = origTurn(options);
+    computer.sessionWorkspace = async () => {
+      throw new TaskError('assistant_computer_disk_full', 'failed', '宿主机数据盘剩余空间低于安全预留，已拒绝创建助手电脑以保护控制面与持久化数据。');
+    };
+    return computer;
+  };
+  const errors = [];
+  page.on('pageerror', err => errors.push(err.message));
+  try {
+    const receipt = await post(f.h, f.id, envelope('帮我看下今天流水线状态'));
+    expect((await finished(f.h, receipt.value.operation_id)).state).toBe('failed');
+    await until(() => f.wire.sent.some(item => JSON.stringify(item.content).includes('系统设置 → 存储与清理')));
+    const dmChat = await channelGet(f.h.store, "SELECT * FROM channel_chats WHERE chat_type='p2p'");
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    await login(page, f, '#/conversations/' + dmChat.id);
+
+    const run = page.locator('.channel-run').first();
+    await expect(run).toBeVisible();
+    await expect(run).toContainText('宿主机数据盘剩余空间低于安全预留，已拒绝创建或写入助手电脑；请管理员在控制台「系统设置 → 存储与清理」查看占用并清理磁盘后重试。');
+    await expect(run).toContainText('错误码：assistant_computer_disk_full');
+    await expect(run).toContainText('原因：宿主机数据盘剩余空间低于安全预留，已拒绝创建助手电脑以保护控制面与持久化数据。');
+    const bodyText = await run.innerText();
+    expect(bodyText.split('系统设置 → 存储与清理').length - 1).toBe(1);
+
+    await run.getByText('查看执行过程', { exact: true }).click();
+    const steps = run.locator('.channel-step');
+    await expect(steps).toHaveCount(2);
+    await expect(steps.nth(0)).toContainText('开始执行');
+    await expect(steps.nth(1)).toContainText('本轮失败');
+    await expect(steps.nth(1)).toContainText('宿主机数据盘剩余空间低于安全预留，已拒绝创建助手电脑以保护控制面与持久化数据。');
+    await expect(steps.nth(1)).toContainText('assistant_computer_disk_full');
+
+    for (const width of [1440, 390]) {
+      await page.setViewportSize({ width, height: 900 });
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), String(width)).toBe(true);
+    }
     expect(errors).toEqual([]);
   } finally {
     await f.close();

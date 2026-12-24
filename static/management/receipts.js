@@ -25,6 +25,9 @@ const managementFailureHints = {
   approval_retired: '这条命令来自审批流程取消之前，已经作废，不会执行。',
   role_setting_forbidden: '这个项目不允许通过这些字段修改角色。',
   external_result_unknown: '外部调用可能已经生效，对账回读之前不知道结果；不要重复提交。',
+  assistant_computer_disk_full: '宿主机数据盘剩余空间低于安全预留，已拒绝创建或写入助手电脑；请管理员在「系统设置 → 存储与清理」清理磁盘后重试。',
+  disk_full: '宿主机或工作卷数据盘剩余空间低于安全预留，请管理员在「系统设置 → 存储与清理」清理磁盘后重试。',
+  assistant_computer_unavailable: '助手电脑暂不可用，请管理员检查助手电脑与存储状态后重试。',
   management_tool_failed: '服务端在处理这条命令时出错，命令没有完成。'
 };
 const managementChannels = { api: '接口调用', console: '控制台', im: '即时消息' };

@@ -1,5 +1,5 @@
 import {Workspace} from '../agent/workspace.js';
-import {Redactor} from '../agent/common.js';
+import {Redactor, TaskError} from '../agent/common.js';
 import { configuredRedactor } from '../core/redaction.js';
 import { commandResult, assistantResultOwner } from '../agent/tool-results.js';
 import { chmod, lstat, mkdir, open, readdir, readlink, realpath, rm, statfs, unlink } from 'node:fs/promises';
@@ -676,8 +676,15 @@ export interface TurnOptions {
   notify?: (text: string) => Promise<unknown> | unknown;
 }
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+const assistantComputerDiskFullCreateDetail = '宿主机数据盘剩余空间低于安全预留，已拒绝创建助手电脑以保护控制面与持久化数据。';
+const assistantComputerDiskFullExecuteDetail = '宿主机数据盘剩余空间低于安全预留，已拒绝写入或执行以保护宿主机与控制面。';
 /** A refused computer operation, returned to the model as its tool result. */
 class Refusal extends Error { constructor(readonly result: Json) { super(String(result.error)); } }
+const refusalToTaskError = (error: Refusal): TaskError => new TaskError(
+  String(error.result.error || 'assistant_computer_unavailable'),
+  'failed',
+  typeof error.result.detail === 'string' && error.result.detail ? error.result.detail : undefined,
+);
 /** One turn's use of its owner's computer. Created lazily: a turn that never touches it starts nothing. */
 export class AssistantComputer {
   private home?: { id: string; generation: number; mode: 'rw' | 'ro'; directory: string };
@@ -718,7 +725,12 @@ export class AssistantComputer {
     this.service.store.trajectories.results.directory(assistantResultOwner(home.id));
     if (this.held) return home.id;
     if (!runtime&&!this.options.commands()) fail(400, 'assistant_computer_requires_commands');
-    return this.acquiring ??= this.acquire(home, runtime).finally(() => { this.acquiring = undefined; });
+    try {
+      return await (this.acquiring ??= this.acquire(home, runtime).finally(() => { this.acquiring = undefined; }));
+    } catch (error) {
+      if (runtime && error instanceof Refusal) throw refusalToTaskError(error);
+      throw error;
+    }
   }
   private async acquire(home: NonNullable<AssistantComputer['home']>, runtime: boolean): Promise<string> {
     let told = false, retried = false;
@@ -728,7 +740,7 @@ export class AssistantComputer {
       const projectTools = await this.options.projectTools?.() ?? [];
       const result = await this.service.manager!.call('PUT', '/v1/assistant-computers/' + home.id,
         { turn: this.options.turn, workspace_id: this.workspaceId, fence: await this.options.fence(), home_generation: home.generation, home_mode: home.mode, ...(runtime ? { harness: true } : {}), ...(this.options.exclusive ? { exclusive: true } : {}), ...(this.options.skillScope ? { skill_scope: this.options.skillScope } : {}), ...(projectTools.length ? { project_tools: projectTools } : {}) }, 120_000).catch(error => {
-        if (error instanceof HttpError && error.code === 'disk_full') throw new Refusal({ error: 'assistant_computer_disk_full', detail: '宿主机数据盘剩余空间低于安全预留，已拒绝创建助手电脑以保护控制面与持久化数据。' });
+        if (error instanceof HttpError && error.code === 'disk_full') throw new Refusal({ error: 'assistant_computer_disk_full', detail: assistantComputerDiskFullCreateDetail });
         // No fallback to a project computer or the host: the turn learns that the computer is unavailable.
         if (error instanceof HttpError && ['manager_unavailable', 'docker_operation_failed', 'assistant_computer_create_failed', 'runner_not_ready', 'assistant_homes_unavailable', 'assistant_home_missing', 'not_found', 'no_eligible_compute_node', 'node_unavailable', 'node_offline', 'node_revoked'].includes(error.code)) fail(503, 'assistant_computer_unavailable');
         // Removed while it was being created: the turn is not in `active` until this call returns, so the first reconcile
@@ -780,7 +792,7 @@ export class AssistantComputer {
       result = await this.service.manager!.call('POST', `/v1/assistant-computers/${owner}/execute`, { turn: this.options.turn, operation_id: operation, request, ...(ssh ? { ssh } : {}), ...(secrets ? { secrets } : {}) }, timeoutMs + 60_000);
     } catch (error) {
       if (error instanceof HttpError && error.code === 'disk_full') {
-        throw new Refusal({ error: 'assistant_computer_disk_full', detail: '宿主机数据盘剩余空间低于安全预留，已拒绝写入或执行以保护宿主机与控制面。' });
+        throw new Refusal({ error: 'assistant_computer_disk_full', detail: assistantComputerDiskFullExecuteDetail });
       }
       // The manager refused the same request this side measured; the same named answer, with the size this side computed.
       if (error instanceof HttpError && error.code === 'runner_request_too_large') {
@@ -814,13 +826,28 @@ export class AssistantComputer {
   }
   /** Trusted Harness transport, never exposed as a model tool. Runtime allocation grants no native tools. */
   async sessionWorkspace(task:Row,workspaceId:string,redactor:Redactor,log:(event:any)=>void):Promise<Workspace>{
-    const owner=await this.computer(true);
+    let owner:string;
+    try { owner=await this.computer(true); }
+    catch (error) { if (error instanceof Refusal) throw refusalToTaskError(error); throw error; }
     const transport={call:async(method:string,path:string,input?:Json)=>{
       await this.options.check();
       if(method==='GET')return {state:'ready',generation:this.home!.generation,computer:{egress:this.egress}};
       if(method!=='POST'||!input?.request)fail(400,'invalid_runner_request');
-      const result=await this.service.manager!.call('POST',`/v1/assistant-computers/${owner}/execute`,{turn:this.options.turn,operation_id:input!.operation_id,request:input!.request,...(input!.ssh?{ssh:input!.ssh}:{}),...(input!.secrets?{secrets:input!.secrets}:{})});
-      await this.options.check();return result;
+      let result:Json;
+      try {
+        result=await this.service.manager!.call('POST',`/v1/assistant-computers/${owner}/execute`,{turn:this.options.turn,operation_id:input!.operation_id,request:input!.request,...(input!.ssh?{ssh:input!.ssh}:{}),...(input!.secrets?{secrets:input!.secrets}:{})});
+      } catch (error) {
+        if (error instanceof HttpError && error.code === 'disk_full') {
+          throw new TaskError('assistant_computer_disk_full', 'failed', assistantComputerDiskFullExecuteDetail);
+        }
+        throw error;
+      }
+      await this.options.check();
+      if (result && typeof result === 'object' && !result.ok && result.error === 'disk_full') {
+        const extra = typeof result.detail === 'string' && result.detail.trim() ? `（${result.detail.trim().slice(0, 200)}）` : '';
+        throw new TaskError('assistant_computer_disk_full', 'failed', assistantComputerDiskFullExecuteDetail + extra);
+      }
+      return result;
     }} as Manager;
     const space=new Workspace(this.service.store,transport,{...task,workspace_id:workspaceId,generation:this.home!.generation},redactor,async()=>{await this.options.check();},log,'service_role_operations');
     const ready=await space.call('session-init:'+randomId(),{type:'workspace_init'});if(ready.error)fail(503,'conversation_workspace_unavailable');

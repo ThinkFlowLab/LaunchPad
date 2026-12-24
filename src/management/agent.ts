@@ -1204,11 +1204,19 @@ export class ManagementAgent {
       // Safe shutdown (#1463): the turn stopped at a safe point with its session saved; it continues after the update.
       if(!stopped&&isPaused(error)){await this.finish(id,'paused',['paused',{}]);safeShutdown.noted({kind:'management_turn',id});}
       else if(!stopped){
-        const code=error instanceof HttpError||error instanceof TaskError?error.code:'management_agent_failed';
+        const known=error instanceof HttpError||error instanceof TaskError;
+        const code=known?error.code:'management_agent_failed';
+        if(!known){
+          const clean=configuredRedactor(this.store);
+          const name=error instanceof Error&&error.name?error.name:typeof error;
+          const rawMessage=error instanceof Error?error.message:String(error);
+          const message=publicText(redactor.text(rawMessage),clean).replace(/\s+/g,' ').trim().slice(0,300);
+          console.error('[management] unexpected turn error:',{conversation_id:conversation,message_id:id,name,message});
+        }
         // Service role configuration gaps are actionable by an administrator: say where to fix them.
         const notice=code.startsWith('service_role_')?(error instanceof TaskError&&error.detail)||managementFailure(code,effectivePresentation.language):undefined;
         // Without a notice, the reason (for example no model output for 90 seconds through every retry) explains the failure.
-        const detail=!notice&&error instanceof TaskError&&error.detail?redactor.text(error.detail):undefined;
+        const detail=!notice&&error instanceof TaskError&&error.detail?publicText(redactor.text(error.detail),configuredRedactor(this.store)):undefined;
         await this.finish(id,'failed',['error',{error:code,...(notice?{notice}:{}),...(detail?{detail}:{})}]);
       }
     }finally{

@@ -127,4 +127,28 @@ test('only gateway faults read as an unavailable model for management; group ser
   assert.doesNotMatch(nonMemberAlert, /#\/conversations\/chat_123/);
   assert.doesNotMatch(nonMemberAlert, /#\/settings\/feishu\/conversations\/chat_123/);
   assert.match(nonMemberAlert, /https:\/\/console\.example\.test\/#\/identity\/feishu\/groups\/chat_123/);
+
+  // Assistant computer disk_full & unavailable codes map to actionable bilingual notices, system alert category, and specific maintainer summaries.
+  for (const code of ['assistant_computer_disk_full', 'disk_full', 'assistant_computer_unavailable']) {
+    assert.equal(serviceFailureCategory(code), 'system', code);
+    const zh = managementFailure(code, 'zh-CN');
+    const en = managementFailure(code, 'en');
+    assert.match(zh, /系统设置 → 存储与清理/, code);
+    assert.match(en, /Storage and cleanup/, code);
+    assert.doesNotMatch(zh, /本次请求未完成，请登录控制台查看执行记录/, code);
+    assert.doesNotMatch(en, /This request did not complete\. Sign in to the console/, code);
+    assert.equal(serviceFailure(code, '群聊助手'), '暂时遇到服务异常未能回复，已通知维护人处理，请稍后再试。', code);
+    const maintainerAlert = groupMaintainerFailureAlert({
+      groupName: 'DM开发群',
+      chatId: 'chat_123',
+      code,
+      category: 'system',
+      origin: 'https://console.example.test',
+    });
+    assert.match(maintainerAlert, new RegExp(`错误码：${code}`));
+    assert.match(maintainerAlert, /系统设置 → 存储与清理/);
+    assert.doesNotMatch(maintainerAlert, /原因：群聊助手运行异常/);
+  }
+  assert.match(managementFailure('assistant_computer_disk_full'), /宿主机数据盘剩余空间低于安全预留/);
+  assert.match(managementFailure('assistant_computer_unavailable'), /助手电脑暂不可用/);
 });
