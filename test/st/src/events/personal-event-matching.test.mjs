@@ -978,12 +978,20 @@ test('team matching stays zero-API without codeowner_me, GitHubPermissions popul
     }
     if (url.pathname === '/orgs/acme/teams') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify([{ slug: 'oncall-team', name: 'Oncall Team' }]));
+      res.end(JSON.stringify([
+        { slug: 'oncall-team', name: 'Oncall Team' },
+        { slug: 'flaky-team', name: 'Flaky Team' },
+      ]));
       return;
     }
     if (url.pathname === '/orgs/acme/teams/oncall-team/members') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(teamMembersList));
+      return;
+    }
+    if (url.pathname === '/orgs/acme/teams/flaky-team/members') {
+      res.writeHead(503, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ message: 'Transient outage' }));
       return;
     }
     if (url.pathname === '/orgs/acme/teams/sec-codeowners/members') {
@@ -1124,10 +1132,22 @@ test('team matching stays zero-API without codeowner_me, GitHubPermissions popul
   assert.equal(requests.length, 0, `expected ZERO GitHub API calls when codeowner_me is disabled, got ${JSON.stringify(requests)}`);
 
   // 2. Background GitHubPermissions installation sync populates github_team_members outside event matching!
+  // Pre-seed a cached `flaky-team` (whose member fetch returns 503) and a removed `retired-team` (absent from /orgs/acme/teams):
+  // sync must update `oncall-team`, preserve `flaky-team` despite the transient 503, and prune only confirmed-absent `retired-team`.
+  await upsertGitHubTeamMembers(store, 'github.com:2000:900', '5000', 'flaky-team', [
+    { github_user_id: '10002', github_login: 'bob' },
+  ]);
+  await upsertGitHubTeamMembers(store, 'github.com:2000:900', '5000', 'retired-team', [
+    { github_user_id: '10002', github_login: 'bob' },
+  ]);
   const [instRow] = await store.pg.sql`SELECT * FROM github_installations WHERE ref='github.com:2000:900'`;
   await new GitHubPermissions(store, githubUrl).syncInstallation(instRow, { checkAll: true, bypassBackoff: true });
   assert.equal(requests.filter(p => p === '/orgs/acme/teams').length, 1);
   assert.equal(requests.filter(p => p === '/orgs/acme/teams/oncall-team/members').length, 1);
+  const syncedTeamMap = await readGitHubTeamMembers(store, '5000', ['oncall-team', 'flaky-team', 'retired-team']);
+  assert.deepEqual(syncedTeamMap.get('oncall-team')?.map(m => m.github_user_id), ['10001']);
+  assert.deepEqual(syncedTeamMap.get('flaky-team')?.map(m => m.github_user_id), ['10002'], 'partial 503 failure must preserve cached team memberships');
+  assert.equal(syncedTeamMap.has('retired-team'), false, 'confirmed-absent team must be pruned on complete org team listing');
 
   // Now mentions_me and review_requested_for_me hit the populated local cache with ZERO additional GitHub API calls!
   const beforeLocalHits = requests.length;

@@ -440,7 +440,14 @@ export class GitHubPermissions {
         | { kind: 'error'; code: string; transient: boolean };
       type TeamsOutcome =
         | { kind: 'skipped' }
-        | { kind: 'updated'; teams: Array<{ slug: string; members: { id: string; login: string }[] }> };
+        | {
+            kind: 'updated';
+            /** Complete list of org team slugs when `complete` is true (not truncated and not aborted). */
+            complete: boolean;
+            allSlugs: string[];
+            removedSlugs: string[];
+            updatedTeams: Array<{ slug: string; members: { id: string; login: string }[] }>;
+          };
       let ownersOutcome: OwnersOutcome = { kind: 'skipped' };
       let teamsOutcome: TeamsOutcome = { kind: 'skipped' };
       let rateLimitedAbort = false;
@@ -478,12 +485,15 @@ export class GitHubPermissions {
               const orgLogin = String(target.login);
               const teamsPage = await this.readPages(token, instBucket, `/orgs/${encodeURIComponent(orgLogin)}/teams`, null, true);
               if (teamsPage.status === 'ok') {
-                const slugs = [...new Set(
+                const allSlugs = [...new Set(
                   teamsPage.items
                     .map(item => typeof item?.slug === 'string' ? item.slug.trim().toLowerCase() : '')
                     .filter(Boolean),
-                )].slice(0, 100);
-                const syncedTeams: Array<{ slug: string; members: { id: string; login: string }[] }> = [];
+                )];
+                const truncated = allSlugs.length > 100;
+                const slugs = allSlugs.slice(0, 100);
+                const updatedTeams: Array<{ slug: string; members: { id: string; login: string }[] }> = [];
+                const removedSlugs: string[] = [];
                 let teamsAborted = false;
                 let teamCursor = 0;
                 const teamConcurrency = Math.min(4, Math.max(1, slugs.length));
@@ -498,6 +508,10 @@ export class GitHubPermissions {
                         null,
                         true,
                       );
+                      if (mPage.status === 'missing') {
+                        removedSlugs.push(slug);
+                        continue;
+                      }
                       if (mPage.status !== 'ok') continue;
                       const members: { id: string; login: string }[] = [];
                       const seen = new Set<string>();
@@ -509,20 +523,27 @@ export class GitHubPermissions {
                           members.push({ id, login });
                         }
                       }
-                      syncedTeams.push({ slug, members });
+                      updatedTeams.push({ slug, members });
                     } catch (err) {
                       const errCode = failureCode(err);
                       if (errCode === 'github_rate_limited') {
                         rateLimitedAbort = true;
                         teamsAborted = true;
                       }
-                      // Best-effort team cache sync: ignore per-team errors so member/owner sync never fails.
+                      // Best-effort team cache sync: preserve existing cached rows for this failed team.
                     }
                   }
                 };
                 await Promise.all(Array.from({ length: teamConcurrency }, teamWorker));
-                if (!teamsAborted) {
-                  teamsOutcome = { kind: 'updated', teams: syncedTeams };
+                const complete = !truncated && !teamsAborted;
+                if (complete || updatedTeams.length > 0 || removedSlugs.length > 0) {
+                  teamsOutcome = {
+                    kind: 'updated',
+                    complete,
+                    allSlugs,
+                    removedSlugs,
+                    updatedTeams,
+                  };
                 }
               }
             } catch (err) {
@@ -870,21 +891,44 @@ export class GitHubPermissions {
         const rateLimitRetry = rateLimitedAbort ? new Date(now + retryDelayMs(0)) : null;
 
         if (teamsOutcome.kind === 'updated') {
-          await sql`DELETE FROM github_team_members WHERE installation_ref = ${ref} AND org_id = ${targetId}`;
-          const teamRows = teamsOutcome.teams.flatMap(t =>
-            t.members.map(m => ({
+          // Only prune teams confirmed absent when the org team listing was complete (not truncated/aborted).
+          if (teamsOutcome.complete) {
+            if (teamsOutcome.allSlugs.length === 0) {
+              await sql`DELETE FROM github_team_members WHERE installation_ref = ${ref} AND org_id = ${targetId}`;
+            } else {
+              await sql`
+                DELETE FROM github_team_members
+                WHERE installation_ref = ${ref} AND org_id = ${targetId}
+                  AND NOT (team_slug = ANY(${teamsOutcome.allSlugs}::text[]))
+              `;
+            }
+          }
+          if (teamsOutcome.removedSlugs.length > 0) {
+            await sql`
+              DELETE FROM github_team_members
+              WHERE installation_ref = ${ref} AND org_id = ${targetId}
+                AND team_slug = ANY(${teamsOutcome.removedSlugs}::text[])
+            `;
+          }
+          // Replace only the teams whose member fetch succeeded; failed or truncated teams keep their cached rows intact.
+          for (const t of teamsOutcome.updatedTeams) {
+            await sql`
+              DELETE FROM github_team_members
+              WHERE installation_ref = ${ref} AND org_id = ${targetId} AND team_slug = ${t.slug}
+            `;
+            const teamRows = t.members.map(m => ({
               installation_ref: ref,
               org_id: targetId,
               team_slug: t.slug,
               github_user_id: m.id,
               github_login: m.login,
               synced_at: committedAt,
-            })),
-          );
-          if (teamRows.length) {
-            await sql`INSERT INTO github_team_members ${sql(teamRows)}
-              ON CONFLICT (installation_ref, org_id, team_slug, github_user_id)
-              DO UPDATE SET github_login = excluded.github_login, synced_at = excluded.synced_at`;
+            }));
+            if (teamRows.length) {
+              await sql`INSERT INTO github_team_members ${sql(teamRows)}
+                ON CONFLICT (installation_ref, org_id, team_slug, github_user_id)
+                DO UPDATE SET github_login = excluded.github_login, synced_at = excluded.synced_at`;
+            }
           }
         }
 
