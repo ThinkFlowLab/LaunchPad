@@ -238,7 +238,7 @@ function eventSubWarningList(warnings, testId) {
   return wrap;
 }
 
-async function channelEventSubscriptions(chatId) {
+async function channelEventSubscriptions(chatId, options = {}) {
   const box = element('div', '', 'channel-event-subscriptions');
   box.setAttribute('aria-label', '事件订阅');
   box.setAttribute('data-testid', 'channel-event-subscriptions');
@@ -250,7 +250,7 @@ async function channelEventSubscriptions(chatId) {
     );
     let data;
     try {
-      data = await api('/api/channels/chats/' + chatId + '/event-subscriptions');
+      data = await api(options.listUrl || ('/api/channels/chats/' + chatId + '/event-subscriptions'));
     } catch (err) {
       box.append(note(eventSubError(readErrorText(err))));
       return;

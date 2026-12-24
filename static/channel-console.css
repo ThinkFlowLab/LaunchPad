@@ -1,4 +1,12 @@
 .channel-console-layout { display: grid; grid-template-columns: minmax(200px, 250px) minmax(0, 1fr) minmax(210px, 280px); gap: var(--space-5); align-items: start; }
+.channel-admin-console-host { min-width: 0; width: 100%; }
+.channel-admin-debug-banner { display: grid; gap: var(--space-3); margin-bottom: var(--space-5); padding: var(--space-4) var(--space-5); background: var(--color-warning-bg); border: 1px solid var(--color-warning-border); border-radius: var(--radius-card); min-width: 0; }
+.channel-admin-debug-banner > p { margin: 0; color: var(--color-text); }
+.channel-admin-debug-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-3); min-width: 0; }
+.channel-admin-debug-title { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); min-width: 0; }
+.channel-admin-debug-title > h2 { margin: 0; font-size: var(--font-size-4); }
+.channel-thread-title-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); min-width: 0; margin-bottom: var(--space-2); }
+.channel-thread-title-row > :is(h2,h3) { margin: 0; }
 .channel-chat-list, .channel-thread, .channel-related { min-width: 0; background: var(--color-surface); border: 1px solid var(--color-border); border-radius: var(--radius-card); padding: var(--space-5); }
 .channel-console :is(h2,h3) { margin: 0 0 var(--space-4); }
 .channel-console h2 { font-size: var(--font-size-3); }

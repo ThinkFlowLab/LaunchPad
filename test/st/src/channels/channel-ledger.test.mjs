@@ -475,8 +475,8 @@ test('official history protocol uses max pages and thread containers; queries ma
   const threadRequest = new URL(wire.state.historyRequests[1]);
   assert.equal(threadRequest.searchParams.get('container_id_type'), 'thread'); assert.equal(threadRequest.searchParams.has('end_time'), false);
   const count = wire.state.authStarted;
-  assert.equal((await admin(`/api/channels/chats/${chat.id}/messages?keyword=local`)).value.messages.length, 1);
-  assert.equal((await admin(`/api/channels/chats/${chat.id}/messages?message_id=missing`)).value.messages.length, 0);
+  assert.equal((await admin(`/api/channels/admin/conversations/${chat.id}/messages?keyword=local`)).value.messages.length, 1);
+  assert.equal((await admin(`/api/channels/admin/conversations/${chat.id}/messages?message_id=missing`)).value.messages.length, 0);
   assert.equal(wire.state.authStarted, count);
   assert.equal(wire.state.historyRequests.length, 2);
   assert.equal((await admin('/api/channels/chats?connector_id=' + id)).value.chats.length, 1);

@@ -2,7 +2,7 @@ import { copyGet, copyAll, auditGet } from '../../../fixtures/identity-copies.mj
 import { seed } from '../../../fixtures/store.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { channelFixture, boundGroup, privateChat, repositoryAssistant, scriptedModel, envelope, inGroup, post, until, finished } from '../../../fixtures/channel-fixture.mjs';
+import { channelFixture, boundGroup, privateChat, bindFixture, repositoryAssistant, scriptedModel, envelope, inGroup, post, until, finished } from '../../../fixtures/channel-fixture.mjs';
 import { assistantManager } from '../../../fixtures/assistant-computer-fixture.mjs';
 import { knowledgeActor } from '../../../fixtures/knowledge-fixture.mjs';
 import { resolvePrincipalActor } from '../../../../dist/identity/authorization.js';
@@ -128,8 +128,9 @@ test('whoever manages the binding stops a running group answer in the console; s
   const receipt = await post(h, f.id, inGroup('一件要停下来的事', 'ou_bob'));
   await waiting; await until(() => position(f, '已开始处理') >= 0);
   const turn = (await channelGet(h.store, 'SELECT * FROM channel_service_turns')), path = '/api/channels/chats/' + chat.id + '/service-turns/' + turn.id + '/stop';
-  // Someone holding config.write over the scope may read the conversation but not stop it: only the owner and its governors (#424).
+  // Someone in the group holding config.write over the scope may read the conversation but not stop it: only the owner and its governors (#424).
   await knowledgeActor(h.store, 'peer', '101', ['config.write', 'tasks.read', 'tasks.write']);
+  await bindFixture(h, f.id, 'peer', 'ou_bob');
   const peer = resolvePrincipalActor(h.store, 'peer', null), peerView = await new ChannelConsole(f.service).conversation(peer, chat.id);
   assert.deepEqual([peerView.can_manage, peerView.turns[0].can_stop], [false, false]);
   await assert.rejects(async () => await f.service.stopServiceTurn(peer, chat.id, turn.id), { code: 'channel_service_binding_forbidden' });

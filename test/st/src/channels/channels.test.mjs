@@ -121,12 +121,12 @@ test('dual-end 8-char binding supports GitHub login; expiry, replay, conflict an
   // A principal with no project grants can bind an identity; association still cannot authorize a query.
   f.state.id = 44; f.state.owner = false; f.state.admin = false;
   const unprivileged = await f.login(), unprivilegedSession = await createSession(h.store, unprivileged.result.principal_id, unprivileged.result.identity_id);
-  const unprivilegedEvent = { ...event, actor_tenant: 'external-tenant', actor_id: 'ou_unprivileged', event_id: 'unprivileged-redeem' };
+  const unprivilegedEvent = { ...event, actor_tenant: 'external-tenant', actor_id: 'ou_unprivileged', chat_id: 'oc_unprivileged', event_id: 'unprivileged-redeem' };
   const noGrant = await service.bindings.issue(id, unprivilegedSession.token);
   const before = copyGet(h.store, 'SELECT count(*) n FROM scoped_grants').n;
   await service.bindings.redeem(noGrant.code, unprivilegedEvent);
   assert.equal(copyGet(h.store, 'SELECT count(*) n FROM scoped_grants').n, before);
-  const noPermission = await post(h, id, envelope(ask(), { sender: { tenant_key: 'external-tenant', sender_id: { open_id: 'ou_unprivileged' } } }));
+  const noPermission = await post(h, id, envelope(ask(), { sender: { tenant_key: 'external-tenant', sender_id: { open_id: 'ou_unprivileged' } }, message: { chat_id: 'oc_unprivileged' } }));
   assert.equal((await finished(h, noPermission.value.operation_id)).state, 'completed');
   await until(() => wire.sent.some(s => JSON.stringify(s.content).includes(noGitHubPermission)));
   assert.equal(copyGet(h.store, "SELECT count(*) n FROM management_commands WHERE channel='im'").n, 0);

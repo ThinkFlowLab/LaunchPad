@@ -201,6 +201,11 @@ export class ChannelEventSubscriptions {
     catch (error) { if (error instanceof HttpError) return false; throw error; }
   }
 
+  async canManage(actor: ActorContext, chat: Row): Promise<boolean> {
+    try { await this.manage(actor, chat); return true; }
+    catch (error) { if (error instanceof HttpError) return false; throw error; }
+  }
+
   private async subscription(id: string): Promise<Row> {
     const row = await channelGet(this.store, "SELECT * FROM channel_event_subscriptions WHERE id=? AND state<>'deleted'", id);
     if (!row) return fail(404, 'channel_event_subscription_not_found');
@@ -543,6 +548,37 @@ export class ChannelEventSubscriptions {
     );
     const availableProjects = manageable
       ? await this.allowedProjects(chat, { actor }).catch(() => [])
+      : [];
+    return {
+      can_manage: manageable,
+      available_projects: availableProjects,
+      event_catalog: CHANNEL_EVENT_TYPES.map(type => ({ type, ...CHANNEL_EVENT_METADATA[type] })),
+      subscriptions: await this.views(rows, manageable),
+    };
+  }
+
+  /** Super-admin global debug listing, including inactive or disconnected chats. */
+  async listForAdmin(actor: ActorContext, chatId: string): Promise<Json> {
+    assertCurrent(actor);
+    authorize(actor, 'platform.manage');
+    const chat = await channelGet(this.store, 'SELECT * FROM channel_chats WHERE id=?', chatId);
+    if (!chat) return fail(404, 'channel_chat_not_found');
+    let manageable = false;
+    let activeChat: Row | undefined;
+    try {
+      activeChat = await this.host.employees.chat(chatId);
+      await this.manage(actor, activeChat);
+      manageable = true;
+    } catch (error) {
+      if (!(error instanceof HttpError)) throw error;
+    }
+    const rows = await channelAll(
+      this.store,
+      "SELECT * FROM channel_event_subscriptions WHERE chat_id=? AND state<>'deleted' ORDER BY created_at, seq",
+      chat.id,
+    );
+    const availableProjects = manageable && activeChat
+      ? await this.allowedProjects(activeChat, { actor }).catch(() => [])
       : [];
     return {
       can_manage: manageable,

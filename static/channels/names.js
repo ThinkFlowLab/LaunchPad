@@ -15,14 +15,16 @@ function channelNameRequest(route) {
 const channelChatName = chat => chat.display_name || (chat.type === 'p2p' || chat.binding_id !== undefined ? '飞书姓名暂未获取' : '群名称暂未获取');
 const channelChatContext = chat => `机器人：${chat.app_name || '机器人名称暂未获取'}；所属企业：${chat.tenant_name || '企业名称暂未获取'}${chat.organization_name ? '；应用所属组织：' + chat.organization_name : ''}`;
 const channelNamePermissionHint = '读取飞书姓名所需的权限尚未生效。请该应用管理员在「系统设置 → 飞书接入」导入完整权限 JSON，在飞书开通并发布后重试。';
-function channelProfileDetails(chat, changed = () => {}) {
+function channelProfileDetails(chat, changed = () => {}, options = {}) {
   const box = element('div'), context = note(channelChatContext(chat)), status = note(''), request = renderVersion;
   status.setAttribute('role', 'status'); box.append(context);
   if (chat.chat_id) { const ids = element('details'); ids.append(element('summary', '查看会话标识'), note(chat.chat_id)); box.append(ids); }
   if (chat.can_refresh_name) {
     const refresh = button(chat.binding_id ? '刷新飞书姓名' : '刷新群名称', async () => {
       refresh.disabled = true; status.textContent = '正在读取名称…';
-      const route = chat.binding_id ? '/api/channels/bindings/' + encodeURIComponent(chat.binding_id) + '/name' : '/api/channels/chats/' + encodeURIComponent(chat.id) + '/name';
+      const route = chat.binding_id
+        ? '/api/channels/bindings/' + encodeURIComponent(chat.binding_id) + '/name'
+        : (options.nameRefreshUrl || '/api/channels/chats/' + encodeURIComponent(chat.id) + '/name');
       try {
         // Several panels can show the same chat. Share the in-flight lookup, without keeping a cross-account cache.
         const result = await channelNameRequest(route); if (request !== renderVersion) return;

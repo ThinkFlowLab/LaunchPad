@@ -6,14 +6,17 @@ import { traceClean } from '../tasks/trace.js';
 import type { Row, Store } from '../storage/database.js';
 import type { ChannelEvent } from './types.js';
 import type { ChannelService } from './service.js';
-import { chatProfile } from './profiles.js';
-import { canManageApplication } from './applications.js';
+import { chatProfile, chatProfiles } from './profiles.js';
+import { applicationVisible, canManageApplication, platformManager } from './applications.js';
+import { AUDIENCE_FAILURE_BACKOFF_MS } from './employees.js';
 import { groupAssistant, managementAssistant } from '../service-roles/roles.js';
 import { commands } from '../management/catalog.js';
 import { managementFailure, managementStates } from '../management/presentation.js';
 import { lastEvent } from '../management/repo.js';
 import { channelAll, channelRun, channelTransaction } from './repo.js';
 import { channelGet } from './repo.js';
+
+const LIST_VERIFY_CONCURRENCY = 4;
 
 const pageOffset = (value: unknown): number => {
   const offset = Number(value ?? 0);
@@ -27,16 +30,33 @@ const serviceReply = (store: Store, turn: Row): Json => {
   return { reply: saved.message, ...(saved.silent ? { silent: true, silent_reason: String(saved.reason ?? '') } : {}) };
 };
 const denied = (error: unknown): boolean => error instanceof HttpError && error.status === 403 &&
-  ['capability_forbidden', 'channel_history_forbidden', 'tenant_forbidden', 'external_binding_required', 'channel_employee_source_inactive'].includes(error.code);
+  ['capability_forbidden', 'channel_history_forbidden', 'tenant_forbidden', 'external_binding_required', 'channel_employee_source_inactive',
+    'channel_employee_member_required', 'channel_employee_revalidation_required', 'channel_audience_permission_required',
+    'channel_audience_unverified', 'channel_bot_not_in_chat'].includes(error.code);
+
+async function filterWithConcurrency<T>(items: readonly T[], limit: number, predicate: (item: T) => Promise<boolean>): Promise<T[]> {
+  const results = new Array<boolean>(items.length).fill(false);
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < items.length) {
+      const index = cursor++;
+      results[index] = await predicate(items[index]!);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return items.filter((_, index) => results[index]);
+}
 
 /** Read-only console projections. Reading a project never grants access to its group's conversation. */
 export class ChannelConsole {
   constructor(readonly service: ChannelService) {}
-  async refreshName(actor: ActorContext, id: string): Promise<Json> {
+  async refreshName(actor: ActorContext, id: string, options: { admin?: boolean } = {}): Promise<Json> {
+    if (options.admin) authorize(actor, 'platform.manage');
     const chat = await this.service.employees.chat(id);
     if (chat.chat_type !== 'group') return fail(400, 'channel_employee_group_required');
     const guard = async () => {
       assertCurrent(actor);
+      if (options.admin) authorize(actor, 'platform.manage');
       const current = await this.service.employees.chat(id);
       if (current.connector_id !== chat.connector_id || current.connector.revision !== chat.connector.revision || current.revision !== chat.revision)
         fail(409, 'channel_configuration_changed');
@@ -47,31 +67,69 @@ export class ChannelConsole {
     await channelTransaction(this.service.store, async () => { await guard(); await channelRun(this.service.store, 'UPDATE channel_chats SET display_name=? WHERE id=?', name, id); });
     return { id, ...await chatProfile(this.service.store, id) };
   }
-  private async chat(actor: ActorContext, id: string): Promise<Row> {
-    return await this.service.authorizeConversation(actor, id);
+  private async chat(actor: ActorContext, id: string, options: { admin?: boolean; backoffMs?: number } = {}): Promise<Row> {
+    return options.admin
+      ? await this.service.authorizeAdminConversation(actor, id)
+      : await this.service.authorizeConversation(actor, id, { backoffMs: options.backoffMs });
   }
-  /** `owner`: whether the actor owns the private chat, when the caller read it already. */
-  private async profile(actor: ActorContext, chat: Row, owner?: boolean): Promise<Json> {
-    const profile = await chatProfile(this.service.store, chat.id);
-    const owns = chat.chat_type !== 'p2p' || (owner ?? !!(await channelGet(this.service.store, 'SELECT 1 FROM channel_personal_owners WHERE chat_id=? AND principal_id=?', chat.id, actor.principal_id)));
-    return { ...profile, ...(owns ? {} : { binding_id: null, can_refresh_name: false }) };
+  private async canAuthorizeHistory(actor: ActorContext, chatId: string): Promise<boolean> {
+    try { await this.service.authorizeHistory(actor, chatId); return true; }
+    catch (error) { if (denied(error)) return false; throw error; }
   }
+  /** Projects chat profile metadata while strictly enforcing `can_refresh_name` and personal ownership boundaries. */
+  private async profile(
+    actor: ActorContext,
+    chat: Row,
+    options: { owner?: boolean; canRefreshGroupName?: boolean; preloaded?: Json } = {},
+  ): Promise<Json> {
+    const profile = options.preloaded ?? await chatProfile(this.service.store, chat.id);
+    if (chat.chat_type === 'p2p') {
+      const owns = options.owner ?? !!(await channelGet(this.service.store, 'SELECT 1 FROM channel_personal_owners WHERE chat_id=? AND principal_id=?', chat.id, actor.principal_id));
+      return { ...profile, ...(owns ? {} : { binding_id: null, can_refresh_name: false }) };
+    }
+    const canRefresh = Boolean(profile.can_refresh_name) && (options.canRefreshGroupName ?? await this.canAuthorizeHistory(actor, String(chat.id)));
+    return { ...profile, can_refresh_name: canRefresh };
+  }
+  /** Regular user conversation list: strictly isolated to own private chats + Feishu groups the actor belongs to (no platform.manage bypass). */
   async list(actor: ActorContext, offset: number, connectorId?: string): Promise<Json> {
+    assertCurrent(actor);
     pageOffset(offset);
     const store = this.service.store;
     const all = (await channelAll(store,
-      `SELECT h.*,c.app_name,c.tenant_name,c.enabled AS connection_enabled FROM channel_chats h
-       LEFT JOIN channel_connectors c ON c.id=h.connector_id
-       ${connectorId ? 'WHERE h.connector_id=?' : ''}
+      `SELECT h.*,c.app_name,c.tenant_name,c.enabled AS connection_enabled,c.owner_tenant,c.owner_tenants,c.provider AS c_provider,
+         c.app_id AS c_app_id,c.installation_tenant AS c_installation_tenant
+       FROM channel_chats h
+       JOIN channel_connectors c ON c.id=h.connector_id
+       WHERE h.state='active' AND c.enabled=1
+         AND c.provider=h.provider AND c.app_id=h.app_id AND c.installation_tenant=h.installation_tenant
+         ${connectorId ? 'AND h.connector_id=?' : ''}
        ORDER BY h.last_received_at DESC,h.id`,
       ...(connectorId ? [connectorId] : []),
     ));
-    // A platform administrator reads every chat; anyone else chat by chat, as opening each would.
-    let platform = false;
-    try { authorize(actor, 'platform.manage'); platform = true; } catch (error) { if (!denied(error)) throw error; }
-    const chats = platform ? all : (await Promise.all(all.map(async chat => {
-      try { await this.chat(actor, chat.id); return chat; } catch (error) { if (denied(error)) return null; throw error; }
-    }))).filter((chat): chat is Row => chat !== null);
+    const ownedRows = await channelAll(store, 'SELECT chat_id,actor_id,actor_tenant FROM channel_personal_owners WHERE principal_id=?', actor.principal_id);
+    const ownedByChat = new Map(ownedRows.map(row => [String(row.chat_id), { actor_id: String(row.actor_id), actor_tenant: String(row.actor_tenant) }]));
+    // Local zero-network pre-filter: p2p requires active personal owner binding; group requires visible connector & active Feishu identity.
+    const candidates = all.filter(chat => {
+      if (!applicationVisible(store, actor.principal_id, chat)) return false;
+      if (chat.chat_type === 'p2p') {
+        const owner = ownedByChat.get(String(chat.id));
+        return !!owner && this.service.employees.isActivePersonalIdentity(chat, actor.principal_id, owner);
+      }
+      if (chat.chat_type === 'group') {
+        return this.service.employees.hasGroupBindingIdentity(chat, actor.principal_id);
+      }
+      return false;
+    });
+    const chats = await filterWithConcurrency(candidates, LIST_VERIFY_CONCURRENCY, async chat => {
+      if (chat.chat_type === 'p2p') return true;
+      try {
+        await this.chat(actor, String(chat.id), { backoffMs: AUDIENCE_FAILURE_BACKOFF_MS });
+        return true;
+      } catch (error) {
+        if (denied(error) || (error instanceof HttpError && error.status === 404 && error.code === 'channel_chat_not_found')) return false;
+        throw error;
+      }
+    });
     let connector: Json | null = null;
     if (connectorId) {
       const row = (await channelGet(store, 'SELECT id,app_id,app_name,tenant_name,owner_tenant,owner_tenants,created_by FROM channel_connectors WHERE id=?', connectorId));
@@ -79,18 +137,85 @@ export class ChannelConsole {
         connector = { id: row.id, app_name: row.app_name || '', tenant_name: row.tenant_name || '' };
       }
     }
-    // The page's bindings and the private chats the actor owns, each in one query.
     const page = chats.slice(offset, offset + 50), ids = page.map(chat => String(chat.id));
-    const bindings = new Map((ids.length ? await channelAll(store, 'SELECT chat_id,enabled FROM channel_service_bindings WHERE chat_id=ANY(?::text[])', ids) : [])
-      .map(row => [String(row.chat_id), row]));
-    const owned = new Set((ids.length ? await channelAll(store, 'SELECT chat_id FROM channel_personal_owners WHERE chat_id=ANY(?::text[]) AND principal_id=?', ids, actor.principal_id) : [])
-      .map(row => String(row.chat_id)));
-    return { conversations: await Promise.all(page.map(async chat => ({ id: chat.id, chat_id: chat.chat_id, connector_id: chat.connector_id, type: chat.chat_type,
-      ...await this.profile(actor, chat, owned.has(String(chat.id))), state: chat.state, connection_enabled: !!chat.connection_enabled,
-      last_received_at: chat.last_received_at, binding: chat.chat_type === 'group' ? bindings.get(String(chat.id))?.enabled === 1 : null }))),
+    const [bindingsRows, profiles] = await Promise.all([
+      ids.length ? channelAll(store, 'SELECT chat_id,enabled FROM channel_service_bindings WHERE chat_id=ANY(?::text[])', ids) : Promise.resolve([]),
+      chatProfiles(store, ids),
+    ]);
+    const bindings = new Map(bindingsRows.map(row => [String(row.chat_id), row]));
+    return {
+      conversations: await Promise.all(page.map(async chat => {
+        const id = String(chat.id);
+        const owns = ownedByChat.has(id);
+        const canManage = chat.chat_type === 'p2p' ? owns : (bindings.has(id) && await this.service.serviceBindings.canManage(actor, id));
+        return {
+          id: chat.id, chat_id: chat.chat_id, connector_id: chat.connector_id, type: chat.chat_type,
+          ...await this.profile(actor, chat, { owner: owns, preloaded: profiles.get(id) }),
+          state: chat.state, connection_enabled: !!chat.connection_enabled,
+          last_received_at: chat.last_received_at,
+          binding: chat.chat_type === 'group' ? bindings.get(id)?.enabled === 1 : null,
+          can_manage: canManage,
+        };
+      })),
       total: chats.length, next_offset: offset + 50 < chats.length ? offset + 50 : null,
       counts: { private: chats.filter(c => c.chat_type === 'p2p').length, group: chats.filter(c => c.chat_type === 'group').length },
-      ...(connectorId ? { connector } : {}) };
+      ...(connectorId ? { connector } : {}),
+    };
+  }
+  /** Super-admin global debug list across all connectors and conversation states (strictly `platform.manage`). */
+  async adminList(actor: ActorContext, offset: number, options: { connectorId?: string; type?: string } = {}): Promise<Json> {
+    assertCurrent(actor);
+    authorize(actor, 'platform.manage');
+    pageOffset(offset);
+    const { connectorId, type } = options;
+    if (type !== undefined && type !== '' && type !== 'p2p' && type !== 'group') fail(400, 'invalid_field', 'type');
+    const store = this.service.store;
+    const where: string[] = [];
+    const args: unknown[] = [];
+    if (connectorId) { where.push('h.connector_id=?'); args.push(connectorId); }
+    if (type) { where.push('h.chat_type=?'); args.push(type); }
+    const chats = await channelAll(store,
+      `SELECT h.*,c.app_name,c.tenant_name,c.enabled AS connection_enabled FROM channel_chats h
+       LEFT JOIN channel_connectors c ON c.id=h.connector_id
+       ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+       ORDER BY h.last_received_at DESC,h.id`,
+      ...args,
+    );
+    const connectors = (await channelAll(store, 'SELECT id,app_id,app_name,tenant_name,enabled FROM channel_connectors ORDER BY created_at,id'))
+      .map(row => ({ id: row.id, app_id: row.app_id, app_name: row.app_name || '', tenant_name: row.tenant_name || '', enabled: !!row.enabled }));
+    let connector: Json | null = null;
+    if (connectorId) {
+      const found = connectors.find(c => c.id === connectorId);
+      if (found) connector = { id: found.id, app_name: found.app_name, tenant_name: found.tenant_name };
+    }
+    const page = chats.slice(offset, offset + 50), ids = page.map(chat => String(chat.id));
+    const [bindingsRows, ownedRows, profiles] = await Promise.all([
+      ids.length ? channelAll(store, 'SELECT chat_id,enabled FROM channel_service_bindings WHERE chat_id=ANY(?::text[])', ids) : Promise.resolve([]),
+      ids.length ? channelAll(store, 'SELECT chat_id FROM channel_personal_owners WHERE chat_id=ANY(?::text[]) AND principal_id=?', ids, actor.principal_id) : Promise.resolve([]),
+      chatProfiles(store, ids),
+    ]);
+    const bindings = new Map(bindingsRows.map(row => [String(row.chat_id), row]));
+    const owned = new Set(ownedRows.map(row => String(row.chat_id)));
+    return {
+      admin_view: true,
+      conversations: await Promise.all(page.map(async chat => {
+        const id = String(chat.id);
+        const owns = owned.has(id);
+        const canManage = chat.chat_type === 'p2p' ? owns : (bindings.has(id) && await this.service.serviceBindings.canManage(actor, id));
+        return {
+          id: chat.id, chat_id: chat.chat_id, connector_id: chat.connector_id, type: chat.chat_type,
+          ...await this.profile(actor, chat, { owner: owns, canRefreshGroupName: true, preloaded: profiles.get(id) }),
+          state: chat.state, connection_enabled: !!chat.connection_enabled,
+          last_received_at: chat.last_received_at,
+          binding: chat.chat_type === 'group' ? bindings.get(id)?.enabled === 1 : null,
+          can_manage: canManage,
+        };
+      })),
+      total: chats.length, next_offset: offset + 50 < chats.length ? offset + 50 : null,
+      counts: { private: chats.filter(c => c.chat_type === 'p2p').length, group: chats.filter(c => c.chat_type === 'group').length },
+      connectors,
+      ...(connectorId ? { connector } : {}),
+    };
   }
   /** Session rotations keep old inbox/message links, so a logical private chat includes its earlier management sessions. */
   private async personalSessions(chat: Row): Promise<string[]> {
@@ -123,8 +248,8 @@ export class ChannelConsole {
     const answer = reply && !operations.some(op => op.state !== 'succeeded') ? JSON.parse(String(reply.data)).text : '';
     return [...receipts, answer, error ? managementFailure(JSON.parse(String(error.data)).error) : ''].filter(Boolean).join('\n\n') || managementStates[message.state] || '请求已记录，请在控制台查看进展。';
   }
-  async conversation(actor: ActorContext, id: string, offset = 0): Promise<Json> {
-    return this.view(actor, await this.chat(actor, id), pageOffset(offset));
+  async conversation(actor: ActorContext, id: string, offset = 0, options: { admin?: boolean } = {}): Promise<Json> {
+    return this.view(actor, await this.chat(actor, id, options), pageOffset(offset));
   }
   private async view(actor: ActorContext, chat: Row, offset: number): Promise<Json> {
     const store = this.service.store, binding = await this.service.serviceBindings.get(chat.id);
@@ -171,8 +296,8 @@ export class ChannelConsole {
       usage: { ...requests, costs, semantics: requests.usage_missing_requests ? 'lower_bound' : requests.unpriced_requests ? 'known usage; cost incomplete' : 'recorded estimates' },
       ...await this.service.ledger.diagnostics(chat.id) });
   }
-  async timeline(actor: ActorContext, id: string, url: URL): Promise<Json> {
-    const chat = await this.chat(actor, id);
+  async timeline(actor: ActorContext, id: string, url: URL, options: { admin?: boolean } = {}): Promise<Json> {
+    const chat = await this.chat(actor, id, options);
     const messages = await this.service.ledger.query(id, { direction: 'older', limit: 50, ...(url.searchParams.get('cursor') ? { cursor: url.searchParams.get('cursor')! } : {}) });
     // Resolve names only from local records: an exact, still-active identity for this connector, else the member name cache
     // the assistant uses (#458). Reading history makes no profile request.
@@ -227,21 +352,42 @@ export class ChannelConsole {
       });
       return { ...turn, messages: progress, ...(rawState ? { state: rawState, state_label: turn.state } : {}), delivery: delivery ? { state: delivery.state, error: delivery.last_error } : null };
     });
-    let canSync = false;
-    if (chat.state === 'active') {
-      try { await this.service.authorizeHistory(actor, id); await this.service.connector(chat.connector_id); canSync = true; } catch {}
-    }
-    let canManageRetention = false;
-    try { authorize(actor, 'platform.manage'); canManageRetention = true; } catch {}
+    const canHistory = options.admin ? true : await this.canAuthorizeHistory(actor, id);
+    const activeForWrite = chat.state === 'active' && await this.service.employees.chat(id).then(() => true, () => false);
+    const canSync = activeForWrite && canHistory;
+    const canManageRetention = platformManager(actor);
     const canViewSchedules = await this.service.schedules.canView(actor, chat);
+    const canManageSchedules = activeForWrite && await this.service.schedules.canManage(actor, chat);
     const canViewEventSubscriptions = await this.service.eventSubscriptions.canView(actor, chat);
-    return { ...messages, conversation,
-      chat: { id, chat_id: chat.chat_id, connector_id: chat.connector_id, type: chat.chat_type, state: chat.state, revision: chat.revision,
-        can_sync: canSync, can_manage_retention: canManageRetention, can_view_schedules: canViewSchedules, can_view_event_subscriptions: canViewEventSubscriptions, ...await this.profile(actor, chat) }, read_at: Date.now() };
+    const canManageSubscriptions = activeForWrite && await this.service.eventSubscriptions.canManage(actor, chat);
+    const owns = chat.chat_type === 'p2p'
+      ? !!(await channelGet(this.service.store, 'SELECT 1 FROM channel_personal_owners WHERE chat_id=? AND principal_id=?', chat.id, actor.principal_id))
+      : false;
+    const canManage = chat.chat_type === 'p2p' ? owns : Boolean(conversation.can_manage);
+    const canStop = chat.chat_type === 'group' && conversation.mode === 'service' ? Boolean(conversation.can_manage) : false;
+    const profileData = await this.profile(actor, chat, { owner: owns, canRefreshGroupName: canHistory });
+    return {
+      ...messages,
+      conversation,
+      ...(options.admin ? { admin_view: true } : {}),
+      chat: {
+        id, chat_id: chat.chat_id, connector_id: chat.connector_id, type: chat.chat_type, state: chat.state, revision: chat.revision,
+        can_manage: canManage,
+        can_stop: canStop,
+        can_sync: canSync,
+        can_manage_schedules: canManageSchedules,
+        can_manage_subscriptions: canManageSubscriptions,
+        can_manage_retention: canManageRetention,
+        can_view_schedules: canViewSchedules,
+        can_view_event_subscriptions: canViewEventSubscriptions,
+        ...profileData,
+      },
+      read_at: Date.now(),
+    };
   }
   /** Event metadata is paginated independently of message history, so a long turn cannot silently truncate. */
-  async events(actor: ActorContext, chatId: string, turnId: string, after: number): Promise<Json> {
-    const chat = await this.chat(actor, chatId); pageOffset(after);
+  async events(actor: ActorContext, chatId: string, turnId: string, after: number, options: { admin?: boolean } = {}): Promise<Json> {
+    const chat = await this.chat(actor, chatId, options); pageOffset(after);
     const store = this.service.store, binding = await this.service.serviceBindings.get(chatId);
     if (binding) {
       const turn = (await channelGet(store, 'SELECT * FROM channel_service_turns WHERE id=? AND chat_id=?', turnId, chatId));
@@ -268,8 +414,8 @@ export class ChannelConsole {
     return { events: rows.slice(0, 100).map(row => ({ sequence: row.sequence, type: row.type, name: String(JSON.parse(String(row.data)).name ?? ''), created_at: Date.parse(String(row.created_at)) })),
       has_more: rows.length > 100, next_after: rows.slice(0, 100).at(-1)?.sequence ?? after, coverage: 'recorded_steps' };
   }
-  async tasks(actor: ActorContext, id: string, offset: number): Promise<Json> {
-    const chat = await this.chat(actor, id); pageOffset(offset);
+  async tasks(actor: ActorContext, id: string, offset: number, options: { admin?: boolean } = {}): Promise<Json> {
+    const chat = await this.chat(actor, id, options); pageOffset(offset);
     const store = this.service.store, binding = await this.service.serviceBindings.get(id);
     const sessions = chat.chat_type === 'p2p' ? await this.personalSessions(chat) : [];
     let rows: Row[] = [];

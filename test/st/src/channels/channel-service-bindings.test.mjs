@@ -326,7 +326,7 @@ test('group candidates use current Feishu membership without a message and do no
     return Response.json({ code: 0, data: { items: present && url.pathname.includes('/oc_silent/') ? [grant] : [], has_more: false } });
   };
   const before = wire.state.audienceRequests.length;
-  for (const path of ['/api/channels/service-bindings', '/api/channels/employees', '/api/channels/conversations'])
+  for (const path of ['/api/channels/service-bindings', '/api/channels/employees'])
     assert.equal((await member.client(path)).status, 200);
   assert.equal(wire.state.audienceRequests.length, before);
   let releaseName;
@@ -349,8 +349,11 @@ test('group candidates use current Feishu membership without a message and do no
   const nameReads = wire.state.chatRequests.length;
   assert.equal((await member.client(base + '/name', 'POST', {})).status, 403);
   assert.equal(wire.state.chatRequests.length, nameReads);
+  // In-group member may read oc_silent read-only, while foreign/non-member groups remain denied and management actions stay 403.
+  assert.equal((await member.client(base + '/timeline')).status, 200);
+  assert.equal((await member.client(base + '/sync', 'POST', {})).status, 403);
   for (const route of ['/messages', '/timeline', '/conversation'])
-    assert.equal((await member.client(base + route)).status, 403);
+    assert.equal((await member.client('/api/channels/chats/' + f.chat.id + route)).status, 403);
   assert.equal((await member.client('/api/channels/chats/' + f.chat.id + '/name', 'POST', {})).status, 403);
   const oldSave = await member.client('/api/channels/chats/' + f.chat.id + '/service-binding', 'PUT', {
     enabled: true, expected_revision: 0, model_id: null, scope: { kind: 'repositories', repositories: ['101'] } });

@@ -278,28 +278,78 @@ test('binding overview pairs private chats with their exact Feishu identity and 
   } finally { await f.close(); }
 });
 
-for (const width of [1440, 390]) test(`a platform administrator reads another user's complete private conversation at ${width}px`, async ({ page }) => {
+for (const width of [1440, 390]) test(`regular conversations isolate super_admin & read-only group members while super_admin debugs platform-wide via #/settings/feishu/conversations at ${width}px`, async ({ page, browser }) => {
   const f = await channelFixture(), errors = []; page.on('pageerror', error => errors.push(error.message));
   try {
+    await repositoryAssistant(f);
+    const group = await boundGroup(f, ['101', '102']);
+    scriptedModel(f, ['群聊助手已记录本群讨论。']);
+    const groupReceipt = await post(f.h, f.id, inGroup('请同步一下群里的进展', 'ou_bob'));
+    expect((await finished(f.h, groupReceipt.value.operation_id)).state).toBe('completed');
+
+    // Member 1: private DM owner (bound via short code without a second ordinary message first, then sends a DM).
     const owner = await f.member('private-conversation-owner', { repository_ids: ['101'] });
-    await bindFixture(f.h, f.id, owner.id, 'ou_console_owner');
+    const issued = (await owner.client('/api/channels/bindings/issue', 'POST', { connector_id: f.id })).value;
+    const bindReceipt = await post(f.h, f.id, envelope(issued.code, { sender: { sender_id: { open_id: 'ou_console_owner' } }, message: { chat_id: 'oc_console_owner' } }));
+    expect((await finished(f.h, bindReceipt.value.operation_id)).state).toBe('completed');
     await seed(f.h.store, "UPDATE external_identities SET display_name='李明' WHERE principal_id=?", owner.id);
+    // Immediately after short-code binding (before any second DM), owner already sees their DM in /api/channels/conversations.
+    const immediateConvs = (await owner.client('/api/channels/conversations')).value.conversations;
+    expect(immediateConvs.some(c => c.chat_id === 'oc_console_owner')).toBe(true);
     scriptedModel(f, [['send_message', { text: '正在核对私聊的问题。' }], '这是成员私聊中已经生成的完整回答。']);
     const receipt = await post(f.h, f.id, envelope('请核对我的项目问题', { sender: { sender_id: { open_id: 'ou_console_owner' } }, message: { chat_id: 'oc_console_owner' } }));
     expect((await finished(f.h, receipt.value.operation_id)).state).toBe('completed');
     const chat = (await channelGet(f.h.store, "SELECT * FROM channel_chats WHERE chat_id='oc_console_owner'"));
     await seed(f.h.store, 'UPDATE channel_chats SET context_revision=context_revision+1 WHERE id=?', chat.id);
     await seed(f.h.store, 'UPDATE principals SET authorization_revision=authorization_revision+1 WHERE id=?', owner.id);
-    await page.setViewportSize({ width, height: 1000 }); await login(page, f, '#/conversations');
-    await page.getByRole('link', { name: /私聊 · 李明/ }).click();
+
+    // 1. Super_admin in regular #/conversations does NOT see another user's private chat (私聊 · 李明).
+    await page.setViewportSize({ width, height: 1000 });
+    await login(page, f, '#/conversations');
+    await expect(page.getByLabel('可查看的飞书会话')).toContainText('项目讨论群');
+    await expect(page.getByLabel('可查看的飞书会话')).not.toContainText('私聊 · 李明');
+
+    // 2. Super_admin navigates to System Settings -> 飞书接入 -> 全局会话调试 and reads 李明's complete private history.
+    await page.goto(f.h.admin + '/#/settings/feishu');
+    await page.getByTestId('settings-tab-feishu-conversations').click();
+    await expect(page).toHaveURL(/#\/settings\/feishu\/conversations$/);
+    await expect(page.getByTestId('channel-admin-debug-banner')).toContainText('平台全局调试视角（仅超级管理员）');
+    await page.getByLabel('全平台飞书会话').getByRole('link', { name: /私聊 · 李明/ }).click();
+    await expect(page).toHaveURL(new RegExp(`#/settings/feishu/conversations/${chat.id}$`));
     const timeline = page.getByLabel('消息与执行时间线');
     await expect(timeline).toContainText('请核对我的项目问题');
     await expect(timeline).toContainText('这是成员私聊中已经生成的完整回答。');
     await expect(timeline).toContainText('正在核对私聊的问题。');
     await timeline.getByText('查看执行过程', { exact: true }).click();
     await expect(timeline.locator('.channel-step')).not.toHaveCount(0);
-    await expect(timeline).not.toContainText('来源或授权范围已变化');
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+
+    // 3. Ordinary in-group member (ou_bob, read-only) views the group in #/conversations read-only and is blocked from #/settings/feishu/conversations.
+    if (width === 1440) {
+      const groupMember = await f.member('group-ro-e2e', { repository_ids: [] });
+      const tenant101 = copyGet(f.h.store, "SELECT tenant_id FROM identity_projects WHERE project_id='101'").tenant_id;
+      expect((await f.admin('/api/identity/grants', 'POST', { principal_id: groupMember.id, tenant_id: tenant101, project_id: '101', capabilities: ['tasks.read'] })).status).toBe(201);
+      await bindFixture(f.h, f.id, groupMember.id, 'ou_bob');
+      const ctx = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
+      const mp = await ctx.newPage();
+      mp.on('pageerror', error => errors.push(error.message));
+      try {
+        await mp.goto(f.h.admin + '/#/conversations/' + group.id);
+        await mp.getByLabel('用户名', { exact: true }).fill('group-ro-e2e');
+        await mp.getByLabel('密码', { exact: true }).fill(groupMember.password);
+        await mp.getByRole('button', { name: '登录', exact: true }).click();
+        await expect(mp.getByTestId('channel-readonly-badge')).toBeVisible();
+        await expect(mp.getByLabel('消息与执行时间线')).toContainText('请同步一下群里的进展');
+        await expect(mp.getByRole('link', { name: '配置群聊助手', exact: true })).toHaveCount(0);
+        await expect(mp.locator('.channel-schedules-details')).toBeHidden();
+        await expect(mp.locator('.channel-event-subscriptions-details')).toBeHidden();
+        await expect(mp.locator('.channel-retention-details')).toBeHidden();
+        await mp.locator('.channel-sync-details summary').click();
+        await expect(mp.getByRole('button', { name: '显式重新同步可见历史', exact: true })).toBeHidden();
+        await mp.goto(f.h.admin + '/#/settings/feishu/conversations');
+        await expect(mp.getByTestId('settings-forbidden')).toBeVisible();
+      } finally { await ctx.close(); }
+    }
     expect(errors).toEqual([]);
   } finally { await f.close(); }
 });

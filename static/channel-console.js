@@ -135,85 +135,213 @@ const stepDuration = event => {
   if (event.duration_ms === null || event.duration_ms === undefined) return ' · 耗时未记录';
   return event.duration_ms < 1 ? ' · 耗时不足 1 毫秒' : event.duration_ms < 1000 ? ` · 耗时 ${event.duration_ms} 毫秒` : ` · 耗时 ${(event.duration_ms / 1000).toFixed(1)} 秒`;
 };
+const channelChatStateLabel = state => ({ removed: '已移出', archived: '已归档', connector_deleted: '应用已删除' })[state] || '';
+
 async function renderChannelConsole(request) {
-  const page = $('console-page'), owner = me, address = location.hash, root = element('div', '', 'channel-console');
-  const alive = () => renderVersion === request && me === owner && location.hash === address && root.isConnected && root.contains(thread);
+  await renderChannelConversationWorkspace({ target: $('console-page'), request, admin: false });
+}
+
+async function renderChannelAdminConsole(host, request, selectedId = null) {
+  await renderChannelConversationWorkspace({ target: host, request, admin: true, selectedId });
+}
+
+async function renderChannelConversationWorkspace({ target, request, admin = false, selectedId = null }) {
+  const owner = me, address = location.hash;
+  const root = element('div', '', 'channel-console' + (admin ? ' channel-console-admin' : ''));
+  if (admin) root.dataset.testid = 'channel-admin-console';
+  let everConnected = false;
+  const alive = () => {
+    if (root.isConnected) everConnected = true;
+    return renderVersion === request && me === owner && location.hash === address && root.contains(thread) && (admin ? (!everConnected || root.isConnected) : root.isConnected);
+  };
   const [hashPath, hashQuery = ''] = address.split('?');
-  const selected = /^#\/conversations\/([a-f0-9]{48})$/.exec(hashPath)?.[1];
+  const selected = admin
+    ? (selectedId || /^#\/settings\/feishu\/conversations\/([a-f0-9]{48})$/.exec(hashPath)?.[1] || null)
+    : (/^#\/conversations\/([a-f0-9]{48})$/.exec(hashPath)?.[1] || null);
   const hashParams = new URLSearchParams(hashQuery);
   const connectorFilter = hashParams.get('connector') || '';
+  const typeFilter = admin ? (hashParams.get('type') || '') : '';
   const requestedSection = hashParams.get('section') || '';
-  const conversationHref = id => `#/conversations/${id}${connectorFilter ? '?connector=' + encodeURIComponent(connectorFilter) : ''}`;
-  const head = element('div', '', 'console-page-head'), headTop = element('div', '', 'feishu-section-head'), headActions = element('div', '', 'actions');
-  headActions.append(
-    channelLink('#/management', '返回管理助手', 'button-link quiet'),
-    channelLink('#/identity/feishu', '返回飞书绑定', 'button-link quiet'),
-  );
-  headTop.append(element('h1', '飞书会话'), headActions);
-  head.append(element('p', '消息与执行', 'eyebrow'), headTop, note('在同一处查看成员消息、助手执行过程、会话定时任务、事件订阅、派生任务与本地消息同步。'));
+  const basePath = admin ? '#/settings/feishu/conversations' : '#/conversations';
+  const buildHref = (id, { connector = connectorFilter, type = typeFilter } = {}) => {
+    const query = new URLSearchParams();
+    if (connector) query.set('connector', connector);
+    if (admin && type) query.set('type', type);
+    const qs = query.toString();
+    return `${basePath}${id ? '/' + id : ''}${qs ? '?' + qs : ''}`;
+  };
+  const conversationHref = id => buildHref(id);
+  const listEndpoint = admin ? '/api/channels/admin/conversations' : '/api/channels/conversations';
+  const chatEndpoint = (id, suffix) => admin
+    ? `/api/channels/admin/conversations/${id}/${suffix}`
+    : `/api/channels/chats/${id}/${suffix}`;
+
+  if (admin) {
+    const banner = element('section', '', 'channel-admin-debug-banner');
+    banner.dataset.testid = 'channel-admin-debug-banner';
+    banner.setAttribute('aria-label', '平台全局调试视角');
+    const bannerHead = element('div', '', 'channel-admin-debug-head');
+    const bannerTitle = element('div', '', 'channel-admin-debug-title');
+    const badge = element('span', '平台全局调试视角（仅超级管理员）', 'feishu-binding-badge feishu-binding-badge-warning');
+    bannerTitle.append(element('h2', '全局飞书会话调试'), badge);
+    const bannerActions = element('div', '', 'actions');
+    bannerActions.append(
+      channelLink('#/conversations', '前往我的日常飞书会话', 'button-link quiet'),
+      channelLink('#/settings/feishu', '返回飞书应用连接', 'button-link quiet'),
+    );
+    bannerHead.append(bannerTitle, bannerActions);
+    banner.append(
+      bannerHead,
+      note('此入口仅供超级管理员跨应用排查全平台所有私聊与群聊的消息记录、执行步骤、派生任务与留存策略，与日常「飞书会话」（#/conversations）彻底隔离；非本人私聊仅可只读诊断，不可代发。'),
+    );
+    root.append(banner);
+  } else {
+    const head = element('div', '', 'console-page-head'), headTop = element('div', '', 'feishu-section-head'), headActions = element('div', '', 'actions');
+    headActions.append(
+      channelLink('#/management', '返回管理助手', 'button-link quiet'),
+      channelLink('#/identity/feishu', '返回飞书绑定', 'button-link quiet'),
+    );
+    headTop.append(element('h1', '飞书会话'), headActions);
+    head.append(element('p', '消息与执行', 'eyebrow'), headTop, note('仅显示本人的飞书私聊，以及本人已绑定飞书账号所在的群聊；在群普通成员可只读查看消息与回合，管理操作仅限对应管理员。'));
+    root.append(head);
+  }
+
   const layout = element('div', '', 'channel-console-layout'), sidebar = element('aside', '', 'channel-chat-list'), thread = element('section', '', 'channel-thread'), related = element('aside', '', 'channel-related');
-  sidebar.setAttribute('aria-label', '可查看的飞书会话'); thread.setAttribute('aria-label', '当前飞书会话'); related.setAttribute('aria-label', '会话派生任务');
-  layout.append(sidebar, thread, related); root.append(head, layout); page.replaceChildren(root);
-  const failRead = (target, err, retry, heading = '会话读取失败') => {
+  sidebar.setAttribute('aria-label', admin ? '全平台飞书会话' : '可查看的飞书会话');
+  thread.setAttribute('aria-label', '当前飞书会话');
+  related.setAttribute('aria-label', '会话派生任务');
+  layout.append(sidebar, thread, related); root.append(layout); target.replaceChildren(root);
+
+  const failRead = (box, err, retry, heading = '会话读取失败') => {
     if (!alive()) return;
     if ([401, 403, 404].includes(err?.status)) {
       layout.replaceChildren(consoleState('会话访问已变化', '无法继续读取这些会话。请重新加载当前身份和授权。', { tone: 'error', retry: () => render().catch(error) }));
-    } else target.replaceChildren(consoleState(heading, globalErrorText(err), { tone: 'error', retry }));
+    } else box.replaceChildren(consoleState(heading, globalErrorText(err), { tone: 'error', retry }));
   };
+
   let allChats = [], listOffset = 0, pending = false, messageCursor = null, turnOffset = null, taskOffset = 0, sampledAt = null;
-  let currentChatRevision = null, retentionSeeded = false, searchController = null;
+  let currentChatRevision = null, retentionSeeded = false, searchController = null, canManageConversation = false;
   const search = input('conversation_search', '', { type: 'search', placeholder: '搜索姓名、群名、企业或机器人' }); search.setAttribute('aria-label', '搜索飞书会话');
-  const kind = document.createElement('select'); kind.setAttribute('aria-label', '会话类型'); for (const [value, label] of [['', '全部会话'], ['group', '群聊'], ['p2p', '私聊']]) kind.add(new Option(label, value));
-  const filterBanner = element('div', '', 'channel-filter-banner'), filterLabel = element('span', ''), filterClear = channelLink(selected ? '#/conversations/' + selected : '#/conversations', '显示全部会话', 'button-link quiet');
+  const kind = document.createElement('select'); kind.setAttribute('aria-label', '会话类型');
+  if (admin) kind.dataset.testid = 'admin-type-filter';
+  for (const [value, label] of [['', '全部会话'], ['group', '群聊'], ['p2p', '私聊']]) kind.add(new Option(label, value));
+  if (admin && ['group', 'p2p'].includes(typeFilter)) kind.value = typeFilter;
+
+  let connectorSelect = null;
+  if (admin) {
+    connectorSelect = document.createElement('select');
+    connectorSelect.setAttribute('aria-label', '按飞书应用筛选');
+    connectorSelect.dataset.testid = 'admin-connector-filter';
+    connectorSelect.add(new Option('全部飞书应用', ''));
+    if (connectorFilter) connectorSelect.add(new Option('当前指定应用', connectorFilter));
+    connectorSelect.value = connectorFilter;
+    connectorSelect.addEventListener('change', () => {
+      location.hash = buildHref(null, { connector: connectorSelect.value, type: kind.value });
+    });
+  }
+
+  const filterBanner = element('div', '', 'channel-filter-banner'), filterLabel = element('span', ''), filterClear = channelLink(buildHref(selected, { connector: '' }), '显示全部会话', 'button-link quiet');
   filterBanner.append(filterLabel, filterClear);
   filterBanner.hidden = !connectorFilter;
   if (connectorFilter) filterLabel.textContent = '当前按飞书应用筛选';
   const listStatus = note('正在读取…'), chatList = element('div'), listMore = button('更多会话', () => readList(true), 'quiet'); listMore.hidden = true;
-  const chooser = element('details', '', 'channel-chooser'); chooser.open = !selected || !consoleMedia.matches;
-  chooser.append(element('summary', '切换或搜索会话'), filterBanner, field('搜索', search), field('类型', kind), listStatus, chatList, listMore);
-  sidebar.append(element('h2', '会话'), chooser);
+  const chooser = element('details', '', 'channel-chooser'); chooser.open = !selected || !(typeof consoleMedia !== 'undefined' && consoleMedia.matches);
+  chooser.append(
+    element('summary', '切换或搜索会话'),
+    filterBanner,
+    ...(connectorSelect ? [field('飞书应用', connectorSelect)] : []),
+    field('搜索', search),
+    field('类型', kind),
+    listStatus,
+    chatList,
+    listMore,
+  );
+  sidebar.append(element(admin ? 'h3' : 'h2', admin ? '全平台会话' : '会话'), chooser);
+
   const drawList = () => {
     const keyword = search.value.trim().toLocaleLowerCase(); chatList.replaceChildren();
-    for (const chat of allChats.filter(c => (!kind.value || c.type === kind.value) && `${c.display_name} ${c.app_name} ${c.tenant_name} ${c.organization_name} ${c.chat_id}`.toLocaleLowerCase().includes(keyword))) {
+    const visibleChats = allChats.filter(c => (admin || !kind.value || c.type === kind.value) && `${c.display_name} ${c.app_name} ${c.tenant_name} ${c.organization_name} ${c.chat_id}`.toLocaleLowerCase().includes(keyword));
+    for (const chat of visibleChats) {
       const row = element('article'), link = channelLink(conversationHref(chat.id), '', 'console-link'), name = element('strong'), context = element('small');
       const describe = () => { name.textContent = `${chat.type === 'p2p' ? '私聊' : '群聊'} · ${channelChatName(chat)}`; context.textContent = `${chat.tenant_name || '企业名称暂未获取'} · ${chat.app_name || '机器人名称暂未获取'}${chat.organization_name ? ' · 应用所属组织：' + chat.organization_name : ''}`; };
       describe(); link.append(name, context);
       link.classList.add('channel-chat-choice'); if (chat.id === selected) link.setAttribute('aria-current', 'page');
-      link.append(element('small', `${channelTime(chat.last_received_at)}${!chat.connection_enabled ? ' · 连接已停用' : ''}`));
+      const stateSuffix = channelChatStateLabel(chat.state);
+      link.append(element('small', `${channelTime(chat.last_received_at)}${stateSuffix ? ' · ' + stateSuffix : ''}${!chat.connection_enabled ? ' · 连接已停用' : ''}`));
       const details = element('details'); details.append(element('summary', '会话信息'),
-        channelProfileDetails(chat, () => { describe(); if (chat.id === selected) conversationTitle.textContent = channelChatName(chat); }));
+        channelProfileDetails(chat, () => { describe(); if (chat.id === selected) conversationTitle.textContent = channelChatName(chat); },
+          admin ? { nameRefreshUrl: chatEndpoint(chat.id, 'name') } : {}));
       row.append(link, details); chatList.append(row);
     }
-    if (!chatList.childElementCount) chatList.append(note(connectorFilter ? '该飞书应用暂无匹配的可见会话。' : '当前已加载范围没有匹配会话。'));
-  }; search.addEventListener('input', drawList); kind.addEventListener('change', drawList);
+    if (!chatList.childElementCount) {
+      chatList.append(note(admin
+        ? (connectorFilter || typeFilter ? '当前筛选条件下暂无飞书会话。' : '全平台暂无飞书会话记录。')
+        : (connectorFilter ? '该飞书应用暂无匹配的可见会话。' : '当前没有可查看的飞书会话。完成飞书私聊绑定后即可查看本人私聊及本人所在的群聊。')));
+    }
+  };
+  search.addEventListener('input', drawList);
+  kind.addEventListener('change', () => {
+    if (admin) location.hash = buildHref(null, { connector: connectorSelect?.value || '', type: kind.value });
+    else drawList();
+  });
+
   async function readList(more = false) {
     listMore.disabled = true;
     try {
       const query = new URLSearchParams({ offset: String(more ? listOffset : 0) });
       if (connectorFilter) query.set('connector_id', connectorFilter);
-      const result = await api('/api/channels/conversations?' + query); if (!alive()) return;
+      if (admin && typeFilter) query.set('type', typeFilter);
+      const result = await api(`${listEndpoint}?${query}`); if (!alive()) return;
       allChats = more ? [...allChats, ...result.conversations] : result.conversations; listOffset = result.next_offset;
+      if (connectorSelect && Array.isArray(result.connectors)) {
+        const previous = connectorFilter;
+        connectorSelect.replaceChildren(new Option('全部飞书应用', ''));
+        for (const c of result.connectors) {
+          const label = `${c.app_name || c.app_id || c.id}${c.tenant_name ? ' · ' + c.tenant_name : ''}${c.enabled ? '' : '（已停用）'}`;
+          connectorSelect.add(new Option(label, c.id));
+        }
+        if (previous && !result.connectors.some(c => c.id === previous)) connectorSelect.add(new Option('已删除应用 · ' + previous.slice(0, 8), previous));
+        connectorSelect.value = previous;
+      }
       if (connectorFilter) {
         const label = result.connector?.app_name ? `${result.connector.app_name}${result.connector.tenant_name ? ' · ' + result.connector.tenant_name : ''}` : '指定飞书应用';
         filterLabel.textContent = '按应用筛选：' + label;
       }
-      listStatus.textContent = `有权查看 ${result.total} 个 · 群聊 ${result.counts.group} · 私聊 ${result.counts.private}`; listMore.hidden = listOffset === null; drawList();
+      listStatus.textContent = `${admin ? '全平台' : '有权查看'} ${result.total} 个 · 群聊 ${result.counts.group} · 私聊 ${result.counts.private}`;
+      listMore.hidden = listOffset === null; drawList();
     } catch (err) { failRead(chatList, err, () => readList(more)); } finally { listMore.disabled = false; }
   }
+
   if (!selected) {
-    thread.append(consoleState('选择一个飞书会话', connectorFilter ? '左侧列出该飞书应用下你有权查看的群聊和私聊，点击任意会话可查看消息、同步历史或配置保留策略。' : '左侧列出你有权查看的群聊和私聊，也可从「飞书绑定」或「飞书连接」直接进入。'));
+    thread.append(consoleState(
+      admin ? '选择任意会话进行全局调试' : '选择一个飞书会话',
+      admin
+        ? '左侧列出全平台所有飞书应用下的私聊与群聊（含已停用或已移出会话），点击任意会话可排查消息、回合步骤、派生任务并管理留存清理。'
+        : (connectorFilter ? '左侧列出该飞书应用下你有权查看的群聊和私聊，点击任意会话可查看消息与执行记录。' : '左侧列出本人的私聊及本人已绑定飞书所在的群聊，也可从「个人设置 → 我的飞书」直接进入。'),
+    ));
     related.append(consoleState('执行与任务', '选择会话后，可查看助手步骤、独立任务与交给项目团队的任务。'));
     await readList(); return;
   }
+
   const toolbar = element('div', '', 'channel-thread-head'), caption = element('div'), actions = element('div', '', 'actions'), status = note('正在读取会话…'); status.setAttribute('role', 'status');
-  const conversationTitle = element('h2', '会话记录'), bindingMeta = note(''); bindingMeta.hidden = true;
-  caption.append(conversationTitle, status, bindingMeta);
+  const titleRow = element('div', '', 'channel-thread-title-row');
+  const conversationTitle = element(admin ? 'h3' : 'h2', '会话记录');
+  const readonlyBadge = element('span', '只读查看', 'feishu-binding-badge feishu-binding-badge-muted');
+  readonlyBadge.dataset.testid = 'channel-readonly-badge';
+  readonlyBadge.hidden = true;
+  titleRow.append(conversationTitle, readonlyBadge);
+  const bindingMeta = note(''); bindingMeta.hidden = true;
+  const readonlyHint = note('当前以群成员身份只读查看；停止回答、重新同步、刷新群名与配置修改仅限对应管理员。');
+  readonlyHint.dataset.testid = 'channel-readonly-hint';
+  readonlyHint.hidden = true;
+  caption.append(titleRow, status, bindingMeta, readonlyHint);
   const contextActions = element('span', '', 'feishu-inline-actions');
   const auto = checkbox('conversation_auto_refresh', false, '自动刷新（5 秒）'), refresh = button('刷新会话', () => update());
   actions.append(contextActions, refresh, auto); toolbar.append(caption, actions);
   const history = element('div', '', 'channel-messages'); history.setAttribute('aria-label', '消息与执行时间线'); history.setAttribute('tabindex', '0');
   const older = element('div', '', 'actions channel-history-actions'), moreMessages = button('更早消息', () => update('messages'), 'quiet'), moreTurns = button('更早执行回合', () => update('turns'), 'quiet');
   moreMessages.hidden = moreTurns.hidden = true; older.append(moreMessages, moreTurns);
+
   const schedulesDetails = element('details', '', 'fold channel-schedules-details'), schedulesBody = element('div');
   schedulesDetails.hidden = true;
   schedulesDetails.append(element('summary', '定时任务'), schedulesBody);
@@ -222,12 +350,13 @@ async function renderChannelConsole(request) {
     if (schedulesDetails.dataset.loaded) return;
     schedulesDetails.dataset.loaded = '1';
     schedulesBody.replaceChildren(note('正在读取定时任务…'));
-    const content = await channelSchedules(selected);
+    const content = await channelSchedules(selected, admin ? { listUrl: chatEndpoint(selected, 'schedules') } : {});
     if (alive() && schedulesBody.isConnected) schedulesBody.replaceChildren(content);
   };
   schedulesDetails.addEventListener('toggle', () => {
     if (schedulesDetails.open) void ensureSchedulesLoaded().catch(error);
   });
+
   const subscriptionsDetails = element('details', '', 'fold channel-event-subscriptions-details'), subscriptionsBody = element('div');
   subscriptionsDetails.hidden = true;
   subscriptionsDetails.append(element('summary', '事件订阅'), subscriptionsBody);
@@ -236,19 +365,20 @@ async function renderChannelConsole(request) {
     if (subscriptionsDetails.dataset.loaded) return;
     subscriptionsDetails.dataset.loaded = '1';
     subscriptionsBody.replaceChildren(note('正在读取事件订阅…'));
-    const content = await channelEventSubscriptions(selected);
+    const content = await channelEventSubscriptions(selected, admin ? { listUrl: chatEndpoint(selected, 'event-subscriptions') } : {});
     if (alive() && subscriptionsBody.isConnected) subscriptionsBody.replaceChildren(content);
   };
   subscriptionsDetails.addEventListener('toggle', () => {
     if (subscriptionsDetails.open) void ensureSubscriptionsLoaded().catch(error);
   });
+
   const diagnostics = element('details', '', 'fold channel-sync-details'), diagnosticText = note('');
   const syncStatus = element('p', '', 'muted'); syncStatus.setAttribute('role', 'status');
   const syncActions = element('div', '', 'actions');
   const resyncBtn = button('显式重新同步可见历史', async () => {
     resyncBtn.disabled = true;
     try {
-      const res = await api(`/api/channels/chats/${selected}/sync`, 'POST', { full: true });
+      const res = await api(chatEndpoint(selected, 'sync'), 'POST', { full: true });
       if (!alive()) return;
       syncStatus.textContent = `同步：${channelSyncText(res.sync_state)}。已提交可见历史重新同步请求。`;
       await update();
@@ -261,14 +391,17 @@ async function renderChannelConsole(request) {
   }, 'quiet');
   syncActions.append(resyncBtn); syncActions.hidden = true;
   diagnostics.append(element('summary', '同步与用量说明'), diagnosticText, syncActions, syncStatus);
+
   const localSearch = element('details', '', 'fold channel-local-search'), searchBody = element('div');
   localSearch.append(element('summary', '搜索本地消息记录'), searchBody);
   localSearch.addEventListener('toggle', () => {
     if (localSearch.open && !localSearch.dataset.loaded) {
       localSearch.dataset.loaded = '1';
-      void channelEmployeeHistory({ chat_id: selected }, searchBody, alive).then(ctrl => { if (alive()) searchController = ctrl; }).catch(error);
+      void channelEmployeeHistory({ chat_id: selected }, searchBody, alive, { messagesUrl: chatEndpoint(selected, 'messages') })
+        .then(ctrl => { if (alive()) searchController = ctrl; }).catch(error);
     }
   });
+
   const retentionDetails = element('details', '', 'fold channel-retention-details');
   retentionDetails.hidden = true;
   const retentionStatus = element('p', '', 'muted'); retentionStatus.setAttribute('role', 'status');
@@ -282,7 +415,7 @@ async function renderChannelConsole(request) {
     saveRetentionBtn.disabled = true;
     try {
       const value = retentionDays.value.trim() ? Number(retentionDays.value.trim()) : null;
-      const res = await api(`/api/channels/chats/${selected}/retention`, 'PUT', { days: value, expected_revision: currentChatRevision });
+      const res = await api(chatEndpoint(selected, 'retention'), 'PUT', { days: value, expected_revision: currentChatRevision });
       if (!alive()) return;
       if (res.revision !== undefined) currentChatRevision = res.revision;
       retentionStatus.textContent = `保留策略：${res.retention.days === null ? '保留至管理员显式清理' : res.retention.days + ' 天'}。`;
@@ -306,7 +439,7 @@ async function renderChannelConsole(request) {
       action: '确认清理',
       danger: true,
       run: async () => {
-        const res = await api(`/api/channels/chats/${selected}/retention`, 'DELETE', { before: beforeMs, expected_revision: currentChatRevision });
+        const res = await api(chatEndpoint(selected, 'retention'), 'DELETE', { before: beforeMs, expected_revision: currentChatRevision });
         cleanResult = res;
         if (res.revision !== undefined) currentChatRevision = res.revision;
       },
@@ -328,6 +461,7 @@ async function renderChannelConsole(request) {
     retentionForm,
   );
   thread.append(toolbar, older, history, schedulesDetails, subscriptionsDetails, diagnostics, localSearch, retentionDetails, note('请在飞书中继续对话。生成内容与实际送达分别记录；展开记录时自动刷新暂停，手动刷新仍可使用。'));
+
   let messages = new Map(), turns = new Map(), tasks = new Map(), refreshTimer, conversationMode;
   const time = value => typeof value === 'number' ? value : Date.parse(value);
   function drawTimeline() {
@@ -355,11 +489,10 @@ async function renderChannelConsole(request) {
           const incoming = element('details'); incoming.setAttribute('aria-label', '回合并入的消息');
           incoming.append(element('summary', '并入的消息（' + value.incoming_messages.length + '）'));
           for (const message of value.incoming_messages) {
-            const status = { pending: '尚未交给模型', injected: '已交给模型', answered: '本轮处理完成', released: '已交回待处理', changed: '原消息已变更' }[message.state] || message.state;
+            const statusText = { pending: '尚未交给模型', injected: '已交给模型', answered: '本轮处理完成', released: '已交回待处理', changed: '原消息已变更' }[message.state] || message.state;
             const mention = conversationMode === 'service' ? message.is_direct_mention ? ' · @助手' : ' · 未 @助手' : '';
-            // Whether a merged message needs an answer is the assistant's own judgement; the line shows who sent it and the facts.
             const sender = message.sender_name ? `${message.sender_name}（${message.sender_id}）` : message.sender_id;
-            incoming.append(element('p', `${sender} · ${message.message_id}${mention} · ${status}`, 'channel-step'));
+            incoming.append(element('p', `${sender} · ${message.message_id}${mention} · ${statusText}`, 'channel-step'));
           }
           row.append(incoming);
         }
@@ -389,42 +522,45 @@ async function renderChannelConsole(request) {
   async function stopTurn(turn) {
     if (!alive()) return;
     const stopped = await askConfirm({ title: '停止这次回答？', body: ['不再发送本轮最终回答，已经发出的进展消息保留。'], action: '停止回答', danger: true,
-      run: () => api(`/api/channels/chats/${selected}/service-turns/${turn.id}/stop`, 'POST', {}) });
+      run: () => api(chatEndpoint(selected, `service-turns/${turn.id}/stop`), 'POST', {}) });
     if (stopped && alive()) await update();
   }
-  async function readSteps(turn, target, after = 0) {
+  async function readSteps(turn, box, after = 0) {
     let phase = 'fetch';
     try {
-      const result = await api(`/api/channels/chats/${selected}/turns/${turn}?after=${after}`); if (!alive() || !target.isConnected) return;
+      const result = await api(`${chatEndpoint(selected, `turns/${turn}`)}?after=${after}`); if (!alive() || !box.isConnected) return;
       phase = 'render';
-      if (!after) target.replaceChildren();
+      if (!after) box.replaceChildren();
       for (const event of Array.isArray(result.events) ? result.events : []) {
         if (!event || typeof event !== 'object') continue;
-        target.append(element('p', `${channelTime(event.created_at)} · ${channelStepLabels[event.type] || event.type}${event.name ? ' · ' + (channelToolLabels[event.name] || event.name) : ''}${stepDuration(event)}`, 'channel-step'));
+        box.append(element('p', `${channelTime(event.created_at)} · ${channelStepLabels[event.type] || event.type}${event.name ? ' · ' + (channelToolLabels[event.name] || event.name) : ''}${stepDuration(event)}`, 'channel-step'));
       }
-      if (result.coverage === 'legacy_steps_unavailable') target.append(note('这轮执行发生在步骤记录启用前，没有可补写的执行步骤。'));
-      if (result.has_more) { const next = button('更多执行步骤', async () => { next.remove(); await readSteps(turn, target, result.next_after); }, 'quiet'); target.append(next); }
-    } catch (err) { failRead(target, err, () => readSteps(turn, target, after), phase === 'render' ? '执行步骤渲染失败' : '会话读取失败'); }
+      if (result.coverage === 'legacy_steps_unavailable') box.append(note('这轮执行发生在步骤记录启用前，没有可补写的执行步骤。'));
+      if (result.has_more) { const next = button('更多执行步骤', async () => { next.remove(); await readSteps(turn, box, result.next_after); }, 'quiet'); box.append(next); }
+    } catch (err) { failRead(box, err, () => readSteps(turn, box, after), phase === 'render' ? '执行步骤渲染失败' : '会话读取失败'); }
   }
   async function readTasks(more = false, onPhase = () => {}) {
     onPhase('fetch');
-    const result = await api(`/api/channels/chats/${selected}/tasks?offset=${more ? taskOffset : 0}`); if (!alive()) return;
+    const result = await api(`${chatEndpoint(selected, 'tasks')}?offset=${more ? taskOffset : 0}`); if (!alive()) return;
     onPhase('render');
     if (!more) tasks.clear(); for (const task of Array.isArray(result.tasks) ? result.tasks : []) tasks.set(task.id, task); taskOffset = result.next_offset;
-    related.replaceChildren(element('h2', '派生任务'), note('项目任务交给项目团队处理；独立任务由本会话的助手处理。'));
-    const projectTasks = element('section'); projectTasks.append(element('h3', '项目任务'));
+    related.replaceChildren(element(admin ? 'h3' : 'h2', '派生任务'), note('项目任务交给项目团队处理；独立任务由本会话的助手处理。'));
+    const projectTasks = element('section'); projectTasks.append(element(admin ? 'h4' : 'h3', '项目任务'));
     for (const task of tasks.values()) { const row = element('article', '', 'channel-related-task'); row.append(element('strong', task.summary), state(task.status), note(task.project_name), button('查看任务过程', () => openTask(task.id).catch(error), 'quiet')); projectTasks.append(row); }
     if (!tasks.size) projectTasks.append(note('当前授权和来源范围暂无项目任务。'));
     if (taskOffset !== null) projectTasks.append(button('更多项目任务', () => {
       let morePhase = 'fetch';
       void readTasks(true, next => { morePhase = next; }).catch(err => failRead(related, err, () => readTasks(true), morePhase === 'render' ? '任务列表渲染失败' : '会话读取失败'));
     }, 'quiet'));
-    const own = element('section'); own.append(element('h3', '独立任务（最近 20 项）'));
+    const own = element('section'); own.append(element(admin ? 'h4' : 'h3', '独立任务（最近 20 项）'));
     const ownTasks = Array.isArray(result.own_tasks) ? result.own_tasks : [];
     for (const task of ownTasks) { const row = element('article', '', 'channel-related-task'); row.append(element('strong', task.title), state(task.state));
       if (task.last_conclusion) { const detail = element('details'); detail.append(element('summary', '查看最近结论'), element('p', task.last_conclusion, 'channel-message-body')); row.append(detail); } own.append(row); }
     if (!ownTasks.length) own.append(note('当前会话暂无可见独立任务。'));
-    related.append(projectTasks, own, consoleLink(conversationMode === 'service' ? '#/identity/feishu/groups/' + selected : '#/identity/feishu', '飞书绑定', '管理个人绑定、群仓库范围、权限、模型与提示词'));
+    const footerLink = admin
+      ? consoleLink('#/settings/feishu', '飞书应用连接', '管理全平台与组织飞书应用接入、状态与权限')
+      : consoleLink(conversationMode === 'service' && canManageConversation ? '#/identity/feishu/groups/' + selected : '#/identity/feishu', '飞书绑定', '管理个人绑定、群仓库范围、权限、模型与提示词');
+    related.append(projectTasks, own, footerLink);
   }
   async function update(more) {
     if (pending || !alive()) return; pending = true; refresh.disabled = moreMessages.disabled = moreTurns.disabled = true; clearTimeout(refreshTimer);
@@ -434,14 +570,20 @@ async function renderChannelConsole(request) {
       const query = new URLSearchParams();
       if (more === 'messages' && messageCursor) query.set('cursor', messageCursor);
       if (more === 'turns' && turnOffset !== null) query.set('turn_offset', String(turnOffset));
-      const result = await api(`/api/channels/chats/${selected}/timeline?${query}`); if (!alive()) return;
+      const result = await api(`${chatEndpoint(selected, 'timeline')}?${query}`); if (!alive()) return;
       phase = 'render';
       if (!more) { messages.clear(); turns.clear(); }
       if (more !== 'turns') { for (const message of Array.isArray(result.messages) ? result.messages : []) messages.set(message.message_id, message); messageCursor = result.next_cursor; }
       if (more !== 'messages') { for (const turn of Array.isArray(result.conversation?.turns) ? result.conversation.turns : []) turns.set(turn.id, turn); turnOffset = result.conversation?.next_offset ?? null; }
       const readAt = result.read_at;
       conversationMode = result.conversation?.mode; moreMessages.hidden = !messageCursor; moreTurns.hidden = turnOffset === null;
+      canManageConversation = !!(result.chat.can_manage ?? result.conversation?.can_manage);
       conversationTitle.textContent = channelChatName(allChats.find(c => c.id === selected && c.display_name) || result.chat);
+      const isReadonlyMember = !admin && result.chat.type === 'group'
+        && !result.chat.can_manage && !result.chat.can_sync
+        && !result.chat.can_manage_schedules && !result.chat.can_manage_subscriptions;
+      readonlyBadge.hidden = !isReadonlyMember;
+      readonlyHint.hidden = !isReadonlyMember;
       status.textContent = `${result.chat.type === 'p2p' ? '私聊' : '群聊'} · ${channelChatContext(result.chat)} · 读取于 ${channelTime(readAt)}`;
       contextActions.replaceChildren();
       if (result.conversation?.mode === 'service' && result.conversation.binding) {

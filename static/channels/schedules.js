@@ -19,12 +19,12 @@ const scheduleRunAtInput = (at, zone) => {
   if (!formatted) return '';
   return (formatted.endsWith(':00') ? formatted.slice(0, 16) : formatted).replace(' ', 'T');
 };
-async function channelSchedules(chatId) {
+async function channelSchedules(chatId, options = {}) {
   const box = element('div', '', 'channel-schedules'); box.setAttribute('aria-label', '定时任务');
   const load = async () => {
     box.replaceChildren(note('到点后用这里的提示词唤醒本会话的助手，在本会话的权限内查询、汇总或处理，再把结果发回本会话；超出权限的项目和操作会被拒绝。私聊用管理助手和你本人的当前权限，群聊用本群绑定的模型、提示词、权限和项目范围。'));
     let data;
-    try { data = await api('/api/channels/chats/' + chatId + '/schedules'); } catch (err) { box.append(note(scheduleError(readErrorText(err)))); return; }
+    try { data = await api(options.listUrl || ('/api/channels/chats/' + chatId + '/schedules')); } catch (err) { box.append(note(scheduleError(readErrorText(err)))); return; }
     const list = element('div');
     let fill = () => {};
     for (const s of data.schedules) {

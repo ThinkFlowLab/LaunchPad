@@ -22,6 +22,7 @@ async function renderSettings(request) {
   const forbiddenDetail = !isSuperAdminUser() && (
     (section === 'github' && ['accounts', 'installations'].includes(address.subtab))
     || (section === 'organizations' && address.subtab === 'users')
+    || (section === 'feishu' && address.subtab === 'conversations')
   );
   // While background GitHub permission verification is in progress, allow org/repo app pages to ask their own server endpoints.
   const verifyingOrgApps = Boolean(me?.github_verification) && (section === 'feishu' || (section === 'github' && address.subtab === 'org-apps'));
@@ -48,7 +49,7 @@ async function renderSettings(request) {
     return;
   }
 
-  const showSubtabs = Object.hasOwn(settingsSubTabDefs, section) && !address.id;
+  const showSubtabs = Object.hasOwn(settingsSubTabDefs, section) && (!address.id || (section === 'feishu' && address.subtab === 'conversations'));
   const subtabs = showSubtabs ? settingsSubTabs(section, address.subtab) : null;
   // The categories are drawn at once; the chosen category's cards follow when their data arrives.
   $('count').textContent = '';

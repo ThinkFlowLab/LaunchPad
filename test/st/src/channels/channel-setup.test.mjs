@@ -589,8 +589,9 @@ test('deleting a Feishu connector checks management authority and revision, revo
   const auditRow = (await auditGet(h.store, "SELECT resource_id,repository_id FROM audit WHERE action='channel.connector.deleted' AND resource_id=?", id));
   assert.ok(auditRow);
   assert.equal(auditRow.repository_id, null);
-  // Historical local messages remain readable by platform admin after deletion.
-  assert.equal((await admin('/api/channels/chats/' + chat.id + '/messages')).status, 200);
+  // Historical local messages remain readable by platform admin via the admin debug endpoint after deletion, while regular user view fails closed.
+  assert.equal((await admin('/api/channels/chats/' + chat.id + '/messages')).status, 403);
+  assert.equal((await admin('/api/channels/admin/conversations/' + chat.id + '/messages')).status, 200);
   // Reconnecting the same app frees (app_id, installation_tenant), revives chats paused by deletion
   // (without reviving Feishu-disbanded chats), and processes new messages end-to-end.
   const recreated = await admin('/api/channels/connectors', 'POST', {

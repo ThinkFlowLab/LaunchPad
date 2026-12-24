@@ -79,7 +79,7 @@ test('private conversation names require the exact active owner binding and keep
   assert.equal((await f.admin('/api/channels/bindings/' + identity.id + '/name', 'POST', {})).status, 404);
 });
 
-test('conversation console authorizes whole chats before pagination and platform managers see every private chat', async t => {
+test('conversation console enforces strict personal/in-group isolation without platform.manage bypass and exposes super-admin global debug API', async t => {
   const f = await channelFixture(t), group = await boundGroup(f, ['101', '102']), mine = await privateChat(f);
   const password = testPassword(), created = await f.admin('/api/users', 'POST', { username: 'console-member', password, repository_ids: ['101'] });
   assert.equal(created.status, 201);
@@ -87,12 +87,23 @@ test('conversation console authorizes whole chats before pagination and platform
   const principal = (await member('/api/auth/me')).value.id;
   await bindFixture(f.h, f.id, principal, 'ou_member');
   const theirs = await privateChat(f, 'ou_member', principal, 'oc_member');
+  // Regular /api/channels/conversations strictly isolates super_admin to own DM + groups they belong to (excludes theirs!).
   const adminList = await f.admin('/api/channels/conversations');
-  assert.equal(adminList.status, 200); assert.deepEqual(new Set(adminList.value.conversations.map(c => c.id)), new Set([mine.id, group.id, theirs.id]));
+  assert.equal(adminList.status, 200); assert.deepEqual(new Set(adminList.value.conversations.map(c => c.id)), new Set([mine.id, group.id]));
+  for (const section of ['timeline', 'tasks', 'conversation', 'messages']) assert.equal((await f.admin(`/api/channels/chats/${theirs.id}/${section}`)).status, 403);
+  // Super-admin global debug endpoint sees all platform conversations including others' private chats.
+  const adminDebugList = await f.admin('/api/channels/admin/conversations');
+  assert.equal(adminDebugList.status, 200);
+  assert.equal(adminDebugList.value.admin_view, true);
+  assert.deepEqual(new Set(adminDebugList.value.conversations.map(c => c.id)), new Set([mine.id, group.id, theirs.id]));
+  for (const section of ['timeline', 'tasks', 'conversation', 'messages']) assert.equal((await f.admin(`/api/channels/admin/conversations/${theirs.id}/${section}`)).status, 200);
+  // Non-super-admin cannot access /api/channels/admin/conversations*.
+  assert.equal((await member('/api/channels/admin/conversations')).status, 403);
+  assert.equal((await member(`/api/channels/admin/conversations/${theirs.id}/timeline`)).status, 403);
+  // Member is not in group (ou_member not in wire.state.members), so only sees own private chat.
   const list = await member('/api/channels/conversations'); assert.equal(list.status, 200);
   assert.deepEqual(list.value.conversations.map(c => c.id), [theirs.id]);
   for (const section of ['timeline', 'tasks']) assert.equal((await member(`/api/channels/chats/${group.id}/${section}`)).status, 403);
-  for (const section of ['timeline', 'tasks', 'conversation', 'messages']) assert.equal((await f.admin(`/api/channels/chats/${theirs.id}/${section}`)).status, 200);
   assert.equal((await member(`/api/channels/chats/${mine.id}/timeline`)).status, 403);
   assert.equal((await member('/api/channels/conversations?offset=NaN')).status, 400);
   await seed(f.h.store, "UPDATE external_identities SET status='revoked' WHERE principal_id=? AND provider='feishu'", principal);
@@ -100,6 +111,9 @@ test('conversation console authorizes whole chats before pagination and platform
   await seed(f.h.store, "UPDATE external_identities SET status='active' WHERE principal_id=? AND provider='feishu'", principal);
   await seed(f.h.store, 'UPDATE channel_connectors SET enabled=0 WHERE id=?', f.id);
   const inactive = await member('/api/channels/conversations'); assert.equal(inactive.status, 200); assert.deepEqual(inactive.value.conversations, []);
+  // Super-admin global debug still reads chats when connector is disabled, whereas regular list returns empty.
+  assert.deepEqual((await f.admin('/api/channels/conversations')).value.conversations, []);
+  assert.deepEqual(new Set((await f.admin('/api/channels/admin/conversations')).value.conversations.map(c => c.id)), new Set([mine.id, group.id, theirs.id]));
 });
 
 test('timeline pages newest messages without duplication and keeps tombstones and sensitive text redacted', async t => {
@@ -177,6 +191,7 @@ test('a project task delegated by the group is linked to its conversation and di
   assert.equal(related.value.next_offset, null);
   const member = await f.member('conversation-owner', { repository_ids: ['101', '201'] });
   const principal = (await member.client('/api/auth/me')).value.id;
+  await bindFixture(f.h, f.id, principal, 'ou_bob');
   const transfer = await f.admin(`/api/channels/chats/${chat.id}/service-binding/owner`, 'PUT', { owner_id: principal, expected_revision: 1 });
   assert.equal(transfer.status, 200, JSON.stringify(transfer.value));
   assert.equal((await member.client(`/api/channels/chats/${chat.id}/tasks`)).value.tasks.length, 1);
@@ -212,15 +227,32 @@ test('private turns keep delivery facts and own task history after the local sou
 });
 
 
-test('whole-chat access keeps historical group replies and steps visible after a scope change while model input stays fenced', async t => {
-  const f = await channelFixture(t); await repositoryAssistant(f); const chat = await boundGroup(f, ['101']);
+test('whole-chat membership access keeps historical group replies visible across scope changes while model input stays fenced and removal revokes visibility', async t => {
+  const f = await channelFixture(t); await repositoryAssistant(f);
+  f.wire.state.members.push(
+    { member_id_type: 'open_id', member_id: 'ou_old', tenant_key: 'actor-tenant' },
+    { member_id_type: 'open_id', member_id: 'ou_next', tenant_key: 'actor-tenant' },
+  );
+  const chat = await boundGroup(f, ['101']);
   scriptedModel(f, [['send_message', { text: '旧范围的执行进展。' }], ['list_projects', {}], '旧范围的完整历史回答。']);
   const first = await post(f.h, f.id, inGroup('核对原范围')); assert.equal((await finished(f.h, first.value.operation_id)).state, 'completed');
   await until(async () => (await channelGet(f.h.store, 'SELECT state FROM channel_outbox WHERE idempotency_key=?', first.value.operation_id + ':business-result')), row => row?.state === 'sent');
   const old = await f.member('old-scope-viewer', { repository_ids: ['101'] }), next = await f.member('new-scope-viewer', { repository_ids: ['102'] });
+  await bindFixture(f.h, f.id, old.id, 'ou_old');
+  await bindFixture(f.h, f.id, next.id, 'ou_next');
   assert.equal((await old.client(`/api/channels/chats/${chat.id}/timeline`)).status, 200);
   const binding = (await f.service.serviceBindings.get(chat.id));
   assert.equal((await f.admin(`/api/channels/chats/${chat.id}/service-binding`, 'PUT', { scope: { kind: 'repositories', repositories: ['102'] }, enabled: true, expected_revision: binding.revision })).status, 200);
+  // Changing binding scope revokes old's management/sync rights, while in-group membership keeps read-only visibility until removed from Feishu group.
+  const oldAfterScope = await old.client(`/api/channels/chats/${chat.id}/timeline`);
+  assert.equal(oldAfterScope.status, 200);
+  assert.equal(oldAfterScope.value.chat.can_sync, false);
+  assert.equal(oldAfterScope.value.chat.can_refresh_name, false);
+  // Removing old from the Feishu group immediately invalidates channel_audiences and revokes visibility.
+  f.wire.state.members = f.wire.state.members.filter(m => m.member_id !== 'ou_old');
+  const removedEvent = envelope('', { header: { event_type: 'im.chat.member.user.deleted_v1' } });
+  removedEvent.event = { chat_id: chat.chat_id, users: [{ user_id: { open_id: 'ou_old' } }] };
+  assert.equal((await post(f.h, f.id, removedEvent)).status, 200);
   assert.equal((await old.client(`/api/channels/chats/${chat.id}/timeline`)).status, 403);
   assert.ok(!(await old.client('/api/channels/conversations')).value.conversations.some(c => c.id === chat.id));
   const timeline = await next.client(`/api/channels/chats/${chat.id}/timeline`); assert.equal(timeline.status, 200, JSON.stringify(timeline.value));
@@ -236,7 +268,7 @@ test('whole-chat access keeps historical group replies and steps visible after a
   assert.equal((await finished(f.h, (await post(f.h, f.id, inGroup('按新范围继续'))).value.operation_id)).state, 'completed');
 });
 
-test('platform managers read another owner’s complete private history across authorization changes and session rotation without acting as the owner', async t => {
+test('platform managers read another owner’s complete private history only via admin debug API across authorization changes and session rotation without acting as the owner', async t => {
   const f = await channelFixture(t), owner = await f.member('private-history-owner', { repository_ids: ['101'] });
   await bindFixture(f.h, f.id, owner.id, 'ou_history_owner');
   const send = content => post(f.h, f.id, envelope(content, { sender: { sender_id: { open_id: 'ou_history_owner' } }, message: { chat_id: 'oc_history_owner' } }));
@@ -250,20 +282,29 @@ test('platform managers read another owner’s complete private history across a
   const second = await send('第二轮的问题'); assert.equal((await finished(f.h, second.value.operation_id)).state, 'completed');
   scriptedModel(f, ['管理员自己的回答。']);
   assert.equal((await finished(f.h, (await post(f.h, f.id, envelope('另一个私聊的请求'))).value.operation_id)).state, 'completed');
-  const actual = (await f.admin(`/api/channels/chats/${chat.id}/timeline`)).value;
+  // Regular /api/channels/conversations* denies super_admin from seeing another user's private chat.
+  assert.ok(!(await f.admin('/api/channels/conversations')).value.conversations.some(c => c.id === chat.id));
+  assert.equal((await f.admin(`/api/channels/chats/${chat.id}/timeline`)).status, 403);
+  // Super-admin global debug API reads the full diagnostic history without acting as the owner.
+  const actual = (await f.admin(`/api/channels/admin/conversations/${chat.id}/timeline`)).value;
+  assert.equal(actual.admin_view, true);
   assert.equal(actual.conversation.turns.length, 2, JSON.stringify(actual));
   assert.deepEqual(new Set(actual.conversation.turns.map(t => t.reply)), new Set(['第一轮的回答。', '会话轮换后的回答。']));
   assert.equal(actual.conversation.can_continue, false); assert.equal(actual.chat.can_refresh_name, false); assert.equal(actual.chat.binding_id, null);
   assert.notEqual(actual.conversation.management_conversation_id, firstView.management_conversation_id);
   const firstTurn = actual.conversation.turns.find(t => t.reply === '第一轮的回答。'); assert.equal(firstTurn.messages[0].text, '第一轮的进展。');
-  assert.ok((await f.admin(`/api/channels/chats/${chat.id}/turns/${firstTurn.id}`)).value.events.length > 0);
+  assert.ok((await f.admin(`/api/channels/admin/conversations/${chat.id}/turns/${firstTurn.id}`)).value.events.length > 0);
+  assert.ok((await f.admin(`/api/channels/admin/conversations/${chat.id}/events?turn_id=${firstTurn.id}`)).value.events.length > 0);
   const own = (await owner.client(`/api/channels/chats/${chat.id}/conversation`)).value; assert.equal(own.turns.length, 2); assert.equal(own.can_continue, true);
   const stranger = await f.member('private-history-stranger', { repository_ids: ['101'] });
-  for (const part of ['timeline', 'conversation', 'messages', 'tasks']) assert.equal((await stranger.client(`/api/channels/chats/${chat.id}/${part}`)).status, 403);
+  for (const part of ['timeline', 'conversation', 'messages', 'tasks']) {
+    assert.equal((await stranger.client(`/api/channels/chats/${chat.id}/${part}`)).status, 403);
+    assert.equal((await stranger.client(`/api/channels/admin/conversations/${chat.id}/${part}`)).status, 403);
+  }
   assert.equal((await f.admin('/api/management/conversations/' + actual.conversation.management_conversation_id)).status, 404);
   await seed(f.h.store, 'UPDATE channel_connectors SET enabled=0 WHERE id=?', f.id);
-  assert.equal((await f.admin(`/api/channels/chats/${chat.id}/timeline`)).value.conversation.turns.length, 2);
-  assert.ok((await f.admin('/api/channels/conversations')).value.conversations.some(c => c.id === chat.id));
+  assert.equal((await f.admin(`/api/channels/admin/conversations/${chat.id}/timeline`)).value.conversation.turns.length, 2);
+  assert.ok((await f.admin('/api/channels/admin/conversations')).value.conversations.some(c => c.id === chat.id));
 });
 
 // #870: a missing Feishu name used to be looked up again on every draw, because the only state the console kept was the
@@ -379,9 +420,15 @@ test('conversations list filters by connector_id with authorization isolation an
   assert.equal(filtered1.value.conversations[0].connector_id, id);
   assert.deepEqual(filtered1.value.connector, { id, app_name: '应用一', tenant_name: '企业一' });
 
-  const filtered2 = await admin('/api/channels/conversations?connector_id=' + secondId);
+  // Admin has no Feishu binding on connector 2, so regular /api/channels/conversations omits chat2 while admin debug lists it.
+  const regularFiltered2 = await admin('/api/channels/conversations?connector_id=' + secondId);
+  assert.equal(regularFiltered2.status, 200);
+  assert.deepEqual(regularFiltered2.value.conversations, []);
+  const filtered2 = await admin('/api/channels/admin/conversations?connector_id=' + secondId + '&type=group');
+  assert.equal(filtered2.status, 200);
   assert.deepEqual(filtered2.value.conversations.map(c => c.id), [chat2.id]);
   assert.deepEqual(filtered2.value.connector, { id: secondId, app_name: '应用二', tenant_name: '企业二' });
+  assert.equal((await admin('/api/channels/admin/conversations?type=invalid')).status, 400);
 
   // An ordinary member with no chats in connector 2 cannot discover its name via connector_id filtering.
   const ordinary = await member('conv-filter-ordinary', { repository_ids: ['101'] });
@@ -399,8 +446,8 @@ test('conversations list filters by connector_id with authorization isolation an
   assert.equal(adminTimeline.value.chat.can_manage_retention, true);
   assert.equal(adminTimeline.value.chat.can_view_schedules, true);
 
-  // Retention PUT/DELETE return the bumped revision for subsequent optimistic updates.
-  const retained = await admin(`/api/channels/chats/${chat1.id}/retention`, 'PUT', { days: 15, expected_revision: adminTimeline.value.chat.revision });
+  // Retention PUT/DELETE via admin debug endpoint return the bumped revision for subsequent optimistic updates.
+  const retained = await admin(`/api/channels/admin/conversations/${chat1.id}/retention`, 'PUT', { days: 15, expected_revision: adminTimeline.value.chat.revision });
   assert.equal(retained.status, 200);
   assert.equal(retained.value.retention.days, 15);
   assert.equal(retained.value.revision, chat1.revision + 1);
@@ -415,12 +462,142 @@ test('conversations list filters by connector_id with authorization isolation an
   assert.equal(ownerTimeline.value.chat.can_sync, true);
   assert.equal(ownerTimeline.value.chat.can_manage_retention, false);
   assert.equal(ownerTimeline.value.chat.can_view_schedules, true);
+  assert.equal(ownerTimeline.value.chat.can_manage_schedules, true);
+  assert.equal(ownerTimeline.value.chat.can_manage_subscriptions, true);
 
-  // Disabling the connector turns can_sync off on timeline.
+  // Disabling the connector turns regular /timeline to 403 and keeps admin debug timeline diagnostic (can_sync=false, can_view_schedules=true).
   await seed(h.store, 'UPDATE channel_connectors SET enabled=0 WHERE id=?', id);
-  assert.equal((await admin(`/api/channels/chats/${chat1.id}/timeline`)).value.chat.can_sync, false);
-  // Super admins keep read-only diagnostic schedule visibility even on inactive chats.
-  assert.equal((await admin(`/api/channels/chats/${chat1.id}/timeline`)).value.chat.can_view_schedules, true);
+  assert.equal((await admin(`/api/channels/chats/${chat1.id}/timeline`)).status, 403);
+  const disabledAdminTimeline = await admin(`/api/channels/admin/conversations/${chat1.id}/timeline`);
+  assert.equal(disabledAdminTimeline.status, 200);
+  assert.equal(disabledAdminTimeline.value.chat.can_sync, false);
+  assert.equal(disabledAdminTimeline.value.chat.can_view_schedules, true);
+  assert.equal((await admin(`/api/channels/admin/conversations/${chat1.id}/schedules`)).status, 200);
+  assert.equal((await admin(`/api/channels/admin/conversations/${chat1.id}/event-subscriptions`)).status, 200);
+});
+
+test('in-group non-admin member gets read-only visibility, per-repo task filtering, fine-grained flags and strict 403 on all mutations (#338)', async t => {
+  const f = await channelFixture(t);
+  await repositoryAssistant(f, { project_tasks: 'create' });
+  const group = await boundGroup(f, ['101', '102']);
+  scriptedModel(f, [
+    ['create_project_task', { repository: 'agent-test-zone/admin-fixture-101', request: '核对 101 仓库状态', contract: { goal: '核对 101', scope: ['README.md'], criteria: ['完成'], endpoint: '提交' } }],
+    ['create_project_task', { repository: 'agent-test-zone/admin-fixture-102', request: '核对 102 仓库状态', contract: { goal: '核对 102', scope: ['README.md'], criteria: ['完成'], endpoint: '提交' } }],
+    '已分别为两个仓库创建任务。',
+  ]);
+  const receipt = await post(f.h, f.id, inGroup('请创建 101 和 102 的任务', 'ou_bob'));
+  assert.equal((await finished(f.h, receipt.value.operation_id)).state, 'completed');
+
+  // Ordinary read-only user with tasks.read ONLY on 101 (no config.write anywhere), bound to ou_bob (who is in group).
+  const viewer = await f.member('readonly-group-member', { repository_ids: [] });
+  const tenant101 = copyGet(f.h.store, "SELECT tenant_id FROM identity_projects WHERE project_id='101'").tenant_id;
+  assert.equal((await f.admin('/api/identity/grants', 'POST', { principal_id: viewer.id, tenant_id: tenant101, project_id: '101', capabilities: ['tasks.read'] })).status, 201);
+  await bindFixture(f.h, f.id, viewer.id, 'ou_bob');
+
+  const list = await viewer.client('/api/channels/conversations');
+  assert.equal(list.status, 200);
+  const item = list.value.conversations.find(c => c.id === group.id);
+  assert.ok(item, 'in-group non-admin member sees the group in regular list');
+  assert.equal(item.can_manage, false);
+  assert.equal(item.can_refresh_name, false);
+
+  const timeline = await viewer.client(`/api/channels/chats/${group.id}/timeline`);
+  assert.equal(timeline.status, 200, JSON.stringify(timeline.value));
+  assert.equal(timeline.value.chat.can_manage, false);
+  assert.equal(timeline.value.chat.can_stop, false);
+  assert.equal(timeline.value.chat.can_sync, false);
+  assert.equal(timeline.value.chat.can_refresh_name, false);
+  assert.equal(timeline.value.chat.can_manage_schedules, false);
+  assert.equal(timeline.value.chat.can_manage_subscriptions, false);
+  assert.equal(timeline.value.chat.can_manage_retention, false);
+  assert.equal(timeline.value.chat.can_view_schedules, false);
+  assert.equal(timeline.value.chat.can_view_event_subscriptions, false);
+  const turn = timeline.value.conversation.turns[0];
+  assert.equal(turn.can_stop, false);
+  assert.equal((await viewer.client(`/api/channels/chats/${group.id}/turns/${turn.id}`)).status, 200);
+  assert.equal((await viewer.client(`/api/channels/chats/${group.id}/messages`)).status, 200);
+
+  // Related tasks are strictly filtered by per-project tasks.read (only 101, never 102).
+  const related = await viewer.client(`/api/channels/chats/${group.id}/tasks`);
+  assert.equal(related.status, 200);
+  assert.deepEqual(related.value.tasks.map(task => task.project_id), ['101']);
+
+  // Every management / write action returns 403 for the ordinary member.
+  const binding = await f.service.serviceBindings.get(group.id);
+  assert.equal((await viewer.client(`/api/channels/chats/${group.id}/service-turns/${turn.id}/stop`, 'POST', {})).status, 403);
+  assert.equal((await viewer.client(`/api/channels/chats/${group.id}/sync`, 'POST', { full: true })).status, 403);
+  assert.equal((await viewer.client(`/api/channels/chats/${group.id}/name`, 'POST', {})).status, 403);
+  assert.equal((await viewer.client(`/api/channels/chats/${group.id}/service-binding`, 'PUT', { scope: { kind: 'repositories', repositories: ['101'] }, enabled: true, expected_revision: binding.revision })).status, 403);
+  assert.equal((await viewer.client(`/api/channels/chats/${group.id}/schedules`)).status, 403);
+  assert.equal((await viewer.client(`/api/channels/chats/${group.id}/schedules`, 'POST', { name: 'x', prompt: 'x', timezone: 'UTC', interval_minutes: 10 })).status, 403);
+  assert.equal((await viewer.client(`/api/channels/chats/${group.id}/event-subscriptions`)).status, 403);
+  assert.equal((await viewer.client(`/api/channels/chats/${group.id}/retention`, 'PUT', { days: 7, expected_revision: group.revision })).status, 403);
+  assert.equal((await viewer.client('/api/channels/admin/conversations')).status, 403);
+  assert.equal((await viewer.client(`/api/channels/admin/conversations/${group.id}/timeline`)).status, 403);
+});
+
+test('group visibility fails closed on missing scope/bot removal, deduplicates concurrent verifies, backs off failures and refreshes on audience_changed (#338)', async t => {
+  const f = await channelFixture(t);
+  const group = await boundGroup(f, ['101']);
+  const outsider = await f.member('group-outsider', { repository_ids: ['101'] });
+  // Unbound user (even with config.write on 101) cannot see the group.
+  assert.equal((await outsider.client(`/api/channels/chats/${group.id}/timeline`)).status, 403);
+  assert.deepEqual((await outsider.client('/api/channels/conversations')).value.conversations, []);
+
+  // Expire cached audience and verify 3 concurrent /timeline requests trigger only 1 Feishu membership lookup (single-flight).
+  await seed(f.h.store, 'UPDATE channel_audiences SET verified_until=0 WHERE chat_id=?', group.id);
+  let releaseAudience;
+  const audienceGate = new Promise(resolve => { releaseAudience = resolve; });
+  let memberReads = 0;
+  f.wire.state.audience = async url => {
+    if (url.pathname.endsWith('/is_in_chat')) return Response.json({ code: 0, data: { is_in_chat: true } });
+    memberReads++;
+    await audienceGate;
+    return Response.json({ code: 0, data: { items: f.wire.state.members, has_more: false } });
+  };
+  const concurrent = Promise.all([
+    f.admin(`/api/channels/chats/${group.id}/timeline`),
+    f.admin(`/api/channels/chats/${group.id}/timeline`),
+    f.admin(`/api/channels/chats/${group.id}/timeline`),
+  ]);
+  await until(() => memberReads === 1);
+  releaseAudience();
+  const results = await concurrent;
+  assert.deepEqual(results.map(r => r.status), [200, 200, 200]);
+  assert.equal(memberReads, 1, 'concurrent timeline reads share a single in-flight verify()');
+
+  // Missing im:chat.members:read fails closed and backs off repeated list calls until audience_changed invalidates it.
+  await seed(f.h.store, 'UPDATE channel_audiences SET verified_until=0,checked_at=0,last_error=NULL WHERE chat_id=?', group.id);
+  let permReads = 0;
+  f.wire.state.audience = url => {
+    if (url.pathname.endsWith('/is_in_chat')) return Response.json({ code: 0, data: { is_in_chat: true } });
+    permReads++;
+    return Response.json({ code: 99991672 }, { status: 400 });
+  };
+  assert.deepEqual((await f.admin('/api/channels/conversations')).value.conversations, []);
+  assert.equal(permReads, 1);
+  // Second list call within backoff window skips Feishu API and still fails closed.
+  assert.deepEqual((await f.admin('/api/channels/conversations')).value.conversations, []);
+  assert.equal(permReads, 1, 'list backs off repeated failed audience checks');
+  // Super-admin global debug still sees the group even when im:chat.members:read is missing.
+  assert.ok((await f.admin('/api/channels/admin/conversations')).value.conversations.some(c => c.id === group.id));
+
+  // Restore permission + send im.chat.member.user.added_v1 -> bypasses failure backoff and immediately restores visibility.
+  f.wire.state.audience = null;
+  const addedEvent = envelope('', { header: { event_type: 'im.chat.member.user.added_v1' } });
+  addedEvent.event = { chat_id: group.chat_id, users: [{ user_id: { open_id: 'ou_alice' } }] };
+  assert.equal((await post(f.h, f.id, addedEvent)).status, 200);
+  assert.ok((await f.admin('/api/channels/conversations')).value.conversations.some(c => c.id === group.id));
+
+  // Super_admin removed from Feishu group disappears from regular /api/channels/conversations immediately, while remaining in /api/channels/admin/conversations.
+  f.wire.state.members = f.wire.state.members.filter(m => m.member_id !== 'ou_alice');
+  const leftEvent = envelope('', { header: { event_type: 'im.chat.member.user.deleted_v1' } });
+  leftEvent.event = { chat_id: group.chat_id, users: [{ user_id: { open_id: 'ou_alice' } }] };
+  assert.equal((await post(f.h, f.id, leftEvent)).status, 200);
+  assert.deepEqual((await f.admin('/api/channels/conversations')).value.conversations, []);
+  assert.equal((await f.admin(`/api/channels/chats/${group.id}/timeline`)).status, 403);
+  assert.ok((await f.admin('/api/channels/admin/conversations')).value.conversations.some(c => c.id === group.id));
+  assert.equal((await f.admin(`/api/channels/admin/conversations/${group.id}/timeline`)).status, 200);
 });
 
 

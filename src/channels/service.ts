@@ -20,7 +20,7 @@ import {
   bindingPromptCard, bindingSuccessCard, unlinkedReceiptCard, wrongConnectorCard,
   type BindingCard, type BindingWarning,
 } from './binding-cards.js';
-import { applicationOrganizationsView, applicationTenants } from './applications.js';
+import { applicationOrganizationsView, applicationTenants, applicationVisible } from './applications.js';
 import { FeishuAdapter, type ChannelFetch } from './feishu.js';
 import type { ChannelDelivery, ChannelEvent, StoredMessage } from './types.js';
 import { ChannelLedger, clearConnectorTopicSummaries } from './ledger.js';
@@ -585,20 +585,45 @@ export class ChannelService {
     if(await this.serviceBindings.canView(actor,id))return;
     await this.employees.authorizeHistory(actor,id);
   }
-  /** Console history is authorized once for the whole chat; execution keeps its own source and scope guards. */
-  async authorizeConversation(actor: ActorContext, id: string): Promise<Row> {
+  /**
+   * Regular user conversation visibility guard (no platform.manage bypass):
+   * - Private chat (`p2p`): visible only to its `channel_personal_owners.principal_id` with an active, unexpired Feishu binding on the chat's connector.
+   * - Group chat (`group`): visible only when the user holds an active, unexpired Feishu binding on the chat's connector AND that Feishu identity is verified in the group member snapshot (`channel_audiences`), failing closed on any verification error.
+   */
+  async authorizeConversation(actor: ActorContext, id: string, options: { backoffMs?: number } = {}): Promise<Row> {
     assertCurrent(actor);
     const chat = (await channelGet(this.store, 'SELECT * FROM channel_chats WHERE id=?', id));
     if (!chat) return fail(404, 'channel_chat_not_found');
-    try { authorize(actor, 'platform.manage'); return chat; }
-    catch (error) { if (!(error instanceof HttpError) || error.code !== 'capability_forbidden') throw error; }
-    if (chat.chat_type === 'p2p' && !(await channelGet(this.store, 'SELECT 1 FROM channel_personal_owners WHERE chat_id=? AND principal_id=?', id, actor.principal_id)))
-      fail(403, 'channel_history_forbidden');
-    if (chat.chat_type === 'group' && await this.serviceBindings.get(id)) {
-      if (!(await this.serviceBindings.canView(actor, id))) fail(403, 'channel_history_forbidden');
-      return chat;
+    if (chat.chat_type === 'p2p') {
+      const owner = await channelGet(this.store, 'SELECT * FROM channel_personal_owners WHERE chat_id=? AND principal_id=?', id, actor.principal_id);
+      if (!owner) return fail(403, 'channel_history_forbidden');
+      const activeChat = await this.employees.chat(id);
+      if (!applicationVisible(this.store, actor.principal_id, activeChat.connector)) return fail(403, 'channel_history_forbidden');
+      if (!this.employees.isActivePersonalIdentity(activeChat, actor.principal_id, { actor_id: String(owner.actor_id), actor_tenant: String(owner.actor_tenant) }))
+        return fail(403, 'external_binding_required');
+      return activeChat;
     }
-    await this.authorizeHistory(actor, id);
+    if (chat.chat_type === 'group') {
+      const activeChat = await this.employees.chat(id);
+      if (!applicationVisible(this.store, actor.principal_id, activeChat.connector)) fail(403, 'channel_history_forbidden');
+      this.employees.assertGroupBindingIdentity(activeChat, actor.principal_id);
+      try {
+        await this.employees.verifyForVisibility(activeChat.id, options);
+      } catch (error) {
+        if (error instanceof HttpError && (error.status === 401 || error.code === 'authorization_changed')) throw error;
+        fail(403, 'channel_history_forbidden');
+      }
+      await this.employees.assertGroupBindingMember(activeChat, actor.principal_id);
+      return activeChat;
+    }
+    return fail(403, 'channel_history_forbidden');
+  }
+  /** Super-admin global debug guard for `/api/channels/admin/conversations*`. */
+  async authorizeAdminConversation(actor: ActorContext, id: string): Promise<Row> {
+    assertCurrent(actor);
+    authorize(actor, 'platform.manage');
+    const chat = (await channelGet(this.store, 'SELECT * FROM channel_chats WHERE id=?', id));
+    if (!chat) return fail(404, 'channel_chat_not_found');
     return chat;
   }
   /** Ledger scopes for assistant execution and tools; console history uses whole-conversation authorization. */
@@ -1249,6 +1274,13 @@ export class ChannelService {
     const bindUrl = this.bindConsoleUrl(String(c.id));
     return this.queueBindingCard(e, key, source, wrongConnectorCard({ currentAppName, targetAppName, bindUrl }));
   }
+  private async recordPersonalOwnerAfterBind(e: ChannelEvent, principalId: string): Promise<void> {
+    if (e.chat_type !== 'p2p' || !e.chat_id || !e.actor_id) return;
+    let chat = await channelGet(this.store, 'SELECT * FROM channel_chats WHERE provider=? AND app_id=? AND installation_tenant=? AND chat_id=?',
+      e.provider, e.app_id, e.installation_tenant, e.chat_id);
+    if (!chat) chat = await channelTransaction(this.store, () => this.ledger.chat(e));
+    await this.employees.personalOwner(String(chat.id), e, principalId);
+  }
   private async markMessageSensitive(e: ChannelEvent): Promise<void> {
     if (!e.message_id || !e.chat_id) return;
     const chat = await channelGet(this.store, 'SELECT id FROM channel_chats WHERE provider=? AND app_id=? AND installation_tenant=? AND chat_id=?',
@@ -1479,6 +1511,7 @@ export class ChannelService {
       // Explicit prefixed short code works for both first-time binding and rebinding an already-bound account.
       await this.markMessageSensitive(e);
       const bound = await this.bindings.redeem(explicitCode[1]!.trim(), e);
+      await this.recordPersonalOwnerAfterBind(e, bound.principal_id);
       await this.queueBindingSuccessCard(e, bound, row.id + ':reply', row.id);
     } else if (['绑定', '/bind', '重新绑定', '重新认证', '/reauth'].includes(lower)) {
       if (e.chat_type !== 'p2p') fail(403, 'binding_private_chat_required');
@@ -1509,6 +1542,7 @@ export class ChannelService {
         if (!principal && (normalizeBindingCode(content) !== null || /^[A-Za-z0-9]{4}[\s\-－—]+[A-Za-z0-9]{4}$/.test(content))) {
           await this.markMessageSensitive(e);
           const bound = await this.bindings.redeem(content, e);
+          await this.recordPersonalOwnerAfterBind(e, bound.principal_id);
           await this.queueBindingSuccessCard(e, bound, row.id + ':reply', row.id);
           await channelRun(this.store, "UPDATE channel_inbox SET state='completed' WHERE id=?", row.id); return;
         }

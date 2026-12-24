@@ -100,6 +100,18 @@ const settingsSubTabDefs = {
         ['org-apps', t('settings.subtabs.github_org_apps'), '#/settings/github'],
       ],
   },
+  feishu: {
+    ariaLabel: () => t('settings.subtabs.feishu_aria'),
+    defaultTab: () => 'apps',
+    items: () => isSuperAdminUser()
+      ? [
+        ['apps', t('settings.subtabs.feishu_apps'), '#/settings/feishu'],
+        ['conversations', t('settings.subtabs.feishu_conversations'), '#/settings/feishu/conversations'],
+      ]
+      : [
+        ['apps', t('settings.subtabs.feishu_apps'), '#/settings/feishu'],
+      ],
+  },
   assistant: {
     ariaLabel: () => t('settings.subtabs.assistant_aria'),
     defaultTab: () => 'role',
@@ -207,6 +219,11 @@ function normalizeSettingsHash(hash = location.hash) {
   if (key === 'computers' && params.get('tab') === 'assistant') {
     return '#/settings/assistant?tab=computers';
   }
+  if (key === 'feishu' && params.get('tab') === 'conversations') {
+    params.delete('tab');
+    const remaining = params.toString();
+    return `#/settings/feishu/conversations${remaining ? '?' + remaining : ''}`;
+  }
   if (Object.hasOwn(legacySettingsListRoutes, key)) return legacySettingsListRoutes[key];
   if (Object.hasOwn(settingsSubTabDefs, key) && query) {
     const defaultTab = settingsDefaultSubTab(key);
@@ -235,7 +252,13 @@ function settingsRoute(rawHash = location.hash) {
     return settingsDefaultSubTab(section);
   };
   if (/^#\/settings\/onboarding(?:\/|$)/.test(path)) return { section: 'onboarding', subtab: null, id: null };
-  if (/^#\/settings\/feishu(?:\/|$)/.test(path)) return { section: 'feishu', subtab: null, id: null };
+  const feishuAdminConv = /^#\/settings\/feishu\/conversations(?:\/([a-f0-9]{48}))?$/.exec(path);
+  if (feishuAdminConv) return { section: 'feishu', subtab: 'conversations', id: feishuAdminConv[1] || null };
+  const feishuRest = /^#\/settings\/feishu(?:\/(.+))?$/.exec(path);
+  if (feishuRest) {
+    if (!feishuRest[1] && requestedTab === 'conversations') return { section: 'feishu', subtab: 'conversations', id: null };
+    return { section: 'feishu', subtab: 'apps', id: feishuRest[1] ? safeDecode(feishuRest[1]) : null };
+  }
   const orgAppMatch = /^#\/settings\/github\/org-apps\/([^/]+)$/.exec(path);
   if (orgAppMatch) return { section: 'github', subtab: 'org-apps', id: safeDecode(orgAppMatch[1]) };
   const match = /^#\/settings\/([a-z-]+)(?:\/(.+))?$/.exec(path);
@@ -285,6 +308,7 @@ function settingsErrorCaption(address) {
   if (address.section === 'feedback') return '角色意见箱';
   if (address.section === 'models') return '共享模型';
   if (address.section === 'onboarding') return '系统初始化';
+  if (address.section === 'feishu' && address.subtab === 'conversations') return '全局飞书会话调试';
   const def = Object.hasOwn(settingsSubTabDefs, address.section) ? settingsSubTabDefs[address.section] : null;
   if (def && address.subtab) {
     const match = def.items().find(([k]) => k === address.subtab);

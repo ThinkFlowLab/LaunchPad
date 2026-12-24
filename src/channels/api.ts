@@ -18,10 +18,73 @@ const applicationForbidden = () => fail(403, 'channel_application_forbidden');
 
 export class ChannelApi {
   constructor(readonly service: ChannelService) {}
+  private async localChatAction(actor: ActorContext, id: string, action: string, method: string, url: URL, input: Json): Promise<Json> {
+    const store = this.service.store;
+    const chat = (await channelGet(store, 'SELECT * FROM channel_chats WHERE id=?', id));
+    if (!chat) return fail(404, 'channel_chat_not_found');
+    if (action === 'messages' && method === 'GET') {
+      const query = Object.fromEntries(url.searchParams);
+      fields(query, ['message_id', 'sender_id', 'reply_to', 'thread_id', 'from', 'to', 'keyword', 'cursor', 'limit']);
+      return await this.service.ledger.query(id, { ...query, ...Object.fromEntries(['from', 'to', 'limit'].filter(k => query[k] !== undefined).map(k => [k, Number(query[k])])) });
+    }
+    if (action === 'sync' && method === 'POST') {
+      fields(input, ['full']);
+      if (input.full !== undefined && typeof input.full !== 'boolean') fail(400, 'channel_sync_invalid');
+      await this.service.connectorNow(chat.connector_id);
+      await this.service.ledger.resync(id, input.full === true);
+      store.audit(actor.principal_id, 'channel.history.resync', id);
+      return { state: 'queued', ...await this.service.ledger.diagnostics(id) };
+    }
+    if (action === 'retention') {
+      if (method === 'PUT') {
+        fields(input, ['days', 'expected_revision']);
+        if (input.days !== null && typeof input.days !== 'number' || !Number.isSafeInteger(input.expected_revision)) fail(400, 'channel_retention_invalid');
+        await this.service.ledger.retain(id, input.days as number | null, Number(input.expected_revision));
+        store.audit(actor.principal_id, 'channel.retention.updated', id);
+      } else if (method === 'DELETE') {
+        fields(input, ['before', 'expected_revision']);
+        await this.service.ledger.cleanup(id, Number(input.before), Number(input.expected_revision));
+        store.audit(actor.principal_id, 'channel.history.cleaned', id);
+      } else if (method !== 'GET') return fail(405, 'method_not_allowed');
+      const currentRevision = Number((await channelGet(store, 'SELECT revision FROM channel_chats WHERE id=?', id))?.revision ?? chat.revision);
+      return { ...await this.service.ledger.diagnostics(id), revision: currentRevision };
+    }
+    return fail(405, 'method_not_allowed');
+  }
   async api(actor: ActorContext, method: string, url: URL, input: Json): Promise<Json> {
     const store = this.service.store, path = url.pathname;
     assertCurrent(actor);
     const console = new ChannelConsole(this.service);
+    // Super-admin global Feishu conversation debug surface (/api/channels/admin/conversations*), isolated from regular user views.
+    if (path === '/api/channels/admin/conversations' && method === 'GET') {
+      return console.adminList(actor, Number(url.searchParams.get('offset') ?? 0), {
+        connectorId: url.searchParams.get('connector_id') || undefined,
+        type: url.searchParams.get('type') || undefined,
+      });
+    }
+    if (path.startsWith('/api/channels/admin/conversations/')) {
+      authorize(actor, 'platform.manage');
+      const adminChat = /^\/api\/channels\/admin\/conversations\/([a-f0-9]{48})\/(timeline|conversation|tasks|events|messages|sync|retention|name|schedules|event-subscriptions|turns\/([a-f0-9]{48})|service-turns\/([a-f0-9]{48})\/stop)$/.exec(path);
+      if (!adminChat) return fail(404, 'channel_endpoint_not_found');
+      const chatId = adminChat[1]!, sub = adminChat[2]!;
+      if (sub === 'timeline' && method === 'GET') return console.timeline(actor, chatId, url, { admin: true });
+      if (sub === 'conversation' && method === 'GET') return console.conversation(actor, chatId, Number(url.searchParams.get('offset') ?? 0), { admin: true });
+      if (sub === 'tasks' && method === 'GET') return console.tasks(actor, chatId, Number(url.searchParams.get('offset') ?? 0), { admin: true });
+      if (sub === 'events' && method === 'GET') {
+        const turnId = url.searchParams.get('turn_id') ?? '';
+        if (!/^[a-f0-9]{48}$/.test(turnId)) fail(400, 'invalid_field', 'turn_id');
+        return console.events(actor, chatId, turnId, Number(url.searchParams.get('after') ?? 0), { admin: true });
+      }
+      if (adminChat[3] && method === 'GET') return console.events(actor, chatId, adminChat[3], Number(url.searchParams.get('after') ?? 0), { admin: true });
+      if (sub === 'name' && method === 'POST') { fields(input, []); return console.refreshName(actor, chatId, { admin: true }); }
+      if (adminChat[4] && method === 'POST') { fields(input, []); return this.service.stopServiceTurn(actor, chatId, adminChat[4]); }
+      if (sub === 'schedules' && method === 'GET') return this.service.schedules.listForAdmin(actor, chatId);
+      if (sub === 'event-subscriptions' && method === 'GET') return this.service.eventSubscriptions.listForAdmin(actor, chatId);
+      if (sub === 'messages' || sub === 'sync' || sub === 'retention') {
+        return this.localChatAction(actor, chatId, sub, method, url, input);
+      }
+      return fail(405, 'method_not_allowed');
+    }
     const chatName = /^\/api\/channels\/chats\/([a-f0-9]{48})\/name$/.exec(path);
     if (chatName && method === 'POST') { fields(input, []); return console.refreshName(actor, chatName[1]!); }
     if (path === '/api/channels/conversations' && method === 'GET')
@@ -91,36 +154,7 @@ export class ChannelApi {
       if (local[2] === 'messages' && method === 'GET') await this.service.authorizeConversation(actor, local[1]!);
       else if (local[2] === 'sync' && method === 'POST') await this.service.authorizeHistory(actor, local[1]!);
       else authorize(actor, 'platform.manage');
-      const id = local[1]!, chat = (await channelGet(store, 'SELECT * FROM channel_chats WHERE id=?', id));
-      if (!chat) return fail(404, 'channel_chat_not_found');
-      if (local[2] === 'messages' && method === 'GET') {
-        const query = Object.fromEntries(url.searchParams);
-        fields(query, ['message_id', 'sender_id', 'reply_to', 'thread_id', 'from', 'to', 'keyword', 'cursor', 'limit']);
-        return await this.service.ledger.query(id, { ...query, ...Object.fromEntries(['from', 'to', 'limit'].filter(k => query[k] !== undefined).map(k => [k, Number(query[k])])) });
-      }
-      if (local[2] === 'sync' && method === 'POST') {
-        fields(input, ['full']);
-        if (input.full !== undefined && typeof input.full !== 'boolean') fail(400, 'channel_sync_invalid');
-        await this.service.connectorNow(chat.connector_id);
-        await this.service.ledger.resync(id, input.full === true);
-        store.audit(actor.principal_id, 'channel.history.resync', id);
-        return { state: 'queued', ...await this.service.ledger.diagnostics(id) };
-      }
-      if (local[2] === 'retention') {
-        if (method === 'PUT') {
-          fields(input, ['days', 'expected_revision']);
-          if (input.days !== null && typeof input.days !== 'number' || !Number.isSafeInteger(input.expected_revision)) fail(400, 'channel_retention_invalid');
-          await this.service.ledger.retain(id, input.days as number | null, Number(input.expected_revision));
-          store.audit(actor.principal_id, 'channel.retention.updated', id);
-        } else if (method === 'DELETE') {
-          fields(input, ['before', 'expected_revision']);
-          await this.service.ledger.cleanup(id, Number(input.before), Number(input.expected_revision));
-          store.audit(actor.principal_id, 'channel.history.cleaned', id);
-        } else if (method !== 'GET') return fail(405, 'method_not_allowed');
-        const currentRevision = Number((await channelGet(store, 'SELECT revision FROM channel_chats WHERE id=?', id))?.revision ?? chat.revision);
-        return { ...await this.service.ledger.diagnostics(id), revision: currentRevision };
-      }
-      return fail(405, 'method_not_allowed');
+      return this.localChatAction(actor, local[1]!, local[2]!, method, url, input);
     }
     if (path === '/api/channels/setup' && method === 'GET') {
       if (!await applicationConsole(store, actor)) return applicationForbidden();

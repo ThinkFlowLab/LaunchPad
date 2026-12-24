@@ -13,6 +13,7 @@ import { channelAll } from './repo.js';
 
 const capabilities = ['tasks.read', 'tasks.manage_own', 'knowledge.read', 'knowledge.write'];
 const audienceTtl = 5 * 60_000;
+export const AUDIENCE_FAILURE_BACKOFF_MS = 30_000;
 /** Legacy group employees (before service role bindings, #312), Feishu identities and group membership snapshots.
  * New groups bind a service role instead (service-bindings.ts); an employee grant now only authorizes the tasks it created. */
 export class ChannelEmployees {
@@ -45,6 +46,18 @@ export class ChannelEmployees {
     const connector = chat.connector_id + ':' + chat.app_id;
     return this.store.directory.identities(principal).filter(r => r.provider === 'feishu' && r.host === 'open.feishu.cn' && r.connector === connector &&
       r.status === 'active' && (r.expires_at === null || r.expires_at > Date.now())).map(r => ({ external_actor: r.external_actor, external_tenant: r.external_tenant }));
+  }
+  hasGroupBindingIdentity(chat: Row, principal: string): boolean {
+    return this.groupBindingIdentities(chat, principal).length > 0;
+  }
+  isActivePersonalIdentity(chat: Row, principal: string, owner: { actor_id: string; actor_tenant: string }): boolean {
+    const connector = chat.connector_id + ':' + chat.app_id;
+    const now = Date.now();
+    return this.store.directory.identities(principal).some(r =>
+      r.provider === 'feishu' && r.host === 'open.feishu.cn' && r.connector === connector &&
+      r.external_actor === owner.actor_id && r.external_tenant === owner.actor_tenant &&
+      r.status === 'active' && (r.expires_at === null || r.expires_at > now),
+    );
   }
   assertGroupBindingIdentity(chat: Row, principal: string): void {
     if (!this.groupBindingIdentities(chat, principal).length) fail(403, 'external_binding_required');
@@ -83,21 +96,41 @@ export class ChannelEmployees {
   }
   /** Against the last verified member snapshot; call verify() first for a fresh one. */
   async assertMember(chat: Row, id: string, tenant: string): Promise<void> { await this.member(chat, id, tenant); }
-  async verify(id: string, force = false): Promise<void> {
-    const existing = this.pending.get(id); if (existing) return existing;
+  /**
+   * Ensures a fresh group member snapshot for conversation visibility checks.
+   * Uses per-chat single-flight deduplication and optional failure backoff (bypassed when
+   * `audience_changed` explicitly invalidated the snapshot). Fail-closed on any verification error.
+   */
+  async verifyForVisibility(id: string, options: { backoffMs?: number } = {}): Promise<void> {
+    const existing = this.pending.get(id);
+    if (existing) return existing;
     const chat = await this.chat(id);
     if (chat.chat_type !== 'group') fail(400, 'channel_employee_group_required');
-    await channelRun(this.store, 'INSERT OR IGNORE INTO channel_audiences(chat_id) VALUES(?)', id);
-    const row = (await channelGet(this.store, 'SELECT * FROM channel_audiences WHERE chat_id=?', id))!;
-    if (!force && row.verified_until > Date.now()) return;
-    // The list is read with the connector of the check; before it is written, the connector and the snapshot's revision
-    // must still be the ones read here (the write itself is conditional on the revision too).
-    const check = async () => {
-      const current = await this.chat(id);
-      if (current.connector.id !== chat.connector.id || current.connector.revision !== chat.connector.revision ||
-        (await channelGet(this.store, 'SELECT revision FROM channel_audiences WHERE chat_id=?', id))?.revision !== row.revision) fail(409, 'channel_employee_audience_changed');
-    };
+    const row = await channelGet(this.store, 'SELECT members,verified_until,checked_at,last_error FROM channel_audiences WHERE chat_id=?', id);
+    const now = Date.now();
+    if (row?.members && Number(row.verified_until) > now) return;
+    const backoffMs = options.backoffMs ?? 0;
+    if (backoffMs > 0 && row && Number(row.verified_until) === 0 && row.last_error && row.last_error !== 'audience_changed'
+      && (now - Number(row.checked_at)) < backoffMs) {
+      fail(403, 'channel_employee_revalidation_required');
+    }
+    await this.verify(id);
+  }
+  async verify(id: string, force = false): Promise<void> {
+    const existing = this.pending.get(id); if (existing) return existing;
     const work = (async () => {
+      const chat = await this.chat(id);
+      if (chat.chat_type !== 'group') fail(400, 'channel_employee_group_required');
+      await channelRun(this.store, 'INSERT OR IGNORE INTO channel_audiences(chat_id) VALUES(?)', id);
+      const row = (await channelGet(this.store, 'SELECT * FROM channel_audiences WHERE chat_id=?', id))!;
+      if (!force && row.verified_until > Date.now()) return;
+      // The list is read with the connector of the check; before it is written, the connector and the snapshot's revision
+      // must still be the ones read here (the write itself is conditional on the revision too).
+      const check = async () => {
+        const current = await this.chat(id);
+        if (current.connector.id !== chat.connector.id || current.connector.revision !== chat.connector.revision ||
+          (await channelGet(this.store, 'SELECT revision FROM channel_audiences WHERE chat_id=?', id))?.revision !== row.revision) fail(409, 'channel_employee_audience_changed');
+      };
       try {
         // The membership snapshot keeps identities only; display names live in the member name cache (ChannelMembers).
         const members = (await this.adapter(chat.connector, () => { if (this.stopped) fail(403, 'channel_employee_source_inactive'); }).audience(chat.chat_id))
@@ -108,7 +141,7 @@ export class ChannelEmployees {
         await channelRun(this.store, 'UPDATE channel_audiences SET verified_until=0,last_error=?,checked_at=? WHERE chat_id=? AND revision=?',
           (error as any).code ?? 'channel_audience_unavailable', Date.now(), id, row.revision); throw error;
       }
-    })().finally(() => this.pending.delete(id));
+    })().finally(() => { if (this.pending.get(id) === work) this.pending.delete(id); });
     this.pending.set(id, work); return work;
   }
   async configure(actor: ActorContext, id: string, input: Json): Promise<Json> {
@@ -249,12 +282,13 @@ export class ChannelEmployees {
     }
     return projects;
   }
-  async personalOwner(id:string,event:ChannelEvent,actor:ActorContext):Promise<void>{
-    const chat=await this.chat(id),binding=this.binding(chat,actor.principal_id,undefined,{actor:event.actor_id,tenant:event.actor_tenant});
-    if(chat.chat_type!=='p2p'||binding.external_actor!==event.actor_id||binding.external_tenant!==event.actor_tenant)fail(403,'channel_personal_source_mismatch');
-    const previous=(await channelGet(this.store, 'SELECT * FROM channel_personal_owners WHERE chat_id=?',id));
-    if(previous&&(previous.actor_id!==event.actor_id||previous.actor_tenant!==event.actor_tenant))fail(403,'channel_personal_source_mismatch');
-    await channelRun(this.store, 'INSERT INTO channel_personal_owners VALUES(?,?,?,?) ON CONFLICT(chat_id) DO UPDATE SET principal_id=excluded.principal_id',id,actor.principal_id,event.actor_id,event.actor_tenant);
+  async personalOwner(id: string, event: ChannelEvent, actor: ActorContext | string): Promise<void> {
+    const principalId = typeof actor === 'string' ? actor : actor.principal_id;
+    const chat = await this.chat(id), binding = this.binding(chat, principalId, undefined, { actor: event.actor_id, tenant: event.actor_tenant });
+    if (chat.chat_type !== 'p2p' || binding.external_actor !== event.actor_id || binding.external_tenant !== event.actor_tenant) fail(403, 'channel_personal_source_mismatch');
+    const previous = (await channelGet(this.store, 'SELECT * FROM channel_personal_owners WHERE chat_id=?', id));
+    if (previous && (previous.actor_id !== event.actor_id || previous.actor_tenant !== event.actor_tenant)) fail(403, 'channel_personal_source_mismatch');
+    await channelRun(this.store, 'INSERT INTO channel_personal_owners VALUES(?,?,?,?) ON CONFLICT(chat_id) DO UPDATE SET principal_id=excluded.principal_id', id, principalId, event.actor_id, event.actor_tenant);
   }
   async guardPersonal(id:string,principal:string,source:string,currentMessage=true):Promise<void>{
     const chat=await this.chat(id),owner=(await channelGet(this.store, 'SELECT * FROM channel_personal_owners WHERE chat_id=? AND principal_id=?',id,principal)),row=(await channelGet(this.store, 'SELECT payload FROM channel_inbox WHERE id=?',source));

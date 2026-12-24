@@ -20,7 +20,7 @@ function channelOwnerTransfer(binding) {
   return box;
 }
 
-async function channelEmployeeHistory(grant, target, alive = () => true) {
+async function channelEmployeeHistory(grant, target, alive = () => true, options = {}) {
   target.replaceChildren();
   const form = element('form', '', 'project-form');
   const keyword = channelField(form, '消息关键词', 'keyword');
@@ -44,7 +44,7 @@ async function channelEmployeeHistory(grant, target, alive = () => true) {
       for (const control of [keyword, sender, messageId, reply]) if (control.value.trim()) query.set(control.name, control.value.trim());
       for (const control of [from, to]) if (control.value) query.set(control.name, String(new Date(control.value).getTime()));
       if (cursor) query.set('cursor', cursor);
-      const result = await api(`/api/channels/chats/${grant.chat_id}/messages?${query}`);
+      const result = await api(`${options.messagesUrl || `/api/channels/chats/${grant.chat_id}/messages`}?${query}`);
       if (!alive() || !target.isConnected) return;
       cursor = result.next_cursor;
       status.textContent = `同步：${channelSyncText(result.sync_state)}。缺口／未核验：${result.gaps.map(g => channelGapText(g.reason)).join('、')}。保留策略：${result.retention.days === null ? '保留至管理员显式清理' : result.retention.days + ' 天'}。`;
@@ -104,10 +104,17 @@ async function channelDiagnostics(c, panel) {
   const view = typeof settingsCard === 'function' ? settingsCard('连接健康与收发记录') : card('连接健康与收发记录');
   const transportLabel = typeof feishuActivityInfo === 'function' ? feishuActivityInfo(c).text : (c.transport === 'http' ? 'HTTP 事件回调' : c.health.connection_state);
   const actions = element('div', '', 'feishu-page-actions');
-  actions.append(channelLink('#/conversations?connector=' + encodeURIComponent(c.id), '查看该应用的飞书会话', 'button-link quiet'));
+  const superAdmin = typeof isSuperAdminUser === 'function' ? isSuperAdminUser() : (typeof me === 'object' && me?.role === 'super_admin');
+  actions.append(channelLink(
+    (superAdmin ? '#/settings/feishu/conversations?connector=' : '#/conversations?connector=') + encodeURIComponent(c.id),
+    '查看该应用的飞书会话',
+    'button-link quiet',
+  ));
   view.append(facts([['启用状态', c.enabled ? '已启用' : '已停用'], ['活跃状态', transportLabel],
     ['最后收到事件', c.health.last_received_at ? timestamp(c.health.last_received_at) : '尚未收到'], ['诊断', c.health.last_error || '无'], ['待处理', c.health.queued], ['发送失败', c.health.failed]]),
-    note('应用鉴权成功或长连接已连接，都不能证明消息已经送达。请完成发布并在飞书中实测。群聊的项目范围、权限、模型与提示词在「个人设置 → 我的飞书」中为每个群单独设置；本地消息搜索、历史重同步与保留清理请在「飞书会话」中按会话操作。'),
+    note(superAdmin
+      ? '应用鉴权成功或长连接已连接，都不能证明消息已经送达。请完成发布并在飞书中实测。群聊的项目范围、权限、模型与提示词在「个人设置 → 我的飞书」中为每个群单独设置；跨应用的全局消息检索、历史重同步与留存清理请使用「系统设置 → 飞书接入 → 全局会话调试」。'
+      : '应用鉴权成功或长连接已连接，都不能证明消息已经送达。请完成发布并在飞书中实测。群聊的项目范围、权限、模型与提示词在「个人设置 → 我的飞书」中为每个群单独设置；本人可见会话的本地消息搜索与历史重同步请在「飞书会话」中按会话操作。'),
     actions);
   if (!operations.length && !deliveries.length) view.append(note('暂无收发记录。'));
   for (const op of operations.slice(0, 10)) view.append(note(`渠道操作 ${op.operation_id} · ${op.state}${op.error ? ' · ' + op.error : ''}${op.conversation_id ? ' · 会话 ' + op.conversation_id : ''}`));

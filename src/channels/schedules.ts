@@ -131,6 +131,10 @@ export class ChannelSchedules {
   async canView(actor: ActorContext, chat: Row): Promise<boolean> {
     try { await this.readable(actor, chat); return true; } catch (error) { if (error instanceof HttpError) return false; throw error; }
   }
+  /** Whether the actor may create or edit this chat's timers. */
+  async canManage(actor: ActorContext, chat: Row): Promise<boolean> {
+    try { await this.manage(actor, chat); return true; } catch (error) { if (error instanceof HttpError) return false; throw error; }
+  }
   private async schedule(id: string): Promise<Row> {
     const row = (await channelGet(this.store, "SELECT * FROM channel_schedules WHERE id=? AND state<>'deleted'", id));
     if (!row) return fail(404, 'channel_schedule_not_found');
@@ -180,6 +184,22 @@ export class ChannelSchedules {
   }
   async list(actor: ActorContext, chatId: string): Promise<Json> {
     const chat = await this.host.employees.chat(chatId), manageable = await this.readable(actor, chat);
+    return { can_manage: manageable, schedules: await this.views(await channelAll(this.store, "SELECT * FROM channel_schedules WHERE chat_id=? AND state<>'deleted' ORDER BY created_at,seq", chat.id), manageable) };
+  }
+  /** Super-admin global debug listing, including inactive or disconnected chats. */
+  async listForAdmin(actor: ActorContext, chatId: string): Promise<Json> {
+    assertCurrent(actor);
+    authorize(actor, 'platform.manage');
+    const chat = await channelGet(this.store, 'SELECT * FROM channel_chats WHERE id=?', chatId);
+    if (!chat) return fail(404, 'channel_chat_not_found');
+    let manageable = false;
+    try {
+      const active = await this.host.employees.chat(chatId);
+      await this.manage(actor, active);
+      manageable = true;
+    } catch (error) {
+      if (!(error instanceof HttpError)) throw error;
+    }
     return { can_manage: manageable, schedules: await this.views(await channelAll(this.store, "SELECT * FROM channel_schedules WHERE chat_id=? AND state<>'deleted' ORDER BY created_at,seq", chat.id), manageable) };
   }
   preview(input: Json): Json {

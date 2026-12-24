@@ -27,7 +27,7 @@ for (const viewport of [{ width: 1440, height: 1000 }, { width: 390, height: 844
       const chat = (await channelGet(h.store, "SELECT * FROM channel_chats WHERE chat_id='oc_continuous'"));
       expect(chat).toBeTruthy();
 
-      // Step 1: Feishu app detail page no longer embeds the large local-history form; it links to #/conversations?connector=<id>.
+      // Step 1: Feishu app detail page no longer embeds the large local-history form; for super_admin it links to #/settings/feishu/conversations?connector=<id>.
       await page.setViewportSize(viewport);
       await page.goto(h.admin + '/#/settings/feishu/' + id);
       await page.getByLabel('用户名', { exact: true }).fill('administrator');
@@ -36,18 +36,19 @@ for (const viewport of [{ width: 1440, height: 1000 }, { width: 390, height: 844
       await expect(page.getByRole('heading', { name: '连接健康与收发记录', exact: true })).toBeVisible();
       await expect(page.getByRole('heading', { name: '本地消息与历史同步' })).toHaveCount(0);
       const convLink = page.getByRole('link', { name: '查看该应用的飞书会话', exact: true });
-      await expect(convLink).toHaveAttribute('href', '#/conversations?connector=' + id);
+      await expect(convLink).toHaveAttribute('href', '#/settings/feishu/conversations?connector=' + id);
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
       await convLink.evaluate(node => node.scrollIntoView({ block: 'center' }));
 
-      // Step 2: Follow the link into #/conversations?connector=<id>, verify active connector filter and open the chat.
+      // Step 2: Follow the link into #/settings/feishu/conversations?connector=<id>, verify debug banner, active connector filter and open the chat.
       await convLink.click();
-      await expect(page).toHaveURL(new RegExp('#/conversations\\?connector=' + id + '$'));
+      await expect(page).toHaveURL(new RegExp('#/settings/feishu/conversations\\?connector=' + id + '$'));
+      await expect(page.getByTestId('channel-admin-debug-banner')).toContainText('平台全局调试视角（仅超级管理员）');
       await expect(page.locator('.channel-filter-banner')).toContainText('按应用筛选：研发协作助手 · 示例企业');
       await expect(page.getByRole('link', { name: '显示全部会话', exact: true })).toBeVisible();
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
       await page.locator('.channel-chat-choice').first().click();
-      await expect(page).toHaveURL(new RegExp('#/conversations/' + chat.id + '\\?connector=' + id + '$'));
+      await expect(page).toHaveURL(new RegExp('#/settings/feishu/conversations/' + chat.id + '\\?connector=' + id + '$'));
 
       // Step 3: Expand local search inside the conversation and verify full search, pagination, attachments, and redaction.
       const searchFold = page.locator('.channel-local-search');

@@ -281,7 +281,13 @@ const settingsCards = {
     }
     return cards;
   },
-  async feishu(request) {
+  async feishu(request, id, subtab) {
+    if (subtab === 'conversations') {
+      const host = element('div', '', 'channel-admin-console-host');
+      if (typeof renderChannelAdminConsole === 'function') await renderChannelAdminConsole(host, request, id);
+      else host.append(consoleState('全局飞书会话调试不可用', '当前环境未加载飞书会话调试组件。', { tone: 'error' }));
+      return [host];
+    }
     const panel = element('div', '', 'feishu-setup'); await renderFeishuSetup(panel, request); return [panel];
   },
   async onboarding(request) {

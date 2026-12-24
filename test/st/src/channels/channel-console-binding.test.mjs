@@ -69,6 +69,20 @@ test('the console issues an 8-char short code that an unbound private message co
   assert.equal(grants(), startGrants);
   assert.equal((await channelGet(h.store, 'SELECT consumed_at IS NOT NULL c FROM channel_bind_requests WHERE code_hash=?', digest(normalizeBindingCode(fresh.code)))).c, 1);
 
+  // Redeeming the short code immediately records channel_personal_owners without needing a second ordinary message.
+  const dmChat = await channelGet(h.store, "SELECT * FROM channel_chats WHERE chat_id='oc_console' AND chat_type='p2p'");
+  assert.ok(dmChat, 'DM chat row exists right after binding');
+  const dmOwner = await channelGet(h.store, 'SELECT * FROM channel_personal_owners WHERE chat_id=?', dmChat.id);
+  assert.deepEqual(
+    { principal_id: dmOwner?.principal_id, actor_id: dmOwner?.actor_id, actor_tenant: dmOwner?.actor_tenant },
+    { principal_id: identity.principal_id, actor_id: 'ou_console', actor_tenant: 'actor-tenant' },
+  );
+  const immediateList = await admin('/api/channels/conversations');
+  assert.equal(immediateList.status, 200);
+  assert.ok(immediateList.value.conversations.some(c => c.id === dmChat.id), 'newly bound DM is immediately visible in /api/channels/conversations');
+  const immediateEmployees = await admin('/api/channels/employees');
+  assert.ok(immediateEmployees.value.personal_chats.some(c => c.id === dmChat.id), 'newly bound DM is immediately listed in personal_chats');
+
   // Binding receipt card names the bound platform account, scope and offers one-click unlink.
   const receipt = await until(() => wire.sent.find(m => m.msg_type === 'interactive' && JSON.stringify(m.content).includes('双端身份绑定成功')));
   assert.equal(receipt.msg_type, 'interactive');
@@ -106,6 +120,22 @@ test('the console issues an 8-char short code that an unbound private message co
   assert.equal(ownerClick.value.toast?.type, 'success');
   assert.ok(JSON.stringify(ownerClick.value.card).includes('已解除飞书绑定'));
   assert.equal(copyGet(h.store, 'SELECT status FROM external_identities WHERE id=?', identity.id).status, 'revoked');
+  // Unlinked DM disappears from /api/channels/conversations immediately.
+  assert.ok(!(await admin('/api/channels/conversations')).value.conversations.some(c => c.id === dmChat.id));
+
+  // Explicit prefixed binding code for a different user also immediately writes/updates channel_personal_owners without a second message.
+  const secondUser = await h.client();
+  const secondPassword = 'test-pass-binding-338';
+  assert.equal((await admin('/api/users', 'POST', { username: 'explicit-bind-user', password: secondPassword, repository_ids: ['101'] })).status, 201);
+  assert.equal((await secondUser('/api/auth/login', 'POST', { username: 'explicit-bind-user', password: secondPassword })).status, 200);
+  const secondPrincipal = (await secondUser('/api/auth/me')).value.id;
+  const explicitIssued = (await secondUser('/api/channels/bindings/issue', 'POST', { connector_id: id })).value;
+  const explicitBound = await finished(h, (await post(h, id, dm('绑定 ' + explicitIssued.code, 'ou_explicit_338', 'oc_explicit_338'))).value.operation_id);
+  assert.equal(explicitBound.state, 'completed');
+  const explicitChat = await channelGet(h.store, "SELECT * FROM channel_chats WHERE chat_id='oc_explicit_338' AND chat_type='p2p'");
+  const explicitOwner = await channelGet(h.store, 'SELECT * FROM channel_personal_owners WHERE chat_id=?', explicitChat.id);
+  assert.equal(explicitOwner?.principal_id, secondPrincipal);
+  assert.ok((await secondUser('/api/channels/conversations')).value.conversations.some(c => c.id === explicitChat.id));
 });
 
 test('unbound DM messages and 绑定 command reply with a bot-scoped binding card (and degrade to plain text without origin)', async t => {

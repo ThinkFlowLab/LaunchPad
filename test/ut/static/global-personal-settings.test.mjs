@@ -268,3 +268,90 @@ test('Personal Settings keeps only pure personal items for every role and moves 
     assert.equal(guideLink.href, role === 'super_admin' ? '#/settings/github?tab=org-apps' : '#/settings/github', role);
   }
 });
+
+test('Feishu global conversation debug subtab and routes are strictly super_admin only and isolated from regular conversations', async () => {
+  const chatId = 'c'.repeat(48);
+  const connectorId = 'd'.repeat(48);
+  const page = loadConsole([...scripts, 'static/channels.js'], (_method, path) => {
+    if (path.startsWith('/api/feedback')) {
+      return [200, { items: [], total: 0, pending_count: 0 }];
+    }
+    if (path.startsWith('/api/channels/admin/conversations?')) {
+      return [200, { admin_view: true, conversations: [], total: 0, counts: { group: 0, private: 0 }, next_offset: null, connectors: [] }];
+    }
+    if (path.startsWith(`/api/channels/admin/conversations/${chatId}/timeline`)) {
+      return [200, {
+        admin_view: true,
+        messages: [],
+        conversation: { mode: 'service', turns: [], next_offset: null, usage: { requests: 0 }, can_manage: true },
+        chat: { id: chatId, chat_id: 'oc_admin', connector_id: connectorId, type: 'group', state: 'active', revision: 1, display_name: '运维排查群', app_name: '平台机器人', tenant_name: '示例企业', can_manage: true, can_stop: true, can_sync: true, can_refresh_name: true, can_manage_schedules: true, can_manage_subscriptions: true, can_manage_retention: true, can_view_schedules: true, can_view_event_subscriptions: true },
+        gaps: [], sync_state: 'idle', retention: { days: null }, read_at: Date.now(),
+      }];
+    }
+    if (path.startsWith(`/api/channels/admin/conversations/${chatId}/tasks`)) {
+      return [200, { tasks: [], own_tasks: [], next_offset: null }];
+    }
+    if (path.startsWith('/api/channels/conversations?')) {
+      return [200, { conversations: [], total: 0, counts: { group: 0, private: 0 }, next_offset: null }];
+    }
+    if (path.startsWith(`/api/channels/chats/${chatId}/timeline`)) {
+      return [200, {
+        messages: [],
+        conversation: { mode: 'service', turns: [], next_offset: null, usage: { requests: 0 }, can_manage: false, binding: { model: null, scope: { repositories: [{ full_name: 'acme/alpha' }] } } },
+        chat: { id: chatId, chat_id: 'oc_member', connector_id: connectorId, type: 'group', state: 'active', revision: 1, display_name: '普通成员群', app_name: '平台机器人', tenant_name: '示例企业', can_manage: false, can_stop: false, can_sync: false, can_refresh_name: false, can_manage_schedules: false, can_manage_subscriptions: false, can_manage_retention: false, can_view_schedules: false, can_view_event_subscriptions: false },
+        gaps: [], sync_state: 'idle', retention: { days: null }, read_at: Date.now(),
+      }];
+    }
+    if (path.startsWith(`/api/channels/chats/${chatId}/tasks`)) {
+      return [200, { tasks: [], own_tasks: [], next_offset: null }];
+    }
+    throw new Error(`Unexpected request: ${_method} ${path}`);
+  });
+  page.run(`
+    try { Object.defineProperty(Node.prototype, 'isConnected', { configurable: true, get() { return true; } }); } catch {}
+    var consoleMedia = { matches: false };
+    var syncConsoleShell = () => {};
+  `);
+
+  // Route parsing & normalization for #/settings/feishu/conversations*.
+  page.run("me = { id: 'u1', role: 'super_admin', csrf_token: 'csrf' };");
+  assert.equal(page.run("normalizeSettingsHash('#/settings/feishu?tab=conversations')"), '#/settings/feishu/conversations');
+  assert.equal(page.run(`normalizeSettingsHash('#/settings/feishu?tab=conversations&connector=${connectorId}')`), `#/settings/feishu/conversations?connector=${connectorId}`);
+  assert.equal(page.run("normalizeSettingsHash('#/settings/feishu?tab=apps')"), '#/settings/feishu');
+  assert.deepEqual(clone(page.run("settingsRoute('#/settings/feishu')")), { section: 'feishu', subtab: 'apps', id: null });
+  assert.deepEqual(clone(page.run("settingsRoute('#/settings/feishu/conversations')")), { section: 'feishu', subtab: 'conversations', id: null });
+  assert.deepEqual(clone(page.run(`settingsRoute('#/settings/feishu/conversations/${chatId}')`)), { section: 'feishu', subtab: 'conversations', id: chatId });
+  assert.deepEqual(clone(page.run(`settingsRoute('#/settings/feishu/${connectorId}')`)), { section: 'feishu', subtab: 'apps', id: connectorId });
+
+  // Super admin renders subtabs and hits only /api/channels/admin/conversations* endpoints.
+  page.run(`renderVersion = 1; location.hash = '#/settings/feishu/conversations/${chatId}';`);
+  await page.run('renderSettings(1)');
+  assert.ok(page.$('settings-panel').querySelector('[data-testid=settings-tab-feishu-apps]'));
+  assert.equal(page.$('settings-panel').querySelector('[data-testid=settings-tab-feishu-conversations]')?.getAttribute('aria-current'), 'page');
+  assert.ok(page.$('settings-panel').querySelector('[data-testid=channel-admin-debug-banner]'));
+  assert.match(textOf(page.$('settings-panel')), /平台全局调试视角（仅超级管理员）/);
+  const adminChannelRequests = page.requests.filter(req => req.includes('/api/channels/'));
+  assert.ok(adminChannelRequests.length >= 3, JSON.stringify(adminChannelRequests));
+  assert.ok(adminChannelRequests.every(req => req.startsWith('GET /api/channels/admin/conversations')), JSON.stringify(adminChannelRequests));
+
+  // Non-super-admin (even with can_manage_feishu_apps) sees no subtabs and gets settings-forbidden with ZERO API requests.
+  page.requests.length = 0;
+  page.run(`resetPersonalApps(); me = { id: 'u2', role: 'project_admin', csrf_token: 'csrf', can_manage_feishu_apps: true }; renderVersion = 2; location.hash = '#/settings/feishu/conversations';`);
+  assert.equal(page.run("settingsSubTabs('feishu', 'apps')"), null);
+  await page.run('renderSettings(2)');
+  assert.equal(page.requests.length, 0);
+  assert.ok(page.$('settings-panel').querySelector('[data-testid=settings-forbidden]'));
+
+  // Regular #/conversations for an ordinary in-group member renders read-only badge and hides management controls.
+  page.requests.length = 0;
+  page.run(`renderVersion = 3; location.hash = '#/conversations/${chatId}';`);
+  await page.run('renderChannelConsole(3)');
+  const consoleRoot = page.$('console-page');
+  assert.equal(consoleRoot.querySelector('[data-testid=channel-readonly-badge]')?.hidden, false);
+  assert.equal(consoleRoot.querySelector('[data-testid=channel-readonly-hint]')?.hidden, false);
+  assert.equal(consoleRoot.querySelector('.channel-schedules-details')?.hidden, true);
+  assert.equal(consoleRoot.querySelector('.channel-event-subscriptions-details')?.hidden, true);
+  assert.equal(consoleRoot.querySelector('.channel-retention-details')?.hidden, true);
+  assert.doesNotMatch(textOf(consoleRoot), /配置群聊助手/);
+  assert.ok(page.requests.every(req => !req.includes('/api/channels/admin/')), JSON.stringify(page.requests));
+});
