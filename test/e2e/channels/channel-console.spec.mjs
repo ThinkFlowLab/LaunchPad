@@ -349,6 +349,26 @@ for (const width of [1440, 390]) test(`regular conversations isolate super_admin
         await mp.goto(f.h.admin + '/#/settings/feishu/conversations');
         await expect(mp.getByTestId('settings-forbidden')).toBeVisible();
       } finally { await ctx.close(); }
+
+      // 4. When super_admin is no longer a Feishu member of the group, group binding links in #/identity/feishu and #/preferences
+      // automatically route to #/settings/feishu/conversations/<groupId> (including ?section=schedules|subscriptions) instead of 403.
+      f.wire.state.members = f.wire.state.members.filter(m => m.member_id !== 'ou_alice');
+      const leftEvent = envelope('', { header: { event_type: 'im.chat.member.user.deleted_v1' } });
+      leftEvent.event = { chat_id: group.chat_id, users: [{ user_id: { open_id: 'ou_alice' } }] };
+      expect((await post(f.h, f.id, leftEvent)).status).toBe(200);
+      await page.goto(f.h.admin + '/#/identity/feishu');
+      const groupRow = page.getByRole('article', { name: '群聊助手绑定' }).first();
+      await expect(groupRow.getByRole('link', { name: '查看聊天记录', exact: true })).toHaveAttribute('href', `#/settings/feishu/conversations/${group.id}`);
+      await expect(groupRow.getByRole('link', { name: '定时任务', exact: true })).toHaveAttribute('href', `#/settings/feishu/conversations/${group.id}?section=schedules`);
+      await expect(groupRow.getByRole('link', { name: '事件订阅', exact: true })).toHaveAttribute('href', `#/settings/feishu/conversations/${group.id}?section=subscriptions`);
+      await groupRow.getByRole('link', { name: '定时任务', exact: true }).click();
+      await expect(page).toHaveURL(new RegExp(`#/settings/feishu/conversations/${group.id}\\?section=schedules$`));
+      await expect(page.getByTestId('channel-admin-debug-banner')).toBeVisible();
+      await expect(page.locator('.channel-schedules-details')).toBeVisible();
+      await page.goto(f.h.admin + '/#/preferences');
+      const overview = page.getByRole('region', { name: '飞书绑定概览' });
+      await overview.getByText('查看维护的群与绑定范围', { exact: true }).click();
+      await expect(overview.getByRole('link', { name: '查看聊天记录', exact: true })).toHaveAttribute('href', `#/settings/feishu/conversations/${group.id}`);
     }
     expect(errors).toEqual([]);
   } finally { await f.close(); }

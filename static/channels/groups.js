@@ -764,11 +764,15 @@ function buildGroupBindingsList(data) {
   const buildRow = b => {
     const row = element('article', '', 'feishu-binding-row channel-binding');
     const scopeText = b.scope.organization ? '整个组织 ' + b.scope.organization.name : b.scope.repositories.map(r => r.full_name).join('、');
-    const canViewChat = b.can_view !== false;
+    const isSuperAdmin = typeof isSuperAdminUser === 'function' ? isSuperAdminUser() : (typeof me === 'object' && me?.role === 'super_admin');
+    const conversationBase = Object.hasOwn(b, 'conversation_url')
+      ? b.conversation_url
+      : (isSuperAdmin ? '#/settings/feishu/conversations/' + b.chat_id : (b.can_view !== false ? '#/conversations/' + b.chat_id : null));
+    const canViewChat = Boolean(conversationBase);
     row.setAttribute('aria-label', '群聊助手绑定');
     if (canViewChat) {
       row.classList.add('feishu-binding-clickable');
-      makeFeishuRowClickable(row, () => '#/conversations/' + b.chat_id);
+      makeFeishuRowClickable(row, () => conversationBase);
     }
 
     const mainRow = element('div', '', 'feishu-row-main'), info = element('div', '', 'feishu-row-info'), actions = element('div', '', 'actions feishu-row-actions');
@@ -811,17 +815,17 @@ function buildGroupBindingsList(data) {
       ...(b.model_gaps?.length ? [note('所选模型没有授权给：' + b.model_gaps.join('、') + '。本群暂停回答，请点击「配置群聊助手」换一个对范围内每个项目都可用的模型或调整范围。')] : []),
       ...(b.migrated ? [note('由旧群员工自动迁移。')] : []),
       ...(b.error ? [note(employeeError(b.error))] : []),
-      ...(!canViewChat ? [note('需要该群负责人或拥有全部绑定范围的配置权限才能查看聊天记录。')] : []),
+      ...(!canViewChat ? [note(b.can_view === false ? '需要该群负责人或拥有全部绑定范围的配置权限才能查看聊天记录。' : '当前账号未绑定该群所属应用的飞书身份或不在群内，暂无法在日常入口打开会话记录（仍可在此管理群配置）。')] : []),
     );
 
     const transferDrawer = element('div', '', 'feishu-row-drawer'); transferDrawer.hidden = true;
 
-    if (canViewChat) actions.append(channelLink('#/conversations/' + b.chat_id, '查看聊天记录', 'button-link quiet'));
+    if (canViewChat) actions.append(channelLink(conversationBase, '查看聊天记录', 'button-link quiet'));
     if (b.can_manage) actions.append(channelLink('#/identity/feishu/groups/' + b.chat_id, b.enabled ? '配置群聊助手' : '重新启用并配置', 'button-link quiet'));
-    if (b.enabled && b.can_manage) {
+    if (b.enabled && b.can_manage && conversationBase) {
       actions.append(
-        channelLink(`#/conversations/${b.chat_id}?section=schedules`, '定时任务', 'button-link quiet'),
-        channelLink(`#/conversations/${b.chat_id}?section=subscriptions`, '事件订阅', 'button-link quiet'),
+        channelLink(`${conversationBase}?section=schedules`, '定时任务', 'button-link quiet'),
+        channelLink(`${conversationBase}?section=subscriptions`, '事件订阅', 'button-link quiet'),
       );
     }
     if (b.can_transfer) {

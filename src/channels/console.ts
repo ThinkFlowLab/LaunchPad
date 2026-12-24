@@ -249,9 +249,9 @@ export class ChannelConsole {
     return [...receipts, answer, error ? managementFailure(JSON.parse(String(error.data)).error) : ''].filter(Boolean).join('\n\n') || managementStates[message.state] || '请求已记录，请在控制台查看进展。';
   }
   async conversation(actor: ActorContext, id: string, offset = 0, options: { admin?: boolean } = {}): Promise<Json> {
-    return this.view(actor, await this.chat(actor, id, options), pageOffset(offset));
+    return this.view(actor, await this.chat(actor, id, options), pageOffset(offset), options);
   }
-  private async view(actor: ActorContext, chat: Row, offset: number): Promise<Json> {
+  private async view(actor: ActorContext, chat: Row, offset: number, options: { admin?: boolean; canHistory?: boolean } = {}): Promise<Json> {
     const store = this.service.store, binding = await this.service.serviceBindings.get(chat.id);
     const mode = chat.chat_type === 'p2p' ? 'management' : binding ? 'service' : 'legacy';
     const sessions = mode === 'management' ? await this.personalSessions(chat) : [];
@@ -271,6 +271,7 @@ export class ChannelConsole {
     const costs = [...await sql`SELECT currency,sum(cost) amount FROM model_requests WHERE ${usageWhere} AND cost IS NOT NULL GROUP BY currency ORDER BY currency COLLATE "C"`];
     const roles = new Map((await store.pg.sql`SELECT id,name FROM service_roles`).map(row => [row.id, row.name]));
     const manageable = !!binding && await this.service.serviceBindings.canManage(actor, chat.id);
+    const fullBinding = !!binding && (Boolean(options.admin) || manageable || (options.canHistory ?? await this.canAuthorizeHistory(actor, String(chat.id))));
     const name = await this.service.members.namer(chat), senderName = (event: ChannelEvent) => name({ id: event.actor_id, tenant: event.actor_tenant });
     // A personal turn's progress messages and reply are its events, in PostgreSQL.
     const said = new Map(mode === 'management' ? await Promise.all(turns.slice(0, 50).map(async turn =>
@@ -281,7 +282,7 @@ export class ChannelConsole {
     return traceClean({ conversation_id: chat.id, ...(mode === 'legacy' ? {} : { mode }), current_project: null,
       ...(mode === 'management' ? { management_conversation_id: current?.conversation_id ?? null,
         can_continue: !!(await channelGet(store, 'SELECT 1 FROM channel_personal_owners WHERE chat_id=? AND principal_id=?', chat.id, actor.principal_id)) }
-        : binding ? { binding: await this.service.serviceBindings.view(binding), can_manage: manageable } : {}),
+        : binding ? { binding: fullBinding ? await this.service.serviceBindings.view(binding) : this.service.serviceBindings.summaryView(binding), can_manage: manageable } : {}),
       turns: await Promise.all(turns.slice(0, 50).map(async turn => mode === 'management' ? { id: turn.id, source_message: turn.source_message, created_at: turn.created_at,
         state: managementStates[turn.state] ?? turn.state, request: JSON.parse(turn.input).content, messages: said.get(String(turn.id))!.messages,
         incoming_messages: await this.service.turnMessages.list(turn.id, senderName), reply: said.get(String(turn.id))!.reply, role_id: '管理助手' }
@@ -310,7 +311,8 @@ export class ChannelConsole {
         : message.sender_type === 'user' ? cached({ id: String(message.sender_id), tenant: String(message.sender_tenant) }) : undefined;
       return { ...message, ...(name ? { sender_name: name } : {}) };
     });
-    const conversation = await this.view(actor, chat, pageOffset(url.searchParams.get('turn_offset'))) as any;
+    const canHistory = options.admin ? true : await this.canAuthorizeHistory(actor, id);
+    const conversation = await this.view(actor, chat, pageOffset(url.searchParams.get('turn_offset')), { ...options, canHistory }) as any;
     // Task-result callback turns (#1544) report the outbox of their latest result, which only PostgreSQL holds.
     const resultTurns = conversation.mode === 'service' ? (conversation.turns as Json[]).filter(turn => String(turn.source_message).startsWith('task_result:')).map(turn => String(turn.id)) : [];
     const resultOutboxes = new Map((resultTurns.length ? await channelAll(this.service.store,
@@ -352,7 +354,6 @@ export class ChannelConsole {
       });
       return { ...turn, messages: progress, ...(rawState ? { state: rawState, state_label: turn.state } : {}), delivery: delivery ? { state: delivery.state, error: delivery.last_error } : null };
     });
-    const canHistory = options.admin ? true : await this.canAuthorizeHistory(actor, id);
     const activeForWrite = chat.state === 'active' && await this.service.employees.chat(id).then(() => true, () => false);
     const canSync = activeForWrite && canHistory;
     const canManageRetention = platformManager(actor);

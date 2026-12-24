@@ -4,8 +4,10 @@ import {
   channelFixture,
   boundGroup,
   privateChat,
+  bindFixture,
   repositoryAssistant,
   inGroup,
+  envelope,
   post,
   until,
 } from '../../../fixtures/channel-fixture.mjs';
@@ -245,4 +247,38 @@ test('queued group_failure_alert is refused at delivery if the maintainer accoun
   assert.equal(after.state, 'failed');
   assert.equal(after.last_error, 'principal_inactive');
   assert.equal(sentTo(f, 'oc_owner_dm').length, 0);
+});
+
+test('maintainer failure alert links route non-member super_admins to global debug and omit dead conversation links for non-member regular maintainers (#338)', async t => {
+  // Case 1: super_admin maintainer removed from the Feishu group -> link targets #/settings/feishu/conversations/<chatId>.
+  const f1 = await setupGroup(t, { participation: 'all', withMaintainerDm: true });
+  f1.wire.state.members = f1.wire.state.members.filter(m => m.member_id !== 'ou_alice');
+  const left = envelope('', { header: { event_type: 'im.chat.member.user.deleted_v1' } });
+  left.event = { chat_id: f1.chat.chat_id, users: [{ user_id: { open_id: 'ou_alice' } }] };
+  assert.equal((await post(f1.h, f1.id, left)).status, 200);
+  f1.modelState.respond = async (_body, res) => fail422(res);
+  const m1 = await post(f1.h, f1.id, ambient('超管不在群时触发故障'));
+  assert.equal((await done(f1, m1)).state, 'failed');
+  await until(() => sentTo(f1, 'oc_owner_dm').length === 1);
+  assert.match(sentTo(f1, 'oc_owner_dm')[0], new RegExp(`https://console\\.example\\.test/#/settings/feishu/conversations/${f1.chat.id}`));
+  assert.doesNotMatch(sentTo(f1, 'oc_owner_dm')[0], new RegExp(`https://console\\.example\\.test/#/conversations/${f1.chat.id}`));
+
+  // Case 2: non-super-admin maintainer transferred ownership and no longer in the Feishu group -> omits #/conversations and links #/identity/feishu/groups/<chatId>.
+  const f2 = await setupGroup(t, { participation: 'all', withMaintainerDm: false });
+  const owner = await f2.member('non-member-maintainer', { repository_ids: ['101'] });
+  await bindFixture(f2.h, f2.id, owner.id, 'ou_non_member_owner');
+  await privateChat(f2, 'ou_non_member_owner', owner.id, 'oc_non_member_dm');
+  const binding = await f2.service.serviceBindings.get(f2.chat.id);
+  const transferred = await f2.admin(`/api/channels/chats/${f2.chat.id}/service-binding/owner`, 'PUT', {
+    owner_id: owner.id,
+    expected_revision: binding.revision,
+  });
+  assert.equal(transferred.status, 200);
+  f2.modelState.respond = async (_body, res) => fail422(res);
+  const m2 = await post(f2.h, f2.id, ambient('普通维护人不在群时触发故障'));
+  assert.equal((await done(f2, m2)).state, 'failed');
+  await until(() => sentTo(f2, 'oc_non_member_dm').length === 1);
+  assert.doesNotMatch(sentTo(f2, 'oc_non_member_dm')[0], new RegExp(`/#/conversations/${f2.chat.id}`));
+  assert.doesNotMatch(sentTo(f2, 'oc_non_member_dm')[0], new RegExp(`/#/settings/feishu/conversations/${f2.chat.id}`));
+  assert.match(sentTo(f2, 'oc_non_member_dm')[0], new RegExp(`https://console\\.example\\.test/#/identity/feishu/groups/${f2.chat.id}`));
 });

@@ -488,6 +488,15 @@ test('in-group non-admin member gets read-only visibility, per-repo task filteri
   const receipt = await post(f.h, f.id, inGroup('请创建 101 和 102 的任务', 'ou_bob'));
   assert.equal((await finished(f.h, receipt.value.operation_id)).state, 'completed');
 
+  // Configure a private system prompt on the binding to confirm read-only group members cannot read full binding config.
+  const initialBinding = await f.service.serviceBindings.get(group.id);
+  assert.equal((await f.admin(`/api/channels/chats/${group.id}/service-binding`, 'PUT', {
+    scope: { kind: 'repositories', repositories: ['101', '102'] },
+    prompt: 'INTERNAL_SECRET_GROUP_PROMPT',
+    enabled: true,
+    expected_revision: initialBinding.revision,
+  })).status, 200);
+
   // Ordinary read-only user with tasks.read ONLY on 101 (no config.write anywhere), bound to ou_bob (who is in group).
   const viewer = await f.member('readonly-group-member', { repository_ids: [] });
   const tenant101 = copyGet(f.h.store, "SELECT tenant_id FROM identity_projects WHERE project_id='101'").tenant_id;
@@ -512,6 +521,28 @@ test('in-group non-admin member gets read-only visibility, per-repo task filteri
   assert.equal(timeline.value.chat.can_manage_retention, false);
   assert.equal(timeline.value.chat.can_view_schedules, false);
   assert.equal(timeline.value.chat.can_view_event_subscriptions, false);
+  // Minimal safe binding projection only: never leak prompt, permissions, SSH targets, model api_url, usernames or reachability.
+  const roBinding = timeline.value.conversation.binding;
+  assert.deepEqual(Object.keys(roBinding).sort(), ['chat_id', 'enabled', 'id', 'model', 'scope']);
+  assert.equal(roBinding.enabled, true);
+  assert.equal(roBinding.prompt, undefined);
+  assert.equal(roBinding.permissions, undefined);
+  assert.equal(roBinding.ssh_targets, undefined);
+  assert.equal(roBinding.owner, undefined);
+  assert.equal(roBinding.configured_by, undefined);
+  assert.equal(roBinding.reachable, undefined);
+  assert.equal(roBinding.model?.api_url, undefined);
+  assert.ok(typeof roBinding.model?.model_name === 'string' && roBinding.model.model_name.length > 0);
+  const convDirect = await viewer.client(`/api/channels/chats/${group.id}/conversation`);
+  assert.equal(convDirect.status, 200);
+  assert.deepEqual(Object.keys(convDirect.value.binding).sort(), ['chat_id', 'enabled', 'id', 'model', 'scope']);
+  assert.equal(convDirect.value.binding.prompt, undefined);
+  // Managers / super-admin debug still receive the full binding configuration.
+  const adminTimeline = await f.admin(`/api/channels/admin/conversations/${group.id}/timeline`);
+  assert.equal(adminTimeline.status, 200);
+  assert.equal(adminTimeline.value.conversation.binding.prompt, 'INTERNAL_SECRET_GROUP_PROMPT');
+  assert.ok(adminTimeline.value.conversation.binding.permissions);
+  assert.ok(adminTimeline.value.conversation.binding.model?.api_url);
   const turn = timeline.value.conversation.turns[0];
   assert.equal(turn.can_stop, false);
   assert.equal((await viewer.client(`/api/channels/chats/${group.id}/turns/${turn.id}`)).status, 200);
@@ -590,6 +621,10 @@ test('group visibility fails closed on missing scope/bot removal, deduplicates c
   assert.ok((await f.admin('/api/channels/conversations')).value.conversations.some(c => c.id === group.id));
 
   // Super_admin removed from Feishu group disappears from regular /api/channels/conversations immediately, while remaining in /api/channels/admin/conversations.
+  const bindingsWhileMember = (await f.admin('/api/channels/service-bindings')).value.bindings.find(b => b.chat_id === group.id);
+  assert.equal(bindingsWhileMember.conversation_url, `#/conversations/${group.id}`);
+  const outsiderBindings = (await outsider.client('/api/channels/service-bindings')).value.bindings.find(b => b.chat_id === group.id);
+  assert.equal(outsiderBindings.conversation_url, null, 'non-super-admin outside the group gets no dead #/conversations link');
   f.wire.state.members = f.wire.state.members.filter(m => m.member_id !== 'ou_alice');
   const leftEvent = envelope('', { header: { event_type: 'im.chat.member.user.deleted_v1' } });
   leftEvent.event = { chat_id: group.chat_id, users: [{ user_id: { open_id: 'ou_alice' } }] };
@@ -598,6 +633,8 @@ test('group visibility fails closed on missing scope/bot removal, deduplicates c
   assert.equal((await f.admin(`/api/channels/chats/${group.id}/timeline`)).status, 403);
   assert.ok((await f.admin('/api/channels/admin/conversations')).value.conversations.some(c => c.id === group.id));
   assert.equal((await f.admin(`/api/channels/admin/conversations/${group.id}/timeline`)).status, 200);
+  const bindingsAfterLeave = (await f.admin('/api/channels/service-bindings')).value.bindings.find(b => b.chat_id === group.id);
+  assert.equal(bindingsAfterLeave.conversation_url, `#/settings/feishu/conversations/${group.id}`, 'super_admin outside the group routes to global debug page');
 });
 
 

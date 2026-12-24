@@ -20,12 +20,12 @@ import {
   bindingPromptCard, bindingSuccessCard, unlinkedReceiptCard, wrongConnectorCard,
   type BindingCard, type BindingWarning,
 } from './binding-cards.js';
-import { applicationOrganizationsView, applicationTenants, applicationVisible } from './applications.js';
+import { applicationOrganizationsView, applicationTenants, applicationVisible, platformManager } from './applications.js';
 import { FeishuAdapter, type ChannelFetch } from './feishu.js';
 import type { ChannelDelivery, ChannelEvent, StoredMessage } from './types.js';
 import { ChannelLedger, clearConnectorTopicSummaries } from './ledger.js';
 import { ChannelHistorySync } from './history-sync.js';
-import { ChannelEmployees } from './employees.js';
+import { AUDIENCE_FAILURE_BACKOFF_MS, ChannelEmployees } from './employees.js';
 import { bindingScope, ChannelServiceBindings } from './service-bindings.js';
 import { ChannelServiceSessions } from './service-session.js';
 import { ChannelTopicSummarizer } from './topic-summaries.js';
@@ -625,6 +625,57 @@ export class ChannelService {
     const chat = (await channelGet(this.store, 'SELECT * FROM channel_chats WHERE id=?', id));
     if (!chat) return fail(404, 'channel_chat_not_found');
     return chat;
+  }
+  /**
+   * Resolves which console conversation route `actor` can open for `chatId` without hitting 403:
+   * - `'daily'`: `#/conversations/<id>`
+   * - `'admin'`: `#/settings/feishu/conversations/<id>` (super-admin global debug fallback)
+   * - `'none'`: no reachable conversation view for this actor
+   */
+  async conversationLinkTarget(actor: ActorContext, chatId: string, options: { verify?: boolean } = {}): Promise<'daily' | 'admin' | 'none'> {
+    const isPlatform = platformManager(actor);
+    const chat = await channelGet(this.store,
+      `SELECT h.*, c.enabled AS connection_enabled, c.owner_tenant, c.owner_tenants,
+         c.provider AS c_provider, c.app_id AS c_app_id, c.installation_tenant AS c_installation_tenant
+       FROM channel_chats h
+       LEFT JOIN channel_connectors c ON c.id=h.connector_id
+       WHERE h.id=?`,
+      chatId,
+    );
+    if (!chat) return 'none';
+    const activeVisible = chat.state === 'active'
+      && Number(chat.connection_enabled) === 1
+      && chat.c_provider === chat.provider
+      && chat.c_app_id === chat.app_id
+      && chat.c_installation_tenant === chat.installation_tenant
+      && applicationVisible(this.store, actor.principal_id, chat);
+    if (chat.chat_type === 'p2p') {
+      if (activeVisible) {
+        const owner = await channelGet(this.store, 'SELECT actor_id,actor_tenant FROM channel_personal_owners WHERE chat_id=? AND principal_id=?', chat.id, actor.principal_id);
+        if (owner && this.employees.isActivePersonalIdentity(chat, actor.principal_id, { actor_id: String(owner.actor_id), actor_tenant: String(owner.actor_tenant) })) {
+          return 'daily';
+        }
+      }
+      return isPlatform ? 'admin' : 'none';
+    }
+    if (chat.chat_type === 'group') {
+      if (activeVisible && this.employees.hasGroupBindingIdentity(chat, actor.principal_id)) {
+        if (options.verify) {
+          try {
+            await this.employees.verifyForVisibility(String(chat.id), { backoffMs: AUDIENCE_FAILURE_BACKOFF_MS });
+            await this.employees.assertGroupBindingMember(chat, actor.principal_id);
+            return 'daily';
+          } catch {
+            return isPlatform ? 'admin' : 'none';
+          }
+        }
+        const membership = await this.employees.cachedGroupMembership(chat, actor.principal_id);
+        if (membership === 'member') return 'daily';
+        if (membership === 'unknown') return isPlatform ? 'admin' : 'daily';
+      }
+      return isPlatform ? 'admin' : 'none';
+    }
+    return isPlatform ? 'admin' : 'none';
   }
   /** Ledger scopes for assistant execution and tools; console history uses whole-conversation authorization. */
   async visibleScopes(id:string,actor:ActorContext):Promise<string[]>{
@@ -1780,6 +1831,13 @@ export class ChannelService {
       }
       const groupName=String((await chatProfile(this.store,String(chat.id))).display_name||chat.chat_id);
       const detail=rawDetail?publicText(rawDetail,registeredRedactor(this.store)):undefined;
+      let conversationAccess:'daily'|'admin'|'none'='none';
+      try{
+        const ownerActor=resolvePrincipalActor(this.store,target.ownerId,null,undefined,'service');
+        conversationAccess=await this.conversationLinkTarget(ownerActor,String(chat.id),{verify:true});
+      }catch{
+        conversationAccess='none';
+      }
       const alertText=groupMaintainerFailureAlert({
         groupName,
         chatId:String(chat.id),
@@ -1788,6 +1846,7 @@ export class ChannelService {
         detail,
         origin:this.options.origin,
         sourceLabel:meta.label,
+        conversationAccess,
       });
       const key=`group-failure-alert:${chat.id}:${category}:${meta.source}:${meta.sourceId}`;
       await this.post(

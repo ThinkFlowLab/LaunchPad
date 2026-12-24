@@ -942,6 +942,26 @@ export class ChannelServiceBindings {
         github_write: groupRepositoryTier(permissions, ceilings.get(String(p.id))!) })), paused: reach.paused.map(p => p.full_name),
       outside_application: outsideNames, created_at: binding.created_at, updated_at: binding.updated_at };
   }
+  /** Minimal read-only binding summary for non-manager in-group members: exposes only model name/provider, scope and enabled state. */
+  summaryView(binding: Row): Json {
+    const grants = this.grants(binding);
+    const organization = grants.find(g => g.scope === 'tenant');
+    const modelRow = binding.model_id ? modelCatalog(this.store).model(String(binding.model_id)) : undefined;
+    return {
+      id: binding.id,
+      chat_id: binding.chat_id,
+      enabled: !!binding.enabled,
+      model: modelRow ? { provider_name: modelRow.provider_name ?? null, model_name: modelRow.model_name } : null,
+      scope: {
+        kind: binding.scope,
+        organization: organization ? { id: organization.tenant_id, name: tenantName(this.store, String(organization.tenant_id)) } : null,
+        repositories: grants.filter(g => g.scope === 'project').map(g => ({
+          id: g.project_id,
+          full_name: this.store.directory.project(String(g.project_id))?.full_name ?? g.project_id,
+        })),
+      },
+    };
+  }
   async list(actor: ActorContext): Promise<Json> {
     assertCurrent(actor);
     let platform = false; try { authorize(actor, 'platform.manage'); platform = true; } catch (error) { if (!terminal(error)) throw error; }
@@ -991,10 +1011,36 @@ export class ChannelServiceBindings {
       : [];
     const fallbackModel = defaultSharedModel(this.store);
     const defaultModelId = fallbackModel && models.some(m => m.id === fallbackModel) ? fallbackModel : null;
+    const chatIds = [...new Set(bindings.map(b => String(b.chat_id)))];
+    const chatById = new Map((chatIds.length ? await channelAll(this.store,
+      `SELECT h.*, c.enabled AS connection_enabled, c.owner_tenant, c.owner_tenants,
+         c.provider AS c_provider, c.app_id AS c_app_id, c.installation_tenant AS c_installation_tenant
+       FROM channel_chats h
+       LEFT JOIN channel_connectors c ON c.id=h.connector_id
+       WHERE h.id=ANY(?::text[])`,
+      chatIds,
+    ) : []).map(row => [String(row.id), row]));
+    const conversationUrl = async (chatId: string): Promise<string | null> => {
+      const chat = chatById.get(chatId);
+      const activeVisible = !!chat && chat.state === 'active'
+        && Number(chat.connection_enabled) === 1
+        && chat.c_provider === chat.provider
+        && chat.c_app_id === chat.app_id
+        && chat.c_installation_tenant === chat.installation_tenant
+        && applicationVisible(this.store, actor.principal_id, chat);
+      if (activeVisible && this.employees.hasGroupBindingIdentity(chat, actor.principal_id)) {
+        const membership = await this.employees.cachedGroupMembership(chat, actor.principal_id);
+        if (membership === 'member') return '#/conversations/' + chatId;
+        if (membership === 'unknown') return platform ? '#/settings/feishu/conversations/' + chatId : '#/conversations/' + chatId;
+      }
+      return platform ? '#/settings/feishu/conversations/' + chatId : null;
+    };
     return { bindings: await Promise.all(bindings.map(async b => {
       const governs = this.governs(actor, b), canView = platform || !!this.viewable(actor, b), view = await this.view(b);
+      const url = await conversationUrl(String(b.chat_id));
       return { ...view, chat: { ...(view.chat as Json), ...(!canView ? { can_refresh_name: false } : {}) },
         can_manage: governs || b.owner_id === actor.principal_id, can_view: canView,
+        conversation_url: url,
         can_transfer: governs, ...(governs ? { owner_candidates: this.owners(b) } : {}) };
     })),
       models, default_model_id: defaultModelId, default_prompt: defaultGroupAssistantPrompt,

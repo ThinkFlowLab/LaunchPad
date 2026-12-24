@@ -106,4 +106,25 @@ test('only gateway faults read as an unavailable model for management; group ser
     origin: 'https://console.example.test',
   });
   assert.match(cfgAlert, /https:\/\/console\.example\.test\/#\/identity\/feishu\/groups\/chat_123/);
+  const adminFallbackAlert = groupMaintainerFailureAlert({
+    groupName: 'DM开发群',
+    chatId: 'chat_123',
+    code: 'model_http_422',
+    category: 'model_service',
+    origin: 'https://console.example.test',
+    conversationAccess: 'admin',
+  });
+  assert.match(adminFallbackAlert, /https:\/\/console\.example\.test\/#\/settings\/feishu\/conversations\/chat_123/);
+  assert.doesNotMatch(adminFallbackAlert, /\/#\/conversations\/chat_123/);
+  const nonMemberAlert = groupMaintainerFailureAlert({
+    groupName: 'DM开发群',
+    chatId: 'chat_123',
+    code: 'model_http_422',
+    category: 'model_service',
+    origin: 'https://console.example.test',
+    conversationAccess: 'none',
+  });
+  assert.doesNotMatch(nonMemberAlert, /#\/conversations\/chat_123/);
+  assert.doesNotMatch(nonMemberAlert, /#\/settings\/feishu\/conversations\/chat_123/);
+  assert.match(nonMemberAlert, /https:\/\/console\.example\.test\/#\/identity\/feishu\/groups\/chat_123/);
 });

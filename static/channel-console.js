@@ -106,7 +106,11 @@ async function channelBindingOverview(data) {
         const list = element('details', '', 'fold'); list.append(element('summary', t('feishu.groups_summary')));
         for (const b of groups) {
           const row = element('div', '', 'feishu-summary-row'), name = element('strong', channelChatName(b.chat)), rowActions = element('div', '', 'actions');
-          if (b.can_view !== false) rowActions.append(channelLink('#/conversations/' + b.chat_id, t('feishu.view_history'), 'button-link quiet'));
+          const isSuperAdmin = typeof isSuperAdminUser === 'function' ? isSuperAdminUser() : (typeof me === 'object' && me?.role === 'super_admin');
+          const chatUrl = Object.hasOwn(b, 'conversation_url')
+            ? b.conversation_url
+            : (isSuperAdmin ? '#/settings/feishu/conversations/' + b.chat_id : (b.can_view !== false ? '#/conversations/' + b.chat_id : null));
+          if (chatUrl) rowActions.append(channelLink(chatUrl, t('feishu.view_history'), 'button-link quiet'));
           rowActions.append(channelLink('#/identity/feishu/groups/' + b.chat_id, t('feishu.configure'), 'button-link quiet'));
           row.append(name,
             channelProfileDetails(b.chat, () => { name.textContent = channelChatName(b.chat); }),

@@ -142,18 +142,24 @@ export interface GroupMaintainerFailureAlertInput {
   detail?: string | null;
   origin?: string;
   sourceLabel?: string;
+  /** Which conversation view the recipient can open: daily `#/conversations/<id>`, super-admin debug `#/settings/feishu/conversations/<id>`, or none. */
+  conversationAccess?: 'daily' | 'admin' | 'none';
 }
 /** Concise private-chat operational alert sent to a bound group's active maintainer. */
 export function groupMaintainerFailureAlert(input:GroupMaintainerFailureAlertInput):string {
   const {groupName,chatId,code,category,origin,sourceLabel}=input;
+  const conversationAccess=input.conversationAccess??'daily';
   const cleanDetail=typeof input.detail==='string'?input.detail.replace(/\s+/g,' ').trim().slice(0,280):'';
   const summary=cleanDetail||maintainerFailureSummary(code,category);
   const title=sourceLabel?`群聊助手异常告警（${groupName} · ${sourceLabel}）`:`群聊助手异常告警（${groupName}）`;
   const lines=[title,`错误码：${code}`,`原因：${summary}`];
   if(origin){
     const base=origin.replace(/\/+$/,''),encoded=encodeURIComponent(chatId);
-    lines.push(`会话记录：${base}/#/conversations/${encoded}`);
-    if(['model_config','model_auth','channel_config'].includes(category))
+    if(conversationAccess==='daily')
+      lines.push(`会话记录：${base}/#/conversations/${encoded}`);
+    else if(conversationAccess==='admin')
+      lines.push(`会话记录：${base}/#/settings/feishu/conversations/${encoded}`);
+    if(conversationAccess==='none'||['model_config','model_auth','channel_config'].includes(category))
       lines.push(`群配置：${base}/#/identity/feishu/groups/${encoded}`);
   }
   return lines.join('\n');

@@ -69,6 +69,16 @@ export class ChannelEmployees {
     if (!identities.some(i => members.some(m => m.id === i.external_actor && m.tenant === i.external_tenant)))
       fail(403, 'channel_employee_member_required');
   }
+  /** Zero-network check against the cached fresh group member snapshot. */
+  async cachedGroupMembership(chat: Row, principal: string): Promise<'member' | 'non_member' | 'unknown'> {
+    if (chat.chat_type !== 'group' || chat.state !== 'active') return 'non_member';
+    const identities = this.groupBindingIdentities(chat, principal);
+    if (!identities.length) return 'non_member';
+    const row = await channelGet(this.store, 'SELECT members,verified_until FROM channel_audiences WHERE chat_id=?', chat.id);
+    if (!row?.members || Number(row.verified_until) <= Date.now()) return 'unknown';
+    const members = this.store.secrets.open(row.members, 'channel-audience:' + chat.id).members as { id: string; tenant: string }[];
+    return identities.some(i => members.some(m => m.id === i.external_actor && m.tenant === i.external_tenant)) ? 'member' : 'non_member';
+  }
   private async maintainer(grant: Row, chat: Row): Promise<Row> {
     const actor = resolvePrincipalActor(this.store, grant.maintainer_id, null, grant.project_id, 'service');
     authorize(actor, 'config.write', { project_id: grant.project_id });

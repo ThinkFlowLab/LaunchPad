@@ -847,6 +847,12 @@ export class ScheduleService {
       max_script_error_escalations_per_day: parsed.max_script_error_escalations_per_day,
       enabled: row.state === 'active',
     };
+    const conversationTarget = actor ? await this.channels.conversationLinkTarget(actor, String(row.chat_id)) : 'daily';
+    const conversationUrl = conversationTarget === 'daily'
+      ? `#/conversations/${row.chat_id}?section=subscriptions`
+      : conversationTarget === 'admin'
+        ? `#/settings/feishu/conversations/${row.chat_id}?section=subscriptions`
+        : null;
     return {
       id: row.id,
       project_id: project,
@@ -862,7 +868,7 @@ export class ScheduleService {
       projects: projectEntries,
       project_ids: parsed.projects,
       multi_project: parsed.projects.length > 1,
-      conversation_url: `#/conversations/${row.chat_id}?section=subscriptions`,
+      conversation_url: conversationUrl,
       spec,
       revision: Number(row.revision),
       state: row.state,
