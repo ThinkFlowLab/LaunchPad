@@ -7,6 +7,7 @@ import {
   PLATFORM_EVENT_SCHEMA_REGISTRY,
   validateFilterScript,
 } from '../../../../dist/events/index.js';
+import { startScriptClock } from '../../../../dist/events/sandbox-worker.js';
 
 after(async () => {
   await closeEventFilterSandbox();
@@ -116,6 +117,28 @@ test('QuickJS WASM sandbox blocks infinite loops, ReDoS, memory bombs, and deep 
   );
   assert.equal(stackRes.decision, 'error');
   assert.equal(stackRes.error_code, 'memory_limit');
+});
+
+// Older Node.js versions keep the wall time limit.
+const cpuLimit = { skip: !process.threadCpuUsage && 'process.threadCpuUsage needs Node.js 22.19' };
+test('the script time limit counts CPU time, so waiting for a core does not use it up', cpuLimit, () => {
+  // Atomics.wait blocks this thread without using CPU, as a busy machine does to a sandbox worker.
+  const waitWithoutCpu = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+  const waiting = startScriptClock(50);
+  waitWithoutCpu(200);
+  assert.equal(waiting(), false, 'waited 200 ms, used almost no CPU');
+
+  const working = startScriptClock(50);
+  const cpuAtStart = process.threadCpuUsage();
+  let used;
+  do used = process.threadCpuUsage(cpuAtStart);
+  while (used.user + used.system < 60_000);
+  assert.equal(working(), true, 'used 60 ms of CPU');
+
+  const stalled = startScriptClock(50);
+  waitWithoutCpu(1_050);
+  assert.equal(stalled(), true, 'the wall time limit of one second still applies');
 });
 
 test('QuickJS WASM sandbox prevents host escape, freezes inputs, and leaves zero state across executions', async () => {

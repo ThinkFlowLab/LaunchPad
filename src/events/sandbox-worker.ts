@@ -69,6 +69,9 @@ export type SandboxWorkerResponse =
   | SandboxEvaluateResponse
   | SandboxDryRunResponse;
 
+/** Longest wall time of one script run. It stays below the pool's watchdog, which would replace the whole worker. */
+const MAX_SCRIPT_WALL_MS = 1_000;
+
 /**
  * Pure ES2020 helper runtime injected inside each isolated QuickJS context.
  * Zero host bindings, zero I/O, linear-time glob matching (ReDoS-safe).
@@ -273,6 +276,25 @@ function clampTimeout(ms: number): number {
   return Math.max(EVENT_FILTER_LIMITS.min_timeout_ms, Math.min(EVENT_FILTER_LIMITS.max_timeout_ms, Math.round(ms)));
 }
 
+/**
+ * Starts the clock of one script run and returns whether the script has used up its limit. The limit counts the CPU
+ * time of this worker thread: on a busy machine the thread can wait longer for a core than the limit allows, and wall
+ * time would then report a timeout for a script that has hardly run. MAX_SCRIPT_WALL_MS still bounds the wall time.
+ * Node.js before 22.19 cannot measure one thread, so there the limit stays wall time.
+ */
+export function startScriptClock(limitMs: number): () => boolean {
+  const startedAt = performance.now();
+  const cpuAtStart = process.threadCpuUsage?.();
+  return () => {
+    const wallMs = performance.now() - startedAt;
+    // A thread cannot use more CPU time than wall time, so most checks end here without a system call.
+    if (wallMs < limitMs) return false;
+    if (!cpuAtStart || wallMs >= MAX_SCRIPT_WALL_MS) return true;
+    const used = process.threadCpuUsage(cpuAtStart);
+    return (used.user + used.system) / 1000 >= limitMs;
+  };
+}
+
 function parseErrorLocation(stack: string | undefined): { line: number | null; column: number | null } {
   if (!stack) return { line: null, column: null };
   // QuickJS formats stack locations as `at ... (filter.js:3:10)` or `filter.js:3`
@@ -456,14 +478,14 @@ function runSingleInFreshContext(
 ): { valid: boolean; result: EventFilterResult } {
   const startedAt = performance.now();
   const limitMs = clampTimeout(timeoutMs);
-  const deadline = Date.now() + limitMs;
+  const limitReached = startScriptClock(limitMs);
   let timedOut = false;
 
   const runtime = QuickJS.newRuntime();
   runtime.setMemoryLimit(EVENT_FILTER_LIMITS.memory_limit_bytes);
   runtime.setMaxStackSize(EVENT_FILTER_LIMITS.max_stack_bytes);
   runtime.setInterruptHandler(() => {
-    if (Date.now() >= deadline) {
+    if (limitReached()) {
       timedOut = true;
       return true;
     }
