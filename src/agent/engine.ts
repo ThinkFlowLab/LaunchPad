@@ -980,7 +980,10 @@ export class TaskEngine {
         await developmentStopped(this.store, { ...task, input: oldRows(await this.store.pg.sql`SELECT input FROM tasks WHERE id=${id}`)[0]?.input ?? task.input }, redactor.text(String(failure.detail || '')));
       }
       if (counted && current?.claim_token === token && !['cancelled', 'superseded'].includes(String(current.status))) {
-        await recordRetryFailure(this.store, task, { group: 'execution:' + failure.code, occurrence: attemptRun!.id, code: failure.code, detail: redactor.text(String(failure.detail || '')) }, failure instanceof FinalizeFailed ? failure.operation : undefined);
+        // A prepared failure before beginRun has no attempt run yet; hash the claim token so repeated handling of the same
+        // failed claim dedupes without exposing the token, while a started run keeps its trace run id.
+        const occurrence = attemptRun?.id ?? 'claim:' + sha(token);
+        await recordRetryFailure(this.store, task, { group: 'execution:' + failure.code, occurrence, code: failure.code, detail: redactor.text(String(failure.detail || '')) }, failure instanceof FinalizeFailed ? failure.operation : undefined);
       }
       if (
         current?.claim_token === token

@@ -244,6 +244,57 @@ test('manual retries and close webhooks leave the eight-hour cycle',async t=>{
   await h.due();await h.run();assert.equal(copyGet(h.store, 'SELECT status FROM tasks WHERE id=?',h.taskId).status,'cancelled');
 });
 
+// #372: a counted preparation failure can happen before beginRun opens an attempt run. Recording its retry must not
+// dereference a null run and mask the original error; the claim token hash gives a stable, non-secret occurrence.
+test('a counted preparation failure before beginRun keeps the original failure, retry state and dedupes the same claim',async t=>{
+  t.mock.method(console,'error',()=>{});
+  const h=await emptyRepositoryFixture(t),token='fixture-claim-token';
+  await seed(h.store, "UPDATE tasks SET status='running',claim_token=?,phase='prepare',generation=1 WHERE id=?",token,h.taskId);
+  await seed(h.store, "INSERT INTO task_claims VALUES(?, '101', ?, ?)",h.taskId,token,new Date().toISOString());
+  const call=h.engine.manager.call.bind(h.engine.manager);
+  h.engine.manager.call=async(method,path,body)=>{
+    if(method==='GET'&&path==='/v1/projects/101')throw new Error('preparation exploded before beginRun');
+    return call(method,path,body);
+  };
+  await h.engine.run(h.taskId,token);
+  const task=copyGet(h.store, 'SELECT * FROM tasks WHERE id=?',h.taskId);
+  assert.deepEqual([task.status,task.error_code,task.retry_count,task.retry_error_code],['retry_wait','task_runtime_failure',1,'task_runtime_failure']);
+  assert.equal(task.phase,'prepare');
+  assert.equal((await h.store.pg.sql`SELECT 1 FROM task_runs WHERE task_id=${h.taskId}`).length,0,'no attempt run was opened before the failure');
+  const logs=copyAll(h.store, 'SELECT content FROM task_logs WHERE task_id=?',h.taskId).map(row=>JSON.parse(row.content));
+  const fault=logs.find(log=>log.type==='fault');
+  assert.equal(fault?.code,'task_runtime_failure');assert.match(fault?.detail||'',/preparation exploded before beginRun/);
+  assert.ok(!logs.some(log=>/Cannot read properties of null|attemptRun/.test(String(log.message||log.detail||''))),'the null attempt run must not mask the failure');
+  const occurrence='claim:'+sha(token),[retry]=await h.store.pg.sql`SELECT data,run_id FROM task_history WHERE task_id=${h.taskId} AND type='retry_failure'`;
+  const failure=JSON.parse(retry.data);
+  assert.deepEqual([failure.occurrence,failure.code,failure.count],[occurrence,'task_runtime_failure',1]);
+  assert.match(failure.detail,/preparation exploded before beginRun/);
+  assert.equal(retry.run_id,null);assert.ok(!retry.data.includes(token),'the raw claim token is not written to task history');
+  // Handling the same failed claim again records the same occurrence and leaves a single counted retry failure.
+  await h.engine.run(h.taskId,token);
+  const rows=await h.store.pg.sql`SELECT data FROM task_history WHERE task_id=${h.taskId} AND type='retry_failure'`;
+  assert.equal(rows.length,1);assert.equal(JSON.parse(rows[0].data).count,1);
+  assert.equal((await h.store.pg.sql`SELECT 1 FROM task_runs WHERE task_id=${h.taskId}`).length,0);
+});
+
+test('a counted failure after beginRun keeps the attempt run id as its retry occurrence and trace association',async t=>{
+  t.mock.method(console,'error',()=>{});
+  const h=await emptyRepositoryFixture(t);h.setBranch('ready');
+  const call=h.engine.manager.call.bind(h.engine.manager);
+  h.engine.manager.call=async(method,path,body)=>{
+    if(method==='GET'&&path==='/v1/projects/101')throw new Error('preparation exploded after beginRun');
+    return call(method,path,body);
+  };
+  const task=await h.run();
+  assert.deepEqual([task.status,task.error_code,task.retry_count],['retry_wait','task_runtime_failure',1]);
+  const runs=await h.store.pg.sql`SELECT id,status FROM task_runs WHERE task_id=${h.taskId} AND kind='attempt'`;
+  assert.equal(runs.length,1);
+  const [retry]=await h.store.pg.sql`SELECT data,run_id FROM task_history WHERE task_id=${h.taskId} AND type='retry_failure'`;
+  const failure=JSON.parse(retry.data);
+  assert.equal(String(retry.run_id),String(runs[0].id));
+  assert.equal(failure.occurrence,runs[0].id);assert.match(failure.detail,/preparation exploded after beginRun/);
+});
+
 test('an unexpected error retries on its own after 5 s, 15 s, 45 s and 135 s, then every eight hours',async t=>{
   // Before, any error that was not a known task stop ended the task as failed until someone pressed 重试.
   const h=await emptyRepositoryFixture(t);h.setBranch('ready');t.mock.method(console,'error',()=>{});
