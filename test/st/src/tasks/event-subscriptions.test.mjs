@@ -1068,18 +1068,18 @@ test('migration 0087 retires legacy non-terminal subscription.check rows smoothl
 
   // 1) Seed legacy non-terminal subscription.check rows (pending, dispatching, failed), a normal pending event,
   //    and an active task subscription to verify upgrade safety.
-  await seed(
-    f.h.store,
-    `INSERT INTO tasks(id,repository_id,kind,status,summary,input,created_at,updated_at)
-     VALUES('t-mig-active','101','task.request','waiting_event','Active pre-upgrade wait','{}',?,?)`,
-    nowIso, nowIso,
-  );
-  await executeTaskSubscriptionTool(
-    f.h.store,
-    copyGet(f.h.store, "SELECT * FROM tasks WHERE id='t-mig-active'"),
-    'subscribe_event',
-    { events: ['workflow_run'], run_id: 7777, timeout_seconds: 1800, release_slot: false, note: 'pre-upgrade wait' },
-  );
+  // Recovery may run at any time. Never publish a waiting task without its active subscription.
+  await f.h.store.pg.transaction(async tx => {
+    const [task] = await tx`
+      INSERT INTO tasks(id,repository_id,kind,status,summary,input,created_at,updated_at)
+      VALUES('t-mig-active','101','task.request','waiting_event','Active pre-upgrade wait','{}',${nowIso},${nowIso})
+      RETURNING *`;
+    const wait = await executeTaskSubscriptionTool(f.h.store, task, 'subscribe_event', {
+      events: ['workflow_run'], run_id: 7777, timeout_seconds: 1800, release_slot: false, note: 'pre-upgrade wait',
+    });
+    assert.equal(wait.subscribed, true);
+  });
+  assert.deepEqual(await resumeExpiredEventSubscriptions(f.h.store, () => false, nowMs), []);
   await sql`
     INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,thread_key,state,lease,lease_owner,lease_until,next_run_at,error,created_at)
     VALUES
