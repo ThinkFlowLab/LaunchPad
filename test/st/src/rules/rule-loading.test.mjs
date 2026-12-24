@@ -58,7 +58,13 @@ async function repositoryFixture(t,{stopModel=false}={}){
     if(type==='workspace_agent_poll')return{ok:true,result:{state:'completed',result:{submitted:true,submission_name:'post_review',submission:{summary:'Reviewed.',findings:[],recommendation:'comment'}}}};
     return{ok:true,result:{}};
   }};
-  const h=await harness(undefined,manager,store=>({engine:engine=new TaskEngine(store,manager,githubUrl, undefined, acceptanceFixture)})),{admin}=await setup(h),a=await account(admin);await repository(admin,a.id,'101');
+  // Register the cleanup before the harness is created: when a later step fails (for example when no database is
+  // available) this server must not stay listening, or the set waits for its set timeout instead of failing.
+  const closeServer=()=>new Promise(resolve=>{server.close(()=>resolve());server.closeAllConnections();});
+  let h;
+  t.after(async()=>{try{if(engine)await engine.close();if(h)await h.stop();}finally{await closeServer();if(h)rmSync(h.directory,{recursive:true,force:true});}});
+  h=await harness(undefined,manager,store=>({engine:engine=new TaskEngine(store,manager,githubUrl, undefined, acceptanceFixture)}));
+  const {admin}=await setup(h),a=await account(admin);await repository(admin,a.id,'101');
   const model=(await admin('/api/models','POST',{repository_id:'101',api_url:'https://model.invalid/v1',api_key:'fixture-key',model_name:'fixture-model'})).value.model;
   await admin('/api/repositories/101/policy','PATCH',{review_enabled:true,development_enabled:true,model_id:model.id});
   Object.assign(fixture,{...h,admin,account:a,
@@ -67,7 +73,6 @@ async function repositoryFixture(t,{stopModel=false}={}){
     async run(taskId){await seed(h.store, "UPDATE tasks SET next_run_at=? WHERE id<>? AND status IN ('retry_wait','waiting_configuration','waiting_environment','waiting_pr_head')",Date.now()+3600_000,taskId);
       await seed(h.store, 'UPDATE tasks SET next_run_at=0 WHERE id=?',taskId);await pinLegacyTaskConfiguration(h.store);await engine.tick();await Promise.all(engine.active.values());return copyGet(h.store, 'SELECT * FROM tasks WHERE id=?',taskId);},
     logs:taskId=>copyAll(h.store, 'SELECT content FROM task_logs WHERE task_id=? ORDER BY rowid',taskId).map(row=>JSON.parse(row.content))});
-  t.after(async()=>{await engine.close();await h.stop();await new Promise(resolve=>server.close(resolve));rmSync(h.directory,{recursive:true,force:true});});
   return fixture;
 }
 

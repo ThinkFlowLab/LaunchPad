@@ -257,26 +257,32 @@ async function createPatrolFixture(t, { accountType = 'github_app', initialPermi
   await once(modelServer, 'listening');
   const modelUrl = `http://127.0.0.1:${modelServer.address().port}/v1`;
 
-  const workDir = mkdtempSync(join(tmpdir(), 'bot-pr-patrol-'));
-  const localManager = new LocalManager('101', workDir);
-
-  let engine;
+  let workDir, localManager, engine, h;
+  // Register the cleanup before anything else can fail: when a later step fails (for example when no database is
+  // available, or when the local manager rejects the project root) the servers above must not stay listening, or
+  // the set waits for its set timeout instead of failing. The servers are closed in a finally block, so they are
+  // released even if an earlier step throws.
+  t.after(async () => {
+    try {
+      setBotPatrolConfigForTest(null);
+      setBotWakeRecheckDelaysForTest(null);
+      configureDispatch(null);
+      if (engine) await engine.close();
+      if (localManager) await localManager.recover();
+      if (h) await h.stop();
+    } finally {
+      await new Promise(r => { modelServer.close(r); modelServer.closeAllConnections(); });
+      await new Promise(r => { ghServer.close(r); ghServer.closeAllConnections(); });
+      await new Promise(r => { feishuSpy.close(r); feishuSpy.closeAllConnections(); });
+      if (workDir) rmSync(workDir, { recursive: true, force: true });
+    }
+  });
+  workDir = mkdtempSync(join(tmpdir(), 'bot-pr-patrol-'));
+  localManager = new LocalManager('101', workDir);
   configureDispatch(null);
-  const h = await harness(undefined, localManager, store => {
+  h = await harness(undefined, localManager, store => {
     engine = new TaskEngine(store, localManager, githubUrl);
     return { engine, githubUrl };
-  });
-  t.after(async () => {
-    setBotPatrolConfigForTest(null);
-    setBotWakeRecheckDelaysForTest(null);
-    configureDispatch(null);
-    await engine.close();
-    await localManager.recover();
-    await h.stop();
-    await new Promise(r => { modelServer.close(r); modelServer.closeAllConnections(); });
-    await new Promise(r => { ghServer.close(r); ghServer.closeAllConnections(); });
-    await new Promise(r => { feishuSpy.close(r); feishuSpy.closeAllConnections(); });
-    rmSync(workDir, { recursive: true, force: true });
   });
 
   const { admin } = await setup(h);

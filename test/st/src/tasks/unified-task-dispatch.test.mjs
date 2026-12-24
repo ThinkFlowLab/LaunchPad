@@ -410,18 +410,25 @@ test('#1122 GitHub PR webhook & Feishu review/test requests run unified task.req
   modelServer.listen(0, '127.0.0.1');
   await once(modelServer, 'listening');
 
-  const h = await harness(undefined, computer);
-  const engine = new TaskEngine(h.store, computer, ghUrl);
-  const dispatcher = new Dispatcher(h.store);
+  // Register the cleanup before the harness is created: when a later step fails (for example when no database is
+  // available) the servers above must not stay listening, or the set waits for its set timeout instead of
+  // failing. The servers are closed in a finally block, so they are released even if an earlier step throws.
+  let h, engine, dispatcher;
   t.after(async () => {
-    await dispatcher.close();
-    await engine.close();
-    await computer.recover();
-    await h.stop();
-    await new Promise(r => { modelServer.close(r); modelServer.closeAllConnections(); });
-    await new Promise(r => { ghFixture.server.close(r); ghFixture.server.closeAllConnections(); });
-    rmSync(root, { recursive: true, force: true });
+    try {
+      if (dispatcher) await dispatcher.close();
+      if (engine) await engine.close();
+      await computer.recover();
+      if (h) await h.stop();
+    } finally {
+      await new Promise(r => { modelServer.close(r); modelServer.closeAllConnections(); });
+      await new Promise(r => { ghFixture.server.close(r); ghFixture.server.closeAllConnections(); });
+      rmSync(root, { recursive: true, force: true });
+    }
   });
+  h = await harness(undefined, computer);
+  engine = new TaskEngine(h.store, computer, ghUrl);
+  dispatcher = new Dispatcher(h.store);
 
   const { admin } = await setup(h);
   const appAcct = (await admin('/api/accounts', 'POST', {
@@ -741,16 +748,23 @@ test('#1122 Issue-targeted dev revision reads existing open bot PR head under st
   modelServer.listen(0, '127.0.0.1');
   await once(modelServer, 'listening');
 
-  const h = await harness(undefined, computer);
-  const engine = new TaskEngine(h.store, computer, ghUrl);
+  // Register the cleanup before the harness is created: when a later step fails (for example when no database is
+  // available) the servers above must not stay listening, or the set waits for its set timeout instead of
+  // failing. The servers are closed in a finally block, so they are released even if an earlier step throws.
+  let h, engine;
   t.after(async () => {
-    await engine.close();
-    await computer.recover();
-    await h.stop();
-    await new Promise(r => { modelServer.close(r); modelServer.closeAllConnections(); });
-    await new Promise(r => { ghFixture.server.close(r); ghFixture.server.closeAllConnections(); });
-    rmSync(root, { recursive: true, force: true });
+    try {
+      if (engine) await engine.close();
+      await computer.recover();
+      if (h) await h.stop();
+    } finally {
+      await new Promise(r => { modelServer.close(r); modelServer.closeAllConnections(); });
+      await new Promise(r => { ghFixture.server.close(r); ghFixture.server.closeAllConnections(); });
+      rmSync(root, { recursive: true, force: true });
+    }
   });
+  h = await harness(undefined, computer);
+  engine = new TaskEngine(h.store, computer, ghUrl);
 
   const { admin } = await setup(h);
   const appAcct = (await admin('/api/accounts', 'POST', {
@@ -972,16 +986,23 @@ test('#1261 single-role observer records role_candidate and completes rework aft
   await once(modelServer, 'listening');
   const modelUrl = `http://127.0.0.1:${modelServer.address().port}/v1`;
 
-  const h = await harness(undefined, computer);
-  const engine = new TaskEngine(h.store, computer, ghUrl);
+  // Register the cleanup before the harness is created: when a later step fails (for example when no database is
+  // available) the servers above must not stay listening, or the set waits for its set timeout instead of
+  // failing. The servers are closed in a finally block, so they are released even if an earlier step throws.
+  let h, engine;
   t.after(async () => {
-    await engine.close();
-    await computer.recover();
-    await h.stop();
-    await new Promise(r => { modelServer.close(r); modelServer.closeAllConnections(); });
-    await new Promise(r => { ghFixture.server.close(r); ghFixture.server.closeAllConnections(); });
-    rmSync(root, { recursive: true, force: true });
+    try {
+      if (engine) await engine.close();
+      await computer.recover();
+      if (h) await h.stop();
+    } finally {
+      await new Promise(r => { modelServer.close(r); modelServer.closeAllConnections(); });
+      await new Promise(r => { ghFixture.server.close(r); ghFixture.server.closeAllConnections(); });
+      rmSync(root, { recursive: true, force: true });
+    }
   });
+  h = await harness(undefined, computer);
+  engine = new TaskEngine(h.store, computer, ghUrl);
 
   const { admin } = await setup(h);
   const acct = await account(admin);

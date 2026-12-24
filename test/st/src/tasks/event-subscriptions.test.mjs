@@ -126,23 +126,29 @@ async function createSubscriptionFixture(t, modelHandler) {
   await once(server, 'listening');
   const apiUrl = `http://127.0.0.1:${server.address().port}`;
 
-  const workspaceRoot = mkdtempSync(join(tmpdir(), 'sub-ws-'));
-  const localManager = new LocalManager('101', workspaceRoot);
+  let workspaceRoot, localManager, engine, h;
+  // Register the cleanup before anything else can fail: when a later step fails (for example when no database is
+  // available, or when the local manager rejects the project root) the server above must not stay listening, or
+  // the set waits for its set timeout instead of failing. The server is closed in a finally block, so it is
+  // released even if an earlier step throws.
+  t.after(async () => {
+    try {
+      if (engine) await engine.close();
+      if (localManager) await localManager.recover();
+      if (h) await h.stop();
+    } finally {
+      await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
+      if (h) rmSync(h.directory, { recursive: true, force: true });
+      if (workspaceRoot) rmSync(workspaceRoot, { recursive: true, force: true });
+    }
+  });
+  workspaceRoot = mkdtempSync(join(tmpdir(), 'sub-ws-'));
+  localManager = new LocalManager('101', workspaceRoot);
   await localManager.call('PUT', '/v1/projects/101');
-  let engine;
-  const h = await harness(undefined, localManager, store => ({
+  h = await harness(undefined, localManager, store => ({
     githubUrl: apiUrl,
     engine: engine = new TaskEngine(store, localManager, apiUrl, undefined, acceptanceFixture),
   }));
-
-  t.after(async () => {
-    await engine.close();
-    await localManager.recover();
-    await h.stop();
-    await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
-    rmSync(h.directory, { recursive: true, force: true });
-    rmSync(workspaceRoot, { recursive: true, force: true });
-  });
 
   const { admin } = await setup(h);
   const acc = await account(admin, { name: 'app-1168', type: 'github_app', app_id: '77', private_key: privateKey, token: undefined });

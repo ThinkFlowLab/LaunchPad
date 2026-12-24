@@ -360,22 +360,29 @@ test('#1171 Pi role auto-mounts whole .agents/skills/ directory with companion f
   await once(modelServer, 'listening');
 
   let engine;
-  const h = await harness(undefined, computer, store => ({
+  // Register the cleanup before the harness is created: when a later step fails (for example when no database is
+  // available) the servers above must not stay listening, or the set waits for its set timeout instead of
+  // failing. The servers are closed in a finally block, so they are released even if an earlier step throws.
+  let h;
+  t.after(async () => {
+    try {
+      if (engine) await engine.close();
+      await computer.recover();
+      if (h) await h.stop();
+    } finally {
+      modelServer.closeAllConnections();
+      await new Promise(r => modelServer.close(r));
+      ghFixture.server.closeAllConnections();
+      await new Promise(r => ghFixture.server.close(r));
+      rmSync(root, { recursive: true, force: true });
+      if (h) rmSync(h.directory, { recursive: true, force: true });
+    }
+  });
+  h = await harness(undefined, computer, store => ({
     engine: (engine = new TaskEngine(store, computer, ghUrl)),
     // The mock checks native skill mounts on task turns. Consolidation uses the same model without those mounts.
     consolidation: { automatic: false },
   }));
-  t.after(async () => {
-    await engine.close();
-    await computer.recover();
-    await h.stop();
-    modelServer.closeAllConnections();
-    await new Promise(r => modelServer.close(r));
-    ghFixture.server.closeAllConnections();
-    await new Promise(r => ghFixture.server.close(r));
-    rmSync(root, { recursive: true, force: true });
-    rmSync(h.directory, { recursive: true, force: true });
-  });
 
   const { admin } = await setup(h);
   const acc = await account(admin, { type: 'github_app', token: undefined, app_id: '77', private_key: ghFixture.privateKey });
@@ -604,18 +611,25 @@ test('#1171 untrusted PR/branch/commit targets never load untrusted skills; in-p
   await once(modelServer, 'listening');
 
   let engine;
-  const h = await harness(undefined, computer, store => ({ engine: (engine = new TaskEngine(store, computer, ghUrl)) }));
+  // Register the cleanup before the harness is created: when a later step fails (for example when no database is
+  // available) the servers above must not stay listening, or the set waits for its set timeout instead of
+  // failing. The servers are closed in a finally block, so they are released even if an earlier step throws.
+  let h;
   t.after(async () => {
-    await engine.close();
-    await computer.recover();
-    await h.stop();
-    modelServer.closeAllConnections();
-    await new Promise(r => modelServer.close(r));
-    ghFixture.server.closeAllConnections();
-    await new Promise(r => ghFixture.server.close(r));
-    rmSync(root, { recursive: true, force: true });
-    rmSync(h.directory, { recursive: true, force: true });
+    try {
+      if (engine) await engine.close();
+      await computer.recover();
+      if (h) await h.stop();
+    } finally {
+      modelServer.closeAllConnections();
+      await new Promise(r => modelServer.close(r));
+      ghFixture.server.closeAllConnections();
+      await new Promise(r => ghFixture.server.close(r));
+      rmSync(root, { recursive: true, force: true });
+      if (h) rmSync(h.directory, { recursive: true, force: true });
+    }
   });
+  h = await harness(undefined, computer, store => ({ engine: (engine = new TaskEngine(store, computer, ghUrl)) }));
 
   const { admin } = await setup(h);
   const acc = await account(admin, { type: 'github_app', token: undefined, app_id: '77', private_key: ghFixture.privateKey });

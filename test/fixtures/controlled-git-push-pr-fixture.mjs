@@ -252,16 +252,19 @@ export async function createRealGitHubFixture(t, { app = false, installationPerm
   api.listen(0, '127.0.0.1');
   await once(api, 'listening');
 
-  const store = await fixtureStore(join(root, 'control.sqlite'), randomBytes(32), { readWorkers: 0 });
-  const computer = new LocalManager('101', join(root, 'computer'));
-  const gitCache = new GitCache(join(root, 'cache'));
-
+  // Register the cleanup before the store is opened: when a later step fails (for example when no database is
+  // available) this server must not stay listening, or the set waits for its set timeout instead of failing.
+  let store, computer;
   t.after(async () => {
-    await computer.recover().catch(() => {});
+    if (computer) await computer.recover().catch(() => {});
     await new Promise(r => { api.close(r); api.closeAllConnections(); });
-    await store.closeAsync();
+    if (store) await store.closeAsync();
     rmSync(root, { recursive: true, force: true });
   });
+
+  store = await fixtureStore(join(root, 'control.sqlite'), randomBytes(32), { readWorkers: 0 });
+  computer = new LocalManager('101', join(root, 'computer'));
+  const gitCache = new GitCache(join(root, 'cache'));
 
   const apiUrl = `http://127.0.0.1:${api.address().port}`;
   if (app) {

@@ -42,6 +42,13 @@ export async function emptyRepositoryFixture(t,options={}){
     }
     return send({},404);
   });server.listen(0,'127.0.0.1');await once(server,'listening');
+  // A failure after this point (for example when no database is available) must not leave this server listening:
+  // a listening server keeps the test process alive, so the set waits for its set timeout instead of failing.
+  // The engine and the harness are released too when they already exist, and the server is closed in a finally
+  // block so it is released even if releasing them throws.
+  const closeServer=()=>new Promise(resolve=>{server.close(()=>resolve());server.closeAllConnections();});
+  let h,ready=false;
+  if(t)t.after(async()=>{if(ready)return;try{if(engine)await engine.close().catch(()=>{});if(h)await h.stop().catch(()=>{});}finally{await closeServer();if(h)rmSync(h.directory,{recursive:true,force:true});}});
   const githubUrl='http://127.0.0.1:'+server.address().port;
   const configChunks=new Map(),configs=new Map();
   const isRetryWs=ws=>Boolean(configs.get(ws)?.tools?.some(t=>t.function.name==='submit_retry_decision'));
@@ -92,7 +99,8 @@ export async function emptyRepositoryFixture(t,options={}){
     }
     return {repository_id:'101',state:'ready',generation,desired:'ready',revision:1};
   }};
-  const h=await harness(undefined,manager,store=>({engine:engine=new TaskEngine(store,manager,githubUrl, undefined, options.evaluate??acceptanceFixture)})),{admin,password}=await setup(h),a=await account(admin);await repository(admin,a.id,'101');
+  h=await harness(undefined,manager,store=>({engine:engine=new TaskEngine(store,manager,githubUrl, undefined, options.evaluate??acceptanceFixture)}));
+  const {admin,password}=await setup(h),a=await account(admin);await repository(admin,a.id,'101');
   const model=(await admin('/api/models','POST',{repository_id:'101',api_url:options.modelUrl??githubUrl+'/v1',api_key:'fixture-key',model_name:'fixture-model'})).value.model;
   await admin('/api/repositories/101/policy','PATCH',{review_enabled:true,model_id:options.modelConfigured===false?null:model.id});
   await h.hook(a.path,a.secret,'first-issue',{repository:{id:101},action:'opened',issue:{number:1,title:'First issue',body:'Please review this project.'}});
@@ -109,6 +117,6 @@ export async function emptyRepositoryFixture(t,options={}){
     setGeneration(value){generation=value;},
     async run(){await pinLegacyTaskConfiguration(h.store);await engine.tick();await Promise.all(engine.active.values());return copyGet(h.store, 'SELECT * FROM tasks WHERE id=?',taskId);},
     async due(){await seed(h.store, 'UPDATE tasks SET next_run_at=0 WHERE id=?',taskId);},
-    async close(){await engine.close();await h.stop();await new Promise(resolve=>server.close(resolve));rmSync(h.directory,{recursive:true,force:true});}};
-  if(t)t.after(()=>result.close());return result;
+    async close(){await engine.close();await h.stop();await closeServer();rmSync(h.directory,{recursive:true,force:true});}};
+  ready=true;if(t)t.after(()=>result.close());return result;
 }

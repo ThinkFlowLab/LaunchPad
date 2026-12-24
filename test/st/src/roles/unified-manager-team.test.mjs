@@ -63,6 +63,11 @@ async function teamFixture(t, handler, { writes = [], ceiling = 'develop' } = {}
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const url = 'http://127.0.0.1:' + server.address().port + '/v1';
+  // Register the cleanup before anything else can fail: when a later step fails (for example when no database is
+  // available, or when one of the seeds below throws) this server must not stay listening, or the set waits for its
+  // set timeout instead of failing. The server is closed in a finally block, so it is released even if closing the
+  // store throws.
+  t.after(() => new Promise(resolve => { try { s.close(); } finally { server.close(resolve); server.closeAllConnections(); } }));
   await seed(s,
     'INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)',
     'm', 'r', url, 'fixture-model', s.secrets.seal({ value: 'fixture-key' }, 'model:m'), 'now',
@@ -71,7 +76,6 @@ async function teamFixture(t, handler, { writes = [], ceiling = 'develop' } = {}
   await seedRoleHead(s, 'r', { enabled: true, harnesses: scriptedHarnesses(), roles: [] });
   const task = copyGet(s, "SELECT * FROM tasks WHERE id='t'");
   await setGrant(s, task, writes, 'role:manager', 'fixture grant');
-  t.after(() => new Promise(resolve => { s.close(); server.close(resolve); server.closeAllConnections(); }));
   return { s, task, records, requests };
 }
 
@@ -400,7 +404,22 @@ async function reviewEndpointE2EFixture(t, modelHandler) {
   const modelUrl = `http://127.0.0.1:${modelServer.address().port}/v1`;
 
   let engine;
-  const h = await harness(undefined, computer, store => ({ engine: engine = new TaskEngine(store, computer, ghUrl) }));
+  // Register the cleanup before the harness is created: when a later step fails (for example when no database is
+  // available) the servers above must not stay listening, or the set waits for its set timeout instead of
+  // failing. The servers are closed in a finally block, so they are released even if an earlier step throws.
+  let h;
+  t.after(async () => {
+    try {
+      if (engine) await engine.close();
+      await computer.recover();
+      if (h) await h.stop();
+    } finally {
+      await new Promise(r => { modelServer.close(r); modelServer.closeAllConnections(); });
+      await new Promise(r => { ghServer.close(r); ghServer.closeAllConnections(); });
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+  h = await harness(undefined, computer, store => ({ engine: engine = new TaskEngine(store, computer, ghUrl) }));
   const { admin } = await setup(h), a = await account(admin);
   await repository(admin, a.id, '101');
   await computer.call('PUT', '/v1/projects/101');
@@ -415,14 +434,6 @@ async function reviewEndpointE2EFixture(t, modelHandler) {
   );
   await new TaskRecords(h.store).contract(taskId, contract);
   await setGrant(h.store, copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', taskId), ['review'], 'role:manager', 'Allow PR review');
-  t.after(async () => {
-    await engine.close();
-    await computer.recover();
-    await h.stop();
-    await new Promise(r => { modelServer.close(r); modelServer.closeAllConnections(); });
-    await new Promise(r => { ghServer.close(r); ghServer.closeAllConnections(); });
-    rmSync(root, { recursive: true, force: true });
-  });
   return {
     h, engine, taskId, postedComments,
     async run() {
