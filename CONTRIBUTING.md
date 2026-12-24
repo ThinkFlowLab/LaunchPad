@@ -4,7 +4,7 @@
 
 ## 前置要求
 
-- **Node.js 22.13+** 与 `npm`（项目使用 Node 内置 `node:sqlite` 与 `node:test`）
+- **Node.js 22.13+** 与 `npm`（项目使用 Node 内置 `node:test`；`node:sqlite` 只在 `src/db/import/` 一次性导入旧 SQLite 库时使用）
 - **Docker Engine** 与 **Docker Compose v2**（运行容器集成验收或本地源码部署时需要）
 - **Playwright Chromium**（运行浏览器 E2E 测试时需要：`npx playwright install chromium --only-shell`）
 
@@ -75,7 +75,7 @@ npm run test:e2e
 全部测试集中在 `test/` 下：
 
 - `test/ut/`：单元测试，目录结构与源码对应；纯前端文案、错误码格式化、分页与轮询状态机应优先放在 `test/ut/static/`（通过 `loadConsole` 在毫秒级完成覆盖）。
-- `test/st/`：进程内服务集成测试（启动真实 SQLite 或 PostgreSQL 测试库、本地 HTTP 服务与本地夹具）。
+- `test/st/`：进程内服务集成测试（启动真实 PostgreSQL 测试库、导入测试另建旧 SQLite 文件作导入源、本地 HTTP 服务与本地夹具）。
 - `test/e2e/`：Playwright 浏览器端到端测试（配置见 `test/e2e/playwright.config.mjs`），聚焦**用户视角的完整主流程与真实浏览器布局/交互**，避免重复覆盖已在 `test/ut/static/` 测过的纯文案或错误码矩阵。
 - `test/docker/`：真实 Docker 容器与 Compose 系统测试（`npm run test:docker`、`test:agent`、`test:external:docker`、`test:assistant:docker`、`test:deploy:docker`、`test:commands:docker`）。
 - `test/live/`：需要真实外部服务或本机 CLI 的实况/探针测试（`*.live.test.mjs`），不包含在 `npm test` 中。
@@ -83,7 +83,7 @@ npm run test:e2e
 
 编写测试须遵守：
 
-1. **资源隔离**：临时目录与 SQLite 放在 `mkdtempSync(join(tmpdir(), '<prefix>-'))` 并在 `t.after` 中清理；HTTP 服务一律监听 `127.0.0.1` 随机端口（`listen(0, '127.0.0.1')`）；使用本机 runner 工作区时用 `randomWorkspaceId()` 生成唯一 ID。
+1. **资源隔离**：临时目录与 Store 的文件路径（`openStore(path, key)` 的 `path`，轨迹、Blob 等目录落在它旁边）放在 `mkdtempSync(join(tmpdir(), '<prefix>-'))` 并在 `t.after` 中清理；HTTP 服务一律监听 `127.0.0.1` 随机端口（`listen(0, '127.0.0.1')`）；使用本机 runner 工作区时用 `randomWorkspaceId()` 生成唯一 ID。
 2. **禁止访问外网**：`npm test` 经 `test/framework/test-network-guard.mjs` 阻止任何非回环网络连接；涉及真实外网的测试只能放进 `test/live/`。
 3. **测试纳入 CI**：新增测试必须能被 `test/framework/test-sets.mjs` 或 `test/e2e/playwright.config.mjs` 自动发现；`npm run check` 会对 `manager/`、`runner/`、`static/`、`test/` 等目录的 JS/MJS 做语法检查。
    - 用墙钟耗时断言性能预算，且已证实同一分片内其他集会干扰计时时，在文件头写明 `// test-set-exclusive: <原因>`。该集会在所属分片内单独跑完，再启动普通测试集。普通慢测试仍并行执行。

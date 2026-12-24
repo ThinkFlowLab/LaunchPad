@@ -575,8 +575,9 @@ export async function executeTaskWorkflowDispatch(opts: ExecuteTaskWorkflowDispa
   // with one key, or for the last unit of the budget, never both dispatch. GitHub is called after the commit.
   const claim: { existing?: OldRow; used: number; dispatchId?: string } = await store.pg.transaction(async sql => {
     await sql`SELECT pg_advisory_xact_lock(hashtextextended(${'bot_workflow_dispatches:task:' + taskId}, 0))`;
-    // At most one row of a key is not failed (a call adds one only after the last one failed), and it is the newest one,
-    // which SQLite found by rowid.
+    // At most one row of a key is not failed (a call adds one only after the last one failed), and it is the newest one.
+    // A row that is not failed sorts first whatever its timestamp, so a tie on dispatched_at_ms only picks among failed
+    // rows and never changes what the caller sees.
     const existing = await db.get(
       "SELECT * FROM bot_workflow_dispatches WHERE task_id=? AND dispatch_key=? ORDER BY state = 'failed', dispatched_at_ms DESC LIMIT 1",
       taskId,

@@ -6,7 +6,7 @@
 
 launchpad 是一个基于 **Node.js 22.13+ / TypeScript** 的多账号 GitHub 自动化与 AI 协作平台，由控制面（`src/`、`static/`）、Docker 管理器（`manager/`）、容器内执行器（`runner/`）、入口网关（`webhook/`、`tunnel/`）与公开看板（`public-board/`）组成。
 
-- 控制面负责认证授权、GitHub/飞书事件接入、对象 Manager 分派、通用任务引擎、模型网关、管理助手、定时调度与持久化存储（SQLite + 轨迹文件）。
+- 控制面负责认证授权、GitHub/飞书事件接入、对象 Manager 分派、通用任务引擎、模型网关、管理助手、定时调度与持久化存储（PostgreSQL + 轨迹文件）。
 - 每个启用的仓库拥有一台独立的长期 Docker 项目电脑；管理助手与飞书群聊助手使用按归属隔离的短时助手电脑。
 
 ## 关键代码目录
@@ -16,7 +16,7 @@ launchpad 是一个基于 **Node.js 22.13+ / TypeScript** 的多账号 GitHub �
 - `src/dispatch/`、`src/tasks/`、`src/review/`、`src/actions/`、`src/releases/`：单对象持久 Manager 线程、通用任务引擎（`task.request`）、检视与开发交付、Actions 失败排查、手动发版本。
 - `src/agent/`、`src/roles/`、`src/harness/`、`src/github/`：共享 Agent 运行时、`bot.role-run/1` 协议、多后端 Harness（`pi`、`claude_code`、`codex`）、受控 `github_write` 与只读探索。
 - `src/management/`、`src/service-roles/`、`src/channels/`、`src/schedules/`：统一管理服务、服务角色、飞书应用连接与本地消息账本、持久化定时与通知订阅。
-- `src/storage/`、`src/memory/`、`src/projects/`、`src/external/`、`src/public-board/`：SQLite/轨迹/Blob 存储、项目知识、项目电脑网关、外部执行端与公开看板托管。
+- `src/storage/`、`src/memory/`、`src/projects/`、`src/external/`、`src/public-board/`：PostgreSQL/轨迹/Blob 存储、项目知识、项目电脑网关、外部执行端与公开看板托管。
 - `manager/`、`runner/`、`docker/`：受管 Docker 生命周期、容器内命令/文件/MCP/模型中转协议、四镜像构建与 Compose 编排。
 - `static/`：原生 ESM 控制台前端（公共设计令牌统一声明在 `static/shell.css`）。
 
@@ -40,7 +40,7 @@ launchpad 是一个基于 **Node.js 22.13+ / TypeScript** 的多账号 GitHub �
    - 只提交产品代码、长期测试和稳定文档。严禁将单次验收报告、对比截图（如 `docs/verification/`）或一次性取证脚本提交到分支历史中。
 6. **测试分层与防腐化约束**（详见 `docs/design/testing-architecture.md` 与 `CONTRIBUTING.md`）：
    - `test/e2e/` 聚焦用户视角的完整主流程与真实浏览器布局/交互，不得把已在 `test/ut/static/` 覆盖的纯文案/错误码/格式矩阵重复塞进 E2E，也不按 Issue 堆砌单用例碎片 E2E 文件。
-   - 长期提交的 E2E 用例严禁保留无断言的 `page.screenshot(...)` 或 `.tmp/.../evidence.json` 写盘；轮询等待优先使用 Playwright `page.clock`，批量造数走单事务 SQLite，多后端测试用覆盖矩阵而非无收益笛卡尔积。
+   - 长期提交的 E2E 用例严禁保留无断言的 `page.screenshot(...)` 或 `.tmp/.../evidence.json` 写盘；轮询等待优先使用 Playwright `page.clock`，批量造数走单次 PostgreSQL 异步事务，多后端测试用覆盖矩阵而非无收益笛卡尔积。
    - 新增或大幅调整重型 UT/ST 集导致分片失衡时，同步维护 `test/framework/test-set-weights.json`。
 7. **语言约定**：
    - 面向人的控制台界面与 `docs/` 使用简体中文；代码内置给模型读取的提示词、工具/参数描述保持英文契约一致，避免在同一模型请求中混杂中英文指令。
