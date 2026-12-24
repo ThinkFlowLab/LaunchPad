@@ -14,7 +14,7 @@ import { TaskCommands } from '../tasks/commands.js';
 import { authorize, resolvePrincipalActor } from '../identity/authorization.js';
 import { assessRetryReport } from '../roles/retries.js';
 import { ObsoleteSweep } from '../tasks/obsolete.js';
-import { recordRetryFailure, resolveExecutionRetries } from '../tasks/retries.js';
+import { recordRetryFailure, retryFailureRecorded, resolveExecutionRetries } from '../tasks/retries.js';
 import { roleConfig, roleExecutionModel } from '../roles/run.js';
 import { pinRepositorySkillEntries, type PinnedRepositorySkills } from '../roles/skill-defaults.js';
 import { mergeApi } from '../roles/merge.js';
@@ -938,10 +938,16 @@ export class TaskEngine {
       const subscriptionAlreadyWoken = failure.code === 'event_subscription_pending' && !await hasActiveEventSubscriptions(this.store, id);
       const state = subscriptionAlreadyWoken ? 'queued' : managerRetry && failure.state === 'failed' ? 'retry_wait' : automaticState(failure.code, failure.state);
       const retrying = automaticRetry.has(state), counted = isAttemptFailure(failure.code, state), now = Date.now();
+      const retryGroup = 'execution:' + failure.code;
+      // A prepared failure before beginRun has no attempt run yet; hash the claim token so repeated handling of the same
+      // failed claim dedupes without exposing the token, while a started run keeps its trace run id.
+      const retryOccurrence = attemptRun?.id ?? 'claim:' + sha(token);
+      const failureRecorded = counted && current?.claim_token === token && !['cancelled', 'superseded'].includes(String(current.status))
+        && await retryFailureRecorded(this.store, id, retryGroup, retryOccurrence);
       const previousCode = current?.retry_error_code || current?.error_code;
-      const retries = headMoved ? 0 : counted ? (previousCode === failure.code ? Number(current?.retry_count || 0) : 0) + 1 : retrying ? Number(current?.retry_count || 0) : 0;
-      const cycle = managerRetry || headMoved ? null : retrying ? ((current?.retry_cycle_started_at as number | null | undefined) ?? (counted && retries >= 5 ? now : null)) : null;
-      const waits = current?.error_code === failure.code ? Number(current?.wait_count || 0) + 1 : 0;
+      const retries = headMoved ? 0 : counted ? failureRecorded ? Number(current?.retry_count || 0) : (previousCode === failure.code ? Number(current?.retry_count || 0) : 0) + 1 : retrying ? Number(current?.retry_count || 0) : 0;
+      const cycle = failureRecorded ? ((current?.retry_cycle_started_at as number | null | undefined) ?? null) : managerRetry || headMoved ? null : retrying ? ((current?.retry_cycle_started_at as number | null | undefined) ?? (counted && retries >= 5 ? now : null)) : null;
+      const waits = failureRecorded ? Number(current?.wait_count || 0) : current?.error_code === failure.code ? Number(current?.wait_count || 0) + 1 : 0;
       const grow = (base: number, cap: number) => Math.min(base * 2 ** waits, cap);
       const delay = subscriptionAlreadyWoken
         ? 0
@@ -962,7 +968,7 @@ export class TaskEngine {
       if (event && current?.claim_token === token && ['failed', 'cancelled', 'superseded', 'needs_replan'].includes(state)) {
         await event.ended?.(this.store, task, failure.code, redactor.text(String(failure.detail || '')));
       }
-      if (current?.claim_token === token && !['cancelled', 'superseded'].includes(String(current.status))) {
+      if (current?.claim_token === token && !failureRecorded && !['cancelled', 'superseded'].includes(String(current.status))) {
         await update({
           status: state,
           error_code: subscriptionAlreadyWoken ? null : failure.code,
@@ -980,13 +986,11 @@ export class TaskEngine {
         await developmentStopped(this.store, { ...task, input: oldRows(await this.store.pg.sql`SELECT input FROM tasks WHERE id=${id}`)[0]?.input ?? task.input }, redactor.text(String(failure.detail || '')));
       }
       if (counted && current?.claim_token === token && !['cancelled', 'superseded'].includes(String(current.status))) {
-        // A prepared failure before beginRun has no attempt run yet; hash the claim token so repeated handling of the same
-        // failed claim dedupes without exposing the token, while a started run keeps its trace run id.
-        const occurrence = attemptRun?.id ?? 'claim:' + sha(token);
-        await recordRetryFailure(this.store, task, { group: 'execution:' + failure.code, occurrence, code: failure.code, detail: redactor.text(String(failure.detail || '')) }, failure instanceof FinalizeFailed ? failure.operation : undefined);
+        await recordRetryFailure(this.store, task, { group: retryGroup, occurrence: retryOccurrence, code: failure.code, detail: redactor.text(String(failure.detail || '')) }, failure instanceof FinalizeFailed ? failure.operation : undefined);
       }
       if (
         current?.claim_token === token
+        && !failureRecorded
         && !['cancelled', 'superseded'].includes(String(current.status))
         && !['cancelled', 'superseded'].includes(state)
         && state !== 'waiting_coordination'

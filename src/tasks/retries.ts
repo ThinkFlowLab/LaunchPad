@@ -1,8 +1,20 @@
 import { operationResult } from '../storage/payloads.js';
 import type {Store,Row} from '../storage/database.js';
+import type {Queryable} from '../db/database.js';
 import {traceEvent} from './trace.js';
 import {oldRows} from './repo/shape.js';
 import {savedDevelopmentCandidate} from './repo/reads.js';
+
+async function recordedRetryFailure(sql:Queryable,taskId:string,group:string,occurrence:string){
+ const [duplicate]=await sql`SELECT id FROM task_history WHERE task_id=${taskId} AND id>(
+   SELECT coalesce(max(id),0) FROM task_history WHERE task_id=${taskId} AND type='retry_resolved' AND task_history_field(data,'group')=${group}
+ ) AND type='retry_failure' AND task_history_field(data,'group')=${group} AND task_history_field(data,'occurrence')=${String(occurrence)} LIMIT 1`;
+ return duplicate?.id;
+}
+/** Whether this failure occurrence is already recorded in the group's current unresolved run. */
+export async function retryFailureRecorded(s:Store,taskId:string,group:string,occurrence:string){
+ return Boolean(await recordedRetryFailure(s.pg.sql,taskId,group,occurrence));
+}
 
 /**
  * Retry facts live in the task journal; a session or new commit does not start another counter. finalize is the
@@ -13,8 +25,8 @@ export async function recordRetryFailure(s:Store,task:Row,failure:{group:string;
   // The task's timeline lock: the duplicate check and the count below see every failure recorded before this one.
   await sql`SELECT pg_advisory_xact_lock(hashtextextended(${'task:'+task.id},0))`;
   const resolved=(await sql`SELECT id FROM task_history WHERE task_id=${task.id} AND type='retry_resolved' AND task_history_field(data,'group')=${failure.group} ORDER BY id DESC LIMIT 1`)[0]?.id??0;
-  const [duplicate]=await sql`SELECT id FROM task_history WHERE task_id=${task.id} AND id>${resolved} AND type='retry_failure' AND task_history_field(data,'group')=${failure.group} AND task_history_field(data,'occurrence')=${String(failure.occurrence)}`;
-  if(duplicate)return 'task_history:'+duplicate.id;
+  const duplicate=await recordedRetryFailure(sql,task.id,failure.group,failure.occurrence);
+  if(duplicate)return 'task_history:'+duplicate;
   const [previous]=await sql`SELECT data FROM task_history WHERE task_id=${task.id} AND id>${resolved} AND type='retry_failure' AND task_history_field(data,'group')=${failure.group} ORDER BY id DESC LIMIT 1`;
   // This follows the engine's retry_count convention: the first failed attempt is count 1.
   const count=previous?JSON.parse(previous.data).count+1:1;

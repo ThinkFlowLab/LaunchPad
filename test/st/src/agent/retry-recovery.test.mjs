@@ -265,15 +265,22 @@ test('a counted preparation failure before beginRun keeps the original failure, 
   const fault=logs.find(log=>log.type==='fault');
   assert.equal(fault?.code,'task_runtime_failure');assert.match(fault?.detail||'',/preparation exploded before beginRun/);
   assert.ok(!logs.some(log=>/Cannot read properties of null|attemptRun/.test(String(log.message||log.detail||''))),'the null attempt run must not mask the failure');
-  const occurrence='claim:'+sha(token),[retry]=await h.store.pg.sql`SELECT data,run_id FROM task_history WHERE task_id=${h.taskId} AND type='retry_failure'`;
-  const failure=JSON.parse(retry.data);
+  const occurrence='claim:'+sha(token),[retry]=await h.store.pg.sql`SELECT id,data,run_id FROM task_history WHERE task_id=${h.taskId} AND type='retry_failure'`;
+  const failure=JSON.parse(retry.data),retryId=Number(retry.id);
   assert.deepEqual([failure.occurrence,failure.code,failure.count],[occurrence,'task_runtime_failure',1]);
   assert.match(failure.detail,/preparation exploded before beginRun/);
   assert.equal(retry.run_id,null);assert.ok(!retry.data.includes(token),'the raw claim token is not written to task history');
-  // Handling the same failed claim again records the same occurrence and leaves a single counted retry failure.
+  // Handling the same failed claim again records the same occurrence and leaves the task retry state, retry failure
+  // record and original fault log unchanged.
+  const retryState=row=>[row.status,row.error_code,row.retry_count,row.wait_count,row.next_run_at,row.retry_cycle_started_at,row.retry_error_code,row.attempt];
   await h.engine.run(h.taskId,token);
-  const rows=await h.store.pg.sql`SELECT data FROM task_history WHERE task_id=${h.taskId} AND type='retry_failure'`;
-  assert.equal(rows.length,1);assert.equal(JSON.parse(rows[0].data).count,1);
+  const again=copyGet(h.store, 'SELECT * FROM tasks WHERE id=?',h.taskId);
+  assert.deepEqual(retryState(again),retryState(task));
+  const rows=await h.store.pg.sql`SELECT id,data FROM task_history WHERE task_id=${h.taskId} AND type='retry_failure'`;
+  assert.equal(rows.length,1);assert.equal(Number(rows[0].id),retryId);
+  assert.deepEqual(JSON.parse(rows[0].data),failure);
+  const againLogs=copyAll(h.store, 'SELECT content FROM task_logs WHERE task_id=?',h.taskId).map(row=>JSON.parse(row.content)).filter(log=>log.type==='fault');
+  assert.equal(againLogs.length,1);assert.match(againLogs[0].detail,/preparation exploded before beginRun/);
   assert.equal((await h.store.pg.sql`SELECT 1 FROM task_runs WHERE task_id=${h.taskId}`).length,0);
 });
 
