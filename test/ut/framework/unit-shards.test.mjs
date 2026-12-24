@@ -219,13 +219,17 @@ test('the real runner executes both shards, reports exact coverage and rejects m
   assert.equal(summary.metrics.find(metric => metric.name === 'pass').value, 4);
 });
 
-test('PR and queue require four complete reports even if the two Nightly reports cover all files', t => {
+test('the gate requires the planned number of complete reports even if fewer cover all files', t => {
   const { sets, files } = fixture(t);
-  const nightly = unitGatePlan(sets, 'schedule'), pr = unitGatePlan(sets, 'pull_request');
+  const gate = (shards, jobs = '4') => unitGatePlan(sets, { BOT_UNIT_SHARDS: shards, BOT_UNIT_JOBS: jobs });
+  const nightly = gate('2').plan, pr = gate('4').plan;
   assert.equal(nightly.shards.length, 2);
   assert.equal(pr.shards.length, 4);
-  assert.deepEqual(unitGatePlan(sets, 'workflow_dispatch'), nightly);
-  assert.deepEqual(unitGatePlan(sets, 'merge_group'), pr);
+  // A plan job that failed leaves its outputs empty.
+  for (const values of [['', ''], ['2', ''], ['', '4'], ['0', '4'], ['two', '4']]) assert.throws(() => gate(...values), /positive integers/);
+  // The worker count is part of the plan too.
+  assert.equal(gate('2', '24').jobs, 24);
+  assert.throws(() => mergeReports(nightly, reports(nightly), { jobs: 24 }), /wrong worker count/);
   const full = reports(pr);
   assert.equal(mergeReports(pr, full).counts.pass, files.length);
   assert.equal(mergeReports(nightly, reports(nightly)).counts.pass, files.length);
@@ -240,29 +244,40 @@ test('PR and queue require four complete reports even if the two Nightly reports
   assert.deepEqual(mergeReports(pr, [...full, replacement]).shards.map(shard => shard.attempt), [1, 1, 1, 2]);
 });
 
-test('the workflow keeps the unit gate dependent on all four-worker shards and preserves failure evidence', () => {
+test('the workflow keeps the unit gate dependent on the static checks and all planned shards and preserves failure evidence', () => {
   const workflow = parse(readFileSync(new URL('../../../.github/workflows/checks.yml', import.meta.url), 'utf8'));
   for (const event of ['pull_request', 'merge_group', 'workflow_call']) assert.ok(Object.hasOwn(workflow.on, event));
   const shard = workflow.jobs['unit-shards'], gate = workflow.jobs.unit;
-  assert.equal(shard.strategy.matrix.shard, "${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'merge_group') && '[1,2,3,4]' || '[1,2]') }}");
+  assert.equal(shard.needs, 'plan');
+  assert.equal(shard.strategy.matrix.shard, '${{ fromJSON(needs.plan.outputs.unit-shards) }}');
   assert.equal(shard.strategy['fail-fast'], false);
   assert.equal(shard.name, 'unit shard ${{ matrix.shard }} / ${{ strategy.job-total }}');
   assert.ok(shard.steps.find(step => step.id === 'relay').run.includes('planShards(discoverSets(), ${{ strategy.job-total }})'));
-  assert.deepEqual(shard.steps.filter(step => step.run === 'npm run check').map(step => step.if), ['matrix.shard == 1']);
+  assert.equal(workflow.jobs.static.steps.filter(step => step.run === 'npm run check').length, 1);
   const cache = shard.steps.find(step => step.id === 'relay-cache');
-  assert.equal(cache.if, 'steps.relay.outputs.owner == matrix.shard');
+  assert.equal(cache.if, "steps.relay.outputs.owner == matrix.shard && runner.arch == 'X64'");
   assert.equal(cache.with.path, '.tmp/go-relay-build');
   const save = shard.steps.find(step => step.uses?.startsWith('actions/cache/save@') && step.with.path === cache.with.path);
-  assert.ok(save.if.includes(cache.if) && save.if.includes("github.ref == 'refs/heads/main'"));
+  assert.ok(save.if.includes('steps.relay.outputs.owner == matrix.shard') && save.if.includes("github.ref == 'refs/heads/main'"));
   assert.ok(save.if.includes("github.event_name == 'schedule'") && save.if.includes("github.event_name == 'workflow_dispatch'"));
   assert.equal(save.with.key, '${{ steps.relay-cache.outputs.cache-primary-key }}');
   const step = shard.steps.find(step => step.run?.includes('npm test'));
-  assert.equal(step.env.BOT_TEST_JOBS, '4'); assert.equal(step.env.BOT_REQUIRE_PI, '1');
+  assert.equal(step.env.BOT_TEST_JOBS, '${{ needs.plan.outputs.unit-jobs }}'); assert.equal(step.env.BOT_REQUIRE_PI, '1');
   assert.equal(step.env.BOT_TEST_SHARD, '${{ matrix.shard }}/${{ strategy.job-total }}');
-  assert.equal(gate.name, 'unit'); assert.equal(gate.needs, 'unit-shards'); assert.match(gate.if, /always\(\)/);
-  assert.ok(gate.steps.some(step => step.run === 'node test/framework/unit-shards.mjs merge .tmp/unit-shards'));
-  assert.equal(gate.steps.find(step => step.run === 'node test/framework/unit-shards.mjs merge .tmp/unit-shards').if, 'always()');
-  assert.ok(gate.steps.some(step => step.env?.SHARD_RESULT === '${{ needs.unit-shards.result }}' && step.run.includes('= success')));
+  assert.equal(gate.name, 'unit'); assert.deepEqual(gate.needs, ['plan', 'static', 'unit-shards']); assert.match(gate.if, /always\(\)/);
+  // Either the only part or the gate checks the report, against the plan job's numbers.
+  const mergeOf = job => job.steps.find(step => step.run === 'node test/framework/unit-shards.mjs merge .tmp/unit-shards');
+  assert.equal(mergeOf(shard).if, 'strategy.job-total == 1');
+  assert.equal(mergeOf(gate).if, "always() && needs.plan.outputs.unit-total != '1'");
+  for (const job of [shard, gate])
+    assert.deepEqual(mergeOf(job).env, { BOT_UNIT_SHARDS: '${{ needs.plan.outputs.unit-total }}', BOT_UNIT_JOBS: '${{ needs.plan.outputs.unit-jobs }}' });
+  assert.equal(mergeOf(shard)['continue-on-error'], undefined);
+  assert.equal(step.env.BOT_TEST_REPORT, '.tmp/unit-shards/unit-shard-${{ matrix.shard }}.json');
+  const upload = shard.steps.find(item => item.with?.path === step.env.BOT_TEST_REPORT);
+  assert.equal(upload['continue-on-error'], '${{ strategy.job-total == 1 }}', 'parts that the gate merges need their upload');
+  const results = gate.steps.find(step => step.env?.SHARD_RESULT);
+  assert.deepEqual(results.env, { STATIC_RESULT: '${{ needs.static.result }}', SHARD_RESULT: '${{ needs.unit-shards.result }}' });
+  assert.equal(results.run, 'test "$STATIC_RESULT" = success && test "$SHARD_RESULT" = success');
   assert.ok(shard.steps.some(step => step.if === 'always()' && step.with?.name?.includes('github.run_attempt')));
   assert.ok(gate.steps.some(step => step.with?.name === 'unit-summary'));
   const uploads = [...shard.steps, ...gate.steps].filter(step => step.uses?.startsWith('actions/upload-artifact@') && step.with?.path?.startsWith('.tmp/unit-'));

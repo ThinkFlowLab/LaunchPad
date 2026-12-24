@@ -12,7 +12,7 @@
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import postgres from 'postgres';
-import { postgresImage } from './images.mjs';
+import { postgresImage, postgresSettings } from './images.mjs';
 
 // PostgreSQL 18 keeps PGDATA under /var/lib/postgresql/18/docker, so the tmpfs covers /var/lib/postgresql.
 export { postgresImage };
@@ -24,20 +24,12 @@ export function dockerAvailable() {
   try { docker('version', '--format', '{{.Server.Version}}'); return true; } catch { return false; }
 }
 
-/**
- * Starts the server; `stop()` removes the container. Container names avoid the `bot-` prefix of the test instance.
- * Throwaway settings eliminate durability/background-maintenance overhead (fsync, autovacuum, bgwriter, replication
- * WAL) while keeping ample connections and shared buffers inside the 512 MB shm / 4 GB tmpfs budget.
- */
+/** Starts the server; `stop()` removes the container. Container names avoid the `bot-` prefix of the test instance. */
 export async function startPostgres(id, { image = postgresImage, timeoutMs = 120_000 } = {}) {
   const name = `launchpad-test-pg-${id}`, password = randomBytes(18).toString('hex');
   docker('run', '-d', '--rm', '--name', name, '--label', label, '-e', `POSTGRES_PASSWORD=${password}`,
     '-p', '127.0.0.1::5432', '--tmpfs', '/var/lib/postgresql:rw,size=4g', '--shm-size', '512m', image,
-    '-c', 'fsync=off', '-c', 'synchronous_commit=off', '-c', 'full_page_writes=off',
-    '-c', 'max_connections=1000', '-c', 'shared_buffers=256MB',
-    '-c', 'max_wal_size=256MB', '-c', 'min_wal_size=64MB', '-c', 'checkpoint_timeout=1h',
-    '-c', 'autovacuum=off', '-c', 'bgwriter_lru_maxpages=0',
-    '-c', 'wal_level=minimal', '-c', 'max_wal_senders=0');
+    ...postgresSettings.flatMap(setting => ['-c', setting]));
   const stop = () => { try { docker('rm', '-f', name); } catch {} };
   try {
     // "127.0.0.1:49153", possibly followed by an IPv6 line.

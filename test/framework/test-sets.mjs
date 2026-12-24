@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { availableParallelism, cpus } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { discoverSets, planShards } from './test-plan.mjs';
 import { testRunDatabase } from './postgres.mjs';
@@ -291,6 +291,7 @@ if (process.env.BOT_TEST_SUMMARY) writeFileSync(process.env.BOT_TEST_SUMMARY, JS
   { name: 'failed sets', value: failed.length + sets.size - results.length, unit: 'count' },
   { name: 'duration', value: Math.round((Date.now() - began) / 1000), unit: 's' }] }, null, 2) + '\n');
 const endedAt = Date.now();
+if (process.env.BOT_TEST_REPORT) mkdirSync(dirname(process.env.BOT_TEST_REPORT), { recursive: true });
 if (process.env.BOT_TEST_REPORT) writeFileSync(process.env.BOT_TEST_REPORT, JSON.stringify({ version: 1, planHash: plan.hash, corpusHash: plan.corpusHash,
   revision: process.env.GITHUB_SHA ?? null, runId: process.env.GITHUB_RUN_ID ?? null, attempt: Number(process.env.GITHUB_RUN_ATTEMPT || 1),
   shard: { index: shard.index, total: plan.shards.length }, jobs, seconds: (endedAt - began) / 1000, startedAt: began, endedAt,

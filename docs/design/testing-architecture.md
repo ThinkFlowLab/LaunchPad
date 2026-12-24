@@ -21,7 +21,7 @@
 
 ### 1. UT / ST 测试集并行模型
 
-- **集内串行、集间并行与默认并发封顶**：默认每个 `test/ut/**/*.test.mjs` 与 `test/st/**/*.test.mjs` 文件自成一个测试集，各自运行在独立的 `node --test --test-concurrency=1` 子进程中；确需共享状态的多文件通过文件头 `// test-set: <name> <reason>` 合并为同一集。`test-sets.mjs` 默认并行度封顶为 `Math.min(availableParallelism(), 12)`（CI 仍显式固定 `BOT_TEST_JOBS=4`，本地亦可通过 `--jobs` / `BOT_TEST_JOBS` 覆盖），且在无本地 `.tmp/test-set-durations.json`、未传 `--shard` 时依然优先按 `test-set-weights.json` 从重到轻调度，避免多核测试机并发雪崩或重集落到队尾拉长墙钟。
+- **集内串行、集间并行与默认并发封顶**：默认每个 `test/ut/**/*.test.mjs` 与 `test/st/**/*.test.mjs` 文件自成一个测试集，各自运行在独立的 `node --test --test-concurrency=1` 子进程中；确需共享状态的多文件通过文件头 `// test-set: <name> <reason>` 合并为同一集。`test-sets.mjs` 默认并行度封顶为 `Math.min(availableParallelism(), 12)`（CI 按 `plan` 作业的输出显式设置 `BOT_TEST_JOBS`，本地亦可通过 `--jobs` / `BOT_TEST_JOBS` 覆盖），且在无本地 `.tmp/test-set-durations.json`、未传 `--shard` 时依然优先按 `test-set-weights.json` 从重到轻调度，避免多核测试机并发雪崩或重集落到队尾拉长墙钟。
 - **墙钟基准隔离**。交付概览的 P95 包含等待 CPU 和数据库的时间。为避免同一运行器上的其他测试集影响计时，文件头可用 `// test-set-exclusive: <原因>` 标记整个集。分片完成后，运行器先用首个工作槽逐个执行这些集，再按原并发度调度其余集。独占集不参与纯单测合批，沿用相同的超时、清理和报告机制。独占集失败时其余集继续执行，汇总检查仍判失败。
 - **PostgreSQL 模板无 WAL 写放大克隆与库池复用**：`test/framework/postgres.mjs` 为每次测试运行启动独立 tmpfs 容器（或复用外部 `BOT_TEST_DATABASE_URL`）并并行构建 `control`/`manager` 模板库，所有克隆使用 `STRATEGY = FILE_COPY` 消除 PostgreSQL 默认 `WAL_LOG` 写放大；在超级用户环境下，模板库内置零表的私有 `_launchpad_test` schema（含 `ddl_command_end` 事件触发器、`_launchpad_test.reset()` 与 `_launchpad_test.clear_stats()`，`BOT_TEST_DATABASE_POOL=1`），使 worker 槽位与测试进程能够以毫秒级表清空 + 序列重置 + 迁移种子行恢复 + 仅对跨页、生成过规划器统计或存在膨胀索引的表执行 `VACUUM`、清理 `pg_statistic`/规划器统计与按需压缩膨胀索引的方式复用已克隆库，且一旦发生任意 DDL 或 `schema_migrations` 变更即 fail-closed 退回 `DROP DATABASE` 与重新克隆，保证跨测试数据、物理页序、规划器统计与模式隔离零回归；未触达 PostgreSQL 的测试集通过标记文件完全跳过库清理查询。文件结束时，先等所有测试 Store 完成释放（包括同步 `close()` 已启动的异步回收），再关闭管理连接和重置连接，避免回收过程重新打开连接并拖延进程退出。
 - **无副作用纯 `test/ut/` 合批执行**：对 `test/ut/` 下不触达 PostgreSQL、不修改进程/环境/原型/全局状态、不拉起子进程且无显式 `test-set` 归组的单文件纯单测，`test-sets.mjs` 通过 `test/framework/ut-batch-runner.mjs` 按批（每批最多 16 个文件）复用单个 Node 进程顺序执行，消除百余次进程冷启动与模块加载开销；同时保持逐集 TAP 统计、耗时、`test-network-guard.mjs` 越界连接归因及 `BOT_TEST_REPORT` / `unit-shards.mjs` 契约完全一致，遇进程崩溃、汇总不一致或未归因异常时自动回退为逐集独立运行（可设 `BOT_TEST_NO_UT_BATCH=1` 关闭合批）。
@@ -34,11 +34,12 @@
 
 ### 2. CI 分片与权重确定性
 
-- `.github/workflows/checks.yml` 为 PR 和合并队列各用 4 个独立 runner 执行 UT/ST，Nightly 用 2 个。每台固定 `BOT_TEST_JOBS=4`，`BOT_TEST_SHARD` 与 Go 缓存归属都按矩阵总片数计算。第一片执行一次 `npm run check`，任一片失败都会阻止合入。分片基于仓内签入的 `test/framework/test-set-weights.json` 做确定性贪心负载均衡（本地 `.tmp/test-set-durations.json` 只影响启动顺序，绝不改变分片成员）。
+- `.github/workflows/checks.yml` 的 `plan` 作业决定测试在哪里跑、分几片、每片多少路，其余作业只读它的输出。本仓库分支的 PR 和合并队列用自有 arm64 runner，一个 Pod 跑全部 UT/ST（16 路），另一个跑全部 E2E（12 个 worker）。并行度不超过核数，再高不会更快，带时间预算的用例还会超时。来自 fork 的 PR 用 GitHub 的 amd64 runner，UT/ST 分 4 片、每片 4 路，E2E 分 2 片。Nightly 也用 amd64 runner，UT/ST 分 2 片、每片 4 路，E2E 不分片。仓库变量 `CI_ARM64=off` 让 PR 和合并队列也按 fork 的方式跑，用于自有 runner 不可用时。`BOT_TEST_SHARD` 与 Go 缓存归属都按矩阵总片数计算。`npm run check` 和 Compose 校验与架构无关，由 `static` 作业在 GitHub runner 上执行一次。`static` 或任一片失败都会阻止合入。分片基于仓内签入的 `test/framework/test-set-weights.json` 做确定性贪心负载均衡（本地 `.tmp/test-set-durations.json` 只影响启动顺序，绝不改变分片成员）。
+- **自有 arm64 runner**：`ubuntu-2604-arm64` 最多同时运行 5 个一次性 Pod，每个 16 核、64 GB。镜像是 Ubuntu 26.04，自带 Node.js、Go、Python 和 sudo，但没有 Docker 和普通用户。`.github/actions/bare-runner` 负责补齐：新建普通用户 `ci` 执行测试（root 不受文件权限限制，权限类用例会跳过断言），并用 `test/framework/postgres-without-docker.mjs` 启动 PostgreSQL。该脚本按 digest 下载 `test/framework/images.mjs` 固定的同一镜像（先走 ECR Public 和 DaoCloud 上的官方镜像副本，最后走 GHCR），解包后在 chroot 里运行，再通过 `BOT_TEST_DATABASE_URL` 交给测试。升级 PostgreSQL 仍只改镜像引用。Pod 到 GitHub 的连接时常被重置，所以 npm 包和浏览器走国内镜像，npm 包的内容由锁文件的 SHA-512 校验。Actions 缓存只由 Nightly 在 amd64 上写入，arm64 作业不用。
 - 仅分到 `ssh-relay-binary` 的 runner 恢复 Go 编译缓存 `.tmp/go-relay-build`。缓存按系统、架构、Go 版本与 relay 源码区分，仅由 main 的 Nightly 写入。测试仍用 `go test -count=1`，每次重新构建、启动真实二进制，状态目录和端口独立。
-- 汇总作业 `unit` 运行 `node test/framework/unit-shards.mjs merge .tmp/unit-shards`，按触发事件独立确定应有片数，强校验所有片在同一 `planHash`/`corpusHash`/`revision` 下互斥、全覆盖、零失败、零取消。
+- 汇总作业 `unit` 运行 `node test/framework/unit-shards.mjs merge .tmp/unit-shards`，按 `plan` 作业给出的片数和并行度，强校验所有片在同一 `planHash`/`corpusHash`/`revision` 下互斥、全覆盖、零失败、零取消。只有一片时，由跑测试的作业自己执行这条校验，`unit` 只看作业结果：Pod 到 GitHub 的连接会偶发中断，上传报告失败不应让已通过的门禁变红。
 - E2E 由 `test/e2e/playwright.config.mjs` 按 spec 文件级并行（文件内串行、文件间共享本机 worker 池，默认并行度封顶 `Math.min(availableParallelism(), 4)`，支持 `--workers` / `BOT_E2E_WORKERS` 覆盖），并将单次运行的 `TMPDIR`/`TMP`/`TEMP` 隔离在 `.tmp/e2e-tmp/` 下，由 `test/e2e/global-teardown.mjs` 结束时回收，避免向宿主机 `/tmp` 泄漏临时目录。
-- PR 和合并队列在两台 runner 上按 Playwright 原生 `shard` 分摊 spec，文件内顺序保持不变。第一片还用不分片的 `--list` 收集全量用例 ID。必需检查 `e2e` 同时要求矩阵作业成功、两片 ID 互斥、并集等于清单、每个用例实际通过一次。重跑只接受同一次运行且提交相同的各片最新报告，沿用的片保留原始 attempt。Nightly 仍在单机执行全量，保留 `e2e-junit` 指标。
+- arm64 runner 和 Nightly 单机执行全量 E2E。来自 fork 的 PR 在两台 GitHub runner 上按 Playwright 原生 `shard` 分摊 spec，文件内顺序保持不变，第一片还用不分片的 `--list` 收集全量用例 ID。必需检查 `e2e` 要求矩阵作业成功，分两片时还要求两片 ID 互斥、并集等于清单、每个用例实际通过一次。重跑只接受同一次运行且提交相同的各片最新报告，沿用的片保留原始 attempt。Nightly 保留 `e2e-junit` 指标。
 
 ## 防止测试架构腐化的五条设计红线
 
@@ -64,4 +65,4 @@
 
 ### 5. 定期保鲜 CI 分片权重
 - `test/framework/test-set-weights.json` 只对已登记集生效；未登记的新增测试集会按文件字节数线性估算权重，若新增多个重型 ST 集（尤其是真实 Pi / 多模态 / 大型集成测试），极易被集中分到同一分片造成同机型持续失衡。
-- 当新增或大幅调整重型测试集，或巡检发现大量未计权集引发同机型分片持续失衡时，使用至少 3 次不同运行、相同分片计划的完整 `unit-balance.json` 执行 `node test/framework/unit-shards.mjs weights <b1> <b2> <b3> [...]` 生成候选权重。两片和四片报告分开采样。核对机器差异、慢集与源码变化后，更新 `test/framework/test-set-weights.json`，并对比两轮门禁耗时和 runner 总用时。
+- 当新增或大幅调整重型测试集，或巡检发现大量未计权集引发同机型分片持续失衡时，使用至少 3 次不同运行、相同分片计划的完整 `unit-balance.json` 执行 `node test/framework/unit-shards.mjs weights <b1> <b2> <b3> [...]` 生成候选权重。片数或并行度不同的报告分开采样。核对机器差异、慢集与源码变化后，更新 `test/framework/test-set-weights.json`，并对比两轮门禁耗时和 runner 总用时。

@@ -1,0 +1,28 @@
+name: Prepare a bare runner
+description: >-
+  Gives a pod of the arm64 scale set ubuntu-2604-arm64 what the test jobs of checks.yml need and its image lacks:
+  PostgreSQL without Docker and an unprivileged user. Run it right after checkout, in place of setup-node and setup-go.
+runs:
+  using: composite
+  steps:
+    # npm test and the browser run start PostgreSQL in Docker unless this variable names a server.
+    - name: PostgreSQL
+      shell: bash
+      run: |
+        url=$(node test/framework/postgres-without-docker.mjs /opt/test-postgres)
+        echo "BOT_TEST_DATABASE_URL=$url" >> "$GITHUB_ENV"
+
+    # The pod runs everything as root, and root passes every permission check: the tests of unreadable and read-only files
+    # would skip their assertions. The jobs run their commands as this user instead (the plan job's shell).
+    # The pods are far from GitHub, so npm packages and the browser come from mirrors nearby. package-lock.json pins the
+    # SHA-512 of every npm package, wherever it comes from. Playwright does not check the browser, which only ever opens
+    # the test pages in a pod that is thrown away.
+    - name: Unprivileged user
+      shell: bash
+      run: |
+        useradd --create-home ci
+        echo 'registry=https://registry.npmmirror.com' > ~ci/.npmrc
+        chown -R ci . ~ci/.npmrc
+        install -d -o ci /opt/ms-playwright
+        printf '%s\n' PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright \
+          PLAYWRIGHT_DOWNLOAD_HOST=https://cdn.npmmirror.com/binaries/playwright >> "$GITHUB_ENV"

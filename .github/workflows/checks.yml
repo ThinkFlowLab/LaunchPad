@@ -16,38 +16,120 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Where the suites run, and in how many parts. Pull requests from this repository and the merge queue use the arm64
+  # scale set ubuntu-2604-arm64: at most five pods at a time, each with 16 cores and 64 GB, but without Docker or an
+  # unprivileged user (.github/actions/bare-runner adds what the tests need). One pod runs a whole suite, so that two
+  # gates fit next to each other. More workers than cores are no faster, and tests with a time budget start to fail.
+  # These stay on GitHub's amd64 machines:
+  # - Nightly, so that the architecture of the published images is still tested every day.
+  # - Pull requests from forks, whose code should not run on our own machines.
+  # - Everything, while the repository variable CI_ARM64 is off. Turn it off when the scale set is down: jobs waiting for
+  #   it are not moved elsewhere, they stay queued for up to 24 hours.
+  plan:
+    name: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      runner: ${{ steps.plan.outputs.runner }}
+      shell: ${{ steps.plan.outputs.shell }}
+      unit-shards: ${{ steps.plan.outputs.unit-shards }}
+      unit-total: ${{ steps.plan.outputs.unit-total }}
+      unit-jobs: ${{ steps.plan.outputs.unit-jobs }}
+      e2e-shards: ${{ steps.plan.outputs.e2e-shards }}
+      e2e-total: ${{ steps.plan.outputs.e2e-total }}
+      e2e-workers: ${{ steps.plan.outputs.e2e-workers }}
+    steps:
+      - id: plan
+        env:
+          GATE: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
+          FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+          ARM64: ${{ vars.CI_ARM64 }}
+        run: |
+          runner=ubuntu-latest shell='bash -e {0}' unit=2 unit_jobs=4 e2e=1 e2e_workers=4
+          if [ "$GATE" = true ]; then
+            if [ "$FORK" = true ] || [ "$ARM64" = off ]; then
+              unit=4 e2e=2
+            else
+              runner=ubuntu-2604-arm64 shell='runuser -u ci -- env HOME=/home/ci bash -e {0}'
+              unit=1 unit_jobs=16 e2e_workers=12
+            fi
+          fi
+          shards() { seq -s, 1 "$1" | sed 's/.*/[&]/'; }
+          tee -a "$GITHUB_OUTPUT" <<EOF
+          runner=$runner
+          shell=$shell
+          unit-shards=$(shards $unit)
+          unit-total=$unit
+          unit-jobs=$unit_jobs
+          e2e-shards=$(shards $e2e)
+          e2e-total=$e2e
+          e2e-workers=$e2e_workers
+          EOF
+
+  # The same on every machine and needed once, so it takes no test runner. The gate unit requires it.
+  static:
+    name: static checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run check
+      - name: Compose files
+        run: |
+          docker compose -f docker/compose.yaml config --quiet
+          docker compose -f docker/compose.yaml -f docker/compose.build.yaml config --quiet
+          BOT_BUILD_CONTEXT=. docker compose --project-directory . -f docker/compose.yaml -f docker/compose.build.yaml config --quiet
+
   unit-shards:
     name: unit shard ${{ matrix.shard }} / ${{ strategy.job-total }}
-    runs-on: ubuntu-latest
+    needs: plan
+    runs-on: ${{ needs.plan.outputs.runner }}
+    defaults:
+      run:
+        shell: ${{ needs.plan.outputs.shell }}
     # #734: the slowest recent push run spent 762 s in this job (run 43790528730, npm test alone 727 s), so 30 minutes
     # leaves room for a cold cache and still ends a wedged required check in half an hour instead of the platform default.
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        # Keep Nightly at two shards. The unit gate independently checks the expected count.
-        shard: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'merge_group') && '[1,2,3,4]' || '[1,2]') }}
+        shard: ${{ fromJSON(needs.plan.outputs.unit-shards) }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
+      - uses: ./.github/actions/bare-runner
+        if: runner.environment == 'self-hosted'
+
       # Same major version as the node:22 base of the images.
       - uses: actions/setup-node@v7
+        if: runner.environment == 'github-hosted'
         with:
           node-version: 22
           cache: npm
 
-      # Match relay/go.mod so Go relay unit tests and real-binary integration tests run deterministically in CI.
+      # Match relay/go.mod so Go relay unit tests and real-binary integration tests run deterministically in CI. The arm64
+      # runner's image has Go.
       - uses: actions/setup-go@v7
         id: go
+        if: runner.environment == 'github-hosted'
         with:
           go-version-file: relay/go.mod
           cache: false
 
       # Restore compiler intermediates only on the runner that owns the real
       # relay tests. Never cache the test executable or a successful test result.
+      # Steps that write to GITHUB_OUTPUT name bash: only the runner's own user may write there.
       - id: relay
+        shell: bash
         run: |
           node --input-type=module >> "$GITHUB_OUTPUT" <<'NODE'
           import { discoverSets, planShards } from './test/framework/test-plan.mjs';
@@ -56,7 +138,7 @@ jobs:
           NODE
       - uses: actions/cache/restore@v6
         id: relay-cache
-        if: steps.relay.outputs.owner == matrix.shard
+        if: steps.relay.outputs.owner == matrix.shard && runner.arch == 'X64' # What Nightly saves is the amd64 build.
         with:
           path: .tmp/go-relay-build
           key: relay-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('relay/**/*.go', 'relay/go.mod', 'relay/go.sum') }}
@@ -64,11 +146,8 @@ jobs:
       - run: npm ci
       # The Pi SDK of the project computer image, for the real Pi controller test; BOT_REQUIRE_PI turns a skip into a failure.
       - run: npm ci --prefix runner --omit=dev --ignore-scripts
-      # Same source and toolchain on every shard. The gate requires shard 1 to succeed.
-      - if: matrix.shard == 1
-        run: npm run check
       # #734: the bound on the command, not only on the job: a wedged test run fails this step in 25 minutes, while the
-      # job's remaining minutes still run Compose files, and a killed command exits non-zero so the check is a failure.
+      # job's remaining minutes still upload the report, and a killed command exits non-zero so the check is a failure.
       # #1371: the runner stops a test set after BOT_TEST_SET_TIMEOUT seconds (SIGKILL 10 s later), reports it as timed
       # out and runs the rest. 900 s is above the slowest healthy set here (codex-harness, 342 s). The limit counts from
       # each set's own start, so a set that hangs is named before the 1500 s bound if it started within the first 590 s;
@@ -78,26 +157,30 @@ jobs:
           BOT_TEST_SET_TIMEOUT: '900'
           BOT_REQUIRE_PI: '1'
           BOT_REQUIRE_RELAY_BINARY: '1'
-          BOT_TEST_JOBS: '4'
+          BOT_TEST_JOBS: ${{ needs.plan.outputs.unit-jobs }}
           BOT_TEST_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
-          BOT_TEST_REPORT: .tmp/unit-shard-${{ matrix.shard }}.json
+          BOT_TEST_REPORT: .tmp/unit-shards/unit-shard-${{ matrix.shard }}.json
+
+      # One part runs everything and checks its own report: the pods lose connections to GitHub, and a failed upload must
+      # not fail a gate whose tests passed. bash is the runner's own user, which may write the job summary.
+      - if: strategy.job-total == 1
+        shell: bash
+        run: node test/framework/unit-shards.mjs merge .tmp/unit-shards
+        env:
+          BOT_UNIT_SHARDS: ${{ needs.plan.outputs.unit-total }}
+          BOT_UNIT_JOBS: ${{ needs.plan.outputs.unit-jobs }}
 
       # Keep every attempt. Diagnostic artifact names sort after unit-summary so the
       # generic board reader still finds its metrics within its bounded download budget.
       - uses: actions/upload-artifact@v7
         if: always()
+        continue-on-error: ${{ strategy.job-total == 1 }}
         with:
           name: unit-test-shard-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
-          path: .tmp/unit-shard-${{ matrix.shard }}.json
+          path: .tmp/unit-shards/unit-shard-${{ matrix.shard }}.json
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 14
-
-      - name: Compose files
-        run: |
-          docker compose -f docker/compose.yaml config --quiet
-          docker compose -f docker/compose.yaml -f docker/compose.build.yaml config --quiet
-          BOT_BUILD_CONTEXT=. docker compose --project-directory . -f docker/compose.yaml -f docker/compose.build.yaml config --quiet
 
       # As for Chromium, only trusted Nightly builds on main populate the cache.
       - uses: actions/cache/save@v6
@@ -106,33 +189,40 @@ jobs:
           path: .tmp/go-relay-build
           key: ${{ steps.relay-cache.outputs.cache-primary-key }}
 
-  # Keep the required check named unit. Success requires both jobs and a disjoint,
-  # complete report for the current source/weight plan. Every matrix entry must succeed.
+  # Keep the required check named unit. Success requires the static checks, every shard and a disjoint,
+  # complete report for the current source/weight plan; a run of one part has already checked that report.
   unit:
     name: unit
-    needs: unit-shards
+    needs: [plan, static, unit-shards]
     if: always() && !cancelled()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
+        if: needs.plan.outputs.unit-total != '1'
         with:
           persist-credentials: false
       - uses: actions/setup-node@v7
+        if: needs.plan.outputs.unit-total != '1'
         with:
           node-version: 22
       - uses: actions/download-artifact@v8
+        if: needs.plan.outputs.unit-total != '1'
         with:
           pattern: unit-test-shard-*
           path: .tmp/unit-shards
       - run: node test/framework/unit-shards.mjs merge .tmp/unit-shards
-        if: always()
-      - name: All shard jobs succeeded
+        if: always() && needs.plan.outputs.unit-total != '1'
         env:
+          BOT_UNIT_SHARDS: ${{ needs.plan.outputs.unit-total }}
+          BOT_UNIT_JOBS: ${{ needs.plan.outputs.unit-jobs }}
+      - name: Static checks and all shard jobs succeeded
+        env:
+          STATIC_RESULT: ${{ needs.static.result }}
           SHARD_RESULT: ${{ needs.unit-shards.result }}
-        run: test "$SHARD_RESULT" = success
+        run: test "$STATIC_RESULT" = success && test "$SHARD_RESULT" = success
       - uses: actions/upload-artifact@v7
-        if: always()
+        if: always() && needs.plan.outputs.unit-total != '1'
         with:
           name: unit-test-balance-attempt-${{ github.run_attempt }}
           path: .tmp/unit-balance.json
@@ -152,12 +242,17 @@ jobs:
 
   e2e-shards:
     name: e2e shard ${{ matrix.shard }} / ${{ strategy.job-total }}
-    runs-on: ubuntu-latest
+    needs: plan
+    runs-on: ${{ needs.plan.outputs.runner }}
+    defaults:
+      run:
+        shell: ${{ needs.plan.outputs.shell }}
     strategy:
       fail-fast: false
       matrix:
-        # Nightly keeps a single full JUnit report for the public board.
-        shard: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'merge_group') && '[1,2]' || '[1]') }}
+        # One part runs everything and needs no coverage check. Nightly relies on that: the public board reads its single
+        # full JUnit report.
+        shard: ${{ fromJSON(needs.plan.outputs.e2e-shards) }}
     # #734: 400 s was the slowest recent push run of this job (run 43790528730), so the same 30-minute bound as unit
     # leaves room for a cold Playwright download without ever reaching the platform default.
     timeout-minutes: 30
@@ -166,7 +261,11 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: ./.github/actions/bare-runner
+        if: runner.environment == 'self-hosted'
+
       - uses: actions/setup-node@v7
+        if: runner.environment == 'github-hosted'
         with:
           node-version: 22
           cache: npm
@@ -181,18 +280,23 @@ jobs:
       # they share one copy instead of each storing its own (about 116 MiB) against the repository's cache quota.
       - name: Playwright version
         id: playwright
+        shell: bash
         run: echo "version=$(node -p "require('playwright-core/package.json').version")" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v6
         id: browsers
+        if: runner.arch == 'X64' # What Nightly saves is the amd64 browser.
         with:
           path: |
             ~/.cache/ms-playwright
             ~/.cache/e2e-fonts
           key: playwright-${{ runner.os }}-${{ steps.playwright.outputs.version }}-chromium-headless-shell-fonts
       # The font only makes failure screenshots readable; a Playwright version that no longer installs it must not fail the job.
+      # bash is root on a bare runner, which has no sudo for the system packages.
       - if: steps.browsers.outputs.cache-hit != 'true'
+        shell: bash
         run: |
-          npx playwright install --with-deps chromium --only-shell
+          # The mirror that bare-runner sets may lag behind a new Playwright release.
+          npx playwright install --with-deps chromium --only-shell || PLAYWRIGHT_DOWNLOAD_HOST= npx playwright install chromium --only-shell
           mkdir -p ~/.cache/e2e-fonts && { cp /usr/share/fonts/truetype/wqy/wqy-zenhei.ttc ~/.cache/e2e-fonts/ 2>/dev/null || echo 'wqy-zenhei font not installed'; }
       - if: steps.browsers.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
         uses: actions/cache/save@v6
@@ -213,6 +317,7 @@ jobs:
       - run: timeout --signal=KILL 1200 npm run test:e2e
         env:
           PLAYWRIGHT_JUNIT: .tmp/e2e-junit.xml
+          BOT_E2E_WORKERS: ${{ needs.plan.outputs.e2e-workers }}
           BOT_E2E_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
 
       # List after the build, without BOT_E2E_SHARD. This collects IDs only.
@@ -246,7 +351,7 @@ jobs:
   # turn into a successful skipped dependent job.
   e2e:
     name: e2e
-    needs: e2e-shards
+    needs: [plan, e2e-shards]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -256,17 +361,17 @@ jobs:
           SHARD_RESULT: ${{ needs.e2e-shards.result }}
         run: test "$SHARD_RESULT" = success
       - uses: actions/checkout@v7
-        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        if: needs.plan.outputs.e2e-total == '2'
         with:
           persist-credentials: false
       - uses: actions/setup-node@v7
-        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        if: needs.plan.outputs.e2e-total == '2'
         with:
           node-version: 22
       - uses: actions/download-artifact@v8
-        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        if: needs.plan.outputs.e2e-total == '2'
         with:
           pattern: e2e-coverage-*
           path: .tmp/e2e-shards
-      - if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+      - if: needs.plan.outputs.e2e-total == '2'
         run: node test/framework/e2e-shards.mjs .tmp/e2e-shards

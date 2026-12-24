@@ -118,7 +118,9 @@ export function writeResults(plan, input, options = {}, directory = '.tmp') {
 // candidate, never an automatic edit to CI or the checked-in weights.
 export function candidateWeights(plan, balances, weights = loadWeights()) {
   assert.ok(balances.length >= 3, 'use at least three complete comparable runs');
-  const checkedBalances = balances.map(balance => mergeReports(plan, balance.reports));
+  // Runs with another worker count load the machine differently: compare only samples taken with one.
+  const { jobs } = balances[0].reports[0];
+  const checkedBalances = balances.map(balance => mergeReports(plan, balance.reports, { jobs }));
   assert.equal(new Set(checkedBalances.map(balance => balance.runId)).size, balances.length, 'use distinct workflow runs, not repeated files or attempts');
   const values = new Map();
   for (const balance of checkedBalances) {
@@ -145,16 +147,18 @@ export function readReports(directory) {
   });
 }
 
-// The gate gets its expected coverage from the trigger, never from the reports that arrived.
-export function unitGatePlan(sets, event) {
-  return planShards(sets, event === 'pull_request' || event === 'merge_group' ? 4 : 2);
+// The gate gets its expected coverage from the plan job of checks.yml, never from the reports that arrived.
+export function unitGatePlan(sets, env = process.env) {
+  const [shards, jobs] = [env.BOT_UNIT_SHARDS, env.BOT_UNIT_JOBS].map(Number);
+  assert.ok([shards, jobs].every(value => Number.isSafeInteger(value) && value > 0), 'BOT_UNIT_SHARDS and BOT_UNIT_JOBS must be positive integers');
+  return { plan: planShards(sets, shards), jobs };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const [command, ...paths] = process.argv.slice(2);
   if (command === 'merge' && paths.length === 1) {
-    const plan = unitGatePlan(discoverSets(), process.env.GITHUB_EVENT_NAME);
-    const result = writeResults(plan, readReports(paths[0]), { revision: process.env.GITHUB_SHA, runId: process.env.GITHUB_RUN_ID,
+    const { plan, jobs } = unitGatePlan(discoverSets());
+    const result = writeResults(plan, readReports(paths[0]), { jobs, revision: process.env.GITHUB_SHA, runId: process.env.GITHUB_RUN_ID,
       attempt: process.env.GITHUB_RUN_ATTEMPT ? Number(process.env.GITHUB_RUN_ATTEMPT) : Infinity });
     const text = ['| Shard | Sets | Tests | Pool seconds | Estimated work | CPU |', '|---|---:|---:|---:|---:|---|',
       ...result.shards.map(shard => `| ${shard.index} | ${shard.sets} | ${shard.tests} | ${shard.seconds.toFixed(1)} | ${shard.estimatedSeconds.toFixed(1)} | ${shard.machine.cpu} |`),
