@@ -99,3 +99,30 @@ test('the visible warning has its own stylesheet rule', () => {
   assert.match(css, /\.view-warning\{[^}]*background:/, 'a .view-warning rule must give the status line its own background');
   assert.match(css, /\.view-warning\{[^}]*color:/, 'and its own text colour');
 });
+
+for (const delayed of ['/api/integrations', '/api/integrations/check']) {
+  test(`a late ${delayed} response cannot replace the hidden project count or trigger more requests`, async () => {
+    const pending = Promise.withResolvers();
+    const started = Promise.withResolvers();
+    const page = loadConsole(['static/app.js', 'static/views.js'], (method, path) => {
+      if (path === delayed) {
+        started.resolve();
+        return pending.promise;
+      }
+      if (path.startsWith('/api/installations/hidden?')) return [200, { repositories: [{ ...row, hidden: true }], syncs: [] }];
+      return [200, { integrations: [], repositories: [] }];
+    });
+    page.run("var projectRoute = () => null; me = {role: 'super_admin'}; tab = 'projects';");
+    const previous = page.run('render()');
+    await started.promise;
+    page.$('hidden-filter').checked = true;
+    await page.run('render()');
+    assert.equal(page.$('count').textContent, '1 个已隐藏仓库');
+    const requests = [...page.requests];
+
+    pending.resolve([200, { integrations: [] }]);
+    await previous;
+    assert.equal(page.$('count').textContent, '1 个已隐藏仓库');
+    assert.deepEqual(page.requests, requests);
+  });
+}

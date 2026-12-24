@@ -72,6 +72,8 @@ async function render(quiet = false) {
         else projectCheckRead('integrations', integrations, 'checked_at');
       }
     } catch {}
+    // A newer list may already own the counter, including when the cache read failed.
+    if (request !== renderVersion) return;
     if (!integrations.length) {
       checked = true;
       // #869: this inline check is the one a cold start or an emptied cache runs, and its failure used to be swallowed too.
@@ -83,7 +85,7 @@ async function render(quiet = false) {
     // What a check just returned is not checked again here, even if part of it is still stale.
     staleIntegrations = !checked && integrations.some(item => item.stale);
   }
-  if (tab !== pageTab || consoleTabs.includes(tab)) return;
+  if (request !== renderVersion || tab !== pageTab || consoleTabs.includes(tab)) return;
   const endpoint = taskTab ? 'tasks' : tab === 'projects' ? 'repositories' : tab;
   const address = tab === 'projects' ? projectListAddress(hiddenView, params) : `/api/${endpoint}${listTabs.includes(tab) ? '?' + params : ''}`;
   let result;
