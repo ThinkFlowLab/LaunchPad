@@ -178,12 +178,16 @@ async function createOverrideFixture(t, options = {}) {
   const apiUrl = 'http://127.0.0.1:' + server.address().port;
   const h = await harness(t, undefined, { githubUrl: apiUrl });
   const { admin } = await setup(h);
-  const a = await account(admin, { token: 'fixture-token' });
+  const a = await account(admin, { token: options.token ?? 'fixture-token' });
   await repository(admin, a.id, '101');
   await seed(h.store, "UPDATE policies SET enabled=1, capability_ceiling='comment' WHERE repository_id='101'");
-  await h.store.pg.sql`INSERT INTO github_actors(account_id, actor_id, login, updated_at)
-    VALUES (${a.id}, ${String(botId)}, ${botLogin}, now())
-    ON CONFLICT (account_id) DO UPDATE SET actor_id = excluded.actor_id, login = excluded.login`;
+  if (options.seedActor !== false) {
+    const cachedActorId = options.cachedBotId ?? botId;
+    const cachedActorLogin = options.cachedBotLogin ?? botLogin;
+    await h.store.pg.sql`INSERT INTO github_actors(account_id, actor_id, login, updated_at)
+      VALUES (${a.id}, ${String(cachedActorId)}, ${cachedActorLogin}, now())
+      ON CONFLICT (account_id) DO UPDATE SET actor_id = excluded.actor_id, login = excluded.login`;
+  }
   const deliver = async (event, payload, deliveryId) => {
     // Send through real HTTP webhook endpoint -> webhook_inbox (:interactive lane) -> WebhookProcessor!
     return h.hook(a.path, a.secret, deliveryId, payload, {
@@ -224,12 +228,18 @@ test('human maintainer native Dismiss review deterministically clears Check Run 
     { id: 703, pull_request_review_id: 499, user: { id: 999, login: 'fixture-bot' }, in_reply_to_id: null, path: 'src/c.ts', body: 'Non-blocking note' },
     { id: 704, pull_request_review_id: 502, user: { id: 888, login: 'other-human' }, in_reply_to_id: null, path: 'src/d.ts', body: 'Human comment' },
     { id: 705, pull_request_review_id: 501, user: { id: 999, login: 'fixture-bot' }, in_reply_to_id: 701, path: 'src/a.ts', body: 'Bot reply' },
+    { id: 706, pull_request_review_id: 499, user: { id: 999, login: 'fixture-bot' }, in_reply_to_id: null, path: 'src/e.ts', body: 'Previously metric-dismissed non-blocking suggestion' },
+    { id: 707, pull_request_review_id: 498, user: { id: 999, login: 'fixture-bot' }, in_reply_to_id: null, path: 'src/f.ts', body: 'Unrelated COMMENT-review suggestion not in findings table' },
+    { id: 708, pull_request_review_id: 501, user: { id: 999, login: 'fixture-bot' }, in_reply_to_id: null, path: 'src/g.ts', body: 'Non-blocking nit posted alongside blocking review 501' },
   );
   f.state.threads.push(
     { id: 'th-701', isResolved: false, first: 701 },
     { id: 'th-702', isResolved: false, first: 702 },
     { id: 'th-703', isResolved: false, first: 703 },
     { id: 'th-704', isResolved: false, first: 704 },
+    { id: 'th-706', isResolved: false, first: 706 },
+    { id: 'th-707', isResolved: false, first: 707 },
+    { id: 'th-708', isResolved: false, first: 708 },
   );
   f.state.timelineEvents.push({
     event: 'review_dismissed',
@@ -241,10 +251,12 @@ test('human maintainer native Dismiss review deterministically clears Check Run 
   });
 
   await f.h.store.pg.sql`
-    INSERT INTO pr_ai_review_findings(id, repository_id, pr_number, task_id, head_sha, comment_id, finding_ref, format, actionable, severity, rule_id, path, title, body_excerpt, created_at)
-    VALUES ('f-1', '101', 7, 't-1', ${HEAD_A}, 701, 'comment:701', 'inline', 1, 'high', 'review.logic', 'src/a.ts', 'Null dereference', 'Guard null input', '2026-12-25T00:00:00Z'),
-           ('f-2', '101', 7, 't-1', ${HEAD_A}, 702, 'comment:702', 'inline', 1, 'medium', 'review.concurrency', 'src/b.ts', 'Cache race', 'Serialize write', '2026-12-25T00:00:01Z'),
-           ('f-3', '101', 7, 't-1', ${HEAD_A}, 703, 'comment:703', 'inline', 0, 'low', 'review.general', 'src/c.ts', 'Optional note', 'Keep for reference', '2026-12-25T00:00:02Z')
+    INSERT INTO pr_ai_review_findings(id, repository_id, pr_number, task_id, head_sha, comment_id, finding_ref, format, actionable, severity, rule_id, path, title, body_excerpt, dismissed_at, created_at)
+    VALUES ('f-1', '101', 7, 't-1', ${HEAD_A}, 701, 'comment:701', 'inline', 1, 'high', 'review.logic', 'src/a.ts', 'Null dereference', 'Guard null input', NULL, '2026-12-25T00:00:00Z'),
+           ('f-2', '101', 7, 't-1', ${HEAD_A}, 702, 'comment:702', 'inline', 1, 'medium', 'review.concurrency', 'src/b.ts', 'Cache race', 'Serialize write', NULL, '2026-12-25T00:00:01Z'),
+           ('f-3', '101', 7, 't-1', ${HEAD_A}, 703, 'comment:703', 'inline', 0, 'low', 'review.general', 'src/c.ts', 'Optional note', 'Keep for reference', NULL, '2026-12-25T00:00:02Z'),
+           ('f-4', '101', 7, 't-1', ${HEAD_A}, 706, 'comment:706', 'inline', 0, 'low', 'review.style', 'src/e.ts', 'Style nit', 'Already marked dismissed in metrics', '2026-12-25T00:00:03Z', '2026-12-25T00:00:02Z'),
+           ('f-5', '101', 7, 't-1', ${HEAD_A}, 708, 'comment:708', 'inline', 0, 'low', 'review.style', 'src/g.ts', 'Optional nit on blocking review', 'Non-blocking note on review 501', NULL, '2026-12-25T00:00:02Z')
   `;
 
   // Deliver realistic GitHub `pull_request_review` `dismissed` webhook (note review.state is already 'dismissed' in GitHub webhooks!).
@@ -279,10 +291,11 @@ test('human maintainer native Dismiss review deterministically clears Check Run 
   assert.deepEqual(f.state.dismissals.map(d => d.id), [500]);
   assert.equal(f.state.reviews.find(r => r.id === 502).state, 'CHANGES_REQUESTED');
 
-  // Open bot blocking threads (701, 702) were resolved; non-blocking (703) and human (704) stayed open.
+  // Open bot blocking threads (701, 702) were resolved; non-blocking (703, 706, 707, 708) and human (704) stayed open.
   assert.deepEqual(f.state.resolvedThreadIds.sort(), ['th-701', 'th-702']);
-  assert.equal(f.state.threads.find(th => th.id === 'th-703').isResolved, false);
-  assert.equal(f.state.threads.find(th => th.id === 'th-704').isResolved, false);
+  for (const untouched of ['th-703', 'th-704', 'th-706', 'th-707', 'th-708']) {
+    assert.equal(f.state.threads.find(th => th.id === untouched).isResolved, false, `${untouched} must stay open`);
+  }
 
   // Persisted waiver row, pr_ai_review_findings.dismissed_at telemetry, and audit record.
   const waivers = await readPrHumanWaivers(f.h.store, '101', 7);
@@ -296,8 +309,10 @@ test('human maintainer native Dismiss review deterministically clears Check Run 
   assert.deepEqual(waivers[0].dismissed_review_ids, [500]);
   assert.deepEqual(waivers[0].resolved_comment_ids.sort((a, b) => a - b), [701, 702]);
 
-  const findings = await f.h.store.pg.sql`SELECT id, dismissed_at FROM pr_ai_review_findings WHERE repository_id='101' AND pr_number=7 ORDER BY id`;
-  assert.ok(findings.every(row => row.dismissed_at !== null), 'pending findings marked dismissed_at');
+  const findings = await f.h.store.pg.sql`SELECT id, actionable, dismissed_at FROM pr_ai_review_findings WHERE repository_id='101' AND pr_number=7 ORDER BY id`;
+  assert.ok(findings.filter(row => Number(row.actionable) === 1).every(row => row.dismissed_at !== null), 'blocking findings marked dismissed_at');
+  assert.equal(findings.find(row => row.id === 'f-3').dismissed_at, null, 'non-blocking finding f-3 not marked dismissed_at');
+  assert.equal(findings.find(row => row.id === 'f-5').dismissed_at, null, 'non-blocking finding f-5 not marked dismissed_at');
 
   await f.h.store.auditWritten();
   const audits = await f.h.store.pg.sql`SELECT user_id, action, resource_id FROM audit WHERE repository_id='101' AND action='review.human_dismiss_override'`;
@@ -718,4 +733,59 @@ test('PR review TaskEngine run injects ../context/trusted_participants.json and 
   assert.deepEqual(promptObj.trusted_participants.code_owners.resolved_logins, ['owner-base']);
   assert.equal(promptObj.trusted_participants.waived_findings.length, 1);
   assert.ok(promptObj.context_files.includes('../context/trusted_participants.json'));
+});
+
+test('live actor identification catches rotated PAT bot_account self-dismissal and recovers from stale or missing github_actors cache', async t => {
+  // Stale github_actors cache still points to old id 888, while live PAT token belongs to rotated account 991.
+  const f = await createOverrideFixture(t, {
+    token: 'rotated-pat-token-991',
+    botId: 991,
+    botLogin: 'rotated-pat-bot',
+    cachedBotId: 888,
+    cachedBotLogin: 'stale-old-bot',
+  });
+  f.state.runs.push({
+    id: 109,
+    name: 'launchpad/code-review',
+    head_sha: HEAD_A,
+    external_id: `launchpad/code-review:${HEAD_A}`,
+    status: 'completed',
+    conclusion: 'action_required',
+    output: { title: '发现问题', summary: 'old' },
+  });
+
+  // 1. Rotated PAT bot (sender.type === 'User', id 991) dismisses its own review -> MUST be rejected via live /user lookup!
+  const selfDismiss = await handleHumanReviewDismissal(f.h.store, '101', 'pull_request_review', {
+    action: 'dismissed',
+    sender: { type: 'User', id: 991, login: 'rotated-pat-bot' },
+    review: { id: 901, user: { id: 991, login: 'rotated-pat-bot', type: 'User' }, state: 'changes_requested', commit_id: HEAD_A },
+    pull_request: {
+      number: 7, state: 'open', draft: false,
+      user: { id: 800, login: 'pr-author', type: 'User' },
+      head: { sha: HEAD_A, ref: 'feat/x', repo: { id: 101 } },
+      base: { sha: BASE_SHA, ref: 'main', repo: { id: 101 } },
+    },
+  }, 'deliv-rotated-pat-self', { githubUrl: f.apiUrl });
+  assert.equal(selfDismiss.handled, false);
+  assert.equal(selfDismiss.skipped, 'sender_is_repo_bot');
+  assert.equal(f.state.runs[0].conclusion, 'action_required', 'rotated PAT self-dismissal never clears Check Run');
+  assert.ok(f.state.requests.includes('GET /user'), 'live connect identified current PAT actor');
+
+  // 2. Empty github_actors cache + legitimate human dismissal of rotated PAT review -> MUST succeed via live actor identity!
+  await f.h.store.pg.sql`DELETE FROM github_actors WHERE account_id = ${f.account.id}`;
+  const humanDismiss = await handleHumanReviewDismissal(f.h.store, '101', 'pull_request_review', {
+    action: 'dismissed',
+    sender: { type: 'User', id: 801, login: 'alice' },
+    review: { id: 901, user: { id: 991, login: 'rotated-pat-bot', type: 'User' }, state: 'changes_requested', commit_id: HEAD_A },
+    pull_request: {
+      number: 7, state: 'open', draft: false,
+      user: { id: 800, login: 'pr-author', type: 'User' },
+      head: { sha: HEAD_A, ref: 'feat/x', repo: { id: 101 } },
+      base: { sha: BASE_SHA, ref: 'main', repo: { id: 101 } },
+    },
+    dismissal_message: 'Verified after token rotation',
+  }, 'deliv-rotated-pat-human', { githubUrl: f.apiUrl });
+  assert.equal(humanDismiss.handled, true);
+  assert.equal(f.state.runs[0].conclusion, 'success');
+  assert.equal(f.state.runs[0].output.title, '由 @alice 撤销阻断并放行');
 });

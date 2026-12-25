@@ -363,13 +363,13 @@ export async function handleHumanReviewDismissal(
     return { handled: false, skipped: 'repository_mismatch' };
   }
 
-  let bot = await resolveBotIdentity(store, repositoryId);
-  const senderCheck = isHumanSender(p.sender, bot);
-  if (!senderCheck.ok) {
-    return { handled: false, skipped: senderCheck.reason };
-  }
-  if (!isRepoBotUser(review.user, bot)) {
-    return { handled: false, skipped: 'not_bot_review' };
+  // Fast pre-check for non-human senders (Bot accounts / invalid sender) before opening a GitHub client.
+  // Repo-bot identity comparison is deferred until after live `github.connect(true, ...)` so stale or
+  // empty `github_actors` cache (for example after PAT rotation) can never misclassify a PAT bot as a
+  // human or prematurely reject a legitimate human dismissal as `not_bot_review`.
+  const preSenderCheck = isHumanSender(p.sender, { bot_actor_id: null, bot_login: null });
+  if (!preSenderCheck.ok) {
+    return { handled: false, skipped: preSenderCheck.reason };
   }
 
   // Fast reject when payload explicitly names a non-CHANGES_REQUESTED prior state (e.g. APPROVED/COMMENTED).
@@ -399,9 +399,9 @@ export async function handleHumanReviewDismissal(
   const github = new GitHub(store, repo, redactor, async () => {}, options.githubUrl);
   github.purpose = 'review_human_override';
   try {
-    await github.connect(true, undefined, { pull_requests: 'write', checks: 'write' }, false);
-    bot = await resolveBotIdentity(store, repositoryId, { login: github.actorLogin, actorId: github.actorId });
-    // Defense-in-depth re-check with live actor identity (especially for PAT bot_account with sender.type === 'User').
+    await github.connect(true, undefined, { pull_requests: 'write', checks: 'write' });
+    const bot = await resolveBotIdentity(store, repositoryId, { login: github.actorLogin, actorId: github.actorId });
+    // Authoritative check with live actor identity (especially for PAT bot_account with sender.type === 'User').
     const liveSenderCheck = isHumanSender(p.sender, bot);
     if (!liveSenderCheck.ok) {
       return { handled: false, skipped: liveSenderCheck.reason };
@@ -434,22 +434,39 @@ export async function handleHumanReviewDismissal(
     );
     const safeReason = reason ? publicText(reason, redactor).trim().slice(0, MAX_REASON_CHARS) : '';
 
-    // Snapshot open findings before updating dismissed_at so Check Run summary & persisted waiver stay accurate across retries.
+    // Read all PR findings so Check Run summary, waiver persistence, and blocking-thread allowlisting stay accurate
+    // even when non-blocking comments were already dismissed in metrics or came from separate COMMENT reviews.
     let pendingFindings: any[] = [];
-    let nonBlockingCommentIds = new Set<number>();
+    let pendingBlockingCommentIds = new Set<number>();
+    let knownNonBlockingCommentIds = new Set<number>();
     try {
-      pendingFindings = await store.pg.sql`
-        SELECT id, finding_ref, comment_id, actionable, severity, rule_id, path, title, body_excerpt
+      const allPrFindings = await store.pg.sql`
+        SELECT id, finding_ref, comment_id, actionable, severity, rule_id, path, title, body_excerpt, resolved_at, dismissed_at
         FROM pr_ai_review_findings
         WHERE repository_id = ${repositoryId}
           AND pr_number = ${prNumber}
-          AND resolved_at IS NULL
-          AND dismissed_at IS NULL
         ORDER BY CASE severity WHEN 'high' THEN 0 WHEN 'medium' THEN 1 WHEN 'low' THEN 2 ELSE 3 END, created_at ASC, id ASC
       `;
-      nonBlockingCommentIds = new Set(
+      pendingFindings = allPrFindings.filter(row => row.resolved_at == null && row.dismissed_at == null);
+      const anyBlockingCommentIds = new Set(
+        allPrFindings
+          .filter(row => Number(row.actionable) === 1 && Number.isSafeInteger(Number(row.comment_id)) && Number(row.comment_id) > 0)
+          .map(row => Number(row.comment_id)),
+      );
+      pendingBlockingCommentIds = new Set(
         pendingFindings
-          .filter(row => Number(row.actionable) === 0 && Number.isSafeInteger(Number(row.comment_id)) && Number(row.comment_id) > 0)
+          .filter(row => Number(row.actionable) === 1 && Number.isSafeInteger(Number(row.comment_id)) && Number(row.comment_id) > 0)
+          .map(row => Number(row.comment_id)),
+      );
+      knownNonBlockingCommentIds = new Set(
+        allPrFindings
+          .filter(
+            row =>
+              Number(row.actionable) === 0
+              && Number.isSafeInteger(Number(row.comment_id))
+              && Number(row.comment_id) > 0
+              && !anyBlockingCommentIds.has(Number(row.comment_id)),
+          )
           .map(row => Number(row.comment_id)),
       );
     } catch { /* pr_ai_review_findings absent in minimal fixtures */ }
@@ -480,10 +497,35 @@ export async function handleHumanReviewDismissal(
       );
     } catch { /* best-effort */ }
 
+    const residualBlocking = allReviews.filter(
+      (r: any) =>
+        r
+        && Number(r.id) !== reviewId
+        && Number.isSafeInteger(Number(r.id))
+        && Number(r.id) > 0
+        && isRepoBotUser(r.user, bot)
+        && String(r.state || '').toUpperCase() === 'CHANGES_REQUESTED',
+    );
+    const blockingReviewIds = new Set<number>([
+      reviewId,
+      ...residualBlocking.map((r: any) => Number(r.id)),
+    ]);
+    // Strict allowlist: resolve only bot top-level comments explicitly tracked as open blocking findings,
+    // or posted directly on the dismissed/residual blocking reviews and not classified as non-blocking.
+    // Unrelated COMMENT-review suggestions and previously dismissed non-blocking comments are never touched.
+    const isBlockingInlineComment = (c: any): boolean => {
+      const cid = Number(c?.id);
+      if (!Number.isSafeInteger(cid) || cid < 1) return false;
+      if (pendingBlockingCommentIds.has(cid)) return true;
+      const commentReviewId = Number(c?.pull_request_review_id);
+      return Number.isSafeInteger(commentReviewId)
+        && blockingReviewIds.has(commentReviewId)
+        && !knownNonBlockingCommentIds.has(cid);
+    };
+
     if (waivedFindings.length === 0 && botTopLevelComments.length > 0) {
-      for (const c of botTopLevelComments.slice(0, MAX_WAIVED_FINDINGS)) {
+      for (const c of botTopLevelComments.filter(isBlockingInlineComment).slice(0, MAX_WAIVED_FINDINGS)) {
         const cid = Number(c.id);
-        if (nonBlockingCommentIds.has(cid) && Number(c.pull_request_review_id) !== reviewId) continue;
         const details = resolvedCommentDetails(c.body);
         waivedFindings.push({
           finding_ref: `comment:${cid}`,
@@ -519,15 +561,6 @@ export async function handleHumanReviewDismissal(
 
     // 2. Best-effort cleanup: dismiss any other residual active bot CHANGES_REQUESTED reviews on this PR.
     const dismissedReviewIds: number[] = [];
-    const residualBlocking = allReviews.filter(
-      (r: any) =>
-        r
-        && Number(r.id) !== reviewId
-        && Number.isSafeInteger(Number(r.id))
-        && Number(r.id) > 0
-        && isRepoBotUser(r.user, bot)
-        && String(r.state || '').toUpperCase() === 'CHANGES_REQUESTED',
-    );
     for (const stale of residualBlocking) {
       const staleId = Number(stale.id);
       try {
@@ -543,11 +576,7 @@ export async function handleHumanReviewDismissal(
 
     // 3. Best-effort cleanup: resolve open bot top-level blocking inline threads on this PR.
     const resolvedCommentIds: number[] = [];
-    const candidateComments = botTopLevelComments.filter(c => {
-      const cid = Number(c.id);
-      if (Number(c.pull_request_review_id) === reviewId) return true;
-      return !nonBlockingCommentIds.has(cid);
-    });
+    const candidateComments = botTopLevelComments.filter(isBlockingInlineComment);
     if (candidateComments.length > 0) {
       try {
         const threads = await listOpenReviewThreads(github, prNumber);
@@ -611,6 +640,7 @@ export async function handleHumanReviewDismissal(
         SET dismissed_at = COALESCE(dismissed_at, ${nowIso})
         WHERE repository_id = ${repositoryId}
           AND pr_number = ${prNumber}
+          AND actionable = 1
           AND resolved_at IS NULL
           AND dismissed_at IS NULL
       `;
