@@ -105,13 +105,12 @@ let active = 0, peak = 0, stopping = false;
 const database = await testRunDatabase();
 for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => { stopping = true; database.stopSync(); for (const child of children) stop(child, signal); });
 console.log(`# ${sets.size} test sets, up to ${jobs} at a time, in ${run}; a set still running after ${limit}s is stopped (BOT_TEST_SET_TIMEOUT)`);
-// #973: without the runner's dependencies role-conversation stops at pi_runtime_unavailable and integration-engine at
-// waiting_environment, and neither error names the missing install step, so a full local run reads as two
-// implementation regressions. Say it next to the banner, before any red is read, and stay silent when the SDK is
-// there. BOT_RUNNER_DIR is the directory to check (default `runner`); the test that pins this line points it elsewhere.
+// Missing runner dependencies surface as pi_runtime_unavailable or waiting_environment.
+// Point to the install step before these suites run. BOT_RUNNER_DIR can override the default checkout.
 const runnerDir = process.env.BOT_RUNNER_DIR || 'runner';
 if (!existsSync(join(runnerDir, 'node_modules', '@earendil-works', 'pi-coding-agent', 'package.json')))
-  console.log(`# runner dependencies missing under ${runnerDir}/node_modules: role-conversation (test/st/src/roles/role-conversation.test.mjs) and integration-engine (test/st/src/tasks/integration-engine.test.mjs) fail for that reason\n`
+  console.log(`# runner dependencies missing under ${runnerDir}/node_modules. Required by role-conversation (test/st/src/roles/role-conversation.test.mjs),\n`
+    + '#   integration-engine (test/st/src/tasks/integration-engine.test.mjs) and integration-merge-intent (test/st/src/tasks/integration-merge-intent.test.mjs).\n'
     + '#   install them with: npm ci --prefix runner --omit=dev --ignore-scripts   (CONTRIBUTING.md)');
 
 function baseChildEnv(root, network) {

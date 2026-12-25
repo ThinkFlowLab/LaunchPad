@@ -1,5 +1,4 @@
-// #973: a checkout without the project runner's dependencies turns two test files into failures whose own output
-// names no cause (role-conversation stops at pi_runtime_unavailable, integration-engine at waiting_environment).
+// Without the runner dependencies, role conversations and integration tests fail without naming the missing install step.
 // The test runner must report that gap and the install command next to its banner, and say nothing when the
 // dependencies are there. BOT_RUNNER_DIR points the check at another directory, which is how these cases build a
 // missing and a present runner without touching the checkout's own runner/node_modules.
@@ -60,7 +59,8 @@ test('a checkout without the runner dependencies names them and the install comm
   assert.ok(banner >= 0, `the runner must print its banner:\n${output}`);
   const beside = lines.slice(banner + 1, banner + 4).join('\n');
   assert.ok(beside.includes(missing), `the banner line must be followed by the missing-dependency notice:\n${output}`);
-  for (const needle of ['role-conversation', 'test/st/src/roles/role-conversation.test.mjs', 'integration-engine', 'test/st/src/tasks/integration-engine.test.mjs', install, 'CONTRIBUTING.md'])
+  for (const needle of ['role-conversation', 'test/st/src/roles/role-conversation.test.mjs', 'integration-engine', 'test/st/src/tasks/integration-engine.test.mjs',
+    'integration-merge-intent', 'test/st/src/tasks/integration-merge-intent.test.mjs', install, 'CONTRIBUTING.md'])
     assert.ok(beside.includes(needle), `the notice must name ${needle}:\n${beside}`);
 });
 

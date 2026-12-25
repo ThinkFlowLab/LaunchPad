@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync,writeFileSync,mkdirSync,copyFileSync,cpSync,existsSync} from 'node:fs';
 import {join} from 'node:path';
-import {fixture} from '../../st/src/tasks/integration-engine.test.mjs';
+import {fixture} from '../../fixtures/integration-engine.mjs';
 import { openStore, seed, seedRoleHead } from '../../fixtures/store.mjs';
 import {TaskRecords} from '../../../dist/tasks/service.js';
 import {evaluateDelivery} from '../../../dist/tasks/acceptance.js';

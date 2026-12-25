@@ -35,7 +35,7 @@ npm ci
 npm ci --prefix runner --omit=dev --ignore-scripts
 ```
 
-> 说明：完整运行单元测试前需要安装 `runner/` 依赖（`npm ci --prefix runner --omit=dev --ignore-scripts`），否则依赖真实 Pi SDK 的测试集（如 `role-conversation`、`integration-engine`）会失败。CI 会设置 `BOT_REQUIRE_PI=1` 强制校验。
+> 说明：完整运行单元测试前需要安装 `runner/` 依赖（`npm ci --prefix runner --omit=dev --ignore-scripts`），否则依赖真实 Pi SDK 的测试集（如 `role-conversation`、`integration-engine`、`integration-merge-intent`）会失败。CI 会设置 `BOT_REQUIRE_PI=1` 强制校验。
 
 ## 检查与测试
 

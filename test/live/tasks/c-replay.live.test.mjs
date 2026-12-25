@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync,writeFileSync,mkdirSync,copyFileSync,chmodSync} from 'node:fs';
 import {join} from 'node:path';
-import {fixture} from '../../st/src/tasks/integration-engine.test.mjs';
+import {fixture} from '../../fixtures/integration-engine.mjs';
 import { openStore, seed } from '../../fixtures/store.mjs';
 import {evaluateDelivery} from '../../../dist/tasks/acceptance.js';
 import {acceptanceFixture} from '../../fixtures/acceptance-fixture.mjs';
