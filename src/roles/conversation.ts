@@ -52,7 +52,8 @@ export interface ConversationSource {
 /** Shared non-task role entry. It uses the same role resolver, harnesses, tools, model ledger and budgets as tasks. */
 export class RoleConversations {
   private readonly active = new Map<string, AbortController>();
-  constructor(readonly store: Store, readonly tasks: TaskCommands, readonly manager?: Manager) {}
+  constructor(readonly store: Store, readonly tasks: TaskCommands, readonly manager?: Manager,
+    private readonly resolveHarness = roleHarness) {}
   stop(): void { for (const controller of this.active.values()) controller.abort(); }
   async run(source: ConversationSource): Promise<{ id: string; message: string; replayed?: boolean }> {
     await assertTaskSource(this.store, source.caller); source.guard();
@@ -68,7 +69,7 @@ export class RoleConversations {
     const resolved = await resolveRole(this.store,source.caller.project_id,source.caller.role,'conversation'), snapshot = resolved.snapshot;
     if (snapshot.kind === 'evaluator') return fail(403,'conversation_role_unavailable');
     if (snapshot.environment.id.startsWith('isolated-')) return stop('unsupported_capability','waiting_configuration','当前会话入口尚未提供隔离运行环境，不能退回共享环境。');
-    const driver = roleHarness(snapshot.harness.id), budget = runBudget(snapshot), id = randomId(), lease = randomId(), controller = new AbortController();
+    const driver = this.resolveHarness(snapshot.harness.id), budget = runBudget(snapshot), id = randomId(), lease = randomId(), controller = new AbortController();
     // The role configuration as the last check read it: the synchronous checks (a run token's, the offered tools) use it.
     let configNow=await liveRoleConfiguration(this.store,source.caller.project_id);
     const checkSourceNow=()=>{checkTaskSource(this.store,source.caller,configNow);source.guard();if(source.fence()!==fence)fail(409,'conversation_source_changed');};

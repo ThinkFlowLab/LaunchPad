@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os';
 import { openStore, seed } from '../../../fixtures/store.mjs';
 import { TaskCommands } from '../../../../dist/tasks/commands.js';
 import { RoleConversations } from '../../../../dist/roles/conversation.js';
+import { roleHarness } from '../../../../dist/roles/harness.js';
 import { roleTaskCaller } from '../../../../dist/tasks/management.js';
 import { roleApi } from '../../../../dist/roles/api.js';
 import { knowledgeActor } from '../../../fixtures/knowledge-fixture.mjs';
@@ -95,6 +96,64 @@ for(const harness of ['codex','claude_code'])test(`non-task ${harness} uses its 
   await f.conversations.run(await f.next());assert.equal(copyGet(f.store, 'SELECT count(*) n FROM role_instances WHERE conversation_id=?',f.source.id).n,1);
   assert.equal(JSON.parse(copyGet(f.store, 'SELECT harness_state FROM role_instances WHERE id=?',instance.id).harness_state).sessionId,nativeSession);
   assert.equal(copyGet(f.store, 'SELECT count(*) n FROM model_requests').n,2);
+});
+
+// Keep the configured driver's metadata, preparation and real ledger. Control only the order in which
+// the adapter emits synchronous notifications and returns its response.
+function controlledConversation(f,respond){
+  const {store,tasks,manager}=f.conversations;
+  return new RoleConversations(store,tasks,manager,id=>({...roleHarness(id),adapter:spec=>()=>respond(spec)}));
+}
+
+test('conversation waits for a pending receipt and reconciles usage on the same row',{timeout:45000},async t=>{
+  const f=await fixture(t,'codex'),db=f.store.pg;
+  const pending=Promise.withResolvers(),emitted=Promise.withResolvers(),release=Promise.withResolvers();
+  t.signal.addEventListener('abort',()=>{pending.resolve();release.resolve();},{once:true});
+  let sequence=0,finished=false;
+  const conversations=controlledConversation(f,async spec=>{
+    const n=++sequence,turn={threadId:'thread',turnId:'turn-'+n};
+    spec.onHarnessEvent({type:'turn',phase:'started',...turn});
+    if(n===2)await pending.promise;
+    const usage=spec.onHarnessEvent({type:'usage',source:'codex_app_server',...turn,
+      delta:{input_tokens:100,output_tokens:10},thread_total:{input:100*n,output:10*n,total:110*n}});
+    spec.onHarnessEvent({type:'turn',phase:'ended',...turn});
+    // The callback is synchronous. If a bare write promise escapes, let it finish behind the barrier.
+    if(n===2)emitted.resolve(usage);
+    return 'A source-bound response';
+  });
+  await conversations.run(f.source);
+  // Hold the second insert inside its transaction while the adapter delivers usage and returns.
+  db.onBegin(async sql=>db.beforeCommit(async()=>{
+    const [row]=await sql`SELECT id FROM model_requests WHERE source_message='source-2' AND external_key LIKE '%:pending'`;
+    if(row){pending.resolve(row.id);await release.promise;}
+  },null));
+  const running=conversations.run(await f.next()).finally(()=>{finished=true;});
+  try{
+    await Promise.race([emitted.promise,running.then(()=>assert.fail('completed before usage'))]);
+    const [visible]=await db.sql`SELECT count(*)::int AS n FROM model_requests`;
+    assert.equal(visible.n,1);
+    assert.equal(finished,false);
+  }finally{release.resolve();}
+  await running;
+  const rows=await db.sql`SELECT id,source_message,input_tokens,output_tokens FROM model_requests ORDER BY source_message`;
+  assert.equal(rows.length,2);
+  assert.equal(rows[1].id,await pending.promise);
+  assert.deepEqual(rows.map(r=>[r.source_message,Number(r.input_tokens),Number(r.output_tokens)]),
+    [['source-1',100,10],['source-2',100,10]]);
+});
+
+test('a rejected external request write fails the conversation instead of completing the turn',async t=>{
+  const f=await fixture(t,'codex'),db=f.store.pg,error=new Error('receipt write rejected');
+  db.onBegin(async sql=>db.beforeCommit(async()=>{
+    if((await sql`SELECT 1 FROM model_requests WHERE external_key LIKE '%:rejected'`).length)throw error;
+  },null));
+  const conversations=controlledConversation(f,async spec=>{
+    spec.onExternalRequest({key:'rejected',model:'external',source:'provider_requests',input_tokens:10,output_tokens:1,finished:true});
+    return 'A source-bound response';
+  });
+  await assert.rejects(conversations.run(f.source),reason=>reason===error);
+  const [turn]=await db.sql`SELECT state FROM role_conversation_turns`;
+  assert.equal(turn.state,'failed');
 });
 
 test('conversation limits honor configured values beyond the default reply limit and preserve default output',async t=>{
