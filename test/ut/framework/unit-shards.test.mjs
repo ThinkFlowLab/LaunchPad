@@ -265,16 +265,13 @@ test('the workflow keeps the unit gate dependent on the static checks and all pl
   assert.equal(step.env.BOT_TEST_JOBS, '${{ needs.plan.outputs.unit-jobs }}'); assert.equal(step.env.BOT_REQUIRE_PI, '1');
   assert.equal(step.env.BOT_TEST_SHARD, '${{ matrix.shard }}/${{ strategy.job-total }}');
   assert.equal(gate.name, 'unit'); assert.deepEqual(gate.needs, ['plan', 'static', 'unit-shards']); assert.match(gate.if, /always\(\)/);
-  // Either the only part or the gate checks the report, against the plan job's numbers.
-  const mergeOf = job => job.steps.find(step => step.run === 'node test/framework/unit-shards.mjs merge .tmp/unit-shards');
-  assert.equal(mergeOf(shard).if, 'strategy.job-total == 1');
-  assert.equal(mergeOf(gate).if, "always() && needs.plan.outputs.unit-total != '1'");
-  for (const job of [shard, gate])
-    assert.deepEqual(mergeOf(job).env, { BOT_UNIT_SHARDS: '${{ needs.plan.outputs.unit-total }}', BOT_UNIT_JOBS: '${{ needs.plan.outputs.unit-jobs }}' });
-  assert.equal(mergeOf(shard)['continue-on-error'], undefined);
+  // The gate checks the reports against the plan job's numbers, so every part needs its upload.
+  const merge = gate.steps.find(step => step.run === 'node test/framework/unit-shards.mjs merge .tmp/unit-shards');
+  assert.equal(merge.if, 'always()');
+  assert.deepEqual(merge.env, { BOT_UNIT_SHARDS: '${{ needs.plan.outputs.unit-total }}', BOT_UNIT_JOBS: '${{ needs.plan.outputs.unit-jobs }}' });
   assert.equal(step.env.BOT_TEST_REPORT, '.tmp/unit-shards/unit-shard-${{ matrix.shard }}.json');
   const upload = shard.steps.find(item => item.with?.path === step.env.BOT_TEST_REPORT);
-  assert.equal(upload['continue-on-error'], '${{ strategy.job-total == 1 }}', 'parts that the gate merges need their upload');
+  assert.equal(upload['continue-on-error'], undefined);
   const results = gate.steps.find(step => step.env?.SHARD_RESULT);
   assert.deepEqual(results.env, { STATIC_RESULT: '${{ needs.static.result }}', SHARD_RESULT: '${{ needs.unit-shards.result }}' });
   assert.equal(results.run, 'test "$STATIC_RESULT" = success && test "$SHARD_RESULT" = success');

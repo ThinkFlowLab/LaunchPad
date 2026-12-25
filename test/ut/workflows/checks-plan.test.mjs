@@ -22,15 +22,12 @@ function plan(t, env) {
 const amd64 = { runner: 'ubuntu-latest', shell: 'bash -e {0}', 'unit-jobs': '4', 'e2e-workers': '4' };
 const split = { ...amd64, 'unit-shards': '[1,2,3,4]', 'unit-total': '4', 'e2e-shards': '[1,2]', 'e2e-total': '2' };
 
-test('pull requests of this repository and the merge queue run each suite whole on one arm64 pod', t => {
-  const outputs = plan(t, { GATE: 'true', FORK: 'false', ARM64: '' });
-  assert.equal(outputs.runner, 'ubuntu-2604-arm64');
-  assert.match(outputs.shell, /^runuser -u ci -- env HOME=\/home\/ci bash -e \{0\}$/, 'the suites do not run as root');
-  assert.equal(outputs['unit-shards'], '[1]');
-  assert.equal(outputs['e2e-shards'], '[1]');
-  // The scale set runs at most five pods at a time: a pull request and the merge queue must fit next to each other.
-  assert.ok(2 * (Number(outputs['unit-total']) + Number(outputs['e2e-total'])) <= 5, JSON.stringify(outputs));
-  assert.deepEqual(Object.keys(outputs).sort(), Object.keys(jobs.plan.outputs).sort());
+test('pull requests of this repository and the merge queue run on arm64 pods, split as on GitHub machines', t => {
+  assert.deepEqual(plan(t, { GATE: 'true', FORK: 'false', ARM64: '' }), {
+    ...split, runner: 'ubuntu-2604-arm64', 'unit-jobs': '16', 'e2e-workers': '12',
+    shell: 'runuser -u ci -- env HOME=/home/ci bash -e {0}', // The suites do not run as root.
+  });
+  assert.deepEqual(Object.keys(split).sort(), Object.keys(jobs.plan.outputs).sort());
 });
 
 test('forks and a disabled scale set fall back to GitHub machines, and Nightly always uses them', t => {

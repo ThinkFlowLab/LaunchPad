@@ -16,11 +16,11 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Where the suites run, and in how many parts. Pull requests from this repository and the merge queue use the arm64
-  # scale set ubuntu-2604-arm64: at most five pods at a time, each with 16 cores and 64 GB, but without Docker or an
-  # unprivileged user (.github/actions/bare-runner adds what the tests need). One pod runs a whole suite, so that two
-  # gates fit next to each other. More workers than cores are no faster, and tests with a time budget start to fail.
-  # These stay on GitHub's amd64 machines:
+  # Where the suites run, and in how many parts. A gate is split the same way everywhere; Nightly has more time and fewer
+  # parts. Pull requests from this repository and the merge queue use the arm64 scale set ubuntu-2604-arm64: pods with 16
+  # cores and 64 GB, but without Docker or an unprivileged user (.github/actions/bare-runner adds what the tests need).
+  # Only the parallelism inside a part follows the machine: more workers than cores are no faster, and tests with a time
+  # budget start to fail. These stay on GitHub's amd64 machines:
   # - Nightly, so that the architecture of the published images is still tested every day.
   # - Pull requests from forks, whose code should not run on our own machines.
   # - Everything, while the repository variable CI_ARM64 is off. Turn it off when the scale set is down: jobs waiting for
@@ -47,11 +47,9 @@ jobs:
         run: |
           runner=ubuntu-latest shell='bash -e {0}' unit=2 unit_jobs=4 e2e=1 e2e_workers=4
           if [ "$GATE" = true ]; then
-            if [ "$FORK" = true ] || [ "$ARM64" = off ]; then
-              unit=4 e2e=2
-            else
-              runner=ubuntu-2604-arm64 shell='runuser -u ci -- env HOME=/home/ci bash -e {0}'
-              unit=1 unit_jobs=16 e2e_workers=12
+            unit=4 e2e=2
+            if [ "$FORK" != true ] && [ "$ARM64" != off ]; then
+              runner=ubuntu-2604-arm64 shell='runuser -u ci -- env HOME=/home/ci bash -e {0}' unit_jobs=16 e2e_workers=12
             fi
           fi
           shards() { seq -s, 1 "$1" | sed 's/.*/[&]/'; }
@@ -161,20 +159,10 @@ jobs:
           BOT_TEST_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
           BOT_TEST_REPORT: .tmp/unit-shards/unit-shard-${{ matrix.shard }}.json
 
-      # One part runs everything and checks its own report: the pods lose connections to GitHub, and a failed upload must
-      # not fail a gate whose tests passed. bash is the runner's own user, which may write the job summary.
-      - if: strategy.job-total == 1
-        shell: bash
-        run: node test/framework/unit-shards.mjs merge .tmp/unit-shards
-        env:
-          BOT_UNIT_SHARDS: ${{ needs.plan.outputs.unit-total }}
-          BOT_UNIT_JOBS: ${{ needs.plan.outputs.unit-jobs }}
-
       # Keep every attempt. Diagnostic artifact names sort after unit-summary so the
       # generic board reader still finds its metrics within its bounded download budget.
       - uses: actions/upload-artifact@v7
         if: always()
-        continue-on-error: ${{ strategy.job-total == 1 }}
         with:
           name: unit-test-shard-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
           path: .tmp/unit-shards/unit-shard-${{ matrix.shard }}.json
@@ -190,7 +178,7 @@ jobs:
           key: ${{ steps.relay-cache.outputs.cache-primary-key }}
 
   # Keep the required check named unit. Success requires the static checks, every shard and a disjoint,
-  # complete report for the current source/weight plan; a run of one part has already checked that report.
+  # complete report for the current source/weight plan.
   unit:
     name: unit
     needs: [plan, static, unit-shards]
@@ -199,20 +187,17 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
-        if: needs.plan.outputs.unit-total != '1'
         with:
           persist-credentials: false
       - uses: actions/setup-node@v7
-        if: needs.plan.outputs.unit-total != '1'
         with:
           node-version: 22
       - uses: actions/download-artifact@v8
-        if: needs.plan.outputs.unit-total != '1'
         with:
           pattern: unit-test-shard-*
           path: .tmp/unit-shards
       - run: node test/framework/unit-shards.mjs merge .tmp/unit-shards
-        if: always() && needs.plan.outputs.unit-total != '1'
+        if: always()
         env:
           BOT_UNIT_SHARDS: ${{ needs.plan.outputs.unit-total }}
           BOT_UNIT_JOBS: ${{ needs.plan.outputs.unit-jobs }}
@@ -222,7 +207,7 @@ jobs:
           SHARD_RESULT: ${{ needs.unit-shards.result }}
         run: test "$STATIC_RESULT" = success && test "$SHARD_RESULT" = success
       - uses: actions/upload-artifact@v7
-        if: always() && needs.plan.outputs.unit-total != '1'
+        if: always()
         with:
           name: unit-test-balance-attempt-${{ github.run_attempt }}
           path: .tmp/unit-balance.json
