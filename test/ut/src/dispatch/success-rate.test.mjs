@@ -224,12 +224,15 @@ test('the success rate reads a table of production size through indexes, never a
   for (let i = 0; i < total; i++) {
     const created = -hours + i * hours / total, repository_id = 'r' + (1 + i % 4), key = `${repository_id}:${i}`;
     const base = { id: `e${i}`, repository_id, event_key: key, thread_key: key, created_at: at(created), decided_at: at(created + 0.01) };
-    if (i % 100 < 97) event(base);
+    // Give each branch a distinct backlog in the latest 1,000 events. With just a few active rows
+    // the shared thread-head index can cost as little as either state-specific index.
+    const recent = i >= total - 1_000;
+    if (recent && repository_id === 'r1') event({ ...base, state: 'dispatching', decided_at: null, lease_until: 1 });
+    else if (recent && repository_id === 'r4') event({ ...base, state: 'pending', attempts: 1, decided_at: null, next_run_at: 1 });
     else if (i % 100 === 97) {
       event({ ...base, state: 'failed', attempts: 2, decided_at: null, error: '{}' });
       failuresOf.push([`e${i}`, created]);
     } else if (i % 100 === 98) event({ ...base, state: 'filtered', decision: 'ignore' });
-    else if (created > -48) event({ ...base, state: i % 2 ? 'dispatching' : 'pending', attempts: 1, decided_at: null, lease_until: 1, next_run_at: 1 });
     else event(base);
   }
   for (const [id, created] of failuresOf) { failure(id, 1, created + 0.01); failure(id, 2, created + 0.02); }
@@ -255,6 +258,13 @@ test('the success rate reads a table of production size through indexes, never a
     const generic = await pgPlan(store, call.statement);
     assert.ok(!/Seq Scan on dispatch_events\b/.test(generic), `statement ${index} cannot reach its rows through an index`);
   }
+  // The report combines both states, so check their populations independently as well.
+  const active = await sql`SELECT state, count(*)::int AS n FROM dispatch_events
+    WHERE state IN ('dispatching', 'pending') GROUP BY state`;
+  assert.deepEqual(Object.fromEntries(active.map(row => [row.state, row.n])), { dispatching: 250, pending: 250 });
+  assert.equal(report.in_flight, 500);
+  assert.deepEqual(Object.fromEntries(report.by_repository.map(row => [row.repository_id, row.in_flight])),
+    { r1: 250, r2: 0, r3: 0, r4: 250 });
   // The numbers of the window: about 7 of 180 days of events.
   assert.ok(report.denominator > 3_000 && report.denominator < 4_500, `denominator ${report.denominator}`);
   assert.equal(report.failed, Math.round(failuresOf.filter(([, created]) => created > -168 + 0.02).length));
