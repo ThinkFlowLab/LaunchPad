@@ -14,7 +14,7 @@ export const channelTables = ['channel_credentials', 'channel_connectors', 'chan
   'channel_message_scopes', 'channel_sync_jobs', 'channel_sync_cursors', 'channel_sync_ranges', 'channel_chat_summaries',
   'channel_topic_summaries', 'channel_topic_summary_state', 'channel_resources', 'channel_resource_data', 'channel_outbox_parts',
   'channel_user_names', 'channel_chat_rosters', 'channel_interactive_cards', 'channel_service_bindings', 'channel_service_turns',
-  'channel_service_events', 'channel_service_tasks', 'channel_service_turn_messages', 'channel_turn_inputs', 'channel_schedules',
+  'channel_service_events', 'channel_service_tasks', 'channel_service_turn_messages', 'channel_turn_inputs', 'channel_turn_schedule_inputs', 'channel_schedules',
   'channel_schedule_runs', 'channel_task_results', 'channel_result_cursor',
   'channel_event_feed', 'channel_event_cursor', 'event_feed_cursors', 'channel_event_task_queue', 'channel_event_subscriptions', 'channel_event_deliveries', 'channel_event_script_proposals'];
 const known = new Set(channelTables);

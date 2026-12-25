@@ -187,34 +187,35 @@ test('in a console conversation progress messages only enter the event stream, t
   assert.match(f.requests[0].messages[0].content, /At most 10 per turn/);
 });
 
-test('group and private timers omit and refuse send_message, instruct single complete output, and deliver only one final result (#1367)', async t => {
+test('private timers stay single-output without send_message (#1367), while group timers allow independent send_message results without empty progress chatter (#379)', async t => {
   const f = await group(t), { h, chat } = f, own = await privateChat(f);
   const timer = async target => (await f.admin('/api/channels/chats/' + target.id + '/schedules', 'POST', { name: '巡检', prompt: '检查失败的任务。', timezone: 'Asia/Shanghai', cron: '0 9 * * *' })).value.schedule;
-  const run = async (target, label, kind) => {
+
+  // 1. Private chat timer keeps strict single-output contract (#1367): omits and refuses send_message.
+  {
     const bodies = [];
     f.modelState.respond = async (body, res) => {
       bodies.push(body);
       const seen = observations(body);
-      if (!seen.length) return call(res, 'send_message', { text: label + '：开始巡检' });
-      return say(res, label + '：巡检完成，拒绝结果：' + seen[0].error);
+      if (!seen.length) return call(res, 'send_message', { text: '私聊：开始巡检' });
+      return say(res, '私聊：巡检完成，拒绝结果：' + seen[0].error);
     };
-    const schedule = await timer(target);
+    const schedule = await timer(own);
     const beforeOutbox = (await channelGet(h.store, 'SELECT count(*) n FROM channel_outbox')).n;
-    const beforeSent = f.wire.sent.filter(s => s.receive_id === target.chat_id).length;
+    const beforeSent = f.wire.sent.filter(s => s.receive_id === own.chat_id).length;
     assert.equal((await f.admin('/api/channels/schedules/' + schedule.id + '/run', 'POST', {})).status, 201);
     const done = await until(async () => (await channelGet(h.store, 'SELECT * FROM channel_schedule_runs WHERE schedule_id=?', schedule.id)), r => r && r.state !== 'running');
     assert.equal(done.state, 'completed', done.error);
-    await until(() => f.wire.sent.filter(s => s.receive_id === target.chat_id).length > beforeSent);
+    await until(() => f.wire.sent.filter(s => s.receive_id === own.chat_id).length > beforeSent);
     await f.service.tick();
     const first = bodies[0], offered = first.tools.map(tool => tool.function.name), system = first.messages[0].content;
     const request = JSON.parse(first.messages[1].content).request;
-    assert.ok(!offered.includes('send_message'), `${kind} timer must not offer send_message`);
-    assert.ok(!offered.includes('set_reply_target'), `${kind} timer must not offer set_reply_target`);
-    assert.ok(offered.includes('stay_silent'), `${kind} timer keeps stay_silent`);
-    assert.ok(offered.includes('set_feishu_card'), `${kind} timer keeps set_feishu_card`);
+    assert.ok(!offered.includes('send_message'), 'personal timer must not offer send_message');
+    assert.ok(!offered.includes('set_reply_target'), 'personal timer must not offer set_reply_target');
+    assert.ok(offered.includes('stay_silent'), 'personal timer keeps stay_silent');
+    assert.ok(offered.includes('set_feishu_card'), 'personal timer keeps set_feishu_card');
     const cardSchemaProps = Object.keys(first.tools.find(tool => tool.function.name === 'set_feishu_card').function.parameters.properties);
-    assert.ok(!cardSchemaProps.includes('reply_to_message_id') && !cardSchemaProps.includes('thread_id') && !cardSchemaProps.includes('reply_in_thread'), `${kind} timer set_feishu_card must not expose reply target fields`);
-    // Credential-redaction safety rule stays, while send_message progress instructions are removed and replaced by single-output guidance.
+    assert.ok(!cardSchemaProps.includes('reply_to_message_id') && !cardSchemaProps.includes('thread_id') && !cardSchemaProps.includes('reply_in_thread'), 'personal timer set_feishu_card must not expose reply target fields');
     assert.match(system, /Do not paste environment variables or real credentials into public comments, issues, pull requests or messages\./);
     assert.doesNotMatch(system, /Keep people informed with send_message|At most 10 per turn/);
     assert.match(system, /no progress-message channel in a timer turn/i);
@@ -222,27 +223,63 @@ test('group and private timers omit and refuse send_message, instruct single com
     assert.match(system, /Never output opening announcements/i);
     assert.match(request, /先完成全部数据收集与核对，再一次性给出完整最终结果/);
     assert.match(request, /不要输出“开始整理 \/ 先拉取数据 \/ 正在执行”等过程播报，也不要分多条发送/);
-    // Calling send_message anyway returns tool_not_allowed and writes no stage message or extra outbox row.
     assert.deepEqual(observations(bodies[1]), [{ error: 'tool_not_allowed' }]);
-    const newCards = f.wire.sent.filter(s => s.receive_id === target.chat_id).slice(beforeSent).map(s => JSON.stringify(s.content));
-    assert.equal(newCards.length, 1, `${kind} timer must deliver exactly one final message`);
+    const newCards = f.wire.sent.filter(s => s.receive_id === own.chat_id).slice(beforeSent).map(s => JSON.stringify(s.content));
+    assert.equal(newCards.length, 1, 'personal timer must deliver exactly one final message');
     assert.match(newCards[0], /定时任务「巡检」/);
-    assert.match(newCards[0], new RegExp(label + '：巡检完成，拒绝结果：tool_not_allowed'));
+    assert.match(newCards[0], /私聊：巡检完成，拒绝结果：tool_not_allowed/);
     assert.doesNotMatch(newCards[0], /开始巡检/);
     assert.equal((await channelGet(h.store, 'SELECT count(*) n FROM channel_outbox')).n, beforeOutbox + 1);
     assert.equal((await channelGet(h.store, "SELECT count(*) n FROM channel_outbox WHERE idempotency_key LIKE '%:stage:%'")).n, 0);
-    if (kind === 'group') {
-      assert.equal((await channelGet(h.store, 'SELECT count(*) n FROM channel_service_turn_messages WHERE turn_id=?', done.turn_id)).n, 0);
-    } else {
-      assert.equal(copyGet(h.store, "SELECT count(*) n FROM management_events WHERE message_id=? AND type='message'", done.message_id).n, 0);
-      // Defensive delivery-layer guard: management.stageMessage never queues Feishu messages for schedule: turns.
-      const actor = resolvePrincipalActor(h.store, f.principal, null);
-      assert.equal(await f.service.management.stageMessage(actor, 'conv', { source_message: 'schedule:' + done.id }, done.message_id, '不应发出的中途消息', 1), undefined);
-      assert.equal((await channelGet(h.store, "SELECT count(*) n FROM channel_outbox WHERE idempotency_key LIKE '%:stage:%'")).n, 0);
-    }
-  };
-  await run(chat, '群', 'group');
-  await run(own, '私聊', 'personal');
+    assert.equal(copyGet(h.store, "SELECT count(*) n FROM management_events WHERE message_id=? AND type='message'", done.message_id).n, 0);
+    // Defensive delivery-layer guard: management.stageMessage never queues Feishu messages for schedule: turns.
+    const actor = resolvePrincipalActor(h.store, f.principal, null);
+    assert.equal(await f.service.management.stageMessage(actor, 'conv', { source_message: 'schedule:' + done.id }, done.message_id, '不应发出的中途消息', 1), undefined);
+    assert.equal((await channelGet(h.store, "SELECT count(*) n FROM channel_outbox WHERE idempotency_key LIKE '%:stage:%'")).n, 0);
+  }
+
+  // 2. Group timer offers send_message for independent completed results while still forbidding empty progress chatter and reply targeting (#379).
+  {
+    const bodies = [];
+    f.modelState.respond = async (body, res) => {
+      bodies.push(body);
+      const seen = observations(body);
+      if (!seen.length) return call(res, 'send_message', { text: '定时任务「巡检」— 项目 A：CI 全部通过。' });
+      return say(res, '定时任务「巡检」— 项目 B：1 个 PR 待检视。');
+    };
+    const schedule = await timer(chat);
+    const beforeSent = f.wire.sent.filter(s => s.receive_id === chat.chat_id).length;
+    assert.equal((await f.admin('/api/channels/schedules/' + schedule.id + '/run', 'POST', {})).status, 201);
+    const done = await until(async () => (await channelGet(h.store, 'SELECT * FROM channel_schedule_runs WHERE schedule_id=?', schedule.id)), r => r && r.state !== 'running');
+    assert.equal(done.state, 'completed', done.error);
+    await until(() => f.wire.sent.filter(s => s.receive_id === chat.chat_id).length >= beforeSent + 2);
+    await f.service.tick();
+    const first = bodies[0], offered = first.tools.map(tool => tool.function.name), system = first.messages[0].content;
+    const request = JSON.parse(first.messages[1].content).request;
+    assert.ok(offered.includes('send_message'), 'group timer must offer send_message for multi-message delivery');
+    assert.ok(!offered.includes('set_reply_target'), 'group timer must not offer set_reply_target');
+    assert.ok(offered.includes('stay_silent'), 'group timer keeps stay_silent');
+    assert.ok(offered.includes('set_feishu_card'), 'group timer keeps set_feishu_card');
+    const sendTool = first.tools.find(tool => tool.function.name === 'send_message');
+    const sendProps = Object.keys(sendTool.function.parameters.properties);
+    assert.deepEqual(sendProps, ['text'], 'group timer send_message exposes only text (no reply target fields)');
+    assert.match(sendTool.function.description, /completed, independent result message/i);
+    assert.match(sendTool.function.description, /Never send opening announcements.*empty progress chatter/i);
+    const cardSchemaProps = Object.keys(first.tools.find(tool => tool.function.name === 'set_feishu_card').function.parameters.properties);
+    assert.ok(!cardSchemaProps.includes('reply_to_message_id') && !cardSchemaProps.includes('thread_id') && !cardSchemaProps.includes('reply_in_thread'), 'group timer set_feishu_card must not expose reply target fields');
+    assert.match(system, /Do not paste environment variables or real credentials into public comments, issues, pull requests or messages\./);
+    assert.doesNotMatch(system, /Keep people informed with send_message|no progress-message channel in a timer turn/i);
+    assert.match(system, /Never output opening announcements, status preambles, or empty progress chatter/i);
+    assert.match(system, /use send_message to deliver completed, independent result messages/i);
+    assert.match(request, /不要输出“开始整理 \/ 先拉取数据 \/ 正在执行 \/ 请稍候”等无实质内容的过程播报/);
+    assert.match(request, /send_message/);
+    assert.equal(observations(bodies[1])[0].sent, true);
+    const newCards = f.wire.sent.filter(s => s.receive_id === chat.chat_id).slice(beforeSent).map(s => JSON.stringify(s.content));
+    assert.equal(newCards.length, 2, 'group timer delivered both staged and final result messages');
+    assert.match(newCards[0], /项目 A：CI 全部通过/);
+    assert.match(newCards[1], /项目 B：1 个 PR 待检视/);
+    assert.equal((await channelGet(h.store, 'SELECT count(*) n FROM channel_service_turn_messages WHERE turn_id=?', done.turn_id)).n, 1);
+  }
 });
 
 test('group and private timers queued behind a busy assistant computer send no queuing notice to Feishu (#1367)', async t => {

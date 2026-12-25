@@ -204,9 +204,17 @@ export class ChannelService {
       const person = { id: event.actor_id, tenant: event.actor_tenant };
       return (await this.members.namer(chat, [person]))(person);
     };
-    this.serviceSessions.incomingMessages = (turn,id) => this.turnMessages.open(turn.chat,id,turn.chat.id,turn.source_message,{
-      needsReply: event => this.needsReply(event,turn.binding), guard: (_row,event) => { this.source(event); },
-      verify: (_row,event) => this.employees.currentMessage(turn.chat,event), senderName: senderName(turn.chat), request: turn.event });
+    this.serviceSessions.incomingMessages = (turn, id) => this.turnMessages.open(turn.chat, id, turn.chat.id, turn.source_message, {
+      needsReply: event => this.needsReply(event, turn.binding),
+      guard: (_row, event) => { this.source(event); },
+      verify: (_row, event) => this.employees.currentMessage(turn.chat, event),
+      senderName: senderName(turn.chat),
+      request: turn.event,
+      acceptSchedules: Boolean((turn.schedule || turn.event) && !turn.eventSubscription && !turn.taskResult && turn.stage),
+      captureSchedules: (chatId, turnId) => this.schedules.captureForTurn(chatId, turnId),
+      verifySchedule: item => this.schedules.verifyMergedRun(item.schedule_id, item.run_id),
+      loadSchedules: turnId => this.schedules.loadForTurn(turnId),
+    });
     management.incomingMessages = async (actor,conversation,input,id) => {
       const source=(await channelGet(store, 'SELECT * FROM channel_inbox WHERE id=? AND conversation_id=?',String(input.source_message).replace(/^feishu:/,''),conversation));
       if(!source||!input.content)return;
@@ -1732,7 +1740,14 @@ export class ChannelService {
           ? await this.queue(e, card(late ? late + '\n\n' + result.message : result.message), row.id + ':business-result', row.id, { ...protection(result.fence, result.id), resource_fence: result.fence },
               false, false, undefined, result.attachments, replyTarget)
           : undefined;
-      await this.turnMessages.complete(result.id,outbox);
+      const stagedRow = outbox ? undefined : await channelGet(
+        this.store,
+        'SELECT outbox_id FROM channel_service_turn_messages WHERE turn_id=? AND outbox_id IS NOT NULL ORDER BY sequence DESC LIMIT 1',
+        result.id,
+      );
+      const effectiveOutbox = outbox ?? (stagedRow?.outbox_id ? String(stagedRow.outbox_id) : undefined);
+      await this.schedules.completeMergedForTurn(result.id, effectiveOutbox ? 'completed' : 'silent', effectiveOutbox);
+      await this.turnMessages.complete(result.id, effectiveOutbox);
       // A message whose turn was paused for an update (#1463) carried maintenance_paused while it waited; it succeeded now.
       await channelRun(this.store, "UPDATE channel_inbox SET state='completed',message_id=?,error=NULL WHERE id=?",result.id,row.id);
     });
@@ -2340,10 +2355,12 @@ export class ChannelService {
         (coalesce((SELECT max(id) FROM channel_event_feed)>coalesce((SELECT sequence FROM event_feed_cursors WHERE consumer_id='channel_event_subscriptions'), 0), false)
           OR EXISTS(SELECT 1 FROM channel_event_task_queue WHERE state='pending' AND next_attempt<=$1)
           OR EXISTS(SELECT 1 FROM channel_event_deliveries WHERE state='pending' AND deliver_after<=$1)) AS event_subs,
-        ${checkSources ? sourcesFingerprint : 'NULL::text'} AS sources`, [now] as never) as unknown as { inbox: Row[] | string; outbox: boolean; reactions: boolean; results: boolean; event_subs: boolean; sources: string | null }[];
+        EXISTS(SELECT 1 FROM channel_schedule_runs WHERE state='running' AND pending_dispatch=1) AS pending_schedules,
+        ${checkSources ? sourcesFingerprint : 'NULL::text'} AS sources`, [now] as never) as unknown as { inbox: Row[] | string; outbox: boolean; reactions: boolean; results: boolean; event_subs: boolean; pending_schedules: boolean; sources: string | null }[];
       if (checkSources && probe!.sources !== null && probe!.sources !== this.sourcesSeen) await this.loadSources(probe!.sources);
       if (probe!.reactions) void this.reactions.tick().catch(() => {});
       if (probe!.event_subs) void this.eventSubscriptions.tick().catch(() => {});
+      if (probe!.pending_schedules) void this.schedules.tick().catch(() => {});
       const inbox = (typeof probe!.inbox === 'string' ? JSON.parse(probe!.inbox) as Row[] : probe!.inbox).map(({ seq: _, ...row }) => row as Row);
       let handled = false;
       for (const row of inbox) {
@@ -2439,7 +2456,7 @@ export class ChannelService {
       if (handled) await this.processTaskResults(); else if (probe!.results) await this.processTaskResults(true);
       if (handled && !probe!.reactions) void this.reactions.tick().catch(() => {});
       await this.resultHistoryWrites;
-      const active = inbox.length > 0 || probe!.outbox || probe!.reactions || probe!.results || probe!.event_subs || handled
+      const active = inbox.length > 0 || probe!.outbox || probe!.reactions || probe!.results || probe!.event_subs || probe!.pending_schedules || handled
         || this.business.size > 0 || this.taskResultRuns.size > 0 || this.reactions.hasActive();
       if (active) {
         this.lastWorkAt = Date.now();

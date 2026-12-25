@@ -32,7 +32,7 @@ import type { ChannelLedger } from './ledger.js';
 import { queryTopicSummaries, recentTopicSummaryIndex } from './topic-summaries.js';
 import type { ChannelEvent, ChannelMention } from './types.js';
 import { ChannelMedia, MediaTurn, mediaTools } from './media.js';
-import { feishuSendMessageTool, sendMessageName, stageMessage, stageMessageLimit } from '../service-roles/stage-messages.js';
+import { feishuSendMessageTool, scheduledSendMessageTool, sendMessageName, stageMessage, stageMessageLimit } from '../service-roles/stage-messages.js';
 import { staySilent, staySilentName, staySilentTool } from '../service-roles/stay-silent.js';
 import { directMention, type TurnMessages } from './turn-messages.js';
 import type { ChannelMembers } from './members.js';
@@ -139,8 +139,8 @@ const compactTask = (t: Json): Json => {
 };
 
 /** A group turn answers a message (event), runs one of the group's timers (schedule, #330), or reports a delegated project
- * task result (taskResult, #1544). `stage` queues one progress message (#435) to the group for interactive turns and returns
- * the outbox id; timer and task-result turns omit it (#1367, #1544). */
+ * task result (taskResult, #1544). `stage` queues a staged message (#435, #379) to the group for interactive and group-timer
+ * turns and returns the outbox id; read-only event-subscription and task-result turns omit it (#1544). */
 export interface ServiceTurn { chat: Row; binding: Row; source_message: string; event?: ChannelEvent; request: string; allowSilence: boolean;
   schedule?: { name: string; guard: () => Promise<void> };
   eventSubscription?: { subscription_id: string; delivery_id: string; name: string; readOnly: true; guard: () => Promise<void>; scriptAssist?: (args: Json) => Promise<Json> };
@@ -448,7 +448,7 @@ export class ChannelServiceSessions {
         && (!readOnlyTurn || READ_ONLY_GROUP_SUBSCRIPTION_TOOLS.has(t.function.name))
         && (t.function.name !== conversationSubscriptionName || !!this.eventSubscriptions)
         && (t.function.name !== eventFilterScriptAssistName || (readOnlyTurn && !!turn.eventSubscription?.scriptAssist))
-        && (!systemCallback || t.function.name !== sendMessageName)
+        && (t.function.name !== sendMessageName || !!turn.stage)
         && (t.function.name !== replyTargetToolName || !!replyTargetTurn)
         && (t.function.name !== readSkillName || (!nativeServiceSkills() && !!activeReadSkillTool))
         && (t.function.name !== SUBMIT_FEEDBACK_TOOL_NAME || (!readOnlyTurn && isFeedbackEnabled(this.store)))
@@ -457,8 +457,8 @@ export class ChannelServiceSessions {
         && (!mediaTools.includes(t as any) || !!media)
         && (!computerTool(t.function.name) || (!readOnlyTurn && computing)))
       .map(t => t.function.name === readSkillName && activeReadSkillTool ? activeReadSkillTool
+        : t.function.name === sendMessageName ? (scheduled ? scheduledSendMessageTool : replyTargetTurn ? feishuSendMessageTool : t)
         : !replyTargetTurn ? t
-        : t.function.name === sendMessageName ? feishuSendMessageTool
         : t.function.name === feishuCardToolName ? feishuCardToolWithReplyTarget
         : t);
     const members = this.members;
@@ -477,7 +477,7 @@ export class ChannelServiceSessions {
         || (readOnlyTurn && !READ_ONLY_GROUP_SUBSCRIPTION_TOOLS.has(name))
         || (name === conversationSubscriptionName && !this.eventSubscriptions)
         || (name === eventFilterScriptAssistName && (!readOnlyTurn || !turn.eventSubscription?.scriptAssist || !!ownTaskId))
-        || (systemCallback && name === sendMessageName)
+        || (name === sendMessageName && !turn.stage)
         || (name === webSearchName && !webSearch)
         || (name === webReadName && !webRead)
         || (name === replyTargetToolName && (!replyTargetTurn || !!ownTaskId))

@@ -123,7 +123,7 @@ test('the management assistant manages its private chat\'s timers for the owner,
   assert.equal(row.state, 'completed', row.error);
   assert.ok(offeredTools(f).includes('conversation_schedules'));
   const scheduleTool = f.requests.at(-1).tools.find(tool => tool.function.name === 'conversation_schedules');
-  assert.match(scheduleTool.function.description, /single complete final result.*no mid-turn progress messages/i);
+  assert.match(scheduleTool.function.description, /without mid-turn progress narration.*separate completed result messages/i);
   const saved = (await channelGet(f.h.store, "SELECT * FROM channel_schedules WHERE state<>'deleted'"));
   // A personal timer of this chat, owned by the person: the same timer the console shows them, at the default time zone.
   assert.deepEqual({ kind: saved.kind, chat: saved.chat_id, owner: saved.owner_id, by: saved.created_by, timezone: saved.timezone, cron: saved.cron, revision: saved.revision },
@@ -149,7 +149,7 @@ test('any member of an active bound group manages its own timers through the ass
   assert.equal(row.state, 'completed', row.error);
   assert.ok(offeredTools(f).includes('conversation_schedules'));
   const scheduleTool = f.requests.at(-1).tools.find(tool => tool.function.name === 'conversation_schedules');
-  assert.match(scheduleTool.function.description, /single complete final result.*no mid-turn progress messages/i);
+  assert.match(scheduleTool.function.description, /without mid-turn progress narration.*separate completed result messages/i);
   assert.ok(!offeredTools(f).includes('github_write'), 'conversation timers stay decoupled from GitHub writes');
   assert.match(f.requests.at(-1).messages[0].content, /conversation_schedules manages this group's own timers/);
   const saved = (await channelGet(f.h.store, 'SELECT * FROM channel_schedules'));

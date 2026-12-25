@@ -11,7 +11,7 @@ const modelFault=/^(model_unavailable|model_http_|model_authentication_failed|mo
 const outputFault=/^(management_model_invalid|service_model_invalid|own_task_model_invalid|model_response_invalid|model_response_too_large|conversation_reply_invalid)$/;
 const contextFault=/^(agent_context_too_large|model_request_invalid)$/;
 const speakerInputFault=/^(channel_resource_too_large|channel_image_model_unsupported|channel_image_model_limit|channel_image_format_unsupported|channel_binary_requires_computer)$/;
-const turnControlFault=/conversation_source_changed|channel_service_binding|channel_sensitive_message|channel_source_message|channel_schedule_changed|channel_schedule_run_inactive|channel_event_delivery_inactive|channel_stopped/;
+const turnControlFault=/conversation_source_changed|channel_service_binding|channel_sensitive_message|channel_source_message|channel_schedule_changed|channel_schedule_run_inactive|channel_event_delivery_inactive|channel_stopped|channel_chat_busy/;
 const modelConfigFault=/^(service_role_model_not_configured|channel_service_model_not_configured|channel_service_model_unavailable|service_role_.*|model_not_available|model_not_configured|model_key_missing|model_configuration_changed|task_models_.*)$/;
 
 export type ServiceFailureCategory = 'model_config' | 'model_auth' | 'model_service' | 'model_output' | 'channel_config' | 'system';

@@ -9,8 +9,8 @@ import type { ChannelService } from './service.js';
 import type { StagedFeishuCard } from './cards.js';
 import { chatProfiles } from './profiles.js';
 import { lastEvent, readMessage } from '../management/repo.js';
-import { channelGet, channelRun, channelTransaction } from './repo.js';
-import { channelAll } from './repo.js';
+import { channelAll, channelGet, channelRun, channelTransaction, notifyChannelWork } from './repo.js';
+import type { TurnScheduleItem } from './turn-messages.js';
 
 // Prompt-driven timers mounted on a Feishu chat (#330). A private chat's timer runs its owner's management assistant; a bound
 // group's timer runs the group's service role. The prompt is only the task: tools, projects and permissions stay the chat's own
@@ -37,7 +37,7 @@ export const withdrawn = (error: unknown): boolean =>
  */
 export const conversationScheduleName = 'conversation_schedules';
 export const conversationScheduleTool = { type: 'function', function: { name: conversationScheduleName,
-  description: 'Timers of this conversation. Each timer runs its prompt here as a new turn of this assistant at its times and posts only a single complete final result here (no mid-turn progress messages); a run with nothing to report may stay silent. '
+  description: 'Timers of this conversation. Each timer runs its prompt here as a turn of this assistant at its times without mid-turn progress narration (in a group chat, concurrent or overlapping timers may share an active turn and send separate completed result messages as needed; in a private chat, each timer posts a single complete final result); a run with nothing to report may stay silent. '
     + 'action list: the timers (including completed one-shot timers). '
     + 'create {name, prompt, and exactly one of: run_at (one-shot future timestamp: ISO 8601 with offset/Z, local "YYYY-MM-DDTHH:MM[:SS]" in timezone, or epoch ms), cron (5 fields, in timezone), or interval_minutes (at least 5); timezone (IANA, default Asia/Shanghai)}. '
     + 'For a one-time check, reminder or follow-up, always use run_at directly—it runs once and marks itself completed automatically; never simulate a one-shot timer with a yearly cron expression or manual self-deletion. '
@@ -85,15 +85,24 @@ export class ChannelSchedules {
   private stopped = false;
   constructor(readonly store: Store, readonly host: ChannelService, readonly clock = () => Date.now()) {
   }
-  /** At start: a restarted process cannot resume a model turn, so the run is recorded as interrupted and never replayed. */
+  /** At start: a restarted process cannot resume a primary model turn, so orphaned primary runs are recorded as interrupted
+   * and never replayed. Claimed runs waiting in pending_dispatch (including merged runs released from interrupted turns)
+   * remain recoverable for tick() within their grace window. */
   async recover(): Promise<void> {
-    const claims = await this.store.pg.sql`SELECT DISTINCT engine_owner FROM channel_schedule_runs WHERE state='running' AND engine_owner IS NOT NULL`;
+    const claims = await this.store.pg.sql`SELECT DISTINCT engine_owner FROM channel_schedule_runs
+      WHERE state='running' AND pending_dispatch=0 AND engine_owner IS NOT NULL`;
     const dead = await orphanedOwners(this.store, claims.map(row => String(row.engine_owner)));
     const now = this.clock();
     await this.store.pg.sql`WITH interrupted AS (
-        UPDATE channel_schedule_runs SET state='failed',error='channel_schedule_interrupted',updated_at=${now}
-        WHERE state='running' AND (engine_owner IS NULL OR engine_owner=ANY(${dead}::text[]))
-        RETURNING schedule_id,schedule_revision,trigger
+        UPDATE channel_schedule_runs r SET state='failed',error='channel_schedule_interrupted',updated_at=${now}
+        WHERE r.state='running'
+          AND r.pending_dispatch=0
+          AND (r.engine_owner IS NULL OR r.engine_owner=ANY(${dead}::text[]))
+          AND NOT EXISTS (
+            SELECT 1 FROM channel_turn_schedule_inputs i
+            WHERE i.run_id=r.id AND i.state IN ('pending','injected')
+          )
+        RETURNING r.schedule_id,r.schedule_revision,r.trigger
       )
       UPDATE channel_schedules s
       SET state='paused',reason='channel_schedule_interrupted',next_at=NULL,revision=revision+1,updated_at=${now}
@@ -347,14 +356,17 @@ export class ChannelSchedules {
     fields(input, []);
     const row = await this.schedule(id); await this.manage(actor, await this.host.employees.chat(row.chat_id));
     await engineInstance(this.store).start(this.store.pg);
+    const now = this.clock();
+    const deferInitial = row.kind === 'group' && this.host.chatBusy(String(row.chat_id));
     const run = await channelTransaction(this.store, async () => {
       const current = await channelGet(this.store, "SELECT revision FROM channel_schedules WHERE id=? AND state<>'deleted' FOR UPDATE", id);
       if (current?.revision !== row.revision) fail(409, 'channel_schedule_revision_conflict');
       if (await this.busy(id)) fail(409, 'channel_schedule_running');
-      return this.claim(row, 'manual:' + randomId(), this.clock(), 'manual', actor.principal_id);
+      return this.claim(row, 'manual:' + randomId(), now, 'manual', actor.principal_id, 'running', null, { pendingDispatch: deferInitial });
     });
     if (!run) return fail(409, 'channel_schedule_running');
-    this.start(row, run);
+    if (deferInitial) await this.attachOrDefer(row, run, now, 'manual');
+    else await this.startOrMerge(row, run, now, 'manual');
     return { run: { id: run, state: 'running' }, schedule: await this.view(await this.schedule(id)) };
   }
 
@@ -364,20 +376,336 @@ export class ChannelSchedules {
     return this.running.has(id) || !!await channelGet(this.store, "SELECT 1 FROM channel_schedule_runs WHERE schedule_id=? AND state='running' LIMIT 1", id);
   }
   /** One run per logical occurrence: UNIQUE(schedule_id, logical_key) holds across restarts and concurrent workers. */
-  private async claim(row: Row, key: string, at: number, trigger: 'timer' | 'manual', by: string | null, state = 'running', error: string | null = null): Promise<string | null> {
+  private async claim(
+    row: Row,
+    key: string,
+    at: number,
+    trigger: 'timer' | 'manual',
+    by: string | null,
+    state = 'running',
+    error: string | null = null,
+    options: { pendingDispatch?: boolean; turnId?: string | null } = {},
+  ): Promise<string | null> {
     const id = randomId(), now = this.clock();
-    const result = await channelRun(this.store, `INSERT OR IGNORE INTO channel_schedule_runs(id,schedule_id,logical_key,trigger,scheduled_at,state,error,schedule_revision,started_by,created_at,updated_at,engine_owner)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, id, row.id, key, trigger, at, state, error, row.revision, by, now, now, state === 'running' ? engineInstance(this.store).id : null);
+    const pendingDispatch = options.pendingDispatch ? 1 : 0;
+    const owner = state === 'running' && !pendingDispatch ? engineInstance(this.store).id : null;
+    const result = await channelRun(
+      this.store,
+      `INSERT OR IGNORE INTO channel_schedule_runs(id,schedule_id,logical_key,trigger,scheduled_at,state,error,schedule_revision,turn_id,started_by,created_at,updated_at,engine_owner,pending_dispatch)
+       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      id, row.id, key, trigger, at, state, error, row.revision, options.turnId ?? null, by, now, now, owner, pendingDispatch,
+    );
     return Number(result.changes) ? id : null;
+  }
+  private scheduleItem(row: Row, runId: string, scheduledAt: number, trigger: 'timer' | 'manual', recovered = false): TurnScheduleItem {
+    return {
+      run_id: runId,
+      schedule_id: String(row.id),
+      name: String(row.name),
+      prompt: this.prompt(row),
+      timezone: String(row.timezone),
+      scheduled_at: scheduledAt,
+      trigger,
+      ...(recovered ? { recovered: true } : {}),
+    };
+  }
+  private async deferPendingDispatch(run: string): Promise<void> {
+    const updated = await channelRun(
+      this.store,
+      `UPDATE channel_schedule_runs r
+       SET pending_dispatch=1,turn_id=NULL,engine_owner=NULL,updated_at=?
+       WHERE r.id=? AND r.state='running'
+         AND NOT EXISTS (
+           SELECT 1 FROM channel_turn_schedule_inputs i
+           WHERE i.run_id=r.id AND i.state IN ('pending','injected')
+         )`,
+      this.clock(),
+      run,
+    );
+    if (updated.changes) await notifyChannelWork(this.store);
+  }
+  private async attachOrDefer(row: Row, run: string, scheduledAt: number, trigger: 'timer' | 'manual', recovered = false): Promise<void> {
+    const mergedTurn = await this.host.turnMessages.mergeScheduleRecorded(
+      String(row.chat_id),
+      this.scheduleItem(row, run, scheduledAt, trigger, recovered),
+    );
+    if (mergedTurn) return;
+    await this.deferPendingDispatch(run);
+  }
+  private async startOrMerge(row: Row, run: string, scheduledAt: number, trigger: 'timer' | 'manual', recovered = false): Promise<void> {
+    if (row.kind === 'group' && this.host.chatBusy(String(row.chat_id))) {
+      await this.attachOrDefer(row, run, scheduledAt, trigger, recovered);
+      return;
+    }
+    this.start(row, run, { recovered });
+  }
+  /** Captures waiting pending_dispatch runs and newly due group schedules when a compatible group turn opens or resumes (#379). */
+  async captureForTurn(chatId: string, turnId: string): Promise<TurnScheduleItem[]> {
+    if (this.stopped || safeShutdown.pausing) return [];
+    const now = this.clock();
+    await engineInstance(this.store).start(this.store.pg);
+    const owner = engineInstance(this.store).id;
+    const captured: TurnScheduleItem[] = [];
+    await channelTransaction(this.store, async () => {
+      const pending = await channelAll(
+        this.store,
+        `SELECT r.id AS run_id,r.schedule_id,r.trigger,r.scheduled_at,r.schedule_revision,r.was_injected,
+                s.name,s.prompt,s.timezone,s.run_at
+         FROM channel_schedule_runs r
+         JOIN channel_schedules s ON s.id=r.schedule_id
+         WHERE s.chat_id=? AND s.kind='group' AND r.state='running' AND r.pending_dispatch=1
+         ORDER BY r.created_at,r.seq
+         LIMIT 20
+         FOR UPDATE OF r SKIP LOCKED`,
+        chatId,
+      );
+      for (const row of pending) {
+        if (row.trigger === 'timer' && now - Number(row.scheduled_at) > grace) {
+          await channelRun(
+            this.store,
+            "UPDATE channel_schedule_runs SET state='skipped',error='channel_schedule_missed',pending_dispatch=0,updated_at=? WHERE id=? AND state='running'",
+            now,
+            row.run_id,
+          );
+          if (row.run_at != null) {
+            await channelRun(
+              this.store,
+              "UPDATE channel_schedules SET state='completed',reason='channel_schedule_missed',next_at=NULL,revision=revision+1,updated_at=? WHERE id=? AND state='active' AND revision=? AND run_at IS NOT NULL",
+              now,
+              row.schedule_id,
+              row.schedule_revision,
+            );
+          }
+          continue;
+        }
+        const inserted = await channelRun(
+          this.store,
+          "INSERT OR IGNORE INTO channel_turn_schedule_inputs(turn_id,run_id,schedule_id,chat_id,state,created_at) VALUES(?,?,?,?,'pending',?)",
+          turnId,
+          row.run_id,
+          row.schedule_id,
+          chatId,
+          now,
+        );
+        if (!inserted.changes) continue;
+        await channelRun(
+          this.store,
+          "UPDATE channel_schedule_runs SET turn_id=?,pending_dispatch=0,engine_owner=?,updated_at=? WHERE id=? AND state='running'",
+          turnId,
+          owner,
+          now,
+          row.run_id,
+        );
+        captured.push({
+          run_id: String(row.run_id),
+          schedule_id: String(row.schedule_id),
+          name: String(row.name),
+          prompt: this.prompt({ id: row.schedule_id, prompt: row.prompt }),
+          timezone: String(row.timezone),
+          scheduled_at: Number(row.scheduled_at),
+          trigger: row.trigger as 'timer' | 'manual',
+          ...(Number(row.was_injected) > 0 ? { recovered: true } : {}),
+        });
+      }
+
+      const dueRows = await channelAll(
+        this.store,
+        `SELECT * FROM channel_schedules
+         WHERE chat_id=? AND kind='group' AND state='active' AND next_at IS NOT NULL AND next_at<=?
+         ORDER BY next_at,seq
+         LIMIT 20
+         FOR UPDATE SKIP LOCKED`,
+        chatId,
+        now,
+      );
+      for (const row of dueRows) {
+        const due = Number(row.next_at), late = now - due > grace, oneshot = row.run_at != null;
+        if (late) continue;
+        if (await this.busy(String(row.id))) continue;
+        await channelRun(this.store, 'UPDATE channel_schedules SET next_at=?,updated_at=? WHERE id=?', oneshot ? null : this.next(row, now), now, row.id);
+        const runId = await this.claim(row, 'timer:' + due, due, 'timer', null, 'running', null, { turnId });
+        if (!runId) continue;
+        await channelRun(
+          this.store,
+          "INSERT OR IGNORE INTO channel_turn_schedule_inputs(turn_id,run_id,schedule_id,chat_id,state,created_at) VALUES(?,?,?,?,'pending',?)",
+          turnId,
+          runId,
+          row.id,
+          chatId,
+          now,
+        );
+        captured.push(this.scheduleItem(row, runId, due, 'timer'));
+      }
+    });
+    return captured;
+  }
+  /** Loads merged schedule inputs already recorded on a turn (for maintenance-paused turn resumption). */
+  async loadForTurn(turnId: string): Promise<Array<{ item: TurnScheduleItem; state: string }>> {
+    const rows = await channelAll(
+      this.store,
+      `SELECT i.state AS input_state,r.id AS run_id,r.schedule_id,r.trigger,r.scheduled_at,r.was_injected,
+              s.name,s.prompt,s.timezone
+       FROM channel_turn_schedule_inputs i
+       JOIN channel_schedule_runs r ON r.id=i.run_id
+       JOIN channel_schedules s ON s.id=i.schedule_id
+       WHERE i.turn_id=? AND i.state IN ('pending','injected')
+       ORDER BY i.created_at,r.seq`,
+      turnId,
+    );
+    return rows.map(row => ({
+      state: String(row.input_state),
+      item: {
+        run_id: String(row.run_id),
+        schedule_id: String(row.schedule_id),
+        name: String(row.name),
+        prompt: this.prompt({ id: row.schedule_id, prompt: row.prompt }),
+        timezone: String(row.timezone),
+        scheduled_at: Number(row.scheduled_at),
+        trigger: row.trigger as 'timer' | 'manual',
+        ...(Number(row.was_injected) > 0 ? { recovered: true } : {}),
+      },
+    }));
+  }
+  /** Re-verifies that a merged schedule run and its chat authority are still valid. */
+  async verifyMergedRun(scheduleId: string, runId: string): Promise<void> {
+    await this.guard(scheduleId, runId);
+  }
+  /** Merged schedule run ids that were actually injected into `turnId`. */
+  async mergedInjectedForTurn(turnId: string): Promise<string[]> {
+    const rows = await channelAll(
+      this.store,
+      "SELECT run_id FROM channel_turn_schedule_inputs WHERE turn_id=? AND state='injected' ORDER BY created_at",
+      turnId,
+    );
+    return rows.map(row => String(row.run_id));
+  }
+  /** Marks every schedule run injected into `turnId` as completed/silent together with the turn's delivery commit. */
+  async completeMergedForTurn(turnId: string, state: 'completed' | 'silent', outbox?: string): Promise<void> {
+    const rows = await channelAll(
+      this.store,
+      "SELECT run_id FROM channel_turn_schedule_inputs WHERE turn_id=? AND state='injected' FOR UPDATE",
+      turnId,
+    );
+    if (!rows.length) return;
+    await channelRun(
+      this.store,
+      "UPDATE channel_turn_schedule_inputs SET state='answered',outbox_id=? WHERE turn_id=? AND state='injected'",
+      outbox ?? null,
+      turnId,
+    );
+    for (const row of rows) {
+      const runId = String(row.run_id);
+      await channelRun(this.store, 'UPDATE channel_schedule_runs SET turn_id=? WHERE id=? AND turn_id IS NULL', turnId, runId);
+      await this.finish(runId, state, null, outbox);
+    }
+  }
+  /** Console projection of schedule runs merged into a group turn. */
+  async listMergedForTurn(turnId: string): Promise<Json[]> {
+    const rows = await channelAll(
+      this.store,
+      `SELECT i.run_id,i.schedule_id,i.state,i.created_at,i.injected_at,s.name,r.trigger,r.scheduled_at
+       FROM channel_turn_schedule_inputs i
+       JOIN channel_schedule_runs r ON r.id=i.run_id
+       JOIN channel_schedules s ON s.id=i.schedule_id
+       WHERE i.turn_id=?
+       ORDER BY i.created_at,r.seq`,
+      turnId,
+    );
+    return rows.map(row => ({
+      run_id: row.run_id,
+      schedule_id: row.schedule_id,
+      name: row.name,
+      trigger: row.trigger,
+      scheduled_at: row.scheduled_at,
+      state: row.state,
+      created_at: row.created_at,
+      injected_at: row.injected_at,
+    }));
   }
   async tick(): Promise<void> {
     if (this.stopped) return;
     const now = this.clock();
-    for (const row of (await channelAll(this.store, "SELECT * FROM channel_schedules WHERE state='active' AND next_at IS NOT NULL AND next_at<=? ORDER BY next_at LIMIT 20", now))) {
+    // Phase 1: Re-dispatch previously claimed runs waiting in pending_dispatch (released from a sealed/failed/crashed turn
+    // or deferred while the chat was busy).
+    for (const pending of await channelAll(
+      this.store,
+      `SELECT r.id AS run_id,r.schedule_id,r.trigger,r.scheduled_at,r.schedule_revision,r.was_injected,
+              s.chat_id,s.kind,s.owner_id,s.created_by,s.name,s.prompt,s.timezone,s.cron,s.interval_ms,s.run_at,s.start_at,s.conversation_id
+       FROM channel_schedule_runs r
+       JOIN channel_schedules s ON s.id=r.schedule_id
+       WHERE r.state='running' AND r.pending_dispatch=1
+       ORDER BY r.created_at,r.seq
+       LIMIT 20`,
+    )) {
+      if (this.stopped) return;
+      const runId = String(pending.run_id), scheduleId = String(pending.schedule_id);
+      const late = pending.trigger === 'timer' && now - Number(pending.scheduled_at) > grace;
+      if (late) {
+        await channelTransaction(this.store, async () => {
+          const locked = await channelGet(this.store, "SELECT id FROM channel_schedule_runs WHERE id=? AND state='running' AND pending_dispatch=1 FOR UPDATE", runId);
+          if (!locked) return;
+          await channelRun(this.store, "UPDATE channel_schedule_runs SET state='skipped',error='channel_schedule_missed',pending_dispatch=0,updated_at=? WHERE id=?", now, runId);
+          if (pending.run_at != null) {
+            await channelRun(
+              this.store,
+              "UPDATE channel_schedules SET state='completed',reason='channel_schedule_missed',next_at=NULL,revision=revision+1,updated_at=? WHERE id=? AND state='active' AND revision=? AND run_at IS NOT NULL",
+              now,
+              scheduleId,
+              pending.schedule_revision,
+            );
+          }
+        });
+        continue;
+      }
+      if (safeShutdown.pausing || this.running.has(scheduleId)) continue;
+      const chatId = String(pending.chat_id);
+      const chatBusy = pending.kind === 'group' && this.host.chatBusy(chatId);
+      const canMerge = chatBusy && this.host.turnMessages.acceptingSchedules(chatId);
+      if (chatBusy && !canMerge) continue;
+      await engineInstance(this.store).start(this.store.pg);
+      const owner = engineInstance(this.store).id;
+      const taken = await channelTransaction(this.store, async () => {
+        const res = await channelRun(
+          this.store,
+          "UPDATE channel_schedule_runs SET pending_dispatch=0,engine_owner=?,updated_at=? WHERE id=? AND state='running' AND pending_dispatch=1",
+          owner,
+          now,
+          runId,
+        );
+        return res.changes > 0;
+      });
+      if (!taken) continue;
+      const scheduleRow: Row = {
+        id: scheduleId,
+        chat_id: chatId,
+        kind: pending.kind,
+        owner_id: pending.owner_id,
+        created_by: pending.created_by,
+        name: pending.name,
+        prompt: pending.prompt,
+        timezone: pending.timezone,
+        cron: pending.cron,
+        interval_ms: pending.interval_ms,
+        run_at: pending.run_at,
+        start_at: pending.start_at,
+        revision: pending.schedule_revision,
+        conversation_id: pending.conversation_id,
+      };
+      const recovered = Number(pending.was_injected) > 0;
+      if (canMerge) await this.attachOrDefer(scheduleRow, runId, Number(pending.scheduled_at), pending.trigger as 'timer' | 'manual', recovered);
+      else await this.startOrMerge(scheduleRow, runId, Number(pending.scheduled_at), pending.trigger as 'timer' | 'manual', recovered);
+    }
+
+    // Phase 2: Claim newly due active schedules.
+    for (const row of (await channelAll(this.store, "SELECT * FROM channel_schedules WHERE state='active' AND next_at IS NOT NULL AND next_at<=? ORDER BY next_at,seq LIMIT 20", now))) {
       if (this.stopped) return;
       const due = row.next_at, late = now - due > grace, previous = this.running.has(row.id), oneshot = row.run_at != null;
-      // A group's live answer finishes first; the occurrence stays due until then (within the grace period).
-      if (!late && !previous && row.kind === 'group' && this.host.chatBusy(row.chat_id)) continue;
+      const chatId = String(row.chat_id);
+      const chatBusy = row.kind === 'group' && this.host.chatBusy(chatId);
+      const canMerge = chatBusy && this.host.turnMessages.acceptingSchedules(chatId);
+      // When a group chat is busy and not accepting schedules (starting -> its open() will capture this due row;
+      // closing/streaming or incompatible read-only/task-result turn -> stays due within grace until free), leave next_at intact.
+      if (!late && !previous && chatBusy && !canMerge) continue;
       // Safe shutdown (#1463): no timer starts while paused; the occurrence stays due for the new version (within the grace).
       if (!late && !previous && safeShutdown.pausing) continue;
       // A manual run of a one-shot timer finishes first; keep the one-shot occurrence due within the grace period.
@@ -395,10 +723,13 @@ export class ChannelSchedules {
         if (oneshot && busy) return null;
         await channelRun(this.store, 'UPDATE channel_schedules SET next_at=?,updated_at=? WHERE id=?', oneshot ? null : this.next(row, now), now, row.id);
         const run = await this.claim(row, 'timer:' + due, due, 'timer', null, late || busy ? 'skipped' : 'running',
-          late ? 'channel_schedule_missed' : busy ? 'channel_schedule_previous_run_active' : null);
+          late ? 'channel_schedule_missed' : busy ? 'channel_schedule_previous_run_active' : null,
+          { pendingDispatch: !late && !busy && canMerge });
         return late || busy ? null : run;
       });
-      if (claimed) this.start(row, claimed);
+      if (!claimed) continue;
+      if (canMerge) await this.attachOrDefer(row, claimed, due, 'timer');
+      else await this.startOrMerge(row, claimed, due, 'timer');
     }
   }
   /** Retry a passing fault sooner than the timer's own rhythm, backing off per failed run: 1, 2, 4 … minutes up to 30. The
@@ -411,14 +742,31 @@ export class ChannelSchedules {
     const next = (await channelGet(this.store, 'SELECT next_at FROM channel_schedules WHERE id=?', row.id))?.next_at as number | null | undefined;
     await channelRun(this.store, "UPDATE channel_schedules SET next_at=?,updated_at=? WHERE id=? AND state='active' AND revision=?", next == null ? now + delay : Math.min(now + delay, next), now, row.id, revision);
   }
-  private start(row: Row, run: string): void {
-    const work = this.execute(row, run).catch(async error => {
+  private start(row: Row, run: string, options: { recovered?: boolean } = {}): void {
+    const exec = () => this.execute(row, run, options);
+    // Reserve the group's exclusive lock synchronously before any await so a second timer in the same tick
+    // immediately observes chatBusy(chat_id) === true and cannot race into channel_chat_busy (#379).
+    let runPromise: Promise<void>;
+    if (row.kind === 'group') {
+      try { runPromise = this.host.exclusive(String(row.chat_id), exec); }
+      catch (error) { runPromise = Promise.reject(error); }
+    } else {
+      runPromise = exec();
+    }
+    const work = runPromise.catch(async error => {
       if (this.stopped) return; // Shutdown: restart records the run as interrupted.
-      const reason = code(error), isWithdrawn = withdrawn(error), isTransient = transient(error);
+      const reason = code(error);
+      // Belt-and-suspenders: if an extreme microsecond race still hits channel_chat_busy, defer safely without
+      // marking the run failed, pausing a one-shot timer, or sending a maintainer ops alert.
+      if (reason === 'channel_chat_busy' && row.kind === 'group') {
+        await this.deferPendingDispatch(run);
+        return;
+      }
+      const isWithdrawn = withdrawn(error), isTransient = transient(error);
       // The failed run and a withdrawn or non-retryable one-shot schedule transition commit together.
       const failed = await channelTransaction(this.store, async () => {
         const now = this.clock();
-        const updated = await channelRun(this.store, "UPDATE channel_schedule_runs SET state='failed',error=?,updated_at=? WHERE id=? AND state='running' RETURNING trigger,schedule_revision", reason, now, run);
+        const updated = await channelRun(this.store, "UPDATE channel_schedule_runs SET state='failed',error=?,pending_dispatch=0,updated_at=? WHERE id=? AND state='running' RETURNING trigger,schedule_revision", reason, now, run);
         const done = updated.rows[0];
         if (isWithdrawn) {
           await channelRun(this.store, "UPDATE channel_schedules SET state='paused',reason=?,next_at=NULL,revision=revision+1,updated_at=? WHERE id=? AND state='active' AND revision=?", reason, now, row.id, row.revision);
@@ -451,7 +799,7 @@ export class ChannelSchedules {
   }
   private async finish(run: string, state: 'completed' | 'silent' | 'failed', error: string | null, outbox?: string): Promise<void> {
     const now = this.clock();
-    const updated = await channelRun(this.store, 'UPDATE channel_schedule_runs SET state=?,error=?,outbox_id=?,updated_at=? WHERE id=? AND state=? RETURNING schedule_id,trigger,schedule_revision',
+    const updated = await channelRun(this.store, 'UPDATE channel_schedule_runs SET state=?,error=?,outbox_id=?,pending_dispatch=0,updated_at=? WHERE id=? AND state=? RETURNING schedule_id,trigger,schedule_revision',
       state, error, outbox ?? null, now, run, 'running');
     const done = updated.rows[0];
     if (!done || done.trigger !== 'timer') return;
@@ -468,25 +816,34 @@ export class ChannelSchedules {
    * the send). Authorization of the owner's actor calls its guard synchronously: `guard` throws what the last check
    * found, and while a private run's assistant works the check repeats every second.
    */
-  private async execute(row: Row, run: string): Promise<void> {
+  private async execute(row: Row, run: string, options: { recovered?: boolean } = {}): Promise<void> {
     let failure: unknown;
     const check = async () => { try { await this.guard(row.id, run); } catch (error) { failure ??= error; throw error; } };
     const guard = () => { if (this.stopped) fail(409, 'channel_stopped'); if (failure) throw failure; };
     await check();
     const chat = await this.host.employees.chat(row.chat_id), prompt = this.prompt(row);
     if (row.kind === 'personal') await this.personal(row, chat, run, prompt, guard, check);
-    else await this.group(row, chat, run, prompt, check);
+    else await this.group(row, chat, run, prompt, check, options);
   }
   /**
    * Fixed system framing for a timer turn. Timer/plan turns never receive profile personalization (not even language),
    * so the default presentation dictionary is zh-CN; the en dictionary exists for explicit non-profile callers.
    */
-  private frame(row: Row, prompt: string, language: TimerLanguage = 'zh-CN'): string {
+  private frame(row: Row, prompt: string, language: TimerLanguage = 'zh-CN', options: { allowMultiple?: boolean; recovered?: boolean } = {}): string {
     const name = String(row.name);
+    const { allowMultiple = false, recovered = false } = options;
     if (language === 'en') {
-      return `This turn was triggered by this conversation's timer "${name}" at ${new Date(this.clock()).toLocaleString('en-US', { timeZone: row.timezone })} (${row.timezone}); it is not a new message. Within the current permissions, collect and verify all data first, then give one complete final result (direct reply text or one card staged with set_feishu_card) without progress narration such as starting/loading/running or multiple messages; if the task allows staying silent when there is nothing to report and there is truly nothing, call stay_silent and reply with no text.\n\n${prompt}`;
+      const recovery = recovered ? ' Note: this timer run was previously merged into an interrupted turn; verify existing messages and write receipts before repeating any writes.' : '';
+      if (allowMultiple) {
+        return `This turn was triggered by this group's timer "${name}" at ${new Date(this.clock()).toLocaleString('en-US', { timeZone: row.timezone })} (${row.timezone}); it is not a new chat message.${recovery} Within the current permissions, collect and verify the required data first without opening announcements or empty progress chatter. You may use send_message to post completed, independent result messages (especially when additional scheduled timers join via incoming_during_turn.scheduled_timers), clearly naming each timer's topic; use your final reply (or one set_feishu_card) for the last result, or call stay_silent if all needed messages were already sent or nothing remains to report.\n\n${prompt}`;
+      }
+      return `This turn was triggered by this conversation's timer "${name}" at ${new Date(this.clock()).toLocaleString('en-US', { timeZone: row.timezone })} (${row.timezone}); it is not a new message.${recovery} Within the current permissions, collect and verify all data first, then give one complete final result (direct reply text or one card staged with set_feishu_card) without progress narration such as starting/loading/running or multiple messages; if the task allows staying silent when there is nothing to report and there is truly nothing, call stay_silent and reply with no text.\n\n${prompt}`;
     }
-    return `本条由本会话的定时任务「${name}」在 ${new Date(this.clock()).toLocaleString('zh-CN', { timeZone: row.timezone })}（${row.timezone}）触发，不是新发来的消息。请在当前权限内先完成全部数据收集与核对，再一次性给出完整最终结果（直接回复文本或通过 set_feishu_card 暂存单张卡片），不要输出“开始整理 / 先拉取数据 / 正在执行”等过程播报，也不要分多条发送；如果任务说明允许在没有需要报告的内容时保持安静，而且确实没有，请调用 stay_silent 结束，不要回复任何文字。\n\n${prompt}`;
+    const recoveryZh = recovered ? '注意：本次定时运行此前曾并入一个已中断的回合，请先核对群内已有消息与写入回执，避免重复执行写入。' : '';
+    if (allowMultiple) {
+      return `本条由本群的定时任务「${name}」在 ${new Date(this.clock()).toLocaleString('zh-CN', { timeZone: row.timezone })}（${row.timezone}）触发，不是新发来的消息。${recoveryZh}请在当前权限内先完成数据收集与核对后再发送实质结果，不要输出“开始整理 / 先拉取数据 / 正在执行 / 请稍候”等无实质内容的过程播报。若本轮并入了其他定时任务（incoming_during_turn.scheduled_timers）或需要按任务独立汇报，可调用 send_message 按任务分别发送完整结果并在每条消息或卡片中写明对应定时任务主题，不必把无关定时任务强行拼成一条消息；最终回复用于发出最后一条需要汇报的结果（直接回复文本或通过 set_feishu_card 暂存单张卡片）。如果所有需要汇报的结果都已通过 send_message 发完，或任务说明允许在没有需要报告的内容时保持安静且确实没有，请调用 stay_silent 结束，不要回复任何文字。\n\n${prompt}`;
+    }
+    return `本条由本会话的定时任务「${name}」在 ${new Date(this.clock()).toLocaleString('zh-CN', { timeZone: row.timezone })}（${row.timezone}）触发，不是新发来的消息。${recoveryZh}请在当前权限内先完成全部数据收集与核对，再一次性给出完整最终结果（直接回复文本或通过 set_feishu_card 暂存单张卡片），不要输出“开始整理 / 先拉取数据 / 正在执行”等过程播报，也不要分多条发送；如果任务说明允许在没有需要报告的内容时保持安静，而且确实没有，请调用 stay_silent 结束，不要回复任何文字。\n\n${prompt}`;
   }
   /** The owner's management assistant in a conversation of this timer, under the owner's current authority only. */
   private async personal(row: Row, chat: Row, run: string, prompt: string, guard: () => void, check: () => Promise<void>): Promise<void> {
@@ -533,19 +890,39 @@ export class ChannelSchedules {
       await this.finish(run, message.state === 'completed' ? 'completed' : 'failed', message.state === 'completed' ? null : error ? JSON.parse(String(error.data)).error : message.state, outbox);
     });
   }
-  /** One turn of the group's bound service role, with the group's scope and permissions; the group's live answers wait. */
-  private async group(row: Row, chat: Row, run: string, prompt: string, guard: () => Promise<void>): Promise<void> {
+  /** One turn of the group's bound service role, with the group's scope and permissions; concurrent group timers and messages may merge into it (#379). */
+  private async group(row: Row, chat: Row, run: string, prompt: string, guard: () => Promise<void>, options: { recovered?: boolean } = {}): Promise<void> {
     const binding = await this.host.serviceBindings.active(chat.id);
     if (!binding) return fail(403, 'channel_service_binding_disabled');
-    const protection = (turn: string, fence: string) => ({ kind: 'channel_schedule', schedule_id: row.id, run_id: run, chat_id: chat.id, binding_id: binding.id,
-      binding_revision: binding.revision, turn_id: turn, source_fence: fence });
-    // Timer turns deliver only their final result without mid-turn progress messages (#1367). The group runs on
-    // its grantors' authority: lapsed GitHub proofs are checked first (#846), while the run already holds the chat, so a message
-    // arriving meanwhile waits for it instead of taking the chat from the timer.
-    const result = await this.host.exclusive(chat.id, async () => {
-      await this.host.renewal((await this.host.serviceBindings.grants(binding)).map(g => String(g.grantor_id)));
-      return this.host.serviceSessions.run({ chat, binding, source_message: 'schedule:' + run,
-        request: this.frame(row, prompt), allowSilence: true, schedule: { name: row.name, guard } });
+    const protection = (turn: string, fence: string, stage?: number) => ({
+      kind: 'channel_schedule',
+      schedule_id: row.id,
+      run_id: run,
+      chat_id: chat.id,
+      binding_id: binding.id,
+      binding_revision: binding.revision,
+      turn_id: turn,
+      source_fence: fence,
+      ...(stage !== undefined ? { stage } : {}),
+    });
+    // Exclusive chat ownership is acquired synchronously by start() before entering execute().
+    // The group runs on its grantors' authority: lapsed GitHub proofs are checked first (#846), while the run already
+    // holds the chat so concurrent messages and due timers wait and merge when the turn opens admission.
+    await this.host.renewal((await this.host.serviceBindings.grants(binding)).map(g => String(g.grantor_id)));
+    const result = await this.host.serviceSessions.run({
+      chat,
+      binding,
+      source_message: 'schedule:' + run,
+      request: this.frame(row, prompt, 'zh-CN', { allowMultiple: true, recovered: options.recovered }),
+      allowSilence: true,
+      schedule: { name: row.name, guard },
+      stage: async m => this.host.post(
+        chat,
+        m.text,
+        'channel-schedule:' + run + ':stage:' + m.sequence,
+        'schedule:' + run,
+        protection(m.turn_id, m.fence, m.sequence),
+      ),
     });
     await channelRun(this.store, 'UPDATE channel_schedule_runs SET turn_id=? WHERE id=?', result.id, run);
     this.host.clearGroupFailureCooldown(String(chat.id));
@@ -554,20 +931,41 @@ export class ChannelSchedules {
       await this.host.serviceBindings.assertUsable(binding);
       if (await this.host.serviceBindings.fence(chat.id) !== result.fence) fail(409, 'conversation_source_changed');
       await channelTransaction(this.store, async () => {
+        const mergedRuns = await this.mergedInjectedForTurn(result.id);
+        const stagedRow = await channelGet(
+          this.store,
+          'SELECT outbox_id FROM channel_service_turn_messages WHERE turn_id=? AND outbox_id IS NOT NULL ORDER BY sequence DESC LIMIT 1',
+          result.id,
+        );
+        const stagedOutbox = stagedRow?.outbox_id ? String(stagedRow.outbox_id) : undefined;
+        // Preserve the single-timer heading/footer prefix only for standalone single-message timer turns;
+        // when additional timers merged into this turn or messages were split via send_message, never stamp
+        // the first timer's name onto a final reply or card that may belong to another timer.
+        const applySingleTimerLabel = mergedRuns.length === 0 && !stagedOutbox;
         let outbox: string | undefined;
-        if (result.silent || (!result.message.trim() && !result.card)) { await this.finish(run, 'silent', null); }
-        else if (result.card) {
-          outbox = await this.host.postCard(chat, result.card, 'channel-schedule:' + run, 'schedule:' + run, protection(result.id, result.fence),
-            { kind: 'group', id: binding.id, fence: result.fence }, { footerNote: `定时任务「${row.name}」` });
-          await this.finish(run, 'completed', null, outbox);
+        if (result.silent || (!result.message.trim() && !result.card)) {
+          // No final message; if staged messages were delivered via send_message, runs still settle as completed.
+        } else if (result.card) {
+          outbox = await this.host.postCard(
+            chat,
+            result.card,
+            'channel-schedule:' + run,
+            'schedule:' + run,
+            protection(result.id, result.fence),
+            { kind: 'group', id: binding.id, fence: result.fence },
+            applySingleTimerLabel ? { footerNote: `定时任务「${row.name}」` } : undefined,
+          );
+        } else {
+          const body = applySingleTimerLabel ? `定时任务「${row.name}」\n\n${result.message}` : result.message;
+          outbox = await this.host.post(chat, body, 'channel-schedule:' + run, 'schedule:' + run, protection(result.id, result.fence));
         }
-        else {
-          outbox = await this.host.post(chat, `定时任务「${row.name}」\n\n${result.message}`, 'channel-schedule:' + run, 'schedule:' + run, protection(result.id, result.fence));
-          await this.finish(run, 'completed', null, outbox);
-        }
-        await this.host.turnMessages.complete(result.id,outbox);
+        const effectiveOutbox = outbox ?? stagedOutbox;
+        const finalState: 'completed' | 'silent' = effectiveOutbox ? 'completed' : 'silent';
+        await this.finish(run, finalState, null, effectiveOutbox);
+        await this.completeMergedForTurn(result.id, finalState, effectiveOutbox);
+        await this.host.turnMessages.complete(result.id, effectiveOutbox);
       });
-    } catch(error) { await this.host.turnMessages.release(result.id);throw error; }
+    } catch (error) { await this.host.turnMessages.release(result.id); throw error; }
   }
 
   // --- Checks for other paths ------------------------------------------------------------------------------------------

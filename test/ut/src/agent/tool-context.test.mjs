@@ -68,7 +68,7 @@ test('only gateway faults read as an unavailable model for management; group ser
     assert.equal(serviceFailureCategory(code), null, code);
   }
   // Speaker-actionable input limits and turn-control notices keep concise guidance and are not classified as system faults.
-  for (const code of ['channel_resource_too_large', 'channel_image_format_unsupported', 'conversation_source_changed', 'channel_schedule_changed', 'channel_schedule_run_inactive', 'channel_stopped']) {
+  for (const code of ['channel_resource_too_large', 'channel_image_format_unsupported', 'conversation_source_changed', 'channel_schedule_changed', 'channel_schedule_run_inactive', 'channel_stopped', 'channel_chat_busy']) {
     assert.equal(serviceFailureCategory(code), null, code);
   }
   assert.match(serviceFailure('channel_resource_too_large', '群聊助手'), /缩小文件/);

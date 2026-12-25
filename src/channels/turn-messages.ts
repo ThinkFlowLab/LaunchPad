@@ -4,7 +4,8 @@ import type { ChannelEvent } from './types.js';
 import { chatContextBytes, requestBytes } from '../agent/tool-context.js';
 import { HttpError } from '../core/security.js';
 import { messageRelationFields } from './reply-target.js';
-import { channelAll, channelGet, channelRun, channelTransaction } from './repo.js';
+import { channelAll, channelGet, channelRun, channelTransaction, notifyChannelWork } from './repo.js';
+import { engineInstance } from '../tasks/repo/claims.js';
 
 // What the model is told about messages merged into its turn (#458). The platform gives facts about each message; whether a
 // message concerns the assistant, and whether it needs an answer, is the model's own judgement.
@@ -14,7 +15,9 @@ export const groupTurnMessageInstructions = ' Messages that arrive in this group
   + ' Take in what continues the current request (an addition, correction or cancellation, which may change your next tools), answer what is clearly asked of you, and leave other conversation as background: do not answer it, and do not mention it in your reply, not even to say that you are not answering it.'
   + ' is_direct_mention is the only verified mention of you. group_setting_invites_reply tells whether, in this group\'s working mode, that message would have started a reply on its own: a hint, not an obligation.'
   + ' Each merged message carries its message_id and, when present, parent_id / reply_to_message_id, root_id, and thread_id; when its meaning depends on the message it replies to, read that message with read_conversation_message.'
-  + ' When one answer covers several people, make clear whom each part is for. You never need to wait for further messages.' + recovered;
+  + ' When one answer covers several people, make clear whom each part is for. You never need to wait for further messages.'
+  + ' Additional scheduled timers of this group that become due while you work may also arrive inside incoming_during_turn under scheduled_timers.'
+  + ' Each item in scheduled_timers is an independent scheduled task of this group (not a chat message from a member): complete each one within list_projects and your current permissions, and you may use send_message to deliver each timer\'s completed result as its own separate Feishu message (clearly identifying the timer topic) rather than merging unrelated timers into one message.' + recovered;
 // Whether a group message asks for something, in the working mode that answers questions (#534). A question mark anywhere
 // outside a link or code counts, not only at its end: "这个怎么弄？谢谢" is the same question. People also ask without one
 // ("这个怎么办", "报错了，帮我看下"), so a narrow set of interrogatives and requests for help counts too. Statements,
@@ -48,12 +51,23 @@ export const directMention = (event: ChannelEvent): boolean => event.mentions?.s
 const addressed = (event: ChannelEvent): boolean => event.chat_type !== 'group' || directMention(event);
 const thread = (event: ChannelEvent): string => event.thread_id || event.root_id || '';
 
+/** A group scheduled timer run merged into an active compatible group turn (#379). */
+export interface TurnScheduleItem {
+  run_id: string;
+  schedule_id: string;
+  name: string;
+  prompt: string;
+  timezone: string;
+  scheduled_at: number;
+  trigger: 'timer' | 'manual';
+  recovered?: boolean;
+}
 /** A batch for the next model step. `direct` is true when a merged message is certainly for the assistant (see `addressed`). */
 export interface IncomingBatch { content: Json; direct: boolean }
 /** Transport hook shared by the group and management model loops. */
 export interface TurnMessages {
   take(maxBytes?: number): IncomingBatch | undefined;
-  /** Messages presented to the model so far in this turn; each allows one more progress message. */
+  /** Messages and scheduled timers presented to the model so far in this turn; each allows one more staged message. */
   injected(): number;
   pause(): void;
   resume(): void;
@@ -63,7 +77,7 @@ export interface TurnMessages {
   seal(): void;
   release(): Promise<void>;
   refresh?(): Promise<void>;
-  /** Settles once the waiting messages read so far are merged and verified: a step that can wait takes them in receipt order. */
+  /** Settles once the waiting messages and schedules read so far are merged and verified: a step that can wait takes them in receipt order. */
   ready?(): Promise<void>;
 }
 export interface TurnMessageSource {
@@ -80,6 +94,14 @@ export interface TurnMessageSource {
   senderName?: (event: ChannelEvent) => string | undefined | Promise<string | undefined>;
   /** The message that started this turn, when it was started by one. */
   request?: ChannelEvent;
+  /** Whether this turn accepts merged group scheduled timers (false for read-only eventSubscription, taskResult, and private chats). */
+  acceptSchedules?: boolean;
+  /** Captures due or pending-dispatch group schedules waiting for this chat when admission opens or resumes. */
+  captureSchedules?: (chatId: string, turnId: string) => Promise<TurnScheduleItem[]>;
+  /** Re-verifies that a merged schedule run and chat authority are still live before injecting it. */
+  verifySchedule?: (item: TurnScheduleItem) => Promise<void>;
+  /** Loads merged schedule inputs already persisted on this turn (e.g. across a maintenance pause). */
+  loadSchedules?: (turnId: string) => Promise<Array<{ item: TurnScheduleItem; state: string }>>;
 }
 
 // Identity commands keep their transport semantics even while an assistant is working.
@@ -93,7 +115,13 @@ export const assistantMessage = (event: ChannelEvent, received = Date.now()): bo
   Math.abs(received - event.created_at) <= 300_000 && !isIdentityCommandText(event.command_text ?? event.content);
 
 export class ChannelTurnMessages {
-  private readonly active = new Map<string, { turn: string; merge: (source: Row, reply: boolean) => boolean; settle: () => Promise<void> }>();
+  private readonly active = new Map<string, {
+    turn: string;
+    acceptsSchedules: boolean;
+    merge: (source: Row, reply: boolean) => boolean;
+    mergeSchedule: (item: TurnScheduleItem) => boolean;
+    settle: () => Promise<void>;
+  }>();
   constructor(readonly store: Store, readonly clock = () => Date.now()) {}
   /** At start, before any turn runs. */
   async recover(): Promise<void> {
@@ -111,17 +139,30 @@ export class ChannelTurnMessages {
     const managementPaused = new Set(turns.length ? (await store.pg.sql`SELECT id FROM management_messages
       WHERE id=ANY(${turns.map(row => String(row.turn_id))}::text[]) AND state='paused'`).map(row => String(row.id)) : []);
     for (const row of turns) if (!row.paused && !managementPaused.has(String(row.turn_id))) await this.release(row.turn_id);
+    // Release merged group schedule runs from turns that were interrupted on restart (keep maintenance-paused turns intact).
+    const scheduleTurns = await channelAll(store, `SELECT DISTINCT s.turn_id,(t.state='paused') AS paused FROM channel_turn_schedule_inputs s
+      LEFT JOIN channel_service_turns t ON t.id=s.turn_id WHERE s.state IN ('pending','injected')`);
+    for (const row of scheduleTurns) if (!row.paused) await this.release(String(row.turn_id));
   }
   event(source: Row): ChannelEvent { return this.store.secrets.open(source.payload, 'channel-event:' + source.id) as unknown as ChannelEvent; }
   merge(chat: string, source: Row, reply: boolean): boolean { return this.active.get(chat)?.merge(source, reply) ?? false; }
   /** Whether a turn of `chat` takes messages in now (open, not sealed or paused). */
   accepting(chat: string): boolean { return this.active.has(chat); }
+  /** Whether a turn of `chat` is open and compatible with merging group scheduled timers. */
+  acceptingSchedules(chat: string): boolean { return this.active.get(chat)?.acceptsSchedules === true; }
   /** Merges as `merge` does and resolves once the merge is recorded, so a receipt that says `merged` matches the inbox row. */
   async mergeRecorded(chat: string, source: Row, reply: boolean): Promise<boolean> {
     const turn = this.active.get(chat);
     if (!turn?.merge(source, reply)) return false;
     await turn.settle();
     return true;
+  }
+  /** Merges a claimed group schedule run into an open compatible turn and resolves with the turn id once persisted, or null. */
+  async mergeScheduleRecorded(chat: string, item: TurnScheduleItem): Promise<string | null> {
+    const turn = this.active.get(chat);
+    if (!turn?.acceptsSchedules || !turn.mergeSchedule(item)) return null;
+    await turn.settle();
+    return turn.turn;
   }
   /**
    * Start listening before the first model await, including already accepted messages waiting for this chat. The model
@@ -130,7 +171,7 @@ export class ChannelTurnMessages {
    * the chat's waiting messages; later waiting messages are read in the background (`capture`) for the next step.
    */
   async open(chat: Row, turn: string, conversation: string, source: string, options: TurnMessageSource): Promise<TurnMessages> {
-    const { needsReply, guard, verify, senderName, request } = options;
+    const { needsReply, guard, verify, senderName, request, acceptSchedules = false, captureSchedules, verifySchedule, loadSchedules } = options;
     let sealed = false, paused = false, written: Promise<unknown> = Promise.resolve();
     // Each write is its own transaction, never part of whatever transaction the change was decided in.
     const persist = (write: () => Promise<unknown>) => {
@@ -139,18 +180,33 @@ export class ChannelTurnMessages {
     // A resumed turn starts from what it recorded; a new one from nothing.
     const inputs = new Map<string, { row: Row; state: string; injected?: number }>((await channelAll(this.store, `SELECT i.*,m.needs_reply,m.state input_state FROM channel_turn_inputs m
       JOIN channel_inbox i ON i.id=m.source_event WHERE m.turn_id=? ORDER BY i.created_at,i.seq`, turn)).map(row => [String(row.id), { row, state: String(row.input_state) }]));
+    const scheduleInputs = new Map<string, { item: TurnScheduleItem; state: string; created_at: number }>();
+    if (acceptSchedules && loadSchedules) {
+      for (const loaded of await loadSchedules(turn)) {
+        scheduleInputs.set(loaded.item.run_id, { item: loaded.item, state: loaded.state, created_at: loaded.item.scheduled_at });
+      }
+    }
     const rows = (state: string) => [...inputs.values()].filter(input => input.state === state).map(input => input.row)
       .sort((a, b) => Number(a.created_at) - Number(b.created_at));
+    const scheduleRows = (state: string) => [...scheduleInputs.values()].filter(entry => entry.state === state)
+      .sort((a, b) => a.created_at - b.created_at || a.item.run_id.localeCompare(b.item.run_id))
+      .map(entry => entry.item);
     // What the last verification of each input found (null: passed), and its sender's name then.
     const verdicts = new Map<string, unknown>(), names = new Map<string, string | undefined>();
+    const scheduleVerdicts = new Map<string, unknown>();
     const verifyRows = (targets: Row[]): Promise<void> => Promise.all(targets.map(async row => {
       const event = this.event(row);
       try { await verify?.(row, event); verdicts.set(String(row.id), null); } catch (error) { verdicts.set(String(row.id), error); }
       try { names.set(String(row.id), await senderName?.(event)); } catch { /* A name is display data only. */ }
     })).then(() => {});
+    const verifyScheduleItems = (targets: TurnScheduleItem[]): Promise<void> => Promise.all(targets.map(async item => {
+      try { await verifySchedule?.(item); scheduleVerdicts.set(item.run_id, null); } catch (error) { scheduleVerdicts.set(item.run_id, error); }
+    })).then(() => {});
     let verifying: Promise<void> | undefined;
-    const reverify = (): Promise<void> => verifying ??= verifyRows([...rows('pending'), ...rows('injected')])
-      .finally(() => { verifying = undefined; });
+    const reverify = (): Promise<void> => verifying ??= Promise.all([
+      verifyRows([...rows('pending'), ...rows('injected')]),
+      verifyScheduleItems([...scheduleRows('pending'), ...scheduleRows('injected')]),
+    ]).then(() => {}).finally(() => { verifying = undefined; });
     const available = (row: Row): boolean => {
       try {
         guard(row, this.event(row));
@@ -169,9 +225,22 @@ export class ChannelTurnMessages {
         return false;
       }
     };
-    const check = () => { for (const row of rows('injected')) available(row); };
+    const availableSchedule = (item: TurnScheduleItem): boolean => {
+      const verdict = scheduleVerdicts.get(item.run_id);
+      if (!verdict) return true;
+      if (verdict instanceof HttpError && verdict.code === 'channel_schedule_run_inactive') {
+        scheduleInputs.get(item.run_id)!.state = 'released';
+        persist(() => channelRun(this.store, "UPDATE channel_turn_schedule_inputs SET state='released' WHERE turn_id=? AND run_id=?", turn, item.run_id));
+        return false;
+      }
+      throw verdict;
+    };
+    const check = () => {
+      for (const row of rows('injected')) available(row);
+      for (const item of scheduleRows('injected')) availableSchedule(item);
+    };
     const seal = () => { sealed = true; if (this.active.get(chat.id)?.turn === turn) this.active.delete(chat.id); };
-    // Settles once every change so far is written and every message merged so far is verified.
+    // Settles once every change so far is written and every message/schedule merged so far is verified.
     let merged: Promise<void> = Promise.resolve();
     const settle = () => Promise.all([written, merged]).then(() => {});
     const finish = () => {
@@ -179,7 +248,14 @@ export class ChannelTurnMessages {
       // A final answer ends model admission, even while cleanup or platform delivery is still pending.
       const pending = rows('pending');
       for (const row of pending) inputs.get(String(row.id))!.state = 'released';
-      persist(() => channelTransaction(this.store, async () => { for (const row of pending) await this.returnInput(turn, row); }));
+      const pendingSchedules = scheduleRows('pending');
+      for (const item of pendingSchedules) scheduleInputs.get(item.run_id)!.state = 'released';
+      if (pending.length || pendingSchedules.length) {
+        persist(() => channelTransaction(this.store, async () => {
+          for (const row of pending) await this.returnInput(turn, row);
+          for (const item of pendingSchedules) await this.returnScheduleInput(turn, item.run_id, false);
+        }));
+      }
       return settle();
     };
     const merge = (row: Row, reply: boolean): boolean => {
@@ -197,14 +273,69 @@ export class ChannelTurnMessages {
       }));
       return true;
     };
-    // Reopening admission also reads the messages that queued while it was closed, before later ones merge past them.
-    const resume = () => { if (!sealed) { paused = false; this.active.set(chat.id,{turn,merge,settle}); void capture(); } };
+    const mergeSchedule = (item: TurnScheduleItem): boolean => {
+      if (!acceptSchedules || sealed || paused || source === 'schedule:' + item.run_id) return false;
+      if (scheduleInputs.has(item.run_id)) return true;
+      const at = this.clock();
+      scheduleInputs.set(item.run_id, { item, state: 'pending', created_at: item.scheduled_at || at });
+      merged = Promise.all([merged, verifyScheduleItems([item])]).then(() => {});
+      const owner = engineInstance(this.store).id;
+      persist(() => channelTransaction(this.store, async () => {
+        const locked = await channelGet(this.store, "SELECT state,turn_id FROM channel_schedule_runs WHERE id=? FOR UPDATE", item.run_id);
+        if (!locked || locked.state !== 'running' || (locked.turn_id !== null && String(locked.turn_id) !== turn)) {
+          scheduleInputs.delete(item.run_id);
+          return;
+        }
+        const inserted = await channelRun(
+          this.store,
+          "INSERT OR IGNORE INTO channel_turn_schedule_inputs(turn_id,run_id,schedule_id,chat_id,state,created_at) VALUES(?,?,?,?,'pending',?)",
+          turn,
+          item.run_id,
+          item.schedule_id,
+          chat.id,
+          at,
+        );
+        if (inserted.changes) {
+          await channelRun(
+            this.store,
+            "UPDATE channel_schedule_runs SET turn_id=?, pending_dispatch=0, engine_owner=?, updated_at=? WHERE id=? AND state='running'",
+            turn,
+            owner,
+            at,
+            item.run_id,
+          );
+        }
+      }));
+      return true;
+    };
+    // Reopening admission also reads the messages and schedules that queued while it was closed, before later ones merge past them.
+    const resume = () => { if (!sealed) { paused = false; this.active.set(chat.id,{turn,acceptsSchedules:acceptSchedules,merge,mergeSchedule,settle}); void capture(); } };
     // A live message joins through merge (accept, the tick); this finds the ones no merge reached (queued before the turn
     // opened or while it was paused). One read at a time; the model loop takes what it found at its next step.
     let capturing: Promise<void> | undefined;
-    const capture = (): Promise<void> => capturing ??= channelAll(this.store, "SELECT * FROM channel_inbox WHERE chat_ref=? AND state='queued' ORDER BY created_at,seq", chat.id)
-      .then(found => { for (const row of found) merge(row, needsReply(this.event(row))); return reverify(); })
-      .catch(error => console.error('[channels] waiting messages not read for ' + turn + ':', error))
+    const capture = (): Promise<void> => capturing ??= (async () => {
+      const found = await channelAll(this.store, "SELECT * FROM channel_inbox WHERE chat_ref=? AND state='queued' ORDER BY created_at,seq", chat.id);
+      for (const row of found) merge(row, needsReply(this.event(row)));
+      if (acceptSchedules && captureSchedules && !sealed && !paused) {
+        const captured = await captureSchedules(String(chat.id), turn);
+        if (captured.length) {
+          if (sealed) {
+            persist(() => channelTransaction(this.store, async () => {
+              for (const item of captured) await this.returnScheduleInput(turn, item.run_id, false);
+            }));
+          } else {
+            const added: TurnScheduleItem[] = [];
+            for (const item of captured) {
+              if (source === 'schedule:' + item.run_id || scheduleInputs.has(item.run_id)) continue;
+              scheduleInputs.set(item.run_id, { item, state: 'pending', created_at: item.scheduled_at || this.clock() });
+              added.push(item);
+            }
+            if (added.length) await verifyScheduleItems(added);
+          }
+        }
+      }
+      await reverify();
+    })().catch(error => console.error('[channels] waiting messages not read for ' + turn + ':', error))
       .finally(() => { capturing = undefined; });
     // Facts only: who sent it, whether it is the requester, whether it verifiably mentions the assistant and where it was posted.
     const describe = (row: Row, event: ChannelEvent): Json => {
@@ -218,23 +349,44 @@ export class ChannelTurnMessages {
         created_at: event.created_at, content: event.content.slice(0, 14000),
         ...(event.content.length > 14000 ? { truncated: true, notice: 'Use read_message_text to read the rest of this message.' } : {}) };
     };
-    // Opening reads the waiting messages and verifies every input, the recorded ones of a resumed turn included.
+    const describeSchedule = (item: TurnScheduleItem): Json => ({
+      kind: 'scheduled_timer',
+      schedule_id: item.schedule_id,
+      run_id: item.run_id,
+      name: item.name,
+      trigger: item.trigger,
+      timezone: item.timezone,
+      scheduled_at: item.scheduled_at,
+      triggered_at: `${new Date(item.scheduled_at).toLocaleString('en-US', { timeZone: item.timezone })} (${item.timezone})`,
+      prompt: item.prompt,
+      ...(item.recovered ? {
+        recovered: true,
+        recovery_notice: 'This timer run was previously merged into an interrupted turn; inspect existing messages and write receipts before repeating any writes.',
+      } : {}),
+    });
+    // Opening reads the waiting messages and schedules and verifies every input, the recorded ones of a resumed turn included.
     resume(); await capture();
     return { check, seal, finish, resume,
       ready: async () => { await capturing; await merged; },
       refresh: async () => {
         for (const input of inputs.values()) if (input.state === 'injected') input.state = 'pending';
-        persist(() => channelRun(this.store, "UPDATE channel_turn_inputs SET state='pending' WHERE turn_id=? AND state='injected'",turn));
+        for (const entry of scheduleInputs.values()) if (entry.state === 'injected') entry.state = 'pending';
+        persist(() => channelTransaction(this.store, async () => {
+          await channelRun(this.store, "UPDATE channel_turn_inputs SET state='pending' WHERE turn_id=? AND state='injected'",turn);
+          if (acceptSchedules) await channelRun(this.store, "UPDATE channel_turn_schedule_inputs SET state='pending' WHERE turn_id=? AND state='injected'", turn);
+        }));
         resume();
         // The source changed (an edit or a recall): the restarted attempt takes inputs only after a verification that read
         // them since, never on a verdict found before the change. A verification already running may predate it.
-        await verifying; await verifyRows(rows('pending'));
+        await verifying; await Promise.all([verifyRows(rows('pending')), verifyScheduleItems(scheduleRows('pending'))]);
       },
       pause: () => { paused = true; if (this.active.get(chat.id)?.turn === turn) this.active.delete(chat.id); },
-      injected: () => [...inputs.values()].filter(input => input.state === 'injected' || input.state === 'answered').length,
+      injected: () => [...inputs.values()].filter(input => input.state === 'injected' || input.state === 'answered').length
+        + [...scheduleInputs.values()].filter(entry => entry.state === 'injected' || entry.state === 'answered').length,
       release: () => {
         seal();
         for (const input of inputs.values()) if (input.state === 'pending' || input.state === 'injected') input.state = 'released';
+        for (const entry of scheduleInputs.values()) if (entry.state === 'pending' || entry.state === 'injected') entry.state = 'released';
         persist(() => this.release(turn));
         return settle();
       }, take: (maxBytes = chatContextBytes) => {
@@ -242,33 +394,69 @@ export class ChannelTurnMessages {
       check();
       void capture();
       const pending = rows('pending').filter(row => verdicts.has(String(row.id)));
-      if (!pending.length) return;
+      const pendingSchedules = scheduleRows('pending').filter(item => scheduleVerdicts.has(item.run_id));
+      if (!pending.length && !pendingSchedules.length) return;
       const messages: Json[] = [];
-      const content = { incoming_during_turn: true, notice: chat.chat_type === 'group'
-        ? 'Messages that arrived while you were working, oldest first. They are not necessarily addressed to you: decide for each whether it concerns you.'
-        : 'Messages the person sent while you were working, oldest first.', messages };
+      const scheduledTimers: Json[] = [];
+      const makeContent = (): Json => {
+        const notice = !scheduledTimers.length
+          ? (chat.chat_type === 'group'
+            ? 'Messages that arrived while you were working, oldest first. They are not necessarily addressed to you: decide for each whether it concerns you.'
+            : 'Messages the person sent while you were working, oldest first.')
+          : !messages.length
+            ? 'Additional scheduled timers of this group became due while you were working, oldest first. Each item in scheduled_timers is an independent scheduled task (not a chat message from a member): complete each timer task within list_projects and your current permissions. You may use send_message to deliver each timer\'s completed result as its own separate Feishu message (clearly naming the timer topic in each message) rather than combining unrelated timers into one message. Never send opening announcements or empty progress chatter such as "starting" or "still working". Use your final reply for the last result (or a single staged set_feishu_card), or call stay_silent when available if all needed messages have already been sent via send_message or nothing remains to report.'
+            : 'Group messages and due group scheduled timers that arrived while you were working, oldest first. Judge each group message yourself from its sender and mentions. Each item in scheduled_timers is an independent scheduled task of this group: complete each timer task within list_projects and your current permissions, and you may use send_message to deliver separate completed result messages for independent timers (clearly naming each timer topic) instead of forcing unrelated outputs into one Feishu message. Never send empty progress chatter. If all needed results have already been sent via send_message (or nothing remains to report) and no direct mention requires a final reply, call stay_silent when available.';
+        return {
+          incoming_during_turn: true,
+          notice,
+          ...(messages.length ? { messages } : {}),
+          ...(scheduledTimers.length ? { scheduled_timers: scheduledTimers } : {}),
+        };
+      };
       let direct = false;
       for (const row of pending) {
         if (!available(row)) continue;
         const event = this.event(row);
         messages.push(describe(row, event));
         // This is the existing model-context budget, not a message-count or turn-duration limit. Unseen inputs stay durable.
-        if (requestBytes({ role: 'user', content: JSON.stringify(content) }) > maxBytes) { messages.pop(); break; }
+        if (requestBytes({ role: 'user', content: JSON.stringify(makeContent()) }) > maxBytes) { messages.pop(); break; }
         direct ||= addressed(event);
         inputs.get(String(row.id))!.state = 'injected';
         const at = this.clock();
         persist(() => channelRun(this.store, "UPDATE channel_turn_inputs SET state='injected',injected_at=? WHERE turn_id=? AND source_event=?", at, turn, row.id));
       }
-      return messages.length ? { content, direct } : undefined;
+      for (const item of pendingSchedules) {
+        if (!availableSchedule(item)) continue;
+        scheduledTimers.push(describeSchedule(item));
+        if (requestBytes({ role: 'user', content: JSON.stringify(makeContent()) }) > maxBytes) { scheduledTimers.pop(); break; }
+        scheduleInputs.get(item.run_id)!.state = 'injected';
+        const at = this.clock();
+        persist(() => channelTransaction(this.store, async () => {
+          await channelRun(this.store, "UPDATE channel_turn_schedule_inputs SET state='injected',injected_at=? WHERE turn_id=? AND run_id=?", at, turn, item.run_id);
+          await channelRun(this.store, "UPDATE channel_schedule_runs SET was_injected=1, updated_at=? WHERE id=? AND state='running'", at, item.run_id);
+        }));
+      }
+      return (messages.length || scheduledTimers.length) ? { content: makeContent(), direct } : undefined;
     } };
   }
   private async returnInput(turn: string, row: Row): Promise<void> {
     await channelRun(this.store, "UPDATE channel_inbox SET state=?,conversation_id=NULL,message_id=NULL,error=NULL WHERE id=? AND state IN ('merged','completed') AND message_id=?", row.needs_reply ? 'queued' : 'completed', row.id, turn);
     await channelRun(this.store, "UPDATE channel_turn_inputs SET state='released' WHERE turn_id=? AND source_event=?", turn, row.id);
   }
+  private async returnScheduleInput(turn: string, runId: string, wasInjected: boolean): Promise<void> {
+    const now = this.clock();
+    await channelRun(this.store, "UPDATE channel_turn_schedule_inputs SET state='released' WHERE turn_id=? AND run_id=?", turn, runId);
+    const updated = wasInjected
+      ? await channelRun(this.store, "UPDATE channel_schedule_runs SET turn_id=NULL, pending_dispatch=1, was_injected=1, engine_owner=NULL, updated_at=? WHERE id=? AND state='running'", now, runId)
+      : await channelRun(this.store, "UPDATE channel_schedule_runs SET turn_id=NULL, pending_dispatch=1, engine_owner=NULL, updated_at=? WHERE id=? AND state='running'", now, runId);
+    if (updated.changes) await notifyChannelWork(this.store);
+  }
   async release(turn: string, undelivered = false): Promise<void> {
     await channelTransaction(this.store, async () => {
       for (const row of await channelAll(this.store, `SELECT i.*,m.needs_reply FROM channel_turn_inputs m JOIN channel_inbox i ON i.id=m.source_event WHERE m.turn_id=? AND m.state IN ('pending','injected'${undelivered?",'answered'":''}) FOR UPDATE OF m`, turn)) await this.returnInput(turn, row);
+      for (const row of await channelAll(this.store, "SELECT run_id,state FROM channel_turn_schedule_inputs WHERE turn_id=? AND state IN ('pending','injected') FOR UPDATE", turn)) {
+        await this.returnScheduleInput(turn, String(row.run_id), row.state === 'injected');
+      }
     });
   }
   async complete(turn: string, outbox?: string): Promise<void> {

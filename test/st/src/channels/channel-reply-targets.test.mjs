@@ -358,21 +358,27 @@ test('invalid, cross-chat, recalled, synthetic and conflicting reply targets ret
   assert.equal(f.wire.sent[0].reply_in_thread, false);
 });
 
-test('group and private timer turns refuse set_reply_target and reply target fields on set_feishu_card (#1367, #1385)', async t => {
+test('group and private timer turns refuse set_reply_target and reply target fields on set_feishu_card / send_message (#1367, #1385, #379)', async t => {
   const f = await group(t), dm = await privateChat(f);
   const runTimer = async (target, kind) => {
-    let offeredTools = [], obs1, obs2;
+    let offeredTools = [], sendToolSchema = null, obs1, obs2, obs3;
     f.modelState.respond = async (body, res) => {
       const obs = observations(body);
       if (obs.length === 0) {
         offeredTools = body.tools.map(tool => tool.function.name);
+        sendToolSchema = body.tools.find(tool => tool.function.name === 'send_message')?.function.parameters.properties ?? null;
         return call(res, 'set_reply_target', { reply_to_message_id: 'om_any' });
       }
       if (obs.length === 1) {
         obs1 = obs[0];
         return call(res, 'set_feishu_card', { card: sampleCard, thread_id: 'omt_any' });
       }
-      obs2 = obs[1];
+      if (obs.length === 2 && kind === '群') {
+        obs2 = obs[1];
+        return call(res, 'send_message', { text: '不应带回复目标', reply_to_message_id: 'om_any' });
+      }
+      if (kind === '群') obs3 = obs[2];
+      else obs2 = obs[1];
       return say(res, `${kind}定时完成`);
     };
     const schedule = (await f.admin(`/api/channels/chats/${target.id}/schedules`, 'POST', {
@@ -384,7 +390,13 @@ test('group and private timer turns refuse set_reply_target and reply target fie
     assert.equal(run.state, 'completed', run.error);
     await until(() => f.wire.sent.length > before);
     assert.ok(!offeredTools.includes('set_reply_target'));
-    assert.ok(!offeredTools.includes('send_message'));
+    if (kind === '群') {
+      assert.ok(offeredTools.includes('send_message'), 'group timer offers send_message for multi-message results');
+      assert.deepEqual(Object.keys(sendToolSchema), ['text'], 'group timer send_message omits reply target fields');
+      assert.equal(obs3.error, 'invalid_arguments');
+    } else {
+      assert.ok(!offeredTools.includes('send_message'));
+    }
     assert.equal(obs1.error, 'tool_not_allowed');
     assert.equal(obs2.error, 'invalid_arguments');
     assert.ok(f.wire.sent.at(-1).url.endsWith('/im/v1/messages?receive_id_type=chat_id'));

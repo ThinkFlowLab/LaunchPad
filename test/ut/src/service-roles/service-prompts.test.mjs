@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { groupSystemPrompt } from '../../../../dist/channels/service-prompt.js';
 import { callbackReplyTargetInstructions, replyTargetInstructions } from '../../../../dist/channels/reply-target.js';
-import { credentialSafetyInstructions, stageMessageInstructions } from '../../../../dist/service-roles/stage-messages.js';
+import { credentialSafetyInstructions, scheduledStageMessageInstructions, stageMessageInstructions } from '../../../../dist/service-roles/stage-messages.js';
 import { managementSystemPrompt } from '../../../../dist/management/agent-prompt.js';
 import { consoleTurn, groupTurn } from '../../../fixtures/service-prompt-turns.mjs';
 
@@ -26,7 +26,7 @@ test('group GitHub write instructions follow the grant even when the repository 
   assert.doesNotMatch(readOnly, /github_write writes directly|team\/example/);
 });
 
-test('group task callbacks and timers omit progress messages and differ on reply targeting', () => {
+test('group task callbacks omit send_message while group timers offer multi-message result guidance and omit reply targeting', () => {
   const callback = groupSystemPrompt({ ...groupTurn, taskResult: true });
   const timer = groupSystemPrompt({ ...groupTurn, scheduled: true, replyTarget: false });
   assert.ok(groupPrompt.includes(stageMessageInstructions));
@@ -36,6 +36,8 @@ test('group task callbacks and timers omit progress messages and differ on reply
     assert.ok(!prompt.includes(stageMessageInstructions));
     assert.ok(!prompt.includes(replyTargetInstructions));
   }
+  assert.ok(timer.includes(scheduledStageMessageInstructions));
+  assert.ok(!callback.includes(scheduledStageMessageInstructions));
   assert.ok(callback.includes(callbackReplyTargetInstructions));
   assert.ok(!timer.includes(callbackReplyTargetInstructions));
 });

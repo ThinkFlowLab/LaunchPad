@@ -290,6 +290,7 @@ export class ChannelConsole {
           role_id: turn.service_role_id === groupAssistant ? '群聊助手' : roles.get(turn.service_role_id) ?? '群聊助手', can_stop: manageable && turn.state === 'running',
           messages: (await this.service.serviceSessions.messages(turn.id)).map(m => ({ sequence: m.sequence, text: m.text, created_at: m.created_at })),
           incoming_messages: await this.service.turnMessages.list(turn.id, senderName),
+          ...((incomingSchedules => incomingSchedules.length ? { incoming_schedules: incomingSchedules } : {})(await this.service.schedules.listMergedForTurn(turn.id))),
           ...serviceReply(store, turn) }
         : { id: turn.id, source_message: turn.source_message, project_id: turn.project_id, role_id: turn.role_id, state: turn.state, error: turn.error,
           created_at: turn.created_at, updated_at: turn.updated_at, reply: turn.reply ? store.secrets.open(turn.reply, 'conversation-reply:' + turn.id).message : null })),
@@ -330,6 +331,7 @@ export class ChannelConsole {
       const source = sourceOf(turn);
       return [
         source + suffix,
+        ...(source.startsWith('schedule:') ? ['channel-schedule:' + source.slice('schedule:'.length)] : []),
         ...(source.startsWith('event_sub:') ? ['channel-event-sub:' + source.slice('event_sub:'.length)] : []),
         ...(service ? [] : ((turn.messages ?? []) as (string | Json)[]).map((message, index) => source + ':stage:' + sequenceOf(message, index))),
       ];
@@ -343,6 +345,7 @@ export class ChannelConsole {
     conversation.turns = turns.map((turn: Json) => {
       const source = sourceOf(turn);
       const delivery = byKey.get(source + suffix)
+        ?? (source.startsWith('schedule:') ? byKey.get('channel-schedule:' + source.slice('schedule:'.length)) : undefined)
         ?? (source.startsWith('event_sub:') ? byKey.get('channel-event-sub:' + source.slice('event_sub:'.length)) : undefined)
         ?? (service && source.startsWith('task_result:') ? byId.get(resultOutboxes.get(String(turn.id)) ?? '') : undefined);
       const rawState = rawStates.get(String(turn.id));
