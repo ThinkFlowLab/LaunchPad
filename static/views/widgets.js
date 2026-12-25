@@ -92,7 +92,7 @@ function dialog(id, markup) {
 const confirmView = document.createElement('dialog'); confirmView.className = 'confirm-dialog'; confirmView.setAttribute('aria-labelledby', 'confirm-title');
 document.body.append(confirmView);
 let settleConfirm = null, confirmBusy = false;
-function confirmDialog({ title, body = [], action = '确认', danger = false, input = null, run = null, progress = '正在处理…' }) {
+function confirmDialog({ title, body = [], action = '确认', cancelLabel = '取消', danger = false, input = null, run = null, progress = '正在处理…' }) {
   settleConfirm?.(null);
   return new Promise(resolve => {
     const settle = value => { if (settleConfirm !== settle) return; settleConfirm = null; confirmBusy = false; if (confirmView.open) confirmView.close(); resolve(value); };
@@ -114,7 +114,7 @@ function confirmDialog({ title, body = [], action = '确认', danger = false, in
     }
     const status = element('p', '', 'confirm-status'), actions = element('div', '', 'confirm-actions');
     status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite');
-    const cancel = button('取消', () => settle(null)), submit = element('button', action, danger ? 'danger' : ''); submit.type = 'submit';
+    const cancel = button(cancelLabel, () => settle(null)), submit = element('button', action, danger ? 'danger' : ''); submit.type = 'submit';
     actions.append(cancel, submit); form.append(head, text, status, actions);
     form.addEventListener('submit', async event => {
       event.preventDefault(); if (confirmBusy) return;
