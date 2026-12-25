@@ -18,6 +18,7 @@ import { hasRepositoryActiveWork, linkedIssuePullRequestEvents, queryRepositoryA
 import { bodyMentionsBot, resolveMentionSpec, type ResolvedMentionSpec } from '../github/mentions.js';
 import { insertTask } from '../tasks/repo/tasks.js';
 import { postReviewLearningReceipt, processReviewLearningEvent, reviewLearningIssueCommentNeeded } from './learnings.js';
+import { handleHumanReviewDismissal } from './human-override.js';
 
 export const sameLabel = (name: unknown, label: string) => String(name ?? '').toLowerCase() === label.toLowerCase();
 // A person's go-ahead for development: the development label is on the Issue. Whether the Issue should be developed
@@ -506,6 +507,12 @@ export async function queueWebhook(
   }
   const policy = await readPolicy(store, repositoryId);
   if (policy?.enabled) {
+    if (event === 'pull_request_review' && payload.action === 'dismissed') {
+      await handleHumanReviewDismissal(store, repositoryId, event, payload, delivery, {
+        githubUrl: processing?.githubUrl,
+        nowMs: processing?.now,
+      });
+    }
     const learningEvent = await processReviewLearningEvent(store, repositoryId, event, payload, currentPullRequest, policy);
     if (learningEvent.notify) await postReviewLearningReceipt(store, repositoryId, learningEvent.notify, processing?.githubUrl);
   }

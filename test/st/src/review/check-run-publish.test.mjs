@@ -285,7 +285,52 @@ test('publishReviewDelivery enforces review_request_changes_on_veto policy and a
   assert.equal(f.state.reviews[0].event, 'REQUEST_CHANGES');
   assert.equal(f.state.reviews[0].state, 'CHANGES_REQUESTED');
 
-  // 3. Subsequent non-blocking pass submits COMMENT (not REQUEST_CHANGES), turns check green, and auto-dismisses prior bot CHANGES_REQUESTED review.
+  // 2b. Repeat blocking review without new inline comments reuses the existing active CHANGES_REQUESTED (no stacking).
+  const t2b = await makeTask('t-rev-2b');
+  const out2b = await publishReviewDelivery(f.h.store, t2b, {
+    target: { type: 'pr', number: 7 },
+    key: null,
+    summary: '仍未达门槛，继续阻断。',
+    findings: [],
+    labels: [],
+    verdict: 'veto',
+    review_event: 'REQUEST_CHANGES',
+    recommendation: 'comment',
+    resolved_comments: [],
+    skipped_files: [],
+    overlapping_work: [],
+  }, new Redactor(), async () => {}, () => {}, f.apiUrl);
+  assert.equal(out2b.ok, true);
+  assert.equal(f.state.reviews.length, 1, 'still-blocking re-review with 0 new inline comments must not stack another CHANGES_REQUESTED');
+  assert.equal(out2b.review_id, f.state.reviews[0].id);
+
+  // 2c. Blocking review WITH a new inline comment posts one new REQUEST_CHANGES and dismisses the superseded older one.
+  const t2c = await makeTask('t-rev-2c');
+  const out2c = await publishReviewDelivery(f.h.store, t2c, {
+    target: { type: 'pr', number: 7 },
+    key: null,
+    summary: '发现一条新的行内阻塞问题。',
+    findings: [{
+      id: 'F1', body: 'Broken branch condition.', format: 'inline', path: 'src/app.ts', line: 1, side: 'RIGHT',
+      actionable: true, severity: 'high', requires_human_decision: false,
+    }],
+    labels: [],
+    verdict: 'veto',
+    review_event: 'REQUEST_CHANGES',
+    recommendation: 'comment',
+    resolved_comments: [],
+    skipped_files: [],
+    overlapping_work: [],
+  }, new Redactor(), async () => {}, () => {}, f.apiUrl);
+  assert.equal(out2c.ok, true);
+  assert.equal(f.state.reviews.length, 2);
+  assert.equal(f.state.reviews[0].state, 'DISMISSED', 'earlier CHANGES_REQUESTED review is superseded');
+  assert.equal(f.state.reviews[1].state, 'CHANGES_REQUESTED');
+  assert.equal(f.state.reviews.filter(r => r.state === 'CHANGES_REQUESTED').length, 1, 'at most one active CHANGES_REQUESTED review stays open');
+  assert.equal(f.state.dismissals.length, 1);
+  assert.equal(f.state.dismissals[0].id, f.state.reviews[0].id);
+
+  // 3. Subsequent non-blocking pass submits COMMENT (not REQUEST_CHANGES), turns check green, and auto-dismisses the remaining active bot CHANGES_REQUESTED review.
   const t3 = await makeTask('t-rev-3');
   const out3 = await publishReviewDelivery(f.h.store, t3, {
     target: { type: 'pr', number: 7 },
@@ -301,9 +346,9 @@ test('publishReviewDelivery enforces review_request_changes_on_veto policy and a
   }, new Redactor(), async () => {}, () => {}, f.apiUrl);
   assert.equal(out3.ok, true);
   assert.equal(f.state.runs[0].conclusion, 'success');
-  assert.equal(f.state.dismissals.length, 1);
-  assert.equal(f.state.dismissals[0].id, f.state.reviews[0].id);
-  assert.equal(f.state.reviews[0].state, 'DISMISSED');
+  assert.equal(f.state.dismissals.length, 2);
+  assert.equal(f.state.dismissals[1].id, f.state.reviews[1].id);
+  assert.equal(f.state.reviews[1].state, 'DISMISSED');
 });
 
 // #133: an inline suggestion that cannot anchor a review comment degrades into the summary comment's fenced block

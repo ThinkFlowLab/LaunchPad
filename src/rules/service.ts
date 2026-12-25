@@ -7,7 +7,7 @@ import type { Store, Row } from '../storage/database.js';
 import type { Queryable } from '../db/database.js';
 import { type Actor, repository } from '../app/auth.js';
 import { fail, fields, HttpError, type Json } from '../core/security.js';
-import { GitHub, repositoryTree } from '../github/client.js';
+import { GitHub, repositoryTreeForCommit } from '../github/client.js';
 import { type Mirror } from '../agent/git-cache.js';
 import { Redactor } from '../agent/common.js';
 import type { Manager } from '../projects/service.js';
@@ -395,7 +395,7 @@ export class RuleService {
   // upgrade) reads those files this once and imports them.
   async fetch(github: GitHub, sha: string, mirror?: Mirror, repositoryId?: string) {
     const listing = mirror?.has(sha) ? await mirror.listing(sha) : null, cached = !!listing;
-    const tree = listing ?? await repositoryTree(github, (await github.request('GET', github.path('/git/commits/' + sha))).tree.sha);
+    const tree = listing ?? await repositoryTreeForCommit(github, sha);
     const read = async (file: any) => (cached ? await mirror!.blob(file.sha) : null) ?? Buffer.from((await github.request('GET', github.path('/git/blobs/' + file.sha))).content, 'base64');
     const retired = tree.tree.filter((f: any) => f.type === 'blob' && retiredPath(f.path));
     if (repositoryId !== undefined && await importPending(this.store, repositoryId)) {

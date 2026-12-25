@@ -15,7 +15,7 @@
 | --- | --- |
 | [`labels.md`](labels.md) | 分类标签选择规则（只选仓库已有标签、不建新标签、分类不等于授权；仅通过 `labels` 字段交控制面直接应用，不在检视正文末尾追加 `Labels: ...` 行） |
 | [`issue-review.md`](issue-review.md) | Issue 检视薄底座：读取 LaunchPad 项目知识库（独立于代码仓，经知识工具、项目电脑 shell 绝对路径 `/workspace/project-notes/` 或工作区文件工具逻辑路径 `../notes/` 访问）中的项目活认知（遇 `ref:` 读仓内文档）、先判 Issue 类型（特性/缺陷/重构/简单问答）再按需加载内置 Skill（`issue-feature-review`、`issue-bug-triage`、`scenario-acceptance-and-refactor`、`project-cognition`，未绑定时按底座精简要点优雅降级）、高信噪比精简要点与单层折叠依据、认领判断与 `post_review`/`finish_review` 结论 |
-| [`pr-review.md`](pr-review.md) | PR 检视流程：开发者助手视角、每轮自包含白话表达与语言一致（去审计噪音、不复读控制面已渲染区域、无强制英文前缀）、合理拆分独立卡点与收敛遗留项标题；串联 LaunchPad 项目知识库活认知与关联 Issue 用户场景、按 `scenario-acceptance-and-refactor` 核查端到端体验/5 秒首屏自明（认知税）/相邻底线、高信噪比 `must-fix` 门槛与 2–4 句简洁正文、UI 截图防伪与视觉缺陷复核、动态 `ref:` 退让清旧、复审收敛与 `COMMENT` 输出边界 |
+| [`pr-review.md`](pr-review.md) | PR 检视流程：开发者助手视角、每轮自包含白话表达与语言一致（去审计噪音、不复读控制面已渲染区域、无强制英文前缀）、合理拆分独立卡点与收敛遗留项标题；串联 LaunchPad 项目知识库活认知与关联 Issue 用户场景、按 `scenario-acceptance-and-refactor` 核查端到端体验/5 秒首屏自明（认知税）/相邻底线、高信噪比 `must-fix` 门槛与 2–4 句简洁正文、UI 截图防伪与视觉缺陷复核、动态 `ref:` 退让清旧、作者申辩核验事实（Verify, don't trust）与同提交关线程、依据控制面 `trusted_participants.json` 服从可信维护者/Code Owner 终审拍板（禁止私自锁定单一同事）、复审收敛与 `COMMENT` 输出边界 |
 | [`issue-development.md`](issue-development.md) | Issue 开发资格、范围、里程碑回报、串联项目活认知与 Issue 用户场景（`scenario-acceptance-and-refactor` / `project-cognition` 动态退让清旧）、UI 视觉证据真实性红线与 PR 说明规范 |
 | [`release-observe.md`](release-observe.md) | 发版本 CI 观察提示词 |
 | [`manager-dispatch.md`](manager-dispatch.md) | 默认事件分派提示词（对象 Manager 事件分派唯一信源，按六大场景分章，每章含 Mermaid 流程图与边界准则，与 Manager 角色页的任务内编排提示词解耦，见[角色配置与规则](../features/roles-and-rules.md#3-事件分派提示词与常设规则)） |

@@ -416,3 +416,22 @@ test('PR review, reviewer role, and labels prompts align on developer-assistant 
   assert.doesNotMatch(labelsPrompt, /^Labels: type\/bug/m, 'labels.md must remove legacy Labels: example block');
   assert.doesNotMatch(labelsPrompt, /write "no discussion label in this repository"/i, 'labels.md must not force an English boilerplate phrase in summary');
 });
+
+test('PR review prompt and reviewer instructions enforce verify-dont-trust rebuttals, same-commit resolution, and trusted_participants human final authority (#389)', () => {
+  const flat = text => text.replace(/\s+/g, ' ');
+  const prReviewPrompt = readFileSync(new URL('../../../../docs/prompts/pr-review.md', import.meta.url), 'utf8');
+  assert.ok(Buffer.byteLength(prReviewPrompt, 'utf8') <= 16384, 'pr-review.md must stay <= 16384 bytes');
+
+  for (const [label, content] of [
+    ['docs/prompts/pr-review.md', prReviewPrompt],
+    ['pool.reviewer', rolePrompts.reviewer],
+  ]) {
+    const normalized = flat(content);
+    assert.match(normalized, /verify, don't trust/i, `${label}: must require verifying author rebuttals against code/tests`);
+    assert.match(normalized, /resolved_comments.*same commit|same-commit/i, `${label}: must document same-commit thread resolution via resolved_comments`);
+    assert.match(normalized, /trusted_participants\.json/i, `${label}: must reference control-plane trusted_participants.json`);
+    assert.match(normalized, /waived_findings/i, `${label}: must cover prior waived_findings context`);
+    assert.match(normalized, /author_association.*CODEOWNERS|CODEOWNERS.*author_association/i, `${label}: must reject untrusted author_association and PR checkout CODEOWNERS`);
+    assert.match(normalized, /one specific colleague/i, `${label}: must forbid locking approval to a single specific colleague`);
+  }
+});

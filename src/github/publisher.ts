@@ -159,6 +159,25 @@ export class Publisher {
       coverage: Array.isArray(result.coverage) ? result.coverage : [],
     });
     const outputs:any[]=[];
+    const dismissBotBlockingReviews=async(path:string,keepId?:number,message='Blocking review findings were cleared in the latest review.')=>{
+      try{
+        const prior=(await this.github.pages(path)).filter((r:any)=>
+          String(r.user?.id)===this.github.actorId
+          && String(r.state).toUpperCase()==='CHANGES_REQUESTED'
+          && (keepId===undefined||Number(r.id)!==keepId));
+        const dismissed:number[]=[];
+        for(const stale of prior){
+          const id=Number(stale.id);
+          if(!Number.isSafeInteger(id)||id<1)continue;
+          const res=await this.github.request('PUT',`${path}/${id}/dismissals`,{message},true).catch(()=>null);
+          if(res!==null)dismissed.push(id);
+        }
+        return dismissed;
+      }catch(error){
+        this.log({type:'review_dismiss_failed',object_number:objectNumber,detail:error instanceof Error?error.message:String(error)});
+        return [];
+      }
+    };
     if(inline.length){
       const path=this.github.path(`/pulls/${objectNumber}/reviews`),marker=this.marker('inline');
       const payload=this.published({commit_id:result.reviewed_sha,event:reviewEvent,body:coverage+'\n\n'+marker,comments:inline});
@@ -171,25 +190,30 @@ export class Publisher {
           finding_id:markerId&&result.findings.some((f:any)=>String(f.id)===markerId)?markerId:null};
       })};
       await changeEffect(this.store,operationId(this.scope+':inline'),null,JSON.stringify(output));outputs.push(output);
+      if(pr&&reviewEvent==='REQUEST_CHANGES'&&Number.isSafeInteger(Number(review?.id))){
+        const dismissed=await dismissBotBlockingReviews(path,Number(review.id),'Superseded by a newer blocking review from the latest review round.');
+        if(dismissed.length)this.log({type:'prior_blocking_reviews_superseded',object_number:objectNumber,kept_review_id:Number(review.id),dismissed_ids:dismissed});
+      }
     }else if(pr&&reviewEvent==='REQUEST_CHANGES'){
       const path=this.github.path(`/pulls/${objectNumber}/reviews`),marker=this.marker('blocking-review');
-      const payload=this.published({commit_id:result.reviewed_sha,event:'REQUEST_CHANGES',body:coverage+'\n\n'+marker});
-      const review=await this.effect('blocking-review','review',payload,()=>this.github.request('POST',path,payload),async()=>
-        (await this.github.pages(path)).find(r=>String(r.user?.id)===this.github.actorId&&r.commit_id===result.reviewed_sha&&String(r.body).includes(marker)));
-      outputs.push(review);
+      const activeBlocking=(await this.github.pages(path)).filter((r:any)=>String(r.user?.id)===this.github.actorId&&String(r.state).toUpperCase()==='CHANGES_REQUESTED');
+      if(activeBlocking.length>0){
+        const kept=activeBlocking.reduce((latest:any,cur:any)=>Number(cur.id)>Number(latest.id)?cur:latest);
+        const keptId=Number(kept.id);
+        const dismissed=activeBlocking.length>1
+          ? await dismissBotBlockingReviews(path,keptId,'Deduplicated earlier blocking review; one active blocking review remains.')
+          : [];
+        this.log({type:'blocking_review_reused',object_number:objectNumber,review_id:keptId,...(dismissed.length?{dismissed_duplicates:dismissed}:{})});
+        outputs.push({...kept,reused:true});
+      }else{
+        const payload=this.published({commit_id:result.reviewed_sha,event:'REQUEST_CHANGES',body:coverage+'\n\n'+marker});
+        const review=await this.effect('blocking-review','review',payload,()=>this.github.request('POST',path,payload),async()=>
+          (await this.github.pages(path)).find(r=>String(r.user?.id)===this.github.actorId&&r.commit_id===result.reviewed_sha&&String(r.body).includes(marker)));
+        outputs.push(review);
+      }
     }
     if(pr&&options.dismissPriorBlockingReviews&&reviewEvent==='COMMENT'){
-      try{
-        const path=this.github.path(`/pulls/${objectNumber}/reviews`);
-        const prior=(await this.github.pages(path)).filter((r:any)=>String(r.user?.id)===this.github.actorId&&String(r.state).toUpperCase()==='CHANGES_REQUESTED');
-        for(const stale of prior){
-          const id=Number(stale.id);
-          if(!Number.isSafeInteger(id)||id<1)continue;
-          await this.github.request('PUT',`${path}/${id}/dismissals`,{message:'Blocking review findings were cleared in the latest review.'},true).catch(()=>null);
-        }
-      }catch(error){
-        this.log({type:'review_dismiss_failed',object_number:objectNumber,detail:error instanceof Error?error.message:String(error)});
-      }
+      await dismissBotBlockingReviews(this.github.path(`/pulls/${objectNumber}/reviews`));
     }
     const inlineOutput:any=inline.length?outputs[0]:undefined;
     const newInline=new Map<string,any>((inlineOutput?.inline_comments||[]).filter((c:any)=>c.finding_id).map((c:any)=>[String(c.finding_id),c]));
@@ -318,12 +342,14 @@ export class Publisher {
     }
     return result;
   }
-  // The bot's earlier inline comments that the reviewed head fixes, as the review judged, get their threads resolved. Only
-  // comments made on an earlier commit qualify (the author changed the code after them). GitHub lets an App resolve a
-  // thread only with contents: write, which review tokens do not have: a token with it is made for these writes alone.
-  // An installation that does not grant it leaves the threads open and the review is published anyway; the log says why.
-  async resolveFixed(comments:any[],reviewedSha:string,objectNumber=this.resolveTarget().number):Promise<(Place&{id:number})[]>{
-    const fixed=comments.filter(c=>c.original_commit_id&&c.original_commit_id!==reviewedSha);
+  // The bot's earlier top-level inline comments confirmed closed by the review (fixed in code, verified as false
+  // positives/already mitigated against code facts, or explicitly settled by a trusted maintainer/Code Owner—even on
+  // the same commit without a new push) get their threads resolved. Only this bot's own top-level inline comments
+  // qualify. GitHub lets an App resolve a thread only with contents: write, which review tokens do not have: a token
+  // with it is made for these writes alone. An installation that does not grant it leaves the threads open and the
+  // review is published anyway; the log says why.
+  async resolveFixed(comments:any[],_reviewedSha:string,objectNumber=this.resolveTarget().number):Promise<(Place&{id:number})[]>{
+    const fixed=comments.filter(c=>c&&Number.isSafeInteger(Number(c.id))&&Number(c.id)>=1&&String(c.user?.id??'')===this.github.actorId&&!c.in_reply_to_id);
     if(!fixed.length)return [];
     try{
       const threads=await this.reviewThreads(objectNumber),open=fixed.filter(c=>threads.get(Number(c.id))?.isResolved===false);

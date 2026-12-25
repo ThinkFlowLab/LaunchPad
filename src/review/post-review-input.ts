@@ -30,7 +30,7 @@ const fn = (name: string, description: string, properties: any, required: string
  */
 export const postReviewTool = fn(
   'post_review',
-  'Publish a formal review on a Pull Request or Issue of this repository via Publisher.review: never approves a PR; publishes COMMENT by default or REQUEST_CHANGES when blocking and enabled by project policy; validates inline diff line anchors before sending, edits the existing bot summary comment in-place on follow-up reviews, updates the PR check run (red/green), and resolves fixed bot inline threads. Pass pull_number or issue_number (or omit to use the task target), summary (or body), optional inline comments or structured findings, optional verdict ("pass" | "veto") / review_event ("COMMENT" | "REQUEST_CHANGES") / check_name ("launchpad/...") for PR reviews, optional remove_labels / assignees for Issue reviews only (guarded by capability_ceiling >= issue and never overwriting existing assignees), optional resolved_comments / labels / conclusion / recommendation, and an optional idempotency key.',
+  'Publish a formal review on a Pull Request or Issue of this repository via Publisher.review: never approves a PR; publishes COMMENT by default or REQUEST_CHANGES when blocking and enabled by project policy; validates inline diff line anchors before sending, edits the existing bot summary comment in-place on follow-up reviews, updates the PR check run (red/green), and resolves closed bot inline threads (fixed in code, disproved by code facts, or settled by a trusted maintainer/Code Owner—even on the same commit). Pass pull_number or issue_number (or omit to use the task target), summary (or body), optional inline comments or structured findings, optional verdict ("pass" | "veto") / review_event ("COMMENT" | "REQUEST_CHANGES") / check_name ("launchpad/...") for PR reviews, optional remove_labels / assignees for Issue reviews only (guarded by capability_ceiling >= issue and never overwriting existing assignees), optional resolved_comments / labels / conclusion / recommendation, and an optional idempotency key.',
   {
     target: {
       type: 'object',
@@ -99,7 +99,11 @@ export const postReviewTool = fn(
         },
       },
     },
-    resolved_comments: { type: 'array', items: { type: 'integer', minimum: 1 } },
+    resolved_comments: {
+      type: 'array',
+      items: { type: 'integer', minimum: 1 },
+      description: 'IDs (from review_comments.json) of this bot\'s earlier top-level inline comments that are now closed—fixed in code, verified as false positives/already mitigated against code facts, or explicitly settled by a trusted maintainer or matching Code Owner. Works even on the same commit without a new push; the control plane resolves only this bot\'s own top-level review threads.',
+    },
     skipped_files: {
       type: 'array', maxItems: 100,
       description: 'Optional explicit list of pull request files this review did not inspect, each with the reason. Only list files the review actually skipped; never infer skipped files from the absence of inline comments.',

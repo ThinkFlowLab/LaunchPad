@@ -13,6 +13,7 @@ export { revokeInstallationToken };
 
 type SnapshotTree = {tree:any[],directory_fallback:boolean};
 const treeCache=new WeakMap<object,Map<string,Promise<SnapshotTree>>>();
+const commitTreeCache=new WeakMap<object,Map<string,Promise<SnapshotTree>>>();
 const MAX_ERROR_DETAIL_LENGTH = 320;
 const MAX_ERROR_BASE_WITH_ITEMS_LENGTH = 160;
 const MAX_ERROR_ITEMS = 8;
@@ -96,6 +97,18 @@ export function repositoryTree(github:Pick<GitHub,'request'|'path'>,sha:string):
     return {tree,directory_fallback:true};
   };
   const result=load();cache.set(sha,result);result.catch(()=>cache!.delete(sha));return result;
+}
+
+/** Resolves a commit SHA to its immutable tree listing once per GitHub client instance. */
+export function repositoryTreeForCommit(github:Pick<GitHub,'request'|'path'>,commitSha:string):Promise<SnapshotTree>{
+  const key=String(commitSha||'').toLowerCase();
+  let cache=commitTreeCache.get(github);if(!cache){cache=new Map();commitTreeCache.set(github,cache);}
+  const saved=cache.get(key);if(saved)return saved;
+  const load=async():Promise<SnapshotTree>=>{
+    const commit=await github.request('GET',github.path('/git/commits/'+key));
+    return repositoryTree(github,String(commit.tree.sha));
+  };
+  const result=load();cache.set(key,result);result.catch(()=>cache!.delete(key));return result;
 }
 
 // A GitHub App JWT signed in the control plane; it never leaves this process.

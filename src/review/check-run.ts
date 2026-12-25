@@ -83,7 +83,7 @@ export interface StartCodeReviewCheckResult {
 export interface ConcludeCodeReviewCheckInput {
   headSha: string;
   checkName?: string;
-  conclusion: 'failure' | 'neutral';
+  conclusion: 'success' | 'failure' | 'neutral';
   title: string;
   summary: string;
   existingCheckRunId?: number | null;
@@ -94,11 +94,36 @@ export interface ConcludeCodeReviewCheckInput {
 export interface ConcludeCodeReviewCheckResult {
   id: number;
   checkName: string;
-  conclusion: 'failure' | 'neutral';
+  conclusion: 'success' | 'failure' | 'neutral';
   title: string;
   summary: string;
   updated: boolean;
   skipped?: string;
+}
+
+export interface HumanDismissOverrideFinding {
+  title?: string | null;
+  body_excerpt?: string | null;
+  severity?: string | null;
+  path?: string | null;
+}
+
+export interface HumanDismissOverrideCheckInput {
+  headSha: string;
+  reviewId: number;
+  actorLogin: string;
+  dismissedByAuthor: boolean;
+  reason?: string | null;
+  waivedFindings?: readonly HumanDismissOverrideFinding[];
+  checkName?: string;
+  existingCheckRunId?: number | null;
+  redactor?: Pick<Redactor, 'publicationPattern'> | null;
+}
+
+export interface HumanDismissOverrideCheckOutput {
+  conclusion: 'success';
+  title: string;
+  summary: string;
 }
 
 const clip = (value: unknown, limit: number): string => {
@@ -227,6 +252,74 @@ export function codeReviewCheckOutput(input: CodeReviewCheckInput): CodeReviewCh
     summary: clip(lines.join('\n'), MAX_SUMMARY_CHARS),
     annotations,
   };
+}
+
+/**
+ * Formats the deterministic green Check Run output when a human dismisses the bot's blocking
+ * `CHANGES_REQUESTED` review via GitHub's native Dismiss review action. Transparently records the
+ * actor, whether the PR author self-dismissed, the dismissal reason (when available), and a summary
+ * of the original blocking findings waived for this commit.
+ */
+export function humanDismissOverrideCheckOutput(input: HumanDismissOverrideCheckInput): HumanDismissOverrideCheckOutput {
+  const head = String(input.headSha || '').toLowerCase();
+  const safeActor = safeText(input.actorLogin, input.redactor).replace(/[\r\n`]+/g, ' ').trim() || 'unknown';
+  const safeReason = safeText(input.reason ?? '', input.redactor).replace(/\r\n/g, '\n').trim();
+  const findings = Array.isArray(input.waivedFindings) ? input.waivedFindings : [];
+  const title = clip(
+    input.dismissedByAuthor
+      ? `由 PR 作者 @${safeActor} 自行撤销阻断并放行`
+      : `由 @${safeActor} 撤销阻断并放行`,
+    160,
+  );
+  const lines: string[] = [
+    `提交：\`${head || 'unknown'}\``,
+    `操作人：\`@${safeActor}\`（${input.dismissedByAuthor ? 'PR 作者自行撤销' : '审阅人撤销'}，Review #${Number(input.reviewId) || 0}）`,
+    `撤销理由：${safeReason ? clip(safeReason, 600) : '未填写'}`,
+    `作用范围：已跟随 GitHub 原生 Dismiss review 权限放行当前提交 \`${head ? head.slice(0, 7) : 'unknown'}\` 及当时存在的阻塞项；后续推送新提交仍会正常检视。`,
+  ];
+  if (findings.length > 0) {
+    lines.push('', `原阻塞项摘要（${findings.length} 项）：`);
+    for (const item of findings.slice(0, MAX_SCAN_ITEMS)) {
+      const sev = typeof item?.severity === 'string' && item.severity.trim() ? `[${item.severity.trim()}] ` : '';
+      const rawLabel = (typeof item?.title === 'string' && item.title.trim())
+        || (typeof item?.body_excerpt === 'string' && item.body_excerpt.trim())
+        || '待修复问题';
+      const label = clip(safeText(rawLabel, input.redactor).replace(/[\r\n]+/g, ' ').trim(), 200);
+      const path = typeof item?.path === 'string' && item.path.trim()
+        ? `（\`${clip(safeText(item.path.trim(), input.redactor).replace(/[\r\n`]+/g, ''), 160)}\`）`
+        : '';
+      lines.push(`- ${sev}${label}${path}`);
+    }
+    if (findings.length > MAX_SCAN_ITEMS) {
+      lines.push(`- …（其余 ${findings.length - MAX_SCAN_ITEMS} 项已省略）`);
+    }
+  }
+  return {
+    conclusion: 'success',
+    title,
+    summary: clip(lines.join('\n'), MAX_SUMMARY_CHARS),
+  };
+}
+
+/**
+ * Deterministically marks the PR head's `launchpad/code-review` Check Run as `success` in place after
+ * a human dismisses the bot's blocking review, without invoking an LLM.
+ */
+export async function overrideCodeReviewCheckRun(
+  github: GitHub,
+  input: HumanDismissOverrideCheckInput,
+): Promise<ConcludeCodeReviewCheckResult> {
+  const output = humanDismissOverrideCheckOutput(input);
+  return concludeCodeReviewCheckRun(github, {
+    headSha: input.headSha,
+    checkName: input.checkName,
+    conclusion: 'success',
+    title: output.title,
+    summary: output.summary,
+    existingCheckRunId: input.existingCheckRunId,
+    onlyIfInProgress: false,
+    onlyIfNotCompleted: false,
+  });
 }
 
 function hasChecksWriteInstallation(github: GitHub): boolean {

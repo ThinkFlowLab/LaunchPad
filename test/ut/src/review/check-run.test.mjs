@@ -5,6 +5,7 @@ import {
   buildCodeReviewAnnotations,
   codeReviewCheckOutput,
   CODE_REVIEW_CHECK_NAME,
+  humanDismissOverrideCheckOutput,
   normalizeReviewCheckName,
 } from '../../../../dist/review/check-run.js';
 import { Redactor } from '../../../../dist/agent/common.js';
@@ -112,4 +113,45 @@ test('a Bot PR check run is green only after internal QA passes', () => {
   assert.equal(codeReviewCheckOutput({ headSha, source: 'bot', qaOutcome: 'fail' }).conclusion, 'action_required');
   assert.equal(codeReviewCheckOutput({ headSha, source: 'bot', qaOutcome: null }).conclusion, 'action_required');
   assert.equal(codeReviewCheckOutput({ headSha, source: 'bot', qaOutcome: 'fail', blockingConclusion: 'failure' }).conclusion, 'failure');
+});
+
+test('humanDismissOverrideCheckOutput transparently distinguishes PR-author self-dismissal vs reviewer dismissal and redacts secrets', () => {
+  const redactor = new Redactor();
+  redactor.add('ghp_override_secret_123456');
+
+  const byReviewer = humanDismissOverrideCheckOutput({
+    headSha,
+    reviewId: 777,
+    actorLogin: 'alice',
+    dismissedByAuthor: false,
+    reason: 'Accepted trade-off for release; ignore ghp_override_secret_123456',
+    waivedFindings: [
+      { severity: 'high', title: 'Race on cache write', path: 'src/cache.ts' },
+      { severity: 'medium', body_excerpt: 'Fallback error message leaks ghp_override_secret_123456', path: 'src/err.ts' },
+    ],
+    redactor,
+  });
+  assert.equal(byReviewer.conclusion, 'success');
+  assert.equal(byReviewer.title, '由 @alice 撤销阻断并放行');
+  assert.match(byReviewer.summary, /审阅人撤销/);
+  assert.match(byReviewer.summary, /Review #777/);
+  assert.match(byReviewer.summary, /Accepted trade-off for release/);
+  assert.match(byReviewer.summary, /原阻塞项摘要（2 项）/);
+  assert.match(byReviewer.summary, /\[high\] Race on cache write（`src\/cache\.ts`）/);
+  assert.match(byReviewer.summary, /仅覆盖当前提交|放行当前提交/);
+  assert.doesNotMatch(byReviewer.summary, /ghp_override_secret_123456/);
+
+  const byAuthor = humanDismissOverrideCheckOutput({
+    headSha,
+    reviewId: 778,
+    actorLogin: 'bob',
+    dismissedByAuthor: true,
+    reason: '',
+    waivedFindings: [],
+  });
+  assert.equal(byAuthor.conclusion, 'success');
+  assert.equal(byAuthor.title, '由 PR 作者 @bob 自行撤销阻断并放行');
+  assert.match(byAuthor.summary, /PR 作者自行撤销/);
+  assert.match(byAuthor.summary, /撤销理由：未填写/);
+  assert.doesNotMatch(byAuthor.summary, /原阻塞项摘要/);
 });

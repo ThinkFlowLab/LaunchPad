@@ -139,16 +139,20 @@ test('needs a person are named once at the top without a repeated closing list; 
   assert.deepEqual(f.logs.filter(l => l.type === 'review_threads_resolved').map(l => l.comments), [[inline.id]]);
 });
 
-test('only the bot\'s own top-level comments on an earlier commit are resolved; a refused permission leaves threads open', async t => {
+test('only the bot\'s own top-level comments are resolved (including on the same commit); a refused permission leaves threads open', async t => {
   const f = await fixture(t);
   await f.review('a', { summary: 'first', findings: [inlineFinding] }, { language: 'en' });
   const own = f.state.reviewComments[0];
-  // A person's comment, a reply, and a bot comment on the head being reviewed are never resolved.
+  // A person's comment (501) and a reply (502) are never resolved, whereas the bot's own top-level comment on the
+  // same commit (503) IS resolved so clarified false positives or maintainer decisions can close threads without a new push.
   f.state.reviewComments.push({ ...own, id: 501, user: { id: 5 } }, { ...own, id: 502, in_reply_to_id: own.id }, { ...own, id: 503, original_commit_id: 'c'.repeat(40) });
   f.state.threads.push(...[501, 502, 503].map(id => ({ id: 'thread-' + id, isResolved: false, first: id })));
-  await f.review('c', { summary: 'second', resolved_comments: [501, 502, 503] }, { language: 'en' });
-  assert.ok(f.state.threads.every(th => !th.isResolved));
-  assert.deepEqual([f.state.mutations, f.state.tokens], [[], []]);
+  const sameCommitRes = await f.review('c', { summary: 'second', resolved_comments: [501, 502, 503] }, { language: 'en' });
+  assert.equal(f.state.threads.find(th => th.first === 501).isResolved, false);
+  assert.equal(f.state.threads.find(th => th.first === 502).isResolved, false);
+  assert.equal(f.state.threads.find(th => th.first === 503).isResolved, true);
+  assert.deepEqual(sameCommitRes.outputs.at(-1).resolved_threads, [503]);
+  assert.equal(f.state.mutations.length, 1);
   // An installation that does not grant contents: write: the review is published anyway and the task log says why.
   f.state.grant = false;
   const { outputs } = await f.review('d', { summary: 'third', resolved_comments: [own.id] }, { language: 'en' });
