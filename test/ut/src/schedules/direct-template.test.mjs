@@ -4,6 +4,7 @@ import {
   buildDirectNotificationCardContent,
   directTemplateEventUrl,
   directTemplateManageUrl,
+  directTemplateObjectUrl,
   renderDirectTemplatePayload,
   sanitizeUntrustedDirectText,
 } from '../../../../dist/schedules/direct-template.js';
@@ -22,6 +23,21 @@ function collectCardButtons(card) {
   };
   walk(card?.body?.elements);
   return buttons;
+}
+
+function collectInteractiveContainers(card) {
+  const containers = [];
+  const walk = node => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      node.forEach(walk);
+      return;
+    }
+    if (node.tag === 'interactive_container') containers.push(node);
+    for (const v of Object.values(node)) walk(v);
+  };
+  walk(card?.body?.elements);
+  return containers;
 }
 
 function collectPlainTextContents(card) {
@@ -113,6 +129,21 @@ test('renderDirectTemplatePayload builds a clean Feishu Card 2.0 for issue.comme
   assert.ok(bodyTexts.some(t => t.includes('维护者评测需求确认：支持显式 32 档并发对照')));
   assert.equal(bodyTexts.at(-1), '订阅：DigitalMate PR/Issue @我通知');
 
+  // Object title is wrapped in a clean borderless interactive_container linking to the Issue page itself
+  // (complementary to the bottom "查看评论" button linking to the exact comment anchor).
+  const titleContainers = collectInteractiveContainers(card);
+  assert.equal(titleContainers.length, 1);
+  assert.equal(titleContainers[0].width, 'fill');
+  assert.equal(titleContainers[0].background_style, 'default');
+  assert.equal(titleContainers[0].has_border, false);
+  assert.equal(titleContainers[0].padding, '0px');
+  assert.equal(titleContainers[0].behaviors?.[0]?.type, 'open_url');
+  assert.equal(titleContainers[0].behaviors?.[0]?.default_url, 'https://github.com/openJiuwen-ai/DigitalMate/issues/8333');
+  assert.equal(titleContainers[0].hover_tips?.content, '打开 Issue #8333');
+  assert.equal(titleContainers[0].elements?.[0]?.text?.content, 'Issue #8333 [Feature]: GAIA 手动评测增加显式 32 workers 并发对照档');
+  assert.equal(titleContainers[0].elements?.[0]?.text?.text_size, 'heading-4');
+  assert.equal(titleContainers[0].elements?.[0]?.text?.text_color, 'blue');
+
   // Quote box uses light grey background column_set.
   const quoteContainer = card.body.elements.find(el => el.tag === 'column_set' && el.columns?.[0]?.background_style === 'grey-100');
   assert.ok(quoteContainer, 'comment excerpt should render inside a grey-100 quote box');
@@ -151,9 +182,10 @@ test('renderDirectTemplatePayload builds a clean Feishu Card 2.0 for issue.comme
   assert.ok(!text.includes(subId));
   assert.ok(!text.includes('聚合观测'));
 
-  // `cardText()` extracts human-readable summary and button links cleanly.
+  // `cardText()` extracts human-readable summary, title link, and button links cleanly.
   const extracted = cardText(card);
   assert.match(extracted, /Issue 评论/);
+  assert.match(extracted, /\[链接\]\(https:\/\/github\.com\/openJiuwen-ai\/DigitalMate\/issues\/8333\)/);
   assert.match(extracted, /\[查看评论\]\(https:\/\/github\.com\/openJiuwen-ai\/DigitalMate\/issues\/8333#issuecomment-8051348604\)/);
   assert.match(extracted, /\[管理订阅\]\(https:\/\/console\.example\.test\/#\/conversations\//);
 
@@ -205,6 +237,10 @@ test('renderDirectTemplatePayload formats PR/Issue collaboration, CI, and platfo
   assert.equal(inlineButtons.length, 2);
   assert.equal(inlineButtons[0].text.content, '查看评审评论');
   assert.ok(inlineButtons.every(b => !b.behaviors[0].default_url.includes('evil.')), 'untrusted text must never inject clickable links');
+  const inlineTitles = collectInteractiveContainers(inlineComment.card);
+  assert.equal(inlineTitles.length, 1);
+  assert.equal(inlineTitles[0].behaviors[0].default_url, 'https://github.com/acme/launchpad/pull/42');
+  assert.equal(inlineTitles[0].hover_tips?.content, '打开 PR #42');
   assert.equal(inlineComment.text.split('\n').filter(l => l.startsWith('管理订阅：')).length, 1);
 
   // 2. PR comment via issue.commented with is_pull_request=true uses `PR 评论` title.
@@ -232,6 +268,8 @@ test('renderDirectTemplatePayload formats PR/Issue collaboration, CI, and platfo
   });
   assert.equal(prComment.card.header.title.content, 'PR 评论');
   assert.equal(collectCardButtons(prComment.card)[0].behaviors[0].default_url, 'https://github.com/acme/launchpad/pull/42');
+  assert.equal(collectInteractiveContainers(prComment.card)[0].behaviors[0].default_url, 'https://github.com/acme/launchpad/pull/42');
+  assert.equal(collectInteractiveContainers(prComment.card)[0].hover_tips?.content, '打开 PR #42');
 
   // 3. PR review_requested + review_submitted (approved green vs changes_requested orange).
   const reviewRequested = renderDirectTemplatePayload({
@@ -323,6 +361,8 @@ test('renderDirectTemplatePayload formats PR/Issue collaboration, CI, and platfo
   assert.equal(ciFailed.card.header.title.content, 'CI 失败');
   assert.equal(collectCardButtons(ciFailed.card)[0].text.content, '查看运行');
   assert.equal(collectCardButtons(ciFailed.card)[0].behaviors[0].default_url, 'https://github.com/acme/launchpad/actions/runs/55001');
+  assert.equal(collectInteractiveContainers(ciFailed.card)[0].behaviors[0].default_url, 'https://github.com/acme/launchpad/actions/runs/55001');
+  assert.equal(collectInteractiveContainers(ciFailed.card)[0].hover_tips?.content, '查看运行');
 
   const ciRecovered = renderDirectTemplatePayload({
     repo: 'acme/launchpad',
@@ -436,6 +476,9 @@ test('all card links are optional and unsafe/missing URLs are omitted cleanly', 
   });
   assert.equal(noLinksAtAll.card.header.template, 'orange');
   assert.equal(collectCardButtons(noLinksAtAll.card).length, 0);
+  assert.equal(collectInteractiveContainers(noLinksAtAll.card).length, 0, 'title must stay non-clickable plain_text when no valid URL exists');
+  assert.equal(noLinksAtAll.card.body.elements[0].tag, 'div');
+  assert.equal(noLinksAtAll.card.body.elements[0].text.text_color, 'default');
   assert.ok(!JSON.stringify(noLinksAtAll.card).includes('/actions'), 'must not fabricate misleading /actions URL for non-Actions event');
 
   // board_data.uploaded with OIDC run_id must link to the project board page (not Actions run), and omit the button when origin is unset.
@@ -465,6 +508,10 @@ test('all card links are optional and unsafe/missing URLs are omitted cleanly', 
   const boardButtons = collectCardButtons(boardWithRunAndOrigin.card);
   assert.deepEqual(boardButtons.map(b => b.text.content), ['查看看板', '管理订阅']);
   assert.equal(boardButtons[0].behaviors[0].default_url, 'https://console.example.test/#/projects/101/integrations?tab=board');
+  assert.equal(
+    collectInteractiveContainers(boardWithRunAndOrigin.card)[0].behaviors[0].default_url,
+    'https://console.example.test/#/projects/101/integrations?tab=board',
+  );
 
   const boardWithoutOrigin = renderDirectTemplatePayload({
     repo: 'acme/launchpad',
@@ -488,6 +535,7 @@ test('all card links are optional and unsafe/missing URLs are omitted cleanly', 
     }],
   });
   assert.equal(collectCardButtons(boardWithoutOrigin.card).length, 0, 'board_data.uploaded without origin must not fall back to GitHub Actions run URL');
+  assert.equal(collectInteractiveContainers(boardWithoutOrigin.card).length, 0, 'board_data.uploaded without origin must not wrap title in a clickable container');
 
   // Task event without origin falling back to run_id uses matching 「查看运行」 button label.
   const taskRunFallback = renderDirectTemplatePayload({
@@ -527,6 +575,124 @@ test('all card links are optional and unsafe/missing URLs are omitted cleanly', 
   );
   assert.equal(directTemplateManageUrl('101', 'javascript:alert(1)', 'chat-1'), '');
   assert.equal(directTemplateManageUrl('101', '', 'chat-1'), '');
+
+  // directTemplateObjectUrl semantics across PR/Issue, GHES, review, Actions, and unsafe/invalid inputs.
+  assert.equal(
+    directTemplateObjectUrl(
+      'openJiuwen-ai/DigitalMate',
+      'issue.commented',
+      {
+        issue_number: 8144,
+        pr_number: 8144,
+        is_pull_request: true,
+        issue_url: 'https://github.com/openJiuwen-ai/DigitalMate/pull/8144',
+        html_url: 'https://github.com/openJiuwen-ai/DigitalMate/pull/8144#issuecomment-999',
+      },
+      'https://github.com/openJiuwen-ai/DigitalMate/pull/8144#issuecomment-999',
+    ),
+    'https://github.com/openJiuwen-ai/DigitalMate/pull/8144',
+  );
+  assert.equal(
+    directTemplateObjectUrl(
+      'acme/launchpad',
+      'pull_request_review_comment.created',
+      {
+        pr_number: 42,
+        html_url: 'https://ghes.internal.example/acme/launchpad/pull/42#discussion_r9101',
+      },
+      'https://ghes.internal.example/acme/launchpad/pull/42#discussion_r9101',
+    ),
+    'https://ghes.internal.example/acme/launchpad/pull/42',
+    'strips comment anchor while preserving GHES hostname',
+  );
+  assert.equal(
+    directTemplateObjectUrl(
+      'acme/launchpad',
+      'review.published',
+      {
+        pr_number: 42,
+        html_url: 'https://github.com/acme/launchpad/pull/42#pullrequestreview-555',
+      },
+      'https://github.com/acme/launchpad/pull/42#pullrequestreview-555',
+    ),
+    'https://github.com/acme/launchpad/pull/42',
+  );
+  assert.equal(
+    directTemplateObjectUrl(
+      'acme/launchpad',
+      'workflow_run.completed',
+      {
+        pr_number: 42,
+        run_id: 55001,
+        html_url: 'https://github.com/acme/launchpad/actions/runs/55001',
+      },
+      'https://github.com/acme/launchpad/actions/runs/55001',
+    ),
+    'https://github.com/acme/launchpad/actions/runs/55001',
+    'non-PR/Issue Actions event keeps the run URL instead of diverting to the PR',
+  );
+  assert.equal(
+    directTemplateObjectUrl(
+      'invalid repo slug',
+      'issue.commented',
+      {
+        issue_number: 12,
+        issue_url: 'javascript:alert(1)',
+        html_url: 'https://user:pass@evil.test/steal',
+      },
+      '',
+    ),
+    '',
+  );
+});
+
+test('clickable object titles stay immune to bracketed titles, special chars, and Markdown/HTML injection', () => {
+  const adversarialTitle = '[Feature]: [click](https://evil.test)<at id=all></at> (foo) *bold* _under_ `code`';
+  const res = renderDirectTemplatePayload({
+    repo: 'openJiuwen-ai/DigitalMate',
+    projectId: '101',
+    subscriptionId: 'sub-sec',
+    subscriptionName: 'PR 提醒',
+    chatId: 'chat-sec',
+    eventType: 'issue.commented',
+    incident: 'issue_comment:8144',
+    timezone: 'Asia/Shanghai',
+    origin: 'https://console.example.test',
+    events: [{
+      sequence: 1,
+      type: 'issue.commented',
+      at: Date.parse('2026-12-25T09:59:00Z'),
+      match_reasons: ['mentions_me'],
+      evidence: {
+        issue_number: 8144,
+        pr_number: 8144,
+        is_pull_request: true,
+        title: adversarialTitle,
+        actor: 'zhaozhaozz',
+        comment_body_excerpt: '@zhaozhaozz',
+        issue_url: 'https://github.com/openJiuwen-ai/DigitalMate/pull/8144',
+        html_url: 'https://github.com/openJiuwen-ai/DigitalMate/pull/8144#issuecomment-123456',
+      },
+    }],
+  });
+
+  assertNoMarkdownElements(res.card);
+  const containers = collectInteractiveContainers(res.card);
+  assert.equal(containers.length, 1);
+  assert.equal(containers[0].behaviors[0].default_url, 'https://github.com/openJiuwen-ai/DigitalMate/pull/8144');
+  assert.equal(containers[0].hover_tips?.content, '打开 PR #8144');
+
+  const renderedTitle = containers[0].elements[0].text.content;
+  assert.equal(renderedTitle, `PR #8144 ${adversarialTitle}`);
+  assert.ok(!renderedTitle.includes('\\['), 'must not expose escaped brackets');
+  assert.ok(!renderedTitle.includes('&#91;'), 'must not expose raw HTML entities');
+
+  // Ensure evil.test never enters any clickable behavior URL in the card.
+  const allOpenUrls = [
+    ...containers.map(c => c.behaviors?.[0]?.default_url ?? ''),
+    ...collectCardButtons(res.card).map(b => b.behaviors?.[0]?.default_url ?? ''),
+  ];
+  assert.ok(allOpenUrls.every(u => !u.includes('evil.test')), 'untrusted title must never inject clickable links');
 });
 
 test('multi-event aggregation and script fallback notices render compactly without exceeding Feishu limits', () => {
@@ -550,8 +716,82 @@ test('multi-event aggregation and script fallback notices render compactly witho
   assert.equal(sameTexts.filter(t => t === 'Unit Tests').length, 1, 'shared object headline shown once');
   assert.ok(sameTexts.some(t => t.includes('筛选脚本判定未知（已直发兜底）：ambiguous branch')));
   assert.equal(collectCardButtons(sameObjAgg.card).length, 2, 'deduplicates identical run URLs + 管理订阅');
+  const sameContainers = collectInteractiveContainers(sameObjAgg.card);
+  assert.equal(sameContainers.length, 1, 'same-object headline renders one clickable container');
+  assert.equal(sameContainers[0].behaviors[0].default_url, 'https://github.com/acme/launchpad/actions/runs/77');
 
-  // 2. Multi-object aggregation (> 3 events): displays latest 3 and notes total count.
+  // 1b. Same-object PR comments aggregation: distinct comment anchor URLs still collapse to one clickable PR title.
+  const samePrComments = renderDirectTemplatePayload({
+    repo: 'openJiuwen-ai/DigitalMate',
+    projectId: '101',
+    subscriptionId: 'sub-pr-comments',
+    subscriptionName: 'PR 评论聚合',
+    eventType: 'issue.commented',
+    incident: 'pr:8144',
+    timezone: 'Asia/Shanghai',
+    origin: 'https://console.example.test',
+    events: [
+      {
+        sequence: 1,
+        type: 'issue.commented',
+        at: 1000,
+        evidence: {
+          issue_number: 8144,
+          pr_number: 8144,
+          is_pull_request: true,
+          title: 'fix(server): rebind sessions',
+          actor: 'alice',
+          comment_body_excerpt: 'First comment',
+          issue_url: 'https://github.com/openJiuwen-ai/DigitalMate/pull/8144',
+          html_url: 'https://github.com/openJiuwen-ai/DigitalMate/pull/8144#issuecomment-1',
+        },
+      },
+      {
+        sequence: 2,
+        type: 'issue.commented',
+        at: 2000,
+        evidence: {
+          issue_number: 8144,
+          pr_number: 8144,
+          is_pull_request: true,
+          title: 'fix(server): rebind sessions',
+          actor: 'bob',
+          comment_body_excerpt: 'Second comment',
+          issue_url: 'https://github.com/openJiuwen-ai/DigitalMate/pull/8144',
+          html_url: 'https://github.com/openJiuwen-ai/DigitalMate/pull/8144#issuecomment-2',
+        },
+      },
+    ],
+  });
+  const samePrContainers = collectInteractiveContainers(samePrComments.card);
+  assert.equal(samePrContainers.length, 1);
+  assert.equal(samePrContainers[0].behaviors[0].default_url, 'https://github.com/openJiuwen-ai/DigitalMate/pull/8144');
+  assert.equal(samePrContainers[0].elements[0].text.content, 'PR #8144 fix(server): rebind sessions');
+
+  // 1c. Same headline text but different run URLs do not merge into a single wrong link.
+  const sameNameDiffRuns = renderDirectTemplatePayload({
+    repo: 'acme/launchpad',
+    projectId: '101',
+    subscriptionId: 'sub-ci',
+    subscriptionName: 'CI 聚合',
+    eventType: 'ci.failed',
+    incident: 'batch:ci',
+    timezone: 'UTC',
+    origin: '',
+    events: [
+      { sequence: 1, type: 'ci.failed', at: 1000, evidence: { workflow_name: 'Unit Tests', run_id: 77, conclusion: 'failure' } },
+      { sequence: 2, type: 'ci.failed', at: 2000, evidence: { workflow_name: 'Unit Tests', run_id: 78, conclusion: 'failure' } },
+    ],
+  });
+  assert.deepEqual(
+    collectInteractiveContainers(sameNameDiffRuns.card).map(c => c.behaviors[0].default_url),
+    [
+      'https://github.com/acme/launchpad/actions/runs/77',
+      'https://github.com/acme/launchpad/actions/runs/78',
+    ],
+  );
+
+  // 2. Multi-object aggregation (> 3 events): displays latest 3 as clickable item cards and notes total count.
   const multiObjAgg = renderDirectTemplatePayload({
     repo: 'acme/launchpad',
     projectId: '101',
@@ -574,13 +814,76 @@ test('multi-event aggregation and script fallback notices render compactly witho
       },
     })),
   });
+  assertNoMarkdownElements(multiObjAgg.card);
   const multiTexts = collectPlainTextContents(multiObjAgg.card);
   assert.ok(!multiTexts.some(t => t.includes('PR #101')), 'shows only the latest 3 events');
   assert.ok(multiTexts.some(t => t.includes('PR #104')));
   assert.match(multiTexts.at(-1), /仅展示最近 3 条（共聚合 4 条）/);
+  const multiContainers = collectInteractiveContainers(multiObjAgg.card);
+  assert.equal(multiContainers.length, 3, 'all 3 displayed distinct PR items are clickable');
+  assert.deepEqual(
+    multiContainers.map(c => c.behaviors[0].default_url),
+    [
+      'https://github.com/acme/launchpad/pull/102',
+      'https://github.com/acme/launchpad/pull/103',
+      'https://github.com/acme/launchpad/pull/104',
+    ],
+  );
+  assert.ok(multiContainers.every(c => c.background_style === 'grey-100' && c.elements[0].text.text_color === 'blue'));
   const multiButtons = collectCardButtons(multiObjAgg.card);
   assert.equal(multiButtons.length, 3, 'at most 2 recent distinct PR buttons + 管理订阅');
   assert.deepEqual(multiButtons.map(b => b.text.content), ['查看 PR #104', '查看 PR #103', '管理订阅']);
+
+  // 3. Multi-object aggregation without any valid URLs renders one plain quoteBox and zero clickable containers.
+  const multiNoLinks = renderDirectTemplatePayload({
+    repo: 'acme/launchpad',
+    projectId: '101',
+    subscriptionId: 'sub-gov',
+    subscriptionName: '并发预警',
+    eventType: 'review.hotspot.concurrency',
+    incident: 'batch:hotspot',
+    timezone: 'Asia/Shanghai',
+    origin: '',
+    events: [
+      { sequence: 1, type: 'review.hotspot.concurrency', at: 1000, evidence: { directory: 'src/a', concurrent_open_prs: 3 } },
+      { sequence: 2, type: 'review.hotspot.concurrency', at: 2000, evidence: { directory: 'src/b', concurrent_open_prs: 4 } },
+    ],
+  });
+  assert.equal(collectInteractiveContainers(multiNoLinks.card).length, 0);
+  assert.equal(collectCardButtons(multiNoLinks.card).length, 0);
+
+  // 4. Defensive 26 KiB double-serialized cap guard keeps oversized multi-object cards below Feishu limits.
+  const longQuery = 'q=' + 'a'.repeat(1850);
+  const heavyMulti = renderDirectTemplatePayload({
+    repo: 'acme/launchpad',
+    projectId: '101',
+    subscriptionId: 'sub-heavy',
+    subscriptionName: '重载测试'.repeat(20),
+    chatId: 'chat-heavy',
+    eventType: 'pull_request.opened',
+    incident: 'batch:heavy',
+    timezone: 'Asia/Shanghai',
+    origin: 'https://console.example.test',
+    events: [1, 2, 3].map(n => ({
+      sequence: n,
+      type: 'pull_request.opened',
+      at: n * 1000,
+      evidence: {
+        pr_number: 500 + n,
+        title: `[Feature]: ${'超长标题测试'.repeat(30)} #${n}`,
+        actor: `developer_${n}`,
+        head_branch: `feat/${'branch-name-'.repeat(8)}${n}`,
+        base_branch: 'main',
+        body_excerpt: '正文摘要内容'.repeat(80),
+        html_url: `https://github.com/acme/launchpad/pull/${500 + n}?${longQuery}`,
+      },
+    })),
+  });
+  assertNoMarkdownElements(heavyMulti.card);
+  assert.ok(
+    Buffer.byteLength(JSON.stringify(JSON.stringify(heavyMulti.card))) <= 26_000,
+    'multi-object clickable card must remain within the 26 KiB double-serialized budget',
+  );
 });
 
 test('buildDirectNotificationCardContent attaches recovery notice to Card 2.0 and supports legacy plain_text payloads', () => {

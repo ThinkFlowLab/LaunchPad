@@ -316,11 +316,13 @@ test('p2p all_accessible + personal_filters (direct_template): mentions, review 
   const cardSummaryOf = card => {
     const texts = [];
     const buttons = [];
+    const containers = [];
     const walk = node => {
       if (!node || typeof node !== 'object') return;
       if (Array.isArray(node)) { node.forEach(walk); return; }
       if (node.tag === 'div' && node.text?.tag === 'plain_text') texts.push(String(node.text.content ?? ''));
       if (node.tag === 'button') buttons.push(node);
+      if (node.tag === 'interactive_container') containers.push(node);
       for (const v of Object.values(node)) walk(v);
     };
     walk(card.body?.elements);
@@ -331,6 +333,7 @@ test('p2p all_accessible + personal_filters (direct_template): mentions, review 
       texts,
       joined: texts.join('\n'),
       buttons,
+      containers,
     };
   };
   const summaries = sentDirectCards.map(s => ({ raw: s.content, ...cardSummaryOf(s.content) }));
@@ -348,6 +351,9 @@ test('p2p all_accessible + personal_filters (direct_template): mentions, review 
   assert.equal(inlineCard.buttons.length, 2, 'Card 2.0 renders clickable GitHub comment button and optional 管理订阅 button');
   assert.equal(inlineCard.buttons[0].behaviors?.[0]?.type, 'open_url');
   assert.equal(inlineCard.buttons[0].behaviors?.[0]?.default_url, 'https://github.com/agent-test-zone/admin-fixture-101/pull/41#discussion_r9101');
+  assert.equal(inlineCard.containers.length, 1, 'Card 2.0 wraps object title in a clickable interactive_container');
+  assert.equal(inlineCard.containers[0].behaviors?.[0]?.type, 'open_url');
+  assert.equal(inlineCard.containers[0].behaviors?.[0]?.default_url, 'https://github.com/agent-test-zone/admin-fixture-101/pull/41');
   assert.equal(inlineCard.buttons[1].text?.content, '管理订阅');
   assert.equal(inlineCard.buttons[1].behaviors?.[0]?.type, 'open_url');
   assert.equal(inlineCard.buttons[1].behaviors?.[0]?.default_url, `https://console.example.test/#/conversations/${encodeURIComponent(dm.id)}?section=subscriptions`);

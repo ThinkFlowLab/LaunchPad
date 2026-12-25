@@ -244,6 +244,89 @@ export function directTemplateEventUrl(
   return '';
 }
 
+function isPrOrIssueEvent(eventType: string): boolean {
+  return eventType.startsWith('pull_request.')
+    || eventType.startsWith('pull_request_review_comment.')
+    || eventType.startsWith('issue.')
+    || eventType === 'review.published';
+}
+
+/**
+ * Resolves the target URL for the card's object title line:
+ * - For PR/Issue events (including comments and reviews), prefers the canonical PR/Issue page URL so clicking the
+ *   object title opens the PR/Issue itself while the primary action button jumps to the exact comment/review anchor.
+ * - For non-PR/Issue events (Actions, Release, Task, Board, Governance), reuses the resolved event URL.
+ * - Returns empty string when no safe http(s) URL is available so the caller degrades to non-clickable plain text.
+ */
+export function directTemplateObjectUrl(
+  repo: string,
+  eventType: string,
+  evidence: Json,
+  eventUrl: string,
+): string {
+  const safeEventUrl = safeHttpUrl(eventUrl);
+  if (!isPrOrIssueEvent(eventType)) {
+    return safeEventUrl;
+  }
+
+  const prNum = posInt(evidence.pr_number);
+  const issueNum = posInt(evidence.issue_number);
+  const isPr = Boolean(prNum) || (Boolean(issueNum) && evidence.is_pull_request === true);
+
+  if (isPr) {
+    const prUrl = safeHttpUrl(evidence.pr_url);
+    if (prUrl) return prUrl;
+  }
+  const issueUrl = safeHttpUrl(evidence.issue_url);
+  if (issueUrl) return issueUrl;
+  if (!isPr) {
+    const prUrl = safeHttpUrl(evidence.pr_url);
+    if (prUrl) return prUrl;
+  }
+
+  const validRepo = REPO_SLUG_RE.test(repo) ? repo : '';
+  const targetNum = prNum ?? issueNum;
+  const htmlUrl = safeHttpUrl(evidence.html_url);
+  if (htmlUrl && targetNum) {
+    try {
+      const parsed = new URL(htmlUrl);
+      const kindSeg = isPr ? 'pull' : 'issues';
+      const normalizedPath = parsed.pathname.replace(/\/+$/, '');
+      const expectedPath = validRepo ? `/${validRepo}/${kindSeg}/${targetNum}` : null;
+      if (
+        (expectedPath && normalizedPath.toLowerCase() === expectedPath.toLowerCase())
+        || (!expectedPath && new RegExp(`/${kindSeg}/${targetNum}$`, 'i').test(normalizedPath))
+      ) {
+        parsed.hash = '';
+        return parsed.href;
+      }
+    } catch {
+      /* Fall through to canonical GitHub URL or safeEventUrl. */
+    }
+  }
+
+  if (validRepo) {
+    if (prNum) return `https://github.com/${validRepo}/pull/${prNum}`;
+    if (issueNum) {
+      return evidence.is_pull_request === true
+        ? `https://github.com/${validRepo}/pull/${issueNum}`
+        : `https://github.com/${validRepo}/issues/${issueNum}`;
+    }
+  }
+
+  return safeEventUrl;
+}
+
+function resolveObjectHoverTip(eventType: string, evidence: Json, buttonLabel: string): string {
+  if (isPrOrIssueEvent(eventType)) {
+    const prNum = posInt(evidence.pr_number);
+    if (prNum) return `打开 PR #${prNum}`;
+    const issueNum = posInt(evidence.issue_number);
+    if (issueNum) return evidence.is_pull_request === true ? `打开 PR #${issueNum}` : `打开 Issue #${issueNum}`;
+  }
+  return buttonLabel || '查看详情';
+}
+
 function resolveSecondaryTaskUrl(origin: string, evidence: Json, eventType: string, primaryUrl: string): string {
   if (!eventType.startsWith('task.')) return '';
   const explicit = safeHttpUrl(evidence.console_url);
@@ -403,6 +486,8 @@ function resolveShortObjectButtonLabel(eventType: string, evidence: Json, url: s
 
 interface ExtractedEventDetail {
   objectTitle: string;
+  objectUrl: string;
+  objectHoverTip: string;
   metaItems: string[];
   excerpt: { label: string; text: string } | null;
   scriptNotice: string | null;
@@ -573,12 +658,16 @@ function extractEventDetail(
   }
 
   const url = directTemplateEventUrl(repo, projectId, origin, p, entry.type);
+  const objectUrl = directTemplateObjectUrl(repo, entry.type, p, url);
   const buttonLabel = resolveEventButtonLabel(entry.type, p, url);
+  const objectHoverTip = resolveObjectHoverTip(entry.type, p, buttonLabel);
   const shortButtonLabel = resolveShortObjectButtonLabel(entry.type, p, url);
   const secondaryTaskUrl = resolveSecondaryTaskUrl(origin, p, entry.type, url);
 
   return {
     objectTitle,
+    objectUrl,
+    objectHoverTip,
     metaItems,
     excerpt,
     scriptNotice,
@@ -644,7 +733,11 @@ function buildActionButtons(
   return buttons;
 }
 
-function plainTextDiv(content: string, size: 'heading-4' | 'normal' | 'notation', color: 'default' | 'grey' = 'default'): Json {
+function plainTextDiv(
+  content: string,
+  size: 'heading-4' | 'normal' | 'notation',
+  color: 'default' | 'grey' | 'blue' = 'default',
+): Json {
   return {
     tag: 'div',
     text: {
@@ -653,6 +746,61 @@ function plainTextDiv(content: string, size: 'heading-4' | 'normal' | 'notation'
       text_size: size,
       text_color: color,
     },
+  };
+}
+
+function clickableTitleElement(
+  content: string,
+  url: string,
+  hoverTip?: string,
+  includeHoverTips = true,
+): Json {
+  const safeUrl = safeHttpUrl(url);
+  if (!safeUrl) {
+    return plainTextDiv(content, 'heading-4', 'default');
+  }
+  return {
+    tag: 'interactive_container',
+    width: 'fill',
+    background_style: 'default',
+    has_border: false,
+    padding: '0px',
+    behaviors: [{ type: 'open_url', default_url: safeUrl }],
+    ...(includeHoverTips && hoverTip ? { hover_tips: { tag: 'plain_text', content: hoverTip } } : {}),
+    elements: [plainTextDiv(content, 'heading-4', 'blue')],
+  };
+}
+
+function clickableAggregateItemCard(input: {
+  primaryText: string;
+  secondaryText: string;
+  url: string;
+  hoverTip?: string;
+  includeHoverTips: boolean;
+}): Json {
+  const safeUrl = safeHttpUrl(input.url);
+  if (!safeUrl) {
+    const elements: Json[] = [plainTextDiv(input.primaryText, 'normal', 'default')];
+    if (input.secondaryText) {
+      elements.push(plainTextDiv(input.secondaryText, 'notation', 'grey'));
+    }
+    return quoteBox(elements);
+  }
+  const elements: Json[] = [plainTextDiv(input.primaryText, 'normal', 'blue')];
+  if (input.secondaryText) {
+    elements.push(plainTextDiv(input.secondaryText, 'notation', 'grey'));
+  }
+  return {
+    tag: 'interactive_container',
+    width: 'fill',
+    background_style: 'grey-100',
+    has_border: false,
+    corner_radius: '6px',
+    padding: '8px 12px',
+    ...(elements.length > 1 ? { direction: 'vertical', vertical_spacing: 'small' } : {}),
+    behaviors: [{ type: 'open_url', default_url: safeUrl }],
+    ...(input.includeHoverTips && input.hoverTip ? { hover_tips: { tag: 'plain_text', content: input.hoverTip } } : {}),
+    elements,
   };
 }
 
@@ -684,6 +832,7 @@ function buildCardV2(input: {
   events: readonly DirectTemplateEventEntry[];
   details: readonly ExtractedEventDetail[];
   buttons: readonly CardButtonSpec[];
+  compactClickableItems?: boolean;
 }): Json {
   const latestEvidence = input.events.at(-1)?.evidence ?? {};
   const title = resolveEventTitle(input.eventType, latestEvidence);
@@ -733,11 +882,12 @@ function buildCardV2(input: {
   };
 
   const bodyElements: Json[] = [];
+  const includeHoverTips = !input.compactClickableItems;
 
   if (input.details.length === 1) {
     const d = input.details[0]!;
     if (d.objectTitle) {
-      bodyElements.push(plainTextDiv(d.objectTitle, 'heading-4', 'default'));
+      bodyElements.push(clickableTitleElement(d.objectTitle, d.objectUrl, d.objectHoverTip, includeHoverTips));
     }
     if (d.metaItems.length) {
       bodyElements.push(plainTextDiv(d.metaItems.join(' · '), 'notation', 'grey'));
@@ -750,22 +900,51 @@ function buildCardV2(input: {
     }
   } else if (input.details.length > 1) {
     const firstTitle = input.details[0]?.objectTitle ?? '';
-    const sameObject = Boolean(firstTitle) && input.details.every(d => d.objectTitle === firstTitle);
-    if (sameObject) {
-      bodyElements.push(plainTextDiv(firstTitle, 'heading-4', 'default'));
-    }
+    const distinctObjectUrls = new Set(input.details.map(d => d.objectUrl).filter(Boolean));
+    const sameObject = Boolean(firstTitle)
+      && input.details.every(d => d.objectTitle === firstTitle)
+      && distinctObjectUrls.size <= 1;
 
-    const itemDivs: Json[] = input.details.map((d, idx) => {
-      const parts: string[] = [];
-      if (!sameObject && d.objectTitle) parts.push(d.objectTitle);
-      if (d.metaItems.length) parts.push(d.metaItems.join(' · '));
-      if (d.excerpt) parts.push(d.excerpt.text);
-      const line = parts.join(' · ') || d.objectTitle || title;
-      const prefix = sameObject ? `${idx + 1}. ` : '• ';
-      return plainTextDiv(prefix + line, 'normal', 'default');
-    });
-    if (itemDivs.length) {
-      bodyElements.push(quoteBox(itemDivs));
+    if (sameObject) {
+      const sharedUrl = [...distinctObjectUrls][0] ?? '';
+      const sharedTip = input.details.find(d => d.objectUrl === sharedUrl)?.objectHoverTip;
+      bodyElements.push(clickableTitleElement(firstTitle, sharedUrl, sharedTip, includeHoverTips));
+      const itemDivs: Json[] = input.details.map((d, idx) => {
+        const parts: string[] = [];
+        if (d.metaItems.length) parts.push(d.metaItems.join(' · '));
+        if (d.excerpt) parts.push(d.excerpt.text);
+        const line = parts.join(' · ') || d.objectTitle || title;
+        return plainTextDiv(`${idx + 1}. ${line}`, 'normal', 'default');
+      });
+      if (itemDivs.length) {
+        bodyElements.push(quoteBox(itemDivs));
+      }
+    } else if (!input.compactClickableItems && input.details.some(d => Boolean(d.objectUrl))) {
+      for (const d of input.details) {
+        const secondaryParts: string[] = [];
+        if (d.metaItems.length) secondaryParts.push(d.metaItems.join(' · '));
+        if (d.excerpt) secondaryParts.push(d.excerpt.text);
+        const primaryText = d.objectTitle || secondaryParts.shift() || title;
+        bodyElements.push(clickableAggregateItemCard({
+          primaryText,
+          secondaryText: secondaryParts.join(' · '),
+          url: d.objectUrl,
+          hoverTip: d.objectHoverTip,
+          includeHoverTips,
+        }));
+      }
+    } else {
+      const itemDivs: Json[] = input.details.map(d => {
+        const parts: string[] = [];
+        if (d.objectTitle) parts.push(d.objectTitle);
+        if (d.metaItems.length) parts.push(d.metaItems.join(' · '));
+        if (d.excerpt) parts.push(d.excerpt.text);
+        const line = parts.join(' · ') || d.objectTitle || title;
+        return plainTextDiv(`• ${line}`, 'normal', 'default');
+      });
+      if (itemDivs.length) {
+        bodyElements.push(quoteBox(itemDivs));
+      }
     }
 
     const notices = [...new Set(input.details.map(d => d.scriptNotice).filter((n): n is string => Boolean(n)))];
@@ -910,6 +1089,17 @@ export function renderDirectTemplatePayload(input: {
       events: input.events,
       details,
       buttons,
+    });
+  }
+  if (cardDoubleSerializedBytes(card) > DIRECT_CARD_MAX_DOUBLE_BYTES) {
+    card = buildCardV2({
+      repo: input.repo,
+      subscriptionName: input.subscriptionName,
+      eventType: input.eventType,
+      events: input.events,
+      details,
+      buttons,
+      compactClickableItems: true,
     });
   }
 
