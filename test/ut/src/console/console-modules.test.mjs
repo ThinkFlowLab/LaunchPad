@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { consoleModulePaths, readConsoleScriptSync } from '../../../../dist/console/modules.js';
+import { consoleModulePaths, readConsoleScriptSync, readStaticAsset } from '../../../../dist/console/modules.js';
 
 test('a console manifest concatenates its modules in order', () => {
   assert.equal(readConsoleScriptSync('test/fixtures/console-modules/entry.js'), 'var left = 1;\nvar right = 2;\n');
@@ -21,13 +21,21 @@ test('a manifest that does not match the grammar is refused', () => {
   assert.throws(() => consoleModulePaths('/** @console-modules\n * Not a path\n */\n'), /malformed/);
 });
 
+test('the views asset and the console sandbox load the same script with one log renderer', async () => {
+  const served = await readStaticAsset('static', 'views.js');
+  const sandbox = readConsoleScriptSync('static/views.js');
+  assert.ok(served.equals(Buffer.from(sandbox)));
+  assert.equal(sandbox.match(/^function step\(/gm)?.length, 1);
+});
+
 // The split keeps the original source order. These names are far apart in each page, so a module
 // listed too early or too late fails here before a browser test has to draw the page.
 test('split console pages still define their entry functions in source order', () => {
   const pages = {
     'static/project.js': ['function renderProject', 'function projectPermissionsPolicyForm', 'function membersSection', 'function integrationsSection', 'function schedulesSection'],
     'static/workspace.js': ['function parseWorkbenchRoute(', 'function roleCapacityMeta(', 'function renderWorkbenchTaskRow(', 'function renderIssueChainPanel(', 'function renderWorkbenchIssueRow(', 'function renderWorkbenchPrRow(', 'function workspaceOverview('],
-    'static/views.js': ['function openTask(', 'function refreshTask(', 'function renderTaskHeader(', 'function renderTaskSummaryBody(', 'function refreshLive(', 'function renderTimeline', 'function installedActions'],
+    'static/views.js': ['function openTask(', 'function refreshTask(', 'function renderTaskHeader(', 'function renderTaskSummaryBody(', 'function refreshLive(', 'function renderTimeline(',
+      'function renderRoleRunTimeline(', 'function appendSnapshotProgress(', 'function step(', 'function installedActions'],
     'static/channels.js': ['async function renderFeishuBindingsPage', 'async function channelSchedules', 'async function channelEventSubscriptions', 'function channelLink'],
     'static/roles.js': ['function rolesConsole', 'function roleSettingsCard'],
     'static/settings.js': ['function settingsRoute', 'function renderSettings(', 'function retentionCard(', 'const settingsCards =', 'function installationDetail', 'function serviceRoleCard'],
