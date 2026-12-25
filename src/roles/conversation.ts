@@ -145,7 +145,11 @@ export class RoleConversations {
             }));
           }},
           runAccess:{token,check:checkToken,verify:async(presented,capability)=>{checkToken(presented,capability);await writes.flush();await guard();}},
-          ...(driver.externalModel||runsInTaskCheckout(driver)?{onExternalRequest:accounting.request,onHarnessEvent:accounting.event}:{}),
+          // Harness callbacks are synchronous. Commit a turn's pending receipt before its usage tries to reconcile it.
+          ...(driver.externalModel||runsInTaskCheckout(driver)?{
+            onExternalRequest:request=>writes.write(()=>accounting.request(request)),
+            onHarnessEvent:event=>writes.write(()=>accounting.event(event)),
+          }:{}),
           onExternalUsage:usage=>writes.write(()=>traceEvent(this.store,id,'external_model_usage',{...usage,cost:'unknown'}))};
         if(driver.externalModel||runsInTaskCheckout(driver))await driver.prepare?.(spec);
         // Built once (it reads PostgreSQL); the harness binding the driver sets later is added at each call.
