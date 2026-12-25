@@ -1814,8 +1814,10 @@ export class Projects {
           const call = input.request, kept = this.kept(repo);
           if (call.type === 'reap') {
             // A task's release ends its own processes, kept background work included. The last task on the computer (idle)
-            // clears every leftover process, so the next task starts on a clean computer.
-            if (call.idle === true || !call.workspace_id) { kept.clear(); result = { ok: true, result: await this.reap(repo, project.generation) }; }
+            // clears every leftover process, so the next task starts on a clean computer — unless another shared call
+            // (such as a concurrent board extension build) or another kept workspace is still active on this computer.
+            const hasOtherActive = this.running(repo) > 1 || [...kept].some(ws => ws !== call.workspace_id);
+            if (!call.workspace_id || (call.idle === true && !hasOtherActive)) { kept.clear(); result = { ok: true, result: await this.reap(repo, project.generation) }; }
             else { kept.delete(call.workspace_id); result = { ok: true, result: await this.reap(repo, project.generation, { workspace_id: call.workspace_id }) }; }
           } else {
             // Commands run until they end unless the caller sets its own timeout_ms; stop, reset or delete interrupts them.

@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync } from 'node:fs';
 import { gunzipSync } from 'node:zlib';
 import { tmpdir } from 'node:os';
@@ -38,6 +40,7 @@ import {
 } from '../../../../dist/public-board/extension-triggers.js';
 import {
   packBoardBundleParts,
+  runBoardExtension,
   unpackBoardBundlePartToDir,
 } from '../../../../dist/public-board/extension-runner.js';
 
@@ -406,4 +409,75 @@ test('runtime input enforces 50 MiB project-admin / 200 MiB super-admin ceilings
     () => updateBoardExtension(store, '101', 'docs', { expected_revision: 1, enabled: true }, 'u1'),
     err => err?.status === 409 && err?.code === 'board_origin_required',
   );
+});
+
+test('runBoardExtension reports terminating signal instead of collapsing null exit_code to code -1', async t => {
+  const store = await memStore(t);
+  const sealed = store.secrets.seal({ token: 'ghp_signal_test_token_1234567890' }, 'account:acc1');
+  await seed(store, `INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('acc1','Bot','bot_account',NULL,?,'2026-01-01T00:00:00Z')`, sealed);
+  await seed(store, `INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES('101','octo/hello','10','acc1')`);
+  await createBoardExtension(store, '101', { slug: 'docs', title: 'Docs', command: 'npm run build', enabled: false }, 'u1');
+
+  const boardDir = mkdtempSync(join(tmpdir(), 'board-ext-signal-ut-'));
+  t.after(() => rmSync(boardDir, { recursive: true, force: true }));
+
+  const commitSha = '1'.repeat(40);
+  const treeSha = '2'.repeat(40);
+  const github = createServer((req, res) => {
+    const pathname = new URL(req.url, 'http://127.0.0.1').pathname;
+    const send = value => { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(value)); };
+    if (pathname === '/repositories/101' || pathname === '/repos/octo/hello') return send({ id: 101, owner: { id: 10 }, default_branch: 'main', full_name: 'octo/hello' });
+    if (pathname === '/repos/octo/hello/git/ref/heads/main') return send({ object: { sha: commitSha } });
+    if (pathname === `/repos/octo/hello/git/commits/${commitSha}`) return send({ tree: { sha: treeSha } });
+    if (pathname === `/repos/octo/hello/git/trees/${treeSha}`) return send({ sha: treeSha, tree: [], truncated: false });
+    res.writeHead(404); res.end();
+  });
+  github.listen(0, '127.0.0.1');
+  await once(github, 'listening');
+  t.after(() => new Promise(resolve => { github.close(resolve); github.closeAllConnections?.(); }));
+
+  let commandResult = { exit_code: null, signal: 'SIGKILL', timed_out: false, output: 'building...' };
+  const manager = {
+    async call(method, path, body) {
+      if (method === 'GET' && path === '/v1/projects/101') return { state: 'ready', generation: 1 };
+      if (method === 'POST' && path === '/v1/projects/101/execute') {
+        if (body?.request?.type === 'workspace_command') return { ok: true, result: commandResult };
+        return { ok: true, result: {} };
+      }
+      throw new Error(`unexpected manager call ${method} ${path}`);
+    },
+  };
+
+  const deps = {
+    store,
+    boardDirectory: boardDir,
+    manager,
+    apiUrl: `http://127.0.0.1:${github.address().port}`,
+    now: () => 1_700_000_000_000,
+    publishOutputs: async () => {},
+  };
+
+  const killed = await runBoardExtension(deps, {
+    repositoryId: '101',
+    slug: 'docs',
+    mode: 'dry_run',
+    triggerKind: 'manual',
+    persistRunRecord: false,
+  });
+  assert.equal(killed.status, 'failed');
+  assert.equal(killed.error_code, 'board_extension_command_failed');
+  assert.equal(killed.error_message, 'Build command terminated by signal SIGKILL.');
+  assert.ok(!killed.error_message.includes('code -1'));
+
+  commandResult = { exit_code: 2, signal: null, timed_out: false, output: 'failed' };
+  const exited = await runBoardExtension(deps, {
+    repositoryId: '101',
+    slug: 'docs',
+    mode: 'dry_run',
+    triggerKind: 'manual',
+    persistRunRecord: false,
+  });
+  assert.equal(exited.status, 'failed');
+  assert.equal(exited.error_code, 'board_extension_command_failed');
+  assert.equal(exited.error_message, 'Build command exited with code 2.');
 });

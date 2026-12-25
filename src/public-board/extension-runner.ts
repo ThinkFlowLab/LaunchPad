@@ -1505,8 +1505,10 @@ export async function runBoardExtension(
         errorMessage: `Build script timed out after ${runtime.timeout_seconds}s.`,
       });
     }
-    const exitCode = Number(cmdResult?.exit_code ?? cmdResult?.code ?? -1);
-    if (exitCode !== 0) {
+    const rawExitCode = cmdResult?.exit_code ?? cmdResult?.code;
+    const signal = typeof cmdResult?.signal === 'string' && cmdResult.signal ? cmdResult.signal : null;
+    const exitCode = rawExitCode == null ? -1 : Number(rawExitCode);
+    if (rawExitCode == null || exitCode !== 0) {
       const marker = parseRunnerErrorMarker(String(cmdResult?.output ?? ''));
       const isRejected = marker && marker.code.startsWith('board_output_');
       return await finishRun({
@@ -1515,7 +1517,9 @@ export async function runBoardExtension(
         errorCode: marker?.code || 'board_extension_command_failed',
         errorMessage: marker
           ? redactor.text(marker.detail || marker.code)
-          : `Build command exited with code ${exitCode}.`,
+          : (rawExitCode == null && signal
+            ? `Build command terminated by signal ${signal}.`
+            : `Build command exited with code ${exitCode}.`),
       });
     }
 

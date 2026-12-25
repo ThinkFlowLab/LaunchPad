@@ -357,6 +357,51 @@ test('a failed runner call ends only its own task workspace; the computer and th
   g.finish('long'); assert.equal((await long).ok, true); assert.equal((await f.projects.get('101')).state, 'ready');
 });
 
+test('idle reap narrows to the caller workspace while another execute call or kept workspace is active, and sweeps whole computer only when truly idle', async t => {
+  const f = await fixture(t); await f.projects.register('101'); await f.projects.parallelism('101', 2); const g = gatedRunner(f);
+  const exec = request => f.projects.operate('101', 'execute', { operation_id: id(), generation: 1, request });
+  const wsBuild = id(), wsTask = id(), wsKept = id(), wsTask2 = id();
+
+  // 1. Concurrent shared execute (e.g. a board extension build) in flight: idle reap must not run container-wide reap.
+  const build = exec({ type: 'workspace_command', workspace_id: wsBuild, command: 'board-build' });
+  await until(f, () => g.started.includes('board-build'));
+  const beforeConcurrent = f.docker.runs.length;
+  await exec({ type: 'reap', workspace_id: wsTask, idle: true });
+  const concurrentReaps = f.docker.runs.slice(beforeConcurrent).filter(r => r.type === 'reap');
+  assert.equal(concurrentReaps.length, 1);
+  assert.deepEqual([concurrentReaps[0].workspace_id, concurrentReaps[0].idle], [wsTask, undefined]);
+  g.finish('board-build');
+  assert.equal((await build).ok, true);
+
+  // 2. Another workspace has kept background processes: idle reap narrows to wsTask2 and preserves wsKept.
+  const bgKept = exec({ type: 'workspace_command', workspace_id: wsKept, command: 'bg-kept', keep_background: true });
+  await until(f, () => g.started.includes('bg-kept'));
+  g.finish('bg-kept');
+  assert.equal((await bgKept).ok, true);
+  const bgTask2 = exec({ type: 'workspace_command', workspace_id: wsTask2, command: 'bg-task2', keep_background: true });
+  await until(f, () => g.started.includes('bg-task2'));
+  g.finish('bg-task2');
+  assert.equal((await bgTask2).ok, true);
+  assert.equal(f.projects.kept('101').has(wsKept), true);
+  assert.equal(f.projects.kept('101').has(wsTask2), true);
+
+  const beforeKept = f.docker.runs.length;
+  await exec({ type: 'reap', workspace_id: wsTask2, idle: true });
+  const keptReaps = f.docker.runs.slice(beforeKept).filter(r => r.type === 'reap');
+  assert.equal(keptReaps.length, 1);
+  assert.deepEqual([keptReaps[0].workspace_id, keptReaps[0].idle], [wsTask2, undefined]);
+  assert.equal(f.projects.kept('101').has(wsTask2), false);
+  assert.equal(f.projects.kept('101').has(wsKept), true);
+
+  // 3. Truly idle (no other shared execute and no other kept workspace): idle reap performs container-wide sweep and clears kept.
+  const beforeIdle = f.docker.runs.length;
+  await exec({ type: 'reap', workspace_id: wsKept, idle: true });
+  const idleReaps = f.docker.runs.slice(beforeIdle).filter(r => r.type === 'reap');
+  assert.equal(idleReaps.length, 1);
+  assert.deepEqual([idleReaps[0].workspace_id, idleReaps[0].idle], [undefined, undefined]);
+  assert.equal(f.projects.kept('101').size, 0);
+});
+
 for(const healthy of [true,false])test(`an unscoped call timeout cleans its operation and checks runner health (${healthy})`,async t=>{
   const f=await fixture(t);await f.projects.register('101');await f.projects.parallelism('101',2);const g=gatedRunner(f);
   const runner=f.docker.runner.bind(f.docker),operation=id(),started=(await f.projects.get('101')).started_at;
