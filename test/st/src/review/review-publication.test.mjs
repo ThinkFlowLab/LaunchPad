@@ -72,6 +72,51 @@ test('review publication refreshes changed files after a head change and rejects
   assert.deepEqual(writes, []);
 });
 
+test('publishReviewDelivery renders compact localized single-line footer for zh/en PRs and Issues (#384)', async t => {
+  const head = '1234567890abcdef1234567890abcdef12345678';
+  const postedBodies = [];
+  const h = await emptyRepositoryFixture(t, {
+    github(path, send, res, body) {
+      if (path.endsWith('/pulls/1')) { send({ number: 1, state: 'open', title: '中文 PR 标题', body: '', head: { sha: head }, labels: [] }); return true; }
+      if (path.endsWith('/pulls/2')) { send({ number: 2, state: 'open', title: 'English PR title', body: '', head: { sha: head }, labels: [] }); return true; }
+      if (path.endsWith('/issues/3')) { send({ number: 3, state: 'open', title: '中文 Issue', body: '', labels: [] }); return true; }
+      if (path.endsWith('/pulls/1/files')) { send([{ filename: 'a.js' }, { filename: 'b.js' }]); return true; }
+      if (path.endsWith('/pulls/2/files')) { send([{ filename: 'a.js' }]); return true; }
+      if (/\/issues\/\d+\/comments$/.test(path)) {
+        if (res.req.method === 'POST') {
+          postedBodies.push({ path, body: body.body });
+          send({ id: 500 + postedBodies.length, body: body.body, html_url: 'https://github.invalid/c/' + postedBodies.length, user: { id: 999 } }, 201);
+          return true;
+        }
+        send([]);
+        return true;
+      }
+      if (/\/issues\/\d+\/labels$/.test(path)) { send([]); return true; }
+      if (/\/issues\/\d+\/labels\//.test(path) && res.req.method === 'DELETE') { send({}, 404); return true; }
+      if (/\/commits\/[^/]+\/check-runs$/.test(path)) { send({ check_runs: [] }); return true; }
+      if (/\/check-runs(\/\d+)?$/.test(path)) { send({ id: 1 }, res.req.method === 'POST' ? 201 : 200); return true; }
+      return false;
+    },
+  });
+  const baseRow = { ...task(h), head_sha: head };
+  await publishReviewDelivery(h.store, baseRow, {
+    target: { type: 'pr', number: 1 }, key: 'zh-pr', summary: '代码改动清晰，没有阻塞问题。',
+    findings: [], labels: [], resolved_comments: [],
+  }, new Redactor(), async () => {}, undefined, h.githubUrl);
+  await publishReviewDelivery(h.store, baseRow, {
+    target: { type: 'pr', number: 2 }, key: 'en-pr', summary: 'Looks good to merge.',
+    findings: [], labels: [], resolved_comments: [],
+  }, new Redactor(), async () => {}, undefined, h.githubUrl);
+  await publishReviewDelivery(h.store, baseRow, {
+    target: { type: 'issue', number: 3 }, key: 'zh-issue', summary: '问题清晰。',
+    findings: [], labels: [], resolved_comments: [], conclusion: 'ready_for_development',
+  }, new Redactor(), async () => {}, undefined, h.githubUrl);
+
+  assert.match(postedBodies[0].body, /\*检视提交 `1234567` · 覆盖 PR #1（2 个文件）\*\n\n<!-- dept-bot:/);
+  assert.match(postedBodies[1].body, /\*Reviewed commit `1234567` · Coverage: PR #2 \(1 file\)\*\n\n<!-- dept-bot:/);
+  assert.match(postedBodies[2].body, /\*检视提交 `1234567` · 覆盖 Issue #3\*\n\n<!-- dept-bot:/);
+});
+
 /**
  * The engine, ticked by the test only: a finished review's next round is queued, and the test reads it before it runs.
  */

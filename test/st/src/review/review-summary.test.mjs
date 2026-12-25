@@ -10,7 +10,7 @@ import { Publisher } from '../../../../dist/github/publisher.js';
 import { findingMarkerId } from '../../../../dist/github/inline-comment.js';
 import { Redactor } from '../../../../dist/agent/common.js';
 import { validateReview } from '../../../../dist/review/findings.js';
-import { reviewLanguage, summaryComment, promptedBy, humanItems, reviewText } from '../../../../dist/github/text.js';
+import { reviewFooter, reviewLanguage, summaryComment, promptedBy, humanItems, reviewText } from '../../../../dist/github/text.js';
 import { appGaps } from '../../../../dist/app/access.js';
 import { tools } from '../../../../dist/agent/model.js';
 import { postReviewTool, validateReviewDelivery } from '../../../../dist/tasks/github-write.js';
@@ -118,7 +118,8 @@ test('needs a person are named once at the top without a repeated closing list; 
   assert.match(summaryComment({ language: 'zh', overview: 'o', discussion: [], coverage: 'c', resolved: [], human: [{ text: '确认比例。' }, { text: '确认叠加规则；' }] }),
     /^> \[!IMPORTANT\]\n> 需要人工处理 2 项：确认比例；确认叠加规则。\n\no/);
   assert.match(first, /\*\*\[需要人工处理\]\*\* Whether the old parser stays/);
-  assert.match(first, /Coverage: all files\n\n<!-- dept-bot:[a-f0-9]+ -->$/);
+  assert.match(first, /\*检视提交 `aaaaaaa` · 覆盖 all files\*\n\n<!-- dept-bot:[a-f0-9]+ -->$/);
+  assert.ok(!first.includes('Reviewed commit:'), first);
   assert.ok(!first.includes('第 1 次检视'));
 
   // The author pushes a fix and replies; the second review edits the same comment, names whom it answers and resolves the thread.
@@ -557,6 +558,69 @@ test('an unconfirmed summary replay recovers the remote comment and rebuilds its
   assert.equal(f.state.comments.length, 1);
   assert.ok(f.state.requests.slice(writes).some(request => request === 'GET /repos/fixture/project-101/issues/7/comments'));
   assert.equal((await f.h.store.pg.sql`SELECT comment_id FROM review_summaries`)[0].comment_id, commentId);
+});
+
+test('reviewFooter formats compact single-line localized metadata and carried comment_id narrows title and human_action (#384)', async t => {
+  const sha1 = '1234567890abcdef1234567890abcdef12345678';
+  const sha2 = 'abcdef1234567890abcdef1234567890abcdef12';
+  const sha3 = 'fedcba9876543210fedcba9876543210fedcba98';
+  assert.equal(
+    reviewFooter({ language: 'zh', reviewedSha: sha1, coverage: ['PR #42（3 个文件）'] }),
+    '*检视提交 `1234567` · 覆盖 PR #42（3 个文件）*',
+  );
+  assert.equal(
+    reviewFooter({ language: 'zh', reviewedSha: sha2, earlierHeads: [sha1, sha2, sha3, sha1], coverage: ['PR #42（3 个文件）'] }),
+    '*检视提交 `abcdef1` · 含前序提交 `1234567`、`fedcba9` · 覆盖 PR #42（3 个文件）*',
+  );
+  assert.equal(
+    reviewFooter({ language: 'en', reviewedSha: sha1, coverage: ['PR #42 (1 file)'] }),
+    '*Reviewed commit `1234567` · Coverage: PR #42 (1 file)*',
+  );
+  assert.equal(
+    reviewFooter({ language: 'en', reviewedSha: sha2, earlierHeads: [sha1, sha2], coverage: ['PR #42 (3 files)'] }),
+    '*Reviewed commit `abcdef1` · Earlier heads: `1234567` · Coverage: PR #42 (3 files)*',
+  );
+  assert.equal(
+    reviewFooter({ language: 'zh', reviewedSha: 'HEAD', coverage: ['Issue #9'] }),
+    '*检视提交 `HEAD` · 覆盖 Issue #9*',
+  );
+  assert.equal(reviewFooter({ language: 'zh' }), '');
+
+  const f = await fixture(t);
+  await f.review('a', {
+    summary: '发现一处多子项问题。',
+    coverage: ['PR #7（1 个文件）'],
+    findings: [{
+      ...inlineFinding,
+      title: '旧标题：缺空值检查且需确认兼容策略',
+      requires_human_decision: true,
+      human_action: '修复空值检查并确认兼容策略',
+    }],
+  }, { language: 'zh' });
+  const firstInline = f.state.reviewComments[0];
+  assert.match(f.state.reviews[0].body, /^\*检视提交 `aaaaaaa` · 覆盖 PR #7（1 个文件）\*\n\n<!-- dept-bot:/);
+  assert.match(f.state.comments[0].body, /\*检视提交 `aaaaaaa` · 覆盖 PR #7（1 个文件）\*\n\n<!-- dept-bot:/);
+
+  // Follow-up round: the code bug part is fixed, so carrying comment_id narrows title and human_action to the remaining open decision.
+  await f.review('b', {
+    summary: '空值检查已修复，剩余兼容策略待确认。',
+    reviewed_heads: ['a'.repeat(40), 'b'.repeat(40)],
+    coverage: ['PR #7（1 个文件）'],
+    findings: [{
+      ...inlineFinding,
+      id: 'f-carried-narrowed',
+      comment_id: firstInline.id,
+      title: '确认是否保留旧接口兼容行为',
+      requires_human_decision: true,
+      human_action: '确认是否保留旧接口兼容行为',
+    }],
+  }, { language: 'zh' });
+  const updated = f.state.comments[0].body;
+  assert.ok(updated.includes(`[确认是否保留旧接口兼容行为](${firstInline.html_url})`), updated);
+  assert.ok(!updated.includes('旧标题：缺空值检查且需确认兼容策略'), updated);
+  assert.ok(updated.includes('需要人工处理 1 项：确认是否保留旧接口兼容行为'), updated);
+  assert.match(updated, /\*检视提交 `bbbbbbb` · 含前序提交 `aaaaaaa` · 覆盖 PR #7（1 个文件）\*\n\n<!-- dept-bot:/);
+  assert.equal(f.state.reviewComments.length, 1, 'carried inline comment is not re-posted');
 });
 
 test('an inline finding with a suggested replacement posts a commit-suggestion block, and degrades fenced when unanchorable', async t => {

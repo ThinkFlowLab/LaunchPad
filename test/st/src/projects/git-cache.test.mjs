@@ -678,9 +678,9 @@ test('a push while a review runs joins it: the worktree moves to the new head an
   assert.deepEqual(message.update.compare.files, [{ path: 'README.md', status: 'modified', additions: 1, deletions: 1 }]);
   assert.equal(message.update.saved_changes, null);
   // The published review is of the new head.
-  // The published summary is of the new head and names the head the review read before it.
+  // The published summary is of the new head and names the head the review read before it in one compact localized line.
   const summary = published.find(entry => entry.path.endsWith('/issues/7/comments')).body.body;
-  assert.match(summary, new RegExp(`Reviewed commit: ${u.second}\nEarlier heads this review also read: ${u.first}\n`));
+  assert.match(summary, new RegExp(`\\*Reviewed commit \`${u.second.slice(0, 7)}\` · Earlier heads: \`${u.first.slice(0, 7)}\` · Coverage: PR #7 \\(1 file\\)\\*`));
   const logs = copyAll(h.store, 'SELECT content FROM task_logs WHERE task_id=?', task.id).map(row => JSON.parse(row.content));
   assert.ok(logs.some(log => log.type === 'head_moved' && log.current_head === u.second));
   assert.deepEqual(logs.filter(log => log.type === 'fault'), []);
@@ -747,5 +747,5 @@ for (const lowered of ['after acceptance', 'before post_review']) test(`a review
   await seed(h.store, 'UPDATE tasks SET next_run_at=0 WHERE id=?', task.id);
   task = await run();
   assert.deepEqual([task.status, task.head_sha, JSON.parse(task.result).reviewed_sha], ['succeeded', u.second, u.second]);
-  assert.match(published.find(entry => entry.path.endsWith('/issues/7/comments')).body.body, new RegExp(`Reviewed commit: ${u.second}\n`));
+  assert.match(published.find(entry => entry.path.endsWith('/issues/7/comments')).body.body, new RegExp(`\\*Reviewed commit \`${u.second.slice(0, 7)}\` · Earlier heads: \`${u.first.slice(0, 7)}\` · Coverage: PR #7 \\(1 file\\)\\*`));
 });

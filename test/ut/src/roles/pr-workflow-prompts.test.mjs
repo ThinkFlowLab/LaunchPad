@@ -387,3 +387,32 @@ test('high-signal PR and Issue review prompts enforce must-fix threshold and ban
   assert.match(flat(issueReviewPrompt), /do not split minor observations into a pile of low-value `discussion` findings|rather than splitting every minor observation into separate low-value entries/i);
   assert.match(flat(issueReviewPrompt), /single collapsible section without nested details/i);
 });
+
+test('PR review, reviewer role, and labels prompts align on developer-assistant perspective, self-contained plain language, deduplication, and finding granularity (#384)', () => {
+  const flat = text => text.replace(/\s+/g, ' ');
+  const prReviewPrompt = readFileSync(new URL('../../../../docs/prompts/pr-review.md', import.meta.url), 'utf8');
+  const labelsPrompt = readFileSync(new URL('../../../../docs/prompts/labels.md', import.meta.url), 'utf8');
+  assert.ok(Buffer.byteLength(prReviewPrompt, 'utf8') <= 16384, 'pr-review.md must stay <= 16384 bytes');
+  assert.ok(Buffer.byteLength(labelsPrompt, 'utf8') <= 16384, 'labels.md must stay <= 16384 bytes');
+
+  for (const [label, content] of [
+    ['docs/prompts/pr-review.md', prReviewPrompt],
+    ['pool.reviewer', rolePrompts.reviewer],
+  ]) {
+    const normalized = flat(content);
+    assert.match(normalized, /developer's assistant/i, `${label}: must adopt a developer's assistant perspective`);
+    assert.match(normalized, /first-time reader|opening the comment for the first time/i, `${label}: must require self-contained rounds for first-time readers`);
+    assert.match(normalized, /option A.*F3|F3.*veto/i, `${label}: must warn against unexplained shorthand/jargon`);
+    assert.match(normalized, /40-char full (?:commit )?SHAs.*GitHub review IDs/i, `${label}: must ban audit noise in summary`);
+    assert.match(normalized, /walkthrough\.impact/i, `${label}: must avoid repeating action items across summary/human_action/walkthrough.impact`);
+    assert.match(normalized, /split independent blockers.*different owners/i, `${label}: must split independent blockers by owner/nature`);
+    assert.match(normalized, /comment_id.*partially resolved.*title.*human_action/i, `${label}: must narrow carried title and human_action to remaining unresolved items`);
+    assert.match(normalized, /do not output a forced English `Earlier findings:` prefix|no forced English `Earlier findings:`/i, `${label}: must not prescribe forced English Earlier findings prefix`);
+    assert.doesNotMatch(normalized, /`F3: fixed/i, `${label}: must remove legacy F3: fixed summary format`);
+  }
+
+  const normalizedLabels = flat(labelsPrompt);
+  assert.match(normalizedLabels, /Do \*\*not\*\* append a `Labels: \.\.\.` line/i, 'labels.md must stop forcing Labels: line in review summary');
+  assert.doesNotMatch(labelsPrompt, /^Labels: type\/bug/m, 'labels.md must remove legacy Labels: example block');
+  assert.doesNotMatch(labelsPrompt, /write "no discussion label in this repository"/i, 'labels.md must not force an English boilerplate phrase in summary');
+});

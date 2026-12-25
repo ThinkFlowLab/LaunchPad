@@ -158,7 +158,9 @@ export async function publishReviewDelivery(
       reviewed_sha: reviewedSha,
       reviewed_heads: reviewedHeads,
       coverage: normalized.target.type === 'pr'
-        ? [`PR #${normalized.target.number}`, `${files.length} changed file(s)`]
+        ? [language === 'zh'
+            ? `PR #${normalized.target.number}（${files.length} 个文件）`
+            : `PR #${normalized.target.number} (${files.length} ${files.length === 1 ? 'file' : 'files'})`]
         : [`Issue #${normalized.target.number}`],
       ...(behaviorChanges.length ? { behavior_changes: behaviorChanges } : {}),
       ...(normalized.recommendation ? { recommendation: normalized.recommendation } : {}),

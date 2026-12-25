@@ -3,7 +3,7 @@ import { type Store, type Row } from '../storage/database.js';
 import { taskInput } from '../storage/payloads.js';
 import { GitHub } from './client.js';
 import { operationId, sha, stop, TaskError } from '../agent/common.js';
-import { reviewText, summaryComment, humanItems, markHuman, type HumanItem, type Place, type Prompted } from './text.js';
+import { reviewFooter, reviewText, summaryComment, humanItems, markHuman, type HumanItem, type Place, type Prompted } from './text.js';
 import { inlineLocation } from '../review/findings.js';
 import { findingMarkerId, inlineCommentBody, pendingCommentMeta, resolvedCommentDetails, suggestionBlock } from './inline-comment.js';
 import { indexedReviewSummary, recordBotPrHead, saveReviewSummary } from '../review/repo.js';
@@ -150,9 +150,14 @@ export class Publisher {
       const location=locations.get(finding.id);
       if(location)inline.push({body:inlineCommentBody(finding,'review'),...location});
     }
-    // A review that moved to new commits while it ran (#770) also names the heads it read before.
+    // A review that moved to new commits while it ran (#770) also names the heads it read before, kept in one compact localized line.
     const earlierHeads=(result.reviewed_heads||[]).filter((head:string)=>head!==result.reviewed_sha);
-    const coverage=`Reviewed commit: ${result.reviewed_sha}${earlierHeads.length?`\nEarlier heads this review also read: ${earlierHeads.join(', ')}`:''}\nCoverage: ${result.coverage.join('; ')}`;
+    const coverage=reviewFooter({
+      language,
+      reviewedSha: result.reviewed_sha,
+      earlierHeads,
+      coverage: Array.isArray(result.coverage) ? result.coverage : [],
+    });
     const outputs:any[]=[];
     if(inline.length){
       const path=this.github.path(`/pulls/${objectNumber}/reviews`),marker=this.marker('inline');

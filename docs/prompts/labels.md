@@ -5,7 +5,7 @@ These rules cover labels in Issue and PR reviews.
 The control plane, not the model, applies every label, and only after the review summary comment
 has been published. A failed, cancelled or unfinished review gets no label. It always adds
 `review_label`, and adds the classification labels you return in the `labels` field of
-`finish_review` once they pass its checks. Never call a label API, never say a label was applied,
+`post_review` (or legacy `finish_review`) once they pass its checks. Never call a label API, never say a label was applied,
 and never invent `review_label` or any other label.
 
 ## Choose only existing labels
@@ -58,8 +58,9 @@ Use these only for axes the repository has:
 When the review concludes `human_decision_required`, also return the repository's label that asks
 maintainers to discuss or decide, found by its name or description, for example `needs-discussion`,
 `status/needs-decision`, `needs triage` or `discussion`. Take only one that exists in
-`repository_labels`. When the repository has none, write "no discussion label in this repository"
-in the summary; never create one, and never stretch a label that means something else.
+`repository_labels`. When the repository has none, omit it (mention that no discussion label exists
+only if helpful, in the review's language); never create one, and never stretch a label that means
+something else.
 
 ## Never choose
 
@@ -82,10 +83,7 @@ project Manager on a basis the control plane checks, as described in `issue-revi
 
 ## Output
 
-Return the chosen names in `labels`, and add one line with a short reason to the review summary:
-
-```text
-Labels: type/bug, source/user, priority/high, area/api, size/s (a verified crash in the API binding, reported by a user, scoped to one endpoint)
-```
-
-When no label fits, return an empty `labels` list and leave the line out.
+Return the chosen names in `labels`; the control plane applies them directly to the Issue or PR.
+Do **not** append a `Labels: ...` line to the review summary—keep the summary focused on the review
+conclusion and next steps in the review's language. When no label fits, return an empty `labels`
+list.

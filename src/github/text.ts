@@ -67,6 +67,9 @@ const words = {
     confirmed: (n: number) => `已确认依据（${n}）`, missing: (n: number) => `待补充（${n}）`,
     new: '本轮新增', carried: '上轮遗留', detail: '详情', nextStep: '建议下一步', needsInfo: '需要补充信息', needsDecision: '需要人工决定',
     background: '背景', option: '方案', recommended: '推荐', pros: '优点', cons: '缺点', colon: '：', sep: ' · ',
+    footerCommit: (sha: string) => `检视提交 \`${sha}\``,
+    footerEarlier: (heads: string[]) => `含前序提交 ${heads.map(head => `\`${head}\``).join('、')}`,
+    footerCoverage: (scope: string) => `覆盖 ${scope}`,
     severity: { high: '高', medium: '中', low: '低' } as Record<string, string>,
     behavior: (files: string[]) => `这些文件改变了 bot 的行为，需要维护者决定是否接受：${files.join('、')}`,
     conclusions: {
@@ -87,6 +90,9 @@ const words = {
     confirmed: (n: number) => `Confirmed basis (${n})`, missing: (n: number) => `Needed information (${n})`,
     new: 'new this round', carried: 'still open from earlier review', detail: 'Details', nextStep: 'Next step', needsInfo: 'More information needed', needsDecision: 'Human decision required',
     background: 'Background', option: 'Option', recommended: 'Recommended', pros: 'Pros', cons: 'Cons', colon: ': ', sep: ' · ',
+    footerCommit: (sha: string) => `Reviewed commit \`${sha}\``,
+    footerEarlier: (heads: string[]) => `Earlier heads: ${heads.map(head => `\`${head}\``).join(', ')}`,
+    footerCoverage: (scope: string) => `Coverage: ${scope}`,
     severity: { high: 'high', medium: 'medium', low: 'low' } as Record<string, string>,
     behavior: (files: string[]) => `These files change the bot's behavior; a maintainer decides whether to accept them: ${files.join(', ')}`,
     conclusions: {
@@ -190,6 +196,39 @@ const sortPending = (items: PendingItem[]) => {
 const groupDetails = (label: string, body: string, open = false) =>
   `<details${open ? ' open' : ''}>\n<summary><strong>${label}</strong></summary>\n\n${body}\n\n</details>`;
 const dedupeKey = (value: string) => value.replace(/[`*_#]/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
+
+export function shortCommitSha(value: unknown): string {
+  const text = String(value ?? '').trim();
+  return /^[0-9a-f]{8,40}$/i.test(text) ? text.slice(0, 7) : text;
+}
+
+/** Compact single-line localized metadata footer for review summary comments and inline reviews. */
+export function reviewFooter(options: {
+  language: 'zh' | 'en';
+  reviewedSha?: string | null;
+  earlierHeads?: readonly unknown[];
+  coverage?: readonly unknown[];
+}): string {
+  const w = words[options.language];
+  const fullSha = String(options.reviewedSha ?? '').trim();
+  const commit = shortCommitSha(fullSha);
+  const earlier = [...new Set(
+    (options.earlierHeads ?? [])
+      .map(head => String(head ?? '').trim())
+      .filter(head => head && head !== fullSha)
+      .map(shortCommitSha)
+      .filter(head => head && head !== commit),
+  )];
+  const scope = (options.coverage ?? [])
+    .map(item => String(item ?? '').replace(/\s+/g, ' ').trim())
+    .filter(Boolean)
+    .join(w.join);
+  const parts: string[] = [];
+  if (commit) parts.push(w.footerCommit(commit));
+  if (earlier.length) parts.push(w.footerEarlier(earlier));
+  if (scope) parts.push(w.footerCoverage(scope));
+  return parts.length ? `*${parts.join(w.sep)}*` : '';
+}
 
 // The summary comment (#7, #81, #290): core conclusion and blocking actions first, auxiliary details collapsed, no
 // repeated footer lists and no nested <details> inside Issue groups.
