@@ -5,7 +5,7 @@
 // browser's iframe sandbox are the second and third layers; this parser is the first, and it fails closed: a
 // document whose shape it cannot keep is one the preview refuses, leaving the download.
 
-import { detectedImageMime, imageDimensions, imagePixelLimit, imageSideLimit } from './resources.js';
+import { detectedImageMime, imageDimensions, imagePixelLimit, imageSideLimit } from './image.js';
 import { modelResponseLimit } from '../agent/model-stream.js';
 
 /** One HTML document, whatever the request says it is: 5 MiB of bytes. */

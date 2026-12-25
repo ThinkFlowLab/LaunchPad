@@ -78,6 +78,21 @@ test('a document is decoded strictly and the preview keeps only what the allowli
   assert.deepEqual(sanitizeManagementHtml('x'.repeat(7 * 1024 * 1024)), { reason: 'too_large' });
 });
 
+test('inline images in previews obey both the side and pixel limits of uploads', () => {
+  const keepsImage = (width, height) => {
+    const png = Buffer.from(pngPixel);
+    png.writeUInt32BE(width, 16);
+    png.writeUInt32BE(height, 20);
+    const src = 'data:image/png;base64,' + png.toString('base64');
+    return sanitizeManagementHtml(`<img src="${src}">`).html.includes('src=');
+  };
+  assert.equal(keepsImage(12_000, 1), true);
+  assert.equal(keepsImage(12_001, 1), false);
+  assert.equal(keepsImage(1, 12_001), false);
+  assert.equal(keepsImage(8_000, 5_000), true);
+  assert.equal(keepsImage(8_000, 5_001), false);
+});
+
 // ── Upload, binding, preview, reading, sweeping ───────────────────────────────────────────────────────────────
 const conversation = async (client, scope = 'project:101') => (await client('/api/management/conversations', 'POST', { scope })).value.conversation.id;
 const upload = async (f, client, id, data, { filename = 'note.html', type = 'text/html' } = {}) => {
