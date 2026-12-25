@@ -189,14 +189,49 @@ test('#/me/delegates authorization card renders the action of every backend cove
   assert.match(textOf(panel), /orgA\/api \(maintain\)/);
   assert.ok(panel.querySelector('[data-testid=personal-delegate-row-del-1]'));
 
-  // Token accounts cannot hold personal permissions, so they get no block in the permission table.
+  // Source permission table ONLY renders authorized, usable working Apps (`state === 'ready'`).
+  // Unauthorized working Apps (login_app_available, oauth_required, oauth_unconfigured) and token accounts are excluded.
+  assert.equal(panel.querySelector('[data-testid=perm-app-acc-1]'), null);
+  assert.equal(panel.querySelector('[data-testid=perm-app-acc-2]'), null);
+  assert.equal(panel.querySelector('[data-testid=perm-app-acc-3]'), null);
   assert.equal(panel.querySelector('[data-testid=perm-app-acc-4]'), null);
-  const general = panel.querySelector('[data-testid=perm-general-acc-2]');
+  const readyBlock = panel.querySelector('[data-testid=perm-app-acc-5]');
+  assert.ok(readyBlock, 'ready working App renders in permission table');
+  assert.equal(readyBlock.tagName, 'DETAILS');
+  assert.equal(readyBlock.open, false, 'permission block is collapsed by default');
+  assert.match(textOf(readyBlock.querySelector('[data-testid=perm-app-summary-acc-5]')), /Ready App.*已授权.*1 个仓库.*全部默认关闭/);
+  const general = panel.querySelector('[data-testid=perm-general-acc-5]');
   // pr.merge never offers autonomous; the App policy has no "inherit" segment.
   assert.deepEqual(radios(general.querySelector('[data-testid=perm-mode-pr-merge]')).map(r => r.value), ['disabled', 'interactive']);
   assert.deepEqual(radios(general.querySelector('[data-testid=perm-mode-pr-review-approve]')).map(r => r.value), ['disabled', 'interactive', 'autonomous']);
   // The page no longer claims the console writes GitHub through this table.
   assert.match(textOf(panel.querySelector('[data-testid=personal-permissions-card]')), /控制台目前没有按这张表代你写 GitHub 的入口/);
+});
+
+test('source permission table hides save bar and renders guidance when no working App is authorized yet', async () => {
+  const repo = (id, fullName) => ({ repository_id: id, full_name: fullName, github_role: 'write', is_org_owner: false });
+
+  // Case 1: pending unauthorized working Apps exist -> guidance tells user to finish authorization above first.
+  const pending = delegatesPage({
+    groups: [
+      coverageGroup('acc-1', 'Login App', 'login_app_available', { is_login_app: true, repositories: [repo('r1', 'orgA/api')] }),
+      coverageGroup('acc-2', 'OrgB Work App', 'oauth_required', { repositories: [repo('r2', 'orgB/web')] }),
+    ],
+  });
+  await pending.page.run('renderIdentity()');
+  const pendingCard = pending.page.$('identity-panel').querySelector('[data-testid=personal-permissions-card]');
+  assert.equal(pendingCard.querySelector('[data-testid=perm-save-bar]'), null);
+  assert.equal(pendingCard.querySelector('.pd-perm-app'), null);
+  assert.match(textOf(pendingCard), /当前还没有已完成个人授权的可用工作 App/);
+
+  // Case 2: only token accounts (or no working App repos at all) -> original onboarding guidance.
+  const tokenOnly = delegatesPage({
+    groups: [coverageGroup('acc-pat', 'Bot PAT', 'unsupported_token_account', { repositories: [repo('r4', 'orgD/pat')] })],
+  });
+  await tokenOnly.page.run('renderIdentity()');
+  const tokenCard = tokenOnly.page.$('identity-panel').querySelector('[data-testid=personal-permissions-card]');
+  assert.equal(tokenCard.querySelector('[data-testid=perm-save-bar]'), null);
+  assert.match(textOf(tokenCard), /绑定 GitHub 并接入至少一个由工作 GitHub App 管理的仓库后，即可在此配置/);
 });
 
 test('effective personal permissions follow repository override > App policy > default disabled, and only changed rows are saved', () => {
@@ -229,22 +264,36 @@ test('effective personal permissions follow repository override > App policy > d
   ]);
 });
 
-test('permission table shows App policy above indented overrides, inherited values, effective matrix, and saves inherit as deletion', async () => {
+test('permission table folds each ready App by default, shows live summary, ignores hidden App rows, and preserves open state across edits and saves', async () => {
   const puts = [];
   const lockedDuringSave = [];
   let panelRef = null;
   const repo = (id, fullName) => ({ repository_id: id, full_name: fullName, github_role: 'write', is_org_owner: false });
+  const toggleDetails = (node, open) => {
+    node.open = open;
+    for (const fn of node.listeners?.toggle || []) fn({ type: 'toggle', target: node });
+  };
   const { page, state } = delegatesPage({
-    groups: [coverageGroup('acc-1', 'Work App', 'ready', { repositories: [repo('r1', 'org/api'), repo('r2', 'org/web')] })],
+    groups: [
+      coverageGroup('acc-1', 'Work App', 'ready', { repositories: [repo('r1', 'org/api'), repo('r2', 'org/web')] }),
+      coverageGroup('acc-2', 'Second Ready App', 'ready', { repositories: [repo('r3', 'org2/cli')] }),
+      coverageGroup('acc-hidden', 'Unauth App', 'oauth_required', { repositories: [repo('r4', 'org3/hidden')] }),
+    ],
     permissions: [
       { id: 'p1', account_id: 'acc-1', repository_id: null, capability: 'pr.review.comment', grant_mode: 'autonomous', constraints: {} },
       { id: 'p2', account_id: 'acc-1', repository_id: 'r1', capability: 'pr.review.approve', grant_mode: 'interactive', constraints: {} },
+      // Historical permission row on a currently unauthorized App must NOT pollute dirty state or save requests.
+      { id: 'p-stale', account_id: 'acc-hidden', repository_id: null, capability: 'pr.review.comment', grant_mode: 'autonomous', constraints: {} },
     ],
     onRequest: (method, path, body, current) => {
       if (method === 'PUT' && path === '/api/me/github-permissions') {
         puts.push(body.permissions);
         lockedDuringSave.push(panelRef.querySelector('.pd-perm-apps').inert === true);
-        current.permissions = [current.permissions[0], { id: 'p3', account_id: 'acc-1', repository_id: 'r1', capability: 'pr.review.comment', grant_mode: 'interactive', constraints: {} }];
+        current.permissions = [
+          current.permissions[0],
+          { id: 'p3', account_id: 'acc-1', repository_id: 'r1', capability: 'pr.review.comment', grant_mode: 'interactive', constraints: {} },
+          current.permissions[2],
+        ];
         return [200, { permissions: [], inherited: [] }];
       }
       return null;
@@ -253,11 +302,26 @@ test('permission table shows App policy above indented overrides, inherited valu
   await page.run('renderIdentity()');
   const panel = page.$('identity-panel');
   panelRef = panel;
-  const app = () => panel.querySelector('[data-testid=perm-app-acc-1]');
+  const app = (id = 'acc-1') => panel.querySelector(`[data-testid=perm-app-${id}]`);
   const override = id => app().querySelector(`[data-testid=perm-override-${id}]`);
   const row = (scope, cap) => scope.querySelectorAll('.pd-perm-row').find(r => r.dataset.capability === cap);
   const cell = (repoId, cap) => app().querySelectorAll('tr').find(tr => tr.dataset.repository === repoId).querySelectorAll('td').find(td => td.dataset.capability === cap);
   const saveBar = panel.querySelector('[data-testid=perm-save-bar]');
+
+  // Unauthorized App is omitted; both ready Apps render as default-collapsed <details> with live summaries.
+  assert.equal(app('acc-hidden'), null);
+  assert.equal(app('acc-1').tagName, 'DETAILS');
+  assert.equal(app('acc-1').open, false);
+  assert.equal(app('acc-2').tagName, 'DETAILS');
+  assert.equal(app('acc-2').open, false);
+  assert.equal(app('acc-1').querySelector('[data-testid=perm-app-digest-acc-1]').textContent, '通用已开 1 项 · 1 个单仓覆盖');
+  assert.equal(app('acc-2').querySelector('[data-testid=perm-app-digest-acc-2]').textContent, '全部默认关闭');
+  assert.equal(saveBar.saveButton.disabled, true);
+
+  // Expand acc-1 while keeping acc-2 collapsed.
+  toggleDetails(app('acc-1'), true);
+  assert.equal(app('acc-1').open, true);
+  assert.equal(app('acc-2').open, false);
 
   // The saved override for r1 sits under the App policy; unset capabilities there inherit and say what they inherit.
   assert.ok(app().querySelector('[data-testid=perm-overrides-acc-1]').contains(override('r1')));
@@ -289,27 +353,46 @@ test('permission table shows App policy above indented overrides, inherited valu
     { account_id: 'acc-1', repository_id: 'r1', capability: 'pr.review.approve', grant_mode: 'inherit' },
     { account_id: 'acc-1', repository_id: 'r1', capability: 'pr.review.comment', grant_mode: 'interactive', constraints: {} },
   ]]);
-  assert.equal(state.permissions.length, 2);
+  assert.equal(state.permissions.length, 3);
   assert.equal(panel.querySelector('[data-testid=perm-save-bar]').saveButton.disabled, true);
   // Edits are locked out while the request runs (the response replaces the draft) and allowed again afterwards.
   assert.deepEqual(lockedDuringSave, [true]);
   assert.equal(panel.querySelector('.pd-perm-apps').inert, false);
+  // Open state is preserved after saving: acc-1 remains expanded, acc-2 remains collapsed.
+  assert.equal(app('acc-1').open, true);
+  assert.equal(app('acc-2').open, false);
 
-  // Adding an override offers only this App's repositories without one; an empty override changes nothing.
+  // Adding an override offers only this App's repositories without one; an empty override changes nothing and preserves open state.
   const pick = app().querySelector('[data-testid=perm-override-repo]');
   assert.deepEqual(pick.querySelectorAll('option').map(o => o.value), ['r2']);
   pick.value = 'r2';
   app().querySelector('[data-testid=perm-override-add]').click();
+  assert.equal(app('acc-1').open, true);
   assert.ok(override('r2'));
   assert.equal(checkedMode(row(override('r2'), 'pr-review-comment').querySelector('[data-testid=perm-mode-pr-review-comment]')), 'inherit');
   assert.equal(panel.querySelector('[data-testid=perm-save-bar]').saveButton.disabled, true);
 
-  // Removing the r1 override returns all of its rows to inherit.
+  // Removing the r1 override returns all of its rows to inherit, updates live summary, and preserves open state.
   override('r1').querySelector('[data-testid=perm-override-remove]').click();
+  assert.equal(app('acc-1').open, true);
   assert.equal(override('r1'), null);
+  assert.equal(app('acc-1').querySelector('[data-testid=perm-app-digest-acc-1]').textContent, '通用已开 1 项');
   assert.match(textOf(cell('r1', 'pr-review-comment')), /自动代理.*App 通用策略/);
+
+  // Discarding resets the draft & summary while keeping acc-1 open and acc-2 collapsed.
+  panel.querySelector('[data-testid=perm-save-bar]').discardButton.click();
+  assert.equal(app('acc-1').open, true);
+  assert.equal(app('acc-2').open, false);
+  assert.ok(override('r1'));
+  assert.equal(app('acc-1').querySelector('[data-testid=perm-app-digest-acc-1]').textContent, '通用已开 1 项 · 1 个单仓覆盖');
+  assert.equal(panel.querySelector('[data-testid=perm-save-bar]').saveButton.disabled, true);
+
+  // Remove again and persist to server.
+  override('r1').querySelector('[data-testid=perm-override-remove]').click();
+  assert.equal(app('acc-1').open, true);
   panel.querySelector('[data-testid=perm-save-bar]').saveButton.click();
   await settle();
+  assert.equal(app('acc-1').open, true);
   assert.deepEqual(JSON.parse(JSON.stringify(puts.at(-1))), [
     { account_id: 'acc-1', repository_id: 'r1', capability: 'pr.review.comment', grant_mode: 'inherit' },
   ]);

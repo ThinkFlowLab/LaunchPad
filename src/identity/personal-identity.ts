@@ -166,7 +166,9 @@ export function resolvePersonalIdentityByFeishu(
 
 /**
  * Reads a GitHub user's verbatim native GitHub role (`admin | maintain | write | triage | read | none`) and
- * `is_org_owner` on a registered repository directly from LaunchPad's synced GitHub member caches.
+ * `is_org_owner` on an enabled registered repository directly from LaunchPad's synced GitHub member caches.
+ * Requires the repository to be present in an active installation; for repositories bound to a `github_app`,
+ * only installations belonging to the repository's current bound `account_id` are trusted.
  * Never invents or converts into custom LaunchPad role tiers.
  */
 export async function resolveGitHubNativeRepoRole(
@@ -177,16 +179,29 @@ export async function resolveGitHubNativeRepoRole(
   const uid = numericId(githubUserId);
   if (!repositoryId || !uid) return null;
   const [repo] = await store.pg.sql`
-    SELECT id, full_name, owner_id, account_id FROM repositories WHERE id = ${repositoryId}
+    SELECT r.id, r.full_name, r.owner_id, r.account_id, a.type AS account_type
+    FROM repositories r
+    JOIN accounts a ON a.id = r.account_id
+    LEFT JOIN policies p ON p.repository_id = r.id
+    WHERE r.id = ${repositoryId}
+      AND COALESCE(p.enabled, 1) <> 0
   `;
   if (!repo) return null;
+
+  const accountId = String(repo.account_id);
+  const matchAccount = String(repo.account_type) === 'github_app'
+    ? store.pg.sql`AND g.account_id = ${accountId}`
+    : store.pg.sql``;
 
   const [collabRows, ownerRows] = await Promise.all([
     store.pg.sql`
       SELECT c.role
       FROM github_repository_collaborators c
       JOIN github_installations g ON g.ref = c.installation_ref AND g.status = 'active'
-      WHERE c.repository_id = ${repositoryId} AND c.github_user_id = ${uid}
+      JOIN installation_repositories ir ON ir.installation_ref = g.ref AND ir.repository_id = c.repository_id AND ir.present
+      WHERE c.repository_id = ${repositoryId}
+        AND c.github_user_id = ${uid}
+        ${matchAccount}
     `,
     store.pg.sql`
       SELECT 1 AS ok
@@ -194,32 +209,33 @@ export async function resolveGitHubNativeRepoRole(
       JOIN github_installations g ON g.ref = o.installation_ref AND g.status = 'active'
       JOIN installation_repositories ir ON ir.installation_ref = g.ref AND ir.repository_id = ${repositoryId} AND ir.present
       WHERE o.github_user_id = ${uid}
+        ${matchAccount}
       LIMIT 1
     `,
   ]);
 
   const isOrgOwner = ownerRows.length > 0;
-  let role: GitHubNativeRole = 'none';
+  let collabRole: GitHubNativeRole = 'none';
   for (const row of collabRows) {
-    role = higherGitHubRole(role, normalizeNativeRole(row.role));
+    collabRole = higherGitHubRole(collabRole, normalizeNativeRole(row.role));
   }
-  if (isOrgOwner && role === 'none') {
-    role = 'admin';
-  }
+  const role: GitHubNativeRole = collabRole !== 'none' ? collabRole : isOrgOwner ? 'admin' : 'none';
   return {
     repository_id: String(repo.id),
     full_name: String(repo.full_name),
-    account_id: String(repo.account_id),
+    account_id: accountId,
     owner_id: String(repo.owner_id),
     github_role: role,
     is_org_owner: isOrgOwner,
-    source: collabRows.length ? 'collaborators' : isOrgOwner ? 'org_owner' : 'none',
+    source: collabRole !== 'none' ? 'collaborators' : isOrgOwner ? 'org_owner' : 'none',
   };
 }
 
 /**
- * Lists all registered repositories where the given GitHub user holds at least a non-`none` native GitHub role
- * (or org owner status), returning verbatim GitHub native roles without custom translation.
+ * Lists all enabled registered repositories covered by an active installation where the given GitHub user holds
+ * at least a non-`none` native GitHub role (or org owner status), returning verbatim GitHub native roles without
+ * custom translation. For repositories bound to a `github_app`, only active installations of that repository's
+ * current bound `account_id` are trusted.
  */
 export async function listGitHubNativeRepoAccesses(
   store: Store,
@@ -228,19 +244,37 @@ export async function listGitHubNativeRepoAccesses(
   const uid = numericId(githubUserId);
   if (!uid) return [];
   const [repos, collabs, owners] = await Promise.all([
-    store.pg.sql`SELECT id, full_name, owner_id, account_id FROM repositories ORDER BY full_name`,
+    store.pg.sql`
+      SELECT r.id, r.full_name, r.owner_id, r.account_id
+      FROM repositories r
+      JOIN accounts a ON a.id = r.account_id
+      LEFT JOIN policies p ON p.repository_id = r.id
+      WHERE COALESCE(p.enabled, 1) <> 0
+      ORDER BY r.full_name
+    `,
     store.pg.sql`
       SELECT c.repository_id, c.role
       FROM github_repository_collaborators c
+      JOIN repositories r ON r.id = c.repository_id
+      JOIN accounts a ON a.id = r.account_id
+      LEFT JOIN policies p ON p.repository_id = r.id
       JOIN github_installations g ON g.ref = c.installation_ref AND g.status = 'active'
+      JOIN installation_repositories ir ON ir.installation_ref = g.ref AND ir.repository_id = c.repository_id AND ir.present
       WHERE c.github_user_id = ${uid}
+        AND COALESCE(p.enabled, 1) <> 0
+        AND (a.type <> 'github_app' OR g.account_id = r.account_id)
     `,
     store.pg.sql`
       SELECT DISTINCT ir.repository_id
       FROM github_installation_owners o
       JOIN github_installations g ON g.ref = o.installation_ref AND g.status = 'active'
       JOIN installation_repositories ir ON ir.installation_ref = g.ref AND ir.present
+      JOIN repositories r ON r.id = ir.repository_id
+      JOIN accounts a ON a.id = r.account_id
+      LEFT JOIN policies p ON p.repository_id = r.id
       WHERE o.github_user_id = ${uid}
+        AND COALESCE(p.enabled, 1) <> 0
+        AND (a.type <> 'github_app' OR g.account_id = r.account_id)
     `,
   ]);
 
@@ -248,6 +282,7 @@ export async function listGitHubNativeRepoAccesses(
   for (const row of collabs) {
     const repoId = String(row.repository_id);
     const next = normalizeNativeRole(row.role);
+    if (next === 'none') continue;
     roleByRepo.set(repoId, higherGitHubRole(roleByRepo.get(repoId) ?? 'none', next));
   }
   const ownerRepos = new Set(owners.map(r => String(r.repository_id)));
@@ -256,8 +291,8 @@ export async function listGitHubNativeRepoAccesses(
   for (const repo of repos) {
     const repoId = String(repo.id);
     const isOrgOwner = ownerRepos.has(repoId);
-    let role = roleByRepo.get(repoId) ?? 'none';
-    if (isOrgOwner && role === 'none') role = 'admin';
+    const collabRole = roleByRepo.get(repoId) ?? 'none';
+    const role: GitHubNativeRole = collabRole !== 'none' ? collabRole : isOrgOwner ? 'admin' : 'none';
     if (role === 'none' && !isOrgOwner) continue;
     out.push({
       repository_id: repoId,
@@ -266,7 +301,7 @@ export async function listGitHubNativeRepoAccesses(
       owner_id: String(repo.owner_id),
       github_role: role,
       is_org_owner: isOrgOwner,
-      source: roleByRepo.has(repoId) ? 'collaborators' : 'org_owner',
+      source: collabRole !== 'none' ? 'collaborators' : 'org_owner',
     });
   }
   return out;
@@ -286,9 +321,17 @@ export async function resolveCodeownersForPullRequest(
   const rules = parseCodeowners(codeownersText);
   const { by_path, owners } = matchCodeownersForPaths(rules, changedPaths);
 
-  const [repo] = await store.pg.sql`SELECT id, owner_id, account_id FROM repositories WHERE id = ${repositoryId}`;
+  const [repo] = await store.pg.sql`
+    SELECT r.id, r.owner_id, r.account_id, a.type AS account_type
+    FROM repositories r
+    LEFT JOIN accounts a ON a.id = r.account_id
+    WHERE r.id = ${repositoryId}
+  `;
   const orgId = repo ? String(repo.owner_id) : '';
   const accountId = repo ? String(repo.account_id) : '';
+  const matchAccount = repo && String(repo.account_type) === 'github_app'
+    ? store.pg.sql`AND g.account_id = ${accountId}`
+    : store.pg.sql``;
 
   const teamSlugs = owners
     .filter((o): o is Extract<CodeownerTarget, { kind: 'team' }> => o.kind === 'team')
@@ -302,13 +345,17 @@ export async function resolveCodeownersForPullRequest(
     SELECT c.github_user_id, c.login, c.role
     FROM github_repository_collaborators c
     JOIN github_installations g ON g.ref = c.installation_ref AND g.status = 'active'
+    JOIN installation_repositories ir ON ir.installation_ref = g.ref AND ir.repository_id = c.repository_id AND ir.present
     WHERE c.repository_id = ${repositoryId}
+      ${matchAccount}
   `;
   const ownerRows = await store.pg.sql`
     SELECT DISTINCT o.github_user_id, o.login
     FROM github_installation_owners o
     JOIN github_installations g ON g.ref = o.installation_ref AND g.status = 'active'
     JOIN installation_repositories ir ON ir.installation_ref = g.ref AND ir.repository_id = ${repositoryId} AND ir.present
+    WHERE 1 = 1
+      ${matchAccount}
   `;
   const collabByUid = new Map<string, { login: string; role: GitHubNativeRole }>();
   const uidByLogin = new Map<string, string>();

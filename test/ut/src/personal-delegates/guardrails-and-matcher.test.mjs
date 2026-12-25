@@ -331,6 +331,8 @@ test('evaluateDelegateTriggerConditions evaluates roles, team requested reviewer
   await sql`INSERT INTO repositories (id, account_id, full_name, owner_id) VALUES ('repo-1', 'acc-1', 'acme/app', '10')`;
   await sql`INSERT INTO github_installations (ref, github_host, app_id, installation_id, account_id, target_id, target_type, target_login, status, updated_at)
     VALUES ('inst-1', 'github.com', '111', '100', 'acc-1', '10', 'Organization', 'acme', 'active', now())`;
+  await sql`INSERT INTO installation_repositories (installation_ref, repository_id, full_name, owner_id, owner_login, private, present, last_success_at)
+    VALUES ('inst-1', 'repo-1', 'acme/app', '10', 'acme', false, true, now())`;
   await sql`INSERT INTO github_repository_collaborators (installation_ref, repository_id, github_user_id, login, role)
     VALUES ('inst-1', 'repo-1', '6002', 'bob-gh', 'maintain')`;
   await store.directory.changed(['users', 'principals', 'external_identities', 'github_installations']);
@@ -436,6 +438,8 @@ test('evaluatePersonalDelegatesForWebhook runs filter_script four-state routing 
   await sql`INSERT INTO repositories (id, account_id, full_name, owner_id) VALUES ('repo-1', 'acc-1', 'acme/app', '10')`;
   await sql`INSERT INTO github_installations (ref, github_host, app_id, installation_id, account_id, target_id, target_type, target_login, status, updated_at)
     VALUES ('inst-1', 'github.com', '111', '100', 'acc-1', '10', 'Organization', 'acme', 'active', now())`;
+  await sql`INSERT INTO installation_repositories (installation_ref, repository_id, full_name, owner_id, owner_login, private, present, last_success_at)
+    VALUES ('inst-1', 'repo-1', 'acme/app', '10', 'acme', false, true, now())`;
   await sql`INSERT INTO github_repository_collaborators (installation_ref, repository_id, github_user_id, login, role)
     VALUES ('inst-1', 'repo-1', '6003', 'carol-gh', 'maintain')`;
   await store.directory.changed(['users', 'principals', 'external_identities', 'github_installations']);
@@ -550,6 +554,8 @@ test('evaluatePersonalDelegatesForWebhook handles issue_comment.created rebuttal
   await sql`INSERT INTO repositories (id, account_id, full_name, owner_id) VALUES ('repo-1', 'acc-1', 'acme/app', '10')`;
   await sql`INSERT INTO github_installations (ref, github_host, app_id, installation_id, account_id, target_id, target_type, target_login, status, updated_at)
     VALUES ('inst-1', 'github.com', '111', '100', 'acc-1', '10', 'Organization', 'acme', 'active', now())`;
+  await sql`INSERT INTO installation_repositories (installation_ref, repository_id, full_name, owner_id, owner_login, private, present, last_success_at)
+    VALUES ('inst-1', 'repo-1', 'acme/app', '10', 'acme', false, true, now())`;
   await sql`INSERT INTO github_repository_collaborators (installation_ref, repository_id, github_user_id, login, role)
     VALUES ('inst-1', 'repo-1', '6004', 'dana-gh', 'maintain')`;
   await store.directory.changed(['users', 'principals', 'external_identities', 'github_installations']);

@@ -423,3 +423,71 @@ test('PUT /api/me/github-permissions returns a repository override to inherit on
   assert.equal(mixed.status, 400);
   assert.equal((await rows('p-alice')).length, 2);
 });
+
+test('getDelegationCoverageForRepositories excludes disabled repos, removed installations, cross-App caches, and inaccessible apps', async t => {
+  const h = await harness(t);
+  const { admin } = await setup(h);
+  const pem = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
+
+  const activeApp = await account(admin, { name: 'Active Work App', type: 'github_app', app_id: '4001', private_key: pem, token: undefined });
+  const disabledApp = await account(admin, { name: 'Disabled Repo App', type: 'github_app', app_id: '4002', private_key: pem, token: undefined });
+  const removedApp = await account(admin, { name: 'Removed Install App', type: 'github_app', app_id: '4003', private_key: pem, token: undefined });
+  const switchedApp = await account(admin, { name: 'Switched Target App', type: 'github_app', app_id: '4004', private_key: pem, token: undefined });
+  const noAccessApp = await account(admin, { name: 'No Access App', type: 'github_app', app_id: '4005', private_key: pem, token: undefined });
+
+  await repository(admin, activeApp.id, '401', 'acme/active-repo');
+  await repository(admin, disabledApp.id, '402', 'acme/disabled-repo');
+  await repository(admin, removedApp.id, '403', 'acme/removed-repo');
+  await repository(admin, switchedApp.id, '404', 'acme/switched-repo');
+  await repository(admin, noAccessApp.id, '405', 'acme/no-access-repo');
+  await seed(h.store, "UPDATE policies SET enabled = 0 WHERE repository_id = '402'");
+
+  for (const [ref, accId, appId] of [
+    ['github.com:4001:601', activeApp.id, '4001'],
+    ['github.com:4002:602', disabledApp.id, '4002'],
+    ['github.com:4003:603', removedApp.id, '4003'],
+    ['github.com:4004:604', switchedApp.id, '4004'],
+    ['github.com:4005:605', noAccessApp.id, '4005'],
+  ]) {
+    await h.store.pg.sql`
+      INSERT INTO github_installations(ref,github_host,app_id,installation_id,account_id,target_id,target_type,target_login,repository_selection,permissions,events,status,completeness,scope_pending,updated_at)
+      VALUES (${ref},'github.com',${appId},${ref.split(':')[2]},${accId},'10','Organization','acme','selected','{}','[]','active','complete',false,now())
+    `;
+  }
+
+  await h.store.pg.sql`
+    INSERT INTO installation_repositories(installation_ref,repository_id,full_name,owner_id,owner_login,private,present,last_success_at)
+    VALUES
+      ('github.com:4001:601','401','acme/active-repo','10','acme',false,true,now()),
+      ('github.com:4002:602','402','acme/disabled-repo','10','acme',false,true,now()),
+      ('github.com:4003:603','403','acme/removed-repo','10','acme',false,false,now()),
+      ('github.com:4001:601','404','acme/switched-repo','10','acme',false,true,now()),
+      ('github.com:4005:605','405','acme/no-access-repo','10','acme',false,true,now())
+  `;
+  await h.store.pg.sql`
+    INSERT INTO github_repository_collaborators(installation_ref,repository_id,github_user_id,login,role,source)
+    VALUES
+      ('github.com:4001:601','401','10001','alice','maintain','collaborators'),
+      ('github.com:4002:602','402','10001','alice','admin','collaborators'),
+      ('github.com:4003:603','403','10001','alice','write','collaborators'),
+      ('github.com:4001:601','404','10001','alice','admin','collaborators'),
+      ('github.com:4005:605','405','10002','bob','admin','collaborators')
+  `;
+
+  await createUser(h.store.pg.sql, { id: 'p-alice', username: 'alice', passwordHash: '!x', role: 'project_admin' });
+  await h.store.pg.sql`
+    INSERT INTO external_identities(id,principal_id,provider,host,connector,external_tenant,external_actor,display_name,status,verified_at,credentials)
+    VALUES ('id-alice-scope','p-alice','github','github.com','','','10001','alice','active',now(),NULL)
+  `;
+  // Even if Alice still holds a historical active delegation row on disabledApp, it must NOT show up without an accessible enabled repo.
+  await h.store.pg.sql`
+    INSERT INTO personal_github_delegations(id,principal_id,account_id,auth_kind,github_user_id,github_login,app_id,status)
+    VALUES ('pgd-stale-disabled','p-alice',${disabledApp.id},'working_app_oauth','10001','alice','4002','active')
+  `;
+  await usersChanged(h.store);
+  await h.store.changes.changed('external_identities');
+
+  const cov = await getDelegationCoverageForRepositories(h.store, 'p-alice', { consoleOrigin: h.admin });
+  assert.deepEqual(cov.groups.map(g => g.account_id), [activeApp.id]);
+  assert.deepEqual(cov.groups[0].repositories.map(r => r.repository_id), ['401']);
+});

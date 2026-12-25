@@ -147,3 +147,104 @@ test('personal identity resolver maps GitHub <-> Feishu, passes through native G
   const afterClear = await readGitHubTeamMembers(store, '5000', ['core-reviewers']);
   assert.equal(afterClear.size, 0);
 });
+
+test('listGitHubNativeRepoAccesses and resolveGitHubNativeRepoRole filter disabled repos, stale removed installations, and cross-App caches', async t => {
+  const store = await openStore(':memory:', Buffer.alloc(32, 13));
+  t.after(() => store.close());
+
+  const sealed = id => store.secrets.seal({ private_key: 'k' }, `account:${id}`);
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('acc-a','App A','github_app','2001',?,'2026-12-25T00:00:00Z')", sealed('acc-a'));
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('acc-b','App B','github_app','2002',?,'2026-12-25T00:00:00Z')", sealed('acc-b'));
+  await seed(store, "INSERT INTO accounts(id,name,type,credentials,created_at) VALUES('acc-pat','PAT Bot','bot_account',?,'2026-12-25T00:00:00Z')",
+    store.secrets.seal({ token: 'ghp_token' }, 'account:acc-pat'));
+
+  // 1) Enabled active repo on App A (should appear).
+  await seed(store, "INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES('repo-ok','acme/ok','5000','acc-a')");
+  await seed(store, "INSERT INTO policies(repository_id,enabled) VALUES('repo-ok',1)");
+  // 2) Disabled repo on App A (policies.enabled = 0 -> must be excluded).
+  await seed(store, "INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES('repo-disabled','acme/disabled','5000','acc-a')");
+  await seed(store, "INSERT INTO policies(repository_id,enabled) VALUES('repo-disabled',0)");
+  // 3) Repo removed from installation (installation_repositories.present = false with stale collaborator row -> excluded).
+  await seed(store, "INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES('repo-removed','acme/removed','5000','acc-a')");
+  await seed(store, "INSERT INTO policies(repository_id,enabled) VALUES('repo-removed',1)");
+  // 4) Repo switched to App B while only App A's installation has collaborator/owner cache -> excluded until App B covers it.
+  await seed(store, "INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES('repo-switched','acme/switched','5000','acc-b')");
+  await seed(store, "INSERT INTO policies(repository_id,enabled) VALUES('repo-switched',1)");
+  // 5) Repo on App B where user has no collaborator or org-owner role -> excluded.
+  await seed(store, "INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES('repo-noaccess','acme/noaccess','5000','acc-b')");
+  await seed(store, "INSERT INTO policies(repository_id,enabled) VALUES('repo-noaccess',1)");
+  // 6) Enabled repo bound to bot_account PAT (non-github_app): still resolves via active installation cache for unsupported_token_account detection.
+  await seed(store, "INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES('repo-pat','acme/pat','5000','acc-pat')");
+  await seed(store, "INSERT INTO policies(repository_id,enabled) VALUES('repo-pat',1)");
+
+  await store.pg.sql`
+    INSERT INTO github_installations
+      (ref,github_host,app_id,installation_id,account_id,target_id,target_type,target_login,repository_selection,permissions,events,status,completeness,scope_pending,updated_at)
+    VALUES
+      ('inst-a','github.com','2001','901','acc-a','5000','Organization','acme','selected','{}','[]','active','complete',false,now()),
+      ('inst-b','github.com','2002','902','acc-b','5000','Organization','acme','selected','{}','[]','active','complete',false,now())
+  `;
+  await store.pg.sql`
+    INSERT INTO installation_repositories(installation_ref,repository_id,full_name,owner_id,owner_login,private,present,last_success_at)
+    VALUES
+      ('inst-a','repo-ok','acme/ok','5000','acme',false,true,now()),
+      ('inst-a','repo-disabled','acme/disabled','5000','acme',false,true,now()),
+      ('inst-a','repo-removed','acme/removed','5000','acme',false,false,now()),
+      ('inst-a','repo-switched','acme/switched','5000','acme',false,true,now()),
+      ('inst-a','repo-pat','acme/pat','5000','acme',false,true,now()),
+      ('inst-b','repo-noaccess','acme/noaccess','5000','acme',false,true,now())
+  `;
+  await store.pg.sql`
+    INSERT INTO github_repository_collaborators(installation_ref,repository_id,github_user_id,login,role,source)
+    VALUES
+      ('inst-a','repo-ok','10001','alice','maintain','collaborators'),
+      ('inst-a','repo-disabled','10001','alice','admin','collaborators'),
+      ('inst-a','repo-removed','10001','alice','write','collaborators'),
+      ('inst-a','repo-switched','10001','alice','admin','collaborators'),
+      ('inst-a','repo-pat','10001','alice','write','collaborators'),
+      ('inst-b','repo-noaccess','10002','bob','admin','collaborators')
+  `;
+  // Carol is org owner ONLY on inst-a (App A), NOT on inst-b (App B).
+  await store.pg.sql`
+    INSERT INTO github_installation_owners(installation_ref,github_user_id,login)
+    VALUES ('inst-a','10003','carol')
+  `;
+
+  const aliceList = await listGitHubNativeRepoAccesses(store, '10001');
+  assert.deepEqual(aliceList.map(r => [r.repository_id, r.account_id, r.github_role]), [
+    ['repo-ok', 'acc-a', 'maintain'],
+    ['repo-pat', 'acc-pat', 'write'],
+  ]);
+
+  const carolList = await listGitHubNativeRepoAccesses(store, '10003');
+  assert.deepEqual(carolList.map(r => [r.repository_id, r.account_id, r.github_role, r.is_org_owner]), [
+    ['repo-ok', 'acc-a', 'admin', true],
+    ['repo-pat', 'acc-pat', 'admin', true],
+  ]);
+
+  // resolveGitHubNativeRepoRole enforces the exact same boundaries.
+  assert.equal(await resolveGitHubNativeRepoRole(store, 'repo-disabled', '10001'), null);
+  assert.equal((await resolveGitHubNativeRepoRole(store, 'repo-removed', '10001'))?.github_role, 'none');
+  assert.equal((await resolveGitHubNativeRepoRole(store, 'repo-switched', '10001'))?.github_role, 'none');
+  assert.equal((await resolveGitHubNativeRepoRole(store, 'repo-switched', '10003'))?.github_role, 'none');
+  assert.equal((await resolveGitHubNativeRepoRole(store, 'repo-noaccess', '10001'))?.github_role, 'none');
+  assert.equal((await resolveGitHubNativeRepoRole(store, 'repo-ok', '10001'))?.github_role, 'maintain');
+  assert.equal((await resolveGitHubNativeRepoRole(store, 'repo-pat', '10001'))?.github_role, 'write');
+
+  // Once App B's own active installation covers repo-switched with Alice's collaborator cache, it appears under App B.
+  await store.pg.sql`
+    INSERT INTO installation_repositories(installation_ref,repository_id,full_name,owner_id,owner_login,private,present,last_success_at)
+    VALUES ('inst-b','repo-switched','acme/switched','5000','acme',false,true,now())
+  `;
+  await store.pg.sql`
+    INSERT INTO github_repository_collaborators(installation_ref,repository_id,github_user_id,login,role,source)
+    VALUES ('inst-b','repo-switched','10001','alice','write','collaborators')
+  `;
+  const aliceAfterSwitch = await listGitHubNativeRepoAccesses(store, '10001');
+  assert.deepEqual(aliceAfterSwitch.map(r => [r.repository_id, r.account_id, r.github_role]), [
+    ['repo-ok', 'acc-a', 'maintain'],
+    ['repo-pat', 'acc-pat', 'write'],
+    ['repo-switched', 'acc-b', 'write'],
+  ]);
+  assert.equal((await resolveGitHubNativeRepoRole(store, 'repo-switched', '10001'))?.github_role, 'write');
+});

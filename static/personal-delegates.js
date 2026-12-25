@@ -502,17 +502,36 @@ function pdModeChip(mode) {
   return chip;
 }
 
+/** Compact summary shown on a collapsed App row: enabled general capabilities and overridden repositories in `rows`. */
+function pdAppPermissionSummary(rows, accountId) {
+  const targetAccount = String(accountId);
+  let generalEnabled = 0;
+  for (const meta of PD_CAPABILITY_META) {
+    const row = rows.get(pdPermissionKey(targetAccount, '', meta.id));
+    if (row && row.grant_mode !== 'disabled') generalEnabled++;
+  }
+  const overrideRepos = new Set();
+  for (const key of rows.keys()) {
+    const [acc, repositoryId] = key.split('\n');
+    if (acc === targetAccount && repositoryId) overrideRepos.add(repositoryId);
+  }
+  if (!generalEnabled && !overrideRepos.size) return '全部默认关闭';
+  const parts = [generalEnabled ? `通用已开 ${generalEnabled} 项` : '通用默认关闭'];
+  if (overrideRepos.size) parts.push(`${overrideRepos.size} 个单仓覆盖`);
+  return parts.join(' · ');
+}
+
 let pdPermissionLadderSeq = 0;
 
 /**
- * The source permission card. Each working App is one block: its general policy on top, repository overrides indented
- * below (each capability may "inherit" the policy above), and a matrix of the effective mode and its source for every
- * repository. Edits stay in a draft until the save bar sends only the changed rows in one request.
+ * The source permission card. Only authorized, usable working Apps (`state === 'ready'`) are shown, each inside a
+ * collapsible `<details>` block (collapsed by default) with a live summary of its general policy and repository
+ * overrides. Edits stay in a draft scoped to those visible Apps until the save bar sends only the changed rows.
  */
 function pdPermissionCard(groups, permissions, current) {
   const permCard = card('个人 GitHub 源头权限表', 'h2');
   permCard.dataset.testid = 'personal-permissions-card';
-  permCard.append(note('按工作 GitHub App 设置允许以你本人 GitHub 身份执行的操作：先定该 App 的通用策略，再按需给单个仓库覆盖。单仓覆盖里选「继承」的项跟随通用策略；什么都没设的项默认关闭。'));
+  permCard.append(note('按已完成个人授权的工作 GitHub App 设置允许以你本人 GitHub 身份执行的操作：点击对应 App 展开后，先定该 App 的通用策略，再按需给单个仓库覆盖。单仓覆盖里选「继承」的项跟随通用策略；什么都没设的项默认关闭。'));
   const legend = element('ul', '', 'pd-mode-legend');
   for (const [mode, text] of [
     ['disabled', '不能以你的身份执行。'],
@@ -525,16 +544,25 @@ function pdPermissionCard(groups, permissions, current) {
   }
   permCard.append(legend, note('控制台目前没有按这张表代你写 GitHub 的入口。个人合入走你的 GitHub 原生权限，不受项目给 Bot 设定的权限上限限制。'));
 
-  const appGroups = groups.filter(g => g.state !== 'unsupported_token_account');
+  const appGroups = groups.filter(g => g.state === 'ready');
   if (!appGroups.length) {
-    permCard.append(note('绑定 GitHub 并接入至少一个由工作 GitHub App 管理的仓库后，即可在此配置。'));
+    const hasPendingWorkApp = groups.some(g => g.state !== 'unsupported_token_account');
+    permCard.append(note(hasPendingWorkApp
+      ? '当前还没有已完成个人授权的可用工作 App；先在上方完成对应工作 GitHub App 的个人授权后，即可在此配置权限。'
+      : '绑定 GitHub 并接入至少一个由工作 GitHub App 管理的仓库后，即可在此配置。'));
     return permCard;
   }
 
-  let saved = pdPermissionRows(permissions);
+  const visibleAccountIds = new Set(appGroups.map(g => String(g.account_id)));
+  const scopedPermissionRows = entries => pdPermissionRows(
+    (entries || []).filter(e => visibleAccountIds.has(String(e.account_id))),
+  );
+  let saved = scopedPermissionRows(permissions);
   let draft = new Map(saved);
   // Overrides added on the page that have no explicit capability yet (nothing to save until one is set).
   const added = new Map();
+  // Preserve which App <details> blocks the user has expanded across re-renders (add/remove override, save, discard).
+  const expandedApps = new Set();
   let refreshers = [];
   const body = element('div', '', 'pd-perm-apps');
 
@@ -559,7 +587,7 @@ function pdPermissionCard(groups, permissions, current) {
       await api('/api/me/github-permissions', 'PUT', { permissions: changes });
       const refreshed = await api('/api/me/github-permissions');
       if (!current()) return;
-      saved = pdPermissionRows(refreshed.permissions);
+      saved = scopedPermissionRows(refreshed.permissions);
       draft = new Map(saved);
       added.clear();
       renderBody();
@@ -649,13 +677,30 @@ function pdPermissionCard(groups, permissions, current) {
     const accountId = String(group.account_id);
     const repos = group.repositories || [];
     const repoName = id => repos.find(r => String(r.repository_id) === id)?.full_name || `仓库 #${id}（当前无访问权限）`;
-    const box = element('section', '', 'pd-perm-app');
+    const box = element('details', '', 'pd-perm-app');
     box.dataset.testid = `perm-app-${accountId}`;
+    box.open = expandedApps.has(accountId);
+    box.addEventListener('toggle', () => {
+      if (box.open) expandedApps.add(accountId);
+      else expandedApps.delete(accountId);
+    });
     const state = PD_COVERAGE_STATES[group.state] || { label: String(group.state), badge: 'pd-badge' };
-    const head = element('div', '', 'pd-badges');
-    head.append(element('h3', group.account_name || accountId), pdBadge(state.label, state.badge), pdBadge(`${repos.length} 个仓库`));
-    box.append(head);
-    if (group.state !== 'ready') box.append(note('完成上方该 App 的个人授权后，这里的设置才会用到。可以先配好。'));
+    const summary = element('summary', '', 'pd-perm-app-summary');
+    summary.dataset.testid = `perm-app-summary-${accountId}`;
+    const summaryMain = element('span', '', 'pd-perm-app-summary-main');
+    summaryMain.append(
+      element('span', group.account_name || accountId, 'pd-perm-app-title'),
+      pdBadge(state.label, state.badge),
+      pdBadge(`${repos.length} 个仓库`),
+    );
+    const digest = element('span', '', 'pd-perm-app-digest');
+    digest.dataset.testid = `perm-app-digest-${accountId}`;
+    summary.append(summaryMain, digest);
+    refreshers.push(() => {
+      digest.textContent = pdAppPermissionSummary(draft, accountId);
+    });
+
+    const content = element('div', '', 'pd-perm-app-body');
 
     const general = element('div', '', 'pd-perm-level');
     general.dataset.testid = `perm-general-${accountId}`;
@@ -747,7 +792,8 @@ function pdPermissionCard(groups, permissions, current) {
     scroll.append(table);
     matrix.append(scroll);
 
-    box.append(general, overrides, matrix);
+    content.append(general, overrides, matrix);
+    box.append(summary, content);
     return box;
   };
 
