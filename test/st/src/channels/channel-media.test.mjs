@@ -269,7 +269,10 @@ test('unsupported binary/images and limits return explicit tool outcomes without
 });
 
 test('a legacy pending send retains its original interactive payload and UUID; historical metadata is materialized without a download',async t=>{
-  const f=await channelFixture(t),chat=await privateChat(f);clearInterval(f.service.timer);
+  const f=await channelFixture(t),chat=await privateChat(f);
+  // A tick that started before clearInterval would make the manual tick return early.
+  clearInterval(f.service.timer);
+  await until(()=>!f.service.busy);
   const event=f.service.adapter(f.service.connector(f.id)).normalize(fileEvent('file_historical'));await f.service.ledger.accept(event);
   await seed(f.h.store, 'DELETE FROM channel_resources WHERE chat_id=?',chat.id);
   const local=(await f.service.ledger.query(chat.id,{message_id:event.message_id}));
