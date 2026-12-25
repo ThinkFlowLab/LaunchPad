@@ -30,6 +30,18 @@ async function until(read){
   assert.fail('Timed out waiting for repository mailbox');
 }
 
+// rename can publish the request before its promise resolves. The first reply read
+// proves that the caller has already computed its deadline against the mocked Date.
+function observeReplyReads(t,dir){
+  const reads=t.mock.method(fsPromises,'readFile');
+  syncBuiltinESMExports();
+  t.after(()=>{reads.mock.restore();syncBuiltinESMExports();});
+  return id=>{
+    const path=join(dir,`${id}.json`);
+    return until(()=>reads.mock.calls.some(call=>call.arguments[0]===path));
+  };
+}
+
 test('concurrent repository calls write distinct request files and complete out of order in parallel',async t=>{
   const f=await fixture(t),calls=[['github_read',{path:'/issues/42'}],['github_search',{query:'dependency'}],['read_job_log',{job_id:1}]];
   const pending=calls.map(([name,args])=>f.tool(name,args));
@@ -52,14 +64,17 @@ test('concurrent repository calls write distinct request files and complete out 
 
 test('a 120-second timeout removes only the expired request, cleans partial data and rejects late replies',async t=>{
   const f=await fixture(t);t.mock.timers.enable({apis:['Date'],now:1000});
-  const first=f.tool('github_read',{path:'/issues'});
+  const waitForPoll=observeReplyReads(t,join(f.dir,'tool-replies'));
+  const first=f.tool('github_read',{path:'/issues'},t.signal);
   const [expired]=await until(async()=>{const list=await f.requests();return list.length===1&&list;});
+  await waitForPoll(expired.id);
   await f.deliver(expired.id,{partial:true},false);
   t.mock.timers.tick(60000);
-  const second=f.tool('github_search',{query:'dependency'});
+  const second=f.tool('github_search',{query:'dependency'},t.signal);
   const both=await until(async()=>{const list=await f.requests();return list.length===2&&list;});
   const current=both.find(item=>item.id!==expired.id);
-  // The first call's deadline is fixed when it became visible; advancing to 120s expires only the first call.
+  await waitForPoll(current.id);
+  // Both deadlines are fixed, 60 seconds apart. Only the first call expires.
   t.mock.timers.tick(60000);
   assert.deepEqual(await first,{error:'repository_tool_timeout'});
   await assert.rejects(f.deliver(expired.id,{late:true}),/agent_request_changed/);
@@ -145,11 +160,14 @@ test('token cancellations return promptly and leave concurrent and subsequent ex
 
 test('a timed-out token exchange only removes its own request file',async t=>{
   const f=await fixture(t),exchange=createTokenExchange(f.dir);t.mock.timers.enable({apis:['Date'],now:1000});
-  const pending=exchange();
+  const waitForPoll=observeReplyReads(t,join(f.dir,'token-replies'));
+  const pending=exchange(t.signal);
   const [first]=await until(async()=>{const list=await f.tokenRequests();return list.length===1&&list;});
+  await waitForPoll(first.id);
   const otherId='b'.repeat(48),other={id:otherId};
   await fsPromises.writeFile(join(f.dir,'token-requests',`${otherId}.json`),JSON.stringify(other));
   t.mock.timers.tick(120000);assert.deepEqual(await pending,{error:'github_read_token_timeout'});
-  assert.equal(first.id!==otherId,true);
+  assert.notEqual(first.id,otherId);
+  assert.deepEqual(await readdir(join(f.dir,'token-requests')),[`${otherId}.json`]);
   assert.deepEqual(JSON.parse(await readFile(join(f.dir,'token-requests',`${otherId}.json`),'utf8')),other);
 });
