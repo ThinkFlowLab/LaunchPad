@@ -148,7 +148,7 @@ test('personal identity resolver maps GitHub <-> Feishu, passes through native G
   assert.equal(afterClear.size, 0);
 });
 
-test('listGitHubNativeRepoAccesses and resolveGitHubNativeRepoRole filter disabled repos, stale removed installations, and cross-App caches', async t => {
+test('listGitHubNativeRepoAccesses, resolveGitHubNativeRepoRole, and resolveCodeownersForPullRequest filter disabled repos, stale removed installations, and cross-App caches', async t => {
   const store = await openStore(':memory:', Buffer.alloc(32, 13));
   t.after(() => store.close());
 
@@ -157,6 +157,14 @@ test('listGitHubNativeRepoAccesses and resolveGitHubNativeRepoRole filter disabl
   await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('acc-b','App B','github_app','2002',?,'2026-12-25T00:00:00Z')", sealed('acc-b'));
   await seed(store, "INSERT INTO accounts(id,name,type,credentials,created_at) VALUES('acc-pat','PAT Bot','bot_account',?,'2026-12-25T00:00:00Z')",
     store.secrets.seal({ token: 'ghp_token' }, 'account:acc-pat'));
+
+  await createUser(store.pg.sql, { id: 'p-alice', username: 'alice', passwordHash: '!x', role: 'project_admin' });
+  await createUser(store.pg.sql, { id: 'p-carol', username: 'carol', passwordHash: '!x', role: 'project_admin' });
+  await store.pg.sql`INSERT INTO external_identities(id,principal_id,provider,host,connector,external_tenant,external_actor,display_name,status,verified_at,credentials) VALUES
+    ('id-gh-alice','p-alice','github','github.com','','','10001','alice','active',now(),'sealed'),
+    ('id-gh-carol','p-carol','github','github.com','','','10003','carol','active',now(),'sealed')`;
+  await usersChanged(store);
+  await store.changes.changed('external_identities');
 
   // 1) Enabled active repo on App A (should appear).
   await seed(store, "INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES('repo-ok','acme/ok','5000','acc-a')");
@@ -231,7 +239,25 @@ test('listGitHubNativeRepoAccesses and resolveGitHubNativeRepoRole filter disabl
   assert.equal((await resolveGitHubNativeRepoRole(store, 'repo-ok', '10001'))?.github_role, 'maintain');
   assert.equal((await resolveGitHubNativeRepoRole(store, 'repo-pat', '10001'))?.github_role, 'write');
 
-  // Once App B's own active installation covers repo-switched with Alice's collaborator cache, it appears under App B.
+  // resolveCodeownersForPullRequest also rejects stale removed-installation and cross-App caches.
+  const coRemoved = await resolveCodeownersForPullRequest(store, 'repo-removed', '* @alice @carol\n', ['src/a.ts']);
+  assert.deepEqual(
+    coRemoved.people.map(p => [p.github_login, p.github_role, p.is_org_owner]),
+    [['alice', 'none', false], ['carol', 'none', false]],
+  );
+  const coSwitchedBefore = await resolveCodeownersForPullRequest(store, 'repo-switched', '* @alice @carol\n', ['src/a.ts']);
+  assert.deepEqual(
+    coSwitchedBefore.people.map(p => [p.github_login, p.github_role, p.is_org_owner]),
+    [['alice', 'none', false], ['carol', 'none', false]],
+  );
+  const coPat = await resolveCodeownersForPullRequest(store, 'repo-pat', '* @alice @carol\n', ['src/a.ts']);
+  assert.deepEqual(
+    coPat.people.map(p => [p.github_login, p.github_role, p.is_org_owner]),
+    [['alice', 'write', false], ['carol', 'admin', true]],
+  );
+
+  // Once App B's own active installation covers repo-switched with Alice's collaborator and Carol's org-owner cache,
+  // both list/role APIs and CODEOWNERS enrichment reflect App B's roles.
   await store.pg.sql`
     INSERT INTO installation_repositories(installation_ref,repository_id,full_name,owner_id,owner_login,private,present,last_success_at)
     VALUES ('inst-b','repo-switched','acme/switched','5000','acme',false,true,now())
@@ -240,6 +266,10 @@ test('listGitHubNativeRepoAccesses and resolveGitHubNativeRepoRole filter disabl
     INSERT INTO github_repository_collaborators(installation_ref,repository_id,github_user_id,login,role,source)
     VALUES ('inst-b','repo-switched','10001','alice','write','collaborators')
   `;
+  await store.pg.sql`
+    INSERT INTO github_installation_owners(installation_ref,github_user_id,login)
+    VALUES ('inst-b','10003','carol')
+  `;
   const aliceAfterSwitch = await listGitHubNativeRepoAccesses(store, '10001');
   assert.deepEqual(aliceAfterSwitch.map(r => [r.repository_id, r.account_id, r.github_role]), [
     ['repo-ok', 'acc-a', 'maintain'],
@@ -247,4 +277,9 @@ test('listGitHubNativeRepoAccesses and resolveGitHubNativeRepoRole filter disabl
     ['repo-switched', 'acc-b', 'write'],
   ]);
   assert.equal((await resolveGitHubNativeRepoRole(store, 'repo-switched', '10001'))?.github_role, 'write');
+  const coSwitchedAfter = await resolveCodeownersForPullRequest(store, 'repo-switched', '* @alice @carol\n', ['src/a.ts']);
+  assert.deepEqual(
+    coSwitchedAfter.people.map(p => [p.github_login, p.github_role, p.is_org_owner]),
+    [['alice', 'write', false], ['carol', 'admin', true]],
+  );
 });
