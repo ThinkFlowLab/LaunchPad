@@ -3,6 +3,23 @@
 // A message kept by a safe shutdown (#1463) is paused mid-turn or queued before it started; both continue after the update.
 const updating = state => ['paused', 'queued'].includes(state);
 const unfinished = state => ['pending', 'running'].includes(state) || updating(state);
+// #56: why a personal-executor turn failed, in words, with the page that fixes it. Codes the platform keeps adding
+// render through the generic error copy; this stays a lookup of exactly the codes the routing can settle a turn with.
+function personalExecutorErrorCopy(code) {
+  const copy = {
+    personal_executor_offline: '个人本机执行器不在线。启动本机的 launchpad-personal-executor（run 命令）后重发，或改回平台助手。',
+    personal_executor_unavailable: '个人本机执行器不可用（设备可能已撤销或停用）。检查配对状态，或改回平台助手。',
+    executor_busy: '个人本机执行器正在执行上一条消息，同一设备一次只执行一个回合。等它完成后再发送。',
+    personal_executor_reconnected: '本机执行器重新连接，这条消息的回合被新会话取代。请重发一次。',
+    personal_executor_lease_lost: '本机执行器与这条回合的连接中断了。请重发一次。',
+    personal_authorization_changed: '你的授权在回合执行期间发生了变化，回合已停止。请重发一次。',
+  }[code];
+  if (!copy) return null;
+  const head = element('span', copy);
+  const link = element('a', '设置');
+  link.href = '#/identity/assistant';
+  return { head, link };
+}
 async function renderManagement(panel, projectId = null, onActivity = () => {}, { signal } = {}) {
   const endpoint = '/api/management', user = me.id, requestedProject = projectId || consoleScope();
   const directory = await api(endpoint + '/query', 'POST', { operation: 'list_projects', target: requestedProject ? { project_id: requestedProject } : {}, arguments: { limit: 100 } }, { signal });
@@ -27,6 +44,22 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
   fresh.setAttribute('aria-label', '新建会话');
   const scopeLabel = element('strong', scopeName(scope), 'management-scope-name'); scopeLabel.dataset.scope = scope;
   const scopeBox = element('div', '', 'management-scope'); scopeBox.append(element('span', '当前范围', 'muted'), scopeLabel);
+  // #56: a scope-box line that says whose engine answers: the owner's own machine or the platform assistant.
+  const executorLabel = element('p', '', 'muted management-executor-note');
+  scopeBox.append(executorLabel);
+  const syncExecutorNote = () => {
+    api('/api/personal-assistant').then(data => {
+      const preference = data?.preference, device = (data?.devices || []).find(d => d.id === preference?.executor_id);
+      if (!panel.isConnected || me?.id !== user) return;
+      if (preference?.mode === 'personal_executor' && device) {
+        const online = Date.now() - Date.parse(device.last_seen_at || '') < 45_000;
+        executorLabel.replaceChildren('执行方式：个人本机执行器', ' · ', element('span', online ? '在线' : '离线', online ? 'status status-success' : 'status status-warning'));
+        const settings = element('a', '设置'); settings.href = '#/identity/assistant';
+        executorLabel.append(' · ', settings);
+      } else executorLabel.replaceChildren('执行方式：平台助手');
+    }).catch(() => { executorLabel.replaceChildren(); });
+  };
+  syncExecutorNote();
   const conversations = document.createElement('ul'); conversations.className = 'management-conversation-list'; conversations.setAttribute('aria-label', '持久会话');
   // #56: Feishu conversations are an entry of their own in the console sidebar and the phone account menu, so this panel
   // no longer carries a second way to them.
@@ -1008,7 +1041,15 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
     } else if (row.type === 'error' || row.type === 'stopped') {
       finishTurn(currentTurn, row.type === 'error' ? 'failed' : 'stopped', row.created_at);
       if (!currentTurn.notice) {
-        currentTurn.notice = element('p', row.type === 'stopped' ? '已停止后续处理。已提交的操作仍保留结果，请在执行进展中核对。' : data.notice ? '这次处理未完成：' + data.notice : data.detail ? '这次处理未完成：' + data.detail + '（' + data.error + '）' : '这次处理未完成：' + data.error + '。可以检查管理助手的模型与权限配置后继续。', 'management-run-notice');
+        // #56: a personal-executor failure names its own fix: what to start or change, and the settings page for it.
+        const personalCopy = personalExecutorErrorCopy(data.error);
+        if (row.type === 'error' && personalCopy) {
+          currentTurn.notice = element('p', '', 'management-run-notice');
+          currentTurn.notice.append(personalCopy.head, ' ', personalCopy.link);
+          if (data.notice) currentTurn.notice.append(element('span', '（' + data.notice + '）'));
+        } else {
+          currentTurn.notice = element('p', row.type === 'stopped' ? '已停止后续处理。已提交的操作仍保留结果，请在执行进展中核对。' : data.notice ? '这次处理未完成：' + data.notice : data.detail ? '这次处理未完成：' + data.detail + '（' + data.error + '）' : '这次处理未完成：' + data.error + '。可以检查管理助手的模型与权限配置后继续。', 'management-run-notice');
+        }
         replies.append(currentTurn.notice);
       }
       if (!historical) {

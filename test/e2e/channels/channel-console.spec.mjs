@@ -423,12 +423,12 @@ test('个人设置仅列出纯个人项，系统设置按能力过滤可见分�
     await expect(nav).toBeVisible();
     await expect(nav.locator('p')).toHaveCount(0);
     await expect(nav.locator(':scope > :not(a)')).toHaveCount(0);
-    await expect(nav.getByRole('link')).toHaveText(['身份与权限', '我的 Skill', '个人代理与授权', '个人画像', '我的飞书', '个人助手记忆', 'Agent API 与令牌']);
+    await expect(nav.getByRole('link')).toHaveText(['身份与权限', '我的 Skill', '个人代理与授权', '个人画像', '我的飞书', '个人助手记忆', 'Agent API 与令牌', '个人本机执行器']);
     await page.setViewportSize({ width: 390, height: 844 }); await page.goto(h.admin + '/#/identity');
     await expect(page.locator('#console-secondary-nav')).toBeHidden();
     const sectionPicker = page.locator('#console-section');
     await expect(sectionPicker).toBeVisible(); await expect(sectionPicker).toHaveAccessibleName('当前页面');
-    await expect(sectionPicker.locator('option')).toHaveText(['身份与权限', '我的 Skill', '个人代理与授权', '个人画像', '我的飞书', '个人助手记忆', 'Agent API 与令牌']);
+    await expect(sectionPicker.locator('option')).toHaveText(['身份与权限', '我的 Skill', '个人代理与授权', '个人画像', '我的飞书', '个人助手记忆', 'Agent API 与令牌', '个人本机执行器']);
     await expect(sectionPicker.locator('optgroup')).toHaveCount(0);
     await expect(sectionPicker).not.toContainText('个人设置');
     await page.setViewportSize({ width: 1440, height: 900 }); await page.goto(h.admin + '/#/identity');

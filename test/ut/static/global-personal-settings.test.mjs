@@ -227,6 +227,7 @@ test('Personal Settings keeps only pure personal items for every role and moves 
         ['我的飞书', '#/identity/feishu'],
         ['个人助手记忆', '#/identity/memory'],
         ['Agent API 与令牌', '#/identity/agent-tokens'],
+        ['个人本机执行器', '#/identity/assistant'],
       ],
       role,
     );

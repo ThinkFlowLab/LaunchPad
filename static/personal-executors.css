@@ -1,0 +1,15 @@
+/* Personal local executor page styles (#/identity/assistant) — references shared shell.css tokens only. */
+.personal-executor-form { display: grid; gap: var(--space-3); max-width: 640px; }
+.personal-executor-form label { display: grid; gap: var(--space-1); padding: var(--space-3) var(--space-4); border: 1px solid var(--color-border); border-radius: var(--radius-3); background: var(--color-surface); }
+.personal-executor-form label:has(input:checked) { border-color: var(--color-brand); background: var(--color-brand-weak); }
+.personal-executor-form label input { width: auto; min-width: 0; margin: 0; }
+.personal-executor-form label p { margin: 0; }
+.personal-executor-device-row { display: grid; grid-template-columns: auto minmax(240px, 1fr); gap: var(--space-3); align-items: center; }
+.personal-executor-device-row select { padding: var(--space-2) var(--space-3); border: 1px solid var(--color-border); border-radius: var(--radius-control); background: var(--color-surface); color: var(--color-text); }
+.personal-executor-row { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-4); border: 1px solid var(--color-border); border-radius: var(--radius-3); padding: var(--space-4); background: var(--color-surface); margin-top: var(--space-3); }
+.personal-executor-row-info { flex: 1 1 auto; min-width: 0; display: grid; gap: var(--space-1); justify-items: start; }
+.personal-executor-row-info p { margin: 0; }
+@media (max-width: 720px) {
+  .personal-executor-device-row { grid-template-columns: 1fr; }
+  .personal-executor-row { flex-direction: column; }
+}

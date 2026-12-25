@@ -256,6 +256,15 @@ async function renderIdentity() {
     }
     return;
   }
+  if (/^#\/identity\/assistant(?:$|\?|\/)/.test(location.hash)) {
+    $('count').textContent = '';
+    if (typeof renderPersonalExecutorsPage === 'function') {
+      await renderPersonalExecutorsPage(panel, current);
+    } else {
+      panel.replaceChildren(consoleState('个人本机执行器暂不可用', '当前环境未加载执行器组件。'));
+    }
+    return;
+  }
   if (/^#\/identity\/memory(?:$|\?|\/)/.test(location.hash)) {
     $('count').textContent = '';
     const personalMemorySlot = element('div', '', 'identity-personal-memory mc-personal-stack');

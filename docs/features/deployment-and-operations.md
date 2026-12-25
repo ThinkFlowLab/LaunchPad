@@ -264,6 +264,21 @@ BOT_NODE_LABELS=region=cn-east,arch=amd64 \
 - **一键后台启动、日志与生命周期管理**：在「系统设置 → 计算节点与 SSH → SSH 远程主机」填写中转名称、要连接的机器（本机或局域网其他机器）、运行方式（后台持续运行 / 前台调试）与日志路径后点击「生成完整运行命令」（或在「计算节点」重签令牌），控制台自动生成对应平台的完整下载校验与运行命令。命令默认将二进制原子安装至 `~/.bot-ssh-relay/bot-ssh-relay`（Windows 按节点隔离为 `$HOME\.bot-ssh-relay\nodes\<node-id>\bot-ssh-relay.exe`，避免同机多中转并存时可执行文件占用冲突）、核对 SHA-256 摘要（优先校验控制面固定哈希，未内置时拉取 `/relay/checksums.txt`）、通过 `BOT_NODE_PAIRING_TOKEN` 环境变量传入一次性令牌（读取后立即清出进程环境，不进入 `argv` 或落盘），并调用 `bot-ssh-relay start` 在后台脱离终端持续守护运行。客户端原生支持子命令：`start`（后台守护，先同步完成首次配对并将 `allow_targets`/`allow_cidrs`/`no_default_loopback`/`log_file` 持久化到按节点隔离的 `state.json`，再拉起脱离终端的子进程写入自动 10 MiB 轮转的私密日志文件）、`stop`（优雅停止后台进程并清理 PID 文件）、`restart`（停止并按持久化配置原地重启，无需重复传递白名单参数；同控制面重签配对令牌或离线重连省略白名单/日志参数时同样保留 `state.json` 中已持久化的转发策略与自定义日志路径，且有状态重连时 `state.json` 优先于继承的 `BOT_CENTER_URL`/`BOT_RELAY_*` 环境变量；如需变更或恢复默认策略，可通过 `--add-allow-target`、`--clear-allow-targets`、`--clear-allow-cidrs`、`--no-default-loopback=false`、`--default-log-file` 显式应用或重置）、`status`（输出运行态、PID、节点与日志路径）、`logs`（默认按 `state.json` 持久化日志路径输出最近日志）与 `run`（前台调试运行，兼容旧版直接传参调用；其策略参数仅作用于当前前台会话、不写入 `state.json`，如需持久化变更请使用 `start` / `restart`）。客户端主动向控制面发起出站 WebSocket（`/cluster/nodes/ws`，`webhook` 入口网关按严格路径白名单透传 `Upgrade: websocket`），自动遵循标准 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` 环境变量。
 - **最小权限边界**：中转节点以 `driver = 'relay'` 注册，不参与项目电脑或助手电脑调度，且服务端与客户端双向拒绝所有容器 RPC、文件同步、模型代理与操作派发请求；客户端默认白名单仅允许拨号本机回环 SSH（`127.0.0.1:22`、`[::1]:22`、`localhost:22`），如需转发到同局域网其他设备，显式附加 `--allow-target <host:port>` 或 `--allow-cidr <cidr>:<port>`（可用 `--no-default-loopback` 关闭默认回环规则）。节点被撤销后立即断开并退出（退出码 `3`），不无限重试。
 
+### 个人本机执行器配套进程（`launchpad-personal-executor`）
+
+使用「个人本机执行器」（见 [管理助手、飞书应用机器人与群聊助手](assistants-and-channels.md)）时，用户在自己电脑上运行一个零 npm 依赖（Node ≥ 18）的单文件配套进程，把 Web 控制台管理助手回合交给本机已登录的 Codex / Claude Code CLI 执行：
+
+- **获取与运行**：从仓库复制 `companion/launchpad-personal-executor.mjs` 单文件即可，无需安装依赖。先在控制台「个人设置 → 个人本机执行器」（`#/identity/assistant`）新增设备获得一次性配对码，然后：
+
+  ```sh
+  node launchpad-personal-executor.mjs pair --server https://<控制台地址> --token <配对码> --harness codex   # 或 claude_code
+  node launchpad-personal-executor.mjs run
+  ```
+
+  `pair` 消费一次性配对码（10 分钟内有效）并把设备令牌以仅本用户可读的权限（0600）写入 `~/.launchpad-personal-executor.json`；`run` 长轮询领取回合、在本机运行 CLI 并流式回传（v1 回合只把消息文本交给本机 CLI 作答，不调用平台工具）；`unpair` 删除本地令牌（同时应在控制台撤销该设备）。
+- **本机前置**：`codex` 或 `claude` CLI 已安装且已登录（`run` 启动时检查，未安装/未登录的回合以 `cli_not_found` / `cli_login_required` 明确失败）；可访问控制台地址的出站 HTTPS。配套进程不持有 GitHub 写凭据或模型密钥，设备令牌等同登录凭据，泄露时在控制台撤销设备即可作废。
+- **服务器侧无需新增配置**：设备端点内置于控制面（`/personal-executors/*`，仅设备 Bearer 令牌认证），无新增环境变量、端口或 Compose 服务。设备离线超过 45 秒即判定不可用：路由到它的 Web 控制台消息以 `personal_executor_offline` 明确失败，不会回退到平台模型。
+
 ### 标签发版与自动化部署（`release.yml`）
 
 只有 Nightly 在 `main` 上运行过的提交才有镜像：定时运行时 `main` 的最新提交，或在 `main` 上手动运行 Nightly 时的最新提交（Nightly 运行记录里能看到它构建的提交）。在这样的提交上推送 `v*` 标签（如 `git tag v1.2.0 <提交> && git push origin v1.2.0`）；要发布更新的提交，先在 Actions 页对 `main` 手动运行 Nightly，等镜像发布后再打标签。[`.github/workflows/release.yml`](../../.github/workflows/release.yml) 会依次完成：

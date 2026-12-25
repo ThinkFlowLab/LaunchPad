@@ -20,12 +20,13 @@ async function desktopFrame(page, height = 900) {
     expect(page.locator('#console-sidebar-meta #locale-switch')).toHaveCount(0),
     expect(page.locator('#console-sidebar #identity')).toBeVisible(),
     expect(page.locator('#console-sidebar .console-settings-nav [data-console-nav=agent-tokens]')).toBeVisible(),
+    expect(page.locator('#console-sidebar .console-settings-nav [data-console-nav=assistant-executor]')).toBeVisible(),
     expect(page.locator('#console-sidebar .console-settings-nav [data-console-nav=preferences]')).toBeVisible(),
     expect(page.locator('#console-sidebar #identity [data-console-nav]')).toHaveCount(0),
     expect(page.locator('#console-sidebar #logout')).toBeVisible(),
   ]);
   // Read the whole frame from one layout on each route, including the scroll boundary.
-  const { sidebar, agentTokens, prefs, settings, main, header, fits } = await page.evaluate(() => {
+  const { sidebar, agentTokens, assistant, prefs, settings, main, header, fits } = await page.evaluate(() => {
     function box(selector) {
       const nodes = document.querySelectorAll(selector);
       if (nodes.length !== 1) throw new Error(`Expected one ${selector}, found ${nodes.length}`);
@@ -34,6 +35,7 @@ async function desktopFrame(page, height = 900) {
     return {
       sidebar: box('#console-sidebar'),
       agentTokens: box('#console-sidebar .console-settings-nav [data-console-nav=agent-tokens]'),
+      assistant: box('#console-sidebar .console-settings-nav [data-console-nav=assistant-executor]'),
       prefs: box('#console-sidebar .console-settings-nav [data-console-nav=preferences]'),
       settings: box('#console-sidebar .console-settings-nav [data-console-nav=settings]'),
       main: box('#main-content'),
@@ -43,12 +45,20 @@ async function desktopFrame(page, height = 900) {
   });
   expect(sidebar.y).toBe(0);
   expect(Math.round(sidebar.height)).toBe(height);
-  // Agent API 与 Skill is permanently pinned directly above 个人设置, which sits directly above 系统设置, with matching column and row size.
+  // Agent API 与 Skill is permanently pinned, 个人本机执行器 sits directly below it, then 个人设置, then 系统设置, with matching column and row size.
+  expect(Math.abs(agentTokens.x - assistant.x)).toBeLessThanOrEqual(1);
+  expect(Math.abs(agentTokens.width - assistant.width)).toBeLessThanOrEqual(1);
+  expect(Math.abs(agentTokens.height - assistant.height)).toBeLessThanOrEqual(1);
+  expect(assistant.y - (agentTokens.y + agentTokens.height)).toBeGreaterThanOrEqual(0);
+  expect(assistant.y - (agentTokens.y + agentTokens.height)).toBeLessThanOrEqual(2);
+  expect(Math.abs(assistant.x - prefs.x)).toBeLessThanOrEqual(1);
+  expect(Math.abs(assistant.width - prefs.width)).toBeLessThanOrEqual(1);
+  expect(Math.abs(assistant.height - prefs.height)).toBeLessThanOrEqual(1);
+  expect(prefs.y - (assistant.y + assistant.height)).toBeGreaterThanOrEqual(0);
+  expect(prefs.y - (assistant.y + assistant.height)).toBeLessThanOrEqual(2);
   expect(Math.abs(agentTokens.x - prefs.x)).toBeLessThanOrEqual(1);
   expect(Math.abs(agentTokens.width - prefs.width)).toBeLessThanOrEqual(1);
   expect(Math.abs(agentTokens.height - prefs.height)).toBeLessThanOrEqual(1);
-  expect(prefs.y - (agentTokens.y + agentTokens.height)).toBeGreaterThanOrEqual(0);
-  expect(prefs.y - (agentTokens.y + agentTokens.height)).toBeLessThanOrEqual(2);
   expect(Math.abs(prefs.x - settings.x)).toBeLessThanOrEqual(1);
   expect(Math.abs(prefs.width - settings.width)).toBeLessThanOrEqual(1);
   expect(Math.abs(prefs.height - settings.height)).toBeLessThanOrEqual(1);

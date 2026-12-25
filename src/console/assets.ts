@@ -9,6 +9,8 @@ export const consoleAssets: Record<string, [string, string]> = {
   '/org-github-apps.js': ['org-github-apps.js', 'text/javascript'],
   '/identity.js': ['identity.js', 'text/javascript'],
   '/agent-tokens.js': ['agent-tokens.js', 'text/javascript'],
+  '/personal-executors.js': ['personal-executors.js', 'text/javascript'],
+  '/personal-executors.css': ['personal-executors.css', 'text/css'],
   '/profile.js': ['profile.js', 'text/javascript'],
   '/agent-tokens.css': ['agent-tokens.css', 'text/css'],
   '/personal-delegates.js': ['personal-delegates.js', 'text/javascript'],

@@ -65,6 +65,13 @@ export const conversationPurgeManifest: readonly PurgeStep[] = [
   { table: 'management_messages', run: async (store, { conversation_id }) => {
     await store.pg.sql`DELETE FROM management_messages WHERE conversation_id=${conversation_id}`;
   } },
+  { table: 'personal_executor_tool_calls', run: async (store, { messages }) => {
+    if (messages.length) await store.pg.sql`DELETE FROM personal_executor_tool_calls WHERE turn_id IN (SELECT id FROM personal_executor_turns WHERE management_message_id=ANY(${messages}::text[]))`;
+  } },
+  { table: 'personal_executor_turns', run: async (store, { messages }) => {
+    // A turn the owner's own machine still holds finds no message behind it; the lease sweeper settles the turn row.
+    if (messages.length) await store.pg.sql`DELETE FROM personal_executor_turns WHERE management_message_id=ANY(${messages}::text[])`;
+  } },
   { table: 'service_harness_events', run: async (store, { messages }) => {
     if (!messages.length) return;
     await store.pg.sql`DELETE FROM service_harness_events WHERE session_id IN (

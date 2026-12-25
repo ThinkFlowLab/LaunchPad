@@ -27,7 +27,7 @@ for(const role of ['super','member']) test(`${role}: sidebar, phone destinations
         if(scope==='101') await expect(page.locator('#console-sidebar .ai-toggle')).toHaveText('AI 团队');
         expect(await page.locator('.console-primary-nav a').evaluateAll(nodes=>nodes.map(n=>n.getAttribute('href')))).toEqual([...entries.map(([key])=>scope==='all'?'#/'+key:'#/projects/101/'+key),'#/conversations']);
         // High-frequency shortcut Agent API 与 Skill stays permanently pinned above 个人设置 and 系统设置 in every scope.
-        await expect(page.locator('.console-settings-nav a')).toHaveText(['Agent API 与 Skill','个人设置','系统设置']);
+        await expect(page.locator('.console-settings-nav a')).toHaveText(['Agent API 与 Skill','个人本机执行器','个人设置','系统设置']);
         await expect(page.locator('#console-sidebar [data-console-nav=agent-tokens]')).toHaveCount(1);
         await expect(page.locator('#console-sidebar [data-console-nav=preferences]')).toHaveCount(1);
         await expect(page.locator('#tabs [aria-current=page]')).toHaveText(scope==='all'?'项目':'项目总览');
@@ -95,10 +95,10 @@ for(const role of ['super','member']) test(`${role}: sidebar, phone destinations
     await selectLocale(page, 'English');
     await expect(page.locator('#console-sidebar .ai-toggle')).toHaveText('AI team');
     await expect(page.locator('.console-primary-nav a')).toHaveText(['Project overview','My decisions','In progress','History','Bot roles','Management assistant','Releases','Project knowledge','Usage & costs','Project settings','Feishu conversations']);
-    await expect(page.locator('.console-settings-nav')).toHaveAccessibleName('Settings and administration');await expect(page.locator('.console-settings-nav a')).toHaveText(['Agent API & Skill','Personal settings','System settings']);
+    await expect(page.locator('.console-settings-nav')).toHaveAccessibleName('Settings and administration');await expect(page.locator('.console-settings-nav a')).toHaveText(['Agent API & Skill','Personal executor','Personal settings','System settings']);
     await selectLocale(page, '中文');
     await expect(page.locator('.console-primary-nav a').first()).toHaveText('项目总览');
-    await expect(page.locator('.console-settings-nav')).toHaveAccessibleName('设置与管理');await expect(page.locator('.console-settings-nav a')).toHaveText(['Agent API 与 Skill','个人设置','系统设置']);
+    await expect(page.locator('.console-settings-nav')).toHaveAccessibleName('设置与管理');await expect(page.locator('.console-settings-nav a')).toHaveText(['Agent API 与 Skill','个人本机执行器','个人设置','系统设置']);
     expect(errors).toEqual([]);
   }finally{await h.stop();}
 });

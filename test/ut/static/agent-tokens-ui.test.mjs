@@ -332,10 +332,11 @@ test('Agent API & Skill stays permanently pinned in the desktop sidebar footer a
         pinned.map(({ key, caption, href }) => ({ key, caption, href })),
         [
           { key: 'agent-tokens', caption: 'Agent API 与 Skill', href: '#/identity/agent-tokens' },
+          { key: 'assistant-executor', caption: '个人本机执行器', href: '#/identity/assistant' },
           { key: 'preferences', caption: '个人设置', href: '#/identity' },
           { key: 'settings', caption: '系统设置', href: '#/settings/access' },
         ],
-        `${role} / ${scopeLabel} keeps Agent API 与 Skill permanently pinned above 个人设置 and 系统设置`,
+        `${role} / ${scopeLabel} keeps Agent API 与 Skill and 个人本机执行器 permanently pinned above 个人设置 and 系统设置`,
       );
       assert.deepEqual(readActiveNavKeys(), expectedActive, `${role} / ${scopeLabel} highlights exact nav entry`);
     }
@@ -352,6 +353,7 @@ test('Agent API & Skill stays permanently pinned in the desktop sidebar footer a
     readPinned().map(({ key, caption, current }) => ({ key, caption, current })),
     [
       { key: 'agent-tokens', caption: 'Agent API & Skill', current: 'page' },
+      { key: 'assistant-executor', caption: 'Personal executor', current: null },
       { key: 'preferences', caption: 'Personal settings', current: null },
       { key: 'settings', caption: 'System settings', current: null },
     ],

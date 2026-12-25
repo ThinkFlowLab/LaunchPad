@@ -78,6 +78,8 @@ import { assertCurrent, authorize } from './identity/authorization.js';
 import { resolveActor } from './identity/authorization.js';
 import { ManagementService } from './management/service.js';
 import { ManagementApi } from './management/api.js';
+import { PersonalExecutorService } from './personal-executors/service.js';
+import { personalExecutorsApi } from './personal-executors/api.js';
 import {
   AgentApiService,
   PersonalAgentEventConsumer,
@@ -288,6 +290,9 @@ export function createControlPlane(options: Options, security: { trustedProxies?
   registerKnowledge(sharedManagement);
   sharedManagement.register('configuration.pr',new ConfigurationPR(sharedManagement,options.githubUrl));
   const managementApi = new ManagementApi(sharedManagement);
+  // Personal executor devices (#56): the companion process on the owner's machine. Constructed after the management
+  // agent because it takes the agent's routing hook (send consults it for web console turns).
+  const personalExecutors = new PersonalExecutorService(store, managementApi.agent);
   // Feishu turns renew a lapsed GitHub proof the way console writes do (#846), with the deployment's current GitHub login.
   const channels = new ChannelService(store, managementApi.agent, { ...options.channels, githubUrl:options.channels?.githubUrl??options.githubUrl, manager:options.channels?.manager??options.projects?.manager??options.engine?.manager,
     github: () => githubLogin.identity, get origin() { return options.channels?.origin || githubLogin.origin || options.publicOrigin; } });
@@ -473,6 +478,46 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       const input=await readBody(req,16384);if(!input.complete)fail(413,'payload_too_large');
       let value:Json;try{value=object(JSON.parse(input.bytes.toString('utf8')));}catch{return fail(400,'invalid_json');}
       respond(res,200,await external.publicApi(path,value,String(req.headers.authorization||'')));return;
+    }
+    // A paired personal executor device (#56): every route here authenticates with the device bearer token only, so
+    // it sits before session handling — a cookie sent to it is never read, and a browser page cannot reach these.
+    if(path.startsWith('/personal-executors/')){
+      const authorization=String(req.headers.authorization||'');
+      const jsonBody=async()=>{ if(!req.headers['content-type']?.startsWith('application/json'))fail(415,'json_required');
+        const input=await readBody(req,65536);if(!input.complete)fail(413,'payload_too_large');
+        try{return object(JSON.parse(input.bytes.toString('utf8')));}catch{return fail(400,'invalid_json');} };
+      if(path==='/personal-executors/pair'&&method==='POST'){respond(res,200,await personalExecutors.pair(await jsonBody()));return;}
+      if(path==='/personal-executors/hello'&&method==='POST'){respond(res,200,await personalExecutors.hello(authorization,await jsonBody()));return;}
+      if(path==='/personal-executors/heartbeat'&&method==='POST'){respond(res,200,await personalExecutors.heartbeat(authorization,await jsonBody()));return;}
+      if(path==='/personal-executors/turns'&&method==='GET'){
+        if(url.searchParams.size!==1||!url.searchParams.has('epoch'))fail(400,'unexpected_query');
+        await personalExecutors.poll(authorization,url.searchParams.get('epoch'),value=>new Promise<void>((resolve,reject)=>{
+          if(res.destroyed){reject(new Error('response_closed'));return;}
+          const cleanup=()=>{res.off('finish',finish);res.off('close',close);res.off('error',close);};
+          const finish=()=>{cleanup();resolve();},close=()=>{cleanup();reject(new Error('response_closed'));};
+          res.once('finish',finish);res.once('close',close);res.once('error',close);
+          respond(res,200,value);
+        }));return;
+      }
+      const turnPost=method==='POST'?/^\/personal-executors\/turns\/([a-f0-9]+)\/(events|tools)$/.exec(path):null;
+      if(turnPost){
+        const input=await jsonBody();
+        respond(res,200,turnPost[2]==='events'
+          ?await personalExecutors.event(authorization,turnPost[1]!,input)
+          :await personalExecutors.tool(authorization,turnPost[1]!,input));
+        return;
+      }
+      const attachment=method==='GET'?/^\/personal-executors\/turns\/([a-f0-9]+)\/attachments\/([a-zA-Z0-9_-]{2,120})$/.exec(path):null;
+      if(attachment){
+        const {data,mime,name,inline}=await personalExecutors.attachment(authorization,attachment[1]!,attachment[2]!,url.searchParams.get('epoch'));
+        const fallback=name.replace(/[^\x20-\x7e]/g,'_').replace(/["\\]/g,'_');
+        const encoded=encodeURIComponent(name).replace(/['()*]/g,character=>'%'+character.charCodeAt(0).toString(16).toUpperCase());
+        res.writeHead(200,{'Content-Type':mime,'Content-Length':data.length,
+          'Content-Disposition':`${inline?'inline':'attachment'}; filename="${fallback}"; filename*=UTF-8''${encoded}`,
+          'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'});
+        res.end(data);return;
+      }
+      return fail(404,'not_found');
     }
     if (await sync.handleHttp(req, res, url)) return;
     if (await cluster.hub.handleHttp(req, res, url)) return;
@@ -984,6 +1029,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       })
       ?? await managementApi.manager(context, method, url, input)
       ?? await managementApi.task(context, method, url, input)
+      ?? await personalExecutorsApi(personalExecutors, current, method, url, input)
       ?? await managerApi(store, rules, user, method, url, input)
       ?? await rules.api(user, method, url, input)
       ?? await rsiConsoleApi(store, current, method, url, input)
@@ -1070,6 +1116,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     clearInterval(connectionTimer);
     unfollowConnections?.();
     unbindStoreClusterHub(store, cluster.hub);
+    personalExecutors.stop();
     channels.close();
     channelConnections.close();
     githubLogin.identity?.close();

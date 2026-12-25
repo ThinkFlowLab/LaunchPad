@@ -283,3 +283,5 @@ body.management-page-mode { overflow: hidden; }
   .start-request-facts { grid-template-columns: minmax(0, 1fr); gap: 2px; }
   .start-request-facts dd { margin-bottom: var(--space-2); }
 }
+/* #56: whose engine answers this conversation — the owner's own machine or the platform assistant. */
+.management-executor-note { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); margin: 0; }

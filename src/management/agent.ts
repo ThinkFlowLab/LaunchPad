@@ -131,6 +131,10 @@ export class ManagementAgent {
   personalMerge?:(actor:ActorContext,conversation:string,input:Json)=>Promise<{connectorId:string;connectorAppId:string;chatId:string;actorOpenId?:string|null;actorTenant?:string|null;deliverCard:(card:Json,idempotencyKey:string)=>Promise<void>;consoleOrigin?:string|null}|undefined>;
   // Explicit Feishu reply target selection for interactive private chat turns (#1385); none for Web console or timer turns.
   replyTarget?:(actor:ActorContext,conversation:string,input:Json)=>ReplyTargetTurn|undefined|Promise<ReplyTargetTurn|undefined>;
+  // Web console turns whose owner routed their assistant to a personal executor (#56) run on the owner's own machine:
+  // the companion process claims the turn, streams its events and asks this process to execute its platform tools.
+  // Returning a result keeps the turn off platform Pi; returning nothing leaves the turn on platform Pi.
+  personalTurn?:(actor:ActorContext,conversation:string,id:string,input:Json)=>Promise<Json|undefined>;
   readonly own:OwnTasks;
   // Repository onboarding (#930): conversations of a repository's administrators, run by this assistant with their own tools.
   readonly onboarding:RepositoryOnboarding;
@@ -427,6 +431,13 @@ export class ManagementAgent {
     return this.store.withoutAuthorizationGuard(()=>this.end(message,state,event,from));
   }
   /**
+   * Ends a device-driven turn (#56) — one whose CLI runs on the owner's own machine and whose events arrive over
+   * HTTP: the same ordering and scrubbing guarantees an in-process turn's finish() gives, without an active run here.
+   */
+  finishExternal(message:string,state:string,event:[string,unknown]|null,from?:string[]):Promise<boolean>{
+    return this.finish(message,state,event,from);
+  }
+  /**
    * A Pi turn's own work in its conversation (#1296): native tool calls as steps marked `native`, beside the platform
    * tools' own, each model step as model_start, and compaction or restart notices. Rate-limited per turn, and recorded only
    * while the message runs: nothing is written after the turn ended or was stopped.
@@ -572,6 +583,13 @@ export class ManagementAgent {
     if(!inserted.length)return (await replay())!;
     await messagesChanged(this.store,[id]);
     if(deferred)return {id,state:'queued'};
+    // A web console turn whose owner routed their assistant to a personal executor (#56) runs on the owner's own
+    // machine: the companion process claims it under a lease. The hook settles the message itself when the device is
+    // offline, busy or revoked — the turn never falls back to platform Pi.
+    if(options.origin==='web'&&this.personalTurn){
+      const personal=await this.personalTurn(actor,conversationId,id,input);
+      if(personal)return personal;
+    }
     this.start(base,actor,id,conversationId,input,!!options.timer,false,!!options.eventSubscription,options.eventScriptAssist);
     return {id,state:'pending'};
   }
@@ -607,6 +625,20 @@ export class ManagementAgent {
       RETURNING m.input,previous.state AS was`;
     if(!claimed)return false;
     await messagesChanged(this.store,[messageId]);
+    // #56: a message already owned by a personal executor stays the device's — it waits for the companion process to
+    // claim it again, and never restarts on platform Pi. The sweeper settles it if the device stays away.
+    if((await this.store.pg.sql`SELECT 1 FROM personal_executor_turns WHERE management_message_id=${messageId}`).length){
+      await setMessageState(this.store,messageId,'queued',['pending']);
+      return true;
+    }
+    // A web console message kept by a safe shutdown before it ever routed: route it now the way a fresh send would.
+    if(this.personalTurn){
+      const [origin]=await this.store.pg.sql`SELECT origin_kind FROM management_messages WHERE id=${messageId}`;
+      if(origin&&['web_private','project_private'].includes(String(origin.origin_kind))){
+        const routed=await this.personalTurn(actor,conversationId,messageId,JSON.parse(claimed.input));
+        if(routed)return true;
+      }
+    }
     this.start(base,actor,messageId,conversationId,JSON.parse(claimed.input),!!options.timer,claimed.was==='paused');
     return true;
   }

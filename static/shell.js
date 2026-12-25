@@ -283,6 +283,7 @@ function syncConsoleNavigation(repo) {
   const project = projectRoute(), id = repo ? String(repo.id) : null;
   const entries = id ? projectWorkSections() : [['workbench', t('nav.workbench')], ['projects', t('nav.projects')], ['management', t('nav.assistant')], ['efficiency', t('nav.efficiency')]];
   const isAgentTokensPage = !project && tab === 'identity' && /^#\/identity\/agent-tokens(?:$|\?|\/)/.test(location.hash);
+  const isAssistantExecutorPage = !project && tab === 'identity' && /^#\/identity\/assistant(?:$|\?|\/)/.test(location.hash);
   const desktopProject = id && !consoleMedia.matches;
   const aiView = desktopProject && (
     project?.section === 'inbox' ? 'decisions'
@@ -290,7 +291,7 @@ function syncConsoleNavigation(repo) {
       : project?.section === 'ai' ? project.item
       : null
   );
-  const active = tab === 'task' ? null : aiView ? 'ai-' + aiView : project ? (isProjectSettingsSection(project.section) ? 'basic' : project.section) : isAgentTokensPage ? 'agent-tokens' : personalPage() ? 'preferences' : tab;
+  const active = tab === 'task' ? null : aiView ? 'ai-' + aiView : project ? (isProjectSettingsSection(project.section) ? 'basic' : project.section) : isAgentTokensPage ? 'agent-tokens' : isAssistantExecutorPage ? 'assistant-executor' : personalPage() ? 'preferences' : tab;
   const primary = document.querySelector('.console-primary-nav'), settings = document.querySelector('.console-settings-nav');
   const work = desktopProject ? entries
     .filter(([key]) => key !== 'activity' && (key !== 'release' || (current?.id === id && current.canRelease)))
@@ -306,6 +307,8 @@ function syncConsoleNavigation(repo) {
   // entry rather than a button in the account card.
   const pinned = [
     { key: 'agent-tokens', caption: t('nav.agent_tokens'), href: '#/identity/agent-tokens' },
+    // #56: the personal local harness page, one entry below Agent API: both pair an external process with the account.
+    { key: 'assistant-executor', caption: t('nav.assistant_executor'), href: '#/identity/assistant' },
     { key: 'preferences', caption: t('nav.preferences'), href: '#/identity' },
     ...(showSystemSettings ? [{ key: 'settings', caption: t('nav.settings'), href: '#/settings/access' }] : []),
   ];
