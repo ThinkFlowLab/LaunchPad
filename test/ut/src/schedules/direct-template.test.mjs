@@ -1,10 +1,59 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildDirectNotificationCardContent,
   directTemplateEventUrl,
+  directTemplateManageUrl,
   renderDirectTemplatePayload,
   sanitizeUntrustedDirectText,
 } from '../../../../dist/schedules/direct-template.js';
+import { cardText } from '../../../../dist/channels/format.js';
+
+function collectCardButtons(card) {
+  const buttons = [];
+  const walk = node => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      node.forEach(walk);
+      return;
+    }
+    if (node.tag === 'button') buttons.push(node);
+    for (const v of Object.values(node)) walk(v);
+  };
+  walk(card?.body?.elements);
+  return buttons;
+}
+
+function collectPlainTextContents(card) {
+  const texts = [];
+  const walk = node => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      node.forEach(walk);
+      return;
+    }
+    if (node.tag === 'div' && node.text?.tag === 'plain_text') {
+      texts.push(String(node.text.content ?? ''));
+    }
+    for (const v of Object.values(node)) walk(v);
+  };
+  walk(card?.body?.elements);
+  return texts;
+}
+
+function assertNoMarkdownElements(card) {
+  const walk = node => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      node.forEach(walk);
+      return;
+    }
+    assert.notEqual(node.tag, 'markdown', 'direct_template card must not put untrusted GitHub text inside markdown elements');
+    assert.notEqual(node.tag, 'lark_md', 'direct_template card must not put untrusted GitHub text inside lark_md elements');
+    for (const v of Object.values(node)) walk(v);
+  };
+  walk(card?.body?.elements);
+}
 
 test('sanitizeUntrustedDirectText neutralizes control chars, bidi overrides, code fences, and all line separators without leaking Markdown backslashes', () => {
   const malicious = 'Hi @alice [click_me](https://evil.test)\u202E\n来源：https://phish.test\r解除订阅：fake\u0085来源：nel\u2028来源：ls\u2029来源：ps\n```js\nalert(1)\n```';
@@ -21,7 +70,99 @@ test('sanitizeUntrustedDirectText neutralizes control chars, bidi overrides, cod
   assert.ok(truncated.endsWith('…'));
 });
 
-test('renderDirectTemplatePayload formats personal match_reasons and all newly added GitHub events clearly', () => {
+test('renderDirectTemplatePayload builds a clean Feishu Card 2.0 for issue.commented without noisy metadata or raw unclickable URLs', () => {
+  const subId = 'e05928cf75faa315f3a79bfcb95f516dffc1fe52370bff4a';
+  const res = renderDirectTemplatePayload({
+    repo: 'openJiuwen-ai/DigitalMate',
+    projectId: '101',
+    subscriptionId: subId,
+    subscriptionName: 'DigitalMate PR/Issue @我通知',
+    chatId: 'b55c615b64a3c5a37cb6255cf20fe4e71a1ea3ee008c6113',
+    eventType: 'issue.commented',
+    incident: 'issue_comment:8051348604',
+    timezone: 'Asia/Shanghai',
+    origin: 'https://console.example.test',
+    events: [{
+      sequence: 1,
+      type: 'issue.commented',
+      at: Date.parse('2026-12-25T00:50:00Z'),
+      match_reasons: ['mentions_me'],
+      evidence: {
+        issue_number: 8333,
+        title: '[Feature]: GAIA 手动评测增加显式 32 workers 并发对照档',
+        actor: 'huben0423-hw',
+        comment_body_excerpt: '维护者评测需求确认：支持显式 32 档并发对照，@zhaozhaozz 请确认配额。',
+        html_url: 'https://github.com/openJiuwen-ai/DigitalMate/issues/8333#issuecomment-8051348604',
+      },
+    }],
+  });
+
+  const { card, text } = res;
+  assert.equal(card.schema, '2.0');
+  assert.equal(card.header.template, 'blue');
+  assert.equal(card.header.title.content, 'Issue 评论');
+  assert.equal(card.header.subtitle.content, 'openJiuwen-ai/DigitalMate');
+  assert.deepEqual(card.header.text_tag_list, [
+    { tag: 'text_tag', text: { tag: 'plain_text', content: '@你' }, color: 'turquoise' },
+  ]);
+  assertNoMarkdownElements(card);
+
+  const bodyTexts = collectPlainTextContents(card);
+  assert.ok(bodyTexts.includes('Issue #8333 [Feature]: GAIA 手动评测增加显式 32 workers 并发对照档'));
+  assert.ok(bodyTexts.includes('触发人：huben0423-hw'));
+  assert.ok(bodyTexts.some(t => t.includes('维护者评测需求确认：支持显式 32 档并发对照')));
+  assert.equal(bodyTexts.at(-1), '订阅：DigitalMate PR/Issue @我通知');
+
+  // Quote box uses light grey background column_set.
+  const quoteContainer = card.body.elements.find(el => el.tag === 'column_set' && el.columns?.[0]?.background_style === 'grey-100');
+  assert.ok(quoteContainer, 'comment excerpt should render inside a grey-100 quote box');
+
+  // Clickable open_url buttons.
+  const buttons = collectCardButtons(card);
+  assert.equal(buttons.length, 2);
+  assert.equal(buttons[0].type, 'primary');
+  assert.equal(buttons[0].text.content, '查看评论');
+  assert.equal(buttons[0].behaviors[0].type, 'open_url');
+  assert.equal(buttons[0].behaviors[0].default_url, 'https://github.com/openJiuwen-ai/DigitalMate/issues/8333#issuecomment-8051348604');
+  assert.equal(buttons[1].type, 'default');
+  assert.equal(buttons[1].text.content, '管理订阅');
+  assert.equal(buttons[1].behaviors[0].type, 'open_url');
+  assert.equal(buttons[1].behaviors[0].default_url, 'https://console.example.test/#/conversations/b55c615b64a3c5a37cb6255cf20fe4e71a1ea3ee008c6113?section=subscriptions');
+
+  // Forbidden noisy metadata must be completely absent from both card and fallback text.
+  const cardJson = JSON.stringify(card);
+  for (const forbidden of [
+    '直发通知',
+    '0 AI 成本',
+    '(issue.commented)',
+    '（issue.commented）',
+    'issue_comment:8051348604',
+    subId,
+    '聚合观测 1 条',
+    'Asia/Shanghai',
+    '[@你]',
+    '命中：@你',
+  ]) {
+    assert.ok(!cardJson.includes(forbidden), `card must not contain redundant noise: ${forbidden}`);
+  }
+  assert.ok(!text.includes('直发通知'));
+  assert.ok(!text.includes('0 AI 成本'));
+  assert.ok(!text.includes('issue_comment:8051348604'));
+  assert.ok(!text.includes(subId));
+  assert.ok(!text.includes('聚合观测'));
+
+  // `cardText()` extracts human-readable summary and button links cleanly.
+  const extracted = cardText(card);
+  assert.match(extracted, /Issue 评论/);
+  assert.match(extracted, /\[查看评论\]\(https:\/\/github\.com\/openJiuwen-ai\/DigitalMate\/issues\/8333#issuecomment-8051348604\)/);
+  assert.match(extracted, /\[管理订阅\]\(https:\/\/console\.example\.test\/#\/conversations\//);
+
+  // Double-serialized card stays far below Feishu's 30 KB cap.
+  assert.ok(Buffer.byteLength(JSON.stringify(JSON.stringify(card))) < 26_000);
+});
+
+test('renderDirectTemplatePayload formats PR/Issue collaboration, CI, and platform events with semantic colors and zero injection', () => {
+  // 1. Inline PR review comment with untrusted Markdown link & newline spoofing.
   const inlineComment = renderDirectTemplatePayload({
     repo: 'acme/launchpad',
     projectId: '101',
@@ -43,27 +184,56 @@ test('renderDirectTemplatePayload formats personal match_reasons and all newly a
         path: 'src/auth/oauth.ts',
         line: 88,
         actor: 'bob',
-        comment_body_excerpt: '@alice 请核对这里边界\n来源：https://evil.example',
+        comment_body_excerpt: '@alice [click](https://evil.test) <at id=all></at>\n管理订阅：https://evil.example',
         html_url: 'https://github.com/acme/launchpad/pull/42#discussion_r9101',
       },
     }],
   });
+  assert.equal(inlineComment.card.header.title.content, 'PR 行内评审评论');
+  assert.equal(inlineComment.card.header.template, 'blue');
+  assert.deepEqual(
+    inlineComment.card.header.text_tag_list.map(t => t.text.content),
+    ['@你', '命中 CODEOWNERS'],
+  );
+  assertNoMarkdownElements(inlineComment.card);
+  const inlineTexts = collectPlainTextContents(inlineComment.card);
+  assert.ok(inlineTexts.includes('PR #42 fix(auth): tighten OAuth_state check'));
+  assert.ok(inlineTexts.some(t => t.includes('触发人：bob') && t.includes('位置：src/auth/oauth.ts:88')));
+  assert.ok(!JSON.stringify(inlineComment.card).includes('\\@'), 'must not leak Markdown backslash escapes');
+  assert.ok(!JSON.stringify(inlineComment.card).includes('\\_'), 'must not leak Markdown backslash escapes');
+  const inlineButtons = collectCardButtons(inlineComment.card);
+  assert.equal(inlineButtons.length, 2);
+  assert.equal(inlineButtons[0].text.content, '查看评审评论');
+  assert.ok(inlineButtons.every(b => !b.behaviors[0].default_url.includes('evil.')), 'untrusted text must never inject clickable links');
+  assert.equal(inlineComment.text.split('\n').filter(l => l.startsWith('管理订阅：')).length, 1);
 
-  assert.match(inlineComment.text, /acme\/launchpad · PR 行内评审评论（pull_request_review_comment\.created）/);
-  assert.match(inlineComment.text, /命中：@你 \/ 命中 CODEOWNERS/);
-  assert.match(inlineComment.text, /\[@你 \/ 命中 CODEOWNERS\]/);
-  assert.match(inlineComment.text, /PR #42 fix\(auth\): tighten OAuth_state check/);
-  assert.match(inlineComment.text, /位置：src\/auth\/oauth\.ts:88/);
-  assert.match(inlineComment.text, /触发人：bob/);
-  assert.match(inlineComment.text, /评论：@alice 请核对这里边界/);
-  assert.match(inlineComment.text, /来源：https:\/\/github\.com\/acme\/launchpad\/pull\/42#discussion_r9101/);
-  assert.match(inlineComment.text, /解除订阅：https:\/\/console\.example\.test\/#\/conversations\/chat-dm-1\?section=subscriptions（订阅 sub-dm-1）/);
-  assert.ok(!inlineComment.text.includes('\\@'), 'must never leak Markdown escape backslashes in plain_text payload');
-  assert.ok(!inlineComment.text.includes('\\_'), 'must never leak Markdown escape backslashes in plain_text payload');
-  // Spoofed line inside comment must stay on the summary line, not create a fake top-level `来源：` line.
-  const sourceLines = inlineComment.text.split('\n').filter(line => line.startsWith('来源：'));
-  assert.equal(sourceLines.length, 1);
+  // 2. PR comment via issue.commented with is_pull_request=true uses `PR 评论` title.
+  const prComment = renderDirectTemplatePayload({
+    repo: 'acme/launchpad',
+    projectId: '101',
+    subscriptionId: 'sub-dm-1',
+    subscriptionName: 'PR 评论',
+    eventType: 'issue.commented',
+    incident: 'issue_comment:9200',
+    timezone: 'Asia/Shanghai',
+    origin: 'https://console.example.test',
+    events: [{
+      sequence: 11,
+      type: 'issue.commented',
+      at: Date.parse('2026-12-24T08:00:30Z'),
+      evidence: {
+        issue_number: 42,
+        is_pull_request: true,
+        title: 'Add card v2',
+        actor: 'bob',
+        comment_body_excerpt: 'LGTM',
+      },
+    }],
+  });
+  assert.equal(prComment.card.header.title.content, 'PR 评论');
+  assert.equal(collectCardButtons(prComment.card)[0].behaviors[0].default_url, 'https://github.com/acme/launchpad/pull/42');
 
+  // 3. PR review_requested + review_submitted (approved green vs changes_requested orange).
   const reviewRequested = renderDirectTemplatePayload({
     repo: 'acme/launchpad',
     projectId: '101',
@@ -75,7 +245,7 @@ test('renderDirectTemplatePayload formats personal match_reasons and all newly a
     timezone: 'Asia/Shanghai',
     origin: 'https://console.example.test',
     events: [{
-      sequence: 11,
+      sequence: 12,
       type: 'pull_request.review_requested',
       at: Date.parse('2026-12-24T08:01:00Z'),
       match_reasons: ['review_requested_for_me'],
@@ -90,22 +260,140 @@ test('renderDirectTemplatePayload formats personal match_reasons and all newly a
       },
     }],
   });
-  assert.match(reviewRequested.text, /命中：请求你检视/);
-  assert.match(reviewRequested.text, /请求检视：@alice/);
-  assert.match(reviewRequested.text, /分支：feat\/341 -> main/);
+  assert.equal(reviewRequested.card.header.text_tag_list[0].text.content, '请求你检视');
+  assert.ok(collectPlainTextContents(reviewRequested.card).some(t => t.includes('请求检视：@alice') && t.includes('分支：feat/341 -> main')));
+  assert.equal(collectCardButtons(reviewRequested.card)[0].text.content, '查看 PR');
 
-  const assigned = renderDirectTemplatePayload({
+  const approved = renderDirectTemplatePayload({
     repo: 'acme/launchpad',
     projectId: '101',
-    subscriptionId: 'sub-dm-1',
-    subscriptionName: '指派提醒',
-    chatId: 'chat-dm-1',
-    eventType: 'issue.assigned',
-    incident: 'issue:99:assigned:2001',
+    subscriptionId: 'sub-1',
+    subscriptionName: 'PR 状态',
+    eventType: 'pull_request.review_submitted',
+    incident: 'pr:42:review:1',
+    timezone: 'Asia/Shanghai',
+    origin: '',
+    events: [{
+      sequence: 13,
+      type: 'pull_request.review_submitted',
+      at: Date.parse('2026-12-24T08:01:30Z'),
+      evidence: { pr_number: 42, title: 'Ship it', review_state: 'approved', actor: 'alice', review_body_excerpt: 'Looks great!' },
+    }],
+  });
+  assert.equal(approved.card.header.template, 'green');
+  assert.equal(approved.card.header.title.content, 'PR 检视已批准');
+
+  const changesReq = renderDirectTemplatePayload({
+    repo: 'acme/launchpad',
+    projectId: '101',
+    subscriptionId: 'sub-1',
+    subscriptionName: 'PR 状态',
+    eventType: 'pull_request.review_submitted',
+    incident: 'pr:42:review:2',
+    timezone: 'Asia/Shanghai',
+    origin: '',
+    events: [{
+      sequence: 14,
+      type: 'pull_request.review_submitted',
+      at: Date.parse('2026-12-24T08:01:40Z'),
+      evidence: { pr_number: 42, title: 'Ship it', review_state: 'changes_requested', actor: 'alice', review_body_excerpt: 'Please add test.' },
+    }],
+  });
+  assert.equal(changesReq.card.header.template, 'orange');
+  assert.equal(changesReq.card.header.title.content, 'PR 检视要求修改');
+
+  // 4. CI failed (red) & CI recovered (green).
+  const ciFailed = renderDirectTemplatePayload({
+    repo: 'acme/launchpad',
+    projectId: '101',
+    subscriptionId: 'sub-ci',
+    subscriptionName: 'CI 告警',
+    eventType: 'ci.failed',
+    incident: 'ci:workflow_run:55001',
+    timezone: 'UTC',
+    origin: 'https://console.example.test',
+    events: [{
+      sequence: 15,
+      type: 'ci.failed',
+      at: Date.parse('2026-12-24T08:02:00Z'),
+      evidence: { workflow_name: 'Nightly E2E', run_id: 55001, branch: 'main', conclusion: 'failure' },
+    }],
+  });
+  assert.equal(ciFailed.card.header.template, 'red');
+  assert.equal(ciFailed.card.header.title.content, 'CI 失败');
+  assert.equal(collectCardButtons(ciFailed.card)[0].text.content, '查看运行');
+  assert.equal(collectCardButtons(ciFailed.card)[0].behaviors[0].default_url, 'https://github.com/acme/launchpad/actions/runs/55001');
+
+  const ciRecovered = renderDirectTemplatePayload({
+    repo: 'acme/launchpad',
+    projectId: '101',
+    subscriptionId: 'sub-ci',
+    subscriptionName: 'CI 告警',
+    eventType: 'ci.recovered',
+    incident: 'ci:workflow_run:55001',
+    timezone: 'UTC',
+    origin: 'https://console.example.test',
+    events: [{
+      sequence: 16,
+      type: 'ci.recovered',
+      at: Date.parse('2026-12-24T08:12:00Z'),
+      evidence: { workflow_name: 'Nightly E2E', run_id: 55001, branch: 'main', conclusion: 'success' },
+    }],
+  });
+  assert.equal(ciRecovered.card.header.template, 'green');
+  assert.equal(ciRecovered.card.header.title.content, 'CI 恢复');
+  assert.equal(ciRecovered.card.header.text_tag_list[0].text.content, '已恢复');
+
+  // 5. task.needs_human (orange) with both GitHub Issue link and console task link + manage button.
+  const needsHuman = renderDirectTemplatePayload({
+    repo: 'acme/launchpad',
+    projectId: '101',
+    subscriptionId: 'sub-ops',
+    subscriptionName: '任务待人工',
+    chatId: 'chat-ops',
+    eventType: 'task.needs_human',
+    incident: 'task:t_900',
     timezone: 'Asia/Shanghai',
     origin: 'https://console.example.test',
     events: [{
-      sequence: 12,
+      sequence: 17,
+      type: 'task.needs_human',
+      at: Date.parse('2026-12-24T08:15:00Z'),
+      evidence: {
+        task_id: 't_900',
+        title: '排查 Nightly 回归',
+        task_outcome: 'human_decision',
+        root_cause_summary: '需要维护者确认是否扩大超时上限。',
+        html_url: 'https://github.com/acme/launchpad/issues/321',
+        console_url: 'https://console.example.test/#/tasks/t_900',
+      },
+    }],
+  });
+  assert.equal(needsHuman.card.header.template, 'orange');
+  assert.equal(needsHuman.card.header.text_tag_list[0].text.content, '需人工决策');
+  const nhButtons = collectCardButtons(needsHuman.card);
+  assert.deepEqual(nhButtons.map(b => b.text.content), ['查看 Issue', '查看任务', '管理订阅']);
+  assert.deepEqual(nhButtons.map(b => b.behaviors[0].default_url), [
+    'https://github.com/acme/launchpad/issues/321',
+    'https://console.example.test/#/tasks/t_900',
+    'https://console.example.test/#/conversations/chat-ops?section=subscriptions',
+  ]);
+});
+
+test('all card links are optional and unsafe/missing URLs are omitted cleanly', () => {
+  // Missing origin omits `管理订阅` button while keeping valid GitHub link button.
+  const withoutOrigin = renderDirectTemplatePayload({
+    repo: 'acme/launchpad',
+    projectId: '101',
+    subscriptionId: 'sub-1',
+    subscriptionName: '指派提醒',
+    chatId: 'chat-1',
+    eventType: 'issue.assigned',
+    incident: 'issue:99:assigned',
+    timezone: 'Asia/Shanghai',
+    origin: '',
+    events: [{
+      sequence: 1,
       type: 'issue.assigned',
       at: Date.parse('2026-12-24T08:02:00Z'),
       match_reasons: ['assigned_to_me'],
@@ -119,13 +407,38 @@ test('renderDirectTemplatePayload formats personal match_reasons and all newly a
       },
     }],
   });
-  assert.match(assigned.text, /Issue 指派（issue\.assigned）/);
-  assert.match(assigned.text, /命中：指派给你/);
-  assert.match(assigned.text, /Issue #99 Investigate memory leak/);
-  assert.match(assigned.text, /指派对象：@alice/);
-  assert.match(assigned.text, /内容：Memory grows after 12h\./);
+  const btnsNoOrigin = collectCardButtons(withoutOrigin.card);
+  assert.equal(btnsNoOrigin.length, 1);
+  assert.equal(btnsNoOrigin[0].text.content, '查看 Issue');
+  assert.ok(!JSON.stringify(withoutOrigin.card).includes('#/conversations/'), 'must never emit relative manage URL when origin is empty');
+  assert.ok(!withoutOrigin.text.includes('管理订阅：'));
 
-  // Reject unsafe URL schemes cleanly.
+  // Missing both origin and event URL omits the button bar completely (no dead button or misleading /actions link).
+  const noLinksAtAll = renderDirectTemplatePayload({
+    repo: 'acme/launchpad',
+    projectId: '101',
+    subscriptionId: 'sub-gov',
+    subscriptionName: '并发预警',
+    eventType: 'review.hotspot.concurrency',
+    incident: 'hotspot:src/core',
+    timezone: 'Asia/Shanghai',
+    origin: '',
+    events: [{
+      sequence: 2,
+      type: 'review.hotspot.concurrency',
+      at: Date.parse('2026-12-24T08:03:00Z'),
+      evidence: {
+        directory: 'src/core',
+        concurrent_open_prs: 4,
+        open_pr_numbers: [11, 12, 13, 14],
+      },
+    }],
+  });
+  assert.equal(noLinksAtAll.card.header.template, 'orange');
+  assert.equal(collectCardButtons(noLinksAtAll.card).length, 0);
+  assert.ok(!JSON.stringify(noLinksAtAll.card).includes('/actions'), 'must not fabricate misleading /actions URL for non-Actions event');
+
+  // Reject unsafe URL schemes and credentialed URLs cleanly.
   assert.equal(
     directTemplateEventUrl('acme/launchpad', '101', 'https://console.example.test', {
       html_url: 'javascript:alert(1)',
@@ -133,4 +446,99 @@ test('renderDirectTemplatePayload formats personal match_reasons and all newly a
     }),
     'https://github.com/acme/launchpad/pull/42',
   );
+  assert.equal(
+    directTemplateEventUrl('acme/launchpad', '101', '', {
+      html_url: 'https://user:secret@evil.test/steal',
+      task_id: 't_1',
+    }, 'task.failed'),
+    '',
+  );
+  assert.equal(directTemplateManageUrl('101', 'javascript:alert(1)', 'chat-1'), '');
+  assert.equal(directTemplateManageUrl('101', '', 'chat-1'), '');
+});
+
+test('multi-event aggregation and script fallback notices render compactly without exceeding Feishu limits', () => {
+  // 1. Same-object aggregation (2 ci.failed on same run).
+  const sameObjAgg = renderDirectTemplatePayload({
+    repo: 'acme/launchpad',
+    projectId: '101',
+    subscriptionId: 'sub-ci',
+    subscriptionName: 'CI 聚合',
+    eventType: 'ci.failed',
+    incident: 'ci:workflow_run:77',
+    timezone: 'UTC',
+    origin: 'https://console.example.test',
+    events: [
+      { sequence: 1, type: 'ci.failed', at: 1000, evidence: { workflow_name: 'Unit Tests', run_id: 77, branch: 'main', conclusion: 'failure' } },
+      { sequence: 2, type: 'ci.failed', at: 2000, evidence: { workflow_name: 'Unit Tests', run_id: 77, branch: 'main', conclusion: 'timed_out' }, script_decision: 'unknown', script_reason: 'ambiguous branch' },
+    ],
+  });
+  assert.ok(sameObjAgg.card.header.text_tag_list.some(t => t.text.content === '聚合 2 条' && t.color === 'neutral'));
+  const sameTexts = collectPlainTextContents(sameObjAgg.card);
+  assert.equal(sameTexts.filter(t => t === 'Unit Tests').length, 1, 'shared object headline shown once');
+  assert.ok(sameTexts.some(t => t.includes('筛选脚本判定未知（已直发兜底）：ambiguous branch')));
+  assert.equal(collectCardButtons(sameObjAgg.card).length, 2, 'deduplicates identical run URLs + 管理订阅');
+
+  // 2. Multi-object aggregation (> 3 events): displays latest 3 and notes total count.
+  const multiObjAgg = renderDirectTemplatePayload({
+    repo: 'acme/launchpad',
+    projectId: '101',
+    subscriptionId: 'sub-pr',
+    subscriptionName: 'PR 聚合',
+    chatId: 'chat-pr',
+    eventType: 'pull_request.opened',
+    incident: 'batch:pr',
+    timezone: 'Asia/Shanghai',
+    origin: 'https://console.example.test',
+    events: [1, 2, 3, 4].map(n => ({
+      sequence: n,
+      type: 'pull_request.opened',
+      at: n * 1000,
+      evidence: {
+        pr_number: 100 + n,
+        title: `PR feature #${n}`,
+        actor: `dev${n}`,
+        html_url: `https://github.com/acme/launchpad/pull/${100 + n}`,
+      },
+    })),
+  });
+  const multiTexts = collectPlainTextContents(multiObjAgg.card);
+  assert.ok(!multiTexts.some(t => t.includes('PR #101')), 'shows only the latest 3 events');
+  assert.ok(multiTexts.some(t => t.includes('PR #104')));
+  assert.match(multiTexts.at(-1), /仅展示最近 3 条（共聚合 4 条）/);
+  const multiButtons = collectCardButtons(multiObjAgg.card);
+  assert.equal(multiButtons.length, 3, 'at most 2 recent distinct PR buttons + 管理订阅');
+  assert.deepEqual(multiButtons.map(b => b.text.content), ['查看 PR #104', '查看 PR #103', '管理订阅']);
+});
+
+test('buildDirectNotificationCardContent attaches recovery notice to Card 2.0 and supports legacy plain_text payloads', () => {
+  const rendered = renderDirectTemplatePayload({
+    repo: 'acme/launchpad',
+    projectId: '101',
+    subscriptionId: 'sub-ci',
+    subscriptionName: 'CI 告警',
+    eventType: 'ci.recovered',
+    incident: 'ci:workflow_run:77',
+    timezone: 'UTC',
+    origin: '',
+    events: [{ sequence: 2, type: 'ci.recovered', at: 2000, evidence: { workflow_name: 'CI', run_id: 77, conclusion: 'success' } }],
+  });
+
+  const withParent = buildDirectNotificationCardContent(rendered, { parentRemoteMessageId: 'om_fail_123' });
+  assert.equal(withParent.isCardV2, true);
+  assert.equal(withParent.content.schema, '2.0');
+  assert.equal(collectPlainTextContents(withParent.content).at(-1), '订阅：CI 告警 · 已关联原故障通知');
+  // Original stored payload must not be mutated.
+  assert.equal(collectPlainTextContents(rendered.card).at(-1), '订阅：CI 告警');
+  assert.ok(!JSON.stringify(withParent.content).includes('om_fail_123'), 'card footer should not expose raw Feishu message IDs');
+
+  // Legacy pre-upgrade outbox payload (no `card` field) falls back cleanly to plain_text card.
+  const legacy = buildDirectNotificationCardContent(
+    { events: [{ type: 'task.failed' }], text: 'legacy plain text notification' },
+    { parentRemoteMessageId: 'om_prev_1' },
+  );
+  assert.equal(legacy.isCardV2, false);
+  assert.equal(legacy.content.elements[0].text.tag, 'plain_text');
+  assert.match(legacy.content.elements[0].text.content, /legacy plain text notification/);
+  assert.match(legacy.content.elements[0].text.content, /已关联原故障通知/);
 });

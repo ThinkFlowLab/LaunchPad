@@ -310,21 +310,51 @@ test('p2p all_accessible + personal_filters (direct_template): mentions, review 
   assert.equal(outboxRows.length, 4, `expected exactly 4 matched notifications, got ${outboxRows.length}: ${JSON.stringify(outboxRows.map(r => r.incident))}`);
   assert.ok(outboxRows.every(r => r.state === 'sent'), 'all 4 notifications must send cleanly');
 
-  const sentDirectCards = f.wire.sent.filter(s => s.receive_id === 'ou_alice_dm' && s.content?.elements?.[0]?.text?.tag === 'plain_text');
-  assert.equal(sentDirectCards.length, 4);
-  const allTexts = sentDirectCards.map(s => s.content.elements[0].text.content);
+  const sentDirectCards = f.wire.sent.filter(s => s.receive_id === 'ou_alice_dm' && s.content?.schema === '2.0');
+  assert.equal(sentDirectCards.length, 4, 'all 4 direct_template deliveries must use Feishu Card 2.0');
 
-  const inlineCard = allTexts.find(t => t.includes('PR #41'));
-  assert.ok(inlineCard, 'inline review comment card missing');
-  assert.match(inlineCard, /命中：@你/);
-  assert.match(inlineCard, /位置：src\/auth\/oauth\.ts:55/);
-  assert.match(inlineCard, /PR #41 Fix OAuth_state handling/);
-  assert.ok(!inlineCard.includes('\\@') && !inlineCard.includes('\\_'), 'plain_text card must not expose raw Markdown backslash escapes');
-  assert.equal(inlineCard.split('\n').filter(line => line.startsWith('来源：')).length, 1, 'untrusted newline must not spoof 来源 line');
+  const cardSummaryOf = card => {
+    const texts = [];
+    const buttons = [];
+    const walk = node => {
+      if (!node || typeof node !== 'object') return;
+      if (Array.isArray(node)) { node.forEach(walk); return; }
+      if (node.tag === 'div' && node.text?.tag === 'plain_text') texts.push(String(node.text.content ?? ''));
+      if (node.tag === 'button') buttons.push(node);
+      for (const v of Object.values(node)) walk(v);
+    };
+    walk(card.body?.elements);
+    return {
+      title: String(card.header?.title?.content ?? ''),
+      subtitle: String(card.header?.subtitle?.content ?? ''),
+      tags: (card.header?.text_tag_list ?? []).map(t => String(t.text?.content ?? '')),
+      texts,
+      joined: texts.join('\n'),
+      buttons,
+    };
+  };
+  const summaries = sentDirectCards.map(s => ({ raw: s.content, ...cardSummaryOf(s.content) }));
 
-  assert.ok(allTexts.some(t => t.includes('PR #18') && t.includes('命中：请求你检视') && t.includes('请求检视：@alice')));
-  assert.ok(allTexts.some(t => t.includes('Issue #77') && t.includes('命中：指派给你') && t.includes('指派对象：@alice')));
-  assert.ok(allTexts.some(t => t.includes('PR #42') && t.includes('命中：命中 CODEOWNERS')));
+  const inlineCard = summaries.find(c => c.joined.includes('PR #41'));
+  assert.ok(inlineCard, 'inline review comment Card 2.0 missing');
+  assert.equal(inlineCard.title, 'PR 行内评审评论');
+  assert.equal(inlineCard.subtitle, 'agent-test-zone/admin-fixture-101');
+  assert.ok(inlineCard.tags.includes('@你'));
+  assert.match(inlineCard.joined, /位置：src\/auth\/oauth\.ts:55/);
+  assert.match(inlineCard.joined, /PR #41 Fix OAuth_state handling/);
+  const inlineRaw = JSON.stringify(inlineCard.raw);
+  assert.ok(!inlineRaw.includes('\\@') && !inlineRaw.includes('\\_'), 'Card 2.0 plain_text elements must not expose raw Markdown backslash escapes');
+  assert.ok(!inlineRaw.includes('直发通知') && !inlineRaw.includes('0 AI 成本'), 'Card 2.0 must omit noisy cost banner');
+  assert.equal(inlineCard.buttons.length, 2, 'Card 2.0 renders clickable GitHub comment button and optional 管理订阅 button');
+  assert.equal(inlineCard.buttons[0].behaviors?.[0]?.type, 'open_url');
+  assert.equal(inlineCard.buttons[0].behaviors?.[0]?.default_url, 'https://github.com/agent-test-zone/admin-fixture-101/pull/41#discussion_r9101');
+  assert.equal(inlineCard.buttons[1].text?.content, '管理订阅');
+  assert.equal(inlineCard.buttons[1].behaviors?.[0]?.type, 'open_url');
+  assert.equal(inlineCard.buttons[1].behaviors?.[0]?.default_url, `https://console.example.test/#/conversations/${encodeURIComponent(dm.id)}?section=subscriptions`);
+
+  assert.ok(summaries.some(c => c.joined.includes('PR #18') && c.tags.includes('请求你检视') && c.joined.includes('请求检视：@alice') && c.buttons.some(b => b.behaviors?.[0]?.default_url === 'https://github.com/agent-test-zone/admin-fixture-102/pull/18')));
+  assert.ok(summaries.some(c => c.joined.includes('Issue #77') && c.tags.includes('指派给你') && c.joined.includes('指派对象：@alice') && c.buttons.some(b => b.behaviors?.[0]?.default_url === 'https://github.com/agent-test-zone/admin-fixture-101/issues/77')));
+  assert.ok(summaries.some(c => c.joined.includes('PR #42') && c.tags.includes('命中 CODEOWNERS') && c.buttons.some(b => b.behaviors?.[0]?.default_url === 'https://github.com/agent-test-zone/admin-fixture-101/pull/42')));
   assert.ok(ghRequests.some(r => r.includes('/pulls/42/files')), 'CODEOWNERS check lazily fetched PR #42 files');
 
   // Conversation history returns match_reasons for direct_template outbox deliveries.

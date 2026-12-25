@@ -1,7 +1,7 @@
 import type { Row } from '../storage/database.js';
 import type { Queryable } from '../db/database.js';
 import { authorize, resolvePrincipalActor } from '../identity/authorization.js';
-import { fail, HttpError, randomId, type Json } from '../core/security.js';
+import { digest, fail, HttpError, randomId, type Json } from '../core/security.js';
 import { scheduleGateOpen } from '../dispatch/schedule.js';
 import { ChannelRateLimitError } from '../channels/feishu.js';
 import { parameterHash } from '../management/service.js';
@@ -31,7 +31,7 @@ import {
 import { localDayKey, matchEventFilters } from '../channels/event-filter.js';
 import { processPendingTaskChannelEvents, readEventFeedRow } from '../channels/event-ingest.js';
 import type { ChannelEventSubscriptionSpec, ChannelEventType } from '../channels/event-catalog.js';
-import { renderDirectTemplatePayload, type DirectTemplateEventEntry } from './direct-template.js';
+import { buildDirectNotificationCardContent, renderDirectTemplatePayload, type DirectTemplateEventEntry } from './direct-template.js';
 
 export interface NotificationTransport {
   send(row: Row, guard: () => Promise<void>): Promise<string>;
@@ -908,9 +908,26 @@ export class Scheduler {
       : (row.actor_id ? String(row.actor_id) : null);
     const { event } = await this.service.resolveDeliveryDestination(String(row.destination_id), String(row.project_id), fallbackOwner);
     const c = await this.service.channels.connectorNow(event.connector_id);
-    const payload = JSON.parse(row.payload), [parent] = row.parent_id ? await this.store.pg.sql`SELECT remote_message_id FROM notification_outbox WHERE id=${row.parent_id}` : [];
-    const content = { elements: [{ tag: 'div', text: { tag: 'plain_text', content: String(payload.text).slice(0, 12000) + (parent?.remote_message_id ? '\n原通知：' + parent.remote_message_id : '') } }] };
-    return (await this.service.channels.adapter(c, guard)).send({ receive_id: event.chat_type === 'p2p' ? event.actor_id : event.chat_id, receive_id_type: event.chat_type === 'p2p' ? 'open_id' : 'chat_id', content }, row.id);
+    const payload = JSON.parse(row.payload) as Json;
+    const [parent] = row.parent_id ? await this.store.pg.sql`SELECT remote_message_id FROM notification_outbox WHERE id=${row.parent_id}` : [];
+    const target = {
+      receive_id: event.chat_type === 'p2p' ? event.actor_id : event.chat_id,
+      receive_id_type: (event.chat_type === 'p2p' ? 'open_id' : 'chat_id') as 'open_id' | 'chat_id',
+    };
+    const built = buildDirectNotificationCardContent(payload, {
+      parentRemoteMessageId: parent?.remote_message_id ? String(parent.remote_message_id) : null,
+    });
+    const adapter = this.service.channels.adapter(c, guard);
+    try {
+      return await adapter.send({ ...target, content: built.content }, row.id);
+    } catch (error) {
+      if (!(built.isCardV2 && error instanceof HttpError && error.code === 'channel_card_rejected')) throw error;
+      await guard();
+      const fallbackContent: Json = {
+        elements: [{ tag: 'div', text: { tag: 'plain_text', content: built.fallbackText.slice(0, 12000) } }],
+      };
+      return await adapter.send({ ...target, content: fallbackContent }, digest(`${row.id}:fallback`));
+    }
   }
   async reconcile(id: string): Promise<Json> {
     const [row] = await this.store.pg.sql`SELECT * FROM notification_outbox WHERE id=${id} AND state='unknown'`;

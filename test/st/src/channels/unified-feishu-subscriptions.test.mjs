@@ -482,6 +482,62 @@ test('dual-view API, conversation_subscriptions tool, multi-project direct_templ
   assert.equal(groupOutbox.destination_id, 'chat:' + grp.id);
   assert.equal(groupOutbox.delivery_class, 'group');
 
+  // Verify ScheduleWorker.sendChannel sends Card 2.0, supports legacy plain_text payloads, and degrades once on channel_card_rejected.
+  now = Number(groupOutbox.next_attempt) + 1000;
+  const sentBefore = f.wire.sent.length;
+  const claimedGrp = await worker.claimNotification();
+  assert.ok(claimedGrp);
+  await worker.send(claimedGrp);
+  const deliveredGrp = f.wire.sent.slice(sentBefore).at(-1);
+  assert.equal(deliveredGrp?.content?.schema, '2.0');
+  assert.equal(deliveredGrp?.content?.header?.template, 'orange');
+  assert.equal(deliveredGrp?.content?.header?.title?.content, '热点目录并发预警');
+
+  // Legacy pre-upgrade outbox row without `card` delivers cleanly via plain_text card.
+  await f.h.store.pg.sql`INSERT INTO notification_outbox
+      (id, tenant_id, project_id, destination_id, subscription_id, subscription_revision, actor_id, "authorization",
+       logical_key, incident, parent_id, payload, state, attempts, manual_retries, next_attempt, created_at, delivery_class)
+    VALUES
+      ('msg_legacy_plain_1', 'github.com:10', '102', ${'chat:' + grp.id}, ${toolCreated.subscription.id}, 1, ${f.principal}, '{"initiator":"admin"}',
+       'legacy:plain:1', 'hotspot:legacy', NULL, '{"events":[{"type":"review.hotspot.concurrency"}],"text":"Legacy pre-upgrade alert"}', 'pending', 0, 0, ${now}, ${now}, 'group')`;
+  const claimedLegacy = await worker.claimNotification();
+  assert.equal(claimedLegacy?.id, 'msg_legacy_plain_1');
+  const sentBeforeLegacy = f.wire.sent.length;
+  await worker.send(claimedLegacy);
+  const deliveredLegacy = f.wire.sent.slice(sentBeforeLegacy).at(-1);
+  assert.equal(deliveredLegacy?.content?.schema, undefined);
+  assert.equal(deliveredLegacy?.content?.elements?.[0]?.text?.content, 'Legacy pre-upgrade alert');
+
+  // If Feishu returns HTTP 400 (channel_card_rejected) for Card 2.0, sendChannel degrades once to plain_text card instead of blocking.
+  await f.h.store.pg.sql`INSERT INTO channel_event_feed(event_key, project_id, event_type, dedup_key, incident, payload, created_at)
+    VALUES('multi-p102-fallback', '102', 'task.failed', 'multi-p102-fallback', 'task:fb1', '{"task_id":"fb1","error":"boom"}', ${now})`;
+  await worker.fanout();
+  now += 120_000;
+  const claimedFallback = await worker.claimNotification();
+  assert.ok(claimedFallback);
+  const prevSendHandler = f.wire.state.sendHandler;
+  let rejectFirstCardV2 = true;
+  f.wire.state.sendHandler = (_url, _init, request) => {
+    const parsed = JSON.parse(String(request.content || '{}'));
+    if (rejectFirstCardV2 && parsed.schema === '2.0') {
+      rejectFirstCardV2 = false;
+      return Response.json({ code: 200800, msg: 'mock card schema rejected' }, { status: 400 });
+    }
+    return prevSendHandler?.(_url, _init, request);
+  };
+  try {
+    const sentBeforeFb = f.wire.sent.length;
+    await worker.send(claimedFallback);
+    const [fbRow] = await f.h.store.pg.sql`SELECT state, remote_message_id FROM notification_outbox WHERE id=${claimedFallback.id}`;
+    assert.equal(fbRow.state, 'sent', 'card rejection must degrade to plain_text card instead of blocking');
+    assert.ok(fbRow.remote_message_id);
+    const deliveredFb = f.wire.sent.slice(sentBeforeFb).at(-1);
+    assert.equal(deliveredFb?.content?.elements?.[0]?.text?.tag, 'plain_text');
+    assert.match(String(deliveredFb?.content?.elements?.[0]?.text?.content ?? ''), /任务失败/);
+  } finally {
+    f.wire.state.sendHandler = prevSendHandler;
+  }
+
   // 4. Permission isolation: project member who does not own admin's DM cannot edit/delete admin's DM sub from either API!
   const observer = await f.member('perm-observer', { repository_ids: ['101'] });
   const obsProjList = await mgmtQuery(observer.client, '101', 'list_subscriptions');
