@@ -438,6 +438,78 @@ test('all card links are optional and unsafe/missing URLs are omitted cleanly', 
   assert.equal(collectCardButtons(noLinksAtAll.card).length, 0);
   assert.ok(!JSON.stringify(noLinksAtAll.card).includes('/actions'), 'must not fabricate misleading /actions URL for non-Actions event');
 
+  // board_data.uploaded with OIDC run_id must link to the project board page (not Actions run), and omit the button when origin is unset.
+  const boardWithRunAndOrigin = renderDirectTemplatePayload({
+    repo: 'acme/launchpad',
+    projectId: '101',
+    subscriptionId: 'sub-board',
+    subscriptionName: '看板数据更新',
+    chatId: 'chat-board',
+    eventType: 'board_data.uploaded',
+    incident: 'board_data:up_1',
+    timezone: 'Asia/Shanghai',
+    origin: 'https://console.example.test',
+    events: [{
+      sequence: 3,
+      type: 'board_data.uploaded',
+      at: Date.parse('2026-12-24T08:04:00Z'),
+      evidence: {
+        rule_name: 'Nightly Bench',
+        source: 'oidc',
+        paths: ['bench/latest.json'],
+        run_id: 55001,
+        actor: 'github-actions[bot]',
+      },
+    }],
+  });
+  const boardButtons = collectCardButtons(boardWithRunAndOrigin.card);
+  assert.deepEqual(boardButtons.map(b => b.text.content), ['查看看板', '管理订阅']);
+  assert.equal(boardButtons[0].behaviors[0].default_url, 'https://console.example.test/#/projects/101/integrations?tab=board');
+
+  const boardWithoutOrigin = renderDirectTemplatePayload({
+    repo: 'acme/launchpad',
+    projectId: '101',
+    subscriptionId: 'sub-board',
+    subscriptionName: '看板数据更新',
+    eventType: 'board_data.uploaded',
+    incident: 'board_data:up_2',
+    timezone: 'Asia/Shanghai',
+    origin: '',
+    events: [{
+      sequence: 4,
+      type: 'board_data.uploaded',
+      at: Date.parse('2026-12-24T08:05:00Z'),
+      evidence: {
+        rule_name: 'Nightly Bench',
+        source: 'oidc',
+        paths: ['bench/latest.json'],
+        run_id: 55002,
+      },
+    }],
+  });
+  assert.equal(collectCardButtons(boardWithoutOrigin.card).length, 0, 'board_data.uploaded without origin must not fall back to GitHub Actions run URL');
+
+  // Task event without origin falling back to run_id uses matching 「查看运行」 button label.
+  const taskRunFallback = renderDirectTemplatePayload({
+    repo: 'acme/launchpad',
+    projectId: '101',
+    subscriptionId: 'sub-task',
+    subscriptionName: '任务失败',
+    eventType: 'task.failed',
+    incident: 'task:t_run',
+    timezone: 'UTC',
+    origin: '',
+    events: [{
+      sequence: 5,
+      type: 'task.failed',
+      at: Date.parse('2026-12-24T08:06:00Z'),
+      evidence: { task_id: 't_run', run_id: 55003, error: 'timeout' },
+    }],
+  });
+  assert.deepEqual(collectCardButtons(taskRunFallback.card).map(b => [b.text.content, b.behaviors[0].default_url]), [
+    ['查看运行', 'https://github.com/acme/launchpad/actions/runs/55003'],
+  ]);
+
   // Reject unsafe URL schemes and credentialed URLs cleanly.
   assert.equal(
     directTemplateEventUrl('acme/launchpad', '101', 'https://console.example.test', {

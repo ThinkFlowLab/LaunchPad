@@ -200,6 +200,20 @@ export function directTemplateEventUrl(
   const consoleUrl = safeHttpUrl(evidence.console_url);
   if (consoleUrl) return consoleUrl;
 
+  const cleanProjectId = cleanStr(projectId, 128);
+  if (eventType === 'board_data.uploaded') {
+    if (base && cleanProjectId) {
+      return `${base}/#/projects/${encodeURIComponent(cleanProjectId)}/integrations?tab=board`;
+    }
+    return '';
+  }
+  if (eventType && PLATFORM_GOVERNANCE_EVENT_TYPES.has(eventType)) {
+    if (base && cleanProjectId) {
+      return `${base}/#/projects/${encodeURIComponent(cleanProjectId)}/overview`;
+    }
+    return '';
+  }
+
   if (base && evidence.task_id) {
     return `${base}/#/tasks/${encodeURIComponent(String(evidence.task_id))}`;
   }
@@ -225,16 +239,6 @@ export function directTemplateEventUrl(
     }
     if (eventType && ACTIONS_EVENT_TYPES.has(eventType)) {
       return `https://github.com/${validRepo}/actions`;
-    }
-  }
-
-  const cleanProjectId = cleanStr(projectId, 128);
-  if (base && cleanProjectId) {
-    if (eventType === 'board_data.uploaded') {
-      return `${base}/#/projects/${encodeURIComponent(cleanProjectId)}/integrations?tab=board`;
-    }
-    if (eventType && PLATFORM_GOVERNANCE_EVENT_TYPES.has(eventType)) {
-      return `${base}/#/projects/${encodeURIComponent(cleanProjectId)}/overview`;
     }
   }
   return '';
@@ -381,6 +385,7 @@ function resolveEventButtonLabel(eventType: string, evidence: Json, url: string)
   if (eventType.startsWith('task.')) {
     if (url.includes('/pull/')) return '查看 PR';
     if (url.includes('/issues/')) return '查看 Issue';
+    if (url.includes('/actions/runs/')) return '查看运行';
     return '查看任务';
   }
   if (posInt(evidence.pr_number)) return '查看 PR';
