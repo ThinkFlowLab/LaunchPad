@@ -6,7 +6,7 @@
 //   node test/framework/postgres-without-docker.mjs <new directory> [port]
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { postgresImage, postgresSettings } from './images.mjs';
 
@@ -32,14 +32,25 @@ async function get(url, headers) {
   return Buffer.from(await response.arrayBuffer());
 }
 
+const digestOf = body => 'sha256:' + createHash('sha256').update(body).digest('hex');
+
+// The runner image may already hold these objects, as files named by their digest. They are checked like a download, and
+// whatever is missing, because the image is older than the pinned digest, is downloaded.
+const preinstalled = '/opt/ci-cache/oci/blobs/sha256';
+
 async function download(kind, digest) {
+  const file = join(preinstalled, digest.slice('sha256:'.length));
+  if (existsSync(file)) {
+    const body = readFileSync(file);
+    if (digestOf(body) === digest) return body;
+  }
   for (let attempt = 1; ; attempt++) {
     const source = sources[(attempt - 1) % sources.length];
     try {
       source.token ??= get(`${source.tokens}scope=repository:${source.repository}:pull`).then(body => JSON.parse(body).token);
       const body = await get(`https://${source.registry}/v2/${source.repository}/${kind}/${digest}`,
         { authorization: `Bearer ${await source.token}`, accept: manifestTypes });
-      const actual = 'sha256:' + createHash('sha256').update(body).digest('hex');
+      const actual = digestOf(body);
       if (actual !== digest) throw new Error(`the content is ${actual}`);
       return body;
     } catch (error) {
