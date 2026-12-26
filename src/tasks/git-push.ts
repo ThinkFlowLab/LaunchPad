@@ -226,57 +226,85 @@ export async function pushBranchFromWorkspace(params: PushBranchParams): Promise
     let discoveredLiveBotPr = false;
     if (remoteHeadSha && !candidatePrNumber) {
       const repoOwner = String(repo.full_name || '').split('/')[0] || '';
-      if (repoOwner) {
-        const listedPrs = await github
-          .request('GET', github.path('/pulls?state=open&head=' + encodeURIComponent(`${repoOwner}:${branch}`)), undefined, true)
-          .catch(() => null);
-        const matchingOpenPr = Array.isArray(listedPrs)
-          ? listedPrs.find(
-              (p: any) =>
-                p &&
-                String(p.state || '').toLowerCase() === 'open' &&
-                String(p.head?.ref || '') === branch &&
-                (p.head?.repo?.id == null || String(p.head.repo.id) === repoId),
-            )
-          : null;
-        if (matchingOpenPr && Number.isSafeInteger(Number(matchingOpenPr.number)) && Number(matchingOpenPr.number) > 0) {
-          const prNum = Number(matchingOpenPr.number);
-          const ownedRow = await ownedBotPr(store, repoId, prNum);
-          const authoredByBot = Boolean(
-            ownedRow ||
-            (github.actorId && matchingOpenPr.user?.id != null && String(matchingOpenPr.user.id) === String(github.actorId)),
-          );
-          if (!authoredByBot) {
-            return {
-              error: 'branch_not_owned',
-              detail: `Refusing to push to branch "${branch}": open pull request #${prNum} on this branch is authored by another account.`,
-            };
-          }
-          const explicitlyTargeted = resolveTaskOwnedBotBranch(input, github.defaultBranch, policyBase) === branch;
-          if (!explicitlyTargeted) {
-            return {
-              error: 'branch_not_owned',
-              detail: `Branch "${branch}" already has open pull request #${prNum} not attached to this task.`,
-            };
-          }
-          candidatePrNumber = prNum;
-          liveExistingPr = matchingOpenPr;
-          discoveredLiveBotPr = true;
-          const existingBranchOwner = await botBranchOwner(store, repoId, branch);
-          if (ownedRow?.source_task_id) ownerTaskId = String(ownedRow.source_task_id);
-          else if (existingBranchOwner) ownerTaskId = String(existingBranchOwner);
-          if (!ownedRow && matchingOpenPr.id != null && github.actorId && String(matchingOpenPr.user?.id) === String(github.actorId) && String(matchingOpenPr.head?.repo?.id ?? repoId) === repoId) {
-            await registerBotPr(store, {
-              repository_id: repoId,
-              number: prNum,
-              pr_id: String(matchingOpenPr.id),
-              author_id: String(github.actorId),
-              head_repository_id: repoId,
-              branch,
-              sha: String(matchingOpenPr.head?.sha || remoteHeadSha),
-              source_task_id: existingBranchOwner ?? '',
-            });
-          }
+      if (!repoOwner) {
+        return {
+          error: 'branch_ownership_unverifiable',
+          branch,
+          detail: `Cannot verify open pull requests on existing remote branch "${branch}": repository owner is unavailable; refusing to push fail-closed.`,
+        };
+      }
+      let listedPrs: unknown;
+      try {
+        listedPrs = await github.request(
+          'GET',
+          github.path('/pulls?state=open&head=' + encodeURIComponent(`${repoOwner}:${branch}`)),
+          undefined,
+          true,
+        );
+      } catch (error) {
+        if (error instanceof TaskError && ['github_rate_limited', 'task_claim_revoked', 'maintenance_paused', 'preempted_by_priority'].includes(error.code)) {
+          throw error;
+        }
+        const reason = error instanceof TaskError
+          ? `${error.code}${error.detail ? ': ' + error.detail : ''}`
+          : (error instanceof Error ? error.message : String(error));
+        return {
+          error: 'branch_ownership_unverifiable',
+          branch,
+          detail: `Unable to verify open pull requests on existing remote branch "${branch}" (${redactor.text(reason).slice(0, 400)}); refusing to push fail-closed.`,
+        };
+      }
+      if (!Array.isArray(listedPrs)) {
+        return {
+          error: 'branch_ownership_unverifiable',
+          branch,
+          detail: `Unable to verify open pull requests on existing remote branch "${branch}" (unexpected non-list response); refusing to push fail-closed.`,
+        };
+      }
+      const matchingOpenPr = listedPrs.find(
+        (p: any) =>
+          p &&
+          String(p.state || '').toLowerCase() === 'open' &&
+          String(p.head?.ref || '') === branch &&
+          (p.head?.repo?.id == null || String(p.head.repo.id) === repoId),
+      );
+      if (matchingOpenPr && Number.isSafeInteger(Number(matchingOpenPr.number)) && Number(matchingOpenPr.number) > 0) {
+        const prNum = Number(matchingOpenPr.number);
+        const ownedRow = await ownedBotPr(store, repoId, prNum);
+        const authoredByBot = Boolean(
+          ownedRow ||
+          (github.actorId && matchingOpenPr.user?.id != null && String(matchingOpenPr.user.id) === String(github.actorId)),
+        );
+        if (!authoredByBot) {
+          return {
+            error: 'branch_not_owned',
+            detail: `Refusing to push to branch "${branch}": open pull request #${prNum} on this branch is authored by another account.`,
+          };
+        }
+        const explicitlyTargeted = resolveTaskOwnedBotBranch(input, github.defaultBranch, policyBase) === branch;
+        if (!explicitlyTargeted) {
+          return {
+            error: 'branch_not_owned',
+            detail: `Branch "${branch}" already has open pull request #${prNum} not attached to this task.`,
+          };
+        }
+        candidatePrNumber = prNum;
+        liveExistingPr = matchingOpenPr;
+        discoveredLiveBotPr = true;
+        const existingBranchOwner = await botBranchOwner(store, repoId, branch);
+        if (ownedRow?.source_task_id) ownerTaskId = String(ownedRow.source_task_id);
+        else if (existingBranchOwner) ownerTaskId = String(existingBranchOwner);
+        if (!ownedRow && matchingOpenPr.id != null && github.actorId && String(matchingOpenPr.user?.id) === String(github.actorId) && String(matchingOpenPr.head?.repo?.id ?? repoId) === repoId) {
+          await registerBotPr(store, {
+            repository_id: repoId,
+            number: prNum,
+            pr_id: String(matchingOpenPr.id),
+            author_id: String(github.actorId),
+            head_repository_id: repoId,
+            branch,
+            sha: String(matchingOpenPr.head?.sha || remoteHeadSha),
+            source_task_id: existingBranchOwner ?? '',
+          });
         }
       }
     }

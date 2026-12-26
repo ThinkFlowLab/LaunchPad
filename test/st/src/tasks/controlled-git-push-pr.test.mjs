@@ -853,8 +853,8 @@ test('continuing an existing draft or open bot PR branch separates target base_b
       mergeable_state: 'clean',
     },
   );
-  await seed(fx.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,created_at,updated_at) VALUES('prev-411','101','task.request','pr_opened','prev 411',411,'2026-01-01','2026-01-01')");
-  await seed(fx.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,created_at,updated_at) VALUES('prev-412','101','task.request','pr_opened','prev 412',412,'2026-01-01','2026-01-01')");
+  await seed(fx.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,created_at,updated_at) VALUES('prev-411','101','task.request','pr_opened','prev 411',?,411,'2026-01-01','2026-01-01')", JSON.stringify({ target: { type: 'issue', number: 411 } }));
+  await seed(fx.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,created_at,updated_at) VALUES('prev-412','101','task.request','pr_opened','prev 412',?,412,'2026-01-01','2026-01-01')", JSON.stringify({ target: { type: 'issue', number: 412 } }));
   await seed(fx.store, "INSERT INTO bot_branches(repository_id,branch,task_id) VALUES('101','bot/issue-411','prev-411')");
   await seed(fx.store, "INSERT INTO bot_branches(repository_id,branch,task_id) VALUES('101','bot/issue-412','prev-412')");
   await seed(fx.store, "INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions) VALUES('101',55,'9055','999','101','bot/issue-411',?,'prev-411',0)", draftPrHead0);
@@ -1064,6 +1064,61 @@ test('continuing an existing draft or open bot PR branch separates target base_b
   assert.equal(humanRefused.error, 'branch_not_owned', JSON.stringify(humanRefused));
   assert.match(humanRefused.detail, /authored by another account/);
   assert.equal(fx.readRef('bot/human-pr'), humanPrHead0, 'human PR branch must never be pushed');
+
+  // 4. Fail-closed PR ownership verification (#417 F1):
+  //    When GET /pulls?state=open&head=... fails (500, 403, 404/non-array), BOTH pushBranchFromWorkspace AND TaskEngine prepare
+  //    must fail closed instead of treating an existing remote bot/* branch as unowned/bot-owned.
+  for (const [label, override] of [
+    ['500 error', { status: 500, body: { message: 'Internal Server Error' } }],
+    ['403 missing pull_requests:read', { status: 403, body: { message: 'Resource not accessible by integration' } }],
+    ['non-array payload', { status: 200, body: { message: 'unexpected object' } }],
+    ['404 null payload', { status: 404, body: { message: 'Not Found' } }],
+  ]) {
+    fx.state.pullsListResponse = override;
+    try {
+      const pushBlocked = await pushBranchFromWorkspace({
+        store: fx.store, task: directTask, input: humanInput, workspace, redactor, guard: async () => {}, log: () => {},
+        apiUrl: fx.apiUrl, gitCache: fx.gitCache, budgetRole: 'dev',
+        args: { branch: 'bot/human-pr', expected_remote_sha: humanPrHead0 },
+        execution: `exec-fail-closed-${label}`, skipGates: true,
+      });
+      assert.equal(pushBlocked.error, 'branch_ownership_unverifiable', `${label}: ${JSON.stringify(pushBlocked)}`);
+      assert.equal(fx.readRef('bot/human-pr'), humanPrHead0, `${label}: remote branch must not be touched`);
+    } finally {
+      fx.state.pullsListResponse = null;
+    }
+  }
+
+  // TaskEngine prepare on target { type: 'branch', ref: 'bot/human-pr' } with non-array GET /pulls fails closed (retry_wait / branch_ownership_unverifiable)
+  // rather than adopting bot/human-pr as an owned bot_branch.
+  fx.state.pullsListResponse = { status: 200, body: { unexpected: true } };
+  let tUnverifiable;
+  try {
+    tUnverifiable = await runTask({
+      request: 'Attempt branch target when PR list lookup returns non-array',
+      target: { type: 'branch', ref: 'bot/human-pr' },
+      writes: ['pull_request'],
+      contract: { goal: 'Check fail-closed prepare', scope: ['human.txt'], criteria: ['fail closed'], endpoint: 'reviewable_pull_request' },
+    });
+  } finally {
+    fx.state.pullsListResponse = null;
+  }
+  assert.equal(tUnverifiable.status, 'retry_wait', JSON.stringify({ status: tUnverifiable.status, error: tUnverifiable.error_code }));
+  assert.equal(tUnverifiable.error_code, 'branch_ownership_unverifiable');
+  assert.equal(JSON.parse(tUnverifiable.input || '{}').bot_branch, undefined, 'must not mark bot_branch when ownership lookup failed');
+
+  // 5. Implicit Issue target hitting an existing Draft Bot PR (#417 F2):
+  //    target { type: 'issue', number: 411 } (WITHOUT ref: 'bot/issue-411') must preserve fail-closed object_closed_or_draft
+  //    instead of silently skipping Draft PR #55 and starting duplicate development from main.
+  const tImplicitDraft = await runTask({
+    request: 'Develop Issue #411 without naming the draft PR head branch',
+    target: { type: 'issue', number: 411 },
+    writes: ['pull_request'],
+    contract: { goal: 'Develop #411', scope: ['calc.mjs'], criteria: ['pass'], endpoint: 'reviewable_pull_request' },
+  });
+  assert.equal(tImplicitDraft.status, 'cancelled', JSON.stringify({ status: tImplicitDraft.status, error: tImplicitDraft.error_code }));
+  assert.equal(tImplicitDraft.error_code, 'object_closed_or_draft');
+  assert.equal(fx.state.prs.length, 3, 'implicit Issue target must not open a duplicate PR while Draft PR #55 exists');
 });
 
 

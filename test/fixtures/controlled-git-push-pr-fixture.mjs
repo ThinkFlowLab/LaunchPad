@@ -63,6 +63,7 @@ export async function createRealGitHubFixture(t, { app = false, installationPerm
     checkRuns: [],
     nextCheckRun: 5000,
     gitRequests: [],
+    pullsListResponse: null,
   };
 
   // Serve bare repo with dynamic token validation (accepts base token and minted App tokens).
@@ -176,7 +177,10 @@ export async function createRealGitHubFixture(t, { app = false, installationPerm
       return send([]);
     }
 
-    if (sub === '/pulls' && req.method === 'GET') return send(state.prs);
+    if (sub === '/pulls' && req.method === 'GET') {
+      if (state.pullsListResponse) return send(state.pullsListResponse.body, state.pullsListResponse.status);
+      return send(state.prs);
+    }
     if (sub === '/pulls' && req.method === 'POST') {
       const headSha = readRef(body.head);
       if (!headSha) return send({ message: `Head branch ${body.head} not found` }, 422);
