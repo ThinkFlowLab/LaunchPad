@@ -1,7 +1,8 @@
 import type { ApprovalEvaluationResult, ApprovalIgnoredApproval, ApprovalMode, ApprovalSignalId } from '../types.js';
-import type {
-  GateCheckRunView,
-  GateClassifierErrorCategory,
+import {
+  gatePublishedConclusion,
+  type GateCheckRunView,
+  type GateClassifierErrorCategory,
   GateErrorCategory,
   GateSignalState,
   GateSignalView,
@@ -23,7 +24,7 @@ const TRIGGER_LABEL: Record<GateTriggerSource, string> = {
 
 const MODE_LABEL: Record<ApprovalMode, string> = {
   shadow: 'shadow（只评估和展示，不阻断合入，也不自动入队）',
-  enforced: 'enforced（本检查当前同样只评估和展示，不阻断合入，也不自动入队）',
+  enforced: 'enforced（检查不通过时阻断合入；策略和项目设置都允许时自动入队）',
 };
 
 const SIGNAL_LABEL: Record<ApprovalSignalId, string> = {
@@ -81,10 +82,14 @@ const cell = (value: string) => value.replace(/[\r\n\t]+/g, ' ').trim().slice(0,
 
 const clip = (text: string) => (text.length > GATE_MAX_SUMMARY_CHARS ? `${text.slice(0, GATE_MAX_SUMMARY_CHARS)}\n\n（内容过长，已截断）` : text);
 
-/** `satisfied` only when a human may merge. The outcome never blocks: it drives a `success` or `neutral` conclusion. */
+/** `satisfied` only when a human may merge. */
 export const gateOutcome = (evaluation: Pick<ApprovalEvaluationResult, 'would_allow_merge'>): 'satisfied' | 'pending' =>
   evaluation.would_allow_merge ? 'satisfied' : 'pending';
 
+/**
+ * The advisory conclusion stored in `approval_gate_evaluations.conclusion`: it ignores the policy mode. The conclusion
+ * actually published is derived from the stored mode, outcome and `block_merge` by `gatePublishedConclusion`.
+ */
 export const gateConclusion = (evaluation: Pick<ApprovalEvaluationResult, 'would_allow_merge'>): 'success' | 'neutral' =>
   evaluation.would_allow_merge ? 'success' : 'neutral';
 
@@ -123,9 +128,10 @@ function missingItems(evaluation: ApprovalEvaluationResult): string[] {
 export function buildGateCheckView(input: GateCheckViewInput): GateCheckRunView {
   const e = input.evaluation;
   const outcome = gateOutcome(e);
-  const title = outcome === 'satisfied'
-    ? `审批建议：人工审批已满足 · 策略 r${input.policy_revision} · ${e.mode}`
-    : `审批建议：还差 ${e.missing_approvals} 项人工审批 · 策略 r${input.policy_revision} · ${e.mode}`;
+  const conclusion = gatePublishedConclusion({ mode: e.mode, outcome, block_merge: e.block_merge });
+  // `shadow` only advises; `enforced` is the merge decision, and its check fails until the policy allows the merge.
+  const enforced = e.mode === 'enforced';
+  const title = `${enforced ? '审批检查' : '审批建议'}：${outcome === 'satisfied' ? '人工审批已满足' : `还差 ${e.missing_approvals} 项人工审批`} · 策略 r${input.policy_revision} · ${e.mode}`;
   const required = new Set(e.required_signals);
   const floorFiles = [...new Set(e.floor_hits.flatMap(hit => hit.files))];
   const floorFileCount = e.floor_hits.reduce((count, hit) => count + hit.files.length, 0);
@@ -136,7 +142,7 @@ export function buildGateCheckView(input: GateCheckViewInput): GateCheckRunView 
       ? `异常：${CLASSIFIER_LABEL[input.classifier_error_category]}，本次按平台红线处理`
       : '正常';
   const lines: string[] = [
-    '## 审批策略评估（仅供参考）',
+    enforced ? '## 审批策略评估（已启用阻断）' : '## 审批策略评估（仅供参考）',
     '',
     `- 策略版本：r${input.policy_revision}（定义版本 ${cell(e.definitions_version)}）`,
     `- 当前模式：${MODE_LABEL[e.mode]}`,
@@ -168,10 +174,14 @@ export function buildGateCheckView(input: GateCheckViewInput): GateCheckRunView 
     '',
     '### 结论',
     '',
-    `- 合入建议：${outcome === 'satisfied' ? '人工审批已满足，可以合入' : `还差 ${e.missing_approvals} 项人工审批`}`,
-    `- 自动入队条件：${items.length ? `尚未满足：${items.join('；')}` : '已满足'}（本检查不会自动入队）`,
+    enforced
+      ? `- 合入结论：${conclusion === 'success' ? '人工审批已满足，允许合入' : `还差 ${e.missing_approvals} 项人工审批，本检查未通过，合入被阻断`}`
+      : `- 合入建议：${outcome === 'satisfied' ? '人工审批已满足，可以合入' : `还差 ${e.missing_approvals} 项人工审批`}`,
+    enforced
+      ? `- 自动入队条件：${items.length ? `尚未满足：${items.join('；')}` : '已满足'}（还需项目设置允许自动合入；已在合并队列中的 PR 不会重复入队）`
+      : `- 自动入队条件：${items.length ? `尚未满足：${items.join('；')}` : '已满足'}（本检查不会自动入队）`,
   );
-  return { conclusion: outcome === 'satisfied' ? 'success' : 'neutral', title, summary: clip(lines.join('\n')) };
+  return { conclusion, title, summary: clip(lines.join('\n')) };
 }
 
 export interface GateFailureViewInput {
@@ -181,18 +191,24 @@ export interface GateFailureViewInput {
   mode: ApprovalMode | null;
 }
 
-/** A failed evaluation says so. Its conclusion is `neutral`, never `success`. */
+/**
+ * A failed evaluation says so. Its conclusion is `neutral`, never `success`, unless the policy is `enforced`: an
+ * `enforced` repository then gets `failure`, because an evaluation without a result cannot allow a merge.
+ */
 export function buildGateFailureView(input: GateFailureViewInput): GateCheckRunView {
+  const conclusion = gatePublishedConclusion({ mode: input.mode, outcome: 'evaluation_failed', block_merge: null });
   const title = `评估失败：${ERROR_LABEL[input.error_category]}`;
   const summary = [
     '## 审批策略评估失败',
     '',
-    '本次评估没有得到结果，不能视为通过。下一次 PR 事件会重新评估。',
+    conclusion === 'failure'
+      ? '本次评估没有得到结果，不能视为通过。当前策略为 enforced 模式，本检查未通过，合入被阻断。下一次 PR 事件会重新评估。'
+      : '本次评估没有得到结果，不能视为通过。下一次 PR 事件会重新评估。',
     '',
     `- 策略版本：${input.policy_revision === null ? '未能读取' : `r${input.policy_revision}`}`,
     `- 当前模式：${input.mode ? MODE_LABEL[input.mode] : '未能读取'}`,
     `- 触发来源：${TRIGGER_LABEL[input.trigger]}`,
     `- 失败类别：${ERROR_LABEL[input.error_category]}（${input.error_category}）`,
   ].join('\n');
-  return { conclusion: 'neutral', title, summary };
+  return { conclusion, title, summary };
 }

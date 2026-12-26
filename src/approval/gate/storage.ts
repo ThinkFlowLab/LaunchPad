@@ -1,6 +1,6 @@
 import type { Queryable } from '../../db/database.js';
 import type { Store } from '../../storage/database.js';
-import type { ApprovalGateEvaluationRecord } from './types.js';
+import type { ApprovalGateActionRecord, ApprovalGateEvaluationRecord } from './types.js';
 
 /**
  * Writes one head's evaluation. A later evaluation of the same head replaces the stored result and counts itself, so
@@ -30,6 +30,24 @@ export async function writeApprovalGateEvaluation(sql: Queryable, repositoryId: 
       classifier_error_category=EXCLUDED.classifier_error_category, error_category=EXCLUDED.error_category,
       check_run_id=EXCLUDED.check_run_id, evaluated_at=EXCLUDED.evaluated_at,
       evaluation_count=approval_gate_evaluations.evaluation_count + 1`;
+}
+
+/**
+ * Records one gate action. Repeating the same action with the same outcome on the same head updates the existing row
+ * (latest target commit, latest Check Run, one more occurrence) instead of adding a duplicate.
+ */
+export async function recordApprovalGateAction(
+  sql: Queryable,
+  repositoryId: string,
+  record: ApprovalGateActionRecord,
+): Promise<void> {
+  await sql`INSERT INTO approval_gate_actions(
+      repository_id, pr_number, head_sha, target_sha, action, outcome, initiator, check_run_id, detail)
+    VALUES(${repositoryId}, ${record.pr_number}, ${record.head_sha}, ${record.target_sha}, ${record.action},
+      ${record.outcome}, ${record.initiator}, ${record.check_run_id}, ${JSON.stringify(record.detail)}::text::jsonb)
+    ON CONFLICT (repository_id, pr_number, head_sha, action, outcome, initiator) DO UPDATE SET
+      target_sha=EXCLUDED.target_sha, check_run_id=EXCLUDED.check_run_id, detail=EXCLUDED.detail,
+      occurrence_count=approval_gate_actions.occurrence_count + 1, last_at=now()`;
 }
 
 export async function upsertApprovalGateEvaluation(store: Pick<Store, 'pg'>, repositoryId: string, record: ApprovalGateEvaluationRecord): Promise<void> {

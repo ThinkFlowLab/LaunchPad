@@ -413,7 +413,8 @@ export async function postCodeReviewCheckRun(github: GitHub, input: CodeReviewCh
 export interface NamedCheckRunInput {
   checkName: string;
   headSha: string;
-  conclusion: 'success' | 'neutral' | 'skipped';
+  /** `failure` is published only by a feature that enforces a rule, such as the approval gate in `enforced` mode. */
+  conclusion: 'success' | 'neutral' | 'skipped' | 'failure';
   title: string;
   summary: string;
   annotations?: CodeReviewCheckAnnotation[];
