@@ -35,7 +35,7 @@ const policyDocument = (overrides = {}) => parseApprovalPolicy({
 
 const check = (name, status, conclusion, started_at = '2026-12-25T00:00:00Z', id = 1) => ({ name, status, conclusion, started_at, id });
 
-test('approval gate signals: each signal reads its own check, ci_green reads every other check, a signal without a source says so', () => {
+test('approval gate signals: each signal reads its own check, ci_green reads every other check, security_clean reads the CodeQL checks', () => {
   const views = gateSignalViews([
     check('unit', 'completed', 'success'),
     check('e2e', 'completed', 'failure'),
@@ -49,8 +49,21 @@ test('approval gate signals: each signal reads its own check, ci_green reads eve
   assert.deepEqual(bySignal.review_clean, { signal: 'review_clean', check_name: 'launchpad/code-review', state: 'pending' });
   // The gate's own queued run is not part of ci_green, otherwise the first evaluation would always see itself pending.
   assert.deepEqual(bySignal.ci_green, { signal: 'ci_green', check_name: null, state: 'failed' });
-  assert.deepEqual(bySignal.security_clean, { signal: 'security_clean', check_name: null, state: 'no_source' });
+  // Without a code scanning check on the head the signal has not run.
+  assert.deepEqual(bySignal.security_clean, { signal: 'security_clean', check_name: 'CodeQL', state: 'absent' });
   assert.deepEqual(satisfiedGateSignals(views), ['unit_green', 'ai_review_clean'].filter(s => bySignal[s].state === 'satisfied'));
+});
+
+test('approval gate signals: security_clean reads every check whose name starts with CodeQL, whatever the case, by each one\'s newest run', () => {
+  const security = runs => gateSignalViews(runs).find(view => view.signal === 'security_clean');
+  assert.equal(security([check('CodeQL', 'completed', 'success')]).state, 'satisfied');
+  assert.equal(security([check('codeql', 'completed', 'success'), check('CodeQL Results', 'completed', 'neutral')]).state, 'satisfied');
+  assert.equal(security([check('CodeQL', 'in_progress', null)]).state, 'pending');
+  assert.equal(security([check('CodeQL / javascript', 'completed', 'success'), check('CodeQL / python', 'completed', 'failure')]).state, 'failed');
+  // A failure that a newer run of the same check replaced no longer describes the head.
+  assert.equal(security([check('CodeQL', 'completed', 'failure', '2026-12-25T00:00:00Z', 5), check('CodeQL', 'completed', 'success', '2026-12-25T01:00:00Z', 9)]).state, 'satisfied');
+  // Other scanners are not mapped yet: their checks do not feed the signal.
+  assert.equal(security([check('Semgrep', 'completed', 'success')]).state, 'absent');
 });
 
 test('approval gate signals: ci_green passes only when every other check passed, and the newest re-run of a check is the one that counts', () => {
@@ -68,11 +81,11 @@ test('approval gate signals: ci_green passes only when every other check passed,
   assert.equal(ciGreen([check('unit', 'completed', 'failure', '2026-12-25T00:00:00Z', 5), check('unit', 'completed', 'success', '2026-12-25T01:00:00Z', 9)]), 'satisfied');
   assert.equal(ciGreen([check('unit', 'completed', 'success', '2026-12-25T00:00:00Z', 5), check('unit', 'completed', 'failure', '2026-12-25T01:00:00Z', 9)]), 'failed');
   assert.equal(ciGreen([check('unit', 'completed', 'failure', '2026-12-25T00:00:00Z', 5), check('unit', 'in_progress', null, '2026-12-25T01:00:00Z', 9)]), 'pending');
-  const noSource = gateSignalViews([]).find(view => view.signal === 'security_clean');
-  assert.equal(noSource.state, 'no_source');
+  const noScan = gateSignalViews([]).find(view => view.signal === 'security_clean');
+  assert.equal(noScan.state, 'absent');
 });
 
-test('approval gate check run: a satisfied evaluation is success, an unsatisfied one is neutral, in both policy modes', () => {
+test('approval gate check run: a satisfied evaluation is success; an unsatisfied one is neutral in shadow and fails in enforced', () => {
   const approval = { login: 'maint', kind: 'human', is_maintainer: true, state: 'approved' };
   const signals = gateSignalViews([check('unit', 'completed', 'success')]);
   const satisfied = evaluateApproval(policyDocument(), { files: ['src/a.ts'], matched_risk_type_ids: ['routine'], approvals: [approval], signals: satisfiedGateSignals(signals) });
@@ -85,7 +98,7 @@ test('approval gate check run: a satisfied evaluation is success, an unsatisfied
   assert.match(view.summary, /语义分类器：正常/);
   assert.match(view.summary, /需要 1 项人工审批，已满足 1 项，还差 0 项。/);
   assert.match(view.summary, /\| 单元测试（unit_green） \| `unit` \| 通过 \| 是 \|/);
-  assert.match(view.summary, /\| 安全检查（security_clean） \| — \| 暂无信号来源 \| 否 \|/);
+  assert.match(view.summary, /\| 安全检查（security_clean） \| 以 `CodeQL` 开头的全部检查 \| 未运行 \| 否 \|/);
   assert.match(view.summary, /\| 全部检查通过（ci_green） \| head 上的全部检查（不含本检查） \| 通过 \| 否 \|/);
   assert.match(view.summary, /- 合入建议：人工审批已满足，可以合入/);
   assert.match(view.summary, /- 自动入队条件：已满足（本检查不会自动入队）/);
@@ -97,12 +110,16 @@ test('approval gate check run: a satisfied evaluation is success, an unsatisfied
   assert.match(pendingView.summary, /- 合入建议：还差 1 项人工审批/);
   assert.match(pendingView.summary, /- 自动入队条件：尚未满足：还差 1 项审批；还差 1 个信号（单元测试（unit_green））（本检查不会自动入队）/);
 
-  // `enforced` is saved by an administrator, but this check still only reports.
+  // `enforced` is saved by an administrator: the check is then the merge decision and fails until the policy allows the merge.
   const enforced = evaluateApproval(policyDocument({ mode: 'enforced' }), { files: ['src/a.ts'], matched_risk_type_ids: ['routine'], approvals: [], signals: [] });
   const enforcedView = buildGateCheckView({ trigger: 'pr_opened', policy_revision: 4, evaluation: enforced, signals: gateSignalViews([]), classifier_error_category: null, classifier_not_configured: false });
-  assert.equal(enforcedView.conclusion, 'neutral');
-  assert.match(enforcedView.title, /enforced$/);
-  assert.match(enforcedView.summary, /当前模式：enforced（本检查当前同样只评估和展示，不阻断合入，也不自动入队）/);
+  assert.equal(enforcedView.conclusion, 'failure');
+  assert.equal(enforced.block_merge, true);
+  assert.equal(enforcedView.title, '审批检查：还差 1 项人工审批 · 策略 r4 · enforced');
+  assert.match(enforcedView.summary, /## 审批策略评估（已启用阻断）/);
+  assert.match(enforcedView.summary, /当前模式：enforced（检查不通过时阻断合入；策略和项目设置都允许时自动入队）/);
+  assert.match(enforcedView.summary, /- 合入结论：还差 1 项人工审批，本检查未通过，合入被阻断/);
+  assert.match(enforcedView.summary, /- 自动入队条件：尚未满足：还差 1 项审批；还差 1 个信号（单元测试（unit_green））（还需项目设置允许自动合入；已在合并队列中的 PR 不会重复入队）/);
 });
 
 test('approval gate check run: the text names the platform floor, the ignored approvals and the classifier failure', () => {
@@ -133,7 +150,7 @@ test('approval gate check run: a policy without risk types says the classifier d
   assert.match(view.summary, /- 语义分类器：未运行（策略没有配置风险类型）/);
 });
 
-test('approval gate check run: a failed evaluation is neutral, says it failed and why, and never claims a pass', () => {
+test('approval gate check run: a failed evaluation is neutral in shadow, fails in enforced and with an unknown mode, says it failed and why, and never claims a pass', () => {
   for (const [category, label] of [['github_api', '读取 GitHub 数据失败'], ['check_run_write', '写入检查结果失败'], ['storage', '写入评估记录失败']]) {
     const view = buildGateFailureView({ trigger: 'checks_completed', error_category: category, policy_revision: 3, mode: 'shadow' });
     assert.equal(view.conclusion, 'neutral');
@@ -143,10 +160,19 @@ test('approval gate check run: a failed evaluation is neutral, says it failed an
     assert.match(view.summary, new RegExp(`- 失败类别：${label}（${category}）`));
     assert.match(view.summary, /- 策略版本：r3/);
     assert.doesNotMatch(view.summary, /合入建议|可以合入/);
+
+    const enforced = buildGateFailureView({ trigger: 'checks_completed', error_category: category, policy_revision: 3, mode: 'enforced' });
+    assert.equal(enforced.conclusion, 'failure');
+    assert.match(enforced.summary, /当前策略为 enforced 模式，本检查未通过，合入被阻断/);
   }
+  // GitHub counts `neutral` as passing a required check, so a mode that could not be read never publishes one.
   const unknown = buildGateFailureView({ trigger: 'pr_opened', error_category: 'internal', policy_revision: null, mode: null });
+  assert.equal(unknown.conclusion, 'failure');
   assert.match(unknown.summary, /- 策略版本：未能读取/);
   assert.match(unknown.summary, /- 当前模式：未能读取/);
+  const unreadable = buildGateFailureView({ trigger: 'checks_completed', error_category: 'policy_unreadable', policy_revision: null, mode: null });
+  assert.equal(unreadable.conclusion, 'failure');
+  assert.equal(unreadable.title, '评估失败：策略不可读');
 });
 
 test('approval gate check run: hostile or oversized text cannot break the check text, and no error detail is echoed', () => {
@@ -306,6 +332,12 @@ function fakeGithub(options = {}) {
         return state.files.slice((page - 1) * 100, page * 100).map(filename => ({ filename, status: 'modified', additions: 1, deletions: 0 }));
       }
       if (path.startsWith('/repos/o/r/pulls/7/reviews?')) return state.reviews;
+      const permission = path.match(/^\/repos\/o\/r\/collaborators\/([^/]+)\/permission$/);
+      if (permission) {
+        // Asked only for a reviewer the collaborator cache does not list at all.
+        if (options.failPermissionLookup) throw new Error('403 forbidden');
+        return { permission: options.collaboratorPermissions?.[permission[1]] ?? 'read' };
+      }
       const checkRuns = path.match(/^\/repos\/o\/r\/commits\/([0-9a-f]{40})\/check-runs\?(.*)$/);
       if (checkRuns) {
         if (checkRuns[2].includes('check_name=')) return { check_runs: state.gateRuns.filter(run => run.head_sha === checkRuns[1]) };
@@ -331,6 +363,7 @@ function fakeGithub(options = {}) {
 /** The few control-plane reads of one evaluation, answered from fixed rows; the evaluation row write is captured. */
 function fakeStore(options = {}) {
   const writes = [];
+  const actionWrites = [];
   const policy = options.policy === undefined ? policyDocument(options.policyOverrides) : options.policy;
   const sql = async (strings, ...values) => {
     const text = strings.join('?');
@@ -338,6 +371,12 @@ function fakeStore(options = {}) {
       writes.push(values);
       return [];
     }
+    if (text.includes('INSERT INTO approval_gate_actions')) {
+      actionWrites.push(values);
+      return [];
+    }
+    // The stored evaluation of one head, as the merge decision reads it.
+    if (text.includes('FROM approval_gate_evaluations')) return options.evaluations?.[values[1]] ?? [];
     if (text.includes('FROM repositories')) {
       if (options.failRepositoryRead) throw new Error('connection reset');
       return options.repositoryMissing ? [] : [{ id: '201', full_name: 'o/r', owner_id: '9', account_id: 'acc' }];
@@ -349,7 +388,7 @@ function fakeStore(options = {}) {
     if (text.includes('github_repository_collaborators')) return values.some(value => String(value) === '111') ? [{ '?column?': 1 }] : [];
     throw new Error(`unexpected query ${text.slice(0, 60)}`);
   };
-  return { pg: { sql }, writes };
+  return { pg: { sql }, writes, actionWrites };
 }
 
 const rowValue = (writes, name) => {
