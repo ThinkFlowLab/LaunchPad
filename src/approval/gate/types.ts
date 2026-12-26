@@ -38,9 +38,10 @@ export type GatePublishedConclusion = 'success' | 'neutral' | 'failure';
  * The Check Run conclusion the gate publishes. This is the only place the rule lives: publishing a check and reading a
  * stored evaluation for display both go through it.
  *
- * - A failed evaluation is `failure` in `enforced` mode and `neutral` otherwise. When the policy could not be read the
- *   mode is unknown, and the gate reports like `shadow` so that a repository which never opted into enforcement keeps
- *   its advisory behaviour.
+ * - A failed evaluation is `neutral` in `shadow` mode and `failure` in every other case, including a mode that could not
+ *   be read: GitHub counts `neutral` as passing a required check, so an unreadable policy must never produce `neutral`
+ *   or `success`. A failure caused by an unreadable policy is not published on a pull request head at all (see the
+ *   evaluator), so there the check simply stays absent and GitHub keeps waiting.
  * - A completed evaluation is `failure` only when the engine says the merge is blocked; signals such as
  *   `security_clean` never change the conclusion, they only decide whether an automatic enqueue is allowed.
  */
@@ -49,15 +50,15 @@ export function gatePublishedConclusion(input: {
   outcome: GateOutcome;
   block_merge: boolean | null;
 }): GatePublishedConclusion {
-  if (input.outcome === 'evaluation_failed') return input.mode === 'enforced' ? 'failure' : 'neutral';
+  if (input.outcome === 'evaluation_failed') return input.mode === 'shadow' ? 'neutral' : 'failure';
   return input.block_merge === true ? 'failure' : 'success';
 }
 
 /** Actions the gate records in `approval_gate_actions`. */
-export const GATE_ACTION_NAMES = ['queue_check_published', 'enforced_failure_published', 'enqueue'] as const;
+export const GATE_ACTION_NAMES = ['queue_check_published', 'enforced_failure_published', 'enqueue', 'merge'] as const;
 export type GateActionName = (typeof GATE_ACTION_NAMES)[number];
 
-export const GATE_ACTION_OUTCOMES = ['success', 'neutral', 'failure', 'enqueued', 'failed', 'refused'] as const;
+export const GATE_ACTION_OUTCOMES = ['success', 'neutral', 'failure', 'enqueued', 'merged', 'failed', 'refused'] as const;
 export type GateActionOutcome = (typeof GATE_ACTION_OUTCOMES)[number];
 
 /**
@@ -148,7 +149,7 @@ export interface GateEvaluationFailure {
 
 export type GateEvaluation = GateEvaluationSuccess | GateEvaluationFailure;
 
-export type GateSkipReason = 'repository_missing' | 'policy_not_saved' | 'pull_request_missing' | 'stale_head' | 'pull_request_closed';
+export type GateSkipReason = 'repository_missing' | 'policy_not_saved' | 'pull_request_missing' | 'stale_head' | 'pull_request_closed' | 'not_in_queue';
 
 export interface GateCheckRunView {
   conclusion: GatePublishedConclusion;

@@ -1,6 +1,7 @@
 import type { Json } from '../../core/security.js';
 import type { GitHub } from '../../github/client.js';
 import type { Store } from '../../storage/database.js';
+import { parseMergeQueueBranch } from '../../review/merge-queue.js';
 import { evaluateApprovalGate, type EvaluateApprovalGateOptions, type EvaluateApprovalGateResult, type GateLog } from './service.js';
 import type { GateTriggerSource } from './types.js';
 
@@ -11,9 +12,14 @@ import type { GateTriggerSource } from './types.js';
 
 export interface ApprovalGateTrigger {
   prNumber: number;
-  /** The head the event reported, or null when the event carried none for this pull request. */
+  /**
+   * The head the event reported, or null when the event carried none for this pull request. For a merge queue suite
+   * this is the queue's temporary commit, which the check is then published on instead of on the pull request head.
+   */
   headSha: string | null;
   trigger: GateTriggerSource;
+  /** True when the check suite ran on the merge queue's temporary commit for this pull request. */
+  mergeGroup?: boolean;
 }
 
 export interface ApprovalGateWebhookOptions {
@@ -30,7 +36,8 @@ const sha = (value: unknown) => (typeof value === 'string' && /^[0-9a-f]{40}$/i.
 
 /**
  * The evaluations one webhook delivery asks for: a new or updated pull request, a submitted or dismissed review, or a
- * completed check suite. A suite raised by a direct branch push lists no pull request, so it asks for nothing.
+ * completed check suite. A suite raised by a direct branch push lists no pull request, so it asks for nothing, except
+ * for a suite on the merge queue's temporary branch, which names its pull request.
  */
 export function approvalGateTriggersFromWebhook(event: string, payload: Json): ApprovalGateTrigger[] {
   const action = typeof payload?.action === 'string' ? payload.action : '';
@@ -46,8 +53,14 @@ export function approvalGateTriggersFromWebhook(event: string, payload: Json): A
     const suite = (payload?.check_suite ?? null) as Record<string, any> | null;
     if (suite && (action === 'completed' || (!action && suite.status === 'completed'))) {
       const suiteHead = sha(suite.head_sha);
+      const entries = Array.isArray(suite.pull_requests) ? suite.pull_requests : [];
+      if (!entries.length) {
+        // A suite on the merge queue's temporary commit lists no pull request; the branch name names it.
+        const queue = parseMergeQueueBranch(suite.head_branch);
+        if (queue && suiteHead) triggers.push({ prNumber: queue.prNumber, headSha: suiteHead, trigger: 'checks_completed', mergeGroup: true });
+      }
       const seen = new Set<number>();
-      for (const entry of Array.isArray(suite.pull_requests) ? suite.pull_requests : []) {
+      for (const entry of entries) {
         const number = prNumber(entry?.number);
         if (!number || seen.has(number)) continue;
         seen.add(number);
@@ -98,6 +111,7 @@ export function scheduleApprovalGateEvaluation(store: Store, repositoryId: strin
       prNumber: current.prNumber,
       trigger: current.trigger,
       eventHeadSha: current.headSha,
+      mergeGroup: current.mergeGroup === true,
       githubUrl: options.githubUrl,
       github: options.github,
       classifierFactory: options.classifierFactory,

@@ -13,14 +13,22 @@ export interface GateCheckRun {
 }
 
 /**
- * The check name each single-check signal is read from. A signal without an entry here has no source yet and is
- * reported as `no_source`; `security_clean` is such a signal until a security check exists.
+ * The check name each single-check signal is read from. A signal without an entry here and without a prefix below has
+ * no source yet and is reported as `no_source`.
  */
 export const GATE_SIGNAL_CHECK_NAMES: Partial<Record<ApprovalSignalId, string>> = {
   unit_green: 'unit',
   e2e_green: 'e2e',
   review_clean: CODE_REVIEW_CHECK_NAME,
   ai_review_clean: CODE_REVIEW_CHECK_NAME,
+};
+
+/**
+ * Signals read from every check whose name starts with the given prefix, ignoring case. `security_clean` reads the
+ * code scanning checks GitHub runs (CodeQL); mapping other scanners is a later change to this registry, not to a policy.
+ */
+export const GATE_SIGNAL_CHECK_PREFIXES: Partial<Record<ApprovalSignalId, string>> = {
+  security_clean: 'CodeQL',
 };
 
 /** Satisfied when every other check on the head has completed and passed. */
@@ -65,12 +73,22 @@ export function latestCheckRuns(runs: readonly GateCheckRun[]): GateCheckRun[] {
   return [...latest.values()];
 }
 
-function ciGreenState(runs: readonly GateCheckRun[], excluded: readonly string[]): Exclude<GateSignalState, 'no_source'> {
-  const others = latestCheckRuns(runs).filter(run => !excluded.includes(run.name));
-  if (!others.length) return 'absent';
-  if (others.every(isPassing)) return 'satisfied';
+/** State of one group of checks: absent when there is none, satisfied when all pass, failed once one has failed, else pending. */
+function groupState(runs: readonly GateCheckRun[]): Exclude<GateSignalState, 'no_source'> {
+  if (!runs.length) return 'absent';
+  if (runs.every(isPassing)) return 'satisfied';
   // A failure is final for this head; checks still running only matter when nothing has failed.
-  return others.some(run => run.status === 'completed' && !isPassing(run)) ? 'failed' : 'pending';
+  return runs.some(run => run.status === 'completed' && !isPassing(run)) ? 'failed' : 'pending';
+}
+
+function ciGreenState(runs: readonly GateCheckRun[], excluded: readonly string[]): Exclude<GateSignalState, 'no_source'> {
+  return groupState(latestCheckRuns(runs).filter(run => !excluded.includes(run.name)));
+}
+
+/** The latest run of every check whose name starts with `prefix`, ignoring case. */
+export function latestPrefixedCheckRuns(runs: readonly GateCheckRun[], prefix: string): GateCheckRun[] {
+  const needle = prefix.toLowerCase();
+  return latestCheckRuns(runs).filter(run => run.name.toLowerCase().startsWith(needle));
 }
 
 /**
@@ -81,6 +99,8 @@ export function gateSignalViews(runs: readonly GateCheckRun[], options: { exclud
   const excluded = [APPROVAL_GATE_CHECK_NAME, ...(options.exclude ?? [])];
   return APPROVAL_SIGNAL_IDS.map(signal => {
     if (signal === CI_GREEN_SIGNAL) return { signal, check_name: null, state: ciGreenState(runs, excluded) };
+    const prefix = GATE_SIGNAL_CHECK_PREFIXES[signal];
+    if (prefix) return { signal, check_name: prefix, state: groupState(latestPrefixedCheckRuns(runs, prefix)) };
     const checkName = GATE_SIGNAL_CHECK_NAMES[signal];
     if (!checkName) return { signal, check_name: null, state: 'no_source' };
     return { signal, check_name: checkName, state: checkRunState(latestCheckRun(runs, checkName)) };

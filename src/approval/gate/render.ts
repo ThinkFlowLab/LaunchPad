@@ -1,4 +1,5 @@
 import type { ApprovalEvaluationResult, ApprovalIgnoredApproval, ApprovalMode, ApprovalSignalId } from '../types.js';
+import { GATE_SIGNAL_CHECK_PREFIXES } from './signals.js';
 import {
   gatePublishedConclusion,
   type GateCheckRunView,
@@ -55,7 +56,7 @@ const CLASSIFIER_LABEL: Record<GateClassifierErrorCategory, string> = {
 const ERROR_LABEL: Record<GateErrorCategory, string> = {
   github_api: '读取 GitHub 数据失败',
   check_run_write: '写入检查结果失败',
-  policy_unreadable: '读取审批策略失败',
+  policy_unreadable: '策略不可读',
   storage: '写入评估记录失败',
   internal: '评估过程发生内部错误',
 };
@@ -102,6 +103,8 @@ export interface GateCheckViewInput {
   classifier_error_category: GateClassifierErrorCategory | null;
   /** True when the policy configures no risk type, so the classifier was not run. */
   classifier_not_configured: boolean;
+  /** The merge queue's temporary commit the check is published on, for an evaluation made inside the merge queue. */
+  queue_commit_sha?: string | null;
 }
 
 const approvalsLine = (evaluation: ApprovalEvaluationResult) => evaluation.required_approvals === 0
@@ -110,6 +113,8 @@ const approvalsLine = (evaluation: ApprovalEvaluationResult) => evaluation.requi
 
 const signalSource = (view: GateSignalView) => {
   if (view.signal === 'ci_green') return 'head 上的全部检查（不含本检查）';
+  const prefix = GATE_SIGNAL_CHECK_PREFIXES[view.signal as ApprovalSignalId];
+  if (prefix) return `以 \`${cell(prefix)}\` 开头的全部检查`;
   return view.check_name ? `\`${cell(view.check_name)}\`` : '—';
 };
 
@@ -147,6 +152,9 @@ export function buildGateCheckView(input: GateCheckViewInput): GateCheckRunView 
     `- 策略版本：r${input.policy_revision}（定义版本 ${cell(e.definitions_version)}）`,
     `- 当前模式：${MODE_LABEL[e.mode]}`,
     `- 触发来源：${TRIGGER_LABEL[input.trigger]}`,
+    ...(input.queue_commit_sha
+      ? [`- 评估位置：合并队列的临时提交 \`${cell(input.queue_commit_sha.slice(0, 12))}\`，只判断人工审批，不等待队列里的其他检查`]
+      : []),
     `- 平台红线：${e.floor_triggered
       ? `已触发：${e.floor_hits.map(hit => `${cell(hit.risk_type_id)}（${hit.codes.map(cell).join(', ')}）`).join('；')}`
       : '未触发'}`,
@@ -192,8 +200,9 @@ export interface GateFailureViewInput {
 }
 
 /**
- * A failed evaluation says so. Its conclusion is `neutral`, never `success`, unless the policy is `enforced`: an
- * `enforced` repository then gets `failure`, because an evaluation without a result cannot allow a merge.
+ * A failed evaluation says so. Its conclusion is `neutral`, never `success`, in `shadow` mode; with any other or an
+ * unknown mode it is `failure`, because an evaluation without a result cannot allow a merge. Whether the view is
+ * published at all is the evaluator's decision.
  */
 export function buildGateFailureView(input: GateFailureViewInput): GateCheckRunView {
   const conclusion = gatePublishedConclusion({ mode: input.mode, outcome: 'evaluation_failed', block_merge: null });

@@ -11,10 +11,11 @@ import { fetchGateChangedFiles, fetchGateHeadCheckRuns, fetchGatePullRequest, fe
 import { classifierFailureCategory, createProjectClassifier, GateClassifierUnavailable, type GateClassifierCall } from './model.js';
 import { buildGateCheckView, buildGateFailureView, gateConclusion, gateOutcome } from './render.js';
 import { gateSignalViews, satisfiedGateSignals } from './signals.js';
-import { upsertApprovalGateEvaluation } from './storage.js';
+import { recordApprovalGateAction, upsertApprovalGateEvaluation } from './storage.js';
 import {
   APPROVAL_GATE_CHECK_NAME,
   toFloorHitRecords,
+  type ApprovalGateActionRecord,
   type ApprovalGateEvaluationRecord,
   type GateClassifierErrorCategory,
   type GateErrorCategory,
@@ -34,6 +35,11 @@ export interface EvaluateApprovalGateOptions {
   trigger: GateTriggerSource;
   /** The head the triggering event reported. When it is not the pull request's current head, nothing is evaluated. */
   eventHeadSha?: string | null;
+  /**
+   * True when the event was a check suite on the merge queue's temporary commit of this pull request. The evaluation
+   * is then published on that commit (`eventHeadSha`), writes no evaluation row and never enqueues.
+   */
+  mergeGroup?: boolean;
   /** Injected by tests; otherwise a background installation client is opened for the evaluation. */
   github?: GitHub;
   githubUrl?: string;
@@ -55,6 +61,11 @@ interface EvaluationFailureContext {
   mode: GateEvaluationFailure['mode'];
   nowIso: string;
   log: GateLog;
+  /**
+   * The merge queue's temporary commit, when the check of a merge queue evaluation is published on it instead of on the
+   * pull request head. Such an evaluation writes no evaluation row; its audit row is its only record.
+   */
+  queueSha?: string | null;
 }
 
 interface EvaluationContext extends EvaluationFailureContext {
@@ -92,25 +103,40 @@ function failureRecord(context: EvaluationFailureContext, headSha: string, prNum
   };
 }
 
+/** Writes one audit row. The check is already published when this runs, so a row that cannot be written is logged, never thrown. */
+async function audit(context: EvaluationFailureContext, record: Omit<ApprovalGateActionRecord, 'initiator'>): Promise<void> {
+  try {
+    await recordApprovalGateAction(context.store.pg.sql, context.repositoryId, { initiator: 'approval_check', ...record });
+  } catch {
+    context.log({ type: 'approval_gate_action_unrecorded', repository_id: context.repositoryId, pr_number: record.pr_number, head_sha: record.head_sha, action: record.action, outcome: record.outcome });
+  }
+}
+
 /**
- * Records a failed evaluation: the check run of the head (when the head is known) says that the evaluation failed and
- * why, and the head's row says the same. Neither write may throw: the result is reported to the caller either way.
+ * Records a failed evaluation and publishes it where a check can be shown: on the pull request head, or on the merge
+ * queue's temporary commit for a queue evaluation. A failure caused by an unreadable policy is never published on a
+ * pull request head: the check then stays absent and GitHub keeps waiting. Inside the merge queue it is published and
+ * fails, because the queue would otherwise let the pull request through. Neither write may throw: the result is
+ * reported to the caller either way.
  */
 async function fail(context: EvaluationFailureContext, errorCategory: GateErrorCategory, headSha: string | null, prNumber: number): Promise<GateEvaluationFailure> {
-  context.log({ type: 'approval_gate_failed', repository_id: context.repositoryId, pr_number: prNumber, head_sha: headSha, trigger: context.trigger, error_category: errorCategory });
-  let checkRunId: number | null = null;
+  const queueSha = context.queueSha ?? null;
+  // The commit the failure is shown on: the queue's temporary commit for a queue evaluation, otherwise the head.
+  const shownOn = queueSha ?? headSha;
+  context.log({ type: 'approval_gate_failed', repository_id: context.repositoryId, pr_number: prNumber, head_sha: headSha, trigger: context.trigger, error_category: errorCategory, ...(queueSha ? { queue_sha: queueSha } : {}) });
   const view = buildGateFailureView({ trigger: context.trigger, error_category: errorCategory, policy_revision: context.policyRevision, mode: context.mode });
-  // Before the GitHub client exists nothing can be shown on the head; the log and the row carry the failure.
-  if (headSha && context.github) {
+  const publishable = !!shownOn && !!context.github && !(errorCategory === 'policy_unreadable' && !queueSha);
+  let checkRunId: number | null = null;
+  if (publishable && shownOn && context.github) {
     try {
-      const posted = await postNamedCheckRun(context.github, { checkName: APPROVAL_GATE_CHECK_NAME, headSha, ...view });
+      const posted = await postNamedCheckRun(context.github, { checkName: APPROVAL_GATE_CHECK_NAME, headSha: shownOn, ...view });
       checkRunId = posted.id || null;
     } catch {
       checkRunId = null;
     }
   }
   let record: ApprovalGateEvaluationRecord | null = null;
-  if (headSha) {
+  if (headSha && !queueSha) {
     record = failureRecord(context, headSha, prNumber, errorCategory, checkRunId);
     try {
       await upsertApprovalGateEvaluation(context.store, context.repositoryId, record);
@@ -118,7 +144,28 @@ async function fail(context: EvaluationFailureContext, errorCategory: GateErrorC
       record = null;
     }
   }
+  if (checkRunId && shownOn) {
+    // Every check published inside a merge queue is audited, and on a head every failing check of an enforced policy.
+    if (queueSha) {
+      // Without a readable pull request the head is unknown; the row then says so and keeps the queue commit in both columns.
+      const headKnown = !!headSha;
+      await audit(context, { pr_number: prNumber, head_sha: headKnown ? headSha! : queueSha, target_sha: queueSha, action: 'queue_check_published', outcome: view.conclusion, check_run_id: checkRunId, detail: { reason: errorCategory, ...(!headKnown ? { pr_head_unknown: true } : {}) } });
+    } else if (view.conclusion === 'failure') {
+      await audit(context, { pr_number: prNumber, head_sha: shownOn, target_sha: shownOn, action: 'enforced_failure_published', outcome: 'failure', check_run_id: checkRunId, detail: { reason: errorCategory } });
+    }
+  }
   return { ok: false, trigger: context.trigger, error_category: errorCategory, policy_revision: context.policyRevision, mode: context.mode, record };
+}
+
+/** Whether GitHub lists the pull request in its base branch's merge queue. Unreadable counts as not queued. */
+async function inMergeQueue(github: GitHub, prNumber: number): Promise<boolean> {
+  try {
+    const [owner, name] = github.fullName.split('/');
+    const value = await github.graphql('query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){mergeQueueEntry{id state position}}}}', { owner, name, number: prNumber });
+    return !!value?.repository?.pullRequest?.mergeQueueEntry;
+  } catch {
+    return false;
+  }
 }
 
 async function classify(
@@ -152,17 +199,22 @@ async function classify(
 async function runEvaluation(options: EvaluateApprovalGateOptions, context: EvaluationContext, policyDocument: ApprovalPolicyDocument, eventHeadSha: string | null): Promise<EvaluateApprovalGateResult> {
   const { store, repositoryId, github, trigger } = context;
   const prNumber = options.prNumber;
+  // A merge queue evaluation shows its check on the queue's temporary commit instead of on the pull request head.
+  const queueSha = context.queueSha ?? null;
   let pullRequest: GatePullRequest | null;
   try {
     pullRequest = await fetchGatePullRequest(github, prNumber);
   } catch {
-    // The event's own head is the one head a failure can be shown on when the pull request cannot be read.
-    return fail(context, 'github_api', eventHeadSha, prNumber);
+    // The event's own head is the one head a failure can be shown on when the pull request cannot be read; a queue
+    // evaluation shows it on the queue's commit and then does not know the pull request's head.
+    return fail(context, 'github_api', queueSha ? null : eventHeadSha, prNumber);
   }
   if (!pullRequest) return { ok: true, skipped: 'pull_request_missing' };
   const headSha = pullRequest.head_sha;
-  if (eventHeadSha && eventHeadSha !== headSha) return { ok: true, skipped: 'stale_head' };
+  if (!queueSha && eventHeadSha && eventHeadSha !== headSha) return { ok: true, skipped: 'stale_head' };
   if (pullRequest.state !== 'open' || pullRequest.merged) return { ok: true, skipped: 'pull_request_closed' };
+  // The suite may outlive the pull request's stay in the queue; a check on a commit nobody waits for is noise.
+  if (queueSha && !await inMergeQueue(github, prNumber)) return { ok: true, skipped: 'not_in_queue' };
 
   let files: string[];
   let reviews: Awaited<ReturnType<typeof fetchGateReviews>>;
@@ -204,11 +256,14 @@ async function runEvaluation(options: EvaluateApprovalGateOptions, context: Eval
     signals,
     classifier_error_category: classification.category,
     classifier_not_configured: !classifierEnabled(policyDocument),
+    queue_commit_sha: queueSha,
   });
 
+  // The commit the check is published on: the queue's temporary commit for a queue evaluation, otherwise the head.
+  const publishedOn = queueSha ?? headSha;
   let checkRunId: number;
   try {
-    const posted = await postNamedCheckRun(github, { checkName: APPROVAL_GATE_CHECK_NAME, headSha, conclusion: view.conclusion, title: view.title, summary: view.summary });
+    const posted = await postNamedCheckRun(github, { checkName: APPROVAL_GATE_CHECK_NAME, headSha: publishedOn, conclusion: view.conclusion, title: view.title, summary: view.summary });
     checkRunId = posted.id;
     // Without the `checks: write` permission nothing was shown for this head, so the head has no delivered result.
     if (posted.skipped || !checkRunId) return await fail(context, 'check_run_write', headSha, prNumber);
@@ -239,10 +294,18 @@ async function runEvaluation(options: EvaluateApprovalGateOptions, context: Eval
     check_run_id: checkRunId,
     evaluated_at: context.nowIso,
   };
-  try {
-    await upsertApprovalGateEvaluation(store, repositoryId, record);
-  } catch {
-    return fail(context, 'storage', headSha, prNumber);
+  if (!queueSha) {
+    try {
+      await upsertApprovalGateEvaluation(store, repositoryId, record);
+    } catch {
+      return fail(context, 'storage', headSha, prNumber);
+    }
+  }
+  // Every check published inside a merge queue is audited, and on a head every failing check of an enforced policy.
+  if (queueSha) {
+    await audit(context, { pr_number: pullRequest.number, head_sha: headSha, target_sha: queueSha, action: 'queue_check_published', outcome: view.conclusion, check_run_id: checkRunId, detail: { outcome: record.outcome, missing_approvals: record.missing_approvals, policy_revision: context.policyRevision } });
+  } else if (view.conclusion === 'failure') {
+    await audit(context, { pr_number: pullRequest.number, head_sha: headSha, target_sha: headSha, action: 'enforced_failure_published', outcome: 'failure', check_run_id: checkRunId, detail: { outcome: record.outcome, missing_approvals: record.missing_approvals, policy_revision: context.policyRevision } });
   }
   context.log({
     type: 'approval_gate_evaluated',
@@ -250,6 +313,8 @@ async function runEvaluation(options: EvaluateApprovalGateOptions, context: Eval
     pr_number: pullRequest.number,
     head_sha: headSha,
     trigger,
+    published_conclusion: view.conclusion,
+    ...(queueSha ? { queue_sha: queueSha } : {}),
     outcome: record.outcome,
     conclusion: record.conclusion,
     required_approvals: record.required_approvals,
@@ -267,7 +332,12 @@ async function runEvaluation(options: EvaluateApprovalGateOptions, context: Eval
  *
  * A repository without a saved policy, and an event whose head is no longer the pull request's current head, are
  * skipped without a check run and without a row. Every other outcome is published: a result, or a failure with its
- * category. The function never throws.
+ * category. The one exception is a policy that cannot be read: on a pull request head it publishes nothing, so the
+ * check stays absent, while inside the merge queue it is published as a failure. The function never throws.
+ *
+ * An evaluation for the merge queue (`mergeGroup`) judges the pull request's approvals again and publishes the check on
+ * the queue's temporary commit, so a pull request whose approvals were withdrawn after it was queued fails there. It
+ * writes no evaluation row and never enqueues.
  */
 export async function evaluateApprovalGate(options: EvaluateApprovalGateOptions): Promise<EvaluateApprovalGateResult> {
   const { store, repositoryId, prNumber, trigger } = options;
@@ -275,24 +345,32 @@ export async function evaluateApprovalGate(options: EvaluateApprovalGateOptions)
   const nowIso = new Date(options.now?.() ?? Date.now()).toISOString();
   const eventHeadSha = normalizedSha(options.eventHeadSha);
   const githubUrl = options.githubUrl || 'https://api.github.com';
+  const queueSha = options.mergeGroup ? eventHeadSha : null;
   // Known before anything is read; a failure of the first steps is recorded with it.
-  const start: EvaluationFailureContext = { store, repositoryId, trigger, policyRevision: 0, mode: null, nowIso, log };
+  const start: EvaluationFailureContext = { store, repositoryId, trigger, policyRevision: 0, mode: null, nowIso, log, queueSha };
 
   let repository: Awaited<ReturnType<typeof readRepository>> | undefined;
   let policy: Awaited<ReturnType<typeof readApprovalPolicy>> | undefined;
+  // A policy that cannot be read, or whose mode is neither `shadow` nor `enforced`, counts as unreadable. It is never
+  // reported as passing: on a head nothing is published, inside the merge queue the check fails.
+  let policyUnreadable = false;
   try {
     repository = await readRepository(store, repositoryId);
     // Read before any GitHub access: a repository without a saved policy never opens a client.
     policy = repository ? await readApprovalPolicy(store, repositoryId) : undefined;
   } catch {
-    return await fail(start, repository ? 'policy_unreadable' : 'storage', eventHeadSha, prNumber);
+    if (!repository) return await fail(start, 'storage', eventHeadSha, prNumber);
+    policyUnreadable = true;
   }
   if (!repository) return { ok: true, skipped: 'repository_missing' };
-  if (!policy || policy.source !== 'stored') return { ok: true, skipped: 'policy_not_saved' };
+  const stored = !policyUnreadable && policy?.source === 'stored' ? policy : null;
+  if (!policyUnreadable && !stored) return { ok: true, skipped: 'policy_not_saved' };
+  if (stored && stored.policy.mode !== 'shadow' && stored.policy.mode !== 'enforced') policyUnreadable = true;
 
   let github = options.github;
   let owned = false;
-  if (!github) {
+  // The one case in which a client is opened for an unreadable policy: a queue evaluation must show the failure.
+  if (!github && (!policyUnreadable || queueSha)) {
     const client = new GitHub(store, repository, new Redactor(), async () => {}, options.githubUrl);
     client.purpose = 'approval_gate';
     // Low-watermark quota stays reserved for interactive work.
@@ -302,17 +380,33 @@ export async function evaluateApprovalGate(options: EvaluateApprovalGateOptions)
     } catch {
       // The installation token may have been minted before a later step of the connection failed; it is not left alive.
       if (client.token) await revokeInstallationToken(githubUrl, client.token).catch(() => false);
-      return await fail(start, 'github_api', eventHeadSha, prNumber);
+      return await fail(start, 'github_api', queueSha ? null : eventHeadSha, prNumber);
     }
     github = client;
     owned = true;
   }
-  const context: EvaluationContext = { ...start, github, policyRevision: policy.active_revision, mode: policy.policy.mode };
+  const context: EvaluationContext = {
+    ...start,
+    github: github!,
+    queueSha,
+    policyRevision: stored && !policyUnreadable ? stored.active_revision : 0,
+    mode: stored && !policyUnreadable ? stored.policy.mode : null,
+  };
+  const release = async () => {
+    if (owned && github?.token) await revokeInstallationToken(githubUrl, github.token).catch(() => false);
+  };
+  if (policyUnreadable) {
+    // On a head the pull request's head is recorded and nothing is published; in the queue the failure is shown on the
+    // queue's commit, whose pull request head has not been read.
+    const failure = await fail({ ...context, github }, 'policy_unreadable', queueSha ? null : eventHeadSha, prNumber);
+    await release();
+    return failure;
+  }
   try {
-    return await runEvaluation(options, context, policy.policy, eventHeadSha);
+    return await runEvaluation(options, context, stored!.policy, eventHeadSha);
   } catch {
     return await fail(context, 'internal', eventHeadSha, prNumber);
   } finally {
-    if (owned && github.token) await revokeInstallationToken(githubUrl, github.token).catch(() => false);
+    await release();
   }
 }
