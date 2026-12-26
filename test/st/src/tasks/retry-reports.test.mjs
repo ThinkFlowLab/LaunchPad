@@ -15,6 +15,7 @@ import {Redactor} from '../../../../dist/agent/common.js';
 import {FinalizeFailed,Workspace} from '../../../../dist/agent/workspace.js';
 import {workspace as runnerWorkspace} from '../../../../runner/workspace.mjs';
 import {randomWorkspaceId} from '../../../fixtures/helpers.mjs';
+import {fakeRunner} from '../../../fixtures/pi-mailbox.mjs';
 import '../../../fixtures/scripted-driver.mjs';
 import { copyGet, copyAll } from '../../../fixtures/identity-copies.mjs';
 
@@ -102,4 +103,67 @@ test('runner finalize failure retains the Git stderr instead of an unexplained e
  await run({type:'workspace_init'});execFileSync('git',['init','-q'],{cwd:join(root,'tasks',id,'repo')});const gitdir=join(root,'tasks',id,'repo','.git');mkdirSync(join(gitdir,'index'));
  // A broken index (a lock left over is cleared before finalize since #712, so it no longer makes git fail here).
  await assert.rejects(run({type:'workspace_finalize'}),error=>/git add failed: 128/.test(error.message)&&/\.git\/index: (unable to map index file|index file smaller than expected)/.test(error.message));
+});
+
+test('Retry assessment control session aligns prompt/toolset with submit_retry_decision, uses retry repair, and preserves Pi main session',async t=>{
+ const f=await setup(t);
+ for(let n=1;n<=3;n++)await recordRetryFailure(f.s,f.task,{group:'execution:role_submission_required',occurrence:'attempt:'+n,code:'role_submission_required',detail:'Pi 会话结束但没有通过控制面提交结果。'});
+ await seedRoleHead(f.s, 'r', {enabled:true,harnesses:{manager:'scripted'}});
+ const requests=[];
+ const server=createServer(async(req,res)=>{
+  let raw='';for await(const chunk of req)raw+=chunk;
+  const body=JSON.parse(raw);requests.push(body);
+  const message=requests.length===1
+   ?call('submit_retry_decision',{action:'investigate',reason:''})
+   :call('submit_retry_decision',{action:'investigate',reason:'Return to normal team coordination to nominate accepted child'});
+  res.setHeader('content-type','application/json');res.end(JSON.stringify({choices:[{message}]}));
+ });
+ server.listen(0,'127.0.0.1');await once(server,'listening');t.after(()=>{server.closeAllConnections();server.close();});
+ await seed(f.s, "INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m','r',?,'fixture',?,'now')",'http://127.0.0.1:'+server.address().port+'/v1',f.s.secrets.seal({value:'test'},'model:m'));
+ await seed(f.s, "INSERT INTO policies(repository_id,model_id,enabled) VALUES('r','m',1)");
+ const github={fullName:'fixture/project',request:async()=>({}),path:p=>p,jobLog:async()=>''};
+ const investigate=await assessRetryReport(f.s,f.task,{store:f.s,task:f.task},github,async()=>{},new Redactor());
+ assert.equal(investigate,true,JSON.stringify(copyAll(f.s, "SELECT data FROM task_history WHERE type='retry_notification_fault'")));
+ assert.equal(requests.length,2);
+ assert.equal(await pendingRetryReport(f.s,'t'),undefined,'retry report resolved without role_submission_required fault loop');
+ assert.equal(copyGet(f.s, "SELECT count(*) n FROM task_history WHERE type='retry_notification_fault'").n,0);
+ assert.match(requests[0].messages[0].content,/Task Manager retry assessment gate/);
+ assert.doesNotMatch(requests[0].messages[0].content,/You coordinate this task\./);
+ const toolNames=requests[0].tools.map(tool=>tool.function.name);
+ for(const required of ['submit_retry_decision','read_ci_evidence','read_task_history','read_task_record','read_managed_task']){
+  assert.ok(toolNames.includes(required),`missing retry tool ${required}`);
+ }
+ for(const forbidden of ['nominate_delivery','finish_coordination','delegate_role','create_task','manage_task','grant_writes','list_managed_tasks','web_read','list_project_secrets','add_project_secrets']){
+  assert.ok(!toolNames.includes(forbidden),`unexpected retry tool ${forbidden}`);
+ }
+ const input0=JSON.parse(requests[0].messages[1].content);
+ assert.match(input0.instructions,/submit_retry_decision/);
+ const repairMsg=JSON.stringify(requests[1].messages.at(-1));
+ assert.match(repairMsg,/submit_retry_decision/);
+ assert.doesNotMatch(repairMsg,/Delivery nomination requires an exact offered latest worker result_ref/);
+
+ // Pi harness path: ephemeral control session must set finish_tools=['submit_retry_decision'], omit native_access/session_store, and preserve main harness_state.
+ for(let n=4;n<=6;n++)await recordRetryFailure(f.s,f.task,{group:'execution:role_submission_required',occurrence:'attempt:'+n,code:'role_submission_required',detail:'second report'});
+ await seedRoleHead(f.s, 'r', {enabled:true,harnesses:{manager:'pi'}});
+ await seed(f.s, "UPDATE tasks SET generation=1 WHERE id='t'");
+ const task=copyGet(f.s, "SELECT * FROM tasks WHERE id='t'");
+ const {taskAuthorizationFence}=await import('../../../../dist/tasks/management.js');
+ const fence=await taskAuthorizationFence(f.s,task,'manager');
+ const savedState={harness:'pi',sessionId:'main-retry-pi-session',transcript:'/tmp/main-retry.jsonl'};
+ const savedRuntime={workspace_id:'main-retry-ws',generation:1};
+ await seed(f.s, "UPDATE role_instances SET harness='pi',harness_state=?,runtime=?,source_fence=? WHERE task_id='t' AND role='manager'",
+  JSON.stringify(savedState),JSON.stringify(savedRuntime),fence);
+ const runner=fakeRunner(),workspace=new Workspace(f.s,runner.manager,task,new Redactor(),async()=>{},()=>{});
+ const piInvestigate=await assessRetryReport(f.s,task,workspace,github,async()=>{},new Redactor());
+ assert.equal(piInvestigate,true,JSON.stringify(copyAll(f.s, "SELECT data FROM task_history WHERE type='retry_notification_fault'")));
+ assert.equal(await pendingRetryReport(f.s,'t'),undefined);
+ const parsed=[...runner.spaces.values()].map(sp=>sp.parsed).find(Boolean);
+ assert.ok(parsed,'Pi runner received retry assessment config');
+ assert.deepEqual(parsed.finish_tools,['submit_retry_decision']);
+ assert.equal(parsed.native_access,undefined);
+ assert.equal(parsed.session_store,undefined);
+ assert.equal(parsed.task_steering,undefined);
+ const inst=copyGet(f.s, "SELECT harness_state,runtime FROM role_instances WHERE task_id='t' AND role='manager'");
+ assert.deepEqual(JSON.parse(inst.harness_state),savedState,'Pi retry assessment preserves main harness_state');
+ assert.deepEqual(JSON.parse(inst.runtime),savedRuntime,'Pi retry assessment preserves main runtime');
 });

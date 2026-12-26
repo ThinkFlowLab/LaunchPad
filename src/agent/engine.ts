@@ -635,7 +635,7 @@ export class TaskEngine {
           if (!['pi', 'codex', 'claude_code'].includes(resolved.snapshot.harness.id)) return;
           const environment = await this.manager.call('GET', '/v1/projects/' + task.repository_id);
           if (!environment || !['ready', 'busy'].includes(environment.state)) stop('environment_not_ready', 'waiting_environment', 'Manager backend is waiting for the configured project computer.');
-          return roleBackendWorkspace(new Workspace(this.store, this.manager, { ...task, generation: environment.generation }, redactor, guard, log))(instance, resolved);
+          return roleBackendWorkspace(new Workspace(this.store, this.manager, { ...task, generation: environment.generation }, redactor, guard, log), undefined, { ephemeral: true })(instance, resolved);
         },
         async () => {
           const reader = new GitHub(this.store, repo, redactor, guard, this.githubUrl);

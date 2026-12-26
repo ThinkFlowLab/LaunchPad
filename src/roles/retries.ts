@@ -10,6 +10,13 @@ import {taskTraceAccess} from '../memory/access.js';
 import {runRole,roleExecutionModel,roleConfig} from './run.js';
 import {roleBackendWorkspace} from './workspace.js';
 
+const retryInstructions=
+ 'Task Manager retry assessment gate (decision only). Repeated retryable failures have occurred on this task. '
+ +'This is NOT the normal team coordination turn: `nominate_delivery`, `finish_coordination`, `delegate_role`, `submit_report`, and workspace tools are intentionally NOT offered here. '
+ +'Read the actual failure report and attempts (`read_task_record`, `read_task_history`, `read_ci_evidence`, `read_managed_task`), then end this assessment by calling `submit_retry_decision` with `action: "continue_retry"` (for noise or a temporary failure) or `action: "investigate"` (to investigate/repair or proceed directly through your normal team, e.g. when a child result is ready to nominate) and a concrete `reason`. '
+ +'Submitting `submit_retry_decision` immediately completes this assessment and returns control to normal Task Manager team coordination (where `nominate_delivery`, `delegate_role`, `finish_coordination`, and delivery tools ARE available). '
+ +'Do not infer that a Dev report means its candidate was collected. Do not approve or publish delivery here.';
+
 /** A short decision by the existing Manager, like its post-QA follow-up planning. No new task or agent. */
 export async function assessRetryReport(s:Store,task:Row,workspace:Workspace,github:GitHub,guard:()=>Promise<void>,redactor:Redactor){
  const report=await pendingRetryReport(s,task.id);if(!report)return false;
@@ -28,10 +35,10 @@ export async function assessRetryReport(s:Store,task:Row,workspace:Workspace,git
  }
  const tools=[{type:'function',function:{name:'read_ci_evidence',description:'Read a check from this failure overview, including output, annotations, verified Actions job and logs independently. Page annotations with page.',parameters:{type:'object',properties:{check_run_id:{type:'integer'},page:{type:'integer'}},required:['check_run_id']}}},{type:'function',function:{name:'read_task_history',description:'Page this task history, including retry failures, reports and decisions.',parameters:{type:'object',properties:{offset:{type:'integer'},limit:{type:'integer'}}}}},
   {type:'function',function:{name:'read_task_record',description:'Read an offered task_history ref, including the failure or original CI job steps/log. Use offset to page long records.',parameters:{type:'object',properties:{ref:{type:'string'},offset:{type:'integer'}},required:['ref']}}},
-  {type:'function',function:{name:'submit_retry_decision',description:'Continue retries, or investigate by returning this attempt to normal Manager/team coordination. Does not accept, publish or merge a candidate.',parameters:{type:'object',properties:{action:{type:'string',enum:['continue_retry','investigate']},reason:{type:'string'}},required:['action','reason'],additionalProperties:false}}}];
+  {type:'function',function:{name:'submit_retry_decision',description:'Submit this retry assessment decision and return control to normal Task Manager team coordination (where nominate_delivery, delegate_role, and finish_coordination are offered). Choose action="continue_retry" for transient noise, or action="investigate" to investigate/repair or proceed in normal team coordination. Does not accept, publish or merge a candidate.',parameters:{type:'object',properties:{action:{type:'string',enum:['continue_retry','investigate']},reason:{type:'string'}},required:['action','reason'],additionalProperties:false}}}];
  try{
-  const result=await runRole({store:s,task,guard,redactor,system:'Task Manager retry report. Read the actual failure and attempts. Decide whether to continue retries (noise or a temporary failure) or investigate/repair through your normal team. Do not infer that a Dev report means its candidate was collected. Do not approve delivery.',
-   prompt:JSON.stringify({report,ci_evidence_refs:ciEvidence,checks_overview:{sha:checkSha,checks},current_state:await records.context(task.id)}),tools,model:await roleExecutionModel(s,task,controller),maxTurns:12,
+  const result=await runRole({store:s,task,guard,redactor,system:retryInstructions,
+   prompt:JSON.stringify({instructions:retryInstructions,report,ci_evidence_refs:ciEvidence,checks_overview:{sha:checkSha,checks},current_state:await records.context(task.id)}),tools,model:await roleExecutionModel(s,task,controller),maxTurns:12,
    execute:async(name,args)=>{
     if(name==='read_ci_evidence'){if(!checks.some(c=>c.id===args.check_run_id))return {error:'check_not_offered'};return collectCheckEvidence(s,task,github,redactor,checkSha,args.check_run_id,args.page??1);}
     if(name==='read_task_history')return records.tool(task.id,name,args,await taskTraceAccess(s,task));
@@ -39,9 +46,10 @@ export async function assessRetryReport(s:Store,task:Row,workspace:Workspace,git
      return traceSource(s,task.id,args.ref,await taskTraceAccess(s,{...task,active_role:controller}));
     }
     return {error:'tool_not_allowed'};
-   },finish:{name:'submit_retry_decision',validate:value=>{
-    if(!['continue_retry','investigate'].includes(value?.action)||typeof value.reason!=='string'||!value.reason.trim())stop('role_result_invalid','retry_wait','Expected retry action and reason');return value;
-   }}},controller,undefined,undefined,{rebuildContext:true,prepare:roleBackendWorkspace(workspace)});
+   },finish:{name:'submit_retry_decision',finalizationMessage:'Retry assessment turn budget reached. Call submit_retry_decision({ action: "continue_retry" | "investigate", reason: "..." }) now to return control to normal team coordination.',validate:value=>{
+    if(!['continue_retry','investigate'].includes(value?.action)||typeof value.reason!=='string'||!value.reason.trim())stop('role_result_invalid','retry_wait','Expected retry action ("continue_retry" or "investigate") and non-empty reason.');return value;
+   }},finalizationTools:['submit_retry_decision'],
+   repairInvalid:error=>error instanceof SyntaxError||/^role_(?:result|delivery|nomination)_/.test(String((error as any)?.code))?'Call submit_retry_decision with { "action": "continue_retry" | "investigate", "reason": "<non-empty explanation>" }. Do not call nominate_delivery or finish_coordination in this retry-assessment gate. '+String((error as any)?.detail??''):undefined},controller,undefined,undefined,{rebuildContext:true,controlSession:true,prepare:roleBackendWorkspace(workspace,undefined,{ephemeral:true})});
   await traceEvent(s,task.id,'retry_decision',{report_ref:report.ref,group:report.group,count:report.count,...result.result},null,'role:'+controller,[report.ref,result.reference]);
   return result.result.action==='investigate';
  }catch(error){
