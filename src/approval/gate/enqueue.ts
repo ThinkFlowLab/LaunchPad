@@ -8,7 +8,8 @@ import type { readRepository } from '../../tasks/repo/reads.js';
 import type { ApprovalMode } from '../types.js';
 import { readApprovalPolicy } from '../storage.js';
 import { recordApprovalGateAction } from './storage.js';
-import type { GateActionInitiator, GateLog, GateOutcome } from './types.js';
+import type { GateLog } from './service.js';
+import type { GateActionInitiator, GateOutcome } from './types.js';
 
 /**
  * The approval gate's say in every merge and enqueue the platform performs (#46), and the automatic enqueue it performs
@@ -85,7 +86,7 @@ export async function approvalGateMergeDecision(options: GateMergeDecisionOption
   if (!/^[0-9a-f]{40}$/.test(headSha)) return refuse('not_evaluated', 'the pull request has no head to match an evaluation to.', null);
   let evaluation: EvaluationHead | undefined;
   try {
-    evaluation = (await store.pg.sql`SELECT mode, outcome, would_auto_enqueue, policy_revision, missing_approvals FROM approval_gate_evaluations WHERE repository_id = ${repositoryId} AND head_sha = ${headSha}`)[0];
+    evaluation = (await store.pg.sql`SELECT mode, outcome, would_auto_enqueue, policy_revision, missing_approvals FROM approval_gate_evaluations WHERE repository_id = ${repositoryId} AND head_sha = ${headSha}`)[0] as EvaluationHead | undefined;
   } catch {
     return refuse('evaluation_unreadable', "the head's evaluation could not be read.", null);
   }
@@ -216,6 +217,6 @@ export async function autoEnqueueAfterEvaluation(options: AutoEnqueueOptions): P
     await record('failed', reason, { error_code: error instanceof TaskError ? error.code : null });
     return { enqueued: false, reason };
   } finally {
-    if (owned && github.token) await revokeInstallationToken(githubUrl, github.token).catch(() => false);
+    if (owned && github?.token) await revokeInstallationToken(githubUrl, github.token).catch(() => false);
   }
 }

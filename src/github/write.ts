@@ -10,7 +10,7 @@ import { baseMergeQueueState, enqueuePullRequest, pullRequestChangedFiles, touch
 import { approvalGateMergeDecision } from '../approval/gate/enqueue.js';
 import { hostedMediaUrl } from './hosted-pr-media.js';
 import { assistantCommentMediaSchema, commentMediaSchema, planMarkdownMedia, publishHostedMedia, type MediaPlanMode, type StoredMedia } from './pull-request-media.js';
-import { formatWorkflowPaths, isWorkflowPath } from './workflow-changes.js';
+import { formatWorkflowPaths } from './workflow-changes.js';
 import { syncBotPullRequestAfterWrite } from './bot-pr-write-sync.js';
 import { recordBotWorkflowDispatch } from '../tasks/workflow-dispatch.js';
 import { claimWrite, confirmWrite, finishUnconfirmedWrite, priorWriteClaim, recordWrite } from './write-repo.js';

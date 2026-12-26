@@ -160,9 +160,6 @@ async function fail(context: EvaluationFailureContext, errorCategory: GateErrorC
   return { ok: false, trigger: context.trigger, error_category: errorCategory, policy_revision: context.policyRevision, mode: context.mode, record };
 }
 
-/** Whether GitHub lists the pull request in its base branch's merge queue. Unreadable counts as not queued. */
-const inMergeQueue = pullRequestInMergeQueue;
-
 async function classify(
   options: EvaluateApprovalGateOptions,
   context: EvaluationContext,
@@ -209,7 +206,7 @@ async function runEvaluation(options: EvaluateApprovalGateOptions, context: Eval
   if (!queueSha && eventHeadSha && eventHeadSha !== headSha) return { ok: true, skipped: 'stale_head' };
   if (pullRequest.state !== 'open' || pullRequest.merged) return { ok: true, skipped: 'pull_request_closed' };
   // The suite may outlive the pull request's stay in the queue; a check on a commit nobody waits for is noise.
-  if (queueSha && !await inMergeQueue(github, prNumber)) return { ok: true, skipped: 'not_in_queue' };
+  if (queueSha && !await pullRequestInMergeQueue(github, prNumber)) return { ok: true, skipped: 'not_in_queue' };
   // The queue's check stands in for the head's: an enforced policy fails a head that was never evaluated.
   if (queueSha && !await approvalGateHeadEvaluated(store, repositoryId, headSha)) return fail(context, 'not_evaluated', headSha, prNumber);
 
