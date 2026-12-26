@@ -15,6 +15,7 @@ import { TaskError } from '../agent/common.js';
 import { captureTaskConfiguration, taskPermissions } from '../tasks/configuration.js';
 import { TaskRecords } from '../tasks/service.js';
 import { deliverCarriedTaskUpdates, recordBotPrDispatchOutcome, refreshBotPrWakeFacts } from '../review/bot-pr-wake.js';
+import { refreshPrBlockingFacts } from '../review/blocking-state.js';
 import { continueDevelopmentTask, continueFinishedReview, resumeDormantDevelopmentTask } from '../review/continuation.js';
 import { reviewPacingDetail, scheduleNewReviewTask, slideQueuedPushDebounce } from '../review/pacing.js';
 import { CARETAKING_ADAPTER_ID } from '../caretaking/dispatch.js';
@@ -685,7 +686,8 @@ export async function dispatchContext(store: Store, event: Row, payloads = dispa
       })
     : [];
   const tKey = await threadKey(store, event);
-  const facts = await refreshBotPrWakeFacts(store, event, JSON.parse(event.facts));
+  const wakeFacts = await refreshBotPrWakeFacts(store, event, JSON.parse(event.facts));
+  const facts = await refreshPrBlockingFacts(store, event, wakeFacts);
   const thread: DispatchThread = await readDispatchThread(store, tKey, repositoryId);
   return {
     event,

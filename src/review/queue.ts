@@ -19,7 +19,9 @@ import { bodyMentionsBot, resolveMentionSpec, type ResolvedMentionSpec } from '.
 import { insertTask } from '../tasks/repo/tasks.js';
 import { postReviewLearningReceipt, processReviewLearningEvent, reviewLearningIssueCommentNeeded } from './learnings.js';
 import { handleHumanReviewDismissal } from './human-override.js';
+import { querySameHeadBotReviewBlocking, type BotReviewBlockingState } from './blocking-state.js';
 import { publishBotPrCodeReviewCheckRunIfVerified, type BotPrCheckRunCandidate } from './check-run.js';
+import { resolveBotIdentity } from '../github/identity.js';
 import { HEX40 } from '../github/git-push.js';
 
 export const sameLabel = (name: unknown, label: string) => String(name ?? '').toLowerCase() === label.toLowerCase();
@@ -124,13 +126,18 @@ type UpdateTrigger = { kind: 'review.issue' | 'review.pr', number: number, pullR
 // to review comments. Returns the review kind and what triggered it, or null. Opening, new commits and mentions have their
 // own events; drafts, closed objects and the bot's own writing never trigger. `otherBot` is set for another review bot's
 // comment or review on a pull request this bot opened (see otherBotOnBotPullRequest): it counts like a member's.
-export function updateTrigger(event: string, payload: Json, otherBot = false): UpdateTrigger | null {
-  const checked = updateCheck(event, payload, otherBot);
+export function updateTrigger(
+  event: string,
+  payload: Json,
+  otherBot = false,
+  options?: { allowEmptyApproval?: boolean },
+): UpdateTrigger | null {
+  const checked = updateCheck(event, payload, otherBot, options?.allowEmptyApproval === true);
   return checked && !isStopped(checked) ? checked : null;
 }
 // updateTrigger, with the condition that stopped an update a person made; null when the delivery is no update at all (an
-// approval without a body, an edit that changed neither title nor body).
-function updateCheck(event: string, payload: Json, otherBot: boolean): UpdateTrigger | Stopped | null {
+// approval without a body when no same-head bot blocking review is active, an edit that changed neither title nor body).
+function updateCheck(event: string, payload: Json, otherBot: boolean, allowEmptyApproval = false): UpdateTrigger | Stopped | null {
   const p = payload as any, action = p.action, actor = String(p.sender?.login || ''), edited = (changes: any) => ['title', 'body'].filter(key => changes && key in changes);
   // Anyone can comment on a public repository: a comment or review counts only from the object's author or from someone
   // with a role in the repository, so strangers cannot spend the model budget. Editing a title or body on GitHub already
@@ -182,7 +189,14 @@ function updateCheck(event: string, payload: Json, otherBot: boolean): UpdateTri
       url: String(p.comment.html_url || ''), path: String(p.comment.path || ''), line: p.comment.line ?? null, ...source('review_comment', p.comment.id) } };
   }
   // Every reply to a review thread also arrives as a review without a body; that one is the comment event above.
-  if (event === 'pull_request_review' && action === 'submitted' && pr && (String(p.review?.body || '').trim() || p.review?.state === 'changes_requested')) {
+  // An empty-body APPROVED review is dropped unless `allowEmptyApproval` is enabled for a PR whose current head_sha
+  // currently has an active bot blocking review (#429).
+  const reviewState = event === 'pull_request_review' ? String(p.review?.state || '').toLowerCase() : '';
+  const hasReviewBody = event === 'pull_request_review' && Boolean(String(p.review?.body || '').trim());
+  const allowSubmittedReview = hasReviewBody
+    || reviewState === 'changes_requested'
+    || (allowEmptyApproval && !otherBot && reviewState === 'approved');
+  if (event === 'pull_request_review' && action === 'submitted' && pr && allowSubmittedReview) {
     if (!open(pr)) return closedOrDraft(pr, true);
     if (byBot(p, p.review?.body)) return botContent();
     if (!trusted(p.review?.author_association, pr.user)) return outsider();
@@ -298,10 +312,20 @@ async function webhookEvent(store: Store, repositoryId: string, event: string, p
   // of stopping.
   const updateKinds = (object: 'issue' | 'pr', kind: string, _trigger: Json) => object === 'issue' ? ['development.issue', kind] : [kind];
   // An update or mention: a review that answers it, joining a running review of the same object instead.
-  const update = async (type: string, object: 'issue' | 'pr', number: number, target: any, trigger: Json, merge: string, review: { commentId?: string; updateId?: string }, extra: Json = {}): Promise<EventInput> => {
+  const update = async (
+    type: string,
+    object: 'issue' | 'pr',
+    number: number,
+    target: any,
+    trigger: Json,
+    merge: string,
+    review: { commentId?: string; updateId?: string; eventDiscriminator?: string },
+    extra: Json = {},
+    precomputedBlocking?: BotReviewBlockingState | null,
+  ): Promise<EventInput> => {
     const kind = object === 'pr' ? 'review.pr' : 'review.issue', head = object === 'pr' ? sha(target?.head?.sha) : null;
     const input = { ...payload, trigger, ...(object === 'pr' ? { pull_request: target } : {}) };
-    const discriminator = review.commentId ? `comment:${review.commentId}` : `update:${delivery}`;
+    const discriminator = review.eventDiscriminator ?? (review.commentId ? `comment:${review.commentId}` : `update:${delivery}`);
     // An Issue's mention, comment or edit may also start its development, on a basis the Manager states (#815); the Manager
     // judges it from who is assigned and the latest review, as on a label event (whose own facts replace these).
     const development = object === 'issue' ? await developmentOffer(store, repositoryId, target, number, delivery) : null;
@@ -313,10 +337,15 @@ async function webhookEvent(store: Store, repositoryId: string, event: string, p
     const asks = (trigger as any)?.actor_type === 'Bot' || ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(association);
     const own = object === 'pr' ? await botPullRequest(store, repositoryId, target) : null, request = own && asks ? revisionRequest(p, trigger) : null;
     const revisions = own ? await revisionFacts(store, repositoryId, number, (trigger as any)?.actor_id) : null;
+    const botReviewBlocking = object === 'pr' && !own && head
+      ? (precomputedBlocking !== undefined
+          ? precomputedBlocking
+          : await querySameHeadBotReviewBlocking(store, repositoryId, number, head, { isBotPr: false }))
+      : null;
     const revision: CreateOption | null = request ? { id: 'development', work: 'development.pr', title: `修订 bot PR #${number}`, default: false,
       spec: { type: 'generic', number, head, input: { revision: { source: 'request', requests: [request] } }, delivery, requests: [request] } } : null;
     return { ...base(type, `${type}:${number}:${discriminator}`, object, number, `${type === `${object === 'pr' ? 'pull_request' : 'issue'}.mention` ? '提到 bot' : '更新'}：${clip(target?.title, 120)} #${number}`,
-      { object: objectFacts(target), trigger, ...(development ? { development: developmentFacts(development) } : {}), ...(object === 'pr' ? { bot_pull_request: Boolean(own), ...(own ? { revisions } : {}) } : {}), ...extra }),
+      { object: objectFacts(target), trigger, ...(development ? { development: developmentFacts(development) } : {}), ...(object === 'pr' ? { bot_pull_request: Boolean(own), ...(own ? { revisions } : {}), ...(botReviewBlocking ? { bot_review_blocking: botReviewBlocking } : {}) } : {}), ...extra }),
       options: [{ id: 'review', work: kind, title: `${object === 'pr' ? '检视 PR' : '检视 Issue'} #${number}`, default: true,
         spec: { type: 'generic', number, head, input, delivery, comment_id: review.commentId ?? null, update_id: review.commentId ? null : delivery } },
         replyOption(object, number, head, input, discriminator, delivery), ...(development ? [development.option] : []), ...(revision ? [revision] : [])],
@@ -423,7 +452,40 @@ async function webhookEvent(store: Store, repositoryId: string, event: string, p
       return update(type, object, number, object === 'pr' ? commented : p.issue, trigger, mergeKey, reviewRef, { comment: commentFacts(p.comment) });
     } else mention = closedOrDraft(commented, true);
   }
-  const changed = updateCheck(event, payload, await otherBotOnBotPullRequest(store, repositoryId, event, payload));
+  const otherBot = await otherBotOnBotPullRequest(store, repositoryId, event, payload);
+  let allowEmptyApproval = false;
+  let precomputedBlocking: BotReviewBlockingState | null | undefined;
+  const isCandidateEmptyApproval = event === 'pull_request_review'
+    && action === 'submitted'
+    && !otherBot
+    && p.pull_request
+    && openObject(p.pull_request)
+    && String(p.review?.state || '').toLowerCase() === 'approved'
+    && !String(p.review?.body || '').trim();
+  if (isCandidateEmptyApproval) {
+    const senderType = p.sender?.type;
+    const senderIsHumanCandidate = (senderType == null || senderType === 'User') && !/\[bot\]$/i.test(actor);
+    const prHead = sha(p.pull_request.head?.sha);
+    if (senderIsHumanCandidate && prHead && !await botPullRequest(store, repositoryId, p.pull_request)) {
+      const botIdentity = await resolveBotIdentity(store, repositoryId);
+      const senderId = p.sender?.id != null ? String(p.sender.id).trim() : '';
+      const isRepoBot = Boolean(
+        (botIdentity.bot_actor_id && senderId && senderId === botIdentity.bot_actor_id)
+        || (botIdentity.bot_login && actor && actor.toLowerCase() === botIdentity.bot_login.toLowerCase()),
+      );
+      if (!isRepoBot) {
+        precomputedBlocking = await querySameHeadBotReviewBlocking(
+          store,
+          repositoryId,
+          Number(p.pull_request.number),
+          prHead,
+          { isBotPr: false },
+        );
+        allowEmptyApproval = Boolean(precomputedBlocking?.blocking);
+      }
+    }
+  }
+  const changed = updateCheck(event, payload, otherBot, allowEmptyApproval);
   if (!changed || isStopped(changed)) return mention ?? changed;
   const object = changed.kind === 'review.pr' ? 'pr' : 'issue', type = object === 'pr' ? 'pull_request.updated' : 'issue.updated';
   // A PR conversation comment is checked against the pull request the webhook read: a draft or closed one stops it whatever
@@ -433,8 +495,12 @@ async function webhookEvent(store: Store, repositoryId: string, event: string, p
   const edit = ['issue_edited', 'pull_request_edited'].includes(String((changed.trigger as any).reason));
   if (!filters[type]) return mention ?? filterOff(object === 'pr' ? (edit ? 'PR 的编辑' : 'PR 的评论和检视') : edit ? 'Issue 的编辑' : 'Issue 的评论和编辑');
   if (!usable) return mention;
-  return update(type, object, changed.number, target, { event, action, ...changed.trigger as any }, 'delivery:' + delivery, { updateId: delivery },
-    { ...(p.comment ? { comment: commentFacts(p.comment) } : {}), ...(p.review ? { review: { state: p.review.state ?? null, body: clip(p.review.body, 2000), author: p.review.user?.login ?? null } } : {}) });
+  const reviewIdForKey = allowEmptyApproval && /^[1-9]\d*$/.test(String(p.review?.id ?? '')) ? String(p.review.id) : null;
+  const mergeKey = reviewIdForKey ? `review:${reviewIdForKey}` : 'delivery:' + delivery;
+  const reviewRef = reviewIdForKey ? { updateId: delivery, eventDiscriminator: `review:${reviewIdForKey}` } : { updateId: delivery };
+  return update(type, object, changed.number, target, { event, action, ...changed.trigger as any }, mergeKey, reviewRef,
+    { ...(p.comment ? { comment: commentFacts(p.comment) } : {}), ...(p.review ? { review: { state: p.review.state ?? null, body: clip(p.review.body, 2000), author: p.review.user?.login ?? null } } : {}) },
+    precomputedBlocking);
 }
 // A person adding the development label offers development to the Manager, which judges from these facts whether the
 // Issue can be developed now. Only the go-ahead itself is a control-plane condition: an open Issue, the label added by a

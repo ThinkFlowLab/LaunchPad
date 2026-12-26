@@ -434,6 +434,7 @@ test('PR review prompt and reviewer instructions enforce verify-dont-trust rebut
     assert.match(normalized, /author_association.*CODEOWNERS|CODEOWNERS.*author_association/i, `${label}: must reject untrusted author_association and PR checkout CODEOWNERS`);
     assert.match(normalized, /one specific colleague/i, `${label}: must forbid locking approval to a single specific colleague`);
   }
+  assert.match(flat(prReviewPrompt), /same-head `APPROVED` review signing off human-decision blockers/i);
 });
 
 test('PR review prompts, reviewer role, continuation context, and task request enforce first-round full sweep and follow-up convergence without drip-feeding (#430)', async t => {
