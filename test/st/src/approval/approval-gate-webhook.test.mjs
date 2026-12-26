@@ -104,7 +104,7 @@ test('approval gate: a webhook trigger evaluates a pull request only for a repos
   assert.equal(row.check_run_id, github.state.gateRuns[0].id);
   assert.equal(row.evaluation_count, 1);
   assert.equal(row.signals.find(signal => signal.signal === 'unit_green').state, 'satisfied');
-  assert.equal(row.signals.find(signal => signal.signal === 'security_clean').state, 'no_source');
+  assert.deepEqual(row.signals.find(signal => signal.signal === 'security_clean'), { signal: 'security_clean', check_name: 'CodeQL', state: 'absent' });
 
   // The same head evaluated again updates that row instead of adding one, and records the latest trigger.
   const firstRunId = github.state.gateRuns[0].id;
