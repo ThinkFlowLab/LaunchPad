@@ -15,8 +15,8 @@ for(const role of ['super','member']) test(`${role}: sidebar, phone destinations
   try {
     const {admin,password}=await setup(h),a=await account(admin);await repository(admin,a.id,'101');const memberPassword=testPassword();await admin('/api/users','POST',{username:'navigation-member',password:memberPassword,repository_ids:['101']});
     await login(page,h,role==='super'?'administrator':'navigation-member',role==='super'?password:memberPassword);
-    // #1369: both roles see the same entries; the pinned 全局设置 below is the only difference.
-    const all=[['workbench','工作台'],['projects','项目'],['management','助手'],['efficiency','效率']];
+    // #1369, #408: both roles see the same three top-level entries; the pinned 全局设置 below is the only difference.
+    const all=[['workbench','工作台'],['projects','项目'],['management','助手']];
     const project=[work[0],['ai/decisions','待我决定'],['ai/running','正在处理'],['ai/history','历史记录'],['ai/roles','角色池'],work[2],work[3],work[4],['costs','用量与成本'],['basic','项目设置']];
     for(const scope of ['all','101']) {
       if(scope==='101'){await switchConsoleProject(page,'101');await expect(page.locator('.workspace-overview')).toBeVisible();}
@@ -35,11 +35,11 @@ for(const role of ['super','member']) test(`${role}: sidebar, phone destinations
       }
       for(const width of [390,320]) {
         await page.setViewportSize({width,height:844});const bar=page.locator('#console-mobile-nav');
-        // #50 S2: the bar carries four top-level destinations for every scope.
-        await expect(bar.locator('a')).toHaveText(['工作台','项目','助手','效率']);for(const a of await bar.locator('a').all())await hit(a);
-        const efficiency=bar.getByRole('link',{name:'效率',exact:true});await expect(efficiency).toHaveAttribute('href','#/efficiency');
-        await Promise.all([page.waitForResponse(r=>r.url().includes('/api/pr-metrics/cross-repo-snapshot')&&r.status()===200),efficiency.click()]);
-        await expect(page.getByTestId('efficiency-page')).toBeVisible();await expect(efficiency).toHaveAttribute('aria-current','page');
+        // #408: the bar carries three top-level destinations for every scope.
+        await expect(bar.locator('a')).toHaveText(['工作台','项目','助手']);for(const a of await bar.locator('a').all())await hit(a);
+        const workbench=bar.getByRole('link',{name:'工作台',exact:true});await expect(workbench).toHaveAttribute('href','#/workbench');
+        await Promise.all([page.waitForResponse(r=>r.url().includes('/api/pr-metrics/cross-repo-snapshot')&&r.status()===200),workbench.click()]);
+        await expect(page.getByTestId('workbench-home')).toBeVisible();await expect(workbench).toHaveAttribute('aria-current','page');
         const picker=page.getByLabel('当前页面',{exact:true});
         if(scope==='101') {
           await page.goto(h.admin+'/#/projects/101/costs');
@@ -124,11 +124,15 @@ test.describe('console-addresses', () => {
       // Accounts, users, review and development no longer have top-level tabs.
       for (const gone of ['机器人账号', '用户', '检视', '开发', '接入向导', '消息渠道']) await expect(page.locator('#tabs').getByRole('button', { name: gone, exact: true })).toHaveCount(0);
       const tab = name => ({ click: () => consoleNavigate(page, name) }), current = () => page.locator('#console-sidebar [aria-current=page]');
-      for (const [name, address] of [['效率', '#/efficiency'], ['工作台', '#/workbench'], ['外部执行端', '#/settings/access?tab=external'], ['助手', '#/management'], ['项目', '#/projects']]) {
+      for (const [name, address] of [['工作台', '#/workbench'], ['外部执行端', '#/settings/access?tab=external'], ['助手', '#/management'], ['项目', '#/projects']]) {
         await tab(name).click(); await expect(page).toHaveURL(h.admin + '/' + address);
         await page.reload(); await expect(current()).toHaveText(name === '外部执行端' ? '系统设置' : name);
         if (name === '外部执行端') await expect(page.locator('#console-secondary-nav .project-nav [aria-current=page]')).toHaveText('公网与外部接入');
       }
+      // #408: retired #/efficiency bookmark redirects smoothly to #/workbench.
+      await page.goto(h.admin + '/#/efficiency');
+      await expect(page).toHaveURL(/#\/workbench$/);
+      await expect(current()).toHaveText('工作台');
       // #1222: legacy board/review/development routes redirect cleanly to projects or project overview tasks.
       for (const address of ['#/board', '#/reviews', '#/developments']) {
         await page.goto(h.admin + '/' + address);

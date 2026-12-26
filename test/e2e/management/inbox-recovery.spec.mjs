@@ -87,9 +87,9 @@ test('a late inbox refresh after closing cannot replace a new page or steal its 
     // Bounded instead of an unbounded `await`: a refresh that never comes must fail here, by name, rather than
     // starving the remainder of the test of its budget.
     await expect.poll(() => entered, { timeout: 30000, message: 'closing the task must request the inbox again' }).toBeGreaterThan(0);
-    await page.locator('#console-mobile-nav').getByRole('link', { name: '效率', exact: true }).click();
-    const heading = page.getByRole('heading', { name: '效率', exact: true }); await expect(heading).toBeVisible();
-    const focus = page.locator('#console-mobile-nav').getByRole('link', { name: '项目', exact: true }); await focus.focus();
+    await page.locator('#console-mobile-nav').getByRole('link', { name: '项目', exact: true }).click();
+    const heading = page.getByRole('heading', { name: '项目', exact: true }); await expect(heading).toBeVisible();
+    const focus = page.locator('#console-mobile-nav').getByRole('link', { name: '助手', exact: true }); await focus.focus();
     release(); await page.unrouteAll({ behavior: 'wait' });
     await expect(heading).toBeVisible(); await expect(focus).toBeFocused(); await expect(item(page)).toHaveCount(0);
   } finally { release?.(); await h.stop(); }

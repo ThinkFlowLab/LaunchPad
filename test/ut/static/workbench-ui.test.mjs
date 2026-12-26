@@ -23,7 +23,7 @@ test('parseWorkbenchRoute maps 3 primary tabs, redirects retired overview/delive
 
   const parse = item => structuredClone(parseWorkbenchRoute(item));
 
-  // Default & 3 primary tabs (Role Pool lives in AI 团队 -> 角色池; delivery metrics live on public board & #/efficiency)
+  // Default & 3 primary tabs (Role Pool lives in AI 团队 -> 角色池; delivery metrics live on public board)
   assert.deepEqual(parse(''), { view: 'workbench', subview: null, group: 'all', offset: 0 });
   assert.deepEqual(parse(undefined), { view: 'workbench', subview: null, group: 'all', offset: 0 });
   assert.deepEqual(parse('workbench'), { view: 'workbench', subview: null, group: 'all', offset: 0 });

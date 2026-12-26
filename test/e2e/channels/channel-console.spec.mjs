@@ -163,7 +163,7 @@ test('settings keep platform mutations in global settings and project administra
     await expect(prefs).toHaveCount(1);
     await expect(prefs).toHaveAttribute('aria-current', 'page');
     // Both roles share left-rail entries; System Settings filters categories by capability.
-    await expect(page.locator('#tabs [data-console-nav=efficiency]')).toBeVisible();
+    await expect(page.locator('#tabs [data-console-nav=efficiency]')).toHaveCount(0);
     await expect(page.locator('#tabs [data-console-nav=workbench]')).toBeVisible();
     await expect(page.locator('.console-settings-nav [data-console-nav=settings]')).toBeVisible();
     await switchConsoleProject(page, '101');

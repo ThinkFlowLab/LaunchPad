@@ -97,7 +97,7 @@ test('a conversation is deleted after a second confirmation, an emptied scope st
     await expect(page).toHaveURL(/#\/conversations$/);
     await expect(page.getByRole('heading', { name: '飞书会话', exact: true })).toBeVisible();
     await page.setViewportSize({ width: 390, height: 844 });
-    await expect(page.locator('#console-mobile-nav a')).toHaveText(['工作台', '项目', '助手', '效率']);
+    await expect(page.locator('#console-mobile-nav a')).toHaveText(['工作台', '项目', '助手']);
     const menuLinks = ['个人画像', 'Agent API 与 Skill', '个人设置', '系统设置', '飞书会话'];
     await openAccountMenu(page, menuLinks);
     await expect(page.locator('#console-account-menu').getByRole('link', { name: '飞书会话', exact: true })).toHaveAttribute('href', '#/conversations');

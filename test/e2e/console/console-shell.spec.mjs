@@ -34,9 +34,9 @@ test('shared desktop rail and mobile navigation expose real destinations across 
       }
       if(width<768){
         await expect(page.locator('#console-mobile-nav')).toBeVisible();
-        // #1369: no 更多 on the phone either; the bar carries the sidebar's all-projects pages.
-        await expect(page.locator('#console-mobile-nav a')).toHaveText(['工作台','项目','助手','效率']);
-        await expect(page.locator('#console-mobile-nav a svg.console-icon')).toHaveCount(4);
+        // #1369, #408: no 更多 or 效率 on the phone either; the bar carries the sidebar's three all-projects pages.
+        await expect(page.locator('#console-mobile-nav a')).toHaveText(['工作台','项目','助手']);
+        await expect(page.locator('#console-mobile-nav a svg.console-icon')).toHaveCount(3);
         const boxes=await page.locator('#console-mobile-nav a').evaluateAll(nodes=>nodes.map(n=>({width:n.getBoundingClientRect().width,height:n.getBoundingClientRect().height})));
         expect(boxes.every(b=>b.width>=44&&b.height>=44)).toBe(true);
       }
@@ -161,7 +161,8 @@ test('permissions, in-flight navigation, keyboard and history keep their boundar
     await expect(page.locator('#identity-panel')).toBeVisible();
     await expect(prefs).toHaveAttribute('aria-current','page');
     await expect(page.locator('.console-settings-nav').getByRole('link',{name:'系统设置',exact:true})).toBeVisible();
-    await expect(page.locator('#tabs').getByRole('link',{name:'效率',exact:true})).toBeVisible();
+    await expect(page.locator('#tabs').getByRole('link',{name:'工作台',exact:true})).toBeVisible();
+    await expect(page.locator('#tabs').getByRole('link',{name:'效率',exact:true})).toHaveCount(0);
     await expect(page.locator('#tabs').getByRole('button',{name:'仓库事件',exact:true})).toHaveCount(0);
     await page.setViewportSize({width:390,height:844});
     await expect(page.locator('#console-scope-projects [data-project-id="202"]')).toHaveCount(0);
@@ -170,8 +171,8 @@ test('permissions, in-flight navigation, keyboard and history keep their boundar
     let release;const gate=new Promise(resolve=>{release=resolve;});
     await page.route('**/api/workbench*',async route=>{await gate;await route.continue();});
     await page.goto(h.admin+'/#/inbox');await expect(page.getByRole('heading',{name:'正在读取待处理事项'})).toBeVisible();
-    await page.locator('#console-mobile-nav').getByRole('link',{name:'效率',exact:true}).click();
-    release();await expect(page.getByRole('heading',{name:'效率',exact:true})).toBeVisible();
+    await page.locator('#console-mobile-nav').getByRole('link',{name:'项目',exact:true}).click();
+    release();await expect(page.getByRole('heading',{name:'项目',exact:true})).toBeVisible();
     await expect(page.locator('.console-attention-row')).toHaveCount(0);
     await page.emulateMedia({reducedMotion:'reduce'});await page.setViewportSize({width:320,height:500});
     expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
@@ -179,7 +180,7 @@ test('permissions, in-flight navigation, keyboard and history keep their boundar
     // The account menu holds 个人画像, Agent API 与 Skill, 个人设置, 系统设置, and 飞书会话 for every logged-in role.
     await page.locator('#console-account').click();await expect(page.locator('#console-account-menu .console-link:visible')).toHaveText(['个人画像','Agent API 与 Skill','个人设置','系统设置', '飞书会话']);
     await page.locator('#console-account-menu').getByRole('link',{name:'个人设置',exact:true}).click();await expect(page.locator('#identity-panel')).toBeVisible();
-    await page.goBack();await expect(page.getByRole('heading',{name:'效率',exact:true})).toBeVisible();
+    await page.goBack();await expect(page.getByRole('heading',{name:'项目',exact:true})).toBeVisible();
     await page.locator('#console-account').click();await page.locator('#console-account-menu').getByRole('button',{name:'退出登录',exact:true}).click();await expect(page.locator('#console-mobile-nav')).toBeHidden();await expect(page.locator('#console-sidebar')).toBeHidden();
   }finally{await h.stop();}
 });

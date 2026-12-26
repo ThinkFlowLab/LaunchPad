@@ -36,14 +36,13 @@ function syncConsoleScope() {
   try { localStorage.setItem(consoleLastScopeKey(), consoleRetainedScope || 'all'); } catch { /* Navigation works with storage disabled. */ }
 }
 function restoreConsoleStart() {
-  // #1369, #50 S1: a bare address, #/ or the retired #/more opens the daily workbench home. Existing hash routes keep
-  // their own addresses; a deep link to a project or scoped page still resolves its own project scope.
-  if (location.hash && location.hash !== '#/' && !retiredMoreAddress.test(location.hash)) return;
+  // #1369, #50 S1, #408: a bare address, #/, retired #/more or retired #/efficiency opens the daily workbench home.
+  // Existing hash routes keep their own addresses; a deep link to a project or scoped page still resolves its own project scope.
+  if (location.hash && location.hash !== '#/' && !retiredMoreAddress.test(location.hash) && !retiredEfficiencyAddress.test(location.hash)) return;
   history.replaceState(null, '', '#/workbench');
 }
 function consolePageAddress(page, id = consoleScope()) {
   if (page === 'workbench') return '#/workbench';
-  if (page === 'efficiency') return '#/efficiency';
   if (id) return `#/projects/${id}/${page === 'projects' ? 'overview' : page}`;
   return '#/' + page;
 }

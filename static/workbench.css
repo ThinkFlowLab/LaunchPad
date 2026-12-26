@@ -953,6 +953,12 @@
 .wb-home-project-link:hover {
   text-decoration: underline;
 }
+.wb-home-project-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+}
 .wb-home-task .wb-card-actions {
   margin-top: 0;
 }
@@ -968,41 +974,4 @@
   .wb-home-projects {
     grid-template-columns: minmax(0, 1fr);
   }
-}
-
-
-/* #50 S2: efficiency health lamps shared by Workbench cards, the global Efficiency dashboard and delivery headline. */
-.eff-headline, .eff-summary-strip, .eff-project-card, .eff-project-head, .eff-lamp, .eff-window-note, .eff-empty, .eff-insufficient, .eff-risk-note {
-  min-width: 0;
-}
-.eff-headline { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: var(--space-3); margin-top: var(--space-4); }
-.eff-headline-compact { margin-top: var(--space-3); grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); }
-.eff-lamp { display: flex; flex-direction: column; gap: 2px; padding: var(--space-3); border: 1px solid var(--color-border); border-radius: var(--radius-3); background: var(--color-surface); color: var(--color-text); text-decoration: none; font-size: var(--font-size-1); }
-.eff-lamp:hover, .eff-lamp:focus-visible { border-color: var(--color-brand); background: var(--color-brand-weak); text-decoration: none; }
-.eff-lamp .eff-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--color-status-neutral); }
-.eff-lamp.is-green { border-left: 3px solid var(--color-success); }
-.eff-lamp.is-green .eff-dot { background: var(--color-success); }
-.eff-lamp.is-yellow { border-left: 3px solid var(--color-warning); }
-.eff-lamp.is-yellow .eff-dot { background: var(--color-warning); }
-.eff-lamp.is-red { border-left: 3px solid var(--color-danger); }
-.eff-lamp.is-red .eff-dot { background: var(--color-danger); }
-.eff-lamp .eff-label { font-weight: 600; color: var(--color-text); overflow-wrap: anywhere; }
-.eff-lamp .eff-value { color: var(--color-text-muted); overflow-wrap: anywhere; }
-.eff-lamp .eff-status { color: var(--color-text-muted); font-size: var(--font-size-caption); }
-.eff-empty, .eff-insufficient, .eff-risk-note, .eff-window-note { margin: var(--space-2) 0 0; color: var(--color-text-muted); font-size: var(--font-size-1); overflow-wrap: anywhere; }
-.eff-risk-note { color: var(--color-danger); }
-.eff-page-body { display: flex; flex-direction: column; gap: var(--space-5); }
-.eff-project-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: var(--space-4); }
-.eff-project-card { padding: var(--space-5); border: 1px solid var(--color-border); border-radius: var(--radius-card); background: var(--color-surface); box-shadow: var(--shadow-card); }
-.eff-project-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--space-3); }
-.eff-project-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
-.eff-export-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
-.eff-export-status { color: var(--color-text-muted); font-size: var(--font-size-1); overflow-wrap: anywhere; }
-.eff-export-status:empty { display: none; }
-.eff-project-link { font-weight: 600; color: var(--color-text); text-decoration: none; overflow-wrap: anywhere; }
-.eff-project-link:hover { text-decoration: underline; }
-@media (max-width: 767px) {
-  .eff-project-list { grid-template-columns: minmax(0, 1fr); }
-  .eff-project-card { padding: var(--space-4); }
-  .eff-headline, .eff-headline-compact { grid-template-columns: minmax(0, 1fr); }
 }

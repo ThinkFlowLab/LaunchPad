@@ -118,7 +118,7 @@ test('PR Progress panel, retired board redirects, and simplified navigation work
     await expect(page.locator('#rows')).toContainText('fixture/project-101');
     await expect(page.locator('#tabs').getByRole('link', { name: '任务看板', exact: true })).toHaveCount(0);
     await page.setViewportSize({ width: 390, height: 844 });
-    await expect(page.locator('#console-mobile-nav a')).toHaveText(['工作台', '项目', '助手', '效率']);
+    await expect(page.locator('#console-mobile-nav a')).toHaveText(['工作台', '项目', '助手']);
     await page.setViewportSize({ width: 1440, height: 900 });
 
     // Legacy global routes redirect cleanly to #/projects
@@ -196,13 +196,13 @@ test('PR Progress panel, retired board redirects, and simplified navigation work
     await page.getByLabel('含已关闭').uncheck();
     await expect(page.locator('.workbench-pr-row')).toHaveCount(6);
 
-    // 5. Mobile 390px, 320px, 768px: zero horizontal overflow, 4-item bottom nav, >=44px touch targets
+    // 5. Mobile 390px, 320px, 768px: zero horizontal overflow, 3-item bottom nav, >=44px touch targets
     for (const width of [390, 320, 768]) {
       await page.setViewportSize({ width, height: 844 });
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     }
     await page.setViewportSize({ width: 390, height: 844 });
-    await expect(page.locator('#console-mobile-nav a')).toHaveText(['工作台', '项目', '助手', '效率']);
+    await expect(page.locator('#console-mobile-nav a')).toHaveText(['工作台', '项目', '助手']);
     for (const link of await page.locator('#console-mobile-nav a').all()) {
       const box = await link.boundingBox();
       expect(box.height).toBeGreaterThanOrEqual(44);
