@@ -774,3 +774,296 @@ test('multi-role team allows Manager to push dev commits directly via push_bot_b
   assert.equal(fx.state.prs[0].head.sha, localSha);
 });
 
+test('continuing an existing draft or open bot PR branch separates target base_branch from owned bot head branch for fast-forward push_bot_branch while keeping protected and non-bot PR branches blocked', { timeout: 240000 }, async t => {
+  const fx = await createRealGitHubFixture(t);
+
+  // Prepare:
+  // 1) bot/issue-411 branched from main -> existing Draft Bot PR #55 targeting main
+  // 2) release/v2 branched from main, bot/issue-412 branched from release/v2 -> existing Open Bot PR #56 targeting release/v2
+  // 3) bot/human-pr branched from main -> existing Open HUMAN PR #57 targeting main (must remain refused!)
+  git(fx.seedDir, 'checkout', '-b', 'bot/issue-411', 'main');
+  writeFileSync(join(fx.seedDir, 'calc.mjs'), 'export const add = (a, b) => a + b - 1;\n');
+  git(fx.seedDir, 'add', 'calc.mjs');
+  git(fx.seedDir, 'commit', '-m', 'wip: draft attempt on issue 411');
+  const draftPrHead0 = git(fx.seedDir, 'rev-parse', 'HEAD');
+  git(fx.seedDir, 'push', 'origin', 'bot/issue-411');
+
+  git(fx.seedDir, 'checkout', '-b', 'release/v2', 'main');
+  writeFileSync(join(fx.seedDir, 'release.txt'), 'v2\n');
+  git(fx.seedDir, 'add', 'release.txt');
+  git(fx.seedDir, 'commit', '-m', 'chore: release v2');
+  const releaseSha = git(fx.seedDir, 'rev-parse', 'HEAD');
+  git(fx.seedDir, 'push', 'origin', 'release/v2');
+
+  git(fx.seedDir, 'checkout', '-b', 'bot/issue-412', 'release/v2');
+  writeFileSync(join(fx.seedDir, 'calc.mjs'), 'export const add = (a, b) => a + b - 2;\n');
+  git(fx.seedDir, 'add', 'calc.mjs');
+  git(fx.seedDir, 'commit', '-m', 'wip: open bot pr on release/v2');
+  const openPrHead0 = git(fx.seedDir, 'rev-parse', 'HEAD');
+  git(fx.seedDir, 'push', 'origin', 'bot/issue-412');
+
+  git(fx.seedDir, 'checkout', '-b', 'bot/human-pr', 'main');
+  writeFileSync(join(fx.seedDir, 'human.txt'), 'human work\n');
+  git(fx.seedDir, 'add', 'human.txt');
+  git(fx.seedDir, 'commit', '-m', 'feat: human branch under bot/ prefix');
+  const humanPrHead0 = git(fx.seedDir, 'rev-parse', 'HEAD');
+  git(fx.seedDir, 'push', 'origin', 'bot/human-pr');
+
+  fx.state.prs.push(
+    {
+      id: 9055,
+      number: 55,
+      state: 'open',
+      draft: true,
+      title: 'Draft fix for #411',
+      body: 'Fixes #411',
+      html_url: 'https://github.invalid/fixture/repo/pull/55',
+      head: { ref: 'bot/issue-411', sha: draftPrHead0, repo: { id: 101 } },
+      base: { ref: 'main', sha: fx.mainSha },
+      user: { id: 999, login: 'fixture-bot' },
+      mergeable: true,
+      mergeable_state: 'clean',
+    },
+    {
+      id: 9056,
+      number: 56,
+      state: 'open',
+      draft: false,
+      title: 'Fix for #412 on release/v2',
+      body: 'Fixes #412',
+      html_url: 'https://github.invalid/fixture/repo/pull/56',
+      head: { ref: 'bot/issue-412', sha: openPrHead0, repo: { id: 101 } },
+      base: { ref: 'release/v2', sha: releaseSha },
+      user: { id: 999, login: 'fixture-bot' },
+      mergeable: true,
+      mergeable_state: 'clean',
+    },
+    {
+      id: 9057,
+      number: 57,
+      state: 'open',
+      draft: false,
+      title: 'Human PR on bot/ prefix',
+      body: 'Human authored PR',
+      html_url: 'https://github.invalid/fixture/repo/pull/57',
+      head: { ref: 'bot/human-pr', sha: humanPrHead0, repo: { id: 101 } },
+      base: { ref: 'main', sha: fx.mainSha },
+      user: { id: 555, login: 'alice' },
+      mergeable: true,
+      mergeable_state: 'clean',
+    },
+  );
+  await seed(fx.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,created_at,updated_at) VALUES('prev-411','101','task.request','pr_opened','prev 411',411,'2026-01-01','2026-01-01')");
+  await seed(fx.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,created_at,updated_at) VALUES('prev-412','101','task.request','pr_opened','prev 412',412,'2026-01-01','2026-01-01')");
+  await seed(fx.store, "INSERT INTO bot_branches(repository_id,branch,task_id) VALUES('101','bot/issue-411','prev-411')");
+  await seed(fx.store, "INSERT INTO bot_branches(repository_id,branch,task_id) VALUES('101','bot/issue-412','prev-412')");
+  await seed(fx.store, "INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions) VALUES('101',55,'9055','999','101','bot/issue-411',?,'prev-411',0)", draftPrHead0);
+  await seed(fx.store, "INSERT INTO bot_pr_states(repository_id,number,state,draft,base_ref,base_sha,head_sha,html_url,updated_at) VALUES('101',55,'open',1,'main',?,?,'https://github.invalid/fixture/repo/pull/55','now')", fx.mainSha, draftPrHead0);
+  await seed(fx.store, "INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions) VALUES('101',56,'9056','999','101','bot/issue-412',?,'prev-412',0)", openPrHead0);
+  await seed(fx.store, "INSERT INTO bot_pr_states(repository_id,number,state,draft,base_ref,base_sha,head_sha,html_url,updated_at) VALUES('101',56,'open',0,'release/v2',?,?,'https://github.invalid/fixture/repo/pull/56','now')", releaseSha, openPrHead0);
+
+  let mode = 'draft_branch';
+  let seenContext = null;
+  let seenTarget = null;
+  let seenPushResult = null;
+  let committedSha = null;
+
+  const model = createServer(async (req, res) => {
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    const body = JSON.parse(raw);
+    const tools = (body.tools ?? []).map(x => x.function.name);
+    const msgs = body.messages ?? [];
+    const toolMsgs = msgs.filter(m => m.role === 'tool').map(m => { try { return JSON.parse(m.content); } catch { return { raw: m.content }; } });
+    const names = msgs.filter(m => m.role === 'assistant').flatMap(m => m.tool_calls ?? []).map(c => c.function.name);
+    let message;
+
+    if (tools.includes('submit_acceptance')) {
+      message = call('submit_acceptance', { pass: true, issues: [] });
+    } else if (tools.includes('delegate_role')) {
+      const delegated = toolMsgs.find(r => typeof r.result_ref === 'string');
+      message = delegated
+        ? call('nominate_delivery', { result_ref: delegated.result_ref })
+        : call('delegate_role', { role: 'dev', purpose: 'Fast-forward existing bot PR branch without opening a new PR.', refs: [] });
+    } else {
+      if (!seenContext) {
+        const promptObj = JSON.parse(msgs[1].content);
+        const sourceCtx = promptObj.source_context ? JSON.parse(promptObj.source_context) : promptObj;
+        seenContext = promptObj.delivery_context ?? sourceCtx.delivery_context;
+        seenTarget = sourceCtx.target;
+      }
+      const targetBranch = mode === 'draft_branch' ? 'bot/issue-411' : 'bot/issue-412';
+      const expectedSha = mode === 'draft_branch' ? draftPrHead0 : openPrHead0;
+      if (!names.includes('run_command')) {
+        message = call('run_command', {
+          command: `printf 'export const add = (a, b) => a + b;\\n' > calc.mjs && git add calc.mjs && git commit -m "fix: fast-forward ${targetBranch}" && git rev-parse HEAD`,
+        });
+      } else if (!names.includes('push_bot_branch')) {
+        committedSha = String(toolMsgs.at(-1)?.output || '').trim().split('\n').at(-1).trim();
+        message = call('push_bot_branch', {
+          branch: targetBranch,
+          expected_remote_sha: expectedSha,
+          summary: `Fast-forward ${targetBranch} in place`,
+          test_command: 'node --test',
+        });
+      } else {
+        seenPushResult = toolMsgs.at(-1);
+        message = call('submit_report', {
+          summary: `Fast-forwarded ${targetBranch} to ${seenPushResult?.remote_sha}.`,
+          artifacts: [{ path: 'calc.mjs', description: 'Fixed add()' }],
+        });
+      }
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ choices: [{ message }], usage: { prompt_tokens: 10, completion_tokens: 5 } }));
+  });
+  model.listen(0, '127.0.0.1');
+  await once(model, 'listening');
+  t.after(() => new Promise(r => { model.close(r); model.closeAllConnections(); }));
+
+  await seed(fx.store,
+    'INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)',
+    'm', '101', `http://127.0.0.1:${model.address().port}/v1`, 'fixture',
+    fx.store.secrets.seal({ value: 'model-key' }, 'model:m'), 'now',
+  );
+  await seed(fx.store, "UPDATE policies SET model_id='m' WHERE repository_id='101'");
+
+  const engine = new TaskEngine(fx.store, fx.computer, fx.apiUrl, fx.gitCache);
+  t.after(() => engine.close());
+  const commands = new TaskCommands(fx.store);
+  const operator = { id: 'op', role: 'project_admin', repositories: ['101'] };
+  const runTask = async body => {
+    const id = (await commands.api(operator, 'POST', new URL('http://local/api/tasks'), { repository_id: '101', ...body })).id;
+    await seed(fx.store, "UPDATE tasks SET status='running',claim_token='claim' WHERE id=?", id);
+    await seed(fx.store, "INSERT OR REPLACE INTO task_claims VALUES(?,'101','claim','now')", id);
+    await authorizeKnowledgeTask(fx.store, id);
+    await engine.run(id, 'claim');
+    return copyGet(fx.store, 'SELECT * FROM tasks WHERE id=?', id);
+  };
+
+  // 1. Continue existing Draft Bot PR #55 via target { type: 'branch', ref: 'bot/issue-411' } and fast-forward in place.
+  const tDraft = await runTask({
+    request: 'Continue draft PR #55 on bot/issue-411 and fast-forward update without opening a new PR',
+    target: { type: 'branch', ref: 'bot/issue-411' },
+    writes: ['pull_request'],
+    contract: { goal: 'Fast-forward bot/issue-411', scope: ['calc.mjs'], criteria: ['node --test passes'], endpoint: 'reviewable_pull_request' },
+  });
+  assert.equal(tDraft.status, 'pr_opened', JSON.stringify({ status: tDraft.status, error: tDraft.error_code, detail: tDraft.error_detail }));
+  assert.equal(seenContext.base_branch, 'main', 'delivery_context.base_branch must be PR merge target main, not bot/issue-411');
+  assert.equal(seenContext.pr_number, 55);
+  assert.equal(seenContext.pr_branch, 'bot/issue-411');
+  assert.equal(seenContext.base_sha, draftPrHead0);
+  assert.equal(seenTarget.base_ref, 'main');
+  assert.equal(seenPushResult.ok, true, JSON.stringify(seenPushResult));
+  assert.equal(seenPushResult.branch, 'bot/issue-411');
+  assert.equal(seenPushResult.base_branch, 'main');
+  assert.equal(seenPushResult.forced, false);
+  assert.equal(seenPushResult.existing_pr_number, 55);
+  assert.equal(seenPushResult.remote_sha, committedSha);
+  assert.equal(fx.readRef('bot/issue-411'), committedSha);
+  assert.equal(fx.readRef('main'), fx.mainSha, 'main must remain untouched');
+  assert.equal(fx.state.prs.length, 3, 'must NOT open a duplicate PR');
+  const draftResult = JSON.parse(tDraft.result);
+  assert.equal(draftResult.pr_number, 55);
+  assert.equal(draftResult.branch, 'bot/issue-411');
+  assert.equal(draftResult.sha, committedSha);
+  assert.equal(copyGet(fx.store, "SELECT sha FROM bot_pull_requests WHERE repository_id='101' AND number=55")?.sha, committedSha);
+  assert.equal(copyGet(fx.store, "SELECT head_sha FROM bot_pr_states WHERE repository_id='101' AND number=55")?.head_sha, committedSha);
+
+  // 2. Continue existing Open Bot PR #56 via target { type: 'issue', number: 412, ref: 'bot/issue-412' } targeting release/v2.
+  mode = 'open_issue_ref';
+  seenContext = null;
+  seenTarget = null;
+  seenPushResult = null;
+  committedSha = null;
+  const tOpen = await runTask({
+    request: 'Continue open PR #56 on bot/issue-412 targeting release/v2',
+    target: { type: 'issue', number: 412, ref: 'bot/issue-412' },
+    writes: ['pull_request'],
+    contract: { goal: 'Fast-forward bot/issue-412', scope: ['calc.mjs'], criteria: ['node --test passes'], endpoint: 'reviewable_pull_request' },
+  });
+  assert.equal(tOpen.status, 'pr_opened', JSON.stringify({ status: tOpen.status, error: tOpen.error_code, detail: tOpen.error_detail }));
+  assert.equal(seenContext.base_branch, 'release/v2');
+  assert.equal(seenContext.pr_number, 56);
+  assert.equal(seenContext.pr_branch, 'bot/issue-412');
+  assert.equal(seenContext.base_sha, openPrHead0);
+  assert.equal(seenTarget.base_ref, 'release/v2');
+  assert.equal(seenPushResult.ok, true, JSON.stringify(seenPushResult));
+  assert.equal(seenPushResult.branch, 'bot/issue-412');
+  assert.equal(seenPushResult.base_branch, 'release/v2');
+  assert.equal(seenPushResult.existing_pr_number, 56);
+  assert.equal(fx.readRef('bot/issue-412'), committedSha);
+  assert.equal(fx.readRef('release/v2'), releaseSha, 'release/v2 must remain untouched');
+  assert.equal(fx.state.prs.length, 3, 'must NOT open a duplicate PR');
+
+  // 3. Direct pushBranchFromWorkspace safety checks:
+  //    (a) Legacy polluted input (base_branch === 'bot/issue-411') still recovers base_branch='main' and fast-forwards with expected_remote_sha.
+  //    (b) Human-authored PR #57 on 'bot/human-pr' is strictly refused with branch_not_owned.
+  const directTaskId = (await commands.api(operator, 'POST', new URL('http://local/api/tasks'), {
+    repository_id: '101',
+    request: 'Direct safety checks',
+    target: { type: 'branch', ref: 'bot/issue-411' },
+    writes: ['pull_request'],
+    contract: { goal: 'Check push safety', scope: ['calc.mjs'], criteria: ['pass'], endpoint: 'reviewable_pull_request' },
+  })).id;
+  const env = await fx.computer.call('PUT', '/v1/projects/101');
+  const wsId = randomBytes(24).toString('hex');
+  const currentHead411 = fx.readRef('bot/issue-411');
+  await seed(fx.store, "UPDATE tasks SET status='running',claim_token='claim-direct',generation=?,workspace_id=?,head_sha=? WHERE id=?", env.generation, wsId, currentHead411, directTaskId);
+  await seed(fx.store, "INSERT OR REPLACE INTO task_claims VALUES(?,'101','claim-direct','now')", directTaskId);
+  const directTask = copyGet(fx.store, 'SELECT * FROM tasks WHERE id=?', directTaskId);
+  const redactor = new Redactor();
+  const workspace = new Workspace(fx.store, fx.computer, directTask, redactor, async () => {}, () => {});
+  const github = new GitHub(fx.store, copyGet(fx.store, "SELECT * FROM repositories WHERE id='101'"), redactor, async () => {}, fx.apiUrl);
+  await github.connect(false, undefined, { contents: 'read' });
+  const mirror = await fx.gitCache.open('101', { url: fx.cloneUrl, token: github.token, commits: [currentHead411, fx.mainSha, humanPrHead0], refs: ['refs/heads/main', 'refs/heads/bot/issue-411', 'refs/heads/bot/human-pr'] });
+  const snap = await workspace.bind(github, currentHead411, mirror, [fx.mainSha], 'write');
+  await github.revokeTokens('test');
+  const runCmd = cmd => workspace.call('cmd:' + randomBytes(6).toString('hex'), { type: 'workspace_command', command: cmd });
+  await runCmd("printf 'export const add = (a, b) => Number(a) + Number(b);\\n' > calc.mjs && git add calc.mjs && git commit -m 'fix: second fast-forward'");
+  const secondFfSha = (await runCmd('git rev-parse HEAD')).output.trim();
+
+  const legacyPollutedInput = {
+    ...JSON.parse(directTask.input || '{}'),
+    target: { type: 'branch', ref: 'bot/issue-411' },
+    target_meta: { type: 'branch', ref: 'bot/issue-411', base_ref: 'bot/issue-411' },
+    base_branch: 'bot/issue-411',
+    default_branch: 'main',
+    snapshot_sha: currentHead411,
+    workspace_base_head_sha: currentHead411,
+    snapshot_files: snap.files,
+  };
+  const legacyOk = await pushBranchFromWorkspace({
+    store: fx.store, task: directTask, input: legacyPollutedInput, workspace, redactor, guard: async () => {}, log: () => {},
+    apiUrl: fx.apiUrl, gitCache: fx.gitCache, budgetRole: 'dev',
+    args: { branch: 'bot/issue-411', expected_remote_sha: currentHead411 },
+    execution: 'exec-legacy-ff', skipGates: true,
+  });
+  assert.equal(legacyOk.ok, true, JSON.stringify(legacyOk));
+  assert.equal(legacyOk.base_branch, 'main');
+  assert.equal(legacyOk.remote_sha, secondFfSha);
+  assert.equal(fx.readRef('bot/issue-411'), secondFfSha);
+
+  // Attempting to push to human-authored PR #57 on bot/human-pr MUST be refused!
+  await runCmd(`git checkout -q --detach ${humanPrHead0} && printf 'tamper\\n' >> human.txt && git add human.txt && git commit -m 'tamper'`);
+  const humanInput = {
+    ...JSON.parse(directTask.input || '{}'),
+    target: { type: 'branch', ref: 'bot/human-pr' },
+    base_branch: 'main',
+    default_branch: 'main',
+    snapshot_sha: humanPrHead0,
+    workspace_base_head_sha: humanPrHead0,
+    snapshot_files: snap.files,
+  };
+  const humanRefused = await pushBranchFromWorkspace({
+    store: fx.store, task: directTask, input: humanInput, workspace, redactor, guard: async () => {}, log: () => {},
+    apiUrl: fx.apiUrl, gitCache: fx.gitCache, budgetRole: 'dev',
+    args: { branch: 'bot/human-pr', expected_remote_sha: humanPrHead0 },
+    execution: 'exec-human-pr', skipGates: true,
+  });
+  assert.equal(humanRefused.error, 'branch_not_owned', JSON.stringify(humanRefused));
+  assert.match(humanRefused.detail, /authored by another account/);
+  assert.equal(fx.readRef('bot/human-pr'), humanPrHead0, 'human PR branch must never be pushed');
+});
+
+

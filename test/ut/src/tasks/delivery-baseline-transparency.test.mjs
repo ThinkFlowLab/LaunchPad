@@ -144,6 +144,46 @@ test('buildDeliveryContext and buildDeliveryHandoff stay intact even when bounde
   assert.match(existingPrCtx.pr_base_semantics, /PATCH \/pulls\/99/);
   assert.match(existingPrCtx.pr_base_semantics, /preserving any existing `Closes #<N>` \/ `Fixes #<N>` \/ `Refs #<N>` Issue-linking line/);
 
+  // Continuing an existing draft/open bot PR branch must keep base_branch as the PR merge target (never the bot head branch),
+  // even when legacy/polluted task input stored the bot head branch in base_branch / target_meta.base_ref.
+  const continuedDraftPrTask = {
+    ...task,
+    input: JSON.stringify({
+      ...input,
+      target: { type: 'branch', ref: 'bot/issue-42' },
+      target_meta: { type: 'branch', ref: 'bot/issue-42', base_ref: 'bot/issue-42' },
+      base_branch: 'bot/issue-42',
+      default_branch: 'main',
+      bot_branch: 'bot/issue-42',
+      bot_pr: { number: 105, draft: true, base: { ref: 'release/v2' }, head: { ref: 'bot/issue-42' } },
+    }),
+  };
+  const continuedDraftCtx = await buildDeliveryContext(store, continuedDraftPrTask);
+  assert.equal(continuedDraftCtx.base_branch, 'release/v2');
+  assert.equal(continuedDraftCtx.pr_number, 105);
+  assert.equal(continuedDraftCtx.pr_branch, 'bot/issue-42');
+  assert.match(continuedDraftCtx.pr_base_semantics, /existing draft bot PR #105 head \(branch 'bot\/issue-42'/);
+  assert.match(continuedDraftCtx.pr_base_semantics, /targeting base branch 'release\/v2'/);
+
+  // Continuing an existing bot/* branch without an open PR yet still exposes target base_branch separately from pr_branch.
+  const continuedBotBranchTask = {
+    ...task,
+    input: JSON.stringify({
+      ...input,
+      target: { type: 'branch', ref: 'bot/issue-42' },
+      target_meta: { type: 'branch', ref: 'bot/issue-42', base_ref: 'main', bot_branch: 'bot/issue-42' },
+      base_branch: 'main',
+      default_branch: 'main',
+      bot_branch: 'bot/issue-42',
+    }),
+  };
+  const continuedBotBranchCtx = await buildDeliveryContext(store, continuedBotBranchTask);
+  assert.equal(continuedBotBranchCtx.base_branch, 'main');
+  assert.equal(continuedBotBranchCtx.pr_number, undefined);
+  assert.equal(continuedBotBranchCtx.pr_branch, 'bot/issue-42');
+  assert.match(continuedBotBranchCtx.pr_base_semantics, /existing bot branch 'bot\/issue-42'/);
+  assert.match(continuedBotBranchCtx.pr_base_semantics, /targeting base branch 'main'/);
+
   const candidate = {
     id: 'cand-1',
     revision: 1,

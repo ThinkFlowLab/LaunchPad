@@ -1,4 +1,4 @@
-import { botPrState, ownedBotPr, recordBotPrHead, saveBotBranch } from '../review/repo.js';
+import { botBranchOwner, botPrState, ownedBotPr, recordBotPrHead, registerBotPr, saveBotBranch } from '../review/repo.js';
 import { mkdir, open, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -20,8 +20,10 @@ import {
   makeGitHttpEnv,
   parseRawDiffZ,
   resolveTaskBotBranch,
+  resolveTaskOwnedBotBranch,
   runGit,
   scanBlobStreaming,
+  validateBotBranchName,
   validateCloneUrl,
   type DiffRawEntry,
 } from '../github/git-push.js';
@@ -196,21 +198,24 @@ export async function pushBranchFromWorkspace(params: PushBranchParams): Promise
     };
     await checkLiveDevelopmentBasis();
 
-    const baseBranch = String(input?.base_branch || github.defaultBranch).trim() || github.defaultBranch;
+    const policy = await readPolicy(store, repoId);
+    const policyBase = typeof policy?.base_branch === 'string' && policy.base_branch.trim() ? policy.base_branch.trim() : null;
+    const initialBaseBranch = String(input?.base_branch || github.defaultBranch).trim() || github.defaultBranch;
     const targetIssueNum = input?.target?.type === 'issue' && Number.isSafeInteger(Number(input.target.number)) && Number(input.target.number) > 0
       ? Number(input.target.number)
       : null;
     const issueLinkHint = targetIssueNum
       ? `include "Closes #${targetIssueNum}" (or "Fixes #${targetIssueNum}") in body when resolving Issue #${targetIssueNum}, or "Refs #${targetIssueNum}" for partial work; the control plane does not auto-append it; `
       : 'include "Closes #<N>" (or "Refs #<N>" for partial work) in body when tied to an Issue; ';
-    const resolvedBranch = await resolveTaskBotBranch(store, task, input, requestedBranch, github.defaultBranch, baseBranch);
+    const resolvedBranch = await resolveTaskBotBranch(store, task, input, requestedBranch, github.defaultBranch, initialBaseBranch, policyBase);
     if (!resolvedBranch.ok) {
       return { error: resolvedBranch.error, detail: resolvedBranch.detail };
     }
-    const { branch, ownerTaskId, existingPr } = resolvedBranch;
+    const { branch, existingPr } = resolvedBranch;
+    let { ownerTaskId, baseBranch } = resolvedBranch;
 
-    const candidatePrNumber = existingPr ? Number(existingPr.number) : (Number.isSafeInteger(Number(input?.bot_pr?.number)) ? Number(input.bot_pr.number) : null);
-    const [remoteBranchRef, remoteBaseRef, liveExistingPr] = await Promise.all([
+    let candidatePrNumber = existingPr ? Number(existingPr.number) : (Number.isSafeInteger(Number(input?.bot_pr?.number)) ? Number(input.bot_pr.number) : null);
+    let [remoteBranchRef, remoteBaseRef, liveExistingPr] = await Promise.all([
       github.ref(branch),
       github.ref(baseBranch),
       candidatePrNumber
@@ -218,6 +223,74 @@ export async function pushBranchFromWorkspace(params: PushBranchParams): Promise
         : Promise.resolve(null),
     ]);
     const remoteHeadSha = HEX40.test(String(remoteBranchRef?.object?.sha || '')) ? String(remoteBranchRef.object.sha).toLowerCase() : null;
+    let discoveredLiveBotPr = false;
+    if (remoteHeadSha && !candidatePrNumber) {
+      const repoOwner = String(repo.full_name || '').split('/')[0] || '';
+      if (repoOwner) {
+        const listedPrs = await github
+          .request('GET', github.path('/pulls?state=open&head=' + encodeURIComponent(`${repoOwner}:${branch}`)), undefined, true)
+          .catch(() => null);
+        const matchingOpenPr = Array.isArray(listedPrs)
+          ? listedPrs.find(
+              (p: any) =>
+                p &&
+                String(p.state || '').toLowerCase() === 'open' &&
+                String(p.head?.ref || '') === branch &&
+                (p.head?.repo?.id == null || String(p.head.repo.id) === repoId),
+            )
+          : null;
+        if (matchingOpenPr && Number.isSafeInteger(Number(matchingOpenPr.number)) && Number(matchingOpenPr.number) > 0) {
+          const prNum = Number(matchingOpenPr.number);
+          const ownedRow = await ownedBotPr(store, repoId, prNum);
+          const authoredByBot = Boolean(
+            ownedRow ||
+            (github.actorId && matchingOpenPr.user?.id != null && String(matchingOpenPr.user.id) === String(github.actorId)),
+          );
+          if (!authoredByBot) {
+            return {
+              error: 'branch_not_owned',
+              detail: `Refusing to push to branch "${branch}": open pull request #${prNum} on this branch is authored by another account.`,
+            };
+          }
+          const explicitlyTargeted = resolveTaskOwnedBotBranch(input, github.defaultBranch, policyBase) === branch;
+          if (!explicitlyTargeted) {
+            return {
+              error: 'branch_not_owned',
+              detail: `Branch "${branch}" already has open pull request #${prNum} not attached to this task.`,
+            };
+          }
+          candidatePrNumber = prNum;
+          liveExistingPr = matchingOpenPr;
+          discoveredLiveBotPr = true;
+          const existingBranchOwner = await botBranchOwner(store, repoId, branch);
+          if (ownedRow?.source_task_id) ownerTaskId = String(ownedRow.source_task_id);
+          else if (existingBranchOwner) ownerTaskId = String(existingBranchOwner);
+          if (!ownedRow && matchingOpenPr.id != null && github.actorId && String(matchingOpenPr.user?.id) === String(github.actorId) && String(matchingOpenPr.head?.repo?.id ?? repoId) === repoId) {
+            await registerBotPr(store, {
+              repository_id: repoId,
+              number: prNum,
+              pr_id: String(matchingOpenPr.id),
+              author_id: String(github.actorId),
+              head_repository_id: repoId,
+              branch,
+              sha: String(matchingOpenPr.head?.sha || remoteHeadSha),
+              source_task_id: existingBranchOwner ?? '',
+            });
+          }
+        }
+      }
+    }
+    if (liveExistingPr && String(liveExistingPr.state || '').toLowerCase() === 'open' && typeof liveExistingPr.base?.ref === 'string' && liveExistingPr.base.ref.trim()) {
+      const livePrBase = liveExistingPr.base.ref.trim();
+      const liveBaseError = validateBotBranchName(branch, github.defaultBranch, livePrBase);
+      if (liveBaseError) {
+        return { error: 'branch_not_owned', detail: liveBaseError };
+      }
+      if (livePrBase !== baseBranch) {
+        baseBranch = livePrBase;
+        remoteBaseRef = await github.ref(baseBranch);
+      }
+    }
     const remoteBaseSha = HEX40.test(String(remoteBaseRef?.object?.sha || '')) ? String(remoteBaseRef.object.sha).toLowerCase() : null;
 
     if (expectedRemoteShaArg !== undefined) {
@@ -784,7 +857,7 @@ export async function pushBranchFromWorkspace(params: PushBranchParams): Promise
     await checkLiveDevelopmentBasis();
 
     // Register bot branch ownership before pushing so concurrent checks & github_write recognize it.
-    await saveBotBranch(store, repoId, branch, ownerTaskId, !existingPr);
+    await saveBotBranch(store, repoId, branch, ownerTaskId, !existingPr && !discoveredLiveBotPr);
 
     await publicationFact(store, task, 'branch_update_requested', {
       operation_key: `git-push:${branch}:${headSha}`,
