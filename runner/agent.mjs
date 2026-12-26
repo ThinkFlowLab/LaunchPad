@@ -8,6 +8,7 @@ import {volume} from './disk.mjs';
 import {acpLeaseFile,acpRunHome,reapAcpDescendants} from './acp-lease.mjs';
 import {releaseAcpPorts} from './workswarm.mjs';
 import {requiresAcpRunHome} from './acp-products.mjs';
+import {readHarnessState,updateHarnessState} from './harness-state.mjs';
 import {watchMailbox} from './mailbox-watch.mjs';
 
 function openPollWaiter(dir){
@@ -412,14 +413,9 @@ export async function agentOperation(input,root){
       const parsed=JSON.parse(await readFile(path,'utf8'));
       const mcpTools=Array.isArray(parsed.mcp_tools)?parsed.mcp_tools:[];
       delete parsed.mcp_tools;
-      const oldState=await readFile(dir+'/harness-state.json','utf8').then(JSON.parse).catch(()=>null);
       const nextInstanceId=/^[a-f0-9]{48}$/.test(parsed.instance_id||'')?parsed.instance_id:null;
-      if(nextInstanceId){
-        await writeFile(dir+'/harness-state.json.tmp',JSON.stringify({state:'configuring',instance_id:nextInstanceId,boot}),{mode:0o600});
-        await rename(dir+'/harness-state.json.tmp',dir+'/harness-state.json');
-      }else{
-        await unlink(dir+'/harness-state.json').catch(()=>{});
-      }
+      const {previous:oldState}=await updateHarnessState(dir,()=>nextInstanceId
+        ? {state:'configuring',instance_id:nextInstanceId,boot} : null,{configuring:true});
       if(oldState)await terminateHarnessState(oldState,boot,root,input.workspace_id);
       if(oldState?.harness==='acp'&&/^[a-f0-9]{48}$/.test(oldState.instance_id||''))await unlink(acpLeaseFile(dir,oldState.instance_id)).catch(()=>{});
       await Promise.all([
@@ -443,9 +439,11 @@ export async function agentOperation(input,root){
   if(input.type==='workspace_harness_start'){
     const cfg=JSON.parse(await readFile(dir+'/harness.json','utf8'));
     const targetInstanceId=/^[a-f0-9]{48}$/.test(input.instance_id||'')?input.instance_id:(/^[a-f0-9]{48}$/.test(cfg.instance_id||'')?cfg.instance_id:null);
-    const old=await readFile(dir+'/harness-state.json','utf8').then(JSON.parse).catch(()=>null);
+    const old=await readHarnessState(dir);
+    const displaced=state=>targetInstanceId&&state?.instance_id&&state.instance_id!==targetInstanceId;
+    if(displaced(cfg)||displaced(old))return {started:false,state:'superseded'};
     if(old?.pid&&await isLiveHarnessProcess(old.pid,old.boot,boot,root)){
-      if(old.state==='running'&&(!targetInstanceId||!old.instance_id||old.instance_id===targetInstanceId)){
+      if(old.state==='running'){
         if(Number.isSafeInteger(old.pid))try{input._onAttach?.(old.pid);}catch{}
         return {started:true,...old};
       }
@@ -459,31 +457,38 @@ export async function agentOperation(input,root){
         ...(process.env.BOT_AGENT_TOOLS_DIR?{BOT_AGENT_TOOLS_DIR:process.env.BOT_AGENT_TOOLS_DIR}:{}),
         ...(process.env.BOT_REAL_GH_BIN?{BOT_REAL_GH_BIN:process.env.BOT_REAL_GH_BIN}:{}),
       }:{};
-      const child=spawn(process.execPath,[runnerRoot+'/harness-entry.mjs',root],{
-        cwd:root+'/repo',
-        env:{...environment,...(input._sshEnv||{}),...workspaceTag(input.workspace_id),...extraLocalEnv},
-        detached:true,
-        windowsHide:true,
-        stdio:['ignore',out.fd,out.fd],
+      const {published}=await updateHarnessState(dir,current=>{
+        if(displaced(current))return;
+        const child=spawn(process.execPath,[runnerRoot+'/harness-entry.mjs',root],{
+          cwd:root+'/repo',
+          env:{...environment,...(input._sshEnv||{}),...workspaceTag(input.workspace_id),...extraLocalEnv},
+          detached:true,
+          windowsHide:true,
+          stdio:['ignore',out.fd,out.fd],
+        });
+        childPid=child.pid;
+        if(child.pid)try{input._onSpawn?.(child.pid);}catch{}
+        child.unref();
+        const acp = cfg.harness === 'acp' ? { harness: cfg.harness, acp_product_id: cfg.acp_product?.id } : {};
+        return {state:'starting',pid:child.pid,boot,...acp,...(targetInstanceId?{instance_id:targetInstanceId}:{})};
       });
-      childPid=child.pid;
-      if(child.pid)try{input._onSpawn?.(child.pid);}catch{}
-      const acp = cfg.harness === 'acp' ? { harness: cfg.harness, acp_product_id: cfg.acp_product?.id } : {};
-      await writeFile(dir+'/harness-state.json',JSON.stringify({state:'starting',pid:child.pid,boot,...acp,...(targetInstanceId?{instance_id:targetInstanceId}:{})}),{mode:0o600});
-      child.unref();
+      if(!published)return {started:false,state:'superseded'};
     }finally{await out.close();}
     for(const end=Date.now()+15000;Date.now()<end;){
-      const cur=await readFile(dir+'/harness-state.json','utf8').then(JSON.parse).catch(()=>null);
-      if(cur&&(!targetInstanceId||!cur.instance_id||cur.instance_id===targetInstanceId)&&cur.state!=='starting'){
+      const cur=await readHarnessState(dir);
+      if(displaced(cur))return {started:false,state:'superseded'};
+      if(cur&&cur.state!=='starting'){
         return {started:cur.state==='running',...cur};
       }
       if(!(await isLiveHarnessProcess(childPid,boot,boot,root))){
-        const finalState=await readFile(dir+'/harness-state.json','utf8').then(JSON.parse).catch(()=>null);
+        const finalState=await readHarnessState(dir);
+        if(displaced(finalState))return {started:false,state:'superseded'};
         return {started:false,...(finalState||{state:'failed',error:'harness_exited_during_startup'})};
       }
       await delay(25);
     }
-    const last=await readFile(dir+'/harness-state.json','utf8').then(JSON.parse).catch(()=>({state:'starting',pid:childPid}));
+    const last=await readHarnessState(dir)??{state:'starting',pid:childPid};
+    if(displaced(last))return {started:false,state:'superseded'};
     return {started:last?.state==='running'||last?.state==='starting',...last};
   }
   if(input.type==='workspace_harness_stdin'){
@@ -509,14 +514,18 @@ export async function agentOperation(input,root){
     const knownToolIds=new Set(Array.isArray(input.known_tool_ids)?input.known_tool_ids.filter(id=>typeof id==='string'&&/^[a-f0-9]{48}$/.test(id)):[]);
     const knownTokenIds=new Set(Array.isArray(input.known_token_ids)?input.known_token_ids.filter(id=>typeof id==='string'&&/^[a-f0-9]{48}$/.test(id)):[]);
 
+    const displaced=state=>expectedInstanceId&&state?.instance_id&&state.instance_id!==expectedInstanceId;
+    const superseded=state=>({
+      state:'superseded',instance_id:state.instance_id,expected_instance_id:expectedInstanceId,
+      stdout_base64:'',next_offset:offset,stdout_size:0,has_more:false,token_requests:[],tool_requests:[],
+    });
     const readOnce=async()=>{
-      const state=await readFile(dir+'/harness-state.json','utf8').then(JSON.parse).catch(()=>({state:'missing'}));
-      if(expectedInstanceId&&state.instance_id&&state.instance_id!==expectedInstanceId){
-        return {state:'superseded',instance_id:state.instance_id,expected_instance_id:expectedInstanceId,stdout_base64:'',next_offset:offset,stdout_size:0,has_more:false,token_requests:[],tool_requests:[]};
-      }
+      const state=await readHarnessState(dir)??{state:'missing'};
+      if(displaced(state))return superseded(state);
       if(['starting','running'].includes(state.state)&&state.pid){
         if(!(await isLiveHarnessProcess(state.pid,state.boot,boot,root))){
-          const reread=await readFile(dir+'/harness-state.json','utf8').then(JSON.parse).catch(()=>null);
+          const reread=await readHarnessState(dir);
+          if(displaced(reread))return superseded(reread);
           if(reread&&!['starting','running'].includes(reread.state))Object.assign(state,reread);
           else state.state='interrupted';
         }
@@ -539,6 +548,11 @@ export async function agentOperation(input,root){
       const budget={remaining:MAX_POLL_REQUEST_BUDGET_BYTES,deferred:false};
       const token_requests=await readRequestDirectory(dir+'/token-requests',{knownIds:knownTokenIds,budget});
       const tool_requests=await readRequestDirectory(dir+'/tool-requests',{knownIds:knownToolIds,budget});
+      // The shared mailbox may have been replaced while reading stdout or requests.
+      if(expectedInstanceId){
+        const latest=await readHarnessState(dir);
+        if(displaced(latest))return superseded(latest);
+      }
       const has_more=next_offset<stdout_size||budget.deferred;
       return {...state,stdout_base64,next_offset,stdout_size,has_more,token_requests,tool_requests};
     };
@@ -580,12 +594,11 @@ export async function agentOperation(input,root){
     await rename(dir+'/harness-interrupt.json.tmp',dir+'/harness-interrupt.json');
     if(mode==='kill'&&state){
       await terminateHarnessState(state,boot,root,input.workspace_id);
-      const latest=await readFile(dir+'/harness-state.json','utf8').then(JSON.parse).catch(()=>null);
-      if((!latest||!state.instance_id||latest.instance_id===state.instance_id) &&
-        (state.harness!=='acp'||['starting','running'].includes(latest?.state??state.state))){
-        await writeFile(dir+'/harness-state.json.tmp',JSON.stringify({...state,...(latest||{}),state:'interrupted'}),{mode:0o600});
-        await rename(dir+'/harness-state.json.tmp',dir+'/harness-state.json');
-      }
+      await updateHarnessState(dir,latest=>{
+        if(latest&&latest.instance_id!==state.instance_id)return;
+        if(state.harness==='acp'&&!['starting','running'].includes(latest?.state??state.state))return;
+        return {...state,...latest,state:'interrupted'};
+      });
     }
     return {interrupted:true,mode};
   }

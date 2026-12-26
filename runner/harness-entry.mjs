@@ -1,3 +1,4 @@
+import { readHarnessState, updateHarnessState } from './harness-state.mjs';
 import {startCredentialHelperServer} from './credential-helper.mjs';
 import {buildGitConfigEnv} from './git-credential-bot.mjs';
 import { createServer } from 'node:http';
@@ -115,7 +116,6 @@ if (!ID48_RE.test(workspaceId)) {
 
 const agentDir = root + '/agent';
 const repoDir = root + '/repo';
-const stateFile = agentDir + '/harness-state.json';
 const stdoutFile = agentDir + '/harness-stdout.bin';
 const stdinFile = agentDir + '/harness-stdin.jsonl';
 const interruptFile = agentDir + '/harness-interrupt.json';
@@ -142,8 +142,7 @@ let currentState = {
   stderr_tail: '',
 };
 
-async function ownsStateFile() {
-  const onDisk = await readFile(stateFile, 'utf8').then(JSON.parse).catch(() => null);
+function ownsState(onDisk) {
   if (onDisk) {
     if (instanceId && onDisk.instance_id && onDisk.instance_id !== instanceId) return false;
     if (onDisk.pid && onDisk.pid !== process.pid) return false;
@@ -156,12 +155,10 @@ let stateWriteChain = Promise.resolve();
 const writeState = patch => {
   currentState = { ...currentState, ...patch };
   const isRunningPatch = patch.state === 'running';
-  const snapshot = JSON.stringify(currentState);
+  const snapshot = currentState;
   stateWriteChain = stateWriteChain.then(async () => {
-    if (!(await ownsStateFile())) return;
-    await writeFile(stateFile + '.tmp', snapshot, { mode: 0o600 });
-    await rename(stateFile + '.tmp', stateFile);
-    if (isRunningPatch) hasWrittenRunning = true;
+    const { published } = await updateHarnessState(agentDir, current => ownsState(current) ? snapshot : undefined);
+    if (published && isRunningPatch) hasWrittenRunning = true;
   }).catch(() => {});
   return stateWriteChain;
 };
@@ -565,7 +562,8 @@ try {
     if (pollingStdin || !cliChild) return;
     pollingStdin = true;
     try {
-      if (!existsSync(agentDir) || !(await ownsStateFile())) {
+      const owner = await readHarnessState(agentDir).catch(() => null);
+      if (!existsSync(agentDir) || !ownsState(owner)) {
         interruptHandled = true;
         killHandled = true;
         try { cliChild.kill('SIGKILL'); } catch {}

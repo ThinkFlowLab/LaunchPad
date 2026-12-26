@@ -79,6 +79,7 @@
   - 选择 `local_config` 时，控制面不签发 `'model:invoke'` 令牌能力、不注册模型网关会话，且控制面与 `runner/harness-entry.mjs` **不注入**任何平台模型配置（无 `ANTHROPIC_*`、`--model`、`CODEX_RELAY_URL`、`OPENAI_*`、`config.toml` 或 `-c model_provider`），同时保持每次运行独立的 `HOME` / `CLAUDE_CONFIG_DIR` / `CODEX_HOME`。
   - 启动 CLI 前由 `runner/cli-config.mjs` 仅将 `/workspace/home` 下的白名单文件（Claude Code：`.claude/settings.json`、`.claude/.credentials.json`；Codex：`.codex/config.toml`、`.codex/auth.json`）以 `0600` 权限复制到当前会话目录（Claude Code 传 `--setting-sources user`），运行结束立即删除副本但保留会话 transcript。未检测到任一配置文件时以 `claude_local_config_missing` / `codex_local_config_missing` 失败关闭，绝不回退到平台模型。
   - 管理入口经 `GET/PUT/DELETE /api/environments/:id/cli-config` → `manager` → runner 非 journal 操作（`cli_config_status`/`write`/`delete`）直写 `/workspace/home`，控制面不读取、不落库、不记录日志；写入内容在控制面、manager 与 runner 三处统一限制上限为 32 KiB（超限返回 `400 invalid_cli_config_content`），常驻 daemon 模式下由 manager 经受保护 HTTP 请求头 `x-bot-cli-config-b64` 投递（daemon 显式按 `MAX_CLI_CONFIG_BYTES` 放宽 `maxHeaderSize` 至 64 KiB，确保 32 KiB 满额配置不进入 JSON body、journal 或进程 `argv` 且不触发 HTTP 431；`docker exec` 回退仍走 `BOT_CLI_CONFIG_B64` 环境变量，runner 读取后立即清除）。
+- **同一工作区的 CLI 会话接管**：配置、启动、退出与中断在同一把工作区状态锁内核对归属并原子替换 `harness-state.json`。进程等待和轮询不持锁。带 `instance_id` 的轮询在探活失败后重读状态，并在组装完标准输出、工具请求和令牌请求后复核归属。发现其他实例接管时返回 `superseded`，保持原偏移且不返回接任者的数据。旧会话以 `execution_interrupted` 进入 `waiting_environment`，清理时保留新进程。
 - **取消回收**：所有容器内 Harness 均以独立进程组运行，取消时先优雅中断，宽限期后经 `workspace_harness_interrupt` 杀死整个进程组并执行 `reap`。
 
 ### 默认后端与固定 Pi 的角色

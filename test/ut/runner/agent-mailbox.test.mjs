@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { appendFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import fs, { appendFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { existsSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -36,6 +36,76 @@ async function request(dir, kind, id, value = {}) {
   await mkdir(requests, { recursive: true });
   await publish(requests, id, { id, ...value });
 }
+
+// Switch the shared mailbox at an exact I/O boundary. No real PID is signalled.
+for (const phase of ['process check', 'stdout open']) {
+  test(`harness poll discards the successor's output and requests on takeover during ${phase}`, async t => {
+    const { root, dir } = await session(t, null);
+    const pid = 2147483647, output = join(dir, 'harness-stdout.bin');
+    await publish(dir, 'harness-state', { state: 'running', pid, instance_id: A });
+    await writeFile(output, 'a');
+    const method = phase === 'process check' ? 'readFile' : 'open';
+    const target = phase === 'process check' ? `/proc/${pid}/stat` : output;
+    const original = fs[method];
+    let replaced = false;
+    const hook = t.mock.method(fs, method, async (path, ...args) => {
+      if (!replaced && path === target) {
+        replaced = true;
+        await publish(dir, 'harness-state', { state: 'running', pid: pid - 1, instance_id: B });
+        await writeFile(output, 'successor');
+        await request(dir, 'tool-requests', C);
+        await request(dir, 'token-requests', D);
+      }
+      return original(path, ...args);
+    });
+    syncBuiltinESMExports();
+    try {
+      const result = await agentOperation({ type: 'workspace_harness_poll', instance_id: A, offset: 1 }, root);
+      assert.equal(replaced, true);
+      assert.deepEqual(result, {
+        state: 'superseded', instance_id: B, expected_instance_id: A,
+        stdout_base64: '', next_offset: 1, stdout_size: 0, has_more: false, tool_requests: [], token_requests: [],
+      });
+    } finally { hook.mock.restore(); syncBuiltinESMExports(); }
+    const next = await agentOperation({ type: 'workspace_harness_poll', instance_id: B }, root);
+    assert.equal(next.state, 'interrupted', 'a dead process with no successor stays interrupted');
+    assert.equal(Buffer.from(next.stdout_base64, 'base64').toString(), 'successor');
+    assert.deepEqual(next.tool_requests, [{ id: C }]);
+    assert.deepEqual(next.token_requests, [{ id: D }]);
+  });
+}
+
+test('the harness publishes starting atomically and rejects a displaced launch', async t => {
+  const { root, dir } = await session(t, null);
+  const state = join(dir, 'harness-state.json');
+  await writeFile(state, ''); // A previous launcher stopped after truncating the file.
+  const base64 = Buffer.from(JSON.stringify({ instance_id: B })).toString('base64');
+  await agentOperation({ type: 'workspace_harness_config', base64, offset: 0, final: true }, root);
+  const start = instance_id => agentOperation({ type: 'workspace_harness_start', instance_id }, root);
+  const originalSpawn = childProcess.spawn, originalRename = fs.rename;
+  let launches = 0, previous;
+  const launcher = t.mock.method(childProcess, 'spawn', (file, ...args) => {
+    if (file !== process.execPath) return originalSpawn(file, ...args);
+    launches++;
+    return { pid: 2147483647, unref() {} };
+  });
+  const publishState = t.mock.method(fs, 'rename', async (from, to) => {
+    if (to === state) previous = JSON.parse(await readFile(state, 'utf8'));
+    return originalRename(from, to);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.deepEqual(await start(A), { started: false, state: 'superseded' });
+    assert.equal(launches, 0);
+    await start(B);
+    assert.equal(launches, 1);
+    assert.deepEqual([previous.state, previous.instance_id], ['configuring', B]);
+    const current = JSON.parse(await readFile(state, 'utf8'));
+    assert.deepEqual([current.state, current.instance_id, current.pid], ['starting', B, 2147483647]);
+  } finally {
+    launcher.mock.restore(); publishState.mock.restore(); syncBuiltinESMExports();
+  }
+});
 
 test('a poll without wait_ms answers at once as before; a long poll with nothing new waits out its limit', async t => {
   const { root } = await session(t);

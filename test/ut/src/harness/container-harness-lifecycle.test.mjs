@@ -93,6 +93,8 @@ test('M1: restarting harness in the same workspace reaps prior harness and child
   const root = mkdtempSync(join(tmpdir(), 'harness-m1-'));
   const wsId = hex48();
   mkdirSync(join(root, 'tasks', wsId, 'repo'), { recursive: true, mode: 0o700 });
+  // The supervisor publishes state from this checkout. Its lock must use the system module.
+  writeFileSync(join(root, 'tasks', wsId, 'repo', 'fcntl.py'), 'raise ImportError("checkout module")\n');
   mkdirSync(join(root, 'project-notes'), { recursive: true, mode: 0o700 });
 
   const cliScript = join(root, 'fake-cli.mjs');
