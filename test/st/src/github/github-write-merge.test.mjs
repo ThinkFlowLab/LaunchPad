@@ -349,17 +349,20 @@ test('an enforced approval policy refuses the merge and the enqueue of a head it
   assert.equal((await f.write(merge(7, { key: 'gate-failed' }))).approval_gate, 'evaluation_failed');
   assert.deepEqual(f.merges(), ['/repos/fixture/r/pulls/7/merge'], 'only the shadow merge reached GitHub');
   assert.deepEqual(f.enqueues(), []);
+  // One row per pull request and path: every refusal is counted on that row, and the row keeps the latest reason.
+  const refusalsOf = async (action, prNumber) => (await f.store.pg.sql`SELECT occurrence_count FROM approval_gate_actions WHERE repository_id='r' AND action=${action} AND pr_number=${prNumber}`)
+    .map(row => row.occurrence_count);
   assert.deepEqual((await refusals()).sort(), [
-    ['merge', 'refused', 'github_write', 7, 'not_evaluated'],
-    ['merge', 'refused', 'github_write', 7, 'blocked'],
     ['enqueue', 'refused', 'github_write', 9, 'blocked'],
     ['merge', 'refused', 'github_write', 7, 'evaluation_failed'],
   ].sort());
-  // The same refusal of the same head is counted on its row, not written twice.
+  assert.deepEqual(await refusalsOf('merge', 7), [3]);
+  assert.deepEqual(await refusalsOf('enqueue', 9), [1]);
+  // The same refusal of the same head is counted again on its row, not written as a second row.
   await evaluation('pending');
   await f.write(merge(7, { key: 'gate-blocked-again' }));
-  const [repeated] = await f.store.pg.sql`SELECT occurrence_count FROM approval_gate_actions WHERE repository_id='r' AND outcome='refused' AND detail->>'reason'='blocked' AND action='merge'`;
-  assert.equal(repeated.occurrence_count, 2);
+  assert.deepEqual(await refusalsOf('merge', 7), [4]);
+  assert.deepEqual((await refusals()).filter(row => row[0] === 'merge'), [['merge', 'refused', 'github_write', 7, 'blocked']]);
 
   // Once the evaluation allows the merge, the platform merges and enqueues as before.
   await evaluation('satisfied');

@@ -58,6 +58,8 @@ function fakeStore(options = {}) {
   const policy = 'policy' in options ? options.policy : policyDocument(options.policyOverrides);
   const evaluationRow = values => Object.fromEntries(EVALUATION_COLUMNS.map((column, index) => [column, values[index]]));
   const sql = async (strings, ...values) => {
+    // postgres.js' helper form, `sql([...columns])`, builds a fragment; the statement around it sees one value.
+    if (Array.isArray(strings) && !strings.raw) return strings.join(',');
     const text = strings.join('?');
     if (text.includes('INSERT INTO approval_gate_evaluations')) {
       writes.push(values);

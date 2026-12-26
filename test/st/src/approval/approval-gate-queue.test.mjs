@@ -99,7 +99,7 @@ test('approval gate: the merge queue\'s check suite is evaluated on the queue co
   assert.equal(queueRun.external_id, `launchpad/approval-gate:${QUEUE}`);
   assert.equal(queueRun.conclusion, 'success');
   assert.match(queueRun.output.summary, /合并队列的临时提交/);
-  assert.deepEqual(await evaluations('201'), [{ head_sha: HEAD, outcome: 'satisfied', conclusion: 'success' }]);
+  assert.deepEqual((await evaluations('201')).map(row => ({ ...row })), [{ head_sha: HEAD, outcome: 'satisfied', conclusion: 'success' }]);
   const pick = row => Object.fromEntries(['pr_number', 'head_sha', 'target_sha', 'action', 'outcome', 'initiator', 'check_run_id', 'occurrence_count'].map(name => [name, row[name]]));
   let rows = await actions('201');
   // GitHub already lists the pull request in the queue, as after the repository's own bot enqueued it: the gate's own
