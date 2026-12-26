@@ -12,6 +12,7 @@ import { queueWebhook } from '../../../../dist/review/queue.js';
 import { setGrant } from '../../../../dist/tasks/grants.js';
 import { publishReviewDelivery } from '../../../../dist/review/publish-delivery.js';
 import { handleHumanReviewDismissal } from '../../../../dist/review/human-override.js';
+import { querySameHeadBotReviewBlocking } from '../../../../dist/review/blocking-state.js';
 import { Redactor } from '../../../../dist/agent/common.js';
 import { scriptedRoles } from '../../../fixtures/scripted-roles.mjs';
 import { seed } from '../../../fixtures/store.mjs';
@@ -29,6 +30,7 @@ const call = (name, args, id) => ({ role: 'assistant', content: null, tool_calls
 
 async function createDispatchFixture(t) {
   const ghState = {
+    headSha: HEAD_A,
     reviews: [],
     comments: [],
     checkRuns: [],
@@ -58,7 +60,7 @@ async function createDispatchFixture(t) {
         title: 'Add parser fallback',
         body: 'Initial PR body',
         user: author,
-        head: { sha: HEAD_A, ref: 'fix/parser' },
+        head: { sha: ghState.headSha, ref: 'fix/parser' },
         base: { ref: 'main', sha: '1'.repeat(40) },
         labels: [],
         html_url: 'https://github.invalid/fixture/project-101/pull/7',
@@ -614,4 +616,102 @@ test('empty-body APPROVED on blocked PR still filters outsider, Bot sender, PAT 
 
   await f.drain();
   assert.equal(f.managerRequests.length, 0);
+});
+
+test('reusing an earlier CHANGES_REQUESTED while posting Round 2 inline findings as COMMENT keeps same-head blocking state active on HEAD_B', async t => {
+  const f = await createDispatchFixture(t);
+  await seedCompletedBlockingReview(f, { taskId: 'rev-r1', headSha: HEAD_A, at: '2026-12-26T01:00:00.000Z' });
+  assert.equal(f.ghState.reviews.length, 1);
+  assert.equal(f.ghState.reviews[0].state, 'CHANGES_REQUESTED');
+
+  // Author pushes HEAD_B while Round 1 CHANGES_REQUESTED stays active (no dismiss_stale_reviews).
+  f.ghState.headSha = HEAD_B;
+  const r2At = '2026-12-26T01:05:00.000Z';
+  const r2TaskId = 'rev-r2';
+  await seed(
+    f.h.store,
+    `INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,head_sha,created_at,updated_at)
+     VALUES(?, '101', 'task.request', 'running', 'Review PR #7 round 2', ?, 7, ?, ?, ?)`,
+    r2TaskId,
+    JSON.stringify({ generic: true, intent: 'review', target: { type: 'pr', number: 7, ref: HEAD_B } }),
+    HEAD_B,
+    r2At,
+    r2At,
+  );
+  await setGrant(f.h.store, { id: r2TaskId, repository_id: '101' }, ['review'], 'role:manager', null);
+  const r2Task = copyGet(f.h.store, 'SELECT * FROM tasks WHERE id=?', r2TaskId);
+  const r2Delivery = {
+    target: { type: 'pr', number: 7 },
+    summary: 'Found a new inline blocker on HEAD_B.',
+    findings: [{
+      id: 'F2',
+      title: 'Guard null fallback in parser',
+      body: 'Guard null fallback in parser.',
+      format: 'inline',
+      path: 'src/parser.ts',
+      line: 2,
+      side: 'RIGHT',
+      actionable: true,
+      severity: 'high',
+      requires_human_decision: false,
+    }],
+    verdict: 'veto',
+    review_event: 'REQUEST_CHANGES',
+    resolved_comments: [],
+    labels: [],
+    key: 'r2-inline',
+  };
+  const published = await publishReviewDelivery(f.h.store, r2Task, r2Delivery, new Redactor(), async () => {}, () => {}, f.githubUrl);
+  assert.equal(published.ok, true);
+  assert.equal(published.blocking, true);
+  assert.equal(published.review_event, 'REQUEST_CHANGES');
+  assert.equal(f.ghState.dismissals.length, 0, 'Round 2 reuses Round 1 CHANGES_REQUESTED without self-dismissing');
+  assert.equal(f.ghState.reviews.length, 2);
+  assert.equal(f.ghState.reviews[0].state, 'CHANGES_REQUESTED');
+  assert.equal(f.ghState.reviews[1].state, 'COMMENTED');
+
+  const r2Result = { review_delivery: r2Delivery, ...published, reviewed_sha: HEAD_B };
+  await seed(
+    f.h.store,
+    "UPDATE tasks SET status='succeeded', phase='done', result=?, updated_at=? WHERE id=?",
+    JSON.stringify(r2Result),
+    r2At,
+    r2TaskId,
+  );
+  await seed(
+    f.h.store,
+    `INSERT INTO task_history(task_id,type,actor,source_ref,caused_by,data,created_at)
+     VALUES(?,'delivery','framework','task_history:r2-inline','[]',?,?)`,
+    r2TaskId,
+    JSON.stringify(r2Result),
+    r2At,
+  );
+
+  // Same-head blocking state on HEAD_B remains fully active and admits empty-body human APPROVED.
+  const blocking = await querySameHeadBotReviewBlocking(f.h.store, '101', 7, HEAD_B);
+  assert.ok(blocking, 'HEAD_B must still be recognized as blocked');
+  assert.equal(blocking.head_sha, HEAD_B);
+  assert.equal(blocking.has_changes_requested, true);
+  assert.equal(blocking.has_blocking_check_run, true);
+  assert.equal(blocking.pending_blockers[0]?.title, 'Guard null fallback in parser');
+
+  const queued = await queueWebhook(
+    f.h.store,
+    '101',
+    'pull_request_review',
+    {
+      action: 'submitted',
+      repository: { id: 101 },
+      sender: maintainer,
+      pull_request: {
+        number: 7, state: 'open', draft: false, title: 'Add parser fallback', body: 'Initial PR body',
+        user: author, head: { sha: HEAD_B, ref: 'fix/parser' }, base: { ref: 'main' },
+      },
+      review: { id: 620, state: 'approved', body: '', author_association: 'MEMBER', user: maintainer },
+    },
+    'del-approved-head-b-reused',
+  );
+  assert.equal(queued, 1);
+  const ev = copyGet(f.h.store, "SELECT facts FROM dispatch_events WHERE delivery_id='del-approved-head-b-reused'");
+  assert.equal(JSON.parse(ev.facts).bot_review_blocking?.has_changes_requested, true);
 });

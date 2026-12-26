@@ -3,7 +3,7 @@ import { type Store, type Row } from '../storage/database.js';
 import { taskInput } from '../storage/payloads.js';
 import { GitHub } from './client.js';
 import { operationId, sha, stop, TaskError } from '../agent/common.js';
-import { reviewFooter, reviewText, summaryComment, humanItems, markHuman, type HumanItem, type Place, type Prompted } from './text.js';
+import { blockingReviewDismissMessage, reviewFooter, reviewText, summaryComment, humanItems, markHuman, type HumanItem, type Place, type Prompted } from './text.js';
 import { inlineLocation } from '../review/findings.js';
 import { findingMarkerId, inlineCommentBody, pendingCommentMeta, resolvedCommentDetails, suggestionBlock } from './inline-comment.js';
 import { indexedReviewSummary, recordBotPrHead, saveReviewSummary } from '../review/repo.js';
@@ -159,17 +159,29 @@ export class Publisher {
       coverage: Array.isArray(result.coverage) ? result.coverage : [],
     });
     const outputs:any[]=[];
-    const dismissBotBlockingReviews=async(path:string,keepId?:number,message='Blocking review findings were cleared in the latest review.')=>{
+    const reviewsPath=this.github.path(`/pulls/${objectNumber}/reviews`);
+    const isActiveBotBlockingReview=(r:any)=>
+      Number.isSafeInteger(Number(r?.id))
+      && Number(r.id)>=1
+      && String(r?.user?.id)===this.github.actorId
+      && String(r?.state).toUpperCase()==='CHANGES_REQUESTED';
+    const listActiveBotBlockingReviews=async(excludeMarker?:string)=>
+      (await this.github.pages(reviewsPath)).filter((r:any)=>
+        isActiveBotBlockingReview(r)
+        && (!excludeMarker||!String(r?.body??'').includes(excludeMarker)));
+    const pickLatestReview=(list:any[])=>
+      list.reduce((latest:any,cur:any)=>Number(cur.id)>Number(latest.id)?cur:latest);
+    const dismissBotBlockingReviews=async(keepId?:number,message=blockingReviewDismissMessage(language,'cleared'),candidates?:any[])=>{
       try{
-        const prior=(await this.github.pages(path)).filter((r:any)=>
-          String(r.user?.id)===this.github.actorId
-          && String(r.state).toUpperCase()==='CHANGES_REQUESTED'
+        const list=candidates??await this.github.pages(reviewsPath);
+        const prior=list.filter((r:any)=>
+          isActiveBotBlockingReview(r)
           && (keepId===undefined||Number(r.id)!==keepId));
         const dismissed:number[]=[];
         for(const stale of prior){
           const id=Number(stale.id);
           if(!Number.isSafeInteger(id)||id<1)continue;
-          const res=await this.github.request('PUT',`${path}/${id}/dismissals`,{message},true).catch(()=>null);
+          const res=await this.github.request('PUT',`${reviewsPath}/${id}/dismissals`,{message},true).catch(()=>null);
           if(res!==null)dismissed.push(id);
         }
         return dismissed;
@@ -179,41 +191,55 @@ export class Publisher {
       }
     };
     if(inline.length){
-      const path=this.github.path(`/pulls/${objectNumber}/reviews`),marker=this.marker('inline');
-      const payload=this.published({commit_id:result.reviewed_sha,event:reviewEvent,body:coverage+'\n\n'+marker,comments:inline});
-      const review=await this.effect('inline','review',payload,()=>this.github.request('POST',path,payload),async()=>
-        (await this.github.pages(path)).find(r=>String(r.user?.id)===this.github.actorId&&r.commit_id===result.reviewed_sha&&String(r.body).includes(marker)));
-      const comments=await this.github.pages(path+'/'+review.id+'/comments');
+      const marker=this.marker('inline');
+      const activeBlocking=pr&&reviewEvent==='REQUEST_CHANGES'
+        ? await listActiveBotBlockingReviews(marker)
+        : [];
+      const reusedBlocking=activeBlocking.length>0?pickLatestReview(activeBlocking):null;
+      const inlineEvent:'COMMENT'|'REQUEST_CHANGES'=reusedBlocking?'COMMENT':reviewEvent;
+      const payload=this.published({commit_id:result.reviewed_sha,event:inlineEvent,body:coverage+'\n\n'+marker,comments:inline});
+      const review=await this.effect('inline','review',payload,()=>this.github.request('POST',reviewsPath,payload),async()=>
+        (await this.github.pages(reviewsPath)).find(r=>String(r.user?.id)===this.github.actorId&&r.commit_id===result.reviewed_sha&&String(r.body).includes(marker)));
+      const comments=await this.github.pages(reviewsPath+'/'+review.id+'/comments');
       const output={...review,inline_comments:comments.map(c=>{
         const markerId=findingMarkerId(c.body);
         return {id:c.id,html_url:c.html_url,path:c.path,line:c.line,commit_id:c.commit_id,
           finding_id:markerId&&result.findings.some((f:any)=>String(f.id)===markerId)?markerId:null};
       })};
       await changeEffect(this.store,operationId(this.scope+':inline'),null,JSON.stringify(output));outputs.push(output);
-      if(pr&&reviewEvent==='REQUEST_CHANGES'&&Number.isSafeInteger(Number(review?.id))){
-        const dismissed=await dismissBotBlockingReviews(path,Number(review.id),'Superseded by a newer blocking review from the latest review round.');
-        if(dismissed.length)this.log({type:'prior_blocking_reviews_superseded',object_number:objectNumber,kept_review_id:Number(review.id),dismissed_ids:dismissed});
+      if(reusedBlocking&&Number(reusedBlocking.id)!==Number(review?.id)){
+        const keptId=Number(reusedBlocking.id);
+        const dismissed=activeBlocking.length>1
+          ? await dismissBotBlockingReviews(keptId,blockingReviewDismissMessage(language,'deduplicated'),activeBlocking)
+          : [];
+        this.log({
+          type:'blocking_review_reused',
+          object_number:objectNumber,
+          review_id:keptId,
+          ...(Number.isSafeInteger(Number(review?.id))?{inline_review_id:Number(review.id)}:{}),
+          ...(dismissed.length?{dismissed_duplicates:dismissed}:{}),
+        });
       }
     }else if(pr&&reviewEvent==='REQUEST_CHANGES'){
-      const path=this.github.path(`/pulls/${objectNumber}/reviews`),marker=this.marker('blocking-review');
-      const activeBlocking=(await this.github.pages(path)).filter((r:any)=>String(r.user?.id)===this.github.actorId&&String(r.state).toUpperCase()==='CHANGES_REQUESTED');
+      const marker=this.marker('blocking-review');
+      const activeBlocking=await listActiveBotBlockingReviews(marker);
       if(activeBlocking.length>0){
-        const kept=activeBlocking.reduce((latest:any,cur:any)=>Number(cur.id)>Number(latest.id)?cur:latest);
+        const kept=pickLatestReview(activeBlocking);
         const keptId=Number(kept.id);
         const dismissed=activeBlocking.length>1
-          ? await dismissBotBlockingReviews(path,keptId,'Deduplicated earlier blocking review; one active blocking review remains.')
+          ? await dismissBotBlockingReviews(keptId,blockingReviewDismissMessage(language,'deduplicated'),activeBlocking)
           : [];
         this.log({type:'blocking_review_reused',object_number:objectNumber,review_id:keptId,...(dismissed.length?{dismissed_duplicates:dismissed}:{})});
         outputs.push({...kept,reused:true});
       }else{
         const payload=this.published({commit_id:result.reviewed_sha,event:'REQUEST_CHANGES',body:coverage+'\n\n'+marker});
-        const review=await this.effect('blocking-review','review',payload,()=>this.github.request('POST',path,payload),async()=>
-          (await this.github.pages(path)).find(r=>String(r.user?.id)===this.github.actorId&&r.commit_id===result.reviewed_sha&&String(r.body).includes(marker)));
+        const review=await this.effect('blocking-review','review',payload,()=>this.github.request('POST',reviewsPath,payload),async()=>
+          (await this.github.pages(reviewsPath)).find(r=>String(r.user?.id)===this.github.actorId&&r.commit_id===result.reviewed_sha&&String(r.body).includes(marker)));
         outputs.push(review);
       }
     }
     if(pr&&options.dismissPriorBlockingReviews&&reviewEvent==='COMMENT'){
-      await dismissBotBlockingReviews(this.github.path(`/pulls/${objectNumber}/reviews`));
+      await dismissBotBlockingReviews(undefined,blockingReviewDismissMessage(language,'cleared'));
     }
     const inlineOutput:any=inline.length?outputs[0]:undefined;
     const newInline=new Map<string,any>((inlineOutput?.inline_comments||[]).filter((c:any)=>c.finding_id).map((c:any)=>[String(c.finding_id),c]));
