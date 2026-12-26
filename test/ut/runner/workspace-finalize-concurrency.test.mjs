@@ -8,6 +8,19 @@ import {workspace} from '../../../runner/workspace.mjs';
 import {withWorkspaceLock} from '../../../runner/workspace-lock.mjs';
 import {randomWorkspaceId} from '../../fixtures/helpers.mjs';
 const deferred=()=>{let resolve;const promise=new Promise(r=>resolve=r);return {promise,resolve};};
+test('workspace locks ignore a user-provided python3 on PATH',async t=>{
+ const root=mkdtempSync(join(tmpdir(),'lock-path-'));
+ t.after(()=>rmSync(root,{recursive:true,force:true}));
+ writeFileSync(join(root,'python3'),'#!/bin/sh\nexit 42\n',{mode:0o755});
+ const previous=process.env.PATH;
+ try{
+  process.env.PATH=root;
+  assert.equal(await withWorkspaceLock(join(root,'state.lock'),()=>true),true);
+ }finally{
+  if(previous===undefined)delete process.env.PATH;
+  else process.env.PATH=previous;
+ }
+});
 test('C parallel observers wait for one workspace collection boundary, preserve candidate A, then collect B',async t=>{
  const root=mkdtempSync(join(tmpdir(),'finalize-parallel-'));t.after(()=>rmSync(root,{recursive:true,force:true}));
  const id=randomWorkspaceId(),run=req=>workspace({...req,workspace_id:id},root,join(root,'git'),join(root,'notes'));
