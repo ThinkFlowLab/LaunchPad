@@ -479,10 +479,11 @@ function renderSdkContractView(doc) {
     wrap.append(note('暂无 SDK 契约内容。'));
     return wrap;
   }
-  const entrySig = doc.entry_signature || doc.signature || doc.entry?.signature;
+  const entrySig = doc.runtime?.entry_signature || doc.entry_signature || doc.signature || doc.entry?.signature;
   if (entrySig) {
     const sig = element('div', '', 'ar-sdk-item');
     sig.append(element('strong', '脚本入口签名'), element('code', String(entrySig), 'et-code-chip'));
+    if (doc.runtime?.engine) sig.append(element('span', String(doc.runtime.engine), 'muted'));
     wrap.append(sig);
   }
   if (doc.limits && typeof doc.limits === 'object') {
@@ -501,30 +502,59 @@ function renderSdkContractView(doc) {
     }
     wrap.append(mBox);
   }
-  const hostApis = doc.host_api || doc.ctx || doc.api || null;
+  const hostApis = doc.ctx_sdk || doc.host_api || doc.ctx || doc.api || null;
   if (hostApis && typeof hostApis === 'object') {
     const apiBox = element('div', '', 'ar-sdk-item');
     apiBox.append(element('strong', '受控宿主能力（ctx）'));
     const appendApi = (prefix, obj) => {
       for (const [k, v] of Object.entries(obj)) {
         const keyName = prefix ? `${prefix}.${k}` : `ctx.${k}`;
-        if (v && typeof v === 'object' && !Array.isArray(v) && !v.signature && !v.description) {
+        if (!v || typeof v !== 'object') {
+          apiBox.append(element('div', `${keyName} — ${String(v ?? '')}`, 'muted'));
+          continue;
+        }
+        if (Array.isArray(v.methods) && v.methods.length) {
+          const desc = v.description ? `：${v.description}` : '';
+          apiBox.append(element('div', `${keyName}${desc}`, 'muted'));
+          const chipRow = element('div', '', 'et-chip-row');
+          for (const hm of v.methods) {
+            const label = hm.returns ? `${hm.name} -> ${hm.returns}` : String(hm.name || hm.signature || '');
+            chipRow.append(element('code', label, 'et-code-chip'));
+          }
+          apiBox.append(chipRow);
+          continue;
+        }
+        if (v.signature || v.description || v.security_enforcement || v.returns) {
+          const sigText = v.signature ? String(v.signature) : keyName;
+          const desc = v.security_enforcement || v.description || v.dry_run_behavior || v.returns || '';
+          const row = element('div', '', 'ar-sdk-method');
+          row.append(element('code', sigText, 'et-code-chip'));
+          if (desc) row.append(element('span', String(desc), 'muted'));
+          apiBox.append(row);
+        } else if (!Array.isArray(v)) {
           appendApi(keyName, v);
-        } else {
-          const sig = v?.signature ? `${v.signature}` : keyName;
-          const desc = typeof v === 'string' ? v : (v?.description || v?.security_enforcement || v?.returns || '');
-          apiBox.append(element('div', desc ? `${sig} — ${desc}` : sig, 'muted'));
         }
       }
     };
     appendApi('', hostApis);
     wrap.append(apiBox);
   }
-  if (Array.isArray(doc.outcomes) && doc.outcomes.length) {
+  const outcomes = Array.isArray(doc.return_contract?.outcomes)
+    ? doc.return_contract.outcomes
+    : (Array.isArray(doc.outcomes) ? doc.outcomes : []);
+  const semantics = doc.return_contract?.semantics && typeof doc.return_contract.semantics === 'object'
+    ? doc.return_contract.semantics
+    : null;
+  if (outcomes.length) {
     const outBox = element('div', '', 'ar-sdk-item');
     outBox.append(element('strong', '返回值三态（outcome）'));
-    for (const o of doc.outcomes) {
-      outBox.append(element('div', typeof o === 'string' ? o : `${o.outcome || o.name}: ${o.description || ''}`, 'muted'));
+    for (const o of outcomes) {
+      if (typeof o === 'string') {
+        const desc = semantics?.[o] ? `${o} — ${semantics[o]}` : o;
+        outBox.append(element('div', desc, 'muted'));
+      } else {
+        outBox.append(element('div', `${o.outcome || o.name}: ${o.description || ''}`, 'muted'));
+      }
     }
     wrap.append(outBox);
   }
@@ -1240,7 +1270,7 @@ function renderUnifiedAutomationRules(panel, ctx) {
 
       const writeChecks = new Map();
       const writeLabels = new Map();
-      const writesBox = element('div', '', 'actions');
+      const writesBox = element('div', '', 'ar-capability-checks');
       for (const [id, label] of [
         ['review', '发布正式检视（review）'],
         ['pull_request', '改代码并开 bot PR（pull_request · 仅 Webhook task 模式）'],

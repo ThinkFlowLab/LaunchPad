@@ -350,23 +350,14 @@ test('event triggers UI supports filter_script editor, Schema viewer, 7-day four
 });
 
 test('event triggers UI supports status/check_run, action_mode script, explicit permission display, SDK viewer, and one-click script rollback', async () => {
+  const { describeAutomationScriptSdk } = await import('../../../dist/events/action-script-sdk.js');
+  const realSdkDoc = describeAutomationScriptSdk({ include_templates: true });
   let fetchedSdkUrl = '';
   const page = loadConsole(['static/app.js', 'static/views.js', 'static/project.js', 'static/schedules.js', 'static/event-triggers.js'], (method, path) => {
     if (method === 'GET' && path === '/api/repositories/101/board/task-data-rules') return [200, { rules: [] }];
     if (method === 'GET' && path.startsWith('/api/events/automation-script-sdk')) {
       fetchedSdkUrl = path;
-      return [200, {
-        sdk_version: '1',
-        signature: 'async function run(event, ctx)',
-        limits: { max_script_bytes: 32768, max_reads: 20, max_writes: 5 },
-        methods: [{ name: 'ctx.github.write', signature: 'await ctx.github.write({ method, path, body?, key })', description: '受控 GitHub 写操作' }],
-        forbidden_apis: ['fetch', 'process', 'setTimeout'],
-        templates: [{
-          id: 'pr_gate_auto_merge',
-          title: 'PR 门禁绿灯锁 SHA 自动合入',
-          code: 'async function run(event, ctx) { return { outcome: "done", summary: "merged" }; }',
-        }],
-      }];
+      return [200, realSdkDoc];
     }
     return [200, {}];
   });
@@ -514,8 +505,26 @@ test('event triggers UI supports status/check_run, action_mode script, explicit 
   await settle();
   await settle();
   assert.match(fetchedSdkUrl, /^\/api\/events\/automation-script-sdk/);
+  // Inspect structured SDK items directly (excluding collapsed raw JSON <pre>) to prove real describeAutomationScriptSdk() fields render!
+  const structuredSdkText = page.run(`(() => {
+    const host = $('project-page');
+    const all = (el, out = []) => { out.push(el); for (const c of el.children || []) all(c, out); return out; };
+    const sdkFold = all(host).find(e => e.getAttribute && e.getAttribute('data-testid') === 'event-trigger-sdk-viewer');
+    const items = all(sdkFold).filter(e => String(e.className || '').includes('ar-sdk-item'));
+    const txt = (n) => [n.textContent, ...(n.children || []).flatMap(txt)].join(' ');
+    return items.map(txt).join('\\n');
+  })()`);
+  assert.match(structuredSdkText, /脚本入口签名/);
+  assert.match(structuredSdkText, /async function run\(event, ctx\)/);
+  assert.match(structuredSdkText, /await ctx\.github\.read\(method, path\)/);
+  assert.match(structuredSdkText, /await ctx\.github\.write/);
+  assert.match(structuredSdkText, /await ctx\.workflow\.dispatch/);
+  assert.match(structuredSdkText, /await ctx\.board\.write/);
+  assert.match(structuredSdkText, /返回值三态（outcome）/);
+  assert.match(structuredSdkText, /done —/);
+  assert.match(structuredSdkText, /escalate —/);
+  assert.match(structuredSdkText, /fetch/);
   const formTxt = textOf(page.run(`$('project-page')`));
-  assert.match(formTxt, /ctx\.github\.write/);
   assert.match(formTxt, /PUT \/pulls\/7\/merge/);
   assert.match(formTxt, /完整权限清单/);
 });
@@ -689,9 +698,14 @@ test('automationSection renders offline suggestions with double-cap blocking, di
   assert.match(summary.opened.prompt, /suggestion_id: ars_ok/);
 });
 
-test('managementReceiptBody displays structured GithubPermissionGrant and script self-heal notifications', () => {
+test('managementReceiptBody displays structured GithubPermissionGrant and script self-heal notifications', async () => {
+  const { formatPermissionGrantDisplay } = await import('../../../dist/projects/permission-grant.js');
+  const realPermDisplay = formatPermissionGrantDisplay(
+    { github_write_tier: 'comment', capabilities: ['workflow_dispatch'] },
+    { ceiling: 'issue', allowedWorkflows: ['nightly.yml'] },
+  );
   const page = loadConsole(['static/i18n.js', 'static/app.js', 'static/views.js', 'static/management.js'], () => [200, {}]);
-  const text = page.run(`(() => {
+  const res = page.run(`((realPerm) => {
     me = { id: 'u1', username: 'alice' };
     repositories = [{ id: '101', full_name: 'org/repo' }];
     const nodes = managementReceiptBody({
@@ -707,15 +721,7 @@ test('managementReceiptBody displays structured GithubPermissionGrant and script
       created_at: '2026-12-26T00:00:00Z',
       updated_at: '2026-12-26T00:00:01Z',
       result: {
-        permission_display: {
-          github_write_tier: 'comment',
-          github_write_tier_zh: '可评论',
-          effective_github_write_tier: 'comment',
-          effective_github_write_tier_zh: '可评论',
-          capabilities: [],
-          capabilities_zh: [],
-          summary_zh: 'GitHub 写档位：可评论 (comment)；专项能力：无',
-        },
+        permission_display: realPerm,
         self_heal_notification: {
           rule_id: 'et_1',
           rule_name: '门禁自动评论',
@@ -724,18 +730,26 @@ test('managementReceiptBody displays structured GithubPermissionGrant and script
           permissions_unchanged: true,
           summary: '回滚至 v1',
           summary_zh: '确定性脚本「门禁自动评论」已一键回滚生效（v2 → v3），规则权限未放宽。',
-          console_url: '#/projects/101/automation',
+          console_path: '#/projects/101/automation',
+          console_url: null,
         },
       },
     });
     const host = element('div', '');
     host.append(...nodes);
+    const all = (n, out = []) => { out.push(n); for (const c of n.children || []) all(c, out); return out; };
     const out = (n) => [n.textContent, ...(n.children || []).flatMap(out)].join(' ');
-    return out(host);
-  })()`);
-  assert.match(text, /显式权限清单（GithubPermissionGrant）/);
-  assert.match(text, /可评论 \(comment\)/);
-  assert.match(text, /脚本自愈与版本变更通知/);
-  assert.match(text, /v2 → v3/);
-  assert.match(text, /规则权限未放宽/);
+    const links = all(host).filter(n => n.tagName === 'A').map(a => ({ href: a.href, text: a.textContent }));
+    return { text: out(host), links };
+  })(${JSON.stringify(realPermDisplay)})`);
+  assert.match(res.text, /显式权限清单（GithubPermissionGrant）/);
+  assert.match(res.text, /可评论 \(comment\)/);
+  assert.match(res.text, /受控触发指定 Workflow（workflow_dispatch）/);
+  assert.match(res.text, /脚本自愈与版本变更通知/);
+  assert.match(res.text, /v2 → v3/);
+  assert.match(res.text, /规则权限未放宽/);
+  assert.ok(
+    res.links.some(l => l.href === '#/projects/101/automation' && /打开自动化规则页查看版本 Diff/.test(l.text)),
+    `expected clickable console_path link in receipt, got: ${JSON.stringify(res.links)}`,
+  );
 });

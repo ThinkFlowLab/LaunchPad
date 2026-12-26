@@ -164,7 +164,7 @@ function releaseRecord(r, endpoint, refresh, message, context) {
   if (['failed', 'write_unknown', 'waiting_permission'].includes(r.stage) && r.error !== 'release_ci_unsuccessful') actions.append(action('继续／查证此步骤', 'resume'));
   if (r.run_id) actions.append(action('让智能体看这次运行（只读）', 'observe'));
   // The request goes to the Manager first; its task runs in the project computer, and this page refreshes until it is done.
-  if (r.observation_event && !r.observation_task) section.append(note('运行分析的请求在等 Manager 分派，安排后在项目电脑里执行。'));
+  if (r.observation_event && !r.observation_task) section.append(note('运行分析的请求正在等待自动化规则与 AI 分派，安排后在项目电脑里执行。'));
   if (r.observation_task) {
     const pending = element('p', '运行分析在项目电脑里排队或执行中，完成后显示在这里。', 'muted');
     pending.append(' ', button('查看分析过程', () => openTask(r.observation_task), 'quiet')); section.append(pending);

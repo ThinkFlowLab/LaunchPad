@@ -91,11 +91,11 @@ function renderIssueChainPanel(detail, repoId, objectNumber) {
   const allEvents = detail.dispatch_events || [];
   const eventsTotal = Number(detail.dispatch_events_total ?? allEvents.length);
   const dispatchHeading = detail.dispatch_events_truncated
-    ? `Manager 分派记录（显示 ${allEvents.length} / 共 ${eventsTotal} 条）`
-    : `Manager 分派记录（${eventsTotal}）`;
+    ? `事件分派记录（显示 ${allEvents.length} / 共 ${eventsTotal} 条）`
+    : `事件分派记录（${eventsTotal}）`;
   dispatchBlock.append(element('h3', dispatchHeading, 'issue-chain-heading'));
   if (!allEvents.length) {
-    dispatchBlock.append(element('p', '暂无 Manager 分派决策记录。', 'muted issue-chain-text'));
+    dispatchBlock.append(element('p', '暂无事件分派决策记录。', 'muted issue-chain-text'));
   } else {
     const list = element('div', '', 'issue-chain-list');
     const renderEventItem = ev => {

@@ -175,10 +175,10 @@ export function deriveIssueRow(
       nextStep = '如需自动开发，请在项目「监听与触发」将权限上限调至「可开 PR」或更高';
     } else if (activeReviewDispatch && String(activeReviewDispatch.decision) === 'ignore') {
       status = 'skipped';
-      reason = clip(activeReviewDispatch.reason, 220) || 'Manager 决定暂不开发';
+      reason = clip(activeReviewDispatch.reason, 220) || '事件分派决定暂不开发';
     } else if (activeReviewDispatch && ['pending', 'dispatching'].includes(String(activeReviewDispatch.state))) {
       status = 'pending';
-      reason = '检视结论为可开发，正在等待 Manager 分派';
+      reason = '检视结论为可开发，正在等待事件分派';
     } else {
       status = 'skipped';
       reason = rec || '已完成检视，暂未启动自动开发';
@@ -196,7 +196,7 @@ export function deriveIssueRow(
     reason = clip(intakeDispatch.reason, 220) || '事件被项目过滤，未启动检视';
   } else if (intakeDispatch && String(intakeDispatch.decision) === 'ignore') {
     status = 'skipped';
-    reason = clip(intakeDispatch.reason, 220) || 'Manager 已忽略，未启动处理';
+    reason = clip(intakeDispatch.reason, 220) || '事件分派已忽略，未启动处理';
   }
 
   const lastActivity = [obj.last_seen, reviewTime, devTime, governingDispatch?.decided_at || governingDispatch?.created_at]

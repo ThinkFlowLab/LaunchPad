@@ -81,7 +81,7 @@ export async function executeActionsScheduleGuardManagementCommand(
       saved: true,
       settings,
       preflight: await computeScheduleGuardPreflight(store, projectId),
-      configuration_url: `#/projects/${projectId}/schedules`,
+      configuration_url: `#/projects/${projectId}/automation`,
     } as unknown as Json;
   }
 
@@ -98,7 +98,7 @@ export async function executeActionsScheduleGuardManagementCommand(
         summary: view.summary,
         preflight: view.preflight,
         workflows: view.workflows,
-        configuration_url: `#/projects/${projectId}/schedules`,
+        configuration_url: `#/projects/${projectId}/automation`,
       } as unknown as Json;
     }
     const view = await buildActionsScheduleGuardView(store, projectId, '');
@@ -110,7 +110,7 @@ export async function executeActionsScheduleGuardManagementCommand(
       summary: view.summary,
       preflight: view.preflight,
       workflows: view.workflows,
-      configuration_url: `#/projects/${projectId}/schedules`,
+      configuration_url: `#/projects/${projectId}/automation`,
     } as unknown as Json;
   }
 

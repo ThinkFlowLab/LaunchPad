@@ -755,8 +755,14 @@ test('degrades quietly when ceiling < issue or actions: write is missing, suppor
   });
   assert.ok([200, 201].includes(exRes.status), `unexpected status ${exRes.status}`);
   assert.equal(exRes.value.state, 'succeeded');
+  assert.equal(exRes.value.result.configuration_url, '#/projects/101/automation');
   assert.deepEqual(exRes.value.result.settings.excluded_workflows, ['.github/workflows/nightly.yml']);
   assert.equal(exRes.value.result.settings.grace_minutes, 20);
+
+  const scanCmdRes = await f.command('actions_schedule_guard.scan', {});
+  assert.ok([200, 201].includes(scanCmdRes.status), `unexpected status ${scanCmdRes.status}`);
+  assert.equal(scanCmdRes.value.state, 'succeeded');
+  assert.equal(scanCmdRes.value.result.configuration_url, '#/projects/101/automation');
 
   await f.guard.tick();
   assert.equal(f.state.dispatches.length, 0); // Excluded!

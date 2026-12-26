@@ -239,10 +239,15 @@ function managementReceiptBody(receipt) {
   if (permDisplay && typeof permDisplay === 'object') {
     const permCard = card('显式权限清单（GithubPermissionGrant）');
     permCard.dataset.testid = 'receipt-permission-display';
+    const writeTierTitle = permDisplay.github_write_tier_title || permDisplay.github_write_tier_zh || '';
+    const effectiveTierTitle = permDisplay.effective_github_write_tier_title || permDisplay.effective_github_write_tier_zh || '';
+    const capTitles = Array.isArray(permDisplay.capability_titles) && permDisplay.capability_titles.length
+      ? permDisplay.capability_titles
+      : (Array.isArray(permDisplay.capabilities_zh) && permDisplay.capabilities_zh.length ? permDisplay.capabilities_zh : []);
     permCard.append(facts([
-      ['GitHub 写档位', permDisplay.github_write_tier_zh ? `${permDisplay.github_write_tier_zh} (${permDisplay.github_write_tier || 'none'})` : (permDisplay.github_write_tier || 'none')],
-      ['运行期实际生效档位', permDisplay.effective_github_write_tier_zh ? `${permDisplay.effective_github_write_tier_zh} (${permDisplay.effective_github_write_tier || 'none'})` : null],
-      ['专项能力', Array.isArray(permDisplay.capabilities_zh) && permDisplay.capabilities_zh.length ? permDisplay.capabilities_zh.join('、') : '无'],
+      ['GitHub 写档位', writeTierTitle ? `${writeTierTitle} (${permDisplay.github_write_tier || 'none'})` : (permDisplay.github_write_tier || 'none')],
+      ['运行期实际生效档位', effectiveTierTitle ? `${effectiveTierTitle} (${permDisplay.effective_github_write_tier || 'none'})` : null],
+      ['专项能力', capTitles.length ? capTitles.join('、') : '无'],
       ['权限摘要', permDisplay.summary_zh || null],
     ]));
     nodes.push(permCard);
@@ -262,7 +267,8 @@ function managementReceiptBody(receipt) {
         ['说明', selfHeal.summary || null],
       ]),
     );
-    if (selfHeal.console_url) healCard.append(managementReceiptLink(String(selfHeal.console_url), '打开自动化规则页查看版本 Diff'));
+    const healHref = selfHeal.console_url || (typeof selfHeal.console_path === 'string' && selfHeal.console_path ? selfHeal.console_path : null);
+    if (healHref) healCard.append(managementReceiptLink(String(healHref), '打开自动化规则页查看版本 Diff'));
     nodes.push(healCard);
   }
   // Everything that is a record of the command rather than its outcome: server notes, the links it produced and the

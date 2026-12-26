@@ -159,7 +159,7 @@ test('PR Progress panel, retired board redirects, and simplified navigation work
     const chain204 = page.locator('[data-pr-chain="204"]');
     await expect(chain204).toBeVisible();
     await expect(chain204).toContainText('检视 PR #204');
-    await expect(chain204).toContainText('Manager 分派记录（显示 20 / 共 22 条）');
+    await expect(chain204).toContainText('事件分派记录（显示 20 / 共 22 条）');
     await expect(chain204).toContainText('仅展示最近 20 条分派记录（共 22 条）。');
     const expandBtn = chain204.getByRole('button', { name: '展开其余 12 条分派记录', exact: true });
     await expect(expandBtn).toBeVisible();

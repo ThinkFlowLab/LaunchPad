@@ -302,7 +302,7 @@ function taskExecutionCard(task, record, roles, purposes) {
 }
 // Which events the Manager created or continued this task for, and why. Its brief explains the work; it grants nothing.
 function taskDispatchCard(entries) {
-  const section = card('Manager 分派'), list = element('ul', '', 'history');
+  const section = card('事件分派'), list = element('ul', '', 'history');
   for (const entry of entries) {
     const item = element('li', '');
     item.append(element('strong', entry.relation === 'created' ? '因事件新建' : '续接事件'), ' ', element('span', entry.summary), element('p', '理由：' + (entry.reason || '—'), 'muted'));

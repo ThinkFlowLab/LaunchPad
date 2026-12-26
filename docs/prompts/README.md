@@ -3,7 +3,7 @@
 本目录的 Markdown 是 Bot 的**运行时内置提示词资产**（路径固定，由 `src/` 启动时直接读取并随 `docker/control-plane.Dockerfile` 打包进控制面镜像）：
 
 - `src/rules/service.ts` 读取 `labels.md`、`issue-review.md`、`pr-review.md`、`issue-development.md`、`release-observe.md` 作为内置默认规则；
-- `src/dispatch/settings.ts` 读取 `manager-dispatch.md`（未自定义项目默认的完整 Manager 分派提示词）与 `manager-flows.md`（管理助手讲解/修改流程指引，不可覆盖）；
+- `src/dispatch/settings.ts` 读取 `manager-dispatch.md`（未自定义项目默认的兜底 AI 分派策略提示词）与 `manager-flows.md`（管理助手讲解/修改流程指引，不可覆盖）；
 - `src/management/onboarding.ts` 读取 `onboarding.md`（管理助手仓库接入指引，不可覆盖）；
 - `src/memory/consolidation-engine.ts` 读取 `memory-consolidation.md`（全平台夜间自动记忆整理内置提示词，固定由 Pi 后端执行，不可覆盖）；
 - `src/actions/analysis.ts` 与 `src/actions/late-schedules.ts` 分别读取 `actions-failures.md` 与 `late-schedules.md`（不可覆盖）；
@@ -18,7 +18,7 @@
 | [`pr-review.md`](pr-review.md) | PR 检视流程：开发者助手视角、首轮对照完整 diff/关联 Issue/可信规则与全部已提交证据（测试反例、UI 截图安全区与重叠、权限边界、契约兼容）全量一次性列清 `must-fix` 与待补证据（不做生硬填空模板、不挤牙膏），后续轮次优先核验关闭前轮阻塞项且不反复翻新未改动老代码（仅针对新提交或新证据提新阻塞，确有首轮遗漏高危缺陷时致歉并一次说明）；每轮自包含白话表达与语言一致（去审计噪音、不复读控制面已渲染区域、无强制英文前缀）、合理拆分独立卡点与收敛遗留项标题；串联 LaunchPad 项目知识库活认知与关联 Issue 用户场景、按 `scenario-acceptance-and-refactor` 核查端到端体验/5 秒首屏自明（认知税）/相邻底线、高信噪比 `must-fix` 门槛与 2–4 句简洁正文、UI 截图防伪与视觉缺陷复核、动态 `ref:` 退让清旧、作者申辩核验事实（Verify, don't trust）与同提交关线程、依据控制面 `trusted_participants.json` 服从可信维护者/Code Owner 终审拍板（禁止私自锁定单一同事）、复审收敛与 `COMMENT` 输出边界 |
 | [`issue-development.md`](issue-development.md) | Issue 开发资格、范围、里程碑回报、串联项目活认知与 Issue 用户场景（`scenario-acceptance-and-refactor` / `project-cognition` 动态退让清旧）、UI 视觉证据真实性红线与 PR 说明规范 |
 | [`release-observe.md`](release-observe.md) | 发版本 CI 观察提示词 |
-| [`manager-dispatch.md`](manager-dispatch.md) | 默认事件分派提示词（对象 Manager 事件分派唯一信源，按六大场景分章，每章含 Mermaid 流程图与边界准则，与 Manager 角色页的任务内编排提示词解耦，见[角色配置与规则](../features/roles-and-rules.md#3-事件分派提示词与常设规则)） |
+| [`manager-dispatch.md`](manager-dispatch.md) | 默认兜底 AI 分派策略提示词（确定性规则与脚本未命中后的 AI 分派唯一信源，按六大场景分章，每章含 Mermaid 流程图与边界准则，与任务内编排角色 Manager 解耦，见[角色配置与规则](../features/roles-and-rules.md#3-自动化规则与-ai-分派策略)） |
 | [`manager-flows.md`](manager-flows.md) | 管理助手讲解与修改协作流程指引（先展示修改前后对比流程图，确认后再通过 `manager.update` 写回） |
 | [`actions-failures.md`](actions-failures.md) | Actions 失败运行排查、查重与提报指引 |
 | [`late-schedules.md`](late-schedules.md) | 定时 workflow 长期延迟时的优化推荐及 `workflow_dispatch` 改造示例，以及周期性 workflow 的并发建议（按分支分组、`cancel-in-progress: false`、不加 `queue: max`；见[定时任务](../features/schedules-and-notifications.md#2-项目定时任务)） |
@@ -28,7 +28,7 @@
 
 ## 覆盖与边界
 
-- 项目调整行为统一在控制台「AI 团队 → 角色池」（`#/projects/<id>/ai/roles`，进入对应角色配置或「事件分派与常设规则」）中修改，只影响后续新建任务（完整规则见[角色配置、规则、能力上限与自动合并](../features/roles-and-rules.md)）。
+- 项目调整行为统一在控制台「项目设置 → 自动化规则」（`#/projects/<id>/automation`，配置离线建议、确定性规则与脚本、Actions 兜底及兜底 AI 分派策略提示词）与「AI 团队 → 角色池」（`#/projects/<id>/ai/roles`，配置任务内编排与执行角色）中修改，只影响后续新建任务（完整规则见[角色配置、规则、能力上限与自动合并](../features/roles-and-rules.md)）。
 - 检视/开发/开发中/需人工标签名称在「项目设置 → 基本设置 → 标签」配置，不由本目录提示词写死。
 - 提示词仅指导工作流程，不能扩大权限或绕过控制面的能力上限、写入授权、自动合并策略及独立 QA 门禁（架构边界见[事件分派、通用任务引擎与交付验收](../design/dispatch-and-tasks.md)）。
 - 凡涉及需要人类参与、确认或决策的场景（检视待裁定、开发停止、任务求助、流程修改、仓库接入等），内置提示词均要求先讲清背景与阻塞点；存在多种可行方案时给出含明确推荐项的备选方案及各自优缺点，单一路径阻塞则直接说明所需动作而不编造备选（`late-schedules.md` 按设计仅推荐一套配套的两步改造方案，不列备选）。

@@ -46,7 +46,8 @@ body:has(.schedule-drawer[open]){overflow:hidden}
 .schedule-drawer-body :is(input:not([type=checkbox]),textarea,select){min-width:0;width:100%}
 .schedule-drawer-body :is(label,details,div,dd){min-width:0;max-width:100%;overflow-wrap:anywhere}
 .schedule-drawer-body label:not([hidden]){display:grid;gap:6px}
-.schedule-drawer-body label:has(input[type=checkbox]):not([hidden]){display:flex;align-items:center;gap:8px}
+.schedule-drawer-body label:has(input[type=checkbox]):not([hidden]){display:flex;flex-direction:row;align-items:center;justify-content:flex-start;gap:8px}
+.schedule-drawer-body label:has(input[type=checkbox]) input[type=checkbox]{flex:none;width:auto;margin:0}
 .schedule-drawer-body summary{cursor:pointer;font-weight:600;min-height:var(--control-desktop);padding-block:7px}
 .schedule-drawer-body details{border-top:1px solid var(--color-border);margin:0}
 .schedule-drawer-body details>label:not([hidden]),.schedule-drawer-body form>div>label+label{margin-top:10px}

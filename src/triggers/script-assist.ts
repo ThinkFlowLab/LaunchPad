@@ -28,7 +28,7 @@ import { autoMergePolicy } from '../github/merge-policy.js';
 import { readPolicy } from '../projects/repo/configuration.js';
 import type { PublicBoards } from '../public-board/service.js';
 import { matchesBranchPattern, matchesWorkflowPattern } from '../public-board/extension-triggers.js';
-import { insertTaskLog, taskInput } from '../storage/payloads.js';
+import { insertTaskLog, logContent, taskInput } from '../storage/payloads.js';
 import { readRepository } from '../tasks/repo/reads.js';
 import { readTask } from '../tasks/repo/tasks.js';
 import { createAutomationScriptHostHandlers } from './script-host.js';
@@ -182,40 +182,113 @@ export function buildScriptSelfHealNotification(input: {
   };
 }
 
-/** Reads the newest script self-heal revision recorded by a fallback task for Feishu/console notifications. */
+/**
+ * Reads the latest script self-heal notification recorded for a fallback task (covering `auto_apply`,
+ * `propose_only`, `daily_limit_reached`, and post-approval `proposal_applied`) for Feishu/console notifications.
+ */
 export async function readTaskScriptSelfHealNotification(
   store: Store,
   taskId: string,
   origin?: string | null,
 ): Promise<AutomationScriptSelfHealNotification | null> {
+  const applyOrigin = (n: AutomationScriptSelfHealNotification): AutomationScriptSelfHealNotification => {
+    if (!origin || !n.console_path) return n;
+    return {
+      ...n,
+      console_url: `${origin.replace(/\/+$/, '')}/${n.console_path}`,
+    };
+  };
+
+  const buildFromRevision = async (rev: Row): Promise<AutomationScriptSelfHealNotification> => {
+    const projectId = String(rev.project_id);
+    const spec = JSON.parse(String(rev.rule_spec)) as EventTriggerSpec;
+    const permissionDisplay = await formatRulePermissionDisplayForNotification(store, projectId, spec);
+    const kind = String(rev.source_kind);
+    const status = String(rev.status);
+    const mode: AutomationScriptSelfHealNotification['mode'] =
+      kind === 'auto_heal'
+        ? 'auto_apply'
+        : kind === 'rollback'
+          ? 'rollback'
+          : (kind === 'proposal' && status === 'proposed')
+            ? 'propose_only'
+            : 'proposal_applied';
+    return buildScriptSelfHealNotification({
+      ruleId: String(rev.trigger_id),
+      ruleName: String(rev.rule_name || spec.name || rev.trigger_id),
+      projectId,
+      mode,
+      previousScriptRevision: Number(rev.previous_revision ?? 1),
+      scriptRevision: rev.script_revision != null ? Number(rev.script_revision) : null,
+      revisionId: String(rev.id),
+      sourceTaskId: taskId,
+      summary: String(rev.summary || ''),
+      permissionDisplay,
+      origin,
+    });
+  };
+
+  // Primary source: persisted structured `script_self_heal_notification` task logs (covers daily_limit_reached & proposal_applied!).
+  const logRows = await store.pg.sql`
+    SELECT id, content, content_ref, created_at
+      FROM task_logs
+     WHERE task_id = ${taskId}
+       AND content LIKE '%"script_self_heal_notification"%'
+     ORDER BY created_at DESC, id DESC
+     LIMIT 10
+  `;
+  for (const row of logRows) {
+    let raw: string;
+    try {
+      raw = await logContent(store, row);
+    } catch {
+      continue;
+    }
+    let parsed: Record<string, unknown> | null = null;
+    try {
+      const val = JSON.parse(raw);
+      if (val && typeof val === 'object' && !Array.isArray(val)) parsed = val as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    if (!parsed || parsed.type !== 'script_self_heal_notification' || typeof parsed.mode !== 'string') continue;
+
+    // If the newest log was `propose_only`, cross-check whether an admin subsequently approved and applied that proposal.
+    if (parsed.mode === 'propose_only' && typeof parsed.revision_id === 'string' && parsed.revision_id) {
+      const [proposalRow] = await store.pg.sql`
+        SELECT status FROM automation_script_revisions WHERE id = ${parsed.revision_id} LIMIT 1
+      `;
+      if (proposalRow && String(proposalRow.status) === 'applied') {
+        const [appliedRev] = await store.pg.sql`
+          SELECT r.*, t.name AS rule_name, t.spec AS rule_spec
+            FROM automation_script_revisions r
+            JOIN project_event_triggers t ON t.id = r.trigger_id AND t.project_id = r.project_id
+           WHERE r.source_task_id = ${taskId}
+             AND r.status = 'applied'
+             AND r.source_kind <> 'proposal'
+           ORDER BY r.created_at_ms DESC, r.id DESC
+           LIMIT 1
+        `;
+        if (appliedRev) return await buildFromRevision(appliedRev);
+      }
+    }
+
+    const { type: _ignoredType, ...rest } = parsed;
+    return applyOrigin(rest as unknown as AutomationScriptSelfHealNotification);
+  }
+
+  // Fallback for legacy rows or pruned trajectory logs: reconstruct from `automation_script_revisions`.
   const [rev] = await store.pg.sql`
     SELECT r.*, t.name AS rule_name, t.spec AS rule_spec
       FROM automation_script_revisions r
       JOIN project_event_triggers t ON t.id = r.trigger_id AND t.project_id = r.project_id
      WHERE r.source_task_id = ${taskId}
-       AND r.source_kind IN ('auto_heal', 'proposal')
-     ORDER BY r.created_at_ms DESC, r.id DESC
+       AND r.source_kind IN ('auto_heal', 'proposal', 'manual', 'rollback')
+     ORDER BY r.created_at_ms DESC, CASE WHEN r.status = 'applied' AND r.source_kind <> 'proposal' THEN 0 ELSE 1 END, r.id DESC
      LIMIT 1
   `;
   if (!rev) return null;
-  const projectId = String(rev.project_id);
-  const spec = JSON.parse(String(rev.rule_spec)) as EventTriggerSpec;
-  const permissionDisplay = await formatRulePermissionDisplayForNotification(store, projectId, spec);
-  const mode: AutomationScriptSelfHealNotification['mode'] =
-    String(rev.source_kind) === 'auto_heal' ? 'auto_apply' : 'propose_only';
-  return buildScriptSelfHealNotification({
-    ruleId: String(rev.trigger_id),
-    ruleName: String(rev.rule_name || spec.name || rev.trigger_id),
-    projectId,
-    mode,
-    previousScriptRevision: Number(rev.previous_revision ?? 1),
-    scriptRevision: rev.script_revision != null ? Number(rev.script_revision) : null,
-    revisionId: String(rev.id),
-    sourceTaskId: taskId,
-    summary: String(rev.summary || ''),
-    permissionDisplay,
-    origin,
-  });
+  return await buildFromRevision(rev);
 }
 
 /** Compact deterministic line-level unified diff for revision audit trails. */
@@ -1235,6 +1308,7 @@ export async function applyEventTriggerScriptProposal(
       spec: updatedSpec,
       summary,
       sourceTaskId: proposal.source_task_id ? String(proposal.source_task_id) : null,
+      nowMs,
       trigger_id: id,
       previous_script_revision: currentRev,
       script_revision: nextRev,
@@ -1255,6 +1329,12 @@ export async function applyEventTriggerScriptProposal(
     summary: outcome.summary,
     permissionDisplay,
   });
+  if (outcome.sourceTaskId) {
+    await insertTaskLog(store, { id: outcome.sourceTaskId, repository_id: projectId }, JSON.stringify({
+      type: 'script_self_heal_notification',
+      ...notification,
+    }), new Date(outcome.nowMs).toISOString()).catch(() => {});
+  }
   return {
     trigger_id: outcome.trigger_id,
     previous_script_revision: outcome.previous_script_revision,

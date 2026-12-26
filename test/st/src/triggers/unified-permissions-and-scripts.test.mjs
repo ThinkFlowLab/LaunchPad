@@ -795,6 +795,34 @@ test('M1 script failure creates direct dev fallback task with write_receipts ded
   assert.equal(dailyCapHit.ok, false);
   assert.equal(dailyCapHit.error, 'script_auto_heal_daily_limit_reached');
 
+  // Verify persisted daily_limit_reached notification is readable from task_logs and rendered in Feishu direct template!
+  const dailyLimitHeal = await readTaskScriptSelfHealNotification(store, fbTask.id, 'https://console.example.test');
+  assert.equal(dailyLimitHeal?.mode, 'daily_limit_reached');
+  assert.equal(dailyLimitHeal?.console_url, 'https://console.example.test/#/projects/repo-1/automation');
+  assert.match(dailyLimitHeal?.summary_zh || '', /已达今日自动自愈上限/);
+  const limitDirect = renderDirectTemplatePayload({
+    repo: 'acme/app',
+    projectId: 'repo-1',
+    subscriptionId: 'sub-1',
+    subscriptionName: '脚本自愈上限通知',
+    eventType: 'task.completed',
+    incident: `task:${fbTask.id}:limit`,
+    timezone: 'Asia/Shanghai',
+    origin: 'https://console.example.test',
+    events: [{
+      sequence: 1,
+      type: 'task.completed',
+      at: now + 6000,
+      evidence: {
+        task_id: fbTask.id,
+        summary: '脚本自愈达到每日上限',
+        script_self_heal: dailyLimitHeal,
+      },
+    }],
+  });
+  assert.match(limitDirect.text, /已达今日自动自愈上限/);
+  assert.match(limitDirect.text, /规则权限（未变更）/);
+
   // 4. propose_only mode stores status='proposed' without mutating live script, then human approves via applyEventTriggerScriptProposal!
   const liveSpec = JSON.parse(afterRow.spec);
   liveSpec.script.self_heal_mode = 'propose_only';
@@ -815,6 +843,9 @@ test('M1 script failure creates direct dev fallback task with write_receipts ded
   assert.equal(proposed.mode, 'propose_only');
   assert.ok(proposed.revision_id);
   assert.equal(Number((await store.pg.sql`SELECT script_revision FROM project_event_triggers WHERE id = ${triggerId}`)[0].script_revision), 2);
+  const persistedProposal = await readTaskScriptSelfHealNotification(store, fbTask.id);
+  assert.equal(persistedProposal?.mode, 'propose_only');
+  assert.equal(persistedProposal?.revision_id, proposed.revision_id);
 
   const approvedProposal = await applyEventTriggerScriptProposal(store, adminActor, 'repo-1', {
     id: triggerId,
@@ -822,6 +853,12 @@ test('M1 script failure creates direct dev fallback task with write_receipts ded
     reason: 'Approved by maintainer',
   }, () => now + 9000);
   assert.equal(approvedProposal.script_revision, 3);
+  // After human approval, reading task self-heal notification must return `proposal_applied` (v2 -> v3), never stale `propose_only`!
+  const persistedApplied = await readTaskScriptSelfHealNotification(store, fbTask.id, 'https://console.example.test');
+  assert.equal(persistedApplied?.mode, 'proposal_applied');
+  assert.equal(persistedApplied?.previous_script_revision, 2);
+  assert.equal(persistedApplied?.script_revision, 3);
+  assert.equal(persistedApplied?.console_url, 'https://console.example.test/#/projects/repo-1/automation');
 
   // 5. One-click rollback back to v1 creates v4 (source_kind='rollback') while keeping permissions/filters/guardrails untouched!
   const rolledBack = await rollbackEventTriggerScript(store, adminActor, 'repo-1', {

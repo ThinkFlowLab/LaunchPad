@@ -6,7 +6,7 @@ async function retentionCard(size, count, time, refresh) {
   const { settings, defaults, bounds } = view, status = note(''); status.setAttribute('role', 'status');
   const number = (name, value, [min, max]) => input(name, value ?? '', { type: 'number', min, max, step: 1 });
   const fields = [
-    ['trajectory_days', '轨迹正文：任务结束后保留天数（留空不过期）', `结束的任务和 Manager 分派的轨迹文件，关闭超过这么多天后删除；会话的轨迹不删。同一次运行的模型请求、工具调用和日志在同一个文件里，所以按文件整体删除。同一窗口也清理 bot-data 上已结束任务的 browser-evidence/ 截图目录；没有对应任务的目录视为遗留并删除。`],
+    ['trajectory_days', '轨迹正文：任务结束后保留天数（留空不过期）', `结束的任务和事件分派的轨迹文件，关闭超过这么多天后删除；会话的轨迹不删。同一次运行的模型请求、工具调用和日志在同一个文件里，所以按文件整体删除。同一窗口也清理 bot-data 上已结束任务的 browser-evidence/ 截图目录；没有对应任务的目录视为遗留并删除。`],
     ['manager_payload_days', 'manager 重复正文保留天数', `默认 ${defaults.manager_payload_days} 天。控制面另存了同样的请求和结果。`],
     ['workspace_finished_days', '任务工作区：任务结束后保留天数', `默认 ${defaults.workspace_finished_days} 天；没有任务记录的目录也按这个。为打开的 PR 保留的不受影响。`],
     ['workspace_failed_days', '任务工作区：任务失败后保留天数', `默认 ${defaults.workspace_failed_days} 天。`],

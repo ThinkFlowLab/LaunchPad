@@ -164,10 +164,18 @@ test.describe('unified-automation-rules', () => {
       ].join('\n');
       await form.getByTestId('event-trigger-action-script-input').fill(scriptV1);
 
-      // Open built-in SDK contract viewer
+      // Open built-in SDK contract viewer and assert real structured contract fields (not collapsed raw JSON)
       const sdkViewer = form.getByTestId('event-trigger-sdk-viewer');
       await sdkViewer.locator('summary').first().click();
-      await expect(sdkViewer).toContainText('ctx.github.write');
+      await expect(sdkViewer.locator('.ar-sdk-item').first()).toContainText('async function run(event, ctx)');
+      await expect(sdkViewer).toContainText('await ctx.github.write');
+      await expect(sdkViewer).toContainText('返回值三态（outcome）');
+
+      // Verify capability checkbox row stays horizontally aligned (no column-stacked checkbox above label)
+      const wdCheckRow = form.locator('.ar-capability-checks label:not([hidden])').first();
+      await expect(wdCheckRow).toBeVisible();
+      const wdFlexDir = await wdCheckRow.evaluate(el => getComputedStyle(el).flexDirection);
+      expect(wdFlexDir).toBe('row');
 
       // Run 7-day read-only dry-run and verify outcome + planned_writes
       await form.getByTestId('event-trigger-action-dry-run-btn').click();

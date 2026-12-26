@@ -331,11 +331,40 @@
 
 .ar-sdk-item {
   display: grid;
-  gap: 2px;
+  gap: 4px;
   padding: var(--space-2);
   border: 1px solid var(--color-border-subtle);
   border-radius: var(--radius-2);
   background: var(--color-surface-alt);
+}
+
+.ar-sdk-method {
+  display: grid;
+  gap: 2px;
+  padding-top: var(--space-1);
+}
+
+.ar-capability-checks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-4);
+  align-items: center;
+}
+
+.ar-capability-checks label:not([hidden]) {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-start;
+  gap: var(--space-2);
+  margin: 0;
+  cursor: pointer;
+}
+
+.ar-capability-checks input[type=checkbox] {
+  flex: none;
+  width: auto;
+  margin: 0;
 }
 
 .ar-revisions-inline {

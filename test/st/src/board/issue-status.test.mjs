@@ -247,7 +247,7 @@ test('board issues ignores unrelated reviewer reply tasks, ignored comments, and
   assert.equal(byNum.get(11).status, 'needs_information');
   assert.equal(byNum.get(11).review.task_id, 't-rev-11');
   assert.equal(byNum.get(12).status, 'pending');
-  assert.match(byNum.get(12).reason, /等待 Manager 分派/);
+  assert.match(byNum.get(12).reason, /等待事件分派/);
   assert.equal(byNum.get(13).status, 'skipped');
   assert.match(byNum.get(13).reason, /人工取消/);
   assert.equal(list.value.counts.blocked, 0);
