@@ -643,32 +643,6 @@ export interface DeliveryComparisonResponse {
   rows: DeliveryMetricComparisonRow[];
 }
 
-export type EfficiencyLampStatus = 'green' | 'yellow' | 'red' | 'gray';
-
-export interface EfficiencyHeadlineMetric {
-  key: 'ready_to_merge' | 'review_round_trip' | 'ai_review_dismissal' | 'ci_first_pass';
-  value: number | null;
-  baseline: number | null;
-  unit: 'hours' | 'pct' | 'rounds';
-  /** lower_is_better: value / baseline; higher_is_better: baseline / value. Both express risk vs the repo baseline. */
-  direction: 'lower_is_better' | 'higher_is_better';
-  ratio: number | null;
-  status: EfficiencyLampStatus;
-  sample_count: number;
-  baseline_sample_count: number;
-  details: Record<string, number | null>;
-}
-
-export interface CrossRepoEfficiencyHeadline {
-  window: { name: DeliveryWindow; days: number; from: string; to: string; baseline_from: string; baseline_to: string };
-  merged_current: number;
-  merged_baseline: number;
-  /** True when both the current and baseline windows contain at least 10 merged default-branch PRs. */
-  sufficient: boolean;
-  rollback_escape: boolean;
-  metrics: EfficiencyHeadlineMetric[];
-}
-
 export interface CrossRepoDeliveryRow {
   throughput_30d: EffectiveThroughput;
   repository_id: string;
@@ -722,7 +696,6 @@ export interface CrossRepoDeliveryRow {
   ai_approved_rate_pct: number | null;
   backfill_status: BackfillJobStatus | 'not_started';
   public_board_url: string | null;
-  headline?: CrossRepoEfficiencyHeadline;
 }
 
 export interface CrossRepoDeliverySnapshot {

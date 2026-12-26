@@ -5,8 +5,8 @@ import { managementFixture } from '../../fixtures/management-fixture.mjs';
 
 // #481 Console UX 2/3 — the mobile shell owns its own destinations, the assistant moves into the bar at ≤767px, the
 // section selector keeps its groups, and the header collapses identity, role and sign-out into one account menu. Desktop
-// uses its sidebar without a floating launcher. #1369: 更多 is gone; #50 S2: the bar carries the four top-level pages
-// (工作台 / 项目 / 助手 / 效率), the sidebar keeps low-frequency ops in global settings, and 全局设置 is the one role difference.
+// uses its sidebar without a floating launcher. #1369: 更多 is gone; #408: the bar carries the three top-level pages
+// (工作台 / 项目 / 助手), the sidebar keeps low-frequency ops in global settings, and 全局设置 is the one role difference.
 
 async function login(page, h, password, hash = '#/projects', username = 'administrator') {
   await page.goto(h.admin + '/' + hash);
@@ -29,16 +29,16 @@ async function fixture() {
 
 const destinations = page => page.locator('#console-mobile-nav a');
 
-test('390px 底栏是四个稳定目的地，各自至少 44px 并标明当前路由', async ({ page }) => {
+test('390px 底栏是三个稳定目的地，各自至少 44px 并标明当前路由', async ({ page }) => {
   const { h, password } = await fixture();
   try {
     await page.setViewportSize({ width: 390, height: 844 });
     await login(page, h, password);
     const bar = page.locator('#console-mobile-nav');
     await expect(bar).toBeVisible();
-    await expect(destinations(page)).toHaveCount(4);
+    await expect(destinations(page)).toHaveCount(3);
     expect(await destinations(page).evaluateAll(links => links.map(link => [link.dataset.page, link.innerText.trim()])))
-      .toEqual([['workbench', '工作台'], ['projects', '项目'], ['assistant', '助手'], ['efficiency', '效率']]);
+      .toEqual([['workbench', '工作台'], ['projects', '项目'], ['assistant', '助手']]);
     // 44px is the touch target, not the label: the anchor itself has to be big enough to hit.
     for (const link of await destinations(page).all()) {
       const box = await link.boundingBox();
@@ -46,7 +46,7 @@ test('390px 底栏是四个稳定目的地，各自至少 44px 并标明当前�
       expect(box.width).toBeGreaterThanOrEqual(44);
     }
     // Each destination reports the route it stands on, and only that one.
-    for (const [page_, hash] of [['workbench', '#/workbench'], ['projects', '#/projects'], ['efficiency', '#/efficiency']]) {
+    for (const [page_, hash] of [['workbench', '#/workbench'], ['projects', '#/projects'], ['assistant', '#/management']]) {
       await page.goto(h.admin + '/' + hash);
       await expect(page.locator(`#console-mobile-nav a[data-page="${page_}"]`)).toHaveAttribute('aria-current', 'page');
       expect(await destinations(page).evaluateAll(links => links.filter(link => link.getAttribute('aria-current') === 'page').length)).toBe(1);
@@ -60,7 +60,7 @@ test('767px 是真实断点：767 仍是移动底栏，768 回到桌面侧栏', 
     await page.setViewportSize({ width: 767, height: 900 });
     await login(page, h, password);
     await expect(page.locator('#console-mobile-nav')).toBeVisible();
-    await expect(destinations(page)).toHaveCount(4);
+    await expect(destinations(page)).toHaveCount(3);
     await expect(page.locator('#console-sidebar')).toBeHidden();
     await page.setViewportSize({ width: 768, height: 900 });
     await page.goto(h.admin + '/#/inbox');
@@ -168,7 +168,7 @@ test('#1369 手机底栏与账号菜单两种角色结构一致（含系统设�
     for (const [username, secret] of [['administrator', password], ['mobile-member', 'pw-mobile-member-1']]) {
       await login(page, h, secret, '#/projects/101/overview', username);
       await expect(page.locator('#console-project')).toHaveAttribute('data-project-id', '101');
-      await expect(destinations(page).last()).toHaveAttribute('href', '#/efficiency');
+      await expect(destinations(page).last()).toHaveAttribute('href', '#/management');
       const bar = await destinations(page).evaluateAll(links => links.map(link => [link.dataset.page, link.innerText.trim(), link.getAttribute('href')]));
       await page.locator('#console-account').click();
       await expect(page.locator('#console-account-menu')).toBeVisible();
@@ -177,7 +177,7 @@ test('#1369 手机底栏与账号菜单两种角色结构一致（含系统设�
       await expect(page.getByLabel('用户名', { exact: true })).toBeVisible();
     }
     expect(seen.administrator.bar).toEqual([['workbench', '工作台', '#/workbench'], ['projects', '项目', '#/projects/101/overview'],
-      ['assistant', '助手', '#/management'], ['efficiency', '效率', '#/efficiency']]);
+      ['assistant', '助手', '#/management']]);
     expect(seen['mobile-member'].bar).toEqual(seen.administrator.bar);
     expect(seen.administrator.menu).toEqual(['个人画像', 'Agent API 与 Skill', '个人设置', '系统设置', '飞书会话']);
     expect(seen['mobile-member'].menu).toEqual(['个人画像', 'Agent API 与 Skill', '个人设置', '系统设置', '飞书会话']);

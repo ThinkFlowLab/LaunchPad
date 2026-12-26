@@ -13,7 +13,7 @@ import { evalApi } from '../../../../dist/eval/api.js';
 import { scoreEvalTask } from '../../../../dist/eval/scoring.js';
 import { HttpError } from '../../../../dist/core/security.js';
 import { upsertPrLifecycleMetric } from '../../../../dist/pr-metrics/collector.js';
-import { createManualAttribution } from '../../../../dist/pr-metrics/attribution.js';
+import { upsertOutcomeAttribution } from '../../../../dist/pr-metrics/attribution.js';
 
 const superAdmin = { id: 'admin-1', role: 'super_admin', repositories: [] };
 const projectAdmin = { id: 'padmin-1', role: 'project_admin', repositories: ['repo-1'] };
@@ -84,15 +84,18 @@ test('POST /api/eval/outcome-mining/import mines faults + >=30d safe controls wi
       createdAt: daysAgo(d + 1), mergedAt: daysAgo(d), changedFiles: 3, additions: 80, deletions: 10,
       source: 'backfill', updatedAt: daysAgo(d),
     });
-    await createManualAttribution(store, 'repo-1', {
-      target_pr_number: prNum,
-      outcome_kind: idx % 2 === 0 ? 'revert' : 'nightly_regression',
-      evidence_type: 'manual',
-      evidence_ref: `ev:${prNum}`,
+    await upsertOutcomeAttribution(store, {
+      repositoryId: 'repo-1',
+      targetPrNumber: prNum,
+      outcomeKind: idx % 2 === 0 ? 'revert' : 'nightly_regression',
+      evidenceType: 'manual',
+      evidenceRef: `ev:${prNum}`,
       confidence: 'manual_confirmed',
       reason: 'confirmed post-merge fault',
-      detected_at: daysAgo(d - 1),
-    }, 'admin');
+      detectedAt: daysAgo(d - 1),
+      reviewedBy: 'admin',
+      reviewedAt: daysAgo(d - 1),
+    });
   }
 
   // Seed 1 PR with DISMISSED attribution -> MUST NOT be mined as fault (and since >=30d ago, qualifies as safe)
@@ -101,10 +104,10 @@ test('POST /api/eval/outcome-mining/import mines faults + >=30d safe controls wi
     baseRef: 'main', defaultBranch: 'main', headRef: 'feat/150', createdAt: daysAgo(81), mergedAt: daysAgo(80),
     source: 'backfill', updatedAt: daysAgo(80),
   });
-  await createManualAttribution(store, 'repo-1', {
-    target_pr_number: 150, outcome_kind: 'fix_forward', evidence_type: 'manual', evidence_ref: 'ev:150',
-    confidence: 'manual_dismissed', reason: 'not caused by 150', detected_at: daysAgo(79),
-  }, 'admin');
+  await upsertOutcomeAttribution(store, {
+    repositoryId: 'repo-1', targetPrNumber: 150, outcomeKind: 'fix_forward', evidenceType: 'manual', evidenceRef: 'ev:150',
+    confidence: 'manual_dismissed', reason: 'not caused by 150', detectedAt: daysAgo(79), reviewedBy: 'admin', reviewedAt: daysAgo(79),
+  });
 
   // Seed 8 safe PRs merged >= 30d ago (eligible safe controls) + 2 recent PRs merged 5d ago (MUST be excluded from safe controls!)
   for (let i = 0; i < 8; i++) {

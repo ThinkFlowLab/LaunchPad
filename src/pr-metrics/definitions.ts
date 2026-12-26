@@ -1,9 +1,9 @@
 /**
  * Central, versioned metric definitions for the delivery observability system (#42).
  *
- * Every dashboard, API trend/compare/export, management query and public-board snapshot reads the same
+ * Every dashboard, API trend/compare, management query and public-board snapshot reads the same
  * definitions and aggregation code. Work-hours classification, noise-bot filtering and age buckets are
- * defined once here so 控制台 / 导出 / 公开看板 口径一致。
+ * defined once here so 控制台 / 公开看板 口径一致。
  */
 export const PR_METRICS_DEFINITIONS_VERSION = '2026-12-observability-v1';
 

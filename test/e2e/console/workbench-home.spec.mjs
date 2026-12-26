@@ -29,7 +29,7 @@ test('#50 日常工作台是默认首页，三个区块独立读取且保留项�
           kind: 'decision',
           question: '工作台首页默认进入哪三个区块？',
           context: 'Product 采用默认方案。',
-          options: [{ id: 'A', title: '待我处理、进行中 Bot、项目与效率速览', recommended: true }],
+          options: [{ id: 'A', title: '待我处理、进行中 Bot、项目健康速览', recommended: true }],
         },
       }), now, now);
     await seed(h.store,
@@ -46,7 +46,7 @@ test('#50 日常工作台是默认首页，三个区块独立读取且保留项�
     const home = page.getByTestId('workbench-home');
     await expect(home.getByRole('heading', { name: '待我处理', exact: true })).toBeVisible();
     await expect(home.getByRole('heading', { name: '进行中 Bot', exact: true })).toBeVisible();
-    await expect(home.getByRole('heading', { name: '项目与效率速览', exact: true })).toBeVisible();
+    await expect(home.getByRole('heading', { name: '项目健康速览', exact: true })).toBeVisible();
 
     const action = home.getByTestId('workbench-home-action');
     await expect(action).toContainText('确认工作台首屏默认范围');
@@ -64,14 +64,15 @@ test('#50 日常工作台是默认首页，三个区块独立读取且保留项�
     await expect(projects).toContainText('fixture/project-101');
     await expect(projects.getByRole('link', { name: 'fixture/project-101', exact: true })).toHaveAttribute('href', '#/projects/101/overview');
     await expect(projects.getByRole('link', { name: '查看全部项目 →' })).toHaveAttribute('href', '#/projects');
+    await expect(projects.getByTestId('workbench-headline')).toHaveCount(0);
 
-    // A failing efficiency read keeps the action and running sections usable, and retry recovers only that section.
+    // A failing snapshot read keeps the action and running sections usable, and retry recovers only that section.
     await page.route('**/api/pr-metrics/cross-repo-snapshot*', route => route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: 'internal_error' }) }));
     await page.reload();
     await expect(page.getByTestId('workbench-home-action')).toContainText('确认工作台首屏默认范围');
     await expect(page.getByTestId('workbench-home-running')).toContainText('实现日常工作台首页');
     const failedProjects = page.getByTestId('workbench-home-projects');
-    await expect(failedProjects).toContainText('项目与效率速览未能读取');
+    await expect(failedProjects).toContainText('项目健康速览未能读取');
     await page.unroute('**/api/pr-metrics/cross-repo-snapshot*');
     await failedProjects.getByTestId('console-state-retry').click();
     await expect(page.getByTestId('workbench-home-projects')).toContainText('fixture/project-101');

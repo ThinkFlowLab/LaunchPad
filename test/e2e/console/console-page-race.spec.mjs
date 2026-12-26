@@ -105,7 +105,7 @@ test('列表读还在进行时切到控制台页，六轮都不按 tab 名请求
   } finally { await h.stop(); }
 });
 
-test('关闭 store 时 #/efficiency 的在途聚合读取不会产生 unhandledRejection', async ({ page }) => {
+test('关闭 store 时 #/workbench 的在途聚合读取不会产生 unhandledRejection', async ({ page }) => {
   test.setTimeout(90000);
   const h = await harness();
   const unhandled = [];
@@ -119,7 +119,7 @@ test('关闭 store 时 #/efficiency 的在途聚合读取不会产生 unhandledR
     await signIn(page, h, password, '#/projects');
     await expect(page.locator('#workspace')).toBeVisible();
 
-    // Hold the PR aggregate table locked so the efficiency page's eager snapshot/observability reads are
+    // Hold the PR aggregate table locked so the workbench's eager cross-repo snapshot/observability reads are
     // deterministically in flight when the store closes, reproducing the teardown `CONNECTION_ENDED` failures.
     blocker = h.store.pg.ownerSession(() => {});
     await blocker`BEGIN`;
@@ -135,11 +135,11 @@ test('关闭 store 时 #/efficiency 的在途聚合读取不会产生 unhandledR
       return originalUnsafe.call(this, text, ...rest);
     };
     const requested = page.waitForRequest(r => r.url().includes('/api/pr-metrics/cross-repo-snapshot'));
-    await page.evaluate(() => { location.hash = '#/efficiency'; });
+    await page.evaluate(() => { location.hash = '#/workbench'; });
     await requested;
     await Promise.race([
       readsInFlight,
-      new Promise((_, reject) => setTimeout(() => reject(new Error('efficiency aggregate reads did not start')), 10000)),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('workbench aggregate reads did not start')), 10000)),
     ]);
     // The issued reads must actually be waiting on the table lock before teardown kills the pool.
     await expect.poll(async () => {

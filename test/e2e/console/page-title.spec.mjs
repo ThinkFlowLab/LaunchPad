@@ -157,9 +157,9 @@ test('#737 390 宽度跟随手机底部导航切换页面也会把焦点交给�
     await signIn(page, password, zhLogin);
     await expect(page.locator('#rows')).toContainText('fixture/project-101');
     // The phone navigates through its own list of destinations; those links carry data-page, not data-tab.
-    await page.locator('#console-mobile-nav a[data-page="efficiency"]').click();
-    await expect(page.getByTestId('efficiency-page')).toBeVisible();
-    await expect(page).toHaveTitle('效率' + zh);
+    await page.locator('#console-mobile-nav a[data-page="workbench"]').click();
+    await expect(page.getByTestId('workbench-home')).toBeVisible();
+    await expect(page).toHaveTitle('工作台' + zh);
     await expect.poll(() => page.evaluate(() => document.activeElement?.tagName || null)).toBe('H1');
     // A list page in the same bar lands on its own heading rather than the skip-link target.
     await page.locator('#console-mobile-nav a[data-page="projects"]').click();

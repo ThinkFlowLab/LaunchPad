@@ -59,7 +59,6 @@ export const consoleAssets: Record<string, [string, string]> = {
   '/task-create.css': ['task-create.css', 'text/css'],
   '/scope-picker.js': ['scope-picker.js', 'text/javascript'],
   '/shell.js': ['shell.js', 'text/javascript'],
-  '/efficiency.js': ['efficiency.js', 'text/javascript'],
   '/command-palette.js': ['command-palette.js', 'text/javascript'],
   '/command-palette.css': ['command-palette.css', 'text/css'],
   '/shell.css': ['shell.css', 'text/css'],

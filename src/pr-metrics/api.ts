@@ -9,9 +9,7 @@ import {
   validateDeliverySettingsPatch,
 } from './storage.js';
 import {
-  createManualAttribution,
   listRepositoryAttributions,
-  reviewAttribution,
 } from './attribution.js';
 import {
   getCrossRepoDeliverySnapshot,
@@ -23,24 +21,12 @@ import {
 import { queueRepositoryBackfill, type PrMetricsBackfillWorker } from './backfill.js';
 import {
   computeDeliveryComparison,
-  computeDeliveryObservability,
   listAiReviewFindings,
   listCiGateRuns,
   listIssueLifecycle,
   observabilityDefinitions,
-  observabilityMetricValue,
 } from './observability.js';
 import { PR_METRICS_DEFINITIONS } from './definitions.js';
-import {
-  EfficiencyReviewValidationError,
-  buildEfficiencyReview,
-  efficiencyReviewCsv,
-  parseEfficiencyReviewTargets,
-  validateEfficiencyReviewInput,
-  type EfficiencyReview,
-  type EfficiencyReviewTarget,
-} from './efficiency-review.js';
-import { csvCell } from './math.js';
 import { parseWorkFlowWindow, queryRepositoryWorkFlow } from './work-flow.js';
 import type { DeliveryWindowRange } from './types.js';
 
@@ -70,7 +56,7 @@ export async function prMetricsApi(
 ): Promise<Json | undefined> {
   const path = url.pathname;
 
-  // Versioned metric definitions shared by console, exports and public board (#42).
+  // Versioned metric definitions shared by console, API and public board (#42).
   if (method === 'GET' && path === '/api/pr-metrics/definitions') {
     return observabilityDefinitions() as unknown as Json;
   }
@@ -277,94 +263,6 @@ export async function prMetricsApi(
     } as unknown as Json;
   }
 
-  if (method === 'GET' && tail === 'efficiency-review') {
-    repository(store, user, repoId);
-    // The verdict artifact of an efficiency initiative (#42, stage C), exported like the snapshot: the JSON body is
-    // the artifact itself, the CSV body is the descriptor the console downloads.
-    const params = url.searchParams;
-    const format = (params.get('format') || 'json').toLowerCase();
-    if (format !== 'json' && format !== 'csv') fail(400, 'pr_metrics_invalid_export_format', 'format');
-    const nowMs = Date.now();
-    const range = (name: 'base' | 'compare'): DeliveryWindowRange | null => {
-      const from = parseRangeMs(`${name}_from`, params.get(`${name}_from`));
-      const to = parseRangeMs(`${name}_to`, params.get(`${name}_to`));
-      if (from === null && to === null) return null;
-      // A window is closed, at most a year long, and given by both of its ends.
-      if (from === null || to === null || to < from || to > nowMs || to - from > 366 * 86_400_000) fail(400, 'pr_metrics_invalid_window', name);
-      return { from: new Date(from as number).toISOString(), to: new Date(to as number).toISOString() };
-    };
-    const base = range('base');
-    const after = range('compare');
-    if (base === null) return fail(400, 'pr_metrics_invalid_window', 'base_from');
-    const options = {
-      initiative: params.get('initiative') ?? '',
-      owner: params.get('owner') ?? '',
-      repository_id: repoId,
-      generated_at: new Date(nowMs).toISOString(),
-    };
-    let targets: EfficiencyReviewTarget[];
-    try {
-      targets = validateEfficiencyReviewInput(base, after, parseEfficiencyReviewTargets(params.getAll('target')), options).targets;
-    } catch (error) {
-      if (error instanceof EfficiencyReviewValidationError) return fail(400, 'pr_metrics_invalid_efficiency_review', error.param, { message: error.message });
-      throw error;
-    }
-    const [baseline, compared] = await Promise.all([
-      computeDeliveryObservability(store, repoId, { fromIso: base.from, toIso: base.to, nowMs }),
-      after === null ? Promise.resolve(null) : computeDeliveryObservability(store, repoId, { fromIso: after.from, toIso: after.to, nowMs }),
-    ]);
-    const review: EfficiencyReview = buildEfficiencyReview(baseline, compared, targets, options);
-    const filename = `efficiency-review-${repoId}-${(after === null ? base.to : after.to).slice(0, 10)}.${format}`;
-    if (format === 'csv') {
-      return { format: 'csv', filename, content_type: 'text/csv; charset=utf-8', content: efficiencyReviewCsv(review) } as unknown as Json;
-    }
-    return review as unknown as Json;
-  }
-
-  if (method === 'GET' && tail === 'export') {
-    repository(store, user, repoId);
-    const format = (url.searchParams.get('format') || 'json').toLowerCase();
-    if (format !== 'json' && format !== 'csv') fail(400, 'pr_metrics_invalid_export_format', 'format');
-    const window = parseDeliveryWindow(url.searchParams.get('window'), '30d');
-    const snapshot = await getRepositoryDeliverySnapshot(store, repoId, { window });
-    const obs = snapshot.observability;
-    const generatedAt = new Date().toISOString();
-    if (format === 'csv') {
-      const header = ['metric_id', 'label', 'category', 'unit', 'value', 'samples', 'definitions_version', 'window_from', 'window_to'];
-      const lines = [header.join(',')];
-      for (const def of PR_METRICS_DEFINITIONS) {
-        const val = observabilityMetricValue(obs, def.id);
-        lines.push([
-          def.id,
-          def.label,
-          def.category,
-          def.unit,
-          val.value,
-          val.samples,
-          obs.definitions_version,
-          obs.window.from,
-          obs.window.to,
-        ].map(csvCell).join(','));
-      }
-      return {
-        format: 'csv',
-        filename: `pr-metrics-${repoId}-${obs.window.to.slice(0, 10)}.csv`,
-        content_type: 'text/csv; charset=utf-8',
-        content: `${lines.join('\r\n')}\r\n`,
-      } as unknown as Json;
-    }
-    return {
-      format: 'json',
-      filename: `pr-metrics-${repoId}-${obs.window.to.slice(0, 10)}.json`,
-      generated_at: generatedAt,
-      repository_id: repoId,
-      definitions_version: obs.definitions_version,
-      window: { name: window, from: obs.window.from, to: obs.window.to },
-      definitions: observabilityDefinitions().metrics,
-      observability: obs,
-    } as unknown as Json;
-  }
-
   if (method === 'GET' && tail === 'prs') {
     repository(store, user, repoId);
     const filter = url.searchParams.get('filter') || 'all';
@@ -410,23 +308,6 @@ export async function prMetricsApi(
       nightly_workflows: updated.nightly_workflows,
       snapshot: await getRepositoryDeliverySnapshot(store, repoId, { window: '7d' }),
     } as unknown as Json;
-  }
-
-  if (method === 'POST' && tail === 'attributions') {
-    repository(store, user, repoId);
-    if (user.context) authorize(user.context, 'config.write', { project_id: repoId });
-    const attribution = await createManualAttribution(store, repoId, input, user.username);
-    store.audit(user.username, 'pr_metrics.attribution.created', `${repoId}:${attribution.id}`, repoId);
-    return { attribution } as unknown as Json;
-  }
-
-  const attrMatch = /^attributions\/([A-Za-z0-9_-]{1,80})$/.exec(tail);
-  if (method === 'PATCH' && attrMatch) {
-    repository(store, user, repoId);
-    if (user.context) authorize(user.context, 'config.write', { project_id: repoId });
-    const attribution = await reviewAttribution(store, repoId, attrMatch[1]!, input, user.username);
-    store.audit(user.username, 'pr_metrics.attribution.reviewed', `${repoId}:${attribution.id}`, repoId);
-    return { attribution } as unknown as Json;
   }
 
   if (method === 'POST' && tail === 'backfill') {

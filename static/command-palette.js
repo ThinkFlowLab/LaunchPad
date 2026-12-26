@@ -6,7 +6,6 @@ const COMMAND_PALETTE_GROUP_ORDER = [
   ['projects', '项目'],
   ['tasks', '进行中任务'],
   ['actions', '需我处理的 PR/Issue'],
-  ['efficiency', '效率看板'],
 ];
 const COMMAND_PALETTE_GROUP_LIMIT = 5;
 const COMMAND_PALETTE_TOTAL_LIMIT = 20;
@@ -90,19 +89,11 @@ function buildCommandPaletteGroups(raw = {}) {
     }));
   }
 
-  const efficiency = [
-    commandPaletteItem('efficiency', {
-      id: 'efficiency:global', title: '全局效率看板', subtitle: '所有项目的效率健康灯', href: '#/efficiency',
-      keywords: 'efficiency dashboard 效率 看板 指标 健康灯',
-    }),
-  ];
-
   return new Map([
     ['commands', commands],
     ['projects', projects],
     ['tasks', activeTasks],
     ['actions', actionItems],
-    ['efficiency', efficiency],
   ]);
 }
 
@@ -143,7 +134,7 @@ function initCommandPalette() {
   input.id = 'command-palette-input';
   input.type = 'search';
   input.className = 'command-palette-input';
-  input.placeholder = '搜索命令、项目、进行中任务、待处理 PR/Issue 或效率看板…';
+  input.placeholder = '搜索命令、项目、进行中任务或待处理 PR/Issue…';
   input.setAttribute('role', 'combobox');
   input.setAttribute('aria-expanded', 'true');
   input.setAttribute('aria-controls', 'command-palette-results');

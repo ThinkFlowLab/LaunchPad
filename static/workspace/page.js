@@ -31,7 +31,7 @@ function workspaceOverview() {
   const root = element('section', '', 'workspace-overview');
   const alive = () => root.isConnected && me?.id === owner && current?.id === id && current.section === 'overview' && location.hash === routeKey;
 
-  // Three primary tabs: 协作看板, Issue 与 PR, 项目体检 (角色并发视图已合并至 AI 团队 → 角色池；交付指标已收口至公开看板与全局效率看板).
+  // Three primary tabs: 协作看板, Issue 与 PR, 项目体检 (角色并发视图已合并至 AI 团队 → 角色池；交付指标已收口至公开看板).
   const topBar = element('div', '', 'workbench-top');
   const viewTabs = element('nav', '', 'workbench-tabs');
   viewTabs.setAttribute('aria-label', '项目工作台视图');

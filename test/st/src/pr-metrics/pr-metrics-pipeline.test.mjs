@@ -178,14 +178,10 @@ test('PR metrics end-to-end: idempotent webhooks, REST RBAC, workbench/PR/careta
   assert.equal(crossAdmin.value.repositories[0].repository_id, '101'); // breached repo sorted first
   for (const row of crossAdmin.value.repositories) {
     assert.equal(row.public_board_url, null);
-    assert.ok(row.headline, `headline present for ${row.repository_id}`);
-    assert.equal(row.headline.window.name, '7d');
-    assert.equal(row.headline.metrics.length, 4);
-    assert.equal(row.headline.sufficient, false);
-    assert.ok(row.headline.metrics.every(metric => metric.status === 'gray'));
+    assert.equal('headline' in row, false, `headline removed for ${row.repository_id}`);
   }
 
-  // 3. Settings PATCH + attribution manual create & confirm/dismiss
+  // 3. Settings PATCH + read-only attributions (manual POST/PATCH attribution routes removed)
   const patchRes = await admin('/api/repositories/101/pr-metrics/settings', 'PATCH', {
     merge_p90_target_hours: 48,
     release_cadence_days: 14,
@@ -194,6 +190,11 @@ test('PR metrics end-to-end: idempotent webhooks, REST RBAC, workbench/PR/careta
   assert.equal(patchRes.value.settings.merge_p90_target_hours, 48);
   assert.equal(patchRes.value.settings.release_cadence_days, 14);
 
+  const listAttr = await admin('/api/repositories/101/pr-metrics/attributions');
+  assert.equal(listAttr.status, 200);
+  assert.ok(Array.isArray(listAttr.value.attributions));
+  assert.ok(listAttr.value.total >= 1);
+
   const addAttr = await admin('/api/repositories/101/pr-metrics/attributions', 'POST', {
     target_pr_number: 10,
     outcome_kind: 'fix_forward',
@@ -201,14 +202,12 @@ test('PR metrics end-to-end: idempotent webhooks, REST RBAC, workbench/PR/careta
     evidence_ref: 'manual:1',
     reason: 'hotfix confirmed',
   });
-  assert.equal(addAttr.status, 201);
-  const attrId = addAttr.value.attribution.id;
-  const dismissAttr = await admin(`/api/repositories/101/pr-metrics/attributions/${attrId}`, 'PATCH', {
+  assert.equal(addAttr.status, 404);
+  const dismissAttr = await admin('/api/repositories/101/pr-metrics/attributions/attr-1', 'PATCH', {
     confidence: 'manual_dismissed',
     reason: 'not a regression',
   });
-  assert.equal(dismissAttr.status, 200);
-  assert.equal(dismissAttr.value.attribution.confidence, 'manual_dismissed');
+  assert.equal(dismissAttr.status, 404);
 
   // 4. Verify Workbench, PR Progress filters, and Caretaking overview fusion
   const wbRes = await admin('/api/repositories/101/workbench');

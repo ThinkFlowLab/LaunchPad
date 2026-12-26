@@ -1,5 +1,5 @@
 // Every page has an address, so a reload or a shared link opens the same page. System settings filter categories by capability.
-const tabAddresses = { projects: '#/projects', workbench: '#/workbench', efficiency: '#/efficiency', costs: '#/costs',
+const tabAddresses = { projects: '#/projects', workbench: '#/workbench', costs: '#/costs',
   preferences: '#/preferences', conversations: '#/conversations', inbox: '#/inbox', external: '#/external', storage: '#/storage', settings: '#/settings', identity: '#/identity', management: '#/management', 'new-task': '#/new-task' }, superTabs = [];
 const retryableStates = ['paused', 'failed', 'waiting_configuration', 'waiting_environment', 'waiting_permission', 'waiting_publication', 'waiting_pr_head', 'retry_wait', 'needs_replan'];
 // A task the bot moved out of 待处理 as obsolete (#713) is cancelled but still retried by hand, as the state it left.

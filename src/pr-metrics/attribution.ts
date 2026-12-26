@@ -1,11 +1,9 @@
-import { metrics, writeMetrics } from './repo.js';
+import { metrics } from './repo.js';
 import { randomUUID } from 'node:crypto';
 import type { Store } from '../storage/database.js';
-import { fail } from '../core/security.js';
 import {
   DEFAULT_HIGH_RISK_RULES,
   PR_OUTCOME_CONFIDENCES,
-  PR_OUTCOME_EVIDENCE_TYPES,
   PR_OUTCOME_KINDS,
   type PrOutcomeAttributionRow,
   type PrOutcomeConfidence,
@@ -499,88 +497,6 @@ export async function attributeIncidentIssue(
     if (res.created) created++;
   }
   return created;
-}
-
-export async function createManualAttribution(
-  store: Store,
-  repositoryId: string,
-  input: Record<string, unknown>,
-  reviewer: string,
-  nowIso = new Date().toISOString(),
-): Promise<PrOutcomeAttributionRow> {
-  const targetPr = Number(input.target_pr_number);
-  if (!Number.isSafeInteger(targetPr) || targetPr < 1) fail(400, 'pr_metrics_invalid_target_pr', 'target_pr_number');
-  const outcomeKind = String(input.outcome_kind || '') as PrOutcomeKind;
-  if (!(PR_OUTCOME_KINDS as readonly string[]).includes(outcomeKind)) fail(400, 'pr_metrics_invalid_outcome_kind', 'outcome_kind');
-  const evidenceType = String(input.evidence_type || 'manual') as PrOutcomeEvidenceType;
-  if (!(PR_OUTCOME_EVIDENCE_TYPES as readonly string[]).includes(evidenceType)) fail(400, 'pr_metrics_invalid_evidence_type', 'evidence_type');
-  const evidenceRef = typeof input.evidence_ref === 'string' && input.evidence_ref.trim()
-    ? input.evidence_ref.trim().slice(0, 200)
-    : `manual:${Date.now()}`;
-  const reason = typeof input.reason === 'string' ? input.reason.trim().slice(0, 1000) : '';
-  const confidenceRaw = typeof input.confidence === 'string' ? input.confidence : 'manual_confirmed';
-  if (confidenceRaw !== 'manual_confirmed' && confidenceRaw !== 'manual_dismissed') {
-    return fail(400, 'pr_metrics_invalid_confidence', 'confidence');
-  }
-  const detectedAt = typeof input.detected_at === 'string' && Number.isFinite(Date.parse(input.detected_at))
-    ? new Date(Date.parse(input.detected_at)).toISOString()
-    : nowIso;
-
-  return writeMetrics(store, repositoryId, async () => {
-    const { id } = await upsertOutcomeAttribution(store, {
-      repositoryId,
-      targetPrNumber: targetPr,
-      outcomeKind,
-      evidenceType,
-      evidenceRef,
-      confidence: confidenceRaw,
-      reason,
-      detectedAt,
-      reviewedBy: reviewer,
-      reviewedAt: nowIso,
-    });
-    const row = await metrics.get(store, 'SELECT * FROM pr_outcome_attributions WHERE id=?', id);
-    return mapAttributionRow(row!);
-  });
-}
-
-export async function reviewAttribution(
-  store: Store,
-  repositoryId: string,
-  attrId: string,
-  input: Record<string, unknown>,
-  reviewer: string,
-  nowIso = new Date().toISOString(),
-): Promise<PrOutcomeAttributionRow> {
-  const existing = await metrics.get(store,
-    'SELECT * FROM pr_outcome_attributions WHERE id=? AND repository_id=?',
-    attrId,
-    repositoryId,
-  );
-  if (!existing) return fail(404, 'pr_metrics_attribution_not_found');
-
-  const confidence = String(input.confidence || '') as PrOutcomeConfidence;
-  if (confidence !== 'manual_confirmed' && confidence !== 'manual_dismissed') {
-    return fail(400, 'pr_metrics_invalid_confidence', 'confidence');
-  }
-  const reason = typeof input.reason === 'string' ? input.reason.trim().slice(0, 1000) : String(existing.reason || '');
-
-  return writeMetrics(store, repositoryId, async () => {
-    await metrics.run(store,
-      `UPDATE pr_outcome_attributions
-       SET confidence=?, reason=?, reviewed_by=?, reviewed_at=?
-       WHERE id=? AND repository_id=?`,
-      confidence,
-      reason,
-      reviewer,
-      nowIso,
-      attrId,
-      repositoryId,
-    );
-    await syncPrOutcomeSummary(store, repositoryId, Number(existing.target_pr_number), nowIso);
-    const updated = await metrics.get(store, 'SELECT * FROM pr_outcome_attributions WHERE id=?', attrId);
-    return mapAttributionRow(updated!);
-  });
 }
 
 export async function listRepositoryAttributions(

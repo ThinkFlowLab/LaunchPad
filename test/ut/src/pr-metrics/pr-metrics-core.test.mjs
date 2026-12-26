@@ -11,7 +11,7 @@ import {
   parseFixForwardSignals,
   parseIncidentIssueSignals,
   parseRevertSignals,
-  reviewAttribution,
+  upsertOutcomeAttribution,
 } from '../../../../dist/pr-metrics/attribution.js';
 import {
   computeReleaseOverdueDays,
@@ -448,10 +448,21 @@ test('multi-nightly workflows (7d pass rate / streak>=2 / >36h gap / <6d under-r
   assert.equal(snap.guardrails.main_ci.red_duration_hours, 3.5);
   assert.equal(snap.guardrails.main_ci.breached, true);
 
-  // Dismissing the fix_forward attribution heals fix_forward_30d_count immediately
-  const ffRow = await oldSql(store.pg).get("SELECT id FROM pr_outcome_attributions WHERE repository_id='101' AND outcome_kind='fix_forward'");
+  // Dismissed fix_forward attribution is excluded from fix_forward_30d_count immediately
+  const ffRow = await oldSql(store.pg).get("SELECT target_pr_number, evidence_type, evidence_ref, detected_at FROM pr_outcome_attributions WHERE repository_id='101' AND outcome_kind='fix_forward'");
   assert.ok(ffRow);
-  await reviewAttribution(store, '101', String(ffRow.id), { confidence: 'manual_dismissed', reason: 'false positive' }, 'admin');
+  await upsertOutcomeAttribution(store, {
+    repositoryId: '101',
+    targetPrNumber: Number(ffRow.target_pr_number),
+    outcomeKind: 'fix_forward',
+    evidenceType: String(ffRow.evidence_type),
+    evidenceRef: String(ffRow.evidence_ref),
+    confidence: 'manual_dismissed',
+    reason: 'false positive',
+    detectedAt: String(ffRow.detected_at),
+    reviewedBy: 'admin',
+    reviewedAt: String(ffRow.detected_at),
+  });
   const afterDismiss = await getRepositoryDeliverySnapshot(store, '101', { window: '7d', nowMs });
   assert.equal(afterDismiss.quality.fix_forward_30d_count, 0);
 
