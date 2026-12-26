@@ -112,7 +112,7 @@ function resolveSpecPermissions(row: Row, spec: EventTriggerSpec): GithubPermiss
 }
 
 /** Records a firing's outcome in the caller's transaction; false when the trigger already has a run for the event. */
-async function recordTriggerRun(
+export async function recordTriggerRun(
   store: Store,
   input: {
     triggerId: string;
@@ -909,6 +909,10 @@ async function fireLocked(
     return { createdTaskId: taskId, status: runStatus, reason: scriptRes.reason ?? null };
   }
 
+  if (actionMode === 'script') {
+    return skip('skipped_disabled', 'missing_script_outcome');
+  }
+
   // Exit 4: action_mode === 'task' (deterministic task creation with unified GithubPermissionGrant).
   if (!spec.task) {
     return skip('skipped_disabled', 'missing_task_config');
@@ -1330,6 +1334,145 @@ export interface EvaluateTriggersResult {
   matched: number;
   createdTaskIds: string[];
   skipped: Array<{ triggerId: string; status: EventTriggerRunStatus; reason: string | null }>;
+  settled?: boolean;
+  settledRuleId?: string | null;
+}
+
+const NON_SETTLING_RUN_STATUSES = new Set<EventTriggerRunStatus>(['skipped_script', 'skipped_disabled']);
+
+function isSettledTriggerOutcome(outcome: FireOutcome | null): boolean {
+  return Boolean(outcome && !NON_SETTLING_RUN_STATUSES.has(outcome.status));
+}
+
+/**
+ * True when a higher-priority unified automation rule already settled this `(run_id, run_attempt)`
+ * (preventing duplicate fan-out into `actions.run_failed` from both webhook intake and the 10-min sweeper).
+ */
+export async function hasSettledWorkflowRunRule(
+  store: Store,
+  projectId: string,
+  runId: number,
+  runAttempt: number,
+): Promise<{ settled: boolean; ruleId: string | null; status: string | null }> {
+  const dedupKey = `workflow_run:${runId}:${runAttempt}`;
+  const [row] = await store.pg.sql`
+    SELECT trigger_id, status
+      FROM project_event_trigger_runs
+     WHERE project_id = ${projectId}
+       AND dedup_key = ${dedupKey}
+       AND status NOT IN ('skipped_script', 'skipped_disabled')
+     ORDER BY created_at_ms DESC, id DESC
+     LIMIT 1
+  `;
+  if (!row) return { settled: false, ruleId: null, status: null };
+  return { settled: true, ruleId: String(row.trigger_id), status: String(row.status) };
+}
+
+/**
+ * Executes a deterministic `action_mode="script"` automation rule for a dispatch event
+ * (reusing the exact M1 QuickJS WASM sandbox, host SDK, direct dev fallback, write receipts, and circuit breaker).
+ */
+export async function executeDispatchScriptRule(
+  store: Store,
+  row: Row,
+  spec: EventTriggerSpec,
+  input: {
+    eventType: string;
+    dispatchEventId: string;
+    deliveryId: string | null;
+    facts: Record<string, unknown>;
+    envelope?: CanonicalEventEnvelope;
+    nowMs: number;
+    options?: EvaluateTriggersOptions;
+  },
+): Promise<FireOutcome | null> {
+  const dedupKey = `dispatch:${input.dispatchEventId}`;
+  const hit: TriggerHit = { dedupKey, facts: input.facts };
+  let actionScriptOutcome: { envelope: CanonicalEventEnvelope; scriptRevision: number; result: AutomationScriptRunResult } | null = null;
+  if (input.envelope && spec.script?.code) {
+    if (await shouldExecuteActionScript(store, row, spec, dedupKey, input.nowMs)) {
+      const triggerId = String(row.id);
+      const projectId = String(row.project_id);
+      const repository = (await readRepository(store, projectId)) ?? {
+        id: projectId,
+        full_name: String(store.directory.project(projectId)?.full_name ?? projectId),
+        account_id: '',
+      };
+      const permissions = resolveSpecPermissions(row, spec);
+      const scriptRevision = Math.max(1, Number(row.script_revision || 1));
+      const ruleContext: AutomationScriptRuleContext = {
+        id: triggerId,
+        name: spec.name,
+        revision: Number(row.revision || 1),
+        script_revision: scriptRevision,
+        dry_run: false,
+        project_id: projectId,
+        repository: String(repository.full_name),
+        permissions,
+      };
+      const session = input.options?.scriptHandlersFactory
+        ? input.options.scriptHandlersFactory({
+            triggerId,
+            scriptRevision,
+            dedupKey,
+            spec,
+            permissions,
+            envelope: input.envelope,
+          })
+        : createAutomationScriptHostHandlers({
+            store,
+            repository,
+            triggerId,
+            scriptRevision,
+            dedupKey,
+            spec,
+            permissions,
+            dryRun: false,
+            githubUrl: input.options?.githubUrl,
+            boards: input.options?.boards,
+            now: () => input.nowMs,
+          });
+      try {
+        const result = await runAutomationScript({
+          script: spec.script.code,
+          envelope: input.envelope,
+          rule: ruleContext,
+          handlers: session.handlers,
+          dryRun: false,
+        });
+        actionScriptOutcome = { envelope: input.envelope, scriptRevision, result };
+      } finally {
+        await session.dispose?.().catch(() => {});
+      }
+    }
+  } else {
+    actionScriptOutcome = await runActionScriptOutsideLock(store, row, spec, hit, {
+      eventType: input.eventType,
+      nowMs: input.nowMs,
+      options: input.options,
+    });
+  }
+  // Always run fireSingleTrigger so dedup, auth, cooldown, and daily budget skips are recorded and returned
+  // instead of returning null and silently falling through to lower-priority rules or Manager AI.
+  const outcome = await fireSingleTrigger(store, String(row.id), {
+    eventType: input.eventType,
+    deliveryId: input.deliveryId,
+    match: () => hit,
+    bot: () => null,
+    scriptEval: null,
+    actionScriptOutcome,
+    nowMs: input.nowMs,
+  });
+  if (outcome) {
+    await store.pg.sql`
+      UPDATE project_event_trigger_runs
+         SET dispatch_event_id = ${input.dispatchEventId}
+       WHERE trigger_id = ${String(row.id)}
+         AND dedup_key = ${dedupKey}
+         AND dispatch_event_id IS NULL
+    `;
+  }
+  return outcome;
 }
 
 export interface EvaluateTriggersOptions {
@@ -1543,13 +1686,21 @@ export async function evaluateWebhookEventTriggers(
       nowMs,
     });
     collectOutcome(result, String(row.id), outcome);
+    if (isSettledTriggerOutcome(outcome)) {
+      result.settled = true;
+      result.settledRuleId ??= String(row.id);
+      const stopOnMatch = row.stop_on_match === undefined || row.stop_on_match === null
+        ? (spec.stop_on_match !== false)
+        : Boolean(row.stop_on_match);
+      if (stopOnMatch) break;
+    }
   }
   return result;
 }
 
 async function activeTriggers(store: Store, projectId: string, eventType: string): Promise<Array<{ row: Row; spec: EventTriggerSpec }>> {
   const rows = await oldSql(store.pg).all(
-    "SELECT * FROM project_event_triggers WHERE project_id=? AND state='active' AND event_type=? ORDER BY created_at ASC, id ASC",
+    "SELECT * FROM project_event_triggers WHERE project_id=? AND state='active' AND event_type=? ORDER BY priority ASC, created_at ASC, id ASC",
     projectId,
     eventType,
   );
@@ -1643,6 +1794,14 @@ export async function evaluateBoardDataUploadedTriggers(
       nowMs: notice.created_at_ms,
     });
     collectOutcome(result, triggerId, outcome);
+    if (isSettledTriggerOutcome(outcome)) {
+      result.settled = true;
+      result.settledRuleId ??= triggerId;
+      const stopOnMatch = row.stop_on_match === undefined || row.stop_on_match === null
+        ? (spec.stop_on_match !== false)
+        : Boolean(row.stop_on_match);
+      if (stopOnMatch) break;
+    }
   }
   return result;
 }

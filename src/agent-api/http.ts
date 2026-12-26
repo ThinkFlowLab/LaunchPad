@@ -750,6 +750,140 @@ async function matchRestAlias(
     return { tool: 'event_trigger_control', args: { ...body, project, action, id: triggerId } };
   }
 
+  const automationRuleMatch = /^\/automation-rules(?:\/(reorder|runs|[^/]+)(?:\/(pause|resume|delete|rollback-script|apply-script-proposal|script-revisions))?)?$/.exec(tail);
+  if (automationRuleMatch) {
+    const seg = automationRuleMatch[1] ? decodeSegment(automationRuleMatch[1]!, 'rule_id') : undefined;
+    const rawAction = automationRuleMatch[2];
+    if (!seg) {
+      if (method === 'GET') {
+        const view = url.searchParams.get('view') || undefined;
+        const rule_id = url.searchParams.get('rule_id') || undefined;
+        const event_type = url.searchParams.get('event_type') || undefined;
+        const rule_origin = url.searchParams.get('rule_origin') || undefined;
+        const action_mode = url.searchParams.get('action_mode') || undefined;
+        const source_kind = url.searchParams.get('source_kind') || undefined;
+        const outcome_category = url.searchParams.get('outcome_category') || undefined;
+        const status = url.searchParams.get('status') || undefined;
+        return {
+          tool: 'automation_rules_list',
+          args: {
+            project,
+            ...(view ? { view } : {}),
+            ...(rule_id ? { rule_id } : {}),
+            ...(event_type ? { event_type } : {}),
+            ...(rule_origin ? { rule_origin } : {}),
+            ...(action_mode ? { action_mode } : {}),
+            ...(source_kind ? { source_kind } : {}),
+            ...(outcome_category ? { outcome_category } : {}),
+            ...(status ? { status } : {}),
+            ...(parseIntParam(url, 'from_ms') !== undefined ? { from_ms: parseIntParam(url, 'from_ms') } : {}),
+            ...(parseIntParam(url, 'until_ms') !== undefined ? { until_ms: parseIntParam(url, 'until_ms') } : {}),
+            ...(parseIntParam(url, 'offset') !== undefined ? { offset: parseIntParam(url, 'offset') } : {}),
+            ...(parseIntParam(url, 'limit') !== undefined ? { limit: parseIntParam(url, 'limit') } : {}),
+          },
+        };
+      }
+      if (method === 'POST' || method === 'PUT') {
+        const body = await readJsonBody(req, maxBody, false);
+        return { tool: 'automation_rule_save', args: { ...body, project }, ...(method === 'POST' ? { createdStatus: 201 } : {}) };
+      }
+      fail(405, 'method_not_allowed');
+    }
+    if (seg === 'runs' && !rawAction) {
+      if (method !== 'GET') fail(405, 'method_not_allowed');
+      const rule_id = url.searchParams.get('rule_id') || undefined;
+      const event_type = url.searchParams.get('event_type') || undefined;
+      const source_kind = url.searchParams.get('source_kind') || undefined;
+      const outcome_category = url.searchParams.get('outcome_category') || undefined;
+      const status = url.searchParams.get('status') || undefined;
+      return {
+        tool: 'automation_rules_list',
+        args: {
+          project,
+          view: 'runs',
+          ...(rule_id ? { rule_id } : {}),
+          ...(event_type ? { event_type } : {}),
+          ...(source_kind ? { source_kind } : {}),
+          ...(outcome_category ? { outcome_category } : {}),
+          ...(status ? { status } : {}),
+          ...(parseIntParam(url, 'from_ms') !== undefined ? { from_ms: parseIntParam(url, 'from_ms') } : {}),
+          ...(parseIntParam(url, 'until_ms') !== undefined ? { until_ms: parseIntParam(url, 'until_ms') } : {}),
+          ...(parseIntParam(url, 'offset') !== undefined ? { offset: parseIntParam(url, 'offset') } : {}),
+          ...(parseIntParam(url, 'limit') !== undefined ? { limit: parseIntParam(url, 'limit') } : {}),
+        },
+      };
+    }
+    if (seg === 'reorder' && !rawAction) {
+      if (method !== 'POST') fail(405, 'method_not_allowed');
+      const body = await readJsonBody(req, maxBody, false);
+      return { tool: 'automation_rule_reorder', args: { ...body, project } };
+    }
+    if (rawAction === 'script-revisions') {
+      if (method !== 'GET') fail(405, 'method_not_allowed');
+      return {
+        tool: 'event_trigger_list',
+        args: {
+          project,
+          view: 'script_revisions',
+          trigger_id: seg,
+          ...(parseIntParam(url, 'offset') !== undefined ? { offset: parseIntParam(url, 'offset') } : {}),
+          ...(parseIntParam(url, 'limit') !== undefined ? { limit: parseIntParam(url, 'limit') } : {}),
+        },
+      };
+    }
+    if (rawAction) {
+      if (method !== 'POST') fail(405, 'method_not_allowed');
+      const action = rawAction === 'rollback-script'
+        ? 'rollback_script'
+        : rawAction === 'apply-script-proposal'
+          ? 'apply_script_proposal'
+          : rawAction;
+      const body = await readJsonBody(req, DEFAULT_MAX_BODY, true);
+      return { tool: 'event_trigger_control', args: { ...body, project, action, id: seg } };
+    }
+    if (method === 'PUT') {
+      const body = await readJsonBody(req, maxBody, false);
+      return { tool: 'automation_rule_save', args: { ...body, project, id: seg } };
+    }
+    if (method === 'DELETE') {
+      const body = await readJsonBody(req, DEFAULT_MAX_BODY, true);
+      return { tool: 'event_trigger_control', args: { ...body, project, action: 'delete', id: seg } };
+    }
+    fail(405, 'method_not_allowed');
+  }
+
+  const suggestionMatch = /^\/rule-suggestions(?:\/([^/]+)(?:\/(adopt|dismiss))?)?$/.exec(tail);
+  if (suggestionMatch) {
+    const suggestionId = suggestionMatch[1] ? decodeSegment(suggestionMatch[1]!, 'suggestion_id') : undefined;
+    const action = suggestionMatch[2];
+    if (!suggestionId) {
+      if (method !== 'GET') fail(405, 'method_not_allowed');
+      const status = url.searchParams.get('status') || undefined;
+      const event_type = url.searchParams.get('event_type') || undefined;
+      return {
+        tool: 'rule_suggestions_list',
+        args: {
+          project,
+          ...(status ? { status } : {}),
+          ...(event_type ? { event_type } : {}),
+          ...(parseBoolParam(url, 'refresh') !== undefined ? { refresh: parseBoolParam(url, 'refresh') } : {}),
+          ...(parseIntParam(url, 'offset') !== undefined ? { offset: parseIntParam(url, 'offset') } : {}),
+          ...(parseIntParam(url, 'limit') !== undefined ? { limit: parseIntParam(url, 'limit') } : {}),
+        },
+      };
+    }
+    if (!action) {
+      if (method !== 'GET') fail(405, 'method_not_allowed');
+      return { tool: 'rule_suggestions_list', args: { project, id: suggestionId } };
+    }
+    if (method !== 'POST') fail(405, 'method_not_allowed');
+    const body = await readJsonBody(req, maxBody, true);
+    return {
+      tool: action === 'adopt' ? 'rule_suggestion_adopt' : 'rule_suggestion_dismiss',
+      args: { ...body, project, id: suggestionId },
+    };
+  }
+
   if (tail === '/usage') {
     if (method !== 'GET') fail(405, 'method_not_allowed');
     return {

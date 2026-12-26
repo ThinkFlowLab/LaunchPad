@@ -19,7 +19,7 @@ import { validateBoardDataPrefix } from '../public-board/data.js';
 import { projectRefusal } from '../tasks/grants.js';
 import { validateWorkflowDispatchPolicy } from '../tasks/workflow-dispatch.js';
 import { liveRoleConfiguration } from '../roles/definition.js';
-import { readPolicy } from '../projects/repo/configuration.js';
+import { lockProjectConfiguration, readPolicy } from '../projects/repo/configuration.js';
 import { oldSql } from '../db/old-sql.js';
 import { ceilingTitles, covers, lowestTier, projectCeiling, type Ceiling, type WriteTier } from '../projects/ceiling.js';
 import { autoMergePolicy } from '../github/merge-policy.js';
@@ -62,6 +62,12 @@ import {
   structuredMatchesEventEnvelope,
 } from './script-assist.js';
 import {
+  BUILTIN_RULE_BY_KEY,
+  invalidateProjectRuleSuggestions,
+  isWebhookTriggerEvent,
+  projectBuiltinRuleToPolicy,
+} from './builtin-rules.js';
+import {
   AUTOMATION_SCRIPT_SELF_HEAL_MODES,
   EVENT_TRIGGER_ACTION_MODES,
   EVENT_TRIGGER_ALLOWED_WRITES,
@@ -76,7 +82,10 @@ import {
   EVENT_TRIGGER_STATUS_STATES,
   EVENT_TRIGGER_TARGET_MODES,
   EVENT_TRIGGER_TYPES,
+  type AutomationRuleOrigin,
   type AutomationScriptSelfHealMode,
+  type BuiltinAutomationRuleKey,
+  type DispatchRuleAction,
   type EventTriggerActionMode,
   type EventTriggerAllowedWrite,
   type EventTriggerBoardDataSource,
@@ -217,13 +226,25 @@ export async function resolveEventTriggerActorTier(
   return options.callerTier ? lowestTier([baseTier, options.callerTier]) : baseTier;
 }
 
-function validateTriggerName(raw: unknown, field = 'name'): string {
+export function validateTriggerName(raw: unknown, field = 'name'): string {
   if (typeof raw !== 'string') return fail(400, 'invalid_event_trigger_name', field);
   const name = raw.trim();
   if (!name || name.length > EVENT_TRIGGER_LIMITS.max_name_length || /[\x00-\x1f\x7f]/.test(name)) {
     return fail(400, 'invalid_event_trigger_name', field);
   }
   return name;
+}
+
+export function validateRulePriority(raw: unknown, fallback: number = EVENT_TRIGGER_LIMITS.default_rule_priority, field = 'priority'): number {
+  if (raw === undefined || raw === null) return fallback;
+  const val = Number(raw);
+  if (!Number.isSafeInteger(val) || val < EVENT_TRIGGER_LIMITS.min_rule_priority || val > EVENT_TRIGGER_LIMITS.max_rule_priority) {
+    return fail(400, 'invalid_automation_rule_priority', field, {
+      min: EVENT_TRIGGER_LIMITS.min_rule_priority,
+      max: EVENT_TRIGGER_LIMITS.max_rule_priority,
+    });
+  }
+  return val;
 }
 
 function validateOptionalPattern(raw: unknown, maxLen: number, field: string, allowWildcard = true): string | undefined {
@@ -431,7 +452,7 @@ function validateFilters(event: EventTriggerType, raw: unknown): EventTriggerFil
   return out;
 }
 
-function validateGuardrails(raw: unknown): EventTriggerGuardrails {
+export function validateGuardrails(raw: unknown): EventTriggerGuardrails {
   const input: Record<string, any> = raw === undefined || raw === null ? {} : object(raw);
   for (const key of Object.keys(input)) {
     if (!['exclude_bot_dispatched', 'cooldown_ms', 'max_runs_per_day', 'concurrency', 'overlap_policy'].includes(key)) {
@@ -470,7 +491,7 @@ function validateGuardrails(raw: unknown): EventTriggerGuardrails {
   };
 }
 
-async function validateOptionalTriggerFilterScript(raw: unknown): Promise<string | null> {
+export async function validateOptionalTriggerFilterScript(raw: unknown): Promise<string | null> {
   if (raw === undefined || raw === null) return null;
   if (typeof raw !== 'string') return fail(400, 'invalid_event_trigger_filter_script', 'filter_script');
   if (!raw.trim()) return null;
@@ -488,7 +509,7 @@ async function validateOptionalTriggerFilterScript(raw: unknown): Promise<string
   return raw;
 }
 
-function validateTriggerMaxScriptErrorEscalations(raw: unknown, fallback?: number): number {
+export function validateTriggerMaxScriptErrorEscalations(raw: unknown, fallback?: number): number {
   if (raw === undefined || raw === null) {
     return fallback ?? EVENT_TRIGGER_LIMITS.default_script_error_escalations_per_day;
   }
@@ -525,7 +546,7 @@ async function validateBoardDataRuleBindings(
   return out;
 }
 
-function assertDoubleCapPermissions(
+export function assertDoubleCapPermissions(
   store: Store,
   projectId: string,
   policy: Row | undefined,
@@ -695,7 +716,7 @@ async function validateTaskConfig(
   };
 }
 
-async function validateScriptConfig(
+export async function validateScriptConfig(
   store: Store,
   actor: ActorContext,
   projectId: string,
@@ -795,7 +816,7 @@ async function validateScriptConfig(
   };
 }
 
-function validateDispatchAiConfig(raw: unknown, existing?: EventTriggerDispatchAiConfig): EventTriggerDispatchAiConfig {
+export function validateDispatchAiConfig(raw: unknown, existing?: EventTriggerDispatchAiConfig): EventTriggerDispatchAiConfig {
   if (raw === undefined || raw === null) return existing ? { ...existing } : {};
   const input = object(raw);
   for (const key of Object.keys(input)) {
@@ -824,7 +845,7 @@ export async function verifyTriggerExecutionScope(store: Store, projectId: strin
   if (!credential.token && !credential.private_key) return fail(403, 'event_trigger_account_credentials_revoked');
 }
 
-function captureTriggerServiceGrants(
+export function captureTriggerServiceGrants(
   store: Store,
   actor: ActorContext,
   spec: EventTriggerSpec,
@@ -941,7 +962,7 @@ export function projectEventTriggerRunRow(row: Row): EventTriggerRunRecord {
   };
 }
 
-function normalizeStoredTriggerSpec(row: Row): EventTriggerSpec {
+export function normalizeStoredTriggerSpec(row: Row): EventTriggerSpec {
   const raw = JSON.parse(String(row.spec)) as Partial<EventTriggerSpec>;
   const actionMode: EventTriggerActionMode = ACTION_MODE_SET.has(String(row.action_mode || raw.action_mode || 'task'))
     ? (String(row.action_mode || raw.action_mode || 'task') as EventTriggerActionMode)
@@ -958,6 +979,14 @@ function normalizeStoredTriggerSpec(row: Row): EventTriggerSpec {
     action_mode: actionMode,
     permissions,
   };
+}
+
+function classifyEventCategory(eventType: string): EventTriggerView['event_category'] {
+  if (eventType === 'board_data.uploaded') return 'board_data';
+  if (eventType === 'workflow_run' || eventType === 'workflow_job' || eventType === 'status' || eventType === 'check_run') return 'ci_webhook';
+  if (eventType === 'actions.run_failed') return 'actions';
+  if (eventType.startsWith('issue.') || eventType.startsWith('pull_request.') || eventType === 'review.published' || eventType === 'development.stopped') return 'issue_pr';
+  return 'other';
 }
 
 /** The view of a trigger row; `latest` is its newest run. */
@@ -978,6 +1007,19 @@ export function projectEventTriggerRow(
   const selfHealMode: AutomationScriptSelfHealMode = SELF_HEAL_MODE_SET.has(String(row.script_self_heal_mode || spec.script?.self_heal_mode || 'auto_apply'))
     ? (String(row.script_self_heal_mode || spec.script?.self_heal_mode || 'auto_apply') as AutomationScriptSelfHealMode)
     : 'auto_apply';
+  const builtinKey = row.builtin_key ? (String(row.builtin_key) as BuiltinAutomationRuleKey) : null;
+  const builtinDef = builtinKey ? BUILTIN_RULE_BY_KEY.get(builtinKey) : undefined;
+  const ruleOrigin: AutomationRuleOrigin =
+    row.rule_origin && ['custom', 'builtin', 'migrated_standing', 'suggested'].includes(String(row.rule_origin))
+      ? (String(row.rule_origin) as AutomationRuleOrigin)
+      : 'custom';
+  const priority = row.priority != null && Number.isSafeInteger(Number(row.priority))
+    ? Number(row.priority)
+    : EVENT_TRIGGER_LIMITS.default_rule_priority;
+  const stopOnMatch = row.stop_on_match === undefined || row.stop_on_match === null
+    ? (spec.stop_on_match !== false)
+    : Boolean(row.stop_on_match);
+  const dispatchAction: DispatchRuleAction | null = spec.dispatch_action ?? null;
 
   return {
     id: String(row.id),
@@ -987,6 +1029,15 @@ export function projectEventTriggerRow(
     enabled: String(row.state) === 'active' && spec.enabled !== false,
     state: String(row.state) as EventTriggerState,
     reason: row.reason ? String(row.reason) : null,
+    priority,
+    rule_origin: ruleOrigin,
+    builtin_key: builtinKey,
+    standing_rule_id: row.standing_rule_id ? String(row.standing_rule_id) : null,
+    source_suggestion_id: row.source_suggestion_id ? String(row.source_suggestion_id) : null,
+    stop_on_match: stopOnMatch,
+    policy_switch_key: builtinDef?.policy_column ?? null,
+    dispatch_action: dispatchAction,
+    event_category: classifyEventCategory(String(row.event_type || spec.event || '')),
     creator_id: String(row.creator_id),
     owner_id: String(row.owner_id),
     maintainer_id: String(row.maintainer_id),
@@ -1009,7 +1060,7 @@ export function projectEventTriggerRow(
 }
 
 /** Views of a project's trigger rows, with each one's newest run and live permission display. */
-async function eventTriggerViews(store: Store, projectId: string, rows: Row[]): Promise<EventTriggerView[]> {
+export async function eventTriggerViews(store: Store, projectId: string, rows: Row[]): Promise<EventTriggerView[]> {
   if (!rows.length) return [];
   const [latestRows, policy] = await Promise.all([
     oldSql(store.pg).all(
@@ -1027,7 +1078,7 @@ async function eventTriggerViews(store: Store, projectId: string, rows: Row[]): 
   return rows.map(row => projectEventTriggerRow(row, latest.get(String(row.id)), policyContext));
 }
 
-const readTrigger = (store: Store, projectId: string, id: string) =>
+export const readTrigger = (store: Store, projectId: string, id: string) =>
   oldSql(store.pg).get('SELECT * FROM project_event_triggers WHERE id=? AND project_id=?', id, projectId);
 
 function parseJsonStringArray(raw: unknown): string[] | null {
@@ -1125,7 +1176,7 @@ export async function computeEventTriggerWebhookPreflight(
 export async function listEventTriggers(
   store: Store,
   projectId: string,
-  options: { offset?: number; limit?: number; includeDeleted?: boolean } = {},
+  options: { offset?: number; limit?: number; includeDeleted?: boolean; includeAll?: boolean } = {},
 ): Promise<{
   triggers: EventTriggerView[];
   total: number;
@@ -1139,12 +1190,15 @@ export async function listEventTriggers(
     ? Math.min(options.limit, 100)
     : 50;
   const stateClause = options.includeDeleted ? '' : "AND state<>'deleted'";
+  const scopeClause = options.includeAll
+    ? ''
+    : "AND event_type IN ('workflow_run','workflow_job','status','check_run','board_data.uploaded')";
   const db = oldSql(store.pg);
   const total = Number(
-    (await db.get(`SELECT COUNT(*) AS count FROM project_event_triggers WHERE project_id=? ${stateClause}`, projectId))?.count ?? 0,
+    (await db.get(`SELECT COUNT(*) AS count FROM project_event_triggers WHERE project_id=? ${stateClause} ${scopeClause}`, projectId))?.count ?? 0,
   );
   const rows = await db.all(
-    `SELECT * FROM project_event_triggers WHERE project_id=? ${stateClause} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
+    `SELECT * FROM project_event_triggers WHERE project_id=? ${stateClause} ${scopeClause} ORDER BY priority ASC, created_at DESC, id DESC LIMIT ? OFFSET ?`,
     projectId,
     limit,
     offset,
@@ -1201,7 +1255,10 @@ export async function saveEventTrigger(
   if (rawId && !existing) fail(404, 'event_trigger_not_found');
   const checkLimit = async () => {
     const count = Number(
-      (await oldSql(store.pg).get("SELECT COUNT(*) AS count FROM project_event_triggers WHERE project_id=? AND state<>'deleted'", projectId))?.count ?? 0,
+      (await oldSql(store.pg).get(
+        "SELECT COUNT(*) AS count FROM project_event_triggers WHERE project_id=? AND state<>'deleted' AND event_type IN ('workflow_run','workflow_job','status','check_run','board_data.uploaded')",
+        projectId,
+      ))?.count ?? 0,
     );
     if (count >= EVENT_TRIGGER_LIMITS.max_triggers_per_repo) {
       fail(400, 'event_trigger_limit_reached', undefined, { max: EVENT_TRIGGER_LIMITS.max_triggers_per_repo });
@@ -1225,6 +1282,15 @@ export async function saveEventTrigger(
   }
   const event = eventRaw as EventTriggerType;
   const enabled = rawSpec.enabled !== undefined ? Boolean(rawSpec.enabled) : existingSpec?.enabled ?? true;
+  const priority = validateRulePriority(
+    rawSpec.priority,
+    existing?.priority != null ? Number(existing.priority) : EVENT_TRIGGER_LIMITS.default_rule_priority,
+  );
+  const stopOnMatch = rawSpec.stop_on_match !== undefined
+    ? Boolean(rawSpec.stop_on_match)
+    : existing?.stop_on_match !== undefined && existing?.stop_on_match !== null
+      ? Boolean(existing.stop_on_match)
+      : true;
 
   const actionModeRaw = rawSpec.action_mode !== undefined
     ? String(rawSpec.action_mode).trim().toLowerCase()
@@ -1341,6 +1407,8 @@ export async function saveEventTrigger(
     event,
     action_mode: actionMode,
     permissions,
+    priority,
+    stop_on_match: stopOnMatch,
     actor_id: actorId,
     owner_id: ownerId,
     maintainer_id: maintainerId,
@@ -1399,6 +1467,8 @@ export async function saveEventTrigger(
                 github_write_tier=?,
                 script_revision=?,
                 script_self_heal_mode=?,
+                priority=?,
+                stop_on_match=?,
                 maintainer_id=?,
                 grant_snapshot=?,
                 approver_id=?,
@@ -1415,6 +1485,8 @@ export async function saveEventTrigger(
         permissions.github_write_tier,
         nextScriptRevision,
         nextSelfHealMode,
+        priority,
+        stopOnMatch ? 1 : 0,
         maintainerId,
         JSON.stringify(grant),
         grant.approver_id,
@@ -1430,9 +1502,10 @@ export async function saveEventTrigger(
       await db.run(
         `INSERT INTO project_event_triggers
           (id, tenant_id, project_id, name, event_type, action_mode, github_write_tier, script_revision, script_self_heal_mode,
+           priority, rule_origin, stop_on_match,
            creator_id, owner_id, maintainer_id, actor_id, approver_id, authorization_revision, grant_snapshot, spec,
            revision, state, reason, last_triggered_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, NULL, NULL, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'custom', ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, NULL, NULL, ?, ?)`,
         id,
         tenant,
         projectId,
@@ -1442,6 +1515,8 @@ export async function saveEventTrigger(
         permissions.github_write_tier,
         nextScriptRevision,
         nextSelfHealMode,
+        priority,
+        stopOnMatch ? 1 : 0,
         actor.principal_id,
         ownerId,
         maintainerId,
@@ -1473,6 +1548,8 @@ export async function saveEventTrigger(
       });
     }
 
+    await invalidateProjectRuleSuggestions(store, projectId, 'automation_rule_saved', { sql, nowMs });
+
     const row = (await readTrigger(store, projectId, id))!;
     const preflight = await computeEventTriggerWebhookPreflight(store, projectId, enabled ? [event] : []);
     return { trigger: (await eventTriggerViews(store, projectId, [row]))[0]!, preflight };
@@ -1488,24 +1565,47 @@ export async function controlEventTrigger(
   revision: number | undefined,
   clock: () => number = Date.now,
 ): Promise<{ trigger: EventTriggerView; preflight: EventTriggerWebhookPreflight }> {
-  authorize(actor, 'schedules.manage', { project_id: projectId });
-  authorize(actor, 'config.write', { project_id: projectId });
+  // Require at least schedules.manage or config.write before touching the database to prevent rule-ID probing,
+  // then enforce the exact capability for the rule's category (schedules.manage for legacy webhook triggers,
+  // config.write for dispatch/built-in rules).
+  let hasScheduleManage = false;
+  let hasConfigWrite = false;
+  try { authorize(actor, 'schedules.manage', { project_id: projectId }); hasScheduleManage = true; } catch { /* check config.write */ }
+  try { authorize(actor, 'config.write', { project_id: projectId }); hasConfigWrite = true; } catch { /* check schedules.manage */ }
+  if (!hasScheduleManage && !hasConfigWrite) {
+    authorize(actor, 'schedules.manage', { project_id: projectId });
+  }
 
   const row = await readTrigger(store, projectId, id);
   if (!row) return fail(404, 'event_trigger_not_found');
+  if (isWebhookTriggerEvent(String(row.event_type))) {
+    authorize(actor, 'schedules.manage', { project_id: projectId });
+  } else {
+    authorize(actor, 'config.write', { project_id: projectId });
+  }
+  if (action === 'delete' && String(row.rule_origin || '') === 'builtin') {
+    fail(400, 'builtin_rule_cannot_be_deleted', 'id', {
+      message: '内置预置规则不可删除，请使用暂停（pause）停用。',
+    });
+  }
   if (row.state === 'deleted' || (revision !== undefined && Number(row.revision) !== Number(revision))) {
     fail(409, 'event_trigger_revision_conflict');
   }
   const spec = normalizeStoredTriggerSpec(row);
   const nextState: EventTriggerState = action === 'delete' ? 'deleted' : action === 'resume' ? 'active' : 'paused';
-  if (nextState === 'active') {
+  if (nextState === 'active' && String(row.actor_id || '') !== 'system') {
     await verifyTriggerExecutionActor(store, row, spec);
   }
   spec.enabled = nextState === 'active';
+  if (nextState === 'active' && spec.standing_bypass === true) {
+    spec.standing_bypass = false;
+  }
   return store.pg.transaction(async sql => {
-    const [current] = await sql`SELECT state, revision FROM project_event_triggers WHERE id=${id} AND project_id=${projectId} FOR UPDATE`;
+    // Acquire project-config lock BEFORE FOR UPDATE on project_event_triggers to keep lock order identical to updatePolicy.
+    await lockProjectConfiguration(sql, projectId);
+    const [current] = await sql`SELECT state, revision, builtin_key FROM project_event_triggers WHERE id=${id} AND project_id=${projectId} FOR UPDATE`;
     if (!current || current.state === 'deleted' || Number(current.revision) !== Number(row.revision)) {
-      fail(409, 'event_trigger_revision_conflict');
+      return fail(409, 'event_trigger_revision_conflict');
     }
     const nowMs = clock();
     await oldSql(store.pg).run(
@@ -1523,12 +1623,22 @@ export async function controlEventTrigger(
       id,
       projectId,
     );
+    if (current.builtin_key && (action === 'pause' || action === 'resume')) {
+      await projectBuiltinRuleToPolicy(
+        store,
+        sql,
+        projectId,
+        String(current.builtin_key) as BuiltinAutomationRuleKey,
+        action === 'resume',
+      );
+    }
+    await invalidateProjectRuleSuggestions(store, projectId, `automation_rule_${action}`, { sql, nowMs });
     store.audit(actor.principal_id, `event_trigger.${action}`, `${id}:${spec.event}:${spec.name}`, projectId);
     const updated = (await readTrigger(store, projectId, id))!;
     const preflight = await computeEventTriggerWebhookPreflight(
       store,
       projectId,
-      action === 'resume' ? [spec.event] : undefined,
+      action === 'resume' && isWebhookTriggerEvent(String(spec.event)) ? [spec.event as EventTriggerType] : undefined,
     );
     return { trigger: (await eventTriggerViews(store, projectId, [updated]))[0]!, preflight };
   });

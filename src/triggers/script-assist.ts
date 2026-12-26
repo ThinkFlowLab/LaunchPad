@@ -24,8 +24,11 @@ import { taskInput } from '../storage/payloads.js';
 import { readRepository } from '../tasks/repo/reads.js';
 import { readTask } from '../tasks/repo/tasks.js';
 import { createAutomationScriptHostHandlers } from './script-host.js';
+import { isWebhookTriggerEvent } from './builtin-rules.js';
+import { buildDispatchRuleEnvelope, matchesDispatchRuleFilters } from './dispatch-envelope.js';
 import {
   EVENT_TRIGGER_LIMITS,
+  type AutomationRuleEventType,
   type AutomationScriptRevisionRecord,
   type AutomationScriptRevisionSource,
   type AutomationScriptRevisionStatus,
@@ -242,21 +245,56 @@ export function structuredMatchesEventEnvelope(
   return true;
 }
 
-/** Loads up to `limit` historical canonical events from the last 7 days for a project & trigger event type. */
+/** Loads up to `limit` historical canonical events from the last 7 days for a project & automation rule event type. */
 export async function loadRecentTriggerSampleEnvelopes(
   store: Store,
   projectId: string,
-  event: EventTriggerType,
+  event: AutomationRuleEventType,
   filters: EventTriggerFilters,
   nowMs: number,
   limit = 20,
 ): Promise<Array<{ envelope: CanonicalEventEnvelope; created_at: number }>> {
-  const canonicalType = resolveCanonicalEventType(event);
-  if (!canonicalType) return [];
   const sinceMs = nowMs - 7 * 86_400_000;
   const repository = String(store.directory.project(projectId)?.full_name ?? projectId);
   const matched: Array<{ envelope: CanonicalEventEnvelope; created_at: number }> = [];
   const seenDedup = new Set<string>();
+
+  if (!isWebhookTriggerEvent(event)) {
+    const sinceIso = new Date(sinceMs).toISOString();
+    const dispatchRows = await store.pg.sql`
+      SELECT id, type, object_type, object_number, delivery_id, facts, created_at
+        FROM dispatch_events
+       WHERE repository_id = ${projectId}
+         AND type = ${event}
+         AND created_at >= ${sinceIso}
+       ORDER BY created_at DESC, seq DESC
+       LIMIT 200
+    `;
+    for (const row of dispatchRows) {
+      if (matched.length >= limit) break;
+      const dedupKey = `dispatch:${String(row.id)}`;
+      if (seenDedup.has(dedupKey)) continue;
+      let facts: Record<string, unknown> = {};
+      try { facts = JSON.parse(String(row.facts || '{}')) as Record<string, unknown>; } catch { continue; }
+      if (!matchesDispatchRuleFilters(filters, event, facts)) continue;
+      const parsedMs = Date.parse(String(row.created_at || ''));
+      const createdMs = Number.isFinite(parsedMs) ? parsedMs : nowMs;
+      const env = buildDispatchRuleEnvelope(store, {
+        projectId,
+        repository,
+        eventType: event,
+        dispatchEventId: String(row.id),
+        facts,
+        occurredAtMs: createdMs,
+      });
+      seenDedup.add(dedupKey);
+      matched.push({ envelope: env, created_at: createdMs });
+    }
+    return matched;
+  }
+
+  const canonicalType = resolveCanonicalEventType(event);
+  if (!canonicalType) return [];
 
   const feedRows = await store.pg.sql`
     SELECT project_id, event_type, dedup_key, payload, created_at

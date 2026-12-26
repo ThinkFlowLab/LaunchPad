@@ -18,7 +18,7 @@ import {
   type DispatchContext,
   resumeDispatchHandoffs,
 } from './store.js';
-import { readStandingRules, ruleDecision } from './rules.js';
+import { evaluateUnifiedDispatchRules } from '../triggers/automation-rules.js';
 import { managerDecision } from './manager.js';
 import { isEmptyApprovedPullRequestReview } from '../review/blocking-state.js';
 import { safeShutdown } from '../maintenance/safe-shutdown.js';
@@ -121,11 +121,29 @@ export class Dispatcher {
       const defaultTarget = event.object_type && event.object_number
         ? { type: event.object_type === 'pr' ? 'pr' as const : 'issue' as const, number: Number(event.object_number) }
         : null;
+      const dispatchAiHolder: {
+        current: { rule_id: string; rule_name: string; instruction: string | null; reason: string } | null;
+      } = { current: null };
       const ruled = !answering && hasWork
-        ? await ruleDecision(this.store, context, async (role, writes) => !await genericRefusal(this.store, context, role, writes, defaultTarget),
-          await readStandingRules(this.store, String(event.repository_id)))
+        ? await evaluateUnifiedDispatchRules(
+            this.store,
+            context,
+            async (role, writes, githubWriteTier) => !await genericRefusal(this.store, context, role, writes, defaultTarget, githubWriteTier),
+            { onDispatchAi: ctx => { dispatchAiHolder.current = ctx; } },
+          )
         : null;
-      const staleUnblockedEmptyApproval = !answering && !ruled
+      const matchedDispatchAi = dispatchAiHolder.current;
+      const decisionContext = matchedDispatchAi
+        ? {
+            ...context,
+            facts: {
+              ...context.facts,
+              automation_rule: matchedDispatchAi,
+              ...(matchedDispatchAi.instruction ? { instruction: matchedDispatchAi.instruction } : {}),
+            },
+          }
+        : context;
+      const staleUnblockedEmptyApproval = !answering && !ruled && !matchedDispatchAi
         && isEmptyApprovedPullRequestReview(event, context.facts as Record<string, any>)
         && !(context.facts as any)?.bot_review_blocking?.blocking;
       const decision: Decision = ruled
@@ -137,7 +155,7 @@ export class Dispatcher {
               reason: '当前 head 的 Bot 阻塞评审已解除，无需再因空正文 APPROVED 触发复检。',
             }
           : (answering || (context.options.length || context.continuations.length)
-              ? await this.decide(this.store, context)
+              ? await this.decide(this.store, decisionContext)
               : {
                   decision: 'ignore',
                   option_ids: [],
@@ -151,6 +169,15 @@ export class Dispatcher {
         seen: decision.seen ?? context.continuations.map(option => option.id),
         configuration_seen: context.configuration && { manager: context.configuration.manager.revision, roles: context.configuration.roles.revision },
       }, lease);
+      const linkedTaskId = applied.created[0] ?? applied.continued[0] ?? null;
+      if (ruled && linkedTaskId) {
+        await this.store.pg.sql`
+          UPDATE project_event_trigger_runs
+             SET task_id = ${linkedTaskId}
+           WHERE dispatch_event_id = ${String(event.id)}
+             AND task_id IS NULL
+        `.catch(() => {});
+      }
       if (applied.created.length || applied.continued.length) this.onApplied();
     } catch (error) {
       if (error instanceof InvalidDecision && error.code === 'dispatch_lease_lost') return;

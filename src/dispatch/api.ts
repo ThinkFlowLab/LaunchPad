@@ -7,7 +7,7 @@ import { readPolicy } from '../projects/repo/configuration.js';
 import { oldRows } from '../tasks/repo/shape.js';
 import { retryEvent } from './worker.js';
 import { projectCeiling } from '../projects/ceiling.js';
-import { readStandingRules } from './rules.js';
+import { readUnifiedStandingRules } from '../triggers/builtin-rules.js';
 import { taskDispatch } from './store.js';
 import { dispatchList, dispatchDetail } from './view.js';
 import { dispatchSuccessRate } from './success-rate.js';
@@ -39,7 +39,7 @@ export async function managerView(store: Store, rules: RuleService, repositoryId
       updated_by: prompt.actor,
       source: prompt.source,
     },
-    standing_rules: await readStandingRules(store, repositoryId),
+    standing_rules: await readUnifiedStandingRules(store, repositoryId),
     events: eventFilters(store, repositoryId, policy),
     rules: { sha: view.sha, updated_at: view.updated_at, needs_refresh: view.needs_refresh, development_label: view.development_label, review_label: view.review_label },
     migration: migration ? { migrated_at: migration.migrated_at, report: json(migration.report, {}) } : null,

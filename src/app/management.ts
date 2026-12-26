@@ -6,6 +6,7 @@ import type { TransactionSql } from '../db/database.js';
 import { grantDelegations, identityChanged, removeDelegations } from '../identity/records.js';
 import { assertNotLastSuperAdmin, createUser, deleteUser, setUserActive, usersChanged } from '../identity/users.js';
 import { syncEventFilters } from '../dispatch/settings.js';
+import { syncPolicySwitchesToBuiltinRules } from '../triggers/builtin-rules.js';
 import { activityOf, projectActivity } from './project-activity.js';
 import { oldShape } from '../db/old-sql.js';
 import { oldRows } from '../tasks/repo/shape.js';
@@ -503,6 +504,10 @@ export async function updatePolicy(store:Store,user:Actor,id:string,body:Json):P
         await setCeiling(store, id, ceiling, user.id);
         if (body.delivery_gates !== undefined) await setDeliveryGates(store, id, body.delivery_gates, user.id);
         await syncEventFilters(store, id, body);
+        const refreshedPolicy = await readPolicy(store, id);
+        if (refreshedPolicy) {
+          await syncPolicySwitchesToBuiltinRules(store, sql, id, refreshedPolicy, Date.now(), Object.keys(body));
+        }
         if (grant) await grantPolicyModel(store, id, String(model));
         // The labels live in PostgreSQL (project_labels) and commit with the policy.
         if (Object.keys(labels).length) await saveLabels(store, id, labels);

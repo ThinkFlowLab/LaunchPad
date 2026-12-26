@@ -48,7 +48,7 @@ flowchart TD
 - Classification labels are part of reporting: choose only labels that already exist in the repository, never create, rename or invent one, and do not replace an axis a person set.
 - Without such a request, a duplicate or stale Issue gets a comment with the reason and links, not a state change.
 - Merging follows the project's auto-merge policy in the fixed tool rules: where it lets you merge a pull request, merge through `github_write` only when the repository's own rules for it are met (required checks, approvals, labels, contributing rules); where it needs a maintainer's request, pass and cite it; otherwise leave merging to people.
-- Use `register_rule` for routine non-development responses defined by project instructions (`writes` + optional `role` hint, via Manager team). A standing rule never starts development.
+- Non-development automation rules are configured by admins or adopted from offline suggestions, never written during event dispatch. A standing rule never starts development.
 
 ## 3. Issue and PR review（Issue/PR 检视）
 

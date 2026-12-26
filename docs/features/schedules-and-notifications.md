@@ -86,16 +86,17 @@ launchpad 区分 **项目定时任务**、**飞书会话定时任务** 与 **事
 - **聚合、静默时段与预测**：支持配置聚合窗口（合并短时间内的同 `incident` 事件并自动通过 `parent_id` 串联故障恢复通知）、IANA 时区、静默时段与策略（`defer` 顺延或 `drop` 丢弃），并提供「假设此刻收到事件」的预计发送时间预览与近 7 天历史事件零 LLM 成本试跑。
 - **发送记录与人工补发**：页面独立展示触发记录、通知发送明细与审计；直发模式在网络波动时自动退避重试，结果不确定的项标记为 `unknown` 停止自动重发，供人工核对后再决定是否沿用原幂等键显式补发；存量旧版通知订阅在升级启动时自动无损迁移为 `direct_template` 模式，保留原有 ID、版本、游标与历史记录。
 
-## 5. 项目事件触发（AI 任务与确定性脚本）
+## 5. 统一项目自动化规则引擎、离线建议与统一运行台账
 
-在项目的「定时与通知」（`#/projects/<id>/schedules`）的「事件触发」页签（或经管理助手、飞书群聊助手与 Agent API v1 `event_trigger_*` 工具），项目管理员可配置事件驱动的自动化规则，按需路由至零 LLM 确定性脚本、确定性 AI 任务、对象 Manager 分派或静默忽略：
+在项目的「定时与通知」（`#/projects/<id>/schedules`）的「事件触发」页签（过渡兼容入口），以及管理助手、授权飞书群聊助手与 Agent API v1（`automation_rules_*`、`rule_suggestion_*` 与兼容 `event_trigger_*` 工具），项目管理员可统一管理覆盖 **23 类事件**（5 类 Webhook/CI/看板事件 + 18 类 Issue/PR/Actions 业务事件）的自动化规则，按显式优先级单次匹配去重并路由至零 LLM 确定性脚本、确定性 AI 任务、对象 Manager 分派或静默忽略：
 
+- **统一收编与单次匹配去重**：原 `standing_rules`、项目策略开关（`review_issues`、`review_pull_requests`、`review_pr_updates`、`review_issue_updates`、`review_pr_discussion`、`actions_failures_enabled`）与 `project_event_triggers` 收编至同一优先级规则表，按 `priority ASC` 顺序单次匹配结算（命中首个结算出口后停止继续匹配，彻底消除同一 `workflow_run` 等 Webhook 同时扇出至多条触发器与 `ActionsFailures` 的重复处理）；6 条预置内置规则可随时启停但不可删除，并与项目策略开关双向同步。
 - **支持事件源**：
-  - `workflow_run`（`completed`）：按 workflow 文件名/名称、分支通配符（如 `bench-*`）、结论集合（如 `["success", "failure"]`）与触发事件过滤。
-  - `workflow_job`（`completed`）：按 workflow（支持 `.github/workflows/*.yml`、文件名或工作流名称）、job 名称、分支通配符与结论过滤。由于 GitHub 真实 `workflow_job` Webhook 载荷不含 `workflow.path`，控制面会在 `workflow_run` 到达时自动缓存 `run_id -> workflow_path` 映射并结合派发台账与工作流名称做零 API 自动回填，确保配置 `.github/workflows/*.yml` 的 `workflow_job` 规则与 `subscribe_event` 均可直接命中。
-  - `status`（Commit Status）：按状态上下文 `context`（支持通配符，如 `Gate / Merge`）、状态集合 `states`（`pending` / `success` / `failure` / `error`）与分支通配符 `branch` 过滤，适合对接外部 CI/门禁系统发出的 Commit Status。
-  - `check_run`（`completed`）：按检查项名称 `check_name`（支持通配符）、结论集合 `conclusions` 与分支通配符 `branch` 过滤。
-  - `board_data.uploaded`：在 GitHub Actions OIDC 或 AI 任务向 `$BOARD_DATA_DIR` 成功写入文件后按路径前缀、规则 ID 与来源（`oidc` / `task`）触发（自动拦截同规则自递归）。
+  - **CI / Webhook / 看板类（5 类）**：`workflow_run`（`completed`）、`workflow_job`（`completed`，含 5 级 `workflow_path` 零 API 回填）、`status`（Commit Status）、`check_run`（`completed`）与 `board_data.uploaded`（反自递归）。
+  - **业务分派与 Actions 失败类（18 类）**：覆盖 `issue.opened`、`issue.updated`、`issue.mention`、`issue.labeled`、`issue.linked_pull_request`、`pull_request.opened`、`pull_request.synchronize`、`pull_request.updated`、`pull_request.mention`、`pull_request.labeled`、`pull_request.checks_failed`、`pull_request.conflicted`、`pull_request.patrol`、`review.published`、`development.stopped`、`release.manual`、`actions.run_failed` 与 `schedule.due`；支持按 `labels_any`、`labels_none`、`actor`、分支/工作流通配符与可选 QuickJS `filter_script` 过滤。
+- **0 LLM 离线规则建议与统一运行审计台账**：
+  - 后台纯 SQL 作业持续分析近 14 天（受项目 `trajectory_days` 约束时自动按可用窗口计算并标注 `window_days`）非开发 AI 分派历史，命中 ≥ 10 次且同决策一致性 ≥ 98% 时生成待采纳规则建议；管理员可通过 `list_rule_suggestions` / `get_rule_suggestion` 查看样本与节省估算，微调过滤条件、脚本或权限后经 `rule_suggestion.adopt`（强制双重封顶 + 7 天干跑校验 + 防重复采纳）转正，或 `rule_suggestion.dismiss` 进入 7 天冷却窗口；规则或策略变更时自动失效过期建议。
+  - `list_automation_runs`（与 REST `GET /api/agent/v1/projects/:project/automation-rules/runs`）提供统一规则运行审计台账，将规则命中、跳过、确定性脚本执行、失败直转兜底与 AI 分派合并呈现且不重复计数。
 - **Webhook 订阅前置体检（Preflight）**：对于 GitHub App 安装的仓库，`list_event_triggers`、`event_trigger.save`、`event_trigger.resume` 与控制台「事件触发」页面会自动校验安装档案是否已订阅 `workflow_job` / `workflow_run` / `status` / `check_run` Webhook 事件；若启用了对应事件触发器（或在新建/编辑表单中选中该事件）而 GitHub App 尚未勾选对应回调事件，页面与接口回执会显式提示 `*_webhook_missing` 并指引前往 GitHub App 开启订阅并同步安装档案。
 - **四种执行出口（`action_mode`）**：
   - `script`（**确定性脚本 · 0 LLM 成本**）：在无权隔离的 QuickJS WASM 沙箱中执行 `async function run(event, ctx)`，支持受控异步宿主 SDK（`ctx.helpers`、`ctx.github.read`、`ctx.github.write`、`ctx.workflow.dispatch`、`ctx.board.write`、`ctx.log`、`ctx.rule`），返回 `done` / `skip` / `escalate`。适用于 PR 门禁绿灯锁 `sha` 自动合入、状态打标、数据归档等高频确定性场景，成功路径零大模型调用、零任务开销；单次执行硬限额为源码 ≤ 32 KiB、内存 ≤ 16 MiB、纯 JS CPU ≤ 500 ms、墙上时间 ≤ 30 s、最多 20 次读与 5 次写，彻底禁用 `fetch`/`fs`/`process`/`setTimeout`/`eval`/`Function`/`import()`。控制台、管理助手与 Agent API 均提供单一事实源 SDK 契约文档（`describe_automation_script_sdk` / `GET /api/events/automation-script-sdk`）与近 7 天零写入试跑（`preview_event_trigger_script`，列出每条事件的 `planned_writes` 而不发任何写请求）。

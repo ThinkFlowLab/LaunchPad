@@ -72,6 +72,13 @@ import {
   executeEventTriggerManagementCommand,
   runEventTriggerManagementQuery,
 } from '../triggers/service.js';
+import {
+  UNIFIED_AUTOMATION_COMMAND_SET,
+  UNIFIED_AUTOMATION_QUERY_SET,
+  executeUnifiedAutomationManagementCommand,
+  runUnifiedAutomationManagementQuery,
+} from '../triggers/management.js';
+import { isDispatchAutomationEvent } from '../triggers/builtin-rules.js';
 import type { ActionsScheduleGuard } from '../actions/schedule-guard.js';
 import {
   ACTIONS_SCHEDULE_GUARD_MANAGEMENT_COMMAND_SET,
@@ -535,7 +542,15 @@ export class ManagementService {
       }
       if(!target.project_id||target.project_id==='platform')fail(400,'project_target_required');
       await this.scope(actor,target.project_id,'tasks.read');
+      if(operation==='preview_event_trigger_script'&&typeof args.event==='string'&&isDispatchAutomationEvent(args.event.trim())){
+        return traceClean(await runUnifiedAutomationManagementQuery(this.store,actor,operation,target.project_id,args,await this.revision({project_id:target.project_id})));
+      }
       return traceClean(await runEventTriggerManagementQuery(this.store,actor,operation,target.project_id,args,await this.revision({project_id:target.project_id})));
+    }
+    if(UNIFIED_AUTOMATION_QUERY_SET.has(operation)){
+      if(!target.project_id||target.project_id==='platform')fail(400,'project_target_required');
+      await this.scope(actor,target.project_id,'tasks.read');
+      return traceClean(await runUnifiedAutomationManagementQuery(this.store,actor,operation,target.project_id,args,await this.revision({project_id:target.project_id})));
     }
     if(ACTIONS_SCHEDULE_GUARD_MANAGEMENT_QUERY_SET.has(operation)){
       if(!target.project_id||target.project_id==='platform')fail(400,'project_target_required');
@@ -767,13 +782,13 @@ export class ManagementService {
         }catch(error){
           await this.finish(id,'failed',repoRedactor.clean({error:error instanceof HttpError||error instanceof TaskError?error.code:'management_tool_failed',http_status:error instanceof HttpError?error.status:503,...(error instanceof HttpError&&error.field?{field:error.field}:{}),...(error instanceof HttpError&&error.detail?{detail:error.detail}:{})}) as Json);
         }
-      }else if(EVENT_TRIGGER_MANAGEMENT_COMMAND_SET.has(command.operation)){
+      }else if(EVENT_TRIGGER_MANAGEMENT_COMMAND_SET.has(command.operation)||UNIFIED_AUTOMATION_COMMAND_SET.has(command.operation)){
         await this.expectCurrent(command,checked);
         await this.executing(id);
         const repoRedactor=configuredRedactor(this.store,command.target.project_id);
         try{
           let callerTier: WriteTier | null = null;
-          if(command.operation==='event_trigger.save'&&command.source_conversation){
+          if((command.operation==='event_trigger.save'||command.operation==='automation_rule.save'||command.operation==='rule_suggestion.adopt')&&command.source_conversation){
             const [conv]=await this.store.pg.sql`SELECT 1 FROM management_conversations WHERE id=${command.source_conversation} LIMIT 1`;
             if(conv){
               const role=serviceRole(this.store,managementAssistant);
@@ -782,14 +797,23 @@ export class ManagementService {
               }
             }
           }
-          const result=await executeEventTriggerManagementCommand(
-            this.store,
-            actor,
-            command.operation,
-            command.target.project_id,
-            command.arguments,
-            { callerTier },
-          );
+          const result=UNIFIED_AUTOMATION_COMMAND_SET.has(command.operation)
+            ? await executeUnifiedAutomationManagementCommand(
+                this.store,
+                actor,
+                command.operation,
+                command.target.project_id,
+                command.arguments,
+                { callerTier, githubUrl: this.githubUrl },
+              )
+            : await executeEventTriggerManagementCommand(
+                this.store,
+                actor,
+                command.operation,
+                command.target.project_id,
+                command.arguments,
+                { callerTier },
+              );
           await this.finish(id,'succeeded',repoRedactor.clean(result) as Json);
         }catch(error){
           await this.finish(id,'failed',repoRedactor.clean({error:error instanceof HttpError||error instanceof TaskError?error.code:'management_tool_failed',http_status:error instanceof HttpError?error.status:503,...(error instanceof HttpError&&error.field?{field:error.field}:{}),...(error instanceof HttpError&&error.detail?{detail:error.detail}:{})}) as Json);

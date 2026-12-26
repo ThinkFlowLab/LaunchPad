@@ -845,6 +845,102 @@ export class AgentApiService {
         );
       }
 
+      case 'automation_rules_list': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        const view = typeof args.view === 'string' ? args.view : 'rules';
+        const op = view === 'runs' ? 'list_automation_runs' : 'list_automation_rules';
+        return this.management.query(auth.actor, {
+          operation: op,
+          target: { project_id: projectId },
+          arguments: {
+            ...(args.rule_id !== undefined ? { rule_id: args.rule_id } : {}),
+            ...(args.event_type !== undefined ? { event_type: args.event_type } : {}),
+            ...(args.rule_origin !== undefined ? { rule_origin: args.rule_origin } : {}),
+            ...(args.action_mode !== undefined ? { action_mode: args.action_mode } : {}),
+            ...(args.source_kind !== undefined ? { source_kind: args.source_kind } : {}),
+            ...(args.outcome_category !== undefined ? { outcome_category: args.outcome_category } : {}),
+            ...(args.status !== undefined ? { status: args.status } : {}),
+            ...(args.from_ms !== undefined ? { from_ms: args.from_ms } : {}),
+            ...(args.until_ms !== undefined ? { until_ms: args.until_ms } : {}),
+            ...(args.offset !== undefined ? { offset: args.offset } : {}),
+            ...(args.limit !== undefined ? { limit: args.limit } : {}),
+          },
+        });
+      }
+
+      case 'automation_rule_save': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        const { project: _p, expected_revision: rev, idempotency_key: _k, ...cmdArgs } = args;
+        return this.submitCommand(
+          auth,
+          'automation_rule.save',
+          { project_id: projectId },
+          cmdArgs,
+          { expectedRevision: typeof rev === 'string' ? rev : undefined, idempotencyKey },
+        );
+      }
+
+      case 'automation_rule_reorder': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        return this.submitCommand(
+          auth,
+          'automation_rule.reorder',
+          { project_id: projectId },
+          { priorities: args.priorities },
+          { expectedRevision: typeof args.expected_revision === 'string' ? args.expected_revision : undefined, idempotencyKey },
+        );
+      }
+
+      case 'rule_suggestions_list': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        if (typeof args.id === 'string' && args.id.trim()) {
+          return this.management.query(auth.actor, {
+            operation: 'get_rule_suggestion',
+            target: { project_id: projectId },
+            arguments: { id: args.id.trim() },
+          });
+        }
+        return this.management.query(auth.actor, {
+          operation: 'list_rule_suggestions',
+          target: { project_id: projectId },
+          arguments: {
+            ...(args.status !== undefined ? { status: args.status } : {}),
+            ...(args.event_type !== undefined ? { event_type: args.event_type } : {}),
+            ...(args.refresh !== undefined ? { refresh: args.refresh } : {}),
+            ...(args.offset !== undefined ? { offset: args.offset } : {}),
+            ...(args.limit !== undefined ? { limit: args.limit } : {}),
+          },
+        });
+      }
+
+      case 'rule_suggestion_adopt': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        return this.submitCommand(
+          auth,
+          'rule_suggestion.adopt',
+          { project_id: projectId },
+          {
+            id: args.id,
+            ...(args.overrides !== undefined ? { overrides: args.overrides } : {}),
+          },
+          { expectedRevision: typeof args.expected_revision === 'string' ? args.expected_revision : undefined, idempotencyKey },
+        );
+      }
+
+      case 'rule_suggestion_dismiss': {
+        const projectId = this.resolveProjectId(auth, args.project);
+        return this.submitCommand(
+          auth,
+          'rule_suggestion.dismiss',
+          { project_id: projectId },
+          {
+            id: args.id,
+            ...(args.reason !== undefined ? { reason: args.reason } : {}),
+          },
+          { expectedRevision: typeof args.expected_revision === 'string' ? args.expected_revision : undefined, idempotencyKey },
+        );
+      }
+
       case 'events_subscriptions_list':
         return this.personalEvents.listSubscriptions(auth, args);
 

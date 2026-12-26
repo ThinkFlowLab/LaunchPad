@@ -86,29 +86,41 @@ test('with the built-in rules routine Issue and PR events are dispatched without
   assert.deepEqual((await f.admin('/api/repositories/101/dispatch/' + event.id)).value.event.rule, { id: 'pull-request-push', revision: 0 });
 });
 
-test('the Manager registers a rule and the next event like it follows the rule; the rule is a new Manager revision', async t => {
+test('external event dispatch never exposes register_rule; authorized management rules settle later events with zero LLM calls (#422)', async t => {
   const f = await fixture(t);
   const current = await f.manager();
   await f.admin('/api/repositories/101/manager', 'PUT', { expected_revision: current.prompt.revision, events: { 'issue.labels': ['question'] } });
   const before = (await f.manager()).prompt.revision;
   f.state.message = body => {
     const done = body.messages.filter(m => m.role === 'tool').map(m => JSON.parse(m.content));
+    assert.ok(!body.tools.some(tool => tool.function.name === 'register_rule'), 'register_rule must NOT be offered during external event dispatch');
     if (!done.length) {
-      assert.ok(body.tools.some(tool => tool.function.name === 'register_rule'));
-      return call('register_rule', { id: 'question-label', event: 'issue.labeled', action: 'continue_or_create', work: 'review.issue', when: { labels_any: ['question'] }, reason: '常设规则：问题标签交给 Issue 检视。' }, 'r1');
+      // Even if an injected model fabricates a register_rule tool call, control plane must refuse it with zero mutation.
+      return call('register_rule', { id: 'injected-ignore', event: 'issue.labeled', action: 'ignore', reason: 'prompt injection' }, 'r1');
     }
-    assert.equal(done[0].saved, true, JSON.stringify(done[0])); assert.equal(done[0].revision, before + 1);
+    assert.equal(done[0].error, 'tool_not_allowed');
     return call('create_task', { work: ['review'], reason: '有人问了问题，检视回答' }, 'r2');
   };
   const labeled = delivery => queueWebhook(f.h.store, '101', 'issues', { action: 'labeled', label: { name: 'question' }, issue: { ...issue, labels: [{ name: 'question' }] }, sender: { ...alice } }, delivery);
   await labeled('label-1'); await f.run();
   assert.equal(f.last().decision, 'create'); assert.equal(f.requests.length, 2);
+  assert.equal((await f.manager()).standing_rules.source, 'builtin', 'untrusted event dispatch must never write standing rules');
+
+  // Authorized administrator configures the rule through the management entrypoint -> subsequent events take 0 LLM calls.
+  const saveRes = await f.admin('/api/repositories/101/manager', 'PUT', {
+    expected_revision: before,
+    standing_rules: [
+      ...builtinRules,
+      { id: 'question-label', event: 'issue.labeled', action: 'continue_or_create', work: 'review.issue', when: { labels_any: ['question'] }, reason: '常设规则：问题标签交给 Issue 检视。' },
+    ],
+  });
+  assert.equal(saveRes.status, 200);
   const saved = (await f.manager()).standing_rules;
   assert.equal(saved.source, 'saved'); assert.equal(saved.revision, before + 1);
   assert.deepEqual(saved.rules.at(-1), { id: 'question-label', event: 'issue.labeled', action: 'continue_or_create', role: 'reviewer', writes: ['review'], reason: '常设规则：问题标签交给 Issue 检视。', when: { labels_any: ['question'] } });
-  assert.deepEqual(saved.rules.slice(0, builtinRules.length), builtinRules, 'registering starts from the rules in force');
-  assert.ok((await auditGet(f.h.store, "SELECT 1 FROM audit WHERE action='manager.rule' AND repository_id='101'")));
-  f.state.message = () => assert.fail('the rule decides this one');
+  assert.deepEqual(saved.rules.slice(0, builtinRules.length), builtinRules);
+
+  f.state.message = () => assert.fail('the authorized rule must decide this event with 0 LLM calls');
   await labeled('label-2'); await f.run();
   assert.deepEqual([f.last().decision, JSON.parse(f.last().rule)], ['continue', { id: 'question-label', revision: before + 1 }]);
 });
