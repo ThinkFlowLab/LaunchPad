@@ -118,6 +118,14 @@ export type AutoEnqueueResult = { enqueued: true; position: number | null } | { 
 
 const DECISION_REASONS = new Set<string>(['policy_unreadable', 'blocked', 'evaluation_failed', 'evaluation_unreadable', 'not_evaluated', 'auto_enqueue_not_allowed']);
 
+/**
+ * Whether a client the gate opened itself may enqueue. An installation token carries the permissions GitHub granted
+ * and is refused without pull request write; the token of a bot account declares none, so it is judged by GitHub's
+ * answer to the enqueue alone.
+ */
+export const autoEnqueueClientPermitted = (client: Pick<GitHub, 'isAppInstallation' | 'permissions'>): boolean =>
+  !client.isAppInstallation || client.permissions.pull_requests === 'write';
+
 export interface AutoEnqueueOptions {
   store: Store;
   /** The repository row; the client is opened against it. */
@@ -162,7 +170,7 @@ export async function autoEnqueueAfterEvaluation(options: AutoEnqueueOptions): P
       // The attempt happened and is logged; a row that cannot be written is not thrown.
     }
   };
-  const stop = async (reason: AutoEnqueueRefusal): Promise<AutoEnqueueResult> => {
+  const decline = async (reason: AutoEnqueueRefusal): Promise<AutoEnqueueResult> => {
     // A refusal by the gate's own decision was audited by that decision.
     if (!DECISION_REASONS.has(reason)) await record('refused', reason);
     else log({ type: 'approval_gate_auto_enqueue', repository_id: repositoryId, pr_number: prNumber, head_sha: headSha, outcome: 'refused', reason });
@@ -175,7 +183,7 @@ export async function autoEnqueueAfterEvaluation(options: AutoEnqueueOptions): P
   } catch {
     decision = { allowed: false, reason: 'evaluation_unreadable', detail: '' };
   }
-  if (!decision.allowed) return stop(decision.reason);
+  if (!decision.allowed) return decline(decision.reason);
 
   let github = options.github;
   let owned = false;
@@ -196,19 +204,19 @@ export async function autoEnqueueAfterEvaluation(options: AutoEnqueueOptions): P
       owned = true;
     }
     const client = github;
-    if (owned && client.permissions.pull_requests !== 'write') return await stop('permission_missing');
+    if (owned && !autoEnqueueClientPermitted(client)) return await decline('permission_missing');
     const pr = await client.request('GET', client.path('/pulls/' + prNumber), undefined, true);
-    if (!pr || pr.state !== 'open' || pr.merged || String(pr.head?.sha ?? '').toLowerCase() !== headSha) return await stop('pull_request_changed');
-    if (pr.draft) return await stop('draft');
-    if (await pullRequestInMergeQueue(client, prNumber)) return await stop('already_queued');
+    if (!pr || pr.state !== 'open' || pr.merged || String(pr.head?.sha ?? '').toLowerCase() !== headSha) return await decline('pull_request_changed');
+    if (pr.draft) return await decline('draft');
+    if (await pullRequestInMergeQueue(client, prNumber)) return await decline('already_queued');
     // Workflow changes are merged by people on GitHub, never automatically; an unreadable file list counts as a change.
     const files = await pullRequestChangedFiles(client, prNumber);
-    if (!files || files.length >= 3000 || touchedWorkflowFiles(files).length) return await stop('workflow_files');
+    if (!files || files.length >= 3000 || touchedWorkflowFiles(files).length) return await decline('workflow_files');
     const own = await isBotPullRequest(store, repositoryId, prNumber, pr.user ?? null, client.actorId);
     const policy = autoMergePolicy(store, repositoryId, await readPolicy(store, repositoryId) ?? {});
-    if (mergeNeedsRequest(policy, own)) return await stop('auto_merge_policy');
+    if (mergeNeedsRequest(policy, own)) return await decline('auto_merge_policy');
     const queue = await baseMergeQueueState(client, String(pr.base?.ref ?? ''));
-    if (queue.state !== 'enabled') return await stop('no_merge_queue');
+    if (queue.state !== 'enabled') return await decline('no_merge_queue');
     const entry = await enqueuePullRequest(client, String(pr.node_id), headSha);
     await record('enqueued', 'policy_allowed', { position: entry.position });
     return { enqueued: true, position: entry.position };

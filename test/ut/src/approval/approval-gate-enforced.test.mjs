@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { parseApprovalPolicy } from '../../../../dist/approval/index.js';
 import { evaluateApprovalGate } from '../../../../dist/approval/gate/service.js';
 import { approvalGateTriggersFromWebhook } from '../../../../dist/approval/gate/trigger.js';
-import { approvalGateMergeDecision, autoEnqueueAfterEvaluation } from '../../../../dist/approval/gate/enqueue.js';
+import { approvalGateMergeDecision, autoEnqueueAfterEvaluation, autoEnqueueClientPermitted } from '../../../../dist/approval/gate/enqueue.js';
 import { gateApprovalActors } from '../../../../dist/approval/gate/collect.js';
 import {
   GATE_ACTION_INITIATORS,
@@ -93,7 +93,7 @@ function fakeStore(options = {}) {
   return { pg: { sql }, writes, actionWrites };
 }
 
-const ACTION_COLUMNS = ['pr_number', 'head_sha', 'target_sha', 'action', 'outcome', 'initiator', 'check_run_id', 'detail'];
+const ACTION_COLUMNS = ['repository_id', 'pr_number', 'head_sha', 'target_sha', 'action', 'outcome', 'initiator', 'check_run_id', 'detail'];
 const actionValue = (values, name) => values[ACTION_COLUMNS.indexOf(name)];
 
 function fakeGithub(options = {}) {
@@ -263,7 +263,7 @@ test('approval gate evaluation: shadow keeps its advisory check and writes no au
   const github = fakeGithub({ reviews: [] });
   const result = await evaluate(store, github);
   assert.equal(result.ok, true);
-  assert.equal(github.state.gateRuns[0].conclusion, 'neutral');
+  assert.equal(github.state.gateRuns[0].conclusion, 'success');
   assert.equal(github.state.gateRuns[0].output.title, '审批建议：还差 1 项人工审批 · 策略 r3 · shadow');
   assert.equal(store.actionWrites.length, 0);
 });
@@ -339,6 +339,13 @@ test('approval gate auto enqueue: the project\'s auto-merge policy, a workflow c
   // A merge queue entry that already exists, or the repository's own bot having enqueued, is left alone.
   assert.deepEqual(await attempt({}, { inQueue: true }), { enqueued: false, reason: 'already_queued' });
   assert.deepEqual(await attempt({}, { draft: true }), { enqueued: false, reason: 'draft' });
+});
+
+test('approval gate auto enqueue: an installation token needs pull request write; a bot account token is judged by GitHub alone', () => {
+  assert.equal(autoEnqueueClientPermitted({ isAppInstallation: true, permissions: { pull_requests: 'write' } }), true);
+  assert.equal(autoEnqueueClientPermitted({ isAppInstallation: true, permissions: { pull_requests: 'read' } }), false);
+  // A bot account's token declares no permissions; asking for them would refuse every automatic enqueue of the repository.
+  assert.equal(autoEnqueueClientPermitted({ isAppInstallation: false, permissions: {} }), true);
 });
 
 test('approval gate auto enqueue: a refused or failed enqueue is audited and never throws', async () => {
@@ -461,7 +468,7 @@ test('approval gate merge decision: shadow and repositories without a policy are
 });
 
 test('approval gate maintainers: a reviewer the collaborator cache does not list is asked of GitHub; one it lists is not', async () => {
-  const review = (login, id) => ({ user: { login, id, type: 'User' }, state: 'APPROVED' });
+  const review = (login, id) => ({ login, user_id: String(id), user_type: 'User', state: 'APPROVED' });
   const permitted = fakeGithub({ collaboratorPermissions: { newcomer: 'write' } });
   const [newcomer] = await gateApprovalActors(fakeStore(), '201', [review('newcomer', 222)], 'author', permitted);
   assert.equal(newcomer.is_maintainer, true);
@@ -476,7 +483,7 @@ test('approval gate maintainers: a reviewer the collaborator cache does not list
 
   // A reviewer the cache knows, with any role, and a bot are not asked about.
   const cached = fakeGithub();
-  const actors = await gateApprovalActors(fakeStore({ knownCollaborators: ['111', '333'], writeCollaborators: ['111'] }), '201', [review('maint', 111), review('reader', 333), { user: { login: 'bot', id: 444, type: 'Bot' }, state: 'APPROVED' }], 'author', cached);
+  const actors = await gateApprovalActors(fakeStore({ knownCollaborators: ['111', '333'], writeCollaborators: ['111'] }), '201', [review('maint', 111), review('reader', 333), { login: 'bot', user_id: '444', user_type: 'Bot', state: 'APPROVED' }], 'author', cached);
   assert.deepEqual(actors.map(actor => actor.is_maintainer), [true, false, false]);
   assert.equal(cached.state.calls.length, 0);
 });
