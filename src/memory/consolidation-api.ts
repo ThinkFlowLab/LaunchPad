@@ -24,6 +24,7 @@ import {
   type ConsolidationScopeKind,
 } from './consolidation-storage.js';
 import { isPersonalAssistantEligible, type MemoryConsolidationService } from './consolidation-engine.js';
+import { consolidationRunsRetentionDays, retentionSettings } from '../storage/retention.js';
 import { channelAll, channelGet } from '../channels/repo.js';
 
 const MAX_MEMORY_READ_BYTES = 256 * 1024;
@@ -339,7 +340,7 @@ export class MemoryConsolidationApi {
     if (path === '/api/memory/consolidation/settings') {
       superAdmin(user);
       if (method === 'GET') {
-        const { runs, total } = await listConsolidationRuns(this.store, { limit: 30 });
+        const { runs, total, has_more } = await listConsolidationRuns(this.store, { limit: 30 });
         return {
           settings: consolidationSettings(this.store),
           defaults: consolidationDefaults,
@@ -347,6 +348,8 @@ export class MemoryConsolidationApi {
           models: await sharedModels(this.store),
           recent_runs: await enrichRuns(this.store, runs),
           runs_total: total,
+          runs_has_more: has_more,
+          runs_retention_days: consolidationRunsRetentionDays(retentionSettings(this.store)),
         };
       }
       if (method === 'PUT') {
@@ -379,6 +382,7 @@ export class MemoryConsolidationApi {
       return {
         runs: await enrichRuns(this.store, listed.runs),
         total: listed.total,
+        has_more: listed.has_more,
         next_offset: listed.next_offset,
       };
     }

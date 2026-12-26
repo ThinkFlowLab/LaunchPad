@@ -15,10 +15,17 @@ import {
   hasNightlyRunForDay,
   interruptConsolidationRuns,
   isConsolidationEnabledForScope,
+  listConsolidationRuns,
   pruneConsolidationRuns,
   saveConsolidationScopeConfig,
   saveConsolidationSettings,
 } from '../../../../dist/memory/consolidation-storage.js';
+import {
+  consolidationRunRetentionWindow,
+  consolidationRunsRetentionDays,
+  projectDispatchRetentionWindow,
+  retentionDefaults,
+} from '../../../../dist/storage/retention.js';
 import {
   AssistantHomes,
   isMemorySubpath,
@@ -141,12 +148,55 @@ test('consolidation storage validates settings, deduplicates nightly runs per lo
       finished_at: '2026-06-15T03:01:00Z',
     }));
 
+    // Pagination returns explicit has_more alongside total and next_offset
+    const page1 = await listConsolidationRuns(store, { scope_kind: 'project', scope_id: '101', limit: 1, offset: 0 });
+    assert.equal(page1.total, 2);
+    assert.equal(page1.has_more, true);
+    assert.equal(page1.next_offset, 1);
+    const page2 = await listConsolidationRuns(store, { scope_kind: 'project', scope_id: '101', limit: 1, offset: 1 });
+    assert.equal(page2.total, 2);
+    assert.equal(page2.has_more, false);
+    assert.equal(page2.next_offset, null);
+
     // Retention pruning deletes finished runs older than cutoff
     assert.equal((await pruneConsolidationRuns(store, '2026-06-15T02:30:00Z')), 1);
     assert.equal((await pruneConsolidationRuns(store, '2026-06-16T00:00:00Z')), 1);
   } finally {
     store.close();
   }
+});
+
+test('retention window helpers decouple consolidation run history (>=90d) from short trajectory_days', () => {
+  const nowMs = Date.parse('2026-12-26T00:00:00.000Z');
+  const defWin = projectDispatchRetentionWindow(retentionDefaults, '101', nowMs);
+  assert.equal(defWin.dispatch_threads_retention_days, 30);
+  assert.equal(defWin.dispatch_events_decided_retention_days, 30);
+  assert.equal(defWin.dispatch_events_filtered_retention_days, 7);
+  assert.equal(defWin.consolidation_runs_retention_days, 90);
+  assert.equal(defWin.consolidation_runs_pruned_before, '2026-09-27T00:00:00.000Z');
+
+  // Short global trajectory_days (e.g. 14d on production) never truncates consolidation_runs below 90d.
+  const short14 = { ...retentionDefaults, trajectory_days: 14 };
+  const shortWin = projectDispatchRetentionWindow(short14, '101', nowMs);
+  assert.equal(shortWin.dispatch_threads_retention_days, 14);
+  assert.equal(shortWin.dispatch_events_decided_retention_days, 14);
+  assert.equal(shortWin.dispatch_events_filtered_retention_days, 7);
+  assert.equal(shortWin.consolidation_runs_retention_days, 90);
+  assert.equal(consolidationRunRetentionWindow(short14, undefined, nowMs).retention_days, 90);
+
+  // Per-project short override (<7d) caps filtered/decided events and threads, still keeps >=90d consolidation runs.
+  const projShort = { ...retentionDefaults, trajectory_days_by_project: { 101: 3 } };
+  const projShortWin = projectDispatchRetentionWindow(projShort, '101', nowMs);
+  assert.equal(projShortWin.dispatch_threads_retention_days, 3);
+  assert.equal(projShortWin.dispatch_events_decided_retention_days, 3);
+  assert.equal(projShortWin.dispatch_events_filtered_retention_days, 3);
+  assert.equal(projShortWin.consolidation_runs_retention_days, 90);
+
+  // Longer configured window (>90d) extends consolidation_runs retention accordingly.
+  const long180 = { ...retentionDefaults, trajectory_days: 180 };
+  assert.equal(consolidationRunsRetentionDays(long180, '101'), 180);
+  assert.equal(consolidationRunsRetentionDays(long180), 180);
+  assert.equal(projectDispatchRetentionWindow(long180, '101', nowMs).dispatch_events_decided_retention_days, 30);
 });
 
 test('assistant ~/memory/ path validator, fd-anchored symlink defense, and automatic redaction', async () => {
@@ -278,9 +328,23 @@ test('memory consolidation prompt and tool schemas enforce strong external verif
     /ref:\s*<path>/,
     /product-profile\.md.*feature-map\.md.*decisions-and-lessons\.md/,
     /INDEX\.md/,
+    /overview\.retention/,
+    /pruned_before/,
+    /last_activity_at/,
+    /aged past retention/i,
   ]) {
     assert.match(prompt, required, `memory-consolidation.md missing contract: ${required}`);
   }
+
+  const listThreadsTool = projectConsolidationTools.find(t => t.function.name === 'list_dispatch_threads');
+  const readThreadTool = projectConsolidationTools.find(t => t.function.name === 'read_dispatch_thread');
+  const listRunsTool = projectConsolidationTools.find(t => t.function.name === 'list_consolidation_runs');
+  assert.ok(listThreadsTool.function.parameters.properties.object_number, 'list_dispatch_threads should accept optional object_number filter');
+  assert.match(listThreadsTool.function.description, /dispatch_events/i);
+  assert.match(listThreadsTool.function.description, /retention/i);
+  assert.match(readThreadTool.function.description, /unprefixed shorthand|dispatch_events/i);
+  assert.match(listRunsTool.function.description, /has_more/);
+  assert.match(listRunsTool.function.description, /pruned_before/);
 
   const saveTool = projectConsolidationTools.find(t => t.function.name === 'save_project_note');
   const moveTool = projectConsolidationTools.find(t => t.function.name === 'move_project_note');

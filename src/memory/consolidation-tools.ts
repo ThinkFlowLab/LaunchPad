@@ -14,7 +14,12 @@ import { historyBodyCharactersSql, historyBodyNeedsSourceSql } from '../storage/
 import { traceClean, traceSource } from '../tasks/trace.js';
 import { oldRow, oldRows } from '../tasks/repo/shape.js';
 import { oldSql } from '../db/old-sql.js';
-import { readDispatchThread } from '../dispatch/threads.js';
+import { readDispatchThread, type DispatchThread } from '../dispatch/threads.js';
+import {
+  consolidationRunRetentionWindow,
+  projectDispatchRetentionWindow,
+  retentionSettings,
+} from '../storage/retention.js';
 import {
   readProjectNote,
   searchProjectNotes,
@@ -62,7 +67,7 @@ export const finishConsolidationTool = fn(
 
 const listConsolidationRunsTool = fn(
   'list_consolidation_runs',
-  'List prior memory consolidation runs for this scope (newest first) with status, timestamps, changed/deleted files, and summaries.',
+  'List prior memory consolidation runs for this scope (newest first) with status, timestamps, changed/deleted files, summaries, pagination metadata (total, has_more, next_offset), and rolling retention metadata (retention_days, pruned_before).',
   {
     offset: { type: 'integer', minimum: 0 },
     limit: { type: 'integer', minimum: 1, maximum: 50 },
@@ -136,13 +141,14 @@ export const projectConsolidationTools = [
     offset: { type: 'integer', minimum: 0 },
     limit: { type: 'integer', minimum: 1, maximum: MAX_RECORD_CHARS },
   }, ['task_id', 'ref']),
-  fn('list_dispatch_threads', 'List all persistent Object Manager dispatch threads of this project (Issue/PR/release/actions/schedule threads).', {
+  fn('list_dispatch_threads', 'List Object Manager dispatch threads of this project (Issue/PR/release/actions/schedule), including both stored thread headers and event-backed threads reconstructed from retained dispatch_events (such as read-only filtered events), ordered by latest effective activity with pagination and rolling retention cutoffs.', {
     object_type: { type: 'string', maxLength: 64 },
-    updated_after: { type: 'string', maxLength: 64 },
+    object_number: { type: 'integer', minimum: 1, description: 'Optional Issue/PR number filter.' },
+    updated_after: { type: 'string', maxLength: 64, description: 'ISO timestamp lower bound on effective last_activity_at (max of thread updated_at and latest retained event created_at).' },
     offset: { type: 'integer', minimum: 0 },
     limit: { type: 'integer', minimum: 1, maximum: 50 },
   }),
-  fn('read_dispatch_thread', 'Read one Object Manager dispatch thread (rolling summary, decision turns) and optionally its paginated dispatch_events.', {
+  fn('read_dispatch_thread', 'Read one Object Manager dispatch thread (rolling summary, decision turns) and its paginated dispatch_events. Also resolves unprefixed shorthand keys within this project (e.g. "issue:91") and returns retained dispatch_events directly even when the stored thread header is absent (pruned or filtered-only), along with rolling retention cutoffs.', {
     thread_key: { type: 'string', maxLength: 240 },
     include_events: { type: 'boolean', description: 'Include dispatch_events for this thread (default true).' },
     offset: { type: 'integer', minimum: 0 },
@@ -586,11 +592,13 @@ export interface ProjectConsolidationToolDeps {
   guard: () => Promise<void>;
   mutations: ConsolidationMutationTracker;
   staging?: ProjectNotesStaging;
+  now?: () => number;
 }
 
 export function createProjectConsolidationExecutor(deps: ProjectConsolidationToolDeps) {
   const { store, manager, repositoryId, runId, guard, mutations } = deps;
   const staging = deps.staging ?? new ProjectNotesStaging({ store, manager, repositoryId, runId, guard, mutations });
+  const now = () => deps.now?.() ?? Date.now();
   const redactor = () => configuredRedactor(store);
 
   return async (name: string, rawArgs: unknown): Promise<Json> => {
@@ -702,88 +710,309 @@ export function createProjectConsolidationExecutor(deps: ProjectConsolidationToo
         };
       }
       if (name === 'list_dispatch_threads') {
-        fields(args, ['object_type', 'updated_after', 'offset', 'limit']);
+        fields(args, ['object_type', 'object_number', 'updated_after', 'offset', 'limit']);
         const offset = args.offset === undefined ? 0 : Number(args.offset);
         const limit = args.limit === undefined ? 20 : Number(args.limit);
         if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 50) {
           fail(400, 'invalid_pagination');
         }
-        const where = ['repository_id=?'];
-        const params: (string | number | null)[] = [repositoryId];
-        if (typeof args.object_type === 'string' && args.object_type.trim()) { where.push('object_type=?'); params.push(args.object_type.trim()); }
-        if (typeof args.updated_after === 'string' && args.updated_after.trim()) { where.push('updated_at>=?'); params.push(args.updated_after.trim()); }
-        const clause = where.join(' AND ');
-        // The page and its total in one statement (updated_at is ISO text, so it compares as before).
-        const rows = await oldSql(store.pg).all(
-          `SELECT thread_key,object_type,object_number,messages,summary,active_task_id,updated_at,count(*) OVER () AS total
-           FROM dispatch_threads WHERE ${clause} ORDER BY updated_at DESC, thread_key LIMIT ? OFFSET ?`,
-          ...params, limit, offset,
-        );
-        const total = rows.length ? Number(rows[0]!.total) : offset ? Number((await oldSql(store.pg).get(`SELECT count(*)::int AS n FROM dispatch_threads WHERE ${clause}`, ...params))?.n ?? 0) : 0;
+        const objectType = typeof args.object_type === 'string' && args.object_type.trim() ? args.object_type.trim() : null;
+        let objectNumber: number | null = null;
+        if (args.object_number !== undefined) {
+          const parsed = Number(args.object_number);
+          if (!Number.isSafeInteger(parsed) || parsed < 1) fail(400, 'invalid_arguments', 'object_number');
+          objectNumber = parsed;
+        }
+        let updatedAfter: string | null = null;
+        if (typeof args.updated_after === 'string' && args.updated_after.trim()) {
+          const time = Date.parse(args.updated_after.trim());
+          if (Number.isNaN(time)) fail(400, 'invalid_arguments', 'updated_after');
+          updatedAfter = new Date(time).toISOString();
+        }
+        const sql = store.pg.sql;
+        const repoPrefix = `${repositoryId}:`;
+        const filters = [sql`TRUE`];
+        if (objectType) filters.push(sql`object_type = ${objectType}`);
+        if (objectNumber !== null) filters.push(sql`object_number = ${objectNumber}`);
+        if (updatedAfter) filters.push(sql`last_activity_at >= ${updatedAfter}`);
+        const whereClause = sql`WHERE ${filters.reduce((all, cond) => sql`${all} AND ${cond}`)}`;
+        const rows = await sql`
+          WITH dt AS (
+            SELECT thread_key, object_type, object_number, messages, summary, active_task_id, updated_at
+            FROM dispatch_threads
+            WHERE repository_id = ${repositoryId}
+          ),
+          ev AS (
+            SELECT
+              thread_key,
+              max(object_type) FILTER (WHERE object_type IS NOT NULL) AS object_type,
+              max(object_number) FILTER (WHERE object_number IS NOT NULL) AS object_number,
+              max(created_at) AS latest_event_at,
+              count(*)::int AS event_count
+            FROM dispatch_events
+            WHERE repository_id = ${repositoryId}
+            GROUP BY thread_key
+          ),
+          combined AS (
+            SELECT
+              COALESCE(dt.thread_key, ev.thread_key) AS thread_key,
+              COALESCE(
+                dt.object_type,
+                CASE WHEN starts_with(ev.thread_key, ${repoPrefix}) THEN NULLIF(split_part(ev.thread_key, ':', 2), '') END,
+                ev.object_type,
+                'event'
+              ) AS object_type,
+              COALESCE(
+                dt.object_number,
+                CASE WHEN starts_with(ev.thread_key, ${repoPrefix}) AND split_part(ev.thread_key, ':', 3) ~ '^[0-9]{1,15}$'
+                  THEN split_part(ev.thread_key, ':', 3)::bigint END,
+                ev.object_number
+              ) AS object_number,
+              dt.messages,
+              dt.summary,
+              dt.active_task_id,
+              dt.updated_at,
+              ev.latest_event_at,
+              COALESCE(ev.event_count, 0) AS event_count,
+              (dt.thread_key IS NOT NULL) AS header_present,
+              GREATEST(COALESCE(dt.updated_at, ''), COALESCE(ev.latest_event_at, '')) AS last_activity_at
+            FROM dt
+            FULL OUTER JOIN ev ON ev.thread_key = dt.thread_key
+          )
+          SELECT thread_key, object_type, object_number, messages, summary, active_task_id,
+                 updated_at, latest_event_at, event_count, header_present, last_activity_at,
+                 count(*) OVER ()::int AS total,
+                 count(*) FILTER (WHERE header_present) OVER ()::int AS stored_total,
+                 count(*) FILTER (WHERE NOT header_present) OVER ()::int AS event_only_total
+          FROM combined
+          ${whereClause}
+          ORDER BY last_activity_at DESC, thread_key
+          LIMIT ${limit} OFFSET ${offset}`;
+        let total = 0;
+        let storedTotal = 0;
+        let eventOnlyTotal = 0;
+        if (rows.length) {
+          total = Number(rows[0]!.total ?? 0);
+          storedTotal = Number(rows[0]!.stored_total ?? 0);
+          eventOnlyTotal = Number(rows[0]!.event_only_total ?? 0);
+        } else if (offset > 0) {
+          const [totals] = await sql`
+            WITH dt AS (
+              SELECT thread_key, object_type, object_number, updated_at
+              FROM dispatch_threads
+              WHERE repository_id = ${repositoryId}
+            ),
+            ev AS (
+              SELECT
+                thread_key,
+                max(object_type) FILTER (WHERE object_type IS NOT NULL) AS object_type,
+                max(object_number) FILTER (WHERE object_number IS NOT NULL) AS object_number,
+                max(created_at) AS latest_event_at
+              FROM dispatch_events
+              WHERE repository_id = ${repositoryId}
+              GROUP BY thread_key
+            ),
+            combined AS (
+              SELECT
+                COALESCE(dt.thread_key, ev.thread_key) AS thread_key,
+                COALESCE(
+                  dt.object_type,
+                  CASE WHEN starts_with(ev.thread_key, ${repoPrefix}) THEN NULLIF(split_part(ev.thread_key, ':', 2), '') END,
+                  ev.object_type,
+                  'event'
+                ) AS object_type,
+                COALESCE(
+                  dt.object_number,
+                  CASE WHEN starts_with(ev.thread_key, ${repoPrefix}) AND split_part(ev.thread_key, ':', 3) ~ '^[0-9]{1,15}$'
+                    THEN split_part(ev.thread_key, ':', 3)::bigint END,
+                  ev.object_number
+                ) AS object_number,
+                (dt.thread_key IS NOT NULL) AS header_present,
+                GREATEST(COALESCE(dt.updated_at, ''), COALESCE(ev.latest_event_at, '')) AS last_activity_at
+              FROM dt
+              FULL OUTER JOIN ev ON ev.thread_key = dt.thread_key
+            )
+            SELECT count(*)::int AS total,
+                   count(*) FILTER (WHERE header_present)::int AS stored_total,
+                   count(*) FILTER (WHERE NOT header_present)::int AS event_only_total
+            FROM combined
+            ${whereClause}`;
+          total = Number(totals?.total ?? 0);
+          storedTotal = Number(totals?.stored_total ?? 0);
+          eventOnlyTotal = Number(totals?.event_only_total ?? 0);
+        }
+        const hasMore = offset + rows.length < total;
         const cleanRedactor = redactor();
+        const retention = projectDispatchRetentionWindow(retentionSettings(store), repositoryId, now());
         return {
           threads: rows.map(r => {
             const messages = parseJsonSafe(r.messages, []);
             return {
-              thread_key: r.thread_key,
-              object_type: r.object_type,
-              object_number: r.object_number ?? null,
-              active_task_id: r.active_task_id ?? null,
-              updated_at: r.updated_at,
+              thread_key: String(r.thread_key),
+              object_type: String(r.object_type),
+              object_number: r.object_number != null ? Number(r.object_number) : null,
+              active_task_id: r.active_task_id ? String(r.active_task_id) : null,
+              header_present: Boolean(r.header_present),
+              updated_at: r.updated_at ? String(r.updated_at) : null,
+              latest_event_at: r.latest_event_at ? String(r.latest_event_at) : null,
+              last_activity_at: r.last_activity_at ? String(r.last_activity_at) : null,
+              event_count: Number(r.event_count ?? 0),
               message_count: Array.isArray(messages) ? messages.length : 0,
               summary_preview: r.summary ? cleanRedactor.text(String(r.summary)).slice(0, 400) : null,
             };
           }),
           total,
-          next_offset: offset + rows.length < total ? offset + rows.length : null,
+          has_more: hasMore,
+          next_offset: hasMore ? offset + rows.length : null,
+          stored_threads_total: storedTotal,
+          event_only_threads_total: eventOnlyTotal,
+          retention: retention as unknown as Json,
         };
       }
       if (name === 'read_dispatch_thread') {
         fields(args, ['thread_key', 'include_events', 'offset', 'limit']);
-        const key = text(args.thread_key, 240);
+        const rawKey = text(args.thread_key, 240);
         const offset = args.offset === undefined ? 0 : Number(args.offset);
         const limit = args.limit === undefined ? 20 : Number(args.limit);
         if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 50) {
           fail(400, 'invalid_pagination');
         }
-        const thread = await readDispatchThread(store, key, repositoryId);
-        // A stored thread always has updated_at; a missing one comes back synthesized without it.
-        if (thread.updated_at === null || thread.repository_id !== repositoryId) return { error: 'dispatch_thread_not_found' };
-        let events: Json[] = [];
+        const sql = store.pg.sql;
+        const repoPrefix = `${repositoryId}:`;
+        const isUnprefixedShorthand = !rawKey.startsWith(repoPrefix) && /^(?:issue|pr|release|actions|schedule|caretaking|event)(?::|$)/.test(rawKey);
+        const candidateKeys = isUnprefixedShorthand ? [`${repoPrefix}${rawKey}`, rawKey] : [rawKey];
+        const retention = projectDispatchRetentionWindow(retentionSettings(store), repositoryId, now());
+
+        let thread: DispatchThread | null = null;
+        let resolvedKey = rawKey;
+        let headerPresent = false;
         let eventsTotal = 0;
-        if (args.include_events !== false) {
-          // A dispatch thread key is scoped to its repository (verified above on dispatch_threads), so filtering
-          // dispatch_events by thread_key alone uses the dispatch_events_thread index instead of scanning every event
-          // of the repository.
-          const rows = await oldSql(store.pg).all(
-            `SELECT id,type,source,object_type,object_number,summary,facts,state,decision,reason,brief,result,rule,error,created_at,decided_at,
-               count(*) OVER () AS total
-             FROM dispatch_events WHERE thread_key=? ORDER BY created_at DESC, seq DESC LIMIT ? OFFSET ?`,
-            key, limit, offset,
-          );
-          eventsTotal = rows.length ? Number(rows[0]!.total) : offset ? Number((await oldSql(store.pg).get('SELECT count(*)::int AS n FROM dispatch_events WHERE thread_key=?', key))?.n ?? 0) : 0;
-          events = rows.map(({ total: _total, ...ev }) => ({
+        let latestEventAt: string | null = null;
+
+        for (const candidate of candidateKeys) {
+          const found = await readDispatchThread(store, candidate, repositoryId);
+          // A stored thread always has updated_at; a missing one comes back synthesized without it.
+          if (found.updated_at !== null && found.repository_id === repositoryId) {
+            thread = found;
+            resolvedKey = candidate;
+            headerPresent = true;
+            break;
+          }
+        }
+
+        if (!headerPresent) {
+          for (const candidate of candidateKeys) {
+            // Repository-prefixed keys hit dispatch_events_thread directly without scanning dispatch_events_repository (#1350).
+            const repoFilter = candidate.startsWith(repoPrefix) ? sql`` : sql`AND repository_id = ${repositoryId}`;
+            const [summaryRow] = await sql`
+              SELECT
+                count(*) FILTER (WHERE repository_id = ${repositoryId})::int AS n,
+                max(created_at) FILTER (WHERE repository_id = ${repositoryId}) AS latest_event_at,
+                max(object_type) FILTER (WHERE repository_id = ${repositoryId} AND object_type IS NOT NULL) AS object_type,
+                max(object_number) FILTER (WHERE repository_id = ${repositoryId} AND object_number IS NOT NULL) AS object_number
+              FROM dispatch_events
+              WHERE thread_key = ${candidate} ${repoFilter}`;
+            const count = Number(summaryRow?.n ?? 0);
+            if (count > 0) {
+              resolvedKey = candidate;
+              eventsTotal = count;
+              latestEventAt = summaryRow?.latest_event_at ? String(summaryRow.latest_event_at) : null;
+              const synthesized = await readDispatchThread(store, candidate, repositoryId);
+              thread = {
+                ...synthesized,
+                repository_id: repositoryId,
+                object_type: candidate.startsWith(repoPrefix)
+                  ? synthesized.object_type
+                  : (summaryRow?.object_type ? String(summaryRow.object_type) : synthesized.object_type),
+                object_number: candidate.startsWith(repoPrefix)
+                  ? (synthesized.object_number ?? (summaryRow?.object_number != null ? Number(summaryRow.object_number) : null))
+                  : (summaryRow?.object_number != null ? Number(summaryRow.object_number) : synthesized.object_number),
+              };
+              break;
+            }
+          }
+        }
+
+        if (!thread) {
+          return {
+            error: 'dispatch_thread_not_found',
+            thread_key: rawKey,
+            reason: 'no_matching_thread_or_events_within_retention',
+            retention: retention as unknown as Json,
+            hint: `No dispatch thread header or retained dispatch_events exist for "${rawKey}" in this project. Records older than the rolling retention cutoffs (threads before ${retention.dispatch_threads_pruned_before}, decided events before ${retention.dispatch_events_decided_pruned_before}, filtered events before ${retention.dispatch_events_filtered_pruned_before}) may have been pruned by RetentionCleanup rather than lost.`,
+          };
+        }
+
+        let events: Json[] = [];
+        const includeEvents = args.include_events !== false;
+        const repoFilter = resolvedKey.startsWith(repoPrefix) ? sql`` : sql`AND repository_id = ${repositoryId}`;
+        if (includeEvents) {
+          // A repository-prefixed dispatch thread key filters dispatch_events by thread_key alone so PostgreSQL uses
+          // dispatch_events_thread instead of scanning dispatch_events_repository (#1350).
+          const rows = await sql`
+            SELECT id,repository_id,type,source,object_type,object_number,summary,facts,state,decision,reason,brief,result,rule,error,created_at,decided_at,
+              count(*) FILTER (WHERE repository_id = ${repositoryId}) OVER ()::int AS total,
+              max(created_at) FILTER (WHERE repository_id = ${repositoryId}) OVER () AS latest_event_at
+            FROM dispatch_events
+            WHERE thread_key = ${resolvedKey} ${repoFilter}
+            ORDER BY created_at DESC, seq DESC
+            LIMIT ${limit} OFFSET ${offset}`;
+          const scopedRows = rows.filter(ev => String(ev.repository_id) === repositoryId);
+          if (rows.length) {
+            eventsTotal = Number(rows[0]!.total ?? scopedRows.length);
+            latestEventAt = rows[0]!.latest_event_at ? String(rows[0]!.latest_event_at) : latestEventAt;
+          } else if (offset > 0 || headerPresent) {
+            const [totals] = await sql`
+              SELECT count(*) FILTER (WHERE repository_id = ${repositoryId})::int AS n,
+                     max(created_at) FILTER (WHERE repository_id = ${repositoryId}) AS latest_event_at
+              FROM dispatch_events
+              WHERE thread_key = ${resolvedKey} ${repoFilter}`;
+            eventsTotal = Number(totals?.n ?? 0);
+            latestEventAt = totals?.latest_event_at ? String(totals.latest_event_at) : latestEventAt;
+          }
+          events = scopedRows.map(({ total: _total, latest_event_at: _latest, repository_id: _repoId, ...ev }) => ({
             ...ev,
+            object_number: ev.object_number != null ? Number(ev.object_number) : null,
             facts: parseJsonSafe(ev.facts, ev.facts),
             result: parseJsonSafe(ev.result, ev.result),
             error: parseJsonSafe(ev.error, ev.error),
           }));
+        } else if (headerPresent) {
+          const [totals] = await sql`
+            SELECT count(*) FILTER (WHERE repository_id = ${repositoryId})::int AS n,
+                   max(created_at) FILTER (WHERE repository_id = ${repositoryId}) AS latest_event_at
+            FROM dispatch_events
+            WHERE thread_key = ${resolvedKey} ${repoFilter}`;
+          eventsTotal = Number(totals?.n ?? 0);
+          latestEventAt = totals?.latest_event_at ? String(totals.latest_event_at) : null;
         }
+        const hasMore = includeEvents && offset + events.length < eventsTotal;
         return redactor().clean(traceClean({
           thread,
+          header_present: headerPresent,
+          latest_event_at: latestEventAt,
           events,
           events_total: eventsTotal,
-          next_offset: offset + events.length < eventsTotal ? offset + events.length : null,
+          has_more: hasMore,
+          next_offset: hasMore ? offset + events.length : null,
+          retention,
+          ...(!headerPresent ? {
+            note: 'Stored dispatch_threads header is absent (either pruned past retention or all events on this object were filtered without an Object Manager turn); returning retained dispatch_events directly.',
+          } : {}),
         }));
       }
       if (name === 'list_consolidation_runs') {
         fields(args, ['offset', 'limit']);
-        return await listConsolidationRuns(store, {
+        const listed = await listConsolidationRuns(store, {
           scope_kind: 'project',
           scope_id: repositoryId,
           offset: args.offset === undefined ? 0 : Number(args.offset),
-          limit: args.limit === undefined ? 10 : Math.min(50, Number(args.limit)),
-        }) as unknown as Json;
+          limit: args.limit === undefined ? 20 : Math.min(50, Number(args.limit)),
+        });
+        return {
+          ...listed,
+          retention: consolidationRunRetentionWindow(retentionSettings(store), repositoryId, now()),
+        } as unknown as Json;
       }
       return { error: 'tool_not_allowed' };
     } catch (error) {
@@ -805,11 +1034,13 @@ export interface GroupConsolidationToolDeps {
   guard: () => Promise<void>;
   mutations: ConsolidationMutationTracker;
   staging?: AssistantMemoryStaging;
+  now?: () => number;
 }
 
 export function createGroupConsolidationExecutor(deps: GroupConsolidationToolDeps) {
   const { store, manager, channels, chat, binding, fence, home, guard, mutations } = deps;
   const staging = deps.staging ?? new AssistantMemoryStaging({ store, home, guard, mutations });
+  const now = () => deps.now?.() ?? Date.now();
   const scope = [bindingScope(binding.id)];
   const permissions = (): RolePermissions => channels.serviceBindings.permissions(binding);
   const redactor = () => configuredRedactor(store);
@@ -956,12 +1187,16 @@ export function createGroupConsolidationExecutor(deps: GroupConsolidationToolDep
       }
       if (name === 'list_consolidation_runs') {
         fields(args, ['offset', 'limit']);
-        return await listConsolidationRuns(store, {
+        const listed = await listConsolidationRuns(store, {
           scope_kind: 'group_assistant',
           scope_id: chat.id,
           offset: args.offset === undefined ? 0 : Number(args.offset),
-          limit: args.limit === undefined ? 10 : Math.min(50, Number(args.limit)),
-        }) as unknown as Json;
+          limit: args.limit === undefined ? 20 : Math.min(50, Number(args.limit)),
+        });
+        return {
+          ...listed,
+          retention: consolidationRunRetentionWindow(retentionSettings(store), undefined, now()),
+        } as unknown as Json;
       }
       return { error: 'tool_not_allowed' };
     } catch (error) {
@@ -984,6 +1219,7 @@ export interface PersonalConsolidationToolDeps {
   guard: () => Promise<void>;
   mutations: ConsolidationMutationTracker;
   staging?: AssistantMemoryStaging;
+  now?: () => number;
 }
 
 export async function listBoundPersonalPrivateChats(store: Store, principalId: string, tenant: string): Promise<Row[]> {
@@ -1009,6 +1245,7 @@ export async function listBoundPersonalPrivateChats(store: Store, principalId: s
 export function createPersonalConsolidationExecutor(deps: PersonalConsolidationToolDeps) {
   const { store, manager, management, channels, actor, scopeId, tenant, home, guard, mutations } = deps;
   const staging = deps.staging ?? new AssistantMemoryStaging({ store, home, guard, mutations });
+  const now = () => deps.now?.() ?? Date.now();
   const authRev = actor.authorization_revision;
   const redactor = () => configuredRedactor(store);
 
@@ -1250,12 +1487,16 @@ export function createPersonalConsolidationExecutor(deps: PersonalConsolidationT
       }
       if (name === 'list_consolidation_runs') {
         fields(args, ['offset', 'limit']);
-        return await listConsolidationRuns(store, {
+        const listed = await listConsolidationRuns(store, {
           scope_kind: 'personal_assistant',
           scope_id: scopeId,
           offset: args.offset === undefined ? 0 : Number(args.offset),
-          limit: args.limit === undefined ? 10 : Math.min(50, Number(args.limit)),
-        }) as unknown as Json;
+          limit: args.limit === undefined ? 20 : Math.min(50, Number(args.limit)),
+        });
+        return {
+          ...listed,
+          retention: consolidationRunRetentionWindow(retentionSettings(store), undefined, now()),
+        } as unknown as Json;
       }
       return { error: 'tool_not_allowed' };
     } catch (error) {

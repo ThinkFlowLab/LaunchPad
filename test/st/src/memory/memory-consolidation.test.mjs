@@ -875,3 +875,172 @@ test('assistant ~/memory/ consolidation stages edits until finish, protects agai
   assert.equal(readFileSync(join(memoryDir, 'prefs.md'), 'utf8'), '# Concurrent human edit\nVerified.\n');
   assert.equal(existsSync(join(memoryDir, 'old.md')), false);
 });
+
+test('#432 project consolidation surfaces event-only filtered threads, effective last_activity_at, shorthand keys, retention cutoffs, and run pagination', async t => {
+  const mf = await managerFixture({ after: fn => t.after(fn) });
+  const clockMs = Date.parse('2026-12-26T00:00:00.000Z');
+  let consolidation;
+  let capturedPrompt = null;
+  let capturedChecks = null;
+
+  const h = await harness(t, mf.manager, {
+    consolidation: {
+      automatic: false,
+      clock: () => clockMs,
+      runner: async ctx => {
+        capturedPrompt = JSON.parse(ctx.prompt);
+        const allThreads = await ctx.execute('list_dispatch_threads', { limit: 20 });
+        const recentOnly = await ctx.execute('list_dispatch_threads', { updated_after: '2026-12-20T00:00:00Z', limit: 20 });
+        const byNumber = await ctx.execute('list_dispatch_threads', { object_number: 177, limit: 20 });
+        const pagedThreads = await ctx.execute('list_dispatch_threads', { limit: 2, offset: 0 });
+        const pagedThreads2 = await ctx.execute('list_dispatch_threads', { limit: 2, offset: 2 });
+        const readStoredShorthand = await ctx.execute('read_dispatch_thread', { thread_key: 'issue:91' });
+        const readEventOnlyShorthand = await ctx.execute('read_dispatch_thread', { thread_key: 'issue:177' });
+        const readEventOnlyNoEvents = await ctx.execute('read_dispatch_thread', { thread_key: '101:issue:177', include_events: false });
+        const readMissingAged = await ctx.execute('read_dispatch_thread', { thread_key: 'issue:252' });
+        const readCrossRepoFull = await ctx.execute('read_dispatch_thread', { thread_key: '202:issue:888' });
+        const readCrossRepoShort = await ctx.execute('read_dispatch_thread', { thread_key: 'issue:888' });
+        const runsPage1 = await ctx.execute('list_consolidation_runs', { limit: 2, offset: 0 });
+        const runsPage2 = await ctx.execute('list_consolidation_runs', { limit: 2, offset: 2 });
+        capturedChecks = {
+          allThreads,
+          recentOnly,
+          byNumber,
+          pagedThreads,
+          pagedThreads2,
+          readStoredShorthand,
+          readEventOnlyShorthand,
+          readEventOnlyNoEvents,
+          readMissingAged,
+          readCrossRepoFull,
+          readCrossRepoShort,
+          runsPage1,
+          runsPage2,
+        };
+        return { summary: 'Verified dispatch thread fallback and retention metadata.' };
+      },
+    },
+    onConsolidation: svc => { consolidation = svc; },
+  });
+
+  const { admin } = await setup(h);
+  const acc = await account(admin);
+  await repository(admin, acc.id, '101');
+  await repository(admin, acc.id, '202');
+  const model = (await admin('/api/models', 'POST', {
+    provider_name: 'Fixture', api_url: 'http://127.0.0.1:9999/v1', model_name: 'mc-432', api_key: 'sk-mc-432-key-123456',
+  })).value.model;
+  await admin('/api/repositories/101/policy', 'PATCH', { model_id: model.id });
+  await admin('/api/storage/retention', 'PUT', { trajectory_days: 14 });
+
+  const sql = h.store.pg.sql;
+  // 1) Stored thread #91 with stale header updated_at (Dec 01) but fresh filtered event (Dec 23)
+  await sql`INSERT INTO dispatch_threads(thread_key,repository_id,object_type,object_number,messages,summary,active_task_id,updated_at)
+    VALUES('101:issue:91','101','issue',91,'[{"event_id":"e0","decision":"ignore"}]','Tracker summary',NULL,'2026-12-01T00:00:00.000Z')`;
+  await sql`INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,state,decision,reason,thread_key,created_at,decided_at)
+    VALUES('ev-91-fresh','101','ev-91-fresh','issue.updated','github','issue',91,'Body refreshed #91','{"ref":"main"}','[]','filtered','ignore','read-only','101:issue:91','2026-12-23T09:00:00.000Z','2026-12-23T09:00:00.000Z')`;
+
+  // 2) Event-only thread #177 (no dispatch_threads row at all, e.g., header pruned or read-only repo) with 2 filtered events
+  await sql`INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,state,decision,reason,thread_key,created_at,decided_at) VALUES
+    ('ev-177-1','101','ev-177-1','issue.comment','github','issue',177,'Radar 12-22','{}','[]','filtered','ignore','read-only','101:issue:177','2026-12-22T09:00:00.000Z','2026-12-22T09:00:00.000Z'),
+    ('ev-177-2','101','ev-177-2','issue.comment','github','issue',177,'Radar 12-24','{}','[]','filtered','ignore','read-only','101:issue:177','2026-12-24T09:00:00.000Z','2026-12-24T09:00:00.000Z')`;
+
+  // 3) Event-only thread #316 mixing an issue #316 event and a linked bot PR #500 event (must stay issue:316, not pr:500)
+  await sql`INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,state,decision,reason,thread_key,created_at,decided_at) VALUES
+    ('ev-316-issue','101','ev-316-issue','issue.comment','github','issue',316,'Roadmap #316','{}','[]','filtered','ignore','read-only','101:issue:316','2026-12-21T08:00:00.000Z','2026-12-21T08:00:00.000Z'),
+    ('ev-316-pr','101','ev-316-pr','pull_request.updated','github','pr',500,'Bot PR #500 for #316','{}','[]','filtered','ignore','read-only','101:issue:316','2026-12-21T09:00:00.000Z','2026-12-21T09:00:00.000Z')`;
+
+  // 4) Cross-repository thread in repo 202 (must stay strictly isolated)
+  await sql`INSERT INTO dispatch_threads(thread_key,repository_id,object_type,object_number,messages,summary,active_task_id,updated_at)
+    VALUES('202:issue:888','202','issue',888,'[]','Other repo secret',NULL,'2026-12-25T00:00:00.000Z')`;
+  await sql`INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,state,decision,reason,thread_key,created_at,decided_at)
+    VALUES('ev-202-888','202','ev-202-888','issue.opened','github','issue',888,'Secret 202','{}','[]','filtered','ignore','read-only','202:issue:888','2026-12-25T00:00:00.000Z','2026-12-25T00:00:00.000Z')`;
+
+  // 5) Seed 3 prior completed consolidation runs on repo 101 so current manual run makes 4 total for pagination checks
+  for (const [id, dayStr] of [['hist-r1', '2026-12-01'], ['hist-r2', '2026-12-10'], ['hist-r3', '2026-12-20']]) {
+    await sql`INSERT INTO memory_consolidation_runs(id,scope_kind,scope_id,logical_day,trigger,status,started_at,finished_at,summary)
+      VALUES(${id},'project','101',${dayStr},'nightly','completed',${dayStr + 'T02:00:00.000Z'},${dayStr + 'T02:02:00.000Z'},${'Summary ' + id})`;
+  }
+
+  const started = await consolidation.triggerManual('project', '101');
+  await Promise.allSettled([...consolidation.active.values()].map(e => e.promise));
+  assert.ok(started.id);
+  assert.ok(capturedPrompt && capturedChecks);
+
+  // Verify overview exposes unified thread count, stored count, event count, and exact rolling retention cutoffs.
+  assert.equal(capturedPrompt.overview.total_dispatch_threads, 3);
+  assert.equal(capturedPrompt.overview.stored_dispatch_threads, 1);
+  assert.equal(capturedPrompt.overview.total_dispatch_events, 5);
+  assert.equal(capturedPrompt.overview.retention.dispatch_threads_retention_days, 14);
+  assert.equal(capturedPrompt.overview.retention.dispatch_threads_pruned_before, '2026-12-12T00:00:00.000Z');
+  assert.equal(capturedPrompt.overview.retention.dispatch_events_decided_retention_days, 14);
+  assert.equal(capturedPrompt.overview.retention.dispatch_events_filtered_retention_days, 7);
+  assert.equal(capturedPrompt.overview.retention.consolidation_runs_retention_days, 90);
+
+  // Verify list_dispatch_threads combines stored + event-only threads sorted by last_activity_at DESC.
+  assert.equal(capturedChecks.allThreads.total, 3);
+  assert.equal(capturedChecks.allThreads.has_more, false);
+  assert.equal(capturedChecks.allThreads.stored_threads_total, 1);
+  assert.equal(capturedChecks.allThreads.event_only_threads_total, 2);
+  assert.deepEqual(
+    capturedChecks.allThreads.threads.map(th => [th.thread_key, th.object_type, th.object_number, th.header_present, th.last_activity_at, th.event_count]),
+    [
+      ['101:issue:177', 'issue', 177, false, '2026-12-24T09:00:00.000Z', 2],
+      ['101:issue:91', 'issue', 91, true, '2026-12-23T09:00:00.000Z', 1],
+      ['101:issue:316', 'issue', 316, false, '2026-12-21T09:00:00.000Z', 2],
+    ],
+  );
+  assert.equal(capturedChecks.recentOnly.total, 3, 'updated_after compares against last_activity_at, so stale-header #91 with fresh event matches');
+  assert.equal(capturedChecks.byNumber.total, 1);
+  assert.equal(capturedChecks.byNumber.threads[0].thread_key, '101:issue:177');
+  assert.equal(capturedChecks.pagedThreads.has_more, true);
+  assert.equal(capturedChecks.pagedThreads.next_offset, 2);
+  assert.equal(capturedChecks.pagedThreads2.has_more, false);
+  assert.equal(capturedChecks.pagedThreads2.next_offset, null);
+
+  // Verify read_dispatch_thread resolves shorthand keys, returns event-only threads, and blocks cross-repo reads.
+  assert.equal(capturedChecks.readStoredShorthand.header_present, true);
+  assert.equal(capturedChecks.readStoredShorthand.thread.thread_key, '101:issue:91');
+  assert.equal(capturedChecks.readStoredShorthand.latest_event_at, '2026-12-23T09:00:00.000Z');
+  assert.equal(capturedChecks.readStoredShorthand.events_total, 1);
+
+  assert.equal(capturedChecks.readEventOnlyShorthand.header_present, false);
+  assert.equal(capturedChecks.readEventOnlyShorthand.thread.thread_key, '101:issue:177');
+  assert.equal(capturedChecks.readEventOnlyShorthand.thread.object_type, 'issue');
+  assert.equal(capturedChecks.readEventOnlyShorthand.thread.object_number, 177);
+  assert.equal(capturedChecks.readEventOnlyShorthand.events_total, 2);
+  assert.equal(capturedChecks.readEventOnlyShorthand.events[0].id, 'ev-177-2');
+  assert.match(capturedChecks.readEventOnlyShorthand.note, /dispatch_threads header is absent/i);
+
+  assert.equal(capturedChecks.readEventOnlyNoEvents.header_present, false);
+  assert.equal(capturedChecks.readEventOnlyNoEvents.events_total, 2);
+  assert.deepEqual(capturedChecks.readEventOnlyNoEvents.events, []);
+
+  assert.equal(capturedChecks.readMissingAged.error, 'dispatch_thread_not_found');
+  assert.equal(capturedChecks.readMissingAged.reason, 'no_matching_thread_or_events_within_retention');
+  assert.equal(capturedChecks.readMissingAged.retention.dispatch_threads_retention_days, 14);
+  assert.match(capturedChecks.readMissingAged.hint, /2026-12-12T00:00:00\.000Z/);
+
+  assert.equal(capturedChecks.readCrossRepoFull.error, 'dispatch_thread_not_found');
+  assert.equal(capturedChecks.readCrossRepoShort.error, 'dispatch_thread_not_found');
+
+  // Verify list_consolidation_runs pagination + 90-day retention metadata.
+  assert.equal(capturedChecks.runsPage1.total, 4);
+  assert.equal(capturedChecks.runsPage1.has_more, true);
+  assert.equal(capturedChecks.runsPage1.next_offset, 2);
+  assert.equal(capturedChecks.runsPage1.retention.retention_days, 90);
+  assert.equal(capturedChecks.runsPage2.has_more, false);
+  assert.equal(capturedChecks.runsPage2.next_offset, null);
+
+  // Verify console API exposes runs_has_more, runs_retention_days, and has_more.
+  const scopeApi = await admin('/api/repositories/101/memory-consolidation');
+  assert.equal(scopeApi.status, 200);
+  assert.equal(scopeApi.value.runs_total, 4);
+  assert.equal(scopeApi.value.runs_has_more, false);
+  assert.equal(scopeApi.value.runs_retention_days, 90);
+  const runsApi = await admin('/api/memory/consolidation/runs?scope_kind=project&scope_id=101&limit=2&offset=0');
+  assert.equal(runsApi.status, 200);
+  assert.equal(runsApi.value.total, 4);
+  assert.equal(runsApi.value.has_more, true);
+  assert.equal(runsApi.value.next_offset, 2);
+});

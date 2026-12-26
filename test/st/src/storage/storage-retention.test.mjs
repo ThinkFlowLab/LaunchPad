@@ -521,3 +521,73 @@ test('#301 hot tables enforce safe default retention when trajectory_days is nul
     assert.equal(leftIds.has(gone), false, `${gone} should have been pruned`);
   }
 });
+
+test('#432 retention preserves dispatch_threads with recent filtered/decided/failed events or open bot PRs and keeps >=90d consolidation runs under short trajectory_days', async t => {
+  const { store } = await fixture(t);
+  const nowMs = Date.parse('2026-12-26T00:00:00.000Z');
+  const agoIso = days => new Date(nowMs - days * day).toISOString();
+  const sql = store.pg.sql;
+
+  // Production-like short trajectory_days = 14 (for bulky trajectory files).
+  await saveRetention(store, 'admin', { trajectory_days: 14 });
+
+  // 1. Seed dispatch_threads whose header updated_at is 25 days old (older than 14d), representing read-only / quiet headers.
+  await task(store, 't-open-pr', '101', 'pr_opened', agoIso(25));
+  await sql`UPDATE tasks SET object_number = 300 WHERE id = 't-open-pr'`;
+  await seed(store, "INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions) VALUES('101',301,'PR_301','9','101','bot/issue-300',?,'t-open-pr',1)", 'b'.repeat(40));
+  await sql`INSERT INTO bot_pr_states(repository_id,number,state,updated_at) VALUES('101',301,'open',${agoIso(25)})`;
+
+  await sql`INSERT INTO dispatch_threads(thread_key,repository_id,object_type,object_number,messages,summary,active_task_id,updated_at) VALUES
+    ('101:issue:91','101','issue',91,'[]','stale header with fresh filtered event',NULL,${agoIso(25)}),
+    ('101:issue:177','101','issue',177,'[]','stale header with recent decided event',NULL,${agoIso(25)}),
+    ('101:issue:188','101','issue',188,'[]','stale header with failed event awaiting retry',NULL,${agoIso(25)}),
+    ('101:issue:300','101','issue',300,'[]','stale header with dormant open bot PR','t-open-pr',${agoIso(25)}),
+    ('101:issue:252','101','issue',252,'[]','truly stale thread past retention',NULL,${agoIso(25)})`;
+
+  await sql`INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,state,thread_key,created_at,decided_at) VALUES
+    ('ev-91-filt','101','ev-91-filt','issue.updated','github','issue',91,'filtered body refresh','{}','[]','filtered','101:issue:91',${agoIso(2)},${agoIso(2)}),
+    ('ev-177-dec','101','ev-177-dec','issue.comment','github','issue',177,'recent decided','{}','[]','decided','101:issue:177',${agoIso(5)},${agoIso(5)}),
+    ('ev-188-fail','101','ev-188-fail','issue.comment','github','issue',188,'failed awaiting retry','{}','[]','failed','101:issue:188',${agoIso(40)},NULL),
+    ('ev-252-old','101','ev-252-old','issue.comment','github','issue',252,'old decided','{}','[]','decided','101:issue:252',${agoIso(25)},${agoIso(25)})`;
+
+  // 2. Seed memory_consolidation_runs spanning 10d, 20d, 60d, 95d (both project and assistant scopes).
+  for (const [runId, scopeKind, scopeId, ageDays] of [
+    ['run-proj-10d', 'project', '101', 10],
+    ['run-proj-20d', 'project', '101', 20],
+    ['run-proj-60d', 'project', '101', 60],
+    ['run-proj-95d', 'project', '101', 95],
+    ['run-asst-45d', 'personal_assistant', 'u1', 45],
+    ['run-asst-95d', 'personal_assistant', 'u1', 95],
+  ]) {
+    await sql`INSERT INTO memory_consolidation_runs(id,scope_kind,scope_id,logical_day,trigger,status,started_at,finished_at)
+      VALUES(${runId},${scopeKind},${scopeId},${agoIso(ageDays).slice(0, 10)},'nightly','completed',${agoIso(ageDays)},${agoIso(ageDays)})`;
+  }
+
+  const cleanup = new RetentionCleanup(store, undefined, { now: () => nowMs });
+  t.after(() => cleanup.stop());
+  const summary = await cleanup.run();
+
+  // Only truly stale thread #252 is pruned; #91, #177, #188, and open-PR #300 are all preserved!
+  assert.deepEqual(summary.dispatch_threads, { count: 1, failed: 0 });
+  assert.deepEqual(
+    (await sql`SELECT thread_key FROM dispatch_threads ORDER BY thread_key`).map(r => r.thread_key),
+    ['101:issue:177', '101:issue:188', '101:issue:300', '101:issue:91'],
+  );
+
+  // Under trajectory_days=14, consolidation runs <90d (including 20d, 45d, 60d) are preserved; only 95d runs are pruned.
+  assert.deepEqual(summary.memory_consolidation_runs, { count: 2, failed: 0 });
+  assert.deepEqual(
+    (await sql`SELECT id FROM memory_consolidation_runs ORDER BY id`).map(r => r.id),
+    ['run-asst-45d', 'run-proj-10d', 'run-proj-20d', 'run-proj-60d'],
+  );
+
+  // Longer configured trajectory_days=120 extends consolidation run retention to 120d.
+  await saveRetention(store, 'admin', { trajectory_days: 120 });
+  await sql`INSERT INTO memory_consolidation_runs(id,scope_kind,scope_id,logical_day,trigger,status,started_at,finished_at) VALUES
+    ('run-proj-105d','project','101',${agoIso(105).slice(0, 10)},'nightly','completed',${agoIso(105)},${agoIso(105)}),
+    ('run-proj-125d','project','101',${agoIso(125).slice(0, 10)},'nightly','completed',${agoIso(125)},${agoIso(125)})`;
+  const second = await cleanup.run();
+  assert.deepEqual(second.memory_consolidation_runs, { count: 1, failed: 0 });
+  assert.ok((await sql`SELECT 1 FROM memory_consolidation_runs WHERE id='run-proj-105d'`).length === 1);
+  assert.ok((await sql`SELECT 1 FROM memory_consolidation_runs WHERE id='run-proj-125d'`).length === 0);
+});
