@@ -55,7 +55,7 @@ import { automaticState, failureCause, isAttemptFailure } from './failures.js';
 import { clip, Redactor, sha, operationId, stop, TaskError } from './common.js';
 import { RuleService, resolveRules, ruleErrors, skillIndex, skillFilePath, computerRequest, projectLabels } from '../rules/service.js';
 import { defaultConcurrency } from '../app/settings.js';
-import { continueFinishedReview, resumeFinishedReviews } from '../review/continuation.js';
+import { continueFinishedReview, resumeDormantDevelopments, resumeDormantDevelopmentTask, resumeFinishedReviews } from '../review/continuation.js';
 import { type GitCache } from './git-cache.js';
 import { covers, projectCeiling, stopAboveCeiling, taskRequiredCeiling } from '../projects/ceiling.js';
 import { permissionWaitCode, resumePermissionWaits } from '../tasks/grants.js';
@@ -199,6 +199,7 @@ export class TaskEngine {
     await engineInstance(this.store).start(this.store.pg);
     await this.recoverClaims(true);
     await resumeFinishedReviews(this.store);
+    await resumeDormantDevelopments(this.store);
     const paused = Number((await this.store.pg.sql`SELECT count(*)::int AS n FROM tasks WHERE kind=ANY(${engineKindList}) AND status='queued' AND error_code=${maintenancePaused}`)[0]?.n ?? 0);
     if (paused) console.log(`[engine] ${paused} task(s) paused for maintenance continue now (#1463)`);
   }
@@ -344,10 +345,14 @@ export class TaskEngine {
         this.finishing.delete(task.id);
         running.delete(task.id);
         if (!running.size && this.running.get(repo) === running) this.running.delete(repo);
-        // #770: updates that joined a review while it published (or just after) start its next round once its run has let go.
+        // #770 & #409: updates that joined a review or a dormant bot PR development while its finishing run still held
+        // `task_claims` start its next round once the claim is released.
         if (isRequestedTask(task)) {
-          try { if (await continueFinishedReview(this.store, task.id)) this.scheduleTick(); }
-          catch (error) { console.error(`[engine] task ${task.id} next round: ${(error as Error)?.message}`); }
+          try {
+            const wokeReview = await continueFinishedReview(this.store, task.id);
+            const wokeDev = !wokeReview && await resumeDormantDevelopmentTask(this.store, task.id);
+            if (wokeReview || wokeDev) this.scheduleTick();
+          } catch (error) { console.error(`[engine] task ${task.id} next round: ${(error as Error)?.message}`); }
         }
       }));
       this.active.set(task.id, work);

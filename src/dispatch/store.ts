@@ -15,7 +15,7 @@ import { TaskError } from '../agent/common.js';
 import { captureTaskConfiguration, taskPermissions } from '../tasks/configuration.js';
 import { TaskRecords } from '../tasks/service.js';
 import { deliverCarriedTaskUpdates, recordBotPrDispatchOutcome, refreshBotPrWakeFacts } from '../review/bot-pr-wake.js';
-import { continueDevelopmentTask, continueFinishedReview } from '../review/continuation.js';
+import { continueDevelopmentTask, continueFinishedReview, resumeDormantDevelopmentTask } from '../review/continuation.js';
 import { reviewPacingDetail, scheduleNewReviewTask, slideQueuedPushDebounce } from '../review/pacing.js';
 import { CARETAKING_ADAPTER_ID } from '../caretaking/dispatch.js';
 import { getActiveCaretakingRun } from '../caretaking/storage.js';
@@ -169,7 +169,7 @@ export const decideImmediately = (decider: SyncDecider | null) => { immediate = 
 let wake: (() => void) | null = null;
 export const onDispatchEvent = (callback: (() => void) | null) => { wake = callback; };
 
-const activeStates = ['queued', 'retry_wait', 'waiting_coordination', 'waiting_event', 'waiting_configuration', 'waiting_environment', 'waiting_permission', 'waiting_publication', 'running', 'preparing', 'implementing', 'validating', 'publishing', 'result_ready'];
+const activeStates = ['queued', 'retry_wait', 'waiting_coordination', 'waiting_event', 'waiting_configuration', 'waiting_environment', 'waiting_permission', 'waiting_publication', 'waiting_pr_head', 'running', 'preparing', 'implementing', 'validating', 'publishing', 'result_ready'];
 
 function neededCeilingForOption(work: string): Ceiling {
   if (work === 'development.issue' || work === 'development.pr' || work === 'task.development') return 'develop';
@@ -339,17 +339,26 @@ const continuationColumns = (sql: Queryable) => sql`t.id,t.repository_id,t.kind,
 /** The task holds the `pull_request` write grant. */
 const grantsPullRequest = (sql: Queryable) => sql`EXISTS (SELECT 1 FROM task_write_grants g WHERE g.task_id=t.id
   AND jsonb_typeof(g.writes)='array' AND g.writes ? 'pull_request')`;
-/** A dormant `task.request` development: delivered, unclaimed, holding the `pull_request` grant. */
+/**
+ * A dormant `task.request` development: delivered (`pr_opened`/`completed`) and holding the `pull_request` grant.
+ * Does NOT exclude tasks whose finishing run is still releasing `task_claims`: during teardown (including
+ * `carryRevisionRequests`/`carryUnconsumedTaskUpdates` and `settleProgress`), the task is still this open bot PR's
+ * sole continuous development task. If `continue_task` joins while `task_claims` is held, `join()` persists the update
+ * and `resumeDormantDevelopmentTask()` wakes it as soon as the claim is released.
+ */
 const dormantDevelopment = (sql: Queryable) => sql`t.kind='task.request' AND t.status IN ('pr_opened','completed')
-  AND NOT EXISTS (SELECT 1 FROM task_claims c WHERE c.task_id=t.id) AND ${grantsPullRequest(sql)}`;
+  AND ${grantsPullRequest(sql)}`;
+
+const permanentlyEndedStatuses = new Set(['failed', 'cancelled', 'superseded']);
 
 /**
- * Finds the dormant resumable `task.request` development task (`pr_opened` or `completed`, un-claimed, holding
- * `pull_request` grant) that owns an open bot PR (#1331).
+ * Finds the dormant resumable `task.request` development task (`pr_opened` or `completed`, holding `pull_request`
+ * grant) that owns an open bot PR (#1331).
  * Matches `bot_pull_requests.source_task_id` precisely per PR number (safe for #1314 multi-baseline PRs on the same
- * Issue). When a legacy PR's `source_task_id` is a non-`task.request` task (e.g. `development.issue`), falls back to
- * the latest dormant unified `task.request` on that PR number (if one already exists); otherwise returns undefined so
- * `create_task` can start a unified `task.request` for subsequent rounds to reuse.
+ * Issue). When a legacy PR's `source_task_id` is a non-`task.request` task (e.g. `development.issue`), or a previous
+ * `task.request` source permanently ended (`failed`/`cancelled`/`superseded`), falls back to the latest dormant
+ * unified `task.request` on that PR number (if one already exists); otherwise returns undefined so `create_task` can
+ * start a unified `task.request` for subsequent rounds to reuse.
  */
 export async function findResumableBotPrTask(store: Store, repo: string, prNumber: number): Promise<Row | undefined> {
   const owned = await openBotPr(store, repo, prNumber);
@@ -359,15 +368,96 @@ export async function findResumableBotPrTask(store: Store, repo: string, prNumbe
     const [source] = await sql`SELECT ${continuationColumns(sql)}, ${dormantDevelopment(sql)} AS resumable FROM tasks t
       WHERE t.id=${sourceId} AND t.repository_id=${repo}`;
     if (source?.kind === 'task.request') {
-      if (!source.resumable) return undefined;
-      const { resumable: _, ...task } = source;
-      return oldRow(task) as Row;
+      if (source.resumable) {
+        const { resumable: _, ...task } = source;
+        return oldRow(task) as Row;
+      }
+      if (!permanentlyEndedStatuses.has(String(source.status))) return undefined;
     }
   }
   const [latest] = await sql`SELECT ${continuationColumns(sql)} FROM tasks t
     WHERE t.repository_id=${repo} AND t.object_number=${prNumber} AND t.target_type='pr' AND ${dormantDevelopment(sql)}
     ORDER BY t.updated_at DESC,t.created_at DESC,t.id DESC LIMIT 1`;
   return latest ? oldRow(latest) as Row : undefined;
+}
+
+export type ObjectDevelopmentContinuation =
+  | { kind: 'active'; code: 'development_active' | 'revision_active'; task: Row }
+  | { kind: 'resumable'; code: 'bot_pr_task_resumable'; task: Row };
+
+async function findActiveObjectDevelopmentRow(
+  store: Store,
+  repo: string,
+  targetType: 'issue' | 'pr',
+  targetNumber: number,
+  prefetchedBotPrs?: number[],
+): Promise<{ task: Row; code: 'development_active' | 'revision_active' } | null> {
+  if (!Number.isSafeInteger(targetNumber) || targetNumber < 1) return null;
+  const sql = store.pg.sql;
+  // An active development of any of `numbers`, preferring running tasks, then most recently claimed, then newest.
+  const firstActive = async (type: 'issue' | 'pr', numbers: number[]): Promise<Row | undefined> => {
+    if (!numbers.length) return undefined;
+    const rows = oldRows(await sql`SELECT ${continuationColumns(sql)} FROM tasks t
+      WHERE t.repository_id=${repo} AND t.object_number=ANY(${numbers}::bigint[])
+        AND (t.kind=${type === 'pr' ? 'development.pr' : 'development.issue'}
+          OR t.kind='task.development'
+          OR (t.kind='task.request' AND (t.target_type=${type} OR t.target_type IS NULL) AND ${grantsPullRequest(sql)}))
+        AND t.status=ANY(${activeStates}::text[])
+      ORDER BY CASE WHEN t.status IN ('running','preparing','implementing','validating','publishing','result_ready') THEN 0 ELSE 1 END,
+        (SELECT claimed_at FROM task_claims WHERE task_id=t.id) DESC NULLS LAST,t.created_at DESC,t.id DESC`) as Row[];
+    for (const number of numbers) {
+      const row = rows.find(entry => Number(entry.object_number) === number);
+      if (row) return row;
+    }
+  };
+  const direct = await firstActive(targetType, [targetNumber]);
+  if (direct) {
+    return { task: direct, code: targetType === 'pr' ? 'revision_active' : 'development_active' };
+  }
+  if (targetType === 'pr') {
+    const [owned] = await sql`SELECT p.source_task_id, ${continuationColumns(sql)} FROM bot_pull_requests p
+      LEFT JOIN tasks t ON t.id=p.source_task_id AND t.repository_id=p.repository_id AND t.status=ANY(${activeStates}::text[])
+      WHERE p.repository_id=${repo} AND p.number=${targetNumber}`;
+    if (owned?.source_task_id) {
+      if (owned.id) {
+        const { source_task_id: _, ...rawTask } = owned;
+        const task = oldRow(rawTask) as Row;
+        const isIssueSource = task.kind === 'development.issue'
+          || (() => { try { return taskInput(store, task.input)?.target?.type === 'issue'; } catch { return false; } })();
+        return { task, code: isIssueSource ? 'development_active' : 'revision_active' };
+      }
+    } else {
+      const rootIssue = await rootIssueOfBotPr(store, repo, targetNumber);
+      const linked = rootIssue ? await firstActive('issue', [rootIssue]) : undefined;
+      if (linked) return { task: linked, code: 'development_active' };
+    }
+  } else {
+    const botPrs = prefetchedBotPrs ?? await botPullRequestsOfIssue(store, repo, targetNumber);
+    const linked = await firstActive('pr', botPrs);
+    if (linked) return { task: linked, code: 'revision_active' };
+  }
+  return null;
+}
+
+/**
+ * Single source of truth for whether an Issue or PR currently has an active or resumable continuous development task.
+ * Shared by `continuations()`, `genericRefusal()`, and `checkDecision()` so `bot_pr_task_resumable` /
+ * `development_active` / `revision_active` refusals never disagree with `work.continue` (`continue_task`).
+ */
+export async function findObjectDevelopmentContinuation(
+  store: Store,
+  repo: string,
+  targetType: 'issue' | 'pr',
+  targetNumber: number,
+  prefetchedBotPrs?: number[],
+): Promise<ObjectDevelopmentContinuation | null> {
+  const active = await findActiveObjectDevelopmentRow(store, repo, targetType, targetNumber, prefetchedBotPrs);
+  if (active) return { kind: 'active', code: active.code, task: active.task };
+  if (targetType === 'pr') {
+    const resumable = await findResumableBotPrTask(store, repo, targetNumber);
+    if (resumable) return { kind: 'resumable', code: 'bot_pr_task_resumable', task: resumable };
+  }
+  return null;
 }
 
 function continuationObjectMeta(task: Row): { object_type: string | null; object_number: number | null } {
@@ -415,16 +505,41 @@ export async function continuations(
   const repo = String(event.repository_id);
   const merge = dispatchPayloads(store, event).merge(true);
   const objectNumber = event.object_number ? Number(event.object_number) : 0;
-  const objectType = event.object_type ? String(event.object_type) : (String(merge?.kinds?.[0] || '').endsWith('.pr') ? 'pr' : 'issue');
-  const botPrOpen = objectType === 'pr' && objectNumber > 0 && await isBotPrOpen(store, repo, objectNumber);
-
-  if ((!merge?.kinds?.length && !botPrOpen) || !objectNumber) {
+  if (!Number.isSafeInteger(objectNumber) || objectNumber < 1) {
     return [];
   }
-  const mergeKinds: string[] = Array.isArray(merge?.kinds) && merge.kinds.length ? merge.kinds : ['development.pr'];
+  const rawObjectType = event.object_type ? String(event.object_type) : '';
+  const objectType: 'issue' | 'pr' = rawObjectType === 'pr' || rawObjectType === 'pull_request'
+    ? 'pr'
+    : rawObjectType === 'issue'
+      ? 'issue'
+      : (String(merge?.kinds?.[0] || '').endsWith('.pr') ? 'pr' : 'issue');
+
+  const issueBotPrs = objectType === 'issue' ? await botPullRequestsOfIssue(store, repo, objectNumber) : [];
+  const objectDev = await findObjectDevelopmentContinuation(store, repo, objectType, objectNumber, issueBotPrs);
+  const botPrOpen = objectType === 'pr' && (objectDev?.kind === 'resumable' || await isBotPrOpen(store, repo, objectNumber));
+
+  // Linked open bot PRs of an Issue share the same Object Manager thread (`<repo>:issue:<N>`): expose their
+  // resumable dormant development tasks so targeting `pr #<M>` from an Issue event never deadlocks.
+  const issueLinkedResumable: Row[] = [];
+  if (objectType === 'issue' && issueBotPrs.length) {
+    for (const prNumber of issueBotPrs) {
+      const prDev = await findObjectDevelopmentContinuation(store, repo, 'pr', prNumber);
+      if (prDev?.kind === 'resumable' && !issueLinkedResumable.some(t => String(t.id) === String(prDev.task.id))) {
+        issueLinkedResumable.push(prDev.task);
+      }
+    }
+  }
+
+  const hasDevContinuation = Boolean(objectDev || issueLinkedResumable.length);
+  if (!merge?.kinds?.length && !botPrOpen && !hasDevContinuation) {
+    return [];
+  }
+  const mergeKinds: string[] = Array.isArray(merge?.kinds) && merge.kinds.length
+    ? merge.kinds
+    : [objectType === 'pr' ? 'development.pr' : 'development.issue'];
   const preferDev = String(mergeKinds[0] || '').startsWith('development.') || botPrOpen;
   const allowReviews = mergeKinds.some((k: unknown) => String(k).startsWith('review.'));
-  const allowDev = mergeKinds.some((k: unknown) => String(k).startsWith('development.')) || botPrOpen;
   const onlyDev = mergeKinds.every((k: unknown) => String(k).startsWith('development.'));
   const sql = store.pg.sql;
   // Running tasks first, then the most recently claimed (an unclaimed one last, as SQLite sorted NULL), then the newest.
@@ -440,6 +555,7 @@ export async function continuations(
   }
   const seenIds = new Set(active.map(t => String(t.id)));
   const add = (rows: Row[]) => { for (const row of rows) if (!seenIds.has(String(row.id))) { seenIds.add(String(row.id)); active.push(row); } };
+  if (objectDev?.kind === 'active') add([objectDev.task]);
   if (objectType === 'pr') {
     // The bot PR's source task when it is still active; otherwise the developments of the Issue it was opened from.
     const [owned] = await sql`SELECT p.source_task_id, ${continuationColumns(sql)} FROM bot_pull_requests p
@@ -455,10 +571,9 @@ export async function continuations(
           AND t.status=ANY(${activeStates}::text[])
         ORDER BY t.created_at DESC,t.id DESC`) as Row[]);
     }
-  } else if (objectType === 'issue') {
-    const botPrs = await botPullRequestsOfIssue(store, repo, objectNumber);
-    if (botPrs.length) add(oldRows(await sql`SELECT ${continuationColumns(sql)} FROM tasks t
-      WHERE t.repository_id=${repo} AND t.object_number=ANY(${botPrs}::bigint[])
+  } else if (objectType === 'issue' && issueBotPrs.length) {
+    add(oldRows(await sql`SELECT ${continuationColumns(sql)} FROM tasks t
+      WHERE t.repository_id=${repo} AND t.object_number=ANY(${issueBotPrs}::bigint[])
         AND (t.kind='development.pr' OR (t.kind='task.request' AND t.target_type='pr' AND ${grantsPullRequest(sql)}))
         AND t.status=ANY(${activeStates}::text[])
       ORDER BY t.created_at DESC,t.id DESC`) as Row[]);
@@ -481,20 +596,33 @@ export async function continuations(
   const running = (task: Row) => ['running', 'preparing', 'implementing', 'validating', 'publishing', 'result_ready'].includes(String(task.status));
   const latest = active.find(running);
   const joinable = [...(latest ? [latest] : []), ...active.filter(task => !running(task))].slice(0, 5);
-  // Expose the dormant PR development task (`pr_opened`/`completed`) when no active dev task is already handling this open bot PR (#1331).
-  if (botPrOpen && allowDev && !joinable.some(isDevRow)) {
-    const resumable = await findResumableBotPrTask(store, repo, objectNumber);
-    if (resumable && !joinable.some(t => String(t.id) === String(resumable.id))) {
-      joinable.unshift(resumable);
+
+  // Guarantee canonical development continuations (active or dormant resumable) are never dropped by `latest` or the
+  // 5-item cap, keeping `work.continue` strictly aligned with `genericRefusal()`'s single source of truth.
+  const pinnedIds = new Set<string>();
+  const ensurePinned = (task: Row) => {
+    const id = String(task.id);
+    pinnedIds.add(id);
+    if (joinable.some(t => String(t.id) === id)) return;
+    if (joinable.length >= 5) {
+      const dropFromEnd = [...joinable].reverse().findIndex(t => !pinnedIds.has(String(t.id)));
+      if (dropFromEnd >= 0) joinable.splice(joinable.length - 1 - dropFromEnd, 1);
     }
-  }
-  if (!joinable.length && allowReviews) {
+    joinable.unshift(task);
+  };
+  for (const resumable of issueLinkedResumable) ensurePinned(resumable);
+  if (objectDev) ensurePinned(objectDev.task);
+
+  const hasPrOrActiveContinuation = objectType === 'pr' ? joinable.length > 0 : active.length > 0;
+  if (!hasPrOrActiveContinuation && allowReviews) {
     const [finished] = oldRows(await sql`SELECT t.id,t.kind,t.status,t.summary,t.created_at,t.object_number,t.input FROM tasks t
       WHERE t.repository_id=${repo} AND t.object_number=${objectNumber} AND t.status='succeeded'
         AND t.kind='task.request' AND (t.target_type IS NULL OR t.target_type=${objectType})
         AND EXISTS (SELECT 1 FROM task_write_grants g WHERE g.task_id=t.id AND jsonb_typeof(g.writes)='array' AND g.writes ? 'review')
       ORDER BY t.updated_at DESC,t.created_at DESC,t.id DESC LIMIT 1`) as Row[];
-    if (finished) joinable.push(finished);
+    if (finished && !joinable.some(t => String(t.id) === String(finished.id))) {
+      joinable.push(finished);
+    }
   }
   return joinable.map(task => toContinueOption(task));
 }
@@ -588,39 +716,8 @@ export async function findActiveObjectDevelopment(
   targetType: 'issue' | 'pr',
   targetNumber: number,
 ): Promise<{ id: string; status: string; code: 'development_active' | 'revision_active' } | null> {
-  const sql = store.pg.sql, states = [...activeStates, 'waiting_pr_head'];
-  // An active development of any of `numbers`, the first number that has one.
-  const firstActive = async (type: 'issue' | 'pr', numbers: number[]) => {
-    if (!numbers.length) return undefined;
-    const rows = await sql`SELECT t.id,t.status,t.object_number FROM tasks t WHERE t.repository_id=${repo} AND t.object_number=ANY(${numbers}::bigint[])
-      AND (t.kind=${type === 'pr' ? 'development.pr' : 'development.issue'} OR (t.kind='task.request' AND t.target_type=${type} AND ${grantsPullRequest(sql)}))
-      AND t.status=ANY(${states}::text[])`;
-    for (const number of numbers) { const row = rows.find(entry => Number(entry.object_number) === number); if (row) return row; }
-  };
-  const direct = await firstActive(targetType, [targetNumber]);
-  if (direct) {
-    return { id: String(direct.id), status: String(direct.status), code: targetType === 'pr' ? 'revision_active' : 'development_active' };
-  }
-  if (targetType === 'pr') {
-    const [owned] = await sql`SELECT p.source_task_id,t.id,t.kind,t.status,t.input FROM bot_pull_requests p
-      LEFT JOIN tasks t ON t.id=p.source_task_id AND t.repository_id=p.repository_id AND t.status=ANY(${states}::text[])
-      WHERE p.repository_id=${repo} AND p.number=${targetNumber}`;
-    if (owned?.source_task_id) {
-      if (owned.id) {
-        const isIssueSource = owned.kind === 'development.issue'
-          || (() => { try { return taskInput(store, oldRow({ input: owned.input }).input)?.target?.type === 'issue'; } catch { return false; } })();
-        return { id: String(owned.id), status: String(owned.status), code: isIssueSource ? 'development_active' : 'revision_active' };
-      }
-    } else {
-      const rootIssue = await rootIssueOfBotPr(store, repo, targetNumber);
-      const linked = rootIssue ? await firstActive('issue', [rootIssue]) : undefined;
-      if (linked) return { id: String(linked.id), status: String(linked.status), code: 'development_active' };
-    }
-  } else {
-    const linked = await firstActive('pr', await botPullRequestsOfIssue(store, repo, targetNumber));
-    if (linked) return { id: String(linked.id), status: String(linked.status), code: 'revision_active' };
-  }
-  return null;
+  const active = await findActiveObjectDevelopmentRow(store, repo, targetType, targetNumber);
+  return active ? { id: String(active.task.id), status: String(active.task.status), code: active.code } : null;
 }
 
 /** Checks whether creating a generic `task.request` with `(role, writes, target)` is currently allowed by ceiling & object state. */
@@ -668,13 +765,17 @@ export async function genericRefusal(
     if (target.type === 'issue' && !await actionsDevelopmentAllowed(store, repo, target.number)) {
       return { work: 'pull_request', code: 'actions_development_not_allowed', reason: '这是 Actions 失败提报的 Issue，项目已关闭 Actions 失败处理或权限上限不到「可开 PR」（develop）。' };
     }
-    const active = await findActiveObjectDevelopment(store, repo, target.type, target.number);
-    if (active) {
+    const existing = await findObjectDevelopmentContinuation(store, repo, target.type, target.number);
+    if (existing?.kind === 'active') {
+      const taskId = String(existing.task.id);
+      const continuable = context.continuations.some(option => option.task_id === taskId);
       return {
         work: 'pull_request',
-        code: active.code,
-        task_id: active.id,
-        reason: `这个 ${target.type === 'pr' ? 'PR' : 'Issue'} 已有进行中的开发/修订任务（${active.status}），请用 continue_task 续接。`,
+        code: existing.code,
+        task_id: taskId,
+        reason: continuable
+          ? `这个 ${target.type === 'pr' ? 'PR' : 'Issue'} 已有进行中的开发/修订任务（${existing.task.status}），请用 continue_task 续接。`
+          : `目标 ${target.type === 'pr' ? 'PR' : 'Issue'} #${target.number} 已有进行中的开发/修订任务（${existing.task.status}，task_id=${taskId}）；该任务不在当前事件对象的 work.continue 中，不能重复新建 pull_request 任务，也不可跨对象调用 continue_task，请改用 manage_task 或仅回复/忽略。`,
       };
     }
     if (target.type === 'pr') {
@@ -686,13 +787,16 @@ export async function genericRefusal(
           reason: '这是他人开启的 PR，禁止授予 pull_request 写分支权限；请直接分析日志并回复，或派发只读分析任务（writes: ["github"] 或按需 ["actions_rerun"]）。',
         };
       }
-      const resumable = await findResumableBotPrTask(store, repo, target.number);
-      if (resumable) {
+      if (existing?.kind === 'resumable') {
+        const taskId = String(existing.task.id);
+        const continuable = context.continuations.some(option => option.task_id === taskId);
         return {
           work: 'pull_request',
           code: 'bot_pr_task_resumable',
-          task_id: String(resumable.id),
-          reason: `这个开放中的 bot PR 已有可续接的主开发任务（${resumable.status}），请调用 continue_task 续接同一任务以复用工作区与会话。`,
+          task_id: taskId,
+          reason: continuable
+            ? `这个开放中的 bot PR 已有可续接的主开发任务（${existing.task.status}），请调用 continue_task 续接同一任务以复用工作区与会话。`
+            : `目标开放中的 bot PR #${target.number} 已有主开发任务（${existing.task.status}，task_id=${taskId}）；该任务不在当前事件对象的 work.continue 中，不能跨对象新建重复 pull_request 任务或调用 continue_task，请直接回复/忽略，由该 PR 自身事件触发续接。`,
         };
       }
     }
@@ -1186,12 +1290,14 @@ async function join(store: Store, event: Row, taskId: string, decision: Decision
     && ['pr_opened', 'completed'].includes(String(task.status))
     && (await taskPermissions(store, task)).writes.includes('pull_request');
   let recordedRequests: any[] = [];
+  let insertedUpdate = false;
   if (merge) {
     const wake = dispatchUpdateRef(store, String(event.id));
     const update = { ...wake, at: event.created_at ?? new Date().toISOString() };
     // The update row is written now, before the PostgreSQL half commits: the round started below reads it. Its event key
     // keeps it once, so the event applied again merges nothing twice.
     const inserted = await insertReviewUpdate(store, taskId, String(task.repository_id), merge.key, update);
+    insertedUpdate = inserted.changes > 0;
     if (inserted.changes) {
       const input = taskInput(store, task.input);
       const isDevWithPr = task.kind === 'development.pr' || task.kind === 'development.issue' || (task.kind === 'task.request' && (input.target?.type === 'pr' || input.target?.type === 'issue' || Boolean(input.bot_pr) || Boolean(input.pr_number)) && (await taskPermissions(store, task)).writes.includes('pull_request'));
@@ -1290,7 +1396,42 @@ async function join(store: Store, event: Row, taskId: string, decision: Decision
     detail: `Manager 把事件「${event.summary}」续接到这个任务：${decision.reason}`,
   });
   if (task.status === 'succeeded') await continueFinishedReview(store, taskId);
-  if (isDormantDev) await continueDevelopmentTask(store, taskId, event, merge, decision.reason);
+  if (isDormantDev) {
+    if (!merge) {
+      const fallbackKey = `${task.repository_id}:dispatch.continue:${event.id}:${taskId}`;
+      const inserted = await insertReviewUpdate(store, taskId, String(task.repository_id), fallbackKey, {
+        event: String(event.type || 'dispatch'),
+        reason: String(event.type || 'continued'),
+        summary: String(event.summary || ''),
+        continuation_reason: decision.reason,
+        event_id: String(event.id),
+        at: event.created_at ?? new Date().toISOString(),
+      });
+      insertedUpdate = inserted.changes > 0;
+    }
+    let woke = await continueDevelopmentTask(store, taskId, event, merge, decision.reason);
+    if (!woke && !insertedUpdate) {
+      const fallbackKey = `${task.repository_id}:dispatch.continue:${event.id}:${taskId}`;
+      await insertReviewUpdate(store, taskId, String(task.repository_id), fallbackKey, {
+        event: String(event.type || 'dispatch'),
+        reason: String(event.type || 'continued'),
+        summary: String(event.summary || ''),
+        continuation_reason: decision.reason,
+        event_id: String(event.id),
+        at: event.created_at ?? new Date().toISOString(),
+      });
+      woke = await continueDevelopmentTask(store, taskId, event, merge, decision.reason);
+    }
+    if (!woke) {
+      // The previous round's finishing run still held `task_claims`. Closing the commit-vs-release visibility window:
+      // once this transaction commits its `review_updates` row, retry wake-up immediately (and `TaskEngine` also calls
+      // `resumeDormantDevelopmentTask` right after deleting `task_claims`).
+      await store.pg.afterCommit(async () => {
+        try { await resumeDormantDevelopmentTask(store, taskId); }
+        catch (error) { console.error(`[dispatch] deferred dormant wake for task ${taskId}: ${(error as Error)?.message}`); }
+      });
+    }
+  }
   if (recordedRequests.length) {
     const [ownedPr] = await store.pg.sql`SELECT number FROM bot_pull_requests WHERE repository_id=${String(task.repository_id)} AND source_task_id=${taskId}
       ORDER BY number DESC LIMIT 1`;

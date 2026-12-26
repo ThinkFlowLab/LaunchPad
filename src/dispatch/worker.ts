@@ -136,7 +136,7 @@ export class Dispatcher {
           });
       const applied = await applyDecision(this.store, event, {
         ...decision,
-        seen: context.continuations.map(option => option.id),
+        seen: decision.seen ?? context.continuations.map(option => option.id),
         configuration_seen: context.configuration && { manager: context.configuration.manager.revision, roles: context.configuration.roles.revision },
       }, lease);
       if (applied.created.length || applied.continued.length) this.onApplied();
