@@ -151,6 +151,15 @@ export function validateCloneUrl(url: string): URL | null {
   }
 }
 
+export function normalizeGitBranchRef(ref: unknown): string | null {
+  if (typeof ref !== 'string') return null;
+  const trimmed = ref.trim();
+  if (!trimmed || trimmed.startsWith('refs/tags/')) return null;
+  const stripped = trimmed.replace(/^refs\/heads\//, '');
+  if (!stripped || HEX40.test(stripped)) return null;
+  return stripped;
+}
+
 export function validateBotBranchName(branch: string, defaultBranch: string, baseBranch?: string | null): string | null {
   const trimmed = branch.trim().replace(/^refs\/heads\//, '');
   if (!trimmed || trimmed.length > 200) return 'Branch name must be 1-200 characters.';
@@ -165,10 +174,72 @@ export function validateBotBranchName(branch: string, defaultBranch: string, bas
   return null;
 }
 
+/**
+ * Resolves an owned `bot/*` branch explicitly attached to or targeted by a task (an adopted bot PR head branch
+ * `bot_pr.head.ref`, `input.bot_branch`, or an explicit `bot/*` ref on a `branch`/`issue` target), distinct from the
+ * repository's protected/target merge base branch (`defaultBranch` / `policyBase`).
+ */
+export function resolveTaskOwnedBotBranch(
+  input: any,
+  defaultBranch?: string | null,
+  policyBase?: string | null,
+): string | null {
+  const nonBotBranch = normalizeGitBranchRef(input?.non_bot_branch);
+  const targetRef =
+    input?.target?.type === 'branch' || input?.target?.type === 'issue'
+      ? normalizeGitBranchRef(input?.target?.ref)
+      : null;
+  const candidates = [
+    normalizeGitBranchRef(input?.bot_pr?.head?.ref),
+    normalizeGitBranchRef(input?.bot_branch),
+    normalizeGitBranchRef(input?.target_meta?.bot_branch),
+    targetRef && targetRef.startsWith('bot/') ? targetRef : null,
+  ];
+  const def = normalizeGitBranchRef(defaultBranch) ?? '';
+  const pol = normalizeGitBranchRef(policyBase);
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    if (nonBotBranch && candidate === nonBotBranch) continue;
+    if (validateBotBranchName(candidate, def, pol) === null) return candidate;
+  }
+  return null;
+}
+
+/**
+ * Resolves a task's PR merge target base branch (e.g. `main` or `release/v2`), ensuring an owned `bot/*` head/checkout
+ * branch recorded in `input.base_branch` or `target_meta.base_ref` is never mistaken for the protected base branch.
+ */
+export function resolveTaskBaseBranch(
+  input: any,
+  options: {
+    defaultBranch?: string | null;
+    policyBase?: string | null;
+    adoptedPrBaseRef?: string | null;
+    ownedBotBranch?: string | null;
+  } = {},
+): string | null {
+  const def = normalizeGitBranchRef(options.defaultBranch ?? input?.default_branch);
+  const pol = normalizeGitBranchRef(options.policyBase);
+  const ownedBot = options.ownedBotBranch !== undefined
+    ? normalizeGitBranchRef(options.ownedBotBranch)
+    : resolveTaskOwnedBotBranch(input, def, pol);
+  const prBase = normalizeGitBranchRef(options.adoptedPrBaseRef ?? input?.bot_pr?.base?.ref);
+  const inputBase = normalizeGitBranchRef(input?.base_branch);
+  const metaBase = normalizeGitBranchRef(input?.target_meta?.base_ref);
+
+  const isOwnedBotCheckout = (branch: string | null): boolean =>
+    Boolean(branch && ownedBot && branch === ownedBot && branch !== def && (!pol || branch !== pol));
+
+  const primary = inputBase ?? metaBase ?? prBase;
+  if (primary && !isOwnedBotCheckout(primary)) return primary;
+  if (prBase && !isOwnedBotCheckout(prBase)) return prBase;
+  if (metaBase && !isOwnedBotCheckout(metaBase)) return metaBase;
+  if (pol && !isOwnedBotCheckout(pol)) return pol;
+  return def ?? primary ?? null;
+}
+
 export function defaultTaskBotBranch(task: Row, input: any, defaultBranch: string): string {
-  const adopted = typeof input?.bot_pr?.head?.ref === 'string' && input.bot_pr.head.ref.trim()
-    ? input.bot_pr.head.ref.trim()
-    : null;
+  const adopted = resolveTaskOwnedBotBranch(input, defaultBranch);
   if (adopted) return adopted;
   const target = input?.target && typeof input.target === 'object' ? input.target : null;
   const issueNumber = target?.type === 'issue' && Number.isSafeInteger(Number(target.number)) && Number(target.number) > 0
@@ -177,8 +248,8 @@ export function defaultTaskBotBranch(task: Row, input: any, defaultBranch: strin
       ? Number(task.object_number)
       : null);
   if (issueNumber != null) {
-    const base = String(input?.base_branch || '').trim();
     const def = String(input?.default_branch || defaultBranch || '').trim();
+    const base = resolveTaskBaseBranch(input, { defaultBranch: def }) ?? '';
     if (!base || base === def) return `bot/issue-${issueNumber}`;
     const slug = base.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'base';
     return `bot/issue-${issueNumber}-${slug}`;
@@ -193,33 +264,72 @@ export async function resolveTaskBotBranch(
   requestedBranch: string | undefined,
   defaultBranch: string,
   baseBranch: string,
-): Promise<{ ok: true; branch: string; ownerTaskId: string; existingPr: Row | null } | { ok: false; error: string; detail: string }> {
+  policyBase?: string | null,
+): Promise<{ ok: true; branch: string; baseBranch: string; ownerTaskId: string; existingPr: Row | null } | { ok: false; error: string; detail: string }> {
   const repoId = String(task.repository_id);
   const sql = store.pg.sql;
-  const [ownedTaskPr] = await sql<Row[]>`SELECT b.* FROM bot_pull_requests b
+  let effectivePolicyBase: string | null;
+  if (policyBase !== undefined) {
+    effectivePolicyBase = normalizeGitBranchRef(policyBase);
+  } else {
+    const [policyRow] = await sql<Row[]>`SELECT base_branch FROM policies WHERE repository_id=${repoId}`.catch(() => []);
+    effectivePolicyBase = normalizeGitBranchRef(policyRow?.base_branch);
+  }
+  const explicitBotBranch = resolveTaskOwnedBotBranch(input, defaultBranch, effectivePolicyBase);
+
+  const [ownedTaskPr] = await sql<Row[]>`SELECT b.*,s.state AS pr_state,s.base_ref AS pr_base_ref FROM bot_pull_requests b
     LEFT JOIN bot_pr_states s ON s.repository_id=b.repository_id AND s.number=b.number
     WHERE b.repository_id=${repoId} AND b.source_task_id=${String(task.id)} AND coalesce(s.state,'open')='open'
     ORDER BY b.number DESC LIMIT 1`;
-  const adoptedPrNumber = Number.isSafeInteger(Number(input?.bot_pr?.number)) && Number(input.bot_pr.number) > 0
+  let adoptedPrNumber = Number.isSafeInteger(Number(input?.bot_pr?.number)) && Number(input.bot_pr.number) > 0
     ? Number(input.bot_pr.number)
     : ownedTaskPr ? Number(ownedTaskPr.number) : null;
-  const [savedPr] = adoptedPrNumber ? await sql<Row[]>`SELECT b.*,s.state AS pr_state FROM bot_pull_requests b
+  const [savedPr] = adoptedPrNumber ? await sql<Row[]>`SELECT b.*,s.state AS pr_state,s.base_ref AS pr_base_ref FROM bot_pull_requests b
     LEFT JOIN bot_pr_states s ON s.repository_id=b.repository_id AND s.number=b.number
     WHERE b.repository_id=${repoId} AND b.number=${adoptedPrNumber}` : [];
-  const adoptedPrRowRaw = savedPr ?? ownedTaskPr ?? null;
-  const adoptedPrRow = adoptedPrRowRaw && String(adoptedPrRowRaw.pr_state || 'open').toLowerCase() === 'closed'
+  let adoptedPrRowRaw = savedPr ?? ownedTaskPr ?? null;
+  let adoptedPrRow = adoptedPrRowRaw && String(adoptedPrRowRaw.pr_state || 'open').toLowerCase() === 'closed'
     ? null
     : adoptedPrRowRaw;
-  const adoptedBranch = typeof input?.bot_pr?.head?.ref === 'string' && input.bot_pr.head.ref.trim()
-    ? input.bot_pr.head.ref.trim()
-    : (typeof adoptedPrRow?.branch === 'string' && adoptedPrRow.branch.trim() ? adoptedPrRow.branch.trim() : null);
+  if (!adoptedPrRow && explicitBotBranch) {
+    const [branchPr] = await sql<Row[]>`SELECT b.*,s.state AS pr_state,s.base_ref AS pr_base_ref FROM bot_pull_requests b
+      LEFT JOIN bot_pr_states s ON s.repository_id=b.repository_id AND s.number=b.number
+      WHERE b.repository_id=${repoId} AND b.branch=${explicitBotBranch} AND coalesce(s.state,'open')='open'
+      ORDER BY b.number DESC LIMIT 1`;
+    if (branchPr) {
+      adoptedPrRow = branchPr;
+      adoptedPrNumber = Number(branchPr.number);
+    }
+  }
+  const adoptedBranch =
+    normalizeGitBranchRef(input?.bot_pr?.head?.ref) ??
+    normalizeGitBranchRef(adoptedPrRow?.branch) ??
+    explicitBotBranch;
+
+  const rawBase = normalizeGitBranchRef(baseBranch);
+  const isPollutedBase = Boolean(
+    rawBase &&
+    adoptedBranch &&
+    rawBase === adoptedBranch &&
+    rawBase !== defaultBranch &&
+    (!effectivePolicyBase || rawBase !== effectivePolicyBase),
+  );
+  const resolvedBaseBranch =
+    (isPollutedBase
+      ? resolveTaskBaseBranch(input, {
+          defaultBranch,
+          policyBase: effectivePolicyBase,
+          adoptedPrBaseRef: adoptedPrRow?.pr_base_ref,
+          ownedBotBranch: adoptedBranch,
+        })
+      : rawBase) ?? defaultBranch;
 
   const defaultBranchForTask = adoptedBranch || defaultTaskBotBranch(task, input, defaultBranch);
   const branch = requestedBranch !== undefined && requestedBranch.trim()
     ? requestedBranch.trim().replace(/^refs\/heads\//, '')
     : defaultBranchForTask;
 
-  const nameError = validateBotBranchName(branch, defaultBranch, baseBranch);
+  const nameError = validateBotBranchName(branch, defaultBranch, resolvedBaseBranch);
   if (nameError) {
     return { ok: false, error: 'branch_not_owned', detail: nameError };
   }
@@ -227,11 +337,14 @@ export async function resolveTaskBotBranch(
     return {
       ok: false,
       error: 'branch_not_owned',
-      detail: `This task is attached to existing bot PR #${adoptedPrNumber} on branch "${adoptedBranch}". Push to "${adoptedBranch}" (or omit branch) instead of "${branch}".`,
+      detail: adoptedPrNumber
+        ? `This task is attached to existing bot PR #${adoptedPrNumber} on branch "${adoptedBranch}". Push to "${adoptedBranch}" (or omit branch) instead of "${branch}".`
+        : `This task targets existing bot branch "${adoptedBranch}". Push to "${adoptedBranch}" (or omit branch) instead of "${branch}".`,
     };
   }
   const existingOwner = await botBranchOwner(store, repoId, branch);
-  const ownerTaskId = adoptedBranch && existingOwner ? String(existingOwner) : String(task.id);
+  const hasAdoptedPr = Boolean(adoptedPrRow || (Number.isSafeInteger(Number(input?.bot_pr?.number)) && Number(input.bot_pr.number) > 0));
+  const ownerTaskId = hasAdoptedPr && existingOwner ? String(existingOwner) : String(task.id);
   if (existingOwner && String(existingOwner) !== String(task.id) && !adoptedBranch) {
     // Allow reclaiming a deterministic per-baseline branch ONLY if no other open bot PR currently holds it.
     const [openOtherPr] = await sql<Row[]>`SELECT b.number,b.source_task_id FROM bot_pull_requests b
@@ -246,7 +359,7 @@ export async function resolveTaskBotBranch(
       };
     }
   }
-  return { ok: true, branch, ownerTaskId, existingPr: adoptedPrRow };
+  return { ok: true, branch, baseBranch: resolvedBaseBranch, ownerTaskId, existingPr: adoptedPrRow };
 }
 
 export interface DiffRawEntry {

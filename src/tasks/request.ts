@@ -1,4 +1,4 @@
-import { botBranchOwner, ownedBotPr, reviewObject } from '../review/repo.js';
+import { botBranchOwner, ownedBotPr, registerBotPr, reviewObject } from '../review/repo.js';
 import { RUNNER_TRANSFER_CHUNK_BYTES, commandTool, resolveCommandTimeout, runCommand } from '../agent/command.js';
 import { versionTools, versionTool } from './versions.js';
 import { applyIntegration, integratedPublication } from './integration.js';
@@ -41,7 +41,7 @@ import { writeBoardDataTool } from '../public-board/task-data.js';
 import type { PublicBoards } from '../public-board/service.js';
 import { scheduledIssueWrite } from './schedule-write.js';
 import { githubWriteTool, grantedGithubWriteTool, withMergePolicy } from '../github/write.js';
-import { pushBotBranchTool, hasCommit, isAncestor } from '../github/git-push.js';
+import { pushBotBranchTool, hasCommit, isAncestor, normalizeGitBranchRef, validateBotBranchName } from '../github/git-push.js';
 import { linkedIssueNumbers, reviewWalkthroughInstructions } from '../review/walkthrough.js';
 import { reviewScanSummary, runReviewPreScan, type ReviewScanResult } from '../review/pre-scan.js';
 import { CODE_REVIEW_CHECK_NAME, concludeCodeReviewCheckRun, startCodeReviewCheckRun } from '../review/check-run.js';
@@ -843,7 +843,7 @@ export async function runRequest(
         const pr = await github.object('review.pr', Number(input.bot_pr.number));
         const owned = await ownedBotPr(store, String(task.repository_id), Number(pr.number));
         assertOwnedPR(owned, pr, github.actorId, String(task.repository_id));
-        if (pr.state !== 'open' || pr.draft === true) {
+        if (pr.state !== 'open' || (pr.draft === true && !input.allow_draft_bot_pr)) {
           stop('object_closed_or_draft', 'cancelled', `PR #${pr.number} 已关闭或变为草稿，state=${pr.state}，draft=${pr.draft === true}。`);
         }
         const candidate = await savedDevelopmentCandidate(store, String(task.id));
@@ -982,6 +982,84 @@ export async function runRequest(
       const policyBase = String(capturedPolicy?.base_branch || '').trim();
       let baseBranch = github.defaultBranch;
       const mirrorRefs = new Set<string>([`refs/heads/${github.defaultBranch}`]);
+
+      const fallbackBase = policyBase || github.defaultBranch;
+      const resolveOwnedBotBranchTarget = async (
+        branchCandidate: string,
+      ): Promise<
+        | { kind: 'not_bot_branch' }
+        | { kind: 'non_bot_pr'; pr: any; branch: string }
+        | { kind: 'bot_pr'; pr: any; branch: string; baseBranch: string }
+        | { kind: 'bot_branch'; branch: string; baseBranch: string }
+      > => {
+        if (!branchCandidate.startsWith('bot/') || validateBotBranchName(branchCandidate, github.defaultBranch, fallbackBase) !== null) {
+          return { kind: 'not_bot_branch' };
+        }
+        const repoId = String(task.repository_id);
+        const knownBranchPrs = await store.pg.sql<Row[]>`SELECT b.number,b.pr_id,b.author_id,b.head_repository_id,b.branch,b.sha,b.source_task_id,s.state AS pr_state
+          FROM bot_pull_requests b
+          LEFT JOIN bot_pr_states s ON s.repository_id=b.repository_id AND s.number=b.number
+          WHERE b.repository_id=${repoId} AND b.branch=${branchCandidate}
+          ORDER BY CASE WHEN coalesce(s.state,'open')='open' THEN 0 ELSE 1 END, b.number DESC
+          LIMIT 5`;
+        if (needPullRead) {
+          for (const row of knownBranchPrs) {
+            const pr = await github.request('GET', github.path(`/pulls/${row.number}`), undefined, true).catch(() => null);
+            if (!pr || pr.state !== 'open') continue;
+            if (pr.head?.ref !== branchCandidate) continue;
+            if (String(row.head_repository_id) !== repoId || String(pr.head?.repo?.id ?? repoId) !== repoId) continue;
+            if (String(pr.user?.id ?? row.author_id) !== String(row.author_id)) continue;
+            if (github.actorId && String(row.author_id) !== String(github.actorId)) continue;
+            const prBase = normalizeGitBranchRef(pr.base?.ref);
+            const resolvedBase = prBase && prBase !== branchCandidate ? prBase : fallbackBase;
+            return { kind: 'bot_pr', pr, branch: branchCandidate, baseBranch: resolvedBase };
+          }
+          const repoOwner = String(repo.full_name || '').split('/')[0] || '';
+          if (repoOwner) {
+            const listed = await github
+              .request('GET', github.path('/pulls?state=open&head=' + encodeURIComponent(`${repoOwner}:${branchCandidate}`)), undefined, true)
+              .catch(() => null);
+            const openOnBranch = Array.isArray(listed)
+              ? listed.find(
+                  (p: any) =>
+                    p &&
+                    String(p.state || '').toLowerCase() === 'open' &&
+                    String(p.head?.ref || '') === branchCandidate &&
+                    (p.head?.repo?.id == null || String(p.head.repo.id) === repoId),
+                )
+              : null;
+            if (openOnBranch && Number.isSafeInteger(Number(openOnBranch.number)) && Number(openOnBranch.number) > 0) {
+              const prNum = Number(openOnBranch.number);
+              const ownedRow = await ownedBotPr(store, repoId, prNum);
+              const authoredByBot = Boolean(
+                ownedRow ||
+                (botIdentity.bot_actor_id && openOnBranch.user?.id != null && String(openOnBranch.user.id) === String(botIdentity.bot_actor_id)),
+              );
+              if (!authoredByBot) {
+                return { kind: 'non_bot_pr', pr: openOnBranch, branch: branchCandidate };
+              }
+              if (!ownedRow && openOnBranch.id != null && github.actorId && String(openOnBranch.user?.id) === String(github.actorId) && String(openOnBranch.head?.repo?.id ?? repoId) === repoId) {
+                const branchOwner = await botBranchOwner(store, repoId, branchCandidate);
+                await registerBotPr(store, {
+                  repository_id: repoId,
+                  number: prNum,
+                  pr_id: String(openOnBranch.id),
+                  author_id: String(github.actorId),
+                  head_repository_id: repoId,
+                  branch: branchCandidate,
+                  sha: String(openOnBranch.head?.sha || ''),
+                  source_task_id: branchOwner ?? '',
+                });
+                await syncBotPullRequestState(store, repoId, openOnBranch);
+              }
+              const prBase = normalizeGitBranchRef(openOnBranch.base?.ref);
+              const resolvedBase = prBase && prBase !== branchCandidate ? prBase : fallbackBase;
+              return { kind: 'bot_pr', pr: openOnBranch, branch: branchCandidate, baseBranch: resolvedBase };
+            }
+          }
+        }
+        return { kind: 'bot_branch', branch: branchCandidate, baseBranch: fallbackBase };
+      };
 
       const loadOwnedBotPrFacts = async (prNum: number, contextPrefix: '' | 'pr_' = 'pr_') => {
         const pr = await github.request('GET', github.path(`/pulls/${prNum}`), undefined, true);
@@ -1167,8 +1245,14 @@ export async function runRequest(
           }
           const pr = await github.request('GET', github.path(`/pulls/${issuePrNumber}`), undefined, true);
           if (!pr || pr.state !== 'open') continue;
-          if (requestedBranch && pr.base?.ref !== requestedBranch) continue;
+          const matchesRequestedHead = Boolean(requestedBranch && pr.head?.ref === requestedBranch);
+          if (requestedBranch && pr.base?.ref !== requestedBranch && !matchesRequestedHead) continue;
+          if (pr.draft === true && !matchesRequestedHead) continue;
           input.bot_pr = pr;
+          if (matchesRequestedHead) {
+            input.bot_branch = requestedBranch!;
+            if (pr.draft === true) input.allow_draft_bot_pr = true;
+          }
           baseBranch = pr.base?.ref || baseBranch;
           mirrorRefs.add(`refs/heads/${baseBranch}`);
           mirrorRefs.add(`refs/pull/${issuePrNumber}/head`);
@@ -1188,12 +1272,42 @@ export async function runRequest(
             const branchCandidate = requestedRef.replace(/^refs\/heads\//, '');
             const branchRef = requestedRef.startsWith('refs/tags/') ? null : await github.ref(branchCandidate);
             if (branchRef?.object?.sha) {
-              baseBranch = branchCandidate;
-              mirrorRefs.add(`refs/heads/${baseBranch}`);
-              targetSha = String(branchRef.object.sha);
-              if (/^[a-f0-9]{40}$/i.test(targetSha)) baseRefSha = targetSha.toLowerCase();
-              // Security boundary: repository skills/AGENTS.md/CLAUDE.md only come from the trusted base branch.
-              if (baseBranch === (policyBase || github.defaultBranch)) trustedSkillSha = targetSha;
+              const botTarget = await resolveOwnedBotBranchTarget(branchCandidate);
+              if (botTarget.kind === 'bot_pr') {
+                input.bot_pr = botTarget.pr;
+                input.bot_branch = branchCandidate;
+                if (botTarget.pr.draft === true) input.allow_draft_bot_pr = true;
+                baseBranch = botTarget.baseBranch;
+                mirrorRefs.add(`refs/heads/${baseBranch}`);
+                mirrorRefs.add(`refs/heads/${branchCandidate}`);
+                mirrorRefs.add(`refs/pull/${botTarget.pr.number}/head`);
+                targetSha = /^[a-f0-9]{40}$/i.test(String(botTarget.pr.head?.sha || '')) ? String(botTarget.pr.head.sha) : String(branchRef.object.sha);
+                const baseRefObj = await github.ref(baseBranch).catch(() => null);
+                baseRefSha = /^[a-f0-9]{40}$/i.test(String(baseRefObj?.object?.sha || ''))
+                  ? String(baseRefObj.object.sha).toLowerCase()
+                  : /^[a-f0-9]{40}$/i.test(String(botTarget.pr.base?.sha || ''))
+                    ? String(botTarget.pr.base.sha).toLowerCase()
+                    : undefined;
+                targetContextFiles['bot_pr.json'] = JSON.stringify(botTarget.pr, null, 2);
+              } else if (botTarget.kind === 'bot_branch') {
+                input.bot_branch = branchCandidate;
+                baseBranch = botTarget.baseBranch;
+                mirrorRefs.add(`refs/heads/${baseBranch}`);
+                mirrorRefs.add(`refs/heads/${branchCandidate}`);
+                targetSha = String(branchRef.object.sha);
+                const baseRefObj = await github.ref(baseBranch).catch(() => null);
+                if (/^[a-f0-9]{40}$/i.test(String(baseRefObj?.object?.sha || ''))) {
+                  baseRefSha = String(baseRefObj.object.sha).toLowerCase();
+                }
+              } else {
+                if (botTarget.kind === 'non_bot_pr') input.non_bot_branch = branchCandidate;
+                baseBranch = branchCandidate;
+                mirrorRefs.add(`refs/heads/${baseBranch}`);
+                targetSha = String(branchRef.object.sha);
+                if (/^[a-f0-9]{40}$/i.test(targetSha)) baseRefSha = targetSha.toLowerCase();
+                // Security boundary: repository skills/AGENTS.md/CLAUDE.md only come from the trusted base branch.
+                if (baseBranch === (policyBase || github.defaultBranch)) trustedSkillSha = targetSha;
+              }
             } else if (requestedRef.startsWith('refs/heads/')) {
               stop('target_branch_not_found', 'waiting_configuration', `目标分支 ${branchCandidate} 不存在或无法读取。`);
             } else {
@@ -1239,6 +1353,7 @@ export async function runRequest(
           base_ref: baseBranch,
           ...(targetSpec.ref?.trim() ? { ref: targetSpec.ref.trim() } : {}),
           ...(baseRefSha ? { base_sha: baseRefSha } : {}),
+          ...(typeof input.bot_branch === 'string' && input.bot_branch ? { bot_branch: input.bot_branch } : {}),
           bot_login: botIdentity.bot_login,
           bot_actor_id: botIdentity.bot_actor_id,
           ...(input.bot_pr ? { bot_pr_number: input.bot_pr.number, bot_pr_head_sha: input.bot_pr.head?.sha ?? null, bot_pr_branch: input.bot_pr.head?.ref ?? null } : {}),
@@ -1250,10 +1365,61 @@ export async function runRequest(
         const refName = targetSpec.ref.replace(/^refs\/heads\//, '');
         const branchRef = await github.ref(refName);
         if (!branchRef?.object?.sha) stop('target_branch_not_found', 'waiting_configuration', `分支 ${refName} 不存在或无法读取。`);
-        targetSha = branchRef.object.sha;
-        baseBranch = refName;
+        targetSha = String(branchRef.object.sha);
         mirrorRefs.add(`refs/heads/${refName}`);
-        targetSummaryMeta = { type: 'branch', ref: refName, sha: targetSha, bot_login: botIdentity.bot_login, bot_actor_id: botIdentity.bot_actor_id };
+        const botTarget = await resolveOwnedBotBranchTarget(refName);
+        if (botTarget.kind === 'bot_pr') {
+          input.bot_pr = botTarget.pr;
+          input.bot_branch = refName;
+          if (botTarget.pr.draft === true) input.allow_draft_bot_pr = true;
+          baseBranch = botTarget.baseBranch;
+          mirrorRefs.add(`refs/heads/${baseBranch}`);
+          mirrorRefs.add(`refs/pull/${botTarget.pr.number}/head`);
+          targetSha = /^[a-f0-9]{40}$/i.test(String(botTarget.pr.head?.sha || '')) ? String(botTarget.pr.head.sha) : targetSha;
+          const baseRefObj = await github.ref(baseBranch).catch(() => null);
+          baseRefSha = /^[a-f0-9]{40}$/i.test(String(baseRefObj?.object?.sha || ''))
+            ? String(baseRefObj.object.sha).toLowerCase()
+            : /^[a-f0-9]{40}$/i.test(String(botTarget.pr.base?.sha || ''))
+              ? String(botTarget.pr.base.sha).toLowerCase()
+              : undefined;
+          targetContextFiles['bot_pr.json'] = JSON.stringify(botTarget.pr, null, 2);
+          targetSummaryMeta = {
+            type: 'branch',
+            ref: refName,
+            sha: targetSha,
+            base_ref: baseBranch,
+            ...(baseRefSha ? { base_sha: baseRefSha } : {}),
+            bot_branch: refName,
+            bot_login: botIdentity.bot_login,
+            bot_actor_id: botIdentity.bot_actor_id,
+            bot_pr_number: botTarget.pr.number,
+            bot_pr_head_sha: botTarget.pr.head?.sha ?? targetSha,
+            bot_pr_branch: botTarget.pr.head?.ref ?? refName,
+            bot_pull_request: true,
+          };
+        } else if (botTarget.kind === 'bot_branch') {
+          input.bot_branch = refName;
+          baseBranch = botTarget.baseBranch;
+          mirrorRefs.add(`refs/heads/${baseBranch}`);
+          const baseRefObj = await github.ref(baseBranch).catch(() => null);
+          if (/^[a-f0-9]{40}$/i.test(String(baseRefObj?.object?.sha || ''))) {
+            baseRefSha = String(baseRefObj.object.sha).toLowerCase();
+          }
+          targetSummaryMeta = {
+            type: 'branch',
+            ref: refName,
+            sha: targetSha,
+            base_ref: baseBranch,
+            ...(baseRefSha ? { base_sha: baseRefSha } : {}),
+            bot_branch: refName,
+            bot_login: botIdentity.bot_login,
+            bot_actor_id: botIdentity.bot_actor_id,
+          };
+        } else {
+          if (botTarget.kind === 'non_bot_pr') input.non_bot_branch = refName;
+          baseBranch = refName;
+          targetSummaryMeta = { type: 'branch', ref: refName, sha: targetSha, bot_login: botIdentity.bot_login, bot_actor_id: botIdentity.bot_actor_id };
+        }
       } else if (targetSpec?.type === 'commit' && typeof targetSpec.ref === 'string') {
         const commitObj = /^[a-f0-9]{40}$/i.test(targetSpec.ref)
           ? { sha: targetSpec.ref }
@@ -1360,9 +1526,10 @@ export async function runRequest(
         resolvedSha === trustedSkillSha &&
         targetSpec?.type !== 'pr' &&
         !input.bot_pr &&
+        !input.bot_branch &&
         !input.integration,
       );
-      const conflictExtraCommits = input.bot_pr && baseRefSha && baseRefSha !== resolvedSha ? [baseRefSha] : [];
+      const conflictExtraCommits = (input.bot_pr || input.bot_branch) && baseRefSha && baseRefSha !== resolvedSha ? [baseRefSha] : [];
       const mirrorCommits = [...new Set([resolvedSha, ...(trustedSkillSha ? [trustedSkillSha] : []), ...conflictExtraCommits, ...(baseRefSha ? [baseRefSha] : [])])];
       const mirror =
         gitCache && github.cloneUrl
@@ -2774,15 +2941,18 @@ export async function runRequest(
                   return verified.ok ? { ok: true, pr: verified.pr, push: lastPushSnapshot } : verified;
                 }
 
-                // No PR write in this round: only settle when an OPEN, non-draft bot PR owned by this task already exists on this pushed branch.
+                // No PR write in this round: settle when an OPEN bot PR owned/adopted by this task already exists on this pushed branch
+                // (allowing draft only when the task explicitly adopted an existing draft bot PR).
                 const adoptedNum = Number.isSafeInteger(Number(input.bot_pr?.number)) && Number(input.bot_pr.number) > 0
                   ? Number(input.bot_pr.number)
                   : -1;
+                const allowAdoptedDraft = Boolean(input.allow_draft_bot_pr && adoptedNum > 0);
                 const [row] = await store.pg.sql`SELECT b.number, b.branch, b.sha, s.html_url AS state_url
                        FROM bot_pull_requests b
                        LEFT JOIN bot_pr_states s ON s.repository_id=b.repository_id AND s.number=b.number
                        WHERE b.repository_id=${String(task.repository_id)} AND b.branch=${lastPushSnapshot.branch}
-                         AND COALESCE(s.state,'open')='open' AND COALESCE(s.draft,0)=0
+                         AND COALESCE(s.state,'open')='open'
+                         AND (COALESCE(s.draft,0)=0 OR (${allowAdoptedDraft} AND b.number=${adoptedNum}))
                          AND (b.source_task_id=${String(task.id)} OR b.number=${adoptedNum})
                        ORDER BY b.number DESC LIMIT 1`;
                 const prNum = Number(row?.number || lastPushSnapshot.existing_pr_number || 0);
@@ -2835,7 +3005,7 @@ export async function runRequest(
                   : (lastPushSnapshot.existing_pr_url || (typeof input.bot_pr?.html_url === 'string' && Number(input.bot_pr?.number) === prNum ? input.bot_pr.html_url : null));
                 const fallbackSha = typeof row?.sha === 'string' && row.sha ? row.sha : null;
                 const verified = await verifyLiveOrStoredPr(prNum, {
-                  allowDraft: false,
+                  allowDraft: allowAdoptedDraft && prNum === adoptedNum,
                   expectedBranch: lastPushSnapshot.branch,
                   expectedSha: lastPushSnapshot.remote_sha,
                   fallbackUrl,

@@ -121,7 +121,9 @@ async function checkScopedPullRequestWrite(
   const repoId = String(task.repository_id);
   const taskId = String(task.id);
   const taskInput = (() => { try { return inputOf(store, task.input); } catch { return {}; } })();
-  const adoptedBranch = typeof taskInput?.bot_pr?.head?.ref === 'string' ? taskInput.bot_pr.head.ref.trim() : null;
+  const adoptedBranch =
+    (typeof taskInput?.bot_pr?.head?.ref === 'string' && taskInput.bot_pr.head.ref.trim() ? taskInput.bot_pr.head.ref.trim() : null) ??
+    (typeof taskInput?.bot_branch === 'string' && taskInput.bot_branch.trim() ? taskInput.bot_branch.trim() : null);
 
   if (method === 'POST' && path === '/pulls') {
     const rawHead = typeof args?.body?.head === 'string' ? args.body.head.trim() : '';

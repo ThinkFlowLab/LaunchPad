@@ -1,6 +1,7 @@
 import type { Store, Row } from '../storage/database.js';
 import { blobValue, taskInput } from '../storage/payloads.js';
 import { isBotPullRequest, resolveBotIdentity } from '../github/identity.js';
+import { resolveTaskBaseBranch, resolveTaskOwnedBotBranch } from '../github/git-push.js';
 import { changedWorkflowPaths, type CandidateFileEntry } from '../github/workflow-changes.js';
 import { effectiveWrites, grantedWrites } from './grants.js';
 import { genericTask, softwareRequest } from './pull-request.js';
@@ -192,16 +193,26 @@ export async function buildDeliveryContext(store: Store, task: Row): Promise<Del
   const writes = await resolveTaskWrites(store, task);
   const intended = resolveIntendedDelivery(task, contract, writes);
   const target = resolveTarget(task, input);
-  const baseBranch: string | null =
-    (typeof input?.base_branch === 'string' && input.base_branch.trim() ? input.base_branch.trim() : null) ??
-    (typeof input?.target_meta?.base_ref === 'string' && input.target_meta.base_ref.trim() ? input.target_meta.base_ref.trim() : null) ??
-    (typeof input?.bot_pr?.base?.ref === 'string' && input.bot_pr.base.ref.trim() ? input.bot_pr.base.ref.trim() : null);
+  const repoId = String(task?.repository_id ?? '');
+  let policyBase: string | null = null;
+  if (repoId) {
+    try {
+      const [policyRow] = await store.pg.sql<Row[]>`SELECT base_branch FROM policies WHERE repository_id=${repoId}`;
+      if (typeof policyRow?.base_branch === 'string' && policyRow.base_branch.trim()) policyBase = policyRow.base_branch.trim();
+    } catch { /* policies row may not exist in minimal fixtures */ }
+  }
+  const botPr = input?.bot_pr && typeof input.bot_pr === 'object' ? input.bot_pr : null;
+  const defaultBranch = typeof input?.default_branch === 'string' && input.default_branch.trim() ? input.default_branch.trim() : null;
+  const ownedBotBranch = resolveTaskOwnedBotBranch(input, defaultBranch, policyBase);
+  const baseBranch: string | null = resolveTaskBaseBranch(input, {
+    defaultBranch,
+    policyBase,
+    ownedBotBranch,
+  });
   const baseSha: string | null =
     (isSha40(input?.snapshot_sha) ? input.snapshot_sha.toLowerCase() : null) ??
     (isSha40(task?.head_sha) ? String(task.head_sha).toLowerCase() : null);
   const baseRefSha = isSha40(input?.base_ref_sha) ? input.base_ref_sha.toLowerCase() : undefined;
-  const botPr = input?.bot_pr && typeof input.bot_pr === 'object' ? input.bot_pr : null;
-  const repoId = String(task?.repository_id ?? '');
   const botIdentity = await resolveBotIdentity(store, repoId, {
     login: typeof input?.target_meta?.bot_login === 'string' ? input.target_meta.bot_login : null,
     actorId: input?.target_meta?.bot_actor_id ?? null,
@@ -215,18 +226,23 @@ export async function buildDeliveryContext(store: Store, task: Row): Promise<Del
     : undefined;
   const shaLabel = baseSha ? baseSha.slice(0, 12) : 'unknown';
   const branchLabel = baseBranch ? `'${baseBranch}'` : 'the repository default branch';
+  const prBranch = typeof botPr?.head?.ref === 'string' && botPr.head.ref.trim() ? botPr.head.ref.trim() : ownedBotBranch;
 
   let prBaseSemantics: string;
   if (intended === 'pull_request' || writes.includes('pull_request')) {
     const targetIssueNumber = target?.type === 'issue' && Number.isSafeInteger(Number((target as any).number)) && Number((target as any).number) > 0
       ? Number((target as any).number)
       : null;
+    const issueLinkNote = targetIssueNumber
+      ? ` including \`Closes #${targetIssueNumber}\` (or \`Fixes #${targetIssueNumber}\`) in the PR body when resolving Issue #${targetIssueNumber}—or \`Refs #${targetIssueNumber}\` for partial work that should not auto-close it—since the control plane does not auto-append closing keywords,`
+      : ' including `Closes #<N>` (or `Refs #<N>` for partial work) in the PR body when tied to an Issue, since the control plane does not auto-append closing keywords,';
     if (botPr?.number) {
-      prBaseSemantics = `The workspace is checked out at existing bot PR #${botPr.number} head (${shaLabel}) targeting base branch ${branchLabel}. Workflow: prepare clean Git commits (or merge/rebase onto ${branchLabel} when resolving conflicts), verify \`git diff ${branchLabel}...HEAD\`, call \`push_bot_branch\` to push through the control plane, then update PR #${botPr.number} body/title with \`github_write\` (\`PATCH /pulls/${botPr.number}\`, preserving any existing \`Closes #<N>\` / \`Fixes #<N>\` / \`Refs #<N>\` Issue-linking line) as needed and finish with \`submit_report\`. Never cite unpushed local commit SHAs.`;
+      const prKind = botPr.draft === true ? 'existing draft bot PR' : 'existing bot PR';
+      const headLabel = prBranch ? `branch '${prBranch}', ${shaLabel}` : shaLabel;
+      prBaseSemantics = `The workspace is checked out at ${prKind} #${botPr.number} head (${headLabel}) targeting base branch ${branchLabel}. Workflow: prepare clean Git commits (or merge/rebase onto ${branchLabel} when resolving conflicts), verify \`git diff ${branchLabel}...HEAD\`, call \`push_bot_branch\` to push through the control plane, then update PR #${botPr.number} body/title with \`github_write\` (\`PATCH /pulls/${botPr.number}\`, preserving any existing \`Closes #<N>\` / \`Fixes #<N>\` / \`Refs #<N>\` Issue-linking line) as needed and finish with \`submit_report\`. Never cite unpushed local commit SHAs.`;
+    } else if (ownedBotBranch) {
+      prBaseSemantics = `The workspace is checked out at existing bot branch '${ownedBotBranch}' (${shaLabel}) targeting base branch ${branchLabel}. Workflow: create clean Git commits on top of ${shaLabel} (do NOT switch to another base branch), verify \`git diff ${shaLabel}...HEAD\`, call \`push_bot_branch\` (pushing to '${ownedBotBranch}') through the control plane, then open or update the PR against ${branchLabel} via \`github_write\`,${issueLinkNote} citing only the confirmed remote SHA, and finish with \`submit_report\`. Never cite unpushed local commit SHAs.`;
     } else {
-      const issueLinkNote = targetIssueNumber
-        ? ` including \`Closes #${targetIssueNumber}\` (or \`Fixes #${targetIssueNumber}\`) in the PR body when resolving Issue #${targetIssueNumber}—or \`Refs #${targetIssueNumber}\` for partial work that should not auto-close it—since the control plane does not auto-append closing keywords,`
-        : ' including `Closes #<N>` (or `Refs #<N>` for partial work) in the PR body when tied to an Issue, since the control plane does not auto-append closing keywords,';
       prBaseSemantics = `The workspace is checked out at baseline commit ${shaLabel} on branch ${branchLabel}. Workflow: create clean Git commits on top of ${shaLabel} (do NOT switch to another base branch), verify \`git diff ${shaLabel}...HEAD\`, call \`push_bot_branch\` to push your bot branch through the control plane, then open the PR against ${branchLabel} via \`github_write\` (\`POST /pulls\`),${issueLinkNote} citing only the confirmed remote SHA, and finish with \`submit_report\`. Never cite unpushed local commit SHAs.`;
     }
   } else {
@@ -243,7 +259,7 @@ export async function buildDeliveryContext(store: Store, task: Row): Promise<Del
     base_branch: baseBranch,
     base_sha: baseSha,
     ...(baseRefSha && baseRefSha !== baseSha ? { base_ref_sha: baseRefSha } : {}),
-    ...(botPr?.number ? { pr_number: Number(botPr.number), pr_branch: typeof botPr.head?.ref === 'string' ? botPr.head.ref : null } : {}),
+    ...(botPr?.number ? { pr_number: Number(botPr.number), pr_branch: prBranch } : prBranch ? { pr_branch: prBranch } : {}),
     goal: typeof contract?.goal === 'string' ? contract.goal : typeof input?.request === 'string' ? input.request : typeof task?.summary === 'string' ? task.summary : null,
     intended_delivery: intended,
     writes,
@@ -288,11 +304,26 @@ export async function buildDeliveryHandoff(
     actualDelivery = 'report';
   }
 
+  const handoffRepoId = String(task?.repository_id ?? '');
+  let handoffPolicyBase: string | null = null;
+  if (handoffRepoId) {
+    try {
+      const [policyRow] = await store.pg.sql<Row[]>`SELECT base_branch FROM policies WHERE repository_id=${handoffRepoId}`;
+      if (typeof policyRow?.base_branch === 'string' && policyRow.base_branch.trim()) handoffPolicyBase = policyRow.base_branch.trim();
+    } catch { /* ignore */ }
+  }
+  const handoffDefaultBranch = typeof input?.default_branch === 'string' && input.default_branch.trim() ? input.default_branch.trim() : null;
+  const handoffOwnedBotBranch = resolveTaskOwnedBotBranch(input, handoffDefaultBranch, handoffPolicyBase);
+  const codeBaseBranch = typeof codeContent?.base_branch === 'string' && codeContent.base_branch.trim() ? codeContent.base_branch.trim() : null;
   const baseBranch: string | null =
-    (typeof codeContent?.base_branch === 'string' && codeContent.base_branch.trim() ? codeContent.base_branch.trim() : null) ??
-    (typeof input?.base_branch === 'string' && input.base_branch.trim() ? input.base_branch.trim() : null) ??
-    (typeof input?.target_meta?.base_ref === 'string' && input.target_meta.base_ref.trim() ? input.target_meta.base_ref.trim() : null) ??
-    null;
+    (codeBaseBranch && (!handoffOwnedBotBranch || codeBaseBranch !== handoffOwnedBotBranch || codeBaseBranch === handoffDefaultBranch || codeBaseBranch === handoffPolicyBase)
+      ? codeBaseBranch
+      : null) ??
+    resolveTaskBaseBranch(input, {
+      defaultBranch: handoffDefaultBranch,
+      policyBase: handoffPolicyBase,
+      ownedBotBranch: handoffOwnedBotBranch,
+    });
   const baseSha: string | null =
     (isSha40(codeContent?.base_sha) ? codeContent.base_sha.toLowerCase() : null) ??
     (isSha40(filesContent?.base_sha) ? filesContent.base_sha.toLowerCase() : null) ??
