@@ -5,7 +5,7 @@ import { evaluateApproval, parseApprovalPolicy } from '../../../../dist/approval
 import { postNamedCheckRun } from '../../../../dist/review/check-run.js';
 import { classifierEnabled, buildClassifierMessages, CLASSIFIER_SYSTEM, parseClassifierOutput, GATE_CLASSIFIER_MAX_FILES } from '../../../../dist/approval/gate/classifier.js';
 import { gateSignalViews, latestCheckRun, satisfiedGateSignals } from '../../../../dist/approval/gate/signals.js';
-import { buildGateCheckView, buildGateFailureView, GATE_MAX_SUMMARY_CHARS } from '../../../../dist/approval/gate/render.js';
+import { buildGateCheckView, buildGateFailureView, gateConclusion, GATE_MAX_SUMMARY_CHARS } from '../../../../dist/approval/gate/render.js';
 import { approvalGateInflightCount, approvalGateTriggersFromWebhook, approvalGateWebhook, scheduleApprovalGateEvaluation } from '../../../../dist/approval/gate/trigger.js';
 import { evaluateApprovalGate } from '../../../../dist/approval/gate/service.js';
 import { gateApprovalActors, latestGateReviews, normalizedReviewState } from '../../../../dist/approval/gate/collect.js';
@@ -85,7 +85,7 @@ test('approval gate signals: ci_green passes only when every other check passed,
   assert.equal(noScan.state, 'absent');
 });
 
-test('approval gate check run: a satisfied evaluation is success; an unsatisfied one is neutral in shadow and fails in enforced', () => {
+test('approval gate check run: a satisfied evaluation is success; an unsatisfied one still passes in shadow and fails in enforced', () => {
   const approval = { login: 'maint', kind: 'human', is_maintainer: true, state: 'approved' };
   const signals = gateSignalViews([check('unit', 'completed', 'success')]);
   const satisfied = evaluateApproval(policyDocument(), { files: ['src/a.ts'], matched_risk_type_ids: ['routine'], approvals: [approval], signals: satisfiedGateSignals(signals) });
@@ -105,7 +105,9 @@ test('approval gate check run: a satisfied evaluation is success; an unsatisfied
 
   const pending = evaluateApproval(policyDocument(), { files: ['src/a.ts'], matched_risk_type_ids: ['routine'], approvals: [], signals: [] });
   const pendingView = buildGateCheckView({ trigger: 'checks_completed', policy_revision: 3, evaluation: pending, signals: gateSignalViews([]), classifier_error_category: null, classifier_not_configured: false });
-  assert.equal(pendingView.conclusion, 'neutral');
+  assert.equal(pendingView.conclusion, 'success');
+  // The advisory conclusion of the row stays `neutral`; the published check only fails where the merge is blocked.
+  assert.equal(gateConclusion(pending), 'neutral');
   assert.equal(pendingView.title, '审批建议：还差 1 项人工审批 · 策略 r3 · shadow');
   assert.match(pendingView.summary, /- 合入建议：还差 1 项人工审批/);
   assert.match(pendingView.summary, /- 自动入队条件：尚未满足：还差 1 项审批；还差 1 个信号（单元测试（unit_green））（本检查不会自动入队）/);
@@ -554,7 +556,8 @@ test('approval gate check run: evaluating the same head again updates the same r
   assert.equal(changed.record.outcome, 'pending');
   assert.equal(changed.record.check_run_id, firstId);
   assert.equal(github.state.gateRuns.length, 1);
-  assert.equal(github.state.gateRuns[0].conclusion, 'neutral');
+  // `shadow` only advises, so the updated run passes while its text asks for the missing approval.
+  assert.equal(github.state.gateRuns[0].conclusion, 'success');
   assert.equal(github.state.gateRuns[0].output.title, '审批建议：还差 1 项人工审批 · 策略 r3 · shadow');
   const patch = github.state.calls.find(call => call.method === 'PATCH');
   assert.equal(patch.path, `/repos/o/r/check-runs/${firstId}`);

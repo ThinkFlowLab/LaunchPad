@@ -100,20 +100,25 @@ test('approval gate: the merge queue\'s check suite is evaluated on the queue co
   assert.equal(queueRun.conclusion, 'success');
   assert.match(queueRun.output.summary, /合并队列的临时提交/);
   assert.deepEqual(await evaluations('201'), [{ head_sha: HEAD, outcome: 'satisfied', conclusion: 'success' }]);
+  const pick = row => Object.fromEntries(['pr_number', 'head_sha', 'target_sha', 'action', 'outcome', 'initiator', 'check_run_id', 'occurrence_count'].map(name => [name, row[name]]));
   let rows = await actions('201');
-  assert.equal(rows.length, 1);
-  // The row names the pull request head the decision was made on and the queue commit the check was published on.
-  assert.deepEqual(Object.fromEntries(['pr_number', 'head_sha', 'target_sha', 'action', 'outcome', 'initiator', 'check_run_id', 'occurrence_count'].map(name => [name, rows[0][name]])),
+  // GitHub already lists the pull request in the queue, as after the repository's own bot enqueued it: the gate's own
+  // attempt after the head's evaluation stops there, is audited, and sends no mutation.
+  assert.deepEqual(rows.map(row => [row.action, row.outcome]), [['enqueue', 'refused'], ['queue_check_published', 'success']]);
+  assert.deepEqual(pick(rows[0]), { pr_number: 7, head_sha: HEAD, target_sha: HEAD, action: 'enqueue', outcome: 'refused', initiator: 'approval_check', check_run_id: null, occurrence_count: 1 });
+  assert.deepEqual(rows[0].detail, { reason: 'already_queued' });
+  // The queue's row names the pull request head the decision was made on and the queue commit the check was published on.
+  assert.deepEqual(pick(rows[1]),
     { pr_number: 7, head_sha: HEAD, target_sha: QUEUE, action: 'queue_check_published', outcome: 'success', initiator: 'approval_check', check_run_id: queueRun.id, occurrence_count: 1 });
-  assert.deepEqual(rows[0].detail, { outcome: 'satisfied', missing_approvals: 0, policy_revision: 1 });
+  assert.deepEqual(rows[1].detail, { outcome: 'satisfied', missing_approvals: 0, policy_revision: 1 });
 
   // The same suite reported again is the same fact: one more occurrence on the row, no second row and no new run.
   await approvalGateWebhook(h.store, '201', 'check_suite', queueSuite, options);
   await settle();
   assert.equal(github.state.gateRuns.length, 2);
   rows = await actions('201');
-  assert.equal(rows.length, 1);
-  assert.equal(rows[0].occurrence_count, 2);
+  assert.equal(rows.length, 2);
+  assert.equal(rows[1].occurrence_count, 2);
 
   // The approval is withdrawn while the pull request waits in the queue: the next suite fails the check there.
   github.state.reviews = [{ user: { login: 'maint', id: 111, type: 'User' }, state: 'CHANGES_REQUESTED' }];
@@ -123,7 +128,7 @@ test('approval gate: the merge queue\'s check suite is evaluated on the queue co
   assert.equal(queueRun.conclusion, 'failure');
   assert.equal(queueRun.output.title, '审批检查：还差 1 项人工审批 · 策略 r1 · enforced');
   rows = await actions('201');
-  assert.deepEqual(rows.map(row => [row.outcome, row.occurrence_count]), [['failure', 1], ['success', 2]]);
+  assert.deepEqual(rows.map(row => [row.action, row.outcome, row.occurrence_count]), [['enqueue', 'refused', 1], ['queue_check_published', 'failure', 1], ['queue_check_published', 'success', 2]]);
   assert.equal(github.state.graphqlCalls.every(query => !/enqueuePullRequest/.test(query)), true, 'nothing is enqueued from inside the queue');
 
   // A shadow repository whose head was never evaluated reports neutral on the queue's commit, so a required check passes.

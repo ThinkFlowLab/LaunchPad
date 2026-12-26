@@ -112,7 +112,9 @@ test('approval gate: a webhook trigger evaluates a pull request only for a repos
   await approvalGateWebhook(h.store, '201', 'pull_request_review', { action: 'dismissed', pull_request: { number: 7, head: { sha: HEAD } } }, options);
   await settle();
   assert.equal(github.state.gateRuns.length, 1);
-  assert.equal(github.state.gateRuns[0].conclusion, 'neutral');
+  // A shadow repository never blocks: an evaluation that ran to the end publishes `success`, while the stored row
+  // keeps the suggested conclusion (`neutral`) for display.
+  assert.equal(github.state.gateRuns[0].conclusion, 'success');
   assert.equal((await rows('201')).length, 1);
   [row] = await rows('201');
   assert.equal(row.outcome, 'pending');
