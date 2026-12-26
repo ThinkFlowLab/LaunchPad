@@ -1285,7 +1285,8 @@ test('Bot PR launchpad/code-review Check Run timing: defers until PR opened or u
   assert.equal(fx.state.checkRuns.filter(r => r.head_sha === p3b.remote_sha).length, 0, 'push_bot_branch on draft PR must defer Check Run');
   assert.ok(s3DraftLogs.some(l => l.type === 'review_check_run_deferred' && l.reason === 'draft_pr' && l.pr_number === 11));
 
-  // Un-drafting PR #11 via PATCH /pulls/11 { draft: false } immediately publishes green Check Run for p3b.remote_sha
+  // Un-drafting PR #11 via PATCH /pulls/11 { draft: false, title } strips draft from REST PATCH,
+  // executes GitHub's GraphQL markPullRequestReadyForReview mutation, and immediately publishes green Check Run.
   const readyRes = await gw3('github_write', {
     method: 'PATCH',
     path: '/pulls/11',
@@ -1293,12 +1294,38 @@ test('Bot PR launchpad/code-review Check Run timing: defers until PR opened or u
     key: 'ready-pr-426',
   });
   assert.equal(readyRes.draft, false, JSON.stringify(readyRes));
+  assert.equal(readyRes.title, 'fix: issue 426');
+  assert.ok(
+    fx.state.graphqlMutations.some(m => m.mutation === 'markPullRequestReadyForReview' && m.number === 11),
+    `must toggle draft via GraphQL markPullRequestReadyForReview: ${JSON.stringify(fx.state.graphqlMutations)}`,
+  );
   const draftPrObj = fx.state.prs.find(p => p.number === 11);
   const p3bRuns = fx.state.checkRuns.filter(r => r.head_sha === p3b.remote_sha && r.name === 'launchpad/code-review');
   assert.equal(p3bRuns.length, 1, 'PATCH /pulls/{n} draft:false must publish green Check Run');
   assert.equal(p3bRuns[0].conclusion, 'success');
   assert.ok(Date.parse(p3bRuns[0].completed_at) >= Date.parse(draftPrObj.created_at));
   assert.ok(p3bRuns[0].pull_requests.some(p => p.number === 11));
+
+  // Converting PR #11 back to draft via draft-only PATCH /pulls/11 { draft: true } uses convertPullRequestToDraft
+  // without sending REST PATCH, and non-boolean draft is refused before reaching GitHub.
+  const badDraftRes = await gw3('github_write', {
+    method: 'PATCH',
+    path: '/pulls/11',
+    body: { draft: 'false' },
+    key: 'bad-draft-pr-426',
+  });
+  assert.equal(badDraftRes.error, 'invalid_arguments');
+  const backToDraftRes = await gw3('github_write', {
+    method: 'PATCH',
+    path: '/pulls/11',
+    body: { draft: true },
+    key: 'back-to-draft-426',
+  });
+  assert.equal(backToDraftRes.draft, true, JSON.stringify(backToDraftRes));
+  assert.ok(
+    fx.state.graphqlMutations.some(m => m.mutation === 'convertPullRequestToDraft' && m.number === 11),
+    `must convert to draft via GraphQL convertPullRequestToDraft: ${JSON.stringify(fx.state.graphqlMutations)}`,
+  );
 
   // --- Scenario 4: Draft Bot PR marked ready via GitHub UI (pull_request.ready_for_review webhook) ---
   const s4 = await createWorkspaceTask(427, 'Draft bot PR via webhook ready_for_review');

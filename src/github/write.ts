@@ -2,7 +2,7 @@ import { readPolicy } from '../projects/repo/configuration.js';
 import type { Store, Row } from '../storage/database.js';
 import { GitHub } from './client.js';
 import { registeredRedactor, publicText } from '../core/redaction.js';
-import { Redactor, TaskError } from '../agent/common.js';
+import { Redactor, stop, TaskError } from '../agent/common.js';
 import { digest } from '../core/security.js';
 import { ceilingTitles, covers, projectCeiling, type WriteTier } from '../projects/ceiling.js';
 import { autoMergePolicy, directBranchWrites, githubMaintainer, isBotPullRequest, mergeBoundary, mergeNeedsRequest, principalMaintainer, type AutoMergePolicy } from './merge-policy.js';
@@ -165,6 +165,13 @@ const routes: Route[] = [
   route('POST', `/actions/runs/${n}/force-cancel`, 'actions', 'develop'),
   route('POST', `/actions/jobs/${n}/rerun`, 'actions', 'issue'),
 ];
+const MARK_PR_READY_MUTATION = 'mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){pullRequest{number isDraft state createdAt updatedAt headRefOid}}}';
+const CONVERT_PR_DRAFT_MUTATION = 'mutation($id:ID!){convertPullRequestToDraft(input:{pullRequestId:$id}){pullRequest{number isDraft state createdAt updatedAt headRefOid}}}';
+const stripDraftField = (body: unknown): Record<string, unknown> => {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return {};
+  const { draft: _draft, ...rest } = body as Record<string, unknown>;
+  return rest;
+};
 const bodyOf = (body: unknown): Record<string, unknown> => body && typeof body === 'object' && !Array.isArray(body) ? body as Record<string, unknown> : {};
 /** The tier a write needs, with its body. */
 export const routeTier = (entry: Route, body: unknown): WriteTier => typeof entry.tier === 'function' ? entry.tier(bodyOf(body)) : entry.tier;
@@ -216,8 +223,8 @@ const allowedBy: Record<Holder, string> = {
 const writeDescription = (repoNote: string, mediaGuidance: string, holder: Holder) =>
   `Write to GitHub through the control plane, exactly like the GitHub REST API: method and a path relative to the repository ${repoNote}, with the REST JSON body. `
   + (holder === 'assistant'
-    ? 'Examples: POST /issues {title, body}; POST /issues/12/comments {body}; POST /issues/12/labels {labels}; PATCH /issues/12 {state}; PATCH /pulls/7 {title?, body?, state?}; POST /pulls/7/reviews {event, body, comments}; PUT /pulls/7/merge; '
-    : 'Examples: POST /issues {title, body}; POST /issues/12/comments {body}; POST /issues/12/labels {labels}; PATCH /issues/12 {state}; POST /pulls {title, head, base, body}; PATCH /pulls/7 {title?, body?, state?, base?}; '
+    ? 'Examples: POST /issues {title, body}; POST /issues/12/comments {body}; POST /issues/12/labels {labels}; PATCH /issues/12 {state}; PATCH /pulls/7 {title?, body?, state?, draft?}; POST /pulls/7/reviews {event, body, comments}; PUT /pulls/7/merge; '
+    : 'Examples: POST /issues {title, body}; POST /issues/12/comments {body}; POST /issues/12/labels {labels}; PATCH /issues/12 {state}; POST /pulls {title, head, base, body, draft?}; PATCH /pulls/7 {title?, body?, state?, base?, draft?}; '
       + 'POST /pulls/7/reviews {event, body, comments}; PUT /pulls/7/merge; PUT /contents/docs/a.md {message, content (base64), sha?, branch?}; POST /git/refs {ref, sha}; ')
   + 'POST /actions/workflows/nightly.yml/dispatches {ref, inputs?} starts a workflow that declares workflow_dispatch and returns its workflow_run_id and html_url (read its runs first: do not start one that is already queued or running unless asked); '
   + 'POST /actions/runs/99/rerun, POST /actions/runs/99/rerun-failed-jobs, POST /actions/runs/99/rerun-pending-jobs, POST /actions/runs/99/cancel, POST /actions/runs/99/force-cancel, or POST /actions/jobs/88/rerun manage Actions runs and jobs. '
@@ -448,6 +455,12 @@ export async function githubWrite(context: WriteContext, args: unknown): Promise
   const scoped = context.actor.kind === 'service' || context.actor.kind === 'management';
   const mediaTexts = extractHumanMediaTexts(entry, input.body);
   const bodyObj = bodyOf(input.body);
+  const patchingPull = method === 'PATCH' && /^\/pulls\/[1-9]\d{0,9}$/.test(path);
+  const hasPatchDraft = patchingPull && Object.prototype.hasOwnProperty.call(bodyObj, 'draft');
+  if (hasPatchDraft && typeof bodyObj.draft !== 'boolean') {
+    return refuse('invalid_arguments', 'PATCH /pulls/{n} accepts boolean draft (true or false) only.');
+  }
+  const patchDraftTarget: boolean | undefined = hasPatchDraft ? (bodyObj.draft as boolean) : undefined;
   if (entry.human && Object.prototype.hasOwnProperty.call(bodyObj, 'media')) {
     const sample = mediaMode === 'assistant' && mediaTexts.some(text => text.includes('workspace:')) && !mediaTexts.some(text => text.includes('resource:'))
       ? 'workspace:<path>'
@@ -703,6 +716,51 @@ export async function githubWrite(context: WriteContext, args: unknown): Promise
         // named (sha) or the one it read. The queue's own settings choose the merge method.
         const head = typeof (input.body as any)?.sha === 'string' ? (input.body as any).sha : String(merging.pr.head?.sha ?? '');
         response = { number: merging.number, merged: false, queued: true, sha: head, merge_queue: await enqueuePullRequest(github, String(merging.pr.node_id), head) };
+      } else if (patchDraftTarget !== undefined) {
+        // GitHub's REST PATCH /pulls/{n} does not accept `draft`; strip `draft` from REST fields and apply draft state
+        // transitions via GitHub's official GraphQL markPullRequestReadyForReview / convertPullRequestToDraft mutation
+        // under the same `pull_requests: write` token.
+        const hasRestFields = Object.keys(stripDraftField(effectiveBody)).length > 0;
+        let prValue: any;
+        if (hasRestFields) {
+          prValue = await github.request(method, github.path(path), () => stripDraftField(outgoing()));
+          remoteReturned = true;
+        } else {
+          prValue = await github.request('GET', github.path(path));
+        }
+        if (Boolean(prValue?.draft) !== patchDraftTarget) {
+          const nodeId = typeof prValue?.node_id === 'string' ? prValue.node_id.trim() : '';
+          if (!nodeId) {
+            stop('github_graphql_failed', 'failed', `Pull request at ${path} did not return a node_id required to update draft status.`);
+          }
+          const data = await github.graphql(
+            patchDraftTarget ? CONVERT_PR_DRAFT_MUTATION : MARK_PR_READY_MUTATION,
+            { id: nodeId },
+          );
+          const mutated = patchDraftTarget
+            ? data?.convertPullRequestToDraft?.pullRequest
+            : data?.markPullRequestReadyForReview?.pullRequest;
+          if (!mutated || typeof mutated !== 'object') {
+            stop('github_graphql_failed', 'failed', `GitHub GraphQL did not return updated pull request state for ${path}.`);
+          }
+          remoteReturned = true;
+          const nextState = typeof mutated.state === 'string'
+            ? (mutated.state.toUpperCase() === 'OPEN' ? 'open' : 'closed')
+            : prValue.state;
+          const nextHeadSha = typeof mutated.headRefOid === 'string' && /^[a-f0-9]{40}$/i.test(mutated.headRefOid)
+            ? mutated.headRefOid
+            : prValue.head?.sha;
+          prValue = {
+            ...prValue,
+            draft: Boolean(mutated.isDraft),
+            state: nextState,
+            ...(typeof mutated.createdAt === 'string' ? { created_at: mutated.createdAt } : {}),
+            ...(typeof mutated.updatedAt === 'string' ? { updated_at: mutated.updatedAt } : {}),
+            ...(prValue.head || nextHeadSha ? { head: { ...(prValue.head ?? {}), ...(nextHeadSha ? { sha: nextHeadSha } : {}) } } : {}),
+          };
+        }
+        value = prValue;
+        response = summarize(value); url = urlOf(value);
       } else {
         value = await github.request(method, github.path(path), outgoing);
         response = summarize(value); url = urlOf(value);

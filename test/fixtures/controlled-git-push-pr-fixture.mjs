@@ -63,6 +63,7 @@ export async function createRealGitHubFixture(t, { app = false, installationPerm
     checkRuns: [],
     nextCheckRun: 5000,
     checkRunPostStatus: null,
+    graphqlMutations: [],
     gitRequests: [],
     pullsListResponse: null,
   };
@@ -118,6 +119,56 @@ export async function createRealGitHubFixture(t, { app = false, installationPerm
     }
     if (path === '/repositories/101' && req.method === 'GET') {
       return send({ id: 101, owner: { id: 10 }, full_name: 'fixture/repo', default_branch: 'main', clone_url: cloneUrl });
+    }
+    if (path === '/graphql' && req.method === 'POST') {
+      const query = String(body.query || '');
+      const id = String(body.variables?.id || '');
+      const pr = state.prs.find(p => p.node_id === id);
+      if (query.includes('markPullRequestReadyForReview')) {
+        if (!pr) return send({ errors: [{ type: 'NOT_FOUND', message: `PR node ${id} not found` }] }, 200);
+        pr.draft = false;
+        pr.updated_at = new Date().toISOString();
+        const liveSha = readRef(pr.head.ref);
+        if (liveSha) pr.head.sha = liveSha;
+        state.graphqlMutations.push({ mutation: 'markPullRequestReadyForReview', pullRequestId: id, number: pr.number });
+        return send({
+          data: {
+            markPullRequestReadyForReview: {
+              pullRequest: {
+                number: pr.number,
+                isDraft: pr.draft,
+                state: String(pr.state || 'open').toUpperCase(),
+                createdAt: pr.created_at,
+                updatedAt: pr.updated_at,
+                headRefOid: pr.head.sha,
+              },
+            },
+          },
+        });
+      }
+      if (query.includes('convertPullRequestToDraft')) {
+        if (!pr) return send({ errors: [{ type: 'NOT_FOUND', message: `PR node ${id} not found` }] }, 200);
+        pr.draft = true;
+        pr.updated_at = new Date().toISOString();
+        const liveSha = readRef(pr.head.ref);
+        if (liveSha) pr.head.sha = liveSha;
+        state.graphqlMutations.push({ mutation: 'convertPullRequestToDraft', pullRequestId: id, number: pr.number });
+        return send({
+          data: {
+            convertPullRequestToDraft: {
+              pullRequest: {
+                number: pr.number,
+                isDraft: pr.draft,
+                state: String(pr.state || 'open').toUpperCase(),
+                createdAt: pr.created_at,
+                updatedAt: pr.updated_at,
+                headRefOid: pr.head.sha,
+              },
+            },
+          },
+        });
+      }
+      return send({ errors: [{ message: `Unhandled GraphQL query: ${query.slice(0, 80)}` }] }, 200);
     }
 
     const repoPrefix = '/repos/fixture/repo';
@@ -190,6 +241,7 @@ export async function createRealGitHubFixture(t, { app = false, installationPerm
       const nowIso = new Date().toISOString();
       const pr = {
         id: 2000 + num,
+        node_id: `PR_kwDO_${num}`,
         number: num,
         state: 'open',
         draft: body.draft === true,
@@ -217,10 +269,13 @@ export async function createRealGitHubFixture(t, { app = false, installationPerm
         return send(pr);
       }
       if (req.method === 'PATCH') {
+        // Real GitHub REST PATCH /pulls/{n} does NOT accept `draft`; fail loud if a caller sends it over REST.
+        if (Object.prototype.hasOwnProperty.call(body, 'draft')) {
+          return send({ message: 'Invalid field: draft is not supported by REST PATCH /pulls/{n}; use GraphQL.' }, 422);
+        }
         if (body.title !== undefined) pr.title = body.title;
         if (body.body !== undefined) pr.body = body.body;
         if (body.state !== undefined) pr.state = body.state;
-        if (typeof body.draft === 'boolean') pr.draft = body.draft;
         pr.updated_at = new Date().toISOString();
         const liveSha = readRef(pr.head.ref);
         if (liveSha) pr.head.sha = liveSha;
