@@ -52,9 +52,18 @@ test('项目保存、规则刷新、未启动仓库、任务过程及390px导航
   await expect(page.getByText(/^章节与内置文本/)).toHaveCount(0);
   await page.evaluate(()=>window.sameRuleDocument=true);
   let release,count=0;const blocked=new Promise(resolve=>release=resolve);
-  await page.route('**/api/repositories/101/rules/refresh',async route=>{count++;await blocked;rules.cache('101','b'.repeat(40),{'.bot/computer.yaml':'',[releaseSkill]:'Refreshed release notes from verified sources.'});await route.fulfill({status:200,contentType:'application/json',body:JSON.stringify((await admin('/api/repositories/101/rules')).value)});});
-  await refresh.click();await expect(page.getByRole('button',{name:'正在读取默认分支…',exact:true})).toBeDisabled();await page.getByRole('button',{name:'正在读取默认分支…',exact:true}).evaluate(node=>node.click());expect(count).toBe(1);release();
-  await expect(page.locator('#project-page')).toContainText('默认分支提交 '+'b'.repeat(12));await expect(refresh).toBeEnabled();
+  await page.route('**/api/repositories/101/rules/refresh',async route=>{
+    count++;await blocked;
+    await rules.cache('101','b'.repeat(40),{'.bot/computer.yaml':'',[releaseSkill]:'Refreshed release notes from verified sources.'});
+    await route.fulfill({status:200,contentType:'application/json',body:JSON.stringify((await admin('/api/repositories/101/rules')).value)});
+  });
+  try {
+    await refresh.click();
+    const busy=page.getByRole('button',{name:'正在读取默认分支…',exact:true});
+    await expect(busy).toBeDisabled();await expect.poll(()=>count).toBe(1);
+    await busy.evaluate(node=>node.click());expect(count).toBe(1);
+  } finally { release(); }
+  await expect(page.locator('#project-page')).toContainText('默认分支提交 '+'b'.repeat(12));await expect(refresh).toBeEnabled();expect(count).toBe(1);
   await expect(skillRow(releaseSkill)).toBeVisible();await expect(retired).not.toContainText('.bot/guide.md');expect(await page.evaluate(()=>window.sameRuleDocument)).toBe(true);
   await page.unroute('**/api/repositories/101/rules/refresh');await page.route('**/api/repositories/101/rules/refresh',route=>route.fulfill({status:503,contentType:'application/json',body:'{"error":"github_unavailable"}'}));await refresh.click();await expect(page.locator('.rule-sync [role=status]')).toContainText('github_unavailable');await page.unroute('**/api/repositories/101/rules/refresh');
   await page.reload();await expect(skillRow(releaseSkill)).toBeVisible();

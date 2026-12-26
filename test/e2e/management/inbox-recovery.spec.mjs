@@ -76,23 +76,50 @@ test('a late inbox refresh after closing cannot replace a new page or steal its 
   // This case spans setup, dialog dismissal, a gated response and navigation. Keep each asynchronous boundary explicit
   // so a missing refresh fails at its receipt check rather than an unbounded wait.
   test.setTimeout(120000);
-  const { h } = await prepared(page); let release;
+  const { h } = await prepared(page);
   try {
-    let entered = 0; const gate = new Promise(resolve => { release = resolve; });
-    await page.route('**/api/workbench*', async route => { const response = await route.fetch(); entered += 1; await gate; await route.fulfill({ response }); });
+    // Hold the parsed result, not a Playwright route that the browser can cancel during navigation.
+    await page.evaluate(() => {
+      const original = window.fetch;
+      const { promise, resolve } = Promise.withResolvers();
+      const refresh = { requests: 0, ready: false, release() { window.fetch = original; resolve(); } };
+      window.inboxRefresh = refresh;
+      window.fetch = async (...args) => {
+        const url = new URL(args[0] instanceof Request ? args[0].url : args[0], location.href);
+        if (url.pathname !== '/api/workbench') return original(...args);
+        refresh.requests++;
+        const response = await original(...args);
+        const json = response.json.bind(response);
+        response.json = async () => {
+          const result = await json();
+          refresh.ready = response.ok;
+          await promise;
+          return result;
+        };
+        return response;
+      };
+    });
     await open(page).click(); await expect(detail(page)).toBeVisible();
-    expect(entered, 'opening the task must not refresh the inbox').toBe(0);
+    expect(await page.evaluate(() => window.inboxRefresh.requests), 'opening the task must not refresh the inbox').toBe(0);
     await page.keyboard.press('Escape');
     await expect(detail(page)).toBeHidden();
-    // Bounded instead of an unbounded `await`: a refresh that never comes must fail here, by name, rather than
-    // starving the remainder of the test of its budget.
-    await expect.poll(() => entered, { timeout: 30000, message: 'closing the task must request the inbox again' }).toBeGreaterThan(0);
+    await expect.poll(() => page.evaluate(() => window.inboxRefresh.ready), {
+      timeout: 30000, message: 'closing the task must receive a successful inbox refresh',
+    }).toBe(true);
     await page.locator('#console-mobile-nav').getByRole('link', { name: '项目', exact: true }).click();
     const heading = page.getByRole('heading', { name: '项目', exact: true }); await expect(heading).toBeVisible();
     const focus = page.locator('#console-mobile-nav').getByRole('link', { name: '助手', exact: true }); await focus.focus();
-    release(); await page.unrouteAll({ behavior: 'wait' });
+    await page.evaluate(async () => {
+      window.inboxRefresh.release();
+      // Let the API and inbox continuations run before checking the new page.
+      await new Promise(requestAnimationFrame);
+    });
     await expect(heading).toBeVisible(); await expect(focus).toBeFocused(); await expect(item(page)).toHaveCount(0);
-  } finally { release?.(); await h.stop(); }
+  } finally {
+    try {
+      if (!page.isClosed()) await page.evaluate(() => window.inboxRefresh?.release());
+    } finally { await h.stop(); }
+  }
 });
 
 test('access revoked during an open task clears the returned inbox instead of retaining private rows', async ({ page }) => {
