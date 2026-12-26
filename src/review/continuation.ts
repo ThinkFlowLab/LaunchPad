@@ -52,6 +52,9 @@ export function continuationContext(input: any, head: string, pr: boolean, resum
     instruction: `This task already published its review${resumed ? ' (earlier in this conversation)' : ', summarized in previous_result'}`
       + ` and continues as round ${Number(input.round)} with the updates that came since (trigger and merged_updates). Continue from the new situation: answer the updates, check what you published`
       + `${moved ? ' against the new head (changed_since shows what changed)' : ' against the current state'}, drop what no longer applies, and finish with the complete revised result.`
+      + (pr
+        ? ' Prioritize verifying and closing each blocker raised in the prior round first, and do not re-litigate or nitpick untouched older code or evidence across rounds; raise new blocking findings only for defects or regressions introduced by new commits or newly exposed by freshly submitted evidence (if a genuinely missed high-severity must-fix defect on unchanged code is found, briefly acknowledge/apologize for the oversight and surface every remaining missed blocker at once instead of drip-feeding).'
+        : '')
       + ' Publishing it edits your earlier summary comment; an earlier inline comment that still applies is referred to with comment_id instead of being posted again.' };
 }
 

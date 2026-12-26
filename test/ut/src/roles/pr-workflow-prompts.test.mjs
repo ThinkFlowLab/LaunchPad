@@ -13,7 +13,7 @@ import { githubWriteTool, grantedGithubWriteTool, scopedGithubWriteTool, githubW
 import { managementSystemPrompt } from '../../../../dist/management/agent-prompt.js';
 import { pushBotBranchTool } from '../../../../dist/github/git-push.js';
 import { nominationSchema } from '../../../../dist/roles/catalog.js';
-import { developmentContinuationContext } from '../../../../dist/review/continuation.js';
+import { continuationContext, developmentContinuationContext } from '../../../../dist/review/continuation.js';
 import { milestoneTool } from '../../../../dist/review/progress.js';
 import { workspaceProfile } from '../../../../dist/agent/profiles.js';
 import { consoleTurn, groupTurn } from '../../../fixtures/service-prompt-turns.mjs';
@@ -434,4 +434,62 @@ test('PR review prompt and reviewer instructions enforce verify-dont-trust rebut
     assert.match(normalized, /author_association.*CODEOWNERS|CODEOWNERS.*author_association/i, `${label}: must reject untrusted author_association and PR checkout CODEOWNERS`);
     assert.match(normalized, /one specific colleague/i, `${label}: must forbid locking approval to a single specific colleague`);
   }
+});
+
+test('PR review prompts, reviewer role, continuation context, and task request enforce first-round full sweep and follow-up convergence without drip-feeding (#430)', async t => {
+  const flat = text => text.replace(/\s+/g, ' ');
+  const prReviewPrompt = readFileSync(new URL('../../../../docs/prompts/pr-review.md', import.meta.url), 'utf8');
+  const requestSrc = readFileSync(new URL('../../../../src/tasks/request.ts', import.meta.url), 'utf8');
+  assert.ok(Buffer.byteLength(prReviewPrompt, 'utf8') <= 16384, 'pr-review.md must stay <= 16384 bytes');
+
+  // Keep model-facing prose in pr-review.md consistent English (mermaid node labels are for the console reading view).
+  const prReviewProse = prReviewPrompt.replace(/```mermaid[\s\S]*?```/g, '');
+  assert.equal(/[\u4e00-\u9fff]/.test(prReviewProse), false, 'docs/prompts/pr-review.md model prose must stay consistent English');
+
+  const store = await openStore(':memory:', randomBytes(32));
+  t.after(() => store.close());
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','github_app','1','{}','now')");
+  await seed(store, "INSERT INTO repositories VALUES('r','fixture/r','o','a')");
+  await seed(store, "INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m','r','http://127.0.0.1:9/v1','fixture',?,'now')", store.secrets.seal({ value: 'fixture-key' }, 'model:m'));
+  await seed(store, "INSERT INTO policies(repository_id,model_id,enabled,development_enabled,review_enabled) VALUES('r','m',1,1,1)");
+  const resolvedReviewer = await resolveRole(store, 'r', 'reviewer', 'task.request', { persist: false });
+
+  for (const [label, content] of [
+    ['docs/prompts/pr-review.md', prReviewPrompt],
+    ['pool.reviewer', rolePrompts.reviewer],
+    ['resolveRole(reviewer).system', resolvedReviewer.system],
+  ]) {
+    const normalized = flat(content);
+    assert.match(normalized, /first-round full sweep/i, `${label}: must require a first-round full sweep`);
+    assert.match(normalized, /entire diff.*linked Issues.*trusted base-branch.*evidence/i, `${label}: must check full diff, linked Issues, trusted rules, and submitted evidence together`);
+    assert.match(normalized, /negative\/counterexample/i, `${label}: must check for missing negative/counterexample tests`);
+    assert.match(normalized, /safe-area\/overlap/i, `${label}: must check UI screenshots/recordings for layout/safe-area/overlap defects`);
+    assert.match(normalized, /surface every discoverable `must-fix` defect and missing-evidence blocker together in round 1/i, `${label}: must require surfacing all blockers together in round 1`);
+    assert.match(normalized, /1[–-]2 most obvious issues/i, `${label}: must warn against stopping after 1-2 obvious issues`);
+    assert.match(normalized, /rigid fill-in-the-blank template/i, `${label}: must avoid forcing a rigid fill-in-the-blank template`);
+    assert.match(normalized, /prioritize verifying and closing each blocker raised in the prior round first/i, `${label}: must prioritize verifying and closing prior blockers on follow-up rounds`);
+    assert.match(normalized, /do not re-litigate or nitpick untouched older code or evidence across rounds/i, `${label}: must forbid nitpicking untouched older code across rounds`);
+    assert.match(normalized, /acknowledge\/apologize for the oversight and surface every remaining missed blocker at once/i, `${label}: must require acknowledging missed high-severity defects and surfacing remaining blockers at once`);
+    assert.match(normalized, /drip-feeding/i, `${label}: must explicitly warn against drip-feeding blockers across rounds`);
+  }
+
+  // Legacy/workspace PR profile carries the same round-1 sweep and follow-up convergence rules.
+  const reviewProfile = flat(workspaceProfile('review.pr', {}).system);
+  assert.match(reviewProfile, /first review of a pull request.*full diff.*linked Issues.*submitted evidence/i);
+  assert.match(reviewProfile, /without drip-feeding.*follow-up rounds.*prioritize verifying and closing prior blockers/i);
+
+  // Follow-up PR continuation context reinforces convergence and no drip-feeding; Issue continuation omits PR-commit wording.
+  const prContinuation = continuationContext({ round: 2, previous_result: { reviewed_sha: 'a'.repeat(40) } }, 'b'.repeat(40), true, false);
+  assert.match(prContinuation.instruction, /Prioritize verifying and closing each blocker raised in the prior round first/i);
+  assert.match(prContinuation.instruction, /do not re-litigate or nitpick untouched older code or evidence across rounds/i);
+  assert.match(prContinuation.instruction, /acknowledge\/apologize for the oversight.*drip-feeding/i);
+
+  const issueContinuation = continuationContext({ round: 2, previous_result: {} }, 'b'.repeat(40), false, false);
+  assert.doesNotMatch(issueContinuation.instruction, /untouched older code/i);
+
+  // request.ts carries round-aware PR review guidance and mid-run head-change convergence.
+  const normalizedRequest = flat(requestSrc);
+  assert.match(normalizedRequest, /first review round of this pull request.*complete diff.*linked Issues.*negative\/counterexample.*safe-area\/overlap/i);
+  assert.match(normalizedRequest, /follow-up review round \$\{currentRound\(\)\}.*prioritize verifying and closing each blocker raised in the prior round first/i);
+  assert.match(normalizedRequest, /verify each earlier blocking finding against the new head first.*without re-litigating untouched older code.*drip-feeding/i);
 });
