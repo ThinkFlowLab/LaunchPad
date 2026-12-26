@@ -1,4 +1,5 @@
 import type {
+  DoubleCapEvaluation,
   GithubPermissionGrant,
   GithubWriteGrantTier,
   PermissionGrantDisplay,
@@ -474,6 +475,7 @@ export interface AutomationRuleSuggestionView {
   suggested_writes: string[];
   suggested_permissions: GithubPermissionGrant;
   permission_display: PermissionGrantDisplay;
+  double_cap?: DoubleCapEvaluation;
   candidate_rule: RuleSuggestionCandidateRule;
   window_days: number;
   configured_retention_days: number | null;

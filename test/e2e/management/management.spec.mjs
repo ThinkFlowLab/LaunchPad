@@ -68,7 +68,7 @@ test('management UI, direct API and model tools agree on real persisted query, c
     expect(direct.task.status).toBe('waiting_environment');expect(direct.task.error_code).toBe('environment_not_ready');
     // The model submits a versioned command; the page and the Manager API see the resulting Manager prompt.
     await message.fill('更新任务默认提示词');await page.getByRole('button',{name:'发送',exact:true}).click();
-    await expect(feed).toContainText('操作 更新 Manager 配置 · 已执行');
+    await expect(feed).toContainText('操作 更新 AI 分派配置 · 已执行');
     await expect(page.getByRole('button',{name:'停止',exact:true})).toBeHidden();
     const configured=(await query(admin,'get_effective_config',{project_id:'101'})).value;
     expect(configured.manager.prompt.effective).toBe('Inspect evidence and cite the original logs.');
@@ -314,16 +314,16 @@ test('a rollback previews the command it would send, and sends it only after it 
     await page.getByLabel('管理消息', { exact: true }).fill('更新任务默认提示词');
     await page.getByRole('button', { name: '发送', exact: true }).click();
     const feed = page.getByRole('log', { name: '管理会话记录' });
-    await expect(feed).toContainText('操作 更新 Manager 配置 · 已执行');
+    await expect(feed).toContainText('操作 更新 AI 分派配置 · 已执行');
     expect(commands()).toBe(before + 1); expect(await prompt()).toBe(updated);
-    const receipt = feed.locator('.management-receipt').filter({ hasText: '操作 更新 Manager 配置' }).last();
+    const receipt = feed.locator('.management-receipt').filter({ hasText: '操作 更新 AI 分派配置' }).last();
     const rollback = receipt.getByRole('button', { name: '按原值回滚', exact: true });
     const preview = receipt.getByRole('region', { name: '执行前确认', exact: true });
     // A rollback is a write too: it names the command it would send and leaves the receipt untouched until confirmed.
     await expect(preview).toBeHidden();
     await rollback.click();
     await expect(preview).toBeVisible();
-    await expect(preview).toContainText('更新 Manager 配置');
+    await expect(preview).toContainText('更新 AI 分派配置');
     await expect(preview).toContainText('项目 101');
     await expect(preview).toContainText('预计版本');
     await expect(preview).toContainText(original); await expect(preview).not.toContainText(updated);
@@ -356,7 +356,7 @@ test('a rollback previews the command it would send, and sends it only after it 
     // 确认执行 sends exactly one rollback and the restored value is readable from the API.
     await rollback.click();
     await preview.getByRole('button', { name: '确认执行', exact: true }).click();
-    await expect(feed).toContainText('操作 更新 Manager 配置 · 已执行', { timeout: 15000 });
+    await expect(feed).toContainText('操作 更新 AI 分派配置 · 已执行', { timeout: 15000 });
     await expect.poll(prompt).toBe(original);
     expect(commands()).toBe(before + 2);
   } finally { await f.close(); rmSync(h.directory, { recursive: true, force: true }); }

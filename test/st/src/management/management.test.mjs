@@ -45,7 +45,7 @@ test('configuration commands execute normally, conflict without overwrite, repla
   const bytes=Buffer.byteLength(JSON.stringify(before));
   assert.ok(bytes<=batchBytes,`The default effective configuration must fit the tool budget (${bytes} > ${batchBytes}); the query cannot page its omitted content.`);
   const result=await command(admin,'manager.update',project,{prompt:'New default'},'save-one',before.revision);
-  assert.equal(result.status,201);assert.equal(result.value.state,'succeeded');assert.equal(result.value.channel,'api');assert.equal(result.value.result.diff.after.prompt,'New default');assert.equal(result.value.result.effect,'future_tasks');assert.equal(result.value.result.configuration_url,'#/projects/101/roles?tab=manager');
+  assert.equal(result.status,201);assert.equal(result.value.state,'succeeded');assert.equal(result.value.channel,'api');assert.equal(result.value.result.diff.after.prompt,'New default');assert.equal(result.value.result.effect,'future_tasks');assert.equal(result.value.result.configuration_url,'#/projects/101/automation');
   assert.deepEqual((await command(admin,'manager.update',project,{prompt:'New default'},'save-one',before.revision)).value,result.value);
   const conflicting=await command(admin,'manager.update',project,{prompt:'Stale value'},'stale',before.revision);assert.equal(conflicting.status,409);assert.equal(conflicting.value.error,'management_revision_conflict');
   assert.deepEqual(conflicting.value.detail,{current_revision:(await query(admin,'get_effective_config',project)).value.revision});
@@ -54,14 +54,14 @@ test('configuration commands execute normally, conflict without overwrite, repla
   await seed(h.store, 'INSERT INTO repository_rule_sources(repository_id,sha,files,updated_at) VALUES(?,?,?,?)','101','a'.repeat(40),JSON.stringify({'.bot/rules/issue-review.md':'Repository rule'}),new Date().toISOString());
   // The repository's .bot/ files are no longer read (#935): the Manager prompt is the rule.
   const saved=await command(admin,'manager.update',project,{prompt:'Console text'});
-  assert.equal(saved.value.result.effect,'future_tasks');assert.equal(saved.value.result.effective,true);assert.equal(saved.value.result.configuration_url,'#/projects/101/roles?tab=manager');
+  assert.equal(saved.value.result.effect,'future_tasks');assert.equal(saved.value.result.effective,true);assert.equal(saved.value.result.configuration_url,'#/projects/101/automation');
   const effective=(await query(admin,'get_effective_config',project)).value.manager.prompt;assert.equal(effective.source,'console');assert.equal(effective.effective,'Console text');
   assert.equal((await h.store.pg.sql`SELECT to_regclass('management_approvals') AS name`)[0].name, null);
   assert.equal((await query(admin,'list_audit',project)).value.audit.filter(r=>r.state==='succeeded'&&r.operation==='manager.update').length,2);
   const eventsOnly=await command(admin,'manager.update',project,{events:{'issue.opened':false}},'events-only');
-  assert.equal(eventsOnly.value.state,'succeeded');assert.equal(eventsOnly.value.result.configuration_url,'#/projects/101/basic');
+  assert.equal(eventsOnly.value.state,'succeeded');assert.equal(eventsOnly.value.result.configuration_url,'#/projects/101/automation');
   const rulesOnly=await command(admin,'manager.update',project,{standing_rules:[]},'rules-only');
-  assert.equal(rulesOnly.value.state,'succeeded');assert.equal(rulesOnly.value.result.configuration_url,'#/projects/101/roles?tab=manager');
+  assert.equal(rulesOnly.value.state,'succeeded');assert.equal(rulesOnly.value.result.configuration_url,'#/projects/101/automation');
 });
 
 test('disabled projects save review and development defaults without enabling execution',async t=>{

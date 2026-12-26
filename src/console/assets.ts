@@ -48,6 +48,7 @@ export const consoleAssets: Record<string, [string, string]> = {
   '/channel-console.js': ['channel-console.js', 'text/javascript'],
   '/channel-console.css': ['channel-console.css', 'text/css'],
   '/schedules.css': ['schedules.css', 'text/css'],
+  '/automation-rules.css': ['automation-rules.css', 'text/css'],
   '/access.css': ['access.css', 'text/css'],
   '/workspace.js': ['workspace.js', 'text/javascript'],
   '/workspace.css': ['workspace.css', 'text/css'],

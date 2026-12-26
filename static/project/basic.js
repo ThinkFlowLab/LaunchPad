@@ -60,16 +60,24 @@ function basicSection() {
   const dangerCard = projectDangerCard();
 
   const layout = element('div', '', 'project-settings-layout');
-  let unifiedBar = null;
-  const eventsSection = projectEventsContainer(eventsForm => {
-    if (editable && unifiedBar) unifiedBar.register(eventsForm);
-  });
+  const automationCallout = card('自动化规则、监听事件来源与 AI 分派');
+  automationCallout.dataset.testid = 'basic-automation-rules-callout';
+  const calloutBody = element('div', '', 'ar-basic-callout');
+  const calloutCopy = element('div', '', 'ar-basic-callout-copy');
+  calloutCopy.append(
+    note('监听的事件来源开关、0 LLM 离线规则建议、确定性规则与脚本、Actions 兜底及兜底 AI 分派提示词已统一收拢到独立项目设置类别「自动化规则」。'),
+  );
+  const goAutomation = element('a', '前往自动化规则 →', 'button-link btn-secondary');
+  goAutomation.href = `#/projects/${id}/automation`;
+  goAutomation.dataset.testid = 'basic-automation-rules-link';
+  calloutBody.append(calloutCopy, goAutomation);
+  automationCallout.append(calloutBody);
 
   if (!editable) {
     layout.append(consoleReadOnlyBanner('当前账号仅有本项目查看权限，以下设置为只读；如需调整自动化策略请联系项目管理员或超级管理员。'));
   }
-  layout.append(info, permissionsForm, branchLabelsForm, eventsSection, techInfoFold, dangerCard);
-  if (editable) unifiedBar = attachUnifiedSettingsBar(layout, [permissionsForm, branchLabelsForm]);
+  layout.append(info, permissionsForm, branchLabelsForm, automationCallout, techInfoFold, dangerCard);
+  if (editable) attachUnifiedSettingsBar(layout, [permissionsForm, branchLabelsForm]);
   return [layout];
 }
 

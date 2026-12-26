@@ -1,3 +1,4 @@
+import { resolveFlatSingleRoleRoute } from './flat-routing.js';
 import {nominationSource,roundHistoryFloor,validateNominationResult} from './nomination.js';
 import { lockTaskRoleInstance } from './repo/runtime.js';
 import { readTask } from '../tasks/repo/tasks.js';
@@ -30,7 +31,7 @@ import { findingsSchema,nominationSchema } from './catalog.js';
 import { UnsupportedCapabilityError, callbackWrites } from './role-run.js';
 import { isPaused } from '../maintenance/safe-shutdown.js';
 import type { Workspace } from '../agent/workspace.js';
-import { controllerWorkspaceInstructions,workspaceContext,workspaceTool,workspaceToolNames,workspaceTools } from '../agent/workspace-tools.js';
+import { controllerWorkspaceInstructions,workspaceContext,workspaceInstructions,workspaceTool,workspaceToolNames,workspaceTools } from '../agent/workspace-tools.js';
 import { humanDecisionSchema, validateHumanDecision } from '../board/decision.js';
 const tool=(name:string,description:string,properties:any,required:string[]=[])=>({type:'function',function:{name,description,parameters:{type:'object',properties,required,additionalProperties:false}}});
 const readRecord=tool('read_task_record','Read a durable record from THIS task by offered reference; use offset to page its JSON.',{ref:{type:'string'},offset:{type:'integer'}},['ref']);
@@ -138,8 +139,22 @@ export async function runTeam<T>(spec:AgentSpec<T>,environment:TeamEnvironment):
    ...(latestPr?{written_pr_number:latestPr.number,written_pr_url:latestPr.html_url}:{}),
   };
  };
+ const generic=(await s.pg.sql`SELECT 1 FROM task_write_grants WHERE task_id=${String(task.id)}`).length>0;
+ const effectiveAtEntry=generic?await effectiveWrites(s,task):[];
+ const entryRecord=await records.get(task.id);
+ const hasExistingChildren=(await sql`SELECT 1 FROM task_children WHERE parent_id=${taskId} LIMIT 1`).length>0;
+ const parsedEntryInput=await parseTaskInput();
+ const routeDecision=resolveFlatSingleRoleRoute({
+  task,
+  input:parsedEntryInput,
+  contract:entryRecord.contract,
+  config,
+  effectiveWrites:effectiveAtEntry,
+  entry:environment.entry,
+  hasChildren:hasExistingChildren,
+ });
  // Which entry point ran under which configuration revision: the task keeps its id, contract, candidate and history.
- await traceEvent(s,task.id,'controller_entry',{entry:environment.entry??(task.kind==='task.request'?'request':'development'),controller,config_revision:config.revision,legacy:!!config.legacy,workers,executor:environment.executor?{role:'dev',harness:environment.executor.harness??(devDefinition?.entry_harness_source==='role'?devDefinition.harness_ref.id:'pi')}:null,attempt:task.attempt},task.trace_run_id,'framework');
+ await traceEvent(s,task.id,'controller_entry',{entry:environment.entry??(task.kind==='task.request'?'request':'development'),controller,config_revision:config.revision,legacy:!!config.legacy,workers,execution_mode:routeDecision.flat?'flat_single_role':'team_coordination',...(routeDecision.flat?{flat_role:routeDecision.role,flat_category:routeDecision.category,flat_reason:routeDecision.reason}:{route_reason:routeDecision.reason}),executor:environment.executor?{role:'dev',harness:environment.executor.harness??(devDefinition?.entry_harness_source==='role'?devDefinition.harness_ref.id:'pi')}:null,attempt:task.attempt},task.trace_run_id,'framework');
  const resolveHandoff=async(ref:string)=>{
   // Cross-task task: refs are authorized by the existing managed-task boundary in runRole.
   const other=/^task:([^:]+)$/.exec(ref),target=other&&other[1]!==task.id?(await s.pg.sql`SELECT id FROM tasks WHERE id=${other[1]!} AND repository_id=${String(task.repository_id)}`)[0]:null;
@@ -147,6 +162,84 @@ export async function runTeam<T>(spec:AgentSpec<T>,environment:TeamEnvironment):
  };
  const read=async(args:any)=>{if(!Number.isSafeInteger(args.offset??0)||(args.offset??0)<0)return {error:'invalid_offset'};let source;try{source=await traceSource(s,task.id,String(args.ref),await taskTraceAccess(s,task));}catch(error){return {error:(error as any).code==='trace_role_private'?'task_record_forbidden':'task_record_not_found',ref:args.ref,task_ref:'task:'+task.id,instruction:'Record refs belong to this task. Use its offered refs, or read_managed_task(task_id, source) for another authorized task. Parent/child task: refs can be handed off directly.'};}const text=JSON.stringify(source),offset=args.offset??0;await traceEvent(s,task.id,'role_record_read',{role:task.active_role,ref:args.ref,offset},task.trace_run_id,'role:'+task.active_role,[args.ref]);return {ref:args.ref,content:text.slice(offset,offset+16000),next_offset:offset+16000<text.length?offset+16000:null};};
  const commonExecute=async(name:string,args:any)=>{if(name==='read_child_tasks')return childTaskContext(s,task.id);if(name==='wait_for_children'){const result=await waitForChildren(s,task,args);if('waiting' in result&&result.waiting)stop('task_children_pending','waiting_coordination','Waiting for any child result; no execution slot held.');return result;}if(name==='wait_for_tasks'){const result=await waitForCoordinatedTasks(s,task,args);if('waiting' in result&&result.waiting)stop('task_coordination_requested','waiting_coordination','Waiting for declared task dependencies; no execution slot held.');return result;}if(eventSubscriptionToolNames.includes(name))return executeTaskSubscriptionTool(s,{...task,active_role:task.active_role??controller},name,spec.redactor.clean(args));if(name==='list_project_tasks')return [...await s.pg.sql`SELECT t.id,t.summary,t.status,r.revision FROM tasks t JOIN task_records r ON r.task_id=t.id WHERE t.repository_id=${String(task.repository_id)} ORDER BY t.created_at DESC,t.id LIMIT 100`];if(name==='read_project_task')return readProjectTask(s,task.repository_id,args);if(name==='read_task_record')return read(args);return spec.execute?.(name,args);};
+ // The entry role (flat single role or Task Manager) chooses the task's worktree while the task holds none (#769);
+ // without a choice the system's applies lazily when the task first needs its files.
+ const worktreePlan=await environment.workspace?.plannedWorktree?.();
+ const choosing=!!worktreePlan&&worktreePlan.state!=='bound';
+ const workspaceTouchingTools=new Set(['read_file','write_file','run_command','download_artifact','fetch_github_media','push_bot_branch']);
+ // Whitelisted single-responsibility flat routing (#421 Option A): run the target role directly inside `runTeam`
+ // while keeping identical write grants (`spec.grants`), workspace choice (#769), delivery validation (`validateOwnNomination`), and QA gates.
+ if(routeDecision.flat){
+  const flatRole=routeDecision.role;
+  let flatWorkspaceTouched=false;
+  const flatChoose=async(name:string,args:any)=>name!=='list_workspaces'&&flatWorkspaceTouched
+   ? {error:'workspace_choice_final',message:'A workspace operation already ran in this attempt, so the workspace choice holds for the rest of it.'}
+   : spec.redactor.clean(await workspaceTool(environment.workspace!,name,spec.redactor.clean(args),flatRole));
+  const flatPrompt=parsedSpecPrompt&&typeof parsedSpecPrompt==='object'&&Object.keys(parsedSpecPrompt).length>0
+   ? JSON.stringify({
+      ...(choosing?{workspace:{...workspaceContext(worktreePlan!),instruction:workspaceInstructions}}:{}),
+      ...parsedSpecPrompt,
+      bot_identity:botIdentity,
+      delivery_context:deliveryContext,
+      current_state:await records.context(task.id),
+      flat_routing:{role:flatRole,category:routeDecision.category,reason:routeDecision.reason},
+     })
+   : spec.prompt;
+  const flatRun=async():Promise<T>=>{
+   try{
+    const baseFlatTools=[...(spec.tools??[]),...(spec.tools?.some(t=>t.function.name==='read_task_record')?[]:[readRecord])];
+    const seenFlatTools=new Set(baseFlatTools.map(t=>t.function.name));
+    const flatTools=[...baseFlatTools,...(choosing?workspaceTools.filter(t=>!seenFlatTools.has(t.function.name)):[])];
+    const flatSpec:AgentSpec<T>={
+     ...spec,
+     prompt:flatPrompt,
+     guard:async()=>{await writes.flush();await spec.guard();},
+     onRun:async id=>{environment.bindRun?.(id);await spec.onRun?.(id);},
+     candidateSnapshot:flatRole==='dev'?(environment.writerSnapshot??environment.snapshot??spec.candidateSnapshot):undefined,
+     adapter:undefined,
+     session:undefined,
+     pi:undefined,
+     tools:flatTools,
+     execute:async(name,args)=>{
+      if(choosing&&workspaceToolNames.includes(name))return flatChoose(name,args);
+      if(workspaceTouchingTools.has(name))flatWorkspaceTouched=true;
+      if(name==='read_task_record')return read(args);
+      if(eventSubscriptionToolNames.includes(name))return executeTaskSubscriptionTool(s,{...task,active_role:flatRole},name,spec.redactor.clean(args));
+      return commonExecute(name,args);
+     },
+     finish:spec.finish?{
+      ...spec.finish,
+      validate:async(args,name)=>{
+       const directResult=await spec.finish!.validate(args,name);
+       await environment.validateOwnNomination?.(directResult,{direct:true,nominatedRole:flatRole});
+       const directSummary=typeof (directResult as any)?.summary==='string'&&(directResult as any).summary.trim()?spec.redactor.text((directResult as any).summary.trim()).slice(0,2000):undefined;
+       const directTitle=typeof (directResult as any)?.change_title==='string'&&(directResult as any).change_title.trim()?spec.redactor.text((directResult as any).change_title.trim()).slice(0,300):undefined;
+       await traceEvent(s,task.id,'flat_role_direct_delivery',{
+        role:flatRole,
+        category:routeDecision.category,
+        tool:name??spec.finish!.name,
+        ...(typeof (directResult as any)?.delivery==='string'?{delivery:(directResult as any).delivery}:{}),
+        ...(directTitle?{change_title:directTitle}:{}),
+        ...(directSummary?{summary:directSummary}:{}),
+        candidate_participation:(await candidateParticipation(s,task.id))??null,
+       },task.trace_run_id,'role:'+flatRole);
+       return directResult as T;
+      },
+     }:undefined,
+    };
+    const out=await runRole(flatSpec,flatRole,undefined,undefined,{
+     prepare:environment.controller,
+     flatEntry:true,
+     ...(flatRole==='dev'?{snapshot:environment.snapshot}:{}),
+    });
+    await writes.flush();
+    return out.result;
+   }finally{
+    await writes.settle();
+   }
+  };
+  return environment.withRole?environment.withRole(flatRole,flatRun):flatRun();
+ }
  const children=[tool('read_child_tasks','Read children, durable return events and result/evidence refs. Read originals through read_managed_task. Return cursor is passed to wait_for_children.',{}),tool('wait_for_children','Acknowledge handled child events and wait for ANY new result, successful or not. Releases this task slot; does not stop other children. Read and handle events before passing their after_event_id.',{after_event_id:{type:'integer'},reason:{type:'string'}},['after_event_id','reason'])];
  const findings={type:'function',function:{name:'submit_role_result',description:'Persist findings for the fixed inspected candidate. This cannot approve or finish the task.',parameters:findingsSchema}};
  const validateFindings=async(v:any)=>{if(Array.isArray(v?.findings)&&v.findings.some((f:any)=>typeof f?.evidence==='string')){v={...v,findings:v.findings.map((f:any)=>typeof f?.evidence==='string'?{...f,evidence:[f.evidence]}:f)};await traceEvent(s,task.id,'role_result_normalized',{role:task.active_role,field:'findings.evidence',from:'string',to:'string_array'},task.trace_run_id,'framework');}if(!v||typeof v.summary!=='string'||!v.summary.trim()||!Array.isArray(v.findings)||v.findings.some((f:any)=>!f||typeof f.description!=='string'||!f.description.trim()||!Array.isArray(f.evidence)||f.evidence.some((e:any)=>typeof e!=='string'))||!Array.isArray(v.inspected_scope)||v.inspected_scope.some((x:any)=>typeof x!=='string')||!Array.isArray(v.unknowns)||v.unknowns.some((x:any)=>typeof x!=='string'))return stop('role_result_invalid','retry_wait','Expected summary, findings with string-array evidence, inspected_scope string[] and unknowns string[].');return spec.redactor.clean(v);};
@@ -157,13 +250,7 @@ export async function runTeam<T>(spec:AgentSpec<T>,environment:TeamEnvironment):
  const relation=tool('relate_task','Record your judgment: same_problem, related, or recurrence. Cite evidence. Records the link without pausing tasks.',{task_id:{type:'string'},key:{type:'string'},relationship:{type:'string',enum:['same_problem','related','recurrence']},reason:{type:'string'},evidence:{type:'string'}},['task_id','key','relationship','reason','evidence']);
  // A generic task (#814): the Task Manager sees its writes and may change them with grant_writes (a task-management tool
  // runRole offers the controller); the worker it delegates next gets the matching delivery tools.
- const generic=(await s.pg.sql`SELECT 1 FROM task_write_grants WHERE task_id=${String(task.id)}`).length>0;
  const disposition=tool('finish_coordination','Finish this coordination turn without delivery: continue later, wait for an external condition, or explicitly request human help. Never nominates, publishes or completes the task.',{action:{type:'string',enum:['continue','wait','needs_help']},reason:{type:'string',description:'Why coordination ends here. When action is needs_help, always state the background and blocker; when more than one viable option exists, present concrete candidate options with one recommended option and each option\'s pros and cons, and for a single-path blocker state the required action directly without inventing alternatives.'},delay_seconds:{type:'integer',minimum:5,maximum:86400},help_from:{type:'string',description:'For needs_help: who needs to decide or act (for example repository maintainer or project administrator).'},resume_condition:{type:'string',description:'For wait or needs_help: the concrete decision, change, or external condition needed to resume.'},human_decision:humanDecisionSchema},['action','reason']);
- // The controller chooses the task's worktree while the task holds none (#769); without a choice the system's applies when
- // the task first needs its files. Its roles get no such tools: they work in what it chose. The rule goes in the prompt, as
- // a role run keeps only its role's own system prompt.
- const worktreePlan=await environment.workspace?.plannedWorktree?.();
- const choosing=!!worktreePlan&&worktreePlan.state!=='bound';
  // Once a delegated role has run in this attempt, the choice holds for the attempt: the entry executor is the one session of
  // the task workspace, and running it again in the same attempt returns that session's result. A new attempt prepares the
  // task again, and the controller chooses before it delegates.
@@ -190,7 +277,6 @@ export async function runTeam<T>(spec:AgentSpec<T>,environment:TeamEnvironment):
  const managerTools=[...coordTools,...inheritedEntryTools];
  const entryFinishNames=spec.finish?(spec.finish.names??[spec.finish.name]):[];
  const managerFinishNames=[...new Set(['nominate_delivery','finish_coordination',...entryFinishNames])];
- const workspaceTouchingTools=new Set(['read_file','write_file','run_command','download_artifact','fetch_github_media','push_bot_branch']);
  const latestRoleResults=async()=>{
   const floor=await historyFloor();
   return (await sql`SELECT max(id) AS id, task_history_field(data,'role') AS role
@@ -202,7 +288,7 @@ export async function runTeam<T>(spec:AgentSpec<T>,environment:TeamEnvironment):
     ORDER BY max(id) DESC`).map(r=>({role:String(r.role),ref:'task_history:'+r.id}));
  };
  // The Manager's input, read before its run starts.
- const record=await records.get(task.id);
+ const record=entryRecord;
  const managerFacts={review_updates:reviewUpdates?await reviewUpdates():undefined,writes:generic?await grantView(s,task,[config.roles.find(r=>r.role_id===controller)?.permissions].filter(Boolean) as any[]):undefined,
   current_state:await records.context(task.id),
   recent_results:(await sql`SELECT id,type FROM task_history WHERE task_id=${taskId} AND id>${await historyFloor()} AND type IN ('role_result','acceptance') ORDER BY id DESC LIMIT 12`).map(r=>({ref:'task_history:'+r.id,type:r.type})),

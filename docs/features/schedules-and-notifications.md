@@ -2,14 +2,14 @@
 
 launchpad 区分 **项目定时任务**、**飞书会话定时任务** 与 **事件通知订阅** 三类定时/异步通知能力，职责清晰分离。底层调度与 Outbox 引擎设计见 [持久化调度与事件通知引擎](../design/schedules-and-events.md)。
 
-项目设置中的「定时与通知」分为四个页签。打开页面先看到计划列表，在桌面端点击新建或编辑会打开右侧面板，在手机上全屏打开。计划与订阅的未保存修改可在当前登录会话中通过「继续编辑草稿」找回。
+项目设置中的「定时与通知」（`#/projects/<id>/schedules`）收敛为「定时任务」与「飞书通知」两个页签（项目自动化规则、确定性脚本、离线规则建议与「Actions 兜底」已收拢至独立的项目设置类别「自动化规则」`#/projects/<id>/automation`，旧地址 `schedules?tab=events` 与 `schedules?tab=guard` 自动平滑重定向）。打开页面先看到计划列表，在桌面端点击新建或编辑会打开右侧面板，在手机上全屏打开。计划与订阅的未保存修改可在当前登录会话中通过「继续编辑草稿」找回。
 
 | 想做什么 | 入口 | 排查问题 |
 | --- | --- | --- |
-| 到点执行项目检查 | 定时任务 → 新建计划 | 运行记录、触发审计 |
-| 任务或 CI 失败时提醒飞书群 | 飞书通知 → 新建订阅 | 发送记录，核对结果后再补发 |
-| 工作流结束或看板数据写入后自动分析 | 事件触发 → 新建事件触发器 | 触发记录 |
-| 自动补触发延迟的 GitHub 定时工作流 | Actions 兜底 → 兜底设置 | 前置体检、兜底记录 |
+| 到点执行项目检查 | 定时与通知 → 定时任务 → 新建计划 | 运行记录、触发审计 |
+| 任务或 CI 失败时提醒飞书群 | 定时与通知 → 飞书通知 → 新建订阅 | 发送记录，核对结果后再补发 |
+| 配置事件自动化规则、确定性脚本与离线建议 | 自动化规则 → 规则与脚本编辑器 | 统一规则运行台账、7 天试跑 |
+| 自动补触发延迟的 GitHub 定时工作流 | 自动化规则 → Actions 兜底 | 前置体检、兜底记录 |
 
 计划和订阅可以按状态筛选。点击行内「更多」可暂停、恢复或删除，已启用且受支持的计划还可以立即运行一次。飞书会话自己的定时任务仍在对应会话中管理。
 
@@ -88,20 +88,20 @@ launchpad 区分 **项目定时任务**、**飞书会话定时任务** 与 **事
 
 ## 5. 统一项目自动化规则引擎、离线建议与统一运行台账
 
-在项目的「定时与通知」（`#/projects/<id>/schedules`）的「事件触发」页签（过渡兼容入口），以及管理助手、授权飞书群聊助手与 Agent API v1（`automation_rules_*`、`rule_suggestion_*` 与兼容 `event_trigger_*` 工具），项目管理员可统一管理覆盖 **23 类事件**（5 类 Webhook/CI/看板事件 + 18 类 Issue/PR/Actions 业务事件）的自动化规则，按显式优先级单次匹配去重并路由至零 LLM 确定性脚本、确定性 AI 任务、对象 Manager 分派或静默忽略：
+在独立项目设置类别 **「自动化规则」（`#/projects/<id>/automation`，旧 `schedules?tab=events` / `roles?tab=manager` / `basic?tab=events` / `triggers` 均自动重定向）**，以及管理助手、授权飞书群聊助手与 Agent API v1（`automation_rules_*`、`rule_suggestion_*` 与兼容 `event_trigger_*` 工具），项目管理员可统一管理覆盖 **23 类事件**（5 类 Webhook/CI/看板事件 + 18 类 Issue/PR/Actions 业务事件）的自动化规则，按显式优先级单次匹配去重并路由至零 LLM 确定性脚本、确定性 AI 任务、兜底 AI 分派（`dispatch_ai`）或静默忽略：
 
 - **统一收编与单次匹配去重**：原 `standing_rules`、项目策略开关（`review_issues`、`review_pull_requests`、`review_pr_updates`、`review_issue_updates`、`review_pr_discussion`、`actions_failures_enabled`）与 `project_event_triggers` 收编至同一优先级规则表，按 `priority ASC` 顺序单次匹配结算（命中首个结算出口后停止继续匹配，彻底消除同一 `workflow_run` 等 Webhook 同时扇出至多条触发器与 `ActionsFailures` 的重复处理）；6 条预置内置规则可随时启停但不可删除，并与项目策略开关双向同步。
 - **支持事件源**：
   - **CI / Webhook / 看板类（5 类）**：`workflow_run`（`completed`）、`workflow_job`（`completed`，含 5 级 `workflow_path` 零 API 回填）、`status`（Commit Status）、`check_run`（`completed`）与 `board_data.uploaded`（反自递归）。
   - **业务分派与 Actions 失败类（18 类）**：覆盖 `issue.opened`、`issue.updated`、`issue.mention`、`issue.labeled`、`issue.linked_pull_request`、`pull_request.opened`、`pull_request.synchronize`、`pull_request.updated`、`pull_request.mention`、`pull_request.labeled`、`pull_request.checks_failed`、`pull_request.conflicted`、`pull_request.patrol`、`review.published`、`development.stopped`、`release.manual`、`actions.run_failed` 与 `schedule.due`；支持按 `labels_any`、`labels_none`、`actor`、分支/工作流通配符与可选 QuickJS `filter_script` 过滤。
 - **0 LLM 离线规则建议与统一运行审计台账**：
-  - 后台纯 SQL 作业持续分析近 14 天（受项目 `trajectory_days` 约束时自动按可用窗口计算并标注 `window_days`）非开发 AI 分派历史，命中 ≥ 10 次且同决策一致性 ≥ 98% 时生成待采纳规则建议；管理员可通过 `list_rule_suggestions` / `get_rule_suggestion` 查看样本与节省估算，微调过滤条件、脚本或权限后经 `rule_suggestion.adopt`（强制双重封顶 + 7 天干跑校验 + 防重复采纳）转正，或 `rule_suggestion.dismiss` 进入 7 天冷却窗口；规则或策略变更时自动失效过期建议。
+  - 后台纯 SQL 作业持续分析近 14 天（受项目 `trajectory_days` 约束时自动按可用窗口计算并标注 `window_days`）非开发 AI 分派历史，命中 ≥ 10 次且同决策一致性 ≥ 98% 时生成待采纳规则建议；在「自动化规则」页顶部以独立建议卡片呈现历史命中次数/窗口、样本事件链接/ID、一致性指标、预计节省 AI 次数与建议 `GithubPermissionGrant` 中文权限徽章，支持**一键采纳**（显式执行双重封顶校验，超限时禁用采纳并写明原因；防止经助手优化转正后重复采纳）、**驳回**（7 天冷却）与**「与管理助手讨论优化」**（携带 `suggestion_id` 打开管理助手继续微调并干跑验证，最终经 `rule_suggestion.adopt` 统一转正）；规则或策略变更时自动失效过期建议。
   - `list_automation_runs`（与 REST `GET /api/agent/v1/projects/:project/automation-rules/runs`）提供统一规则运行审计台账，将规则命中、跳过、确定性脚本执行、失败直转兜底与 AI 分派合并呈现且不重复计数。
-- **Webhook 订阅前置体检（Preflight）**：对于 GitHub App 安装的仓库，`list_event_triggers`、`event_trigger.save`、`event_trigger.resume` 与控制台「事件触发」页面会自动校验安装档案是否已订阅 `workflow_job` / `workflow_run` / `status` / `check_run` Webhook 事件；若启用了对应事件触发器（或在新建/编辑表单中选中该事件）而 GitHub App 尚未勾选对应回调事件，页面与接口回执会显式提示 `*_webhook_missing` 并指引前往 GitHub App 开启订阅并同步安装档案。
+- **Webhook 订阅前置体检（Preflight）**：对于 GitHub App 安装的仓库，`list_event_triggers`、`event_trigger.save`、`event_trigger.resume` 与控制台「自动化规则」页面会自动校验安装档案是否已订阅 `workflow_job` / `workflow_run` / `status` / `check_run` Webhook 事件；若启用了对应事件触发器（或在新建/编辑表单中选中该事件）而 GitHub App 尚未勾选对应回调事件，页面与接口回执会显式提示 `*_webhook_missing` 并指引前往 GitHub App 开启订阅并同步安装档案。
 - **四种执行出口（`action_mode`）**：
-  - `script`（**确定性脚本 · 0 LLM 成本**）：在无权隔离的 QuickJS WASM 沙箱中执行 `async function run(event, ctx)`，支持受控异步宿主 SDK（`ctx.helpers`、`ctx.github.read`、`ctx.github.write`、`ctx.workflow.dispatch`、`ctx.board.write`、`ctx.log`、`ctx.rule`），返回 `done` / `skip` / `escalate`。适用于 PR 门禁绿灯锁 `sha` 自动合入、状态打标、数据归档等高频确定性场景，成功路径零大模型调用、零任务开销；单次执行硬限额为源码 ≤ 32 KiB、内存 ≤ 16 MiB、纯 JS CPU ≤ 500 ms、墙上时间 ≤ 30 s、最多 20 次读与 5 次写，彻底禁用 `fetch`/`fs`/`process`/`setTimeout`/`eval`/`Function`/`import()`。控制台、管理助手与 Agent API 均提供单一事实源 SDK 契约文档（`describe_automation_script_sdk` / `GET /api/events/automation-script-sdk`）与近 7 天零写入试跑（`preview_event_trigger_script`，列出每条事件的 `planned_writes` 而不发任何写请求）。
-  - `task`（**确定性 AI 任务**）：规则命中后跳过事件分派直接创建 `task.request` 通用任务，适合结构化分析、复现、PR 检视或受控代码修复。
-  - `dispatch_ai`（**转交对象 Manager 分派**）：将命中事件及可选提示词投递至对象 Manager 线程，由 AI 结合仓库上下文综合判断下一步动作。
+  - `script`（**确定性脚本 · 0 LLM 成本**）：在无权隔离的 QuickJS WASM 沙箱中执行 `async function run(event, ctx)`，支持受控异步宿主 SDK（`ctx.helpers`、`ctx.github.read`、`ctx.github.write`、`ctx.workflow.dispatch`、`ctx.board.write`、`ctx.log`、`ctx.rule`），返回 `done` / `skip` / `escalate`。适用于 PR 门禁绿灯锁 `sha` 自动合入、状态打标、数据归档等高频确定性场景，成功路径零大模型调用、零任务开销；单次执行硬限额为源码 ≤ 32 KiB、内存 ≤ 16 MiB、纯 JS CPU ≤ 500 ms、墙上时间 ≤ 30 s、最多 20 次读与 5 次写，彻底禁用 `fetch`/`fs`/`process`/`setTimeout`/`eval`/`Function`/`import()`。控制台脚本编辑器内置 SDK 契约查阅面板（`describe_automation_script_sdk` / `GET /api/events/automation-script-sdk`）、近 7 天零写入试跑预览（`preview_event_trigger_script`，逐条展示 `outcome` 与 `planned_writes` 而不发任何写请求）、版本历史逐行 Diff 查看与一键回滚。
+  - `task`（**确定性 AI 任务**）：规则命中后跳过 AI 分派直接创建 `task.request` 通用任务，适合结构化分析、复现、PR 检视或受控代码修复。
+  - `dispatch_ai`（**转交 AI 分派**）：将命中事件及可选提示词投递至自动化规则与 AI 分派层，由 AI 结合仓库上下文与页面底部的「兜底 AI 分派策略提示词」综合判断下一步动作。
   - `ignore`（**静默忽略**）：命中后仅记运行账本 `ignored`，不触发任何脚本、任务或模型调用。
 - **统一 GitHub 权限模型、双重封顶与显式展示**：
   - 所有事件触发规则统一声明 `{ github_write_tier: "none" | "comment" | "issue" | "develop" | "merge", capabilities: [...] }`（向下兼容历史 `writes` 数组；历史仅传 `writes: ["github"]` 默认安全收敛至 `issue` 档位而不再隐式放行 `merge`）。
@@ -110,7 +110,7 @@ launchpad 区分 **项目定时任务**、**飞书会话定时任务** 与 **事
   - **显式中文权限清单**：控制台规则列表、表单实时预览，以及管理助手与飞书群聊助手创建/修改规则的回执中，均强制以中文完整展示当前规则的 GitHub 写档位、专项能力与生效约束（`permission_display.summary_zh`）。
 - **脚本失败直转 `dev` 兜底、防重回执与受控自愈闭环**：
   - 当确定性脚本运行异常、超时、非法返回、出现未处理的宿主 API 报错或主动返回 `escalate` 时，经同错指纹折叠（`skipped_script_error_folded`）与每日上限熔断（`skipped_script_error_circuit_open`）后，**直转执行层 `dev` 任务兜底**（跳过 `dispatch_ai`，规则支持可选 `fallback_role`，默认 `dev`），并在任务输入注入 `script_fallback_context`（含精确 1-indexed 行号、脱敏栈帧、事件 JSON Schema、以及从 `github_writes` 账本读取的**本次运行已成功写入回执 `write_receipts`** 以防重复发评或重复写状态）；兜底任务严格继承原规则权限，绝不扩大。
-  - 仅在脚本失败兜底任务中向执行角色开放受控工具 `automation_script_assist`，强制落地 **5 条防扩权硬边界**：① 强绑定持久化 `task.source_rule_id`，拒绝操作其他规则；② 物理字段白名单仅接受 `{ script, summary, expected_revision }`，绝不接收或改动任何权限、过滤条件或护栏字段；③ 必须依次通过语法/32 KiB/禁用 API 校验、失败事件 dry-run 重放转绿与近 7 天历史样本 dry-run 无回归对比；④ 支持 `auto_apply`（默认）、`propose_only`（留存候选待人工审批应用）与 `disabled` 三档模式，受单规则每日自动改写上限（默认 3 次/天）与全量审计约束；⑤ 全部历史版本持久化留存在 `automation_script_revisions`，控制台抽屉与 API（`event_trigger.rollback_script`）均支持**一键回滚**至任意历史版本且不改动规则权限与护栏。
+  - 仅在脚本失败兜底任务中向执行角色开放受控工具 `automation_script_assist`，强制落地 **5 条防扩权硬边界**：① 强绑定持久化 `task.source_rule_id`，拒绝操作其他规则；② 物理字段白名单仅接受 `{ script, summary, expected_revision }`，绝不接收或改动任何权限、过滤条件或护栏字段；③ 必须依次通过语法/32 KiB/禁用 API 校验、失败事件 dry-run 重放转绿与近 7 天历史样本 dry-run 无回归对比；④ 支持 `auto_apply`（默认）、`propose_only`（留存候选待人工审批应用）与 `disabled` 三档模式，受单规则每日自动改写上限（默认 3 次/天）与全量审计约束；⑤ 全部历史版本持久化留存在 `automation_script_revisions`，控制台脚本编辑器与版本抽屉及 API（`event_trigger.rollback_script`）均支持查看逐行 Diff 并**一键回滚**至任意历史版本且不改动规则权限与护栏。脚本发生自动修复、产出待审批候选或执行回滚时，控制面同步生成结构化 **脚本自愈变更通知**（包含规则名称、版本变更、变更摘要、明确标注「规则权限与护栏未改变」以及直达 `#/projects/<id>/automation` 的核查/回滚入口），统一展示在控制台操作回执、飞书直发通知卡片（`task.completed` / `task.needs_human`）与飞书群聊任务汇报中。
 - **防自递归、幂等去重与预算护栏**：每条规则按 `(trigger_id, dedup_key)` 持久化去重；默认开启 `exclude_bot_dispatched: true`，自动跳过由本仓 AI 任务发起的 `dispatch_workflow` / `github_write` 复测运行（不影响人类手动触发的 `workflow_dispatch`，也**不拦截**内置「定时 Actions 延迟兜底触发」替延迟 `schedule` 发起的周期运行）；同时提供冷却窗口 `cooldown_ms`、每日上限 `max_runs_per_day` 与并发重叠策略（`skip` / `queue`），所有跳过与触发回执均可在页面「最近触发记录」中追踪。对于过滤 `trigger_events: ["schedule"]` 的 `workflow_run` 规则，定时兜底补触发的运行也会等效命中并在任务触发上下文附带 `schedule_guard_fallback: true`，确保与下游 AI 分析及看板回写无缝协作。
 - **可选可执行筛选脚本（QuickJS WASM 沙箱四态分流）**：除 `action_mode: "script"` 外，仍支持为任意规则配置前置纯计算 `filter_script`（16 KiB / 50–100 ms 硬中断、零 I/O）在基础粗筛后做四态分流（`ignore` / `match` / `unknown` / `error`），并共享 `describe_event_schemas` 与近 7 天试跑能力。
 - **PR 目标透传与受控专项能力**：
@@ -131,7 +131,7 @@ launchpad 区分 **项目定时任务**、**飞书会话定时任务** 与 **事
 
 ## 6. 定时 Actions 延迟自动兜底触发（零 AI 成本）
 
-针对 GitHub Actions 原生 `on.schedule` 在高峰期延迟或丢触发的问题，launchpad 在项目「定时与通知」（`#/projects/<id>/schedules`）内提供开箱即用、默认开启的 **定时 Actions 延迟兜底触发** 能力（也可经管理助手、飞书对话与管理 API 查询和开关）：
+针对 GitHub Actions 原生 `on.schedule` 在高峰期延迟或丢触发的问题，launchpad 在项目「自动化规则」（`#/projects/<id>/automation`，旧地址 `#/projects/<id>/schedules?tab=guard` 自动平滑重定向）内提供开箱即用、默认开启的 **定时 Actions 延迟兜底触发** 能力（也可经管理助手、飞书对话与管理 API 查询和开关；写操作遵循 `schedules.manage` 权限边界，无该权限时页面原位只读展示）：
 
 - **单一事实源自动发现（免手工建任务）**：仅从项目**可信默认分支**自动扫描 `.github/workflows/*.yml`（与 `*.yaml`，不读取外部 PR 或未合入分支，不引入 `.bot/` 私有文件），在项目启用、默认分支 `push` 涉及工作流变更以及周期巡检时自动识别所有声明 `on.schedule`（UTC Cron）的工作流，并自动检查：
   - 是否声明 `on.workflow_dispatch`；

@@ -44,7 +44,7 @@ test('中文界面在总览、角色列表和表单保留名称原文，内置�
       await expect(table.getByRole('link', { name: id, exact: true })).toHaveCount(0);
       await expect(table.getByText(id + ' 启用', { exact: true })).toHaveCount(0);
     }
-    await expect(table).toContainText('负责项目事件分派、任务内多角色编排与跨任务排期及依赖协调。');
+    await expect(table).toContainText('负责复杂多步骤任务的团队内编排、角色委派与交付协调（单职责检视、脚本兜底与单步归因自动扁平直跑目标角色；事件路由由「自动化规则与 AI 分派」统一承接）。');
     await expect(table).toContainText('在入口已有的权限范围内实现或调查任务。');
     await expect(table).not.toContainText('Implements or investigates');
 
@@ -90,7 +90,7 @@ test('英文界面在总览、角色列表和表单保留相同名称，内置�
       await expect(table.getByText(id + ' Enabled', { exact: true })).toHaveCount(0);
       await expect(table.getByText(id + ' 启用', { exact: true })).toHaveCount(0);
     }
-    await expect(table).toContainText('Manages project event dispatch, coordinates multi-role task execution, and handles cross-task scheduling and dependencies.');
+    await expect(table).toContainText('Coordinates multi-role team execution and delivery for complex tasks (single-responsibility review, script fallback and single-step attribution route directly to the target role; external event routing lives under "Automation Rules & AI Dispatch").');
     await expect(table).toContainText("Implements or investigates the task within the entry point's existing authority.");
     await openRoleFromList(page, 'Developer');
     await expect(page.getByLabel('Display name', { exact: true })).toHaveValue('Developer');

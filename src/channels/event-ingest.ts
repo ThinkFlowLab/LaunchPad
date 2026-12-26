@@ -18,6 +18,7 @@ import { applicationTenants } from './applications.js';
 import { CHANNEL_EVENT_LIMITS, type ChannelNormalizedEvent } from './event-catalog.js';
 import { notifyChannelWork } from './repo.js';
 import { extractTaskDeliveryLinks, extractTaskSummaryText } from './task-results.js';
+import { readTaskScriptSelfHealNotification } from '../triggers/script-assist.js';
 
 const MAX_PAYLOAD_BYTES = 16 * 1024;
 const NEEDS_HUMAN_STATUSES = new Set([
@@ -525,16 +526,20 @@ async function resolveTaskEnrichment(store: Store, task: Row, origin?: string): 
 
   const isTerminal = TERMINAL_TASK_STATUSES.has(status);
   const isParkedNeedsHuman = NEEDS_HUMAN_STATUSES.has(status);
+  const hasScriptFallback = Boolean(parsedInput.source_rule_id || parsedInput.script_fallback_context);
+  const scriptSelfHeal = hasScriptFallback
+    ? await readTaskScriptSelfHealNotification(store, String(task.id), origin).catch(() => null)
+    : null;
   const isInvestigationNeedsHuman = isTerminal
     && (taskSource === 'actions.run_failed' || taskSource === 'event_trigger')
     && links.pull_requests.length === 0
     && (links.issues.length > 0 || status === 'failed');
   const hasHumanDecision = Boolean(humanDecision || (reviewConclusion && HUMAN_DECISION_REVIEW_CONCLUSIONS.has(reviewConclusion)));
-  const needsHuman = isParkedNeedsHuman || hasHumanDecision || isInvestigationNeedsHuman;
+  const needsHuman = isParkedNeedsHuman || hasHumanDecision || isInvestigationNeedsHuman || scriptSelfHeal?.mode === 'propose_only';
 
   const needsHumanOutcome = isParkedNeedsHuman
     ? (status === 'needs_help' ? 'needs_human' : status)
-    : hasHumanDecision
+    : hasHumanDecision || scriptSelfHeal?.mode === 'propose_only'
       ? 'human_decision'
       : links.issues.length > 0
         ? 'issue_filed'
@@ -551,6 +556,7 @@ async function resolveTaskEnrichment(store: Store, task: Row, origin?: string): 
     root_cause_summary: rootCauseSummary || null,
     error_code: task.error_code ? String(task.error_code) : null,
     human_decision: humanDecision,
+    ...(scriptSelfHeal ? { script_self_heal: scriptSelfHeal as unknown as Json } : {}),
     ...(reviewConclusion ? { review_conclusion: reviewConclusion } : {}),
     ...(wfName ? { workflow_name: wfName } : {}),
     ...(wfPath ? { workflow_path: wfPath } : {}),

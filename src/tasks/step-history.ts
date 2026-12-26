@@ -101,6 +101,7 @@ const FACT_STEP_TYPES = [
   'role_result',
   'delivery_nominated',
   'manager_direct_delivery',
+  'flat_role_direct_delivery',
   'acceptance_evaluated',
 ] as const;
 
@@ -479,10 +480,12 @@ function summarizeStep(row: Row, data: Record<string, any>): Record<string, unkn
       };
     case 'delivery_nominated':
     case 'manager_direct_delivery':
+    case 'flat_role_direct_delivery':
       return {
         ...base,
         tool: data.tool ?? null,
         delivery: data.delivery ?? null,
+        ...(data.role ? { role: data.role } : {}),
         ...(data.nominated_role ? { nominated_role: data.nominated_role } : {}),
       };
     case 'acceptance_evaluated':

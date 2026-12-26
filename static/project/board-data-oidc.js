@@ -634,7 +634,7 @@ function projectBoardDataOidcSection(ctx) {
     }
 
     if (!taskRules.length && !editingTaskRule) {
-      taskRuleSec.append(note('尚未配置 AI 任务看板数据写入规则。创建后可在「定时任务与通知 → 事件触发 AI 任务」中按规则 ID 绑定。'));
+      taskRuleSec.append(note('尚未配置 AI 任务看板数据写入规则。创建后可在「项目设置 → 自动化规则」中按规则 ID 绑定。'));
     } else if (taskRules.length) {
       const list = element('div', '', 'board-script-list');
       for (const rule of taskRules) {

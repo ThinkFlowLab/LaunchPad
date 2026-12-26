@@ -38,7 +38,7 @@ test('a receipt opens as its own page with the project, the change and the recor
     await expect(panel.getByRole('heading', { name: '命令确认记录', exact: true })).toBeVisible();
     // The receipt arrives first. The later project list supplies the name and link without a second receipt read.
     await expect(panel.locator('[data-receipt-state]')).toHaveText('已执行');
-    await expect(panel).toContainText('更新 Manager 配置');
+    await expect(panel).toContainText('更新 AI 分派配置');
     projects.resolve();
     await expect(panel).toContainText('agent-test-zone/admin-fixture-101');
     await expect(panel).not.toContainText('项目 101');

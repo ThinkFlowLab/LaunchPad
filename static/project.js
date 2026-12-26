@@ -11,6 +11,7 @@
  * project/board-editor-assistant.js
  * project/board-editor.js
  * project/triggers.js
+ * project/automation.js
  * project/ssh-targets.js
  * project/machine.js
  * project/secrets.js

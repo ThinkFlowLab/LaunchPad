@@ -35,17 +35,16 @@ test('the Manager prompt reads as text with drawn diagrams, stays inert on hosti
     expect((await admin('/api/repositories/101/manager', 'PUT', { expected_revision: saved, prompt })).status).toBe(200);
 
     await page.setViewportSize({ width: 1440, height: 1000 });
-    await page.goto(h.admin + '/#/projects/101/roles');
+    await page.goto(h.admin + '/#/projects/101/automation');
     await page.getByLabel('用户名', { exact: true }).fill('administrator');
     await page.getByLabel('密码', { exact: true }).fill(password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
-    await page.getByTestId('roles-tab-manager').click();
 
     // The reading view is the default; the textarea the form saves is there but hidden.
-    const reading = page.getByRole('region', { name: '事件分派提示词阅读视图', exact: true });
+    const reading = page.getByRole('region', { name: '兜底 AI 分派策略提示词阅读视图', exact: true });
     await expect(reading.getByRole('heading', { name: '④ 特性开发与缺陷修复', exact: true })).toBeVisible();
-    await expect(page.getByLabel('事件分派提示词', { exact: true })).toBeHidden();
-    await expect(page.getByLabel('事件分派提示词', { exact: true })).toHaveValue(prompt);
+    await expect(page.getByLabel('兜底 AI 分派策略提示词', { exact: true })).toBeHidden();
+    await expect(page.getByLabel('兜底 AI 分派策略提示词', { exact: true })).toHaveValue(prompt);
     const figures = reading.locator('figure.diagram');
     await expect(figures).toHaveCount(3);
     await expect(figures.nth(0)).toHaveAttribute('data-diagram', 'ready', { timeout: 20000 });
@@ -84,10 +83,10 @@ test('the Manager prompt reads as text with drawn diagrams, stays inert on hosti
 
     // 编辑源码: the same textarea, with a preview that follows typing.
     await page.setViewportSize({ width: 1440, height: 1000 });
-    await page.getByRole('button', { name: '事件分派提示词：编辑源码', exact: true }).click();
-    const editor = page.getByLabel('事件分派提示词', { exact: true });
+    await page.getByRole('button', { name: '兜底 AI 分派策略提示词：编辑源码', exact: true }).click();
+    const editor = page.getByLabel('兜底 AI 分派策略提示词', { exact: true });
     await expect(editor).toBeVisible(); await expect(editor).toBeFocused();
-    const preview = page.getByRole('region', { name: '事件分派提示词实时预览', exact: true });
+    const preview = page.getByRole('region', { name: '兜底 AI 分派策略提示词实时预览', exact: true });
     await editor.fill('## 新流程\n\n' + fence('flowchart TD\n  P[收到 PR] --> Q[检视]'));
     await expect(preview.getByRole('heading', { name: '新流程', exact: true })).toBeVisible();
     await expect(preview.locator('figure.diagram')).toHaveAttribute('data-diagram', 'ready', { timeout: 20000 });
@@ -95,7 +94,7 @@ test('the Manager prompt reads as text with drawn diagrams, stays inert on hosti
     await page.setViewportSize({ width: 390, height: 844 });
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     await page.setViewportSize({ width: 1440, height: 1000 });
-    await page.getByRole('button', { name: '事件分派提示词：阅读视图', exact: true }).click();
+    await page.getByRole('button', { name: '兜底 AI 分派策略提示词：阅读视图', exact: true }).click();
     await expect(reading.getByRole('heading', { name: '新流程', exact: true })).toBeVisible();
     // The preview and the reading view now hold the same cached drawing: each copy has its own ids, and every
     // arrowhead points into its own SVG.
@@ -112,10 +111,10 @@ test('the Manager prompt reads as text with drawn diagrams, stays inert on hosti
     expect(references).toMatchObject({ twice: [], dangling: [] }); expect(references.copies).toBeGreaterThanOrEqual(2);
 
     // 用对话改流程 leaves the unsaved draft only after asking, then prefills the project's assistant without sending.
-    await page.getByRole('button', { name: '事件分派提示词：在管理助手中用对话改流程', exact: true }).click();
+    await page.getByRole('button', { name: '兜底 AI 分派策略提示词：在管理助手中用对话改流程', exact: true }).click();
     await page.getByRole('button', { name: '打开管理助手', exact: true }).click();
     await expect(page).toHaveURL(/#\/projects\/101\/management$/);
-    await expect(page.getByLabel('管理消息', { exact: true })).toHaveValue(/^我想调整事件分派提示词里的协作流程。/);
+    await expect(page.getByLabel('管理消息', { exact: true })).toHaveValue(/^我想调整兜底 AI 分派策略提示词里的协作流程。/);
     expect((await admin('/api/repositories/101/manager')).value.manager.prompt.content).toBe(prompt);
     expect(errors).toEqual([]);
   } finally { await h.stop(); }
@@ -131,13 +130,12 @@ test('the built-in Manager prompt reads as six scenarios with a drawn flow each 
     const { admin, password } = await setup(h), a = await account(admin); await repository(admin, a.id, '101');
     expect((await admin('/api/repositories/101/manager')).value.manager.prompt.customized).toBe(false);
     await page.setViewportSize({ width: 1440, height: 1000 });
-    await page.goto(h.admin + '/#/projects/101/roles');
+    await page.goto(h.admin + '/#/projects/101/automation');
     await page.getByLabel('用户名', { exact: true }).fill('administrator');
     await page.getByLabel('密码', { exact: true }).fill(password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
-    await page.getByTestId('roles-tab-manager').click();
 
-    const reading = page.getByRole('region', { name: '事件分派提示词阅读视图', exact: true });
+    const reading = page.getByRole('region', { name: '兜底 AI 分派策略提示词阅读视图', exact: true });
     const scenarios = ['代码仓问答与调研', 'Issue/PR 日常管理', 'Issue/PR 检视', '特性开发与缺陷修复', '分支/PR 自主测试', 'CI 失败与定时主动发现'];
     await expect(reading.getByRole('heading', { level: 2 })).toHaveText(scenarios.map(name => new RegExp(`^\\d\\. .+（${name.replace('/', '\\/')}）$`)));
     const figures = reading.locator('figure.diagram');

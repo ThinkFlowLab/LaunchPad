@@ -480,7 +480,7 @@ test('#1122 GitHub PR webhook & Feishu review/test requests run unified task.req
   assert.equal(writesWhenOutOfDiffRejected, 0, '0 GitHub writes occurred when out-of-diff inline line 999 was rejected');
 
   const round1Roles = copyAll(h.store, "SELECT role FROM task_runs WHERE task_id=? AND role IS NOT NULL ORDER BY rowid", prReviewTask.id).map(r => r.role);
-  assert.deepEqual(round1Roles, ['manager', 'qa'], 'PR review finishes directly via Task Manager team -> qa without forced delegation');
+  assert.deepEqual(round1Roles, ['reviewer', 'qa'], 'PR review flat-routes directly to reviewer -> qa inside unified runTeam');
   assert.equal((ghFixture.state.comments.get(123) || []).length, 1, 'one summary comment created on PR #123');
   assert.equal((ghFixture.state.reviews.get(123) || []).length, 1, 'one inline COMMENT review created on PR #123');
   assert.ok((ghFixture.state.pulls.get(123).labels || []).some(l => l.name === 'bot-reviewed'));
@@ -539,7 +539,7 @@ test('#1122 GitHub PR webhook & Feishu review/test requests run unified task.req
   assert.equal(feishuTestDone.status, 'completed', feishuTestDone.error_code || '');
   assert.equal(feishuTestDone.head_sha, ghFixture.state.prHead1, 'Manager team checked out PR #123 head');
   const testRoles = copyAll(h.store, "SELECT role FROM task_runs WHERE task_id=? AND role IS NOT NULL ORDER BY rowid", feishuTestRes.value.id).map(r => r.role);
-  assert.deepEqual(testRoles, ['manager'], 'read-only PR test diagnosis finishes in 1 hop directly under Manager team with 0 redundant QA');
+  assert.deepEqual(testRoles, ['test'], 'read-only PR test diagnosis finishes in 1 hop via flat-routed test role with 0 redundant QA');
   assert.match(JSON.parse(feishuTestDone.result).summary, /Failure localized to calc\.mjs:1/);
 
   // A default-branch Actions event reaches the same task executor with failure-specific guidance and context.
@@ -1042,8 +1042,9 @@ test('#1261 single-role observer records role_candidate and completes rework aft
   assert.equal(afterRound1.status, 'queued', 'QA return requeues task for rework');
   assert.equal(afterRound1.attempt, 2);
 
-  const directR1 = copyAll(h.store, "SELECT id,data FROM task_history WHERE task_id=? AND type='manager_direct_delivery' ORDER BY id", issueTaskId);
-  assert.equal(directR1.length, 1, 'round 1 Manager team direct review recorded manager_direct_delivery');
+  const directR1 = copyAll(h.store, "SELECT id,data FROM task_history WHERE task_id=? AND type='flat_role_direct_delivery' ORDER BY id", issueTaskId);
+  assert.equal(directR1.length, 1, 'round 1 flat single-role reviewer review recorded flat_role_direct_delivery');
+  assert.equal(JSON.parse(directR1[0].data).role, 'reviewer');
 
   // Round 2 rework after QA return (task_records.candidate is non-null from round 1!)
   await runClaimed(issueTaskId, 'claim-1261-r2');
@@ -1052,8 +1053,8 @@ test('#1261 single-role observer records role_candidate and completes rework aft
   assert.equal(reviewerCalls, 2);
   assert.equal(qaCalls, 2);
 
-  const directR2 = copyAll(h.store, "SELECT id FROM task_history WHERE task_id=? AND type='manager_direct_delivery'", issueTaskId);
-  assert.equal(directR2.length, 2, 'round 2 recorded a fresh manager_direct_delivery');
+  const directR2 = copyAll(h.store, "SELECT id FROM task_history WHERE task_id=? AND type='flat_role_direct_delivery'", issueTaskId);
+  assert.equal(directR2.length, 2, 'round 2 recorded a fresh flat_role_direct_delivery');
   const refusedAdmissions = copyAll(h.store, "SELECT id FROM task_history WHERE task_id=? AND type='role_run_admission' AND json_extract(data,'$.admitted')=0", issueTaskId);
   assert.equal(refusedAdmissions.length, 0, 'no refused admissions across initial run and QA rework');
   assert.ok((ghFixture.state.comments.get(42) || []).some(c => c.body.includes('Corrected Issue #42 review')), 'published corrected review after rework');

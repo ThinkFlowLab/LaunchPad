@@ -31,31 +31,29 @@ test('the Manager edits its prompt and decisions, while project listeners own ev
     await page.getByLabel('用户名', { exact: true }).fill('administrator');
     await page.getByLabel('密码', { exact: true }).fill(password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
-    // An old workflows address opens 事件分派与常设规则 under AI 团队 → 角色池; there is no workflows or settings-bar entry (#1555).
-    await expect(page).toHaveURL(/#\/projects\/101\/roles\?tab=manager$/);
-    await expect(page.locator('#console-sidebar [aria-current=page]')).toHaveText('角色池');
-    await expect(page.getByRole('navigation', { name: '项目设置类别' })).toHaveCount(0);
-    await expect(page.getByTestId('roles-back-to-pool')).toHaveAttribute('href', '#/projects/101/ai/roles');
-    const prompt=page.getByLabel('事件分派提示词',{exact:true});
+    // An old workflows address redirects to the unified 自动化规则 project settings category (#421).
+    await expect(page).toHaveURL(/#\/projects\/101\/automation$/);
+    await expect(page.locator('#console-sidebar [aria-current=page]')).toHaveText('项目设置');
+    await expect(page.getByRole('navigation', { name: '项目设置类别' }).locator('[aria-current=page]')).toHaveText('自动化规则');
+    const prompt=page.getByLabel('兜底 AI 分派策略提示词',{exact:true});
     await expect(prompt).toHaveValue(/Every event/);
     await expect(page.getByText(/^章节与内置文本/)).toHaveCount(0);
     await expect(page.getByText('工作类型：开关、写入与设置',{exact:true})).toHaveCount(0);
     const plain='按项目目标安排任务。\n\n## 普通标题 `custom.heading`\n遇到重复请求时续接。';
-    await (await promptEditor(page,'事件分派提示词')).fill(plain);
-    await page.getByTestId('roles-tab-team').click();
+    await (await promptEditor(page,'兜底 AI 分派策略提示词')).fill(plain);
+    await page.locator('#tabs').getByRole('link', { name: '角色池', exact: true }).click();
+    await page.getByTestId('ai-pool-all-roles').click();
     await goRolePage(page, { role: 'Dev' });
-    await page.getByTestId('roles-tab-manager').click();
+    await page.goto(h.admin + '/#/projects/101/automation');
     await expect(prompt).toHaveValue(plain);
-    await page.getByRole('button',{name:'保存事件分派提示词',exact:true}).click();
+    await page.getByRole('button',{name:'保存兜底 AI 分派提示词',exact:true}).click();
     await expect(prompt).toHaveValue(plain);await page.reload();await expect(prompt).toHaveValue(plain);
     expect((await admin('/api/repositories/101/manager')).value.manager.prompt.content).toBe(plain);
 
-    // Events are configured at project scope inside 基本与自动化, outside Manager.
-    await page.getByRole('link', { name: /基本与自动化设置/ }).click();
-    await expect(page).toHaveURL(/#\/projects\/101\/basic$/);
+    // Event intake switches live alongside rules and fallback AI dispatch prompt inside 自动化规则.
     await page.getByLabel('PR 推送新提交', { exact: true }).uncheck();
     await page.getByLabel('有人给 Issue 加上这些标签时', { exact: true }).fill('needs-triage, docs');
-    await page.getByTestId('console-save').click();
+    await page.getByRole('button', { name: '保存事件开关', exact: true }).click();
     await expect(page.getByText('已保存事件开关', { exact: false })).toBeVisible();
     const events = (await admin('/api/repositories/101/manager')).value.manager.events;
     expect([events['pull_request.synchronize'], events['issue.labels']]).toEqual([false, ['needs-triage', 'docs']]);
@@ -82,7 +80,8 @@ test('the Manager edits its prompt and decisions, while project listeners own ev
 
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto(h.admin + '/#/projects/101/roles?tab=manager');
-    await expect(promptReading(page, '事件分派提示词')).toBeVisible();
+    await expect(page).toHaveURL(/#\/projects\/101\/automation$/);
+    await expect(promptReading(page, '兜底 AI 分派策略提示词')).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)).toBe(true);
     expect(errors).toEqual([]);
   } finally { configureDispatch(ruleDecider); await h.stop(); }

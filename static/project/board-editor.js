@@ -1215,9 +1215,11 @@ function boardEditorSection() {
               sec3.append(scCard);
             }
           }
-          const schedLink = element('a', '前往「项目设置 → 定时与通知」管理全部定时任务与事件触发器 →', 'button-link quiet');
+          const autoLink = element('a', '前往「项目设置 → 自动化规则」管理事件触发器与脚本 →', 'button-link quiet');
+          autoLink.href = `#/projects/${encodeURIComponent(projectId)}/automation`;
+          const schedLink = element('a', '前往「项目设置 → 定时与通知」管理定时任务 →', 'button-link quiet');
           schedLink.href = `#/projects/${encodeURIComponent(projectId)}/schedules`;
-          sec3.append(schedLink);
+          sec3.append(autoLink, schedLink);
           body.append(sec3);
         } catch (err) {
           body.replaceChildren(element('p', '读取 AI 刷新配置失败：' + boardEditorErrorText(err), 'view-error'));

@@ -18,17 +18,21 @@ test('event triggers UI renders triggers, guardrails, and run ledger with #/task
     renderEventTriggerEditor(panel, {
       project: '101',
       read: async (op) => {
-        if (op === 'list_event_triggers') {
+        if (op === 'list_automation_rules' || op === 'list_event_triggers') {
           return {
             revision: 'rev-1',
-            triggers: [{
+            rules: [{
               id: 'et_1',
               name: 'GAIA-165 Daily Diagnosis',
               state: 'active',
               revision: 1,
+              priority: 100,
+              rule_origin: 'custom',
+              action_mode: 'task',
               spec: {
                 name: 'GAIA-165 Daily Diagnosis',
                 event: 'workflow_run',
+                action_mode: 'task',
                 filters: { workflow: 'bench.yml', branch: 'bench-nullius', conclusions: ['success', 'failure'] },
                 guardrails: { exclude_bot_dispatched: true, cooldown_ms: 60000, max_runs_per_day: 10 },
                 task: { instruction: 'Analyze GAIA', writes: ['workflow_dispatch', 'board_data'] },
@@ -55,7 +59,7 @@ test('event triggers UI renders triggers, guardrails, and run ledger with #/task
   await settle();
   await settle();
   const txt = textOf(host);
-  assert.match(txt, /事件触发 AI 任务/);
+  assert.match(txt, /共 1 条统一规则/);
   assert.match(txt, /GAIA-165 Daily Diagnosis/);
   assert.match(txt, /已防递归跳过/);
   assert.match(txt, /查看任务 task-123/);
@@ -74,7 +78,7 @@ test('event triggers UI renders webhook preflight warnings and live editor warni
     renderEventTriggerEditor(panel, {
       project: '101',
       read: async (op) => {
-        if (op === 'list_event_triggers') {
+        if (op === 'list_automation_rules' || op === 'list_event_triggers') {
           return {
             revision: 'rev-2',
             preflight: {
@@ -87,7 +91,7 @@ test('event triggers UI renders webhook preflight warnings and live editor warni
                 message: '当前 GitHub App 未订阅 workflow_job（Workflow job）Webhook 事件，workflow_job 事件触发器将无法收到 GitHub 回调。',
               }],
             },
-            triggers: [{
+            rules: [{
               id: 'et_job_1',
               name: 'GAIA Nightly Job',
               state: 'active',
@@ -124,7 +128,7 @@ test('event triggers UI renders webhook preflight warnings and live editor warni
       for (const c of el.children || []) { const r = find(c, pred); if (r) return r; }
       return null;
     };
-    const newBtn = find(host, e => e.tagName === 'BUTTON' && e.textContent === '新建事件触发器');
+    const newBtn = find(host, e => e.tagName === 'BUTTON' && e.getAttribute && e.getAttribute('data-testid') === 'automation-new-rule-btn');
     newBtn.click();
     const sel = find(find(host, e => e.tagName === 'FORM'), e => e.tagName === 'SELECT');
     const warn = find(host, e => e.getAttribute && e.getAttribute('data-testid') === 'event-trigger-form-webhook-warning');
@@ -156,10 +160,12 @@ test('event triggers UI supports pull_request target_mode, review write, and ski
     renderEventTriggerEditor(panel, {
       project: '101',
       read: async (op) => {
-        if (op === 'list_event_triggers') {
+        if (op === 'list_automation_rules' || op === 'list_event_triggers') {
           return {
             revision: 'rev-3',
-            triggers: [{
+            actor_write_tier: 'merge',
+            project_capability_ceiling: 'merge',
+            rules: [{
               id: 'et_pr_1',
               name: 'L1 -> PR Review',
               state: 'active',
@@ -189,7 +195,7 @@ test('event triggers UI supports pull_request target_mode, review write, and ski
   await settle();
   await settle();
   const renderedText = textOf(page.run(`$('project-page')`));
-  assert.match(renderedText, /目标: 关联 PR/);
+  assert.match(renderedText, /目标：关联 PR/);
   assert.match(renderedText, /未关联 PR 跳过/);
 
   const submitted = page.run(`(() => {
@@ -258,10 +264,12 @@ test('event triggers UI supports filter_script editor, Schema viewer, 7-day four
             ],
           };
         }
-        if (op === 'list_event_triggers') {
+        if (op === 'list_automation_rules' || op === 'list_event_triggers') {
           return {
             revision: 'rev-4',
-            triggers: [{
+            actor_write_tier: 'merge',
+            project_capability_ceiling: 'merge',
+            rules: [{
               id: 'et_scr_1',
               name: 'Scripted Trigger',
               state: 'active',
@@ -370,9 +378,11 @@ test('event triggers UI supports status/check_run, action_mode script, explicit 
     renderEventTriggerEditor(panel, {
       project: '101',
       read: async (op, args) => {
-        if (op === 'list_event_triggers') {
+        if (op === 'list_automation_rules' || op === 'list_event_triggers') {
           return {
             revision: 'rev-5',
+            actor_write_tier: 'merge',
+            project_capability_ceiling: 'merge',
             preflight: {
               account_type: 'github_app',
               workflow_run_webhook_ok: true,
@@ -381,7 +391,7 @@ test('event triggers UI supports status/check_run, action_mode script, explicit 
               check_run_webhook_ok: true,
               warnings: [{ code: 'status_webhook_missing', event: 'status', message: '当前 GitHub App 未订阅 status Webhook 事件。' }],
             },
-            triggers: [{
+            rules: [{
               id: 'et_auto_merge',
               name: 'Gate Merge Script',
               state: 'active',
@@ -508,4 +518,224 @@ test('event triggers UI supports status/check_run, action_mode script, explicit 
   assert.match(formTxt, /ctx\.github\.write/);
   assert.match(formTxt, /PUT \/pulls\/7\/merge/);
   assert.match(formTxt, /完整权限清单/);
+});
+
+test('automationSection renders offline suggestions with double-cap blocking, discuss handoff with suggestionId, anti-duplicate state, and permission boundaries', async () => {
+  const mgmtCommands = [];
+  let openedRequest = null;
+  const page = loadConsole(
+    ['static/i18n.js', 'static/app.js', 'static/views.js', 'static/project.js', 'static/manager.js', 'static/schedules.js', 'static/actions-schedule-guard.js', 'static/event-triggers.js'],
+    (method, path, body) => {
+      if (method === 'GET' && path === '/api/repositories/101/board/task-data-rules') return [200, { rules: [] }];
+      if (method === 'GET' && path === '/api/repositories/101/manager') {
+        return [200, {
+          manager: {
+            prompt: { content: 'Fallback AI dispatch policy', revision: 4 },
+            mention_names: ['bot'],
+            events: {
+              'issue.opened': true, 'issue.updated': true, 'issue.mention': true, 'issue.development_label': true, 'review.published.issue': true,
+              'pull_request.opened': true, 'pull_request.synchronize': true, 'pull_request.updated': true, 'pull_request.mention': true,
+              'pull_request.checks_failed': true, 'review.published.pr': true, 'actions.run_failed': true,
+              'issue.labels': [], 'pull_request.labels': [],
+            },
+            standing_rules: { source: 'builtin', revision: 4, rules: [] },
+          },
+        }];
+      }
+      if (method === 'POST' && path === '/api/management/query') {
+        const op = body.operation;
+        if (op === 'list_rule_suggestions') {
+          return [200, {
+            revision: 'rev-sug-1',
+            can_write_config: true,
+            can_manage_schedules: false,
+            actor_write_tier: 'comment',
+            project_capability_ceiling: 'issue',
+            suggestions: [
+              {
+                id: 'ars_blocked',
+                status: 'pending',
+                event_type: 'actions.run_failed',
+                pattern: { workflow: 'ci.yml' },
+                decision_kind: 'create',
+                suggested_role: 'dev',
+                suggested_permissions: { github_write_tier: 'issue', capabilities: ['actions_rerun'] },
+                permission_display: { github_write_tier: 'issue', effective_github_write_tier: 'issue', capabilities: ['actions_rerun'], summary_zh: 'GitHub 写档位：可提 Issue (issue)；专项能力：重跑失败 Actions' },
+                double_cap: {
+                  allowed: false,
+                  requested_tier: 'issue',
+                  required_tier: 'issue',
+                  project_ceiling: 'issue',
+                  actor_tier: 'comment',
+                  exceeds_project_ceiling: false,
+                  exceeds_actor_tier: true,
+                  reason_zh: '建议写档位「可提 Issue (issue)」超过当前操作人自身 GitHub 写档位「可评论 (comment)」，禁止采纳。',
+                },
+                candidate_rule: { name: '重跑失败 CI', event: 'actions.run_failed', action_mode: 'task', filters: { workflow: 'ci.yml' }, reason: '自动重跑' },
+                window_days: 14, total_matches: 15, consistent_matches: 15, consistency_ratio: 1,
+                estimated_ai_calls_saved: 15, estimated_monthly_ai_calls_saved: 32,
+                sample_events: [{ event_id: 'ev_1', event_type: 'actions.run_failed', object_type: 'issue', object_number: 12, summary: 'CI fail', url: 'https://github.com/org/repo/issues/12' }],
+              },
+              {
+                id: 'ars_ok',
+                status: 'pending',
+                event_type: 'issue.labeled',
+                pattern: { labels_any: ['wontfix'] },
+                decision_kind: 'ignore',
+                suggested_role: null,
+                suggested_permissions: { github_write_tier: 'none', capabilities: [] },
+                permission_display: { github_write_tier: 'none', effective_github_write_tier: 'none', capabilities: [], summary_zh: '静默忽略（无写入权限）' },
+                double_cap: {
+                  allowed: true,
+                  requested_tier: 'none',
+                  required_tier: 'none',
+                  project_ceiling: 'issue',
+                  actor_tier: 'comment',
+                  exceeds_project_ceiling: false,
+                  exceeds_actor_tier: false,
+                  reason_zh: null,
+                },
+                candidate_rule: { name: '忽略 wontfix', event: 'issue.labeled', action_mode: 'ignore', filters: { labels_any: ['wontfix'] }, reason: '100% 忽略' },
+                window_days: 14, total_matches: 12, consistent_matches: 12, consistency_ratio: 1,
+                estimated_ai_calls_saved: 12, estimated_monthly_ai_calls_saved: 25,
+                sample_events: [{ event_id: 'ev_2', event_type: 'issue.labeled', object_type: 'issue', object_number: 20, summary: 'wontfix', url: 'https://github.com/org/repo/issues/20' }],
+              },
+              {
+                id: 'ars_adopted',
+                status: 'adopted',
+                adopted_rule_id: 'rule_promoted_1',
+                adopted_at: '2026-12-26T00:00:00Z',
+                event_type: 'issue.labeled',
+                pattern: { labels_any: ['duplicate'] },
+                decision_kind: 'ignore',
+                suggested_permissions: { github_write_tier: 'none', capabilities: [] },
+                candidate_rule: { name: '忽略 duplicate', event: 'issue.labeled', action_mode: 'ignore', filters: { labels_any: ['duplicate'] } },
+                window_days: 14, total_matches: 11, consistent_matches: 11, consistency_ratio: 1,
+                estimated_ai_calls_saved: 11, estimated_monthly_ai_calls_saved: 23,
+                sample_events: [],
+              },
+            ],
+          }];
+        }
+        if (op === 'list_automation_rules') {
+          return [200, { revision: 'rev-sug-1', can_write_config: true, can_manage_schedules: false, actor_write_tier: 'comment', project_capability_ceiling: 'issue', rules: [] }];
+        }
+        if (op === 'list_automation_runs') return [200, { revision: 'rev-sug-1', runs: [] }];
+        if (op === 'get_actions_schedule_guard') {
+          return [200, { revision: 'rev-sug-1', settings: { enabled: true, grace_minutes: 15, cancel_late_duplicate: true }, preflight: { project_enabled: true, guard_enabled: true, ready_for_dispatch: true, blockers: [], warnings: [] }, scan: {}, summary: {}, workflows: [], dispatches: [], cancels: [] }];
+        }
+      }
+      if (method === 'POST' && path === '/api/management/commands') {
+        mgmtCommands.push(body);
+        return [201, { id: 'cmd_1', state: 'succeeded', result: { permission_display: { summary_zh: '静默忽略（无写入权限）' } } }];
+      }
+      return [200, {}];
+    },
+  );
+  page.run(`
+    me = { id: 'u1', role: 'project_admin' };
+    confirmDialog = async () => true;
+    openManagementRequest = async (pid, prompt, opts) => { globalThis.__openedMgmt = { pid, prompt, opts }; };
+    current = {
+      id: '101',
+      section: 'automation',
+      canConfigure: true,
+      canManageSchedules: false,
+      actorWriteTier: 'comment',
+      repository: { id: '101', full_name: 'org/repo' },
+      policy: { enabled: true, capability_ceiling: 'issue', actions_failures_enabled: 0 },
+    };
+    renderToken = 1;
+    const nodes = automationSection();
+    $('project-page').replaceChildren(...nodes);
+  `);
+  await settle();
+  await settle();
+  await settle();
+
+  const summary = page.run(`(() => {
+    const root = $('project-page');
+    const all = (el, out = []) => { out.push(el); for (const c of el.children || []) all(c, out); return out; };
+    const nodes = all(root);
+    const banner = nodes.find(e => e.getAttribute?.('data-testid') === 'automation-permission-banner');
+    const cards = nodes.filter(e => e.getAttribute?.('data-testid') === 'rule-suggestion-card');
+    const blockedCard = cards.find(c => c.dataset?.suggestionId === 'ars_blocked');
+    const okCard = cards.find(c => c.dataset?.suggestionId === 'ars_ok');
+    const adoptedCard = cards.find(c => c.dataset?.suggestionId === 'ars_adopted');
+    const blockedAdopt = all(blockedCard).find(e => e.getAttribute?.('data-testid') === 'suggestion-adopt-btn');
+    const blockedReason = all(blockedCard).find(e => e.getAttribute?.('data-testid') === 'suggestion-cap-reason');
+    const okAdopt = all(okCard).find(e => e.getAttribute?.('data-testid') === 'suggestion-adopt-btn');
+    const okDiscuss = all(okCard).find(e => e.getAttribute?.('data-testid') === 'suggestion-discuss-btn');
+    const adoptedBtn = all(adoptedCard).find(e => e.getAttribute?.('data-testid') === 'suggestion-already-adopted-btn');
+    okDiscuss.click();
+    return {
+      bannerText: banner?.textContent || '',
+      blockedDisabled: blockedAdopt?.disabled,
+      blockedReason: blockedReason?.textContent || '',
+      okDisabled: okAdopt?.disabled,
+      adoptedDisabled: adoptedBtn?.disabled,
+      opened: globalThis.__openedMgmt || null,
+    };
+  })()`);
+
+  assert.match(summary.bannerText, /缺少计划管理权限（schedules\.manage）/);
+  assert.equal(summary.blockedDisabled, true, 'suggestion exceeding actor write tier must disable adopt');
+  assert.match(summary.blockedReason, /超过当前操作人自身 GitHub 写档位/);
+  assert.equal(summary.okDisabled, false, 'suggestion within double cap must allow adopt');
+  assert.equal(summary.adoptedDisabled, true, 'already adopted suggestion must stay disabled to prevent duplicate adoption');
+  assert.equal(summary.opened.pid, '101');
+  assert.equal(summary.opened.opts.suggestionId, 'ars_ok');
+  assert.equal(summary.opened.opts.topicKey, 'rule-suggestion:ars_ok');
+  assert.match(summary.opened.prompt, /suggestion_id: ars_ok/);
+});
+
+test('managementReceiptBody displays structured GithubPermissionGrant and script self-heal notifications', () => {
+  const page = loadConsole(['static/i18n.js', 'static/app.js', 'static/views.js', 'static/management.js'], () => [200, {}]);
+  const text = page.run(`(() => {
+    me = { id: 'u1', username: 'alice' };
+    repositories = [{ id: '101', full_name: 'org/repo' }];
+    const nodes = managementReceiptBody({
+      id: 'cmd_heal_1',
+      project_id: '101',
+      principal_id: 'u1',
+      channel: 'console',
+      operation: 'event_trigger.rollback_script',
+      state: 'succeeded',
+      target: { project_id: '101' },
+      arguments: { id: 'et_1', target_script_revision: 1 },
+      idempotency_key: 'idem_1',
+      created_at: '2026-12-26T00:00:00Z',
+      updated_at: '2026-12-26T00:00:01Z',
+      result: {
+        permission_display: {
+          github_write_tier: 'comment',
+          github_write_tier_zh: '可评论',
+          effective_github_write_tier: 'comment',
+          effective_github_write_tier_zh: '可评论',
+          capabilities: [],
+          capabilities_zh: [],
+          summary_zh: 'GitHub 写档位：可评论 (comment)；专项能力：无',
+        },
+        self_heal_notification: {
+          rule_id: 'et_1',
+          rule_name: '门禁自动评论',
+          previous_script_revision: 2,
+          script_revision: 3,
+          permissions_unchanged: true,
+          summary: '回滚至 v1',
+          summary_zh: '确定性脚本「门禁自动评论」已一键回滚生效（v2 → v3），规则权限未放宽。',
+          console_url: '#/projects/101/automation',
+        },
+      },
+    });
+    const host = element('div', '');
+    host.append(...nodes);
+    const out = (n) => [n.textContent, ...(n.children || []).flatMap(out)].join(' ');
+    return out(host);
+  })()`);
+  assert.match(text, /显式权限清单（GithubPermissionGrant）/);
+  assert.match(text, /可评论 \(comment\)/);
+  assert.match(text, /脚本自愈与版本变更通知/);
+  assert.match(text, /v2 → v3/);
+  assert.match(text, /规则权限未放宽/);
 });

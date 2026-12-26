@@ -168,6 +168,8 @@ test('PR #1094: a Manager-controlled review publishes after an attempt bump reus
   const roles = ['test', 'reviewer', 'ux', 'qa', 'manager'].map(role_id => ({ role_id, harness_ref: { id: 'scripted' } }));
   await roleApi(h.store, admin, 'PUT', url, { expected_revision: (await roleApi(h.store, admin, 'GET', url, {})).revision, enabled: true, controller: { entries: { review: true } },
     roles: [...roles, { role_id: 'dev', harness_ref: { id: 'pi' } }] });
+  const prevInput1 = JSON.parse(task(h).input);
+  await seed(h.store, 'UPDATE tasks SET input=? WHERE id=?', JSON.stringify({ ...prevInput1, flat_routing: false }), h.taskId);
   await seed(h.store, 'DELETE FROM task_execution_configs WHERE task_id=?', h.taskId); await captureTaskConfiguration(h.store, h.taskId);
   const run = driven(h);
 
@@ -276,6 +278,8 @@ test('a review Manager can defer publication; the defer decision is on the task 
   const roles = ['test', 'reviewer', 'ux', 'qa', 'manager'].map(role_id => ({ role_id, harness_ref: { id: 'scripted' } }));
   await roleApi(h.store, admin, 'PUT', url, { expected_revision: (await roleApi(h.store, admin, 'GET', url, {})).revision, enabled: true, controller: { entries: { review: true } },
     roles: [...roles, { role_id: 'dev', harness_ref: { id: 'pi' } }] });
+  const prevInput2 = JSON.parse(task(h).input);
+  await seed(h.store, 'UPDATE tasks SET input=? WHERE id=?', JSON.stringify({ ...prevInput2, flat_routing: false }), h.taskId);
   await seed(h.store, 'DELETE FROM task_execution_configs WHERE task_id=?', h.taskId); await captureTaskConfiguration(h.store, h.taskId);
   const current = await driven(h)();
   assert.equal(prompts.length, 1);
@@ -306,6 +310,8 @@ test('a review Manager on a Harness backend that ends a turn without nominating 
   const roles = ['test', 'reviewer', 'ux', 'qa'].map(role_id => ({ role_id, harness_ref: { id: 'scripted' } }));
   await roleApi(h.store, admin, 'PUT', url, { expected_revision: (await roleApi(h.store, admin, 'GET', url, {})).revision, enabled: true, controller: { entries: { review: true } },
     roles: [...roles, { role_id: 'manager', harness_ref: { id: 'pi' } }, { role_id: 'dev', harness_ref: { id: 'pi' } }] });
+  const prevInput3 = JSON.parse(task(h).input);
+  await seed(h.store, 'UPDATE tasks SET input=? WHERE id=?', JSON.stringify({ ...prevInput3, flat_routing: false }), h.taskId);
   await seed(h.store, 'DELETE FROM task_execution_configs WHERE task_id=?', h.taskId); await captureTaskConfiguration(h.store, h.taskId);
   const current = await driven(h)();
   assert.deepEqual([current.status, current.error_code], ['retry_wait', 'manager_deferred']);

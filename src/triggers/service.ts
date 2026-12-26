@@ -1391,7 +1391,7 @@ export async function saveEventTrigger(
       const checked = validateGithubPermissionGrant(rawSpec.permissions, 'permissions', { allowedCapabilities: [] });
       if (checked.github_write_tier !== 'none' || checked.capabilities.length > 0) {
         fail(400, 'invalid_permission_grant', 'permissions', {
-          message: 'action_mode="dispatch_ai" 由对象 Manager 按 task_type 最小权限模板建任务，规则本身不直接持有写权限。',
+          message: 'action_mode="dispatch_ai" 由 AI 分派（dispatch_ai）按 task_type 最小权限模板建任务，规则本身不直接持有写权限。',
         });
       }
     }

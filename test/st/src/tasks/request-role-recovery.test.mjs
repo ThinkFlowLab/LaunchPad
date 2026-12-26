@@ -118,8 +118,9 @@ test('#1261 single-role reviewer records role_candidate and recovers after QA re
   await h.tick();
   const afterFirst = copyGet(h.store, 'SELECT status,phase,error_code,input FROM tasks WHERE id=?', id);
   assert.notEqual(afterFirst.status, 'waiting_configuration', JSON.stringify(copyAll(h.store, 'SELECT content FROM task_logs WHERE task_id=?', id)));
-  const directDeliveries = copyAll(h.store, "SELECT data FROM task_history WHERE task_id=? AND type='manager_direct_delivery' ORDER BY id", id).map(row => JSON.parse(row.data));
-  assert.equal(directDeliveries.length, 1, 'Manager team direct review must record manager_direct_delivery before QA');
+  const directDeliveries = copyAll(h.store, "SELECT data FROM task_history WHERE task_id=? AND type='flat_role_direct_delivery' ORDER BY id", id).map(row => JSON.parse(row.data));
+  assert.equal(directDeliveries.length, 1, 'Flat single-role reviewer direct review must record flat_role_direct_delivery before QA');
+  assert.equal(directDeliveries[0].role, 'reviewer');
   assert.equal(reviewerRuns, 1);
   assert.equal(qaRuns, 1);
 

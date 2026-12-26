@@ -531,7 +531,7 @@ test.describe('channels', () => {
       await switchConsoleProject(page, '');
       await page.locator(`.management-conversation[data-conversation-id="${result.conversation_id}"]`).click();
       const feed = page.getByRole('log', { name: '管理会话记录' });
-      await expect(feed).toContainText(operation.id); await expect(feed).toContainText('操作 更新 Manager 配置 · 已执行');
+      await expect(feed).toContainText(operation.id); await expect(feed).toContainText('操作 更新 AI 分派配置 · 已执行');
       const configured = (await admin('/api/management/query', 'POST', { operation: 'get_effective_config', target: { project_id: '101' }, arguments: {} })).value;
       expect(configured.manager.prompt.effective).toBe('Inspect evidence and cite the original logs.');
       const grantsBefore = copyGet(h.store, 'SELECT count(*) n FROM scoped_grants').n;

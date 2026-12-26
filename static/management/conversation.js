@@ -1341,8 +1341,10 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
     const expectedScope = started ? 'project:' + queued.id : 'platform';
     return { queued, started, fullName, expectedScope };
   }
-  function applyDraftToCurrentConversation(prompt, { hasMessages = false } = {}) {
+  function applyDraftToCurrentConversation(prompt, { hasMessages = false, suggestionId = null } = {}) {
     if (!conversation) return;
+    if (suggestionId) message.dataset.suggestionId = suggestionId;
+    else delete message.dataset.suggestionId;
     if (hasMessages) {
       const existingDraft = drafts.get(conversation) ?? '';
       if (prefilledDrafts.get(conversation) === existingDraft) {
@@ -1381,7 +1383,7 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
         if (currentItem?.topic_key === queued.topicKey && loadedInitial && (turns.size > 0 || active)) {
           clearRepositoryOnboarding();
           drafts.set(conversation, message.value);
-          applyDraftToCurrentConversation(prompt, { hasMessages: true });
+          applyDraftToCurrentConversation(prompt, { hasMessages: true, suggestionId: queued.suggestionId || null });
           return true;
         }
       }
@@ -1390,6 +1392,8 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
     }
     if (!conversation) return false;
     clearRepositoryOnboarding();
+    if (queued.suggestionId) message.dataset.suggestionId = queued.suggestionId;
+    else delete message.dataset.suggestionId;
     message.value = prompt; drafts.set(conversation, prompt);
     message.focus();
     return true;
@@ -1435,7 +1439,7 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
           .sort((a, b) => String(b.last_activity_at || '').localeCompare(String(a.last_activity_at || '')) || String(b.created_at || '').localeCompare(String(a.created_at || '')));
         renderConversations(merged); remember(conversationKey(), conversation);
         const prompt = topicRequest.queued.prompt || repositoryOnboardingPrompt({ id: topicRequest.queued.id, full_name: topicRequest.fullName, started: topicRequest.started });
-        applyDraftToCurrentConversation(prompt, { hasMessages: Number(resolved.message_count ?? 0) > 0 });
+        applyDraftToCurrentConversation(prompt, { hasMessages: Number(resolved.message_count ?? 0) > 0, suggestionId: topicRequest.queued.suggestionId || null });
         void read();
       } else {
         if (create || !all.length) {

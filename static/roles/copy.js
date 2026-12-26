@@ -7,7 +7,7 @@ function consoleLocale() {
 
 const roleCatalogDuties = {
   zh: {
-    manager: '负责项目事件分派、任务内多角色编排与跨任务排期及依赖协调。',
+    manager: '负责复杂多步骤任务的团队内编排、角色委派与交付协调（单职责检视、脚本兜底与单步归因自动扁平直跑目标角色；事件路由由「自动化规则与 AI 分派」统一承接）。',
     dev: '在入口已有的权限范围内实现或调查任务。',
     test: '独立测试既定的交付候选。',
     reviewer: '独立检视既定候选，找出可处理的缺陷。',
@@ -15,7 +15,7 @@ const roleCatalogDuties = {
     qa: '在全新上下文中判定该候选是否满足任务约定。',
   },
   en: {
-    manager: 'Manages project event dispatch, coordinates multi-role task execution, and handles cross-task scheduling and dependencies.',
+    manager: 'Coordinates multi-role team execution and delivery for complex tasks (single-responsibility review, script fallback and single-step attribution route directly to the target role; external event routing lives under "Automation Rules & AI Dispatch").',
     dev: "Implements or investigates the task within the entry point's existing authority.",
     test: 'Independently tests the fixed candidate.',
     reviewer: 'Independently inspects the fixed candidate for actionable defects.',
@@ -25,6 +25,8 @@ const roleCatalogDuties = {
 };
 
 const retiredCatalogDuties = [
+  '负责项目事件分派、任务内多角色编排与跨任务排期及依赖协调。',
+  'Manages project event dispatch, coordinates multi-role task execution, and handles cross-task scheduling and dependencies.',
   '为单个任务协调项目流程：查询任务事实、委派有范围的工作、把交付提给独立验收。',
   'Coordinates the project flow for one task: queries task facts, delegates bounded work, nominates a delivery for independent QA.',
 ];
@@ -63,7 +65,7 @@ const rolePageCopy = {
     roleId: '角色标识',
     formSuffix: ' 设置',
     promptNote: '发送给模型的完整角色提示词，可自由修改或改用中文。',
-    managerPromptNote: '仅用于单个任务启动后，指导 Manager 在任务内委派 Dev / Reviewer / Test / UX 与推进交付验收；不用于 GitHub / 定时事件分派（外部事件分派请在「事件分派与常设规则」页签维护）。可自由修改或改用中文。',
+    managerPromptNote: '仅用于复杂多步骤任务启动后，指导团队编排角色在任务内委派 Dev / Reviewer / Test / UX 与推进交付验收（白名单单职责任务会直跑目标角色）；不用于外部事件路由（请在「项目设置 → 自动化规则」维护确定性规则与兜底 AI 分派提示词）。可自由修改或改用中文。',
     systemNote: '所有角色共用的系统背景与安全边界（只读）。',
     requiredNote: names => `新增角色默认使用可编辑的检视模板。${names}是必需角色，其余角色都可以删除。`,
     requiredEnable: name => `${name}是必需角色，不能关闭。`,
@@ -101,7 +103,7 @@ const rolePageCopy = {
     roleId: 'Role id',
     formSuffix: ' settings',
     promptNote: 'Full role instructions sent to the model; edit freely or write in any language.',
-    managerPromptNote: 'Used only after a task starts to guide Manager in delegating Dev / Reviewer / Test / UX and coordinating delivery; not used for GitHub or scheduled event dispatch (configure those under "Event dispatch & standing rules"). Edit freely or write in any language.',
+    managerPromptNote: 'Used only after a complex multi-step task starts to guide team orchestration in delegating Dev / Reviewer / Test / UX and coordinating delivery (whitelisted single-responsibility tasks route directly to the target role); external event routing lives under Project Settings -> "Automation Rules". Edit freely or write in any language.',
     systemNote: 'Shared system background and safety boundaries for every role (read-only).',
     requiredNote: names => `A new role starts from the editable review template. ${names} are required. Every other role can be removed.`,
     requiredEnable: name => `${name} is required and cannot be turned off.`,

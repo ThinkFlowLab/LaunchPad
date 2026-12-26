@@ -64,10 +64,9 @@ test('角色、基本设置和模型共用一条「保存」栏，放弃可恢�
     await expect(consoleSaveStatus(page)).toHaveText('已保存');
     await expect(page.getByTestId('console-save-advanced')).toHaveCount(0);
     const groupDiscards = page.getByTestId('console-save-group-discard');
-    await expect(groupDiscards).toHaveCount(3);
+    await expect(groupDiscards).toHaveCount(2);
     await expect(groupDiscards.first()).toBeVisible();
     await expect(groupDiscards.nth(1)).toBeVisible();
-    await expect(groupDiscards.nth(2)).toBeVisible();
     const statusBox = await consoleSaveStatus(page).boundingBox();
     const discardBox = await groupDiscards.first().boundingBox();
     expect(Math.abs(statusBox.y + statusBox.height / 2 - discardBox.y - discardBox.height / 2)).toBeLessThanOrEqual(2);
@@ -158,7 +157,7 @@ test('Manager 角色页通过统一保存栏按角色设置模型，无双保存
     await page.setViewportSize({ width: 1440, height: 900 });
     await loginAs(page, h.admin + '/#/projects/101/roles/manager', 'administrator', password);
     await expect(page.getByTestId('manager-tab-callout')).toBeVisible();
-    await expect(page.getByTestId('manager-tab-shortcut')).toHaveText('前往事件分派与常设规则 →');
+    await expect(page.getByTestId('manager-tab-shortcut')).toHaveText('前往自动化规则 →');
     await expect(page.getByRole('heading', { name: '任务内编排提示词', exact: true })).toBeVisible();
     const coordReading = page.getByRole('region', { name: '任务内编排提示词阅读视图', exact: true });
     await expect(coordReading).toBeVisible();

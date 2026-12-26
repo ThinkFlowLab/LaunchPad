@@ -157,6 +157,7 @@ function asgExternalLink(url, text) {
 
 function renderActionsScheduleGuard(panel, ctx) {
   const { read, command, busy, invalidate, active } = ctx;
+  const editable = ctx.editable !== false;
   const host = element('section', '', 'actions-schedule-guard-panel');
   host.setAttribute('data-testid', 'actions-schedule-guard-section');
   panel.append(host);
@@ -244,6 +245,7 @@ function renderActionsScheduleGuard(panel, ctx) {
     const enabledCb = document.createElement('input');
     enabledCb.type = 'checkbox';
     enabledCb.checked = settings.enabled !== false;
+    enabledCb.disabled = !editable;
     enabledCb.setAttribute('aria-label', '启用定时 Actions 延迟自动兜底触发');
     enabledCb.setAttribute('data-testid', 'asg-enabled');
 
@@ -252,12 +254,14 @@ function renderActionsScheduleGuard(panel, ctx) {
     graceIn.min = '1';
     graceIn.max = '720';
     graceIn.value = String(settings.grace_minutes ?? 15);
+    graceIn.disabled = !editable;
     graceIn.setAttribute('aria-label', '延迟宽限分钟数');
     graceIn.setAttribute('data-testid', 'asg-grace-minutes');
 
     const cancelLateCb = document.createElement('input');
     cancelLateCb.type = 'checkbox';
     cancelLateCb.checked = settings.cancel_late_duplicate !== false;
+    cancelLateCb.disabled = !editable;
     cancelLateCb.setAttribute('aria-label', '迟到重复 schedule 自动取消');
     cancelLateCb.setAttribute('data-testid', 'asg-cancel-late');
 
@@ -272,14 +276,20 @@ function renderActionsScheduleGuard(panel, ctx) {
     };
 
     const formErr = element('p', '', 'error');
+    if (!editable) {
+      form.append(note('当前账号缺少计划管理权限（schedules.manage），定时 Actions 兜底配置为只读。'));
+    }
     const saveBtn = button('保存兜底配置', null, 'btn-primary');
     saveBtn.type = 'submit';
-    saveBtn.disabled = busy();
+    saveBtn.disabled = busy() || !editable;
+    if (!editable) saveBtn.title = '需要计划管理权限（schedules.manage）';
     const scanBtn = button('立即扫描默认分支', () => {
+      if (!editable) return;
       void command('actions_schedule_guard.scan', {}, guardData?.revision);
     }, 'quiet');
     scanBtn.type = 'button';
-    scanBtn.disabled = busy();
+    scanBtn.disabled = busy() || !editable;
+    if (!editable) scanBtn.title = '需要计划管理权限（schedules.manage）';
     const refreshBtn = button('刷新兜底状态', () => void load(), 'quiet');
     refreshBtn.type = 'button';
 
@@ -288,6 +298,7 @@ function renderActionsScheduleGuard(panel, ctx) {
 
     form.onsubmit = e => {
       e.preventDefault();
+      if (!editable) return;
       formErr.textContent = '';
       const graceVal = Number(graceIn.value);
       if (!Number.isSafeInteger(graceVal) || graceVal < 1 || graceVal > 720) {
@@ -421,6 +432,7 @@ function renderActionsScheduleGuard(panel, ctx) {
         const toggleBtn = button(
           wf.excluded ? '恢复托管' : '排除托管',
           () => {
+            if (!editable) return;
             void command(
               'actions_schedule_guard.update',
               wf.excluded ? { include_workflow: wf.workflow_path } : { exclude_workflow: wf.workflow_path },
@@ -430,7 +442,8 @@ function renderActionsScheduleGuard(panel, ctx) {
           'quiet',
         );
         toggleBtn.type = 'button';
-        toggleBtn.disabled = busy();
+        toggleBtn.disabled = busy() || !editable;
+        if (!editable) toggleBtn.title = '需要计划管理权限（schedules.manage）';
         wfActions.append(toggleBtn);
         info.append(wfActions);
         grid.append(card);

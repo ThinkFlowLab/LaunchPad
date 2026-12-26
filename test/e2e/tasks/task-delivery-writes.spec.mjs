@@ -59,7 +59,7 @@ test('the capability ceiling form turns the QA gate before a PR off and on', asy
   try {
     const { admin, password } = await setup(h), a = await account(admin); await repository(admin, a.id, '101');
     await page.setViewportSize({ width: 1440, height: 900 });
-    await login(page, h.admin + '/#/projects/101/triggers', password);
+    await login(page, h.admin + '/#/projects/101/basic', password);
     const gate = page.getByLabel('普通任务开 PR 前需要独立 QA 通过', { exact: true });
     await expect(gate).toBeChecked();
     for (const width of [1440, 390]) {

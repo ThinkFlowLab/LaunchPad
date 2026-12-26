@@ -343,7 +343,7 @@ test('release.observe runs through runEventTeam -> unified Manager team with bot
   assert.equal(JSON.parse(direct.data).tool, 'finish_observation');
 });
 
-async function reviewEndpointE2EFixture(t, modelHandler) {
+async function reviewEndpointE2EFixture(t, modelHandler, { flatRouting = true } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'bot-review-endpoint-'));
   const computer = new LocalManager('101', root);
   const head = 'a'.repeat(40), base = 'b'.repeat(40);
@@ -430,7 +430,7 @@ async function reviewEndpointE2EFixture(t, modelHandler) {
   const taskId = 'rev-endpoint-' + randomBytes(4).toString('hex');
   const contract = { goal: 'Review PR #42', scope: ['PR #42'], criteria: ['Publish grounded review via post_review'], endpoint: 'review' };
   await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,head_sha,created_at,updated_at) VALUES(?,'101','task.request','queued','Review PR #42',?,42,?,'2026-11-29T00:00:00Z','2026-11-29T00:00:00Z')",
-    taskId, JSON.stringify({ generic: true, intent: 'review', target: { type: 'pr', number: 42, ref: head }, contract, request: 'Review PR #42' }), head,
+    taskId, JSON.stringify({ generic: true, intent: 'review', ...(flatRouting ? {} : { flat_routing: false }), target: { type: 'pr', number: 42, ref: head }, contract, request: 'Review PR #42' }), head,
   );
   await new TaskRecords(h.store).contract(taskId, contract);
   await setGrant(h.store, copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', taskId), ['review'], 'role:manager', 'Allow PR review');
@@ -513,7 +513,7 @@ test('review-contract task refuses delivery:"report" nomination and defaults rev
     }
     // Omit `delivery`: review-contract task must default to `post_review`, validate reviewer findings, run QA, and publish!
     return call('nominate_delivery', { result_ref: delegatedRef });
-  });
+  }, { flatRouting: false });
 
   const done = await f.run();
   const logs = () => JSON.stringify(copyAll(f.h.store, 'SELECT content FROM task_logs WHERE task_id=?', f.taskId));
@@ -553,7 +553,7 @@ test('a review preempted while its reviewer works continues the same assignment 
     const delegatedRef = toolOutputs.find(o => typeof o?.result_ref === 'string')?.result_ref;
     if (!delegatedRef) return call('delegate_role', { role: 'reviewer', purpose: 'Inspect PR #42 diff for bugs', refs: [] });
     return call('nominate_delivery', { result_ref: delegatedRef });
-  });
+  }, { flatRouting: false });
   const store = f.h.store, logs = () => JSON.stringify(copyAll(store, 'SELECT content FROM task_logs WHERE task_id=?', f.taskId));
   const reviewer = () => copyAll(store, "SELECT a.status FROM role_assignments a JOIN role_instances i ON i.id=a.instance_id WHERE a.task_id=? AND i.role='reviewer'", f.taskId);
   await seed(store, "UPDATE tasks SET status='queued',claim_token=NULL,next_run_at=0 WHERE id=?", f.taskId);
@@ -596,7 +596,7 @@ test('a review paused at the reviewer\'s model boundary continues after a restar
     const delegatedRef = toolOutputs.find(o => typeof o?.result_ref === 'string')?.result_ref;
     if (!delegatedRef) return call('delegate_role', { role: 'reviewer', purpose: 'Inspect PR #42 diff for bugs', refs: [] });
     return call('nominate_delivery', { result_ref: delegatedRef });
-  });
+  }, { flatRouting: false });
   const store = f.h.store, logs = () => JSON.stringify(copyAll(store, 'SELECT content FROM task_logs WHERE task_id=?', f.taskId));
   const reads = () => copyGet(store, "SELECT count(*) n FROM task_history WHERE task_id=? AND type='role_record_read'", f.taskId).n;
 
@@ -662,7 +662,7 @@ test('a review paused during independent QA (phase=acceptance) resumes after res
     const delegatedRef = toolOutputs.find(o => typeof o?.result_ref === 'string')?.result_ref;
     if (!delegatedRef) return call('delegate_role', { role: 'reviewer', purpose: 'Inspect PR #42 diff for bugs', refs: [] });
     return call('nominate_delivery', { result_ref: delegatedRef });
-  });
+  }, { flatRouting: false });
   const store = f.h.store, logs = () => JSON.stringify(copyAll(store, 'SELECT content FROM task_logs WHERE task_id=?', f.taskId));
   await seed(store, "UPDATE tasks SET status='queued',claim_token=NULL,next_run_at=0 WHERE id=?", f.taskId);
   const ticket = copyGet(store, 'SELECT queue_seq FROM tasks WHERE id=?', f.taskId).queue_seq;
@@ -691,4 +691,82 @@ test('a review paused during independent QA (phase=acceptance) resumes after res
   assert.equal(task.status, 'succeeded', `${task.status} ${task.error_code} ${logs()}`);
   assert.deepEqual([task.attempt, task.workspace_id], [1, workspace]);
   assert.equal(f.postedComments.length, 1, 'the review is published once after QA resumes');
+});
+
+test('M3 Option A: whitelisted flat single-role routing executes reviewer/dev directly inside runTeam while complex development stays in team coordination', { timeout: 60000 }, async t => {
+  // 1. PR review flat-routes directly to `reviewer` inside runTeam (zero manager turn), keeps QA & GitHub publish.
+  let flatReviewerSawFlatMetadata = false;
+  const fRev = await reviewEndpointE2EFixture(t, body => {
+    const tools = (body.tools || []).map(x => x.function.name);
+    if (tools.includes('submit_acceptance')) return call('submit_acceptance', { pass: true, issues: [] });
+    if (body.messages.some(m => typeof m.content === 'string' && m.content.includes('"category":"pr_issue_review"'))) {
+      flatReviewerSawFlatMetadata = true;
+    }
+    return call('post_review', {
+      target: { type: 'pr', number: 42 },
+      summary: 'Flat reviewer inspection completed cleanly.',
+      findings: [{ body: 'calc.mjs subtracts b from a.', format: 'inline', path: 'calc.mjs', line: 1, side: 'RIGHT', actionable: true }],
+    });
+  });
+  const doneRev = await fRev.run();
+  assert.equal(doneRev.status, 'succeeded', `${doneRev.status} ${doneRev.error_code}`);
+  assert.equal(flatReviewerSawFlatMetadata, true, 'flat-routed reviewer must receive flat_routing metadata');
+  const revEntry = JSON.parse(copyGet(fRev.h.store, "SELECT data FROM task_history WHERE task_id=? AND type='controller_entry' ORDER BY id DESC LIMIT 1", fRev.taskId).data);
+  assert.equal(revEntry.execution_mode, 'flat_single_role');
+  assert.equal(revEntry.flat_role, 'reviewer');
+  assert.equal(revEntry.flat_category, 'pr_issue_review');
+  const revRoles = copyAll(fRev.h.store, "SELECT role FROM task_runs WHERE task_id=? ORDER BY rowid", fRev.taskId).map(r => r.role);
+  assert.ok(revRoles.includes('reviewer') && revRoles.includes('qa'), `expected reviewer+qa runs, got ${revRoles.join(',')}`);
+  assert.ok(!revRoles.includes('manager'), `flat review must skip manager orchestration turn, got ${revRoles.join(',')}`);
+  assert.equal(copyGet(fRev.h.store, "SELECT count(*) n FROM task_history WHERE task_id=? AND type='flat_role_direct_delivery'", fRev.taskId).n, 1);
+
+  // 2. Script fallback flat-routes directly to `dev` inside runTeam and still runs validateOwnNomination.
+  let ownValidatedRole = null;
+  const fFb = await teamFixture(t, () => call('submit_report', { summary: 'Handled script fallback directly.', artifacts: [] }), { writes: ['github'], ceiling: 'comment' });
+  await seed(
+    fFb.s,
+    "UPDATE tasks SET input=? WHERE id='t'",
+    JSON.stringify({ generic: true, source_rule_id: 'rule_fb_1', script_fallback_context: { error_code: 'runtime_error' } }),
+  );
+  fFb.task = copyGet(fFb.s, "SELECT * FROM tasks WHERE id='t'");
+  const fbRes = await runTeam({
+    store: fFb.s,
+    task: fFb.task,
+    redactor: new Redactor(),
+    guard: async () => {},
+    system: 'Script fallback',
+    prompt: JSON.stringify({ request: 'Fix failed script event' }),
+    tools: [tool('read_file'), tool('submit_report')],
+    finish: { name: 'submit_report', names: ['submit_report'], validate: v => ({ ...v, delivery: 'report' }) },
+    execute: async () => ({ ok: true }),
+  }, {
+    entry: 'request',
+    prepare: async () => {},
+    validateOwnNomination: async (_v, ctx) => { ownValidatedRole = ctx?.nominatedRole || null; },
+  });
+  assert.equal(fbRes.summary, 'Handled script fallback directly.');
+  assert.equal(ownValidatedRole, 'dev');
+  const fbEntry = JSON.parse(copyGet(fFb.s, "SELECT data FROM task_history WHERE task_id='t' AND type='controller_entry' ORDER BY id DESC LIMIT 1").data);
+  assert.equal(fbEntry.execution_mode, 'flat_single_role');
+  assert.equal(fbEntry.flat_role, 'dev');
+  assert.equal(fbEntry.flat_category, 'script_fallback');
+
+  // 3. Complex pull_request development NEVER flat-routes — always executes Task Manager team coordination!
+  const fDev = await teamFixture(t, () => call('submit_report', { summary: 'Coordinated dev delivery.', artifacts: [] }), { writes: ['pull_request'], ceiling: 'develop' });
+  await seed(fDev.s, "UPDATE tasks SET input=? WHERE id='t'", JSON.stringify({ generic: true, intent: 'development', task_type: 'develop' }));
+  fDev.task = copyGet(fDev.s, "SELECT * FROM tasks WHERE id='t'");
+  await runTeam({
+    store: fDev.s,
+    task: fDev.task,
+    redactor: new Redactor(),
+    guard: async () => {},
+    system: 'Complex dev',
+    prompt: JSON.stringify({ request: 'Implement feature PR' }),
+    tools: [tool('read_file'), tool('write_file'), tool('submit_report')],
+    finish: { name: 'submit_report', names: ['submit_report'], validate: v => ({ ...v, delivery: 'report' }) },
+    execute: async () => ({ ok: true }),
+  }, { entry: 'request', prepare: async () => {} });
+  const devEntry = JSON.parse(copyGet(fDev.s, "SELECT data FROM task_history WHERE task_id='t' AND type='controller_entry' ORDER BY id DESC LIMIT 1").data);
+  assert.equal(devEntry.execution_mode, 'team_coordination');
+  assert.equal(devEntry.route_reason, 'development_requires_team_coordination');
 });

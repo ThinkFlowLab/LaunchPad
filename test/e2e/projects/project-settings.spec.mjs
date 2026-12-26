@@ -138,7 +138,7 @@ test('member read failures replace previous grants, and a project administrator 
     const context = await browser.newContext({ viewport: { width: 390, height: 844 } }), member = await context.newPage();
     try {
       await login(member, f, '/#/projects/101/members', 'project-member', password);
-      await expect(member.locator('.project-nav a')).toHaveCount(6);
+      await expect(member.locator('.project-nav a')).toHaveCount(7);
       await expect(member.locator('.project-nav a[href="#/projects/101/roles"]')).toHaveCount(0);
       await expect(member.locator('.project-nav a[href="#/projects/101/members"]')).toHaveCount(1);
       await expect(member.locator('.project-nav a[href="#/projects/101/admin"]')).toHaveCount(0);
@@ -215,7 +215,8 @@ test.describe('basic-layering', () => {
       await expect(page.getByLabel('只读', { exact: true })).toBeVisible();
       await expect(page.getByLabel('可开 PR', { exact: true })).toBeVisible();
       await expect(page.getByLabel('基准分支', { exact: true })).toBeVisible();
-      await expect(page.getByRole('heading', { name: '监听的事件来源', exact: true })).toBeVisible();
+      await expect(page.getByTestId('basic-automation-rules-callout')).toBeVisible();
+      await expect(page.getByTestId('basic-automation-rules-link')).toHaveAttribute('href', '#/projects/101/automation');
       // Labels stay first-screen settings; retired rule sources and overview summary card are absent.
       await expect(page.getByLabel('检视标签', { exact: true })).toHaveValue('bot-reviewed');
       await expect(page.getByLabel('开发标签', { exact: true })).toHaveValue('bot-develop');
@@ -305,7 +306,7 @@ test.describe('eval-task-bank-ui', () => {
       await expect(flagCard).toContainText('已关闭（默认关闭）');
       // No eval tab in the roles sub-navigation, and no eval bank content anywhere.
       const tabs = page.getByRole('navigation', { name: '角色与工作流页签' });
-      await expect(tabs.getByRole('link')).toHaveText(['团队角色', '事件分派与常设规则', '技能']);
+      await expect(tabs.getByRole('link')).toHaveText(['团队角色', '技能']);
       await expect(page.getByTestId('admin-eval-bank')).toHaveCount(0);
       // A stale ?tab=eval address (or legacy admin?tab=eval) falls back safely instead of rendering eval content.
       await page.goto(f.h.admin + '/#/projects/101/admin?tab=eval');
@@ -451,10 +452,10 @@ test.describe('eval-task-bank-ui', () => {
 });
 
 test.describe('flatten-settings-nav', () => {
-  const projectSettings = [['基本与自动化','basic'],['模型','model'],['运行环境','machine'],['定时与通知','schedules'],['成员与权限','members'],['接入与对外','integrations']];
+  const projectSettings = [['基本与自动化','basic'],['自动化规则','automation'],['模型','model'],['运行环境','machine'],['定时与通知','schedules'],['成员与权限','members'],['接入与对外','integrations']];
   const manager = { call: async (_method, path) => ({ repository_id: path.split('/')[3], generation: 1, state: 'ready', desired: 'ready', revision: 1, computer: {} }) };
 
-  test('project settings expose 6 role-uniform business categories and share the phone picker', async ({ page, browser }) => {
+  test('project settings expose 7 role-uniform business categories and share the phone picker', async ({ page, browser }) => {
     test.setTimeout(120000);
     const h = await harness(undefined, manager, store => ({ engine: new TaskEngine(store, { call: async () => null }) })), errors=[];
     page.on('pageerror', e=>errors.push(e.message));

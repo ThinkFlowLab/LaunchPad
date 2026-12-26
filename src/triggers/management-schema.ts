@@ -49,7 +49,7 @@ export const eventTriggerCommands = {
       action_mode: {
         type: 'string',
         enum: [...EVENT_TRIGGER_ACTION_MODES],
-        description: '规则执行出口：task（默认，确定性建任务）、script（QuickJS 确定性脚本，失败或主动 escalate 时直转 dev 任务兜底）、dispatch_ai（进入对象 Manager AI 事件分派）、ignore（静默忽略）。',
+        description: '规则执行出口：task（默认，确定性建任务）、script（QuickJS 确定性脚本，失败或主动 escalate 时直转 dev 任务兜底）、dispatch_ai（转交 AI 分派按 task_type 最小权限建任务）、ignore（静默忽略）。',
       },
       permissions: obj({
         github_write_tier: {

@@ -356,9 +356,9 @@ export async function buildDeliveryHandoff(
   const snapshotFiles: CandidateFileEntry[] | null = Array.isArray(snapshotFilesRaw) ? snapshotFilesRaw : null;
   const changes: ChangeSummary | null = currentFiles && snapshotFiles ? summarizeFileChanges(currentFiles, snapshotFiles) : null;
 
-  // Read latest delivery_nominated or manager_direct_delivery event if it corresponds to this candidate.
+  // Read latest delivery_nominated, manager_direct_delivery, or flat_role_direct_delivery event if it corresponds to this candidate.
   const [nomRow] = await store.pg.sql`SELECT id,type,data FROM task_history WHERE task_id=${String(task.id)}
-    AND type IN ('delivery_nominated','manager_direct_delivery') ORDER BY id DESC LIMIT 1`;
+    AND type IN ('delivery_nominated','manager_direct_delivery','flat_role_direct_delivery') ORDER BY id DESC LIMIT 1`;
   const latestWorkerId = (await store.pg.sql`SELECT max(id) AS id FROM task_history WHERE task_id=${String(task.id)}
     AND type='role_result' AND task_history_field(data,'role') NOT IN ('manager','qa')`)[0]?.id;
   const nomData = nomRow && (latestWorkerId == null || Number(nomRow.id) >= Number(latestWorkerId))

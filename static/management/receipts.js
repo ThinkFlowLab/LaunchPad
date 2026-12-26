@@ -235,6 +235,36 @@ function managementReceiptBody(receipt) {
     resultBox.append(element('p', '已执行，服务端没有记录错误。'));
   }
   result.append(resultBox); nodes.push(result);
+  const permDisplay = outcome.permission_display || outcome.rule?.permission_display || outcome.trigger?.permission_display || null;
+  if (permDisplay && typeof permDisplay === 'object') {
+    const permCard = card('显式权限清单（GithubPermissionGrant）');
+    permCard.dataset.testid = 'receipt-permission-display';
+    permCard.append(facts([
+      ['GitHub 写档位', permDisplay.github_write_tier_zh ? `${permDisplay.github_write_tier_zh} (${permDisplay.github_write_tier || 'none'})` : (permDisplay.github_write_tier || 'none')],
+      ['运行期实际生效档位', permDisplay.effective_github_write_tier_zh ? `${permDisplay.effective_github_write_tier_zh} (${permDisplay.effective_github_write_tier || 'none'})` : null],
+      ['专项能力', Array.isArray(permDisplay.capabilities_zh) && permDisplay.capabilities_zh.length ? permDisplay.capabilities_zh.join('、') : '无'],
+      ['权限摘要', permDisplay.summary_zh || null],
+    ]));
+    nodes.push(permCard);
+  }
+  const selfHeal = outcome.self_heal_notification && typeof outcome.self_heal_notification === 'object'
+    ? outcome.self_heal_notification
+    : null;
+  if (selfHeal) {
+    const healCard = card('脚本自愈与版本变更通知');
+    healCard.dataset.testid = 'receipt-self-heal-notification';
+    healCard.append(
+      element('p', selfHeal.summary_zh || '确定性脚本版本已更新。'),
+      facts([
+        ['规则名称', selfHeal.rule_name || selfHeal.rule_id || null],
+        ['版本变更', selfHeal.previous_script_revision != null && selfHeal.script_revision != null ? `v${selfHeal.previous_script_revision} → v${selfHeal.script_revision}` : null],
+        ['权限校验', selfHeal.permissions_unchanged ? '规则权限未放宽（仅变更脚本源码）' : null],
+        ['说明', selfHeal.summary || null],
+      ]),
+    );
+    if (selfHeal.console_url) healCard.append(managementReceiptLink(String(selfHeal.console_url), '打开自动化规则页查看版本 Diff'));
+    nodes.push(healCard);
+  }
   // Everything that is a record of the command rather than its outcome: server notes, the links it produced and the
   // receipt id with the raw JSON behind it. A notice the impact row already shows is not repeated here (#1081): the
   // same sentence twice reads as two records.

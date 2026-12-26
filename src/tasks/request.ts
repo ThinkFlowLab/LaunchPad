@@ -189,16 +189,14 @@ export async function runRequest(
     origin.executor_role === origin.source_role &&
     (() => { try { return JSON.parse(String(origin.permissions || '{}')).delegation !== 'allow'; } catch { return true; } })(),
   );
-  // Deterministic script failure / escalate fallback (#423): bypasses dispatch_ai and runs directly as the
-  // configured execution role (default `dev`) when no `pull_request` QA team gate is needed.
+  // Deterministic script failure / escalate fallback (#423, #421): enters unified `runTeam` and flat-routes
+  // directly to the target execution role (default `dev`) via `resolveFlatSingleRoleRoute` when no `pull_request`
+  // team coordination is needed. Only a legacy non-delegating self-executing role caller keeps `ownRole` outside `runTeam`.
   const hasScriptFallback = Boolean(
     typeof input.source_rule_id === 'string' && input.source_rule_id.trim()
     && input.script_fallback_context && typeof input.script_fallback_context === 'object',
   );
-  const directFallbackRole = hasScriptFallback && !hasPrWrite && typeof input.direct_executor_role === 'string' && input.direct_executor_role.trim()
-    ? input.direct_executor_role.trim()
-    : null;
-  const ownRole = nonDelegatingSelfRole ? String(origin!.executor_role) : directFallbackRole;
+  const ownRole = nonDelegatingSelfRole ? String(origin!.executor_role) : null;
   const suggestedRole = !ownRole
     ? (typeof input.suggested_role === 'string' && input.suggested_role && input.suggested_role !== 'manager'
         ? input.suggested_role

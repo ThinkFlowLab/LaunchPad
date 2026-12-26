@@ -94,16 +94,16 @@ test('switching the chat to another project and back keeps the submitted receipt
     await switchConsoleProject(page, '101');
     await message.fill('更新任务默认提示词');
     await page.getByRole('button', { name: '发送', exact: true }).click();
-    await expect(feed.getByText('操作 更新 Manager 配置')).toHaveCount(1);
+    await expect(feed.getByText('操作 更新 AI 分派配置')).toHaveCount(1);
     await expect(feed).toContainText('已执行');
     const commands = () => copyGet(f.h.store, "SELECT count(*) n FROM management_commands WHERE operation='manager.update'").n;
     expect(commands()).toBe(1);
     // Another project has its own conversation: the receipt of 101 is not carried over.
     await switchConsoleProject(page, '102');
-    await expect(feed.getByText('操作 更新 Manager 配置')).toHaveCount(0);
+    await expect(feed.getByText('操作 更新 AI 分派配置')).toHaveCount(0);
     // Coming back re-reads the same conversation and renders the receipt once, not twice.
     await switchConsoleProject(page, '101');
-    await expect(feed.getByText('操作 更新 Manager 配置')).toHaveCount(1);
+    await expect(feed.getByText('操作 更新 AI 分派配置')).toHaveCount(1);
     await expect(feed).toContainText('已执行');
     expect(commands()).toBe(1);
     expect(errors).toEqual([]);

@@ -152,8 +152,9 @@ function projectEventsContainer(onMounted = null) {
   return holder;
 }
 
-function projectEventFiltersCard(manager, target) {
+function projectEventFiltersCard(manager, target, options = {}) {
   const id = target.id, editable = target.canConfigure !== false, events = manager.events;
+  const standalone = options.standalone === true;
   const groupsWrap = element('div', '', 'manager-event-groups');
   for (const [groupTitle, items] of projectEventGroups) {
     const group = element('section', '', 'manager-event-group');
@@ -189,11 +190,13 @@ function projectEventFiltersCard(manager, target) {
         expected_revision: manager.prompt.revision,
         events: { ...value, 'issue.labels': list('issue.labels'), 'pull_request.labels': list('pull_request.labels') },
       });
+      options.onSaved?.();
       return '已保存事件开关';
     } catch (err) {
       throw new Error(projectTriggerError(err));
     }
-  }, { editable, draftKey: 'event-filters', hideActions: editable });
+  }, { editable, caption: standalone ? '保存事件开关' : '保存', draftKey: 'event-filters', hideActions: !standalone && editable });
   section.dataset.overviewAnchor = 'project-events';
+  section.dataset.testid = 'automation-event-intake-card';
   return section;
 }

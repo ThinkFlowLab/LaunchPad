@@ -165,10 +165,10 @@ test('desktop project AI views link scoped decisions, live tasks, filtered histo
     await expect(page).toHaveURL(/history\?days=all&role=dev$/);
     await nav.getByText('角色池').click();
     await body.getByTestId('ai-pool-manager-link').click();
-    await expect(page).toHaveURL(/#\/projects\/101\/roles\?tab=manager$/);
-    await expect(page.locator('#console-sidebar [aria-current=page]')).toHaveText('角色池');
-    await expect(page.getByRole('navigation', { name: '项目设置类别' })).toHaveCount(0);
-    await page.getByTestId('roles-back-to-pool').click();
+    await expect(page).toHaveURL(/#\/projects\/101\/automation$/);
+    await expect(page.locator('#console-sidebar [aria-current=page]')).toHaveText('项目设置');
+    await expect(page.getByRole('navigation', { name: '项目设置类别' }).locator('[aria-current=page]')).toHaveText('自动化规则');
+    await nav.getByText('角色池').click();
     await expect(page).toHaveURL(/#\/projects\/101\/ai\/roles$/);
     await body.getByTestId('ai-pool-library-link').click();
     await expect(page).toHaveURL(/#\/projects\/101\/roles\?tab=library$/);
@@ -219,8 +219,9 @@ test('a read-only project grant exposes the pool without Bot or release controls
     await page.getByTestId('roles-back-to-pool').click();
     await expect(page).toHaveURL(/#\/projects\/101\/ai\/roles$/);
     await page.getByTestId('ai-pool-manager-link').click();
-    await expect(page).toHaveURL(/#\/projects\/101\/roles\?tab=manager$/);
-    await page.getByTestId('roles-back-to-pool').click();
+    await expect(page).toHaveURL(/#\/projects\/101\/automation$/);
+    await expect(page.getByTestId('automation-permission-banner')).toBeVisible();
+    await page.locator('#tabs').getByRole('link', { name: '角色池', exact: true }).click();
     await page.getByTestId('ai-pool-library-link').click();
     await expect(page).toHaveURL(/#\/projects\/101\/roles\?tab=library$/);
     await expect(page.getByLabel('搜索技能库')).toBeEditable();

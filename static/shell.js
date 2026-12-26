@@ -813,6 +813,7 @@ function consoleIconName(href) {
   if (/schedules/.test(path)) return 'calendar';
   if (/\/members(\/|$)/.test(path) || /\/users(\/|$)/.test(path) || /\/organizations(\/|$)/.test(path)) return 'users';
   if (/\/integrations(\/|$)/.test(path)) return 'plug';
+  if (/\/automation(\/|$)/.test(path)) return 'sliders';
   if (/\/assistant(\/|$)/.test(path) || /\/basic(\/|$)/.test(path) || /management-assistant|service-roles/.test(path)) return 'sliders';
   if (/\/feedback(\/|$)/.test(path)) return 'messages';
   if (/onboarding/.test(path)) return 'map';

@@ -5,6 +5,7 @@ import type { Row, Store } from '../storage/database.js';
 import { attachExternalLinks, externalLinkFacts } from '../tasks/external-links.js';
 import { formatTaskTitle, summarizeTaskTitle } from '../tasks/summary.js';
 import { oldRows } from '../tasks/repo/shape.js';
+import { readTaskScriptSelfHealNotification } from '../triggers/script-assist.js';
 
 export interface DeliveryLink {
   kind: 'pr' | 'issue';
@@ -444,6 +445,7 @@ export async function buildServiceTaskCallbackRequest(input: ServiceTaskCallback
   const consoleUrl = origin ? `${origin}/#/tasks/${encodeURIComponent(String(task.id))}` : null;
   const isFirstResult = previousReports === 0;
   const updateRound = previousReports + 1;
+  const scriptSelfHeal = await readTaskScriptSelfHealNotification(store, String(task.id), origin).catch(() => null);
 
   const payload: Json = {
     event_type: 'project_task_result',
@@ -473,6 +475,7 @@ export async function buildServiceTaskCallbackRequest(input: ServiceTaskCallback
         ...(state ? { state } : {}),
       })),
     },
+    ...(scriptSelfHeal ? { script_self_heal: scriptSelfHeal as unknown as Json } : {}),
     result_summary: boundedSummary,
     ...(unknowns.length ? { unknowns } : {}),
     source_message_ref: sourceRef as Json | null,

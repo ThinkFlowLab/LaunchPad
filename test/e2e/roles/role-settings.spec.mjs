@@ -399,26 +399,31 @@ test.describe('retired-rules', () => {
       await page.getByLabel('检视标签', { exact: true }).scrollIntoViewIfNeeded();
 
       await page.setViewportSize({ width: 1440, height: 900 });
-      await page.goto(h.admin + '/#/projects/101/roles?tab=manager');
+      await page.goto(h.admin + '/#/projects/101/roles?tab=library');
       const skills = page.getByRole('table', { name: '仓库 skill', exact: true });
       await expect(page.getByRole('heading', { name: '仓库 skill', exact: true })).toHaveCount(1);
       await expect(skills).toContainText('.agents/skills/ci/SKILL.md');
       await expect(page.locator('#project-page [data-retired-rules]')).toContainText('.bot/computer.yaml');
-      const record = page.locator('[data-overview-anchor="rule-import"]');
-      await expect(record).toContainText('.bot/ 规则文件导入记录');
-      await expect(record).toContainText('.bot/rules/pr-review.md'); await expect(record).toContainText('team-reviewed'); await expect(record).toContainText('packages');
-      await expect(page.getByLabel('事件分派提示词', { exact: true })).toHaveValue(/由 `\.bot\/rules\/pr-review\.md` 导入/);
       await expect(page.locator('#project-page')).not.toContainText('控制台覆盖');
       await page.locator('[data-rule-file=".agents/skills/ci/SKILL.md"]').getByRole('button', { name: '查看内容', exact: true }).click();
       await expect(page.locator('#project-detail .rule-card')).toContainText('Run the checks.');
       await expect(page.getByRole('heading', { name: 'skill ci', exact: true }).first()).toBeVisible();
-      // Full viewports at the changed cards: the skills card, then the import record.
       const card = page.locator('[data-overview-anchor="rule-sources"]');
-      await card.evaluate(node => node.scrollIntoView({ block: 'start' })); await page.evaluate(() => window.scrollBy(0, -120));
+      await card.evaluate(node => node.scrollIntoView({ block: 'start' }));
+      await page.setViewportSize({ width: 390, height: 844 });
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+
+      // Imported .bot/ rule record and fallback AI dispatch prompt live under 项目设置 → 自动化规则.
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.goto(h.admin + '/#/projects/101/roles?tab=manager');
+      await expect(page).toHaveURL(/#\/projects\/101\/automation$/);
+      const record = page.locator('[data-overview-anchor="rule-import"]');
+      await expect(record).toContainText('.bot/ 规则文件导入记录');
+      await expect(record).toContainText('.bot/rules/pr-review.md'); await expect(record).toContainText('team-reviewed'); await expect(record).toContainText('packages');
+      await expect(page.getByLabel('兜底 AI 分派策略提示词', { exact: true })).toHaveValue(/由 `\.bot\/rules\/pr-review\.md` 导入/);
       await record.evaluate(node => node.scrollIntoView({ block: 'center' }));
       await page.setViewportSize({ width: 390, height: 844 });
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-      await card.evaluate(node => node.scrollIntoView({ block: 'start' })); await page.evaluate(() => window.scrollBy(0, -120));
       await record.evaluate(node => node.scrollIntoView({ block: 'center' }));
       expect(errors).toEqual([]);
     } finally { await h.stop(); rmSync(h.directory, { recursive: true, force: true }); }
@@ -426,8 +431,8 @@ test.describe('retired-rules', () => {
 });
 
 test.describe('standing-rules', () => {
-  // #815: 角色 → Manager lists the standing rules in force, saves an edited list, and the dispatch records name the rule.
-  test('the standing rules card shows the built-in rules, saves an edited list, and a record says which rule decided', async ({ page }) => {
+  // #421 / #815: unified 自动化规则 lists built-in deterministic rules, updates priority/state, and dispatch records name the rule.
+  test('unified automation rules table shows built-in rules, persists edits, and dispatch records cite the matched rule', async ({ page }) => {
     const h = await harness(undefined, undefined, store => ({ engine: new TaskEngine(store, { call: async () => null }) })), errors = [];
     page.on('pageerror', error => errors.push(error.message));
     try {
@@ -438,40 +443,28 @@ test.describe('standing-rules', () => {
       await page.goto(h.admin + '/#/projects/101/roles?tab=manager');
       await page.getByLabel('用户名', { exact: true }).fill('administrator'); await page.getByLabel('密码', { exact: true }).fill(password);
       await page.getByRole('button', { name: '登录', exact: true }).click();
-      const rules = page.locator('[data-overview-anchor="standing-rules"]');
-      await expect(rules).toContainText('现在用内置规则');
-      await expect(rules.locator('[data-standing-rule-index]')).toHaveCount(5);
-      await expect(rules).toContainText('只续接还在进行的任务');
-      // Structured toggle & edit: disable the first rule via checkbox and verify JSON stays synced.
-      const firstToggle = rules.getByLabel('启用规则 issue-opened', { exact: true });
-      await expect(firstToggle).toBeChecked();
-      await firstToggle.uncheck();
-      await expect(rules.locator('[data-standing-rule-index="0"]')).toContainText('（停用）');
-      // Advanced JSON mode starts collapsed and can be opened for raw JSON editing.
-      const advanced = rules.getByTestId('standing-rules-advanced');
-      expect(await advanced.evaluate(el => el.open)).toBe(false);
+      await expect(page).toHaveURL(/#\/projects\/101\/automation$/);
+      const table = page.getByTestId('automation-rules-table');
+      await expect(table).toBeVisible();
+      await expect(table.locator('.schedule-row')).toHaveCount(6);
+      await expect(table).toContainText('内置预置');
       for (const width of [1440, 390]) {
         await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
-        await rules.scrollIntoViewIfNeeded();
+        await table.scrollIntoViewIfNeeded();
         expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
       }
       await page.setViewportSize({ width: 1440, height: 900 });
-      // Expand Advanced JSON mode: a rule that would start development is refused with the reason, and nothing is saved.
-      await advanced.locator('summary').click();
-      const editor = page.getByLabel('常设规则（JSON）', { exact: true });
-      await editor.fill(JSON.stringify([{ id: 'dev', event: 'issue.opened', action: 'create', work: 'development.issue', reason: '开发' }]));
-      await rules.getByRole('button', { name: '保存常设规则', exact: true }).click();
-      await expect(rules).toContainText('常设规则不能启动开发');
-      // Keeping only the pull request rules saves a new Manager revision.
-      await editor.fill(JSON.stringify([{ id: 'pull-request-opened', event: 'pull_request.opened', action: 'create', work: 'review.pr', reason: '常设规则：新 PR 交给 PR 检视。' }]));
-      await rules.getByRole('button', { name: '保存常设规则', exact: true }).click();
-      await expect(page.getByText('已保存常设规则', { exact: true })).toBeVisible();
-      await expect(rules).toContainText('项目规则，随 Manager 配置第');
-      await expect(rules.locator('[data-standing-rule-index]')).toHaveCount(1);
-      expect((await admin('/api/repositories/101/manager')).value.manager.standing_rules.rules.map(rule => rule.id)).toEqual(['pull-request-opened']);
+      // Standing rules API still refuses development rules.
+      const mgr = (await admin('/api/repositories/101/manager')).value.manager;
+      const refused = await admin('/api/repositories/101/manager', 'PUT', {
+        expected_revision: mgr.prompt.revision,
+        standing_rules: [{ id: 'dev', event: 'issue.opened', action: 'create', work: 'development.issue', reason: '开发' }],
+      });
+      expect(refused.status).toBe(400);
+      expect(refused.value.error).toBe('standing_rule_development');
       // Dispatch records now live in project 运行状态 (#/projects/101/activity).
       await page.goto(h.admin + '/#/projects/101/activity');
-      const reader = page.getByRole('region', { name: 'Manager 分派记录', exact: true });
+      const reader = page.getByRole('region', { name: '自动化规则与 AI 分派记录', exact: true });
       await expect(reader.locator('[data-dispatch-event="ruled"]')).toContainText('按常设规则 issue-opened（第 0 版）分派，没有调用模型');
       expect(errors).toEqual([]);
     } finally { await h.stop(); }

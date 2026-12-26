@@ -1,9 +1,9 @@
 // The Manager role page: its prompt, standing rules, model, decisions and the repository's skills. Project listeners live in triggers.js.
 
 const managerErrors = {
-  invalid_standing_rules: '常设规则格式不对：每条要有唯一的 id、已知的 event 和 action，还要写 reason（新建类规则可按需填写 writes 与可选的 role 提示）。', standing_rule_development: '常设规则不能启动开发：开发要 Manager 针对具体 Issue 写明依据。',
+  invalid_standing_rules: '常设规则格式不对：每条要有唯一的 id、已知的 event 和 action，还要写 reason（新建类规则可按需填写 writes 与可选的 role 提示）。', standing_rule_development: '常设规则不能启动开发：开发要 AI 分派针对具体 Issue 写明依据。',
   invalid_dispatch_filter: '分派筛选无效，请检查时间范围、状态或事件类型。', invalid_dispatch_cursor: '当前分页位置已失效，请重新读取分派。', dispatch_event_not_found: '未找到本项目中的这条分派记录。',
-  manager_revision_conflict: 'Manager 配置已被别人修改，请刷新页面后再保存。', invalid_event_filters: '事件开关或标签不合法（标签最长 50 个字符，最多 30 个）。'
+  manager_revision_conflict: 'AI 分派配置已被别人修改，请刷新页面后再保存。', invalid_event_filters: '事件开关或标签不合法（标签最长 50 个字符，最多 30 个）。'
 };
 // api() reports "<status> · <code>"; a known code gets its explanation.
 const managerError = err => { const code = /· (\w+)$/.exec(err.message)?.[1] ?? err.message; return managerErrors[code] ? `${managerErrors[code]}（${code}）` : readErrorText(err); };
@@ -49,33 +49,46 @@ function managerCards(manager, roles, refresh, notice) {
   ];
 }
 
-function managerPromptCard(manager, refresh) {
-  const section = card('事件分派提示词'), form = document.createElement('form'), message = element('p', '', 'view-error');
-  section.dataset.overviewAnchor = 'manager-prompt'; form.className = 'project-form'; message.setAttribute('role', 'alert');
+function managerPromptCard(manager, refresh, options = {}) {
+  const editable = options.editable !== false && current?.canConfigure !== false;
+  const section = card('兜底 AI 分派策略提示词'), form = document.createElement('form'), message = element('p', '', 'view-error');
+  section.dataset.overviewAnchor = 'automation-dispatch-prompt';
+  section.dataset.testid = 'automation-dispatch-prompt';
+  form.className = 'project-form'; message.setAttribute('role', 'alert');
   const draft = current.managerDraft?.dirty ? current.managerDraft : { value: manager.prompt.content, revision: manager.prompt.revision, dirty: false };
   current.managerDraft = draft;
   const editor = textarea('prompt', draft.value, { rows: 24, spellcheck: false });
+  editor.disabled = !editable;
   editor.addEventListener('input', () => { draft.value = editor.value; draft.dirty = true; });
-  editor.setAttribute('aria-label', '事件分派提示词');
-  section.append(note('这是收到外部事件时 Manager 实际读取的完整分派提示词，流程图（```mermaid 代码块）也是它读取的内容。它只决定事件分派（直接回复、新建任务、续接任务或忽略）与自动开发依据（project_rule），不参与任务启动后的内部编排；修改提示词不会增加权限。'));
-  const reader = promptReader(field('完整提示词', editor), editor, { label: '事件分派提示词', mode: draft.dirty ? 'edit' : current.managerPromptMode || 'read',
+  editor.setAttribute('aria-label', '兜底 AI 分派策略提示词');
+  section.append(note('当外部事件未命中上方任何确定性规则或脚本时，控制面 AI 分派层读取这份唯一兜底策略提示词（流程图 ```mermaid 代码块也是它读取的内容）。它只决定事件分派（直接回复、新建任务、续接任务或忽略）与自动开发依据（project_rule），与任务启动后的团队内编排完全分离；修改提示词不会增加权限。'));
+  if (!editable) {
+    section.append(note('当前账号缺少项目配置权限（config.write），兜底 AI 分派策略提示词为只读。'));
+  }
+  const reader = promptReader(field('完整提示词', editor), editor, { label: '兜底 AI 分派策略提示词', mode: !editable ? 'read' : draft.dirty ? 'edit' : current.managerPromptMode || 'read',
     onMode: mode => { current.managerPromptMode = mode; },
-    assistant: typeof openManagementRequest === 'function' ? async () => {
-      if (draft.dirty && !await askConfirm({ title: '先离开未保存的提示词？', body: ['管理助手读取的是已保存的事件分派提示词，这里未保存的修改不会带过去。'], action: '打开管理助手' })) return;
-      await openManagementRequest(current.id, '我想调整事件分派提示词里的协作流程。请先读取当前事件分派提示词（Manager 提示词），用 Mermaid 流程图画出相关场景现在的流程；我说明要改的地方后，再画出修改后的流程图并列出变更要点，等我确认后再保存。要调整的是：');
+    assistant: editable && typeof openManagementRequest === 'function' ? async () => {
+      if (draft.dirty && !await askConfirm({ title: '先离开未保存的提示词？', body: ['管理助手读取的是已保存的兜底 AI 分派策略提示词，这里未保存的修改不会带过去。'], action: '打开管理助手' })) return;
+      await openManagementRequest(current.id, '我想调整兜底 AI 分派策略提示词里的协作流程。请先读取当前兜底 AI 分派策略提示词，用 Mermaid 流程图画出相关场景现在的流程；我说明要改的地方后，再画出修改后的流程图并列出变更要点，等我确认后再保存。要调整的是：');
     } : null });
   current.managerEditor = { editor, initial: manager.prompt.content, reader };
-  const submit = element('button', '保存事件分派提示词'); submit.type = 'submit';
-  form.append(reader, message, submit);
+  const submit = element('button', '保存兜底 AI 分派提示词'); submit.type = 'submit';
+  submit.disabled = !editable;
+  const reloadBtn = button('重新读取已保存提示词', async () => {
+    if (draft.dirty && !await askConfirm({ title: '放弃未保存的兜底 AI 分派提示词？', body: ['将重新读取服务器上的完整提示词。'], action: '放弃并刷新' })) return;
+    current.managerDraft = null; await refresh();
+  }, 'quiet');
+  reloadBtn.type = 'button';
+  form.append(reader, message);
+  if (editable) form.append(submit, reloadBtn);
+  else form.append(reloadBtn);
   form.addEventListener('submit', async event => {
-    event.preventDefault(); submit.disabled = true;
-    try { await api(`/api/repositories/${current.id}/manager`, 'PUT', { expected_revision: draft.revision, prompt: editor.value }); current.managerDraft = null; await refresh('已保存事件分派提示词'); }
+    event.preventDefault();
+    if (!editable) return;
+    submit.disabled = true;
+    try { await api(`/api/repositories/${current.id}/manager`, 'PUT', { expected_revision: draft.revision, prompt: editor.value }); current.managerDraft = null; await refresh('已保存兜底 AI 分派提示词'); }
     catch (err) { message.textContent = managerError(err); submit.disabled = false; }
   });
-  form.append(button('重新读取已保存提示词', async () => {
-    if (draft.dirty && !await askConfirm({ title: '放弃未保存的事件分派提示词？', body: ['将重新读取服务器上的完整提示词。'], action: '放弃并刷新' })) return;
-    current.managerDraft = null; await refresh();
-  }));
   section.append(form); return section;
 }
 
@@ -397,7 +410,7 @@ function standingRulesCard(manager, rolesData, refresh) {
 
 // Task rule edits advance the shared configuration revision. Refresh a pristine dispatch editor without replacing its draft object.
 async function managerChanged() {
-  const id = current?.id; if (!id || current.section !== 'roles' || !current.manager) return;
+  const id = current?.id; if (!id || !['roles', 'automation'].includes(current.section) || !current.manager) return;
   try {
     const { manager } = await api(`/api/repositories/${id}/manager`); if (current?.id !== id) return;
     current.manager = manager; const held = current.managerEditor;
@@ -419,7 +432,7 @@ function dispatchWaitAge(iso) {
 // This reader belongs to one mounted project page; a newer permission error invalidates every older response.
 function dispatchCard() {
   const target = current, token = renderToken, id = target.id, section = card('最近的分派');
-  section.dataset.overviewAnchor = 'manager-dispatch'; section.classList.add('dispatch-reader'); section.setAttribute('aria-label', 'Manager 分派记录');
+  section.dataset.overviewAnchor = 'manager-dispatch'; section.classList.add('dispatch-reader'); section.setAttribute('aria-label', '自动化规则与 AI 分派记录');
   const live = () => current === target && renderToken === token && current.section === 'activity' && section.isConnected;
   const initial = new URLSearchParams(location.hash.split('?')[1] || ''), filters = {};
   for (const key of ['state', 'decision', 'type', 'from', 'until']) filters[key] = initial.get('dispatch_' + key) || '';
@@ -459,7 +472,7 @@ function dispatchCard() {
     for (const [value, caption] of entries) { const option = element('option', caption); option.value = value; control.append(option); }
     control.value = filters[name]; form.append(field(label, control)); return control;
   };
-  choose('state', '分派状态', [['', '全部状态'], ['pending', '等待或自动重试'], ['dispatching', 'Manager 处理中'], ['failed', '等待人工重试'], ['decided', '已决定'], ['filtered', '被过滤（未交给 Manager）']]);
+  choose('state', '分派状态', [['', '全部状态'], ['pending', '等待或自动重试'], ['dispatching', 'AI 分派处理中'], ['failed', '等待人工重试'], ['decided', '已决定'], ['filtered', '被过滤（未交给 AI 分派）']]);
   choose('decision', '分派结果', [['', '全部结果'], ['create', '新建任务'], ['continue', '续接任务'], ['ignore', '不分派任务']]);
   const type = input('type', filters.type, { placeholder: '例如 issue.opened', maxLength: 80 }); form.append(field('事件类型', type));
   for (const [key, label] of [['from', '开始时间（含）'], ['until', '结束时间（不含）']]) {
@@ -532,18 +545,18 @@ function dispatchCard() {
     const event = value.event, position = dialog.scrollTop; body.replaceChildren();
     const group = (title, ...children) => { const el = element('section'); el.append(element('h3', title), ...children); body.append(el); return el; };
     group('触发事件', facts([['事件编号', event.id], ['事件类型', dispatchEventNames[event.type] || event.type], ['来源', event.source], ['收到时间', timestamp(event.created_at)], ['对象', event.object_number ? `${event.object_type} #${event.object_number}` : '未记录对象'], ['投递编号', event.delivery_id || '未记录']]), element('p', event.summary));
-    // A filtered event never reached the Manager: nothing was decided, no model ran, no attempt was made (#815).
+    // A filtered event never reached the AI Dispatcher: nothing was decided, no model ran, no attempt was made (#815).
     const judged = event.state === 'filtered' ? [['状态', dispatchState(event)], ['原因代码', event.result?.filtered || '未记录'], ['记录时间', timestamp(event.decided_at || event.created_at)]]
       : [['状态', dispatchState(event)], ['决定时间', event.decided_at ? timestamp(event.decided_at) : event.state === 'decided' ? '未记录决定时间' : '尚未决定'], ['记录的模型名称', event.model || '未记录；不能用当前配置推断历史模型'], ['累计尝试次数', String(event.attempts)]];
-    group(event.state === 'filtered' ? '控制面过滤（没有交给 Manager）' : 'Manager 判断', facts(judged), element('p', event.reason || '尚无已保存的决定理由。'));
+    group(event.state === 'filtered' ? '控制面过滤（未交给 AI 分派）' : 'AI 分派判断', facts(judged), element('p', event.reason || '尚无已保存的决定理由。'));
     if (event.brief?.goal) body.lastChild.append(element('p', '任务目标：' + event.brief.goal), note((event.brief.criteria || []).join('；')));
     if (event.error) body.lastChild.append(element('p', '最近失败：' + event.error.code + (event.error.detail ? ' · ' + event.error.detail : ''), 'view-error'));
-    if (event.rule) body.lastChild.append(note(`按常设规则 ${event.rule.id}（第 ${event.rule.revision} 版）分派，没有调用 Manager 模型。`));
-    // What the control plane refused when the Manager tried to create work (#815), with the reason it was given.
+    if (event.rule) body.lastChild.append(note(`按自动化规则 ${event.rule.id}（第 ${event.rule.revision} 版）确定性分派，未调用 AI 模型。`));
+    // What the control plane refused when the AI Dispatcher tried to create work (#815), with the reason it was given.
     if (event.refusals?.length) {
       const list = element('ul', '', 'history');
       for (const refusal of event.refusals) list.append(element('li', `${timestamp(refusal.at)} · ${refusal.work} · ${refusal.code}：${refusal.reason}`));
-      group('控制面拒绝', note('Manager 选的这些工作没有建出来；拒绝原因也返回给了 Manager，它可以据此回复提出请求的人。'), list);
+      group('控制面拒绝', note('AI 分派选择的这些工作没有建出来；拒绝原因已返回给分派层，便于据此回复提出请求的人。'), list);
     }
     if (event.state === 'pending' && event.next_run_at) body.lastChild.append(note('下次允许自动尝试：' + timestamp(new Date(event.next_run_at).toISOString())));
     const tasks = group('关联任务');
@@ -590,7 +603,7 @@ function dispatchCard() {
   return section;
 }
 function dispatchState(event) {
-  return event.state === 'filtered' ? '被过滤' : event.state === 'decided' ? decisionNames[event.decision]?.[0] || '已决定，结果未识别' : event.state === 'failed' ? '等待人工重试' : event.state === 'dispatching' ? 'Manager 处理中' : event.state === 'pending' ? '等待或自动重试' : '未识别的分派状态';
+  return event.state === 'filtered' ? '被过滤' : event.state === 'decided' ? decisionNames[event.decision]?.[0] || '已决定，结果未识别' : event.state === 'failed' ? '等待人工重试' : event.state === 'dispatching' ? 'AI 分派处理中' : event.state === 'pending' ? '等待或自动重试' : '未识别的分派状态';
 }
 function dispatchEntry(event, open) {
   const item = element('li', '', 'manager-dispatch-entry'), head = element('div', '', 'manager-dispatch-head');
@@ -611,7 +624,7 @@ function repositorySkillsCard() {
   const draw = flash => {
     const skills = (current.rules?.files || []).filter(file => file.path.startsWith('.agents/skills/')), message = element('p', flash || '', flash ? 'view-success flash' : '');
     if (flash) message.setAttribute('role', 'status');
-    const nodes = [note('检视、开发及任务内编排规则在各角色的提示词里维护，外部事件分派规则在上方「事件分派提示词」维护；检视与开发标签在「项目设置 → 基本与自动化」修改。每个任务读取默认分支 .agents/skills/ 下的 skill（仅指导本仓库工作，不放宽权限）。'), ruleSync(), ...(flash ? [message] : [])];
+    const nodes = [note('检视、开发及任务内编排规则在各角色的提示词里维护，确定性规则与兜底 AI 分派提示词在「项目设置 → 自动化规则」维护；检视与开发标签在「项目设置 → 基本与自动化」修改。每个任务读取默认分支 .agents/skills/ 下的 skill（仅指导本仓库工作，不放宽权限）。'), ruleSync(), ...(flash ? [message] : [])];
     if (current.rules?.retired_files?.length) nodes.push(retiredRulesNotice());
     if (!skills.length) nodes.push(note(!current.rules ? '暂时读不到仓库 skill。' : !current.rules.sha ? '尚未读取默认分支，还不知道有哪些 skill。' : '默认分支没有 .agents/skills/ 下的 skill。'));
     else {

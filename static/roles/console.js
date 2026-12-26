@@ -28,30 +28,26 @@ function rolesConsole() {
     const requestedTab = params.get('tab') || params.get('view') || '';
     const evalBank = typeof evalBankUiEnabled === 'function' && evalBankUiEnabled();
     const skillCandidates = typeof skillCandidatesUiEnabled === 'function' && skillCandidatesUiEnabled();
-    const activeTab = !current.item && requestedTab === 'manager'
-      ? 'manager'
-      : !current.item && (requestedTab === 'library' || requestedTab === 'skills')
-        ? 'library'
-        : !current.item && skillCandidates && requestedTab === 'skill-candidates'
-          ? 'skill-candidates'
-          : !current.item && evalBank && requestedTab === 'eval'
-            ? 'eval'
-            : 'team';
+    const activeTab = !current.item && (requestedTab === 'library' || requestedTab === 'skills')
+      ? 'library'
+      : !current.item && skillCandidates && requestedTab === 'skill-candidates'
+        ? 'skill-candidates'
+        : !current.item && evalBank && requestedTab === 'eval'
+          ? 'eval'
+          : 'team';
     const fields = element('fieldset', '', 'role-editor-fields'); fields.disabled = !!state.busy;
     const role = state.draft.roles.find(role => role.role_id === current.item);
     const tabs = projectSubTabs('角色与工作流页签', [
       { key: 'team', label: '团队角色', href: `#/projects/${id}/roles`, testId: 'roles-tab-team' },
-      { key: 'manager', label: '事件分派与常设规则', href: `#/projects/${id}/roles?tab=manager`, testId: 'roles-tab-manager' },
       { key: 'library', label: '技能', href: `#/projects/${id}/roles?tab=library`, testId: 'roles-tab-library' },
       ...(skillCandidates ? [{ key: 'skill-candidates', label: '技能候选（实验版）', href: `#/projects/${id}/roles?tab=skill-candidates`, testId: 'roles-tab-skill-candidates' }] : []),
       ...(evalBank ? [{ key: 'eval', label: '评测题库（实验性）', href: `#/projects/${id}/roles?tab=eval`, testId: 'roles-tab-eval' }] : []),
     ], activeTab);
     holder.append(tabs);
 
-    if (activeTab === 'manager') {
-      fields.append(...managerSection(state.data));
-    } else if (activeTab === 'library') {
+    if (activeTab === 'library') {
       fields.append(roleSkillLibraryWorkspace(state, draw, { live, failed, repositoryId: id }));
+      if (typeof repositorySkillsCard === 'function') fields.append(repositorySkillsCard());
       if (isSuperAdminUser() && typeof adminSkillCandidatesFlagCard === 'function' && typeof adminEvalBankFlagCard === 'function') {
         const flagsFold = element('details', '', 'fold roles-experimental-flags');
         flagsFold.dataset.testid = 'roles-experimental-flags';
@@ -63,6 +59,11 @@ function rolesConsole() {
         );
         fields.append(flagsFold);
       }
+      queueMicrotask(() => {
+        if (!live()) return;
+        current.managerAnchor?.();
+        current.managerAnchor = null;
+      });
     } else if (activeTab === 'skill-candidates') {
       fields.append(...adminSkillCandidatesTab(id));
     } else if (activeTab === 'eval') {
@@ -98,11 +99,11 @@ function rolesConsole() {
           callout.dataset.testid = 'manager-tab-callout';
           const copy = element('div', '', 'manager-tab-callout-copy');
           copy.append(
-            element('strong', '事件分派流程与常设规则已独立维护'),
-            note('本页配置 Manager 角色的模型、后端、技能、权限、预算及「任务内编排提示词」（仅在任务启动后指导团队协作）；收到 GitHub 或定时事件后如何建任务、续接或自动开发，请在「事件分派与常设规则」页签维护，两者各管一段、互不重复。'),
+            element('strong', '事件分派与确定性规则已统一在「自动化规则」维护'),
+            note('本页配置复杂多步骤任务内的团队编排角色（模型、后端、技能、权限、预算及「任务内编排提示词」；简单的检视/脚本兜底/单步归因任务会在引擎内扁平直跑目标角色）。收到 GitHub、CI 或看板事件后如何匹配确定性规则或兜底 AI 分派，请在「项目设置 → 自动化规则」维护。'),
           );
-          const linkBtn = element('a', '前往事件分派与常设规则 →', 'button-link quiet');
-          linkBtn.href = `#/projects/${id}/roles?tab=manager`;
+          const linkBtn = element('a', '前往自动化规则 →', 'button-link quiet');
+          linkBtn.href = `#/projects/${id}/automation`;
           linkBtn.dataset.testid = 'manager-tab-shortcut';
           callout.append(copy, linkBtn);
           fields.append(callout);
@@ -221,7 +222,7 @@ function rolesConsole() {
     failed(err);
     if ([401, 403].includes(err.status)) return;
     const requestedTab = projectQueryParams().get('tab') || projectQueryParams().get('view') || '';
-    const nonTeamTab = !current.item && ['manager', 'library', 'skills', 'skill-candidates', 'eval'].includes(requestedTab);
+    const nonTeamTab = !current.item && ['library', 'skills', 'skill-candidates', 'eval'].includes(requestedTab);
     if (err.status === 404 || nonTeamTab) {
       const fallbackData = { configured: false, can_edit: target.canConfigure !== false, configuration: { revision: 0, controller: { role: 'manager' }, roles: [] }, models: [] };
       state = { data: fallbackData, base: { roles: [] }, dirty: false, draft: { roles: [], deleted_roles: [] }, skillLibrary, rolesError: err, refreshSkillLibrary };

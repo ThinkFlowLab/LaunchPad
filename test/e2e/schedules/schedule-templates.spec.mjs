@@ -102,7 +102,8 @@ test('已下线固定定时触发 workflow 模板，常用模板区提示使用�
     await expect(page.getByTestId('schedule-templates')).toBeVisible();
     await expect(page.getByTestId('schedule-templates')).toContainText('定时 Actions 延迟兜底触发');
     await scheduleButton(page,'关闭').click();
-    await scheduleButton(page,'Actions 兜底').click();
+    await page.getByRole('link', { name: '自动化规则与 Actions 兜底', exact: true }).click();
+    await expect(page).toHaveURL(/#\/projects\/101\/automation$/);
     await expect(page.getByTestId('actions-schedule-guard-section')).toBeVisible();
     await expect(page.evaluate(() => document.documentElement.scrollWidth)).resolves.toBeLessThanOrEqual(390);
   } finally { await f.close(); }

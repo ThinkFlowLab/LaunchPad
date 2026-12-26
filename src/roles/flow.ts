@@ -249,7 +249,7 @@ async function loadRunStepMetadata(store: Store, taskId: string, onlyRunId?: str
       END AS event_path,
       CASE WHEN ${header} THEN true ELSE task_history_json(data) IS NOT NULL END AS valid_json
     FROM task_history WHERE task_id=${taskId} AND run_id IS NOT NULL ${runFilter}
-      AND type IN ('tool_started','tool_observation','role_run_event','model_request','role_result','delivery_nominated','manager_direct_delivery','acceptance','acceptance_evaluated')
+      AND type IN ('tool_started','tool_observation','role_run_event','model_request','role_result','delivery_nominated','manager_direct_delivery','flat_role_direct_delivery','acceptance','acceptance_evaluated')
     ORDER BY id ASC`);
 
   const byRun = new Map<string, Row[]>();
@@ -321,7 +321,7 @@ async function loadRunStepMetadata(store: Store, taskId: string, onlyRunId?: str
         });
         continue;
       }
-      if (type === 'role_result' || type === 'delivery_nominated' || type === 'manager_direct_delivery'
+      if (type === 'role_result' || type === 'delivery_nominated' || type === 'manager_direct_delivery' || type === 'flat_role_direct_delivery'
         || type === 'acceptance' || type === 'acceptance_evaluated') {
         steps.push({ kind: 'event', tool: null, arguments: null, created_at: row.created_at, status: 'ok' });
         continue;
@@ -492,7 +492,7 @@ async function loadRunStepRows(store: Store, taskId: string, runId: string): Pro
       END AS oversize_harness_event,
       CASE WHEN type='model_request' THEN task_history_field(data,'request_id') END AS model_request_id
     FROM task_history WHERE task_id=${taskId} AND run_id=${runId}
-      AND type IN ('tool_started','tool_observation','role_run_event','model_request','role_result','delivery_nominated','manager_direct_delivery','acceptance','acceptance_evaluated')
+      AND type IN ('tool_started','tool_observation','role_run_event','model_request','role_result','delivery_nominated','manager_direct_delivery','flat_role_direct_delivery','acceptance','acceptance_evaluated')
     ORDER BY id ASC`);
 }
 
@@ -656,7 +656,7 @@ async function loadTaskDetailStepData(store: Store, taskId: string): Promise<Tas
     if (historyMaxId > cached.historyMaxId) {
       const affectedRows = oldRows(await store.pg.sql`SELECT DISTINCT run_id FROM task_history
         WHERE task_id=${taskId} AND id>${cached.historyMaxId} AND run_id IS NOT NULL
-          AND type IN ('tool_started','tool_observation','role_run_event','model_request','role_result','delivery_nominated','manager_direct_delivery','acceptance','acceptance_evaluated')
+          AND type IN ('tool_started','tool_observation','role_run_event','model_request','role_result','delivery_nominated','manager_direct_delivery','flat_role_direct_delivery','acceptance','acceptance_evaluated')
         ORDER BY run_id ASC`);
       const affected = affectedRows.map(row => String(row.run_id));
       if (affected.length) {
@@ -969,7 +969,7 @@ async function buildTaskFlow(
         list.push(data);
         handoffsByRun.set(runId, list);
       }
-    } else if ((row.type === 'delivery_nominated' || row.type === 'manager_direct_delivery') && runId) {
+    } else if ((row.type === 'delivery_nominated' || row.type === 'manager_direct_delivery' || row.type === 'flat_role_direct_delivery') && runId) {
       nominatedRuns.add(runId);
     } else if (row.type === 'manager_disposition' && runId) {
       dispositionByRun.set(runId, data);
@@ -1383,7 +1383,7 @@ export async function attachTaskRoleFlows<T extends Record<string, any>>(store: 
   for (const row of oldRows(await store.pg.sql`SELECT id,task_id,type,run_id,created_at,CASE WHEN length(data)<=32768 THEN data END AS data,
       CASE WHEN type='candidate' THEN task_history_field(data,'id') END AS candidate_id
     FROM task_history WHERE task_id=ANY(${ids})
-    AND type IN ('role_result','role_handoff','delivery_nominated','manager_direct_delivery','manager_disposition','acceptance','acceptance_evaluated','candidate')
+    AND type IN ('role_result','role_handoff','delivery_nominated','manager_direct_delivery','flat_role_direct_delivery','manager_disposition','acceptance','acceptance_evaluated','candidate')
     ORDER BY id ASC`)) {
     const list = historyByTask.get(String(row.task_id)) ?? [];
     list.push(row);
@@ -1854,11 +1854,11 @@ async function buildHistoryStepsForRun(
         output: safe(data.result ?? data),
         body_omitted: false,
       });
-    } else if (row.type === 'delivery_nominated' || row.type === 'manager_direct_delivery') {
+    } else if (row.type === 'delivery_nominated' || row.type === 'manager_direct_delivery' || row.type === 'flat_role_direct_delivery') {
       steps.push({
         id: `hist:${row.id}`,
         kind: 'nomination',
-        tool: row.type === 'manager_direct_delivery' ? String(data.tool || 'submit_report') : 'nominate_delivery',
+        tool: (row.type === 'manager_direct_delivery' || row.type === 'flat_role_direct_delivery') ? String(data.tool || 'submit_report') : 'nominate_delivery',
         created_at: row.created_at,
         status: 'ok',
         source_ref: `task_history:${row.id}`,
@@ -1937,7 +1937,7 @@ export async function taskRoleTrace(store: Store, task: Record<string, any>, acc
   const structural = oldRows(await sql`SELECT id,task_id,type,run_id,created_at,CASE WHEN length(data)<=65536 THEN data END AS data,
       CASE WHEN type='candidate' THEN task_history_field(data,'id') END AS candidate_id
     FROM task_history WHERE task_id=${taskId}
-    AND type IN ('role_result','role_handoff','delivery_nominated','manager_direct_delivery','manager_disposition','acceptance','acceptance_evaluated','candidate')
+    AND type IN ('role_result','role_handoff','delivery_nominated','manager_direct_delivery','flat_role_direct_delivery','manager_disposition','acceptance','acceptance_evaluated','candidate')
     ORDER BY id ASC`);
 
   const [origin = null] = await sql<Row[]>`SELECT task_id,source_kind,executor_role FROM task_origins WHERE task_id=${taskId}`;

@@ -27,25 +27,26 @@ test('项目保存、规则刷新、未启动仓库、任务过程及390px导航
   await h.hook(a.path,a.secret,'draft',{repository:{id:101},action:'opened',pull_request:{number:10,draft:true,head:{sha:'b'.repeat(40)}}},{'X-GitHub-Event':'pull_request'});
   await h.hook(a.path,a.secret,'label',{repository:{id:101},action:'labeled',issue:{number:9}});await h.hook(a.path,a.secret,'label',{repository:{id:101},action:'labeled',issue:{number:9}});
   await page.goto(h.admin);await page.getByLabel('用户名',{exact:true}).fill('administrator');await page.getByLabel('密码',{exact:true}).fill(password);await page.getByRole('button',{name:'登录',exact:true}).click();
-  const prompt=page.getByLabel('事件分派提示词',{exact:true}),savePrompt=page.getByRole('button',{name:'保存事件分派提示词',exact:true});
+  const prompt=page.getByLabel('兜底 AI 分派策略提示词',{exact:true}),savePrompt=page.getByRole('button',{name:'保存兜底 AI 分派提示词',exact:true});
   await page.goto(h.admin+'/#/projects/101/roles?tab=manager');
+  await expect(page).toHaveURL(/#\/projects\/101\/automation$/);
   await expect(page.locator('#project-page')).not.toContainText('项目检视指引');
   await expect(prompt).toHaveValue(/Console-only directive/);
-  await promptEditor(page,'事件分派提示词');await prompt.fill((await prompt.inputValue()).replace('Console-only directive','Edited console directive'));await savePrompt.click();
-  await expect(page.getByText('已保存事件分派提示词',{exact:true})).toBeVisible();
+  await promptEditor(page,'兜底 AI 分派策略提示词');await prompt.fill((await prompt.inputValue()).replace('Console-only directive','Edited console directive'));await savePrompt.click();
+  await expect(page.getByText('已保存兜底 AI 分派提示词',{exact:true})).toBeVisible();
   expect(JSON.parse(copyGet(h.store, "SELECT rule_overrides FROM policies WHERE repository_id='101'").rule_overrides)['.bot/rules/issue-review.md']).toBe('Console-only directive');
   await page.route('**/api/repositories/101/manager',route=>route.fulfill({status:400,contentType:'application/json',body:'{"error":"invalid_manager_prompt"}'}));
   await prompt.fill('Keep this failed draft');await savePrompt.click();
   await expect(page.locator('#project-page')).toContainText('invalid_manager_prompt');await page.unroute('**/api/repositories/101/manager');
   await prompt.fill('A complete dispatch prompt.');await savePrompt.click();
   await expect.poll(async()=>(await admin('/api/repositories/101/manager')).value.manager.prompt.content).toBe('A complete dispatch prompt.');
-  await expect(page.getByText('已保存事件分派提示词',{exact:true})).toBeVisible();
+  await expect(page.getByText('已保存兜底 AI 分派提示词',{exact:true})).toBeVisible();
   await page.evaluate(()=>{location.hash='#/projects/101/basic';});
   await expect(page.locator('[data-retired-rules]')).toContainText('.bot/computer.yaml');await expect(page.getByLabel('检视标签',{exact:true})).toHaveValue('console-label');
   await page.evaluate(()=>{location.hash='#/projects/101/machine?tab=build';});await expect(page.getByText('不再读取仓库内的 .bot/computer.yaml',{exact:false})).toBeVisible();await expect(page.locator('#project-page')).not.toContainText('单条命令最长时间');
   await page.evaluate(()=>{location.hash='#/projects/101/machine';});await expect(page.getByLabel('CPU（核）',{exact:true})).toHaveValue('2');
-  // Repository skills: reading the default branch again happens once at a time, updates the list in place and reports a failure.
-  await page.evaluate(()=>{location.hash='#/projects/101/roles?tab=manager';});
+  // Repository skills live under AI 团队 → 角色池 → 技能: reading the default branch again happens once at a time.
+  await page.evaluate(()=>{location.hash='#/projects/101/roles?tab=library';});
   const skillRow=path=>page.locator(`[data-rule-file="${path}"]`),retired=page.locator('[data-retired-rules]'),refresh=page.getByRole('button',{name:'刷新默认分支文件',exact:true}),releaseSkill='.agents/skills/release-notes/SKILL.md';
   await expect(retired).toContainText('.bot/guide.md');await expect(skillRow('.bot/guide.md')).toHaveCount(0);await expect(refresh).toBeEnabled();
   await expect(page.getByText(/^章节与内置文本/)).toHaveCount(0);
@@ -56,13 +57,14 @@ test('项目保存、规则刷新、未启动仓库、任务过程及390px导航
   await expect(page.locator('#project-page')).toContainText('默认分支提交 '+'b'.repeat(12));await expect(refresh).toBeEnabled();
   await expect(skillRow(releaseSkill)).toBeVisible();await expect(retired).not.toContainText('.bot/guide.md');expect(await page.evaluate(()=>window.sameRuleDocument)).toBe(true);
   await page.unroute('**/api/repositories/101/rules/refresh');await page.route('**/api/repositories/101/rules/refresh',route=>route.fulfill({status:503,contentType:'application/json',body:'{"error":"github_unavailable"}'}));await refresh.click();await expect(page.locator('.rule-sync [role=status]')).toContainText('github_unavailable');await page.unroute('**/api/repositories/101/rules/refresh');
-  // A repository release-notes skill replaces the release notes section; a failed read of the Manager shows an error instead of a guess.
   await page.reload();await expect(skillRow(releaseSkill)).toBeVisible();
-  await page.route('**/api/repositories/101/manager',route=>route.fulfill({status:503,contentType:'application/json',body:'{"error":"github_unavailable"}'}));await page.reload();
-  await expect(page.locator('#project-page')).toContainText('503 · github_unavailable');await expect(prompt).toHaveCount(0);
-  await page.unroute('**/api/repositories/101/manager');await page.reload();await expect(promptReading(page,'事件分派提示词')).toBeVisible();
-  await page.setViewportSize({width:1365,height:900});await page.setViewportSize({width:390,height:844});expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
   await skillRow(releaseSkill).getByRole('button',{name:'查看内容',exact:true}).click();await expect(page.locator('#project-detail .rule-card')).toContainText('Refreshed release notes');
+  // A failed read of the fallback AI dispatch prompt shows an error instead of a guess.
+  await page.route('**/api/repositories/101/manager',route=>route.fulfill({status:503,contentType:'application/json',body:'{"error":"github_unavailable"}'}));
+  await page.goto(h.admin+'/#/projects/101/automation');
+  await expect(page.locator('#project-page')).toContainText('503 · github_unavailable');await expect(prompt).toHaveCount(0);
+  await page.unroute('**/api/repositories/101/manager');await page.reload();await expect(promptReading(page,'兜底 AI 分派策略提示词')).toBeVisible();
+  await page.setViewportSize({width:1365,height:900});await page.setViewportSize({width:390,height:844});expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
   const sectionPicker=page.getByLabel('当前页面',{exact:true});await expect(sectionPicker).toBeVisible();
   await expect(sectionPicker.locator('option').filter({hasText:'项目入口'})).toHaveCount(0);
   for(const caption of ['使用的模型','检视','开发','规则总览'])await expect(page.getByRole('link',{name:caption,exact:true})).toHaveCount(0);

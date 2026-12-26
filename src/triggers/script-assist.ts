@@ -17,10 +17,18 @@ import {
   type AutomationScriptRuleContext,
   type CanonicalEventEnvelope,
 } from '../events/index.js';
-import { permissionGrantFromWrites } from '../projects/permission-grant.js';
+import {
+  formatPermissionGrantDisplay,
+  permissionGrantFromWrites,
+  type GithubPermissionGrant,
+  type PermissionGrantDisplay,
+} from '../projects/permission-grant.js';
+import { projectCeiling } from '../projects/ceiling.js';
+import { autoMergePolicy } from '../github/merge-policy.js';
+import { readPolicy } from '../projects/repo/configuration.js';
 import type { PublicBoards } from '../public-board/service.js';
 import { matchesBranchPattern, matchesWorkflowPattern } from '../public-board/extension-triggers.js';
-import { taskInput } from '../storage/payloads.js';
+import { insertTaskLog, taskInput } from '../storage/payloads.js';
 import { readRepository } from '../tasks/repo/reads.js';
 import { readTask } from '../tasks/repo/tasks.js';
 import { createAutomationScriptHostHandlers } from './script-host.js';
@@ -87,6 +95,128 @@ export const automationScriptAssistTool = {
     },
   },
 };
+
+export interface AutomationScriptSelfHealNotification {
+  rule_id: string;
+  rule_name: string;
+  project_id: string;
+  mode: 'auto_apply' | 'propose_only' | 'rollback' | 'proposal_applied' | 'daily_limit_reached';
+  previous_script_revision: number;
+  script_revision: number | null;
+  revision_id: string | null;
+  source_task_id: string | null;
+  summary: string;
+  permissions_unchanged: true;
+  permission_display: PermissionGrantDisplay;
+  rollback_available: boolean;
+  console_path: string;
+  console_url: string | null;
+  summary_zh: string;
+}
+
+function resolveSpecPermissionGrant(spec: EventTriggerSpec): GithubPermissionGrant {
+  if (spec.permissions && typeof spec.permissions === 'object') return spec.permissions;
+  return permissionGrantFromWrites(
+    spec.script?.workflow_dispatch_policy ? ['workflow_dispatch'] : [],
+    null,
+    'none',
+  );
+}
+
+export async function formatRulePermissionDisplayForNotification(
+  store: Store,
+  projectId: string,
+  spec: EventTriggerSpec,
+): Promise<PermissionGrantDisplay> {
+  const policy = await readPolicy(store, projectId);
+  return formatPermissionGrantDisplay(resolveSpecPermissionGrant(spec), {
+    ceiling: projectCeiling(store, projectId, policy),
+    autoMergePolicy: autoMergePolicy(store, projectId, policy ?? {}),
+    allowedWorkflows: spec.script?.workflow_dispatch_policy?.allowed_workflows,
+    boardDataRuleIds: spec.script?.board_data_rule_ids,
+  });
+}
+
+export function buildScriptSelfHealNotification(input: {
+  ruleId: string;
+  ruleName: string;
+  projectId: string;
+  mode: AutomationScriptSelfHealNotification['mode'];
+  previousScriptRevision: number;
+  scriptRevision: number | null;
+  revisionId: string | null;
+  sourceTaskId: string | null;
+  summary: string;
+  permissionDisplay: PermissionGrantDisplay;
+  origin?: string | null;
+}): AutomationScriptSelfHealNotification {
+  const consolePath = `#/projects/${encodeURIComponent(input.projectId)}/automation`;
+  const consoleUrl = input.origin ? `${input.origin.replace(/\/+$/, '')}/${consolePath}` : null;
+  const actionLine =
+    input.mode === 'auto_apply'
+      ? `确定性脚本「${input.ruleName}」已自动自愈生效（v${input.previousScriptRevision} → v${input.scriptRevision}），支持在「自动化规则」页一键回滚。`
+      : input.mode === 'propose_only'
+        ? `确定性脚本「${input.ruleName}」（当前 v${input.previousScriptRevision}）已生成待审批候选修订，请在「自动化规则」页查看 Diff 与 7 天干跑对比后确认应用。`
+        : input.mode === 'rollback'
+          ? `确定性脚本「${input.ruleName}」已回滚（v${input.previousScriptRevision} → v${input.scriptRevision}）。`
+          : input.mode === 'proposal_applied'
+            ? `确定性脚本「${input.ruleName}」已审批应用候选修订（v${input.previousScriptRevision} → v${input.scriptRevision}）。`
+            : `确定性脚本「${input.ruleName}」（v${input.previousScriptRevision}）已达今日自动自愈上限，已停止自动改写并转人工确认。`;
+  const summaryZh = `${actionLine} 变更摘要：${input.summary}。权限未变（${input.permissionDisplay.summary_zh}）。`;
+  return {
+    rule_id: input.ruleId,
+    rule_name: input.ruleName,
+    project_id: input.projectId,
+    mode: input.mode,
+    previous_script_revision: input.previousScriptRevision,
+    script_revision: input.scriptRevision,
+    revision_id: input.revisionId,
+    source_task_id: input.sourceTaskId,
+    summary: input.summary,
+    permissions_unchanged: true,
+    permission_display: input.permissionDisplay,
+    rollback_available: input.mode === 'auto_apply' || input.mode === 'proposal_applied' || input.mode === 'rollback',
+    console_path: consolePath,
+    console_url: consoleUrl,
+    summary_zh: summaryZh,
+  };
+}
+
+/** Reads the newest script self-heal revision recorded by a fallback task for Feishu/console notifications. */
+export async function readTaskScriptSelfHealNotification(
+  store: Store,
+  taskId: string,
+  origin?: string | null,
+): Promise<AutomationScriptSelfHealNotification | null> {
+  const [rev] = await store.pg.sql`
+    SELECT r.*, t.name AS rule_name, t.spec AS rule_spec
+      FROM automation_script_revisions r
+      JOIN project_event_triggers t ON t.id = r.trigger_id AND t.project_id = r.project_id
+     WHERE r.source_task_id = ${taskId}
+       AND r.source_kind IN ('auto_heal', 'proposal')
+     ORDER BY r.created_at_ms DESC, r.id DESC
+     LIMIT 1
+  `;
+  if (!rev) return null;
+  const projectId = String(rev.project_id);
+  const spec = JSON.parse(String(rev.rule_spec)) as EventTriggerSpec;
+  const permissionDisplay = await formatRulePermissionDisplayForNotification(store, projectId, spec);
+  const mode: AutomationScriptSelfHealNotification['mode'] =
+    String(rev.source_kind) === 'auto_heal' ? 'auto_apply' : 'propose_only';
+  return buildScriptSelfHealNotification({
+    ruleId: String(rev.trigger_id),
+    ruleName: String(rev.rule_name || spec.name || rev.trigger_id),
+    projectId,
+    mode,
+    previousScriptRevision: Number(rev.previous_revision ?? 1),
+    scriptRevision: rev.script_revision != null ? Number(rev.script_revision) : null,
+    revisionId: String(rev.id),
+    sourceTaskId: taskId,
+    summary: String(rev.summary || ''),
+    permissionDisplay,
+    origin,
+  });
+}
 
 /** Compact deterministic line-level unified diff for revision audit trails. */
 export function buildCompactScriptDiff(before: string | null | undefined, after: string): string {
@@ -660,6 +790,8 @@ export async function executeAutomationScriptAssist(
     const maxAutoHealsPerDay = spec.script.max_auto_heals_per_day ?? EVENT_TRIGGER_LIMITS.default_script_auto_heals_per_day;
     const day = Math.floor(nowMs / 86_400_000);
 
+    const permissionDisplay = await formatRulePermissionDisplayForNotification(store, projectId, spec);
+
     return await store.pg.transaction(async sql => {
       const [locked] = await sql`SELECT * FROM project_event_triggers WHERE id=${sourceRuleId} AND project_id=${projectId} FOR UPDATE`;
       if (!locked || locked.state === 'deleted') {
@@ -697,6 +829,22 @@ export async function executeAutomationScriptAssist(
           actorId: `task:${taskId}`,
           nowMs,
         });
+        const notification = buildScriptSelfHealNotification({
+          ruleId: sourceRuleId,
+          ruleName: lockedSpec.name,
+          projectId,
+          mode: 'propose_only',
+          previousScriptRevision: lockedRev,
+          scriptRevision: null,
+          revisionId,
+          sourceTaskId: taskId,
+          summary,
+          permissionDisplay,
+        });
+        await insertTaskLog(store, { id: taskId, repository_id: projectId }, JSON.stringify({
+          type: 'script_self_heal_notification',
+          ...notification,
+        }), new Date(nowMs).toISOString()).catch(() => {});
         store.audit(`task:${taskId}`, 'event_trigger.script_proposed', `${sourceRuleId}:${revisionId} (from v${lockedRev})`, projectId);
         return {
           ok: true,
@@ -706,6 +854,8 @@ export async function executeAutomationScriptAssist(
           rule_id: sourceRuleId,
           current_script_revision: lockedRev,
           diff_text: diffText,
+          permission_display: permissionDisplay,
+          self_heal_notification: notification,
           replay: {
             outcome: failedReplay.outcome,
             summary: failedReplay.summary ?? null,
@@ -728,6 +878,22 @@ export async function executeAutomationScriptAssist(
       `;
       const usedToday = Number(usedRow?.count ?? 0);
       if (usedToday >= maxAutoHealsPerDay) {
+        const limitNotification = buildScriptSelfHealNotification({
+          ruleId: sourceRuleId,
+          ruleName: lockedSpec.name,
+          projectId,
+          mode: 'daily_limit_reached',
+          previousScriptRevision: lockedRev,
+          scriptRevision: null,
+          revisionId: null,
+          sourceTaskId: taskId,
+          summary,
+          permissionDisplay,
+        });
+        await insertTaskLog(store, { id: taskId, repository_id: projectId }, JSON.stringify({
+          type: 'script_self_heal_notification',
+          ...limitNotification,
+        }), new Date(nowMs).toISOString()).catch(() => {});
         return {
           ok: false,
           error: 'script_auto_heal_daily_limit_reached',
@@ -735,6 +901,8 @@ export async function executeAutomationScriptAssist(
           limit: maxAutoHealsPerDay,
           detail: `Rule "${lockedSpec.name}" reached its daily auto-heal limit (${usedToday}/${maxAutoHealsPerDay}). Report the verified fix for human review.`,
           diff_text: diffText,
+          permission_display: permissionDisplay,
+          self_heal_notification: limitNotification,
           comparison,
         };
       }
@@ -776,6 +944,22 @@ export async function executeAutomationScriptAssist(
                updated_at = ${nowMs}
          WHERE id = ${sourceRuleId} AND project_id = ${projectId}
       `;
+      const notification = buildScriptSelfHealNotification({
+        ruleId: sourceRuleId,
+        ruleName: lockedSpec.name,
+        projectId,
+        mode: 'auto_apply',
+        previousScriptRevision: lockedRev,
+        scriptRevision: nextScriptRevision,
+        revisionId,
+        sourceTaskId: taskId,
+        summary,
+        permissionDisplay,
+      });
+      await insertTaskLog(store, { id: taskId, repository_id: projectId }, JSON.stringify({
+        type: 'script_self_heal_notification',
+        ...notification,
+      }), new Date(nowMs).toISOString()).catch(() => {});
       store.audit(
         `task:${taskId}`,
         'event_trigger.script_auto_healed',
@@ -794,6 +978,8 @@ export async function executeAutomationScriptAssist(
         auto_heals_used_today: usedToday + 1,
         auto_heals_daily_limit: maxAutoHealsPerDay,
         diff_text: diffText,
+        permission_display: permissionDisplay,
+        self_heal_notification: notification,
         replay: {
           outcome: failedReplay.outcome,
           summary: failedReplay.summary ?? null,
@@ -851,7 +1037,15 @@ export async function rollbackEventTriggerScript(
   projectId: string,
   args: { id: string; target_script_revision: number; reason?: string },
   clock: () => number = Date.now,
-): Promise<{ trigger_id: string; previous_script_revision: number; script_revision: number; rolled_back_to: number; revision_id: string }> {
+): Promise<{
+  trigger_id: string;
+  previous_script_revision: number;
+  script_revision: number;
+  rolled_back_to: number;
+  revision_id: string;
+  permission_display: PermissionGrantDisplay;
+  self_heal_notification: AutomationScriptSelfHealNotification;
+}> {
   authorize(actor, 'schedules.manage', { project_id: projectId });
   authorize(actor, 'config.write', { project_id: projectId });
 
@@ -864,7 +1058,7 @@ export async function rollbackEventTriggerScript(
     ? args.reason.trim().slice(0, 400)
     : `一键回滚到脚本版本 v${targetRev}`;
 
-  return store.pg.transaction(async sql => {
+  const outcome = await store.pg.transaction(async sql => {
     const [trigger] = await sql`
       SELECT * FROM project_event_triggers
        WHERE id = ${id} AND project_id = ${projectId}
@@ -917,6 +1111,7 @@ export async function rollbackEventTriggerScript(
     `;
     store.audit(actor.principal_id, 'event_trigger.script_rolled_back', `${id}: v${currentRev} -> v${nextRev} (rollback to v${targetRev})`, projectId);
     return {
+      spec: updatedSpec,
       trigger_id: id,
       previous_script_revision: currentRev,
       script_revision: nextRev,
@@ -924,6 +1119,28 @@ export async function rollbackEventTriggerScript(
       revision_id: revisionId,
     };
   });
+  const permissionDisplay = await formatRulePermissionDisplayForNotification(store, projectId, outcome.spec);
+  const notification = buildScriptSelfHealNotification({
+    ruleId: id,
+    ruleName: outcome.spec.name,
+    projectId,
+    mode: 'rollback',
+    previousScriptRevision: outcome.previous_script_revision,
+    scriptRevision: outcome.script_revision,
+    revisionId: outcome.revision_id,
+    sourceTaskId: null,
+    summary: reason,
+    permissionDisplay,
+  });
+  return {
+    trigger_id: outcome.trigger_id,
+    previous_script_revision: outcome.previous_script_revision,
+    script_revision: outcome.script_revision,
+    rolled_back_to: outcome.rolled_back_to,
+    revision_id: outcome.revision_id,
+    permission_display: permissionDisplay,
+    self_heal_notification: notification,
+  };
 }
 
 /**
@@ -935,7 +1152,15 @@ export async function applyEventTriggerScriptProposal(
   projectId: string,
   args: { id: string; revision_id: string; reason?: string },
   clock: () => number = Date.now,
-): Promise<{ trigger_id: string; previous_script_revision: number; script_revision: number; applied_proposal_id: string; revision_id: string }> {
+): Promise<{
+  trigger_id: string;
+  previous_script_revision: number;
+  script_revision: number;
+  applied_proposal_id: string;
+  revision_id: string;
+  permission_display: PermissionGrantDisplay;
+  self_heal_notification: AutomationScriptSelfHealNotification;
+}> {
   authorize(actor, 'schedules.manage', { project_id: projectId });
   authorize(actor, 'config.write', { project_id: projectId });
 
@@ -943,7 +1168,7 @@ export async function applyEventTriggerScriptProposal(
   const proposalId = typeof args.revision_id === 'string' ? args.revision_id.trim() : '';
   if (!id || !proposalId) return fail(400, 'invalid_management_arguments', 'revision_id');
 
-  return store.pg.transaction(async sql => {
+  const outcome = await store.pg.transaction(async sql => {
     const [trigger] = await sql`
       SELECT * FROM project_event_triggers
        WHERE id = ${id} AND project_id = ${projectId}
@@ -1007,6 +1232,9 @@ export async function applyEventTriggerScriptProposal(
     `;
     store.audit(actor.principal_id, 'event_trigger.script_proposal_applied', `${id}: ${proposalId} -> v${nextRev}`, projectId);
     return {
+      spec: updatedSpec,
+      summary,
+      sourceTaskId: proposal.source_task_id ? String(proposal.source_task_id) : null,
       trigger_id: id,
       previous_script_revision: currentRev,
       script_revision: nextRev,
@@ -1014,4 +1242,26 @@ export async function applyEventTriggerScriptProposal(
       revision_id: revisionId,
     };
   });
+  const permissionDisplay = await formatRulePermissionDisplayForNotification(store, projectId, outcome.spec);
+  const notification = buildScriptSelfHealNotification({
+    ruleId: id,
+    ruleName: outcome.spec.name,
+    projectId,
+    mode: 'proposal_applied',
+    previousScriptRevision: outcome.previous_script_revision,
+    scriptRevision: outcome.script_revision,
+    revisionId: outcome.revision_id,
+    sourceTaskId: outcome.sourceTaskId,
+    summary: outcome.summary,
+    permissionDisplay,
+  });
+  return {
+    trigger_id: outcome.trigger_id,
+    previous_script_revision: outcome.previous_script_revision,
+    script_revision: outcome.script_revision,
+    applied_proposal_id: outcome.applied_proposal_id,
+    revision_id: outcome.revision_id,
+    permission_display: permissionDisplay,
+    self_heal_notification: notification,
+  };
 }

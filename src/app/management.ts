@@ -7,6 +7,7 @@ import { grantDelegations, identityChanged, removeDelegations } from '../identit
 import { assertNotLastSuperAdmin, createUser, deleteUser, setUserActive, usersChanged } from '../identity/users.js';
 import { syncEventFilters } from '../dispatch/settings.js';
 import { syncPolicySwitchesToBuiltinRules } from '../triggers/builtin-rules.js';
+import { resolveEventTriggerActorTier } from '../triggers/service.js';
 import { activityOf, projectActivity } from './project-activity.js';
 import { oldShape } from '../db/old-sql.js';
 import { oldRows } from '../tasks/repo/shape.js';
@@ -425,8 +426,12 @@ export async function management(store: Store, user: Actor, method: string, url:
     if (method === 'GET') {
       const { tenant_id: _, ...repoRow } = store.directory.project(id)!;
       const configurable = canConfigure();
+      const canManageSchedules = (() => { try { if (user.context) authorize(user.context, 'schedules.manage', { project_id: id }); return true; } catch { return false; } })();
+      const actorWriteTier = user.context
+        ? await resolveEventTriggerActorTier(store, user.context, id).catch(() => 'read' as const)
+        : (user.role === 'super_admin' ? 'merge' as const : 'read' as const);
       const canRelease = (() => { try { if (user.context) authorize(user.context, 'release.manage', { project_id: id }); return true; } catch { return false; } })();
-      return { repository: repoRow, can_release: canRelease, can_configure: configurable, policy: (await policyView(store, await readPolicy(store, id), id))!,
+      return { repository: repoRow, can_release: canRelease, can_configure: configurable, can_manage_schedules: canManageSchedules, actor_write_tier: actorWriteTier, policy: (await policyView(store, await readPolicy(store, id), id))!,
         actions_failures: await actionsScanView(store, id),
         ...(user.role === 'super_admin' || configurable ? {
           account: await projectAccountSummary(store, String(repoRow.account_id)),

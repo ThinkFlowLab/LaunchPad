@@ -149,6 +149,8 @@ test('multi-GitHub-App start picker, project members account hot switch, scope b
     await page.goto(h.admin + '/#/projects/101/admin');
     await expect(page).toHaveURL(/#\/projects\/101\/basic$/);
     await expect(page.getByTestId('admin-project-account')).toHaveCount(0);
+    // Adaptive mention list is displayed in the unified 自动化规则 event intake card.
+    await page.goto(h.admin + '/#/projects/101/automation');
     await expect(page.locator('#project-page')).toContainText('@legacy-org-bot');
     await expect(page.locator('#project-page')).toContainText('@bot');
 

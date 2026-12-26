@@ -51,6 +51,7 @@ function queueRepositoryOnboarding(repo) {
     newConversation: !!repo.newConversation,
     topicKey: typeof repo.topicKey === 'string' && repo.topicKey.trim() ? repo.topicKey.trim() : null,
     title: typeof repo.title === 'string' && repo.title.trim() ? repo.title.trim() : null,
+    suggestionId: typeof repo.suggestionId === 'string' && repo.suggestionId.trim() ? repo.suggestionId.trim() : null,
   };
 }
 // #1123: a project page opens the project's assistant with its own request in the composer; nothing is sent until the
@@ -64,6 +65,7 @@ function openManagementRequest(projectId, prompt, options = {}) {
       newConversation: !!options.newConversation,
       topicKey: options.topicKey || null,
       title: options.title || null,
+      suggestionId: options.suggestionId || null,
     } : {}),
   });
 }

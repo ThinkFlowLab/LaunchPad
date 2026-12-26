@@ -656,6 +656,17 @@ function extractEventDetail(
     const detail = [lineHint, codeHint].filter(Boolean).join(' / ') || 'runtime_error';
     scriptNotice = `筛选脚本异常（${detail}，已直发兜底）`;
   }
+  const scriptSelfHeal = p.script_self_heal && typeof p.script_self_heal === 'object' ? (p.script_self_heal as Json) : null;
+  if (scriptSelfHeal) {
+    const healSummary = sanitizeUntrustedDirectText(scriptSelfHeal.summary_zh, 260);
+    if (healSummary) {
+      scriptNotice = scriptNotice ? `${scriptNotice}；${healSummary}` : healSummary;
+    }
+    const permSummary = sanitizeUntrustedDirectText((scriptSelfHeal.permission_display as Json | undefined)?.summary_zh, 140);
+    if (permSummary) {
+      metaItems.push(`规则权限（未变更）：${permSummary}`);
+    }
+  }
 
   const url = directTemplateEventUrl(repo, projectId, origin, p, entry.type);
   const objectUrl = directTemplateObjectUrl(repo, entry.type, p, url);

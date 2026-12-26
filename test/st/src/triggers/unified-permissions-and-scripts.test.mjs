@@ -741,6 +741,41 @@ test('M1 script failure creates direct dev fallback task with write_receipts ded
   assert.equal(applied.ok, true, JSON.stringify(applied));
   assert.equal(applied.applied, true);
   assert.equal(applied.script_revision, 2);
+  assert.equal(applied.self_heal_notification?.mode, 'auto_apply');
+  assert.equal(applied.self_heal_notification?.permissions_unchanged, true);
+  assert.equal(applied.self_heal_notification?.console_path, '#/projects/repo-1/automation');
+  assert.match(applied.self_heal_notification?.summary_zh || '', /v1 → v2/);
+
+  // Verify persisted script_self_heal_notification is readable for task completion & Feishu direct templates!
+  const { readTaskScriptSelfHealNotification } = await import('../../../../dist/triggers/script-assist.js');
+  const { renderDirectTemplatePayload } = await import('../../../../dist/schedules/direct-template.js');
+  const persistedHeal = await readTaskScriptSelfHealNotification(store, fbTask.id);
+  assert.equal(persistedHeal?.mode, 'auto_apply');
+  assert.equal(persistedHeal?.script_revision, 2);
+  const directPayload = renderDirectTemplatePayload({
+    repo: 'acme/app',
+    projectId: 'repo-1',
+    subscriptionId: 'sub-1',
+    subscriptionName: '脚本自愈通知',
+    eventType: 'task.completed',
+    incident: `task:${fbTask.id}`,
+    timezone: 'Asia/Shanghai',
+    origin: 'https://console.example.test',
+    events: [{
+      sequence: 1,
+      type: 'task.completed',
+      at: now + 5000,
+      evidence: {
+        task_id: fbTask.id,
+        summary: '已处理失败事件并完成脚本自愈',
+        script_self_heal: persistedHeal,
+      },
+    }],
+  });
+  assert.match(directPayload.text, /v1 → v2/);
+  assert.match(directPayload.text, /规则权限（未变更）/);
+  assert.match(JSON.stringify(directPayload.card), /v1 → v2/);
+  assert.match(JSON.stringify(directPayload.card), /规则权限（未变更）/);
 
   const [afterRow] = await store.pg.sql`SELECT spec, github_write_tier, script_revision FROM project_event_triggers WHERE id = ${triggerId}`;
   assert.equal(Number(afterRow.script_revision), 2);

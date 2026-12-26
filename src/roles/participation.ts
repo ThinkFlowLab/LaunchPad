@@ -38,15 +38,17 @@ export async function candidateParticipation(s: Store, taskId: string) {
 export async function acceptanceParticipation(s: Store, taskId: string) {
   const floor = await roundHistoryFloor(s, taskId);
   const current = await candidateParticipation(s, taskId);
-  const [row] = await s.pg.sql`SELECT id,type,data FROM task_history WHERE task_id=${taskId} AND id>${floor} AND type IN ('delivery_nominated','manager_direct_delivery') ORDER BY id DESC LIMIT 1`;
+  const [row] = await s.pg.sql`SELECT id,type,data FROM task_history WHERE task_id=${taskId} AND id>${floor} AND type IN ('delivery_nominated','manager_direct_delivery','flat_role_direct_delivery') ORDER BY id DESC LIMIT 1`;
   const latest = (await s.pg.sql`SELECT max(id) AS id FROM task_history WHERE task_id=${taskId} AND id>${floor} AND type='role_result' AND task_history_field(data,'role') NOT IN ('manager','qa')`)[0]?.id;
   if (!row || (latest != null && Number(row.id) < Number(latest))) return current;
   const data = JSON.parse(String(row.data));
-  if (row.type === 'manager_direct_delivery') {
+  if (row.type === 'manager_direct_delivery' || row.type === 'flat_role_direct_delivery') {
     const facts = data.candidate_participation ?? current;
     return {
       ...(facts ?? {}),
-      direct_manager_delivery: true,
+      ...(row.type === 'flat_role_direct_delivery'
+        ? { flat_role_direct_delivery: true, ...(typeof data.role === 'string' ? { flat_role: data.role } : {}) }
+        : { direct_manager_delivery: true }),
       ...(typeof data.tool === 'string' ? { delivery_tool: data.tool } : {}),
     };
   }

@@ -672,10 +672,14 @@ test('Agent API v1 exposes unified automation rules, audit runs, reorder, and ru
   assert.equal(sugList.status, 200);
   assert.ok(sugList.json.result.suggestions.length >= 1);
   const sugId = sugList.json.result.suggestions[0].id;
+  assert.equal(sugList.json.result.suggestions[0].double_cap?.allowed, true);
+  assert.equal(sugList.json.result.project_capability_ceiling, 'read');
 
   const sugGet = await agentFetch(`/api/agent/v1/projects/101/rule-suggestions/${sugId}`, readToken);
   assert.equal(sugGet.status, 200);
   assert.equal(sugGet.json.result.suggestion.id, sugId);
+  assert.equal(sugGet.json.result.adoptable, true);
+  assert.equal(sugGet.json.result.suggestion.double_cap?.allowed, true);
 
   // Read token cannot dismiss
   const dismissDenied = await agentFetch(`/api/agent/v1/projects/101/rule-suggestions/${sugId}/dismiss`, readToken, {
@@ -684,7 +688,7 @@ test('Agent API v1 exposes unified automation rules, audit runs, reorder, and ru
   });
   assert.equal(dismissDenied.status, 403);
 
-  // Config token can adopt via REST
+  // Config token can adopt via REST with overrides (as assistant-assisted optimization does)
   const adoptRes = await agentFetch(`/api/agent/v1/projects/101/rule-suggestions/${sugId}/adopt`, configToken, {
     method: 'POST',
     body: { overrides: { priority: 130 } },
@@ -692,6 +696,14 @@ test('Agent API v1 exposes unified automation rules, audit runs, reorder, and ru
   assert.equal(adoptRes.status, 200, JSON.stringify(adoptRes.json));
   assert.equal(adoptRes.json.result.suggestion.status, 'adopted');
   assert.equal(adoptRes.json.result.rule.priority, 130);
+
+  // Anti-duplicate adoption: attempting to adopt the same suggestion again fails with 409 rule_suggestion_already_adopted!
+  const dupAdopt = await agentFetch(`/api/agent/v1/projects/101/rule-suggestions/${sugId}/adopt`, configToken, {
+    method: 'POST',
+    body: {},
+  });
+  assert.equal(dupAdopt.status, 409, JSON.stringify(dupAdopt.json));
+  assert.equal(dupAdopt.json.error, 'rule_suggestion_already_adopted');
 
   // Pause the newly adopted rule via /automation-rules/:id/:action
   const pauseRes = await agentFetch(`/api/agent/v1/projects/101/automation-rules/${adoptRes.json.result.rule.id}/pause`, configToken, {

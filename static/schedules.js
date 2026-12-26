@@ -345,7 +345,7 @@ async function renderSchedules(panel, project) {
   table.update();
   if (!plans.schedules.length) summary.append(note('暂无计划。新建计划后，可在这里查看下次触发时间。'));
   const intro = element('div', '', 'schedule-links');
-  intro.append(note('运行结果留在项目任务和 GitHub。'), consoleLink('#/identity/feishu','管理飞书会话的定时任务'),
+  intro.append(note('运行结果留在项目任务和 GitHub。'), consoleLink('#/projects/' + project + '/automation', '自动化规则与 Actions 兜底'), consoleLink('#/identity/feishu','管理飞书会话的定时任务'),
     historyButton('触发审计', 'list_schedule_audit'), button('刷新定时与通知', refresh));
   plansPane.append(intro);
   // #1027: the report of the daily report plans moved to chat timers at the upgrade, one entry per plan.
@@ -524,7 +524,7 @@ async function renderSchedules(panel, project) {
   }
   templates.append(button('使用项目定时任务模板', () => applyTemplate(false)),
     button('使用仓库概览看护模板', () => applyTemplate(true)),
-    note('定时 Actions 延迟兜底触发已内置，无需新建项目定时任务。'));
+    note('定时 Actions 延迟兜底触发已内置在「项目设置 → 自动化规则」，无需新建项目定时任务。'));
   form.prepend(templates);
 
   function activate(key) {
@@ -545,8 +545,6 @@ async function renderSchedules(panel, project) {
       renderSubscriptionEditor(host, { ...ctx, destinations, model:state.subscription, historyButton, refresh });
       renderDeliveryWeeklyReport(host, ctx);
     }],
-    ['events', '事件触发', host => renderEventTriggerEditor(host, ctx)],
-    ['guard', 'Actions 兜底', host => renderActionsScheduleGuard(host, ctx)],
   ]) {
     const control = button(label, () => activate(key), 'quiet project-subtab');
     const pane = key === 'plans' ? plansPane : element('div', '', 'schedule-pane');
@@ -554,7 +552,7 @@ async function renderSchedules(panel, project) {
     panel.append(pane);
     slots.set(key, { control, pane, mount });
   }
-  activate(state.tab || 'plans');
+  activate(slots.has(state.tab) ? state.tab : 'plans');
   if (state.editor === 'plan' && state.tab === 'plans' && !records.pending) void openPlan(state.selected);
   if (records.pending) { showRecords(); records.select('list_notification_deliveries'); }
   showReceipt();

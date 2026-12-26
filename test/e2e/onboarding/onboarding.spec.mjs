@@ -21,7 +21,7 @@ test('接入向导验证地址、准备 manifest、跳过安装、保存模型�
   await page.getByLabel('接口 URL',{exact:true}).fill('https://model.invalid/v1');await page.getByLabel('API Key',{exact:true}).fill(testPassword());await page.getByLabel('模型名',{exact:true}).fill('fixture-model');await page.getByRole('button',{name:'保存并继续',exact:true}).click();await expect(page.locator('#onboarding-panel')).toContainText('开发与跟进 bot PR · development · 内置文本');expect((await admin('/api/models')).value.models[0].api_key).toBeUndefined();
   // A blank provider name is the host; the interface stays "auto" (#1332).
   expect((await admin('/api/models')).value.models.map(m=>[m.provider_name,m.protocol.override.interface_type])).toEqual([['model.invalid',null]]);
-  await expect(page.locator('#onboarding-panel')).toContainText('项目「基本与自动化」页配置权限上限、事件来源和标签触发');
+  await expect(page.locator('#onboarding-panel')).toContainText('项目「自动化规则」页统一管理离线建议、确定性规则与脚本、事件来源、Actions 兜底与兜底 AI 分派提示词');
   // The built-in rule texts are shown as the Manager sections they are, never as .bot/ files (#935).
   await expect(page.getByText('行为指南 · guide · 内置文本',{exact:true})).toBeVisible();await expect(page.locator('#onboarding-panel')).not.toContainText('.bot/guide.md');
   await captureWizardStep(page,'wizard-rules');
@@ -29,7 +29,7 @@ test('接入向导验证地址、准备 manifest、跳过安装、保存模型�
   await expect(page.locator('#onboarding-panel')).toContainText('自动开发默认关闭，在对应项目的「基本与自动化」把权限上限设为「可开 PR」或更高');
   await captureWizardStep(page,'wizard-complete');
   const a=await account(admin);await repository(admin,a.id,'101');const rules=new RuleService(h.store);await rules.cache('101','a'.repeat(40),{'.bot/guide.md':'','.agents/skills/demo/SKILL.md':'Demo skill'});
-  await page.goto(h.admin+'/#/projects/101/workflows/rules.files');await expect(page).toHaveURL(/#\/projects\/101\/roles\?tab=manager$/);await expect(page.getByRole('table',{name:'仓库 skill',exact:true})).toContainText('.agents/skills/demo/SKILL.md');await expect(page.locator('[data-retired-rules]')).toContainText('.bot/guide.md');await expect(page.getByRole('dialog')).toHaveCount(0);
+  await page.goto(h.admin+'/#/projects/101/workflows/rules.files');await expect(page).toHaveURL(/#\/projects\/101\/roles\?tab=library$/);await expect(page.getByRole('table',{name:'仓库 skill',exact:true})).toContainText('.agents/skills/demo/SKILL.md');await expect(page.locator('[data-retired-rules]')).toContainText('.bot/guide.md');await expect(page.getByRole('dialog')).toHaveCount(0);
   // A skill is read-only here: it is changed in the repository. The console override editor is gone (#935).
   await page.locator('[data-rule-file=".agents/skills/demo/SKILL.md"]').getByRole('button',{name:'查看内容',exact:true}).click();const skill=page.locator('[data-rule-path=".agents/skills/demo/SKILL.md"]');await expect(skill).toContainText('Demo skill');
   await expect(skill.getByRole('button',{name:'添加控制台覆盖',exact:true})).toHaveCount(0);await expect(page.locator('#project-page')).not.toContainText('控制台覆盖');

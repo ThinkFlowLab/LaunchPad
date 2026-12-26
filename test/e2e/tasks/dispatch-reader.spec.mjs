@@ -22,7 +22,7 @@ async function prepared(page) {
     await add('dispatching-now', { state: 'dispatching', decision: null });
     await page.goto(h.admin + '/#/projects/101/activity');
     await page.getByLabel('用户名', { exact: true }).fill('administrator'); await page.getByLabel('密码', { exact: true }).fill(password); await page.getByRole('button', { name: '登录', exact: true }).click();
-    const reader = page.getByRole('region', { name: 'Manager 分派记录', exact: true }); await expect(reader.locator('[data-dispatch-event]')).toHaveCount(20);
+    const reader = page.getByRole('region', { name: '自动化规则与 AI 分派记录', exact: true }); await expect(reader.locator('[data-dispatch-event]')).toHaveCount(20);
     return { h, admin, add, reader };
   } catch (error) { await h.stop(); throw error; }
 }
@@ -72,7 +72,7 @@ test('a newer arrival cannot duplicate an older cursor page; a failed read keeps
     await page.unroute('**/api/repositories/101/dispatch?*'); await reader.getByRole('button', { name: '重新读取分派', exact: true }).click();
     await expect(reader.locator('[data-dispatch-event="new-arrival"]')).toBeVisible();
     await page.route('**/api/repositories/101/dispatch?*', route => route.fulfill({ status: 503, contentType: 'application/json', body: '{"error":"fixture_unavailable"}' }));
-    await page.reload(); const again = page.getByRole('region', { name: 'Manager 分派记录', exact: true }); await expect(again).toContainText('读取失败，分派状态未知');
+    await page.reload(); const again = page.getByRole('region', { name: '自动化规则与 AI 分派记录', exact: true }); await expect(again).toContainText('读取失败，分派状态未知');
     await page.unroute('**/api/repositories/101/dispatch?*'); await again.getByRole('button', { name: '重新读取分派', exact: true }).click(); await expect(again.locator('[data-dispatch-event]')).toHaveCount(20);
   } finally { await h.stop(); }
 });
@@ -113,7 +113,7 @@ test('a late detail for one project cannot appear in another project', async ({ 
     const gate = new Promise(resolve => release = resolve);
     await page.route('**/api/repositories/101/dispatch/failed', async route => { await gate; await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(old) }); });
     await reader.locator('[data-dispatch-event="failed"]').getByRole('button', { name: '查看分派详情', exact: true }).click();
-    await page.goto(h.admin + '/#/projects/102/activity'); await expect(page.getByRole('region', { name: 'Manager 分派记录', exact: true })).toContainText('当前筛选没有分派记录'); release();
+    await page.goto(h.admin + '/#/projects/102/activity'); await expect(page.getByRole('region', { name: '自动化规则与 AI 分派记录', exact: true })).toContainText('当前筛选没有分派记录'); release();
     await expect(page.locator('dialog.dispatch-detail')).toHaveCount(1); await expect(detail(page)).toBeHidden(); await expect(page.locator('#project-page')).not.toContainText('Visible event failed');
   } finally { release?.(); await h.stop(); }
 });
@@ -210,7 +210,7 @@ test.describe('dispatch-answer-round', () => {
       await page.setViewportSize({ width: 1440, height: 900 });
       await page.goto(h.admin + '/#/projects/101/activity');
       await page.getByLabel('用户名', { exact: true }).fill('administrator'); await page.getByLabel('密码', { exact: true }).fill(password); await page.getByRole('button', { name: '登录', exact: true }).click();
-      const reader = page.getByRole('region', { name: 'Manager 分派记录', exact: true });
+      const reader = page.getByRole('region', { name: '自动化规则与 AI 分派记录', exact: true });
       await expect(reader.locator('[data-dispatch-event]')).toHaveCount(2);
       await expect(reader.locator('[data-dispatch-event="stopped"]')).toContainText('开发停下');
       const detail = page.getByRole('dialog', { name: '分派详情', exact: true });
@@ -251,7 +251,7 @@ test.describe('dispatch-refusals', () => {
       await page.setViewportSize({ width: 1440, height: 900 });
       await page.goto(h.admin + '/#/projects/101/activity');
       await page.getByLabel('用户名', { exact: true }).fill('administrator'); await page.getByLabel('密码', { exact: true }).fill(password); await page.getByRole('button', { name: '登录', exact: true }).click();
-      const reader = page.getByRole('region', { name: 'Manager 分派记录', exact: true });
+      const reader = page.getByRole('region', { name: '自动化规则与 AI 分派记录', exact: true });
       await expect(reader.locator('[data-dispatch-event]')).toHaveCount(2);
       const refused = reader.locator('[data-dispatch-event="refused"]'), filtered = reader.locator('[data-dispatch-event="filtered"]');
       await expect(refused).toContainText('控制面拒绝 1 次：这个 Issue 已有未结束的开发任务（running）。');
@@ -262,7 +262,7 @@ test.describe('dispatch-refusals', () => {
       await expect(reader.locator('[data-dispatch-event]')).toHaveCount(1); await expect(reader.locator('[data-dispatch-event="filtered"]')).toBeVisible();
       const detail = page.getByRole('dialog', { name: '分派详情', exact: true });
       await reader.locator('[data-dispatch-event="filtered"]').getByRole('button', { name: '查看分派详情', exact: true }).click();
-      await expect(detail).toContainText('控制面过滤（没有交给 Manager）'); await expect(detail).toContainText('外人的评论');
+      await expect(detail).toContainText('控制面过滤（未交给 AI 分派）'); await expect(detail).toContainText('外人的评论');
       // Nothing was decided for it: the detail shows the reason code and when it was recorded, not a decision time or attempts.
       await expect(detail).toContainText('outsider_comment'); await expect(detail).toContainText('记录时间');
       await expect(detail).not.toContainText('决定时间'); await expect(detail).not.toContainText('当前轮尝试次数');

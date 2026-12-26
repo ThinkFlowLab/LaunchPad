@@ -926,15 +926,11 @@ export class ManagementService {
           });
           const after=saved;
           const hasPromptChange=args.prompt!==undefined||args.content!==undefined;
-          const hasRulesChange=args.standing_rules!==undefined;
-          const hasEventsChange=args.events!==undefined;
-          const managerConfigUrl=hasPromptChange||hasRulesChange||!hasEventsChange
-            ? '#/projects/'+target.project_id+'/roles?tab=manager'
-            : '#/projects/'+target.project_id+'/basic';
+          const managerConfigUrl='#/projects/'+target.project_id+'/automation';
           result={saved:true,effective:true,source:'console',manager_revision:saved.revision,effect:'future_tasks',diff:{before:{revision:before.revision,prompt:before.content},after:{revision:saved.revision,prompt:after.content}},
             ...(hasPromptChange?{rollback:{operation:'manager.update',target:{project_id:target.project_id},arguments:{prompt:before.content},expected_revision:await this.revision(target)}}:{}),
             configuration_url:managerConfigUrl,
-            notice:'Manager 配置已保存为第 '+saved.revision+' 版，只影响之后的分派和新建任务；已有 run 保留原配置。'};
+            notice:'自动化规则与 AI 分派配置已保存为第 '+saved.revision+' 版，只影响之后的分派和新建任务；已有 run 保留原配置。'};
         }else if(operation==='skill.save'){
           const hasId=typeof args.id==='string'&&args.id.length>0,hasSlug=typeof args.slug==='string'&&args.slug.length>0;
           if((hasId&&hasSlug)||(!hasId&&!hasSlug))fail(400,'invalid_management_arguments');

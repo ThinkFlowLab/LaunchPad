@@ -68,13 +68,14 @@ async function renderProject(route) {
   if (current.focusAnchor) { const anchor = current.focusAnchor; current.focusAnchor = null;
     const scroll = () => page.querySelector(`[data-overview-anchor="${CSS.escape(anchor)}"]`)?.scrollIntoView({ block: 'start' });
     if (section === 'roles') current.managerAnchor = scroll;
+    else if (section === 'automation') current.automationAnchor = scroll;
     else if (section === 'basic' && anchor === 'project-events') current.eventsAnchor = scroll;
     else scroll(); }
   // Opening a rule file from the overview, or saving one, brings its card into view.
   if (current.focusRule) { page.querySelector(`[data-rule-path="${CSS.escape(current.focusRule)}"]`)?.scrollIntoView({ block: 'start' }); current.focusRule = null; }
   const activeTab = projectQueryParams().get('tab') || '';
   if ((section === 'machine' && !['secrets', 'ssh'].includes(activeTab)) || section === 'activity') refreshProjectStatus(token);
-  if (section === 'basic' && current.policy.actions_failures_enabled) projectTimer = setTimeout(() => refreshActionsFailureStatus(token), 5000);
+  if ((section === 'basic' || section === 'automation') && current.policy.actions_failures_enabled) projectTimer = setTimeout(() => refreshActionsFailureStatus(token), 5000);
 }
 // The address of an installed repository nobody has started yet (a bookmark, or a link from elsewhere): it has no project
 // page until it is started, so a super administrator gets that explanation and the 启动 action instead of a bare 404.
@@ -138,7 +139,7 @@ async function loadProject(id,section=current.section) {
   const availableAccounts = Array.isArray(repo.available_accounts)
     ? repo.available_accounts
     : (Array.isArray(installedRow?.available_accounts) ? installedRow.available_accounts : []);
-  Object.assign(target, { external, repository: repo.repository, account: repo.account || null, availableAccounts, canConfigure: repo.can_configure, canRelease: repo.can_release, policy: repo.policy, actionsFailures: repo.actions_failures, actionsFailuresSeenAt: new Date().toISOString(), actionsFailuresRead: null, actionsFailuresDelay: 0, concurrencyDefault: repo.task_concurrency_default, environment, environmentReadError:'', installed: installedRow, rules:rules?.rules,
+  Object.assign(target, { external, repository: repo.repository, account: repo.account || null, availableAccounts, canConfigure: repo.can_configure, canManageSchedules: repo.can_manage_schedules, actorWriteTier: repo.actor_write_tier || null, canRelease: repo.can_release, policy: repo.policy, actionsFailures: repo.actions_failures, actionsFailuresSeenAt: new Date().toISOString(), actionsFailuresRead: null, actionsFailuresDelay: 0, concurrencyDefault: repo.task_concurrency_default, environment, environmentReadError:'', installed: installedRow, rules:rules?.rules,
     models:(models?.models||[]).filter(model=>model.repository_id===null||model.repository_id===id) });
 }
 async function reloadProject() {
@@ -244,7 +245,7 @@ function projectBody(section) {
   if (current.flash) { const flash = element('p', current.flash, 'view-success flash'); flash.setAttribute('role', 'status'); content.append(flash); current.flash = null; }
   if (!section) content.append(pageNotFoundState(current.id));
   else if (section === 'ai') content.append(projectAiPage());
-  else content.append(...({ overview: workspaceOverview, basic: basicSection, machine: machineSection, model: modelsSection, release: releaseSection, schedules: schedulesSection, knowledge: knowledgeSection, roles: rolesSection, members: membersSection, integrations: integrationsSection, activity: activitySection, 'board-editor': boardEditorSection }[section])());
+  else content.append(...({ overview: workspaceOverview, basic: basicSection, automation: automationSection, machine: machineSection, model: modelsSection, release: releaseSection, schedules: schedulesSection, knowledge: knowledgeSection, roles: rolesSection, members: membersSection, integrations: integrationsSection, activity: activitySection, 'board-editor': boardEditorSection }[section])());
   body.append(content); return body;
 }
 const patchPolicy = changes => Object.keys(changes).length ? api(`/api/repositories/${current.id}/policy`, 'PATCH', changes) : Promise.resolve();

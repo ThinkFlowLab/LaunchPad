@@ -11,6 +11,7 @@ const projectSections = [
   ['knowledge', '项目知识'],
   ['activity', '运行状态'],
   ['basic', '基本与自动化'],
+  ['automation', '自动化规则'],
   ['roles', '角色与工作流'],
   ['model', '模型'],
   ['machine', '运行环境'],
@@ -19,12 +20,13 @@ const projectSections = [
   ['integrations', '接入与对外'],
   ['board-editor', '公开看板编辑器'],
 ];
-// Six role-uniform project settings categories organized purely by business domain (role configuration is entered from AI 团队 → 角色池).
+// Seven role-uniform project settings categories organized purely by business domain (role configuration is entered from AI 团队 → 角色池).
 const projectSettingsSections = [
-  ['basic', '基本与自动化', '项目概况、权限上限、自动合并、分支标签、事件来源与危险操作'],
+  ['basic', '基本与自动化', '项目概况、权限上限、自动合并、分支标签与危险操作'],
+  ['automation', '自动化规则', '0 LLM 离线建议、统一确定性规则与脚本、事件来源、Actions 兜底与 AI 分派提示词'],
   ['model', '模型', '项目默认模型、项目专属模型、共享模型与 CLI 本地配置'],
   ['machine', '运行环境', '虚拟电脑、资源与节点、预编译构建、工具卷、环境密钥与 SSH 主机'],
-  ['schedules', '定时与通知', '项目定时任务与事件通知'],
+  ['schedules', '定时与通知', '项目定时任务与飞书通知订阅'],
   ['members', '成员与权限', '项目成员授权来源与本地项目管理员分配'],
   ['integrations', '接入与对外', 'GitHub 处理账号、公开看板与外部执行端'],
 ];
@@ -89,7 +91,19 @@ function normalizeProjectHash(hash = location.hash) {
     return { hash: `#/projects/${id}/overview` };
   }
   if (section === 'notes') return { hash: `#/projects/${id}/knowledge` + (query ? '?' + query : '') };
-  if (section === 'triggers') return { hash: `#/projects/${id}/basic`, focus: 'project-events' };
+  if (section === 'triggers') return { hash: `#/projects/${id}/automation`, focus: 'automation-event-intake' };
+  if (section === 'basic') {
+    const tab = params.get('tab') || '';
+    const focus = params.get('focus') || '';
+    if (tab === 'events' || focus === 'project-events' || focus === 'events') {
+      return { hash: `#/projects/${id}/automation`, focus: 'automation-event-intake' };
+    }
+  }
+  if (section === 'schedules') {
+    const tab = params.get('tab') || '';
+    if (tab === 'events') return { hash: `#/projects/${id}/automation`, focus: 'automation-rules-table' };
+    if (tab === 'guard') return { hash: `#/projects/${id}/automation`, focus: 'actions-schedule-guard' };
+  }
   if (section === 'secrets') return { hash: `#/projects/${id}/machine?tab=secrets` };
   if (section === 'board') return { hash: `#/projects/${id}/integrations?tab=board` };
   if (section === 'external') {
@@ -116,15 +130,19 @@ function normalizeProjectHash(hash = location.hash) {
       return { hash: `#/projects/${id}/integrations?` + next.toString() };
     }
   }
-  if (section === 'workflows') return { hash: `#/projects/${id}/roles?tab=manager`, focus: 'manager-prompt' };
-  if (section === 'rules') return { hash: `#/projects/${id}/roles?tab=manager`, focus: 'rule-sources' };
+  if (section === 'workflows') {
+    if (item === 'rules.files') return { hash: `#/projects/${id}/roles?tab=library`, focus: 'rule-sources' };
+    return { hash: `#/projects/${id}/automation`, focus: 'automation-dispatch-prompt' };
+  }
+  if (section === 'rules') return { hash: `#/projects/${id}/roles?tab=library`, focus: 'rule-sources' };
   if (['tasks', 'review', 'development'].includes(section)) return { hash: `#/projects/${id}/roles` };
   if (section === 'roles') {
     const hasDispatchQuery = ['dispatch', 'dispatch_state', 'dispatch_decision', 'dispatch_type', 'dispatch_from', 'dispatch_until'].some(k => params.has(k));
     if (hasDispatchQuery) return { hash: `#/projects/${id}/activity` + (query ? '?' + query : '') };
     const view = params.get('view');
+    const tab = params.get('tab');
     if (!item && (view === 'skills' || view === 'library')) return { hash: `#/projects/${id}/roles?tab=library` };
-    if (!item && view === 'manager') return { hash: `#/projects/${id}/roles?tab=manager` };
+    if (!item && (view === 'manager' || tab === 'manager')) return { hash: `#/projects/${id}/automation`, focus: 'automation-dispatch-prompt' };
   }
   return null;
 }

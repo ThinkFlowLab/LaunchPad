@@ -8,6 +8,7 @@ import { autoMergePolicy } from '../github/merge-policy.js';
 import { DISPATCH_DECIDED_RETENTION_DAYS } from '../dispatch/retention.js';
 import { retentionSettings, trajectoryDays } from '../storage/retention.js';
 import {
+  evaluateDoubleCapPermissions,
   formatPermissionGrantDisplay,
   permissionGrantFromWrites,
   validateGithubPermissionGrant,
@@ -268,7 +269,11 @@ function activeRuleCoversPattern(
 
 export function projectRuleSuggestionRow(
   row: Row,
-  policyContext?: { ceiling?: ReturnType<typeof projectCeiling>; autoMergePolicy?: ReturnType<typeof autoMergePolicy> },
+  policyContext?: {
+    ceiling?: ReturnType<typeof projectCeiling>;
+    autoMergePolicy?: ReturnType<typeof autoMergePolicy>;
+    actorTier?: WriteTier | null;
+  },
 ): AutomationRuleSuggestionView {
   const pattern = parseJson(row.pattern_json, {}) as EventTriggerFilters;
   const suggestedWrites = parseJson(row.suggested_writes_json, []) as string[];
@@ -284,6 +289,9 @@ export function projectRuleSuggestionRow(
     ceiling: policyContext?.ceiling,
     autoMergePolicy: policyContext?.autoMergePolicy,
   });
+  const doubleCap = policyContext?.ceiling && policyContext?.actorTier
+    ? evaluateDoubleCapPermissions(policyContext.ceiling, policyContext.actorTier, suggestedPermissions)
+    : undefined;
 
   return {
     id: String(row.id),
@@ -297,6 +305,7 @@ export function projectRuleSuggestionRow(
     suggested_writes: Array.isArray(suggestedWrites) ? suggestedWrites : [],
     suggested_permissions: suggestedPermissions,
     permission_display: permissionDisplay,
+    ...(doubleCap ? { double_cap: doubleCap } : {}),
     candidate_rule: candidateRule,
     window_days: windowDays,
     configured_retention_days: row.configured_retention_days != null ? Number(row.configured_retention_days) : null,
@@ -648,6 +657,7 @@ export async function listRuleSuggestions(
     offset?: number;
     limit?: number;
     nowMs?: number;
+    actorTier?: WriteTier | null;
   } = {},
 ): Promise<{
   suggestions: AutomationRuleSuggestionView[];
@@ -656,6 +666,8 @@ export async function listRuleSuggestions(
   pending_count: number;
   window_days: number;
   configured_retention_days: number | null;
+  project_capability_ceiling: string;
+  actor_write_tier: WriteTier | null;
   mining_summary?: MineRuleSuggestionsResult;
 }> {
   let miningSummary: MineRuleSuggestionsResult | undefined;
@@ -688,9 +700,11 @@ export async function listRuleSuggestions(
          AND status = 'pending'
     `,
   ]);
+  const ceiling = projectCeiling(store, projectId, policy);
   const policyContext = {
-    ceiling: projectCeiling(store, projectId, policy),
+    ceiling,
     autoMergePolicy: autoMergePolicy(store, projectId, policy ?? {}),
+    actorTier: options.actorTier ?? null,
   };
   const total = rows.length;
   const page = rows.slice(offset, offset + limit).map(r => projectRuleSuggestionRow(r, policyContext));
@@ -707,6 +721,8 @@ export async function listRuleSuggestions(
     pending_count: Number(pendingRow?.count ?? 0),
     window_days: windowDays,
     configured_retention_days: configuredRetentionDays,
+    project_capability_ceiling: ceiling,
+    actor_write_tier: options.actorTier ?? null,
     ...(miningSummary ? { mining_summary: miningSummary } : {}),
   };
 }
@@ -715,11 +731,13 @@ export async function getRuleSuggestion(
   store: Store,
   projectId: string,
   suggestionId: string,
+  options: { actorTier?: WriteTier | null } = {},
 ): Promise<{
   suggestion: AutomationRuleSuggestionView;
   adoptable: boolean;
   stale_reason: string | null;
   project_capability_ceiling: string;
+  actor_write_tier: WriteTier | null;
 }> {
   const [row] = await store.pg.sql`
     SELECT *
@@ -738,6 +756,7 @@ export async function getRuleSuggestion(
   const view = projectRuleSuggestionRow(row, {
     ceiling,
     autoMergePolicy: autoMergePolicy(store, projectId, policy ?? {}),
+    actorTier: options.actorTier ?? null,
   });
   let staleReason: string | null = null;
   if (view.status !== 'pending') {
@@ -749,11 +768,13 @@ export async function getRuleSuggestion(
   } else if (String(row.config_snapshot_hash) !== currentHash) {
     staleReason = '项目规则或策略在生成此建议后已变更，请刷新建议后再评估采纳。';
   }
+  const doubleCapBlocked = view.double_cap ? !view.double_cap.allowed : false;
   return {
     suggestion: view,
-    adoptable: staleReason === null,
-    stale_reason: staleReason,
+    adoptable: staleReason === null && !doubleCapBlocked,
+    stale_reason: staleReason ?? view.double_cap?.reason_zh ?? null,
     project_capability_ceiling: ceiling,
+    actor_write_tier: options.actorTier ?? null,
   };
 }
 

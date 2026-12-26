@@ -404,3 +404,50 @@ export function resolveDispatchTaskTypePermissions(input: {
 export function capWriteTier(a: WriteTier, b: WriteTier): WriteTier {
   return lowestTier([a, b]);
 }
+
+export interface DoubleCapEvaluation {
+  allowed: boolean;
+  required_tier: Ceiling;
+  required_tier_title: string;
+  project_ceiling: Ceiling;
+  project_ceiling_title: string;
+  actor_tier: WriteTier;
+  actor_tier_title: string;
+  exceeded_project_ceiling: boolean;
+  exceeded_actor_tier: boolean;
+  reason_zh: string | null;
+}
+
+/**
+ * Evaluates the double-cap creation boundary (`grant <= projectCeiling` AND `grant <= actorTier`)
+ * without throwing, so console cards, management assistant, and Feishu assistant render identical
+ * disable states and explanations as server-side enforcement.
+ */
+export function evaluateDoubleCapPermissions(
+  projectCeilingLevel: Ceiling,
+  actorTier: WriteTier,
+  grant: GithubPermissionGrant,
+): DoubleCapEvaluation {
+  const needed = permissionGrantRequiredCeiling(grant);
+  const exceededProject = !covers(projectCeilingLevel, needed);
+  const exceededActor = !covers(actorTier, needed);
+  const reasons: string[] = [];
+  if (exceededProject) {
+    reasons.push(`所需档位「${ceilingTitles[needed]}」（${needed}）超出项目权限上限「${ceilingTitles[projectCeilingLevel]}」（${projectCeilingLevel}）`);
+  }
+  if (exceededActor) {
+    reasons.push(`所需档位「${ceilingTitles[needed]}」（${needed}）超出当前操作人/群绑定的 GitHub 写档位「${ceilingTitles[actorTier]}」（${actorTier}）`);
+  }
+  return {
+    allowed: !exceededProject && !exceededActor,
+    required_tier: needed,
+    required_tier_title: ceilingTitles[needed],
+    project_ceiling: projectCeilingLevel,
+    project_ceiling_title: ceilingTitles[projectCeilingLevel],
+    actor_tier: actorTier,
+    actor_tier_title: ceilingTitles[actorTier],
+    exceeded_project_ceiling: exceededProject,
+    exceeded_actor_tier: exceededActor,
+    reason_zh: reasons.length ? reasons.join('；') + '。' : null,
+  };
+}

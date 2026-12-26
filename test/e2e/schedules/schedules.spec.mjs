@@ -211,7 +211,7 @@ test('schedule tabs, compact lists and the keyboard-accessible editor fit six wi
  try{
   await login(page,f);
   const tabs=page.getByRole('navigation',{name:'定时与通知分类'});
-  await expect(tabs.getByRole('button')).toHaveText(['定时任务','飞书通知','事件触发','Actions 兜底']);
+  await expect(tabs.getByRole('button')).toHaveText(['定时任务','飞书通知']);
   for(const width of [320,390,768,1024,1440,1920]){
    await page.setViewportSize({width,height:1000});
    await expect(page.getByRole('region',{name:'项目定时任务列表'})).toBeVisible();
@@ -644,11 +644,14 @@ test('actions schedule guard panel renders preflight, workflows, recommendations
     }
 
     await page.setViewportSize({ width: 1440, height: 1100 });
-    await login(page, f); await scheduleButton(page, '事件触发').click();
+    await login(page, f);
+    // Legacy schedules?tab=events redirects cleanly to the unified 自动化规则 page.
+    await page.goto(f.h.admin + '/#/projects/101/schedules?tab=events');
+    await expect(page).toHaveURL(/#\/projects\/101\/automation$/);
 
     const triggersSection = page.getByTestId('event-triggers-section');
     await expect(triggersSection.getByTestId('event-trigger-preflight-warning')).toContainText('未订阅 workflow_job');
-    await triggersSection.getByRole('button', { name: '新建事件触发器', exact: true }).click();
+    await triggersSection.getByTestId('automation-new-rule-btn').click();
     const triggerForm = triggersSection.getByTestId('event-trigger-form');
     await expect(triggerForm.getByTestId('event-trigger-form-webhook-warning')).toBeHidden();
     await triggerForm.locator('select').first().selectOption('workflow_job');
@@ -677,8 +680,8 @@ test('actions schedule guard panel renders preflight, workflows, recommendations
     await triggerForm.getByRole('button', { name: '取消', exact: true }).click();
 
     await scheduleButton(page,'放弃修改').click();
-    await scheduleButton(page,'Actions 兜底').click();
     const section = page.getByTestId('actions-schedule-guard-section');
+    await section.scrollIntoViewIfNeeded();
     await expect(section).toBeVisible();
     await expect(section).toContainText('前置就绪');
     await scheduleButton(section,'前置体检').click();

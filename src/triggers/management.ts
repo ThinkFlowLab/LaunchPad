@@ -1,8 +1,10 @@
 import type { Store } from '../storage/database.js';
 import { authorize, type ActorContext } from '../identity/authorization.js';
 import { fail, type Json } from '../core/security.js';
-import type { WriteTier } from '../projects/ceiling.js';
+import { projectCeiling, type WriteTier } from '../projects/ceiling.js';
+import { readPolicy } from '../projects/repo/configuration.js';
 import { isDispatchAutomationEvent } from './builtin-rules.js';
+import { resolveEventTriggerActorTier } from './service.js';
 import {
   listAutomationRules,
   listAutomationRuns,
@@ -70,17 +72,35 @@ export async function runUnifiedAutomationManagementQuery(
     return { revision: projectRevision, ...preview } as Json;
   }
 
+  const hasCapability = (cap: string) => {
+    try { authorize(actor, cap, { project_id: projectId }); return true; } catch { return false; }
+  };
+  const safeActorTier = async (): Promise<WriteTier> => {
+    try { return await resolveEventTriggerActorTier(store, actor, projectId); } catch { return 'read'; }
+  };
+
   if (operation === 'list_automation_rules') {
-    const listed = await listAutomationRules(store, projectId, {
-      eventType: typeof args.event_type === 'string' && args.event_type.trim() ? args.event_type.trim() : undefined,
-      ruleOrigin: typeof args.rule_origin === 'string' && args.rule_origin.trim() ? args.rule_origin.trim() : undefined,
-      actionMode: typeof args.action_mode === 'string' && args.action_mode.trim() ? args.action_mode.trim() : undefined,
-      state: typeof args.status === 'string' && args.status.trim() ? args.status.trim() : undefined,
-      includeDeleted: args.include_deleted === true,
-      offset: typeof args.offset === 'number' ? args.offset : 0,
-      limit: typeof args.limit === 'number' ? args.limit : 100,
-    });
-    return { revision: projectRevision, ...listed } as unknown as Json;
+    const [listed, policy, actorTier] = await Promise.all([
+      listAutomationRules(store, projectId, {
+        eventType: typeof args.event_type === 'string' && args.event_type.trim() ? args.event_type.trim() : undefined,
+        ruleOrigin: typeof args.rule_origin === 'string' && args.rule_origin.trim() ? args.rule_origin.trim() : undefined,
+        actionMode: typeof args.action_mode === 'string' && args.action_mode.trim() ? args.action_mode.trim() : undefined,
+        state: typeof args.status === 'string' && args.status.trim() ? args.status.trim() : undefined,
+        includeDeleted: args.include_deleted === true,
+        offset: typeof args.offset === 'number' ? args.offset : 0,
+        limit: typeof args.limit === 'number' ? args.limit : 100,
+      }),
+      readPolicy(store, projectId),
+      safeActorTier(),
+    ]);
+    return {
+      revision: projectRevision,
+      ...listed,
+      project_capability_ceiling: projectCeiling(store, projectId, policy),
+      actor_write_tier: actorTier,
+      can_write_config: hasCapability('config.write'),
+      can_manage_schedules: hasCapability('schedules.manage'),
+    } as unknown as Json;
   }
 
   if (operation === 'list_automation_runs') {
@@ -103,14 +123,21 @@ export async function runUnifiedAutomationManagementQuery(
   }
 
   if (operation === 'list_rule_suggestions') {
+    const actorTier = await safeActorTier();
     const listed = await listRuleSuggestions(store, projectId, {
       status: typeof args.status === 'string' && args.status.trim() ? args.status.trim() : 'pending',
       eventType: typeof args.event_type === 'string' && args.event_type.trim() ? args.event_type.trim() : undefined,
       refresh: args.refresh === true,
       offset: typeof args.offset === 'number' ? args.offset : 0,
       limit: typeof args.limit === 'number' ? args.limit : 30,
+      actorTier,
     });
-    return { revision: projectRevision, ...listed } as unknown as Json;
+    return {
+      revision: projectRevision,
+      ...listed,
+      can_write_config: hasCapability('config.write'),
+      can_manage_schedules: hasCapability('schedules.manage'),
+    } as unknown as Json;
   }
 
   if (operation === 'get_rule_suggestion') {
@@ -120,8 +147,14 @@ export async function runUnifiedAutomationManagementQuery(
         ? args.suggestion_id.trim()
         : '';
     if (!id) return fail(400, 'invalid_management_arguments', 'id');
-    const detail = await getRuleSuggestion(store, projectId, id);
-    return { revision: projectRevision, ...detail } as unknown as Json;
+    const actorTier = await safeActorTier();
+    const detail = await getRuleSuggestion(store, projectId, id, { actorTier });
+    return {
+      revision: projectRevision,
+      ...detail,
+      can_write_config: hasCapability('config.write'),
+      can_manage_schedules: hasCapability('schedules.manage'),
+    } as unknown as Json;
   }
 
   return fail(400, 'unsupported_management_query');
