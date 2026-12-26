@@ -90,6 +90,8 @@ flowchart LR
 
 ## 4. 项目知识自由文件与版本引擎（`src/memory/`、`manager/file-tree.mjs`）
 
+> 基于本节持久化 `project-notes` 卷构建的能力级功能地图、动态单源（`ref:` vs `managed:`）与全流程活认知架构，见独立设计文档 [功能地图与项目活认知架构设计](feature-map-and-cognition.md)。
+
 - **单源物理存储与共享组权限契约**：每个仓库独立的持久笔记卷挂在项目电脑 `/workspace/project-notes`（`../notes/`），是项目共享长期知识的唯一事实源；旧记忆和版本导入 PostgreSQL 后保持归档（历史 `project_memories` 活跃非仓库文档条目经 `src/memory/migration.ts` 安全、幂等迁出到 `../notes/migrated-memories/*.md`，绝不覆盖已有同名文件；`authority="repository"` 仓库文档保留在仓库内；`traceSource` 仅在旧表存在时按项目权限只读回放历史引用）。由 `manager` 直接提供文件操作，项目电脑未启动或重置代次时仍完整可用。`manager`（`0:10001`，`cap_drop: [ALL]` 无 `CAP_DAC_OVERRIDE`）与项目电脑（`10001:10001`）通过共享组 `10001` 协作：
   - `runner/workspace.mjs` 对经任务软链（如 `/workspace/tasks/<ws>/notes/...`）或绝对路径落入知识卷的读写统一解析软链后路由至 `Notes` 协议（`0o660` 原子写入 + 历史/目录索引），禁止 `outsideRepo` 绕过以 `0o600` 裸写知识卷；
   - `runner/note-path.mjs` 与 `manager/file-tree.mjs` 在知识卷创建目录后显式 `chmod 0o770`（抵消 `manager` 的 `umask 0077`），并在属主访问时自愈缺失的组读写位；
@@ -106,7 +108,7 @@ flowchart LR
 
 ## 5. 全平台夜间自动记忆整理引擎（`src/memory/consolidation-*.ts`）
 
-控制面内置纯后台记忆整理引擎（`MemoryConsolidationService`），以独立系统提示词（`docs/prompts/memory-consolidation.md`）统一维护三类长期记忆轨，**不进入用户定时任务，也不产生任何飞书外发消息或 GitHub 写操作**：
+控制面内置纯后台记忆整理引擎（`MemoryConsolidationService`），以独立系统提示词（`docs/prompts/memory-consolidation.md`）统一维护三类长期记忆轨（其中项目轨负责活认知账本与过时 `managed:` 节点的定期去重清旧，协作闭环见 [功能地图与项目活认知架构设计](feature-map-and-cognition.md)），**不进入用户定时任务，也不产生任何飞书外发消息或 GitHub 写操作**：
 
 - **外部结论强核验红线（`docs/prompts/memory-consolidation.md`、`src/memory/consolidation-tools.ts`）**：
   - 凡向长期记忆写入或保留涉及“人工审阅接受/拒绝某方案、维护者偏好、可豁免或降级仓库规则/门禁”等规范性结论，必须先通过历史任务、任务记录/轨迹、分派线程/事件或原始会话账本核对真实人工原文，并在笔记中保留精确 `YYYY-MM-DD` 日期、PR/Issue 编号（或会话消息标识）及记录引用；

@@ -20,6 +20,7 @@
 | 助手与渠道 | [统一管理服务、服务角色与飞书渠道架构](assistants-and-channels.md) | `ManagementService` 闭集查询/命令与回执、服务角色体系、飞书长连接/HTTP 适配器、本地消息账本、回合消息并入与 Outbox 投递。 |
 | 调度与事件 | [持久化调度与事件通知引擎](schedules-and-events.md) | 持久化 Schedule/Occurrence 租约与 `ControlledTrigger` 契约、事件 Outbox、聚合与静默窗口、多级预算与发送重试。 |
 | 存储与知识 | [存储架构、轨迹文件、工作区与项目知识引擎](storage-and-knowledge.md) | PostgreSQL + JSONL 哈希链轨迹 + Blob 架构、工具结果卷、autovacuum 空间回收与按天清理、剩余空间保护、共享 Git Worktree 工作区、项目知识自由文件与版本历史。 |
+| 功能地图与活认知 | [功能地图与项目活认知架构设计](feature-map-and-cognition.md) | 零侵入项目知识托管、动态单源（`ref:` vs `managed:`）与能力级 20–60 节点模型、通用薄底座 + 正交内置 Skill 全流程读写闭环、5 层防过期清旧与防把历史 Bug 固化成真功能（真值状态机）、多通道权限隔离及阶段 1/2 演进边界。 |
 | 前端与 API | [控制台前端架构与管理 API 总览](console-and-api.md) | 控制台壳层与路由架构、单源设计令牌与安全 Markdown/Mermaid 渲染、管理 API 鉴权与主要端点总览。 |
 | 外部与看板 | [外部执行端凭据代理与公开看板托管](external-and-public-board.md) | 非对称 JWT / OIDC 凭据 Broker、受控内网转发与事件轮询、公开看板增量采集与静态托管。 |
 | 外部 Agent API | [外部 Agent API、个人令牌与可分发 Skill 设计](agent-api-and-tokens.md) | 个人 Agent 令牌（`bpat_...`）实时权限收敛、精选工具注册表、Web API + MCP Streamable HTTP、个人事件订阅/48h 通知中心/WebSocket & SSE 实时推送与可安装 Skill 托管。 |
