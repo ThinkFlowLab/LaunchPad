@@ -4,7 +4,10 @@ import { randomBytes } from 'node:crypto';
 import { openStore, seed } from '../../../fixtures/store.mjs';
 import { TaskRecords } from '../../../../dist/tasks/service.js';
 import { runRole } from '../../../../dist/roles/run.js';
-import { registerRoleHarness } from '../../../../dist/roles/harness.js';
+import { admitRun, allocateLease, appendRunEvent, buildRunContext, contractRevision, recordCheckpoint, sourceRef as runSourceRef, UnsupportedCapabilityError, updateRun } from '../../../../dist/roles/role-run.js';
+import { registerRoleHarness, roleHarness } from '../../../../dist/roles/harness.js';
+import { resolveRole } from '../../../../dist/roles/definition.js';
+import { beginRun, endRun } from '../../../../dist/tasks/trace.js';
 import { Redactor } from '../../../../dist/agent/common.js';
 import { isAttemptFailure } from '../../../../dist/agent/failures.js';
 import { copyGet } from '../../../fixtures/identity-copies.mjs';
@@ -137,4 +140,117 @@ test('上限只在已配置的角色上生效，未配置的角色与删除后�
   await f.waitRunning('reviewer', 1);
   f.settle();
   await Promise.all([first, observer]);
+});
+
+test('admitRun 校验 evaluator 的 fresh_context：合法 maintenance_paused 续跑放行，跨角色/变更候选/伪造会话一律拒绝', async t => {
+  const f = await fixture(t, { count: 1 });
+  const s = f.s, task = f.tasks[0];
+  const candidate = await f.records.submit(task.id, [{ kind: 'report', reference: 'r.md', version: 'v1', content: { summary: 'c1' } }], [], { summary: 'c1' });
+  const pi = roleHarness('pi');
+  const resolvedQa = await resolveRole(s, 'r', 'qa', 'task.request');
+  const resolvedDev = await resolveRole(s, 'r', 'dev', 'task.request');
+  await seed(s, "INSERT INTO role_instances(id,task_id,role,definition,harness,updated_at,snapshot_id,config_revision,role_revision,harness_state) VALUES('qa-inst',?,'qa','{}','pi','now',?,0,1,'{}')", task.id, resolvedQa.id);
+  await seed(s, "INSERT INTO role_instances(id,task_id,role,definition,harness,updated_at,snapshot_id,config_revision,role_revision,harness_state) VALUES('dev-inst',?,'dev','{}','pi','now',?,0,1,'{}')", task.id, resolvedDev.id);
+  const qaInstance = copyGet(s, "SELECT * FROM role_instances WHERE id='qa-inst'");
+  const devInstance = copyGet(s, "SELECT * FROM role_instances WHERE id='dev-inst'");
+  const scope = `entry:${qaInstance.id}:1:${candidate.id.slice(0, 16)}`;
+  const initialRevision = await contractRevision(s, task.id);
+  const sourceRef = await runSourceRef(s, task);
+  const candidateRef = { kind: 'artifact', ref: 'candidate:' + candidate.id, revision: 'revision:' + initialRevision, content_hash: 'a'.repeat(64) };
+  const baseAdmissionInput = {
+    task,
+    role: 'qa',
+    kind: 'evaluator',
+    harness: { id: pi.id, version: pi.version, capabilities: pi.capabilities },
+    environment: { id: 'evaluation-checkout' },
+    candidate: { ref: candidateRef, evidence: null },
+    source_ref: sourceRef,
+    validated: true,
+    snapshot_id: resolvedQa.id,
+  };
+
+  // 1. Non-fresh evaluator without paused_resume is always refused.
+  await assert.rejects(
+    admitRun(s, { ...baseAdmissionInput, fresh: false }),
+    error => error instanceof UnsupportedCapabilityError && error.observation.missing.includes('fresh_context') && error.observation.provided.fresh_context.basis === 'session_present',
+  );
+
+  // Create a genuine maintenance_paused QA run with bound session_bound event.
+  const qaRun = await beginRun(s, task, 'acceptance', { role: 'qa' });
+  await updateRun(s, qaRun.id, { role_instance_id: qaInstance.id, role: 'qa', harness: 'pi', harness_version: pi.version, role_snapshot: resolvedQa.id });
+  const lease = await allocateLease(s, task.id, scope, qaRun.id);
+  const qaCtx = await buildRunContext(s, { task, scope, run_id: qaRun.id, lease_epoch: lease.epoch, instance: qaInstance, role: 'qa', snapshot: resolvedQa.snapshot, snapshot_id: resolvedQa.id, candidate: candidateRef });
+  await updateRun(s, qaRun.id, { run_context: JSON.stringify(qaCtx), admission: JSON.stringify({ admitted: true }) });
+  const boundEvent = await appendRunEvent(s, { run_id: qaRun.id, lease_epoch: lease.epoch, type: 'session_bound', category: 'progress', data: { harness_event: 'session_bound', session_id: 'qa-sess-1', recoveryMode: 'fresh_evaluation' } });
+  await seed(s, "UPDATE role_instances SET harness_state=? WHERE id='qa-inst'", JSON.stringify({ harness: 'pi', sessionId: 'qa-sess-1', run_id: qaRun.id }));
+  await recordCheckpoint(s, { run_id: qaRun.id, lease_epoch: lease.epoch, instance_id: qaInstance.id, reason: 'ended:maintenance_paused' });
+  await endRun(s, qaRun, 'stopped', 'maintenance_paused');
+
+  const validResume = { run_id: qaRun.id, instance_id: qaInstance.id, scope, session_id: 'qa-sess-1', harness_run_id: qaRun.id };
+
+  // 2. Genuine maintenance_paused QA resume is admitted with durable session_bound evidence.
+  const admitted = await admitRun(s, { ...baseAdmissionInput, fresh: false, paused_resume: validResume });
+  assert.equal(admitted.admitted, true);
+  assert.deepEqual(admitted.provided.fresh_context, { ok: true, basis: 'maintenance_paused_resume:' + qaRun.id, evidence: boundEvent.ref });
+
+  // 3. Legacy paused QA run without run_id in harness_state is still admitted via session_bound event proof.
+  const legacyAdmitted = await admitRun(s, { ...baseAdmissionInput, fresh: false, paused_resume: { ...validResume, harness_run_id: null } });
+  assert.equal(legacyAdmitted.admitted, true);
+  assert.equal(legacyAdmitted.provided.fresh_context.evidence, boundEvent.ref);
+
+  // 4. Forged session_id, wrong harness_run_id, changed candidate, changed scope, changed contract revision, or missing harness capability are all refused.
+  const expectRefused = async (overrides, label) => {
+    await assert.rejects(
+      admitRun(s, { ...baseAdmissionInput, fresh: false, paused_resume: validResume, ...overrides }),
+      error => error instanceof UnsupportedCapabilityError && error.observation.missing.includes('fresh_context'),
+      label,
+    );
+  };
+  await expectRefused({ paused_resume: { ...validResume, session_id: 'forged-sess' } }, 'forged session_id');
+  await expectRefused({ paused_resume: { ...validResume, harness_run_id: 'older-qa-run' } }, 'stale harness_run_id');
+  await expectRefused({ candidate: { ref: { ...candidateRef, content_hash: 'b'.repeat(64) }, evidence: null } }, 'candidate content_hash changed');
+  await expectRefused({ paused_resume: { ...validResume, scope: `entry:${qaInstance.id}:2:${candidate.id.slice(0, 16)}` } }, 'attempt/scope changed');
+  await expectRefused({ source_ref: 'contract:revision:' + (initialRevision + 1) }, 'source_ref changed');
+  await expectRefused({ harness: { id: pi.id, version: pi.version, capabilities: { ...pi.capabilities, fresh_context: false } } }, 'harness fresh_context=false');
+  await expectRefused({ harness: { id: pi.id, version: pi.version, capabilities: { ...pi.capabilities, recovery: ['rebuilt_from_task_records'] } } }, 'harness lacks native_resume');
+
+  // 5. Cross-role: a maintenance_paused dev run can NEVER authorize QA fresh_context.
+  const devRun = await beginRun(s, task, 'execution', { role: 'dev' });
+  await updateRun(s, devRun.id, { role_instance_id: devInstance.id, role: 'dev', harness: 'pi', harness_version: pi.version, role_snapshot: resolvedDev.id });
+  const devLease = await allocateLease(s, task.id, 'assign-dev', devRun.id);
+  const devCtx = await buildRunContext(s, { task, scope: 'assign-dev', run_id: devRun.id, lease_epoch: devLease.epoch, instance: devInstance, role: 'dev', snapshot: resolvedDev.snapshot, snapshot_id: resolvedDev.id, candidate: candidateRef });
+  await updateRun(s, devRun.id, { run_context: JSON.stringify(devCtx), admission: JSON.stringify({ admitted: true }) });
+  await appendRunEvent(s, { run_id: devRun.id, lease_epoch: devLease.epoch, type: 'session_bound', category: 'progress', data: { harness_event: 'session_bound', session_id: 'dev-sess-1', recoveryMode: 'new_session' } });
+  await endRun(s, devRun, 'stopped', 'maintenance_paused');
+  await expectRefused({ paused_resume: { run_id: devRun.id, instance_id: devInstance.id, scope: 'assign-dev', session_id: 'dev-sess-1', harness_run_id: devRun.id } }, 'cross-role dev run');
+
+  // 6. Contract revision bumped after pause refuses resume.
+  await f.records.contract(task.id, { goal: 'revised goal', scope: ['fixture'], criteria: ['Updated'], endpoint: 'artifact' });
+  await expectRefused({}, 'contract revision changed');
+  await seed(s, "UPDATE task_records SET revision=? WHERE task_id=?", initialRevision, task.id);
+
+  // 7. Non-maintenance_paused stop reason refuses resume.
+  await updateRun(s, qaRun.id, { status: 'interrupted', stop_reason: 'engine_restart' });
+  await expectRefused({}, 'engine_restart is not maintenance_paused');
+  await updateRun(s, qaRun.id, { status: 'stopped', stop_reason: 'maintenance_paused' });
+
+  // 8. A newer QA run superseding the paused run refuses resuming the older paused run.
+  const newerQaRun = await beginRun(s, task, 'acceptance', { role: 'qa' });
+  await updateRun(s, newerQaRun.id, { role_instance_id: qaInstance.id, role: 'qa', harness: 'pi', harness_version: pi.version });
+  await endRun(s, newerQaRun, 'succeeded', 'completed');
+  await expectRefused({}, 'paused run superseded by newer QA run');
+
+  // 9. Checkpoint fallback works when harness_run_id matches prior_run_id, but refuses legacy unverified state with no session_bound.
+  const qaRun2 = await beginRun(s, task, 'acceptance', { role: 'qa' });
+  await updateRun(s, qaRun2.id, { role_instance_id: qaInstance.id, role: 'qa', harness: 'pi', harness_version: pi.version, role_snapshot: resolvedQa.id });
+  const lease2 = await allocateLease(s, task.id, scope, qaRun2.id);
+  const qaCtx2 = await buildRunContext(s, { task, scope, run_id: qaRun2.id, lease_epoch: lease2.epoch, instance: qaInstance, role: 'qa', snapshot: resolvedQa.snapshot, snapshot_id: resolvedQa.id, candidate: candidateRef });
+  await updateRun(s, qaRun2.id, { run_context: JSON.stringify(qaCtx2), admission: JSON.stringify({ admitted: true }) });
+  await seed(s, "UPDATE role_instances SET harness_state=? WHERE id='qa-inst'", JSON.stringify({ harness: 'pi', sessionId: 'qa-sess-2', run_id: qaRun2.id }));
+  const checkpoint = await recordCheckpoint(s, { run_id: qaRun2.id, lease_epoch: lease2.epoch, instance_id: qaInstance.id, reason: 'ended:maintenance_paused' });
+  await endRun(s, qaRun2, 'stopped', 'maintenance_paused');
+  const viaCheckpoint = await admitRun(s, { ...baseAdmissionInput, fresh: false, paused_resume: { run_id: qaRun2.id, instance_id: qaInstance.id, scope, session_id: 'qa-sess-2', harness_run_id: qaRun2.id } });
+  assert.equal(viaCheckpoint.admitted, true);
+  assert.equal(viaCheckpoint.provided.fresh_context.evidence, checkpoint.checkpoint_ref);
+  await expectRefused({ paused_resume: { run_id: qaRun2.id, instance_id: qaInstance.id, scope, session_id: 'qa-sess-2', harness_run_id: null } }, 'legacy state without session_bound');
 });

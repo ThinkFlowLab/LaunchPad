@@ -639,3 +639,56 @@ test('a review paused at the reviewer\'s model boundary continues after a restar
   assert.deepEqual(assignments.map(a => a.status), ['completed'], 'the same assignment continued');
   assert.equal(f.postedComments.length, 1, 'the review is published once');
 });
+
+test('a review paused during independent QA (phase=acceptance) resumes after restart without fault or extra attempt (#428)', { timeout: 60000 }, async t => {
+  const { safeShutdown } = await import('../../../../dist/maintenance/safe-shutdown.js');
+  const { interruptRuns } = await import('../../../../dist/tasks/trace.js');
+  t.after(() => safeShutdown.reset());
+  let paused = false;
+  const f = await reviewEndpointE2EFixture(t, body => {
+    const tools = (body.tools || []).map(x => x.function.name);
+    const toolOutputs = body.messages.filter(m => m.role === 'tool').map(m => { try { return JSON.parse(m.content); } catch { return {}; } });
+    if (tools.includes('submit_acceptance')) {
+      if (!paused) {
+        paused = true;
+        safeShutdown.begin({ waitMs: 60_000, by: 'test' });
+        return call('read_task_history', { offset: 0, limit: 5 });
+      }
+      return call('submit_acceptance', { pass: true, issues: [] });
+    }
+    if (tools.includes('submit_role_result')) {
+      return call('submit_role_result', { summary: 'calc.mjs subtracts b from a on line 1.', findings: [{ description: 'add(a, b) returns a - b', evidence: ['calc.mjs:1'], severity: 'high' }], inspected_scope: ['calc.mjs'], unknowns: [] });
+    }
+    const delegatedRef = toolOutputs.find(o => typeof o?.result_ref === 'string')?.result_ref;
+    if (!delegatedRef) return call('delegate_role', { role: 'reviewer', purpose: 'Inspect PR #42 diff for bugs', refs: [] });
+    return call('nominate_delivery', { result_ref: delegatedRef });
+  });
+  const store = f.h.store, logs = () => JSON.stringify(copyAll(store, 'SELECT content FROM task_logs WHERE task_id=?', f.taskId));
+  await seed(store, "UPDATE tasks SET status='queued',claim_token=NULL,next_run_at=0 WHERE id=?", f.taskId);
+  const ticket = copyGet(store, 'SELECT queue_seq FROM tasks WHERE id=?', f.taskId).queue_seq;
+  await f.engine.tick();
+  assert.ok(f.engine.active.has(f.taskId), 'the engine claimed the task');
+  await f.engine.active.get(f.taskId);
+  safeShutdown.tick();
+  assert.equal(safeShutdown.current.state, 'paused');
+
+  let task = copyGet(store, 'SELECT * FROM tasks WHERE id=?', f.taskId);
+  assert.deepEqual([task.status, task.phase, task.error_code, task.attempt], ['queued', 'acceptance', 'maintenance_paused', 1], logs());
+  assert.equal(task.queue_seq, ticket, 'a paused acceptance task keeps its place in line');
+  const workspace = task.workspace_id;
+  assert.ok(workspace);
+  const qaRun = copyGet(store, "SELECT status,stop_reason FROM task_runs WHERE task_id=? AND role='qa' ORDER BY rowid DESC LIMIT 1", f.taskId);
+  const verificationRun = copyGet(store, "SELECT status,stop_reason FROM task_runs WHERE task_id=? AND kind='verification' ORDER BY rowid DESC LIMIT 1", f.taskId);
+  assert.deepEqual([qaRun.status, qaRun.stop_reason], ['stopped', 'maintenance_paused']);
+  assert.deepEqual([verificationRun.status, verificationRun.stop_reason], ['stopped', 'maintenance_paused']);
+  assert.equal(Number(copyGet(store, "SELECT count(*) n FROM task_history WHERE task_id=? AND type='acceptance_fault'", f.taskId).n), 0);
+  assert.equal(Number(copyGet(store, "SELECT count(*) n FROM task_history WHERE task_id=? AND type='acceptance_paused'", f.taskId).n), 1);
+  assert.equal(f.postedComments.length, 0);
+
+  safeShutdown.reset();
+  await interruptRuns(store);
+  task = await f.run();
+  assert.equal(task.status, 'succeeded', `${task.status} ${task.error_code} ${logs()}`);
+  assert.deepEqual([task.attempt, task.workspace_id], [1, workspace]);
+  assert.equal(f.postedComments.length, 1, 'the review is published once after QA resumes');
+});
