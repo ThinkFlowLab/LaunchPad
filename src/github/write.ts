@@ -11,7 +11,9 @@ import { approvalGateMergeDecision } from '../approval/gate/enqueue.js';
 import { hostedMediaUrl } from './hosted-pr-media.js';
 import { assistantCommentMediaSchema, commentMediaSchema, planMarkdownMedia, publishHostedMedia, type MediaPlanMode, type StoredMedia } from './pull-request-media.js';
 import { formatWorkflowPaths } from './workflow-changes.js';
-import { syncBotPullRequestAfterWrite } from './bot-pr-write-sync.js';
+import { syncBotPullRequestAfterWrite, type BotPrWriteSyncResult } from './bot-pr-write-sync.js';
+import { publishBotPrCodeReviewCheckRunIfVerified } from '../review/check-run.js';
+import { insertTaskLog } from '../storage/payloads.js';
 import { recordBotWorkflowDispatch } from '../tasks/workflow-dispatch.js';
 import { claimWrite, confirmWrite, finishUnconfirmedWrite, priorWriteClaim, recordWrite } from './write-repo.js';
 
@@ -521,6 +523,28 @@ export async function githubWrite(context: WriteContext, args: unknown): Promise
     await github.connect(false, requested ? undefined : { ...permissions, metadata: 'read' }, requested ? { ...permissions, metadata: 'read' } : undefined, identify);
     return github;
   };
+  const publishBotPrCheckIfNeeded = async (syncResult: BotPrWriteSyncResult | null) => {
+    if (!syncResult) return;
+    if (syncResult.checkCandidate) {
+      await publishBotPrCodeReviewCheckRunIfVerified({
+        store,
+        repository,
+        candidate: syncResult.checkCandidate,
+        redactor,
+        guard: context.guard,
+        apiUrl: context.apiUrl,
+        taskId: context.actor.task_id ?? null,
+      });
+    } else if (syncResult.deferredReason === 'draft_pr' && context.actor.task_id) {
+      await insertTaskLog(store, { id: String(context.actor.task_id), repository_id: repositoryId }, JSON.stringify({
+        type: 'review_check_run_deferred',
+        source: 'bot',
+        pr_number: syncResult.prNumber,
+        reason: 'draft_pr',
+        detail: `Bot PR #${syncResult.prNumber} 以草稿状态创建，launchpad/code-review Check Run 延后至解除草稿后发布。`,
+      })).catch(() => {});
+    }
+  };
   const recover = async (row: NonNullable<Awaited<ReturnType<typeof priorWriteClaim>>>, resource: WriteResource) => {
     const settled = settleEarlier(row);
     if (settled) return settled;
@@ -529,12 +553,16 @@ export async function githubWrite(context: WriteContext, args: unknown): Promise
       const value = await findWriteMarker(reader, method, path, row.marker);
       if (value) {
         const response = summarize(value), url = urlOf(value), status = method === 'POST' ? 201 : 200;
+        let syncResult: BotPrWriteSyncResult | null = null;
         const committed = await store.pg.transaction(async () => {
           if (!await confirmWrite(store, row.id, status, url, response)) return false;
-          await syncBotPullRequestAfterWrite(store, repository, context.actor, method, path, value);
+          syncResult = await syncBotPullRequestAfterWrite(store, repository, context.actor, method, path, value, input.body);
           return true;
         });
-        if (committed) audit('sent', status, url);
+        if (committed) {
+          audit('sent', status, url);
+          await publishBotPrCheckIfNeeded(syncResult);
+        }
         const current = await priorWriteClaim(store, request.scope, key);
         if (current) { const replay = settleEarlier(current); if (replay) return replay; }
       }
@@ -686,9 +714,10 @@ export async function githubWrite(context: WriteContext, args: unknown): Promise
         url = typeof merging.pr.html_url === 'string' && /^https:\/\//.test(merging.pr.html_url) ? merging.pr.html_url : null;
       }
       const status = github.status || 200;
+      let syncResult: BotPrWriteSyncResult | null = null;
       const committed = await store.pg.transaction(async () => {
         if (!await confirmWrite(store, id, status, url, response)) return false;
-        await syncBotPullRequestAfterWrite(store, repository, context.actor, method, path, value);
+        syncResult = await syncBotPullRequestAfterWrite(store, repository, context.actor, method, path, value, input.body);
         return true;
       });
       // A workflow dispatch is remembered once its write is confirmed, so its run can be matched later.
@@ -716,7 +745,10 @@ export async function githubWrite(context: WriteContext, args: unknown): Promise
           });
         }
       }
-      if (committed) audit('sent', status, url);
+      if (committed) {
+        audit('sent', status, url);
+        await publishBotPrCheckIfNeeded(syncResult);
+      }
       return { ...responseFields(response), status };
     } catch (error) {
       if (error instanceof Unsendable) {

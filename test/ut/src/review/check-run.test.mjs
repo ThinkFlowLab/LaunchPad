@@ -7,6 +7,7 @@ import {
   CODE_REVIEW_CHECK_NAME,
   humanDismissOverrideCheckOutput,
   normalizeReviewCheckName,
+  resolveCheckRunTimestamp,
 } from '../../../../dist/review/check-run.js';
 import { Redactor } from '../../../../dist/agent/common.js';
 
@@ -154,4 +155,16 @@ test('humanDismissOverrideCheckOutput transparently distinguishes PR-author self
   assert.match(byAuthor.summary, /PR 作者自行撤销/);
   assert.match(byAuthor.summary, /撤销理由：未填写/);
   assert.doesNotMatch(byAuthor.summary, /原阻塞项摘要/);
+});
+
+test('resolveCheckRunTimestamp clamps slight host clock skew behind PR created_at without allowing far-future timestamps', () => {
+  const now = Date.parse('2026-12-26T07:00:00.000Z');
+  assert.equal(resolveCheckRunTimestamp(null, now).iso, '2026-12-26T07:00:00.000Z');
+  assert.equal(resolveCheckRunTimestamp('invalid', now).iso, '2026-12-26T07:00:00.000Z');
+  // Earlier PR creation leaves current time intact
+  assert.equal(resolveCheckRunTimestamp('2026-12-26T06:59:50.000Z', now).iso, '2026-12-26T07:00:00.000Z');
+  // GitHub PR created_at 3s ahead of local host clock -> clamps up so completed_at >= pr.created_at
+  assert.equal(resolveCheckRunTimestamp('2026-12-26T07:00:03.000Z', now).iso, '2026-12-26T07:00:03.000Z');
+  // Far-future bogus timestamp is bounded at +5 minutes
+  assert.equal(resolveCheckRunTimestamp('2026-12-26T08:00:00.000Z', now).iso, '2026-12-26T07:05:00.000Z');
 });
