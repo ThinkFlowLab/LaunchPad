@@ -6,7 +6,9 @@ import {
   GITHUB_WRITE_GRANT_TIERS,
 } from '../projects/permission-grant.js';
 import {
+  AUTOMATION_RULE_EVENT_TYPES,
   AUTOMATION_SCRIPT_SELF_HEAL_MODES,
+  DISPATCH_RULE_ACTIONS,
   EVENT_TRIGGER_ACTION_MODES,
   EVENT_TRIGGER_ALLOWED_WRITES,
   EVENT_TRIGGER_BOARD_DATA_SOURCES,
@@ -33,6 +35,16 @@ export const eventTriggerCommands = {
       revision: { type: 'integer', minimum: 1 },
       name: { ...str, maxLength: EVENT_TRIGGER_LIMITS.max_name_length },
       enabled: bool,
+      priority: {
+        type: 'integer',
+        minimum: EVENT_TRIGGER_LIMITS.min_rule_priority,
+        maximum: EVENT_TRIGGER_LIMITS.max_rule_priority,
+        description: '显式匹配优先级（1-10000，数字越小越优先，默认 100；同事件按优先级单次匹配去重）。',
+      },
+      stop_on_match: {
+        ...bool,
+        description: '命中并结算当前事件后是否停止后续低优先级规则匹配（默认 true，消除重复扇出）。',
+      },
       event: { type: 'string', enum: [...EVENT_TRIGGER_TYPES] },
       action_mode: {
         type: 'string',
@@ -141,5 +153,148 @@ export const eventTriggerCommands = {
       reason: { type: 'string', maxLength: 500 },
     }, ['id', 'revision_id']),
     description: '审批并应用一条 propose_only 模式留存的确定性脚本候选修订，生成新的生效版本并记录审计日志（仅替换脚本代码，绝不修改权限或护栏）。',
+  },
+};
+
+const unifiedRuleFiltersSchema = obj({
+  action: { type: 'string', enum: ['completed'] },
+  workflow: { type: 'string', maxLength: EVENT_TRIGGER_LIMITS.max_workflow_length },
+  job_name: { type: 'string', maxLength: EVENT_TRIGGER_LIMITS.max_job_name_length },
+  context: { type: 'string', maxLength: EVENT_TRIGGER_LIMITS.max_context_length },
+  state: { type: 'string', enum: [...EVENT_TRIGGER_STATUS_STATES] },
+  states: { type: 'array', maxItems: EVENT_TRIGGER_STATUS_STATES.length, items: { type: 'string', enum: [...EVENT_TRIGGER_STATUS_STATES] } },
+  check_name: { type: 'string', maxLength: EVENT_TRIGGER_LIMITS.max_check_name_length },
+  branch: { type: 'string', maxLength: EVENT_TRIGGER_LIMITS.max_branch_length },
+  conclusions: { type: 'array', maxItems: EVENT_TRIGGER_CONCLUSIONS.length, items: { type: 'string', enum: [...EVENT_TRIGGER_CONCLUSIONS] } },
+  trigger_events: { type: 'array', maxItems: 16, items: { ...str, maxLength: 64 } },
+  path_prefix: { type: 'string', maxLength: BOARD_DATA_LIMITS.max_path_length },
+  rule_ids: { type: 'array', maxItems: 20, items: { ...str, maxLength: 120 } },
+  sources: { type: 'array', minItems: 1, maxItems: EVENT_TRIGGER_BOARD_DATA_SOURCES.length, items: { type: 'string', enum: [...EVENT_TRIGGER_BOARD_DATA_SOURCES] } },
+  labels_any: { type: 'array', maxItems: 20, items: { ...str, maxLength: 50 } },
+  labels_none: { type: 'array', maxItems: 20, items: { ...str, maxLength: 50 } },
+  actor: { type: 'string', maxLength: 120 },
+});
+
+const unifiedPermissionsSchema = obj({
+  github_write_tier: {
+    type: 'string',
+    enum: [...GITHUB_WRITE_GRANT_TIERS],
+    description: '统一 GitHub 写档位（none/comment/issue/develop/merge）；保存时强制双重封顶校验（<= 项目上限 且 <= 操作人或群绑定自身写档位）。',
+  },
+  capabilities: {
+    type: 'array',
+    maxItems: GITHUB_GRANT_CAPABILITIES.length,
+    items: { type: 'string', enum: [...GITHUB_GRANT_CAPABILITIES] },
+  },
+});
+
+const unifiedScriptSchema = obj({
+  code: { ...str, maxLength: 32 * 1024 },
+  fallback_role: { ...str, maxLength: 64 },
+  self_heal_mode: { type: 'string', enum: [...AUTOMATION_SCRIPT_SELF_HEAL_MODES] },
+  max_auto_heals_per_day: { type: 'integer', minimum: 1, maximum: EVENT_TRIGGER_LIMITS.max_script_auto_heals_per_day },
+  updated_summary: { anyOf: [{ ...str, maxLength: EVENT_TRIGGER_LIMITS.max_script_summary_length }, { type: 'null' }] },
+  workflow_dispatch_policy: workflowDispatchPolicySchema,
+  board_data_rule_ids: { type: 'array', minItems: 1, maxItems: 20, items: { ...str, maxLength: 80 } },
+}, ['code']);
+
+const unifiedTaskSchema = obj({
+  instruction: { ...str, maxLength: EVENT_TRIGGER_LIMITS.max_instruction_length },
+  summary_template: { type: 'string', maxLength: EVENT_TRIGGER_LIMITS.max_summary_length },
+  target_mode: { type: 'string', enum: [...EVENT_TRIGGER_TARGET_MODES] },
+  target_branch: { type: 'string', maxLength: EVENT_TRIGGER_LIMITS.max_branch_length },
+  writes: { type: 'array', maxItems: EVENT_TRIGGER_ALLOWED_WRITES.length, items: { type: 'string', enum: [...EVENT_TRIGGER_ALLOWED_WRITES] } },
+  workflow_dispatch_policy: workflowDispatchPolicySchema,
+  board_data_rule_ids: { type: 'array', minItems: 1, maxItems: 20, items: { ...str, maxLength: 80 } },
+  file_issues: bool,
+  executor_role: { anyOf: [{ ...str, maxLength: 64 }, { type: 'null' }] },
+}, ['instruction']);
+
+const unifiedGuardrailsSchema = obj({
+  exclude_bot_dispatched: bool,
+  cooldown_ms: { type: 'integer', minimum: 0, maximum: EVENT_TRIGGER_LIMITS.max_cooldown_ms },
+  max_runs_per_day: { type: 'integer', minimum: 1, maximum: EVENT_TRIGGER_LIMITS.max_runs_per_day_cap },
+  concurrency: { type: 'integer', minimum: 1, maximum: EVENT_TRIGGER_LIMITS.max_concurrency },
+  overlap_policy: { type: 'string', enum: [...EVENT_TRIGGER_OVERLAP_POLICIES] },
+});
+
+export const automationRuleCommands = {
+  'automation_rule.save': {
+    capability: 'config.write',
+    arguments: obj({
+      id: { ...str, maxLength: 80 },
+      revision: { type: 'integer', minimum: 1 },
+      name: { ...str, maxLength: EVENT_TRIGGER_LIMITS.max_name_length },
+      enabled: bool,
+      priority: { type: 'integer', minimum: EVENT_TRIGGER_LIMITS.min_rule_priority, maximum: EVENT_TRIGGER_LIMITS.max_rule_priority },
+      stop_on_match: bool,
+      event: { type: 'string', enum: [...AUTOMATION_RULE_EVENT_TYPES] },
+      action_mode: { type: 'string', enum: [...EVENT_TRIGGER_ACTION_MODES] },
+      dispatch_action: { type: 'string', enum: [...DISPATCH_RULE_ACTIONS] },
+      permissions: unifiedPermissionsSchema,
+      role: { anyOf: [{ ...str, maxLength: 64 }, { type: 'null' }] },
+      writes: { type: 'array', maxItems: EVENT_TRIGGER_ALLOWED_WRITES.length, items: { type: 'string', enum: [...EVENT_TRIGGER_ALLOWED_WRITES] } },
+      reason: { type: 'string', maxLength: 500 },
+      actor_id: { ...str, maxLength: 120 },
+      owner_id: { ...str, maxLength: 120 },
+      maintainer_id: { ...str, maxLength: 120 },
+      filters: unifiedRuleFiltersSchema,
+      filter_script: { anyOf: [{ type: 'string', maxLength: EVENT_FILTER_LIMITS.max_script_bytes }, { type: 'null' }] },
+      max_script_error_escalations_per_day: { type: 'integer', minimum: 1, maximum: EVENT_TRIGGER_LIMITS.max_script_error_escalations_per_day },
+      guardrails: unifiedGuardrailsSchema,
+      task: unifiedTaskSchema,
+      script: unifiedScriptSchema,
+      dispatch_ai: obj({ instruction: { type: 'string', maxLength: EVENT_TRIGGER_LIMITS.max_dispatch_instruction_length } }),
+    }),
+    description: '统一创建或更新项目自动化规则（覆盖全部 23 类事件：CI Webhook、看板数据上传与 Issue/PR/Actions 分派事件），按显式 priority 单次匹配去重并强制执行双重权限封顶；修改预置规则启停自动投影至项目策略开关。',
+  },
+  'automation_rule.reorder': {
+    capability: 'config.write',
+    arguments: obj({
+      priorities: {
+        type: 'array',
+        minItems: 1,
+        maxItems: 100,
+        items: obj({
+          id: { ...str, maxLength: 80 },
+          priority: { type: 'integer', minimum: EVENT_TRIGGER_LIMITS.min_rule_priority, maximum: EVENT_TRIGGER_LIMITS.max_rule_priority },
+        }, ['id', 'priority']),
+      },
+    }, ['priorities']),
+    description: '批量原子调整项目自动化规则的显式匹配优先级（数字越小越优先）。',
+  },
+};
+
+export const ruleSuggestionCommands = {
+  'rule_suggestion.adopt': {
+    capability: 'config.write',
+    arguments: obj({
+      id: { ...str, maxLength: 80, description: '待采纳离线规则建议 ID（ars_...）。' },
+      overrides: obj({
+        name: { ...str, maxLength: EVENT_TRIGGER_LIMITS.max_name_length },
+        enabled: bool,
+        priority: { type: 'integer', minimum: EVENT_TRIGGER_LIMITS.min_rule_priority, maximum: EVENT_TRIGGER_LIMITS.max_rule_priority },
+        stop_on_match: bool,
+        action_mode: { type: 'string', enum: [...EVENT_TRIGGER_ACTION_MODES] },
+        dispatch_action: { type: 'string', enum: [...DISPATCH_RULE_ACTIONS] },
+        filters: unifiedRuleFiltersSchema,
+        filter_script: { anyOf: [{ type: 'string', maxLength: EVENT_FILTER_LIMITS.max_script_bytes }, { type: 'null' }] },
+        permissions: unifiedPermissionsSchema,
+        role: { anyOf: [{ ...str, maxLength: 64 }, { type: 'null' }] },
+        reason: { type: 'string', maxLength: 500 },
+        guardrails: unifiedGuardrailsSchema,
+        script: unifiedScriptSchema,
+        task: unifiedTaskSchema,
+      }),
+    }, ['id']),
+    description: '采纳一条 0 LLM 离线规则建议并转正为项目自动化规则：支持携带人类与助手讨论微调后的过滤条件/脚本/权限/优先级 overrides，强制执行创建定权双重封顶校验、7 天历史事件干跑校验与并发防重复采纳，返回完整 permission_display 与干跑摘要。',
+  },
+  'rule_suggestion.dismiss': {
+    capability: 'config.write',
+    arguments: obj({
+      id: { ...str, maxLength: 80, description: '待采纳离线规则建议 ID（ars_...）。' },
+      reason: { type: 'string', maxLength: 500, description: '可选驳回原因。' },
+    }, ['id']),
+    description: '驳回一条待采纳离线规则建议并进入 7 天冷却期，避免同类模式短期重复推送。',
   },
 };

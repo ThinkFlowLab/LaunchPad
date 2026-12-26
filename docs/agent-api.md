@@ -163,10 +163,19 @@ python3 ~/.agents/skills/launchpad/scripts/launchpad.py tools
 | `GET /api/agent/v1/projects/:project/schedules` | `schedules_list` | `read` |
 | `PUT /api/agent/v1/projects/:project/schedules` | `schedule_save` | `config` |
 | `POST /api/agent/v1/projects/:project/schedules/:id/:action` | `schedule_control` | `config` |
-| `GET /api/agent/v1/projects/:project/event-triggers` | `event_trigger_list`（支持 `view=triggers|runs|script_revisions`） | `read` |
+| `GET /api/agent/v1/projects/:project/event-triggers` | `event_trigger_list`（兼容旧 5 类事件触发器；支持 `view=triggers|runs|script_revisions`） | `read` |
 | `GET /api/agent/v1/projects/:project/event-triggers/:id/script-revisions` | `event_trigger_list`（`view=script_revisions`） | `read` |
-| `PUT /api/agent/v1/projects/:project/event-triggers` | `event_trigger_save`（支持 `status`/`check_run`、`action_mode`、`permissions`、`script`） | `config` |
+| `PUT /api/agent/v1/projects/:project/event-triggers` | `event_trigger_save`（兼容旧 5 类事件触发器；支持 `priority`、`stop_on_match`、`action_mode`、`permissions`、`script`） | `config` |
 | `POST /api/agent/v1/projects/:project/event-triggers/:id/:action` | `event_trigger_control`（支持 `pause`/`resume`/`delete`/`rollback_script`/`apply_script_proposal`） | `config` |
+| `GET /api/agent/v1/projects/:project/automation-rules` | `automation_rules_list`（统一自动化规则引擎全部 23 类事件含 6 条内置预置规则；支持 `view=rules|runs`） | `read` |
+| `PUT /api/agent/v1/projects/:project/automation-rules` | `automation_rule_save`（新建/更新任意统一自动化规则，强制双重封顶并返回中文权限清单） | `config` |
+| `POST /api/agent/v1/projects/:project/automation-rules/reorder` | `automation_rule_reorder`（批量调整规则优先级顺序） | `config` |
+| `POST /api/agent/v1/projects/:project/automation-rules/:id/:action` | `event_trigger_control`（启停/删除自定义规则/回滚脚本/应用脚本修复提案；内置预置规则不可删除） | `config` |
+| `GET /api/agent/v1/projects/:project/automation-rules/runs` | `automation_rules_list`（`view=runs`，统一规则运行审计台账，整合规则命中/跳过/脚本/失败兜底与 AI 分派） | `read` |
+| `GET /api/agent/v1/projects/:project/rule-suggestions` | `rule_suggestions_list`（查询近 14 天 0 LLM 离线挖掘的待采纳规则建议，支持 `?refresh=1`） | `read` |
+| `GET /api/agent/v1/projects/:project/rule-suggestions/:id` | `rule_suggestions_list`（带 `id` 读取单条建议详情、样本事件与候选规则草案） | `read` |
+| `POST /api/agent/v1/projects/:project/rule-suggestions/:id/adopt` | `rule_suggestion_adopt`（支持带微调 `overrides` 一键转正，强制双重封顶 + 7 天干跑门禁 + 防重复采纳） | `config` |
+| `POST /api/agent/v1/projects/:project/rule-suggestions/:id/dismiss` | `rule_suggestion_dismiss`（驳回建议并进入 7 天冷却窗口） | `config` |
 | `GET /api/agent/v1/events/automation-script-sdk` | `automation_script_sdk_describe`（确定性脚本 SDK 单一事实源契约文档） | `read` |
 | `GET /api/agent/v1/projects/:project/usage` | `usage_get` | `read` |
 | `GET /api/agent/v1/projects/:project/audit` | `audit_list` | `read` |

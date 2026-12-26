@@ -10,6 +10,7 @@ import { eventTaskActive } from '../tasks/event-adapters.js';
 import { actionsConfigurationError } from './safety.js';
 import { registeredRedactor } from '../core/redaction.js';
 import { oldRows } from '../tasks/repo/shape.js';
+import { evaluateWebhookEventTriggers, hasSettledWorkflowRunRule } from '../triggers/engine.js';
 
 // The scan is the fallback for lost workflow_run deliveries (#1411): runs and attempts a delivery records are processed on the
 // next five-second tick, so discovery only needs to come round every ten minutes. A failed round waits as long.
@@ -251,6 +252,49 @@ export class ActionsFailures {
       // A pre-upgrade attempt can already have a classification or a pending publication receipt.
       // Keep the evidence without opening a second investigation or resending a write.
       if (attempt.data) { await finish(); continue; }
+      // Single-match deduplication (#422 Option A):
+      // 1) Skip if a higher-priority unified automation rule already settled this workflow_run via webhook.
+      const alreadySettled = await hasSettledWorkflowRunRule(this.store, id, runId, run.run_attempt);
+      if (alreadySettled.settled) {
+        await finish(JSON.stringify({
+          kind: 'handled_by_automation_rule',
+          rule_id: alreadySettled.ruleId,
+          status: alreadySettled.status,
+          evidence: [],
+        }));
+        continue;
+      }
+      // 2) Lost-webhook recovery: feed this default-branch/tag failure through unified `workflow_run` rules first;
+      //    only fall through to the built-in `actions.run_failed` rule if no higher-priority `workflow_run` rule settles it.
+      const syntheticWorkflowPayload = {
+        action: 'completed',
+        workflow_run: run,
+        workflow: {
+          id: run.workflow_id ?? null,
+          name: run.name ?? null,
+          path: run.path ?? null,
+        },
+        repository: { id: Number(id) || id, full_name: github.fullName },
+        sender: run.triggering_actor ?? run.actor ?? null,
+      };
+      const ruleEval = await evaluateWebhookEventTriggers(
+        this.store,
+        id,
+        'workflow_run',
+        syntheticWorkflowPayload,
+        null,
+        { now: Date.now(), githubUrl: this.apiUrl },
+      );
+      if (ruleEval.settled) {
+        await finish(JSON.stringify({
+          kind: 'handled_by_automation_rule',
+          rule_id: ruleEval.settledRuleId ?? null,
+          source: 'actions_sweeper_recovery',
+          created_task_ids: ruleEval.createdTaskIds,
+          evidence: [],
+        }));
+        continue;
+      }
       const jobs = await actionPages(github, github.path(`/actions/runs/${runId}/attempts/${run.run_attempt}/jobs`), 'jobs');
       if (jobs.some(j => j.run_id !== runId || j.run_attempt && j.run_attempt !== run.run_attempt)) stop('actions_jobs_identity_changed');
       const failed: { job: any; output: ReturnType<typeof failedStepOutput> }[] = [];

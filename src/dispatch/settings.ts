@@ -6,6 +6,11 @@ import { checkRules } from './rules.js';
 import { liveRoleConfiguration } from '../roles/definition.js';
 import { activateActions } from '../actions/storage.js';
 import { lockProjectConfiguration, readPolicy, writePolicy } from '../projects/repo/configuration.js';
+import {
+  invalidateProjectRuleSuggestions,
+  syncPolicySwitchesToBuiltinRules,
+  syncStandingRulesToUnifiedRules,
+} from '../triggers/builtin-rules.js';
 import { oldRow } from '../tasks/repo/shape.js';
 
 /**
@@ -124,6 +129,12 @@ export async function saveManager(store: Store, repositoryId: string, change: Ma
     }
     const updated = { ...columns, event_filters: JSON.stringify(saved) };
     await writePolicy(store, sql, repositoryId, updated);
+    if (filters) {
+      await syncPolicySwitchesToBuiltinRules(store, sql, repositoryId, { ...policy, ...updated }, Date.now(), [
+        ...Object.keys(columns),
+        ...Object.keys(filters),
+      ]);
+    }
     if (filters?.['actions.run_failed'] === true && !policy.actions_failures_enabled) await activateActions(store, repositoryId);
     const revision = current.revision + 1, now = new Date().toISOString();
     await sql`INSERT INTO manager_revisions(repository_id,revision,content,event_filters,source,actor,created_at,import_operation)
@@ -133,6 +144,9 @@ export async function saveManager(store: Store, repositoryId: string, change: Ma
     }
     if (standing) {
       await sql`INSERT INTO manager_rules(repository_id,revision,rules) VALUES(${repositoryId},${revision},${JSON.stringify(standing)})`;
+      await syncStandingRulesToUnifiedRules(store, sql, repositoryId, standing, revision);
+    } else if (change.prompt !== undefined || change.content !== undefined) {
+      await invalidateProjectRuleSuggestions(store, repositoryId, 'manager_prompt_updated', { sql });
     }
     return await readManagerPrompt(store, repositoryId);
   });

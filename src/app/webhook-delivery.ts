@@ -122,7 +122,6 @@ export async function processWebhookDelivery(
   let normalized: NormalizedWebhookContext | null = null;
   if (taskOwner) {
     const ownerId = String(taskOwner.id), policy = await readPolicy(store, ownerId);
-    await actionsWebhook(store, ownerId, item.event, payload);
     // The schedule guard's and the workflow runs' records are keyed by run and cycle: a retry writes none twice.
     scheduleGuardWake = (await scheduleGuardWebhook(store, ownerId, item.event, payload, nowMs)).wake;
     await recordWorkflowRunMetadata(store, ownerId, item.event, payload, nowMs);
@@ -161,13 +160,21 @@ export async function processWebhookDelivery(
           githubUrl: options.githubUrl,
           boards: options.boards,
         })
-      : { matched: 0, createdTaskIds: [], skipped: [] };
+      : { matched: 0, createdTaskIds: [], skipped: [], settled: false, settledRuleId: null };
     if (eventTriggerMatch.matched > 0) {
       tasks.tasks_created = Number(tasks.tasks_created || 0) + eventTriggerMatch.createdTaskIds.length;
       Object.assign(tasks, {
         event_triggers_matched: eventTriggerMatch.matched,
         event_trigger_tasks_created: eventTriggerMatch.createdTaskIds.length,
       });
+    }
+    // Single-match deduplication (#422 Option A): if a higher-priority unified automation rule on `workflow_run`
+    // already settled this completed run, do not fan out a duplicate `actions.run_failed` failure scan attempt.
+    const workflowRunSettledByRule = item.event === 'workflow_run'
+      && String((payload as any)?.action || '').toLowerCase() === 'completed'
+      && Boolean(eventTriggerMatch.settled);
+    if (!workflowRunSettledByRule) {
+      await actionsWebhook(store, ownerId, item.event, payload);
     }
     if (policy?.enabled) {
       await ingestWebhookChannelEvent(store, ownerId, item.event, payload, item.delivery_id, {

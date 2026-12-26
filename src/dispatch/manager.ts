@@ -21,8 +21,7 @@ import { ReadTokens } from '../agent/read-token.js';
 import { RepositoryExplorer, repositoryTools } from '../agent/exploration.js';
 import { githubWrite, githubWriteTool, earlierWrites } from '../github/write.js';
 import { autoMergePolicy, mergeBoundary } from '../github/merge-policy.js';
-import { readEffectiveManagerPrompt, readManagerPrompt, saveManager } from './settings.js';
-import { normalizeSavedRule, ruleActions, readStandingRules } from './rules.js';
+import { readEffectiveManagerPrompt } from './settings.js';
 import { HttpError, randomId } from '../core/security.js';
 import { configuredRedactor, publicContent } from '../core/redaction.js';
 import { SubmissionError } from '../roles/submission-error.js';
@@ -202,29 +201,6 @@ export async function dispatchProjectTaskRows(store: Store, repositoryId: string
     ORDER BY t.created_at DESC,t.id DESC LIMIT ${limit} OFFSET ${offset}`) as Row[];
 }
 
-const registerRule = fn(
-  'register_rule',
-  'Register a standing rule so that later routine events like this one are handled directly without calling you: event type, optional label conditions, and action (create, continue, continue_active, continue_or_create, or ignore). For create and continue_or_create, specify writes (["review"], ["github"], ["actions_rerun"]; never ["pull_request"]) and an optional advisory role hint; created tasks always run in Task Manager team mode. Rules are kept with the Manager\'s revisions and editable in 角色 → Manager.',
-  {
-    id: { type: 'string', description: 'A short stable id, lower case, for example docs-label-ignore' },
-    event: { type: 'string', description: 'The event type, for example issue.labeled' },
-    action: { type: 'string', enum: [...ruleActions] },
-    role: { type: 'string', description: 'Optional advisory role hint for create and continue_or_create (every task runs in Task Manager team mode)' },
-    writes: { type: 'array', items: { type: 'string', enum: ['review', 'github', 'actions_rerun'] } },
-    work: { type: 'string', description: 'Legacy shorthand if omitted role' },
-    reason,
-    when: {
-      type: 'object',
-      additionalProperties: false,
-      properties: {
-        labels_any: { type: 'array', items: { type: 'string' } },
-        labels_none: { type: 'array', items: { type: 'string' } },
-      },
-    },
-  },
-  ['id', 'event', 'action', 'reason'],
-);
-
 function toDecision(name: string | null, args: any): any {
   if (!args || typeof args !== 'object') return args;
   if (name === 'create_task') {
@@ -385,7 +361,6 @@ export async function managerDecision(store: Store, context: DispatchContext, gi
       ...(permitsTool(p, 'read_project_task') ? [dispatchProjectTaskTools.read] : []),
       ...(permitsTool(p, 'manage_project_task') ? [dispatchProjectTaskTools.manage] : []),
       ...(permitsTool(p, 'github_write') && covers(ceilingNow, 'comment') ? [githubWriteTool] : []),
-      registerRule,
       ...(isFeedbackEnabled(store) ? [submitFeedbackTool] : []),
       // Offered only when the Manager's computer has internet egress: runDispatchHarness drops it otherwise.
       ...(webRead ? [webReadTool] : []),
@@ -697,24 +672,6 @@ export async function managerDecision(store: Store, context: DispatchContext, gi
         return { path: file.path, sha256: file.sha256, content: file.content };
       }
       if (name === 'github_write') return write(args);
-      if (name === 'register_rule') {
-        const current = await readStandingRules(store, repositoryId), rawRule = args as any;
-        const normalized = rawRule?.work !== undefined && rawRule?.role === undefined ? normalizeSavedRule(rawRule) : rawRule;
-        try {
-          const saved = await saveManager(
-            store,
-            repositoryId,
-            { expected_revision: (await readManagerPrompt(store, repositoryId)).revision, standing_rules: [...current.rules.filter(entry => entry.id !== normalized?.id), normalized] },
-            'manager',
-            'manager',
-          );
-          store.audit('manager', 'manager.rule', `${String(normalized?.id)} (revision ${saved.revision})`, repositoryId);
-          return { saved: true, revision: saved.revision, rule: (await readStandingRules(store, repositoryId)).rules.find(entry => entry.id === normalized?.id) };
-        } catch (error) {
-          if (error instanceof HttpError) return { error: error.code, field: error.field ?? null, saved: false };
-          throw error;
-        }
-      }
       const connected = await explorer.execute('github_read_token', {});
       return connected.error ? connected : explorer.execute(name, args);
     };

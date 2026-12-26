@@ -46,6 +46,7 @@ test('the regrouped prompt keeps the rules other code and older tasks rely on', 
     'when another review bot keeps asking after the bot already revised for it and no person joined, answer it instead of revising again',
     'respect `file_issues` on scheduled checks',
   ]) assert.ok(flat.includes(rule), rule);
+  assert.ok(!text.includes('register_rule'), 'external event dispatch prompt must not reference retired register_rule tool');
 });
 
 test('every pull_request development goes to the Task Manager team and open bot PRs continue the same task across rounds (#1250, #1331)', () => {

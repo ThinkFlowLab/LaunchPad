@@ -68,13 +68,15 @@ async function createFixture(t, ceiling = 'issue') {
 }
 
 function makeWorkflowRunPayload(overrides = {}) {
+  const wfName = overrides.name ?? 'GAIA Bench';
+  const wfPath = overrides.path ?? '.github/workflows/bench.yml';
   return {
     action: 'completed',
-    workflow: { id: 10, name: 'GAIA Bench', path: '.github/workflows/bench.yml' },
+    workflow: { id: 10, name: wfName, path: wfPath },
     workflow_run: {
       id: 50001,
-      name: 'GAIA Bench',
-      path: '.github/workflows/bench.yml',
+      name: wfName,
+      path: wfPath,
       workflow_id: 10,
       run_number: 42,
       run_attempt: 1,
@@ -1178,42 +1180,49 @@ test('event trigger preflight reports missing workflow_job and workflow_run GitH
 
 test('concurrent firings of one trigger take turns: a daily budget of one and a concurrency of one each let one task through', async t => {
   const { store, adminActor } = await createFixture(t, 'issue');
-  const save = async (name, guardrails) => (await saveEventTrigger(store, adminActor, 'repo-1', {
+  const save = async (name, workflow, guardrails) => (await saveEventTrigger(store, adminActor, 'repo-1', {
     name,
     event: 'workflow_run',
     actor_id: 'auto',
     owner_id: 'self',
     maintainer_id: 'self',
-    filters: { workflow: 'bench.yml' },
+    filters: { workflow },
     guardrails: { exclude_bot_dispatched: false, cooldown_ms: 0, ...guardrails },
     task: { instruction: 'Diagnose the run' },
   })).trigger.id;
-  const budget = await save('Budget of one', { max_runs_per_day: 1, concurrency: 10 });
-  const overlap = await save('Concurrency of one', { max_runs_per_day: 10, concurrency: 1, overlap_policy: 'skip' });
+  const budget = await save('Budget of one', 'bench-budget.yml', { max_runs_per_day: 1, concurrency: 10 });
+  const overlap = await save('Concurrency of one', 'bench-overlap.yml', { max_runs_per_day: 10, concurrency: 1, overlap_policy: 'skip' });
 
-  // Both deliveries queue on the triggers' rows, so they decide one after the other however their reads interleaved.
-  let release, entered;
-  const held = new Promise(resolve => { release = resolve; }), inside = new Promise(resolve => { entered = resolve; });
-  const holder = store.pg.transaction(async sql => {
-    await sql`SELECT id FROM project_event_triggers WHERE id IN (${budget}, ${overlap}) FOR UPDATE`;
-    entered();
-    await held;
-  });
-  await inside;
-  const now = Date.parse('2026-12-10T03:00:00Z');
-  const firings = [60001, 60002].map(id =>
-    evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_run', makeWorkflowRunPayload({ id }), `del-race-${id}`, { now }));
-  const waiting = async () => Number((await store.pg.sql`SELECT count(*) AS n FROM pg_stat_activity
-    WHERE datname = current_database() AND wait_event_type = 'Lock'`)[0].n);
-  for (const end = Date.now() + 5_000; await waiting() < 2;) {
-    if (Date.now() > end) throw new Error('the firings never waited for the trigger');
-    await new Promise(resolve => setTimeout(resolve, 10));
-  }
-  release();
-  await holder;
-  const results = await Promise.all(firings);
+  // Test each trigger's concurrent firings (2 simultaneous deliveries + 1 lock holder = 3 PG connections, well inside test pool limit).
+  const runConcurrentPair = async (triggerId, runIds, path, name) => {
+    let release, entered;
+    const held = new Promise(resolve => { release = resolve; }), inside = new Promise(resolve => { entered = resolve; });
+    const holder = store.pg.transaction(async sql => {
+      await sql`SELECT id FROM project_event_triggers WHERE id = ${triggerId} FOR UPDATE`;
+      entered();
+      await held;
+    });
+    await inside;
+    const now = Date.parse('2026-12-10T03:00:00Z');
+    const firings = runIds.map(id =>
+      evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_run', makeWorkflowRunPayload({ id, path, name }), `del-race-${id}`, { now }));
+    const waiting = async () => Number((await store.pg.sql`SELECT count(*) AS n FROM pg_stat_activity
+      WHERE datname = current_database() AND wait_event_type = 'Lock'`)[0].n);
+    for (const end = Date.now() + 5_000; await waiting() < 2;) {
+      if (Date.now() > end) throw new Error('the firings never waited for the trigger');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    release();
+    await holder;
+    return await Promise.all(firings);
+  };
 
-  assert.deepEqual(results.map(r => r.matched), [2, 2]);
+  const results = [
+    ...(await runConcurrentPair(budget, [60001, 60002], '.github/workflows/bench-budget.yml', 'Bench Budget')),
+    ...(await runConcurrentPair(overlap, [60003, 60004], '.github/workflows/bench-overlap.yml', 'Bench Overlap')),
+  ];
+
+  assert.deepEqual(results.map(r => r.matched), [1, 1, 1, 1]);
   assert.equal(results.flatMap(r => r.createdTaskIds).length, 2);
   assert.deepEqual(
     results.flatMap(r => r.skipped).map(s => `${s.triggerId}:${s.status}`).sort(),

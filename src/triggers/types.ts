@@ -40,8 +40,32 @@ export const EVENT_TRIGGER_MANAGEMENT_COMMANDS = [
   'event_trigger.apply_script_proposal',
 ] as const;
 
+export const AUTOMATION_RULE_MANAGEMENT_QUERIES = [
+  'list_automation_rules',
+  'list_automation_runs',
+] as const;
+
+export const AUTOMATION_RULE_MANAGEMENT_COMMANDS = [
+  'automation_rule.save',
+  'automation_rule.reorder',
+] as const;
+
+export const RULE_SUGGESTION_MANAGEMENT_QUERIES = [
+  'list_rule_suggestions',
+  'get_rule_suggestion',
+] as const;
+
+export const RULE_SUGGESTION_MANAGEMENT_COMMANDS = [
+  'rule_suggestion.adopt',
+  'rule_suggestion.dismiss',
+] as const;
+
 export const EVENT_TRIGGER_MANAGEMENT_QUERY_SET = new Set<string>(EVENT_TRIGGER_MANAGEMENT_QUERIES);
 export const EVENT_TRIGGER_MANAGEMENT_COMMAND_SET = new Set<string>(EVENT_TRIGGER_MANAGEMENT_COMMANDS);
+export const AUTOMATION_RULE_MANAGEMENT_QUERY_SET = new Set<string>(AUTOMATION_RULE_MANAGEMENT_QUERIES);
+export const AUTOMATION_RULE_MANAGEMENT_COMMAND_SET = new Set<string>(AUTOMATION_RULE_MANAGEMENT_COMMANDS);
+export const RULE_SUGGESTION_MANAGEMENT_QUERY_SET = new Set<string>(RULE_SUGGESTION_MANAGEMENT_QUERIES);
+export const RULE_SUGGESTION_MANAGEMENT_COMMAND_SET = new Set<string>(RULE_SUGGESTION_MANAGEMENT_COMMANDS);
 
 export const EVENT_TRIGGER_TYPES = [
   'workflow_run',
@@ -51,6 +75,59 @@ export const EVENT_TRIGGER_TYPES = [
   'board_data.uploaded',
 ] as const;
 export type EventTriggerType = (typeof EVENT_TRIGGER_TYPES)[number];
+
+export const DISPATCH_AUTOMATION_EVENT_TYPES = [
+  'issue.opened',
+  'issue.updated',
+  'issue.mention',
+  'issue.labeled',
+  'issue.linked_pull_request',
+  'pull_request.opened',
+  'pull_request.synchronize',
+  'pull_request.updated',
+  'pull_request.mention',
+  'pull_request.labeled',
+  'pull_request.checks_failed',
+  'pull_request.conflicted',
+  'pull_request.patrol',
+  'review.published',
+  'development.stopped',
+  'release.manual',
+  'actions.run_failed',
+  'schedule.due',
+] as const;
+export type DispatchAutomationEventType = (typeof DISPATCH_AUTOMATION_EVENT_TYPES)[number];
+
+export const AUTOMATION_RULE_EVENT_TYPES = [
+  ...EVENT_TRIGGER_TYPES,
+  ...DISPATCH_AUTOMATION_EVENT_TYPES,
+] as const;
+export type AutomationRuleEventType = (typeof AUTOMATION_RULE_EVENT_TYPES)[number];
+
+export const AUTOMATION_RULE_ORIGINS = ['custom', 'builtin', 'migrated_standing', 'suggested'] as const;
+export type AutomationRuleOrigin = (typeof AUTOMATION_RULE_ORIGINS)[number];
+
+export const BUILTIN_AUTOMATION_RULE_KEYS = [
+  'issue-opened',
+  'pull-request-opened',
+  'pull-request-push',
+  'issue-update',
+  'pull-request-update',
+  'actions-run-failed',
+] as const;
+export type BuiltinAutomationRuleKey = (typeof BUILTIN_AUTOMATION_RULE_KEYS)[number];
+
+export const DISPATCH_RULE_ACTIONS = [
+  'create',
+  'continue',
+  'continue_active',
+  'continue_or_create',
+  'ignore',
+] as const;
+export type DispatchRuleAction = (typeof DISPATCH_RULE_ACTIONS)[number];
+
+export const RULE_SUGGESTION_STATUSES = ['pending', 'adopted', 'dismissed', 'expired'] as const;
+export type RuleSuggestionStatus = (typeof RULE_SUGGESTION_STATUSES)[number];
 
 export const EVENT_TRIGGER_ACTION_MODES = ['task', 'script', 'dispatch_ai', 'ignore'] as const;
 export type EventTriggerActionMode = (typeof EVENT_TRIGGER_ACTION_MODES)[number];
@@ -94,6 +171,12 @@ export type EventTriggerTargetMode = (typeof EVENT_TRIGGER_TARGET_MODES)[number]
 
 export const EVENT_TRIGGER_LIMITS = {
   max_triggers_per_repo: 30,
+  max_automation_rules_per_repo: 100,
+  default_rule_priority: 100,
+  suggested_rule_priority: 150,
+  migrated_standing_priority_base: 200,
+  min_rule_priority: 1,
+  max_rule_priority: 10000,
   max_name_length: 120,
   max_instruction_length: 8000,
   max_dispatch_instruction_length: 4000,
@@ -131,6 +214,9 @@ export interface EventTriggerFilters {
   path_prefix?: string;
   rule_ids?: string[];
   sources?: EventTriggerBoardDataSource[];
+  labels_any?: string[];
+  labels_none?: string[];
+  actor?: string;
 }
 
 export interface EventTriggerGuardrails {
@@ -170,9 +256,17 @@ export interface EventTriggerDispatchAiConfig {
 export interface EventTriggerSpec {
   name: string;
   enabled: boolean;
-  event: EventTriggerType;
+  event: AutomationRuleEventType;
   action_mode: EventTriggerActionMode;
   permissions: GithubPermissionGrant;
+  priority?: number;
+  stop_on_match?: boolean;
+  dispatch_action?: DispatchRuleAction;
+  role?: string;
+  writes?: string[];
+  reason?: string;
+  standing_revision?: number;
+  standing_bypass?: boolean;
   actor_id: string;
   owner_id: string;
   maintainer_id: string;
@@ -189,6 +283,7 @@ export type EventTriggerState = 'active' | 'paused' | 'deleted';
 
 export type EventTriggerRunStatus =
   | 'created'
+  | 'continued'
   | 'script_done'
   | 'script_skipped'
   | 'script_escalated'
@@ -267,6 +362,15 @@ export interface EventTriggerView {
   enabled: boolean;
   state: EventTriggerState;
   reason: string | null;
+  priority: number;
+  rule_origin: AutomationRuleOrigin;
+  builtin_key: BuiltinAutomationRuleKey | null;
+  standing_rule_id: string | null;
+  source_suggestion_id: string | null;
+  stop_on_match: boolean;
+  policy_switch_key: string | null;
+  dispatch_action: DispatchRuleAction | null;
+  event_category: 'ci_webhook' | 'board_data' | 'issue_pr' | 'actions' | 'other';
   creator_id: string;
   owner_id: string;
   maintainer_id: string;
@@ -285,6 +389,115 @@ export interface EventTriggerView {
   latest_run: EventTriggerRunRecord | null;
   created_at: number;
   updated_at: number;
+}
+
+export type AutomationRunOutcomeCategory =
+  | 'matched'
+  | 'script_done'
+  | 'script_fallback'
+  | 'dispatched_ai'
+  | 'ignored'
+  | 'skipped'
+  | 'failed';
+
+export interface AutomationRuleRunAuditRecord {
+  run_id: string;
+  source_kind: 'automation_rule' | 'dispatch_ai' | 'standing_rule' | 'filtered';
+  project_id: string;
+  rule_id: string | null;
+  rule_name: string | null;
+  rule_origin: AutomationRuleOrigin | null;
+  builtin_key: BuiltinAutomationRuleKey | null;
+  standing_rule_id: string | null;
+  priority: number | null;
+  event_type: string;
+  dedup_key: string;
+  delivery_id: string | null;
+  action_mode: EventTriggerActionMode | null;
+  status: string;
+  outcome_category: AutomationRunOutcomeCategory;
+  reason: string | null;
+  task_id: string | null;
+  dispatch_event_id: string | null;
+  model: string | null;
+  dispatch_decision: string | null;
+  script_decision: 'ignore' | 'match' | 'unknown' | 'error' | null;
+  script_outcome: 'done' | 'skip' | 'escalate' | 'error' | null;
+  script_revision: number | null;
+  script_duration_ms: number | null;
+  script_error_code: string | null;
+  script_error_line: number | null;
+  object_type: string | null;
+  object_number: number | null;
+  facts: Record<string, unknown>;
+  created_at_ms: number;
+  created_at: string;
+}
+
+export interface RuleSuggestionSampleEvent {
+  event_id: string;
+  event_type: string;
+  object_type: string | null;
+  object_number: number | null;
+  summary: string;
+  decision: string;
+  reason: string;
+  model: string;
+  url: string | null;
+  created_at: string;
+  decided_at: string | null;
+}
+
+export interface RuleSuggestionCandidateRule {
+  name: string;
+  event: AutomationRuleEventType;
+  priority: number;
+  action_mode: EventTriggerActionMode;
+  dispatch_action: DispatchRuleAction;
+  filters: EventTriggerFilters;
+  filter_script: string | null;
+  permissions: GithubPermissionGrant;
+  role: string | null;
+  writes: string[];
+  reason: string;
+}
+
+export interface AutomationRuleSuggestionView {
+  id: string;
+  project_id: string;
+  pattern_fingerprint: string;
+  status: RuleSuggestionStatus;
+  event_type: AutomationRuleEventType;
+  pattern: EventTriggerFilters;
+  decision_kind: DispatchRuleAction;
+  suggested_role: string | null;
+  suggested_writes: string[];
+  suggested_permissions: GithubPermissionGrant;
+  permission_display: PermissionGrantDisplay;
+  candidate_rule: RuleSuggestionCandidateRule;
+  window_days: number;
+  configured_retention_days: number | null;
+  window_start_at: string;
+  window_end_at: string;
+  total_matches: number;
+  consistent_matches: number;
+  consistency_ratio: number;
+  estimated_ai_calls_saved: number;
+  estimated_monthly_ai_calls_saved: number;
+  sample_events: RuleSuggestionSampleEvent[];
+  adopted_rule_id: string | null;
+  adopted_by: string | null;
+  adopted_at: string | null;
+  dismissed_by: string | null;
+  dismissed_at: string | null;
+  dismiss_reason: string | null;
+  cooldown_until_ms: number | null;
+  expired_reason: string | null;
+  expired_at: string | null;
+  created_at_ms: number;
+  updated_at_ms: number;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface BoardDataUploadedTriggerEvent {

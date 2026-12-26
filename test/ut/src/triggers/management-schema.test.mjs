@@ -1,7 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { commands, commandSchema, managementTools, querySchema, validate } from '../../../../dist/management/catalog.js';
-import { EVENT_TRIGGER_MANAGEMENT_COMMANDS, EVENT_TRIGGER_MANAGEMENT_QUERIES } from '../../../../dist/triggers/types.js';
+import {
+  AUTOMATION_RULE_MANAGEMENT_COMMANDS,
+  AUTOMATION_RULE_MANAGEMENT_QUERIES,
+  EVENT_TRIGGER_MANAGEMENT_COMMANDS,
+  EVENT_TRIGGER_MANAGEMENT_QUERIES,
+  RULE_SUGGESTION_MANAGEMENT_COMMANDS,
+  RULE_SUGGESTION_MANAGEMENT_QUERIES,
+} from '../../../../dist/triggers/types.js';
 
 test('the API and assistant expose the trigger commands in service order with the same arguments', () => {
   const isTrigger = name => name.startsWith('event_trigger.');
@@ -86,4 +93,42 @@ test('event_trigger.save accepts status/check_run, action_mode, unified permissi
   assert.ok(EVENT_TRIGGER_MANAGEMENT_QUERIES.includes('describe_automation_script_sdk'));
   assert.ok(EVENT_TRIGGER_MANAGEMENT_QUERIES.includes('preview_event_trigger_script'));
   assert.ok(EVENT_TRIGGER_MANAGEMENT_QUERIES.includes('list_event_trigger_script_revisions'));
+});
+
+test('unified M2 automation_rule.* and rule_suggestion.* management queries & commands validate cleanly', () => {
+  for (const q of [...AUTOMATION_RULE_MANAGEMENT_QUERIES, ...RULE_SUGGESTION_MANAGEMENT_QUERIES]) {
+    assert.ok(querySchema.properties.operation.enum.includes(q), `querySchema should include ${q}`);
+  }
+  for (const cmd of [...AUTOMATION_RULE_MANAGEMENT_COMMANDS, ...RULE_SUGGESTION_MANAGEMENT_COMMANDS]) {
+    assert.ok(commandSchema.properties.operation.enum.includes(cmd), `commandSchema should include ${cmd}`);
+    assert.equal(commands[cmd].capability, 'config.write', cmd);
+  }
+  validate(commands['automation_rule.save'].arguments, {
+    name: 'Ignore docs label',
+    event: 'issue.labeled',
+    priority: 120,
+    action_mode: 'ignore',
+    filters: { labels_any: ['docs'] },
+    reason: 'Routine docs issues ignored',
+  });
+  validate(commands['automation_rule.reorder'].arguments, {
+    priorities: [{ id: 'rule_1', priority: 10 }, { id: 'rule_2', priority: 20 }],
+  });
+  validate(commands['rule_suggestion.adopt'].arguments, {
+    id: 'ars_1234',
+    overrides: {
+      priority: 140,
+      filters: { labels_any: ['docs'] },
+      permissions: { github_write_tier: 'none', capabilities: [] },
+    },
+  });
+  validate(commands['rule_suggestion.dismiss'].arguments, { id: 'ars_1234', reason: 'Not needed yet' });
+  assert.throws(
+    () => validate(commands['rule_suggestion.adopt'].arguments, {}),
+    { code: 'invalid_management_arguments' },
+  );
+  assert.throws(
+    () => validate(commands['automation_rule.reorder'].arguments, { priorities: [] }),
+    { code: 'invalid_management_arguments' },
+  );
 });
