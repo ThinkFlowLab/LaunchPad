@@ -157,7 +157,7 @@ async function mergeRequest(s:Store,user:Actor,method:string,url:URL,input:Json,
  }
  const checked=await checks(s,github,taskId,head);if(checked.failed&&candidate?.local_sha&&task!.workspace_id){await retryFailedChecks(s,task!,base,head,pr);return {merged:false,status:'integrating',task_id:task!.id};}if(checked.failed||checked.pending)fail(409,'merge_checks_not_green');
  await auditTask(s,user.id,'task.merge.authorized',taskId,String(task!.repository_id));
- const publisher=new Publisher(s,github,task!,validate);
+ const publisher=new Publisher(s,github,task!,async()=>{await validate();await gate('merge');});
  const merged=await publisher.effect('merge:'+head,'merge',{pr:result.pr_number,sha:head,method:input.merge_method,actor:user.id},()=>github.request('PUT',github.path('/pulls/'+result.pr_number+'/merge'),{sha:head,merge_method:input.merge_method}),async()=>{const current=await github.object('review.pr',result.pr_number);return current.merged&&current.head.sha===head?{merged:true,sha:current.merge_commit_sha,reconciled:true}:null;});
  if(merged.merged!==true)fail(409,'merge_not_confirmed');
  return evolved(s,task!,head,{merged:true,sha:merged.sha,pr_number:result.pr_number},user);
