@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { Row, Store } from '../storage/database.js';
+import { channelGet } from '../channels/repo.js';
 import {
   authorize,
   createProjectServicePrincipal,
@@ -20,20 +21,49 @@ import { validateWorkflowDispatchPolicy } from '../tasks/workflow-dispatch.js';
 import { liveRoleConfiguration } from '../roles/definition.js';
 import { readPolicy } from '../projects/repo/configuration.js';
 import { oldSql } from '../db/old-sql.js';
-import { matchesBranchPattern, matchesWorkflowPattern } from '../public-board/extension-triggers.js';
+import { ceilingTitles, covers, lowestTier, projectCeiling, type Ceiling, type WriteTier } from '../projects/ceiling.js';
+import { autoMergePolicy } from '../github/merge-policy.js';
+import { principalMaintainer } from '../github/merge-policy.js';
+import { githubWriteTier, type RolePermissions } from '../roles/permissions.js';
 import {
+  capGrantTierByCeiling,
+  formatPermissionGrantDisplay,
+  permissionGrantFromWrites,
+  permissionGrantRequiredCeiling,
+  permissionGrantToWrites,
+  validateGithubPermissionGrant,
+  type GithubGrantCapability,
+  type GithubPermissionGrant,
+  type GithubWriteGrantTier,
+} from '../projects/permission-grant.js';
+import {
+  describeAutomationScriptSdk,
   describeEventSchemas,
   detectScriptDataDependencies,
+  dryRunAutomationScript,
   dryRunFilterScript,
   fromChannelEventItem,
   fromProjectTriggerFacts,
   resolveCanonicalEventType,
+  validateAutomationScript,
   validateFilterScript,
   EVENT_FILTER_LIMITS,
+  type AutomationScriptHostResponse,
   type CanonicalEventEnvelope,
   type EventSurface,
 } from '../events/index.js';
+import { readRepository } from '../tasks/repo/reads.js';
+import { createAutomationScriptHostHandlers } from './script-host.js';
 import {
+  applyEventTriggerScriptProposal,
+  listEventTriggerScriptRevisions,
+  recordAutomationScriptRevision,
+  rollbackEventTriggerScript,
+  structuredMatchesEventEnvelope,
+} from './script-assist.js';
+import {
+  AUTOMATION_SCRIPT_SELF_HEAL_MODES,
+  EVENT_TRIGGER_ACTION_MODES,
   EVENT_TRIGGER_ALLOWED_WRITES,
   EVENT_TRIGGER_BOARD_DATA_SOURCES,
   EVENT_TRIGGER_CONCLUSIONS,
@@ -43,18 +73,24 @@ import {
   EVENT_TRIGGER_MANAGEMENT_QUERIES,
   EVENT_TRIGGER_MANAGEMENT_QUERY_SET,
   EVENT_TRIGGER_OVERLAP_POLICIES,
+  EVENT_TRIGGER_STATUS_STATES,
   EVENT_TRIGGER_TARGET_MODES,
   EVENT_TRIGGER_TYPES,
+  type AutomationScriptSelfHealMode,
+  type EventTriggerActionMode,
   type EventTriggerAllowedWrite,
   type EventTriggerBoardDataSource,
+  type EventTriggerDispatchAiConfig,
   type EventTriggerFilters,
   type EventTriggerGuardrails,
   type EventTriggerOverlapPolicy,
   type EventTriggerPreflightWarning,
   type EventTriggerRunRecord,
   type EventTriggerRunStatus,
+  type EventTriggerScriptConfig,
   type EventTriggerSpec,
   type EventTriggerState,
+  type EventTriggerStatusState,
   type EventTriggerTargetMode,
   type EventTriggerTaskConfig,
   type EventTriggerType,
@@ -71,11 +107,26 @@ export {
 
 const REQUIRED_SERVICE_CAPABILITIES = ['tasks.read', 'schedules.manage', 'tasks.write'] as const;
 const EVENT_TYPE_SET = new Set<string>(EVENT_TRIGGER_TYPES);
+const ACTION_MODE_SET = new Set<string>(EVENT_TRIGGER_ACTION_MODES);
+const SELF_HEAL_MODE_SET = new Set<string>(AUTOMATION_SCRIPT_SELF_HEAL_MODES);
 const WRITE_SET = new Set<string>(EVENT_TRIGGER_ALLOWED_WRITES);
 const CONCLUSION_SET = new Set<string>(EVENT_TRIGGER_CONCLUSIONS);
+const STATUS_STATE_SET = new Set<string>(EVENT_TRIGGER_STATUS_STATES);
 const BOARD_SOURCE_SET = new Set<string>(EVENT_TRIGGER_BOARD_DATA_SOURCES);
 const OVERLAP_SET = new Set<string>(EVENT_TRIGGER_OVERLAP_POLICIES);
 const TARGET_MODE_SET = new Set<string>(EVENT_TRIGGER_TARGET_MODES);
+
+const TASK_ALLOWED_CAPABILITIES: readonly GithubGrantCapability[] = [
+  'review',
+  'pull_request',
+  'actions_rerun',
+  'workflow_dispatch',
+  'board_data',
+];
+const SCRIPT_ALLOWED_CAPABILITIES: readonly GithubGrantCapability[] = [
+  'workflow_dispatch',
+  'board_data',
+];
 
 const MISSING_SERVICE_IDENTITY_MSG =
   'actor_id is not a service identity of this project. For a new event trigger pass actor_id "auto" to reuse or create the project service identity.';
@@ -88,6 +139,82 @@ function stableHash(value: unknown): string {
         ? Object.fromEntries(Object.entries(v as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b)).map(([k, val]) => [k, norm(val)]))
         : v;
   return createHash('sha256').update(JSON.stringify(norm(value))).digest('hex').slice(0, 32);
+}
+
+/**
+ * Resolves the live GitHub write tier held by the operator or Feishu group binding saving an event trigger (#423).
+ * Used for double-cap enforcement: `requiredCeiling <= min(projectCeiling, actorTier)`.
+ */
+export async function resolveEventTriggerActorTier(
+  store: Store,
+  actor: ActorContext,
+  projectId: string,
+  options: { callerTier?: WriteTier | null } = {},
+): Promise<WriteTier> {
+  const binding = await channelGet(
+    store,
+    'SELECT enabled, permissions FROM channel_service_bindings WHERE principal_id=? LIMIT 1',
+    actor.principal_id,
+  );
+  let baseTier: WriteTier;
+  if (binding) {
+    if (!Number(binding.enabled)) {
+      baseTier = 'read';
+    } else {
+      let perms: RolePermissions = {};
+      try { perms = JSON.parse(String(binding.permissions || '{}')) as RolePermissions; } catch { perms = {}; }
+      baseTier = githubWriteTier(perms, 'assistant');
+    }
+  } else {
+    const principal = store.directory.principal(actor.principal_id);
+    if (principal?.kind === 'human') {
+      if (store.directory.userOfPrincipal(actor.principal_id)?.role === 'super_admin') {
+        baseTier = 'merge';
+      } else {
+        const ghIds = store.directory.identities(actor.principal_id)
+          .filter(i => i.provider === 'github' && i.status !== 'revoked' && i.external_actor)
+          .map(i => String(i.external_actor));
+        let collabRole: string | null = null;
+        if (ghIds.length) {
+          const rows = await store.pg.sql`
+            SELECT role
+              FROM github_repository_collaborators
+             WHERE repository_id = ${projectId}
+               AND github_user_id = ANY(${ghIds}::text[])
+          `;
+          const rankOf = (r: string) => {
+            const v = r.toLowerCase();
+            if (v === 'admin' || v === 'maintain' || v === 'write') return 3;
+            if (v === 'triage') return 2;
+            return 1;
+          };
+          for (const row of rows) {
+            const r = String(row.role || '').toLowerCase();
+            if (!collabRole || rankOf(r) > rankOf(collabRole)) collabRole = r;
+          }
+        }
+        if (collabRole === 'admin' || collabRole === 'maintain' || collabRole === 'write') {
+          baseTier = 'merge';
+        } else if (collabRole === 'triage') {
+          baseTier = 'issue';
+        } else if (collabRole !== null) {
+          baseTier = 'read';
+        } else if (principalMaintainer(store, actor.principal_id, projectId)) {
+          baseTier = 'merge';
+        } else {
+          baseTier = 'read';
+        }
+      }
+    } else if (options.callerTier) {
+      baseTier = options.callerTier;
+    } else {
+      return fail(403, 'event_trigger_actor_forbidden', undefined, {
+        message: '仅允许人类项目管理员或受控飞书群绑定配置事件触发规则。',
+      });
+    }
+  }
+
+  return options.callerTier ? lowestTier([baseTier, options.callerTier]) : baseTier;
 }
 
 function validateTriggerName(raw: unknown, field = 'name'): string {
@@ -117,7 +244,11 @@ function validateFilters(event: EventTriggerType, raw: unknown): EventTriggerFil
     ? ['action', 'workflow', 'branch', 'conclusions', 'trigger_events']
     : event === 'workflow_job'
       ? ['action', 'workflow', 'job_name', 'branch', 'conclusions']
-      : ['path_prefix', 'rule_ids', 'sources'];
+      : event === 'status'
+        ? ['context', 'state', 'states', 'branch']
+        : event === 'check_run'
+          ? ['action', 'check_name', 'branch', 'conclusions']
+          : ['path_prefix', 'rule_ids', 'sources'];
   for (const key of Object.keys(input)) {
     if (!allowedKeys.includes(key)) {
       fail(400, 'invalid_event_trigger_filters', `filters.${key}`);
@@ -179,6 +310,74 @@ function validateFilters(event: EventTriggerType, raw: unknown): EventTriggerFil
           }
         }
         out.trigger_events = list;
+      }
+    }
+    return out;
+  }
+
+  if (event === 'status') {
+    const context = validateOptionalPattern(input.context, EVENT_TRIGGER_LIMITS.max_context_length, 'filters.context', true);
+    if (context) out.context = context;
+
+    const branch = validateOptionalPattern(input.branch, EVENT_TRIGGER_LIMITS.max_branch_length, 'filters.branch', true);
+    if (branch) out.branch = branch;
+
+    if (input.state !== undefined && input.state !== null && input.state !== '') {
+      const st = typeof input.state === 'string' ? input.state.trim().toLowerCase() : '';
+      if (!STATUS_STATE_SET.has(st)) fail(400, 'invalid_event_trigger_filters', 'filters.state');
+      out.state = st as EventTriggerStatusState;
+    }
+
+    if (input.states !== undefined && input.states !== null) {
+      if (!Array.isArray(input.states) || input.states.length > EVENT_TRIGGER_STATUS_STATES.length) {
+        fail(400, 'invalid_event_trigger_filters', 'filters.states');
+      }
+      if (input.states.length > 0) {
+        const seen = new Set<EventTriggerStatusState>();
+        const list: EventTriggerStatusState[] = [];
+        for (let i = 0; i < input.states.length; i++) {
+          const val = typeof input.states[i] === 'string' ? input.states[i].trim().toLowerCase() : '';
+          if (!STATUS_STATE_SET.has(val)) fail(400, 'invalid_event_trigger_filters', `filters.states[${i}]`);
+          const typed = val as EventTriggerStatusState;
+          if (!seen.has(typed)) {
+            seen.add(typed);
+            list.push(typed);
+          }
+        }
+        out.states = list;
+      }
+    }
+    return out;
+  }
+
+  if (event === 'check_run') {
+    if (input.action !== undefined && input.action !== null && input.action !== '' && input.action !== 'completed') {
+      fail(400, 'invalid_event_trigger_filters', 'filters.action');
+    }
+    out.action = 'completed';
+
+    const checkName = validateOptionalPattern(input.check_name, EVENT_TRIGGER_LIMITS.max_check_name_length, 'filters.check_name', true);
+    if (checkName) out.check_name = checkName;
+
+    const branch = validateOptionalPattern(input.branch, EVENT_TRIGGER_LIMITS.max_branch_length, 'filters.branch', true);
+    if (branch) out.branch = branch;
+
+    if (input.conclusions !== undefined && input.conclusions !== null) {
+      if (!Array.isArray(input.conclusions) || input.conclusions.length > EVENT_TRIGGER_CONCLUSIONS.length) {
+        fail(400, 'invalid_event_trigger_filters', 'filters.conclusions');
+      }
+      if (input.conclusions.length > 0) {
+        const seen = new Set<string>();
+        const list: string[] = [];
+        for (let i = 0; i < input.conclusions.length; i++) {
+          const val = typeof input.conclusions[i] === 'string' ? input.conclusions[i].trim().toLowerCase() : '';
+          if (!CONCLUSION_SET.has(val)) fail(400, 'invalid_event_trigger_filters', `filters.conclusions[${i}]`);
+          if (!seen.has(val)) {
+            seen.add(val);
+            list.push(val);
+          }
+        }
+        out.conclusions = list;
       }
     }
     return out;
@@ -300,13 +499,72 @@ function validateTriggerMaxScriptErrorEscalations(raw: unknown, fallback?: numbe
   return val;
 }
 
+async function validateBoardDataRuleBindings(
+  store: Store,
+  actor: ActorContext,
+  projectId: string,
+  rawRuleIds: unknown,
+  field: string,
+): Promise<string[]> {
+  await assertHumanBoardAdminActor(store, actor);
+  if (!Array.isArray(rawRuleIds) || rawRuleIds.length === 0 || rawRuleIds.length > 20) {
+    return fail(400, 'board_data_rules_required', field);
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (let i = 0; i < rawRuleIds.length; i++) {
+    const id = typeof rawRuleIds[i] === 'string' ? rawRuleIds[i].trim() : '';
+    if (!id) fail(400, 'invalid_board_data_rule_ids', `${field}[${i}]`);
+    const rule = await getBoardTaskDataRule(store, projectId, id);
+    if (!rule) fail(404, 'board_task_data_rule_not_found', `${field}[${i}]`);
+    if (!seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return out;
+}
+
+function assertDoubleCapPermissions(
+  store: Store,
+  projectId: string,
+  policy: Row | undefined,
+  actorTier: WriteTier,
+  grant: GithubPermissionGrant,
+  field = 'permissions',
+): void {
+  if (!policy?.enabled) {
+    fail(403, 'task_software_disabled', field, { message: '项目已停用。' });
+  }
+  const ceiling = projectCeiling(store, projectId, policy);
+  const needed = permissionGrantRequiredCeiling(grant);
+  if (!covers(ceiling, needed)) {
+    fail(403, 'capability_ceiling', field, {
+      needed,
+      ceiling,
+      message: `项目当前权限上限为「${ceilingTitles[ceiling]}」（${ceiling}），此规则声明的权限需要「${ceilingTitles[needed]}」（${needed}）。`,
+    });
+  }
+  if (!covers(actorTier, needed)) {
+    fail(403, 'event_trigger_actor_tier_insufficient', field, {
+      needed,
+      actor_tier: actorTier,
+      message: `当前操作人/群绑定的 GitHub 写档位为「${ceilingTitles[actorTier]}」（${actorTier}），不足以授予需要「${ceilingTitles[needed]}」（${needed}）的规则权限（禁止越权创建或提权规则）。`,
+    });
+  }
+}
+
 async function validateTaskConfig(
   store: Store,
   actor: ActorContext,
   projectId: string,
   raw: unknown,
   event: EventTriggerType,
-): Promise<EventTriggerTaskConfig> {
+  explicitPermissions: GithubPermissionGrant | null,
+  policy: Row | undefined,
+  actorTier: WriteTier,
+  existingTier?: GithubWriteGrantTier | null,
+): Promise<{ task: EventTriggerTaskConfig; permissions: GithubPermissionGrant }> {
   const input: Record<string, any> = object(raw);
   for (const key of Object.keys(input)) {
     if (!['instruction', 'summary_template', 'target_mode', 'target_branch', 'writes', 'workflow_dispatch_policy', 'board_data_rule_ids', 'file_issues', 'executor_role'].includes(key)) {
@@ -348,7 +606,7 @@ async function validateTaskConfig(
     if (clean) targetBranch = clean;
   }
 
-  const writes: EventTriggerAllowedWrite[] = [];
+  const rawWrites: EventTriggerAllowedWrite[] = [];
   if (input.writes !== undefined && input.writes !== null) {
     if (!Array.isArray(input.writes) || input.writes.length > EVENT_TRIGGER_ALLOWED_WRITES.length) {
       fail(400, 'invalid_event_trigger_task', 'task.writes');
@@ -362,13 +620,23 @@ async function validateTaskConfig(
       const typed = w as EventTriggerAllowedWrite;
       if (!seen.has(typed)) {
         seen.add(typed);
-        writes.push(typed);
+        rawWrites.push(typed);
       }
     }
   }
 
-  const policy = await readPolicy(store, projectId);
-  for (const w of writes) {
+  const ceiling = projectCeiling(store, projectId, policy);
+  const defaultLegacyGithubTier = existingTier && existingTier !== 'none'
+    ? existingTier
+    : capGrantTierByCeiling('issue', ceiling === 'read' ? 'issue' : ceiling);
+  const permissions: GithubPermissionGrant = explicitPermissions
+    ?? permissionGrantFromWrites(rawWrites, null, defaultLegacyGithubTier);
+
+  // Enforce double-cap: project capability_ceiling AND operator/group binding actorTier.
+  assertDoubleCapPermissions(store, projectId, policy, actorTier, permissions, explicitPermissions ? 'permissions' : 'task.writes');
+
+  const syncedWrites = permissionGrantToWrites(permissions) as EventTriggerAllowedWrite[];
+  for (const w of syncedWrites) {
     const refusal = projectRefusal(store, projectId, w, policy);
     if (refusal) {
       fail(refusal.code === 'invalid_task_writes' ? 400 : 403, refusal.code, 'task.writes', { write: w, ...refusal });
@@ -376,7 +644,7 @@ async function validateTaskConfig(
   }
 
   let workflowDispatchPolicy = undefined;
-  if (writes.includes('workflow_dispatch') || input.workflow_dispatch_policy !== undefined) {
+  if (syncedWrites.includes('workflow_dispatch') || input.workflow_dispatch_policy !== undefined) {
     if (input.workflow_dispatch_policy === undefined || input.workflow_dispatch_policy === null) {
       fail(400, 'workflow_dispatch_policy_required', 'task.workflow_dispatch_policy');
     }
@@ -384,24 +652,14 @@ async function validateTaskConfig(
   }
 
   let boardDataRuleIds: string[] | undefined;
-  if (writes.includes('board_data') || (input.board_data_rule_ids !== undefined && input.board_data_rule_ids !== null)) {
-    // Binding board_data write rules to an automated trigger requires human admin authority (same redline as board config).
-    await assertHumanBoardAdminActor(store, actor);
-    if (!Array.isArray(input.board_data_rule_ids) || input.board_data_rule_ids.length === 0 || input.board_data_rule_ids.length > 20) {
-      fail(400, 'board_data_rules_required', 'task.board_data_rule_ids');
-    }
-    const seen = new Set<string>();
-    boardDataRuleIds = [];
-    for (let i = 0; i < input.board_data_rule_ids.length; i++) {
-      const id = typeof input.board_data_rule_ids[i] === 'string' ? input.board_data_rule_ids[i].trim() : '';
-      if (!id) fail(400, 'invalid_board_data_rule_ids', `task.board_data_rule_ids[${i}]`);
-      const rule = await getBoardTaskDataRule(store, projectId, id);
-      if (!rule) fail(404, 'board_task_data_rule_not_found', `task.board_data_rule_ids[${i}]`);
-      if (!seen.has(id)) {
-        seen.add(id);
-        boardDataRuleIds.push(id);
-      }
-    }
+  if (syncedWrites.includes('board_data') || (input.board_data_rule_ids !== undefined && input.board_data_rule_ids !== null)) {
+    boardDataRuleIds = await validateBoardDataRuleBindings(
+      store,
+      actor,
+      projectId,
+      input.board_data_rule_ids,
+      'task.board_data_rule_ids',
+    );
   }
 
   let fileIssues: boolean | undefined;
@@ -422,16 +680,134 @@ async function validateTaskConfig(
   }
 
   return {
-    instruction,
-    ...(summaryTemplate ? { summary_template: summaryTemplate } : {}),
-    ...(targetMode ? { target_mode: targetMode } : {}),
-    ...(targetBranch ? { target_branch: targetBranch } : {}),
-    writes,
-    ...(workflowDispatchPolicy ? { workflow_dispatch_policy: workflowDispatchPolicy } : {}),
-    ...(boardDataRuleIds ? { board_data_rule_ids: boardDataRuleIds } : {}),
-    ...(fileIssues !== undefined ? { file_issues: fileIssues } : {}),
-    ...(executorRole !== undefined ? { executor_role: executorRole } : {}),
+    task: {
+      instruction,
+      ...(summaryTemplate ? { summary_template: summaryTemplate } : {}),
+      ...(targetMode ? { target_mode: targetMode } : {}),
+      ...(targetBranch ? { target_branch: targetBranch } : {}),
+      writes: syncedWrites,
+      ...(workflowDispatchPolicy ? { workflow_dispatch_policy: workflowDispatchPolicy } : {}),
+      ...(boardDataRuleIds ? { board_data_rule_ids: boardDataRuleIds } : {}),
+      ...(fileIssues !== undefined ? { file_issues: fileIssues } : {}),
+      ...(executorRole !== undefined ? { executor_role: executorRole } : {}),
+    },
+    permissions,
   };
+}
+
+async function validateScriptConfig(
+  store: Store,
+  actor: ActorContext,
+  projectId: string,
+  raw: unknown,
+  permissions: GithubPermissionGrant,
+  existingScript?: EventTriggerScriptConfig,
+): Promise<EventTriggerScriptConfig> {
+  const input: Record<string, any> = raw !== undefined && raw !== null ? object(raw) : existingScript ? { ...existingScript } : fail(400, 'invalid_event_trigger_script', 'script');
+  for (const key of Object.keys(input)) {
+    if (!['code', 'fallback_role', 'self_heal_mode', 'max_auto_heals_per_day', 'updated_summary', 'workflow_dispatch_policy', 'board_data_rule_ids'].includes(key)) {
+      fail(400, 'invalid_event_trigger_script', `script.${key}`);
+    }
+  }
+  const code = typeof input.code === 'string' ? input.code : existingScript?.code ?? '';
+  if (!code.trim()) {
+    fail(400, 'invalid_event_trigger_script', 'script.code', { reason: 'Deterministic script code cannot be empty.' });
+  }
+  const checked = await validateAutomationScript(code);
+  if (!checked.valid) {
+    fail(400, 'invalid_event_trigger_script', 'script.code', {
+      error_code: checked.error_code ?? 'syntax_error',
+      reason: checked.reason ?? 'Invalid automation script',
+      line: checked.line ?? null,
+      ...(checked.forbidden_apis?.length ? { forbidden_apis: checked.forbidden_apis } : {}),
+    });
+  }
+
+  let fallbackRole = existingScript?.fallback_role || 'dev';
+  if (input.fallback_role !== undefined && input.fallback_role !== null && input.fallback_role !== '') {
+    if (typeof input.fallback_role !== 'string') fail(400, 'invalid_event_trigger_script', 'script.fallback_role');
+    const cleanRole = input.fallback_role.trim();
+    const roleDef = (await liveRoleConfiguration(store, projectId)).roles.find(r => r.role_id === cleanRole && r.enabled && r.kind !== 'evaluator');
+    if (!roleDef) fail(400, 'task_executor_unavailable', 'script.fallback_role');
+    fallbackRole = cleanRole;
+  }
+
+  let selfHealMode: AutomationScriptSelfHealMode = existingScript?.self_heal_mode ?? 'auto_apply';
+  if (input.self_heal_mode !== undefined && input.self_heal_mode !== null && input.self_heal_mode !== '') {
+    const rawMode = String(input.self_heal_mode).trim().toLowerCase();
+    if (!SELF_HEAL_MODE_SET.has(rawMode)) {
+      fail(400, 'invalid_event_trigger_script', 'script.self_heal_mode', { allowed: [...AUTOMATION_SCRIPT_SELF_HEAL_MODES] });
+    }
+    selfHealMode = rawMode as AutomationScriptSelfHealMode;
+  }
+
+  let maxAutoHeals = existingScript?.max_auto_heals_per_day ?? EVENT_TRIGGER_LIMITS.default_script_auto_heals_per_day;
+  if (input.max_auto_heals_per_day !== undefined && input.max_auto_heals_per_day !== null) {
+    const val = Number(input.max_auto_heals_per_day);
+    if (!Number.isSafeInteger(val) || val < 1 || val > EVENT_TRIGGER_LIMITS.max_script_auto_heals_per_day) {
+      fail(400, 'invalid_event_trigger_script', 'script.max_auto_heals_per_day');
+    }
+    maxAutoHeals = val;
+  }
+
+  let updatedSummary: string | null = existingScript?.updated_summary ?? null;
+  if (input.updated_summary !== undefined) {
+    if (input.updated_summary === null || input.updated_summary === '') {
+      updatedSummary = null;
+    } else if (typeof input.updated_summary !== 'string' || input.updated_summary.trim().length > EVENT_TRIGGER_LIMITS.max_script_summary_length) {
+      fail(400, 'invalid_event_trigger_script', 'script.updated_summary');
+    } else {
+      updatedSummary = input.updated_summary.trim();
+    }
+  }
+
+  let workflowDispatchPolicy = existingScript?.workflow_dispatch_policy;
+  if (permissions.capabilities.includes('workflow_dispatch') || input.workflow_dispatch_policy !== undefined) {
+    const rawPolicy = input.workflow_dispatch_policy !== undefined ? input.workflow_dispatch_policy : workflowDispatchPolicy;
+    if (!rawPolicy) fail(400, 'workflow_dispatch_policy_required', 'script.workflow_dispatch_policy');
+    workflowDispatchPolicy = validateWorkflowDispatchPolicy(rawPolicy, 'script.workflow_dispatch_policy');
+  } else {
+    workflowDispatchPolicy = undefined;
+  }
+
+  let boardDataRuleIds = existingScript?.board_data_rule_ids;
+  if (permissions.capabilities.includes('board_data') || (input.board_data_rule_ids !== undefined && input.board_data_rule_ids !== null)) {
+    const rawRules = input.board_data_rule_ids !== undefined ? input.board_data_rule_ids : boardDataRuleIds;
+    boardDataRuleIds = await validateBoardDataRuleBindings(
+      store,
+      actor,
+      projectId,
+      rawRules,
+      'script.board_data_rule_ids',
+    );
+  } else {
+    boardDataRuleIds = undefined;
+  }
+
+  return {
+    code,
+    fallback_role: fallbackRole,
+    self_heal_mode: selfHealMode,
+    max_auto_heals_per_day: maxAutoHeals,
+    ...(updatedSummary !== null ? { updated_summary: updatedSummary } : {}),
+    ...(workflowDispatchPolicy ? { workflow_dispatch_policy: workflowDispatchPolicy } : {}),
+    ...(boardDataRuleIds?.length ? { board_data_rule_ids: boardDataRuleIds } : {}),
+  };
+}
+
+function validateDispatchAiConfig(raw: unknown, existing?: EventTriggerDispatchAiConfig): EventTriggerDispatchAiConfig {
+  if (raw === undefined || raw === null) return existing ? { ...existing } : {};
+  const input = object(raw);
+  for (const key of Object.keys(input)) {
+    if (key !== 'instruction') fail(400, 'invalid_event_trigger_dispatch_ai', `dispatch_ai.${key}`);
+  }
+  if (input.instruction === undefined || input.instruction === null || input.instruction === '') {
+    return {};
+  }
+  if (typeof input.instruction !== 'string' || input.instruction.trim().length > EVENT_TRIGGER_LIMITS.max_dispatch_instruction_length) {
+    return fail(400, 'invalid_event_trigger_dispatch_ai', 'dispatch_ai.instruction');
+  }
+  return { instruction: input.instruction.trim() };
 }
 
 /** Fails unless the project is enabled and its installation and account can still act for it, as PostgreSQL has them now. */
@@ -456,7 +832,6 @@ function captureTriggerServiceGrants(
   existing?: Row,
 ): Row {
   authorize(actor, 'config.write', { project_id: projectId });
-  // The identity directory (in memory) holds principals, users and grants.
   const found = store.directory.principal(spec.actor_id);
   const principal = found?.kind === 'service' && found.project_id === projectId ? found : undefined;
   if (!principal) {
@@ -548,7 +923,12 @@ export function projectEventTriggerRunRow(row: Row): EventTriggerRunRecord {
     task_id: row.task_id ? String(row.task_id) : null,
     status: String(row.status) as EventTriggerRunStatus,
     reason: row.reason ? String(row.reason) : null,
+    action_mode: row.action_mode ? (String(row.action_mode) as EventTriggerActionMode) : null,
     script_decision: row.script_decision ? String(row.script_decision) as EventTriggerRunRecord['script_decision'] : null,
+    script_outcome: row.script_outcome ? (String(row.script_outcome) as EventTriggerRunRecord['script_outcome']) : null,
+    script_revision: row.script_revision != null ? Number(row.script_revision) : null,
+    script_duration_ms: row.script_duration_ms != null ? Number(row.script_duration_ms) : null,
+    dispatch_event_id: row.dispatch_event_id ? String(row.dispatch_event_id) : null,
     script_reason: row.script_reason ? String(row.script_reason) : null,
     script_tags: scriptTags,
     script_error_code: row.script_error_code ? String(row.script_error_code) : null,
@@ -561,9 +941,44 @@ export function projectEventTriggerRunRow(row: Row): EventTriggerRunRecord {
   };
 }
 
+function normalizeStoredTriggerSpec(row: Row): EventTriggerSpec {
+  const raw = JSON.parse(String(row.spec)) as Partial<EventTriggerSpec>;
+  const actionMode: EventTriggerActionMode = ACTION_MODE_SET.has(String(row.action_mode || raw.action_mode || 'task'))
+    ? (String(row.action_mode || raw.action_mode || 'task') as EventTriggerActionMode)
+    : 'task';
+  const storedTier = (row.github_write_tier ? String(row.github_write_tier) : raw.permissions?.github_write_tier ?? null) as GithubWriteGrantTier | null;
+  const permissions: GithubPermissionGrant = raw.permissions
+    ? {
+        github_write_tier: storedTier ?? raw.permissions.github_write_tier,
+        capabilities: Array.isArray(raw.permissions.capabilities) ? raw.permissions.capabilities : [],
+      }
+    : permissionGrantFromWrites(raw.task?.writes ?? [], storedTier, 'issue');
+  return {
+    ...(raw as EventTriggerSpec),
+    action_mode: actionMode,
+    permissions,
+  };
+}
+
 /** The view of a trigger row; `latest` is its newest run. */
-export function projectEventTriggerRow(row: Row, latest: Row | undefined): EventTriggerView {
-  const spec = JSON.parse(String(row.spec)) as EventTriggerSpec;
+export function projectEventTriggerRow(
+  row: Row,
+  latest: Row | undefined,
+  policyContext?: { ceiling?: Ceiling; autoMergePolicy?: ReturnType<typeof autoMergePolicy> },
+): EventTriggerView {
+  const spec = normalizeStoredTriggerSpec(row);
+  const wfPolicy = spec.action_mode === 'script' ? spec.script?.workflow_dispatch_policy : spec.task?.workflow_dispatch_policy;
+  const boardRuleIds = spec.action_mode === 'script' ? spec.script?.board_data_rule_ids : spec.task?.board_data_rule_ids;
+  const permissionDisplay = formatPermissionGrantDisplay(spec.permissions, {
+    ceiling: policyContext?.ceiling,
+    autoMergePolicy: policyContext?.autoMergePolicy,
+    allowedWorkflows: wfPolicy?.allowed_workflows,
+    boardDataRuleIds: boardRuleIds,
+  });
+  const selfHealMode: AutomationScriptSelfHealMode = SELF_HEAL_MODE_SET.has(String(row.script_self_heal_mode || spec.script?.self_heal_mode || 'auto_apply'))
+    ? (String(row.script_self_heal_mode || spec.script?.self_heal_mode || 'auto_apply') as AutomationScriptSelfHealMode)
+    : 'auto_apply';
+
   return {
     id: String(row.id),
     tenant_id: String(row.tenant_id),
@@ -579,6 +994,12 @@ export function projectEventTriggerRow(row: Row, latest: Row | undefined): Event
     approver_id: row.approver_id ? String(row.approver_id) : null,
     authorization_revision: Number(row.authorization_revision || 0),
     revision: Number(row.revision || 1),
+    action_mode: spec.action_mode,
+    github_write_tier: spec.permissions.github_write_tier,
+    permissions: spec.permissions,
+    permission_display: permissionDisplay,
+    script_revision: Number(row.script_revision || 0),
+    script_self_heal_mode: selfHealMode,
     spec,
     last_triggered_at: row.last_triggered_at != null ? Number(row.last_triggered_at) : null,
     latest_run: latest ? projectEventTriggerRunRow(latest) : null,
@@ -587,15 +1008,23 @@ export function projectEventTriggerRow(row: Row, latest: Row | undefined): Event
   };
 }
 
-/** Views of a project's trigger rows, with each one's newest run (a project keeps at most `max_runs_retained_per_repo`). */
+/** Views of a project's trigger rows, with each one's newest run and live permission display. */
 async function eventTriggerViews(store: Store, projectId: string, rows: Row[]): Promise<EventTriggerView[]> {
   if (!rows.length) return [];
-  const latest = new Map((await oldSql(store.pg).all(
-    `SELECT DISTINCT ON (trigger_id) * FROM project_event_trigger_runs
-      WHERE project_id=? ORDER BY trigger_id, created_at_ms DESC, id DESC`,
-    projectId,
-  )).map(run => [String(run.trigger_id), run]));
-  return rows.map(row => projectEventTriggerRow(row, latest.get(String(row.id))));
+  const [latestRows, policy] = await Promise.all([
+    oldSql(store.pg).all(
+      `SELECT DISTINCT ON (trigger_id) * FROM project_event_trigger_runs
+        WHERE project_id=? ORDER BY trigger_id, created_at_ms DESC, id DESC`,
+      projectId,
+    ),
+    readPolicy(store, projectId),
+  ]);
+  const latest = new Map(latestRows.map(run => [String(run.trigger_id), run]));
+  const policyContext = {
+    ceiling: projectCeiling(store, projectId, policy),
+    autoMergePolicy: autoMergePolicy(store, projectId, policy ?? {}),
+  };
+  return rows.map(row => projectEventTriggerRow(row, latest.get(String(row.id)), policyContext));
 }
 
 const readTrigger = (store: Store, projectId: string, id: string) =>
@@ -639,6 +1068,8 @@ export async function computeEventTriggerWebhookPreflight(
 
   const workflowRunWebhookOk = accountType === 'github_app' && events !== null ? events.includes('workflow_run') : null;
   const workflowJobWebhookOk = accountType === 'github_app' && events !== null ? events.includes('workflow_job') : null;
+  const statusWebhookOk = accountType === 'github_app' && events !== null ? events.includes('status') : null;
+  const checkRunWebhookOk = accountType === 'github_app' && events !== null ? events.includes('check_run') : null;
 
   let activeEventTypes: Set<string>;
   if (eventsToCheck !== undefined) {
@@ -666,11 +1097,27 @@ export async function computeEventTriggerWebhookPreflight(
       message: '当前 GitHub App 未订阅 workflow_run（Workflow run）Webhook 事件，workflow_run 事件触发器将无法收到 GitHub 回调；请在 GitHub App 设置中勾选「Subscribe to events → Workflow run」并同步项目接入。',
     });
   }
+  if (activeEventTypes.has('status') && statusWebhookOk === false) {
+    warnings.push({
+      code: 'status_webhook_missing',
+      event: 'status',
+      message: '当前 GitHub App 未订阅 status（Status）Webhook 事件，status（Commit Status）事件触发器将无法收到 GitHub 回调；请在 GitHub App 设置中勾选「Subscribe to events → Status」并同步项目接入。',
+    });
+  }
+  if (activeEventTypes.has('check_run') && checkRunWebhookOk === false) {
+    warnings.push({
+      code: 'check_run_webhook_missing',
+      event: 'check_run',
+      message: '当前 GitHub App 未订阅 check_run（Check run）Webhook 事件，check_run 事件触发器将无法收到 GitHub 回调；请在 GitHub App 设置中勾选「Subscribe to events → Check run」并同步项目接入。',
+    });
+  }
 
   return {
     account_type: accountType,
     workflow_run_webhook_ok: workflowRunWebhookOk,
     workflow_job_webhook_ok: workflowJobWebhookOk,
+    status_webhook_ok: statusWebhookOk,
+    check_run_webhook_ok: checkRunWebhookOk,
     warnings,
   };
 }
@@ -739,6 +1186,7 @@ export async function saveEventTrigger(
   projectId: string,
   rawArgs: unknown,
   clock: () => number = Date.now,
+  options: { callerTier?: WriteTier | null } = {},
 ): Promise<{ trigger: EventTriggerView; preflight: EventTriggerWebhookPreflight }> {
   authorize(actor, 'schedules.manage', { project_id: projectId });
   authorize(actor, 'config.write', { project_id: projectId });
@@ -769,7 +1217,7 @@ export async function saveEventTrigger(
     await checkLimit();
   }
 
-  const existingSpec = existing ? (JSON.parse(String(existing.spec)) as EventTriggerSpec) : undefined;
+  const existingSpec = existing ? normalizeStoredTriggerSpec(existing) : undefined;
   const name = rawSpec.name !== undefined ? validateTriggerName(rawSpec.name) : existingSpec?.name ?? fail(400, 'invalid_event_trigger_name', 'name');
   const eventRaw = rawSpec.event !== undefined ? String(rawSpec.event).trim() : existingSpec?.event ?? '';
   if (!EVENT_TYPE_SET.has(eventRaw)) {
@@ -778,14 +1226,20 @@ export async function saveEventTrigger(
   const event = eventRaw as EventTriggerType;
   const enabled = rawSpec.enabled !== undefined ? Boolean(rawSpec.enabled) : existingSpec?.enabled ?? true;
 
+  const actionModeRaw = rawSpec.action_mode !== undefined
+    ? String(rawSpec.action_mode).trim().toLowerCase()
+    : existingSpec?.action_mode ?? 'task';
+  if (!ACTION_MODE_SET.has(actionModeRaw)) {
+    fail(400, 'invalid_event_trigger_action_mode', 'action_mode', { allowed: [...EVENT_TRIGGER_ACTION_MODES] });
+  }
+  const actionMode = actionModeRaw as EventTriggerActionMode;
+
   let actorId = existing
     ? String(existing.actor_id)
     : typeof rawSpec.actor_id === 'string' && rawSpec.actor_id.trim()
       ? rawSpec.actor_id.trim()
       : 'auto';
   if (!existing && actorId === 'auto') {
-    // Created in its own PostgreSQL transaction before the trigger row, as a schedule registration does: a save that fails
-    // afterwards leaves the identity for the next one.
     actorId = projectServicePrincipal(store, projectId)
       ?? await createProjectServicePrincipal(store, actor, projectId, '项目事件触发器');
   }
@@ -811,18 +1265,82 @@ export async function saveEventTrigger(
     existingSpec?.max_script_error_escalations_per_day,
   );
   const guardrails = validateGuardrails(rawSpec.guardrails !== undefined ? rawSpec.guardrails : existingSpec?.guardrails);
-  const taskConfig = await validateTaskConfig(
-    store,
-    actor,
-    projectId,
-    rawSpec.task !== undefined ? rawSpec.task : existingSpec?.task,
-    event,
-  );
+
+  const [policy, actorTier] = await Promise.all([
+    readPolicy(store, projectId),
+    resolveEventTriggerActorTier(store, actor, projectId, options),
+  ]);
+
+  let permissions: GithubPermissionGrant;
+  let taskConfig: EventTriggerTaskConfig | undefined;
+  let scriptConfig: EventTriggerScriptConfig | undefined;
+  let dispatchAiConfig: EventTriggerDispatchAiConfig | undefined;
+
+  if (actionMode === 'task') {
+    const explicitPermissions = rawSpec.permissions !== undefined && rawSpec.permissions !== null
+      ? validateGithubPermissionGrant(rawSpec.permissions, 'permissions', { allowedCapabilities: TASK_ALLOWED_CAPABILITIES })
+      : null;
+    const validated = await validateTaskConfig(
+      store,
+      actor,
+      projectId,
+      rawSpec.task !== undefined ? rawSpec.task : existingSpec?.task,
+      event,
+      explicitPermissions,
+      policy,
+      actorTier,
+      existingSpec?.permissions?.github_write_tier ?? null,
+    );
+    taskConfig = validated.task;
+    permissions = validated.permissions;
+    // Enforce single concurrency when pull_request is granted (protects single active dev lock).
+    if (permissions.capabilities.includes('pull_request') && guardrails.concurrency > 1) {
+      guardrails.concurrency = 1;
+    }
+  } else if (actionMode === 'script') {
+    if (rawSpec.permissions !== undefined && rawSpec.permissions !== null) {
+      permissions = validateGithubPermissionGrant(rawSpec.permissions, 'permissions', {
+        allowedCapabilities: SCRIPT_ALLOWED_CAPABILITIES,
+      });
+    } else if (existingSpec?.permissions) {
+      permissions = {
+        github_write_tier: existingSpec.permissions.github_write_tier,
+        capabilities: existingSpec.permissions.capabilities.filter(c => SCRIPT_ALLOWED_CAPABILITIES.includes(c)),
+      };
+    } else {
+      permissions = { github_write_tier: 'none', capabilities: [] };
+    }
+    assertDoubleCapPermissions(store, projectId, policy, actorTier, permissions, 'permissions');
+    scriptConfig = await validateScriptConfig(
+      store,
+      actor,
+      projectId,
+      rawSpec.script,
+      permissions,
+      existingSpec?.script,
+    );
+  } else if (actionMode === 'dispatch_ai') {
+    permissions = { github_write_tier: 'none', capabilities: [] };
+    if (rawSpec.permissions !== undefined && rawSpec.permissions !== null) {
+      const checked = validateGithubPermissionGrant(rawSpec.permissions, 'permissions', { allowedCapabilities: [] });
+      if (checked.github_write_tier !== 'none' || checked.capabilities.length > 0) {
+        fail(400, 'invalid_permission_grant', 'permissions', {
+          message: 'action_mode="dispatch_ai" 由对象 Manager 按 task_type 最小权限模板建任务，规则本身不直接持有写权限。',
+        });
+      }
+    }
+    dispatchAiConfig = validateDispatchAiConfig(rawSpec.dispatch_ai, existingSpec?.dispatch_ai);
+  } else {
+    // ignore
+    permissions = { github_write_tier: 'none', capabilities: [] };
+  }
 
   const spec: EventTriggerSpec = {
     name,
     enabled,
     event,
+    action_mode: actionMode,
+    permissions,
     actor_id: actorId,
     owner_id: ownerId,
     maintainer_id: maintainerId,
@@ -830,7 +1348,9 @@ export async function saveEventTrigger(
     ...(filterScript ? { filter_script: filterScript } : {}),
     max_script_error_escalations_per_day: maxScriptErrorEscalations,
     guardrails,
-    task: taskConfig,
+    ...(taskConfig ? { task: taskConfig } : {}),
+    ...(scriptConfig ? { script: scriptConfig } : {}),
+    ...(dispatchAiConfig ? { dispatch_ai: dispatchAiConfig } : {}),
   };
 
   const grant = captureTriggerServiceGrants(store, actor, spec, projectId, existing);
@@ -842,15 +1362,18 @@ export async function saveEventTrigger(
   );
 
   return store.pg.transaction(async sql => {
-    // The checks above awaited: a save or control of the same trigger in between makes this one stale. The row lock
-    // (or, for a new trigger, the project's trigger lock that keeps two creations from both passing the limit) holds the
-    // checked state until the write commits.
+    let previousScriptRevision = 0;
+    let previousScriptCode: string | null = null;
     if (existing) {
-      const [current] = await sql`SELECT state, revision FROM project_event_triggers
+      const [current] = await sql`SELECT state, revision, script_revision, spec FROM project_event_triggers
         WHERE id=${String(existing.id)} AND project_id=${projectId} FOR UPDATE`;
       if (!current || current.state === 'deleted' || Number(current.revision) !== Number(existing.revision)) {
-        fail(409, 'event_trigger_revision_conflict');
+        return fail(409, 'event_trigger_revision_conflict');
       }
+      previousScriptRevision = Number(current.script_revision || 0);
+      try {
+        previousScriptCode = (JSON.parse(String(current.spec)) as EventTriggerSpec)?.script?.code ?? null;
+      } catch { previousScriptCode = null; }
     } else {
       await sql`SELECT pg_advisory_xact_lock(hashtextextended(${'event-triggers:' + projectId}, 0))`;
       await checkLimit();
@@ -859,11 +1382,23 @@ export async function saveEventTrigger(
     const nowMs = clock();
     const id = existing ? String(existing.id) : `evt_${randomId().slice(0, 16)}`;
     const nextState: EventTriggerState = enabled ? 'active' : 'paused';
+    const scriptChanged = actionMode === 'script'
+      && Boolean(scriptConfig?.code)
+      && (previousScriptRevision === 0 || scriptConfig!.code !== previousScriptCode);
+    const nextScriptRevision = actionMode === 'script'
+      ? (scriptChanged ? previousScriptRevision + 1 : Math.max(1, previousScriptRevision))
+      : previousScriptRevision;
+    const nextSelfHealMode: AutomationScriptSelfHealMode = scriptConfig?.self_heal_mode ?? 'auto_apply';
+
     if (existing) {
       await db.run(
         `UPDATE project_event_triggers
             SET name=?,
                 event_type=?,
+                action_mode=?,
+                github_write_tier=?,
+                script_revision=?,
+                script_self_heal_mode=?,
                 maintainer_id=?,
                 grant_snapshot=?,
                 approver_id=?,
@@ -876,6 +1411,10 @@ export async function saveEventTrigger(
           WHERE id=? AND project_id=?`,
         name,
         event,
+        actionMode,
+        permissions.github_write_tier,
+        nextScriptRevision,
+        nextSelfHealMode,
         maintainerId,
         JSON.stringify(grant),
         grant.approver_id,
@@ -886,18 +1425,23 @@ export async function saveEventTrigger(
         id,
         projectId,
       );
-      store.audit(actor.principal_id, 'event_trigger.updated', `${id}:${event}:${name}`, projectId);
+      store.audit(actor.principal_id, 'event_trigger.updated', `${id}:${event}:${actionMode}:${permissions.github_write_tier}:${name}`, projectId);
     } else {
       await db.run(
         `INSERT INTO project_event_triggers
-          (id, tenant_id, project_id, name, event_type, creator_id, owner_id, maintainer_id, actor_id,
-           approver_id, authorization_revision, grant_snapshot, spec, revision, state, reason, last_triggered_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, NULL, NULL, ?, ?)`,
+          (id, tenant_id, project_id, name, event_type, action_mode, github_write_tier, script_revision, script_self_heal_mode,
+           creator_id, owner_id, maintainer_id, actor_id, approver_id, authorization_revision, grant_snapshot, spec,
+           revision, state, reason, last_triggered_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, NULL, NULL, ?, ?)`,
         id,
         tenant,
         projectId,
         name,
         event,
+        actionMode,
+        permissions.github_write_tier,
+        nextScriptRevision,
+        nextSelfHealMode,
         actor.principal_id,
         ownerId,
         maintainerId,
@@ -910,8 +1454,25 @@ export async function saveEventTrigger(
         nowMs,
         nowMs,
       );
-      store.audit(actor.principal_id, 'event_trigger.created', `${id}:${event}:${name}`, projectId);
+      store.audit(actor.principal_id, 'event_trigger.created', `${id}:${event}:${actionMode}:${permissions.github_write_tier}:${name}`, projectId);
     }
+
+    if (scriptChanged && scriptConfig) {
+      await recordAutomationScriptRevision(store, {
+        triggerId: id,
+        projectId,
+        scriptRevision: nextScriptRevision,
+        previousRevision: previousScriptRevision > 0 ? previousScriptRevision : null,
+        sourceKind: 'manual',
+        status: 'applied',
+        script: scriptConfig.code,
+        previousScript: previousScriptCode,
+        summary: scriptConfig.updated_summary || (previousScriptRevision === 0 ? '初始确定性脚本版本' : `手动更新脚本至 v${nextScriptRevision}`),
+        actorId: actor.principal_id,
+        nowMs,
+      });
+    }
+
     const row = (await readTrigger(store, projectId, id))!;
     const preflight = await computeEventTriggerWebhookPreflight(store, projectId, enabled ? [event] : []);
     return { trigger: (await eventTriggerViews(store, projectId, [row]))[0]!, preflight };
@@ -935,15 +1496,13 @@ export async function controlEventTrigger(
   if (row.state === 'deleted' || (revision !== undefined && Number(row.revision) !== Number(revision))) {
     fail(409, 'event_trigger_revision_conflict');
   }
-  const spec = JSON.parse(String(row.spec)) as EventTriggerSpec;
+  const spec = normalizeStoredTriggerSpec(row);
   const nextState: EventTriggerState = action === 'delete' ? 'deleted' : action === 'resume' ? 'active' : 'paused';
   if (nextState === 'active') {
     await verifyTriggerExecutionActor(store, row, spec);
   }
   spec.enabled = nextState === 'active';
   return store.pg.transaction(async sql => {
-    // The resume check awaited: a change of the trigger in between makes this control stale. The row lock also waits
-    // out a firing of the trigger, so a pause or delete that commits is never followed by a firing that read it active.
     const [current] = await sql`SELECT state, revision FROM project_event_triggers WHERE id=${id} AND project_id=${projectId} FOR UPDATE`;
     if (!current || current.state === 'deleted' || Number(current.revision) !== Number(row.revision)) {
       fail(409, 'event_trigger_revision_conflict');
@@ -975,45 +1534,13 @@ export async function controlEventTrigger(
   });
 }
 
-function structuredMatchesTriggerEnvelope(
-  event: EventTriggerType,
-  filters: EventTriggerFilters,
-  env: CanonicalEventEnvelope,
-): boolean {
-  const d = env.data;
-  if (event === 'workflow_run' || event === 'workflow_job') {
-    const wfName = String(d.workflow_name ?? d.workflow ?? '');
-    const wfPath = String(d.workflow_path ?? '');
-    const branch = String(d.branch ?? '');
-    const conclusion = typeof d.conclusion === 'string' ? d.conclusion.toLowerCase() : '';
-    const triggerEvent = typeof d.trigger_event === 'string' ? d.trigger_event.toLowerCase() : '';
-    const jobName = String(d.job_name ?? '');
-    if (filters.workflow && !matchesWorkflowPattern(wfName, wfPath, filters.workflow)) return false;
-    if (event === 'workflow_job' && filters.job_name && !matchesBranchPattern(jobName.toLowerCase(), filters.job_name.toLowerCase())) return false;
-    if (filters.branch && !matchesBranchPattern(branch, filters.branch)) return false;
-    if (filters.conclusions?.length && (!conclusion || !filters.conclusions.includes(conclusion))) return false;
-    if (event === 'workflow_run' && filters.trigger_events?.length) {
-      const matched = Boolean(triggerEvent && filters.trigger_events.includes(triggerEvent));
-      const fallback = Boolean(d.schedule_guard_fallback && triggerEvent === 'workflow_dispatch' && filters.trigger_events.includes('schedule'));
-      if (!matched && !fallback) return false;
-    }
-    return true;
-  }
-  const sources = filters.sources?.length ? filters.sources : ['oidc'];
-  const source = typeof d.source === 'string' ? d.source.toLowerCase() : '';
-  if (!sources.includes(source as EventTriggerBoardDataSource)) return false;
-  if (filters.rule_ids?.length && !filters.rule_ids.includes(String(d.rule_id ?? ''))) return false;
-  const paths = Array.isArray(d.paths) ? d.paths.map(String) : [];
-  if (filters.path_prefix && !paths.some(p => p === filters.path_prefix || p.startsWith(`${filters.path_prefix}/`))) return false;
-  return true;
-}
-
-/** Zero-LLM 7-day dry-run of an event trigger's structured filters + optional QuickJS filter_script. */
+/** Zero-LLM 7-day dry-run of an event trigger's structured filters + optional filter_script or deterministic action script. */
 export async function previewEventTriggerScript(
   store: Store,
   projectId: string,
   rawArgs: Record<string, any>,
   clock: () => number = Date.now,
+  options: { githubUrl?: string } = {},
 ): Promise<Json> {
   const eventRaw = typeof rawArgs.event === 'string' ? rawArgs.event.trim() : '';
   if (!EVENT_TYPE_SET.has(eventRaw)) {
@@ -1022,11 +1549,32 @@ export async function previewEventTriggerScript(
   const event = eventRaw as EventTriggerType;
   const filters = validateFilters(event, rawArgs.filters);
   const filterScript = await validateOptionalTriggerFilterScript(rawArgs.filter_script);
+  const actionModeRaw = typeof rawArgs.action_mode === 'string' && rawArgs.action_mode.trim()
+    ? rawArgs.action_mode.trim().toLowerCase()
+    : 'task';
+  const actionScriptCode = actionModeRaw === 'script'
+    ? (typeof rawArgs.script === 'string'
+        ? rawArgs.script
+        : typeof rawArgs.script?.code === 'string'
+          ? rawArgs.script.code
+          : null)
+    : null;
+  if (actionModeRaw === 'script' && actionScriptCode) {
+    const checked = await validateAutomationScript(actionScriptCode);
+    if (!checked.valid) {
+      return fail(400, 'invalid_event_trigger_script', 'script', {
+        error_code: checked.error_code ?? 'syntax_error',
+        reason: checked.reason ?? 'Invalid automation script',
+        line: checked.line ?? null,
+      });
+    }
+  }
+
   const canonicalType = resolveCanonicalEventType(event)!;
   const nowMs = clock();
   const windowDays = 7;
   const sinceMs = nowMs - windowDays * 86_400_000;
-  const repository = String(store.directory.project(projectId)?.full_name ?? projectId);
+  const repositoryName = String(store.directory.project(projectId)?.full_name ?? projectId);
 
   const feedRows = await store.pg.sql`
     SELECT project_id, event_type, dedup_key, payload, created_at
@@ -1048,7 +1596,7 @@ export async function previewEventTriggerScript(
     envelopes.push({
       envelope: fromChannelEventItem({
         project_id: projectId,
-        repository,
+        repository: repositoryName,
         event_type: canonicalType,
         dedup_key: dedupKey,
         created_at: Number(row.created_at),
@@ -1058,7 +1606,6 @@ export async function previewEventTriggerScript(
     });
   }
 
-  // Supplement with recent project_event_trigger_runs facts when channel_event_feed has gaps.
   if (envelopes.length < 500) {
     const runRows = await store.pg.sql`
       SELECT dedup_key, event_type, facts_json, created_at_ms
@@ -1078,7 +1625,7 @@ export async function previewEventTriggerScript(
       envelopes.push({
         envelope: fromProjectTriggerFacts({
           project_id: projectId,
-          repository,
+          repository: repositoryName,
           event_type: event,
           dedup_key: dedupKey,
           facts,
@@ -1090,14 +1637,97 @@ export async function previewEventTriggerScript(
     }
   }
 
-  const matched = envelopes.filter(entry => structuredMatchesTriggerEnvelope(event, filters, entry.envelope));
+  const matched = envelopes.filter(entry => structuredMatchesEventEnvelope(event, filters, entry.envelope));
   let scriptCounts: { ignore: number; match: number; unknown: number; error: number } | null = null;
+  let actionScriptCounts: { done: number; skip: number; escalate: number; error: number } | null = null;
   let scriptEvaluated = 0;
   let scriptTruncated = false;
   let estimatedTriggers = matched.length;
   const samples: Json[] = [];
 
-  if (filterScript) {
+  if (actionModeRaw === 'script' && actionScriptCode) {
+    const repository = await readRepository(store, projectId);
+    const permissions = rawArgs.permissions
+      ? validateGithubPermissionGrant(rawArgs.permissions, 'permissions', { allowedCapabilities: SCRIPT_ALLOWED_CAPABILITIES })
+      : { github_write_tier: 'none' as const, capabilities: [] };
+    const readCache = new Map<string, AutomationScriptHostResponse>();
+    const disposers: Array<() => Promise<void>> = [];
+    const dummySpec: EventTriggerSpec = {
+      name: typeof rawArgs.name === 'string' && rawArgs.name.trim() ? rawArgs.name.trim() : 'dry-run-preview',
+      enabled: true,
+      event,
+      action_mode: 'script',
+      permissions,
+      actor_id: 'preview',
+      owner_id: 'preview',
+      maintainer_id: 'preview',
+      filters,
+      guardrails: validateGuardrails(rawArgs.guardrails),
+      script: {
+        code: actionScriptCode,
+        ...(rawArgs.script?.workflow_dispatch_policy ? { workflow_dispatch_policy: validateWorkflowDispatchPolicy(rawArgs.script.workflow_dispatch_policy) } : {}),
+        ...(Array.isArray(rawArgs.script?.board_data_rule_ids) ? { board_data_rule_ids: rawArgs.script.board_data_rule_ids.map(String) } : {}),
+      },
+    };
+    try {
+      const dryRun = await dryRunAutomationScript({
+        script: actionScriptCode,
+        envelopes: matched.slice(0, 25).map(m => m.envelope),
+        rule: {
+          id: typeof rawArgs.id === 'string' ? rawArgs.id : 'preview',
+          name: dummySpec.name,
+          revision: 1,
+          script_revision: 1,
+          dry_run: true,
+          project_id: projectId,
+          repository: repositoryName,
+          permissions,
+        },
+        createHandlers: env => {
+          const session = createAutomationScriptHostHandlers({
+            store,
+            repository: repository ?? { id: projectId, full_name: repositoryName, account_id: '' },
+            triggerId: 'preview',
+            scriptRevision: 1,
+            dedupKey: `preview:${env.dedup_key}`,
+            spec: dummySpec,
+            permissions,
+            dryRun: true,
+            githubUrl: options.githubUrl,
+            readCache,
+            now: () => nowMs,
+          });
+          disposers.push(session.dispose);
+          return session.handlers;
+        },
+      });
+      actionScriptCounts = dryRun.counts;
+      scriptEvaluated = dryRun.results.length;
+      scriptTruncated = dryRun.truncated_by_budget;
+      estimatedTriggers = dryRun.counts.done + dryRun.counts.escalate + dryRun.counts.error;
+      for (let i = 0; i < dryRun.results.length && samples.length < 25; i++) {
+        const m = matched[i]!;
+        const res = dryRun.results[i]!;
+        const d = m.envelope.data;
+        samples.push({
+          event_type: m.envelope.event_type,
+          dedup_key: m.envelope.dedup_key,
+          created_at: m.created_at,
+          title: String(d.display_title ?? d.check_name ?? d.context ?? d.job_name ?? d.workflow_name ?? d.rule_name ?? m.envelope.dedup_key),
+          html_url: typeof d.html_url === 'string' ? d.html_url : null,
+          script_outcome: res.outcome,
+          script_summary: res.summary ?? null,
+          script_reason: res.reason ?? null,
+          script_error_code: res.error_code ?? null,
+          script_error_line: res.line ?? null,
+          planned_writes: res.planned_writes as unknown as Json,
+          logs: res.logs as unknown as Json,
+        });
+      }
+    } finally {
+      for (const d of disposers) await d().catch(() => {});
+    }
+  } else if (filterScript) {
     const dryRun = await dryRunFilterScript(filterScript, matched.map(m => m.envelope));
     scriptCounts = dryRun.counts;
     scriptEvaluated = dryRun.results.length;
@@ -1111,7 +1741,7 @@ export async function previewEventTriggerScript(
         event_type: m.envelope.event_type,
         dedup_key: m.envelope.dedup_key,
         created_at: m.created_at,
-        title: String(d.display_title ?? d.job_name ?? d.workflow_name ?? d.rule_name ?? m.envelope.dedup_key),
+        title: String(d.display_title ?? d.check_name ?? d.context ?? d.job_name ?? d.workflow_name ?? d.rule_name ?? m.envelope.dedup_key),
         html_url: typeof d.html_url === 'string' ? d.html_url : null,
         script_decision: res.decision,
         script_reason: res.reason,
@@ -1127,7 +1757,7 @@ export async function previewEventTriggerScript(
         event_type: m.envelope.event_type,
         dedup_key: m.envelope.dedup_key,
         created_at: m.created_at,
-        title: String(d.display_title ?? d.job_name ?? d.workflow_name ?? d.rule_name ?? m.envelope.dedup_key),
+        title: String(d.display_title ?? d.check_name ?? d.context ?? d.job_name ?? d.workflow_name ?? d.rule_name ?? m.envelope.dedup_key),
         html_url: typeof d.html_url === 'string' ? d.html_url : null,
       });
     }
@@ -1136,12 +1766,14 @@ export async function previewEventTriggerScript(
   return {
     window_days: windowDays,
     event,
+    action_mode: actionModeRaw,
     canonical_event_type: canonicalType,
     scanned_events: envelopes.length,
     truncated,
     structured_matched: matched.length,
     script_evaluated: scriptEvaluated,
     script_counts: scriptCounts,
+    action_script_counts: actionScriptCounts,
     script_dependencies: filterScript ? detectScriptDataDependencies(filterScript) : [],
     script_truncated: scriptTruncated,
     estimated_triggers: estimatedTriggers,
@@ -1167,6 +1799,14 @@ export async function runEventTriggerManagementQuery(
       ...describeEventSchemas({ surface, event_types: events, include_examples: includeExamples }),
     } as Json;
   }
+  if (operation === 'describe_automation_script_sdk') {
+    if (projectId !== 'platform') authorize(actor, 'tasks.read', { project_id: projectId });
+    const includeTemplates = typeof args.include_templates === 'boolean' ? args.include_templates : true;
+    return {
+      revision: projectRevision,
+      ...describeAutomationScriptSdk({ include_templates: includeTemplates }),
+    } as unknown as Json;
+  }
   authorize(actor, 'tasks.read', { project_id: projectId });
   if (operation === 'preview_event_trigger_script') {
     const preview = await previewEventTriggerScript(store, projectId, args);
@@ -1184,8 +1824,10 @@ export async function runEventTriggerManagementQuery(
       revision: projectRevision,
       ...listed,
       allowed_events: [...EVENT_TRIGGER_TYPES],
+      allowed_action_modes: [...EVENT_TRIGGER_ACTION_MODES],
       allowed_writes: [...EVENT_TRIGGER_ALLOWED_WRITES],
       allowed_conclusions: [...EVENT_TRIGGER_CONCLUSIONS],
+      allowed_status_states: [...EVENT_TRIGGER_STATUS_STATES],
     } as unknown as Json;
   }
   if (operation === 'list_event_trigger_runs') {
@@ -1199,6 +1841,19 @@ export async function runEventTriggerManagementQuery(
       ...listed,
     } as unknown as Json;
   }
+  if (operation === 'list_event_trigger_script_revisions') {
+    const triggerId = typeof args.trigger_id === 'string' ? args.trigger_id.trim() : '';
+    if (!triggerId) return fail(400, 'invalid_management_arguments', 'trigger_id');
+    const listed = await listEventTriggerScriptRevisions(store, projectId, triggerId, {
+      offset: typeof args.offset === 'number' ? args.offset : 0,
+      limit: typeof args.limit === 'number' ? args.limit : 30,
+    });
+    return {
+      revision: projectRevision,
+      trigger_id: triggerId,
+      ...listed,
+    } as unknown as Json;
+  }
   return fail(400, 'unsupported_management_query');
 }
 
@@ -1208,9 +1863,10 @@ export async function executeEventTriggerManagementCommand(
   operation: string,
   projectId: string,
   args: Record<string, any>,
+  options: { callerTier?: WriteTier | null } = {},
 ): Promise<Json> {
   if (operation === 'event_trigger.save') {
-    return await saveEventTrigger(store, actor, projectId, args) as unknown as Json;
+    return await saveEventTrigger(store, actor, projectId, args, Date.now, options) as unknown as Json;
   }
   if (operation === 'event_trigger.pause' || operation === 'event_trigger.resume' || operation === 'event_trigger.delete') {
     const id = typeof args.id === 'string' ? args.id.trim() : '';
@@ -1218,6 +1874,26 @@ export async function executeEventTriggerManagementCommand(
     const action = operation.slice('event_trigger.'.length) as 'pause' | 'resume' | 'delete';
     const revision = args.revision !== undefined ? Number(args.revision) : undefined;
     return await controlEventTrigger(store, actor, projectId, action, id, revision) as unknown as Json;
+  }
+  if (operation === 'event_trigger.rollback_script') {
+    const id = typeof args.id === 'string' ? args.id.trim() : '';
+    const targetRev = Number(args.target_script_revision);
+    if (!id) fail(400, 'invalid_management_arguments', 'id');
+    return await rollbackEventTriggerScript(store, actor, projectId, {
+      id,
+      target_script_revision: targetRev,
+      reason: typeof args.reason === 'string' ? args.reason : undefined,
+    }) as unknown as Json;
+  }
+  if (operation === 'event_trigger.apply_script_proposal') {
+    const id = typeof args.id === 'string' ? args.id.trim() : '';
+    const revisionId = typeof args.revision_id === 'string' ? args.revision_id.trim() : '';
+    if (!id) fail(400, 'invalid_management_arguments', 'id');
+    return await applyEventTriggerScriptProposal(store, actor, projectId, {
+      id,
+      revision_id: revisionId,
+      reason: typeof args.reason === 'string' ? args.reason : undefined,
+    }) as unknown as Json;
   }
   return fail(400, 'unsupported_management_operation');
 }

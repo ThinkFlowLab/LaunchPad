@@ -6,8 +6,8 @@ import { TaskError, type Redactor } from '../agent/common.js';
 import type { Workspace } from '../agent/workspace.js';
 import { collectPullRequestMedia } from '../github/pull-request-media.js';
 import { githubWrite, type WriteCheck } from '../github/write.js';
-import { taskActingRole, taskWriteTier } from './management.js';
-import { effectiveWrites, grantedWrites, heldWriteRefusal, waitForPermission, waitsForPermission } from './grants.js';
+import { taskActingRole } from './management.js';
+import { effectiveTaskGithubWriteTier, effectiveWrites, grantedWrites, heldWriteRefusal, waitForPermission, waitsForPermission } from './grants.js';
 import { assertRequestPullRequest, pullRequestRefusal, softwareRequest } from './pull-request.js';
 import { scheduledIssueOperationAllowed } from './schedule-write.js';
 import { publicationScope } from '../github/publisher.js';
@@ -25,11 +25,11 @@ import { readRepository } from './repo/reads.js';
 export { postReviewTool, validateReviewDelivery, publishReviewDelivery, type NormalizedReviewDelivery };
 export { rerunFailedRunTool } from './actions-rerun.js';
 
-/** A task's github_write route (#1540): the task's live tier covers it, unless a scheduled check's Issue flag decides it. */
+/** A task's github_write route (#1540, #423): the task's effective tier covers it, unless a scheduled check's Issue flag decides it. */
 export async function taskWriteAllowed(store: Store, task: Row, check: WriteCheck): Promise<boolean> {
   const scheduled = scheduledIssueOperationAllowed(task, check.resource, check.operation);
   if (scheduled !== null) return scheduled;
-  return covers(await taskWriteTier(store, task), check.needed);
+  return covers(await effectiveTaskGithubWriteTier(store, task), check.needed);
 }
 
 export function taskGithubWrite(store: Store, task: Row, redactor: Redactor, guard: () => Promise<void>, apiUrl?: string, getWorkspace?: () => Workspace | undefined) {
@@ -50,7 +50,7 @@ export function taskGithubWrite(store: Store, task: Row, redactor: Redactor, gua
         apiUrl,
         scope,
         actor: { kind: 'task', role, task_id: String(task.id) },
-        tier: () => taskWriteTier(store, task),
+        tier: () => effectiveTaskGithubWriteTier(store, task),
         allowed: async check => {
           if (await taskWriteAllowed(store, task, check)) return true;
           if (check.resource === 'pull_requests' && scopedCheck.allowed) {
@@ -239,7 +239,7 @@ export function grantedTaskWrite(
             task_id: notice.task_id,
             source_trigger_id: notice.source_trigger_id,
             created_at_ms: notice.created_at_ms,
-          }).catch(error => console.error('[board] data trigger evaluation failed:', error));
+          }, { githubUrl: apiUrl, boards: options?.boards }).catch(error => console.error('[board] data trigger evaluation failed:', error));
           await emitBoardDataUploadedChannelEvent(store, {
             repository_id: notice.repository_id,
             upload_id: notice.upload_id,
@@ -290,9 +290,9 @@ export function grantedTaskWrite(
           return { error: 'github_write_scope_forbidden', tool: 'github_write', detail: assigneeCheck && /\/assignees$/.test(String(args?.path ?? '').trim()) ? assigneeCheck.detail : scopedCheck.detail };
         }
       }
-      const tier = await taskWriteTier(store, task), roleHasGithubWrite = covers(tier, 'comment');
+      const tier = await effectiveTaskGithubWriteTier(store, task), roleHasGithubWrite = covers(tier, 'comment');
       if (!roleHasGithubWrite && !(hasScopedPrWrite && scopedCheck.allowed && !await pullRequestRefusal(store, task))) {
-        return { error: 'write_not_allowed', tool: 'github_write', detail: 'The active role does not have GitHub write permission for this route.' };
+        return { error: 'write_not_allowed', tool: 'github_write', detail: 'The active role or task permission grant does not allow GitHub writes for this route.' };
       }
       const context = {
         store,
@@ -302,7 +302,7 @@ export function grantedTaskWrite(
         apiUrl,
         scope,
         actor: { kind: 'task' as const, role: await taskActingRole(store, task), task_id: String(task.id) },
-        tier: () => taskWriteTier(store, task),
+        tier: () => effectiveTaskGithubWriteTier(store, task),
         allowed: async (check: WriteCheck) => {
           const liveEffective = await effectiveWrites(store, task);
           if (liveEffective.includes('github') && await taskWriteAllowed(store, task, check)) {

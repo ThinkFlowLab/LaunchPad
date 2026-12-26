@@ -18,11 +18,12 @@ test('the API and assistant expose the trigger commands in service order with th
   }
 });
 
-test('a trigger may target a pull request for review without granting pull_request writes', () => {
+test('a trigger may target a pull request for review or controlled pull_request writes while rejecting unknown writes', () => {
   const schema = commands['event_trigger.save'].arguments;
   const task = { instruction: 'Review the linked pull request', target_mode: 'pull_request' };
   validate(schema, { event: 'workflow_run', task: { ...task, writes: ['review'] } });
-  assert.throws(() => validate(schema, { event: 'workflow_run', task: { ...task, writes: ['pull_request'] } }),
+  validate(schema, { event: 'workflow_run', task: { ...task, writes: ['pull_request'] } });
+  assert.throws(() => validate(schema, { event: 'workflow_run', task: { ...task, writes: ['unknown_write'] } }),
     { code: 'invalid_management_arguments' });
 });
 
@@ -33,9 +34,15 @@ test('trigger controls require an id and reject rule edits', () => {
     assert.throws(() => validate(schema, { revision: 1 }), { code: 'invalid_management_arguments' });
     assert.throws(() => validate(schema, { id: 'trigger-1', enabled: true }), { code: 'unexpected_management_field' });
   }
+  validate(commands['event_trigger.rollback_script'].arguments, { id: 'trigger-1', target_script_revision: 1, reason: 'Revert' });
+  assert.throws(
+    () => validate(commands['event_trigger.rollback_script'].arguments, { id: 'trigger-1' }),
+    { code: 'invalid_management_arguments' },
+  );
+  validate(commands['event_trigger.apply_script_proposal'].arguments, { id: 'trigger-1', revision_id: 'asr_2' });
 });
 
-test('event_trigger.save accepts filter_script and script escalation cap and management queries expose schema & dry-run', () => {
+test('event_trigger.save accepts status/check_run, action_mode, unified permissions, script config, and new management queries', () => {
   const schema = commands['event_trigger.save'].arguments;
   validate(schema, {
     event: 'workflow_run',
@@ -44,6 +51,30 @@ test('event_trigger.save accepts filter_script and script escalation cap and man
     task: { instruction: 'Analyze CI' },
   });
   validate(schema, { event: 'workflow_run', filter_script: null, task: { instruction: 'Clear script' } });
+  validate(schema, {
+    event: 'status',
+    action_mode: 'script',
+    filters: { context: 'Gate / Merge', states: ['success'], branch: 'main' },
+    permissions: { github_write_tier: 'merge', capabilities: [] },
+    script: {
+      code: 'async function run(event, ctx) { return { outcome: "skip", summary: "ok" }; }',
+      self_heal_mode: 'auto_apply',
+      max_auto_heals_per_day: 3,
+      fallback_role: 'dev',
+    },
+  });
+  validate(schema, {
+    event: 'check_run',
+    action_mode: 'dispatch_ai',
+    filters: { check_name: 'unit', conclusions: ['failure'], branch: 'feat/*' },
+    permissions: { github_write_tier: 'comment', capabilities: ['review'] },
+    dispatch_ai: { instruction: 'Check failing unit test.' },
+  });
+  validate(schema, {
+    event: 'check_run',
+    action_mode: 'ignore',
+    filters: { check_name: 'docs-preview', conclusions: ['neutral'] },
+  });
   assert.throws(
     () => validate(schema, { event: 'workflow_run', max_script_error_escalations_per_day: 25, task: { instruction: 'Bad cap' } }),
     { code: 'invalid_management_arguments' },
@@ -52,5 +83,7 @@ test('event_trigger.save accepts filter_script and script escalation cap and man
     assert.ok(querySchema.properties.operation.enum.includes(q), `querySchema should include ${q}`);
   }
   assert.ok(EVENT_TRIGGER_MANAGEMENT_QUERIES.includes('describe_event_schemas'));
+  assert.ok(EVENT_TRIGGER_MANAGEMENT_QUERIES.includes('describe_automation_script_sdk'));
   assert.ok(EVENT_TRIGGER_MANAGEMENT_QUERIES.includes('preview_event_trigger_script'));
+  assert.ok(EVENT_TRIGGER_MANAGEMENT_QUERIES.includes('list_event_trigger_script_revisions'));
 });

@@ -86,21 +86,35 @@ launchpad 区分 **项目定时任务**、**飞书会话定时任务** 与 **事
 - **聚合、静默时段与预测**：支持配置聚合窗口（合并短时间内的同 `incident` 事件并自动通过 `parent_id` 串联故障恢复通知）、IANA 时区、静默时段与策略（`defer` 顺延或 `drop` 丢弃），并提供「假设此刻收到事件」的预计发送时间预览与近 7 天历史事件零 LLM 成本试跑。
 - **发送记录与人工补发**：页面独立展示触发记录、通知发送明细与审计；直发模式在网络波动时自动退避重试，结果不确定的项标记为 `unknown` 停止自动重发，供人工核对后再决定是否沿用原幂等键显式补发；存量旧版通知订阅在升级启动时自动无损迁移为 `direct_template` 模式，保留原有 ID、版本、游标与历史记录。
 
-## 5. 项目事件触发 AI 任务（CI/Workflow 与看板数据事件）
+## 5. 项目事件触发（AI 任务与确定性脚本）
 
-在项目的「定时与通知」（`#/projects/<id>/schedules`）的「事件触发」页签（或经管理助手与 Agent API v1 `event_trigger_*` 工具），项目管理员可配置事件驱动的自动化诊断、复现与看板回写规则：
+在项目的「定时与通知」（`#/projects/<id>/schedules`）的「事件触发」页签（或经管理助手、飞书群聊助手与 Agent API v1 `event_trigger_*` 工具），项目管理员可配置事件驱动的自动化规则，按需路由至零 LLM 确定性脚本、确定性 AI 任务、对象 Manager 分派或静默忽略：
 
 - **支持事件源**：
   - `workflow_run`（`completed`）：按 workflow 文件名/名称、分支通配符（如 `bench-*`）、结论集合（如 `["success", "failure"]`）与触发事件过滤。
   - `workflow_job`（`completed`）：按 workflow（支持 `.github/workflows/*.yml`、文件名或工作流名称）、job 名称、分支通配符与结论过滤。由于 GitHub 真实 `workflow_job` Webhook 载荷不含 `workflow.path`，控制面会在 `workflow_run` 到达时自动缓存 `run_id -> workflow_path` 映射并结合派发台账与工作流名称做零 API 自动回填，确保配置 `.github/workflows/*.yml` 的 `workflow_job` 规则与 `subscribe_event` 均可直接命中。
+  - `status`（Commit Status）：按状态上下文 `context`（支持通配符，如 `Gate / Merge`）、状态集合 `states`（`pending` / `success` / `failure` / `error`）与分支通配符 `branch` 过滤，适合对接外部 CI/门禁系统发出的 Commit Status。
+  - `check_run`（`completed`）：按检查项名称 `check_name`（支持通配符）、结论集合 `conclusions` 与分支通配符 `branch` 过滤。
   - `board_data.uploaded`：在 GitHub Actions OIDC 或 AI 任务向 `$BOARD_DATA_DIR` 成功写入文件后按路径前缀、规则 ID 与来源（`oidc` / `task`）触发（自动拦截同规则自递归）。
-- **Webhook 订阅前置体检（Preflight）**：对于 GitHub App 安装的仓库，`list_event_triggers`、`event_trigger.save`、`event_trigger.resume` 与控制台「事件触发 AI 任务」页面会自动校验安装档案是否已订阅 `workflow_job` / `workflow_run` Webhook 事件；若启用了 `workflow_job` 触发器（或在新建/编辑表单中选中 `workflow_job`）而 GitHub App 尚未勾选 `Workflow job` 事件，页面与接口回执会显式提示 `workflow_job_webhook_missing`（及 `workflow_run_webhook_missing`）并指引前往 GitHub App 开启订阅并同步安装档案，或改用 `workflow_run`。
+- **Webhook 订阅前置体检（Preflight）**：对于 GitHub App 安装的仓库，`list_event_triggers`、`event_trigger.save`、`event_trigger.resume` 与控制台「事件触发」页面会自动校验安装档案是否已订阅 `workflow_job` / `workflow_run` / `status` / `check_run` Webhook 事件；若启用了对应事件触发器（或在新建/编辑表单中选中该事件）而 GitHub App 尚未勾选对应回调事件，页面与接口回执会显式提示 `*_webhook_missing` 并指引前往 GitHub App 开启订阅并同步安装档案。
+- **四种执行出口（`action_mode`）**：
+  - `script`（**确定性脚本 · 0 LLM 成本**）：在无权隔离的 QuickJS WASM 沙箱中执行 `async function run(event, ctx)`，支持受控异步宿主 SDK（`ctx.helpers`、`ctx.github.read`、`ctx.github.write`、`ctx.workflow.dispatch`、`ctx.board.write`、`ctx.log`、`ctx.rule`），返回 `done` / `skip` / `escalate`。适用于 PR 门禁绿灯锁 `sha` 自动合入、状态打标、数据归档等高频确定性场景，成功路径零大模型调用、零任务开销；单次执行硬限额为源码 ≤ 32 KiB、内存 ≤ 16 MiB、纯 JS CPU ≤ 500 ms、墙上时间 ≤ 30 s、最多 20 次读与 5 次写，彻底禁用 `fetch`/`fs`/`process`/`setTimeout`/`eval`/`Function`/`import()`。控制台、管理助手与 Agent API 均提供单一事实源 SDK 契约文档（`describe_automation_script_sdk` / `GET /api/events/automation-script-sdk`）与近 7 天零写入试跑（`preview_event_trigger_script`，列出每条事件的 `planned_writes` 而不发任何写请求）。
+  - `task`（**确定性 AI 任务**）：规则命中后跳过事件分派直接创建 `task.request` 通用任务，适合结构化分析、复现、PR 检视或受控代码修复。
+  - `dispatch_ai`（**转交对象 Manager 分派**）：将命中事件及可选提示词投递至对象 Manager 线程，由 AI 结合仓库上下文综合判断下一步动作。
+  - `ignore`（**静默忽略**）：命中后仅记运行账本 `ignored`，不触发任何脚本、任务或模型调用。
+- **统一 GitHub 权限模型、双重封顶与显式展示**：
+  - 所有事件触发规则统一声明 `{ github_write_tier: "none" | "comment" | "issue" | "develop" | "merge", capabilities: [...] }`（向下兼容历史 `writes` 数组；历史仅传 `writes: ["github"]` 默认安全收敛至 `issue` 档位而不再隐式放行 `merge`）。
+  - **保存期双重封顶**：保存规则时，控制面强制校验规则声明权限同时满足 `<= 项目 capability_ceiling` 且 `<= 操作人或飞书群绑定自身的 GitHub 写档位`（超限返回 `capability_ceiling` 或 `event_trigger_actor_tier_insufficient`）。
+  - **运行期实时封顶**：无论是确定性脚本的 `ctx.github.write` 还是触发出的任务 `github_write`，运行期始终按 `min(项目 capability_ceiling, 规则 github_write_tier)` 实时封顶，并完整复用 `src/github/write.ts` 的 `auto_merge_policy`、Merge Queue `enqueuePullRequest`、`.github/workflows/` 红线与幂等去重台账。
+  - **显式中文权限清单**：控制台规则列表、表单实时预览，以及管理助手与飞书群聊助手创建/修改规则的回执中，均强制以中文完整展示当前规则的 GitHub 写档位、专项能力与生效约束（`permission_display.summary_zh`）。
+- **脚本失败直转 `dev` 兜底、防重回执与受控自愈闭环**：
+  - 当确定性脚本运行异常、超时、非法返回、出现未处理的宿主 API 报错或主动返回 `escalate` 时，经同错指纹折叠（`skipped_script_error_folded`）与每日上限熔断（`skipped_script_error_circuit_open`）后，**直转执行层 `dev` 任务兜底**（跳过 `dispatch_ai`，规则支持可选 `fallback_role`，默认 `dev`），并在任务输入注入 `script_fallback_context`（含精确 1-indexed 行号、脱敏栈帧、事件 JSON Schema、以及从 `github_writes` 账本读取的**本次运行已成功写入回执 `write_receipts`** 以防重复发评或重复写状态）；兜底任务严格继承原规则权限，绝不扩大。
+  - 仅在脚本失败兜底任务中向执行角色开放受控工具 `automation_script_assist`，强制落地 **5 条防扩权硬边界**：① 强绑定持久化 `task.source_rule_id`，拒绝操作其他规则；② 物理字段白名单仅接受 `{ script, summary, expected_revision }`，绝不接收或改动任何权限、过滤条件或护栏字段；③ 必须依次通过语法/32 KiB/禁用 API 校验、失败事件 dry-run 重放转绿与近 7 天历史样本 dry-run 无回归对比；④ 支持 `auto_apply`（默认）、`propose_only`（留存候选待人工审批应用）与 `disabled` 三档模式，受单规则每日自动改写上限（默认 3 次/天）与全量审计约束；⑤ 全部历史版本持久化留存在 `automation_script_revisions`，控制台抽屉与 API（`event_trigger.rollback_script`）均支持**一键回滚**至任意历史版本且不改动规则权限与护栏。
 - **防自递归、幂等去重与预算护栏**：每条规则按 `(trigger_id, dedup_key)` 持久化去重；默认开启 `exclude_bot_dispatched: true`，自动跳过由本仓 AI 任务发起的 `dispatch_workflow` / `github_write` 复测运行（不影响人类手动触发的 `workflow_dispatch`，也**不拦截**内置「定时 Actions 延迟兜底触发」替延迟 `schedule` 发起的周期运行）；同时提供冷却窗口 `cooldown_ms`、每日上限 `max_runs_per_day` 与并发重叠策略（`skip` / `queue`），所有跳过与触发回执均可在页面「最近触发记录」中追踪。对于过滤 `trigger_events: ["schedule"]` 的 `workflow_run` 规则，定时兜底补触发的运行也会等效命中并在任务触发上下文附带 `schedule_guard_fallback: true`，确保与下游 AI 分析及看板回写无缝协作。
-- **可选可执行筛选脚本（QuickJS WASM 沙箱四态分流）**：支持为任意项目事件触发器配置纯 JavaScript `filter_script`（与飞书会话事件订阅共用同一套 `src/events/` QuickJS WASM 沙箱与 Draft 2020-12 统一事件 JSON Schema）。规则通过基础粗筛后在无权隔离 Worker 中执行：`ignore` 直接记 `skipped_script`（0 LLM 成本，不创建任务）；`match` 正常放行建任务；`unknown` / `error` 在任务输入中附带 `filter_script_context`（当前脚本、诊断理由、脱敏错误码与 1-indexed 行号及对应事件 JSON Schema）交由 AI 任务在正常分析之余给出脚本修复建议（绝不自动改写规则）；脚本错误同时受同错指纹折叠（`skipped_script_error_folded`）与每日错误升级上限熔断（`max_script_error_escalations_per_day`，默认 5，范围 1–20，超限记 `skipped_script_error_circuit_open`）保护。控制台表单与管理助手均提供对应事件的 Draft 2020-12 JSON Schema 参考（`describe_event_schemas` / `GET /api/events/schemas?surface=project_trigger`）与近 7 天零 LLM 成本四态试跑（`preview_event_trigger_script`）。
-- **PR 目标透传（CI 完成后自动触发 PR 检视）**：针对 `workflow_run` 与 `workflow_job` 触发器，任务目标模式支持设为 `target_mode: "pull_request"`（与显式 `target_branch` 互斥，不可用于 `board_data.uploaded`）并按需授予 `review` 写入权限。触发时控制面自动解析 `workflow_run.pull_requests`、`workflow_run_metadata` 及同仓 `head_sha` 本地关联表（兼容外部 Fork PR 载荷中 `pull_requests` 为空的情况），直接以目标 PR（`target: { type: "pr", number, ref }`、`intent: "review"`）拉起检视任务；若该运行未关联任何 PR，则在运行账本记为 `skipped_no_pr`（未关联 PR 跳过），不建无效任务。
-- **最小权限窄授权与多轮受控重跑**：事件触发任务以项目服务身份运行，禁止自动授予代码写权限（`pull_request`），按需显式绑定 `review`（发布正式检视）、`workflow_dispatch` 与 `board_data` 等窄写入权限：
-  - `workflow_dispatch`（需 `issue` 级能力上限，无需 `develop`）：通过 `dispatch_workflow` 工具仅允许触发规则白名单中的非通配符 workflow 与允许分支，并受不可变单任务次数预算（`max_dispatches`，1–20，默认 3）和幂等 `key` 约束；配合 `subscribe_event`（支持 `job_name`、`trigger_event`、`created_after` 过滤）释放执行槽位等待重跑完成，支持多轮诊断—重跑—收敛闭环。
-  - `board_data`（需人类项目管理员预先在「接入与对外 → 公开看板」配置 AI 任务看板数据写入规则）：通过 `write_board_data` 工具向限定 `path_prefix` 与非可执行数据扩展名写入分析产物，经 fail-closed 密钥/私钥/预签名 URL 扫描后落盘并立即触发关联自定义静态标签重建。
+- **可选可执行筛选脚本（QuickJS WASM 沙箱四态分流）**：除 `action_mode: "script"` 外，仍支持为任意规则配置前置纯计算 `filter_script`（16 KiB / 50–100 ms 硬中断、零 I/O）在基础粗筛后做四态分流（`ignore` / `match` / `unknown` / `error`），并共享 `describe_event_schemas` 与近 7 天试跑能力。
+- **PR 目标透传与受控专项能力**：
+  - 针对 `workflow_run`、`workflow_job`、`status` 与 `check_run` 触发器，任务目标模式支持设为 `target_mode: "pull_request"`（与显式 `target_branch` 互斥，不可用于 `board_data.uploaded`），控制面自动解析关联 PR 编号（含兼容 Fork PR 的同 `head_sha` 本地回查），未关联任何 PR 时记 `skipped_no_pr`。
+  - 确定性 `task` 规则按需显式绑定专项能力：`review`（发布正式检视）、`actions_rerun`（重跑失败 Actions）、`workflow_dispatch`（需 `issue` 级上限，受非通配符白名单、单任务预算与幂等键约束，配合 `subscribe_event` 实现多轮诊断—重跑闭环）、`board_data`（需人类管理员预配看板数据规则并经 fail-closed 凭据扫描落盘），以及管理员显式授予的 `pull_request`（需项目能力上限 ≥ `develop`，并叠加单活开发锁 `skipped_dev_active`、非 bot PR 禁写 `non_bot_pr_write_forbidden`、冷却/日预算与 `.github/workflows/` 红线保护）。
 
 
 ### 5.1 让正在执行的任务等待

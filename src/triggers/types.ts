@@ -1,3 +1,9 @@
+import type {
+  GithubPermissionGrant,
+  GithubWriteGrantTier,
+  PermissionGrantDisplay,
+} from '../projects/permission-grant.js';
+
 export const WORKFLOW_DISPATCH_LIMITS = {
   max_allowed_workflows: 20,
   max_allowed_refs: 20,
@@ -20,7 +26,9 @@ export const EVENT_TRIGGER_MANAGEMENT_QUERIES = [
   'list_event_triggers',
   'list_event_trigger_runs',
   'describe_event_schemas',
+  'describe_automation_script_sdk',
   'preview_event_trigger_script',
+  'list_event_trigger_script_revisions',
 ] as const;
 
 export const EVENT_TRIGGER_MANAGEMENT_COMMANDS = [
@@ -28,13 +36,30 @@ export const EVENT_TRIGGER_MANAGEMENT_COMMANDS = [
   'event_trigger.pause',
   'event_trigger.resume',
   'event_trigger.delete',
+  'event_trigger.rollback_script',
+  'event_trigger.apply_script_proposal',
 ] as const;
 
 export const EVENT_TRIGGER_MANAGEMENT_QUERY_SET = new Set<string>(EVENT_TRIGGER_MANAGEMENT_QUERIES);
 export const EVENT_TRIGGER_MANAGEMENT_COMMAND_SET = new Set<string>(EVENT_TRIGGER_MANAGEMENT_COMMANDS);
 
-export const EVENT_TRIGGER_TYPES = ['workflow_run', 'workflow_job', 'board_data.uploaded'] as const;
+export const EVENT_TRIGGER_TYPES = [
+  'workflow_run',
+  'workflow_job',
+  'status',
+  'check_run',
+  'board_data.uploaded',
+] as const;
 export type EventTriggerType = (typeof EVENT_TRIGGER_TYPES)[number];
+
+export const EVENT_TRIGGER_ACTION_MODES = ['task', 'script', 'dispatch_ai', 'ignore'] as const;
+export type EventTriggerActionMode = (typeof EVENT_TRIGGER_ACTION_MODES)[number];
+
+export const AUTOMATION_SCRIPT_SELF_HEAL_MODES = ['auto_apply', 'propose_only', 'disabled'] as const;
+export type AutomationScriptSelfHealMode = (typeof AUTOMATION_SCRIPT_SELF_HEAL_MODES)[number];
+
+export const EVENT_TRIGGER_STATUS_STATES = ['pending', 'success', 'failure', 'error'] as const;
+export type EventTriggerStatusState = (typeof EVENT_TRIGGER_STATUS_STATES)[number];
 
 export const EVENT_TRIGGER_ALLOWED_WRITES = [
   'github',
@@ -42,6 +67,7 @@ export const EVENT_TRIGGER_ALLOWED_WRITES = [
   'workflow_dispatch',
   'board_data',
   'review',
+  'pull_request',
 ] as const;
 export type EventTriggerAllowedWrite = (typeof EVENT_TRIGGER_ALLOWED_WRITES)[number];
 
@@ -70,9 +96,13 @@ export const EVENT_TRIGGER_LIMITS = {
   max_triggers_per_repo: 30,
   max_name_length: 120,
   max_instruction_length: 8000,
+  max_dispatch_instruction_length: 4000,
   max_summary_length: 160,
+  max_script_summary_length: 500,
   max_workflow_length: 200,
   max_job_name_length: 200,
+  max_context_length: 200,
+  max_check_name_length: 200,
   max_branch_length: 200,
   max_cooldown_ms: 86_400_000,
   default_cooldown_ms: 60_000,
@@ -83,12 +113,18 @@ export const EVENT_TRIGGER_LIMITS = {
   max_runs_retained_per_repo: 500,
   default_script_error_escalations_per_day: 5,
   max_script_error_escalations_per_day: 20,
+  default_script_auto_heals_per_day: 3,
+  max_script_auto_heals_per_day: 10,
 } as const;
 
 export interface EventTriggerFilters {
   action?: 'completed';
   workflow?: string;
   job_name?: string;
+  context?: string;
+  state?: EventTriggerStatusState;
+  states?: EventTriggerStatusState[];
+  check_name?: string;
   branch?: string;
   conclusions?: string[];
   trigger_events?: string[];
@@ -117,10 +153,26 @@ export interface EventTriggerTaskConfig {
   executor_role?: string | null;
 }
 
+export interface EventTriggerScriptConfig {
+  code: string;
+  fallback_role?: string;
+  self_heal_mode?: AutomationScriptSelfHealMode;
+  max_auto_heals_per_day?: number;
+  updated_summary?: string | null;
+  workflow_dispatch_policy?: TaskWorkflowDispatchPolicy;
+  board_data_rule_ids?: string[];
+}
+
+export interface EventTriggerDispatchAiConfig {
+  instruction?: string;
+}
+
 export interface EventTriggerSpec {
   name: string;
   enabled: boolean;
   event: EventTriggerType;
+  action_mode: EventTriggerActionMode;
+  permissions: GithubPermissionGrant;
   actor_id: string;
   owner_id: string;
   maintainer_id: string;
@@ -128,17 +180,26 @@ export interface EventTriggerSpec {
   filter_script?: string | null;
   max_script_error_escalations_per_day?: number;
   guardrails: EventTriggerGuardrails;
-  task: EventTriggerTaskConfig;
+  task?: EventTriggerTaskConfig;
+  script?: EventTriggerScriptConfig;
+  dispatch_ai?: EventTriggerDispatchAiConfig;
 }
 
 export type EventTriggerState = 'active' | 'paused' | 'deleted';
 
 export type EventTriggerRunStatus =
   | 'created'
+  | 'script_done'
+  | 'script_skipped'
+  | 'script_escalated'
+  | 'script_failed_fallback'
+  | 'dispatched_ai'
+  | 'ignored'
   | 'skipped_bot_dispatched'
   | 'skipped_cooldown'
   | 'skipped_budget'
   | 'skipped_overlap'
+  | 'skipped_dev_active'
   | 'skipped_no_pr'
   | 'skipped_disabled'
   | 'skipped_auth'
@@ -156,13 +217,43 @@ export interface EventTriggerRunRecord {
   task_id: string | null;
   status: EventTriggerRunStatus;
   reason: string | null;
+  action_mode?: EventTriggerActionMode | null;
   script_decision?: 'ignore' | 'match' | 'unknown' | 'error' | null;
+  script_outcome?: 'done' | 'skip' | 'escalate' | 'error' | null;
+  script_revision?: number | null;
+  script_duration_ms?: number | null;
+  dispatch_event_id?: string | null;
   script_reason?: string | null;
   script_tags?: string[];
   script_error_code?: string | null;
   script_error_line?: number | null;
   script_error_fingerprint?: string | null;
   facts: Record<string, unknown>;
+  day: number;
+  created_at_ms: number;
+  created_at: string;
+}
+
+export type AutomationScriptRevisionSource = 'manual' | 'auto_heal' | 'proposal' | 'rollback';
+export type AutomationScriptRevisionStatus = 'applied' | 'proposed' | 'rejected' | 'rolled_back';
+
+export interface AutomationScriptRevisionRecord {
+  id: string;
+  trigger_id: string;
+  project_id: string;
+  script_revision: number | null;
+  previous_revision: number | null;
+  source_kind: AutomationScriptRevisionSource;
+  status: AutomationScriptRevisionStatus;
+  script: string;
+  previous_script: string | null;
+  script_digest: string;
+  summary: string;
+  diff_text: string | null;
+  source_task_id: string | null;
+  failed_event: Record<string, unknown> | null;
+  dry_run_comparison: Record<string, unknown> | null;
+  actor_id: string;
   day: number;
   created_at_ms: number;
   created_at: string;
@@ -183,6 +274,12 @@ export interface EventTriggerView {
   approver_id: string | null;
   authorization_revision: number;
   revision: number;
+  action_mode: EventTriggerActionMode;
+  github_write_tier: GithubWriteGrantTier;
+  permissions: GithubPermissionGrant;
+  permission_display: PermissionGrantDisplay;
+  script_revision: number;
+  script_self_heal_mode: AutomationScriptSelfHealMode;
   spec: EventTriggerSpec;
   last_triggered_at: number | null;
   latest_run: EventTriggerRunRecord | null;
@@ -212,8 +309,12 @@ export interface BoardDataUploadedTriggerEvent {
 }
 
 export interface EventTriggerPreflightWarning {
-  code: 'workflow_job_webhook_missing' | 'workflow_run_webhook_missing';
-  event: 'workflow_job' | 'workflow_run';
+  code:
+    | 'workflow_job_webhook_missing'
+    | 'workflow_run_webhook_missing'
+    | 'status_webhook_missing'
+    | 'check_run_webhook_missing';
+  event: 'workflow_job' | 'workflow_run' | 'status' | 'check_run';
   message: string;
 }
 
@@ -221,5 +322,7 @@ export interface EventTriggerWebhookPreflight {
   account_type: string | null;
   workflow_run_webhook_ok: boolean | null;
   workflow_job_webhook_ok: boolean | null;
+  status_webhook_ok: boolean | null;
+  check_run_webhook_ok: boolean | null;
   warnings: EventTriggerPreflightWarning[];
 }

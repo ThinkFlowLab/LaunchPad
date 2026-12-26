@@ -3,6 +3,8 @@ export * from './personal-facts.js';
 export * from './envelope.js';
 export * from './schemas.js';
 export * from './sandbox.js';
+export * from './action-script-sdk.js';
+export * from './action-script-sandbox.js';
 export * from './escalation.js';
 export * from './feed.js';
 export * from './webhook-intake.js';

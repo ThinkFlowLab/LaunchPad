@@ -1,5 +1,5 @@
 import { sshTargetsApi } from './projects/ssh-targets.js';
-import { describeEventSchemas, EVENT_SURFACES, type EventSurface } from './events/index.js';
+import { describeAutomationScriptSdk, describeEventSchemas, EVENT_SURFACES, type EventSurface } from './events/index.js';
 import { personalMeApi } from './personal-delegates/api.js';
 import { PersonalDelegateEngine, type PersonalDelegateEngineOptions } from './personal-delegates/runner.js';
 import { beginWorkingAppDelegateOAuth, completeWorkingAppDelegateOAuth, isDelegateOAuthState } from './personal-delegates/auth.js';
@@ -326,6 +326,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
   options.onPersonalDelegates?.(personalDelegates);
   const webhooks = new WebhookProcessor(store, {
     githubUrl: options.githubUrl,
+    boards: options.boards,
     engine: options.engine,
     actionsScheduleGuard: options.actionsScheduleGuard,
     personalDelegates,
@@ -848,6 +849,12 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       const eventTypes = rawEvents ? rawEvents.split(',').map(s => s.trim()).filter(Boolean) : undefined;
       const includeExamples = url.searchParams.get('examples') !== '0';
       respond(res, 200, describeEventSchemas({ surface, event_types: eventTypes, include_examples: includeExamples }));
+      return;
+    }
+    // Single-source-of-truth contract for QuickJS deterministic automation scripts (parallel to /api/events/schemas).
+    if (path === '/api/events/automation-script-sdk' && method === 'GET') {
+      const includeTemplates = url.searchParams.get('templates') !== '0';
+      respond(res, 200, describeAutomationScriptSdk({ include_templates: includeTemplates }));
       return;
     }
     // #78: /api/me/profile is the owner's private presentation, served by profileApi in the guarded

@@ -163,9 +163,11 @@ python3 ~/.agents/skills/launchpad/scripts/launchpad.py tools
 | `GET /api/agent/v1/projects/:project/schedules` | `schedules_list` | `read` |
 | `PUT /api/agent/v1/projects/:project/schedules` | `schedule_save` | `config` |
 | `POST /api/agent/v1/projects/:project/schedules/:id/:action` | `schedule_control` | `config` |
-| `GET /api/agent/v1/projects/:project/event-triggers` | `event_trigger_list` | `read` |
-| `PUT /api/agent/v1/projects/:project/event-triggers` | `event_trigger_save` | `config` |
-| `POST /api/agent/v1/projects/:project/event-triggers/:id/:action` | `event_trigger_control` | `config` |
+| `GET /api/agent/v1/projects/:project/event-triggers` | `event_trigger_list`（支持 `view=triggers|runs|script_revisions`） | `read` |
+| `GET /api/agent/v1/projects/:project/event-triggers/:id/script-revisions` | `event_trigger_list`（`view=script_revisions`） | `read` |
+| `PUT /api/agent/v1/projects/:project/event-triggers` | `event_trigger_save`（支持 `status`/`check_run`、`action_mode`、`permissions`、`script`） | `config` |
+| `POST /api/agent/v1/projects/:project/event-triggers/:id/:action` | `event_trigger_control`（支持 `pause`/`resume`/`delete`/`rollback_script`/`apply_script_proposal`） | `config` |
+| `GET /api/agent/v1/events/automation-script-sdk` | `automation_script_sdk_describe`（确定性脚本 SDK 单一事实源契约文档） | `read` |
 | `GET /api/agent/v1/projects/:project/usage` | `usage_get` | `read` |
 | `GET /api/agent/v1/projects/:project/audit` | `audit_list` | `read` |
 | `GET /api/agent/v1/events/subscriptions` | `events_subscriptions_list` | `read`（只读） |

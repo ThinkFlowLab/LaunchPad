@@ -36,7 +36,7 @@ export const DISPATCH_SUCCESS_RATE_ALERT = 0.995;
 /** Event source of the webhook producer (`webhookEvent`), the only producer that records the delivery id. */
 export const DISPATCH_SUCCESS_RATE_ONLINE_SOURCES = ['github'] as const;
 /** Event sources that never count as online dispatch: the control plane, schedules and backfill. */
-export const DISPATCH_SUCCESS_RATE_EXCLUDED_SOURCES = ['control_plane', 'schedule', 'release', 'review', 'actions', 'github_download'] as const;
+export const DISPATCH_SUCCESS_RATE_EXCLUDED_SOURCES = ['control_plane', 'schedule', 'release', 'review', 'actions', 'github_download', 'event_trigger'] as const;
 /**
  * Retired event type, kept for 7 days after its decision: shorter than the 7-day window, so rows at the start of the
  * window may already be gone. No producer writes it; it is left out so that retention cannot change the window.

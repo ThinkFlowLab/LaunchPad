@@ -256,7 +256,7 @@ export function fromChannelEventItem(
   });
 }
 
-/** Converts project event trigger facts (`workflow_run`, `workflow_job`, `board_data.uploaded`) into a canonical envelope. */
+/** Converts project event trigger facts (`workflow_run`, `workflow_job`, `status`, `check_run`, `board_data.uploaded`) into a canonical envelope. */
 export function fromProjectTriggerFacts(input: {
   project_id: string;
   repository: string;
@@ -271,7 +271,7 @@ export function fromProjectTriggerFacts(input: {
   const canonicalType = resolveCanonicalEventType(input.event_type);
   if (!canonicalType) throw new Error(`Unsupported trigger event type: ${input.event_type}`);
   const f = input.facts;
-  const data: Json = {
+  let data: Json = {
     repository: input.repository,
     event_type: canonicalType,
     ...f,
@@ -299,6 +299,61 @@ export function fromProjectTriggerFacts(input: {
     data.actor = f.actor ?? null;
     delete data.event;
     delete data.action;
+  } else if (canonicalType === 'status') {
+    const rawState = typeof f.state === 'string' ? f.state.trim().toLowerCase()
+      : typeof f.conclusion === 'string' ? f.conclusion.trim().toLowerCase()
+        : 'pending';
+    const state = ['pending', 'success', 'failure', 'error'].includes(rawState) ? rawState : 'pending';
+    const branches = Array.isArray(f.branches)
+      ? f.branches.filter((b): b is string => typeof b === 'string' && Boolean(b.trim()))
+      : (typeof f.branch === 'string' && f.branch.trim() ? [f.branch.trim()] : []);
+    data = {
+      repository: input.repository,
+      event_type: 'status',
+      status_id: typeof f.status_id === 'number' && Number.isSafeInteger(f.status_id) ? f.status_id : null,
+      context: strOrNull(f.context, 200),
+      state,
+      conclusion: state,
+      description: strOrNull(f.description, 300),
+      head_sha: strOrNull(f.head_sha ?? f.sha, 64),
+      sha: strOrNull(f.sha ?? f.head_sha, 64),
+      branch: strOrNull(f.branch ?? branches[0], 160),
+      branches,
+      target_url: strOrNull(f.target_url ?? f.html_url, 500),
+      html_url: strOrNull(f.html_url ?? f.target_url, 500),
+      actor: strOrNull(f.actor, 120),
+      actor_user_id: strOrNull(f.actor_user_id, 64),
+      created_at: strOrNull(f.created_at, 64),
+      updated_at: strOrNull(f.updated_at, 64),
+    };
+  } else if (canonicalType === 'check_run.completed') {
+    const checkRunId = typeof f.check_run_id === 'number' && Number.isSafeInteger(f.check_run_id)
+      ? f.check_run_id
+      : (typeof f.run_id === 'number' && Number.isSafeInteger(f.run_id) ? f.run_id : null);
+    const conclusion = strOrNull(f.conclusion ?? f.check_conclusion, 64)?.toLowerCase() ?? null;
+    const prs = Array.isArray(f.pull_requests) ? f.pull_requests : [];
+    const prNumber = typeof f.pr_number === 'number' && Number.isSafeInteger(f.pr_number)
+      ? f.pr_number
+      : (typeof (prs[0] as any)?.number === 'number' ? Number((prs[0] as any).number) : null);
+    data = {
+      repository: input.repository,
+      event_type: 'check_run.completed',
+      check_run_id: checkRunId,
+      run_id: checkRunId,
+      check_name: strOrNull(f.check_name, 200),
+      check_conclusion: conclusion,
+      status: strOrNull(f.status, 40)?.toLowerCase() ?? 'completed',
+      conclusion,
+      pr_number: prNumber,
+      pull_requests: prs,
+      branch: strOrNull(f.branch, 160),
+      head_sha: strOrNull(f.head_sha, 64),
+      actor: strOrNull(f.actor, 120),
+      actor_user_id: strOrNull(f.actor_user_id, 64),
+      html_url: strOrNull(f.html_url, 500),
+      started_at: strOrNull(f.started_at, 64),
+      completed_at: strOrNull(f.completed_at, 64),
+    };
   } else if (canonicalType === 'board_data.uploaded') {
     const gitRef = typeof f.git_ref === 'string' ? f.git_ref : null;
     if (gitRef && !data.branch) {

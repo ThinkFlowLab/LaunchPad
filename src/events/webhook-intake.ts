@@ -56,6 +56,12 @@ export interface NormalizedWebhookContext {
   readonly run_id: number | null;
   readonly job_id: number | null;
   readonly job_name: string | null;
+  readonly check_run_id: number | null;
+  readonly check_name: string | null;
+  readonly status_id: number | null;
+  readonly status_context: string | null;
+  readonly status_state: string | null;
+  readonly status_branches: readonly string[];
   readonly workflow_name: string | null;
   readonly workflow_path: string | null;
   readonly display_title: string | null;
@@ -956,6 +962,20 @@ function buildContextCore(
   const run_id = posInt(p?.workflow_run?.id ?? p?.workflow_job?.run_id ?? p?.check_run?.id ?? p?.check_suite?.id);
   const job_id = event === 'workflow_job' ? posInt(p?.workflow_job?.id) : null;
   const job_name = str(p?.workflow_job?.name, 200);
+  const check_run_id = event === 'check_run' ? posInt(p?.check_run?.id) : null;
+  const check_name = event === 'check_run' ? str(p?.check_run?.name, 200) : null;
+  const status_id = event === 'status' ? posInt(p?.id) : null;
+  const status_context = event === 'status' ? str(p?.context, 200) : null;
+  const statusStateRaw = event === 'status' ? str(p?.state, 32)?.toLowerCase() ?? null : null;
+  const status_state = statusStateRaw && ['pending', 'success', 'failure', 'error'].includes(statusStateRaw) ? statusStateRaw : null;
+  const status_branches = Object.freeze(
+    event === 'status' && Array.isArray(p?.branches)
+      ? p.branches
+          .map((b: any) => str(b?.name, 160))
+          .filter((v: string | null): v is string => Boolean(v))
+          .slice(0, 20)
+      : [],
+  );
 
   const workflow_path = event === 'workflow_job'
     ? (str(wf?.path, 260) ?? resolvedJobMeta?.workflow_path ?? null)
@@ -1131,6 +1151,12 @@ function buildContextCore(
     run_id,
     job_id,
     job_name,
+    check_run_id,
+    check_name,
+    status_id,
+    status_context,
+    status_state,
+    status_branches,
     workflow_name,
     workflow_path,
     display_title,

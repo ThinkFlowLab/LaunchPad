@@ -1,4 +1,5 @@
 import { boardVisibility, boardWebhook } from '../public-board/state.js';
+import type { PublicBoards } from '../public-board/service.js';
 import { boardExtensionWebhook } from '../public-board/extension-triggers.js';
 import { evaluateWebhookEventTriggers } from '../triggers/engine.js';
 import { recordWorkflowRunMetadata } from '../triggers/storage.js';
@@ -54,6 +55,7 @@ export async function processWebhookDelivery(
   item: WebhookInboxRow,
   options: {
     githubUrl?: string;
+    boards?: PublicBoards;
     now?: () => number;
     lease?: string | null;
     personalDelegates?: { wake(): void; cancelRun(runId: string): void };
@@ -153,7 +155,12 @@ export async function processWebhookDelivery(
     tasks.tasks_created = await queueWebhook(store, ownerId, item.event, payload, item.delivery_record_id, currentPullRequest,
       { botWakePreflight, githubUrl: options.githubUrl, now: nowMs });
     const eventTriggerMatch = policy?.enabled
-      ? await evaluateWebhookEventTriggers(store, ownerId, item.event, payload, item.delivery_record_id, { now: nowMs, normalized })
+      ? await evaluateWebhookEventTriggers(store, ownerId, item.event, payload, item.delivery_record_id, {
+          now: nowMs,
+          normalized,
+          githubUrl: options.githubUrl,
+          boards: options.boards,
+        })
       : { matched: 0, createdTaskIds: [], skipped: [] };
     if (eventTriggerMatch.matched > 0) {
       tasks.tasks_created = Number(tasks.tasks_created || 0) + eventTriggerMatch.createdTaskIds.length;

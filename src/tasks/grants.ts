@@ -3,9 +3,17 @@ import type { Store, Row } from '../storage/database.js';
 import { fail } from '../core/security.js';
 import { stop } from '../agent/common.js';
 import { insertTaskLog } from '../storage/payloads.js';
-import { covers, projectCeiling, ceilingMessage, ceilingTitles, writeLevel, type Ceiling, type WriteTier } from '../projects/ceiling.js';
+import { covers, lowestTier, projectCeiling, ceilingMessage, ceilingTitles, writeLevel, type Ceiling, type WriteTier } from '../projects/ceiling.js';
+import {
+  grantTierToCeiling,
+  isGithubWriteGrantTier,
+  permissionGrantFromWrites,
+  permissionGrantToWrites,
+  type GithubPermissionGrant,
+  type GithubWriteGrantTier,
+} from '../projects/permission-grant.js';
 import { githubWriteTier, type RolePermissions } from '../roles/permissions.js';
-import { sourceTiers } from './management.js';
+import { sourceTiers, taskWriteTier } from './management.js';
 import { pullRequestRefusal } from './pull-request.js';
 import { appendHistory } from './repo/history.js';
 import { readTask, updateTask } from './repo/tasks.js';
@@ -38,12 +46,56 @@ const isRoleGrantable = (write: string) => grantCatalog.find(grant => grant.id =
 export const toolGrant = (tool: string) => grantCatalog.find(grant => grant.tool === tool)?.id;
 
 
+export interface StoredTaskGrant {
+  writes: string[];
+  github_write_tier: GithubWriteGrantTier | null;
+  permissions: GithubPermissionGrant;
+  revision: number;
+}
+
+/** The unified permission grant stored on a task, or null for a task created before grants. */
+export async function grantedPermission(store: Store, taskId: string): Promise<StoredTaskGrant | null> {
+  const [row] = taskId
+    ? await store.pg.sql`SELECT writes, github_write_tier, revision FROM task_write_grants WHERE task_id=${taskId}`
+    : [];
+  if (!row) return null;
+  const writes = grantList(row.writes);
+  const rawTier = typeof row.github_write_tier === 'string' && isGithubWriteGrantTier(row.github_write_tier)
+    ? row.github_write_tier
+    : null;
+  return {
+    writes,
+    github_write_tier: rawTier,
+    permissions: permissionGrantFromWrites(writes, rawTier, 'issue'),
+    revision: Number(row.revision ?? 0),
+  };
+}
+
 /** The writes granted to a task, or null for a task created before grants (it keeps its old path). */
 export async function grantedWrites(store: Store, taskId: string): Promise<string[] | null> {
   const [row] = taskId ? await store.pg.sql`SELECT writes FROM task_write_grants WHERE task_id=${taskId}` : [];
   return row ? grantList(row.writes) : null;
 }
 const grantList = (writes: unknown): string[] => Array.isArray(writes) ? grantIds.filter(id => writes.includes(id)) : [];
+
+/**
+ * Effective GitHub write tier for a task's `github_write` execution (#423):
+ * - When `task_write_grants.github_write_tier` is explicitly set (event triggers, deterministic script fallbacks,
+ *   `task_type`-mapped dispatches, or explicit unified grants), caps at `min(grant.github_write_tier, ...sourceTiers)`
+ *   so a rule with `comment`/`issue` tier never inherits the Manager role's `merge` tier, and a direct `dev` script
+ *   fallback inherits the rule's granted tier without expanding it. Live project `capability_ceiling` is also enforced
+ *   inside `githubWrite()`.
+ * - When `github_write_tier` is NULL (legacy tasks), preserves `taskWriteTier(store, task)`.
+ */
+export async function effectiveTaskGithubWriteTier(store: Store, task: Row): Promise<WriteTier> {
+  const stored = await grantedPermission(store, String(task.id));
+  if (stored && stored.github_write_tier !== null) {
+    const grantTier = grantTierToCeiling(stored.github_write_tier);
+    const sources = await sourceTiers(store, task);
+    return lowestTier([grantTier, ...sources]);
+  }
+  return taskWriteTier(store, task);
+}
 
 /** Why the project refuses a write now (null when it allows it): project disabled or below `capability_ceiling`. */
 export function projectRefusal(store: Store, repositoryId: string, write: string, policy: Row | undefined): { code: string; message: string; needed?: Ceiling; ceiling?: Ceiling } | null {
@@ -196,32 +248,81 @@ export async function assertGrantable(store: Store, repositoryId: string, writes
 }
 
 /** Records a task's grant (the first one, or a change) with its history entry and audit. */
-export async function setGrant(store: Store, task: Row, writes: string[], actor: string, reason: string | null) {
-  const id = String(task.id), ordered = grantIds.filter(grant => writes.includes(grant));
+export async function setGrant(
+  store: Store,
+  task: Row,
+  writes: string[],
+  actor: string,
+  reason: string | null,
+  options?: { githubWriteTier?: GithubWriteGrantTier | null },
+) {
+  const id = String(task.id);
+  const explicitTier = options?.githubWriteTier !== undefined
+    ? (options.githubWriteTier !== null && isGithubWriteGrantTier(options.githubWriteTier) ? options.githubWriteTier : null)
+    : undefined;
+  let normalizedWrites = grantIds.filter(grant => writes.includes(grant));
+  if (explicitTier !== undefined && explicitTier !== null) {
+    const withoutGithub = normalizedWrites.filter(w => w !== 'github');
+    normalizedWrites = grantIds.filter(w => withoutGithub.includes(w) || (w === 'github' && explicitTier !== 'none'));
+  }
+  const ordered = normalizedWrites;
   return store.pg.transaction(async sql => {
     // The grant row is locked while the next revision is decided, so two grants of one task never share a revision.
-    const [current] = await sql`SELECT writes, revision FROM task_write_grants WHERE task_id = ${id} FOR UPDATE`;
-    const before = current ? grantList(current.writes) : null, now = new Date().toISOString();
-    if (before && JSON.stringify(before) === JSON.stringify(ordered)) return { writes: ordered, changed: false };
+    const [current] = await sql`SELECT writes, github_write_tier, revision FROM task_write_grants WHERE task_id = ${id} FOR UPDATE`;
+    const before = current ? grantList(current.writes) : null;
+    const beforeTier = current && typeof current.github_write_tier === 'string' && isGithubWriteGrantTier(current.github_write_tier)
+      ? current.github_write_tier
+      : null;
+    const nextTier: GithubWriteGrantTier | null = explicitTier !== undefined
+      ? explicitTier
+      : ordered.includes('github')
+        ? beforeTier
+        : (beforeTier !== null ? 'none' : null);
+    const now = new Date().toISOString();
+    if (before && JSON.stringify(before) === JSON.stringify(ordered) && beforeTier === nextTier) {
+      return { writes: ordered, github_write_tier: nextTier, changed: false };
+    }
     const revision = Number(current?.revision ?? 0) + 1;
-    await sql`INSERT INTO task_write_grants (task_id, writes, revision, updated_at) VALUES (${id}, ${JSON.stringify(ordered)}::text::jsonb, ${revision}, ${now})
-      ON CONFLICT (task_id) DO UPDATE SET writes = excluded.writes, revision = excluded.revision, updated_at = excluded.updated_at`;
+    await sql`INSERT INTO task_write_grants (task_id, writes, github_write_tier, revision, updated_at)
+      VALUES (${id}, ${JSON.stringify(ordered)}::text::jsonb, ${nextTier}, ${revision}, ${now})
+      ON CONFLICT (task_id) DO UPDATE SET writes = excluded.writes, github_write_tier = excluded.github_write_tier, revision = excluded.revision, updated_at = excluded.updated_at`;
     const added = ordered.filter(write => !before?.includes(write)), removed = (before ?? []).filter(write => !ordered.includes(write));
-    await appendHistory(store, id, before ? 'writes_granted' : 'writes_initial', JSON.stringify({ writes: ordered, added, removed, revision, actor, reason }),
+    await appendHistory(store, id, before ? 'writes_granted' : 'writes_initial', JSON.stringify({ writes: ordered, ...(nextTier !== null ? { github_write_tier: nextTier } : {}), added, removed, revision, actor, reason }),
       { actor, createdAt: now, repositoryId: task.repository_id == null ? null : String(task.repository_id) });
     // The audit names the task in its text (the grant's change), not as the resource: it stays an audit row only.
-    if (before) store.audit(actor, 'task.grant_writes', `${id}: ${(before).join(',') || '-'} -> ${ordered.join(',') || '-'}${reason ? ' (' + reason.slice(0, 200) + ')' : ''}`, String(task.repository_id));
-    return { writes: ordered, changed: true, revision, added, removed };
+    if (before) store.audit(actor, 'task.grant_writes', `${id}: ${(before).join(',') || '-'} -> ${ordered.join(',') || '-'}${nextTier ? ` [tier:${nextTier}]` : ''}${reason ? ' (' + reason.slice(0, 200) + ')' : ''}`, String(task.repository_id));
+    return { writes: ordered, github_write_tier: nextTier, changed: true, revision, added, removed };
   });
 }
 
-export async function grantTaskWrites(store: Store, task: Row, input: { writes?: unknown; reason?: unknown }, actor: string, granter: RolePermissions[]) {
+export async function grantTaskWrites(
+  store: Store,
+  task: Row,
+  input: { writes?: unknown; github_write_tier?: unknown; reason?: unknown },
+  actor: string,
+  granter: RolePermissions[],
+) {
   const granterTiers = granter.map(permissions => githubWriteTier(permissions));
-  if (!await grantedWrites(store, String(task.id))) fail(409, 'task_writes_not_grantable', 'task_id', { message: '这个任务创建于交付工具之前，按原来的流程完成，不能再授予写入。' });
-  if (['succeeded', 'pr_opened', 'completed', 'cancelled', 'superseded'].includes(String(task.status))) fail(409, 'task_already_delivered');
-  if (typeof input.reason !== 'string' || !input.reason.trim() || input.reason.length > 2000) fail(400, 'invalid_grant_reason', 'reason');
-  const writes = requestedWrites({ writes: input.writes ?? null, intent: null });
-  const before = (await grantedWrites(store, String(task.id)))!, added = writes.filter(write => !before.includes(write));
+  const currentGrant = await grantedPermission(store, String(task.id));
+  if (!currentGrant) return fail(409, 'task_writes_not_grantable', 'task_id', { message: '这个任务创建于交付工具之前，按原来的流程完成，不能再授予写入。' });
+  if (['succeeded', 'pr_opened', 'completed', 'cancelled', 'superseded'].includes(String(task.status))) return fail(409, 'task_already_delivered');
+  if (typeof input.reason !== 'string' || !input.reason.trim() || input.reason.length > 2000) return fail(400, 'invalid_grant_reason', 'reason');
+  let requestedTier: GithubWriteGrantTier | undefined = undefined;
+  if (input.github_write_tier !== undefined && input.github_write_tier !== null) {
+    if (!isGithubWriteGrantTier(input.github_write_tier)) {
+      return fail(400, 'invalid_task_writes', 'github_write_tier');
+    }
+    requestedTier = input.github_write_tier;
+  }
+  const baseWrites = input.writes !== undefined
+    ? requestedWrites({ writes: input.writes ?? null, intent: null })
+    : requestedTier !== undefined
+      ? permissionGrantToWrites({ github_write_tier: requestedTier, capabilities: currentGrant.permissions.capabilities })
+      : requestedWrites({ writes: null, intent: null });
+  const writes = requestedTier !== undefined
+    ? grantIds.filter(w => (w === 'github' ? requestedTier !== 'none' : baseWrites.includes(w)))
+    : baseWrites;
+  const before = currentGrant.writes, added = writes.filter(write => !before.includes(write));
   if (granter.length > 0) {
     const blocked = added.find(write => !isRoleGrantable(write));
     if (blocked) {
@@ -232,8 +333,24 @@ export async function grantTaskWrites(store: Store, task: Row, input: { writes?:
     }
   }
   return store.pg.transaction(async () => {
-    await assertGrantable(store, String(task.repository_id), added, [...await sourceTiers(store, task), ...granterTiers]);
-    const result = await setGrant(store, task, writes, actor, String(input.reason).trim());
+    const allSources = [...await sourceTiers(store, task), ...granterTiers];
+    await assertGrantable(store, String(task.repository_id), added, allSources);
+    if (requestedTier && requestedTier !== 'none') {
+      const needed = grantTierToCeiling(requestedTier);
+      const policy = await readPolicy(store, String(task.repository_id)) ?? {};
+      if (!policy.enabled) fail(403, 'task_software_disabled', 'github_write_tier', { message: '项目已停用。' });
+      const ceiling = projectCeiling(store, String(task.repository_id), policy);
+      if (!covers(ceiling, needed)) fail(403, 'capability_ceiling', 'github_write_tier', { needed, ceiling, message: ceilingMessage(needed, ceiling) });
+      const shortSource = allSources.find(t => !covers(t, needed));
+      if (shortSource) {
+        fail(403, 'task_external_write_forbidden', 'github_write_tier', {
+          needed,
+          tier: shortSource,
+          message: `来源或授权方的 GitHub 写入档位是「${ceilingTitles[shortSource]}」(${shortSource})，授予「${ceilingTitles[needed]}」(${needed}) 档位被拒绝。`,
+        });
+      }
+    }
+    const result = await setGrant(store, task, writes, actor, String(input.reason).trim(), requestedTier !== undefined ? { githubWriteTier: requestedTier } : undefined);
     if (added.includes('pull_request')) {
       // The grant above is not committed yet: the refusal reads the task and its grant in this transaction.
       const refusal = await pullRequestRefusal(store, (await readTask(store, String(task.id)))!);
@@ -322,8 +439,9 @@ export async function setDeliveryGates(store: Store, repositoryId: string, value
 
 /** What a task holds and could be granted; granter: the permissions of the role that would grant more (the Manager). */
 export async function grantView(store: Store, task: Row, granter: RolePermissions[] = []) {
-  const granted = await grantedWrites(store, String(task.id));
-  if (!granted) return null;
+  const stored = await grantedPermission(store, String(task.id));
+  if (!stored) return null;
+  const granted = stored.writes;
   const sources = await sourceTiers(store, task), granterTiers = granter.map(permissions => githubWriteTier(permissions));
   const effective = await effectiveWrites(store, task, sources);
   const limit = (await currentGrantLimit(store, String(task.repository_id))).filter(write =>
@@ -332,7 +450,9 @@ export async function grantView(store: Store, task: Row, granter: RolePermission
     granted,
     effective,
     grantable: limit,
-    revision: Number((await store.pg.sql`SELECT revision FROM task_write_grants WHERE task_id = ${String(task.id)}`)[0]?.revision ?? 0),
+    github_write_tier: stored.github_write_tier,
+    permissions: stored.permissions,
+    revision: stored.revision,
     tools: ['submit_report', ...grantCatalog.filter(grant => effective.includes(grant.id)).map(grant => grant.tool)],
     pull_request_qa: await pullRequestQaRequired(store, String(task.repository_id)),
   };
