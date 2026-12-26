@@ -64,6 +64,12 @@ import { loadStoredProfile } from '../identity/profile/repository.js';
 import { resolvePresentation } from '../identity/profile/resolver.js';
 import { privatePresentationContext } from '../identity/profile/presentation.js';
 import { channelAll, channelGet } from '../channels/repo.js';
+import {
+  consolidationRunRetentionWindow,
+  consolidationRunsRetentionDays,
+  projectDispatchRetentionWindow,
+  retentionSettings,
+} from '../storage/retention.js';
 
 const CONSOLIDATION_PROMPT_PATH = resolve(import.meta.dirname, '../../docs/prompts/memory-consolidation.md');
 
@@ -812,9 +818,21 @@ export class MemoryConsolidationService {
     await guard();
 
     const state = await getConsolidationState(store, 'project', repoId);
-    const [counts] = await store.pg.sql`SELECT (SELECT count(*)::int FROM tasks WHERE repository_id=${repoId}) AS tasks,
-      (SELECT count(*)::int FROM dispatch_threads WHERE repository_id=${repoId}) AS threads`;
-    const taskCount = Number(counts?.tasks ?? 0), threadCount = Number(counts?.threads ?? 0);
+    const nowMs = this.now();
+    const retention = projectDispatchRetentionWindow(retentionSettings(store), repoId, nowMs);
+    const [counts] = await store.pg.sql`SELECT
+      (SELECT count(*)::int FROM tasks WHERE repository_id=${repoId}) AS tasks,
+      (SELECT count(*)::int FROM dispatch_threads WHERE repository_id=${repoId}) AS stored_threads,
+      (SELECT count(*)::int FROM dispatch_events WHERE repository_id=${repoId}) AS dispatch_events,
+      (SELECT count(*)::int FROM (
+        SELECT thread_key FROM dispatch_threads WHERE repository_id=${repoId}
+        UNION
+        SELECT thread_key FROM dispatch_events WHERE repository_id=${repoId}
+      ) visible) AS visible_threads`;
+    const taskCount = Number(counts?.tasks ?? 0);
+    const storedThreadCount = Number(counts?.stored_threads ?? 0);
+    const dispatchEventCount = Number(counts?.dispatch_events ?? 0);
+    const visibleThreadCount = Number(counts?.visible_threads ?? 0);
     const notesListing = await manager.call('GET', `/v1/projects/${repoId}/file-tree?directory=&query=&include_deleted=0&deleted_only=0&recursive=1&preview=0`).catch(() => ({ files: [] }));
 
     const baseSystem = loadConsolidationPrompt();
@@ -829,20 +847,23 @@ export class MemoryConsolidationService {
         run_id: run.id,
         trigger: run.trigger,
         logical_day: run.logical_day,
-        now_utc: new Date(this.now()).toISOString(),
+        now_utc: new Date(nowMs).toISOString(),
         last_completed_at: state.last_completed_at,
       },
       overview: {
         existing_note_files: (Array.isArray(notesListing?.files) ? notesListing.files : []).map((f: any) => ({ id: f.id, path: f.path, revision: f.revision, bytes: f.bytes })),
         total_historical_tasks: taskCount,
-        total_dispatch_threads: threadCount,
+        total_dispatch_threads: visibleThreadCount,
+        stored_dispatch_threads: storedThreadCount,
+        total_dispatch_events: dispatchEventCount,
+        retention,
       },
-      instruction: 'Inspect all existing project notes and freely explore full historical tasks, task records/traces/logs, and dispatch threads using the offered tools. Before writing any normative claim about human reviewer/maintainer acceptance, preferences, or rule exemptions, verify the actual human review text in historical records and cite date, PR/Issue number, and record ref; delete unverified leftover drafts/scripts directly instead of promoting them. All edits/moves/deletes are staged and committed atomically only when you call finish_consolidation.',
+      instruction: 'Inspect all existing project notes and freely explore historical tasks, task records/traces/logs, and dispatch threads/events using the offered tools. Check overview.retention before interpreting absent older dispatch threads or consolidation runs—records older than pruned_before may have been pruned by rolling retention rather than lost. Before writing any normative claim about human reviewer/maintainer acceptance, preferences, or rule exemptions, verify the actual human review text in historical records and cite date, PR/Issue number, and record ref; delete unverified leftover drafts/scripts directly instead of promoting them. All edits/moves/deletes are staged and committed atomically only when you call finish_consolidation.',
     });
 
     const staging = new ProjectNotesStaging({ store, manager, repositoryId: repoId, runId: run.id, guard, mutations });
     registerStaging(staging);
-    const baseExecute = createProjectConsolidationExecutor({ store, manager, repositoryId: repoId, runId: run.id, guard, mutations, staging });
+    const baseExecute = createProjectConsolidationExecutor({ store, manager, repositoryId: repoId, runId: run.id, guard, mutations, staging, now: () => this.now() });
     const { system, tools, execute } = this.withFeedback({
       run, model, system: baseSystem, tools: projectConsolidationTools, execute: baseExecute, redactor,
       repositoryId: repoId, repositoryFullName: String(repo.full_name),
@@ -951,6 +972,8 @@ export class MemoryConsolidationService {
     }
 
     const state = await getConsolidationState(store, 'group_assistant', chatId);
+    const nowMs = this.now();
+    const runRetention = consolidationRunRetentionWindow(retentionSettings(store), undefined, nowMs);
     const msgCount = Number((await channelGet(store, 'SELECT count(*) AS n FROM channel_messages WHERE chat_id=? AND deleted=0 AND sensitive=0 AND created_at>=?', chatId, Number(chat.retained_after ?? 0)))?.n ?? 0);
     const topicSummaryCount = Number((await channelGet(store, 'SELECT count(*) AS n FROM channel_topic_summaries WHERE chat_id=? AND authorization_fence=?', chatId, initialFence))?.n ?? 0);
     const [ownTaskCountRow] = await store.pg.sql`SELECT count(*) AS n FROM service_role_own_tasks WHERE owner_kind='channel'
@@ -972,7 +995,7 @@ export class MemoryConsolidationService {
         run_id: run.id,
         trigger: run.trigger,
         logical_day: run.logical_day,
-        now_utc: new Date(this.now()).toISOString(),
+        now_utc: new Date(nowMs).toISOString(),
         last_completed_at: state.last_completed_at,
       },
       overview: {
@@ -981,6 +1004,10 @@ export class MemoryConsolidationService {
         total_topic_summaries: topicSummaryCount,
         total_own_tasks: ownTaskCount,
         reachable_projects: channels.serviceBindings.reach(binding).projects.map(p => p.full_name),
+        retention: {
+          consolidation_runs_retention_days: runRetention.retention_days,
+          consolidation_runs_pruned_before: runRetention.pruned_before,
+        },
       },
       instruction: 'Inspect all existing files under ~/memory/ and freely explore structured topic summaries (read_conversation_summary, filterable by time/participant/keyword), raw group messages (search_conversation_history / read_conversation_message), cached members, own tasks, and authorized project context using the offered tools. Verify normative claims about human decisions or preferences against original messages/records and cite date and source ref; delete unverified scratchpads directly instead of promoting them. All edits/deletes are staged and committed atomically only when you call finish_consolidation.',
     });
@@ -1006,7 +1033,7 @@ export class MemoryConsolidationService {
     const baseExecute = createGroupConsolidationExecutor({
       store, manager, channels, chat, binding, fence: initialFence,
       home: homeAccessor,
-      guard, mutations, staging,
+      guard, mutations, staging, now: () => this.now(),
     });
     const { system, tools, execute } = this.withFeedback({
       run, model, system: baseSystem, tools: baseTools, execute: baseExecute, redactor,
@@ -1101,6 +1128,8 @@ export class MemoryConsolidationService {
     await guard();
 
     const state = await getConsolidationState(store, 'personal_assistant', run.scope_id);
+    const nowMs = this.now();
+    const runRetention = consolidationRunRetentionWindow(retentionSettings(store), undefined, nowMs);
     const convCount = Number((await store.pg.sql`SELECT count(*)::int AS n FROM management_conversations
       WHERE principal_id=${principalId} AND deleted_at IS NULL AND scope NOT LIKE 'onboarding:%'${tenant ? store.pg.sql` AND (tenant_id='' OR tenant_id=${tenant})` : store.pg.sql``}`)[0]?.n ?? 0);
     const privateChats = await listBoundPersonalPrivateChats(store, principalId, tenant);
@@ -1118,7 +1147,7 @@ export class MemoryConsolidationService {
         run_id: run.id,
         trigger: run.trigger,
         logical_day: run.logical_day,
-        now_utc: new Date(this.now()).toISOString(),
+        now_utc: new Date(nowMs).toISOString(),
         last_completed_at: state.last_completed_at,
       },
       overview: {
@@ -1126,6 +1155,10 @@ export class MemoryConsolidationService {
         total_management_conversations: convCount,
         bound_feishu_private_chats: privateChats.map(c => ({ chat_id: c.id, app_name: c.app_name || '', tenant_name: c.tenant_name || '' })),
         accessible_projects: management.projects(actor).length,
+        retention: {
+          consolidation_runs_retention_days: runRetention.retention_days,
+          consolidation_runs_pruned_before: runRetention.pruned_before,
+        },
       },
       instruction: 'Inspect all existing files under ~/memory/ and freely explore all your Web management conversations, bound Feishu private chat history, own tasks, and authorized projects using the offered tools. Verify normative claims about human decisions or preferences against original messages/conversations and cite date and source ref; delete unverified scratchpads directly instead of promoting them. All edits/deletes are staged and committed atomically only when you call finish_consolidation.',
     });
@@ -1152,7 +1185,7 @@ export class MemoryConsolidationService {
     const baseExecute = createPersonalConsolidationExecutor({
       store, manager, management, channels, actor, scopeId: run.scope_id, tenant,
       home: homeAccessor,
-      guard, mutations, staging,
+      guard, mutations, staging, now: () => this.now(),
     });
     // A profile is private presentation, never durable memory: strip its explicit free text and projection from the
     // consolidation run's traces, feedback and memory writes. A profile read failure is fail-closed (see design §8).
@@ -1241,7 +1274,11 @@ export class MemoryConsolidationService {
     const effectiveEnabled = state.enabled_override === null ? global.enabled : state.enabled_override;
     const resolved = await resolveConsolidationModel(this.deps.store, scopeKind, scopeId, state, global);
     const running = await runningConsolidationRun(this.deps.store, scopeKind, scopeId);
-    const { runs, total } = await listConsolidationRuns(this.deps.store, { scope_kind: scopeKind, scope_id: scopeId, limit: 20 });
+    const { runs, total, has_more, next_offset } = await listConsolidationRuns(this.deps.store, { scope_kind: scopeKind, scope_id: scopeId, limit: 20 });
+    const runsRetentionDays = consolidationRunsRetentionDays(
+      retentionSettings(this.deps.store),
+      scopeKind === 'project' ? scopeId : undefined,
+    );
     return {
       global_settings: global,
       state,
@@ -1252,6 +1289,9 @@ export class MemoryConsolidationService {
       running_run: running,
       runs,
       runs_total: total,
+      runs_has_more: has_more,
+      runs_next_offset: next_offset,
+      runs_retention_days: runsRetentionDays,
     };
   }
 }

@@ -56,6 +56,7 @@ export interface ConsolidationRunRow {
 
 export const CONSOLIDATION_SETTINGS_KEY = 'memory_consolidation';
 export const CONSOLIDATION_CONCURRENCY_BOUNDS = [1, 8] as const;
+export const CONSOLIDATION_RUNS_MIN_RETENTION_DAYS = 90;
 
 export const consolidationDefaults: ConsolidationSettings = {
   enabled: true,
@@ -420,7 +421,7 @@ export async function finishConsolidationRun(
 export async function listConsolidationRuns(
   store: Store,
   filter: { scope_kind?: ConsolidationScopeKind; scope_id?: string; offset?: number; limit?: number } = {},
-): Promise<{ runs: ConsolidationRunRow[]; total: number; next_offset: number | null }> {
+): Promise<{ runs: ConsolidationRunRow[]; total: number; has_more: boolean; next_offset: number | null }> {
   const db = oldSql(store.pg);
   const offset = filter.offset ?? 0;
   const limit = filter.limit ?? 20;
@@ -437,10 +438,12 @@ export async function listConsolidationRuns(
     `SELECT * FROM memory_consolidation_runs ${clause} ORDER BY started_at DESC, seq DESC LIMIT ? OFFSET ?`,
     ...args, limit, offset,
   );
+  const hasMore = offset + rows.length < total;
   return {
     runs: rows.map(mapRunRow),
     total,
-    next_offset: offset + rows.length < total ? offset + rows.length : null,
+    has_more: hasMore,
+    next_offset: hasMore ? offset + rows.length : null,
   };
 }
 

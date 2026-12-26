@@ -109,9 +109,46 @@ export async function pruneDispatchFailures(store: Store, repositoryId: string, 
 export async function pruneDispatchThreads(store: Store, repositoryId: string, before: string, limit = 500): Promise<number> {
   const rows = await store.pg.sql`DELETE FROM dispatch_threads WHERE updated_at<${before} AND thread_key IN (
     SELECT dt.thread_key FROM dispatch_threads dt WHERE dt.repository_id=${repositoryId} AND dt.updated_at<${before}
-      AND NOT EXISTS (SELECT 1 FROM dispatch_events e WHERE e.thread_key=dt.thread_key AND e.state IN ('pending','dispatching'))
-      AND (dt.active_task_id IS NULL OR NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id=dt.active_task_id AND t.status=ANY(${activeThreadTaskStates}::text[])))
-      AND (dt.object_number IS NULL OR NOT EXISTS (SELECT 1 FROM tasks t WHERE t.repository_id=dt.repository_id AND t.object_number=dt.object_number AND t.status=ANY(${activeThreadTaskStates}::text[])))
+      AND NOT EXISTS (
+        SELECT 1 FROM dispatch_events e
+        WHERE e.thread_key=dt.thread_key AND e.state IN ('pending','dispatching','failed')
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM dispatch_events e
+        WHERE e.thread_key=dt.thread_key AND e.state IN ('decided','filtered') AND e.created_at>=${before}
+      )
+      AND (dt.active_task_id IS NULL OR NOT EXISTS (
+        SELECT 1 FROM tasks t WHERE t.id=dt.active_task_id AND (
+          t.status=ANY(${activeThreadTaskStates}::text[])
+          OR (
+            t.status IN ('pr_opened', 'completed')
+            AND EXISTS (
+              SELECT 1 FROM bot_pull_requests bp
+              LEFT JOIN bot_pr_states s ON s.repository_id=bp.repository_id AND s.number=bp.number
+              LEFT JOIN review_objects o ON o.repository_id=bp.repository_id AND o.kind='review.pr' AND o.object_number=bp.number
+              WHERE bp.source_task_id=t.id
+                AND (s.state IS NULL OR lower(s.state)='open')
+                AND o.closed_at IS NULL
+            )
+          )
+        )
+      ))
+      AND (dt.object_number IS NULL OR NOT EXISTS (
+        SELECT 1 FROM tasks t WHERE t.repository_id=dt.repository_id AND t.object_number=dt.object_number AND (
+          t.status=ANY(${activeThreadTaskStates}::text[])
+          OR (
+            t.status IN ('pr_opened', 'completed')
+            AND EXISTS (
+              SELECT 1 FROM bot_pull_requests bp
+              LEFT JOIN bot_pr_states s ON s.repository_id=bp.repository_id AND s.number=bp.number
+              LEFT JOIN review_objects o ON o.repository_id=bp.repository_id AND o.kind='review.pr' AND o.object_number=bp.number
+              WHERE bp.source_task_id=t.id
+                AND (s.state IS NULL OR lower(s.state)='open')
+                AND o.closed_at IS NULL
+            )
+          )
+        )
+      ))
     ORDER BY dt.updated_at LIMIT ${limit}
   ) RETURNING thread_key`;
   return rows.length;

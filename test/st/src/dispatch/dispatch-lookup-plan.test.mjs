@@ -161,6 +161,26 @@ test('#301 claimDispatchEvent uses a single materialized active CTE + window fun
   assert.match(shellPlan, /dispatch_threads_sub_check/, shellPlan);
   assert.doesNotMatch(shellPlan, /Seq Scan on dispatch_threads/, shellPlan);
 
+  // #432: pruneDispatchThreads must stay indexed on dispatch_threads_repository + dispatch_events_thread even with
+  // recent-event and open-PR guards, and must preserve threads with recent filtered/decided/failed events.
+  await sql`INSERT INTO dispatch_threads(thread_key,repository_id,object_type,object_number,messages,summary,active_task_id,updated_at)
+    VALUES ('r1:issue:stale-keep','r1','issue',701,'[]','stale header with fresh filtered event',NULL,${oldAt}),
+           ('r1:issue:stale-drop','r1','issue',702,'[]','stale header with only old decided event',NULL,${oldAt})`;
+  await sql`INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,state,thread_key,created_at,decided_at)
+    VALUES ('filt-fresh-701','r1','filt-fresh-701','issue.updated','github','issue',701,'fresh filtered','{}','[]','filtered','r1:issue:stale-keep',${nowAt},${nowAt}),
+           ('dec-old-702','r1','dec-old-702','issue.updated','github','issue',702,'old decided','{}','[]','decided','r1:issue:stale-drop',${oldAt},${oldAt})`;
+  const { result: prunedThreads, seen: threadPruneSeen } = await pgStatements(store, () => pruneDispatchThreads(store, 'r1', cutoffIso, 10));
+  assert.equal(prunedThreads, 1, 'only stale thread without recent events is pruned');
+  assert.deepEqual(
+    (await sql`SELECT thread_key FROM dispatch_threads WHERE thread_key IN ('r1:issue:stale-keep','r1:issue:stale-drop') ORDER BY thread_key`).map(r => r.thread_key),
+    ['r1:issue:stale-keep'],
+  );
+  const threadPruneSql = threadPruneSeen.find(s => s.startsWith('DELETE FROM dispatch_threads'));
+  assert.ok(threadPruneSql, threadPruneSeen.join('\n'));
+  const threadPrunePlan = await pgPlan(store, threadPruneSql);
+  assert.match(threadPrunePlan, /dispatch_events_thread/, threadPrunePlan);
+  assert.doesNotMatch(threadPrunePlan, /Seq Scan on dispatch_events/, threadPrunePlan);
+
   const { seen: pdSeen } = await pgStatements(store, () => pruneProcessedDeliveries(store, new Date(cutoffIso), 10));
   const pdPlan = await pgPlan(store, pdSeen.find(s => s.startsWith('DELETE FROM processed_deliveries')));
   assert.match(pdPlan, /processed_deliveries_created/, pdPlan);

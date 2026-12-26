@@ -10,7 +10,7 @@ import {
   pruneFiltered,
   pruneLegacySubscriptionCheckThreads,
 } from '../dispatch/retention.js';
-import { pruneConsolidationRuns } from '../memory/consolidation-storage.js';
+import { CONSOLIDATION_RUNS_MIN_RETENTION_DAYS, pruneConsolidationRuns } from '../memory/consolidation-storage.js';
 import { createHash } from 'node:crypto';
 import { setImmediate } from 'node:timers/promises';
 import type { Row, Store } from './database.js';
@@ -118,6 +118,86 @@ export function trajectoryDays(settings: RetentionSettings, repositoryId: string
   return Object.hasOwn(settings.trajectory_days_by_project, repositoryId) ? settings.trajectory_days_by_project[repositoryId]! : settings.trajectory_days;
 }
 
+export interface ProjectDispatchRetentionWindow {
+  dispatch_threads_retention_days: number;
+  dispatch_threads_pruned_before: string;
+  dispatch_events_decided_retention_days: number;
+  dispatch_events_decided_pruned_before: string;
+  dispatch_events_filtered_retention_days: number;
+  dispatch_events_filtered_pruned_before: string;
+  consolidation_runs_retention_days: number;
+  consolidation_runs_pruned_before: string;
+}
+
+export interface ScopeConsolidationRunRetentionWindow {
+  retention_days: number;
+  pruned_before: string;
+}
+
+/** Rolling retention days for `dispatch_threads` of a project (uses `trajectory_days` or 30d fallback). */
+export function dispatchThreadsRetentionDays(settings: RetentionSettings, repositoryId: string): number {
+  return trajectoryDays(settings, repositoryId) ?? DISPATCH_THREADS_FALLBACK_DAYS;
+}
+
+/** Rolling retention days for non-`subscription.check` decided `dispatch_events` (capped at 30d, respects shorter `trajectory_days`). */
+export function dispatchEventsDecidedRetentionDays(settings: RetentionSettings, repositoryId: string): number {
+  const configured = trajectoryDays(settings, repositoryId);
+  return configured !== null ? Math.min(DISPATCH_DECIDED_RETENTION_DAYS, configured) : DISPATCH_DECIDED_RETENTION_DAYS;
+}
+
+/** Rolling retention days for `filtered` `dispatch_events` (capped at 7d, respects shorter `trajectory_days`). */
+export function dispatchEventsFilteredRetentionDays(settings: RetentionSettings, repositoryId: string): number {
+  const configured = trajectoryDays(settings, repositoryId);
+  return configured !== null ? Math.min(DISPATCH_FILTERED_RETENTION_DAYS, configured) : DISPATCH_FILTERED_RETENTION_DAYS;
+}
+
+/**
+ * Rolling retention days for lightweight `memory_consolidation_runs` audit rows: always keeps at least 90 days so
+ * tightening bulky `trajectory_days` (e.g. 14d) never truncates consolidation run history, while honoring longer
+ * configured windows (> 90d).
+ */
+export function consolidationRunsRetentionDays(settings: RetentionSettings, repositoryId?: string): number {
+  const configured = repositoryId ? trajectoryDays(settings, repositoryId) : settings.trajectory_days;
+  return configured !== null
+    ? Math.max(CONSOLIDATION_RUNS_MIN_RETENTION_DAYS, configured)
+    : CONSOLIDATION_RUNS_MIN_RETENTION_DAYS;
+}
+
+/** Computes the exact rolling retention cutoffs applied to a project's dispatch threads/events and consolidation runs. */
+export function projectDispatchRetentionWindow(
+  settings: RetentionSettings,
+  repositoryId: string,
+  nowMs = Date.now(),
+): ProjectDispatchRetentionWindow {
+  const threadsDays = dispatchThreadsRetentionDays(settings, repositoryId);
+  const decidedDays = dispatchEventsDecidedRetentionDays(settings, repositoryId);
+  const filteredDays = dispatchEventsFilteredRetentionDays(settings, repositoryId);
+  const runsDays = consolidationRunsRetentionDays(settings, repositoryId);
+  return {
+    dispatch_threads_retention_days: threadsDays,
+    dispatch_threads_pruned_before: new Date(nowMs - threadsDays * day).toISOString(),
+    dispatch_events_decided_retention_days: decidedDays,
+    dispatch_events_decided_pruned_before: new Date(nowMs - decidedDays * day).toISOString(),
+    dispatch_events_filtered_retention_days: filteredDays,
+    dispatch_events_filtered_pruned_before: new Date(nowMs - filteredDays * day).toISOString(),
+    consolidation_runs_retention_days: runsDays,
+    consolidation_runs_pruned_before: new Date(nowMs - runsDays * day).toISOString(),
+  };
+}
+
+/** Computes the exact rolling retention cutoff applied to a scope's `memory_consolidation_runs` rows. */
+export function consolidationRunRetentionWindow(
+  settings: RetentionSettings,
+  repositoryId?: string,
+  nowMs = Date.now(),
+): ScopeConsolidationRunRetentionWindow {
+  const days = consolidationRunsRetentionDays(settings, repositoryId);
+  return {
+    retention_days: days,
+    pruned_before: new Date(nowMs - days * day).toISOString(),
+  };
+}
+
 interface Removed { count: number; bytes: number; failed: number }
 // Ids of deliveries whose body was kept because an external executor had not been sent them yet; revisited each pass.
 const skippedLimit = 10_000;
@@ -220,12 +300,13 @@ export class RetentionCleanup {
       for (const id of await this.repositoryIds()) {
         const configured = trajectoryDays(settings, id);
         const subCheckDays = configured !== null ? Math.min(DISPATCH_SUBSCRIPTION_CHECK_RETENTION_DAYS, configured) : DISPATCH_SUBSCRIPTION_CHECK_RETENTION_DAYS;
-        const decidedDays = configured !== null ? Math.min(DISPATCH_DECIDED_RETENTION_DAYS, configured) : DISPATCH_DECIDED_RETENTION_DAYS;
+        const decidedDays = dispatchEventsDecidedRetentionDays(settings, id);
+        const filteredDays = dispatchEventsFilteredRetentionDays(settings, id);
         const subCheckBefore = new Date(this.now() - subCheckDays * day).toISOString();
         const decidedBefore = new Date(this.now() - decidedDays * day).toISOString();
-        if (configured !== null && configured < DISPATCH_FILTERED_RETENTION_DAYS) {
+        if (filteredDays < DISPATCH_FILTERED_RETENTION_DAYS) {
           while (!this.stopped) {
-            const removed = await pruneFiltered(this.store, this.now(), 500, { repositoryId: id, retentionMs: configured * day });
+            const removed = await pruneFiltered(this.store, this.now(), 500, { repositoryId: id, retentionMs: filteredDays * day });
             dispatchEvents.count += removed;
             if (removed < 500) break;
             await setImmediate();
@@ -254,7 +335,7 @@ export class RetentionCleanup {
     const dispatchThreads = { count: 0, failed: 0 };
     try {
       for (const id of await this.repositoryIds()) {
-        const days = trajectoryDays(settings, id) ?? DISPATCH_THREADS_FALLBACK_DAYS;
+        const days = dispatchThreadsRetentionDays(settings, id);
         const before = new Date(this.now() - days * day).toISOString();
         while (!this.stopped) {
           const removed = await pruneLegacySubscriptionCheckThreads(this.store, id);
@@ -295,7 +376,7 @@ export class RetentionCleanup {
     const memoryConsolidationRuns = { count: 0, failed: 0 };
     try {
       for (const id of await this.repositoryIds()) {
-        const days = trajectoryDays(settings, id) ?? 90;
+        const days = consolidationRunsRetentionDays(settings, id);
         const before = new Date(this.now() - days * day).toISOString();
         while (!this.stopped) {
           const removed = await pruneConsolidationRuns(this.store, before, { scope_kind: 'project', scope_id: id });
@@ -304,7 +385,7 @@ export class RetentionCleanup {
           await setImmediate();
         }
       }
-      const assistantDays = settings.trajectory_days ?? 90;
+      const assistantDays = consolidationRunsRetentionDays(settings);
       const assistantBefore = new Date(this.now() - assistantDays * day).toISOString();
       for (const kind of ['group_assistant', 'personal_assistant'] as const) {
         while (!this.stopped) {
