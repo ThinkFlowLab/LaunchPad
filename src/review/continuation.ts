@@ -117,6 +117,7 @@ export async function continueDevelopmentTask(
   event?: Row,
   merge?: any,
   reason?: string,
+  requirePendingUpdates = false,
 ): Promise<boolean> {
   // The task's rows and the round's rows (development candidates, the worktree binding) change in PostgreSQL; the
   // development-round handoff resumes the worktree after that commit.
@@ -147,12 +148,16 @@ export async function continueDevelopmentTask(
           : Number(input.pr_number || input.bot_pr?.number || (input.target?.type === 'pr' ? input.target.number : 0)) || null;
 
     const cursor = Number(task.review_update_cursor || 0);
-    const updates = await Promise.all((await readReviewUpdates(store, taskId, cursor)).map(async row => ({
+    const rawUpdateRows = await readReviewUpdates(store, taskId, cursor);
+    if (requirePendingUpdates && !rawUpdateRows.length) return false;
+    const updates = await Promise.all(rawUpdateRows.map(async row => ({
       id: row.id, data: await dispatchUpdateDataPg(store, row.data, () => ({})),
     })));
     const maxCursor = updates.length ? Math.max(...updates.map(u => u.id)) : cursor;
 
     const latestData = updates.at(-1)?.data ?? merge?.data ?? null;
+    const effectiveReason = reason
+      ?? (typeof latestData?.continuation_reason === 'string' && latestData.continuation_reason.trim() ? latestData.continuation_reason.trim() : undefined);
     const trigger = merge?.trigger
       ?? (latestData ? triggerOf(latestData) : undefined)
       ?? (event ? { event: String(event.type || 'dispatch'), reason: String(event.type || 'continued'), summary: String(event.summary || '') } : undefined);
@@ -253,7 +258,7 @@ export async function continueDevelopmentTask(
       ...(collectedRequests.length ? { revision: { source: 'request', requests: collectedRequests }, revision_requests: collectedRequests } : { revision: { source: revisionSource } }),
       ...(reviewFromMerge ? { review: reviewFromMerge } : {}),
       ...(conflictBaseSha ? { conflict_base_sha: conflictBaseSha, ...(conflictBaseRef ? { conflict_base_ref: conflictBaseRef } : {}) } : {}),
-      ...(reason ? { continuation_reason: reason } : {}),
+      ...(effectiveReason ? { continuation_reason: effectiveReason } : {}),
       configuration_revision: Number(configuration) + 1,
       round_update_cursor: maxCursor,
     };
@@ -318,6 +323,48 @@ export async function continueDevelopmentTask(
     );
     return true;
   });
+}
+
+/**
+ * Wakes a dormant continuous bot PR development task (`pr_opened` or `completed`) whose continuation update joined
+ * while the previous round's finishing run still held `task_claims` (mirroring `continueFinishedReview`).
+ */
+export async function resumeDormantDevelopmentTask(store: Store, taskId: string): Promise<boolean> {
+  const [candidate] = await store.pg.sql`SELECT t.id FROM tasks t
+    WHERE t.id=${taskId} AND t.kind='task.request' AND t.status IN ('pr_opened','completed')
+      AND NOT EXISTS (SELECT 1 FROM task_claims c WHERE c.task_id=t.id)
+      AND EXISTS (SELECT 1 FROM task_write_grants g WHERE g.task_id=t.id AND g.writes @> '["pull_request"]')
+      AND EXISTS (SELECT 1 FROM review_updates u WHERE u.task_id=t.id AND u.id>t.review_update_cursor)
+      AND NOT EXISTS (
+        SELECT 1 FROM bot_pull_requests p
+        LEFT JOIN bot_pr_states s ON s.repository_id=p.repository_id AND s.number=p.number
+        LEFT JOIN review_objects o ON o.repository_id=p.repository_id AND o.kind='review.pr' AND o.object_number=p.number
+        WHERE p.repository_id=t.repository_id
+          AND (p.source_task_id=t.id OR (t.target_type='pr' AND p.number=t.object_number))
+          AND ((s.state IS NOT NULL AND lower(s.state)<>'open') OR o.closed_at IS NOT NULL)
+      )`;
+  if (!candidate) return false;
+  const [latestEvent] = await store.pg.sql<Row[]>`SELECT e.* FROM task_events te
+    JOIN dispatch_events e ON e.id=te.event_id
+    WHERE te.task_id=${taskId} AND te.relation='continued'
+    ORDER BY e.seq DESC LIMIT 1`;
+  const reason = latestEvent?.reason ? String(latestEvent.reason) : undefined;
+  return continueDevelopmentTask(store, taskId, latestEvent, undefined, reason, true);
+}
+
+/** Startup recovery for dormant bot PR development tasks with pending continuation updates (mirrors `resumeFinishedReviews`). */
+export async function resumeDormantDevelopments(store: Store, pageSize = 500) {
+  let after = '';
+  while (true) {
+    const rows = await store.pg.sql`SELECT t.id FROM tasks t WHERE t.id>${after} AND t.status IN ('pr_opened','completed') AND t.kind='task.request'
+      AND NOT EXISTS (SELECT 1 FROM task_claims c WHERE c.task_id=t.id)
+      AND EXISTS (SELECT 1 FROM review_updates u WHERE u.task_id=t.id AND u.id>t.review_update_cursor)
+      AND EXISTS (SELECT 1 FROM task_write_grants g WHERE g.task_id=t.id AND g.writes @> '["pull_request"]')
+      ORDER BY t.id LIMIT ${pageSize}`;
+    for (const row of rows) await resumeDormantDevelopmentTask(store, String(row.id));
+    if (rows.length < pageSize) return;
+    after = String(rows.at(-1)!.id);
+  }
 }
 
 /**

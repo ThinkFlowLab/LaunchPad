@@ -3376,16 +3376,18 @@ export async function runRequest(
         if (['pass', 'pass_with_issues'].includes(verdict.outcome)) {
           await guard();
           const finalResult = autonomousPrDelivery.result;
+          let endedUpdateCursor = 0;
           await records.atomic(async () => {
             const cur = await records.get(task.id);
             await records.decide(task.id, cur.candidate!.id, cur.revision, verdict, 'pr_opened', true, task.claim_token);
             await update({ status: 'pr_opened', phase: 'done', result: JSON.stringify(finalResult), error_code: null });
             await records.history(task.id, 'delivery', finalResult);
+            endedUpdateCursor = Number((await store.pg.sql`SELECT coalesce(max(id),0) AS m FROM review_updates WHERE task_id=${task.id}`)[0]?.m ?? 0);
           });
           await integratedPublication(store, task, autonomousPrDelivery.pr.sha);
           await syncConcurrentInput();
           await carryRevisionRequests(store, task, initialRevisionRequests, autonomousPrDelivery.pr.sha);
-          await carryUnconsumedTaskUpdates(store, String(task.id), autonomousPrDelivery.pr.sha);
+          await carryUnconsumedTaskUpdates(store, String(task.id), autonomousPrDelivery.pr.sha, endedUpdateCursor);
           if (await issueProgressActive()) await settleProgress(store, String(task.id), connectProgressClient).catch(() => false);
           log({ type: 'published', outputs: [{ html_url: autonomousPrDelivery.pr.html_url, branch: autonomousPrDelivery.pr.branch, sha: autonomousPrDelivery.pr.sha }] });
           break;
@@ -3432,7 +3434,11 @@ export async function runRequest(
           }
         }
       }
-      await records.decide(task.id, candidate.id, candidate.revision, verdict, 'completed', true, task.claim_token);
+      let completedUpdateCursor = 0;
+      await records.atomic(async () => {
+        await records.decide(task.id, candidate.id, candidate.revision, verdict, 'completed', true, task.claim_token);
+        completedUpdateCursor = Number((await store.pg.sql`SELECT coalesce(max(id),0) AS m FROM review_updates WHERE task_id=${task.id}`)[0]?.m ?? 0);
+      });
       Object.assign(task, await readTask(store, String(task.id)));
       if (['pass', 'pass_with_issues'].includes(verdict.outcome)) {
         try {
@@ -3441,7 +3447,7 @@ export async function runRequest(
         } catch { /* ignore */ }
         await syncConcurrentInput();
         await carryRevisionRequests(store, task, initialRevisionRequests, task.head_sha ? String(task.head_sha) : null);
-        await carryUnconsumedTaskUpdates(store, String(task.id), task.head_sha ? String(task.head_sha) : null);
+        await carryUnconsumedTaskUpdates(store, String(task.id), task.head_sha ? String(task.head_sha) : null, completedUpdateCursor);
         if (await issueProgressActive()) await settleProgress(store, String(task.id), connectProgressClient).catch(() => false);
         break;
       }

@@ -35,6 +35,7 @@ import { oldRows } from '../tasks/repo/shape.js';
 import { readRepository, taskBotPr } from '../tasks/repo/reads.js';
 import { RuleService, projectLabels, resolveRules, ruleErrors, trustedCachedRuleFiles } from '../rules/service.js';
 import {
+  continuations,
   dispatchRecovery,
   checkDecision,
   genericRefusal,
@@ -710,17 +711,39 @@ export async function managerDecision(store: Store, context: DispatchContext, gi
     return out;
   };
 
+  let currentContinuations = context.continuations;
+  const liveContext = (): DispatchContext => ({ ...context, continuations: currentContinuations });
+  const refreshContinuations = async () => {
+    currentContinuations = await continuations(store, event);
+    return currentContinuations;
+  };
+
   const assess = async (raw: any) => {
-    const decision = await checkDecision(store, context, raw);
+    if (raw?.decision === 'continue') {
+      const requested = Array.isArray(raw.option_ids) ? raw.option_ids.map(String) : [];
+      const normalized = requested.map((id: string) => (id.startsWith('continue:') ? id : 'continue:' + id));
+      if (normalized.length === 1 && !currentContinuations.some(option => option.id === normalized[0])) {
+        await refreshContinuations();
+      }
+    }
+    const decision = await checkDecision(store, liveContext(), raw);
     let refused = null;
     if (decision.decision === 'create') {
       const isDomainOption = decision.option_ids.length > 0 && decision.option_ids.every(id =>
         context.options.some(o => o.id === id && (o.spec.type === 'event' || o.spec.type === 'request')) ||
         context.unavailable.some(u => u.id === id),
       );
+      if (!isDomainOption && (decision.writes ?? []).includes('pull_request')) {
+        // Re-read continuations from live DB state alongside genericRefusal() so a task that became
+        // active/resumable mid-turn is immediately visible to both refusal messaging and follow-up continue_task.
+        await refreshContinuations();
+      }
       refused = isDomainOption
-        ? (await Promise.all(decision.option_ids.map(id => managerRefusal(store, context, id)))).find(Boolean) ?? null
-        : await genericRefusal(store, context, decision.role, decision.writes ?? [], decision.target);
+        ? (await Promise.all(decision.option_ids.map(id => managerRefusal(store, liveContext(), id)))).find(Boolean) ?? null
+        : await genericRefusal(store, liveContext(), decision.role, decision.writes ?? [], decision.target);
+      if (refused?.task_id && !currentContinuations.some(option => option.task_id === refused!.task_id)) {
+        await refreshContinuations();
+      }
     }
     const isIssueDev = !refused && decision.decision === 'create' && (decision.writes ?? []).includes('pull_request') && decision.target?.type === 'issue' && !!decision.target.number;
     let basis: Decision['basis'] = null;
@@ -852,15 +875,32 @@ export async function managerDecision(store: Store, context: DispatchContext, gi
           names: decisionNames,
           validate: async (args, name) => {
             const { decision, refused, basis } = await assess(toDecision(name ?? null, args));
-            if (!refused) return { ...decision, model: model.model, basis };
+            if (!refused) return { ...decision, model: model.model, basis, seen: currentContinuations.map(option => option.id) };
             await recordRefusal(store, event, { ...refused, tool: 'create_task' });
             if (++refusals >= maxRefusals) {
-              return { decision: 'ignore', option_ids: [], reason: `控制面拒绝了 Manager 选的工作：${refused.reason}`.slice(0, 1000), model: model.model };
+              return {
+                decision: 'ignore',
+                option_ids: [],
+                reason: `控制面拒绝了 Manager 选的工作：${refused.reason}`.slice(0, 1000),
+                model: model.model,
+                seen: currentContinuations.map(option => option.id),
+              };
             }
             // The refusal and what to do next, as facts the Manager decides from.
+            const continuableTask = refused.task_id
+              ? currentContinuations.find(option => option.task_id === refused.task_id)
+              : undefined;
             throw new SubmissionError(refused.code, {
-              created: false, work: refused.work, reason: refused.reason, ...(refused.task_id ? { task_id: refused.task_id } : {}),
-              instruction: 'Nothing was created and the event keeps this refusal. Answer the person with github_write when they asked for this work (explain the background and blocker, plus concrete candidate options with one recommended option and their pros and cons when multiple viable options exist; state the required action directly for a single-path blocker), then call ignore_event; or create other work, or continue a running task.',
+              created: false,
+              work: refused.work,
+              reason: refused.reason,
+              ...(refused.task_id ? { task_id: refused.task_id } : {}),
+              ...(continuableTask
+                ? { continuable_tasks: currentContinuations.map(({ id: _id, ...task }) => task) }
+                : {}),
+              instruction: continuableTask
+                ? `Nothing was created and the event keeps this refusal. Task ${continuableTask.task_id} (${continuableTask.status}) is available in continuable_tasks — call continue_task with task_id "${continuableTask.task_id}" to resume or join it, or call ignore_event after answering the person if no further work is needed.`
+                : 'Nothing was created and the event keeps this refusal. Answer the person with github_write when they asked for this work (explain the background and blocker, plus concrete candidate options with one recommended option and their pros and cons when multiple viable options exist; state the required action directly for a single-path blocker), then call ignore_event; or create other work, or continue a running task.',
             });
           },
         },

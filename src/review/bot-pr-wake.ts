@@ -4068,7 +4068,12 @@ export async function consumePendingTaskUpdates(store: Store, taskId: string): P
  * Carries any `review_updates` (`id > review_update_cursor`) that joined a revision task after its last model turn
  * (during acceptance/publish) or before a terminal failure back to the Manager thread so zero updates are dropped.
  */
-export async function carryUnconsumedTaskUpdates(store: Store, taskId: string, currentHeadSha: string | null): Promise<void> {
+export async function carryUnconsumedTaskUpdates(
+  store: Store,
+  taskId: string,
+  currentHeadSha: string | null,
+  upToId?: number,
+): Promise<void> {
   if (!taskId) return;
   // The updates are taken on the locked row (the cursor moves past them), and carried to the Manager after that commits.
   await store.pg.transaction(async () => {
@@ -4081,7 +4086,8 @@ export async function carryUnconsumedTaskUpdates(store: Store, taskId: string, c
     if (!isDevTask) return null;
 
     const cursor = Number(task.review_update_cursor || 0);
-    const rows = await readReviewUpdates(store, taskId, cursor);
+    const allRows = await readReviewUpdates(store, taskId, cursor);
+    const rows = upToId !== undefined ? allRows.filter(row => Number(row.id) <= upToId) : allRows;
     if (!rows.length) return null;
     const maxId = Number(rows.at(-1)!.id);
     await updateTask(store, taskId, { review_update_cursor: expr(sql => sql`greatest(review_update_cursor,${maxId}::bigint)`) });
