@@ -4,6 +4,7 @@ import { HEX40 } from '../github/git-push.js';
 import { userBucket } from '../github/rate-limits.js';
 import { GithubGatewayNetworkError, storeGithubGateway } from '../github/gateway.js';
 import { GithubPacerBlockedError, GithubPacerDeferredError } from '../github/pacer.js';
+import { approvalGateMergeDecision } from '../approval/gate/enqueue.js';
 import {
   evaluatePersonalGitHubPermission,
   type PersonalGitHubCapability,
@@ -280,6 +281,17 @@ export class PersonalDelegateGitHubClient {
       capability: 'pr.merge',
       triggerMode: 'interactive',
     });
+    // The approval gate (#46) holds back a head that the repository's enforced approval policy does not allow; a merge
+    // or enqueue asked for through the platform is refused like every other one.
+    const gate = await approvalGateMergeDecision({
+      store: this.store,
+      repositoryId: params.repositoryId,
+      prNumber: params.pullNumber,
+      headSha: sha,
+      initiator: 'console',
+      via: params.useMergeQueue && params.pullRequestNodeId ? 'enqueue' : 'merge',
+    });
+    if (!gate.allowed) fail(409, 'approval_gate_blocked');
 
     if (params.useMergeQueue && params.pullRequestNodeId) {
       const { data } = await this.sendScopedRequest(
