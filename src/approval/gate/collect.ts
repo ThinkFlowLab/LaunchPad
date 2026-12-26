@@ -149,26 +149,59 @@ export function latestGateReviews(reviews: readonly GateReview[]): GateOpinionRe
   return [...latest.values()];
 }
 
+const MAINTAINING_PERMISSIONS = new Set(['write', 'maintain', 'admin']);
+
 /**
- * Reviews as approval actors, one per reviewer. Maintainers are recognized only through the platform's collaborator
- * cache, the same rule the merge queue uses; a reviewer the cache does not know does not count, which can only add a
- * missing approval.
+ * Whether the platform's caches list the user for the repository at all: a collaborator with any role, or an owner of
+ * the installation. A listed user is judged by the cache; only an unlisted one is asked of GitHub.
+ */
+async function knownToCache(store: Store, repositoryId: string, githubUserId: string): Promise<boolean> {
+  return (await store.pg.sql`SELECT 1 FROM github_repository_collaborators WHERE repository_id = ${repositoryId} AND github_user_id = ${githubUserId} LIMIT 1`).length > 0;
+}
+
+/**
+ * Maintainers are recognized through the platform's collaborator cache, the same rule the merge queue uses. A reviewer
+ * the cache does not list at all is asked of GitHub directly (`GET /repos/{owner}/{repo}/collaborators/{login}/permission`,
+ * with the installation token), so a maintainer who joined since the last cache sync still counts; an error or a
+ * refusal from GitHub leaves the reviewer uncounted, which can only add a missing approval. A reviewer the cache lists
+ * with a lower role is not asked again.
  */
 export async function gateApprovalActors(
   store: Pick<Store, 'pg'>,
   repositoryId: string,
   reviews: readonly GateReview[],
   authorLogin: string | null,
+  github?: GitHub,
 ): Promise<ApprovalActor[]> {
   const author = authorLogin ? authorLogin.toLowerCase() : null;
   const actors: ApprovalActor[] = [];
+  // Asked of GitHub once per person and evaluation.
+  const asked = new Map<string, boolean>();
   for (const review of latestGateReviews(reviews)) {
     const bot = review.user_type === 'Bot';
+    let isMaintainer = false;
+    if (!bot && review.user_id) {
+      isMaintainer = await githubMaintainer(store as Store, repositoryId, review.user_id);
+      if (!isMaintainer && github && review.login) {
+        const key = String(review.user_id);
+        if (!asked.has(key)) {
+          let permitted = false;
+          try {
+            permitted = !await knownToCache(store as Store, repositoryId, review.user_id)
+              && MAINTAINING_PERMISSIONS.has(String((await github.request('GET', github.path(`/collaborators/${encodeURIComponent(review.login)}/permission`), undefined, true))?.permission));
+          } catch {
+            permitted = false;
+          }
+          asked.set(key, permitted);
+        }
+        isMaintainer = asked.get(key) === true;
+      }
+    }
     actors.push({
       login: review.login || undefined,
       id: review.user_id ?? undefined,
       kind: bot ? 'bot' : 'human',
-      is_maintainer: !bot && !!review.user_id ? await githubMaintainer(store as Store, repositoryId, review.user_id) : false,
+      is_maintainer: isMaintainer,
       is_author: !!author && review.login.toLowerCase() === author,
       state: review.state,
     });

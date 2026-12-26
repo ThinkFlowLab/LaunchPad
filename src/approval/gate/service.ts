@@ -231,7 +231,7 @@ async function runEvaluation(options: EvaluateApprovalGateOptions, context: Eval
     return fail(context, 'github_api', headSha, prNumber);
   }
 
-  const approvals = await gateApprovalActors(store, repositoryId, reviews, pullRequest.author_login);
+  const approvals = await gateApprovalActors(store, repositoryId, reviews, pullRequest.author_login, github);
   const signals = gateSignalViews(checkRuns);
   // A policy without risk types never reaches a model: the evaluator then applies the general default.
   const classification = classifierEnabled(policyDocument)
