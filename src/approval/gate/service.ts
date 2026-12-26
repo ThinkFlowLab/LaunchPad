@@ -9,6 +9,7 @@ import type { ApprovalPolicyDocument } from '../types.js';
 import { buildClassifierMessages, classifierEnabled, parseClassifierOutput } from './classifier.js';
 import { fetchGateChangedFiles, fetchGateHeadCheckRuns, fetchGatePullRequest, fetchGateReviews, gateApprovalActors, type GatePullRequest } from './collect.js';
 import { classifierFailureCategory, createProjectClassifier, GateClassifierUnavailable, type GateClassifierCall } from './model.js';
+import { autoEnqueueAfterEvaluation } from './enqueue.js';
 import { buildGateCheckView, buildGateFailureView, gateConclusion, gateOutcome } from './render.js';
 import { gateSignalViews, satisfiedGateSignals } from './signals.js';
 import { recordApprovalGateAction, upsertApprovalGateEvaluation } from './storage.js';
@@ -70,6 +71,7 @@ interface EvaluationFailureContext {
 
 interface EvaluationContext extends EvaluationFailureContext {
   github: GitHub;
+  repository: NonNullable<Awaited<ReturnType<typeof readRepository>>>;
 }
 
 const normalizedSha = (value: string | null | undefined) => {
@@ -324,6 +326,11 @@ async function runEvaluation(options: EvaluateApprovalGateOptions, context: Eval
     classifier_error_category: classification.category,
     check_run_id: checkRunId,
   });
+  // The one automatic action of the gate: a merge nobody has to request, once the policy and the project both allow it.
+  if (!queueSha && evaluation.auto_enqueue_allowed) {
+    const enqueued = await autoEnqueueAfterEvaluation({ store, repository: context.repository, repositoryId, prNumber: pullRequest.number, headSha, githubUrl: options.githubUrl, github: options.github, now: options.now, log: context.log });
+    return { ok: true, trigger, policy_revision: context.policyRevision, evaluation, signals, classifier_error_category: classification.category, record, auto_enqueued: enqueued };
+  }
   return { ok: true, trigger, policy_revision: context.policyRevision, evaluation, signals, classifier_error_category: classification.category, record };
 }
 
@@ -388,6 +395,7 @@ export async function evaluateApprovalGate(options: EvaluateApprovalGateOptions)
   const context: EvaluationContext = {
     ...start,
     github: github!,
+    repository,
     queueSha,
     policyRevision: stored && !policyUnreadable ? stored.active_revision : 0,
     mode: stored && !policyUnreadable ? stored.policy.mode : null,

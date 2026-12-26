@@ -8,6 +8,7 @@
  * be enqueued automatically.
  */
 import type { ApprovalEvaluationResult, ApprovalFloorHit, ApprovalMode, ApprovalSignalId } from '../types.js';
+import type { AutoEnqueueResult } from './enqueue.js';
 
 export const APPROVAL_GATE_CHECK_NAME = 'launchpad/approval-gate';
 
@@ -135,6 +136,8 @@ export interface GateEvaluationSuccess {
   signals: GateSignalView[];
   classifier_error_category: GateClassifierErrorCategory | null;
   record: ApprovalGateEvaluationRecord;
+  /** The result of the automatic enqueue this evaluation asked for; absent when the policy allows none. */
+  auto_enqueued?: AutoEnqueueResult;
 }
 
 export interface GateEvaluationFailure {

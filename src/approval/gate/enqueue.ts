@@ -1,0 +1,206 @@
+import { Redactor, TaskError } from '../../agent/common.js';
+import { GitHub, revokeInstallationToken } from '../../github/client.js';
+import { autoMergePolicy, isBotPullRequest, mergeNeedsRequest } from '../../github/merge-policy.js';
+import { baseMergeQueueState, enqueuePullRequest, pullRequestChangedFiles, pullRequestInMergeQueue, touchedWorkflowFiles } from '../../github/merge-enqueue.js';
+import { readPolicy } from '../../projects/repo/configuration.js';
+import type { Store } from '../../storage/database.js';
+import type { readRepository } from '../../tasks/repo/reads.js';
+import type { ApprovalMode } from '../types.js';
+import { recordApprovalGateAction } from './storage.js';
+import type { GateActionInitiator, GateLog, GateOutcome } from './types.js';
+
+/**
+ * The approval gate's say in every merge and enqueue the platform performs (#46), and the automatic enqueue it performs
+ * itself. `github_write` and the console's merge endpoint both ask `approvalGateMergeDecision` before they send anything.
+ */
+
+export type GateMergeRefusalReason = 'blocked' | 'evaluation_failed' | 'evaluation_unreadable' | 'not_evaluated' | 'auto_enqueue_not_allowed';
+
+export type GateMergeDecision = { allowed: true } | { allowed: false; reason: GateMergeRefusalReason; detail: string };
+
+export interface GateMergeDecisionOptions {
+  store: Pick<Store, 'pg'>;
+  repositoryId: string;
+  prNumber: number;
+  /** The pull request's current head. Without it no evaluation can be matched, so only the automatic path refuses. */
+  headSha: string;
+  initiator: GateActionInitiator;
+  /** `merge` when the platform would merge directly, `enqueue` when it would use the merge queue. */
+  via: 'merge' | 'enqueue';
+  /** True for the gate's own automatic path, which also needs the head's evaluation to allow an automatic enqueue. */
+  automatic?: boolean;
+}
+
+interface EvaluationHead {
+  mode: ApprovalMode | null;
+  outcome: GateOutcome;
+  would_auto_enqueue: number;
+  policy_revision: number;
+  missing_approvals: number;
+}
+
+/**
+ * Whether the platform may merge or enqueue this pull request head.
+ *
+ * - A repository without a saved policy, and a `shadow` policy, never hold a merge back: the check only advises there.
+ * - An `enforced` policy whose latest evaluation of the head does not allow the merge refuses it: the approvals are
+ *   still missing, or the evaluation failed. A head without any evaluation is not refused, because a person may still
+ *   merge it on GitHub; making the check required is what stops that.
+ * - The automatic path refuses a head without an evaluation, or whose evaluation does not allow an automatic enqueue.
+ *
+ * Every refusal is written to `approval_gate_actions`.
+ */
+export async function approvalGateMergeDecision(options: GateMergeDecisionOptions): Promise<GateMergeDecision> {
+  const { store, repositoryId, prNumber, headSha, initiator, via, automatic } = options;
+  const refuse = async (reason: GateMergeRefusalReason, detail: string, evaluation: EvaluationHead | null): Promise<GateMergeDecision> => {
+    if (/^[0-9a-f]{40}$/.test(headSha)) {
+      try {
+        await recordApprovalGateAction(store.pg.sql, repositoryId, {
+          pr_number: prNumber,
+          head_sha: headSha,
+          target_sha: headSha,
+          action: via,
+          outcome: 'refused',
+          initiator,
+          check_run_id: null,
+          detail: { reason, policy_revision: evaluation ? evaluation.policy_revision : null, mode: evaluation?.mode ?? null, evaluation_outcome: evaluation?.outcome ?? null },
+        });
+      } catch {
+        // The refusal stands without its audit row; the caller reports it either way.
+      }
+    }
+    return { allowed: false, reason, detail };
+  };
+  const allowed: GateMergeDecision = { allowed: true };
+  if (!/^[0-9a-f]{40}$/.test(headSha)) {
+    return automatic ? refuse('not_evaluated', 'the pull request has no head to match an evaluation to.', null) : allowed;
+  }
+  let evaluation: EvaluationHead | undefined;
+  try {
+    evaluation = (await store.pg.sql`SELECT mode, outcome, would_auto_enqueue, policy_revision, missing_approvals FROM approval_gate_evaluations WHERE repository_id = ${repositoryId} AND head_sha = ${headSha}`)[0];
+  } catch {
+    // Nothing can be said about the head; a person may still merge it, the gate itself may not act.
+    return automatic ? refuse('evaluation_unreadable', "the head's evaluation could not be read.", null) : allowed;
+  }
+  if (!evaluation) return automatic ? refuse('not_evaluated', 'the head has not been evaluated.', null) : allowed;
+  if (evaluation.mode !== 'enforced') return allowed;
+  if (evaluation.outcome !== 'satisfied') {
+    return evaluation.outcome === 'evaluation_failed'
+      ? refuse('evaluation_failed', `its latest evaluation (policy r${evaluation.policy_revision}) failed, so the policy cannot allow it.`, evaluation)
+      : refuse('blocked', `its latest evaluation (policy r${evaluation.policy_revision}) is still waiting for ${evaluation.missing_approvals} human approval${evaluation.missing_approvals === 1 ? '' : 's'}.`, evaluation);
+  }
+  if (automatic && !evaluation.would_auto_enqueue) {
+    return refuse('auto_enqueue_not_allowed', `its latest evaluation (policy r${evaluation.policy_revision}) allows the merge but not an automatic enqueue.`, evaluation);
+  }
+  return allowed;
+}
+
+export type AutoEnqueueRefusal = GateMergeRefusalReason
+  | 'pull_request_changed' | 'draft' | 'already_queued' | 'workflow_files' | 'auto_merge_policy' | 'no_merge_queue' | 'permission_missing' | 'github_api' | 'internal';
+
+export type AutoEnqueueResult = { enqueued: true; position: number | null } | { enqueued: false; reason: AutoEnqueueRefusal };
+
+const DECISION_REASONS = new Set<string>(['blocked', 'evaluation_failed', 'evaluation_unreadable', 'not_evaluated', 'auto_enqueue_not_allowed']);
+
+export interface AutoEnqueueOptions {
+  store: Store;
+  /** The repository row; the client is opened against it. */
+  repository: NonNullable<Awaited<ReturnType<typeof readRepository>>>;
+  repositoryId: string;
+  prNumber: number;
+  /** The head that was just evaluated. */
+  headSha: string;
+  githubUrl?: string;
+  /** Injected by tests; otherwise a background installation client with pull request write is opened. */
+  github?: GitHub;
+  now?: () => number;
+  log?: GateLog;
+}
+
+/**
+ * Puts a pull request into its base branch's merge queue after an evaluation allowed it, without anyone asking. It is
+ * one of the platform's enqueue paths, so it asks the same questions first: the gate's own decision on the head, an open
+ * pull request still at the evaluated head, no workflow file among its changes, the project's auto-merge policy
+ * allowing a merge nobody requested, a base branch that uses a merge queue, and no earlier entry. A repository whose
+ * base branch has no merge queue is never merged automatically. Every attempt is written to `approval_gate_actions`;
+ * the function never throws.
+ */
+export async function autoEnqueueAfterEvaluation(options: AutoEnqueueOptions): Promise<AutoEnqueueResult> {
+  const { store, repository, repositoryId, prNumber, headSha } = options;
+  const githubUrl = options.githubUrl || 'https://api.github.com';
+  const log = options.log ?? (line => console.log(JSON.stringify({ scope: 'approval_gate', ...line })));
+  const record = async (outcome: 'enqueued' | 'failed' | 'refused', reason: string, extra: Record<string, string | number | boolean | null> = {}) => {
+    log({ type: 'approval_gate_auto_enqueue', repository_id: repositoryId, pr_number: prNumber, head_sha: headSha, outcome, reason });
+    try {
+      await recordApprovalGateAction(store.pg.sql, repositoryId, {
+        pr_number: prNumber,
+        head_sha: headSha,
+        target_sha: headSha,
+        action: 'enqueue',
+        outcome,
+        initiator: 'approval_check',
+        check_run_id: null,
+        detail: { reason, ...extra },
+      });
+    } catch {
+      // The attempt happened and is logged; a row that cannot be written is not thrown.
+    }
+  };
+  const stop = async (reason: AutoEnqueueRefusal): Promise<AutoEnqueueResult> => {
+    // A refusal by the gate's own decision was audited by that decision.
+    if (!DECISION_REASONS.has(reason)) await record('refused', reason);
+    else log({ type: 'approval_gate_auto_enqueue', repository_id: repositoryId, pr_number: prNumber, head_sha: headSha, outcome: 'refused', reason });
+    return { enqueued: false, reason };
+  };
+
+  let decision: GateMergeDecision;
+  try {
+    decision = await approvalGateMergeDecision({ store, repositoryId, prNumber, headSha, initiator: 'approval_check', via: 'enqueue', automatic: true });
+  } catch {
+    decision = { allowed: false, reason: 'evaluation_unreadable', detail: '' };
+  }
+  if (!decision.allowed) return stop(decision.reason);
+
+  let github = options.github;
+  let owned = false;
+  try {
+    if (!github) {
+      const client = new GitHub(store, repository, new Redactor(), async () => {}, githubUrl);
+      client.purpose = 'approval_gate';
+      // Low-watermark quota stays reserved for interactive work.
+      client.priority = 'background';
+      try {
+        // The actor identity tells the project's own pull requests apart for the auto-merge policy.
+        await client.connect(false, { metadata: 'read', pull_requests: 'read' }, { contents: 'read', pull_requests: 'write' }, true);
+      } catch (error) {
+        if (client.token) await revokeInstallationToken(githubUrl, client.token).catch(() => false);
+        throw error;
+      }
+      github = client;
+      owned = true;
+    }
+    const client = github;
+    if (owned && client.permissions.pull_requests !== 'write') return await stop('permission_missing');
+    const pr = await client.request('GET', client.path('/pulls/' + prNumber), undefined, true);
+    if (!pr || pr.state !== 'open' || pr.merged || String(pr.head?.sha ?? '').toLowerCase() !== headSha) return await stop('pull_request_changed');
+    if (pr.draft) return await stop('draft');
+    if (await pullRequestInMergeQueue(client, prNumber)) return await stop('already_queued');
+    // Workflow changes are merged by people on GitHub, never automatically; an unreadable file list counts as a change.
+    const files = await pullRequestChangedFiles(client, prNumber);
+    if (!files || files.length >= 3000 || touchedWorkflowFiles(files).length) return await stop('workflow_files');
+    const own = await isBotPullRequest(store, repositoryId, prNumber, pr.user ?? null, client.actorId);
+    const policy = autoMergePolicy(store, repositoryId, await readPolicy(store, repositoryId) ?? {});
+    if (mergeNeedsRequest(policy, own)) return await stop('auto_merge_policy');
+    const queue = await baseMergeQueueState(client, String(pr.base?.ref ?? ''));
+    if (queue.state !== 'enabled') return await stop('no_merge_queue');
+    const entry = await enqueuePullRequest(client, String(pr.node_id), headSha);
+    await record('enqueued', 'policy_allowed', { position: entry.position });
+    return { enqueued: true, position: entry.position };
+  } catch (error) {
+    const reason = error instanceof TaskError && /^github_/.test(error.code) ? 'github_api' : 'internal';
+    await record('failed', reason, { error_code: error instanceof TaskError ? error.code : null });
+    return { enqueued: false, reason };
+  } finally {
+    if (owned && github.token) await revokeInstallationToken(githubUrl, github.token).catch(() => false);
+  }
+}

@@ -10,6 +10,7 @@ import { readTask } from '../tasks/repo/tasks.js';
 import { oldRow } from '../tasks/repo/shape.js';
 import { readRepository, savedDevelopmentCandidate } from '../tasks/repo/reads.js';
 import { readPolicy } from '../projects/repo/configuration.js';
+import { approvalGateMergeDecision } from '../approval/gate/enqueue.js';
 import {authorizeMerge,requestIntegration} from '../tasks/integration.js';
 import {mergeQueue} from '../github/merge-queue.js';
 import {recordRetryFailure,resolveRetry} from '../tasks/retries.js';
@@ -145,7 +146,10 @@ async function mergeRequest(s:Store,user:Actor,method:string,url:URL,input:Json,
   }
   if(previous&&!group){if(Date.now()-Date.parse(String(previous.created_at))>60000)fail(409,'merge_queue_removed');return {merged:false,status:'awaiting_queue_visibility',pr_number:pr.number};}
   const checked=await checks(s,github,taskId,head);if(checked.failed&&candidate?.local_sha&&task!.workspace_id){await retryFailedChecks(s,task!,base,head,pr);return {merged:false,status:'integrating',task_id:task!.id};}if(checked.failed||checked.pending)fail(409,'merge_checks_not_green');
-  const publisher=new Publisher(s,github,task!,validate);
+  const gate=async(via:'enqueue'|'merge')=>{const decision=await approvalGateMergeDecision({store:s,repositoryId:String(task!.repository_id),prNumber:Number(result.pr_number),headSha:head,initiator:'console',via});if(!decision.allowed)fail(409,'approval_gate_blocked');};
+  // The approval gate (#46) holds back a head that the repository's enforced approval policy does not allow, as every
+  // merge path of the platform does; it is read again right before each effect, with the rest of the context.
+  const publisher=new Publisher(s,github,task!,async()=>{await validate();await gate('enqueue');});
   const enqueued=await publisher.effect('enqueue:'+head+':'+generation,'merge_queue',{head:head},()=>github.graphql('mutation($id:ID!,$head:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$head}){mergeQueueEntry{id position}}}',{id:remote?.id??pr.node_id,head:head}),async()=>null,true);
   await traceEvent(s,taskId,'merge_queue',{pr_number:pr.number,head_sha:head,entry_id:enqueued?.enqueuePullRequest?.mergeQueueEntry?.id??null,position:enqueued?.enqueuePullRequest?.mergeQueueEntry?.position??null,state:'ENQUEUED',base_sha:null,combined_sha:null},null,'framework');
   await sql`UPDATE task_merge_requests SET state='queued' WHERE task_id=${taskId}`;
