@@ -288,7 +288,7 @@ export class PersonalDelegateGitHubClient {
       repositoryId: params.repositoryId,
       prNumber: params.pullNumber,
       headSha: sha,
-      initiator: 'console',
+      initiator: 'personal_delegate',
       via: params.useMergeQueue && params.pullRequestNodeId ? 'enqueue' : 'merge',
     });
     if (!gate.allowed) fail(409, 'approval_gate_blocked');

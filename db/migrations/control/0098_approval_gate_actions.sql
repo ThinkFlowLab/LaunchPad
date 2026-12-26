@@ -14,7 +14,7 @@ CREATE TABLE approval_gate_actions (
   target_sha TEXT NOT NULL CHECK (target_sha ~ '^[0-9a-f]{40}$'),
   action TEXT NOT NULL CHECK (action IN ('queue_check_published', 'enforced_failure_published', 'enqueue', 'merge')),
   outcome TEXT NOT NULL CHECK (outcome IN ('success', 'neutral', 'failure', 'enqueued', 'merged', 'failed', 'refused')),
-  initiator TEXT NOT NULL CHECK (initiator IN ('approval_check', 'github_write', 'console')),
+  initiator TEXT NOT NULL CHECK (initiator IN ('approval_check', 'github_write', 'console', 'personal_delegate')),
   check_run_id bigint,
   detail jsonb NOT NULL DEFAULT '{}',
   occurrence_count INTEGER NOT NULL DEFAULT 1 CHECK (occurrence_count > 0),

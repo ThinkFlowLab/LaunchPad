@@ -57,6 +57,7 @@ const ERROR_LABEL: Record<GateErrorCategory, string> = {
   github_api: '读取 GitHub 数据失败',
   check_run_write: '写入检查结果失败',
   policy_unreadable: '策略不可读',
+  not_evaluated: '尚无评估记录',
   storage: '写入评估记录失败',
   internal: '评估过程发生内部错误',
 };

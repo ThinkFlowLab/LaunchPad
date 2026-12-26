@@ -30,7 +30,7 @@ export const GATE_CLASSIFIER_ERROR_CATEGORIES = [
 export type GateClassifierErrorCategory = (typeof GATE_CLASSIFIER_ERROR_CATEGORIES)[number];
 
 /** Why a whole evaluation produced no result. Only the category is kept and shown, never the raw error text. */
-export const GATE_ERROR_CATEGORIES = ['github_api', 'check_run_write', 'policy_unreadable', 'storage', 'internal'] as const;
+export const GATE_ERROR_CATEGORIES = ['github_api', 'check_run_write', 'policy_unreadable', 'not_evaluated', 'storage', 'internal'] as const;
 export type GateErrorCategory = (typeof GATE_ERROR_CATEGORIES)[number];
 
 export type GatePublishedConclusion = 'success' | 'neutral' | 'failure';
@@ -63,10 +63,11 @@ export const GATE_ACTION_OUTCOMES = ['success', 'neutral', 'failure', 'enqueued'
 export type GateActionOutcome = (typeof GATE_ACTION_OUTCOMES)[number];
 
 /**
- * Who asked for the action. `approval_check` is the gate itself acting on its own evaluation; the other two are the
- * platform's enqueue entry points used by people and by agents.
+ * Who asked for the action. `approval_check` is the gate itself acting on its own evaluation; `github_write` is an
+ * agent's or a person's merge through that tool; `console` is the console's merge endpoint; `personal_delegate` is a
+ * merge a person asked for with their own working-App token.
  */
-export const GATE_ACTION_INITIATORS = ['approval_check', 'github_write', 'console'] as const;
+export const GATE_ACTION_INITIATORS = ['approval_check', 'github_write', 'console', 'personal_delegate'] as const;
 export type GateActionInitiator = (typeof GATE_ACTION_INITIATORS)[number];
 
 /** The structured row of `approval_gate_actions`: enums, counts and identifiers only. */

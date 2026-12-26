@@ -1,5 +1,6 @@
 import { Redactor } from '../../agent/common.js';
 import { GitHub, revokeInstallationToken } from '../../github/client.js';
+import { pullRequestInMergeQueue } from '../../github/merge-enqueue.js';
 import { postNamedCheckRun } from '../../review/check-run.js';
 import type { Store } from '../../storage/database.js';
 import { readRepository } from '../../tasks/repo/reads.js';
@@ -9,7 +10,7 @@ import type { ApprovalPolicyDocument } from '../types.js';
 import { buildClassifierMessages, classifierEnabled, parseClassifierOutput } from './classifier.js';
 import { fetchGateChangedFiles, fetchGateHeadCheckRuns, fetchGatePullRequest, fetchGateReviews, gateApprovalActors, type GatePullRequest } from './collect.js';
 import { classifierFailureCategory, createProjectClassifier, GateClassifierUnavailable, type GateClassifierCall } from './model.js';
-import { autoEnqueueAfterEvaluation } from './enqueue.js';
+import { approvalGateHeadEvaluated, autoEnqueueAfterEvaluation } from './enqueue.js';
 import { buildGateCheckView, buildGateFailureView, gateConclusion, gateOutcome } from './render.js';
 import { gateSignalViews, satisfiedGateSignals } from './signals.js';
 import { recordApprovalGateAction, upsertApprovalGateEvaluation } from './storage.js';
@@ -160,15 +161,7 @@ async function fail(context: EvaluationFailureContext, errorCategory: GateErrorC
 }
 
 /** Whether GitHub lists the pull request in its base branch's merge queue. Unreadable counts as not queued. */
-async function inMergeQueue(github: GitHub, prNumber: number): Promise<boolean> {
-  try {
-    const [owner, name] = github.fullName.split('/');
-    const value = await github.graphql('query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){mergeQueueEntry{id state position}}}}', { owner, name, number: prNumber });
-    return !!value?.repository?.pullRequest?.mergeQueueEntry;
-  } catch {
-    return false;
-  }
-}
+const inMergeQueue = pullRequestInMergeQueue;
 
 async function classify(
   options: EvaluateApprovalGateOptions,
@@ -217,6 +210,8 @@ async function runEvaluation(options: EvaluateApprovalGateOptions, context: Eval
   if (pullRequest.state !== 'open' || pullRequest.merged) return { ok: true, skipped: 'pull_request_closed' };
   // The suite may outlive the pull request's stay in the queue; a check on a commit nobody waits for is noise.
   if (queueSha && !await inMergeQueue(github, prNumber)) return { ok: true, skipped: 'not_in_queue' };
+  // The queue's check stands in for the head's: an enforced policy fails a head that was never evaluated.
+  if (queueSha && !await approvalGateHeadEvaluated(store, repositoryId, headSha)) return fail(context, 'not_evaluated', headSha, prNumber);
 
   let files: string[];
   let reviews: Awaited<ReturnType<typeof fetchGateReviews>>;

@@ -6,6 +6,7 @@ import { readPolicy } from '../../projects/repo/configuration.js';
 import type { Store } from '../../storage/database.js';
 import type { readRepository } from '../../tasks/repo/reads.js';
 import type { ApprovalMode } from '../types.js';
+import { readApprovalPolicy } from '../storage.js';
 import { recordApprovalGateAction } from './storage.js';
 import type { GateActionInitiator, GateLog, GateOutcome } from './types.js';
 
@@ -14,7 +15,7 @@ import type { GateActionInitiator, GateLog, GateOutcome } from './types.js';
  * itself. `github_write` and the console's merge endpoint both ask `approvalGateMergeDecision` before they send anything.
  */
 
-export type GateMergeRefusalReason = 'blocked' | 'evaluation_failed' | 'evaluation_unreadable' | 'not_evaluated' | 'auto_enqueue_not_allowed';
+export type GateMergeRefusalReason = 'policy_unreadable' | 'evaluation_unreadable' | 'not_evaluated' | 'blocked' | 'evaluation_failed' | 'auto_enqueue_not_allowed';
 
 export type GateMergeDecision = { allowed: true } | { allowed: false; reason: GateMergeRefusalReason; detail: string };
 
@@ -22,7 +23,7 @@ export interface GateMergeDecisionOptions {
   store: Pick<Store, 'pg'>;
   repositoryId: string;
   prNumber: number;
-  /** The pull request's current head. Without it no evaluation can be matched, so only the automatic path refuses. */
+  /** The pull request's current head. Without it no evaluation can be matched. */
   headSha: string;
   initiator: GateActionInitiator;
   /** `merge` when the platform would merge directly, `enqueue` when it would use the merge queue. */
@@ -43,10 +44,11 @@ interface EvaluationHead {
  * Whether the platform may merge or enqueue this pull request head.
  *
  * - A repository without a saved policy, and a `shadow` policy, never hold a merge back: the check only advises there.
- * - An `enforced` policy whose latest evaluation of the head does not allow the merge refuses it: the approvals are
- *   still missing, or the evaluation failed. A head without any evaluation is not refused, because a person may still
- *   merge it on GitHub; making the check required is what stops that.
- * - The automatic path refuses a head without an evaluation, or whose evaluation does not allow an automatic enqueue.
+ * - An `enforced` policy is judged by the latest recorded evaluation of the head: one that does not allow the merge
+ *   (approvals still missing, or the evaluation failed) refuses it, and so does a head without any evaluation, because
+ *   the policy has not had its say yet. The person is asked to wait for the check.
+ * - The automatic path additionally needs the evaluation to allow an automatic enqueue.
+ * - A policy or an evaluation that cannot be read refuses as well: nothing is let through on an unknown mode.
  *
  * Every refusal is written to `approval_gate_actions`.
  */
@@ -71,19 +73,23 @@ export async function approvalGateMergeDecision(options: GateMergeDecisionOption
     }
     return { allowed: false, reason, detail };
   };
-  const allowed: GateMergeDecision = { allowed: true };
-  if (!/^[0-9a-f]{40}$/.test(headSha)) {
-    return automatic ? refuse('not_evaluated', 'the pull request has no head to match an evaluation to.', null) : allowed;
+  // The policy's current mode decides whether the gate has a say at all.
+  let enforced: boolean;
+  try {
+    const policy = await readApprovalPolicy(store as Store, repositoryId);
+    enforced = policy.source === 'stored' && policy.policy.mode === 'enforced';
+  } catch {
+    return refuse('policy_unreadable', "the repository's approval policy could not be read, so the approval gate cannot allow it.", null);
   }
+  if (!enforced) return { allowed: true };
+  if (!/^[0-9a-f]{40}$/.test(headSha)) return refuse('not_evaluated', 'the pull request has no head to match an evaluation to.', null);
   let evaluation: EvaluationHead | undefined;
   try {
     evaluation = (await store.pg.sql`SELECT mode, outcome, would_auto_enqueue, policy_revision, missing_approvals FROM approval_gate_evaluations WHERE repository_id = ${repositoryId} AND head_sha = ${headSha}`)[0];
   } catch {
-    // Nothing can be said about the head; a person may still merge it, the gate itself may not act.
-    return automatic ? refuse('evaluation_unreadable', "the head's evaluation could not be read.", null) : allowed;
+    return refuse('evaluation_unreadable', "the head's evaluation could not be read.", null);
   }
-  if (!evaluation) return automatic ? refuse('not_evaluated', 'the head has not been evaluated.', null) : allowed;
-  if (evaluation.mode !== 'enforced') return allowed;
+  if (!evaluation) return refuse('not_evaluated', 'the head has not been evaluated yet. Wait for the launchpad/approval-gate check to evaluate it, then try again.', null);
   if (evaluation.outcome !== 'satisfied') {
     return evaluation.outcome === 'evaluation_failed'
       ? refuse('evaluation_failed', `its latest evaluation (policy r${evaluation.policy_revision}) failed, so the policy cannot allow it.`, evaluation)
@@ -92,7 +98,16 @@ export async function approvalGateMergeDecision(options: GateMergeDecisionOption
   if (automatic && !evaluation.would_auto_enqueue) {
     return refuse('auto_enqueue_not_allowed', `its latest evaluation (policy r${evaluation.policy_revision}) allows the merge but not an automatic enqueue.`, evaluation);
   }
-  return allowed;
+  return { allowed: true };
+}
+
+/** Whether an evaluation of the head was recorded. One that cannot be read counts as none. */
+export async function approvalGateHeadEvaluated(store: Pick<Store, 'pg'>, repositoryId: string, headSha: string): Promise<boolean> {
+  try {
+    return (await store.pg.sql`SELECT 1 FROM approval_gate_evaluations WHERE repository_id = ${repositoryId} AND head_sha = ${headSha} LIMIT 1`).length > 0;
+  } catch {
+    return false;
+  }
 }
 
 export type AutoEnqueueRefusal = GateMergeRefusalReason
@@ -100,7 +115,7 @@ export type AutoEnqueueRefusal = GateMergeRefusalReason
 
 export type AutoEnqueueResult = { enqueued: true; position: number | null } | { enqueued: false; reason: AutoEnqueueRefusal };
 
-const DECISION_REASONS = new Set<string>(['blocked', 'evaluation_failed', 'evaluation_unreadable', 'not_evaluated', 'auto_enqueue_not_allowed']);
+const DECISION_REASONS = new Set<string>(['policy_unreadable', 'blocked', 'evaluation_failed', 'evaluation_unreadable', 'not_evaluated', 'auto_enqueue_not_allowed']);
 
 export interface AutoEnqueueOptions {
   store: Store;
