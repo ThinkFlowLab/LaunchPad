@@ -13,15 +13,20 @@ import {
   startCodeReviewCheckRun,
 } from '../../../../dist/review/check-run.js';
 import { publishReviewDelivery } from '../../../../dist/review/publish-delivery.js';
+import { Publisher } from '../../../../dist/github/publisher.js';
 import { setDeliveryGates, setGrant } from '../../../../dist/tasks/grants.js';
 import { seed } from '../../../fixtures/store.mjs';
 import { copyGet } from '../../../fixtures/identity-copies.mjs';
 
 async function fixture(t) {
-  const state = { runs: [], reviews: [], comments: [], dismissals: [], requests: [], next: 100, nextReview: 500 };
-  const repo = '/repos/fixture/project-101';
   const headDefault = 'b'.repeat(40);
   const baseDefault = 'a'.repeat(40);
+  const state = {
+    runs: [], reviews: [], reviewComments: [], comments: [], dismissals: [], requests: [],
+    next: 100, nextReview: 500, nextReviewComment: 900,
+    headSha: headDefault, prTitle: 'PR #7', prBody: 'Test PR',
+  };
+  const repo = '/repos/fixture/project-101';
   const server = createServer(async (req, res) => {
     let raw = ''; for await (const chunk of req) raw += chunk;
     const body = raw ? JSON.parse(raw) : {};
@@ -32,25 +37,40 @@ async function fixture(t) {
     if (path === '/repositories/101') return send({ id: 101, owner: { id: 10 }, full_name: 'fixture/project-101', default_branch: 'main' });
     if (path === repo + '/pulls/7') {
       return send({
-        id: 7007, number: 7, state: 'open', draft: false, title: 'PR #7', body: 'Test PR',
+        id: 7007, number: 7, state: 'open', draft: false, title: state.prTitle, body: state.prBody,
         user: { id: 800, login: 'contributor' },
-        head: { sha: headDefault, ref: 'feat', repo: { id: 101 } },
+        head: { sha: state.headSha, ref: 'feat', repo: { id: 101 } },
         base: { ref: 'main', sha: baseDefault },
         labels: [],
       });
     }
-    if (path === repo + '/pulls/7/files') return send([{ filename: 'src/app.ts', status: 'modified', patch: '@@ -1,2 +1,2 @@\n-old\n+new' }]);
-    if (path === repo + '/pulls/7/comments') return send([]);
+    if (path === repo + '/pulls/7/files') return send([{ filename: 'src/app.ts', status: 'modified', patch: '@@ -1,2 +1,2 @@\n-old1\n-old2\n+new1\n+new2' }]);
+    if (path === repo + '/pulls/7/comments') return send(state.reviewComments);
     if (path === repo + '/pulls/7/reviews') {
       if (req.method === 'POST') {
         const rev = { id: state.nextReview++, user: { id: 999 }, state: body.event === 'REQUEST_CHANGES' ? 'CHANGES_REQUESTED' : 'COMMENTED', ...body };
         state.reviews.push(rev);
+        for (const c of Array.isArray(body.comments) ? body.comments : []) {
+          const cid = state.nextReviewComment++;
+          state.reviewComments.push({
+            id: cid,
+            pull_request_review_id: rev.id,
+            user: { id: 999 },
+            html_url: `https://github.invalid/pull/7#discussion_r${cid}`,
+            path: c.path,
+            line: c.line,
+            commit_id: body.commit_id,
+            body: c.body,
+          });
+        }
         return send(rev, 200);
       }
       return send(state.reviews);
     }
     const revComments = /^\/repos\/fixture\/project-101\/pulls\/7\/reviews\/(\d+)\/comments$/.exec(path);
-    if (revComments && req.method === 'GET') return send([]);
+    if (revComments && req.method === 'GET') {
+      return send(state.reviewComments.filter(c => String(c.pull_request_review_id) === revComments[1]));
+    }
     const dismiss = /^\/repos\/fixture\/project-101\/pulls\/7\/reviews\/(\d+)\/dismissals$/.exec(path);
     if (dismiss && req.method === 'PUT') {
       const target = state.reviews.find(r => String(r.id) === dismiss[1]);
@@ -304,7 +324,9 @@ test('publishReviewDelivery enforces review_request_changes_on_veto policy and a
   assert.equal(f.state.reviews.length, 1, 'still-blocking re-review with 0 new inline comments must not stack another CHANGES_REQUESTED');
   assert.equal(out2b.review_id, f.state.reviews[0].id);
 
-  // 2c. Blocking review WITH a new inline comment posts one new REQUEST_CHANGES and dismisses the superseded older one.
+  // 2c. Blocking review WITH a new inline comment reuses the existing active CHANGES_REQUESTED and posts the new inline
+  // comment as COMMENT (zero self-dismissals, preserving inline_comments mapping).
+  const logs2c = [];
   const t2c = await makeTask('t-rev-2c');
   const out2c = await publishReviewDelivery(f.h.store, t2c, {
     target: { type: 'pr', number: 7 },
@@ -321,16 +343,19 @@ test('publishReviewDelivery enforces review_request_changes_on_veto policy and a
     resolved_comments: [],
     skipped_files: [],
     overlapping_work: [],
-  }, new Redactor(), async () => {}, () => {}, f.apiUrl);
+  }, new Redactor(), async () => {}, entry => logs2c.push(entry), f.apiUrl);
   assert.equal(out2c.ok, true);
   assert.equal(f.state.reviews.length, 2);
-  assert.equal(f.state.reviews[0].state, 'DISMISSED', 'earlier CHANGES_REQUESTED review is superseded');
-  assert.equal(f.state.reviews[1].state, 'CHANGES_REQUESTED');
+  assert.equal(f.state.reviews[0].state, 'CHANGES_REQUESTED', 'existing CHANGES_REQUESTED review is reused untouched');
+  assert.equal(f.state.reviews[1].event, 'COMMENT', 'new inline findings post as COMMENT when an active CHANGES_REQUESTED already exists');
+  assert.equal(f.state.reviews[1].state, 'COMMENTED');
   assert.equal(f.state.reviews.filter(r => r.state === 'CHANGES_REQUESTED').length, 1, 'at most one active CHANGES_REQUESTED review stays open');
-  assert.equal(f.state.dismissals.length, 1);
-  assert.equal(f.state.dismissals[0].id, f.state.reviews[0].id);
+  assert.equal(f.state.dismissals.length, 0, 'reusing active CHANGES_REQUESTED must not trigger bot self-dismissal');
+  assert.equal(out2c.outputs[0].inline_comments?.length, 1);
+  assert.equal(out2c.outputs[0].inline_comments[0].finding_id, 'F1');
+  assert.ok(logs2c.some(e => e.type === 'blocking_review_reused' && e.review_id === f.state.reviews[0].id && e.inline_review_id === f.state.reviews[1].id));
 
-  // 3. Subsequent non-blocking pass submits COMMENT (not REQUEST_CHANGES), turns check green, and auto-dismisses the remaining active bot CHANGES_REQUESTED review.
+  // 3. Subsequent non-blocking pass submits COMMENT (not REQUEST_CHANGES), turns check green, and auto-dismisses the single active bot CHANGES_REQUESTED review with a localized Chinese message.
   const t3 = await makeTask('t-rev-3');
   const out3 = await publishReviewDelivery(f.h.store, t3, {
     target: { type: 'pr', number: 7 },
@@ -346,9 +371,225 @@ test('publishReviewDelivery enforces review_request_changes_on_veto policy and a
   }, new Redactor(), async () => {}, () => {}, f.apiUrl);
   assert.equal(out3.ok, true);
   assert.equal(f.state.runs[0].conclusion, 'success');
+  assert.equal(f.state.dismissals.length, 1);
+  assert.equal(f.state.dismissals[0].id, f.state.reviews[0].id);
+  assert.equal(f.state.dismissals[0].message, '最新一轮检视已通过，自动解除旧阻断评审。');
+  assert.equal(f.state.reviews[0].state, 'DISMISSED');
+});
+
+test('blocking inline reviews post REQUEST_CHANGES on round 1, reuse with COMMENT on round 2, stay idempotent on replay, and re-post REQUEST_CHANGES after dismiss_stale_reviews', async t => {
+  const f = await fixture(t);
+  await seed(f.h.store, "UPDATE policies SET capability_ceiling='comment' WHERE repository_id='101'");
+  await setDeliveryGates(f.h.store, '101', { review_request_changes_on_veto: true }, 'operator');
+  await f.h.store.pg.sql`INSERT INTO pr_lifecycle_metrics(repository_id, pr_number, state, head_sha, created_at, updated_at)
+    VALUES ('101', 7, 'open', ${f.state.headSha}, now(), now())`;
+
+  const makeTask = async (id, sha = f.state.headSha) => {
+    await seed(f.h.store,
+      "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,head_sha,input) VALUES(?,'101','task.request','running','Review PR #7',7,?,?)",
+      id, sha, JSON.stringify({ target: { type: 'pr', number: 7, ref: sha }, intent: 'review' }),
+    );
+    await setGrant(f.h.store, copyGet(f.h.store, 'SELECT * FROM tasks WHERE id=?', id), ['review'], 'fixture', null);
+    return copyGet(f.h.store, 'SELECT * FROM tasks WHERE id=?', id);
+  };
+
+  // Round 1: no active CHANGES_REQUESTED -> inline blocking review posts REQUEST_CHANGES with 0 dismissals.
+  const logs1 = [];
+  const t1 = await makeTask('t-inline-r1');
+  const out1 = await publishReviewDelivery(f.h.store, t1, {
+    target: { type: 'pr', number: 7 },
+    key: null,
+    summary: '首轮发现行内阻塞缺陷。',
+    findings: [{
+      id: 'F1', body: 'Missing null guard.', format: 'inline', path: 'src/app.ts', line: 1, side: 'RIGHT',
+      actionable: true, severity: 'high', requires_human_decision: false,
+    }],
+    labels: [], verdict: 'veto', review_event: 'REQUEST_CHANGES',
+    recommendation: 'comment', resolved_comments: [], skipped_files: [], overlapping_work: [],
+  }, new Redactor(), async () => {}, entry => logs1.push(entry), f.apiUrl);
+  assert.equal(out1.ok, true);
+  assert.equal(f.state.reviews.length, 1);
+  assert.equal(f.state.reviews[0].event, 'REQUEST_CHANGES');
+  assert.equal(f.state.reviews[0].state, 'CHANGES_REQUESTED');
+  assert.equal(f.state.dismissals.length, 0);
+  assert.equal(out1.outputs[0].inline_comments?.[0]?.finding_id, 'F1');
+  assert.equal(logs1.some(e => e.type === 'blocking_review_reused'), false);
+
+  // Replay of Round 1 (same task scope) must NOT mistake its own review for a prior blocking review or re-post.
+  const replayLogs = [];
+  const replayPub = new Publisher(f.h.store, f.github, t1, async () => {}, undefined, entry => replayLogs.push(entry));
+  await replayPub.review({
+    summary: '首轮发现行内阻塞缺陷。',
+    findings: [{
+      id: 'F1', body: 'Missing null guard.', format: 'inline', path: 'src/app.ts', line: 1, side: 'RIGHT',
+      actionable: true, severity: 'high', requires_human_decision: false,
+    }],
+    resolved_comments: [],
+    reviewed_sha: f.state.headSha,
+    coverage: ['PR #7（1 个文件）'],
+  }, [{ filename: 'src/app.ts', status: 'modified', patch: '@@ -1,2 +1,2 @@\n-old\n+new' }], {
+    language: 'zh',
+    target: { type: 'pr', number: 7 },
+    reviewEvent: 'REQUEST_CHANGES',
+  });
+  assert.equal(f.state.reviews.length, 1, 'replaying round 1 must not post a duplicate review');
+  assert.equal(replayLogs.some(e => e.type === 'blocking_review_reused'), false, 'round 1 must not treat its own marker review as reused');
+
+  // Round 2: new inline blocking finding while Round 1 CHANGES_REQUESTED is active -> posts COMMENT, 0 dismissals,
+  // records inline comment id in pr_ai_review_findings.
+  const logs2 = [];
+  const t2 = await makeTask('t-inline-r2');
+  const out2 = await publishReviewDelivery(f.h.store, t2, {
+    target: { type: 'pr', number: 7 },
+    key: null,
+    summary: '复审又发现一条新的行内阻塞缺陷。',
+    findings: [{
+      id: 'F2', body: 'Unhandled rejection path.', format: 'inline', path: 'src/app.ts', line: 2, side: 'RIGHT',
+      actionable: true, severity: 'high', requires_human_decision: false,
+    }],
+    labels: [], verdict: 'veto', review_event: 'REQUEST_CHANGES',
+    recommendation: 'comment', resolved_comments: [], skipped_files: [], overlapping_work: [],
+  }, new Redactor(), async () => {}, entry => logs2.push(entry), f.apiUrl);
+  assert.equal(out2.ok, true);
+  assert.equal(f.state.reviews.length, 2);
+  assert.equal(f.state.reviews[0].state, 'CHANGES_REQUESTED');
+  assert.equal(f.state.reviews[1].event, 'COMMENT');
+  assert.equal(f.state.reviews[1].state, 'COMMENTED');
+  assert.equal(f.state.dismissals.length, 0);
+  assert.equal(out2.outputs[0].inline_comments?.[0]?.finding_id, 'F2');
+  assert.ok(logs2.some(e => e.type === 'blocking_review_reused' && e.review_id === f.state.reviews[0].id && e.inline_review_id === f.state.reviews[1].id));
+  const f2CommentId = out2.outputs[0].inline_comments[0].id;
+  const recordedF2 = await f.h.store.pg.sql`SELECT comment_id, actionable FROM pr_ai_review_findings WHERE repository_id='101' AND pr_number=7 AND comment_id=${f2CommentId}`;
+  assert.equal(recordedF2.length, 1);
+  assert.equal(Number(recordedF2[0].actionable), 1);
+
+  // Round 3: GitHub branch protection dismiss_stale_reviews automatically dismissed Round 1 on a new push ->
+  // Bot detects 0 active CHANGES_REQUESTED and posts a fresh REQUEST_CHANGES review.
+  f.state.reviews[0].state = 'DISMISSED';
+  f.state.headSha = 'c'.repeat(40);
+  const t3 = await makeTask('t-inline-r3', f.state.headSha);
+  const out3 = await publishReviewDelivery(f.h.store, t3, {
+    target: { type: 'pr', number: 7 },
+    key: null,
+    summary: '新提交仍存在行内阻塞问题。',
+    findings: [{
+      id: 'F3', body: 'Regression in new commit.', format: 'inline', path: 'src/app.ts', line: 1, side: 'RIGHT',
+      actionable: true, severity: 'high', requires_human_decision: false,
+    }],
+    labels: [], verdict: 'veto', review_event: 'REQUEST_CHANGES',
+    recommendation: 'comment', resolved_comments: [], skipped_files: [], overlapping_work: [],
+  }, new Redactor(), async () => {}, () => {}, f.apiUrl);
+  assert.equal(out3.ok, true);
+  assert.equal(f.state.reviews.length, 3);
+  assert.equal(f.state.reviews[2].event, 'REQUEST_CHANGES');
+  assert.equal(f.state.reviews[2].state, 'CHANGES_REQUESTED');
+  assert.equal(f.state.dismissals.length, 0);
+});
+
+test('stacked legacy CHANGES_REQUESTED reviews deduplicate once to 1 and localize dismissal messages for zh and en', async t => {
+  const f = await fixture(t);
+  await seed(f.h.store, "UPDATE policies SET capability_ceiling='comment' WHERE repository_id='101'");
+  await setDeliveryGates(f.h.store, '101', { review_request_changes_on_veto: true }, 'operator');
+  await f.h.store.pg.sql`INSERT INTO pr_lifecycle_metrics(repository_id, pr_number, state, head_sha, created_at, updated_at)
+    VALUES ('101', 7, 'open', ${f.state.headSha}, now(), now())`;
+
+  const makeTask = async id => {
+    await seed(f.h.store,
+      "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,head_sha,input) VALUES(?,'101','task.request','running','Review PR #7',7,?,?)",
+      id, f.state.headSha, JSON.stringify({ target: { type: 'pr', number: 7, ref: f.state.headSha }, intent: 'review' }),
+    );
+    await setGrant(f.h.store, copyGet(f.h.store, 'SELECT * FROM tasks WHERE id=?', id), ['review'], 'fixture', null);
+    return copyGet(f.h.store, 'SELECT * FROM tasks WHERE id=?', id);
+  };
+
+  // --- Chinese PR: 2 legacy bot CHANGES_REQUESTED (#490, #495) + 1 human CHANGES_REQUESTED (#496) ---
+  f.state.reviews.push(
+    { id: 490, user: { id: 999 }, state: 'CHANGES_REQUESTED', body: 'old-1' },
+    { id: 495, user: { id: 999 }, state: 'CHANGES_REQUESTED', body: 'old-2' },
+    { id: 496, user: { id: 888 }, state: 'CHANGES_REQUESTED', body: 'human-block' },
+  );
+  const zhLogs = [];
+  const outZh = await publishReviewDelivery(f.h.store, await makeTask('t-dedupe-zh-1'), {
+    target: { type: 'pr', number: 7 },
+    key: null,
+    summary: '发现新的行内阻塞缺陷。',
+    findings: [{
+      id: 'FZ1', body: '缺少边界检查。', format: 'inline', path: 'src/app.ts', line: 1, side: 'RIGHT',
+      actionable: true, severity: 'high', requires_human_decision: false,
+    }],
+    labels: [], verdict: 'veto', review_event: 'REQUEST_CHANGES',
+    recommendation: 'comment', resolved_comments: [], skipped_files: [], overlapping_work: [],
+  }, new Redactor(), async () => {}, entry => zhLogs.push(entry), f.apiUrl);
+  assert.equal(outZh.ok, true);
+  assert.equal(f.state.reviews.find(r => r.id === 490).state, 'DISMISSED', 'older duplicate bot review dismissed once');
+  assert.equal(f.state.reviews.find(r => r.id === 495).state, 'CHANGES_REQUESTED', 'latest bot review kept active');
+  assert.equal(f.state.reviews.find(r => r.id === 496).state, 'CHANGES_REQUESTED', 'human review untouched');
+  assert.equal(f.state.reviews.at(-1).event, 'COMMENT');
+  assert.equal(f.state.dismissals.length, 1);
+  assert.deepEqual(f.state.dismissals[0], { id: 490, message: '已清理早先重复的阻断评审，保留最新一条。' });
+  assert.ok(zhLogs.some(e => e.type === 'blocking_review_reused' && e.review_id === 495 && JSON.stringify(e.dismissed_duplicates) === '[490]'));
+
+  // Follow-up Chinese inline blocking round: only 1 active bot CHANGES_REQUESTED remains -> 0 dismissals.
+  const outZh2 = await publishReviewDelivery(f.h.store, await makeTask('t-dedupe-zh-2'), {
+    target: { type: 'pr', number: 7 },
+    key: null,
+    summary: '仍有另一处行内阻塞缺陷。',
+    findings: [{
+      id: 'FZ2', body: '存在空指针风险。', format: 'inline', path: 'src/app.ts', line: 2, side: 'RIGHT',
+      actionable: true, severity: 'high', requires_human_decision: false,
+    }],
+    labels: [], verdict: 'veto', review_event: 'REQUEST_CHANGES',
+    recommendation: 'comment', resolved_comments: [], skipped_files: [], overlapping_work: [],
+  }, new Redactor(), async () => {}, () => {}, f.apiUrl);
+  assert.equal(outZh2.ok, true);
+  assert.equal(f.state.reviews.at(-1).event, 'COMMENT');
+  assert.equal(f.state.dismissals.length, 1, 'steady state with 1 active blocking review performs zero dismissals');
+
+  // Chinese pass round dismisses the single active bot review (#495) with Chinese copy.
+  const outPassZh = await publishReviewDelivery(f.h.store, await makeTask('t-pass-zh'), {
+    target: { type: 'pr', number: 7 },
+    key: null,
+    summary: '全部阻塞问题已修复，检视通过。',
+    findings: [], labels: [], verdict: 'pass',
+    recommendation: 'comment', resolved_comments: [], skipped_files: [], overlapping_work: [],
+  }, new Redactor(), async () => {}, () => {}, f.apiUrl);
+  assert.equal(outPassZh.ok, true);
   assert.equal(f.state.dismissals.length, 2);
-  assert.equal(f.state.dismissals[1].id, f.state.reviews[1].id);
-  assert.equal(f.state.reviews[1].state, 'DISMISSED');
+  assert.deepEqual(f.state.dismissals[1], { id: 495, message: '最新一轮检视已通过，自动解除旧阻断评审。' });
+  assert.equal(f.state.reviews.find(r => r.id === 496).state, 'CHANGES_REQUESTED');
+
+  // --- English PR: verify localized English deduplication & pass-clear copy (no "Superseded by...") ---
+  f.state.reviews.push(
+    { id: 491, user: { id: 999 }, state: 'CHANGES_REQUESTED', body: 'en-old-1' },
+    { id: 497, user: { id: 999 }, state: 'CHANGES_REQUESTED', body: 'en-old-2' },
+  );
+  const outEn = await publishReviewDelivery(f.h.store, await makeTask('t-dedupe-en'), {
+    target: { type: 'pr', number: 7 },
+    key: null,
+    summary: 'Found a blocking edge case in English PR.',
+    findings: [{
+      id: 'FE1', body: 'Guard empty input.', format: 'inline', path: 'src/app.ts', line: 1, side: 'RIGHT',
+      actionable: true, severity: 'high', requires_human_decision: false,
+    }],
+    labels: [], verdict: 'veto', review_event: 'REQUEST_CHANGES',
+    recommendation: 'comment', resolved_comments: [], skipped_files: [], overlapping_work: [],
+  }, new Redactor(), async () => {}, () => {}, f.apiUrl);
+  assert.equal(outEn.ok, true);
+  assert.equal(f.state.dismissals.length, 3);
+  assert.deepEqual(f.state.dismissals[2], { id: 491, message: 'Deduplicated earlier blocking review; one active blocking review remains.' });
+  assert.equal(f.state.reviews.find(r => r.id === 497).state, 'CHANGES_REQUESTED');
+
+  const outPassEn = await publishReviewDelivery(f.h.store, await makeTask('t-pass-en'), {
+    target: { type: 'pr', number: 7 },
+    key: null,
+    summary: 'All blockers fixed; looks good to merge.',
+    findings: [], labels: [], verdict: 'pass',
+    recommendation: 'comment', resolved_comments: [], skipped_files: [], overlapping_work: [],
+  }, new Redactor(), async () => {}, () => {}, f.apiUrl);
+  assert.equal(outPassEn.ok, true);
+  assert.equal(f.state.dismissals.length, 4);
+  assert.deepEqual(f.state.dismissals[3], { id: 497, message: 'Blocking review findings were cleared in the latest review.' });
+  assert.ok(f.state.dismissals.every(d => !/Superseded by/i.test(d.message)), 'legacy hardcoded Superseded copy must not be used');
 });
 
 // #133: an inline suggestion that cannot anchor a review comment degrades into the summary comment's fenced block

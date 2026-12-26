@@ -5,6 +5,8 @@ import { GitHub } from '../github/client.js';
 import { HEX40 } from '../github/git-push.js';
 import { resolveBotIdentity, type BotIdentity } from '../github/identity.js';
 import { resolvedCommentDetails } from '../github/inline-comment.js';
+import { blockingReviewDismissMessage, reviewLanguage } from '../github/text.js';
+import { readPolicy } from '../projects/repo/configuration.js';
 import type { Store } from '../storage/database.js';
 import { taskInput } from '../storage/payloads.js';
 import { readRepository } from '../tasks/repo/reads.js';
@@ -561,17 +563,22 @@ export async function handleHumanReviewDismissal(
 
     // 2. Best-effort cleanup: dismiss any other residual active bot CHANGES_REQUESTED reviews on this PR.
     const dismissedReviewIds: number[] = [];
-    for (const stale of residualBlocking) {
-      const staleId = Number(stale.id);
-      try {
-        const res = await github.request(
-          'PUT',
-          github.path(`/pulls/${prNumber}/reviews/${staleId}/dismissals`),
-          { message: 'Superseded by human review dismissal override.' },
-          true,
-        );
-        if (res !== null) dismissedReviewIds.push(staleId);
-      } catch { /* best-effort: never block main flow */ }
+    if (residualBlocking.length > 0) {
+      const policy = await readPolicy(store, repositoryId).catch(() => null);
+      const dismissLanguage = reviewLanguage(policy?.review_language, `${pr.title ?? ''}\n${pr.body ?? ''}\n${safeReason}`);
+      const dismissMessage = blockingReviewDismissMessage(dismissLanguage, 'human_override');
+      for (const stale of residualBlocking) {
+        const staleId = Number(stale.id);
+        try {
+          const res = await github.request(
+            'PUT',
+            github.path(`/pulls/${prNumber}/reviews/${staleId}/dismissals`),
+            { message: dismissMessage },
+            true,
+          );
+          if (res !== null) dismissedReviewIds.push(staleId);
+        } catch { /* best-effort: never block main flow */ }
+      }
     }
 
     // 3. Best-effort cleanup: resolve open bot top-level blocking inline threads on this PR.

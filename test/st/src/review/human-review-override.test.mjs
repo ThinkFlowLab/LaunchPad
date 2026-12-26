@@ -287,8 +287,8 @@ test('human maintainer native Dismiss review deterministically clears Check Run 
   assert.match(f.state.runs[0].output.summary, /Null dereference/);
   assert.match(f.state.runs[0].output.summary, /Cache race/);
 
-  // Residual bot CHANGES_REQUESTED review 500 was dismissed, while human review 502 was untouched.
-  assert.deepEqual(f.state.dismissals.map(d => d.id), [500]);
+  // Residual bot CHANGES_REQUESTED review 500 was dismissed with localized English copy, while human review 502 was untouched.
+  assert.deepEqual(f.state.dismissals, [{ id: 500, message: 'Cleared residual blocking review after human review dismissal.' }]);
   assert.equal(f.state.reviews.find(r => r.id === 502).state, 'CHANGES_REQUESTED');
 
   // Open bot blocking threads (701, 702) were resolved; non-blocking (703, 706, 707, 708) and human (704) stayed open.
@@ -788,4 +788,68 @@ test('live actor identification catches rotated PAT bot_account self-dismissal a
   assert.equal(humanDismiss.handled, true);
   assert.equal(f.state.runs[0].conclusion, 'success');
   assert.equal(f.state.runs[0].output.title, '由 @alice 撤销阻断并放行');
+});
+
+test('human Dismiss review localizes residual dismissal for Chinese PRs and resolves Round 2 COMMENT-review blocking threads when #437 reused Round 1 CHANGES_REQUESTED', async t => {
+  const f = await createOverrideFixture(t);
+
+  // Round 1 posted blocking CHANGES_REQUESTED #501 on HEAD_A (plus legacy duplicate #500);
+  // Round 2 on HEAD_B reused #501 and posted new blocking inline comment #709 on COMMENT review #502.
+  f.state.runs.push({
+    id: 112,
+    name: 'launchpad/code-review',
+    head_sha: HEAD_B,
+    external_id: `launchpad/code-review:${HEAD_B}`,
+    status: 'completed',
+    conclusion: 'action_required',
+    output: { title: '发现问题', summary: 'Round 2 blocker on HEAD_B' },
+  });
+  f.state.reviews.push(
+    { id: 500, user: { id: 999, login: 'fixture-bot' }, state: 'CHANGES_REQUESTED', commit_id: HEAD_A },
+    { id: 501, user: { id: 999, login: 'fixture-bot' }, state: 'DISMISSED', commit_id: HEAD_A },
+    { id: 502, user: { id: 999, login: 'fixture-bot' }, state: 'COMMENTED', commit_id: HEAD_B },
+  );
+  f.state.reviewComments.push(
+    { id: 709, pull_request_review_id: 502, user: { id: 999, login: 'fixture-bot' }, in_reply_to_id: null, path: 'src/b.ts', body: '次轮行内阻塞问题' },
+    { id: 710, pull_request_review_id: 502, user: { id: 999, login: 'fixture-bot' }, in_reply_to_id: null, path: 'src/c.ts', body: '次轮非阻塞建议' },
+  );
+  f.state.threads.push(
+    { id: 'th-709', isResolved: false, first: 709 },
+    { id: 'th-710', isResolved: false, first: 710 },
+  );
+  f.state.timelineEvents.push({
+    event: 'review_dismissed',
+    dismissed_review: {
+      review_id: 501,
+      state: 'changes_requested',
+      dismissal_message: '已确认风险可控，维持当前实现。',
+    },
+  });
+  await f.h.store.pg.sql`
+    INSERT INTO pr_ai_review_findings(id, repository_id, pr_number, task_id, head_sha, comment_id, finding_ref, format, actionable, severity, rule_id, path, title, body_excerpt, dismissed_at, created_at)
+    VALUES ('f-r2-block', '101', 7, 't-r2', ${HEAD_B}, 709, 'comment:709', 'inline', 1, 'high', 'review.logic', 'src/b.ts', '次轮行内阻塞问题', '次轮行内阻塞问题', NULL, '2026-12-26T00:00:00Z'),
+           ('f-r2-nit', '101', 7, 't-r2', ${HEAD_B}, 710, 'comment:710', 'inline', 0, 'low', 'review.style', 'src/c.ts', '次轮非阻塞建议', '次轮非阻塞建议', NULL, '2026-12-26T00:00:01Z')
+  `;
+
+  const res = await handleHumanReviewDismissal(f.h.store, '101', 'pull_request_review', {
+    action: 'dismissed',
+    sender: { type: 'User', id: 801, login: 'alice' },
+    review: { id: 501, user: { id: 999, login: 'fixture-bot', type: 'Bot' }, state: 'dismissed', commit_id: HEAD_A },
+    pull_request: {
+      number: 7, state: 'open', draft: false, title: '修复多轮评审状态同步', body: '中文说明',
+      user: { id: 800, login: 'pr-author', type: 'User' },
+      head: { sha: HEAD_B, ref: 'fix/review-state', repo: { id: 101 } },
+      base: { sha: BASE_SHA, ref: 'main', repo: { id: 101 } },
+    },
+  }, 'deliv-zh-cross-round', { githubUrl: f.apiUrl });
+
+  assert.equal(res.handled, true);
+  assert.equal(f.state.runs[0].conclusion, 'success', 'HEAD_B Check Run flips green when Round 1 CHANGES_REQUESTED is dismissed');
+  assert.deepEqual(f.state.dismissals, [{ id: 500, message: '人工已撤销阻断评审，同步清理其余历史阻断评审。' }]);
+  assert.deepEqual(f.state.resolvedThreadIds, ['th-709'], 'blocking inline thread on Round 2 COMMENT review is resolved while non-blocking nit stays open');
+  assert.equal(f.state.threads.find(th => th.id === 'th-710').isResolved, false);
+  const waivers = await readPrHumanWaivers(f.h.store, '101', 7);
+  assert.equal(waivers.length, 1);
+  assert.equal(waivers[0].head_sha, HEAD_B);
+  assert.equal(waivers[0].waived_findings.some(item => item.comment_id === 709), true);
 });

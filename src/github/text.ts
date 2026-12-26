@@ -77,7 +77,12 @@ const words = {
       needs_information: '**自动开发状态**：暂不可开发（需补充信息）',
       human_decision_required: '**自动开发状态**：暂不可开发（需人工决定）',
       no_code_change: '**自动开发状态**：无需改代码',
-    } as Record<string, string> },
+    } as Record<string, string>,
+    dismissReason: {
+      cleared: '最新一轮检视已通过，自动解除旧阻断评审。',
+      deduplicated: '已清理早先重复的阻断评审，保留最新一条。',
+      human_override: '人工已撤销阻断评审，同步清理其余历史阻断评审。',
+    } },
   en: { review: (n: number, at: string, sha: string) => `Review ${n}, updated ${at}, reviewed commit ${sha}`, reply: (actor: string, url: string, what: Prompted) => what === 'label' ? `; responding to the label @${actor} added` : `; responding to @${actor}'s ${link({ comment: 'comment', edit: 'edit', review: 'review', review_comment: 'inline comment' }[what], url)}`,
     alert: (n: number, items: string) => `Needs a person (${n}): ${items}.`, inline: 'inline comment', mark: 'Needs a person',
     resolved: (n: number, items: string) => `Resolved ${n} inline comment(s) fixed by later commits: ${items}.`, open: (n: number, items: string) => `Still open from earlier reviews (${n}): ${items}.`, join: '; ', list: ', ',
@@ -100,8 +105,19 @@ const words = {
       needs_information: '**Auto-development status**: Not ready — needs more information',
       human_decision_required: '**Auto-development status**: Not ready — human decision required',
       no_code_change: '**Auto-development status**: No code change needed',
-    } as Record<string, string> },
+    } as Record<string, string>,
+    dismissReason: {
+      cleared: 'Blocking review findings were cleared in the latest review.',
+      deduplicated: 'Deduplicated earlier blocking review; one active blocking review remains.',
+      human_override: 'Cleared residual blocking review after human review dismissal.',
+    } },
 };
+
+export type BlockingReviewDismissReason = 'cleared' | 'deduplicated' | 'human_override';
+
+export function blockingReviewDismissMessage(language: 'zh' | 'en', reason: BlockingReviewDismissReason): string {
+  return words[language].dismissReason[reason];
+}
 // One line of a finding for the lists: the model's human_action, else the first line of the finding. Heading and quote
 // markers at the start and bold or italic stars go. Code spans and underscores stay, so names such as `total_value` and
 // `__init__.py` read as written; a code span the length limit cuts is closed again.
