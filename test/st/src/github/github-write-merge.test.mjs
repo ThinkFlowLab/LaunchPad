@@ -346,7 +346,7 @@ test('an enforced approval policy refuses the merge and the enqueue of a head it
   assert.equal(blockedQueue.error, 'approval_gate_blocked');
   // A failed evaluation allows nothing either.
   await evaluation('evaluation_failed');
-  assert.equal((await f.write(merge(7, { key: 'gate-failed' })).approval_gate, 'evaluation_failed');
+  assert.equal((await f.write(merge(7, { key: 'gate-failed' }))).approval_gate, 'evaluation_failed');
   assert.deepEqual(f.merges(), ['/repos/fixture/r/pulls/7/merge'], 'only the shadow merge reached GitHub');
   assert.deepEqual(f.enqueues(), []);
   assert.deepEqual((await refusals()).sort(), [
@@ -363,7 +363,7 @@ test('an enforced approval policy refuses the merge and the enqueue of a head it
 
   // Once the evaluation allows the merge, the platform merges and enqueues as before.
   await evaluation('satisfied');
-  assert.equal((await f.write(merge(7, { key: 'gate-allowed' })).merged, true);
+  assert.equal((await f.write(merge(7, { key: 'gate-allowed' }))).merged, true);
   assert.equal((await f.write(merge(9, { body: { sha: head, merge_method: 'squash' }, key: 'gate-allowed-queue' }), 'task:queue-allowed')).queued, true);
   assert.deepEqual(f.merges(), ['/repos/fixture/r/pulls/7/merge', '/repos/fixture/r/pulls/7/merge']);
   assert.equal(f.enqueues().length, 1);
