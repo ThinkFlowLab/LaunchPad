@@ -62,6 +62,7 @@ export async function createRealGitHubFixture(t, { app = false, installationPerm
     nextComment: 100,
     checkRuns: [],
     nextCheckRun: 5000,
+    checkRunPostStatus: null,
     gitRequests: [],
     pullsListResponse: null,
   };
@@ -186,11 +187,12 @@ export async function createRealGitHubFixture(t, { app = false, installationPerm
       if (!headSha) return send({ message: `Head branch ${body.head} not found` }, 422);
       const baseSha = readRef(body.base) || mainSha;
       const num = state.nextPr++;
+      const nowIso = new Date().toISOString();
       const pr = {
         id: 2000 + num,
         number: num,
         state: 'open',
-        draft: false,
+        draft: body.draft === true,
         title: body.title,
         body: body.body,
         html_url: `https://github.invalid/fixture/repo/pull/${num}`,
@@ -199,6 +201,8 @@ export async function createRealGitHubFixture(t, { app = false, installationPerm
         user: { id: 999, login: 'fixture-bot' },
         mergeable: true,
         mergeable_state: 'clean',
+        created_at: nowIso,
+        updated_at: nowIso,
       };
       state.prs.push(pr);
       return send(pr, 201);
@@ -216,6 +220,8 @@ export async function createRealGitHubFixture(t, { app = false, installationPerm
         if (body.title !== undefined) pr.title = body.title;
         if (body.body !== undefined) pr.body = body.body;
         if (body.state !== undefined) pr.state = body.state;
+        if (typeof body.draft === 'boolean') pr.draft = body.draft;
+        pr.updated_at = new Date().toISOString();
         const liveSha = readRef(pr.head.ref);
         if (liveSha) pr.head.sha = liveSha;
         return send(pr);
@@ -236,10 +242,27 @@ export async function createRealGitHubFixture(t, { app = false, installationPerm
       return send({ total_count: runs.length, check_runs: runs });
     }
     if (sub === '/check-runs' && req.method === 'POST') {
+      if (state.checkRunPostStatus) {
+        return send({ message: `Simulated check-runs error ${state.checkRunPostStatus}` }, state.checkRunPostStatus);
+      }
       if (body.external_id && state.checkRuns.some(r => r.external_id === body.external_id)) {
         return send({ message: 'Check run already exists' }, 422);
       }
-      const run = { id: state.nextCheckRun++, name: body.name, head_sha: body.head_sha, external_id: body.external_id ?? null, status: body.status, conclusion: body.conclusion ?? null, output: body.output ?? null };
+      const linkedPrs = state.prs
+        .filter(p => String(p.state || '').toLowerCase() === 'open' && String(p.head?.sha || '').toLowerCase() === String(body.head_sha || '').toLowerCase())
+        .map(p => ({ id: p.id, number: p.number, head: { ref: p.head.ref, sha: p.head.sha }, base: { ref: p.base.ref, sha: p.base.sha } }));
+      const run = {
+        id: state.nextCheckRun++,
+        name: body.name,
+        head_sha: body.head_sha,
+        external_id: body.external_id ?? null,
+        status: body.status,
+        conclusion: body.conclusion ?? null,
+        started_at: body.started_at ?? new Date().toISOString(),
+        completed_at: body.completed_at ?? null,
+        pull_requests: linkedPrs,
+        output: body.output ?? null,
+      };
       state.checkRuns.push(run);
       return send(run, 201);
     }

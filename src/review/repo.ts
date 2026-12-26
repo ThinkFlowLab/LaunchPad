@@ -56,6 +56,67 @@ export async function saveBotBranch(store: Store, repository: string, branch: st
 
 export async function removeBotBranch(store: Store, repository: string, branch: string): Promise<void> {
   await store.pg.sql`DELETE FROM bot_branches WHERE repository_id=${repository} AND branch=${branch}`;
+  await store.pg.sql`DELETE FROM bot_branch_qa_passes WHERE repository_id=${repository} AND branch=${branch}`;
+}
+
+export interface BotBranchQaPass {
+  repository_id: string;
+  branch: string;
+  head_sha: string;
+  task_id: string;
+  qa_outcome: 'pass' | 'pass_with_issues';
+  verified_at: string;
+}
+
+export async function saveBotBranchQaPass(
+  store: Store,
+  pass: { repository_id: string; branch: string; head_sha: string; task_id: string; qa_outcome: 'pass' | 'pass_with_issues' },
+): Promise<void> {
+  const headSha = pass.head_sha.trim().toLowerCase();
+  if (!/^[0-9a-f]{40}$/.test(headSha) || !pass.branch) return;
+  await store.pg.sql`INSERT INTO bot_branch_qa_passes (repository_id, branch, head_sha, task_id, qa_outcome, verified_at)
+    VALUES (${pass.repository_id}, ${pass.branch}, ${headSha}, ${pass.task_id}, ${pass.qa_outcome}, now())
+    ON CONFLICT (repository_id, branch, head_sha) DO UPDATE
+      SET task_id = excluded.task_id,
+          qa_outcome = excluded.qa_outcome,
+          verified_at = now()`;
+}
+
+export async function readBotBranchQaPass(
+  store: Store,
+  repository: string,
+  branch: string,
+  headSha: string,
+): Promise<BotBranchQaPass | undefined> {
+  const sha = headSha.trim().toLowerCase();
+  if (!/^[0-9a-f]{40}$/.test(sha) || !branch) return undefined;
+  const [row] = await store.pg.sql<Row[]>`SELECT repository_id, branch, head_sha, task_id, qa_outcome, verified_at
+    FROM bot_branch_qa_passes
+    WHERE repository_id=${repository} AND branch=${branch} AND head_sha=${sha}`;
+  if (!row) return undefined;
+  return {
+    repository_id: String(row.repository_id),
+    branch: String(row.branch),
+    head_sha: String(row.head_sha),
+    task_id: String(row.task_id ?? ''),
+    qa_outcome: String(row.qa_outcome) === 'pass_with_issues' ? 'pass_with_issues' : 'pass',
+    verified_at: row.verified_at instanceof Date ? row.verified_at.toISOString() : String(row.verified_at ?? ''),
+  };
+}
+
+export async function removeBotBranchQaPass(
+  store: Store,
+  repository: string,
+  branch: string,
+  headSha?: string,
+): Promise<void> {
+  if (headSha) {
+    const sha = headSha.trim().toLowerCase();
+    if (!/^[0-9a-f]{40}$/.test(sha)) return;
+    await store.pg.sql`DELETE FROM bot_branch_qa_passes WHERE repository_id=${repository} AND branch=${branch} AND head_sha=${sha}`;
+    return;
+  }
+  await store.pg.sql`DELETE FROM bot_branch_qa_passes WHERE repository_id=${repository} AND branch=${branch}`;
 }
 
 interface BotPrRegistration {

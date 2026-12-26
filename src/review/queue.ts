@@ -9,7 +9,7 @@ import { developmentLabel } from '../rules/service.js';
 import { actionsDevelopmentAllowed, actionsReport } from '../actions/safety.js';
 import { readPolicy } from '../projects/repo/configuration.js';
 import { oldRows } from '../tasks/repo/shape.js';
-import { repositoryActor } from '../tasks/repo/reads.js';
+import { readRepository, repositoryActor } from '../tasks/repo/reads.js';
 import { findActiveObjectDevelopment, recordEvent, recordFiltered, type CreateOption, type EventInput } from '../dispatch/store.js';
 import { eventFilters, labelDispatched, type EventFilters } from '../dispatch/settings.js';
 import { botPrWakeEvents, syncBotPullRequestState, type BotWakePreflight } from './bot-pr-wake.js';
@@ -19,6 +19,8 @@ import { bodyMentionsBot, resolveMentionSpec, type ResolvedMentionSpec } from '.
 import { insertTask } from '../tasks/repo/tasks.js';
 import { postReviewLearningReceipt, processReviewLearningEvent, reviewLearningIssueCommentNeeded } from './learnings.js';
 import { handleHumanReviewDismissal } from './human-override.js';
+import { publishBotPrCodeReviewCheckRunIfVerified, type BotPrCheckRunCandidate } from './check-run.js';
+import { HEX40 } from '../github/git-push.js';
 
 export const sameLabel = (name: unknown, label: string) => String(name ?? '').toLowerCase() === label.toLowerCase();
 // A person's go-ahead for development: the development label is on the Issue. Whether the Issue should be developed
@@ -518,6 +520,7 @@ export async function queueWebhook(
   }
   const object = (event === 'issues' ? payload.issue : payload.pull_request) as Json | undefined;
   const number = Number(object?.number || payload.number), action = payload.action;
+  let readyBotPrCandidate: BotPrCheckRunCandidate | null = null;
   if (object && Number.isSafeInteger(number) && number > 0 && ['issues','pull_request'].includes(event)) {
     const type = event === 'issues' ? 'issue' : 'pr';
     const kind = type === 'issue' ? 'review.issue' : 'review.pr';
@@ -528,7 +531,28 @@ export async function queueWebhook(
       const known = await reviewObject(store, repositoryId, kind, number);
       if (known && Number(known.observed_at) > observedAt) return;
       const owned = type === 'pr' ? await ownedBotPr(store, repositoryId, number) : undefined;
-      if (owned && !await syncBotPullRequestState(store, repositoryId, currentPullRequest ?? object)) return;
+      const observedPr = (currentPullRequest ?? object) as any;
+      if (owned && !await syncBotPullRequestState(store, repositoryId, observedPr)) return;
+      if (owned && event === 'pull_request' && action === 'ready_for_review'
+        && String(observedPr?.state ?? 'open').toLowerCase() === 'open'
+        && observedPr?.draft !== true
+        && String(owned.head_repository_id) === repositoryId
+        && (observedPr?.head?.repo?.id == null || String(observedPr.head.repo.id) === repositoryId)
+        && (!observedPr?.head?.ref || String(observedPr.head.ref).trim() === String(owned.branch))) {
+        const headSha = typeof observedPr?.head?.sha === 'string' ? observedPr.head.sha.trim().toLowerCase() : '';
+        if (HEX40.test(headSha)) {
+          const minCompletedAt = typeof observedPr?.created_at === 'string' && Number.isFinite(Date.parse(observedPr.created_at))
+            ? observedPr.created_at
+            : null;
+          readyBotPrCandidate = {
+            prNumber: number,
+            branch: String(owned.branch),
+            headSha,
+            minCompletedAt,
+            trigger: 'pr_ready_for_review',
+          };
+        }
+      }
       if (['opened','reopened','closed'].includes(String(action))) {
         await reviewObjectState(store, repositoryId, kind, number, action === 'closed', observedAt);
       }
@@ -538,6 +562,17 @@ export async function queueWebhook(
       }
     });
   } else if (currentPullRequest) await syncBotPullRequestState(store, repositoryId, currentPullRequest);
+  if (policy?.enabled && readyBotPrCandidate) {
+    const repo = await readRepository(store, repositoryId);
+    if (repo) {
+      await publishBotPrCodeReviewCheckRunIfVerified({
+        store,
+        repository: repo,
+        candidate: readyBotPrCandidate,
+        apiUrl: processing?.githubUrl,
+      });
+    }
+  }
   // An event a person caused that the filters stop is kept with the reason (#815), so the console can say why nothing happened.
   // A comment's mention names are read once, for the event and for its filtered record.
   const mentions = event === 'issue_comment' ? await resolveMentionSpec(store, repositoryId) : undefined;

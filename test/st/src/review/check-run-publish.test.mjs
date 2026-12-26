@@ -395,3 +395,56 @@ test('installations without checks:write skip the check run without failing the 
   assert.equal(result.skipped, 'checks_permission_missing');
   assert.equal(result.conclusion, 'success');
 });
+
+test('postCodeReviewCheckRun creates a fresh check run instead of reusing a stale pre-PR run and clamps completed_at >= minCompletedAt', async t => {
+  const f = await fixture(t);
+  const head = 'e'.repeat(40);
+  const prePrTime = new Date(Date.now() - 60_000).toISOString();
+  const prCreatedAt = new Date(Date.now() + 2_000).toISOString();
+
+  // Seed a stale pre-PR check run created before the PR existed (completed_at < prCreatedAt, pull_requests: []).
+  f.state.runs.push({
+    id: f.state.next++,
+    name: 'launchpad/code-review',
+    head_sha: head,
+    external_id: 'launchpad/code-review:' + head,
+    status: 'completed',
+    conclusion: 'success',
+    started_at: prePrTime,
+    completed_at: prePrTime,
+    pull_requests: [],
+    output: { title: 'stale', summary: 'stale' },
+  });
+
+  // Publishing for PR #11 with minCompletedAt = prCreatedAt MUST create a new check run via POST instead of patching the stale run.
+  const fresh = await postCodeReviewCheckRun(f.github, {
+    headSha: head,
+    source: 'bot',
+    qaOutcome: 'pass',
+    prNumber: 11,
+    minCompletedAt: prCreatedAt,
+  });
+  assert.equal(fresh.updated, false, 'stale pre-PR check run must not be reused via PATCH');
+  assert.equal(fresh.conclusion, 'success');
+  assert.equal(f.state.runs.length, 2);
+  const createdRun = f.state.runs[1];
+  assert.equal(createdRun.id, fresh.id);
+  assert.equal(createdRun.external_id, `launchpad/code-review:${head}:pr-11`);
+  assert.ok(Date.parse(createdRun.completed_at) >= Date.parse(prCreatedAt), `expected completed_at >= prCreatedAt: ${createdRun.completed_at} vs ${prCreatedAt}`);
+  assert.ok(Date.parse(createdRun.started_at) >= Date.parse(prCreatedAt), `expected started_at >= prCreatedAt: ${createdRun.started_at} vs ${prCreatedAt}`);
+  // Simulate GitHub associating PR #11 on the newly created check run.
+  createdRun.pull_requests = [{ number: 11 }];
+
+  // Re-posting for the same PR #11 now finds the fresh PR-scoped run and updates it in place idempotently.
+  const updated = await postCodeReviewCheckRun(f.github, {
+    headSha: head,
+    source: 'bot',
+    qaOutcome: 'pass_with_issues',
+    prNumber: 11,
+    minCompletedAt: prCreatedAt,
+  });
+  assert.equal(updated.updated, true, 'fresh PR-linked check run should be updated in place');
+  assert.equal(updated.id, createdRun.id);
+  assert.equal(f.state.runs.length, 2, 'must not stack extra check runs once PR-linked run exists');
+  assert.match(f.state.runs[1].output.summary, /pass_with_issues/);
+});

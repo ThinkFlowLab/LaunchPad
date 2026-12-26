@@ -2,12 +2,13 @@ import { GitHub } from '../github/client.js';
 import { CODE_REVIEW_CHECK_NAME } from './check-names.js';
 import { HEX40 } from '../github/git-push.js';
 import { publicText } from '../core/redaction.js';
-import { Redactor } from '../agent/common.js';
+import { Redactor, TaskError } from '../agent/common.js';
 import type { Row, Store } from '../storage/database.js';
-import { taskInput } from '../storage/payloads.js';
+import { insertTaskLog, taskInput } from '../storage/payloads.js';
 import { readPolicy } from '../projects/repo/configuration.js';
 import { readRepository } from '../tasks/repo/reads.js';
 import { grantedWrites, reviewCheckGates, type ReviewCheckBlockingConclusion } from '../tasks/grants.js';
+import { ownedBotPr, readBotBranchQaPass } from './repo.js';
 import type { ReviewScanResult } from './pre-scan.js';
 
 export { CODE_REVIEW_CHECK_NAME } from './check-names.js';
@@ -19,6 +20,7 @@ const MAX_CHECK_RUN_PAGES = 10;
 const MAX_ANNOTATIONS = 50;
 const MAX_ANNOTATION_TITLE = 160;
 const MAX_ANNOTATION_MESSAGE = 1000;
+const MAX_CLOCK_SKEW_CLAMP_MS = 5 * 60_000;
 
 export type ReviewScanSummary = Pick<ReviewScanResult, 'status' | 'findings' | 'truncated' | 'reason'> &
   Partial<Pick<ReviewScanResult, 'changed_files' | 'scanned_files'>>;
@@ -47,6 +49,8 @@ export interface CodeReviewCheckInput {
   reviewSummary?: string | null;
   annotations?: CodeReviewCheckAnnotation[];
   existingCheckRunId?: number | null;
+  prNumber?: number | null;
+  minCompletedAt?: string | null;
   redactor?: Pick<Redactor, 'publicationPattern'> | null;
 }
 
@@ -118,6 +122,8 @@ export interface HumanDismissOverrideCheckInput {
   waivedFindings?: readonly HumanDismissOverrideFinding[];
   checkName?: string;
   existingCheckRunId?: number | null;
+  prNumber?: number | null;
+  minCompletedAt?: string | null;
   redactor?: Pick<Redactor, 'publicationPattern'> | null;
 }
 
@@ -331,16 +337,50 @@ function hasChecksWriteInstallation(github: GitHub): boolean {
 function withChecksWrite<T>(github: GitHub, fn: (token?: string) => Promise<T>): Promise<T> {
   const permissions = (github as any).permissions && typeof (github as any).permissions === 'object' ? (github as any).permissions : {};
   if (permissions.checks === 'write') return fn(undefined);
-  return github.withPermissions({ checks: 'write' }, token => fn(token));
+  return github.withPermissions({ checks: 'write', metadata: 'read' }, token => fn(token));
 }
 
-async function findExistingCheckRun(
+export function resolveCheckRunTimestamp(minCompletedAt?: string | null, nowMs = Date.now()): { ms: number; iso: string } {
+  const floorMs = minCompletedAt ? Date.parse(minCompletedAt) : NaN;
+  const clampedFloor = Number.isFinite(floorMs) ? Math.min(floorMs, nowMs + MAX_CLOCK_SKEW_CLAMP_MS) : NaN;
+  const ms = Number.isFinite(clampedFloor) ? Math.max(nowMs, clampedFloor) : nowMs;
+  return { ms, iso: new Date(ms).toISOString() };
+}
+
+function matchesReviewExternalId(run: any, checkName: string, baseExternalId: string): boolean {
+  if (run?.name !== checkName) return false;
+  const ext = String(run?.external_id ?? '');
+  return ext === baseExternalId || ext.startsWith(baseExternalId + ':');
+}
+
+function isStaleCheckRunForPullRequest(
+  existing: any,
+  minCompletedAt?: string | null,
+  prNumber?: number | null,
+): boolean {
+  const floorMs = minCompletedAt ? Date.parse(minCompletedAt) : NaN;
+  if (Number.isFinite(floorMs)) {
+    const completedMs = Date.parse(String(existing?.completed_at ?? ''));
+    const startedMs = Date.parse(String(existing?.started_at ?? ''));
+    if (Number.isFinite(completedMs) && completedMs < floorMs) return true;
+    if (Number.isFinite(startedMs) && startedMs < floorMs) return true;
+  }
+  const prNum = Number.isSafeInteger(Number(prNumber)) && Number(prNumber) > 0 ? Number(prNumber) : null;
+  if (prNum !== null && Array.isArray(existing?.pull_requests)) {
+    if (!existing.pull_requests.some((p: any) => Number(p?.number) === prNum)) return true;
+  }
+  return false;
+}
+
+async function inspectExistingCheckRuns(
   github: GitHub,
   headSha: string,
   checkName: string,
   externalId: string,
   token?: string,
-): Promise<any | null> {
+): Promise<{ latest: any | null; usedExternalIds: Set<string> }> {
+  let latest: any | null = null;
+  const usedExternalIds = new Set<string>();
   for (let page = 1; page <= MAX_CHECK_RUN_PAGES; page++) {
     const listed = await github.request(
       'GET',
@@ -350,17 +390,32 @@ async function findExistingCheckRun(
       token,
     );
     const runs = Array.isArray(listed?.check_runs) ? listed.check_runs : [];
-    const found = runs.find((run: any) => run?.name === checkName && String(run?.external_id ?? '') === externalId) ?? null;
-    if (found) return found;
+    for (const run of runs) {
+      if (run?.external_id != null) usedExternalIds.add(String(run.external_id));
+      if (!matchesReviewExternalId(run, checkName, externalId)) continue;
+      if (!latest || Number(run?.id ?? 0) >= Number(latest?.id ?? 0)) latest = run;
+    }
     if (runs.length < 100) break;
   }
-  return null;
+  return { latest, usedExternalIds };
+}
+
+async function findExistingCheckRun(
+  github: GitHub,
+  headSha: string,
+  checkName: string,
+  externalId: string,
+  token?: string,
+): Promise<any | null> {
+  return (await inspectExistingCheckRuns(github, headSha, checkName, externalId, token)).latest;
 }
 
 /**
  * Creates or updates one `launchpad/*` Check Run for a commit. Existing runs are found by our external_id
  * marker (or optional `existingCheckRunId`) so re-running a review or push for the same head updates that run
- * instead of stacking history.
+ * instead of stacking history. When `minCompletedAt` or `prNumber` reveals an older pre-PR Check Run whose
+ * timestamp predates the PR or whose `pull_requests` list omits the PR, a fresh Check Run is created via POST
+ * so GitHub records `completed_at >= pr.created_at` and links the PR cleanly.
  */
 export async function upsertCodeReviewCheckRun(github: GitHub, input: CodeReviewCheckInput, token?: string): Promise<CodeReviewCheckResult> {
   const headSha = String(input.headSha || '').toLowerCase();
@@ -368,10 +423,11 @@ export async function upsertCodeReviewCheckRun(github: GitHub, input: CodeReview
   const checkName = normalizeReviewCheckName(input.checkName);
   const output = codeReviewCheckOutput(input);
   const externalId = `${checkName}:${headSha}`;
+  const timestamp = resolveCheckRunTimestamp(input.minCompletedAt);
   const payload = {
     status: 'completed',
     conclusion: output.conclusion,
-    completed_at: new Date().toISOString(),
+    completed_at: timestamp.iso,
     output: {
       title: output.title,
       summary: output.summary,
@@ -387,15 +443,26 @@ export async function upsertCodeReviewCheckRun(github: GitHub, input: CodeReview
       return { ...output, checkName, id: Number(patched.id ?? knownId), updated: true };
     }
   }
-  const existing = await findExistingCheckRun(github, headSha, checkName, externalId, token);
-  if (existing) {
+  const { latest: existing, usedExternalIds } = await inspectExistingCheckRuns(github, headSha, checkName, externalId, token);
+  if (existing && !isStaleCheckRunForPullRequest(existing, input.minCompletedAt, input.prNumber)) {
     const updated = await github.request('PATCH', github.path(`/check-runs/${existing.id}`), payload, false, token);
     return { ...output, checkName, id: Number(updated?.id ?? existing.id), updated: true };
+  }
+  let createExternalId = externalId;
+  if (existing) {
+    const prNum = Number.isSafeInteger(Number(input.prNumber)) && Number(input.prNumber) > 0 ? Number(input.prNumber) : null;
+    const scoped = prNum !== null ? `${externalId}:pr-${prNum}` : `${externalId}:${timestamp.ms}`;
+    createExternalId = !usedExternalIds.has(scoped)
+      ? scoped
+      : !usedExternalIds.has(`${scoped}:${timestamp.ms}`)
+        ? `${scoped}:${timestamp.ms}`
+        : `${scoped}:${timestamp.ms}-${usedExternalIds.size + 1}`;
   }
   const created = await github.request('POST', github.path('/check-runs'), {
     name: checkName,
     head_sha: headSha,
-    external_id: externalId,
+    external_id: createExternalId,
+    started_at: timestamp.iso,
     ...payload,
   }, false, token);
   return { ...output, checkName, id: Number(created?.id ?? 0), updated: false };
@@ -408,6 +475,128 @@ export async function postCodeReviewCheckRun(github: GitHub, input: CodeReviewCh
     return { ...codeReviewCheckOutput(input), checkName, id: 0, updated: false, skipped: 'checks_permission_missing' };
   }
   return withChecksWrite(github, token => upsertCodeReviewCheckRun(github, input, token));
+}
+
+export interface BotPrCheckRunCandidate {
+  prNumber: number;
+  branch: string;
+  headSha: string;
+  minCompletedAt?: string | null;
+  trigger: 'pr_opened' | 'pr_ready_for_review';
+}
+
+/**
+ * Publishes a green `launchpad/code-review` Check Run for a newly opened or un-drafted Bot PR ONLY when
+ * `(repository_id, branch, head_sha)` has an exact verified QA pass recorded by `push_bot_branch` in
+ * `bot_branch_qa_passes` and matches an owned Bot PR in the same repository. Uses an isolated short-lived
+ * `{ checks: 'write', metadata: 'read' }` installation token and never throws back to break PR writes/webhooks.
+ */
+export async function publishBotPrCodeReviewCheckRunIfVerified(params: {
+  store: Store;
+  repository: Row;
+  candidate: BotPrCheckRunCandidate;
+  redactor?: Redactor;
+  guard?: () => Promise<void>;
+  apiUrl?: string;
+  taskId?: string | null;
+}): Promise<CodeReviewCheckResult | null> {
+  const { store, repository, candidate } = params;
+  const repositoryId = String(repository.id);
+  const headSha = String(candidate.headSha || '').trim().toLowerCase();
+  const branch = String(candidate.branch || '').trim();
+  if (!Number.isSafeInteger(candidate.prNumber) || candidate.prNumber < 1 || !branch || !HEX40.test(headSha)) {
+    return null;
+  }
+
+  const qaPass = await readBotBranchQaPass(store, repositoryId, branch, headSha);
+  if (!qaPass) return null;
+
+  const owned = await ownedBotPr(store, repositoryId, candidate.prNumber);
+  if (!owned || String(owned.head_repository_id) !== repositoryId || String(owned.branch) !== branch) {
+    return null;
+  }
+
+  const redactor = params.redactor ?? new Redactor();
+  const guard = params.guard ?? (async () => {});
+  const logTaskId = String(params.taskId || qaPass.task_id || owned.source_task_id || '').trim();
+  const writeTaskLog = async (entry: Record<string, unknown>) => {
+    if (!logTaskId) return;
+    await insertTaskLog(store, { id: logTaskId, repository_id: repositoryId }, JSON.stringify(entry)).catch(() => {});
+  };
+
+  const gates = reviewCheckGates(await readPolicy(store, repositoryId));
+  const github = new GitHub(store, repository, redactor, guard, params.apiUrl);
+  github.purpose = 'review';
+  try {
+    try {
+      await github.connect(false, { checks: 'write' }, { checks: 'write', metadata: 'read' }, false);
+    } catch (error) {
+      if (error instanceof TaskError && error.code === 'github_permissions_insufficient') {
+        const skippedResult: CodeReviewCheckResult = {
+          ...codeReviewCheckOutput({
+            headSha,
+            source: 'bot',
+            qaOutcome: qaPass.qa_outcome,
+            blockingConclusion: gates.blocking_conclusion,
+          }),
+          checkName: CODE_REVIEW_CHECK_NAME,
+          id: 0,
+          updated: false,
+          skipped: 'checks_permission_missing',
+        };
+        await writeTaskLog({
+          type: 'review_check_run',
+          source: 'bot',
+          trigger: candidate.trigger,
+          pr_number: candidate.prNumber,
+          head_sha: headSha,
+          id: 0,
+          updated: false,
+          conclusion: skippedResult.conclusion,
+          skipped: 'checks_permission_missing',
+        });
+        return skippedResult;
+      }
+      throw error;
+    }
+
+    const result = await postCodeReviewCheckRun(github, {
+      headSha,
+      source: 'bot',
+      qaOutcome: qaPass.qa_outcome,
+      blockingConclusion: gates.blocking_conclusion,
+      prNumber: candidate.prNumber,
+      minCompletedAt: candidate.minCompletedAt,
+    });
+    await writeTaskLog({
+      type: 'review_check_run',
+      source: 'bot',
+      trigger: candidate.trigger,
+      pr_number: candidate.prNumber,
+      head_sha: headSha,
+      id: result.id,
+      updated: result.updated,
+      conclusion: result.conclusion,
+      ...(result.skipped ? { skipped: result.skipped } : {}),
+    });
+    return result;
+  } catch (error) {
+    const code = error instanceof TaskError ? error.code : 'review_check_run_failed';
+    const detail = redactor.text(error instanceof Error ? error.message : String(error)).slice(0, 500);
+    await writeTaskLog({
+      type: 'review_check_run_failed',
+      source: 'bot',
+      trigger: candidate.trigger,
+      pr_number: candidate.prNumber,
+      head_sha: headSha,
+      code,
+      detail,
+    });
+    console.error(`[review] failed to publish bot PR #${candidate.prNumber} check run (${candidate.trigger}, ${code}): ${detail}`);
+    return null;
+  } finally {
+    await github.revokeTokens('bot_pr_check_run').catch(() => {});
+  }
 }
 
 export interface NamedCheckRunInput {
@@ -494,7 +683,7 @@ export async function startCodeReviewCheckRun(github: GitHub, input: StartCodeRe
     const patchBody = { status: 'in_progress', output: { title, summary } };
     if (knownId !== null) {
       const fetched = await github.request('GET', github.path(`/check-runs/${knownId}`), undefined, true, token);
-      if (fetched && typeof fetched === 'object' && fetched.id && String(fetched.external_id ?? '') === externalId) {
+      if (fetched && typeof fetched === 'object' && fetched.id && matchesReviewExternalId(fetched, checkName, externalId)) {
         if (String(fetched.status || '') === 'completed') {
           return { id: Number(fetched.id), checkName, status: 'completed' as const, title, summary, updated: false, skipped: 'already_completed' };
         }
@@ -548,7 +737,7 @@ export async function concludeCodeReviewCheckRun(github: GitHub, input: Conclude
       : null;
     if (knownId !== null) {
       const fetched = await github.request('GET', github.path(`/check-runs/${knownId}`), undefined, true, token);
-      if (fetched && typeof fetched === 'object' && fetched.id && String(fetched.external_id ?? '') === externalId) {
+      if (fetched && typeof fetched === 'object' && fetched.id && matchesReviewExternalId(fetched, checkName, externalId)) {
         existing = fetched;
       }
     }

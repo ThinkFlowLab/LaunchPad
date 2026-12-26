@@ -1,4 +1,4 @@
-import { botBranchOwner, botPrState, ownedBotPr, recordBotPrHead, registerBotPr, saveBotBranch } from '../review/repo.js';
+import { botBranchOwner, botPrState, ownedBotPr, recordBotPrHead, registerBotPr, removeBotBranchQaPass, saveBotBranch, saveBotBranchQaPass } from '../review/repo.js';
 import { mkdir, open, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -835,6 +835,7 @@ export async function pushBranchFromWorkspace(params: PushBranchParams): Promise
         if (qaRequired) {
           const verdict = await (evaluate ?? evaluateDelivery)(store, task, workspace, redactor, guard);
           if (!['pass', 'pass_with_issues'].includes(verdict.outcome)) {
+            await removeBotBranchQaPass(store, repoId, branch, headSha).catch(() => {});
             return {
               error: 'qa_rejected',
               outcome: verdict.outcome,
@@ -968,22 +969,16 @@ export async function pushBranchFromWorkspace(params: PushBranchParams): Promise
       };
     }
 
-    // The internal independent review and QA gate passed for this exact commit: publish the green Check Run before a
-    // PR is opened or updated so Bot PRs satisfy the same required `launchpad/code-review` check as human PRs.
-    if (qaVerdict && ['pass', 'pass_with_issues'].includes(qaVerdict.outcome)) {
-      try {
-        const gates = reviewCheckGates(await readPolicy(store, repoId));
-        const checkRun = await postCodeReviewCheckRun(github, { headSha, source: 'bot', qaOutcome: qaVerdict.outcome, blockingConclusion: gates.blocking_conclusion });
-        log({ type: 'review_check_run', source: 'bot', head_sha: headSha, id: checkRun.id, updated: checkRun.updated, conclusion: checkRun.conclusion });
-      } catch (error) {
-        log({
-          type: 'review_check_run_failed',
-          source: 'bot',
-          head_sha: headSha,
-          code: error instanceof TaskError ? error.code : 'review_check_run_failed',
-          detail: error instanceof Error ? error.message : String(error),
-        });
-      }
+    const qaPassed = Boolean(qaVerdict && (qaVerdict.outcome === 'pass' || qaVerdict.outcome === 'pass_with_issues'));
+    const qaPassedOutcome = qaPassed ? (qaVerdict!.outcome as 'pass' | 'pass_with_issues') : null;
+    if (qaPassedOutcome) {
+      await saveBotBranchQaPass(store, {
+        repository_id: repoId,
+        branch,
+        head_sha: headSha,
+        task_id: String(task.id),
+        qa_outcome: qaPassedOutcome,
+      });
     }
 
     // 15. Pin pushed commit into control-plane GitCache mirror & sync bot_pull_requests/bot_pr_states from live GitHub
@@ -992,6 +987,8 @@ export async function pushBranchFromWorkspace(params: PushBranchParams): Promise
     }
     let activePrNumber: number | null = existingPrNumber;
     let activePrUrl: string | null = existingPrUrl;
+    let activePrDraft: boolean | null = null;
+    let activePrCreatedAt: string | null = null;
     if (existingPrNumber) {
       const postPushLivePr = await github.request('GET', github.path('/pulls/' + existingPrNumber), undefined, true).catch(() => null);
       const requested = (() => {
@@ -1000,6 +997,10 @@ export async function pushBranchFromWorkspace(params: PushBranchParams): Promise
       if (postPushLivePr && Number(postPushLivePr.number) === existingPrNumber) {
         const isOpen = String(postPushLivePr.state || '').toLowerCase() === 'open';
         if (isOpen) {
+          activePrDraft = postPushLivePr.draft === true;
+          activePrCreatedAt = typeof postPushLivePr.created_at === 'string' && Number.isFinite(Date.parse(postPushLivePr.created_at))
+            ? postPushLivePr.created_at
+            : null;
           await recordBotPrHead(store, repoId, existingPrNumber, headSha, requested);
           if (typeof postPushLivePr.html_url === 'string' && postPushLivePr.html_url) activePrUrl = postPushLivePr.html_url;
         } else {
@@ -1020,8 +1021,72 @@ export async function pushBranchFromWorkspace(params: PushBranchParams): Promise
           activePrUrl = null;
           closedPrNumber = existingPrNumber;
         } else {
+          if (liveExistingPr && Number(liveExistingPr.number) === existingPrNumber && String(liveExistingPr.state || '').toLowerCase() === 'open') {
+            activePrDraft = liveExistingPr.draft === true;
+            activePrCreatedAt = typeof liveExistingPr.created_at === 'string' && Number.isFinite(Date.parse(liveExistingPr.created_at))
+              ? liveExistingPr.created_at
+              : null;
+          } else if (localState) {
+            activePrDraft = Boolean(localState.draft);
+          } else if (input?.bot_pr && Number(input.bot_pr.number) === existingPrNumber) {
+            activePrDraft = input.bot_pr.draft === true;
+          }
           await recordBotPrHead(store, repoId, existingPrNumber, headSha, requested);
         }
+      }
+    }
+
+    // Only publish the terminal green `launchpad/code-review` Check Run during `push_bot_branch` when an open,
+    // non-draft Bot PR already exists on this branch (so `completed_at >= pr.created_at` and GitHub associates
+    // `pull_requests` immediately). When no open PR exists yet or the PR is still a draft, defer publication until
+    // `POST /pulls` opens a non-draft PR or `PATCH /pulls/{n}` / `ready_for_review` marks it ready.
+    if (qaPassedOutcome) {
+      if (activePrNumber !== null && activePrDraft === false) {
+        try {
+          const gates = reviewCheckGates(await readPolicy(store, repoId));
+          const checkRun = await postCodeReviewCheckRun(github, {
+            headSha,
+            source: 'bot',
+            qaOutcome: qaPassedOutcome,
+            blockingConclusion: gates.blocking_conclusion,
+            prNumber: activePrNumber,
+            minCompletedAt: activePrCreatedAt,
+          });
+          log({
+            type: 'review_check_run',
+            source: 'bot',
+            trigger: 'push_bot_branch',
+            pr_number: activePrNumber,
+            head_sha: headSha,
+            id: checkRun.id,
+            updated: checkRun.updated,
+            conclusion: checkRun.conclusion,
+            ...(checkRun.skipped ? { skipped: checkRun.skipped } : {}),
+          });
+        } catch (error) {
+          log({
+            type: 'review_check_run_failed',
+            source: 'bot',
+            trigger: 'push_bot_branch',
+            pr_number: activePrNumber,
+            head_sha: headSha,
+            code: error instanceof TaskError ? error.code : 'review_check_run_failed',
+            detail: error instanceof Error ? error.message : String(error),
+          });
+        }
+      } else {
+        log({
+          type: 'review_check_run_deferred',
+          source: 'bot',
+          head_sha: headSha,
+          branch,
+          qa_outcome: qaPassedOutcome,
+          reason: activePrNumber !== null && activePrDraft === true ? 'draft_pr' : 'pr_not_opened',
+          ...(activePrNumber !== null ? { pr_number: activePrNumber } : {}),
+          detail: activePrNumber !== null && activePrDraft === true
+            ? `Bot PR #${activePrNumber} 当前为草稿状态，launchpad/code-review Check Run 延后至 PR 转为非草稿后发布。`
+            : `分支 ${branch} 尚未存在开放非草稿 PR，launchpad/code-review Check Run 延后至 PR 创建后发布。`,
+        });
       }
     }
 

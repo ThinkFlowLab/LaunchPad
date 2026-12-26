@@ -70,6 +70,7 @@ async function releaseRepository(store: Store, id: string, audit?: () => void): 
     await deleteOnboarding(sql, id);
     await sql`DELETE FROM bot_pr_requests WHERE repository_id=${id}`;
     await sql`DELETE FROM bot_branches WHERE repository_id=${id}`;
+    await sql`DELETE FROM bot_branch_qa_passes WHERE repository_id=${id}`;
     // Project configuration (W9a) cascades from the registration (`unregisterRepository`); what an installation checked of
     // the repository's integrations does not reference it.
     await sql`DELETE FROM repo_integrations WHERE repository_id=${id}`;
