@@ -988,6 +988,7 @@ export async function runRequest(
         branchCandidate: string,
       ): Promise<
         | { kind: 'not_bot_branch' }
+        | { kind: 'ownership_unverifiable'; branch: string }
         | { kind: 'non_bot_pr'; pr: any; branch: string }
         | { kind: 'bot_pr'; pr: any; branch: string; baseBranch: string }
         | { kind: 'bot_branch'; branch: string; baseBranch: string }
@@ -995,6 +996,19 @@ export async function runRequest(
         if (!branchCandidate.startsWith('bot/') || validateBotBranchName(branchCandidate, github.defaultBranch, fallbackBase) !== null) {
           return { kind: 'not_bot_branch' };
         }
+        if (!needPullRead) {
+          return { kind: 'ownership_unverifiable', branch: branchCandidate };
+        }
+        const failClosedLookup = (detail: string, error?: unknown): { kind: 'ownership_unverifiable'; branch: string } => {
+          if (error instanceof TaskError && ['github_rate_limited', 'task_claim_revoked', 'maintenance_paused', 'preempted_by_priority'].includes(error.code)) {
+            throw error;
+          }
+          if (hasPrWrite || software()) {
+            if (error instanceof TaskError) throw error;
+            stop('branch_ownership_unverifiable', 'retry_wait', detail);
+          }
+          return { kind: 'ownership_unverifiable', branch: branchCandidate };
+        };
         const repoId = String(task.repository_id);
         const knownBranchPrs = await store.pg.sql<Row[]>`SELECT b.number,b.pr_id,b.author_id,b.head_repository_id,b.branch,b.sha,b.source_task_id,s.state AS pr_state
           FROM bot_pull_requests b
@@ -1002,61 +1016,74 @@ export async function runRequest(
           WHERE b.repository_id=${repoId} AND b.branch=${branchCandidate}
           ORDER BY CASE WHEN coalesce(s.state,'open')='open' THEN 0 ELSE 1 END, b.number DESC
           LIMIT 5`;
-        if (needPullRead) {
-          for (const row of knownBranchPrs) {
-            const pr = await github.request('GET', github.path(`/pulls/${row.number}`), undefined, true).catch(() => null);
-            if (!pr || pr.state !== 'open') continue;
-            if (pr.head?.ref !== branchCandidate) continue;
-            if (String(row.head_repository_id) !== repoId || String(pr.head?.repo?.id ?? repoId) !== repoId) continue;
-            if (String(pr.user?.id ?? row.author_id) !== String(row.author_id)) continue;
-            if (github.actorId && String(row.author_id) !== String(github.actorId)) continue;
-            const prBase = normalizeGitBranchRef(pr.base?.ref);
-            const resolvedBase = prBase && prBase !== branchCandidate ? prBase : fallbackBase;
-            return { kind: 'bot_pr', pr, branch: branchCandidate, baseBranch: resolvedBase };
+        for (const row of knownBranchPrs) {
+          let pr: any;
+          try {
+            pr = await github.request('GET', github.path(`/pulls/${row.number}`), undefined, true);
+          } catch (error) {
+            return failClosedLookup(`无法读取既有 Bot PR #${row.number} 以核验分支 ${branchCandidate} 归属，已失败关闭并等待重试。`, error);
           }
-          const repoOwner = String(repo.full_name || '').split('/')[0] || '';
-          if (repoOwner) {
-            const listed = await github
-              .request('GET', github.path('/pulls?state=open&head=' + encodeURIComponent(`${repoOwner}:${branchCandidate}`)), undefined, true)
-              .catch(() => null);
-            const openOnBranch = Array.isArray(listed)
-              ? listed.find(
-                  (p: any) =>
-                    p &&
-                    String(p.state || '').toLowerCase() === 'open' &&
-                    String(p.head?.ref || '') === branchCandidate &&
-                    (p.head?.repo?.id == null || String(p.head.repo.id) === repoId),
-                )
-              : null;
-            if (openOnBranch && Number.isSafeInteger(Number(openOnBranch.number)) && Number(openOnBranch.number) > 0) {
-              const prNum = Number(openOnBranch.number);
-              const ownedRow = await ownedBotPr(store, repoId, prNum);
-              const authoredByBot = Boolean(
-                ownedRow ||
-                (botIdentity.bot_actor_id && openOnBranch.user?.id != null && String(openOnBranch.user.id) === String(botIdentity.bot_actor_id)),
-              );
-              if (!authoredByBot) {
-                return { kind: 'non_bot_pr', pr: openOnBranch, branch: branchCandidate };
-              }
-              if (!ownedRow && openOnBranch.id != null && github.actorId && String(openOnBranch.user?.id) === String(github.actorId) && String(openOnBranch.head?.repo?.id ?? repoId) === repoId) {
-                const branchOwner = await botBranchOwner(store, repoId, branchCandidate);
-                await registerBotPr(store, {
-                  repository_id: repoId,
-                  number: prNum,
-                  pr_id: String(openOnBranch.id),
-                  author_id: String(github.actorId),
-                  head_repository_id: repoId,
-                  branch: branchCandidate,
-                  sha: String(openOnBranch.head?.sha || ''),
-                  source_task_id: branchOwner ?? '',
-                });
-                await syncBotPullRequestState(store, repoId, openOnBranch);
-              }
-              const prBase = normalizeGitBranchRef(openOnBranch.base?.ref);
-              const resolvedBase = prBase && prBase !== branchCandidate ? prBase : fallbackBase;
-              return { kind: 'bot_pr', pr: openOnBranch, branch: branchCandidate, baseBranch: resolvedBase };
-            }
+          if (!pr || pr.state !== 'open') continue;
+          if (pr.head?.ref !== branchCandidate) continue;
+          if (String(row.head_repository_id) !== repoId || String(pr.head?.repo?.id ?? repoId) !== repoId) continue;
+          if (String(pr.user?.id ?? row.author_id) !== String(row.author_id)) continue;
+          if (github.actorId && String(row.author_id) !== String(github.actorId)) continue;
+          const prBase = normalizeGitBranchRef(pr.base?.ref);
+          const resolvedBase = prBase && prBase !== branchCandidate ? prBase : fallbackBase;
+          return { kind: 'bot_pr', pr, branch: branchCandidate, baseBranch: resolvedBase };
+        }
+        const repoOwner = String(repo.full_name || '').split('/')[0] || '';
+        if (!repoOwner) {
+          return failClosedLookup(`无法核验分支 ${branchCandidate} 上的开放 PR 归属（缺少仓库所有者），已失败关闭。`);
+        }
+        let listed: unknown;
+        try {
+          listed = await github.request(
+            'GET',
+            github.path('/pulls?state=open&head=' + encodeURIComponent(`${repoOwner}:${branchCandidate}`)),
+            undefined,
+            true,
+          );
+        } catch (error) {
+          return failClosedLookup(`无法查询分支 ${branchCandidate} 上的开放 PR 归属，已失败关闭并等待重试。`, error);
+        }
+        if (!Array.isArray(listed)) {
+          return failClosedLookup(`查询分支 ${branchCandidate} 上的开放 PR 返回了非列表响应，已失败关闭并等待重试。`);
+        }
+        const openOnBranch = listed.find(
+          (p: any) =>
+            p &&
+            String(p.state || '').toLowerCase() === 'open' &&
+            String(p.head?.ref || '') === branchCandidate &&
+            (p.head?.repo?.id == null || String(p.head.repo.id) === repoId),
+        );
+        if (openOnBranch && Number.isSafeInteger(Number(openOnBranch.number)) && Number(openOnBranch.number) > 0) {
+          const prNum = Number(openOnBranch.number);
+          const ownedRow = await ownedBotPr(store, repoId, prNum);
+          const authoredByBot = Boolean(
+            ownedRow ||
+            (botIdentity.bot_actor_id && openOnBranch.user?.id != null && String(openOnBranch.user.id) === String(botIdentity.bot_actor_id)),
+          );
+          if (!authoredByBot) {
+            return { kind: 'non_bot_pr', pr: openOnBranch, branch: branchCandidate };
           }
+          if (!ownedRow && openOnBranch.id != null && github.actorId && String(openOnBranch.user?.id) === String(github.actorId) && String(openOnBranch.head?.repo?.id ?? repoId) === repoId) {
+            const branchOwner = await botBranchOwner(store, repoId, branchCandidate);
+            await registerBotPr(store, {
+              repository_id: repoId,
+              number: prNum,
+              pr_id: String(openOnBranch.id),
+              author_id: String(github.actorId),
+              head_repository_id: repoId,
+              branch: branchCandidate,
+              sha: String(openOnBranch.head?.sha || ''),
+              source_task_id: branchOwner ?? '',
+            });
+            await syncBotPullRequestState(store, repoId, openOnBranch);
+          }
+          const prBase = normalizeGitBranchRef(openOnBranch.base?.ref);
+          const resolvedBase = prBase && prBase !== branchCandidate ? prBase : fallbackBase;
+          return { kind: 'bot_pr', pr: openOnBranch, branch: branchCandidate, baseBranch: resolvedBase };
         }
         return { kind: 'bot_branch', branch: branchCandidate, baseBranch: fallbackBase };
       };
@@ -1247,7 +1274,9 @@ export async function runRequest(
           if (!pr || pr.state !== 'open') continue;
           const matchesRequestedHead = Boolean(requestedBranch && pr.head?.ref === requestedBranch);
           if (requestedBranch && pr.base?.ref !== requestedBranch && !matchesRequestedHead) continue;
-          if (pr.draft === true && !matchesRequestedHead) continue;
+          if (pr.draft === true && !matchesRequestedHead) {
+            stop('object_closed_or_draft', 'cancelled', `PR #${pr.number} 已关闭或变为草稿，state=${pr.state}，draft=${pr.draft === true}。`);
+          }
           input.bot_pr = pr;
           if (matchesRequestedHead) {
             input.bot_branch = requestedBranch!;

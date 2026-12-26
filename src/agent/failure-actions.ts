@@ -103,6 +103,7 @@ export const codeActions: Record<string,string> = {
   github_read_token_not_allowed:'启动这个子 agent 时关掉了 GitHub 读取；主 agent 仍可读取，需要时让它不带 github_read:false 再启动子 agent。',
   pull_request_head_changed:'PR 有了新的提交：检视转到新提交继续，开发保存已有改动后按新提交重新准备，无需处理。',
   branch_head_changed:'发布分支与预期不一致；Manager 可查询 read_publication_context 和原始记录，再决定重试、协调、集成或求助。',
+  branch_ownership_unverifiable:'暂时无法向 GitHub 核验目标远端分支上是否存在他人开放 PR，系统已按失败关闭暂停推送；待 GitHub 读取恢复或补齐 Pull requests 只读权限后自动重试。',
   branch_disappeared:'待更新的分支已被删除，这个任务已被取代，无需处理。',
   target_branch_not_found:'任务指定的目标分支在仓库中不存在或已被删除；请确认分支名后重新创建任务。',
   target_commit_not_found:'任务指定的目标提交在仓库中不存在；请确认 commit SHA 后重新创建任务。',
