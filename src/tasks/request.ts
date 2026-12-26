@@ -39,6 +39,7 @@ import { grantedTaskWrite, postReviewTool, rerunFailedRunTool, taskGithubWrite, 
 import { dispatchWorkflowTool } from './workflow-dispatch.js';
 import { writeBoardDataTool } from '../public-board/task-data.js';
 import type { PublicBoards } from '../public-board/service.js';
+import { automationScriptAssistTool, executeAutomationScriptAssist } from '../triggers/script-assist.js';
 import { scheduledIssueWrite } from './schedule-write.js';
 import { githubWriteTool, grantedGithubWriteTool, withMergePolicy } from '../github/write.js';
 import { pushBotBranchTool, hasCommit, isAncestor, normalizeGitBranchRef, validateBotBranchName } from '../github/git-push.js';
@@ -390,7 +391,16 @@ export async function runRequest(
     origin.executor_role === origin.source_role &&
     (() => { try { return JSON.parse(String(origin.permissions || '{}')).delegation !== 'allow'; } catch { return true; } })(),
   );
-  const ownRole = nonDelegatingSelfRole ? String(origin!.executor_role) : null;
+  // Deterministic script failure / escalate fallback (#423): bypasses dispatch_ai and runs directly as the
+  // configured execution role (default `dev`) when no `pull_request` QA team gate is needed.
+  const hasScriptFallback = Boolean(
+    typeof input.source_rule_id === 'string' && input.source_rule_id.trim()
+    && input.script_fallback_context && typeof input.script_fallback_context === 'object',
+  );
+  const directFallbackRole = hasScriptFallback && !hasPrWrite && typeof input.direct_executor_role === 'string' && input.direct_executor_role.trim()
+    ? input.direct_executor_role.trim()
+    : null;
+  const ownRole = nonDelegatingSelfRole ? String(origin!.executor_role) : directFallbackRole;
   const suggestedRole = !ownRole
     ? (typeof input.suggested_role === 'string' && input.suggested_role && input.suggested_role !== 'manager'
         ? input.suggested_role
@@ -2076,13 +2086,15 @@ export async function runRequest(
         const offeredNow = (name: string) =>
           name === 'submit_report'
             ? true
-            : name === milestoneToolName
-              ? progressNow
-              : name === 'github_write'
-                ? effective().includes('github') || effective().includes('pull_request') || effective().includes('review')
-                : toolGrant(name)
-                  ? effective().includes(toolGrant(name)!)
-                  : undefined;
+            : name === 'automation_script_assist'
+              ? hasScriptFallback
+              : name === milestoneToolName
+                ? progressNow
+                : name === 'github_write'
+                  ? effective().includes('github') || effective().includes('pull_request') || effective().includes('review')
+                  : toolGrant(name)
+                    ? effective().includes(toolGrant(name)!)
+                    : undefined;
         const validateReport = (value: any) => {
           if (!value || typeof value.summary !== 'string' || !value.summary.trim() || !Array.isArray(value.artifacts)) {
             return stop('agent_output_invalid', 'retry_wait', '提交需要结构化结果及 artifact 引用。');
@@ -2155,6 +2167,7 @@ export async function runRequest(
             ...(repoSkillIndex.length ? { skills: repoSkillIndex } : {}),
             ...(input.manager ? { manager: input.manager } : {}),
             ...(input.trigger ? { trigger: input.trigger } : {}),
+            ...(hasScriptFallback ? { script_fallback_context: input.script_fallback_context } : {}),
             ...(input.comment ? { trigger_comment: input.comment } : {}),
             ...(input.merged_updates?.length ? { merged_updates: input.merged_updates } : {}),
             ...(subscriptionCtx ? { event_subscriptions: subscriptionCtx } : {}),
@@ -2209,6 +2222,7 @@ export async function runRequest(
             read,
             command,
             ...deliveryTools,
+            ...(hasScriptFallback ? [automationScriptAssistTool] : []),
             ...versionTools,
             ...(readScopes().length ? readTools : []),
             ...(scheduledIssueWrite(task) === 'allow' || (scheduledIssueWrite(task) !== 'deny' && legacyGithubWrite) ? withMergePolicy([githubWriteTool], mergePolicyNow) : []),
@@ -2322,6 +2336,17 @@ export async function runRequest(
               if (name === 'fetch_github_media') return explorer.execute(name, args);
               const connected = await explorer.execute('github_read_token', {});
               return connected.error ? connected : explorer.execute(name, args);
+            }
+            if (name === 'automation_script_assist') {
+              const out = await executeAutomationScriptAssist({
+                store,
+                task,
+                args,
+                githubUrl,
+                boards: hooks?.boards,
+              });
+              await records.history(task.id, 'execution_evidence', { execution, name, version: null, arguments: redactor.clean(args), result: redactor.clean(out) }, spaces.runId);
+              return out;
             }
             if (name === milestoneToolName) {
               const out = await reportMilestone(store, String(task.id), args);

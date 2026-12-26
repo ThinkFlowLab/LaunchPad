@@ -21,6 +21,13 @@ import { CARETAKING_ADAPTER_ID } from '../caretaking/dispatch.js';
 import { getActiveCaretakingRun } from '../caretaking/storage.js';
 import { enqueueEventTask, eventTaskActive } from '../tasks/event-adapters.js';
 import { ceilingTitles, covers, projectCeiling, writeLevel, type Ceiling } from '../projects/ceiling.js';
+import {
+  grantTierToCeiling,
+  isGithubWriteGrantTier,
+  resolveDispatchTaskTypePermissions,
+  type DispatchTaskType,
+  type GithubWriteGrantTier,
+} from '../projects/permission-grant.js';
 import { projectRefusal, setGrant, sourceRefusal } from '../tasks/grants.js';
 import { normalizeTaskTarget, type NormalizedTaskTarget } from '../tasks/commands.js';
 import { currentRoleConfiguration, liveRoleConfiguration, type RoleConfiguration } from '../roles/definition.js';
@@ -133,6 +140,8 @@ export interface Decision {
   option_ids: string[];
   role?: string | null;
   suggested_role?: string | null;
+  task_type?: DispatchTaskType | null;
+  github_write_tier?: GithubWriteGrantTier | null;
   writes?: string[] | null;
   target?: NormalizedTaskTarget | null;
   reason: string;
@@ -720,13 +729,14 @@ export async function findActiveObjectDevelopment(
   return active ? { id: String(active.task.id), status: String(active.task.status), code: active.code } : null;
 }
 
-/** Checks whether creating a generic `task.request` with `(role, writes, target)` is currently allowed by ceiling & object state. */
+/** Checks whether creating a generic `task.request` with `(role, writes, target, githubWriteTierOverride)` is currently allowed by ceiling & object state. */
 export async function genericRefusal(
   store: Store,
   context: DispatchContext,
   role: string | null | undefined,
   writes: string[],
   target: NormalizedTaskTarget | null | undefined,
+  githubWriteTierOverride?: GithubWriteGrantTier | null,
 ): Promise<Refusal | null> {
   const repo = String(context.event.repository_id);
   const policy = context.configuration?.policy ?? await readPolicy(store, repo);
@@ -747,6 +757,24 @@ export async function genericRefusal(
   for (const write of writes) {
     const refused = sourceRefusal([managerTier], write);
     if (refused) return { work: write, code: 'task_external_write_forbidden', reason: `Manager 角色的 GitHub 写入档位是「${ceilingTitles[managerTier]}」，授予 ${write} 需要「${ceilingTitles[writeLevel(write)]}」。` };
+  }
+  if (githubWriteTierOverride && githubWriteTierOverride !== 'none') {
+    const needed = grantTierToCeiling(githubWriteTierOverride);
+    const ceiling = projectCeiling(store, repo, policy);
+    if (!covers(ceiling, needed)) {
+      return {
+        work: 'github',
+        code: 'capability_ceiling',
+        reason: `项目当前权限上限为「${ceilingTitles[ceiling]}」（${ceiling}），授予 GitHub 写档位「${ceilingTitles[needed]}」（${githubWriteTierOverride}）超限。`,
+      };
+    }
+    if (!covers(managerTier, needed)) {
+      return {
+        work: 'github',
+        code: 'task_external_write_forbidden',
+        reason: `Manager 角色的 GitHub 写入档位是「${ceilingTitles[managerTier]}」（${managerTier}），授予「${ceilingTitles[needed]}」（${githubWriteTierOverride}）超限。`,
+      };
+    }
   }
   if (role) {
     const targetRole = configured.roles.find(r => r.role_id === role && r.enabled);
@@ -1057,6 +1085,28 @@ export async function checkDecision(store: Store, context: DispatchContext, valu
     target = defaultEventTarget(context);
   }
 
+  let taskType: DispatchTaskType | null = null;
+  let resolvedGithubWriteTier: GithubWriteGrantTier | null = null;
+  if (value.task_type !== undefined && value.task_type !== null) {
+    const mapped = resolveDispatchTaskTypePermissions({
+      task_type: value.task_type,
+      requested_writes: value.writes !== undefined && value.writes !== null ? writes : null,
+      requested_tier: value.github_write_tier,
+      target_type: target?.type ?? null,
+    });
+    if (!mapped.ok) return failDecision(mapped.code, mapped.message);
+    taskType = mapped.task_type;
+    resolvedGithubWriteTier = mapped.grant.github_write_tier;
+    writes = mapped.writes;
+  } else if (value.github_write_tier !== undefined && value.github_write_tier !== null) {
+    if (!isGithubWriteGrantTier(value.github_write_tier)) {
+      return failDecision('dispatch_writes_invalid', `Invalid github_write_tier ${JSON.stringify(value.github_write_tier)}.`);
+    }
+    resolvedGithubWriteTier = value.github_write_tier;
+    const withoutGithub = (writes ?? []).filter(w => w !== 'github');
+    writes = resolvedGithubWriteTier !== 'none' ? [...withoutGithub, 'github'] : withoutGithub;
+  }
+
   // Developing an Issue requires an explicit brief (goal + criteria)
   const isIssueDev = writes.includes('pull_request') && target?.type === 'issue';
   if (isIssueDev && !brief) {
@@ -1068,6 +1118,8 @@ export async function checkDecision(store: Store, context: DispatchContext, valu
     option_ids: actionsEvent ? [] : ids,
     role,
     ...(suggestedRole ? { suggested_role: suggestedRole } : {}),
+    ...(taskType ? { task_type: taskType } : {}),
+    ...(resolvedGithubWriteTier !== null ? { github_write_tier: resolvedGithubWriteTier } : {}),
     writes,
     target,
     reason: reason.slice(0, 1000),
@@ -1145,6 +1197,8 @@ async function createGenericDispatchedTask(store: Store, event: Row, checked: De
     event_id: event.id,
     reason: checked.reason,
     ...(checked.brief ? { brief: checked.brief } : {}),
+    ...(checked.task_type ? { task_type: checked.task_type } : {}),
+    ...(checked.github_write_tier ? { github_write_tier: checked.github_write_tier } : {}),
     ...(writes.length ? { writes } : {}),
   };
 
@@ -1176,6 +1230,8 @@ async function createGenericDispatchedTask(store: Store, event: Row, checked: De
     contract,
     manager,
     ...(target ? { target } : {}),
+    ...(checked.task_type ? { task_type: checked.task_type } : {}),
+    ...(checked.github_write_tier ? { github_write_tier: checked.github_write_tier } : {}),
     ...(checked.suggested_role ? { suggested_role: checked.suggested_role } : {}),
     ...(executor ? { executor_role: executor } : {}),
     ...(revisionRequests?.length
@@ -1205,7 +1261,14 @@ async function createGenericDispatchedTask(store: Store, event: Row, checked: De
     const records = new TaskRecords(store);
     await records.contract(id, contract as any);
     await updateTask(store, id, { input: await storedInput(store, { ...savedInputWithPacing, contract: (await records.get(id)).contract }, repo) });
-    await setGrant(store, { id, repository_id: repo }, writes, 'role:manager', null);
+    await setGrant(
+      store,
+      { id, repository_id: repo },
+      writes,
+      'role:manager',
+      null,
+      checked.github_write_tier !== undefined ? { githubWriteTier: checked.github_write_tier } : undefined,
+    );
     await captureTaskConfiguration(store, id);
     await log(store, id, { type: 'queued', repository_id: repo, detail: `排队中，等待仓库 ${repo} 的虚拟电脑空闲…` });
     if (reviewSchedule?.reason && reviewSchedule.nextRunAt > 0) {
@@ -1504,7 +1567,7 @@ export async function applyDecision(store: Store, event: Row, decision: Decision
         } else {
           // Generic `task.request` creation (#1122)
           const writes = checked.writes ?? [];
-          const refused = await genericRefusal(store, context, checked.role, writes, checked.target);
+          const refused = await genericRefusal(store, context, checked.role, writes, checked.target, checked.github_write_tier);
           if (refused) {
             refuse(refused);
             declined.push(checked.role ?? 'task.request');

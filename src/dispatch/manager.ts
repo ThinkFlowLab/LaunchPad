@@ -11,6 +11,7 @@ import { composeRoleSkillFiles, extractRepositorySkillFiles, resolveSkillBundleF
 import { materializeSkillSet, NATIVE_SKILL_HARNESSES, projectSkillMountReady, projectSkillScope, resolveSkillStoreRoot } from '../roles/skill-store.js';
 import { harnessAccess } from '../harness/access.js';
 import { covers, currentCeiling, withinCeiling, type Ceiling } from '../projects/ceiling.js';
+import { DISPATCH_TASK_TYPES, GITHUB_WRITE_GRANT_TIERS } from '../projects/permission-grant.js';
 import { githubReadScopes, githubWriteTier, permitsTool } from '../roles/permissions.js';
 import type { Row, Store } from '../storage/database.js';
 import { dispatchScope } from '../storage/trajectories.js';
@@ -62,13 +63,23 @@ const reason = { type: 'string', description: 'Why, in one or two sentences of S
 const decisionTools = [
   fn(
     'create_task',
-    'Create a unified generic task (task.request) handled in Task Manager team mode for this event. Every task runs under the Task Manager team, which completes simple tasks (Q&A, routine reviews, triage replies, simple diagnostics, transient CI reruns, tiny docs/copy edits) directly without forced delegation and delegates complex or substantial code-changing work to dev, reviewer, test, or ux before independent QA. On an open bot PR, prefer continue_task on its resumable task in work.continue instead of creating a duplicate task. Grant only the writes needed ("review" for post_review, "pull_request" for push_bot_branch + scoped bot-PR github_write, "github" for full github_write, "actions_rerun" for rerun_failed_run, or [] for a read-only/test report), and optionally pass target ({type:"issue"|"pr"|"branch"|"commit", number?, ref?}; defaults to this event\'s object). For domain events (release observation/notes and scheduled checks), pass work with the domain option id. When the control plane refuses a creation (capability ceiling, active or resumable PR task, or missing basis), nothing is created and the refusal comes back so you can reply or continue_task instead.',
+    'Create a unified generic task (task.request) handled in Task Manager team mode for this event. Every task runs under the Task Manager team, which completes simple tasks (Q&A, routine reviews, triage replies, simple diagnostics, transient CI reruns, tiny docs/copy edits) directly without forced delegation and delegates complex or substantial code-changing work to dev, reviewer, test, or ux before independent QA. On an open bot PR, prefer continue_task on its resumable task in work.continue instead of creating a duplicate task. Prefer passing task_type (research, test, review, triage, issue_ops, develop, merge) so the control plane automatically maps the minimum default GitHub permissions (writes and github_write_tier may keep or narrow within the class, never escalate across classes). You may also grant only the writes needed ("review" for post_review, "pull_request" for push_bot_branch + scoped bot-PR github_write, "github" for github_write, "actions_rerun" for rerun_failed_run, or [] for a read-only/test report), and optionally pass target ({type:"issue"|"pr"|"branch"|"commit", number?, ref?}; defaults to this event\'s object). For domain events (release observation/notes and scheduled checks), pass work with the domain option id. When the control plane refuses a creation (capability ceiling, active or resumable PR task, or missing basis), nothing is created and the refusal comes back so you can reply or continue_task instead.',
     {
+      task_type: {
+        type: 'string',
+        enum: [...DISPATCH_TASK_TYPES],
+        description: 'Standard task classification mapping to minimum default GitHub permissions: research (read-only), test (read-only), review (comment+review), triage/issue_ops (issue), develop (issue+pull_request), merge (merge). Cross-class escalation is refused.',
+      },
+      github_write_tier: {
+        type: 'string',
+        enum: [...GITHUB_WRITE_GRANT_TIERS],
+        description: 'Optional explicit GitHub write tier cap (none | comment | issue | develop | merge). Must stay within the task_type class cap, Manager role tier, and project capability_ceiling.',
+      },
       role: { type: 'string', description: 'Optional advisory role hint (e.g. reviewer, test, dev); every task runs in Task Manager team mode and may be omitted.' },
       writes: {
         type: 'array',
         items: { type: 'string' },
-        description: 'Writes granted to the task: pull_request, review, github, actions_rerun. Omit for role defaults or read-only report.',
+        description: 'Writes granted to the task: pull_request, review, github, actions_rerun. Omit to use task_type minimum defaults or read-only report.',
       },
       target: {
         type: 'object',
@@ -220,6 +231,8 @@ function toDecision(name: string | null, args: any): any {
     return {
       decision: 'create',
       option_ids: Array.isArray(args.work) ? args.work : typeof args.work === 'string' ? [args.work] : [],
+      ...(args.task_type !== undefined ? { task_type: args.task_type } : {}),
+      ...(args.github_write_tier !== undefined ? { github_write_tier: args.github_write_tier } : {}),
       ...(args.role !== undefined ? { role: args.role } : {}),
       ...(args.writes !== undefined ? { writes: args.writes } : {}),
       ...(args.target !== undefined ? { target: args.target } : {}),
@@ -740,7 +753,7 @@ export async function managerDecision(store: Store, context: DispatchContext, gi
       }
       refused = isDomainOption
         ? (await Promise.all(decision.option_ids.map(id => managerRefusal(store, liveContext(), id)))).find(Boolean) ?? null
-        : await genericRefusal(store, liveContext(), decision.role, decision.writes ?? [], decision.target);
+        : await genericRefusal(store, liveContext(), decision.role, decision.writes ?? [], decision.target, decision.github_write_tier);
       if (refused?.task_id && !currentContinuations.some(option => option.task_id === refused!.task_id)) {
         await refreshContinuations();
       }

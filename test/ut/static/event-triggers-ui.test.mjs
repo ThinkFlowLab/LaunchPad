@@ -340,3 +340,172 @@ test('event triggers UI supports filter_script editor, Schema viewer, 7-day four
   assert.match(submitted.args.filter_script, /function filter\(event, helpers\)/);
   assert.equal(submitted.args.max_script_error_escalations_per_day, 4);
 });
+
+test('event triggers UI supports status/check_run, action_mode script, explicit permission display, SDK viewer, and one-click script rollback', async () => {
+  let fetchedSdkUrl = '';
+  const page = loadConsole(['static/app.js', 'static/views.js', 'static/project.js', 'static/schedules.js', 'static/event-triggers.js'], (method, path) => {
+    if (method === 'GET' && path === '/api/repositories/101/board/task-data-rules') return [200, { rules: [] }];
+    if (method === 'GET' && path.startsWith('/api/events/automation-script-sdk')) {
+      fetchedSdkUrl = path;
+      return [200, {
+        sdk_version: '1',
+        signature: 'async function run(event, ctx)',
+        limits: { max_script_bytes: 32768, max_reads: 20, max_writes: 5 },
+        methods: [{ name: 'ctx.github.write', signature: 'await ctx.github.write({ method, path, body?, key })', description: '受控 GitHub 写操作' }],
+        forbidden_apis: ['fetch', 'process', 'setTimeout'],
+        templates: [{
+          id: 'pr_gate_auto_merge',
+          title: 'PR 门禁绿灯锁 SHA 自动合入',
+          code: 'async function run(event, ctx) { return { outcome: "done", summary: "merged" }; }',
+        }],
+      }];
+    }
+    return [200, {}];
+  });
+  page.run(`(() => {
+    const panel = element('div', '');
+    $('project-page').replaceChildren(panel);
+    confirmDialog = async () => true;
+    lastCommand = null;
+    renderEventTriggerEditor(panel, {
+      project: '101',
+      read: async (op, args) => {
+        if (op === 'list_event_triggers') {
+          return {
+            revision: 'rev-5',
+            preflight: {
+              account_type: 'github_app',
+              workflow_run_webhook_ok: true,
+              workflow_job_webhook_ok: true,
+              status_webhook_ok: false,
+              check_run_webhook_ok: true,
+              warnings: [{ code: 'status_webhook_missing', event: 'status', message: '当前 GitHub App 未订阅 status Webhook 事件。' }],
+            },
+            triggers: [{
+              id: 'et_auto_merge',
+              name: 'Gate Merge Script',
+              state: 'active',
+              revision: 3,
+              script_revision: 2,
+              permission_display: {
+                github_write_tier: 'merge',
+                github_write_tier_title: '自动合并',
+                effective_github_write_tier: 'merge',
+                effective_github_write_tier_title: '自动合并',
+                capabilities: [],
+                capability_titles: [],
+                constraints: ['项目权限上限：自动合并 (merge)'],
+                summary_zh: 'GitHub 写档位：自动合并 (merge)；专项能力：无；约束：项目权限上限：自动合并 (merge)',
+              },
+              spec: {
+                name: 'Gate Merge Script',
+                event: 'status',
+                action_mode: 'script',
+                filters: { context: 'Gate / Merge', states: ['success'] },
+                permissions: { github_write_tier: 'merge', capabilities: [] },
+                guardrails: { exclude_bot_dispatched: true, cooldown_ms: 0, max_runs_per_day: 50 },
+                script: {
+                  code: 'async function run(event, ctx) { return { outcome: "done", summary: "ok" }; }',
+                  self_heal_mode: 'auto_apply',
+                  max_auto_heals_per_day: 3,
+                  fallback_role: 'dev',
+                },
+              },
+              latest_run: { status: 'script_done', reason: 'merged PR #7', created_at: '2026-12-26T08:00:00Z' },
+            }],
+          };
+        }
+        if (op === 'list_event_trigger_script_revisions') {
+          return {
+            revisions: [
+              { id: 'asr_2', script_revision: 2, status: 'applied', source_kind: 'auto_heal', summary: 'Fix null PR guard', created_at: '2026-12-26T07:00:00Z', script_code: 'async function run() { return { outcome: "done", summary: "v2" }; }' },
+              { id: 'asr_1', script_revision: 1, status: 'applied', source_kind: 'manual', summary: 'Initial script', created_at: '2026-12-25T07:00:00Z', script_code: 'async function run() { return { outcome: "done", summary: "v1" }; }' },
+            ],
+          };
+        }
+        if (op === 'preview_event_trigger_script') {
+          return {
+            action_mode: 'script',
+            window_days: 7,
+            scanned_events: 1,
+            structured_matched: 1,
+            script_evaluated: 1,
+            action_script_counts: { done: 1, skip: 0, escalate: 0, error: 0 },
+            samples: [{
+              event_type: 'status',
+              dedup_key: 'status:1',
+              title: 'Gate / Merge success',
+              script_outcome: 'done',
+              script_summary: 'merged PR #7',
+              planned_writes: [{ kind: 'github.write', method: 'PUT', path: '/pulls/7/merge', key: 'merge:7:abc', allowed: true }],
+            }],
+          };
+        }
+        return {
+          revision: 'rev-5',
+          runs: [
+            { id: 'r_done', event_type: 'status', status: 'script_done', reason: 'merged PR #7', created_at: '2026-12-26T08:00:00Z' },
+            { id: 'r_fb', event_type: 'status', status: 'script_failed_fallback', task_id: 'task-fb-99', reason: 'TypeError', script_error_line: 3, created_at: '2026-12-26T07:50:00Z' },
+          ],
+        };
+      },
+      command: async (op, args) => { lastCommand = { op, args }; },
+      busy: () => false,
+      invalidate: () => false,
+      active: () => true,
+    });
+  })()`);
+  await settle();
+  await settle();
+
+  const initialTxt = textOf(page.run(`$('project-page')`));
+  assert.match(initialTxt, /未订阅 status Webhook/);
+  assert.match(initialTxt, /自动合并 \(merge\)/);
+  assert.match(initialTxt, /确定性脚本/);
+  assert.match(initialTxt, /脚本已完成/);
+  assert.match(initialTxt, /脚本失败兜底任务/);
+
+  // Open script revisions drawer and click one-click rollback to v1!
+  page.run(`(() => {
+    const host = $('project-page');
+    const all = (el, out = []) => { out.push(el); for (const c of el.children || []) all(c, out); return out; };
+    all(host).find(e => e.tagName === 'BUTTON' && e.textContent === '脚本版本').click();
+  })()`);
+  await settle();
+  await settle();
+  const revTxt = textOf(page.run(`$('project-page')`));
+  assert.match(revTxt, /v2/);
+  assert.match(revTxt, /Fix null PR guard/);
+
+  page.run(`(() => {
+    const host = $('project-page');
+    const all = (el, out = []) => { out.push(el); for (const c of el.children || []) all(c, out); return out; };
+    all(host).find(e => e.getAttribute && e.getAttribute('data-testid') === 'rollback-script-v1').click();
+  })()`);
+  await settle();
+  await settle();
+  const rollbackCmd = JSON.parse(JSON.stringify(page.run('lastCommand')));
+  assert.equal(rollbackCmd.op, 'event_trigger.rollback_script');
+  assert.equal(rollbackCmd.args.id, 'et_auto_merge');
+  assert.equal(rollbackCmd.args.target_script_revision, 1);
+
+  // Open edit form, expand SDK viewer, check explicit permission preview banner, and dry-run action script!
+  page.run(`(() => {
+    const host = $('project-page');
+    const all = (el, out = []) => { out.push(el); for (const c of el.children || []) all(c, out); return out; };
+    all(host).find(e => e.tagName === 'BUTTON' && e.textContent === '编辑').click();
+    const nodes = all(host);
+    const sdkFold = nodes.find(e => e.getAttribute && e.getAttribute('data-testid') === 'event-trigger-sdk-viewer');
+    sdkFold.open = true;
+    for (const fn of sdkFold.listeners?.toggle || []) fn({ type: 'toggle' });
+    const dryBtn = nodes.find(e => e.getAttribute && e.getAttribute('data-testid') === 'event-trigger-action-dry-run-btn');
+    dryBtn.onclick();
+  })()`);
+  await settle();
+  await settle();
+  assert.match(fetchedSdkUrl, /^\/api\/events\/automation-script-sdk/);
+  const formTxt = textOf(page.run(`$('project-page')`));
+  assert.match(formTxt, /ctx\.github\.write/);
+  assert.match(formTxt, /PUT \/pulls\/7\/merge/);
+  assert.match(formTxt, /完整权限清单/);
+});

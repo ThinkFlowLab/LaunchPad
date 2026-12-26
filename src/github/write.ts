@@ -59,8 +59,19 @@ export const writeMethods = ['POST', 'PATCH', 'PUT', 'DELETE'] as const;
 export interface WriteCheck { resource: WriteResource; operation?: WriteOperation; needed: WriteTier; method: string; path: string }
 /** Who asked for a write: kept in the ledger and the audit. */
 // principal_id: the person who asked (management assistant); grantor_id: the person whose authority a group binding uses.
-export interface WriteActor { kind: 'task' | 'manager' | 'service' | 'management'; role?: string | null; task_id?: string | null; event_id?: string | null;
-  service_role_id?: string | null; conversation_id?: string | null; source_message?: string | null; principal_id?: string | null; grantor_id?: string | null }
+export interface WriteActor {
+  kind: 'task' | 'manager' | 'service' | 'management' | 'script';
+  role?: string | null;
+  task_id?: string | null;
+  event_id?: string | null;
+  trigger_id?: string | null;
+  script_revision?: number | null;
+  service_role_id?: string | null;
+  conversation_id?: string | null;
+  source_message?: string | null;
+  principal_id?: string | null;
+  grantor_id?: string | null;
+}
 export interface WriteContext {
   store: Store; repository: Row; redactor: Redactor; guard: () => Promise<void>; apiUrl?: string;
   /** Keys are unique within a scope: a task, a dispatched event, a group or management turn. */
@@ -244,7 +255,7 @@ export const scopedGithubWriteTool = fn('github_write', writeDescription('of the
   { repository: { type: 'string', description: 'Repository full name (owner/name).' }, ...properties, media: assistantCommentMediaSchema }, ['repository', 'method', 'path', 'key']);
 
 /** A repository-relative REST path without a query, traversal or encoded separators; null when it is not one. */
-function writePath(path: unknown): string | null {
+export function writePath(path: unknown): string | null {
   if (typeof path !== 'string' || path.length > 1024 || !path.startsWith('/') || path.startsWith('//') || /[?#\\\s\u0000-\u001f]/.test(path)) return null;
   try {
     if (new URL(path, 'https://repository.invalid').pathname !== path) return null;
@@ -261,7 +272,7 @@ function writePath(path: unknown): string | null {
   return path;
 }
 /** A path writePath accepted, with each segment decoded the way GitHub reads it. */
-const decodedPath = (path: string) => path.split('/').map(part => {
+export const decodedPath = (path: string) => path.split('/').map(part => {
   for (let next = decodeURIComponent(part); next !== part; next = decodeURIComponent(part)) part = next;
   return part;
 }).join('/');
@@ -787,7 +798,9 @@ async function verifyMergeRequest(context: WriteContext, reader: GitHub, number:
   return { source: typeof item.html_url === 'string' && /^https:\/\//.test(item.html_url) ? item.html_url : text };
 }
 const auditActor = (actor: WriteActor) => actor.principal_id ? String(actor.principal_id)
-  : actor.service_role_id ? 'service:' + actor.service_role_id : 'role:' + (actor.role ?? actor.kind);
+  : actor.service_role_id ? 'service:' + actor.service_role_id
+  : actor.kind === 'script' ? 'script:' + (actor.trigger_id ?? 'automation')
+  : 'role:' + (actor.role ?? actor.kind);
 
 /** Positive evidence of this operation. Absence, including an incomplete list, never frees the key. */
 async function findWriteMarker(reader: GitHub, method: string, path: string, marker: string): Promise<any> {

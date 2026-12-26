@@ -2,15 +2,28 @@ import { bool, obj, str } from '../management/catalog-base.js';
 import { BOARD_DATA_LIMITS } from '../public-board/data.js';
 import { EVENT_FILTER_LIMITS } from '../events/types.js';
 import {
+  GITHUB_GRANT_CAPABILITIES,
+  GITHUB_WRITE_GRANT_TIERS,
+} from '../projects/permission-grant.js';
+import {
+  AUTOMATION_SCRIPT_SELF_HEAL_MODES,
+  EVENT_TRIGGER_ACTION_MODES,
   EVENT_TRIGGER_ALLOWED_WRITES,
   EVENT_TRIGGER_BOARD_DATA_SOURCES,
   EVENT_TRIGGER_CONCLUSIONS,
   EVENT_TRIGGER_LIMITS,
   EVENT_TRIGGER_OVERLAP_POLICIES,
+  EVENT_TRIGGER_STATUS_STATES,
   EVENT_TRIGGER_TARGET_MODES,
   EVENT_TRIGGER_TYPES,
   WORKFLOW_DISPATCH_LIMITS,
 } from './types.js';
+
+const workflowDispatchPolicySchema = obj({
+  allowed_workflows: { type: 'array', minItems: 1, maxItems: WORKFLOW_DISPATCH_LIMITS.max_allowed_workflows, items: { ...str, maxLength: 180 } },
+  allowed_refs: { type: 'array', maxItems: WORKFLOW_DISPATCH_LIMITS.max_allowed_refs, items: { ...str, maxLength: WORKFLOW_DISPATCH_LIMITS.max_ref_length } },
+  max_dispatches: { type: 'integer', minimum: 1, maximum: WORKFLOW_DISPATCH_LIMITS.max_dispatches_cap },
+}, ['allowed_workflows']);
 
 export const eventTriggerCommands = {
   'event_trigger.save': {
@@ -21,6 +34,24 @@ export const eventTriggerCommands = {
       name: { ...str, maxLength: EVENT_TRIGGER_LIMITS.max_name_length },
       enabled: bool,
       event: { type: 'string', enum: [...EVENT_TRIGGER_TYPES] },
+      action_mode: {
+        type: 'string',
+        enum: [...EVENT_TRIGGER_ACTION_MODES],
+        description: '规则执行出口：task（默认，确定性建任务）、script（QuickJS 确定性脚本，失败或主动 escalate 时直转 dev 任务兜底）、dispatch_ai（进入对象 Manager AI 事件分派）、ignore（静默忽略）。',
+      },
+      permissions: obj({
+        github_write_tier: {
+          type: 'string',
+          enum: [...GITHUB_WRITE_GRANT_TIERS],
+          description: '统一 GitHub 写档位：none（只读）、comment（可评论）、issue（可提 Issue/标签）、develop（可开 PR/管理分支）、merge（可合并/直写）。运行期严格按 min(项目 capability_ceiling, 规则 github_write_tier) 封顶，保存时须 <= 操作人/群绑定的自身档位与项目上限。',
+        },
+        capabilities: {
+          type: 'array',
+          maxItems: GITHUB_GRANT_CAPABILITIES.length,
+          items: { type: 'string', enum: [...GITHUB_GRANT_CAPABILITIES] },
+          description: '专项能力数组：review、pull_request（仅 task 模式）、actions_rerun、workflow_dispatch、board_data。',
+        },
+      }),
       actor_id: { ...str, maxLength: 120 },
       owner_id: { ...str, maxLength: 120 },
       maintainer_id: { ...str, maxLength: 120 },
@@ -28,6 +59,10 @@ export const eventTriggerCommands = {
         action: { type: 'string', enum: ['completed'] },
         workflow: { type: 'string', maxLength: EVENT_TRIGGER_LIMITS.max_workflow_length },
         job_name: { type: 'string', maxLength: EVENT_TRIGGER_LIMITS.max_job_name_length },
+        context: { type: 'string', maxLength: EVENT_TRIGGER_LIMITS.max_context_length, description: 'status 事件 Commit Status context 精确或 glob 匹配（如 "Gate / Merge"）。' },
+        state: { type: 'string', enum: [...EVENT_TRIGGER_STATUS_STATES], description: 'status 事件单个目标状态（pending|success|failure|error）。' },
+        states: { type: 'array', maxItems: EVENT_TRIGGER_STATUS_STATES.length, items: { type: 'string', enum: [...EVENT_TRIGGER_STATUS_STATES] } },
+        check_name: { type: 'string', maxLength: EVENT_TRIGGER_LIMITS.max_check_name_length, description: 'check_run completed 事件检查名称精确或 glob 匹配。' },
         branch: { type: 'string', maxLength: EVENT_TRIGGER_LIMITS.max_branch_length },
         conclusions: { type: 'array', maxItems: EVENT_TRIGGER_CONCLUSIONS.length, items: { type: 'string', enum: [...EVENT_TRIGGER_CONCLUSIONS] } },
         trigger_events: { type: 'array', maxItems: 16, items: { ...str, maxLength: 64 } },
@@ -58,27 +93,53 @@ export const eventTriggerCommands = {
       task: obj({
         instruction: { ...str, maxLength: EVENT_TRIGGER_LIMITS.max_instruction_length },
         summary_template: { type: 'string', maxLength: EVENT_TRIGGER_LIMITS.max_summary_length },
-        target_mode: { type: 'string', enum: [...EVENT_TRIGGER_TARGET_MODES], description: '任务目标模式：branch（默认，按分支检出）或 pull_request（从 workflow_run/workflow_job 透传关联 PR 与 head_sha，配 writes:["review"] 时直接按正式 PR 检视执行；无关联 PR 的运行记为 skipped_no_pr）。' },
+        target_mode: { type: 'string', enum: [...EVENT_TRIGGER_TARGET_MODES], description: '任务目标模式：branch（默认，按分支检出）或 pull_request（从 workflow_run/workflow_job/check_run 透传关联 PR 与 head_sha，配 writes:["review"] 时直接按正式 PR 检视执行；无关联 PR 的运行记为 skipped_no_pr）。' },
         target_branch: { type: 'string', maxLength: EVENT_TRIGGER_LIMITS.max_branch_length },
         writes: { type: 'array', maxItems: EVENT_TRIGGER_ALLOWED_WRITES.length, items: { type: 'string', enum: [...EVENT_TRIGGER_ALLOWED_WRITES] } },
-        workflow_dispatch_policy: obj({
-          allowed_workflows: { type: 'array', minItems: 1, maxItems: WORKFLOW_DISPATCH_LIMITS.max_allowed_workflows, items: { ...str, maxLength: 180 } },
-          allowed_refs: { type: 'array', maxItems: WORKFLOW_DISPATCH_LIMITS.max_allowed_refs, items: { ...str, maxLength: WORKFLOW_DISPATCH_LIMITS.max_ref_length } },
-          max_dispatches: { type: 'integer', minimum: 1, maximum: WORKFLOW_DISPATCH_LIMITS.max_dispatches_cap },
-        }, ['allowed_workflows']),
+        workflow_dispatch_policy: workflowDispatchPolicySchema,
         board_data_rule_ids: { type: 'array', minItems: 1, maxItems: 20, items: { ...str, maxLength: 80 } },
         file_issues: bool,
         executor_role: { anyOf: [{ ...str, maxLength: 64 }, { type: 'null' }] },
       }, ['instruction']),
+      script: obj({
+        code: { ...str, maxLength: 32 * 1024, description: 'Deterministic automation script source (<= 32 KiB) defining async function run(event, ctx). Read describe_automation_script_sdk before writing.' },
+        fallback_role: { ...str, maxLength: 64, description: 'Optional execution role for script failure/escalate fallback task (default: dev).' },
+        self_heal_mode: { type: 'string', enum: [...AUTOMATION_SCRIPT_SELF_HEAL_MODES], description: '脚本自愈模式：auto_apply（默认，通过门禁后自动写入新版本并支持一键回滚）、propose_only（仅留存候选修订）、disabled（禁止自愈改写）。' },
+        max_auto_heals_per_day: { type: 'integer', minimum: 1, maximum: EVENT_TRIGGER_LIMITS.max_script_auto_heals_per_day },
+        updated_summary: { anyOf: [{ type: 'string', maxLength: EVENT_TRIGGER_LIMITS.max_script_summary_length }, { type: 'null' }] },
+        workflow_dispatch_policy: workflowDispatchPolicySchema,
+        board_data_rule_ids: { type: 'array', minItems: 1, maxItems: 20, items: { ...str, maxLength: 80 } },
+      }, ['code']),
+      dispatch_ai: obj({
+        instruction: { type: 'string', maxLength: EVENT_TRIGGER_LIMITS.max_dispatch_instruction_length },
+      }),
     }),
-    description: '创建（省略 id）或按 revision 更新项目级事件触发 AI 任务规则（支持 workflow_run、workflow_job 完成与 board_data.uploaded；内置防自递归、幂等去重、冷却、每日预算、受控 workflow_dispatch 白名单、受窄 board_data 写入绑定，以及返回 GitHub App Webhook 订阅前置体检 preflight.warnings）。',
+    description: '创建（省略 id）或按 revision 更新项目级事件触发规则（支持 workflow_run、workflow_job、status、check_run、board_data.uploaded；支持 task/script/dispatch_ai/ignore 四种出口与统一 GithubPermissionGrant 双重封顶权限模型；内置防自递归、幂等去重、冷却、每日预算、受控 workflow_dispatch 白名单、受窄 board_data 写入绑定，并返回完整权限清单与 GitHub App Webhook 订阅前置体检 preflight.warnings）。',
   },
   ...Object.fromEntries(['pause', 'resume', 'delete'].map(action => [
     'event_trigger.' + action,
     {
       capability: 'schedules.manage',
       arguments: obj({ id: { ...str, maxLength: 80 }, revision: { type: 'integer', minimum: 1 } }, ['id']),
-      description: '显式' + action + '项目事件触发 AI 任务规则。',
+      description: '显式' + action + '项目事件触发规则。',
     },
   ])),
+  'event_trigger.rollback_script': {
+    capability: 'schedules.manage',
+    arguments: obj({
+      id: { ...str, maxLength: 80, description: '事件触发规则 ID。' },
+      target_script_revision: { type: 'integer', minimum: 1, description: '要一键回滚到的历史脚本版本号（automation_script_revisions.script_revision）。' },
+      reason: { type: 'string', maxLength: 500 },
+    }, ['id', 'target_script_revision']),
+    description: '将 action_mode=script 的确定性脚本一键回滚到指定历史脚本版本，生成新的 rollback 修订版本并记录审计日志（绝不修改规则权限或护栏）。',
+  },
+  'event_trigger.apply_script_proposal': {
+    capability: 'schedules.manage',
+    arguments: obj({
+      id: { ...str, maxLength: 80, description: '事件触发规则 ID。' },
+      revision_id: { ...str, maxLength: 80, description: 'propose_only 留存的候选脚本修订记录 ID。' },
+      reason: { type: 'string', maxLength: 500 },
+    }, ['id', 'revision_id']),
+    description: '审批并应用一条 propose_only 模式留存的确定性脚本候选修订，生成新的生效版本并记录审计日志（仅替换脚本代码，绝不修改权限或护栏）。',
+  },
 };

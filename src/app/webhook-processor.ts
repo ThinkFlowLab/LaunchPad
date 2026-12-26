@@ -5,6 +5,7 @@ import { scheduleBotPrBranchCleanup } from '../review/bot-pr-branch-cleanup.js';
 import { DeliveryBodyError, transientBodyError } from '../storage/webhook-bodies.js';
 import { safeShutdown } from '../maintenance/safe-shutdown.js';
 import type { Queryable } from '../db/database.js';
+import type { PublicBoards } from '../public-board/service.js';
 import { processWebhookDelivery } from './webhook-delivery.js';
 
 export { processWebhookDelivery };
@@ -35,6 +36,7 @@ export interface WebhookInboxRow {
 
 export interface WebhookProcessorOptions {
   githubUrl?: string;
+  boards?: PublicBoards;
   engine?: { botPrWake?: { scheduleBranchCleanup(repositoryId: string, prNumber: number): unknown } };
   actionsScheduleGuard?: { wake(): void };
   personalDelegates?: { wake(): void; cancelRun(runId: string): void };
@@ -634,6 +636,7 @@ export class WebhookProcessor {
     try {
       const outcome = await processWebhookDelivery(this.store, item, {
         githubUrl: this.options.githubUrl,
+        boards: this.options.boards,
         now: this.now,
         lease: item.lease,
         personalDelegates: this.options.personalDelegates,

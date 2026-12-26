@@ -61,7 +61,11 @@ test('single-source Event JSON Schema registry covers every channel, alert, trig
   const alertDesc = describeEventSchemas({ surface: 'notification_subscription' });
   assert.equal(alertDesc.events.length, PLATFORM_ALERT_EVENT_TYPES.length);
   const triggerDesc = describeEventSchemas({ surface: 'project_trigger' });
-  assert.equal(triggerDesc.events.length, 3);
+  assert.equal(triggerDesc.events.length, 5);
+  assert.deepEqual(
+    triggerDesc.events.map(e => e.event_type).sort(),
+    ['board_data.uploaded', 'check_run.completed', 'status', 'workflow_job.completed', 'workflow_run.completed'],
+  );
   const delegateDesc = describeEventSchemas({ surface: 'personal_delegate' });
   assert.equal(delegateDesc.events.length, ALLOWED_TRIGGER_EVENTS.length);
   const boardDesc = describeEventSchemas({ surface: 'public_board_extension' });
@@ -132,6 +136,50 @@ test('drift-prevention: channel_event_feed items, project trigger facts, and per
         started_at: '2026-12-22T07:55:00Z',
         completed_at: '2026-12-22T08:00:00Z',
         runner_name: 'arm64-1',
+      },
+    }),
+    fromProjectTriggerFacts({
+      project_id: '101',
+      repository: 'acme/app',
+      event_type: 'status',
+      dedup_key: 'status:99001',
+      occurred_at_ms: now,
+      facts: {
+        event: 'status',
+        status_id: 99001,
+        context: 'Gate / Merge',
+        state: 'success',
+        description: 'All gates passed',
+        sha: '0123456789abcdef0123456789abcdef01234567',
+        branch: 'main',
+        branches: ['main', 'feat/demo'],
+        target_url: 'https://ci.example/99001',
+        actor: 'ci-bot',
+        created_at: '2026-12-22T08:00:00Z',
+        updated_at: '2026-12-22T08:00:00Z',
+      },
+    }),
+    fromProjectTriggerFacts({
+      project_id: '101',
+      repository: 'acme/app',
+      event_type: 'check_run',
+      dedup_key: 'check_run:77001',
+      occurred_at_ms: now,
+      facts: {
+        event: 'check_run',
+        action: 'completed',
+        check_run_id: 77001,
+        check_name: 'unit',
+        status: 'completed',
+        conclusion: 'success',
+        branch: 'feat/demo',
+        head_sha: '0123456789abcdef0123456789abcdef01234567',
+        pr_number: 42,
+        pull_requests: [{ number: 42, head_sha: '0123456789abcdef0123456789abcdef01234567', base_ref: 'main' }],
+        html_url: 'https://github.com/acme/app/runs/77001',
+        started_at: '2026-12-22T07:55:00Z',
+        completed_at: '2026-12-22T08:00:00Z',
+        actor: 'github-actions[bot]',
       },
     }),
     fromProjectTriggerFacts({

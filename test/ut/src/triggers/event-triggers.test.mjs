@@ -126,12 +126,20 @@ test('event triggers match workflow_run/workflow_job/board_data.uploaded and enf
     trigger_extensions: [],
   }, 'u-admin');
 
-  // Cannot grant pull_request in an event trigger rule.
+  // pull_request is allowed on deterministic task triggers only when project ceiling covers develop; under 'issue' ceiling it is blocked by capability_ceiling.
+  await assert.rejects(() => saveEventTrigger(store, adminActor, 'repo-1', {
+    name: 'Pull Request Over Ceiling',
+    event: 'workflow_run',
+    actor_id: 'auto',
+    task: { instruction: 'Nope', writes: ['pull_request'] },
+  }), err => err.code === 'capability_ceiling');
+
+  // Unknown write names are rejected with invalid_event_trigger_writes.
   await assert.rejects(() => saveEventTrigger(store, adminActor, 'repo-1', {
     name: 'Bad Trigger',
     event: 'workflow_run',
     actor_id: 'auto',
-    task: { instruction: 'Nope', writes: ['pull_request'] },
+    task: { instruction: 'Nope', writes: ['not_a_valid_write'] },
   }), err => err.code === 'invalid_event_trigger_writes');
 
   const saved = await saveEventTrigger(store, adminActor, 'repo-1', {

@@ -783,11 +783,26 @@ export class AgentApiService {
         );
       }
 
+      case 'automation_script_sdk_describe': {
+        return this.management.query(auth.actor, {
+          operation: 'describe_automation_script_sdk',
+          target: { project_id: 'platform' },
+          arguments: {
+            ...(typeof args.include_templates === 'boolean' ? { include_templates: args.include_templates } : {}),
+          },
+        });
+      }
+
       case 'event_trigger_list': {
         const projectId = this.resolveProjectId(auth, args.project);
         const view = typeof args.view === 'string' ? args.view : 'triggers';
+        const op = view === 'runs'
+          ? 'list_event_trigger_runs'
+          : view === 'script_revisions'
+            ? 'list_event_trigger_script_revisions'
+            : 'list_event_triggers';
         return this.management.query(auth.actor, {
-          operation: view === 'runs' ? 'list_event_trigger_runs' : 'list_event_triggers',
+          operation: op,
           target: { project_id: projectId },
           arguments: {
             ...(args.trigger_id !== undefined ? { trigger_id: args.trigger_id } : {}),
@@ -812,7 +827,7 @@ export class AgentApiService {
       case 'event_trigger_control': {
         const projectId = this.resolveProjectId(auth, args.project);
         const action = String(args.action);
-        if (!['pause', 'resume', 'delete'].includes(action)) {
+        if (!['pause', 'resume', 'delete', 'rollback_script', 'apply_script_proposal'].includes(action)) {
           fail(400, 'invalid_management_arguments', 'action');
         }
         return this.submitCommand(
@@ -822,6 +837,9 @@ export class AgentApiService {
           {
             id: args.id,
             ...(args.revision !== undefined ? { revision: args.revision } : {}),
+            ...(args.target_script_revision !== undefined ? { target_script_revision: args.target_script_revision } : {}),
+            ...(args.revision_id !== undefined ? { revision_id: args.revision_id } : {}),
+            ...(args.reason !== undefined ? { reason: args.reason } : {}),
           },
           { expectedRevision: typeof args.expected_revision === 'string' ? args.expected_revision : undefined, idempotencyKey },
         );

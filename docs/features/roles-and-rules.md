@@ -14,7 +14,7 @@ launchpad 把单个仓库的行为集中收敛在控制台的项目配置里（�
 | `develop` 可开 PR | 改代码、推送 `bot/*` 分支并创建/更新 PR | 再加开 PR、改 PR 目标分支、更新 PR 分支、撤销检视，触发和取消 Actions 工作流 |
 | `merge` 可合并 | 按自动合并策略合并 PR | 再加合并 PR；打开「允许直接写分支」时，项目角色还可以直接写文件、Git 对象和分支 |
 
-每次 `github_write` 按路由判档：调用方的档位（角色、群或管理助手）和项目能力上限都要到这一档才放行。飞书群和助手自己从不开 PR、改 PR 目标分支、更新 PR 分支、撤销检视或直接写分支，改代码一律派任务给项目团队；它们的档位也封顶派出的任务：派检视任务要 `comment`，重跑 Actions 要 `issue`，写代码开 PR 要 `develop`。
+每次 `github_write` 按路由判档：调用方的档位（角色、群、管理助手或事件触发规则声明的 `github_write_tier`）和项目能力上限都要到这一档才放行，运行期严格按 `min(项目能力上限, 规则/任务 github_write_tier)` 实时封顶（历史仅声明 `writes: ["github"]` 的规则不再隐式继承 `manager` 角色的 `merge` 路由，默认收敛至 `issue` 档位）。飞书群和助手自己从不开 PR、改 PR 目标分支、更新 PR 分支、撤销检视或直接写分支，改代码一律派任务给项目团队；它们的档位也双重封顶派出的任务与保存的事件触发规则：派检视任务要 `comment`，重跑 Actions 要 `issue`，写代码开 PR 要 `develop`。
 
 从旧的三档升级时，已保存的 `comment` 改为 `issue`、`develop` 改为 `merge`；受信组织的默认上限同样迁移。`develop` → `merge` 能写的内容不变。`comment` → `issue` 有意收紧了几项：开 PR、改 PR 目标分支、更新 PR 分支、撤销检视，以及触发和取消 Actions 工作流都要「可开 PR」；Actions 失败处理（重跑与提报 Issue）要「可提 Issue」，所以这类项目照常处理。
 
@@ -66,7 +66,7 @@ launchpad 把单个仓库的行为集中收敛在控制台的项目配置里（�
 - **内置六大场景提示词**：未自定义的仓库默认使用 [`docs/prompts/manager-dispatch.md`](../prompts/manager-dispatch.md)，覆盖六大场景：① 代码仓问答与调研、② Issue/PR 日常管理、③ Issue/PR 检视、④ 特性开发与缺陷修复、⑤ 分支/PR 自主测试、⑥ CI 失败与定时主动发现。每章配有可视化 Mermaid 流程图与边界准则。
 - **可视化阅读与对话改流程**：提示词卡片默认展示排版与流程图阅读视图，可切换「编辑源码」直接编辑，也可点击「在管理助手中用对话改流程」——助手会先讲清变更背景，存在多种可行方案时给出推荐方案、备选与各自优缺点并展示修改前后两张流程图，经你确认后再写回。
 - **统一 Manager 团队协作模式**：旧单 Agent 流程已彻底退役，所有新创建的项目任务统一进入 Task Manager 团队模式执行——对于问答、常规检视/回复、分类整理、偶发 CI 重跑或文案/文档小改等简单任务，Manager 可在自身有效权限和 QA 门禁内直接完成、不强制委派；对于功能开发、缺陷修复、多文件改动或需要独立检视/验证的复杂任务，Manager 按需委派 `dev`、`reviewer`、`test` 或 `ux` 并可提名任意委派角色的最新成果交给独立 QA（涉及前端/桌面端用户可见 UI 改动或附带 UI 截图的交付不可按琐碎改动跳过，须安排独立 `ux` 或 `reviewer` 复核截图来源真实性与原图视觉质量；只改文案、注释或文档的小改动可跳过观察者并在 `checks_note` 说明，详见 [GitHub 自动化](github-automation.md#开发过程与状态反馈)）。平台没有检视阶段门禁，不再提供硬性项目策略 `test_command` 配置，由 Agent 按仓库规范自行执行验证并在交付说明中汇报，控制面强制执行的只有确定性安全/冲突预检和独立 QA 门禁（覆盖漏测、低级错误、凭据/数据安全，以及 UI 视觉证据真实性与严重视觉崩坏阻断）。
-- **常设规则（`standing_rules`）**：通过结构化规则列表支持逐条启停、增删改与排序（底层 JSON 收在「高级模式（JSON）」折叠区），对固定例行事件（如 Issue/PR 打开创建检视任务、PR 新提交优先续接检视、普通更新并入活跃任务）直接确定性执行，不消耗 Manager 模型调用；新建类规则默认路由至 Manager 团队（`role` 可省略或仅作提示，按 `writes` 授权），且常设规则永不直接触发开发。
+- **常设规则（`standing_rules`）与按类最小权限分派（`task_type`）**：通过结构化规则列表支持逐条启停、增删改与排序（底层 JSON 收在「高级模式（JSON）」折叠区），对固定例行事件（如 Issue/PR 打开创建检视任务、PR 新提交优先续接检视、普通更新并入活跃任务）直接确定性执行，不消耗 Manager 模型调用；新建类规则默认路由至 Manager 团队，且常设规则永不直接触发开发。对象 Manager 在 LLM 事件分派中调用 `create_task` 时支持指定标准 `task_type`（`research`/`test` 默认 `none`、`review` 默认 `comment + review`、`triage`/`issue_ops` 默认 `issue`、`develop` 默认 `issue + pull_request`、`merge` 默认 `merge`），控制面自动映射最小默认 `GithubPermissionGrant`，仅允许在同类内保持或收窄权限，严禁跨类提权（如 `research` 请求 `pull_request` 或 `triage` 请求 `merge` 均会被拒绝）。
 
 ## 4. 项目角色池与默认配置
 

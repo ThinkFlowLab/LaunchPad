@@ -19,7 +19,9 @@ import { queries as taskQueries, redactEgress } from '../app/queries.js';
 import { updatePolicy } from '../app/management.js';
 import { autoMergePolicy, directBranchWrites } from '../github/merge-policy.js';
 import { botIdentities, resolveBotIdentity } from '../github/identity.js';
-import { projectCeiling } from '../projects/ceiling.js';
+import { projectCeiling, type WriteTier } from '../projects/ceiling.js';
+import { githubWriteTier, type RolePermissions } from '../roles/permissions.js';
+import { managementAssistant, serviceRole } from '../service-roles/roles.js';
 import {
   addProjectSecretVariables,
   listProjectSecretEnvironments,
@@ -528,7 +530,7 @@ export class ManagementService {
       return traceClean(await runPrMetricsManagementQuery(this.store,actor,operation,target.project_id,ids,args,rev));
     }
     if(EVENT_TRIGGER_MANAGEMENT_QUERY_SET.has(operation)){
-      if(operation==='describe_event_schemas'&&(!target.project_id||target.project_id==='platform')){
+      if((operation==='describe_event_schemas'||operation==='describe_automation_script_sdk')&&(!target.project_id||target.project_id==='platform')){
         return traceClean(await runEventTriggerManagementQuery(this.store,actor,operation,'platform',args,'platform'));
       }
       if(!target.project_id||target.project_id==='platform')fail(400,'project_target_required');
@@ -770,12 +772,23 @@ export class ManagementService {
         await this.executing(id);
         const repoRedactor=configuredRedactor(this.store,command.target.project_id);
         try{
+          let callerTier: WriteTier | null = null;
+          if(command.operation==='event_trigger.save'&&command.source_conversation){
+            const [conv]=await this.store.pg.sql`SELECT 1 FROM management_conversations WHERE id=${command.source_conversation} LIMIT 1`;
+            if(conv){
+              const role=serviceRole(this.store,managementAssistant);
+              if(role){
+                try{ callerTier=githubWriteTier(JSON.parse(String(role.permissions||'{}')) as RolePermissions,'assistant'); }catch{ callerTier='read'; }
+              }
+            }
+          }
           const result=await executeEventTriggerManagementCommand(
             this.store,
             actor,
             command.operation,
             command.target.project_id,
             command.arguments,
+            { callerTier },
           );
           await this.finish(id,'succeeded',repoRedactor.clean(result) as Json);
         }catch(error){

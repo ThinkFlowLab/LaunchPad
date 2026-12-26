@@ -268,6 +268,15 @@ async function matchRestAlias(
   const path = url.pathname;
   const maxBody = needsLargeBody(path) ? LARGE_MAX_BODY : DEFAULT_MAX_BODY;
 
+  if (path === '/api/agent/v1/events/automation-script-sdk') {
+    if (method !== 'GET') fail(405, 'method_not_allowed');
+    const includeTemplates = parseBoolParam(url, 'templates');
+    return {
+      tool: 'automation_script_sdk_describe',
+      args: { ...(includeTemplates !== undefined ? { include_templates: includeTemplates } : {}) },
+    };
+  }
+
   // ---- Personal Agent Event Subscriptions & 48h Notification Center ----
   if (path === '/api/agent/v1/events/subscriptions') {
     if (method === 'GET') {
@@ -682,10 +691,10 @@ async function matchRestAlias(
     };
   }
 
-  const eventTriggerMatch = /^\/event-triggers(?:\/([^/]+)(?:\/(pause|resume|delete))?)?$/.exec(tail);
+  const eventTriggerMatch = /^\/event-triggers(?:\/([^/]+)(?:\/(pause|resume|delete|rollback-script|apply-script-proposal|script-revisions))?)?$/.exec(tail);
   if (eventTriggerMatch) {
     const triggerId = eventTriggerMatch[1] ? decodeSegment(eventTriggerMatch[1]!, 'trigger_id') : undefined;
-    const action = eventTriggerMatch[2];
+    const rawAction = eventTriggerMatch[2];
     if (!triggerId) {
       if (method === 'GET') {
         const view = url.searchParams.get('view') || undefined;
@@ -707,7 +716,20 @@ async function matchRestAlias(
       }
       fail(405, 'method_not_allowed');
     }
-    if (!action) {
+    if (rawAction === 'script-revisions') {
+      if (method !== 'GET') fail(405, 'method_not_allowed');
+      return {
+        tool: 'event_trigger_list',
+        args: {
+          project,
+          view: 'script_revisions',
+          trigger_id: triggerId,
+          ...(parseIntParam(url, 'offset') !== undefined ? { offset: parseIntParam(url, 'offset') } : {}),
+          ...(parseIntParam(url, 'limit') !== undefined ? { limit: parseIntParam(url, 'limit') } : {}),
+        },
+      };
+    }
+    if (!rawAction) {
       if (method === 'PUT') {
         const body = await readJsonBody(req, maxBody, false);
         return { tool: 'event_trigger_save', args: { ...body, project, id: triggerId } };
@@ -719,6 +741,11 @@ async function matchRestAlias(
       fail(405, 'method_not_allowed');
     }
     if (method !== 'POST') fail(405, 'method_not_allowed');
+    const action = rawAction === 'rollback-script'
+      ? 'rollback_script'
+      : rawAction === 'apply-script-proposal'
+        ? 'apply_script_proposal'
+        : rawAction;
     const body = await readJsonBody(req, DEFAULT_MAX_BODY, true);
     return { tool: 'event_trigger_control', args: { ...body, project, action, id: triggerId } };
   }
