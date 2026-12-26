@@ -24,6 +24,13 @@ async function fixture(t,respond){
 test('real Native Manager tool loop consumes objective QA impact, searches existing work and ranks/links without changing QA',async t=>{
  const f=await fixture(t,(body,n)=>{
  if(n===1){assert.ok(body.messages[0].content.includes('P0:'));assert.ok(body.messages[0].content.includes('not QA'));
+ assert.match(body.messages[0].content,/submit_followup_plan/);
+ assert.doesNotMatch(body.messages[0].content,/You coordinate this task\./);
+ const toolNames=body.tools.map(t=>t.function.name);
+ assert.ok(toolNames.includes('submit_followup_plan'));assert.ok(toolNames.includes('search_project_tasks'));
+ for(const forbidden of ['create_task','manage_task','grant_writes','list_managed_tasks','nominate_delivery','finish_coordination','web_read','list_project_secrets','add_project_secrets']){
+  assert.ok(!toolNames.includes(forbidden),`unexpected tool in followup control session: ${forbidden}`);
+ }
  // Role runs keep the role's system prompt, so the planning rules (#710) travel in the prompt.
  const input=JSON.parse(body.messages[1].content);assert.match(input.instructions,/Choose none to keep a residual as a suggestion/);assert.match(input.instructions,/without its author's quoted request/);
  assert.equal(input.reviewed_object,null);assert.deepEqual(input.executor,{role:'dev',can:{edit_files:false,run_commands:true,github_write:false}});
@@ -52,11 +59,23 @@ test('QA impact → Manager related-work plan queues follow-up directly with rec
 });
 
 test('Pi Manager planning uses the same post-QA decision protocol through the control mailbox',async t=>{
- const {fakeRunner}=await import('../../../fixtures/pi-mailbox.mjs'),{Workspace}=await import('../../../../dist/agent/workspace.js');
+ const {fakeRunner}=await import('../../../fixtures/pi-mailbox.mjs'),{Workspace}=await import('../../../../dist/agent/workspace.js'),{taskAuthorizationFence}=await import('../../../../dist/tasks/management.js');
  const f=await fixture(t,()=>call('submit_followup_plan',{items:[{key:residual.key,priority:'P3',reason:'Only optional docs, no core delivery blocked',evidence_refs:[residual.evidence],action:'new',needs:[]}]}));
  await seedRoleHead(f.s, 'r', {enabled:true,harnesses:{manager:'pi'}});f.task.generation=1;
+ const fence=await taskAuthorizationFence(f.s,f.task,'manager');
+ const savedState={harness:'pi',sessionId:'main-manager-session',transcript:'/tmp/main-manager.jsonl'};
+ const savedRuntime={workspace_id:'main-manager-ws',generation:1};
+ await seed(f.s, "INSERT INTO role_instances(id,task_id,role,definition,harness,session,harness_state,runtime,source_fence,sequence,updated_at) VALUES('mgr-inst','parent','manager',?,'pi','[]',?,?,?,2,'now')",JSON.stringify({id:'manager',prompt:'prior',version:'v0'}),JSON.stringify(savedState),JSON.stringify(savedRuntime),fence);
  const runner=fakeRunner(),workspace=new Workspace(f.s,runner.manager,f.task,new Redactor(),async()=>{},()=>{});
  await assessFollowups(f.s,f.task,f.candidate,verdict,workspace,async()=>{},new Redactor());
  assert.equal(JSON.parse(copyGet(f.s, 'SELECT plan FROM task_followup_plans')?.plan??'[]')[0]?.priority,'P3',JSON.stringify(copyAll(f.s, "SELECT data FROM task_history WHERE type='followup_plan_deferred'")));
  assert.ok(runner.operations.some(o=>o.type==='workspace_agent_start'));assert.equal(copyGet(f.s, "SELECT harness FROM task_runs WHERE role='manager' ORDER BY started_at DESC LIMIT 1").harness,'pi');
+ const parsed=[...runner.spaces.values()].map(sp=>sp.parsed).find(Boolean);
+ assert.deepEqual(parsed.finish_tools,['submit_followup_plan']);
+ assert.equal(parsed.native_access,undefined);
+ assert.equal(parsed.session_store,undefined);
+ assert.equal(parsed.task_steering,undefined);
+ const inst=copyGet(f.s, "SELECT harness_state,runtime FROM role_instances WHERE id='mgr-inst'");
+ assert.deepEqual(JSON.parse(inst.harness_state),savedState,'followup control session preserves main manager harness_state');
+ assert.deepEqual(JSON.parse(inst.runtime),savedRuntime,'followup control session preserves main manager runtime');
 });

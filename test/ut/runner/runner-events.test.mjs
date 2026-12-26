@@ -189,6 +189,61 @@ test('a conversational turn (accept_turn_result) fails with redacted detail on s
   assert.equal(normal.state.result.text,'');
 });
 
+test('a controlled Pi session nudges on prose turns before returning null and completes when the model calls the offered finish tool',async t=>{
+  const base=await mkdtemp(join(tmpdir(),'pi-control-nudge-')),id=randomWorkspaceId(),root=join(base,id),dir=join(root,'agent');
+  await mkdir(dir,{recursive:true});await mkdir(join(root,'repo'));t.after(()=>rm(base,{recursive:true,force:true}));
+  await writeFile(join(dir,'input.json'),JSON.stringify({
+    model_transport:'gateway',workspace_id:id,system:'Recovery gate',capabilities:workspaceProfile('review.issue',{}).capabilities,
+    prompt:JSON.stringify([]),
+    tools:[{function:{name:'finish_coordination',parameters:{type:'object'}}}],
+    control_tools:['finish_coordination'],
+    finish_tools:['finish_coordination'],
+  }));
+  const entry=pathToFileURL(resolve('runner/pi-entry.mjs')).href,fixture=pathToFileURL(resolve('test/fixtures/pi-session.mjs')).href,hook=join(base,'hooks.mjs');
+  await writeFile(hook,`import {registerHooks} from 'node:module';registerHooks({resolve(specifier,context,next){if(specifier==='@earendil-works/pi-coding-agent'||context.parentURL===${JSON.stringify(entry)}&&specifier==='./workspace.mjs')return {url:${JSON.stringify(fixture)},shortCircuit:true};return next(specifier,context);}});`);
+  const child=spawn(process.execPath,['--import',hook,'runner/pi-entry.mjs',root],{
+    env:{...process.env,BOT_RUNNER_TEST_ROOT:base,BOT_FIXTURE_LAST_TEXT:'I want to nominate delivery',BOT_FIXTURE_CONTINUE:JSON.stringify([[{name:'finish_coordination',args:{action:'resume',reason:'Proceed to team coordination'}}]])},
+    stdio:['ignore','pipe','pipe'],
+  }),closed=once(child,'close');
+  let output='';child.stderr.on('data',chunk=>output+=chunk);child.stdout.on('data',chunk=>output+=chunk);
+  t.after(async()=>{child.kill('SIGKILL');await closed;});
+  const req=await until(async()=>{const names=await readdir(join(dir,'tool-requests')).catch(()=>[]);const file=names.find(n=>n.endsWith('.json'));return file&&JSON.parse(await readFile(join(dir,'tool-requests',file),'utf8'));});
+  assert.equal(req.name,'finish_coordination');
+  await mkdir(join(dir,'tool-replies'),{recursive:true});
+  await writeFile(join(dir,'tool-replies',`${req.id}.json`),JSON.stringify({result:{action:'resume',reason:'Proceed to team coordination'},finish:true}));
+  assert.equal((await closed)[0],0,output);
+  const state=JSON.parse(await readFile(join(dir,'state.json'),'utf8'));
+  const events=(await readFile(join(dir,'events.jsonl'),'utf8')).trim().split('\n').map(JSON.parse);
+  assert.equal(state.state,'completed');
+  assert.deepEqual(state.result,{action:'resume',reason:'Proceed to team coordination'});
+  const nudges=events.filter(e=>e.type==='agent_nudge');
+  assert.equal(nudges.length,1);
+  assert.deepEqual(nudges[0].finishing_tools,['finish_coordination']);
+});
+
+test('a controlled Pi session returns null after exhausting finish nudges and fails with model_response_invalid on stopReason=error',async t=>{
+  const controlConfig={
+    tools:[{function:{name:'submit_retry_decision',parameters:{type:'object'}}}],
+    control_tools:['submit_retry_decision'],
+    finish_tools:['submit_retry_decision'],
+  };
+  const exhausted=await finishRun(t,{calls:[],env:{BOT_FIXTURE_LAST_TEXT:'Still talking without calling the tool'},configExtra:controlConfig});
+  assert.equal(exhausted.state.state,'completed');
+  assert.equal(exhausted.state.result,null);
+  const nudges=exhausted.events.filter(e=>e.type==='agent_nudge');
+  assert.equal(nudges.length,3);
+  assert.deepEqual(nudges[0].finishing_tools,['submit_retry_decision']);
+
+  const secret='runner-secret-control-error';
+  const failed={type:'message_end',message:{role:'assistant',stopReason:'error',errorMessage:`500 upstream error (${secret})`,content:[]}};
+  const errored=await finishRun(t,{calls:[{event:failed}],env:{BOT_FIXTURE_LAST_TEXT:''},configExtra:{...controlConfig,run_token:secret}});
+  assert.equal(errored.state.state,'failed');
+  assert.equal(errored.state.error,'model_response_invalid');
+  assert.match(errored.state.detail,/500 upstream error \(\[REDACTED\]\)/);
+  assert.ok(!errored.state.detail.includes(secret));
+  assert.equal(errored.events.filter(e=>e.type==='agent_nudge').length,0);
+});
+
 test('a JSON answer written as text still finishes the session without asking it to continue',async t=>{
   const {state,events}=await finishRun(t,{calls:[{name:'read_file',args:{path:'README.md'}}],env:{BOT_FIXTURE_LAST_TEXT:'```json\n{"summary":"Text result"}\n```'}});
   assert.equal(state.state,'completed');assert.equal(state.result.summary,'Text result');

@@ -70,9 +70,10 @@ const computerEgress=(environment:any)=>typeof environment?.computer?.egress==='
 /**
  * A Pi session lives in a separate empty workspace. Backends with native task tools start in the active checkout.
  */
-export function roleBackendWorkspace(workspaceOrGetter:Workspace|(()=>Workspace),conversation?:PiConversation|(()=>PiConversation|undefined)):NonNullable<RoleRunOptions['prepare']>{
+export function roleBackendWorkspace(workspaceOrGetter:Workspace|(()=>Workspace),conversation?:PiConversation|(()=>PiConversation|undefined),options?:{ephemeral?:boolean}):NonNullable<RoleRunOptions['prepare']>{
  return async(instance,resolved)=>{
   const workspace=typeof workspaceOrGetter==='function'?workspaceOrGetter():workspaceOrGetter;
+  const ephemeral=options?.ephemeral===true;
   if(runsInTaskCheckout(roleHarness(resolved.snapshot.harness.id))){
    // The CLI works in the checkout with its own file tools, so the task's worktree is bound before it starts (#769).
    const ready=await workspace.ensure?.()??{};if(ready.error)stop('workspace_unavailable','waiting_environment',ready.message);
@@ -82,16 +83,17 @@ export function roleBackendWorkspace(workspaceOrGetter:Workspace|(()=>Workspace)
   }
   if(resolved.snapshot.harness.id!=='pi')return;
   const {store,task}=workspace,runtime=instance.runtime?JSON.parse(instance.runtime):null;
-  const [last]=await store.pg.sql`SELECT status FROM task_runs WHERE role_instance_id=${String(instance.id)} ORDER BY seq DESC LIMIT 1`;
+  const [last]=ephemeral?[]:await store.pg.sql`SELECT status FROM task_runs WHERE role_instance_id=${String(instance.id)} ORDER BY seq DESC LIMIT 1`;
   let space:Workspace|undefined,resume=false;
-  if(runtime?.guidance_retired&&runtime.workspace_id){
+  if(!ephemeral&&runtime?.guidance_retired&&runtime.workspace_id){
    // Retiring a protocol also retires its live runner, which may otherwise wait forever on an obsolete mailbox.
    const previous=new Workspace(store,workspace.manager,{...task,workspace_id:runtime.workspace_id},workspace.redactor,workspace.guard,workspace.log);
    await previous.release(false);
   }
   // Only a run interrupted by a control-plane crash can leave a session to reattach. A cancelled or failed run released its
-  // workspace; its next run is rebuilt from task records, never reported as native resume.
-  if(!runtime?.guidance_retired&&String(instance.role)!=='qa'&&runtime?.workspace_id&&runtime.generation===task.generation&&last?.status==='interrupted'){
+  // workspace; its next run is rebuilt from task records, never reported as native resume. Ephemeral control-decision
+  // sub-sessions never reattach to or overwrite the main instance workspace.
+  if(!ephemeral&&!runtime?.guidance_retired&&String(instance.role)!=='qa'&&runtime?.workspace_id&&runtime.generation===task.generation&&last?.status==='interrupted'){
    const previous=new Workspace(store,workspace.manager,{...task,workspace_id:runtime.workspace_id},workspace.redactor,workspace.guard,workspace.log);
    // Only a session still running is reattached. One that already ended is rebuilt from task records: its submission
    // may be stale by now, and the delegations it made are reused from their durable results.
@@ -100,12 +102,12 @@ export function roleBackendWorkspace(workspaceOrGetter:Workspace|(()=>Workspace)
   if(!space){
    space=new Workspace(store,workspace.manager,{...task,workspace_id:randomId()},workspace.redactor,workspace.guard,workspace.log);
    const ready=await space.call('backend:init:'+space.task.workspace_id,{type:'workspace_init'});if(ready.error)stop('controller_workspace_unavailable','waiting_environment','无法在项目电脑上准备 Agent 后端会话工作区。');
-   await updateTaskRoleInstance(store,task,instance.id,
+   if(!ephemeral)await updateTaskRoleInstance(store,task,instance.id,
     {runtime:JSON.stringify({workspace_id:space.task.workspace_id,generation:task.generation,created_at:new Date().toISOString()})},instance.sequence);
   }
   const live=space;
   const inheritedConversation=typeof conversation==='function'?conversation():conversation;
-  const liveConversation=steeringConversation(store,task,String(instance.role),inheritedConversation);
+  const liveConversation=ephemeral?inheritedConversation:steeringConversation(store,task,String(instance.role),inheritedConversation);
   let egress=false;try{egress=computerEgress(await workspace.manager.call('GET','/v1/projects/'+task.repository_id));}catch{}
   return {roleWorkspace:workspace,containerOptions:{manager:workspace.manager,egress},pi:{workspace:live,...(liveConversation?{conversation:liveConversation}:{}),resume,key:'pi:'+live.task.workspace_id,runtime:{version:resolved.snapshot.harness.version,report:report(live,instance,resolved.snapshot.harness.version,resume?'native_resume':'new_session')}},release:()=>live.release(false)};
  };

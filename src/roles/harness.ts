@@ -99,11 +99,12 @@ function piHarness<T>(spec:AgentSpec<T>):NonNullable<AgentSpec<T>['adapter']>{
  const env=spec.pi;if(!env)return stop('pi_environment_required','waiting_configuration','Pi harness 需要项目电脑工作区；这个入口没有为角色准备 Pi 会话。');
  const base=env.session,tools=spec.tools??[],own=new Set((base?.config?.tools??[]).map((t:any)=>t.function.name)),finish=spec.finish;
  const control=tools.map(t=>t.function.name).filter(name=>!own.has(name)||(finish?.names??[finish?.name]).includes(name));
+ const finishTools=finish?[...new Set((finish.names??[finish.name]).filter((name):name is string=>typeof name==='string'&&tools.some(t=>t.function.name===name)))]:(base?.config?.finish_tools??[]);
  // Pi manages its own sessions (#1040). A role instance's session files live in a task directory of their own, as
  // Claude Code's and Codex's state does (persistentCliStateWorkspaceId), so a later round or retry in another workspace or
  // worktree finds them; it is recorded with the task and removed with the task's directories. The binding saved when the
  // session started (harness_state) names the session and file the runner opens again.
- const sessionStore=spec.roleRun?.instance_id?persistentCliStateWorkspaceId(spec.roleRun.instance_id):undefined;
+ const sessionStore=!spec.roleRun?.ephemeral&&spec.roleRun?.instance_id?persistentCliStateWorkspaceId(spec.roleRun.instance_id):undefined;
  const bound=spec.harnessState?.value?.harness==='pi'&&typeof spec.harnessState.value.sessionId==='string'?spec.harnessState.value:undefined;
  // The session store's registration and the configured command timeout are read from the database when the run starts.
  const configure=async()=>{
@@ -112,12 +113,13 @@ function piHarness<T>(spec:AgentSpec<T>):NonNullable<AgentSpec<T>['adapter']>{
   const isLocalTransport=(env.workspace as any)?.manager instanceof LocalManager||(spec.roleWorkspace as any)?.manager instanceof LocalManager||spec.containerOptions?.manager instanceof LocalManager;
   const skillSetConfig=toHarnessSkillSetConfig(spec.harnessSkillSet,isLocalTransport);
   const config={...(base?.config??{capabilities:{workspace:{read:false,write:false,notes:false,shell:false},github:{permissions:{},publication:'none'},agents:false,writes:[]},finish_tools:[],finish_on_pull_request:false,review_session:false}),
+   finish_tools:finishTools,
    command_timeout:{default_seconds:cmdBudget.defaultSeconds,max_seconds:cmdBudget.maxSeconds},
    ...(spec.runAccess?.token?{run_token:spec.runAccess.token}:{}),
    github_host:githubHostFromApiUrl(spec.containerOptions?.githubApiUrl),
    ...(spec.containerOptions?.allowHttpGit?{allow_http_git:true}:{}),
    system:spec.system,prompt:spec.prompt,accept_turn_result:!!spec.onTurnEnd,...(skillSetConfig?{skill_set:skillSetConfig}:{}),tools,control_tools:control,workspace_id:spec.roleWorkspace?.task.workspace_id??env.workspace.task.workspace_id,...(spec.harnessAccess?{native_access:spec.harnessAccess,native_workspace_id:spec.roleWorkspace?.task.workspace_id,native_fresh:spec.roleRun?.role==='qa'&&!spec.resumeMessage}:{}),
-   ...(bound?{native_session:{id:bound.sessionId,file:bound.transcript}}:{}),...(sessionStore?{session_store:sessionStore}:{}),session_key:spec.roleRun?.instance_id??spec.harnessSessionKey,
+   ...(bound?{native_session:{id:bound.sessionId,file:bound.transcript}}:{}),...(sessionStore?{session_store:sessionStore}:{}),session_key:spec.roleRun?.ephemeral?`ephemeral-${env.workspace.task.workspace_id}`:(spec.roleRun?.instance_id??spec.harnessSessionKey),
    // A run paused for maintenance (#1463) continues its reopened session with this message instead of its full prompt.
    ...(bound&&spec.resumeMessage?{resume:{message:spec.resumeMessage}}:{}),
    // Every role run has the steering conversation: Pi delivers human live steering at its next safe tool boundary.

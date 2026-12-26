@@ -472,7 +472,16 @@ try{
         if(lastModelError)throw Object.assign(new Error('model_response_invalid'),{detail:lastModelError});
         return {harness_turn:true,text:session.getLastAssistantText()??'',session_id:nativeSessionId};
       }
-      if(controlTools.size)return null;
+      if(controlTools.size){
+        if(lastModelError)throw Object.assign(new Error('model_response_invalid'),{detail:lastModelError});
+        if(finishingNames.length&&nudge<finishNudges){
+          const names=finishingNames.join(' or ');
+          await writeEvent({type:'agent_nudge',attempt:nudge+1,finishing_tools:finishingNames});
+          input=`Your last reply ended the turn without submitting a result through the required tool (${names}). Continue from where you stopped, using the work already done in this session, and finish by calling ${names}. Do not call tools that are not offered in this session.`;
+          continue;
+        }
+        return null;
+      }
       const result=textResult();if(result!==undefined)return result;
       const names=finishingNames.join(' or ')||'a finishing tool';
       if(nudge>=finishNudges)throw Object.assign(new Error('agent_finish_missing'),{detail:`The model ended ${nudge+1} turns without calling ${names}.${lastModelError?' Last model error: '+lastModelError.slice(0,500):''}`});

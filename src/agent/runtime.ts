@@ -131,7 +131,7 @@ export interface AgentSpec<T> {
   };
   session?: { messages:any[]; save:(messages:any[])=>void };
   onRun?: (id:string)=>void|Promise<void>;
-  roleRun?: {instance_id:string;role:string;version:string;harness:string;harness_version?:string;assignment_id?:string;recovery_mode:string;snapshot_id?:string};
+  roleRun?: {instance_id:string;role:string;version:string;harness:string;harness_version?:string;assignment_id?:string;recovery_mode:string;snapshot_id?:string;ephemeral?:boolean};
   /** A safe checkpoint between turns (every tool result recorded). It may end the run, for example on a new role revision. */
   checkpoint?: () => Promise<void>;
   /** The model asked for a tool this run did not offer; the call is refused either way, this only records it. */
