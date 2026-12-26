@@ -482,6 +482,7 @@ export async function publishReviewDelivery(
     }
 
     const summaryCommentOut = outputs.at(-1);
+    let publishedCheckRun: { id: number; check_name: string; conclusion: string; skipped?: string } | null = null;
     if (normalized.target.type === 'pr' && /^[a-f0-9]{40}$/i.test(reviewedSha)) {
       try {
         const checkName = normalizeReviewCheckName(normalized.check_name);
@@ -512,6 +513,12 @@ export async function publishReviewDelivery(
           existingCheckRunId,
           redactor,
         });
+        publishedCheckRun = {
+          id: checkRun.id,
+          check_name: checkRun.checkName,
+          conclusion: checkRun.conclusion,
+          ...(checkRun.skipped ? { skipped: checkRun.skipped } : {}),
+        };
         log({ type: 'review_check_run', source: 'review', check_name: checkRun.checkName, head_sha: reviewedSha, id: checkRun.id, updated: checkRun.updated, conclusion: checkRun.conclusion });
       } catch (error) {
         log({
@@ -575,6 +582,11 @@ export async function publishReviewDelivery(
       ...(assigneesFailed ? { assignees_failed: assigneesFailed } : {}),
       ...(normalized.human_decision ? { human_decision: normalized.human_decision } : {}),
       ...(normalized.overlapping_work?.length ? { overlapping_work: normalized.overlapping_work } : {}),
+      ...(normalized.target.type === 'pr' ? {
+        blocking: isBlocking,
+        review_event: effectiveReviewEvent,
+        ...(publishedCheckRun ? { check_run: publishedCheckRun } : {}),
+      } : {}),
       outputs,
     };
   } finally {

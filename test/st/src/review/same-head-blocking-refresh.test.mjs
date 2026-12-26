@@ -1,0 +1,617 @@
+// #429: Same-head Bot blocking review awareness — injects `bot_review_blocking` into PR update facts,
+// admits empty-body human APPROVED only when the current head_sha has an active Bot blocking review,
+// deduplicates/merges consecutive approvals via review_id + standing rule continue_active + stale 0-LLM ignore,
+// and coordinates end-to-end with #389 native Dismiss review and same-head pass re-reviews.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
+import { configureDispatch, Dispatcher } from '../../../../dist/dispatch/worker.js';
+import { queueWebhook } from '../../../../dist/review/queue.js';
+import { setGrant } from '../../../../dist/tasks/grants.js';
+import { publishReviewDelivery } from '../../../../dist/review/publish-delivery.js';
+import { handleHumanReviewDismissal } from '../../../../dist/review/human-override.js';
+import { Redactor } from '../../../../dist/agent/common.js';
+import { scriptedRoles } from '../../../fixtures/scripted-roles.mjs';
+import { seed } from '../../../fixtures/store.mjs';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
+
+configureDispatch(null);
+
+const HEAD_A = 'a'.repeat(40);
+const HEAD_B = 'b'.repeat(40);
+const author = { type: 'User', login: 'alice', id: 5 };
+const maintainer = { type: 'User', login: 'bob', id: 6 };
+const reviewer2 = { type: 'User', login: 'carol', id: 7 };
+const stranger = { type: 'User', login: 'mallory', id: 9 };
+const call = (name, args, id) => ({ role: 'assistant', content: null, tool_calls: [{ id, type: 'function', function: { name, arguments: JSON.stringify(args) } }] });
+
+async function createDispatchFixture(t) {
+  const ghState = {
+    reviews: [],
+    comments: [],
+    checkRuns: [],
+    dismissals: [],
+    nextId: 500,
+  };
+  const githubServer = createServer(async (req, res) => {
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    const body = raw ? JSON.parse(raw) : {};
+    const url = new URL(req.url, 'http://fixture');
+    const path = url.pathname;
+    const send = (value, status = 200) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(value));
+    };
+
+    if (path === '/user') return send({ id: 999, login: 'fixture-bot' });
+    if (path === '/repositories/101') {
+      return send({ id: 101, owner: { id: 10 }, full_name: 'fixture/project-101', default_branch: 'main' });
+    }
+    if (path === '/repos/fixture/project-101/pulls/7' && req.method === 'GET') {
+      return send({
+        number: 7,
+        state: 'open',
+        draft: false,
+        title: 'Add parser fallback',
+        body: 'Initial PR body',
+        user: author,
+        head: { sha: HEAD_A, ref: 'fix/parser' },
+        base: { ref: 'main', sha: '1'.repeat(40) },
+        labels: [],
+        html_url: 'https://github.invalid/fixture/project-101/pull/7',
+      });
+    }
+    if (path === '/repos/fixture/project-101/pulls/7/files' && req.method === 'GET') {
+      return send([{ filename: 'src/parser.ts', status: 'modified', patch: '@@ -1,2 +1,3 @@\n const a = 1;\n+const b = 2;\n export { a };' }]);
+    }
+    if (path === '/repos/fixture/project-101/pulls/7/reviews' && req.method === 'GET') return send(ghState.reviews);
+    if (path === '/repos/fixture/project-101/pulls/7/reviews' && req.method === 'POST') {
+      const review = {
+        id: ghState.nextId++,
+        user: { id: 999, login: 'fixture-bot' },
+        state: body.event === 'REQUEST_CHANGES' ? 'CHANGES_REQUESTED' : 'COMMENTED',
+        commit_id: body.commit_id,
+        body: body.body,
+      };
+      ghState.reviews.push(review);
+      return send(review, 200);
+    }
+    const dismissMatch = /^\/repos\/fixture\/project-101\/pulls\/7\/reviews\/(\d+)\/dismissals$/.exec(path);
+    if (dismissMatch && req.method === 'PUT') {
+      const target = ghState.reviews.find(r => String(r.id) === dismissMatch[1]);
+      if (target) target.state = 'DISMISSED';
+      ghState.dismissals.push({ id: Number(dismissMatch[1]), message: body.message });
+      return send({ id: Number(dismissMatch[1]), state: 'DISMISSED' });
+    }
+    if (path === '/repos/fixture/project-101/pulls/7/comments' && req.method === 'GET') return send([]);
+    if (/^\/repos\/fixture\/project-101\/pulls\/7\/reviews\/\d+\/comments$/.exec(path) && req.method === 'GET') return send([]);
+    if (path === '/repos/fixture/project-101/issues/7/comments' && req.method === 'GET') return send(ghState.comments);
+    if (path === '/repos/fixture/project-101/issues/7/comments' && req.method === 'POST') {
+      const comment = { id: ghState.nextId++, user: { id: 999, login: 'fixture-bot' }, body: body.body, html_url: 'https://github.invalid/pull/7#issuecomment-1' };
+      ghState.comments.push(comment);
+      return send(comment, 201);
+    }
+    const patchComment = /^\/repos\/fixture\/project-101\/issues\/comments\/(\d+)$/.exec(path);
+    if (patchComment && req.method === 'PATCH') {
+      const target = ghState.comments.find(c => String(c.id) === patchComment[1]);
+      if (target) target.body = body.body;
+      return send(target ?? { id: Number(patchComment[1]), body: body.body, html_url: 'https://github.invalid/pull/7#issuecomment-1' });
+    }
+    if (path === '/repos/fixture/project-101/issues/7/labels' && req.method === 'POST') return send([]);
+    if (path === '/repos/fixture/project-101/labels' && req.method === 'GET') return send([]);
+    if (/^\/repos\/fixture\/project-101\/commits\/[a-f0-9]{40}\/check-runs$/.exec(path) && req.method === 'GET') {
+      return send({ total_count: ghState.checkRuns.length, check_runs: ghState.checkRuns });
+    }
+    if (path === '/repos/fixture/project-101/check-runs' && req.method === 'POST') {
+      const run = { id: ghState.nextId++, ...body };
+      ghState.checkRuns.push(run);
+      return send(run, 201);
+    }
+    const patchCheck = /^\/repos\/fixture\/project-101\/check-runs\/(\d+)$/.exec(path);
+    if (patchCheck && req.method === 'GET') {
+      const run = ghState.checkRuns.find(r => String(r.id) === patchCheck[1]);
+      return run ? send(run) : send({ message: 'Not Found' }, 404);
+    }
+    if (patchCheck && req.method === 'PATCH') {
+      const run = ghState.checkRuns.find(r => String(r.id) === patchCheck[1]);
+      if (!run) return send({ message: 'Not Found' }, 404);
+      Object.assign(run, body);
+      return send(run);
+    }
+    if (path === '/graphql' && req.method === 'POST') {
+      return send({ data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] }, timelineItems: { nodes: [] } } } } });
+    }
+    if (path === '/installation/token' && req.method === 'DELETE') {
+      res.writeHead(204);
+      return res.end();
+    }
+    return send({ message: 'Not Found' }, 404);
+  });
+  githubServer.listen(0, '127.0.0.1');
+  await once(githubServer, 'listening');
+  t.after(() => new Promise(resolve => { githubServer.close(resolve); githubServer.closeAllConnections?.(); }));
+  const githubUrl = `http://127.0.0.1:${githubServer.address().port}`;
+
+  const h = await harness(t, undefined, { githubUrl });
+  const { admin } = await setup(h);
+  const a = await account(admin);
+  await repository(admin, a.id, '101');
+  await scriptedRoles(h.store, '101');
+  await admin('/api/repositories/101/policy', 'PATCH', {
+    review_enabled: true,
+    delivery_gates: { review_request_changes_on_veto: true },
+  });
+  await h.store.pg.sql`INSERT INTO github_actors(account_id, actor_id, login, updated_at)
+    VALUES (${a.id}, '999', 'fixture-bot', now())
+    ON CONFLICT (account_id) DO UPDATE SET actor_id = excluded.actor_id, login = excluded.login`;
+
+  const managerRequests = [];
+  const state = { decide: null };
+  const modelServer = createServer(async (req, res) => {
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    const body = JSON.parse(raw);
+    managerRequests.push(body);
+    const userPayload = JSON.parse(body.messages.find(m => m.role === 'user').content);
+    const message = state.decide
+      ? state.decide(userPayload, body)
+      : call('ignore_event', { reason: '已查看' }, 'm-' + managerRequests.length);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ choices: [{ message }], usage: { prompt_tokens: 40, completion_tokens: 12 } }));
+  });
+  modelServer.listen(0, '127.0.0.1');
+  await once(modelServer, 'listening');
+  t.after(() => new Promise(resolve => { modelServer.close(resolve); modelServer.closeAllConnections?.(); }));
+
+  const model = (await admin('/api/models', 'POST', {
+    repository_id: '101',
+    model_name: 'Manager fixture',
+    api_url: `http://127.0.0.1:${modelServer.address().port}/v1`,
+    api_key: 'manager-fixture-key',
+  })).value.model;
+  await admin('/api/repositories/101/policy', 'PATCH', { model_id: model.id });
+
+  const dispatcher = new Dispatcher(h.store, undefined, undefined, 1);
+  const drain = async () => {
+    for (let i = 0; i < 10; i++) {
+      await dispatcher.tick();
+      await dispatcher.idle();
+      const pending = copyGet(h.store, "SELECT count(*) AS n FROM dispatch_events WHERE state IN ('pending','dispatching')").n;
+      if (pending === 0) break;
+    }
+  };
+  return { h, admin, account: a, githubUrl, ghState, managerRequests, state, drain };
+}
+
+async function seedCompletedBlockingReview(f, {
+  taskId = 'rev-pr-7',
+  prNumber = 7,
+  headSha = HEAD_A,
+  at = '2026-12-26T01:00:00.000Z',
+} = {}) {
+  const input = { generic: true, intent: 'review', target: { type: 'pr', number: prNumber, ref: headSha } };
+  await seed(
+    f.h.store,
+    `INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,head_sha,created_at,updated_at)
+     VALUES(?, '101', 'task.request', 'running', ?, ?, ?, ?, ?, ?)`,
+    taskId,
+    `Review PR #${prNumber}`,
+    JSON.stringify(input),
+    prNumber,
+    headSha,
+    at,
+    at,
+  );
+  await setGrant(f.h.store, { id: taskId, repository_id: '101' }, ['review'], 'role:manager', null);
+  const taskRow = copyGet(f.h.store, 'SELECT * FROM tasks WHERE id=?', taskId);
+  const reviewDelivery = {
+    target: { type: 'pr', number: prNumber },
+    summary: 'Missing verification output and maintainer confirmation.',
+    findings: [
+      {
+        id: 'F1',
+        title: 'Confirm fallback behavior with maintainer',
+        body: 'Need maintainer sign-off before merge.',
+        format: 'discussion',
+        actionable: true,
+        severity: 'high',
+        requires_human_decision: true,
+        human_action: 'Maintainer please approve fallback choice.',
+      },
+    ],
+    resolved_comments: [],
+    labels: [],
+    key: 'r1',
+  };
+  const published = await publishReviewDelivery(f.h.store, taskRow, reviewDelivery, new Redactor(), async () => {}, () => {}, f.githubUrl);
+  assert.equal(published.ok, true);
+  assert.equal(published.blocking, true);
+  assert.equal(published.review_event, 'REQUEST_CHANGES');
+  assert.equal(published.check_run?.conclusion, 'action_required');
+
+  const finalResult = { review_delivery: reviewDelivery, ...published, reviewed_sha: headSha };
+  await seed(
+    f.h.store,
+    "UPDATE tasks SET status='succeeded', phase='done', result=?, updated_at=? WHERE id=?",
+    JSON.stringify(finalResult),
+    at,
+    taskId,
+  );
+  await seed(
+    f.h.store,
+    `INSERT INTO task_history(task_id,type,actor,source_ref,caused_by,data,created_at)
+     VALUES(?,'delivery','framework','task_history:r1','[]',?,?)`,
+    taskId,
+    JSON.stringify(finalResult),
+    at,
+  );
+  return { taskId, published, finalResult };
+}
+
+test('non-blocking PR keeps 0-LLM drop for empty-body APPROVED, while blocked same-head PR injects bot_review_blocking and unblocks on Round 2 pass', async t => {
+  const f = await createDispatchFixture(t);
+  const pr = {
+    number: 7,
+    state: 'open',
+    draft: false,
+    title: 'Add parser fallback',
+    body: 'Initial PR body',
+    user: author,
+    head: { sha: HEAD_A, ref: 'fix/parser' },
+    base: { ref: 'main' },
+  };
+
+  // 1. No Bot blocking review yet -> empty-body APPROVED is dropped silently (0 dispatch_events, 0 LLM).
+  const createdBefore = await queueWebhook(
+    f.h.store,
+    '101',
+    'pull_request_review',
+    {
+      action: 'submitted',
+      repository: { id: 101 },
+      sender: maintainer,
+      pull_request: pr,
+      review: { id: 600, state: 'approved', body: '', author_association: 'MEMBER', user: maintainer },
+    },
+    'del-no-block',
+  );
+  await f.drain();
+  assert.equal(createdBefore, 0);
+  assert.equal(copyGet(f.h.store, 'SELECT count(*) AS n FROM dispatch_events').n, 0);
+  assert.equal(f.managerRequests.length, 0);
+
+  // 2. Bot publishes blocking review on HEAD_A (CHANGES_REQUESTED + action_required Check Run).
+  const { taskId } = await seedCompletedBlockingReview(f);
+  assert.equal(f.ghState.reviews.some(r => r.state === 'CHANGES_REQUESTED'), true);
+  assert.equal(f.ghState.checkRuns.at(-1)?.conclusion, 'action_required');
+
+  // 3. Human maintainer submits empty-body APPROVED on same HEAD_A -> admitted with bot_review_blocking -> Manager continues task!
+  let seenFacts = null;
+  f.state.decide = payload => {
+    seenFacts = payload.event.facts;
+    const continuable = payload.work.continue.find(c => c.task_id === taskId);
+    assert.ok(continuable, 'finished PR review task must be offered in work.continue');
+    return call('continue_task', { task_id: taskId, reason: '当前 head 存在 Bot 阻塞评审，收到维护者 APPROVED 后续接同 head 复检解阻。' }, 'c-1');
+  };
+
+  const queuedApproved = await queueWebhook(
+    f.h.store,
+    '101',
+    'pull_request_review',
+    {
+      action: 'submitted',
+      repository: { id: 101 },
+      sender: maintainer,
+      pull_request: pr,
+      review: { id: 601, state: 'approved', body: '', author_association: 'MEMBER', user: maintainer, html_url: 'https://github.invalid/pull/7#pullrequestreview-601' },
+    },
+    'del-approved-1',
+  );
+  assert.equal(queuedApproved, 1);
+
+  // 4. Duplicate replay of review #601 under a different delivery ID deduplicates cleanly at event_key.
+  const replayed = await queueWebhook(
+    f.h.store,
+    '101',
+    'pull_request_review',
+    {
+      action: 'submitted',
+      repository: { id: 101 },
+      sender: maintainer,
+      pull_request: pr,
+      review: { id: 601, state: 'approved', body: '', author_association: 'MEMBER', user: maintainer },
+    },
+    'del-approved-1-replay',
+  );
+  assert.equal(replayed, 0);
+
+  // 5. Second reviewer submits empty-body APPROVED (#602) right behind #601:
+  //    #601 transitions rev-pr-7 to queued via Manager; #602 then hits standing rule continue_active (0 extra Manager LLM calls!).
+  const queuedApproved2 = await queueWebhook(
+    f.h.store,
+    '101',
+    'pull_request_review',
+    {
+      action: 'submitted',
+      repository: { id: 101 },
+      sender: reviewer2,
+      pull_request: pr,
+      review: { id: 602, state: 'approved', body: '', author_association: 'COLLABORATOR', user: reviewer2 },
+    },
+    'del-approved-2',
+  );
+  assert.equal(queuedApproved2, 1);
+
+  await f.drain();
+
+  assert.equal(f.managerRequests.length, 1, 'second approval must merge via standing rule continue_active with 0 extra LLM calls');
+  assert.equal(seenFacts?.bot_pull_request, false);
+  assert.equal(seenFacts?.bot_review_blocking?.blocking, true);
+  assert.equal(seenFacts?.bot_review_blocking?.head_sha, HEAD_A);
+  assert.equal(seenFacts?.bot_review_blocking?.has_changes_requested, true);
+  assert.equal(seenFacts?.bot_review_blocking?.has_blocking_check_run, true);
+  assert.deepEqual(seenFacts?.bot_review_blocking?.pending_blockers, [
+    { title: 'Confirm fallback behavior with maintainer', severity: 'high', needs_human: true },
+  ]);
+
+  // Verify the single review task woke for Round 2 and merged the second approval without spawning a second task.
+  assert.equal(copyGet(f.h.store, 'SELECT count(*) AS n FROM tasks').n, 1);
+  const resumedTask = copyGet(f.h.store, 'SELECT * FROM tasks WHERE id=?', taskId);
+  assert.equal(resumedTask.status, 'queued');
+  const resumedInput = JSON.parse(resumedTask.input);
+  assert.equal(resumedInput.round, 2);
+  assert.equal(resumedInput.trigger?.reason, 'review_submitted');
+  assert.equal(resumedInput.trigger?.state, 'approved');
+  assert.equal(resumedInput.merged_updates?.some(u => u.actor === 'carol' && u.state === 'approved'), true);
+
+  const events = await f.h.store.pg.sql`SELECT event_key, decision, model, rule FROM dispatch_events ORDER BY seq ASC`;
+  assert.equal(events.length, 2);
+  assert.equal(events[0].decision, 'continue');
+  assert.equal(events[0].model, 'Manager fixture');
+  assert.equal(events[1].decision, 'continue');
+  assert.equal(events[1].model, null);
+  assert.equal(JSON.parse(String(events[1].rule)).id, 'pull-request-update');
+
+  // 6. Round 2 publishes a clean pass -> dismisses old CHANGES_REQUESTED and flips launchpad/code-review green!
+  const passDelivery = {
+    target: { type: 'pr', number: 7 },
+    summary: 'Maintainer approved fallback choice; all blockers resolved.',
+    findings: [],
+    verdict: 'pass',
+    resolved_comments: [],
+    labels: [],
+    key: 'r2',
+  };
+  const passOut = await publishReviewDelivery(f.h.store, resumedTask, passDelivery, new Redactor(), async () => {}, () => {}, f.githubUrl);
+  assert.equal(passOut.ok, true);
+  assert.equal(passOut.blocking, false);
+  assert.equal(passOut.check_run?.conclusion, 'success');
+  assert.equal(f.ghState.dismissals.length, 1, 'old bot CHANGES_REQUESTED review must be dismissed on pass');
+  assert.equal(f.ghState.checkRuns.at(-1)?.conclusion, 'success');
+
+  const passAt = '2026-12-26T01:10:00.000Z';
+  const passResult = { review_delivery: passDelivery, ...passOut, reviewed_sha: HEAD_A };
+  await seed(
+    f.h.store,
+    "UPDATE tasks SET status='succeeded', phase='done', result=?, updated_at=? WHERE id=?",
+    JSON.stringify(passResult),
+    passAt,
+    taskId,
+  );
+  await seed(
+    f.h.store,
+    `INSERT INTO task_history(task_id,type,actor,source_ref,caused_by,data,created_at)
+     VALUES(?,'delivery','framework','task_history:r2','[]',?,?)`,
+    taskId,
+    JSON.stringify(passResult),
+    passAt,
+  );
+
+  // 7. After Round 2 cleared the blocker, a subsequent empty-body APPROVED on HEAD_A is dropped at ingress (0 LLM)!
+  const afterClear = await queueWebhook(
+    f.h.store,
+    '101',
+    'pull_request_review',
+    {
+      action: 'submitted',
+      repository: { id: 101 },
+      sender: reviewer2,
+      pull_request: pr,
+      review: { id: 603, state: 'approved', body: '', author_association: 'MEMBER', user: reviewer2 },
+    },
+    'del-approved-after-clear',
+  );
+  await f.drain();
+  assert.equal(afterClear, 0);
+  assert.equal(f.managerRequests.length, 1);
+});
+
+test('evidence comments, PR body edits, and body-carrying APPROVED inject bot_review_blocking; stale queued approval short-circuits at 0 LLM after dismissal or pass', async t => {
+  const f = await createDispatchFixture(t);
+  const pr = {
+    number: 7,
+    state: 'open',
+    draft: false,
+    title: 'Add parser fallback',
+    body: 'Initial PR body',
+    user: author,
+    head: { sha: HEAD_A, ref: 'fix/parser' },
+    base: { ref: 'main' },
+  };
+  await seedCompletedBlockingReview(f);
+
+  // 1. Author posts an evidence comment on PR #7 (same head_sha) -> facts.bot_review_blocking is attached.
+  const commentQueued = await queueWebhook(
+    f.h.store,
+    '101',
+    'issue_comment',
+    {
+      action: 'created',
+      repository: { id: 101 },
+      sender: author,
+      issue: { number: 7, state: 'open', title: pr.title, body: pr.body, user: author, pull_request: { url: 'https://api.github.invalid/pulls/7' } },
+      comment: { id: 701, body: 'Attached test run output proving fallback works.', author_association: 'CONTRIBUTOR', user: author, html_url: 'https://github.invalid/pull/7#issuecomment-701' },
+    },
+    'del-evidence-comment',
+    pr,
+  );
+  assert.equal(commentQueued, 1);
+  const commentEvent = copyGet(f.h.store, "SELECT facts FROM dispatch_events WHERE delivery_id='del-evidence-comment'");
+  assert.equal(JSON.parse(commentEvent.facts).bot_review_blocking?.blocking, true);
+  assert.equal(JSON.parse(commentEvent.facts).bot_review_blocking?.head_sha, HEAD_A);
+
+  // 2. Author edits PR body on PR #7 (same head_sha) -> facts.bot_review_blocking is attached.
+  const editQueued = await queueWebhook(
+    f.h.store,
+    '101',
+    'pull_request',
+    {
+      action: 'edited',
+      repository: { id: 101 },
+      sender: author,
+      pull_request: { ...pr, body: 'Initial PR body\n\nVerification: npm test passed.' },
+      changes: { body: { from: pr.body } },
+    },
+    'del-pr-body-edit',
+  );
+  assert.equal(editQueued, 1);
+  const editEvent = copyGet(f.h.store, "SELECT facts FROM dispatch_events WHERE delivery_id='del-pr-body-edit'");
+  assert.equal(JSON.parse(editEvent.facts).bot_review_blocking?.blocking, true);
+
+  // 3. Body-carrying APPROVED review on PR #7 (same head_sha) -> facts.bot_review_blocking is attached.
+  const bodyApproveQueued = await queueWebhook(
+    f.h.store,
+    '101',
+    'pull_request_review',
+    {
+      action: 'submitted',
+      repository: { id: 101 },
+      sender: maintainer,
+      pull_request: pr,
+      review: { id: 610, state: 'approved', body: 'Approved fallback choice.', author_association: 'OWNER', user: maintainer },
+    },
+    'del-approved-body',
+  );
+  assert.equal(bodyApproveQueued, 1);
+  const bodyApproveEvent = copyGet(f.h.store, "SELECT facts FROM dispatch_events WHERE delivery_id='del-approved-body'");
+  assert.equal(JSON.parse(bodyApproveEvent.facts).bot_review_blocking?.blocking, true);
+
+  // Clear those 3 pending events before testing stale-unblocked empty approval short-circuit.
+  await seed(f.h.store, "UPDATE dispatch_events SET state='decided', decision='ignore'");
+
+  // 4. Queue an empty-body APPROVED while blocked, then clear the blocker via #389 native Dismiss review BEFORE dispatch runs.
+  const staleQueued = await queueWebhook(
+    f.h.store,
+    '101',
+    'pull_request_review',
+    {
+      action: 'submitted',
+      repository: { id: 101 },
+      sender: reviewer2,
+      pull_request: pr,
+      review: { id: 611, state: 'approved', body: '', author_association: 'MEMBER', user: reviewer2 },
+    },
+    'del-stale-approved',
+  );
+  assert.equal(staleQueued, 1);
+
+  const botReviewId = f.ghState.reviews.find(r => r.state === 'CHANGES_REQUESTED').id;
+  const dismissRes = await handleHumanReviewDismissal(
+    f.h.store,
+    '101',
+    'pull_request_review',
+    {
+      action: 'dismissed',
+      repository: { id: 101 },
+      sender: maintainer,
+      pull_request: pr,
+      review: { id: botReviewId, user: { id: 999, login: 'fixture-bot' }, state: 'dismissed' },
+      dismissal_message: 'Human override via Dismiss review',
+    },
+    'del-dismiss-389',
+    { githubUrl: f.githubUrl, nowMs: Date.parse('2026-12-26T01:20:00.000Z') },
+  );
+  assert.equal(dismissRes.handled, true);
+
+  // Drain: refreshPrBlockingFacts strips stale bot_review_blocking and Dispatcher ignores the empty approval with 0 LLM calls!
+  await f.drain();
+  assert.equal(f.managerRequests.length, 0, 'stale unblocked empty-body approval must settle at 0 LLM');
+  const staleDecided = copyGet(f.h.store, "SELECT state, decision, model, reason FROM dispatch_events WHERE delivery_id='del-stale-approved'");
+  assert.equal(staleDecided.state, 'decided');
+  assert.equal(staleDecided.decision, 'ignore');
+  assert.equal(staleDecided.model, null);
+  assert.match(staleDecided.reason, /阻塞评审已解除/);
+
+  // 5. After native #389 dismissal, a NEW empty-body APPROVED on HEAD_A is dropped at ingress (0 events, 0 LLM).
+  const postDismiss = await queueWebhook(
+    f.h.store,
+    '101',
+    'pull_request_review',
+    {
+      action: 'submitted',
+      repository: { id: 101 },
+      sender: maintainer,
+      pull_request: pr,
+      review: { id: 612, state: 'approved', body: '', author_association: 'MEMBER', user: maintainer },
+    },
+    'del-post-dismiss-approved',
+  );
+  assert.equal(postDismiss, 0);
+});
+
+test('empty-body APPROVED on blocked PR still filters outsider, Bot sender, PAT bot account, draft/closed PR, and new head_sha', async t => {
+  const f = await createDispatchFixture(t);
+  const pr = {
+    number: 7,
+    state: 'open',
+    draft: false,
+    title: 'Add parser fallback',
+    body: 'Initial PR body',
+    user: author,
+    head: { sha: HEAD_A, ref: 'fix/parser' },
+    base: { ref: 'main' },
+  };
+  await seedCompletedBlockingReview(f);
+
+  const sendApproval = (delivery, overrides) => queueWebhook(
+    f.h.store,
+    '101',
+    'pull_request_review',
+    {
+      action: 'submitted',
+      repository: { id: 101 },
+      sender: maintainer,
+      pull_request: pr,
+      review: { id: 700, state: 'approved', body: '', author_association: 'MEMBER', user: maintainer },
+      ...overrides,
+    },
+    delivery,
+  );
+
+  // Outsider (NONE) is filtered with outsider_comment, 0 tasks, 0 LLM.
+  assert.equal(await sendApproval('del-outsider', {
+    sender: stranger,
+    review: { id: 701, state: 'approved', body: '', author_association: 'NONE', user: stranger },
+  }), 0);
+  const outsiderRow = copyGet(f.h.store, "SELECT state, result FROM dispatch_events WHERE delivery_id='del-outsider'");
+  assert.equal(outsiderRow?.state, 'filtered');
+  assert.equal(JSON.parse(outsiderRow.result).filtered, 'outsider_comment');
+
+  // Bot sender, PAT repo bot account (type User matching github_actors), draft PR, closed PR, and newer HEAD_B are dropped silently.
+  for (const [delivery, overrides] of [
+    ['del-bot-sender', { sender: { type: 'Bot', login: 'ci[bot]', id: 888 }, review: { id: 702, state: 'approved', body: '', author_association: 'NONE' } }],
+    ['del-pat-bot', { sender: { type: 'User', login: 'fixture-bot', id: 999 }, review: { id: 703, state: 'approved', body: '', author_association: 'MEMBER' } }],
+    ['del-draft', { pull_request: { ...pr, draft: true }, review: { id: 704, state: 'approved', body: '', author_association: 'MEMBER' } }],
+    ['del-closed', { pull_request: { ...pr, state: 'closed' }, review: { id: 705, state: 'approved', body: '', author_association: 'MEMBER' } }],
+    ['del-new-head', { pull_request: { ...pr, head: { sha: HEAD_B, ref: 'fix/parser' } }, review: { id: 706, state: 'approved', body: '', author_association: 'MEMBER' } }],
+  ]) {
+    assert.equal(await sendApproval(delivery, overrides), 0, delivery);
+    assert.equal(copyGet(f.h.store, 'SELECT * FROM dispatch_events WHERE delivery_id=?', delivery), undefined, `${delivery} should produce no dispatch event`);
+  }
+
+  await f.drain();
+  assert.equal(f.managerRequests.length, 0);
+});

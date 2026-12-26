@@ -112,3 +112,18 @@ test('built-in Manager prompt assigns PR-Issue linkage responsibility without vi
     assert.ok(flat.includes(phrase), `missing Manager PR-Issue linkage phrase: ${phrase}`);
   }
 });
+
+test('built-in Manager prompt triggers same-head re-review when facts.bot_review_blocking is active while still ignoring pure approvals on non-blocking PRs (#429)', () => {
+  const flat = text.replace(/\s+/g, ' ');
+  for (const phrase of [
+    'ignoring pure approvals, thanks, or typos',
+    'facts.bot_review_blocking.blocking === true',
+    'pending_blockers',
+    'trusted human `APPROVED` review (with or without body)',
+    'same-head re-review triggers',
+    'dismiss old `CHANGES_REQUESTED`, and flip `launchpad/code-review` green',
+    'complementary to native GitHub Dismiss review',
+  ]) {
+    assert.ok(flat.includes(phrase), `missing #429 same-head blocking refresh phrase: ${phrase}`);
+  }
+});

@@ -20,6 +20,7 @@ import {
 } from './store.js';
 import { readStandingRules, ruleDecision } from './rules.js';
 import { managerDecision } from './manager.js';
+import { isEmptyApprovedPullRequestReview } from '../review/blocking-state.js';
 import { safeShutdown } from '../maintenance/safe-shutdown.js';
 
 export type Decider = (store: Store, context: DispatchContext) => Promise<Decision>;
@@ -124,16 +125,27 @@ export class Dispatcher {
         ? await ruleDecision(this.store, context, async (role, writes) => !await genericRefusal(this.store, context, role, writes, defaultTarget),
           await readStandingRules(this.store, String(event.repository_id)))
         : null;
-      const decision: Decision = ruled ?? (answering || (context.options.length || context.continuations.length)
-        ? await this.decide(this.store, context)
-        : {
-            decision: 'ignore',
-            option_ids: [],
-            model: null,
-            reason: context.unavailable.length
-              ? `没有可以新建的工作，也没有可续接的任务：${[...new Set(context.unavailable.map(work => work.reason))].join(' ')}`.slice(0, 1000)
-              : '没有可选的处理方式：相关工作已关闭，或可续接的任务已经结束。',
-          });
+      const staleUnblockedEmptyApproval = !answering && !ruled
+        && isEmptyApprovedPullRequestReview(event, context.facts as Record<string, any>)
+        && !(context.facts as any)?.bot_review_blocking?.blocking;
+      const decision: Decision = ruled
+        ?? (staleUnblockedEmptyApproval
+          ? {
+              decision: 'ignore',
+              option_ids: [],
+              model: null,
+              reason: '当前 head 的 Bot 阻塞评审已解除，无需再因空正文 APPROVED 触发复检。',
+            }
+          : (answering || (context.options.length || context.continuations.length)
+              ? await this.decide(this.store, context)
+              : {
+                  decision: 'ignore',
+                  option_ids: [],
+                  model: null,
+                  reason: context.unavailable.length
+                    ? `没有可以新建的工作，也没有可续接的任务：${[...new Set(context.unavailable.map(work => work.reason))].join(' ')}`.slice(0, 1000)
+                    : '没有可选的处理方式：相关工作已关闭，或可续接的任务已经结束。',
+                }));
       const applied = await applyDecision(this.store, event, {
         ...decision,
         seen: decision.seen ?? context.continuations.map(option => option.id),
@@ -195,6 +207,10 @@ export async function retryEvent(store: Store, repositoryId: string, id: string)
  * Production never uses it.
  */
 export function ruleDecider(context: DispatchContext): Decision {
+  if (isEmptyApprovedPullRequestReview(context.event, context.facts as Record<string, any>)
+    && !(context.facts as any)?.bot_review_blocking?.blocking) {
+    return { decision: 'ignore', option_ids: [], reason: 'rule: same-head bot blocking review already cleared', model: 'rule' };
+  }
   const updates = ['issue.updated', 'pull_request.updated', 'pull_request.synchronize', 'issue.mention', 'pull_request.mention', 'issue.labeled', 'pull_request.labeled'];
   const defaults = context.options.filter(option => option.default);
   const reviews = defaults.filter(option => option.work.startsWith('review.')), others = defaults.filter(option => !option.work.startsWith('review.'));

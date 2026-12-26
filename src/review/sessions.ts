@@ -66,6 +66,7 @@ export function updateFact(update: { id: number; data: any }) {
   return { id: update.id, reason: d.reason ?? null, push: pushUpdate(d), actor: d.actor ?? d.comment?.user?.login ?? d.review?.user?.login ?? null,
     // When the update joined the task (`at`, since #1100); older rows have the comment's or review's own time.
     at: d.at ?? d.comment?.created_at ?? d.review?.submitted_at ?? null, url: d.url || d.comment?.html_url || d.review?.html_url || null,
+    ...(d.state || d.review?.state ? { state: String(d.state ?? d.review?.state) } : {}),
     excerpt: clip(d.comment?.body ?? d.review?.body ?? (d.reason === 'issue_edited' || d.reason === 'pull_request_edited' ? d.object?.body : null), 600),
     ...(d.reason === 'pushed' ? { before: d.before ?? null, after: d.after ?? null } : {}),
     ...(d.reason === 'pull_request_head_changed' ? { before: d.previous_head ?? null, after: d.current_head ?? null } : {}),
