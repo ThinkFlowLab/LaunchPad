@@ -118,7 +118,7 @@ function piHarness<T>(spec:AgentSpec<T>):NonNullable<AgentSpec<T>['adapter']>{
    ...(spec.runAccess?.token?{run_token:spec.runAccess.token}:{}),
    github_host:githubHostFromApiUrl(spec.containerOptions?.githubApiUrl),
    ...(spec.containerOptions?.allowHttpGit?{allow_http_git:true}:{}),
-   system:spec.system,prompt:spec.prompt,accept_turn_result:!!spec.onTurnEnd,...(skillSetConfig?{skill_set:skillSetConfig}:{}),tools,control_tools:control,workspace_id:spec.roleWorkspace?.task.workspace_id??env.workspace.task.workspace_id,...(spec.harnessAccess?{native_access:spec.harnessAccess,native_workspace_id:spec.roleWorkspace?.task.workspace_id,native_fresh:spec.roleRun?.role==='qa'&&!spec.resumeMessage}:{}),
+   system:spec.system,prompt:spec.prompt,accept_turn_result:!!spec.onTurnEnd,...(skillSetConfig?{skill_set:skillSetConfig}:{}),tools,control_tools:control,workspace_id:spec.roleWorkspace?.task.workspace_id??env.workspace.task.workspace_id,...(spec.harnessAccess?{native_access:spec.harnessAccess,native_workspace_id:spec.roleWorkspace?.task.workspace_id,native_fresh:(spec.roleRun?.role==='qa'||spec.roleRun?.recovery_mode==='fresh_evaluation')&&!spec.resumeMessage}:{}),
    ...(bound?{native_session:{id:bound.sessionId,file:bound.transcript}}:{}),...(sessionStore?{session_store:sessionStore}:{}),session_key:spec.roleRun?.ephemeral?`ephemeral-${env.workspace.task.workspace_id}`:(spec.roleRun?.instance_id??spec.harnessSessionKey),
    // A run paused for maintenance (#1463) continues its reopened session with this message instead of its full prompt.
    ...(bound&&spec.resumeMessage?{resume:{message:spec.resumeMessage}}:{}),

@@ -7,6 +7,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { TaskRecords } from '../../../../dist/tasks/service.js';
+import { evaluateDelivery } from '../../../../dist/tasks/acceptance.js';
 import { runRole } from '../../../../dist/roles/run.js';
 import { runTeam } from '../../../../dist/roles/team.js';
 import { authorizeKnowledgeTask } from '../../../fixtures/knowledge-fixture.mjs';
@@ -182,6 +183,112 @@ test('a real Pi Manager and Dev paused mid-delegation continue after a restart w
   assert.deepEqual(copyAll(store, 'SELECT status FROM role_assignments').map(r => r.status), ['completed'], 'the same assignment continued');
   const recovered = copyAll(store, "SELECT role,recovery_mode FROM task_runs WHERE role IS NOT NULL AND status='succeeded' ORDER BY rowid");
   assert.deepEqual(recovered.map(r => [r.role, r.recovery_mode]), [['manager', 'native_resume'], ['dev', 'native_resume']]);
+});
+
+// #428: Independent QA (evaluator on Pi) paused during safe shutdown resumes its own paused Pi session cleanly instead
+// of failing admission with unsupported_capability: fresh_context; legacy pre-upgrade paused state (without run_id)
+// also resumes via session_bound proof, while a changed candidate discards stale state and starts a fresh evaluation.
+test('real Pi independent QA paused during safe shutdown resumes without fresh_context refusal and isolates new candidates (#428)', { skip, timeout: 180000 }, async t => {
+  const { safeShutdown, maintenanceResumeMessage } = await import('../../../../dist/maintenance/safe-shutdown.js');
+  t.after(() => safeShutdown.reset());
+  const root = mkdtempSync(join(tmpdir(), 'bot-pi-qa-pause-')), store = await createPiTestStore(root), manager = new LocalManager('101', root), bodies = [];
+  t.after(async () => { await manager.recover(); store.close(); rmSync(root, { recursive: true, force: true }); });
+  const lastUser = body => text(body.messages.filter(m => m.role === 'user').at(-1)?.content);
+  let pauseNextToolTurn = false;
+  const model = createServer(async (req, res) => {
+    let raw = ''; for await (const chunk of req) raw += chunk; const body = JSON.parse(raw); bodies.push(body);
+    const done = results(body.messages);
+    let message;
+    if (!done.length) {
+      if (pauseNextToolTurn && !safeShutdown.pausing) {
+        pauseNextToolTurn = false;
+        safeShutdown.begin({ waitMs: 120000, by: 'test' });
+      }
+      message = call('read_task_history', { offset: 0, limit: 5 });
+    } else {
+      message = call('submit_acceptance', { pass: true, issues: [] });
+    }
+    replyChatCompletion(res, message, { stream: Boolean(body.stream), usage: { prompt_tokens: 10, completion_tokens: 5 } });
+  });
+  model.listen(0, '127.0.0.1'); await once(model, 'listening'); t.after(() => new Promise(resolve => { model.close(resolve); model.closeAllConnections(); }));
+  await seedTable(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
+  await seedTable(store, "INSERT INTO repositories VALUES('101','fixture/pi-qa','o','a')");
+  await seedTable(store, 'INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', `http://127.0.0.1:${model.address().port}/v1`, 'fixture', store.secrets.seal({ value: 'pi-qa-pause-key' }, 'model:m'), 'now');
+  await seedTable(store, "INSERT INTO policies(repository_id,model_id,enabled,development_enabled) VALUES('101','m',1,1)");
+  const environment = await manager.call('PUT', '/v1/projects/101');
+  const workspaceId = randomBytes(24).toString('hex');
+  await seedTable(store, "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,attempt,generation,workspace_id) VALUES('t','101','task.request','running','acceptance','qa pause fixture','{}',1,?,?)", environment.generation, workspaceId);
+  const records = new TaskRecords(store);
+  await records.contract('t', { goal: 'verify fixture', scope: ['fixture'], criteria: ['Actual result'], endpoint: 'report' });
+  await roleApi(store, { id: 'admin', role: 'project_admin', repositories: ['101'] }, 'PUT', new URL('http://local/api/repositories/101/roles'), { expected_revision: 0, enabled: true, roles: [{ role_id: 'qa' }] });
+  const initTask = copyGet(store, "SELECT * FROM tasks WHERE id='t'");
+  assert.equal((await new Workspace(store, manager, initTask, new Redactor(), async () => {}, () => {}).call('init', { type: 'workspace_init' })).initialized, true);
+  const runQa = () => {
+    const task = copyGet(store, "SELECT * FROM tasks WHERE id='t'"), redactor = new Redactor(), guard = async () => {};
+    const workspace = new Workspace(store, manager, task, redactor, guard, () => {});
+    return evaluateDelivery(store, task, workspace, redactor, guard, false);
+  };
+  const evidenceCount = () => Number(copyGet(store, "SELECT count(*) n FROM task_history WHERE task_id='t' AND type='acceptance_evidence'").n);
+
+  // Scenario 1: QA paused mid-evaluation resumes its own Pi session cleanly without repeating tool calls or recording acceptance_fault.
+  await records.submit('t', [{ kind: 'report', reference: 'report-1.md', version: 'v1', content: { summary: 'first report' } }], [], { summary: 'first report' });
+  pauseNextToolTurn = true;
+  await assert.rejects(runQa(), error => error.code === 'maintenance_paused');
+  assert.equal(bodies.length, 1, 'QA paused before its second model request');
+  assert.equal(evidenceCount(), 1, 'the in-flight QA inspection tool completed before pausing');
+  assert.equal(Number(copyGet(store, "SELECT count(*) n FROM task_history WHERE task_id='t' AND type='acceptance_fault'").n), 0, 'maintenance pause is not an acceptance fault');
+  assert.equal(Number(copyGet(store, "SELECT count(*) n FROM task_history WHERE task_id='t' AND type='acceptance_paused'").n), 1);
+  const pausedQaRun = copyGet(store, "SELECT id,status,stop_reason FROM task_runs WHERE task_id='t' AND role='qa' ORDER BY rowid DESC LIMIT 1");
+  const pausedVerificationRun = copyGet(store, "SELECT status,stop_reason FROM task_runs WHERE task_id='t' AND kind='verification' ORDER BY rowid DESC LIMIT 1");
+  assert.deepEqual([pausedQaRun.status, pausedQaRun.stop_reason], ['stopped', 'maintenance_paused']);
+  assert.deepEqual([pausedVerificationRun.status, pausedVerificationRun.stop_reason], ['stopped', 'maintenance_paused']);
+  const pausedInstance = copyGet(store, "SELECT harness_state FROM role_instances WHERE task_id='t' AND role='qa'");
+  const pausedState = JSON.parse(pausedInstance.harness_state);
+  assert.ok(pausedState.sessionId && existsSync(pausedState.transcript), 'QA keeps its Pi session binding and transcript file');
+  assert.equal(pausedState.run_id, pausedQaRun.id, 'evaluator harness_state is stamped with its run_id');
+
+  safeShutdown.reset();
+  const verdict1 = await runQa();
+  assert.equal(verdict1.outcome, 'pass');
+  assert.equal(bodies.length, 2);
+  assert.equal(evidenceCount(), 1, 'resumed QA did not repeat its completed read_task_history tool');
+  assert.equal(lastUser(bodies.at(-1)), maintenanceResumeMessage, 'resumed QA continues with the maintenance resume message');
+  const resumedQaRun = copyGet(store, "SELECT id,status,recovery_mode,protocol_recovery,resume_from_run_id,admission FROM task_runs WHERE task_id='t' AND role='qa' ORDER BY rowid DESC LIMIT 1");
+  assert.deepEqual([resumedQaRun.status, resumedQaRun.recovery_mode, resumedQaRun.protocol_recovery, resumedQaRun.resume_from_run_id], ['succeeded', 'native_resume', 'native_resume', pausedQaRun.id]);
+  const resumedAdmission = JSON.parse(resumedQaRun.admission);
+  assert.equal(resumedAdmission.admitted, true);
+  assert.equal(resumedAdmission.provided.fresh_context.ok, true);
+  assert.equal(resumedAdmission.provided.fresh_context.basis, 'maintenance_paused_resume:' + pausedQaRun.id);
+
+  // Scenario 2: Legacy pre-upgrade paused QA state (no run_id in harness_state) still resumes via session_bound proof.
+  await records.submit('t', [{ kind: 'report', reference: 'report-2.md', version: 'v2', content: { summary: 'second report' } }], [], { summary: 'second report' });
+  pauseNextToolTurn = true;
+  await assert.rejects(runQa(), error => error.code === 'maintenance_paused');
+  const legacyState = JSON.parse(copyGet(store, "SELECT harness_state FROM role_instances WHERE task_id='t' AND role='qa'").harness_state);
+  delete legacyState.run_id;
+  await seedTable(store, "UPDATE role_instances SET harness_state=? WHERE task_id='t' AND role='qa'", JSON.stringify(legacyState));
+  safeShutdown.reset();
+  const verdict2 = await runQa();
+  assert.equal(verdict2.outcome, 'pass');
+  assert.equal(lastUser(bodies.at(-1)), maintenanceResumeMessage);
+  assert.equal(copyGet(store, "SELECT recovery_mode FROM task_runs WHERE task_id='t' AND role='qa' ORDER BY rowid DESC LIMIT 1").recovery_mode, 'native_resume');
+
+  // Scenario 3: If the candidate changes after QA was maintenance_paused, QA discards the old candidate's session
+  // and starts a clean fresh_evaluation instead of resuming stale context or failing admission.
+  await records.submit('t', [{ kind: 'report', reference: 'report-3.md', version: 'v3', content: { summary: 'third report' } }], [], { summary: 'third report' });
+  pauseNextToolTurn = true;
+  await assert.rejects(runQa(), error => error.code === 'maintenance_paused');
+  const staleSessionId = JSON.parse(copyGet(store, "SELECT harness_state FROM role_instances WHERE task_id='t' AND role='qa'").harness_state).sessionId;
+  await records.submit('t', [{ kind: 'report', reference: 'report-4.md', version: 'v4', content: { summary: 'fourth report' } }], [], { summary: 'fourth report' });
+  safeShutdown.reset();
+  const bodiesBeforeFresh = bodies.length;
+  const verdict4 = await runQa();
+  assert.equal(verdict4.outcome, 'pass');
+  const freshRun = copyGet(store, "SELECT recovery_mode,admission FROM task_runs WHERE task_id='t' AND role='qa' ORDER BY rowid DESC LIMIT 1");
+  assert.equal(freshRun.recovery_mode, 'fresh_evaluation');
+  assert.equal(JSON.parse(freshRun.admission).provided.fresh_context.basis, 'empty_session');
+  assert.notEqual(lastUser(bodies[bodiesBeforeFresh]), maintenanceResumeMessage, 'new candidate receives full fresh QA prompt');
+  assert.notEqual(JSON.parse(copyGet(store, "SELECT harness_state FROM role_instances WHERE task_id='t' AND role='qa'").harness_state).sessionId, staleSessionId, 'new candidate starts a brand new Pi session');
 });
 
 test('Pi gives unmatched reasoning model variants 32768 output ceiling and transparently downgrades on upstream 400 max_tokens limit', { skip, timeout: 90000 }, async t => {

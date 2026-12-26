@@ -32,7 +32,7 @@
 - **单调租约（`lease_epoch`）与短时运行令牌（`rrt_…`）**：
   - 每次绑定分配单调递增 `lease_epoch` 并签发 15 分钟续期运行令牌（仅存哈希，绑定租户/项目/任务/run/epoch/角色/能力）；新 run 接管或取消时旧令牌立即撤销，旧 epoch 迟到事件/提交全部拒绝。
 - **能力准入（`admitRun`）与累计预算**：
-  - 启动前对照驱动能力矩阵校验（`cancel`、`version_binding`、`output_validation`、`raw_evidence`、`fixed_candidate_read`、`fresh_context`），缺失即 `waiting_configuration`，不静默降级后端。
+  - 启动前对照驱动能力矩阵校验（`cancel`、`version_binding`、`output_validation`、`raw_evidence`、`fixed_candidate_read`、`fresh_context`），缺失即 `waiting_configuration`，不静默降级后端。对 `evaluator`（独立 QA），正常新验收要求空会话；仅当 `verifyPausedEvaluatorResume` 逐项核验当前恢复对应同一 QA 角色实例、同一 `lease_scope`/源基线/合同修订/候选快照与同家族驱动上最新一条 `stopped / maintenance_paused` 运行及其真实会话绑定证据（`session_bound` 或同 `run_id` 检查点）时，`admitRun` 才以 `maintenance_paused_resume:<run_id>` 放行 `fresh_context`，任何跨角色、跨候选或未验证的旧会话一律拒绝。
   - `metered` 预算按角色实例跨重试/恢复持续累计（token、请求数、工具数、墙钟时间），耗尽立即中断并撤销令牌；连续长耗时运行满 60 分钟及之后每 20 分钟向 Manager 发送 `long_execution_report` 而非粗暴强杀。Manager 对每份报告只做一次结构化模型请求：报告点名的证据（最近工具记录、检查点、交接输入、该次运行的配置）按 Manager 的知识权限预先附在请求里并限长，唯一的工具是必须调用的 `submit_long_execution_decision`，只能对这次运行选择继续或停止，不能验收、发布或改验收标准。
   - 非任务角色对话把外部模型请求和 Harness 事件放入同一次调用的写入队列。Codex 回合开始时先提交待确认记录，收到用量后再更新同一行。对话返回前等待队列写完，记账失败会使本次调用失败。
   - Claude Code 的用量随标准输出到达。控制面先按帧顺序查询 PostgreSQL，已有网关计量的请求不重复入账，其余请求提交外部用量快照。每批输出处理完成后才检查累计预算和派发同批工具请求。工具请求与标准输出可能分批到达。已派发的工具在提交前复查预算时，也要等此时已解析的用量全部完成对账。计量查询失败时停止本次运行。
@@ -138,7 +138,7 @@
 - **先停进程再关网关**：`piAdapter` 收尾时，暂停的会话先经 runner 的 `workspace_agent_stop` 杀掉本工作区的 Pi 进程组（`state.json` 记为 `stopped`），再关闭网关会话、结束被扣住的请求，所以 Pi 不会为这次请求记下答复或错误。Pi SDK 每条会话记录都同步追加（`appendFileSync`），被扣住时所有工具结果都已在会话文件里。会话绑定（`harness_state`）保留，下一次运行照常重新打开。
 - **Claude Code 与 Codex**：两者的模型请求同样经这个网关（`withContainerHarnessSession` 注册的会话），安全点相同。被扣住后控制面经 `workspace_harness_interrupt`（`kill`）结束 CLI，再关闭网关会话；`harness_state` 里的会话绑定（Claude Code 的 `sessionId`、范围与 `inputHash`，Codex 的 thread）不清除。因为 `attempt` 和工作区都不变，下一次运行的范围、`inputHash` 和 cwd 与原来一致，照常走 `--resume <sid>` / `thread/resume`；恢复成功（`native_resume`）时发送 `resumeMessage` 作为这一轮的输入，取代完整提示词以及 Codex 对未确认回合的核对提示。第三方 CLI 的辅助请求（如 Claude Code 的子 Agent）无法区分，任何被扣住的请求都算安全点，即会话级恢复。模型来源为本机配置（`local_config`）的运行不注册模型网关会话（见上文），控制面没有可扣住的请求，这类运行不暂停，仍按原方式中断；iCode、WorkSwarm（ACP）也不参与暂停。
 - **上限时的截断**：`ModelGatewaySessionHandle.freeze()` 停止转发还没写到终止事件的主会话响应，Agent 看不到它，也不会据此执行工具；截住时运行同样暂停，这次请求恢复后重发。响应已经完整送达（终止事件那一块已写出）时 `freeze()` 返回 false，运行此时在执行工具，不算暂停。
-- **续接**：`prepareRun` 发现同一角色实例的上一次运行以 `maintenance_paused` 结束时，给运行带上 `resumeMessage`（`maintenanceResumeMessage`），Pi 的配置里成为 `resume.message`；QA 在这种情况下也续接自己的会话（同一次评估，不重做已跑过的检查）。runner 重新打开会话（`native_resume`）后，先把最后一条助手消息里没有结果的控制面工具调用（即暂停时 Manager 在等的委派）经邮箱重新发出，用控制面的真实答复补上工具结果，再用这条简短消息代替完整提示词继续；会话文件丢失时按 `rebuilt_from_task_records` 用完整提示词重建。重新发出的 `delegate_role` 输入键不变，命中同一个 `paused` 委派，工作角色以同样方式续接自己的会话。
+- **续接**：`prepareRun` 发现同一角色实例的上一次运行以 `maintenance_paused` 结束时，给运行带上 `resumeMessage`（`maintenanceResumeMessage`），Pi 的配置里成为 `resume.message`；独立 QA 仅在 `verifyPausedEvaluatorResume` 核验目标候选、合同修订、源基线与会话绑定均未变化时才续接自己的本次评估会话（不重做已跑过的检查，暂停时 `evaluateDelivery` 记 `acceptance_paused` 且 `verification` 运行以 `stopped / maintenance_paused` 结束而不记 `acceptance_fault`）；若期间候选/尝试/合同已变化或未完成会话绑定，则主动清空残留 `harness_state` 以干净 `fresh_evaluation` 重新评估。runner 重新打开会话（`native_resume`）后，先把最后一条助手消息里没有结果的控制面工具调用（即暂停时 Manager 在等的委派）经邮箱重新发出，用控制面的真实答复补上工具结果，再用这条简短消息代替完整提示词继续；会话文件丢失时按 `rebuilt_from_task_records` 用完整提示词重建。重新发出的 `delegate_role` 输入键不变，命中同一个 `paused` 委派，工作角色以同样方式续接自己的会话。
 
 ### 服务助手回合（`src/harness/service-session.ts`）
 

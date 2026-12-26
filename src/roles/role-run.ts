@@ -10,6 +10,7 @@ import { roleCapacity } from './board.js';
 import { historyData, resolvedTaskCandidate } from '../storage/payloads.js';
 import { oldRow, oldRows } from '../tasks/repo/shape.js';
 import { guardChanged } from '../tasks/guard-state.js';
+import { maintenancePaused } from '../maintenance/safe-shutdown.js';
 /**
  * Control-plane side of the RoleRun protocol. The rows it adds hang off the existing task_runs (one row per execution
  * attempt), role_instances and role_assignments; nothing here queues or completes tasks.
@@ -418,15 +419,121 @@ export class UnsupportedCapabilityError extends TaskError {
   }
 }
 
+export interface PausedEvaluatorResume {
+  run_id: string;
+  instance_id: string;
+  scope: string;
+  session_id: string;
+  harness_run_id?: string | null;
+}
+
+/**
+ * Verifies that an evaluator (independent QA) run is legitimately resuming its OWN exact paused evaluation
+ * after `maintenance_paused` (#428), rather than inheriting another role's or an earlier evaluation's session.
+ * All checks run directly against durable PostgreSQL state; declarations alone never satisfy `fresh_context`.
+ */
+export async function verifyPausedEvaluatorResume(s: Store, input: {
+  task_id: string;
+  role: string;
+  kind: string;
+  instance_id: string;
+  scope: string;
+  prior_run_id: string;
+  session_id: string;
+  harness_id: string;
+  harness_run_id?: string | null;
+  source_ref: string;
+  candidate_ref: CandidateRef | null;
+}): Promise<{ ok: true; evidence: string } | { ok: false; reason: string }> {
+  if (input.kind !== 'evaluator') return { ok: false, reason: 'not_evaluator' };
+  if (!input.session_id || typeof input.session_id !== 'string') return { ok: false, reason: 'missing_session_id' };
+  if (input.harness_run_id && input.harness_run_id !== input.prior_run_id) return { ok: false, reason: 'session_run_mismatch' };
+  const sql = s.pg.sql;
+  const [latest] = oldRows(await sql`SELECT id, task_id, role, status, stop_reason, lease_scope, run_context, admission
+    FROM task_runs WHERE role_instance_id = ${input.instance_id} ORDER BY seq DESC LIMIT 1`);
+  if (!latest || String(latest.id) !== input.prior_run_id) return { ok: false, reason: 'prior_run_not_latest' };
+  if (String(latest.task_id) !== input.task_id || String(latest.role) !== input.role) return { ok: false, reason: 'prior_run_scope_mismatch' };
+  if (String(latest.status) !== 'stopped' || String(latest.stop_reason) !== maintenancePaused) return { ok: false, reason: 'prior_run_not_maintenance_paused' };
+  if (String(latest.lease_scope ?? '') !== input.scope) return { ok: false, reason: 'lease_scope_changed' };
+  let earlier: RunContext | null = null;
+  try { earlier = latest.run_context ? JSON.parse(String(latest.run_context)) as RunContext : null; } catch { earlier = null; }
+  if (!earlier || earlier.task_id !== input.task_id || earlier.assignment_id !== input.scope) return { ok: false, reason: 'prior_context_mismatch' };
+  if (earlier.execution_context?.role_instance_id !== input.instance_id || earlier.execution_context?.role !== input.role || earlier.execution_context?.kind !== 'evaluator') {
+    return { ok: false, reason: 'prior_role_mismatch' };
+  }
+  if (earlier.source_ref !== input.source_ref) return { ok: false, reason: 'source_ref_changed' };
+  if (earlier.contract_revision !== await contractRevision(s, input.task_id)) return { ok: false, reason: 'contract_revision_changed' };
+  if (contentHash(earlier.candidate_ref ?? null) !== contentHash(input.candidate_ref ?? null)) return { ok: false, reason: 'candidate_changed' };
+  if (typeof earlier.harness_revision !== 'string' || !earlier.harness_revision.startsWith(input.harness_id + '@')) return { ok: false, reason: 'harness_changed' };
+  if (latest.admission !== null && latest.admission !== undefined) {
+    let priorAdmission: any = null;
+    try { priorAdmission = JSON.parse(String(latest.admission)); } catch { priorAdmission = null; }
+    if (!priorAdmission || priorAdmission.admitted !== true) return { ok: false, reason: 'prior_run_unadmitted' };
+  }
+  const [boundRow] = oldRows(await sql`SELECT e.history_ref, h.data
+    FROM role_run_events e
+    JOIN task_history h ON h.task_id = e.task_id AND ${sql.unsafe(eventHistory)}
+    WHERE e.run_id = ${input.prior_run_id} AND e.type = 'session_bound'
+    ORDER BY e.seq DESC LIMIT 1`);
+  if (boundRow) {
+    try {
+      const parsed = JSON.parse(await historyData(s, boundRow));
+      const boundSessionId = parsed?.data?.session_id ?? parsed?.data?.sessionId;
+      if (boundSessionId === input.session_id) return { ok: true, evidence: String(boundRow.history_ref) };
+      return { ok: false, reason: 'session_id_mismatch' };
+    } catch {
+      return { ok: false, reason: 'session_bound_unreadable' };
+    }
+  }
+  if (input.harness_run_id === input.prior_run_id) {
+    const [checkpointRow] = oldRows(await sql`SELECT id, data FROM task_history
+      WHERE task_id = ${input.task_id} AND run_id = ${input.prior_run_id} AND type = 'role_run_checkpoint'
+      ORDER BY id DESC LIMIT 1`);
+    if (checkpointRow) {
+      try {
+        const parsed = JSON.parse(await historyData(s, checkpointRow));
+        if (parsed?.session?.external_session?.session_id === input.session_id) {
+          return { ok: true, evidence: 'task_history:' + checkpointRow.id };
+        }
+      } catch {}
+    }
+  }
+  return { ok: false, reason: 'session_binding_unverified' };
+}
+
 export async function admitRun(s: Store, input: { task: Row; role: string; kind: string; harness: { id: string; version: string; capabilities?: HarnessCapabilities }; environment: { id: string } | null;
-  environmentFacts?: EnvironmentFacts | null; candidate: { ref: CandidateRef | null; evidence: string | null }; source_ref: string; fresh: boolean; validated: boolean; snapshot_id: string; record?: boolean; required?: CapabilityName[] }) {
+  environmentFacts?: EnvironmentFacts | null; candidate: { ref: CandidateRef | null; evidence: string | null }; source_ref: string; fresh: boolean; validated: boolean; snapshot_id: string; record?: boolean; required?: CapabilityName[]; paused_resume?: PausedEvaluatorResume | null }) {
   const c = input.harness.capabilities ?? {}, provided: Record<string, { ok: boolean; basis: string; evidence?: string | null }> = {};
   provided.cancel = { ok: c.cancel === 'abort_signal' || c.cancel === 'protocol_then_kill', basis: `harness:${c.cancel ?? 'undeclared'}` };
   provided.version_binding = { ok: c.version_binding === true && /^[a-f0-9]{64}$/.test(input.snapshot_id), basis: 'role_snapshots:' + input.snapshot_id };
   provided.output_validation = { ok: c.output_validation === true && input.validated, basis: input.validated ? 'framework_validator' : 'no_validator' };
   provided.raw_evidence = { ok: c.raw_evidence === 'control_plane_tools' || c.raw_evidence === 'task_tools', basis: `harness:${c.raw_evidence ?? 'undeclared'}` };
   provided.run_isolation = { ok: false, basis: 'shared_project_computer' };
-  provided.fresh_context = { ok: c.fresh_context === true && input.fresh, basis: input.fresh ? 'empty_session' : 'session_present' };
+  if (input.fresh) {
+    provided.fresh_context = { ok: c.fresh_context === true, basis: 'empty_session' };
+  } else if (input.paused_resume) {
+    const canResume = c.fresh_context === true && Array.isArray(c.recovery) && c.recovery.includes('native_resume');
+    const verified = canResume
+      ? await verifyPausedEvaluatorResume(s, {
+          task_id: String(input.task.id),
+          role: input.role,
+          kind: input.kind,
+          instance_id: input.paused_resume.instance_id,
+          scope: input.paused_resume.scope,
+          prior_run_id: input.paused_resume.run_id,
+          session_id: input.paused_resume.session_id,
+          harness_id: input.harness.id,
+          harness_run_id: input.paused_resume.harness_run_id ?? null,
+          source_ref: input.source_ref,
+          candidate_ref: input.candidate.ref,
+        })
+      : { ok: false as const, reason: 'harness_capability_missing' };
+    provided.fresh_context = verified.ok
+      ? { ok: true, basis: 'maintenance_paused_resume:' + input.paused_resume.run_id, evidence: verified.evidence }
+      : { ok: false, basis: 'session_present', evidence: verified.reason };
+  } else {
+    provided.fresh_context = { ok: false, basis: 'session_present' };
+  }
   const ref = input.candidate.ref;
   // A code candidate counts as fixed only with the candidate record evidence; other kinds are immutable records.
   provided.fixed_candidate_read = ref?.kind === 'code' ? { ok: !!input.candidate.evidence, basis: 'checkout_tree:' + ref.tree_hash, evidence: input.candidate.evidence } : { ok: true, basis: ref ? `${ref.kind}:${ref.ref}` : input.source_ref };

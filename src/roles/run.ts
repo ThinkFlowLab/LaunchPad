@@ -16,7 +16,7 @@ import { environmentProfiles } from './catalog.js';
 import { TaskToolGateway,gatewayToolNames,gatewayCapabilities } from './gateway.js';
 import { roleRunProtocol,validateCandidateRef,contentHash,protocolRecovery,type Budget,type CandidateRef,type RunContext,type RunEvent } from './protocol.js';
 import { roleCapacity } from './board.js';
-import { admitRun,allocateLease,appendRunEvent,assertLease,budgetExceeded,buildRunContext,callbackWrites,inputCandidate,instanceUsage,issueRunToken,leaseCurrent,planRecovery,recordCheckpoint,recordRunCliVersion,revokeRunTokens,runBudget,runEvents,scopeUsage,sourceRef,touchRunToken,updateRun,verifyRunToken,type CallbackWrites,type EnvironmentFacts } from './role-run.js';
+import { admitRun,allocateLease,appendRunEvent,assertLease,budgetExceeded,buildRunContext,callbackWrites,inputCandidate,instanceUsage,issueRunToken,leaseCurrent,planRecovery,recordCheckpoint,recordRunCliVersion,revokeRunTokens,runBudget,runEvents,scopeUsage,sourceRef,touchRunToken,updateRun,verifyPausedEvaluatorResume,verifyRunToken,type CallbackWrites,type EnvironmentFacts,type PausedEvaluatorResume } from './role-run.js';
 import { githubReadScopes } from './permissions.js';
 import { randomId } from '../core/security.js';
 import { traceEvent,endRun,withRunTraceScope } from '../tasks/trace.js';
@@ -249,28 +249,40 @@ async function prepareRun<T>(spec:AgentSpec<T>,role:string,assignment:string|und
  let released=false;const release=async()=>{if(released)return;released=true;await env.release?.();};
  try{
   const controlSession=options.controlSession===true;
+  // Admission context is computed first so evaluator paused-session continuation can be verified against the exact
+  // scope, candidate and contract revision before any stored harness state is loaded (#428).
+  const kind=snapshot.kind,evaluator=kind==='evaluator'||role==='qa',scope=await assignmentScope(s,task,instance,assignment);
+  const candidate=await inputCandidate(s,task,role,kind),runSourceRef=await sourceRef(s,task);
   // rebuildContext: the caller supplies the durable facts, so no stored conversation is restored (as for QA).
   const rebuild=options.rebuildContext||controlSession;
-  // A run paused for maintenance (#1463) continues in its own native session, QA's evaluation included.
-  const resumePaused=shared.priorRun?.stop_reason===maintenancePaused&&!rebuild;
-  const stored=cleanRoleMessages(JSON.parse(instance.session)),messages=rebuild||role==='qa'||persistence!=='checkpoint_transcript'?[]:stored;
+  const rawStoredState=JSON.parse(instance.harness_state??'{}');
+  let pausedEvaluatorResume:PausedEvaluatorResume|null=null;
+  if(evaluator&&!rebuild&&shared.priorRun?.stop_reason===maintenancePaused&&typeof rawStoredState?.sessionId==='string'&&rawStoredState.sessionId
+    &&driver.capabilities?.fresh_context===true&&driver.capabilities?.recovery?.includes('native_resume')){
+   const verified=await verifyPausedEvaluatorResume(s,{task_id:String(task.id),role,kind,instance_id:String(instance.id),scope,prior_run_id:String(shared.priorRun.id),
+    session_id:String(rawStoredState.sessionId),harness_id:driver.id,harness_run_id:typeof rawStoredState.run_id==='string'?rawStoredState.run_id:null,source_ref:runSourceRef,candidate_ref:candidate.ref});
+   if(verified.ok)pausedEvaluatorResume={run_id:String(shared.priorRun.id),instance_id:String(instance.id),scope,session_id:String(rawStoredState.sessionId),harness_run_id:typeof rawStoredState.run_id==='string'?rawStoredState.run_id:null};
+  }
+  // A run paused for maintenance (#1463) continues in its own native session; an evaluator (independent QA) resumes
+  // only when the exact same evaluation's paused session is verified, otherwise it starts a fresh evaluation.
+  const resumePaused=evaluator?pausedEvaluatorResume!==null:shared.priorRun?.stop_reason===maintenancePaused&&!rebuild;
+  const stored=cleanRoleMessages(JSON.parse(instance.session)),messages=rebuild||evaluator||persistence!=='checkpoint_transcript'?[]:stored;
   // A crash can leave an assistant tool batch partially answered. Mark absent receipts as
   // interrupted, never fabricate their observations; the role must query durable task facts.
   for(let i=0;i<messages.length;i++){const msg=messages[i];if(msg.role!=='assistant'||!msg.tool_calls?.length)continue;const replies=new Set<string>();let end=i+1;while(messages[end]?.role==='tool'){replies.add(messages[end].tool_call_id);end++;}const missing=msg.tool_calls.filter((c:any)=>!replies.has(c.id)).map((c:any)=>({role:'tool',tool_call_id:c.id,content:JSON.stringify({error:'interrupted_observation',instruction:'Inspect task records before repeating any action.'})}));messages.splice(end,0,...missing);i=end+missing.length-1;}
-  const qaState=role==='qa'&&!resumePaused||rebuild?{}:JSON.parse(instance.harness_state??'{}');
+  const qaState=evaluator&&!resumePaused||rebuild?{}:rawStoredState;
   // The starting recovery mode depends on the driver's session kind. An external session is pending until the agent binds
   // it (ACP session_bound then records native_resume or rebuilt_from_task_records); a Pi session is native_resume when its
   // live session is reattached or its bound session file is opened again (#1040), and the runner's session_bound corrects
   // the run when that file is gone.
-  const recover=role==='qa'&&!resumePaused?'fresh_evaluation':rebuild?'rebuilt_from_task_records':persistence==='external_session'?'external_session_pending'
+  const recover=evaluator&&!resumePaused?'fresh_evaluation':rebuild?'rebuilt_from_task_records':persistence==='external_session'?'external_session_pending'
    :persistence==='native_resume'?(env.pi?.resume||qaState.harness==='pi'&&qaState.sessionId?'native_resume':instance.sequence>0?'rebuilt_from_task_records':'new_session')
    :persistence==='checkpoint_transcript'?(messages.length?'checkpoint_transcript':'new_session'):instance.sequence>0?'rebuilt_from_task_records':'new_session';
   // Admission: what this kind and environment need against what the driver declares and the environment verified.
-  const kind=snapshot.kind,scope=await assignmentScope(s,task,instance,assignment);const candidate=await inputCandidate(s,task,role,kind);
   const profile=environmentProfiles.find(e=>e.id===snapshot.environment.id);
   // A Pi entry executor submits through its workflow session's finish tools and completion check, not spec.finish.
   const admission=await admitRun(s,{task,role,kind,harness:{id:driver.id,version:driver.version,capabilities:driver.capabilities},environment:profile?{id:profile.id}:null,
-   candidate,source_ref:await sourceRef(s,task),fresh:!messages.length&&!Object.keys(qaState).length,validated:!!(spec.finish||spec.validate||env.pi?.session),snapshot_id:resolved.id});
+   candidate,source_ref:runSourceRef,fresh:!messages.length&&!Object.keys(qaState).length,paused_resume:pausedEvaluatorResume,validated:!!(spec.finish||spec.validate||env.pi?.session),snapshot_id:resolved.id});
   const budget=runBudget(snapshot);
   // A cumulative budget already used up by earlier runs of this assignment stops before anything starts; no other model.
   if(cumulativeBudget(snapshot)){const reached=budgetExceeded(budget,await instanceUsage(s,instance.id));if(reached)stop('role_budget_exhausted','waiting_configuration',`${role}：本任务中这个角色的累计预算 ${reached} 已用尽；已有产物保留，提高预算后才能继续。`);}
@@ -329,6 +341,10 @@ async function prepareRun<T>(spec:AgentSpec<T>,role:string,assignment:string|und
   const live:Live={bound:null,exhausted:null,tools:0,writes,tokenError:null};
   const sequence=await reserveRoleSequence(s,task,instance.id,instance.snapshot_id??null);
   instance={...instance,sequence};
+  if(!controlSession&&evaluator&&!resumePaused&&Object.keys(rawStoredState).length>0){
+   await updateTaskRoleInstance(s,task,instance.id,{harness_state:'{}'},sequence);
+   instance={...instance,harness_state:'{}'};
+  }
   const operationId=`role-run:${instance.id}:${contentHash(scope).slice(0,16)}:${sequence-1}`;
   const saveInstance=(patch:Record<string,string>,retainTurn=false)=>writes.write(async()=>{
    const b=live.bound;
@@ -585,8 +601,9 @@ async function prepareRun<T>(spec:AgentSpec<T>,role:string,assignment:string|und
    if(previous){
     plan=await planRecovery(s,{previous_run_id:previous,checkpoint_ref:options.recover?.checkpoint_ref,capabilities:driver.capabilities,model_revision:ctx.model_revision,role_revision:ctx.role_revision,session_kind:recover,resumable_session:recover==='native_resume'||recover==='checkpoint_transcript'});
     if(plan.mode==='unsupported')stop('role_recovery_unsupported','waiting_configuration',`${role}（${driver.id}）无法恢复运行 ${previous}；不会伪造继续原进程。`);
-    // The mode is what this run actually does: QA always evaluates afresh, a pending external session settles on binding.
-    mode=role==='qa'?'rebuilt_from_task_records':recover==='external_session_pending'?null:protocolRecovery(recover)??(recover==='new_session'?'rebuilt_from_task_records':plan.mode);
+    // The mode is what this run actually does: a fresh QA evaluation does not reuse prior context, whereas a verified
+    // maintenance_paused QA continuation resumes its own native session; a pending external session settles on binding.
+    mode=evaluator&&!resumePaused?'rebuilt_from_task_records':recover==='external_session_pending'?null:protocolRecovery(recover)??(recover==='new_session'?'rebuilt_from_task_records':plan.mode);
    }
    await updateRun(s,runId,{run_context:JSON.stringify(ctx),resume_from_run_id:previous??null,admission:JSON.stringify(admission),protocol_recovery:mode,operation_id:operationId});
    const initialCliVersion=wrapped.harnessBinding?.cli_version??(typeof (wrapped.harnessPreparation as any)?.version==='string'?(wrapped.harnessPreparation as any).version:undefined)??(driver.tool_volume?driver.runtime?.version:undefined);
@@ -609,10 +626,16 @@ async function prepareRun<T>(spec:AgentSpec<T>,role:string,assignment:string|und
    live.onBound?.();
   };
   if(persistence!=='checkpoint_transcript')wrapped.session=undefined;
-  // The external session binding persists on the instance; QA always starts a new one, and narrow control-decision
-  // sub-sessions preserve the main role instance's session binding untouched.
-  wrapped.harnessState={value:qaState,save:controlSession?()=>{}:value=>saveInstance({harness_state:JSON.stringify(spec.redactor.clean(value))},
-   harness==='codex'&&value.lastTurnStatus==='inProgress'&&typeof value.lastTurnId==='string')};
+  // The external session binding persists on the instance; QA starts a new one unless resuming its own paused run,
+  // and narrow control-decision sub-sessions preserve the main role instance's session binding untouched.
+  wrapped.harnessState={value:qaState,save:controlSession?()=>{}:value=>{
+   const boundRunId=live.bound?.run_id;
+   const stamped=evaluator&&value&&typeof value==='object'&&!Array.isArray(value)&&Object.keys(value).length>0&&boundRunId
+    ?{...value,run_id:boundRunId}
+    :value;
+   return saveInstance({harness_state:JSON.stringify(spec.redactor.clean(stamped))},
+    harness==='codex'&&value.lastTurnStatus==='inProgress'&&typeof value.lastTurnId==='string');
+  }};
   if(driver.externalModel)wrapped.modelTrace={source:'external_harness',model:'unknown'};
   await driver.prepare?.(wrapped);
   // The driver decides the transport.
@@ -770,7 +793,7 @@ export async function runRole<T>(spec:AgentSpec<T>,role:string,assignment?:strin
  // under a legacy configuration keeps the definition it was pinned with.
  if(instance.snapshot_id!==resolved.id&&(!(resolved.snapshot.legacy&&!instance.snapshot_id)||legacyGuidanceSession(instance)))instance=(await rebind(s,task,instance,resolved,'delegation')).instance;
  const sourceInput=spec.prompt;
- const [priorRun]=oldRows(await s.pg.sql`SELECT id,stop_reason,assignment_id FROM task_runs WHERE role_instance_id=${String(instance.id)} ORDER BY seq DESC LIMIT 1`);
+ const [priorRun]=oldRows(await s.pg.sql`SELECT id,status,stop_reason,assignment_id,lease_scope,run_context FROM task_runs WHERE role_instance_id=${String(instance.id)} ORDER BY seq DESC LIMIT 1`);
  const priorSubmission=priorRun?.stop_reason==='role_result_invalid'?(await s.pg.sql`SELECT id FROM task_history WHERE run_id=${String(priorRun.id)} AND type='tool_started' AND task_history_field(data,'name')=${spec.finish?.name??''} ORDER BY id DESC LIMIT 1`)[0]:null;
  const previousRole=task.active_role;task.active_role=role;
  try{
@@ -800,8 +823,11 @@ export const roleRuns={
  async prepare<T>(spec:AgentSpec<T>,role:string,assignment?:string,harnessOverride?:string,options:RoleRunOptions={}){
   const s=spec.store,task=spec.task,instance=await roleInstance(s,task,role,harnessOverride,options.entryExecutor),resolved=await taskRole(s,task,role,harnessOverride,false,undefined,spec.model,options.entryExecutor);
   const bound=instance.snapshot_id!==resolved.id&&(!(resolved.snapshot.legacy&&!instance.snapshot_id)||legacyGuidanceSession(instance))?(await rebind(s,task,instance,resolved,'delegation')).instance:instance;
+  const [priorRun]=options.recover?.previous_run_id
+   ?oldRows(await s.pg.sql`SELECT id,status,stop_reason,assignment_id,lease_scope,run_context FROM task_runs WHERE id=${options.recover.previous_run_id} AND role_instance_id=${String(bound.id)} LIMIT 1`)
+   :oldRows(await s.pg.sql`SELECT id,status,stop_reason,assignment_id,lease_scope,run_context FROM task_runs WHERE role_instance_id=${String(bound.id)} ORDER BY seq DESC LIMIT 1`);
   const previousRole=task.active_role;task.active_role=role;
-  try{return await prepareRun(spec,role,assignment,harnessOverride,options,{resolved,instance:bound,continuation:null},{sourceInput:spec.prompt,priorRun:undefined,priorSubmission:null});}finally{task.active_role=previousRole;}
+  try{return await prepareRun(spec,role,assignment,harnessOverride,options,{resolved,instance:bound,continuation:null},{sourceInput:spec.prompt,priorRun,priorSubmission:null});}finally{task.active_role=previousRole;}
  },
  start:startRoleRun,events:roleRunEvents,checkpoint:checkpointRoleRun,cancel:cancelRoleRun,collect:collectRoleRun,
  async recover<T>(spec:AgentSpec<T>,role:string,assignment:string|undefined,previousRunId:string,checkpointRef?:string|null,harnessOverride?:string){

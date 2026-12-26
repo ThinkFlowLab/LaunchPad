@@ -20,6 +20,7 @@ export { acceptanceInstructions as acceptanceSystem } from '../roles/pool.js';
 import { acceptanceInstructions as acceptanceSystem } from '../roles/pool.js';
 import { acceptanceParticipation } from '../roles/participation.js';
 import { blobValue, isBlobRef, resolvedTaskCandidate, taskInput } from '../storage/payloads.js';
+import { isPaused } from '../maintenance/safe-shutdown.js';
 
 const tool = (name: string, description: string, properties: any, required: string[]) => ({
   type: 'function',
@@ -258,7 +259,7 @@ async function evaluateCandidate(store: Store, task: Row, workspace: Workspace, 
   const previousRun = task.trace_run_id;
   const verificationRun = await beginRun(store, task, 'verification', { evaluation_id: evaluationId, role: 'qa', prompt_source: 'configured_role', shell, source_tree: sourceTree });
   task.trace_run_id = verificationRun?.id;
-  let verificationOutcome: string | undefined, verificationFault: string | undefined;
+  let verificationOutcome: string | undefined, verificationFault: string | undefined, verificationPaused = false;
   const verification = workspace;
   try {
     const sourceInput = taskInput(store, task.input);
@@ -373,7 +374,12 @@ async function evaluateCandidate(store: Store, task: Row, workspace: Workspace, 
     return verdict;
   } catch (error) {
     verificationFault = (error as any).code || 'runtime_fault';
-    await records.history(task.id, 'acceptance_fault', { evaluation_id: evaluationId, candidate_id: candidate.id, elapsed_ms: Date.now() - start, code: (error as any).code || 'runtime_fault' });
+    if (isPaused(error)) {
+      verificationPaused = true;
+      await records.history(task.id, 'acceptance_paused', { evaluation_id: evaluationId, candidate_id: candidate.id, elapsed_ms: Date.now() - start, code: verificationFault });
+      throw error;
+    }
+    await records.history(task.id, 'acceptance_fault', { evaluation_id: evaluationId, candidate_id: candidate.id, elapsed_ms: Date.now() - start, code: verificationFault });
     if (['acceptance_output_invalid', 'agent_turn_limit', 'acceptance_budget_exhausted'].includes((error as any).code)) {
       const failures = Number((await store.pg.sql`SELECT count(*)::int AS n FROM task_history WHERE task_id=${String(task.id)} AND type='acceptance_fault' AND task_history_field(data,'candidate_id')=${candidate.id}
         AND task_history_field(data,'code') IN ('acceptance_output_invalid','agent_turn_limit','acceptance_budget_exhausted')`)[0]?.n || 0);
@@ -382,7 +388,7 @@ async function evaluateCandidate(store: Store, task: Row, workspace: Workspace, 
     if ((error as any).code === 'agent_turn_limit') return stop('acceptance_output_invalid', 'retry_wait', '轻量 QA 达到本轮轮次上限，候选已保留，自动重试。');
     throw error;
   } finally {
-    await endRun(store, verificationRun, verificationOutcome ? 'succeeded' : 'fault', verificationFault || verificationOutcome);
+    await endRun(store, verificationRun, verificationOutcome ? 'succeeded' : verificationPaused ? 'stopped' : 'fault', verificationFault || verificationOutcome);
     task.trace_run_id = previousRun;
   }
 }
