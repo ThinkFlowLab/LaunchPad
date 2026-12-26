@@ -56,7 +56,7 @@ test('post_review validates optional PR verdict, review_event (never APPROVE), a
     summary: 'Blocked by rubric',
     verdict: 'veto',
     review_event: 'REQUEST_CHANGES',
-    check_name: 'launchpad/bot-review',
+    check_name: ' launchpad/bot-review ',
   }, files);
   assert.equal(valid.ok, true);
   assert.equal(valid.value.verdict, 'veto');
@@ -69,9 +69,13 @@ test('post_review validates optional PR verdict, review_event (never APPROVE), a
   const badEvent = validateReviewDelivery(pr, { summary: 'Review', review_event: 'APPROVE' });
   assert.equal(badEvent.error.error, 'invalid_arguments');
   assert.match(badEvent.error.detail, /review_event/);
-  const badCheck = validateReviewDelivery(pr, { summary: 'Review', check_name: 'other/check' });
-  assert.equal(badCheck.error.error, 'invalid_arguments');
-  assert.match(badCheck.error.detail, /check_name/);
+  const longest = 'launchpad/' + 'a'.repeat(64);
+  assert.equal(validateReviewDelivery(pr, { summary: 'Review', check_name: longest }).value.check_name, longest);
+  for (const check_name of ['other/check', null, '', '  ', longest + 'a']) {
+    const badCheck = validateReviewDelivery(pr, { summary: 'Review', check_name });
+    assert.equal(badCheck.error.error, 'invalid_arguments');
+    assert.match(badCheck.error.detail, /check_name/);
+  }
 
   // All three Check/PR review signals are rejected on Issue targets.
   assert.equal(validateReviewDelivery(pr, { summary: 'Review', issue_number: 8, verdict: 'veto' }).error.error, 'invalid_arguments');

@@ -1,5 +1,5 @@
 import { GitHub } from '../github/client.js';
-import { CODE_REVIEW_CHECK_NAME } from './check-names.js';
+import { CODE_REVIEW_CHECK_NAME, normalizeReviewCheckName } from './check-names.js';
 import { HEX40 } from '../github/git-push.js';
 import { publicText } from '../core/redaction.js';
 import { Redactor, TaskError } from '../agent/common.js';
@@ -11,8 +11,7 @@ import { grantedWrites, reviewCheckGates, type ReviewCheckBlockingConclusion } f
 import { ownedBotPr, readBotBranchQaPass } from './repo.js';
 import type { ReviewScanResult } from './pre-scan.js';
 
-export { CODE_REVIEW_CHECK_NAME } from './check-names.js';
-export const REVIEW_CHECK_NAME_PATTERN = /^launchpad\/[a-z0-9][a-z0-9._-]{0,63}$/;
+export { CODE_REVIEW_CHECK_NAME, REVIEW_CHECK_NAME_PATTERN, normalizeReviewCheckName } from './check-names.js';
 const MAX_SUMMARY_CHARS = 4000;
 const MAX_REVIEW_EXCERPT_CHARS = 1800;
 const MAX_SCAN_ITEMS = 10;
@@ -143,14 +142,6 @@ const safeText = (value: unknown, redactor?: Pick<Redactor, 'publicationPattern'
   if (!raw) return '';
   return redactor ? publicText(raw, redactor) : raw;
 };
-
-export function normalizeReviewCheckName(raw?: unknown): string {
-  if (raw === undefined || raw === null || raw === '') return CODE_REVIEW_CHECK_NAME;
-  if (typeof raw !== 'string') throw new Error('invalid_check_run_name');
-  const trimmed = raw.trim();
-  if (!REVIEW_CHECK_NAME_PATTERN.test(trimmed)) throw new Error('invalid_check_run_name');
-  return trimmed;
-}
 
 /**
  * Converts blocking inline PR findings into GitHub Check Run annotations (max 50 per request).

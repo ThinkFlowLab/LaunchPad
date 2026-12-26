@@ -7,8 +7,10 @@ import {
   CODE_REVIEW_CHECK_NAME,
   humanDismissOverrideCheckOutput,
   normalizeReviewCheckName,
+  REVIEW_CHECK_NAME_PATTERN,
   resolveCheckRunTimestamp,
 } from '../../../../dist/review/check-run.js';
+import * as checkNames from '../../../../dist/review/check-names.js';
 import { Redactor } from '../../../../dist/agent/common.js';
 
 const scan = (status, findings = [], extra = {}) => ({
@@ -101,8 +103,15 @@ test('reviewSummary excerpt and inline blocking annotations are redacted and cap
   assert.doesNotMatch(annotations[0].message, /ghp_secret_value_999999/);
 });
 
-test('normalizeReviewCheckName enforces launchpad/* namespace', () => {
-  assert.equal(normalizeReviewCheckName(undefined), 'launchpad/code-review');
+test('check-run exposes the same naming rules as check-names', () => {
+  assert.equal(CODE_REVIEW_CHECK_NAME, checkNames.CODE_REVIEW_CHECK_NAME);
+  assert.equal(REVIEW_CHECK_NAME_PATTERN, checkNames.REVIEW_CHECK_NAME_PATTERN);
+  assert.equal(normalizeReviewCheckName, checkNames.normalizeReviewCheckName);
+});
+
+test('normalizeReviewCheckName defaults empty names and enforces the launchpad/* namespace', () => {
+  for (const raw of [undefined, null, '']) assert.equal(normalizeReviewCheckName(raw), 'launchpad/code-review');
+  assert.throws(() => normalizeReviewCheckName('  '), /invalid_check_run_name/);
   assert.equal(normalizeReviewCheckName('launchpad/security-gate.v1'), 'launchpad/security-gate.v1');
   assert.throws(() => normalizeReviewCheckName('custom/code-review'), /invalid_check_run_name/);
   assert.throws(() => normalizeReviewCheckName('launchpad/Bad Name'), /invalid_check_run_name/);

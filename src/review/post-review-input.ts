@@ -5,7 +5,8 @@ import { normalizeRuleId } from './rule-catalog.js';
 import { humanDecisionSchema, validateHumanDecision, type HumanDecisionCard } from '../board/decision.js';
 import type { Row } from '../storage/database.js';
 import type { ReviewOverlapReport } from './pr-overlap.js';
-import { REVIEW_CHECK_NAME_PATTERN, type ReviewVerdictSignal } from './check-run.js';
+import { REVIEW_CHECK_NAME_PATTERN } from './check-names.js';
+import type { ReviewVerdictSignal } from './check-run.js';
 import {
   complianceProblem,
   linkedIssueNumberList,
