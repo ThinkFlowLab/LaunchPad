@@ -14,7 +14,8 @@ import {
 import { evaluateApproval } from '../../../../dist/approval/engine.js';
 import { evaluateApprovalGate } from '../../../../dist/approval/gate/service.js';
 import { approvalGateMergeDecision } from '../../../../dist/approval/gate/enqueue.js';
-import { GATE_INCREMENT_SYSTEM, buildIncrementMessages, parseIncrementOutput } from '../../../../dist/approval/gate/increment-review.js';
+import { GATE_INCREMENT_LIMITS, GATE_INCREMENT_MAX_OUTPUT_TOKENS, GATE_INCREMENT_SYSTEM, GATE_INCREMENT_TIMEOUT_MS, buildIncrementMessages, parseIncrementOutput } from '../../../../dist/approval/gate/increment-review.js';
+import { GATE_CLASSIFIER_MAX_OUTPUT_TOKENS, GATE_CLASSIFIER_TIMEOUT_MS } from '../../../../dist/approval/gate/classifier.js';
 import { buildInvalidationComment, STICKY_COMMENT_MARKER } from '../../../../dist/approval/gate/invalidation-comment.js';
 import { GateClassifierUnavailable } from '../../../../dist/approval/gate/model.js';
 import { buildGateCheckView, buildGateFailureView, STICKY_REASON_LABEL } from '../../../../dist/approval/gate/render.js';
@@ -203,6 +204,22 @@ test('approval stickiness second request: the change and the reviews travel as d
   }
 });
 
+test('approval stickiness second request: every line is shown with the sign of what happened since the approval', () => {
+  // The approved commit added `kept` and `gone` and removed `victim`. The head adds `fresh`, removes `restored`, no
+  // longer adds `gone` and no longer removes `victim`.
+  const bound = [file('src/report.ts', '@@ -1,3 +1,3 @@\n-base\n+kept\n+gone\n-victim', 'b')];
+  const current = [file('src/report.ts', '@@ -1,3 +1,3 @@\n-base\n+kept\n+fresh\n-restored', 'c')];
+  const waiting = decide({ reviews: [review({ commit_id: BOUND })], current: snapshot(HEAD, current), snapshots: new Map([[BOUND, snapshot(BOUND, bound)]]) });
+  const increment = waiting.reviews[0].increment[0];
+  // The lines the head's listing has beyond the approved commit's, and the reverse.
+  assert.deepEqual(increment.added_lines, ['+fresh', '-restored']);
+  assert.deepEqual(increment.removed_lines, ['+gone', '-victim']);
+  const { files: [shown] } = JSON.parse(buildIncrementMessages({ title: 'Fix "the" report', review: waiting.reviews[0], ttlDays: 30 }).user).change_since_approval;
+  // Added since: `fresh`. Removed since: `restored`. No longer added: `gone`. No longer removed: `victim`.
+  assert.deepEqual(shown.added_lines, ['+fresh', '-restored']);
+  assert.deepEqual(shown.removed_lines, ['-gone', '+victim']);
+});
+
 test('approval stickiness storage: writing a head keeps only what a later evaluation reads', async () => {
   const statements = [];
   const sql = async (strings, ...values) => { statements.push({ text: strings.join('?').trimStart(), values }); return []; };
@@ -213,23 +230,39 @@ test('approval stickiness storage: writing a head keeps only what a later evalua
   ];
   await writeStickyState(store, REPO, 7, { snapshot: snapshot(HEAD, listing('+new')), decisions, keepSnapshots: [BOUND], initiator: 'approval_check', policyRevision: 3 });
   const texts = statements.map(statement => statement.text);
-  assert.match(texts[0], /^INSERT INTO approval_head_snapshots/);
-  assert.match(texts[1], /^INSERT INTO approval_sticky_decisions/);
+  // Whether the head was announced is read first; it was not, so nothing is announced again.
+  assert.match(texts[0], /^SELECT 1 FROM approval_sticky_decisions/);
+  assert.match(texts[1], /^INSERT INTO approval_head_snapshots/);
   assert.match(texts[2], /^INSERT INTO approval_sticky_decisions/);
-  assert.match(texts[3], /^DELETE FROM approval_sticky_decisions/);
-  assert.match(texts[4], /^DELETE FROM approval_head_snapshots/);
-  assert.deepEqual(statements[4].values.at(-1), [HEAD, BOUND]);
-  assert.deepEqual(statements[3].values, [REPO, 7, HEAD]);
+  assert.match(texts[3], /^INSERT INTO approval_sticky_decisions/);
+  assert.match(texts[4], /^DELETE FROM approval_sticky_decisions/);
+  assert.match(texts[5], /^DELETE FROM approval_sticky_decisions/);
+  assert.match(texts[6], /^DELETE FROM approval_head_snapshots/);
+  assert.deepEqual(statements[6].values.at(-1), [HEAD, BOUND]);
+  assert.deepEqual(statements[5].values, [REPO, 7, HEAD]);
+  // Every reviewer this write decides on keeps the row kept for them on the head.
+  assert.deepEqual(statements[4].values.slice(0, 4), [REPO, 7, HEAD, ['id:111', 'id:222']]);
+  // A reviewer the head no longer decides on, because their approval was withdrawn, loses that row.
+  statements.length = 0;
+  await writeStickyState(store, REPO, 7, { snapshot: snapshot(HEAD, listing('+new')), decisions: decisions.slice(0, 1), keepSnapshots: [], initiator: 'approval_check', policyRevision: 3 });
+  assert.deepEqual(statements[3].values.slice(0, 4), [REPO, 7, HEAD, ['id:111']]);
+  // A head whose invalidation was announced stays announced on the invalidated rows that remain.
+  const announcedSql = async (strings, ...values) => { const rows = await sql(strings, ...values); return strings.join('?').includes('SELECT 1') ? [{ '?column?': 1 }] : rows; };
+  statements.length = 0;
+  await writeStickyState({ pg: { sql: announcedSql, transaction: async fn => fn(announcedSql) } }, REPO, 7, { snapshot: snapshot(HEAD, listing('+new')), decisions, keepSnapshots: [], initiator: 'approval_check', policyRevision: 3 });
+  assert.match(statements[5].text, /^UPDATE approval_sticky_decisions SET comment_posted = 1/);
+  assert.match(statements[5].text, /outcome = 'invalidated'/);
+  assert.deepEqual(statements[5].values, [REPO, 7, HEAD]);
   // An incomplete listing is never stored, and a listing too large for the second stage keeps its fingerprint only.
   statements.length = 0;
   const huge = [file('src/report.ts', `+${'x'.repeat(STICKY_LIMITS.max_snapshot_chars)}`)];
   await writeStickyState(store, REPO, 7, { snapshot: { ...snapshot(HEAD, huge), fingerprint: null }, decisions: [], keepSnapshots: [], initiator: 'approval_check', policyRevision: 3 });
-  assert.deepEqual(statements.map(statement => statement.text.slice(0, 6)), ['DELETE', 'DELETE']);
+  assert.deepEqual(statements.map(statement => statement.text.slice(0, 6)), ['SELECT', 'DELETE', 'DELETE', 'DELETE']);
   statements.length = 0;
   await writeStickyState(store, REPO, 7, { snapshot: snapshot(HEAD, huge), decisions: [], keepSnapshots: [], initiator: 'approval_check', policyRevision: 3 });
-  const stored = JSON.parse(statements[0].values.at(-1));
+  const stored = JSON.parse(statements[1].values.at(-1));
   assert.equal(stored[0].patch, null);
-  assert.equal(statements[0].values[3].length, 64);
+  assert.equal(statements[1].values[3].length, 64);
 });
 
 /** A GitHub client answering the reads of one head, recording every write. */
@@ -278,6 +311,7 @@ function fakeStore(options = {}) {
   const writes = [];
   const actionWrites = [];
   const stickyWrites = [];
+  const sweepRecords = [];
   const policy = 'policy' in options ? options.policy : policyDocument(options.policyOverrides);
   const sql = async (strings, ...values) => {
     if (Array.isArray(strings) && !strings.raw) return strings.join(',');
@@ -287,6 +321,7 @@ function fakeStore(options = {}) {
       if (options.failStickyWrite) throw new Error('connection reset');
       return [];
     }
+    if (text.includes('approval_sweep_closed_prs')) { sweepRecords.push(text.trimStart().slice(0, 40)); return []; }
     if (text.includes('INSERT INTO approval_gate_evaluations')) { writes.push(Object.fromEntries(EVALUATION_COLUMNS.map((column, index) => [column, values[index]]))); return []; }
     if (text.includes('INSERT INTO approval_gate_actions')) { actionWrites.push(values); return []; }
     if (text.includes('FROM repositories')) return [{ id: REPO, full_name: 'o/r', owner_id: '9', account_id: 'acc' }];
@@ -305,21 +340,23 @@ function fakeStore(options = {}) {
     if (text.includes('bot_pull_requests')) return [];
     throw new Error(`unexpected query ${text.slice(0, 60)}`);
   };
-  return { pg: { sql, transaction: async fn => fn(sql) }, writes, actionWrites, stickyWrites };
+  return { pg: { sql, transaction: async fn => fn(sql) }, writes, actionWrites, stickyWrites, sweepRecords };
 }
 
-/** One model call per request: the risk classification is answered as the routine type, the increment as told. */
+/** One model call per request: the risk classification is answered as the routine type, the increment as told. The limits each binding is given are recorded. */
 function modelFactory(options = {}) {
   const calls = [];
-  const factory = async () => async messages => {
+  const limits = [];
+  const call = async messages => {
     const increment = messages.user.includes('change_since_approval');
     calls.push({ increment, user: messages.user });
     if (!increment) return '{"matched_risk_type_ids":["routine"]}';
     if (options.incrementThrows) throw new Error('503 model unavailable');
     return options.incrementAnswer ?? '{"keep":true}';
   };
-  if (options.unconfigured) return { calls, factory: async () => { throw new GateClassifierUnavailable(); } };
-  return { calls, factory };
+  const factory = async (...args) => { limits.push(args[2]); return call; };
+  if (options.unconfigured) return { calls, limits, factory: async () => { throw new GateClassifierUnavailable(); } };
+  return { calls, limits, factory };
 }
 
 const evaluate = (store, github, model, overrides = {}) => evaluateApprovalGate({
@@ -341,6 +378,9 @@ test('approval stickiness in the gate: an approval of the current head counts an
   assert.equal(result.record.qualifying_approvals, 1);
   // Only the risk classification reached the model: nothing was left for the second request.
   assert.deepEqual(model.calls.map(call => call.increment), [false]);
+  // An event that finds the pull request open releases it from the sweep's record of closed pull requests.
+  assert.equal(store.sweepRecords.length, 1);
+  assert.match(store.sweepRecords[0], /^DELETE FROM approval_sweep_closed_prs/);
   const insert = store.stickyWrites.find(write => write.text.startsWith('INSERT INTO approval_sticky_decisions'));
   assert.equal(insert.values[3], 'id:111');
   assert.equal(insert.values[5], 'kept_direct');
@@ -351,7 +391,7 @@ test('approval stickiness in the gate: an approval of the current head counts an
   // The head's listing is stored with it, and nothing of an earlier head is left.
   const snapshotInsert = store.stickyWrites.find(write => write.text.startsWith('INSERT INTO approval_head_snapshots'));
   assert.equal(snapshotInsert.values[2], HEAD);
-  assert.deepEqual(store.stickyWrites.map(write => write.text.match(/^(INSERT INTO|DELETE FROM) (approval_\w+)/).slice(1).join(' ')), ['INSERT INTO approval_head_snapshots', 'INSERT INTO approval_sticky_decisions', 'DELETE FROM approval_sticky_decisions', 'DELETE FROM approval_head_snapshots']);
+  assert.deepEqual(store.stickyWrites.map(write => write.text.match(/^(INSERT INTO|DELETE FROM) (approval_\w+)/).slice(1).join(' ')), ['INSERT INTO approval_head_snapshots', 'INSERT INTO approval_sticky_decisions', 'DELETE FROM approval_sticky_decisions', 'DELETE FROM approval_sticky_decisions', 'DELETE FROM approval_head_snapshots']);
   assert.equal(github.state.comments.length, 0);
   assert.ok(!github.state.calls.some(call => call.path.includes('/comments')));
 });
@@ -385,6 +425,14 @@ test('approval stickiness in the gate: the second request keeps a small change o
   assert.equal(result.record.outcome, 'satisfied');
   assert.deepEqual(model.calls.map(call => call.increment), [false, true]);
   assert.match(model.calls[1].user, /"removed_lines":\["-new"\]/);
+  // The second request is bound with its own limits: less output room than the classification, and more time.
+  assert.deepEqual(model.limits, [undefined, { timeoutMs: 30_000, maxOutputTokens: 64 }]);
+  assert.deepEqual(GATE_INCREMENT_LIMITS, { timeoutMs: GATE_INCREMENT_TIMEOUT_MS, maxOutputTokens: GATE_INCREMENT_MAX_OUTPUT_TOKENS });
+  assert.ok(GATE_INCREMENT_LIMITS.maxOutputTokens < GATE_CLASSIFIER_MAX_OUTPUT_TOKENS);
+  assert.ok(GATE_INCREMENT_LIMITS.timeoutMs > GATE_CLASSIFIER_TIMEOUT_MS);
+  const capped = modelFactory();
+  await evaluate(fakeStore({ snapshots: BOUND_SNAPSHOT(), boundEvaluations: BOUND_EVALUATION() }), fakeGithub({ bound: true }), capped, { classifierLimits: { timeoutMs: 1234, maxOutputTokens: 7 } });
+  assert.deepEqual(capped.limits[1], { timeoutMs: 1234, maxOutputTokens: 7 });
   assert.match(model.calls[1].user, /"added_lines":\["\+newer","\+extra"\]/);
   assert.match(model.calls[1].user, /"file_count":1/);
   assert.match(model.calls[1].user, /"body":"Looks good"/);
@@ -544,7 +592,12 @@ test('approval stickiness sweep: every candidate is evaluated with its stored tr
     { repository_id: REPO, pr_number: 9, head_sha: HEAD, trigger_source: 'a trigger of a newer platform' },
     { repository_id: REPO, pr_number: 10, head_sha: HEAD, trigger_source: 'checks_completed' },
   ];
-  const store = { pg: { sql: async strings => (strings.join('?').includes('LIMIT') && strings.join('?').includes('approval_gate_evaluations') ? candidates : []), transaction: async fn => fn() } };
+  const statements = [];
+  const store = { pg: { sql: async (strings, ...values) => {
+    const text = strings.join('?');
+    statements.push({ text, values });
+    return text.includes('LIMIT') && text.includes('approval_gate_evaluations') ? candidates : [];
+  }, transaction: async fn => fn() } };
   const evaluated = [];
   const result = await runApprovalStickinessSweep({ store, now: () => NOW, log: () => {}, evaluate: async options => {
     evaluated.push([options.prNumber, options.trigger]);
@@ -553,6 +606,10 @@ test('approval stickiness sweep: every candidate is evaluated with its stored tr
   } });
   assert.deepEqual(evaluated, [[7, 'pr_synchronize'], [8, 'review_changed'], [10, 'checks_completed']]);
   assert.deepEqual(result, { candidates: 4, evaluated: 1, skipped: 2, failed: 1 });
+  // A pull request the sweep found closed or gone is recorded, so it takes no further batch; it is released by the
+  // next evaluation an event makes of it. A pull request that failed or was never evaluated is left as it is.
+  const marks = statements.filter(statement => /^(INSERT INTO|DELETE FROM) approval_sweep_closed_prs/.test(statement.text.trimStart()));
+  assert.deepEqual(marks.map(statement => [statement.text.trimStart().slice(0, 6), statement.values]), [['INSERT', [REPO, 8, 'pull_request_closed']]]);
   // A database that cannot be read sweeps nothing and still does not throw.
   const blind = { pg: { sql: async () => { throw new Error('connection reset'); } } };
   assert.deepEqual(await runApprovalStickinessSweep({ store: blind, log: () => {}, evaluate: async () => assert.fail('nothing to evaluate') }), { candidates: 0, evaluated: 0, skipped: 0, failed: 0 });
@@ -578,12 +635,46 @@ test('approval stickiness timer: the daily task runs on its own timer, whatever 
   const cleanupSql = async () => [];
   let daily = 0;
   const cleanup = new RetentionCleanup({ pg: { sql: cleanupSql } }, undefined, { firstDelayMs: 1000, daily: async () => { daily++; if (daily === 2) throw new Error('boom'); } });
+  // A tick is synchronous, so the task's completion is let to settle between two ticks, as it does between two timers.
+  const settled = () => new Promise(resolve => setImmediate(resolve));
   cleanup.start();
   t.mock.timers.tick(1000);
   assert.equal(daily, 1);
+  await settled();
   t.mock.timers.tick(86_400_000);
   assert.equal(daily, 2);
   await cleanup.stop();
   t.mock.timers.tick(86_400_000);
   assert.equal(daily, 2);
+  // A cleanup stopped before its first pass starts neither task again.
+  let late = 0;
+  const early = new RetentionCleanup({ pg: { sql: async () => assert.fail('no cleanup after stop') } }, undefined, { firstDelayMs: 1000, daily: async () => { late++; } });
+  early.start();
+  await early.stop();
+  t.mock.timers.tick(86_400_000);
+  assert.equal(late, 0);
+  // stop() waits for a daily task in progress; a tick while it runs, or after stop(), starts nothing.
+  let finish = () => {};
+  let running = 0;
+  const slow = new RetentionCleanup({ pg: { sql: cleanupSql } }, undefined, { firstDelayMs: 1000, daily: () => { running++; return new Promise(resolve => { finish = resolve; }); } });
+  slow.start();
+  t.mock.timers.tick(1000);
+  assert.equal(running, 1);
+  t.mock.timers.tick(86_400_000);
+  assert.equal(running, 1);
+  let stopped = false;
+  const stopping = slow.stop().then(() => { stopped = true; });
+  await Promise.resolve();
+  assert.equal(stopped, false);
+  t.mock.timers.tick(86_400_000);
+  assert.equal(running, 1);
+  finish();
+  await stopping;
+  assert.equal(stopped, true);
+});
+
+test('approval stickiness wiring: the production entry starts the sweep on the retention cleanup\'s daily timer', () => {
+  const main = readFileSync(new URL('../../../../src/main.ts', import.meta.url), 'utf8');
+  assert.match(main, /import \{ runApprovalStickinessSweep \} from '\.\/approval\/gate\/sweep\.js';/);
+  assert.match(main, /new RetentionCleanup\(store, manager, \{ daily: \(\) => runApprovalStickinessSweep\(\{ store \}\) \}\)/);
 });

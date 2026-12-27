@@ -12,8 +12,8 @@ import { buildClassifierMessages, classifierEnabled, parseClassifierOutput } fro
 import { fetchGateChangedFiles, fetchGateHeadCheckRuns, fetchGatePullRequest, fetchGateReviews, gateApprovalActors, type GatePullRequest } from './collect.js';
 import { announceInvalidation } from './invalidation-comment.js';
 import { decideGateStickiness } from './sticky.js';
-import { markStickyCommentPosted, writeStickyState } from './sticky-storage.js';
-import { classifierFailureCategory, createProjectClassifier, GateClassifierUnavailable, type GateClassifierCall } from './model.js';
+import { markStickyCommentPosted, unmarkSweepClosedPr, writeStickyState } from './sticky-storage.js';
+import { classifierFailureCategory, createProjectClassifier, GateClassifierUnavailable, type GateClassifierCall, type GateClassifierCallOptions } from './model.js';
 import { approvalGateHeadEvaluated, autoEnqueueAfterEvaluation } from './enqueue.js';
 import { buildGateCheckView, buildGateFailureView, gateConclusion, gateOutcome } from './render.js';
 import { gateSignalViews, satisfiedGateSignals } from './signals.js';
@@ -50,6 +50,8 @@ export interface EvaluateApprovalGateOptions {
   github?: GitHub;
   githubUrl?: string;
   classifierFactory?: (store: Store, repositoryId: string) => Promise<GateClassifierCall>;
+  /** Injected by tests; the second request's own limits are used otherwise. */
+  classifierLimits?: GateClassifierCallOptions;
   now?: () => number;
   log?: GateLog;
 }
@@ -211,6 +213,8 @@ async function runEvaluation(options: EvaluateApprovalGateOptions, context: Eval
   const headSha = pullRequest.head_sha;
   if (!queueSha && eventHeadSha && eventHeadSha !== headSha) return { ok: true, skipped: 'stale_head' };
   if (pullRequest.state !== 'open' || pullRequest.merged) return { ok: true, skipped: 'pull_request_closed' };
+  // A pull request the sweep found closed or gone may be considered by the sweep again once an event finds it open.
+  await unmarkSweepClosedPr(context.store.pg.sql, context.repositoryId, prNumber).catch(() => undefined);
   // The suite may outlive the pull request's stay in the queue; a check on a commit nobody waits for is noise.
   if (queueSha && !await pullRequestInMergeQueue(github, prNumber)) return { ok: true, skipped: 'not_in_queue' };
   // The queue's check stands in for the head's: an enforced policy fails a head that was never evaluated.
@@ -265,6 +269,7 @@ async function runEvaluation(options: EvaluateApprovalGateOptions, context: Eval
     policyRevision: context.policyRevision,
     now: context.now,
     classifierFactory: options.classifierFactory,
+    classifierLimits: options.classifierLimits,
   });
   if (sticky.unavailable) return fail(context, 'classifier_unavailable', headSha, prNumber);
   const evaluation = sticky.decisions.some(decision => decision.outcome === 'invalidated')

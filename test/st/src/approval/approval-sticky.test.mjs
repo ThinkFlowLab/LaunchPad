@@ -53,7 +53,7 @@ function fakeGithub() {
     permissions: { checks: 'write', pull_requests: 'write', issues: 'write' },
     path: suffix => `/repos/acme/widget${suffix}`,
     async request(method, path, body) {
-      if (path === '/repos/acme/widget/pulls/7') return { number: 7, state: 'open', merged: false, draft: false, title: 'Add a report', user: { login: 'author' }, head: { sha: state.head }, base: { ref: 'main' }, changed_files: 1 };
+      if (path === '/repos/acme/widget/pulls/7') return { number: 7, state: state.closed ? 'closed' : 'open', merged: false, draft: false, title: 'Add a report', user: { login: 'author' }, head: { sha: state.head }, base: { ref: 'main' }, changed_files: 1 };
       if (path.startsWith('/repos/acme/widget/pulls/7/files?')) return state.files;
       if (path.startsWith('/repos/acme/widget/pulls/7/reviews?')) return state.reviews;
       if (path.startsWith('/repos/acme/widget/commits/') && path.includes('check-runs?')) return { check_runs: state.headChecks };
@@ -224,4 +224,38 @@ test('approval stickiness: the gate keeps a listing and a decision per head, dro
   assert.equal(unavailable.error_category, 'classifier_unavailable');
   assert.equal((await h.store.pg.sql`SELECT 1 FROM approval_sticky_decisions WHERE repository_id = '201'`)[0], undefined);
   assert.equal((await stickySweepCandidates(h.store.pg.sql, new Date(clock).toISOString())).length, 1);
+
+  // A reviewer whose approval went away leaves no row behind on the head: an approval that no longer exists must not
+  // refuse the head once the time it would have been valid for has passed.
+  await h.store.pg.sql`INSERT INTO github_repository_collaborators(installation_ref, repository_id, github_user_id, login, role)
+    VALUES ('11', '201', '222', 'other', 'write'), ('11', '201', '333', 'late', 'write')`;
+  clock = LATER + 60_000;
+  const submitted = new Date(clock - DAY).toISOString();
+  const opinion = (id, login, state, at) => ({ user: { login, id, type: 'User' }, state, commit_id: NEXT, submitted_at: at, body: '' });
+  github.state.reviews = [opinion(111, 'maint', 'APPROVED', submitted), opinion(222, 'other', 'APPROVED', submitted)];
+  assert.equal((await evaluate('review_changed', NEXT)).record.outcome, 'satisfied');
+  assert.deepEqual((await decisions()).map(row => [row.reviewer, row.outcome]), [['id:111', 'kept_direct'], ['id:222', 'kept_direct']]);
+  // The first reviewer's approval is dismissed; the second one still satisfies the policy.
+  github.state.reviews = [opinion(111, 'maint', 'DISMISSED', new Date(clock).toISOString()), opinion(222, 'other', 'APPROVED', submitted)];
+  assert.equal((await evaluate('review_changed', NEXT)).record.outcome, 'satisfied');
+  assert.deepEqual((await decisions()).map(row => row.reviewer), ['id:222']);
+  // A month later the second approval has run out of time and a third reviewer approves the same head.
+  clock += 31 * DAY;
+  github.state.reviews = [opinion(111, 'maint', 'DISMISSED', submitted), opinion(222, 'other', 'APPROVED', submitted), opinion(333, 'late', 'APPROVED', new Date(clock).toISOString())];
+  assert.equal((await evaluate('review_changed', NEXT)).record.outcome, 'satisfied');
+  assert.deepEqual((await decisions()).map(row => [row.reviewer, row.outcome]).sort(), [['id:222', 'invalidated'], ['id:333', 'kept_direct']]);
+  assert.deepEqual(await merge(), { allowed: true });
+
+  // A pull request the sweep finds closed is recorded and is no longer a candidate; an event that evaluates it
+  // again releases it.
+  clock += 31 * DAY;
+  assert.deepEqual(await stickySweepCandidates(h.store.pg.sql, new Date(clock).toISOString()), [{ repository_id: '201', pr_number: 7, head_sha: NEXT, trigger_source: 'review_changed' }]);
+  github.state.closed = true;
+  const closedSweep = await runApprovalStickinessSweep({ store: h.store, now: () => clock, log: () => {}, evaluate: options => evaluateApprovalGate({ ...options, github, classifierFactory: classify, now: () => clock, log: () => {} }) });
+  assert.deepEqual(closedSweep, { candidates: 1, evaluated: 0, skipped: 1, failed: 0 });
+  assert.deepEqual(Array.from(await h.store.pg.sql`SELECT pr_number, reason FROM approval_sweep_closed_prs WHERE repository_id = '201'`), [{ pr_number: 7, reason: 'pull_request_closed' }]);
+  assert.deepEqual(await stickySweepCandidates(h.store.pg.sql, new Date(clock).toISOString()), []);
+  github.state.closed = false;
+  assert.equal((await evaluate('review_changed', NEXT)).ok, true);
+  assert.equal((await h.store.pg.sql`SELECT 1 FROM approval_sweep_closed_prs WHERE repository_id = '201'`).length, 0);
 });

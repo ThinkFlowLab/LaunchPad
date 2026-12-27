@@ -1,6 +1,6 @@
 import type { Store } from '../../storage/database.js';
 import { evaluateApprovalGate, type GateLog } from './service.js';
-import { markSweepClosedPr, STICKY_SWEEP_BATCH, stickySweepCandidates, unmarkSweepClosedPr } from './sticky-storage.js';
+import { markSweepClosedPr, STICKY_SWEEP_BATCH, stickySweepCandidates } from './sticky-storage.js';
 import { GATE_TRIGGER_SOURCES, type GateTriggerSource } from './types.js';
 
 /**
@@ -59,10 +59,7 @@ export async function runApprovalStickinessSweep(options: {
         if (outcome.skipped === 'pull_request_closed' || outcome.skipped === 'pull_request_missing') {
           await markSweepClosedPr(options.store.pg.sql, candidate.repository_id, candidate.pr_number, outcome.skipped).catch(() => undefined);
         }
-      } else {
-        result.evaluated++;
-        await unmarkSweepClosedPr(options.store.pg.sql, candidate.repository_id, candidate.pr_number).catch(() => undefined);
-      }
+      } else result.evaluated++;
     } catch {
       result.failed++;
       log({ type: 'approval_gate_sweep_candidate_failed', repository_id: candidate.repository_id, pr_number: candidate.pr_number });
