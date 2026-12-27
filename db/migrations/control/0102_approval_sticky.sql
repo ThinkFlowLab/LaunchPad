@@ -52,5 +52,15 @@ CREATE TABLE approval_sticky_decisions (
   PRIMARY KEY (repository_id, pr_number, head_sha, reviewer)
 );
 
+-- A pull request the daily sweep found closed or gone. It is never a candidate of the sweep again until a pull
+-- request event evaluates it, so closed pull requests cannot fill the sweep's batches.
+CREATE TABLE approval_sweep_closed_prs (
+  repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
+  pr_number INTEGER NOT NULL CHECK (pr_number > 0),
+  reason TEXT NOT NULL CHECK (reason IN ('pull_request_closed', 'pull_request_missing')),
+  marked_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (repository_id, pr_number)
+);
+
 -- The daily sweep looks for approvals that expired.
 CREATE INDEX approval_sticky_decisions_expiry_idx ON approval_sticky_decisions (repository_id, pr_number, head_sha, expires_at) WHERE outcome LIKE 'kept_%';

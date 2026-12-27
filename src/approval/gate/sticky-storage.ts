@@ -144,6 +144,10 @@ export interface StickyStateWrite {
  */
 export async function writeStickyState(store: Pick<Store, 'pg'>, repositoryId: string, prNumber: number, state: StickyStateWrite): Promise<void> {
   await store.pg.transaction(async sql => {
+    const scope = { repositoryId, prNumber, headSha: state.snapshot.head_sha };
+    // Whether this head's invalidations were announced is kept before the head's rows are rewritten.
+    const announced = (await sql`SELECT 1 FROM approval_sticky_decisions
+      WHERE repository_id = ${repositoryId} AND pr_number = ${prNumber} AND head_sha = ${scope.headSha} AND comment_posted = 1 LIMIT 1`).length > 0;
     if (state.snapshot.complete && state.snapshot.fingerprint) {
       await sql`INSERT INTO approval_head_snapshots(repository_id, pr_number, head_sha, complete, fingerprint, file_count, changed_paths, files)
         VALUES(${repositoryId}, ${prNumber}, ${state.snapshot.head_sha}, 1, ${state.snapshot.fingerprint}, ${state.snapshot.files.length},
@@ -165,12 +169,37 @@ export async function writeStickyState(store: Pick<Store, 'pg'>, repositoryId: s
           expires_at = EXCLUDED.expires_at, initiator = EXCLUDED.initiator, policy_revision = EXCLUDED.policy_revision,
           updated_at = now()`;
     }
+    // A reviewer the head no longer decides on, because their approval was withdrawn or replaced by a request for
+    // changes, loses the row kept for them: an approval that no longer exists must not refuse the head once it would
+    // have expired. Whether the head was announced stays with the invalidated rows that remain.
+    const reviewers = state.decisions.map(decision => decision.reviewer);
+    await sql`DELETE FROM approval_sticky_decisions
+      WHERE repository_id = ${repositoryId} AND pr_number = ${prNumber} AND head_sha = ${scope.headSha}
+        AND (cardinality(${reviewers}::text[]) = 0 OR NOT (reviewer = ANY(${reviewers}::text[])))`;
+    if (announced) {
+      await sql`UPDATE approval_sticky_decisions SET comment_posted = 1
+        WHERE repository_id = ${repositoryId} AND pr_number = ${prNumber} AND head_sha = ${scope.headSha} AND outcome = 'invalidated'`;
+    }
     const keep = [...new Set([state.snapshot.head_sha, ...state.keepSnapshots])];
     await sql`DELETE FROM approval_sticky_decisions
       WHERE repository_id = ${repositoryId} AND pr_number = ${prNumber} AND head_sha <> ${state.snapshot.head_sha}`;
     await sql`DELETE FROM approval_head_snapshots
       WHERE repository_id = ${repositoryId} AND pr_number = ${prNumber} AND NOT (head_sha = ANY(${keep}::text[]))`;
   });
+}
+
+/**
+ * Records that the sweep found the pull request closed or gone, so it is not a candidate again. A later evaluation
+ * of the pull request by an event removes the record.
+ */
+export async function markSweepClosedPr(sql: Queryable, repositoryId: string, prNumber: number, reason: 'pull_request_closed' | 'pull_request_missing'): Promise<void> {
+  await sql`INSERT INTO approval_sweep_closed_prs(repository_id, pr_number, reason)
+    VALUES(${repositoryId}, ${prNumber}, ${reason})
+    ON CONFLICT (repository_id, pr_number) DO UPDATE SET reason = EXCLUDED.reason, marked_at = now()`;
+}
+
+export async function unmarkSweepClosedPr(sql: Queryable, repositoryId: string, prNumber: number): Promise<void> {
+  await sql`DELETE FROM approval_sweep_closed_prs WHERE repository_id = ${repositoryId} AND pr_number = ${prNumber}`;
 }
 
 /** Records that the invalidation of this head's approvals was announced on the pull request. */
@@ -207,23 +236,26 @@ export const STICKY_SWEEP_BATCH = 100;
  * - the policy was revised after the head was evaluated;
  * - the head was evaluated before approvals' expiry times were kept with the evaluation.
  *
- * Only a pull request's latest evaluation is a candidate. A head that is no longer its pull request's current one is
- * skipped by the evaluation itself.
+ * Only a pull request's latest evaluation is a candidate, and a pull request the sweep found closed or gone is never
+ * one again (`approval_sweep_closed_prs`). A head that is no longer its pull request's current one is skipped by the
+ * evaluation itself.
  */
 export async function stickySweepCandidates(sql: Queryable, nowIso: string, limit: number = STICKY_SWEEP_BATCH): Promise<StickySweepCandidate[]> {
   const expired = await sql<StickySweepCandidate[]>`
     SELECT DISTINCT ON (d.repository_id, d.pr_number) d.repository_id, d.pr_number, d.head_sha, e.trigger_source
     FROM approval_sticky_decisions d
-    JOIN approval_gate_evaluations e ON e.repository_id = d.repository_id AND e.head_sha = d.head_sha
+    JOIN approval_gate_evaluations e ON e.repository_id = d.repository_id AND e.pr_number = d.pr_number AND e.head_sha = d.head_sha
     WHERE d.outcome LIKE 'kept_%' AND d.expires_at IS NOT NULL AND d.expires_at <= ${nowIso}
       AND e.outcome <> 'evaluation_failed'
+      AND NOT EXISTS (SELECT 1 FROM approval_sweep_closed_prs c WHERE c.repository_id = d.repository_id AND c.pr_number = d.pr_number)
     ORDER BY d.repository_id, d.pr_number, d.expires_at
     LIMIT ${limit}`;
   // Only a pull request's latest evaluation can stand for it: an earlier head was replaced, and evaluating the
   // pull request again evaluates whatever its head is now. Evaluations of one moment are told apart by their head.
   const latest = sql`NOT EXISTS (SELECT 1 FROM approval_gate_evaluations newer
     WHERE newer.repository_id = e.repository_id AND newer.pr_number = e.pr_number
-      AND (newer.evaluated_at, newer.head_sha) > (e.evaluated_at, e.head_sha))`;
+      AND (newer.evaluated_at, newer.head_sha) > (e.evaluated_at, e.head_sha))
+    AND NOT EXISTS (SELECT 1 FROM approval_sweep_closed_prs c WHERE c.repository_id = e.repository_id AND c.pr_number = e.pr_number)`;
   const unevaluated = await sql<StickySweepCandidate[]>`
     SELECT e.repository_id, e.pr_number, e.head_sha, e.trigger_source FROM approval_gate_evaluations e
     WHERE e.outcome = 'evaluation_failed' AND e.error_category = 'classifier_unavailable' AND ${latest}

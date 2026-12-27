@@ -13,7 +13,7 @@ import {
 } from '../stickiness.js';
 import type { ApprovalActor, ApprovalPolicyDocument } from '../types.js';
 import { GATE_MAX_CHANGED_FILES, type GateChangedFile } from './collect.js';
-import { buildIncrementMessages, GATE_INCREMENT_MAX_OUTPUT_TOKENS, GATE_INCREMENT_TIMEOUT_MS, parseIncrementOutput } from './increment-review.js';
+import { buildIncrementMessages, GATE_INCREMENT_LIMITS, parseIncrementOutput } from './increment-review.js';
 import { classifierFailureCategory, createProjectClassifier, GateClassifierUnavailable, type GateClassifierCall, type GateClassifierCallOptions } from './model.js';
 import { readStickyDecisions, readStickySnapshots, type StickyDecisionRow, type StickyInitiator, type StickyStateWrite } from './sticky-storage.js';
 
@@ -70,7 +70,7 @@ export async function decideGateStickiness(input: {
   policyRevision: number;
   now: number;
   /** Injected by tests; otherwise the project's default model is bound for the second request. */
-  classifierFactory?: (store: Store, repositoryId: string) => Promise<GateClassifierCall>;
+  classifierFactory?: (store: Store, repositoryId: string, limits: GateClassifierCallOptions) => Promise<GateClassifierCall>;
   classifierLimits?: GateClassifierCallOptions;
 }): Promise<StickyGateOutcome> {
   const { store, repositoryId, prNumber, headSha } = input;
@@ -160,8 +160,12 @@ export async function decideGateStickiness(input: {
   });
   if (pending.length) {
     let call: GateClassifierCall | null = null;
+    // The second request has its own limits, whether the project's model is bound here or by a factory.
+    const limits = input.classifierLimits ?? GATE_INCREMENT_LIMITS;
     try {
-      call = await (input.classifierFactory ?? createProjectClassifier)(store as Store, repositoryId);
+      call = input.classifierFactory
+        ? await input.classifierFactory(store as Store, repositoryId, limits)
+        : await createProjectClassifier(store as Store, repositoryId, undefined, limits);
     } catch (error) {
       // Without a model the question stays open for good: the approvals are invalidated, not the evaluation failed.
       if (!(error instanceof GateClassifierUnavailable)) return empty(classifierFailureCategory(error));

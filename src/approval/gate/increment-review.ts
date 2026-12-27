@@ -1,3 +1,4 @@
+import type { GateClassifierCallOptions } from './model.js';
 import { STICKY_LIMITS, type StickyIncrementReview } from '../stickiness.js';
 
 /**
@@ -9,6 +10,11 @@ import { STICKY_LIMITS, type StickyIncrementReview } from '../stickiness.js';
 
 export const GATE_INCREMENT_TIMEOUT_MS = 30_000;
 export const GATE_INCREMENT_MAX_OUTPUT_TOKENS = 64;
+/**
+ * The second request's own limits, not the classification's: the answer is one boolean, so it gets less output room,
+ * and the request reads the change as well, so it gets a little more time.
+ */
+export const GATE_INCREMENT_LIMITS: GateClassifierCallOptions = { timeoutMs: GATE_INCREMENT_TIMEOUT_MS, maxOutputTokens: GATE_INCREMENT_MAX_OUTPUT_TOKENS };
 const MAX_TITLE_CHARS = 400;
 
 export const GATE_INCREMENT_SYSTEM = [
@@ -43,8 +49,8 @@ export function buildIncrementMessages(input: {
         filename: file.filename,
         status: file.current?.status ?? file.bound?.status ?? 'unknown',
         // Diff lines are untrusted content; each is kept to the per-line limit.
-        removed_lines: sinceApproval(file.removed_lines, '-'),
-        added_lines: sinceApproval(file.added_lines, '+'),
+        removed_lines: sinceApproval(file.removed_lines, false),
+        added_lines: sinceApproval(file.added_lines, true),
       })),
     },
   });
@@ -52,11 +58,14 @@ export function buildIncrementMessages(input: {
 }
 
 /**
- * The lines of one side with the sign that tells the model what happened since the approved commit: `-` for a line
- * the pull request's diff had then and no longer has, `+` for one it has now and had not. The rules keep the sign the
- * line had in its own patch, which for a removed line is the `+` it was added with.
+ * The lines of one side as the change since the approved commit shows them, each with the sign that tells what
+ * happened since. A line the head's diff has and the approved commit's had not keeps its sign: a line added since,
+ * or a line removed since. A line the approved commit's diff had and the head's no longer has is the reverse of what
+ * it was: a line that commit had added is gone, one it had removed is back.
  */
-const sinceApproval = (lines: readonly string[], sign: '-' | '+') => lines.map(line => sign + line.replace(/^[+-]/, ''));
+const sinceApproval = (lines: readonly string[], kept: boolean) => lines.map(line => kept || !/^[+-]/.test(line)
+  ? line
+  : line.startsWith('+') ? `-${line.slice(1)}` : `+${line.slice(1)}`);
 
 export type GateIncrementParse = { ok: true; keep: boolean } | { ok: false; error: 'invalid_output' };
 

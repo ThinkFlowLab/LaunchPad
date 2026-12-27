@@ -22,6 +22,7 @@ import { ActionsScheduleGuard } from './actions/schedule-guard.js';
 import { RuleSuggestionWorker } from './triggers/suggestions-worker.js';
 import { PrMetricsBackfillWorker } from './pr-metrics/backfill.js';
 import { ApprovalTighteningWorker } from './approval/tightening/worker.js';
+import { runApprovalStickinessSweep } from './approval/gate/sweep.js';
 import { ReviewPruningWorker } from './review/pruning/worker.js';
 import { GitHubLogin } from './identity/github-login.js';
 import { GitHubRefresh } from './identity/github-refresh.js';
@@ -208,7 +209,8 @@ const runTrajectorySweep = (label: string) => {
 };
 const trajectorySweep = setInterval(() => runTrajectorySweep('orphan sweep'), 10 * 60_000);
 trajectorySweep.unref?.();
-const retention = new RetentionCleanup(store, manager);
+// The approval gate's sweep is the retention cleanup's second daily task; the two never affect each other.
+const retention = new RetentionCleanup(store, manager, { daily: () => runApprovalStickinessSweep({ store }) });
 const projectToolsRoot = process.env.BOT_PROJECT_TOOLS_DIR || DEFAULT_PROJECT_TOOLS_ROOT;
 const projectTools = new ProjectToolsService(store, {
   root: existsSync(projectToolsRoot) ? projectToolsRoot : undefined,

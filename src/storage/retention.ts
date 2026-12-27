@@ -228,6 +228,8 @@ export class RetentionCleanup {
   private timer?: ReturnType<typeof setInterval>;
   private first?: ReturnType<typeof setTimeout>;
   private dailyTimer?: ReturnType<typeof setInterval>;
+  private firstDaily?: ReturnType<typeof setTimeout>;
+  private dailyRunning: Promise<unknown> | null = null;
   private running: Promise<Json> | null = null;
   private stopped = false;
   private lastError: string | null = null;
@@ -239,15 +241,22 @@ export class RetentionCleanup {
   start(): void {
     this.first = setTimeout(() => void this.run(), this.options.firstDelayMs ?? 10 * 60_000); this.first.unref?.();
     this.timer = setInterval(() => void this.run(), day); this.timer.unref?.();
-    if (this.options.daily) {
-      const daily = () => void this.options.daily!().catch(() => undefined);
-      const firstDaily = setTimeout(daily, this.options.firstDelayMs ?? 10 * 60_000); firstDaily.unref?.();
-      this.dailyTimer = setInterval(daily, day); this.dailyTimer.unref?.();
-    }
+    if (this.options.daily) this.startDaily();
   }
+  /** The daily task runs once at a time; a tick while one runs, or after `stop()`, starts nothing. */
+  private startDaily(): void {
+    const run = () => {
+      if (this.stopped || this.dailyRunning) return;
+      this.dailyRunning = this.options.daily!().catch(() => undefined).finally(() => { this.dailyRunning = null; });
+    };
+    this.firstDaily = setTimeout(run, this.options.firstDelayMs ?? 10 * 60_000); this.firstDaily.unref?.();
+    this.dailyTimer = setInterval(run, day); this.dailyTimer.unref?.();
+  }
+  /** Stops both timers and waits for a cleanup and a daily task that are still running. */
   async stop(): Promise<void> {
-    this.stopped = true; clearTimeout(this.first); clearInterval(this.timer); clearInterval(this.dailyTimer);
+    this.stopped = true; clearTimeout(this.first); clearTimeout(this.firstDaily); clearInterval(this.timer); clearInterval(this.dailyTimer);
     await this.running;
+    await this.dailyRunning;
   }
   /** One cleanup; one already running is returned instead of starting another. Never rejects. */
   run(): Promise<Json> {

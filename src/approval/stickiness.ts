@@ -447,8 +447,9 @@ export function stickyIncrementText(review: Pick<StickyIncrementReview, 'increme
   const lines: string[] = [];
   for (const file of review.increment) {
     lines.push(`### ${file.filename} (${file.current?.status ?? file.bound?.status ?? 'unknown'})`);
-    lines.push(...file.removed_lines.map(line => `-${line.replace(/^[+-]/, '')}`));
-    lines.push(...file.added_lines.map(line => `+${line.replace(/^[+-]/, '')}`));
+    // A line the approved commit's diff had and the head's no longer has is the reverse of what it was then.
+    lines.push(...file.removed_lines.map(line => (line.startsWith('-') ? '+' : '-') + line.slice(1)));
+    lines.push(...file.added_lines);
   }
   return lines.join('\n');
 }
