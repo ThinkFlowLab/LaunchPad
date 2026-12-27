@@ -8,6 +8,7 @@ import { evaluateApproval } from '../engine.js';
 import { effectiveApprovals } from '../stickiness.js';
 import { readApprovalPolicy } from '../storage.js';
 import type { ApprovalPolicyDocument } from '../types.js';
+import { activeBreakGlassWindow, breakGlassRelaxedPolicy, breakGlassRelaxationApplied, clearBreakGlassEvaluation, endedBreakGlassReliance, recordBreakGlassHead } from './break-glass.js';
 import { buildClassifierMessages, classifierEnabled, parseClassifierOutput } from './classifier.js';
 import { fetchGateChangedFiles, fetchGateHeadCheckRuns, fetchGatePullRequest, fetchGateReviews, gateApprovalActors, type GatePullRequest } from './collect.js';
 import { announceInvalidation } from './invalidation-comment.js';
@@ -272,9 +273,19 @@ async function runEvaluation(options: EvaluateApprovalGateOptions, context: Eval
     classifierLimits: options.classifierLimits,
   });
   if (sticky.unavailable) return fail(context, 'classifier_unavailable', headSha, prNumber);
-  const evaluation = sticky.decisions.some(decision => decision.outcome === 'invalidated')
-    ? evaluateApproval(policyDocument, { files: filesList, ...judged, approvals: effectiveApprovals(approvals, sticky.decisions) })
-    : required;
+  const invalidated = sticky.decisions.some(decision => decision.outcome === 'invalidated');
+  const counted = invalidated ? effectiveApprovals(approvals, sticky.decisions) : approvals;
+  const strict = invalidated ? evaluateApproval(policyDocument, { files: filesList, ...judged, approvals: counted }) : required;
+  // A break-glass window open for the pull request lifts the approvals of the project's own risk types. The stickiness
+  // of the head's approvals was decided on the requirement without the window, so the window leaves no trace in it.
+  // Both tables are read here, and one that cannot be read relaxes nothing.
+  const breakGlass = policyDocument.mode === 'enforced' ? await activeBreakGlassWindow(store.pg.sql, repositoryId, prNumber, context.nowIso).catch(() => null) : null;
+  const endedBreakGlass = policyDocument.mode === 'enforced' ? await endedBreakGlassReliance(store.pg.sql, repositoryId, prNumber, headSha, context.nowIso).catch(() => null) : null;
+  const relaxed = breakGlass ? evaluateApproval(breakGlassRelaxedPolicy(policyDocument), { files: filesList, ...judged, approvals: counted }) : null;
+  // The evaluation rests on the window only when the window is what made the head ask for fewer approvals.
+  const restsOnBreakGlass = !!relaxed && breakGlassRelaxationApplied(strict, relaxed);
+  const evaluation = restsOnBreakGlass ? relaxed : strict;
+  const breakGlassDetail = restsOnBreakGlass && breakGlass ? { break_glass_window: breakGlass.window_number } : {};
   const view = buildGateCheckView({
     trigger,
     policy_revision: context.policyRevision,
@@ -284,6 +295,7 @@ async function runEvaluation(options: EvaluateApprovalGateOptions, context: Eval
     classifier_not_configured: !classifierEnabled(policyDocument),
     queue_commit_sha: queueSha,
     sticky_decisions: sticky.decisions,
+    break_glass: restsOnBreakGlass && breakGlass ? { window_number: breakGlass.window_number, expires_at: breakGlass.expires_at } : null,
   });
 
   // The commit the check is published on: the queue's temporary commit for a queue evaluation, otherwise the head.
@@ -326,6 +338,20 @@ async function runEvaluation(options: EvaluateApprovalGateOptions, context: Eval
   if (!queueSha) {
     try {
       await writeStickyState(store, repositoryId, pullRequest.number, sticky.state);
+      // Whether the head's evaluation rests on a window follows its latest evaluation.
+      if (restsOnBreakGlass && breakGlass) {
+        await recordBreakGlassHead(store.pg.sql, {
+          repositoryId,
+          prNumber: pullRequest.number,
+          windowNumber: breakGlass.window_number,
+          headSha,
+          purpose: 'evaluation',
+          initiator: 'approval_check',
+          strict: { required_approvals: strict.required_approvals, matched_risk_type_ids: strict.matched_risk_types.map(type => type.id) },
+        });
+      } else if (breakGlass || endedBreakGlass) {
+        await clearBreakGlassEvaluation(store.pg.sql, repositoryId, pullRequest.number, headSha);
+      }
       await upsertApprovalGateEvaluation(store, repositoryId, record);
     } catch {
       return fail(context, 'storage', headSha, prNumber);
@@ -333,9 +359,9 @@ async function runEvaluation(options: EvaluateApprovalGateOptions, context: Eval
   }
   // Every check published inside a merge queue is audited, and on a head every failing check of an enforced policy.
   if (queueSha) {
-    await audit(context, { pr_number: pullRequest.number, head_sha: headSha, target_sha: queueSha, action: 'queue_check_published', outcome: view.conclusion, check_run_id: checkRunId, detail: { outcome: record.outcome, missing_approvals: record.missing_approvals, policy_revision: context.policyRevision } });
+    await audit(context, { pr_number: pullRequest.number, head_sha: headSha, target_sha: queueSha, action: 'queue_check_published', outcome: view.conclusion, check_run_id: checkRunId, detail: { outcome: record.outcome, missing_approvals: record.missing_approvals, policy_revision: context.policyRevision, ...breakGlassDetail } });
   } else if (view.conclusion === 'failure') {
-    await audit(context, { pr_number: pullRequest.number, head_sha: headSha, target_sha: headSha, action: 'enforced_failure_published', outcome: 'failure', check_run_id: checkRunId, detail: { outcome: record.outcome, missing_approvals: record.missing_approvals, policy_revision: context.policyRevision } });
+    await audit(context, { pr_number: pullRequest.number, head_sha: headSha, target_sha: headSha, action: 'enforced_failure_published', outcome: 'failure', check_run_id: checkRunId, detail: { outcome: record.outcome, missing_approvals: record.missing_approvals, policy_revision: context.policyRevision, ...breakGlassDetail } });
   }
   context.log({
     type: 'approval_gate_evaluated',
@@ -352,6 +378,7 @@ async function runEvaluation(options: EvaluateApprovalGateOptions, context: Eval
     missing_signals: record.missing_signals,
     platform_floor_triggered: record.platform_floor_triggered,
     classifier_error_category: classification.category,
+    ...(breakGlass ? { break_glass_window: breakGlass.window_number, break_glass_applied: restsOnBreakGlass } : {}),
     check_run_id: checkRunId,
   });
   // An enforced policy tells the pull request which approvals stopped to count; the comment is posted once per head.
@@ -368,7 +395,8 @@ async function runEvaluation(options: EvaluateApprovalGateOptions, context: Eval
     });
   }
   // The one automatic action of the gate: a merge nobody has to request, once the policy and the project both allow it.
-  if (!queueSha && evaluation.auto_enqueue_allowed) {
+  // A break-glass window never enqueues by itself: the merge decision refuses an automatic enqueue under one as well.
+  if (!queueSha && evaluation.auto_enqueue_allowed && !breakGlass) {
     const enqueued = await autoEnqueueAfterEvaluation({ store, repository: context.repository, repositoryId, prNumber: pullRequest.number, headSha, githubUrl: options.githubUrl, github: options.github, now: options.now, log: context.log });
     return { ok: true, trigger, policy_revision: context.policyRevision, evaluation, signals, classifier_error_category: classification.category, record, auto_enqueued: enqueued };
   }
@@ -386,6 +414,10 @@ async function runEvaluation(options: EvaluateApprovalGateOptions, context: Eval
  * An evaluation for the merge queue (`mergeGroup`) judges the pull request's approvals again and publishes the check on
  * the queue's temporary commit, so a pull request whose approvals were withdrawn after it was queued fails there. It
  * writes no evaluation row and never enqueues.
+ *
+ * A break-glass window open for the pull request (`break-glass.ts`) lifts the approvals of the project's own risk types
+ * for the evaluation; the platform floor, the required signals and the rule against automatic enqueueing stand. A head
+ * whose latest evaluation rested on a window that is over is evaluated again without one.
  */
 export async function evaluateApprovalGate(options: EvaluateApprovalGateOptions): Promise<EvaluateApprovalGateResult> {
   const { store, repositoryId, prNumber, trigger } = options;
