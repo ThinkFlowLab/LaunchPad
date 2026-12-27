@@ -7,7 +7,7 @@ import { oldRow } from '../tasks/repo/shape.js';
 import { stop } from './common.js';
 import { loopbackHostname } from '../core/security.js';
 import { pricingFor } from '../metrics/accounting.js';
-import { githubWriteTool } from '../github/write.js';
+import { githubWriteTool } from '../github/write-tools.js';
 import { pullRequestLabelsSchema } from '../github/pull-request-labels.js';
 import { pullRequestMediaSchema } from '../github/pull-request-media.js';
 import { findingSuggestionLimit, reviewConclusions } from '../review/findings.js';

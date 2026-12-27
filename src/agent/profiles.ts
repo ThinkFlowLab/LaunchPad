@@ -3,7 +3,7 @@ import { taskRecordContext } from '../tasks/record-tools.js';
 import { tools, eventTools } from './model.js';
 import { workspaceRepositoryTools, explorationInstructions } from './exploration.js';
 import { eventSubscriptionInstructions } from '../tasks/event-subscriptions.js';
-import { githubWriteInstructions, withMergePolicy } from '../github/write.js';
+import { githubWriteInstructions, withMergePolicy } from '../github/write-tools.js';
 import type { AutoMergePolicy } from '../github/merge-policy.js';
 import { startAgentTool, subagentSystem } from './runtime.js';
 import type { TaskPermissions } from '../tasks/configuration.js';

@@ -41,7 +41,7 @@ import { writeBoardDataTool } from '../public-board/task-data.js';
 import type { PublicBoards } from '../public-board/service.js';
 import { automationScriptAssistTool, executeAutomationScriptAssist } from '../triggers/script-assist.js';
 import { scheduledIssueWrite } from './schedule-write.js';
-import { githubWriteTool, grantedGithubWriteTool, withMergePolicy } from '../github/write.js';
+import { githubWriteTool, grantedGithubWriteTool, withMergePolicy } from '../github/write-tools.js';
 import { pushBotBranchTool, hasCommit, isAncestor, normalizeGitBranchRef, validateBotBranchName } from '../github/git-push.js';
 import { linkedIssueNumbers, reviewWalkthroughInstructions } from '../review/walkthrough.js';
 import { reviewScanSummary, runReviewPreScan, type ReviewScanResult } from '../review/pre-scan.js';

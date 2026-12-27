@@ -8,7 +8,7 @@ import {
 } from '../personal-delegates/feishu-merge.js';
 import { conversationHistoryTools } from '../roles/conversation.js';
 import { permitsTool, githubReadScopes, type RolePermissions } from '../roles/permissions.js';
-import { scopedGithubWriteTool } from '../github/write.js';
+import { scopedGithubWriteTool } from '../github/write-tools.js';
 import { groupAssistant } from '../service-roles/roles.js';
 import { assistantComputerNames, assistantComputerTools, computerPermission } from '../service-roles/assistant-computers.js';
 import { checkoutRepositoryName, checkoutRepositoryTool } from '../service-roles/checkout.js';
