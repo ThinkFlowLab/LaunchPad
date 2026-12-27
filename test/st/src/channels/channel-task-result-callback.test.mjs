@@ -512,3 +512,388 @@ test('restart recovery replays completed task-result turns without extra model c
   assert.equal((await channelGet(f.h.store, 'SELECT state FROM channel_task_results WHERE id=?', interruptedEvent.id)).state, 'delivered');
   assert.ok((await channelGet(f.h.store, "SELECT 1 FROM channel_service_turns WHERE source_message=?", `task_result:${interruptedEvent.id}:r1`)));
 });
+
+test('channel_task_result_rows trigger deduplicates multi-table linkage and consecutive terminal updates, and consumer coalesces duplicate pending rows', async t => {
+  const f = await channelFixture(t);
+  await repositoryAssistant(f, { project_tasks: 'create', delegation: 'allow' });
+  const group = await boundGroup(f, ['101']);
+  const { taskId: multiTaskId } = await createGroupTask(f, 'oc_group', '验证多表关联与同事务双次更新去重');
+  const { taskId: cancelTaskId } = await createGroupTask(f, 'oc_group', '验证取消态连续更新与残留双行合并');
+
+  // Stop background polling so trigger rows and consumer coalescing are asserted deterministically.
+  clearInterval(f.service.timer);
+  clearInterval(f.service.syncTimer);
+  await until(async () => !f.service.busy);
+
+  // 1. Link the same task via BOTH channel_service_tasks AND task_origins(source_kind='role', conversation_id=group.id),
+  //    then perform two back-to-back updates in one transaction (matching records.decide + result write).
+  await f.h.store.pg.sql`UPDATE task_origins SET source_kind='role', conversation_id=${group.id} WHERE task_id=${multiTaskId}`;
+  await f.h.store.pg.transaction(async sql => {
+    await sql`UPDATE tasks SET status='succeeded', error_code=NULL WHERE id=${multiTaskId}`;
+    await sql`UPDATE tasks SET status='succeeded', result=${JSON.stringify({ summary: 'MULTI_LINK_SINGLE_ROW' })}::jsonb WHERE id=${multiTaskId}`;
+  });
+  const multiRows = await resultRows(f, multiTaskId);
+  assert.equal(multiRows.length, 1, 'multi-table linkage + back-to-back updates in one transaction must emit only 1 result row');
+
+  // 2. Two consecutive cancellation updates with changing error_code before claim emit only 1 untouched pending row.
+  await seed(f.h.store, "UPDATE tasks SET status='cancelled', error_code='user_cancel' WHERE id=?", cancelTaskId);
+  await seed(f.h.store, "UPDATE tasks SET status='cancelled', error_code='pull_request_closed' WHERE id=?", cancelTaskId);
+  assert.equal((await resultRows(f, cancelTaskId)).length, 1, 'consecutive terminal updates before claim must reuse existing untouched pending row');
+
+  // Also simulate a legacy/manual duplicate pending row on the cancelled task so consumer-side coalescing is verified.
+  await channelRun(f.h.store, 'INSERT INTO channel_task_results(task_id) VALUES(?)', cancelTaskId);
+  assert.equal((await resultRows(f, cancelTaskId)).length, 2);
+
+  const callbackTaskIds = [];
+  let cancelPayload = null;
+  f.modelState.respond = async (body, res) => {
+    const req = String(JSON.parse(body.messages[1].content).request ?? '');
+    const payload = extractCallbackPayload(req);
+    callbackTaskIds.push(payload.task_id);
+    if (payload.task_id === cancelTaskId) cancelPayload = payload;
+    return replyChatCompletion(res, { role: 'assistant', content: `已完成汇报：${payload.task_id}` });
+  };
+
+  for (let i = 0; i < 6; i++) {
+    await f.service.tick();
+    await f.service.drain();
+  }
+
+  assert.deepEqual(
+    callbackTaskIds.sort(),
+    [multiTaskId, cancelTaskId].sort(),
+    'each task must trigger exactly one assistant callback turn',
+  );
+  assert.equal(cancelPayload?.status, 'cancelled');
+  assert.equal(cancelPayload?.error_code, 'pull_request_closed');
+  const settledCancelRows = await resultRows(f, cancelTaskId);
+  assert.deepEqual(settledCancelRows.map(r => r.state), ['delivered', 'delivered']);
+  assert.equal(settledCancelRows[0].outbox_id, settledCancelRows[1].outbox_id);
+  assert.equal(settledCancelRows[0].turn_id, settledCancelRows[1].turn_id);
+});
+
+test('task resuming into active state suppresses stale callbacks before turn creation and never fails active turns with task_not_found', async t => {
+  const f = await channelFixture(t);
+  await repositoryAssistant(f, { project_tasks: 'create', delegation: 'allow' });
+  const group = await boundGroup(f, ['101']);
+  const { taskId: preClaimTask } = await createGroupTask(f, 'oc_group', '认领前续接压下旧回调');
+  const { taskId: preTurnTask } = await createGroupTask(f, 'oc_group', '认领后建回合前续接压下旧回调');
+  const { taskId: midTurnTask } = await createGroupTask(f, 'oc_group', '回合运行中续接不误报失败');
+  const { taskId: midTurnFailTask } = await createGroupTask(f, 'oc_group', '回合异常且已续接不发降级卡');
+
+  // Create a private-chat task while background polling is active so Window 4 can test resume suppression deterministically.
+  const member = await f.member('private-resume-race', { repository_ids: ['101'] });
+  await bindFixture(f.h, f.id, member.id, 'ou_priv_resume');
+  scriptedModel(f, [
+    ['management_query', { operation: 'get_effective_config', target: { project_id: '101' }, arguments: {} }],
+    done => ['management_command', { operation: 'task.create', target: { project_id: '101' }, arguments: { request: '私聊任务续接压下测试', contract }, expected_revision: done[0].revision }],
+    '已创建任务。',
+  ]);
+  const privReceipt = await post(f.h, f.id, envelope('私聊任务续接压下测试', { sender: { sender_id: { open_id: 'ou_priv_resume' } }, message: { chat_id: 'oc_priv_resume' } }));
+  assert.equal((await finished(f.h, privReceipt.value.operation_id)).state, 'completed');
+  const privCmd = copyGet(f.h.store, "SELECT * FROM management_commands WHERE operation='task.create' AND source_message=?", 'feishu:' + privReceipt.value.operation_id);
+  const privTaskId = JSON.parse(privCmd.result).id;
+
+  clearInterval(f.service.timer);
+  clearInterval(f.service.syncTimer);
+  await until(async () => !f.service.busy);
+
+  const turnsOf = async eventId =>
+    channelAll(f.h.store, 'SELECT * FROM channel_service_turns WHERE chat_id=? AND (source_message=? OR source_message LIKE ?)',
+      group.id, `task_result:${eventId}`, `task_result:${eventId}:r%`);
+
+  // --- Window 1: task resumes from succeeded -> queued BEFORE prepareServiceTaskResult claims the row ---
+  const requestsBeforeW1 = f.requests.length;
+  await seed(f.h.store, "UPDATE tasks SET status='succeeded', result=? WHERE id=?", JSON.stringify({ summary: 'ROUND_1_STALE' }), preClaimTask);
+  const w1Row = (await resultRows(f, preClaimTask))[0];
+  assert.ok(w1Row);
+  await seed(f.h.store, "UPDATE tasks SET status='queued', result=NULL WHERE id=?", preClaimTask);
+
+  await f.service.tick();
+  await f.service.drain();
+
+  const w1Settled = (await resultRows(f, preClaimTask))[0];
+  assert.equal(w1Settled.state, 'suppressed');
+  assert.equal(w1Settled.last_error, 'task_result_superseded');
+  assert.equal(w1Settled.attempts, 0, 'resumed suppression must not count as a failure attempt');
+  assert.equal((await turnsOf(w1Row.id)).length, 0, 'must not create channel_service_turns for resumed task');
+  assert.equal(f.requests.length, requestsBeforeW1, 'must not invoke model for superseded result');
+  assert.ok((await channelGet(f.h.store, 'SELECT sequence FROM channel_result_cursor')).sequence >= w1Row.id);
+  const w1Hist = await deliveries(f, preClaimTask, 'suppressed');
+  assert.ok(w1Hist.some(h => h.error_code === 'task_result_superseded' && h.message.includes('新一轮执行')));
+
+  // Round 2 later finishes cleanly and delivers normally.
+  scriptedModel(f, ['第 2 轮续接完成汇报。']);
+  await seed(f.h.store, "UPDATE tasks SET status='succeeded', result=? WHERE id=?", JSON.stringify({ summary: 'ROUND_2_FINAL' }), preClaimTask);
+  for (let i = 0; i < 3; i++) {
+    await f.service.tick();
+    await f.service.drain();
+  }
+  const w1RowsAfterR2 = await resultRows(f, preClaimTask);
+  assert.equal(w1RowsAfterR2.length, 2);
+  assert.equal(w1RowsAfterR2[1].state, 'delivered');
+  assert.ok(f.wire.sent.some(s => JSON.stringify(s.content).includes('第 2 轮续接完成汇报')));
+
+  // --- Window 2: task resumes AFTER prepareServiceTaskResult claims running, BEFORE channel_service_turns is created ---
+  const requestsBeforeW2 = f.requests.length;
+  const sentBeforeW2 = f.wire.sent.length;
+  await seed(f.h.store, "UPDATE tasks SET status='succeeded', result=? WHERE id=?", JSON.stringify({ summary: 'PRE_TURN_STALE' }), preTurnTask);
+  const w2Row = (await resultRows(f, preTurnTask))[0];
+  const origFence = f.service.serviceBindings.fence.bind(f.service.serviceBindings);
+  let tripped = false;
+  f.service.serviceBindings.fence = async chatId => {
+    const val = await origFence(chatId);
+    if (!tripped) {
+      tripped = true;
+      await seed(f.h.store, "UPDATE tasks SET status='running', result=NULL WHERE id=?", preTurnTask);
+    }
+    return val;
+  };
+  try {
+    await f.service.tick();
+    await f.service.drain();
+  } finally {
+    f.service.serviceBindings.fence = origFence;
+  }
+
+  assert.equal(tripped, true, 'test hook must intercept right before serviceSessions.run');
+  const w2Settled = (await resultRows(f, preTurnTask))[0];
+  assert.equal(w2Settled.state, 'suppressed');
+  assert.equal(w2Settled.last_error, 'task_result_superseded');
+  assert.equal(w2Settled.attempts, 0, 'pre-turn resumed suppression must not consume retry attempts');
+  assert.equal((await turnsOf(w2Row.id)).length, 0, 'must suppress before creating channel_service_turns');
+  assert.equal(f.requests.length, requestsBeforeW2, 'must not invoke model after pre-turn resume');
+  assert.equal(f.wire.sent.length, sentBeforeW2, 'must not send fallback card or alert for resumed task');
+
+  // --- Window 3: task resumes mid-turn while LLM is generating the report -> completes cleanly without failed task_not_found ---
+  let midStarted, releaseMid;
+  const midSeen = new Promise(resolve => { midStarted = resolve; });
+  const midGate = new Promise(resolve => { releaseMid = resolve; });
+  f.modelState.respond = async (_body, res) => {
+    midStarted();
+    await midGate;
+    replyChatCompletion(res, { role: 'assistant', content: '第 1 轮检视汇报完成，任务已继续下一轮。' });
+  };
+  await seed(f.h.store, "UPDATE tasks SET status='succeeded', result=? WHERE id=?", JSON.stringify({ summary: 'MID_TURN_ROUND_1' }), midTurnTask);
+  const w3Row = (await resultRows(f, midTurnTask))[0];
+  const w3Tick = f.service.tick();
+  await midSeen;
+  await seed(f.h.store, "UPDATE tasks SET status='running', result=NULL WHERE id=?", midTurnTask);
+  releaseMid();
+  await w3Tick;
+  await f.service.drain();
+  await f.service.tick();
+  await f.service.drain();
+
+  const w3Settled = (await resultRows(f, midTurnTask))[0];
+  assert.equal(w3Settled.state, 'delivered');
+  const w3Turns = await turnsOf(w3Row.id);
+  assert.equal(w3Turns.length, 1);
+  assert.equal(w3Turns[0].state, 'completed');
+  assert.equal(w3Turns[0].error, null);
+  assert.ok(f.wire.sent.some(s => JSON.stringify(s.content).includes('第 1 轮检视汇报完成')));
+
+  // --- Window 3b: model errors mid-turn after task resumed -> suppresses cleanly without retry or stale fallback card ---
+  let failStarted, releaseFail;
+  const failSeen = new Promise(resolve => { failStarted = resolve; });
+  const failGate = new Promise(resolve => { releaseFail = resolve; });
+  f.modelState.respond = async (_body, res) => {
+    failStarted();
+    await failGate;
+    res.writeHead(401, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: { message: 'invalid api key' } }));
+  };
+  const sentBeforeW3b = f.wire.sent.length;
+  await seed(f.h.store, "UPDATE tasks SET status='succeeded', result=? WHERE id=?", JSON.stringify({ summary: 'MID_TURN_FAIL_RESUMED' }), midTurnFailTask);
+  const w3bTick = f.service.tick();
+  await failSeen;
+  await seed(f.h.store, "UPDATE tasks SET status='queued', result=NULL WHERE id=?", midTurnFailTask);
+  releaseFail();
+  await w3bTick;
+  await f.service.drain();
+
+  const w3bSettled = (await resultRows(f, midTurnFailTask))[0];
+  assert.equal(w3bSettled.state, 'suppressed');
+  assert.equal(w3bSettled.last_error, 'task_result_superseded');
+  assert.equal(w3bSettled.attempts, 0);
+  assert.equal(f.wire.sent.length, sentBeforeW3b, 'resumed task must not receive a stale fallback card after model error');
+
+  // --- Window 4: private-chat task (channel_personal_tasks) resumed before tick suppresses cleanly ---
+  const sentBeforePriv = f.wire.sent.length;
+  await seed(f.h.store, "UPDATE tasks SET status='pr_opened', result=? WHERE id=?", JSON.stringify({ summary: 'PRIV_STALE_ROUND_1' }), privTaskId);
+  await seed(f.h.store, "UPDATE tasks SET status='running', result=NULL WHERE id=?", privTaskId);
+  await f.service.tick();
+  await f.service.drain();
+
+  const privRow = (await resultRows(f, privTaskId))[0];
+  assert.equal(privRow.state, 'suppressed');
+  assert.equal(privRow.last_error, 'task_result_superseded');
+  assert.equal(f.wire.sent.length, sentBeforePriv, 'resumed private task must not send stale receipt card');
+});
+
+test('group-delegated task suppresses subsequent external GitHub auto-continuation rounds after first report while preserving explicit group follow-ups and private-chat receipts', async t => {
+  const { continueFinishedReview } = await import('../../../../dist/review/continuation.js');
+  const { insertReviewUpdate } = await import('../../../../dist/storage/dispatch-payloads.js');
+  const { setGrant } = await import('../../../../dist/tasks/grants.js');
+  const f = await channelFixture(t);
+  await repositoryAssistant(f, { project_tasks: 'create', delegation: 'allow' });
+  const group = await boundGroup(f, ['101']);
+
+  const createReviewTask = async requestText => {
+    const created = await createGroupTask(f, 'oc_group', requestText, { type: 'pr', number: 456 });
+    await setGrant(f.h.store, { id: created.taskId, repository_id: '101' }, ['review'], 'test', null);
+    return created.taskId;
+  };
+
+  const taskDelivered = await createReviewTask('检视 PR #456（首轮已回报后自动续跑静默）');
+  const taskSilent = await createReviewTask('检视 PR #456（首轮静默后自动续跑不再唤醒）');
+  const taskFirstSuperseded = await createReviewTask('检视 PR #456（首轮被压下后第 2 轮仍应完成首次回报）');
+  const taskGroupFollowup = await createReviewTask('检视 PR #456（外部续跑中群内显式追加指令后应回传）');
+
+  // Create a private-chat review task to confirm private-chat receipts are unaffected by external task_continued.
+  const member = await f.member('private-external-cont', { repository_ids: ['101'] });
+  await bindFixture(f.h, f.id, member.id, 'ou_priv_cont');
+  scriptedModel(f, [
+    ['management_query', { operation: 'get_effective_config', target: { project_id: '101' }, arguments: {} }],
+    done => ['management_command', { operation: 'task.create', target: { project_id: '101' }, arguments: { request: '私聊 PR #456 检视任务', contract, target: { type: 'pr', number: 456 } }, expected_revision: done[0].revision }],
+    '已创建私聊任务。',
+  ]);
+  const privReceipt = await post(f.h, f.id, envelope('私聊 PR #456 检视任务', { sender: { sender_id: { open_id: 'ou_priv_cont' } }, message: { chat_id: 'oc_priv_cont' } }));
+  assert.equal((await finished(f.h, privReceipt.value.operation_id)).state, 'completed');
+  const privTaskId = JSON.parse(copyGet(f.h.store, "SELECT result FROM management_commands WHERE operation='task.create' AND source_message=?", 'feishu:' + privReceipt.value.operation_id).result).id;
+  await setGrant(f.h.store, { id: privTaskId, repository_id: '101' }, ['review'], 'test', null);
+
+  clearInterval(f.service.timer);
+  clearInterval(f.service.syncTimer);
+  await until(async () => !f.service.busy);
+
+  const drive = async (rounds = 3) => {
+    for (let i = 0; i < rounds; i++) {
+      await f.service.tick();
+      await f.service.drain();
+    }
+  };
+  const continueExternally = async (taskId, key, sha) => {
+    await insertReviewUpdate(f.h.store, taskId, '101', key, {
+      event: 'pull_request.synchronize',
+      reason: 'pushed',
+      after: sha,
+      at: new Date().toISOString(),
+    });
+    assert.equal(await continueFinishedReview(f.h.store, taskId), true);
+  };
+
+  // --- Case 1: Round 1 delivered -> Rounds 2 & 3 driven purely by GitHub auto-continuation emit 0 rows & 0 turns ---
+  scriptedModel(f, ['PR #456 首轮检视已完成并发布。']);
+  await seed(f.h.store, "UPDATE tasks SET status='succeeded', result=? WHERE id=?", JSON.stringify({ summary: 'DELIVERED_R1' }), taskDelivered);
+  await drive();
+  assert.equal((await resultRows(f, taskDelivered)).length, 1);
+  assert.equal((await resultRows(f, taskDelivered))[0].state, 'delivered');
+
+  const reqBeforeExt = f.requests.length;
+  const sentBeforeExt = f.wire.sent.length;
+  await continueExternally(taskDelivered, 'ext-del-r2', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+  await seed(f.h.store, "UPDATE tasks SET status='succeeded', result=? WHERE id=?", JSON.stringify({ summary: 'DELIVERED_R2_EXTERNAL' }), taskDelivered);
+  await continueExternally(taskDelivered, 'ext-del-r3', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb');
+  await seed(f.h.store, "UPDATE tasks SET status='succeeded', result=? WHERE id=?", JSON.stringify({ summary: 'DELIVERED_R3_EXTERNAL' }), taskDelivered);
+  await drive();
+
+  assert.equal((await resultRows(f, taskDelivered)).length, 1, 'external GitHub auto-continuations after first report must not enqueue new callback rows');
+  assert.equal(f.requests.length, reqBeforeExt, 'must not invoke model for suppressed external continuation rounds');
+  assert.equal(f.wire.sent.length, sentBeforeExt, 'must not spam group on external continuation rounds');
+
+  // Consumer-side fallback: a pre-existing/manual pending row on an externally continued task suppresses cleanly with 0 turns.
+  await channelRun(f.h.store, 'INSERT INTO channel_task_results(task_id) VALUES(?)', taskDelivered);
+  const manualRow = (await resultRows(f, taskDelivered))[1];
+  await drive();
+  const manualSettled = (await resultRows(f, taskDelivered))[1];
+  assert.equal(manualSettled.state, 'suppressed');
+  assert.equal(manualSettled.last_error, 'task_result_external_continuation');
+  assert.equal(manualSettled.attempts, 0);
+  assert.equal((await channelAll(f.h.store, 'SELECT id FROM channel_service_turns WHERE chat_id=? AND source_message LIKE ?', group.id, `task_result:${manualRow.id}%`)).length, 0);
+  assert.equal(f.requests.length, reqBeforeExt);
+
+  // --- Case 2: Round 1 stayed silent -> external auto-continuation Round 2 does not wake assistant again ---
+  scriptedModel(f, [['stay_silent', { reason: '首轮检视已在 GitHub 发布，无需群内打扰' }]]);
+  await seed(f.h.store, "UPDATE tasks SET status='succeeded', result=? WHERE id=?", JSON.stringify({ summary: 'SILENT_R1' }), taskSilent);
+  await drive();
+  assert.equal((await resultRows(f, taskSilent))[0].state, 'silent');
+
+  const reqBeforeSilentExt = f.requests.length;
+  await continueExternally(taskSilent, 'ext-sil-r2', 'cccccccccccccccccccccccccccccccccccccccc');
+  await seed(f.h.store, "UPDATE tasks SET status='succeeded', result=? WHERE id=?", JSON.stringify({ summary: 'SILENT_R2_EXTERNAL' }), taskSilent);
+  await drive();
+  assert.equal((await resultRows(f, taskSilent)).length, 1, 'external continuation after silent report must not enqueue new rows');
+  assert.equal(f.requests.length, reqBeforeSilentExt);
+
+  // --- Case 3: Round 1 suppressed before reporting (task_result_superseded) -> Round 2 still delivers first report, Round 3 stops ---
+  await seed(f.h.store, "UPDATE tasks SET status='succeeded', result=? WHERE id=?", JSON.stringify({ summary: 'SUPERSEDED_R1' }), taskFirstSuperseded);
+  await continueExternally(taskFirstSuperseded, 'ext-sup-r2', 'dddddddddddddddddddddddddddddddddddddddd');
+  await drive();
+  assert.equal((await resultRows(f, taskFirstSuperseded))[0].state, 'suppressed');
+  assert.equal((await resultRows(f, taskFirstSuperseded))[0].last_error, 'task_result_superseded');
+
+  scriptedModel(f, ['首次完成汇报（第 2 轮）。']);
+  await seed(f.h.store, "UPDATE tasks SET status='succeeded', result=? WHERE id=?", JSON.stringify({ summary: 'SUPERSEDED_R2_FIRST_DELIVERY' }), taskFirstSuperseded);
+  await drive();
+  const supRowsAfterR2 = await resultRows(f, taskFirstSuperseded);
+  assert.equal(supRowsAfterR2.length, 2, 'must deliver first report even when round 1 was superseded before delivery');
+  assert.equal(supRowsAfterR2[1].state, 'delivered');
+  assert.ok(f.wire.sent.some(s => JSON.stringify(s.content).includes('首次完成汇报（第 2 轮）')));
+
+  await continueExternally(taskFirstSuperseded, 'ext-sup-r3', 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee');
+  await seed(f.h.store, "UPDATE tasks SET status='succeeded', result=? WHERE id=?", JSON.stringify({ summary: 'SUPERSEDED_R3_EXTERNAL' }), taskFirstSuperseded);
+  await drive();
+  assert.equal((await resultRows(f, taskFirstSuperseded)).length, 2, 'subsequent external round after first delivered report must be suppressed');
+
+  // --- Case 4: Explicit group follow-up (task.instructions) during an externally continued round re-enables callback for that round ---
+  scriptedModel(f, ['群追问任务首轮完成。']);
+  await seed(f.h.store, "UPDATE tasks SET status='succeeded', result=? WHERE id=?", JSON.stringify({ summary: 'FOLLOWUP_R1' }), taskGroupFollowup);
+  await drive();
+  assert.equal((await resultRows(f, taskGroupFollowup))[0].state, 'delivered');
+
+  await continueExternally(taskGroupFollowup, 'ext-fu-r2', '1111111111111111111111111111111111111111');
+  // Group explicitly adds instructions to this running/queued task via group assistant management_command.
+  scriptedModel(f, [
+    ['read_project_task', { repository: repo101, task_id: taskGroupFollowup }],
+    done => ['manage_project_task', {
+      repository: repo101,
+      task_id: taskGroupFollowup,
+      operation: 'instructions',
+      instruction: '请重点检查并发加锁顺序',
+      expected_revision: done[0].revision,
+    }],
+    '已追加补充指令。',
+  ]);
+  const followMsg = inGroup('请给这个 PR 检视任务追加并发加锁检查要求', 'ou_bob');
+  followMsg.event.message.chat_id = 'oc_group';
+  const followReceipt = await post(f.h, f.id, followMsg);
+  await drive(4);
+  assert.equal((await channelGet(f.h.store, 'SELECT state FROM channel_inbox WHERE id=?', followReceipt.value.operation_id)).state, 'completed');
+  const followCmd = copyGet(f.h.store, "SELECT state FROM management_commands WHERE operation='task.instructions' AND source_message=?", 'feishu:' + followReceipt.value.operation_id);
+  assert.equal(followCmd?.state, 'succeeded');
+
+  scriptedModel(f, ['群追加指令后的第 2 轮检视已完成。']);
+  await seed(f.h.store, "UPDATE tasks SET status='succeeded', result=? WHERE id=?", JSON.stringify({ summary: 'FOLLOWUP_R2_AFTER_GROUP_CMD' }), taskGroupFollowup);
+  await drive();
+  const followupRows = await resultRows(f, taskGroupFollowup);
+  assert.equal(followupRows.length, 2, 'explicit group task.* command after task_continued must restore callback delivery');
+  assert.equal(followupRows[1].state, 'delivered');
+  assert.ok(f.wire.sent.some(s => JSON.stringify(s.content).includes('群追加指令后的第 2 轮检视已完成')));
+
+  // Next pure external continuation (Round 3, no newer group command) stops spamming again.
+  await continueExternally(taskGroupFollowup, 'ext-fu-r3', '2222222222222222222222222222222222222222');
+  await seed(f.h.store, "UPDATE tasks SET status='succeeded', result=? WHERE id=?", JSON.stringify({ summary: 'FOLLOWUP_R3_EXTERNAL' }), taskGroupFollowup);
+  await drive();
+  assert.equal((await resultRows(f, taskGroupFollowup)).length, 2, 'later external round without new group command must not enqueue again');
+
+  // --- Case 5: Private-chat task (channel_personal_tasks) continues to deliver normally even after external task_continued ---
+  await seed(f.h.store, "UPDATE tasks SET status='succeeded', result=? WHERE id=?", JSON.stringify({ summary: 'PRIV_CONT_R1' }), privTaskId);
+  await drive();
+  assert.ok(f.wire.sent.some(s => s.receive_id === 'oc_priv_cont' && JSON.stringify(s.content).includes('PRIV_CONT_R1')));
+
+  await continueExternally(privTaskId, 'ext-priv-r2', '3333333333333333333333333333333333333333');
+  await seed(f.h.store, "UPDATE tasks SET status='succeeded', result=? WHERE id=?", JSON.stringify({ summary: 'PRIV_CONT_R2' }), privTaskId);
+  await drive();
+  assert.ok(f.wire.sent.some(s => s.receive_id === 'oc_priv_cont' && JSON.stringify(s.content).includes('PRIV_CONT_R2')));
+});

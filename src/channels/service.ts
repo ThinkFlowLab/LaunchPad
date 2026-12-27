@@ -1,7 +1,6 @@
 import { configuredRedactor, publicContent, publicText, registeredRedactor } from '../core/redaction.js';
 import { TaskRecords } from '../tasks/service.js';
 import { readTask } from '../tasks/repo/tasks.js';
-import { oldRow } from '../tasks/repo/shape.js';
 import type { IncomingHttpHeaders } from 'node:http';
 import type { Store, Row } from '../storage/database.js';
 import { assertCurrent, authorize, confineActor, confinedTenants, effectiveRepositories, multiTenantScope, resolvePrincipalActor, restrictActor, revision, type ActorContext } from '../identity/authorization.js';
@@ -2497,9 +2496,13 @@ export class ChannelService {
     // 100 ms). The tick's probe has read this already.
     if(behind===undefined)[{behind}]=await this.store.pg.sql`SELECT coalesce((SELECT max(id) FROM channel_task_results)>(SELECT sequence FROM channel_result_cursor WHERE id=1),false) AS behind`;
     if(!behind)return;
+    const seenTasks=new Set<string>();
     for(const event of await channelAll(this.store, "SELECT * FROM channel_task_results WHERE id>(SELECT sequence FROM channel_result_cursor WHERE id=1) AND state='pending' AND next_attempt<=? ORDER BY id LIMIT 50",Date.now())){
       if(this.stopped)break;
-      await this.checkManaged(String(event.task_id));
+      const taskId=String(event.task_id);
+      if(seenTasks.has(taskId))continue;
+      seenTasks.add(taskId);
+      await this.checkManaged(taskId);
       if(this.stopped)break;
       const serviceLink=(await channelGet(this.store, 'SELECT * FROM channel_service_tasks WHERE task_id=?',event.task_id));
       if(serviceLink){
@@ -2514,7 +2517,7 @@ export class ChannelService {
         continue;
       }
       // A private-chat result's card lists the task's deliveries, which are read before the transaction that queues it.
-      let personalCard:Json|undefined;
+      let personalCard:{stateKey:string;card:Json}|undefined;
       try{personalCard=await this.personalTaskCard(event);}
       catch(error){
         try{await this.resultFailure(event,error,!this.retryResult(error),'queue');}
@@ -2523,8 +2526,25 @@ export class ChannelService {
       }
       if(this.stopped)break;
       try{await channelTransaction(this.store, async () => {
-        const outbox=await this.queueTaskResult(event,personalCard);
-        await channelRun(this.store, 'UPDATE channel_task_results SET state=?,outbox_id=?,last_error=NULL WHERE id=?',outbox?'queued':'suppressed',outbox??null,event.id);
+        const pendingRows=await channelAll(this.store, "SELECT id FROM channel_task_results WHERE task_id=? AND state='pending' ORDER BY id FOR UPDATE",event.task_id);
+        const pendingIds=pendingRows.map(r=>Number(r.id));
+        if(!pendingIds.includes(Number(event.id)))return;
+        const state=await this.taskForResult(event.task_id);
+        if(state.kind==='resumed'){
+          await channelRun(this.store, "UPDATE channel_task_results SET state='suppressed',outbox_id=NULL,last_error=? WHERE id=ANY(?::bigint[]) AND state='pending'",'task_result_superseded',pendingIds);
+          this.resultHistory(event,'suppressed','task_result_superseded','queue');
+          return;
+        }
+        if(state.kind==='missing'){
+          await channelRun(this.store, "UPDATE channel_task_results SET state='suppressed',outbox_id=NULL,last_error=NULL WHERE id=ANY(?::bigint[]) AND state='pending'",pendingIds);
+          this.resultHistory(event,'suppressed','task_result_destination_unavailable','queue');
+          return;
+        }
+        const personal=await channelGet(this.store, 'SELECT * FROM channel_personal_tasks WHERE task_id=?',event.task_id);
+        // Task state changed between building the card and locking the pending row: defer one tick to render the latest state.
+        if(personal&&(!personalCard||personalCard.stateKey!==this.taskStateKey(state.task)))return;
+        const outbox=await this.queueTaskResult(event,state.task,personal,personalCard?.card);
+        await channelRun(this.store, "UPDATE channel_task_results SET state=?,outbox_id=?,last_error=NULL WHERE id=ANY(?::bigint[]) AND state='pending'",outbox?'queued':'suppressed',outbox??null,pendingIds);
         if(!outbox)this.resultHistory(event,'suppressed','task_result_destination_unavailable','queue');
       });}catch(error){
         try{await this.resultFailure(event,error,!this.retryResult(error),'queue');}
@@ -2579,17 +2599,17 @@ export class ChannelService {
         :state==='retry'?'结果投递失败，稍后重试'
         :personal?'结果未投递：'+personal
         :code==='task_result_authority_changed'?'结果未投递：权限已变化'
+        :code==='task_result_superseded'?'结果未投递：任务已进入新一轮执行，旧结果回调已取消'
+        :code==='task_result_external_continuation'?'结果未投递：任务已向群完成回报，后续 GitHub 自动续跑不再重复播报'
         :code==='task_result_destination_unavailable'?'结果未投递：目标或权限不可用'
         :'结果未投递：'+code+'（已停止自动重试）'};
   }
-  private async queueTaskResult(event:Row,personalCard?:Json):Promise<string|undefined> {
-    const personal=(await channelGet(this.store, 'SELECT * FROM channel_personal_tasks WHERE task_id=?',event.task_id));
-    if(personal)return this.personalTaskResult(personal,personalCard);
+  private async queueTaskResult(event:Row,finished:Row,personal?:Row,personalCard?:Json):Promise<string|undefined> {
+    if(personal)return this.personalTaskResult(personal,finished,personalCard);
     // The finished task (the result key and the authority checks read the same row); its origin's chat here.
-    const finished=await this.finishedTask(event.task_id);
-    const origin=finished&&(await channelGet(this.store, `SELECT o.conversation_id,o.principal_id,o.source_message FROM task_origins o
-      JOIN channel_chats c ON c.id=o.conversation_id WHERE o.task_id=? AND c.state='active'`,event.task_id));
-    if(!finished||!origin)return;
+    const origin=await channelGet(this.store, `SELECT o.conversation_id,o.principal_id,o.source_message FROM task_origins o
+      JOIN channel_chats c ON c.id=o.conversation_id WHERE o.task_id=? AND c.state='active'`,event.task_id);
+    if(!origin)return;
     const task:Row={...finished,...origin};
     const key='task-result:'+task.id+':'+digest(JSON.stringify([task.status,task.result,task.error_code,await this.contractRevision(task.id)]));
     const existing=await channelGet(this.store, 'SELECT id FROM channel_outbox WHERE idempotency_key=?',key);if(existing)return existing.id;
@@ -2609,10 +2629,76 @@ export class ChannelService {
   private async serviceTaskSnapshotKey(task:Row):Promise<string> {
     return 'service-task-result:'+task.id+':'+digest(JSON.stringify([task.status,task.result,task.error_code,await this.contractRevision(task.id)]));
   }
-  /** The task while it is finished, in its old shape. */
-  private async finishedTask(id:unknown):Promise<Row|undefined>{
-    const [row]=await this.store.pg.sql`SELECT * FROM tasks WHERE id=${String(id)} AND status IN ('completed','succeeded','pr_opened','cancelled','failed')`;
-    return row?oldRow(row) as Row:undefined;
+  private taskStateKey(task:Row):string {
+    return JSON.stringify([task.status??null,task.result??null,task.error_code??null]);
+  }
+  /** Classifies a task for result delivery: missing, resumed into a non-terminal state, or at a reportable terminal state. */
+  private async taskForResult(id:unknown):Promise<{kind:'finished';task:Row}|{kind:'resumed';task:Row}|{kind:'missing'}>{
+    const task=await readTask(this.store,String(id));
+    if(!task)return {kind:'missing'};
+    if(['completed','succeeded','pr_opened','cancelled','failed'].includes(String(task.status)))return {kind:'finished',task:task as Row};
+    return {kind:'resumed',task:task as Row};
+  }
+  /** Settles older or same-snapshot pending duplicate result rows for a task in the same transaction as the active row. */
+  private async settlePendingResultSiblings(
+    taskId:string,
+    eventId:number,
+    keys:readonly string[],
+    settled:{state:string;outboxId:string|null;turnId:string|null;snapshotKey:string|null;lastError?:string|null},
+  ):Promise<void>{
+    const uniqueKeys=[...new Set(keys.filter(Boolean))];
+    if(uniqueKeys.length){
+      await channelRun(this.store,
+        `UPDATE channel_task_results
+         SET state=?,outbox_id=?,turn_id=?,snapshot_key=coalesce(?,snapshot_key),last_error=?
+         WHERE task_id=? AND state='pending' AND id<>? AND (id<? OR snapshot_key=ANY(?::text[]))`,
+        settled.state,settled.outboxId,settled.turnId,settled.snapshotKey,settled.lastError??null,
+        taskId,eventId,eventId,uniqueKeys,
+      );
+      return;
+    }
+    await channelRun(this.store,
+      `UPDATE channel_task_results
+       SET state=?,outbox_id=?,turn_id=?,snapshot_key=coalesce(?,snapshot_key),last_error=?
+       WHERE task_id=? AND state='pending' AND id<>? AND id<?`,
+      settled.state,settled.outboxId,settled.turnId,settled.snapshotKey,settled.lastError??null,
+      taskId,eventId,eventId,
+    );
+  }
+  /**
+   * True when a group-delegated task has already completed at least one callback report (`delivered`/`silent`)
+   * and its latest continuation was driven purely by an external GitHub event (`task_continued`) with no newer
+   * explicit `task.*` command from that group. Mirrors the guard in `channel_task_result_rows()`.
+   */
+  private async isSuppressedExternalContinuation(link:Row,eventId:number):Promise<boolean>{
+    const taskId=String(link.task_id),chatId=String(link.chat_id);
+    const [row]=await this.store.pg.sql`
+      SELECT (
+        EXISTS (
+          SELECT 1 FROM channel_task_results r
+           WHERE r.task_id = ${taskId} AND r.id <> ${eventId} AND r.state IN ('delivered', 'silent')
+        )
+        AND EXISTS (
+          SELECT 1 FROM (
+            SELECT max(created_at) AS last_continued_at
+              FROM task_history
+             WHERE task_id = ${taskId} AND type = 'task_continued'
+          ) c
+           WHERE c.last_continued_at IS NOT NULL
+             AND NOT EXISTS (
+               SELECT 1 FROM management_commands m
+                WHERE m.channel = 'im'
+                  AND m.source_conversation = ${chatId}
+                  AND m.state IN ('pending', 'executing', 'succeeded')
+                  AND m.operation LIKE 'task.%'
+                  AND m.operation <> 'task.create'
+                  AND pg_input_is_valid(m.target, 'jsonb')
+                  AND m.target::jsonb ->> 'task_id' = ${taskId}
+                  AND m.updated_at >= c.last_continued_at
+             )
+        )
+      ) AS suppressed`;
+    return Boolean(row?.suppressed);
   }
   /** The task's contract revision; undefined without a record (as the result keys always had it). */
   private async contractRevision(id:unknown):Promise<number|undefined>{
@@ -2631,15 +2717,17 @@ export class ChannelService {
     if(!binding||binding.id!==row!.binding_id)fail(403,'channel_service_binding_disabled');
     await this.serviceBindings.assertUsable(binding!);
   }
-  private async verifyServiceTaskAuthority(link:Row):Promise<{task:Row;chat:Row;binding:Row}> {
+  private async verifyServiceTaskAuthority(link:Row,options?:{allowResumed?:boolean}):Promise<{task:Row;chat:Row;binding:Row}> {
     const chat=(await channelGet(this.store, "SELECT * FROM channel_chats WHERE id=? AND state='active'",link.chat_id));
     if(!chat)return fail(403,'channel_chat_inactive');
     await this.connectorNow(chat.connector_id);
     const binding=await this.serviceBindings.get(chat.id);
     if(!binding||binding.id!==link.binding_id)return fail(403,'channel_service_binding_disabled');
     await this.serviceBindings.assertUsable(binding);
-    const task=await this.finishedTask(link.task_id);
-    if(!task)return fail(404,'task_not_found');
+    const state=await this.taskForResult(link.task_id);
+    if(state.kind==='missing')return fail(404,'task_not_found');
+    if(state.kind==='resumed'&&!options?.allowResumed)return fail(409,'task_result_superseded');
+    const task=state.task;
     if(!this.serviceBindings.reachable(binding,task.repository_id,['tasks.read']))return fail(403,'channel_service_scope_paused');
     this.resultAuthority(task);
     return {task,chat,binding};
@@ -2697,32 +2785,57 @@ export class ChannelService {
   }
   /** Synchronous pre-flight check & atomic claim for a group-delegated task result callback (#1544). */
   private async prepareServiceTaskResult(event:Row,link:Row):Promise<(()=>void)|undefined> {
-    const task=await this.finishedTask(link.task_id);
-    const chat=(await channelGet(this.store, "SELECT * FROM channel_chats WHERE id=? AND state='active'",link.chat_id));
+    // Lock pending rows for this task before reading `tasks` so trigger-side dedup (FOR UPDATE) and consumer claims linearize.
+    const pendingRows=await channelAll(this.store, "SELECT id,snapshot_key,next_attempt FROM channel_task_results WHERE task_id=? AND state='pending' ORDER BY id FOR UPDATE",link.task_id);
+    const pendingIds=pendingRows.map(r=>Number(r.id));
+    const eventId=Number(event.id);
+    if(!pendingIds.includes(eventId))return;
     const suppress=async(code='task_result_destination_unavailable')=>{
-      await channelRun(this.store, "UPDATE channel_task_results SET state='suppressed',outbox_id=NULL,last_error=? WHERE id=?",code==='task_result_destination_unavailable'?null:code,event.id);
+      await channelRun(this.store, "UPDATE channel_task_results SET state='suppressed',outbox_id=NULL,last_error=? WHERE id=ANY(?::bigint[]) AND state='pending'",
+        code==='task_result_destination_unavailable'?null:code,pendingIds);
       this.resultHistory(event,'suppressed',code,'queue');
     };
-    if(!task||!chat){await suppress();return;}
+    const state=await this.taskForResult(link.task_id);
+    if(state.kind==='resumed'){await suppress('task_result_superseded');return;}
+    if(state.kind==='missing'){await suppress('task_not_found');return;}
+    const task=state.task;
+    const chat=(await channelGet(this.store, "SELECT * FROM channel_chats WHERE id=? AND state='active'",link.chat_id));
+    if(!chat){await suppress();return;}
     const snapshotKey=await this.serviceTaskSnapshotKey(task);
     const existingOutbox=await channelGet(this.store, 'SELECT id,state FROM channel_outbox WHERE idempotency_key=?',snapshotKey);
     if(existingOutbox){
       const nextState=existingOutbox.state==='sent'?'delivered':existingOutbox.state==='failed'?'suppressed':'queued';
-      await channelRun(this.store, 'UPDATE channel_task_results SET state=?,outbox_id=?,snapshot_key=?,last_error=NULL WHERE id=?',nextState,existingOutbox.id,snapshotKey,event.id);
+      await channelRun(this.store, "UPDATE channel_task_results SET state=?,outbox_id=?,snapshot_key=?,last_error=NULL WHERE id=ANY(?::bigint[]) AND state='pending'",
+        nextState,existingOutbox.id,snapshotKey,pendingIds);
       return;
     }
     const sibling=await channelGet(this.store,
       "SELECT id,state,outbox_id,turn_id FROM channel_task_results WHERE task_id=? AND snapshot_key=? AND id<>? AND state IN ('running','queued','delivered','silent') ORDER BY id ASC LIMIT 1",
-      task.id,snapshotKey,event.id,
+      task.id,snapshotKey,eventId,
     );
     if(sibling){
-      if(sibling.state==='running')return;
-      if(sibling.state==='silent'){
-        await channelRun(this.store, "UPDATE channel_task_results SET state='silent',turn_id=?,snapshot_key=?,last_error=NULL WHERE id=?",sibling.turn_id??null,snapshotKey,event.id);
+      if(sibling.state==='running'){
+        await channelRun(this.store, "UPDATE channel_task_results SET snapshot_key=? WHERE id=ANY(?::bigint[]) AND state='pending' AND snapshot_key IS NULL",snapshotKey,pendingIds);
         return;
       }
-      await channelRun(this.store, 'UPDATE channel_task_results SET state=?,outbox_id=?,turn_id=?,snapshot_key=?,last_error=NULL WHERE id=?',
-        sibling.state,sibling.outbox_id??null,sibling.turn_id??null,snapshotKey,event.id);
+      if(sibling.state==='silent'){
+        await channelRun(this.store, "UPDATE channel_task_results SET state='silent',outbox_id=NULL,turn_id=?,snapshot_key=?,last_error=NULL WHERE id=ANY(?::bigint[]) AND state='pending'",
+          sibling.turn_id??null,snapshotKey,pendingIds);
+        return;
+      }
+      await channelRun(this.store, "UPDATE channel_task_results SET state=?,outbox_id=?,turn_id=?,snapshot_key=?,last_error=NULL WHERE id=ANY(?::bigint[]) AND state='pending'",
+        sibling.state,sibling.outbox_id??null,sibling.turn_id??null,snapshotKey,pendingIds);
+      return;
+    }
+    // An earlier pending row already holds this exact snapshot (backing off or paused for maintenance): let it lead.
+    const earlierPending=pendingRows.find(r=>Number(r.id)<eventId&&r.snapshot_key===snapshotKey);
+    if(earlierPending){
+      await channelRun(this.store, "UPDATE channel_task_results SET snapshot_key=?,next_attempt=GREATEST(next_attempt,?) WHERE id=? AND state='pending'",
+        snapshotKey,Number(earlierPending.next_attempt??0),eventId);
+      return;
+    }
+    if(await this.isSuppressedExternalContinuation(link,eventId)){
+      await suppress('task_result_external_continuation');
       return;
     }
     const binding=await this.serviceBindings.get(chat.id);
@@ -2735,9 +2848,13 @@ export class ChannelService {
     const receipt=isSystemSource?undefined:(await channelGet(this.store, 'SELECT payload FROM channel_inbox WHERE id=?',link.source_message));
     if(!isSystemSource&&!receipt){await suppress();return;}
     // Safe shutdown (#1463) and per-chat serialization: defer cleanly until idle without counting as a retry failure.
-    if(safeShutdown.pausing||this.chatBusy(chat.id)||this.taskResultRuns.has(Number(event.id)))return;
-    const claimed=await channelRun(this.store, "UPDATE channel_task_results SET state='running',snapshot_key=?,last_error=NULL WHERE id=? AND state='pending'",snapshotKey,event.id);
+    if(safeShutdown.pausing||this.chatBusy(chat.id)||this.taskResultRuns.has(eventId))return;
+    const claimed=await channelRun(this.store, "UPDATE channel_task_results SET state='running',snapshot_key=?,last_error=NULL WHERE id=? AND state='pending'",snapshotKey,eventId);
     if(!claimed.changes)return;
+    const otherPendingIds=pendingIds.filter(id=>id!==eventId);
+    if(otherPendingIds.length){
+      await channelRun(this.store, "UPDATE channel_task_results SET snapshot_key=? WHERE id=ANY(?::bigint[]) AND state='pending' AND snapshot_key IS NULL",snapshotKey,otherPendingIds);
+    }
     return ()=>this.startServiceTaskResult({...event,state:'running',snapshot_key:snapshotKey},link,chat,snapshotKey);
   }
   private startServiceTaskResult(event:Row,link:Row,chat:Row,snapshotKey:string):void {
@@ -2754,6 +2871,7 @@ export class ChannelService {
   private async executeServiceTaskResult(event:Row,link:Row,initialSnapshotKey:string):Promise<void> {
     const eventId=Number(event.id);
     let completedTurnId:string|null=null;
+    let currentSnapshotKey=initialSnapshotKey;
     try{
       await this.checkManaged(String(link.task_id));
       const initial=await this.verifyServiceTaskAuthority(link);
@@ -2762,14 +2880,18 @@ export class ChannelService {
       await this.checkManaged(String(link.task_id));
       const {task,chat,binding}=await this.verifyServiceTaskAuthority(link);
       const snapshotKey=await this.serviceTaskSnapshotKey(task);
+      currentSnapshotKey=snapshotKey;
       if(snapshotKey!==initialSnapshotKey){
         await channelRun(this.store, "UPDATE channel_task_results SET snapshot_key=? WHERE id=? AND state='running'",snapshotKey,eventId);
       }
       const existingOutbox=await channelGet(this.store, 'SELECT id,state FROM channel_outbox WHERE idempotency_key=?',snapshotKey);
       if(existingOutbox){
         const nextState=existingOutbox.state==='sent'?'delivered':existingOutbox.state==='failed'?'suppressed':'queued';
-        await channelRun(this.store, "UPDATE channel_task_results SET state=?,outbox_id=?,snapshot_key=?,last_error=NULL WHERE id=? AND state='running'",
-          nextState,existingOutbox.id,snapshotKey,eventId);
+        await channelTransaction(this.store, async () => {
+          await channelRun(this.store, "UPDATE channel_task_results SET state=?,outbox_id=?,snapshot_key=?,last_error=NULL WHERE id=? AND state='running'",
+            nextState,existingOutbox.id,snapshotKey,eventId);
+          await this.settlePendingResultSiblings(String(task.id),eventId,[initialSnapshotKey,snapshotKey],{state:nextState,outboxId:String(existingOutbox.id),turnId:null,snapshotKey});
+        });
         return;
       }
       const sibling=await channelGet(this.store,
@@ -2777,19 +2899,29 @@ export class ChannelService {
         task.id,snapshotKey,eventId,
       );
       if(sibling){
-        await channelRun(this.store, "UPDATE channel_task_results SET state=?,outbox_id=?,turn_id=?,snapshot_key=?,last_error=NULL WHERE id=? AND state='running'",
-          sibling.state,sibling.state==='silent'?null:sibling.outbox_id??null,sibling.turn_id??null,snapshotKey,eventId);
+        const outboxId=sibling.state==='silent'?null:(sibling.outbox_id?String(sibling.outbox_id):null);
+        const turnId=sibling.turn_id?String(sibling.turn_id):null;
+        await channelTransaction(this.store, async () => {
+          await channelRun(this.store, "UPDATE channel_task_results SET state=?,outbox_id=?,turn_id=?,snapshot_key=?,last_error=NULL WHERE id=? AND state='running'",
+            sibling.state,outboxId,turnId,snapshotKey,eventId);
+          await this.settlePendingResultSiblings(String(task.id),eventId,[initialSnapshotKey,snapshotKey],{state:String(sibling.state),outboxId,turnId,snapshotKey});
+        });
         return;
       }
-      const guard=async()=>{
+      // Pre-turn checks require the task to still be at a terminal state; once a turn is created and running, live guards
+      // still enforce chat/binding/scope/resultAuthority/existence without aborting an active report as task_not_found when
+      // a long-lived task starts its next round (matching deliver()).
+      const checkGuard=async(allowResumed:boolean)=>{
         if(this.stopped)fail(409,'channel_stopped');
         // Only this run moves its claimed result out of running (every write below keeps AND state='running'); the run is live
         // while it is registered.
         if(!this.taskResultRuns.has(eventId))fail(409,'task_result_run_inactive');
-        const current=await this.verifyServiceTaskAuthority(link);
+        const current=await this.verifyServiceTaskAuthority(link,{allowResumed});
         if(current.binding.revision!==binding.revision)fail(409,'conversation_source_changed');
       };
-      await guard();
+      const preTurnGuard=()=>checkGuard(false);
+      const turnGuard=()=>checkGuard(true);
+      await preTurnGuard();
 
       const priorCounts=await channelGet(this.store,
         `SELECT count(*) AS total, sum(CASE WHEN state IN ('delivered','queued') THEN 1 ELSE 0 END) AS posted
@@ -2807,14 +2939,17 @@ export class ChannelService {
 
       const fence=await this.serviceBindings.fence(chat.id);
       const turnSource=await this.resolveTaskResultSourceMessage(String(chat.id),eventId,String(binding.id),fence);
+      // Re-verify right before creating channel_service_turns so a resumed task suppresses cleanly without creating a turn.
+      await this.checkManaged(String(link.task_id));
+      await preTurnGuard();
       const result=await this.serviceSessions.run({
         chat,binding,source_message:turnSource,request:callback.request,allowSilence:true,
-        taskResult:{event_id:eventId,task_id:String(task.id),repository:callback.repoName,guard,...(requester?{requester}:{})},
+        taskResult:{event_id:eventId,task_id:String(task.id),repository:callback.repoName,guard:turnGuard,...(requester?{requester}:{})},
       });
       completedTurnId=result.id;
       await channelRun(this.store, "UPDATE channel_task_results SET turn_id=? WHERE id=? AND state='running'",result.id,eventId);
 
-      await guard();
+      await turnGuard();
       if(!result.silent&&!result.message.trim()&&!result.card)fail(502,'conversation_reply_invalid');
       const replyTarget=!result.silent&&result.reply_target
         ? await revalidateReplyTarget(this.store,String(chat.id),result.reply_target,{projects:[bindingScope(String(binding.id))],fence:result.fence})
@@ -2825,11 +2960,12 @@ export class ChannelService {
 
       await this.checkManaged(String(link.task_id));
       await channelTransaction(this.store, async () => {
-        await guard();
+        await turnGuard();
         let outbox:string|undefined;
         if(result.silent){
           await channelRun(this.store, "UPDATE channel_task_results SET state='silent',outbox_id=NULL,turn_id=?,snapshot_key=?,last_error=NULL WHERE id=? AND state='running'",
             result.id,snapshotKey,eventId);
+          await this.settlePendingResultSiblings(String(task.id),eventId,[initialSnapshotKey,snapshotKey],{state:'silent',outboxId:null,turnId:result.id,snapshotKey});
           this.resultHistory(event,'silent','','assistant');
         }else if(result.card){
           outbox=await this.postCard(chat,result.card,snapshotKey,turnSource,protection,
@@ -2837,10 +2973,12 @@ export class ChannelService {
             {...(replyTarget?{replyTarget}:{}),...(this.options.origin?{consoleUrl:`${this.options.origin}/#/tasks/${encodeURIComponent(String(task.id))}`}:{})});
           await channelRun(this.store, "UPDATE channel_task_results SET state='queued',outbox_id=?,turn_id=?,snapshot_key=?,last_error=NULL WHERE id=? AND state='running'",
             outbox,result.id,snapshotKey,eventId);
+          await this.settlePendingResultSiblings(String(task.id),eventId,[initialSnapshotKey,snapshotKey],{state:'queued',outboxId:outbox,turnId:result.id,snapshotKey});
         }else{
           outbox=await this.post(chat,result.message,snapshotKey,turnSource,protection,replyTarget);
           await channelRun(this.store, "UPDATE channel_task_results SET state='queued',outbox_id=?,turn_id=?,snapshot_key=?,last_error=NULL WHERE id=? AND state='running'",
             outbox,result.id,snapshotKey,eventId);
+          await this.settlePendingResultSiblings(String(task.id),eventId,[initialSnapshotKey,snapshotKey],{state:'queued',outboxId:outbox,turnId:result.id,snapshotKey});
         }
         await this.turnMessages.complete(result.id,outbox);
       });
@@ -2854,17 +2992,27 @@ export class ChannelService {
         await channelRun(this.store, "UPDATE channel_task_results SET state='pending',last_error=?,next_attempt=0 WHERE id=? AND state='running'",code,eventId);
         return;
       }
-      if(code==='conversation_stopped'){
-        await channelRun(this.store, "UPDATE channel_task_results SET state='suppressed',last_error=? WHERE id=? AND state='running'",code,eventId);
+      if(code==='conversation_stopped'||code==='task_result_superseded'){
+        await channelTransaction(this.store, async () => {
+          await channelRun(this.store, "UPDATE channel_task_results SET state='suppressed',outbox_id=NULL,last_error=? WHERE id=? AND state='running'",code,eventId);
+          if(code==='task_result_superseded'){
+            await this.settlePendingResultSiblings(String(link.task_id),eventId,[initialSnapshotKey,currentSnapshotKey],{state:'suppressed',outboxId:null,turnId:null,snapshotKey:null,lastError:code});
+          }
+        });
         this.resultHistory(event,'suppressed',code,'assistant');
         return;
       }
-      // Re-verify authority before retrying or degrading: an unauthorized group never receives a fallback card.
+      // Re-verify authority before retrying or degrading: an unauthorized group or a resumed task never receives a fallback card.
       await this.checkManaged(String(link.task_id));
       try{await this.verifyServiceTaskAuthority(link);}catch(authError){
         const authCode=errorCode(authError),terminal=!this.retryResult(authError);
-        await channelRun(this.store, "UPDATE channel_task_results SET state=?,attempts=attempts+1,last_error=?,next_attempt=? WHERE id=? AND state='running'",
-          terminal?'suppressed':'pending',authCode,terminal?0:Date.now()+Math.min(300000,1000*2**Math.min(Number(event.attempts??0),9)),eventId);
+        await channelTransaction(this.store, async () => {
+          await channelRun(this.store, "UPDATE channel_task_results SET state=?,attempts=attempts+?,last_error=?,next_attempt=? WHERE id=? AND state='running'",
+            terminal?'suppressed':'pending',authCode==='task_result_superseded'?0:1,authCode,terminal?0:Date.now()+Math.min(300000,1000*2**Math.min(Number(event.attempts??0),9)),eventId);
+          if(authCode==='task_result_superseded'){
+            await this.settlePendingResultSiblings(String(link.task_id),eventId,[initialSnapshotKey,currentSnapshotKey],{state:'suppressed',outboxId:null,turnId:null,snapshotKey:null,lastError:authCode});
+          }
+        });
         this.resultHistory(event,terminal?'suppressed':'retry',authCode,'assistant');
         return;
       }
@@ -2893,12 +3041,18 @@ export class ChannelService {
           );
           await channelRun(this.store, "UPDATE channel_task_results SET state='queued',outbox_id=?,snapshot_key=?,attempts=attempts+1,last_error=? WHERE id=? AND state='running'",
             outbox,snapshotKey,code,eventId);
+          await this.settlePendingResultSiblings(String(current.task.id),eventId,[initialSnapshotKey,currentSnapshotKey,snapshotKey],{state:'queued',outboxId:outbox,turnId:null,snapshotKey});
           this.resultHistory(event,'fallback',code,'assistant');
         });
       }catch(fallbackError){
         const fbCode=errorCode(fallbackError),terminal=!this.retryResult(fallbackError);
-        await channelRun(this.store, "UPDATE channel_task_results SET state=?,attempts=attempts+1,last_error=?,next_attempt=? WHERE id=? AND state='running'",
-          terminal?'suppressed':'pending',fbCode,terminal?0:Date.now()+Math.min(300000,1000*2**Math.min(nextAttempts,9)),eventId);
+        await channelTransaction(this.store, async () => {
+          await channelRun(this.store, "UPDATE channel_task_results SET state=?,attempts=attempts+?,last_error=?,next_attempt=? WHERE id=? AND state='running'",
+            terminal?'suppressed':'pending',fbCode==='task_result_superseded'?0:1,fbCode,terminal?0:Date.now()+Math.min(300000,1000*2**Math.min(nextAttempts,9)),eventId);
+          if(fbCode==='task_result_superseded'){
+            await this.settlePendingResultSiblings(String(link.task_id),eventId,[initialSnapshotKey,currentSnapshotKey],{state:'suppressed',outboxId:null,turnId:null,snapshotKey:null,lastError:fbCode});
+          }
+        });
         this.resultHistory(event,terminal?'suppressed':'retry',fbCode,'assistant');
       }
     }finally{
@@ -2930,15 +3084,15 @@ export class ChannelService {
     authorize(this.personalActor(target.principal_id,chat,'im'),'tasks.read',{project_id:target.project_id});
   }
   /** The card of a private-chat task's result, while the task is finished; undefined for other results. */
-  private async personalTaskCard(event:Row):Promise<Json|undefined>{
+  private async personalTaskCard(event:Row):Promise<{stateKey:string;card:Json}|undefined>{
     if(!(await channelGet(this.store, 'SELECT 1 FROM channel_personal_tasks WHERE task_id=?',event.task_id)))return;
-    const task=await this.finishedTask(event.task_id);
-    return task?this.taskResultCard(task):undefined;
+    const state=await this.taskForResult(event.task_id);
+    if(state.kind!=='finished')return;
+    return {stateKey:this.taskStateKey(state.task),card:await this.taskResultCard(state.task)};
   }
-  private async personalTaskResult(link:Row,resultCard?:Json):Promise<string|undefined>{
-    const task=await this.finishedTask(link.task_id);
+  private async personalTaskResult(link:Row,task:Row,resultCard?:Json):Promise<string|undefined>{
     const chat=(await channelGet(this.store, "SELECT * FROM channel_chats WHERE id=? AND state='active'",link.chat_id));
-    if(!task||!chat||!resultCard)return;
+    if(!chat||!resultCard)return;
     const key='personal-task-result:'+task.id+':'+digest(JSON.stringify([task.status,task.result,task.error_code,await this.contractRevision(task.id)]));
     const existing=await channelGet(this.store, 'SELECT id FROM channel_outbox WHERE idempotency_key=?',key);if(existing)return existing.id;
     const target={chat_id:chat.id,principal_id:link.principal_id,source_message:link.source_message,project_id:task.repository_id};
