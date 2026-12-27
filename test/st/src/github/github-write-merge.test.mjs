@@ -317,7 +317,7 @@ test('an enforced approval policy refuses the merge and the enqueue of a head it
   });
   /** The gate's stored evaluation of the head, as its evaluator writes it. */
   const evaluation = outcome => upsertApprovalGateEvaluation(f.store, 'r', {
-    head_sha: head, pr_number: 7, policy_revision: 1, policy_definitions_version: '2026-12-approval-policy-v1', mode: 'enforced', trigger_source: 'pr_opened',
+    head_sha: head, pr_number: 7, policy_revision: 2, policy_definitions_version: '2026-12-approval-policy-v1', mode: 'enforced', trigger_source: 'pr_opened',
     outcome, conclusion: outcome === 'satisfied' ? 'success' : 'neutral', required_approvals: 1,
     qualifying_approvals: outcome === 'satisfied' ? 1 : 0, missing_approvals: outcome === 'satisfied' ? 0 : 1,
     would_auto_enqueue: outcome === 'satisfied', platform_floor_triggered: false, platform_floor_hits: [], matched_risk_types: [], signals: [],
