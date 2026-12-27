@@ -1153,3 +1153,121 @@ test('consecutive failures back off exponentially up to 6 hours and recover imme
   });
   assert.ok(calls >= 5);
 });
+
+test('output budget clamps to remaining context_window and falls back to batch splitting on context-overflow 400', async t => {
+  clearOutputTokenCapCache();
+  t.after(() => clearOutputTokenCapCache());
+
+  const f = await channelFixture(t);
+  await repositoryAssistant(f);
+  const chat = await boundGroup(f);
+  await seed(f.h.store, 'DELETE FROM channel_messages WHERE chat_id=?', chat.id);
+
+  let now = Date.parse('2026-06-02T06:00:00Z');
+  const summarizer = new ChannelTopicSummarizer(f.h.store, f.service.ledger, f.service.serviceBindings, f.service.members, {
+    clock: () => now,
+  });
+  t.after(async () => { summarizer.close(); await summarizer.drain(); });
+
+  // A. 32k context model with a large window (~22k estimated prompt tokens): clamps initial output budget below 16384 so prompt + completion fits.
+  await saveModelMetadata(f.h.store, f.assistantModel.id, {
+    capabilities: { context_window: 32768, max_output_tokens: 16384, reasoning: true },
+  });
+  await modelCatalog(f.h.store).reload();
+  const bigChunk = 'A'.repeat(3800);
+  const tA = now - 50 * 60_000;
+  for (let i = 0; i < 18; i++) {
+    await seedMsg(f.service, chat, `ctx_a${String(i).padStart(2, '0')}`, tA + i * 1000, bigChunk);
+  }
+  const seenA = [];
+  f.modelState.respond = async (body, res) => {
+    seenA.push(body.max_completion_tokens);
+    return sayJson(res, {
+      topics: [{ title: 'Clamped Context Window', summary: 'Fit inside 32k context window.', key_points: [], decisions: [], open_questions: [], message_ids: ['ctx_a00', 'ctx_a17'] }],
+    });
+  };
+  assert.equal((await summarizer.tick(now)).launched, 1);
+  await summarizer.drain();
+  assert.equal(seenA.length, 1);
+  assert.ok(seenA[0] < MAX_TOPIC_OUTPUT_TOKENS && seenA[0] >= 1024, `expected budget clamped below 16384 for 32k context, got ${seenA[0]}`);
+
+  // B. Boosted request rejected for context overflow falls back to splitting the batch at the base budget without failing into backoff.
+  await saveModelMetadata(f.h.store, f.assistantModel.id, {
+    capabilities: { context_window: 65536, max_output_tokens: 32768, reasoning: false },
+  });
+  await modelCatalog(f.h.store).reload();
+  const tB = now + 60_000;
+  for (let i = 1; i <= 4; i++) {
+    await seedMsg(f.service, chat, `ctx_b${i}`, tB + i * 1000, `Boost overflow message ${i}`);
+  }
+  now = tB + 35 * 60_000;
+  const seenB = [];
+  f.modelState.respond = async (body, res) => {
+    const payload = JSON.parse(body.messages[1].content);
+    const ids = payload.messages.map(m => m.message_id);
+    seenB.push({ limit: body.max_completion_tokens, count: ids.length });
+    if (ids.length === 4 && body.max_completion_tokens === MAX_TOPIC_OUTPUT_TOKENS) {
+      return sayRawSse(res, {
+        reasoning: 'truncated on full 4-message batch',
+        content: '',
+        finishReason: 'length',
+        usage: { prompt_tokens: 40000, completion_tokens: MAX_TOPIC_OUTPUT_TOKENS },
+      });
+    }
+    if (ids.length === 4 && body.max_completion_tokens > MAX_TOPIC_OUTPUT_TOKENS) {
+      res.statusCode = 400;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({
+        error: { message: "This model's maximum context length is 65536 tokens. However, you requested 72768 tokens (40000 in the messages, 32768 in the completion)." },
+      }));
+      return;
+    }
+    return sayJson(res, {
+      topics: [{ title: `Half ${ids.join(',')}`, summary: 'Split succeeded after boost context overflow.', key_points: [], decisions: [], open_questions: [], message_ids: ids }],
+    });
+  };
+  assert.equal((await summarizer.tick(now)).launched, 1);
+  await summarizer.drain();
+  assert.deepEqual(seenB, [
+    { limit: MAX_TOPIC_OUTPUT_TOKENS, count: 4 },
+    { limit: MAX_TOPIC_RETRY_OUTPUT_TOKENS, count: 4 },
+    { limit: MAX_TOPIC_OUTPUT_TOKENS, count: 2 },
+    { limit: MAX_TOPIC_OUTPUT_TOKENS, count: 2 },
+  ]);
+  const stateB = await channelGet(f.h.store, 'SELECT covered_message_id,last_status,attempts FROM channel_topic_summary_state WHERE chat_id=?', chat.id);
+  assert.deepEqual({ ...stateB }, { covered_message_id: 'ctx_b4', last_status: 'completed', attempts: 0 });
+
+  // C. Initial request hitting upstream context overflow 400 splits directly while keeping reasoning_effort intact.
+  await saveModelMetadata(f.h.store, f.assistantModel.id, {
+    capabilities: { context_window: 32768, max_output_tokens: 16384, reasoning: true },
+  });
+  await modelCatalog(f.h.store).reload();
+  const tC = now + 60_000;
+  for (let i = 1; i <= 4; i++) {
+    await seedMsg(f.service, chat, `ctx_c${i}`, tC + i * 1000, `Initial overflow message ${i}`);
+  }
+  now = tC + 35 * 60_000;
+  const seenC = [];
+  f.modelState.respond = async (body, res) => {
+    const payload = JSON.parse(body.messages[1].content);
+    const ids = payload.messages.map(m => m.message_id);
+    seenC.push({ count: ids.length, reasoning_effort: body.reasoning_effort });
+    if (ids.length > 2) {
+      res.statusCode = 400;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ error: { message: 'prompt is too long: input length and max_tokens exceed context limit' } }));
+      return;
+    }
+    return sayJson(res, {
+      topics: [{ title: `CtxSplit ${ids.join(',')}`, summary: 'Split ok.', key_points: [], decisions: [], open_questions: [], message_ids: ids }],
+    });
+  };
+  assert.equal((await summarizer.tick(now)).launched, 1);
+  await summarizer.drain();
+  assert.deepEqual(seenC, [
+    { count: 4, reasoning_effort: 'low' },
+    { count: 2, reasoning_effort: 'low' },
+    { count: 2, reasoning_effort: 'low' },
+  ]);
+  assert.equal((await channelGet(f.h.store, 'SELECT covered_message_id FROM channel_topic_summary_state WHERE chat_id=?', chat.id)).covered_message_id, 'ctx_c4');
+});

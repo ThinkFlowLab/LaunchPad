@@ -14,6 +14,7 @@ import {
   effectiveOutputTokenCap,
   extractRequestOutputTokens,
   GUESSED_CAP_CACHE_TTL_MS,
+  isContextOverflowMessage,
   MAX_OUTPUT_LIMIT_DOWNGRADES,
   outputLimitCacheKey,
   parseOutputTokenLimitError,
@@ -33,6 +34,13 @@ test('parseOutputTokenLimitError parses explicit provider ceilings and falls bac
     parseOutputTokenLimitError(400, 'max_tokens: 32768 > 4096, which is the maximum allowed number of output tokens for this model', 32768),
     { nextMaxOutputTokens: 4096, providerCap: 4096 },
   );
+
+  // Context overflow detector distinguishes context limits from output-cap and parameter errors
+  assert.equal(isContextOverflowMessage("This model's maximum context length is 32768 tokens"), true);
+  assert.equal(isContextOverflowMessage('prompt is too long: input length and max_tokens exceed context limit'), true);
+  assert.equal(isContextOverflowMessage('context window exceeded'), true);
+  assert.equal(isContextOverflowMessage('valid range of max_completion_tokens is [1, 8192]'), false);
+  assert.equal(isContextOverflowMessage('unsupported parameter: reasoning_effort'), false);
   // Explicit OpenAI <= message
   assert.deepEqual(
     parseOutputTokenLimitError(400, "Invalid 'max_completion_tokens': integer above maximum value. Expected a value <= 16384, but got 32768 instead.", 32768),

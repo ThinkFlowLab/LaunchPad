@@ -9,7 +9,14 @@ const CACHE_MAX_ENTRIES = 256;
 
 const OUTPUT_FIELD_RE = /\b(?:max_tokens|max_completion_tokens|max_output_tokens|maxOutputTokens)\b|(?:output|completion)\s+tokens?/i;
 const HARD_CONTEXT_OVERFLOW_RE = /maximum context length|context[_ ]length[_ ]exceeded|context length exceeded|prompt (?:is )?too long|input length and max_tokens|messages resulted in|exceeds?\s+(?:the\s+)?(?:model'?s?\s+)?(?:maximum\s+)?context(?:\s+(?:length|window))?/i;
+const EXTRA_CONTEXT_OVERFLOW_RE = /context\s+window\s+(?:exceeded|limit)|too\s+many\s+(?:input\s+)?tokens|request\s+exceeds?\s+(?:the\s+)?(?:maximum\s+)?(?:context|token)\s+limit/i;
 const CONTEXT_WINDOW_MENTION_RE = /\bcontext window\b/i;
+
+export function isContextOverflowMessage(rawMessage: unknown): boolean {
+  const message = String(rawMessage ?? '').trim();
+  if (!message) return false;
+  return HARD_CONTEXT_OVERFLOW_RE.test(message) || EXTRA_CONTEXT_OVERFLOW_RE.test(message);
+}
 const UPPER_BOUND_SIGNAL_RE = /too large|exceed|above maximum|at most|less than or equal|<=|valid range|range of|between\s+\d+\s+and\s+\d+|maximum(?:\s+allowed)?(?:\s+(?:value|number|limit|is|of|output|completion))|\b\d+\s*>\s*\d+\b|invalid\s+['"`]?max_(?:completion_|output_)?tokens['"`]?|out of range/i;
 const LOWER_BOUND_ONLY_RE = /(?:must be|expected|should be|needs? to be)\s*(?:>=|greater than|at least|positive|>\s*0)/i;
 

@@ -7,6 +7,7 @@ import { openModel, type RuntimeModel } from '../agent/model.js';
 import { requestModel } from '../agent/gateway.js';
 import { groupAssistant, modelGaps } from '../service-roles/roles.js';
 import { DEFAULT_MAX_OUTPUT_TOKENS, modelCapabilities, modelCatalog, modelProtocol } from '../models/catalog.js';
+import { isContextOverflowMessage } from '../models/output-limit.js';
 import { consolidationSettings, evaluateConsolidationWindow } from '../memory/consolidation-storage.js';
 import { localParts } from '../schedules/time.js';
 import { traceClean } from '../tasks/trace.js';
@@ -23,6 +24,8 @@ const DEFAULT_BATCH_BYTES = 120 * 1024;
 const DEFAULT_REQUEST_TIMEOUT_MS = 180_000;
 export const MAX_TOPIC_OUTPUT_TOKENS = 16_384;
 export const MAX_TOPIC_RETRY_OUTPUT_TOKENS = DEFAULT_MAX_OUTPUT_TOKENS;
+const MIN_CONTEXT_OUTPUT_TOKENS = 1024;
+const CONTEXT_SAFETY_MARGIN_TOKENS = 512;
 const MAX_TRUNCATION_SPLIT_DEPTH = 2;
 const DEFAULT_QUERY_LIMIT = 15;
 const MAX_QUERY_LIMIT = 50;
@@ -440,6 +443,19 @@ function isOutputTruncated(value: any, maxOutputTokens: number): boolean {
   return Number.isFinite(outputTokens) && maxOutputTokens > 0 && outputTokens >= maxOutputTokens;
 }
 
+function estimatePromptTokens(userPayload: string): number {
+  const bytes = Buffer.byteLength(TOPIC_SUMMARY_SYSTEM_PROMPT) + Buffer.byteLength(userPayload);
+  return Math.ceil(bytes / 3) + CONTEXT_SAFETY_MARGIN_TOKENS;
+}
+
+function fitOutputBudget(desiredBudget: number, contextWindow: number, userPayload: string): number {
+  if (!Number.isFinite(contextWindow) || contextWindow <= 0) return desiredBudget;
+  const remaining = contextWindow - estimatePromptTokens(userPayload);
+  if (remaining >= desiredBudget) return desiredBudget;
+  const floor = Math.min(desiredBudget, MIN_CONTEXT_OUTPUT_TOKENS);
+  return Math.max(floor, Math.min(desiredBudget, remaining));
+}
+
 interface AnchoredTopic {
   topic_date: string;
   start_time: number;
@@ -622,19 +638,18 @@ export class ChannelTopicSummarizer {
     if (!row?.api_key) return '';
     const caps = modelCapabilities(this.store, row as any);
     const proto = modelProtocol(this.store, row as any);
-    return digest(JSON.stringify([
+    return JSON.stringify([
       row.id,
       row.version,
       row.api_url,
       row.model_name,
-      row.api_key,
       row.updated_at ?? null,
       caps.context_window,
       caps.max_output_tokens,
       caps.reasoning,
       proto.interface_type,
       proto.auth_header,
-    ]));
+    ]);
   }
 
   cancelChat(chatId: string): void {
@@ -1248,6 +1263,7 @@ export class ChannelTopicSummarizer {
     guard: () => Promise<void>,
   ): Promise<AnchoredTopic[]> {
     const capMax = Number(model.capabilities?.max_output_tokens ?? 0);
+    const contextWindow = Number(model.capabilities?.context_window ?? 0);
     const initialMaxOutputTokens = capMax > 0 ? Math.min(MAX_TOPIC_OUTPUT_TOKENS, capMax) : MAX_TOPIC_OUTPUT_TOKENS;
     const retryMaxOutputTokens = capMax > 0 ? Math.min(MAX_TOPIC_RETRY_OUTPUT_TOKENS, capMax) : MAX_TOPIC_RETRY_OUTPUT_TOKENS;
     const taskRow: Row = {
@@ -1262,7 +1278,7 @@ export class ChannelTopicSummarizer {
     let requestSeq = 0;
 
     const executeAttempt = async (
-      batchFormatted: Json[],
+      userPayload: string,
       requestedMaxOutputTokens: number,
       withReasoningEffort: boolean,
     ) => {
@@ -1274,12 +1290,6 @@ export class ChannelTopicSummarizer {
       const timer = setTimeout(() => attemptController.abort(), this.requestTimeoutMs);
       timer.unref?.();
       const seq = ++requestSeq;
-      const userPayload = JSON.stringify({
-        chat_name: String(chat.display_name || chat.chat_id || ''),
-        timezone,
-        message_count: batchFormatted.length,
-        messages: batchFormatted,
-      });
       const baseBody = {
         messages: [
           { role: 'system', content: TOPIC_SUMMARY_SYSTEM_PROMPT },
@@ -1306,16 +1316,20 @@ export class ChannelTopicSummarizer {
       }
     };
 
-    const callModel = async (batchFormatted: Json[], requestedMaxOutputTokens: number) => {
+    const callModel = async (userPayload: string, requestedMaxOutputTokens: number) => {
       if (!reasoningEffortAllowed) {
-        return await executeAttempt(batchFormatted, requestedMaxOutputTokens, false);
+        return await executeAttempt(userPayload, requestedMaxOutputTokens, false);
       }
       try {
-        return await executeAttempt(batchFormatted, requestedMaxOutputTokens, true);
+        return await executeAttempt(userPayload, requestedMaxOutputTokens, true);
       } catch (error) {
-        if (error instanceof TaskError && (error.code === 'model_http_400' || error.code === 'model_http_422')) {
+        if (
+          error instanceof TaskError
+          && (error.code === 'model_http_400' || error.code === 'model_http_422')
+          && !isContextOverflowMessage(error.detail)
+        ) {
           reasoningEffortAllowed = false;
-          return await executeAttempt(batchFormatted, requestedMaxOutputTokens, false);
+          return await executeAttempt(userPayload, requestedMaxOutputTokens, false);
         }
         throw error;
       }
@@ -1327,8 +1341,50 @@ export class ChannelTopicSummarizer {
       budget: number,
       allowBudgetBoost: boolean,
       splitDepth: number,
+      overflowSplitBudget = budget,
     ): Promise<AnchoredTopic[]> => {
-      const response = await callModel(batchFormatted, budget);
+      const userPayload = JSON.stringify({
+        chat_name: String(chat.display_name || chat.chat_id || ''),
+        timezone,
+        message_count: batchFormatted.length,
+        messages: batchFormatted,
+      });
+      const effectiveBudget = fitOutputBudget(budget, contextWindow, userPayload);
+      const splitAndSummarize = async (nextBudget: number): Promise<AnchoredTopic[]> => {
+        const mid = Math.ceil(batchRaw.length / 2);
+        const left = await summarizeBatch(
+          batchRaw.slice(0, mid),
+          batchFormatted.slice(0, mid),
+          nextBudget,
+          false,
+          splitDepth + 1,
+        );
+        const right = await summarizeBatch(
+          batchRaw.slice(mid),
+          batchFormatted.slice(mid),
+          nextBudget,
+          false,
+          splitDepth + 1,
+        );
+        return [...left, ...right];
+      };
+
+      let response;
+      try {
+        response = await callModel(userPayload, effectiveBudget);
+      } catch (error) {
+        if (
+          error instanceof TaskError
+          && (error.code === 'model_http_400' || error.code === 'model_http_422')
+          && isContextOverflowMessage(error.detail)
+          && splitDepth < MAX_TRUNCATION_SPLIT_DEPTH
+          && batchRaw.length > 1
+        ) {
+          return await splitAndSummarize(overflowSplitBudget);
+        }
+        throw error;
+      }
+
       const content = String(response.value?.choices?.[0]?.message?.content ?? '');
       try {
         const parsed = parseTopicJson(content);
@@ -1337,28 +1393,26 @@ export class ChannelTopicSummarizer {
         if (!isOutputTruncated(response.value, response.max_output_tokens)) {
           throw parseError;
         }
-        const providerCappedLower = response.max_output_tokens < budget;
-        if (allowBudgetBoost && !providerCappedLower && retryMaxOutputTokens > budget) {
-          return await summarizeBatch(batchRaw, batchFormatted, retryMaxOutputTokens, false, splitDepth);
+        const providerCappedLower = response.max_output_tokens < effectiveBudget;
+        const boostedBudget = fitOutputBudget(retryMaxOutputTokens, contextWindow, userPayload);
+        if (allowBudgetBoost && !providerCappedLower && boostedBudget > effectiveBudget) {
+          try {
+            return await summarizeBatch(batchRaw, batchFormatted, boostedBudget, false, splitDepth, budget);
+          } catch (boostError) {
+            if (
+              boostError instanceof TaskError
+              && (boostError.code === 'model_http_400' || boostError.code === 'model_http_422')
+              && splitDepth < MAX_TRUNCATION_SPLIT_DEPTH
+              && batchRaw.length > 1
+            ) {
+              return await splitAndSummarize(budget);
+            }
+            throw boostError;
+          }
         }
         if (splitDepth < MAX_TRUNCATION_SPLIT_DEPTH && batchRaw.length > 1) {
-          const mid = Math.ceil(batchRaw.length / 2);
           const nextBudget = providerCappedLower ? response.max_output_tokens : budget;
-          const left = await summarizeBatch(
-            batchRaw.slice(0, mid),
-            batchFormatted.slice(0, mid),
-            nextBudget,
-            false,
-            splitDepth + 1,
-          );
-          const right = await summarizeBatch(
-            batchRaw.slice(mid),
-            batchFormatted.slice(mid),
-            nextBudget,
-            false,
-            splitDepth + 1,
-          );
-          return [...left, ...right];
+          return await splitAndSummarize(nextBudget);
         }
         throw new Error('topic_summary_output_truncated');
       }
