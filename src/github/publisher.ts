@@ -2,6 +2,7 @@ import { publicContent, registeredRedactor } from '../core/redaction.js';
 import { type Store, type Row } from '../storage/database.js';
 import { taskInput } from '../storage/payloads.js';
 import { GitHub } from './client.js';
+import { isBotPullRequest } from './identity.js';
 import { operationId, sha, stop, TaskError } from '../agent/common.js';
 import { blockingReviewDismissMessage, reviewFooter, reviewText, summaryComment, humanItems, markHuman, type HumanItem, type Place, type Prompted } from './text.js';
 import { inlineLocation } from '../review/findings.js';
@@ -127,9 +128,12 @@ export class Publisher {
     await this.validate();return outputs;
   }
   // language: the words of the summary comment; trigger: the person's comment this review answers, if any.
-  async review(result:any,files:any[],options:{language:'zh'|'en',trigger?:{actor?:string|null,url?:string|null,what?:Prompted},target?:{type:'issue'|'pr';number:number},reviewEvent?:'COMMENT'|'REQUEST_CHANGES',dismissPriorBlockingReviews?:boolean}={language:'en'}){
+  async review(result:any,files:any[],options:{language:'zh'|'en',trigger?:{actor?:string|null,url?:string|null,what?:Prompted},target?:{type:'issue'|'pr';number:number},prAuthorId?:string|number|null,reviewEvent?:'COMMENT'|'REQUEST_CHANGES',dismissPriorBlockingReviews?:boolean}={language:'en'}){
     const target=this.resolveTarget(options.target),objectNumber=target.number,pr=target.type==='pr';
-    const reviewEvent:'COMMENT'|'REQUEST_CHANGES'=pr&&options.reviewEvent==='REQUEST_CHANGES'?'REQUEST_CHANGES':'COMMENT';
+    let reviewEvent:'COMMENT'|'REQUEST_CHANGES'=pr&&options.reviewEvent==='REQUEST_CHANGES'?'REQUEST_CHANGES':'COMMENT';
+    if(reviewEvent==='REQUEST_CHANGES'&&await isBotPullRequest(this.store,String(this.task.repository_id),objectNumber,{prAuthorId:options.prAuthorId,botActorId:this.github.actorId})){
+      reviewEvent='COMMENT';
+    }
     const inline:any[]=[], locations = new Map<string, any>(), language=options.language;
     // The bot's earlier top-level inline comments, when the review refers to them: a finding that is one of them still
     // applying (comment_id) is not posted again, and the ones it says are fixed (resolved_comments) get their threads resolved.

@@ -3,6 +3,7 @@ import type { Store, Row } from '../storage/database.js';
 import { taskInput as inputOf } from '../storage/payloads.js';
 import { TaskError, type Redactor } from '../agent/common.js';
 import { GitHub } from '../github/client.js';
+import { isBotPullRequest } from '../github/identity.js';
 import { hostedMediaUrl } from '../github/hosted-pr-media.js';
 import { planMarkdownMedia, publishHostedMedia } from '../github/pull-request-media.js';
 import { Publisher, publicationScope } from '../github/publisher.js';
@@ -176,21 +177,40 @@ export async function publishReviewDelivery(
     const scanIssues = Boolean(scan && (scan.status === 'issues' || (Array.isArray(scan.findings) && scan.findings.length > 0)));
     const isBlocking = normalized.target.type === 'pr'
       && (normalized.verdict === 'veto' || actionableFindingsCount > 0 || scanIssues);
-    const effectiveReviewEvent: 'COMMENT' | 'REQUEST_CHANGES' =
-      normalized.target.type === 'pr'
+    // GitHub rejects APPROVE / REQUEST_CHANGES on pull requests authored by the acting account with HTTP 422.
+    // Downgrade self-authored PR reviews to COMMENT while keeping blocking Check Run status intact.
+    const isSelfAuthoredPr = normalized.target.type === 'pr'
+      && await isBotPullRequest(store, String(task.repository_id), normalized.target.number, {
+        prAuthorId: targetObj?.user?.id,
+        botActorId: github.actorId,
+      });
+    const wantsRequestChanges = normalized.target.type === 'pr'
       && reviewGates.request_changes_on_veto
       && isBlocking
-      && normalized.review_event !== 'COMMENT'
+      && normalized.review_event !== 'COMMENT';
+    const effectiveReviewEvent: 'COMMENT' | 'REQUEST_CHANGES' =
+      wantsRequestChanges && !isSelfAuthoredPr
         ? 'REQUEST_CHANGES'
         : 'COMMENT';
+    if (wantsRequestChanges && isSelfAuthoredPr) {
+      log({
+        type: 'review_event_downgraded',
+        target: normalized.target,
+        from: 'REQUEST_CHANGES',
+        to: 'COMMENT',
+        reason: 'bot_authored_pull_request',
+      });
+    }
     const dismissPriorBlockingReviews =
       normalized.target.type === 'pr'
+      && !isSelfAuthoredPr
       && reviewGates.request_changes_on_veto
       && !isBlocking;
 
     const outputs = await publisher.review(reviewPayload, files, {
       language,
       target: normalized.target,
+      prAuthorId: targetObj?.user?.id,
       reviewEvent: effectiveReviewEvent,
       dismissPriorBlockingReviews,
     });

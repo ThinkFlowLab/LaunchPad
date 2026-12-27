@@ -27,7 +27,7 @@ import {
   type AutomationScriptHostResponse,
   type CanonicalEventEnvelope,
 } from '../events/index.js';
-import { isObjectContinuation, type Decision, type DispatchContext } from '../dispatch/store.js';
+import { continuationMatchesRequiredWrites, isObjectContinuation, type Decision, type DispatchContext } from '../dispatch/store.js';
 import { createAutomationScriptHostHandlers } from './script-host.js';
 import { recordAutomationScriptRevision } from './script-assist.js';
 import {
@@ -1193,11 +1193,12 @@ export async function evaluateUnifiedDispatchRules(
       model: null,
       rule: ruleRef,
     });
+    const requiredWrites = Array.isArray(spec.writes)
+      ? spec.writes
+      : permissionGrantToWrites(spec.permissions);
     const create = async () => {
       const role = spec.role ?? null;
-      const writes = Array.isArray(spec.writes)
-        ? spec.writes
-        : permissionGrantToWrites(spec.permissions);
+      const writes = requiredWrites;
       const explicitTier = spec.permissions?.github_write_tier && spec.permissions.github_write_tier !== 'none'
         ? spec.permissions.github_write_tier
         : null;
@@ -1213,7 +1214,9 @@ export async function evaluateUnifiedDispatchRules(
     const continued = (active: boolean) => {
       if (active && (facts as any)?.trigger?.edited === true) return null;
       const target = context.continuations.find(task =>
-        isObjectContinuation(task) && (!active || !['succeeded', 'completed', 'pr_opened'].includes(task.status)),
+        isObjectContinuation(task)
+        && (!active || !['succeeded', 'completed', 'pr_opened'].includes(task.status))
+        && continuationMatchesRequiredWrites(task, requiredWrites),
       );
       return target ? decided({ decision: 'continue', option_ids: [target.id] }) : null;
     };

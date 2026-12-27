@@ -6,15 +6,15 @@ import { once } from 'node:events';
 import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
 import { configureDispatch, Dispatcher } from '../../../../dist/dispatch/worker.js';
 import { queueWebhook } from '../../../../dist/review/queue.js';
-import { builtinRules } from '../../../../dist/dispatch/rules.js';
-import { readDispatchThread } from '../../../../dist/dispatch/store.js';
+import { builtinRules, ruleDecision } from '../../../../dist/dispatch/rules.js';
+import { dispatchContext, readDispatchThread } from '../../../../dist/dispatch/store.js';
 import { setGrant } from '../../../../dist/tasks/grants.js';
 import { captureTaskConfiguration } from '../../../../dist/tasks/configuration.js';
 import { executeTaskSubscriptionTool } from '../../../../dist/tasks/event-subscriptions.js';
 import { scriptedRoles, scriptedHarnesses } from '../../../fixtures/scripted-roles.mjs';
 
 import { seed, seedRoleHead } from '../../../fixtures/store.mjs';
-import { auditGet, copyGet } from '../../../fixtures/identity-copies.mjs';
+import { auditGet, copyAll, copyGet } from '../../../fixtures/identity-copies.mjs';
 configureDispatch(null);
 
 const alice = { type: 'User', login: 'alice', id: 5 }, head = 'a'.repeat(40);
@@ -359,5 +359,131 @@ test('standing-rule ignore stays at zero LLM calls regardless of active event_su
   await f.run();
   ev = f.last();
   assert.deepEqual([ev.decision, ev.model, JSON.parse(ev.rule).id], ['ignore', null, 'ignore-issue-opened']);
+  assert.equal(f.requests.length, 0);
+});
+
+test('pull-request-push matches required writes on continuations: never merges new commits into a non-review report or dev task (#457)', async t => {
+  const f = await fixture(t);
+  await f.admin('/api/repositories/101/policy', 'PATCH', { capability_ceiling: 'develop', development_enabled: true });
+  const now = '2026-12-27T06:00:00.000Z';
+  const sha1 = '1'.repeat(40), sha2 = '2'.repeat(40), sha3 = '3'.repeat(40), sha4 = '4'.repeat(40);
+
+  // Case 1: PR #301 only has an active `report` troubleshooting task (writes: ['github'], no 'review' write)
+  // created by pull_request.checks_failed. Pushing a new commit MUST NOT merge into the report task;
+  // pull-request-push (continue_or_create, writes: ['review']) creates a fresh review task with 0 LLM calls.
+  await seed(
+    f.h.store,
+    `INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,object_number,head_sha,attempt,created_at,updated_at)
+     VALUES('report-301','101','task.request','running','model','PR #301 CI failure analysis',?,301,?,1,?,?)`,
+    JSON.stringify({ generic: true, intent: 'report', target: { type: 'pr', number: 301, ref: sha1 }, round: 1 }),
+    sha1,
+    now,
+    now,
+  );
+  await setGrant(f.h.store, { id: 'report-301', repository_id: '101' }, ['github'], 'role:manager', null);
+  await captureTaskConfiguration(f.h.store, 'report-301');
+
+  const pr301 = { ...pull, number: 301, title: 'PR #301', head: { sha: sha2, ref: 'feat/301' } };
+  await queueWebhook(f.h.store, '101', 'pull_request', {
+    action: 'synchronize',
+    before: sha1,
+    pull_request: pr301,
+    sender: alice,
+  }, 'deliv-457-push-301');
+
+  // Verify both legacy `ruleDecision()` and production `evaluateUnifiedDispatchRules()` (via Dispatcher) agree.
+  const ev301Before = copyGet(f.h.store, "SELECT * FROM dispatch_events WHERE delivery_id='deliv-457-push-301'");
+  const ctx301 = await dispatchContext(f.h.store, ev301Before);
+  assert.deepEqual(ctx301.continuations.map(c => ({ id: c.task_id, writes: c.writes })), [{ id: 'report-301', writes: ['github'] }]);
+  assert.ok(ctx301.options.some(o => o.id === 'review' && o.unless_continued === true), 'review create option stays offered when no review continuation exists');
+  const legacyDecision = await ruleDecision(f.h.store, ctx301, () => true);
+  assert.equal(legacyDecision?.decision, 'create');
+  assert.deepEqual(legacyDecision?.writes, ['review']);
+
+  await f.run();
+  const ev301 = f.last();
+  assert.deepEqual([ev301.decision, ev301.model, JSON.parse(ev301.rule).id], ['create', null, 'pull-request-push']);
+  assert.equal(f.requests.length, 0);
+  const pr301Tasks = copyAll(f.h.store, "SELECT id,status,head_sha,input FROM tasks WHERE object_number=301 ORDER BY created_at,id");
+  assert.equal(pr301Tasks.length, 2, 'must create a separate review task rather than swallowing push into report-301');
+  const createdReview301 = pr301Tasks.find(row => row.id !== 'report-301');
+  assert.ok(createdReview301);
+  assert.equal(createdReview301.head_sha, sha2);
+  assert.equal(JSON.parse(createdReview301.input).intent, 'review');
+  assert.equal(copyGet(f.h.store, "SELECT count(*) AS n FROM review_updates WHERE task_id='report-301'").n, 0);
+
+  // Case 2: Now PR #301 has BOTH `report-301` (running, writes: ['github']) AND `createdReview301` (queued, writes: ['review']).
+  // Another push MUST skip `report-301` and continue `createdReview301`!
+  await queueWebhook(f.h.store, '101', 'pull_request', {
+    action: 'synchronize',
+    before: sha2,
+    pull_request: { ...pr301, head: { sha: sha3, ref: 'feat/301' } },
+    sender: alice,
+  }, 'deliv-457-push-301-second');
+  await f.run();
+  const ev301Second = f.last();
+  assert.deepEqual([ev301Second.decision, ev301Second.model, JSON.parse(ev301Second.rule).id], ['continue', null, 'pull-request-push']);
+  assert.deepEqual(JSON.parse(ev301Second.result).continued, [createdReview301.id]);
+  assert.equal(copyGet(f.h.store, "SELECT count(*) AS n FROM review_updates WHERE task_id='report-301'").n, 0);
+  assert.equal(copyGet(f.h.store, 'SELECT count(*) AS n FROM review_updates WHERE task_id=?', createdReview301.id).n, 1);
+
+  // Case 3: PR #302 only has an active read-only report task (`writes: []`). A PR discussion comment (pull-request-update,
+  // `continue_active`, no required writes) STILL continues that active report task cleanly.
+  await seed(
+    f.h.store,
+    `INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,object_number,head_sha,attempt,created_at,updated_at)
+     VALUES('report-302','101','task.request','running','model','PR #302 read-only triage',?,302,?,1,?,?)`,
+    JSON.stringify({ generic: true, intent: 'report', target: { type: 'pr', number: 302, ref: sha1 }, round: 1 }),
+    sha1,
+    now,
+    now,
+  );
+  await setGrant(f.h.store, { id: 'report-302', repository_id: '101' }, [], 'role:manager', null);
+  await captureTaskConfiguration(f.h.store, 'report-302');
+
+  const pr302 = { ...pull, number: 302, title: 'PR #302', head: { sha: sha1, ref: 'feat/302' } };
+  await queueWebhook(f.h.store, '101', 'issue_comment', {
+    action: 'created',
+    sender: { type: 'User', login: 'maria', id: 9 },
+    issue: { number: 302, state: 'open', title: pr302.title, pull_request: {}, user: alice },
+    comment: { id: 9457, body: 'CI runner hit a transient network reset.', author_association: 'MEMBER', user: { id: 9, login: 'maria' } },
+  }, 'deliv-457-comment-302', pr302);
+  await f.run();
+  const ev302 = f.last();
+  assert.deepEqual([ev302.decision, JSON.parse(ev302.rule).id], ['continue', 'pull-request-update']);
+  assert.deepEqual(JSON.parse(ev302.result).continued, ['report-302']);
+
+  // Case 4: Open Bot PR #303 has a dormant `pr_opened` dev task (`writes: ['pull_request']`) and a human pushes a commit.
+  // `pull-request-push` requires `writes: ['review']`, so it skips the dev task and creates a review task for the human push.
+  await seed(
+    f.h.store,
+    `INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,object_number,head_sha,attempt,created_at,updated_at)
+     VALUES('dev-303','101','task.request','pr_opened','done','Bot PR #303 development',?,303,?,1,?,?)`,
+    JSON.stringify({ generic: true, intent: 'development', target: { type: 'pr', number: 303, ref: sha1 }, round: 1 }),
+    sha1,
+    now,
+    now,
+  );
+  await setGrant(f.h.store, { id: 'dev-303', repository_id: '101' }, ['pull_request'], 'role:manager', null);
+  await captureTaskConfiguration(f.h.store, 'dev-303');
+  await seed(
+    f.h.store,
+    "INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions) VALUES('101',303,'7303','999','101','bot/issue-303',?,'dev-303',0)",
+    sha1,
+  );
+
+  await queueWebhook(f.h.store, '101', 'pull_request', {
+    action: 'synchronize',
+    before: sha1,
+    pull_request: { ...pull, number: 303, title: 'Bot PR #303', user: { id: 999, login: 'fixture-bot[bot]' }, head: { sha: sha4, ref: 'bot/issue-303', repo: { id: 101 } } },
+    sender: alice,
+  }, 'deliv-457-human-push-bot-pr');
+  await f.run();
+  const ev303 = f.last();
+  assert.deepEqual([ev303.decision, ev303.model, JSON.parse(ev303.rule).id], ['create', null, 'pull-request-push']);
+  assert.equal(copyGet(f.h.store, "SELECT status FROM tasks WHERE id='dev-303'").status, 'pr_opened');
+  const review303 = copyGet(f.h.store, "SELECT id,head_sha FROM tasks WHERE object_number=303 AND id<>'dev-303'");
+  assert.ok(review303);
+  assert.equal(review303.head_sha, sha4);
   assert.equal(f.requests.length, 0);
 });

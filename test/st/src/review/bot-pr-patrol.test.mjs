@@ -897,3 +897,52 @@ for (const accountType of ['github_app', 'bot_account']) {
     assertZeroExternalNotifications(`end of ${accountType} suppression lifecycle`);
   });
 }
+
+test('bot PR reconcile and patrol skip platform-own launchpad/* and own-App check runs/suites as self-echo (#457)', async t => {
+  let clockMs = Date.parse('2026-12-27T04:00:00.000Z');
+  setBotPatrolConfigForTest({
+    intervalMs: 6 * 3600_000,
+    cooldownMs: 24 * 3600_000,
+    suppressedDirtyCooldownMs: 7 * 24 * 3600_000,
+    capabilityVersion: '2026-11-24.v1',
+    now: () => clockMs,
+  });
+
+  const fx = await createPatrolFixture(t, { accountType: 'github_app' });
+  const { h, engine, state } = fx;
+  const appIdRow = copyGet(h.store, "SELECT a.app_id FROM repositories r JOIN accounts a ON a.id=r.account_id WHERE r.id='101'");
+  const ownAppId = Number(appIdRow.app_id);
+
+  // Only platform-own failed checks exist on bot PR #88 (launchpad/code-review + own App check_suite).
+  state.commitCheckRuns.set(state.pr88Head1, [
+    {
+      id: 9501,
+      name: 'launchpad/code-review',
+      status: 'completed',
+      conclusion: 'failure',
+      app: { id: ownAppId, name: 'Launchpad' },
+      check_suite: { id: 9551, run_attempt: 1, app: { id: ownAppId } },
+    },
+  ]);
+  state.commitCheckSuites.set(state.pr88Head1, [
+    {
+      id: 9551,
+      status: 'completed',
+      conclusion: 'failure',
+      run_attempt: 1,
+      app: { id: ownAppId, name: 'Launchpad' },
+    },
+  ]);
+
+  await engine.botPrWake.tick();
+  assert.equal(
+    copyGet(h.store, "SELECT count(*) n FROM dispatch_events WHERE object_number=88 AND type='pull_request.checks_failed'").n,
+    0,
+    'reconcile must ignore platform-own check runs and check suites',
+  );
+  assert.equal(
+    copyGet(h.store, "SELECT count(*) n FROM dispatch_events WHERE object_number=88 AND type='pull_request.patrol'").n,
+    0,
+    'patrol must not treat platform-own check runs as external CI failures',
+  );
+});

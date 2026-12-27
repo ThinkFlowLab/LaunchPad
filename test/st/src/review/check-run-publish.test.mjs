@@ -25,6 +25,7 @@ async function fixture(t) {
     runs: [], reviews: [], reviewComments: [], comments: [], dismissals: [], requests: [],
     next: 100, nextReview: 500, nextReviewComment: 900,
     headSha: headDefault, prTitle: 'PR #7', prBody: 'Test PR',
+    prAuthor: { id: 800, login: 'contributor' },
   };
   const repo = '/repos/fixture/project-101';
   const server = createServer(async (req, res) => {
@@ -38,7 +39,7 @@ async function fixture(t) {
     if (path === repo + '/pulls/7') {
       return send({
         id: 7007, number: 7, state: 'open', draft: false, title: state.prTitle, body: state.prBody,
-        user: { id: 800, login: 'contributor' },
+        user: state.prAuthor,
         head: { sha: state.headSha, ref: 'feat', repo: { id: 101 } },
         base: { ref: 'main', sha: baseDefault },
         labels: [],
@@ -48,6 +49,9 @@ async function fixture(t) {
     if (path === repo + '/pulls/7/comments') return send(state.reviewComments);
     if (path === repo + '/pulls/7/reviews') {
       if (req.method === 'POST') {
+        if ((body.event === 'REQUEST_CHANGES' || body.event === 'APPROVE') && String(state.prAuthor?.id ?? '') === '999') {
+          return send({ message: 'Unprocessable Entity', errors: ['Can not request changes on your own pull request'] }, 422);
+        }
         const rev = { id: state.nextReview++, user: { id: 999 }, state: body.event === 'REQUEST_CHANGES' ? 'CHANGES_REQUESTED' : 'COMMENTED', ...body };
         state.reviews.push(rev);
         for (const c of Array.isArray(body.comments) ? body.comments : []) {
@@ -688,4 +692,131 @@ test('postCodeReviewCheckRun creates a fresh check run instead of reusing a stal
   assert.equal(updated.id, createdRun.id);
   assert.equal(f.state.runs.length, 2, 'must not stack extra check runs once PR-linked run exists');
   assert.match(f.state.runs[1].output.summary, /pass_with_issues/);
+});
+
+test('publishReviewDelivery and Publisher.review downgrade REQUEST_CHANGES to COMMENT on bot-authored PRs without hitting HTTP 422 while preserving blocking Check Run (#457)', async t => {
+  const f = await fixture(t);
+  await setDeliveryGates(f.h.store, '101', {
+    review_request_changes_on_veto: true,
+    review_check_blocking_conclusion: 'action_required',
+  }, 'admin');
+
+  // Case 1: PR #7 is authored by the acting bot account (user.id === 999 === github.actorId), even without a
+  // `bot_pull_requests` row. Blocking review with inline finding + verdict: 'veto' + review_event: 'REQUEST_CHANGES'
+  // MUST downgrade to COMMENT (no 422), keep blocking: true, and still publish action_required Check Run.
+  f.state.prAuthor = { id: 999, login: 'fixture-bot' };
+  const logs1 = [];
+  const task1 = {
+    id: 'rev-self-pr-inline',
+    repository_id: '101',
+    kind: 'task.request',
+    object_number: 7,
+    head_sha: f.state.headSha,
+    input: JSON.stringify({ target: { type: 'pr', number: 7 }, round: 1 }),
+  };
+  await seed(
+    f.h.store,
+    "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,head_sha,input) VALUES(?,?,?,?,?,?,?,?)",
+    task1.id, '101', 'task.request', 'running', 'Review self PR #7', 7, f.state.headSha, task1.input,
+  );
+  await setGrant(f.h.store, { id: task1.id, repository_id: '101' }, ['review'], 'role:manager', null);
+
+  const out1 = await publishReviewDelivery(f.h.store, task1, {
+    target: { type: 'pr', number: 7 },
+    key: 'self-inline',
+    summary: 'Found a blocking bug in self-authored PR.',
+    findings: [{
+      id: 'F1',
+      body: 'Null check missing before dereference.',
+      format: 'inline',
+      path: 'src/app.ts',
+      line: 1,
+      side: 'RIGHT',
+      actionable: true,
+      severity: 'high',
+      requires_human_decision: false,
+    }],
+    labels: [],
+    verdict: 'veto',
+    review_event: 'REQUEST_CHANGES',
+    recommendation: 'comment',
+    resolved_comments: [],
+    skipped_files: [],
+    overlapping_work: [],
+  }, new Redactor(), async () => {}, entry => logs1.push(entry), f.apiUrl);
+
+  assert.equal(out1.ok, true);
+  assert.equal(out1.blocking, true);
+  assert.equal(out1.review_event, 'COMMENT');
+  assert.equal(f.state.reviews.length, 1);
+  assert.equal(f.state.reviews[0].event, 'COMMENT');
+  assert.equal(f.state.reviews[0].state, 'COMMENTED');
+  assert.equal(out1.check_run?.conclusion, 'action_required');
+  assert.equal(f.state.runs.at(-1)?.conclusion, 'action_required');
+  assert.ok(logs1.some(entry => entry.type === 'review_event_downgraded' && entry.from === 'REQUEST_CHANGES' && entry.to === 'COMMENT' && entry.reason === 'bot_authored_pull_request'));
+
+  // Case 2: PR #7 recorded in `bot_pull_requests`, discussion-only veto (no inline comments):
+  // MUST NOT submit a top-level REQUEST_CHANGES review (no 422), posts summary + action_required Check Run.
+  await seed(
+    f.h.store,
+    "INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions) VALUES('101',7,'7007','999','101','bot/issue-7',?,'dev-7',0)",
+    f.state.headSha,
+  );
+  const task2 = {
+    id: 'rev-self-pr-veto-only',
+    repository_id: '101',
+    kind: 'task.request',
+    object_number: 7,
+    head_sha: f.state.headSha,
+    input: JSON.stringify({ target: { type: 'pr', number: 7 }, round: 1 }),
+  };
+  await seed(
+    f.h.store,
+    "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,head_sha,input) VALUES(?,?,?,?,?,?,?,?)",
+    task2.id, '101', 'task.request', 'running', 'Review self PR #7 (veto only)', 7, f.state.headSha, task2.input,
+  );
+  await setGrant(f.h.store, { id: task2.id, repository_id: '101' }, ['review'], 'role:manager', null);
+
+  const out2 = await publishReviewDelivery(f.h.store, task2, {
+    target: { type: 'pr', number: 7 },
+    key: 'self-veto-only',
+    summary: 'Missing required regression test before merge.',
+    findings: [],
+    labels: [],
+    verdict: 'veto',
+    review_event: 'REQUEST_CHANGES',
+    recommendation: 'comment',
+    resolved_comments: [],
+    skipped_files: [],
+    overlapping_work: [],
+  }, new Redactor(), async () => {}, () => {}, f.apiUrl);
+
+  assert.equal(out2.ok, true);
+  assert.equal(out2.blocking, true);
+  assert.equal(out2.review_event, 'COMMENT');
+  assert.equal(f.state.reviews.length, 1, 'discussion-only blocking review on self PR must not POST a REQUEST_CHANGES review');
+  assert.equal(out2.check_run?.conclusion, 'action_required');
+
+  // Case 3: Direct Publisher.review() defense-in-depth also downgrades REQUEST_CHANGES on a bot-owned PR.
+  const task3 = {
+    id: 'rev-self-pr-direct-pub',
+    repository_id: '101',
+    kind: 'task.request',
+    object_number: 7,
+    head_sha: f.state.headSha,
+    input: JSON.stringify({ target: { type: 'pr', number: 7 }, round: 1 }),
+  };
+  await seed(
+    f.h.store,
+    "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,head_sha,input) VALUES(?,?,?,?,?,?,?,?)",
+    task3.id, '101', 'task.request', 'running', 'Direct publisher self PR #7', 7, f.state.headSha, task3.input,
+  );
+  await setGrant(f.h.store, { id: task3.id, repository_id: '101' }, ['review'], 'role:manager', null);
+  const publisher = new Publisher(f.h.store, f.github, task3, async () => {});
+  await publisher.review(
+    { summary: 'Direct publisher check.', findings: [], resolved_comments: [], reviewed_sha: f.state.headSha, reviewed_heads: [], coverage: ['PR #7 (1 file)'] },
+    [{ filename: 'src/app.ts', status: 'modified', patch: '@@ -1,2 +1,2 @@\n-old1\n-old2\n+new1\n+new2' }],
+    { language: 'en', target: { type: 'pr', number: 7 }, prAuthorId: 999, reviewEvent: 'REQUEST_CHANGES' },
+  );
+  assert.equal(f.state.reviews.length, 1, 'direct Publisher.review must also refuse to POST REQUEST_CHANGES on a bot-authored PR');
 });

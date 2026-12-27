@@ -9,7 +9,10 @@ import {
   parseMergeQueueBranch,
   isDequeuedCheckFailureReason,
   botWakePreflightPlan,
+  botPrWakeEvents,
   isMergeGroupRunFresh,
+  isOwnPlatformCheckRun,
+  isOwnPlatformCheckSuite,
 } from '../../../../dist/review/bot-pr-wake.js';
 import { eventFilters, saveManager } from '../../../../dist/dispatch/settings.js';
 import { dispatchContext, recordEvent, genericRefusal } from '../../../../dist/dispatch/store.js';
@@ -269,4 +272,102 @@ test('isMergeGroupRunFresh clamps lower bound with authoritative headCommitDate 
   // Without headCommitDate, falls back to headUpdatedAt.
   assert.equal(isMergeGroupRunFresh(genuineRun, target, null), false);
   assert.equal(isMergeGroupRunFresh({ mergeGroupBaseRef: 'release/v1', createdAt: '2026-11-26T13:05:00Z', completedAt: '2026-11-26T13:08:00Z' }, target, '2026-11-26T13:00:00Z'), false);
+});
+
+test('own platform Check Runs and Check Suites (launchpad/* or own GitHub App ID) are skipped as self-echo without hardcoding repo workflows (#457)', async t => {
+  // Unit checks for the self-echo predicates.
+  assert.equal(isOwnPlatformCheckRun({ name: 'launchpad/code-review' }, null), true);
+  assert.equal(isOwnPlatformCheckRun({ name: 'launchpad/custom-gate' }, null), true);
+  assert.equal(isOwnPlatformCheckRun({ name: 'Custom App Gate', app: { id: 4242 } }, '4242'), true);
+  assert.equal(isOwnPlatformCheckRun({ name: 'Custom App Gate', check_suite: { app: { id: 4242 } } }, '4242'), true);
+  assert.equal(isOwnPlatformCheckRun({ name: 'L1 · AI Review', app: { id: 15368 } }, '4242'), false, 'external GitHub Actions workflow checks must NEVER be hardcoded/filtered');
+  assert.equal(isOwnPlatformCheckRun({ name: 'unit', app: { id: 15368 } }, '4242'), false);
+  assert.equal(isOwnPlatformCheckSuite({ app: { id: 4242 } }, '4242'), true);
+  assert.equal(isOwnPlatformCheckSuite({ app: { id: 15368 } }, '4242'), false);
+  assert.equal(isOwnPlatformCheckSuite({ app: { id: 4242 } }, null), false);
+
+  // Store-level preflight and wake event tests with repo configured on GitHub App ID 4242.
+  const store = await repoFixture(t, { capability_ceiling: 'develop', review_pull_requests: 1 });
+  await seed(store, "UPDATE accounts SET app_id='4242' WHERE id='a'");
+  const head = 'c'.repeat(40);
+  const prObj = {
+    number: 55,
+    state: 'open',
+    draft: false,
+    title: 'Feature PR #55',
+    user: { id: 800, login: 'alice' },
+    head: { sha: head, ref: 'alice/feat', repo: { id: 'r' } },
+    base: { ref: 'main', repo: { id: 'r' } },
+    html_url: 'https://github.com/fixture/project/pull/55',
+  };
+
+  // 1. launchpad/code-review failure (even without app.id) -> preflight null & 0 wake events.
+  const lpCheckRunPayload = {
+    action: 'completed',
+    check_run: {
+      id: 901,
+      name: 'launchpad/code-review',
+      status: 'completed',
+      conclusion: 'failure',
+      head_sha: head,
+      check_suite: { id: 801, head_branch: 'alice/feat' },
+      pull_requests: [{ number: 55, base: { repo: { id: 'r' } }, head: { repo: { id: 'r' } } }],
+    },
+  };
+  assert.equal(await botWakePreflightPlan(store, 'r', 'check_run', lpCheckRunPayload), null);
+  assert.deepEqual(await botPrWakeEvents(store, 'r', 'check_run', lpCheckRunPayload, 'deliv-lp-cr', { pullRequests: { 55: prObj } }), []);
+
+  // 2. Same GitHub App ID (4242) check_run & check_suite -> preflight null & 0 wake events.
+  const ownAppCheckRunPayload = {
+    action: 'completed',
+    check_run: {
+      id: 902,
+      name: 'Review Gate',
+      status: 'completed',
+      conclusion: 'failure',
+      head_sha: head,
+      app: { id: 4242, name: 'Launchpad' },
+      check_suite: { id: 802, head_branch: 'alice/feat', app: { id: 4242 } },
+      pull_requests: [{ number: 55, base: { repo: { id: 'r' } }, head: { repo: { id: 'r' } } }],
+    },
+  };
+  assert.equal(await botWakePreflightPlan(store, 'r', 'check_run', ownAppCheckRunPayload), null);
+  assert.deepEqual(await botPrWakeEvents(store, 'r', 'check_run', ownAppCheckRunPayload, 'deliv-own-app-cr', { pullRequests: { 55: prObj } }), []);
+
+  const ownAppSuitePayload = {
+    action: 'completed',
+    check_suite: {
+      id: 802,
+      status: 'completed',
+      conclusion: 'failure',
+      head_sha: head,
+      head_branch: 'alice/feat',
+      app: { id: 4242, name: 'Launchpad' },
+      pull_requests: [{ number: 55, base: { repo: { id: 'r' } }, head: { repo: { id: 'r' } } }],
+    },
+  };
+  assert.equal(await botWakePreflightPlan(store, 'r', 'check_suite', ownAppSuitePayload), null);
+  assert.deepEqual(await botPrWakeEvents(store, 'r', 'check_suite', ownAppSuitePayload, 'deliv-own-app-cs', { pullRequests: { 55: prObj } }), []);
+
+  // 3. External GitHub Actions check_run (including repo-custom workflow names like `L1 · AI Review`) still passes through!
+  const externalCheckRunPayload = {
+    action: 'completed',
+    check_run: {
+      id: 903,
+      name: 'L1 · AI Review',
+      status: 'completed',
+      conclusion: 'failure',
+      head_sha: head,
+      app: { id: 15368, name: 'GitHub Actions' },
+      check_suite: { id: 803, head_branch: 'alice/feat', app: { id: 15368 } },
+      pull_requests: [{ number: 55, base: { repo: { id: 'r' } }, head: { repo: { id: 'r' } } }],
+    },
+  };
+  const externalPlan = await botWakePreflightPlan(store, 'r', 'check_run', externalCheckRunPayload);
+  assert.equal(externalPlan?.kind, 'check_failure');
+  assert.deepEqual(externalPlan?.prNumbers, [55]);
+  const externalEvents = await botPrWakeEvents(store, 'r', 'check_run', externalCheckRunPayload, 'deliv-ext-cr', { pullRequests: { 55: prObj } });
+  assert.equal(externalEvents.length, 1);
+  assert.equal(externalEvents[0].type, 'pull_request.checks_failed');
+  assert.equal(externalEvents[0].facts.check.name, 'L1 · AI Review');
 });

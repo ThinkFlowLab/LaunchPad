@@ -129,12 +129,33 @@ export interface ContinueOption {
   summary: string;
   created_at: string;
   match: 'object';
+  writes?: string[];
   object_type?: string | null;
   object_number?: number | null;
 }
 
 /** True for tasks bound to the event's own object (or linked root Issue / bot PR). */
 export const isObjectContinuation = (option: Pick<ContinueOption, 'match'>): boolean => option.match === 'object';
+
+/**
+ * True when a continuation candidate holds every GitHub write capability required by a rule (for example,
+ * `pull-request-push` requires `['review']`, so a `report` task without `'review'` is skipped instead of
+ * swallowing the new commit).
+ */
+export function continuationMatchesRequiredWrites(
+  option: Pick<ContinueOption, 'kind' | 'writes'>,
+  requiredWrites: readonly string[] | null | undefined,
+): boolean {
+  const needed = (requiredWrites ?? []).filter((w): w is string => typeof w === 'string' && w.length > 0);
+  if (!needed.length) return true;
+  if (Array.isArray(option.writes)) {
+    return needed.every(w => option.writes!.includes(w));
+  }
+  const inferred = new Set<string>();
+  if (option.kind === 'review.pr' || option.kind === 'review.issue') inferred.add('review');
+  if (option.kind === 'development.pr' || option.kind === 'development.issue' || option.kind === 'task.development') inferred.add('pull_request');
+  return needed.every(w => inferred.has(w));
+}
 
 export interface Decision {
   decision: 'create' | 'continue' | 'ignore';
@@ -486,7 +507,15 @@ function continuationObjectMeta(task: Row): { object_type: string | null; object
   return { object_type, object_number };
 }
 
-function toContinueOption(task: Row): ContinueOption {
+async function continuationWrites(store: Store, task: Row): Promise<string[]> {
+  const writes = new Set((await taskPermissions(store, task)).writes.filter(w => w !== 'code'));
+  if (String(task.kind || '').startsWith('review.') && (writes.has('reply') || writes.has('labels'))) {
+    writes.add('review');
+  }
+  return [...writes];
+}
+
+function toContinueOption(task: Row, writes: string[]): ContinueOption {
   const { object_type, object_number } = continuationObjectMeta(task);
   return {
     id: 'continue:' + task.id,
@@ -496,6 +525,7 @@ function toContinueOption(task: Row): ContinueOption {
     summary: String(task.summary),
     created_at: String(task.created_at),
     match: 'object',
+    writes,
     ...(object_type ? { object_type } : {}),
     ...(object_number != null ? { object_number } : {}),
   };
@@ -559,9 +589,19 @@ export async function continuations(
       AND t.status=ANY(${activeStates}::text[])
     ORDER BY CASE WHEN t.status IN ('running','preparing','implementing','validating','publishing','result_ready') THEN 0 ELSE 1 END,
       (SELECT claimed_at FROM task_claims WHERE task_id=t.id) DESC NULLS LAST,t.created_at DESC,t.id DESC`) as Row[];
+  const writesById = new Map<string, string[]>();
+  const writesOf = async (task: Row): Promise<string[]> => {
+    const id = String(task.id);
+    let cached = writesById.get(id);
+    if (!cached) {
+      cached = await continuationWrites(store, task.repository_id ? task : { ...task, repository_id: repo });
+      writesById.set(id, cached);
+    }
+    return cached;
+  };
   const active: Row[] = [];
   for (const t of rawActive) {
-    if (!onlyDev || t.kind !== 'task.request' || (await taskPermissions(store, t)).writes.some((w: string) => w === 'pull_request' || w === 'actions_rerun')) active.push(t);
+    if (!onlyDev || t.kind !== 'task.request' || (await writesOf(t)).some((w: string) => w === 'pull_request' || w === 'actions_rerun')) active.push(t);
   }
   const seenIds = new Set(active.map(t => String(t.id)));
   const add = (rows: Row[]) => { for (const row of rows) if (!seenIds.has(String(row.id))) { seenIds.add(String(row.id)); active.push(row); } };
@@ -588,12 +628,16 @@ export async function continuations(
         AND t.status=ANY(${activeStates}::text[])
       ORDER BY t.created_at DESC,t.id DESC`) as Row[]);
   }
-  // Which rows are developments is read once, before the sort: a comparator cannot wait for the task's permissions.
+  // Which rows are developments or reviews is read once, before the sort: a comparator cannot wait for task permissions.
   const devIds = new Set<string>();
+  const reviewIds = new Set<string>();
   for (const t of active) {
-    if (String(t.kind).startsWith('development.') || (t.kind === 'task.request' && (await taskPermissions(store, t)).writes.includes('pull_request'))) devIds.add(String(t.id));
+    const writes = await writesOf(t);
+    if (String(t.kind).startsWith('development.') || (t.kind === 'task.request' && writes.includes('pull_request'))) devIds.add(String(t.id));
+    if (writes.includes('review')) reviewIds.add(String(t.id));
   }
   const isDevRow = (t: Row) => devIds.has(String(t.id));
+  const isReviewRow = (t: Row) => reviewIds.has(String(t.id));
   // Sort so preferred family (development vs review) comes first among active tasks
   active.sort((a, b) => {
     const aRun = ['running', 'preparing', 'implementing', 'validating', 'publishing', 'result_ready'].includes(String(a.status)) ? 0 : 1;
@@ -601,6 +645,10 @@ export async function continuations(
     if (aRun !== bRun) return aRun - bRun;
     const aDev = isDevRow(a), bDev = isDevRow(b);
     if (aDev !== bDev) return (preferDev ? (aDev ? -1 : 1) : (aDev ? 1 : -1));
+    if (!preferDev && allowReviews) {
+      const aRev = isReviewRow(a), bRev = isReviewRow(b);
+      if (aRev !== bRev) return aRev ? -1 : 1;
+    }
     return 0;
   });
   const running = (task: Row) => ['running', 'preparing', 'implementing', 'validating', 'publishing', 'result_ready'].includes(String(task.status));
@@ -625,7 +673,7 @@ export async function continuations(
 
   const hasPrOrActiveContinuation = objectType === 'pr' ? joinable.length > 0 : active.length > 0;
   if (!hasPrOrActiveContinuation && allowReviews) {
-    const [finished] = oldRows(await sql`SELECT t.id,t.kind,t.status,t.summary,t.created_at,t.object_number,t.input FROM tasks t
+    const [finished] = oldRows(await sql`SELECT ${continuationColumns(sql)} FROM tasks t
       WHERE t.repository_id=${repo} AND t.object_number=${objectNumber} AND t.status='succeeded'
         AND t.kind='task.request' AND (t.target_type IS NULL OR t.target_type=${objectType})
         AND EXISTS (SELECT 1 FROM task_write_grants g WHERE g.task_id=t.id AND jsonb_typeof(g.writes)='array' AND g.writes ? 'review')
@@ -634,7 +682,11 @@ export async function continuations(
       joinable.push(finished);
     }
   }
-  return joinable.map(task => toContinueOption(task));
+  const optionsOut: ContinueOption[] = [];
+  for (const task of joinable) {
+    optionsOut.push(toContinueOption(task, await writesOf(task)));
+  }
+  return optionsOut;
 }
 
 export async function dispatchContext(store: Store, event: Row, payloads = dispatchPayloads(store, event)): Promise<DispatchContext> {
@@ -647,13 +699,20 @@ export async function dispatchContext(store: Store, event: Row, payloads = dispa
   ]);
   const configuration = { policy: policy ?? {}, roles, manager };
   const joinable = await continuations(store, event), hasObjectContinuations = joinable.length > 0, options: CreateOption[] = [], unavailable: UnavailableWork[] = [];
+  const hasMatchingContinuation = (option: CreateOption) => {
+    if (!hasObjectContinuations) return false;
+    if (option.work.startsWith('review.')) {
+      return joinable.some(c => continuationMatchesRequiredWrites(c, ['review']));
+    }
+    return true;
+  };
   const savedOptions = payloads.options();
   for (const saved of savedOptions) {
     // Pending events from earlier versions keep their selection id and use the new task path.
     const option = event.type === 'actions.run_failed' && saved.work === 'actions.failures'
       ? { ...saved, work: 'task.request', spec: { type: 'generic' as const } }
       : saved;
-    if (option.unless_continued && hasObjectContinuations) continue;
+    if (option.unless_continued && hasMatchingContinuation(option)) continue;
     const refusal = optionCeilingRefusal(store, event.repository_id, option.work, event.type, configuration.policy);
     if (refusal) unavailable.push({ id: option.id, work: option.work, title: option.title, ...refusal });
     else options.push(option);

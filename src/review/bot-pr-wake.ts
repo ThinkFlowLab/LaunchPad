@@ -20,6 +20,7 @@ import { readAccount, repositoryActor } from '../tasks/repo/reads.js';
 import { readPolicy } from '../projects/repo/configuration.js';
 import { savedDevelopmentCandidate } from '../tasks/repo/reads.js';
 import { isDequeuedCheckFailureReason, isMergeGroupRunFresh, parseMergeQueueBranch } from './merge-queue.js';
+import { REVIEW_CHECK_NAME_PATTERN } from './check-names.js';
 import { syncOpenPrMergeableState } from '../pr-metrics/collector.js';
 import {
   cleanupDueBotPrBranches,
@@ -575,11 +576,58 @@ async function ownedBotPrNumbers(store: Store, repositoryId: string, numbers: nu
   return new Set(rows.map(row => Number(row.number)));
 }
 
-/** The repository's full name, base branch setting and the GitHub login its account acts as. */
-async function repositoryNames(store: Store, repositoryId: string): Promise<{ fullName: string; baseBranch: string; login: string | undefined }> {
-  const [row] = await store.pg.sql`SELECT r.full_name,p.base_branch,a.login FROM repositories r
-    LEFT JOIN policies p ON p.repository_id=r.id LEFT JOIN github_actors a ON a.account_id=r.account_id WHERE r.id=${repositoryId}`;
-  return { fullName: String(row?.full_name || ''), baseBranch: String(row?.base_branch || '').trim(), login: row?.login ?? undefined };
+/** The repository's full name, base branch setting, bot login, and GitHub App ID (for `github_app` accounts). */
+async function repositoryNames(store: Store, repositoryId: string): Promise<{ fullName: string; baseBranch: string; login: string | undefined; appId: string | null }> {
+  const [row] = await store.pg.sql`SELECT r.full_name,p.base_branch,a.login,
+      CASE WHEN acc.type='github_app' THEN acc.app_id ELSE NULL END AS app_id
+    FROM repositories r
+    LEFT JOIN policies p ON p.repository_id=r.id
+    LEFT JOIN accounts acc ON acc.id=r.account_id
+    LEFT JOIN github_actors a ON a.account_id=r.account_id
+    WHERE r.id=${repositoryId}`;
+  return {
+    fullName: String(row?.full_name || ''),
+    baseBranch: String(row?.base_branch || '').trim(),
+    login: row?.login ?? undefined,
+    appId: normalizeAppId(row?.app_id),
+  };
+}
+
+function normalizeAppId(value: unknown): string | null {
+  if (value === null || value === undefined) return null;
+  const trimmed = String(value).trim();
+  return /^\d+$/.test(trimmed) ? trimmed : null;
+}
+
+/**
+ * True when a `check_run` is a self-echo published by this platform (`launchpad/*` review check name)
+ * or by the repository's own configured GitHub App ID, so it never loops back as an external CI failure.
+ * Never hardcodes repository-specific workflow or check names.
+ */
+export function isOwnPlatformCheckRun(checkRun: any, ownAppId?: string | null): boolean {
+  if (!checkRun || typeof checkRun !== 'object') return false;
+  const name = typeof checkRun.name === 'string' ? checkRun.name.trim() : '';
+  if (name && REVIEW_CHECK_NAME_PATTERN.test(name)) return true;
+  const normalizedOwnAppId = normalizeAppId(ownAppId);
+  if (normalizedOwnAppId) {
+    const runAppId = normalizeAppId(checkRun.app?.id ?? checkRun.check_suite?.app?.id);
+    if (runAppId && runAppId === normalizedOwnAppId) return true;
+  }
+  return false;
+}
+
+/**
+ * True when a `check_suite` belongs to this repository's own configured GitHub App ID, preventing
+ * platform-published Check Run suites from echoing back as external CI failures.
+ */
+export function isOwnPlatformCheckSuite(checkSuite: any, ownAppId?: string | null): boolean {
+  if (!checkSuite || typeof checkSuite !== 'object') return false;
+  const normalizedOwnAppId = normalizeAppId(ownAppId);
+  if (normalizedOwnAppId) {
+    const suiteAppId = normalizeAppId(checkSuite.app?.id);
+    if (suiteAppId && suiteAppId === normalizedOwnAppId) return true;
+  }
+  return false;
 }
 
 /** Whether the repository's account is a GitHub App, whose installation token is revoked after use. */
@@ -796,7 +844,7 @@ function parseWorkflowRunObject(repoFullName: string, wf: any, dequeuedReason?: 
   };
 }
 
-function parseFailedCheckDelivery(repositoryId: string, repoFullName: string, event: string, payload: any): ParsedFailedCheck | null {
+function parseFailedCheckDelivery(repositoryId: string, repoFullName: string, event: string, payload: any, ownAppId?: string | null): ParsedFailedCheck | null {
   if (!payload || typeof payload !== 'object' || String(payload.action || '') !== 'completed') return null;
 
   if (event === 'workflow_run' && payload.workflow_run && typeof payload.workflow_run === 'object') {
@@ -805,6 +853,7 @@ function parseFailedCheckDelivery(repositoryId: string, repoFullName: string, ev
 
   if (event === 'check_suite' && payload.check_suite && typeof payload.check_suite === 'object') {
     const cs = payload.check_suite;
+    if (isOwnPlatformCheckSuite(cs, ownAppId)) return null;
     const conclusion = String(cs.conclusion || '').toLowerCase();
     if (!FAILED_CONCLUSIONS.has(conclusion)) return null;
     const headSha = normSha(cs.head_sha);
@@ -847,6 +896,7 @@ function parseFailedCheckDelivery(repositoryId: string, repoFullName: string, ev
 
   if (event === 'check_run' && payload.check_run && typeof payload.check_run === 'object') {
     const cr = payload.check_run;
+    if (isOwnPlatformCheckRun(cr, ownAppId)) return null;
     const conclusion = String(cr.conclusion || '').toLowerCase();
     const headSha = normSha(cr.head_sha);
     const id = Number(cr.id);
@@ -1144,11 +1194,13 @@ export async function botWakePreflightPlan(store: Store, repositoryId: string, e
   }
   const policy = await readPolicy(store, repositoryId);
   if (!policy?.enabled || !covers(projectCeiling(store, repositoryId, policy), 'comment')) return null;
-  const repoFullName = (await repositoryNames(store, repositoryId)).fullName;
+  const names = await repositoryNames(store, repositoryId);
+  const repoFullName = names.fullName;
+  const ownAppId = names.appId;
   const nonBotChecksEnabled = eventFilters(store, repositoryId, policy)['pull_request.checks_failed'];
 
   if (event === 'workflow_run' || event === 'check_suite' || event === 'check_run') {
-    const parsed = parseFailedCheckDelivery(repositoryId, repoFullName, event, payload);
+    const parsed = parseFailedCheckDelivery(repositoryId, repoFullName, event, payload, ownAppId);
     if (!parsed) return null;
     const candidates = await candidatePrNumbersForCheck(store, repositoryId, parsed, nonBotChecksEnabled);
     const unseen: number[] = [];
@@ -2564,6 +2616,13 @@ export async function botPrWakeEvents(
   const actor = String(p.sender?.login || '');
   const names = await repositoryNames(store, repositoryId);
   const repoFullName = names.fullName;
+  const ownAppId = names.appId;
+  if (
+    (event === 'check_run' && isOwnPlatformCheckRun(p.check_run, ownAppId))
+    || (event === 'check_suite' && isOwnPlatformCheckSuite(p.check_suite, ownAppId))
+  ) {
+    return [];
+  }
   const policy = await readPolicy(store, repositoryId);
   const canComment = Boolean(policy?.enabled && covers(projectCeiling(store, repositoryId, policy), 'comment'));
   const nonBotChecksEnabled = canComment && eventFilters(store, repositoryId, policy)['pull_request.checks_failed'];
@@ -2581,7 +2640,7 @@ export async function botPrWakeEvents(
 
   if (event === 'workflow_run' || event === 'check_suite' || event === 'check_run') {
     if (!canComment) return [];
-    const rawParsed = parseFailedCheckDelivery(repositoryId, repoFullName, event, p);
+    const rawParsed = parseFailedCheckDelivery(repositoryId, repoFullName, event, p, ownAppId);
     if (!rawParsed || preflight?.suitePending) return [];
     const parsed = applyResolvedCheckPreflight(rawParsed, preflight);
     if (parsed.flushDeferredOnly && (!preflight?.failedJobs || !preflight.failedJobs.length)) return [];
@@ -2916,13 +2975,35 @@ function summarizePatrolChecks(
   headSha: string,
   checkRuns: any[],
   checkSuites: any[],
+  ownAppId?: string | null,
 ): { checksPending: boolean; failedChecks: PatrolFailedCheckSummary[] } {
+  const ownSuiteAttempts = new Set<string>();
+  const externalCheckRuns: any[] = [];
+  for (const cr of checkRuns) {
+    if (isOwnPlatformCheckRun(cr, ownAppId)) {
+      const suiteId = Number.isSafeInteger(cr?.check_suite?.id) && cr.check_suite.id >= 1 ? Number(cr.check_suite.id) : null;
+      const attempt = Number.isSafeInteger(cr?.run_attempt) && cr.run_attempt >= 1
+        ? Number(cr.run_attempt)
+        : Number.isSafeInteger(cr?.check_suite?.run_attempt) && cr.check_suite.run_attempt >= 1
+          ? Number(cr.check_suite.run_attempt)
+          : 1;
+      if (suiteId) ownSuiteAttempts.add(`${suiteId}:${attempt}`);
+      continue;
+    }
+    externalCheckRuns.push(cr);
+  }
+  const externalCheckSuites = checkSuites.filter((cs: any) => {
+    if (isOwnPlatformCheckSuite(cs, ownAppId)) return false;
+    const suiteId = Number.isSafeInteger(cs?.id) && cs.id >= 1 ? Number(cs.id) : null;
+    const attempt = Number.isSafeInteger(cs?.run_attempt) && cs.run_attempt >= 1 ? Number(cs.run_attempt) : 1;
+    return !(suiteId && ownSuiteAttempts.has(`${suiteId}:${attempt}`));
+  });
   const checksPending =
-    checkRuns.some((cr: any) => String(cr?.status || '') !== 'completed')
-    || checkSuites.some((cs: any) => String(cs?.status || '') !== 'completed');
+    externalCheckRuns.some((cr: any) => String(cr?.status || '') !== 'completed')
+    || externalCheckSuites.some((cs: any) => String(cs?.status || '') !== 'completed');
   const seen = new Set<string>();
   const failed: PatrolFailedCheckSummary[] = [];
-  for (const cr of checkRuns) {
+  for (const cr of externalCheckRuns) {
     if (String(cr?.status || '') !== 'completed') continue;
     const conclusion = String(cr?.conclusion || '').toLowerCase();
     if (!FAILED_CONCLUSIONS.has(conclusion)) continue;
@@ -2949,7 +3030,7 @@ function summarizePatrolChecks(
       summary: clip(detail ? `${name} (${conclusion}): ${detail}` : `${name} (${conclusion})`, 400),
     });
   }
-  for (const cs of checkSuites) {
+  for (const cs of externalCheckSuites) {
     if (String(cs?.status || '') !== 'completed') continue;
     const conclusion = String(cs?.conclusion || '').toLowerCase();
     if (!FAILED_CONCLUSIONS.has(conclusion)) continue;
@@ -3433,6 +3514,7 @@ async function reconcileOpenBotPullRequestsForRepo(
 ): Promise<{ graphqlRateLimited: boolean }> {
   const repositoryId = String(repo.id);
   const repoFullName = String(repo.full_name || '');
+  const ownAppId = (await repositoryNames(store, repositoryId)).appId;
   const policy = await readPolicy(store, repositoryId);
   if (!policy?.enabled || !covers(projectCeiling(store, repositoryId, policy), 'comment')) return { graphqlRateLimited: false };
 
@@ -3657,6 +3739,7 @@ async function reconcileOpenBotPullRequestsForRepo(
                   ? Number(cr.check_suite.run_attempt)
                   : 1;
               if (suiteId) coveredSuiteAttempts.add(`${suiteId}:${attempt}`);
+              if (isOwnPlatformCheckRun(cr, ownAppId)) continue;
               const key = canonicalCheckGroup(wfRunId, suiteId, Number(cr?.id) || 0) + ':' + attempt;
               const entry = byGroup.get(key) ?? { suiteId, wfRunId, attempt, runs: [] };
               if (!entry.wfRunId && wfRunId) entry.wfRunId = wfRunId;
@@ -3717,6 +3800,7 @@ async function reconcileOpenBotPullRequestsForRepo(
             }
 
             for (const cs of checkSuites) {
+              if (isOwnPlatformCheckSuite(cs, ownAppId)) continue;
               const suiteId = Number.isSafeInteger(cs?.id) && cs.id >= 1 ? Number(cs.id) : null;
               if (!suiteId || String(cs?.status || '') !== 'completed') continue;
               const conclusion = String(cs?.conclusion || '').toLowerCase();
@@ -3845,7 +3929,7 @@ async function reconcileOpenBotPullRequestsForRepo(
             fetchedCheckRuns = Array.isArray(runsRes?.check_runs) ? runsRes.check_runs : [];
             fetchedCheckSuites = Array.isArray(suitesRes?.check_suites) ? suitesRes.check_suites : [];
           }
-          const { checksPending, failedChecks } = summarizePatrolChecks(repoFullName, verified.headSha, fetchedCheckRuns ?? [], fetchedCheckSuites ?? []);
+          const { checksPending, failedChecks } = summarizePatrolChecks(repoFullName, verified.headSha, fetchedCheckRuns ?? [], fetchedCheckSuites ?? [], ownAppId);
 
           const reviews = (await guardRequest(github.pages(github.path(`/pulls/${prNumber}/reviews`)))) ?? [];
           if (rateLimited) break;

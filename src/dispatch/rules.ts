@@ -1,6 +1,6 @@
 import type { Row, Store } from '../storage/database.js';
 import { fail, type Json } from '../core/security.js';
-import { isObjectContinuation, type Decision, type DispatchContext } from './store.js';
+import { continuationMatchesRequiredWrites, isObjectContinuation, type Decision, type DispatchContext } from './store.js';
 
 /**
  * Standing rules (#815, #1122). Routine events need no model call: the Manager (or a person in 角色 → Manager) registers
@@ -161,8 +161,13 @@ export async function ruleDecision(
     if (rule.when?.labels_any && !rule.when.labels_any.some(label => labels.includes(label.toLowerCase()))) continue;
     if (rule.when?.labels_none && rule.when.labels_none.some(label => labels.includes(label.toLowerCase()))) continue;
     const decided = (decision: Omit<Decision, 'reason'>) => ({ ...decision, reason: rule.reason, model: null, rule: { id: rule.id, revision } });
+    const requiredWrites = Array.isArray(rule.writes)
+      ? rule.writes
+      : (rule.action === 'create' || rule.action === 'continue_or_create') && rule.role === 'reviewer'
+        ? ['review']
+        : [];
     const create = async () => {
-      const role = rule.role ?? null, writes = rule.writes ?? (role === 'reviewer' ? ['review'] : []);
+      const role = rule.role ?? null, writes = requiredWrites;
       if (!await canCreate(role, writes)) return null;
       return decided({ decision: 'create', option_ids: [], role, writes });
     };
@@ -170,7 +175,11 @@ export async function ruleDecision(
       // Edited comments/reviews (`trigger.edited === true`) go to the Object Manager so typo/formatting edits can be
       // ignored per docs/prompts/manager-dispatch.md instead of unconditionally queueing another review round.
       if (active && (context.facts as any)?.trigger?.edited === true) return null;
-      const target = context.continuations.find(task => isObjectContinuation(task) && (!active || !['succeeded', 'completed', 'pr_opened'].includes(task.status)));
+      const target = context.continuations.find(
+        task => isObjectContinuation(task)
+          && (!active || !['succeeded', 'completed', 'pr_opened'].includes(task.status))
+          && continuationMatchesRequiredWrites(task, requiredWrites),
+      );
       return target ? decided({ decision: 'continue', option_ids: [target.id] }) : null;
     };
     const decision = rule.action === 'ignore' ? decided({ decision: 'ignore', option_ids: [] }) : rule.action === 'create' ? await create()
