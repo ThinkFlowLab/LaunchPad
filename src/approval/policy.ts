@@ -10,6 +10,9 @@ import {
   type ApprovalRiskType,
   type ApprovalSignalId,
   type ApprovalPolicyDocument,
+  type StickyApprovalMode,
+  APPROVAL_STICKY_DEFAULTS,
+  APPROVAL_STICKY_MODES,
 } from './types.js';
 
 export const APPROVAL_POLICY_LIMITS = {
@@ -211,7 +214,7 @@ export function parseApprovalPolicy(input: unknown): ApprovalPolicyDocument {
   const errors: string[] = [];
   if (!isPlainObject(input)) invalid(['policy must be an object']);
   const doc = input as Record<string, unknown>;
-  checkKeys(doc, ['definitions_version', 'mode', 'background', 'risk_types', 'invariants', 'human_decision_triggers'], 'policy', errors);
+  checkKeys(doc, ['definitions_version', 'mode', 'background', 'risk_types', 'invariants', 'human_decision_triggers', 'sticky_approvals', 'approval_ttl_days'], 'policy', errors);
   const version = doc.definitions_version ?? APPROVAL_POLICY_DEFINITIONS_VERSION;
   if (version !== APPROVAL_POLICY_DEFINITIONS_VERSION) {
     errors.push(`definitions_version must be ${APPROVAL_POLICY_DEFINITIONS_VERSION}`);
@@ -267,6 +270,17 @@ export function parseApprovalPolicy(input: unknown): ApprovalPolicyDocument {
     });
   }
 
+  const stickyRaw = doc.sticky_approvals ?? APPROVAL_STICKY_DEFAULTS.sticky_approvals;
+  let stickyApprovals: StickyApprovalMode = APPROVAL_STICKY_DEFAULTS.sticky_approvals;
+  if (typeof stickyRaw !== 'string' || !(APPROVAL_STICKY_MODES as readonly string[]).includes(stickyRaw)) {
+    errors.push(`sticky_approvals must be one of ${APPROVAL_STICKY_MODES.join(', ')}`);
+  } else stickyApprovals = stickyRaw as StickyApprovalMode;
+  const ttlRaw = doc.approval_ttl_days ?? APPROVAL_STICKY_DEFAULTS.approval_ttl_days;
+  let approvalTtlDays: number = APPROVAL_STICKY_DEFAULTS.approval_ttl_days;
+  if (typeof ttlRaw !== 'number' || !Number.isInteger(ttlRaw) || ttlRaw < 1 || ttlRaw > APPROVAL_STICKY_DEFAULTS.max_approval_ttl_days) {
+    errors.push(`approval_ttl_days must be an integer between 1 and ${APPROVAL_STICKY_DEFAULTS.max_approval_ttl_days}`);
+  } else approvalTtlDays = ttlRaw;
+
   if (errors.length) invalid(errors);
   const normalized: ApprovalPolicyDocument = {
     definitions_version: APPROVAL_POLICY_DEFINITIONS_VERSION,
@@ -275,6 +289,9 @@ export function parseApprovalPolicy(input: unknown): ApprovalPolicyDocument {
     risk_types: riskTypes,
     invariants,
     human_decision_triggers: triggers,
+    // Both fields are optional in a document, so one saved before they existed keeps validating; it gets the defaults.
+    sticky_approvals: stickyApprovals,
+    approval_ttl_days: approvalTtlDays,
   };
   if (Buffer.byteLength(JSON.stringify(normalized), 'utf8') > APPROVAL_POLICY_LIMITS.maxDocumentBytes) {
     invalid([`policy document exceeds ${APPROVAL_POLICY_LIMITS.maxDocumentBytes} bytes`]);

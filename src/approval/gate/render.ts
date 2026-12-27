@@ -69,6 +69,8 @@ const IGNORED_LABEL: Record<ApprovalIgnoredApproval['reason'], string> = {
   bot: '机器人审批不计入',
   not_approved: '未批准',
   duplicate: '重复审批',
+  invalidated_by_push: '推送新提交后已失效',
+  approval_expired: '批准已超过有效期',
 };
 
 export const GATE_MAX_SUMMARY_CHARS = 60_000;

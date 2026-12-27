@@ -100,6 +100,8 @@ export function evaluateApproval(
       if (isAuthor && !selfApprovalCounts) { ignoredApprovals.push({ actor: actorName, reason: 'self_approval_not_counted' }); return; }
       if (actor.is_maintainer !== true) { ignoredApprovals.push({ actor: actorName, reason: 'not_maintainer' }); return; }
     }
+    // Judged last: an approval that would not count for its reviewer's sake keeps that reason.
+    if (actor.invalidated === 'invalidated_by_push' || actor.invalidated === 'approval_expired') { ignoredApprovals.push({ actor: actorName, reason: actor.invalidated }); return; }
     const key = actor.login || actor.id || `anonymous-${index}`;
     if (qualified.has(key)) { ignoredApprovals.push({ actor: actorName, reason: 'duplicate' }); return; }
     qualified.add(key);

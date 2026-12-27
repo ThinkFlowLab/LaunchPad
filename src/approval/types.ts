@@ -11,6 +11,21 @@ export type ApprovalMode = 'shadow' | 'enforced';
 export type ApprovalCount = 0 | 1 | 2;
 export const APPROVAL_MODES: readonly ApprovalMode[] = ['shadow', 'enforced'];
 
+/**
+ * Whether a human approval still counts after the pull request got a new commit; the rule is `stickiness.ts`. `off`
+ * keeps every approval, `net_diff` keeps one only while the pull request's own content is unchanged, and
+ * `net_diff_and_incremental` additionally lets a second model request keep it across a small change.
+ */
+export const APPROVAL_STICKY_MODES = ['off', 'net_diff', 'net_diff_and_incremental'] as const;
+export type StickyApprovalMode = (typeof APPROVAL_STICKY_MODES)[number];
+
+/** Proposed defaults, pending Owner sign-off. */
+export const APPROVAL_STICKY_DEFAULTS = Object.freeze({
+  sticky_approvals: 'net_diff_and_incremental',
+  approval_ttl_days: 30,
+  max_approval_ttl_days: 365,
+} as const);
+
 /** Green signals a risk type may require before auto-enqueueing. */
 export const APPROVAL_SIGNAL_IDS = [
   'ci_green',
@@ -54,6 +69,18 @@ export interface ApprovalPolicyDocument {
   invariants: ApprovalInvariant[];
   /** Change classes that must always be decided by a human. */
   human_decision_triggers: string[];
+  /**
+   * Whether a human approval still counts after the pull request got a new commit (`stickiness.ts`). `off` keeps every
+   * approval; `net_diff` keeps one only while the pull request's own content is unchanged; `net_diff_and_incremental`
+   * additionally lets a second model request keep it across a small change. A saved document may lack the field: it
+   * then has the default, `net_diff_and_incremental`.
+   */
+  sticky_approvals: StickyApprovalMode;
+  /**
+   * How many calendar days a human approval counts, from the moment it was submitted. A carried approval keeps the
+   * time of its review. A saved document may lack the field: it then has the default, 30.
+   */
+  approval_ttl_days: number;
 }
 
 export interface ApprovalActor {
@@ -64,6 +91,11 @@ export interface ApprovalActor {
   state?: 'approved' | 'changes_requested' | 'commented' | 'dismissed';
   /** Optional explicit identity; login is used when present. */
   id?: string;
+  /**
+   * Set by `effectiveApprovals` when the approval no longer counts although the reviewer still approves: a new commit
+   * invalidated it, or it expired. The evaluator then reports it with that reason.
+   */
+  invalidated?: 'invalidated_by_push' | 'approval_expired';
 }
 
 export interface ApprovalEvaluationInput {
@@ -96,7 +128,11 @@ export interface ApprovalMatchedRiskType {
 
 export interface ApprovalIgnoredApproval {
   actor: string;
-  reason: 'self_approval_not_counted' | 'ai_approval_not_allowed' | 'not_maintainer' | 'bot' | 'not_approved' | 'duplicate';
+  /**
+   * `invalidated_by_push` and `approval_expired` come from approval stickiness (`stickiness.ts`): the reviewer still
+   * approves, but the pull request moved on, or the approval grew older than the policy allows.
+   */
+  reason: 'self_approval_not_counted' | 'ai_approval_not_allowed' | 'not_maintainer' | 'bot' | 'not_approved' | 'duplicate' | 'invalidated_by_push' | 'approval_expired';
 }
 
 export interface ApprovalEvaluationResult {
@@ -138,5 +174,7 @@ export function defaultApprovalPolicy(): ApprovalPolicyDocument {
     risk_types: [],
     invariants: [],
     human_decision_triggers: [],
+    sticky_approvals: APPROVAL_STICKY_DEFAULTS.sticky_approvals,
+    approval_ttl_days: APPROVAL_STICKY_DEFAULTS.approval_ttl_days,
   };
 }
