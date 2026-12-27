@@ -170,7 +170,7 @@ test('approval stickiness settlement: the second request keeps or declines every
 });
 
 test('approval stickiness enums: the code and the migration name the same outcomes and reasons', () => {
-  const migration = readFileSync(new URL('../../../../db/migrations/control/0099_approval_sticky.sql', import.meta.url), 'utf8');
+  const migration = readFileSync(new URL('../../../../db/migrations/control/0102_approval_sticky.sql', import.meta.url), 'utf8');
   const checkValues = column => migration.match(new RegExp(`${column} TEXT (?:NOT NULL )?CHECK \\(${column} IS NULL OR ${column} IN \\(([^)]*)\\)\\)`))
     ?? migration.match(new RegExp(`${column} TEXT NOT NULL CHECK \\(${column} IN \\(([^)]*)\\)\\)`));
   const values = column => checkValues(column)[1].split(',').map(value => value.trim().replace(/^'|'$/g, '')).filter(Boolean);
