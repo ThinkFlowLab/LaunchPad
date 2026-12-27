@@ -1,3 +1,4 @@
+import type { StickyApprovalDecision, StickyInvalidationReason, StickyOutcome } from '../stickiness.js';
 import type { ApprovalEvaluationResult, ApprovalIgnoredApproval, ApprovalMode, ApprovalSignalId } from '../types.js';
 import { GATE_SIGNAL_CHECK_PREFIXES } from './signals.js';
 import {
@@ -59,7 +60,37 @@ const ERROR_LABEL: Record<GateErrorCategory, string> = {
   policy_unreadable: '策略不可读',
   not_evaluated: '尚无评估记录',
   storage: '写入评估记录失败',
+  classifier_unavailable: '增量复核的模型请求不可用',
   internal: '评估过程发生内部错误',
+};
+
+/** Why an approval stopped to count after a push or with time, in the words of the check and of the invalidation comment. */
+export const STICKY_REASON_LABEL: Record<StickyInvalidationReason, string> = {
+  bound_unknown: '批准没有关联到具体提交',
+  head_unreadable: '当前提交的变更清单无法完整读取',
+  bound_snapshot_missing: '批准所在提交没有评估记录',
+  bound_unreadable: '批准所在提交的变更清单无法完整读取',
+  formal_profile: '正式批准不沿用到新提交',
+  net_diff_changed: 'PR 内容在批准后有变化',
+  increment_file_added: '新增了批准时未涉及的文件',
+  increment_too_large: '批准后的改动超过小幅改动的上限',
+  increment_unreadable: '改动包含无法读取的文件差异',
+  red_line_path: '改动涉及平台红线路径',
+  requirement_unknown: '批准所在提交没有可比较的评估记录',
+  requirement_raised: '新提交提高了审批要求',
+  changes_requested: '有审阅者要求修改',
+  increment_declined: '增量复核认为改动超出了批准的范围',
+  increment_unreviewed: '项目没有可用的模型，增量未经复核',
+  approval_expired: '批准已超过有效期',
+};
+
+const CARRIED_LABEL: Record<StickyOutcome, string | null> = {
+  kept_direct: null,
+  kept_sync: '内容未变',
+  kept_incremental: '增量复核通过',
+  kept_unchecked: '策略未启用沿用检查',
+  needs_review: null,
+  invalidated: null,
 };
 
 const IGNORED_LABEL: Record<ApprovalIgnoredApproval['reason'], string> = {
@@ -108,6 +139,8 @@ export interface GateCheckViewInput {
   classifier_not_configured: boolean;
   /** The merge queue's temporary commit the check is published on, for an evaluation made inside the merge queue. */
   queue_commit_sha?: string | null;
+  /** The stickiness decisions of the evaluation; only approvals carried over from an earlier commit are shown. */
+  sticky_decisions?: readonly StickyApprovalDecision[];
 }
 
 const approvalsLine = (evaluation: ApprovalEvaluationResult) => evaluation.required_approvals === 0
@@ -172,6 +205,13 @@ export function buildGateCheckView(input: GateCheckViewInput): GateCheckRunView 
     const rest = e.ignored_approvals.length - ignored.length;
     lines.push(`- 不计入的审批：${ignored.map(item => `${cell(item.actor)}（${IGNORED_LABEL[item.reason]}）`).join('、')}${rest > 0 ? `，另有 ${rest} 项` : ''}`);
   }
+  // Approvals carried over from an earlier commit: which count, and why the others stopped to.
+  // Every decision but `kept_direct` is about an approval given on an earlier commit, or one that names none.
+  const carried = (input.sticky_decisions ?? []).filter(decision => decision.outcome !== 'kept_direct');
+  const kept = carried.filter(decision => CARRIED_LABEL[decision.outcome]).slice(0, MAX_LISTED_ITEMS);
+  const dropped = carried.filter(decision => decision.outcome === 'invalidated' && decision.reason).slice(0, MAX_LISTED_ITEMS);
+  if (kept.length) lines.push(`- 沿用到当前提交的批准：${kept.map(item => `${cell(item.login || item.reviewer)}（${CARRIED_LABEL[item.outcome]}）`).join('、')}`);
+  if (dropped.length) lines.push(`- 批准后失效：${dropped.map(item => `${cell(item.login || item.reviewer)}（${STICKY_REASON_LABEL[item.reason!]}）`).join('、')}`);
   if (floorFiles.length) {
     const listed = floorFiles.slice(0, MAX_LISTED_FILES);
     lines.push(`- 触发平台红线的文件：${listed.map(path => `\`${cell(path)}\``).join('、')}${floorFileCount > listed.length ? ' 等' : ''}`);
@@ -221,6 +261,9 @@ export function buildGateFailureView(input: GateFailureViewInput): GateCheckRunV
     `- 当前模式：${input.mode ? MODE_LABEL[input.mode] : '未能读取'}`,
     `- 触发来源：${TRIGGER_LABEL[input.trigger]}`,
     `- 失败类别：${ERROR_LABEL[input.error_category]}（${input.error_category}）`,
+    ...(input.error_category === 'classifier_unavailable'
+      ? ['- 说明：判断已有批准能否沿用到新提交的模型请求没有完成，本次没有得出结论；每日扫描或下一次 PR 事件会重新评估。']
+      : []),
   ].join('\n');
   return { conclusion, title, summary };
 }

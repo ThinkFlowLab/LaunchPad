@@ -5,10 +5,14 @@ import { postNamedCheckRun } from '../../review/check-run.js';
 import type { Store } from '../../storage/database.js';
 import { readRepository } from '../../tasks/repo/reads.js';
 import { evaluateApproval } from '../engine.js';
+import { effectiveApprovals } from '../stickiness.js';
 import { readApprovalPolicy } from '../storage.js';
 import type { ApprovalPolicyDocument } from '../types.js';
 import { buildClassifierMessages, classifierEnabled, parseClassifierOutput } from './classifier.js';
 import { fetchGateChangedFiles, fetchGateHeadCheckRuns, fetchGatePullRequest, fetchGateReviews, gateApprovalActors, type GatePullRequest } from './collect.js';
+import { announceInvalidation } from './invalidation-comment.js';
+import { decideGateStickiness } from './sticky.js';
+import { markStickyCommentPosted, writeStickyState } from './sticky-storage.js';
 import { classifierFailureCategory, createProjectClassifier, GateClassifierUnavailable, type GateClassifierCall } from './model.js';
 import { approvalGateHeadEvaluated, autoEnqueueAfterEvaluation } from './enqueue.js';
 import { buildGateCheckView, buildGateFailureView, gateConclusion, gateOutcome } from './render.js';
@@ -62,6 +66,8 @@ interface EvaluationFailureContext {
   policyRevision: number;
   mode: GateEvaluationFailure['mode'];
   nowIso: string;
+  /** The evaluation's clock, in milliseconds since the epoch; `nowIso` is its ISO form. */
+  now: number;
   log: GateLog;
   /**
    * The merge queue's temporary commit, when the check of a merge queue evaluation is published on it instead of on the
@@ -210,7 +216,7 @@ async function runEvaluation(options: EvaluateApprovalGateOptions, context: Eval
   // The queue's check stands in for the head's: an enforced policy fails a head that was never evaluated.
   if (queueSha && !await approvalGateHeadEvaluated(store, repositoryId, headSha)) return fail(context, 'not_evaluated', headSha, prNumber);
 
-  let files: string[];
+  let files: Awaited<ReturnType<typeof fetchGateChangedFiles>>;
   let reviews: Awaited<ReturnType<typeof fetchGateReviews>>;
   let checkRuns: Awaited<ReturnType<typeof fetchGateHeadCheckRuns>>;
   try {
@@ -223,26 +229,47 @@ async function runEvaluation(options: EvaluateApprovalGateOptions, context: Eval
     return fail(context, 'github_api', headSha, prNumber);
   }
 
+  const filesList = files.map(file => file.filename);
   const approvals = await gateApprovalActors(store, repositoryId, reviews, pullRequest.author_login, github);
   const signals = gateSignalViews(checkRuns);
   // A policy without risk types never reaches a model: the evaluator then applies the general default.
   const classification = classifierEnabled(policyDocument)
     ? await classify(options, context, policyDocument, {
       title: pullRequest.title,
-      files,
+      files: filesList,
       // GitHub's own count: the listing stops at 3000 files and the classifier's input long before that.
-      changed_file_count: pullRequest.changed_files || files.length,
+      changed_file_count: pullRequest.changed_files || filesList.length,
     })
     : { matched_risk_type_ids: [], classifier_error: false, category: null };
 
-  const evaluation = evaluateApproval(policyDocument, {
+  const judged = { matched_risk_type_ids: classification.matched_risk_type_ids, classifier_error: classification.classifier_error, signals: satisfiedGateSignals(signals), author: pullRequest.author_login ?? undefined };
+  // What the head requires does not depend on its approvals. It is settled first: the requirement is one input of the
+  // decision whether an approval carried over from an earlier commit still counts.
+  const required = evaluateApproval(policyDocument, { files: filesList, ...judged, approvals });
+  // Whether each approval counts on this head. A carried approval whose change could not be judged makes the whole
+  // evaluation fail, so nothing is decided for it until a later evaluation can.
+  const sticky = await decideGateStickiness({
+    store,
+    repositoryId,
+    prNumber: pullRequest.number,
+    headSha,
+    title: pullRequest.title,
     files,
-    matched_risk_type_ids: classification.matched_risk_type_ids,
-    classifier_error: classification.classifier_error,
-    approvals,
-    signals: satisfiedGateSignals(signals),
-    author: pullRequest.author_login ?? undefined,
+    reportedFileCount: pullRequest.changed_files || null,
+    reviews,
+    actors: approvals,
+    policy: policyDocument,
+    requirement: { required_approvals: required.required_approvals, matched_risk_type_ids: required.matched_risk_types.map(type => type.id) },
+    selfApprovalCounts: required.self_approval_counts,
+    initiator: 'approval_check',
+    policyRevision: context.policyRevision,
+    now: context.now,
+    classifierFactory: options.classifierFactory,
   });
+  if (sticky.unavailable) return fail(context, 'classifier_unavailable', headSha, prNumber);
+  const evaluation = sticky.decisions.some(decision => decision.outcome === 'invalidated')
+    ? evaluateApproval(policyDocument, { files: filesList, ...judged, approvals: effectiveApprovals(approvals, sticky.decisions) })
+    : required;
   const view = buildGateCheckView({
     trigger,
     policy_revision: context.policyRevision,
@@ -251,6 +278,7 @@ async function runEvaluation(options: EvaluateApprovalGateOptions, context: Eval
     classifier_error_category: classification.category,
     classifier_not_configured: !classifierEnabled(policyDocument),
     queue_commit_sha: queueSha,
+    sticky_decisions: sticky.decisions,
   });
 
   // The commit the check is published on: the queue's temporary commit for a queue evaluation, otherwise the head.
@@ -288,8 +316,11 @@ async function runEvaluation(options: EvaluateApprovalGateOptions, context: Eval
     check_run_id: checkRunId,
     evaluated_at: context.nowIso,
   };
+  // The head's listing and decisions are stored before its evaluation, so a head with a stored result always has
+  // the state a later evaluation of the same pull request reads.
   if (!queueSha) {
     try {
+      await writeStickyState(store, repositoryId, pullRequest.number, sticky.state);
       await upsertApprovalGateEvaluation(store, repositoryId, record);
     } catch {
       return fail(context, 'storage', headSha, prNumber);
@@ -318,6 +349,19 @@ async function runEvaluation(options: EvaluateApprovalGateOptions, context: Eval
     classifier_error_category: classification.category,
     check_run_id: checkRunId,
   });
+  // An enforced policy tells the pull request which approvals stopped to count; the comment is posted once per head.
+  if (!queueSha && policyDocument.mode === 'enforced') {
+    await announceInvalidation({
+      github,
+      log: context.log,
+      repositoryId,
+      prNumber: pullRequest.number,
+      headSha,
+      decisions: sticky.decisions,
+      posted: sticky.comment_posted,
+      markPosted: () => markStickyCommentPosted(store.pg.sql, repositoryId, pullRequest.number, headSha),
+    });
+  }
   // The one automatic action of the gate: a merge nobody has to request, once the policy and the project both allow it.
   if (!queueSha && evaluation.auto_enqueue_allowed) {
     const enqueued = await autoEnqueueAfterEvaluation({ store, repository: context.repository, repositoryId, prNumber: pullRequest.number, headSha, githubUrl: options.githubUrl, github: options.github, now: options.now, log: context.log });
@@ -346,7 +390,7 @@ export async function evaluateApprovalGate(options: EvaluateApprovalGateOptions)
   const githubUrl = options.githubUrl || 'https://api.github.com';
   const queueSha = options.mergeGroup ? eventHeadSha : null;
   // Known before anything is read; a failure of the first steps is recorded with it.
-  const start: EvaluationFailureContext = { store, repositoryId, trigger, policyRevision: 0, mode: null, nowIso, log, queueSha };
+  const start: EvaluationFailureContext = { store, repositoryId, trigger, policyRevision: 0, mode: null, nowIso, now: options.now?.() ?? Date.now(), log, queueSha };
 
   let repository: Awaited<ReturnType<typeof readRepository>> | undefined;
   let policy: Awaited<ReturnType<typeof readApprovalPolicy>> | undefined;
@@ -375,7 +419,8 @@ export async function evaluateApprovalGate(options: EvaluateApprovalGateOptions)
     // Low-watermark quota stays reserved for interactive work.
     client.priority = 'background';
     try {
-      await client.connect(false, { metadata: 'read', pull_requests: 'read' }, { contents: 'read', checks: 'read' }, false);
+      // `issues: write` only posts the invalidation comment; without it the evaluation still completes.
+      await client.connect(false, { metadata: 'read', pull_requests: 'read' }, { contents: 'read', checks: 'read', issues: 'write' }, false);
     } catch {
       // The installation token may have been minted before a later step of the connection failed; it is not left alive.
       if (client.token) await revokeInstallationToken(githubUrl, client.token).catch(() => false);

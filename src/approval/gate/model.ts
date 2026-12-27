@@ -20,11 +20,24 @@ export class GateClassifierUnavailable extends Error {
  */
 export const gateClassifierTask = (repositoryId: string) => ({ id: null, kind: 'approval.gate', repository_id: repositoryId });
 
+export interface GateClassifierCallOptions {
+  timeoutMs?: number;
+  maxOutputTokens?: number;
+}
+
 /**
  * Binds the project's default model for classification. The model key stays inside the request boundary; the returned
- * function only yields the model's message content.
+ * function only yields the model's message content. The second request of approval stickiness reuses it with its own
+ * time and output limits.
  */
-export async function createProjectClassifier(store: Store, repositoryId: string, now: () => number = () => Date.now()): Promise<GateClassifierCall> {
+export async function createProjectClassifier(
+  store: Store,
+  repositoryId: string,
+  now: () => number = () => Date.now(),
+  limits: GateClassifierCallOptions = {},
+): Promise<GateClassifierCall> {
+  const timeoutMs = limits.timeoutMs ?? GATE_CLASSIFIER_TIMEOUT_MS;
+  const maxOutputTokens = limits.maxOutputTokens ?? GATE_CLASSIFIER_MAX_OUTPUT_TOKENS;
   let model: RuntimeModel;
   try {
     model = await selectedModel(store, repositoryId);
@@ -38,15 +51,15 @@ export async function createProjectClassifier(store: Store, repositoryId: string
       model,
       redactor: new Redactor(),
       requestId: `approval-gate:${now()}`,
-      maxOutputTokens: GATE_CLASSIFIER_MAX_OUTPUT_TOKENS,
-      executionSignal: AbortSignal.timeout(GATE_CLASSIFIER_TIMEOUT_MS),
+      maxOutputTokens,
+      executionSignal: AbortSignal.timeout(timeoutMs),
       body: {
         model: model.model,
         messages: [
           { role: 'system', content: messages.system },
           { role: 'user', content: messages.user },
         ],
-        max_tokens: GATE_CLASSIFIER_MAX_OUTPUT_TOKENS,
+        max_tokens: maxOutputTokens,
         temperature: 0,
         stream: false,
       },

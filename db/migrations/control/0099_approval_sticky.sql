@@ -36,7 +36,8 @@ CREATE TABLE approval_sticky_decisions (
   reason TEXT CHECK (reason IS NULL OR reason IN (
     'bound_unknown', 'head_unreadable', 'bound_snapshot_missing', 'bound_unreadable', 'formal_profile',
     'net_diff_changed', 'increment_file_added', 'increment_too_large', 'increment_unreadable', 'red_line_path',
-    'requirement_unknown', 'requirement_raised', 'changes_requested', 'increment_declined', 'approval_expired')),
+    'requirement_unknown', 'requirement_raised', 'changes_requested', 'increment_declined', 'increment_unreviewed',
+    'approval_expired')),
   login TEXT NOT NULL DEFAULT '',
   increment_files jsonb NOT NULL DEFAULT '[]',
   increment_lines INTEGER NOT NULL DEFAULT 0 CHECK (increment_lines >= 0),

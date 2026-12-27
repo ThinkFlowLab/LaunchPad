@@ -1,0 +1,224 @@
+import type { Queryable } from '../../db/database.js';
+import type { Store } from '../../storage/database.js';
+import {
+  STICKY_LIMITS,
+  stickySnapshotChars,
+  type StickyApprovalDecision,
+  type StickyFileEntry,
+  type StickyHeadSnapshot,
+  type StickyInvalidationReason,
+  type StickyOutcome,
+} from '../stickiness.js';
+import type { GateActionInitiator } from './types.js';
+
+/**
+ * Storage of approval stickiness: the listing of a head (`approval_head_snapshots`) and, per head and reviewer,
+ * whether an approval counts (`approval_sticky_decisions`). Both belong to one pull request head. Writing a head's
+ * rows keeps only what a later evaluation of that pull request can still need: the current head's rows, the rows of
+ * the heads its kept approvals are bound to, and nothing of any earlier head.
+ */
+
+export interface StickyDecisionRow {
+  head_sha: string;
+  reviewer: string;
+  bound_sha: string | null;
+  outcome: StickyOutcome;
+  reason: StickyInvalidationReason | null;
+  login: string;
+  increment_files: string[];
+  increment_lines: number;
+  submitted_at: string | null;
+  expires_at: string | null;
+  initiator: GateActionInitiator;
+  policy_revision: number;
+  comment_posted: boolean;
+}
+
+export type StickyInitiator = GateActionInitiator;
+
+const OUTCOMES = new Set(['kept_direct', 'kept_sync', 'kept_incremental', 'kept_unchecked', 'invalidated']);
+const hex40 = /^[0-9a-f]{40}$/;
+
+const parseJson = <T>(value: unknown, fallback: T): T => {
+  if (value === null || value === undefined) return fallback;
+  if (typeof value === 'object') return value as T;
+  try {
+    return JSON.parse(String(value)) as T;
+  } catch {
+    return fallback;
+  }
+};
+
+const stringList = (value: unknown): string[] => {
+  const parsed = parseJson<unknown>(value, []);
+  return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === 'string') : [];
+};
+
+function storedFiles(snapshot: StickyHeadSnapshot): StickyFileEntry[] {
+  // A listing whose patches exceed the limit can never reach the second stage, so its patches are not kept; the
+  // fingerprint, computed from the complete listing, still lets the first stage compare two heads.
+  const keepPatches = stickySnapshotChars(snapshot) <= STICKY_LIMITS.max_snapshot_chars;
+  return snapshot.files.map(file => {
+    const entry: StickyFileEntry = { ...file };
+    if (!keepPatches) entry.patch = null;
+    return entry;
+  });
+}
+
+function readSnapshot(row: Record<string, unknown>): StickyHeadSnapshot {
+  const files = parseJson<unknown>(row.files, []);
+  return {
+    head_sha: String(row.head_sha),
+    complete: Number(row.complete) === 1,
+    fingerprint: typeof row.fingerprint === 'string' && row.fingerprint ? row.fingerprint : null,
+    files: Array.isArray(files)
+      ? files.flatMap(item => {
+          if (!item || typeof item !== 'object') return [];
+          const file = item as Record<string, unknown>;
+          if (typeof file.filename !== 'string' || !file.filename) return [];
+          return [{
+            filename: file.filename,
+            previous_filename: typeof file.previous_filename === 'string' && file.previous_filename ? file.previous_filename : null,
+            status: typeof file.status === 'string' ? file.status : '',
+            additions: Number(file.additions) || 0,
+            deletions: Number(file.deletions) || 0,
+            sha: typeof file.sha === 'string' && hex40.test(file.sha) ? file.sha : null,
+            patch: typeof file.patch === 'string' ? file.patch : null,
+            patch_clipped: file.patch_clipped === true,
+          }];
+        })
+      : [],
+  };
+}
+
+function readDecision(row: Record<string, unknown>): StickyDecisionRow {
+  return {
+    head_sha: String(row.head_sha),
+    reviewer: String(row.reviewer),
+    bound_sha: typeof row.bound_sha === 'string' && hex40.test(row.bound_sha) ? row.bound_sha : null,
+    outcome: OUTCOMES.has(row.outcome as string) ? (row.outcome as StickyOutcome) : 'invalidated',
+    reason: typeof row.reason === 'string' ? (row.reason as StickyInvalidationReason) : null,
+    login: typeof row.login === 'string' ? row.login : '',
+    increment_files: stringList(row.increment_files),
+    increment_lines: Number(row.increment_lines) || 0,
+    submitted_at: row.submitted_at instanceof Date ? row.submitted_at.toISOString() : typeof row.submitted_at === 'string' ? row.submitted_at : null,
+    expires_at: row.expires_at instanceof Date ? row.expires_at.toISOString() : typeof row.expires_at === 'string' ? row.expires_at : null,
+    initiator: row.initiator as GateActionInitiator,
+    policy_revision: Number(row.policy_revision) || 0,
+    comment_posted: Number(row.comment_posted) === 1,
+  };
+}
+
+/** The stored listings of the given heads; a head without one is absent from the map. */
+export async function readStickySnapshots(sql: Queryable, repositoryId: string, prNumber: number, headShas: readonly string[]): Promise<Map<string, StickyHeadSnapshot>> {
+  const out = new Map<string, StickyHeadSnapshot>();
+  if (!headShas.length) return out;
+  const rows = await sql`SELECT head_sha, complete, fingerprint, files FROM approval_head_snapshots
+    WHERE repository_id = ${repositoryId} AND pr_number = ${prNumber} AND head_sha = ANY(${[...headShas]}::text[])`;
+  for (const row of rows) out.set(String(row.head_sha), readSnapshot(row as Record<string, unknown>));
+  return out;
+}
+
+/** Every decision stored for one head. */
+export async function readStickyDecisions(sql: Queryable, repositoryId: string, prNumber: number, headSha: string): Promise<StickyDecisionRow[]> {
+  const rows = await sql`SELECT * FROM approval_sticky_decisions
+    WHERE repository_id = ${repositoryId} AND pr_number = ${prNumber} AND head_sha = ${headSha}`;
+  return rows.map(row => readDecision(row as Record<string, unknown>));
+}
+
+export interface StickyStateWrite {
+  /** The listing of the head; it is stored when it is complete. */
+  snapshot: StickyHeadSnapshot;
+  decisions: readonly StickyApprovalDecision[];
+  /** The heads whose listings stay stored because a kept approval is bound to them. */
+  keepSnapshots: readonly string[];
+  initiator: StickyInitiator;
+  policyRevision: number;
+}
+
+/**
+ * Stores one head's listing and decisions and drops what no later evaluation of the pull request needs: the
+ * decisions of its earlier heads, and the listings of heads that are neither current nor bound to a kept approval.
+ * A decision row that already exists for the head keeps its `comment_posted` mark.
+ */
+export async function writeStickyState(store: Pick<Store, 'pg'>, repositoryId: string, prNumber: number, state: StickyStateWrite): Promise<void> {
+  await store.pg.transaction(async sql => {
+    if (state.snapshot.complete && state.snapshot.fingerprint) {
+      await sql`INSERT INTO approval_head_snapshots(repository_id, pr_number, head_sha, complete, fingerprint, file_count, changed_paths, files)
+        VALUES(${repositoryId}, ${prNumber}, ${state.snapshot.head_sha}, 1, ${state.snapshot.fingerprint}, ${state.snapshot.files.length},
+          ${JSON.stringify(state.snapshot.files.map(file => file.filename))}::text::jsonb,
+          ${JSON.stringify(storedFiles(state.snapshot))}::text::jsonb)
+        ON CONFLICT (repository_id, pr_number, head_sha) DO UPDATE SET
+          complete = EXCLUDED.complete, fingerprint = EXCLUDED.fingerprint, file_count = EXCLUDED.file_count,
+          changed_paths = EXCLUDED.changed_paths, files = EXCLUDED.files, updated_at = now()`;
+    }
+    for (const decision of state.decisions) {
+      await sql`INSERT INTO approval_sticky_decisions(repository_id, pr_number, head_sha, reviewer, bound_sha, outcome, reason, login,
+          increment_files, increment_lines, submitted_at, expires_at, initiator, policy_revision)
+        VALUES(${repositoryId}, ${prNumber}, ${state.snapshot.head_sha}, ${decision.reviewer}, ${decision.bound_sha}, ${decision.outcome},
+          ${decision.reason}, ${decision.login}, ${JSON.stringify(decision.increment_files)}::text::jsonb, ${decision.increment_lines},
+          ${decision.submitted_at}, ${decision.expires_at}, ${state.initiator}, ${state.policyRevision})
+        ON CONFLICT (repository_id, pr_number, head_sha, reviewer) DO UPDATE SET
+          bound_sha = EXCLUDED.bound_sha, outcome = EXCLUDED.outcome, reason = EXCLUDED.reason, login = EXCLUDED.login,
+          increment_files = EXCLUDED.increment_files, increment_lines = EXCLUDED.increment_lines, submitted_at = EXCLUDED.submitted_at,
+          expires_at = EXCLUDED.expires_at, initiator = EXCLUDED.initiator, policy_revision = EXCLUDED.policy_revision,
+          updated_at = now()`;
+    }
+    const keep = [...new Set([state.snapshot.head_sha, ...state.keepSnapshots])];
+    await sql`DELETE FROM approval_sticky_decisions
+      WHERE repository_id = ${repositoryId} AND pr_number = ${prNumber} AND head_sha <> ${state.snapshot.head_sha}`;
+    await sql`DELETE FROM approval_head_snapshots
+      WHERE repository_id = ${repositoryId} AND pr_number = ${prNumber} AND NOT (head_sha = ANY(${keep}::text[]))`;
+  });
+}
+
+/** Records that the invalidation of this head's approvals was announced on the pull request. */
+export async function markStickyCommentPosted(sql: Queryable, repositoryId: string, prNumber: number, headSha: string): Promise<void> {
+  await sql`UPDATE approval_sticky_decisions SET comment_posted = 1, updated_at = now()
+    WHERE repository_id = ${repositoryId} AND pr_number = ${prNumber} AND head_sha = ${headSha} AND outcome = 'invalidated'`;
+}
+
+/** Whether any approval that counts on this head has expired by `nowIso`. */
+export async function stickyApprovalExpired(sql: Queryable, repositoryId: string, prNumber: number, headSha: string, nowIso: string): Promise<boolean> {
+  const rows = await sql`SELECT 1 FROM approval_sticky_decisions
+    WHERE repository_id = ${repositoryId} AND pr_number = ${prNumber} AND head_sha = ${headSha}
+      AND outcome LIKE 'kept_%' AND expires_at IS NOT NULL AND expires_at <= ${nowIso} LIMIT 1`;
+  return rows.length > 0;
+}
+
+/** A pull request the daily sweep evaluates again, with the trigger its latest evaluation was started by. */
+export interface StickySweepCandidate {
+  repository_id: string;
+  pr_number: number;
+  head_sha: string;
+  trigger_source: string;
+}
+
+/**
+ * The pull requests the daily sweep evaluates again: those with an approval that has expired since their head was
+ * evaluated, and those whose head was last not evaluated because the second request could not be made. At most
+ * `limit` of each kind, oldest first.
+ */
+export async function stickySweepCandidates(sql: Queryable, nowIso: string, limit: number): Promise<StickySweepCandidate[]> {
+  const expired = await sql<StickySweepCandidate[]>`
+    SELECT DISTINCT ON (d.repository_id, d.pr_number) d.repository_id, d.pr_number, d.head_sha, e.trigger_source
+    FROM approval_sticky_decisions d
+    JOIN approval_gate_evaluations e ON e.repository_id = d.repository_id AND e.head_sha = d.head_sha
+    WHERE d.outcome LIKE 'kept_%' AND d.expires_at IS NOT NULL AND d.expires_at <= ${nowIso}
+      AND e.outcome <> 'evaluation_failed'
+    ORDER BY d.repository_id, d.pr_number, d.expires_at
+    LIMIT ${limit}`;
+  const unevaluated = await sql<StickySweepCandidate[]>`
+    SELECT repository_id, pr_number, head_sha, trigger_source FROM approval_gate_evaluations
+    WHERE outcome = 'evaluation_failed' AND error_category = 'classifier_unavailable'
+    ORDER BY evaluated_at LIMIT ${limit}`;
+  const seen = new Set<string>();
+  const out: StickySweepCandidate[] = [];
+  for (const candidate of [...expired, ...unevaluated]) {
+    const key = `${candidate.repository_id}:${candidate.pr_number}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(candidate);
+  }
+  return out;
+}

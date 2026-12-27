@@ -172,6 +172,8 @@ export const STICKY_INVALIDATION_REASONS = [
   'changes_requested',
   /** The second request judged the change to be outside what the reviews approved. */
   'increment_declined',
+  /** The project has no model the gate may use, so the second request cannot be made. */
+  'increment_unreviewed',
   /** The approval is older than the policy's validity. */
   'approval_expired',
 ] as const;

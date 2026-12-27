@@ -30,7 +30,12 @@ export const GATE_CLASSIFIER_ERROR_CATEGORIES = [
 export type GateClassifierErrorCategory = (typeof GATE_CLASSIFIER_ERROR_CATEGORIES)[number];
 
 /** Why a whole evaluation produced no result. Only the category is kept and shown, never the raw error text. */
-export const GATE_ERROR_CATEGORIES = ['github_api', 'check_run_write', 'policy_unreadable', 'not_evaluated', 'storage', 'internal'] as const;
+/**
+ * `classifier_unavailable`: the second request of approval stickiness (whether an approval survives a push) timed
+ * out, failed or gave invalid output. Nothing is then decided about the carried approvals; the daily sweep and the
+ * next pull request event evaluate the head again.
+ */
+export const GATE_ERROR_CATEGORIES = ['github_api', 'check_run_write', 'policy_unreadable', 'not_evaluated', 'storage', 'classifier_unavailable', 'internal'] as const;
 export type GateErrorCategory = (typeof GATE_ERROR_CATEGORIES)[number];
 
 export type GatePublishedConclusion = 'success' | 'neutral' | 'failure';

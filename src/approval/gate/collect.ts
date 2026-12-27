@@ -32,6 +32,27 @@ export interface GateReview {
   user_id: string | null;
   user_type: string;
   state: string;
+  /** The head the review was given on, as the review names it; null when it names none. */
+  commit_id: string | null;
+  /** When the review was submitted; null when GitHub gives no time. */
+  submitted_at: string | null;
+  /** What the reviewer wrote, empty when nothing. Untrusted content. */
+  body: string;
+}
+
+/**
+ * One changed file as GitHub lists it. `sha` identifies the file's blob: the blob at the head for an added or modified
+ * file, the blob before the change for a removed one, and the blob at the new path for a renamed one. `patch` is null
+ * when GitHub gives none, for a binary file or a diff too large to include.
+ */
+export interface GateChangedFile {
+  filename: string;
+  previous_filename: string | null;
+  status: string;
+  additions: number;
+  deletions: number;
+  sha: string | null;
+  patch: string | null;
 }
 
 const PAGE_SIZE = 100;
@@ -48,6 +69,7 @@ const CHECK_RUN_PAGES = 5;
 const text = (value: unknown) => (typeof value === 'string' ? value : '');
 const lowerSha = (value: unknown) => (typeof value === 'string' && HEX40.test(value.toLowerCase()) ? value.toLowerCase() : null);
 const count = (value: unknown) => (typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : 0);
+const sha = (value: unknown) => (typeof value === 'string' && /^[0-9a-f]{40}$/.test(value.toLowerCase()) ? value.toLowerCase() : null);
 
 async function paginate<T>(github: GitHub, path: string, key: string, maxPages: number, read: (item: Record<string, unknown>) => T | null, limit = Infinity): Promise<T[]> {
   const out: T[] = [];
@@ -86,11 +108,23 @@ export async function fetchGatePullRequest(github: GitHub, prNumber: number): Pr
   };
 }
 
-/** Repository-relative paths of every changed file GitHub lists for the pull request. */
-export const fetchGateChangedFiles = (github: GitHub, prNumber: number): Promise<string[]> =>
+/**
+ * Every changed file GitHub lists for the pull request, oldest path first as GitHub lists them. A file without a
+ * path is left out, so a listing that lost one can still be shorter than GitHub's own count.
+ */
+export const fetchGateChangedFiles = (github: GitHub, prNumber: number): Promise<GateChangedFile[]> =>
   paginate(github, `/pulls/${prNumber}/files`, '', FILE_PAGES, item => {
     const name = text(item.filename);
-    return name ? name : null;
+    if (!name) return null;
+    return {
+      filename: name,
+      previous_filename: text(item.previous_filename) || null,
+      status: text(item.status),
+      additions: count(item.additions),
+      deletions: count(item.deletions),
+      sha: sha(item.sha),
+      patch: typeof item.patch === 'string' ? item.patch : null,
+    };
   }, GATE_MAX_CHANGED_FILES);
 
 /** Every review of the pull request, oldest first, as GitHub keeps them. */
@@ -103,6 +137,9 @@ export const fetchGateReviews = (github: GitHub, prNumber: number): Promise<Gate
     })(),
     user_type: text((item.user as Record<string, unknown> | undefined)?.type),
     state: text(item.state),
+    commit_id: sha(item.commit_id),
+    submitted_at: typeof item.submitted_at === 'string' ? item.submitted_at : null,
+    body: typeof item.body === 'string' ? item.body : '',
   }));
 
 /** Every check run of the head, from every app and GitHub Actions. */
