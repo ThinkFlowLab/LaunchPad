@@ -291,7 +291,7 @@ export class PersonalDelegateGitHubClient {
       initiator: 'personal_delegate',
       via: params.useMergeQueue && params.pullRequestNodeId ? 'enqueue' : 'merge',
     });
-    if (!gate.allowed) fail(409, 'approval_gate_blocked');
+    if (!gate.allowed) fail(409, 'approval_gate_blocked', undefined, { reason: gate.reason, ...(gate.detail_code ? { detail: gate.detail_code } : {}) });
 
     if (params.useMergeQueue && params.pullRequestNodeId) {
       const { data } = await this.sendScopedRequest(

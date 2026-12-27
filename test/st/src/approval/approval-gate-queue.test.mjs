@@ -36,8 +36,9 @@ function fakeGithub() {
     async request(method, path, body) {
       state.calls.push(`${method} ${path}`);
       if (path === '/repos/acme/widget/pulls/7') return { number: 7, state: 'open', merged: false, draft: false, title: 'Add a report', user: { login: 'author' }, head: { sha: HEAD }, base: { ref: 'main' } };
-      if (path.startsWith('/repos/acme/widget/pulls/7/files?')) return [{ filename: 'src/report.ts' }];
-      if (path.startsWith('/repos/acme/widget/pulls/7/reviews?')) return state.reviews;
+      // The REST shape: a listed file names its blob, a review the commit it was given on and when.
+      if (path.startsWith('/repos/acme/widget/pulls/7/files?')) return [{ filename: 'src/report.ts', status: 'modified', additions: 1, deletions: 0, sha: 'a'.repeat(40) }];
+      if (path.startsWith('/repos/acme/widget/pulls/7/reviews?')) return state.reviews.map(review => ({ commit_id: HEAD, submitted_at: new Date(Date.now() - 3 * 86_400_000).toISOString(), body: '', ...review }));
       const checkRuns = path.match(/^\/repos\/acme\/widget\/commits\/([0-9a-f]{40})\/check-runs\?(.*)$/);
       if (checkRuns) {
         if (checkRuns[2].includes('check_name=')) return { check_runs: state.gateRuns.filter(run => run.head_sha === checkRuns[1]) };

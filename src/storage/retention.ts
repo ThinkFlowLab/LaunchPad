@@ -227,16 +227,26 @@ function directoryBytes(dir: string): number {
 export class RetentionCleanup {
   private timer?: ReturnType<typeof setInterval>;
   private first?: ReturnType<typeof setTimeout>;
+  private dailyTimer?: ReturnType<typeof setInterval>;
   private running: Promise<Json> | null = null;
   private stopped = false;
   private lastError: string | null = null;
-  constructor(private readonly store: Store, private readonly manager?: Manager, private readonly options: { batch?: number; firstDelayMs?: number; now?: () => number } = {}) {}
+  /**
+   * `daily` is another module's once-a-day task, for example the approval gate's sweep. It runs on its own timer, so
+   * neither task waits for the other and an error in one never reaches the other.
+   */
+  constructor(private readonly store: Store, private readonly manager?: Manager, private readonly options: { batch?: number; firstDelayMs?: number; now?: () => number; daily?: () => Promise<unknown> } = {}) {}
   start(): void {
     this.first = setTimeout(() => void this.run(), this.options.firstDelayMs ?? 10 * 60_000); this.first.unref?.();
     this.timer = setInterval(() => void this.run(), day); this.timer.unref?.();
+    if (this.options.daily) {
+      const daily = () => void this.options.daily!().catch(() => undefined);
+      const firstDaily = setTimeout(daily, this.options.firstDelayMs ?? 10 * 60_000); firstDaily.unref?.();
+      this.dailyTimer = setInterval(daily, day); this.dailyTimer.unref?.();
+    }
   }
   async stop(): Promise<void> {
-    this.stopped = true; clearTimeout(this.first); clearInterval(this.timer);
+    this.stopped = true; clearTimeout(this.first); clearInterval(this.timer); clearInterval(this.dailyTimer);
     await this.running;
   }
   /** One cleanup; one already running is returned instead of starting another. Never rejects. */

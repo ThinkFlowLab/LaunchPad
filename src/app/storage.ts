@@ -3,6 +3,7 @@ import { stat } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import type { Store } from '../storage/database.js';
+import { runApprovalStickinessSweep } from '../approval/gate/sweep.js';
 import type { SettingValue } from './platform-settings.js';
 import type { Manager } from '../projects/service.js';
 import { superAdmin, type Actor } from './auth.js';
@@ -86,7 +87,8 @@ export class StorageReport {
   private readonly extra: string[];
   private readonly paths: Record<string, string>;
   constructor(private readonly store: Store, private readonly manager?: Manager, paths: { git_cache?: string; public_boards?: string; homes?: string; tools?: string; project_tools?: string; skill_store?: string; machine?: string } = {},
-    retention = new RetentionCleanup(store, manager), workspaces?: { run(): Promise<{ count: number; bytes: number; failed: number }> },
+    // The approval gate's sweep is the retention cleanup's second daily task; the two never affect each other.
+    retention = new RetentionCleanup(store, manager, { daily: () => runApprovalStickinessSweep({ store }) }), workspaces?: { run(): Promise<{ count: number; bytes: number; failed: number }> },
     private readonly stalls?: StallMonitor, private readonly dispatchBacklog?: DispatchBacklogMonitor) {
     this.machineDirectory = paths.machine;
     this.extra = [paths.homes, paths.tools].filter((path): path is string => Boolean(path));

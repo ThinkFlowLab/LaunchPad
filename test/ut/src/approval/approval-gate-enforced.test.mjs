@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { parseApprovalPolicy } from '../../../../dist/approval/index.js';
 import { evaluateApprovalGate } from '../../../../dist/approval/gate/service.js';
@@ -55,12 +56,21 @@ const EVALUATION_COLUMNS = ['repository_id', 'head_sha', 'pr_number', 'policy_re
 function fakeStore(options = {}) {
   const writes = [];
   const actionWrites = [];
+  const stickyWrites = [];
   const policy = 'policy' in options ? options.policy : policyDocument(options.policyOverrides);
   const evaluationRow = values => Object.fromEntries(EVALUATION_COLUMNS.map((column, index) => [column, values[index]]));
   const sql = async (strings, ...values) => {
     // postgres.js' helper form, `sql([...columns])`, builds a fragment; the statement around it sees one value.
     if (Array.isArray(strings) && !strings.raw) return strings.join(',');
     const text = strings.join('?');
+    if (/^(INSERT INTO approval_(head_snapshots|sticky_decisions)|DELETE FROM approval_(head_snapshots|sticky_decisions)|UPDATE approval_sticky_decisions)/.test(text.trimStart())) {
+      stickyWrites.push({ text: text.trimStart().slice(0, 40), values });
+      return [];
+    }
+    if (text.includes('FROM approval_head_snapshots')) return options.snapshots ?? [];
+    if (text.includes('FROM approval_sticky_decisions')) return options.decisions ?? [];
+    // What the bound commits of carried approvals required, as the stickiness rules read it.
+    if (text.includes('FROM approval_gate_evaluations') && text.includes('ANY(')) return options.boundEvaluations ?? [];
     if (text.includes('INSERT INTO approval_gate_evaluations')) {
       writes.push(values);
       return [];
@@ -92,7 +102,8 @@ function fakeStore(options = {}) {
     if (text.includes('bot_pull_requests')) return [];
     throw new Error(`unexpected query ${text.slice(0, 60)}`);
   };
-  return { pg: { sql }, writes, actionWrites };
+  const transaction = async fn => fn(sql);
+  return { pg: { sql, transaction }, writes, actionWrites, stickyWrites };
 }
 
 const ACTION_COLUMNS = ['repository_id', 'pr_number', 'head_sha', 'target_sha', 'action', 'outcome', 'initiator', 'check_run_id', 'detail'];
@@ -144,9 +155,14 @@ function fakeGithub(options = {}) {
       const filesPage = path.match(/[?&]page=(\d+)/);
       if (path.startsWith('/repos/o/r/pulls/7/files?')) {
         const page = Number(filesPage[1]);
-        return state.files.slice((page - 1) * 100, page * 100).map(filename => ({ filename, status: 'modified', additions: 1, deletions: 0 }));
+        return state.files.slice((page - 1) * 100, page * 100).map(entry => {
+          // A fixture names a file by path, or by its REST entry; the blob SHA is derived from the path.
+          const filename = typeof entry === 'string' ? entry : entry.filename;
+          return { filename, status: 'modified', additions: 1, deletions: 0, sha: createHash('sha256').update(filename).digest('hex'), ...(typeof entry === 'object' ? entry : {}) };
+        });
       }
-      if (path.startsWith('/repos/o/r/pulls/7/reviews?')) return state.reviews;
+      // The REST shape always names the commit a review was given on and when; a fixture may still pass null.
+      if (path.startsWith('/repos/o/r/pulls/7/reviews?')) return state.reviews.map(review => ({ commit_id: state.pullRequest.head.sha, submitted_at: new Date(Date.now() - 3 * 86_400_000).toISOString(), body: '', ...review }));
       const checkRuns = path.match(/^\/repos\/o\/r\/commits\/([0-9a-f]{40})\/check-runs\?(.*)$/);
       if (checkRuns) {
         if (checkRuns[2].includes('check_name=')) return { check_runs: state.gateRuns.filter(run => run.head_sha === checkRuns[1]) };

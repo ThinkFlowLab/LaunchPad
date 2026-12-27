@@ -576,7 +576,7 @@ export async function githubWrite(context: WriteContext, args: unknown): Promise
       // The approval gate: an enforced policy that does not allow this head's merge refuses the platform's merge, whether
       // it would go through the merge queue or be a direct merge. Nothing is sent.
       const gate = await approvalGateMergeDecision({ store, repositoryId, prNumber: number, headSha: String(pr.head?.sha ?? ''), initiator: 'github_write', via: queue.state === 'enabled' ? 'enqueue' : 'merge' });
-      if (!gate.allowed) return await refuse('approval_gate_blocked', `Pull request #${number} is held back by the repository's approval policy: ${gate.detail} Nothing was sent.`, { approval_gate: gate.reason });
+      if (!gate.allowed) return await refuse('approval_gate_blocked', `Pull request #${number} is held back by the repository's approval policy: ${gate.detail} Nothing was sent.`, { approval_gate: gate.reason, ...(gate.detail_code ? { approval_gate_detail: gate.detail_code } : {}) });
     } else if (entry.move) {
       const reader = await client({ contents: 'read', issues: 'read', pull_requests: 'read' }, true);
       const branch = movedBranch(entry, path, input.body, reader.defaultBranch), policy = autoMergePolicy(store, repositoryId, await readPolicy(store, repositoryId) ?? {});
@@ -635,7 +635,7 @@ export async function githubWrite(context: WriteContext, args: unknown): Promise
     if (merging) {
       // Read again right before sending: the head's evaluation, like the policy, may have changed while the merge was prepared.
       const gate = await approvalGateMergeDecision({ store, repositoryId, prNumber: merging.number, headSha: String(merging.pr.head?.sha ?? ''), initiator: 'github_write', via: merging.queued ? 'enqueue' : 'merge' });
-      if (!gate.allowed) return await refuse('approval_gate_blocked', `Pull request #${merging.number} is held back by the repository's approval policy: ${gate.detail} Nothing was sent.`, { approval_gate: gate.reason });
+      if (!gate.allowed) return await refuse('approval_gate_blocked', `Pull request #${merging.number} is held back by the repository's approval policy: ${gate.detail} Nothing was sent.`, { approval_gate: gate.reason, ...(gate.detail_code ? { approval_gate_detail: gate.detail_code } : {}) });
     }
     if (merging && !merging.request) {
       const policy = autoMergePolicy(store, repositoryId, await readPolicy(store, repositoryId) ?? {});

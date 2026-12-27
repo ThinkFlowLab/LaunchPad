@@ -121,7 +121,8 @@ export async function readStickySnapshots(sql: Queryable, repositoryId: string, 
 
 /** Every decision stored for one head. */
 export async function readStickyDecisions(sql: Queryable, repositoryId: string, prNumber: number, headSha: string): Promise<StickyDecisionRow[]> {
-  const rows = await sql`SELECT * FROM approval_sticky_decisions
+  const rows = await sql`SELECT head_sha, reviewer, bound_sha, outcome, reason, login, increment_files, increment_lines, submitted_at,
+      expires_at, initiator, policy_revision, comment_posted FROM approval_sticky_decisions
     WHERE repository_id = ${repositoryId} AND pr_number = ${prNumber} AND head_sha = ${headSha}`;
   return rows.map(row => readDecision(row as Record<string, unknown>));
 }
@@ -194,12 +195,21 @@ export interface StickySweepCandidate {
   trigger_source: string;
 }
 
+/** How many pull requests of each kind the daily sweep takes at most. */
+export const STICKY_SWEEP_BATCH = 100;
+
 /**
- * The pull requests the daily sweep evaluates again: those with an approval that has expired since their head was
- * evaluated, and those whose head was last not evaluated because the second request could not be made. At most
- * `limit` of each kind, oldest first.
+ * The pull requests the daily sweep evaluates again, at most `limit` of each kind, with the trigger their latest
+ * evaluation was started by:
+ *
+ * - an approval that counted has expired since the head was evaluated;
+ * - the head was last not evaluated because the second request could not be made;
+ * - the policy was revised after the head was evaluated;
+ * - the head was evaluated before approvals' expiry times were kept with the evaluation.
+ *
+ * A head that is no longer its pull request's current one is skipped by the evaluation itself.
  */
-export async function stickySweepCandidates(sql: Queryable, nowIso: string, limit: number): Promise<StickySweepCandidate[]> {
+export async function stickySweepCandidates(sql: Queryable, nowIso: string, limit: number = STICKY_SWEEP_BATCH): Promise<StickySweepCandidate[]> {
   const expired = await sql<StickySweepCandidate[]>`
     SELECT DISTINCT ON (d.repository_id, d.pr_number) d.repository_id, d.pr_number, d.head_sha, e.trigger_source
     FROM approval_sticky_decisions d
@@ -212,9 +222,19 @@ export async function stickySweepCandidates(sql: Queryable, nowIso: string, limi
     SELECT repository_id, pr_number, head_sha, trigger_source FROM approval_gate_evaluations
     WHERE outcome = 'evaluation_failed' AND error_category = 'classifier_unavailable'
     ORDER BY evaluated_at LIMIT ${limit}`;
+  const revised = await sql<StickySweepCandidate[]>`
+    SELECT e.repository_id, e.pr_number, e.head_sha, e.trigger_source FROM approval_gate_evaluations e
+    JOIN approval_policy_heads p ON p.repository_id = e.repository_id
+    WHERE e.outcome IN ('satisfied', 'pending') AND e.policy_revision <> p.active_revision
+    ORDER BY e.evaluated_at LIMIT ${limit}`;
+  const unkept = await sql<StickySweepCandidate[]>`
+    SELECT e.repository_id, e.pr_number, e.head_sha, e.trigger_source FROM approval_gate_evaluations e
+    WHERE e.outcome IN ('satisfied', 'pending') AND e.error_category IS NULL
+      AND NOT EXISTS (SELECT 1 FROM approval_sticky_decisions d WHERE d.repository_id = e.repository_id AND e.head_sha = d.head_sha)
+    ORDER BY e.evaluated_at LIMIT ${limit}`;
   const seen = new Set<string>();
   const out: StickySweepCandidate[] = [];
-  for (const candidate of [...expired, ...unevaluated]) {
+  for (const candidate of [...expired, ...unevaluated, ...revised, ...unkept]) {
     const key = `${candidate.repository_id}:${candidate.pr_number}`;
     if (seen.has(key)) continue;
     seen.add(key);

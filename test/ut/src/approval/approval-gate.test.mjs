@@ -1,5 +1,6 @@
 import { createServer } from 'node:http';
 import { test } from 'node:test';
+import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { evaluateApproval, parseApprovalPolicy } from '../../../../dist/approval/index.js';
 import { postNamedCheckRun } from '../../../../dist/review/check-run.js';
@@ -331,9 +332,14 @@ function fakeGithub(options = {}) {
       if (path.startsWith('/repos/o/r/pulls/7/files?')) {
         // The REST shape: `per_page` items per page, the last page shorter.
         const page = Number(filesPage[1]);
-        return state.files.slice((page - 1) * 100, page * 100).map(filename => ({ filename, status: 'modified', additions: 1, deletions: 0 }));
+        return state.files.slice((page - 1) * 100, page * 100).map(entry => {
+          // A fixture names a file by path, or by its REST entry; the blob SHA is derived from the path.
+          const filename = typeof entry === 'string' ? entry : entry.filename;
+          return { filename, status: 'modified', additions: 1, deletions: 0, sha: createHash('sha256').update(filename).digest('hex'), ...(typeof entry === 'object' ? entry : {}) };
+        });
       }
-      if (path.startsWith('/repos/o/r/pulls/7/reviews?')) return state.reviews;
+      // The REST shape always names the commit a review was given on and when; a fixture may still pass null.
+      if (path.startsWith('/repos/o/r/pulls/7/reviews?')) return state.reviews.map(review => ({ commit_id: state.pullRequest.head.sha, submitted_at: new Date(Date.now() - 3 * 86_400_000).toISOString(), body: '', ...review }));
       const permission = path.match(/^\/repos\/o\/r\/collaborators\/([^/]+)\/permission$/);
       if (permission) {
         // Asked only for a reviewer the collaborator cache does not list at all.
@@ -366,9 +372,18 @@ function fakeGithub(options = {}) {
 function fakeStore(options = {}) {
   const writes = [];
   const actionWrites = [];
+  const stickyWrites = [];
   const policy = options.policy === undefined ? policyDocument(options.policyOverrides) : options.policy;
   const sql = async (strings, ...values) => {
     const text = strings.join('?');
+    if (/^(INSERT INTO approval_(head_snapshots|sticky_decisions)|DELETE FROM approval_(head_snapshots|sticky_decisions)|UPDATE approval_sticky_decisions)/.test(text.trimStart())) {
+      stickyWrites.push({ text: text.trimStart().slice(0, 40), values });
+      return [];
+    }
+    if (text.includes('FROM approval_head_snapshots')) return options.snapshots ?? [];
+    if (text.includes('FROM approval_sticky_decisions')) return options.decisions ?? [];
+    // What the bound commits of carried approvals required, as the stickiness rules read it.
+    if (text.includes('FROM approval_gate_evaluations') && text.includes('ANY(')) return options.boundEvaluations ?? [];
     if (text.includes('INSERT INTO approval_gate_evaluations')) {
       writes.push(values);
       return [];
@@ -390,7 +405,8 @@ function fakeStore(options = {}) {
     if (text.includes('github_repository_collaborators')) return values.some(value => String(value) === '111') ? [{ '?column?': 1 }] : [];
     throw new Error(`unexpected query ${text.slice(0, 60)}`);
   };
-  return { pg: { sql }, writes, actionWrites };
+  const transaction = async fn => fn(sql);
+  return { pg: { sql, transaction }, writes, actionWrites, stickyWrites };
 }
 
 const rowValue = (writes, name) => {
