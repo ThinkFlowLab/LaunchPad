@@ -7,6 +7,7 @@ import type { Store } from '../../storage/database.js';
 import type { readRepository } from '../../tasks/repo/reads.js';
 import type { ApprovalMode } from '../types.js';
 import { readApprovalPolicy } from '../storage.js';
+import { activeBreakGlassWindow, endedBreakGlassReliance, recordBreakGlassHead } from './break-glass.js';
 import { recordApprovalGateAction } from './storage.js';
 import { stickyApprovalExpired } from './sticky-storage.js';
 import type { GateLog } from './service.js';
@@ -21,10 +22,11 @@ import type { GateActionInitiator, GateOutcome } from './types.js';
 /**
  * `evaluation_stale`: the head's latest evaluation allows the merge but no longer speaks for the head. `detail_code`
  * says why: `policy_changed`, the policy was revised after the evaluation; `approval_expired`, an approval the
- * evaluation counted has run out of time since.
+ * evaluation counted has run out of time since; `break_glass_ended`, the evaluation rested on a break-glass window
+ * that is over.
  */
 export type GateMergeRefusalReason = 'policy_unreadable' | 'evaluation_unreadable' | 'not_evaluated' | 'blocked' | 'evaluation_failed' | 'evaluation_stale' | 'auto_enqueue_not_allowed';
-export type GateStaleDetail = 'policy_changed' | 'approval_expired';
+export type GateStaleDetail = 'policy_changed' | 'approval_expired' | 'break_glass_ended';
 
 export type GateMergeDecision = { allowed: true } | { allowed: false; reason: GateMergeRefusalReason; detail: string; detail_code?: GateStaleDetail };
 
@@ -62,6 +64,9 @@ interface EvaluationHead {
  * - A satisfied evaluation speaks for the head only while what it was made with still stands: it is refused as
  *   `evaluation_stale` when the policy was revised after it, or when an approval it counted has expired since. The
  *   head is then evaluated again by its next pull request event or by the daily sweep.
+ * - A break-glass window open for the pull request lets a merge through that the evaluation under it allows, and
+ *   records it with the window; it never lets an automatic enqueue through. An evaluation that rested on a window is
+ *   refused as `evaluation_stale` once the window is over.
  * - The automatic path additionally needs the evaluation to allow an automatic enqueue.
  * - A policy or an evaluation that cannot be read refuses as well: nothing is let through on an unknown mode.
  *
@@ -69,7 +74,7 @@ interface EvaluationHead {
  */
 export async function approvalGateMergeDecision(options: GateMergeDecisionOptions): Promise<GateMergeDecision> {
   const { store, repositoryId, prNumber, headSha, initiator, via, automatic } = options;
-  const refuse = async (reason: GateMergeRefusalReason, detail: string, evaluation: EvaluationHead | null, detailCode?: GateStaleDetail): Promise<GateMergeDecision> => {
+  const refuse = async (reason: GateMergeRefusalReason, detail: string, evaluation: EvaluationHead | null, detailCode?: GateStaleDetail, extra: Record<string, string | number> = {}): Promise<GateMergeDecision> => {
     if (/^[0-9a-f]{40}$/.test(headSha)) {
       try {
         await recordApprovalGateAction(store.pg.sql, repositoryId, {
@@ -80,7 +85,7 @@ export async function approvalGateMergeDecision(options: GateMergeDecisionOption
           outcome: 'refused',
           initiator,
           check_run_id: null,
-          detail: { reason, policy_revision: evaluation ? evaluation.policy_revision : null, mode: evaluation?.mode ?? null, evaluation_outcome: evaluation?.outcome ?? null, ...(detailCode ? { stale_detail: detailCode } : {}) },
+          detail: { reason, policy_revision: evaluation ? evaluation.policy_revision : null, mode: evaluation?.mode ?? null, evaluation_outcome: evaluation?.outcome ?? null, ...(detailCode ? { stale_detail: detailCode } : {}), ...extra },
         });
       } catch {
         // The refusal stands without its audit row; the caller reports it either way.
@@ -112,20 +117,43 @@ export async function approvalGateMergeDecision(options: GateMergeDecisionOption
       ? refuse('evaluation_failed', `its latest evaluation (policy r${evaluation.policy_revision}) failed, so the policy cannot allow it.`, evaluation)
       : refuse('blocked', `its latest evaluation (policy r${evaluation.policy_revision}) is still waiting for ${evaluation.missing_approvals} human approval${evaluation.missing_approvals === 1 ? '' : 's'}.`, evaluation);
   }
-  const stale = await staleEvaluation(store, repositoryId, prNumber, headSha, evaluation, policyRevision, new Date(options.now?.() ?? Date.now()).toISOString());
+  const nowIso = new Date(options.now?.() ?? Date.now()).toISOString();
+  const stale = await staleEvaluation(store, repositoryId, prNumber, headSha, evaluation, policyRevision, nowIso);
   if (stale === 'unreadable') return refuse('evaluation_unreadable', "the approvals of the head's evaluation could not be checked for expiry.", evaluation);
-  if (stale) return refuse('evaluation_stale', stale.message, evaluation, stale.code);
+  if (stale) return refuse('evaluation_stale', stale.message, evaluation, stale.code, stale.window_number ? { break_glass_window: stale.window_number } : {});
+  // A break-glass window lets a merge through that a person asked for, never an automatic enqueue. Windows that cannot
+  // be read refuse: nothing is let through on an unknown window.
+  let breakGlass: { window_number: number } | null;
+  try {
+    breakGlass = await activeBreakGlassWindow(store.pg.sql, repositoryId, prNumber, nowIso);
+  } catch {
+    return refuse('evaluation_unreadable', "the pull request's break-glass windows could not be read.", evaluation);
+  }
+  const windowDetail = breakGlass ? { break_glass_window: breakGlass.window_number } : {};
   if (automatic && !evaluation.would_auto_enqueue) {
-    return refuse('auto_enqueue_not_allowed', `its latest evaluation (policy r${evaluation.policy_revision}) allows the merge but not an automatic enqueue.`, evaluation);
+    return refuse('auto_enqueue_not_allowed', `its latest evaluation (policy r${evaluation.policy_revision}) allows the merge but not an automatic enqueue.`, evaluation, undefined, windowDetail);
+  }
+  if (automatic && breakGlass) {
+    return refuse('auto_enqueue_not_allowed', `break-glass window #${breakGlass.window_number} of this pull request is open: it lets through a merge a person asks for, never an automatic enqueue.`, evaluation, undefined, windowDetail);
+  }
+  if (breakGlass) {
+    // The merge or the enqueue is recorded with the window that let it through. One that cannot be recorded is not
+    // sent: every merge under a window stays on record.
+    try {
+      await recordBreakGlassHead(store.pg.sql, { repositoryId, prNumber, windowNumber: breakGlass.window_number, headSha, purpose: via, initiator });
+    } catch {
+      return refuse('evaluation_unreadable', "the merge could not be recorded with the pull request's break-glass window.", evaluation, undefined, windowDetail);
+    }
   }
   return { allowed: true };
 }
 
 /**
  * Why a satisfied evaluation no longer speaks for its head, or null while it does. The policy it names must still be
- * the active one, and none of the approvals it counted may have expired. The approvals' expiry times are the ones the
- * evaluation stored with its decisions; a head evaluated before they were kept has none, and is then not refused here
- * (the daily sweep evaluates such a head again). Decisions that cannot be read refuse as an unreadable evaluation.
+ * the active one, the evaluation must not rest on a break-glass window that is over, and none of the approvals it
+ * counted may have expired. The approvals' expiry times are the ones the evaluation stored with its decisions; a head
+ * evaluated before they were kept has none, and is then not refused here (the daily sweep evaluates such a head again).
+ * Tables that cannot be read refuse as an unreadable evaluation.
  */
 async function staleEvaluation(
   store: Pick<Store, 'pg'>,
@@ -135,9 +163,23 @@ async function staleEvaluation(
   evaluation: EvaluationHead,
   activeRevision: number | null,
   nowIso: string,
-): Promise<{ code: GateStaleDetail; message: string } | 'unreadable' | null> {
+): Promise<{ code: GateStaleDetail; message: string; window_number?: number } | 'unreadable' | null> {
   if (activeRevision !== null && activeRevision !== evaluation.policy_revision) {
     return { code: 'policy_changed', message: `its latest evaluation (policy r${evaluation.policy_revision}) was made before the policy was revised (now r${activeRevision}); wait for the launchpad/approval-gate check to evaluate the head again.` };
+  }
+  // An evaluation that rested on a break-glass window says so for as long as it is the head's latest evaluation.
+  let endedWindow: { window_number: number } | null;
+  try {
+    endedWindow = await endedBreakGlassReliance(store.pg.sql, repositoryId, prNumber, headSha, nowIso);
+  } catch {
+    return 'unreadable';
+  }
+  if (endedWindow) {
+    return {
+      code: 'break_glass_ended',
+      window_number: endedWindow.window_number,
+      message: `its latest evaluation (policy r${evaluation.policy_revision}) rested on break-glass window #${endedWindow.window_number} of this pull request, which is over; wait for the launchpad/approval-gate check to evaluate the head again, or ask for the approvals the policy requires.`,
+    };
   }
   let expired: boolean;
   try {
