@@ -20,6 +20,7 @@ import { blobValue, taskInput } from '../../../../dist/storage/payloads.js';
 import { setGrant } from '../../../../dist/tasks/grants.js';
 import { handleHumanReviewDismissal, readPrHumanWaivers } from '../../../../dist/review/human-override.js';
 import { buildTrustedParticipantsContext, compactTrustedParticipantsPrompt } from '../../../../dist/review/trusted-participants.js';
+import { continueFinishedReview } from '../../../../dist/review/continuation.js';
 
 const HEAD_A = 'a'.repeat(40);
 const HEAD_B = 'b'.repeat(40);
@@ -852,4 +853,186 @@ test('human Dismiss review localizes residual dismissal for Chinese PRs and reso
   assert.equal(waivers.length, 1);
   assert.equal(waivers[0].head_sha, HEAD_B);
   assert.equal(waivers[0].waived_findings.some(item => item.comment_id === 709), true);
+});
+
+test('PR review Round 2 prepare and boundary refresh overwrite bot_inline_comments.json with [] once all bot inline threads close', async t => {
+  const treeSha = 'c'.repeat(40);
+  const headTreeSha = 'e'.repeat(40);
+  let threadResolved = false;
+  let triggerBoundaryOnce = false;
+  let boundarySent = false;
+  const capturedContext = {};
+  const capturedConfigs = [];
+
+  const server = createServer(async (req, res) => {
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    const url = new URL(req.url, 'http://fixture');
+    const path = decodeURIComponent(url.pathname);
+    const send = (value, status = 200) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(value));
+    };
+    const repo = '/repos/fixture/project-101';
+    if (path === '/app') return send({ id: 123, slug: 'fixture-app' });
+    if (path === `${repo}/installation`) {
+      return send({ id: 55, account: { id: 10 }, permissions: { contents: 'read', issues: 'write', pull_requests: 'write', checks: 'write', metadata: 'read' } });
+    }
+    if (path === '/app/installations/55/access_tokens') {
+      return send({ token: 'ghs_fixture', expires_at: new Date(Date.now() + 3600_000).toISOString(), permissions: { contents: 'read', issues: 'write', pull_requests: 'write', checks: 'write' } }, 201);
+    }
+    if (path === '/users/fixture-app[bot]') return send({ id: 999, login: 'fixture-app[bot]' });
+    if (path === '/repositories/101') return send({ id: 101, owner: { id: 10 }, full_name: 'fixture/project-101', default_branch: 'main' });
+    if (path === `${repo}/pulls/7`) {
+      return send({
+        id: 7007, number: 7, state: 'open', draft: false, title: 'Auth change', body: 'Test PR',
+        user: { id: 800, login: 'contributor' },
+        head: { sha: HEAD_A, ref: 'feat/auth', repo: { id: 101 } },
+        base: { sha: BASE_SHA, ref: 'main', repo: { id: 101 } },
+        labels: [],
+      });
+    }
+    if (path === `${repo}/git/ref/heads/main`) return send({ object: { sha: BASE_SHA } });
+    if (path === `${repo}/git/commits/${BASE_SHA}`) return send({ sha: BASE_SHA, tree: { sha: treeSha } });
+    if (path === `${repo}/git/commits/${HEAD_A}`) return send({ sha: HEAD_A, tree: { sha: headTreeSha } });
+    if (path === `${repo}/git/trees/${treeSha}`) return send({ sha: treeSha, tree: [], truncated: false });
+    if (path === `${repo}/git/trees/${headTreeSha}`) return send({ sha: headTreeSha, tree: [], truncated: false });
+    if (path === `${repo}/pulls/7/files`) return send([{ filename: 'src/auth/login.ts', status: 'modified', patch: '@@ -1 +1 @@\n-old\n+new' }]);
+    if (path === `${repo}/pulls/7/reviews`) return send(req.method === 'POST' ? { id: 1, user: { id: 999 } } : []);
+    if (path === `${repo}/pulls/7/reviews/1/comments`) return send([]);
+    if (path === `${repo}/pulls/7/comments`) {
+      return send([{
+        id: 7001,
+        in_reply_to_id: null,
+        user: { id: 999, login: 'fixture-app[bot]', type: 'Bot' },
+        path: 'src/auth/login.ts',
+        line: 1,
+        side: 'RIGHT',
+        body: 'Validate token expiry.\n\n<!-- dept-bot-finding:F1 -->\n<!-- dept-bot-meta:%7B%22title%22%3A%22Validate%20token%20expiry%22%2C%22severity%22%3A%22medium%22%7D -->',
+      }]);
+    }
+    if (path === '/graphql' && req.method === 'POST') {
+      return send({
+        data: {
+          repository: {
+            pullRequest: {
+              reviewThreads: {
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: [{
+                  id: 'PRRT_7001',
+                  isResolved: threadResolved,
+                  isOutdated: false,
+                  comments: { nodes: [{ databaseId: 7001 }] },
+                }],
+              },
+            },
+          },
+        },
+      });
+    }
+    if (path === `${repo}/issues/7/comments`) return send(req.method === 'POST' ? { id: 2, user: { id: 999 }, html_url: 'https://github.invalid/c/2' } : [], req.method === 'POST' ? 201 : 200);
+    if (path === `${repo}/issues/comments/2` && req.method === 'PATCH') return send({ id: 2, user: { id: 999 }, html_url: 'https://github.invalid/c/2' });
+    if (path === `${repo}/labels` || path === `${repo}/issues/7/labels`) return send([]);
+    if (path === `${repo}/commits/${HEAD_A}/check-runs`) return send({ total_count: 0, check_runs: [] });
+    if (path === `${repo}/check-runs` && req.method === 'POST') return send({ id: 900, ...JSON.parse(raw) }, 201);
+    if (/^\/repos\/fixture\/project-101\/check-runs\/\d+$/.test(path)) return send({ id: 900, status: 'in_progress', external_id: `launchpad/code-review:${HEAD_A}`, ...(raw ? JSON.parse(raw) : {}) });
+    if (path === '/installation/token' && req.method === 'DELETE') { res.writeHead(204); return res.end(); }
+    return send({ message: 'Not Found' }, 404);
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections?.(); }));
+
+  const manager = {
+    call: async (_method, path, body) => {
+      if (path.endsWith('/parallel')) return { parallel: body.tasks };
+      if (!path.endsWith('/execute')) return { repository_id: '101', state: 'ready', generation: 1, desired: 'ready', revision: 1, computer: {} };
+      const type = body.request.type;
+      if (type === 'workspace_agent_runtime') return { ok: true, result: { ...piRuntime } };
+      if (type === 'workspace_snapshot') return { ok: true, result: { tree_sha: body.request.tree_sha } };
+      if (type === 'workspace_finalize') return { ok: true, result: { tree_sha: 'e'.repeat(40), local_sha: HEAD_A, files: [] } };
+      if (type === 'workspace_context') {
+        const ctxPath = String(body.request.path || '');
+        const chunk = Buffer.from(String(body.request.base64 || ''), 'base64').toString('utf8');
+        capturedContext[ctxPath] = body.request.offset ? (capturedContext[ctxPath] || '') + chunk : chunk;
+        return { ok: true, result: { written: true } };
+      }
+      if (type === 'workspace_agent_config') {
+        capturedConfigs.push(JSON.parse(Buffer.from(body.request.base64, 'base64').toString('utf8')));
+        return { ok: true, result: { written: true } };
+      }
+      if (type === 'workspace_agent_start') return { ok: true, result: { started: true } };
+      if (type === 'workspace_agent_gateway') return { ok: true, result: { written: true } };
+      if (type === 'workspace_agent_boundary') return { ok: true, result: { written: true } };
+      if (type === 'workspace_agent_poll') {
+        if (triggerBoundaryOnce && !boundarySent) {
+          boundarySent = true;
+          threadResolved = true;
+          return { ok: true, result: { state: 'running', boundary: { id: 'b'.repeat(48), stage: 'start' } } };
+        }
+        return { ok: true, result: { state: 'completed', result: { submitted: true, submission_name: 'post_review', submission: { summary: 'Looks good.', findings: [] } } } };
+      }
+      return { ok: true, result: {} };
+    },
+  };
+
+  let engine;
+  const h = await harness(t, manager, store => ({
+    engine: engine = new TaskEngine(store, manager, 'http://127.0.0.1:' + server.address().port, undefined, acceptanceFixture),
+  }));
+  t.after(() => engine.close());
+  const { admin } = await setup(h);
+  const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const a = await account(admin, { type: 'github_app', app_id: '123', private_key: privateKey, token: undefined });
+  await repository(admin, a.id, '101');
+  const model = (await admin('/api/models', 'POST', { repository_id: '101', api_url: 'https://model.invalid/v1', api_key: 'fixture-model-key', model_name: 'fixture' })).value.model;
+  await admin('/api/repositories/101/policy', 'PATCH', { review_enabled: true, model_id: model.id });
+
+  const taskId = 'review-pr-inline-clear-7';
+  await seed(
+    h.store,
+    "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,head_sha,input) VALUES(?,'101','task.request','queued','Review PR #7',7,?,?)",
+    taskId, HEAD_A, JSON.stringify({ generic: true, intent: 'review', target: { type: 'pr', number: 7, ref: HEAD_A }, request: 'Review PR #7' }),
+  );
+  await setGrant(h.store, copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', taskId), ['review'], 'fixture', null);
+
+  // Round 1: thread 7001 is open -> bot_inline_comments.json and prompt.bot_inline_comments include comment_id 7001.
+  await engine.tick();
+  await engine.active.get(taskId);
+  const round1 = copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', taskId);
+  assert.equal(round1.status, 'succeeded', round1.error_code);
+  const input1 = taskInput(h.store, round1.input);
+  assert.deepEqual(JSON.parse(capturedContext['bot_inline_comments.json']).map(c => c.comment_id), [7001]);
+  assert.deepEqual(JSON.parse(blobValue(h.store, input1.context_files)['bot_inline_comments.json']).map(c => c.comment_id), [7001]);
+  assert.deepEqual(JSON.parse(capturedConfigs.at(-1).prompt).bot_inline_comments.map(c => c.comment_id), [7001]);
+
+  // Round 2: thread 7001 is resolved -> prepare overwrites bot_inline_comments.json with [] and clears input.bot_inline_comments.
+  threadResolved = true;
+  await seed(h.store, "INSERT INTO review_updates(task_id,event_key,data) VALUES(?,'r2-resolved',?)", taskId, JSON.stringify({ reason: 'comment', actor: 'contributor' }));
+  assert.equal(await continueFinishedReview(h.store, taskId), true);
+  await engine.tick();
+  await engine.active.get(taskId);
+  const round2 = copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', taskId);
+  assert.equal(round2.status, 'succeeded', round2.error_code);
+  const input2 = taskInput(h.store, round2.input);
+  assert.deepEqual(JSON.parse(capturedContext['bot_inline_comments.json']), [], 'Round 2 workspace bot_inline_comments.json must be overwritten with []');
+  assert.deepEqual(JSON.parse(blobValue(h.store, input2.context_files)['bot_inline_comments.json']), [], 'Round 2 persisted context_files must overwrite stale bot_inline_comments.json with []');
+  assert.equal(input2.bot_inline_comments, undefined);
+  assert.equal(JSON.parse(capturedConfigs.at(-1).prompt).bot_inline_comments, undefined);
+
+  // Round 3: thread 7001 is open at prepare, then closes before boundary('start') -> boundary refresh overwrites both disk and persisted context_files with [].
+  threadResolved = false;
+  triggerBoundaryOnce = true;
+  boundarySent = false;
+  await seed(h.store, "INSERT INTO review_updates(task_id,event_key,data) VALUES(?,'r3-boundary',?)", taskId, JSON.stringify({ reason: 'comment', actor: 'contributor' }));
+  assert.equal(await continueFinishedReview(h.store, taskId), true);
+  await engine.tick();
+  await engine.active.get(taskId);
+  const round3 = copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', taskId);
+  assert.equal(round3.status, 'succeeded', round3.error_code);
+  const input3 = taskInput(h.store, round3.input);
+  assert.equal(boundarySent, true, 'boundary refresh must have executed');
+  assert.deepEqual(JSON.parse(capturedContext['bot_inline_comments.json']), [], 'boundary refresh must overwrite workspace bot_inline_comments.json with []');
+  assert.deepEqual(JSON.parse(blobValue(h.store, input3.context_files)['bot_inline_comments.json']), [], 'boundary refresh must overwrite persisted context_files bot_inline_comments.json with []');
+  assert.equal(input3.bot_inline_comments, undefined);
 });

@@ -722,16 +722,17 @@ export async function runRequest(
                     githubUrl,
                   }).catch(() => undefined))
             : undefined;
-          await workspace.context({
+          const boundaryContextFiles: Record<string, string> = {
             'object.json': JSON.stringify(object, null, 2),
             'comments.json': JSON.stringify(comments, null, 2),
             ...(isPr ? {
               'reviews.json': JSON.stringify(reviews, null, 2),
               'review_comments.json': JSON.stringify(reviewComments, null, 2),
-              ...(boundaryBotInlineComments.length ? { 'bot_inline_comments.json': JSON.stringify(boundaryBotInlineComments, null, 2) } : {}),
+              'bot_inline_comments.json': JSON.stringify(boundaryBotInlineComments, null, 2),
               ...(boundaryTrusted ? { 'trusted_participants.json': JSON.stringify(boundaryTrusted, null, 2) } : {}),
             } : {}),
-          });
+          };
+          await workspace.context(boundaryContextFiles);
           await records.atomic(async () => {
             const live = (await readTask(store, String(task.id), true))!;
             const latest = taskInput(store, live.input);
@@ -739,6 +740,7 @@ export async function runRequest(
               object,
               object_hash: sha(JSON.stringify([object.title, object.body])),
               ...(boundaryTrusted ? { trusted_participants: boundaryTrusted } : {}),
+              ...(isPr ? { context_files: mergeTargetContextFiles(store, latest, boundaryContextFiles) } : {}),
             });
             if (isPr) {
               if (boundaryBotInlineComments.length) input.bot_inline_comments = boundaryBotInlineComments;
@@ -1023,8 +1025,8 @@ export async function runRequest(
                 redact: text => redactor.text(text),
               })
             : [];
+          targetContextFiles['bot_inline_comments.json'] = JSON.stringify(openBotInlineComments, null, 2);
           if (openBotInlineComments.length) {
-            targetContextFiles['bot_inline_comments.json'] = JSON.stringify(openBotInlineComments, null, 2);
             input.bot_inline_comments = openBotInlineComments;
           } else {
             delete input.bot_inline_comments;
