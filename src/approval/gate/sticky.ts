@@ -121,6 +121,25 @@ export async function decideGateStickiness(input: {
       const matched = Array.isArray(row.matched_risk_types) ? row.matched_risk_types.map((type: { id?: unknown }) => String(type?.id ?? '')) : [];
       boundRequirements.set(String(row.head_sha), { required_approvals: Number(row.required_approvals) || 0, matched_risk_type_ids: matched });
     }
+    // A head evaluated under a break-glass window asked for fewer approvals than it would have without one, and kept
+    // what it would have asked for (`break-glass.ts`). An approval given under the window is compared with that, as it
+    // would have been without the window. A pull request that never had a window reads nothing more, and a table that
+    // cannot be read leaves the requirement as the evaluation recorded it.
+    const windowed = await store.pg.sql`SELECT 1 FROM approval_break_glass_windows WHERE repository_id = ${repositoryId} AND pr_number = ${prNumber} LIMIT 1`
+      .then(rows => rows.length > 0, () => false);
+    if (windowed) {
+      try {
+        const strict = await store.pg.sql`SELECT head_sha, strict_required_approvals, strict_matched_risk_types FROM approval_break_glass_heads
+          WHERE repository_id = ${repositoryId} AND pr_number = ${prNumber} AND head_sha = ANY(${boundShas}::text[]) AND purpose = 'evaluation'`;
+        for (const row of strict as unknown as { head_sha: string; strict_required_approvals: number | null; strict_matched_risk_types: unknown }[]) {
+          if (row.strict_required_approvals === null || row.strict_required_approvals === undefined) continue;
+          const matched = Array.isArray(row.strict_matched_risk_types) ? row.strict_matched_risk_types.map((id: unknown) => String(id ?? '')) : [];
+          boundRequirements.set(String(row.head_sha), { required_approvals: Number(row.strict_required_approvals), matched_risk_type_ids: matched });
+        }
+      } catch {
+        // The requirement the evaluation recorded stays: a lower one only invalidates a carried approval.
+      }
+    }
   }
 
   const decided = decideApprovalStickiness({

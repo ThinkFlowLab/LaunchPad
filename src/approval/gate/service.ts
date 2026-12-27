@@ -16,7 +16,7 @@ import { decideGateStickiness } from './sticky.js';
 import { markStickyCommentPosted, unmarkSweepClosedPr, writeStickyState } from './sticky-storage.js';
 import { classifierFailureCategory, createProjectClassifier, GateClassifierUnavailable, type GateClassifierCall, type GateClassifierCallOptions } from './model.js';
 import { approvalGateHeadEvaluated, autoEnqueueAfterEvaluation } from './enqueue.js';
-import { buildGateCheckView, buildGateFailureView, gateConclusion, gateOutcome } from './render.js';
+import { BREAK_GLASS_ENDED_LABEL, buildGateCheckView, buildGateFailureView, gateConclusion, gateOutcome } from './render.js';
 import { gateSignalViews, satisfiedGateSignals } from './signals.js';
 import { recordApprovalGateAction, upsertApprovalGateEvaluation } from './storage.js';
 import {
@@ -382,6 +382,8 @@ async function runEvaluation(options: EvaluateApprovalGateOptions, context: Eval
     check_run_id: checkRunId,
   });
   // An enforced policy tells the pull request which approvals stopped to count; the comment is posted once per head.
+  // When the head's last evaluation rested on a break-glass window that is over, and the head now waits for approvals
+  // again, the same comment says so by its reason label alone.
   if (!queueSha && policyDocument.mode === 'enforced') {
     await announceInvalidation({
       github,
@@ -392,6 +394,7 @@ async function runEvaluation(options: EvaluateApprovalGateOptions, context: Eval
       decisions: sticky.decisions,
       posted: sticky.comment_posted,
       markPosted: () => markStickyCommentPosted(store.pg.sql, repositoryId, pullRequest.number, headSha),
+      reasons: endedBreakGlass && evaluation.block_merge ? [BREAK_GLASS_ENDED_LABEL] : [],
     });
   }
   // The one automatic action of the gate: a merge nobody has to request, once the policy and the project both allow it.
