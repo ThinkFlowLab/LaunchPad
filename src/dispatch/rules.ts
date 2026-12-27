@@ -1,6 +1,7 @@
 import type { Row, Store } from '../storage/database.js';
 import { fail, type Json } from '../core/security.js';
-import { continuationMatchesRequiredWrites, isObjectContinuation, type Decision, type DispatchContext } from './store.js';
+import { findRuleContinuation } from './continuation-matching.js';
+import type { Decision, DispatchContext } from './store.js';
 
 /**
  * Standing rules (#815, #1122). Routine events need no model call: the Manager (or a person in 角色 → Manager) registers
@@ -175,11 +176,7 @@ export async function ruleDecision(
       // Edited comments/reviews (`trigger.edited === true`) go to the Object Manager so typo/formatting edits can be
       // ignored per docs/prompts/manager-dispatch.md instead of unconditionally queueing another review round.
       if (active && (context.facts as any)?.trigger?.edited === true) return null;
-      const target = context.continuations.find(
-        task => isObjectContinuation(task)
-          && (!active || !['succeeded', 'completed', 'pr_opened'].includes(task.status))
-          && continuationMatchesRequiredWrites(task, requiredWrites),
-      );
+      const target = findRuleContinuation(context.continuations, requiredWrites, active);
       return target ? decided({ decision: 'continue', option_ids: [target.id] }) : null;
     };
     const decision = rule.action === 'ignore' ? decided({ decision: 'ignore', option_ids: [] }) : rule.action === 'create' ? await create()

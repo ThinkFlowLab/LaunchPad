@@ -38,6 +38,7 @@ import {
   resolveHandedOffSubscriptions,
 } from '../tasks/event-subscriptions.js';
 import { assertManagedTask, assertTaskCaller, createManagedTask, eventTaskCaller } from '../tasks/management.js';
+import { continuationMatchesRequiredWrites, type ContinueOption } from './continuation-matching.js';
 import { ownIssue, recordBasis, type Basis } from './basis.js';
 import { scheduledCheckCriteria } from '../tasks/schedule-write.js';
 import { actionsDevelopmentAllowed } from '../actions/safety.js';
@@ -53,6 +54,7 @@ import {
 } from './threads.js';
 import type { Queryable } from '../db/database.js';
 
+export { continuationMatchesRequiredWrites, isObjectContinuation, type ContinueOption } from './continuation-matching.js';
 export {
   botPullRequestsOfIssue,
   readDispatchThread,
@@ -119,42 +121,6 @@ export interface EventInput {
   delivery?: string | null;
   options: CreateOption[];
   merge?: { key: string; data: Json; trigger: Json; head?: string | null; kinds: string[] } | null;
-}
-
-export interface ContinueOption {
-  id: string;
-  task_id: string;
-  kind: string;
-  status: string;
-  summary: string;
-  created_at: string;
-  match: 'object';
-  writes?: string[];
-  object_type?: string | null;
-  object_number?: number | null;
-}
-
-/** True for tasks bound to the event's own object (or linked root Issue / bot PR). */
-export const isObjectContinuation = (option: Pick<ContinueOption, 'match'>): boolean => option.match === 'object';
-
-/**
- * True when a continuation candidate holds every GitHub write capability required by a rule (for example,
- * `pull-request-push` requires `['review']`, so a `report` task without `'review'` is skipped instead of
- * swallowing the new commit).
- */
-export function continuationMatchesRequiredWrites(
-  option: Pick<ContinueOption, 'kind' | 'writes'>,
-  requiredWrites: readonly string[] | null | undefined,
-): boolean {
-  const needed = (requiredWrites ?? []).filter((w): w is string => typeof w === 'string' && w.length > 0);
-  if (!needed.length) return true;
-  if (Array.isArray(option.writes)) {
-    return needed.every(w => option.writes!.includes(w));
-  }
-  const inferred = new Set<string>();
-  if (option.kind === 'review.pr' || option.kind === 'review.issue') inferred.add('review');
-  if (option.kind === 'development.pr' || option.kind === 'development.issue' || option.kind === 'task.development') inferred.add('pull_request');
-  return needed.every(w => inferred.has(w));
 }
 
 export interface Decision {

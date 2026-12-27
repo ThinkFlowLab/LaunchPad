@@ -27,7 +27,8 @@ import {
   type AutomationScriptHostResponse,
   type CanonicalEventEnvelope,
 } from '../events/index.js';
-import { continuationMatchesRequiredWrites, isObjectContinuation, type Decision, type DispatchContext } from '../dispatch/store.js';
+import { findRuleContinuation } from '../dispatch/continuation-matching.js';
+import type { Decision, DispatchContext } from '../dispatch/store.js';
 import { createAutomationScriptHostHandlers } from './script-host.js';
 import { recordAutomationScriptRevision } from './script-assist.js';
 import {
@@ -1213,11 +1214,7 @@ export async function evaluateUnifiedDispatchRules(
     };
     const continued = (active: boolean) => {
       if (active && (facts as any)?.trigger?.edited === true) return null;
-      const target = context.continuations.find(task =>
-        isObjectContinuation(task)
-        && (!active || !['succeeded', 'completed', 'pr_opened'].includes(task.status))
-        && continuationMatchesRequiredWrites(task, requiredWrites),
-      );
+      const target = findRuleContinuation(context.continuations, requiredWrites, active);
       return target ? decided({ decision: 'continue', option_ids: [target.id] }) : null;
     };
 
