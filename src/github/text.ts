@@ -56,7 +56,7 @@ export function promptedBy(reason: unknown): Prompted {
 }
 const words = {
   zh: { review: (n: number, at: string, sha: string) => `第 ${n} 次检视，更新于 ${at}，检视提交 ${sha}`, reply: (actor: string, url: string, what: Prompted) => what === 'label' ? `；回应 @${actor} 加的标签` : `；回应 @${actor} 的${link({ comment: '评论', edit: '修改', review: '检视', review_comment: '行内评论' }[what], url)}`,
-    alert: (n: number, items: string) => `需要人工处理 ${n} 项：${items}。`, inline: '行内意见', mark: '需要人工处理',
+    alert: (n: number, items: string) => `需要人工处理 ${n} 项：${items}。`, inline: '行内意见', mark: '需要人工处理', nonBlockingMark: '非阻塞建议', nonBlocking: '非阻塞建议',
     resolved: (n: number, items: string) => `已关闭 ${n} 条后续提交已修复的行内意见：${items}。`, open: (n: number, items: string) => `之前的行内意见仍未解决 ${n} 条：${items}。`, join: '；', list: '、',
     pending: (n: number) => `待处理问题（${n}）`, resolvedGroup: (n: number) => `自上次检视后已解决（${n}）`, skipped: (n: number) => `未检视文件（${n}）`,
     walkthrough: (n: number) => `改动导读（${n} 层）`, impact: '影响面',
@@ -84,7 +84,7 @@ const words = {
       human_override: '人工已撤销阻断评审，同步清理其余历史阻断评审。',
     } },
   en: { review: (n: number, at: string, sha: string) => `Review ${n}, updated ${at}, reviewed commit ${sha}`, reply: (actor: string, url: string, what: Prompted) => what === 'label' ? `; responding to the label @${actor} added` : `; responding to @${actor}'s ${link({ comment: 'comment', edit: 'edit', review: 'review', review_comment: 'inline comment' }[what], url)}`,
-    alert: (n: number, items: string) => `Needs a person (${n}): ${items}.`, inline: 'inline comment', mark: 'Needs a person',
+    alert: (n: number, items: string) => `Needs a person (${n}): ${items}.`, inline: 'inline comment', mark: 'Needs a person', nonBlockingMark: 'Non-blocking', nonBlocking: 'non-blocking',
     resolved: (n: number, items: string) => `Resolved ${n} inline comment(s) fixed by later commits: ${items}.`, open: (n: number, items: string) => `Still open from earlier reviews (${n}): ${items}.`, join: '; ', list: ', ',
     pending: (n: number) => `Pending issues (${n})`, resolvedGroup: (n: number) => `Resolved since last review (${n})`, skipped: (n: number) => `Unreviewed files (${n})`,
     walkthrough: (n: number) => `Walkthrough (${n} ${n === 1 ? 'layer' : 'layers'})`, impact: 'Impact',
@@ -143,6 +143,12 @@ export function humanItems(language: 'zh' | 'en', result: any, inlineUrls: Map<s
 // A body the model copied from an earlier comment may carry the mark already.
 export const markHuman = (language: 'zh' | 'en', finding: any) => finding.requires_human_decision !== true
   || Object.values(words).some(w => String(finding.body).startsWith(`**[${w.mark}]**`)) ? finding.body : `**[${words[language].mark}]** ${finding.body}`;
+// A non-blocking suggestion (`actionable: false`) marks itself clearly where it stands so readers know it does not block merge.
+export const markNonBlocking = (language: 'zh' | 'en', finding: any) => finding.actionable !== false
+  || finding.requires_human_decision === true
+  || Object.values(words).some(w => String(finding.body).startsWith(`**[${w.nonBlockingMark}]**`) || String(finding.body).startsWith(`**[${w.mark}]**`))
+  ? finding.body
+  : `**[${words[language].nonBlockingMark}]** ${finding.body}`;
 // A pending issue in the summary groups: inline findings link to their discussion; other findings expand here.
 export interface PendingItem {
   id?: string; title?: string | null; body?: string | null; severity?: string | null; actionable?: boolean;
@@ -173,7 +179,7 @@ const detailLines = (w: typeof words.zh | typeof words.en, body: unknown, indent
 const bullet = (
   w: typeof words.zh | typeof words.en,
   item: { title?: unknown; body?: unknown; severity?: unknown; url?: unknown; path?: unknown; line?: unknown; human_action?: unknown },
-  options: { showSeverity?: boolean; status?: string | null; url?: unknown; forceDetail?: boolean } = {},
+  options: { showSeverity?: boolean; status?: string | null; nonBlocking?: boolean; url?: unknown; forceDetail?: boolean } = {},
 ): string[] => {
   const parts: string[] = [];
   if (options.showSeverity) { const badge = severityBadge(w, item.severity); if (badge) parts.push(badge); }
@@ -182,6 +188,7 @@ const bullet = (
   if (title) parts.push(url ? `**[${title}](${url})**` : `**${title}**`);
   let lineText = `- ${parts.filter(Boolean).join(' ')}`.trimEnd();
   if (options.status) lineText += `${w.sep}${options.status}`;
+  if (options.nonBlocking) lineText += `${w.sep}${w.nonBlocking}`;
   const rows = [lineText];
   const body = String(item.body ?? '').trim();
   const detail = (options.forceDetail || !url) && body && body !== String(item.title ?? '').trim() ? body : '';
@@ -330,6 +337,7 @@ export function summaryComment(o: {
         showSeverity: true,
         url: item.url,
         status: item.status === 'new' ? w.new : item.status === 'carried' ? w.carried : undefined,
+        nonBlocking: item.actionable === false,
       }));
       parts.push(groupDetails(w.pending(uniquePending.length), rows.join('\n'), true));
     }

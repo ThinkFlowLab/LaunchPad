@@ -128,3 +128,16 @@ test('built-in Manager prompt triggers same-head re-review when facts.bot_review
     assert.ok(flat.includes(phrase), `missing #429 same-head blocking refresh phrase: ${phrase}`);
   }
 });
+
+test('built-in Manager prompt exercises teammate restraint under same-head blocking and ignores reflexive LaunchPad review gate checks (#458)', () => {
+  const flat = text.replace(/\s+/g, ' ');
+  for (const phrase of [
+    'judge like a teammate reading the thread',
+    'explicit `@bot` mention',
+    'human-to-human `@other` coordination, unrelated local review remarks, or thanks',
+    'only wraps or polls LaunchPad\'s own review verdict rather than a real build/compile/test CI failure',
+    '`ignore_event` without posting a redundant report',
+  ]) {
+    assert.ok(flat.includes(phrase), `missing #458 Manager restraint/reflexive-gate phrase: ${phrase}`);
+  }
+});

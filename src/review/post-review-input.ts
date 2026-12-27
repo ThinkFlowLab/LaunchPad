@@ -71,9 +71,9 @@ export const postReviewTool = fn(
         required: ['body', 'format'],
         properties: {
           id: { type: 'string' },
-          title: { type: 'string', maxLength: 160, description: 'Optional short one-line plain-text title of the issue, used in the grouped summary. Never put a long description or multiple lines here.' },
-          severity: { type: 'string', enum: ['low', 'medium', 'high'], description: 'Optional severity badge for the grouped summary, only when reliably known; never invent a severity.' },
-          rule_id: { type: 'string', description: 'Optional stable rule identifier for review telemetry: a built-in review rule (e.g. review.logic, review.security), skill:<name>, or check:<key>.' },
+          title: { type: 'string', maxLength: 160, description: 'Short one-line plain-text title of the finding for the grouped summary (recommended on every finding). Never put a long description or multiple lines here.' },
+          severity: { type: 'string', enum: ['low', 'medium', 'high'], description: 'Reliable severity badge for the grouped summary (high/medium for blocking defects; low/medium for non-blocking suggestions); never invent a severity.' },
+          rule_id: { type: 'string', description: 'Stable rule identifier for review telemetry (recommended on every finding): a built-in review rule (e.g. review.logic, review.concurrency, review.resource-leak, review.security, review.api-compat, review.error-handling, review.performance, review.goal, review.fit, review.simpler, review.proof, review.general), skill:<name>, or check:<key>.' },
           body: { type: 'string' },
           format: { type: 'string', enum: ['inline', 'discussion'] },
           path: { type: 'string' },
@@ -81,7 +81,10 @@ export const postReviewTool = fn(
           start_line: { type: 'integer', minimum: 1 },
           side: { type: 'string', enum: ['LEFT', 'RIGHT'] },
           start_side: { type: 'string', enum: ['LEFT', 'RIGHT'] },
-          actionable: { type: 'boolean' },
+          actionable: {
+            type: 'boolean',
+            description: 'Whether this finding blocks merge. Set true for must-fix defects, broken contracts, missing core proof, or blocking human decisions (blocks Check Run and triggers REQUEST_CHANGES when enabled). Set false for optional non-blocking suggestions (minor doc/wording polish, rare edge-case notes, local readability tips) that stay informational without blocking merge.',
+          },
           within_goal: { type: 'boolean' },
           requires_human_decision: {
             type: 'boolean',
@@ -91,7 +94,11 @@ export const postReviewTool = fn(
             type: 'string',
             description: 'When requires_human_decision is true: one concise sentence stating what a person must decide or do (and, when comparing options, your recommended option).',
           },
-          comment_id: { type: 'integer', minimum: 1 },
+          comment_id: {
+            type: 'integer',
+            minimum: 1,
+            description: 'On follow-up or same-head reviews, when this finding refers to one of this bot\'s earlier open top-level inline comments that still applies: pass its numeric id from bot_inline_comments / review_comments.json so the control plane keeps the existing thread untouched instead of reposting a duplicate comment, and links to it in the summary.',
+          },
           selection_reason: { type: 'string' },
           suggested_replacement: {
             type: 'string', maxLength: findingSuggestionLimit,

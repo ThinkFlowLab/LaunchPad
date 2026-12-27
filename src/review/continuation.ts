@@ -33,10 +33,35 @@ export async function continuationUpdates(store: Store, task: Row, through?: num
 /** What the next round is told about the previous one when its session does not hold it. */
 export function previousResult(task: Row, round: number) {
   let result: any = null; try { result = JSON.parse(task.result || 'null'); } catch { result = null; }
+  const outputs = Array.isArray(result?.outputs) ? result.outputs : [];
+  const inlineCommentByFinding = new Map<string, number>();
+  for (const output of outputs) {
+    for (const comment of Array.isArray(output?.inline_comments) ? output.inline_comments : []) {
+      const cid = Number(comment?.id);
+      if (comment?.finding_id && Number.isSafeInteger(cid) && cid > 0) {
+        inlineCommentByFinding.set(String(comment.finding_id), cid);
+      }
+    }
+  }
   return { round, reviewed_sha: result?.reviewed_sha ?? task.head_sha ?? null, finished_at: task.updated_at ?? null, summary: clip(result?.summary, 4000),
-    findings: (Array.isArray(result?.findings) ? result.findings : []).slice(0, 40).map((f: any) => ({ body: clip(f?.body, 600), format: f?.format ?? null,
-      ...(f?.path ? { path: f.path, line: f.line ?? null } : {}), ...(f?.actionable !== undefined ? { actionable: f.actionable } : {}) })),
-    published: (Array.isArray(result?.outputs) ? result.outputs : []).map((o: any) => o?.html_url).filter(Boolean).slice(0, 10) };
+    findings: (Array.isArray(result?.findings) ? result.findings : []).slice(0, 40).map((f: any) => {
+      const explicitCid = Number(f?.comment_id);
+      const commentId = Number.isSafeInteger(explicitCid) && explicitCid > 0
+        ? explicitCid
+        : (f?.id != null ? inlineCommentByFinding.get(String(f.id)) ?? null : null);
+      return {
+        ...(f?.id ? { id: String(f.id) } : {}),
+        ...(typeof f?.title === 'string' && f.title.trim() ? { title: clip(f.title.trim(), 160) } : {}),
+        ...(typeof f?.severity === 'string' && f.severity.trim() ? { severity: f.severity.trim() } : {}),
+        ...(typeof f?.rule_id === 'string' && f.rule_id.trim() ? { rule_id: f.rule_id.trim() } : {}),
+        body: clip(f?.body, 600),
+        format: f?.format ?? null,
+        ...(f?.path ? { path: f.path, line: f.line ?? null } : {}),
+        ...(f?.actionable !== undefined ? { actionable: f.actionable } : {}),
+        ...(commentId != null ? { comment_id: commentId } : {}),
+      };
+    }),
+    published: outputs.map((o: any) => o?.html_url).filter(Boolean).slice(0, 10) };
 }
 
 /**
@@ -55,7 +80,7 @@ export function continuationContext(input: any, head: string, pr: boolean, resum
       + (pr
         ? ' Prioritize verifying and closing each blocker raised in the prior round first, and do not re-litigate or nitpick untouched older code or evidence across rounds; raise new blocking findings only for defects or regressions introduced by new commits or newly exposed by freshly submitted evidence (if a genuinely missed high-severity must-fix defect on unchanged code is found, briefly acknowledge/apologize for the oversight and surface every remaining missed blocker at once instead of drip-feeding).'
         : '')
-      + ' Publishing it edits your earlier summary comment; an earlier inline comment that still applies is referred to with comment_id instead of being posted again.' };
+      + ' Publishing it edits your earlier summary comment; when an earlier open bot inline comment (see bot_inline_comments / review_comments.json) still applies, pass its numeric comment_id to keep that thread untouched instead of reposting a duplicate comment, and list closed ones in resolved_comments.' };
 }
 
 /** What round N+1 of a continuous bot PR development task is told about its previous delivery when its session is rebuilt. */

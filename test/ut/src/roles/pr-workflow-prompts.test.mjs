@@ -355,7 +355,7 @@ test('thin prompt bases wire living project cognition, typed issue review routin
   assert.doesNotMatch(managementPrompt, /project-cognition\/SKILL\.md/);
 });
 
-test('high-signal PR and Issue review prompts enforce must-fix threshold and ban 5-section boilerplate (#290)', () => {
+test('high-signal PR and Issue review prompts enforce must-fix threshold, allow scarce non-blocking suggestions, and ban 5-section boilerplate (#290, #458)', () => {
   const flat = text => text.replace(/\s+/g, ' ');
   const prReviewPrompt = readFileSync(new URL('../../../../docs/prompts/pr-review.md', import.meta.url), 'utf8');
   const issueReviewPrompt = readFileSync(new URL('../../../../docs/prompts/issue-review.md', import.meta.url), 'utf8');
@@ -369,23 +369,62 @@ test('high-signal PR and Issue review prompts enforce must-fix threshold and ban
     const normalized = flat(content);
     assert.match(normalized, /must-fix/i, `${label}: must focus on must-fix defects`);
     assert.match(normalized, /Do not report.*hardening gaps/i, `${label}: must reject defensive hardening-gap nits`);
-    assert.match(normalized, /suggestion.*low|low.*suggestion/i, `${label}: must forbid routine suggestion/low comments`);
+    assert.match(normalized, /actionable:\s*false/i, `${label}: must empower AI to classify non-blocking suggestions as actionable: false`);
     assert.match(normalized, /2-4 direct sentences/i, `${label}: must require concise 2-4 sentence findings`);
     assert.match(normalized, /Where \/ Problem \/ Conditions \/ Impact \/ Fix/i, `${label}: must explicitly ban the 5-section boilerplate`);
     assert.doesNotMatch(content, /- \*\*Where:\*\*/i, `${label}: must not prescribe the old - **Where:** template`);
     assert.match(normalized, /empty (?:`?findings`? )?list.*1-2/i, `${label}: must instruct brief 1-2 sentence clean PR pass`);
   }
   assert.doesNotMatch(flat(prReviewPrompt), /worth knowing, not worth another round/i);
-  assert.doesNotMatch(flat(prReviewPrompt), /`low`, `medium`, or `high`/i);
   assert.doesNotMatch(flat(prReviewPrompt), /non-blocking \(`actionable: false`\) finding/i, 'blocking human-decision findings must not be contradicted as actionable: false');
   assert.match(flat(prReviewPrompt), /human decision.*`actionable: true`/i);
   for (const kind of ['review.pr', 'review.issue']) {
     const profileSystem = flat(workspaceProfile(kind, {}).system);
-    assert.doesNotMatch(profileSystem, /severity \(low, medium, high\)/i, `workspaceProfile(${kind}) must not advertise low severity`);
-    assert.match(profileSystem, /medium or high; do not report low-severity nits/i, `workspaceProfile(${kind}) must align with medium/high threshold`);
+    assert.match(profileSystem, /actionable=true.*actionable=false/i, `workspaceProfile(${kind}) must distinguish blocking actionable=true from non-blocking actionable=false`);
+    assert.match(profileSystem, /do not pad with nitpick floods/i, `workspaceProfile(${kind}) must keep nitpick flood restraint`);
   }
   assert.match(flat(issueReviewPrompt), /do not split minor observations into a pile of low-value `discussion` findings|rather than splitting every minor observation into separate low-value entries/i);
   assert.match(flat(issueReviewPrompt), /single collapsible section without nested details/i);
+});
+
+test('PR review prompts, tool schemas, and continuation context empower blocking/non-blocking grading, comment_id thread reuse, and restrained Dismiss review guidance (#458)', async () => {
+  const flat = text => text.replace(/\s+/g, ' ');
+  const prReviewPrompt = readFileSync(new URL('../../../../docs/prompts/pr-review.md', import.meta.url), 'utf8');
+  const { postReviewTool } = await import('../../../../dist/review/post-review-input.js');
+  const { tools } = await import('../../../../dist/agent/model.js');
+  const finishReviewTool = tools({ workspaceWrite: false, completion: 'review' }).find(t => t.function.name === 'finish_review');
+
+  for (const [label, content] of [
+    ['docs/prompts/pr-review.md', prReviewPrompt],
+    ['pool.reviewer', rolePrompts.reviewer],
+  ]) {
+    const normalized = flat(content);
+    assert.match(normalized, /senior teammate/i, `${label}: must frame judgment like a senior teammate`);
+    assert.match(normalized, /actionable:\s*true.*actionable:\s*false/i, `${label}: must explicitly distinguish actionable: true vs actionable: false`);
+    assert.match(normalized, /REQUEST_CHANGES.*Check Run|Check Run.*REQUEST_CHANGES/i, `${label}: must note non-blocking suggestions never trigger REQUEST_CHANGES or a failing Check Run`);
+    assert.match(normalized, /bot_inline_comments.*review_comments\.json/i, `${label}: must point reviewer to bot_inline_comments / review_comments.json`);
+    assert.match(normalized, /comment_id.*repost|keep the original thread untouched/i, `${label}: must require passing comment_id to avoid reposting duplicate inline comments`);
+    assert.match(normalized, /title.*rule_id|rule_id.*title/i, `${label}: must encourage clear title and applicable rule_id on every finding`);
+    assert.match(normalized, /Dismiss review/i, `${label}: must allow restrained mention of GitHub native Dismiss review on trade-offs`);
+    assert.match(normalized, /canned boilerplate/i, `${label}: must keep Dismiss review mention restrained without boilerplate spam`);
+  }
+
+  const postProps = postReviewTool.function.parameters.properties.findings.items.properties;
+  assert.match(postProps.actionable.description, /blocks merge/i);
+  assert.match(postProps.actionable.description, /non-blocking/i);
+  assert.match(postProps.comment_id.description, /bot_inline_comments/i);
+  assert.match(postProps.comment_id.description, /without|instead of reposting/i);
+  assert.match(postProps.title.description, /recommended on every finding/i);
+  assert.match(postProps.rule_id.description, /recommended on every finding/i);
+
+  const finishProps = finishReviewTool.function.parameters.properties.findings.items.properties;
+  assert.match(finishProps.actionable.description, /non-blocking/i);
+  assert.match(finishProps.comment_id.description, /bot_inline_comments/i);
+
+  const prContinuation = continuationContext({ round: 2, previous_result: { reviewed_sha: 'a'.repeat(40) } }, 'a'.repeat(40), true, false);
+  assert.match(prContinuation.instruction, /bot_inline_comments/i);
+  assert.match(prContinuation.instruction, /numeric comment_id/i);
+  assert.match(prContinuation.instruction, /resolved_comments/i);
 });
 
 test('PR review, reviewer role, and labels prompts align on developer-assistant perspective, self-contained plain language, deduplication, and finding granularity (#384)', () => {

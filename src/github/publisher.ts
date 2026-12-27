@@ -4,7 +4,7 @@ import { taskInput } from '../storage/payloads.js';
 import { GitHub } from './client.js';
 import { isBotPullRequest } from './identity.js';
 import { operationId, sha, stop, TaskError } from '../agent/common.js';
-import { blockingReviewDismissMessage, reviewFooter, reviewText, summaryComment, humanItems, markHuman, type HumanItem, type Place, type Prompted } from './text.js';
+import { blockingReviewDismissMessage, reviewFooter, reviewText, summaryComment, humanItems, markHuman, markNonBlocking, type HumanItem, type Place, type Prompted } from './text.js';
 import { inlineLocation } from '../review/findings.js';
 import { findingMarkerId, inlineCommentBody, pendingCommentMeta, resolvedCommentDetails, suggestionBlock } from './inline-comment.js';
 import { indexedReviewSummary, recordBotPrHead, saveReviewSummary } from '../review/repo.js';
@@ -145,7 +145,7 @@ export class Publisher {
     // An inline finding that cannot anchor a review comment (fork or permission cases) degrades into the summary
     // comment; its suggested replacement rides along as a fenced block instead of being lost (#133).
     const degraded=(finding:any)=>{
-      const body=markHuman(language,finding);
+      const body=markNonBlocking(language,{...finding,body:markHuman(language,finding)});
       const block=pr&&finding.format==='inline'&&!locations.has(finding.id)&&!kept.has(finding.id)?suggestionBlock(finding.suggested_replacement):null;
       return block?{...finding,body:body+`\n\n${block}`}:{...finding,body};
     };
@@ -271,7 +271,7 @@ export class Publisher {
       if(commentId)seenPendingComments.add(commentId);
       if(id)seenPendingIds.add(id);
       if(bodyKey)seenPendingBodies.add(bodyKey);
-      pending.push({id:finding.id,title,severity,body:finding.body,actionable:finding.actionable===true,
+      pending.push({id:finding.id,title,severity,body:finding.body,actionable:finding.actionable===undefined?undefined:finding.actionable===true,
         requires_human_decision:finding.requires_human_decision===true,human_action:typeof finding.human_action==='string'?finding.human_action:undefined,
         status,url,path,line});
     }

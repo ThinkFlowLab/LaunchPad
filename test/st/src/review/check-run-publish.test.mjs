@@ -820,3 +820,51 @@ test('publishReviewDelivery and Publisher.review downgrade REQUEST_CHANGES to CO
   );
   assert.equal(f.state.reviews.length, 1, 'direct Publisher.review must also refuse to POST REQUEST_CHANGES on a bot-authored PR');
 });
+
+test('publishReviewDelivery with only non-blocking (actionable: false) findings stays green, posts COMMENT, and skips failure annotations (#458)', async t => {
+  const f = await fixture(t);
+  const head = f.state.headSha;
+  await seed(f.h.store, "UPDATE policies SET capability_ceiling='comment' WHERE repository_id='101'");
+  await setDeliveryGates(f.h.store, '101', { review_request_changes_on_veto: true }, 'operator');
+  await seed(f.h.store,
+    "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,head_sha,input) VALUES(?,'101','task.request','running','Review PR #7',7,?,?)",
+    't-non-blocking', head, JSON.stringify({ target: { type: 'pr', number: 7, ref: head }, intent: 'review' }),
+  );
+  const row = copyGet(f.h.store, 'SELECT * FROM tasks WHERE id=?', 't-non-blocking');
+  await setGrant(f.h.store, row, ['review'], 'fixture', null);
+
+  const out = await publishReviewDelivery(f.h.store, row, {
+    target: { type: 'pr', number: 7 },
+    key: null,
+    summary: '改动没有阻塞缺陷，附一条可选优化建议。',
+    findings: [{
+      id: 'F1',
+      title: '可选精简局部变量命名',
+      severity: 'low',
+      rule_id: 'review.simpler',
+      body: '可以将临时变量改名以提升可读性。',
+      format: 'inline',
+      path: 'src/app.ts',
+      line: 1,
+      side: 'RIGHT',
+      actionable: false,
+      requires_human_decision: false,
+    }],
+    labels: [],
+    resolved_comments: [],
+    skipped_files: [],
+    overlapping_work: [],
+  }, new Redactor(), async () => {}, () => {}, f.apiUrl);
+
+  assert.equal(out.ok, true);
+  assert.equal(out.blocking, false);
+  assert.equal(out.review_event, 'COMMENT');
+  assert.equal(f.state.reviews.length, 1);
+  assert.equal(f.state.reviews[0].event, 'COMMENT');
+  assert.equal(f.state.reviews[0].state, 'COMMENTED');
+  assert.ok(f.state.reviewComments[0].body.startsWith('**[非阻塞建议]** '), f.state.reviewComments[0].body);
+  assert.match(f.state.comments[0].body, /可选精简局部变量命名[\s\S]*非阻塞建议/);
+  assert.equal(f.state.runs.length, 1);
+  assert.equal(f.state.runs[0].conclusion, 'success');
+  assert.equal((f.state.runs[0].output.annotations || []).length, 0);
+});

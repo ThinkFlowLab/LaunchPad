@@ -642,3 +642,66 @@ test('an inline finding with a suggested replacement posts a commit-suggestion b
   assert.ok(summary.includes('```suggestion'), JSON.stringify(summary));
   assert.ok(summary.includes('const b = a;'), JSON.stringify(summary));
 });
+
+test('non-blocking suggestions (actionable: false) are clearly labeled in both inline comments and summary without duplicating prefixes (#458)', async t => {
+  const f = await fixture(t);
+  await f.review('a', {
+    summary: '整体改动清晰，附一条非阻塞建议。',
+    findings: [
+      {
+        id: 'F1',
+        title: '空指针保护缺失',
+        severity: 'high',
+        body: '入参为空时会直接抛错。',
+        format: 'inline',
+        path: 'src/parse.js',
+        line: 2,
+        side: 'RIGHT',
+        actionable: true,
+        requires_human_decision: false,
+      },
+      {
+        id: 'F2',
+        title: '可选简化注释措辞',
+        severity: 'low',
+        body: '可将注释中的缩写展开，便于首次阅读。',
+        format: 'inline',
+        path: 'src/parse.js',
+        line: 3,
+        side: 'RIGHT',
+        actionable: false,
+        requires_human_decision: false,
+      },
+    ],
+  }, { language: 'zh' });
+  const [blockingInline, nonBlockingInline] = f.state.reviewComments;
+  assert.ok(!blockingInline.body.startsWith('**[非阻塞建议]**'), blockingInline.body);
+  assert.ok(nonBlockingInline.body.startsWith('**[非阻塞建议]** 可将注释中的缩写展开'), nonBlockingInline.body);
+  const zhSummary = f.state.comments[0].body;
+  assert.match(zhSummary, /`高` \*\*\[空指针保护缺失\]\([^)]+\)\*\* · 本轮新增(?! · 非阻塞建议)/);
+  assert.match(zhSummary, /`低` \*\*\[可选简化注释措辞\]\([^)]+\)\*\* · 本轮新增 · 非阻塞建议/);
+
+  // English rendering + idempotent prefixing when body already starts with **[Non-blocking]**.
+  await f.review('b', {
+    summary: 'Clean change with one optional suggestion.',
+    findings: [
+      {
+        id: 'F3',
+        title: 'Clarify option name',
+        severity: 'low',
+        body: '**[Non-blocking]** Consider renaming opt to retryLimit.',
+        format: 'inline',
+        path: 'src/parse.js',
+        line: 2,
+        side: 'RIGHT',
+        actionable: false,
+        requires_human_decision: false,
+      },
+    ],
+  }, { language: 'en' });
+  const enInline = f.state.reviewComments.at(-1);
+  assert.ok(enInline.body.startsWith('**[Non-blocking]** Consider renaming'), enInline.body);
+  assert.ok(!enInline.body.startsWith('**[Non-blocking]** **[Non-blocking]**'), enInline.body);
+  const enSummary = f.state.comments[0].body;
+  assert.match(enSummary, /`low` \*\*\[Clarify option name\]\([^)]+\)\*\* · new this round · non-blocking/);
+});
