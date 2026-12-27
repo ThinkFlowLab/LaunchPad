@@ -64,6 +64,12 @@ const ERROR_LABEL: Record<GateErrorCategory, string> = {
   internal: '评估过程发生内部错误',
 };
 
+/**
+ * The reason label of the comment a pull request gets when a break-glass window is over and its head needs approvals
+ * again. The text the opener wrote is never shown.
+ */
+export const BREAK_GLASS_ENDED_LABEL = '紧急通道已结束';
+
 /** Why an approval stopped to count after a push or with time, in the words of the check and of the invalidation comment. */
 export const STICKY_REASON_LABEL: Record<StickyInvalidationReason, string> = {
   bound_unknown: '批准没有关联到具体提交',
@@ -141,6 +147,8 @@ export interface GateCheckViewInput {
   queue_commit_sha?: string | null;
   /** The stickiness decisions of the evaluation; only approvals carried over from an earlier commit are shown. */
   sticky_decisions?: readonly StickyApprovalDecision[];
+  /** The break-glass window the evaluation rests on: its number and when it ends. The opener's text is never shown. */
+  break_glass?: { window_number: number; expires_at: string } | null;
 }
 
 const approvalsLine = (evaluation: ApprovalEvaluationResult) => evaluation.required_approvals === 0
@@ -190,6 +198,9 @@ export function buildGateCheckView(input: GateCheckViewInput): GateCheckRunView 
     `- 触发来源：${TRIGGER_LABEL[input.trigger]}`,
     ...(input.queue_commit_sha
       ? [`- 评估位置：合并队列的临时提交 \`${cell(input.queue_commit_sha.slice(0, 12))}\`，只判断人工审批，不等待队列里的其他检查`]
+      : []),
+    ...(input.break_glass
+      ? [`- 紧急通道：第 ${cell(String(input.break_glass.window_number))} 号，结束于 ${cell(`${input.break_glass.expires_at.slice(0, 16).replace('T', ' ')} UTC`)}；项目风险类型的审批人数按 0 计，平台红线和必需信号不变，期间不自动入队`]
       : []),
     `- 平台红线：${e.floor_triggered
       ? `已触发：${e.floor_hits.map(hit => `${cell(hit.risk_type_id)}（${hit.codes.map(cell).join(', ')}）`).join('；')}`

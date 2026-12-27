@@ -234,7 +234,8 @@ export const STICKY_SWEEP_BATCH = 100;
  * - an approval that counted has expired since the head was evaluated;
  * - the head was last not evaluated because the second request could not be made;
  * - the policy was revised after the head was evaluated;
- * - the head was evaluated before approvals' expiry times were kept with the evaluation.
+ * - the head was evaluated before approvals' expiry times were kept with the evaluation;
+ * - the head was found satisfied under a break-glass window that is over.
  *
  * Only a pull request's latest evaluation is a candidate, and a pull request the sweep found closed or gone is never
  * one again (`approval_sweep_closed_prs`). A head that is no longer its pull request's current one is skipped by the
@@ -271,12 +272,20 @@ export async function stickySweepCandidates(sql: Queryable, nowIso: string, limi
   const unkept = await sql<StickySweepCandidate[]>`
     SELECT e.repository_id, e.pr_number, e.head_sha, e.trigger_source FROM approval_gate_evaluations e
     WHERE e.outcome IN ('satisfied', 'pending') AND e.error_category IS NULL AND ${latest}
-      AND NOT EXISTS (SELECT 1 FROM approval_sticky_decisions d WHERE d.repository_id = e.repository_id AND e.head_sha = d.head_sha)
+      AND NOT EXISTS (SELECT 1 FROM approval_sticky_decisions d WHERE d.repository_id = e.repository_id AND d.pr_number = e.pr_number AND e.head_sha = d.head_sha)
       AND NOT EXISTS (SELECT 1 FROM approval_head_snapshots s WHERE s.repository_id = e.repository_id AND s.pr_number = e.pr_number AND e.head_sha = s.head_sha)
+    ORDER BY e.evaluated_at LIMIT ${limit}`;
+  // A head found satisfied under a break-glass window, and only because of it: once the window is over, its evaluation
+  // no longer speaks for the head.
+  const breakGlass = await sql<StickySweepCandidate[]>`
+    SELECT e.repository_id, e.pr_number, e.head_sha, e.trigger_source FROM approval_gate_evaluations e
+    JOIN approval_break_glass_heads h ON h.repository_id = e.repository_id AND h.pr_number = e.pr_number AND h.head_sha = e.head_sha AND h.purpose = 'evaluation'
+    JOIN approval_break_glass_windows w ON w.repository_id = h.repository_id AND w.window_number = h.window_number
+    WHERE e.outcome = 'satisfied' AND (w.ended_at IS NOT NULL OR w.expires_at <= ${nowIso}) AND ${latest}
     ORDER BY e.evaluated_at LIMIT ${limit}`;
   const seen = new Set<string>();
   const out: StickySweepCandidate[] = [];
-  for (const candidate of [...expired, ...unevaluated, ...revised, ...unkept]) {
+  for (const candidate of [...expired, ...unevaluated, ...revised, ...unkept, ...breakGlass]) {
     const key = `${candidate.repository_id}:${candidate.pr_number}`;
     if (seen.has(key)) continue;
     seen.add(key);
