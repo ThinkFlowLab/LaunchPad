@@ -2,6 +2,8 @@ import { engineInstance, orphanedOwners } from '../tasks/repo/claims.js';
 import { safeShutdown } from '../maintenance/safe-shutdown.js';
 import type { Store, Row } from '../storage/database.js';
 import { fail, fields, HttpError, randomId, text, type Json } from '../core/security.js';
+import { configuredRedactor } from '../core/redaction.js';
+import { unexpectedErrorSummary } from '../harness/service-progress.js';
 import { TaskError } from '../agent/common.js';
 import { assertCurrent, authorize, restrictActor, revision, type ActorContext } from '../identity/authorization.js';
 import { localParts, nextTime, parseCron, parseOneShotTime, previewTimes } from '../schedules/time.js';
@@ -779,6 +781,15 @@ export class ChannelSchedules {
       // A passing fault fails only this run; the timer stays active. Only a timer run may move the plan: a manual run must not.
       if (isTransient && failed?.trigger === 'timer') await this.retry(row, Number(failed.schedule_revision));
       if (row.kind === 'group') await this.host.notifyGroupBackgroundFailure(String(row.chat_id), error, { source: 'schedule', sourceId: run, label: `定时任务「${row.name}」` });
+      else if (!(error instanceof HttpError || error instanceof TaskError)) {
+        console.error('[channels] unexpected personal schedule error:', {
+          chat_id: String(row.chat_id),
+          schedule_id: String(row.id),
+          run_id: run,
+          code: reason,
+          detail: unexpectedErrorSummary(error, [configuredRedactor(this.store)]),
+        });
+      }
     }).catch(error => console.error('[channel] schedule completion failed:', error))
       .finally(() => { if (this.running.get(row.id) === work) this.running.delete(row.id); });
     this.running.set(row.id, work);

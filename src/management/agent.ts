@@ -1,6 +1,6 @@
 import {serviceHarnessTurn,type ServiceTurnControl} from '../harness/service-session.js';
 import {steersServiceTurns} from '../roles/harness.js';
-import {ProgressBudget,type ServiceProgress} from '../harness/service-progress.js';
+import {maskCommandCredentials,ProgressBudget,type ServiceProgress} from '../harness/service-progress.js';
 import { ResultSession, assistantResultOwner, resultScope, readToolResult } from '../agent/tool-results.js';
 import { configuredRedactor, publicContent, publicText, registeredRedactor } from '../core/redaction.js';
 import type { Store, Row } from '../storage/database.js';
@@ -30,7 +30,7 @@ import { collectAssistantMedia } from '../github/pull-request-media.js';
 import { OwnTasks, ownTaskNames, ownTaskTools, type OwnTaskHost } from '../service-roles/own-tasks.js';
 import { ownTaskStopped } from '../service-roles/view.js';
 import { computerMediaTools, mediaTools, type MediaComputer, type MediaTurn } from '../channels/media.js';
-import { feishuSendMessageTool, sendMessageName, sendMessageTool, stageMessage, stageMessageLimit } from '../service-roles/stage-messages.js';
+import { createStageMessageQueue, feishuSendMessageTool, sendMessageName, sendMessageTool, stageMessageAtomic, stageMessageLimit } from '../service-roles/stage-messages.js';
 import { staySilent, staySilentName, staySilentTool } from '../service-roles/stay-silent.js';
 import type { TurnMessages } from '../channels/turn-messages.js';
 import { conversationScheduleName, conversationScheduleTool, groupScheduleName, groupScheduleTool } from '../channels/schedules.js';
@@ -949,17 +949,24 @@ export class ManagementAgent {
       return result;
     };
     let ownHost:OwnTaskHost|undefined;
-    // A progress message (#435) is its own event, not an execution step: queued to the source transport and recorded together.
-    const progress=async(args:unknown)=>{
+    const stageQueue=createStageMessageQueue();
+    // A progress message (#435) is its own event, not an execution step: serialized per turn so concurrent send_message
+    // calls enforce the exact turn limit and assign contiguous 1-based sequences without colliding on transport keys.
+    const progress=(args:unknown)=>stageQueue(async()=>{
       await guard();
       // Each message merged into this turn (#458) allows one more progress message.
       const limit=stageMessageLimit+(incoming?.injected()??0);
-      // The transport's outbox row commits first; the event that records it follows.
-      return stageMessage(args,(await this.stageMessages(id)).length,async(text,sequence,target)=>{
+      return stageMessageAtomic(args,async(text,target)=>{
+        const sentCount=(await this.stageMessages(id)).length;
+        if(sentCount>=limit)return {limitReached:true,sent:sentCount};
+        const sequence=sentCount+1,remaining=Math.max(0,limit-sequence);
+        // The transport's outbox row commits first; the event that records it follows.
         await this.stageMessage?.(actor,conversation,input,id,text,sequence,target);
-        this.event(id,'message',{text,sequence,remaining:limit-sequence,...(target?{reply_target:formatReplyTargetObservation(target)}:{})});
-      },value=>redactor.text(value),limit,replyTarget?(input=>replyTarget.resolve(input)):undefined);
-    };
+        this.event(id,'message',{text,sequence,remaining,...(target?{reply_target:formatReplyTargetObservation(target)}:{})});
+        await this.written(id);
+        return {sequence,remaining};
+      },value=>redactor.text(value),replyTarget?(input=>replyTarget.resolve(input)):undefined);
+    });
     const executeRaw=async(name:string,args:any,callId:string,ownTaskId?:string):Promise<any>=>{
       if(readOnly&&!READ_ONLY_MANAGEMENT_SUBSCRIPTION_TOOLS.has(name))fail(403,'tool_not_allowed');
       // Do not let the model copy private profile free text into shared write tools or persisted tool events unless the
@@ -1224,8 +1231,10 @@ export class ManagementAgent {
           const clean=configuredRedactor(this.store);
           const name=error instanceof Error&&error.name?error.name:typeof error;
           const rawMessage=error instanceof Error?error.message:String(error);
-          const message=publicText(redactor.text(rawMessage),clean).replace(/\s+/g,' ').trim().slice(0,300);
-          console.error('[management] unexpected turn error:',{conversation_id:conversation,message_id:id,name,message});
+          const rawCode=error&&typeof error==='object'?(error as Record<string,unknown>).code??((error as Record<string,unknown>).cause&&typeof (error as Record<string,unknown>).cause==='object'?((error as Record<string,unknown>).cause as Record<string,unknown>).code:undefined):undefined;
+          const errCode=typeof rawCode==='string'||typeof rawCode==='number'?String(rawCode).trim():'';
+          const message=maskCommandCredentials(publicText(redactor.text(rawMessage),clean)).replace(/\s+/g,' ').trim().slice(0,300);
+          console.error('[management] unexpected turn error:',{conversation_id:conversation,message_id:id,name,...(/^[A-Za-z0-9_.-]{1,40}$/.test(errCode)?{code:errCode}:{}),message});
         }
         // Service role configuration gaps are actionable by an administrator: say where to fix them.
         const notice=code.startsWith('service_role_')?(error instanceof TaskError&&error.detail)||managementFailure(code,effectivePresentation.language):undefined;

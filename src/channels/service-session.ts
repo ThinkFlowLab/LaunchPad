@@ -1,6 +1,6 @@
 import {serviceHarnessTurn,type ServiceTurnControl} from '../harness/service-session.js';
 import {steersServiceTurns} from '../roles/harness.js';
-import {CallIdentities,piNativeTools,ProgressBudget,type ServiceProgress} from '../harness/service-progress.js';
+import {CallIdentities,piNativeTools,ProgressBudget,unexpectedErrorSummary,type ServiceProgress} from '../harness/service-progress.js';
 import { ResultSession, assistantResultOwner, resultScope } from '../agent/tool-results.js';
 import type { Store, Row } from '../storage/database.js';
 import { digest, fail, fields, HttpError, randomId, text, type Json } from '../core/security.js';
@@ -32,7 +32,7 @@ import type { ChannelLedger } from './ledger.js';
 import { queryTopicSummaries, recentTopicSummaryIndex } from './topic-summaries.js';
 import type { ChannelEvent, ChannelMention } from './types.js';
 import { ChannelMedia, MediaTurn, mediaTools } from './media.js';
-import { feishuSendMessageTool, scheduledSendMessageTool, sendMessageName, stageMessage, stageMessageLimit } from '../service-roles/stage-messages.js';
+import { createStageMessageQueue, feishuSendMessageTool, scheduledSendMessageTool, sendMessageName, stageMessageAtomic, stageMessageLimit } from '../service-roles/stage-messages.js';
 import { staySilent, staySilentName, staySilentTool } from '../service-roles/stay-silent.js';
 import { directMention, type TurnMessages } from './turn-messages.js';
 import type { ChannelMembers } from './members.js';
@@ -55,7 +55,7 @@ import {
   executePreparePersonalPrMerge,
   PREPARE_PERSONAL_PR_MERGE_TOOL_NAME,
 } from '../personal-delegates/feishu-merge.js';
-import { channelAll, channelGet, channelRun, channelTransaction } from './repo.js';
+import { channelAll, channelGet, channelRun, channelTransaction, lockChannelKey } from './repo.js';
 import { registeredProject } from '../projects/registry.js';
 
 export { serviceTools } from './service-tool-catalog.js';
@@ -355,14 +355,39 @@ export class ChannelServiceSessions {
     const readOnlyTurn = !!turn.eventSubscription?.readOnly;
     const systemCallback = scheduled || !!turn.taskResult || eventSub;
     const replyTargetTurn = !scheduled && !eventSub && (turn.event || turn.taskResult) ? new ReplyTargetTurn(this.store, chat.id, () => ({ projects: scope, fence })) : undefined;
-    // A progress message (#435): recorded and queued together; the outbox checks the binding and fence again right before sending.
-    const progress = async (input: unknown) => stageMessage(input, Number((await channelGet(this.store, 'SELECT count(*) n FROM channel_service_turn_messages WHERE turn_id=?', id))!.n), async (text, sequence, replyTarget) => {
-      await channelTransaction(this.store, async () => {
+    const stageQueue = createStageMessageQueue();
+    // A progress message (#435): serialized per turn and committed atomically inside a locked transaction so concurrent
+    // send_message calls assign strictly sequential numbers and never collide on (turn_id, sequence).
+    const progress = (input: unknown) => stageQueue(() => stageMessageAtomic(
+      input,
+      async (text, replyTarget) => channelTransaction(this.store, async () => {
+        await lockChannelKey(this.store, 'service-turn-stage:' + id);
         await verify();
+        const stats = await channelGet(
+          this.store,
+          'SELECT count(*)::int AS n, COALESCE(MAX(sequence), 0)::int AS max_seq FROM channel_service_turn_messages WHERE turn_id=?',
+          id,
+        );
+        const sentCount = Number(stats?.n ?? 0);
+        const limit = stageMessageLimit + (incoming?.injected() ?? 0);
+        if (sentCount >= limit) return { limitReached: true, sent: sentCount };
+        const sequence = Number(stats?.max_seq ?? 0) + 1;
+        const remaining = Math.max(0, limit - (sentCount + 1));
         const outbox = await turn.stage?.({ turn_id: id, fence, text, sequence, ...(replyTarget ? { reply_target: replyTarget } : {}) }) ?? null;
-        await channelRun(this.store, 'INSERT INTO channel_service_turn_messages VALUES(?,?,?,?,?)', id, sequence, this.store.secrets.seal({ text, ...(replyTarget ? { reply_target: replyTarget } : {}) }, 'service-turn-message:' + id + ':' + sequence), outbox, Date.now());
-      });
-    }, value => redactor.text(value), stageMessageLimit + (incoming?.injected() ?? 0), replyTargetTurn ? (args => replyTargetTurn.resolve(args)) : undefined);
+        await channelRun(
+          this.store,
+          'INSERT INTO channel_service_turn_messages VALUES(?,?,?,?,?)',
+          id,
+          sequence,
+          this.store.secrets.seal({ text, ...(replyTarget ? { reply_target: replyTarget } : {}) }, 'service-turn-message:' + id + ':' + sequence),
+          outbox,
+          Date.now(),
+        );
+        return { sequence, remaining };
+      }),
+      value => redactor.text(value),
+      replyTargetTurn ? (args => replyTargetTurn.resolve(args)) : undefined,
+    ));
     // Without assistant computers in this deployment the computer tools are not offered at all.
     const computing = !!this.management.assistants?.available();
     const groupSshLive = (): boolean => {
@@ -989,12 +1014,26 @@ export class ChannelServiceSessions {
       // Safe shutdown (#1463): stopped at a safe point with its session saved; the same turn continues after the update.
       if (isPaused(reason) && (await channelRun(this.store, "UPDATE channel_service_turns SET state='paused',error=?,updated_at=? WHERE id=? AND state='running'", reason.code, Date.now(), id)).changes) { event('paused'); safeShutdown.noted({ kind: 'group_turn', id }); throw reason; }
       event((await channelGet(this.store, 'SELECT state FROM channel_service_turns WHERE id=?', id))?.state === 'stopped' ? 'stopped' : 'error');
-      // The reason (for example a model that sent nothing for 90 seconds, retried five times) stays with the turn for the console.
+      const known = reason instanceof HttpError || reason instanceof TaskError;
+      const code = known ? reason.code : 'conversation_failed';
+      // The reason (for example a model that sent nothing for 90 seconds, retried five times, or a redacted summary of an unexpected failure) stays with the turn for the console.
       const errorDetail = reason instanceof TaskError && reason.detail
         ? publicText(redactor.text(reason.detail), configuredRedactor(this.store))
-        : null;
+        : !known
+          ? unexpectedErrorSummary(reason, [redactor, configuredRedactor(this.store)])
+          : null;
+      if (!known) {
+        console.error('[channels] unexpected group turn error:', {
+          chat_id: String(chat.id),
+          turn_id: id,
+          source_message: String(turn.source_message),
+          ...(turn.event ? { inbox_id: String(turn.source_message) } : {}),
+          code,
+          detail: errorDetail,
+        });
+      }
       await channelRun(this.store, "UPDATE channel_service_turns SET state='failed',error=?,error_detail=?,updated_at=? WHERE id=? AND state='running'",
-        reason instanceof HttpError || reason instanceof TaskError ? reason.code : 'conversation_failed', errorDetail, Date.now(), id);
+        code, errorDetail, Date.now(), id);
       throw reason;
     } finally {
       closeCommandSsh();

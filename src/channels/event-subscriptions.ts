@@ -1,5 +1,7 @@
 import { TaskError } from '../agent/common.js';
 import { digest, fail, fields, HttpError, randomId, text, type Json } from '../core/security.js';
+import { configuredRedactor } from '../core/redaction.js';
+import { unexpectedErrorSummary } from '../harness/service-progress.js';
 import {
   acquirePlatformEventFeedWindow,
   advanceEventFeedCursor,
@@ -2447,6 +2449,14 @@ export class ChannelEventSubscriptions {
           source: 'event_subscription',
           sourceId: activeLeaderId,
           label: `事件订阅「${spec.name}」`,
+        });
+      } else if (!(error instanceof HttpError || error instanceof TaskError)) {
+        console.error('[channels] unexpected personal event subscription error:', {
+          chat_id: chatId,
+          subscription_id: subId,
+          delivery_id: activeLeaderId,
+          code: reason,
+          detail: unexpectedErrorSummary(error, [configuredRedactor(this.store)]),
         });
       }
     }).catch(err => console.error('[channel-events] delivery completion failed:', err))

@@ -38,6 +38,52 @@ export function progressText(text:string,redactors:Pick<Redactor,'publicationPat
  let clean=text.slice(0,scanChars);for(const redactor of redactors)clean=publicText(clean,redactor);return maskCommandCredentials(clean);
 }
 const cut=(text:string,limit:number)=>{const chars=Array.from(text);return chars.length>limit?chars.slice(0,limit-1).join('')+'…':text;};
+const cleanErrorCodePattern=/^[A-Za-z0-9_.-]{1,40}$/;
+
+const emptyPublicRedactor:Pick<Redactor,'publicationPattern'>={publicationPattern:undefined};
+
+/**
+ * Formats a concise, strictly redacted technical summary for an unexpected (non-HttpError / non-TaskError) exception.
+ * Includes error name, optional short PostgreSQL/Node error code (or cause code), and redacted message; never includes
+ * SQL queries, SQL parameters, PG `detail`, stack traces, credentials, or arbitrary object dumps.
+ */
+export function unexpectedErrorSummary(
+ error:unknown,
+ redactors:readonly (Pick<Redactor,'text'|'publicationPattern'>|Pick<Redactor,'publicationPattern'>)[],
+ maxMessageChars=240,
+):string{
+ const redact=(raw:string):string=>{
+  let clean=raw.slice(0,scanChars);
+  if(!redactors.length)clean=publicText(clean,emptyPublicRedactor);
+  for(const redactor of redactors){
+   if('text' in redactor&&typeof redactor.text==='function')clean=redactor.text(clean);
+   clean=publicText(clean,redactor);
+  }
+  return maskCommandCredentials(clean).replace(/\s+/g,' ').trim();
+ };
+ const errObj=error&&typeof error==='object'?(error as Record<string,unknown>):null;
+ const rawName=error instanceof Error&&error.name
+  ?error.name
+  :typeof errObj?.name==='string'&&errObj.name.trim()
+   ?errObj.name
+   :error instanceof Error
+    ?'Error'
+    :typeof error;
+ const name=redact(rawName).slice(0,64)||'Error';
+ const rawCode=errObj?.code??(errObj?.cause&&typeof errObj.cause==='object'?(errObj.cause as Record<string,unknown>).code:undefined);
+ const codeText=typeof rawCode==='string'||typeof rawCode==='number'?String(rawCode).trim():'';
+ const code=cleanErrorCodePattern.test(codeText)?codeText:'';
+ const rawMessage=error instanceof Error
+  ?error.message
+  :typeof errObj?.message==='string'
+   ?errObj.message
+   :typeof error==='string'||typeof error==='number'||typeof error==='boolean'
+    ?String(error)
+    :'';
+ const message=rawMessage?cut(redact(rawMessage),maxMessageChars):'';
+ const head=code?`${name} (${code})`:name;
+ return message?`${head}: ${message}`:head;
+}
 const str=(value:unknown)=>typeof value==='string'&&value.trim()?value.trim():undefined;
 
 /** What a native call works on: a command's first line, a path, a search pattern. */

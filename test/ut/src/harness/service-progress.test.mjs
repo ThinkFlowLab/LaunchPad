@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Redactor } from '../../../../dist/agent/common.js';
-import { CallIdentities, maskCommandCredentials, progressText, serviceProgressReader, ProgressBudget } from '../../../../dist/harness/service-progress.js';
+import { CallIdentities, maskCommandCredentials, progressText, serviceProgressReader, ProgressBudget, unexpectedErrorSummary } from '../../../../dist/harness/service-progress.js';
 
 // A Pi turn's progress (#1296) is shown to people: credentials written out on a command line never reach it.
 test('credentials named on a command line are masked, and ordinary commands are left alone', () => {
@@ -93,4 +93,45 @@ test('a reused Pi call id still gets one console identity per invocation', () =>
   const second = ids.start('pi-1'); assert.notEqual(second, first, 'the same Pi id must not reconnect two invocations');
   assert.equal(ids.finish('pi-1'), second);
   const orphan = ids.finish('pi-unknown'); assert.ok(orphan && orphan !== first && orphan !== second, 'a finish without a start gets its own identity');
+});
+
+test('unexpectedErrorSummary extracts name, short code and redacted message without leaking secrets or SQL parameters', () => {
+  const turn = new Redactor(), deployment = new Redactor();
+  turn.add('turn-runtime-secret-xyz');
+  deployment.add('deploy-app-secret-999');
+
+  const pgErr = Object.assign(
+    new Error('duplicate key value violates unique constraint "channel_service_turn_messages_pkey" for turn-runtime-secret-xyz'),
+    {
+      name: 'PostgresError',
+      code: '23505',
+      detail: 'Key (turn_id, sequence)=(secret-chat-body-NEVER-LEAK, 1) already exists.',
+      query: 'INSERT INTO channel_service_turn_messages VALUES ($1, $2, $3)',
+      parameters: ['NEVER_LEAK_PARAM'],
+    },
+  );
+  const pgSummary = unexpectedErrorSummary(pgErr, [turn, deployment]);
+  assert.equal(pgSummary, 'PostgresError (23505): duplicate key value violates unique constraint "channel_service_turn_messages_pkey" for [REDACTED]');
+  assert.ok(!pgSummary.includes('turn-runtime-secret-xyz'));
+  assert.ok(!pgSummary.includes('secret-chat-body-NEVER-LEAK'));
+  assert.ok(!pgSummary.includes('NEVER_LEAK_PARAM'));
+
+  const token = 'ghp_' + 'B'.repeat(36);
+  const netErr = new TypeError(`fetch failed to postgres://admin:pa55word@db.internal/app with ${token} and deploy-app-secret-999`, {
+    cause: Object.assign(new Error('socket closed'), { code: 'ECONNRESET' }),
+  });
+  const netSummary = unexpectedErrorSummary(netErr, [turn, deployment]);
+  assert.equal(netSummary, 'TypeError (ECONNRESET): fetch failed to postgres://[REDACTED]@db.internal/app with [REDACTED] and [REDACTED]');
+  assert.ok(!netSummary.includes('pa55word'));
+  assert.ok(!netSummary.includes(token));
+  assert.ok(!netSummary.includes('deploy-app-secret-999'));
+
+  // Rejects arbitrary/unsafe error codes and never dumps arbitrary non-Error objects.
+  const badCodeErr = Object.assign(new Error('plain failure'), { code: 'not a safe code with spaces' });
+  assert.equal(unexpectedErrorSummary(badCodeErr, []), 'Error: plain failure');
+  assert.equal(unexpectedErrorSummary(new Error(''), []), 'Error');
+  assert.equal(unexpectedErrorSummary({ secret: 'must-not-appear' }, []), 'object');
+  const longSummary = unexpectedErrorSummary(new Error('a'.repeat(500)), [], 40);
+  assert.ok(longSummary.startsWith('Error: '));
+  assert.equal(Array.from(longSummary.slice('Error: '.length)).length, 40);
 });

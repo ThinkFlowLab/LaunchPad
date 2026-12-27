@@ -10,6 +10,63 @@ import { bindingScope } from '../../../../dist/channels/service-bindings.js';
 import { ChannelConsole } from '../../../../dist/channels/console.js';
 import { TaskEngine } from '../../../../dist/agent/engine.js';
 import { channelAll, channelGet } from '../../../../dist/channels/repo.js';
+import { registerRoleHarness } from '../../../../dist/roles/harness.js';
+import { createTaskToolDispatcher } from '../../../../dist/roles/task-tools.js';
+import { toolArguments } from '../../../../dist/agent/tool-context.js';
+import { stageMessageLimit } from '../../../../dist/service-roles/stage-messages.js';
+
+// Test-only harness that executes all tool_calls returned in a single model step concurrently with Promise.all,
+// reproducing Pi's parallel tool execution within a turn (#453).
+const parallelHarness = 'scripted-parallel';
+registerRoleHarness({
+  id: parallelHarness,
+  version: 'test',
+  listed: false,
+  session: 'checkpoint_transcript',
+  events: 'tool_observations',
+  kinds: ['controller', 'writer', 'observer', 'evaluator'],
+  capabilities: {
+    raw_evidence: 'control_plane_tools',
+    cancel: 'abort_signal',
+    isolation: 'none',
+    version_binding: true,
+    output_validation: true,
+    fresh_context: true,
+    recovery: ['checkpoint_restore', 'rebuilt_from_task_records'],
+  },
+  steered_turns: true,
+}, spec => async services => {
+  const steering = spec.pi?.service, maxTurns = spec.maxTurns ?? 32, tools = spec.tools ?? [];
+  const messages = [{ role: 'system', content: spec.system }, { role: 'user', content: spec.prompt }];
+  const join = added => { for (const content of added ?? []) messages.push({ role: 'user', content }); };
+  if (steering) join(steering.steer());
+  const dispatcher = createTaskToolDispatcher(spec, { includeSubmissionDetails: true });
+  try {
+    for (let turn = 0; turn < maxTurns; turn++) {
+      await services.guard();
+      const { value } = await services.request({ messages, tools, tool_choice: tools.length ? 'auto' : 'none' }, `turn:${turn}`);
+      const message = value?.choices?.[0]?.message;
+      const calls = Array.isArray(message?.tool_calls) ? message.tool_calls : [];
+      steering?.responded(calls.length > 0);
+      if (!calls.length) return spec.onTurnEnd({ text: spec.redactor.text(typeof message?.content === 'string' ? message.content : '') });
+      messages.push(spec.redactor.clean({ role: 'assistant', content: typeof message.content === 'string' ? message.content : null, tool_calls: calls }));
+      const outputs = await Promise.all(calls.map(async c => {
+        await services.guard();
+        const args = toolArguments(c);
+        const out = args === null || typeof args !== 'object' || Array.isArray(args)
+          ? { observation: { error: 'invalid_arguments', detail: 'Tool arguments must be a JSON object.' } }
+          : await dispatcher.call(dispatcher.token, { id: c.id, name: c.function.name, arguments: args, transport: 'mailbox' });
+        return { id: c.id, out };
+      }));
+      for (const { id, out } of outputs) {
+        messages.push({ role: 'tool', tool_call_id: id, content: JSON.stringify(out.observation) });
+        if (out.submitted) return dispatcher.result;
+      }
+      if (steering) join((await steering.boundary()).messages);
+    }
+    throw new Error('parallel_test_turn_limit');
+  } finally { await dispatcher.close(); }
+});
 
 // Progress messages of service roles (#435) and their turns without a step limit. Feishu and the model are local protocol fixtures.
 const reply = (res, message) => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ choices: [{ message }], usage: { prompt_tokens: 12, completion_tokens: 4 } })); };
@@ -362,4 +419,154 @@ test('assistant turns and own tasks have no step limit: a long group answer, a l
   const continued = await completedHistory(f, conversation, message);
   assert.match(continued.events.filter(e => e.type === 'reply').at(-1).data.text, /第 21 轮：独立任务查了 12 次/);
   assert.equal(copyGet(h.store, 'SELECT rounds FROM service_role_own_tasks WHERE id=?', own.id).rounds, 21);
+});
+
+test('concurrent send_message calls in one group turn step serialize without PK collisions and return stage_message_limit above quota (#453)', async t => {
+  const f = await group(t), { h, chat } = f;
+  await seed(h.store, 'UPDATE channel_service_bindings SET harness=? WHERE chat_id=?', parallelHarness, chat.id);
+
+  // Inject staggered async delays on stage queueing so any missing lock/queue deterministically collides.
+  const origRun = f.service.serviceSessions.run.bind(f.service.serviceSessions);
+  f.service.serviceSessions.run = turn => origRun({
+    ...turn,
+    ...(turn.stage ? {
+      stage: async m => {
+        await new Promise(resolve => setTimeout(resolve, Math.max(0, (12 - m.sequence) * 2)));
+        return turn.stage(m);
+      },
+    } : {}),
+  });
+
+  const totalCalls = stageMessageLimit + 2;
+  f.modelState.respond = async (body, res) => {
+    const seen = observations(body);
+    if (!seen.length) {
+      return reply(res, {
+        role: 'assistant',
+        content: null,
+        tool_calls: Array.from({ length: totalCalls }, (_, i) => ({
+          id: `parallel-group-${i + 1}`,
+          type: 'function',
+          function: { name: 'send_message', arguments: JSON.stringify({ text: `并发群进展 #${i + 1}` }) },
+        })),
+      });
+    }
+    return say(res, `群并发收尾：成功 ${seen.filter(r => r.sent).length} 条，限流 ${seen.filter(r => r.error === 'stage_message_limit').length} 条。`);
+  };
+
+  const receipt = await post(h, f.id, inGroup('并发发多条阶段消息', 'ou_bob'));
+  const doneInbox = await inbox(f, receipt);
+  assert.equal(doneInbox.state, 'completed', doneInbox.error);
+  await until(() => position(f, '群并发收尾：成功 10 条，限流 2 条') >= 0);
+
+  const results = observations(f.requests.at(-1));
+  assert.equal(results.length, totalCalls);
+  const succeeded = results.map((r, i) => ({ ...r, text: `并发群进展 #${i + 1}` })).filter(r => r.sent === true);
+  const refused = results.map((r, i) => ({ ...r, text: `并发群进展 #${i + 1}` })).filter(r => r.error === 'stage_message_limit');
+  assert.equal(succeeded.length, stageMessageLimit);
+  assert.equal(refused.length, totalCalls - stageMessageLimit);
+  const bySeq = [...succeeded].sort((a, b) => a.sequence - b.sequence);
+  assert.deepEqual(
+    bySeq.map(r => [r.sent, r.sequence, r.remaining]),
+    Array.from({ length: stageMessageLimit }, (_, i) => [true, i + 1, stageMessageLimit - 1 - i]),
+  );
+  for (const overflow of refused) {
+    assert.deepEqual([overflow.error, overflow.sent, overflow.sent_count, overflow.remaining], ['stage_message_limit', false, stageMessageLimit, 0]);
+  }
+
+  const turn = await channelGet(h.store, 'SELECT * FROM channel_service_turns WHERE source_message=?', receipt.value.operation_id);
+  assert.equal(turn.state, 'completed');
+  assert.equal(turn.error, null);
+  const stored = await f.service.serviceSessions.messages(turn.id);
+  assert.deepEqual(
+    stored.map(m => [m.sequence, m.text]),
+    bySeq.map(r => [r.sequence, r.text]),
+  );
+  const outboxStages = await channelAll(h.store, "SELECT idempotency_key FROM channel_outbox WHERE source_event=? AND idempotency_key LIKE '%:stage:%'", receipt.value.operation_id);
+  assert.deepEqual(
+    outboxStages.map(r => r.idempotency_key).sort((a, b) => Number(a.split(':').at(-1)) - Number(b.split(':').at(-1))),
+    Array.from({ length: stageMessageLimit }, (_, i) => `${receipt.value.operation_id}:stage:${i + 1}`),
+  );
+  for (const overflow of refused) {
+    assert.equal(position(f, overflow.text), -1);
+  }
+});
+
+test('concurrent send_message calls in one management turn step serialize cleanly in both Feishu private chat and web console (#453)', async t => {
+  const f = await channelFixture(t), { h } = f;
+  await seed(h.store, "UPDATE service_roles SET harness=? WHERE id='management-assistant'", parallelHarness);
+
+  const origStageMessage = f.service.management.stageMessage;
+  f.service.management.stageMessage = async (actor, conversation, input, message, text, sequence, replyTarget) => {
+    await new Promise(resolve => setTimeout(resolve, Math.max(0, (12 - sequence) * 2)));
+    return origStageMessage(actor, conversation, input, message, text, sequence, replyTarget);
+  };
+
+  const totalCalls = stageMessageLimit + 2;
+  const parallelResponder = prefix => async (body, res) => {
+    const seen = observations(body);
+    if (!seen.length) {
+      return reply(res, {
+        role: 'assistant',
+        content: null,
+        tool_calls: Array.from({ length: totalCalls }, (_, i) => ({
+          id: `parallel-mgmt-${prefix}-${i + 1}`,
+          type: 'function',
+          function: { name: 'send_message', arguments: JSON.stringify({ text: `${prefix}进展 #${i + 1}` }) },
+        })),
+      });
+    }
+    return say(res, `${prefix}收尾：成功 ${seen.filter(r => r.sent).length} 条，限流 ${seen.filter(r => r.error === 'stage_message_limit').length} 条。`);
+  };
+
+  // 1. Feishu private chat: all 10 staged messages get distinct :stage:1..10 outbox keys without collision or limit bypass.
+  f.modelState.respond = parallelResponder('私聊并发');
+  const dmReceipt = await post(h, f.id, envelope('私聊并发阶段消息测试'));
+  const dmDone = await finished(h, dmReceipt.value.operation_id);
+  assert.equal(dmDone.state, 'completed', dmDone.error);
+  await until(() => position(f, '私聊并发收尾：成功 10 条，限流 2 条') >= 0);
+
+  const dmResults = observations(f.requests.at(-1));
+  assert.equal(dmResults.length, totalCalls);
+  const dmSucceeded = dmResults.map((r, i) => ({ ...r, text: `私聊并发进展 #${i + 1}` })).filter(r => r.sent === true);
+  const dmRefused = dmResults.map((r, i) => ({ ...r, text: `私聊并发进展 #${i + 1}` })).filter(r => r.error === 'stage_message_limit');
+  assert.equal(dmSucceeded.length, stageMessageLimit);
+  assert.equal(dmRefused.length, totalCalls - stageMessageLimit);
+  const dmBySeq = [...dmSucceeded].sort((a, b) => a.sequence - b.sequence);
+  assert.deepEqual(
+    dmBySeq.map(r => [r.sent, r.sequence, r.remaining]),
+    Array.from({ length: stageMessageLimit }, (_, i) => [true, i + 1, stageMessageLimit - 1 - i]),
+  );
+  for (const overflow of dmRefused) {
+    assert.deepEqual([overflow.error, overflow.sent, overflow.sent_count, overflow.remaining], ['stage_message_limit', false, stageMessageLimit, 0]);
+  }
+  const dmEvents = copyAll(h.store, "SELECT data FROM management_events WHERE message_id=? AND type='message' ORDER BY sequence", dmDone.message_id).map(e => JSON.parse(e.data));
+  assert.deepEqual(
+    dmEvents.map(e => [e.sequence, e.remaining, e.text]),
+    dmBySeq.map(r => [r.sequence, r.remaining, r.text]),
+  );
+  const dmOutboxStages = await channelAll(h.store, "SELECT idempotency_key FROM channel_outbox WHERE source_event=? AND idempotency_key LIKE '%:stage:%'", dmReceipt.value.operation_id);
+  assert.deepEqual(
+    dmOutboxStages.map(r => r.idempotency_key).sort((a, b) => Number(a.split(':').at(-1)) - Number(b.split(':').at(-1))),
+    Array.from({ length: stageMessageLimit }, (_, i) => `${dmReceipt.value.operation_id}:stage:${i + 1}`),
+  );
+  for (const overflow of dmRefused) {
+    assert.equal(position(f, overflow.text), -1);
+  }
+
+  // 2. Web console conversation: exact sequence 1..10 in management_events, 11..12 refused with stage_message_limit.
+  f.modelState.respond = parallelResponder('控制台并发');
+  const { history } = await web(f, '控制台并发阶段消息测试');
+  const webResults = observations(f.requests.at(-1));
+  const webSucceeded = webResults.map((r, i) => ({ ...r, text: `控制台并发进展 #${i + 1}` })).filter(r => r.sent === true);
+  const webRefused = webResults.map((r, i) => ({ ...r, text: `控制台并发进展 #${i + 1}` })).filter(r => r.error === 'stage_message_limit');
+  assert.equal(webSucceeded.length, stageMessageLimit);
+  assert.equal(webRefused.length, totalCalls - stageMessageLimit);
+  const webBySeq = [...webSucceeded].sort((a, b) => a.sequence - b.sequence);
+  const webMessages = history.events.filter(e => e.type === 'message');
+  assert.deepEqual(
+    webMessages.map(e => [e.data.sequence, e.data.remaining, e.data.text]),
+    webBySeq.map(r => [r.sequence, r.remaining, r.text]),
+  );
+  assert.equal(history.events.find(e => e.type === 'reply').data.text, '控制台并发收尾：成功 10 条，限流 2 条。');
 });

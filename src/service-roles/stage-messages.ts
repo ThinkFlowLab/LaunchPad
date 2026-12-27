@@ -37,17 +37,59 @@ export const stageMessageInstructions = `${credentialSafetyInstructions} Keep pe
 /** Multi-message result contract for group scheduled timer turns (#379): no empty progress chatter, separate result messages allowed. */
 export const scheduledStageMessageInstructions = `${credentialSafetyInstructions} You have ${sendMessageName} available to post completed, independent result messages to this group during this timer turn (never for opening announcements or empty progress chatter such as "starting", "fetching data", "still working", "正在查询", "仍在执行", or "请稍候"). ${scheduledAllowance}`;
 
+export interface StageMessageLimitReached {
+  limitReached: true;
+  sent: number;
+}
+export interface StageMessagePosted {
+  limitReached?: false;
+  sequence: number;
+  remaining: number;
+}
+export type StageMessageCommitResult = StageMessagePosted | StageMessageLimitReached;
+
 /**
- * Answers one send_message call. `sent` counts this turn's delivered progress messages and `limit` is what the turn allows now;
- * `post` records and queues the redacted text (and optional resolved Feishu reply target) with its 1-based sequence and throws
- * when the turn's source no longer allows sending (that ends the turn).
+ * Serializes async operations within a single turn in FIFO order.
+ * A rejection from one call never poisons subsequent queued calls.
  */
-export async function stageMessage(
+export function createStageMessageQueue(): <T>(work: () => Promise<T>) => Promise<T> {
+  let tail: Promise<void> = Promise.resolve();
+  return <T>(work: () => Promise<T>): Promise<T> => {
+    const run = tail.then(work);
+    tail = run.then(() => undefined, () => undefined);
+    return run;
+  };
+}
+
+function stageMessageLimitResponse(sent: number): Json {
+  return {
+    error: 'stage_message_limit',
+    sent: false,
+    sent_count: sent,
+    remaining: 0,
+    detail: `This turn already sent ${sent} progress messages, the most allowed now (each new message merged into the turn allows one more); nothing was sent. Continue the work and give the conclusion in your final answer, which is still sent automatically.`,
+  };
+}
+
+function stageMessageSentResponse(sequence: number, remaining: number, target?: ResolvedReplyTarget): Json {
+  return {
+    sent: true,
+    sequence,
+    remaining,
+    ...(target ? { reply_target: formatReplyTargetObservation(target) } : {}),
+    notice: (remaining ? `${remaining} more progress messages may be sent in this turn.` : 'That was the last progress message allowed in this turn unless new messages are merged into it.') + ' Your final answer is still sent automatically when the turn ends.',
+  };
+}
+
+/**
+ * Validates one send_message call, resolves an optional Feishu reply target, and delegates limit checking,
+ * sequence allocation, queueing and persistence to `commit` so callers can execute them atomically (e.g. inside
+ * a serialized per-turn queue and database transaction).
+ */
+export async function stageMessageAtomic(
   args: unknown,
-  sent: number,
-  post: (text: string, sequence: number, target?: ResolvedReplyTarget) => void | Promise<void>,
+  commit: (text: string, target?: ResolvedReplyTarget) => StageMessageCommitResult | Promise<StageMessageCommitResult>,
   redact: (value: string) => string,
-  limit = stageMessageLimit,
   resolveTarget?: (input: Json) => ({ target: ResolvedReplyTarget | null } | { error: string; detail: string }) | Promise<{ target: ResolvedReplyTarget | null } | { error: string; detail: string }>,
 ): Promise<Json> {
   const input = args && typeof args === 'object' && !Array.isArray(args) ? args as Json : null;
@@ -60,11 +102,30 @@ export async function stageMessage(
     if ('error' in resolved) return resolved;
     target = resolved.target ?? undefined;
   }
-  if (sent >= limit) return { error: 'stage_message_limit', sent: false, sent_count: sent, remaining: 0,
-    detail: `This turn already sent ${sent} progress messages, the most allowed now (each new message merged into the turn allows one more); nothing was sent. Continue the work and give the conclusion in your final answer, which is still sent automatically.` };
-  const sequence = sent + 1, remaining = limit - sequence;
-  await post(redact(input.text), sequence, target);
-  return { sent: true, sequence, remaining,
-    ...(target ? { reply_target: formatReplyTargetObservation(target) } : {}),
-    notice: (remaining ? `${remaining} more progress messages may be sent in this turn.` : 'That was the last progress message allowed in this turn unless new messages are merged into it.') + ' Your final answer is still sent automatically when the turn ends.' };
+  const outcome = await commit(redact(input.text), target);
+  if (outcome.limitReached) return stageMessageLimitResponse(outcome.sent);
+  return stageMessageSentResponse(outcome.sequence, outcome.remaining, target);
+}
+
+/**
+ * Answers one send_message call. `sent` counts this turn's delivered progress messages (or reads the latest count lazily)
+ * and `limit` is what the turn allows now; `post` records and queues the redacted text (and optional resolved Feishu reply
+ * target) with its 1-based sequence and throws when the turn's source no longer allows sending (that ends the turn).
+ */
+export async function stageMessage(
+  args: unknown,
+  sent: number | (() => number | Promise<number>),
+  post: (text: string, sequence: number, target?: ResolvedReplyTarget) => void | Promise<void>,
+  redact: (value: string) => string,
+  limit: number | (() => number) = stageMessageLimit,
+  resolveTarget?: (input: Json) => ({ target: ResolvedReplyTarget | null } | { error: string; detail: string }) | Promise<{ target: ResolvedReplyTarget | null } | { error: string; detail: string }>,
+): Promise<Json> {
+  return stageMessageAtomic(args, async (text, target) => {
+    const count = typeof sent === 'function' ? await sent() : sent;
+    const effectiveLimit = typeof limit === 'function' ? limit() : limit;
+    if (count >= effectiveLimit) return { limitReached: true, sent: count };
+    const sequence = count + 1, remaining = Math.max(0, effectiveLimit - sequence);
+    await post(text, sequence, target);
+    return { sequence, remaining };
+  }, redact, resolveTarget);
 }

@@ -1,4 +1,5 @@
 import { configuredRedactor, publicContent, publicText, registeredRedactor } from '../core/redaction.js';
+import { unexpectedErrorSummary } from '../harness/service-progress.js';
 import { TaskRecords } from '../tasks/service.js';
 import { readTask } from '../tasks/repo/tasks.js';
 import { oldRow } from '../tasks/repo/shape.js';
@@ -1614,7 +1615,7 @@ export class ChannelService {
           if(turn)await this.turnMessages.release(turn.id);
           if(this.stopped)return;
           await channelRun(this.store, "UPDATE channel_inbox SET state='failed',error=? WHERE id=?",errorCode(error),row.id);
-          await this.handleGroupServiceFailure(row,e,chat,binding,error,turn?.error_detail?String(turn.error_detail):undefined,mergedDirect);
+          await this.handleGroupServiceFailure(row,e,chat,binding,error,turn?.error_detail?String(turn.error_detail):undefined,mergedDirect,turn?.id?String(turn.id):undefined);
         }).catch(error=>console.error('[channels] group message failure not recorded:',errorCode(error))).finally(()=>this.business.delete(chat.id));
         this.business.set(chat.id,work);return;
       }
@@ -1888,12 +1889,26 @@ export class ChannelService {
       const binding=chat?await this.serviceBindings.get(String(chat.id)):undefined;
       if(!chat||!binding)return;
       const turn=meta.source==='schedule'
-        ? await channelGet(this.store,'SELECT error_detail FROM channel_service_turns WHERE chat_id=? AND source_message=?',chat.id,'schedule:'+meta.sourceId)
+        ? await channelGet(this.store,'SELECT id,error_detail FROM channel_service_turns WHERE chat_id=? AND source_message=?',chat.id,'schedule:'+meta.sourceId)
         : meta.source==='event_subscription'
-        ? await channelGet(this.store,'SELECT error_detail FROM channel_service_turns WHERE chat_id=? AND source_message=?',chat.id,'event_sub:'+meta.sourceId)
-        : await channelGet(this.store,'SELECT error_detail FROM channel_service_turns WHERE chat_id=? AND (source_message=? OR source_message LIKE ?) ORDER BY created_at DESC,seq DESC LIMIT 1',
+        ? await channelGet(this.store,'SELECT id,error_detail FROM channel_service_turns WHERE chat_id=? AND source_message=?',chat.id,'event_sub:'+meta.sourceId)
+        : await channelGet(this.store,'SELECT id,error_detail FROM channel_service_turns WHERE chat_id=? AND (source_message=? OR source_message LIKE ?) ORDER BY created_at DESC,seq DESC LIMIT 1',
             chat.id,'task_result:'+meta.sourceId,'task_result:'+meta.sourceId+':r%');
-      const rawDetail=(error instanceof TaskError&&error.detail?error.detail:undefined)??(turn?.error_detail?String(turn.error_detail):undefined);
+      const known=error instanceof HttpError||error instanceof TaskError;
+      const turnDetail=turn?.error_detail?String(turn.error_detail):undefined;
+      const rawDetail=(error instanceof TaskError&&error.detail?error.detail:undefined)
+        ??turnDetail
+        ??(!known?unexpectedErrorSummary(error,[configuredRedactor(this.store)]):undefined);
+      if(!known&&!turnDetail){
+        console.error('[channels] unexpected group background error:',{
+          chat_id:String(chat.id),
+          source:meta.source,
+          source_id:meta.sourceId,
+          ...(turn?.id?{turn_id:String(turn.id)}:{}),
+          code,
+          detail:rawDetail,
+        });
+      }
       await this.notifyGroupMaintainerFailure(chat,binding,code,category,rawDetail,meta);
     }catch(failure){console.error('[channels] group failure alert not sent:',errorCode(failure));}
   }
@@ -1905,10 +1920,23 @@ export class ChannelService {
     error:unknown,
     turnErrorDetail:string|undefined,
     mergedDirect:boolean,
+    turnId?:string,
   ):Promise<void> {
     const code=errorCode(error);
     const category=serviceFailureCategory(code);
-    const rawDetail=(error instanceof TaskError&&error.detail?error.detail:undefined)??turnErrorDetail;
+    const known=error instanceof HttpError||error instanceof TaskError;
+    const rawDetail=(error instanceof TaskError&&error.detail?error.detail:undefined)
+      ??turnErrorDetail
+      ??(!known?unexpectedErrorSummary(error,[configuredRedactor(this.store)]):undefined);
+    if(!known&&!turnErrorDetail){
+      console.error('[channels] unexpected group service error:',{
+        chat_id:String(chat.id),
+        inbox_id:String(row.id),
+        ...(turnId?{turn_id:turnId}:{}),
+        code,
+        detail:rawDetail,
+      });
+    }
     const alertResult=category
       ? await this.notifyGroupMaintainerFailure(chat,binding,code,category,rawDetail,{source:'message',sourceId:String(row.id)})
       : {notified:false,queued:false};
@@ -2389,7 +2417,16 @@ export class ChannelService {
         } catch (error) {
           if (this.stopped) return;
           if(row.state==='submitted')await this.turnMessages.release(row.message_id);
-          await channelRun(this.store, "UPDATE channel_inbox SET state='failed',error=? WHERE id=?", errorCode(error), row.id);
+          const code = errorCode(error);
+          if (!(error instanceof HttpError || error instanceof TaskError)) {
+            console.error('[channels] unexpected inbox error:', {
+              chat_id: chat ?? null,
+              inbox_id: String(row.id),
+              code,
+              detail: unexpectedErrorSummary(error, [configuredRedactor(this.store)]),
+            });
+          }
+          await channelRun(this.store, "UPDATE channel_inbox SET state='failed',error=? WHERE id=?", code, row.id);
           // Stable public diagnostics never contain request contents, project data or credentials.
           const e = this.store.secrets.open(row.payload, 'channel-event:' + row.id) as unknown as ChannelEvent;
           // A group message nobody addressed to the bot fails silently: only the inbox record keeps the fault.

@@ -282,3 +282,120 @@ test('maintainer failure alert links route non-member super_admins to global deb
   assert.doesNotMatch(sentTo(f2, 'oc_non_member_dm')[0], new RegExp(`/#/settings/feishu/conversations/${f2.chat.id}`));
   assert.match(sentTo(f2, 'oc_non_member_dm')[0], new RegExp(`https://console\\.example\\.test/#/identity/feishu/groups/${f2.chat.id}`));
 });
+
+test('unexpected non-HttpError/TaskError group turn exceptions persist redacted error_detail, surface in maintainer alerts, and log structured diagnostics (#453)', async t => {
+  const f = await setupGroup(t, { participation: 'mentions', withMaintainerDm: true });
+  const secretToken = 'ghp_1234567890abcdef1234567890abcdef1234';
+  const logged = [];
+  const origConsoleError = console.error;
+  console.error = (...args) => logged.push(args);
+  t.after(() => { console.error = origConsoleError; });
+
+  // Throw a PostgresError-shaped unexpected error inside a group turn tool call.
+  f.service.serviceSessions.own.invoke = async () => {
+    throw Object.assign(
+      new Error(`duplicate key value violates unique constraint "channel_service_turn_messages_pkey" (${secretToken})`),
+      {
+        name: 'PostgresError',
+        code: '23505',
+        detail: 'Key (turn_id, sequence)=(RAW_SQL_PARAM_SECRET, 1) already exists.',
+        query: 'INSERT INTO channel_service_turn_messages VALUES ($1, $2)',
+        parameters: ['RAW_SQL_PARAM_SECRET'],
+      },
+    );
+  };
+  f.modelState.respond = async (_body, res) => call(res, 'start_own_task');
+
+  const asked = await post(f.h, f.id, inGroup('触发未知数据库异常 GROUP_SECRET_MESSAGE_BODY', 'ou_bob'));
+  const inbox = await done(f, asked);
+  assert.deepEqual([inbox.state, inbox.error], ['failed', 'channel_processing_failed']);
+
+  const turn = await channelGet(f.h.store, 'SELECT * FROM channel_service_turns WHERE source_message=?', asked.value.operation_id);
+  assert.equal(turn.state, 'failed');
+  assert.equal(turn.error, 'conversation_failed');
+  assert.match(turn.error_detail, /PostgresError \(23505\): duplicate key value violates unique constraint "channel_service_turn_messages_pkey" \(\[REDACTED\]\)/);
+  assert.ok(!turn.error_detail.includes(secretToken));
+  assert.ok(!turn.error_detail.includes('RAW_SQL_PARAM_SECRET'));
+  assert.ok(!turn.error_detail.includes('GROUP_SECRET_MESSAGE_BODY'));
+
+  // Console turn view & step events project the redacted error_detail cleanly.
+  const view = (await f.admin(`/api/channels/chats/${f.chat.id}/conversation`)).value;
+  assert.equal(view.turns[0].error_detail, turn.error_detail);
+  const steps = (await f.admin(`/api/channels/chats/${f.chat.id}/turns/${turn.id}`)).value;
+  const errStep = steps.events.find(e => e.type === 'error');
+  assert.equal(errStep.error, 'conversation_failed');
+  assert.equal(errStep.detail, turn.error_detail);
+
+  // Maintainer DM alert shows the redacted technical reason without secrets, SQL parameters or group chat body.
+  await until(() => sentTo(f, 'oc_owner_dm').length === 1);
+  const alertText = sentTo(f, 'oc_owner_dm')[0];
+  assert.match(alertText, /错误码：channel_processing_failed/);
+  assert.match(alertText, /PostgresError \(23505\): duplicate key value violates unique constraint/);
+  assert.ok(!alertText.includes(secretToken));
+  assert.ok(!alertText.includes('RAW_SQL_PARAM_SECRET'));
+  assert.ok(!alertText.includes('GROUP_SECRET_MESSAGE_BODY'));
+
+  // Direct @ group chat only receives the minimal jargon-free notice, never technical DB errors.
+  await until(() => sentTo(f, 'oc_group').length === 1);
+  assert.match(sentTo(f, 'oc_group')[0], /暂时遇到服务异常未能回复，已通知维护人处理，请稍后再试。/);
+  assert.doesNotMatch(sentTo(f, 'oc_group')[0], /PostgresError|23505|channel_processing_failed/);
+
+  // Server emits exactly one structured redacted console.error for the unexpected turn failure (no duplicate service log).
+  const turnLogs = logged.filter(entry => entry[0] === '[channels] unexpected group turn error:');
+  assert.equal(turnLogs.length, 1);
+  assert.equal(turnLogs[0][1].chat_id, f.chat.id);
+  assert.equal(turnLogs[0][1].turn_id, turn.id);
+  assert.equal(turnLogs[0][1].inbox_id, asked.value.operation_id);
+  assert.equal(turnLogs[0][1].code, 'conversation_failed');
+  assert.equal(turnLogs[0][1].detail, turn.error_detail);
+  assert.equal(logged.filter(entry => entry[0] === '[channels] unexpected group service error:').length, 0);
+  assert.ok(!JSON.stringify(logged).includes(secretToken));
+  assert.ok(!JSON.stringify(logged).includes('RAW_SQL_PARAM_SECRET'));
+  assert.ok(!JSON.stringify(logged).includes('GROUP_SECRET_MESSAGE_BODY'));
+});
+
+test('unexpected errors outside group turn creation still log redacted diagnostics and surface in background schedule alerts (#453)', async t => {
+  const f = await setupGroup(t, { participation: 'mentions', withMaintainerDm: true });
+  const secretToken = 'sk-proj-secret1234567890abcdef';
+  const logged = [];
+  const origConsoleError = console.error;
+  console.error = (...args) => logged.push(args);
+  t.after(() => { console.error = origConsoleError; });
+
+  // Simulate an unexpected failure before channel_service_turns is created in a group scheduled timer run.
+  f.service.serviceSessions.run = async () => {
+    throw Object.assign(new Error(`pg pool exhausted postgres://bot:hunter2@db/launchpad (${secretToken})`), { code: '08006' });
+  };
+
+  const created = await f.admin(`/api/channels/chats/${f.chat.id}/schedules`, 'POST', {
+    name: '意外异常巡检',
+    prompt: '巡检状态',
+    timezone: 'UTC',
+    interval_minutes: 60,
+  });
+  assert.equal(created.status, 201);
+  await f.admin(`/api/channels/schedules/${created.value.schedule.id}/run`, 'POST', {});
+
+  const run = await until(
+    () => channelGet(f.h.store, 'SELECT * FROM channel_schedule_runs WHERE schedule_id=?', created.value.schedule.id),
+    r => r && r.state !== 'running',
+  );
+  assert.equal(run.state, 'failed');
+  assert.equal(run.error, 'channel_schedule_failed');
+
+  await until(() => sentTo(f, 'oc_owner_dm').length === 1);
+  const alertText = sentTo(f, 'oc_owner_dm')[0];
+  assert.match(alertText, /定时任务「意外异常巡检」/);
+  assert.match(alertText, /Error \(08006\): pg pool exhausted postgres:\/\/\[REDACTED\]@db\/launchpad \(\[REDACTED\]\)/);
+  assert.ok(!alertText.includes(secretToken));
+  assert.ok(!alertText.includes('hunter2'));
+
+  const bgLogs = logged.filter(entry => entry[0] === '[channels] unexpected group background error:');
+  assert.equal(bgLogs.length, 1);
+  assert.equal(bgLogs[0][1].chat_id, f.chat.id);
+  assert.equal(bgLogs[0][1].source, 'schedule');
+  assert.equal(bgLogs[0][1].source_id, run.id);
+  assert.match(bgLogs[0][1].detail, /Error \(08006\): pg pool exhausted postgres:\/\/\[REDACTED\]@db\/launchpad \(\[REDACTED\]\)/);
+  assert.ok(!JSON.stringify(bgLogs).includes(secretToken));
+  assert.ok(!JSON.stringify(bgLogs).includes('hunter2'));
+});
