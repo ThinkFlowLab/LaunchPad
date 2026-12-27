@@ -402,12 +402,19 @@ test('PR review prompts, tool schemas, and continuation context empower blocking
     assert.match(normalized, /senior teammate/i, `${label}: must frame judgment like a senior teammate`);
     assert.match(normalized, /actionable:\s*true.*actionable:\s*false/i, `${label}: must explicitly distinguish actionable: true vs actionable: false`);
     assert.match(normalized, /REQUEST_CHANGES.*Check Run|Check Run.*REQUEST_CHANGES/i, `${label}: must note non-blocking suggestions never trigger REQUEST_CHANGES or a failing Check Run`);
+    assert.match(normalized, /Independent technical review boundary/i, `${label}: must state independent technical review boundary`);
+    assert.match(normalized, /sign-offs.*approval counts.*ADR.*merge ordering/i, `${label}: must forbid blocking on repo-owned sign-offs, approval counts, ADR status, or merge ordering`);
+    assert.match(normalized, /neutrally in `summary` only/i, `${label}: must restrict repo process gate notes to neutral summary mentions only`);
+    assert.match(normalized, /mixes unrelated features\/topics or is too broad.*recommend splitting it with clear boundaries right in round 1/i, `${label}: must recommend splitting oversized or mixed PRs right in round 1`);
     assert.match(normalized, /bot_inline_comments.*review_comments\.json/i, `${label}: must point reviewer to bot_inline_comments / review_comments.json`);
     assert.match(normalized, /comment_id.*repost|keep the original thread untouched/i, `${label}: must require passing comment_id to avoid reposting duplicate inline comments`);
     assert.match(normalized, /title.*rule_id|rule_id.*title/i, `${label}: must encourage clear title and applicable rule_id on every finding`);
     assert.match(normalized, /Dismiss review/i, `${label}: must allow restrained mention of GitHub native Dismiss review on trade-offs`);
     assert.match(normalized, /canned boilerplate/i, `${label}: must keep Dismiss review mention restrained without boilerplate spam`);
   }
+  const reviewProfileSystem = flat(workspaceProfile('review.pr', {}).system);
+  assert.match(reviewProfileSystem, /never block \(actionable=true\) on repo-owned process gates.*sign-offs.*approval counts.*ADR.*merge ordering/i);
+  assert.match(reviewProfileSystem, /mixes unrelated features or is too broad.*recommend splitting it with clear boundaries right in round 1/i);
 
   const postProps = postReviewTool.function.parameters.properties.findings.items.properties;
   assert.match(postProps.actionable.description, /blocks merge/i);
@@ -530,6 +537,7 @@ test('PR review prompts, reviewer role, continuation context, and task request e
   // request.ts carries round-aware PR review guidance and mid-run head-change convergence.
   const normalizedRequest = flat(requestSrc);
   assert.match(normalizedRequest, /first review round of this pull request.*complete diff.*linked Issues.*negative\/counterexample.*safe-area\/overlap/i);
+  assert.match(normalizedRequest, /first review round of this pull request.*mixes unrelated features or is too broad.*recommend splitting it with clear boundaries right in round 1/i);
   assert.match(normalizedRequest, /follow-up review round \$\{currentRound\(\)\}.*prioritize verifying and closing each blocker raised in the prior round first/i);
   assert.match(normalizedRequest, /verify each earlier blocking finding against the new head first.*without re-litigating untouched older code.*drip-feeding/i);
 });

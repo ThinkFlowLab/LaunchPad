@@ -135,6 +135,8 @@ test('built-in Manager prompt exercises teammate restraint under same-head block
     'judge like a teammate reading the thread',
     'explicit `@bot` mention',
     'human-to-human `@other` coordination, unrelated local review remarks, or thanks',
+    'When `pending_blockers` wait on missing external verification evidence',
+    'neither supplies that evidence nor is a human `APPROVED` review, maintainer waiver, or explicit `@bot` mention, `ignore_event` instead of re-running a full review to repeat the same gap',
     'only wraps or polls LaunchPad\'s own review verdict rather than a real build/compile/test CI failure',
     '`ignore_event` without posting a redundant report',
   ]) {
