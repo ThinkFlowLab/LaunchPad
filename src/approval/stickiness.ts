@@ -447,8 +447,8 @@ export function stickyIncrementText(review: Pick<StickyIncrementReview, 'increme
   const lines: string[] = [];
   for (const file of review.increment) {
     lines.push(`### ${file.filename} (${file.current?.status ?? file.bound?.status ?? 'unknown'})`);
-    lines.push(...file.removed_lines.map(line => `-${line}`));
-    lines.push(...file.added_lines.map(line => `+${line}`));
+    lines.push(...file.removed_lines.map(line => `-${line.replace(/^[+-]/, '')}`));
+    lines.push(...file.added_lines.map(line => `+${line.replace(/^[+-]/, '')}`));
   }
   return lines.join('\n');
 }

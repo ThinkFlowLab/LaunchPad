@@ -43,13 +43,20 @@ export function buildIncrementMessages(input: {
         filename: file.filename,
         status: file.current?.status ?? file.bound?.status ?? 'unknown',
         // Diff lines are untrusted content; each is kept to the per-line limit.
-        removed_lines: file.removed_lines.map(line => line.slice(0, STICKY_LIMITS.max_increment_line_chars)),
-        added_lines: file.added_lines.map(line => line.slice(0, STICKY_LIMITS.max_increment_line_chars)),
+        removed_lines: sinceApproval(file.removed_lines, '-'),
+        added_lines: sinceApproval(file.added_lines, '+'),
       })),
     },
   });
   return { system: GATE_INCREMENT_SYSTEM, user };
 }
+
+/**
+ * The lines of one side with the sign that tells the model what happened since the approved commit: `-` for a line
+ * the pull request's diff had then and no longer has, `+` for one it has now and had not. The rules keep the sign the
+ * line had in its own patch, which for a removed line is the `+` it was added with.
+ */
+const sinceApproval = (lines: readonly string[], sign: '-' | '+') => lines.map(line => sign + line.replace(/^[+-]/, ''));
 
 export type GateIncrementParse = { ok: true; keep: boolean } | { ok: false; error: 'invalid_output' };
 
