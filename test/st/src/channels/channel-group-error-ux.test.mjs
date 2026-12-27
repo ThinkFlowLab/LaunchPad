@@ -399,3 +399,32 @@ test('unexpected errors outside group turn creation still log redacted diagnosti
   assert.ok(!JSON.stringify(bgLogs).includes(secretToken));
   assert.ok(!JSON.stringify(bgLogs).includes('hunter2'));
 });
+
+test('graceful shutdown via serviceSessions.stop() aborts running group turns as conversation_stopped without unexpected error_detail or logs (#453)', async t => {
+  const f = await setupGroup(t, { participation: 'mentions', withMaintainerDm: true });
+  const started = gate(t);
+  const logged = [];
+  const origConsoleError = console.error;
+  console.error = (...args) => logged.push(args);
+  t.after(() => { console.error = origConsoleError; });
+
+  f.modelState.respond = async (_body, res) => {
+    started.release();
+    await new Promise(() => {});
+    say(res, 'unreachable');
+  };
+
+  const asked = await post(f.h, f.id, inGroup('停机中止测试', 'ou_bob'));
+  await started.wait;
+  f.service.serviceSessions.stop();
+
+  const turn = await until(
+    () => channelGet(f.h.store, 'SELECT state,error,error_detail FROM channel_service_turns WHERE source_message=?', asked.value.operation_id),
+    row => row && row.state !== 'running',
+  );
+  assert.equal(turn.state, 'failed');
+  assert.equal(turn.error, 'conversation_stopped');
+  assert.equal(turn.error_detail, null);
+  assert.equal(logged.filter(entry => entry[0] === '[channels] unexpected group turn error:').length, 0);
+  assert.equal(logged.filter(entry => entry[0] === '[channels] unexpected group service error:').length, 0);
+});

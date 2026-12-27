@@ -164,7 +164,7 @@ export class ChannelServiceSessions {
     // Safe shutdown (#1463): the group turns still running are what a pause waits for.
     safeShutdown.provide('group', () => [...this.active.keys()].map(id => ({ kind: 'group_turn', id })));
   }
-  stop(): void { this.stopped = true; for (const controller of this.active.values()) controller.abort(); sshAccess.reconcile(); }
+  stop(): void { this.stopped = true; for (const controller of this.active.values()) controller.abort(new HttpError(409, 'conversation_stopped')); sshAccess.reconcile(); }
   /** Stops a running turn from the console (#435). It sends nothing more; its progress messages already sent stay. */
   /** A restarted process cannot resume a running turn: it ends interrupted (Store start, before turns run). */
   static async interruptRunning(store: Store): Promise<void> {
