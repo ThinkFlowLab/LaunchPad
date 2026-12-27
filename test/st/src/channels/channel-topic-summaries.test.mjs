@@ -5,7 +5,17 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { channelFixture, boundGroup, repositoryAssistant, envelope, post, until } from '../../../fixtures/channel-fixture.mjs';
 import { replyChatCompletion } from '../../../fixtures/openai-sse.mjs';
-import { ChannelTopicSummarizer, queryTopicSummaries, recentTopicSummaryIndex } from '../../../../dist/channels/topic-summaries.js';
+import {
+  ChannelTopicSummarizer,
+  MAX_TOPIC_OUTPUT_TOKENS,
+  MAX_TOPIC_RETRY_OUTPUT_TOKENS,
+  TOPIC_SUMMARY_BASE_BACKOFF_MS,
+  TOPIC_SUMMARY_MAX_BACKOFF_MS,
+  queryTopicSummaries,
+  recentTopicSummaryIndex,
+} from '../../../../dist/channels/topic-summaries.js';
+import { modelCatalog, saveModelMetadata } from '../../../../dist/models/catalog.js';
+import { clearOutputTokenCapCache } from '../../../../dist/models/output-limit.js';
 import { MemoryConsolidationService } from '../../../../dist/memory/consolidation-engine.js';
 import { AssistantComputerService } from '../../../../dist/service-roles/assistant-computers.js';
 import { safeShutdown } from '../../../../dist/maintenance/safe-shutdown.js';
@@ -13,6 +23,15 @@ import { safeShutdown } from '../../../../dist/maintenance/safe-shutdown.js';
 import { seed } from '../../../fixtures/store.mjs';
 import { channelAll, channelGet } from '../../../../dist/channels/repo.js';
 const sayJson = (res, payload) => replyChatCompletion(res, { role: 'assistant', content: JSON.stringify(payload) }, { stream: true, usage: { prompt_tokens: 40, completion_tokens: 20 } });
+const sayRawSse = (res, { content = '', reasoning = '', finishReason = 'stop', usage = { prompt_tokens: 40, completion_tokens: 20 } } = {}) => {
+  res.writeHead(200, { 'content-type': 'text/event-stream' });
+  const delta = { role: 'assistant' };
+  if (reasoning) delta.reasoning_content = reasoning;
+  if (content !== undefined) delta.content = content;
+  res.write(`data: ${JSON.stringify({ id: 'chatcmpl-fixture', object: 'chat.completion.chunk', model: 'fixture', choices: [{ index: 0, delta, finish_reason: null }] })}\n\n`);
+  res.write(`data: ${JSON.stringify({ id: 'chatcmpl-fixture', object: 'chat.completion.chunk', model: 'fixture', choices: [{ index: 0, delta: {}, finish_reason: finishReason }], usage })}\n\n`);
+  res.end('data: [DONE]\n\n');
+};
 const seedMsg = async (service, chat, id, createdAt, content, overrides = {}) => await service.ledger.merge(chat, {
   message_id: id,
   sender_id: overrides.sender_id ?? 'ou_alice',
@@ -283,9 +302,9 @@ test('global concurrency cap (2), running-turn yield, safeShutdown pause, and re
   releaseGate();
   await summarizer.drain();
 
-  // Verify reasoning_effort: 'low' was sent first with bounded max_completion_tokens <= 3072, then retried cleanly without it!
-  assert.ok(seenBodies.some(b => b.reasoning_effort === 'low' && b.max_completion_tokens <= 3072));
-  assert.ok(seenBodies.some(b => b.reasoning_effort === undefined && b.max_completion_tokens <= 3072));
+  // Verify reasoning_effort: 'low' was sent first with bounded max_completion_tokens === MAX_TOPIC_OUTPUT_TOKENS (< 65536), then retried cleanly without it!
+  assert.ok(seenBodies.some(b => b.reasoning_effort === 'low' && b.max_completion_tokens === MAX_TOPIC_OUTPUT_TOKENS));
+  assert.ok(seenBodies.some(b => b.reasoning_effort === undefined && b.max_completion_tokens === MAX_TOPIC_OUTPUT_TOKENS));
 
   // Second tick picks up chat3 while still skipping chat4 (running turn).
   const tick2 = await summarizer.tick(now);
@@ -818,4 +837,319 @@ test('Phase C aborts stale commit when a backfill lands between the captured wat
   assert.deepEqual(batches, [['m_init'], ['m_candidate'], ['m_ghost', 'm_candidate']]);
   const stateAfterCatchUp = (await channelGet(f.h.store, 'SELECT covered_time,covered_message_id FROM channel_topic_summary_state WHERE chat_id=?', chat.id));
   assert.deepEqual({ ...stateAfterCatchUp }, { covered_time: tCand, covered_message_id: 'm_candidate' });
+});
+
+test('reasoning models succeed with enlarged output budget, model cap clamping, and gateway 400 downgrade', async t => {
+  clearOutputTokenCapCache();
+  t.after(() => clearOutputTokenCapCache());
+
+  const f = await channelFixture(t);
+  await repositoryAssistant(f);
+  const chat = await boundGroup(f);
+  await seed(f.h.store, 'DELETE FROM channel_messages WHERE chat_id=?', chat.id);
+
+  let now = Date.parse('2026-06-02T06:00:00Z');
+  const summarizer = new ChannelTopicSummarizer(f.h.store, f.service.ledger, f.service.serviceBindings, f.service.members, {
+    clock: () => now,
+  });
+  t.after(async () => { summarizer.close(); await summarizer.drain(); });
+
+  // 1. Model without capabilities.reasoning=true still emits long thinking; 16384 budget succeeds on first attempt.
+  await seedMsg(f.service, chat, 'r_m1', now - 45 * 60_000, 'Long discussion requiring reasoning tokens before JSON.');
+  const seenLimits = [];
+  f.modelState.respond = async (body, res) => {
+    seenLimits.push(body.max_completion_tokens);
+    assert.ok(body.max_completion_tokens >= 8192, 'must give reasoning model enough headroom beyond old 3072 cap');
+    return sayRawSse(res, {
+      reasoning: 'internal reasoning trace exceeding 3072 tokens',
+      content: JSON.stringify({
+        topics: [{ title: 'Reasoning Budget Success', summary: 'Completed thinking and JSON output.', key_points: [], decisions: [], open_questions: [], message_ids: ['r_m1'] }],
+      }),
+      finishReason: 'stop',
+      usage: { prompt_tokens: 17000, completion_tokens: 4600 },
+    });
+  };
+  assert.equal((await summarizer.tick(now)).launched, 1);
+  await summarizer.drain();
+  assert.deepEqual(seenLimits, [MAX_TOPIC_OUTPUT_TOKENS]);
+  const fence = await f.service.serviceBindings.fence(chat.id);
+  const q1 = await queryTopicSummaries(f.h.store, chat.id, {}, { fence });
+  assert.equal(q1.topics.length, 1);
+  assert.equal(q1.topics[0].title, 'Reasoning Budget Success');
+
+  // 2. Gateway 400 output-limit downgrade protects models whose upstream cap is lower than MAX_TOPIC_OUTPUT_TOKENS.
+  const t2 = now + 60_000;
+  await seedMsg(f.service, chat, 'r_m2', t2, 'Second window under provider 8192 cap.');
+  now = t2 + 31 * 60_000;
+  const downgradeLimits = [];
+  f.modelState.respond = async (body, res) => {
+    downgradeLimits.push(body.max_completion_tokens);
+    if (body.max_completion_tokens > 8192) {
+      res.statusCode = 400;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ error: { message: 'valid range of max_completion_tokens is [1, 8192]' } }));
+      return;
+    }
+    return sayJson(res, {
+      topics: [{ title: 'Downgraded Cap Success', summary: 'Succeeded after gateway 400 downgrade.', key_points: [], decisions: [], open_questions: [], message_ids: ['r_m2'] }],
+    });
+  };
+  assert.equal((await summarizer.tick(now)).launched, 1);
+  await summarizer.drain();
+  assert.deepEqual(downgradeLimits, [MAX_TOPIC_OUTPUT_TOKENS, 8192]);
+
+  // 3. Explicit smaller model metadata cap is respected directly.
+  await saveModelMetadata(f.h.store, f.assistantModel.id, { capabilities: { max_output_tokens: 4096 } });
+  const t3 = now + 60_000;
+  await seedMsg(f.service, chat, 'r_m3', t3, 'Third window under explicit 4096 metadata cap.');
+  now = t3 + 31 * 60_000;
+  const clampedLimits = [];
+  f.modelState.respond = async (body, res) => {
+    clampedLimits.push(body.max_completion_tokens);
+    return sayJson(res, {
+      topics: [{ title: 'Metadata Cap Respected', summary: 'Clamped to 4096.', key_points: [], decisions: [], open_questions: [], message_ids: ['r_m3'] }],
+    });
+  };
+  assert.equal((await summarizer.tick(now)).launched, 1);
+  await summarizer.drain();
+  assert.deepEqual(clampedLimits, [4096]);
+});
+
+test('truncated empty/partial topic responses adapt via one-time budget boost, bounded batch split, and clear diagnostic error', async t => {
+  clearOutputTokenCapCache();
+  t.after(() => clearOutputTokenCapCache());
+
+  const f = await channelFixture(t);
+  await repositoryAssistant(f);
+  const chat = await boundGroup(f);
+  await seed(f.h.store, 'DELETE FROM channel_messages WHERE chat_id=?', chat.id);
+
+  let now = Date.parse('2026-06-02T06:00:00Z');
+  const summarizer = new ChannelTopicSummarizer(f.h.store, f.service.ledger, f.service.serviceBindings, f.service.members, {
+    clock: () => now,
+  });
+  t.after(async () => { summarizer.close(); await summarizer.drain(); });
+
+  // A. Empty response with finish_reason='length' boosts once to MAX_TOPIC_RETRY_OUTPUT_TOKENS when model cap permits.
+  await seedMsg(f.service, chat, 'tr_a1', now - 45 * 60_000, 'Dense window needing boosted budget');
+  const boostCalls = [];
+  f.modelState.respond = async (body, res) => {
+    boostCalls.push(body.max_completion_tokens);
+    if (body.max_completion_tokens < MAX_TOPIC_RETRY_OUTPUT_TOKENS) {
+      return sayRawSse(res, {
+        reasoning: 'thinking exhausted initial budget',
+        content: '',
+        finishReason: 'length',
+        usage: { prompt_tokens: 15000, completion_tokens: body.max_completion_tokens },
+      });
+    }
+    return sayJson(res, {
+      topics: [{ title: 'Boosted Window', summary: 'Recovered with boosted budget.', key_points: [], decisions: [], open_questions: [], message_ids: ['tr_a1'] }],
+    });
+  };
+  assert.equal((await summarizer.tick(now)).launched, 1);
+  await summarizer.drain();
+  assert.deepEqual(boostCalls, [MAX_TOPIC_OUTPUT_TOKENS, MAX_TOPIC_RETRY_OUTPUT_TOKENS]);
+  assert.equal((await channelGet(f.h.store, 'SELECT covered_message_id,last_status FROM channel_topic_summary_state WHERE chat_id=?', chat.id)).covered_message_id, 'tr_a1');
+
+  // B. Provider-downgraded cap skips fruitless boost to 32768 and splits directly into smaller batches at the capped limit.
+  const tB = now + 60_000;
+  for (let i = 1; i <= 4; i++) {
+    await seedMsg(f.service, chat, `tr_b${i}`, tB + i * 1000, `Provider-capped message ${i}`);
+  }
+  now = tB + 35 * 60_000;
+  const providerSplitCalls = [];
+  f.modelState.respond = async (body, res) => {
+    const payload = JSON.parse(body.messages[1].content);
+    const ids = payload.messages.map(m => m.message_id);
+    providerSplitCalls.push({ limit: body.max_completion_tokens, count: ids.length });
+    if (body.max_completion_tokens > 4096) {
+      res.statusCode = 400;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ error: { message: 'max_completion_tokens cannot exceed 4096' } }));
+      return;
+    }
+    if (ids.length > 2) {
+      return sayRawSse(res, {
+        reasoning: 'thinking hit 4096 cap',
+        content: '',
+        finishReason: 'length',
+        usage: { prompt_tokens: 8000, completion_tokens: 4096 },
+      });
+    }
+    return sayJson(res, {
+      topics: [{ title: `Split ${ids.join(',')}`, summary: 'Summarized split half.', key_points: [], decisions: [], open_questions: [], message_ids: ids }],
+    });
+  };
+  assert.equal((await summarizer.tick(now)).launched, 1);
+  await summarizer.drain();
+  assert.deepEqual(providerSplitCalls, [
+    { limit: MAX_TOPIC_OUTPUT_TOKENS, count: 4 },
+    { limit: 4096, count: 4 },
+    { limit: 4096, count: 2 },
+    { limit: 4096, count: 2 },
+  ], 'must not attempt 32768 boost after provider already capped output at 4096');
+  assert.equal((await channelGet(f.h.store, 'SELECT covered_message_id FROM channel_topic_summary_state WHERE chat_id=?', chat.id)).covered_message_id, 'tr_b4');
+
+  // C. Usage-based truncation detection (finish_reason='stop' but completion_tokens === max_output_tokens) splits cleanly when already at capMax.
+  await saveModelMetadata(f.h.store, f.assistantModel.id, { capabilities: { max_output_tokens: 8192 } });
+  const tC = now + 60_000;
+  for (let i = 1; i <= 4; i++) {
+    await seedMsg(f.service, chat, `tr_c${i}`, tC + i * 1000, `Usage-capped message ${i}`);
+  }
+  now = tC + 35 * 60_000;
+  const usageSplitCalls = [];
+  f.modelState.respond = async (body, res) => {
+    const payload = JSON.parse(body.messages[1].content);
+    const ids = payload.messages.map(m => m.message_id);
+    usageSplitCalls.push({ limit: body.max_completion_tokens, ids });
+    if (ids.length > 2) {
+      return sayRawSse(res, {
+        reasoning: 'thinking silently stopped at cap',
+        content: '',
+        finishReason: 'stop',
+        usage: { prompt_tokens: 9000, completion_tokens: 8192 },
+      });
+    }
+    return sayJson(res, {
+      topics: [{ title: `UsageSplit ${ids.join(',')}`, summary: 'Split ok.', key_points: [], decisions: [], open_questions: [], message_ids: ids }],
+    });
+  };
+  assert.equal((await summarizer.tick(now)).launched, 1);
+  await summarizer.drain();
+  assert.deepEqual(usageSplitCalls, [
+    { limit: 8192, ids: ['tr_c1', 'tr_c2', 'tr_c3', 'tr_c4'] },
+    { limit: 8192, ids: ['tr_c1', 'tr_c2'] },
+    { limit: 8192, ids: ['tr_c3', 'tr_c4'] },
+  ]);
+
+  // D. Permanently truncating model fails fast depth-first (8 -> 4 -> 2) without fanning out to right branches and records topic_summary_output_truncated.
+  const tD = now + 60_000;
+  for (let i = 1; i <= 8; i++) {
+    await seedMsg(f.service, chat, `tr_d${i}`, tD + i * 1000, `Always truncated message ${i}`);
+  }
+  now = tD + 35 * 60_000;
+  const failFastCounts = [];
+  f.modelState.respond = async (body, res) => {
+    const payload = JSON.parse(body.messages[1].content);
+    failFastCounts.push(payload.messages.length);
+    return sayRawSse(res, {
+      reasoning: 'always hits cap',
+      content: '{"topics":[{"title":"cut off',
+      finishReason: 'length',
+      usage: { prompt_tokens: 5000, completion_tokens: 8192 },
+    });
+  };
+  assert.equal((await summarizer.tick(now)).launched, 1);
+  await summarizer.drain();
+  assert.deepEqual(failFastCounts, [8, 4, 2], 'depth-first fail-fast must stop after 2 split levels without calling right siblings');
+  const failedTruncState = await channelGet(f.h.store, 'SELECT last_status,last_error,attempts FROM channel_topic_summary_state WHERE chat_id=?', chat.id);
+  assert.deepEqual({ ...failedTruncState }, { last_status: 'failed', last_error: 'topic_summary_output_truncated', attempts: 1 });
+
+  // E. Genuine non-truncated empty response (finish_reason='stop', low usage) must NOT boost or split.
+  await seed(f.h.store, 'UPDATE channel_topic_summary_state SET attempts=0,next_attempt=0 WHERE chat_id=?', chat.id);
+  let emptyCalls = 0;
+  f.modelState.respond = async (_body, res) => {
+    emptyCalls++;
+    return sayRawSse(res, {
+      content: '',
+      finishReason: 'stop',
+      usage: { prompt_tokens: 500, completion_tokens: 12 },
+    });
+  };
+  assert.equal((await summarizer.tick(now + 1000)).launched, 1);
+  await summarizer.drain();
+  assert.equal(emptyCalls, 1, 'non-truncated empty response must fail immediately without split retries');
+  const failedEmptyState = await channelGet(f.h.store, 'SELECT last_error FROM channel_topic_summary_state WHERE chat_id=?', chat.id);
+  assert.equal(failedEmptyState.last_error, 'topic_summary_empty_response');
+});
+
+test('consecutive failures back off exponentially up to 6 hours and recover immediately on model config change', async t => {
+  const f = await channelFixture(t);
+  await repositoryAssistant(f);
+  const chat = await boundGroup(f);
+  await seed(f.h.store, 'DELETE FROM channel_messages WHERE chat_id=?', chat.id);
+
+  let now = Date.parse('2026-06-02T06:00:00Z');
+  await seedMsg(f.service, chat, 'bo_m1', now - 45 * 60_000, 'Message for backoff verification');
+  await saveModelMetadata(f.h.store, f.assistantModel.id, { capabilities: { max_output_tokens: 8192 } });
+
+  const summarizer = new ChannelTopicSummarizer(f.h.store, f.service.ledger, f.service.serviceBindings, f.service.members, {
+    clock: () => now,
+  });
+  t.after(async () => { summarizer.close(); await summarizer.drain(); });
+
+  let mode = 'fail';
+  let calls = 0;
+  f.modelState.respond = async (_body, res) => {
+    calls++;
+    if (mode === 'fail') {
+      return sayRawSse(res, { content: '', finishReason: 'length', usage: { prompt_tokens: 500, completion_tokens: 8192 } });
+    }
+    return sayJson(res, {
+      topics: [{ title: 'Recovered Topic', summary: 'Recovered cleanly after model fix.', key_points: [], decisions: [], open_questions: [], message_ids: ['bo_m1'] }],
+    });
+  };
+
+  // Attempt 1 -> 1 minute backoff.
+  assert.equal((await summarizer.tick(now)).launched, 1);
+  await summarizer.drain();
+  let state = await channelGet(f.h.store, 'SELECT attempts,next_attempt,last_error FROM channel_topic_summary_state WHERE chat_id=?', chat.id);
+  assert.equal(state.attempts, 1);
+  assert.equal(state.next_attempt, now + TOPIC_SUMMARY_BASE_BACKOFF_MS);
+  assert.equal(state.last_error, 'topic_summary_output_truncated');
+  assert.equal((await summarizer.tick(now + TOPIC_SUMMARY_BASE_BACKOFF_MS - 1)).launched, 0);
+
+  // Attempt 2 at +1m -> 2 minute backoff.
+  now += TOPIC_SUMMARY_BASE_BACKOFF_MS;
+  assert.equal((await summarizer.tick(now)).launched, 1);
+  await summarizer.drain();
+  state = await channelGet(f.h.store, 'SELECT attempts,next_attempt FROM channel_topic_summary_state WHERE chat_id=?', chat.id);
+  assert.equal(state.attempts, 2);
+  assert.equal(state.next_attempt, now + 2 * TOPIC_SUMMARY_BASE_BACKOFF_MS);
+
+  // Simulate repeated failures reaching attempts=9 -> next failure caps at 6 hours (not 30m).
+  await seed(f.h.store, 'UPDATE channel_topic_summary_state SET attempts=9,next_attempt=? WHERE chat_id=?', now, chat.id);
+  assert.equal((await summarizer.tick(now)).launched, 1);
+  await summarizer.drain();
+  state = await channelGet(f.h.store, 'SELECT attempts,next_attempt FROM channel_topic_summary_state WHERE chat_id=?', chat.id);
+  assert.equal(state.attempts, 10);
+  assert.equal(state.next_attempt, now + TOPIC_SUMMARY_MAX_BACKOFF_MS);
+
+  // Stays quiet across 30m, 3h, and 5h59m while config is unchanged.
+  assert.equal((await summarizer.tick(now + 30 * 60_000)).launched, 0);
+  assert.equal((await summarizer.tick(now + 3 * 60 * 60_000)).launched, 0);
+  assert.equal((await summarizer.tick(now + TOPIC_SUMMARY_MAX_BACKOFF_MS - 1)).launched, 0);
+
+  // Editing model metadata immediately bypasses the 6h backoff; if the new config hits a single transient error, backoff restarts at 1m.
+  now += 5 * 60_000;
+  await saveModelMetadata(f.h.store, f.assistantModel.id, { capabilities: { max_output_tokens: 16384 } });
+  assert.equal((await summarizer.tick(now)).launched, 1, 'model metadata change must bypass long backoff immediately');
+  await summarizer.drain();
+  state = await channelGet(f.h.store, 'SELECT attempts,next_attempt FROM channel_topic_summary_state WHERE chat_id=?', chat.id);
+  assert.equal(state.attempts, 1, 'failure under newly edited model config must restart backoff from attempt 1');
+  assert.equal(state.next_attempt, now + TOPIC_SUMMARY_BASE_BACKOFF_MS);
+
+  // Simulate a restarted summarizer observing persisted 6h backoff: first tick respects persisted backoff; subsequent model edit recovers immediately.
+  const restarted = new ChannelTopicSummarizer(f.h.store, f.service.ledger, f.service.serviceBindings, f.service.members, {
+    clock: () => now,
+  });
+  t.after(async () => { restarted.close(); await restarted.drain(); });
+  await seed(f.h.store, 'UPDATE channel_topic_summary_state SET attempts=12,next_attempt=? WHERE chat_id=?', now + TOPIC_SUMMARY_MAX_BACKOFF_MS, chat.id);
+  assert.equal((await restarted.tick(now + 60_000)).launched, 0, 'restarted instance must respect persisted backoff while config is unchanged');
+
+  mode = 'ok';
+  await saveModelMetadata(f.h.store, f.assistantModel.id, { capabilities: { max_output_tokens: 32768 } });
+  await modelCatalog(f.h.store).reload();
+  assert.equal((await restarted.tick(now + 120_000)).launched, 1, 'model config edit after restart must immediately bypass backoff');
+  await restarted.drain();
+  state = await channelGet(f.h.store, 'SELECT attempts,next_attempt,last_status,last_error,covered_message_id FROM channel_topic_summary_state WHERE chat_id=?', chat.id);
+  assert.deepEqual({ ...state }, {
+    attempts: 0,
+    next_attempt: 0,
+    last_status: 'completed',
+    last_error: null,
+    covered_message_id: 'bo_m1',
+  });
+  assert.ok(calls >= 5);
 });

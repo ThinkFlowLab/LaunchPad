@@ -6,7 +6,7 @@ import { Redactor, TaskError } from '../agent/common.js';
 import { openModel, type RuntimeModel } from '../agent/model.js';
 import { requestModel } from '../agent/gateway.js';
 import { groupAssistant, modelGaps } from '../service-roles/roles.js';
-import { modelCatalog } from '../models/catalog.js';
+import { DEFAULT_MAX_OUTPUT_TOKENS, modelCapabilities, modelCatalog, modelProtocol } from '../models/catalog.js';
 import { consolidationSettings, evaluateConsolidationWindow } from '../memory/consolidation-storage.js';
 import { localParts } from '../schedules/time.js';
 import { traceClean } from '../tasks/trace.js';
@@ -20,16 +20,19 @@ export const DEFAULT_TOPIC_SUMMARY_IDLE_MS = 30 * 60_000;
 export const DEFAULT_TOPIC_SUMMARY_CONCURRENCY = 2;
 const DEFAULT_BATCH_MESSAGES = 150;
 const DEFAULT_BATCH_BYTES = 120 * 1024;
-const DEFAULT_REQUEST_TIMEOUT_MS = 90_000;
-const MAX_TOPIC_OUTPUT_TOKENS = 3072;
+const DEFAULT_REQUEST_TIMEOUT_MS = 180_000;
+export const MAX_TOPIC_OUTPUT_TOKENS = 16_384;
+export const MAX_TOPIC_RETRY_OUTPUT_TOKENS = DEFAULT_MAX_OUTPUT_TOKENS;
+const MAX_TRUNCATION_SPLIT_DEPTH = 2;
 const DEFAULT_QUERY_LIMIT = 15;
 const MAX_QUERY_LIMIT = 50;
 const MAX_INDEX_TOPICS = 20;
 const MAX_INDEX_BYTES = 16 * 1024;
 const MAX_MESSAGE_CHARS_FOR_SUMMARY = 4000;
 const MAX_TOPICS_PER_WINDOW = 12;
-const BASE_BACKOFF_MS = 60_000;
-const MAX_BACKOFF_MS = 30 * 60_000;
+export const TOPIC_SUMMARY_BASE_BACKOFF_MS = 60_000;
+export const TOPIC_SUMMARY_MAX_BACKOFF_MS = 6 * 60 * 60_000;
+const MAX_BACKOFF_SHIFT = 10;
 
 const TOPIC_SUMMARY_SYSTEM_PROMPT = [
   'You are a background conversation archivist organizing a Feishu group chat window into structured topic summaries.',
@@ -417,12 +420,24 @@ function parseTopicJson(rawText: string): { topics: Record<string, unknown>[] } 
     const start = candidate.indexOf('{');
     const end = candidate.lastIndexOf('}');
     if (start === -1 || end <= start) throw new Error('topic_summary_invalid_json');
-    parsed = JSON.parse(candidate.slice(start, end + 1));
+    try {
+      parsed = JSON.parse(candidate.slice(start, end + 1));
+    } catch {
+      throw new Error('topic_summary_invalid_json');
+    }
   }
   if (!parsed || typeof parsed !== 'object' || !Array.isArray((parsed as any).topics)) {
     throw new Error('topic_summary_invalid_schema');
   }
   return { topics: (parsed as any).topics.filter((item: unknown) => item && typeof item === 'object') };
+}
+
+function isOutputTruncated(value: any, maxOutputTokens: number): boolean {
+  const finishReason = String(value?.choices?.[0]?.finish_reason ?? '').trim().toLowerCase();
+  if (finishReason === 'length' || finishReason === 'max_tokens') return true;
+  const usage = value?.usage;
+  const outputTokens = Number(usage?.completion_tokens ?? usage?.output_tokens ?? 0);
+  return Number.isFinite(outputTokens) && maxOutputTokens > 0 && outputTokens >= maxOutputTokens;
 }
 
 interface AnchoredTopic {
@@ -570,6 +585,7 @@ function sliceWindowByBytes(messages: Json[], maxBytes: number, timezone: string
  */
 export class ChannelTopicSummarizer {
   private readonly active = new Map<string, { controller: AbortController; promise: Promise<TopicCatchUpResult>; trigger: 'idle' | 'nightly' }>();
+  private readonly failedModelSignatures = new Map<string, string>();
   private stopped = false;
   private ticking = false;
   private readonly idleMs: number;
@@ -596,7 +612,29 @@ export class ChannelTopicSummarizer {
 
   close(): void {
     this.stopped = true;
+    this.failedModelSignatures.clear();
     for (const entry of this.active.values()) entry.controller.abort();
+  }
+
+  private modelSignature(modelId: unknown): string {
+    if (!modelId) return '';
+    const row = modelCatalog(this.store).model(String(modelId));
+    if (!row?.api_key) return '';
+    const caps = modelCapabilities(this.store, row as any);
+    const proto = modelProtocol(this.store, row as any);
+    return digest(JSON.stringify([
+      row.id,
+      row.version,
+      row.api_url,
+      row.model_name,
+      row.api_key,
+      row.updated_at ?? null,
+      caps.context_window,
+      caps.max_output_tokens,
+      caps.reasoning,
+      proto.interface_type,
+      proto.auth_header,
+    ]));
   }
 
   cancelChat(chatId: string): void {
@@ -673,8 +711,21 @@ export class ChannelTopicSummarizer {
         const fence = await this.bindings.fence(chatId);
         const state = binding.topic_state == null ? undefined : JSON.parse(String(binding.topic_state)) as Row;
         const { hasWork, validState } = await this.inspectPendingWork(chatId, binding, fence, state);
-        if (!hasWork) { skipped++; continue; }
-        if (validState && Number(validState.next_attempt ?? 0) > now) { skipped++; continue; }
+        if (!hasWork) {
+          if (!validState || Number(validState.attempts ?? 0) === 0) this.failedModelSignatures.delete(chatId);
+          skipped++; continue;
+        }
+        const currentSig = this.modelSignature(binding.model_id);
+        const failedSig = this.failedModelSignatures.get(chatId);
+        const modelConfigChanged = failedSig !== undefined && currentSig !== '' && failedSig !== currentSig;
+        if (validState && Number(validState.next_attempt ?? 0) > now) {
+          if (!modelConfigChanged) {
+            if (failedSig === undefined && currentSig !== '') this.failedModelSignatures.set(chatId, currentSig);
+            skipped++; continue;
+          }
+        } else if (!validState || Number(validState.attempts ?? 0) === 0) {
+          this.failedModelSignatures.delete(chatId);
+        }
 
         const isNightlyDue = inNightlyWindow && (!validState || String(validState.last_nightly_day ?? '') !== logicalDay);
         // No message-count fallback: only summarize when idle >= 30m or during nightly fallback window.
@@ -684,6 +735,7 @@ export class ChannelTopicSummarizer {
         void this.launch(chatId, trigger, {
           now,
           logicalDay: isNightlyDue ? logicalDay : undefined,
+          resetBackoff: modelConfigChanged,
           rethrowControlStop: false,
         }).catch(() => {});
         launched++;
@@ -729,6 +781,7 @@ export class ChannelTopicSummarizer {
       externalSignal?: AbortSignal;
       externalGuard?: () => Promise<void> | void;
       ignoreBackoff?: boolean;
+      resetBackoff?: boolean;
       rethrowControlStop?: boolean;
     },
   ): Promise<TopicCatchUpResult> {
@@ -752,6 +805,7 @@ export class ChannelTopicSummarizer {
       externalSignal?: AbortSignal;
       externalGuard?: () => Promise<void> | void;
       ignoreBackoff?: boolean;
+      resetBackoff?: boolean;
       rethrowControlStop?: boolean;
     },
   ): Promise<TopicCatchUpResult> {
@@ -771,6 +825,9 @@ export class ChannelTopicSummarizer {
     if (!modelRow?.api_key) return { processed_windows: 0, topics_written: 0, skipped: 'model_not_configured' };
     if (modelGaps(this.store, String(modelRow.id), projects).length) return { processed_windows: 0, topics_written: 0, skipped: 'model_unavailable' };
     const model = openModel(this.store, modelRow);
+    const modelSig = this.modelSignature(binding.model_id);
+    const prevFailedSig = this.failedModelSignatures.get(chatId);
+    let resetBackoffOnFailure = Boolean(opts.resetBackoff) || (prevFailedSig !== undefined && modelSig !== '' && prevFailedSig !== modelSig);
     const billedRepo = binding.scope === 'repositories' && projects.length === 1 ? projects[0]! : null;
     const scopes = [bindingScope(String(binding.id)), ...projects];
     const timezone = consolidationSettings(this.store).timezone;
@@ -1078,6 +1135,8 @@ export class ChannelTopicSummarizer {
           );
         });
         if (mutated) break;
+        this.failedModelSignatures.delete(chatId);
+        resetBackoffOnFailure = false;
         processedWindows++;
       }
 
@@ -1093,6 +1152,7 @@ export class ChannelTopicSummarizer {
           nowDone, trigger, opts.logicalDay ?? null, nowDone, chatId, fence,
         );
       });
+      this.failedModelSignatures.delete(chatId);
       return { processed_windows: processedWindows, topics_written: topicsWritten, ...(yielded ? { yielded: true } : {}) };
     } catch (error: any) {
       const code = String(error?.code ?? error?.message ?? 'topic_summary_failed').slice(0, 120);
@@ -1102,15 +1162,26 @@ export class ChannelTopicSummarizer {
         'assistant_home_sealed', 'consolidation_cancelled', 'consolidation_stopped',
       ].includes(code);
       if (!isControlStop) {
+        if (modelSig) this.failedModelSignatures.set(chatId, modelSig);
         const nowErr = this.clock();
-        // The backoff doubles per earlier attempt (capped); computed from the row's own count, so no read precedes the write.
-        await channelRun(this.store,
-          `UPDATE channel_topic_summary_state
-           SET last_run_at=?, last_trigger=?, last_status='failed', last_error=?, attempts=attempts+1,
-               next_attempt=?::bigint+least(?::bigint, ?::bigint*(1::bigint << least(attempts,6)::int)), updated_at=?
-           WHERE chat_id=? AND authorization_fence=?`,
-          nowErr, trigger, code, nowErr, MAX_BACKOFF_MS, BASE_BACKOFF_MS, nowErr, chatId, fence,
-        );
+        if (resetBackoffOnFailure) {
+          await channelRun(this.store,
+            `UPDATE channel_topic_summary_state
+             SET last_run_at=?, last_trigger=?, last_status='failed', last_error=?, attempts=1,
+                 next_attempt=?::bigint+?::bigint, updated_at=?
+             WHERE chat_id=? AND authorization_fence=?`,
+            nowErr, trigger, code, nowErr, TOPIC_SUMMARY_BASE_BACKOFF_MS, nowErr, chatId, fence,
+          );
+        } else {
+          // The backoff doubles per earlier attempt (capped); computed from the row's own count, so no read precedes the write.
+          await channelRun(this.store,
+            `UPDATE channel_topic_summary_state
+             SET last_run_at=?, last_trigger=?, last_status='failed', last_error=?, attempts=attempts+1,
+                 next_attempt=?::bigint+least(?::bigint, ?::bigint*(1::bigint << least(attempts,?)::int)), updated_at=?
+             WHERE chat_id=? AND authorization_fence=?`,
+            nowErr, trigger, code, nowErr, TOPIC_SUMMARY_MAX_BACKOFF_MS, TOPIC_SUMMARY_BASE_BACKOFF_MS, MAX_BACKOFF_SHIFT, nowErr, chatId, fence,
+          );
+        }
       }
       if (opts.rethrowControlStop && isControlStop) throw error;
       return { processed_windows: processedWindows, topics_written: topicsWritten, error: code };
@@ -1177,21 +1248,8 @@ export class ChannelTopicSummarizer {
     guard: () => Promise<void>,
   ): Promise<AnchoredTopic[]> {
     const capMax = Number(model.capabilities?.max_output_tokens ?? 0);
-    const maxOutputTokens = capMax > 0 ? Math.min(MAX_TOPIC_OUTPUT_TOKENS, capMax) : MAX_TOPIC_OUTPUT_TOKENS;
-    const useReasoningEffort = model.capabilities?.reasoning === true;
-    const userPayload = JSON.stringify({
-      chat_name: String(chat.display_name || chat.chat_id || ''),
-      timezone,
-      message_count: formattedMessages.length,
-      messages: formattedMessages,
-    });
-    const baseBody = {
-      messages: [
-        { role: 'system', content: TOPIC_SUMMARY_SYSTEM_PROMPT },
-        { role: 'user', content: userPayload },
-      ],
-      temperature: 0.2,
-    };
+    const initialMaxOutputTokens = capMax > 0 ? Math.min(MAX_TOPIC_OUTPUT_TOKENS, capMax) : MAX_TOPIC_OUTPUT_TOKENS;
+    const retryMaxOutputTokens = capMax > 0 ? Math.min(MAX_TOPIC_RETRY_OUTPUT_TOKENS, capMax) : MAX_TOPIC_RETRY_OUTPUT_TOKENS;
     const taskRow: Row = {
       id: `topic-summary:${chat.id}:${windowId}`,
       repository_id: billedRepo,
@@ -1200,8 +1258,14 @@ export class ChannelTopicSummarizer {
       conversation_id: String(chat.id),
     };
     const redactor = new Redactor();
+    let reasoningEffortAllowed = model.capabilities?.reasoning === true;
+    let requestSeq = 0;
 
-    const executeAttempt = async (withReasoningEffort: boolean, suffix: string) => {
+    const executeAttempt = async (
+      batchFormatted: Json[],
+      requestedMaxOutputTokens: number,
+      withReasoningEffort: boolean,
+    ) => {
       const attemptController = new AbortController();
       const onAbort = () => attemptController.abort();
       localSignal.addEventListener('abort', onAbort, { once: true });
@@ -1209,6 +1273,20 @@ export class ChannelTopicSummarizer {
       if (localSignal.aborted || externalSignal?.aborted) attemptController.abort();
       const timer = setTimeout(() => attemptController.abort(), this.requestTimeoutMs);
       timer.unref?.();
+      const seq = ++requestSeq;
+      const userPayload = JSON.stringify({
+        chat_name: String(chat.display_name || chat.chat_id || ''),
+        timezone,
+        message_count: batchFormatted.length,
+        messages: batchFormatted,
+      });
+      const baseBody = {
+        messages: [
+          { role: 'system', content: TOPIC_SUMMARY_SYSTEM_PROMPT },
+          { role: 'user', content: userPayload },
+        ],
+        temperature: 0.2,
+      };
       try {
         return await requestModel({
           store: this.store,
@@ -1216,9 +1294,9 @@ export class ChannelTopicSummarizer {
           model,
           redactor,
           body: withReasoningEffort ? { ...baseBody, reasoning_effort: 'low' } : baseBody,
-          requestId: `${windowId}:${suffix}`,
+          requestId: `${windowId}:${withReasoningEffort ? 'r' : 'c'}${seq}`,
           guard,
-          maxOutputTokens,
+          maxOutputTokens: requestedMaxOutputTokens,
           executionSignal: attemptController.signal,
         });
       } finally {
@@ -1228,19 +1306,64 @@ export class ChannelTopicSummarizer {
       }
     };
 
-    let response;
-    try {
-      response = await executeAttempt(useReasoningEffort, useReasoningEffort ? 'r1' : '1');
-    } catch (error) {
-      if (useReasoningEffort && error instanceof TaskError && error.code === 'model_http_400') {
-        response = await executeAttempt(false, 'r2');
-      } else {
+    const callModel = async (batchFormatted: Json[], requestedMaxOutputTokens: number) => {
+      if (!reasoningEffortAllowed) {
+        return await executeAttempt(batchFormatted, requestedMaxOutputTokens, false);
+      }
+      try {
+        return await executeAttempt(batchFormatted, requestedMaxOutputTokens, true);
+      } catch (error) {
+        if (error instanceof TaskError && (error.code === 'model_http_400' || error.code === 'model_http_422')) {
+          reasoningEffortAllowed = false;
+          return await executeAttempt(batchFormatted, requestedMaxOutputTokens, false);
+        }
         throw error;
       }
-    }
+    };
 
-    const content = String(response.value?.choices?.[0]?.message?.content ?? '');
-    const parsed = parseTopicJson(content);
-    return anchorTopics(parsed.topics, windowMessages, timezone, configuredRedactor(this.store), namer);
+    const summarizeBatch = async (
+      batchRaw: Json[],
+      batchFormatted: Json[],
+      budget: number,
+      allowBudgetBoost: boolean,
+      splitDepth: number,
+    ): Promise<AnchoredTopic[]> => {
+      const response = await callModel(batchFormatted, budget);
+      const content = String(response.value?.choices?.[0]?.message?.content ?? '');
+      try {
+        const parsed = parseTopicJson(content);
+        return anchorTopics(parsed.topics, batchRaw, timezone, configuredRedactor(this.store), namer);
+      } catch (parseError) {
+        if (!isOutputTruncated(response.value, response.max_output_tokens)) {
+          throw parseError;
+        }
+        const providerCappedLower = response.max_output_tokens < budget;
+        if (allowBudgetBoost && !providerCappedLower && retryMaxOutputTokens > budget) {
+          return await summarizeBatch(batchRaw, batchFormatted, retryMaxOutputTokens, false, splitDepth);
+        }
+        if (splitDepth < MAX_TRUNCATION_SPLIT_DEPTH && batchRaw.length > 1) {
+          const mid = Math.ceil(batchRaw.length / 2);
+          const nextBudget = providerCappedLower ? response.max_output_tokens : budget;
+          const left = await summarizeBatch(
+            batchRaw.slice(0, mid),
+            batchFormatted.slice(0, mid),
+            nextBudget,
+            false,
+            splitDepth + 1,
+          );
+          const right = await summarizeBatch(
+            batchRaw.slice(mid),
+            batchFormatted.slice(mid),
+            nextBudget,
+            false,
+            splitDepth + 1,
+          );
+          return [...left, ...right];
+        }
+        throw new Error('topic_summary_output_truncated');
+      }
+    };
+
+    return await summarizeBatch(windowMessages, formattedMessages, initialMaxOutputTokens, true, 0);
   }
 }

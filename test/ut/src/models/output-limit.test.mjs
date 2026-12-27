@@ -141,11 +141,13 @@ test('requestModel transparently downgrades on 400 output-limit errors, caches t
   // First call: tries 32768 -> gets 400 [1, 8192] -> downgrades to 8192 -> succeeds!
   const first = await requestModel({ store, task, model, redactor: new Redactor(), body: { messages: [{ role: 'user', content: 'hi' }] }, requestId: 'r1' });
   assert.equal(first.status, 200);
+  assert.equal(first.max_output_tokens, 8192);
   assert.deepEqual(seen.map(b => b.max_completion_tokens), [32768, 8192]);
 
   // Second call: hits cached cap directly with 8192 (no extra 400 round-trip).
   const second = await requestModel({ store, task, model, redactor: new Redactor(), body: { messages: [{ role: 'user', content: 'hi again' }] }, requestId: 'r2' });
   assert.equal(second.status, 200);
+  assert.equal(second.max_output_tokens, 8192);
   assert.deepEqual(seen.map(b => b.max_completion_tokens), [32768, 8192, 8192]);
 
   // Context overflow 400 must NOT be retried by output-limit downgrade.

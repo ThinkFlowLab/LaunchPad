@@ -95,10 +95,10 @@ export interface ModelRequest {
 /** The single provider boundary. Credentials stay here, never in task tools or prompts.
  * Returns provider data to the trusted adapter, which validates/redacts its domain output.
  */
-export function requestModel(input: ModelRequest): Promise<{ value: any; status: number; model: AgentModel; request_log_id: string }> {
+export function requestModel(input: ModelRequest): Promise<{ value: any; status: number; model: AgentModel; request_log_id: string; max_output_tokens: number }> {
   return measured('model_request', () => modelRequest(input));
 }
-async function modelRequest(input: ModelRequest): Promise<{ value: any; status: number; model: AgentModel; request_log_id: string }> {
+async function modelRequest(input: ModelRequest): Promise<{ value: any; status: number; model: AgentModel; request_log_id: string; max_output_tokens: number }> {
   const { store, task, redactor, body, requestId } = input;
   let model = input.model;
   await input.guard?.();
@@ -252,5 +252,5 @@ async function modelRequest(input: ModelRequest): Promise<{ value: any; status: 
   // Billable usage is durable even if a subsequent guard or domain validator rejects the result.
   await finishModelRequest(store, requestLog, value?.usage, response.status);
   await input.guard?.();
-  return { value, status: response.status, model, request_log_id: requestLog };
+  return { value, status: response.status, model, request_log_id: requestLog, max_output_tokens: outputTokens };
 }
