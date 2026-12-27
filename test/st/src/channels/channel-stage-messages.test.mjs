@@ -438,6 +438,7 @@ test('concurrent send_message calls in one group turn step serialize without PK 
   });
 
   const totalCalls = stageMessageLimit + 2;
+  const label = i => `并发群进展 #${String(i + 1).padStart(2, '0')}`;
   f.modelState.respond = async (body, res) => {
     const seen = observations(body);
     if (!seen.length) {
@@ -447,7 +448,7 @@ test('concurrent send_message calls in one group turn step serialize without PK 
         tool_calls: Array.from({ length: totalCalls }, (_, i) => ({
           id: `parallel-group-${i + 1}`,
           type: 'function',
-          function: { name: 'send_message', arguments: JSON.stringify({ text: `并发群进展 #${i + 1}` }) },
+          function: { name: 'send_message', arguments: JSON.stringify({ text: label(i) }) },
         })),
       });
     }
@@ -461,8 +462,8 @@ test('concurrent send_message calls in one group turn step serialize without PK 
 
   const results = observations(f.requests.at(-1));
   assert.equal(results.length, totalCalls);
-  const succeeded = results.map((r, i) => ({ ...r, text: `并发群进展 #${i + 1}` })).filter(r => r.sent === true);
-  const refused = results.map((r, i) => ({ ...r, text: `并发群进展 #${i + 1}` })).filter(r => r.error === 'stage_message_limit');
+  const succeeded = results.map((r, i) => ({ ...r, text: label(i) })).filter(r => r.sent === true);
+  const refused = results.map((r, i) => ({ ...r, text: label(i) })).filter(r => r.error === 'stage_message_limit');
   assert.equal(succeeded.length, stageMessageLimit);
   assert.equal(refused.length, totalCalls - stageMessageLimit);
   const bySeq = [...succeeded].sort((a, b) => a.sequence - b.sequence);
@@ -503,6 +504,7 @@ test('concurrent send_message calls in one management turn step serialize cleanl
   };
 
   const totalCalls = stageMessageLimit + 2;
+  const msgLabel = (prefix, i) => `${prefix}进展 #${String(i + 1).padStart(2, '0')}`;
   const parallelResponder = prefix => async (body, res) => {
     const seen = observations(body);
     if (!seen.length) {
@@ -512,7 +514,7 @@ test('concurrent send_message calls in one management turn step serialize cleanl
         tool_calls: Array.from({ length: totalCalls }, (_, i) => ({
           id: `parallel-mgmt-${prefix}-${i + 1}`,
           type: 'function',
-          function: { name: 'send_message', arguments: JSON.stringify({ text: `${prefix}进展 #${i + 1}` }) },
+          function: { name: 'send_message', arguments: JSON.stringify({ text: msgLabel(prefix, i) }) },
         })),
       });
     }
@@ -528,8 +530,8 @@ test('concurrent send_message calls in one management turn step serialize cleanl
 
   const dmResults = observations(f.requests.at(-1));
   assert.equal(dmResults.length, totalCalls);
-  const dmSucceeded = dmResults.map((r, i) => ({ ...r, text: `私聊并发进展 #${i + 1}` })).filter(r => r.sent === true);
-  const dmRefused = dmResults.map((r, i) => ({ ...r, text: `私聊并发进展 #${i + 1}` })).filter(r => r.error === 'stage_message_limit');
+  const dmSucceeded = dmResults.map((r, i) => ({ ...r, text: msgLabel('私聊并发', i) })).filter(r => r.sent === true);
+  const dmRefused = dmResults.map((r, i) => ({ ...r, text: msgLabel('私聊并发', i) })).filter(r => r.error === 'stage_message_limit');
   assert.equal(dmSucceeded.length, stageMessageLimit);
   assert.equal(dmRefused.length, totalCalls - stageMessageLimit);
   const dmBySeq = [...dmSucceeded].sort((a, b) => a.sequence - b.sequence);
@@ -558,8 +560,8 @@ test('concurrent send_message calls in one management turn step serialize cleanl
   f.modelState.respond = parallelResponder('控制台并发');
   const { history } = await web(f, '控制台并发阶段消息测试');
   const webResults = observations(f.requests.at(-1));
-  const webSucceeded = webResults.map((r, i) => ({ ...r, text: `控制台并发进展 #${i + 1}` })).filter(r => r.sent === true);
-  const webRefused = webResults.map((r, i) => ({ ...r, text: `控制台并发进展 #${i + 1}` })).filter(r => r.error === 'stage_message_limit');
+  const webSucceeded = webResults.map((r, i) => ({ ...r, text: msgLabel('控制台并发', i) })).filter(r => r.sent === true);
+  const webRefused = webResults.map((r, i) => ({ ...r, text: msgLabel('控制台并发', i) })).filter(r => r.error === 'stage_message_limit');
   assert.equal(webSucceeded.length, stageMessageLimit);
   assert.equal(webRefused.length, totalCalls - stageMessageLimit);
   const webBySeq = [...webSucceeded].sort((a, b) => a.sequence - b.sequence);
