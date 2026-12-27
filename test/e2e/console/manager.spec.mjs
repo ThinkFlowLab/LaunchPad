@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { seed } from '../../fixtures/store.mjs';
 import { test, expect } from '@playwright/test';
 import { promptEditor, promptReading } from '../helpers/prompt-editor.mjs';
@@ -36,7 +37,10 @@ test('the Manager edits its prompt and decisions, while project listeners own ev
     await expect(page.locator('#console-sidebar [aria-current=page]')).toHaveText('项目设置');
     await expect(page.getByRole('navigation', { name: '项目设置类别' }).locator('[aria-current=page]')).toHaveText('自动化规则');
     const prompt=page.getByLabel('兜底 AI 分派策略提示词',{exact:true});
-    await expect(prompt).toHaveValue(/Every event/);
+    // A new project shows the built-in prompt verbatim. Textareas normalize line endings to LF.
+    const builtIn = readFileSync(new URL('../../../docs/prompts/manager-dispatch.md', import.meta.url), 'utf8').replace(/\r\n?/g, '\n');
+    expect(builtIn.trim()).not.toBe('');
+    await expect(prompt).toHaveValue(builtIn);
     await expect(page.getByText(/^章节与内置文本/)).toHaveCount(0);
     await expect(page.getByText('工作类型：开关、写入与设置',{exact:true})).toHaveCount(0);
     const plain='按项目目标安排任务。\n\n## 普通标题 `custom.heading`\n遇到重复请求时续接。';
