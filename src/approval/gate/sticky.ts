@@ -139,7 +139,9 @@ export async function decideGateStickiness(input: {
   // for is answered from the stored decisions, so one head is judged once however often it is evaluated.
   const verdicts = new Map<string, boolean>();
   const pending: StickyIncrementReview[] = [];
-  const stored = decided.reviews.length ? await readStickyDecisions(store.pg.sql, repositoryId, prNumber, headSha) : [];
+  // The head's earlier decisions are always read: they hold the verdicts the second request gave before, and whether
+  // this head's invalidations were already announced, whatever stage the approvals reach this time.
+  const stored = await readStickyDecisions(store.pg.sql, repositoryId, prNumber, headSha);
   const commentPosted = stored.some(row => row.comment_posted);
   if (decided.reviews.length) {
     for (const review of decided.reviews) {

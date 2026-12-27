@@ -1,0 +1,227 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
+import { saveApprovalPolicy } from '../../../../dist/approval/index.js';
+import { evaluateApprovalGate } from '../../../../dist/approval/gate/service.js';
+import { approvalGateMergeDecision } from '../../../../dist/approval/gate/enqueue.js';
+import { runApprovalStickinessSweep } from '../../../../dist/approval/gate/sweep.js';
+import { buildStickySnapshot } from '../../../../dist/approval/stickiness.js';
+import { stickySweepCandidates } from '../../../../dist/approval/gate/sticky-storage.js';
+
+/**
+ * Approval stickiness against the platform's storage: the listing and the decisions the gate keeps for a head, what
+ * it drops when the head moves on, the merge refusal once an approval expires or the policy changes, and the daily
+ * sweep that finds both.
+ */
+
+const HEAD = 'c'.repeat(40);
+const NEXT = 'd'.repeat(40);
+const NOW = Date.parse('2026-12-27T00:00:00Z');
+const DAY = 86_400_000;
+/** A month after the approval was given: past its validity of 30 days. */
+const LATER = NOW + 31 * DAY;
+let clock = NOW;
+const sha = char => char.repeat(40);
+
+const POLICY = {
+  definitions_version: '2026-12-approval-policy-v1',
+  mode: 'enforced',
+  background: 'A billing service.',
+  risk_types: [{ id: 'routine', name: 'Routine change', description: 'Small change with tests.', required_approvals: 1, required_signals: [], auto_enqueue_when_green: false }],
+  invariants: [],
+  human_decision_triggers: [],
+};
+
+const file = (patch, blob) => ({ filename: 'src/report.ts', previous_filename: null, status: 'modified', additions: 1, deletions: 0, sha: sha(blob), patch });
+const FIRST = file('@@ -1 +1 @@\n-base\n+first', 'a');
+const SAME = file('@@ -1 +1 @@\n-base\n+first', 'a');
+const CHANGED = file('@@ -1 +1 @@\n-base\n+first\n+second', 'b');
+
+/** The pull request as GitHub answers the gate's reads; every check run and comment write is recorded. */
+function fakeGithub() {
+  const state = {
+    head: HEAD,
+    files: [FIRST],
+    comments: [],
+    gateRuns: [],
+    nextId: 500,
+    reviews: [{ user: { login: 'maint', id: 111, type: 'User' }, state: 'APPROVED', commit_id: HEAD, submitted_at: new Date(NOW - DAY).toISOString(), body: 'Looks good' }],
+    headChecks: [{ name: 'unit', status: 'completed', conclusion: 'success', started_at: null, created_at: null, id: 1 }],
+  };
+  return {
+    state,
+    permissions: { checks: 'write', pull_requests: 'write', issues: 'write' },
+    path: suffix => `/repos/acme/widget${suffix}`,
+    async request(method, path, body) {
+      if (path === '/repos/acme/widget/pulls/7') return { number: 7, state: 'open', merged: false, draft: false, title: 'Add a report', user: { login: 'author' }, head: { sha: state.head }, base: { ref: 'main' }, changed_files: 1 };
+      if (path.startsWith('/repos/acme/widget/pulls/7/files?')) return state.files;
+      if (path.startsWith('/repos/acme/widget/pulls/7/reviews?')) return state.reviews;
+      if (path.startsWith('/repos/acme/widget/commits/') && path.includes('check-runs?')) return { check_runs: state.headChecks };
+      if (method === 'POST' && path === '/repos/acme/widget/check-runs') {
+        const run = { id: state.nextId++, ...body };
+        state.gateRuns.push(run);
+        return run;
+      }
+      if (method === 'POST' && path === '/repos/acme/widget/issues/7/comments') {
+        state.comments.push(body);
+        return { id: state.comments.length, ...body };
+      }
+      throw new Error(`unexpected request ${method} ${path}`);
+    },
+  };
+}
+
+test('approval stickiness: the gate keeps a listing and a decision per head, drops what no later evaluation reads, and refuses or sweeps what grew stale', async (t) => {
+  const h = await harness(t);
+  const { admin } = await setup(h);
+  const acc = await account(admin);
+  await repository(admin, acc.id, '201');
+  await saveApprovalPolicy(h.store, '201', POLICY, 'admin');
+  await h.store.pg.sql`INSERT INTO github_repository_collaborators(installation_ref, repository_id, github_user_id, login, role)
+    VALUES ('11', '201', '111', 'maint', 'write')`;
+
+  const github = fakeGithub();
+  const model = [];
+  let keep = true;
+  const classify = async () => async (messages) => {
+    const increment = messages.user.includes('change_since_approval');
+    model.push(increment ? 'increment' : 'risk');
+    return increment ? JSON.stringify({ keep }) : '{"matched_risk_type_ids":["routine"]}';
+  };
+  const evaluate = (trigger, eventHeadSha) => evaluateApprovalGate({ store: h.store, repositoryId: '201', prNumber: 7, trigger, eventHeadSha, github, classifierFactory: classify, now: () => clock, log: () => {} });
+  const snapshots = async () => (await h.store.pg.sql`SELECT head_sha, complete, fingerprint, file_count, files FROM approval_head_snapshots WHERE repository_id = '201' AND pr_number = 7 ORDER BY head_sha`);
+  const decisions = async () => (await h.store.pg.sql`SELECT head_sha, reviewer, bound_sha, outcome, reason, increment_files, increment_lines, submitted_at, expires_at, initiator, policy_revision, comment_posted
+    FROM approval_sticky_decisions WHERE repository_id = '201' AND pr_number = 7 ORDER BY reviewer`);
+  const merge = () => approvalGateMergeDecision({ store: h.store, repositoryId: '201', prNumber: 7, headSha: github.state.head, initiator: 'console', via: 'merge', now: () => clock });
+
+  // An approval given on the head itself counts, and is recorded with the time it stops to count.
+  const first = await evaluate('pr_opened', HEAD);
+  assert.equal(first.ok, true);
+  assert.equal(first.record.outcome, 'satisfied');
+  assert.deepEqual(model, ['risk']);
+  let [kept] = await decisions();
+  assert.equal(kept.head_sha, HEAD);
+  assert.equal(kept.reviewer, 'id:111');
+  assert.equal(kept.bound_sha, HEAD);
+  assert.equal(kept.outcome, 'kept_direct');
+  assert.equal(kept.reason, null);
+  assert.equal(new Date(kept.submitted_at).getTime(), NOW - DAY);
+  assert.equal(new Date(kept.expires_at).getTime(), NOW - DAY + 30 * DAY);
+  assert.equal(kept.initiator, 'approval_check');
+  assert.equal(kept.policy_revision, 1);
+  assert.equal(kept.comment_posted, 0);
+  let listed = await snapshots();
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0].head_sha, HEAD);
+  assert.equal(listed[0].complete, 1);
+  assert.equal(listed[0].file_count, 1);
+  assert.equal(listed[0].files[0].sha, sha('a'));
+  assert.equal(listed[0].files[0].patch, FIRST.patch);
+  assert.equal(listed[0].fingerprint.length, 64);
+  assert.deepEqual(await merge(), { allowed: true });
+
+  // A new commit with the same content keeps the approval, and the listing of the commit it was given on.
+  github.state.head = NEXT;
+  github.state.files = [SAME];
+  const carried = await evaluate('pr_synchronize', NEXT);
+  assert.equal(carried.record.outcome, 'satisfied');
+  assert.deepEqual(model, ['risk', 'risk']);
+  [kept] = await decisions();
+  assert.equal(kept.head_sha, NEXT);
+  assert.equal(kept.outcome, 'kept_sync');
+  listed = await snapshots();
+  assert.deepEqual(listed.map(row => row.head_sha).sort(), [HEAD, NEXT].sort());
+
+  // A change of content asks the second request, which here keeps the approval: the change is small and follows the review.
+  github.state.files = [CHANGED];
+  const reviewed = await evaluate('pr_synchronize', NEXT);
+  assert.equal(reviewed.ok, true);
+  assert.equal(reviewed.record.outcome, 'satisfied');
+  assert.deepEqual(model, ['risk', 'risk', 'risk', 'increment']);
+  [kept] = await decisions();
+  assert.equal(kept.outcome, 'kept_incremental');
+  assert.equal(kept.bound_sha, HEAD);
+  assert.deepEqual(kept.increment_files, ['src/report.ts']);
+  assert.equal(kept.increment_lines, 1);
+  assert.equal(github.state.comments.length, 0);
+  assert.deepEqual(await merge(), { allowed: true });
+
+  // A policy revised after the head was evaluated makes the satisfied evaluation stale until the head is evaluated
+  // again; the sweep finds the pull request, and the stored verdict spares the model the same question.
+  await saveApprovalPolicy(h.store, '201', { ...POLICY, background: 'A billing service with a revised background.' }, 'admin');
+  const revised = await merge();
+  assert.equal(revised.allowed, false);
+  assert.equal(revised.reason, 'evaluation_stale');
+  assert.equal(revised.detail_code, 'policy_changed');
+  assert.equal(revised.detail.includes('now r2'), true);
+  assert.deepEqual(await stickySweepCandidates(h.store.pg.sql, new Date(clock).toISOString()), [{ repository_id: '201', pr_number: 7, head_sha: NEXT, trigger_source: 'pr_synchronize' }]);
+  model.length = 0;
+  const swept = await runApprovalStickinessSweep({ store: h.store, now: () => clock, log: () => {}, evaluate: options => evaluateApprovalGate({ ...options, github, classifierFactory: classify, now: () => clock, log: () => {} }) });
+  assert.deepEqual(swept, { candidates: 1, evaluated: 1, skipped: 0, failed: 0 });
+  assert.deepEqual(model, ['risk']);
+  assert.equal(github.state.comments.length, 0);
+  assert.deepEqual(await stickySweepCandidates(h.store.pg.sql, new Date(clock).toISOString()), []);
+  assert.deepEqual(await merge(), { allowed: true });
+
+  // A month later the approval has run out of time: the merge is refused until the head is evaluated again, and the
+  // sweep evaluates it with the trigger its latest evaluation was started by.
+  clock = LATER;
+  const expired = await merge();
+  assert.equal(expired.allowed, false);
+  assert.equal(expired.reason, 'evaluation_stale');
+  assert.equal(expired.detail_code, 'approval_expired');
+  assert.deepEqual(await stickySweepCandidates(h.store.pg.sql, new Date(clock).toISOString()), [{ repository_id: '201', pr_number: 7, head_sha: NEXT, trigger_source: 'pr_synchronize' }]);
+  model.length = 0;
+  const expiredSweep = await runApprovalStickinessSweep({ store: h.store, now: () => clock, log: () => {}, evaluate: options => evaluateApprovalGate({ ...options, github, classifierFactory: classify, now: () => clock, log: () => {} }) });
+  assert.deepEqual(expiredSweep, { candidates: 1, evaluated: 1, skipped: 0, failed: 0 });
+  assert.deepEqual(model, ['risk']);
+  [kept] = await decisions();
+  assert.deepEqual([kept.outcome, kept.reason], ['invalidated', 'approval_expired']);
+  assert.equal((await merge()).reason, 'blocked');
+  // The enforced policy announces the invalidation on the pull request, and the listing of the bound commit, which no
+  // kept approval is bound to any more, is dropped.
+  assert.equal(github.state.comments.length, 1);
+  assert.match(github.state.comments[0].body, /maint（批准已超过有效期）/);
+  assert.deepEqual((await snapshots()).map(row => row.head_sha), [NEXT]);
+  assert.deepEqual(await stickySweepCandidates(h.store.pg.sql, new Date(clock).toISOString()), []);
+
+  // With the listing of the approved commit stored again, the second request judges the change; declined, the approval
+  // stops to count, and the pull request is not told twice about the same head.
+  model.length = 0;
+  keep = false;
+  // A fresh approval of the same earlier commit, given on the same day.
+  github.state.reviews[0].submitted_at = new Date(clock - DAY).toISOString();
+  const restored = buildStickySnapshot(HEAD, [FIRST], 1, 3000);
+  await h.store.pg.sql`INSERT INTO approval_head_snapshots(repository_id, pr_number, head_sha, complete, fingerprint, file_count, changed_paths, files)
+    VALUES ('201', 7, ${HEAD}, 1, ${restored.fingerprint}, 1, ${JSON.stringify(['src/report.ts'])}::text::jsonb, ${JSON.stringify(restored.files)}::text::jsonb)`;
+  const declined = await evaluate('review_changed', NEXT);
+  assert.equal(declined.ok, true);
+  assert.equal(declined.record.outcome, 'pending');
+  assert.equal(declined.record.missing_approvals, 1);
+  assert.deepEqual(model, ['risk', 'increment']);
+  [kept] = await decisions();
+  assert.deepEqual([kept.outcome, kept.reason], ['invalidated', 'increment_declined']);
+  assert.equal(kept.comment_posted, 1);
+  assert.equal((await merge()).reason, 'blocked');
+  // The decline is read back: the head is evaluated again without asking the model.
+  await evaluate('checks_completed', NEXT);
+  assert.deepEqual(model, ['risk', 'increment', 'risk']);
+  assert.equal(github.state.comments.length, 1);
+  [kept] = await decisions();
+  assert.equal(kept.outcome, 'invalidated');
+  assert.deepEqual((await snapshots()).map(row => row.head_sha), [NEXT]);
+
+  // A head whose second request could not be made is swept as soon as the model answers again. The bound commit's
+  // listing is stored again and the head's decisions cleared, so the second request is open once more.
+  model.length = 0;
+  await h.store.pg.sql`DELETE FROM approval_sticky_decisions WHERE repository_id = '201' AND pr_number = 7`;
+  await h.store.pg.sql`INSERT INTO approval_head_snapshots(repository_id, pr_number, head_sha, complete, fingerprint, file_count, changed_paths, files)
+    VALUES ('201', 7, ${HEAD}, 1, ${restored.fingerprint}, 1, ${JSON.stringify(['src/report.ts'])}::text::jsonb, ${JSON.stringify(restored.files)}::text::jsonb)`;
+  await h.store.pg.sql`DELETE FROM approval_sticky_decisions WHERE repository_id = '201' AND pr_number = 7`;
+  const unavailable = await evaluateApprovalGate({ store: h.store, repositoryId: '201', prNumber: 7, trigger: 'pr_synchronize', eventHeadSha: NEXT, github, now: () => clock, log: () => {},
+    classifierFactory: async () => async messages => { if (messages.user.includes('change_since_approval')) throw new Error('503 model unavailable'); return '{"matched_risk_type_ids":["routine"]}'; } });
+  assert.equal(unavailable.ok, false);
+  assert.equal(unavailable.error_category, 'classifier_unavailable');
+  assert.equal((await h.store.pg.sql`SELECT 1 FROM approval_sticky_decisions WHERE repository_id = '201'`)[0], undefined);
+  assert.equal((await stickySweepCandidates(h.store.pg.sql, new Date(clock).toISOString())).length, 1);
+});

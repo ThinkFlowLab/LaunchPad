@@ -207,7 +207,8 @@ export const STICKY_SWEEP_BATCH = 100;
  * - the policy was revised after the head was evaluated;
  * - the head was evaluated before approvals' expiry times were kept with the evaluation.
  *
- * A head that is no longer its pull request's current one is skipped by the evaluation itself.
+ * Only a pull request's latest evaluation is a candidate. A head that is no longer its pull request's current one is
+ * skipped by the evaluation itself.
  */
 export async function stickySweepCandidates(sql: Queryable, nowIso: string, limit: number = STICKY_SWEEP_BATCH): Promise<StickySweepCandidate[]> {
   const expired = await sql<StickySweepCandidate[]>`
@@ -218,19 +219,28 @@ export async function stickySweepCandidates(sql: Queryable, nowIso: string, limi
       AND e.outcome <> 'evaluation_failed'
     ORDER BY d.repository_id, d.pr_number, d.expires_at
     LIMIT ${limit}`;
+  // Only a pull request's latest evaluation can stand for it: an earlier head was replaced, and evaluating the
+  // pull request again evaluates whatever its head is now. Evaluations of one moment are told apart by their head.
+  const latest = sql`NOT EXISTS (SELECT 1 FROM approval_gate_evaluations newer
+    WHERE newer.repository_id = e.repository_id AND newer.pr_number = e.pr_number
+      AND (newer.evaluated_at, newer.head_sha) > (e.evaluated_at, e.head_sha))`;
   const unevaluated = await sql<StickySweepCandidate[]>`
-    SELECT repository_id, pr_number, head_sha, trigger_source FROM approval_gate_evaluations
-    WHERE outcome = 'evaluation_failed' AND error_category = 'classifier_unavailable'
-    ORDER BY evaluated_at LIMIT ${limit}`;
+    SELECT e.repository_id, e.pr_number, e.head_sha, e.trigger_source FROM approval_gate_evaluations e
+    WHERE e.outcome = 'evaluation_failed' AND e.error_category = 'classifier_unavailable' AND ${latest}
+    ORDER BY e.evaluated_at LIMIT ${limit}`;
   const revised = await sql<StickySweepCandidate[]>`
     SELECT e.repository_id, e.pr_number, e.head_sha, e.trigger_source FROM approval_gate_evaluations e
     JOIN approval_policy_heads p ON p.repository_id = e.repository_id
-    WHERE e.outcome IN ('satisfied', 'pending') AND e.policy_revision <> p.active_revision
+    WHERE e.outcome IN ('satisfied', 'pending') AND e.policy_revision <> p.active_revision AND ${latest}
     ORDER BY e.evaluated_at LIMIT ${limit}`;
+  // A completed evaluation that kept neither a listing nor a decision was made before approvals' expiry times were
+  // kept with the evaluation. (A head whose listing could not be read completely is among them and is evaluated again
+  // daily, which changes nothing for it.)
   const unkept = await sql<StickySweepCandidate[]>`
     SELECT e.repository_id, e.pr_number, e.head_sha, e.trigger_source FROM approval_gate_evaluations e
-    WHERE e.outcome IN ('satisfied', 'pending') AND e.error_category IS NULL
+    WHERE e.outcome IN ('satisfied', 'pending') AND e.error_category IS NULL AND ${latest}
       AND NOT EXISTS (SELECT 1 FROM approval_sticky_decisions d WHERE d.repository_id = e.repository_id AND e.head_sha = d.head_sha)
+      AND NOT EXISTS (SELECT 1 FROM approval_head_snapshots s WHERE s.repository_id = e.repository_id AND s.pr_number = e.pr_number AND e.head_sha = s.head_sha)
     ORDER BY e.evaluated_at LIMIT ${limit}`;
   const seen = new Set<string>();
   const out: StickySweepCandidate[] = [];
