@@ -32,6 +32,7 @@ import { workbenchApi } from './board/workbench.js';
 import { overviewApi } from './caretaking/api.js';
 import { prMetricsApi } from './pr-metrics/api.js';
 import { approvalPolicyApi } from './approval/api.js';
+import { approvalBreakGlassApi } from './approval/break-glass/api.js';
 import { approvalTighteningApi } from './approval/tightening/api.js';
 import { reviewPruningApi } from './review/pruning/api.js';
 import type { PrMetricsBackfillWorker } from './pr-metrics/backfill.js';
@@ -999,6 +1000,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       ?? await overviewApi(store, user, method, url, input)
       ?? await prMetricsApi(store, user, method, url, input, options.prMetricsBackfill)
       ?? await approvalPolicyApi(store, user, method, url, input)
+      ?? await approvalBreakGlassApi(store, user, method, url, input)
       ?? await approvalTighteningApi(store, user, method, url, input)
       ?? await reviewPruningApi(store, user, method, url, input)
       ?? await publicBoardApi(store, user, method, url, input, options.boards, options.publicOrigin, {

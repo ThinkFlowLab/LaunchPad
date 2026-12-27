@@ -285,7 +285,7 @@ async function runEvaluation(options: EvaluateApprovalGateOptions, context: Eval
   // The evaluation rests on the window only when the window is what made the head ask for fewer approvals.
   const restsOnBreakGlass = !!relaxed && breakGlassRelaxationApplied(strict, relaxed);
   const evaluation = restsOnBreakGlass ? relaxed : strict;
-  const breakGlassDetail = restsOnBreakGlass && breakGlass ? { break_glass_window: breakGlass.window_number } : {};
+  const breakGlassDetail: Record<string, string | number> = restsOnBreakGlass && breakGlass ? { break_glass_window: breakGlass.window_number } : {};
   const view = buildGateCheckView({
     trigger,
     policy_revision: context.policyRevision,

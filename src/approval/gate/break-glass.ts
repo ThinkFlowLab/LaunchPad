@@ -98,8 +98,6 @@ interface WindowRow {
   review_closed_by: string | null;
 }
 
-const WINDOW_COLUMNS = 'window_number, pr_number, head_sha, author_login, opened_by, opener_login, opener_is_pr_author, reason, started_at, expires_at, ended_at, end_reason, ended_by, end_note, review_resolution, review_closed_at, review_closed_by';
-
 const iso = (value: string | Date | null): string | null => (value === null || value === undefined ? null : value instanceof Date ? value.toISOString() : String(value));
 
 function toWindow(row: WindowRow): BreakGlassWindow {
@@ -137,13 +135,15 @@ export function breakGlassRelaxedPolicy(document: ApprovalPolicyDocument): Appro
 }
 
 /**
- * Whether a window changed the outcome of a head's evaluation: it did when the head needs fewer approvals with the
- * window than without it. Only then does the evaluation rest on the window.
+ * Whether a window is what let the head through: the head's evaluation allows the merge under the window and does not
+ * allow it without one. Only then does the evaluation rest on the window, and only then does the window end staleness
+ * for the head. A head that asks for the same approvals with and without the window, or one that had them already, does
+ * not rest on it.
  */
 export const breakGlassRelaxationApplied = (
-  strict: { required_approvals: number },
-  relaxed: { required_approvals: number },
-): boolean => strict.required_approvals > relaxed.required_approvals;
+  strict: { would_allow_merge: boolean },
+  relaxed: { would_allow_merge: boolean },
+): boolean => relaxed.would_allow_merge && !strict.would_allow_merge;
 
 /** Whether a window lets heads through at the given moment. A window nobody marked as ended is open until it runs out of time. */
 export const breakGlassWindowStatus = (window: Pick<BreakGlassWindow, 'ended_at' | 'expires_at' | 'end_reason'>, nowIso: string): BreakGlassWindowStatus => {
@@ -157,7 +157,7 @@ export const breakGlassWindowStatus = (window: Pick<BreakGlassWindow, 'ended_at'
  */
 export async function activeBreakGlassWindow(sql: Queryable, repositoryId: string, prNumber: number, nowIso: string): Promise<BreakGlassWindow | null> {
   const rows = await sql<WindowRow[]>`
-    SELECT ${sql(WINDOW_COLUMNS)} FROM approval_break_glass_windows
+    SELECT * FROM approval_break_glass_windows
     WHERE repository_id = ${repositoryId} AND pr_number = ${prNumber} AND ended_at IS NULL AND expires_at > ${nowIso}
     ORDER BY expires_at DESC LIMIT 1`;
   return rows[0] ? toWindow(rows[0]) : null;
@@ -209,13 +209,17 @@ export interface OpenBreakGlassWindowInput {
 }
 
 /**
- * Opens a pull request's next window in one statement. A window of the pull request that ran out of time is marked as
- * expired first. The pull request's windows are counted and inserted under the repository's own clock, so two windows
- * opened at once for one pull request cannot both be written: the second is refused by the table's constraints.
+ * Opens a pull request's next window. A window of the pull request that ran out of time is marked as expired first, in
+ * a statement of its own: one statement cannot count on the order in which its own parts take effect. The pull
+ * request's windows are then counted and inserted under the repository's own clock, so two windows opened at once for
+ * one pull request cannot both be written: the second is refused by the table's constraints.
  *
  * Returns the window, or `open_window_exists` when the pull request has a window that is still open.
  */
 export async function openBreakGlassWindow(sql: Queryable, input: OpenBreakGlassWindowInput): Promise<BreakGlassWindow | 'open_window_exists'> {
+  await sql`
+    UPDATE approval_break_glass_windows SET ended_at = expires_at, end_reason = 'expired', updated_at = now()
+    WHERE repository_id = ${input.repositoryId} AND pr_number = ${input.prNumber} AND ended_at IS NULL AND expires_at <= ${input.startedAt}`;
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       const rows = await openOnce(sql, input);
@@ -232,10 +236,7 @@ export async function openBreakGlassWindow(sql: Queryable, input: OpenBreakGlass
 
 async function openOnce(sql: Queryable, input: OpenBreakGlassWindowInput): Promise<WindowRow[]> {
   return await sql<WindowRow[]>`
-      WITH lapsed AS (
-        UPDATE approval_break_glass_windows SET ended_at = expires_at, end_reason = 'expired', updated_at = now()
-        WHERE repository_id = ${input.repositoryId} AND pr_number = ${input.prNumber} AND ended_at IS NULL AND expires_at <= ${input.startedAt}
-      ), next AS (
+      WITH next AS (
         SELECT COALESCE(MAX(window_number), 0) + 1 AS window_number FROM approval_break_glass_windows WHERE repository_id = ${input.repositoryId}
       ), opened AS (
         INSERT INTO approval_break_glass_windows(
@@ -246,7 +247,7 @@ async function openOnce(sql: Queryable, input: OpenBreakGlassWindowInput): Promi
         WHERE NOT EXISTS (
           SELECT 1 FROM approval_break_glass_windows w
           WHERE w.repository_id = ${input.repositoryId} AND w.pr_number = ${input.prNumber} AND w.ended_at IS NULL AND w.expires_at > ${input.startedAt})
-        RETURNING ${sql(WINDOW_COLUMNS)}
+        RETURNING *
       )
       SELECT * FROM opened`;
 }
@@ -260,21 +261,21 @@ export async function endBreakGlassWindow(
     UPDATE approval_break_glass_windows
     SET ended_at = ${input.nowIso}, end_reason = 'ended_early', ended_by = ${input.endedBy}, end_note = ${input.note}, updated_at = now()
     WHERE repository_id = ${input.repositoryId} AND window_number = ${input.windowNumber} AND ended_at IS NULL AND expires_at > ${input.nowIso}
-    RETURNING ${sql(WINDOW_COLUMNS)}`;
+    RETURNING *`;
   return rows[0] ? toWindow(rows[0]) : null;
 }
 
 /** Reads one window of a repository. */
 export async function readBreakGlassWindow(sql: Queryable, repositoryId: string, windowNumber: number): Promise<BreakGlassWindow | null> {
   const rows = await sql<WindowRow[]>`
-    SELECT ${sql(WINDOW_COLUMNS)} FROM approval_break_glass_windows WHERE repository_id = ${repositoryId} AND window_number = ${windowNumber}`;
+    SELECT * FROM approval_break_glass_windows WHERE repository_id = ${repositoryId} AND window_number = ${windowNumber}`;
   return rows[0] ? toWindow(rows[0]) : null;
 }
 
 /** Lists a repository's windows, newest first; a window whose review is not closed comes before the others. */
 export async function listBreakGlassWindows(sql: Queryable, repositoryId: string, prNumber: number | null, limit: number): Promise<BreakGlassWindow[]> {
   const rows = await sql<WindowRow[]>`
-    SELECT ${sql(WINDOW_COLUMNS)} FROM approval_break_glass_windows
+    SELECT * FROM approval_break_glass_windows
     WHERE repository_id = ${repositoryId} AND (${prNumber}::int IS NULL OR pr_number = ${prNumber})
     ORDER BY (review_closed_at IS NULL) DESC, window_number DESC LIMIT ${limit}`;
   return rows.map(toWindow);
@@ -293,7 +294,7 @@ export async function closeBreakGlassReview(
     SET review_resolution = ${input.resolution}, review_closed_at = ${input.nowIso}, review_closed_by = ${input.closedBy}, updated_at = now()
     WHERE repository_id = ${input.repositoryId} AND window_number = ${input.windowNumber}
       AND (ended_at IS NOT NULL OR expires_at <= ${input.nowIso})
-    RETURNING ${sql(WINDOW_COLUMNS)}`;
+    RETURNING *`;
   return rows[0] ? toWindow(rows[0]) : null;
 }
 

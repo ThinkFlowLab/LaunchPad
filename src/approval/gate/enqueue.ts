@@ -129,7 +129,7 @@ export async function approvalGateMergeDecision(options: GateMergeDecisionOption
   } catch {
     return refuse('evaluation_unreadable', "the pull request's break-glass windows could not be read.", evaluation);
   }
-  const windowDetail = breakGlass ? { break_glass_window: breakGlass.window_number } : {};
+  const windowDetail: Record<string, string | number> = breakGlass ? { break_glass_window: breakGlass.window_number } : {};
   if (automatic && !evaluation.would_auto_enqueue) {
     return refuse('auto_enqueue_not_allowed', `its latest evaluation (policy r${evaluation.policy_revision}) allows the merge but not an automatic enqueue.`, evaluation, undefined, windowDetail);
   }
