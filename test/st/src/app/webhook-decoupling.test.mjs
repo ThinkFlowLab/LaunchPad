@@ -18,7 +18,8 @@ import { DeliveryBodyError } from '../../../../dist/storage/webhook-bodies.js';
 import { dispatchPayloads } from '../../../../dist/storage/dispatch-payloads.js';
 import { TaskError } from '../../../../dist/agent/common.js';
 import { HttpError } from '../../../../dist/core/security.js';
-import { copyGet } from '../../../fixtures/identity-copies.mjs';
+import { setRepositoryPrivacy } from '../../../../dist/installations/repositories.js';
+import { copyAll, copyGet } from '../../../fixtures/identity-copies.mjs';
 
 function deferred() {
   let resolve, reject;
@@ -988,4 +989,141 @@ test('#364 findReadyHeads recursive loose index scan stays indexed and O(K log N
     .reduce((sum, n) => sum + Number(n['Actual Rows'] ?? 0) * Number(n['Actual Loops'] ?? 1), 0);
   assert.ok(totalIndexRows <= 10, `expected loose index scan to read <= 10 rows across 2 queues, read ${totalIndexRows}`);
   assert.ok(profile['Execution Time'] < 200, `loose index scan too slow: ${profile['Execution Time']} ms`);
+});
+
+test('#454 private repo webhooks skip installed_repositories FOR UPDATE / UPDATE and nested savepoint when already private, while still synchronizing public->private transitions', async t => {
+  const h = await harness(t, undefined, { webhooks: { automatic: false } });
+  const { admin } = await setup(h);
+  const a1 = await account(admin, { name: 'primary-account' });
+  const a2 = await account(admin, { name: 'secondary-account' });
+  await repository(admin, a1.id, '101');
+  await seed(
+    h.store,
+    `INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,owner_login,private,installed,synced_at)
+     VALUES(?, '101', 'fixture/project-101', '10', 'fixture', 1, 1, ?)
+     ON CONFLICT(account_id, repository_id) DO UPDATE SET private=1, installed=1`,
+    a1.id, new Date().toISOString(),
+  );
+  await seed(
+    h.store,
+    `INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,owner_login,private,installed,synced_at)
+     VALUES(?, '101', 'fixture/project-101', '10', 'fixture', 1, 1, ?)
+     ON CONFLICT(account_id, repository_id) DO UPDATE SET private=1, installed=1`,
+    a2.id, new Date().toISOString(),
+  );
+
+  const changedEvents = [];
+  h.store.changes.observe(async tables => {
+    if (tables.includes('installed_repositories')) changedEvents.push([...tables]);
+  });
+
+  // 1. Already-private repo receives high-frequency CI webhook (check_run) and non-queued intermediate webhook (workflow_job.in_progress):
+  //    must NOT take FOR UPDATE on installed_repositories, must NOT UPDATE, and must NOT emit installed_repositories change notification.
+  const { result: privCheckRun, seen: checkRunSql } = await pgStatements(h.store, () => h.hookAsync(
+    a1.path,
+    a1.secret,
+    'priv-454-check-run',
+    {
+      action: 'completed',
+      repository: { id: 101, full_name: 'fixture/project-101', private: true, owner: { id: 10, login: 'fixture' } },
+      check_run: { id: 4541, name: 'ci', head_sha: 'a'.repeat(40), status: 'completed', conclusion: 'success' },
+    },
+    { 'X-GitHub-Event': 'check_run' },
+  ));
+  assert.equal(privCheckRun.status, 200);
+  assert.equal(privCheckRun.value.queued, true);
+  assert.equal(checkRunSql.some(s => /installed_repositories[\s\S]*FOR UPDATE/i.test(s)), false, checkRunSql.join('\n'));
+  assert.equal(checkRunSql.some(s => /UPDATE\s+installed_repositories/i.test(s)), false, checkRunSql.join('\n'));
+  assert.equal(changedEvents.length, 0);
+
+  const { result: privWfInProgress, seen: wfSql } = await pgStatements(h.store, () => h.hookAsync(
+    a1.path,
+    a1.secret,
+    'priv-454-wf-in-progress',
+    {
+      action: 'in_progress',
+      repository: { id: 101, full_name: 'fixture/project-101', private: true, owner: { id: 10, login: 'fixture' } },
+      workflow_job: { id: 4542, run_id: 9001, name: 'unit', status: 'in_progress' },
+    },
+    { 'X-GitHub-Event': 'workflow_job' },
+  ));
+  assert.equal(privWfInProgress.status, 200);
+  assert.equal(privWfInProgress.value.queued, false);
+  assert.equal(wfSql.some(s => /\bSAVEPOINT\b/i.test(s)), false, wfSql.join('\n'));
+  assert.equal(wfSql.some(s => /installed_repositories[\s\S]*FOR UPDATE/i.test(s)), false, wfSql.join('\n'));
+  assert.equal(wfSql.some(s => /UPDATE\s+installed_repositories/i.test(s)), false, wfSql.join('\n'));
+  assert.equal(changedEvents.length, 0);
+
+  // 2. Public -> private transition (both accounts public, then mixed account state):
+  //    reuses outer transaction (no SAVEPOINT around installed_repositories), locks FOR UPDATE, updates all account rows, and notifies changes.
+  await seed(h.store, "UPDATE installed_repositories SET private=0 WHERE repository_id='101'");
+  assert.equal(h.store.directory.project('101')?.private, false);
+  changedEvents.length = 0;
+
+  const { result: privatized, seen: privatizeSql } = await pgStatements(h.store, () => h.hookAsync(
+    a1.path,
+    a1.secret,
+    'priv-454-transition',
+    {
+      action: 'in_progress',
+      repository: { id: 101, full_name: 'fixture/project-101', private: true, owner: { id: 10, login: 'fixture' } },
+      workflow_job: { id: 4543, run_id: 9002, name: 'unit', status: 'in_progress' },
+    },
+    { 'X-GitHub-Event': 'workflow_job' },
+  ));
+  assert.equal(privatized.status, 200);
+  assert.equal(privatizeSql.some(s => /\bSAVEPOINT\b/i.test(s)), false, privatizeSql.join('\n'));
+  assert.equal(privatizeSql.some(s => /installed_repositories[\s\S]*FOR UPDATE/i.test(s)), true, privatizeSql.join('\n'));
+  assert.equal(privatizeSql.some(s => /UPDATE\s+installed_repositories\s+SET\s+private\s*=/i.test(s)), true, privatizeSql.join('\n'));
+  assert.equal(changedEvents.length, 1);
+  assert.deepEqual(
+    copyAll(h.store, "SELECT account_id, private FROM installed_repositories WHERE repository_id='101' ORDER BY account_id").map(r => r.private),
+    [1, 1],
+  );
+  assert.equal(h.store.directory.project('101')?.private, true);
+
+  // Partial mismatch (one account private, another still public) also updates the stale row on webhook arrival.
+  await seed(h.store, "UPDATE installed_repositories SET private=0 WHERE repository_id='101' AND account_id=?", a2.id);
+  changedEvents.length = 0;
+  const { result: partialSync, seen: partialSql } = await pgStatements(h.store, () => h.hookAsync(
+    a1.path,
+    a1.secret,
+    'priv-454-partial',
+    {
+      action: 'completed',
+      repository: { id: 101, full_name: 'fixture/project-101', private: true, owner: { id: 10, login: 'fixture' } },
+      check_run: { id: 4544, name: 'ci', head_sha: 'b'.repeat(40), status: 'completed', conclusion: 'success' },
+    },
+    { 'X-GitHub-Event': 'check_run' },
+  ));
+  assert.equal(partialSync.status, 200);
+  assert.equal(partialSql.some(s => /UPDATE\s+installed_repositories\s+SET\s+private\s*=/i.test(s)), true, partialSql.join('\n'));
+  assert.equal(changedEvents.length, 1);
+  assert.deepEqual(
+    copyAll(h.store, "SELECT account_id, private FROM installed_repositories WHERE repository_id='101' ORDER BY account_id").map(r => r.private),
+    [1, 1],
+  );
+
+  // 3. Direct setRepositoryPrivacy contract: preserves ordered `before` list, skips transaction/lock on no-op,
+  //    and reuses caller's txSql without creating a SAVEPOINT.
+  const orderedIds = [a1.id, a2.id].sort();
+  changedEvents.length = 0;
+  const { result: noopBefore, seen: noopSql } = await pgStatements(h.store, () => setRepositoryPrivacy(h.store, '101', true));
+  assert.deepEqual(noopBefore, orderedIds.map(account_id => ({ account_id, private: true })));
+  assert.equal(noopSql.some(s => /\bBEGIN\b|FOR UPDATE|UPDATE\s+installed_repositories/i.test(s)), false, noopSql.join('\n'));
+  assert.equal(changedEvents.length, 0);
+
+  const { result: flipToPublic, seen: flipPublicSql } = await pgStatements(h.store, () => setRepositoryPrivacy(h.store, '101', false));
+  assert.deepEqual(flipToPublic, orderedIds.map(account_id => ({ account_id, private: true })));
+  assert.equal(flipPublicSql.some(s => /installed_repositories[\s\S]*FOR UPDATE/i.test(s)), true, flipPublicSql.join('\n'));
+  assert.equal(changedEvents.length, 1);
+  assert.equal(h.store.directory.project('101')?.private, false);
+
+  changedEvents.length = 0;
+  const { result: flipInOuterTx, seen: outerTxSql } = await pgStatements(h.store, () => h.store.pg.transaction(sql => setRepositoryPrivacy(h.store, '101', true, sql)));
+  assert.deepEqual(flipInOuterTx, orderedIds.map(account_id => ({ account_id, private: false })));
+  assert.equal(outerTxSql.some(s => /\bSAVEPOINT\b/i.test(s)), false, outerTxSql.join('\n'));
+  assert.equal(outerTxSql.some(s => /UPDATE\s+installed_repositories\s+SET\s+private\s*=/i.test(s)), true, outerTxSql.join('\n'));
+  assert.equal(changedEvents.length, 1);
+  assert.equal(h.store.directory.project('101')?.private, true);
 });

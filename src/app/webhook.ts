@@ -335,7 +335,9 @@ export async function acceptWebhook(
         const candidateOwnerId = candidate && typeof candidate === 'object' && (candidate as Json).owner && typeof (candidate as Json).owner === 'object'
           ? String(((candidate as Json).owner as Json).id || '') : '';
         if (candidate && typeof candidate === 'object' && (candidate as Json).private === true && repoId
-          && (!accountScopeOwnerId || (candidateOwnerId && candidateOwnerId === accountScopeOwnerId))) await setRepositoryPrivacy(store, repoId, true);
+          && (!accountScopeOwnerId || (candidateOwnerId && candidateOwnerId === accountScopeOwnerId))) {
+          await setRepositoryPrivacy(store, repoId, true, sql);
+        }
         await revokeWebhookAuthority(store, accountId, event, action, payload);
         const ownerId = String(((payload.installation as Json | undefined)?.account as Json | undefined)?.id || '');
         const removed = Array.isArray(payload.repositories_removed) ? payload.repositories_removed.map(item => String(item?.id || '')) : [];
