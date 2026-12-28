@@ -7,6 +7,7 @@ import { identityFixture } from '../../../fixtures/identity-fixture.mjs';
 import { provider as scripted, call, person, say, assistantModel } from '../../../fixtures/onboarding-fixture.mjs';
 import { proposePolicyChange } from '../../../../dist/approval/assistant/proposal.js';
 import { appliesProposal, invokeApprovalProposalTool } from '../../../../dist/approval/assistant/tools.js';
+import { serviceTools } from '../../../../dist/channels/service-tool-catalog.js';
 
 const REPO = '101';
 const TOOL = 'approval_policy_proposal';
@@ -126,12 +127,25 @@ test('the assistant applies a policy proposal only on the administrator\'s own p
   assert.deepEqual(await policy(), twice);
   assert.equal((await requester(`/api/repositories/${REPO}/approval-policy/proposals`)).value.proposals.length, 3);
 
+  // The grant to configure the repository withdrawn before the phrase is used leaves it powerless: the grant is read
+  // again when the proposal is applied. The administrator keeps reading the repository, so the assistant still runs.
+  const withdrawn = await propose();
+  f.state.collaborators = f.state.collaborators.map(collaborator => collaborator.id === 42 ? { ...collaborator, role_name: 'read' } : collaborator);
+  await f.identity.syncMemberCache({ checkAll: true, bypassBacklog: true });
+  script = [call(0, [TOOL, { operation: 'apply', project_id: REPO, proposal_id: withdrawn.id }]), reply('您已经没有配置这个仓库的权限。')];
+  const revoked = await run(requester, conversation, `应用提案 #${withdrawn.proposal_number}`);
+  assert.deepEqual(errors(revoked), ['capability_forbidden']);
+  assert.deepEqual(await policy(), twice);
+  assert.equal(withdrawn.state, 'pending');
+
   // Outside a console conversation the tool is not there, and malformed arguments run nothing.
   const refusal = async (actor, args, message = '') => {
     try { await invokeApprovalProposalTool(store, actor, args, message); } catch (error) { return error.code; }
     return assert.fail('expected a refusal');
   };
   assert.equal(await refusal({ channel: 'im', principal_id: requester.principal }, { operation: 'list', project_id: REPO }), 'console_only');
+  // A chat's service role does not have the tool either, so a group chat message can never reach it.
+  assert.ok(!serviceTools.some(tool => tool.function.name === TOOL));
   assert.equal(await refusal({ channel: 'web', principal_id: requester.principal }, { operation: 'apply', project_id: REPO }), 'invalid_tool_arguments');
   assert.equal(await refusal({ channel: 'web', principal_id: requester.principal }, { operation: 'apply', project_id: REPO, proposal_id: 'f'.repeat(48), extra: true }), 'invalid_tool_arguments');
 
