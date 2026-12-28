@@ -929,8 +929,10 @@ export class ManagementAgent {
     // Web page reading whenever the deployment has a reader, on the same terms as search.
     const readService=webReadService();
     const webRead=!readOnly&&readService?new WebReadTurn({service:readService,owner:'person:'+actor.principal_id,signal,redact:value=>publicContent(value,configuredRedactor(this.store))}):null;
-    // Change proposals of the approval policy are offered in a console conversation only: a chat never decides them (#46).
-    const approvalProposalTurn=actor.channel==='web'&&!readOnly&&!backgroundTurn&&!timer;
+    // Change proposals of the approval policy are offered in the repository administrators' conversation (scope `project:<id>`)
+    // and only to a message typed in the console, judged by where the message came from (#46, #1360): a chat never decides them,
+    // and the actor of a chat conversation can carry the web channel.
+    const approvalProposalTurn=messageSourceKind(input.source_message)==='web_console'&&typeof row?.scope==='string'&&row.scope.startsWith('project:')&&!readOnly&&!backgroundTurn&&!timer;
     const rawTools=[readToolResult,...managementTools,...offeredProjectToolTools,...(permitsManagement(permissions(),'project.update',true)?[startRepositoryTool]:[]),...(deciding?[startRequestsTool]:[]),...(approvalProposalTurn?[approvalProposalTool]:[]),...(schedules?[conversationScheduleTool]:[]),...(groupTimers?[groupScheduleTool]:[]),...(subscriptions?[managementConversationSubscriptionTool]:[]),...(readOnly&&eventScriptAssist?[eventFilterScriptAssistTool]:[]),...ownTaskTools,...serviceRepositoryTools,...(canCheckout()?[checkoutRepositoryTool]:[]),...(nativeServiceSkills||!activeReadSkillTool?[]:[activeReadSkillTool]),...(cardTurn?[makeFeishuCardTool(!!replyTarget)]:[]),...(personalMergeTurn?[preparePersonalPrMergeTool]:[]),...(replyTarget?[replyTargetTool]:[]),...(permitsTool(permissions(),'github_write')?[scopedGithubWriteTool]:[]),...(computerOffered?assistantComputerTools:[]),...(media?mediaTools.filter(t=>computerOffered||!computerMediaTools.has(t.function.name)):[]),...(attachmentsOffered?attachmentTools:[]),...(artifactOffered?[attachmentArtifactTool]:[]),...(feedbackEnabled?[submitFeedbackTool]:[]),...(webSearch?[webSearchTool]:[]),...(webRead?[webReadTool]:[]),...(backgroundTurn?[]:[replyTarget?feishuSendMessageTool:sendMessageTool])];
     const tools=readOnly?rawTools.filter(t=>READ_ONLY_MANAGEMENT_SUBSCRIPTION_TOOLS.has(t.function.name)):rawTools;
     // Only a timer or event subscription turn may end silently, and only through stay_silent (#489); own tasks never get the tool.
@@ -1186,7 +1188,7 @@ export class ManagementAgent {
               skills: resolvedSkills.skills, nativeServiceSkills, feedbackEnabled, administratorPrompt,
             }) + '\n\n' + defaultPresentationInstruction();
             ownHost={owner:{service_role_id:managementAssistant,kind:'management',owner_id:conversation,principal_id:actor.principal_id,fence:String(actor.authorization_revision)},
-              system:ownSystem,tools:()=>tools.filter(t=>t.function.name!==feishuCardToolName&&t.function.name!==replyTargetToolName&&t.function.name!==PREPARE_PERSONAL_PR_MERGE_TOOL_NAME&&t.function.name!==eventFilterScriptAssistName&&t.function.name!==attachmentArtifactTool.function.name),execute,check:guard,redact:value=>redactor.text(value),
+              system:ownSystem,tools:()=>tools.filter(t=>t.function.name!==feishuCardToolName&&t.function.name!==replyTargetToolName&&t.function.name!==PREPARE_PERSONAL_PR_MERGE_TOOL_NAME&&t.function.name!==eventFilterScriptAssistName&&t.function.name!==attachmentArtifactTool.function.name&&t.function.name!==approvalProposalName)/* a policy change is decided in the conversation itself, never by an own task (#46) */,execute,check:guard,redact:value=>redactor.text(value),
               run:async input=>serviceHarnessTurn({...turnSpec,system:input.system,prompt:input.prompt,tools:input.tools,guard:input.check,
                 ...(!readOnly&&computerOffered?{
                   assistantSsh:{...managementSshProvider,subject:managementSshProvider.subject+':own:'+input.scope,verify:input.check,live:()=>managementSshProvider.live()&&!ownTaskStopped(this.store,input.scope)},

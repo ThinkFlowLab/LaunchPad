@@ -45,7 +45,8 @@ test('the assistant applies a policy proposal only on the administrator\'s own p
   const requester = await person(f, 42, 'admin');
   const otherAdministrator = await person(f, 44, 'admin');
   const reader = await person(f, 45, 'read');
-  const conversationOf = async (who) => (await who('/api/management/conversations', 'POST', { scope: 'platform' })).value.conversation.id;
+  // The tool is offered in the repository administrators' conversation only, never in a platform-wide one.
+  const conversationOf = async (who) => (await who('/api/management/conversations', 'POST', { scope: 'project:' + REPO })).value.conversation.id;
   const conversation = await conversationOf(requester);
 
   // The policy every proposal is drafted against.
