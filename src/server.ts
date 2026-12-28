@@ -34,6 +34,7 @@ import { prMetricsApi } from './pr-metrics/api.js';
 import { approvalPolicyApi } from './approval/api.js';
 import { approvalBreakGlassApi } from './approval/break-glass/api.js';
 import { approvalTighteningApi } from './approval/tightening/api.js';
+import { approvalProposalApi } from './approval/assistant/api.js';
 import { reviewPruningApi } from './review/pruning/api.js';
 import type { PrMetricsBackfillWorker } from './pr-metrics/backfill.js';
 import { DeliveryWeeklyReportWorker, type DeliveryWeeklyReportWorkerOptions } from './pr-metrics/weekly-report-worker.js';
@@ -1002,6 +1003,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       ?? await approvalPolicyApi(store, user, method, url, input)
       ?? await approvalBreakGlassApi(store, user, method, url, input)
       ?? await approvalTighteningApi(store, user, method, url, input)
+      ?? await approvalProposalApi(store, user, method, url, input)
       ?? await reviewPruningApi(store, user, method, url, input)
       ?? await publicBoardApi(store, user, method, url, input, options.boards, options.publicOrigin, {
         consoleOrigin: (mutation && req.headers.origin) || deploymentOrigin(req),

@@ -1,6 +1,11 @@
 import type { ApprovalPolicyDocument } from '../types.js';
 import { evaluateApproval } from '../engine.js';
 import { classifierEnabled, parseClassifierOutput, type GateClassifierChange } from '../gate/classifier.js';
+import type { Store } from '../../storage/database.js';
+import { Redactor } from '../../agent/common.js';
+import { GitHub } from '../../github/client.js';
+import { readRepository } from '../../tasks/repo/reads.js';
+import { fetchGateChangedFiles } from '../gate/collect.js';
 
 /**
  * Replays a change to the risk types of an approval policy on the repository's recent pull requests (#46).
@@ -174,4 +179,48 @@ export async function replayPolicyChange(input: {
   report.reverted.unblocked_pr_numbers.sort((a, b) => a - b);
   report.duration_ms = now() - started;
   return report;
+}
+
+/**
+ * The pull requests a replay may draw on for a repository: its merged pull requests as the delivery metrics record
+ * them, reverted ones included, with the files GitHub lists for each of the sampled ones. A pull request GitHub no
+ * longer lists is left out. Reading uses the App installation's read access only.
+ */
+export async function loadReplayPullRequests(store: Store, repositoryId: string): Promise<ReplayPullRequest[]> {
+  const repository = await readRepository(store, repositoryId);
+  if (!repository) return [];
+  const sql = store.pg.sql;
+  const metrics = async (revertedOnly: boolean) => (await sql`
+    SELECT pr_number, title, merged_at, reverted_by_pr_number FROM pr_lifecycle_metrics
+    WHERE repository_id=${repositoryId} AND merged_at IS NOT NULL
+      ${revertedOnly ? sql`AND reverted_by_pr_number IS NOT NULL` : sql``}
+    ORDER BY merged_at DESC, pr_number DESC LIMIT ${REPLAY_MAX_PULL_REQUESTS}`) as Record<string, unknown>[];
+  const recorded = (await metrics(false)).concat(await metrics(true));
+  const listed: ReplayPullRequest[] = recorded.map(row => ({
+    pr_number: Number(row.pr_number),
+    title: String(row.title ?? ''),
+    files: [],
+    reverted_by_pr_number: row.reverted_by_pr_number == null ? null : Number(row.reverted_by_pr_number),
+    merged_at: row.merged_at instanceof Date ? row.merged_at.toISOString() : String(row.merged_at),
+  }));
+  const { sample } = selectReplaySample(listed);
+  if (!sample.length) return [];
+  const github = new GitHub(store, repository, new Redactor(), async () => {});
+  github.purpose = 'approval_policy_replay';
+  const pulls: ReplayPullRequest[] = [];
+  let next = 0;
+  const worker = async (): Promise<void> => {
+    for (;;) {
+      const pull = sample[next++];
+      if (!pull) return;
+      try {
+        const files = await fetchGateChangedFiles(github, pull.pr_number);
+        pulls.push({ ...pull, files: files.map(file => file.filename) });
+      } catch {
+        // Left out: a pull request whose files cannot be read cannot be classified.
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(REPLAY_CONCURRENCY, sample.length) }, () => worker()));
+  return pulls;
 }
