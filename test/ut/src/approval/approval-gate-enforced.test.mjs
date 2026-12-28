@@ -100,6 +100,8 @@ function fakeStore(options = {}) {
       return ids.some(id => listed.includes(id)) ? [{ '?column?': 1 }] : [];
     }
     if (text.includes('bot_pull_requests')) return [];
+    // Break-glass windows: none of these tests opens one, so both tables read back empty.
+    if (text.includes('approval_break_glass_')) return [];
     throw new Error(`unexpected query ${text.slice(0, 60)}`);
   };
   const transaction = async fn => fn(sql);

@@ -338,6 +338,8 @@ function fakeStore(options = {}) {
     if (text.includes('github_repository_collaborators')) return values.map(String).some(id => ['111', '222'].includes(id)) ? [{ '?column?': 1 }] : [];
     if (text.includes('FROM policies')) return [{ enabled: true, auto_merge_policy: 'allow_all' }];
     if (text.includes('bot_pull_requests')) return [];
+    // Break-glass windows: none of these tests opens one, so both tables read back empty.
+    if (text.includes('approval_break_glass_')) return [];
     throw new Error(`unexpected query ${text.slice(0, 60)}`);
   };
   return { pg: { sql, transaction: async fn => fn(sql) }, writes, actionWrites, stickyWrites, sweepRecords };
